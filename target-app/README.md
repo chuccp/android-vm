@@ -94,8 +94,10 @@ dex 规模 5 个 classes*.dex（三方占大头）。
     `RecyclerView.Adapter/ViewHolder` 的行列表，以及 `ViewPager2` +
     `FragmentStateAdapter` 三页 Fragment 分页；宿主将 RecyclerView 和 ViewPager2 分别
     物化为真实 androidx 容器，分页当前索引经 `kPropPagerItem` 同步。
-  - **Lists & grids**：ListView（`ArrayAdapter` item 行物化 + 测量/堆叠）、Spinner
-    （点击循环选中项 + OnItemSelectedListener）、GridView；
+  - **Lists & grids**：ListView（`ArrayAdapter` item 行映射为宿主原生列表行，
+    点击按 position/id 回灌 `OnItemClickListener`）、Spinner（adapter 全量标签
+    映射为宿主真下拉，选中位置回灌 `OnItemSelectedListener`）、GridView
+    （原生行列布局，列数由 `kPropGridColumns` 同步）；
   - **Layouts**：RelativeLayout / TableLayout + `<include layout="@layout/runtime_footer"/>`
     编译布局小卡（`runtime_compiled.xml` 为最小编译二进制 XML 探针）；
   - **Dialogs & feedback**：`Show VM dialog` 经 lib `android.app.Dialog` + `Window` 弹出

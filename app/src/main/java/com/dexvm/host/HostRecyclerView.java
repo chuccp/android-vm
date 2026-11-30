@@ -15,7 +15,7 @@ import androidx.recyclerview.widget.RecyclerView;
  * <p>The VM bridge already owns item materialization and identity. A single adapter item
  * preserves that child order while the real RecyclerView provides native vertical scrolling.
  */
-final class HostRecyclerView extends RecyclerView {
+final class HostRecyclerView extends RecyclerView implements GuestChildContainer {
     private final LinearLayout content;
 
     HostRecyclerView(Context context) {
@@ -42,13 +42,26 @@ final class HostRecyclerView extends RecyclerView {
         });
     }
 
-    void addGuestChild(View child, ViewGroup.LayoutParams params) {
+    @Override
+    public void addGuestChild(View child) {
         if (child.getParent() instanceof ViewGroup) {
             ((ViewGroup) child.getParent()).removeView(child);
         }
-        content.addView(child, params);
-        getAdapter().notifyDataSetChanged();
+        content.addView(child, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         requestLayout();
+    }
+
+    @Override
+    public void removeGuestChild(View child) {
+        content.removeView(child);
+        requestLayout();
+    }
+
+    @Override
+    public void clearGuestChildren() {
+        content.removeAllViews();
     }
 
     private static final class ContentHolder extends ViewHolder {

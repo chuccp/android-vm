@@ -353,6 +353,11 @@ struct ApkSessionState {
   bool stop_requested = false;
   int32_t pending_click = -1;
   uint32_t pending_object_click = 0;  // 快照 handle.object_id（0 = 无待处理点击）
+  uint32_t pending_adapter_object = 0;
+  int32_t pending_adapter_position = -1;
+  int64_t pending_adapter_id = -1;
+  uint32_t pending_selection_object = 0;
+  int32_t pending_selection_position = -1;
   uint32_t pending_long_object = 0;   // 长按回灌目标（0 = 无）
   uint32_t pending_text_object = 0;   // 文本输入回灌目标（0 = 无）
   std::string pending_text;           // 宿主 EditText 键入的 UTF-8 文本
@@ -380,6 +385,8 @@ bool SessionWakePred(void* arg) {
   auto* s = static_cast<ApkSessionState*>(arg);
   std::lock_guard<std::mutex> lk(s->mu);
   return s->stop_requested || s->pending_click >= 0 || s->pending_object_click != 0 ||
+         s->pending_adapter_object != 0 ||
+         s->pending_selection_object != 0 ||
          s->pending_long_object != 0 || s->pending_text_object != 0 ||
          s->pending_seek_object != 0 || s->pending_rating_object != 0 ||
          s->pending_drawer_object != 0 || s->pending_menu_object != 0 ||
@@ -984,6 +991,27 @@ extern "C" __attribute__((visibility("default"))) bool DexVmSessionEnqueueObject
   std::lock_guard<std::mutex> lk(g_session_state.mu);
   if (!g_session_state.active) return false;
   g_session_state.pending_object_click = object_id;
+  return true;
+}
+
+extern "C" __attribute__((visibility("default"))) bool DexVmSessionEnqueueAdapterClick(
+    uint32_t object_id, int32_t position, int64_t row_id) {
+  if (object_id == 0) return false;
+  std::lock_guard<std::mutex> lk(g_session_state.mu);
+  if (!g_session_state.active) return false;
+  g_session_state.pending_adapter_object = object_id;
+  g_session_state.pending_adapter_position = position;
+  g_session_state.pending_adapter_id = row_id;
+  return true;
+}
+
+extern "C" __attribute__((visibility("default"))) bool DexVmSessionEnqueueAdapterSelection(
+    uint32_t object_id, int32_t position) {
+  if (object_id == 0) return false;
+  std::lock_guard<std::mutex> lk(g_session_state.mu);
+  if (!g_session_state.active) return false;
+  g_session_state.pending_selection_object = object_id;
+  g_session_state.pending_selection_position = position;
   return true;
 }
 

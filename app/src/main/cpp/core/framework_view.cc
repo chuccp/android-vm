@@ -2370,6 +2370,58 @@ Value LogGetStackTraceString(VMState& state, VObject* self, const Value* args, s
   return out;
 }
 
+std::vector<std::string> ProjectGuestSpinnerItems(VMState& state, VObject* view,
+                                                 int32_t* selected_position) {
+  if (selected_position != nullptr) *selected_position = -1;
+  if (view == nullptr || selected_position == nullptr) return {};
+  if (VField* selected = FindInstanceField(view->klass, "mSelectedPosition")) {
+    *selected_position = GetIField(view, selected->offset);
+  }
+  VField* adapter_field = FindInstanceField(view->klass, "mAdapter");
+  VObject* adapter = adapter_field != nullptr
+                         ? reinterpret_cast<VObject*>(GetRefField(view, adapter_field->offset))
+                         : nullptr;
+  if (adapter == nullptr) return {};
+
+  Value count{};
+  if (!CallVirtual(state, adapter, "getCount", {}, "I", nullptr, 0, &count) ||
+      state.HasPendingException()) {
+    state.ClearException();
+    return {};
+  }
+  int32_t item_count = std::max(0, std::min(count.i, 200));
+  std::vector<std::string> labels;
+  labels.reserve(static_cast<size_t>(item_count));
+  for (int32_t i = 0; i < item_count; i++) {
+    Value index{};
+    index.i = i;
+    Value item{};
+    if (!CallVirtual(state, adapter, "getItem", {"I"}, "Ljava/lang/Object;", &index, 1,
+                     &item) ||
+        state.HasPendingException()) {
+      state.ClearException();
+      break;
+    }
+    VObject* value = reinterpret_cast<VObject*>(item.ref);
+    VString* text = nullptr;
+    if (value != nullptr &&
+        value->klass->descriptor != "Ljava/lang/String;") {
+      Value rendered{};
+      if (CallVirtual(state, value, "toString", {}, "Ljava/lang/String;", nullptr, 0,
+                      &rendered) &&
+          !state.HasPendingException()) {
+        text = reinterpret_cast<VString*>(rendered.ref);
+      } else {
+        state.ClearException();
+      }
+    } else {
+      text = reinterpret_cast<VString*>(value);
+    }
+    labels.push_back(text != nullptr ? text->ToModifiedUtf8() : "");
+  }
+  return labels;
+}
+
 
 }  // namespace dexvm::runtime
 
@@ -2612,6 +2664,53 @@ std::u16string Utf8ToUtf16Local(const std::string& s) {
 }
 
 }  // namespace
+
+std::string InjectGuestObjectAdapterClick(VMState* vm_state, uint32_t object_id,
+                                         int32_t position, int64_t row_id) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " adapter-position=" + std::to_string(position) + " guest-session=absent";
+  }
+  VObject* target = FindLiveViewByObjectId(object_id);
+  if (target == nullptr) {
+    return "no-view objectId=" + std::to_string(object_id);
+  }
+  Value args[2] = {};
+  args[0].i = position;
+  args[1].l = row_id;
+  Value handled{};
+  if (CallVirtual(*vm_state, target, "onHostItemClick", {"I", "J"}, "Z", args, 2,
+                  &handled) &&
+      handled.i != 0) {
+    return "dispatched objectId=" + std::to_string(object_id) +
+           " item-position=" + std::to_string(position);
+  }
+  if (vm_state->HasPendingException()) vm_state->ClearException();
+  return DispatchGuestClick(vm_state, target,
+                            "objectId=" + std::to_string(object_id) +
+                                " adapter-position=" + std::to_string(position));
+}
+
+std::string InjectGuestObjectAdapterSelection(VMState* vm_state, uint32_t object_id,
+                                             int32_t position) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " selection-position=" + std::to_string(position) + " guest-session=absent";
+  }
+  VObject* target = FindLiveViewByObjectId(object_id);
+  if (target == nullptr) return "no-view objectId=" + std::to_string(object_id);
+  Value arg{};
+  arg.i = position;
+  Value handled{};
+  if (!CallVirtual(*vm_state, target, "onHostItemSelected", {"I"}, "Z", &arg, 1,
+                   &handled)) {
+    if (vm_state->HasPendingException()) vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " item-selected=" + std::to_string(position) +
+         " handled=" + (handled.i != 0 ? "1" : "0");
+}
 
 std::string InjectGuestObjectLongClick(VMState* vm_state, uint32_t object_id) {
   if (vm_state == nullptr) {

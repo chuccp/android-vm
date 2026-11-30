@@ -49,6 +49,9 @@ Java_com_dexvm_host_NativeBridge_nativeGetViewSnapshot(JNIEnv* env, jclass) {
 // listener；返回 false = 无活会话）。
 extern "C" bool DexVmSessionEnqueueClick(int32_t view_id);
 extern "C" bool DexVmSessionEnqueueObjectClick(uint32_t object_id);
+extern "C" bool DexVmSessionEnqueueAdapterClick(uint32_t object_id, int32_t position,
+                                                int64_t row_id);
+extern "C" bool DexVmSessionEnqueueAdapterSelection(uint32_t object_id, int32_t position);
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_dexvm_host_NativeBridge_nativeDispatchViewClick(JNIEnv* env, jclass, jint view_id) {
@@ -74,6 +77,35 @@ Java_com_dexvm_host_NativeBridge_nativeDispatchViewObjectClick(JNIEnv* env, jcla
     status = "queued objectId=" + std::to_string(id);
   } else {
     status = dexvm::bridge::InjectGuestObjectClick(nullptr, id);
+  }
+  return env->functions->NewStringUTF(env, status.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_dexvm_host_NativeBridge_nativeDispatchViewAdapter(JNIEnv* env, jclass,
+                                                           jint object_id, jint position,
+                                                           jlong row_id) {
+  uint32_t id = static_cast<uint32_t>(object_id);
+  std::string status;
+  if (DexVmSessionEnqueueAdapterClick(id, position, row_id)) {
+    status = "queued objectId=" + std::to_string(id) + " adapter-position=" +
+             std::to_string(position);
+  } else {
+    status = dexvm::bridge::InjectGuestObjectAdapterClick(nullptr, id, position, row_id);
+  }
+  return env->functions->NewStringUTF(env, status.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_dexvm_host_NativeBridge_nativeDispatchViewAdapterSelection(
+    JNIEnv* env, jclass, jint object_id, jint position) {
+  uint32_t id = static_cast<uint32_t>(object_id);
+  std::string status;
+  if (DexVmSessionEnqueueAdapterSelection(id, position)) {
+    status = "queued objectId=" + std::to_string(id) + " selection-position=" +
+             std::to_string(position);
+  } else {
+    status = dexvm::bridge::InjectGuestObjectAdapterSelection(nullptr, id, position);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }

@@ -766,7 +766,8 @@ public class MainActivity extends Activity {
             buf.get(env);
             try {
                 applySessionEnvelope(env);
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                Log.e(TAG_OPEN, "session frame apply failed", t);
             }
         }
     }

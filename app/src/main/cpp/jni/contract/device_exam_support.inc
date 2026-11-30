@@ -1921,6 +1921,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           g_session_state.stop_requested = false;
           g_session_state.pending_click = -1;
           g_session_state.pending_object_click = 0;
+          g_session_state.pending_adapter_object = 0;
+          g_session_state.pending_adapter_position = -1;
+          g_session_state.pending_adapter_id = -1;
+          g_session_state.pending_selection_object = 0;
+          g_session_state.pending_selection_position = -1;
           g_session_state.pending_long_object = 0;
           g_session_state.pending_text_object = 0;
           g_session_state.pending_text.clear();
@@ -1950,6 +1955,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         while (true) {
           int32_t click = -1;
           uint32_t object_click = 0;
+          uint32_t adapter_object = 0;
+          int32_t adapter_position = -1;
+          int64_t adapter_id = -1;
+          uint32_t selection_object = 0;
+          int32_t selection_position = -1;
           uint32_t long_object = 0;
           uint32_t text_object = 0;
           std::string text;
@@ -1974,6 +1984,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             std::lock_guard<std::mutex> lk(g_session_state.mu);
             click = g_session_state.pending_click;
             object_click = g_session_state.pending_object_click;
+            adapter_object = g_session_state.pending_adapter_object;
+            adapter_position = g_session_state.pending_adapter_position;
+            adapter_id = g_session_state.pending_adapter_id;
+            selection_object = g_session_state.pending_selection_object;
+            selection_position = g_session_state.pending_selection_position;
             long_object = g_session_state.pending_long_object;
             text_object = g_session_state.pending_text_object;
             text.swap(g_session_state.pending_text);
@@ -1995,6 +2010,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             popup_index = g_session_state.pending_popup_index;
             g_session_state.pending_click = -1;
             g_session_state.pending_object_click = 0;
+            g_session_state.pending_adapter_object = 0;
+            g_session_state.pending_adapter_position = -1;
+            g_session_state.pending_adapter_id = -1;
+            g_session_state.pending_selection_object = 0;
+            g_session_state.pending_selection_position = -1;
             g_session_state.pending_long_object = 0;
             g_session_state.pending_text_object = 0;
             g_session_state.pending_seek_object = 0;
@@ -2019,6 +2039,18 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             std::string click_status = dexvm::bridge::InjectGuestObjectClick(&s, object_click);
             ProgressAppend("session click objectId=" + std::to_string(object_click) + ": " +
                            click_status);
+          } else if (adapter_object != 0) {
+            std::string click_status = dexvm::bridge::InjectGuestObjectAdapterClick(
+                &s, adapter_object, adapter_position, adapter_id);
+            ProgressAppend("session item-click objectId=" + std::to_string(adapter_object) +
+                           " position=" + std::to_string(adapter_position) + ": " +
+                           click_status);
+          } else if (selection_object != 0) {
+            std::string selection_status = dexvm::bridge::InjectGuestObjectAdapterSelection(
+                &s, selection_object, selection_position);
+            ProgressAppend("session selection objectId=" +
+                           std::to_string(selection_object) + " position=" +
+                           std::to_string(selection_position) + ": " + selection_status);
           } else if (click >= 0) {
             std::string click_status = dexvm::bridge::InjectGuestClick(&s, click);
             ProgressAppend("session click " + std::to_string(click) + ": " + click_status);

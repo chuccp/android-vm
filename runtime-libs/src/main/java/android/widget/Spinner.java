@@ -81,6 +81,15 @@ public class Spinner extends AdapterView<SpinnerAdapter> implements View.OnClick
         notifyItemSelected();
     }
 
+    public boolean onHostItemSelected(int position) {
+        SpinnerAdapter adapter = getAdapter();
+        if (adapter == null || position < 0 || position >= adapter.getCount()) {
+            return false;
+        }
+        setSelection(position);
+        return true;
+    }
+
     public int getSelectedItemPosition() {
         return this.mSelectedPosition;
     }

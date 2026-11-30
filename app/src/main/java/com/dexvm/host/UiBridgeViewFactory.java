@@ -37,6 +37,7 @@ final class UiBridgeViewFactory {
         if (cls.endsWith("EditText")) return new EditText(context);
         if (cls.endsWith("AutoCompleteTextView")) return new AutoCompleteTextView(context);
         if (cls.endsWith("CheckBox")) return new CheckBox(context);
+        if (cls.endsWith("RadioGroup")) return new HostRadioGroup(context);
         if (cls.endsWith("RadioButton")) return new RadioButton(context);
         if (cls.endsWith("ToggleButton")) return new ToggleButton(context);
         if (cls.endsWith("SeekBar")) return new SeekBar(context);
@@ -69,6 +70,9 @@ final class UiBridgeViewFactory {
         }
         if (cls.endsWith("VideoView")) return new VideoView(context);
         if (cls.endsWith("HorizontalScrollView")) return new HorizontalScrollView(context);
+        if (cls.endsWith("ListView")) return new HostListView(context);
+        if (cls.endsWith("GridView")) return new HostGridView(context);
+        if (cls.endsWith("Spinner")) return new HostSpinner(context);
         if (cls.endsWith("ScrollView")) {
             ScrollView scrollView = new ScrollView(context);
             scrollView.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {

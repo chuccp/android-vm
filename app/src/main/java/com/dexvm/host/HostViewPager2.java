@@ -16,7 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Host ViewPager2 whose pages are the materialized guest fragment views. */
-final class HostViewPager2 extends FrameLayout {
+final class HostViewPager2 extends FrameLayout implements GuestChildContainer {
     private final List<View> pages = new ArrayList<>();
     private final ViewPager2 pager;
     private final PageAdapter adapter;
@@ -45,12 +45,37 @@ final class HostViewPager2 extends FrameLayout {
         pager.setAdapter(adapter);
     }
 
-    void addGuestChild(View child, ViewGroup.LayoutParams params) {
+    @Override
+    public void addGuestChild(View child) {
         if (child.getParent() instanceof ViewGroup) {
             ((ViewGroup) child.getParent()).removeView(child);
         }
         pages.add(child);
         adapter.notifyItemInserted(pages.size() - 1);
+    }
+
+    @Override
+    public void removeGuestChild(View child) {
+        if (child.getParent() instanceof ViewGroup) {
+            ((ViewGroup) child.getParent()).removeView(child);
+        }
+        int index = pages.indexOf(child);
+        if (index >= 0) {
+            pages.remove(index);
+            adapter.notifyItemRemoved(index);
+        }
+    }
+
+    @Override
+    public void clearGuestChildren() {
+        int count = pages.size();
+        for (View page : pages) {
+            if (page.getParent() instanceof ViewGroup) {
+                ((ViewGroup) page.getParent()).removeView(page);
+            }
+        }
+        pages.clear();
+        if (count > 0) adapter.notifyItemRangeRemoved(0, count);
     }
 
     void applyCurrentItem(int index) {

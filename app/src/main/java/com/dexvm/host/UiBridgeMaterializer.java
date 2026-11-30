@@ -7,6 +7,8 @@ import static com.dexvm.host.UiBridgeProtocol.PATCH_ADD;
 import static com.dexvm.host.UiBridgeProtocol.PATCH_REMOVE;
 import static com.dexvm.host.UiBridgeProtocol.PATCH_UPDATE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ALPHA;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_ITEMS;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_SELECTION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BG_COLOR;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BOUNDS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_CHECKED;
@@ -14,7 +16,9 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_DATE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_DRAWER_OPEN;
 import static com.dexvm.host.UiBridgeProtocol.PROP_GRAVITY;
 import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_CLICK;
+import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_ITEM_CLICK;
 import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_LONG_CLICK;
+import static com.dexvm.host.UiBridgeProtocol.PROP_GRID_COLUMNS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_BYTES;
 import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_RESOURCE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_GRAVITY;
@@ -31,6 +35,7 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_PAGER_ITEM;
 import static com.dexvm.host.UiBridgeProtocol.PROP_PADDING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_PROGRESS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_RATING;
+import static com.dexvm.host.UiBridgeProtocol.PROP_RADIO_CHECKED_ID;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SUBTITLE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SUGGESTIONS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT;
@@ -71,6 +76,7 @@ import android.view.Menu;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
+import android.widget.AdapterView;
 import android.widget.AutoCompleteTextView;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -324,6 +330,11 @@ public final class UiBridgeMaterializer {
     private void rebuild(List<Node> list) {
         // 清旧树
         for (View v : views.values()) {
+            if (v instanceof GuestChildContainer) {
+                ((GuestChildContainer) v).clearGuestChildren();
+            }
+        }
+        for (View v : views.values()) {
             if (v.getParent() instanceof ViewGroup) {
                 ((ViewGroup) v.getParent()).removeView(v);
             }
@@ -515,18 +526,16 @@ public final class UiBridgeMaterializer {
             return;
         }
         ViewGroup group = (ViewGroup) parent;
-        if (group instanceof HostRecyclerView) {
-            ((HostRecyclerView) group).addGuestChild(child,
-                    new ViewGroup.MarginLayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (group instanceof HostSpinner) {
+            // Spinner is populated from its adapter projection; the guest selected
+            // row is semantic detail rather than a second child of the dropdown.
             return;
         }
-        if (group instanceof HostViewPager2) {
-            ((HostViewPager2) group).addGuestChild(child,
-                    new ViewGroup.MarginLayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT));
+        if (group instanceof HostRadioGroup) {
+            child.setId(node.guestViewId);
+        }
+        if (group instanceof GuestChildContainer) {
+            ((GuestChildContainer) group).addGuestChild(child);
             return;
         }
         // DrawerLayout：内容子项 match_parent，抽屉子项按 guest 窄宽 + 左缘
@@ -566,6 +575,9 @@ public final class UiBridgeMaterializer {
         // 文本节点被 guest 压成 <8px 高（自定义 Tab/搜索栏的中间态）时，绝对
         // 几何会把文字裁成一条线；改交宿主按文本自量（wrap_content）。
         if (absolute && h < 8 && child instanceof TextView) absolute = false;
+        // RadioGroup 的 guest 行高贴近文本框，宿主 RadioButton 有最小触控尺寸；
+        // 固定 guest 高度会裁掉第三项，交由 LinearLayout 按真实子项自量。
+        if (absolute && child instanceof HostRadioGroup) absolute = false;
         ViewGroup.MarginLayoutParams lp;
         if (absolute) {
             // guest bounds 为父容器相对坐标（AOSP View.mLeft/mTop 口径）：
@@ -605,6 +617,10 @@ public final class UiBridgeMaterializer {
                     : weightedLinear && gw == 0 ? 0 : lpDimension(gw, mw);
             int lh = measuredCollapsedH ? 0
                     : weightedLinear && gh == 0 ? 0 : lpDimension(gh, mh);
+            if (child instanceof HostRadioGroup) {
+                lw = lpDimension(gw, mw);
+                lh = ViewGroup.LayoutParams.WRAP_CONTENT;
+            }
             lp = new ViewGroup.MarginLayoutParams(lw, lh);
             if (margins != null) {
                 lp.leftMargin = Math.max(margins.rect[0], 0);
@@ -1018,6 +1034,25 @@ public final class UiBridgeMaterializer {
                 ((HostViewPager2) v).applyCurrentItem(pagerItem.asInt());
             }
         }
+        if (v instanceof HostRadioGroup) {
+            Prop checkedId = node.prop(PROP_RADIO_CHECKED_ID);
+            if (checkedId != null) {
+                ((HostRadioGroup) v).applyCheckedId(checkedId.asInt());
+            }
+        }
+        if (v instanceof HostGridView) {
+            Prop columns = node.prop(PROP_GRID_COLUMNS);
+            if (columns != null) ((HostGridView) v).applyColumns(columns.asInt());
+        }
+        if (v instanceof HostSpinner) {
+            HostSpinner spinner = (HostSpinner) v;
+            Prop items = node.prop(PROP_ADAPTER_ITEMS);
+            Prop selection = node.prop(PROP_ADAPTER_SELECTION);
+            spinner.applyItems(items != null ? items.s : "",
+                    selection != null ? selection.asInt() : 0);
+            spinner.setGuestSelectionListener(
+                    position -> dispatchAdapterSelection(node.objectId, position));
+        }
         if (v instanceof UiBridgeHostLayouts.Linear) {
             Prop g = node.prop(PROP_GRAVITY);
             if (g != null) ((UiBridgeHostLayouts.Linear) v).gravityProp = g.asInt();
@@ -1080,6 +1115,22 @@ public final class UiBridgeMaterializer {
         wireRatingBackflow(v, objectId);
         wireLongClick(v, node, objectId);
         wireDrawerBackflow(v, objectId);
+        if (v instanceof HostSpinner) {
+            return;
+        }
+        if (v instanceof AdapterView) {
+            Prop hasItemClick = node.prop(PROP_HAS_ITEM_CLICK);
+            Prop hasClick = node.prop(PROP_HAS_CLICK);
+            final AdapterView<?> adapterView = (AdapterView<?>) v;
+            if ((hasItemClick != null && hasItemClick.asInt() != 0)
+                    || (hasClick != null && hasClick.asInt() != 0)) {
+                adapterView.setOnItemClickListener((parent, view, position, id) ->
+                        dispatchAdapterClick(objectId, position, id));
+            } else {
+                adapterView.setOnItemClickListener(null);
+            }
+            return;
+        }
         Prop hasClick = node.prop(PROP_HAS_CLICK);
         if (hasClick == null || hasClick.asInt() == 0) {
             // AOSP 命中语义：没有 click listener 的 View 不消费触摸。此前对
@@ -1109,6 +1160,28 @@ public final class UiBridgeMaterializer {
                 Log.i(TAG, "host click objectId=" + objectId + " -> " + status);
             }
         });
+    }
+
+    private static void dispatchAdapterClick(int objectId, int position, long id) {
+        String status;
+        try {
+            status = NativeBridge.nativeDispatchViewAdapter(objectId, position, id);
+        } catch (Throwable t) {
+            status = "error: " + t;
+        }
+        Log.i(TAG, "host item-click objectId=" + objectId + " position=" + position
+                + " -> " + status);
+    }
+
+    private static void dispatchAdapterSelection(int objectId, int position) {
+        String status;
+        try {
+            status = NativeBridge.nativeDispatchViewAdapterSelection(objectId, position);
+        } catch (Throwable t) {
+            status = "error: " + t;
+        }
+        Log.i(TAG, "host adapter-selection objectId=" + objectId + " position=" + position
+                + " -> " + status);
     }
 
     /** EditText 键入回灌：宿主文本变化 -> guest setText（内建再通知 TextWatcher）。 */
@@ -1261,7 +1334,10 @@ public final class UiBridgeMaterializer {
                     // 同一 objectId 重加（快照/patch 交叠）：先摘掉旧视图，
                     // 否则旧实例留在父容器里与新实例重叠（位置/点击错乱根因）。
                     View prev = views.get(op.objectId);
+                    Node prevNode = nodes.get(op.objectId);
                     if (prev != null) {
+                        removeFromGuestParent(prev,
+                                prevNode != null ? prevNode.parentId : op.parentId);
                         if (prev.getParent() instanceof ViewGroup) {
                             ((ViewGroup) prev.getParent()).removeView(prev);
                         }
@@ -1317,7 +1393,8 @@ public final class UiBridgeMaterializer {
                 }
                 case PATCH_REMOVE: {
                     View v = views.remove(op.objectId);
-                    nodes.remove(op.objectId);
+                    Node removedNode = nodes.remove(op.objectId);
+                    if (removedNode != null) removeFromGuestParent(v, removedNode.parentId);
                     if (v != null && v.getParent() instanceof ViewGroup) {
                         ((ViewGroup) v.getParent()).removeView(v);
                     }
@@ -1369,12 +1446,20 @@ public final class UiBridgeMaterializer {
                         int w = bounds.rect[2] - bounds.rect[0];
                         int h = bounds.rect[3] - bounds.rect[1];
                         if (w > 0 && h > 0) {
-                            // 父容器相对坐标：bounds.left/top 即宿主 margin。
-                            nl = bounds.rect[0];
-                            nt = bounds.rect[1];
-                            nw = w;
-                            nh = h;
-                            absoluteViews.put(v, Boolean.TRUE);
+                            if (v instanceof HostRadioGroup) {
+                                nl = lp.leftMargin;
+                                nt = lp.topMargin;
+                                nw = w;
+                                nh = ViewGroup.LayoutParams.WRAP_CONTENT;
+                                absoluteViews.remove(v);
+                            } else {
+                                // 父容器相对坐标：bounds.left/top 即宿主 margin。
+                                nl = bounds.rect[0];
+                                nt = bounds.rect[1];
+                                nw = w;
+                                nh = h;
+                                absoluteViews.put(v, Boolean.TRUE);
+                            }
                         } else {
                             Prop glp = node.prop(PROP_LAYOUT_PARAMS);
                             Prop measured = node.prop(PROP_MEASURED);
@@ -1422,6 +1507,14 @@ public final class UiBridgeMaterializer {
                     Log.w(TAG, "unknown patch op " + op.op);
                     break;
             }
+        }
+    }
+
+    private void removeFromGuestParent(View child, int parentId) {
+        if (child == null) return;
+        View parent = views.get(parentId);
+        if (parent instanceof GuestChildContainer) {
+            ((GuestChildContainer) parent).removeGuestChild(child);
         }
     }
 

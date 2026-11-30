@@ -127,6 +127,8 @@ public final class NativeBridge {
      * guest View 身份（与 mId 无关），无 id 的视图（mId==0）也能精确寻址。
      */
     public static native String nativeDispatchViewObjectClick(int objectId);
+    public static native String nativeDispatchViewAdapter(int objectId, int position, long id);
+    public static native String nativeDispatchViewAdapterSelection(int objectId, int position);
 
     /** 长按回灌：host 长按 -> objectId -> guest performLongClick/OnLongClickListener。 */
     public static native String nativeDispatchViewLongClick(int objectId);

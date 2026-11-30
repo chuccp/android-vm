@@ -101,6 +101,11 @@ enum PropKey : uint16_t {
                               //            浮层卡片 + 外点关闭回灌
                               //            nativeDispatchPopupEvent(token,1,0)）
   kPropPagerItem = 39,        // kInt     — ViewPager2 current item
+  kPropRadioCheckedId = 40,   // kInt     — RadioGroup checked child id
+  kPropGridColumns = 41,      // kInt     — GridView column count
+  kPropHasItemClick = 42,     // kBool    — AdapterView item-click listener present
+  kPropAdapterItems = 43,     // kString  — adapter item labels (newline separated)
+  kPropAdapterSelection = 44, // kInt     — AdapterView selected position
 };
 
 struct PropValue {

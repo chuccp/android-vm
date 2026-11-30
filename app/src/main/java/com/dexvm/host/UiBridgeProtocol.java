@@ -51,6 +51,11 @@ final class UiBridgeProtocol {
     static final int PROP_TIME = 37;
     static final int PROP_WINDOW_POPUP_TOKEN = 38;
     static final int PROP_PAGER_ITEM = 39;
+    static final int PROP_RADIO_CHECKED_ID = 40;
+    static final int PROP_GRID_COLUMNS = 41;
+    static final int PROP_HAS_ITEM_CLICK = 42;
+    static final int PROP_ADAPTER_ITEMS = 43;
+    static final int PROP_ADAPTER_SELECTION = 44;
 
     static final int TYPE_INT = 1;
     static final int TYPE_FLOAT = 2;

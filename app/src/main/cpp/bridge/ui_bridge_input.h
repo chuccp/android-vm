@@ -31,6 +31,16 @@ std::string InjectGuestClick(dexvm::runtime::VMState* vm_state, int32_t view_id)
 //   "dispatched objectId=N listener=1/0" / "no-view objectId=N" / channel-ok …
 std::string InjectGuestObjectClick(dexvm::runtime::VMState* vm_state, uint32_t object_id);
 
+// AdapterView 行点击：host position/id -> guest OnItemClickListener；没有 item
+// listener 时回落到该 AdapterView 自身的点击语义（兼容现有 View 点击路径）。
+std::string InjectGuestObjectAdapterClick(dexvm::runtime::VMState* vm_state,
+                                         uint32_t object_id, int32_t position,
+                                         int64_t row_id);
+
+// AdapterView selection：host Spinner 下拉选中 -> guest setSelection/OnItemSelected.
+std::string InjectGuestObjectAdapterSelection(dexvm::runtime::VMState* vm_state,
+                                             uint32_t object_id, int32_t position);
+
 // 长按回灌：objectId -> guest View.performLongClick()（派发登记的
 // OnLongClickListener.onLongClick(View)）。状态串：
 //   "dispatched objectId=N long=1/0" / "no-view objectId=N" / channel-ok …

@@ -974,6 +974,8 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         add(kPropHasClickListener, PropValue::Bool(HasGuestClickListener(view)));
         add(kPropHasLongClickListener, PropValue::Bool(HasGuestLongClickListener(view)));
+        add(kPropHasItemClick,
+            PropValue::Bool(ViewRef(view, "mOnItemClickListener") != nullptr));
         add(kPropGravity, PropValue::Int(ViewI(view, "mGravity")));
         int32_t image_res = ViewI(view, "mImageResource");
         ObjHeader* drawable = ViewRef(view, "mDrawable");
@@ -994,6 +996,24 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropProgress, PropValue::Int(ViewI(view, "mProgress")));
         if (FindField(view->klass, "mCurrentItem") != nullptr) {
           add(kPropPagerItem, PropValue::Int(ViewI(view, "mCurrentItem")));
+        }
+        if (FindField(view->klass, "mCheckedId") != nullptr) {
+          add(kPropRadioCheckedId, PropValue::Int(ViewI(view, "mCheckedId")));
+        }
+        if (FindField(view->klass, "mNumColumns") != nullptr) {
+          add(kPropGridColumns, PropValue::Int(ViewI(view, "mNumColumns")));
+        }
+        if (FindField(view->klass, "mSelectedPosition") != nullptr) {
+          int32_t selected_position = -1;
+          std::vector<std::string> adapter_items =
+              dexvm::runtime::ProjectGuestSpinnerItems(state, view, &selected_position);
+          std::string joined_items;
+          for (size_t i = 0; i < adapter_items.size(); i++) {
+            if (i != 0) joined_items.push_back('\n');
+            joined_items += adapter_items[i];
+          }
+          add(kPropAdapterItems, PropValue::String(std::move(joined_items)));
+          add(kPropAdapterSelection, PropValue::Int(selected_position));
         }
         // RatingBar：rating/numStars（宿主原生星级拖拽回灌）。
         if (FindField(view->klass, "mRating") != nullptr) {

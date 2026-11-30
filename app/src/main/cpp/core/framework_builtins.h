@@ -25,6 +25,11 @@ struct VObject;
 // 须在 RegisterBuiltins 之后调用（依赖 Object/String/异常类）。
 void RegisterFrameworkBuiltins(ClassLinker* linker);
 
+// Projects a guest Adapter's visible item labels and selected position for the
+// host Spinner bridge. Supports any adapter implementing getCount/getItem.
+std::vector<std::string> ProjectGuestSpinnerItems(VMState& state, VObject* view,
+                                                 int32_t* selected_position);
+
 // boot dex 装载后的 lib 类 API 补桩第二遍（RegisterFrameworkBuiltins 首遍时
 // lib 类尚未 Findable；缺方法否则在真实 app 首现即 NoSuchMethodError）。
 void ApplyFrameworkApiStubs(ClassLinker* linker);

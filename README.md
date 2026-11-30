@@ -221,25 +221,28 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
 
 - `ViewNode`：`HostHandle{object_id, kind}`、guest viewId、类名、父/子索引、
   `Prop` 列表、children。
-- 属性（`PropKey`，1–39）：text、visibility、bounds、padding、textSize/textColor、
+- 属性（`PropKey`，1–44）：text、visibility、bounds、padding、textSize/textColor、
   backgroundColor、alpha、scroll、measured、layoutParams、hasClickListener、
   translation、gravity、imageResource/imageBytes、progress、video path/seek/playing、
   layout gravity/orientation/margins/weight/kind、windowDim、checked、
   hasLongClickListener、rating/numStars、drawerOpen、subtitle/navClick/menuItems、
-  suggestions、date/time、windowPopupToken、ViewPager2 current item。
+  suggestions、date/time、windowPopupToken、ViewPager2 current item、
+  RadioGroup checked id、GridView columns、AdapterView item-click presence、
+  Spinner adapter items/selection。
 - `HostObjectKind` 预留：`kView`（已实现）、`kWindow`、`kContextService`、
   `kResource`——同一句柄/属性/patch 骨架可扩展非 View framework 对象。
 - `DrawCommand`：save/restore、translate、matrix、clip、fillRect、drawText、
   drawBitmap、drawLine、drawCircle、frameBegin（缝 A 绘制命令流）。
 - 宿主物化映射：TextView/ImageView/Button/ImageButton/EditText/AutoCompleteTextView/
-  CheckBox/RadioButton/ToggleButton/Switch/CheckedTextView/SeekBar/RatingBar/
+  CheckBox/RadioGroup/RadioButton/ToggleButton/Switch/CheckedTextView/SeekBar/RatingBar/
   ProgressBar/ListView/GridView/Spinner/ScrollView/LinearLayout/FrameLayout/
   RelativeLayout/Toolbar/DrawerLayout（androidx）/DatePicker/TimePicker/VideoView
   等映射为真控件；APK 内图片字节直接交宿主解码。
 - 窗口类叠加（多根快照）：Dialog 内容根带 `kPropWindowDim`（宿主加 dim 遮罩）；
   PopupWindow 内容根带 `kPropWindowPopupToken`（宿主 elevation 浮层卡片 +
   透明外点关闭层）。
-- 交互回灌：点击/长按/文本/SeekBar/Rating/Drawer/MenuClick/Date-Time 字段经
+- 交互回灌：点击/AdapterView item click/Spinner selection/长按/文本/SeekBar/
+  Rating/Drawer/MenuClick/Date-Time 字段经
   `nativeDispatchView*` 按 objectId 回灌；PopupMenu 菜单项与外点关闭经
   `nativeDispatchPopupEvent(token, kind, index)` 回灌；Toast 经宿主真 Toast 呈现。
 

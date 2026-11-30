@@ -86,7 +86,7 @@
   i18n、RTL 和 `minSdk=31` 下不可达的 API 检查。
 
 本次只处理可不改变探测语义的权限标注、Manifest debug 模式、Drawer 常量、
-SDK_INT 死分支与 locale 明确化。最终为 **0 errors / 12 warnings**；剩余 warning
+SDK_INT 死分支与 locale 明确化。最终为 **0 errors / 18 warnings**；剩余 warning
 均为兼容 fallback、SDK/Gradle 版本、硬件标识、backup/icon 和 i18n 等独立议题。
 
 ## 3. 当前核心架构问题
@@ -858,7 +858,15 @@ Android 暴露的唯一 shared library。
   RecyclerView/ViewPager2 容器，当前页经 `kPropPagerItem` 同步。
 - ViewPager2 初始化补齐内部 `RecyclerViewImpl` 的 ViewGroup 不变量，避免
   “ViewPager2 does not support direct child views” 中断 Fragment 页创建。
-- Lint 错误从 13 降到 0；剩余 12 个 warning 均为独立兼容/本地化/元数据议题。
+- RadioGroup 使用宿主原生互斥组，checked id 与 `mChecked` 双向同步；ListView、
+  GridView 使用真实 AdapterView，行点击携带 position/id 回灌 guest
+  `OnItemClickListener`，Grid 列数经 `kPropGridColumns` 同步。
+- Spinner 投影 guest adapter 的条目标签和选中位置，宿主使用真实下拉选择器；
+  选择项回灌 guest `Spinner.setSelection`/`OnItemSelectedListener`。自定义宿主
+  容器统一实现 `GuestChildContainer` 的 add/remove/clear 生命周期，保证全量与
+  patch 更新不会残留旧行或重复页面。
+- Lint 错误从 13 降到 0；剩余 18 个 warning 均为依赖版本、本地化、权限/标识和
+  元数据等独立议题。
 
 ### 11.2 验证结果
 
@@ -868,7 +876,7 @@ Android 暴露的唯一 shared library。
 | `:app:externalNativeBuildDebug` | PASS，强制 unused 检查无报告 |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
-| `:app:lintDebug` | PASS，0 errors / 12 warnings |
+| `:app:lintDebug` | PASS，0 errors / 18 warnings |
 | `tools/core_tests.sh` | ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/render_tests.sh` | ALL PASS |
