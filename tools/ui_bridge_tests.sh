@@ -82,11 +82,32 @@ echo "host apk: $HOST_APK"
 
 echo "==== adb install + launch ===="
 "$ADB" -s "$DEVICE_SERIAL" install -r "$HOST_APK" >/dev/null
+"$ADB" -s "$DEVICE_SERIAL" shell run-as com.dexvm.host mkdir -p files/apps
+if ! "$ADB" -s "$DEVICE_SERIAL" shell run-as com.dexvm.host \
+    sh -c 'ls files/apps/*.apk >/dev/null 2>&1'; then
+  "$ADB" -s "$DEVICE_SERIAL" push "$TARGET_APK" /data/local/tmp/target-app-debug.apk >/dev/null
+  "$ADB" -s "$DEVICE_SERIAL" shell run-as com.dexvm.host \
+    cp /data/local/tmp/target-app-debug.apk files/apps/Minimal-Android.apk
+fi
 "$ADB" -s "$DEVICE_SERIAL" logcat -c || true
+"$ADB" -s "$DEVICE_SERIAL" shell am force-stop com.dexvm.host
 "$ADB" -s "$DEVICE_SERIAL" shell am start -n com.dexvm.host/.MainActivity >/dev/null
 sleep 3
-# 桌面 launcher：点「Minimal Android」（target-app 导入格）打开 guest 会话
-"$ADB" -s "$DEVICE_SERIAL" shell input tap 73 166
+# 桌面 launcher：按 uiautomator 实际 bounds 点击 target-app 条目。
+"$ADB" -s "$DEVICE_SERIAL" shell uiautomator dump /sdcard/app_grid.xml >/dev/null 2>&1
+APP_XML="$("$ADB" -s "$DEVICE_SERIAL" shell cat /sdcard/app_grid.xml)"
+APP_BOUNDS="$(printf '%s' "$APP_XML" | sed 's/></>\n</g' |
+  grep 'text="Minimal Android"' | head -1 |
+  sed -E 's/.*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]".*/\1 \2 \3 \4/')"
+if [ -z "$APP_BOUNDS" ]; then
+  echo "ui_bridge_tests: target app tile not found after import" >&2
+  exit 1
+fi
+read -r LEFT TOP RIGHT BOTTOM <<EOF
+$APP_BOUNDS
+EOF
+"$ADB" -s "$DEVICE_SERIAL" shell input tap \
+  "$(( (LEFT + RIGHT) / 2 ))" "$(( (TOP + BOTTOM) / 2 ))"
 
 echo "==== 等待 guest 首帧物化（会话模式，最多 90s） ===="
 DUMP_FLAT=""
@@ -95,7 +116,7 @@ for _ in $(seq 1 30); do
   "$ADB" -s "$DEVICE_SERIAL" shell uiautomator dump /sdcard/ui_bridge_win.xml >/dev/null 2>&1
   DUMP="$("$ADB" -s "$DEVICE_SERIAL" shell cat /sdcard/ui_bridge_win.xml)"
   DUMP_FLAT="$(echo "$DUMP" | tr -d '\r')"
-  if echo "$DUMP_FLAT" | grep -q "XML Runtime Layout"; then
+  if echo "$DUMP_FLAT" | grep -q "DexVM Gallery"; then
     break
   fi
 done
@@ -111,8 +132,8 @@ check_dump() {
   fi
 }
 DUMP_FAIL=0
-# 资源布局直跑线首帧（runtime_primary.xml 膨胀后的真实 guest 文本）
-check_dump "XML Runtime Layout" || DUMP_FAIL=1
+# Gallery 首帧（runtime_primary.xml 膨胀后的真实 guest 文本）
+check_dump "DexVM Gallery" || DUMP_FAIL=1
 # 宿主物化出的真 TextView 类名（uiautomator class 属性）
 check_dump "android.widget.TextView" || DUMP_FAIL=1
 # 物化器日志（rev/patch/dirty）
@@ -153,8 +174,8 @@ echo "tap $TAP_XY"
 sleep 2
 CLICK_LOG="$("$ADB" -s "$DEVICE_SERIAL" logcat -d -s DexVmUiBridge:I)"
 echo "$CLICK_LOG" | tail -5
-if echo "$CLICK_LOG" | grep -q "host click viewId="; then
-  echo "PASS: host click reached bridge channel (viewId -> native)"
+if echo "$CLICK_LOG" | grep -q "host click objectId="; then
+  echo "PASS: host click reached bridge channel (objectId -> native)"
 else
   echo "FAIL: no host click log (DexVmUiBridge)" >&2
   exit 1

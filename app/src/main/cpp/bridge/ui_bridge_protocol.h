@@ -2,7 +2,7 @@
 // draw 命令流的协议数据形、序列化、revision 管理与 viewId 映射。
 //
 // 通用 framework 桥接形态预留（View 只是第一类）：
-//   HostHandle = {session_generation, object_id, kind}——kind 打头为 kView，
+//   HostHandle = {object_id, kind}——kind 当前为 kView，
 //   后续 Context 服务/Window/资源等非 View framework 对象复用同一句柄/属性/patch
 //   编码（PropValue 泛型值 + PropKey 扩展点），无需改协议骨架。
 //
@@ -11,7 +11,7 @@
 //              | u32 revision | u32 snapshot_bytes | u32 draw_bytes
 //              | snapshot 段 | draw 段
 //   kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision -> revision）
-// 本 TU 零外部依赖面（除 core 字段读取约定）；宿主物化器（Java）按同形解析。
+// Host presenter 声明依赖 VM 对象类型；宿主物化器（Java）按同一线格式解析。
 #pragma once
 
 #include <cstdint>
@@ -27,10 +27,7 @@ namespace dexvm::bridge {
 // ---- 通用宿主对象句柄（framework 桥接通用形）----
 
 enum class HostObjectKind : uint8_t {
-  kView = 1,           // android.view.View 族（P1 唯一实现类）
-  kWindow = 2,         // 预留：Window/WindowManager 面
-  kContextService = 3, // 预留：Context 服务桥（Clipboard/Vibrator/…）
-  kResource = 4,       // 预留：资源对象（TypedValue/Configuration/…）
+  kView = 1,  // android.view.View family; the only currently implemented kind.
 };
 
 struct HostHandle {
@@ -103,6 +100,7 @@ enum PropKey : uint16_t {
   kPropWindowPopupToken = 38, // kInt     — PopupWindow 叠加根身份（>0；宿主物化
                               //            浮层卡片 + 外点关闭回灌
                               //            nativeDispatchPopupEvent(token,1,0)）
+  kPropPagerItem = 39,        // kInt     — ViewPager2 current item
 };
 
 struct PropValue {

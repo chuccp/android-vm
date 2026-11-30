@@ -17,6 +17,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/dex/mutf8.cc" \
   "$CPP/dex/opcodes.cc" \
   "$ROOT/app/src/main/cpp/tests/core/interpreter_smoke.cc" \
+  -lz \
   -o "$OUT"
 
 exec "$OUT"

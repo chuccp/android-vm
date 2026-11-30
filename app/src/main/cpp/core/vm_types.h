@@ -10,7 +10,7 @@
 
 namespace dexvm::runtime {
 
-class VClass;
+struct VClass;
 struct VMethod;
 struct VField;
 

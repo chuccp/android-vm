@@ -44,7 +44,6 @@ constexpr uint32_t kPub = 0x1;
 constexpr uint32_t kPriv = 0x2;
 constexpr uint32_t kStatic = 0x8;
 constexpr uint32_t kFinal = 0x10;
-constexpr uint32_t kAbstract = 0x400;
 constexpr uint32_t kCtor = 0x10000;
 
 Value NetNoOp(VMState& state, VObject*, const Value*, size_t, bool* ok) {
@@ -227,20 +226,6 @@ VObject* NewConnectivityManager(VMState& state);
 // ---------------------------------------------------------------------------
 // NetworkInfo / State / DetailedState
 // ---------------------------------------------------------------------------
-
-Value NetEnumName(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  *ok = true;
-  Value r{};
-  r.ref = GetRefField(self, "name");
-  if (r.ref == nullptr) {
-    r.ref = NewString(state.linker, "UNKNOWN");
-  }
-  return r;
-}
-
-Value NetEnumToString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  return NetEnumName(state, self, args, n, ok);
-}
 
 Value NetworkInfoIsConnected(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   (void)state;

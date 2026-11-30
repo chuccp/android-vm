@@ -1218,25 +1218,6 @@ void SetIField(VObject* o, uint32_t off, int32_t v) {
   std::memcpy(o->field_data() + off, &slot, sizeof(slot));
 }
 
-namespace {
-int64_t GetLFieldBuiltin(VObject* o, uint32_t off) {
-  int64_t slot = 0;
-  std::memcpy(&slot, o->field_data() + off, sizeof(slot));
-  return slot;
-}
-
-void SetLFieldBuiltin(VObject* o, uint32_t off, int64_t v) {
-  std::memcpy(o->field_data() + off, &v, sizeof(v));
-}
-
-Value AtomicRefInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  if (n >= 1) AtomicSet(self, args[0].ref);
-  return Value{};
-}
-
-}  // namespace
 Value AtomicRefGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   (void)args;
@@ -1291,79 +1272,6 @@ Value AtomicRefCompareAndExchange(VMState& state, VObject* self, const Value* ar
   return r;
 }
 
-// updateAndGet/getAndUpdate/accumulateAndGet/getAndAccumulate（UnaryOperator/
-// BinaryOperator.apply 泛函面；CAS 循环单线程即单轮）。
-namespace {
-Value AtomicRefUpdateLoop(VMState& state, VObject* self, const Value* args, size_t n, bool* ok,
-                          bool return_old, bool accumulate) {
-  *ok = true;
-  Value r{};
-  VObject* fn = n >= 1 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  if (fn == nullptr) {
-    state.ThrowNew("Ljava/lang/NullPointerException;", "AtomicReference update fn == null");
-    *ok = false;
-    return r;
-  }
-  Value arg = {};
-  if (accumulate && n >= 2) arg = args[1];
-  for (int i = 0; i < 64; i++) {
-    ObjHeader* prev = AtomicGet(self);
-    Value p{};
-    p.ref = prev;
-    Value next{};
-    if (accumulate) {
-      Value fargs[2] = {p, arg};
-      if (!CallVirtual(state, fn, "apply", {"Ljava/lang/Object;", "Ljava/lang/Object;"},
-                       "Ljava/lang/Object;", fargs, 2, &next)) {
-        *ok = false;
-        return r;
-      }
-    } else {
-      if (!CallVirtual(state, fn, "apply", {"Ljava/lang/Object;"}, "Ljava/lang/Object;", &p, 1,
-                       &next)) {
-        *ok = false;
-        return r;
-      }
-    }
-    if (AtomicGet(self) == prev) {
-      AtomicSet(self, next.ref);
-      r = return_old ? p : next;
-      return r;
-    }
-  }
-  state.ThrowNew("Ljava/lang/RuntimeException;", "AtomicReference update loop overflow");
-  *ok = false;
-  return r;
-}
-
-Value AtomicRefUpdateAndGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  return AtomicRefUpdateLoop(state, self, args, n, ok, /*return_old=*/false, /*accumulate=*/false);
-}
-
-Value AtomicRefGetAndUpdate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  return AtomicRefUpdateLoop(state, self, args, n, ok, /*return_old=*/true, /*accumulate=*/false);
-}
-
-Value AtomicRefAccumulateAndGet(VMState& state, VObject* self, const Value* args, size_t n,
-                                bool* ok) {
-  return AtomicRefUpdateLoop(state, self, args, n, ok, /*return_old=*/false, /*accumulate=*/true);
-}
-
-Value AtomicRefGetAndAccumulate(VMState& state, VObject* self, const Value* args, size_t n,
-                                bool* ok) {
-  return AtomicRefUpdateLoop(state, self, args, n, ok, /*return_old=*/true, /*accumulate=*/true);
-}
-
-// AtomicBoolean / AtomicLong（同族：RxJava 等库以之为基类；OpenJDK 参考实现走
-// VarHandle——内建轻量面。value@0 槽；单线程 CAS）。
-Value AtomicBoolInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  if (n >= 1) SetIField(self, 0, args[0].i != 0 ? 1 : 0);
-  return Value{};
-}
-
-}  // namespace
 Value AtomicBoolGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   (void)args;
@@ -1419,130 +1327,6 @@ Value AtomicBoolCompareAndExchange(VMState& state, VObject* self, const Value* a
 }
 
 namespace {
-Value AtomicLongInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  if (n >= 1) SetLFieldBuiltin(self, 0, args[0].l);
-  return Value{};
-}
-
-Value AtomicLongGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  r.l = GetLFieldBuiltin(self, 0);
-  return r;
-}
-
-Value AtomicLongSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  SetLFieldBuiltin(self, 0, n >= 1 ? args[0].l : 0);
-  return Value{};
-}
-
-Value AtomicLongGetAndSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.l = GetLFieldBuiltin(self, 0);
-  SetLFieldBuiltin(self, 0, n >= 1 ? args[0].l : 0);
-  return r;
-}
-
-Value AtomicLongCompareAndSet(VMState& state, VObject* self, const Value* args, size_t n,
-                              bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  int64_t expect = n >= 1 ? args[0].l : 0;
-  int64_t update = n >= 2 ? args[1].l : 0;
-  r.i = 0;
-  if (GetLFieldBuiltin(self, 0) == expect) {
-    SetLFieldBuiltin(self, 0, update);
-    r.i = 1;
-  }
-  return r;
-}
-
-Value AtomicLongCompareAndExchange(VMState& state, VObject* self, const Value* args, size_t n,
-                                   bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  int64_t old = GetLFieldBuiltin(self, 0);
-  int64_t expect = n >= 1 ? args[0].l : 0;
-  int64_t update = n >= 2 ? args[1].l : 0;
-  if (old == expect) SetLFieldBuiltin(self, 0, update);
-  r.l = old;
-  return r;
-}
-
-Value AtomicLongGetAndAdd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  int64_t old = GetLFieldBuiltin(self, 0);
-  SetLFieldBuiltin(self, 0, old + (n >= 1 ? args[0].l : 0));
-  r.l = old;
-  return r;
-}
-
-Value AtomicLongAddAndGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  *ok = true;
-  Value r = AtomicLongGetAndAdd(state, self, args, n, ok);
-  if (*ok) r.l += (n >= 1 ? args[0].l : 0);
-  return r;
-}
-
-Value AtomicLongIncrement(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  int64_t v = GetLFieldBuiltin(self, 0) + 1;
-  SetLFieldBuiltin(self, 0, v);
-  r.l = v;
-  return r;
-}
-
-Value AtomicLongDecrement(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  *ok = true;
-  Value r = AtomicLongIncrement(state, self, args, n, ok);
-  if (*ok) r.l -= 2;
-  if (*ok) SetLFieldBuiltin(self, 0, r.l);
-  return r;
-}
-
-Value AtomicLongGetAndIncrement(VMState& state, VObject* self, const Value* args, size_t n,
-                                bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  int64_t old = GetLFieldBuiltin(self, 0);
-  SetLFieldBuiltin(self, 0, old + 1);
-  r.l = old;
-  return r;
-}
-
-Value AtomicLongGetAndDecrement(VMState& state, VObject* self, const Value* args, size_t n,
-                                bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  int64_t old = GetLFieldBuiltin(self, 0);
-  SetLFieldBuiltin(self, 0, old - 1);
-  r.l = old;
-  return r;
-}
-
 // AtomicReferenceArray（RxJava 基类面；array 字段 @0 = [Ljava/lang/Object;）
 VArray* AtomicArrData(VObject* self) {
   VArray* a = nullptr;
@@ -1562,42 +1346,6 @@ void AtomicArrStore(VArray* a, int32_t i, ObjHeader* v) {
   if (a != nullptr && i >= 0 && i < a->length) {
     std::memcpy(a->data() + static_cast<size_t>(i) * 8, &v, sizeof(v));
   }
-}
-
-Value AtomicArrInitLen(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  *ok = true;
-  int32_t len = n >= 1 ? args[0].i : 0;
-  VClass* obj = state.linker->FindClass("Ljava/lang/Object;");
-  VClass* arr_cls = obj != nullptr ? state.linker->FindArrayClass(obj) : nullptr;
-  VArray* a = arr_cls != nullptr ? state.linker->AllocArray(arr_cls, len) : nullptr;
-  if (a == nullptr) {
-    ThrowOOM(state, "AtomicReferenceArray alloc failed");
-    *ok = false;
-    return Value{};
-  }
-  std::memcpy(self->field_data(), &a, sizeof(a));
-  return Value{};
-}
-
-Value AtomicArrInitArr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  *ok = true;
-  VArray* src = n >= 1 ? reinterpret_cast<VArray*>(args[0].ref) : nullptr;
-  if (src == nullptr) {
-    state.ThrowNew("Ljava/lang/NullPointerException;", "AtomicReferenceArray: array == null");
-    *ok = false;
-    return Value{};
-  }
-  VClass* obj = state.linker->FindClass("Ljava/lang/Object;");
-  VClass* arr_cls = obj != nullptr ? state.linker->FindArrayClass(obj) : nullptr;
-  VArray* a = arr_cls != nullptr ? state.linker->AllocArray(arr_cls, src->length) : nullptr;
-  if (a == nullptr) {
-    ThrowOOM(state, "AtomicReferenceArray alloc failed");
-    *ok = false;
-    return Value{};
-  }
-  for (int32_t i = 0; i < src->length; i++) AtomicArrStore(a, i, AtomicArrLoad(src, i));
-  std::memcpy(self->field_data(), &a, sizeof(a));
-  return Value{};
 }
 
 }  // namespace
@@ -1644,19 +1392,6 @@ Value AtomicArrCompareAndSet(VMState& state, VObject* self, const Value* args, s
   return r;
 }
 
-namespace {
-Value AtomicArrLength(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  VArray* a = AtomicArrData(self);
-  r.i = a != nullptr ? a->length : 0;
-  return r;
-}
-
-}  // namespace
 Value AtomicArrCompareAndExchange(VMState& state, VObject* self, const Value* args, size_t n,
                                   bool* ok) {
   (void)state;

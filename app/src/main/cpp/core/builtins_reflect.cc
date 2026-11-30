@@ -38,7 +38,7 @@
 #include <arpa/inet.h>
 
 #include "core/exception.h"
-#include "core/framework_builtins_internal.h"  // NewLibObject（lib 组合缝）
+#include "core/lib_object_factory.h"
 
 #if defined(__ANDROID__)
 #include <android/log.h>

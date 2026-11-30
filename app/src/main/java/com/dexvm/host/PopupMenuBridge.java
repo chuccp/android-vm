@@ -10,7 +10,6 @@ import android.widget.PopupMenu;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -32,6 +31,7 @@ public final class PopupMenuBridge {
     private static final String TAG = "DexVmPopup";
 
     private static Thread sThread;
+    private static final Map<Integer, PopupMenu> sMenus = new HashMap<>();
 
     private PopupMenuBridge() {
     }
@@ -46,46 +46,43 @@ public final class PopupMenuBridge {
         if (sThread != null || context == null || resolver == null) return;
         Context app = context.getApplicationContext();
         final Context ctx = app != null ? app : context;
-        sThread = new Thread(() -> run(ctx, resolver), "dexvm-popup");
-        sThread.setDaemon(true);
-        sThread.start();
+        final Handler main = new Handler(Looper.getMainLooper());
+        sThread = BridgePump.start("dexvm-popup", NativeBridge::nativePopupTake,
+                request -> dispatch(ctx, resolver, main, sMenus, request));
     }
 
-    private static void run(Context ctx, Resolver resolver) {
-        final Handler main = new Handler(Looper.getMainLooper());
-        final Map<Integer, PopupMenu> menus = new HashMap<>();
-        while (true) {
-            byte[] req;
-            try {
-                req = NativeBridge.nativePopupTake();
-            } catch (Throwable t) {
-                // VM 线程尚未就绪/已退出：退避后重试，桥线程常驻。
+    static void dismissAll() {
+        Handler main = new Handler(Looper.getMainLooper());
+        main.post(() -> {
+            for (PopupMenu menu : sMenus.values()) {
                 try {
-                    Thread.sleep(500);
-                } catch (InterruptedException e) {
-                    return;
+                    menu.dismiss();
+                } catch (Throwable ignored) {
                 }
-                continue;
             }
-            if (req == null) continue;
-            try {
-                ByteBuffer b = ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN);
-                int kind = b.getInt();
-                int anchorViewId = b.getInt();
-                int token = b.getInt();
-                String titles = readStr(b);
-                if (kind == 1) {
-                    main.post(() -> {
-                        PopupMenu m = menus.remove(token);
-                        if (m != null) m.dismiss();
-                    });
-                    continue;
-                }
-                final String[] items = titles.isEmpty() ? new String[0] : titles.split("\n", -1);
-                main.post(() -> showMenu(ctx, resolver, menus, token, anchorViewId, items));
-            } catch (Throwable t) {
-                Log.w(TAG, "dispatch failed", t);
+            sMenus.clear();
+        });
+    }
+
+    private static void dispatch(Context ctx, Resolver resolver, Handler main,
+                                 Map<Integer, PopupMenu> menus, byte[] req) {
+        try {
+            ByteBuffer b = ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN);
+            int kind = b.getInt();
+            int anchorViewId = b.getInt();
+            int token = b.getInt();
+            String titles = BridgeBufferReader.readUtf8(b);
+            if (kind == 1) {
+                main.post(() -> {
+                    PopupMenu menu = menus.remove(token);
+                    if (menu != null) menu.dismiss();
+                });
+                return;
             }
+            final String[] items = titles.isEmpty() ? new String[0] : titles.split("\n", -1);
+            main.post(() -> showMenu(ctx, resolver, menus, token, anchorViewId, items));
+        } catch (Throwable t) {
+            Log.w(TAG, "dispatch failed", t);
         }
     }
 
@@ -142,12 +139,4 @@ public final class PopupMenuBridge {
                 + " items=" + items.length);
     }
 
-    private static String readStr(ByteBuffer b) {
-        if (b.remaining() < 4) return "";
-        int len = b.getInt();
-        if (len < 0 || len > b.remaining()) return "";
-        byte[] bytes = new byte[len];
-        b.get(bytes);
-        return new String(bytes, StandardCharsets.UTF_8);
-    }
 }

@@ -1,6 +1,6 @@
 // Guest framework 内建类 registrar（瘦身后）：共享助手 + RegisterFrameworkBuiltins
 // 注册聚合 + Context/Resources seam 公开面 + 消息泵入口。各语义面实现按 A 档分组
-// 拆分到 core/framework_os.cc / framework_app.cc / framework_view.cc（纯移动重构，
+// 拆分到 framework_os/view/activity/content/resources 等职责编译单元（纯移动重构，
 // 行为不变）。跨 TU 共享面声明见 core/framework_builtins_internal.h。
 
 #include "core/framework_builtins.h"
@@ -36,7 +36,7 @@
 
 namespace dexvm::runtime {
 
-// Window callback 侧表复位（framework_app.cc 实现体；builtins_internal.h 同名
+// Window callback 侧表复位（framework_activity_window.cc 实现体；builtins_internal.h 同名
 // 声明不重复引入——kAcc* 常量会二义）
 void ResetWindowCallbacks();
 
@@ -164,17 +164,6 @@ void SetFField(VObject* o, uint32_t off, float v) {
   std::memcpy(o->field_data() + off, &slot, sizeof(slot));
 }
 
-namespace {
-float GetFField(VObject* o, uint32_t off) {
-  uint64_t slot = 0;
-  std::memcpy(&slot, o->field_data() + off, sizeof(slot));
-  float v = 0;
-  std::memcpy(&v, &slot, sizeof(v));
-  return v;
-}
-
-// 数组元素（8 字节槽；引用按原始指针存取，同 AllocArray 布局）。
-}  // namespace
 ObjHeader* GetArrRef(VArray* a, int32_t i) {
   ObjHeader* v = nullptr;
   std::memcpy(&v, a->data() + static_cast<size_t>(i) * 8, sizeof(v));
@@ -3000,7 +2989,7 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
                        {"Landroid/text/TextWatcher;"}, "V", pub, TextViewRemoveTextWatcher);
     AddIntrinsicMethod(text_view, "setText", {"Ljava/lang/CharSequence;"}, "V", pub, TVSetText);
     AddIntrinsicMethod(text_view, "setText", {"Ljava/lang/String;"}, "V", pub, TVSetText);
-    // AOSP TextView.setText(int resId)：资源串 -> mText（framework_app.cc）
+    // AOSP TextView.setText(int resId)：资源串 -> mText（framework_resources_theme.cc）
     AddIntrinsicMethod(text_view, "setText", {"I"}, "V", pub, TVSetTextRes);
     AddIntrinsicMethod(text_view, "getText", {}, "Ljava/lang/CharSequence;", pub, TVGetText);
     AddIntrinsicMethod(text_view, "setTextSize", {"F"}, "V", pub, TVSetTextSize);

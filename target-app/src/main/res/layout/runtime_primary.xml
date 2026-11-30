@@ -270,6 +270,299 @@
                         android:layout_marginTop="@dimen/runtime_gap" />
                 </LinearLayout>
 
+                <!-- Component lab: modern nested layouts and local interactions -->
+                <LinearLayout
+                    android:id="@+id/runtime_section_components"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/runtime_gap"
+                    android:background="@color/runtime_card"
+                    android:orientation="vertical"
+                    android:padding="16dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/section_components"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="18sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/runtime_gap"
+                        android:text="@string/component_chip_hint"
+                        android:textColor="@color/runtime_body"
+                        android:textSize="14sp" />
+
+                    <HorizontalScrollView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:fillViewport="false">
+
+                        <LinearLayout
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:id="@+id/runtime_component_chip_vm"
+                                android:layout_width="wrap_content"
+                                android:layout_height="40dp"
+                                android:background="#FFE5F4EF"
+                                android:gravity="center"
+                                android:paddingStart="16dp"
+                                android:paddingEnd="16dp"
+                                android:text="@string/component_chip_vm"
+                                android:textColor="@color/runtime_accent"
+                                android:textSize="14sp" />
+
+                            <TextView
+                                android:id="@+id/runtime_component_chip_native"
+                                android:layout_width="wrap_content"
+                                android:layout_height="40dp"
+                                android:layout_marginStart="8dp"
+                                android:background="#FFEAF0FB"
+                                android:gravity="center"
+                                android:paddingStart="16dp"
+                                android:paddingEnd="16dp"
+                                android:text="@string/component_chip_native"
+                                android:textColor="#FF315CAB"
+                                android:textSize="14sp" />
+
+                            <TextView
+                                android:id="@+id/runtime_component_chip_bridge"
+                                android:layout_width="wrap_content"
+                                android:layout_height="40dp"
+                                android:layout_marginStart="8dp"
+                                android:background="#FFFFF0DD"
+                                android:gravity="center"
+                                android:paddingStart="16dp"
+                                android:paddingEnd="16dp"
+                                android:text="@string/component_chip_bridge"
+                                android:textColor="#FF9A5B00"
+                                android:textSize="14sp" />
+                        </LinearLayout>
+                    </HorizontalScrollView>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="88dp"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:background="#FFF4F8F5"
+                            android:gravity="center"
+                            android:orientation="vertical"
+                            android:padding="10dp">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/component_card_guest"
+                                android:textColor="@color/runtime_accent"
+                                android:textSize="16sp" />
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:gravity="center"
+                                android:text="@string/component_card_guest_body"
+                                android:textColor="@color/runtime_body"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="88dp"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:background="#FFEAF0FB"
+                            android:gravity="center"
+                            android:orientation="vertical"
+                            android:padding="10dp">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/component_card_host"
+                                android:textColor="#FF315CAB"
+                                android:textSize="16sp" />
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:gravity="center"
+                                android:text="@string/component_card_host_body"
+                                android:textColor="@color/runtime_body"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:text="@string/component_recycler_label"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
+                    <androidx.recyclerview.widget.RecyclerView
+                        android:id="@+id/runtime_component_recycler"
+                        android:layout_width="match_parent"
+                        android:layout_height="220dp"
+                        android:layout_marginTop="6dp"
+                        android:background="#FFFAFCFB" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:text="@string/component_pager_label"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
+                    <androidx.viewpager2.widget.ViewPager2
+                        android:id="@+id/runtime_component_pager"
+                        android:layout_width="match_parent"
+                        android:layout_height="180dp"
+                        android:layout_marginTop="6dp"
+                        android:background="#FFF4F8F5" />
+
+                    <TextView
+                        android:id="@+id/runtime_component_pager_status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/component_pager_page1"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/runtime_component_pager_prev"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:text="@string/component_pager_prev" />
+
+                        <Button
+                            android:id="@+id/runtime_component_pager_next"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:text="@string/component_pager_next" />
+                    </LinearLayout>
+
+                    <ProgressBar
+                        android:id="@+id/runtime_component_progress"
+                        style="?android:attr/progressBarStyleHorizontal"
+                        android:layout_width="match_parent"
+                        android:layout_height="8dp"
+                        android:layout_marginTop="14dp"
+                        android:max="100"
+                        android:progress="20" />
+
+                    <TextView
+                        android:id="@+id/runtime_component_status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/component_progress_initial"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/runtime_component_advance"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:text="@string/component_advance" />
+
+                        <Button
+                            android:id="@+id/runtime_component_expand"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:text="@string/component_expand" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/runtime_component_details"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:background="#FFF4F8F5"
+                        android:padding="12dp"
+                        android:text="@string/component_details_body"
+                        android:textColor="@color/runtime_body"
+                        android:textSize="13sp"
+                        android:visibility="gone" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_weight="1"
+                            android:background="#FFE5F4EF"
+                            android:gravity="center"
+                            android:text="@string/component_step_detect"
+                            android:textColor="@color/runtime_accent"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_marginStart="4dp"
+                            android:layout_weight="1"
+                            android:background="#FFEAF0FB"
+                            android:gravity="center"
+                            android:text="@string/component_step_materialize"
+                            android:textColor="#FF315CAB"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_marginStart="4dp"
+                            android:layout_weight="1"
+                            android:background="#FFFFF0DD"
+                            android:gravity="center"
+                            android:text="@string/component_step_render"
+                            android:textColor="#FF9A5B00"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+                </LinearLayout>
+
                 <!-- Lists & grids -->
                 <LinearLayout
                     android:id="@+id/runtime_section_lists"
@@ -689,6 +982,17 @@
             android:paddingStart="20dp"
             android:paddingEnd="20dp"
             android:text="@string/section_lists"
+            android:textColor="@color/runtime_title"
+            android:textSize="16sp" />
+
+        <TextView
+            android:id="@+id/runtime_menu_components"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:gravity="center_vertical"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:text="@string/section_components"
             android:textColor="@color/runtime_title"
             android:textSize="16sp" />
 

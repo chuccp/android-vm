@@ -1,0 +1,664 @@
+// Activity, Window, Application and Instrumentation semantics.
+
+#include "core/framework_app_common.h"
+
+namespace dexvm::runtime {
+
+
+// ---- android.content.Context ----
+
+// getPackageName：mBase 链向下取首个非空 mPackageName（AOSP ContextWrapper 委派）。
+Value CtxGetPackageName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VObject* c = self;
+  while (c != nullptr) {
+    VField* name_f = FindInstanceField(c->klass, "mPackageName");
+    if (name_f != nullptr) {
+      ObjHeader* s = GetRefField(c, name_f->offset);
+      if (s != nullptr) {
+        r.ref = s;
+        return r;
+      }
+    }
+    VField* base_f = FindInstanceField(c->klass, "mBase");
+    c = base_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(c, base_f->offset)) : nullptr;
+  }
+  r.ref = state.linker->AllocString(u"");
+  return r;
+}
+
+// getApplicationContext：mBase 链上首个非空 mApplicationContext，否则 self。
+Value CtxGetApplicationContext(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VObject* c = self;
+  while (c != nullptr) {
+    VField* app_f = FindInstanceField(c->klass, "mApplicationContext");
+    if (app_f != nullptr) {
+      ObjHeader* s = GetRefField(c, app_f->offset);
+      if (s != nullptr) {
+        r.ref = s;
+        return r;
+      }
+    }
+    VField* base_f = FindInstanceField(c->klass, "mBase");
+    c = base_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(c, base_f->offset)) : nullptr;
+  }
+  r.ref = self;
+  return r;
+}
+
+Value CtxGetBaseContext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VField* base_f = FindInstanceField(self->klass, "mBase");
+  if (base_f != nullptr) r.ref = GetRefField(self, base_f->offset);
+  return r;
+}
+
+// ---- android.content.ContextWrapper ----
+
+Value CWInitBase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1 && args[0].ref != nullptr) {
+    VField* base_f = FindInstanceField(self->klass, "mBase");
+    if (base_f != nullptr) SetRefField(self, base_f->offset, args[0].ref);
+  }
+  return Value{};
+}
+
+// attachBaseContext(Context)：ContextWrapper 语义（mBase = base）。
+Value CWAttachBaseContext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) {
+    VField* base_f = FindInstanceField(self->klass, "mBase");
+    if (base_f != nullptr) SetRefField(self, base_f->offset, args[0].ref);
+  }
+  return Value{};
+}
+
+// ---- android.app.Activity ----
+
+// attach(Context, ActivityThread, Instrumentation, Intent)：ActivityThread
+// 驱动的最小 attach 语义（AOSP hidden attach 的收敛面，docs 19.3）。
+Value ActAttach(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n >= 1) {
+    VField* base_f = FindInstanceField(self->klass, "mBase");
+    if (base_f != nullptr) SetRefField(self, base_f->offset, args[0].ref);
+    // AOSP Activity.attach -> attachBaseContext(base)：子类覆写（壳/SDK 初始化
+    // 钩子）必须经虚分发执行（MainActivity 等在此构建 delegate）。
+    VMethod probe;
+    probe.name = "attachBaseContext";
+    probe.param_types = {"Landroid/content/Context;"};
+    probe.return_type = "V";
+    if (VMethod* m = self->klass->FindInterfaceImpl(&probe)) {
+      Value av[2] = {};
+      av[0].ref = self;
+      av[1].ref = args[0].ref;
+      Value r{};
+      if (!InvokeMethod(state, m, av, 2, &r)) {
+        *ok = false;
+        return Value{};
+      }
+    }
+  }
+  if (n >= 2) {
+    VField* thread_f = FindInstanceField(self->klass, "mActivityThread");
+    if (thread_f != nullptr) SetRefField(self, thread_f->offset, args[1].ref);
+  }
+  if (n >= 3) {
+    VField* instr_f = FindInstanceField(self->klass, "mInstrumentation");
+    if (instr_f != nullptr) SetRefField(self, instr_f->offset, args[2].ref);
+  }
+  if (n >= 4) {
+    VField* intent_f = FindInstanceField(self->klass, "mIntent");
+    if (intent_f != nullptr) SetRefField(self, intent_f->offset, args[3].ref);
+  }
+  return Value{};
+}
+
+Value ActSetContentView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) {
+    VField* cv_f = FindInstanceField(self->klass, "mContentView");
+    if (cv_f != nullptr) SetRefField(self, cv_f->offset, args[0].ref);
+  }
+  return Value{};
+}
+
+// Activity.getWindow()：窗口对象单例（lib android.view.Window 面；窗口系统
+// 归桥接层，getDecorView/setContentView 由 VM 覆写承接——见 BindWellKnownNatives）
+Value ActGetWindow(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VField* win_f = FindInstanceField(self->klass, "mWindow");
+  if (win_f == nullptr) return r;
+  VObject* existing = reinterpret_cast<VObject*>(GetRefField(self, win_f->offset));
+  if (existing != nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "getWindow act=%p reuse win=%p",
+                        (void*)self, (void*)existing);
+#endif
+    NoteWindowOwner(existing, self);
+    if (state.heap != nullptr) state.heap->Pin(existing);  // 侧表键：GC 根
+    r.ref = existing;
+    return r;
+  }
+  VClass* window_cls = state.linker->FindClass("Landroid/view/Window;");
+  if (window_cls == nullptr || !CheckClassDefinition(state, window_cls) ||
+      !state.linker->InitializeClass(window_cls, &state)) {
+    if (!state.HasPendingException()) {
+      state.ThrowNew("Ljava/lang/InternalError;", "android.view.Window missing");
+    }
+    *ok = false;
+    return Value{};
+  }
+  VObject* window = state.linker->AllocObject(window_cls);
+  if (window == nullptr) {
+    ThrowOOM(state, "Activity.getWindow");
+    *ok = false;
+    return Value{};
+  }
+  SetRefField(self, win_f->offset, reinterpret_cast<ObjHeader*>(window));
+  // AOSP Activity.attach：Window.setCallback(this)——Activity 即 Window.Callback
+  NoteWindowOwner(window, self);
+  // 侧表（g_window_callback/g_decor_by_window/g_content_by_window）只存裸
+  // 指针，GC 不扫 C++ 容器；窗口对象必须钉住，否则键地址被复用时侧表命中
+  // 错误条目，decor 也可能随窗口一起被回收（findViewById 遍历悬空树 → SEGV）。
+  if (state.heap != nullptr) state.heap->Pin(window);
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "getWindow act=%p NEW win=%p", (void*)self,
+                      (void*)window);
+#endif
+  r.ref = window;
+  return r;
+}
+
+// Window.getDecorView()：decor View（宿主桥接物化面）；每窗口惰性单例。
+// Window decor（AOSP PhoneWindow 形制）：decor FrameLayout + 内容父容器
+// （android.R.id.content=0x01020002）。AppCompat createSubDecor 依赖该内容父
+// 容器存在（window.findViewById(android.R.id.content)），随后把 subDecor 作为
+// 窗口内容（window.setContentView）——本 VM 把窗口内容落回 Activity.mContentView
+// （桥接出画的内容根）。
+namespace {
+std::unordered_map<ObjHeader*, ObjHeader*> g_window_callback;
+std::unordered_map<ObjHeader*, VObject*> g_decor_by_window;
+std::unordered_map<ObjHeader*, VObject*> g_content_by_window;  // window -> content parent
+constexpr int32_t kAndroidRIdContent = 0x01020002;
+
+VObject* MakeGroup(VMState& state, const char* desc, VObject* context, int32_t id) {
+  VClass* cls = state.linker->FindClass(desc);
+  if (cls == nullptr || !CheckClassDefinition(state, cls) ||
+      !state.linker->InitializeClass(cls, &state)) {
+    state.ClearException();
+    return nullptr;
+  }
+  VObject* v = state.linker->AllocObject(cls);
+  if (v == nullptr) return nullptr;
+  for (auto& m : cls->direct_methods) {
+    if (m.name != "<init>") continue;
+    Value cargs[3] = {};
+    cargs[0].ref = v;
+    size_t an = 1;
+    bool match = m.param_types.empty();
+    if (!match && m.param_types[0] == "Landroid/content/Context;") {
+      cargs[1].ref = context;
+      an = 2;
+      match = m.param_types.size() == 1;
+      if (!match && m.param_types.size() == 2 &&
+          m.param_types[1] == "Landroid/util/AttributeSet;") {
+        match = true;  // attrs null 面
+      }
+    }
+    if (!match) continue;
+    Value ret{};
+    if (!InvokeMethod(state, &m, cargs, an, &ret)) {
+      state.ClearException();
+      continue;
+    }
+    if (id != 0) {
+      if (VField* f = FindInstanceField(cls, "mId")) SetIField(v, f->offset, id);
+    }
+    return v;
+  }
+  return nullptr;
+}
+
+void AddChildV(VMState& state, VObject* parent, VObject* child) {
+  VMethod probe;
+  probe.name = "addView";
+  probe.param_types = {"Landroid/view/View;"};
+  probe.return_type = "V";
+  if (parent == nullptr || child == nullptr) return;
+  VMethod* m = parent->klass->FindInterfaceImpl(&probe);
+  if (m == nullptr) return;
+  Value av[2] = {};
+  av[0].ref = parent;
+  av[1].ref = reinterpret_cast<ObjHeader*>(child);
+  Value r{};
+  InvokeMethod(state, m, av, 2, &r);
+}
+
+bool IsActivityObject(VObject* o) {
+  if (o == nullptr || o->klass == nullptr) return false;
+  for (VClass* k = o->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/app/Activity;") return true;
+  }
+  return false;
+}
+
+VObject* WindowOwnerActivity(VObject* window) {
+  auto it = g_window_callback.find(reinterpret_cast<ObjHeader*>(window));
+  if (it == g_window_callback.end()) return nullptr;
+  VObject* cb = reinterpret_cast<VObject*>(it->second);
+  // Dialog 窗口的 callback 是 Dialog/AppCompatDialog（Window.setCallback(this)）：
+  // 不是 Activity，不能当 owner 走 Activity 内容槽。
+  return IsActivityObject(cb) ? cb : nullptr;
+}
+
+void SetActivityContentView(VObject* activity, VObject* view) {
+  if (activity == nullptr) return;
+  if (VField* f = FindInstanceField(activity->klass, "mContentView")) {
+    SetRefField(activity, f->offset, reinterpret_cast<ObjHeader*>(view));
+  }
+}
+
+// Dialog/无 owner Window 自身的内容槽（lib Window.mContentView；Activity 窗口
+// 不使用该字段，内容落 Activity.mContentView——桥接出画面不变）。
+VObject* WindowSelfContentView(VObject* window) {
+  if (window == nullptr || window->klass == nullptr) return nullptr;
+  VField* f = FindInstanceField(window->klass, "mContentView");
+  return f != nullptr ? reinterpret_cast<VObject*>(GetRefField(window, f->offset)) : nullptr;
+}
+
+VObject* WindowSelfContext(VObject* window) {
+  if (window == nullptr || window->klass == nullptr) return nullptr;
+  VField* f = FindInstanceField(window->klass, "mContext");
+  return f != nullptr ? reinterpret_cast<VObject*>(GetRefField(window, f->offset)) : nullptr;
+}
+}  // namespace
+
+Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  auto it = g_decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
+  if (it != g_decor_by_window.end()) {
+    r.ref = it->second;
+    return r;
+  }
+  VObject* activity = WindowOwnerActivity(self);
+  // 无 owner Activity = Dialog/普通 Window：窗口自带上下文与内容槽。
+  VObject* window_context = activity != nullptr ? activity : WindowSelfContext(self);
+  VObject* decor = MakeGroup(state, "Landroid/widget/FrameLayout;", window_context, 0);
+  if (decor == nullptr) {
+    decor = MakeGroup(state, "Landroid/view/View;", window_context, 0);
+  }
+  if (decor == nullptr) {
+    ThrowOOM(state, "Window.getDecorView");
+    *ok = false;
+    return Value{};
+  }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "win=%p getDecorView build owner=%p",
+                      (void*)self, (void*)WindowOwnerActivity(self));
+#endif
+  // 内容父容器（android.R.id.content）：AppCompat 从窗口搬移内容用
+  VObject* content =
+      MakeGroup(state, "Landroid/widget/FrameLayout;", window_context, kAndroidRIdContent);
+  if (content != nullptr) {
+    AddChildV(state, decor, content);
+    g_content_by_window[reinterpret_cast<ObjHeader*>(self)] = content;
+    // decor/content 只被侧表与子树引用：钉住防 GC 回收后裸指针悬空。
+    if (state.heap != nullptr) {
+      state.heap->Pin(decor);
+      state.heap->Pin(content);
+    }
+    // 已有内容（Activity 先 setContentView / Dialog 先 Window.setContentView）
+    // 时挂入内容父容器。
+    VObject* existing = nullptr;
+    if (activity != nullptr) {
+      if (VField* f = FindInstanceField(activity->klass, "mContentView")) {
+        existing = reinterpret_cast<VObject*>(GetRefField(activity, f->offset));
+      }
+    } else {
+      existing = WindowSelfContentView(self);
+    }
+    if (existing != nullptr) AddChildV(state, content, existing);
+  }
+  g_decor_by_window[reinterpret_cast<ObjHeader*>(self)] = decor;
+  if (state.heap != nullptr) state.heap->Pin(decor);  // 侧表值：GC 根
+  r.ref = reinterpret_cast<ObjHeader*>(decor);
+  return r;
+}
+
+// Window.findViewById(id)：decor 树优先；未命中回落 owner Activity 内容树
+// （AppCompat 在窗口内容父容器搬移完成后用新内容根查询的场景）。
+Value WindowFindViewById(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 1) return r;
+  auto it = g_decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
+  if (it != g_decor_by_window.end()) {
+    VObject* decor = it->second;
+    Value found = ViewFindViewById(state, decor, args, 1, ok);
+#if defined(__ANDROID__)
+
+#endif
+    if (found.ref != nullptr) return found;
+  }
+  VObject* activity = WindowOwnerActivity(self);
+#if defined(__ANDROID__)
+
+#endif
+  if (activity != nullptr) {
+    if (VField* f = FindInstanceField(activity->klass, "mContentView")) {
+      VObject* content = reinterpret_cast<VObject*>(GetRefField(activity, f->offset));
+#if defined(__ANDROID__)
+
+#endif
+      if (content != nullptr) {
+        Value found = ViewFindViewById(state, content, args, 1, ok);
+#if defined(__ANDROID__)
+
+#endif
+        return found;
+      }
+    }
+  }
+  return r;
+}
+
+Value WindowSetContentView(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  *ok = true;
+  if (n < 1) return Value{};
+  // 同名重载 setContentView(View) / setContentView(int) 共用一个 intrinsic：
+  // 用堆指针判定（资源 id 是 32 位小整数，不可能是 GC 堆对象起点）。
+  const bool is_view =
+      state.heap != nullptr && state.heap->IsHeapStart(args[0].ref);
+  // AOSP Window.setContentView(View)：窗口内容 = view；本 VM 内容根 =
+  // owner Activity.mContentView（桥接出画消费面）。AppCompat 路径传 subDecor。
+  VObject* activity = WindowOwnerActivity(self);
+  if (activity != nullptr) {
+    if (!is_view) return Value{};  // Activity 的 res 变体走 Activity intrinsic
+    VObject* view = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "win=%p setContentView(%s) owner=%p",
+                        (void*)self,
+                        view->klass != nullptr ? view->klass->descriptor.c_str() : "?",
+                        (void*)activity);
+#endif
+    SetActivityContentView(activity, view);
+    return Value{};
+  }
+  // Dialog/普通 Window：内容归属窗口自身（lib Window.mContentView）；decor
+  // 已建时同步挂入 android.R.id.content 容器（AppCompat installContent 口径）。
+  VObject* view = nullptr;
+  if (is_view) {
+    view = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+  } else {
+    bool iok = true;
+    view = InflateWindowContentView(state, self, static_cast<uint32_t>(args[0].i), &iok);
+    if (!iok) {
+      *ok = false;
+      return Value{};
+    }
+  }
+  if (view == nullptr) return Value{};
+  if (VField* f = FindInstanceField(self->klass, "mContentView")) {
+    SetRefField(self, f->offset, reinterpret_cast<ObjHeader*>(view));
+  }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "win=%p setContentView(dialog %s)",
+                      (void*)self,
+                      view->klass != nullptr ? view->klass->descriptor.c_str() : "?");
+#endif
+  auto cit = g_content_by_window.find(reinterpret_cast<ObjHeader*>(self));
+  if (cit != g_content_by_window.end() && cit->second != nullptr) {
+    VGRemoveAllViews(state, cit->second, nullptr, 0, ok);
+    if (!*ok) return Value{};
+    AddChildV(state, cit->second, view);
+  }
+  return Value{};
+}
+
+// Window callback 面（AOSP：Activity.attach 内 setCallback(this)；AppCompat 的
+// WindowCallbackWrapper 断言 callback 非空）。Window 是 lib 类无实例槽——
+// 按窗口对象地址侧表；ActGetWindow 落 activity 为默认 callback
+// （g_window_callback 声明见上：decor/content 侧表层内共用）。
+
+void NoteWindowOwner(VObject* window, VObject* activity) {
+  if (window == nullptr || activity == nullptr) return;
+  g_window_callback[reinterpret_cast<ObjHeader*>(window)] =
+      reinterpret_cast<ObjHeader*>(activity);
+}
+
+void ResetWindowCallbacks() {
+  g_window_callback.clear();
+  g_decor_by_window.clear();
+  g_content_by_window.clear();
+}
+
+Value WindowGetCallback(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  auto it = g_window_callback.find(reinterpret_cast<ObjHeader*>(self));
+  if (it != g_window_callback.end()) r.ref = it->second;
+  return r;
+}
+
+// Window 装饰/系统栏/标志面：宿主窗口归桥接层，这些调用为语义空转
+// （AOSP Window 状态面；AppCompat/inset 链只要求可调用）。
+Value WindowSetDecorFitsSystemWindows(VMState& state, VObject* self, const Value* args,
+                                      size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  return Value{};
+}
+
+Value WindowSetStatusBarColor(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  return Value{};
+}
+
+Value WindowSetCallback(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n >= 1) {
+    g_window_callback[reinterpret_cast<ObjHeader*>(self)] =
+        const_cast<ObjHeader*>(args[0].ref);
+    // callback（Activity/包装器）只被侧表引用：钉住防 GC 回收后悬空。
+    if (state.heap != nullptr) {
+      state.heap->Pin(self);
+      if (args[0].ref != nullptr) state.heap->Pin(args[0].ref);
+    }
+  }
+  return Value{};
+}
+
+// Resources.getConfiguration()：设备配置单例（lib Configuration 对象；
+// 字段取宿主默认值——AOSP 每 Resources 一份）。
+Value ResGetConfiguration(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VField* cfg_f = FindInstanceField(self->klass, "mConfiguration");
+  if (cfg_f == nullptr) return r;
+  VObject* existing = reinterpret_cast<VObject*>(GetRefField(self, cfg_f->offset));
+  if (existing != nullptr) {
+    r.ref = existing;
+    return r;
+  }
+  VClass* cfg_cls = state.linker->FindClass("Landroid/content/res/Configuration;");
+  if (cfg_cls == nullptr || !CheckClassDefinition(state, cfg_cls) ||
+      !state.linker->InitializeClass(cfg_cls, &state)) {
+    if (!state.HasPendingException()) {
+      state.ThrowNew("Ljava/lang/InternalError;", "Configuration missing");
+    }
+    *ok = false;
+    return Value{};
+  }
+  VObject* cfg = state.linker->AllocObject(cfg_cls);
+  if (cfg == nullptr) {
+    ThrowOOM(state, "Resources.getConfiguration");
+    *ok = false;
+    return Value{};
+  }
+  VMethod* ctor = nullptr;
+  for (auto& m : cfg_cls->direct_methods) {
+    if (m.name == "<init>" && m.param_types.empty() && !m.IsStatic()) {
+      ctor = &m;
+      break;
+    }
+  }
+  if (ctor != nullptr) {
+    Value cargs[1] = {};
+    cargs[0].ref = cfg;
+    Value ignored{};
+    if (!InvokeMethod(state, ctor, cargs, 1, &ignored)) {
+      *ok = false;
+      return Value{};
+    }
+  }
+  SetRefField(self, cfg_f->offset, reinterpret_cast<ObjHeader*>(cfg));
+  r.ref = cfg;
+  return r;
+}
+
+Value ActGetIntent(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VField* intent_f = FindInstanceField(self->klass, "mIntent");
+  if (intent_f != nullptr) r.ref = GetRefField(self, intent_f->offset);
+  return r;
+}
+
+Value ActGetApplication(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VField* thread_f = FindInstanceField(self->klass, "mActivityThread");
+  VObject* thread =
+      thread_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(self, thread_f->offset))
+                          : nullptr;
+  if (thread != nullptr) {
+    VField* app_f = FindInstanceField(thread->klass, "mInitialApplication");
+    if (app_f != nullptr) r.ref = GetRefField(thread, app_f->offset);
+  }
+  (void)state;
+  return r;
+}
+
+// ---- android.app.Instrumentation ----
+
+// newApplication(Class, Context)：实例化 + ctor + attachBaseContext（AOSP 语义）。
+Value InstrNewApplication(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "newApplication class == null");
+    *ok = false;
+    return r;
+  }
+  VClass* klass = reinterpret_cast<VClass*>(args[0].ref);
+  if (!CheckClassDefinition(state, klass)) {
+    *ok = false;
+    return r;
+  }
+  if (!state.linker->InitializeClass(klass, &state)) {
+    *ok = false;
+    return r;
+  }
+  VObject* app = state.linker->AllocObject(klass);
+  if (app == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "newApplication alloc failed");
+    *ok = false;
+    return r;
+  }
+  VMethod probe;
+  probe.name = "<init>";
+  probe.return_type = "V";
+  VMethod* ctor = klass->FindInterfaceImpl(&probe);
+  if (ctor != nullptr) {
+    Value self_v{};
+    self_v.ref = app;
+    Value cr{};
+    if (!InvokeMethod(state, ctor, &self_v, 1, &cr)) {
+      *ok = false;
+      return r;
+    }
+  }
+  Value ctx{};
+  ctx.ref = args[1].ref;
+  if (!CallVirtual(state, app, "attachBaseContext", {"Landroid/content/Context;"}, "V", &ctx, 1,
+                   nullptr)) {
+    *ok = false;
+    return r;
+  }
+  r.ref = app;
+  return r;
+}
+
+Value InstrCallApplicationOnCreate(VMState& state, VObject* self, const Value* args, size_t n,
+                                   bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n >= 1 && args[0].ref != nullptr) {
+    if (!CallVirtual(state, reinterpret_cast<VObject*>(args[0].ref), "onCreate", {}, "V", nullptr,
+                     0, nullptr)) {
+      *ok = false;
+    }
+  }
+  return Value{};
+}
+
+Value InstrCallActivityOnCreate(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n >= 1 && args[0].ref != nullptr) {
+    Value bundle{};
+    if (n >= 2) bundle = args[1];
+    if (!CallVirtual(state, reinterpret_cast<VObject*>(args[0].ref), "onCreate",
+                     {"Landroid/os/Bundle;"}, "V", &bundle, 1, nullptr)) {
+      *ok = false;
+    }
+  }
+  return Value{};
+}
+
+}  // namespace dexvm::runtime

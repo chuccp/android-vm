@@ -832,8 +832,8 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
   // →mark first frame）。仅在钩子存在且 Activity 已 RESUMED（onPostResume
   // 已跑完）时执行；未设钩子时 phase 序列保持 M4.1 的 13 项不变。----
   if (first_frame_hook_ && activity_ != nullptr) {
-    PhaseRunner runner = [this, &phase](const std::string& name,
-                                        const std::function<bool(std::string*)>& fn) {
+    PhaseRunner runner = [&phase](const std::string& name,
+                                  const std::function<bool(std::string*)>& fn) {
       return phase(name, fn);
     };
     std::string reason;

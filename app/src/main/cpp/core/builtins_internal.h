@@ -602,7 +602,7 @@ bool ThrowablePrintTo(VMState& state, VObject* self, VObject* target, bool* ok);
 Value ThrowableSetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThrowableToString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value URLToExternalForm(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-// android.view.Window（framework_app.cc；Window 覆写面落点 BindWellKnownNatives）
+// android.view.Window（framework_activity_window.cc；覆写面落点 BindWellKnownNatives）
 Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value WindowSetContentView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value WindowGetCallback(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

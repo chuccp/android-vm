@@ -423,15 +423,6 @@ Value DexLoadDex(VMState& state, VObject* self, const Value* args, size_t n, boo
 // 资源读取面经 BindWellKnownNatives 绑 native（parse）走本节抽取语义）====
 
 namespace {
-uint64_t SLGetU64(const VObject* o, uint32_t off) {
-  uint64_t v = 0;
-  std::memcpy(&v, o->field_data() + off, sizeof(v));
-  return v;
-}
-void SLSetU64(VObject* o, uint32_t off, uint64_t v) {
-  std::memcpy(o->field_data() + off, &v, sizeof(v));
-}
-
 // 配置文件行解析（ServiceLoader.parse 语义）：'#' 截断注释、跳过空行、
 // 首个空白前的 token 为类名、同名去重保首现、文件间顺序保留。
 void ParseServiceConfig(const std::vector<uint8_t>& bytes, std::vector<std::string>* names) {
@@ -465,24 +456,6 @@ void SLCollectResources(const std::string& name, session::LoaderState* st,
   (void)st;
   (void)out;
 #endif
-}
-
-// ServiceConfigurationError 抛出（JDK fail()："<service>: <msg>"）
-void SLFail(VMState& state, VClass* service, const std::string& msg, bool* ok) {
-  std::string full = (service != nullptr ? ClassName(service) : std::string("?")) + ": " + msg;
-  state.ThrowNew("Ljava/util/ServiceConfigurationError;", full);
-  *ok = false;
-}
-
-// public 无参构造（构造器不继承：Java getConstructor() 只看声明类）
-VMethod* FindPublicNoArgCtor(VClass* k) {
-  if (k == nullptr) return nullptr;
-  for (auto& m : k->direct_methods) {
-    if (m.name == "<init>" && m.param_types.empty() && (m.access_flags & kAccPublic) != 0) {
-      return &m;
-    }
-  }
-  return nullptr;
 }
 
 // P0 翻转：ServiceLoader/$LazyIterator 内建 intrinsic 实现删除（load/iterator/

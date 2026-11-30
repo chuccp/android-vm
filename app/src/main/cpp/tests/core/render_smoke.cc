@@ -366,6 +366,10 @@ int main(int argc, char** argv) {
   VObject* ll = make_view("Landroid/widget/LinearLayout;", true);
   CHECK(ll != nullptr, "LinearLayout alloc+init");
   if (ll != nullptr) {
+    Value orientation{};
+    orientation.i = 1;  // LinearLayout.VERTICAL (AOSP default is HORIZONTAL)
+    CHECK(CallVirtual(state, ll, "setOrientation", {"I"}, "V", &orientation, 1, nullptr),
+          "LinearLayout set vertical orientation");
     struct Child {
       const char* text;
       uint32_t color;
@@ -465,9 +469,10 @@ int main(int argc, char** argv) {
       "frameworkState",        "application.create",     "application.attachBaseContext",
       "provider[0].create",    "provider[0].attachInfo", "provider[0].onCreate",
       "application.onCreate",  "activity.create",        "activity.attach",
-      "activity.onCreate",     "activity.onStart",       "activity.onResume",
-      "activity.onPostResume", "window.attach",          "firstFrame.traversal",
-      "firstFrame.submit",     "firstFrame.present",     "firstFrame.marked",
+      "activity.onCreate",     "activity.onStart",       "activity.onPostCreate",
+      "activity.onResume",     "activity.onPostResume",  "window.attach",
+      "firstFrame.traversal",  "firstFrame.submit",      "firstFrame.present",
+      "firstFrame.marked",
   };
   bool phases_ok = driver.phases().size() == std::size(kExpectedPhases);
   for (size_t i = 0; phases_ok && i < std::size(kExpectedPhases); i++) {

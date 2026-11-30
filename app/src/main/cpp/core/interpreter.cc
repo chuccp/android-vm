@@ -1780,7 +1780,7 @@ bool GuestTraceMatches(const std::string& descriptor) {
   return false;
 }
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
 // TEMP DIAG（Jackson creator 属性冲突归因；事后移除）。
 // AnnotatedParameter(d0/l)：field l=owner(d0/m)、n=index(I)；
 // owner(d0/d ctor / d0/i method)：field m=Constructor/Method 镜像；

@@ -1,0 +1,1388 @@
+// Content providers/resolvers, Context storage, files and preferences.
+
+#include "core/framework_app_common.h"
+
+namespace dexvm::runtime {
+
+// =====================================================================
+// ContentResolver CRUD 路由（§31.7 B 档：内建只留钩子；authority →
+// provider 实例分发 = AOSP ActivityThread.mProviderMap 等价）。
+// 实例注册面：ContentProvider.attachInfo 落点（ProviderInfo.authority
+// 分号多值逐键注册，GC 钉住 = ContentService 自身即根等价）。
+// 未注册 authority：AOSP ContentResolver 家族口径 IllegalArgumentException
+// "Unknown URI <uri>"（acquireProvider 无主抛面）。
+// =====================================================================
+
+std::map<std::string, VObject*> g_provider_instances;  // authority -> provider（GC 钉住）
+
+namespace {
+void RegisterProviderInstance(VMState& state, const std::string& authorities, VObject* provider) {
+  if (provider == nullptr) return;
+  size_t start = 0;
+  while (start <= authorities.size()) {
+    size_t semi = authorities.find(';', start);
+    std::string one =
+        authorities.substr(start, semi == std::string::npos ? std::string::npos : semi - start);
+    if (!one.empty()) g_provider_instances[one] = provider;
+    if (semi == std::string::npos) break;
+    start = semi + 1;
+  }
+  if (state.heap != nullptr) state.heap->Pin(provider);
+}
+
+// authority 键（MUTF-8；注册/查找同口径——ProviderInfo.authority 经
+// VString::ToModifiedUtf8 注册）。
+std::string UriAuthKey(const UriParts& p) {
+  return p.has_authority ? U16ToMutf8(p.authority_raw) : std::string();
+}
+
+// authority（MUTF-8）解析 provider 实例；未注册抛 IAE（AOSP ContentResolver
+// 家族口径："Unknown URI <uri>"）。
+VObject* ResolveProviderInstance(VMState& state, const std::string& display,
+                                 const std::string& auth_utf8, bool* ok) {
+  auto it = g_provider_instances.find(auth_utf8);
+  if (it != g_provider_instances.end()) return it->second;
+  state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Unknown URI " + display);
+  *ok = false;
+  return nullptr;
+}
+
+// CRUD 入口公共前置：uri 权威键 + 实例解析（失败挂异常，*ok=false）。
+VObject* ResolveForUri(VMState& state, const Value* args, size_t n, bool* ok) {
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "uri");
+    *ok = false;
+    return nullptr;
+  }
+  VObject* uri = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+  UriParts p;
+  ParseUriString(UriSelfString(uri), &p);
+  return ResolveProviderInstance(state, U16ToMutf8(UriSelfString(uri)), UriAuthKey(p), ok);
+}
+
+// ContentResolver.query(Uri,String[],String,String[],String) -> provider.query 同形
+}  // namespace
+// ---- android.net.Uri$Builder（内建内嵌类；语义-lite 字段态装配）----
+// 五槽字符串态（mScheme/mAuthority/mPath/mQuery/mFragment）；build/toString =
+// AOSP 拼装口径（scheme://authority/path?query#fragment）。
+
+Value UBInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  if (self->klass->object_size > sizeof(ObjHeader)) {
+    std::memset(self->field_data(), 0, self->klass->object_size - sizeof(ObjHeader));
+  }
+  return Value{};
+}
+
+Value UBSetPart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok,
+                const char* field) {
+  (void)state;
+  *ok = true;
+  VField* f = FindInstanceField(self->klass, field);
+  if (f != nullptr && n >= 1) SetRefField(self, f->offset, args[0].ref);
+  return Value{};
+}
+
+Value UBScheme(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return UBSetPart(state, self, args, n, ok, "mScheme");
+}
+Value UBAuthority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return UBSetPart(state, self, args, n, ok, "mAuthority");
+}
+Value UBEncodedAuthority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return UBSetPart(state, self, args, n, ok, "mAuthority");
+}
+Value UBPath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return UBSetPart(state, self, args, n, ok, "mPath");
+}
+Value UBEncodedPath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return UBSetPart(state, self, args, n, ok, "mPath");
+}
+Value UBQuery(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return UBSetPart(state, self, args, n, ok, "mQuery");
+}
+Value UBEncodedQuery(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return UBSetPart(state, self, args, n, ok, "mQuery");
+}
+Value UBFragment(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return UBSetPart(state, self, args, n, ok, "mFragment");
+}
+Value UBEncodedFragment(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return UBSetPart(state, self, args, n, ok, "mFragment");
+}
+Value UBClearQuery(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  VField* f = FindInstanceField(self->klass, "mQuery");
+  if (f != nullptr) SetRefField(self, f->offset, nullptr);
+  return Value{};
+}
+
+Value UBAppendPath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1 && args[0].ref != nullptr) {
+    VField* f = FindInstanceField(self->klass, "mPath");
+    if (f != nullptr) {
+      ObjHeader* cur = GetRefField(self, f->offset);
+      std::string path = cur != nullptr ? static_cast<VString*>(cur)->ToModifiedUtf8() : "";
+      path += "/" + static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+      VString* s = state.linker->AllocString(std::u16string(path.begin(), path.end()));
+      SetRefField(self, f->offset, reinterpret_cast<ObjHeader*>(s));
+    }
+  }
+  return Value{};
+}
+
+Value UBAppendQueryParameter(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 2 && args[0].ref != nullptr && args[1].ref != nullptr) {
+    VField* f = FindInstanceField(self->klass, "mQuery");
+    if (f != nullptr) {
+      ObjHeader* cur = GetRefField(self, f->offset);
+      std::string q = cur != nullptr ? static_cast<VString*>(cur)->ToModifiedUtf8() : "";
+      if (!q.empty()) q += "&";
+      q += static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+      q += "=";
+      q += static_cast<VString*>(args[1].ref)->ToModifiedUtf8();
+      VString* s = state.linker->AllocString(std::u16string(q.begin(), q.end()));
+      SetRefField(self, f->offset, reinterpret_cast<ObjHeader*>(s));
+    }
+  }
+  return Value{};
+}
+
+std::string UBAssemble(VObject* self) {
+  auto get = [&](const char* name) {
+    VField* f = FindInstanceField(self->klass, name);
+    ObjHeader* v = f != nullptr ? GetRefField(self, f->offset) : nullptr;
+    return v != nullptr ? static_cast<VString*>(v)->ToModifiedUtf8() : std::string();
+  };
+  std::string scheme = get("mScheme");
+  std::string auth = get("mAuthority");
+  std::string path = get("mPath");
+  std::string query = get("mQuery");
+  std::string frag = get("mFragment");
+  std::string out;
+  if (!scheme.empty()) out += scheme + ":";
+  if (!auth.empty()) out += "//" + auth;
+  out += path;
+  if (!query.empty()) out += "?" + query;
+  if (!frag.empty()) out += "#" + frag;
+  return out;
+}
+
+Value UBToString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  std::string s = UBAssemble(self);
+  r.ref = reinterpret_cast<ObjHeader*>(
+      state.linker->AllocString(std::u16string(s.begin(), s.end())));
+  return r;
+}
+
+Value UBBuild(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VClass* uri_cls = state.linker->FindClass("Landroid/net/Uri;");
+  if (uri_cls == nullptr) {
+    *ok = false;
+    return r;
+  }
+  VObject* uri = state.linker->AllocObject(uri_cls);
+  if (uri == nullptr) {
+    *ok = false;
+    return r;
+  }
+  std::string s = UBAssemble(self);
+  VField* f = FindInstanceField(uri_cls, "mUriString");
+  if (f != nullptr) {
+    SetRefField(uri, f->offset, reinterpret_cast<ObjHeader*>(
+        state.linker->AllocString(std::u16string(s.begin(), s.end()))));
+  }
+  r.ref = uri;
+  return r;
+}
+
+// Uri.buildUpon()：mUriString 解析 -> Builder 字段（scheme://auth/path?q#f；
+// opaque = scheme:ssp 落 scheme/path 两槽）。
+Value UriBuildUpon(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VClass* bk = state.linker->FindClass("Landroid/net/Uri$Builder;");
+  if (bk == nullptr) {
+    *ok = false;
+    return r;
+  }
+  VObject* b = state.linker->AllocObject(bk);
+  if (b == nullptr) {
+    *ok = false;
+    return r;
+  }
+  std::string uri;
+  if (VField* f = FindInstanceField(self->klass, "mUriString")) {
+    ObjHeader* s = GetRefField(self, f->offset);
+    if (s != nullptr) uri = static_cast<VString*>(s)->ToModifiedUtf8();
+  }
+  auto setf = [&](const char* name, const std::string& v) {
+    if (v.empty()) return;
+    if (VField* f = FindInstanceField(b->klass, name)) {
+      SetRefField(b, f->offset,
+                  reinterpret_cast<ObjHeader*>(state.linker->AllocString(
+                      std::u16string(v.begin(), v.end()))));
+    }
+  };
+  std::string rest = uri;
+  size_t hash = rest.find('#');
+  if (hash != std::string::npos) {
+    setf("mFragment", rest.substr(hash + 1));
+    rest = rest.substr(0, hash);
+  }
+  size_t q = rest.find('?');
+  if (q != std::string::npos) {
+    setf("mQuery", rest.substr(q + 1));
+    rest = rest.substr(0, q);
+  }
+  size_t colon = rest.find(':');
+  if (colon != std::string::npos) {
+    setf("mScheme", rest.substr(0, colon));
+    std::string ssp = rest.substr(colon + 1);
+    if (ssp.rfind("//", 0) == 0) {
+      size_t slash = ssp.find('/', 2);
+      setf("mAuthority", ssp.substr(2, slash == std::string::npos ? std::string::npos
+                                                                  : slash - 2));
+      if (slash != std::string::npos) setf("mPath", ssp.substr(slash));
+    } else {
+      setf("mPath", ssp);
+    }
+  } else if (!rest.empty()) {
+    setf("mPath", rest);
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(b);
+  return r;
+}
+
+Value UBBuildUpon(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  // Builder 为内建类：直接 Alloc + 槽拷贝
+  VClass* bk = state.linker->FindClass("Landroid/net/Uri$Builder;");
+  if (bk == nullptr) {
+    *ok = false;
+    return r;
+  }
+  VObject* nb = state.linker->AllocObject(bk);
+  if (nb == nullptr) {
+    *ok = false;
+    return r;
+  }
+  static const char* kFields[5] = {"mScheme", "mAuthority", "mPath", "mQuery", "mFragment"};
+  for (const char* name : kFields) {
+    VField* f = FindInstanceField(self->klass, name);
+    VField* nf = FindInstanceField(nb->klass, name);
+    if (f != nullptr && nf != nullptr) {
+      SetRefField(nb, nf->offset, GetRefField(self, f->offset));
+    }
+  }
+  r.ref = nb;
+  return r;
+}
+
+Value CRQuery(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  // 未知 authority 的"探测型"查询（华为 referrer/厂商渠道等）返回 null 游标，
+  // 不抛 IllegalArgumentException：AOSP 抛面会打断加固 app 的设备信息/账户
+  // 初始化链（实测 CloudID -> 华为 referrer 探测在非华为设备上异常上抛，
+  // guest 账户请求中止，currentAccount 恒 null）。null = "无数据"。
+  bool resolved_ok = true;
+  VObject* provider = ResolveForUri(state, args, n, &resolved_ok);
+  if (provider == nullptr) {
+    if (state.HasPendingException()) state.ClearException();
+#if defined(__ANDROID__)
+    // TEMP DIAG: 安静探测路径（事后移除）
+    __android_log_print(ANDROID_LOG_INFO, "DexVmQuery", "quiet miss pending=%d",
+                        state.HasPendingException() ? 1 : 0);
+#endif
+    *ok = true;
+    return r;
+  }
+  if (!CallVirtual(state, provider, "query",
+                   {"Landroid/net/Uri;", "[Ljava/lang/String;", "Ljava/lang/String;",
+                    "[Ljava/lang/String;", "Ljava/lang/String;"},
+                   "Landroid/database/Cursor;", args, 5, &r)) {
+    *ok = false;
+  }
+  return r;
+}
+
+// 6 号 query 形（+CancellationSignal）：路由至 provider 经典 5 号形（AOSP
+// ContentProvider 基类委派同构；信号面后置）。
+Value CRQuerySignal(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  if (n < 5) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "query arity");
+    *ok = false;
+    return Value{};
+  }
+  return CRQuery(state, self, args, 5, ok);
+}
+
+// Bundle queryArgs 形（API 26+）：路由至经典 5 号形（selection 面按 null；
+// queryArgs 键面后置）。
+Value CRQueryBundle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value classic[5] = {};
+  if (n >= 1) classic[0] = args[0];
+  if (n >= 2) classic[1] = args[1];
+  return CRQuery(state, self, classic, 5, ok);
+}
+
+Value CRInsert(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  VObject* provider = ResolveForUri(state, args, n, ok);
+  if (!*ok || provider == nullptr) return r;
+  Value call[2] = {};
+  if (n >= 1) call[0] = args[0];
+  if (n >= 2) call[1] = args[1];
+  if (!CallVirtual(state, provider, "insert",
+                   {"Landroid/net/Uri;", "Landroid/content/ContentValues;"}, "Landroid/net/Uri;",
+                   call, 2, &r)) {
+    *ok = false;
+  }
+  return r;
+}
+
+// insert(Uri, ContentValues, Bundle)：extras 面后置，路由经典 2 号形。
+Value CRInsertExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return CRInsert(state, self, args, n >= 2 ? 2 : n, ok);
+}
+
+Value CRUpdate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  VObject* provider = ResolveForUri(state, args, n, ok);
+  if (!*ok || provider == nullptr) return r;
+  Value call[4] = {};
+  if (n >= 1) call[0] = args[0];
+  if (n >= 2) call[1] = args[1];
+  if (n >= 3) call[2] = args[2];
+  if (n >= 4) call[3] = args[3];
+  if (!CallVirtual(state, provider, "update",
+                   {"Landroid/net/Uri;", "Landroid/content/ContentValues;", "Ljava/lang/String;",
+                    "[Ljava/lang/String;"},
+                   "I", call, 4, &r)) {
+    *ok = false;
+  }
+  return r;
+}
+
+// update(Uri, ContentValues, Bundle)：路由经典 4 号形（selection 面按 null）。
+Value CRUpdateExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value classic[4] = {};
+  if (n >= 1) classic[0] = args[0];
+  if (n >= 2) classic[1] = args[1];
+  return CRUpdate(state, self, classic, 4, ok);
+}
+
+Value CRDelete(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  VObject* provider = ResolveForUri(state, args, n, ok);
+  if (!*ok || provider == nullptr) return r;
+  Value call[3] = {};
+  if (n >= 1) call[0] = args[0];
+  if (n >= 2) call[1] = args[1];
+  if (n >= 3) call[2] = args[2];
+  if (!CallVirtual(state, provider, "delete",
+                   {"Landroid/net/Uri;", "Ljava/lang/String;", "[Ljava/lang/String;"}, "I", call, 3,
+                   &r)) {
+    *ok = false;
+  }
+  return r;
+}
+
+// delete(Uri, Bundle)：路由经典 3 号形（selection 面按 null）。
+Value CRDeleteExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value classic[3] = {};
+  if (n >= 1) classic[0] = args[0];
+  return CRDelete(state, self, classic, 3, ok);
+}
+
+Value CRGetType(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  VObject* provider = ResolveForUri(state, args, n, ok);
+  if (!*ok || provider == nullptr) return r;
+  if (!CallVirtual(state, provider, "getType", {"Landroid/net/Uri;"}, "Ljava/lang/String;", args, 1,
+                   &r)) {
+    *ok = false;
+  }
+  return r;
+}
+
+// bulkInsert：AOSP Transport.bulkInsert 同构——逐条 insert 计成功数。
+Value CRBulkInsert(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "uri or values");
+    *ok = false;
+    return r;
+  }
+  VArray* arr = reinterpret_cast<VArray*>(const_cast<ObjHeader*>(args[1].ref));
+  int32_t count = 0;
+  for (int32_t i = 0; i < arr->length; i++) {
+    Value one[2] = {};
+    one[0] = args[0];
+    one[1].ref = GetArrRef(arr, i);
+    Value out = CRInsert(state, self, one, 2, ok);
+    if (!*ok) return Value{};
+    if (out.ref != nullptr) count++;
+  }
+  r.i = count;
+  return r;
+}
+
+// call(Uri, method, arg, extras)：provider.call(method, arg, extras) 路由。
+Value CRCallUri(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  VObject* provider = ResolveForUri(state, args, n, ok);
+  if (!*ok || provider == nullptr) return r;
+  Value call[3] = {};
+  if (n >= 2) call[0] = args[1];
+  if (n >= 3) call[1] = args[2];
+  if (n >= 4) call[2] = args[3];
+  if (!CallVirtual(state, provider, "call",
+                   {"Ljava/lang/String;", "Ljava/lang/String;", "Landroid/os/Bundle;"},
+                   "Landroid/os/Bundle;", call, 3, &r)) {
+    *ok = false;
+  }
+  return r;
+}
+
+// call(authority, method, arg, extras)：authority 字符串直接解析路由。
+Value CRCallAuth(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "authority");
+    *ok = false;
+    return r;
+  }
+  std::string auth = Mutf8Arg(args[0]);
+  VObject* provider = ResolveProviderInstance(state, auth, auth, ok);
+  if (!*ok || provider == nullptr) return r;
+  Value call[3] = {};
+  if (n >= 2) call[0] = args[1];
+  if (n >= 3) call[1] = args[2];
+  if (n >= 4) call[2] = args[3];
+  if (!CallVirtual(state, provider, "call",
+                   {"Ljava/lang/String;", "Ljava/lang/String;", "Landroid/os/Bundle;"},
+                   "Landroid/os/Bundle;", call, 3, &r)) {
+    *ok = false;
+  }
+  return r;
+}
+
+// ---- ContentProvider 基类 overload 委派（AOSP 具体形同构）：全形归一经典形 ----
+
+Value CPSelfQuerySignal(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value call[5] = {};
+  for (size_t i = 0; i < 5 && i < n; i++) call[i] = args[i];
+  Value r{};
+  if (!CallVirtual(state, self, "query",
+                   {"Landroid/net/Uri;", "[Ljava/lang/String;", "Ljava/lang/String;",
+                    "[Ljava/lang/String;", "Ljava/lang/String;"},
+                   "Landroid/database/Cursor;", call, 5, &r)) {
+    *ok = false;
+    return r;
+  }
+  *ok = true;
+  return r;
+}
+
+Value CPSelfQueryBundle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value call[5] = {};
+  if (n >= 1) call[0] = args[0];
+  if (n >= 2) call[1] = args[1];
+  Value r{};
+  if (!CallVirtual(state, self, "query",
+                   {"Landroid/net/Uri;", "[Ljava/lang/String;", "Ljava/lang/String;",
+                    "[Ljava/lang/String;", "Ljava/lang/String;"},
+                   "Landroid/database/Cursor;", call, 5, &r)) {
+    *ok = false;
+    return r;
+  }
+  *ok = true;
+  return r;
+}
+
+Value CPSelfInsertExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value call[2] = {};
+  if (n >= 1) call[0] = args[0];
+  if (n >= 2) call[1] = args[1];
+  Value r{};
+  if (!CallVirtual(state, self, "insert",
+                   {"Landroid/net/Uri;", "Landroid/content/ContentValues;"}, "Landroid/net/Uri;",
+                   call, 2, &r)) {
+    *ok = false;
+    return r;
+  }
+  *ok = true;
+  return r;
+}
+
+Value CPSelfUpdateExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value call[4] = {};
+  if (n >= 1) call[0] = args[0];
+  if (n >= 2) call[1] = args[1];
+  Value r{};
+  if (!CallVirtual(state, self, "update",
+                   {"Landroid/net/Uri;", "Landroid/content/ContentValues;", "Ljava/lang/String;",
+                    "[Ljava/lang/String;"},
+                   "I", call, 4, &r)) {
+    *ok = false;
+    return r;
+  }
+  *ok = true;
+  return r;
+}
+
+Value CPSelfDeleteExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value call[3] = {};
+  if (n >= 1) call[0] = args[0];
+  Value r{};
+  if (!CallVirtual(state, self, "delete",
+                   {"Landroid/net/Uri;", "Ljava/lang/String;", "[Ljava/lang/String;"}, "I", call, 3,
+                   &r)) {
+    *ok = false;
+    return r;
+  }
+  *ok = true;
+  return r;
+}
+
+Value CPSelfCall4(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value call[3] = {};
+  if (n >= 2) call[0] = args[1];
+  if (n >= 3) call[1] = args[2];
+  if (n >= 4) call[2] = args[3];
+  Value r{};
+  if (!CallVirtual(state, self, "call",
+                   {"Ljava/lang/String;", "Ljava/lang/String;", "Landroid/os/Bundle;"},
+                   "Landroid/os/Bundle;", call, 3, &r)) {
+    *ok = false;
+    return r;
+  }
+  *ok = true;
+  return r;
+}
+
+// ContentResolver 单例（AOSP ContextImpl.mResolver 每 Context 单例；VM 单
+// 服务桥口径——同 PM/PackageManager 单例语义）。
+VObject* g_content_resolver = nullptr;
+
+Value CtxGetContentResolver(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  if (g_content_resolver == nullptr) {
+    VClass* k = state.linker->FindClass("Landroid/content/ContentResolver;");
+    VObject* cr = k != nullptr ? state.linker->AllocObject(k) : nullptr;
+    if (cr == nullptr) {
+      state.ThrowNew("Ljava/lang/IllegalStateException;", "ContentResolver unavailable");
+      *ok = false;
+      return r;
+    }
+    g_content_resolver = cr;
+    if (state.heap != nullptr) state.heap->Pin(cr);
+  }
+  r.ref = g_content_resolver;
+  return r;
+}
+
+// ---- android.content.ContentProvider ----
+
+Value CPAttachInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n >= 1) {
+    VField* f = FindInstanceField(self->klass, "mContext");
+    if (f != nullptr) SetRefField(self, f->offset, args[0].ref);
+  }
+  // AOSP ActivityThread.installProvider：实例入 provider map（authority 键，
+  // 分号多值逐键）——ContentResolver CRUD 路由的分发源。
+  if (n >= 2 && args[1].ref != nullptr) {
+    VObject* info = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[1].ref));
+    VField* auth_f = FindInstanceField(info->klass, "authority");
+    if (auth_f != nullptr) {
+      ObjHeader* s = GetRefField(info, auth_f->offset);
+      if (s != nullptr) {
+        RegisterProviderInstance(state, static_cast<VString*>(s)->ToModifiedUtf8(), self);
+      }
+    }
+  }
+  return Value{};
+}
+
+// AOSP ContentProvider.getContext()（final：返回 attachInfo 挂载的 mContext）
+Value CPGetContext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  if (self != nullptr) {
+    VField* f = FindInstanceField(self->klass, "mContext");
+    if (f != nullptr) r.ref = GetRefField(self, f->offset);
+  }
+  return r;
+}
+
+// =====================================================================
+// M4.3 android.os 消息循环子系统（docs 04 章 14.10 Guest main Looper、
+// 10 章 19.1 Process State；AOSP Looper/Handler/MessageQueue/Message/HandlerThread
+// 公开语义）。消息队列 = 对象字段链（MessageQueue.mMessages -> Message.next，
+// 按 when 升序稳定排序）；消息泵 = 单线程 VM 虚拟时间推进（延迟消息在 pump
+// 时按虚拟时钟出队，不占 OS 线程——coroutine wait/wake 接线后置）。
+//
+// 线程模型（用户确认）：① 执行按单线程 + 协程（当前验收路径）；② Looper 一律
+// 按线程身份 key 化——myLooper/prepare/Handler 默认绑定走 Thread*->Looper*
+// 身份查找（g_thread_looper），每个 Looper 独立 MessageQueue（无全局单例队列）；
+// HandlerThread = 新 GuestTask + 自己的 Looper（执行暂由单线程泵驱动）。
+// 动态线程（GuestTask 1:1、Carrier 池扩容）就绪：新线程=新身份键，语义不变。
+// =====================================================================
+
+// ---- android.content.Context 设备保护存储面 ----
+// AOSP createDeviceProtectedStorageContext 返回存储 API 落 DE 区的 Context；
+// VM 存储面单一（无 CE/DE 分区），返回等价 Context（this）——语义等价不伪造。
+Value CtxDeviceProtectedContext(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.ref = self;
+  return r;
+}
+
+Value CtxIsDeviceProtected(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = 0;
+  return r;
+}
+
+// AOSP moveSharedPreferencesFrom：SP 名字键全局单存储面（lib SharedPreferencesImpl
+// per-name 单例）——跨 Context 迁移为空操作，恒等完成（true）。
+Value CtxMoveSharedPreferencesFrom(VMState& state, VObject* self, const Value* args, size_t n,
+                                   bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = 1;
+  return r;
+}
+
+// AOSP moveDatabaseFrom 同口径（VM 单存储面：数据库名键全局唯一，跨 Context
+// 迁移为空操作，恒等完成 true）。
+Value CtxMoveDatabaseFrom(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = 1;
+  return r;
+}
+
+// ---- android.content.Context 服务桥（§31.7 B 档）：系统服务单例 ----
+// AOSP：所有 Context 的 getPackageManager() 返回同一系统 PM；getApplicationInfo()
+// 返回本 app 身份。VM 口径 = 全局单例（设备考 semface 装配后落点；宿主测试
+// 自设）。ContextImpl 等子类可另有更具体实现（虚分发优先）。
+VObject* g_context_pm = nullptr;
+VObject* g_context_app_info = nullptr;
+
+Value CtxGetPackageManager(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  if (g_context_pm == nullptr) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "no PackageManager installed");
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  r.ref = g_context_pm;
+  *ok = true;
+  return r;
+}
+
+Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  if (g_context_app_info == nullptr) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "no ApplicationInfo installed");
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  r.ref = g_context_app_info;
+  *ok = true;
+  return r;
+}
+
+// ---- android.content.Context 文件/存储面（AOSP ContextImpl 语义；B 档方法面）----
+// 数据根 = app data dir（SetContextDataDir 落点；设备考语境 = 宿主 app files
+// 目录投影，真实路径自洽、可读写）。路径口径（AOSP ContextImpl）：
+//   getDataDir()               = <root>
+//   getFilesDir()              = <root>/files
+//   getCacheDir()              = <root>/cache
+//   getCodeCacheDir()          = <root>/code_cache
+//   getNoBackupFilesDir()      = <root>/no_backup
+//   getDir(name, mode)         = <root>/<name>
+//   getDatabasePath(name)      = <root>/databases/<name>（绝对名直用）
+//   getSharedPreferencesPath() = <root>/shared_prefs/<name>.xml
+// 目录创建语义（AOSP ensurePrivateDirExists）：取用即建（含缺失父目录）；
+// File 产出 = java.io.File 构造经 lib（<init>(String)，失败回落直写 path 字段，
+// 同 runtime_contract semface 先例）。
+
+std::string g_ctx_data_dir;  // 显式落点（设备/宿主测试各自生命周期设置）
+
+const std::string& CtxDataRoot() {
+  if (g_ctx_data_dir.empty()) {
+    const char* env = std::getenv("DEXVM_DATA_DIR");
+    std::string base = (env != nullptr && env[0] != '\0') ? env : "";
+    if (base.empty()) {
+      const char* tmp = std::getenv("TMPDIR");
+      base = (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp";
+      if (!base.empty() && base.back() == '/') base.pop_back();
+      base += "/dexvm-ctx-data";
+    }
+    if (!base.empty() && base.back() == '/' && base.size() > 1) base.pop_back();
+    g_ctx_data_dir = base;
+  }
+  return g_ctx_data_dir;
+}
+
+// mkdir -p（逐段创建；已有目录视为成功）
+namespace {
+bool EnsureDirPath(const std::string& path) {
+  if (path.empty()) return false;
+  std::string cur;
+  size_t pos = 0;
+  while (pos <= path.size()) {
+    size_t next = path.find('/', pos);
+    if (next == std::string::npos) next = path.size();
+    if (next > 0) {
+      cur.assign(path, 0, next);
+      if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) {
+        struct stat st;
+        if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+      }
+    }
+    if (next == path.size()) break;
+    pos = next + 1;
+  }
+  struct stat st;
+  return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+// java.io.File 产出（构造经 lib：guest <init>(String)；失败回落直写 path 字段）
+VObject* CtxMakeFile(VMState& state, const std::string& path, bool* ok) {
+  VClass* file_cls = state.linker->FindClass("Ljava/io/File;");
+  if (file_cls == nullptr || !CheckClassDefinition(state, file_cls) ||
+      !state.linker->InitializeClass(file_cls, &state)) {
+    if (!state.HasPendingException()) {
+      state.ThrowNew("Ljava/lang/NoClassDefFoundError;", "Ljava/io/File;");
+    }
+    *ok = false;
+    return nullptr;
+  }
+  VObject* file = state.linker->AllocObject(file_cls);
+  if (file == nullptr) {
+    ThrowOOM(state, "Context file face");
+    *ok = false;
+    return nullptr;
+  }
+  std::u16string u(path.begin(), path.end());
+  ObjHeader* pstr = reinterpret_cast<ObjHeader*>(state.linker->AllocString(u));
+  for (auto& m : file_cls->direct_methods) {
+    if (m.name == "<init>" && m.param_types.size() == 1 &&
+        m.param_types[0] == "Ljava/lang/String;") {
+      Value args[2] = {};
+      args[0].ref = file;
+      args[1].ref = pstr;
+      Value ret{};
+      if (InvokeMethod(state, &m, args, 2, &ret) && !state.HasPendingException()) {
+        *ok = true;
+        return file;
+      }
+      state.ClearException();
+      break;
+    }
+  }
+  for (const auto& f : file_cls->instance_fields) {
+    if (f.name == "path") {
+      SetRefField(file, f.offset, pstr);
+      *ok = true;
+      return file;
+    }
+  }
+  state.ThrowNew("Ljava/lang/InternalError;", "java.io.File path field missing");
+  *ok = false;
+  return nullptr;
+}
+
+// 存储目录取用（AOSP ensurePrivateDirExists：取用即建；失败 IllegalStateException）
+Value CtxDirFace(VMState& state, const std::string& rel, bool create, bool* ok) {
+  std::string path = CtxDataRoot();
+  if (!rel.empty()) {
+    if (!path.empty() && path.back() != '/') path += '/';
+    path += rel;
+  }
+  if (create && !EnsureDirPath(path)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "cannot create dir " + path);
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  r.ref = CtxMakeFile(state, path, ok);
+  return r;
+}
+
+// ---- Context 外部存储面（AOSP ContextImpl.getExternal*Dirs + Environment
+// buildExternalStorageAppDirs 同构）：基 = <ext-root>/Android/data/<pkg>/{files,
+// cache}、<ext-root>/Android/media/<pkg>；files 带 type 子目录。建目录
+// best-effort（AOSP ensurePrivateExternalDirsExist：失败仅记日志不抛——
+// FileProvider paths 装配只取路径不写入）。----
+}  // namespace
+std::string g_ctx_external_root;  // 空 = "/storage/emulated/0"（真机语义缺省）
+
+std::string CtxExternalRoot() {
+  if (g_ctx_external_root.empty()) return "/storage/emulated/0";
+  return g_ctx_external_root;
+}
+
+// mBase 链包名 std::string 形（CtxGetPackageName 同链）
+namespace {
+std::string CtxGetPackageNameString(VObject* self) {
+  VObject* c = self;
+  while (c != nullptr) {
+    VField* name_f = FindInstanceField(c->klass, "mPackageName");
+    if (name_f != nullptr) {
+      ObjHeader* s = GetRefField(c, name_f->offset);
+      if (s != nullptr) return static_cast<VString*>(s)->ToModifiedUtf8();
+    }
+    VField* base_f = FindInstanceField(c->klass, "mBase");
+    c = base_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(c, base_f->offset)) : nullptr;
+  }
+  return "";
+}
+
+// pkg = mBase 链包名（虚拟身份）；AOSP buildExternalStorageAppDirs 路径形
+VObject* CtxExternalDirFace(VMState& state, VObject* self, const std::string& kind,
+                            const std::string& type, bool* ok) {
+  std::string root = CtxExternalRoot();
+  if (!root.empty() && root.back() == '/') root.pop_back();
+  std::string pkg = CtxGetPackageNameString(self);
+  std::string path;
+  if (kind == "media") {
+    path = root + "/Android/media/" + pkg;
+  } else {
+    path = root + "/Android/data/" + pkg + "/" + kind;
+    if (!type.empty()) {
+      if (type.find('/') != std::string::npos || type.find('\0') != std::string::npos) {
+        state.ThrowNew("Ljava/lang/IllegalArgumentException;", "bad external dir type");
+        *ok = false;
+        return nullptr;
+      }
+      path += "/" + type;
+    }
+  }
+  EnsureDirPath(path);  // best-effort（AOSP：失败仅日志）
+  return CtxMakeFile(state, path, ok);
+}
+
+}  // namespace
+Value CtxGetExternalFilesDir(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  std::string type = n > 0 ? Mutf8Arg(args[0]) : "";
+  Value r{};
+  r.ref = CtxExternalDirFace(state, self, "files", type, ok);
+  return r;
+}
+
+Value CtxGetExternalCacheDir(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)args;
+  (void)n;
+  Value r{};
+  r.ref = CtxExternalDirFace(state, self, "cache", "", ok);
+  return r;
+}
+
+namespace {
+Value CtxGetExternalMediaDir(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)args;
+  (void)n;
+  Value r{};
+  r.ref = CtxExternalDirFace(state, self, "media", "", ok);
+  return r;
+}
+
+// File[] 单元素装配（AOSP getExternal*Dirs：单存储面投影一档，多卷后置）
+Value CtxDirArray(VMState& state, ObjHeader* dir, bool* ok) {
+  VClass* file_cls = state.linker->FindClass("Ljava/io/File;");
+  VClass* arr_cls = file_cls != nullptr ? state.linker->FindArrayClass(file_cls) : nullptr;
+  VArray* arr = arr_cls != nullptr ? state.linker->AllocArray(arr_cls, 1) : nullptr;
+  if (arr == nullptr) {
+    ThrowOOM(state, "getExternal*Dirs");
+    *ok = false;
+    return Value{};
+  }
+  SetArrRef(arr, 0, dir);
+  Value r{};
+  r.ref = arr;
+  return r;
+}
+
+}  // namespace
+Value CtxGetExternalFilesDirs(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  Value dir = CtxGetExternalFilesDir(state, self, args, n, ok);
+  if (!*ok) return Value{};
+  return CtxDirArray(state, dir.ref, ok);
+}
+
+Value CtxGetExternalCacheDirs(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  (void)args;
+  (void)n;
+  Value dir = CtxGetExternalCacheDir(state, self, nullptr, 0, ok);
+  if (!*ok) return Value{};
+  return CtxDirArray(state, dir.ref, ok);
+}
+
+Value CtxGetExternalMediaDirs(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  (void)args;
+  (void)n;
+  Value dir = CtxGetExternalMediaDir(state, self, nullptr, 0, ok);
+  if (!*ok) return Value{};
+  return CtxDirArray(state, dir.ref, ok);
+}
+
+// AOSP makeFilename：名内路径分隔符非法（IllegalArgumentException）
+namespace {
+bool CtxSimpleName(VMState& state, const std::string& name, const char* what) {
+  if (!name.empty() && name.find('/') == std::string::npos) return true;
+  state.ThrowNew("Ljava/lang/IllegalArgumentException;",
+                 std::string("Bad ") + what + ": " + name);
+  return false;
+}
+
+}  // namespace
+Value CtxGetDataDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)args; (void)n;
+  return CtxDirFace(state, "", true, ok);
+}
+
+Value CtxGetFilesDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)args; (void)n;
+  return CtxDirFace(state, "files", true, ok);
+}
+
+// Context.openFileOutput(name, mode)：<filesDir>/<name> FileOutputStream
+// （AOSP ContextImpl.openFileOutput；MODE_APPEND=0x8000 映射 append 构造）。
+Value CtxOpenFileOutput(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 2) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "openFileOutput args");
+    *ok = false;
+    return r;
+  }
+  std::string name = Mutf8Arg(args[0]);
+  int32_t mode = args[1].i;
+  if (!CtxSimpleName(state, name, "file name")) {
+    *ok = false;
+    return r;
+  }
+  bool dir_ok = true;
+  Value dirv = CtxDirFace(state, "files", true, &dir_ok);
+  if (!dir_ok || dirv.ref == nullptr) {
+    *ok = false;
+    return r;
+  }
+  VObject* dir_obj = reinterpret_cast<VObject*>(dirv.ref);
+  VField* pf = FindInstanceField(dir_obj->klass, "path");
+  ObjHeader* ps = pf != nullptr ? GetRefField(dir_obj, pf->offset) : nullptr;
+  std::string dir = ps != nullptr ? static_cast<VString*>(ps)->ToModifiedUtf8() : "";
+  std::string path = dir.empty() ? name : dir + "/" + name;
+  bool append = (mode & 0x8000) != 0;  // MODE_APPEND
+  bool lib_ok = true;
+  Value sarg{};
+  sarg.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(std::u16string(
+      path.begin(), path.end())));
+  if (append) {
+    Value cargs[2] = {};
+    cargs[0] = sarg;
+    cargs[1].i = 1;
+    VObject* fos = NewLibObject(state, "Ljava/io/FileOutputStream;",
+                                {"Ljava/lang/String;", "Z"}, cargs, 2, &lib_ok);
+    r.ref = reinterpret_cast<ObjHeader*>(fos);
+  } else {
+    VObject* fos = NewLibObject(state, "Ljava/io/FileOutputStream;", {"Ljava/lang/String;"},
+                                &sarg, 1, &lib_ok);
+    r.ref = reinterpret_cast<ObjHeader*>(fos);
+  }
+  if (!lib_ok) {
+    state.ClearException();
+    state.ThrowNew("Ljava/io/FileNotFoundException;", path);
+    *ok = false;
+    return r;
+  }
+  return r;
+}
+
+// Context.openFileInput(name)：<filesDir>/<name> FileInputStream（缺文件
+// 抛 FileNotFoundException——AOSP openFileInput 语义）。
+Value CtxOpenFileInput(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 1) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "openFileInput args");
+    *ok = false;
+    return r;
+  }
+  std::string name = Mutf8Arg(args[0]);
+  if (!CtxSimpleName(state, name, "file name")) {
+    *ok = false;
+    return r;
+  }
+  bool dir_ok = true;
+  Value dirv = CtxDirFace(state, "files", true, &dir_ok);
+  if (!dir_ok || dirv.ref == nullptr) {
+    *ok = false;
+    return r;
+  }
+  VObject* dir_obj = reinterpret_cast<VObject*>(dirv.ref);
+  VField* pf = FindInstanceField(dir_obj->klass, "path");
+  ObjHeader* ps = pf != nullptr ? GetRefField(dir_obj, pf->offset) : nullptr;
+  std::string dir = ps != nullptr ? static_cast<VString*>(ps)->ToModifiedUtf8() : "";
+  std::string path = dir + "/" + name;
+  bool lib_ok = true;
+  Value sarg{};
+  sarg.ref = reinterpret_cast<ObjHeader*>(
+      state.linker->AllocString(std::u16string(path.begin(), path.end())));
+  VObject* fis = NewLibObject(state, "Ljava/io/FileInputStream;", {"Ljava/lang/String;"}, &sarg,
+                              1, &lib_ok);
+  if (!lib_ok) {
+    state.ClearException();
+    state.ThrowNew("Ljava/io/FileNotFoundException;", path);
+    *ok = false;
+    return r;
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(fis);
+  return r;
+}
+
+Value CtxGetCacheDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)args; (void)n;
+  return CtxDirFace(state, "cache", true, ok);
+}
+
+Value CtxGetCodeCacheDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)args; (void)n;
+  return CtxDirFace(state, "code_cache", true, ok);
+}
+
+Value CtxGetNoBackupFilesDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)args; (void)n;
+  return CtxDirFace(state, "no_backup", true, ok);
+}
+
+// AOSP getDir(name, mode)：<root>/<name> 取用即建（mode 忽略 = MODE_PRIVATE）
+Value CtxGetDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  std::string name = n >= 1 ? Mutf8Arg(args[0]) : std::string();
+  if (!CtxSimpleName(state, name, "directory name")) {
+    *ok = false;
+    return Value{};
+  }
+  return CtxDirFace(state, name, true, ok);
+}
+
+// AOSP getDatabasePath(name)：相对名落 <root>/databases/（databases 目录取用即建）；
+// 绝对名按 AOSP 拆父目录 + basename（保证 basename 无目录穿越，直用原路径）。
+Value CtxGetDatabasePath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  std::string name = n >= 1 ? Mutf8Arg(args[0]) : std::string();
+  if (name.empty()) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "empty database name");
+    *ok = false;
+    return Value{};
+  }
+  if (name[0] == '/') {
+    Value r{};
+    r.ref = CtxMakeFile(state, name, ok);
+    return r;
+  }
+  if (!CtxSimpleName(state, name, "database name")) {
+    *ok = false;
+    return Value{};
+  }
+  if (!EnsureDirPath(CtxDataRoot() + "/databases")) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;",
+                   "cannot create dir " + CtxDataRoot() + "/databases");
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  r.ref = CtxMakeFile(state, CtxDataRoot() + "/databases/" + name, ok);
+  return r;
+}
+
+// 数据库目录项（getDatabaseNames/databaseList 共用口径）：缺失目录 = 空集。
+namespace {
+std::vector<std::string> CtxDatabaseEntries() {
+  std::vector<std::string> names;
+  std::string dir = CtxDataRoot() + "/databases";
+  DIR* d = ::opendir(dir.c_str());
+  if (d == nullptr) return names;
+  while (struct dirent* e = ::readdir(d)) {
+    std::string nm = e->d_name;
+    if (nm == "." || nm == "..") continue;
+    names.push_back(nm);
+  }
+  ::closedir(d);
+  return names;
+}
+
+// getDatabaseNames()：数据库目录项名集（String[]）。
+}  // namespace
+Value CtxGetDatabaseNames(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)args; (void)n;
+  std::vector<std::string> names = CtxDatabaseEntries();
+  VClass* str_cls = state.linker->FindClass("Ljava/lang/String;");
+  VClass* sarr_cls = str_cls != nullptr ? state.linker->FindArrayClass(str_cls) : nullptr;
+  VArray* arr = sarr_cls != nullptr
+                    ? state.linker->AllocArray(sarr_cls, static_cast<int32_t>(names.size()))
+                    : nullptr;
+  if (arr == nullptr) {
+    ThrowOOM(state, "getDatabaseNames");
+    *ok = false;
+    return Value{};
+  }
+  for (size_t i = 0; i < names.size(); i++) {
+    std::u16string u(names[i].begin(), names[i].end());
+    SetArrRef(arr, static_cast<int32_t>(i),
+              reinterpret_cast<ObjHeader*>(state.linker->AllocString(u)));
+  }
+  Value r{};
+  r.ref = arr;
+  *ok = true;
+  return r;
+}
+
+// deleteDatabase(name)：AOSP 口径（主文件删除即成，缺失即真）；伴随日志
+// （-journal/-wal/-shm/-mj，SQLiteDatabase.deleteDatabase 语义）一并清除。
+Value CtxDeleteDatabase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  std::string name = n >= 1 ? Mutf8Arg(args[0]) : std::string();
+  if (name.empty()) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "empty database name");
+    *ok = false;
+    return Value{};
+  }
+  std::string path;
+  if (name[0] == '/') {
+    path = name;
+  } else {
+    if (!CtxSimpleName(state, name, "database name")) {
+      *ok = false;
+      return Value{};
+    }
+    path = CtxDataRoot() + "/databases/" + name;
+  }
+  static const char* kCompanions[] = {"", "-journal", "-wal", "-shm", "-mj"};
+  for (const char* suffix : kCompanions) {
+    ::unlink((path + suffix).c_str());
+  }
+  struct stat st;
+  Value r{};
+  r.i = (::stat(path.c_str(), &st) != 0) ? 1 : 0;
+  *ok = true;
+  return r;
+}
+
+// AOSP getSharedPreferencesPath(name)：<root>/shared_prefs/<name>.xml
+// （preferences 目录取用即建，AOSP getPreferencesDir 口径）。
+Value CtxGetSharedPreferencesPath(VMState& state, VObject* self, const Value* args, size_t n,
+                                 bool* ok) {
+  (void)self;
+  std::string name = n >= 1 ? Mutf8Arg(args[0]) : std::string();
+  if (!CtxSimpleName(state, name, "preferences name")) {
+    *ok = false;
+    return Value{};
+  }
+  if (!EnsureDirPath(CtxDataRoot() + "/shared_prefs")) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;",
+                   "cannot create dir " + CtxDataRoot() + "/shared_prefs");
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  r.ref = CtxMakeFile(state, CtxDataRoot() + "/shared_prefs/" + name + ".xml", ok);
+  return r;
+}
+
+// ---- android.content.Context.getSharedPreferences（lib 缝，§31.7 B 档）----
+// SP 面整体在 lib（runtime-libs android.content.SharedPreferences*，随
+// runtime.dex 打包；纯 Java 零 native 面/零布局需求）。本钩子仅转调 lib
+// SharedPreferencesImpl.getInstance(name)（per-name 单例内存 Map；mode 忽略
+// =MODE_PRIVATE 语义），除此之外无内建面。
+namespace {
+VMethod* SpFindStatic(VClass* k, const char* name, std::vector<std::string> params,
+                      const char* ret) {
+  if (k == nullptr) return nullptr;
+  for (VClass* c = k; c != nullptr; c = c->super_class) {
+    for (auto& m : c->direct_methods) {
+      if (m.IsStatic() && m.name == name && m.return_type == ret && m.param_types == params) {
+        return &m;
+      }
+    }
+    for (auto& m : c->virtual_methods) {
+      if (m.IsStatic() && m.name == name && m.return_type == ret && m.param_types == params) {
+        return &m;
+      }
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+Value CtxGetSharedPreferences(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  (void)self;
+  VClass* impl = state.linker->FindClass("Landroid/content/SharedPreferencesImpl;");
+  if (impl == nullptr || !CheckClassDefinition(state, impl) ||
+      !state.linker->InitializeClass(impl, &state)) {
+    if (!state.HasPendingException()) {
+      state.ThrowNew("Ljava/lang/NoClassDefFoundError;",
+                     "Landroid/content/SharedPreferencesImpl;");
+    }
+    *ok = false;
+    return Value{};
+  }
+  VMethod* get = SpFindStatic(impl, "getInstance", {"Ljava/lang/String;"},
+                              "Landroid/content/SharedPreferences;");
+  if (get == nullptr) {
+    state.ThrowNew("Ljava/lang/NoSuchMethodError;",
+                   "Landroid/content/SharedPreferencesImpl;.getInstance(Ljava/lang/String;)");
+    *ok = false;
+    return Value{};
+  }
+  Value arg{};
+  if (n >= 1) arg = args[0];  // guest String 透传（lib 侧 null -> ""）
+  Value r{};
+  if (!InvokeMethod(state, get, &arg, 1, &r)) {
+    *ok = false;
+    return Value{};
+  }
+  *ok = true;
+  return r;
+}
+
+// ---- android.content.VmPrefsStore：SharedPreferencesImpl 落盘钩子 ----
+// lib SP 面（android.content.SharedPreferencesImpl）是进程内 Map；本钩子把
+// 键值表落到 <ctxDataRoot>/shared_prefs/<name>.xml（与 AOSP 路径同源），
+// 让 guest 账户/配置跨会话持久化——实测账户初始化依赖本地 guest 账户，不落盘
+// 则每次启动 currentAccount 为空，Zonfig 配置拉取失败（无首页 tab）。
+namespace {
+std::string PrefsStorePath(const std::string& name) {
+  return CtxDataRoot() + "/shared_prefs/" + name + ".xml";
+}
+}  // namespace
+
+namespace {
+// AOSP 不校验 prefs 名（空名合法）；VM 仅拒绝路径分隔符防越界写。
+bool PrefsNameSafe(const std::string& name) {
+  return name.find('/') == std::string::npos && name.find('\0') == std::string::npos;
+}
+}  // namespace
+
+Value VmPrefsRead(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 1) return r;
+  std::string name = Mutf8Arg(args[0]);
+  if (!PrefsNameSafe(name)) {
+    *ok = false;
+    return r;
+  }
+  std::ifstream in(PrefsStorePath(name), std::ios::binary);
+  if (!in) return r;
+  std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  // 内容为 ASCII 线格式（base64 编码键值），逐字节宽化即可
+  std::u16string u(data.begin(), data.end());
+  r.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(u));
+  return r;
+}
+
+Value VmPrefsWrite(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n < 2 || args[0].ref == nullptr) return Value{};
+  std::string name = Mutf8Arg(args[0]);
+  if (!PrefsNameSafe(name)) {
+    *ok = false;
+    return Value{};
+  }
+  EnsureDirPath(CtxDataRoot() + "/shared_prefs");
+  std::ofstream out(PrefsStorePath(name), std::ios::binary | std::ios::trunc);
+  if (out) {
+    std::string data = Mutf8Arg(args[1]);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+  }
+  return Value{};
+}
+
+}  // namespace dexvm::runtime

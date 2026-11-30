@@ -777,14 +777,6 @@ VObject* SockImplFd(VObject* self) {
   return fdobj;
 }
 
-// 实例字段（沿继承链）引用槽读写
-VObject* GetObjField(VObject* o, const char* name) {
-  VField* f = FindInstField(o->klass, name);
-  VObject* v = nullptr;
-  if (f != nullptr) std::memcpy(&v, o->field_data() + f->offset, sizeof(v));
-  return v;
-}
-
 void SetObjField(VObject* o, const char* name, VObject* v) {
   VField* f = FindInstField(o->klass, name);
   if (f != nullptr) std::memcpy(o->field_data() + f->offset, &v, sizeof(v));

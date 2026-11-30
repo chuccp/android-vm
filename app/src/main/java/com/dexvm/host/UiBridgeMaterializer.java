@@ -1,5 +1,55 @@
 package com.dexvm.host;
 
+import static com.dexvm.host.UiBridgeProtocol.KIND_FULL;
+import static com.dexvm.host.UiBridgeProtocol.KIND_PATCH;
+import static com.dexvm.host.UiBridgeProtocol.MAGIC;
+import static com.dexvm.host.UiBridgeProtocol.PATCH_ADD;
+import static com.dexvm.host.UiBridgeProtocol.PATCH_REMOVE;
+import static com.dexvm.host.UiBridgeProtocol.PATCH_UPDATE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ALPHA;
+import static com.dexvm.host.UiBridgeProtocol.PROP_BG_COLOR;
+import static com.dexvm.host.UiBridgeProtocol.PROP_BOUNDS;
+import static com.dexvm.host.UiBridgeProtocol.PROP_CHECKED;
+import static com.dexvm.host.UiBridgeProtocol.PROP_DATE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_DRAWER_OPEN;
+import static com.dexvm.host.UiBridgeProtocol.PROP_GRAVITY;
+import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_CLICK;
+import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_LONG_CLICK;
+import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_BYTES;
+import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_RESOURCE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_GRAVITY;
+import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_KIND;
+import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_MARGINS;
+import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_PARAMS;
+import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_WEIGHT;
+import static com.dexvm.host.UiBridgeProtocol.PROP_MEASURED;
+import static com.dexvm.host.UiBridgeProtocol.PROP_MENU_ITEMS;
+import static com.dexvm.host.UiBridgeProtocol.PROP_NAV_CLICK;
+import static com.dexvm.host.UiBridgeProtocol.PROP_NUM_STARS;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ORIENTATION;
+import static com.dexvm.host.UiBridgeProtocol.PROP_PAGER_ITEM;
+import static com.dexvm.host.UiBridgeProtocol.PROP_PADDING;
+import static com.dexvm.host.UiBridgeProtocol.PROP_PROGRESS;
+import static com.dexvm.host.UiBridgeProtocol.PROP_RATING;
+import static com.dexvm.host.UiBridgeProtocol.PROP_SUBTITLE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_SUGGESTIONS;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_COLOR;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_SIZE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TIME;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TRANSLATION;
+import static com.dexvm.host.UiBridgeProtocol.PROP_VIDEO_PATH;
+import static com.dexvm.host.UiBridgeProtocol.PROP_VIDEO_PLAYING;
+import static com.dexvm.host.UiBridgeProtocol.PROP_VIDEO_SEEK;
+import static com.dexvm.host.UiBridgeProtocol.PROP_VISIBILITY;
+import static com.dexvm.host.UiBridgeProtocol.PROP_WINDOW_DIM;
+import static com.dexvm.host.UiBridgeProtocol.PROP_WINDOW_POPUP_TOKEN;
+import static com.dexvm.host.UiBridgeProtocol.VERSION;
+
+import com.dexvm.host.UiBridgeModels.Node;
+import com.dexvm.host.UiBridgeModels.PatchOp;
+import com.dexvm.host.UiBridgeModels.Prop;
+
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
@@ -28,14 +78,11 @@ import android.widget.CheckedTextView;
 import android.widget.CompoundButton;
 import android.widget.DatePicker;
 import android.widget.EditText;
-import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
-import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RatingBar;
-import android.widget.RelativeLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
@@ -44,22 +91,17 @@ import android.widget.TimePicker;
 import android.widget.ToggleButton;
 import android.widget.VideoView;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
+import androidx.core.view.GravityCompat;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 /**
  * UI 桥接 P1 宿主物化器：桥轨 View 树 envelope（ViewSnapshot/ViewPatch + draw
@@ -78,115 +120,12 @@ import java.util.zip.ZipFile;
 public final class UiBridgeMaterializer {
     private static final String TAG = "DexVmUiBridge";
 
-    // ---- 协议常量（镜像 bridge/ui_bridge_protocol.h）----
-    private static final int MAGIC = 0x52424955;
-    private static final int VERSION = 1;
-    private static final int KIND_FULL = 1;
-    private static final int KIND_PATCH = 2;
-    private static final int NO_OBJECT = -1; // kNoObject = 0xFFFFFFFF
-
-    private static final int PATCH_ADD = 1;
-    private static final int PATCH_REMOVE = 2;
-    private static final int PATCH_UPDATE = 3;
-
-    private static final int PROP_TEXT = 1;
-    private static final int PROP_VISIBILITY = 2;
-    private static final int PROP_BOUNDS = 3;
-    private static final int PROP_PADDING = 4;
-    private static final int PROP_TEXT_SIZE = 5;
-    private static final int PROP_TEXT_COLOR = 6;
-    private static final int PROP_BG_COLOR = 7;
-    private static final int PROP_ALPHA = 8;
-    private static final int PROP_SCROLL = 9;
-    private static final int PROP_MEASURED = 10;
-    private static final int PROP_LAYOUT_PARAMS = 11;
-    private static final int PROP_HAS_CLICK = 12;
-    private static final int PROP_TRANSLATION = 13;
-    private static final int PROP_GRAVITY = 14;
-    private static final int PROP_IMAGE_RESOURCE = 15;
-    private static final int PROP_IMAGE_BYTES = 16;
-    private static final int PROP_PROGRESS = 17;
-    private static final int PROP_VIDEO_PATH = 18;
-    private static final int PROP_VIDEO_SEEK = 19;
-    private static final int PROP_VIDEO_PLAYING = 20;
-    private static final int PROP_LAYOUT_GRAVITY = 21;
-    private static final int PROP_ORIENTATION = 22;
-    private static final int PROP_LAYOUT_MARGINS = 23;
-    private static final int PROP_LAYOUT_WEIGHT = 24;
-    private static final int PROP_LAYOUT_KIND = 25;
-    private static final int PROP_WINDOW_DIM = 26;
-    private static final int PROP_CHECKED = 27;
-    private static final int PROP_HAS_LONG_CLICK = 28;
-    private static final int PROP_RATING = 29;
-    private static final int PROP_NUM_STARS = 30;
-    private static final int PROP_DRAWER_OPEN = 31;
-    private static final int PROP_SUBTITLE = 32;
-    private static final int PROP_NAV_CLICK = 33;
-    private static final int PROP_MENU_ITEMS = 34;
-    private static final int PROP_SUGGESTIONS = 35;
-    private static final int PROP_DATE = 36;
-    private static final int PROP_TIME = 37;
-    private static final int PROP_WINDOW_POPUP_TOKEN = 38;
-
-    private static final int TYPE_INT = 1;
-    private static final int TYPE_FLOAT = 2;
-    private static final int TYPE_BOOL = 3;
-    private static final int TYPE_STRING = 4;
-    private static final int TYPE_RECT = 5;
-    private static final int TYPE_POINT = 6;
-    private static final int TYPE_HANDLE = 7;
-    private static final int TYPE_BYTES = 8;
-
-    // ---- 协议数据形 ----
-
-    static final class Prop {
-        int key;
-        int type;
-        long i;          // INT/BOOL/HANDLE(object_id<<8|kind)/POINT(x,y 打包不在此)
-        float f;
-        String s;
-        byte[] bytes;
-        int[] rect = new int[4];
-
-        long asLong() { return i; }
-        int asInt() { return (int) i; }
-    }
-
-    static final class Node {
-        int objectId;
-        int handleKind;
-        int parentId;
-        int childIndex;
-        int guestViewId = -1;
-        String className = "";
-        final List<Prop> props = new ArrayList<>();
-        final List<Integer> children = new ArrayList<>();
-
-        Prop prop(int key) {
-            for (Prop p : props) if (p.key == key) return p;
-            return null;
-        }
-    }
-
-    static final class PatchOp {
-        int op;
-        int objectId;
-        int handleKind;
-        int parentId;
-        int childIndex;
-        int guestViewId = -1;
-        String className = "";
-        final List<Prop> props = new ArrayList<>();
-    }
-
     /** apply() 产物：物化根 + 协议面统计（revision 脏计数随 patch 累积）。 */
     public static final class Result {
         public View root;
-        public int revision;
         public boolean patch;
         public int nodeCount;
         public int drawCommands;
-        public int dirtyCount;
     }
 
     // ---- 状态 ----
@@ -244,17 +183,16 @@ public final class UiBridgeMaterializer {
     private View root;
     // Dialog 叠加层：窗口根（parentId 无父）出现时，用一个 wrapper 托管
     // Activity 根 + scrim + 窗口内容根；Dialog 对象本身不出 guest。
-    private HostFrameLayout overlayWrapper;
+    private UiBridgeHostLayouts.Frame overlayWrapper;
     private final Map<Integer, View> dialogScrims = new HashMap<>();
-    private int appliedRevision = 0;
     private int dirtyCount = 0;
-    private String apkPath;
     // guest APK 资源 drawable 装载（XML vector / bitmap；ImageDrawable 物化）。
     private ApkDrawableLoader drawableLoader;
     private final Map<Integer, String> appliedVideoPath = new HashMap<>();
+    private UiBridgeMediaResolver mediaResolver;
 
     public UiBridgeMaterializer(Context context) {
-        // guest DisplayMetrics 固定 320dpi（framework_app.cc），宿主模拟器约
+        // guest DisplayMetrics 固定 320dpi（framework_resources_theme.cc），宿主模拟器约
         // 420dpi；不覆盖会让 Switch/Button/EditText 等宿主控件按宿主密度
         // 自量，比 guest 布局大约 30%。物化控件统一用 guest 密度出画。
         Configuration cfg = new Configuration(context.getResources().getConfiguration());
@@ -264,15 +202,64 @@ public final class UiBridgeMaterializer {
 
     /** 目标 APK 路径（VideoView 的 android.resource:// 源从 APK 抽包真播放）。 */
     public void setApkPath(String path) {
-        this.apkPath = path;
+        this.mediaResolver = path != null ? new UiBridgeMediaResolver(this.context, path) : null;
+        if (drawableLoader != null) drawableLoader.close();
         this.drawableLoader = path != null ? new ApkDrawableLoader(context, path) : null;
     }
 
-    public int appliedRevision() { return appliedRevision; }
+    /** Detach the materialized tree and release media/resource state owned by it. */
+    public void close() {
+        stopVideos(root);
+        if (root != null && root.getParent() instanceof ViewGroup) {
+            ((ViewGroup) root.getParent()).removeView(root);
+        }
+        views.clear();
+        nodes.clear();
+        absoluteViews.clear();
+        childGravity.clear();
+        childWeight.clear();
+        textWatchersInstalled.clear();
+        seekListenersInstalled.clear();
+        longClickInstalled.clear();
+        ratingListenersInstalled.clear();
+        drawerListenersInstalled.clear();
+        suppressDrawerEvents.clear();
+        drawerLastApplied.clear();
+        toolbarNavInstalled.clear();
+        toolbarMenuListenersInstalled.clear();
+        appliedToolbarMenu.clear();
+        appliedSuggestions.clear();
+        dateListenersInstalled.clear();
+        suppressDateEvents.clear();
+        timeListenersInstalled.clear();
+        suppressTimeEvents.clear();
+        suppressRatingEvents.clear();
+        suppressTextEvents.clear();
+        pendingHostEdits.clear();
+        dialogScrims.clear();
+        appliedVideoPath.clear();
+        overlayWrapper = null;
+        dirtyCount = 0;
+        root = null;
+        if (drawableLoader != null) {
+            drawableLoader.close();
+            drawableLoader = null;
+        }
+        mediaResolver = null;
+    }
 
-    public int dirtyCount() { return dirtyCount; }
-
-    public View rootView() { return root; }
+    private static void stopVideos(View view) {
+        if (view == null) return;
+        if (view instanceof VideoView) {
+            ((VideoView) view).stopPlayback();
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                stopVideos(group.getChildAt(i));
+            }
+        }
+    }
 
     /**
      * 按 guest mId 寻址宿主物化 View（弹层锚点解析：PopupMenu 以 guest 锚点
@@ -309,271 +296,32 @@ public final class UiBridgeMaterializer {
         }
 
         Result result = new Result();
-        result.revision = revision;
         result.patch = kind == KIND_PATCH;
 
         if (kind == KIND_FULL) {
-            List<Node> list = parseFull(buf);
+            List<Node> list = UiBridgeEnvelopeParser.parseFull(buf);
             result.nodeCount = list.size();
-            rebuild(list, revision);
+            rebuild(list);
         } else if (kind == KIND_PATCH) {
-            List<PatchOp> ops = parsePatch(buf);
+            List<PatchOp> ops = UiBridgeEnvelopeParser.parsePatch(buf);
             result.nodeCount = views.size();
-            result.dirtyCount = ops.size();
             dirtyCount += ops.size();
             applyOps(ops);
-            appliedRevision = revision;
         } else {
             throw new IllegalStateException("ui-bridge: unknown kind " + kind);
         }
 
         buf.position(snapshotEnd);
-        result.drawCommands = countDrawCommands(buf, drawBytes);
+        result.drawCommands = UiBridgeEnvelopeParser.countDrawCommands(buf, drawBytes);
         result.root = root;
-        appliedRevision = revision;
-        Log.i(TAG, "materialized rev=" + revision + (result.patch ? " patch" : " full")
-                + " nodes=" + result.nodeCount + " drawCmds=" + result.drawCommands
-                + " dirty=" + dirtyCount);
-        logLayoutStats();
-        if (kind == KIND_FULL) scheduleHostSizeDump();
-        if (root instanceof TextView) {
-            TextView tv = (TextView) root;
-            CharSequence t = tv.getText();
-            Log.i(TAG, "root debug: class=TextView textLen=" + (t == null ? -1 : t.length())
-                    + " sample=[" + (t == null ? "null" : t.toString().replace('\n', '|'))
-                    + "] textSize=" + tv.getTextSize() + " vis=" + tv.getVisibility()
-                    + " w=" + tv.getWidth() + " h=" + tv.getHeight());
-        } else if (root != null) {
-            Log.i(TAG, "root debug: class=" + root.getClass().getName());
-        }
+        UiBridgeDiagnostics.logApplied(TAG, revision, result.patch, result.nodeCount,
+                result.drawCommands, dirtyCount, root, nodes, views);
         return result;
-    }
-
-    /** 宿主布局后的可见尺寸诊断（guest 类名 -> 实际 w/h；定位遮挡/零尺寸）。 */
-    private void scheduleHostSizeDump() {
-        final View r = root;
-        if (r == null) return;
-        r.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                StringBuilder sb = new StringBuilder();
-                int shown = 0;
-                for (Node n : nodes.values()) {
-                    View v = views.get(n.objectId);
-                    if (v == null || v.getVisibility() == View.GONE) continue;
-                    if (v.getWidth() <= 0 || v.getHeight() <= 0) continue;
-                    sb.append(" [").append(n.className).append(" ")
-                            .append(v.getWidth()).append("x").append(v.getHeight()).append("]");
-                    if (++shown >= 40) break;
-                }
-                Log.i(TAG, "host sizes=" + shown + sb);
-                StringBuilder tree = new StringBuilder();
-                dumpHostTree(root, tree, 0, new int[] {70});
-                Log.i(TAG, "host tree" + tree);
-                // 全屏覆盖层归因：面积 >=500x500 且有非零背景色的宿主 View。
-                StringBuilder cover = new StringBuilder();
-                for (View v : views.values()) {
-                    if (v.getVisibility() != View.VISIBLE) continue;
-                    if (v.getWidth() < 500 || v.getHeight() < 500) continue;
-                    Drawable d = v.getBackground();
-                    int c = d instanceof ColorDrawable ? ((ColorDrawable) d).getColor() : 0;
-                    if (c == 0) continue;
-                    String nodeCls = "?";
-                    for (Node n : nodes.values()) {
-                        if (views.get(n.objectId) == v) {
-                            nodeCls = n.className;
-                            break;
-                        }
-                    }
-                    cover.append(" [").append(v.getClass().getSimpleName()).append("<")
-                            .append(nodeCls).append("> ").append(v.getWidth()).append("x")
-                            .append(v.getHeight()).append(" bg=#").append(Integer.toHexString(c))
-                            .append(" a=").append(v.getAlpha()).append(" kids=")
-                            .append(v instanceof ViewGroup ? ((ViewGroup) v).getChildCount() : -1)
-                            .append("]");
-                }
-                Log.i(TAG, "full-bg views" + cover);
-            }
-        }, 800);
-    }
-
-    /** 宿主物化树 z-order 诊断：class/尺寸/可见性/alpha/背景色。 */
-    private void dumpHostTree(View v, StringBuilder sb, int depth, int[] budget) {
-        if (v == null || budget[0] <= 0) return;
-        budget[0]--;
-        int bg = 0;
-        Drawable d = v.getBackground();
-        if (d instanceof ColorDrawable) bg = ((ColorDrawable) d).getColor();
-        for (int i = 0; i < depth; i++) sb.append("  ");
-        sb.append(v.getClass().getSimpleName()).append(" ").append(v.getWidth()).append("x")
-                .append(v.getHeight()).append(" vis=").append(v.getVisibility()).append(" a=")
-                .append(v.getAlpha()).append(" bg=#").append(Integer.toHexString(bg)).append('\n');
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) {
-                dumpHostTree(g.getChildAt(i), sb, depth + 1, budget);
-            }
-        }
-    }
-
-    /** 布局诊断：几何收敛度（bounds 有效 vs 交宿主布局的节点）。 */
-    private void logLayoutStats() {
-        int positive = 0;
-        int zero = 0;
-        StringBuilder sample = new StringBuilder();
-        for (Node n : nodes.values()) {
-            Prop b = n.prop(PROP_BOUNDS);
-            boolean ok = b != null
-                    && b.rect[2] - b.rect[0] > 0 && b.rect[3] - b.rect[1] > 0;
-            if (ok) {
-                positive++;
-            } else {
-                zero++;
-                if (zero <= 6) {
-                    Prop lp = n.prop(PROP_LAYOUT_PARAMS);
-                    Prop m = n.prop(PROP_MEASURED);
-                    sample.append(" [").append(n.className)
-                            .append(" lp=").append(lp != null ? lp.rect[0] + "x" + lp.rect[1] : "?")
-                            .append(" m=").append(m != null ? m.rect[0] + "x" + m.rect[1] : "?")
-                            .append("]");
-                }
-            }
-        }
-        StringBuilder key = new StringBuilder();
-        int keyCount = 0;
-        for (Node n : nodes.values()) {
-            String cls = n.className != null ? n.className : "";
-            if (keyCount >= 10) break;
-            if (!(cls.contains("BottomNav") || cls.contains("TabLayout")
-                    || cls.contains("Toolbar") || cls.contains("Search"))) {
-                continue;
-            }
-            Prop b = n.prop(PROP_BOUNDS);
-            Prop lp = n.prop(PROP_LAYOUT_PARAMS);
-            Prop m = n.prop(PROP_MEASURED);
-            Prop o = n.prop(PROP_ORIENTATION);
-            key.append(" [").append(cls)
-                    .append(" b=").append(b != null
-                            ? (b.rect[2] - b.rect[0]) + "x" + (b.rect[3] - b.rect[1]) : "?")
-                    .append(" lp=").append(lp != null ? lp.rect[0] + "x" + lp.rect[1] : "?")
-                    .append(" m=").append(m != null ? m.rect[0] + "x" + m.rect[1] : "?")
-                    .append(" o=").append(o != null ? o.asInt() : "?")
-                    .append("]");
-            keyCount++;
-        }
-        Log.i(TAG, "layout bounds+=" + positive + " bounds0=" + zero + sample + key);
-    }
-
-    // ---- 解析（小端，镜像 ui_bridge_protocol.cc 线格式）----
-
-    private List<Node> parseFull(ByteBuffer buf) {
-        int count = buf.getInt();
-        List<Node> list = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-            Node n = new Node();
-            n.objectId = buf.getInt();
-            n.handleKind = buf.get() & 0xFF;
-            buf.get();
-            buf.getShort();
-            n.parentId = buf.getInt();
-            n.childIndex = buf.getInt();
-            n.guestViewId = buf.getInt();
-            n.className = readStr16(buf);
-            int props = buf.getShort() & 0xFFFF;
-            for (int p = 0; p < props; p++) n.props.add(readProp(buf));
-            list.add(n);
-        }
-        return list;
-    }
-
-    private List<PatchOp> parsePatch(ByteBuffer buf) {
-        buf.getInt(); // base_revision（校验留给上层 revision 语义）
-        int count = buf.getInt();
-        List<PatchOp> ops = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-            PatchOp op = new PatchOp();
-            op.op = buf.get() & 0xFF;
-            buf.get();
-            buf.getShort();
-            op.objectId = buf.getInt();
-            op.handleKind = buf.get() & 0xFF;
-            buf.get();
-            buf.getShort();
-            op.parentId = buf.getInt();
-            op.childIndex = buf.getInt();
-            op.guestViewId = buf.getInt();
-            op.className = readStr16(buf);
-            int props = buf.getShort() & 0xFFFF;
-            for (int p = 0; p < props; p++) op.props.add(readProp(buf));
-            ops.add(op);
-        }
-        return ops;
-    }
-
-    private Prop readProp(ByteBuffer buf) {
-        Prop p = new Prop();
-        p.key = buf.getShort() & 0xFFFF;
-        p.type = buf.get() & 0xFF;
-        buf.get();
-        switch (p.type) {
-            case TYPE_INT:
-            case TYPE_BOOL:
-                p.i = buf.getInt();
-                break;
-            case TYPE_FLOAT:
-                p.f = buf.getFloat();
-                break;
-            case TYPE_STRING:
-                p.s = readStr16(buf);
-                break;
-            case TYPE_RECT:
-                for (int i = 0; i < 4; i++) p.rect[i] = buf.getInt();
-                break;
-            case TYPE_POINT:
-                p.rect[0] = buf.getInt();
-                p.rect[1] = buf.getInt();
-                break;
-            case TYPE_HANDLE:
-                p.i = buf.getInt();
-                buf.get();
-                buf.get();
-                buf.getShort();
-                break;
-            case TYPE_BYTES: {
-                int len = buf.getInt();
-                if (len < 0 || len > buf.remaining()) {
-                    throw new IllegalStateException("ui-bridge: bad bytes len " + len);
-                }
-                p.bytes = new byte[len];
-                buf.get(p.bytes);
-                break;
-            }
-            default:
-                throw new IllegalStateException("ui-bridge: bad prop type " + p.type);
-        }
-        return p;
-    }
-
-    private static String readStr16(ByteBuffer buf) {
-        int bytes = buf.getShort() & 0xFFFF;
-        byte[] raw = new byte[bytes];
-        buf.get(raw);
-        return new String(raw, StandardCharsets.UTF_16LE);
-    }
-
-    private int countDrawCommands(ByteBuffer buf, int drawBytes) {
-        int end = buf.position() + drawBytes;
-        if (drawBytes == 0) return 0;
-        int count = scanDrawSegment(buf);
-        if (buf.position() != end) {
-            throw new IllegalStateException("ui-bridge: draw segment drift");
-        }
-        return count;
     }
 
     // ---- 全量重建 ----
 
-    private void rebuild(List<Node> list, int revision) {
+    private void rebuild(List<Node> list) {
         // 清旧树
         for (View v : views.values()) {
             if (v.getParent() instanceof ViewGroup) {
@@ -622,7 +370,6 @@ public final class UiBridgeMaterializer {
         } else {
             root = materializeMultiRoot(roots);
         }
-        appliedRevision = revision;
     }
 
     private View materializeTree(Node node) {
@@ -639,7 +386,7 @@ public final class UiBridgeMaterializer {
 
     /** 多根快照（Activity 根 + Dialog/PopupWindow 窗口根）：wrapper 托管叠加层。 */
     private View materializeMultiRoot(List<Node> roots) {
-        HostFrameLayout wrapper = new HostFrameLayout(context);
+        UiBridgeHostLayouts.Frame wrapper = newFrameLayout(context);
         overlayWrapper = wrapper;
         for (Node r : roots) {
             Prop dim = r.prop(PROP_WINDOW_DIM);
@@ -719,9 +466,9 @@ public final class UiBridgeMaterializer {
     }
 
     /** 窗口根（无父节点）的增量出现：把当前根移入 wrapper 并返回。 */
-    private HostFrameLayout ensureOverlayWrapper() {
+    private UiBridgeHostLayouts.Frame ensureOverlayWrapper() {
         if (overlayWrapper != null) return overlayWrapper;
-        HostFrameLayout wrapper = new HostFrameLayout(context);
+        UiBridgeHostLayouts.Frame wrapper = newFrameLayout(context);
         if (root != null) {
             if (root.getParent() instanceof ViewGroup) {
                 ((ViewGroup) root.getParent()).removeView(root);
@@ -743,111 +490,23 @@ public final class UiBridgeMaterializer {
     }
 
     private View materializeLeaf(Node node) {
-        // 按类名后缀匹配宿主控件：知乎大量使用自定义子类（ZHImageView、
-        // ZTextView、AppCompatTextView…），精确匹配会全部退化成通用容器，
-        // 图片/文字等属性无法物化（开屏/骨架因此整片空白）。
-        String cls = node.className != null ? node.className : "";
-        View v;
-        if (cls.endsWith("EditText")) {
-            v = new EditText(context);
-        } else if (cls.endsWith("AutoCompleteTextView")) {
-            // guest lib 自动完成框：宿主真控件承载下拉建议（键入回灌同 EditText）。
-            v = new AutoCompleteTextView(context);
-        } else if (cls.endsWith("CheckBox")) {
-            v = new CheckBox(context);
-        } else if (cls.endsWith("RadioButton")) {
-            v = new RadioButton(context);
-        } else if (cls.endsWith("ToggleButton")) {
-            v = new ToggleButton(context);
-        } else if (cls.endsWith("SeekBar")) {
-            v = new SeekBar(context);
-        } else if (cls.endsWith("RatingBar")) {
-            v = new RatingBar(context);
-        } else if (cls.endsWith("CheckedTextView")) {
-            CheckedTextView checkedTextView = new CheckedTextView(context);
-            checkedTextView.setCheckMarkDrawable(android.R.drawable.checkbox_on_background);
-            v = checkedTextView;
-        } else if (cls.endsWith("Toolbar")) {
-            // guest lib Toolbar -> 宿主真 android.widget.Toolbar（原生 app bar：
-            // 标题/子标题/汉堡导航/溢出菜单/阴影）。
-            android.widget.Toolbar toolbar = new android.widget.Toolbar(context);
-            toolbar.setTitleTextColor(0xFF0E3731);
-            toolbar.setSubtitleTextColor(0xFF13866F);
-            toolbar.setElevation(dpToPx(4));
-            v = toolbar;
-        } else if (cls.endsWith("DatePicker")) {
-            v = new DatePicker(context);
-        } else if (cls.endsWith("TimePicker")) {
-            v = new TimePicker(context);
-        } else if (cls.endsWith("ImageButton")) {
-            // ImageButton 以图片出画（AOSP ImageButton extends ImageView）。
-            v = new ImageView(context);
-        } else if (cls.endsWith("Button") || cls.contains("Button")) {
-            v = new Button(context);
-        } else if (cls.endsWith("TextSwitcher") || cls.endsWith("ViewSwitcher") ||
-                   cls.endsWith("ViewAnimator")) {
-            // 搜索栏提示轮播（SearchTextSwitcher 等）：快照文本挂在切换器节点上，
-            // 容器物化不会出字；按文本叶节点出画（轮播态取当前文本）。
-            v = new TextView(context);
-        } else if (cls.endsWith("Switch") || cls.endsWith("SwitchCompat")) {
-            // 仅精确开关类（TextSwitcher/ViewSwitcher 含 "Switch" 子串——搜索栏
-            // 的提示轮播被误物化成 Switch 的根因）。
-            v = new Switch(context);
-        } else if (cls.endsWith("TextView")) {
-            v = new TextView(context);
-        } else if (cls.endsWith("ImageView") || cls.contains("DraweeView")) {
-            // Fresco Drawee 族最终继承 ImageView；按图片叶节点物化。
-            v = new ImageView(context);
-        } else if (cls.contains("ProgressBar")) {
-            v = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
-        } else if (cls.endsWith("VideoView")) {
-            v = new VideoView(context);
-        } else if (cls.endsWith("HorizontalScrollView")) {
-            // 真滚动容器（此前按 FrameLayout 物化，长内容不可达/不可滚）。
-            v = new HorizontalScrollView(context);
-        } else if (cls.endsWith("ScrollView")) {
-            final ScrollView scrollView = new ScrollView(context);
-            // 首次布局后回内容顶部：宿主焦点/search 与子项分批挂载可能把
-            // ScrollView 带到中部。只校正一次，不与用户后续滑动对抗。
-            scrollView.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
-                private boolean corrected;
+        View v = UiBridgeViewFactory.create(context, node,
+                new UiBridgeViewFactory.LayoutProvider() {
+                    @Override
+                    public View linear() {
+                        return new UiBridgeHostLayouts.Linear(
+                                context, absoluteViews, childGravity, childWeight);
+                    }
 
-                @Override
-                public void onLayoutChange(View v, int l, int t, int r, int b,
-                                           int ol, int ot, int or, int ob) {
-                    if (corrected) return;
-                    corrected = true;
-                    scrollView.scrollTo(0, 0);
-                }
-            });
-            v = scrollView;
-        } else if (cls.endsWith("DrawerLayout")) {
-            // guest androidx DrawerLayout（runtime.dex 垫片）-> 宿主真
-            // androidx DrawerLayout：原生边缘手势/动画/遮罩/返回键语义。
-            androidx.drawerlayout.widget.DrawerLayout drawerLayout =
-                    new androidx.drawerlayout.widget.DrawerLayout(context);
-            // 原生抽屉投影（宿主主题未带 drawerLayoutStyle 时缺省 0）。
-            drawerLayout.setDrawerElevation(dpToPx(8));
-            v = drawerLayout;
-        } else if (isLinearContainer(node, cls)) {
-            // AOSP 线性容器（含 ZHLinearLayout2 等派生类）：按 orientation
-            // 做行/列流式布局。
-            v = new HostLinearLayout(context);
-        } else {
-            // FrameLayout / RelativeLayout / ScrollView / 自定义容器：
-            // 宿主 FrameLayout 语义（子 View 按 gravity/margin 叠放）。
-            v = new HostFrameLayout(context);
-        }
+                    @Override
+                    public View frame() {
+                        return newFrameLayout(context);
+                    }
+                },
+                dpToPx(4), dpToPx(8));
         applyProps(v, node);
         wireClick(v, node);
         return v;
-    }
-
-    /** 容器是否为 LinearLayout 族：guest 父类链判定优先，类名兜底。 */
-    private static boolean isLinearContainer(Node node, String cls) {
-        Prop lk = node.prop(PROP_LAYOUT_KIND);
-        if (lk != null && lk.asInt() != 0) return lk.asInt() == 1;
-        return cls.contains("LinearLayout");
     }
 
     private void attach(View parent, View child, Node node, Node parentNode) {
@@ -856,6 +515,20 @@ public final class UiBridgeMaterializer {
             return;
         }
         ViewGroup group = (ViewGroup) parent;
+        if (group instanceof HostRecyclerView) {
+            ((HostRecyclerView) group).addGuestChild(child,
+                    new ViewGroup.MarginLayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+        if (group instanceof HostViewPager2) {
+            ((HostViewPager2) group).addGuestChild(child,
+                    new ViewGroup.MarginLayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
+            return;
+        }
         // DrawerLayout：内容子项 match_parent，抽屉子项按 guest 窄宽 + 左缘
         // gravity；开合状态由宿主真 DrawerLayout 承担（guest 手势面不重放）。
         if (group instanceof androidx.drawerlayout.widget.DrawerLayout) {
@@ -914,7 +587,8 @@ public final class UiBridgeMaterializer {
             int mh = measured != null ? measured.rect[1] : 0;
             Prop weight = node.prop(PROP_LAYOUT_WEIGHT);
             float wv = weight != null ? weight.f : 0f;
-            boolean weightedLinear = wv > 0 && parent instanceof HostLinearLayout;
+            boolean weightedLinear = wv > 0
+                    && parent instanceof UiBridgeHostLayouts.Linear;
             if (weightedLinear) childWeight.put(child, wv);
             else childWeight.remove(child);
             // guest 已测出 0x0 的 match_parent 子项（如 CoordinatorLayout 的
@@ -961,8 +635,10 @@ public final class UiBridgeMaterializer {
         Prop grav = node.prop(PROP_LAYOUT_GRAVITY);
         int g = grav != null ? grav.asInt() : 0;
         boolean gravityDrawer =
-                (g & Gravity.HORIZONTAL_GRAVITY_MASK) == Gravity.LEFT
-                        || (g & Gravity.HORIZONTAL_GRAVITY_MASK) == Gravity.RIGHT;
+                (g & Gravity.HORIZONTAL_GRAVITY_MASK)
+                        == (GravityCompat.START & Gravity.HORIZONTAL_GRAVITY_MASK)
+                        || (g & Gravity.HORIZONTAL_GRAVITY_MASK)
+                        == (GravityCompat.END & Gravity.HORIZONTAL_GRAVITY_MASK);
         boolean drawer = gravityDrawer || gw > 0;
         if (!drawer) {
             // 内容面：与宿主 DrawerLayout 同尺寸，绝对子项照旧由 Host 容器自摆。
@@ -978,7 +654,7 @@ public final class UiBridgeMaterializer {
             }
             int height = gh > 0 ? gh : ViewGroup.LayoutParams.MATCH_PARENT;
             group.addView(child, new androidx.drawerlayout.widget.DrawerLayout.LayoutParams(
-                    width, height, Gravity.START));
+                    width, height, GravityCompat.START));
         }
         absoluteViews.remove(child);
         // 首帧重建时 kPropDrawerOpen 先于子项落地（applyProps 在叶创建时执行）：
@@ -991,6 +667,10 @@ public final class UiBridgeMaterializer {
         return Math.round(dp * context.getResources().getDisplayMetrics().density);
     }
 
+    private UiBridgeHostLayouts.Frame newFrameLayout(Context context) {
+        return new UiBridgeHostLayouts.Frame(context, absoluteViews, childGravity);
+    }
+
     /** 宿主 DrawerLayout 是否已有 START gravity 的抽屉子项（无子项时开合会抛）。 */
     private static boolean hasDrawerChild(androidx.drawerlayout.widget.DrawerLayout group) {
         for (int i = 0; i < group.getChildCount(); i++) {
@@ -998,7 +678,8 @@ public final class UiBridgeMaterializer {
             // START=0x00800003；先按水平掩码取绝对缘（LTR 下等于 LEFT=3）。
             if (p instanceof androidx.drawerlayout.widget.DrawerLayout.LayoutParams
                     && (((androidx.drawerlayout.widget.DrawerLayout.LayoutParams) p).gravity
-                            & Gravity.HORIZONTAL_GRAVITY_MASK) == Gravity.LEFT) {
+                            & Gravity.HORIZONTAL_GRAVITY_MASK)
+                            == (GravityCompat.START & Gravity.HORIZONTAL_GRAVITY_MASK)) {
                 return true;
             }
         }
@@ -1009,11 +690,11 @@ public final class UiBridgeMaterializer {
     private void applyDrawerState(final androidx.drawerlayout.widget.DrawerLayout group,
                                   boolean open) {
         if (!hasDrawerChild(group)) return;
-        if (group.isDrawerOpen(Gravity.START) == open) return;
+        if (group.isDrawerOpen(GravityCompat.START) == open) return;
         suppressDrawerEvents.add(group);
         try {
-            if (open) group.openDrawer(Gravity.START);
-            else group.closeDrawer(Gravity.START);
+            if (open) group.openDrawer(GravityCompat.START);
+            else group.closeDrawer(GravityCompat.START);
             drawerLastApplied.put(group, open);  // 动画结束的回声在 dispatchDrawer 丢弃
         } catch (Throwable t) {
             Log.w(TAG, "drawer state apply failed open=" + open, t);
@@ -1331,11 +1012,17 @@ public final class UiBridgeMaterializer {
         if (v instanceof VideoView) {
             applyVideoProps((VideoView) v, node);
         }
-        if (v instanceof HostLinearLayout) {
+        if (v instanceof HostViewPager2) {
+            Prop pagerItem = node.prop(PROP_PAGER_ITEM);
+            if (pagerItem != null) {
+                ((HostViewPager2) v).applyCurrentItem(pagerItem.asInt());
+            }
+        }
+        if (v instanceof UiBridgeHostLayouts.Linear) {
             Prop g = node.prop(PROP_GRAVITY);
-            if (g != null) ((HostLinearLayout) v).gravityProp = g.asInt();
+            if (g != null) ((UiBridgeHostLayouts.Linear) v).gravityProp = g.asInt();
             Prop o = node.prop(PROP_ORIENTATION);
-            if (o != null) ((HostLinearLayout) v).orientationProp = o.asInt();
+            if (o != null) ((UiBridgeHostLayouts.Linear) v).orientationProp = o.asInt();
         }
         Prop pad = node.prop(PROP_PADDING);
         if (pad != null
@@ -1369,7 +1056,7 @@ public final class UiBridgeMaterializer {
         if (path != null && path.s != null && !path.s.isEmpty()) {
             String prev = appliedVideoPath.get(node.objectId);
             if (!path.s.equals(prev)) {
-                String resolved = resolveVideoPath(path.s);
+                String resolved = mediaResolver != null ? mediaResolver.resolve(path.s) : path.s;
                 if (resolved != null) {
                     vv.setVideoPath(resolved);
                     appliedVideoPath.put(node.objectId, path.s);
@@ -1383,41 +1070,6 @@ public final class UiBridgeMaterializer {
             if (playing.asInt() != 0) vv.start();
             else vv.pause();
         }
-    }
-
-    /** android.resource://pkg/type/name -> APK 内 res/type/name.* 抽到缓存文件；
-     *  网络/普通路径原样返回。 */
-    private String resolveVideoPath(String src) {
-        if (src.startsWith("android.resource://")) {
-            String rest = src.substring("android.resource://".length());
-            String[] parts = rest.split("/");
-            if (parts.length < 3) return null;
-            String entryPrefix = "res/" + parts[1] + "/" + parts[2];
-            File out = new File(context.getCacheDir(), "bridge-media/" + parts[2] + ".bin");
-            if (out.exists() && out.length() > 0) return out.getAbsolutePath();
-            if (apkPath == null) return null;
-            try (ZipFile zip = new ZipFile(apkPath)) {
-                Enumeration<? extends ZipEntry> en = zip.entries();
-                while (en.hasMoreElements()) {
-                    ZipEntry ze = en.nextElement();
-                    String zn = ze.getName();
-                    if (!zn.equals(entryPrefix) && !zn.startsWith(entryPrefix + ".")) continue;
-                    File parent = out.getParentFile();
-                    if (parent != null) parent.mkdirs();
-                    try (InputStream in = zip.getInputStream(ze);
-                         FileOutputStream fo = new FileOutputStream(out)) {
-                        byte[] buf = new byte[64 * 1024];
-                        int n;
-                        while ((n = in.read(buf)) > 0) fo.write(buf, 0, n);
-                    }
-                    return out.getAbsolutePath();
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "video extract failed: " + src, t);
-            }
-            return null;
-        }
-        return src;
     }
 
     private void wireClick(final View v, final Node node) {
@@ -1616,7 +1268,6 @@ public final class UiBridgeMaterializer {
                     }
                     Node node = new Node();
                     node.objectId = op.objectId;
-                    node.handleKind = op.handleKind;
                     node.parentId = op.parentId;
                     node.childIndex = op.childIndex;
                     node.guestViewId = op.guestViewId;
@@ -1632,7 +1283,7 @@ public final class UiBridgeMaterializer {
                     } else if (!nodes.containsKey(node.parentId)) {
                         // 窗口根（parent_id = kNoObject = -1）：Dialog / PopupWindow
                         // 内容树作为叠加根挂到 wrapper（宿主不知道窗口对象）。
-                        HostFrameLayout wrapper = ensureOverlayWrapper();
+                        UiBridgeHostLayouts.Frame wrapper = ensureOverlayWrapper();
                         Prop dim = node.prop(PROP_WINDOW_DIM);
                         if (dim != null && dim.f > 0f) {
                             View scrim = makeScrim(dim.f);
@@ -1735,7 +1386,7 @@ public final class UiBridgeMaterializer {
                             Prop weight = node.prop(PROP_LAYOUT_WEIGHT);
                             float wv = weight != null ? weight.f : 0f;
                             boolean weightedLinear = wv > 0
-                                    && v.getParent() instanceof HostLinearLayout;
+                                    && v.getParent() instanceof UiBridgeHostLayouts.Linear;
                             if (weightedLinear) childWeight.put(v, wv);
                             else childWeight.remove(v);
                             nw = weightedLinear && gw == 0 ? 0 : lpDimension(gw, mw);
@@ -1774,246 +1425,4 @@ public final class UiBridgeMaterializer {
         }
     }
 
-    // ---- 物化容器 ----
-    //
-    // 双轨布局：
-    // 1) guest traversal 已产出绝对 bounds 的节点：按 guest 几何精确摆放
-    //    （不做二次解释，保真度最高）；
-    // 2) bounds 缺失（traversal 因个别组件失败未收敛）：按 guest
-    //    LayoutParams（MATCH_PARENT / WRAP_CONTENT / 定值）构造宿主 MeasureSpec，
-    //    由宿主真 View 自己 measure/layout。这就是"视图层桥接后布局归宿主"。
-
-    private static final int LAYOUT_FRAME = 0;
-    private static final int LAYOUT_VERTICAL = 1;
-    private static final int LAYOUT_HORIZONTAL = 2;
-
-    /** 子 View measure；返回内容包围盒 (w,h)。 */
-    private int[] measureChildrenHost(ViewGroup group, int ws, int hs, int mode) {
-        int parentW = View.MeasureSpec.getSize(ws);
-        int parentH = View.MeasureSpec.getSize(hs);
-        int contentW = Math.max(0, parentW - group.getPaddingLeft() - group.getPaddingRight());
-        int contentH = Math.max(0, parentH - group.getPaddingTop() - group.getPaddingBottom());
-        int maxW = 0;
-        int maxH = 0;
-        int totalW = 0;
-        int totalH = 0;
-        ArrayList<View> weighted = new ArrayList<>();
-        float totalWeight = 0f;
-        for (int i = 0; i < group.getChildCount(); i++) {
-            View child = group.getChildAt(i);
-            if (child.getVisibility() == View.GONE) continue;
-            ViewGroup.MarginLayoutParams lp =
-                    (ViewGroup.MarginLayoutParams) child.getLayoutParams();
-            int hMargin = lp.leftMargin + lp.rightMargin;
-            int vMargin = lp.topMargin + lp.bottomMargin;
-            boolean absolute = absoluteViews.containsKey(child)
-                    && lp.width > 0 && lp.height > 0;
-            int cw;
-            int ch;
-            if (absolute) {
-                child.measure(View.MeasureSpec.makeMeasureSpec(lp.width, View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(lp.height, View.MeasureSpec.EXACTLY));
-                cw = lp.leftMargin + child.getMeasuredWidth() + lp.rightMargin;
-                ch = lp.topMargin + child.getMeasuredHeight() + lp.bottomMargin;
-                maxW = Math.max(maxW, cw);
-                maxH = Math.max(maxH, ch);
-                if (mode == LAYOUT_VERTICAL) totalH = Math.max(totalH, ch);
-                if (mode == LAYOUT_HORIZONTAL) totalW = Math.max(totalW, cw);
-            } else {
-                child.measure(makeChildSpec(contentW, ws, lp.width),
-                        makeChildSpec(contentH, hs, lp.height));
-                cw = child.getMeasuredWidth() + hMargin;
-                ch = child.getMeasuredHeight() + vMargin;
-                maxW = Math.max(maxW, cw);
-                maxH = Math.max(maxH, ch);
-                if (mode == LAYOUT_VERTICAL) totalH += ch;
-                else if (mode == LAYOUT_HORIZONTAL) totalW += cw;
-                Float weight = childWeight.get(child);
-                if (weight != null && weight > 0) {
-                    weighted.add(child);
-                    totalWeight += weight;
-                }
-            }
-        }
-        // AOSP LinearLayout 权重轮：0dp/weight 子项分配剩余空间。
-        if ((mode == LAYOUT_VERTICAL || mode == LAYOUT_HORIZONTAL) && totalWeight > 0) {
-            int available = mode == LAYOUT_VERTICAL ? contentH : contentW;
-            int used = mode == LAYOUT_VERTICAL ? totalH : totalW;
-            int extra = available - used;
-            if (extra > 0) {
-                for (View child : weighted) {
-                    Float f = childWeight.get(child);
-                    if (f == null || f <= 0) continue;
-                    int share = (int) (extra * f / totalWeight);
-                    int nw = child.getMeasuredWidth();
-                    int nh = child.getMeasuredHeight();
-                    if (mode == LAYOUT_VERTICAL) nh += share;
-                    else nw += share;
-                    child.measure(View.MeasureSpec.makeMeasureSpec(nw, View.MeasureSpec.EXACTLY),
-                            View.MeasureSpec.makeMeasureSpec(nh, View.MeasureSpec.EXACTLY));
-                }
-                if (mode == LAYOUT_VERTICAL) totalH = available;
-                else totalW = available;
-            }
-        }
-        int extW = mode == LAYOUT_HORIZONTAL ? totalW : maxW;
-        int extH = mode == LAYOUT_VERTICAL ? totalH : maxH;
-        return new int[] {
-                Math.max(extW + group.getPaddingLeft() + group.getPaddingRight(), 0),
-                Math.max(extH + group.getPaddingTop() + group.getPaddingBottom(), 0)};
-    }
-
-    /** 宿主 measure 语义：定值 -> EXACTLY；MATCH_PARENT/WRAP_CONTENT 按父 spec。 */
-    private static int makeChildSpec(int contentSize, int parentSpec, int childDimension) {
-        int parentMode = View.MeasureSpec.getMode(parentSpec);
-        if (childDimension >= 0) {
-            int dim = childDimension;
-            // guest LP 解析异常值兜底（实测某分隔 View layout_width 落成
-            // 49152px，会把同一行后续 tab 全部推到屏外）；只夹极端值，
-            // 正常固定尺寸/滚动内容不受影响。
-            if (dim > 16384 && contentSize > 0) dim = contentSize;
-            return View.MeasureSpec.makeMeasureSpec(dim, View.MeasureSpec.EXACTLY);
-        }
-        if (childDimension == ViewGroup.LayoutParams.MATCH_PARENT) {
-            return View.MeasureSpec.makeMeasureSpec(contentSize,
-                    parentMode == View.MeasureSpec.UNSPECIFIED
-                            ? View.MeasureSpec.UNSPECIFIED : View.MeasureSpec.EXACTLY);
-        }
-        return View.MeasureSpec.makeMeasureSpec(contentSize,
-                parentMode == View.MeasureSpec.UNSPECIFIED
-                        ? View.MeasureSpec.UNSPECIFIED : View.MeasureSpec.AT_MOST);
-    }
-
-    /** 宿主布局：绝对几何按 guest 位置；无几何节点按容器语义摆放。 */
-    private void layoutChildrenHost(ViewGroup group, int mode, int gravityProp) {
-        int groupWidth = group.getWidth();
-        int groupHeight = group.getHeight();
-        int contentW = Math.max(0,
-                groupWidth - group.getPaddingLeft() - group.getPaddingRight());
-        int contentH = Math.max(0,
-                groupHeight - group.getPaddingTop() - group.getPaddingBottom());
-        int x = group.getPaddingLeft();
-        int y = group.getPaddingTop();
-        for (int i = 0; i < group.getChildCount(); i++) {
-            View child = group.getChildAt(i);
-            if (child.getVisibility() == View.GONE) continue;
-            ViewGroup.MarginLayoutParams lp =
-                    (ViewGroup.MarginLayoutParams) child.getLayoutParams();
-            int cw = child.getMeasuredWidth();
-            int ch = child.getMeasuredHeight();
-            int left;
-            int top;
-            boolean absolute = absoluteViews.containsKey(child)
-                    && lp.width > 0 && lp.height > 0;
-            if (absolute) {
-                left = lp.leftMargin;
-                top = lp.topMargin;
-                x = Math.max(x, left + cw + lp.rightMargin);
-                y = Math.max(y, top + ch + lp.bottomMargin);
-            } else if (mode == LAYOUT_VERTICAL) {
-                left = group.getPaddingLeft() + lp.leftMargin;
-                if ((gravityProp & 0x1) != 0) {  // Gravity.CENTER_HORIZONTAL
-                    left = Math.max(group.getPaddingLeft(),
-                            group.getPaddingLeft() + (contentW - cw) / 2);
-                }
-                top = y + lp.topMargin;
-                y = top + ch + lp.bottomMargin;
-            } else if (mode == LAYOUT_HORIZONTAL) {
-                top = group.getPaddingTop() + lp.topMargin;
-                if ((gravityProp & 0x10) != 0) {  // Gravity.CENTER_VERTICAL
-                    top = Math.max(group.getPaddingTop(),
-                            group.getPaddingTop() + (contentH - ch) / 2);
-                }
-                left = x + lp.leftMargin;
-                x = left + cw + lp.rightMargin;
-            } else {
-                // Frame 语义：按 LayoutParams.gravity 在内容区定位。
-                Integer gv = childGravity.get(child);
-                int g = gv != null ? gv : 0;
-                left = group.getPaddingLeft() + lp.leftMargin;
-                top = group.getPaddingTop() + lp.topMargin;
-                int hg = g & 0x7;
-                if (hg == 5) {  // Gravity.RIGHT
-                    left = groupWidth - group.getPaddingRight() - lp.rightMargin - cw;
-                } else if (hg == 1) {  // Gravity.CENTER_HORIZONTAL
-                    left = group.getPaddingLeft() + (contentW - cw) / 2;
-                }
-                int vg = g & 0x70;
-                if (vg == 0x50) {  // Gravity.BOTTOM
-                    top = groupHeight - group.getPaddingBottom() - lp.bottomMargin - ch;
-                } else if (vg == 0x10) {  // Gravity.CENTER_VERTICAL
-                    top = group.getPaddingTop() + (contentH - ch) / 2;
-                }
-            }
-            child.layout(left, top, left + cw, top + ch);
-        }
-    }
-
-    final class HostLinearLayout extends LinearLayout {
-        int gravityProp = 0;
-        int orientationProp = 1;  // LinearLayout.VERTICAL
-
-        HostLinearLayout(Context c) {
-            super(c);
-            setOrientation(VERTICAL);
-        }
-
-        @Override
-        protected void onMeasure(int ws, int hs) {
-            int mode = orientationProp == 1 ? LAYOUT_VERTICAL : LAYOUT_HORIZONTAL;
-            int[] ext = measureChildrenHost(this, ws, hs, mode);
-            setMeasuredDimension(View.resolveSize(ext[0], ws), View.resolveSize(ext[1], hs));
-        }
-
-        @Override
-        protected void onLayout(boolean changed, int l, int t, int r, int b) {
-            int mode = orientationProp == 1 ? LAYOUT_VERTICAL : LAYOUT_HORIZONTAL;
-            layoutChildrenHost(this, mode, gravityProp);
-        }
-    }
-
-    final class HostFrameLayout extends ViewGroup {
-        HostFrameLayout(Context c) {
-            super(c);
-        }
-
-        @Override
-        protected ViewGroup.LayoutParams generateDefaultLayoutParams() {
-            return new ViewGroup.MarginLayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-
-        @Override
-        protected void onMeasure(int ws, int hs) {
-            int[] ext = measureChildrenHost(this, ws, hs, LAYOUT_FRAME);
-            setMeasuredDimension(View.resolveSize(ext[0], ws), View.resolveSize(ext[1], hs));
-        }
-
-        @Override
-        protected void onLayout(boolean changed, int l, int t, int r, int b) {
-            layoutChildrenHost(this, LAYOUT_FRAME, 0);
-        }
-    }
-
-    // ---- draw 命令段扫描（计数/校验；物化不消费）----
-
-    static int scanDrawSegment(ByteBuffer buf) {
-        int count = buf.getInt();
-        for (int i = 0; i < count; i++) {
-            int op = buf.get() & 0xFF;
-            buf.get();
-            buf.getShort();
-            buf.position(buf.position() + 4 * 4 + 8 * 4 + 4); // f[4] i[8] color
-            if (op == 9) { // kDrawText：str16
-                int bytes = buf.getShort() & 0xFFFF;
-                buf.position(buf.position() + bytes);
-            } else if (op == 10) { // kDrawBitmap：u32 len + pixels
-                int len = buf.getInt();
-                buf.position(buf.position() + len * 4);
-            } else {
-                buf.getInt(); // u32 0
-            }
-        }
-        return count;
-    }
 }

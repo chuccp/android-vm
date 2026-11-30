@@ -9,7 +9,6 @@ namespace {
 
 // header_item 字段偏移（standard dex，对照 dex_file_structs.h / DEX 规范）。
 constexpr size_t kOffMagic = 0x00;          // u1[8] "dex\n035\0"
-constexpr size_t kOffChecksum = 0x08;       // u4
 constexpr size_t kOffFileSize = 0x20;       // u4
 constexpr size_t kOffHeaderSize = 0x24;     // u4
 constexpr size_t kOffEndianTag = 0x28;      // u4
@@ -45,15 +44,8 @@ constexpr uint16_t kMapClassDefItem = 0x0006;
 constexpr uint16_t kMapCallSiteIdItem = 0x0007;
 constexpr uint16_t kMapMethodHandleItem = 0x0008;
 constexpr uint16_t kMapMapList = 0x1000;
-constexpr uint16_t kMapTypeList = 0x1001;
-constexpr uint16_t kMapAnnotationSetRefList = 0x1002;
 constexpr uint16_t kMapAnnotationSetItem = 0x1003;
 constexpr uint16_t kMapClassDataItem = 0x2000;
-constexpr uint16_t kMapCodeItem = 0x2001;
-constexpr uint16_t kMapStringDataItem = 0x2002;
-constexpr uint16_t kMapDebugInfoItem = 0x2003;
-constexpr uint16_t kMapAnnotationItem = 0x2004;
-constexpr uint16_t kMapEncodedArrayItem = 0x2005;
 constexpr uint16_t kMapAnnotationsDirectoryItem = 0x2006;
 constexpr uint16_t kMapHiddenapiClassData = 0xF000;
 

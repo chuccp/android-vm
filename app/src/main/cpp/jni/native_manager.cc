@@ -129,8 +129,6 @@ using dexvm::runtime::VMethod;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VMState;
 
-inline JNIEnvExt* Ext(JNIEnv* env) { return static_cast<JNIEnvExt*>(env); }
-
 std::string MethodSignature(const VMethod& m) {
   std::string s = "(";
   for (const auto& p : m.param_types) s += p;

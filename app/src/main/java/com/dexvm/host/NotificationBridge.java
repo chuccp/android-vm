@@ -4,12 +4,10 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.Context;
-import android.os.Build;
 import android.util.Log;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -41,38 +39,15 @@ public final class NotificationBridge {
         if (sThread != null || context == null) return;
         Context app = context.getApplicationContext();
         final Context ctx = app != null ? app : context;
-        sThread = new Thread(() -> run(ctx), "dexvm-notify");
-        sThread.setDaemon(true);
-        sThread.start();
-    }
-
-    private static void run(Context ctx) {
         NotificationManager nm = (NotificationManager)
                 ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) {
             Log.i(TAG, "no notification service");
             return;
         }
-        Set<String> channels = new HashSet<>();
-        while (true) {
-            byte[] req;
-            try {
-                req = NativeBridge.nativeNotificationTake();
-            } catch (Throwable t) {
-                try {
-                    Thread.sleep(500);
-                } catch (InterruptedException e) {
-                    return;
-                }
-                continue;
-            }
-            if (req == null) continue;
-            try {
-                dispatch(ctx, nm, channels, req);
-            } catch (Throwable t) {
-                Log.w(TAG, "dispatch failed", t);
-            }
-        }
+        final Set<String> channels = new HashSet<>();
+        sThread = BridgePump.start("dexvm-notify", NativeBridge::nativeNotificationTake,
+                request -> dispatch(ctx, nm, channels, request));
     }
 
     private static void dispatch(Context ctx, NotificationManager nm, Set<String> channels,
@@ -83,19 +58,17 @@ public final class NotificationBridge {
         int flags = b.getInt();
         int priority = b.getInt();
         int importance = b.getInt();
-        String tag = readStr(b);
-        String channel = readStr(b);
-        String channelName = readStr(b);
-        String title = readStr(b);
-        String text = readStr(b);
+        String tag = BridgeBufferReader.readUtf8(b);
+        String channel = BridgeBufferReader.readUtf8(b);
+        String channelName = BridgeBufferReader.readUtf8(b);
+        String title = BridgeBufferReader.readUtf8(b);
+        String text = BridgeBufferReader.readUtf8(b);
         switch (kind) {
             case KIND_NOTIFY: {
                 String ch = channel.isEmpty()
                         ? NotificationChannel.DEFAULT_CHANNEL_ID : channel;
                 ensureChannel(nm, channels, ch, channelName, importance);
-                Notification.Builder builder = Build.VERSION.SDK_INT >= 26
-                        ? new Notification.Builder(ctx, ch)
-                        : new Notification.Builder(ctx);
+                Notification.Builder builder = new Notification.Builder(ctx, ch);
                 builder.setSmallIcon(android.R.drawable.stat_notify_chat)
                         .setContentTitle(title == null ? "" : title)
                         .setContentText(text == null ? "" : text)
@@ -125,7 +98,7 @@ public final class NotificationBridge {
                 ensureChannel(nm, channels, channel, channelName, importance);
                 break;
             case KIND_DELETE_CHANNEL:
-                if (Build.VERSION.SDK_INT >= 26 && !channel.isEmpty()) {
+                if (!channel.isEmpty()) {
                     nm.deleteNotificationChannel(channel);
                     channels.remove(channel);
                 }
@@ -139,23 +112,13 @@ public final class NotificationBridge {
                                       String id, String name, int importance) {
         if (id == null || id.isEmpty() || channels.contains(id)) return;
         try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                CharSequence channelName = (name == null || name.isEmpty()) ? id : name;
-                NotificationChannel ch = new NotificationChannel(id, channelName, importance);
-                nm.createNotificationChannel(ch);
-            }
+            CharSequence channelName = (name == null || name.isEmpty()) ? id : name;
+            NotificationChannel ch = new NotificationChannel(id, channelName, importance);
+            nm.createNotificationChannel(ch);
             channels.add(id);
         } catch (Throwable t) {
             Log.w(TAG, "createChannel failed id=" + id, t);
         }
     }
 
-    private static String readStr(ByteBuffer b) {
-        if (b.remaining() < 4) return "";
-        int len = b.getInt();
-        if (len <= 0 || len > b.remaining()) return "";
-        byte[] bytes = new byte[len];
-        b.get(bytes);
-        return new String(bytes, StandardCharsets.UTF_8);
-    }
 }

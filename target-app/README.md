@@ -87,6 +87,13 @@ dex 规模 5 个 classes*.dex（三方占大头）。
   - **Selection**：CheckBox / RadioGroup+RadioButton / ToggleButton / CheckedTextView /
     SeekBar / RatingBar（XML 膨胀 + performClick 回灌 + checked/progress/rating 状态桥接），
     以及 DatePicker / TimePicker（宿主真 Material 选择器，年月日/时分双向同步）；
+  - **Component lab**：横向滚动的 DEX VM / Native host / Bridge 拓扑芯片、双列权重卡片、
+    可推进的 ProgressBar、Show/Hide details 展开折叠，以及 Detect → Materialize → Render
+    阶段条；全部复用既有 click/progress/visibility 回灌协议；
+  - **Component lab / modern lists**：真实 `RecyclerView` + `LinearLayoutManager` +
+    `RecyclerView.Adapter/ViewHolder` 的行列表，以及 `ViewPager2` +
+    `FragmentStateAdapter` 三页 Fragment 分页；宿主将 RecyclerView 和 ViewPager2 分别
+    物化为真实 androidx 容器，分页当前索引经 `kPropPagerItem` 同步。
   - **Lists & grids**：ListView（`ArrayAdapter` item 行物化 + 测量/堆叠）、Spinner
     （点击循环选中项 + OnItemSelectedListener）、GridView；
   - **Layouts**：RelativeLayout / TableLayout + `<include layout="@layout/runtime_footer"/>`

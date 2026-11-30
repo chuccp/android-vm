@@ -44,7 +44,7 @@
 
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
-#include "core/framework_builtins_internal.h"  // NewLibObject（lib 组合缝）
+#include "core/lib_object_factory.h"
 #include "core/interpreter.h"
 #include "session/class_loader.h"
 #include "session/session.h"

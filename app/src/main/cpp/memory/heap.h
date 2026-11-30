@@ -9,7 +9,7 @@
 
 namespace dexvm::runtime {
 struct ObjHeader;
-class VClass;
+struct VClass;
 }  // namespace dexvm::runtime
 
 namespace dexvm::mem {

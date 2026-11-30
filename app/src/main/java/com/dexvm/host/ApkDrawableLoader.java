@@ -6,7 +6,6 @@ import android.content.res.Resources;
 import android.content.res.loader.ResourcesLoader;
 import android.content.res.loader.ResourcesProvider;
 import android.graphics.drawable.Drawable;
-import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -68,10 +67,6 @@ final class ApkDrawableLoader {
 
     private void ensureResources() {
         if (resources != null || failed) return;
-        if (Build.VERSION.SDK_INT < 30) {
-            failed = true;
-            return;
-        }
         Resources hostRes = context.getResources();
         DisplayMetrics dm = new DisplayMetrics();
         dm.setTo(hostRes.getDisplayMetrics());
@@ -117,5 +112,12 @@ final class ApkDrawableLoader {
         } catch (Throwable ignored) {
         }
         pfd = null;
+    }
+
+    void close() {
+        cache.clear();
+        resources = null;
+        provider = null;
+        closeQuietly();
     }
 }

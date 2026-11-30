@@ -635,7 +635,6 @@ bool ParseResTable(const std::vector<uint8_t>& data, ResTableData* out, std::str
       }
       uint32_t type_strings_off = Rd32(data.data() + p + 268);
       uint32_t key_strings_off = Rd32(data.data() + p + 276);
-      uint32_t type_id_offset = header_size >= 288 ? Rd32(data.data() + p + 284) : 0;
       if (type_strings_off < size && key_strings_off < size) {
         StringPool tp;
         StringPool kp;

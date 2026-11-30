@@ -8,7 +8,6 @@ import android.widget.Toast;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 
 /**
  * 宿主 Toast 桥：guest builtin {@code android.widget.Toast.show()} 经 VM 队列
@@ -31,49 +30,25 @@ public final class ToastBridge {
         if (sThread != null || context == null) return;
         Context app = context.getApplicationContext();
         final Context ctx = app != null ? app : context;
-        sThread = new Thread(() -> run(ctx), "dexvm-toast");
-        sThread.setDaemon(true);
-        sThread.start();
+        final Handler main = new Handler(Looper.getMainLooper());
+        sThread = BridgePump.start("dexvm-toast", NativeBridge::nativeToastTake,
+                request -> dispatch(ctx, main, request));
     }
 
-    private static void run(Context ctx) {
-        final Handler main = new Handler(Looper.getMainLooper());
-        while (true) {
-            byte[] req;
-            try {
-                req = NativeBridge.nativeToastTake();
-            } catch (Throwable t) {
-                // VM 线程尚未就绪/已退出：退避后重试，桥线程常驻。
-                try {
-                    Thread.sleep(500);
-                } catch (InterruptedException e) {
-                    return;
-                }
-                continue;
-            }
-            if (req == null) continue;
-            try {
-                ByteBuffer b = ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN);
-                int duration = b.getInt();
-                String text = readStr(b);
-                if (text == null || text.isEmpty()) text = "(guest toast)";
-                final String shown = text;
-                final int dur = duration == Toast.LENGTH_LONG
-                        ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT;
-                main.post(() -> Toast.makeText(ctx, shown, dur).show());
-                Log.i(TAG, "toast [" + shown + "] duration=" + dur);
-            } catch (Throwable t) {
-                Log.w(TAG, "dispatch failed", t);
-            }
+    private static void dispatch(Context ctx, Handler main, byte[] req) {
+        try {
+            ByteBuffer b = ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN);
+            int duration = b.getInt();
+            String text = BridgeBufferReader.readUtf8(b);
+            if (text.isEmpty()) text = "(guest toast)";
+            final String shown = text;
+            final int dur = duration == Toast.LENGTH_LONG
+                    ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT;
+            main.post(() -> Toast.makeText(ctx, shown, dur).show());
+            Log.i(TAG, "toast [" + shown + "] duration=" + dur);
+        } catch (Throwable t) {
+            Log.w(TAG, "dispatch failed", t);
         }
     }
 
-    private static String readStr(ByteBuffer b) {
-        if (b.remaining() < 4) return "";
-        int len = b.getInt();
-        if (len < 0 || len > b.remaining()) return "";
-        byte[] bytes = new byte[len];
-        b.get(bytes);
-        return new String(bytes, StandardCharsets.UTF_8);
-    }
 }

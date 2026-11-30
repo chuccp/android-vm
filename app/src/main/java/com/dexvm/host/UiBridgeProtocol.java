@@ -1,0 +1,66 @@
+package com.dexvm.host;
+
+/** Wire constants mirrored from bridge/ui_bridge_protocol.h. */
+final class UiBridgeProtocol {
+    static final int MAGIC = 0x52424955;
+    static final int VERSION = 1;
+
+    static final int KIND_FULL = 1;
+    static final int KIND_PATCH = 2;
+
+    static final int PATCH_ADD = 1;
+    static final int PATCH_REMOVE = 2;
+    static final int PATCH_UPDATE = 3;
+
+    static final int PROP_TEXT = 1;
+    static final int PROP_VISIBILITY = 2;
+    static final int PROP_BOUNDS = 3;
+    static final int PROP_PADDING = 4;
+    static final int PROP_TEXT_SIZE = 5;
+    static final int PROP_TEXT_COLOR = 6;
+    static final int PROP_BG_COLOR = 7;
+    static final int PROP_ALPHA = 8;
+    static final int PROP_SCROLL = 9;
+    static final int PROP_MEASURED = 10;
+    static final int PROP_LAYOUT_PARAMS = 11;
+    static final int PROP_HAS_CLICK = 12;
+    static final int PROP_TRANSLATION = 13;
+    static final int PROP_GRAVITY = 14;
+    static final int PROP_IMAGE_RESOURCE = 15;
+    static final int PROP_IMAGE_BYTES = 16;
+    static final int PROP_PROGRESS = 17;
+    static final int PROP_VIDEO_PATH = 18;
+    static final int PROP_VIDEO_SEEK = 19;
+    static final int PROP_VIDEO_PLAYING = 20;
+    static final int PROP_LAYOUT_GRAVITY = 21;
+    static final int PROP_ORIENTATION = 22;
+    static final int PROP_LAYOUT_MARGINS = 23;
+    static final int PROP_LAYOUT_WEIGHT = 24;
+    static final int PROP_LAYOUT_KIND = 25;
+    static final int PROP_WINDOW_DIM = 26;
+    static final int PROP_CHECKED = 27;
+    static final int PROP_HAS_LONG_CLICK = 28;
+    static final int PROP_RATING = 29;
+    static final int PROP_NUM_STARS = 30;
+    static final int PROP_DRAWER_OPEN = 31;
+    static final int PROP_SUBTITLE = 32;
+    static final int PROP_NAV_CLICK = 33;
+    static final int PROP_MENU_ITEMS = 34;
+    static final int PROP_SUGGESTIONS = 35;
+    static final int PROP_DATE = 36;
+    static final int PROP_TIME = 37;
+    static final int PROP_WINDOW_POPUP_TOKEN = 38;
+    static final int PROP_PAGER_ITEM = 39;
+
+    static final int TYPE_INT = 1;
+    static final int TYPE_FLOAT = 2;
+    static final int TYPE_BOOL = 3;
+    static final int TYPE_STRING = 4;
+    static final int TYPE_RECT = 5;
+    static final int TYPE_POINT = 6;
+    static final int TYPE_HANDLE = 7;
+    static final int TYPE_BYTES = 8;
+
+    private UiBridgeProtocol() {
+    }
+}

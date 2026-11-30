@@ -26,8 +26,6 @@ namespace dexvm::runtime {
 namespace {
 
 constexpr uint32_t kPub = 0x1;
-constexpr uint32_t kProt = 0x4;
-constexpr uint32_t kStatic = 0x8;
 constexpr uint32_t kCtor = 0x10000;
 
 VClass* MakeClass(ClassLinker* linker, std::vector<VClass*>* all, const char* desc,

@@ -28,7 +28,7 @@
 // 登记（viewId -> guest listener 注入面，bridge/ui_bridge_input.h 契约）。
 namespace dexvm::runtime {
 void ClearGuestLayoutRequested(VObject* v);
-// Drawable 资源侧表（core/framework_app.cc）：每 VM 引导清表。
+// Drawable 资源侧表（core/framework_resources_theme.cc）：每 VM 引导清表。
 void ResetGuestDrawableResources();
 Value ViewSetOnClickListener
 (VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -604,23 +604,6 @@ ChildLp ReadChildLp(VObject* child) {
   return lp;
 }
 
-int32_t ChildWidthSpec(const ChildLp& lp, int32_t avail_w) {
-  if (avail_w < 0) avail_w = 0;
-  if (lp.width >= 0) return MakeMeasureSpec(lp.width, kExactly);
-  if (lp.width == -1) return MakeMeasureSpec(avail_w, kExactly);  // match_parent
-  return MakeMeasureSpec(avail_w, kAtMost);                       // wrap_content
-}
-
-int32_t ChildHeightSpec(const ChildLp& lp, int32_t avail_h) {
-  if (lp.height >= 0) return MakeMeasureSpec(lp.height, kExactly);
-  if (lp.height == -1) {
-    // match_parent：父约束为精确时子亦精确（AOSP getChildMeasureSpec 同口径；
-    // DrawerLayout 等要求 EXACTLY，之前 AT_MOST 近似被拒）
-    return MakeMeasureSpec(std::max(avail_h, 0), kExactly);
-  }
-  return MakeMeasureSpec(0, kUnspecified);  // wrap_content：内容自量
-}
-
 // AOSP getChildMeasureSpec：父 spec + padding/margins/used + 子尺寸语义
 int32_t ChildMeasureSpecFull(int32_t parent_spec, int32_t padding, int32_t margin_start,
                              int32_t margin_end, int32_t used, int32_t child_dimension) {
@@ -976,8 +959,6 @@ Value SVOnLayout(VMState& state, VObject* self, const Value* args, size_t n, boo
 Value ContainerOnLayout(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)n;
   *ok = true;
-  int32_t l = n >= 4 ? args[1].i : 0;
-  int32_t t = n >= 4 ? args[2].i : 0;
   // AOSP FrameLayout.layoutChildren：子项默认左上重叠（不纵向累加），
   // 按 lp.gravity 的 center/right/bottom 位修正（RelativeLayout 规则近似）。
   int32_t self_w = ViewI(self, "mRight") - ViewI(self, "mLeft");

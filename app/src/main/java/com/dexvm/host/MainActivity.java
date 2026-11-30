@@ -3,16 +3,13 @@ package com.dexvm.host;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
-import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.OpenableColumns;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -30,12 +27,11 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * 宿主入口（Android 原生 View；v1 桌面信息架构）。
@@ -55,6 +51,7 @@ public class MainActivity extends Activity {
     private static final String TAG_TARGET = "DexVmTargetExam";
     private static final String TAG_OPEN = "DexVmOpen";
     private static final int REQ_IMPORT = 7001;
+    private static final String STATE_APK_PATH = "active_apk_path";
 
     // v1 桌面配色
     private static final int COLOR_BG_BOTTOM = 0xFFDDE7F4;
@@ -68,7 +65,8 @@ public class MainActivity extends Activity {
     private static final int COLOR_DIAG_TEXT = 0xFFB7D8D0;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final List<AppEntry> apps = new ArrayList<>();
+    private final List<ApkEntry> apps = new ArrayList<>();
+    private ApkCatalog apkCatalog;
     private boolean scanning = false;
 
     // 桌面
@@ -89,7 +87,6 @@ public class MainActivity extends Activity {
     private FrameLayout logCardView;
     private TextView logToggleView;
     private boolean guestAvailable = false;
-    private View bridgedView;
     private String activeApkPath;
     private volatile boolean running = false;
     private Runnable progressPoll;
@@ -99,12 +96,12 @@ public class MainActivity extends Activity {
     private UiBridgeMaterializer sessionMaterializer;
     // 弹层桥线程常驻，只能持有静态解析目标（不能捕获 Activity 实例——
     // Activity 重建后旧实例无法回收，且锚点会解析到过期物化树）。
-    private static volatile UiBridgeMaterializer sPopupMaterializer;
+    private static volatile WeakReference<UiBridgeMaterializer> sPopupMaterializer;
     private View sessionRootView;
-    private int sessionFramesApplied = 0;
     private Runnable sessionPoll;
     // AOSP starting window（VM 解析，宿主显示；首帧/切换后不再应用）
     private boolean startingWindowApplied = false;
+    private volatile boolean destroyed = false;
     // guest 逻辑窗口尺寸（宽固定 540；高度按宿主内容区宽高比在启动前确定，
     // 保证 540xh -> 内容区的 x/y 缩放系数一致，文字不再纵向拉伸）。
     private int guestWinW = 540;
@@ -113,6 +110,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        apkCatalog = new ApkCatalog(this);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         // guest TLS 桥接线程（幂等）：宿主真 TLS 栈承接 guest javax.net.ssl。
         try {
@@ -128,7 +126,29 @@ public class MainActivity extends Activity {
         }
         buildUi();
         refreshApps();
+        if (savedInstanceState != null) {
+            activeApkPath = savedInstanceState.getString(STATE_APK_PATH);
+        }
+        restoreRunningSession();
         handleIntent(getIntent());
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (activeApkPath != null) {
+            outState.putString(STATE_APK_PATH, activeApkPath);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        stopProgressPoll();
+        stopSessionPoll();
+        PopupMenuBridge.dismissAll();
+        releaseSessionUi();
+        super.onDestroy();
     }
 
     @Override
@@ -350,9 +370,24 @@ public class MainActivity extends Activity {
     }
 
     private void showDesktop() {
+        if (!running) releaseSessionUi();
         runningView.setVisibility(View.GONE);
         desktopView.setVisibility(View.VISIBLE);
         refreshApps();
+    }
+
+    private void releaseSessionUi() {
+        sPopupMaterializer = null;
+        if (sessionMaterializer != null) {
+            sessionMaterializer.close();
+            sessionMaterializer = null;
+        }
+        if (guestSlot != null) guestSlot.removeAllViews();
+        sessionRootView = null;
+        guestAvailable = false;
+        sessionMode = false;
+        sessionExitRequested = false;
+        startingWindowApplied = false;
     }
 
     private void showRunning(String title, String status) {
@@ -371,7 +406,7 @@ public class MainActivity extends Activity {
      * 图标来自已安装 APK（PackageManager 离线读取），不依赖网络与 guest 首帧。
      * 首帧到达后 applySessionEnvelope/replaceGuestRoot 会替换为真实画面。
      */
-    private void showSplashPreview(AppEntry app) {
+    private void showSplashPreview(ApkEntry app) {
         if (guestSlot == null) return;
         guestSlot.removeAllViews();
         FrameLayout splash = new FrameLayout(this);
@@ -465,32 +500,11 @@ public class MainActivity extends Activity {
     // 应用导入 / 桌面网格
     // =====================================================================
 
-    private static final class AppEntry {
-        File apk;
-        String label;
-        String packageName;
-        Drawable icon;
-    }
-
-    private File appsDir() {
-        File dir = new File(getFilesDir(), "apps");
-        if (!dir.exists()) dir.mkdirs();
-        return dir;
-    }
-
     private void refreshApps() {
         if (scanning) return;
         scanning = true;
         new Thread(() -> {
-            List<AppEntry> scanned = new ArrayList<>();
-            File dir = appsDir();
-            File[] files = dir.listFiles((d, name) -> name.endsWith(".apk"));
-            if (files != null) {
-                java.util.Arrays.sort(files);
-                for (File apk : files) {
-                    scanned.add(describeApk(apk));
-                }
-            }
+            List<ApkEntry> scanned = apkCatalog.scan();
             handler.post(() -> {
                 apps.clear();
                 apps.addAll(scanned);
@@ -499,29 +513,6 @@ public class MainActivity extends Activity {
                 scanning = false;
             });
         }, "dexvm-app-scan").start();
-    }
-
-    private AppEntry describeApk(File apk) {
-        AppEntry entry = new AppEntry();
-        entry.apk = apk;
-        entry.label = apk.getName().replaceFirst("\\.apk$", "");
-        try {
-            android.content.pm.PackageManager pm = getPackageManager();
-            android.content.pm.PackageInfo pi = pm.getPackageArchiveInfo(apk.getAbsolutePath(), 0);
-            if (pi != null && pi.applicationInfo != null) {
-                pi.applicationInfo.sourceDir = apk.getAbsolutePath();
-                pi.applicationInfo.publicSourceDir = apk.getAbsolutePath();
-                CharSequence label = pm.getApplicationLabel(pi.applicationInfo);
-                if (label != null && label.length() > 0) entry.label = label.toString();
-                entry.packageName = pi.packageName;
-                try {
-                    entry.icon = pm.getApplicationIcon(pi.applicationInfo);
-                } catch (Throwable ignored) {
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return entry;
     }
 
     private void startImport() {
@@ -542,48 +533,21 @@ public class MainActivity extends Activity {
         Uri uri = data.getData();
         if (uri == null) return;
         new Thread(() -> {
-            String result = importFromUri(uri);
+            String result;
+            try {
+                result = apkCatalog.importFromUri(uri);
+            } catch (Throwable t) {
+                result = "导入失败: " + t;
+            }
+            final String message = result;
             handler.post(() -> {
-                Toast.makeText(this, result, Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
                 refreshApps();
             });
         }, "dexvm-app-import").start();
     }
 
-    private String importFromUri(Uri uri) {
-        String display = "imported.apk";
-        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
-            if (c != null && c.moveToFirst()) {
-                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                if (idx >= 0) {
-                    String name = c.getString(idx);
-                    if (name != null && name.length() > 0) display = name;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        String base = display.replaceAll("[^A-Za-z0-9._-]", "_");
-        if (!base.toLowerCase().endsWith(".apk")) base += ".apk";
-        File out = new File(appsDir(), base);
-        int suffix = 1;
-        while (out.exists()) {
-            out = new File(appsDir(), base.replaceFirst("\\.apk$", "") + "-" + suffix + ".apk");
-            suffix++;
-        }
-        try (InputStream in = getContentResolver().openInputStream(uri);
-             OutputStream os = new FileOutputStream(out)) {
-            if (in == null) return "导入失败: 无法读取文件";
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-            return "已导入 " + out.getName();
-        } catch (Throwable t) {
-            out.delete();
-            return "导入失败: " + t;
-        }
-    }
-
-    private void confirmRemove(AppEntry app) {
+    private void confirmRemove(ApkEntry app) {
         new AlertDialog.Builder(this)
                 .setTitle("移除应用")
                 .setMessage(app.label + "\n从虚拟机中移除该 APK？")
@@ -599,7 +563,7 @@ public class MainActivity extends Activity {
     // 打开 guest 应用（自研 VM 启动；实时日志）
     // =====================================================================
 
-    private void openGuestApp(final AppEntry app) {
+    private void openGuestApp(final ApkEntry app) {
         if (running) {
             Toast.makeText(this, "已有应用运行中", Toast.LENGTH_SHORT).show();
             return;
@@ -607,8 +571,6 @@ public class MainActivity extends Activity {
         final String apkPath = app.apk.getAbsolutePath();
         activeApkPath = apkPath;
         final String label = app.label;
-        final String pkg = app.packageName == null ? "" : app.packageName;
-        bridgedView = null;
         guestSlot.removeAllViews();
         // 所有导入的 app 都走「生命周期 + 首帧 + 常驻会话」：知乎等真实 app 的
         // 启动链与测试 app 同一条语义链（Application→providers→Activity→首帧），
@@ -625,13 +587,12 @@ public class MainActivity extends Activity {
         sessionMaterializer = null;
         sPopupMaterializer = null;
         sessionRootView = null;
-        sessionFramesApplied = 0;
         running = true;
         showRunning(label, "启动中…");
         NativeBridge.nativeClearRunProgress();
         runLogView.setText("");
         startProgressPoll();
-        if (sessionMode) startSessionPoll();
+        startSessionPoll();
         // 宿主传感器桥：SensorManager 注册要求 Looper 线程（宿主主线程，幂等）。
         // guest lib android.hardware.SensorManager 轮询消费真数据。
         try {
@@ -652,7 +613,8 @@ public class MainActivity extends Activity {
         // guest mId 解析到物化视图；点击/关闭经 nativeDispatchPopupEvent 回灌）。
         try {
             PopupMenuBridge.start(this, guestId -> {
-                UiBridgeMaterializer mat = sPopupMaterializer;
+                WeakReference<UiBridgeMaterializer> ref = sPopupMaterializer;
+                UiBridgeMaterializer mat = ref != null ? ref.get() : null;
                 return mat != null ? mat.findViewByGuestId(guestId) : null;
             });
         } catch (Throwable ignored) {
@@ -663,11 +625,26 @@ public class MainActivity extends Activity {
         awaitGuestSlotThenStart(app, apkPath, label, 0, -1, -1);
     }
 
+    private void restoreRunningSession() {
+        try {
+            if (!NativeBridge.nativeSessionIsRunning()) return;
+        } catch (Throwable ignored) {
+            return;
+        }
+        sessionMode = true;
+        sessionExitRequested = false;
+        running = true;
+        showRunning("恢复会话", "正在恢复画面…");
+        startProgressPoll();
+        attachBridgeIfAvailable();
+        startSessionPoll();
+    }
+
     /**
      * 等待 guestSlot 连续两帧尺寸一致（布局收敛；showRunning/隐藏日志卡片会触发
      * 多次布局），再启动 VM，避免用临时尺寸算出的窗口比例导致内容缩放/偏移。
      */
-    private void awaitGuestSlotThenStart(final AppEntry app, final String apkPath,
+    private void awaitGuestSlotThenStart(final ApkEntry app, final String apkPath,
                                          final String label, final int attempt,
                                          final int lastW, final int lastH) {
         if (guestSlot == null) return;
@@ -710,19 +687,20 @@ public class MainActivity extends Activity {
             String report;
             try {
                 TlsBridge.start();  // 幂等（桥接线程异常退出时兜底重启）
-                pushHostServiceSnapshot();
-                String runtimeDex = copyAsset("runtime.dex");
+                HostServiceSnapshot.push(this);
+                String runtimeDex = AssetInstaller.install(this, "runtime.dex");
                 report = NativeBridge.nativeRunApkSession(runtimeDex, apkPath);
             } catch (Throwable t) {
                 report = "error: " + t;
             }
             final String result = report;
-            logToLogcat(TAG_OPEN, result, "RUN DONE");
+            DiagnosticsRunner.log(TAG_OPEN, result, "RUN DONE");
             handler.post(() -> finishRun(label, result));
         }, "dexvm-open").start();
     }
 
     private void finishRun(String label, String result) {
+        if (destroyed) return;
         running = false;
         stopProgressPoll();
         stopSessionPoll();
@@ -796,13 +774,17 @@ public class MainActivity extends Activity {
     private void applySessionEnvelope(byte[] env) {
         if (env.length < 20) return;
         int kind = env[6] & 0xFF;  // UIBR magic(4) + version(2) + kind(1)
+        if (sessionMaterializer == null && kind == 2) {
+            attachBridgeIfAvailable();
+            if (sessionMaterializer == null) return;
+        }
         if (sessionMaterializer == null || kind == 1) {
             UiBridgeMaterializer mat = new UiBridgeMaterializer(this);
             mat.setApkPath(activeApkPath);
             UiBridgeMaterializer.Result r = mat.apply(env);
             if (r.root != null) {
                 sessionMaterializer = mat;
-                sPopupMaterializer = mat;
+                sPopupMaterializer = new WeakReference<>(mat);
                 sessionRootView = r.root;
                 replaceGuestRoot(r.root);
             }
@@ -813,7 +795,6 @@ public class MainActivity extends Activity {
                 replaceGuestRoot(r.root);
             }
         }
-        sessionFramesApplied++;
         if (!guestAvailable && sessionRootView != null) {
             guestAvailable = true;
             runStatusView.setText("运行中");
@@ -833,7 +814,6 @@ public class MainActivity extends Activity {
      */
     private void attachGuestRootScaled(View root) {
         addScaledSurface(root);
-        bridgedView = root;
     }
 
     /** 把 540x960 逻辑画面（splash / starting window / guest 根）缩放铺满内容区。 */
@@ -871,9 +851,11 @@ public class MainActivity extends Activity {
             UiBridgeMaterializer materializer = new UiBridgeMaterializer(this);
             materializer.setApkPath(activeApkPath);
             UiBridgeMaterializer.Result r = materializer.apply(envelope);
-            bridgedView = r.root;
-            if (bridgedView != null) {
-                attachGuestRootScaled(bridgedView);
+            if (r.root != null) {
+                sessionMaterializer = materializer;
+                sessionRootView = r.root;
+                sPopupMaterializer = new WeakReference<>(materializer);
+                attachGuestRootScaled(r.root);
                 guestAvailable = true;
             }
         } catch (Throwable ignored) {
@@ -948,12 +930,7 @@ public class MainActivity extends Activity {
 
     /** 知乎 M3 考卷：优先已导入的 zhihu apk；兼容旧 files/zhihu.apk。 */
     private File findZhihuApk() {
-        File dir = appsDir();
-        File[] files = dir.listFiles((d, name) ->
-                name.toLowerCase().contains("zhihu") && name.endsWith(".apk"));
-        if (files != null && files.length > 0) return files[0];
-        File legacy = new File(getFilesDir(), "zhihu.apk");
-        return legacy.exists() ? legacy : null;
+        return apkCatalog.findByNamePart("zhihu");
     }
 
     private void runExam() {
@@ -963,7 +940,6 @@ public class MainActivity extends Activity {
             return;
         }
         if (running) return;
-        bridgedView = null;
         guestSlot.removeAllViews();
         running = true;
         showRunning("知乎考试", "运行中…");
@@ -972,18 +948,10 @@ public class MainActivity extends Activity {
         startProgressPoll();
         Log.i(TAG, "exam start");
         new Thread(() -> {
-            String r;
-            try {
-                pushHostServiceSnapshot();
-                String runtimeDex = copyAsset("runtime.dex");
-                r = NativeBridge.nativeRunExam(runtimeDex, apk.getAbsolutePath());
-            } catch (Throwable t) {
-                r = "error: " + t;
-            }
-            final String result = r;
+            final String result = DiagnosticsRunner.runZhihu(this, apk.getAbsolutePath());
             handler.post(() -> {
                 finishRun("知乎考试", result);
-                logToLogcat(TAG, result, "EXAM DONE");
+                DiagnosticsRunner.log(TAG, result, "EXAM DONE");
             });
         }, "dexvm-exam").start();
     }
@@ -997,24 +965,15 @@ public class MainActivity extends Activity {
         runLogView.setText("");
         startProgressPoll();
         new Thread(() -> {
-            String result;
-            try {
-                TlsBridge.start();
-                String runtimeDex = copyAsset("runtime.dex");
-                result = NativeBridge.nativeRunTlsSelfTest(runtimeDex, host);
-            } catch (Throwable t) {
-                result = "FAIL " + t;
-            }
-            final String report = result;
+            final String report = DiagnosticsRunner.runTls(this, host);
             handler.post(() -> finishRun("TLS 自检", report));
-            logToLogcat("DexVmTlsSelfTest", report, "TLS SELFTEST DONE");
+            DiagnosticsRunner.log("DexVmTlsSelfTest", report, "TLS SELFTEST DONE");
         }, "dexvm-tls-selftest").start();
     }
 
     /** target-app 8 轮考卷（设备脚本入口；完成时首帧 guest 树已上屏）。 */
     private void runTargetExam(final String roundSel) {
         if (running) return;
-        bridgedView = null;
         guestSlot.removeAllViews();
         running = true;
         showRunning("target-app 考卷", "运行中 (" + roundSel + ")");
@@ -1023,175 +982,13 @@ public class MainActivity extends Activity {
         startProgressPoll();
         Log.i(TAG_TARGET, "exam start rounds=" + roundSel);
         new Thread(() -> {
-            String r;
-            try {
-                pushHostServiceSnapshot();
-                String runtimeDex = copyAsset("runtime.dex");
-                String apk = copyAsset("target-app-debug.apk");
-                r = NativeBridge.nativeRunTargetExam(runtimeDex, apk, roundSel);
-            } catch (Throwable t) {
-                r = "error: " + t;
-            }
-            final String result = r;
+            final String result = DiagnosticsRunner.runTarget(this, roundSel);
             handler.post(() -> {
                 finishRun("target-app 考卷", result);
                 // 完成标记在 guest 树/报告上屏之后写（脚本据此做 uiautomator 断言）
-                logToLogcat(TAG_TARGET, result, "TARGET EXAM DONE");
+                DiagnosticsRunner.log(TAG_TARGET, result, "TARGET EXAM DONE");
             });
         }, "dexvm-target-exam").start();
-    }
-
-    /** logcat 单条 ~4KB 上限：分片写（doneMark 供 tools 判定跑卷结束）。 */
-    private void logToLogcat(String tag, String text, String doneMark) {
-        final int chunk = 3000;
-        for (int i = 0; i < text.length(); i += chunk) {
-            Log.i(tag, text.substring(i, Math.min(text.length(), i + chunk)));
-        }
-        Log.i(tag, doneMark);
-    }
-
-    /**
-     * 宿主桥接值面：把真实系统服务快照推入 VM（telephony.* 等）。guest lib 类经
-     * com.dexvm.runtime.Host.get(key) 读取——「framework 面桥接优先」口径。
-     */
-    private void pushHostServiceSnapshot() {
-        StringBuilder sb = new StringBuilder();
-        try {
-            android.telephony.TelephonyManager tm = (android.telephony.TelephonyManager)
-                    getSystemService(android.content.Context.TELEPHONY_SERVICE);
-            if (tm != null) {
-                String[][] strings = {
-                        {"telephony.networkOperator", tm.getNetworkOperator()},
-                        {"telephony.networkOperatorName", tm.getNetworkOperatorName()},
-                        {"telephony.simOperator", tm.getSimOperator()},
-                        {"telephony.simOperatorName", tm.getSimOperatorName()},
-                        {"telephony.simCountryIso", tm.getSimCountryIso()},
-                        {"telephony.networkCountryIso", tm.getNetworkCountryIso()},
-                        {"telephony.deviceSoftwareVersion", tm.getDeviceSoftwareVersion()},
-                };
-                for (String[] kv : strings) {
-                    if (kv[1] != null) sb.append(kv[0]).append('=').append(kv[1]).append('\n');
-                }
-                sb.append("telephony.phoneType=").append(tm.getPhoneType()).append('\n');
-                sb.append("telephony.simState=").append(tm.getSimState()).append('\n');
-                sb.append("telephony.networkType=").append(tm.getNetworkType()).append('\n');
-                sb.append("telephony.dataState=").append(tm.getDataState()).append('\n');
-                sb.append("telephony.networkRoaming=")
-                        .append(tm.isNetworkRoaming() ? 1 : 0).append('\n');
-                sb.append("telephony.phoneCount=").append(tm.getPhoneCount()).append('\n');
-            }
-        } catch (Throwable ignored) {
-        }
-        // 蓝牙适配器真值快照（guest lib BluetoothAdapter 读取 bluetooth.* 键）
-        try {
-            android.bluetooth.BluetoothManager bm = (android.bluetooth.BluetoothManager)
-                    getSystemService(android.content.Context.BLUETOOTH_SERVICE);
-            android.bluetooth.BluetoothAdapter bt = bm != null ? bm.getAdapter() : null;
-            if (bt == null) {
-                sb.append("bluetooth.available=0\n");
-            } else {
-                sb.append("bluetooth.available=1\n");
-                try {
-                    sb.append("bluetooth.enabled=").append(bt.isEnabled() ? 1 : 0).append('\n');
-                } catch (Throwable t) {
-                    sb.append("bluetooth.enabled=0\n");
-                }
-                try {
-                    String name = bt.getName();
-                    if (name != null) {
-                        sb.append("bluetooth.name=").append(sanitizeValue(name)).append('\n');
-                    }
-                } catch (Throwable ignored) {
-                }
-                try {
-                    String addr = bt.getAddress();
-                    if (addr != null) {
-                        sb.append("bluetooth.address=").append(sanitizeValue(addr)).append('\n');
-                    }
-                } catch (Throwable ignored) {
-                }
-                try {
-                    java.util.Set<android.bluetooth.BluetoothDevice> bonded =
-                            bt.getBondedDevices();
-                    StringBuilder devs = new StringBuilder();
-                    if (bonded != null) {
-                        for (android.bluetooth.BluetoothDevice d : bonded) {
-                            String name = d.getName() == null ? "" : sanitizeValue(d.getName());
-                            String addr = d.getAddress() == null ? "" : d.getAddress();
-                            int major = 0;
-                            try {
-                                android.bluetooth.BluetoothClass cls = d.getBluetoothClass();
-                                if (cls != null) major = cls.getMajorDeviceClass();
-                            } catch (Throwable ignored) {
-                            }
-                            if (devs.length() > 0) devs.append(';');
-                            devs.append(name).append('|').append(addr).append('|')
-                                    .append(major);
-                        }
-                    }
-                    sb.append("bluetooth.devices=").append(devs).append('\n');
-                } catch (Throwable ignored) {
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        // UI 模式真值快照（guest lib UiModeManager 读取 uimode.* 键）
-        try {
-            android.app.UiModeManager um = (android.app.UiModeManager)
-                    getSystemService(android.content.Context.UI_MODE_SERVICE);
-            if (um != null) {
-                sb.append("uimode.currentModeType=").append(um.getCurrentModeType()).append('\n');
-                sb.append("uimode.nightMode=").append(um.getNightMode()).append('\n');
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            NativeBridge.nativeSetHostValues(sb.toString());
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /** 宿主值快照的字段清洗："|"、";"、换行会破坏 k=v/设备编码。 */
-    private static String sanitizeValue(String s) {
-        if (s == null) return "";
-        return s.replace('|', ' ').replace(';', ' ').replace('\n', ' ').replace('\r', ' ');
-    }
-
-    private String copyAsset(String name) throws Exception {
-        File out = new File(getFilesDir(), name);
-        File stamp = new File(getFilesDir(), name + ".stamp");
-        // 版本戳 = 宿主包 lastUpdateTime：adb install -r 保留 files/，但更新包会
-        // 改变该值 -> 重新落位；未更新则直接复用，避免每次打开重拷 4.8MB。
-        long pkgStamp = -1;
-        try {
-            pkgStamp = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
-        } catch (Throwable ignored) {
-        }
-        if (pkgStamp > 0 && out.isFile() && out.length() > 0 && stamp.isFile()) {
-            try (InputStream in = new FileInputStream(stamp)) {
-                byte[] raw = new byte[64];
-                int n = in.read(raw);
-                if (n > 0 && Long.parseLong(new String(raw, 0, n).trim()) == pkgStamp) {
-                    return out.getAbsolutePath();
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-        try (InputStream in = getAssets().open(name);
-             OutputStream os = new FileOutputStream(out)) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                os.write(buf, 0, n);
-            }
-        }
-        if (pkgStamp > 0) {
-            try (OutputStream so = new FileOutputStream(stamp)) {
-                so.write(Long.toString(pkgStamp).getBytes("US-ASCII"));
-            } catch (Throwable ignored) {
-            }
-        }
-        return out.getAbsolutePath();
     }
 
     // =====================================================================
@@ -1225,7 +1022,7 @@ public class MainActivity extends Activity {
             tile.addView(iconBox, new LinearLayout.LayoutParams(dp(64), dp(64)));
 
             if (position < apps.size()) {
-                AppEntry app = apps.get(position);
+                ApkEntry app = apps.get(position);
                 if (app.icon != null) {
                     ImageView icon = new ImageView(MainActivity.this);
                     icon.setImageDrawable(app.icon);
@@ -1237,7 +1034,7 @@ public class MainActivity extends Activity {
                 } else {
                     TextView glyph = new TextView(MainActivity.this);
                     String label = app.label == null || app.label.isEmpty() ? "?" : app.label;
-                    glyph.setText(label.substring(0, 1).toUpperCase());
+                    glyph.setText(label.substring(0, 1).toUpperCase(Locale.getDefault()));
                     glyph.setTextColor(COLOR_ACCENT);
                     glyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
                     glyph.setTypeface(Typeface.DEFAULT_BOLD);

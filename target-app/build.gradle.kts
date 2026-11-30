@@ -44,6 +44,9 @@ android {
 dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.0.4")
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation("androidx.fragment:fragment:1.3.6")
+    implementation("androidx.viewpager2:viewpager2:1.0.0")
     implementation("org.apache.commons:commons-lang3:3.17.0")
     implementation("com.alibaba:fastjson:1.2.83")
     implementation("com.alibaba.fastjson2:fastjson2:2.0.66")

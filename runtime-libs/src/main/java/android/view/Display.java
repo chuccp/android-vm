@@ -25,7 +25,7 @@ public class Display {
         if (outMetrics != null) {
             outMetrics.widthPixels = this.mWidth;
             outMetrics.heightPixels = this.mHeight;
-            // 与 framework_app.cc 的 guest DisplayMetrics 单例保持一致
+            // 与 framework_resources_theme.cc 的 guest DisplayMetrics 单例保持一致
             // （540x960 / density 2.0 = 320dpi）。
             outMetrics.density = 2.0f;
             outMetrics.scaledDensity = 2.0f;

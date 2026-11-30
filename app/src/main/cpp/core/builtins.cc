@@ -1568,10 +1568,6 @@ void RegisterBuiltins(ClassLinker* linker) {
     // java-util-function 组件已放行；链接补全超类型改命中 lib 版）。
 
     // -- 异常类补全（IllegalAccessError/UnsatisfiedLinkError 等；docs 14 章 29）--
-    VClass* cnfe = nullptr;  // 复用已建 ClassNotFoundException 链
-    for (VClass* k : all) {
-      if (k->descriptor == "Ljava/lang/ClassNotFoundException;") cnfe = k;
-    }
     VClass* error_cls = nullptr;
     VClass* linkage = nullptr;
     VClass* roe = nullptr;

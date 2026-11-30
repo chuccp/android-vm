@@ -11,8 +11,7 @@
 
     <application
         android:label="DexVM Host"
-        android:allowBackup="false"
-        android:debuggable="true">
+        android:allowBackup="false">
 
         <activity
             android:name=".MainActivity"
@@ -23,11 +22,6 @@
             </intent-filter>
         </activity>
 
-        <!-- isolated worker：绑定一个活动 MVContext + 一个 ART Runtime（文档 §5.1） -->
-        <service
-            android:name=".MvWorkerService"
-            android:process=":mvworker"
-            android:exported="false" />
     </application>
 
 </manifest>

@@ -221,12 +221,12 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
 
 - `ViewNode`：`HostHandle{object_id, kind}`、guest viewId、类名、父/子索引、
   `Prop` 列表、children。
-- 属性（`PropKey`，1–38）：text、visibility、bounds、padding、textSize/textColor、
+- 属性（`PropKey`，1–39）：text、visibility、bounds、padding、textSize/textColor、
   backgroundColor、alpha、scroll、measured、layoutParams、hasClickListener、
   translation、gravity、imageResource/imageBytes、progress、video path/seek/playing、
   layout gravity/orientation/margins/weight/kind、windowDim、checked、
   hasLongClickListener、rating/numStars、drawerOpen、subtitle/navClick/menuItems、
-  suggestions、date/time、windowPopupToken。
+  suggestions、date/time、windowPopupToken、ViewPager2 current item。
 - `HostObjectKind` 预留：`kView`（已实现）、`kWindow`、`kContextService`、
   `kResource`——同一句柄/属性/patch 骨架可扩展非 View framework 对象。
 - `DrawCommand`：save/restore、translate、matrix、clip、fillRect、drawText、

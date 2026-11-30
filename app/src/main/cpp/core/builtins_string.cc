@@ -865,7 +865,6 @@ Value StrReplaceSeq(VMState& state, VObject* self, const Value* args, size_t n, 
 Value StrSubstring1(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   VString* s = AsString(self);
   int32_t begin = n >= 1 ? args[0].i : 0;
-  Value r{};
   if (begin < 0 || begin > s->length) {
     state.ThrowNew("Ljava/lang/StringIndexOutOfBoundsException;",
                    "begin=" + std::to_string(begin) + ",length=" + std::to_string(s->length));

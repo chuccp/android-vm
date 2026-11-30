@@ -1,8 +1,7 @@
 // 「内建注册集 == 派生集」一致性断言（防再犯核心，单一事实源）：
 // 派生集 = core/builtin_classes.def（X 宏清单，构建打包排除集与注册面同源）；
-// 注册集 = RegisterBuiltins/RegisterFrameworkBuiltins 实际 RegisterBuiltinClass
-// 的类名集（ClassLinker 空实例上的 all_classes()）。双向比对，任一方向漂移
-// （注册了清单外类 / 清单内类未注册）即 FAIL。
+// 注册集 = RegisterBuiltins/RegisterFrameworkBuiltins 显式注册的类名集；
+// ClassLinker 自动生成的 primitive/array 类型不属于人工清单。
 // 由 tools/runtime_coverage_tests.sh 编译并运行。
 #include <cstdio>
 #include <string>
@@ -54,7 +53,16 @@ int main() {
 
   RegisterFrameworkBuiltins(&linker);
   registered.clear();
-  for (auto* k : linker.all_classes()) registered.push_back(k->descriptor);
+  for (auto* k : linker.all_classes()) {
+    const std::string& descriptor = k->descriptor;
+    if (!descriptor.empty() && descriptor[0] == '[') continue;
+    if (descriptor == "I" || descriptor == "J" || descriptor == "F" ||
+        descriptor == "D" || descriptor == "Z" || descriptor == "B" ||
+        descriptor == "S" || descriptor == "C" || descriptor == "V") {
+      continue;
+    }
+    registered.push_back(descriptor);
+  }
   error.clear();
   Check(VerifyBuiltinClassSet(registered, BuiltinClassManifest(), &error),
         "full registered set == full manifest (builtin_classes.def)");

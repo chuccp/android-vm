@@ -430,7 +430,8 @@ std::string WidgetDescriptorForTag(std::string_view tag, bool* constraint_approx
   if (tag == "LinearLayout") return "Landroid/widget/LinearLayout;";
   if (tag == "FrameLayout") return "Landroid/widget/FrameLayout;";
   if (tag == "RelativeLayout") return "Landroid/widget/RelativeLayout;";
-  if (tag == "ScrollView" || tag == "HorizontalScrollView") return "Landroid/widget/ScrollView;";
+  if (tag == "ScrollView") return "Landroid/widget/ScrollView;";
+  if (tag == "HorizontalScrollView") return "Landroid/widget/HorizontalScrollView;";
   if (tag == "View" || tag == "Space") return "Landroid/view/View;";
   if (tag == "ViewGroup") return "Landroid/view/ViewGroup;";
   return {};

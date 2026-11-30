@@ -35,12 +35,15 @@ android {
 
     sourceSets {
         getByName("main") {
-            // 设备考 guest APK：target-app 构建产出落生成 assets（不入 git；
-            // MainActivity copyAsset("target-app-debug.apk") 消费）
-            assets.srcDir("${layout.buildDirectory.get().asFile}/generated/targetAssets")
             // boot classpath（runtime.dex）：runtime-libs dex 任务产出自动落位
             //（禁止手抄 app/src/main/assets/runtime.dex——陈旧副本事故根因）
-            assets.srcDir("${layout.buildDirectory.get().asFile}/generated/runtimeAssets")
+            assets.directories.add(
+                "${layout.buildDirectory.get().asFile}/generated/runtimeAssets")
+        }
+        getByName("debug") {
+            // 设备考卷 APK 仅用于 debug/exam 流程，release 不携带。
+            assets.directories.add(
+                "${layout.buildDirectory.get().asFile}/generated/targetAssets")
         }
     }
 
@@ -55,6 +58,8 @@ dependencies {
     // 宿主物化面：guest androidx DrawerLayout -> 宿主真 DrawerLayout（原生
     // 手势/动画/遮罩），其余 androidx 类由 guest 侧 runtime.dex 提供。
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation("androidx.viewpager2:viewpager2:1.0.0")
 }
 
 // target-app-debug.apk -> generated assets（asset 落位；缺则先 :target-app:assembleDebug）
@@ -73,4 +78,7 @@ val copyRuntimeDexAssets = tasks.register<Copy>("copyRuntimeDexAssets") {
     into(layout.buildDirectory.dir("generated/runtimeAssets"))
 }
 
-tasks.named("preBuild") { dependsOn(copyTargetApkAssets, copyRuntimeDexAssets) }
+tasks.named("preBuild") { dependsOn(copyRuntimeDexAssets) }
+tasks.configureEach {
+    if (name == "preDebugBuild") dependsOn(copyTargetApkAssets)
+}

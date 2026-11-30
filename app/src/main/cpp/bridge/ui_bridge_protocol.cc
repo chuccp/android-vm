@@ -992,6 +992,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           }
         }
         add(kPropProgress, PropValue::Int(ViewI(view, "mProgress")));
+        if (FindField(view->klass, "mCurrentItem") != nullptr) {
+          add(kPropPagerItem, PropValue::Int(ViewI(view, "mCurrentItem")));
+        }
         // RatingBar：rating/numStars（宿主原生星级拖拽回灌）。
         if (FindField(view->klass, "mRating") != nullptr) {
           add(kPropRating, PropValue::Float(ViewF(view, "mRating")));

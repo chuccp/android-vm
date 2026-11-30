@@ -46,13 +46,18 @@ import android.widget.ToggleButton;
 import android.widget.Toolbar;
 import android.widget.VideoView;
 
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
+import androidx.fragment.app.FragmentActivity;
+import androidx.viewpager2.widget.ViewPager2;
+
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 
-public final class MainActivity extends Activity {
+public final class MainActivity extends FragmentActivity {
     private static final String HLS_URL =
             "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
     private TextView statusView;
@@ -278,6 +283,8 @@ public final class MainActivity extends Activity {
                 getString(R.string.menu_basics), drawer);
         wireSectionMenuItem(R.id.runtime_menu_selection, R.id.runtime_section_selection,
                 getString(R.string.menu_selection), drawer);
+        wireSectionMenuItem(R.id.runtime_menu_components, R.id.runtime_section_components,
+                getString(R.string.section_components), drawer);
         wireSectionMenuItem(R.id.runtime_menu_lists, R.id.runtime_section_lists,
                 getString(R.string.section_lists), drawer);
         wireSectionMenuItem(R.id.runtime_menu_layouts, R.id.runtime_section_layouts,
@@ -296,6 +303,7 @@ public final class MainActivity extends Activity {
     private static final int[] MENU_ITEM_IDS = {
             R.id.runtime_menu_basics,
             R.id.runtime_menu_selection,
+            R.id.runtime_menu_components,
             R.id.runtime_menu_lists,
             R.id.runtime_menu_layouts,
             R.id.runtime_menu_dialogs,
@@ -343,6 +351,7 @@ public final class MainActivity extends Activity {
         int[] sections = {
                 R.id.runtime_section_basics,
                 R.id.runtime_section_selection,
+                R.id.runtime_section_components,
                 R.id.runtime_section_lists,
                 R.id.runtime_section_layouts,
                 R.id.runtime_section_dialogs,
@@ -574,6 +583,138 @@ public final class MainActivity extends Activity {
         Button popupWindowButton = (Button) findViewById(R.id.runtime_popupwindow_action);
         if (popupWindowButton != null) {
             popupWindowButton.setOnClickListener(view -> showGuestPopupWindow(view));
+        }
+
+        wireComponentLab();
+    }
+
+    /** Additional modern-layout interaction surface using the existing UI bridge. */
+    private void wireComponentLab() {
+        final ProgressBar progress =
+                (ProgressBar) findViewById(R.id.runtime_component_progress);
+        final TextView componentStatus =
+                (TextView) findViewById(R.id.runtime_component_status);
+        final TextView details =
+                (TextView) findViewById(R.id.runtime_component_details);
+        Button advance = (Button) findViewById(R.id.runtime_component_advance);
+        Button expand = (Button) findViewById(R.id.runtime_component_expand);
+        final Button expandButton = expand;
+
+        if (advance != null && progress != null && componentStatus != null) {
+            advance.setOnClickListener(view -> {
+                int next = progress.getProgress() + 20;
+                if (next > 100) next = 20;
+                progress.setProgress(next);
+                componentStatus.setText("Progress " + next + "%");
+                if (capabilityStatus != null) {
+                    capabilityStatus.setText("Component progress=" + next);
+                }
+            });
+        }
+
+        if (expand != null && details != null) {
+            expand.setOnClickListener(view -> {
+                boolean show = details.getVisibility() != View.VISIBLE;
+                details.setVisibility(show ? View.VISIBLE : View.GONE);
+                expandButton.setText(show
+                        ? R.string.component_collapse : R.string.component_expand);
+                if (capabilityStatus != null) {
+                    capabilityStatus.setText(
+                            show ? "Component details expanded" : "Component details collapsed");
+                }
+            });
+        }
+
+        int[] chips = {
+                R.id.runtime_component_chip_vm,
+                R.id.runtime_component_chip_native,
+                R.id.runtime_component_chip_bridge,
+        };
+        for (int chipId : chips) {
+            TextView chip = (TextView) findViewById(chipId);
+            if (chip == null) continue;
+            chip.setOnClickListener(view -> {
+                for (int id : chips) {
+                    TextView item = (TextView) findViewById(id);
+                    if (item != null) item.setSelected(item == view);
+                }
+                String label = ((TextView) view).getText().toString();
+                if (componentStatus != null) {
+                    componentStatus.setText("Topology: " + label);
+                }
+                if (capabilityStatus != null) {
+                    capabilityStatus.setText("Component chip=" + label);
+                }
+            });
+        }
+
+        RecyclerView recycler =
+                (RecyclerView) findViewById(R.id.runtime_component_recycler);
+        if (recycler != null) {
+            recycler.setLayoutManager(new LinearLayoutManager(this));
+            recycler.setAdapter(new ComponentRecyclerAdapter(
+                    getResources().getStringArray(R.array.component_recycler_items),
+                    title -> {
+                        if (componentStatus != null) {
+                            componentStatus.setText("RecyclerView: " + title);
+                        }
+                        if (capabilityStatus != null) {
+                            capabilityStatus.setText("RecyclerView item=" + title);
+                        }
+                    }));
+        }
+
+        ViewPager2 pager = (ViewPager2) findViewById(R.id.runtime_component_pager);
+        TextView pagerStatus = (TextView) findViewById(
+                R.id.runtime_component_pager_status);
+        Button previousPage = (Button) findViewById(
+                R.id.runtime_component_pager_prev);
+        Button nextPage = (Button) findViewById(R.id.runtime_component_pager_next);
+        if (pager != null) {
+            ComponentPagerAdapter pagerAdapter =
+                    new ComponentPagerAdapter(this, new ComponentPagerAdapter.Pages() {
+                        @Override
+                        public String title(int position) {
+                            int[] ids = {
+                                    R.string.component_pager_title1,
+                                    R.string.component_pager_title2,
+                                    R.string.component_pager_title3,
+                            };
+                            return getString(ids[position % ids.length]);
+                        }
+
+                        @Override
+                        public String body(int position) {
+                            int[] ids = {
+                                    R.string.component_pager_body1,
+                                    R.string.component_pager_body2,
+                                    R.string.component_pager_body3,
+                            };
+                            return getString(ids[position % ids.length]);
+                        }
+                    });
+            pager.setAdapter(pagerAdapter);
+            pager.setOffscreenPageLimit(3);
+            pager.registerOnPageChangeCallback(
+                    new ViewPager2.OnPageChangeCallback() {
+                        @Override
+                        public void onPageSelected(int position) {
+                            String status = "Page " + (position + 1) + " of 3";
+                            if (pagerStatus != null) pagerStatus.setText(status);
+                            if (capabilityStatus != null) {
+                                capabilityStatus.setText(
+                                        "FragmentStateAdapter " + status);
+                            }
+                        }
+                    });
+            if (previousPage != null) {
+                previousPage.setOnClickListener(view -> pager.setCurrentItem(
+                        Math.max(0, pager.getCurrentItem() - 1), true));
+            }
+            if (nextPage != null) {
+                nextPage.setOnClickListener(view -> pager.setCurrentItem(
+                        Math.min(2, pager.getCurrentItem() + 1), true));
+            }
         }
     }
 

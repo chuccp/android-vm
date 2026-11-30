@@ -12,6 +12,7 @@
 #include "core/framework_builtins.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
+#include "core/lib_object_factory.h"
 #include "core/vm_types.h"
 
 namespace dexvm::runtime {
@@ -76,7 +77,7 @@ Value IntentFilterCountActions(VMState& state, VObject* self, const Value* args,
                                bool* ok);
 Value IntentFilterGetAction(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value IntentFilterHasAction(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-// android.content.ComponentName（framework_app.cc）
+// android.content.ComponentName（framework_intent_identity.cc）
 Value ComponentNameInit2(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ComponentNameInitCtx(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ComponentNameInitCtxClass(VMState& state, VObject* self, const Value* args, size_t n,
@@ -141,7 +142,7 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
                                 bool* ok);
 Value CtxObtainStyledAttrsRes(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok);
-// 资源主题面（framework_app.cc）
+// 资源主题面（framework_resources_theme.cc）
 void SetAppThemeResId(int32_t res_id);
 int32_t GetAppThemeResId();
 Value CtxGetTheme(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -312,7 +313,6 @@ Value MsgSendToTarget(VMState& state, VObject* self, const Value* args, size_t n
 Value MsgSetAsynchronous(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value MsgSetData(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value MsgSetTarget(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-VObject* NewLibObject(VMState& state, const char* desc, std::vector<std::string> params, const Value* args, size_t n, bool* ok);
 Value OsMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsReadlink(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -393,7 +393,7 @@ Value VmNotificationsCreateChannel(VMState& state, VObject* self, const Value* a
 Value VmNotificationsDeleteChannel(VMState& state, VObject* self, const Value* args, size_t n,
                                    bool* ok);
 VObject* AllocNotificationManager(VMState& state);
-// lib SharedPreferencesImpl 落盘钩子（core/framework_app.cc）：
+// lib SharedPreferencesImpl 落盘钩子（framework_content_storage.cc）：
 // android.content.VmPrefsStore.{read,write}
 Value VmPrefsRead(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmPrefsWrite(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -451,7 +451,7 @@ Value UriNormalizeScheme(VMState& state, VObject* self, const Value* args, size_
 Value UriParse(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UriToString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UriWithAppendedPath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-// ---- Uri$Builder（内建内嵌类；实现在 core/framework_app.cc）----
+// ---- Uri$Builder（内建内嵌类；实现在 core/framework_uri.cc）----
 Value UBInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UBScheme(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UBAuthority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

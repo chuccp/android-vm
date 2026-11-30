@@ -17,6 +17,7 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -329,7 +330,7 @@ public final class TlsBridge {
         }
         if (t instanceof SocketException || root instanceof SocketException) {
             String message = String.valueOf(t.getMessage());
-            if (message.toLowerCase().contains("closed")) return STATUS_CLOSED;
+            if (message.toLowerCase(Locale.ROOT).contains("closed")) return STATUS_CLOSED;
             return STATUS_IO_ERROR;
         }
         return STATUS_IO_ERROR;

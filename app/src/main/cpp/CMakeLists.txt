@@ -1,5 +1,5 @@
 # libdexvm.so —— 全自研 DEX VM（无 ART/AOSP 编译依赖）
-# 目录即模块（docs/art-runtime-v2/01-foundation.md §3）
+# Targets follow dependency direction; directories are source organization.
 cmake_minimum_required(VERSION 3.22.1)
 project(dexvm CXX ASM)
 
@@ -39,8 +39,16 @@ add_library(dexvm_coroutine STATIC
   coroutine/fiber_switch.S
 )
 
+add_library(dexvm_hostbridge STATIC
+  core/notification_bridge.cc
+  core/toast_bridge.cc
+  core/popup_bridge.cc
+  core/sensor_bridge.cc
+)
+
 add_library(dexvm_runtime STATIC
   core/object_model.cc
+  core/lib_object_factory.cc
   core/class_linker.cc
   core/interpreter.cc
   core/exception.cc
@@ -55,11 +63,7 @@ add_library(dexvm_runtime STATIC
   core/builtins_exceptions.cc
   core/builtins_classloader.cc
   core/tls_bridge.cc
-  core/sensor_bridge.cc
   core/framework_sensor.cc
-  core/notification_bridge.cc
-  core/toast_bridge.cc
-  core/popup_bridge.cc
   core/framework_notification.cc
   core/framework_builtins.cc
   core/framework_dialog.cc
@@ -71,12 +75,18 @@ add_library(dexvm_runtime STATIC
   core/framework_media.cc
   core/framework_net.cc
   core/framework_os.cc
-  core/framework_app.cc
+  core/framework_activity_window.cc
+  core/framework_intent_identity.cc
+  core/framework_uri.cc
+  core/framework_content_storage.cc
+  core/framework_resources_theme.cc
   core/framework_view.cc
   core/intern_table.cc
   core/gc.cc
   core/native_hooks.cc
 )
+
+target_link_libraries(dexvm_runtime PRIVATE dexvm_hostbridge)
 
 add_library(dexvm_jni STATIC
   jni/handle_table.cc
@@ -114,6 +124,7 @@ add_library(dexvm SHARED
 target_link_libraries(dexvm
   PRIVATE
     dexvm_runtime
+    dexvm_hostbridge
     dexvm_jni
     dexvm_session
     dexvm_framework

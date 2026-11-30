@@ -465,10 +465,26 @@ Value VGAddView(VMState& state, VObject* self, const Value* args, size_t n, bool
   SetArrRef(arr, index, args[0].ref);
   for (int32_t i = index; i < count; i++) SetArrRef(arr, i + 1, GetArrRef(old, i));
   SetRefField(self, f->offset, reinterpret_cast<ObjHeader*>(arr));
+  // ViewPager2.initialize creates RecyclerViewImpl and adds it before the
+  // framework hook runs. Real Android has mRecyclerView assigned first; make the
+  // same invariant explicit so onViewAdded can distinguish the internal child.
+  bool view_pager_internal_child = false;
+  if (self->klass != nullptr &&
+      self->klass->descriptor == "Landroidx/viewpager2/widget/ViewPager2;") {
+    VObject* child = reinterpret_cast<VObject*>(args[0].ref);
+    if (child != nullptr && child->klass != nullptr &&
+        child->klass->descriptor ==
+            "Landroidx/viewpager2/widget/ViewPager2$RecyclerViewImpl;") {
+      view_pager_internal_child = true;
+      if (VField* internal = FindInstanceField(self->klass, "mRecyclerView")) {
+        SetRefField(self, internal->offset, reinterpret_cast<ObjHeader*>(child));
+      }
+    }
+  }
   // AOSP ViewGroup.addViewInner：onViewAdded(child) 钩子（ConstraintLayout
   // 在此维护 mChildrenByIds——缺失会导致约束目标查不到、整棵约束树按
   // MATCH_PARENT 兜底，TopNavigator 等高度吃满）。
-  {
+  if (!view_pager_internal_child) {
     Value added{};
     added.ref = args[0].ref;
     Value ignored{};
@@ -2304,47 +2320,6 @@ Value LogE(VMState& s, VObject* o, const Value* a, size_t n, bool* ok) {
 }
 Value LogV(VMState& s, VObject* o, const Value* a, size_t n, bool* ok) {
   return LogPrint(s, o, a, n, ok, 'V');
-}
-
-// lib 类实例化（ctor 经 InvokeMethod；供 lib 缝组合语义用）
-VObject* NewLibObject(VMState& state, const char* desc, std::vector<std::string> params,
-                      const Value* args, size_t n, bool* ok) {
-  bool sink = true;
-  if (ok == nullptr) ok = &sink;  // 调用方可不关心状态（防御空指针解引用）
-  VClass* k = state.linker->FindClass(desc);
-  if (k == nullptr || !CheckClassDefinition(state, k) ||
-      !state.linker->InitializeClass(k, &state)) {
-    if (!state.HasPendingException()) {
-      state.ThrowNew("Ljava/lang/NoClassDefFoundError;", desc);
-    }
-    *ok = false;
-    return nullptr;
-  }
-  VObject* o = state.linker->AllocObject(k);
-  if (o == nullptr) {
-    ThrowOOM(state, desc);
-    *ok = false;
-    return nullptr;
-  }
-  for (auto& m : k->direct_methods) {
-    if (m.name == "<init>" && m.param_types == params) {
-      std::vector<Value> full;
-      Value self_v{};
-      self_v.ref = o;
-      full.push_back(self_v);
-      for (size_t i = 0; i < n; i++) full.push_back(args[i]);
-      Value ret{};
-      if (!InvokeMethod(state, &m, full.data(), full.size(), &ret) || state.HasPendingException()) {
-        *ok = false;
-        return nullptr;
-      }
-      *ok = true;
-      return o;
-    }
-  }
-  state.ThrowNew("Ljava/lang/NoSuchMethodError;", std::string(desc) + ".<init>");
-  *ok = false;
-  return nullptr;
 }
 
 // AOSP Log.getStackTraceString(Throwable)：printStackTrace 输出收集为字符串
