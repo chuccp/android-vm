@@ -4,6 +4,7 @@
 > 均进入自研运行时，已删除解释器全局 Hook。  
 > 日期：2026-12-01  
 > 当前实施与测试矩阵：[current-status.md](current-status.md)
+> 下一阶段完整平台实施：[nativevm-full-runtime-implementation.md](nativevm-full-runtime-implementation.md)
 > 详细技术规格：[guest-native-machine-vm-reference.md](guest-native-machine-vm-reference.md)  
 > 目标：Guest DEX 由自研 DEX VM 执行，Guest ELF `.so` 由自研 Native Machine
 > 装载并执行；不借宿主 ART、宿主 Guest-SO linker 或宿主 CPU 直接执行 Guest

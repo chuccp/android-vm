@@ -9,6 +9,8 @@ AArch64 Guest ELF、Guest JNI 和宿主真控件出画已在 arm64 模拟器完�
 更新时间：2026-12-01（分支 `main`）
 
 当前实现、测试矩阵和未完成边界以 [统一实施状态](docs/current-status.md) 为准。
+下一阶段完整 Bionic、pthread/TLS、signal、JNI 全表与 JIT/SMC 的实施顺序见
+[完整平台运行时实施文档](docs/nativevm-full-runtime-implementation.md)。
 
 ---
 

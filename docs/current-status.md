@@ -121,6 +121,8 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 
 ## 6. 尚未承诺
 
+- 完整 Bionic、pthread/TLS、signal、JNI 全表、SMC/JIT 和 target R9-R13 的
+  实施顺序见 [完整平台运行时实施文档](nativevm-full-runtime-implementation.md)。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   signal、JIT、自修改代码和全部 JNI API。

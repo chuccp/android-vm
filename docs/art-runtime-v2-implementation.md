@@ -27,6 +27,7 @@ Guest 并发调度采用原生协程（GuestTask/Carrier）替代线程（第 14
 | [Guest Service Runtime 设计](service-runtime-design.md) | 补充 | started/bound service、startId、前台服务、进程域与验收矩阵 |
 | [Guest Native Machine VM 主计划](guest-native-machine-vm-design.md) | 补充 | 决策、阶段门槛、首版闭环与完成标准 |
 | [Guest Native Machine VM 技术规格](guest-native-machine-vm-reference.md) | 补充 | 自管 ELF、AArch64 CPU、JNI/syscall、自修改与合规验收 |
+| [完整平台运行时实施文档](nativevm-full-runtime-implementation.md) | 补充 | 完整 Bionic、pthread/TLS、signal、JNI、JIT/SMC 与 target R9-R13 计划 |
 | [当前实施状态](current-status.md) | 补充 | 2026-12-01 as-built、target R1-R8、测试入口、已知边界 |
 | [Host、UI 与设备 Bridge](art-runtime-v2/09-bridge.md) | 18 | Host、Surface/Input、媒体、音频、视频和传感器 Bridge |
 | [Android Framework 与安装预热](art-runtime-v2/10-framework-and-warmup.md) | 19～20 | Application、Activity、首帧、兼容矩阵、静态预热 |

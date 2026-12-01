@@ -4,6 +4,8 @@
 
 当前 Guest Native VM、target 验收矩阵和未完成边界见
 [统一实施状态](../docs/current-status.md)。
+后续 Bionic、pthread/TLS、signal、JNI 全表与 JIT/SMC 的 R9-R13 考卷设计见
+[完整平台运行时实施文档](../docs/nativevm-full-runtime-implementation.md)。
 
 **项目测试 app 模块**：v1 的 guest 测试 APK 模块 `target-apk`（package `com.coke.target`）归位为
 v2 顶层模块（与 `app` / `runtime-libs` 同级），**源码入库、APK 由本仓库构建产出**，

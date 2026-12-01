@@ -6,6 +6,7 @@
 > 状态：架构决策与首版实施规格；target APK 设备路径已跑通。  
 > 日期：2026-12-01  
 > 当前实施与测试矩阵：[current-status.md](current-status.md)
+> 完整 Bionic/JNI/signal/JIT/SMC 实施计划：[nativevm-full-runtime-implementation.md](nativevm-full-runtime-implementation.md)
 > 目标：Guest APK 内的 ELF `.so` 由本项目自己的 ELF loader 装载，由自己的
 > CPU 解释器/JIT 执行；不调用宿主 `dlopen/dlsym` 装载 Guest `.so`，不把 Guest
 > 机器码入口交给宿主 CPU 直接执行，不借用宿主 ART 的 JNI 执行环境。
