@@ -103,9 +103,18 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/tests/nativevm/pthread_sync_smoke.cc" \
   -o "$OUT/pthread_sync_smoke"
 
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/tests/nativevm/address_space_thread_smoke.cc" \
+  -o "$OUT/address_space_thread_smoke"
+
 echo "==== host loader symbol audit ===="
 if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" "$OUT/fixture_load_smoke" \
-    "$OUT/guest_thread_smoke" "$OUT/runtime_pthread_smoke" |
+    "$OUT/guest_thread_smoke" "$OUT/runtime_pthread_smoke" \
+    "$OUT/pthread_sync_smoke" "$OUT/address_space_thread_smoke" |
     awk '{print $NF}' | sed 's/^_//' | rg -q '^(dlopen|dlsym)$'; then
   echo "FAIL: nativevm smoke has a direct host loader import" >&2
   exit 1
@@ -126,6 +135,9 @@ echo "==== guest pthread create/join through runtime ===="
 
 echo "==== guest pthread synchronization ===="
 "$OUT/pthread_sync_smoke"
+
+echo "==== GuestAddressSpace concurrency ===="
+"$OUT/address_space_thread_smoke"
 
 echo "==== load payload+fixture module graph ===="
 "$OUT/fixture_load_smoke" "$PAYLOAD" "$FIXTURE"

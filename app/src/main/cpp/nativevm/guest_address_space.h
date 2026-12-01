@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,15 @@ class GuestAddressSpace {
   const std::vector<GuestRange>& ranges() const { return ranges_; }
 
  private:
+  bool RegisterLocked(uintptr_t begin, size_t size, int protection,
+                      const std::string& name, GuestMemoryKind kind,
+                      uint32_t generation, size_t page_size,
+                      std::string* error);
+  bool ContainsLocked(uintptr_t address, size_t size) const;
+  bool IsReadableLocked(uintptr_t address, size_t size) const;
+  bool IsWritableLocked(uintptr_t address, size_t size) const;
+
+  mutable std::shared_mutex mutex_;
   std::vector<GuestMapping> mappings_;
   std::vector<GuestRange> ranges_;
 };

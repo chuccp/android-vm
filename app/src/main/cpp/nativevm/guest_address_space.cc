@@ -41,13 +41,13 @@ void* GuestAddressSpace::Reserve(size_t size, int protection,
   mapping.page_size = page_size;
   mapping.generation = generation;
   mapping.name = name;
-  mappings_.push_back(std::move(mapping));
-  if (!Register(reinterpret_cast<uintptr_t>(base), size, protection, name, error,
-                kind, generation, page_size)) {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (!RegisterLocked(reinterpret_cast<uintptr_t>(base), size, protection, name,
+                      kind, generation, page_size, error)) {
     ::munmap(base, size);
-    mappings_.pop_back();
     return nullptr;
   }
+  mappings_.push_back(std::move(mapping));
   return base;
 }
 
@@ -55,6 +55,15 @@ bool GuestAddressSpace::Register(uintptr_t begin, size_t size, int protection,
                                  const std::string& name, std::string* error,
                                  GuestMemoryKind kind, uint32_t generation,
                                  size_t page_size) {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  return RegisterLocked(begin, size, protection, name, kind, generation,
+                        page_size, error);
+}
+
+bool GuestAddressSpace::RegisterLocked(
+    uintptr_t begin, size_t size, int protection, const std::string& name,
+    GuestMemoryKind kind, uint32_t generation, size_t page_size,
+    std::string* error) {
   if (size == 0 || AddOverflows(begin, size)) {
     if (error != nullptr) *error = "nativevm: invalid guest range";
     return false;
@@ -79,6 +88,7 @@ bool GuestAddressSpace::Register(uintptr_t begin, size_t size, int protection,
 }
 
 void GuestAddressSpace::Clear() {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
   for (const GuestMapping& mapping : mappings_) {
     if (mapping.base != nullptr && mapping.size != 0) {
       ::munmap(mapping.base, mapping.size);
@@ -89,6 +99,11 @@ void GuestAddressSpace::Clear() {
 }
 
 bool GuestAddressSpace::Contains(uintptr_t address, size_t size) const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  return ContainsLocked(address, size);
+}
+
+bool GuestAddressSpace::ContainsLocked(uintptr_t address, size_t size) const {
   if (size == 0 || AddOverflows(address, size)) return false;
   const uintptr_t end = address + size;
   for (const GuestRange& range : ranges_) {
@@ -98,6 +113,11 @@ bool GuestAddressSpace::Contains(uintptr_t address, size_t size) const {
 }
 
 bool GuestAddressSpace::IsReadable(uintptr_t address, size_t size) const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  return IsReadableLocked(address, size);
+}
+
+bool GuestAddressSpace::IsReadableLocked(uintptr_t address, size_t size) const {
   if (size == 0 || AddOverflows(address, size)) return false;
   const uintptr_t end = address + size;
   for (const GuestRange& range : ranges_) {
@@ -110,6 +130,11 @@ bool GuestAddressSpace::IsReadable(uintptr_t address, size_t size) const {
 }
 
 bool GuestAddressSpace::IsWritable(uintptr_t address, size_t size) const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  return IsWritableLocked(address, size);
+}
+
+bool GuestAddressSpace::IsWritableLocked(uintptr_t address, size_t size) const {
   if (size == 0 || AddOverflows(address, size)) return false;
   const uintptr_t end = address + size;
   for (const GuestRange& range : ranges_) {
@@ -122,6 +147,7 @@ bool GuestAddressSpace::IsWritable(uintptr_t address, size_t size) const {
 }
 
 bool GuestAddressSpace::HasExecutableRange() const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
   for (const GuestRange& range : ranges_) {
     if ((range.protection & PROT_EXEC) != 0) return true;
   }
@@ -129,13 +155,15 @@ bool GuestAddressSpace::HasExecutableRange() const {
 }
 
 bool GuestAddressSpace::Read(uintptr_t address, void* out, size_t size) const {
-  if (out == nullptr || !IsReadable(address, size)) return false;
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  if (out == nullptr || !IsReadableLocked(address, size)) return false;
   std::memcpy(out, reinterpret_cast<const void*>(address), size);
   return true;
 }
 
 bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) {
-  if (data == nullptr || !IsWritable(address, size)) return false;
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  if (data == nullptr || !IsWritableLocked(address, size)) return false;
   std::memcpy(reinterpret_cast<void*>(address), data, size);
   return true;
 }
