@@ -4,7 +4,7 @@
 // M3 加固考卷设备化（nativeRunExam）：
 // exam_smoke 同款引导 + LifecycleDriver 驱动 + 逐 phase/缺口诊断；
 // System.loadLibrary 设备钩子接真实 loader（lib/<abi>/*.so 解压 ->
-// dlopen -> JNI_OnLoad(VM JNIEnvExt) -> RegisterNatives 生效）。
+// Guest ELF loader -> Guest CPU JNI_OnLoad -> RegisterNatives 生效）。
 // 报告：phase 序列、停点、缺口清单（分类+guest 栈）、native 库执行结果。
 // =====================================================================
 
@@ -215,15 +215,15 @@ class ApkSoIndex {
   int other_abi_ = 0;
 };
 
-// ---- 设备 System.loadLibrary 真 loader（builtins.h LibraryLoadHook 落点）----
+// ---- 设备 System.loadLibrary 真 loader（builtins.h LibraryLoader 落点）----
 // 名 -> nativeLibDir/<name>（缺则从 APK lib/<abi>/ 提取）-> NativeManager
-// LoadNativeLibrary（dlopen -> JNI_OnLoad(VM JNIEnvExt) -> RegisterNatives 生效）。
+// LoadGuestNativeLibrary（Guest ELF -> JNI_OnLoad -> RegisterNatives 生效）。
 struct LibLoadRecord {
   std::string name;    // 请求名（libX.so 或路径）
   std::string path;    // 解析到的 .so 路径
   std::string extract; // 提取说明
   bool ok = false;
-  std::string detail;  // dlopen / JNI_OnLoad 结果或错误
+  std::string detail;  // Guest Native VM / JNI_OnLoad 结果或错误
 };
 
 struct ExamDeviceContext {
@@ -1868,8 +1868,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   ctx.vm = &vm;
   ctx.env = &jni_env;
   ctx.app_loader = run->app_loader;
-  dexvm::runtime::LibraryLoadHook prev_hook = dexvm::runtime::GetLibraryLoadHook();
-  dexvm::runtime::SetLibraryLoadHook(DeviceLibraryLoader);
+  dexvm::runtime::LibraryLoader previous_loader = dexvm::runtime::GetLibraryLoader();
+  dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
   ExamDeviceContext* prev_exam = g_exam;
   g_exam = &ctx;
   dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
@@ -2214,7 +2214,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     }
     return true;
   });
-  dexvm::runtime::SetLibraryLoadHook(prev_hook);
+  dexvm::runtime::SetLibraryLoader(previous_loader);
   // 会话/生命周期收尾：清理 guest 线程上下文表（g_ctx_by_task 等跨 VM 残留
   // 会让下一次 RunGuestMain 的新 task 句柄命中旧堆 Thread peer —— dirty
   // intrinsic outside-heap。考卷入口同口径）。
@@ -2232,69 +2232,13 @@ size_t CountRegisteredNatives(dexvm::runtime::ClassLinker* linker) {
   if (linker == nullptr) return 0;
   for (dexvm::runtime::VClass* k : linker->all_classes()) {
     for (const auto& m : k->direct_methods) {
-      if (m.jni_native_fn != nullptr) n++;
+      if (m.jni_native_fn != nullptr || m.guest_native_pc != 0) n++;
     }
     for (const auto& m : k->virtual_methods) {
-      if (m.jni_native_fn != nullptr) n++;
+      if (m.jni_native_fn != nullptr || m.guest_native_pc != 0) n++;
     }
   }
   return n;
-}
-
-// dlerror 依赖缺口："library \"libX.so\" not found" -> libX.so
-std::string ParseMissingDep(const std::string& err) {
-  size_t p = err.rfind("library \"");
-  if (p == std::string::npos) return "";
-  p += std::strlen("library \"");
-  size_t q = err.find('"', p);
-  if (q == std::string::npos) return "";
-  return err.substr(p, q - p);
-}
-
-// 递归预载 APK native 依赖：从 APK lib/<abi>/ 提取到 nativeLibDir 并
-// dlopen(RTLD_GLOBAL)，让随后 dlopen 的宿主 so 的 DT_NEEDED 在同命名空间
-// 按 soname 命中。RN 库链很深（libfabricjni → libreact_render_animations →
-// libreact_render_graphics → ...），只处理第一层会在深层缺失时直接失败
-// （实证：RN init UnsatisfiedLinkError: libreact_render_animations.so）。
-bool PreloadApkNativeDep(ExamDeviceContext* ctx, const std::string& name, int depth,
-                         std::string* error) {
-  if (ctx == nullptr) {
-    *error = "exam device loader not armed";
-    return false;
-  }
-  if (depth > 32) {
-    *error = "dep preload depth exceeded at " + name;
-    return false;
-  }
-  const std::string path = ctx->native_lib_dir + "/" + name;
-  if (!FileExists(path)) {
-    const ApkSoEntry* e = ctx->so_index.Find(name);
-    if (e == nullptr) {
-      *error = "dep " + name + " not in APK native libs";
-      return false;
-    }
-    std::string xerr;
-    if (!ctx->so_index.ExtractTo(*e, path, &xerr)) {
-      *error = "extract dep " + name + " failed: " + xerr;
-      return false;
-    }
-  }
-  // 本层可能还缺更深的 DT_NEEDED：解析后递归预载，再重试本层（链接器
-  // 按 soname 复用已 RTLD_GLOBAL 载入的同命名空间库）。
-  for (int retry = 0; retry < 16; retry++) {
-    void* h = ::dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
-    if (h != nullptr) return true;
-    const char* de = ::dlerror();
-    const std::string detail = de != nullptr ? de : path;
-    const std::string next = ParseMissingDep(detail);
-    if (next.empty() || next == name) {
-      *error = "preload dep " + name + " failed: " + detail;
-      return false;
-    }
-    if (!PreloadApkNativeDep(ctx, next, depth + 1, error)) return false;
-  }
-  *error = "preload dep " + name + " failed after retries";
-  return false;
 }
 
 // System.load(路径) 缺失时按 basename 回落 nativeLibDir（安装布局等价语义：
@@ -2371,7 +2315,7 @@ std::string DescribeGuestException(dexvm::runtime::ObjHeader* ex) {
   return out;
 }
 
-// LibraryLoadHook 实装（docs 07 章 16.2 设备端）：真 loader，不伪造。
+// LibraryLoader 实装（docs 07 章 16.2 设备端）：真 loader，不伪造。
 bool DeviceLibraryLoader(const std::string& name, std::string* error) {
   ExamDeviceContext* ctx = g_exam;
   LibLoadRecord rec;
@@ -2389,76 +2333,53 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
   }
   rec.path = path;
 
-  // dlopen + JNI_OnLoad（VM JNIEnvExt 面；RegisterNatives 经 JNI 函数表生效）。
-  // 依赖缺口重试：DT_NEEDED 未命中系统库而在 APK native 目录时，预载
-  // RTLD_GLOBAL（链接器同名复用，等价 classloader namespace 的 libPath 解析）。
-  // CrashGuard：guest native 真实执行可崩（如壳对 NULL 返回不判空）——记录为
-  // 缺口、保住报告，不伪造成功。
+  // Guest ELF -> Guest CPU -> Guest JNI_OnLoad。CrashGuard 只负责记录 Guest
+  // VM 内的失败，不允许转交宿主 loader 执行。
   CrashGuard guard;
-  for (int attempt = 0;; attempt++) {
-    std::string load_err;
-    bool loaded = guard.Run(
-        [&](std::string* e) {
-          return ctx->vm->natives.LoadNativeLibrary(ctx->env, path, ctx->app_loader, nullptr, e);
-        },
-        &load_err);
-    if (loaded) {
-      const dexvm::jni::SharedLibrary* lib = ctx->vm->natives.Find(path);
-      rec.ok = true;
-      if (lib != nullptr && lib->on_load_called && lib->on_load_version != 0) {
-        rec.detail = "dlopen ok, JNI_OnLoad version=" + std::to_string(lib->on_load_version) + " ok";
-      } else {
-        rec.detail = "dlopen ok, no JNI_OnLoad";
-      }
-      rec.detail += ", registered natives now " +
-                    std::to_string(CountRegisteredNatives(ctx->state->linker));
-      // JNI_OnLoad 期间 RegisterNatives/FindClass 抛出的 guest 异常按
-      // loadLibrary 语义上抛（builtins LoadLibraryCommon 传播 pending）
-      if (ctx->state->HasPendingException()) {
-        dexvm::runtime::ObjHeader* ex = ctx->state->pending_exception;
-        std::string desc = DescribeGuestException(ex);
-        if (ex == nullptr) desc = "Ljava/lang/Throwable;";
-        for (size_t bi = 0; bi < ctx->state->last_throw_backtrace.size() && bi < 4; bi++) {
-          desc += "\n        at " + ctx->state->last_throw_backtrace[bi];
-        }
-        rec.ok = false;
-        rec.detail += "; guest exception pending after load: " + desc;
-        *error = rec.detail;
-        ctx->log.push_back(std::move(rec));
-        return false;
-      }
-      ctx->log.push_back(std::move(rec));
-      return true;
-    }
-    if (load_err.rfind("guest native crash", 0) == 0) {
-      // guest native 崩溃（真实执行）：不重试，按缺口记录
-      *error = load_err + " during dlopen/JNI_OnLoad of " + path;
-      rec.detail = *error;
-      rec.ok = false;
-      ctx->log.push_back(std::move(rec));
-      return false;
-    }
-    std::string dep = ParseMissingDep(load_err);
-    if (attempt >= 4 || dep.empty() || dep == BaseName(path)) {
-      *error = load_err;
-      rec.detail = attempt > 0 ? load_err + " (after " + std::to_string(attempt) + " dep preloads)"
-                               : load_err;
-      rec.ok = false;
-      ctx->log.push_back(std::move(rec));
-      return false;
-    }
-    // 依赖在 APK native 目录：递归提取 + 预载（依赖不经 JNI_OnLoad——链接器语义；
-    // 传递依赖同样递归处理，见 PreloadApkNativeDep）。
-    std::string dep_err;
-    if (!PreloadApkNativeDep(ctx, dep, 0, &dep_err)) {
-      *error = load_err + " (" + dep_err + ")";
-      rec.detail = *error;
-      rec.ok = false;
-      ctx->log.push_back(std::move(rec));
-      return false;
-    }
-    rec.detail += "preloaded dep " + dep + "; ";
+  std::string load_error;
+  bool loaded = guard.Run(
+      [&](std::string* e) {
+        return ctx->vm->natives.LoadGuestNativeLibrary(
+            ctx->env, path, ctx->app_loader, e);
+      },
+      &load_error);
+  if (!loaded) {
+    *error = load_error;
+    rec.detail = std::move(load_error);
+    rec.ok = false;
+    ctx->log.push_back(std::move(rec));
+    return false;
   }
+
+  const dexvm::jni::SharedLibrary* library = ctx->vm->natives.Find(path);
+  rec.ok = true;
+  if (library != nullptr && library->on_load_called &&
+      library->on_load_version != 0) {
+    rec.detail = "guest native VM ok, JNI_OnLoad version=" +
+                 std::to_string(library->on_load_version) + " ok";
+  } else {
+    rec.detail = "guest native VM ok, no JNI_OnLoad";
+  }
+  rec.detail += ", registered natives now " +
+                std::to_string(CountRegisteredNatives(ctx->state->linker));
+
+  // JNI_OnLoad 期间 RegisterNatives/FindClass 抛出的 Guest 异常按 loadLibrary
+  // 语义上抛（builtins LoadLibraryCommon 传播 pending）。
+  if (ctx->state->HasPendingException()) {
+    dexvm::runtime::ObjHeader* exception = ctx->state->pending_exception;
+    std::string description = DescribeGuestException(exception);
+    if (exception == nullptr) description = "Ljava/lang/Throwable;";
+    for (size_t i = 0; i < ctx->state->last_throw_backtrace.size() && i < 4; ++i) {
+      description += "\n        at " + ctx->state->last_throw_backtrace[i];
+    }
+    rec.ok = false;
+    rec.detail += "; guest exception pending after load: " + description;
+    *error = rec.detail;
+    ctx->log.push_back(std::move(rec));
+    return false;
+  }
+  ctx->log.push_back(std::move(rec));
+  return true;
 }
 
 // ---- 缺口分类（exam_smoke 同款；kNativeLib 建议修法按设备端措辞）----
@@ -2554,7 +2475,7 @@ std::string SuggestFix(GapType type, const std::string& target) {
     case GapType::kUnsupported:
       return "解释器/内建语义缺口（core/interpreter 或 builtins 按 Android 语义补）";
     case GapType::kNativeLib:
-      return "loadLibrary 语义面/库依赖/权限边界（设备 dlopen 实测见 native 库执行结果；"
+      return "loadLibrary 语义面/库依赖/权限边界（设备 Guest Native VM 结果；"
              "非设备环境时为宿主特权边界 docs 29.2）";
     case GapType::kException:
       return "异常路径按 Android 语义补齐（core/exception + builtins 异常类）";

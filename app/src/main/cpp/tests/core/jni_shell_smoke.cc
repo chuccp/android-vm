@@ -1,6 +1,6 @@
 // "壳形态" JNI 语义宿主 harness（tools/jni_shell_tests.sh）。
 // 引导链：RegisterBuiltins + runtime.dex boot + jni_shell.dex app loader +
-// JavaVMExt/JNIEnvExt（JNI trampoline 接线）+ LibraryLoadHook（guest System.load
+// JavaVMExt/JNIEnvExt（JNI trampoline 接线）+ LibraryLoader（guest System.load
 // -> NativeManager.LoadNativeLibrary）。
 // 覆盖面参考启发自 v1 hardened_fixture.cpp/HardenedNativeFixture.java/
 // GuestNativeLibraryTest.kt（构造 cookie、TracerPid、Rolling-XOR、ThrowNew、
@@ -96,17 +96,17 @@ std::string ExceptionDiag(VMState& state) {
   return diag;
 }
 
-// ---- LibraryLoadHook：guest System.load(path) -> NativeManager ----
-dexvm::jni::JavaVMExt* g_hook_vm = nullptr;
-dexvm::jni::JNIEnvExt* g_hook_env = nullptr;
+// ---- LibraryLoader：guest System.load(path) -> NativeManager ----
+dexvm::jni::JavaVMExt* g_loader_vm = nullptr;
+dexvm::jni::JNIEnvExt* g_loader_env = nullptr;
 
-bool HookLoad(const std::string& name, std::string* error) {
-  if (g_hook_vm == nullptr || g_hook_env == nullptr) {
+bool LoadShellLibrary(const std::string& name, std::string* error) {
+  if (g_loader_vm == nullptr || g_loader_env == nullptr) {
     if (error != nullptr) *error = "native loader not wired";
     return false;
   }
-  return g_hook_vm->natives.LoadNativeLibrary(g_hook_env, name, nullptr, nullptr,
-                                              error);
+  return g_loader_vm->natives.LoadNativeLibrary(g_loader_env, name, nullptr, nullptr,
+                                                error);
 }
 
 void RunCheck(VMState& state, ClassLinker& linker, VClass* k, const char* method,
@@ -211,9 +211,9 @@ int main(int argc, char** argv) {
   dexvm::jni::InitJavaVMExt(&vm);
   dexvm::jni::JNIEnvExt env;
   dexvm::jni::InitJNIEnvExt(&env, &vm, &state);
-  g_hook_vm = &vm;
-  g_hook_env = &env;
-  dexvm::runtime::SetLibraryLoadHook(&HookLoad);
+  g_loader_vm = &vm;
+  g_loader_env = &env;
+  dexvm::runtime::SetLibraryLoader(&LoadShellLibrary);
 
   VClass* checks = linker.FindClass("Lshelltest/ShellChecks;");
   CHECK(checks != nullptr, "find ShellChecks");

@@ -1,0 +1,758 @@
+#include "nativevm/a64_cpu.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+#include "nativevm/guest_native_types.h"
+
+namespace dexvm::nativevm {
+namespace {
+
+constexpr int kRegSp = 31;
+
+uint64_t SignExtend(uint64_t value, unsigned bits) {
+  const uint64_t sign = 1ULL << (bits - 1);
+  const uint64_t mask = (1ULL << bits) - 1;
+  value &= mask;
+  return (value ^ sign) - sign;
+}
+
+uint64_t WidthMask(unsigned bits) {
+  return bits >= 64 ? std::numeric_limits<uint64_t>::max()
+                    : ((1ULL << bits) - 1);
+}
+
+uint64_t RotateRightWidth(uint64_t value, unsigned rotation, unsigned bits) {
+  const uint64_t mask = WidthMask(bits);
+  value &= mask;
+  rotation &= bits - 1;
+  if (rotation == 0) return value;
+  return ((value >> rotation) | (value << (bits - rotation))) & mask;
+}
+
+bool DecodeLogicalImmediate(uint32_t n, uint32_t immr, uint32_t imms,
+                            unsigned bits, uint64_t* out) {
+  if (out == nullptr) return false;
+  const uint32_t encoded = (n << 6) | ((~imms) & 0x3Fu);
+  int length = 0;
+  for (int bit = 6; bit >= 0; --bit) {
+    if ((encoded & (1u << bit)) != 0) {
+      length = bit;
+      break;
+    }
+  }
+  if (length < 1) return false;
+  const unsigned levels = static_cast<unsigned>(length - 1);
+  if (levels > 6) return false;
+  const uint32_t level_mask =
+      levels == 0 ? 0 : (1u << levels) - 1u;
+  const uint32_t s = imms & level_mask;
+  const uint32_t r = immr & level_mask;
+  const unsigned element_bits = 1u << levels;
+  if (element_bits > bits || s == level_mask) return false;
+  uint64_t element =
+      s + 1 >= 64 ? std::numeric_limits<uint64_t>::max() : (1ULL << (s + 1)) - 1;
+  element = RotateRightWidth(element, r, element_bits);
+  uint64_t result = 0;
+  for (unsigned offset = 0; offset < bits; offset += element_bits) {
+    result |= element << offset;
+  }
+  *out = result & WidthMask(bits);
+  return true;
+}
+
+bool Is64(uint32_t instruction) {
+  return (instruction & 0x80000000u) != 0;
+}
+
+}  // namespace
+
+A64Cpu::A64Cpu(GuestAddressSpace& address_space, ExternalCall external_call)
+    : address_space_(address_space), external_call_(std::move(external_call)) {}
+
+bool A64Cpu::SetStack(uintptr_t stack_base, size_t stack_size, std::string* error) {
+  if (stack_size < 4096 ||
+      !address_space_.IsWritable(stack_base, stack_size)) {
+    if (error != nullptr) *error = "nativevm: invalid guest stack";
+    return false;
+  }
+  stack_top_ = stack_base + stack_size;
+  sp_ = stack_top_ & ~uint64_t{15};
+  thread_pointer_ = stack_base + 0x100;
+  return true;
+}
+
+uint64_t A64Cpu::ReadX(int index) const {
+  if (index == kRegSp) return sp_;
+  if (index < 0 || index >= 31) return 0;
+  return x_[index];
+}
+
+uint64_t A64Cpu::ReadZ(int index) const {
+  return index == kRegSp ? 0 : ReadX(index);
+}
+
+uint64_t A64Cpu::ReadSp() const {
+  return sp_;
+}
+
+void A64Cpu::WriteX(int index, uint64_t value) {
+  if (index == kRegSp) {
+    sp_ = value;
+    return;
+  }
+  if (index >= 0 && index < 31) x_[index] = value;
+}
+
+void A64Cpu::WriteW(int index, uint32_t value) {
+  WriteX(index, value);
+}
+
+void A64Cpu::WriteZ(int index, uint64_t value, bool width64) {
+  if (index == kRegSp) return;
+  if (width64) {
+    WriteX(index, value);
+  } else {
+    WriteW(index, static_cast<uint32_t>(value));
+  }
+}
+
+void A64Cpu::WriteSp(uint64_t value) {
+  sp_ = value;
+}
+
+void A64Cpu::SetNzcv(bool negative, bool zero, bool carry, bool overflow) {
+  nzcv_ = (negative ? 8u : 0u) | (zero ? 4u : 0u) | (carry ? 2u : 0u) |
+          (overflow ? 1u : 0u);
+}
+
+bool A64Cpu::ConditionHolds(uint32_t condition) const {
+  const bool n = (nzcv_ & 8u) != 0;
+  const bool z = (nzcv_ & 4u) != 0;
+  const bool c = (nzcv_ & 2u) != 0;
+  const bool v = (nzcv_ & 1u) != 0;
+  bool base = false;
+  switch (condition >> 1) {
+    case 0:
+      base = z;
+      break;
+    case 1:
+      base = c;
+      break;
+    case 2:
+      base = n;
+      break;
+    case 3:
+      base = v;
+      break;
+    case 4:
+      base = c && !z;
+      break;
+    case 5:
+      base = n == v;
+      break;
+    case 6:
+      base = n == v && !z;
+      break;
+    case 7:
+      base = true;
+      break;
+    default:
+      break;
+  }
+  return (condition & 1u) != 0 ? !base : base;
+}
+
+bool A64Cpu::HandleExternal(uint64_t token, std::string* error) {
+  if (!external_call_ || !external_call_(token, *this, error)) {
+    if (error != nullptr && error->empty()) {
+      *error = "nativevm: external call failed";
+    }
+    return false;
+  }
+  pc_ = ReadX(30);
+  return true;
+}
+
+bool A64Cpu::Step(std::string* error) {
+  uint32_t instruction = 0;
+  if (!address_space_.ReadU32(pc_, &instruction)) {
+    if (pc_ >= kExternalThunkBase && pc_ < kReturnSentinel) {
+      return HandleExternal(pc_, error);
+    }
+    if (error != nullptr) {
+      *error = "nativevm: instruction fetch outside guest memory at 0x" +
+               std::to_string(pc_);
+    }
+    return false;
+  }
+  const uint64_t current_pc = pc_;
+  static const bool trace = std::getenv("DEXVM_A64_TRACE") != nullptr;
+  if (trace) {
+    std::fprintf(stderr,
+                 "A64 pc=0x%llx sp=0x%llx x0=0x%llx x30=0x%llx insn=0x%08x\n",
+                 static_cast<unsigned long long>(pc_),
+                 static_cast<unsigned long long>(sp_),
+                 static_cast<unsigned long long>(ReadX(0)),
+                 static_cast<unsigned long long>(ReadX(30)), instruction);
+  }
+
+  if (instruction == 0xD503201Fu || instruction == 0xD503245Fu ||
+      instruction == 0xD503233Fu || instruction == 0xD50323BFu ||
+      instruction == 0xD503237Fu || instruction == 0xD50323FFu) {
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0xFFFFFFE0u) == 0xD53BD040u) {
+    WriteX(static_cast<int>(instruction & 0x1Fu), thread_pointer_);
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0xFFFFFC1Fu) == 0xD65F0000u) {
+    pc_ = ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
+    return true;
+  }
+  if ((instruction & 0xFFFFFC1Fu) == 0xD61F0000u) {
+    pc_ = ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
+    return true;
+  }
+  if ((instruction & 0xFFFFFC1Fu) == 0xD63F0000u) {
+    const uint64_t target = ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
+    WriteX(30, pc_ + 4);
+    pc_ = target;
+    return true;
+  }
+  if ((instruction & 0x7C000000u) == 0x14000000u) {
+    const bool link = (instruction & 0x80000000u) != 0;
+    const int64_t offset = SignExtend(instruction & 0x03FFFFFFu, 26) << 2;
+    if (link) WriteX(30, pc_ + 4);
+    pc_ = static_cast<uint64_t>(static_cast<int64_t>(pc_) + offset);
+    return true;
+  }
+  if ((instruction & 0xFF000010u) == 0x54000000u) {
+    const uint32_t condition = instruction & 0xFu;
+    const int64_t offset = SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
+    pc_ = ConditionHolds(condition)
+              ? static_cast<uint64_t>(static_cast<int64_t>(pc_) + offset)
+              : pc_ + 4;
+    return true;
+  }
+  if ((instruction & 0x7E000000u) == 0x34000000u) {
+    const bool width64 = Is64(instruction);
+    const bool not_zero = (instruction & 0x01000000u) != 0;
+    const int rt = static_cast<int>(instruction & 0x1Fu);
+    const uint64_t value = width64 ? ReadZ(rt) : static_cast<uint32_t>(ReadZ(rt));
+    const bool zero = value == 0;
+    const int64_t offset = SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
+    const bool take = not_zero ? !zero : zero;
+    pc_ = take ? static_cast<uint64_t>(static_cast<int64_t>(pc_) + offset)
+               : pc_ + 4;
+    return true;
+  }
+  if ((instruction & 0x7E000000u) == 0x36000000u) {
+    const bool not_zero = (instruction & 0x01000000u) != 0;
+    const unsigned bit =
+        static_cast<unsigned>(((instruction >> 26) & 0x20u) |
+                              ((instruction >> 19) & 0x1Fu));
+    const int rt = static_cast<int>(instruction & 0x1Fu);
+    const bool set = ((ReadZ(rt) >> bit) & 1u) != 0;
+    const int64_t offset = SignExtend((instruction >> 5) & 0x3FFFu, 14) << 2;
+    const bool take = not_zero ? set : !set;
+    pc_ = take ? static_cast<uint64_t>(static_cast<int64_t>(pc_) + offset)
+               : pc_ + 4;
+    return true;
+  }
+  if ((instruction & 0x1F000000u) == 0x10000000u) {
+    const bool page = (instruction & 0x80000000u) != 0;
+    const uint64_t immlo = (instruction >> 29) & 0x3u;
+    const uint64_t immhi = (instruction >> 5) & 0x7FFFFu;
+    const int64_t immediate = static_cast<int64_t>((immhi << 2) | immlo);
+    const uint64_t base = page ? (pc_ & ~uint64_t{0xFFF}) : pc_;
+    const uint64_t delta = page ? static_cast<uint64_t>(SignExtend(immediate, 21) << 12)
+                                : static_cast<uint64_t>(SignExtend(immediate, 21));
+    WriteX(static_cast<int>(instruction & 0x1Fu), base + delta);
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x1F000000u) == 0x11000000u) {
+    const bool width64 = Is64(instruction);
+    const bool subtract = (instruction & 0x40000000u) != 0;
+    const bool set_flags = (instruction & 0x20000000u) != 0;
+    const int shift = static_cast<int>((instruction >> 22) & 0x3u);
+    const uint64_t immediate =
+        static_cast<uint64_t>((instruction >> 10) & 0xFFFu) << (shift == 1 ? 12 : 0);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    const unsigned bits = width64 ? 64 : 32;
+    const uint64_t mask = WidthMask(bits);
+    const uint64_t left = (rn == kRegSp ? ReadSp() : ReadX(rn)) & mask;
+    const uint64_t right = immediate & mask;
+    const uint64_t result =
+        subtract ? (left - right) & mask : (left + right) & mask;
+    if (set_flags) {
+      const bool carry = subtract ? left >= right : result < left;
+      const uint64_t sign_bit = 1ULL << (bits - 1);
+      const bool overflow = subtract
+                                ? ((left ^ right) & (left ^ result) & sign_bit) != 0
+                                : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
+      SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
+    }
+    if (!set_flags && rd == kRegSp) {
+      WriteSp(result);
+    } else {
+      WriteZ(rd, result, width64);
+    }
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x1F200000u) == 0x0B000000u) {
+    const bool width64 = Is64(instruction);
+    const bool subtract = (instruction & 0x40000000u) != 0;
+    const bool set_flags = (instruction & 0x20000000u) != 0;
+    const int shift_type = static_cast<int>((instruction >> 22) & 0x3u);
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int amount = static_cast<int>((instruction >> 10) & 0x3Fu);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    const unsigned bits = width64 ? 64 : 32;
+    const uint64_t mask = WidthMask(bits);
+    uint64_t right = ReadZ(rm) & mask;
+    if (shift_type == 0) {
+      right = (right << amount) & mask;
+    } else if (shift_type == 1) {
+      right = amount == 0 ? right : right >> amount;
+    } else if (shift_type == 2) {
+      right = static_cast<uint64_t>(
+          static_cast<int64_t>(SignExtend(right, bits)) >> amount);
+    } else {
+      right = amount == 0 ? right
+                          : ((right >> amount) |
+                             (right << ((bits - amount) & (bits - 1))));
+      right &= mask;
+    }
+    const uint64_t left = ReadZ(rn) & mask;
+    const uint64_t result =
+        subtract ? (left - right) & mask : (left + right) & mask;
+    if (set_flags) {
+      const bool carry = subtract ? left >= right : result < left;
+      const uint64_t sign_bit = 1ULL << (bits - 1);
+      const bool overflow = subtract
+                                ? ((left ^ right) & (left ^ result) & sign_bit) != 0
+                                : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
+      SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
+    }
+    WriteZ(rd, result, width64);
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x1F000000u) == 0x0A000000u) {
+    const bool width64 = Is64(instruction);
+    const uint32_t opc = (instruction >> 29) & 0x3u;
+    const bool invert = (instruction & 0x00200000u) != 0;
+    const int shift_type = static_cast<int>((instruction >> 22) & 0x3u);
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int amount = static_cast<int>((instruction >> 10) & 0x3Fu);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    const unsigned bits = width64 ? 64 : 32;
+    const uint64_t mask = WidthMask(bits);
+    uint64_t right = ReadZ(rm) & mask;
+    if (invert) right = (~right) & mask;
+    if (shift_type == 0) {
+      right = (right << amount) & mask;
+    } else if (shift_type == 1) {
+      right = amount == 0 ? right : right >> amount;
+    } else if (shift_type == 2) {
+      right = static_cast<uint64_t>(
+          static_cast<int64_t>(SignExtend(right, bits)) >> amount);
+    } else {
+      right = amount == 0 ? right
+                          : ((right >> amount) |
+                             (right << ((bits - amount) & (bits - 1))));
+      right &= mask;
+    }
+    const uint64_t left = ReadZ(rn) & mask;
+    uint64_t result = 0;
+    if (opc == 0 || opc == 3) {
+      result = left & right;
+    } else if (opc == 1) {
+      result = left | right;
+    } else {
+      result = left ^ right;
+    }
+    result &= mask;
+    if (opc == 3) {
+      const uint64_t sign_bit = 1ULL << (bits - 1);
+      SetNzcv((result & sign_bit) != 0, result == 0, false, false);
+    }
+    WriteZ(rd, result, width64);
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x1F800000u) == 0x12000000u) {
+    const bool width64 = Is64(instruction);
+    const uint32_t opc = (instruction >> 29) & 0x3u;
+    const uint32_t n = (instruction >> 22) & 0x1u;
+    const uint32_t immr = (instruction >> 16) & 0x3Fu;
+    const uint32_t imms = (instruction >> 10) & 0x3Fu;
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    const unsigned bits = width64 ? 64 : 32;
+    uint64_t immediate = 0;
+    if (!DecodeLogicalImmediate(n, immr, imms, bits, &immediate)) {
+      if (error != nullptr) *error = "nativevm: invalid logical immediate";
+      return false;
+    }
+    const uint64_t left = ReadZ(rn) & WidthMask(bits);
+    uint64_t result = 0;
+    if (opc == 0 || opc == 3) {
+      result = left & immediate;
+    } else if (opc == 1) {
+      result = left | immediate;
+    } else {
+      result = left ^ immediate;
+    }
+    if (opc == 3) {
+      const uint64_t sign_bit = 1ULL << (bits - 1);
+      SetNzcv((result & sign_bit) != 0, result == 0, false, false);
+    }
+    WriteZ(rd, result, width64);
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x1F800000u) == 0x12800000u) {
+    const bool width64 = Is64(instruction);
+    const uint32_t opc = (instruction >> 29) & 0x3u;
+    const int shift = static_cast<int>((instruction >> 21) & 0x3u) * 16;
+    const uint64_t immediate =
+        static_cast<uint64_t>((instruction >> 5) & 0xFFFFu) << shift;
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    const uint64_t mask = WidthMask(width64 ? 64 : 32);
+    uint64_t result = 0;
+    if (opc == 0) {
+      result = (~immediate) & mask;
+    } else if (opc == 3) {
+      result = (ReadZ(rd) & ~(uint64_t{0xFFFFu} << shift)) | immediate;
+    } else {
+      result = immediate & mask;
+    }
+    WriteZ(rd, result, width64);
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0xFFFFFC00u) == 0x93407C00u) {
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    WriteX(rd, static_cast<uint64_t>(
+                   static_cast<int64_t>(static_cast<int32_t>(ReadZ(rn)))));
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x1FE00000u) == 0x1A800000u) {
+    const bool width64 = Is64(instruction);
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const uint32_t condition = (instruction >> 12) & 0xFu;
+    const uint32_t op = (instruction >> 30) & 0x1u;
+    const uint32_t o2 = (instruction >> 10) & 0x1u;
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    const uint64_t mask = WidthMask(width64 ? 64 : 32);
+    uint64_t result = 0;
+    if (ConditionHolds(condition)) {
+      result = ReadZ(rn) & mask;
+    } else if (op == 0 && o2 == 0) {
+      result = ReadZ(rm) & mask;
+    } else if (op == 0 && o2 == 1) {
+      result = (ReadZ(rm) + 1) & mask;
+    } else if (op == 1 && o2 == 0) {
+      result = (~ReadZ(rm)) & mask;
+    } else {
+      result = (0 - ReadZ(rm)) & mask;
+    }
+    WriteZ(rd, result, width64);
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x7FE00800u) == 0x7A400000u) {
+    const bool width64 = Is64(instruction);
+    const bool add = (instruction & 0x40000000u) != 0;
+    const uint32_t condition = (instruction >> 12) & 0xFu;
+    const uint32_t immediate = (instruction >> 16) & 0x1Fu;
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const uint32_t flags = instruction & 0xFu;
+    if (!ConditionHolds(condition)) {
+      nzcv_ = flags;
+      pc_ += 4;
+      return true;
+    }
+    const unsigned bits = width64 ? 64 : 32;
+    const uint64_t mask = WidthMask(bits);
+    const uint64_t left = ReadZ(rn) & mask;
+    const uint64_t right = immediate & mask;
+    const uint64_t result =
+        add ? (left + right) & mask : (left - right) & mask;
+    const bool carry = add ? result < left : left >= right;
+    const uint64_t sign_bit = 1ULL << (bits - 1);
+    const bool overflow =
+        add ? (((~(left ^ right)) & (left ^ result) & sign_bit) != 0)
+            : (((left ^ right) & (left ^ result) & sign_bit) != 0);
+    SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0xFFFFFC00u) == 0x6F00E400u) {
+    const int vd = static_cast<int>(instruction & 0x1Fu);
+    std::memset(vector_[vd], 0, sizeof(vector_[vd]));
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x3A000000u) == 0x28000000u) {
+    const bool vector = (instruction & 0x04000000u) != 0;
+    const uint32_t opc = (instruction >> 30) & 0x3u;
+    const bool load = (instruction & 0x00400000u) != 0;
+    const uint32_t index_mode = (instruction >> 23) & 0x3u;
+    int64_t immediate = SignExtend((instruction >> 15) & 0x7Fu, 7);
+    const unsigned element_size =
+        vector ? (opc == 0 ? 4u : opc == 1 ? 8u : 16u)
+               : (opc == 0 ? 4u : 8u);
+    immediate *= element_size;
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rt = static_cast<int>(instruction & 0x1Fu);
+    const int rt2 = static_cast<int>((instruction >> 10) & 0x1Fu);
+    uint64_t base = rn == kRegSp ? ReadSp() : ReadZ(rn);
+    const uint64_t address =
+        index_mode == 2 || index_mode == 3
+            ? static_cast<uint64_t>(static_cast<int64_t>(base) + immediate)
+            : base;
+    const uint64_t second = address + element_size;
+    auto read_element = [&](uint64_t where, int reg) -> bool {
+      if (vector) {
+        return address_space_.Read(where, vector_[reg], element_size);
+      }
+      uint64_t value = 0;
+      if (!address_space_.Read(where, &value, element_size)) return false;
+      if (element_size == 4) {
+        WriteW(reg, static_cast<uint32_t>(value));
+      } else {
+        WriteX(reg, value);
+      }
+      return true;
+    };
+    auto write_element = [&](uint64_t where, int reg) -> bool {
+      if (vector) {
+        return address_space_.Write(where, vector_[reg], element_size);
+      }
+      uint64_t value = element_size == 4 ? static_cast<uint32_t>(ReadZ(reg)) : ReadZ(reg);
+      return address_space_.Write(where, &value, element_size);
+    };
+    if (load) {
+      if (trace) {
+        std::fprintf(stderr,
+                     "PAIR load pc=0x%llx addr=0x%llx rt=%d/%llx rt2=%d/%llx size=%u\n",
+                     static_cast<unsigned long long>(current_pc),
+                     static_cast<unsigned long long>(address), rt,
+                     static_cast<unsigned long long>(ReadZ(rt)), rt2,
+                     static_cast<unsigned long long>(ReadZ(rt2)), element_size);
+      }
+      if (!read_element(address, rt) || !read_element(second, rt2)) {
+        if (error != nullptr) *error = "nativevm: pair load fault";
+        return false;
+      }
+    } else {
+      if (trace) {
+        std::fprintf(stderr,
+                     "PAIR store pc=0x%llx addr=0x%llx rt=%d/%llx rt2=%d/%llx size=%u\n",
+                     static_cast<unsigned long long>(current_pc),
+                     static_cast<unsigned long long>(address), rt,
+                     static_cast<unsigned long long>(ReadZ(rt)), rt2,
+                     static_cast<unsigned long long>(ReadZ(rt2)), element_size);
+      }
+      if (!write_element(address, rt) || !write_element(second, rt2)) {
+        if (error != nullptr) *error = "nativevm: pair store fault";
+        return false;
+      }
+    }
+    if (index_mode == 1 || index_mode == 3) {
+      const uint64_t writeback =
+          static_cast<uint64_t>(static_cast<int64_t>(base) + immediate);
+      if (rn == kRegSp) {
+        WriteSp(writeback);
+      } else {
+        WriteX(rn, writeback);
+      }
+    }
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x3B000000u) == 0x39000000u) {
+    const unsigned size = instruction >> 30;
+    const unsigned opc = (instruction >> 22) & 0x3u;
+    if (opc == 3) {
+      if (error != nullptr) *error = "nativevm: unsupported load/store opc";
+      return false;
+    }
+    const uint64_t offset =
+        static_cast<uint64_t>((instruction >> 10) & 0xFFFu) << size;
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rt = static_cast<int>(instruction & 0x1Fu);
+    uint64_t address = rn == kRegSp ? ReadSp() : ReadZ(rn);
+    address += offset;
+    const bool load = opc != 0;
+    const unsigned bits = 8u << size;
+    if (load) {
+      uint64_t value = 0;
+      bool memory_ok = false;
+      if (size == 0) {
+        uint8_t v = 0;
+        memory_ok = address_space_.ReadU8(address, &v);
+        if (memory_ok) value = v;
+      } else if (size == 1) {
+        uint16_t v = 0;
+        memory_ok = address_space_.ReadU16(address, &v);
+        if (memory_ok) value = v;
+      } else if (size == 2) {
+        uint32_t v = 0;
+        memory_ok = address_space_.ReadU32(address, &v);
+        if (memory_ok) value = v;
+      } else {
+        memory_ok = address_space_.ReadU64(address, &value);
+      }
+      if (!memory_ok) {
+        if (error != nullptr) {
+          *error = "nativevm: load fault address=0x" + std::to_string(address);
+        }
+        return false;
+      }
+      if (opc == 2) value = static_cast<uint64_t>(SignExtend(value, bits));
+      WriteZ(rt, value, size == 3);
+    } else {
+      uint64_t value = ReadZ(rt);
+      size_t bytes = 1u << size;
+      if (!address_space_.Write(address, &value, bytes)) {
+        if (error != nullptr) {
+          *error = "nativevm: store fault address=0x" + std::to_string(address);
+        }
+        return false;
+      }
+    }
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x3B200C00u) == 0x38200800u) {
+    const unsigned size = instruction >> 30;
+    const unsigned opc = (instruction >> 22) & 0x3u;
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const unsigned option = (instruction >> 13) & 0x7u;
+    const unsigned shift = (instruction >> 12) & 0x1u;
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rt = static_cast<int>(instruction & 0x1Fu);
+    uint64_t index = ReadZ(rm);
+    if (option == 2) index = static_cast<uint64_t>(static_cast<int32_t>(index));
+    if (option == 3) index &= 0xFFFFFFFFu;
+    if (option > 3) {
+      if (error != nullptr) *error = "nativevm: unsupported register offset extend";
+      return false;
+    }
+    if (shift != 0) index <<= size;
+    const uint64_t address =
+        (rn == kRegSp ? ReadSp() : ReadZ(rn)) + index;
+    const unsigned bits = 8u << size;
+    if (opc != 0) {
+      uint64_t value = 0;
+      if (!address_space_.Read(address, &value, 1u << size)) {
+        if (error != nullptr) *error = "nativevm: register-offset load fault";
+        return false;
+      }
+      if (opc == 2) value = static_cast<uint64_t>(SignExtend(value, bits));
+      WriteZ(rt, value, size == 3);
+    } else {
+      uint64_t value = ReadZ(rt);
+      if (!address_space_.Write(address, &value, 1u << size)) {
+        if (error != nullptr) *error = "nativevm: register-offset store fault";
+        return false;
+      }
+    }
+    pc_ += 4;
+    return true;
+  }
+  if ((instruction & 0x3B200000u) == 0x38000000u) {
+    const unsigned size = instruction >> 30;
+    const unsigned opc = (instruction >> 22) & 0x3u;
+    if (opc == 3) {
+      if (error != nullptr) *error = "nativevm: unsupported unscaled load/store";
+      return false;
+    }
+    const int64_t offset = SignExtend((instruction >> 12) & 0x1FFu, 9);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rt = static_cast<int>(instruction & 0x1Fu);
+    const uint64_t address = static_cast<uint64_t>(
+        static_cast<int64_t>(rn == kRegSp ? ReadSp() : ReadZ(rn)) + offset);
+    const unsigned bits = 8u << size;
+    if (opc != 0) {
+      uint64_t value = 0;
+      if (!address_space_.Read(address, &value, 1u << size)) {
+        if (error != nullptr) *error = "nativevm: unscaled load fault";
+        return false;
+      }
+      if (opc == 2) value = static_cast<uint64_t>(SignExtend(value, bits));
+      WriteZ(rt, value, size == 3);
+    } else {
+      uint64_t value = ReadZ(rt);
+      if (!address_space_.Write(address, &value, 1u << size)) {
+        if (error != nullptr) *error = "nativevm: unscaled store fault";
+        return false;
+      }
+    }
+    pc_ += 4;
+    return true;
+  }
+
+  if (error != nullptr) {
+    char text[96];
+    std::snprintf(text, sizeof(text),
+                  "nativevm: unsupported A64 instruction 0x%08x at 0x%llx",
+                  instruction, static_cast<unsigned long long>(current_pc));
+    *error = text;
+  }
+  return false;
+}
+
+A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& arguments,
+                           uint64_t max_steps) {
+  A64CallResult result;
+  result.first_pc = guest_pc;
+  result.last_pc = guest_pc;
+  pc_ = guest_pc;
+  WriteX(30, kReturnSentinel);
+  for (size_t i = 0; i < arguments.size() && i < 8; ++i) {
+    WriteX(static_cast<int>(i), arguments[i]);
+  }
+  for (uint64_t step = 0; step < max_steps; ++step) {
+    result.steps = step + 1;
+    result.last_pc = pc_;
+    if (pc_ == kReturnSentinel) {
+      result.ok = true;
+      result.value = ReadX(0);
+      return result;
+    }
+    std::string error;
+    if (!Step(&error)) {
+      result.error = std::move(error) + " (guest pc=0x" +
+                     [&] {
+                       char pc_text[32];
+                       std::snprintf(pc_text, sizeof(pc_text), "%llx",
+                                     static_cast<unsigned long long>(result.last_pc));
+                       return std::string(pc_text);
+                     }() +
+                     ")";
+      return result;
+    }
+  }
+  result.error = "nativevm: instruction step limit exceeded";
+  return result;
+}
+
+}  // namespace dexvm::nativevm

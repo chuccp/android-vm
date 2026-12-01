@@ -341,7 +341,7 @@ Value SysMapLibraryName(VMState& state, VObject* self, const Value* args, size_t
 // loadLibrary/load 公共语义（docs 07 章 16.2）：交给宿主 native 库加载器；
 // 无加载器/加载失败 -> UnsatisfiedLinkError（不伪造成功）。
 // JNI_OnLoad/RegisterNatives 抛出的 guest 异常按原样上抛（不包
-// UnsatisfiedLinkError，诊断保真）——LibraryLoadHook 契约面。
+// UnsatisfiedLinkError，诊断保真）——LibraryLoader 契约面。
 // VM 内建 native 面库例外（Q2 缝）：java.net socket 面等平台库的 native 槽由
 // BindWellKnownNatives 直接登记（无宿主 .so 可 dlopen）——这类库名的
 // loadLibrary 语义 = 库已随 VM 就位（native 面已注册），no-op 成功。清单与
@@ -367,9 +367,9 @@ Value LoadLibraryCommon(VMState& state, const std::string& name, bool* ok) {
   if (IsVmBuiltinNativeFaceLib(name)) {
     return Value{};  // VM 内建面：native 槽已由 BindWellKnownNatives 登记
   }
-  LibraryLoadHook hook = g_library_load_hook;
+  LibraryLoader loader = g_library_loader;
   std::string error;
-  bool loaded = hook != nullptr && hook(name, &error);
+  bool loaded = loader != nullptr && loader(name, &error);
   if (state.HasPendingException()) {
     *ok = false;
     return Value{};

@@ -274,11 +274,11 @@ std::vector<std::string> SplitPathList(const std::string& s) {
 // ==== M3 考纲第一批（docs 14 章 28.4/29）：jre-excluded VM 内建语义面 =========
 // 零壳适配：按 Android 语义建面（不识别壳、不特判、不伪造返回值）。
 
-// ---- LibraryLoadHook（builtins.h；System.loadLibrary 语义落点，docs 07 章 16.2）----
-LibraryLoadHook g_library_load_hook = nullptr;
+// ---- LibraryLoader（builtins.h；System.loadLibrary 语义落点，docs 07 章 16.2）----
+LibraryLoader g_library_loader = nullptr;
 
-// ---- MessagePumpHook（builtins.h；M4.3 Thread.sleep 泵点，docs 14.10 投影）----
-MessagePumpHook g_message_pump_hook = nullptr;
+// ---- MessagePump（builtins.h；M4.3 Thread.sleep 泵点，docs 14.10 投影）----
+MessagePump g_message_pump = nullptr;
 
 // 8 字节全零 Value（注意：`Value{}` 花括号聚合初始化只清首成员 i，
 // 高 4 字节不确定——static 存储等全宽清零必须用本辅助，JLS 默认值语义）。
@@ -290,9 +290,9 @@ Value ZeroValue() {
 }
 
 }  // namespace
-void SetLibraryLoadHook(LibraryLoadHook hook) { g_library_load_hook = hook; }
-LibraryLoadHook GetLibraryLoadHook() { return g_library_load_hook; }
-void SetMessagePumpHook(MessagePumpHook hook) { g_message_pump_hook = hook; }
+void SetLibraryLoader(LibraryLoader loader) { g_library_loader = loader; }
+LibraryLoader GetLibraryLoader() { return g_library_loader; }
+void SetMessagePump(MessagePump pump) { g_message_pump = pump; }
 
 // ---- 分配失败终点 OOM 类语义（docs 12 章 22.10 AllocateInternalWithGc）----
 // 重试链（Heap::Alloc 失败→GC→重试，kMaxGcAttempts=5）耗尽后抛真

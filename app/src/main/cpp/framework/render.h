@@ -155,7 +155,7 @@ bool PerformTraversals(dexvm::runtime::VMState& state, dexvm::runtime::VObject* 
                        int32_t width, int32_t height);
 
 // docs 19.6 首帧管线：addView→traversal→submit→present→mark first frame。
-// activity = RESUMED launcher Activity（run() 经 FirstFrameHook 在
+// activity = RESUMED launcher Activity（run() 经 FirstFramePresenter 在
 // onPostResume 后调入）；run_phase 与 LifecycleDriver phase 语义一致。
 // 阶段名：window.attach / firstFrame.traversal / firstFrame.submit /
 // firstFrame.present / firstFrame.marked。present = 缝B View 树导出

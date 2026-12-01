@@ -474,7 +474,7 @@ int main(int argc, char** argv) {
   const std::string report_path =
       argc > 3 ? argv[3] : "tests/out/zhihu_exam_report.txt";
   g_native_lib_dir = argc > 4 ? argv[4] : "";
-  dexvm::runtime::SetLibraryLoadHook(ExamLibraryLoader);
+  dexvm::runtime::SetLibraryLoader(ExamLibraryLoader);
 
   // ---- 引导 VM（同 lifecycle_smoke）----
   dexvm::mem::Heap heap;

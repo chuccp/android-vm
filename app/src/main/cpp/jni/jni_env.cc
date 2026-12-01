@@ -2452,10 +2452,12 @@ void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, VMState* state) {
   env->vm = vm;
   if (vm != nullptr) vm->Attach(env);
   g_tls_env = env;
-  runtime::SetGuestTaskEndHook(&ReleaseTaskLocalRefs);
-  RegisterEnvForState(state, env);  // 解释器 hook：VMState -> JNIEnvExt
-  // 汇合点：解释器对 jni_native_fn 方法的派发经此钩子走 JNI trampoline
-  runtime::SetNativeCallHook(static_cast<runtime::NativeCallHook>(&InvokeNativeTrampoline));
+  runtime::SetGuestTaskCompletion(&ReleaseTaskLocalRefs);
+  RegisterEnvForState(state, env);  // 解释器 VMState -> JNIEnvExt 映射
+  if (state != nullptr) {
+    state->native_method_dispatch =
+        static_cast<runtime::NativeMethodDispatch>(&InvokeNativeTrampoline);
+  }
 }
 
 LocalRefTable& JNIEnvExt::Locals() {

@@ -58,9 +58,9 @@ void BindWellKnownNatives(VClass* klass);
 // docs 07 章 16.2）：按名加载 guest native 库并执行 JNI_OnLoad 由宿主侧实现
 // （jni NativeManager 或宿主测试 loader）。未安装钩子时 loadLibrary 抛
 // UnsatisfiedLinkError（无加载器语义，不伪造成功）。----
-using LibraryLoadHook = bool (*)(const std::string& library_name, std::string* error);
-void SetLibraryLoadHook(LibraryLoadHook hook);
-LibraryLoadHook GetLibraryLoadHook();
+using LibraryLoader = bool (*)(const std::string& library_name, std::string* error);
+void SetLibraryLoader(LibraryLoader loader);
+LibraryLoader GetLibraryLoader();
 
 // ---- 消息泵钩子（M4.3，docs 14.10 单线程投影）：Thread.sleep 即泵点——
 // 休眠前泵出已投递的 Looper 消息（postDelayed 虚拟时间推进；保证
@@ -68,8 +68,8 @@ LibraryLoadHook GetLibraryLoadHook();
 // core/framework_builtins 安装（PumpLooperQueues 落点）；未安装时 sleep
 // 仅真实休眠。返回 false = 泵出的 guest 异常（错误经 error 上报，与
 // loadLibrary 钩子同约定）。----
-using MessagePumpHook = bool (*)(VMState& state, std::string* error);
-void SetMessagePumpHook(MessagePumpHook hook);
+using MessagePump = bool (*)(VMState& state, std::string* error);
+void SetMessagePump(MessagePump pump);
 
 // ---- M4.4 Guest 线程运行时（docs 04 章 14.2/14.8：Thread.start/join/interrupt、
 // Object.wait/notify/notifyAll、Unsafe.park/unpark 的协程接线）----
@@ -126,7 +126,7 @@ const GuestSchedOps* VmSchedBackendOps();
 const GuestSchedOps* GuestSched();        // 未装载 = nullptr（旧单流）
 void SetGuestSchedOps(const GuestSchedOps* ops);
 // guest task 结束回调（JNI local 引用表等按 task 资源回收接缝；nullptr = 无）。
-void SetGuestTaskEndHook(void (*fn)(void* task));
+void SetGuestTaskCompletion(void (*fn)(void* task));
 void NotifyGuestTaskEnd(void* task);
 
 // 主流程驱动：以 main GuestTask 执行 fn（Thread.start/join、Object.wait 的

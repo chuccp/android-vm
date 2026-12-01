@@ -466,7 +466,7 @@ Value VGAddView(VMState& state, VObject* self, const Value* args, size_t n, bool
   for (int32_t i = index; i < count; i++) SetArrRef(arr, i + 1, GetArrRef(old, i));
   SetRefField(self, f->offset, reinterpret_cast<ObjHeader*>(arr));
   // ViewPager2.initialize creates RecyclerViewImpl and adds it before the
-  // framework hook runs. Real Android has mRecyclerView assigned first; make the
+  // framework callback runs. Real Android has mRecyclerView assigned first; make the
   // same invariant explicit so onViewAdded can distinguish the internal child.
   bool view_pager_internal_child = false;
   if (self->klass != nullptr &&
@@ -488,9 +488,9 @@ Value VGAddView(VMState& state, VObject* self, const Value* args, size_t n, bool
     Value added{};
     added.ref = args[0].ref;
     Value ignored{};
-    bool hook_ok = CallVirtual(state, self, "onViewAdded", {"Landroid/view/View;"}, "V", &added, 1,
+    bool callback_ok = CallVirtual(state, self, "onViewAdded", {"Landroid/view/View;"}, "V", &added, 1,
                                &ignored);
-    if (!hook_ok) {
+    if (!callback_ok) {
       // VM 语义缺口（如 ViewPager2 内部 RecyclerView 识别）不应让 addView
       // 整体失败：钩子异常按诊断面吞掉（异常已由 DexVmThrow 记录）。
       state.ClearException();

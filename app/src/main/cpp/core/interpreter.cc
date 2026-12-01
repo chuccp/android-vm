@@ -2365,11 +2365,11 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
                         method->declaring->descriptor.c_str(), method->name.c_str());
 #endif
   }
-  // JNI native 派发（M2 汇合点）：RegisterNatives 的方法走 jni trampoline 钩子。
+  // JNI native 派发：RegisterNatives 的方法走当前 VMState 绑定的 JNI 派发器。
   if (method->jni_native_fn != nullptr) {
-    NativeCallHook hook = GetNativeCallHook();
-    if (hook == nullptr) {
-      ThrowUnsupportedOperationException(state, "JNI native hook not installed");
+    NativeMethodDispatch dispatch = state.native_method_dispatch;
+    if (dispatch == nullptr) {
+      ThrowUnsupportedOperationException(state, "JNI native dispatcher not installed");
       return false;
     }
 #if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
@@ -2379,7 +2379,7 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
                        method->name == "d";
     std::string hd_in;
     if (is_hd && arg_count >= 1) hd_in = DiagStringOf(args[0].ref);
-    bool hd_ok = hook(&state, method, args, arg_count, result);
+    bool hd_ok = dispatch(&state, method, args, arg_count, result);
     if (is_hd) {
       __android_log_print(ANDROID_LOG_INFO, "DexVmJniStr", "H.d(%s) -> ok=%d \"%s\"",
                           hd_in.c_str(), hd_ok ? 1 : 0,
@@ -2389,7 +2389,7 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
     }
     return hd_ok;
 #else
-    return hook(&state, method, args, arg_count, result);
+    return dispatch(&state, method, args, arg_count, result);
 #endif
   }
   // Intrinsic 派发（M2，core/intrinsic.h 约定）：native_fn 非空走 IntrinsicFn 直调。
@@ -2477,10 +2477,11 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
     if ((method->access_flags & kAccNative) != 0) {
       // JNI 导出符号回落（art_jni_dlsym_lookup 等价）：未 RegisterNatives
       // 绑定的 native 经 trampoline 尝试 Java_* 导出符号解析+派发（未命中由
-      // trampoline 抛 UnsatisfiedLinkError，诊断保真）；JNI 模块未装（hook
-      // 缺位，宿主纯核心测试）维持直接抛。
-      NativeCallHook hook = GetNativeCallHook();
-      if (hook != nullptr) return hook(&state, method, args, arg_count, result);
+      // trampoline 抛 UnsatisfiedLinkError，诊断保真）；JNI 模块未装时直接抛。
+      NativeMethodDispatch dispatch = state.native_method_dispatch;
+      if (dispatch != nullptr) {
+        return dispatch(&state, method, args, arg_count, result);
+      }
       state.ThrowNew("Ljava/lang/UnsatisfiedLinkError;",
                      "No implementation found for: " + MethodSigStr(method));
       return false;

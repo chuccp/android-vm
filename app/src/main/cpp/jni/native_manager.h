@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "core/vm_types.h"
+#include "jni/guest_native_jni_runtime.h"
+#include "nativevm/guest_native_runtime.h"
 
 namespace dexvm::runtime {
 struct VMState;
@@ -46,22 +48,33 @@ struct SharedLibrary {
   bool on_load_called = false;
   bool on_load_ok = false;
   int32_t on_load_version = 0;
+  bool guest_native = false;
 };
 
 class NativeManager {
  public:
+  ~NativeManager();
   // Runtime.nativeLoad(path, class_loader, caller_class) 等价入口。
   // class_loader/caller_class 为已解码对象（nullptr = boot）。
   // 成功返回 true；失败返回 false 并写 error_msg（java_vm_ext.cc 语义）。
   bool LoadNativeLibrary(JNIEnvExt* env, const std::string& path,
                          runtime::VObject* class_loader, runtime::VClass* caller_class,
                          std::string* error_msg);
+  bool LoadGuestNativeLibrary(JNIEnvExt* env, const std::string& path,
+                              runtime::VObject* class_loader,
+                              std::string* error_msg);
+  bool ResolveGuestNative(runtime::VMethod* method);
+  bool InvokeGuestNative(JNIEnvExt* env, runtime::VMethod* method,
+                         runtime::ObjHeader* self, const runtime::Value* args,
+                         size_t arg_count, runtime::Value* result,
+                         std::string* error);
 
   // JNI_OnUnload + dlclose（docs 16.8）
   bool UnloadNativeLibrary(JNIEnvExt* env, const std::string& path, std::string* error_msg);
 
   SharedLibrary* Find(const std::string& path);
   const std::vector<std::unique_ptr<SharedLibrary>>& libraries() const { return libraries_; }
+  bool GuestNativeActive() const { return guest_runtime_ != nullptr; }
 
   // @CriticalNative 延迟设置缓冲（docs 16.3：类未 visibly initialized 时延迟）
   struct DeferredNative {
@@ -72,6 +85,8 @@ class NativeManager {
 
  private:
   std::vector<std::unique_ptr<SharedLibrary>> libraries_;
+  std::unique_ptr<nativevm::GuestNativeRuntime> guest_vm_;
+  std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;
 };
 
 // ---- RegisterNatives / UnregisterNatives（jni_internal.cc:2701-2830）----
@@ -81,8 +96,8 @@ int32_t RegisterNativesImpl(JNIEnvExt* env, runtime::VClass* klass, const JNINat
                             int32_t method_count);
 int32_t UnregisterNativesImpl(JNIEnvExt* env, runtime::VClass* klass);
 
-// @CriticalNative 延迟项应用点：类初始化完成后调用（hook：
-// core/interpreter.cc InvokeMethod 派发 + ClassLinker::InitializeClass 收尾）。
+// @CriticalNative 延迟项应用点：类初始化完成后调用（core/interpreter.cc
+// InvokeMethod 派发 + ClassLinker::InitializeClass 收尾）。
 void FlushDeferredNativeRegistrations(NativeManager* natives);
 
 // JNI 导出符号回落（art_jni_dlsym_lookup 等价；JNI 规范两级命名）：
@@ -103,9 +118,8 @@ bool ResolveNativeBySymbol(NativeManager* natives, runtime::VMethod* method);
 bool InvokeNativeTrampoline(JNIEnvExt* env, runtime::VMethod* method, runtime::ObjHeader* self,
                             const runtime::Value* args, size_t arg_count, runtime::Value* result);
 
-// 解释器 hook 面：由 VMState 找回其 JNIEnvExt（InitJNIEnvExt 登记）。
-// core/interpreter.cc InvokeMethod 对 !HasCode() && native_fn 的派发点（hook 后置，
-// 见交付报告）：
+// 解释器派发面：由 VMState 找回其 JNIEnvExt（InitJNIEnvExt 登记）。
+// core/interpreter.cc InvokeMethod 对 !HasCode() && native_fn 的派发点：
 //   if (method->native_fn != nullptr)
 //     return jni::InvokeNativeTrampoline(state, method, args, arg_count, result);
 bool InvokeNativeTrampoline(runtime::VMState* state, runtime::VMethod* method,

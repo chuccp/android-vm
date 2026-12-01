@@ -3,7 +3,8 @@
 在 Android 应用内嵌一个**全自研 DEX 运行时** `libdexvm.so`，直接加载并运行第三方加固 APK。
 当前考卷：某大型三方加固 APK（arm64-v8a，18 个 dex）；UI 兼容考卷：`target-app`（`com.coke.target`）。
 首期里程碑：**加固壳解密 → 动态加载 → Application/Activity 生命周期 → Activity 首帧出画**。
-当前阶段：**P1 UI 物化桥 + 原生 widget 兼容**（宿主真控件出画 + 双向交互回灌）。
+当前阶段：**Guest Native Machine VM 首版闭环 + UI 物化桥**。target APK 的 DEX、
+AArch64 Guest ELF、Guest JNI 和宿主真控件出画已在 arm64 模拟器完整跑通。
 
 更新时间：2026-11-20（分支 `main`）
 
@@ -32,10 +33,38 @@
 | 原生控件 | 真 `Toolbar`（标题/子标题/汉堡/溢出菜单）、AutoCompleteTextView、DatePicker/TimePicker | 菜单点击 `nativeDispatchViewMenuClick`、日期时间字段回灌 |
 | 窗口类弹层 | Dialog/AlertDialog（dim 叠加根）、Toast 宿主桥、PopupMenu（宿主真弹层菜单）、PopupWindow（elevation 浮层 + 外点关闭） | 点击/外点回灌 `nativeDispatchPopupEvent` |
 
-**结论**：核心 VM 主链与 P1 UI 物化桥均已落地。宿主 `UiBridgeMaterializer` 把
-guest View 快照物化为真原生控件（HWUI 出画），交互经 `nativeDispatch*` 回灌 guest
-listener；加固 APK 的业务页面按同一桥轨逐屏回归。下一步是业务页面回归、宿主
-insets/无障碍/输入法接线、Surface/GL 与动画资源管线（见 §10）。
+### 0.3 Guest Native Machine 启动批次（2026-12-01）
+
+| 阶段 | 状态 | 证据 |
+| --- | --- | --- |
+| AArch64 ELF 映射/重定位 | ✅ | 自研 loader 处理 PT_LOAD、RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64 |
+| AArch64 指令执行 | ✅ | `init_array`、`hp_alive_7f()==1`、`hp_mix_7f(11)==204` |
+| Guest 代码非执行映射 | ✅ | `tools/nativevm_tests.sh` 检查无 executable Guest range |
+| 宿主 Guest-SO loader 隔离 | ✅ 设备路径 | 设备 `NativeManager` 走 Guest ELF/JNI 后端，失败不回退宿主加载 |
+| JNI/R8 fixture | ✅ | Guest `JNI_OnLoad` 返回 1.6，R8 8/8；注册和调用均为 Guest PC |
+| target APK 全卷 | ✅ | arm64 API 37 可见模拟器 R1–R8 8/8，R7 UI 树真实物化 |
+
+详细计划见 [Guest Native Machine VM 主计划](docs/guest-native-machine-vm-design.md)。
+
+**结论**：target APK 已能从 `runtime.dex` 启动，并通过自研 Guest Native VM
+执行 arm64 ELF/JNI；宿主 `UiBridgeMaterializer` 把 Guest View 快照物化为真原生
+控件。当前覆盖的是 target fixture 和已验证 AArch64/ABI 子集，不等于任意商业加固
+APK 自动兼容。下一步是扩大指令、Bionic、线程和真实业务页面矩阵（见 §10）。
+
+### 0.4 无 Hook 执行策略（2026-12-01）
+
+| 边界 | 方案 |
+| --- | --- |
+| Guest DEX | 自研 ClassLinker + 解释器，不 Hook 宿主 ART |
+| Guest ELF / `.so` | 自研 ELF loader + AArch64 CPU，不借宿主 linker/CPU 执行原始代码 |
+| Guest JNI | 自研 JNIEnv/JavaVM 表；`JNI_OnLoad`、`RegisterNatives` 都保存 Guest PC |
+| Guest Framework | runtime-libs、builtins、RuntimeService 提供语义 |
+| UI | 显式 ViewSnapshot/ViewPatch/input bridge，不篡改宿主 View 方法 |
+| 平台能力 | TLS、字体、通知、弹层、传感器等显式 capability bridge |
+
+完整 VM 路线下，DEX 和 native 执行本身不再需要 Hook。bridge 是受控 ABI，
+不是对宿主 ART、GOT/PLT 或 native 指令做运行时篡改。解释器到 JNI 的派发也已
+从进程级 Hook 改为 `VMState` 持有的 native method dispatcher。
 
 ---
 
@@ -429,6 +458,9 @@ adb shell uiautomator dump /sdcard/ui.xml && adb pull /sdcard/ui.xml
 - JNI：[05-jni-core.md](docs/art-runtime-v2/05-jni-core.md)、[06-jni-callbacks.md](docs/art-runtime-v2/06-jni-callbacks.md)
 - Native 库：[07-native-libraries.md](docs/art-runtime-v2/07-native-libraries.md)
 - Binder：[08-binder.md](docs/art-runtime-v2/08-binder.md)
+- Guest Service 设计与实施：[service-runtime-design.md](docs/service-runtime-design.md)
+- Guest Native Machine VM 主计划：[guest-native-machine-vm-design.md](docs/guest-native-machine-vm-design.md)
+- Guest Native Machine VM 技术规格：[guest-native-machine-vm-reference.md](docs/guest-native-machine-vm-reference.md)
 - Bridge：[09-bridge.md](docs/art-runtime-v2/09-bridge.md)
 - Framework 与首帧：[10-framework-and-warmup.md](docs/art-runtime-v2/10-framework-and-warmup.md)
 - 启动主线：[11-startup-pipeline.md](docs/art-runtime-v2/11-startup-pipeline.md)

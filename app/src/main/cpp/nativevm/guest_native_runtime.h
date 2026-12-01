@@ -1,0 +1,94 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "nativevm/a64_cpu.h"
+#include "nativevm/elf_image.h"
+#include "nativevm/guest_address_space.h"
+#include "nativevm/guest_native_types.h"
+
+namespace dexvm::nativevm {
+
+struct NativeLoadResult {
+  bool ok = false;
+  std::string error;
+  uint64_t initializer_steps = 0;
+};
+
+struct NativeCallResult {
+  bool ok = false;
+  uint64_t value = 0;
+  uint64_t steps = 0;
+  uint64_t first_pc = 0;
+  uint64_t last_pc = 0;
+  std::string error;
+};
+
+class GuestNativeRuntime {
+ public:
+  GuestNativeRuntime();
+  GuestNativeRuntime(const GuestNativeRuntime&) = delete;
+  GuestNativeRuntime& operator=(const GuestNativeRuntime&) = delete;
+  ~GuestNativeRuntime() = default;
+
+  NativeLoadResult Load(const std::vector<uint8_t>& elf,
+                        const std::string& guest_path,
+                        bool run_initializers = true,
+                        bool exported_initializers_only = false);
+  NativeCallResult CallExport(const std::string& name,
+                              const std::vector<uint64_t>& arguments);
+  NativeCallResult CallAddress(uint64_t address,
+                               const std::vector<uint64_t>& arguments);
+  bool FindExport(const std::string& name, GuestSymbol* symbol) const;
+  bool PrepareJniShell(std::string* error);
+  NativeCallResult CallJniOnLoad();
+  uint64_t RegisterExternalThunk(const std::string& logical_name);
+  void SetExternalFallback(A64Cpu::ExternalCall fallback) {
+    external_fallback_ = std::move(fallback);
+  }
+  GuestAddressSpace& address_space() { return address_space_; }
+  uint64_t AllocateGuestMemory(size_t size, size_t alignment, std::string* error) {
+    return AllocateGuest(size, alignment, error);
+  }
+  uint64_t guest_java_vm() const { return guest_java_vm_; }
+  uint64_t guest_jni_env() const { return guest_jni_env_; }
+
+  bool has_executable_guest_range() const {
+    return address_space_.HasExecutableRange();
+  }
+  const ElfImage* image() const {
+    return modules_.empty() ? nullptr : modules_.back().get();
+  }
+  const GuestAddressSpace& address_space() const { return address_space_; }
+
+ private:
+  bool HandleExternal(uint64_t token, A64Cpu& cpu, std::string* error);
+  bool AllocateStack(std::string* error);
+  uint64_t AllocateGuest(size_t size, size_t alignment, std::string* error);
+  uint64_t AllocateGuestString(const std::string& value, std::string* error);
+  bool ResolveGuestRam(uint64_t address, uint64_t* begin, uint64_t* end) const;
+  uint64_t GuestCStringLength(uint64_t address) const;
+
+  GuestAddressSpace address_space_;
+  std::vector<std::unique_ptr<ElfImage>> modules_;
+  std::map<std::string, GuestSymbol> exports_;
+  A64Cpu cpu_;
+  std::map<std::string, uint64_t> external_symbols_;
+  std::map<uint64_t, std::string> external_names_;
+  std::map<uint64_t, size_t> allocations_;
+  std::map<uint64_t, uint64_t> path_strings_;
+  std::map<uint32_t, uint64_t> pthread_specifics_;
+  A64Cpu::ExternalCall external_fallback_;
+  uint64_t next_external_token_ = kExternalThunkBase + 0x10001;
+  uint32_t next_pthread_key_ = 0;
+  uint64_t guest_errno_ = 0;
+  uint64_t guest_java_vm_ = 0;
+  uint64_t guest_jni_env_ = 0;
+  bool stack_ready_ = false;
+};
+
+}  // namespace dexvm::nativevm

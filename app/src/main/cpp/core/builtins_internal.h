@@ -213,7 +213,7 @@ Value FloatFloatToRawIntBits(VMState& state, VObject* self, const Value* args, s
 Value FloatIntBitsToFloat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 const std::vector<std::string>& FrameworkBuiltinClassManifest();
 int32_t GetIField(VObject* o, uint32_t off);
-LibraryLoadHook GetLibraryLoadHook();
+LibraryLoader GetLibraryLoader();
 ObjHeader* GetRefSlot(VObject* o, VClass* k, const char* name);
 long long GuestRunBudgetMs();
 const char* GuestRunFailureReason();
@@ -420,8 +420,8 @@ Value SLParseConfig(VMState& state, VObject* self, const Value* args, size_t n, 
 void SetGuestRunBudgetMs(long long ms);
 void SetGuestSchedOps(const GuestSchedOps* ops);
 void SetIField(VObject* o, uint32_t off, int32_t v);
-void SetLibraryLoadHook(LibraryLoadHook hook);
-void SetMessagePumpHook(MessagePumpHook hook);
+void SetLibraryLoader(LibraryLoader loader);
+void SetMessagePump(MessagePump pump);
 char16_t SimpleLower(char16_t c);
 char16_t SimpleUpper(char16_t c);
 std::vector<std::string> SplitPathList(const std::string& s);
@@ -725,8 +725,8 @@ Value VMRuntimeSetHiddenApiAccessLogSampling(VMState& state, VObject* self, cons
 Value VMRuntimeSetHiddenApiExemptions(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VMRuntimeSetTargetHeapUtilization(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 bool VerifyBuiltinClassSet(const std::vector<std::string>& registered, const std::vector<std::string>& manifest, std::string* error);
-extern LibraryLoadHook g_library_load_hook;
-extern MessagePumpHook g_message_pump_hook;
+extern LibraryLoader g_library_loader;
+extern MessagePump g_message_pump;
 
 // ---- 跨 TU 模板（原 core/builtins.cc 模板体；实例化方 TU 需可见）----
 template <char kType>

@@ -95,6 +95,8 @@ struct VMethod {
   uint32_t method_idx = 0;
   void* native_fn = nullptr;  // Intrinsic（core/intrinsic.h）或未派发前为空
   void* jni_native_fn = nullptr;  // RegisterNatives 原始 JNI 函数（经 trampoline 派发）
+  uint64_t guest_native_pc = 0;  // Guest Native VM 入口（0 = 未绑定）
+  uint32_t guest_native_generation = 0;
 
   bool HasCode() const { return code != nullptr; }
   // 可执行实现面：dex code / intrinsic / JNI native 三者之一。
@@ -102,7 +104,8 @@ struct VMethod {
   // 等）code 为空，但确实是继承来的实现；只看 HasCode 会误选接口抽象声明，
   // 运行期抛 AbstractMethodError。
   bool HasImplementation() const {
-    return code != nullptr || native_fn != nullptr || jni_native_fn != nullptr;
+    return code != nullptr || native_fn != nullptr || jni_native_fn != nullptr ||
+           guest_native_pc != 0;
   }
   bool IsStatic() const;
   bool IsDirect() const;  // static/private/constructor

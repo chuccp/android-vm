@@ -79,7 +79,7 @@ using PhaseRunner = std::function<bool(const std::string& name,
 // frame 补跑（activity.onCreate 的 setContentView 已存 mContentView）。
 // 实现落点 framework/render.cc RunFirstFramePipeline；未设置钩子时不产生
 // 任何额外 phase（M4.1 13 phase 行为不变）。
-using FirstFrameHook = std::function<bool(dexvm::runtime::VObject* activity,
+using FirstFramePresenter = std::function<bool(dexvm::runtime::VObject* activity,
                                           const PhaseRunner& run_phase, std::string* error)>;
 
 class LifecycleDriver {
@@ -87,7 +87,9 @@ class LifecycleDriver {
   LifecycleDriver(dexvm::runtime::VMState& state, dexvm::runtime::VObject* app_class_loader);
 
   void set_observer(PhaseObserver observer) { observer_ = std::move(observer); }
-  void set_first_frame_hook(FirstFrameHook hook) { first_frame_hook_ = std::move(hook); }
+  void set_first_frame_presenter(FirstFramePresenter presenter) {
+    first_frame_presenter_ = std::move(presenter);
+  }
   // ProviderInfo 注册诊断实时汇（进度日志消费；nullptr = 只留存报告列表）
   void set_diagnostic_sink(std::function<void(const std::string&)> sink) {
     diagnostic_sink_ = std::move(sink);
@@ -124,7 +126,7 @@ class LifecycleDriver {
   dexvm::runtime::VMState& state_;
   dexvm::runtime::VObject* app_loader_ = nullptr;
   PhaseObserver observer_;
-  FirstFrameHook first_frame_hook_;
+  FirstFramePresenter first_frame_presenter_;
   std::function<void(const std::string&)> diagnostic_sink_;
   void RecordProviderRegistration(const std::string& line);
   std::vector<PhaseRecord> phases_;

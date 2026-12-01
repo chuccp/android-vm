@@ -24,6 +24,9 @@ Guest 并发调度采用原生协程（GuestTask/Carrier）替代线程（第 14
 | [JNI 回调](art-runtime-v2/06-jni-callbacks.md) | 15.16 | callback 注册、GlobalRef、jmethodID 缓存、线程切换和异常传播 |
 | [Guest Native Library](art-runtime-v2/07-native-libraries.md) | 16 | ELF、加载、RegisterNatives、namespace、ABI、native thread、卸载 |
 | [Guest Binder](art-runtime-v2/08-binder.md) | 17 | Binder domain、Parcel、ServiceManager、AIDL、transaction、death、FD |
+| [Guest Service Runtime 设计](service-runtime-design.md) | 补充 | started/bound service、startId、前台服务、进程域与验收矩阵 |
+| [Guest Native Machine VM 主计划](guest-native-machine-vm-design.md) | 补充 | 决策、阶段门槛、首个实现切片与完成标准 |
+| [Guest Native Machine VM 技术规格](guest-native-machine-vm-reference.md) | 补充 | 自管 ELF、AArch64 CPU、JNI/syscall、自修改与合规验收 |
 | [Host、UI 与设备 Bridge](art-runtime-v2/09-bridge.md) | 18 | Host、Surface/Input、媒体、音频、视频和传感器 Bridge |
 | [Android Framework 与安装预热](art-runtime-v2/10-framework-and-warmup.md) | 19～20 | Application、Activity、首帧、兼容矩阵、静态预热 |
 | [标准启动主线](art-runtime-v2/11-startup-pipeline.md) | 21 | S0～S7 启动阶段及完整启动检查范围 |

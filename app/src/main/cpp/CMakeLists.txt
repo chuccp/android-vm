@@ -83,18 +83,27 @@ add_library(dexvm_runtime STATIC
   core/framework_view.cc
   core/intern_table.cc
   core/gc.cc
-  core/native_hooks.cc
 )
 
 target_link_libraries(dexvm_runtime PRIVATE dexvm_hostbridge)
 
 add_library(dexvm_jni STATIC
+  jni/guest_native_jni_runtime.cc
   jni/handle_table.cc
   jni/jni_env.cc
   jni/native_manager.cc
   jni/native_shield.S
   jni/reflection.cc
 )
+
+add_library(dexvm_nativevm STATIC
+  nativevm/guest_address_space.cc
+  nativevm/elf_image.cc
+  nativevm/a64_cpu.cc
+  nativevm/guest_native_runtime.cc
+)
+
+target_link_libraries(dexvm_jni PRIVATE dexvm_nativevm)
 
 add_library(dexvm_session STATIC
   session/session.cc
@@ -126,6 +135,7 @@ target_link_libraries(dexvm
     dexvm_runtime
     dexvm_hostbridge
     dexvm_jni
+    dexvm_nativevm
     dexvm_session
     dexvm_framework
     dexvm_bridge

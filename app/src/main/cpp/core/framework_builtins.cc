@@ -798,8 +798,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   SetContextResources(nullptr);
   SetContextPackageManager(nullptr);
   SetContextApplicationInfo(nullptr);
-  // Thread.sleep 泵点接线（builtins MessagePumpHook -> 本 TU 消息泵）
-  SetMessagePumpHook([](VMState& s, std::string* e) { return PumpLooperQueues(s, e); });
+  // Thread.sleep 泵点接线（builtins MessagePump -> 本 TU 消息泵）
+  SetMessagePump([](VMState& s, std::string* e) { return PumpLooperQueues(s, e); });
 
   std::vector<VClass*> all;
   VClass* object = linker->FindClass("Ljava/lang/Object;");

@@ -18,7 +18,9 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/jni/handle_table.cc" \
   "$CPP/jni/jni_env.cc" \
   "$CPP/jni/native_manager.cc" \
+  "$CPP/jni/guest_native_jni_runtime.cc" \
   "$CPP/jni/reflection.cc" \
+  "$CPP"/nativevm/*.cc \
   "$CPP"/core/*.cc \
   "$CPP/session/class_loader.cc" \
   "$CPP/session/session.cc" \

@@ -1,6 +1,6 @@
 // JNI 全面（M2）冒烟测试（docs §28.3、docs 05/06/07 章）：
 //   RegisterNatives/UnregisterNatives（'!' FastNative、继承链查找、非 native 拒绝、
-//     三元组校验、@CriticalNative 延迟设置）+ native trampoline 调用（解释器 hook 入口）
+//     三元组校验、@CriticalNative 延迟设置）+ native trampoline 调用（解释器派发入口）
 //   System.loadLibrary 链路（dlopen 真实 .so -> JNI_OnLoad -> SetClassLoaderOverride
 //     包裹 FindClass -> RegisterNatives -> 版本校验 -> 幂等/冲突 -> OnUnload/dlclose）
 //   反射 ID 往返（Method/Constructor/Field 镜像骨架）
@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
   e->functions->CallVoidMethod(e, recv, setVMid, 77);
   CHECK(g_void_side_effect == 77, "CallVoidMethod setV side effect");
 
-  // 解释器 hook 入口直调（core/interpreter.cc InvokeMethod 的后置 hook 点）
+  // 解释器 native 派发入口直调（与 InvokeMethod 的 jni_native_fn 分支一致）
   {
     Value args[2];
     args[0].i = 100;
@@ -334,7 +334,7 @@ int main(int argc, char** argv) {
                  dexvm::jni::DecodeMethodId(
                      e->functions->GetStaticMethodID(e, hostCls, "snAdd", "(II)I")),
                  args, 2, &r);
-    CHECK(ok && r.l == 101, "InvokeNativeTrampoline direct (interpreter hook entry)");
+    CHECK(ok && r.l == 101, "InvokeNativeTrampoline direct (VMState dispatch entry)");
   }
 
   // =================================================================

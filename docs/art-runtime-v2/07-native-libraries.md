@@ -4,6 +4,13 @@
 
 [上一部分](06-jni-callbacks.md) · [下一部分](08-binder.md)
 
+> 架构更新（2026-12-01）：完全虚拟机目标要求 Guest `.so` 的 ELF 装载和机器码
+> 执行由自研 Native VM 完成；现有 `dlopen/dlsym` 路径只是历史兼容实现，不是
+> 本手册的目标后端。自管 ELF、AArch64 CPU、JNI/syscall 和合规边界见
+> [Guest Native Machine VM 主计划](../guest-native-machine-vm-design.md)。
+> 完整 ELF/CPU/JNI/ABI 细节见
+> [技术规格](../guest-native-machine-vm-reference.md)。
+
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
 > Android/ART 原生行为为准，本地 ART 源码快照仅作对照。
 

@@ -117,7 +117,7 @@ jstring NativeRunExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstring apk
     ctx.state = &state;
     ctx.app_loader = app_loader;
     g_exam = &ctx;
-    dexvm::runtime::SetLibraryLoadHook(DeviceLibraryLoader);
+    dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
 
     ProgressClear();
     ProgressAppend("target: " + target_apk);
@@ -539,7 +539,7 @@ jstring NativeRunExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstring apk
     (void)bottom_ok;
 
     // 解除设备钩子（上下文随本调用销毁）
-    dexvm::runtime::SetLibraryLoadHook(nullptr);
+    dexvm::runtime::SetLibraryLoader(nullptr);
     g_exam = nullptr;
   } while (false);
 
@@ -555,7 +555,7 @@ jstring NativeRunExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstring apk
 // 计分面 + R7 桥接出画断言（ViewSnapshot revision/首帧标记/guest 文本）。
 // R8 = 真实 app 路径：guest System.loadLibrary（target-app
 // HardenedNativeLoader static 块）-> VM LoadLibraryCommon -> 设备
-// LibraryLoadHook -> APK lib/<abi> 提取 -> dlopen（fixture DT_NEEDED 带依赖
+// LibraryLoader -> APK lib/<abi> 提取 -> dlopen（fixture DT_NEEDED 带依赖
 // payload）-> JNI_OnLoad（构造 cookie/TracerPid/dladdr/版本协商）->
 // register() RegisterNatives a-g -> Java 侧哨兵断言（581-587）。
 // 报告：逐轮 [Rn] PASS/FAIL 行（tools/target_exam_tests.sh logcat 解析）。
@@ -912,7 +912,7 @@ jstring NativeRunTargetExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstri
     ctx.state = &state;
     ctx.app_loader = app_loader;
     g_exam = &ctx;
-    dexvm::runtime::SetLibraryLoadHook(DeviceLibraryLoader);
+    dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
 
     dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
     dexvm::runtime::SetGuestRunBudgetMs(30ll * 60 * 1000);
@@ -1162,7 +1162,7 @@ jstring NativeRunTargetExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstri
                 auto cfg = dexvm::framework::ConfigFromManifest(sessions.back()->manifest());
                 dexvm::framework::LifecycleDriver driver(s, app_loader);
                 AttachProgressObserver(driver);
-                driver.set_first_frame_hook([&](dexvm::runtime::VObject* activity,
+                driver.set_first_frame_presenter([&](dexvm::runtime::VObject* activity,
                                                 const dexvm::framework::PhaseRunner& run_phase,
                                                 std::string* error) {
                   return dexvm::framework::RunFirstFramePipeline(s, activity, &ui,
@@ -1383,7 +1383,7 @@ jstring NativeRunTargetExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstri
                 c.detail.c_str());
     }
 
-    // R8 加固 .so 加载面记录（guest System.loadLibrary -> LibraryLoadHook）
+    // R8 加固 .so 加载面记录（guest System.loadLibrary -> LibraryLoader）
     if (round_on[8]) {
       AppendFmt(&report, "\n-- R8 native loads (guest System.loadLibrary, %zu records) --\n",
                 ctx.log.size());
@@ -1406,7 +1406,7 @@ jstring NativeRunTargetExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstri
               (rounds_green == rounds_run && rounds_run > 0 && !vm_crash) ? "ALL GREEN"
                                                                          : "GAPS PRESENT");
 
-    dexvm::runtime::SetLibraryLoadHook(nullptr);
+    dexvm::runtime::SetLibraryLoader(nullptr);
     g_exam = nullptr;
   } while (false);
 

@@ -56,7 +56,8 @@ fixture 方法并断言其返回的**哨兵 int**（VM 少实现一个语义就�
   `a(I)I` 跨库混合、`b()Ljava/lang/String;`="vm-hardened-so"、`c()I` dladdr+pid 键、`d([B)[B` 滚动 XOR+数组 JNI 拷贝+空指针 ThrowNew、
   `e()V` ThrowNew(`IllegalArgumentException`,"hardened-native-failure")、`f()I` 跨库完整性、`g()I` JNI 上调 Java 静态回调(0x4f21)
 - 注意：**target-app 的 Java 侧没有 `System.loadLibrary`**——加载考面属于 host/VM 侧
-  （VM 的 guest-native 加载器 dlopen + JNI_OnLoad，或 `System.load`），.so 从 APK `lib/<abi>/` 提取
+  （设备路径为自研 Guest ELF loader + Guest CPU 执行 `JNI_OnLoad`），.so 从
+  APK `lib/arm64-v8a/` 提取
 
 ### 三方库（依赖面 = VM 内 classpath/链接考面）
 
@@ -144,7 +145,8 @@ dex 规模 5 个 classes*.dex（三方占大头）。
 2. **设备侧**：`adb install -r target-app-debug.apk && adb shell am start -W -n com.coke.target/.MainActivity`——
    冷启动即跑一轮线程/I/O/socket/HTTP/服务/媒体场景（直跑线契约见上文「分发契约」）。
 3. **加固 .so**：从 APK `lib/<abi>/` 提取 `libhardened_payload.so` + `libhardened_fixture.so`，
-   经 VM guest-native 加载器（dlopen + `JNI_OnLoad` 版本协商）或 `System.load`（先 payload 后 fixture）；
+   经 Guest Native VM 的 ELF loader 和 AArch64 CPU 加载（先 payload 后 fixture，
+   `JNI_OnLoad` 版本协商），不使用宿主 `dlopen/dlsym`；
    JNI 方法经 host 侧 `com.coke.vm.HardenedNativeFixture` + `register()`（`RegisterNatives`）驱动，预期值参考 v1 `GuestNativeLibraryTest.kt`。
 
 ## 构建说明
@@ -187,6 +189,9 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
 - 2026-11-17（归位后，`gradle -p <repo> :target-app:assembleDebug`）：构建产物与 `/tmp` 壳产物
   冒烟等价——同为 8,693,706 字节、5 dex、4 so（逐条目仅 classes3.dex 未压缩差 +4 字节）；设备侧
   重装冒烟（启动 / fixture 类加载 / 加固 .so dlopen）通过。
+- 2026-12-01（本机可见 Android Emulator `emulator-5554`，API 37 arm64）：
+  宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 8/8，
+  `JNI_OnLoad version=65542`；R7 `uiautomator` 抓到真实 Guest Gallery/TextView 树。
 - 2026-11-20（MuMu 模拟器 127.0.0.1:16384，宿主 `com.dexvm.host`，Gallery 画廊会话）：
   widget 画廊全量物化验证——DrawerLayout 边缘手势/导航按钮开合双向同步、真 Toolbar
   标题/子标题/汉堡/溢出菜单、AutoCompleteTextView 宿主下拉、EditText 键入回灌、

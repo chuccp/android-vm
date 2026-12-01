@@ -74,11 +74,18 @@ struct Frame {
   void* owner = nullptr;
 };
 
+struct VMState;
+
+// core 解释器到 JNI native ABI 的会话内派发入口。由 JNIEnv 初始化时绑定，
+// 不依赖宿主 ART、符号拦截或进程级 Hook。
+using NativeMethodDispatch = bool (*)(VMState*, VMethod*, const Value*, size_t, Value*);
+
 // VM 全局状态（M1 单执行流；协程接入后按 GuestTask 分离）
 struct VMState {
   mem::Heap* heap = nullptr;
   InternTable* intern = nullptr;
   ClassLinker* linker = nullptr;
+  NativeMethodDispatch native_method_dispatch = nullptr;
   ObjHeader* pending_exception = nullptr;
   std::vector<Frame*> frame_stack;
   // 最近一次 Throw/ThrowNew 的 guest 栈快照（innermost 先；fillInStackTrace
@@ -120,12 +127,6 @@ bool CheckClassDefinition(VMState& state, VClass* klass);
 
 // 帧内执行（供 InvokeMethod 与异常 unwind 使用）
 bool ExecuteFrame(VMState& state, Frame& frame);
-
-// JNI native 派发钩子（jni 模块注册，避免 core↔jni 静态库循环依赖）：
-// jni_native_fn 非空的方法经此钩子走 jni::InvokeNativeTrampoline。
-using NativeCallHook = bool (*)(VMState*, VMethod*, const Value*, size_t, Value*);
-void SetNativeCallHook(NativeCallHook hook);
-NativeCallHook GetNativeCallHook();
 
 // 调试面：guest 方法入口 trace（类 descriptor 子串匹配，逗号分隔；空串=关闭）。
 // 仅设备诊断用；开启后每条命中方法一行 logcat（tag=DexVmTrace），默认关闭。

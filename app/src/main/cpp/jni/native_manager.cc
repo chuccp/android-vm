@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <type_traits>
@@ -23,13 +25,17 @@
 #include "core/class_linker.h"
 #include "core/exception.h"
 #include "core/interpreter.h"
+#include "jni/guest_native_jni_runtime.h"
 #include "jni/jni_env.h"
+#include "nativevm/guest_native_runtime.h"
 
 #ifndef DEXVM_CALL_DIAGNOSTICS
 #define DEXVM_CALL_DIAGNOSTICS 0
 #endif
 
 namespace dexvm::jni {
+
+NativeManager::~NativeManager() = default;
 
 // ---- 调用期诊断（TEMP DIAG；默认构建空实现）----
 // 只对加固 native（com/bangcle/andjni）开启，避免 PAG/MMKV 等高频 native 把
@@ -167,7 +173,7 @@ bool IsSupportedJniVersion(jint version) {
 // 限制：GPR 形参 ≤6（env/self 另计，寄存器区 x0..x7），超出部分按 AAPCS64
 // 放栈（aarch64 asm 桩支持 8 个栈槽）；FPR 参数 ≤8（v0..v7，超出仍后置）。
 // 返回值按类取寄存器：int/long/引用 rax/x0、float s0/xmm0 低 32 位、double d0/xmm0。
-#if defined(__aarch64__)
+#if defined(__ANDROID__) && defined(__aarch64__)
 // ABI 硬墙（jni/native_shield.S）：不可信 packer native 实测返回时改写调用者
 // 被调用者保存寄存器（-O2 帧指针/TLS 缓存 → stack canary 误报）。aarch64 上
 // native 一律经汇编桩调用：寄存器契约由桩保存/恢复，clobber_mask 记录违规项
@@ -208,7 +214,7 @@ template <typename Ret, size_t... Is, size_t... Js>
 Ret CallShaped(void* fn, JNIEnv* env, void* self, const int64_t* g, const double* f,
                const uint64_t* stack, size_t nstack, std::index_sequence<Is...>,
                std::index_sequence<Js...>) {
-#if defined(__aarch64__)
+#if defined(__ANDROID__) && defined(__aarch64__)
   DexvmJniShieldFrame frame{};
   frame.fn = fn;
   frame.gpr[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env));
@@ -286,7 +292,7 @@ Ret CallGrid(void* fn, JNIEnv* env, void* self, const int64_t* g, int ng, const 
   }
 }
 
-// ---- VMState -> JNIEnvExt 登记（解释器 hook 面）----
+// ---- VMState -> JNIEnvExt 登记（解释器派发面）----
 std::map<VMState*, JNIEnvExt*>& EnvRegistry() {
   static std::map<VMState*, JNIEnvExt*> registry;
   return registry;
@@ -462,6 +468,10 @@ std::string JniClassName(const std::string& descriptor) {
 bool ResolveNativeBySymbol(NativeManager* natives, VMethod* method) {
   if (natives == nullptr || method == nullptr) return false;
   if (method->jni_native_fn != nullptr) return true;
+  if (method->guest_native_pc != 0) return true;
+  if (natives->GuestNativeActive()) {
+    return natives->ResolveGuestNative(method);
+  }
   std::string cls =
       method->declaring != nullptr ? JniClassName(method->declaring->descriptor) : std::string();
   std::string name = MangleForJni(method->name);
@@ -518,12 +528,31 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
 #endif
     return true;
   }
-  if (m->jni_native_fn == nullptr && env->vm != nullptr) {
+  if (m->jni_native_fn == nullptr && m->guest_native_pc == 0 &&
+      env->vm != nullptr) {
     // @CriticalNative 延迟项兜底：类已初始化则此处生效
     FlushDeferredNativeRegistrations(&env->vm->natives);
     // JNI 导出符号回落（art_jni_dlsym_lookup 等价）：未 RegisterNatives
     // 绑定的 native 按 Java_* 导出符号在已加载库中查找绑定
-    if (m->jni_native_fn == nullptr) ResolveNativeBySymbol(&env->vm->natives, m);
+    if (m->jni_native_fn == nullptr && m->guest_native_pc == 0) {
+      ResolveNativeBySymbol(&env->vm->natives, m);
+    }
+  }
+  if (m->guest_native_pc != 0 && env->vm != nullptr) {
+    NativeCallScope scope(env);
+    std::string error;
+    bool ok = env->vm->natives.InvokeGuestNative(
+        env, m, self, args, arg_count, result, &error);
+    if (!ok) {
+      if (env->vmstate != nullptr) {
+        env->vmstate->ThrowNew("Ljava/lang/UnsatisfiedLinkError;", error);
+      }
+      return false;
+    }
+    if (env->vmstate != nullptr && env->vmstate->HasPendingException()) {
+      return false;
+    }
+    return true;
   }
   if (m->jni_native_fn == nullptr) {
     if (env->vmstate != nullptr) {
@@ -684,7 +713,7 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
     }
   }
   NativeDiagEnd(diag_entered);
-#if defined(__aarch64__)
+#if defined(__ANDROID__) && defined(__aarch64__)
   // 诊断（临时）：ABI 硬墙报告本笔 native 调用违规改写了哪些被调用者保存
   // 寄存器；tp 变化 = 线程 TLS 迁移（另一类问题）。
   if (g_last_shield_report.mask != 0 ||
@@ -738,7 +767,137 @@ void RegisterEnvForState(VMState* state, JNIEnvExt* env) {
 }
 
 // =====================================================================
-// SharedLibrary / LoadNativeLibrary / UnloadNativeLibrary
+// Guest Native VM backend
+// =====================================================================
+
+bool NativeManager::LoadGuestNativeLibrary(
+    JNIEnvExt* env, const std::string& path, VObject* class_loader,
+    std::string* error_msg) {
+  std::string local_error;
+  if (error_msg == nullptr) error_msg = &local_error;
+  error_msg->clear();
+  if (SharedLibrary* library = Find(path)) {
+    if (library->class_loader != class_loader) {
+      *error_msg = "guest native library class loader mismatch: " + path;
+      return false;
+    }
+    return library->on_load_ok;
+  }
+  if (guest_vm_ == nullptr) {
+    guest_vm_ = std::make_unique<nativevm::GuestNativeRuntime>();
+    guest_runtime_ =
+        std::make_unique<GuestNativeJniRuntime>(guest_vm_.get(), env);
+    if (!guest_runtime_->Initialize(error_msg)) {
+      guest_runtime_.reset();
+      guest_vm_.reset();
+      return false;
+    }
+  }
+
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    *error_msg = "nativevm: cannot read " + path;
+    return false;
+  }
+  std::vector<uint8_t> image{std::istreambuf_iterator<char>(input),
+                             std::istreambuf_iterator<char>()};
+  nativevm::NativeLoadResult loaded = guest_runtime_->Load(image, path);
+  if (!loaded.ok) {
+    *error_msg = loaded.error;
+    return false;
+  }
+
+  auto entry = std::make_unique<SharedLibrary>();
+  entry->path = path;
+  entry->class_loader = class_loader;
+  entry->class_loader_allocator = class_loader;
+  entry->guest_native = true;
+  SharedLibrary* library = entry.get();
+  libraries_.push_back(std::move(entry));
+
+  VObject* old_override = env->class_loader;
+  env->class_loader = class_loader;
+  nativevm::NativeCallResult on_load = guest_runtime_->CallJniOnLoad();
+  env->class_loader = old_override;
+  if (!on_load.ok) {
+    *error_msg = "nativevm JNI_OnLoad failed: " + on_load.error;
+    library->on_load_called = true;
+    library->on_load_ok = false;
+    return false;
+  }
+  const jint version = static_cast<jint>(on_load.value);
+  if (version != 0 && !IsSupportedJniVersion(version)) {
+    *error_msg = "nativevm JNI_OnLoad returned bad version " +
+                 std::to_string(version);
+    library->on_load_called = true;
+    library->on_load_version = version;
+    library->on_load_ok = false;
+    return false;
+  }
+  library->on_load_called = true;
+  library->on_load_version = version;
+  library->on_load_ok = true;
+  return true;
+}
+
+bool NativeManager::ResolveGuestNative(VMethod* method) {
+  return guest_runtime_ != nullptr && guest_runtime_->BindDirectSymbol(method);
+}
+
+bool NativeManager::InvokeGuestNative(
+    JNIEnvExt* env, VMethod* method, ObjHeader* self, const Value* args,
+    size_t arg_count, Value* result, std::string* error) {
+  if (guest_runtime_ == nullptr || method == nullptr) {
+    if (error != nullptr) *error = "nativevm: guest backend unavailable";
+    return false;
+  }
+  std::vector<uint64_t> abi_args;
+  abi_args.push_back(guest_runtime_->guest_jni_env());
+  ObjHeader* receiver = self;
+  if (method->IsStatic()) {
+    receiver = reinterpret_cast<ObjHeader*>(method->declaring);
+  }
+  abi_args.push_back(reinterpret_cast<uint64_t>(EncodeJObject(env, receiver)));
+  for (size_t index = 0; index < arg_count; ++index) {
+    std::string type = index < method->param_types.size()
+                           ? method->param_types[index]
+                           : std::string();
+    if (!type.empty() && (type[0] == 'L' || type[0] == '[') &&
+        args[index].ref != nullptr) {
+      abi_args.push_back(reinterpret_cast<uint64_t>(
+          EncodeJObject(env, args[index].ref)));
+    } else {
+      abi_args.push_back(args[index].l);
+    }
+  }
+  nativevm::NativeCallResult guest =
+      guest_runtime_->CallNative(method, abi_args);
+  if (!guest.ok) {
+    if (error != nullptr) *error = guest.error;
+    return false;
+  }
+  if (result != nullptr) {
+    const char return_type =
+        method->return_type.empty() ? 'V' : method->return_type[0];
+    if (return_type == 'L' || return_type == '[') {
+      result->ref = DecodeJObject(
+          env, reinterpret_cast<jobject>(static_cast<uintptr_t>(guest.value)));
+    } else if (return_type == 'F' || return_type == 'D') {
+      if (error != nullptr) *error = "nativevm: floating native return unsupported";
+      return false;
+    } else {
+      result->l = guest.value;
+      if (return_type == 'Z') result->i = result->i != 0;
+      if (return_type == 'B') result->i = static_cast<int8_t>(result->i);
+      if (return_type == 'C') result->i = static_cast<uint16_t>(result->i);
+      if (return_type == 'S') result->i = static_cast<int16_t>(result->i);
+    }
+  }
+  return true;
+}
+
+// =====================================================================
+// SharedLibrary / host compatibility backend / UnloadNativeLibrary
 //（java_vm_ext.cc:952-1170；docs 16.2/16.8）
 // =====================================================================
 

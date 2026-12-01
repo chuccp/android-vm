@@ -1,0 +1,59 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace dexvm::nativevm {
+
+struct GuestRange {
+  uintptr_t begin = 0;
+  uintptr_t end = 0;
+  int protection = 0;
+  std::string name;
+};
+
+struct GuestMapping {
+  void* base = nullptr;
+  size_t size = 0;
+  int protection = 0;
+  std::string name;
+};
+
+class GuestAddressSpace {
+ public:
+  GuestAddressSpace() = default;
+  GuestAddressSpace(const GuestAddressSpace&) = delete;
+  GuestAddressSpace& operator=(const GuestAddressSpace&) = delete;
+  ~GuestAddressSpace();
+
+  void* Reserve(size_t size, int protection, const std::string& name,
+                std::string* error);
+  bool Register(uintptr_t begin, size_t size, int protection,
+                const std::string& name, std::string* error);
+  void Clear();
+
+  bool Contains(uintptr_t address, size_t size = 1) const;
+  bool IsReadable(uintptr_t address, size_t size = 1) const;
+  bool IsWritable(uintptr_t address, size_t size = 1) const;
+  bool HasExecutableRange() const;
+
+  bool Read(uintptr_t address, void* out, size_t size) const;
+  bool Write(uintptr_t address, const void* data, size_t size);
+  bool ReadU8(uintptr_t address, uint8_t* out) const;
+  bool ReadU16(uintptr_t address, uint16_t* out) const;
+  bool ReadU32(uintptr_t address, uint32_t* out) const;
+  bool ReadU64(uintptr_t address, uint64_t* out) const;
+  bool WriteU32(uintptr_t address, uint32_t value);
+  bool WriteU64(uintptr_t address, uint64_t value);
+
+  const std::vector<GuestMapping>& mappings() const { return mappings_; }
+  const std::vector<GuestRange>& ranges() const { return ranges_; }
+
+ private:
+  std::vector<GuestMapping> mappings_;
+  std::vector<GuestRange> ranges_;
+};
+
+}  // namespace dexvm::nativevm

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Guest Native Machine bootstrap tests.
+# P1 only: load and execute libhardened_payload.so through the in-tree ELF loader
+# and AArch64 interpreter. No host dlopen/dlsym is used for the Guest ELF.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CPP="$ROOT/app/src/main/cpp"
+TARGET_APK="$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk"
+OUT="${TMPDIR:-/tmp}/dexvm_nativevm_tests"
+PAYLOAD="$OUT/libhardened_payload.so"
+FIXTURE="$OUT/libhardened_fixture.so"
+
+mkdir -p "$OUT"
+
+if [ ! -f "$TARGET_APK" ]; then
+  echo "==== build target-app ===="
+  (cd "$ROOT" && ./gradlew :target-app:assembleDebug --console=plain)
+fi
+
+echo "==== extract arm64 payload ===="
+unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_payload.so > "$PAYLOAD"
+unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_fixture.so > "$FIXTURE"
+test -s "$PAYLOAD"
+test -s "$FIXTURE"
+
+echo "==== source compliance ===="
+if rg -n '\b(dlopen|dlsym)\s*\(' "$CPP/nativevm"; then
+  echo "FAIL: nativevm source references host dlopen/dlsym" >&2
+  exit 1
+fi
+echo "PASS: nativevm source has no host dlopen/dlsym"
+
+echo "==== compile nativevm payload smoke ===="
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/tests/nativevm/a64_decode_smoke.cc" \
+  -o "$OUT/a64_decode_smoke"
+
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/tests/nativevm/a64_payload_smoke.cc" \
+  -o "$OUT/a64_payload_smoke"
+
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/tests/nativevm/fixture_load_smoke.cc" \
+  -o "$OUT/fixture_load_smoke"
+
+echo "==== host loader symbol audit ===="
+if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" "$OUT/fixture_load_smoke" |
+    awk '{print $NF}' | sed 's/^_//' | rg -q '^(dlopen|dlsym)$'; then
+  echo "FAIL: nativevm smoke has a direct host loader import" >&2
+  exit 1
+fi
+echo "PASS: payload smoke has no direct dlopen/dlsym import"
+
+echo "==== execute A64 decode smoke ===="
+"$OUT/a64_decode_smoke"
+
+echo "==== execute payload through guest VM ===="
+"$OUT/a64_payload_smoke" "$PAYLOAD"
+
+echo "==== load payload+fixture module graph ===="
+"$OUT/fixture_load_smoke" "$PAYLOAD" "$FIXTURE"
+
+echo "NATIVEVM P1 TESTS ALL PASS"

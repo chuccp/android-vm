@@ -550,12 +550,12 @@ Value ThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, bo
     *ok = false;
     return Value{};
   }
-  // M4.3 泵点（builtins.h MessagePumpHook）：sleep 即虚拟时间推进泵出已投递
+  // M4.3 泵点（builtins.h MessagePump）：sleep 即虚拟时间推进泵出已投递
   // 消息（docs 14.10 单线程投影；postDelayed(0/小延迟) 必须能被执行到）。
   // 泵出的 dispatch 异常按"消息回调抛出"语义上抛。
-  if (g_message_pump_hook != nullptr) {
+  if (g_message_pump != nullptr) {
     std::string pump_err;
-    if (!g_message_pump_hook(state, &pump_err)) {
+    if (!g_message_pump(state, &pump_err)) {
       state.ThrowNew("Ljava/lang/RuntimeException;", pump_err);
       *ok = false;
       return Value{};
@@ -1365,13 +1365,13 @@ const GuestSchedOps* GuestSched() { return g_guest_sched_ops; }
 
 // guest task 结束钩子（JNI local ref 表等按 task 资源回收；单 carrier 访问）
 namespace {
-void (*g_guest_task_end_hook)(void*) = nullptr;
+void (*g_guest_task_completion)(void*) = nullptr;
 }  // namespace
 
-void SetGuestTaskEndHook(void (*fn)(void* task)) { g_guest_task_end_hook = fn; }
+void SetGuestTaskCompletion(void (*fn)(void* task)) { g_guest_task_completion = fn; }
 
 void NotifyGuestTaskEnd(void* task) {
-  if (g_guest_task_end_hook != nullptr) g_guest_task_end_hook(task);
+  if (g_guest_task_completion != nullptr) g_guest_task_completion(task);
 }
 
 void MonitorEnterImpl(VMState& state, ObjHeader* obj) {

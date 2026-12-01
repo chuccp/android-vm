@@ -329,7 +329,7 @@ session orchestration ---- exam harness
     |
 Android framework semantics ---- resources
     |
-builtins: Java intrinsic | Android semantic hooks
+builtins: Java intrinsic | Android semantic bridges
     |
 VM interpreter / class linker / object model / GC / JNI / DEX / coroutine
 ```
@@ -391,7 +391,6 @@ app/src/main/cpp/
     exception.*
     gc.*
     intern_table.*
-    native_hooks.*
     lib_object_factory.*
   jni/
     env.*

@@ -501,6 +501,7 @@ int main(int argc, char** argv) {
   jobject self = e->functions->NewObject(
       e, deepCls, e->functions->GetMethodID(e, deepCls, "<init>", "()V"));
   CHECK(self != nullptr, "NewObject DeepChain");
+  jobject self_global = e->functions->NewGlobalRef(e, self);
   g_self = self;
 
   // 全部语义面在 main GuestTask fiber 上执行（栈口径受测面）
@@ -603,7 +604,9 @@ int main(int argc, char** argv) {
       Value sval{};
       sval.ref = linker.AllocString(u"secneo-payload");
       Value args[3]{};
-      args[0].ref = dexvm::jni::DecodeJObject(&env, self);
+      // local-ref 耗尽用例会故意打满当前表；递归守卫改用 GlobalRef 持有
+      // receiver，避免把“测试持有的 local handle 已耗尽”误当成递归缺陷。
+      args[0].ref = dexvm::jni::DecodeJObject(&env, self_global);
       args[1].l = 100;
       args[2] = sval;
       g_cycles = 0;

@@ -84,7 +84,9 @@ SOURCES=(
   "$CPP"/jni/handle_table.cc
   "$CPP"/jni/jni_env.cc
   "$CPP"/jni/native_manager.cc
+  "$CPP"/jni/guest_native_jni_runtime.cc
   "$CPP"/jni/reflection.cc
+  "$CPP"/nativevm/*.cc
   "$CPP"/dex/dex_file.cc
   "$CPP"/dex/dex_verify.cc
   "$CPP"/dex/leb128.cc

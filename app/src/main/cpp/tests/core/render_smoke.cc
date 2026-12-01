@@ -456,7 +456,7 @@ int main(int argc, char** argv) {
   LifecycleConfig cfg = ConfigFromManifest(mi);
   UIBridge ui;
   LifecycleDriver driver(state, app_loader);
-  driver.set_first_frame_hook([&](VObject* activity, const PhaseRunner& run_phase,
+  driver.set_first_frame_presenter([&](VObject* activity, const PhaseRunner& run_phase,
                                   std::string* error) {
     return RunFirstFramePipeline(state, activity, &ui, 540, 960, run_phase, error);
   });

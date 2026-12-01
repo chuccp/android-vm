@@ -1,0 +1,528 @@
+#include "nativevm/guest_native_runtime.h"
+
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+namespace dexvm::nativevm {
+namespace {
+
+constexpr size_t kGuestStackSize = 1024 * 1024;
+
+}  // namespace
+
+GuestNativeRuntime::GuestNativeRuntime()
+    : cpu_(address_space_,
+           [this](uint64_t token, A64Cpu& cpu, std::string* error) {
+             return HandleExternal(token, cpu, error);
+           }) {
+  const char* symbols[] = {
+      "__cxa_finalize",       "__cxa_atexit",      "__register_atfork",
+      "dladdr",               "dl_iterate_phdr",   "__android_log_print",
+      "__stack_chk_fail",     "fopen",             "fgets",
+      "strtol",               "fclose",            "getpid",
+      "__sF",
+      "memset",               "strlen",            "memcpy",
+      "strcmp",               "fwrite",            "vfprintf",
+      "fputc",                "vasprintf",         "android_set_abort_message",
+      "openlog",              "syslog",            "closelog",
+      "abort",                "malloc",            "free",
+      "posix_memalign",       "realloc",           "memcmp",
+      "memmove",              "memchr",            "snprintf",
+      "pthread_mutex_lock",   "pthread_mutex_unlock",
+      "calloc",               "pthread_getspecific", "pthread_once",
+      "pthread_setspecific",  "pthread_key_delete", "pthread_key_create",
+      "getauxval",            "__system_property_get", "strncmp",
+      "memfd_create",         "fprintf",           "fflush",
+      "pthread_rwlock_wrlock", "pthread_rwlock_unlock",
+      "pthread_rwlock_rdlock", "__errno",          "syscall",
+  };
+  uint64_t token = kExternalThunkBase + 1;
+  for (const char* symbol : symbols) {
+    external_symbols_[symbol] = token;
+    external_names_[token] = symbol;
+    ++token;
+  }
+}
+
+uint64_t GuestNativeRuntime::AllocateGuest(size_t size, size_t alignment,
+                                           std::string* error) {
+  if (size == 0) size = 1;
+  if (alignment < 16) alignment = 16;
+  const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  if (alignment > page_size || (alignment & (alignment - 1)) != 0) {
+    alignment = page_size;
+  }
+  const size_t mapped_size =
+      static_cast<size_t>((size + page_size - 1) & ~(page_size - 1));
+  void* allocation = address_space_.Reserve(
+      mapped_size, PROT_READ | PROT_WRITE, "guest-heap", error);
+  if (allocation == nullptr) return 0;
+  const uint64_t address = reinterpret_cast<uint64_t>(allocation);
+  allocations_[address] = mapped_size;
+  return address;
+}
+
+uint64_t GuestNativeRuntime::AllocateGuestString(const std::string& value,
+                                                 std::string* error) {
+  uint64_t address = AllocateGuest(value.size() + 1, 8, error);
+  if (address == 0) return 0;
+  if (!address_space_.Write(address, value.c_str(), value.size() + 1)) {
+    if (error != nullptr) *error = "nativevm: failed to write guest string";
+    return 0;
+  }
+  return address;
+}
+
+bool GuestNativeRuntime::ResolveGuestRam(uint64_t address, uint64_t* begin,
+                                         uint64_t* end) const {
+  for (const auto& module : modules_) {
+    const uint64_t module_begin = module->base();
+    const uint64_t module_end = module_begin + module->mapped_size();
+    if (address >= module_begin && address < module_end) {
+      if (begin != nullptr) *begin = module_begin;
+      if (end != nullptr) *end = module_end;
+      return true;
+    }
+  }
+  return false;
+}
+
+uint64_t GuestNativeRuntime::GuestCStringLength(uint64_t address) const {
+  uint64_t length = 0;
+  uint8_t value = 0;
+  while (length < (1u << 20) && address_space_.ReadU8(address + length, &value) &&
+         value != 0) {
+    ++length;
+  }
+  return length;
+}
+
+NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
+                                          const std::string& guest_path,
+                                          bool run_initializers,
+                                          bool exported_initializers_only) {
+  NativeLoadResult result;
+  std::string error;
+  std::map<std::string, uint64_t> external = external_symbols_;
+  for (const auto& entry : exports_) external[entry.first] = entry.second.address;
+  std::unique_ptr<ElfImage> image =
+      ElfImage::Load(address_space_, elf, guest_path, external, &error);
+  if (image == nullptr) {
+    result.error = std::move(error);
+    return result;
+  }
+  if (!AllocateStack(&error)) {
+    result.error = std::move(error);
+    return result;
+  }
+  if (run_initializers) {
+    std::vector<uint64_t> exported_addresses;
+    if (exported_initializers_only) {
+      for (const auto& symbol : image->symbols()) {
+        exported_addresses.push_back(symbol.second.address);
+      }
+    }
+    for (uint64_t initializer : image->initializers()) {
+      if (exported_initializers_only &&
+          std::find(exported_addresses.begin(), exported_addresses.end(),
+                    initializer) == exported_addresses.end()) {
+        continue;
+      }
+      NativeCallResult init = CallAddress(initializer, {});
+      result.initializer_steps += init.steps;
+      if (!init.ok) {
+        result.error = "nativevm: initializer failed: " + init.error;
+        return result;
+      }
+    }
+  }
+  for (const auto& symbol : image->symbols()) {
+    exports_[symbol.first] = symbol.second;
+  }
+  modules_.push_back(std::move(image));
+  result.ok = true;
+  return result;
+}
+
+bool GuestNativeRuntime::PrepareJniShell(std::string* error) {
+  if (guest_java_vm_ != 0) return true;
+  const uint64_t java_vm_table = AllocateGuest(64, 8, error);
+  const uint64_t java_vm = AllocateGuest(8, 8, error);
+  const uint64_t jni_env = AllocateGuest(8, 8, error);
+  if (java_vm_table == 0 || java_vm == 0 || jni_env == 0) return false;
+  constexpr uint64_t kGetEnvOffset = 0x30;
+  const uint64_t get_env_token = kExternalThunkBase + 0x10000;
+  external_names_[get_env_token] = "jni:GetEnv";
+  if (!address_space_.WriteU64(java_vm, java_vm_table) ||
+      !address_space_.WriteU64(java_vm_table + kGetEnvOffset, get_env_token)) {
+    if (error != nullptr) *error = "nativevm: failed to build guest JavaVM table";
+    return false;
+  }
+  guest_java_vm_ = java_vm;
+  guest_jni_env_ = jni_env;
+  return true;
+}
+
+NativeCallResult GuestNativeRuntime::CallJniOnLoad() {
+  NativeCallResult result;
+  if (guest_java_vm_ == 0) {
+    result.error = "nativevm: guest JavaVM shell not prepared";
+    return result;
+  }
+  return CallExport("JNI_OnLoad", {guest_java_vm_, 0});
+}
+
+uint64_t GuestNativeRuntime::RegisterExternalThunk(
+    const std::string& logical_name) {
+  const uint64_t token = next_external_token_++;
+  external_names_[token] = logical_name;
+  return token;
+}
+
+bool GuestNativeRuntime::AllocateStack(std::string* error) {
+  if (stack_ready_) return true;
+  void* stack = address_space_.Reserve(kGuestStackSize, PROT_READ | PROT_WRITE,
+                                       "guest-stack", error);
+  if (stack == nullptr) return false;
+  if (!cpu_.SetStack(reinterpret_cast<uintptr_t>(stack), kGuestStackSize, error)) {
+    return false;
+  }
+  stack_ready_ = true;
+  return true;
+}
+
+bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
+                                        std::string* error) {
+  auto it = external_names_.find(token);
+  if (it == external_names_.end()) {
+    if (error != nullptr) {
+      *error = "nativevm: unknown external thunk 0x" + std::to_string(token);
+    }
+    return false;
+  }
+  const std::string& name = it->second;
+  auto set_result = [&](uint64_t value) {
+    cpu.SetReturnValue(value);
+    return true;
+  };
+  auto read_string = [&](uint64_t address) {
+    const uint64_t length = GuestCStringLength(address);
+    std::string value(length, '\0');
+    if (length != 0 && !address_space_.Read(address, value.data(), length)) {
+      value.clear();
+    }
+    return value;
+  };
+
+  if (name == "__cxa_finalize" || name == "__cxa_atexit" ||
+      name == "__register_atfork" || name == "__android_log_print" ||
+      name == "openlog" || name == "syslog" || name == "closelog" ||
+      name == "android_set_abort_message" || name == "pthread_mutex_lock" ||
+      name == "pthread_mutex_unlock" || name == "pthread_rwlock_wrlock" ||
+      name == "pthread_rwlock_unlock" || name == "pthread_rwlock_rdlock" ||
+      name == "fflush") {
+    return set_result(0);
+  }
+  if (name == "getpid") return set_result(static_cast<uint64_t>(::getpid()));
+  if (name == "jni:GetEnv") {
+    const uint64_t out = cpu.ReadX(1);
+    if (out == 0 || !address_space_.WriteU64(out, guest_jni_env_)) {
+      if (error != nullptr) *error = "nativevm: JNI GetEnv output fault";
+      return false;
+    }
+    return set_result(0);
+  }
+  if (name == "strlen") return set_result(GuestCStringLength(cpu.ReadX(0)));
+  if (name == "memset") {
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t count = cpu.ReadX(2);
+    if (!address_space_.IsWritable(destination, count)) {
+      if (error != nullptr) *error = "nativevm: memset memory fault";
+      return false;
+    }
+    std::memset(reinterpret_cast<void*>(destination), static_cast<int>(cpu.ReadX(1)), count);
+    return set_result(destination);
+  }
+  if (name == "memcpy") {
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t source = cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(2);
+    if (!address_space_.IsReadable(source, count) ||
+        !address_space_.IsWritable(destination, count)) {
+      if (error != nullptr) *error = "nativevm: memcpy memory fault";
+      return false;
+    }
+    std::memmove(reinterpret_cast<void*>(destination),
+                 reinterpret_cast<const void*>(source), count);
+    return set_result(destination);
+  }
+  if (name == "memmove") {
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t source = cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(2);
+    if (!address_space_.IsReadable(source, count) ||
+        !address_space_.IsWritable(destination, count)) {
+      if (error != nullptr) *error = "nativevm: memmove memory fault";
+      return false;
+    }
+    std::memmove(reinterpret_cast<void*>(destination),
+                 reinterpret_cast<const void*>(source), count);
+    return set_result(destination);
+  }
+  if (name == "memcmp" || name == "strcmp" || name == "strncmp") {
+    const uint64_t left = cpu.ReadX(0);
+    const uint64_t right = cpu.ReadX(1);
+    int result = 0;
+    if (name == "memcmp") {
+      const uint64_t count = cpu.ReadX(2);
+      if (!address_space_.IsReadable(left, count) ||
+          !address_space_.IsReadable(right, count)) {
+        if (error != nullptr) *error = "nativevm: memcmp memory fault";
+        return false;
+      }
+      result = std::memcmp(reinterpret_cast<const void*>(left),
+                           reinterpret_cast<const void*>(right), count);
+    } else {
+      const uint64_t limit = name == "strncmp" ? cpu.ReadX(2) : (1u << 20);
+      uint64_t index = 0;
+      for (; index < limit; ++index) {
+        uint8_t a = 0;
+        uint8_t b = 0;
+        if (!address_space_.ReadU8(left + index, &a) ||
+            !address_space_.ReadU8(right + index, &b)) {
+          if (error != nullptr) *error = "nativevm: strcmp memory fault";
+          return false;
+        }
+        if (a != b) {
+          result = static_cast<int>(a) - static_cast<int>(b);
+          break;
+        }
+        if (a == 0) break;
+      }
+    }
+    return set_result(static_cast<uint64_t>(static_cast<int64_t>(result)));
+  }
+  if (name == "memchr") {
+    const uint64_t address = cpu.ReadX(0);
+    const uint8_t needle = static_cast<uint8_t>(cpu.ReadX(1));
+    const uint64_t count = cpu.ReadX(2);
+    for (uint64_t i = 0; i < count; ++i) {
+      uint8_t value = 0;
+      if (!address_space_.ReadU8(address + i, &value)) break;
+      if (value == needle) return set_result(address + i);
+    }
+    return set_result(0);
+  }
+  if (name == "malloc") {
+    return set_result(AllocateGuest(cpu.ReadX(0), 16, error));
+  }
+  if (name == "calloc") {
+    const uint64_t count = cpu.ReadX(0);
+    const uint64_t size = cpu.ReadX(1);
+    if (count != 0 && size > std::numeric_limits<uint64_t>::max() / count) {
+      if (error != nullptr) *error = "nativevm: calloc overflow";
+      return false;
+    }
+    return set_result(AllocateGuest(static_cast<size_t>(count * size), 16, error));
+  }
+  if (name == "realloc") {
+    const uint64_t old_address = cpu.ReadX(0);
+    const uint64_t new_size = cpu.ReadX(1);
+    uint64_t new_address = AllocateGuest(new_size, 16, error);
+    if (new_address == 0) return set_result(0);
+    auto old = allocations_.find(old_address);
+    if (old != allocations_.end()) {
+      const uint64_t copy_size = std::min<uint64_t>(old->second, new_size);
+      if (copy_size != 0 &&
+          !address_space_.Read(old_address, reinterpret_cast<void*>(new_address),
+                               static_cast<size_t>(copy_size))) {
+        if (error != nullptr) *error = "nativevm: realloc copy fault";
+        return false;
+      }
+    }
+    return set_result(new_address);
+  }
+  if (name == "free") return set_result(0);
+  if (name == "posix_memalign") {
+    const uint64_t out = cpu.ReadX(0);
+    const uint64_t address =
+        AllocateGuest(cpu.ReadX(2), static_cast<size_t>(cpu.ReadX(1)), error);
+    if (address == 0 || !address_space_.WriteU64(out, address)) {
+      return set_result(static_cast<uint64_t>(ENOMEM));
+    }
+    return set_result(0);
+  }
+  if (name == "fopen") {
+    const std::string path = read_string(cpu.ReadX(0));
+    const std::string mode = read_string(cpu.ReadX(1));
+    return set_result(reinterpret_cast<uint64_t>(std::fopen(path.c_str(), mode.c_str())));
+  }
+  if (name == "fgets") {
+    const uint64_t buffer = cpu.ReadX(0);
+    const int count = static_cast<int>(cpu.ReadX(1));
+    FILE* file = reinterpret_cast<FILE*>(cpu.ReadX(2));
+    if (!address_space_.IsWritable(buffer, count)) {
+      if (error != nullptr) *error = "nativevm: fgets memory fault";
+      return false;
+    }
+    char* result =
+        std::fgets(reinterpret_cast<char*>(buffer), count, file);
+    return set_result(result != nullptr ? buffer : 0);
+  }
+  if (name == "fclose") {
+    return set_result(static_cast<uint64_t>(std::fclose(
+        reinterpret_cast<FILE*>(cpu.ReadX(0)))));
+  }
+  if (name == "strtol") {
+    const std::string text = read_string(cpu.ReadX(0));
+    return set_result(static_cast<uint64_t>(
+        std::strtol(text.c_str(), nullptr, static_cast<int>(cpu.ReadX(2)))));
+  }
+  if (name == "fwrite") {
+    FILE* file = reinterpret_cast<FILE*>(cpu.ReadX(3));
+    return set_result(std::fwrite(reinterpret_cast<const void*>(cpu.ReadX(0)),
+                                  cpu.ReadX(1), cpu.ReadX(2), file));
+  }
+  if (name == "fputc") {
+    return set_result(static_cast<uint64_t>(std::fputc(
+        static_cast<int>(cpu.ReadX(0)), reinterpret_cast<FILE*>(cpu.ReadX(1)))));
+  }
+  if (name == "fflush") {
+    return set_result(0);
+  }
+  if (name == "snprintf" || name == "fprintf" || name == "vfprintf" ||
+      name == "vasprintf") {
+    return set_result(0);
+  }
+  if (name == "pthread_key_create") {
+    const uint64_t key_out = cpu.ReadX(0);
+    const uint32_t key = next_pthread_key_++;
+    if (!address_space_.WriteU32(key_out, key)) {
+      if (error != nullptr) *error = "nativevm: pthread key output fault";
+      return false;
+    }
+    return set_result(0);
+  }
+  if (name == "pthread_key_delete") {
+    pthread_specifics_.erase(static_cast<uint32_t>(cpu.ReadX(0)));
+    return set_result(0);
+  }
+  if (name == "pthread_setspecific") {
+    pthread_specifics_[static_cast<uint32_t>(cpu.ReadX(0))] = cpu.ReadX(1);
+    return set_result(0);
+  }
+  if (name == "pthread_getspecific") {
+    auto value = pthread_specifics_.find(static_cast<uint32_t>(cpu.ReadX(0)));
+    return set_result(value == pthread_specifics_.end() ? 0 : value->second);
+  }
+  if (name == "pthread_once") {
+    return set_result(0);
+  }
+  if (name == "__errno") {
+    if (guest_errno_ == 0) {
+      guest_errno_ = AllocateGuest(sizeof(int32_t), 8, error);
+    }
+    return set_result(guest_errno_);
+  }
+  if (name == "getauxval") {
+    constexpr uint64_t kAtPagesz = 6;
+    if (cpu.ReadX(0) == kAtPagesz) {
+      return set_result(static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)));
+    }
+    return set_result(0);
+  }
+  if (name == "__system_property_get") {
+    const std::string key = read_string(cpu.ReadX(0));
+    uint64_t out = cpu.ReadX(1);
+    const char* value = "";
+    if (key == "ro.build.version.sdk") value = "37";
+    if (key == "ro.product.cpu.abi") value = "arm64-v8a";
+    const size_t length = std::strlen(value);
+    if (out != 0 && !address_space_.Write(out, value, length + 1)) {
+      if (error != nullptr) *error = "nativevm: property output fault";
+      return false;
+    }
+    return set_result(length);
+  }
+  if (name == "dladdr") {
+    const uint64_t address = cpu.ReadX(0);
+    const uint64_t info = cpu.ReadX(1);
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    if (!ResolveGuestRam(address, &begin, &end)) return set_result(0);
+    const ElfImage* owner = nullptr;
+    for (const auto& module : modules_) {
+      if (module->base() == begin) {
+        owner = module.get();
+        break;
+      }
+    }
+    if (owner == nullptr) return set_result(0);
+    auto existing = path_strings_.find(begin);
+    uint64_t path = existing == path_strings_.end() ? 0 : existing->second;
+    if (path == 0) {
+      path = AllocateGuestString(owner->guest_path(), error);
+      if (path == 0) return false;
+      path_strings_[begin] = path;
+    }
+    if (!address_space_.WriteU64(info, path) ||
+        !address_space_.WriteU64(info + 8, begin) ||
+        !address_space_.WriteU64(info + 16, 0) ||
+        !address_space_.WriteU64(info + 24, address)) {
+      if (error != nullptr) *error = "nativevm: dladdr output fault";
+      return false;
+    }
+    return set_result(1);
+  }
+  if (name == "__stack_chk_fail") {
+    if (error != nullptr) *error = "nativevm: guest stack canary failure";
+    return false;
+  }
+  if (external_fallback_) {
+    return external_fallback_(token, cpu, error);
+  }
+  if (error != nullptr) *error = "nativevm: unsupported external " + name;
+  return false;
+}
+
+NativeCallResult GuestNativeRuntime::CallExport(
+    const std::string& name, const std::vector<uint64_t>& arguments) {
+  NativeCallResult result;
+  GuestSymbol symbol;
+  if (!FindExport(name, &symbol)) {
+    result.error = "nativevm: export not found: " + name;
+    return result;
+  }
+  return CallAddress(symbol.address, arguments);
+}
+
+bool GuestNativeRuntime::FindExport(const std::string& name,
+                                    GuestSymbol* symbol) const {
+  auto it = exports_.find(name);
+  if (it == exports_.end() || symbol == nullptr) return false;
+  *symbol = it->second;
+  return true;
+}
+
+NativeCallResult GuestNativeRuntime::CallAddress(
+    uint64_t address, const std::vector<uint64_t>& arguments) {
+  NativeCallResult result;
+  A64CallResult cpu_result = cpu_.Call(address, arguments);
+  result.ok = cpu_result.ok;
+  result.value = cpu_result.value;
+  result.steps = cpu_result.steps;
+  result.first_pc = cpu_result.first_pc;
+  result.last_pc = cpu_result.last_pc;
+  result.error = std::move(cpu_result.error);
+  return result;
+}
+
+}  // namespace dexvm::nativevm

@@ -514,7 +514,7 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path, boo
     dexvm::runtime::VObject* guest_activity = nullptr;  // 会话 loop 的内容根来源
     const int32_t guest_w = g_guest_window_width.load(std::memory_order_relaxed);
     const int32_t guest_h = g_guest_window_height.load(std::memory_order_relaxed);
-    driver.set_first_frame_hook([&](dexvm::runtime::VObject* activity,
+    driver.set_first_frame_presenter([&](dexvm::runtime::VObject* activity,
                                     const dexvm::framework::PhaseRunner& run_phase,
                                     std::string* error) {
       guest_activity = activity;

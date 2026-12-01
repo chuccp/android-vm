@@ -5,7 +5,7 @@
 # 设备：gradle :app:assembleDebug -> adb install -> am start --ez run_target_exam
 #   -> logcat（tag=DexVmTargetExam）逐轮判定；R7 接 UI 桥接出画断言
 #   （tools/ui_bridge_tests.sh 先例：uiautomator dump 真 View 树）；R8 加固 .so
-#   JNI 收官（依赖链 dlopen/JNI_OnLoad/RegisterNatives a-g/ThrowNew/回调 0x4f21）。
+#   JNI 收官（Guest ELF loader/JNI_OnLoad/RegisterNatives a-g/ThrowNew/回调 0x4f21）。
 # 用法:
 #   tools/target_exam_tests.sh              # 全 8 轮（宿主 + 设备）
 #   tools/target_exam_tests.sh host         # 只跑宿主表（R1-R6）
@@ -87,6 +87,7 @@ run_device() {
   echo "==== adb install + launch target exam ===="
   "$ADB" -s "$DEVICE_SERIAL" install -r "$HOST_APK" >/dev/null
   "$ADB" -s "$DEVICE_SERIAL" logcat -c || true
+  "$ADB" -s "$DEVICE_SERIAL" shell am force-stop com.dexvm.host
   local extra=""
   if [ -n "$ROUND_SEL" ]; then
     extra="--es exam_round $ROUND_SEL"
