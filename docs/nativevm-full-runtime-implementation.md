@@ -81,6 +81,21 @@ byte array、异常和静态 void 回调，不能作为完整 JNI 运行时。
 
 以上修正只改统计和文档口径，不改变现有 R1-R8 fixture 语义。
 
+### 2.3 第二次代码状态检查
+
+- `ElfImage` 仍使用函数内 `static next_generation`，必须迁到
+  Session/ModuleRegistry，避免两个 Guest Session 的 module ID 相互影响。
+- `GuestAddressSpace` 当前直接使用宿主 `mmap()` 地址，并只有粗粒度 range；
+  JIT/SMC 前必须补页级 tag、protection、code generation 和 guard metadata。
+- `A64Cpu` 当前把寄存器、SP、TPIDR_EL0 放在单对象中；必须拆成每线程
+  `A64ThreadContext`。
+- 当前 A64 没有 `MRS/MSR`、exclusive/atomic、cache maintenance、`SVC` 和
+  完整 FPCR/FPSR 路径，不能直接开始 JIT codegen。
+- 当前 `TPIDR_EL0` 仅由 `SetStack` 初始化，JIT 绝不能写宿主硬件 TLS；
+  Guest `MRS TPIDR_EL0` 必须返回虚拟 GuestTLS。
+- target exam 脚本仍固定 `1..8`、device 超时固定 300 秒；R9-R13 需要每轮
+  独立 timeout 和总超时。
+
 ## 3. 强制不变量
 
 ### 3.1 执行隔离
@@ -285,6 +300,19 @@ futex/IO 时会耗尽 carrier。策略：
 
 验收加入“32 个 GuestThread、8 个 carrier、mutex/futex/cond 混合等待”压力用例。
 
+### 6.6 Host ABI 隔离
+
+- Host 与 Guest 都是 AArch64 时也不能直接共享寄存器语义。
+- Android AArch64 的 x18 是 platform register；JIT 生成代码不得占用或破坏。
+  Guest 自己的 x18 保存在 `A64ThreadContext`。
+- 宿主 `TPIDR_EL0` 属于 app/runtime TLS；JIT 不得 MSR 修改。Guest
+  `MRS/MSR TPIDR_EL0` 由 runtime helper 读写 GuestTLS。
+- Guest `FPCR/FPSR` 独立保存，宿主浮点环境在 block 进入/退出时保持一致。
+- Guest SP 必须 16-byte 对齐；external thunk 进入宿主 C++ 时另外建立合法
+  host stack frame。
+- Guest 返回地址、PAC、BTI landing pad 和 host JIT cache 地址必须分离。
+- Host sanitizer 的 TLS、shadow memory、signal handler 不能被 Guest 观察。
+
 ## 7. Syscall 与 Bionic
 
 ### 7.1 统一入口
@@ -347,6 +375,12 @@ FD、mmap、Futex 和 signal timer 都挂在 GuestProcessDomain 生命周期上�
 进程 APIs 同样进入 GuestProcessDomain：`fork/vfork/clone`、`execve`、
 `posix_spawn`、`wait4/waitid`、`setsid/setpgid`。新进程拥有独立 Guest VA、
 FD、TLS、signal 和 module registry；不直接把宿主 PID 暴露给 Guest。
+
+多线程进程 `fork` 后子进程只保留调用线程；宿主载体线程、futex wait、
+JNI local ref 和其他 GuestThread 不得复制到子域。`execve` 清空旧 Guest
+ProcessDomain 并建立新地址空间/module registry；若执行目标不是 Guest ELF，
+返回明确 `ENOEXEC`。`posix_spawn` 复用同一 Guest 进程创建路径，不直接 host
+`fork+exec` 一个未隔离的第三方二进制。
 
 ### 7.4 网络
 
@@ -416,6 +450,33 @@ missing version 或 malformed ELF。
 
 ANativeWindow/ASurfaceTexture 的实际 buffer 由 UI/GPU capability bridge 提供，
 但句柄、生命周期和错误码必须由 GuestProcessDomain 管理。
+
+### 7.9 stack guard、fortify、异常与崩溃归因
+
+Bionic/NDK 编译产物常见以下 ABI，必须纳入同一 symbol manifest：
+
+- `__stack_chk_guard`、`__stack_chk_fail`；
+- `__memcpy_chk`、`__memmove_chk`、`__memset_chk`、`__strcpy_chk` 等 fortify；
+- `setjmp/longjmp/_setjmp/_longjmp`；
+- `_Unwind_*`、`__cxa_throw/rethrow/begin_catch/end_catch`；
+- `__cxa_atexit`、`__cxa_thread_atexit_impl`、`__cxa_finalize`；
+- `backtrace`、`backtrace_symbols`、`dladdr`；
+- `abort`、`__assert*`、`__android_log_assert`。
+
+Guest stack guard 保存在 GuestTLS 中，不能使用宿主 canary。unwinder 读取 Guest
+`.eh_frame`、module registry 和 Guest stack，不能把 Guest frame 交给宿主
+libgcc/libunwind。致命 native 错误生成 Guest tombstone/diagnostic，至少包含：
+
+```text
+Guest pid/tid
+signal + si_code
+guest PC/SP/LR/FP
+module/soname and module-relative PC
+Guest unwinder frames
+last JNI function
+last syscall
+JIT block id + guest PC map
+```
 
 ## 8. Guest JNI 全 API
 
@@ -556,6 +617,18 @@ GuestThreadState
 - N 个 GuestThread 同时分配/等待并做 stop-the-world；
 - JIT safepoint 上触发 GC 后恢复 Guest PC/寄存器一致。
 
+### 8.8 ClassLoader、DefineClass 与 native 注册
+
+- `FindClass` 顺序保持：JNI_OnLoad/nativeLoad override -> 当前 native 方法
+  declaring loader -> system loader -> boot loader。
+- `DefineClass` 接受 Guest DEX byte buffer，按调用中的 loader 定义类；拒绝
+  跨 loader 伪造类身份。
+- `RegisterNatives` 先从 Guest 内存完整复制 `JNINativeMethod[]`，再校验
+  name/signature/fnPtr；Guest PC 绑定必须落在已加载 module 的可执行范围。
+- `UnregisterNatives` 清除 Guest PC 绑定，但已运行 frame 继续完成。
+- `NewObject/GetMethodID/GetFieldID` 的继承链和接口默认方法查找必须与 DEX
+  VM 的 ClassLinker 共用同一解析结果。
+
 ## 9. Guest Signal
 
 ### 9.1 状态
@@ -666,6 +739,9 @@ Guest Store / memcpy / mprotect / mmap
 - `mprotect` 改变可写/可执行语义时更新 Guest page metadata；
 - `__clear_cache` 至少完成 translation invalidation，并记录 Guest cache maintenance；
 - 不因失效清理整张 cache，只清理受影响 block。
+- 页 generation 由 Session 的 code epoch 统一管理；两个 Session 不能共享静态
+  module/page generation。
+- 其他 GuestThread 命中旧 block 时在 entry safepoint 检测 epoch 并退出。
 
 ## 11. JIT
 
@@ -707,6 +783,15 @@ IR 必须保留：
 - block 内遇到未支持指令、异常或信号时退出到 dispatcher。
 - JIT 失败不影响解释器继续执行。
 - 不允许把 Guest code bytes 按原样 memcpy 到 JIT cache。
+- JIT block 保存 guest start/end、host code range、source map、stack map 和
+  safepoint 列表。
+- 退出/异常时把 host PC 精确映射回 Guest PC；未知映射产生 VM 内部错误。
+- 代码 cache 发布使用平台 cache flush；Android 上使用本 runtime 的 cache
+  maintenance helper，不依赖 Guest `__clear_cache`。
+- 若宿主启用 BTI/PAC 保护，JIT cache 必须满足宿主 landing/tag 约束，不改变
+  Guest 可见 PAC 语义。
+- GC stack map 只记录 Guest frame 和 pinned native spill；宿主寄存器中的
+  Guest object 必须按 safepoint 描述可扫描。
 
 ### 11.4 性能目标
 
@@ -718,6 +803,14 @@ IR 必须保留：
 - SMC 后首条新指令结果正确，无旧 translation 重用。
 
 性能目标不改变语义门槛；未达性能只保留解释器，不是测试失败。
+
+### 11.5 Differential 测试
+
+- 同一 A64 block 在解释器和 JIT 下比较 x0..x30、SP、PC、NZCV、SIMD 和内存写入。
+- 随机生成合法 A64 指令序列，检查 flag/overflow/shift/edge case。
+- 用 target probes 对 atomic、SIMD、branch、load/store 和 cache maintenance
+  做 golden 对照。
+- JIT 每 N 个 block 强制 flush 一次，验证 cache rebuild 不改变结果。
 
 ## 12. target-app 扩展
 
@@ -861,6 +954,18 @@ tools/target_exam_tests.sh
 
 从固定 `1..8` 改为 `1..13`，每轮保留独立 PASS/FAIL 和诊断日志。
 
+`target_exam_tests.sh` 目前总等待固定 300 秒。R9-R13 加入后改为：
+
+```text
+TARGET_EXAM_TIMEOUT_SEC default 900
+per-round timeout override table
+ROUND_SEL supports 1..13 and all
+host/device round sets are explicit arrays
+```
+
+超时必须输出最后一轮、最后 phase、最后 JNI/syscall 和 native thread，不允许只
+报告“未完成”。
+
 当前 native 注册报告只检查 `jni_native_fn`；新轮次必须同时统计：
 
 ```text
@@ -870,6 +975,15 @@ jni_native_fn != nullptr
 
 否则 Guest PC 注册会被错误显示为 0。R8 现有报告和 R12 全矩阵都要修正这个
 统计口径。
+
+测试隔离：
+
+- `FatalError`、signal crash、`DestroyJavaVM` 使用子 GuestProcessDomain；
+- 主考卷进程必须始终存活并继续输出报告；
+- R10/R11 多线程用例使用固定 seed 和 barrier，避免偶发调度导致伪失败；
+- JIT 测试分别运行 off/on/invalidate-each-block；
+- ASAN 仅用于 interpreter/fault-router 子轨；JIT cache 使用独立发布测试，
+  避免 ASAN 对 W^X 可执行页产生无关误报。
 
 新增日志 tag：
 
@@ -893,6 +1007,7 @@ DexVmNativeSmc
 - A64 instruction/system-register census；
 - target APK undefined-symbol 报告；
 - GuestThread/ProcessDomain 所有权设计冻结。
+- `ElfImage` generation 和 GuestAddressSpace metadata 迁入 Session 所有权。
 
 门槛：
 
@@ -955,6 +1070,7 @@ DexVmNativeSmc
 - signal trampoline/sigreturn；
 - host fault router；
 - timer/thread-directed signal。
+- Guest unwind/backtrace/tombstone 基础接线。
 
 门槛：
 
@@ -986,6 +1102,7 @@ DexVmNativeSmc
 - tiering 和 deopt；
 - JIT 诊断/关闭开关。
 - GC/signal safepoint 与精确 Guest PC 恢复。
+- x18/TPIDR_EL0/FPCR host ABI 隔离。
 
 门槛：
 
@@ -1048,6 +1165,9 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 | Memory | interpreter / JIT fault router |
 | GC | idle / allocation stress / stop-the-world |
 | Host signals | no handler / preinstalled handler / chained handler |
+| Process | single / fork+exec / posix_spawn |
+| Unwind | C++ throw / longjmp / backtrace / fatal tombstone |
+| JIT host ABI | x18 preserved / virtual TPIDR_EL0 / FPCR isolated |
 
 ### 14.4 质量门槛
 
@@ -1056,6 +1176,8 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 - `runtime_coverage_tests.sh` 不回归。
 - JNI ABI 槽和 NDK 完全一致。
 - 设备连续冷启动 10 次无状态串扰。
+- fork/exec 子域和主域模块 generation/JNI ref/FD 不串扰。
+- C++ exception、longjmp 和 Guest tombstone 帧可归因到 module-relative PC。
 - target-app 每一轮都有独立 sentinel 和失败码。
 
 ## 15. 交付物
