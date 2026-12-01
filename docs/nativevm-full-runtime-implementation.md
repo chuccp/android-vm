@@ -350,6 +350,109 @@ GuestExclusiveMonitor
 
 ## 7. Syscall 与 Bionic
 
+### 7.0 Bionic 与 Android Java 能力的边界
+
+“Bionic”和“Android framework 能力”不是同一层：
+
+```text
+libc/libm/libdl
+  -> Bionic core
+  -> Guest native ABI
+
+libandroid/Media/Camera/Audio/GPU
+  -> Android native platform capability
+  -> may bridge to RuntimeService/Java
+
+android.* Java framework
+  -> runtime-libs/builtins
+  -> may provide business/device capabilities to a native bridge
+```
+
+本地 NDK 27.2 API 35 stub 的 `llvm-nm -D` 行数（含版本化别名，不代表需要
+逐条独立手写）：
+
+| library | stub 导出行 |
+| --- | ---: |
+| `libc.so` | 1,434 |
+| `libm.so` | 286 |
+| `libdl.so` | 12 |
+| `liblog.so` | 18 |
+| `libandroid.so` | 339 |
+| `libmediandk.so` | 304 |
+| `libGLESv2.so` | 204 |
+| `libvulkan.so` | 233 |
+| `libbinder_ndk.so` | 148 |
+
+当前 target APK 的两个 arm64 `.so` 实测合计只有 **55 个去重 undefined
+symbols**：
+
+```text
+libhardened_payload.so
+  __cxa_atexit/__cxa_finalize/__register_atfork
+
+libhardened_fixture.so
+  alloc/string/stdio
+  pthread/TLS
+  dladdr/dl_iterate_phdr
+  log/property/getauxval/syscall
+  __cxa_atexit/__cxa_finalize/__register_atfork
+  __stack_chk_fail
+  hp_alive_7f/hp_mix_7f（跨 Guest module）
+```
+
+这说明 target closure 不需要立刻实现 `libc` 的 1,434 个导出行。实施采用三层：
+
+| 层级 | 目标 | 说明 |
+| --- | --- | --- |
+| T0 target closure | 55 个实际 undefined symbols | 先让 target R8-R13 闭环 |
+| T1 common NDK ABI | 常用 libc/libm/libdl/pthread/NDK 平台库 | 跑普通商业 SDK |
+| T2 full export ABI | public API/version manifest 全量 | 完整平台兼容 |
+
+高层 Android Java/bridge 能力不会替代 T0/T1 的 Bionic 核心：
+stdio、pthread、TLS、dl、signal 仍由 Guest native runtime 提供。
+
+`libc` 的 1,434 个导出行包含大量 `_64`、fortify、locale、线程/进程别名和
+版本化符号，不等于需要手写 1,434 套算法。实现应以 syscall/内存/线程/TLS 等
+少量语义内核生成符号包装，但公开 ABI 仍需完整映射和测试。
+
+因此不能把整个 Bionic 都改成 Java 桥：
+
+- `malloc/memcpy/strlen` 必须是 Guest native intrinsic；
+- `pthread_*` 必须有 GuestThread/TLS/futex 语义；
+- `dlopen/dlsym` 必须查询 Guest module registry；
+- `signal/sigaction` 必须保存 Guest PC 和 Guest context；
+- `_Unwind_*`/C++ exception 需要 Guest stack/unwind；
+- `open/read/write/socket` 可直接进入 SyscallDispatcher；
+- `libm` 纯函数可按 target census 选择 Guest 实现或宿主 thunk。
+
+可以桥接的是 Android 设备能力：
+
+- `libandroid` 的 Window/Asset 能力；
+- EGL/GLES/Vulkan；
+- MediaCodec/Image/Camera；
+- Audio/MIDI/NNAPI；
+- Binder 白名单服务；
+- Toast/Notification/Sensor/UI。
+
+Bridge 的宿主侧可以由 Kotlin/Java framework 实现，但 Guest 侧仍必须是同步 C
+ABI shim。不能把 `malloc()` 或 `pthread_mutex_lock()` 直接变成一次 Java
+回调，否则会改变线程、TLS、errno、阻塞和性能语义。
+
+高频调用分层建议：
+
+| 调用类型 | 实现层 |
+| --- | --- |
+| 内存/字符串/原子 | 解释器/JIT + GuestAddressSpace |
+| syscall 薄包装 | SyscallDispatcher -> host kernel |
+| pthread/futex/TLS | GuestThreadManager + FutexTable |
+| 数学纯函数 | Guest libm 或 native host thunk |
+| GL/Media/Audio 控制 | native shim -> RuntimeService |
+| UI/通知/传感器业务 | native shim -> capability bridge -> Java |
+
+Java bridge 的 request/response 必须绑定 GuestThread，使用 generationed
+request id；不能让阻塞 native 调用持有会阻止 Looper/GC 的宿主锁。Bridge
+响应通过 GuestTask wait/wake 返回，超时和取消要映射为 Guest errno/异常。
+
 ### 7.1 统一入口
 
 ```text
@@ -1348,6 +1451,7 @@ DexVmNativeSmc
 - SyscallDispatcher；
 - FD/VFS/Futex/mmap；
 - Bionic symbol manifest；
+- 当前 target 两个 `.so` 的 55 个 undefined symbols T0 closure；
 - Guest module dependency graph 和 dlopen/dlsym/dladdr。
 - 4 KB/16 KB page policy 和 Guest API struct layout。
 
@@ -1355,6 +1459,8 @@ DexVmNativeSmc
 
 - R9 host/device 通过；
 - libc 与 `/proc` 身份一致。
+- target `.so` 的每个 undefined symbol 要么命中 T0 implementation，要么明确
+  归入 bridge/unsupported，不允许静默 0。
 
 ### P3：JNI 全表
 
@@ -1428,6 +1534,7 @@ DexVmNativeSmc
 
 - R9-R13；
 - target-app 新 probes；
+- T1 common NDK ABI 清单和 T2 full export 差异报告；
 - 冷启动、重复运行、并发和卸载回归；
 - 未修改商业 APK 的 native census。
 
