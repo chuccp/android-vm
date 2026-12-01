@@ -11,7 +11,11 @@ namespace {
 
 constexpr uint64_t kGuestStackSize = 1024 * 1024;
 constexpr uint64_t kGuestTlsSize = 4096;
-constexpr uint64_t kGuestErrnoOffset = 128;
+constexpr uint64_t kTlsSlotThreadId = 1;
+constexpr uint64_t kTlsSlotErrno = 2;
+constexpr uint64_t kTlsSlotStackGuard = 5;
+constexpr uint64_t kPthreadIdentityOffset = 256;
+constexpr uint64_t kPthreadIdentityMagic = 0x5054485245414431ull;
 thread_local GuestThread* g_current_thread = nullptr;
 
 uint64_t AlignDown(uint64_t value, uint64_t alignment) {
@@ -72,6 +76,7 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
   context_.sp = AlignDown(context_.stack_top, 16);
   context_.tpidr_el0 = tls_block;
   tls_.block = tls_block;
+  tls_.pthread_identity = tls_block + kPthreadIdentityOffset;
   tls_.errno_address = errno_address;
 }
 
@@ -131,12 +136,25 @@ GuestThread* GuestThreadManager::CreateThread(bool main, std::string* error) {
   if (tls == nullptr) return nullptr;
   const uint64_t stack_base = reinterpret_cast<uint64_t>(stack);
   const uint64_t tls_base = reinterpret_cast<uint64_t>(tls);
-  const uint64_t errno_address = tls_base + kGuestErrnoOffset;
+  const uint64_t errno_address = tls_base + kTlsSlotErrno * sizeof(uint64_t);
+  const uint64_t identity = tls_base + kPthreadIdentityOffset;
   if (!address_space_.WriteU32(errno_address, 0)) {
     if (error != nullptr) *error = "nativevm: invalid guest TLS block";
     return nullptr;
   }
   const uint32_t tid = next_tid_++;
+  if (!address_space_.WriteU64(tls_base, identity) ||
+      !address_space_.WriteU64(tls_base + kTlsSlotThreadId * sizeof(uint64_t),
+                               identity) ||
+      !address_space_.WriteU64(tls_base + kTlsSlotStackGuard * sizeof(uint64_t),
+                               0xA5A5A5A5A5A5A5A5ull) ||
+      !address_space_.WriteU64(identity, kPthreadIdentityMagic) ||
+      !address_space_.WriteU64(identity + 8, tid) ||
+      !address_space_.WriteU64(identity + 16, stack_base) ||
+      !address_space_.WriteU64(identity + 24, kGuestStackSize)) {
+    if (error != nullptr) *error = "nativevm: failed to initialize Guest TLS";
+    return nullptr;
+  }
   auto thread = std::unique_ptr<GuestThread>(new GuestThread(
       tid, main, stack_base, kGuestStackSize, tls_base, errno_address,
       address_space_, external_call_));
@@ -149,6 +167,18 @@ GuestThread* GuestThreadManager::Find(uint32_t tid) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto found = threads_.find(tid);
   return found == threads_.end() ? nullptr : found->second.get();
+}
+
+GuestThread* GuestThreadManager::FindByPthread(uint64_t identity) {
+  uint64_t magic = 0;
+  uint64_t tid = 0;
+  if (identity == 0 || !address_space_.ReadU64(identity, &magic) ||
+      magic != kPthreadIdentityMagic ||
+      !address_space_.ReadU64(identity + 8, &tid) ||
+      tid > std::numeric_limits<uint32_t>::max()) {
+    return nullptr;
+  }
+  return Find(static_cast<uint32_t>(tid));
 }
 
 GuestThread* GuestThreadManager::Current() { return g_current_thread; }

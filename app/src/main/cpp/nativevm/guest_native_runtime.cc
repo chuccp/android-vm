@@ -651,16 +651,18 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     GuestThread* thread = threads_->Create(&create_error);
     if (thread == nullptr ||
         !threads_->Start(thread, start_routine, {start_arg}, &create_error) ||
-        !address_space_.WriteU64(thread_out, thread->tid())) {
+        !address_space_.WriteU64(thread_out, thread->pthread_identity())) {
       return set_result(static_cast<uint64_t>(EAGAIN));
     }
     return set_result(0);
   }
   if (name == "pthread_join") {
+    GuestThread* target =
+        threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
     uint64_t joined_value = 0;
     std::string join_error;
-    const int result = threads_->Join(static_cast<uint32_t>(cpu.ReadX(0)),
-                                      &joined_value, &join_error);
+    const int result = threads_->Join(target->tid(), &joined_value, &join_error);
     const uint64_t result_out = cpu.ReadX(1);
     if (result == 0 && result_out != 0 &&
         !address_space_.WriteU64(result_out, joined_value)) {
@@ -669,12 +671,16 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(static_cast<uint64_t>(result));
   }
   if (name == "pthread_detach") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
     std::string detach_error;
     return set_result(static_cast<uint64_t>(threads_->Detach(
-        static_cast<uint32_t>(cpu.ReadX(0)), &detach_error)));
+        target->tid(), &detach_error)));
   }
   if (name == "pthread_self") {
-    return set_result(current_thread == nullptr ? 0 : current_thread->tid());
+    return set_result(current_thread == nullptr
+                          ? 0
+                          : current_thread->pthread_identity());
   }
   if (name == "pthread_equal") {
     return set_result(cpu.ReadX(0) == cpu.ReadX(1) ? 1 : 0);

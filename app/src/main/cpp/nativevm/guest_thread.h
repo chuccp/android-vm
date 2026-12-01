@@ -36,6 +36,7 @@ enum class GuestThreadState {
 
 struct GuestTlsState {
   uint64_t block = 0;
+  uint64_t pthread_identity = 0;
   uint64_t errno_address = 0;
   std::map<uint32_t, uint64_t> pthread_specific;
 };
@@ -66,6 +67,7 @@ class GuestThread {
   A64ThreadContext& context() { return context_; }
   A64Cpu& cpu() { return *cpu_; }
   GuestTlsState& tls() { return tls_; }
+  uint64_t pthread_identity() const { return tls_.pthread_identity; }
   uint64_t stack_base() const { return stack_base_; }
   uint64_t stack_size() const { return stack_size_; }
 
@@ -108,6 +110,7 @@ class GuestThreadManager {
   GuestThread* CreateMain(std::string* error);
   GuestThread* Create(std::string* error);
   GuestThread* Find(uint32_t tid);
+  GuestThread* FindByPthread(uint64_t identity);
   GuestThread* Current();
   const GuestThread* Current() const;
 

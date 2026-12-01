@@ -57,6 +57,16 @@ int main() {
   GuestThreadResult main_result = manager.Run(main, pc, {});
   pass &= Check(main_result.ok && main_result.value == main->tls().block,
                 "main thread MRS TPIDR_EL0 returns its Guest TLS");
+  uint64_t tls_self = 0;
+  uint64_t tls_thread_id = 0;
+  memory.ReadU64(main->tls().block, &tls_self);
+  memory.ReadU64(main->tls().block + 8, &tls_thread_id);
+  pass &= Check(tls_self == main->pthread_identity() &&
+                    tls_thread_id == main->pthread_identity() &&
+                    manager.FindByPthread(main->pthread_identity()) == main,
+                "Bionic TLS slots expose the Guest pthread identity");
+  pass &= Check(manager.ErrnoAddress(main) == main->tls().block + 16,
+                "Bionic TLS_SLOT_ERRNO matches __errno address");
 
   GuestThread* worker = manager.Create(&error);
   pass &= Check(worker != nullptr, worker == nullptr ? error : "worker thread created");

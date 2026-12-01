@@ -36,9 +36,9 @@
 不把 Bionic 内部未导出的实现细节当作稳定性 ABI；发现目标 APK 依赖内部符号时，
 将其加入显式 compatibility matrix，而不是伪装成公开稳定接口。
 
-## 2. 当前基线
+## 2. P0 前初始基线
 
-| 组件 | 当前状态 | 本阶段目标 |
+| 组件 | P0 前状态 | 本阶段目标 |
 | --- | --- | --- |
 | Guest ELF | ET_DYN、PT_LOAD、动态表、基础 relocation | 完整依赖图、TLS segment、IFUNC、版本符号、unload |
 | A64 CPU | 整数/分支/访存和 fixture 所需 SIMD 子集 | 系统指令、signal 边界、完整常用 SIMD/atomic |
@@ -51,10 +51,10 @@
 | 代码执行 | 解释器 | 解释器 + SMC invalidation + tiered JIT |
 | target exam | R1-R8 | R1-R13 |
 
-当前 JNI 实现只覆盖 target R8 的 `JNI_OnLoad`、`RegisterNatives`、字符串、
-byte array、异常和静态 void 回调，不能作为完整 JNI 运行时。
+P0 前的 JNI 实现只覆盖 target R8 的 `JNI_OnLoad`、`RegisterNatives`、
+字符串、byte array、异常和静态 void 回调，不能作为完整 JNI 运行时。
 
-### 2.1 本次检查结论
+### 2.1 P0 前检查结论
 
 - 已按 `jni_env.h` 实测：JNIEnv 233 槽 = 4 reserved + 229 callable；
   JavaVM 8 槽 = 3 reserved + 5 callable。
@@ -86,7 +86,7 @@ byte array、异常和静态 void 回调，不能作为完整 JNI 运行时。
 
 以上修正只改统计和文档口径，不改变现有 R1-R8 fixture 语义。
 
-### 2.3 第二次代码状态检查
+### 2.3 P0 前第二次代码状态检查
 
 - `ElfImage` 仍使用函数内 `static next_generation`，必须迁到
   Session/ModuleRegistry，避免两个 Guest Session 的 module ID 相互影响。
