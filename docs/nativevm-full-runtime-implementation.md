@@ -464,9 +464,26 @@ ANativeWindow/ASurfaceTexture 的实际 buffer 由 UI/GPU capability bridge 提�
 3. **capability bridge**：需要 Surface、GL context、硬件、Binder 或系统服务
    句柄的能力，由 Guest shim 调 RuntimeService。
 
-#### 7.9.1 NDK 公共稳定库
+#### 7.9.1 Link stub、public allowlist 与 runtime availability
 
-常见 NDK public native libraries：
+系统库判断必须同时检查三个事实，不能只看名字：
+
+1. **NDK link stub**：`meta/system_libs.json` 和 sysroot 中是否存在。
+2. **device public allowlist**：目标设备
+   `/system/etc/public.libraries.txt` 及 system_ext/vendor/product 对应文件。
+3. **runtime availability**：库是否实际安装、是否 `nopreload`、是否位于 APEX、
+   Mainline module 或 OEM namespace。
+
+三者不是同一集合。能编译链接不等于目标设备一定存在；出现在
+`public.libraries.txt` 也不等于推荐 public API；实际存在私有库也不等于允许
+Guest 依赖。
+
+本地检查基线为 NDK 27.2.12479018；其 `meta/system_libs.json` 最大 API 为
+35。当前构建的 API 37 已额外读取 target emulator 的
+`/system/etc/public.libraries.txt`，不能把“NDK 当前最大 API 的清单”或某台
+设备的 allowlist 直接当成 API 37/OEM 永久全集。
+
+NDK system stubs 中常见库：
 
 ```text
 libc.so
@@ -484,6 +501,7 @@ libvulkan.so
 libmediandk.so
 libcamera2ndk.so
 libaaudio.so
+libamidi.so
 libOpenSLES.so
 libOpenMAXAL.so
 libneuralnetworks.so
@@ -491,6 +509,38 @@ libnativewindow.so
 libsync.so
 libbinder_ndk.so
 ```
+
+最小 API 与 app-facing 状态（以当前 NDK manifest 对照）：
+
+| 库 | 最小 API | 当前策略 |
+| --- | ---: | --- |
+| `libc/libm/libdl/liblog/libandroid/libjnigraphics/libz/libmediandk` | 21 | Guest ABI / capability |
+| `libEGL/libGLESv1_CM/libGLESv2/libGLESv3/libOpenMAXAL/libOpenSLES` | 21 | GPU/Multimedia bridge |
+| `libcamera2ndk.so` | 24 | Camera bridge |
+| `libvulkan.so` | 24 | GPU bridge |
+| `libaaudio.so` | 26 | Audio bridge |
+| `libnativewindow.so/libsync.so` | 26 | GraphicBuffer/fence bridge |
+| `libneuralnetworks.so` | 27 | NNAPI bridge |
+| `libamidi.so` | 29 | MIDI bridge |
+| `libbinder_ndk.so` | 29 | Guest Binder + 白名单 capability |
+
+API 37 emulator 的 public allowlist 还包含 `libicu.so`、`libicui18n.so`、
+`libicuuc.so`、`libnativehelper.so`、`libstdc++.so`、`libneuralnetworks.so`、
+`libRS.so`、`libwebviewchromium_plat_support.so` 和 HWASan runtime 等。
+其中：
+
+- `libicu*` 是公开 allowlist 库，但 NDK 没有提供完整通用 ICU app 头文件；
+  仅在 target APK 明确引用并完成符号/版本 census 后兼容。
+- `libnativehelper` 在 public allowlist 中，但不是通用 NDK 应用 API；默认不
+  主动暴露。
+- `libstdc++` 是历史兼容 stub，不能作为新 Guest C++ ABI。
+- `libneuralnetworks` 在设备清单中可能标记 `nopreload`，也可能由 Mainline
+  module/服务提供；不能假设已加载。
+- `libRS` 是 RenderScript 兼容面；target 不引用时不移植。
+- HWASan runtime 只属于 sanitizer/toolchain 运行面，不是普通业务依赖。
+
+`libc++.so`/`libc++_shared.so` 由 NDK/APK 提供，不属于 Android system
+library allowlist；Guest 必须使用自己的 Guest C++ runtime。
 
 “公共稳定库”表示普通 NDK app 可以链接，不表示这些库可以绕过 Guest VM
 直接执行。具体处理如下：
@@ -509,10 +559,14 @@ libbinder_ndk.so
 | `libmediandk.so` | MediaCodec/Buffer/Surface 经 RuntimeService |
 | `libcamera2ndk.so` | Camera 经 RuntimeService |
 | `libaaudio/OpenSLES/OpenMAXAL` | Audio 经 RuntimeService |
+| `libamidi.so` | MIDI 设备经 RuntimeService |
 | `libneuralnetworks.so` | NNAPI 经能力桥 |
 | `libnativewindow.so` | Guest 句柄 + Surface/GraphicBuffer bridge |
 | `libsync.so` | Guest fence 句柄 + 宿主 fence bridge |
 | `libbinder_ndk.so` | Guest BinderDomain；只开放白名单系统服务 |
+| `libicu*/libnativehelper.so` | public allowlist 兼容面；目标 APK 明确依赖时加入 compatibility matrix |
+| `libstdc++.so` | 历史兼容 stub，禁止作为新依赖 |
+| `libRS/libwebviewchromium_plat_support` | 默认不暴露，按 target 引用面扩展 |
 
 `libEGL/GLES/Vulkan/Media/Camera/Audio/Binder` 的宿主实现可能跨进程执行
 驱动或系统服务代码，这不是“把 Guest `.so` 交给宿主执行”。边界要求是：
@@ -529,7 +583,6 @@ libbinder_ndk.so
 ```text
 libart.so
 libandroid_runtime.so
-libnativehelper.so
 libnativeloader.so
 libbinder.so
 libutils.so
@@ -541,6 +594,10 @@ libhidlbase.so
 libselinux.so
 OEM/vendor private libraries
 ```
+
+`libnativehelper.so` 虽然不在“通用 NDK app API”推荐面，但确实出现在 API 37
+public allowlist 中；它属于 compatibility-only，不能与 `libart/libnativeloader`
+等完全私有库混为一类。
 
 `libcrypto.so`、`libssl.so` 即使出现在某些系统中，也不是稳定 NDK 公共 ABI，
 不能作为通用 Guest 依赖。优先让 APK 自带，或由 Guest runtime 提供兼容库。
@@ -580,6 +637,41 @@ APK lib/arm64-v8a module
 可以使用其公开 API 语义
 不能直接把宿主同名 .so 交给 Guest loader/CPU
 ```
+
+#### 7.9.4 public.libraries namespace
+
+Guest module registry 需要一份按目标设备/SDK 生成的 system library manifest：
+
+```text
+name
+library_path/namespace
+min_api
+nopreload
+public_headers
+guest_classification
+capability_backend
+```
+
+启动/安装阶段扫描：
+
+```text
+/system/etc/public.libraries.txt
+/system_ext/etc/public.libraries.txt
+/vendor/etc/public.libraries.txt
+/product/etc/public.libraries.txt
+```
+
+规则：
+
+- 每个文件必须按设备实际内容解析，不跨 OEM 写死；
+- 带 `64` 标记的库只用于 64-bit Guest；
+- `nopreload` 表示 public namespace 可加载，但不保证 preloaded；
+- public allowlist 只决定 library name 能否解析，不决定应使用 Guest shim、
+  API bridge 还是 private；
+- Guest `dlopen("libX.so")` 仍进入 Guest module registry，不能直接返回宿主
+  handle；
+- 设备不存在、namespace 未开放或 API level 不足时返回 Guest
+  `UnsatisfiedLinkError`/`ENOSYS`，并记录目标库和原因。
 
 ### 7.10 stack guard、fortify、异常与崩溃归因
 
@@ -1008,6 +1100,8 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 - libc++ allocation/thread/exception 基础面。
 - public NDK library shims：liblog/libandroid/libjnigraphics/libz/libEGL/
   libGLES/libvulkan/libmediandk/libaaudio 的符号是否存在正确分类；
+- public.libraries.txt 的设备解析：64/nopreload/namespace、缺失库和 API level
+  门槛；测试不得依赖 `/system/lib64` 一定有文件；
 - 私有平台库被 `DT_NEEDED` 引用时必须进入显式 compatibility 报告，不能悄然
   落到宿主 namespace。
 
@@ -1137,7 +1231,8 @@ DexVmNativeSmc
 交付：
 
 - 新 JNI slot manifest；
-- Bionic symbol census；
+- Bionic symbol census（`system_libs.json` + public headers + target device
+  API 37 + system/system_ext/vendor/product `public.libraries.txt`）；
 - A64 instruction/system-register census；
 - target APK undefined-symbol 报告；
 - GuestThread/ProcessDomain 所有权设计冻结。
@@ -1147,6 +1242,8 @@ DexVmNativeSmc
 
 - 当前 R1-R8 不回归；
 - 所有缺失符号有明确 owner/task。
+- `libamidi`、`libicu`、`libnativehelper`、`libstdc++` 等非默认库有明确的
+  public/private/legacy 分类，不能默默暴露给 Guest。
 
 ### P1：GuestThread 与 TLS
 
