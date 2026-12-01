@@ -49,6 +49,38 @@
 当前 JNI 实现只覆盖 target R8 的 `JNI_OnLoad`、`RegisterNatives`、字符串、
 byte array、异常和静态 void 回调，不能作为完整 JNI 运行时。
 
+### 2.1 本次检查结论
+
+- 已按 `jni_env.h` 实测：JNIEnv 233 槽 = 4 reserved + 229 callable；
+  JavaVM 8 槽 = 3 reserved + 5 callable。
+- 当前 Guest JNI 仅安装 15 个 JNIEnv 槽，缺口 218 个 callable 槽。
+- 当前 A64 CPU 没有 `SVC` dispatcher、Guest signal、IFUNC/RELR/版本符号和
+  translation cache。
+- 当前 pthread 只有 mutex no-op/shim 与 key/value，没有真正的 GuestThread、
+  futex wait queue、condition/rwlock/barrier 和 carrier 饥饿处理。
+- 当前 TLS 是单 CPU 的 `TPIDR_EL0` 槽，不是每线程 Bionic TLS block。
+- 当前 target exam 固定 8 轮；注册 native 报告只统计 `jni_native_fn`，需要
+  同时统计 `guest_native_pc`。
+- 当前 target exam 表实际路径是
+  `app/src/main/cpp/tests/target_exam_table.h`，不是只写 `tests/...`。
+
+这些检查项已纳入下面的文件结构、阶段任务和验收矩阵。
+
+### 2.2 实施前必须同步修正的考卷代码
+
+当前仍存在少量与新执行路径不一致的注释/统计，实施 R9-R13 时一并修正：
+
+- `app/src/main/cpp/tests/target_exam_table.h` 仍写“依赖链 dlopen”；
+- `app/src/main/cpp/jni/contract/exam_entrypoints.inc` 仍写“native 派发钩子”、
+  “设备钩子”和“dlopen”；
+- `CountRegisteredNatives` 与报告列表只检查 `jni_native_fn`，必须加入
+  `guest_native_pc`；
+- `target_exam_smoke.cc`、`exam_entrypoints.inc` 和 `target_exam_tests.sh`
+  仍固定 R1-R8；
+- target-app 说明中的历史 dlopen 记录只能保留为历史验收，不得描述当前设备路径。
+
+以上修正只改统计和文档口径，不改变现有 R1-R8 fixture 语义。
+
 ## 3. 强制不变量
 
 ### 3.1 执行隔离
@@ -218,6 +250,41 @@ GuestThreadManager 执行。
 GuestTask 负责调度状态，GuestThread 负责 native ABI 身份；两者通过稳定 TID
 绑定。阻塞的 pthread 操作进入 wait queue 或 FutexTable，不阻塞所有 GuestTask。
 
+### 6.4 A64 指令与系统寄存器完整性
+
+“完整 Bionic/JNI”还要求目标 native 库的指令面足够完整。P0 必须生成 A64
+instruction census，覆盖：
+
+- 整数算术、逻辑、移位、位域、乘除、条件选择；
+- 分支、link、return、indirect branch；
+- load/store 标量、pair、register offset、unscaled、pre/post-index；
+- exclusive/acquire-release atomic 与 memory ordering；
+- SIMD/FP 标量、向量、转换、比较、shuffle、reduce；
+- SIMD load/store multiple、structure load/store；
+- PAC/authentication 与 pointer tagging；
+- `MRS/MSR`：`TPIDR_EL0`、`TPIDRRO_EL0`、`CNTVCT_EL0`、`CNTFRQ_EL0`、
+  `FPCR/FPSR`、`NZCV`；
+- barrier、cache maintenance、`DC ZVA`、`IC/DC` 操作；
+- `SVC`、`HINT`、`YIELD`、`WFE/SEV`、`NOP/BRK`。
+
+向量寄存器不能只保留低 128 位，还需支持 target 库实际使用的 `q/d/s/h/b`
+视图和 lane 操作。crypto 扩展按 target census 开启，未覆盖时产生 Guest
+`SIGILL`，不能 no-op。
+
+### 6.5 Carrier 饥饿与大线程数
+
+Guest pthread 不得简单一对一占用宿主 carrier，否则多个 Guest 线程阻塞在
+futex/IO 时会耗尽 carrier。策略：
+
+- runnable GuestThread 绑定 carrier；
+- futex/IO/cond/join wait 释放 carrier；
+- 阻塞 syscall 进入 IOReactor 或同步 native wait 分类；
+- Carrier 数量按 runnable + pinned native 扩容，不按 GuestThread 总数扩容；
+- `@CriticalNative`/不可中断 native frame 标记 pin，避免误切换；
+- 超过线程预算返回 Guest `EAGAIN`，不静默降低并发语义。
+
+验收加入“32 个 GuestThread、8 个 carrier、mutex/futex/cond 混合等待”压力用例。
+
 ## 7. Syscall 与 Bionic
 
 ### 7.1 统一入口
@@ -289,7 +356,20 @@ send/recv、sendmsg/recvmsg、shutdown、setsockopt/getsockopt、poll/epoll。
 底层可使用宿主内核 socket，但 Guest 看到的是 Guest FD 和 Guest address；
 宿主 fd 不直接暴露。DNS、TLS 等高层能力继续通过 RuntimeService。
 
-### 7.5 libc++
+### 7.5 libm
+
+`libm` ABI 必须覆盖 target 引用面：
+
+- `float/double/long double` 基础函数和 rounding modes；
+- `fenv`、异常标志、`feclearexcept/fetestexcept`；
+- complex arithmetic；
+- `nextafter/remquo/fma` 等 IEEE 754 特例；
+- Bionic 的 `__math_*` 内部符号按 target census 映射；
+- arm64 `rint/nearbyint` 与 FPCR 舍入模式一致。
+
+数学库测试使用边界值、NaN/Inf、signed zero 和不同 FPCR rounding mode 差分。
+
+### 7.6 libc++
 
 优先提供 Guest `libc++_shared.so` ABI：
 
@@ -302,6 +382,40 @@ send/recv、sendmsg/recvmsg、shutdown、setsockopt/getsockopt、poll/epoll。
 - exception unwinding 与 Guest signal/stack frame 协作。
 
 禁止把宿主 `libc++_shared.so` 映射给 Guest 执行。
+
+### 7.7 动态链接器完整性
+
+Guest ELF loader 除现有 PT_LOAD/RELA 外还需补齐：
+
+- `SYSV DT_HASH` 与 `DT_GNU_HASH`，保持 symbol lookup 语义；
+- `DT_VERSYM/DT_VERNEED/DT_VERDEF` 版本化符号；
+- symbol visibility、binding、weak/global/local、common symbol；
+- `DT_RELR`、`R_AARCH64_IRELATIVE`、IFUNC resolver；
+- `PT_TLS`、TLS relocation 和 module ID/dtv；
+- `PT_GNU_RELRO` 的 guest 只读保护；
+- `DT_RPATH/DT_RUNPATH` 的 Guest namespace 解析；
+- `RTLD_LOCAL/GLOBAL/NOLOAD`、dependency refcount；
+- constructor/destructor 依赖先于本模块；
+- `dl_iterate_phdr`、`dladdr`、`dlinfo/dmopen` 所需的 Guest module 元数据。
+
+缺少版本或 hash 支持时，不能仅按未版本化字符串猜测符号；必须明确报告
+missing version 或 malformed ELF。
+
+### 7.8 liblog/libandroid/平台 ABI
+
+除 libc/libm/libdl/libc++ 外，target ABI manifest 还需覆盖：
+
+- `__android_log_*`、`__android_log_buf_*`、log priority/tag；
+- `android_get_device_api_level`；
+- `android_set_abort_message`；
+- `AAssetManager_*`、`AAsset_*` 的 Guest APK asset 读取；
+- `ANativeWindow_*`、`ASurfaceTexture_*` 的 capability bridge；
+- `__system_property_get/find/read_callback` 的 Guest property view；
+- `android_getaddrinfo`/network glue 若 target 实际引用；
+- `libjnigraphics` 的 bitmap 访问边界。
+
+ANativeWindow/ASurfaceTexture 的实际 buffer 由 UI/GPU capability bridge 提供，
+但句柄、生命周期和错误码必须由 GuestProcessDomain 管理。
 
 ## 8. Guest JNI 全 API
 
@@ -322,6 +436,18 @@ JNIInvokeInterface: 8 slots
 ```
 
 当前手工安装 15 个 JNIEnv 槽，必须改成表驱动。
+
+此外还要实现 JNI native library 可 `dlsym` 到的导出入口：
+
+```text
+JNI_GetDefaultJavaVMInitArgs
+JNI_CreateJavaVM
+JNI_GetCreatedJavaVMs
+```
+
+`JNI_CreateJavaVM` 在已有 Guest Session 内默认返回 `JNI_EEXIST`；独立子进程
+场景可创建 Guest VM 实例。`JavaVMInitArgs`、`JavaVMOption` 和 ignore flags
+必须按 Android JNI 语义解析，不能暴露宿主 `JavaVM*`。
 
 ### 8.2 自动安装
 
@@ -391,6 +517,45 @@ struct GuestJniSlot {
 `JNIEnvExt*`、`jmethodID` 指针或宿主 C++ 函数地址直接暴露给 Guest。
 Guest JNIEnv 表只包含不可伪造的 Guest thunk token。
 
+所有 Guest 指针参数都必须经 GuestAddressSpace 拷贝/校验后再交给内部实现：
+`JNINativeMethod[]`、`jvalue[]`、`va_list`、`JNIEnv*`、数组数据、direct
+buffer 和 `JNIInvokeInterface` option struct 都不得直接 `reinterpret_cast`
+成宿主可解引用指针。
+
+### 8.7 GC、safepoint 与线程状态
+
+完整 JNI 必须和当前 GC 共同工作，不能只在单线程测试中通过。
+
+```text
+GuestThreadState
+  kRunnable
+  kBlocked
+  kInNative
+  kInCritical
+  kWaitingForMonitor
+  kTerminated
+```
+
+要求：
+
+- interpreter 在分配、JNI external call、back-edge 和可能阻塞点进入 safepoint；
+- JIT 在 block entry、allocation、external call、back-edge 放置 safepoint；
+- `GetPrimitiveArrayCritical/GetStringCritical` 增加 pin 计数；
+- `RegisterNativeAllocation/RegisterNativeFree` 进入 Guest Heap 记账；
+- local/global/weak JNI ref 是精确 GC root；
+- direct buffer 记录 Guest backing/external memory 生命周期；
+- 进入 `kInNative` 的线程状态、栈顶和 JNIEnv 可被 stop-the-world 扫描；
+- blocked/futex 线程不阻止 GC 完成；
+- thread detach/exit 必须先撤销 local ref、monitor、critical pin 和 native allocation。
+
+新增测试：
+
+- native 持 GlobalRef 期间触发 GC，对象不回收；
+- Critical pin 期间 GC 不改 backing；
+- native allocation 超阈值触发 GC；
+- N 个 GuestThread 同时分配/等待并做 stop-the-world；
+- JIT safepoint 上触发 GC 后恢复 Guest PC/寄存器一致。
+
 ## 9. Guest Signal
 
 ### 9.1 状态
@@ -452,6 +617,18 @@ JIT 快速路径若直接访问 Guest backing memory，必须安装受控宿主 
 
 纯解释器路径应优先使用显式页表检查，减少宿主 signal。
 
+### 9.5 宿主 signal 冲突约束
+
+Android 宿主 app 可能已有其他 signal handler。实现必须：
+
+- 使用 `sigaction` 保存旧 handler，只在 VM 活动线程/地址范围接管；
+- handler 内只做 async-signal-safe 操作，不分配、不 log、不持普通 mutex；
+- 通过 `thread_local GuestThread*` 或等价快速映射定位 Guest 上下文；
+- 非 Guest PC 故障链回旧 handler 或显式 VM crash；
+- 不把宿主 JIT 自身 SIGSEGV/SIGILL 误判为 Guest signal；
+- 对实时信号保持排队，对普通 POSIX signal 保持标准合并语义；
+- Guest signal handler 运行期间嵌套故障按 Guest mask 和 SA_NODEFER 处理。
+
 ## 10. 自修改代码
 
 ### 10.1 Code region
@@ -484,6 +661,8 @@ Guest Store / memcpy / mprotect / mmap
 
 - 写跨页时逐页失效；
 - 写入当前正在执行的 translation block 也要失效；
+- Bionic 的 `memcpy/memmove/memset`、`read/recv/ioctl` 写 Guest buffer、
+  JNI `Set*ArrayRegion` 和 direct buffer 写入都必须经过同一 guarded write；
 - `mprotect` 改变可写/可执行语义时更新 Guest page metadata；
 - `__clear_cache` 至少完成 translation invalidation，并记录 Guest cache maintenance；
 - 不因失效清理整张 cache，只清理受影响 block。
@@ -554,6 +733,10 @@ target-app/src/main/java/com/coke/nativevm/
   NativeJitSmcProbe.java
 ```
 
+Java probe 最终编译进 target APK 的 dex；owner descriptor 由
+`target_exam_table.h` 显式列出。不得给 APK 增加“测试注册表”或按类名
+特判产品行为。
+
 不增加 in-APK 分发注册表；沿用现有 owner descriptor + 方法名 + JNI 签名选择。
 
 ### 12.2 新增 native 源码
@@ -566,6 +749,9 @@ target-app/src/main/cpp/probes/
   jni_matrix_probe.cpp
   jit_smc_probe.cpp
 ```
+
+CMake 必须生成 arm64-v8a probe `.so` 并打入 APK；x86_64 产物只用于普通
+设备/构建兼容，不由当前 Guest Native VM 执行。
 
 每个 probe 返回 64-bit 结果位图：
 
@@ -645,8 +831,8 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 - Attach/Detach/GetEnv；
 - weak/global/local ref 生命周期。
 
-`FatalError` 和 `DestroyJavaVM` 在隔离的 Guest session/thread 中测试，避免
-破坏主考卷。
+`FatalError` 和 `DestroyJavaVM` 在独立的 GuestProcessDomain 子进程/会话中
+测试，避免破坏主考卷；测试记录子进程预期退出码，不把宿主 app 进程杀掉。
 
 ### 12.7 R13 JIT/SMC
 
@@ -664,15 +850,26 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 
 ### 12.8 考卷编排
 
-更新：
+更新以下精确位置：
 
 ```text
-tests/target_exam_table.h
+app/src/main/cpp/tests/target_exam_table.h
+app/src/main/cpp/tests/core/target_exam_smoke.cc
 app/src/main/cpp/jni/contract/exam_entrypoints.inc
 tools/target_exam_tests.sh
 ```
 
 从固定 `1..8` 改为 `1..13`，每轮保留独立 PASS/FAIL 和诊断日志。
+
+当前 native 注册报告只检查 `jni_native_fn`；新轮次必须同时统计：
+
+```text
+jni_native_fn != nullptr
+  OR guest_native_pc != 0
+```
+
+否则 Guest PC 注册会被错误显示为 0。R8 现有报告和 R12 全矩阵都要修正这个
+统计口径。
 
 新增日志 tag：
 
@@ -693,6 +890,7 @@ DexVmNativeSmc
 
 - 新 JNI slot manifest；
 - Bionic symbol census；
+- A64 instruction/system-register census；
 - target APK undefined-symbol 报告；
 - GuestThread/ProcessDomain 所有权设计冻结。
 
@@ -710,11 +908,13 @@ DexVmNativeSmc
 - TLS/TPIDR_EL0/errno；
 - pthread 基础 API；
 - JNI attach/detach。
+- carrier release/pin 与阻塞操作路由。
 
 门槛：
 
 - R10 pthread/TLS host 版先通过；
 - 多线程 JNI local frame 隔离。
+- 阻塞线程不耗尽 carrier。
 
 ### P2：Syscall、Bionic、Guest dl*
 
@@ -738,12 +938,14 @@ DexVmNativeSmc
 - Guest va_list；
 - 全 Call/Field/Array/String/Ref/Monitor/Buffer；
 - CheckJNI 诊断。
+- JNI root、critical pin 和 native allocation 的 GC 接线。
 
 门槛：
 
 - ABI offset 扫描零差异；
 - R12 全部 callable 槽覆盖；
 - 不可在调用槽中看到宿主函数指针。
+- stop-the-world + JNI critical/native allocation 压测通过。
 
 ### P4：Signal
 
@@ -783,6 +985,7 @@ DexVmNativeSmc
 - W^X cache；
 - tiering 和 deopt；
 - JIT 诊断/关闭开关。
+- GC/signal safepoint 与精确 Guest PC 恢复。
 
 门槛：
 
@@ -843,6 +1046,8 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 | JNI | target subset / full matrix |
 | Bionic | core / file / net / libc++ |
 | Memory | interpreter / JIT fault router |
+| GC | idle / allocation stress / stop-the-world |
+| Host signals | no handler / preinstalled handler / chained handler |
 
 ### 14.4 质量门槛
 
