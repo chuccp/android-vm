@@ -96,6 +96,17 @@ byte array、异常和静态 void 回调，不能作为完整 JNI 运行时。
 - target exam 脚本仍固定 `1..8`、device 超时固定 300 秒；R9-R13 需要每轮
   独立 timeout 和总超时。
 
+### 2.4 整体检查补充项
+
+- 必须加入 Android 15+ 的 16 KB page-size 兼容，不能固定 4 KB。
+- Bionic struct 布局要按 Guest API level/ABI 冻结，不能复用宿主结构体直接
+  reinterpret。
+- ELF binding 要明确 eager/lazy 和 symbol interposition 规则。
+- JIT atomic memory model 需要 Guest exclusive monitor；解释器/JIT 不能只把
+  exclusive load/store 当普通 load/store。
+- 所有 ABI 清单应机器生成并接入 CI，防止手工漂移。
+- JNI/ELF/A64/syscall 需要 fuzz/stress，不把 target fixture 全绿当作完整覆盖。
+
 ## 3. 强制不变量
 
 ### 3.1 执行隔离
@@ -313,6 +324,30 @@ futex/IO 时会耗尽 carrier。策略：
 - Guest 返回地址、PAC、BTI landing pad 和 host JIT cache 地址必须分离。
 - Host sanitizer 的 TLS、shadow memory、signal handler 不能被 Guest 观察。
 
+### 6.7 Exclusive monitor 与内存模型
+
+Guest atomic 必须跨 GuestThread 保持一致：
+
+```text
+GuestExclusiveMonitor
+  owner_tid
+  address
+  size
+  generation
+```
+
+- `LDXR/LDAXR` 建立 exclusive reservation；
+- `STXR/STLXR` 只在 reservation 仍有效时成功；
+- 普通 store、other thread write、context switch、signal delivery 和 JIT
+  invalidation 都按架构规则清除相关 reservation；
+- `CLREX` 显式清除；
+- `DMB/DSB/ISB` 映射到正确的 host memory/cache barrier；
+- `LDAPR/LDADD/LDCLR/SWP/CAS` 等 armv8.1+ atomic 必须按 target census 支持；
+- Guest 解释器与 JIT 共享同一内存模型，不允许 JIT 为性能弱化 acquire/release。
+
+测试包含多线程 spinlock、CAS、seqlock、message queue 和 context switch
+打断 exclusive 的 case。
+
 ## 7. Syscall 与 Bionic
 
 ### 7.1 统一入口
@@ -429,11 +464,18 @@ Guest ELF loader 除现有 PT_LOAD/RELA 外还需补齐：
 - `PT_GNU_RELRO` 的 guest 只读保护；
 - `DT_RPATH/DT_RUNPATH` 的 Guest namespace 解析；
 - `RTLD_LOCAL/GLOBAL/NOLOAD`、dependency refcount；
+- `DT_BIND_NOW`、`DT_FLAGS/DT_FLAGS_1`（NODELETE/INITFIRST/GROUP 等）；
+- `DT_PLTGOT`、PLT lazy binding 与 symbol interposition 顺序；
 - constructor/destructor 依赖先于本模块；
 - `dl_iterate_phdr`、`dladdr`、`dlinfo/dmopen` 所需的 Guest module 元数据。
 
 缺少版本或 hash 支持时，不能仅按未版本化字符串猜测符号；必须明确报告
 missing version 或 malformed ELF。
+
+Guest loader 默认优先 correctness：若 target 需要 lazy binding side effect，
+再实现 PLT resolver；不能让“先 eager 绑定”改变 IFUNC、constructor 或
+interposition 可观察顺序。`GNU_RELRO`、BSS、segment flags 和 `p_align` 必须
+按 Guest page-size policy 处理。
 
 ### 7.8 liblog/libandroid/平台 ABI
 
@@ -699,6 +741,36 @@ last JNI function
 last syscall
 JIT block id + guest PC map
 ```
+
+### 7.11 Page size 与 Bionic 结构体 ABI
+
+GuestProcessDomain 必须记录 target ABI/API/page-size，而不是直接使用宿主
+`sizeof(struct)`：
+
+- 4 KB、16 KB 和后续 64 KB Guest page-size；
+- ELF `p_align`、segment padding、`mmap` 返回对齐和 BSS 清零；
+- `getpagesize`、`sysconf(_SC_PAGESIZE)`；
+- relro/guard/JIT cache 和 code page 失效粒度；
+- `.so` 的 LOAD alignment 至少满足目标 page-size；
+- APK native library 的 alignment 诊断。
+
+结构体 ABI 由 `guest_abi_<api>_arm64.h` 冻结，至少包括：
+
+```text
+stat/lstat/fstat
+dirent
+pollfd
+sigaction/siginfo/ucontext/stack_t
+pthread_attr/mutex/cond/rwlock/barrier
+jmp_buf
+iovec/msghdr
+sockaddr_storage
+FILE 的 opaque 表示
+```
+
+不能把 Guest pointer 强制 cast 成宿主 struct。所有 syscall/JNI 边界都经过
+layout encode/decode；targetSdk/API level 影响的行为由 GuestProcessDomain
+固定版本决定，不能随宿主 API 漂移。
 
 ## 8. Guest JNI 全 API
 
@@ -1102,6 +1174,9 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
   libGLES/libvulkan/libmediandk/libaaudio 的符号是否存在正确分类；
 - public.libraries.txt 的设备解析：64/nopreload/namespace、缺失库和 API level
   门槛；测试不得依赖 `/system/lib64` 一定有文件；
+- Guest page size 4 KB/16 KB、`getpagesize/sysconf`、ELF `p_align` 和 mmap 对齐；
+- Guest `stat/dirent/sigaction/ucontext/pthread_*` struct layout；
+- ELF eager/lazy binding、IFUNC 和 symbol interposition；
 - 私有平台库被 `DT_NEEDED` 引用时必须进入显式 compatibility 报告，不能悄然
   落到宿主 namespace。
 
@@ -1166,6 +1241,9 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 - 当前 block 自修改；
 - mprotect 后再写；
 - `__clear_cache`；
+- exclusive monitor 在 context switch、signal、普通 store 和 JIT code flush
+  后的失效；
+- acquire/release/DMB/DSB/ISB 跨 GuestThread 可见性；
 - 未识别指令退出 JIT 并产生 Guest SIGILL；
 - JIT 关闭时解释器结果仍然一致。
 
@@ -1237,6 +1315,7 @@ DexVmNativeSmc
 - target APK undefined-symbol 报告；
 - GuestThread/ProcessDomain 所有权设计冻结。
 - `ElfImage` generation 和 GuestAddressSpace metadata 迁入 Session 所有权。
+- machine-readable ABI manifests 生成器。
 
 门槛：
 
@@ -1270,6 +1349,7 @@ DexVmNativeSmc
 - FD/VFS/Futex/mmap；
 - Bionic symbol manifest；
 - Guest module dependency graph 和 dlopen/dlsym/dladdr。
+- 4 KB/16 KB page policy 和 Guest API struct layout。
 
 门槛：
 
@@ -1334,6 +1414,7 @@ DexVmNativeSmc
 - JIT 诊断/关闭开关。
 - GC/signal safepoint 与精确 Guest PC 恢复。
 - x18/TPIDR_EL0/FPCR host ABI 隔离。
+- exclusive monitor/atomic memory model。
 
 门槛：
 
@@ -1399,6 +1480,8 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 | Process | single / fork+exec / posix_spawn |
 | Unwind | C++ throw / longjmp / backtrace / fatal tombstone |
 | JIT host ABI | x18 preserved / virtual TPIDR_EL0 / FPCR isolated |
+| Page size | 4 KB / 16 KB / target ELF alignment |
+| Guest ABI layout | target API / targetSdk struct and time_t |
 
 ### 14.4 质量门槛
 
@@ -1410,6 +1493,7 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 - fork/exec 子域和主域模块 generation/JNI ref/FD 不串扰。
 - C++ exception、longjmp 和 Guest tombstone 帧可归因到 module-relative PC。
 - target-app 每一轮都有独立 sentinel 和失败码。
+- generated manifest 与 NDK、target device、public.libraries 和 APK 实际内容一致。
 
 ## 15. 交付物
 
@@ -1431,6 +1515,7 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 - signal ABI 和 fault routing 说明；
 - JIT IR/缓存/SMC 说明；
 - target exam R9-R13 失败码表；
+- generated native platform/JNI/Bionic/A64/ABI-layout manifests；
 - 未支持 ABI/符号清单。
 
 ## 16. 风险与边界
@@ -1451,7 +1536,61 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 - 不伪造 TEE、硬件证明或真实系统服务权限；
 - 不用包名、类名或 fixture 名称做业务特判。
 
-## 17. 完成定义
+## 17. 机器可读清单与持续 ABI 审计
+
+不能靠手写文档维护 JNI/ELF/Bionic 全覆盖。固定产物：
+
+```text
+native_platform_manifest.json
+  device API, ABI, page size, public.libraries entries
+
+bionic_symbols.generated.def
+  library, symbol, version, min_api, classification
+
+jni_slots.generated.inc
+  JNIEnv/JavaVM offset, name, signature, callable/reserved
+
+guest_abi_layout_arm64.json
+  struct sizes/offsets by guest API level
+
+a64_instruction_census.json
+  fixture/device opcode and system instruction requirements
+
+target_native_requirements.json
+  target APK unresolved/versioned symbols, ABI and page alignment
+```
+
+生成/校验入口：
+
+```text
+tools/generate_native_manifests.sh
+tools/native_abi_audit.sh
+```
+
+CI 必须：
+
+1. 从 NDK `meta/system_libs.json` 生成 linkable system library 集；
+2. 从 target device public.libraries 生成 public namespace 集；
+3. 从 target APK 所有 arm64 ELF 生成 undefined/versioned symbol 集；
+4. 从 `jni.h` 生成 233/8 slot manifest；
+5. 检查 generated 文件与源码/设备基线一致；
+6. 对 target probe 执行 `llvm-readelf -d`、`llvm-nm -D` 和 alignment 检查；
+7. 如果 target 新增未分类符号，CI 失败而不是静默 ENOSYS。
+
+测试增加：
+
+- ELF/relocation/version parser fuzz；
+- A64 decoder fuzz + property tests；
+- JNI pointer/layout/ref fuzz；
+- syscall 参数越界、错误 errno、EINTR 测试；
+- SMC 随机写入/code epoch 测试；
+- 32 GuestThread + futex/IO + GC stress 30 分钟；
+- target APK 连续冷启动 10 次和会话反复加载/卸载。
+
+ASAN 轨覆盖 interpreter、VFS、JNI、GC，不做 JIT 可执行页的误报判断；JIT
+另用 guard-page、W^X、cache flush 和 differential 测试。
+
+## 18. 完成定义
 
 本阶段可标记完成的最低条件：
 
