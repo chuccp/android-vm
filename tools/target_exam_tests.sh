@@ -88,12 +88,19 @@ run_device() {
   "$ADB" -s "$DEVICE_SERIAL" install -r "$HOST_APK" >/dev/null
   "$ADB" -s "$DEVICE_SERIAL" logcat -c || true
   "$ADB" -s "$DEVICE_SERIAL" shell am force-stop com.dexvm.host
+  for _ in {1..20}; do
+    if ! "$ADB" -s "$DEVICE_SERIAL" shell pidof com.dexvm.host >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+  done
+  sleep 1
   local extra=""
   if [ -n "$ROUND_SEL" ]; then
     extra="--es exam_round $ROUND_SEL"
   fi
   # 宿主 assets copyAsset("target-app-debug.apk") -> files/ -> VM 引导
-  "$ADB" -s "$DEVICE_SERIAL" shell am start -n com.dexvm.host/.MainActivity \
+  "$ADB" -s "$DEVICE_SERIAL" shell am start -S -n com.dexvm.host/.MainActivity \
     --ez run_target_exam true $extra >/dev/null
 
   # 8 轮全卷（含 netty 服务 1s 自闭 / 协程 / 加固 .so）预计 ~1-3 分钟

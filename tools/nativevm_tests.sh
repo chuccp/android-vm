@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Guest Native Machine bootstrap tests.
-# P1 only: load and execute libhardened_payload.so through the in-tree ELF loader
-# and AArch64 interpreter. No host dlopen/dlsym is used for the Guest ELF.
+# Guest Native Machine baseline tests: generated ABI manifests, session-owned
+# module metadata, ELF loading and AArch64 execution. Guest ELF never uses host
+# dlopen/dlsym.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,6 +30,9 @@ if rg -n '\b(dlopen|dlsym)\s*\(' "$CPP/nativevm"; then
   exit 1
 fi
 echo "PASS: nativevm source has no host dlopen/dlsym"
+
+echo "==== native ABI manifests ===="
+"$ROOT/tools/native_abi_audit.sh"
 
 echo "==== compile nativevm payload smoke ===="
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -79,4 +82,4 @@ echo "==== execute payload through guest VM ===="
 echo "==== load payload+fixture module graph ===="
 "$OUT/fixture_load_smoke" "$PAYLOAD" "$FIXTURE"
 
-echo "NATIVEVM P1 TESTS ALL PASS"
+echo "NATIVEVM BASELINE + P0 TESTS ALL PASS"

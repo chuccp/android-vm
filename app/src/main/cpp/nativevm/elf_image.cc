@@ -198,7 +198,12 @@ std::unique_ptr<ElfImage> ElfImage::Load(
     const std::vector<uint8_t>& bytes,
     const std::string& guest_path,
     const std::map<std::string, uint64_t>& external_symbols,
+    uint32_t generation,
     std::string* error) {
+  if (generation == 0) {
+    if (error != nullptr) *error = "nativevm: module generation is zero";
+    return nullptr;
+  }
   ParsedElf parsed = ParseHeaders(bytes, error);
   if (parsed.image_max == 0) return nullptr;
   const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
@@ -213,7 +218,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   }
   void* mapping = address_space.Reserve(
       static_cast<size_t>(image_end - image_start), PROT_READ | PROT_WRITE,
-      guest_path, error);
+      guest_path, error, GuestMemoryKind::kModuleImage, generation,
+      static_cast<size_t>(page_size));
   if (mapping == nullptr) return nullptr;
 
   auto image = std::unique_ptr<ElfImage>(new ElfImage());
@@ -221,8 +227,7 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   image->base_ = reinterpret_cast<uintptr_t>(mapping);
   image->load_bias_ = image->base_ - static_cast<uintptr_t>(image_start);
   image->mapped_size_ = static_cast<size_t>(image_end - image_start);
-  static uint32_t next_generation = 1;
-  image->generation_ = next_generation++;
+  image->generation_ = generation;
 
   for (const ProgramHeader& header : parsed.programs) {
     if (header.type != kPtLoad) continue;

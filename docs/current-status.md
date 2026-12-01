@@ -97,6 +97,7 @@ tools/jni_shell_tests.sh
 tools/render_tests.sh
 tools/hygiene_tests.sh
 tools/runtime_coverage_tests.sh
+tools/native_abi_audit.sh
 
 UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
 TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
@@ -114,6 +115,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
+| `tools/native_abi_audit.sh` | PASS；JNI 233+8、target 55 undefined、0 unresolved |
 | target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
@@ -123,6 +125,8 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 
 - 完整 Bionic、pthread/TLS、signal、JNI 全表、SMC/JIT 和 target R9-R13 的
   实施顺序见 [完整平台运行时实施文档](nativevm-full-runtime-implementation.md)。
+- 完整平台 P0 已完成：generated JNI/Bionic/A64/target/ABI manifests、
+  `tools/native_abi_audit.sh`、Session-owned module generation。下一步 P1。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   signal、JIT、自修改代码和全部 JNI API。

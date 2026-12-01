@@ -84,6 +84,7 @@ class GuestNativeRuntime {
   std::map<uint32_t, uint64_t> pthread_specifics_;
   A64Cpu::ExternalCall external_fallback_;
   uint64_t next_external_token_ = kExternalThunkBase + 0x10001;
+  uint32_t next_module_generation_ = 1;
   uint32_t next_pthread_key_ = 0;
   uint64_t guest_errno_ = 0;
   uint64_t guest_java_vm_ = 0;

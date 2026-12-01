@@ -1,6 +1,7 @@
 # Guest Native VM 完整平台运行时实施文档
 
-> 状态：实施设计，先写文档，尚未开始对应代码改动  
+> 状态：P0 机器可读 ABI 清单、审计入口和 Session-owned module generation 已实现；
+> 下一步 P1 GuestThread/TLS。
 > 日期：2026-12-01  
 > 当前基线：[current-status.md](current-status.md)  
 > 目标：在现有 Guest Native VM 首版上实现完整 Bionic ABI、pthread/TLS、
@@ -1407,7 +1408,7 @@ DexVmNativeSmc
 
 ## 13. 实施顺序
 
-### P0：基线与 ABI 清单
+### P0：基线与 ABI 清单（已完成，2026-12-01）
 
 交付：
 
@@ -1426,6 +1427,24 @@ DexVmNativeSmc
 - 所有缺失符号有明确 owner/task。
 - `libamidi`、`libicu`、`libnativehelper`、`libstdc++` 等非默认库有明确的
   public/private/legacy 分类，不能默默暴露给 Guest。
+
+2026-12-01 P0 实测结果：
+
+```text
+NDK                                     28.2.13676358
+NDK stub API                            35
+device                                  emulator-5554 API 37
+JNIEnv slots                            233 (4 reserved + 229 callable)
+JavaVM slots                            8 (3 reserved + 5 callable)
+target arm64 modules                    2
+target unique undefined symbols         55
+target unresolved symbols               0
+target LOAD alignment                   0x4000
+target instructions                     34,853
+target unique A64 mnemonics             115
+Guest ABI layout probe                  available (API 35, 4 KB page)
+session module generation               first=1, second=2, new session=1
+```
 
 ### P1：GuestThread 与 TLS
 
@@ -1648,22 +1667,22 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 不能靠手写文档维护 JNI/ELF/Bionic 全覆盖。固定产物：
 
 ```text
-native_platform_manifest.json
+build/native-manifests/native_platform_manifest.json
   device API, ABI, page size, public.libraries entries
 
-bionic_symbols.generated.def
+build/native-manifests/bionic_symbols.generated.tsv
   library, symbol, version, min_api, classification
 
-jni_slots.generated.inc
+build/native-manifests/jni_slots.generated.inc
   JNIEnv/JavaVM offset, name, signature, callable/reserved
 
-guest_abi_layout_arm64.json
+build/native-manifests/guest_abi_layout_arm64.json
   struct sizes/offsets by guest API level
 
-a64_instruction_census.json
+build/native-manifests/a64_instruction_census.json
   fixture/device opcode and system instruction requirements
 
-target_native_requirements.json
+build/native-manifests/target_native_requirements.json
   target APK unresolved/versioned symbols, ABI and page alignment
 ```
 

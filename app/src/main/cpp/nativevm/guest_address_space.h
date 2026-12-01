@@ -7,10 +7,23 @@
 
 namespace dexvm::nativevm {
 
+enum class GuestMemoryKind {
+  kGeneric,
+  kStack,
+  kHeap,
+  kModuleImage,
+  kIo,
+  kJitMetadata,
+  kGuard,
+};
+
 struct GuestRange {
   uintptr_t begin = 0;
   uintptr_t end = 0;
   int protection = 0;
+  GuestMemoryKind kind = GuestMemoryKind::kGeneric;
+  size_t page_size = 0;
+  uint32_t generation = 0;
   std::string name;
 };
 
@@ -18,6 +31,9 @@ struct GuestMapping {
   void* base = nullptr;
   size_t size = 0;
   int protection = 0;
+  GuestMemoryKind kind = GuestMemoryKind::kGeneric;
+  size_t page_size = 0;
+  uint32_t generation = 0;
   std::string name;
 };
 
@@ -29,9 +45,13 @@ class GuestAddressSpace {
   ~GuestAddressSpace();
 
   void* Reserve(size_t size, int protection, const std::string& name,
-                std::string* error);
+                std::string* error,
+                GuestMemoryKind kind = GuestMemoryKind::kGeneric,
+                uint32_t generation = 0, size_t page_size = 0);
   bool Register(uintptr_t begin, size_t size, int protection,
-                const std::string& name, std::string* error);
+                const std::string& name, std::string* error,
+                GuestMemoryKind kind = GuestMemoryKind::kGeneric,
+                uint32_t generation = 0, size_t page_size = 0);
   void Clear();
 
   bool Contains(uintptr_t address, size_t size = 1) const;

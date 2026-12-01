@@ -48,15 +48,26 @@ int main(int argc, char** argv) {
     std::cerr << "FAIL: payload load: " << payload.error << "\n";
     return 1;
   }
+  bool pass = true;
+  pass &= Check(runtime.image() != nullptr && runtime.image()->generation() == 1,
+                "first session module generation is 1");
   dexvm::nativevm::NativeLoadResult fixture =
       runtime.Load(fixture_elf, "/data/app/lib/arm64/libhardened_fixture.so",
                    true, true);
-  bool pass = true;
   pass &= Check(fixture.ok, fixture.ok ? "fixture loaded by guest ELF loader"
                                        : fixture.error);
   if (!fixture.ok) return 1;
+  pass &= Check(runtime.image() != nullptr && runtime.image()->generation() == 2,
+                "second module generation advances in-session");
   pass &= Check(!runtime.has_executable_guest_range(),
                 "payload+fixture have no executable guest mapping");
+  bool module_metadata_ok = true;
+  for (const auto& range : runtime.address_space().ranges()) {
+    if (range.kind != dexvm::nativevm::GuestMemoryKind::kModuleImage) continue;
+    module_metadata_ok &= range.generation != 0 && range.page_size != 0;
+  }
+  pass &= Check(module_metadata_ok,
+                "module ranges carry page size and generation metadata");
 
   dexvm::nativevm::GuestSymbol mix;
   dexvm::nativevm::GuestSymbol on_load_symbol;
@@ -97,5 +108,12 @@ int main(int argc, char** argv) {
                     (static_cast<uint32_t>(identity.value) == expected_identity ||
                      static_cast<uint32_t>(identity.value) == (expected_identity ^ 1u)),
                 "fixture c() executes dladdr/getpid identity path");
+
+  dexvm::nativevm::GuestNativeRuntime second_session;
+  dexvm::nativevm::NativeLoadResult second_payload =
+      second_session.Load(payload_elf, "/data/app/lib/arm64/libhardened_payload.so");
+  pass &= Check(second_payload.ok && second_session.image() != nullptr &&
+                    second_session.image()->generation() == 1,
+                "new session restarts module generation at 1");
   return pass ? 0 : 1;
 }

@@ -63,7 +63,8 @@ uint64_t GuestNativeRuntime::AllocateGuest(size_t size, size_t alignment,
   const size_t mapped_size =
       static_cast<size_t>((size + page_size - 1) & ~(page_size - 1));
   void* allocation = address_space_.Reserve(
-      mapped_size, PROT_READ | PROT_WRITE, "guest-heap", error);
+      mapped_size, PROT_READ | PROT_WRITE, "guest-heap", error,
+      GuestMemoryKind::kHeap);
   if (allocation == nullptr) return 0;
   const uint64_t address = reinterpret_cast<uint64_t>(allocation);
   allocations_[address] = mapped_size;
@@ -111,10 +112,16 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
                                           bool exported_initializers_only) {
   NativeLoadResult result;
   std::string error;
+  if (next_module_generation_ == 0) {
+    result.error = "nativevm: module generation exhausted";
+    return result;
+  }
+  const uint32_t generation = next_module_generation_;
   std::map<std::string, uint64_t> external = external_symbols_;
   for (const auto& entry : exports_) external[entry.first] = entry.second.address;
   std::unique_ptr<ElfImage> image =
-      ElfImage::Load(address_space_, elf, guest_path, external, &error);
+      ElfImage::Load(address_space_, elf, guest_path, external, generation,
+                     &error);
   if (image == nullptr) {
     result.error = std::move(error);
     return result;
@@ -148,6 +155,8 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
     exports_[symbol.first] = symbol.second;
   }
   modules_.push_back(std::move(image));
+  next_module_generation_ =
+      generation == std::numeric_limits<uint32_t>::max() ? 0 : generation + 1;
   result.ok = true;
   return result;
 }
@@ -190,7 +199,8 @@ uint64_t GuestNativeRuntime::RegisterExternalThunk(
 bool GuestNativeRuntime::AllocateStack(std::string* error) {
   if (stack_ready_) return true;
   void* stack = address_space_.Reserve(kGuestStackSize, PROT_READ | PROT_WRITE,
-                                       "guest-stack", error);
+                                       "guest-stack", error,
+                                       GuestMemoryKind::kStack);
   if (stack == nullptr) return false;
   if (!cpu_.SetStack(reinterpret_cast<uintptr_t>(stack), kGuestStackSize, error)) {
     return false;

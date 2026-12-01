@@ -21,7 +21,9 @@ GuestAddressSpace::~GuestAddressSpace() {
 }
 
 void* GuestAddressSpace::Reserve(size_t size, int protection,
-                                 const std::string& name, std::string* error) {
+                                 const std::string& name, std::string* error,
+                                 GuestMemoryKind kind, uint32_t generation,
+                                 size_t page_size) {
   if (size == 0) {
     if (error != nullptr) *error = "nativevm: cannot reserve zero bytes";
     return nullptr;
@@ -35,9 +37,13 @@ void* GuestAddressSpace::Reserve(size_t size, int protection,
   mapping.base = base;
   mapping.size = size;
   mapping.protection = protection;
+  mapping.kind = kind;
+  mapping.page_size = page_size;
+  mapping.generation = generation;
   mapping.name = name;
   mappings_.push_back(std::move(mapping));
-  if (!Register(reinterpret_cast<uintptr_t>(base), size, protection, name, error)) {
+  if (!Register(reinterpret_cast<uintptr_t>(base), size, protection, name, error,
+                kind, generation, page_size)) {
     ::munmap(base, size);
     mappings_.pop_back();
     return nullptr;
@@ -46,7 +52,9 @@ void* GuestAddressSpace::Reserve(size_t size, int protection,
 }
 
 bool GuestAddressSpace::Register(uintptr_t begin, size_t size, int protection,
-                                 const std::string& name, std::string* error) {
+                                 const std::string& name, std::string* error,
+                                 GuestMemoryKind kind, uint32_t generation,
+                                 size_t page_size) {
   if (size == 0 || AddOverflows(begin, size)) {
     if (error != nullptr) *error = "nativevm: invalid guest range";
     return false;
@@ -58,7 +66,11 @@ bool GuestAddressSpace::Register(uintptr_t begin, size_t size, int protection,
       return false;
     }
   }
-  ranges_.push_back(GuestRange{begin, end, protection, name});
+  if (page_size == 0) {
+    page_size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  }
+  ranges_.push_back(
+      GuestRange{begin, end, protection, kind, page_size, generation, name});
   std::sort(ranges_.begin(), ranges_.end(),
             [](const GuestRange& left, const GuestRange& right) {
               return left.begin < right.begin;

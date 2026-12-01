@@ -18,6 +18,7 @@ class ElfImage {
       const std::vector<uint8_t>& bytes,
       const std::string& guest_path,
       const std::map<std::string, uint64_t>& external_symbols,
+      uint32_t generation,
       std::string* error);
 
   bool has_symbol(const std::string& name) const;
