@@ -18,7 +18,7 @@ R4 I/O / network                7/7  PASS
 R5 third-party libraries       16/16 PASS
 R6 Android framework            6/6  PASS
 R7 resources/media/first frame  3/3  PASS
-R8 hardened JNI                 8/8  PASS
+R8 hardened JNI                 9/9  PASS
 Total                           8/8 rounds ALL GREEN
 ```
 
@@ -115,7 +115,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
-| `tools/native_abi_audit.sh` | PASS；JNI 233+8、target 55 undefined、0 unresolved |
+| `tools/native_abi_audit.sh` | PASS；JNI 233+8、target 69 undefined、0 unresolved |
 | target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
@@ -132,11 +132,14 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   Guest A64 `pthread_create -> carrier -> pthread_join` 路径已通过；
   mutex/cond/rwlock/barrier/once 基础语义和 thread-safe GuestAddressSpace
   已接入；futex wait/wake 和 thread exit callback/key destructor 基础路径已接入。
-  Guest cleanup push/pop、`pthread_exit` LIFO 清理、mutex attributes 和 robust
-  owner-death 内部状态机已通过测试；内部取消状态也已成为阻塞等待的可中断源。
+  Guest cleanup push/pop、`pthread_exit` LIFO 清理、mutex/cond/rwlock/barrier
+  attributes、spinlock、真实 FIFO futex wait queue/requeue/WAKE_OP、robust
+  owner-death、线程属性/名称/tid/调度/亲和性和 JNIEnv 身份均已通过测试。
+  内部取消状态也已成为阻塞等待的可中断源；32 个阻塞 + 8 个可运行线程压力测试
+  通过，target `.so` 新增 pthread 探针返回 588。
   Android Bionic public 表面没有 pthread cancellation API，故未向 Guest 暴露
-  非 Bionic 取消符号。真实 futex wait queue/WAKE_OP、priority inheritance、
-  carrier 调度和 Guest/host Thread peer 精确绑定仍在进行中。
+  非 Bionic 取消符号。可恢复 carrier pool 和真实 priority inheritance 调度仍是
+  性能级深化项，不影响当前 Guest pthread/futex 功能语义。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   signal、JIT、自修改代码和全部 JNI API。

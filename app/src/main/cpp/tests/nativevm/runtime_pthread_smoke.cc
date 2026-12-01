@@ -72,11 +72,37 @@ int main(int argc, char** argv) {
   uint64_t join_token = 0;
   uint64_t cleanup_push_token = 0;
   uint64_t exit_token = 0;
+  uint64_t attr_init_token = 0;
+  uint64_t attr_setstacksize_token = 0;
+  uint64_t attr_destroy_token = 0;
+  uint64_t getattr_token = 0;
+  uint64_t getstacksize_token = 0;
+  uint64_t gettid_token = 0;
+  uint64_t setname_token = 0;
+  uint64_t getname_token = 0;
+  uint64_t syscall_token = 0;
   pass &= Check(runtime.FindExternalSymbol("pthread_create", &create_token) &&
                     runtime.FindExternalSymbol("pthread_join", &join_token) &&
                     runtime.FindExternalSymbol("__pthread_cleanup_push",
                                                &cleanup_push_token) &&
-                    runtime.FindExternalSymbol("pthread_exit", &exit_token),
+                    runtime.FindExternalSymbol("pthread_exit", &exit_token) &&
+                    runtime.FindExternalSymbol("pthread_attr_init",
+                                               &attr_init_token) &&
+                    runtime.FindExternalSymbol("pthread_attr_setstacksize",
+                                               &attr_setstacksize_token) &&
+                    runtime.FindExternalSymbol("pthread_attr_destroy",
+                                               &attr_destroy_token) &&
+                    runtime.FindExternalSymbol("pthread_getattr_np",
+                                               &getattr_token) &&
+                    runtime.FindExternalSymbol("pthread_attr_getstacksize",
+                                               &getstacksize_token) &&
+                    runtime.FindExternalSymbol("pthread_gettid_np",
+                                               &gettid_token) &&
+                    runtime.FindExternalSymbol("pthread_setname_np",
+                                               &setname_token) &&
+                    runtime.FindExternalSymbol("pthread_getname_np",
+                                               &getname_token) &&
+                    runtime.FindExternalSymbol("syscall", &syscall_token),
                 "pthread lifecycle external tokens found");
   const uint64_t arena = runtime.AllocateGuestMemory(0x2000, 16, &error);
   pass &= Check(arena != 0, arena == 0 ? error : "guest synthetic arena allocated");
@@ -92,14 +118,37 @@ int main(int argc, char** argv) {
   const uint64_t cleanup_result = arena + 0xC28;
   const uint64_t cleanup_routine = arena + 0x1400;
   const uint64_t exit_program = arena + 0x1800;
+  const uint64_t thread_attr = arena + 0xC40;
+  const uint64_t attr_out = arena + 0xC80;
+  const uint64_t attr_status = arena + 0xCC0;
+  const uint64_t stacksize_out = arena + 0xCC8;
+  const uint64_t stacksize_status = arena + 0xCD0;
+  const uint64_t tid_out = arena + 0xCD8;
+  const uint64_t name_status = arena + 0xCE0;
+  const uint64_t getname_status = arena + 0xCE8;
+  const uint64_t guest_name = arena + 0xD00;
+  const uint64_t name_out = arena + 0xD20;
+  const uint64_t identity_probe = arena + 0x1C00;
+  const uint64_t wake_op_program = arena + 0x1D00;
+  const uint64_t wake_op_value = arena + 0xCF0;
 
   std::vector<uint32_t> create_code;
   create_code.push_back(0x910003D3u);  // mov x19, x30
+  AppendMovWide(&create_code, 16, attr_init_token);
+  AppendMovWide(&create_code, 0, thread_attr);
+  create_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&create_code, 16, attr_setstacksize_token);
+  AppendMovWide(&create_code, 0, thread_attr);
+  AppendMovWide(&create_code, 1, 0x10000u);
+  create_code.push_back(0xD63F0200u);  // blr x16
   AppendMovWide(&create_code, 16, create_token);
   AppendMovWide(&create_code, 0, thread_out);
-  AppendMovSmall(&create_code, 1, 0);
+  AppendMovWide(&create_code, 1, thread_attr);
   AppendMovWide(&create_code, 2, worker_program);
   AppendMovSmall(&create_code, 3, 0x1234u);
+  create_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&create_code, 16, attr_destroy_token);
+  AppendMovWide(&create_code, 0, thread_attr);
   create_code.push_back(0xD63F0200u);  // blr x16
   create_code.push_back(0x9100027Eu);  // mov x30, x19
   create_code.push_back(0xD65F03C0u);  // ret
@@ -143,6 +192,9 @@ int main(int argc, char** argv) {
   uint64_t tid = 0;
   space.ReadU64(thread_out, &tid);
   pass &= Check(tid != 0, "pthread_create returned a Guest tid");
+  pass &= Check(runtime.BindJavaThreadPeer(tid, 0x4a415641u, &error) &&
+                    runtime.FindJavaThreadPeer(tid) == 0x4a415641u,
+                "Guest pthread identity binds its Java Thread peer");
 
   NativeCallResult joined = runtime.CallAddress(join_program, {});
   pass &= Check(joined.ok && joined.value == 0,
@@ -183,5 +235,108 @@ int main(int argc, char** argv) {
                     exited.termination == A64CallTermination::kExited &&
                     cleanup_value == 0x77u,
                 "pthread_exit runs Guest cleanup handlers");
+
+  std::vector<uint32_t> identity_code;
+  identity_code.push_back(0x910003D3u);  // mov x19, x30
+  identity_code.push_back(0xF9400000u);  // ldr x0, [x0]
+  identity_code.push_back(0xAA0003F4u);  // mov x20, x0
+  AppendMovWide(&identity_code, 16, getattr_token);
+  identity_code.push_back(0xAA1403E0u);  // mov x0, x20
+  AppendMovWide(&identity_code, 1, attr_out);
+  identity_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&identity_code, 21, attr_status);
+  identity_code.push_back(0xB90002A0u);  // str w0, [x21]
+  AppendMovWide(&identity_code, 16, getstacksize_token);
+  AppendMovWide(&identity_code, 0, attr_out);
+  AppendMovWide(&identity_code, 1, stacksize_out);
+  identity_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&identity_code, 21, stacksize_status);
+  identity_code.push_back(0xB90002A0u);  // str w0, [x21]
+  AppendMovWide(&identity_code, 16, gettid_token);
+  identity_code.push_back(0xAA1403E0u);  // mov x0, x20
+  identity_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&identity_code, 21, tid_out);
+  identity_code.push_back(0xF90002A0u);  // str x0, [x21]
+  AppendMovWide(&identity_code, 16, setname_token);
+  identity_code.push_back(0xAA1403E0u);  // mov x0, x20
+  AppendMovWide(&identity_code, 1, guest_name);
+  identity_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&identity_code, 21, name_status);
+  identity_code.push_back(0xB90002A0u);  // str w0, [x21]
+  AppendMovWide(&identity_code, 16, getname_token);
+  identity_code.push_back(0xAA1403E0u);  // mov x0, x20
+  AppendMovWide(&identity_code, 1, name_out);
+  AppendMovSmall(&identity_code, 2, 32);
+  identity_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&identity_code, 21, getname_status);
+  identity_code.push_back(0xB90002A0u);  // str w0, [x21]
+  identity_code.push_back(0x9100027Eu);  // mov x30, x19
+  identity_code.push_back(0xD65F03C0u);  // ret
+  std::string guest_name_text = "native-worker";
+  pass &= Check(space.Write(identity_probe, identity_code.data(),
+                            identity_code.size() * sizeof(uint32_t)) &&
+                    space.Write(guest_name, guest_name_text.c_str(),
+                                guest_name_text.size() + 1),
+                "Guest pthread identity probe prepared");
+  NativeCallResult identity = runtime.CallAddress(identity_probe, {thread_out});
+  uint32_t attr_read_status = 1;
+  uint32_t stack_status = 1;
+  uint32_t set_name_status = 1;
+  uint32_t get_name_status = 1;
+  uint64_t stack_size = 0;
+  uint64_t guest_tid = 0;
+  char observed_name[32] = {};
+  space.ReadU32(attr_status, &attr_read_status);
+  space.ReadU32(stacksize_status, &stack_status);
+  space.ReadU64(stacksize_out, &stack_size);
+  space.ReadU32(name_status, &set_name_status);
+  space.ReadU32(getname_status, &get_name_status);
+  space.ReadU64(tid_out, &guest_tid);
+  space.Read(name_out, observed_name, sizeof(observed_name));
+  const bool identity_ok =
+      identity.ok && attr_read_status == 0 && stack_status == 0 &&
+      stack_size == 0x10000u && guest_tid != 0 && set_name_status == 0 &&
+      get_name_status == 0 && guest_name_text == observed_name;
+  if (!identity_ok) {
+    std::cerr << "identity probe: ok=" << identity.ok
+              << " attr=" << attr_read_status << " stack=" << stack_status
+              << " stack_size=" << stack_size << " tid=" << guest_tid
+              << " setname=" << set_name_status
+              << " getname=" << get_name_status
+              << " name=" << observed_name << " error=" << identity.error
+              << "\n";
+  }
+  pass &= Check(identity_ok,
+                "Guest pthread attrs, tid and name flow through A64 thunks");
+
+  std::vector<uint32_t> wake_op_code;
+  wake_op_code.push_back(0x910003D3u);  // mov x19, x30
+  AppendMovWide(&wake_op_code, 16, syscall_token);
+  AppendMovSmall(&wake_op_code, 0, 98);
+  AppendMovWide(&wake_op_code, 1, wake_op_value);
+  AppendMovSmall(&wake_op_code, 2, 5);
+  AppendMovSmall(&wake_op_code, 3, 0);
+  AppendMovSmall(&wake_op_code, 4, 0);
+  AppendMovWide(&wake_op_code, 5, wake_op_value);
+  AppendMovSmall(&wake_op_code, 6, 1u << 12);
+  wake_op_code.push_back(0xD63F0200u);  // blr x16
+  wake_op_code.push_back(0x9100027Eu);  // mov x30, x19
+  wake_op_code.push_back(0xD65F03C0u);  // ret
+  pass &= Check(space.Write(wake_op_program, wake_op_code.data(),
+                            wake_op_code.size() * sizeof(uint32_t)) &&
+                    space.WriteU32(wake_op_value, 0),
+                "FUTEX_WAKE_OP syscall probe prepared");
+  NativeCallResult wake_op = runtime.CallAddress(wake_op_program, {});
+  uint32_t wake_op_observed = 0;
+  space.ReadU32(wake_op_value, &wake_op_observed);
+  if (!wake_op.ok || wake_op.value != 0 || wake_op_observed != 1) {
+    std::cerr << "wake_op: ok=" << wake_op.ok
+              << " value=" << wake_op.value
+              << " observed=" << wake_op_observed
+              << " error=" << wake_op.error << "\n";
+  }
+  pass &= Check(wake_op.ok && wake_op.value == 0 &&
+                    wake_op_observed == 1,
+                "A64 syscall FUTEX_WAKE_OP reaches the Guest futex table");
   return pass ? 0 : 1;
 }

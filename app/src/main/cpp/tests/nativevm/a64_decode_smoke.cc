@@ -83,6 +83,24 @@ int main() {
   pass &= Check(call.ok && call.value == 42, "BL/ RET returns 42");
 
   pass &= Check(
+      WriteProgram(&memory, base, {
+          0xD2800000u,  // mov x0, #0
+          0xFA400800u,  // ccmp x0, #0, #0, eq
+          0x54000040u,  // b.eq +8
+          0xD2800000u,  // mov x0, #0 (skipped)
+          0xD2800020u,  // mov x0, #1
+          0xD65F03C0u,  // ret
+      }),
+      "conditional compare fixture written");
+  A64CallResult ccmp = cpu.Call(base, {});
+  if (!ccmp.ok || ccmp.value != 1) {
+    std::cerr << "ccmp: ok=" << ccmp.ok << " value=" << ccmp.value
+              << " error=" << ccmp.error << "\n";
+  }
+  pass &= Check(ccmp.ok && ccmp.value == 1,
+                "CCMP updates flags without writing a destination");
+
+  pass &= Check(
       WriteProgram(&memory, base, {0xFFFFFFFFu}),
       "invalid instruction buffer written");
   A64CallResult invalid = cpu.Call(base, {}, 16);

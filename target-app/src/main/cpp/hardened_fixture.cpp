@@ -2,6 +2,10 @@
 
 #include <android/log.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <array>
@@ -118,6 +122,65 @@ static jint JNICALL FixtureIntegrity(JNIEnv*, jclass) {
     return -2;
   }
   return hp_mix_7f(11);
+}
+
+static jint JNICALL FixturePthread(JNIEnv*, jclass) {
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0 ||
+      pthread_attr_setstacksize(&attr, 64 * 1024) != 0) {
+    return -1;
+  }
+  size_t stack_size = 0;
+  if (pthread_attr_getstacksize(&attr, &stack_size) != 0 ||
+      stack_size != 64 * 1024) {
+    pthread_attr_destroy(&attr);
+    return -2;
+  }
+  pthread_attr_destroy(&attr);
+
+  const pthread_t self = pthread_self();
+  char name[16] = {};
+  if (pthread_setname_np(self, "vm-native") != 0) return -9;
+  if (pthread_gettid_np(self) <= 0) return -3;
+  if (pthread_getname_np(self, name, sizeof(name)) != 0) return -4;
+  constexpr char kExpectedName[] = "vm-native";
+  for (size_t index = 0; index < sizeof(kExpectedName); ++index) {
+    if (name[index] != kExpectedName[index]) {
+      return -100 - static_cast<int>(index);
+    }
+  }
+
+  pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  if (pthread_mutex_lock(&mutex) != 0 ||
+      pthread_mutex_trylock(&mutex) != EBUSY ||
+      pthread_mutex_unlock(&mutex) != 0) {
+    return -6;
+  }
+
+  pthread_spinlock_t spin;
+  if (pthread_spin_init(&spin, PTHREAD_PROCESS_PRIVATE) != 0 ||
+      pthread_spin_lock(&spin) != 0 ||
+      pthread_spin_trylock(&spin) != EBUSY ||
+      pthread_spin_unlock(&spin) != 0 ||
+      pthread_spin_destroy(&spin) != 0) {
+    return -7;
+  }
+
+  uint32_t futex_word = 0;
+  const int wake_op =
+      FUTEX_OP(FUTEX_OP_SET, 1, FUTEX_OP_CMP_EQ, 0);
+  if (syscall(__NR_futex, &futex_word, FUTEX_WAKE_OP, 0, 0,
+              &futex_word, wake_op) != 0 ||
+      futex_word != 1) {
+    return -8;
+  }
+  return 588;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_vm_HardenedNativeFixture_nativePthreadProbe(
+    JNIEnv* env, jclass fixture) {
+  return FixturePthread(env, fixture);
 }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(

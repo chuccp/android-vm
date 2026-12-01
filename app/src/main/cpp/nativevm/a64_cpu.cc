@@ -295,6 +295,42 @@ bool A64Cpu::Step(std::string* error) {
     context_.pc += 4;
     return true;
   }
+  const bool conditional_immediate =
+      (instruction & 0x7FE00C10u) == 0x3A400800u ||
+      (instruction & 0x7FE00C10u) == 0x7A400800u;
+  const bool conditional_register =
+      (instruction & 0x7FE00C10u) == 0x3A400000u ||
+      (instruction & 0x7FE00C10u) == 0x7A400000u;
+  if (conditional_immediate || conditional_register) {
+    const bool width64 = Is64(instruction);
+    const bool subtract = (instruction & 0x40000000u) != 0;
+    const int condition = static_cast<int>((instruction >> 12) & 0xFu);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const unsigned bits = width64 ? 64 : 32;
+    const uint64_t mask = WidthMask(bits);
+    if (!ConditionHolds(condition)) {
+      context_.nzcv = instruction & 0xFu;
+      context_.pc += 4;
+      return true;
+    }
+    const uint64_t left = ReadZ(rn) & mask;
+    const uint64_t right = conditional_immediate
+                               ? ((instruction >> 16) & 0x1Fu)
+                               : (ReadZ(static_cast<int>((instruction >> 16) &
+                                                         0x1Fu)) &
+                                  mask);
+    const uint64_t result =
+        subtract ? (left - right) & mask : (left + right) & mask;
+    const bool carry = subtract ? left >= right : result < left;
+    const uint64_t sign_bit = 1ULL << (bits - 1);
+    const bool overflow =
+        subtract
+            ? ((left ^ right) & (left ^ result) & sign_bit) != 0
+            : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
+    SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
+    context_.pc += 4;
+    return true;
+  }
   if ((instruction & 0x1F000000u) == 0x11000000u) {
     const bool width64 = Is64(instruction);
     const bool subtract = (instruction & 0x40000000u) != 0;

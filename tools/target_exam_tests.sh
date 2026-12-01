@@ -86,6 +86,10 @@ run_device() {
 
   echo "==== adb install + launch target exam ===="
   "$ADB" -s "$DEVICE_SERIAL" install -r "$HOST_APK" >/dev/null
+  # Target APK and extracted Guest native libraries are copied into app files/
+  # on first launch. install -r preserves that cache; clear it so a rebuilt
+  # target APK cannot silently run against stale fixture .so files.
+  "$ADB" -s "$DEVICE_SERIAL" shell pm clear com.dexvm.host >/dev/null
   "$ADB" -s "$DEVICE_SERIAL" logcat -c || true
   "$ADB" -s "$DEVICE_SERIAL" shell am force-stop com.dexvm.host
   for _ in {1..20}; do

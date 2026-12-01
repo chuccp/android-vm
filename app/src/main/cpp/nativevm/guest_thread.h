@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include "nativevm/a64_cpu.h"
 #include "nativevm/a64_thread_context.h"
 #include "nativevm/guest_address_space.h"
+#include "nativevm/guest_futex.h"
 
 namespace dexvm::nativevm {
 
@@ -24,13 +26,41 @@ struct GuestCondState;
 struct GuestRwLockState;
 struct GuestBarrierState;
 struct GuestOnceState;
-struct GuestFutexState;
+struct GuestSpinState;
 struct GuestCleanupHandler;
 
 struct GuestMutexAttributes {
   int type = 0;
   int protocol = 0;
   int pshared = 0;
+};
+
+struct GuestCondAttributes {
+  int clock_id = 0;
+  int pshared = 0;
+};
+
+struct GuestRwLockAttributes {
+  int pshared = 0;
+  int kind = 0;
+};
+
+struct GuestBarrierAttributes {
+  int pshared = 0;
+};
+
+inline constexpr size_t kGuestCpuSetSize = 128;
+
+struct GuestThreadAttributes {
+  int detach_state = 0;
+  uint64_t stack_base = 0;
+  uint64_t stack_size = 1024 * 1024;
+  uint64_t guard_size = 4096;
+  int sched_policy = 0;
+  int sched_priority = 0;
+  int inherit_sched = 1;
+  int scope = 0;
+  std::array<uint8_t, kGuestCpuSetSize> affinity{};
 };
 
 enum class GuestThreadState {
@@ -78,6 +108,21 @@ class GuestThread {
   uint64_t pthread_identity() const { return tls_.pthread_identity; }
   uint64_t stack_base() const { return stack_base_; }
   uint64_t stack_size() const { return stack_size_; }
+  uint32_t carrier_id() const { return carrier_id_; }
+  uint64_t java_thread_peer() const {
+    return java_thread_peer_.load(std::memory_order_acquire);
+  }
+  uint64_t jni_env() const {
+    return jni_env_.load(std::memory_order_acquire);
+  }
+  std::string name() const;
+  void SetName(std::string name);
+  void SetJavaThreadPeer(uint64_t peer) {
+    java_thread_peer_.store(peer, std::memory_order_release);
+  }
+  void SetJniEnv(uint64_t env) {
+    jni_env_.store(env, std::memory_order_release);
+  }
   bool cancellation_enabled() const {
     return cancellation_enabled_.load(std::memory_order_acquire);
   }
@@ -96,7 +141,8 @@ class GuestThread {
 
   GuestThread(uint32_t tid, bool main, uint64_t stack_base, uint64_t stack_size,
               uint64_t tls_block, uint64_t errno_address,
-              GuestAddressSpace& address_space, A64Cpu::ExternalCall external_call);
+              GuestAddressSpace& address_space, A64Cpu::ExternalCall external_call,
+              const GuestThreadAttributes& attributes);
 
   uint32_t tid_ = 0;
   bool main_ = false;
@@ -105,12 +151,18 @@ class GuestThread {
   GuestTlsState tls_;
   uint64_t stack_base_ = 0;
   uint64_t stack_size_ = 0;
+  uint32_t carrier_id_ = 0;
+  GuestThreadAttributes attributes_;
+  mutable std::mutex metadata_mutex_;
+  std::string name_;
   std::unique_ptr<A64Cpu> cpu_;
   std::vector<GuestCleanupHandler> cleanup_handlers_;
   std::mutex cleanup_mutex_;
   std::atomic<bool> cancellation_requested_{false};
   std::atomic<bool> cancellation_enabled_{true};
   std::atomic<bool> asynchronous_cancellation_{false};
+  std::atomic<uint64_t> java_thread_peer_{0};
+  std::atomic<uint64_t> jni_env_{0};
 
   std::thread carrier_;
   bool started_ = false;
@@ -134,6 +186,8 @@ class GuestThreadManager {
 
   GuestThread* CreateMain(std::string* error);
   GuestThread* Create(std::string* error);
+  GuestThread* Create(const GuestThreadAttributes& attributes,
+                      std::string* error);
   GuestThread* Find(uint32_t tid);
   GuestThread* FindByPthread(uint64_t identity);
   GuestThread* Current();
@@ -149,6 +203,35 @@ class GuestThreadManager {
   uint64_t GetSpecific(GuestThread* thread, uint32_t key) const;
   void SetSpecific(GuestThread* thread, uint32_t key, uint64_t value);
   uint64_t ErrnoAddress(GuestThread* thread) const;
+  int ThreadAttrInit(uint64_t address);
+  int ThreadAttrDestroy(uint64_t address);
+  int ThreadAttrSetDetachState(uint64_t address, int state);
+  int ThreadAttrGetDetachState(uint64_t address, int* state) const;
+  int ThreadAttrSetStackSize(uint64_t address, uint64_t size);
+  int ThreadAttrGetStackSize(uint64_t address, uint64_t* size) const;
+  int ThreadAttrSetStack(uint64_t address, uint64_t stack_base,
+                         uint64_t stack_size);
+  int ThreadAttrGetStack(uint64_t address, uint64_t* stack_base,
+                         uint64_t* stack_size) const;
+  int ThreadAttrSetGuardSize(uint64_t address, uint64_t size);
+  int ThreadAttrGetGuardSize(uint64_t address, uint64_t* size) const;
+  int ThreadAttrSetSchedPolicy(uint64_t address, int policy);
+  int ThreadAttrGetSchedPolicy(uint64_t address, int* policy) const;
+  int ThreadAttrSetSchedPriority(uint64_t address, int priority);
+  int ThreadAttrGetSchedPriority(uint64_t address, int* priority) const;
+  int ThreadAttrSetInheritSched(uint64_t address, int inherit);
+  int ThreadAttrGetInheritSched(uint64_t address, int* inherit) const;
+  int ThreadAttrGetScope(uint64_t address, int* scope) const;
+  int ThreadAttrSetScope(uint64_t address, int scope);
+  int GetThreadAttributes(GuestThread* thread,
+                          GuestThreadAttributes* attributes) const;
+  int SetThreadName(GuestThread* thread, const std::string& name);
+  int GetThreadName(GuestThread* thread, std::string* name) const;
+  int SetThreadSchedParam(GuestThread* thread, int policy, int priority);
+  int GetThreadSchedParam(GuestThread* thread, int* policy,
+                          int* priority) const;
+  int SetThreadAffinity(GuestThread* thread, const void* mask, size_t size);
+  int GetThreadAffinity(GuestThread* thread, void* mask, size_t size) const;
 
   int Cancel(GuestThread* thread);
   int TestCancel(GuestThread* thread) const;
@@ -179,8 +262,22 @@ class GuestThreadManager {
   int MutexConsistent(uint64_t address, GuestThread* thread);
   void ReleaseThreadResources(GuestThread* thread);
 
+  int SpinInit(uint64_t address);
+  int SpinDestroy(uint64_t address);
+  int SpinLock(uint64_t address);
+  int SpinTryLock(uint64_t address);
+  int SpinUnlock(uint64_t address);
+
   int CondInit(uint64_t address);
+  int CondInit(uint64_t address, int clock_id);
   int CondDestroy(uint64_t address);
+  int CondGetClock(uint64_t address, int* clock_id) const;
+  int CondAttrInit(uint64_t address);
+  int CondAttrDestroy(uint64_t address);
+  int CondAttrSetClock(uint64_t address, int clock_id);
+  int CondAttrGetClock(uint64_t address, int* clock_id) const;
+  int CondAttrSetPshared(uint64_t address, int pshared);
+  int CondAttrGetPshared(uint64_t address, int* pshared) const;
   int CondWait(uint64_t cond, uint64_t mutex, GuestThread* thread);
   int CondTimedWait(uint64_t cond, uint64_t mutex, GuestThread* thread,
                     std::chrono::system_clock::time_point deadline);
@@ -190,14 +287,28 @@ class GuestThreadManager {
   int RwLockInit(uint64_t address);
   int RwLockDestroy(uint64_t address);
   int RwLockReadLock(uint64_t address, GuestThread* thread);
+  int RwLockTimedReadLock(uint64_t address, GuestThread* thread,
+                          std::chrono::system_clock::time_point deadline);
   int RwLockTryReadLock(uint64_t address, GuestThread* thread);
   int RwLockWriteLock(uint64_t address, GuestThread* thread);
+  int RwLockTimedWriteLock(uint64_t address, GuestThread* thread,
+                           std::chrono::system_clock::time_point deadline);
   int RwLockTryWriteLock(uint64_t address, GuestThread* thread);
   int RwLockUnlock(uint64_t address, GuestThread* thread);
+  int RwLockAttrInit(uint64_t address);
+  int RwLockAttrDestroy(uint64_t address);
+  int RwLockAttrSetPshared(uint64_t address, int pshared);
+  int RwLockAttrGetPshared(uint64_t address, int* pshared) const;
+  int RwLockAttrSetKind(uint64_t address, int kind);
+  int RwLockAttrGetKind(uint64_t address, int* kind) const;
 
   int BarrierInit(uint64_t address, unsigned count);
   int BarrierDestroy(uint64_t address);
   int BarrierWait(uint64_t address, GuestThread* thread);
+  int BarrierAttrInit(uint64_t address);
+  int BarrierAttrDestroy(uint64_t address);
+  int BarrierAttrSetPshared(uint64_t address, int pshared);
+  int BarrierAttrGetPshared(uint64_t address, int* pshared) const;
 
   int Once(uint64_t control, uint64_t init_routine, GuestThread* thread,
            std::string* error);
@@ -206,15 +317,24 @@ class GuestThreadManager {
   int FutexWake(uint64_t address, unsigned count);
   int FutexRequeue(uint64_t wait_address, uint64_t wake_address,
                    unsigned wake_count, unsigned requeue_count);
+  size_t FutexWaiterCount(uint64_t address) const {
+    return futex_table_.WaiterCount(address);
+  }
+  int FutexWakeOp(uint64_t wake_address, unsigned wake_count,
+                  uint64_t operation_address, unsigned operation_wake_count,
+                  uint32_t operation);
   void SetExitCallback(ExitCallback callback) {
     exit_callback_ = std::move(callback);
   }
 
  private:
-  GuestThread* CreateThread(bool main, std::string* error);
+  GuestThread* CreateThread(bool main, const GuestThreadAttributes& attributes,
+                            std::string* error);
   int AcquireMutex(uint64_t address, GuestThread* thread,
                    std::chrono::system_clock::time_point deadline,
                    bool timed, bool nonblocking);
+  bool WriteThreadAttributes(uint64_t address,
+                             const GuestThreadAttributes& attributes);
   void NotifyCancellationWaiters();
 
   GuestAddressSpace& address_space_;
@@ -222,16 +342,22 @@ class GuestThreadManager {
   std::mutex mutex_;
   std::map<uint32_t, std::unique_ptr<GuestThread>> threads_;
   mutable std::mutex sync_mutex_;
+  std::map<uint64_t, GuestThreadAttributes> thread_attributes_;
   std::map<uint64_t, GuestMutexAttributes> mutex_attributes_;
+  std::map<uint64_t, GuestCondAttributes> condition_attributes_;
+  std::map<uint64_t, GuestRwLockAttributes> rwlock_attributes_;
+  std::map<uint64_t, GuestBarrierAttributes> barrier_attributes_;
   std::map<uint64_t, std::shared_ptr<GuestMutexState>> mutexes_;
+  std::map<uint64_t, std::shared_ptr<GuestSpinState>> spinlocks_;
   std::map<uint64_t, std::shared_ptr<GuestCondState>> conditions_;
   std::map<uint64_t, std::shared_ptr<GuestRwLockState>> rwlocks_;
   std::map<uint64_t, std::shared_ptr<GuestBarrierState>> barriers_;
   std::map<uint64_t, std::shared_ptr<GuestOnceState>> once_controls_;
-  std::map<uint64_t, std::shared_ptr<GuestFutexState>> futexes_;
+  GuestFutexTable futex_table_;
   ExitCallback exit_callback_;
   uint32_t next_tid_ = 1;
   uint32_t main_tid_ = 0;
+  uint32_t next_carrier_id_ = 1;
 };
 
 }  // namespace dexvm::nativevm

@@ -116,6 +116,15 @@ int main() {
                     manager.RwLockWriteLock(rwlock, main) == 0 &&
                     manager.RwLockUnlock(rwlock, main) == 0,
                 "rwlock read/write/unlock");
+  GuestThread* timed_rw_reader = manager.Create(&error);
+  if (timed_rw_reader == nullptr) return 1;
+  manager.RwLockWriteLock(rwlock, main);
+  const int timed_rw_status = manager.RwLockTimedReadLock(
+      rwlock, timed_rw_reader,
+      std::chrono::system_clock::now() - std::chrono::milliseconds(1));
+  manager.RwLockUnlock(rwlock, main);
+  pass &= Check(timed_rw_status == ETIMEDOUT,
+                "timed rwlock read wait reports ETIMEDOUT");
 
   GuestThread* barrier_a = manager.Create(&error);
   GuestThread* barrier_b = manager.Create(&error);

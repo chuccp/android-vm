@@ -225,6 +225,7 @@ int32_t GuestNativeJniRuntime::RegisterGuestNatives(nativevm::A64Cpu& cpu,
       method = FindMethod(klass, name, signature, false);
     }
     if (method == nullptr || fn_address == 0) {
+      env_->Warn("RegisterNatives: guest method not found " + name + signature);
       if (error != nullptr) {
         *error = "nativevm: RegisterNatives method not found " + name + signature;
       }

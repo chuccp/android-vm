@@ -60,6 +60,9 @@ class GuestNativeRuntime {
   }
   uint64_t guest_java_vm() const { return guest_java_vm_; }
   uint64_t guest_jni_env() const { return guest_jni_env_; }
+  bool BindJavaThreadPeer(uint64_t pthread_identity, uint64_t peer,
+                          std::string* error);
+  uint64_t FindJavaThreadPeer(uint64_t pthread_identity) const;
 
   bool has_executable_guest_range() const {
     return address_space_.HasExecutableRange();

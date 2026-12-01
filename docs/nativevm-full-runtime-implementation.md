@@ -3,9 +3,10 @@
 > 状态：P0 已完成；P1 的 A64ThreadContext、GuestThreadManager、Guest TLS/
 > errno、carrier 和 pthread create/join/detach/self/equal/exit 已实现。
 > mutex/cond/rwlock/barrier/once、cleanup handler、key destructor、
-> mutex attributes 和 robust owner-death 状态机已接入。
-> P1 剩余：真实 futex wait queue/WAKE_OP、priority inheritance、
-> 完整 carrier 调度和 Guest/host Thread peer 精确绑定。
+> mutex/condition/rwlock/barrier attributes、spinlock、FIFO futex wait queue、
+> requeue/WAKE_OP、robust owner-death、线程属性和 Guest/host 身份已接入。
+> P1 的功能语义与 target native 探针已完成；剩余是可恢复 carrier pool 和真实
+> priority inheritance 调度的性能级深化，不阻塞当前 Guest pthread 正确性。
 > 日期：2026-12-02
 > 当前基线：[current-status.md](current-status.md)  
 > 目标：在现有 Guest Native VM 首版上实现完整 Bionic ABI、pthread/TLS、
@@ -392,7 +393,7 @@ android.* Java framework
 | `libvulkan.so` | 233 |
 | `libbinder_ndk.so` | 148 |
 
-当前 target APK 的两个 arm64 `.so` 实测合计只有 **55 个去重 undefined
+当前 target APK 的两个 arm64 `.so` 实测合计只有 **69 个去重 undefined
 symbols**：
 
 ```text
@@ -413,7 +414,7 @@ libhardened_fixture.so
 
 | 层级 | 目标 | 说明 |
 | --- | --- | --- |
-| T0 target closure | 55 个实际 undefined symbols | 先让 target R8-R13 闭环 |
+| T0 target closure | 69 个实际 undefined symbols | 先让 target R8-R13 闭环 |
 | T1 common NDK ABI | 常用 libc/libm/libdl/pthread/NDK 平台库 | 跑普通商业 SDK |
 | T2 full export ABI | public API/version manifest 全量 | 完整平台兼容 |
 
@@ -1445,7 +1446,7 @@ device                                  emulator-5554 API 37
 JNIEnv slots                            233 (4 reserved + 229 callable)
 JavaVM slots                            8 (3 reserved + 5 callable)
 target arm64 modules                    2
-target unique undefined symbols         55
+target unique undefined symbols         69
 target unresolved symbols               0
 target LOAD alignment                   0x4000
 target instructions                     34,853
@@ -1487,12 +1488,19 @@ mutex/cond/rwlock/barrier/once      implemented
 concurrent mutex serialization      PASS
 thread-safe address-space ranges    PASS
 guest futex wait/wake               PASS
+futex requeue/wake-op               PASS
 thread exit callback                 PASS
 cleanup push/pop LIFO                PASS
 pthread_exit cleanup                 PASS
 mutex attribute round-trip           PASS
+cond/rwlock/barrier attributes      PASS
+thread attrs/tid/name/sched/affinity PASS
+spinlock lifecycle                   PASS
 robust owner-death recovery          PASS
 internal deferred/async cancellation PASS
+32 blocked + 8 runnable carriers     PASS
+target native pthread probe          PASS (588)
+A64 CCMP/CCMN                        implemented
 ```
 
 重要边界：Android NDK/Bionic public headers 不提供 `pthread_cancel`、
@@ -1504,8 +1512,8 @@ internal deferred/async cancellation PASS
 robust mutex 同样不是当前 Android public pthread 表面的一部分。VM 内部实现
 `EOWNERDEAD`、`MutexConsistent` 和 `ENOTRECOVERABLE` 状态机，为后续 Guest
 ABI/系统库扩展预留；目标 APK 不能声称可以通过 public Android API 调用它。
-`PTHREAD_PRIO_INHERIT` 属性已可保存和读取，但 carrier 调度器尚未实施优先级
-继承。
+`PTHREAD_PRIO_INHERIT` 属性已可保存和读取，但当前 dynamic carrier lease 调度器
+尚未实施真实优先级继承；这是调度性能/实时性深化项。
 
 ### P2：Syscall、Bionic、Guest dl*
 

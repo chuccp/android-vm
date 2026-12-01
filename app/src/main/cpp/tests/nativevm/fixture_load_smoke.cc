@@ -71,10 +71,15 @@ int main(int argc, char** argv) {
 
   dexvm::nativevm::GuestSymbol mix;
   dexvm::nativevm::GuestSymbol on_load_symbol;
+  dexvm::nativevm::GuestSymbol pthread_symbol;
   pass &= Check(runtime.FindExport("hp_mix_7f", &mix),
                 "payload export retained in guest module graph");
   pass &= Check(runtime.FindExport("JNI_OnLoad", &on_load_symbol),
                 "fixture JNI_OnLoad export retained");
+  pass &= Check(runtime.FindExport(
+                    "Java_com_coke_vm_HardenedNativeFixture_nativePthreadProbe",
+                    &pthread_symbol),
+                "fixture direct pthread JNI export retained");
   pass &= Check(on_load_symbol.address > mix.address,
                 "fixture and payload occupy distinct guest modules");
   pass &= Check(runtime.CallExport("hp_alive_7f", {}).value == 1,
@@ -92,6 +97,13 @@ int main(int argc, char** argv) {
       "Java_com_coke_vm_HardenedNativeFixture_a", {0, 0, 7});
   pass &= Check(mixed.ok && mixed.value == 722178,
                 "fixture a(7) executes through guest CPU and payload");
+  dexvm::nativevm::NativeCallResult pthread = runtime.CallExport(
+      "Java_com_coke_vm_HardenedNativeFixture_nativePthreadProbe",
+      {runtime.guest_jni_env(), 0});
+  pass &= Check(pthread.ok && pthread.value == 588,
+                pthread.ok ? "fixture pthread probe passed (result " +
+                                 std::to_string(pthread.value) + ")"
+                           : pthread.error);
 
   dexvm::nativevm::NativeCallResult identity = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_c", {0, 0});

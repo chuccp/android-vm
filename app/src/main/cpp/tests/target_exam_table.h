@@ -211,6 +211,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      true, 586, "f() cross-lib integrity"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeCallback", nullptr, nullptr, 0, 0, "I", true,
      587, "g() JNI upcall 0x4f21"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probePthread", nullptr, nullptr, 0, 0, "I", true,
+     588, "nativePthreadProbe attrs/identity/mutex/spin/FUTEX_WAKE_OP"},
 };
 
 inline constexpr int kTargetExamProbeCount =

@@ -58,7 +58,8 @@ fixture 方法并断言其返回的**哨兵 int**（VM 少实现一个语义就�
   constructor cookie 反篡改、`/proc/self/status` TracerPid 反调试、`getpid()` 密钥、滚动 XOR 字符串解密、
   `dladdr` 自省、`__android_log_print`；`JNI_OnLoad` 校验 cookie/`reserved==NULL`/版本协商返回 `JNI_VERSION_1_6`
 - JNI 面（绑定 host 侧 `com.coke.vm.HardenedNativeFixture`，预期值见 v1 `GuestNativeLibraryTest.kt`）：
-  静态导出 `a/b/c` + `Java_com_coke_vm_HardenedNativeFixture_register` 走 `RegisterNatives` 注册 a-g 共 7 个方法：
+  静态导出 `a/b/c` + `Java_com_coke_vm_HardenedNativeFixture_register` 走 `RegisterNatives` 注册 a-g 共 7 个方法；
+  `nativePthreadProbe` 通过 `Java_*` 导出验证 pthread attrs/tid/name/mutex/spin 和 `FUTEX_WAKE_OP`：
   `a(I)I` 跨库混合、`b()Ljava/lang/String;`="vm-hardened-so"、`c()I` dladdr+pid 键、`d([B)[B` 滚动 XOR+数组 JNI 拷贝+空指针 ThrowNew、
   `e()V` ThrowNew(`IllegalArgumentException`,"hardened-native-failure")、`f()I` 跨库完整性、`g()I` JNI 上调 Java 静态回调(0x4f21)
 - 注意：**target-app 的 Java 侧没有 `System.loadLibrary`**——加载考面属于 host/VM 侧
@@ -202,6 +203,6 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
   Toast 宿主真提示、PopupMenu（Copy/Share/Delete 点击回灌 + 外点关闭）、PopupWindow
   （elevation 浮层卡片 + 外点关闭回灌）；断言 = `uiautomator dump` 真控件树 +
   logcat `DexVmUiBridge/DexVmDialog/DexVmPopup` 事件。
-- 2026-12-01（本机可见 Android Emulator `emulator-5554`，API 37 arm64）：
-  宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 8/8，
+- 2026-12-02（本机可见 Android Emulator `emulator-5554`，API 37 arm64）：
+  宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 9/9，
   `JNI_OnLoad version=65542`；R7 `uiautomator` 抓到真实 Guest Gallery/TextView 树。

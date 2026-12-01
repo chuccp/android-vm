@@ -41,19 +41,45 @@ GuestNativeRuntime::GuestNativeRuntime()
       "memmove",              "memchr",            "snprintf",
       "pthread_mutex_init",   "pthread_mutex_destroy",
       "pthread_mutex_lock",   "pthread_mutex_trylock",
-      "pthread_mutex_timedlock", "pthread_mutex_unlock",
+      "pthread_mutex_timedlock", "pthread_mutex_timedlock_monotonic_np",
+      "pthread_mutex_clocklock", "pthread_mutex_unlock",
       "pthread_mutexattr_init", "pthread_mutexattr_destroy",
       "pthread_mutexattr_gettype", "pthread_mutexattr_settype",
       "pthread_mutexattr_getpshared", "pthread_mutexattr_setpshared",
       "pthread_mutexattr_getprotocol", "pthread_mutexattr_setprotocol",
+      "pthread_attr_init",     "pthread_attr_destroy",
+      "pthread_attr_getdetachstate", "pthread_attr_setdetachstate",
+      "pthread_attr_getstacksize", "pthread_attr_setstacksize",
+      "pthread_attr_getstack", "pthread_attr_setstack",
+      "pthread_attr_getguardsize", "pthread_attr_setguardsize",
+      "pthread_attr_getschedpolicy", "pthread_attr_setschedpolicy",
+      "pthread_attr_getschedparam", "pthread_attr_setschedparam",
+      "pthread_attr_getinheritsched", "pthread_attr_setinheritsched",
+      "pthread_attr_getscope", "pthread_attr_setscope",
       "pthread_cond_init",    "pthread_cond_destroy",
+      "pthread_condattr_init", "pthread_condattr_destroy",
+      "pthread_condattr_getclock", "pthread_condattr_setclock",
+      "pthread_condattr_getpshared", "pthread_condattr_setpshared",
       "pthread_cond_wait",    "pthread_cond_timedwait",
+      "pthread_cond_timedwait_monotonic_np", "pthread_cond_clockwait",
       "pthread_cond_signal",  "pthread_cond_broadcast",
       "pthread_rwlock_init",  "pthread_rwlock_destroy",
       "pthread_rwlock_rdlock", "pthread_rwlock_tryrdlock",
+      "pthread_rwlock_timedrdlock", "pthread_rwlock_timedrdlock_monotonic_np",
+      "pthread_rwlock_clockrdlock",
       "pthread_rwlock_wrlock", "pthread_rwlock_trywrlock",
+      "pthread_rwlock_timedwrlock", "pthread_rwlock_timedwrlock_monotonic_np",
+      "pthread_rwlock_clockwrlock",
       "pthread_rwlock_unlock", "pthread_barrier_init",
+      "pthread_rwlockattr_init", "pthread_rwlockattr_destroy",
+      "pthread_rwlockattr_getpshared", "pthread_rwlockattr_setpshared",
+      "pthread_rwlockattr_getkind_np", "pthread_rwlockattr_setkind_np",
       "pthread_barrier_destroy", "pthread_barrier_wait",
+      "pthread_barrierattr_init", "pthread_barrierattr_destroy",
+      "pthread_barrierattr_getpshared", "pthread_barrierattr_setpshared",
+      "pthread_spin_init",     "pthread_spin_destroy",
+      "pthread_spin_lock",     "pthread_spin_trylock",
+      "pthread_spin_unlock",
       "calloc",               "pthread_getspecific", "pthread_once",
       "pthread_setspecific",  "pthread_key_delete", "pthread_key_create",
       "getauxval",            "__system_property_get", "strncmp",
@@ -61,6 +87,10 @@ GuestNativeRuntime::GuestNativeRuntime()
       "pthread_create",       "pthread_join",
       "pthread_detach",        "pthread_self",     "pthread_equal",
       "pthread_exit",          "__errno",          "syscall",
+      "pthread_getattr_np",    "pthread_gettid_np",
+      "pthread_setname_np",    "pthread_getname_np",
+      "pthread_setschedparam", "pthread_getschedparam", "pthread_setschedprio",
+      "pthread_setaffinity_np", "pthread_getaffinity_np",
       "__pthread_cleanup_push", "__pthread_cleanup_pop",
       "__futex_wait",          "__futex_wait_ex",   "__futex_wake",
       "__futex_wake_ex",       "__futex_requeue",
@@ -186,7 +216,9 @@ bool GuestNativeRuntime::PrepareJniShell(std::string* error) {
   if (guest_java_vm_ != 0) return true;
   const uint64_t java_vm_table = AllocateGuest(64, 8, error);
   const uint64_t java_vm = AllocateGuest(8, 8, error);
-  const uint64_t jni_env = AllocateGuest(8, 8, error);
+  const uint64_t jni_env =
+      main_thread_ == nullptr ? AllocateGuest(8, 8, error)
+                              : main_thread_->jni_env();
   if (java_vm_table == 0 || java_vm == 0 || jni_env == 0) return false;
   constexpr uint64_t kGetEnvOffset = 0x30;
   const uint64_t get_env_token = kExternalThunkBase + 0x10000;
@@ -233,6 +265,24 @@ bool GuestNativeRuntime::FindExternalSymbol(const std::string& name,
     }
   }
   return false;
+}
+
+bool GuestNativeRuntime::BindJavaThreadPeer(uint64_t pthread_identity,
+                                            uint64_t peer,
+                                            std::string* error) {
+  GuestThread* thread = threads_->FindByPthread(pthread_identity);
+  if (thread == nullptr) {
+    if (error != nullptr) *error = "nativevm: unknown Guest pthread identity";
+    return false;
+  }
+  thread->SetJavaThreadPeer(peer);
+  return true;
+}
+
+uint64_t GuestNativeRuntime::FindJavaThreadPeer(
+    uint64_t pthread_identity) const {
+  GuestThread* thread = threads_->FindByPthread(pthread_identity);
+  return thread == nullptr ? 0 : thread->java_thread_peer();
 }
 
 bool GuestNativeRuntime::RunThreadKeyDestructors(GuestThread& thread,
@@ -291,6 +341,23 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     return set_result(static_cast<uint64_t>(status));
   };
+  auto set_negative_result = [&](int status) {
+    if (status == ECANCELED && current_thread != nullptr &&
+        current_thread->should_cancel_at_point()) {
+      cpu.RequestCancellation();
+      return true;
+    }
+    return set_result(static_cast<uint64_t>(
+        static_cast<int64_t>(status == 0 ? 0 : -status)));
+  };
+  auto set_syscall_error = [&](int status) {
+    if (current_thread == nullptr ||
+        !address_space_.WriteU32(threads_->ErrnoAddress(current_thread),
+                                 static_cast<uint32_t>(status))) {
+      return set_result(UINT64_MAX);
+    }
+    return set_result(UINT64_MAX);
+  };
   auto read_string = [&](uint64_t address) {
     const uint64_t length = GuestCStringLength(address);
     std::string value(length, '\0');
@@ -313,6 +380,71 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         std::chrono::duration_cast<std::chrono::system_clock::duration>(
             duration));
   };
+  auto read_deadline_for_clock = [&](uint64_t timespec_address,
+                                     int clock_id) {
+    if (clock_id == 0) return read_deadline(timespec_address);
+    uint64_t seconds = 0;
+    uint64_t nanoseconds = 0;
+    if (!address_space_.ReadU64(timespec_address, &seconds) ||
+        !address_space_.ReadU64(timespec_address + 8, &nanoseconds)) {
+      return std::chrono::system_clock::time_point::max();
+    }
+    const auto target =
+        std::chrono::steady_clock::time_point(
+            std::chrono::seconds(static_cast<int64_t>(seconds)) +
+            std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds)));
+    const auto now = std::chrono::steady_clock::now();
+    if (target <= now) {
+      return std::chrono::system_clock::now() - std::chrono::seconds(1);
+    }
+    return std::chrono::system_clock::now() +
+           std::chrono::duration_cast<std::chrono::system_clock::duration>(
+               target - now);
+  };
+  auto read_thread_attributes =
+      [&](uint64_t address, GuestThreadAttributes* attributes) {
+        if (address == 0) return true;
+        uint64_t stack_base = 0;
+        if (threads_->ThreadAttrGetDetachState(
+                address, &attributes->detach_state) != 0 ||
+            threads_->ThreadAttrGetStack(
+                address, &stack_base, &attributes->stack_size) != 0 ||
+            threads_->ThreadAttrGetGuardSize(
+                address, &attributes->guard_size) != 0 ||
+            threads_->ThreadAttrGetSchedPolicy(
+                address, &attributes->sched_policy) != 0 ||
+            threads_->ThreadAttrGetSchedPriority(
+                address, &attributes->sched_priority) != 0 ||
+            threads_->ThreadAttrGetInheritSched(
+                address, &attributes->inherit_sched) != 0 ||
+            threads_->ThreadAttrGetScope(address, &attributes->scope) != 0) {
+          uint32_t flags = 0;
+          uint64_t stack_base = 0;
+          uint32_t sched_policy = 0;
+          uint32_t sched_priority = 0;
+          uint32_t inherit_sched = 0;
+          uint32_t scope = 0;
+          if (!address_space_.ReadU32(address, &flags) ||
+              !address_space_.ReadU64(address + 8, &stack_base) ||
+              !address_space_.ReadU64(address + 16, &attributes->stack_size) ||
+              !address_space_.ReadU64(address + 24, &attributes->guard_size) ||
+              !address_space_.ReadU32(address + 32, &sched_policy) ||
+              !address_space_.ReadU32(address + 36, &sched_priority) ||
+              !address_space_.ReadU32(address + 40, &inherit_sched) ||
+              !address_space_.ReadU32(address + 44, &scope)) {
+            return false;
+          }
+          attributes->detach_state = (flags & 1u) != 0 ? 1 : 0;
+          attributes->stack_base = stack_base;
+          attributes->sched_policy = static_cast<int>(sched_policy);
+          attributes->sched_priority = static_cast<int>(sched_priority);
+          attributes->inherit_sched = static_cast<int>(inherit_sched);
+          attributes->scope = static_cast<int>(scope);
+          return true;
+        }
+        attributes->stack_base = stack_base;
+        return true;
+      };
 
   if (name == "__cxa_finalize" || name == "__cxa_atexit" ||
       name == "__register_atfork" || name == "__android_log_print" ||
@@ -323,7 +455,10 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "getpid") return set_result(static_cast<uint64_t>(::getpid()));
   if (name == "jni:GetEnv") {
     const uint64_t out = cpu.ReadX(1);
-    if (out == 0 || !address_space_.WriteU64(out, guest_jni_env_)) {
+    const uint64_t env = current_thread == nullptr
+                             ? guest_jni_env_
+                             : current_thread->jni_env();
+    if (out == 0 || !address_space_.WriteU64(out, env)) {
       if (error != nullptr) *error = "nativevm: JNI GetEnv output fault";
       return false;
     }
@@ -524,6 +659,125 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(static_cast<uint64_t>(threads_->Once(
         cpu.ReadX(0), cpu.ReadX(1), current_thread, error)));
   }
+  if (name == "pthread_attr_init") {
+    return set_result(
+        static_cast<uint64_t>(threads_->ThreadAttrInit(cpu.ReadX(0))));
+  }
+  if (name == "pthread_attr_destroy") {
+    return set_result(
+        static_cast<uint64_t>(threads_->ThreadAttrDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_attr_getdetachstate") {
+    int state = 0;
+    const int status = threads_->ThreadAttrGetDetachState(cpu.ReadX(0), &state);
+    return status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), state) ? 0
+                                                                         : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_attr_setdetachstate") {
+    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetDetachState(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_attr_getstacksize") {
+    uint64_t size = 0;
+    const int status = threads_->ThreadAttrGetStackSize(cpu.ReadX(0), &size);
+    return status == 0
+               ? set_result(address_space_.WriteU64(cpu.ReadX(1), size) ? 0
+                                                                        : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_attr_setstacksize") {
+    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetStackSize(
+        cpu.ReadX(0), cpu.ReadX(1))));
+  }
+  if (name == "pthread_attr_getstack") {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    const int status =
+        threads_->ThreadAttrGetStack(cpu.ReadX(0), &base, &size);
+    if (status != 0) return set_result(static_cast<uint64_t>(status));
+    if (!address_space_.WriteU64(cpu.ReadX(1), base) ||
+        !address_space_.WriteU64(cpu.ReadX(2), size)) {
+      return set_result(static_cast<uint64_t>(EFAULT));
+    }
+    return set_result(0);
+  }
+  if (name == "pthread_attr_setstack") {
+    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetStack(
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2))));
+  }
+  if (name == "pthread_attr_getguardsize") {
+    uint64_t size = 0;
+    const int status = threads_->ThreadAttrGetGuardSize(cpu.ReadX(0), &size);
+    return status == 0
+               ? set_result(address_space_.WriteU64(cpu.ReadX(1), size) ? 0
+                                                                        : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_attr_setguardsize") {
+    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetGuardSize(
+        cpu.ReadX(0), cpu.ReadX(1))));
+  }
+  if (name == "pthread_attr_getschedpolicy") {
+    int policy = 0;
+    const int status =
+        threads_->ThreadAttrGetSchedPolicy(cpu.ReadX(0), &policy);
+    return status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), policy)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_attr_setschedpolicy") {
+    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetSchedPolicy(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_attr_getschedparam") {
+    int priority = 0;
+    const int status =
+        threads_->ThreadAttrGetSchedPriority(cpu.ReadX(0), &priority);
+    return status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), priority)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_attr_setschedparam") {
+    uint32_t priority = 0;
+    if (!address_space_.ReadU32(cpu.ReadX(1), &priority)) {
+      return set_result(static_cast<uint64_t>(EFAULT));
+    }
+    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetSchedPriority(
+        cpu.ReadX(0), static_cast<int>(priority))));
+  }
+  if (name == "pthread_attr_getinheritsched") {
+    int inherit = 0;
+    const int status =
+        threads_->ThreadAttrGetInheritSched(cpu.ReadX(0), &inherit);
+    return status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), inherit)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_attr_setinheritsched") {
+    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetInheritSched(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_attr_getscope") {
+    int scope = 0;
+    const int status = threads_->ThreadAttrGetScope(cpu.ReadX(0), &scope);
+    return status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), scope)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_attr_setscope") {
+    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetScope(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
+  }
   if (name == "pthread_mutexattr_init") {
     return set_result(
         static_cast<uint64_t>(threads_->MutexAttrInit(cpu.ReadX(0))));
@@ -602,26 +856,88 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_cancelable_result(threads_->MutexTimedLock(
         cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1))));
   }
+  if (name == "pthread_mutex_timedlock_monotonic_np") {
+    return set_cancelable_result(threads_->MutexTimedLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(cpu.ReadX(1), 1)));
+  }
+  if (name == "pthread_mutex_clocklock") {
+    return set_cancelable_result(threads_->MutexTimedLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(
+            cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
+  }
   if (name == "pthread_mutex_unlock") {
     return set_result(static_cast<uint64_t>(
         threads_->MutexUnlock(cpu.ReadX(0), current_thread)));
   }
   if (name == "pthread_cond_init") {
-    return set_result(static_cast<uint64_t>(
-        threads_->CondInit(cpu.ReadX(0))));
+    int clock_id = 0;
+    if (cpu.ReadX(1) != 0) {
+      threads_->CondAttrGetClock(cpu.ReadX(1), &clock_id);
+    }
+    return set_result(
+        static_cast<uint64_t>(threads_->CondInit(cpu.ReadX(0), clock_id)));
   }
   if (name == "pthread_cond_destroy") {
     return set_result(static_cast<uint64_t>(
         threads_->CondDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_condattr_init") {
+    return set_result(
+        static_cast<uint64_t>(threads_->CondAttrInit(cpu.ReadX(0))));
+  }
+  if (name == "pthread_condattr_destroy") {
+    return set_result(
+        static_cast<uint64_t>(threads_->CondAttrDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_condattr_getclock") {
+    int clock_id = 0;
+    const int status = threads_->CondAttrGetClock(cpu.ReadX(0), &clock_id);
+    return status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), clock_id)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_condattr_setclock") {
+    return set_result(static_cast<uint64_t>(threads_->CondAttrSetClock(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_condattr_getpshared") {
+    int pshared = 0;
+    const int status = threads_->CondAttrGetPshared(cpu.ReadX(0), &pshared);
+    return status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_condattr_setpshared") {
+    return set_result(static_cast<uint64_t>(threads_->CondAttrSetPshared(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
   }
   if (name == "pthread_cond_wait") {
     return set_cancelable_result(
         threads_->CondWait(cpu.ReadX(0), cpu.ReadX(1), current_thread));
   }
   if (name == "pthread_cond_timedwait") {
+    int clock_id = 0;
+    threads_->CondGetClock(cpu.ReadX(0), &clock_id);
     return set_cancelable_result(threads_->CondTimedWait(
         cpu.ReadX(0), cpu.ReadX(1), current_thread,
-        read_deadline(cpu.ReadX(2))));
+        read_deadline_for_clock(cpu.ReadX(2), clock_id)));
+  }
+  if (name == "pthread_cond_timedwait_monotonic_np") {
+    return set_cancelable_result(threads_->CondTimedWait(
+        cpu.ReadX(0), cpu.ReadX(1), current_thread,
+        read_deadline_for_clock(cpu.ReadX(2), 1)));
+  }
+  if (name == "pthread_cond_clockwait") {
+    return set_cancelable_result(threads_->CondTimedWait(
+        cpu.ReadX(0), cpu.ReadX(1), current_thread,
+        read_deadline_for_clock(
+            cpu.ReadX(3), static_cast<int>(cpu.ReadX(2)))));
   }
   if (name == "pthread_cond_signal") {
     return set_result(static_cast<uint64_t>(
@@ -643,6 +959,21 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_cancelable_result(
         threads_->RwLockReadLock(cpu.ReadX(0), current_thread));
   }
+  if (name == "pthread_rwlock_timedrdlock") {
+    return set_cancelable_result(threads_->RwLockTimedReadLock(
+        cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1))));
+  }
+  if (name == "pthread_rwlock_timedrdlock_monotonic_np") {
+    return set_cancelable_result(threads_->RwLockTimedReadLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(cpu.ReadX(1), 1)));
+  }
+  if (name == "pthread_rwlock_clockrdlock") {
+    return set_cancelable_result(threads_->RwLockTimedReadLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(
+            cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
+  }
   if (name == "pthread_rwlock_tryrdlock") {
     return set_result(static_cast<uint64_t>(
         threads_->RwLockTryReadLock(cpu.ReadX(0), current_thread)));
@@ -651,6 +982,21 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_cancelable_result(
         threads_->RwLockWriteLock(cpu.ReadX(0), current_thread));
   }
+  if (name == "pthread_rwlock_timedwrlock") {
+    return set_cancelable_result(threads_->RwLockTimedWriteLock(
+        cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1))));
+  }
+  if (name == "pthread_rwlock_timedwrlock_monotonic_np") {
+    return set_cancelable_result(threads_->RwLockTimedWriteLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(cpu.ReadX(1), 1)));
+  }
+  if (name == "pthread_rwlock_clockwrlock") {
+    return set_cancelable_result(threads_->RwLockTimedWriteLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(
+            cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
+  }
   if (name == "pthread_rwlock_trywrlock") {
     return set_result(static_cast<uint64_t>(
         threads_->RwLockTryWriteLock(cpu.ReadX(0), current_thread)));
@@ -658,6 +1004,40 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "pthread_rwlock_unlock") {
     return set_result(static_cast<uint64_t>(
         threads_->RwLockUnlock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_rwlockattr_init") {
+    return set_result(
+        static_cast<uint64_t>(threads_->RwLockAttrInit(cpu.ReadX(0))));
+  }
+  if (name == "pthread_rwlockattr_destroy") {
+    return set_result(
+        static_cast<uint64_t>(threads_->RwLockAttrDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_rwlockattr_getpshared") {
+    int pshared = 0;
+    const int status =
+        threads_->RwLockAttrGetPshared(cpu.ReadX(0), &pshared);
+    return status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_rwlockattr_setpshared") {
+    return set_result(static_cast<uint64_t>(threads_->RwLockAttrSetPshared(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_rwlockattr_getkind_np") {
+    int kind = 0;
+    const int status = threads_->RwLockAttrGetKind(cpu.ReadX(0), &kind);
+    return status == 0
+               ? set_result(
+                     address_space_.WriteU32(cpu.ReadX(1), kind) ? 0 : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_rwlockattr_setkind_np") {
+    return set_result(static_cast<uint64_t>(threads_->RwLockAttrSetKind(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
   }
   if (name == "pthread_barrier_init") {
     return set_result(static_cast<uint64_t>(threads_->BarrierInit(
@@ -671,44 +1051,161 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_cancelable_result(
         threads_->BarrierWait(cpu.ReadX(0), current_thread));
   }
+  if (name == "pthread_barrierattr_init") {
+    return set_result(
+        static_cast<uint64_t>(threads_->BarrierAttrInit(cpu.ReadX(0))));
+  }
+  if (name == "pthread_barrierattr_destroy") {
+    return set_result(
+        static_cast<uint64_t>(threads_->BarrierAttrDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_barrierattr_getpshared") {
+    int pshared = 0;
+    const int status =
+        threads_->BarrierAttrGetPshared(cpu.ReadX(0), &pshared);
+    return status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_barrierattr_setpshared") {
+    return set_result(static_cast<uint64_t>(threads_->BarrierAttrSetPshared(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_spin_init") {
+    return set_result(
+        static_cast<uint64_t>(threads_->SpinInit(cpu.ReadX(0))));
+  }
+  if (name == "pthread_spin_destroy") {
+    return set_result(
+        static_cast<uint64_t>(threads_->SpinDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_spin_lock") {
+    return set_result(
+        static_cast<uint64_t>(threads_->SpinLock(cpu.ReadX(0))));
+  }
+  if (name == "pthread_spin_trylock") {
+    return set_result(
+        static_cast<uint64_t>(threads_->SpinTryLock(cpu.ReadX(0))));
+  }
+  if (name == "pthread_spin_unlock") {
+    return set_result(
+        static_cast<uint64_t>(threads_->SpinUnlock(cpu.ReadX(0))));
+  }
   if (name == "__futex_wait") {
     const uint64_t timeout = cpu.ReadX(2);
-    return set_cancelable_result(threads_->FutexWait(
+    return set_negative_result(threads_->FutexWait(
         cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(1)), current_thread,
         timeout == 0 ? std::chrono::system_clock::time_point::max()
                      : read_deadline(timeout),
         timeout != 0));
   }
   if (name == "__futex_wait_ex") {
-    const uint64_t timeout = cpu.ReadX(3);
-    return set_cancelable_result(threads_->FutexWait(
+    const uint64_t timeout = cpu.ReadX(4);
+    return set_negative_result(threads_->FutexWait(
         cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(2)), current_thread,
         timeout == 0 ? std::chrono::system_clock::time_point::max()
                      : read_deadline(timeout),
         timeout != 0));
   }
   if (name == "__futex_wake") {
+    if (cpu.ReadX(0) == 0) return set_negative_result(EINVAL);
     return set_result(static_cast<uint64_t>(threads_->FutexWake(
         cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(1)))));
   }
   if (name == "__futex_wake_ex") {
+    if (cpu.ReadX(0) == 0) return set_negative_result(EINVAL);
     return set_result(static_cast<uint64_t>(threads_->FutexWake(
         cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(2)))));
   }
   if (name == "__futex_requeue") {
+    if (cpu.ReadX(0) == 0 || cpu.ReadX(1) == 0) {
+      return set_negative_result(EINVAL);
+    }
     return set_result(static_cast<uint64_t>(threads_->FutexRequeue(
         cpu.ReadX(0), cpu.ReadX(1), static_cast<unsigned>(cpu.ReadX(2)),
         static_cast<unsigned>(cpu.ReadX(3)))));
   }
+  if (name == "syscall") {
+    constexpr uint64_t kA64SysFutex = 98;
+    constexpr uint64_t kA64SysGettid = 178;
+    constexpr uint64_t kA64SysGetpid = 172;
+    constexpr uint64_t kFutexPrivate = 128;
+    constexpr uint64_t kFutexClockRealtime = 256;
+    constexpr unsigned kFutexWait = 0;
+    constexpr unsigned kFutexWake = 1;
+    constexpr unsigned kFutexRequeue = 3;
+    constexpr unsigned kFutexWakeOp = 5;
+    constexpr unsigned kFutexWaitBitset = 9;
+    constexpr unsigned kFutexWakeBitset = 10;
+    const uint64_t number = cpu.ReadX(0);
+    if (number == kA64SysGettid) {
+      return set_result(current_thread == nullptr ? 0 : current_thread->tid());
+    }
+    if (number == kA64SysGetpid) {
+      return set_result(static_cast<uint64_t>(::getpid()));
+    }
+    if (number != kA64SysFutex) return set_syscall_error(ENOSYS);
+    const uint64_t address = cpu.ReadX(1);
+    const uint64_t flags = cpu.ReadX(2);
+    const unsigned operation =
+        static_cast<unsigned>(flags & ~(kFutexPrivate | kFutexClockRealtime));
+    if (operation == kFutexWait || operation == kFutexWaitBitset) {
+      if (operation == kFutexWaitBitset && cpu.ReadX(6) != UINT32_MAX) {
+        return set_syscall_error(ENOSYS);
+      }
+      const uint64_t timeout = cpu.ReadX(4);
+      const int status = threads_->FutexWait(
+          address, static_cast<uint32_t>(cpu.ReadX(3)), current_thread,
+          timeout == 0 ? std::chrono::system_clock::time_point::max()
+                       : read_deadline(timeout),
+          timeout != 0);
+      if (status == ECANCELED && current_thread != nullptr &&
+          current_thread->should_cancel_at_point()) {
+        cpu.RequestCancellation();
+        return true;
+      }
+      return status == 0 ? set_result(0) : set_syscall_error(status);
+    }
+    if (operation == kFutexWake || operation == kFutexWakeBitset) {
+      if (operation == kFutexWakeBitset && cpu.ReadX(6) != UINT32_MAX) {
+        return set_syscall_error(ENOSYS);
+      }
+      return set_result(static_cast<uint64_t>(
+          threads_->FutexWake(address, static_cast<unsigned>(cpu.ReadX(3)))));
+    }
+    if (operation == kFutexRequeue) {
+      return set_result(static_cast<uint64_t>(threads_->FutexRequeue(
+          address, cpu.ReadX(5), static_cast<unsigned>(cpu.ReadX(3)),
+          static_cast<unsigned>(cpu.ReadX(4)))));
+    }
+    if (operation == kFutexWakeOp) {
+      return set_result(static_cast<uint64_t>(threads_->FutexWakeOp(
+          address, static_cast<unsigned>(cpu.ReadX(3)), cpu.ReadX(5),
+          static_cast<unsigned>(cpu.ReadX(4)),
+          static_cast<uint32_t>(cpu.ReadX(6)))));
+    }
+    return set_syscall_error(ENOSYS);
+  }
   if (name == "pthread_create") {
     const uint64_t thread_out = cpu.ReadX(0);
+    const uint64_t attr_address = cpu.ReadX(1);
     const uint64_t start_routine = cpu.ReadX(2);
     const uint64_t start_arg = cpu.ReadX(3);
+    GuestThreadAttributes attributes;
+    if (!read_thread_attributes(attr_address, &attributes)) {
+      return set_result(static_cast<uint64_t>(EINVAL));
+    }
     std::string create_error;
-    GuestThread* thread = threads_->Create(&create_error);
+    GuestThread* thread = threads_->Create(attributes, &create_error);
     if (thread == nullptr ||
         !threads_->Start(thread, start_routine, {start_arg}, &create_error) ||
         !address_space_.WriteU64(thread_out, thread->pthread_identity())) {
+      return set_result(static_cast<uint64_t>(EAGAIN));
+    }
+    if (attributes.detach_state != 0 &&
+        threads_->Detach(thread->tid(), &create_error) != 0) {
       return set_result(static_cast<uint64_t>(EAGAIN));
     }
     return set_result(0);
@@ -741,6 +1238,126 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "pthread_equal") {
     return set_result(cpu.ReadX(0) == cpu.ReadX(1) ? 1 : 0);
+  }
+  if (name == "pthread_getattr_np") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThreadAttributes attributes;
+    const int read_status = threads_->GetThreadAttributes(target, &attributes);
+    if (read_status != 0) return set_result(static_cast<uint64_t>(read_status));
+    const uint64_t attr_out = cpu.ReadX(1);
+    int status = threads_->ThreadAttrInit(attr_out);
+    if (status == 0) {
+      status = threads_->ThreadAttrSetDetachState(
+          attr_out, attributes.detach_state);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetStack(
+          attr_out, attributes.stack_base, attributes.stack_size);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetGuardSize(
+          attr_out, attributes.guard_size);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetSchedPolicy(
+          attr_out, attributes.sched_policy);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetSchedPriority(
+          attr_out, attributes.sched_priority);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetInheritSched(
+          attr_out, attributes.inherit_sched);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetScope(attr_out, attributes.scope);
+    }
+    return set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "pthread_gettid_np") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    return set_result(target == nullptr ? ESRCH : target->tid());
+  }
+  if (name == "pthread_setname_np") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    const std::string thread_name = read_string(cpu.ReadX(1));
+    return set_result(static_cast<uint64_t>(
+        threads_->SetThreadName(target, thread_name)));
+  }
+  if (name == "pthread_getname_np") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    const uint64_t capacity = cpu.ReadX(2);
+    if (capacity == 0) return set_result(static_cast<uint64_t>(EINVAL));
+    std::string thread_name;
+    const int status = threads_->GetThreadName(target, &thread_name);
+    if (status != 0) return set_result(static_cast<uint64_t>(status));
+    if (capacity < thread_name.size() + 1) {
+      return set_result(static_cast<uint64_t>(ERANGE));
+    }
+    if (!address_space_.Write(cpu.ReadX(1), thread_name.c_str(),
+                              thread_name.size() + 1)) {
+      return set_result(static_cast<uint64_t>(EFAULT));
+    }
+    return set_result(0);
+  }
+  if (name == "pthread_setschedparam") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    uint32_t priority = 0;
+    if (!address_space_.ReadU32(cpu.ReadX(2), &priority)) {
+      return set_result(static_cast<uint64_t>(EFAULT));
+    }
+    return set_result(static_cast<uint64_t>(threads_->SetThreadSchedParam(
+        target, static_cast<int>(cpu.ReadX(1)), static_cast<int>(priority))));
+  }
+  if (name == "pthread_getschedparam") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    int policy = 0;
+    int priority = 0;
+    const int status =
+        threads_->GetThreadSchedParam(target, &policy, &priority);
+    if (status != 0) return set_result(static_cast<uint64_t>(status));
+    if (!address_space_.WriteU32(cpu.ReadX(1), policy) ||
+        !address_space_.WriteU32(cpu.ReadX(2), priority)) {
+      return set_result(static_cast<uint64_t>(EFAULT));
+    }
+    return set_result(0);
+  }
+  if (name == "pthread_setschedprio") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    int policy = 0;
+    int priority = 0;
+    threads_->GetThreadSchedParam(target, &policy, &priority);
+    return set_result(static_cast<uint64_t>(threads_->SetThreadSchedParam(
+        target, policy, static_cast<int>(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_setaffinity_np") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    const size_t size = static_cast<size_t>(cpu.ReadX(1));
+    const uint64_t mask = cpu.ReadX(2);
+    if (size < kGuestCpuSetSize || !address_space_.IsReadable(mask, size)) {
+      return set_result(static_cast<uint64_t>(EINVAL));
+    }
+    return set_result(static_cast<uint64_t>(threads_->SetThreadAffinity(
+        target, reinterpret_cast<const void*>(mask), size)));
+  }
+  if (name == "pthread_getaffinity_np") {
+    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    const size_t size = static_cast<size_t>(cpu.ReadX(1));
+    const uint64_t mask = cpu.ReadX(2);
+    if (size < kGuestCpuSetSize || !address_space_.IsWritable(mask, size)) {
+      return set_result(static_cast<uint64_t>(EINVAL));
+    }
+    return set_result(static_cast<uint64_t>(threads_->GetThreadAffinity(
+        target, reinterpret_cast<void*>(mask), size)));
   }
   if (name == "pthread_exit") {
     cpu.RequestThreadExit(cpu.ReadX(0));
