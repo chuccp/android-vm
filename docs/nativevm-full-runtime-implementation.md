@@ -1,12 +1,12 @@
 # Guest Native VM 完整平台运行时实施文档
 
 > 状态：P0 已完成；P1 的 A64ThreadContext、GuestThreadManager、Guest TLS/
-> errno、carrier 和基础 pthread create/join/detach/self/equal/exit 已实现。
-> mutex/cond/rwlock/barrier/once 基础语义已接入。
-> futex wait/wake 和 key destructor 基础路径已接入。
-> P1 剩余：完整 futex requeue/wake-op/robust、cleanup/cancel、
-> priority inheritance 和完整 carrier 调度。
-> 日期：2026-12-01  
+> errno、carrier 和 pthread create/join/detach/self/equal/exit 已实现。
+> mutex/cond/rwlock/barrier/once、cleanup handler、key destructor、
+> mutex attributes 和 robust owner-death 状态机已接入。
+> P1 剩余：真实 futex wait queue/WAKE_OP、priority inheritance、
+> 完整 carrier 调度和 Guest/host Thread peer 精确绑定。
+> 日期：2026-12-02
 > 当前基线：[current-status.md](current-status.md)  
 > 目标：在现有 Guest Native VM 首版上实现完整 Bionic ABI、pthread/TLS、
 > Guest signal、完整 JNI API、自修改代码语义和 AArch64 JIT，并将每一层接入
@@ -277,6 +277,10 @@ GuestThreadManager 执行。
 - `pthread_kill`、`pthread_sigmask`；
 - futex wait/wake/requeue；
 - atfork prepare/parent/child。
+
+目标 API 必须按响应式 Bionic 表面裁剪：NDK API 35 的 public pthread headers
+没有 cancellation family，robust mutex API 也未公开。VM 可以实现内部状态机，
+但不能把宿主并不存在的 public ABI 虚构成 Guest 可见 Bionic ABI。
 
 GuestTask 负责调度状态，GuestThread 负责 native ABI 身份；两者通过稳定 TID
 绑定。阻塞的 pthread 操作进入 wait queue 或 FutexTable，不阻塞所有 GuestTask。
@@ -1450,7 +1454,7 @@ Guest ABI layout probe                  available (API 35, 4 KB page)
 session module generation               first=1, second=2, new session=1
 ```
 
-### P1：GuestThread 与 TLS（基础已完成，完整 pthread 进行中）
+### P1：GuestThread 与 TLS（核心已通过，完整 pthread 进行中）
 
 交付：
 
@@ -1467,7 +1471,7 @@ session module generation               first=1, second=2, new session=1
 - 多线程 JNI local frame 隔离。
 - 阻塞线程不耗尽 carrier。
 
-2026-12-01 P1 基础结果：
+2026-12-01/02 P1 核心结果：
 
 ```text
 A64ThreadContext                   implemented
@@ -1484,7 +1488,24 @@ concurrent mutex serialization      PASS
 thread-safe address-space ranges    PASS
 guest futex wait/wake               PASS
 thread exit callback                 PASS
+cleanup push/pop LIFO                PASS
+pthread_exit cleanup                 PASS
+mutex attribute round-trip           PASS
+robust owner-death recovery          PASS
+internal deferred/async cancellation PASS
 ```
+
+重要边界：Android NDK/Bionic public headers 不提供 `pthread_cancel`、
+`pthread_testcancel`、`pthread_setcancelstate`、`pthread_setcanceltype`，
+因此这些取消入口不会作为 Guest Bionic 符号暴露。VM 内部已保留取消状态机，
+用于 carrier 回收和未来非 Android Guest 运行时；当前 Guest 可见的线程清理
+入口是 Bionic 确实提供的 `pthread_cleanup_push/pop` 与 `pthread_exit`。
+
+robust mutex 同样不是当前 Android public pthread 表面的一部分。VM 内部实现
+`EOWNERDEAD`、`MutexConsistent` 和 `ENOTRECOVERABLE` 状态机，为后续 Guest
+ABI/系统库扩展预留；目标 APK 不能声称可以通过 public Android API 调用它。
+`PTHREAD_PRIO_INHERIT` 属性已可保存和读取，但 carrier 调度器尚未实施优先级
+继承。
 
 ### P2：Syscall、Bionic、Guest dl*
 

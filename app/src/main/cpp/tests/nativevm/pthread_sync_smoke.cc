@@ -1,6 +1,7 @@
 #include <sys/mman.h>
 
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <cstdint>
 #include <iostream>
@@ -100,7 +101,11 @@ int main() {
     }
   });
   while (!ready.load(std::memory_order_acquire)) std::this_thread::yield();
-  manager.CondSignal(cond);
+  for (int i = 0;
+       i < 1000 && !awakened.load(std::memory_order_acquire); ++i) {
+    manager.CondSignal(cond);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
   cond_waiter.join();
   pass &= Check(awakened.load(std::memory_order_acquire),
                 "condition signal wakes waiting GuestThread");
@@ -146,5 +151,142 @@ int main() {
   uint32_t once_count = 0;
   memory.ReadU32(once_value, &once_count);
   pass &= Check(once_count == 1, "pthread_once guest side effect count == 1");
+
+  const uint64_t cleanup_result = mutex + 0x600;
+  const uint64_t cleanup_node_a = mutex + 0x620;
+  const uint64_t cleanup_node_b = mutex + 0x640;
+  const uint64_t cleanup_routine_a = once_pc + 0x100;
+  const uint64_t cleanup_routine_b = once_pc + 0x200;
+  std::vector<uint32_t> cleanup_code_a;
+  std::vector<uint32_t> cleanup_code_b;
+  AppendMovWide(&cleanup_code_a, 1, cleanup_result);
+  AppendMovWide(&cleanup_code_a, 2, 1);
+  cleanup_code_a.push_back(0xB9000022u);  // str w2, [x1]
+  cleanup_code_a.push_back(0xD65F03C0u);  // ret
+  AppendMovWide(&cleanup_code_b, 1, cleanup_result);
+  AppendMovWide(&cleanup_code_b, 2, 2);
+  cleanup_code_b.push_back(0xB9000022u);  // str w2, [x1]
+  cleanup_code_b.push_back(0xD65F03C0u);  // ret
+  memory.Write(cleanup_routine_a, cleanup_code_a.data(),
+               cleanup_code_a.size() * sizeof(uint32_t));
+  memory.Write(cleanup_routine_b, cleanup_code_b.data(),
+               cleanup_code_b.size() * sizeof(uint32_t));
+
+  GuestThread* cleanup_thread = manager.Create(&error);
+  if (cleanup_thread == nullptr) return 1;
+  memory.WriteU32(cleanup_result, 0);
+  pass &= Check(manager.PushCleanup(cleanup_thread, cleanup_node_a,
+                                    cleanup_routine_a, 0) == 0 &&
+                    manager.PushCleanup(cleanup_thread, cleanup_node_b,
+                                        cleanup_routine_b, 0) == 0,
+                "pthread cleanup handlers pushed in LIFO order");
+  pass &= Check(manager.Cancel(cleanup_thread) == 0 &&
+                    manager.RunCleanupHandlers(cleanup_thread,
+                                               cleanup_thread->cpu(), &error),
+                "cancellation runs Guest cleanup handlers");
+  uint32_t cleanup_order = 0;
+  memory.ReadU32(cleanup_result, &cleanup_order);
+  pass &= Check(cleanup_order == 1,
+                "cleanup handlers execute from newest to oldest");
+
+  GuestThread* cleanup_pop_thread = manager.Create(&error);
+  if (cleanup_pop_thread == nullptr) return 1;
+  memory.WriteU32(cleanup_result, 0);
+  pass &= Check(manager.PushCleanup(cleanup_pop_thread, cleanup_node_a,
+                                    cleanup_routine_a, 0) == 0 &&
+                    manager.PopCleanup(cleanup_pop_thread, cleanup_node_a,
+                                       true, cleanup_pop_thread->cpu(),
+                                       &error) == 0 &&
+                    manager.PopCleanup(cleanup_pop_thread, cleanup_node_a,
+                                       false, cleanup_pop_thread->cpu(),
+                                       &error) == EINVAL,
+                "pthread_cleanup_pop removes the handler exactly once");
+  memory.ReadU32(cleanup_result, &cleanup_order);
+  pass &= Check(cleanup_order == 1,
+                "pthread_cleanup_pop execute flag runs the Guest routine");
+
+  GuestThread* cancel_state_thread = manager.Create(&error);
+  if (cancel_state_thread == nullptr) return 1;
+  int old_cancel_state = -1;
+  pass &= Check(manager.SetCancelState(cancel_state_thread, 1,
+                                       &old_cancel_state) == 0 &&
+                    old_cancel_state == 0 &&
+                    manager.Cancel(cancel_state_thread) == 0 &&
+                    manager.TestCancel(cancel_state_thread) == 0,
+                "disabled cancellation remains pending");
+  pass &= Check(manager.SetCancelState(cancel_state_thread, 0,
+                                       &old_cancel_state) == 0 &&
+                    old_cancel_state == 1 &&
+                    manager.TestCancel(cancel_state_thread) == ECANCELED,
+                "enabling cancellation exposes a pending request");
+
+  const uint64_t canceled_cond = mutex + 0xA00;
+  const uint64_t canceled_mutex = mutex + 0xA80;
+  GuestThread* canceled_waiter = manager.Create(&error);
+  if (canceled_waiter == nullptr) return 1;
+  manager.CondInit(canceled_cond);
+  manager.MutexInit(canceled_mutex, 0);
+  std::atomic<bool> canceled_waiter_ready{false};
+  std::atomic<int> canceled_wait_result{0};
+  std::thread canceled_wait_thread([&] {
+    if (manager.MutexLock(canceled_mutex, canceled_waiter) == 0) {
+      canceled_waiter_ready.store(true, std::memory_order_release);
+      canceled_wait_result.store(
+          manager.CondWait(canceled_cond, canceled_mutex, canceled_waiter),
+          std::memory_order_release);
+    }
+  });
+  while (!canceled_waiter_ready.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  manager.Cancel(canceled_waiter);
+  canceled_wait_thread.join();
+  pass &= Check(canceled_wait_result.load(std::memory_order_acquire) ==
+                    ECANCELED,
+                "condition wait wakes with ECANCELED for a canceled GuestThread");
+
+  const uint64_t attr_address = mutex + 0x800;
+  int attr_value = -1;
+  pass &= Check(manager.MutexAttrInit(attr_address) == 0 &&
+                    manager.MutexAttrSetType(attr_address, 1) == 0 &&
+                    manager.MutexAttrGetType(attr_address, &attr_value) == 0 &&
+                    attr_value == 1 &&
+                    manager.MutexAttrSetProtocol(attr_address, 1) == 0 &&
+                    manager.MutexAttrGetProtocol(attr_address, &attr_value) ==
+                        0 &&
+                    attr_value == 1,
+                "pthread mutex attributes round-trip");
+  pass &= Check(manager.MutexAttrDestroy(attr_address) == 0 &&
+                    manager.MutexAttrGetType(attr_address, &attr_value) ==
+                        EINVAL,
+                "destroyed mutex attributes leave no live record");
+
+  const uint64_t robust_mutex = mutex + 0x900;
+  GuestThread* robust_owner = manager.Create(&error);
+  GuestThread* robust_consumer = manager.Create(&error);
+  GuestThread* robust_next = manager.Create(&error);
+  if (robust_owner == nullptr || robust_consumer == nullptr ||
+      robust_next == nullptr) {
+    return 1;
+  }
+  pass &= Check(manager.MutexInit(robust_mutex, 0, true) == 0 &&
+                    manager.MutexLock(robust_mutex, robust_owner) == 0,
+                "robust mutex acquired by Guest owner");
+  manager.ReleaseThreadResources(robust_owner);
+  pass &= Check(manager.MutexLock(robust_mutex, robust_consumer) ==
+                    EOWNERDEAD &&
+                    manager.MutexConsistent(robust_mutex, robust_consumer) ==
+                        0 &&
+                    manager.MutexUnlock(robust_mutex, robust_consumer) == 0,
+                "robust mutex reports and recovers owner death");
+  pass &= Check(manager.MutexLock(robust_mutex, robust_consumer) == 0,
+                "recovered robust mutex can be locked again");
+  manager.ReleaseThreadResources(robust_consumer);
+  pass &= Check(manager.MutexLock(robust_mutex, robust_next) == EOWNERDEAD &&
+                    manager.MutexUnlock(robust_mutex, robust_next) ==
+                        ENOTRECOVERABLE &&
+                    manager.MutexLock(robust_mutex, robust_next) ==
+                        ENOTRECOVERABLE,
+                "unconsistent robust mutex becomes unrecoverable");
   return pass ? 0 : 1;
 }

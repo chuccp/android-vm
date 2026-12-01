@@ -126,5 +126,24 @@ int main() {
   pass &= Check(waiter_woken.load(std::memory_order_acquire),
                 "guest futex wait/wake wakes waiter");
 
+  const uint64_t cancellation_pc = pc + 0x400;
+  const uint32_t cancellation_program[] = {
+      0x14000000u,  // b .
+  };
+  memory.Write(cancellation_pc, cancellation_program,
+               sizeof(cancellation_program));
+  GuestThread* cancellable = manager.Create(&error);
+  if (cancellable == nullptr) return 1;
+  pass &= Check(manager.SetCancelType(cancellable, 1, nullptr) == 0 &&
+                    manager.Start(cancellable, cancellation_pc, {}, &error),
+                error.empty() ? "asynchronous Guest cancellation armed"
+                              : error);
+  uint64_t cancellation_value = 0;
+  manager.Cancel(cancellable);
+  pass &= Check(manager.Join(cancellable->tid(), &cancellation_value,
+                             &error) == 0 &&
+                    cancellation_value == UINT64_MAX,
+                "asynchronous cancellation stops the Guest interpreter");
+
   return pass ? 0 : 1;
 }

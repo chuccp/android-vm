@@ -175,7 +175,7 @@ bool A64Cpu::HandleExternal(uint64_t token, std::string* error) {
     }
     return false;
   }
-  if (return_requested_) {
+  if (termination_requested_) {
     context_.pc = kReturnSentinel;
     WriteX(0, requested_return_value_);
     return true;
@@ -184,7 +184,18 @@ bool A64Cpu::HandleExternal(uint64_t token, std::string* error) {
   return true;
 }
 
+bool A64Cpu::PollCancellation() {
+  if (termination_requested_ || !cancellation_check_ ||
+      !cancellation_check_()) {
+    return false;
+  }
+  RequestCancellation();
+  context_.pc = kReturnSentinel;
+  return true;
+}
+
 bool A64Cpu::Step(std::string* error) {
+  if (PollCancellation()) return true;
   uint32_t instruction = 0;
   if (!address_space_.ReadU32(context_.pc, &instruction)) {
     if (context_.pc >= kExternalThunkBase && context_.pc < kReturnSentinel) {
@@ -730,7 +741,8 @@ bool A64Cpu::Step(std::string* error) {
 A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& arguments,
                            uint64_t max_steps) {
   A64CallResult result;
-  return_requested_ = false;
+  termination_requested_ = false;
+  requested_termination_ = A64CallTermination::kReturned;
   requested_return_value_ = 0;
   result.first_pc = guest_pc;
   result.last_pc = guest_pc;
@@ -743,8 +755,13 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& argum
     result.steps = step + 1;
     result.last_pc = context_.pc;
     if (context_.pc == kReturnSentinel) {
-      result.ok = true;
-      result.value = ReadX(0);
+      result.termination = requested_termination_;
+      result.ok = termination_requested_
+                      ? requested_termination_ != A64CallTermination::kCancelled
+                      : true;
+      result.value = requested_termination_ == A64CallTermination::kCancelled
+                         ? std::numeric_limits<uint64_t>::max()
+                         : ReadX(0);
       return result;
     }
     std::string error;
@@ -768,11 +785,13 @@ A64CallResult A64Cpu::CallNested(uint64_t guest_pc,
                                  const std::vector<uint64_t>& arguments,
                                  uint64_t max_steps) {
   const A64ThreadContext saved_context = context_;
-  const bool saved_return_requested = return_requested_;
+  const bool saved_termination_requested = termination_requested_;
+  const A64CallTermination saved_termination = requested_termination_;
   const uint64_t saved_return_value = requested_return_value_;
   A64CallResult result = Call(guest_pc, arguments, max_steps);
   context_ = saved_context;
-  return_requested_ = saved_return_requested;
+  termination_requested_ = saved_termination_requested;
+  requested_termination_ = saved_termination;
   requested_return_value_ = saved_return_value;
   return result;
 }

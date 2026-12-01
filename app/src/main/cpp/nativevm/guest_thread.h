@@ -25,6 +25,13 @@ struct GuestRwLockState;
 struct GuestBarrierState;
 struct GuestOnceState;
 struct GuestFutexState;
+struct GuestCleanupHandler;
+
+struct GuestMutexAttributes {
+  int type = 0;
+  int protocol = 0;
+  int pshared = 0;
+};
 
 enum class GuestThreadState {
   kRunnable,
@@ -48,6 +55,7 @@ struct GuestThreadResult {
   uint64_t first_pc = 0;
   uint64_t last_pc = 0;
   std::string error;
+  A64CallTermination termination = A64CallTermination::kReturned;
 };
 
 class GuestThread {
@@ -70,6 +78,18 @@ class GuestThread {
   uint64_t pthread_identity() const { return tls_.pthread_identity; }
   uint64_t stack_base() const { return stack_base_; }
   uint64_t stack_size() const { return stack_size_; }
+  bool cancellation_enabled() const {
+    return cancellation_enabled_.load(std::memory_order_acquire);
+  }
+  bool cancellation_requested() const {
+    return cancellation_requested_.load(std::memory_order_acquire);
+  }
+  bool asynchronous_cancellation() const {
+    return asynchronous_cancellation_.load(std::memory_order_acquire);
+  }
+  bool should_cancel_at_point() const {
+    return cancellation_enabled() && cancellation_requested();
+  }
 
  private:
   friend class GuestThreadManager;
@@ -86,6 +106,11 @@ class GuestThread {
   uint64_t stack_base_ = 0;
   uint64_t stack_size_ = 0;
   std::unique_ptr<A64Cpu> cpu_;
+  std::vector<GuestCleanupHandler> cleanup_handlers_;
+  std::mutex cleanup_mutex_;
+  std::atomic<bool> cancellation_requested_{false};
+  std::atomic<bool> cancellation_enabled_{true};
+  std::atomic<bool> asynchronous_cancellation_{false};
 
   std::thread carrier_;
   bool started_ = false;
@@ -125,13 +150,34 @@ class GuestThreadManager {
   void SetSpecific(GuestThread* thread, uint32_t key, uint64_t value);
   uint64_t ErrnoAddress(GuestThread* thread) const;
 
-  int MutexInit(uint64_t address, int type);
+  int Cancel(GuestThread* thread);
+  int TestCancel(GuestThread* thread) const;
+  int SetCancelState(GuestThread* thread, int state, int* old_state);
+  int SetCancelType(GuestThread* thread, int type, int* old_type);
+  int PushCleanup(GuestThread* thread, uint64_t node, uint64_t routine,
+                  uint64_t argument);
+  int PopCleanup(GuestThread* thread, uint64_t node, bool execute, A64Cpu& cpu,
+                 std::string* error);
+  bool RunCleanupHandlers(GuestThread* thread, A64Cpu& cpu, std::string* error);
+
+  int MutexAttrInit(uint64_t address);
+  int MutexAttrDestroy(uint64_t address);
+  int MutexAttrSetType(uint64_t address, int type);
+  int MutexAttrGetType(uint64_t address, int* type) const;
+  int MutexAttrSetProtocol(uint64_t address, int protocol);
+  int MutexAttrGetProtocol(uint64_t address, int* protocol) const;
+  int MutexAttrSetPshared(uint64_t address, int pshared);
+  int MutexAttrGetPshared(uint64_t address, int* pshared) const;
+  int MutexInit(uint64_t address, int type, bool robust = false,
+                int protocol = 0);
   int MutexDestroy(uint64_t address);
   int MutexLock(uint64_t address, GuestThread* thread);
   int MutexTryLock(uint64_t address, GuestThread* thread);
   int MutexTimedLock(uint64_t address, GuestThread* thread,
                      std::chrono::system_clock::time_point deadline);
   int MutexUnlock(uint64_t address, GuestThread* thread);
+  int MutexConsistent(uint64_t address, GuestThread* thread);
+  void ReleaseThreadResources(GuestThread* thread);
 
   int CondInit(uint64_t address);
   int CondDestroy(uint64_t address);
@@ -166,12 +212,17 @@ class GuestThreadManager {
 
  private:
   GuestThread* CreateThread(bool main, std::string* error);
+  int AcquireMutex(uint64_t address, GuestThread* thread,
+                   std::chrono::system_clock::time_point deadline,
+                   bool timed, bool nonblocking);
+  void NotifyCancellationWaiters();
 
   GuestAddressSpace& address_space_;
   A64Cpu::ExternalCall external_call_;
   std::mutex mutex_;
   std::map<uint32_t, std::unique_ptr<GuestThread>> threads_;
-  std::mutex sync_mutex_;
+  mutable std::mutex sync_mutex_;
+  std::map<uint64_t, GuestMutexAttributes> mutex_attributes_;
   std::map<uint64_t, std::shared_ptr<GuestMutexState>> mutexes_;
   std::map<uint64_t, std::shared_ptr<GuestCondState>> conditions_;
   std::map<uint64_t, std::shared_ptr<GuestRwLockState>> rwlocks_;

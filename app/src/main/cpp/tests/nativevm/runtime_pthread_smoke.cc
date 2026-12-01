@@ -70,9 +70,14 @@ int main(int argc, char** argv) {
 
   uint64_t create_token = 0;
   uint64_t join_token = 0;
+  uint64_t cleanup_push_token = 0;
+  uint64_t exit_token = 0;
   pass &= Check(runtime.FindExternalSymbol("pthread_create", &create_token) &&
-                    runtime.FindExternalSymbol("pthread_join", &join_token),
-                "pthread create/join external tokens found");
+                    runtime.FindExternalSymbol("pthread_join", &join_token) &&
+                    runtime.FindExternalSymbol("__pthread_cleanup_push",
+                                               &cleanup_push_token) &&
+                    runtime.FindExternalSymbol("pthread_exit", &exit_token),
+                "pthread lifecycle external tokens found");
   const uint64_t arena = runtime.AllocateGuestMemory(0x2000, 16, &error);
   pass &= Check(arena != 0, arena == 0 ? error : "guest synthetic arena allocated");
   if (arena == 0) return 1;
@@ -83,6 +88,10 @@ int main(int argc, char** argv) {
   const uint64_t move_probe = arena + 0x1000;
   const uint64_t thread_out = arena + 0xC00;
   const uint64_t retval_out = arena + 0xC10;
+  const uint64_t cleanup_node = arena + 0xC20;
+  const uint64_t cleanup_result = arena + 0xC28;
+  const uint64_t cleanup_routine = arena + 0x1400;
+  const uint64_t exit_program = arena + 0x1800;
 
   std::vector<uint32_t> create_code;
   create_code.push_back(0x910003D3u);  // mov x19, x30
@@ -142,5 +151,37 @@ int main(int argc, char** argv) {
   space.ReadU64(retval_out, &thread_value);
   pass &= Check(thread_value == 0x1234u,
                 "worker GuestThread executed and returned its argument");
+
+  std::vector<uint32_t> cleanup_code;
+  AppendMovWide(&cleanup_code, 1, cleanup_result);
+  AppendMovSmall(&cleanup_code, 2, 0x77u);
+  cleanup_code.push_back(0xB9000022u);  // str w2, [x1]
+  cleanup_code.push_back(0xD65F03C0u);  // ret
+
+  std::vector<uint32_t> exit_code;
+  exit_code.push_back(0x910003F3u);  // mov x19, sp
+  AppendMovWide(&exit_code, 16, cleanup_push_token);
+  AppendMovWide(&exit_code, 0, cleanup_node);
+  AppendMovWide(&exit_code, 1, cleanup_routine);
+  AppendMovSmall(&exit_code, 2, 0);
+  exit_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&exit_code, 16, exit_token);
+  AppendMovSmall(&exit_code, 0, 0x55u);
+  exit_code.push_back(0xD63F0200u);  // blr x16
+  exit_code.push_back(0xD65F03C0u);  // ret
+
+  pass &= Check(space.Write(cleanup_routine, cleanup_code.data(),
+                            cleanup_code.size() * sizeof(uint32_t)) &&
+                    space.Write(exit_program, exit_code.data(),
+                                exit_code.size() * sizeof(uint32_t)) &&
+                    space.WriteU32(cleanup_result, 0),
+                "Guest pthread_exit cleanup program prepared");
+  NativeCallResult exited = runtime.CallAddress(exit_program, {});
+  uint32_t cleanup_value = 0;
+  space.ReadU32(cleanup_result, &cleanup_value);
+  pass &= Check(exited.ok && exited.value == 0x55u &&
+                    exited.termination == A64CallTermination::kExited &&
+                    cleanup_value == 0x77u,
+                "pthread_exit runs Guest cleanup handlers");
   return pass ? 0 : 1;
 }

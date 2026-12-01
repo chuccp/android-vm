@@ -132,7 +132,11 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   Guest A64 `pthread_create -> carrier -> pthread_join` 路径已通过；
   mutex/cond/rwlock/barrier/once 基础语义和 thread-safe GuestAddressSpace
   已接入；futex wait/wake 和 thread exit callback/key destructor 基础路径已接入。
-  完整 futex requeue/wake-op、cleanup/cancel、robust/priority mutex 仍在进行中。
+  Guest cleanup push/pop、`pthread_exit` LIFO 清理、mutex attributes 和 robust
+  owner-death 内部状态机已通过测试；内部取消状态也已成为阻塞等待的可中断源。
+  Android Bionic public 表面没有 pthread cancellation API，故未向 Guest 暴露
+  非 Bionic 取消符号。真实 futex wait queue/WAKE_OP、priority inheritance、
+  carrier 调度和 Guest/host Thread peer 精确绑定仍在进行中。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   signal、JIT、自修改代码和全部 JNI API。

@@ -4,12 +4,19 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nativevm/a64_thread_context.h"
 #include "nativevm/guest_address_space.h"
 
 namespace dexvm::nativevm {
+
+enum class A64CallTermination {
+  kReturned,
+  kExited,
+  kCancelled,
+};
 
 struct A64CallResult {
   bool ok = false;
@@ -18,12 +25,14 @@ struct A64CallResult {
   uint64_t first_pc = 0;
   uint64_t last_pc = 0;
   std::string error;
+  A64CallTermination termination = A64CallTermination::kReturned;
 };
 
 class A64Cpu {
  public:
   using ExternalCall =
       std::function<bool(uint64_t token, A64Cpu& cpu, std::string* error)>;
+  using CancellationCheck = std::function<bool()>;
 
   A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
          ExternalCall external_call);
@@ -37,15 +46,24 @@ class A64Cpu {
 
   uint64_t ReadX(int index) const;
   void SetReturnValue(uint64_t value) { WriteX(0, value); }
-  void RequestReturn(uint64_t value) {
-    return_requested_ = true;
+  void RequestThreadExit(uint64_t value) {
+    requested_termination_ = A64CallTermination::kExited;
+    termination_requested_ = true;
     requested_return_value_ = value;
+  }
+  void RequestCancellation() {
+    requested_termination_ = A64CallTermination::kCancelled;
+    termination_requested_ = true;
+  }
+  void SetCancellationCheck(CancellationCheck check) {
+    cancellation_check_ = std::move(check);
   }
   A64ThreadContext& context() { return context_; }
 
  private:
   bool Step(std::string* error);
   bool HandleExternal(uint64_t token, std::string* error);
+  bool PollCancellation();
 
   uint64_t ReadZ(int index) const;
   uint64_t ReadSp() const;
@@ -59,7 +77,9 @@ class A64Cpu {
   GuestAddressSpace& address_space_;
   A64ThreadContext& context_;
   ExternalCall external_call_;
-  bool return_requested_ = false;
+  CancellationCheck cancellation_check_;
+  bool termination_requested_ = false;
+  A64CallTermination requested_termination_ = A64CallTermination::kReturned;
   uint64_t requested_return_value_ = 0;
 };
 

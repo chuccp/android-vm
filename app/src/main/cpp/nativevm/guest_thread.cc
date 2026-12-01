@@ -16,6 +16,11 @@ constexpr uint64_t kTlsSlotErrno = 2;
 constexpr uint64_t kTlsSlotStackGuard = 5;
 constexpr uint64_t kPthreadIdentityOffset = 256;
 constexpr uint64_t kPthreadIdentityMagic = 0x5054485245414431ull;
+constexpr int kCancelEnable = 0;
+constexpr int kCancelDisable = 1;
+constexpr int kCancelDeferred = 0;
+constexpr int kCancelAsynchronous = 1;
+constexpr auto kCancellationPollInterval = std::chrono::milliseconds(10);
 thread_local GuestThread* g_current_thread = nullptr;
 
 uint64_t AlignDown(uint64_t value, uint64_t alignment) {
@@ -27,12 +32,23 @@ uint64_t AlignDown(uint64_t value, uint64_t alignment) {
 struct GuestMutexState {
   std::recursive_timed_mutex native;
   int type = 0;
+  int protocol = 0;
+  bool robust = false;
+  std::atomic<bool> inconsistent{false};
+  std::atomic<bool> not_recoverable{false};
   uint32_t owner_tid = 0;
   unsigned depth = 0;
 };
 
+struct GuestCleanupHandler {
+  uint64_t node = 0;
+  uint64_t routine = 0;
+  uint64_t argument = 0;
+};
+
 struct GuestCondState {
   std::condition_variable_any native;
+  std::atomic<uint64_t> generation{0};
 };
 
 struct GuestRwLockState {
@@ -78,6 +94,10 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
   tls_.block = tls_block;
   tls_.pthread_identity = tls_block + kPthreadIdentityOffset;
   tls_.errno_address = errno_address;
+  cpu_->SetCancellationCheck([this] {
+    return cancellation_enabled() && cancellation_requested() &&
+           asynchronous_cancellation();
+  });
 }
 
 GuestThreadManager::GuestThreadManager(GuestAddressSpace& address_space,
@@ -196,15 +216,26 @@ GuestThreadResult GuestThreadManager::Run(
   g_current_thread = thread;
   thread->SetState(GuestThreadState::kRunning);
   A64CallResult call = thread->cpu().Call(pc, arguments, max_steps);
-  thread->SetState(thread->is_main() ? GuestThreadState::kRunnable
-                                    : GuestThreadState::kTerminated);
-  g_current_thread = previous;
+  thread->SetState(thread->is_main() &&
+                           call.termination == A64CallTermination::kReturned
+                       ? GuestThreadState::kRunnable
+                       : GuestThreadState::kTerminated);
   result.ok = call.ok;
   result.value = call.value;
   result.steps = call.steps;
   result.first_pc = call.first_pc;
   result.last_pc = call.last_pc;
   result.error = std::move(call.error);
+  result.termination = call.termination;
+  if (result.termination == A64CallTermination::kExited ||
+      result.termination == A64CallTermination::kCancelled) {
+    std::string cleanup_error;
+    if (!RunCleanupHandlers(thread, thread->cpu(), &cleanup_error)) {
+      result.ok = false;
+      if (result.error.empty()) result.error = std::move(cleanup_error);
+    }
+  }
+  g_current_thread = previous;
   return result;
 }
 
@@ -225,15 +256,18 @@ bool GuestThreadManager::Start(GuestThread* thread, uint64_t pc,
   }
   thread->carrier_ = std::thread([this, thread, pc, arguments] {
     GuestThreadResult result = Run(thread, pc, arguments);
-    if (result.ok && exit_callback_) {
-      g_current_thread = thread;
+    GuestThread* previous = g_current_thread;
+    g_current_thread = thread;
+    if ((result.ok || result.termination != A64CallTermination::kReturned) &&
+        exit_callback_) {
       std::string exit_error;
       if (!exit_callback_(*thread, thread->cpu(), &exit_error)) {
         result.ok = false;
         result.error = std::move(exit_error);
       }
-      g_current_thread = nullptr;
     }
+    ReleaseThreadResources(thread);
+    g_current_thread = previous;
     {
       std::lock_guard<std::mutex> lock(thread->completion_mutex_);
       thread->result_ = std::move(result);
@@ -267,9 +301,20 @@ int GuestThreadManager::Join(uint32_t tid, uint64_t* result,
       if (error != nullptr) *error = "nativevm: guest thread was not started";
       return EINVAL;
     }
-    thread->completion_cv_.wait(lock, [&] { return thread->completed_; });
+    GuestThread* caller = Current();
+    while (!thread->completed_ &&
+           (caller == nullptr || !caller->should_cancel_at_point())) {
+      thread->completion_cv_.wait_for(lock, kCancellationPollInterval);
+    }
+    if (!thread->completed_ && caller != nullptr &&
+        caller->should_cancel_at_point()) {
+      return ECANCELED;
+    }
     if (result != nullptr) {
-      *result = thread->result_.ok ? thread->result_.value : 0;
+      *result =
+          thread->result_.termination == A64CallTermination::kCancelled
+              ? std::numeric_limits<uint64_t>::max()
+              : (thread->result_.ok ? thread->result_.value : 0);
     }
   }
   if (thread->carrier_.joinable()) thread->carrier_.join();
@@ -307,10 +352,189 @@ uint64_t GuestThreadManager::ErrnoAddress(GuestThread* thread) const {
   return thread == nullptr ? 0 : thread->tls_.errno_address;
 }
 
-int GuestThreadManager::MutexInit(uint64_t address, int type) {
+int GuestThreadManager::Cancel(GuestThread* thread) {
+  if (thread == nullptr) return ESRCH;
+  thread->cancellation_requested_.store(true, std::memory_order_release);
+  thread->completion_cv_.notify_all();
+  NotifyCancellationWaiters();
+  return 0;
+}
+
+int GuestThreadManager::TestCancel(GuestThread* thread) const {
+  return thread != nullptr && thread->should_cancel_at_point() ? ECANCELED : 0;
+}
+
+int GuestThreadManager::SetCancelState(GuestThread* thread, int state,
+                                       int* old_state) {
+  if (thread == nullptr) return ESRCH;
+  if (state != kCancelEnable && state != kCancelDisable) return EINVAL;
+  if (old_state != nullptr) {
+    *old_state = thread->cancellation_enabled() ? kCancelEnable : kCancelDisable;
+  }
+  thread->cancellation_enabled_.store(state == kCancelEnable,
+                                      std::memory_order_release);
+  return 0;
+}
+
+int GuestThreadManager::SetCancelType(GuestThread* thread, int type,
+                                      int* old_type) {
+  if (thread == nullptr) return ESRCH;
+  if (type != kCancelDeferred && type != kCancelAsynchronous) return EINVAL;
+  if (old_type != nullptr) {
+    *old_type = thread->asynchronous_cancellation() ? kCancelAsynchronous
+                                                    : kCancelDeferred;
+  }
+  thread->asynchronous_cancellation_.store(type == kCancelAsynchronous,
+                                           std::memory_order_release);
+  return 0;
+}
+
+int GuestThreadManager::PushCleanup(GuestThread* thread, uint64_t node,
+                                    uint64_t routine, uint64_t argument) {
+  if (thread == nullptr) return ESRCH;
+  if (node == 0 || routine == 0) return EINVAL;
+  uint64_t previous = 0;
+  {
+    std::lock_guard<std::mutex> lock(thread->cleanup_mutex_);
+    if (!thread->cleanup_handlers_.empty()) {
+      previous = thread->cleanup_handlers_.back().node;
+    }
+  }
+  if (!address_space_.WriteU64(node, previous) ||
+      !address_space_.WriteU64(node + 8, routine) ||
+      !address_space_.WriteU64(node + 16, argument)) {
+    return EFAULT;
+  }
+  std::lock_guard<std::mutex> lock(thread->cleanup_mutex_);
+  thread->cleanup_handlers_.push_back({node, routine, argument});
+  return 0;
+}
+
+int GuestThreadManager::PopCleanup(GuestThread* thread, uint64_t node,
+                                   bool execute, A64Cpu& cpu,
+                                   std::string* error) {
+  if (thread == nullptr) return ESRCH;
+  GuestCleanupHandler handler;
+  {
+    std::lock_guard<std::mutex> lock(thread->cleanup_mutex_);
+    if (thread->cleanup_handlers_.empty() ||
+        thread->cleanup_handlers_.back().node != node) {
+      return EINVAL;
+    }
+    handler = thread->cleanup_handlers_.back();
+    thread->cleanup_handlers_.pop_back();
+  }
+  if (!execute) return 0;
+  A64CallResult result = cpu.CallNested(handler.routine, {handler.argument});
+  if (!result.ok) {
+    if (error != nullptr) *error = result.error;
+    return EINVAL;
+  }
+  return 0;
+}
+
+bool GuestThreadManager::RunCleanupHandlers(GuestThread* thread, A64Cpu& cpu,
+                                            std::string* error) {
+  if (thread == nullptr) return false;
+  const bool cancellation_was_enabled = thread->cancellation_enabled();
+  thread->cancellation_enabled_.store(false, std::memory_order_release);
+  for (;;) {
+    GuestCleanupHandler handler;
+    {
+      std::lock_guard<std::mutex> lock(thread->cleanup_mutex_);
+      if (thread->cleanup_handlers_.empty()) break;
+      handler = thread->cleanup_handlers_.back();
+      thread->cleanup_handlers_.pop_back();
+    }
+    A64CallResult result = cpu.CallNested(handler.routine, {handler.argument});
+    if (!result.ok) {
+      thread->cancellation_enabled_.store(cancellation_was_enabled,
+                                          std::memory_order_release);
+      if (error != nullptr) *error = result.error;
+      return false;
+    }
+  }
+  thread->cancellation_enabled_.store(cancellation_was_enabled,
+                                      std::memory_order_release);
+  return true;
+}
+
+int GuestThreadManager::MutexAttrInit(uint64_t address) {
+  if (address == 0) return EINVAL;
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  mutex_attributes_[address] = GuestMutexAttributes{};
+  return 0;
+}
+
+int GuestThreadManager::MutexAttrDestroy(uint64_t address) {
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  mutex_attributes_.erase(address);
+  return 0;
+}
+
+int GuestThreadManager::MutexAttrSetType(uint64_t address, int type) {
+  if (type < 0 || type > 2) return EINVAL;
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  auto found = mutex_attributes_.find(address);
+  if (found == mutex_attributes_.end()) return EINVAL;
+  found->second.type = type;
+  return 0;
+}
+
+int GuestThreadManager::MutexAttrGetType(uint64_t address, int* type) const {
+  if (type == nullptr) return EINVAL;
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  auto found = mutex_attributes_.find(address);
+  if (found == mutex_attributes_.end()) return EINVAL;
+  *type = found->second.type;
+  return 0;
+}
+
+int GuestThreadManager::MutexAttrSetProtocol(uint64_t address, int protocol) {
+  if (protocol != 0 && protocol != 1) return EINVAL;
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  auto found = mutex_attributes_.find(address);
+  if (found == mutex_attributes_.end()) return EINVAL;
+  found->second.protocol = protocol;
+  return 0;
+}
+
+int GuestThreadManager::MutexAttrGetProtocol(uint64_t address,
+                                             int* protocol) const {
+  if (protocol == nullptr) return EINVAL;
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  auto found = mutex_attributes_.find(address);
+  if (found == mutex_attributes_.end()) return EINVAL;
+  *protocol = found->second.protocol;
+  return 0;
+}
+
+int GuestThreadManager::MutexAttrSetPshared(uint64_t address, int pshared) {
+  if (pshared != 0 && pshared != 1) return EINVAL;
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  auto found = mutex_attributes_.find(address);
+  if (found == mutex_attributes_.end()) return EINVAL;
+  found->second.pshared = pshared;
+  return 0;
+}
+
+int GuestThreadManager::MutexAttrGetPshared(uint64_t address,
+                                            int* pshared) const {
+  if (pshared == nullptr) return EINVAL;
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  auto found = mutex_attributes_.find(address);
+  if (found == mutex_attributes_.end()) return EINVAL;
+  *pshared = found->second.pshared;
+  return 0;
+}
+
+int GuestThreadManager::MutexInit(uint64_t address, int type, bool robust,
+                                  int protocol) {
   if (address == 0) return EINVAL;
   auto state = std::make_shared<GuestMutexState>();
   state->type = type;
+  state->protocol = protocol;
+  state->robust = robust;
   std::lock_guard<std::mutex> lock(sync_mutex_);
   mutexes_[address] = std::move(state);
   return 0;
@@ -324,13 +548,21 @@ int GuestThreadManager::MutexDestroy(uint64_t address) {
     if (found == mutexes_.end()) return 0;
     state = found->second;
   }
-  if (state->owner_tid != 0) return EBUSY;
+  if (!state->native.try_lock()) return EBUSY;
+  if (state->owner_tid != 0) {
+    state->native.unlock();
+    return EBUSY;
+  }
+  state->native.unlock();
   std::lock_guard<std::mutex> lock(sync_mutex_);
   mutexes_.erase(address);
   return 0;
 }
 
-int GuestThreadManager::MutexLock(uint64_t address, GuestThread* thread) {
+int GuestThreadManager::AcquireMutex(
+    uint64_t address, GuestThread* thread,
+    std::chrono::system_clock::time_point deadline, bool timed,
+    bool nonblocking) {
   if (address == 0 || thread == nullptr) return EINVAL;
   std::shared_ptr<GuestMutexState> state;
   {
@@ -339,60 +571,59 @@ int GuestThreadManager::MutexLock(uint64_t address, GuestThread* thread) {
     if (!entry) entry = std::make_shared<GuestMutexState>();
     state = entry;
   }
-  state->native.lock();
-  if (state->owner_tid == thread->tid() && state->type != 1) {
-    state->native.unlock();
-    return EDEADLK;
+  for (;;) {
+    if (thread->should_cancel_at_point()) return ECANCELED;
+    if (state->not_recoverable) return ENOTRECOVERABLE;
+    bool acquired = false;
+    if (nonblocking) {
+      acquired = state->native.try_lock();
+    } else if (timed) {
+      acquired = state->native.try_lock_until(
+          std::min(deadline, std::chrono::system_clock::now() +
+                                 kCancellationPollInterval));
+    } else {
+      acquired = state->native.try_lock_for(kCancellationPollInterval);
+    }
+    if (!acquired) {
+      if (nonblocking) return EBUSY;
+      if (timed && std::chrono::system_clock::now() >= deadline) {
+        return ETIMEDOUT;
+      }
+      continue;
+    }
+    if (state->not_recoverable) {
+      state->native.unlock();
+      return ENOTRECOVERABLE;
+    }
+    if (state->owner_tid == thread->tid() && state->type != 1) {
+      state->native.unlock();
+      return nonblocking ? EBUSY : EDEADLK;
+    }
+    if (state->owner_tid == thread->tid()) {
+      ++state->depth;
+    } else {
+      state->owner_tid = thread->tid();
+      state->depth = 1;
+    }
+    return state->inconsistent ? EOWNERDEAD : 0;
   }
-  if (state->owner_tid == thread->tid()) {
-    ++state->depth;
-  } else {
-    state->owner_tid = thread->tid();
-    state->depth = 1;
-  }
-  return 0;
+}
+
+int GuestThreadManager::MutexLock(uint64_t address, GuestThread* thread) {
+  return AcquireMutex(address, thread,
+                      std::chrono::system_clock::time_point::max(), false,
+                      false);
 }
 
 int GuestThreadManager::MutexTryLock(uint64_t address, GuestThread* thread) {
-  if (address == 0 || thread == nullptr) return EINVAL;
-  std::shared_ptr<GuestMutexState> state;
-  {
-    std::lock_guard<std::mutex> lock(sync_mutex_);
-    auto& entry = mutexes_[address];
-    if (!entry) entry = std::make_shared<GuestMutexState>();
-    state = entry;
-  }
-  if (state->owner_tid == thread->tid() && state->type != 1) return EBUSY;
-  if (!state->native.try_lock()) return EBUSY;
-  if (state->owner_tid == thread->tid()) {
-    ++state->depth;
-  } else {
-    state->owner_tid = thread->tid();
-    state->depth = 1;
-  }
-  return 0;
+  return AcquireMutex(address, thread,
+                      std::chrono::system_clock::time_point::max(), false, true);
 }
 
 int GuestThreadManager::MutexTimedLock(
     uint64_t address, GuestThread* thread,
     std::chrono::system_clock::time_point deadline) {
-  if (address == 0 || thread == nullptr) return EINVAL;
-  std::shared_ptr<GuestMutexState> state;
-  {
-    std::lock_guard<std::mutex> lock(sync_mutex_);
-    auto& entry = mutexes_[address];
-    if (!entry) entry = std::make_shared<GuestMutexState>();
-    state = entry;
-  }
-  if (state->owner_tid == thread->tid() && state->type != 1) return EDEADLK;
-  if (!state->native.try_lock_until(deadline)) return ETIMEDOUT;
-  if (state->owner_tid == thread->tid()) {
-    ++state->depth;
-  } else {
-    state->owner_tid = thread->tid();
-    state->depth = 1;
-  }
-  return 0;
+  return AcquireMutex(address, thread, deadline, true, false);
 }
 
 int GuestThreadManager::MutexUnlock(uint64_t address, GuestThread* thread) {
@@ -405,9 +636,49 @@ int GuestThreadManager::MutexUnlock(uint64_t address, GuestThread* thread) {
   }
   if (state->owner_tid != thread->tid() || state->depth == 0) return EPERM;
   --state->depth;
-  if (state->depth == 0) state->owner_tid = 0;
+  const bool needs_recovery_check =
+      state->depth == 0 && state->inconsistent && state->robust;
+  if (state->depth == 0) {
+    state->owner_tid = 0;
+    if (needs_recovery_check) {
+      state->inconsistent = false;
+      state->not_recoverable = true;
+    }
+  }
   state->native.unlock();
+  return needs_recovery_check ? ENOTRECOVERABLE : 0;
+}
+
+int GuestThreadManager::MutexConsistent(uint64_t address,
+                                        GuestThread* thread) {
+  std::shared_ptr<GuestMutexState> state;
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    auto found = mutexes_.find(address);
+    if (found == mutexes_.end() || thread == nullptr) return EINVAL;
+    state = found->second;
+  }
+  if (state->owner_tid != thread->tid() || !state->inconsistent) {
+    return EPERM;
+  }
+  state->inconsistent = false;
   return 0;
+}
+
+void GuestThreadManager::ReleaseThreadResources(GuestThread* thread) {
+  if (thread == nullptr) return;
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  for (auto& entry : mutexes_) {
+    GuestMutexState& state = *entry.second;
+    if (state.owner_tid != thread->tid()) continue;
+    const unsigned depth = state.depth;
+    state.owner_tid = 0;
+    state.depth = 0;
+    if (state.robust) {
+      state.inconsistent = true;
+    }
+    for (unsigned i = 0; i < depth; ++i) state.native.unlock();
+  }
 }
 
 int GuestThreadManager::CondInit(uint64_t address) {
@@ -439,9 +710,18 @@ int GuestThreadManager::CondWait(uint64_t cond, uint64_t mutex_address,
   }
   if (mutex->owner_tid != thread->tid() || mutex->depth != 1) return EPERM;
   std::unique_lock<std::recursive_timed_mutex> lock(mutex->native, std::adopt_lock);
+  const uint64_t generation =
+      condition->generation.load(std::memory_order_acquire);
   mutex->owner_tid = 0;
   mutex->depth = 0;
-  condition->native.wait(lock);
+  condition->native.wait(lock, [&] {
+    return condition->generation.load(std::memory_order_acquire) != generation ||
+           thread->should_cancel_at_point();
+  });
+  if (thread->should_cancel_at_point()) {
+    lock.unlock();
+    return ECANCELED;
+  }
   mutex->owner_tid = thread->tid();
   mutex->depth = 1;
   lock.release();
@@ -465,13 +745,28 @@ int GuestThreadManager::CondTimedWait(
   }
   if (mutex->owner_tid != thread->tid() || mutex->depth != 1) return EPERM;
   std::unique_lock<std::recursive_timed_mutex> lock(mutex->native, std::adopt_lock);
+  const uint64_t generation =
+      condition->generation.load(std::memory_order_acquire);
   mutex->owner_tid = 0;
   mutex->depth = 0;
-  const auto status = condition->native.wait_until(lock, deadline);
+  const bool completed = condition->native.wait_until(
+      lock, deadline, [&] {
+        return condition->generation.load(std::memory_order_acquire) !=
+                   generation ||
+               thread->should_cancel_at_point();
+      });
+  if (thread->should_cancel_at_point()) {
+    lock.unlock();
+    return ECANCELED;
+  }
   mutex->owner_tid = thread->tid();
   mutex->depth = 1;
   lock.release();
-  return status == std::cv_status::timeout ? ETIMEDOUT : 0;
+  return completed &&
+                 condition->generation.load(std::memory_order_acquire) !=
+                     generation
+             ? 0
+             : ETIMEDOUT;
 }
 
 int GuestThreadManager::CondSignal(uint64_t address) {
@@ -482,6 +777,7 @@ int GuestThreadManager::CondSignal(uint64_t address) {
     if (found == conditions_.end()) return 0;
     state = found->second;
   }
+  state->generation.fetch_add(1, std::memory_order_acq_rel);
   state->native.notify_one();
   return 0;
 }
@@ -494,6 +790,7 @@ int GuestThreadManager::CondBroadcast(uint64_t address) {
     if (found == conditions_.end()) return 0;
     state = found->second;
   }
+  state->generation.fetch_add(1, std::memory_order_acq_rel);
   state->native.notify_all();
   return 0;
 }
@@ -525,10 +822,12 @@ int GuestThreadManager::RwLockReadLock(uint64_t address, GuestThread* thread) {
     state = entry;
   }
   std::unique_lock<std::mutex> lock(state->gate);
+  if (thread->should_cancel_at_point()) return ECANCELED;
   if (state->writer_tid == thread->tid()) return EDEADLK;
   state->changed.wait(lock, [&] {
-    return state->writer_tid == 0;
+    return state->writer_tid == 0 || thread->should_cancel_at_point();
   });
+  if (thread->should_cancel_at_point()) return ECANCELED;
   ++state->readers;
   return 0;
 }
@@ -560,10 +859,13 @@ int GuestThreadManager::RwLockWriteLock(uint64_t address, GuestThread* thread) {
     state = entry;
   }
   std::unique_lock<std::mutex> lock(state->gate);
+  if (thread->should_cancel_at_point()) return ECANCELED;
   if (state->writer_tid == thread->tid()) return EDEADLK;
   state->changed.wait(lock, [&] {
-    return state->writer_tid == 0 && state->readers == 0;
+    return (state->writer_tid == 0 && state->readers == 0) ||
+           thread->should_cancel_at_point();
   });
+  if (thread->should_cancel_at_point()) return ECANCELED;
   state->writer_tid = thread->tid();
   return 0;
 }
@@ -625,7 +927,8 @@ int GuestThreadManager::BarrierDestroy(uint64_t address) {
   return 0;
 }
 
-int GuestThreadManager::BarrierWait(uint64_t address, GuestThread*) {
+int GuestThreadManager::BarrierWait(uint64_t address, GuestThread* thread) {
+  if (thread == nullptr) return EINVAL;
   std::shared_ptr<GuestBarrierState> state;
   {
     std::lock_guard<std::mutex> lock(sync_mutex_);
@@ -636,13 +939,27 @@ int GuestThreadManager::BarrierWait(uint64_t address, GuestThread*) {
   std::unique_lock<std::mutex> lock(state->gate);
   const uint64_t generation = state->generation;
   ++state->waiting;
+  if (thread->should_cancel_at_point()) {
+    --state->waiting;
+    state->changed.notify_all();
+    return ECANCELED;
+  }
   if (state->waiting == state->threshold) {
     state->waiting = 0;
     ++state->generation;
     state->changed.notify_all();
     return -1;
   }
-  state->changed.wait(lock, [&] { return state->generation != generation; });
+  state->changed.wait(lock, [&] {
+    return state->generation != generation ||
+           thread->should_cancel_at_point();
+  });
+  if (thread->should_cancel_at_point() &&
+      state->generation == generation) {
+    --state->waiting;
+    state->changed.notify_all();
+    return ECANCELED;
+  }
   return 0;
 }
 
@@ -690,15 +1007,21 @@ int GuestThreadManager::FutexWait(
   bool changed = false;
   if (timed) {
     changed = state->changed.wait_until(lock, deadline, [&] {
-      return state->generation != generation;
+      return state->generation != generation ||
+             thread->should_cancel_at_point();
     });
   } else {
     state->changed.wait(lock, [&] {
-      return state->generation != generation;
+      return state->generation != generation ||
+             thread->should_cancel_at_point();
     });
     changed = true;
   }
   --state->waiters;
+  if (thread->should_cancel_at_point() &&
+      state->generation == generation) {
+    return ECANCELED;
+  }
   return changed ? 0 : ETIMEDOUT;
 }
 
@@ -745,6 +1068,28 @@ int GuestThreadManager::FutexRequeue(uint64_t wait_address,
   }
   for (unsigned i = 0; i < woke + moved; ++i) wait_state->changed.notify_one();
   return static_cast<int>(woke + moved);
+}
+
+void GuestThreadManager::NotifyCancellationWaiters() {
+  std::vector<std::shared_ptr<GuestCondState>> conditions;
+  std::vector<std::shared_ptr<GuestRwLockState>> rwlocks;
+  std::vector<std::shared_ptr<GuestBarrierState>> barriers;
+  std::vector<std::shared_ptr<GuestFutexState>> futexes;
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    conditions.reserve(conditions_.size());
+    for (const auto& entry : conditions_) conditions.push_back(entry.second);
+    rwlocks.reserve(rwlocks_.size());
+    for (const auto& entry : rwlocks_) rwlocks.push_back(entry.second);
+    barriers.reserve(barriers_.size());
+    for (const auto& entry : barriers_) barriers.push_back(entry.second);
+    futexes.reserve(futexes_.size());
+    for (const auto& entry : futexes_) futexes.push_back(entry.second);
+  }
+  for (const auto& condition : conditions) condition->native.notify_all();
+  for (const auto& rwlock : rwlocks) rwlock->changed.notify_all();
+  for (const auto& barrier : barriers) barrier->changed.notify_all();
+  for (const auto& futex : futexes) futex->changed.notify_all();
 }
 
 }  // namespace dexvm::nativevm

@@ -28,6 +28,7 @@ struct NativeCallResult {
   uint64_t first_pc = 0;
   uint64_t last_pc = 0;
   std::string error;
+  A64CallTermination termination = A64CallTermination::kReturned;
 };
 
 class GuestNativeRuntime {
