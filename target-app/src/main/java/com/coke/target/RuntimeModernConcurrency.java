@@ -426,7 +426,9 @@ public final class RuntimeModernConcurrency {
                 0L,
                 4L,
                 TimeUnit.MILLISECONDS);
-        sleep(50L);
+        for (int attempt = 0; attempt < 200 && periodicRuns.get() < 2; attempt++) {
+            sleep(4L);
+        }
         periodic.cancel(false);
         if (periodicRuns.get() >= 2) score += 8;
         scheduled.shutdownNow();
