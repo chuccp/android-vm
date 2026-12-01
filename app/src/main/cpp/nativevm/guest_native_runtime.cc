@@ -22,6 +22,10 @@ GuestNativeRuntime::GuestNativeRuntime()
           address_space_, [this](uint64_t token, A64Cpu& cpu, std::string* error) {
             return HandleExternal(token, cpu, error);
           })) {
+  threads_->SetExitCallback(
+      [this](GuestThread& thread, A64Cpu& cpu, std::string* error) {
+        return RunThreadKeyDestructors(thread, cpu, error);
+      });
   const char* symbols[] = {
       "__cxa_finalize",       "__cxa_atexit",      "__register_atfork",
       "dladdr",               "dl_iterate_phdr",   "__android_log_print",
@@ -53,6 +57,8 @@ GuestNativeRuntime::GuestNativeRuntime()
       "pthread_create",       "pthread_join",
       "pthread_detach",        "pthread_self",     "pthread_equal",
       "pthread_exit",          "__errno",          "syscall",
+      "__futex_wait",          "__futex_wait_ex",   "__futex_wake",
+      "__futex_wake_ex",       "__futex_requeue",
   };
   uint64_t token = kExternalThunkBase + 1;
   for (const char* symbol : symbols) {
@@ -222,6 +228,33 @@ bool GuestNativeRuntime::FindExternalSymbol(const std::string& name,
     }
   }
   return false;
+}
+
+bool GuestNativeRuntime::RunThreadKeyDestructors(GuestThread& thread,
+                                                A64Cpu& cpu,
+                                                std::string* error) {
+  for (int iteration = 0; iteration < 4; ++iteration) {
+    std::vector<std::pair<uint64_t, uint64_t>> pending;
+    {
+      std::lock_guard<std::mutex> lock(pthread_key_mutex_);
+      for (const auto& destructor : pthread_key_destructors_) {
+        auto value = thread.tls().pthread_specific.find(destructor.first);
+        if (value != thread.tls().pthread_specific.end() && value->second != 0) {
+          pending.emplace_back(destructor.second, value->second);
+          value->second = 0;
+        }
+      }
+    }
+    if (pending.empty()) return true;
+    for (const auto& entry : pending) {
+      A64CallResult result = cpu.CallNested(entry.first, {entry.second});
+      if (!result.ok) {
+        if (error != nullptr) *error = result.error;
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 bool GuestNativeRuntime::EnsureMainThread(std::string* error) {
@@ -447,7 +480,13 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "pthread_key_create") {
     const uint64_t key_out = cpu.ReadX(0);
-    const uint32_t key = next_pthread_key_++;
+    const uint64_t destructor = cpu.ReadX(1);
+    uint32_t key = 0;
+    {
+      std::lock_guard<std::mutex> lock(pthread_key_mutex_);
+      key = next_pthread_key_++;
+      if (destructor != 0) pthread_key_destructors_[key] = destructor;
+    }
     if (!address_space_.WriteU32(key_out, key)) {
       if (error != nullptr) *error = "nativevm: pthread key output fault";
       return false;
@@ -455,6 +494,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(0);
   }
   if (name == "pthread_key_delete") {
+    std::lock_guard<std::mutex> lock(pthread_key_mutex_);
+    pthread_key_destructors_.erase(static_cast<uint32_t>(cpu.ReadX(0)));
     return set_result(0);
   }
   if (name == "pthread_setspecific") {
@@ -565,6 +606,35 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "pthread_barrier_wait") {
     return set_result(static_cast<uint64_t>(
         threads_->BarrierWait(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "__futex_wait") {
+    const uint64_t timeout = cpu.ReadX(2);
+    return set_result(static_cast<uint64_t>(threads_->FutexWait(
+        cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(1)), current_thread,
+        timeout == 0 ? std::chrono::system_clock::time_point::max()
+                     : read_deadline(timeout),
+        timeout != 0)));
+  }
+  if (name == "__futex_wait_ex") {
+    const uint64_t timeout = cpu.ReadX(3);
+    return set_result(static_cast<uint64_t>(threads_->FutexWait(
+        cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(2)), current_thread,
+        timeout == 0 ? std::chrono::system_clock::time_point::max()
+                     : read_deadline(timeout),
+        timeout != 0)));
+  }
+  if (name == "__futex_wake") {
+    return set_result(static_cast<uint64_t>(threads_->FutexWake(
+        cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(1)))));
+  }
+  if (name == "__futex_wake_ex") {
+    return set_result(static_cast<uint64_t>(threads_->FutexWake(
+        cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(2)))));
+  }
+  if (name == "__futex_requeue") {
+    return set_result(static_cast<uint64_t>(threads_->FutexRequeue(
+        cpu.ReadX(0), cpu.ReadX(1), static_cast<unsigned>(cpu.ReadX(2)),
+        static_cast<unsigned>(cpu.ReadX(3)))));
   }
   if (name == "pthread_create") {
     const uint64_t thread_out = cpu.ReadX(0);

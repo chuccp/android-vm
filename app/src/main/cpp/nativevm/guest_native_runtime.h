@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,8 @@ class GuestNativeRuntime {
   uint64_t AllocateGuestString(const std::string& value, std::string* error);
   bool ResolveGuestRam(uint64_t address, uint64_t* begin, uint64_t* end) const;
   uint64_t GuestCStringLength(uint64_t address) const;
+  bool RunThreadKeyDestructors(GuestThread& thread, A64Cpu& cpu,
+                               std::string* error);
 
   GuestAddressSpace address_space_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
@@ -84,6 +87,8 @@ class GuestNativeRuntime {
   std::map<uint64_t, std::string> external_names_;
   std::map<uint64_t, size_t> allocations_;
   std::map<uint64_t, uint64_t> path_strings_;
+  std::mutex pthread_key_mutex_;
+  std::map<uint32_t, uint64_t> pthread_key_destructors_;
   A64Cpu::ExternalCall external_fallback_;
   uint64_t next_external_token_ = kExternalThunkBase + 0x10001;
   uint32_t next_module_generation_ = 1;

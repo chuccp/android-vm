@@ -131,8 +131,8 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   Guest TLS/errno/pthread-specific 和基础 carrier create/join/exit；
   Guest A64 `pthread_create -> carrier -> pthread_join` 路径已通过；
   mutex/cond/rwlock/barrier/once 基础语义和 thread-safe GuestAddressSpace
-  已接入。futex wait/wake、cleanup/cancel、key destructor 和 robust/priority
-  mutex 仍在进行中。
+  已接入；futex wait/wake 和 thread exit callback/key destructor 基础路径已接入。
+  完整 futex requeue/wake-op、cleanup/cancel、robust/priority mutex 仍在进行中。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   signal、JIT、自修改代码和全部 JNI API。

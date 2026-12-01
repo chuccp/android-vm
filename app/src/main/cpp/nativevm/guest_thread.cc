@@ -51,6 +51,13 @@ struct GuestOnceState {
   bool done = false;
 };
 
+struct GuestFutexState {
+  std::mutex gate;
+  std::condition_variable changed;
+  uint64_t generation = 0;
+  unsigned waiters = 0;
+};
+
 GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
                          uint64_t stack_size, uint64_t tls_block,
                          uint64_t errno_address, GuestAddressSpace& address_space,
@@ -188,6 +195,15 @@ bool GuestThreadManager::Start(GuestThread* thread, uint64_t pc,
   }
   thread->carrier_ = std::thread([this, thread, pc, arguments] {
     GuestThreadResult result = Run(thread, pc, arguments);
+    if (result.ok && exit_callback_) {
+      g_current_thread = thread;
+      std::string exit_error;
+      if (!exit_callback_(*thread, thread->cpu(), &exit_error)) {
+        result.ok = false;
+        result.error = std::move(exit_error);
+      }
+      g_current_thread = nullptr;
+    }
     {
       std::lock_guard<std::mutex> lock(thread->completion_mutex_);
       thread->result_ = std::move(result);
@@ -619,6 +635,86 @@ int GuestThreadManager::Once(uint64_t control, uint64_t init_routine,
   }
   state->done = true;
   return 0;
+}
+
+int GuestThreadManager::FutexWait(
+    uint64_t address, uint32_t expected, GuestThread* thread,
+    std::chrono::system_clock::time_point deadline, bool timed) {
+  if (address == 0 || thread == nullptr) return EINVAL;
+  uint32_t current = 0;
+  if (!address_space_.ReadU32(address, &current)) return EFAULT;
+  if (current != expected) return EAGAIN;
+  std::shared_ptr<GuestFutexState> state;
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    auto& entry = futexes_[address];
+    if (!entry) entry = std::make_shared<GuestFutexState>();
+    state = entry;
+  }
+  std::unique_lock<std::mutex> lock(state->gate);
+  if (!address_space_.ReadU32(address, &current) || current != expected) {
+    return current != expected ? EAGAIN : EFAULT;
+  }
+  const uint64_t generation = state->generation;
+  ++state->waiters;
+  bool changed = false;
+  if (timed) {
+    changed = state->changed.wait_until(lock, deadline, [&] {
+      return state->generation != generation;
+    });
+  } else {
+    state->changed.wait(lock, [&] {
+      return state->generation != generation;
+    });
+    changed = true;
+  }
+  --state->waiters;
+  return changed ? 0 : ETIMEDOUT;
+}
+
+int GuestThreadManager::FutexWake(uint64_t address, unsigned count) {
+  std::shared_ptr<GuestFutexState> state;
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    auto found = futexes_.find(address);
+    if (found == futexes_.end()) return 0;
+    state = found->second;
+  }
+  std::lock_guard<std::mutex> lock(state->gate);
+  const unsigned notified = std::min<unsigned>(count, state->waiters);
+  ++state->generation;
+  for (unsigned i = 0; i < notified; ++i) state->changed.notify_one();
+  return static_cast<int>(notified);
+}
+
+int GuestThreadManager::FutexRequeue(uint64_t wait_address,
+                                     uint64_t wake_address,
+                                     unsigned wake_count,
+                                     unsigned requeue_count) {
+  std::shared_ptr<GuestFutexState> wait_state;
+  std::shared_ptr<GuestFutexState> wake_state;
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    auto wait_found = futexes_.find(wait_address);
+    if (wait_found == futexes_.end()) return 0;
+    wait_state = wait_found->second;
+    auto& wake_entry = futexes_[wake_address];
+    if (!wake_entry) wake_entry = std::make_shared<GuestFutexState>();
+    wake_state = wake_entry;
+  }
+  std::scoped_lock lock(wait_state->gate, wake_state->gate);
+  const unsigned woke = std::min<unsigned>(wake_count, wait_state->waiters);
+  const unsigned moved =
+      std::min<unsigned>(requeue_count, wait_state->waiters - woke);
+  if (woke != 0) ++wait_state->generation;
+  if (moved != 0) {
+    wait_state->waiters -= moved;
+    wake_state->waiters += moved;
+    ++wait_state->generation;
+    ++wake_state->generation;
+  }
+  for (unsigned i = 0; i < woke + moved; ++i) wait_state->changed.notify_one();
+  return static_cast<int>(woke + moved);
 }
 
 }  // namespace dexvm::nativevm

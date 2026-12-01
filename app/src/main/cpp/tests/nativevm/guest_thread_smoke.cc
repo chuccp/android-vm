@@ -1,8 +1,11 @@
 #include <sys/mman.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <thread>
 
 #include "nativevm/guest_thread.h"
 
@@ -41,6 +44,12 @@ int main() {
 
   GuestThreadManager manager(
       memory, [](uint64_t, A64Cpu&, std::string*) { return true; });
+  std::atomic<bool> exit_callback_called{false};
+  manager.SetExitCallback(
+      [&](GuestThread&, A64Cpu&, std::string*) {
+        exit_callback_called.store(true, std::memory_order_release);
+        return true;
+      });
   GuestThread* main = manager.CreateMain(&error);
   bool pass = true;
   pass &= Check(main != nullptr, main == nullptr ? error : "main thread created");
@@ -76,6 +85,36 @@ int main() {
                 error.empty() ? "guest thread carrier joined" : error);
   pass &= Check(carrier_value == carrier->tls().block,
                 "carrier execution used the worker's Guest TLS");
+  pass &= Check(exit_callback_called.load(std::memory_order_acquire),
+                "guest thread exit callback ran on carrier completion");
+
+  void* futex_memory =
+      memory.Reserve(0x1000, PROT_READ | PROT_WRITE, "guest-futex", &error);
+  if (futex_memory == nullptr) return 1;
+  const uint64_t futex_address = reinterpret_cast<uint64_t>(futex_memory);
+  memory.WriteU32(futex_address, 0);
+  GuestThread* futex_waiter = manager.Create(&error);
+  if (futex_waiter == nullptr) return 1;
+  std::atomic<bool> waiter_started{false};
+  std::atomic<bool> waiter_woken{false};
+  std::thread futex_thread([&] {
+    waiter_started.store(true, std::memory_order_release);
+    const int result = manager.FutexWait(
+        futex_address, 0, futex_waiter,
+        std::chrono::system_clock::now() + std::chrono::seconds(1), true);
+    if (result == 0) {
+      waiter_woken.store(true, std::memory_order_release);
+    }
+  });
+  while (!waiter_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  for (int i = 0; i < 1000 && manager.FutexWake(futex_address, 1) == 0; ++i) {
+    std::this_thread::yield();
+  }
+  futex_thread.join();
+  pass &= Check(waiter_woken.load(std::memory_order_acquire),
+                "guest futex wait/wake wakes waiter");
 
   return pass ? 0 : 1;
 }

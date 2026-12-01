@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,7 @@ struct GuestCondState;
 struct GuestRwLockState;
 struct GuestBarrierState;
 struct GuestOnceState;
+struct GuestFutexState;
 
 enum class GuestThreadState {
   kRunnable,
@@ -94,6 +96,9 @@ class GuestThread {
 
 class GuestThreadManager {
  public:
+  using ExitCallback =
+      std::function<bool(GuestThread&, A64Cpu&, std::string*)>;
+
   GuestThreadManager(GuestAddressSpace& address_space,
                      A64Cpu::ExternalCall external_call);
   GuestThreadManager(const GuestThreadManager&) = delete;
@@ -147,6 +152,14 @@ class GuestThreadManager {
 
   int Once(uint64_t control, uint64_t init_routine, GuestThread* thread,
            std::string* error);
+  int FutexWait(uint64_t address, uint32_t expected, GuestThread* thread,
+                std::chrono::system_clock::time_point deadline, bool timed);
+  int FutexWake(uint64_t address, unsigned count);
+  int FutexRequeue(uint64_t wait_address, uint64_t wake_address,
+                   unsigned wake_count, unsigned requeue_count);
+  void SetExitCallback(ExitCallback callback) {
+    exit_callback_ = std::move(callback);
+  }
 
  private:
   GuestThread* CreateThread(bool main, std::string* error);
@@ -161,6 +174,8 @@ class GuestThreadManager {
   std::map<uint64_t, std::shared_ptr<GuestRwLockState>> rwlocks_;
   std::map<uint64_t, std::shared_ptr<GuestBarrierState>> barriers_;
   std::map<uint64_t, std::shared_ptr<GuestOnceState>> once_controls_;
+  std::map<uint64_t, std::shared_ptr<GuestFutexState>> futexes_;
+  ExitCallback exit_callback_;
   uint32_t next_tid_ = 1;
   uint32_t main_tid_ = 0;
 };
