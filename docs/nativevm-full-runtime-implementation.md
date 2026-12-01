@@ -451,7 +451,137 @@ missing version 或 malformed ELF。
 ANativeWindow/ASurfaceTexture 的实际 buffer 由 UI/GPU capability bridge 提供，
 但句柄、生命周期和错误码必须由 GuestProcessDomain 管理。
 
-### 7.9 stack guard、fortify、异常与崩溃归因
+### 7.9 Android 系统动态库使用矩阵
+
+“可以直接使用”必须区分普通 NDK app 链接和 Guest Native VM 内部解析。
+本项目不允许把宿主系统 `.so` 直接映射给 Guest 执行，也不把宿主函数地址
+写入 Guest GOT/PLT。系统库按以下三类处理：
+
+1. **Guest ABI 自研实现**：库语义依赖 Guest TLS、errno、线程、linker 或
+   process identity，必须由 Guest runtime 提供。
+2. **纯计算宿主 thunk**：无状态、无宿主指针、无系统资源生命周期的公开 C
+   ABI，可经参数翻译后调用宿主实现。
+3. **capability bridge**：需要 Surface、GL context、硬件、Binder 或系统服务
+   句柄的能力，由 Guest shim 调 RuntimeService。
+
+#### 7.9.1 NDK 公共稳定库
+
+常见 NDK public native libraries：
+
+```text
+libc.so
+libm.so
+libdl.so
+liblog.so
+libandroid.so
+libjnigraphics.so
+libz.so
+libEGL.so
+libGLESv1_CM.so
+libGLESv2.so
+libGLESv3.so
+libvulkan.so
+libmediandk.so
+libcamera2ndk.so
+libaaudio.so
+libOpenSLES.so
+libOpenMAXAL.so
+libneuralnetworks.so
+libnativewindow.so
+libsync.so
+libbinder_ndk.so
+```
+
+“公共稳定库”表示普通 NDK app 可以链接，不表示这些库可以绕过 Guest VM
+直接执行。具体处理如下：
+
+| 系统库 | Guest 实现方式 |
+| --- | --- |
+| `libc.so` | Guest Bionic 自研实现 |
+| `libm.so` | Guest libm；纯计算函数可经受控宿主 thunk |
+| `libdl.so` | Guest module registry；禁止查询宿主 linker |
+| `liblog.so` | Guest ABI shim + 宿主日志服务 |
+| `libandroid.so` | AAsset、NativeWindow 等 capability bridge |
+| `libjnigraphics.so` | Guest bitmap handle + 宿主 Bitmap bridge |
+| `libz.so` | Guest zlib，或无语义差异的纯数据宿主 thunk |
+| `libc++_shared.so` | 由 Guest/APK 自带，不使用宿主 C++ runtime |
+| `libEGL/GLES/Vulkan` | GPU/Surface capability bridge |
+| `libmediandk.so` | MediaCodec/Buffer/Surface 经 RuntimeService |
+| `libcamera2ndk.so` | Camera 经 RuntimeService |
+| `libaaudio/OpenSLES/OpenMAXAL` | Audio 经 RuntimeService |
+| `libneuralnetworks.so` | NNAPI 经能力桥 |
+| `libnativewindow.so` | Guest 句柄 + Surface/GraphicBuffer bridge |
+| `libsync.so` | Guest fence 句柄 + 宿主 fence bridge |
+| `libbinder_ndk.so` | Guest BinderDomain；只开放白名单系统服务 |
+
+`libEGL/GLES/Vulkan/Media/Camera/Audio/Binder` 的宿主实现可能跨进程执行
+驱动或系统服务代码，这不是“把 Guest `.so` 交给宿主执行”。边界要求是：
+
+- Guest `.so` 自身仍由 Guest ELF loader/CPU 执行；
+- API 参数中只传不可伪造句柄/token；
+- 驱动/服务不获得 Guest PC 或 Guest 地址空间任意写权限；
+- 返回 Guest 的结果经过句柄与错误码翻译。
+
+#### 7.9.2 非稳定或私有平台库
+
+以下库不得作为 Guest 稳定依赖直接暴露：
+
+```text
+libart.so
+libandroid_runtime.so
+libnativehelper.so
+libnativeloader.so
+libbinder.so
+libutils.so
+libcutils.so
+libui.so
+libgui.so
+libhardware.so
+libhidlbase.so
+libselinux.so
+OEM/vendor private libraries
+```
+
+`libcrypto.so`、`libssl.so` 即使出现在某些系统中，也不是稳定 NDK 公共 ABI，
+不能作为通用 Guest 依赖。优先让 APK 自带，或由 Guest runtime 提供兼容库。
+
+私有库不能直接使用的原因：
+
+- namespace/linker namespace 会阻止 app 链接；
+- 符号、结构体布局和 API level 不稳定；
+- OEM Android 实现差异大；
+- 返回 ART、Binder、Surface 等宿主对象；
+- 内部依赖宿主 TLS、libc、libc++ 和全局 linker 状态；
+- 通过 Java/native 多观察面容易暴露宿主环境。
+
+#### 7.9.3 判定规则
+
+新增一个系统库符号时按顺序判断：
+
+1. 是否属于 VM 核心：libc/libdl/pthread/TLS/signal？是则 Guest 自研。
+2. 是否是纯计算且 ABI 稳定：可做宿主 thunk，必须做输入输出和 errno 校验。
+3. 是否产生/消费系统句柄：进入 capability bridge，使用 generationed handle。
+4. 是否属于私有平台库：默认禁止；只有目标 APK 明确依赖且完成 ABI census
+   后才增加 compatibility namespace。
+
+Guest ELF 的 `DT_NEEDED` 不按宿主 `LD_LIBRARY_PATH` 解析，而按以下优先级：
+
+```text
+APK lib/arm64-v8a module
+  -> Guest runtime compatibility module
+  -> public NDK ABI shim
+  -> capability bridge symbol table
+  -> explicit ENOSYS / UnsatisfiedLinkError
+```
+
+因此，“可以使用”的准确含义是：
+
+```text
+可以使用其公开 API 语义
+不能直接把宿主同名 .so 交给 Guest loader/CPU
+```
+
+### 7.10 stack guard、fortify、异常与崩溃归因
 
 Bionic/NDK 编译产物常见以下 ABI，必须纳入同一 symbol manifest：
 
@@ -876,6 +1006,10 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 - dlopen/dlsym/dladdr/dl_iterate_phdr；
 - socket/loopback/HTTP；
 - libc++ allocation/thread/exception 基础面。
+- public NDK library shims：liblog/libandroid/libjnigraphics/libz/libEGL/
+  libGLES/libvulkan/libmediandk/libaaudio 的符号是否存在正确分类；
+- 私有平台库被 `DT_NEEDED` 引用时必须进入显式 compatibility 报告，不能悄然
+  落到宿主 namespace。
 
 ### 12.4 R10 pthread/TLS
 
@@ -1161,7 +1295,7 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 | Threading | single / multi GuestThread |
 | Signal | none / async / synchronous fault |
 | JNI | target subset / full matrix |
-| Bionic | core / file / net / libc++ |
+| Bionic | core / file / net / libc++ / public NDK shims |
 | Memory | interpreter / JIT fault router |
 | GC | idle / allocation stress / stop-the-world |
 | Host signals | no handler / preinstalled handler / chained handler |
