@@ -1,7 +1,9 @@
 # Guest Native VM 完整平台运行时实施文档
 
-> 状态：P0 机器可读 ABI 清单、审计入口和 Session-owned module generation 已实现；
-> 下一步 P1 GuestThread/TLS。
+> 状态：P0 已完成；P1 的 A64ThreadContext、GuestThreadManager、Guest TLS/
+> errno、carrier 和基础 pthread create/join/detach/self/equal/exit 已实现。
+> P1 剩余：thread-safe address-space mutation、mutex/cond/rwlock/barrier/
+> futex/cleanup/cancel 和阻塞 carrier 调度。
 > 日期：2026-12-01  
 > 当前基线：[current-status.md](current-status.md)  
 > 目标：在现有 Guest Native VM 首版上实现完整 Bionic ABI、pthread/TLS、
@@ -1446,7 +1448,7 @@ Guest ABI layout probe                  available (API 35, 4 KB page)
 session module generation               first=1, second=2, new session=1
 ```
 
-### P1：GuestThread 与 TLS
+### P1：GuestThread 与 TLS（基础已完成，完整 pthread 进行中）
 
 交付：
 
@@ -1462,6 +1464,20 @@ session module generation               first=1, second=2, new session=1
 - R10 pthread/TLS host 版先通过；
 - 多线程 JNI local frame 隔离。
 - 阻塞线程不耗尽 carrier。
+
+2026-12-01 P1 基础结果：
+
+```text
+A64ThreadContext                   implemented
+per-thread Guest TLS                implemented
+per-thread errno                    implemented
+per-thread pthread specifics        implemented
+guest carrier (host execution)      implemented
+pthread create/join/detach          implemented
+pthread self/equal/exit             implemented
+main/worker/carrier TLS isolation   PASS
+Guest A64 pthread_create/join path  PASS
+```
 
 ### P2：Syscall、Bionic、Guest dl*
 

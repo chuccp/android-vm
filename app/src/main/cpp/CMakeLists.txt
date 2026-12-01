@@ -101,6 +101,7 @@ add_library(dexvm_nativevm STATIC
   nativevm/elf_image.cc
   nativevm/a64_cpu.cc
   nativevm/guest_native_runtime.cc
+  nativevm/guest_thread.cc
 )
 
 target_link_libraries(dexvm_jni PRIVATE dexvm_nativevm)

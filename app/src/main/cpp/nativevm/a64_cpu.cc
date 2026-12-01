@@ -70,8 +70,10 @@ bool Is64(uint32_t instruction) {
 
 }  // namespace
 
-A64Cpu::A64Cpu(GuestAddressSpace& address_space, ExternalCall external_call)
-    : address_space_(address_space), external_call_(std::move(external_call)) {}
+A64Cpu::A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
+               ExternalCall external_call)
+    : address_space_(address_space), context_(context),
+      external_call_(std::move(external_call)) {}
 
 bool A64Cpu::SetStack(uintptr_t stack_base, size_t stack_size, std::string* error) {
   if (stack_size < 4096 ||
@@ -79,16 +81,16 @@ bool A64Cpu::SetStack(uintptr_t stack_base, size_t stack_size, std::string* erro
     if (error != nullptr) *error = "nativevm: invalid guest stack";
     return false;
   }
-  stack_top_ = stack_base + stack_size;
-  sp_ = stack_top_ & ~uint64_t{15};
-  thread_pointer_ = stack_base + 0x100;
+  context_.stack_top = stack_base + stack_size;
+  context_.sp = context_.stack_top & ~uint64_t{15};
+  context_.tpidr_el0 = stack_base + 0x100;
   return true;
 }
 
 uint64_t A64Cpu::ReadX(int index) const {
-  if (index == kRegSp) return sp_;
+  if (index == kRegSp) return context_.sp;
   if (index < 0 || index >= 31) return 0;
-  return x_[index];
+  return context_.x[index];
 }
 
 uint64_t A64Cpu::ReadZ(int index) const {
@@ -96,15 +98,15 @@ uint64_t A64Cpu::ReadZ(int index) const {
 }
 
 uint64_t A64Cpu::ReadSp() const {
-  return sp_;
+  return context_.sp;
 }
 
 void A64Cpu::WriteX(int index, uint64_t value) {
   if (index == kRegSp) {
-    sp_ = value;
+    context_.sp = value;
     return;
   }
-  if (index >= 0 && index < 31) x_[index] = value;
+  if (index >= 0 && index < 31) context_.x[index] = value;
 }
 
 void A64Cpu::WriteW(int index, uint32_t value) {
@@ -121,19 +123,19 @@ void A64Cpu::WriteZ(int index, uint64_t value, bool width64) {
 }
 
 void A64Cpu::WriteSp(uint64_t value) {
-  sp_ = value;
+  context_.sp = value;
 }
 
 void A64Cpu::SetNzcv(bool negative, bool zero, bool carry, bool overflow) {
-  nzcv_ = (negative ? 8u : 0u) | (zero ? 4u : 0u) | (carry ? 2u : 0u) |
+  context_.nzcv = (negative ? 8u : 0u) | (zero ? 4u : 0u) | (carry ? 2u : 0u) |
           (overflow ? 1u : 0u);
 }
 
 bool A64Cpu::ConditionHolds(uint32_t condition) const {
-  const bool n = (nzcv_ & 8u) != 0;
-  const bool z = (nzcv_ & 4u) != 0;
-  const bool c = (nzcv_ & 2u) != 0;
-  const bool v = (nzcv_ & 1u) != 0;
+  const bool n = (context_.nzcv & 8u) != 0;
+  const bool z = (context_.nzcv & 4u) != 0;
+  const bool c = (context_.nzcv & 2u) != 0;
+  const bool v = (context_.nzcv & 1u) != 0;
   bool base = false;
   switch (condition >> 1) {
     case 0:
@@ -173,29 +175,34 @@ bool A64Cpu::HandleExternal(uint64_t token, std::string* error) {
     }
     return false;
   }
-  pc_ = ReadX(30);
+  if (return_requested_) {
+    context_.pc = kReturnSentinel;
+    WriteX(0, requested_return_value_);
+    return true;
+  }
+  context_.pc = ReadX(30);
   return true;
 }
 
 bool A64Cpu::Step(std::string* error) {
   uint32_t instruction = 0;
-  if (!address_space_.ReadU32(pc_, &instruction)) {
-    if (pc_ >= kExternalThunkBase && pc_ < kReturnSentinel) {
-      return HandleExternal(pc_, error);
+  if (!address_space_.ReadU32(context_.pc, &instruction)) {
+    if (context_.pc >= kExternalThunkBase && context_.pc < kReturnSentinel) {
+      return HandleExternal(context_.pc, error);
     }
     if (error != nullptr) {
       *error = "nativevm: instruction fetch outside guest memory at 0x" +
-               std::to_string(pc_);
+               std::to_string(context_.pc);
     }
     return false;
   }
-  const uint64_t current_pc = pc_;
+  const uint64_t current_pc = context_.pc;
   static const bool trace = std::getenv("DEXVM_A64_TRACE") != nullptr;
   if (trace) {
     std::fprintf(stderr,
                  "A64 pc=0x%llx sp=0x%llx x0=0x%llx x30=0x%llx insn=0x%08x\n",
-                 static_cast<unsigned long long>(pc_),
-                 static_cast<unsigned long long>(sp_),
+                 static_cast<unsigned long long>(context_.pc),
+                 static_cast<unsigned long long>(context_.sp),
                  static_cast<unsigned long long>(ReadX(0)),
                  static_cast<unsigned long long>(ReadX(30)), instruction);
   }
@@ -203,41 +210,41 @@ bool A64Cpu::Step(std::string* error) {
   if (instruction == 0xD503201Fu || instruction == 0xD503245Fu ||
       instruction == 0xD503233Fu || instruction == 0xD50323BFu ||
       instruction == 0xD503237Fu || instruction == 0xD50323FFu) {
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0xFFFFFFE0u) == 0xD53BD040u) {
-    WriteX(static_cast<int>(instruction & 0x1Fu), thread_pointer_);
-    pc_ += 4;
+    WriteX(static_cast<int>(instruction & 0x1Fu), context_.tpidr_el0);
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0xFFFFFC1Fu) == 0xD65F0000u) {
-    pc_ = ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
+    context_.pc = ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
     return true;
   }
   if ((instruction & 0xFFFFFC1Fu) == 0xD61F0000u) {
-    pc_ = ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
+    context_.pc = ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
     return true;
   }
   if ((instruction & 0xFFFFFC1Fu) == 0xD63F0000u) {
     const uint64_t target = ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
-    WriteX(30, pc_ + 4);
-    pc_ = target;
+    WriteX(30, context_.pc + 4);
+    context_.pc = target;
     return true;
   }
   if ((instruction & 0x7C000000u) == 0x14000000u) {
     const bool link = (instruction & 0x80000000u) != 0;
     const int64_t offset = SignExtend(instruction & 0x03FFFFFFu, 26) << 2;
-    if (link) WriteX(30, pc_ + 4);
-    pc_ = static_cast<uint64_t>(static_cast<int64_t>(pc_) + offset);
+    if (link) WriteX(30, context_.pc + 4);
+    context_.pc = static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset);
     return true;
   }
   if ((instruction & 0xFF000010u) == 0x54000000u) {
     const uint32_t condition = instruction & 0xFu;
     const int64_t offset = SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
-    pc_ = ConditionHolds(condition)
-              ? static_cast<uint64_t>(static_cast<int64_t>(pc_) + offset)
-              : pc_ + 4;
+    context_.pc = ConditionHolds(condition)
+              ? static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset)
+              : context_.pc + 4;
     return true;
   }
   if ((instruction & 0x7E000000u) == 0x34000000u) {
@@ -248,8 +255,8 @@ bool A64Cpu::Step(std::string* error) {
     const bool zero = value == 0;
     const int64_t offset = SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
     const bool take = not_zero ? !zero : zero;
-    pc_ = take ? static_cast<uint64_t>(static_cast<int64_t>(pc_) + offset)
-               : pc_ + 4;
+    context_.pc = take ? static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset)
+               : context_.pc + 4;
     return true;
   }
   if ((instruction & 0x7E000000u) == 0x36000000u) {
@@ -261,8 +268,8 @@ bool A64Cpu::Step(std::string* error) {
     const bool set = ((ReadZ(rt) >> bit) & 1u) != 0;
     const int64_t offset = SignExtend((instruction >> 5) & 0x3FFFu, 14) << 2;
     const bool take = not_zero ? set : !set;
-    pc_ = take ? static_cast<uint64_t>(static_cast<int64_t>(pc_) + offset)
-               : pc_ + 4;
+    context_.pc = take ? static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset)
+               : context_.pc + 4;
     return true;
   }
   if ((instruction & 0x1F000000u) == 0x10000000u) {
@@ -270,11 +277,11 @@ bool A64Cpu::Step(std::string* error) {
     const uint64_t immlo = (instruction >> 29) & 0x3u;
     const uint64_t immhi = (instruction >> 5) & 0x7FFFFu;
     const int64_t immediate = static_cast<int64_t>((immhi << 2) | immlo);
-    const uint64_t base = page ? (pc_ & ~uint64_t{0xFFF}) : pc_;
+    const uint64_t base = page ? (context_.pc & ~uint64_t{0xFFF}) : context_.pc;
     const uint64_t delta = page ? static_cast<uint64_t>(SignExtend(immediate, 21) << 12)
                                 : static_cast<uint64_t>(SignExtend(immediate, 21));
     WriteX(static_cast<int>(instruction & 0x1Fu), base + delta);
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x1F000000u) == 0x11000000u) {
@@ -305,7 +312,7 @@ bool A64Cpu::Step(std::string* error) {
     } else {
       WriteZ(rd, result, width64);
     }
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x1F200000u) == 0x0B000000u) {
@@ -345,7 +352,7 @@ bool A64Cpu::Step(std::string* error) {
       SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
     }
     WriteZ(rd, result, width64);
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x1F000000u) == 0x0A000000u) {
@@ -389,7 +396,7 @@ bool A64Cpu::Step(std::string* error) {
       SetNzcv((result & sign_bit) != 0, result == 0, false, false);
     }
     WriteZ(rd, result, width64);
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x1F800000u) == 0x12000000u) {
@@ -420,7 +427,7 @@ bool A64Cpu::Step(std::string* error) {
       SetNzcv((result & sign_bit) != 0, result == 0, false, false);
     }
     WriteZ(rd, result, width64);
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x1F800000u) == 0x12800000u) {
@@ -440,7 +447,7 @@ bool A64Cpu::Step(std::string* error) {
       result = immediate & mask;
     }
     WriteZ(rd, result, width64);
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0xFFFFFC00u) == 0x93407C00u) {
@@ -448,7 +455,7 @@ bool A64Cpu::Step(std::string* error) {
     const int rd = static_cast<int>(instruction & 0x1Fu);
     WriteX(rd, static_cast<uint64_t>(
                    static_cast<int64_t>(static_cast<int32_t>(ReadZ(rn)))));
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x1FE00000u) == 0x1A800000u) {
@@ -473,7 +480,7 @@ bool A64Cpu::Step(std::string* error) {
       result = (0 - ReadZ(rm)) & mask;
     }
     WriteZ(rd, result, width64);
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x7FE00800u) == 0x7A400000u) {
@@ -484,8 +491,8 @@ bool A64Cpu::Step(std::string* error) {
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
     const uint32_t flags = instruction & 0xFu;
     if (!ConditionHolds(condition)) {
-      nzcv_ = flags;
-      pc_ += 4;
+      context_.nzcv = flags;
+      context_.pc += 4;
       return true;
     }
     const unsigned bits = width64 ? 64 : 32;
@@ -500,13 +507,13 @@ bool A64Cpu::Step(std::string* error) {
         add ? (((~(left ^ right)) & (left ^ result) & sign_bit) != 0)
             : (((left ^ right) & (left ^ result) & sign_bit) != 0);
     SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0xFFFFFC00u) == 0x6F00E400u) {
     const int vd = static_cast<int>(instruction & 0x1Fu);
-    std::memset(vector_[vd], 0, sizeof(vector_[vd]));
-    pc_ += 4;
+    std::memset(context_.vector[vd], 0, sizeof(context_.vector[vd]));
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x3A000000u) == 0x28000000u) {
@@ -530,7 +537,7 @@ bool A64Cpu::Step(std::string* error) {
     const uint64_t second = address + element_size;
     auto read_element = [&](uint64_t where, int reg) -> bool {
       if (vector) {
-        return address_space_.Read(where, vector_[reg], element_size);
+        return address_space_.Read(where, context_.vector[reg], element_size);
       }
       uint64_t value = 0;
       if (!address_space_.Read(where, &value, element_size)) return false;
@@ -543,7 +550,7 @@ bool A64Cpu::Step(std::string* error) {
     };
     auto write_element = [&](uint64_t where, int reg) -> bool {
       if (vector) {
-        return address_space_.Write(where, vector_[reg], element_size);
+        return address_space_.Write(where, context_.vector[reg], element_size);
       }
       uint64_t value = element_size == 4 ? static_cast<uint32_t>(ReadZ(reg)) : ReadZ(reg);
       return address_space_.Write(where, &value, element_size);
@@ -584,7 +591,7 @@ bool A64Cpu::Step(std::string* error) {
         WriteX(rn, writeback);
       }
     }
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x3B000000u) == 0x39000000u) {
@@ -638,7 +645,7 @@ bool A64Cpu::Step(std::string* error) {
         return false;
       }
     }
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x3B200C00u) == 0x38200800u) {
@@ -675,7 +682,7 @@ bool A64Cpu::Step(std::string* error) {
         return false;
       }
     }
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
   if ((instruction & 0x3B200000u) == 0x38000000u) {
@@ -706,7 +713,7 @@ bool A64Cpu::Step(std::string* error) {
         return false;
       }
     }
-    pc_ += 4;
+    context_.pc += 4;
     return true;
   }
 
@@ -723,17 +730,19 @@ bool A64Cpu::Step(std::string* error) {
 A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& arguments,
                            uint64_t max_steps) {
   A64CallResult result;
+  return_requested_ = false;
+  requested_return_value_ = 0;
   result.first_pc = guest_pc;
   result.last_pc = guest_pc;
-  pc_ = guest_pc;
+  context_.pc = guest_pc;
   WriteX(30, kReturnSentinel);
   for (size_t i = 0; i < arguments.size() && i < 8; ++i) {
     WriteX(static_cast<int>(i), arguments[i]);
   }
   for (uint64_t step = 0; step < max_steps; ++step) {
     result.steps = step + 1;
-    result.last_pc = pc_;
-    if (pc_ == kReturnSentinel) {
+    result.last_pc = context_.pc;
+    if (context_.pc == kReturnSentinel) {
       result.ok = true;
       result.value = ReadX(0);
       return result;

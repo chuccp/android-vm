@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "nativevm/a64_thread_context.h"
 #include "nativevm/guest_address_space.h"
 
 namespace dexvm::nativevm {
@@ -24,7 +25,8 @@ class A64Cpu {
   using ExternalCall =
       std::function<bool(uint64_t token, A64Cpu& cpu, std::string* error)>;
 
-  A64Cpu(GuestAddressSpace& address_space, ExternalCall external_call);
+  A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
+         ExternalCall external_call);
 
   bool SetStack(uintptr_t stack_base, size_t stack_size, std::string* error);
   A64CallResult Call(uint64_t guest_pc, const std::vector<uint64_t>& arguments,
@@ -32,6 +34,11 @@ class A64Cpu {
 
   uint64_t ReadX(int index) const;
   void SetReturnValue(uint64_t value) { WriteX(0, value); }
+  void RequestReturn(uint64_t value) {
+    return_requested_ = true;
+    requested_return_value_ = value;
+  }
+  A64ThreadContext& context() { return context_; }
 
  private:
   bool Step(std::string* error);
@@ -47,14 +54,10 @@ class A64Cpu {
   bool ConditionHolds(uint32_t condition) const;
 
   GuestAddressSpace& address_space_;
+  A64ThreadContext& context_;
   ExternalCall external_call_;
-  uint64_t x_[31] = {};
-  uint64_t sp_ = 0;
-  uint64_t pc_ = 0;
-  uint32_t nzcv_ = 0;
-  uint64_t thread_pointer_ = 0;
-  uint64_t stack_top_ = 0;
-  uint8_t vector_[32][16] = {};
+  bool return_requested_ = false;
+  uint64_t requested_return_value_ = 0;
 };
 
 }  // namespace dexvm::nativevm

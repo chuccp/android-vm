@@ -107,6 +107,7 @@ echo "built $OUT/libshell_fixture.so (+ libshell_payload.so)"
 # 4. 编译 harness（core VM + jni + session）
 echo "==== compile jni_shell_smoke ===="
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -pthread \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \

@@ -14,6 +14,7 @@ if [ ! -f "$CPP/tests/out/fixture.dex" ]; then
 fi
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -pthread \
   -I "$CPP" \
   "$CPP/jni/handle_table.cc" \
   "$CPP/jni/jni_env.cc" \

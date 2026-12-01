@@ -39,7 +39,9 @@ int main() {
     std::cerr << "FAIL: reserve test memory: " << error << "\n";
     return 1;
   }
-  A64Cpu cpu(memory, [](uint64_t, A64Cpu&, std::string*) { return true; });
+  A64ThreadContext context;
+  A64Cpu cpu(memory, context,
+             [](uint64_t, A64Cpu&, std::string*) { return true; });
   if (!cpu.SetStack(reinterpret_cast<uintptr_t>(stack), 0x10000, &error)) {
     std::cerr << "FAIL: set stack: " << error << "\n";
     return 1;

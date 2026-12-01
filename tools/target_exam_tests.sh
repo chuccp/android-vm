@@ -100,8 +100,38 @@ run_device() {
     extra="--es exam_round $ROUND_SEL"
   fi
   # 宿主 assets copyAsset("target-app-debug.apk") -> files/ -> VM 引导
-  "$ADB" -s "$DEVICE_SERIAL" shell am start -S -n com.dexvm.host/.MainActivity \
+  "$ADB" -s "$DEVICE_SERIAL" shell am start -S -f 0x10008000 \
+    -n com.dexvm.host/.MainActivity \
     --ez run_target_exam true $extra >/dev/null
+  for _ in {1..30}; do
+    sleep 1
+    if "$ADB" -s "$DEVICE_SERIAL" logcat -d -s DexVmTargetExam:I |
+        grep -q "exam start"; then
+      break
+    fi
+  done
+  if ! "$ADB" -s "$DEVICE_SERIAL" logcat -d -s DexVmTargetExam:I |
+      grep -q "exam start"; then
+    echo "target exam launch missed; retrying without task reuse"
+    "$ADB" -s "$DEVICE_SERIAL" shell am force-stop com.dexvm.host
+    sleep 2
+    "$ADB" -s "$DEVICE_SERIAL" logcat -c || true
+    "$ADB" -s "$DEVICE_SERIAL" shell am start -f 0x10008000 \
+      -n com.dexvm.host/.MainActivity \
+      --ez run_target_exam true $extra >/dev/null
+    for _ in {1..30}; do
+      sleep 1
+      if "$ADB" -s "$DEVICE_SERIAL" logcat -d -s DexVmTargetExam:I |
+          grep -q "exam start"; then
+        break
+      fi
+    done
+  fi
+  if ! "$ADB" -s "$DEVICE_SERIAL" logcat -d -s DexVmTargetExam:I |
+      grep -q "exam start"; then
+    echo "target_exam_tests: exam did not start after relaunch" >&2
+    return 1
+  fi
 
   # 8 轮全卷（含 netty 服务 1s 自闭 / 协程 / 加固 .so）预计 ~1-3 分钟
   local waited=0
@@ -144,9 +174,30 @@ run_device() {
   # R7 桥接出画断言（uiautomator 真 View 树；ui_bridge_tests.sh 先例）
   if [ -z "$ROUND_SEL" ] || [ "$ROUND_SEL" = "all" ] || [ "$ROUND_SEL" = "7" ] || [ "$ROUND_SEL" = "R7" ]; then
     echo "==== R7 bridge out (uiautomator dump) ===="
-    "$ADB" -s "$DEVICE_SERIAL" shell uiautomator dump /sdcard/target_exam_win.xml >/dev/null
     local dump
-    dump="$("$ADB" -s "$DEVICE_SERIAL" shell cat /sdcard/target_exam_win.xml | tr -d '\r')"
+    capture_ui_dump() {
+      "$ADB" -s "$DEVICE_SERIAL" shell uiautomator dump /sdcard/target_exam_win.xml >/dev/null
+      dump="$("$ADB" -s "$DEVICE_SERIAL" shell cat /sdcard/target_exam_win.xml | tr -d '\r')"
+    }
+    capture_ui_dump
+    if ! echo "$dump" | grep -q "target ok\|Programmatic VM panel\|Guest files\|runtime_status\|target-app\|Runtime"; then
+      echo "R7 tree left with launcher/system window; replaying R7 for UI evidence"
+      "$ADB" -s "$DEVICE_SERIAL" logcat -c || true
+      "$ADB" -s "$DEVICE_SERIAL" shell am force-stop com.dexvm.host
+      sleep 1
+      "$ADB" -s "$DEVICE_SERIAL" shell am start -S -f 0x10008000 \
+        -n com.dexvm.host/.MainActivity --ez run_target_exam true \
+        --es exam_round 7 >/dev/null
+      for _ in {1..18}; do
+        sleep 3
+        if "$ADB" -s "$DEVICE_SERIAL" logcat -d -s DexVmTargetExam:I |
+            grep -q "TARGET EXAM DONE"; then
+          break
+        fi
+      done
+      sleep 2
+      capture_ui_dump
+    fi
     echo "$dump" | head -c 600
     echo
     local dump_fail=0

@@ -86,6 +86,7 @@ echo "built $OUT/libfixture_native.so"
 # ---------- 3. jni_full_smoke ----------
 echo "==== jni full smoke ===="
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -pthread \
   -I "$CPP" \
   "$CPP/jni/handle_table.cc" \
   "$CPP/jni/jni_env.cc" \

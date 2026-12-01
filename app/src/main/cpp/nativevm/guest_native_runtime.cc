@@ -14,15 +14,13 @@
 namespace dexvm::nativevm {
 namespace {
 
-constexpr size_t kGuestStackSize = 1024 * 1024;
-
 }  // namespace
 
 GuestNativeRuntime::GuestNativeRuntime()
-    : cpu_(address_space_,
-           [this](uint64_t token, A64Cpu& cpu, std::string* error) {
-             return HandleExternal(token, cpu, error);
-           }) {
+    : threads_(std::make_unique<GuestThreadManager>(
+          address_space_, [this](uint64_t token, A64Cpu& cpu, std::string* error) {
+            return HandleExternal(token, cpu, error);
+          })) {
   const char* symbols[] = {
       "__cxa_finalize",       "__cxa_atexit",      "__register_atfork",
       "dladdr",               "dl_iterate_phdr",   "__android_log_print",
@@ -42,7 +40,9 @@ GuestNativeRuntime::GuestNativeRuntime()
       "getauxval",            "__system_property_get", "strncmp",
       "memfd_create",         "fprintf",           "fflush",
       "pthread_rwlock_wrlock", "pthread_rwlock_unlock",
-      "pthread_rwlock_rdlock", "__errno",          "syscall",
+      "pthread_rwlock_rdlock", "pthread_create",   "pthread_join",
+      "pthread_detach",        "pthread_self",     "pthread_equal",
+      "pthread_exit",          "__errno",          "syscall",
   };
   uint64_t token = kExternalThunkBase + 1;
   for (const char* symbol : symbols) {
@@ -126,7 +126,7 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
     result.error = std::move(error);
     return result;
   }
-  if (!AllocateStack(&error)) {
+  if (!EnsureMainThread(&error)) {
     result.error = std::move(error);
     return result;
   }
@@ -196,17 +196,28 @@ uint64_t GuestNativeRuntime::RegisterExternalThunk(
   return token;
 }
 
-bool GuestNativeRuntime::AllocateStack(std::string* error) {
-  if (stack_ready_) return true;
-  void* stack = address_space_.Reserve(kGuestStackSize, PROT_READ | PROT_WRITE,
-                                       "guest-stack", error,
-                                       GuestMemoryKind::kStack);
-  if (stack == nullptr) return false;
-  if (!cpu_.SetStack(reinterpret_cast<uintptr_t>(stack), kGuestStackSize, error)) {
-    return false;
+bool GuestNativeRuntime::FindExternalSymbol(const std::string& name,
+                                            uint64_t* token) const {
+  if (token == nullptr) return false;
+  for (const auto& entry : external_symbols_) {
+    if (entry.first == name) {
+      *token = entry.second;
+      return true;
+    }
   }
-  stack_ready_ = true;
-  return true;
+  for (const auto& entry : external_names_) {
+    if (entry.second == name) {
+      *token = entry.first;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GuestNativeRuntime::EnsureMainThread(std::string* error) {
+  if (main_thread_ != nullptr) return true;
+  main_thread_ = threads_->CreateMain(error);
+  return main_thread_ != nullptr;
 }
 
 bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
@@ -219,6 +230,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return false;
   }
   const std::string& name = it->second;
+  GuestThread* current_thread = threads_->Current();
   auto set_result = [&](uint64_t value) {
     cpu.SetReturnValue(value);
     return true;
@@ -422,25 +434,69 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(0);
   }
   if (name == "pthread_key_delete") {
-    pthread_specifics_.erase(static_cast<uint32_t>(cpu.ReadX(0)));
     return set_result(0);
   }
   if (name == "pthread_setspecific") {
-    pthread_specifics_[static_cast<uint32_t>(cpu.ReadX(0))] = cpu.ReadX(1);
+    threads_->SetSpecific(current_thread, static_cast<uint32_t>(cpu.ReadX(0)),
+                          cpu.ReadX(1));
     return set_result(0);
   }
   if (name == "pthread_getspecific") {
-    auto value = pthread_specifics_.find(static_cast<uint32_t>(cpu.ReadX(0)));
-    return set_result(value == pthread_specifics_.end() ? 0 : value->second);
+    return set_result(threads_->GetSpecific(
+        current_thread, static_cast<uint32_t>(cpu.ReadX(0))));
   }
   if (name == "pthread_once") {
     return set_result(0);
   }
-  if (name == "__errno") {
-    if (guest_errno_ == 0) {
-      guest_errno_ = AllocateGuest(sizeof(int32_t), 8, error);
+  if (name == "pthread_create") {
+    const uint64_t thread_out = cpu.ReadX(0);
+    const uint64_t start_routine = cpu.ReadX(2);
+    const uint64_t start_arg = cpu.ReadX(3);
+    if (std::getenv("DEXVM_PTHREAD_TRACE") != nullptr) {
+      std::fprintf(stderr,
+                   "pthread_create out=0x%llx start=0x%llx arg=0x%llx\n",
+                   static_cast<unsigned long long>(thread_out),
+                   static_cast<unsigned long long>(start_routine),
+                   static_cast<unsigned long long>(start_arg));
     }
-    return set_result(guest_errno_);
+    std::string create_error;
+    GuestThread* thread = threads_->Create(&create_error);
+    if (thread == nullptr ||
+        !threads_->Start(thread, start_routine, {start_arg}, &create_error) ||
+        !address_space_.WriteU64(thread_out, thread->tid())) {
+      return set_result(static_cast<uint64_t>(EAGAIN));
+    }
+    return set_result(0);
+  }
+  if (name == "pthread_join") {
+    uint64_t joined_value = 0;
+    std::string join_error;
+    const int result = threads_->Join(static_cast<uint32_t>(cpu.ReadX(0)),
+                                      &joined_value, &join_error);
+    const uint64_t result_out = cpu.ReadX(1);
+    if (result == 0 && result_out != 0 &&
+        !address_space_.WriteU64(result_out, joined_value)) {
+      return set_result(static_cast<uint64_t>(EFAULT));
+    }
+    return set_result(static_cast<uint64_t>(result));
+  }
+  if (name == "pthread_detach") {
+    std::string detach_error;
+    return set_result(static_cast<uint64_t>(threads_->Detach(
+        static_cast<uint32_t>(cpu.ReadX(0)), &detach_error)));
+  }
+  if (name == "pthread_self") {
+    return set_result(current_thread == nullptr ? 0 : current_thread->tid());
+  }
+  if (name == "pthread_equal") {
+    return set_result(cpu.ReadX(0) == cpu.ReadX(1) ? 1 : 0);
+  }
+  if (name == "pthread_exit") {
+    cpu.RequestReturn(cpu.ReadX(0));
+    return true;
+  }
+  if (name == "__errno") {
+    return set_result(threads_->ErrnoAddress(current_thread));
   }
   if (name == "getauxval") {
     constexpr uint64_t kAtPagesz = 6;
@@ -525,13 +581,18 @@ bool GuestNativeRuntime::FindExport(const std::string& name,
 NativeCallResult GuestNativeRuntime::CallAddress(
     uint64_t address, const std::vector<uint64_t>& arguments) {
   NativeCallResult result;
-  A64CallResult cpu_result = cpu_.Call(address, arguments);
-  result.ok = cpu_result.ok;
-  result.value = cpu_result.value;
-  result.steps = cpu_result.steps;
-  result.first_pc = cpu_result.first_pc;
-  result.last_pc = cpu_result.last_pc;
-  result.error = std::move(cpu_result.error);
+  if (main_thread_ == nullptr) {
+    result.error = "nativevm: main guest thread is not initialized";
+    return result;
+  }
+  GuestThreadResult run =
+      threads_->Run(main_thread_, address, arguments);
+  result.ok = run.ok;
+  result.value = run.value;
+  result.steps = run.steps;
+  result.first_pc = run.first_pc;
+  result.last_pc = run.last_pc;
+  result.error = std::move(run.error);
   return result;
 }
 

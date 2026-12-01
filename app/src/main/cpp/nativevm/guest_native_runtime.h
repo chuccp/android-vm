@@ -10,6 +10,7 @@
 #include "nativevm/elf_image.h"
 #include "nativevm/guest_address_space.h"
 #include "nativevm/guest_native_types.h"
+#include "nativevm/guest_thread.h"
 
 namespace dexvm::nativevm {
 
@@ -47,6 +48,7 @@ class GuestNativeRuntime {
   bool PrepareJniShell(std::string* error);
   NativeCallResult CallJniOnLoad();
   uint64_t RegisterExternalThunk(const std::string& logical_name);
+  bool FindExternalSymbol(const std::string& name, uint64_t* token) const;
   void SetExternalFallback(A64Cpu::ExternalCall fallback) {
     external_fallback_ = std::move(fallback);
   }
@@ -67,7 +69,7 @@ class GuestNativeRuntime {
 
  private:
   bool HandleExternal(uint64_t token, A64Cpu& cpu, std::string* error);
-  bool AllocateStack(std::string* error);
+  bool EnsureMainThread(std::string* error);
   uint64_t AllocateGuest(size_t size, size_t alignment, std::string* error);
   uint64_t AllocateGuestString(const std::string& value, std::string* error);
   bool ResolveGuestRam(uint64_t address, uint64_t* begin, uint64_t* end) const;
@@ -76,20 +78,18 @@ class GuestNativeRuntime {
   GuestAddressSpace address_space_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
   std::map<std::string, GuestSymbol> exports_;
-  A64Cpu cpu_;
+  std::unique_ptr<GuestThreadManager> threads_;
+  GuestThread* main_thread_ = nullptr;
   std::map<std::string, uint64_t> external_symbols_;
   std::map<uint64_t, std::string> external_names_;
   std::map<uint64_t, size_t> allocations_;
   std::map<uint64_t, uint64_t> path_strings_;
-  std::map<uint32_t, uint64_t> pthread_specifics_;
   A64Cpu::ExternalCall external_fallback_;
   uint64_t next_external_token_ = kExternalThunkBase + 0x10001;
   uint32_t next_module_generation_ = 1;
   uint32_t next_pthread_key_ = 0;
-  uint64_t guest_errno_ = 0;
   uint64_t guest_java_vm_ = 0;
   uint64_t guest_jni_env_ = 0;
-  bool stack_ready_ = false;
 };
 
 }  // namespace dexvm::nativevm

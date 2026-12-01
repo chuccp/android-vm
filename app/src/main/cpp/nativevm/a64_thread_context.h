@@ -1,0 +1,17 @@
+#pragma once
+
+#include <cstdint>
+
+namespace dexvm::nativevm {
+
+struct A64ThreadContext {
+  uint64_t x[31] = {};
+  uint64_t sp = 0;
+  uint64_t pc = 0;
+  uint32_t nzcv = 0;
+  uint64_t tpidr_el0 = 0;
+  uint64_t stack_top = 0;
+  uint8_t vector[32][16] = {};
+};
+
+}  // namespace dexvm::nativevm

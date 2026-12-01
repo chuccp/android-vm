@@ -11,6 +11,7 @@ enum class GuestMemoryKind {
   kGeneric,
   kStack,
   kHeap,
+  kTls,
   kModuleImage,
   kIo,
   kJitMetadata,

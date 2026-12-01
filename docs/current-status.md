@@ -127,6 +127,10 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   实施顺序见 [完整平台运行时实施文档](nativevm-full-runtime-implementation.md)。
 - 完整平台 P0 已完成：generated JNI/Bionic/A64/target/ABI manifests、
   `tools/native_abi_audit.sh`、Session-owned module generation。下一步 P1。
+- 完整平台 P1 基础已实现：`A64ThreadContext`、`GuestThreadManager`、
+  Guest TLS/errno/pthread-specific 和基础 carrier create/join/exit；
+  Guest A64 `pthread_create -> carrier -> pthread_join` 路径已通过。完整 pthread
+  mutex/cond/rwlock/barrier/futex 仍在进行中。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   signal、JIT、自修改代码和全部 JNI API。
