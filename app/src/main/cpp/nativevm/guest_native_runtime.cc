@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,13 +35,22 @@ GuestNativeRuntime::GuestNativeRuntime()
       "abort",                "malloc",            "free",
       "posix_memalign",       "realloc",           "memcmp",
       "memmove",              "memchr",            "snprintf",
-      "pthread_mutex_lock",   "pthread_mutex_unlock",
+      "pthread_mutex_init",   "pthread_mutex_destroy",
+      "pthread_mutex_lock",   "pthread_mutex_trylock",
+      "pthread_mutex_timedlock", "pthread_mutex_unlock",
+      "pthread_cond_init",    "pthread_cond_destroy",
+      "pthread_cond_wait",    "pthread_cond_timedwait",
+      "pthread_cond_signal",  "pthread_cond_broadcast",
+      "pthread_rwlock_init",  "pthread_rwlock_destroy",
+      "pthread_rwlock_rdlock", "pthread_rwlock_tryrdlock",
+      "pthread_rwlock_wrlock", "pthread_rwlock_trywrlock",
+      "pthread_rwlock_unlock", "pthread_barrier_init",
+      "pthread_barrier_destroy", "pthread_barrier_wait",
       "calloc",               "pthread_getspecific", "pthread_once",
       "pthread_setspecific",  "pthread_key_delete", "pthread_key_create",
       "getauxval",            "__system_property_get", "strncmp",
       "memfd_create",         "fprintf",           "fflush",
-      "pthread_rwlock_wrlock", "pthread_rwlock_unlock",
-      "pthread_rwlock_rdlock", "pthread_create",   "pthread_join",
+      "pthread_create",       "pthread_join",
       "pthread_detach",        "pthread_self",     "pthread_equal",
       "pthread_exit",          "__errno",          "syscall",
   };
@@ -243,14 +253,25 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     return value;
   };
+  auto read_deadline = [&](uint64_t timespec_address) {
+    uint64_t seconds = 0;
+    uint64_t nanoseconds = 0;
+    if (!address_space_.ReadU64(timespec_address, &seconds) ||
+        !address_space_.ReadU64(timespec_address + 8, &nanoseconds)) {
+      return std::chrono::system_clock::time_point::max();
+    }
+    const auto duration =
+        std::chrono::seconds(static_cast<int64_t>(seconds)) +
+        std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds));
+    return std::chrono::system_clock::time_point(
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            duration));
+  };
 
   if (name == "__cxa_finalize" || name == "__cxa_atexit" ||
       name == "__register_atfork" || name == "__android_log_print" ||
       name == "openlog" || name == "syslog" || name == "closelog" ||
-      name == "android_set_abort_message" || name == "pthread_mutex_lock" ||
-      name == "pthread_mutex_unlock" || name == "pthread_rwlock_wrlock" ||
-      name == "pthread_rwlock_unlock" || name == "pthread_rwlock_rdlock" ||
-      name == "fflush") {
+      name == "android_set_abort_message" || name == "fflush") {
     return set_result(0);
   }
   if (name == "getpid") return set_result(static_cast<uint64_t>(::getpid()));
@@ -446,7 +467,104 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         current_thread, static_cast<uint32_t>(cpu.ReadX(0))));
   }
   if (name == "pthread_once") {
-    return set_result(0);
+    return set_result(static_cast<uint64_t>(threads_->Once(
+        cpu.ReadX(0), cpu.ReadX(1), current_thread, error)));
+  }
+  if (name == "pthread_mutex_init") {
+    int type = 0;
+    if (cpu.ReadX(1) != 0) {
+      uint32_t guest_type = 0;
+      if (address_space_.ReadU32(cpu.ReadX(1), &guest_type)) {
+        type = static_cast<int>(guest_type);
+      }
+    }
+    return set_result(static_cast<uint64_t>(
+        threads_->MutexInit(cpu.ReadX(0), type)));
+  }
+  if (name == "pthread_mutex_destroy") {
+    return set_result(static_cast<uint64_t>(
+        threads_->MutexDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_mutex_lock") {
+    return set_result(static_cast<uint64_t>(
+        threads_->MutexLock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_mutex_trylock") {
+    return set_result(static_cast<uint64_t>(
+        threads_->MutexTryLock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_mutex_timedlock") {
+    return set_result(static_cast<uint64_t>(threads_->MutexTimedLock(
+        cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_mutex_unlock") {
+    return set_result(static_cast<uint64_t>(
+        threads_->MutexUnlock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_cond_init") {
+    return set_result(static_cast<uint64_t>(
+        threads_->CondInit(cpu.ReadX(0))));
+  }
+  if (name == "pthread_cond_destroy") {
+    return set_result(static_cast<uint64_t>(
+        threads_->CondDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_cond_wait") {
+    return set_result(static_cast<uint64_t>(threads_->CondWait(
+        cpu.ReadX(0), cpu.ReadX(1), current_thread)));
+  }
+  if (name == "pthread_cond_timedwait") {
+    return set_result(static_cast<uint64_t>(threads_->CondTimedWait(
+        cpu.ReadX(0), cpu.ReadX(1), current_thread,
+        read_deadline(cpu.ReadX(2)))));
+  }
+  if (name == "pthread_cond_signal") {
+    return set_result(static_cast<uint64_t>(
+        threads_->CondSignal(cpu.ReadX(0))));
+  }
+  if (name == "pthread_cond_broadcast") {
+    return set_result(static_cast<uint64_t>(
+        threads_->CondBroadcast(cpu.ReadX(0))));
+  }
+  if (name == "pthread_rwlock_init") {
+    return set_result(static_cast<uint64_t>(
+        threads_->RwLockInit(cpu.ReadX(0))));
+  }
+  if (name == "pthread_rwlock_destroy") {
+    return set_result(static_cast<uint64_t>(
+        threads_->RwLockDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_rwlock_rdlock") {
+    return set_result(static_cast<uint64_t>(
+        threads_->RwLockReadLock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_rwlock_tryrdlock") {
+    return set_result(static_cast<uint64_t>(
+        threads_->RwLockTryReadLock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_rwlock_wrlock") {
+    return set_result(static_cast<uint64_t>(
+        threads_->RwLockWriteLock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_rwlock_trywrlock") {
+    return set_result(static_cast<uint64_t>(
+        threads_->RwLockTryWriteLock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_rwlock_unlock") {
+    return set_result(static_cast<uint64_t>(
+        threads_->RwLockUnlock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_barrier_init") {
+    return set_result(static_cast<uint64_t>(threads_->BarrierInit(
+        cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(2)))));
+  }
+  if (name == "pthread_barrier_destroy") {
+    return set_result(static_cast<uint64_t>(
+        threads_->BarrierDestroy(cpu.ReadX(0))));
+  }
+  if (name == "pthread_barrier_wait") {
+    return set_result(static_cast<uint64_t>(
+        threads_->BarrierWait(cpu.ReadX(0), current_thread)));
   }
   if (name == "pthread_create") {
     const uint64_t thread_out = cpu.ReadX(0);

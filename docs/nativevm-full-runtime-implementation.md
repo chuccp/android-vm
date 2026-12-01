@@ -2,8 +2,9 @@
 
 > 状态：P0 已完成；P1 的 A64ThreadContext、GuestThreadManager、Guest TLS/
 > errno、carrier 和基础 pthread create/join/detach/self/equal/exit 已实现。
-> P1 剩余：thread-safe address-space mutation、mutex/cond/rwlock/barrier/
-> once/key-destructor、futex/cleanup/cancel 和阻塞 carrier 调度。
+> mutex/cond/rwlock/barrier/once 基础语义已接入。
+> P1 剩余：thread-safe address-space mutation、futex wait/wake/requeue、
+> cleanup/cancel、key destructor、robust/priority mutex 和完整 carrier 调度。
 > 日期：2026-12-01  
 > 当前基线：[current-status.md](current-status.md)  
 > 目标：在现有 Guest Native VM 首版上实现完整 Bionic ABI、pthread/TLS、
@@ -1477,6 +1478,8 @@ pthread create/join/detach          implemented
 pthread self/equal/exit             implemented
 main/worker/carrier TLS isolation   PASS
 Guest A64 pthread_create/join path  PASS
+mutex/cond/rwlock/barrier/once      implemented
+concurrent mutex serialization      PASS
 ```
 
 ### P2：Syscall、Bionic、Guest dl*

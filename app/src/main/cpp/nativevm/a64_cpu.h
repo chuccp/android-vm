@@ -31,6 +31,9 @@ class A64Cpu {
   bool SetStack(uintptr_t stack_base, size_t stack_size, std::string* error);
   A64CallResult Call(uint64_t guest_pc, const std::vector<uint64_t>& arguments,
                      uint64_t max_steps = 1000000);
+  A64CallResult CallNested(uint64_t guest_pc,
+                           const std::vector<uint64_t>& arguments,
+                           uint64_t max_steps = 1000000);
 
   uint64_t ReadX(int index) const;
   void SetReturnValue(uint64_t value) { WriteX(0, value); }

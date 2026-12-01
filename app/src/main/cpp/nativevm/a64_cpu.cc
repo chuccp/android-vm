@@ -764,4 +764,17 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& argum
   return result;
 }
 
+A64CallResult A64Cpu::CallNested(uint64_t guest_pc,
+                                 const std::vector<uint64_t>& arguments,
+                                 uint64_t max_steps) {
+  const A64ThreadContext saved_context = context_;
+  const bool saved_return_requested = return_requested_;
+  const uint64_t saved_return_value = requested_return_value_;
+  A64CallResult result = Call(guest_pc, arguments, max_steps);
+  context_ = saved_context;
+  return_requested_ = saved_return_requested;
+  requested_return_value_ = saved_return_value;
+  return result;
+}
+
 }  // namespace dexvm::nativevm

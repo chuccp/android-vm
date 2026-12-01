@@ -93,6 +93,16 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/tests/nativevm/runtime_pthread_smoke.cc" \
   -o "$OUT/runtime_pthread_smoke"
 
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/tests/nativevm/pthread_sync_smoke.cc" \
+  -o "$OUT/pthread_sync_smoke"
+
 echo "==== host loader symbol audit ===="
 if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" "$OUT/fixture_load_smoke" \
     "$OUT/guest_thread_smoke" "$OUT/runtime_pthread_smoke" |
@@ -113,6 +123,9 @@ echo "==== guest thread/TLS smoke ===="
 
 echo "==== guest pthread create/join through runtime ===="
 "$OUT/runtime_pthread_smoke" "$PAYLOAD"
+
+echo "==== guest pthread synchronization ===="
+"$OUT/pthread_sync_smoke"
 
 echo "==== load payload+fixture module graph ===="
 "$OUT/fixture_load_smoke" "$PAYLOAD" "$FIXTURE"

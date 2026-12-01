@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
@@ -17,6 +18,11 @@
 namespace dexvm::nativevm {
 
 class GuestThreadManager;
+struct GuestMutexState;
+struct GuestCondState;
+struct GuestRwLockState;
+struct GuestBarrierState;
+struct GuestOnceState;
 
 enum class GuestThreadState {
   kRunnable,
@@ -111,6 +117,37 @@ class GuestThreadManager {
   void SetSpecific(GuestThread* thread, uint32_t key, uint64_t value);
   uint64_t ErrnoAddress(GuestThread* thread) const;
 
+  int MutexInit(uint64_t address, int type);
+  int MutexDestroy(uint64_t address);
+  int MutexLock(uint64_t address, GuestThread* thread);
+  int MutexTryLock(uint64_t address, GuestThread* thread);
+  int MutexTimedLock(uint64_t address, GuestThread* thread,
+                     std::chrono::system_clock::time_point deadline);
+  int MutexUnlock(uint64_t address, GuestThread* thread);
+
+  int CondInit(uint64_t address);
+  int CondDestroy(uint64_t address);
+  int CondWait(uint64_t cond, uint64_t mutex, GuestThread* thread);
+  int CondTimedWait(uint64_t cond, uint64_t mutex, GuestThread* thread,
+                    std::chrono::system_clock::time_point deadline);
+  int CondSignal(uint64_t address);
+  int CondBroadcast(uint64_t address);
+
+  int RwLockInit(uint64_t address);
+  int RwLockDestroy(uint64_t address);
+  int RwLockReadLock(uint64_t address, GuestThread* thread);
+  int RwLockTryReadLock(uint64_t address, GuestThread* thread);
+  int RwLockWriteLock(uint64_t address, GuestThread* thread);
+  int RwLockTryWriteLock(uint64_t address, GuestThread* thread);
+  int RwLockUnlock(uint64_t address, GuestThread* thread);
+
+  int BarrierInit(uint64_t address, unsigned count);
+  int BarrierDestroy(uint64_t address);
+  int BarrierWait(uint64_t address, GuestThread* thread);
+
+  int Once(uint64_t control, uint64_t init_routine, GuestThread* thread,
+           std::string* error);
+
  private:
   GuestThread* CreateThread(bool main, std::string* error);
 
@@ -118,6 +155,12 @@ class GuestThreadManager {
   A64Cpu::ExternalCall external_call_;
   std::mutex mutex_;
   std::map<uint32_t, std::unique_ptr<GuestThread>> threads_;
+  std::mutex sync_mutex_;
+  std::map<uint64_t, std::shared_ptr<GuestMutexState>> mutexes_;
+  std::map<uint64_t, std::shared_ptr<GuestCondState>> conditions_;
+  std::map<uint64_t, std::shared_ptr<GuestRwLockState>> rwlocks_;
+  std::map<uint64_t, std::shared_ptr<GuestBarrierState>> barriers_;
+  std::map<uint64_t, std::shared_ptr<GuestOnceState>> once_controls_;
   uint32_t next_tid_ = 1;
   uint32_t main_tid_ = 0;
 };
