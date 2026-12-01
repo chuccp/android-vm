@@ -1,7 +1,8 @@
 # Android VM 架构重构与精简方案
 
-> 状态：一次性重构已完成；构建、Lint 与设备考卷结果见 §11。  
-> 审查日期：2026-11-30  
+> 状态：一次性重构已完成；构建、Lint 与设备考卷结果见 §11。
+> 审查日期：2026-11-30；Guest Native VM 更新日期：2026-12-01
+> 当前实施状态：[current-status.md](current-status.md)
 > 范围：宿主 Android App、C++ DEX VM、Android framework 语义层、宿主桥、runtime-libs、target-app 与测试入口。  
 > 最高约束：当前可观察功能行为、guest 语义、JNI/UI 协议和测试契约不得改变。
 
@@ -883,6 +884,8 @@ Android 暴露的唯一 shared library。
 | `ui_bridge_smoke` | ALL PASS |
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/target_exam_tests.sh` 设备 R1～R8 | 8/8 ALL GREEN |
+| `tools/nativevm_tests.sh` | ALL PASS |
+| JNI full/deep/shell | ALL PASS |
 | Component lab 设备交互 | 对芯片、进度和详情按钮真实点击；20%→40%、Show→Hide details 均生效 |
 | debug APK assets | runtime.dex + target-app-debug.apk |
 | release APK assets | runtime*.dex，无 target-app APK |
@@ -904,3 +907,14 @@ Android 暴露的唯一 shared library。
 - 宿主 Java：4,735 → 5,114 行。
 - 净变化接近持平：删除与提取相抵，主要收益是职责隔离、生命周期安全和可读性，
   而不是人为压缩运行时语义代码。
+
+### 11.5 Guest Native VM 后续边界调整
+
+- 新增 `nativevm/`：Guest VA、AArch64 ELF、CPU、Guest JNI native runtime。
+- `System.loadLibrary` 设备路径改为 Guest ELF loader + Guest CPU，不再从
+  device contract 调用宿主 `dlopen(RTLD_GLOBAL)`。
+- `JNI_OnLoad`、`RegisterNatives` 和 native 方法入口绑定 Guest PC。
+- 删除 `core/native_hooks.cc` 和进程级 native callback 注册；派发器归
+  `VMState` 所有。
+- UI bridge、TLS/字体/通知/弹层/传感器等 capability bridge 保留为显式 ABI。
+- 当前承诺边界、测试矩阵和未完成项见 [当前实施状态](current-status.md)。

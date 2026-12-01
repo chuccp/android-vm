@@ -2,15 +2,18 @@
 
 ## 定位
 
+当前 Guest Native VM、target 验收矩阵和未完成边界见
+[统一实施状态](../docs/current-status.md)。
+
 **项目测试 app 模块**：v1 的 guest 测试 APK 模块 `target-apk`（package `com.coke.target`）归位为
 v2 顶层模块（与 `app` / `runtime-libs` 同级），**源码入库、APK 由本仓库构建产出**，
 为唯一常驻 guest 考卷（收官迁移轮起：测试脚本已全部迁入，旧 guest 考卷模块已删除）。
 
 - 来源：v1 `target-apk` 模块源码（52 个文件原样入库：Java/Kotlin/C++/res/assets/manifest）；
   构建壳的已验证版本组合来自原 `tests/target-apk/build-shell/gradle/libs.versions.toml`
-- 产物：`target-app/build/outputs/apk/debug/target-app-debug.apk`（8,693,706 字节，debug 签名，
-  5 个 dex 约 11.7k 类，4 个 .so）。**APK 二进制不入 git**（根 `.gitignore` 含 `*.apk`），
-  一律现构现出
+- 产物：`target-app/build/outputs/apk/debug/target-app-debug.apk`（debug 签名，当前
+  构建约 13.4 MB；6 个 dex、2 组 ABI × 2 个加固 `.so`）。**APK 二进制不入 git**
+  （根 `.gitignore` 含 `*.apk`），一律现构现出
 - 构建配置：`target-app/build.gradle.kts`——三方库版本内联（AGP 9.3.0 / Gradle 9.6 / JDK 25
   实证组合），`compileSdk { version = release(37) }` 新 DSL，CMake 3.22.1 构建加固 .so
   （abiFilters x86_64 + arm64-v8a），`META-INF/io.netty.versions.properties` 排除
@@ -48,7 +51,8 @@ fixture 方法并断言其返回的**哨兵 int**（VM 少实现一个语义就�
 ### 加固模拟 .so（CMake/NDK，C++20，x86_64 + arm64-v8a）
 
 - `libhardened_payload.so`：`__attribute__((constructor))` cookie、导出 `hp_mix_7f` / `hp_alive_7f`（跨库活性/完整性）
-- `libhardened_fixture.so`：DT_NEEDED 直链 payload/log/dl（**链接器带依赖 dlopen**，非手动 dlopen）；
+- `libhardened_fixture.so`：构建产物带 payload/log/dl 的 DT_NEEDED；设备运行时由
+  Guest 模块图和自研 ELF loader 解析，不使用宿主 linker；
   constructor cookie 反篡改、`/proc/self/status` TracerPid 反调试、`getpid()` 密钥、滚动 XOR 字符串解密、
   `dladdr` 自省、`__android_log_print`；`JNI_OnLoad` 校验 cookie/`reserved==NULL`/版本协商返回 `JNI_VERSION_1_6`
 - JNI 面（绑定 host 侧 `com.coke.vm.HardenedNativeFixture`，预期值见 v1 `GuestNativeLibraryTest.kt`）：
@@ -186,12 +190,9 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
 - 2026-11-17（旧定位，`/tmp` 壳构建，emulator-5554 arm64-v8a / API 36）：`adb install` +
   `am start -W` 冷启动成功、34/34 类 `Class.forName` 加载通过、加固 .so 依次 `System.load`
   （dlopen + `JNI_OnLoad` 返回 1.6）通过。
-- 2026-11-17（归位后，`gradle -p <repo> :target-app:assembleDebug`）：构建产物与 `/tmp` 壳产物
-  冒烟等价——同为 8,693,706 字节、5 dex、4 so（逐条目仅 classes3.dex 未压缩差 +4 字节）；设备侧
-  重装冒烟（启动 / fixture 类加载 / 加固 .so dlopen）通过。
-- 2026-12-01（本机可见 Android Emulator `emulator-5554`，API 37 arm64）：
-  宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 8/8，
-  `JNI_OnLoad version=65542`；R7 `uiautomator` 抓到真实 Guest Gallery/TextView 树。
+- 2026-11-17（历史记录，归位后 `gradle -p <repo> :target-app:assembleDebug`）：
+  当时代码基线的 `/tmp` 壳产物冒烟等价；设备侧重装冒烟通过。当前 APK 的 dex
+  数量和体积已变化，以现构建产物为准。
 - 2026-11-20（MuMu 模拟器 127.0.0.1:16384，宿主 `com.dexvm.host`，Gallery 画廊会话）：
   widget 画廊全量物化验证——DrawerLayout 边缘手势/导航按钮开合双向同步、真 Toolbar
   标题/子标题/汉堡/溢出菜单、AutoCompleteTextView 宿主下拉、EditText 键入回灌、
@@ -199,3 +200,6 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
   Toast 宿主真提示、PopupMenu（Copy/Share/Delete 点击回灌 + 外点关闭）、PopupWindow
   （elevation 浮层卡片 + 外点关闭回灌）；断言 = `uiautomator dump` 真控件树 +
   logcat `DexVmUiBridge/DexVmDialog/DexVmPopup` 事件。
+- 2026-12-01（本机可见 Android Emulator `emulator-5554`，API 37 arm64）：
+  宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 8/8，
+  `JNI_OnLoad version=65542`；R7 `uiautomator` 抓到真实 Guest Gallery/TextView 树。

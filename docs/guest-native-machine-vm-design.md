@@ -3,6 +3,7 @@
 > 状态：target APK 设备路径已闭环；Guest DEX、AArch64 ELF、CPU 与 JNI
 > 均进入自研运行时，已删除解释器全局 Hook。  
 > 日期：2026-12-01  
+> 当前实施与测试矩阵：[current-status.md](current-status.md)
 > 详细技术规格：[guest-native-machine-vm-reference.md](guest-native-machine-vm-reference.md)  
 > 目标：Guest DEX 由自研 DEX VM 执行，Guest ELF `.so` 由自研 Native Machine
 > 装载并执行；不借宿主 ART、宿主 Guest-SO linker 或宿主 CPU 直接执行 Guest
@@ -718,37 +719,39 @@ struct GuestNativeBinding {
 
 struct VMethod {
   // existing ...
-  void* jni_native_fn = nullptr;  // legacy backend only
-  std::optional<GuestNativeBinding> guest_native;
+  void* jni_native_fn = nullptr;   // intrinsic / host ABI test only
+  uint64_t guest_native_pc = 0;    // Guest ELF entry
+  uint32_t guest_native_generation = 0;
 };
 ```
 
-Interpreter native 派发优先级：
+当前 dispatch 路径：
 
 ```text
-Intrinsic -> Guest Native Backend -> legacy host backend -> error
+jni_native_fn（能力 intrinsic / host ABI 测试）
+  -> native method dispatcher
+  -> GuestNativeJniRuntime
+  -> guest_native_pc + Guest CPU
+  -> Guest JNI / error
 ```
 
-Strict mode 删除 legacy host backend 分支后，`jni_native_fn` 不得参与 Guest
-native 调用。
+设备 Guest `.so` 不得把 `guest_native_pc` 填入 `jni_native_fn`，也不得把
+宿主函数地址写入 Guest JNI 方法。
 
 ### 7.2 NativeManager
 
-保留现有公开 API：
+`NativeManager` 当前保留两类入口：
 
-- `LoadNativeLibrary`
-- `UnloadNativeLibrary`
-- `Find`
-- `RegisterNatives`
-- `InvokeNativeTrampoline`
+- 设备 Guest：`LoadGuestNativeLibrary`、`ResolveGuestNative`、
+  `InvokeGuestNative`；
+- 宿主 JNI ABI 测试：`LoadNativeLibrary`、`UnloadNativeLibrary`。
 
-内部改为 backend 选择，不改变 DEX/JNI 调用方接口。`RegisterNatives` 接受
-Guest PC 或 legacy host pointer，但 strict mode 只接受 Guest PC。
+设备 contract 只调用 Guest 入口；Guest 失败不回退宿主测试入口。
+`RegisterNatives` 在 Guest JNI 表中保存 Guest PC。
 
 ### 7.3 Device loader
 
-当前 `DeviceLibraryLoader` 的 APK 提取、依赖解析、错误诊断逻辑可以复用，删除
-以下语义：
+`DeviceLibraryLoader` 已删除以下宿主语义：
 
 - `dlopen(RTLD_NOW | RTLD_GLOBAL)`
 - `dlsym`
@@ -758,9 +761,11 @@ Guest PC 或 legacy host pointer，但 strict mode 只接受 Guest PC。
 保留：
 
 - APK 内 `lib/<abi>` 枚举
-- 依赖名称解析
 - 错误报告
 - JNI_OnLoad 结果记录
+
+APK 内 `DT_NEEDED` 自动 Guest 依赖图加载尚未实现；当前 target 通过显式
+payload -> fixture 加载顺序建立模块图。
 
 ### 7.4 测试夹具
 
@@ -775,7 +780,7 @@ tools/nativevm_tests.sh
   run jni_native_smoke
 ```
 
-`DeviceLibraryLoader` 现已直接指向 Guest Native VM backend。
+`DeviceLibraryLoader` 已直接指向 Guest Native VM backend。
 
 ## 8. 合规证据
 

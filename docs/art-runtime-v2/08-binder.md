@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](07-native-libraries.md) · [下一部分](09-bridge.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以

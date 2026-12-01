@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](12-key-algorithms.md) · [下一部分](14-implementation-api-checklist.md)
 
 ## 23. 诊断
@@ -340,9 +342,10 @@ regression.jsonl
 - launcher Activity 提交 Guest 首帧后进入 Interactive。
 - 启动诊断包含 phase、generation、ART state 和 Bridge result。
 
-## 26.1 当前实施状态（as-built，2026-11-20）
+## 26.1 当前实施状态（as-built，2026-12-01）
 
-本节记录截至 2026-11-20 的里程碑实际状态；上面 23–26 章仍是验收规格。
+本节记录截至 2026-12-01 的里程碑实际状态；上面 23–26 章仍是验收规格。
+完整测试矩阵和边界见 [当前实施状态](../current-status.md)。
 
 | 里程碑 | 状态 | 说明 / 设备侧证据 |
 | --- | --- | --- |
@@ -351,8 +354,23 @@ regression.jsonl
 | M3 语义保真 | 🟡 主链通过 | 加固 APK 壳解密/动态加载/Application/Activity 生命周期通过；业务页面按 UI 物化桥逐屏回归 |
 | M4 Framework 深度 | 🟡 已落地（规格子集） | 生命周期 + 首帧 traversal + ViewSnapshot/ViewPatch 物化出画；Surface/PresentFrame/InputChannel 规格路径未接线（以宿主真 View 物化替代，见 09 章 18.8 / 10 章 19.7） |
 | M5 稳定化/回归 | 🟡 进行中 | 设备冷启动/会话回归、target-app widget 画廊持续扩展；启动速度与清理项见根 README §10 |
+| Guest Native VM | ✅ 首版闭环 | arm64 ELF loader + A64 CPU + Guest JNI；`JNI_OnLoad` 1.6，target R8 8/8，设备路径无宿主 loader fallback |
 
-UI 桥批次设备验证记录（MuMu 模拟器，host `com.dexvm.host`，guest
+2026-12-01 可见 Android Emulator `emulator-5554`（API 37 arm64）验收：
+
+| 检查 | 结果 |
+| --- | --- |
+| target exam R1-R8 | 8/8 ALL GREEN |
+| R8 Guest native | 8/8；payload/fixture 均由 Guest Native VM 执行 |
+| R7 UI bridge | `uiautomator` 真 Gallery/TextView 树 |
+| `nativevm_tests` | ALL PASS |
+| JNI full/deep/shell | ALL PASS |
+| UI bridge host/device/click/render | ALL PASS |
+| hygiene / runtime coverage | ALL PASS |
+| debug/release/lint | PASS |
+
+历史 UI 桥批次设备验证记录（2026-11-20，MuMu 模拟器，host `com.dexvm.host`，
+guest
 `com.coke.target`；断言 = uiautomator 真控件树 + logcat）：
 
 | 功能 | 验证结果 |

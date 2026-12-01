@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](03-bootstrap-and-class-loading.md) · [下一部分](05-jni-core.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -273,6 +275,10 @@ socket/file IO   -> IOReactor
 binder reply     -> Binder completion wait
 JNI_OnLoad       -> SharedLibrary condition wait
 ```
+
+当前 target 首版在单 Guest 主执行流上同步执行 `JNI_OnLoad`；condition wait
+仍保留给后续并发同一 library 的加载语义。Guest `.so` 的执行体是 AArch64
+Guest CPU，不是宿主 native 函数。
 
 Wake 流程：
 

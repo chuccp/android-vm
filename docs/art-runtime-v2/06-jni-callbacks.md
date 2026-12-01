@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](05-jni-core.md) · [下一部分](07-native-libraries.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -20,9 +22,9 @@ Guest native/Host -> Guest Java callback
 
 ```text
 Guest Java native method
-  -> ART native entrypoint
-  -> Host Bridge ABI thunk
-  -> native function(JNIEnv*, jclass/jobject, args)
+  -> Guest native binding
+  -> Guest AArch64 CPU（Guest ELF，或能力 intrinsic / host ABI 测试）
+  -> native function / Guest guest_pc
   -> native return
   -> Guest JValue/object/exception
 ```
@@ -30,11 +32,11 @@ Guest Java native method
 进入 native function 前：
 
 ```text
-ART ThreadState = kNative
-JNIEnvExt active
+Guest native frame active
+Guest JNIEnvExt active
 JNI local frame active
-receiver/class/object args converted to JNI references
-wide and floating-point args use target ABI
+receiver/class/object args converted to Guest JNI references
+wide and floating-point args use AAPCS64 ABI
 ```
 
 返回后：
@@ -43,12 +45,16 @@ wide and floating-point args use target ABI
 read return JValue
 native 返回 jobject(local ref) -> JniDecodeReferenceResult 解码为托管对象引用
 pop JNI local frame
-ART ThreadState restored
+Guest native frame restored
 pending Guest exception delivered
 ```
 
-例外：`@FastNative`/`@CriticalNative` 不做 kRunnable→kNative 转换；
-`@CriticalNative` 连 JNIEnv/jclass 参数与 local reference frame 都没有。
+`JNI_OnLoad`、`RegisterNatives`、`Java_*` 入口在 Guest ELF 路径中都保存为
+Guest PC；不把宿主函数地址写入 Guest JNI 方法。
+
+例外：`@FastNative`/`@CriticalNative` 跳过普通 Guest native frame；
+`@CriticalNative` 不提供 JNIEnv/jclass 参数与 local reference frame。宿主
+ART ThreadState 只作为语义对照，不是 Guest ELF 的执行状态。
 
 ### 15.16.2 Native -> Java
 

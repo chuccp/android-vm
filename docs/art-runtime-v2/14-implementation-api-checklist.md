@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](13-diagnostics-tests-and-delivery.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -174,7 +176,7 @@ classes.des（DEX 完整），Application=真实类名 ZhihuApplication——梆
 | --- | --- | --- |
 | 能力探针 | RuntimeCapabilityProbe：UID 需 Java/native/syscall 三读数一致才发布能力 | VM 能力分级；能力≠承诺 |
 | 跨观察面断言 | VirtualEnvironmentValidator：包名/UID/dataDir 多观察面一致性错误码 | 解释器/JNI/GC 多观察面对照 |
-| 诊断快照 | RuntimeDiagnostics JSON：hook 三态（verified/unverified/available-unexercised），不伪造命中 | VM trace/保真报告格式 |
+| 诊断快照 | RuntimeDiagnostics JSON：能力/环境三态（verified/unverified/available-unexercised），不伪造命中 | VM trace/保真报告格式 |
 | 启动阶段 trace | AndroidStartupCoordinator 14 阶段 outcome/duration | 知乎启动链路逐阶段 diff |
 | 用例集 | testapp（组件矩阵/PM 一致性/native 探针）+ eval 语料 + 录制回放 | M3 验收用例直接搬 |
 
@@ -194,7 +196,7 @@ boot classpath，普通 app 可跑；加固失败根因是 guest 世界是演示
 1. **sun.misc.Unsafe**：v1 报 "theUnsafe is unavailable"；壳普遍依赖
    allocateInstance/CAS——必须内建完整 Unsafe 语义。
 2. **JNI 完整调用约定**：v1 "marshalling at most one parameter"、对象 ID
-   空间有限；需要全参数 marshalling + 真实 loadLibrary/dlopen 策略。
+   空间有限；需要全参数 marshalling + Guest ELF loader/AArch64 CPU 策略。
 3. **dalvik.system.* 加载器**：v1 无（靠 host 桥）；必须 VM 内建
    DexClassLoader/InMemoryDexClassLoader/BaseDexClassLoader/DexFile/PathClassLoader。
 4. **解释器 opcode 覆盖**：invoke-custom/invoke-polymorphic/
@@ -362,11 +364,12 @@ java_lang_*.cc 同构），native 侧随之收缩。
 3. 热路径且实现简单？→ 是 → native intrinsic；否 → lib。
 4. 复杂类（方法面多/语义重）→ 永远 lib。
 
-## 32. UI 兼容批次落地清单（as-built，2026-11-20）
+## 32. UI 兼容批次落地清单（as-built，2026-12-01）
 
 按 31.7「C 档：lib 默认」落地 UI 兼容批次：widget 语义在 runtime-libs
-（runtime.dex），出画/交互在宿主物化桥。验证设备 = MuMu 模拟器，
-考卷 = `target-app`（`com.coke.target` Gallery 画廊）。
+（runtime.dex），出画/交互在宿主物化桥。历史 UI 批次在 MuMu 模拟器验证；
+2026-12-01 当前回归在可见 `emulator-5554` 重新通过。考卷 =
+`target-app`（`com.coke.target` Gallery 画廊）。
 
 ### 32.1 runtime-libs 新增/扩展（guest boot classpath）
 
@@ -407,7 +410,7 @@ nativeDispatchPopupEvent(token, kind, index)
 会话线程单槽派发；guest listener 经 `MarkClickListenerRoots` /
 `MarkPopupRoots` 登记 GC 外部根；弹层 token -> guest 对象映射在 VM 内。
 
-### 32.4 验收（设备侧，MuMu）
+### 32.4 验收（真实设备或可见 Android Emulator）
 
 - DrawerLayout 手势/按钮开合双向同步；Toolbar 菜单点击回灌；
 - ACTV 下拉持久显示（修复宿主 `fullScroll` 抢焦点）；EditText 键入回灌；
@@ -415,6 +418,23 @@ nativeDispatchPopupEvent(token, kind, index)
 - PopupMenu 点击 `Copy/Share/Delete` 回灌 + 外点关闭；PopupWindow 浮层
   外点关闭回灌。
 - logcat tag：`DexVmUiBridge`、`DexVmDialog`、`DexVmPopup`、`DexVmToast`。
+
+## 33. Guest Native VM API 落地（as-built，2026-12-01）
+
+| API / 边界 | 当前状态 |
+| --- | --- |
+| `System.loadLibrary` / `System.load` | APK arm64 ELF 提取后进入 GuestNativeRuntime |
+| ELF relocation | `RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64` |
+| A64 执行 | 已覆盖 target payload/fixture 所需整数、分支、访存、PAC/SIMD 子集 |
+| `JNI_OnLoad` | Guest CPU 执行，返回 `JNI_VERSION_1_6` |
+| `RegisterNatives` | `JNINativeMethod.fnPtr` 保存为 Guest PC |
+| JNI 引用 | generationed handle；Guest JNIEnv 表独立于宿主 ART |
+| Java callback | 字符串、byte[]、ThrowNew 和静态 void 回调已接通 |
+| 宿主 fallback | 设备路径禁止；失败明确返回 |
+| Hook 依赖 | 无；解释器 native 派发由 `VMState` 持有 |
+
+当前不包含 x86_64 Guest、完整 Bionic/TLS、自动 `DT_NEEDED` 图、JIT/SMC 和
+完整 JNI API。验收矩阵见 [当前实施状态](../current-status.md)。
 
 ## 附录：语义对照源文件索引
 

@@ -25,8 +25,9 @@ Guest 并发调度采用原生协程（GuestTask/Carrier）替代线程（第 14
 | [Guest Native Library](art-runtime-v2/07-native-libraries.md) | 16 | ELF、加载、RegisterNatives、namespace、ABI、native thread、卸载 |
 | [Guest Binder](art-runtime-v2/08-binder.md) | 17 | Binder domain、Parcel、ServiceManager、AIDL、transaction、death、FD |
 | [Guest Service Runtime 设计](service-runtime-design.md) | 补充 | started/bound service、startId、前台服务、进程域与验收矩阵 |
-| [Guest Native Machine VM 主计划](guest-native-machine-vm-design.md) | 补充 | 决策、阶段门槛、首个实现切片与完成标准 |
+| [Guest Native Machine VM 主计划](guest-native-machine-vm-design.md) | 补充 | 决策、阶段门槛、首版闭环与完成标准 |
 | [Guest Native Machine VM 技术规格](guest-native-machine-vm-reference.md) | 补充 | 自管 ELF、AArch64 CPU、JNI/syscall、自修改与合规验收 |
+| [当前实施状态](current-status.md) | 补充 | 2026-12-01 as-built、target R1-R8、测试入口、已知边界 |
 | [Host、UI 与设备 Bridge](art-runtime-v2/09-bridge.md) | 18 | Host、Surface/Input、媒体、音频、视频和传感器 Bridge |
 | [Android Framework 与安装预热](art-runtime-v2/10-framework-and-warmup.md) | 19～20 | Application、Activity、首帧、兼容矩阵、静态预热 |
 | [标准启动主线](art-runtime-v2/11-startup-pipeline.md) | 21 | S0～S7 启动阶段及完整启动检查范围 |
@@ -59,12 +60,16 @@ Guest 并发调度采用原生协程（GuestTask/Carrier）替代线程（第 14
 2. [诊断、测试与实施验收](art-runtime-v2/13-diagnostics-tests-and-delivery.md)
 3. [实施 API 考纲](art-runtime-v2/14-implementation-api-checklist.md)
 
-## 当前实现快照（as-built，2026-11-20）
+## 当前实现快照（as-built，2026-12-01）
 
-本手册正文是行为规格。截至 2026-11-20，已落地的关键实现：
+本手册正文是行为规格。截至 2026-12-01，已落地的关键实现：
 
 - 核心 VM / 加固 APK 启动主链 / 生命周期 / 首帧提交链路可用（证据见根
   `README.md` §0）；
+- Guest Native VM 首版闭环：target APK 内 arm64 ELF 由自研 loader、地址空间、
+  AArch64 CPU 和 Guest JNI runtime 执行；`JNI_OnLoad` 返回 1.6，R8 8/8；
+- 设备 Guest native 路径不使用宿主 `dlopen/dlsym`，失败不回退宿主执行；
+- 解释器 native 派发由 `VMState` 持有，不注册进程级 Hook；
 - UI Bridge 当前实现为 **ViewSnapshot/ViewPatch + 宿主真控件物化**
   （规格 18.3 的 P1 落地形态，见 [09 章 18.8](art-runtime-v2/09-bridge.md)
   与 [10 章 19.7](art-runtime-v2/10-framework-and-warmup.md)）；
@@ -73,6 +78,7 @@ Guest 并发调度采用原生协程（GuestTask/Carrier）替代线程（第 14
   [14 章 §32](art-runtime-v2/14-implementation-api-checklist.md)；
 - 里程碑与设备验证记录见
   [13 章 26.1](art-runtime-v2/13-diagnostics-tests-and-delivery.md)。
+- 完整当前边界和测试矩阵见 [当前实施状态](current-status.md)。
 
 ## 权威基线
 

@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](08-binder.md) · [下一部分](10-framework-and-warmup.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -581,7 +583,7 @@ Parcel FD（17.2/17.6）
   sessions -> invalidate Binder handles -> 关闭 Guest roots，Bridge 据此
   保证先停回调再失效 handle，避免回调落在已失效 generation 上。
 
-### 18.8 P1 UI 物化桥（当前实现，as-built）
+### 18.8 P1 UI 物化桥（当前实现，as-built 2026-12-01）
 
 > 18.1–18.7 是 UIBridge 的**行为规格**（SurfaceControl / BufferQueue /
 > InputChannel / PresentFrame 路径）。P1 阶段先落地了更低成本的
@@ -589,6 +591,10 @@ Parcel FD（17.2/17.6）
 > 节点换成真 `android.view.View`（HWUI 出画），命中测试/交互回灌走桥接 API。
 > SurfaceControl/PresentFrame 规格路径尚未接线；两者语义目标一致（宿主真
 > 出画 + 首帧确认 + 输入回灌），实现入口不同。
+
+UI bridge 与 TLS/字体/通知/弹层/传感器 bridge 都是显式 ABI 边界，不是对
+宿主 View/ART/GOT-PLT/native 指令的 Hook。Guest DEX、ELF 和 JNI 的执行边界
+见 [当前实施状态](../current-status.md)。
 
 **传输协议**（`bridge/ui_bridge_protocol.{h,cc}`，小端二进制）：
 
@@ -664,6 +670,7 @@ nativeDispatchPopupEvent(token, kind, index)      // PopupMenu click / 外点关
 | 字体度量 | `core/framework_font.cc` 字体工作线程 | `FontBridge.java`（真 Paint/Typeface） |
 | 弹层菜单 | `core/popup_bridge.cc` | `PopupMenuBridge.java` |
 
-**回归口径**：MuMu 模拟器 + `uiautomator dump`（真控件树）+ logcat
+**回归口径**：可用真实设备/可见 Android Emulator + `uiautomator dump`
+（真控件树）+ logcat
 `DexVmUiBridge/DexVmDialog/DexVmPopup` 事件断言；验证记录见根 README §0、
 target-app README「冒烟验收记录」。

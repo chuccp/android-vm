@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](01-foundation.md) · [下一部分](03-bootstrap-and-class-loading.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -19,7 +21,7 @@
 | JIT code、profile | ART Core | Memory Runtime |
 | Guest Thread、ShadowFrame、coroutine stack | Coroutine Runtime | Memory Runtime |
 | JNI local/global/weak references | ART JNI | Memory Runtime |
-| Guest native library mapping | Native Manager | Memory Runtime |
+| Guest native library mapping | Guest Native VM address space | Memory Runtime；代码页不可执行 |
 | Surface buffer、InputChannel、Binder proxy、宿主 fd | Host Android | Host Android |
 
 Bridge 使用 opaque handle 引用宿主资源。Guest Heap 只保存 Guest 对象和

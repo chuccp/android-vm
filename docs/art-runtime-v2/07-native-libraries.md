@@ -2,11 +2,14 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](06-jni-callbacks.md) · [下一部分](08-binder.md)
 
 > 架构更新（2026-12-01）：完全虚拟机目标要求 Guest `.so` 的 ELF 装载和机器码
-> 执行由自研 Native VM 完成；现有 `dlopen/dlsym` 路径只是历史兼容实现，不是
-> 本手册的目标后端。自管 ELF、AArch64 CPU、JNI/syscall 和合规边界见
+> 执行由自研 Native VM 完成。设备路径已切换到 `LoadGuestNativeLibrary`；
+> 宿主 `dlopen/dlsym` 仅保留给 JNI ABI 单元测试，不作为设备回退。自管
+> ELF、AArch64 CPU、JNI/syscall 和合规边界见
 > [Guest Native Machine VM 主计划](../guest-native-machine-vm-design.md)。
 > 完整 ELF/CPU/JNI/ABI 细节见
 > [技术规格](../guest-native-machine-vm-reference.md)。
@@ -26,43 +29,42 @@ guest native entry -> fd/path/hash
 ABI
 platform resolver
 platform namespace
-preloaded handle table
+Guest module table / ELF index
 ```
 
 ### 16.2 加载
 
+当前设备实现：
+
 ```text
 System.loadLibrary
-  -> Runtime.nativeLoad(path, class_loader, caller_class)
-  -> JavaVMExt::LoadNativeLibrary(
-       env, path, class_loader, caller_class, error_msg)
-  -> caller_location from caller DexCache
-  -> lookup SharedLibrary by path
-  -> android::OpenNativeLibrary(...)
-  -> map ELF, read DT_NEEDED
-  -> resolve/load dependencies first (recursive)
-  -> relocate (DT_RELA/DT_RELR/DT_JMPREL/IFUNC/TLS)
-  -> dependency DT_INIT/DT_INIT_ARRAY (依赖先于本库)
-  -> library DT_INIT/DT_INIT_ARRAY
-  -> JNI_OnLoad (由 ART 调用)
+  -> LibraryLoader
+  -> 从 APK lib/arm64-v8a 提取到 Guest nativeLibDir
+  -> NativeManager::LoadGuestNativeLibrary
+  -> GuestNativeRuntime::Load
+  -> ElfImage（PT_LOAD/BSS/DYNAMIC/symbols/relocations/init_array）
+  -> Guest AArch64 CPU
+  -> JNI_OnLoad（Guest PC）
+  -> RegisterNatives（保存 Guest PC）
 ```
 
-其中 map/依赖解析/重定位/DT_INIT 顺序是 dlopen（bionic linker）行为，不是
-ART 代码：ART 侧实现止于 `android::OpenNativeLibrary`（libnativeloader），
-返回后由 ART 查找并调用 `JNI_OnLoad`。
+失败直接返回结构化错误，不调用宿主 loader。当前支持 ET_DYN AArch64、
+`RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64` relocation、导出 `init_array` 和已验证
+libc/JNI 子集；完整 Bionic、TLS、IFUNC、SMC/JIT 仍待扩展。
 
 SharedLibrary 保存：
 
 ```text
 path
-handle
+Guest module metadata
 weak class_loader
 class_loader_allocator
 JNI_OnLoad state
+guest_native flag
 ```
 
-其他 Guest Thread 遇到 pending JNI_OnLoad 时进入 coroutine condition wait。
-JNI_OnLoad 返回状态写入 SharedLibrary。
+target 首版在单 Guest 主执行流上同步执行 `JNI_OnLoad`。JNI_OnLoad 返回
+状态写入 SharedLibrary；并发 same-library condition wait 留作后续语义。
 
 ### 16.3 RegisterNatives
 
@@ -70,18 +72,19 @@ JNI_OnLoad 返回状态写入 SharedLibrary。
 for each JNINativeMethod:
   require name/signature/functionPtr
   find matching native ArtMethod in class hierarchy
-  optional Host Bridge ABI thunk
+  Guest ELF: resolve functionPtr as Guest PC
+  host ABI test / intrinsic: optional Bridge ABI thunk
   ClassLinker::RegisterNative(self, method, native_method)
 ```
 
-`RegisterNative` 设置 ArtMethod native entrypoint（`SetEntryPointFromJni`）；
-`@CriticalNative` 且类未 visibly initialized 时延迟设置。返回 `const void*`，
-可能被 JVMTI MethodCallback 改写。
+Guest ELF 绑定写入 `VMethod.guest_native_pc` 和 module generation，解释器经
+当前 `VMState` 的 native method dispatcher 进入 Guest CPU。不得把 Guest
+函数指针转换成宿主任意函数地址。`@CriticalNative` 延迟设置仍按类初始化
+状态处理。
 
 ### 16.4 ELF 校验
 
-加载前读取 ELF header 和 program headers（由 linker/dlopen 内完成，非 ART
-代码）：
+加载前由自研 ELF loader 验证：
 
 ```text
 EI_MAG
@@ -90,31 +93,24 @@ EI_DATA
 e_machine
 e_flags
 e_type
-PT_LOAD / PT_DYNAMIC / PT_TLS / PT_GNU_RELRO
+PT_LOAD / PT_DYNAMIC
 DT_NEEDED
 DT_SONAME
-DT_RELA / DT_REL / DT_RELR
-DT_JMPREL / R_*_IRELATIVE / IFUNC
-TLS relocations
-DT_INIT / DT_INIT_ARRAY
+DT_RELA / DT_RELASZ / DT_RELAENT
+DT_JMPREL / DT_PLTRELSZ / DT_PLTREL
+DT_INIT_ARRAY / DT_INIT_ARRAYSZ
 ```
 
 ABI 选择：
 
 ```text
-host arm64-v8a  -> guest AArch64 ELF
-host x86_64     -> guest x86-64 ELF
+当前设备 -> guest AArch64 ELF（arm64-v8a）
+后续目标 -> guest x86-64 ELF
 ```
 
-ELF 与 Host ABI 匹配后，function pointer、JNI 参数和 native stack 使用同一
-平台 ABI。ABI 不匹配时，Native Manager 返回 `UnsupportedAbi`，并记录
-path、machine、class 和 expected ABI。
-
-"同平台 ABI" 仅保证 JNI 边界的平台 ABI 一致；guest ELF 直接执行的前提是
-宿主提供 ELF 加载能力且 guest/host ABI 细节一致。macOS 宿主不提供 ELF
-加载能力，需要独立 ELF loader 支持；Apple arm64 与 AAPCS64 在 varargs、
-小聚合体传参等细节上存在差异，此类平台需要在 Host Bridge ABI thunk 中做
-ABI 适配，不能假定裸 ABI 直通。
+Guest 参数按 AAPCS64 在 Guest CPU 和 Guest JNI 表中转换。宿主 CPU 架构不
+决定 Guest ELF ABI；未支持 machine/relocation/指令时明确失败并记录 path、
+machine、class 和 expected ABI，不进入宿主 fallback。
 
 ### 16.5 Namespace 和依赖
 
@@ -134,7 +130,7 @@ namespace id
 DT_NEEDED list
 dependency refcount
 source fd/path/hash
-loaded handle
+Guest module generation
 ClassLoader allocator
 ```
 
@@ -142,6 +138,10 @@ ClassLoader allocator
 生成。Guest 库的 libc/libm/libdl 等一律解析到 Guest Bionic 版本，不落到
 Host platform namespace 的同名库；Host platform namespace 仅暴露桥接库和
 无冲突的宿主能力，避免 guest 库与宿主 libc 混用。
+
+当前 target 首版按显式 library 加载顺序建立 Guest symbol graph；APK 内
+`DT_NEEDED` 的自动依赖图加载仍需扩展。已加载模块的跨库导出会在后续 ELF
+relocation 中解析。
 
 ### 16.6 ABI 和 JNI invoker
 
@@ -161,7 +161,11 @@ JNI signature 只包含 JNI 类型，不包含 C struct。Native library 内部�
 struct/HFA 调用由该 library 自身的 native code、编译器和 linker ABI 处理；
 Guest Runtime 负责 JNI 边界和动态链接。
 
-ART generic JNI trampoline（真实名称 quick generic JNI stub：汇编入口
+以下是 AOSP/ART 的通用 JNI 边界参考。Guest ELF 当前不走宿主 ART quick
+stub，而由 `GuestNativeJniRuntime` 把 JNI 参数编码为 Guest A64 寄存器/栈，
+再进入 Guest PC：
+
+ART generic JNI trampoline 参考（真实名称 quick generic JNI stub：汇编入口
 `art_quick_generic_jni_trampoline` → `artQuickGenericJniTrampoline` →
 `GenericJniMethodEnd`）负责：
 
@@ -177,8 +181,8 @@ ArtMethod native entrypoint
   -> PopLocalReferences / restore ART native/managed state
 ```
 
-ARM64 与 x86_64 的寄存器、栈对齐、浮点参数和返回布局由对应 ART quick JNI
-stub/entrypoint 实现。
+当前实现为 arm64-v8a：整数/引用参数使用 GPR，浮点参数使用 FPR，超出寄存
+区的参数进入 Guest stack；返回值从 Guest CPU 寄存器解码为 `jvalue`。
 
 ### 16.7 Native thread
 
@@ -201,16 +205,14 @@ Native thread 进入 Guest Java 前 attach，返回 native 后保留 native cont
 
 ```text
 class loader weak reference cleared
-  -> Libraries::UnloadNativeLibraries (收集失效 library；boot loader 跳过)
-  -> find JNI_OnUnload
+  -> Guest module unload
+  -> find JNI_OnUnload（待实现）
   -> call JNI_OnUnload(GuestJavaVM, nullptr)
-  -> delete SharedLibrary (DeleteWeakGlobalRef)
-  -> CloseNativeLibrary (dlclose，释放映射并递减依赖引用)
+  -> revoke Guest JNI refs / module generation
+  -> unmap Guest address ranges
 ```
 
-与真实 ART 一致：unload 不做 native frame 计数等待（竞争时短暂重试），
-也不清理 RegisterNatives 注册项（dlclose 后函数指针由加载器语义兜底）。
-
-MV 扩展：Session 销毁时对 Native Manager 请求 unload；仍有 native frame 时
-把 library 标记为 pending-unload，frame 返回后完成释放。
+当前设备运行时不调用宿主 `dlclose` 卸载 Guest 模块；完整 Guest
+`JNI_OnUnload`、code-cache invalidation 和 pending-frame 延迟卸载仍在实施
+计划中。宿主 ABI 测试路径继续单独覆盖 `JNI_OnUnload/dlclose` 语义。
 

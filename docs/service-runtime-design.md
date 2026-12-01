@@ -2,6 +2,8 @@
 
 > 状态：设计基线，本轮只写文档，不修改运行时代码。  
 > 日期：2026-12-01  
+> 当前实施状态：[统一状态入口](current-status.md)。Guest Native VM 首版
+> 已跑通 target R1-R8，但本 Service 状态机仍是设计基线，尚未完整实现。
 > 范围：Guest APK 内 `android.app.Service`、`Context.startService`、
 > `Context.bindService`、started service、bound service、前台服务及本地 Binder。
 > 行为基线：Android/AOSP Service 生命周期和 `ActivityManagerService`/`ActiveServices`

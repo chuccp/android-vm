@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](10-framework-and-warmup.md) · [下一部分](12-key-algorithms.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -81,6 +83,9 @@ create application BaseDexClassLoader
 create LoadedApk/ApplicationInfo/Resources
 prepare native entries/FD/ABI
 ```
+
+当前 S3 只索引 APK 内 arm64 ELF 与 soname，不在启动阶段执行 native；
+`System.loadLibrary` 到达后由 Guest ELF loader/AArch64 CPU 同步加载。
 
 失败处置：
 
@@ -164,7 +169,7 @@ remove loading overlay
 enable input
 ```
 
-> 当前实现（as-built，2026-11-20）：S7 走 **View 树快照 + 宿主真控件物化**
+> 当前实现（as-built，2026-12-01）：S7 走 **View 树快照 + 宿主真控件物化**
 > 路径——traversal 后 `BuildSnapshotFromGuest` -> envelope -> 宿主
 > `UiBridgeMaterializer` 物化出画，首帧以 envelope present 确认；Surface
 > PresentFrame 规格路径未接线。语义目标不变（见 09 章 18.8）。
@@ -208,7 +213,7 @@ Runtime::Create / Init / Start
 runtime-libs boot classpath
 DEX / DexCache / ClassLoader
 ClassLinker / Interpreter
-native library / JNI_OnLoad / RegisterNatives
+Guest native library / JNI_OnLoad / RegisterNatives
 Guest Heap / GC / coroutine Carrier
 Application / Provider / Application.onCreate
 Binder / PackageManager / system service

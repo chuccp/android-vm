@@ -6,7 +6,9 @@
 当前阶段：**Guest Native Machine VM 首版闭环 + UI 物化桥**。target APK 的 DEX、
 AArch64 Guest ELF、Guest JNI 和宿主真控件出画已在 arm64 模拟器完整跑通。
 
-更新时间：2026-11-20（分支 `main`）
+更新时间：2026-12-01（分支 `main`）
+
+当前实现、测试矩阵和未完成边界以 [统一实施状态](docs/current-status.md) 为准。
 
 ---
 
@@ -106,6 +108,7 @@ APK 自动兼容。下一步是扩大指令、Bionic、线程和真实业务页�
 | `app/src/main/cpp/core/` | ClassLinker、解释器、对象模型、异常、内建类、framework 语义面 |
 | `app/src/main/cpp/coroutine/` | GuestTask / Fiber / Carrier 协作调度 |
 | `app/src/main/cpp/jni/` | JNI 环境、native 方法管理、反射、`runtime_contract.cpp`（宿主契约） |
+| `app/src/main/cpp/nativevm/` | Guest 地址空间、AArch64 ELF loader、CPU 与 Guest JNI native runtime |
 | `app/src/main/cpp/session/` | APK Session、ClassLoader / DexPathList |
 | `app/src/main/cpp/binder/` | Guest Binder domain |
 | `app/src/main/cpp/framework/` | 生命周期驱动、首帧渲染管线（measure/layout/draw/present） |
@@ -118,8 +121,8 @@ APK 自动兼容。下一步是扩大指令、Bionic、线程和真实业务页�
 | `tests/`、`app/src/main/cpp/tests/` | C++ 冒烟测试与 fixture 源码 |
 | `reference/art/` | Android/ART 源码只读快照（本地 checkout，不入库），仅供语义对照 |
 
-代码量：C++ 约 8.9 万行（含测试与头文件），runtime-libs Java 约 27.8 万行，
-宿主 Java 约 4.7 千行，target-app 约 5.9 千行。
+代码量：C++ 约 8.6 万行（含测试与头文件），runtime-libs Java 约 27.8 万行，
+宿主 Java 约 5.7 千行，target-app 约 5.9 千行。
 
 ---
 
@@ -411,6 +414,10 @@ tools/runtime_coverage_tests.sh
    - 移除 TEMP DIAG；更新 `render_smoke` 对"降级 traversal"的旧断言；
    - runtime-libs `uncompilable.txt` 不新增条目（26 个 vendored JDK 基线例外保持稳定）；
    - 设备侧连续冷启动回归。
+7. **Guest Native VM 扩展（P0/P1）**
+   - 扩展 A64/SIMD/atomic、SMC、完整 Bionic/pthread/TLS 与 Guest JNI API；
+   - 实现 APK 内 `DT_NEEDED` 的 Guest 模块自动依赖图加载；
+   - 当前只承诺 arm64-v8a target fixture，不承诺任意商业加固 APK 自动兼容。
 
 ---
 

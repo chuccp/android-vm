@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [下一部分](02-memory-gc.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -86,6 +88,7 @@ app/
     memory/                   Guest Heap、GC、handles
     coroutine/                GuestTask/Carrier/调度器
     jni/                      JNI、Native Manager、SharedLibrary、contract
+    nativevm/                 Guest VA、AArch64 ELF、CPU、Guest JNI native runtime
     session/                  APK Session、ClassLoader、resources
     binder/                   Guest Binder
     framework/                ActivityThread/Application/Activity/首帧管线
@@ -112,6 +115,7 @@ dexvm_runtime       对象模型、ClassLinker、Interpreter、异常
 dexvm_memory        Guest Heap、GC、handles
 dexvm_coroutine     GuestTask/Carrier/调度器
 dexvm_jni           JNI、Native Manager、SharedLibrary
+dexvm_nativevm      Guest ELF loader、Guest address space、AArch64 CPU
 dexvm_session       APK Session、ClassLoader、resources
 dexvm_binder        Guest Binder
 dexvm_framework     ActivityThread/Application/Activity
@@ -140,7 +144,7 @@ visibility。构建产物覆盖 `arm64-v8a` 和 `x86_64`。
 | Memory Runtime | Guest Heap backing、DEX mmap、coroutine stack、native mapping |
 | Coroutine Runtime | GuestTask、Carrier、wait queue、deadline、IO reactor、native pin |
 | Session | APK、split、runtime-libs、resources、Guest 文件目录、generation |
-| Native Manager | dlopen、namespace、SharedLibrary cache、JNI_OnLoad、RegisterNatives、ABI invoker |
+| Native Manager | Guest module registry、SharedLibrary metadata、JNI_OnLoad、RegisterNatives、Guest PC binding；宿主 loader 仅供 ABI 测试 |
 | Binder Runtime | Guest Binder domain、Parcel、ServiceManager、AIDL、transaction、death、identity |
 | Framework Runtime | ActivityThread、Looper、LoadedApk、ContextImpl、Application、Provider、Activity、Window |
 | Bridge | MV 与宿主交互，以及 MV 的 UI、音频、视频、传感器调用 |

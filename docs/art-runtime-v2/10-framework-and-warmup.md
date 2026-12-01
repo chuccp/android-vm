@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](09-bridge.md) · [下一部分](11-startup-pipeline.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -159,7 +161,7 @@ start normal Looper/input dispatch
 continue background work
 ```
 
-### 19.7 当前实现：UI 语义物化（as-built，2026-11-20）
+### 19.7 当前实现：UI 语义物化（as-built，2026-12-01）
 
 19.4/19.6 的 Surface/PresentFrame 是规格路径；当前实现走 **View 树快照 +
 宿主真控件物化**（详见 09 章 18.8）：
@@ -192,7 +194,8 @@ Activity.onCreate/setContentView
 Drawer、Toolbar 菜单、Date/Time 字段、PopupMenu 点击与外点关闭；guest
 listener 在会话线程上派发（GC 外部根持有）。
 
-验收口径：MuMu 模拟器 `uiautomator dump` 断言真控件树 + logcat 事件；
+验收口径：真实设备或可见 Android Emulator 的 `uiautomator dump` 断言真
+控件树 + logcat 事件；
 UI 兼容考卷为 `target-app`（Gallery 画廊）。Surface/TextureView/GL、
 动画资源管线、insets/无障碍/输入法仍待接线（见根 README §10）。
 

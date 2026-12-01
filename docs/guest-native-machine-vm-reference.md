@@ -5,6 +5,7 @@
 
 > 状态：架构决策与首版实施规格；target APK 设备路径已跑通。  
 > 日期：2026-12-01  
+> 当前实施与测试矩阵：[current-status.md](current-status.md)
 > 目标：Guest APK 内的 ELF `.so` 由本项目自己的 ELF loader 装载，由自己的
 > CPU 解释器/JIT 执行；不调用宿主 `dlopen/dlsym` 装载 Guest `.so`，不把 Guest
 > 机器码入口交给宿主 CPU 直接执行，不借用宿主 ART 的 JNI 执行环境。
@@ -664,18 +665,28 @@ app/src/main/cpp/nativevm/
 
 ```text
 app/src/main/cpp/tests/nativevm/
-  elf_loader_smoke.cc
   a64_decode_smoke.cc
   a64_payload_smoke.cc
-  jni_native_smoke.cc
-  syscall_shim_smoke.cc
-  self_modifying_smoke.cc
-  nativevm_compliance_test.sh
+  fixture_load_smoke.cc
+
+tools/nativevm_tests.sh
 ```
 
 ## 14. 分阶段实施
 
-### N0：边界与骨架
+当前状态：
+
+| 阶段 | 状态 |
+| --- | --- |
+| N0 边界与骨架 | ✅ |
+| N1 ELF + AArch64 最小执行 | ✅ |
+| N2 JNI_OnLoad + target fixture | ✅ |
+| N3 Bionic/OS ABI | 🟡 target 所需子集 |
+| N4 C++/异常 | ⏳ |
+| N5 JIT/SMC | ⏳ |
+| N6 多进程/真实商业 APK 矩阵 | ⏳ |
+
+### N0：边界与骨架（已完成）
 
 1. 新增 `nativevm` 模块和 Session-owned `GuestNativeRuntime`；
 2. 把旧 `NativeManager` 抽象成 `GuestLibraryBackend`；
@@ -684,7 +695,7 @@ app/src/main/cpp/tests/nativevm/
 
 通过条件：新 backend 能拒绝加载、能报告 Guest PC，且不执行宿主 Guest 函数。
 
-### N1：ELF + AArch64 最小执行
+### N1：ELF + AArch64 最小执行（已完成）
 
 1. 解析 AArch64 ET_DYN；
 2. 装载 PT_LOAD、动态表和 RELATIVE relocation；
@@ -694,7 +705,7 @@ app/src/main/cpp/tests/nativevm/
 
 通过条件：不调用宿主 `dlopen`，payload 结果与真机一致。
 
-### N2：JNI_OnLoad + fixture
+### N2：JNI_OnLoad + fixture（已完成首版）
 
 1. Guest JNIEnv/JavaVM thunk table；
 2. JNI_OnLoad、dladdr、RegisterNatives；
@@ -704,7 +715,7 @@ app/src/main/cpp/tests/nativevm/
 
 通过条件：R8 结果由 Native VM 产生；宿主执行路径关闭后仍通过。
 
-### N3：Bionic/OS ABI
+### N3：Bionic/OS ABI（target 子集已接入）
 
 1. fd/open/read/write/socket/pipe；
 2. getpid/gettid/uid、虚拟 `/proc`；
@@ -773,6 +784,23 @@ app/src/main/cpp/tests/nativevm/
 3. 不包含宿主 `dlopen` 的 log/调用证据；
 4. `uiautomator`/设备报告来自 guest native 结果；
 5. 真实 APK 的 native 库按 ABI/依赖/指令覆盖矩阵逐步纳入。
+
+### 15.4 2026-12-01 实测结果
+
+```text
+tools/nativevm_tests.sh                         ALL PASS
+Guest ELF loader / relocation                   PASS
+Guest code mapping executable                   false
+init_array                                      PASS
+hp_alive_7f()                                   1
+hp_mix_7f(11)                                   204
+fixture JNI_OnLoad                              JNI_VERSION_1_6
+fixture a(7) / c()                              PASS
+target APK R8                                   8/8
+target APK R1-R8                                8/8
+```
+
+设备日志确认 payload 与 fixture 均走 `guest native VM`。
 
 ## 16. 完成标准
 

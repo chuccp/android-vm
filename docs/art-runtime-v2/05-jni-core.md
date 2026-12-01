@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](04-coroutine-runtime.md) · [下一部分](06-jni-callbacks.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -31,23 +33,24 @@ Runtime::Start
 
 ```text
 Guest Java native method
-  -> ART native entrypoint
-  -> Host Bridge ABI thunk
-  -> native function
+  -> Guest PC binding（Guest ELF）或 intrinsic/test ABI binding
+  -> Guest AArch64 CPU（Guest ELF）
+  -> Host Bridge ABI thunk（仅能力 intrinsic / 宿主 ABI 测试）
   -> Guest value/reference/exception
-  -> ART
+  -> Guest interpreter
 ```
 
-JNI reference 使用 ART indirect reference table。Guest JNIEnv 使用 ART
-function table。每个 GuestTask 保存自己的 JNI local frame 和 exception
-状态。
+JNI reference 使用 generationed indirect handle table；Guest JNIEnv 和
+JavaVM 函数表由项目实现。当前 Guest `.so` 的 `JNI_OnLoad` /
+`RegisterNatives` 保存 Guest PC，不经宿主 ART entrypoint。每个 GuestTask
+保存自己的 JNI local frame 和 exception 状态。
 
 ### 15.3 Reference
 
 ```text
-local reference -> current JNI local frame
-global reference -> ART globals table
-weak global reference -> ART weak globals table
+local reference -> Guest JNI current local frame
+global reference -> Guest JavaVM strong global table
+weak global reference -> Guest JavaVM weak global table
 ```
 
 Reference 解析为 Guest mirror object。Host 对象只在 Bridge host handle table
@@ -55,7 +58,7 @@ Reference 解析为 Guest mirror object。Host 对象只在 Bridge host handle t
 
 ### 15.4 jobject / jclass 转换
 
-JNI 参数中的 `jobject` 是 ART indirect reference：
+JNI 参数中的 `jobject` 是 generationed indirect handle：
 
 ```text
 DecodeJObject(env, ref):
@@ -148,7 +151,8 @@ return nullptr
 或 ART 对应的标准 ClassLoader 路径。
 
 `JNI_OnLoad` 和 `Runtime.nativeLoad` 执行期间，JNIEnv 使用当前 library 对应
-的 ClassLoader override。
+的 ClassLoader override。设备 native 加载由 `LoadGuestNativeLibrary`
+完成；宿主 `LoadNativeLibrary` 仅用于 JNI ABI 单元测试。
 
 类关系函数：
 

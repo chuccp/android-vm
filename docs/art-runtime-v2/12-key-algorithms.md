@@ -2,6 +2,8 @@
 
 [返回实施手册索引](../art-runtime-v2-implementation.md)
 
+> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+
 [上一部分](11-startup-pipeline.md) · [下一部分](13-diagnostics-tests-and-delivery.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
@@ -149,7 +151,7 @@ wait Host Surface present
 mark Interactive
 ```
 
-> 当前实现（as-built）：traversal 后导出 ViewSnapshot（节点/字段态 +
+> 当前实现（as-built，2026-12-01）：traversal 后导出 ViewSnapshot（节点/字段态 +
 > DrawCommand），宿主 `UiBridgeMaterializer` 物化真 `android.view.View` 树
 > 出画，envelope present 即首帧确认；Surface PresentFrame 规格路径未接线，
 > 见 09 章 18.8 / 10 章 19.7。
@@ -172,6 +174,10 @@ CreateJObject(env, object):
 ```
 
 Object operation：
+
+Guest ELF 的 native 方法入口使用 Guest PC + module generation；JNI 引用
+仍是 generationed handle。宿主 `jni_native_fn` 仅用于能力 intrinsic 和宿主
+ABI 测试路径，不作为设备 Guest `.so` 的回退入口。
 
 ```text
 JNICall(env, function, jobjectArgs, primitiveArgs):

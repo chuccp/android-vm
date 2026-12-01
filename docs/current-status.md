@@ -1,0 +1,142 @@
+# 当前实施状态
+
+> 更新时间：2026-12-01  
+> 基线：`4df86b5 feat(nativevm): execute target arm64 ELF in guest VM`  
+> 本文是各设计、规格、实施和测试文档的当前状态入口。正文中的章节编号、
+> Android/ART 行为规格和未来阶段仍保持原意；本文记录已经落地并验证的边界。
+
+## 1. 当前结论
+
+target APK 已能在本机可见 Android Emulator `emulator-5554`（API 37、
+arm64-v8a）启动并完整运行：
+
+```text
+R1 VM semantics                25/25 PASS
+R2 reflection / Unsafe          5/5  PASS
+R3 concurrency / coroutines    19/19 PASS
+R4 I/O / network                7/7  PASS
+R5 third-party libraries       16/16 PASS
+R6 Android framework            6/6  PASS
+R7 resources/media/first frame  3/3  PASS
+R8 hardened JNI                 8/8  PASS
+Total                           8/8 rounds ALL GREEN
+```
+
+R7 同时通过宿主 `uiautomator` 真控件树断言；R8 日志确认：
+
+```text
+libhardened_payload.so -> guest native VM ok, no JNI_OnLoad
+libhardened_fixture.so -> guest native VM ok, JNI_OnLoad version=65542 ok
+```
+
+## 2. 已落地架构
+
+```text
+Guest DEX
+  -> 自研 ClassLinker + Interpreter
+
+Guest ELF (.so)
+  -> 自研 GuestAddressSpace
+  -> 自研 ELF loader / relocation
+  -> 自研 AArch64 CPU
+  -> Guest JNIEnv / JavaVM
+
+Host
+  -> UI bridge
+  -> TLS / Font / Toast / Notification / Popup / Sensor capability bridges
+```
+
+关键事实：
+
+- Guest ELF 使用本项目 ELF loader，不使用宿主 `dlopen/dlsym` 装载 Guest `.so`。
+- Guest 原始代码页可读写、不可执行；指令由 Guest AArch64 CPU 解释执行。
+- `JNI_OnLoad`、`RegisterNatives`、`Java_*` 入口保存为 Guest PC。
+- Guest JNIEnv/JavaVM 函数表由项目实现；target fixture 所需 JNI 子集已接通。
+- 设备 native 加载失败不会回退到宿主 loader。
+- 解释器到 JNI 的派发由每个 `VMState` 持有，不使用进程级 Hook 注册。
+- UI 和平台能力只通过显式 bridge/ABI 交互，不修改宿主 ART 方法、GOT/PLT 或
+  native 指令。
+
+## 3. Guest Native VM 能力
+
+| 能力 | 当前状态 |
+| --- | --- |
+| ABI | arm64-v8a Guest ELF |
+| ELF | ET_DYN、PT_LOAD、BSS、PT_DYNAMIC、dynsym/dynstr、init_array |
+| Relocation | `R_AARCH64_RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64` |
+| CPU | 整数、分支、调用、load/store、pair、未缩放/寄存器偏移、PAC 子集、SIMD 子集 |
+| JNI | `JNI_OnLoad`、`RegisterNatives`、FindClass、字符串、byte[]、异常、静态 Java 回调 |
+| libc | target fixture 所需的 libc/pthread/property/dladdr/getpid shim |
+| 模块 | 多模块 Guest symbol graph，跨库导出与调用 |
+| 失败策略 | 未识别指令/符号/ABI 明确失败，不自动执行宿主代码 |
+
+## 4. 无 Hook 边界
+
+完整 VM 路线下，DEX、ELF、JNI 和 native 方法执行不需要 Hook：
+
+| 边界 | 实现 |
+| --- | --- |
+| Guest DEX | 自研类链接和解释器 |
+| Guest ELF / native | 自研 loader、CPU、JNI 和 ABI shim |
+| Guest Framework | runtime-libs、framework builtins、RuntimeService |
+| UI | ViewSnapshot/ViewPatch + 输入回灌 bridge |
+| TLS/字体/通知/弹层/传感器 | 显式 capability bridge |
+
+这里保留的 bridge 是受控 ABI，不是 Hook。宿主端 `LoadNativeLibrary` 仅用于
+JNI ABI 单元测试，不进入设备 Guest native 加载路径。
+
+## 5. 回归入口
+
+```bash
+tools/nativevm_tests.sh
+tools/core_tests.sh
+tools/jni_tests.sh
+tools/jni_full_tests.sh
+tools/jni_deep_tests.sh
+tools/jni_shell_tests.sh
+tools/render_tests.sh
+tools/hygiene_tests.sh
+tools/runtime_coverage_tests.sh
+
+UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
+TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
+```
+
+2026-12-01 最近一次结果：
+
+| 检查 | 结果 |
+| --- | --- |
+| `tools/nativevm_tests.sh` | ALL PASS |
+| `tools/core_tests.sh` | ALL PASS |
+| `tools/jni_full_tests.sh` | ALL PASS |
+| `tools/jni_deep_tests.sh` | regular + ASAN ALL PASS |
+| `tools/jni_shell_tests.sh` | ALL PASS |
+| `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
+| `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
+| `tools/runtime_coverage_tests.sh` | PASS |
+| target APK R1-R8 | 8/8 ALL GREEN |
+| `:app:assembleDebug` | PASS |
+| `:app:assembleRelease` | PASS |
+| `:app:lintDebug` | PASS |
+
+## 6. 尚未承诺
+
+- 尚未实现 x86_64 Guest CPU/ELF 执行。
+- 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
+  signal、JIT、自修改代码和全部 JNI API。
+- APK 内 `DT_NEEDED` 的自动 Guest 依赖图加载仍需扩展；当前 target 考卷按
+  payload -> fixture 顺序显式加载。
+- Surface/TextureView/GL、动画资源管线、insets、无障碍和 IME 仍未接线。
+- Service Runtime 目前是设计基线，尚未实现完整 `startService/bindService` 状态机。
+- “使用 VM”不等于任意加固检测必然通过；只对已建模并测试的 Guest 观察面提供
+  一致性保证。
+
+## 7. 文档导航
+
+- [项目总结](../README.md)
+- [ART Runtime v2 实施手册](art-runtime-v2-implementation.md)
+- [Guest Native Machine VM 主计划](guest-native-machine-vm-design.md)
+- [Guest Native Machine VM 技术规格](guest-native-machine-vm-reference.md)
+- [Guest Service Runtime 设计](service-runtime-design.md)
+- [架构重构与精简方案](runtime-architecture-refactor-plan.md)
+- [target-app 考卷说明](../target-app/README.md)
