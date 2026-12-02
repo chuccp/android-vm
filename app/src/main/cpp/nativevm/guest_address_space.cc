@@ -121,6 +121,7 @@ bool GuestAddressSpace::Unmap(uintptr_t begin, size_t size,
     return false;
   }
   const uintptr_t end = begin + size;
+  TouchCodeLocked(begin, size);
   ranges_.erase(
       std::remove_if(ranges_.begin(), ranges_.end(),
                      [&](const GuestRange& range) {
@@ -146,6 +147,7 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
     if (error != nullptr) *error = "nativevm: mprotect failed";
     return false;
   }
+  TouchCodeLocked(begin, size);
   const uintptr_t end = begin + size;
   std::vector<GuestRange> updated;
   updated.reserve(ranges_.size() + 2);
@@ -192,8 +194,8 @@ bool GuestAddressSpace::RegisterLocked(
   if (page_size == 0) {
     page_size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
   }
-  ranges_.push_back(
-      GuestRange{begin, end, protection, kind, page_size, generation, name});
+  ranges_.push_back(GuestRange{begin, end, protection, kind, page_size,
+                               generation, code_epoch_, name});
   std::sort(ranges_.begin(), ranges_.end(),
             [](const GuestRange& left, const GuestRange& right) {
               return left.begin < right.begin;
@@ -268,6 +270,50 @@ bool GuestAddressSpace::HasExecutableRange() const {
   return false;
 }
 
+uint64_t GuestAddressSpace::CodeEpoch() const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  return code_epoch_;
+}
+
+uint64_t GuestAddressSpace::CodeEpochFor(uintptr_t address) const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  for (const GuestRange& range : ranges_) {
+    if (address >= range.begin && address < range.end) {
+      return range.code_epoch;
+    }
+  }
+  return 0;
+}
+
+bool GuestAddressSpace::InvalidateCode(uintptr_t begin, uintptr_t end,
+                                       std::string* error) {
+  if (end <= begin || AddOverflows(begin, end - begin)) {
+    if (error != nullptr) *error = "nativevm: invalid code invalidation range";
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (!ContainsLocked(begin, end - begin)) {
+    if (error != nullptr) {
+      *error = "nativevm: code invalidation outside guest memory";
+    }
+    return false;
+  }
+  TouchCodeLocked(begin, end - begin);
+  return true;
+}
+
+uint64_t GuestAddressSpace::TouchCodeLocked(uintptr_t begin, uintptr_t size) {
+  if (size == 0) return code_epoch_;
+  ++code_epoch_;
+  const uintptr_t end = begin + size;
+  for (GuestRange& range : ranges_) {
+    if (begin < range.end && end > range.begin) {
+      range.code_epoch = code_epoch_;
+    }
+  }
+  return code_epoch_;
+}
+
 bool GuestAddressSpace::Read(uintptr_t address, void* out, size_t size) const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   if (out == nullptr || !IsReadableLocked(address, size)) return false;
@@ -276,9 +322,13 @@ bool GuestAddressSpace::Read(uintptr_t address, void* out, size_t size) const {
 }
 
 bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
+  std::unique_lock<std::shared_mutex> lock(mutex_);
   if (data == nullptr || !IsWritableLocked(address, size)) return false;
+  if (std::memcmp(reinterpret_cast<const void*>(address), data, size) == 0) {
+    return true;
+  }
   std::memcpy(reinterpret_cast<void*>(address), data, size);
+  TouchCodeLocked(address, size);
   return true;
 }
 

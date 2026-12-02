@@ -399,7 +399,7 @@ android.* Java framework
 | `libvulkan.so` | 233 |
 | `libbinder_ndk.so` | 148 |
 
-当前 target APK 的六个 arm64 `.so` 实测合计只有 **90 个去重 undefined
+当前 target APK 的七个 arm64 `.so` 实测合计只有 **90 个去重 undefined
 symbols**：
 
 ```text
@@ -1451,7 +1451,7 @@ NDK stub API                            35
 device                                  emulator-5554 API 37
 JNIEnv slots                            233 (4 reserved + 229 callable)
 JavaVM slots                            8 (3 reserved + 5 callable)
-target arm64 modules                    6
+target arm64 modules                    7
 target unique undefined symbols         90
 target unresolved symbols               0
 target LOAD alignment                   0x4000
@@ -1536,6 +1536,7 @@ mmap/mprotect/munmap                 PASS
 Guest dlopen/dlsym/dlerror           PASS
 target native syscall probe          PASS (589)
 A64 CCMP/CNT/UADDLV/FMOV             PASS
+JNIEnv/JavaVM all-slot thunks        PASS (229+5)
 Guest dl_iterate_phdr                PASS
 ELF symbol versions                  PASS
 external IFUNC resolver              PASS
@@ -1547,6 +1548,7 @@ shared file mmap/msync               PASS
 owned module dlclose/unmap           PASS
 PT_TLS/DTPMOD/DTPREL/TPREL/TLSDESC   PASS
 module fini_array/__cxa_atexit       PASS
+target SMC probe                     PASS (593)
 ```
 
 当前 syscall 表覆盖 `openat/read/write/close/lseek/pread/pwrite/fstat/
@@ -1560,7 +1562,7 @@ private 和 shared 文件映射均已支持；PT_TLS 和动态 TLS 已闭环；�
 - SyscallDispatcher；
 - FD/VFS/Futex/mmap；
 - Bionic symbol manifest；
-- 当前 target 六个 `.so` 的 90 个 undefined symbols T0 closure；
+- 当前 target 七个 `.so` 的 90 个 undefined symbols T0 closure；
 - Guest module dependency graph 和 dlopen/dlsym/dladdr。
 - 4 KB/16 KB page policy 和 Guest API struct layout。
 
@@ -1572,6 +1574,19 @@ private 和 shared 文件映射均已支持；PT_TLS 和动态 TLS 已闭环；�
   归入 bridge/unsupported，不允许静默 0。
 
 ### P3：JNI 全表
+
+2026-12-03 已落地 ABI 基础设施：
+
+```text
+JNIEnv callable slots                 229/229 Guest thunks
+JavaVM callable slots                   5/5 Guest thunks
+reserved slots                          zero
+GetVersion Guest A64 call               PASS
+JavaVM GetEnv Guest A64 call            PASS
+```
+
+行为分发仍在继续补齐；未实现的具体槽会明确返回
+`unsupported JNI function slot`，不会落成空指针或宿主函数地址。
 
 交付：
 
@@ -1605,6 +1620,18 @@ private 和 shared 文件映射均已支持；PT_TLS 和动态 TLS 已闭环；�
 - VM 自身崩溃仍能区分。
 
 ### P5：SMC
+
+2026-12-03 解释器 SMC 已落地：
+
+```text
+GuestAddressSpace per-range code epoch   implemented
+write/mprotect/unmap invalidation        implemented
+__clear_cache external                  implemented
+target nativeSmcProbe                    PASS (593)
+```
+
+JIT translation cache 尚未实现，因此当前门槛完成的是“解释器 SMC 子项”；
+后续 JIT block 必须读取同一 code epoch 并在 entry safepoint 拒绝旧翻译。
 
 交付：
 

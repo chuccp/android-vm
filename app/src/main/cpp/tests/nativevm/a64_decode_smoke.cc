@@ -193,6 +193,22 @@ int main() {
                 "NEON DUP broadcasts integer lanes across the vector");
 
   pass &= Check(
+      WriteProgram(&memory, base, {
+          0x52800020u,  // mov w0, #1
+          0xD65F03C0u,  // ret
+      }),
+      "SMC fixture written");
+  A64CallResult before_smc = cpu.Call(base, {});
+  const uint64_t smc_epoch = memory.CodeEpoch();
+  memory.WriteU32(base, 0x52800040u);  // mov w0, #2
+  A64CallResult after_smc = cpu.Call(base, {});
+  pass &= Check(before_smc.ok && before_smc.value == 1 &&
+                    after_smc.ok && after_smc.value == 2 &&
+                    memory.CodeEpoch() > smc_epoch &&
+                    memory.CodeEpochFor(base) == memory.CodeEpoch(),
+                "Guest code writes advance the code epoch and refetch instructions");
+
+  pass &= Check(
       WriteProgram(&memory, base, {0xFFFFFFFFu}),
       "invalid instruction buffer written");
   A64CallResult invalid = cpu.Call(base, {}, 16);

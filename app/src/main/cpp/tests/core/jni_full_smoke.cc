@@ -22,6 +22,7 @@
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "jni/jni_env.h"
+#include "jni/guest_native_jni_runtime.h"
 #include "jni/native_manager.h"
 #include "jni/reflection.h"
 #include "memory/heap.h"
@@ -827,6 +828,101 @@ int main(int argc, char** argv) {
     CHECK(vm.natives.UnloadNativeLibrary(&env, "/no/such/lib.so", &err) == false,
           "unload unknown path fails");
     if (th != nullptr) dlclose(th);
+  }
+
+  std::printf("---- Guest JNI ABI table ----\n");
+  {
+    using namespace dexvm::nativevm;
+    GuestNativeRuntime guest;
+    dexvm::jni::GuestNativeJniRuntime guest_jni(&guest, &env);
+    std::string guest_error;
+    CHECK(guest_jni.Initialize(&guest_error),
+          guest_error.empty() ? "Guest JNI runtime initialized" : guest_error.c_str());
+
+    uint64_t env_table = 0;
+    uint64_t vm_table = 0;
+    CHECK(guest.address_space().ReadU64(guest.guest_jni_env(), &env_table) &&
+              guest.address_space().ReadU64(guest.guest_java_vm(), &vm_table),
+          "Guest JNIEnv/JavaVM tables published");
+    bool reserved_zero = true;
+    bool callable_tokens = true;
+    for (size_t slot = 0; slot < sizeof(JNINativeInterface) / sizeof(uint64_t);
+         ++slot) {
+      uint64_t value = 0;
+      guest.address_space().ReadU64(env_table + slot * sizeof(uint64_t), &value);
+      if (slot < 4) {
+        reserved_zero &= value == 0;
+      } else {
+        callable_tokens &= value > kExternalThunkBase &&
+                           value < kReturnSentinel;
+      }
+    }
+    CHECK(reserved_zero && callable_tokens,
+          "all 229 JNIEnv callable slots are Guest thunks");
+
+    reserved_zero = true;
+    callable_tokens = true;
+    for (size_t slot = 0; slot < sizeof(JNIInvokeInterface) / sizeof(uint64_t);
+         ++slot) {
+      uint64_t value = 0;
+      guest.address_space().ReadU64(vm_table + slot * sizeof(uint64_t), &value);
+      if (slot < 3) {
+        reserved_zero &= value == 0;
+      } else {
+        callable_tokens &= value > kExternalThunkBase &&
+                           value < kReturnSentinel;
+      }
+    }
+    CHECK(reserved_zero && callable_tokens,
+          "all 5 JavaVM callable slots are Guest thunks");
+
+    const uint64_t program = guest.AllocateGuestMemory(0x1000, 16, &guest_error);
+    const uint32_t get_version[] = {
+        0xAA1E03F3u,  // mov x19, x30
+        0xF9400001u,  // ldr x1, [x0]
+        0xF9401021u,  // ldr x1, [x1, #0x20]
+        0xD63F0020u,  // blr x1
+        0xAA1303FEu,  // mov x30, x19
+        0xD65F03C0u,  // ret
+    };
+    guest.address_space().Write(program, get_version, sizeof(get_version));
+    NativeCallResult version =
+        guest.CallAddress(program, {guest.guest_jni_env()});
+    if (!version.ok || version.value != JNI_VERSION_1_6) {
+      std::printf("  GetVersion: ok=%d value=0x%llx error=%s\n",
+                  version.ok ? 1 : 0,
+                  static_cast<unsigned long long>(version.value),
+                  version.error.c_str());
+    }
+    CHECK(version.ok && version.value == JNI_VERSION_1_6,
+          "GetVersion executes through a Guest JNI thunk");
+
+    const uint64_t output = program + 0x100;
+    const uint32_t get_env[] = {
+        0xAA1E03F3u,  // mov x19, x30
+        0xF9400009u,  // ldr x9, [x0]
+        0xF940192Au,  // ldr x10, [x9, #0x30]
+        0xD63F0140u,  // blr x10
+        0xAA1303FEu,  // mov x30, x19
+        0xD65F03C0u,  // ret
+    };
+    guest.address_space().Write(program + 0x200, get_env, sizeof(get_env));
+    NativeCallResult env_result =
+        guest.CallAddress(program + 0x200,
+                          {guest.guest_java_vm(), output, JNI_VERSION_1_6});
+    uint64_t observed_env = 0;
+    guest.address_space().ReadU64(output, &observed_env);
+    if (!env_result.ok || env_result.value != JNI_OK ||
+        observed_env != guest.guest_jni_env()) {
+      std::printf("  GetEnv: ok=%d value=0x%llx observed=0x%llx error=%s\n",
+                  env_result.ok ? 1 : 0,
+                  static_cast<unsigned long long>(env_result.value),
+                  static_cast<unsigned long long>(observed_env),
+                  env_result.error.c_str());
+    }
+    CHECK(env_result.ok && env_result.value == JNI_OK &&
+              observed_env == guest.guest_jni_env(),
+          "JavaVM GetEnv executes through a Guest thunk");
   }
 
   if (g_failures == 0) {

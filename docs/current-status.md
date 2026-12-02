@@ -1,6 +1,6 @@
 # 当前实施状态
 
-> 更新时间：2026-12-02
+> 更新时间：2026-12-03
 > 基线：`4df86b5 feat(nativevm): execute target arm64 ELF in guest VM`  
 > 本文是各设计、规格、实施和测试文档的当前状态入口。正文中的章节编号、
 > Android/ART 行为规格和未来阶段仍保持原意；本文记录已经落地并验证的边界。
@@ -18,7 +18,7 @@ R4 I/O / network                7/7  PASS
 R5 third-party libraries       16/16 PASS
 R6 Android framework            6/6  PASS
 R7 resources/media/first frame  3/3  PASS
-R8 hardened JNI                 13/13 PASS
+R8 hardened JNI                 14/14 PASS
 Total                           8/8 rounds ALL GREEN
 ```
 
@@ -65,7 +65,7 @@ Host
 | ELF | ET_DYN、PT_LOAD、BSS、PT_DYNAMIC、PT_TLS、dynsym/dynstr、init/fini array |
 | Relocation | `RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64`、IRELATIVE、RELR、Android packed REL/RELA、DTPMOD/DTPREL/TPREL/TLSDESC |
 | CPU | 整数、分支、调用、load/store、pair、未缩放/寄存器偏移、PAC 子集、常用 SIMD |
-| JNI | `JNI_OnLoad`、`RegisterNatives`、FindClass、字符串、byte[]、异常、静态 Java 回调 |
+| JNI | 233 槽 JNIEnv/8 槽 JavaVM 全部安装 Guest thunk；已实现常用类、字符串、数组、异常、注册和静态回调行为 |
 | libc | target fixture 所需的 libc/pthread/property/dladdr/getpid shim |
 | 模块 | 多模块 Guest symbol graph、跨库导出、`dlopen/dlsym/dlclose`、TLS 注册、finalizer 与引用计数 |
 | 失败策略 | 未识别指令/符号/ABI 明确失败，不自动执行宿主代码 |
@@ -115,7 +115,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
-| `tools/native_abi_audit.sh` | PASS；JNI 233+8、6 target modules、90 undefined、0 unresolved |
+| `tools/native_abi_audit.sh` | PASS；JNI 233+8、7 target modules、90 undefined、0 unresolved |
 | target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
@@ -153,7 +153,15 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   `DTPMOD64/DTPREL64/TPREL64/TLSDESC`、`__tls_get_addr`、动态 TLS
   descriptor resolver、`DT_FINI/DT_FINI_ARRAY`、`__cxa_atexit/__cxa_finalize`
   和模块 TLS 注销已通过 host 与设备探针。target `nativeTlsProbe` 返回 592；
-  R8 为 13/13。完整 VFS 权限模型仍未完成。
+  R8 为 14/14。完整 VFS 权限模型仍未完成。
+- P3 JNI ABI 基础设施已接入：229 个 JNIEnv callable 槽和 5 个 JavaVM
+  callable 槽全部自动安装为 Guest token，不再出现空槽或宿主函数指针；
+  Guest A64 已实测调用 `GetVersion`、JavaVM `GetEnv`。其余槽的行为实现仍在
+  按 Field/Call/Array/String/Ref/Monitor/Buffer 类别补齐。
+- P5 解释器 SMC 已接入：Guest 地址空间写操作和 `mprotect/unmap/__clear_cache`
+  推进 per-range code epoch；`LSLV/LSRV/ASRV/RORV`、UBFM、`MRS CTR_EL0`、
+  `DC CVAU`、`IC IVAU` 和 cache barrier 已支持。target
+  `nativeSmcProbe` 覆盖指令覆写并返回 593。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   signal、JIT、自修改代码和全部 JNI API。

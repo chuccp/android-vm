@@ -46,4 +46,10 @@ public final class HardenedNativeLoader {
         System.loadLibrary("hardened_tls");
         return 592;
     }
+
+    /** Load the self-modifying-code compatibility module. */
+    public static int loadSmc() {
+        System.loadLibrary("hardened_smc");
+        return 593;
+    }
 }

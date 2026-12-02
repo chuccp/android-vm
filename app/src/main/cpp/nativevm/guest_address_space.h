@@ -26,6 +26,7 @@ struct GuestRange {
   GuestMemoryKind kind = GuestMemoryKind::kGeneric;
   size_t page_size = 0;
   uint32_t generation = 0;
+  uint64_t code_epoch = 0;
   std::string name;
 };
 
@@ -61,12 +62,15 @@ class GuestAddressSpace {
   bool Unmap(uintptr_t begin, size_t size, std::string* error);
   bool Protect(uintptr_t begin, size_t size, int protection,
                std::string* error);
+  bool InvalidateCode(uintptr_t begin, uintptr_t end, std::string* error);
   void Clear();
 
   bool Contains(uintptr_t address, size_t size = 1) const;
   bool IsReadable(uintptr_t address, size_t size = 1) const;
   bool IsWritable(uintptr_t address, size_t size = 1) const;
   bool HasExecutableRange() const;
+  uint64_t CodeEpoch() const;
+  uint64_t CodeEpochFor(uintptr_t address) const;
 
   bool Read(uintptr_t address, void* out, size_t size) const;
   bool Write(uintptr_t address, const void* data, size_t size);
@@ -90,8 +94,10 @@ class GuestAddressSpace {
   bool ContainsLocked(uintptr_t address, size_t size) const;
   bool IsReadableLocked(uintptr_t address, size_t size) const;
   bool IsWritableLocked(uintptr_t address, size_t size) const;
+  uint64_t TouchCodeLocked(uintptr_t begin, size_t size);
 
   mutable std::shared_mutex mutex_;
+  uint64_t code_epoch_ = 0;
   std::vector<GuestMapping> mappings_;
   std::vector<GuestRange> ranges_;
 };

@@ -39,7 +39,10 @@ class GuestNativeJniRuntime {
 
  private:
   bool DispatchJni(uint64_t token, nativevm::A64Cpu& cpu, std::string* error);
+  bool DispatchJavaVm(size_t offset, nativevm::A64Cpu& cpu,
+                      std::string* error);
   bool InstallFunction(size_t offset, std::string* error);
+  bool InstallJavaVmFunction(size_t offset, std::string* error);
   std::string GuestString(uint64_t address) const;
   int32_t RegisterGuestNatives(nativevm::A64Cpu& cpu, std::string* error);
   void CallStaticVoid(nativevm::A64Cpu& cpu);
@@ -48,7 +51,8 @@ class GuestNativeJniRuntime {
   nativevm::GuestNativeRuntime* runtime_ = nullptr;
   JNIEnvExt* env_ = nullptr;
   uint64_t jni_function_table_ = 0;
-  std::map<uint64_t, size_t> token_offsets_;
+  uint64_t java_vm_table_ = 0;
+  std::map<uint64_t, uint64_t> token_targets_;
 };
 
 }  // namespace dexvm::jni

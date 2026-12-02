@@ -6,7 +6,7 @@
 当前阶段：**Guest Native Machine VM 首版闭环 + UI 物化桥**。target APK 的 DEX、
 AArch64 Guest ELF、Guest JNI 和宿主真控件出画已在 arm64 模拟器完整跑通。
 
-更新时间：2026-12-02（分支 `main`）
+更新时间：2026-12-03（分支 `main`）
 
 当前实现、测试矩阵和未完成边界以 [统一实施状态](docs/current-status.md) 为准。
 下一阶段完整 Bionic、pthread/TLS、signal、JNI 全表与 JIT/SMC 的实施顺序见
@@ -45,7 +45,7 @@ AArch64 Guest ELF、Guest JNI 和宿主真控件出画已在 arm64 模拟器完�
 | AArch64 指令执行 | ✅ | `init_array`、`hp_alive_7f()==1`、`hp_mix_7f(11)==204` |
 | Guest 代码非执行映射 | ✅ | `tools/nativevm_tests.sh` 检查无 executable Guest range |
 | 宿主 Guest-SO loader 隔离 | ✅ 设备路径 | 设备 `NativeManager` 走 Guest ELF/JNI 后端，失败不回退宿主加载 |
-| JNI/R8 fixture | ✅ | Guest `JNI_OnLoad` 返回 1.6，R8 13/13；注册和调用均为 Guest PC |
+| JNI/R8 fixture | ✅ | Guest `JNI_OnLoad` 返回 1.6，R8 14/14；注册和调用均为 Guest PC |
 | target APK 全卷 | ✅ | arm64 API 37 可见模拟器 R1–R8 8/8，R7 UI 树真实物化 |
 
 详细计划见 [Guest Native Machine VM 主计划](docs/guest-native-machine-vm-design.md)。

@@ -239,6 +239,12 @@ bool A64Cpu::Step(std::string* error) {
     context_.pc += 4;
     return true;
   }
+  if ((instruction & 0xFFFFFFE0u) == 0xD53B0020u) {
+    // CTR_EL0: 16-byte I/D cache lines, without IDC/DIC shortcuts.
+    WriteX(static_cast<int>(instruction & 0x1Fu), 0x8444u);
+    context_.pc += 4;
+    return true;
+  }
   if ((instruction & 0xFFFFFC00u) == 0x9E670000u ||
       (instruction & 0xFFFFFC00u) == 0x9E660000u ||
       (instruction & 0xFFFFFC00u) == 0x1E270000u ||
@@ -330,6 +336,26 @@ bool A64Cpu::Step(std::string* error) {
       if (error != nullptr) *error = "nativevm: SIMD store fault";
       return false;
     }
+    context_.pc += 4;
+    return true;
+  }
+  if (instruction == 0xD5033B9Fu ||
+      instruction == 0xD5033FDFu) {
+    // Guest cache barriers are host no-ops; fetches always go through
+    // GuestAddressSpace and JIT caches use code epochs.
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xFFFFFFE0u) == 0xD50B7B20u) {
+    // DC CVAU: the interpreter has no data cache to clean.
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xFFFFFFE0u) == 0xD50B7520u) {
+    const uint64_t address =
+        ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
+    std::string ignored;
+    address_space_.InvalidateCode(address, address + 64, &ignored);
     context_.pc += 4;
     return true;
   }
@@ -658,6 +684,59 @@ bool A64Cpu::Step(std::string* error) {
         add ? (((~(left ^ right)) & (left ^ result) & sign_bit) != 0)
             : (((left ^ right) & (left ^ result) & sign_bit) != 0);
     SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0x7F800000u) == 0x53000000u) {
+    const bool width64 = Is64(instruction);
+    const unsigned width = width64 ? 64 : 32;
+    const unsigned immr = (instruction >> 16) & 0x3Fu;
+    const unsigned imms = (instruction >> 10) & 0x3Fu;
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const uint64_t source_value = ReadZ(source);
+    uint64_t result = 0;
+    if (imms >= immr) {
+      const unsigned field_width = imms - immr + 1;
+      result = (source_value >> immr) &
+               (field_width == 64 ? UINT64_MAX
+                                  : ((uint64_t{1} << field_width) - 1));
+    } else {
+      const unsigned field_width = imms + 1;
+      const uint64_t field =
+          source_value &
+          (field_width == 64 ? UINT64_MAX : ((uint64_t{1} << field_width) - 1));
+      result = field << (width - immr);
+    }
+    WriteZ(destination, result, width64);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0x7FE0FC00u) == 0x1AC02000u) {
+    const bool width64 = Is64(instruction);
+    const unsigned width = width64 ? 64 : 32;
+    const uint64_t mask = WidthMask(width);
+    const unsigned operation = (instruction >> 10) & 0x3u;
+    const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const unsigned amount =
+        static_cast<unsigned>(ReadZ(right)) & (width - 1);
+    const uint64_t value = ReadZ(left) & mask;
+    uint64_t result = 0;
+    if (operation == 0) {
+      result = (value << amount) & mask;
+    } else if (operation == 1) {
+      result = value >> amount;
+    } else if (operation == 2) {
+      result = static_cast<uint64_t>(
+          static_cast<int64_t>(SignExtend(value, width)) >> amount);
+    } else if (amount == 0) {
+      result = value;
+    } else {
+      result = (value >> amount) | ((value << (width - amount)) & mask);
+    }
+    WriteZ(destination, result & mask, width64);
     context_.pc += 4;
     return true;
   }

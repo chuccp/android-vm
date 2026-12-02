@@ -67,6 +67,7 @@ class GuestNativeRuntime {
   }
   uint64_t guest_java_vm() const { return guest_java_vm_; }
   uint64_t guest_jni_env() const { return guest_jni_env_; }
+  uint64_t CurrentGuestJniEnv() const;
   bool SetGuestPageSize(uint32_t page_size, std::string* error);
   bool BindJavaThreadPeer(uint64_t pthread_identity, uint64_t peer,
                           std::string* error);

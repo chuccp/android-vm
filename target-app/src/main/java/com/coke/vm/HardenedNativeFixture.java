@@ -59,6 +59,9 @@ public final class HardenedNativeFixture {
     /** PT_TLS and per-thread ELF TLS probe. */
     public static native int nativeTlsProbe();
 
+    /** Guest self-modifying code and code-epoch invalidation probe. */
+    public static native int nativeSmcProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -195,5 +198,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadTls();
         int result = nativeTlsProbe();
         return result == 592 ? 592 : result;
+    }
+
+    /** Guest instruction overwrite + __clear_cache -> 593。 */
+    public static int probeSmc() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadSmc();
+        int result = nativeSmcProbe();
+        return result == 593 ? 593 : result;
     }
 }

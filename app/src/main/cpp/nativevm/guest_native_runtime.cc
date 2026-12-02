@@ -49,6 +49,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "memmove",              "memchr",            "snprintf",
       "read",                 "write",             "open",
       "openat",               "close",             "lseek",
+      "__clear_cache",
       "pread",                "pwrite",            "fstat",
       "stat",                 "fstatat",           "mmap",
       "mmap64",               "munmap",            "mprotect",
@@ -259,11 +260,10 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
 
 bool GuestNativeRuntime::PrepareJniShell(std::string* error) {
   if (guest_java_vm_ != 0) return true;
+  if (!EnsureMainThread(error)) return false;
   const uint64_t java_vm_table = AllocateGuest(64, 8, error);
   const uint64_t java_vm = AllocateGuest(8, 8, error);
-  const uint64_t jni_env =
-      main_thread_ == nullptr ? AllocateGuest(8, 8, error)
-                              : main_thread_->jni_env();
+  const uint64_t jni_env = main_thread_->jni_env();
   if (java_vm_table == 0 || java_vm == 0 || jni_env == 0) return false;
   constexpr uint64_t kGetEnvOffset = 0x30;
   const uint64_t get_env_token = kExternalThunkBase + 0x10000;
@@ -328,6 +328,11 @@ uint64_t GuestNativeRuntime::FindJavaThreadPeer(
     uint64_t pthread_identity) const {
   GuestThread* thread = threads_->FindByPthread(pthread_identity);
   return thread == nullptr ? 0 : thread->java_thread_peer();
+}
+
+uint64_t GuestNativeRuntime::CurrentGuestJniEnv() const {
+  const GuestThread* thread = threads_->Current();
+  return thread == nullptr ? guest_jni_env_ : thread->jni_env();
 }
 
 uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
@@ -1869,6 +1874,12 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "__errno") {
     return set_result(threads_->ErrnoAddress(current_thread));
+  }
+  if (name == "__clear_cache") {
+    if (!address_space_.InvalidateCode(cpu.ReadX(0), cpu.ReadX(1), error)) {
+      return false;
+    }
+    return set_result(0);
   }
   if (name == "__tls_get_addr") {
     uint64_t module_id = 0;

@@ -47,6 +47,12 @@ GuestNativeJniRuntime::GuestNativeJniRuntime(
     nativevm::GuestNativeRuntime* runtime, JNIEnvExt* env)
     : runtime_(runtime), env_(env) {}
 
+namespace {
+
+constexpr uint64_t kJavaVmTarget = uint64_t{1} << 63;
+
+}  // namespace
+
 bool GuestNativeJniRuntime::Initialize(std::string* error) {
   if (runtime_ == nullptr || env_ == nullptr) {
     if (error != nullptr) *error = "nativevm: invalid JNI runtime context";
@@ -62,25 +68,19 @@ bool GuestNativeJniRuntime::Initialize(std::string* error) {
     return false;
   }
 
-  const size_t offsets[] = {
-      offsetof(JNINativeInterface, GetVersion),
-      offsetof(JNINativeInterface, FindClass),
-      offsetof(JNINativeInterface, ThrowNew),
-      offsetof(JNINativeInterface, ExceptionCheck),
-      offsetof(JNINativeInterface, DeleteLocalRef),
-      offsetof(JNINativeInterface, NewStringUTF),
-      offsetof(JNINativeInterface, GetArrayLength),
-      offsetof(JNINativeInterface, NewByteArray),
-      offsetof(JNINativeInterface, GetByteArrayRegion),
-      offsetof(JNINativeInterface, SetByteArrayRegion),
-      offsetof(JNINativeInterface, GetStaticMethodID),
-      offsetof(JNINativeInterface, CallStaticVoidMethod),
-      offsetof(JNINativeInterface, CallStaticVoidMethodV),
-      offsetof(JNINativeInterface, RegisterNatives),
-      offsetof(JNINativeInterface, GetJavaVM),
-  };
-  for (size_t offset : offsets) {
+  for (size_t offset = 4 * sizeof(void *);
+       offset < sizeof(JNINativeInterface); offset += sizeof(void *)) {
     if (!InstallFunction(offset, error)) return false;
+  }
+  if (!runtime_->address_space().ReadU64(runtime_->guest_java_vm(),
+                                          &java_vm_table_) ||
+      java_vm_table_ == 0) {
+    if (error != nullptr) *error = "nativevm: invalid JavaVM function table";
+    return false;
+  }
+  for (size_t offset = 3 * sizeof(void *);
+       offset < sizeof(JNIInvokeInterface); offset += sizeof(void *)) {
+    if (!InstallJavaVmFunction(offset, error)) return false;
   }
   runtime_->SetExternalFallback(
       [this](uint64_t token, nativevm::A64Cpu& cpu, std::string* dispatch_error) {
@@ -92,9 +92,23 @@ bool GuestNativeJniRuntime::Initialize(std::string* error) {
 bool GuestNativeJniRuntime::InstallFunction(size_t offset, std::string* error) {
   const uint64_t token =
       runtime_->RegisterExternalThunk("jni:" + std::to_string(offset));
-  token_offsets_[token] = offset;
+  token_targets_[token] = offset;
   if (!runtime_->address_space().WriteU64(jni_function_table_ + offset, token)) {
     if (error != nullptr) *error = "nativevm: failed to install JNI function";
+    return false;
+  }
+  return true;
+}
+
+bool GuestNativeJniRuntime::InstallJavaVmFunction(size_t offset,
+                                                  std::string* error) {
+  const uint64_t token =
+      runtime_->RegisterExternalThunk("javavm:" + std::to_string(offset));
+  token_targets_[token] = kJavaVmTarget | offset;
+  if (!runtime_->address_space().WriteU64(java_vm_table_ + offset, token)) {
+    if (error != nullptr) {
+      *error = "nativevm: failed to install JavaVM function";
+    }
     return false;
   }
   return true;
@@ -114,9 +128,14 @@ std::string GuestNativeJniRuntime::GuestString(uint64_t address) const {
 
 bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
                                         std::string* error) {
-  auto found = token_offsets_.find(token);
-  if (found == token_offsets_.end()) return false;
-  const size_t offset = found->second;
+  auto found = token_targets_.find(token);
+  if (found == token_targets_.end()) return false;
+  const uint64_t target = found->second;
+  if ((target & kJavaVmTarget) != 0) {
+    return DispatchJavaVm(static_cast<size_t>(target & ~kJavaVmTarget), cpu,
+                          error);
+  }
+  const size_t offset = static_cast<size_t>(target);
   JNIEnv* host_env = env_;
   switch (offset) {
     case offsetof(JNINativeInterface, GetVersion):
@@ -193,6 +212,45 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
       return true;
     default:
       if (error != nullptr) *error = "nativevm: unsupported JNI function slot";
+      return false;
+  }
+}
+
+bool GuestNativeJniRuntime::DispatchJavaVm(size_t offset,
+                                            nativevm::A64Cpu& cpu,
+                                            std::string* error) {
+  switch (offset) {
+    case offsetof(JNIInvokeInterface, DestroyJavaVM):
+      cpu.SetReturnValue(JNI_OK);
+      return true;
+    case offsetof(JNIInvokeInterface, AttachCurrentThread):
+    case offsetof(JNIInvokeInterface, AttachCurrentThreadAsDaemon): {
+      const uint64_t output = cpu.ReadX(1);
+      if (output == 0 ||
+          !runtime_->address_space().WriteU64(
+              output, runtime_->CurrentGuestJniEnv())) {
+        if (error != nullptr) *error = "nativevm: AttachCurrentThread fault";
+        return false;
+      }
+      cpu.SetReturnValue(JNI_OK);
+      return true;
+    }
+    case offsetof(JNIInvokeInterface, DetachCurrentThread):
+      cpu.SetReturnValue(JNI_OK);
+      return true;
+    case offsetof(JNIInvokeInterface, GetEnv): {
+      const uint64_t output = cpu.ReadX(1);
+      if (output == 0 ||
+          !runtime_->address_space().WriteU64(
+              output, runtime_->CurrentGuestJniEnv())) {
+        if (error != nullptr) *error = "nativevm: GetEnv output fault";
+        return false;
+      }
+      cpu.SetReturnValue(JNI_OK);
+      return true;
+    }
+    default:
+      if (error != nullptr) *error = "nativevm: unsupported JavaVM function slot";
       return false;
   }
 }

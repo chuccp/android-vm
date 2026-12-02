@@ -209,5 +209,5 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
   （elevation 浮层卡片 + 外点关闭回灌）；断言 = `uiautomator dump` 真控件树 +
   logcat `DexVmUiBridge/DexVmDialog/DexVmPopup` 事件。
 - 2026-12-02（本机可见 Android Emulator `emulator-5554`，API 37 arm64）：
-  宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 13/13，
+  宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 14/14，
   `JNI_OnLoad version=65542`；R7 `uiautomator` 抓到真实 Guest Gallery/TextView 树。
