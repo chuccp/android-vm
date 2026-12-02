@@ -70,6 +70,7 @@ class GuestAddressSpace {
   bool ReadU16(uintptr_t address, uint16_t* out) const;
   bool ReadU32(uintptr_t address, uint32_t* out) const;
   bool ReadU64(uintptr_t address, uint64_t* out) const;
+  bool WriteU16(uintptr_t address, uint16_t value);
   bool WriteU32(uintptr_t address, uint32_t value);
   bool WriteU64(uintptr_t address, uint64_t value);
 

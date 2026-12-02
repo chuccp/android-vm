@@ -74,6 +74,16 @@ int main(int argc, char** argv) {
   pass &= Check(fixture.ok, fixture.ok ? "fixture loaded by guest ELF loader"
                                        : fixture.error);
   if (!fixture.ok) return 1;
+  const auto& versioned = runtime.image()->versioned_symbols();
+  bool libc_version_found = false;
+  for (const auto& [name, version] : versioned) {
+    if (name.rfind("__cxa_finalize@", 0) == 0 && version == "LIBC") {
+      libc_version_found = true;
+      break;
+    }
+  }
+  pass &= Check(libc_version_found,
+                "ELF version tables retain imported LIBC symbol versions");
   pass &= Check(runtime.image() != nullptr && runtime.image()->generation() == 2,
                 "second module generation advances in-session");
   pass &= Check(!runtime.has_executable_guest_range(),
@@ -169,6 +179,44 @@ int main(int argc, char** argv) {
   pass &= Check(dl_result.ok && dl_result.value == 204 && dl_handle != 0 &&
                     dl_function == mix.address,
                 "Guest dlopen/dlsym resolves the loaded Guest module without host loader");
+  uint64_t dl_iterate_token = 0;
+  if (!runtime.FindExternalSymbol("dl_iterate_phdr", &dl_iterate_token)) {
+    return 1;
+  }
+  const uint64_t iterate_program = dl_arena + 0x600;
+  const uint64_t iterate_callback = dl_arena + 0x700;
+  const uint64_t iterate_count = dl_arena + 0x280;
+  std::vector<uint32_t> callback_code = {
+      0xB9401803u,  // ldr w3, [x0, #24] dlpi_phnum
+      0xF9400044u,  // ldr x4, [x2]
+      0x91000484u,  // add x4, x4, #1
+      0xF9000044u,  // str x4, [x2]
+      0x52800000u,  // mov w0, #0
+      0xD65F03C0u,  // ret
+  };
+  std::vector<uint32_t> iterate_code;
+  iterate_code.push_back(0x910003D3u);  // mov x19, x30
+  AppendMovWide(&iterate_code, 16, dl_iterate_token);
+  AppendMovWide(&iterate_code, 0, iterate_callback);
+  AppendMovWide(&iterate_code, 1, iterate_count);
+  iterate_code.push_back(0xD63F0200u);  // blr x16
+  iterate_code.push_back(0x9100027Eu);  // mov x30, x19
+  iterate_code.push_back(0xD65F03C0u);  // ret
+  pass &= Check(runtime.address_space().Write(
+                    iterate_program, iterate_code.data(),
+                    iterate_code.size() * sizeof(uint32_t)) &&
+                    runtime.address_space().Write(
+                        iterate_callback, callback_code.data(),
+                        callback_code.size() * sizeof(uint32_t)) &&
+                    runtime.address_space().WriteU64(iterate_count, 0),
+                "Guest dl_iterate_phdr program prepared");
+  dexvm::nativevm::NativeCallResult iterate =
+      runtime.CallAddress(iterate_program, {});
+  uint64_t iterate_observed = 0;
+  runtime.address_space().ReadU64(iterate_count, &iterate_observed);
+  pass &= Check(iterate.ok && iterate.value == 2 &&
+                    iterate_observed == 2,
+                "Guest dl_iterate_phdr exposes both Guest modules");
   dexvm::nativevm::NativeCallResult pthread = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativePthreadProbe",
       {runtime.guest_jni_env(), 0});

@@ -18,7 +18,7 @@ R4 I/O / network                7/7  PASS
 R5 third-party libraries       16/16 PASS
 R6 Android framework            6/6  PASS
 R7 resources/media/first frame  3/3  PASS
-R8 hardened JNI                 10/10 PASS
+R8 hardened JNI                 11/11 PASS
 Total                           8/8 rounds ALL GREEN
 ```
 
@@ -115,7 +115,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
-| `tools/native_abi_audit.sh` | PASS；JNI 233+8、target 81 undefined、0 unresolved |
+| `tools/native_abi_audit.sh` | PASS；JNI 233+8、4 target modules、82 undefined、0 unresolved |
 | target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
@@ -144,8 +144,11 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   `GuestSyscallDispatcher`，支持 FD/VFS 常用调用、AArch64 stat 布局、
   mmap/mprotect/munmap、4/16/64 KB Guest page 对齐、Guest
   `dlopen/dlsym/dlerror` 和 syscall futex。target `.so` 的
-  `nativeSyscallProbe` 已返回 589。完整 VFS、版本符号/IFUNC/RELR、
-  `dl_iterate_phdr`、共享文件映射和 unload 仍未完成。
+  `nativeSyscallProbe` 已返回 589。常用 FD/VFS 路径、符号版本、
+  external IFUNC、packed RELR 和 `dl_iterate_phdr` 已接入；目标新增
+  packed RELR + external IFUNC 模块，`nativeAdvancedProbe` 返回 590。
+  完整 VFS 权限模型、共享文件映射、Android packed REL/RELA、TLS segment
+  和 module unload 仍未完成。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   signal、JIT、自修改代码和全部 JNI API。

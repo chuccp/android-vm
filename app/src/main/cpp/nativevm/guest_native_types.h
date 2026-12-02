@@ -17,6 +17,7 @@ struct GuestSymbol {
   uint64_t address = 0;
   uint64_t size = 0;
   std::string name;
+  bool is_ifunc = false;
 };
 
 struct GuestPc {

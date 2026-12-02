@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -10,6 +11,22 @@
 #include "nativevm/guest_native_types.h"
 
 namespace dexvm::nativevm {
+
+struct GuestProgramHeader {
+  uint32_t type = 0;
+  uint32_t flags = 0;
+  uint64_t offset = 0;
+  uint64_t vaddr = 0;
+  uint64_t paddr = 0;
+  uint64_t filesz = 0;
+  uint64_t memsz = 0;
+  uint64_t align = 0;
+};
+
+struct GuestIfuncRelocation {
+  uint64_t target = 0;
+  uint64_t resolver = 0;
+};
 
 class ElfImage {
  public:
@@ -19,7 +36,8 @@ class ElfImage {
       const std::string& guest_path,
       const std::map<std::string, uint64_t>& external_symbols,
       uint32_t generation,
-      std::string* error);
+      std::string* error,
+      const std::set<std::string>& external_ifunc_symbols = {});
 
   bool has_symbol(const std::string& name) const;
   GuestSymbol FindSymbol(const std::string& name) const;
@@ -28,6 +46,15 @@ class ElfImage {
   const std::string& guest_path() const { return guest_path_; }
   const std::vector<std::string>& needed() const { return needed_; }
   const std::vector<uint64_t>& initializers() const { return initializers_; }
+  const std::vector<GuestProgramHeader>& program_headers() const {
+    return program_headers_;
+  }
+  const std::vector<GuestIfuncRelocation>& ifunc_relocations() const {
+    return ifunc_relocations_;
+  }
+  const std::map<std::string, std::string>& versioned_symbols() const {
+    return versioned_symbols_;
+  }
   uintptr_t base() const { return base_; }
   uintptr_t load_bias() const { return load_bias_; }
   size_t mapped_size() const { return mapped_size_; }
@@ -40,6 +67,9 @@ class ElfImage {
   std::string guest_path_;
   std::vector<std::string> needed_;
   std::vector<uint64_t> initializers_;
+  std::vector<GuestProgramHeader> program_headers_;
+  std::vector<GuestIfuncRelocation> ifunc_relocations_;
+  std::map<std::string, std::string> versioned_symbols_;
   std::map<std::string, GuestSymbol> symbols_;
   uintptr_t base_ = 0;
   uintptr_t load_bias_ = 0;

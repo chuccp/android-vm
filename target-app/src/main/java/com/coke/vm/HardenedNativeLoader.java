@@ -27,4 +27,11 @@ public final class HardenedNativeLoader {
         HardenedNativeFixture.register();
         return 580;
     }
+
+    /** Load the packed-RELR + IFUNC compatibility module. */
+    public static int loadAdvanced() {
+        System.loadLibrary("hardened_ifunc_provider");
+        System.loadLibrary("hardened_advanced");
+        return 590;
+    }
 }

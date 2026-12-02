@@ -215,6 +215,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      588, "nativePthreadProbe attrs/identity/mutex/spin/FUTEX_WAKE_OP"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeSyscall", nullptr, nullptr, 0, 0, "I", true,
      589, "nativeSyscallProbe mmap/pipe/getrandom/dlopen/dlsym"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeAdvanced", nullptr, nullptr, 0, 0, "I", true,
+     590, "nativeAdvancedProbe packed RELR + IFUNC"},
 };
 
 inline constexpr int kTargetExamProbeCount =

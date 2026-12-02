@@ -15,6 +15,9 @@ constexpr uint16_t kEmAarch64 = 183;
 constexpr uint32_t kPtLoad = 1;
 constexpr uint32_t kPtDynamic = 2;
 constexpr uint32_t kShtDynsym = 11;
+constexpr uint32_t kShtGnuVerdef = 0x6ffffffd;
+constexpr uint32_t kShtGnuVerneed = 0x6ffffffe;
+constexpr uint32_t kShtGnuVersym = 0x6fffffff;
 
 constexpr int64_t kDtNull = 0;
 constexpr int64_t kDtNeeded = 1;
@@ -26,17 +29,26 @@ constexpr int64_t kDtJmpRel = 23;
 constexpr int64_t kDtPltRelSz = 2;
 constexpr int64_t kDtInitArray = 25;
 constexpr int64_t kDtInitArraySz = 27;
+constexpr int64_t kDtRelrSz = 35;
+constexpr int64_t kDtRelr = 36;
+constexpr int64_t kDtRelrEnt = 37;
+constexpr int64_t kDtAndroidRelr = 0x6fffe000;
+constexpr int64_t kDtAndroidRelrSz = 0x6fffe001;
+constexpr int64_t kDtAndroidRelrEnt = 0x6fffe003;
 
 constexpr uint32_t kRAarch64Abs64 = 257;
 constexpr uint32_t kRAarch64GlobDat = 1025;
 constexpr uint32_t kRAarch64JumpSlot = 1026;
 constexpr uint32_t kRAarch64Relative = 1027;
+constexpr uint32_t kRAarch64Irelative = 1032;
+constexpr uint8_t kSttGnuIfunc = 10;
 
 struct ProgramHeader {
   uint32_t type = 0;
   uint32_t flags = 0;
   uint64_t offset = 0;
   uint64_t vaddr = 0;
+  uint64_t paddr = 0;
   uint64_t filesz = 0;
   uint64_t memsz = 0;
   uint64_t align = 0;
@@ -61,6 +73,37 @@ struct SymbolEntry {
   uint16_t section_index = 0;
   uint64_t value = 0;
   uint64_t size = 0;
+};
+
+struct VersionDefinition {
+  uint16_t version = 0;
+  uint16_t flags = 0;
+  uint16_t index = 0;
+  uint16_t count = 0;
+  uint32_t hash = 0;
+  uint32_t aux = 0;
+  uint32_t next = 0;
+};
+
+struct VersionAux {
+  uint32_t name = 0;
+  uint32_t next = 0;
+};
+
+struct VersionNeed {
+  uint16_t version = 0;
+  uint16_t count = 0;
+  uint32_t file = 0;
+  uint32_t aux = 0;
+  uint32_t next = 0;
+};
+
+struct VersionNeedAux {
+  uint32_t hash = 0;
+  uint16_t flags = 0;
+  uint16_t other = 0;
+  uint32_t name = 0;
+  uint32_t next = 0;
 };
 
 template <typename T>
@@ -144,6 +187,7 @@ ParsedElf ParseHeaders(const std::vector<uint8_t>& data, std::string* error) {
     std::memcpy(&header.flags, data.data() + offset + 4, sizeof(header.flags));
     std::memcpy(&header.offset, data.data() + offset + 8, sizeof(header.offset));
     std::memcpy(&header.vaddr, data.data() + offset + 16, sizeof(header.vaddr));
+    std::memcpy(&header.paddr, data.data() + offset + 24, sizeof(header.paddr));
     std::memcpy(&header.filesz, data.data() + offset + 32, sizeof(header.filesz));
     std::memcpy(&header.memsz, data.data() + offset + 40, sizeof(header.memsz));
     std::memcpy(&header.align, data.data() + offset + 48, sizeof(header.align));
@@ -199,7 +243,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
     const std::string& guest_path,
     const std::map<std::string, uint64_t>& external_symbols,
     uint32_t generation,
-    std::string* error) {
+    std::string* error,
+    const std::set<std::string>& external_ifunc_symbols) {
   if (generation == 0) {
     if (error != nullptr) *error = "nativevm: module generation is zero";
     return nullptr;
@@ -230,6 +275,9 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   image->generation_ = generation;
 
   for (const ProgramHeader& header : parsed.programs) {
+    image->program_headers_.push_back(GuestProgramHeader{
+        header.type, header.flags, header.offset, header.vaddr, header.paddr,
+        header.filesz, header.memsz, header.align});
     if (header.type != kPtLoad) continue;
     uintptr_t target = image->load_bias_ + static_cast<uintptr_t>(header.vaddr);
     if (header.filesz != 0 &&
@@ -280,6 +328,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
           image->load_bias_ + static_cast<uintptr_t>(symbols[i].value);
       guest_symbol.size = symbols[i].size;
       guest_symbol.name = std::move(name);
+      guest_symbol.is_ifunc =
+          (symbols[i].info & 0xFu) == kSttGnuIfunc;
       image->symbols_[guest_symbol.name] = std::move(guest_symbol);
     }
     break;
@@ -302,12 +352,109 @@ std::unique_ptr<ElfImage> ElfImage::Load(
     return std::string();
   };
 
+  std::map<uint16_t, std::string> version_names;
+  for (const SectionHeader& section : parsed.sections) {
+    if (section.type != kShtGnuVerdef && section.type != kShtGnuVerneed) {
+      continue;
+    }
+    if (section.link >= parsed.sections.size()) continue;
+    const SectionHeader& strings = parsed.sections[section.link];
+    if (strings.offset > bytes.size() ||
+        strings.size > bytes.size() - strings.offset ||
+        section.offset > bytes.size() ||
+        section.size > bytes.size() - section.offset) {
+      continue;
+    }
+    uint64_t relative = 0;
+    for (size_t count = 0; count < 4096 && relative + 16 <= section.size;
+         ++count) {
+      const size_t entry = static_cast<size_t>(section.offset + relative);
+      if (section.type == kShtGnuVerdef) {
+        VersionDefinition definition;
+        std::memcpy(&definition, bytes.data() + entry, sizeof(definition));
+        if (definition.version != 1 || definition.aux == 0 ||
+            definition.aux + sizeof(VersionAux) > section.size) {
+          break;
+        }
+        VersionAux aux;
+        std::memcpy(&aux, bytes.data() + entry + definition.aux, sizeof(aux));
+        version_names[definition.index] = ReadCString(
+            bytes, static_cast<size_t>(strings.offset) + aux.name,
+            static_cast<size_t>(strings.offset + strings.size));
+        if (definition.next == 0) break;
+        relative += definition.next;
+      } else {
+        VersionNeed need;
+        std::memcpy(&need, bytes.data() + entry, sizeof(need));
+        if (need.version != 1 || need.aux == 0 ||
+            need.aux + sizeof(VersionNeedAux) > section.size) {
+          break;
+        }
+        uint32_t aux_relative = need.aux;
+        for (uint16_t aux_index = 0;
+             aux_index < need.count && aux_relative + 16 <= section.size;
+             ++aux_index) {
+          VersionNeedAux aux;
+          std::memcpy(&aux, bytes.data() + entry + aux_relative, sizeof(aux));
+          version_names[aux.other & 0x7fffu] = ReadCString(
+              bytes, static_cast<size_t>(strings.offset) + aux.name,
+              static_cast<size_t>(strings.offset + strings.size));
+          if (aux.next == 0) break;
+          aux_relative += aux.next;
+        }
+        if (need.next == 0) break;
+        relative += need.next;
+      }
+    }
+  }
+  const SectionHeader* version_symbols = nullptr;
+  for (const SectionHeader& section : parsed.sections) {
+    if (section.type == kShtGnuVersym) {
+      version_symbols = &section;
+      break;
+    }
+  }
+  auto symbol_version = [&](uint32_t symbol_index) {
+    if (version_symbols == nullptr ||
+        symbol_index >= version_symbols->size / sizeof(uint16_t) ||
+        version_symbols->offset + symbol_index * sizeof(uint16_t) + 2 >
+            bytes.size()) {
+      return std::pair<std::string, bool>{};
+    }
+    uint16_t value = 0;
+    std::memcpy(&value,
+                bytes.data() + version_symbols->offset +
+                    symbol_index * sizeof(uint16_t),
+                sizeof(value));
+    auto name = version_names.find(value & 0x7fffu);
+    return std::pair<std::string, bool>{
+        name == version_names.end() ? std::string() : name->second,
+        (value & 0x8000u) != 0};
+  };
+  for (uint32_t index = 0; index < symbols.size(); ++index) {
+    const auto [version, hidden] = symbol_version(index);
+    if (version.empty()) continue;
+    const std::string name = symbol_name(index);
+    if (!name.empty()) {
+      image->versioned_symbols_[name + (hidden ? "@" : "@@") + version] =
+          version;
+    }
+    auto symbol = image->symbols_.find(name);
+    if (symbol == image->symbols_.end()) continue;
+    GuestSymbol aliased = symbol->second;
+    aliased.name = name + (hidden ? "@" : "@@") + version;
+    image->symbols_[aliased.name] = std::move(aliased);
+  }
+
   uint64_t rela = 0;
   uint64_t rela_size = 0;
   uint64_t rela_entry_size = 24;
   uint64_t jmprel = 0;
   uint64_t jmprel_size = 0;
   uint64_t plt_rel = kDtRela;
+  uint64_t relr = 0;
+  uint64_t relr_size = 0;
+  uint64_t relr_entry_size = 8;
   uint64_t init_array = 0;
   uint64_t init_array_size = 0;
   for (uint64_t offset = parsed.dynamic_file_offset;
@@ -356,6 +503,18 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       case kDtInitArraySz:
         init_array_size = entry.value;
         break;
+      case kDtRelr:
+      case kDtAndroidRelr:
+        relr = entry.value;
+        break;
+      case kDtRelrSz:
+      case kDtAndroidRelrSz:
+        relr_size = entry.value;
+        break;
+      case kDtRelrEnt:
+      case kDtAndroidRelrEnt:
+        relr_entry_size = entry.value;
+        break;
       default:
         break;
     }
@@ -393,6 +552,11 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       uint64_t value = 0;
       if (type == kRAarch64Relative) {
         value = image->load_bias_ + static_cast<uint64_t>(addend);
+      } else if (type == kRAarch64Irelative) {
+        image->ifunc_relocations_.push_back(GuestIfuncRelocation{
+            image->load_bias_ + relocation_offset,
+            image->load_bias_ + static_cast<uint64_t>(addend)});
+        continue;
       } else if (type == kRAarch64Abs64 || type == kRAarch64GlobDat ||
                  type == kRAarch64JumpSlot) {
         if (symbol_index >= symbols.size()) {
@@ -400,14 +564,39 @@ std::unique_ptr<ElfImage> ElfImage::Load(
           return false;
         }
         std::string name = symbol_name(symbol_index);
+        const bool symbol_is_ifunc =
+            (symbols[symbol_index].info & 0xFu) == kSttGnuIfunc ||
+            external_ifunc_symbols.find(name) !=
+                external_ifunc_symbols.end();
+        const auto [version, hidden] = symbol_version(symbol_index);
         auto defined = image->symbols_.find(name);
         if (defined != image->symbols_.end()) {
+          if (symbol_is_ifunc) {
+            image->ifunc_relocations_.push_back(GuestIfuncRelocation{
+                image->load_bias_ + relocation_offset,
+                defined->second.address + static_cast<uint64_t>(addend)});
+            continue;
+          }
           value = defined->second.address + static_cast<uint64_t>(addend);
         } else {
           auto external = external_symbols.find(name);
+          if (!version.empty()) {
+            external = external_symbols.find(
+                name + (hidden ? "@" : "@@") + version);
+          }
+          if (external == external_symbols.end()) {
+            external = external_symbols.find(name);
+          }
           if (external == external_symbols.end()) {
             if (error != nullptr) *error = "nativevm: unresolved symbol " + name;
             return false;
+          }
+          if (symbol_is_ifunc) {
+            image->ifunc_relocations_.push_back(GuestIfuncRelocation{
+                image->load_bias_ + relocation_offset,
+                external->second + static_cast<uint64_t>(addend)});
+            image->external_symbol_count_++;
+            continue;
           }
           value = external->second + static_cast<uint64_t>(addend);
           image->external_symbol_count_++;
@@ -427,8 +616,58 @@ std::unique_ptr<ElfImage> ElfImage::Load(
     return true;
   };
 
+  auto apply_relr = [&]() -> bool {
+    if (relr == 0 || relr_size == 0) return true;
+    if (relr_entry_size != sizeof(uint64_t) ||
+        relr_size % sizeof(uint64_t) != 0) {
+      if (error != nullptr) *error = "nativevm: invalid RELR table";
+      return false;
+    }
+    uint64_t next_offset = 0;
+    const uintptr_t table =
+        image->load_bias_ + static_cast<uintptr_t>(relr);
+    for (uint64_t relative = 0; relative < relr_size;
+         relative += sizeof(uint64_t)) {
+      uint64_t entry = 0;
+      if (!address_space.ReadU64(table + relative, &entry)) {
+        if (error != nullptr) *error = "nativevm: RELR outside image";
+        return false;
+      }
+      if ((entry & 1u) == 0) {
+        next_offset = entry;
+        uint64_t value = 0;
+        const uintptr_t target = image->load_bias_ + next_offset;
+        if (!address_space.ReadU64(target, &value) ||
+            !address_space.WriteU64(target,
+                                    value + image->load_bias_)) {
+          if (error != nullptr) {
+            *error = "nativevm: invalid RELR target";
+          }
+          return false;
+        }
+        next_offset += sizeof(uint64_t);
+        continue;
+      }
+      for (unsigned bit = 1; bit < 64; ++bit) {
+        next_offset += sizeof(uint64_t);
+        if ((entry & (uint64_t{1} << bit)) == 0) continue;
+        uint64_t value = 0;
+        const uintptr_t target = image->load_bias_ + next_offset;
+        if (!address_space.ReadU64(target, &value) ||
+            !address_space.WriteU64(target,
+                                    value + image->load_bias_)) {
+          if (error != nullptr) {
+            *error = "nativevm: invalid RELR bitmap target";
+          }
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
   if (!apply_relocations(rela, rela_size) ||
-      !apply_relocations(jmprel, jmprel_size)) {
+      !apply_relocations(jmprel, jmprel_size) || !apply_relr()) {
     return nullptr;
   }
 

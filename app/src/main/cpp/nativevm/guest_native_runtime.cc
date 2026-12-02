@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <utility>
 
 namespace dexvm::nativevm {
@@ -187,15 +188,23 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
   }
   const uint32_t generation = next_module_generation_;
   std::map<std::string, uint64_t> external = external_symbols_;
-  for (const auto& entry : exports_) external[entry.first] = entry.second.address;
+  std::set<std::string> external_ifuncs;
+  for (const auto& entry : exports_) {
+    external[entry.first] = entry.second.address;
+    if (entry.second.is_ifunc) external_ifuncs.insert(entry.first);
+  }
   std::unique_ptr<ElfImage> image =
       ElfImage::Load(address_space_, elf, guest_path, external, generation,
-                     &error);
+                     &error, external_ifuncs);
   if (image == nullptr) {
     result.error = std::move(error);
     return result;
   }
   if (!EnsureMainThread(&error)) {
+    result.error = std::move(error);
+    return result;
+  }
+  if (!ResolveIfuncs(*image, &error)) {
     result.error = std::move(error);
     return result;
   }
@@ -395,6 +404,77 @@ uint64_t GuestNativeRuntime::ResolveDlsym(uint64_t handle,
   return 0;
 }
 
+int64_t GuestNativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
+                                             A64Cpu& cpu,
+                                             std::string* error) {
+  if (callback == 0) {
+    if (error != nullptr) *error = "nativevm: dl_iterate_phdr null callback";
+    return -1;
+  }
+  for (const auto& module : modules_) {
+    uint64_t info_address = dl_phdr_infos_[module->base()];
+    if (info_address == 0) {
+      const uint64_t phdr_size =
+          module->program_headers().size() * sizeof(GuestProgramHeader);
+      info_address = AllocateGuest(64 + phdr_size, 8, error);
+      if (info_address == 0) return -1;
+      const uint64_t phdr_address = info_address + 64;
+      for (size_t index = 0; index < module->program_headers().size();
+           ++index) {
+        const GuestProgramHeader& source =
+            module->program_headers()[index];
+        const uint64_t target =
+            phdr_address + index * sizeof(GuestProgramHeader);
+        if (!address_space_.WriteU32(target, source.type) ||
+            !address_space_.WriteU32(target + 4, source.flags) ||
+            !address_space_.WriteU64(target + 8, source.offset) ||
+            !address_space_.WriteU64(target + 16, source.vaddr) ||
+            !address_space_.WriteU64(target + 24, source.paddr) ||
+            !address_space_.WriteU64(target + 32, source.filesz) ||
+            !address_space_.WriteU64(target + 40, source.memsz) ||
+            !address_space_.WriteU64(target + 48, source.align)) {
+          if (error != nullptr) {
+            *error = "nativevm: dl_iterate_phdr program-header fault";
+          }
+          return -1;
+        }
+      }
+      uint64_t path = path_strings_[module->base()];
+      if (path == 0) {
+        path = AllocateGuestString(module->guest_path(), error);
+        if (path == 0) return -1;
+        path_strings_[module->base()] = path;
+      }
+      if (!address_space_.WriteU64(info_address, module->base()) ||
+          !address_space_.WriteU64(info_address + 8, path) ||
+          !address_space_.WriteU64(info_address + 16, phdr_address) ||
+          !address_space_.WriteU16(
+              info_address + 24,
+              static_cast<uint16_t>(module->program_headers().size())) ||
+          !address_space_.WriteU64(info_address + 32, modules_.size()) ||
+          !address_space_.WriteU64(info_address + 40, 0) ||
+          !address_space_.WriteU64(info_address + 48, 0) ||
+          !address_space_.WriteU64(info_address + 56, 0)) {
+        if (error != nullptr) {
+          *error = "nativevm: dl_iterate_phdr info fault";
+        }
+        return -1;
+      }
+      dl_phdr_infos_[module->base()] = info_address;
+    }
+    A64CallResult called =
+        cpu.CallNested(callback, {info_address, 64, data});
+    if (!called.ok) {
+      if (error != nullptr) *error = called.error;
+      return -1;
+    }
+    if (called.value != 0) {
+      return static_cast<int64_t>(called.value);
+    }
+  }
+  return static_cast<int64_t>(modules_.size());
+}
+
 bool GuestNativeRuntime::SetGuestPageSize(uint32_t page_size,
                                           std::string* error) {
   if (page_size != 4096 && page_size != 16384 && page_size != 65536) {
@@ -459,6 +539,36 @@ bool GuestNativeRuntime::EnsureMainThread(std::string* error) {
   if (main_thread_ != nullptr) return true;
   main_thread_ = threads_->CreateMain(error);
   return main_thread_ != nullptr;
+}
+
+bool GuestNativeRuntime::ResolveIfuncs(ElfImage& image, std::string* error) {
+  GuestThread* current = threads_->Current();
+  for (const GuestIfuncRelocation& relocation :
+       image.ifunc_relocations()) {
+    A64CallResult resolver;
+    if (current != nullptr) {
+      resolver = current->cpu().CallNested(relocation.resolver, {});
+    } else {
+      GuestThreadResult run =
+          threads_->Run(main_thread_, relocation.resolver, {});
+      resolver.ok = run.ok;
+      resolver.value = run.value;
+      resolver.error = std::move(run.error);
+    }
+    if (!resolver.ok) {
+      if (error != nullptr) {
+        *error = "nativevm: IFUNC resolver failed: " + resolver.error;
+      }
+      return false;
+    }
+    if (!address_space_.WriteU64(relocation.target, resolver.value)) {
+      if (error != nullptr) {
+        *error = "nativevm: IFUNC target outside image";
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
@@ -1602,6 +1712,10 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "dlclose") {
     dl_error_ = 0;
     return set_result(0);
+  }
+  if (name == "dl_iterate_phdr") {
+    return set_result(static_cast<uint64_t>(ResolveDlIterate(
+        cpu.ReadX(0), cpu.ReadX(1), cpu, error)));
   }
   if (name == "dlerror") {
     const uint64_t error = dl_error_;

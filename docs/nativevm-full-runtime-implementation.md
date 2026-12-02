@@ -8,8 +8,9 @@
 > P1 的功能语义与 target native 探针已完成；剩余是可恢复 carrier pool 和真实
 > priority inheritance 调度的性能级深化，不阻塞当前 Guest pthread 正确性。
 > P2 常用 syscall/FD/mmap、Guest `svc #0`、4/16/64 KB Guest page policy 和
-> Guest `dlopen/dlsym/dlerror` 已接入；完整 VFS、符号版本/IFUNC/RELR 与
-> `dl_iterate_phdr` 仍在继续。
+> Guest `dlopen/dlsym/dlerror/dl_iterate_phdr` 已接入；符号版本、外部 IFUNC、
+> packed RELR 和模块 program-header 元数据已完成。完整 VFS、共享文件映射、
+> Android packed REL/RELA 与 unload 仍在继续。
 > 日期：2026-12-02
 > 当前基线：[current-status.md](current-status.md)  
 > 目标：在现有 Guest Native VM 首版上实现完整 Bionic ABI、pthread/TLS、
@@ -396,7 +397,7 @@ android.* Java framework
 | `libvulkan.so` | 233 |
 | `libbinder_ndk.so` | 148 |
 
-当前 target APK 的两个 arm64 `.so` 实测合计只有 **81 个去重 undefined
+当前 target APK 的四个 arm64 `.so` 实测合计只有 **82 个去重 undefined
 symbols**：
 
 ```text
@@ -417,7 +418,7 @@ libhardened_fixture.so
 
 | 层级 | 目标 | 说明 |
 | --- | --- | --- |
-| T0 target closure | 81 个实际 undefined symbols | 先让 target R8-R13 闭环 |
+| T0 target closure | 82 个实际 undefined symbols | 先让 target R8-R13 闭环 |
 | T1 common NDK ABI | 常用 libc/libm/libdl/pthread/NDK 平台库 | 跑普通商业 SDK |
 | T2 full export ABI | public API/version manifest 全量 | 完整平台兼容 |
 
@@ -1448,8 +1449,8 @@ NDK stub API                            35
 device                                  emulator-5554 API 37
 JNIEnv slots                            233 (4 reserved + 229 callable)
 JavaVM slots                            8 (3 reserved + 5 callable)
-target arm64 modules                    2
-target unique undefined symbols         81
+target arm64 modules                    4
+target unique undefined symbols         82
 target unresolved symbols               0
 target LOAD alignment                   0x4000
 target instructions                     34,853
@@ -1531,20 +1532,25 @@ mmap/mprotect/munmap                 PASS
 Guest dlopen/dlsym/dlerror           PASS
 target native syscall probe          PASS (589)
 A64 CCMP/CNT/UADDLV/FMOV             PASS
+Guest dl_iterate_phdr                PASS
+ELF symbol versions                  PASS
+external IFUNC resolver              PASS
+packed RELR                          PASS
+target RELR/IFUNC probe              PASS (590)
 ```
 
 当前 syscall 表覆盖 `openat/read/write/close/lseek/pread/pwrite/fstat/
 newfstatat/mmap/mprotect/munmap/pipe2/dup/dup3/fcntl/clock_gettime/getrandom/
 memfd_create/ftruncate/getpid/gettid/futex/exit` 等常用路径。文件映射当前为
 private copy-on-read，`MAP_SHARED` 文件映射仍返回 `ENODEV`；完整 Guest VFS、
-版本符号、IFUNC/RELR、`dl_iterate_phdr` 和 unload 属于后续 P2 收口项。
+Android packed REL/RELA、TLS segment 和 module unload 属于后续 P2 收口项。
 
 交付：
 
 - SyscallDispatcher；
 - FD/VFS/Futex/mmap；
 - Bionic symbol manifest；
-- 当前 target 两个 `.so` 的 81 个 undefined symbols T0 closure；
+- 当前 target 四个 `.so` 的 82 个 undefined symbols T0 closure；
 - Guest module dependency graph 和 dlopen/dlsym/dladdr。
 - 4 KB/16 KB page policy 和 Guest API struct layout。
 

@@ -50,6 +50,9 @@ public final class HardenedNativeFixture {
     /** Guest syscall、FD、mmap 与 Guest dlopen/dlsym 探针。 */
     public static native int nativeSyscallProbe();
 
+    /** Packed RELR + IFUNC target module probe. */
+    public static native int nativeAdvancedProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -162,5 +165,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndRegister();
         int result = nativeSyscallProbe();
         return result == 589 ? 589 : result;
+    }
+
+    /** packed RELR + IFUNC resolver 全通过 -> 590。 */
+    public static int probeAdvanced() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAdvanced();
+        int result = nativeAdvancedProbe();
+        return result == 590 ? 590 : result;
     }
 }

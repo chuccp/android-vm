@@ -83,10 +83,13 @@ class GuestNativeRuntime {
   bool HandleExternal(uint64_t token, A64Cpu& cpu, std::string* error);
   bool HandleGuestSyscall(A64Cpu& cpu, std::string* error);
   bool EnsureMainThread(std::string* error);
+  bool ResolveIfuncs(ElfImage& image, std::string* error);
   uint64_t AllocateGuest(size_t size, size_t alignment, std::string* error);
   uint64_t AllocateGuestString(const std::string& value, std::string* error);
   uint64_t ResolveDlopen(uint64_t path_address, int flags);
   uint64_t ResolveDlsym(uint64_t handle, uint64_t name_address);
+  int64_t ResolveDlIterate(uint64_t callback, uint64_t data,
+                           A64Cpu& cpu, std::string* error);
   bool ResolveGuestRam(uint64_t address, uint64_t* begin, uint64_t* end) const;
   uint64_t GuestCStringLength(uint64_t address) const;
   bool RunThreadKeyDestructors(GuestThread& thread, A64Cpu& cpu,
@@ -104,6 +107,7 @@ class GuestNativeRuntime {
   std::map<uint64_t, uint64_t> path_strings_;
   std::map<std::string, uint64_t> dl_handles_;
   std::map<uint64_t, uint64_t> dl_handle_modules_;
+  std::map<uint64_t, uint64_t> dl_phdr_infos_;
   GuestLibraryLoader guest_library_loader_;
   std::mutex pthread_key_mutex_;
   std::map<uint32_t, uint64_t> pthread_key_destructors_;

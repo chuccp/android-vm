@@ -280,6 +280,10 @@ bool GuestAddressSpace::ReadU64(uintptr_t address, uint64_t* out) const {
   return Read(address, out, sizeof(*out));
 }
 
+bool GuestAddressSpace::WriteU16(uintptr_t address, uint16_t value) {
+  return Write(address, &value, sizeof(value));
+}
+
 bool GuestAddressSpace::WriteU32(uintptr_t address, uint32_t value) {
   return Write(address, &value, sizeof(value));
 }
