@@ -61,6 +61,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -76,6 +77,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -91,6 +93,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -119,6 +122,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/tests/nativevm/runtime_pthread_smoke.cc" \
@@ -132,6 +136,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -147,6 +152,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -162,6 +168,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -177,6 +184,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -192,6 +200,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -207,12 +216,29 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/signal_load_smoke.cc" \
   -o "$OUT/signal_load_smoke"
+
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/guest_syscall.cc" \
+  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/tests/nativevm/guest_format_smoke.cc" \
+  -o "$OUT/guest_format_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
@@ -328,6 +354,9 @@ echo "==== Guest signal handler / mask / pending ===="
 
 echo "==== target Guest signal module ===="
 "$OUT/signal_load_smoke" "$SIGNAL_LIBRARY"
+
+echo "==== Guest printf/varargs/format ===="
+"$OUT/guest_format_smoke"
 
 echo "==== guest futex queue/requeue/wake-op ===="
 "$OUT/futex_queue_smoke"

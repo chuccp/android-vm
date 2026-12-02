@@ -101,6 +101,25 @@ int main() {
   pass &= Check(ccmp.ok && ccmp.value == 1,
                 "CCMP updates flags without writing a destination");
 
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0xB204C7E8u,  // orr x8, xzr, #0x3030303030303030
+          0xAA0803E0u,  // mov x0, x8
+          0xD65F03C0u,  // ret
+      }),
+      "logical immediate fixture written");
+  A64CallResult logical_immediate = cpu.Call(base, {});
+  if (!logical_immediate.ok ||
+      logical_immediate.value != 0x3030303030303030ULL) {
+    std::cerr << "logical immediate: ok=" << logical_immediate.ok
+              << " value=0x" << std::hex << logical_immediate.value
+              << std::dec << " error=" << logical_immediate.error << "\n";
+  }
+  pass &= Check(logical_immediate.ok &&
+                    logical_immediate.value ==
+                        0x3030303030303030ULL,
+                "ORR decodes a repeated logical-immediate pattern");
+
   cpu.SetSyscallHandler(
       [](A64Cpu& syscall_cpu, std::string*) {
         syscall_cpu.SetReturnValue(77);
@@ -127,6 +146,37 @@ int main() {
   A64CallResult fmov = cpu.Call(base, {});
   pass &= Check(fmov.ok && fmov.value == 42,
                 "FMOV transfers scalar values between GPR and D registers");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x1E6F1000u,  // fmov d0, #1.5
+          0x9E660000u,  // fmov x0, d0
+          0xD65F03C0u,  // ret
+      }),
+      "FMOV double-immediate fixture written");
+  A64CallResult fmov_double_immediate = cpu.Call(base, {});
+  if (!fmov_double_immediate.ok ||
+      fmov_double_immediate.value != 0x3FF8000000000000ULL) {
+    std::cerr << "fmov double immediate: ok=" << fmov_double_immediate.ok
+              << " value=0x" << std::hex << fmov_double_immediate.value
+              << std::dec << " error=" << fmov_double_immediate.error << "\n";
+  }
+  pass &= Check(fmov_double_immediate.ok &&
+                    fmov_double_immediate.value ==
+                        0x3FF8000000000000ULL,
+                "FMOV expands a double-precision immediate");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x1E2F1000u,  // fmov s0, #1.5
+          0x1E260000u,  // fmov w0, s0
+          0xD65F03C0u,  // ret
+      }),
+      "FMOV single-immediate fixture written");
+  A64CallResult fmov_single_immediate = cpu.Call(base, {});
+  pass &= Check(fmov_single_immediate.ok &&
+                    fmov_single_immediate.value == 0x3FC00000u,
+                "FMOV expands a single-precision immediate");
 
   pass &= Check(
       WriteProgram(&memory, base, {

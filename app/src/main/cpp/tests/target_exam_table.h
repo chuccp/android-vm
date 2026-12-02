@@ -227,6 +227,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      594, "nativeJniBehaviorProbe JNI method/array/string dispatch"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeSignal", nullptr, nullptr, 0, 0, "I", true,
      595, "nativeSignalProbe raise/pthread_kill/SIGILL + Guest ucontext"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeFormat", nullptr, nullptr, 0, 0, "I", true,
+     596, "nativeFormatProbe snprintf/vsnprintf/vasprintf/log"},
 };
 
 inline constexpr int kTargetExamProbeCount =

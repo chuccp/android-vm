@@ -18,7 +18,7 @@ R4 I/O / network                7/7  PASS
 R5 third-party libraries       16/16 PASS
 R6 Android framework            6/6  PASS
 R7 resources/media/first frame  3/3  PASS
-R8 hardened JNI                 16/16 PASS
+R8 hardened JNI                 17/17 PASS
 Total                           8/8 rounds ALL GREEN
 ```
 
@@ -115,7 +115,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
-| `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、95 undefined、0 unresolved |
+| `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、96 undefined、0 unresolved |
 | target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
@@ -153,7 +153,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   `DTPMOD64/DTPREL64/TPREL64/TLSDESC`、`__tls_get_addr`、动态 TLS
   descriptor resolver、`DT_FINI/DT_FINI_ARRAY`、`__cxa_atexit/__cxa_finalize`
   和模块 TLS 注销已通过 host 与设备探针。target `nativeTlsProbe` 返回 592；
-  R8 为 16/16。完整 VFS 权限模型仍未完成。
+  R8 为 17/17。完整 VFS 权限模型仍未完成。
 - P3 JNI ABI 基础设施已接入：229 个 JNIEnv callable 槽和 5 个 JavaVM
   callable 槽全部自动安装为 Guest token，不再出现空槽或宿主函数指针；
   Guest A64 已实测调用 `GetVersion`、JavaVM `GetEnv`。行为层已接入
@@ -161,11 +161,21 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   elements/region/critical、引用/异常、Monitor 和 DirectBuffer；target
   `nativeJniBehaviorProbe` 已在设备上完成静态方法、int 数组和 UTF 字符串往返。
   完整浮点 varargs ABI、monitor 并发压力和所有边界诊断仍在继续。
+- P3 Bionic 格式化面已接入：`snprintf/vsnprintf/sprintf/vsprintf`、
+  fortified `*_chk` 入口、`fprintf/vfprintf/vasprintf`、Android log 与
+  Guest syslog 共用独立的 AArch64 varargs/format 模块。target
+  `nativeFormatProbe` 覆盖直接寄存器参数、Guest `va_list`、动态分配和
+  `__android_log_print`，返回 596。常见整型、字符串、字符、指针、浮点、
+  动态宽度/精度和 `%n` 已覆盖；位置参数与 `%ls` 等扩展格式仍会明确失败。
 - P5 解释器 SMC 已接入：Guest 地址空间写操作和 `mprotect/unmap/__clear_cache`
   推进 per-range code epoch；`LSLV/LSRV/ASRV/RORV`、UBFM、`MRS CTR_EL0`、
   `DC CVAU`、`IC IVAU`、cache barrier 和 A64 HINT（含 `YIELD`/`WFE`/
   `WFI`/`SEV`）已支持。target
   `nativeSmcProbe` 覆盖指令覆写并返回 593。
+- P5 编译器常量路径已补齐：修正 AArch64 logical-immediate 的 element-size
+  解码，支持 `FMOV S/D` 立即数和常用 HINT；新增重复位模式、单/双精度立即数
+  和链式 `CCMP` 回归。该缺陷此前会把 `0x30303030...` 错解为
+  `0x33333333...`，并影响真实 C++ `.so` 的字符串/格式比较。
 - P4 Guest signal 基础已接入：每线程 blocked/pending mask、signal action 表、
   `sigaction/signal/sigprocmask/pthread_sigmask/raise/kill/tgkill/pthread_kill`、
   `sigpending/sigwait/sigtimedwait`、sigset 操作、`sigaltstack` 和

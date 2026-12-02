@@ -44,14 +44,11 @@ bool DecodeLogicalImmediate(uint32_t n, uint32_t immr, uint32_t imms,
       break;
     }
   }
-  if (length < 1) return false;
-  const unsigned levels = static_cast<unsigned>(length - 1);
-  if (levels > 6) return false;
-  const uint32_t level_mask =
-      levels == 0 ? 0 : (1u << levels) - 1u;
+  if (length < 1 || length > 6) return false;
+  const unsigned element_bits = 1u << length;
+  const uint32_t level_mask = element_bits - 1u;
   const uint32_t s = imms & level_mask;
   const uint32_t r = immr & level_mask;
-  const unsigned element_bits = 1u << levels;
   if (element_bits > bits || s == level_mask) return false;
   uint64_t element =
       s + 1 >= 64 ? std::numeric_limits<uint64_t>::max() : (1ULL << (s + 1)) - 1;
@@ -66,6 +63,25 @@ bool DecodeLogicalImmediate(uint32_t n, uint32_t immr, uint32_t imms,
 
 bool Is64(uint32_t instruction) {
   return (instruction & 0x80000000u) != 0;
+}
+
+uint64_t ExpandFpImmediate(uint32_t imm8, bool double_precision) {
+  const uint64_t sign = (imm8 >> 7) & 1u;
+  const uint64_t exponent_high = (~(imm8 >> 6)) & 1u;
+  const uint64_t repeated = (imm8 >> 6) & 1u;
+  const uint64_t exponent_mid = (imm8 >> 4) & 0x3u;
+  const uint64_t fraction = static_cast<uint64_t>(imm8 & 0xFu) << 48;
+  if (double_precision) {
+    const uint64_t exponent =
+        (exponent_high << 10) | (repeated ? 0xFFull : 0) |
+        (exponent_mid << 8);
+    return (sign << 63) | (exponent << 52) | fraction;
+  }
+  const uint64_t exponent =
+      (exponent_high << 7) | (repeated ? 0x1Full : 0) |
+      (exponent_mid << 5);
+  return ((sign << 31) | (exponent << 23) | (fraction >> 29)) &
+         0xFFFFFFFFu;
 }
 
 }  // namespace
@@ -255,11 +271,13 @@ bool A64Cpu::Step(std::string* error) {
   static const bool trace = std::getenv("DEXVM_A64_TRACE") != nullptr;
   if (trace) {
     std::fprintf(stderr,
-                 "A64 pc=0x%llx sp=0x%llx x0=0x%llx x30=0x%llx insn=0x%08x\n",
+                 "A64 pc=0x%llx sp=0x%llx x0=0x%llx x30=0x%llx "
+                 "nzcv=0x%x insn=0x%08x\n",
                  static_cast<unsigned long long>(context_.pc),
                  static_cast<unsigned long long>(context_.sp),
                  static_cast<unsigned long long>(ReadX(0)),
-                 static_cast<unsigned long long>(ReadX(30)), instruction);
+                 static_cast<unsigned long long>(ReadX(30)), context_.nzcv,
+                 instruction);
   }
 
   if ((instruction & 0xFFE0001Fu) == 0xD4000001u) {
@@ -314,6 +332,24 @@ bool A64Cpu::Step(std::string* error) {
       uint64_t value = 0;
       std::memcpy(&value, context_.vector[high_register], width);
       WriteZ(low_register, value, double_width);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xFF201FE0u) == 0x1E201000u) {
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const unsigned precision = (instruction >> 22) & 0x3u;
+    const uint32_t imm8 = (instruction >> 13) & 0xFFu;
+    if (precision == 0) {
+      const uint32_t bits =
+          static_cast<uint32_t>(ExpandFpImmediate(imm8, false));
+      std::memcpy(context_.vector[destination], &bits, sizeof(bits));
+    } else if (precision == 1) {
+      const uint64_t bits = ExpandFpImmediate(imm8, true);
+      std::memcpy(context_.vector[destination], &bits, sizeof(bits));
+    } else {
+      if (error != nullptr) *error = "nativevm: unsupported FMOV immediate";
+      return false;
     }
     context_.pc += 4;
     return true;

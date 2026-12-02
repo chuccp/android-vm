@@ -250,6 +250,18 @@ bool GuestAddressSpace::IsWritable(uintptr_t address, size_t size) const {
   return IsWritableLocked(address, size);
 }
 
+size_t GuestAddressSpace::WritableBytesFrom(uintptr_t address) const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  for (const GuestRange& range : ranges_) {
+    if (address < range.begin || address >= range.end ||
+        (range.protection & PROT_WRITE) == 0) {
+      continue;
+    }
+    return static_cast<size_t>(range.end - address);
+  }
+  return 0;
+}
+
 bool GuestAddressSpace::IsWritableLocked(uintptr_t address, size_t size) const {
   if (size == 0 || AddOverflows(address, size)) return false;
   const uintptr_t end = address + size;

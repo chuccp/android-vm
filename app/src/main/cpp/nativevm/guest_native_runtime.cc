@@ -3,9 +3,14 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 #include <cerrno>
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,8 +18,22 @@
 #include <set>
 #include <utility>
 
+#include "nativevm/guest_format.h"
+
 namespace dexvm::nativevm {
 namespace {
+
+int EmitGuestLog(int priority, const std::string& tag,
+                 const std::string& message) {
+#if defined(__ANDROID__)
+  return __android_log_write(priority, tag.c_str(), message.c_str());
+#else
+  std::fprintf(stderr, "[guest:%d:%s] %s\n", priority, tag.c_str(),
+               message.c_str());
+  return static_cast<int>(
+      std::min<size_t>(message.size(), static_cast<size_t>(INT_MAX)));
+#endif
+}
 
 }  // namespace
 
@@ -46,7 +65,8 @@ GuestNativeRuntime::GuestNativeRuntime()
       "__cxa_finalize",       "__cxa_atexit",      "__register_atfork",
       "dlopen",               "dlsym",             "dlclose",
       "dlerror",              "dladdr",            "dl_iterate_phdr",
-      "__android_log_print",
+      "__android_log_print",  "__android_log_write", "__android_log_vprint",
+      "__android_log_assert", "__android_log_buf_print",
       "__stack_chk_fail",     "fopen",             "fgets",
       "strtol",               "fclose",            "getpid",
       "__sF",
@@ -57,6 +77,9 @@ GuestNativeRuntime::GuestNativeRuntime()
       "abort",                "malloc",            "free",
       "posix_memalign",       "realloc",           "memcmp",
       "memmove",              "memchr",            "snprintf",
+      "vsnprintf",            "sprintf",           "vsprintf",
+      "__snprintf_chk",       "__vsnprintf_chk",   "__sprintf_chk",
+      "__vsprintf_chk",
       "read",                 "write",             "open",
       "openat",               "close",             "lseek",
       "__clear_cache",
@@ -159,7 +182,10 @@ uint64_t GuestNativeRuntime::AllocateGuest(size_t size, size_t alignment,
       GuestMemoryKind::kHeap);
   if (allocation == nullptr) return 0;
   const uint64_t address = reinterpret_cast<uint64_t>(allocation);
-  allocations_[address] = mapped_size;
+  {
+    std::lock_guard<std::mutex> lock(allocation_mutex_);
+    allocations_[address] = mapped_size;
+  }
   return address;
 }
 
@@ -783,6 +809,14 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     return set_result(UINT64_MAX);
   };
+  auto raise_guest_abort = [&]() {
+    if (signals_ != nullptr && current_thread != nullptr &&
+        !signals_->Deliver(6, current_thread, cpu, error)) {
+      return false;
+    }
+    cpu.RequestThreadExit(128 + 6);
+    return true;
+  };
   auto dispatch_guest_syscall =
       [&](uint64_t number, const GuestSyscallDispatcher::Arguments& arguments,
           bool libc_abi) {
@@ -811,6 +845,83 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       value.clear();
     }
     return value;
+  };
+  auto guest_file = [&](uint64_t address) -> FILE* {
+    FILE* file = reinterpret_cast<FILE*>(address);
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    return guest_files_.find(file) == guest_files_.end() ? nullptr : file;
+  };
+  auto discard_allocation = [&](uint64_t address) {
+    size_t size = 0;
+    {
+      std::lock_guard<std::mutex> lock(allocation_mutex_);
+      auto allocation = allocations_.find(address);
+      if (allocation == allocations_.end()) return;
+      size = allocation->second;
+      allocations_.erase(allocation);
+    }
+    std::string ignored;
+    address_space_.Unmap(address, size, &ignored);
+  };
+  auto format_from_registers = [&](uint64_t format_address,
+                                   unsigned first_gp_register,
+                                   std::string* output) {
+    std::string format;
+    if (!ReadGuestCString(address_space_, format_address, 1u << 20, &format,
+                          error)) {
+      return false;
+    }
+    GuestVarargReader arguments = GuestVarargReader::FromRegisters(
+        cpu, address_space_, first_gp_register);
+    GuestFormatOutput formatted = FormatGuestString(arguments, format);
+    if (!formatted.ok) {
+      if (error != nullptr) *error = std::move(formatted.error);
+      return false;
+    }
+    *output = std::move(formatted.text);
+    return true;
+  };
+  auto format_from_va_list = [&](uint64_t format_address,
+                                 uint64_t va_list_address,
+                                 std::string* output) {
+    std::string format;
+    if (!ReadGuestCString(address_space_, format_address, 1u << 20, &format,
+                          error)) {
+      return false;
+    }
+    GuestVarargReader arguments = GuestVarargReader::FromVaList(
+        cpu, address_space_, va_list_address);
+    GuestFormatOutput formatted = FormatGuestString(arguments, format);
+    if (!formatted.ok) {
+      if (error != nullptr) *error = std::move(formatted.error);
+      return false;
+    }
+    *output = std::move(formatted.text);
+    return true;
+  };
+  auto store_formatted = [&](uint64_t destination, uint64_t capacity,
+                             bool bounded, const std::string& text,
+                             uint64_t* result) {
+    if (bounded && capacity == 0) {
+      *result = static_cast<uint64_t>(
+          std::min<size_t>(text.size(), static_cast<size_t>(INT_MAX)));
+      return true;
+    }
+    size_t writable = address_space_.WritableBytesFrom(destination);
+    if (bounded && capacity - 1 < writable) writable = capacity - 1;
+    if (writable > text.size()) writable = text.size();
+    if (writable != 0 &&
+        !address_space_.Write(destination, text.data(), writable)) {
+      if (error != nullptr) *error = "nativevm: formatted output fault";
+      return false;
+    }
+    if (!address_space_.WriteU8(destination + writable, 0)) {
+      if (error != nullptr) *error = "nativevm: formatted NUL terminator fault";
+      return false;
+    }
+    *result = static_cast<uint64_t>(
+        std::min<size_t>(text.size(), static_cast<size_t>(INT_MAX)));
+    return true;
   };
   auto read_deadline = [&](uint64_t timespec_address) {
     uint64_t seconds = 0;
@@ -926,12 +1037,61 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     return set_result(0);
   }
-  if (name == "__register_atfork" || name == "__android_log_print" ||
-      name == "openlog" || name == "syslog" || name == "closelog" ||
-      name == "android_set_abort_message" || name == "fflush") {
+  if (name == "__register_atfork" || name == "openlog" ||
+      name == "closelog") {
     return set_result(0);
   }
   if (name == "getpid") return set_result(static_cast<uint64_t>(::getpid()));
+  if (name == "__android_log_print") {
+    const std::string tag = read_string(cpu.ReadX(1));
+    std::string message;
+    if (!format_from_registers(cpu.ReadX(2), 3, &message)) return false;
+    return set_result(static_cast<uint64_t>(
+        EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message)));
+  }
+  if (name == "__android_log_write") {
+    const std::string tag = read_string(cpu.ReadX(1));
+    const std::string message = read_string(cpu.ReadX(2));
+    return set_result(static_cast<uint64_t>(
+        EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message)));
+  }
+  if (name == "__android_log_vprint") {
+    const std::string tag = read_string(cpu.ReadX(1));
+    std::string message;
+    if (!format_from_va_list(cpu.ReadX(2), cpu.ReadX(3), &message)) {
+      return false;
+    }
+    return set_result(static_cast<uint64_t>(
+        EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message)));
+  }
+  if (name == "__android_log_buf_print") {
+    const std::string tag = read_string(cpu.ReadX(2));
+    std::string message;
+    if (!format_from_registers(cpu.ReadX(3), 4, &message)) return false;
+    return set_result(static_cast<uint64_t>(
+        EmitGuestLog(static_cast<int>(cpu.ReadX(1)), tag, message)));
+  }
+  if (name == "__android_log_assert") {
+    const std::string tag = read_string(cpu.ReadX(1));
+    std::string message;
+    if (!format_from_registers(cpu.ReadX(2), 3, &message)) return false;
+    EmitGuestLog(7, tag, message);
+    return raise_guest_abort();
+  }
+  if (name == "android_set_abort_message") {
+    EmitGuestLog(7, "GuestAbort", read_string(cpu.ReadX(0)));
+    return set_result(0);
+  }
+  if (name == "syslog") {
+    std::string message;
+    if (!format_from_registers(cpu.ReadX(1), 2, &message)) return false;
+    const int severity = static_cast<int>(cpu.ReadX(0)) & 0x7;
+    const int android_priority =
+        severity <= 3 ? 6 : severity == 4 ? 5 : severity < 7 ? 4 : 3;
+    return set_result(static_cast<uint64_t>(
+        EmitGuestLog(android_priority, "GuestSyslog", message)));
+  }
+  if (name == "abort") return raise_guest_abort();
   if (name == "jni:GetEnv") {
     const uint64_t out = cpu.ReadX(1);
     const uint64_t env = current_thread == nullptr
@@ -1039,39 +1199,62 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "realloc") {
     const uint64_t old_address = cpu.ReadX(0);
     const uint64_t new_size = cpu.ReadX(1);
+    size_t old_size = 0;
+    {
+      std::lock_guard<std::mutex> lock(allocation_mutex_);
+      auto old = allocations_.find(old_address);
+      if (old != allocations_.end()) old_size = old->second;
+    }
     uint64_t new_address = AllocateGuest(new_size, 16, error);
     if (new_address == 0) return set_result(0);
-    auto old = allocations_.find(old_address);
-    if (old != allocations_.end()) {
-      const uint64_t copy_size = std::min<uint64_t>(old->second, new_size);
+    if (old_size != 0) {
+      const uint64_t copy_size = std::min<uint64_t>(old_size, new_size);
       if (copy_size != 0 &&
           !address_space_.Read(old_address, reinterpret_cast<void*>(new_address),
                                static_cast<size_t>(copy_size))) {
+        discard_allocation(new_address);
         if (error != nullptr) *error = "nativevm: realloc copy fault";
         return false;
       }
+      std::string ignored;
+      address_space_.Unmap(old_address, old_size, &ignored);
+      std::lock_guard<std::mutex> lock(allocation_mutex_);
+      allocations_.erase(old_address);
     }
     return set_result(new_address);
   }
-  if (name == "free") return set_result(0);
+  if (name == "free") {
+    discard_allocation(cpu.ReadX(0));
+    return set_result(0);
+  }
   if (name == "posix_memalign") {
     const uint64_t out = cpu.ReadX(0);
     const uint64_t address =
         AllocateGuest(cpu.ReadX(2), static_cast<size_t>(cpu.ReadX(1)), error);
-    if (address == 0 || !address_space_.WriteU64(out, address)) {
+    if (address == 0) {
       return set_result(static_cast<uint64_t>(ENOMEM));
+    }
+    if (out == 0 || !address_space_.WriteU64(out, address)) {
+      discard_allocation(address);
+      return set_result(static_cast<uint64_t>(EFAULT));
     }
     return set_result(0);
   }
   if (name == "fopen") {
     const std::string path = read_string(cpu.ReadX(0));
     const std::string mode = read_string(cpu.ReadX(1));
-    return set_result(reinterpret_cast<uint64_t>(std::fopen(path.c_str(), mode.c_str())));
+    FILE* file = std::fopen(path.c_str(), mode.c_str());
+    if (file != nullptr) {
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      guest_files_.insert(file);
+    }
+    return set_result(reinterpret_cast<uint64_t>(file));
   }
   if (name == "fgets") {
     const uint64_t buffer = cpu.ReadX(0);
     const int count = static_cast<int>(cpu.ReadX(1));
-    FILE* file = reinterpret_cast<FILE*>(cpu.ReadX(2));
+    FILE* file = guest_file(cpu.ReadX(2));
+    if (file == nullptr) return set_result(0);
     if (!address_space_.IsWritable(buffer, count)) {
       if (error != nullptr) *error = "nativevm: fgets memory fault";
       return false;
@@ -1081,8 +1264,13 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(result != nullptr ? buffer : 0);
   }
   if (name == "fclose") {
-    return set_result(static_cast<uint64_t>(std::fclose(
-        reinterpret_cast<FILE*>(cpu.ReadX(0)))));
+    FILE* file = guest_file(cpu.ReadX(0));
+    if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
+    {
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      guest_files_.erase(file);
+    }
+    return set_result(static_cast<uint64_t>(std::fclose(file)));
   }
   if (name == "strtol") {
     const std::string text = read_string(cpu.ReadX(0));
@@ -1090,20 +1278,120 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         std::strtol(text.c_str(), nullptr, static_cast<int>(cpu.ReadX(2)))));
   }
   if (name == "fwrite") {
-    FILE* file = reinterpret_cast<FILE*>(cpu.ReadX(3));
+    FILE* file = guest_file(cpu.ReadX(3));
+    if (file == nullptr) return set_result(0);
     return set_result(std::fwrite(reinterpret_cast<const void*>(cpu.ReadX(0)),
                                   cpu.ReadX(1), cpu.ReadX(2), file));
   }
   if (name == "fputc") {
+    FILE* file = guest_file(cpu.ReadX(1));
+    if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
     return set_result(static_cast<uint64_t>(std::fputc(
-        static_cast<int>(cpu.ReadX(0)), reinterpret_cast<FILE*>(cpu.ReadX(1)))));
+        static_cast<int>(cpu.ReadX(0)), file)));
   }
   if (name == "fflush") {
-    return set_result(0);
+    const uint64_t address = cpu.ReadX(0);
+    FILE* file = address == 0 ? nullptr : guest_file(address);
+    if (address != 0 && file == nullptr) {
+      return set_result(static_cast<uint64_t>(-1LL));
+    }
+    return set_result(static_cast<uint64_t>(
+        std::fflush(file)));
   }
-  if (name == "snprintf" || name == "fprintf" || name == "vfprintf" ||
-      name == "vasprintf") {
-    return set_result(0);
+  if (name == "snprintf" || name == "__snprintf_chk") {
+    const uint64_t format_address =
+        name == "snprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
+    const unsigned first_gp = name == "snprintf" ? 3 : 5;
+    std::string formatted;
+    uint64_t result = 0;
+    if (!format_from_registers(format_address, first_gp, &formatted) ||
+        !store_formatted(cpu.ReadX(0), cpu.ReadX(1), true, formatted,
+                         &result)) {
+      return false;
+    }
+    return set_result(result);
+  }
+  if (name == "vsnprintf" || name == "__vsnprintf_chk") {
+    const uint64_t format_address =
+        name == "vsnprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
+    const uint64_t va_list_address =
+        name == "vsnprintf" ? cpu.ReadX(3) : cpu.ReadX(5);
+    std::string formatted;
+    uint64_t result = 0;
+    if (!format_from_va_list(format_address, va_list_address, &formatted) ||
+        !store_formatted(cpu.ReadX(0), cpu.ReadX(1), true, formatted,
+                         &result)) {
+      return false;
+    }
+    return set_result(result);
+  }
+  if (name == "sprintf" || name == "__sprintf_chk") {
+    const uint64_t format_address =
+        name == "sprintf" ? cpu.ReadX(1) : cpu.ReadX(3);
+    const unsigned first_gp = name == "sprintf" ? 2 : 4;
+    std::string formatted;
+    uint64_t result = 0;
+    if (!format_from_registers(format_address, first_gp, &formatted) ||
+        !store_formatted(cpu.ReadX(0), 0, false, formatted, &result)) {
+      return false;
+    }
+    return set_result(result);
+  }
+  if (name == "vsprintf" || name == "__vsprintf_chk") {
+    const uint64_t format_address =
+        name == "vsprintf" ? cpu.ReadX(1) : cpu.ReadX(3);
+    const uint64_t va_list_address =
+        name == "vsprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
+    std::string formatted;
+    uint64_t result = 0;
+    if (!format_from_va_list(format_address, va_list_address, &formatted) ||
+        !store_formatted(cpu.ReadX(0), 0, false, formatted, &result)) {
+      return false;
+    }
+    return set_result(result);
+  }
+  if (name == "fprintf") {
+    std::string formatted;
+    if (!format_from_registers(cpu.ReadX(1), 2, &formatted)) return false;
+    FILE* file = guest_file(cpu.ReadX(0));
+    if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
+    const size_t written =
+        std::fwrite(formatted.data(), 1, formatted.size(), file);
+    return set_result(static_cast<uint64_t>(written));
+  }
+  if (name == "vfprintf") {
+    std::string formatted;
+    if (!format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted)) {
+      return false;
+    }
+    FILE* file = guest_file(cpu.ReadX(0));
+    if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
+    const size_t written =
+        std::fwrite(formatted.data(), 1, formatted.size(), file);
+    return set_result(static_cast<uint64_t>(written));
+  }
+  if (name == "vasprintf") {
+    std::string formatted;
+    if (!format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted)) {
+      return false;
+    }
+    const uint64_t output_address = cpu.ReadX(0);
+    if (output_address == 0) return set_syscall_error(EFAULT);
+    const uint64_t output = AllocateGuest(formatted.size() + 1, 16, error);
+    if (output == 0) {
+      return set_syscall_error(ENOMEM);
+    }
+    if (!address_space_.Write(output, formatted.c_str(),
+                              formatted.size() + 1)) {
+      discard_allocation(output);
+      return set_syscall_error(EFAULT);
+    }
+    if (!address_space_.WriteU64(output_address, output)) {
+      discard_allocation(output);
+      return set_syscall_error(EFAULT);
+    }
+    return set_result(static_cast<uint64_t>(
+        std::min<size_t>(formatted.size(), static_cast<size_t>(INT_MAX))));
   }
   if (name == "pthread_key_create") {
     const uint64_t key_out = cpu.ReadX(0);
@@ -1995,8 +2283,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(1);
   }
   if (name == "__stack_chk_fail") {
-    if (error != nullptr) *error = "nativevm: guest stack canary failure";
-    return false;
+    EmitGuestLog(7, "GuestAbort", "stack canary failure");
+    return raise_guest_abort();
   }
   if (external_fallback_) {
     return external_fallback_(token, cpu, error);

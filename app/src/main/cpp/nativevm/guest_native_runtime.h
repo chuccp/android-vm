@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -113,7 +114,10 @@ class GuestNativeRuntime {
   GuestThread* main_thread_ = nullptr;
   std::map<std::string, uint64_t> external_symbols_;
   std::map<uint64_t, std::string> external_names_;
+  std::mutex allocation_mutex_;
   std::map<uint64_t, size_t> allocations_;
+  std::mutex file_mutex_;
+  std::set<FILE*> guest_files_;
   std::map<uint64_t, uint64_t> path_strings_;
   std::map<std::string, uint64_t> dl_handles_;
   std::map<uint64_t, uint64_t> dl_handle_modules_;

@@ -68,6 +68,7 @@ class GuestAddressSpace {
   bool Contains(uintptr_t address, size_t size = 1) const;
   bool IsReadable(uintptr_t address, size_t size = 1) const;
   bool IsWritable(uintptr_t address, size_t size = 1) const;
+  size_t WritableBytesFrom(uintptr_t address) const;
   bool HasExecutableRange() const;
   uint64_t CodeEpoch() const;
   uint64_t CodeEpochFor(uintptr_t address) const;

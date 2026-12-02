@@ -101,6 +101,7 @@ add_library(dexvm_nativevm STATIC
   nativevm/elf_image.cc
   nativevm/a64_cpu.cc
   nativevm/guest_futex.cc
+  nativevm/guest_format.cc
   nativevm/guest_native_runtime.cc
   nativevm/guest_syscall.cc
   nativevm/guest_signal.cc

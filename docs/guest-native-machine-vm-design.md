@@ -594,7 +594,7 @@ class A64Cpu {
 ```text
 libhardened_payload.so   guest native VM ok, no JNI_OnLoad
 libhardened_fixture.so   guest native VM ok, JNI_OnLoad version=65542 ok
-R8                       16/16
+R8                       17/17
 target APK R1-R8         8/8
 ```
 

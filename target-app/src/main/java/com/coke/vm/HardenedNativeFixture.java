@@ -68,6 +68,9 @@ public final class HardenedNativeFixture {
     /** Guest signal handler, mask and ucontext probe. */
     public static native int nativeSignalProbe();
 
+    /** Guest snprintf/vasprintf and Android log formatting probe. */
+    public static native int nativeFormatProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -232,5 +235,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadSignal();
         int result = nativeSignalProbe();
         return result == 595 ? 595 : result;
+    }
+
+    /** Guest printf family and varargs -> 596. */
+    public static int probeFormat() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAndRegister();
+        int result = nativeFormatProbe();
+        return result == 596 ? 596 : result;
     }
 }

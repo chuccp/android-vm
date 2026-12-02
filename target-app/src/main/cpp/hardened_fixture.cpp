@@ -12,8 +12,10 @@
 #include <unistd.h>
 
 #include <array>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -73,6 +75,22 @@ std::array<char, sizeof(kEncryptedText) + 1> DecryptFixtureText() {
         rolling * 33U + 0x17U + index);
   }
   return output;
+}
+
+int FormatVa(char* output, size_t capacity, const char* format, ...) {
+  va_list arguments;
+  va_start(arguments, format);
+  const int result = std::vsnprintf(output, capacity, format, arguments);
+  va_end(arguments);
+  return result;
+}
+
+int AllocateAndFormat(char** output, const char* format, ...) {
+  va_list arguments;
+  va_start(arguments, format);
+  const int result = vasprintf(output, format, arguments);
+  va_end(arguments);
+  return result;
 }
 
 }  // namespace
@@ -358,6 +376,38 @@ Java_com_coke_vm_HardenedNativeFixture_nativeJniBehaviorProbe(
   return text_ok ? 594 : -8;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_vm_HardenedNativeFixture_nativeFormatProbe(
+    JNIEnv*, jclass) {
+  char direct[64] = {};
+  const int direct_length =
+      std::snprintf(direct, sizeof(direct), "fmt:%d:%s:%08x", -7, "guest", 42);
+  if (direct_length != 21) return -1;
+  if (std::strcmp(direct, "fmt:-7:guest:0000002a") != 0) {
+    __android_log_print(ANDROID_LOG_ERROR, "HardenedFormat",
+                        "direct len=%d text=%s", direct_length, direct);
+    return -2;
+  }
+
+  char variadic[64] = {};
+  const int variadic_length =
+      FormatVa(variadic, sizeof(variadic), "va:%s:%d:%.1f", "ok", 9, 1.5);
+  if (variadic_length != 11) return -3;
+  if (std::strcmp(variadic, "va:ok:9:1.5") != 0) return -4;
+
+  char* allocated = nullptr;
+  const int allocated_length =
+      AllocateAndFormat(&allocated, "alloc:%d:%s", 17, "guest");
+  const bool allocated_ok =
+      allocated_length == 14 && allocated != nullptr &&
+      std::strcmp(allocated, "alloc:17:guest") == 0;
+  std::free(allocated);
+  if (!allocated_ok) return -5;
+
+  __android_log_print(ANDROID_LOG_INFO, "HardenedFormat", "%s", direct);
+  return 596;
+}
+
 const JNINativeMethod kFixtureMethods[] = {
     {const_cast<char*>("a"), const_cast<char*>("(I)I"),
      reinterpret_cast<void*>(&Java_com_coke_vm_HardenedNativeFixture_a)},
@@ -377,6 +427,10 @@ const JNINativeMethod kFixtureMethods[] = {
      const_cast<char*>("()I"),
      reinterpret_cast<void*>(
          &Java_com_coke_vm_HardenedNativeFixture_nativeJniBehaviorProbe)},
+    {const_cast<char*>("nativeFormatProbe"),
+     const_cast<char*>("()I"),
+     reinterpret_cast<void*>(
+         &Java_com_coke_vm_HardenedNativeFixture_nativeFormatProbe)},
 };
 
 extern "C" JNIEXPORT void JNICALL

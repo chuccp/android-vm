@@ -239,6 +239,13 @@ int main(int argc, char** argv) {
                 syscall.ok ? "fixture syscall probe passed (result " +
                                  std::to_string(syscall.value) + ")"
                            : syscall.error);
+  dexvm::nativevm::NativeCallResult format = runtime.CallExport(
+      "Java_com_coke_vm_HardenedNativeFixture_nativeFormatProbe",
+      {runtime.guest_jni_env(), 0});
+  pass &= Check(format.ok && format.value == 596,
+                format.ok ? "fixture printf/varargs probe passed (result " +
+                                std::to_string(format.value) + ")"
+                          : format.error);
 
   dexvm::nativevm::NativeCallResult identity = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_c", {0, 0});
