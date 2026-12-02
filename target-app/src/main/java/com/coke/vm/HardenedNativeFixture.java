@@ -65,6 +65,9 @@ public final class HardenedNativeFixture {
     /** JNI method, primitive-array and string dispatch probe. */
     public static native int nativeJniBehaviorProbe();
 
+    /** Guest signal handler, mask and ucontext probe. */
+    public static native int nativeSignalProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -221,5 +224,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndRegister();
         int result = nativeJniBehaviorProbe();
         return result == 594 ? 594 : result;
+    }
+
+    /** Guest raise/sigaction/ucontext round-trip -> 595。 */
+    public static int probeSignal() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadSignal();
+        int result = nativeSignalProbe();
+        return result == 595 ? 595 : result;
     }
 }

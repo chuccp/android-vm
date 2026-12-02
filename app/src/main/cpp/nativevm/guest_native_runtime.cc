@@ -26,6 +26,8 @@ GuestNativeRuntime::GuestNativeRuntime()
           [this](A64Cpu& cpu, std::string* error) {
             return HandleGuestSyscall(cpu, error);
           })) {
+  signals_ =
+      std::make_unique<GuestSignalDispatcher>(address_space_, *threads_);
   syscalls_ = std::make_unique<GuestSyscallDispatcher>(
       address_space_, *threads_, 4096);
   threads_->SetExitCallback(
@@ -109,6 +111,13 @@ GuestNativeRuntime::GuestNativeRuntime()
       "pthread_create",       "pthread_join",
       "pthread_detach",        "pthread_self",     "pthread_equal",
       "pthread_exit",          "__errno",          "syscall",
+      "signal",                "sigaction",        "sigprocmask",
+      "pthread_sigmask",       "raise",            "kill",
+      "tgkill",                "pthread_kill",     "sigpending",
+      "sigsuspend",            "sigwait",          "sigwaitinfo",
+      "sigtimedwait",          "sigaltstack",      "sigemptyset",
+      "sigfillset",            "sigaddset",        "sigdelset",
+      "sigismember",           "sigreturn",        "__restore_rt",
       "__tls_get_addr",        "__tlsdesc_resolve",
       "pthread_getattr_np",    "pthread_gettid_np",
       "pthread_setname_np",    "pthread_getname_np",
@@ -733,6 +742,9 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   const std::string& name = it->second;
   GuestThread* current_thread = threads_->Current();
+  if (signals_ != nullptr && GuestSignalDispatcher::IsSignalSymbol(name)) {
+    return signals_->HandleExternal(name, cpu, error);
+  }
   auto set_result = [&](uint64_t value) {
     cpu.SetReturnValue(value);
     return true;

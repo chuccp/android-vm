@@ -18,7 +18,7 @@ R4 I/O / network                7/7  PASS
 R5 third-party libraries       16/16 PASS
 R6 Android framework            6/6  PASS
 R7 resources/media/first frame  3/3  PASS
-R8 hardened JNI                 15/15 PASS
+R8 hardened JNI                 16/16 PASS
 Total                           8/8 rounds ALL GREEN
 ```
 
@@ -115,7 +115,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
-| `tools/native_abi_audit.sh` | PASS；JNI 233+8、7 target modules、90 undefined、0 unresolved |
+| `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、93 undefined、0 unresolved |
 | target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
@@ -153,7 +153,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   `DTPMOD64/DTPREL64/TPREL64/TLSDESC`、`__tls_get_addr`、动态 TLS
   descriptor resolver、`DT_FINI/DT_FINI_ARRAY`、`__cxa_atexit/__cxa_finalize`
   和模块 TLS 注销已通过 host 与设备探针。target `nativeTlsProbe` 返回 592；
-  R8 为 15/15。完整 VFS 权限模型仍未完成。
+  R8 为 16/16。完整 VFS 权限模型仍未完成。
 - P3 JNI ABI 基础设施已接入：229 个 JNIEnv callable 槽和 5 个 JavaVM
   callable 槽全部自动安装为 Guest token，不再出现空槽或宿主函数指针；
   Guest A64 已实测调用 `GetVersion`、JavaVM `GetEnv`。行为层已接入
@@ -165,9 +165,14 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   推进 per-range code epoch；`LSLV/LSRV/ASRV/RORV`、UBFM、`MRS CTR_EL0`、
   `DC CVAU`、`IC IVAU` 和 cache barrier 已支持。target
   `nativeSmcProbe` 覆盖指令覆写并返回 593。
+- P4 Guest signal 基础已接入：每线程 blocked/pending mask、signal action 表、
+  `sigaction/signal/sigprocmask/pthread_sigmask/raise/kill/tgkill/pthread_kill`、
+  `sigpending`、sigset 操作、`sigaltstack` 和 Guest siginfo/ucontext frame。
+  target `nativeSignalProbe` 获取正确 PC/SP 并返回 595。timer signal、
+  blocking `sigwait*` 和同步 fault router 仍在继续。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
-  signal、JIT、自修改代码和全部 JNI API。
+  timer/同步 fault signal、JIT 和全部 JNI 边界。
 - APK 内 `DT_NEEDED` 的自动 Guest 依赖图加载仍需扩展；当前 target 考卷按
   payload -> fixture 顺序显式加载。
 - Surface/TextureView/GL、动画资源管线、insets、无障碍和 IME 仍未接线。

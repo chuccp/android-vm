@@ -399,7 +399,7 @@ android.* Java framework
 | `libvulkan.so` | 233 |
 | `libbinder_ndk.so` | 148 |
 
-当前 target APK 的七个 arm64 `.so` 实测合计只有 **90 个去重 undefined
+当前 target APK 的八个 arm64 `.so` 实测合计只有 **93 个去重 undefined
 symbols**：
 
 ```text
@@ -420,7 +420,7 @@ libhardened_fixture.so
 
 | 层级 | 目标 | 说明 |
 | --- | --- | --- |
-| T0 target closure | 90 个实际 undefined symbols | 先让 target R8-R13 闭环 |
+| T0 target closure | 93 个实际 undefined symbols | 先让 target R8-R13 闭环 |
 | T1 common NDK ABI | 常用 libc/libm/libdl/pthread/NDK 平台库 | 跑普通商业 SDK |
 | T2 full export ABI | public API/version manifest 全量 | 完整平台兼容 |
 
@@ -1451,8 +1451,8 @@ NDK stub API                            35
 device                                  emulator-5554 API 37
 JNIEnv slots                            233 (4 reserved + 229 callable)
 JavaVM slots                            8 (3 reserved + 5 callable)
-target arm64 modules                    7
-target unique undefined symbols         90
+target arm64 modules                    8
+target unique undefined symbols         93
 target unresolved symbols               0
 target LOAD alignment                   0x4000
 target instructions                     34,853
@@ -1549,6 +1549,7 @@ owned module dlclose/unmap           PASS
 PT_TLS/DTPMOD/DTPREL/TPREL/TLSDESC   PASS
 module fini_array/__cxa_atexit       PASS
 target SMC probe                     PASS (593)
+target signal probe                  PASS (595)
 ```
 
 当前 syscall 表覆盖 `openat/read/write/close/lseek/pread/pwrite/fstat/
@@ -1562,7 +1563,7 @@ private 和 shared 文件映射均已支持；PT_TLS 和动态 TLS 已闭环；�
 - SyscallDispatcher；
 - FD/VFS/Futex/mmap；
 - Bionic symbol manifest；
-- 当前 target 七个 `.so` 的 90 个 undefined symbols T0 closure；
+- 当前 target 八个 `.so` 的 93 个 undefined symbols T0 closure；
 - Guest module dependency graph 和 dlopen/dlsym/dladdr。
 - 4 KB/16 KB page policy 和 Guest API struct layout。
 
@@ -1609,6 +1610,21 @@ ABI、monitor 并发压力和所有边界诊断仍在继续；未实现的具体
 - stop-the-world + JNI critical/native allocation 压测通过。
 
 ### P4：Signal
+
+2026-12-03 已落地基础信号面：
+
+```text
+per-thread blocked/pending mask         implemented
+process signal action table             implemented
+sigaction/signal/sigprocmask            implemented
+raise/kill/tgkill/pthread_kill          implemented
+Guest siginfo + ucontext frame          implemented
+SA_SIGINFO / SA_ONSTACK / SA_NODEFER    implemented
+target nativeSignalProbe                PASS (595)
+```
+
+timer signal、blocking `sigwait*`、同步 SIGSEGV/SIGILL/SIGFPE fault
+router 和宿主 handler 链仍待继续。
 
 交付：
 

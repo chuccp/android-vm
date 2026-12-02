@@ -52,4 +52,10 @@ public final class HardenedNativeLoader {
         System.loadLibrary("hardened_smc");
         return 593;
     }
+
+    /** Load the Guest signal compatibility module. */
+    public static int loadSignal() {
+        System.loadLibrary("hardened_signal");
+        return 595;
+    }
 }

@@ -15,6 +15,7 @@ IFUNC_PROVIDER="$OUT/libhardened_ifunc_provider.so"
 ANDROID_PACKED="$OUT/libhardened_android_packed.so"
 TLS_LIBRARY="$OUT/libhardened_tls.so"
 SMC_LIBRARY="$OUT/libhardened_smc.so"
+SIGNAL_LIBRARY="$OUT/libhardened_signal.so"
 
 mkdir -p "$OUT"
 
@@ -31,6 +32,7 @@ unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_ifunc_provider.so > "$IFUNC_PRO
 unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_android_packed.so > "$ANDROID_PACKED"
 unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_tls.so > "$TLS_LIBRARY"
 unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_smc.so > "$SMC_LIBRARY"
+unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_signal.so > "$SIGNAL_LIBRARY"
 test -s "$PAYLOAD"
 test -s "$FIXTURE"
 test -s "$ADVANCED"
@@ -38,6 +40,7 @@ test -s "$IFUNC_PROVIDER"
 test -s "$ANDROID_PACKED"
 test -s "$TLS_LIBRARY"
 test -s "$SMC_LIBRARY"
+test -s "$SIGNAL_LIBRARY"
 
 echo "==== source compliance ===="
 if rg -n '\b(dlopen|dlsym)\s*\(' "$CPP/nativevm"; then
@@ -59,6 +62,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/a64_decode_smoke.cc" \
@@ -73,6 +77,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/a64_payload_smoke.cc" \
@@ -87,6 +92,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/fixture_load_smoke.cc" \
@@ -113,6 +119,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/tests/nativevm/runtime_pthread_smoke.cc" \
   -o "$OUT/runtime_pthread_smoke"
@@ -126,6 +133,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/advanced_load_smoke.cc" \
@@ -140,6 +148,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/android_packed_load_smoke.cc" \
@@ -154,6 +163,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/tls_load_smoke.cc" \
@@ -168,10 +178,41 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/smc_load_smoke.cc" \
   -o "$OUT/smc_load_smoke"
+
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/guest_syscall.cc" \
+  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/tests/nativevm/signal_smoke.cc" \
+  -o "$OUT/signal_smoke"
+
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/guest_syscall.cc" \
+  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/tests/nativevm/signal_load_smoke.cc" \
+  -o "$OUT/signal_load_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
@@ -244,6 +285,8 @@ if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" "$OUT/fixture_load_smo
     "$OUT/android_packed_load_smoke" \
     "$OUT/tls_load_smoke" \
     "$OUT/smc_load_smoke" \
+    "$OUT/signal_smoke" \
+    "$OUT/signal_load_smoke" \
     "$OUT/pthread_sync_smoke" "$OUT/futex_queue_smoke" \
     "$OUT/thread_identity_smoke" "$OUT/carrier_stress_smoke" \
     "$OUT/guest_syscall_smoke" "$OUT/address_space_thread_smoke" |
@@ -279,6 +322,12 @@ echo "==== PT_TLS / per-GuestThread TLS ===="
 
 echo "==== Guest self-modifying code / code epoch ===="
 "$OUT/smc_load_smoke" "$SMC_LIBRARY"
+
+echo "==== Guest signal handler / mask / pending ===="
+"$OUT/signal_smoke"
+
+echo "==== target Guest signal module ===="
+"$OUT/signal_load_smoke" "$SIGNAL_LIBRARY"
 
 echo "==== guest futex queue/requeue/wake-op ===="
 "$OUT/futex_queue_smoke"

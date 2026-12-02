@@ -12,6 +12,7 @@
 #include "nativevm/elf_image.h"
 #include "nativevm/guest_address_space.h"
 #include "nativevm/guest_native_types.h"
+#include "nativevm/guest_signal.h"
 #include "nativevm/guest_syscall.h"
 #include "nativevm/guest_thread.h"
 
@@ -107,6 +108,7 @@ class GuestNativeRuntime {
   std::vector<std::unique_ptr<ElfImage>> modules_;
   std::map<std::string, GuestSymbol> exports_;
   std::unique_ptr<GuestThreadManager> threads_;
+  std::unique_ptr<GuestSignalDispatcher> signals_;
   std::unique_ptr<GuestSyscallDispatcher> syscalls_;
   GuestThread* main_thread_ = nullptr;
   std::map<std::string, uint64_t> external_symbols_;

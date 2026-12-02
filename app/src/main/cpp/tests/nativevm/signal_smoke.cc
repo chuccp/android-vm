@@ -1,0 +1,133 @@
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "nativevm/guest_native_runtime.h"
+
+namespace {
+
+bool Check(bool condition, const std::string& message) {
+  if (!condition) {
+    std::cerr << "FAIL: " << message << "\n";
+    return false;
+  }
+  std::cout << "PASS: " << message << "\n";
+  return true;
+}
+
+void MovWide(std::vector<uint32_t>* code, int reg, uint64_t value) {
+  code->push_back(0xD2800000u |
+                  (static_cast<uint32_t>(value & 0xFFFFu) << 5) |
+                  static_cast<uint32_t>(reg));
+  for (int shift = 16; shift <= 48; shift += 16) {
+    code->push_back(
+        0xF2800000u |
+        (static_cast<uint32_t>(shift / 16) << 21) |
+        (static_cast<uint32_t>((value >> shift) & 0xFFFFu) << 5) |
+        static_cast<uint32_t>(reg));
+  }
+}
+
+}  // namespace
+
+int main() {
+  using namespace dexvm::nativevm;
+  GuestNativeRuntime runtime;
+  std::string error;
+  bool pass = Check(runtime.PrepareJniShell(&error),
+                    error.empty() ? "Guest signal runtime ready" : error);
+  uint64_t sigaction_token = 0;
+  uint64_t raise_token = 0;
+  uint64_t procmask_token = 0;
+  uint64_t pending_token = 0;
+  pass &= Check(runtime.FindExternalSymbol("sigaction", &sigaction_token) &&
+                    runtime.FindExternalSymbol("raise", &raise_token) &&
+                    runtime.FindExternalSymbol("sigprocmask", &procmask_token) &&
+                    runtime.FindExternalSymbol("sigpending", &pending_token),
+                "Guest signal entry points are installed");
+
+  const uint64_t handler = runtime.AllocateGuestMemory(0x1000, 16, &error);
+  const uint64_t state = runtime.AllocateGuestMemory(0x1000, 16, &error);
+  const uint64_t action = state + 0x100;
+  const uint64_t blocked_set = state + 0x200;
+  const uint64_t pending_set = state + 0x208;
+  const uint64_t counter = state + 0x300;
+  const uint64_t observed_pc = state + 0x308;
+  const uint64_t observed_sp = state + 0x310;
+  std::vector<uint32_t> code;
+  MovWide(&code, 9, counter);
+  code.push_back(0xB940012Au);  // ldr w10, [x9]
+  code.push_back(0x1100054Au);  // add w10, w10, #1
+  code.push_back(0xB900012Au);  // str w10, [x9]
+  MovWide(&code, 10, observed_pc);
+  code.push_back(0xF940DC4Bu);  // ldr x11, [x2, #440]
+  code.push_back(0xF900014Bu);  // str x11, [x10]
+  MovWide(&code, 10, observed_sp);
+  code.push_back(0xF940D84Bu);  // ldr x11, [x2, #432]
+  code.push_back(0xF900014Bu);  // str x11, [x10]
+  code.push_back(0x52800000u);  // mov w0, #0
+  code.push_back(0xD65F03C0u);  // ret
+  runtime.address_space().Write(handler, code.data(),
+                                code.size() * sizeof(uint32_t));
+  runtime.address_space().WriteU32(action, 4);  // SA_SIGINFO
+  runtime.address_space().WriteU64(action + 8, handler);
+  runtime.address_space().WriteU64(action + 16, 0);
+  runtime.address_space().WriteU64(action + 24, 0);
+  NativeCallResult installed =
+      runtime.CallAddress(sigaction_token, {10, action, 0});
+  NativeCallResult raised = runtime.CallAddress(raise_token, {10});
+  uint32_t handler_count = 0;
+  uint64_t context_pc = 0;
+  uint64_t context_sp = 0;
+  runtime.address_space().ReadU32(counter, &handler_count);
+  runtime.address_space().ReadU64(observed_pc, &context_pc);
+  runtime.address_space().ReadU64(observed_sp, &context_sp);
+  if (!installed.ok || installed.value != 0 || !raised.ok ||
+      handler_count != 1 || context_pc == 0 || context_sp == 0) {
+    std::cerr << "raise: install_ok=" << installed.ok
+              << " install_value=" << installed.value
+              << " raise_ok=" << raised.ok << " raise_value=" << raised.value
+              << " raise_error=" << raised.error << " count=" << handler_count
+              << " pc=" << context_pc << " sp=" << context_sp << "\n";
+  }
+  pass &= Check(installed.ok && installed.value == 0 && raised.ok &&
+                    handler_count == 1 && context_pc != 0 &&
+                    context_sp != 0,
+                "raise executes the Guest handler with siginfo/ucontext");
+
+  runtime.address_space().WriteU64(blocked_set, uint64_t{1} << 11);
+  pass &= Check(runtime.CallAddress(sigaction_token, {12, action, 0}).ok,
+                "second Guest signal action installed");
+  NativeCallResult block_result =
+      runtime.CallAddress(procmask_token, {0, blocked_set, 0});
+  if (!block_result.ok || block_result.value != 0) {
+    std::cerr << "block: ok=" << block_result.ok
+              << " value=" << block_result.value
+              << " error=" << block_result.error << "\n";
+  }
+  pass &= Check(block_result.ok && block_result.value == 0,
+                "Guest SIGUSR2 blocked");
+  runtime.CallAddress(raise_token, {12});
+  runtime.address_space().ReadU32(counter, &handler_count);
+  if (handler_count != 1) {
+    std::cerr << "blocked raise count=" << handler_count << "\n";
+  }
+  pass &= Check(handler_count == 1,
+                "blocked Guest signal remains pending");
+  pass &= Check(runtime.CallAddress(pending_token, {pending_set, 0, 0}).ok,
+                "sigpending reads the Guest thread mask");
+  uint64_t pending = 0;
+  runtime.address_space().ReadU64(pending_set, &pending);
+  if ((pending & (uint64_t{1} << 11)) == 0) {
+    std::cerr << "pending mask=0x" << std::hex << pending << std::dec << "\n";
+  }
+  pass &= Check((pending & (uint64_t{1} << 11)) != 0,
+                "pending mask contains SIGUSR2");
+  pass &= Check(runtime.CallAddress(procmask_token, {1, blocked_set, 0}).ok,
+                "Guest SIGUSR2 unblocked");
+  runtime.address_space().ReadU32(counter, &handler_count);
+  pass &= Check(handler_count == 2,
+                "unblocking delivers the pending Guest signal");
+  return pass ? 0 : 1;
+}
