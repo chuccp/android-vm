@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <vector>
 
 extern "C" int hp_mix_7f(int value);
@@ -408,6 +409,19 @@ Java_com_coke_vm_HardenedNativeFixture_nativeFormatProbe(
   return 596;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_vm_HardenedNativeFixture_nativeMathProbe(
+    JNIEnv*, jclass) {
+  volatile double value = 2.0;
+  volatile float value_f = 0.5f;
+  if (std::fabs(std::pow(value, 10.0) - 1024.0) > 1e-12) return -1;
+  if (std::fabs(std::sin(value)) > 1e-12) return -2;
+  if (std::fmax(value, -value) != 2.0) return -3;
+  if (std::fabs(std::sinf(value_f) - 0.47942555f) > 1e-6f) return -4;
+  if (std::fmaf(value_f, 3.0f, 1.0f) != 2.5f) return -5;
+  return 597;
+}
+
 const JNINativeMethod kFixtureMethods[] = {
     {const_cast<char*>("a"), const_cast<char*>("(I)I"),
      reinterpret_cast<void*>(&Java_com_coke_vm_HardenedNativeFixture_a)},
@@ -431,6 +445,10 @@ const JNINativeMethod kFixtureMethods[] = {
      const_cast<char*>("()I"),
      reinterpret_cast<void*>(
          &Java_com_coke_vm_HardenedNativeFixture_nativeFormatProbe)},
+    {const_cast<char*>("nativeMathProbe"),
+     const_cast<char*>("()I"),
+     reinterpret_cast<void*>(
+         &Java_com_coke_vm_HardenedNativeFixture_nativeMathProbe)},
 };
 
 extern "C" JNIEXPORT void JNICALL

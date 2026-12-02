@@ -62,11 +62,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/a64_decode_smoke.cc" \
+  -lm \
   -o "$OUT/a64_decode_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -78,11 +80,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/a64_payload_smoke.cc" \
+  -lm \
   -o "$OUT/a64_payload_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -94,11 +98,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/fixture_load_smoke.cc" \
+  -lm \
   -o "$OUT/fixture_load_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -110,6 +116,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/guest_thread_smoke.cc" \
+  -lm \
   -o "$OUT/guest_thread_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -123,9 +130,11 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/tests/nativevm/runtime_pthread_smoke.cc" \
+  -lm \
   -o "$OUT/runtime_pthread_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -137,11 +146,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/advanced_load_smoke.cc" \
+  -lm \
   -o "$OUT/advanced_load_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -153,11 +164,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/android_packed_load_smoke.cc" \
+  -lm \
   -o "$OUT/android_packed_load_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -169,11 +182,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/tls_load_smoke.cc" \
+  -lm \
   -o "$OUT/tls_load_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -185,11 +200,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/smc_load_smoke.cc" \
+  -lm \
   -o "$OUT/smc_load_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -201,11 +218,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/signal_smoke.cc" \
+  -lm \
   -o "$OUT/signal_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -217,11 +236,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/signal_load_smoke.cc" \
+  -lm \
   -o "$OUT/signal_load_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -233,11 +254,13 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/guest_format_smoke.cc" \
+  -lm \
   -o "$OUT/guest_format_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -249,6 +272,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/pthread_sync_smoke.cc" \
+  -lm \
   -o "$OUT/pthread_sync_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -260,6 +284,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/futex_queue_smoke.cc" \
+  -lm \
   -o "$OUT/futex_queue_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -271,6 +296,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/thread_identity_smoke.cc" \
+  -lm \
   -o "$OUT/thread_identity_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -283,6 +309,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/guest_syscall_smoke.cc" \
+  -lm \
   -o "$OUT/guest_syscall_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -294,6 +321,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/carrier_stress_smoke.cc" \
+  -lm \
   -o "$OUT/carrier_stress_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
@@ -302,6 +330,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/tests/nativevm/address_space_thread_smoke.cc" \
+  -lm \
   -o "$OUT/address_space_thread_smoke"
 
 echo "==== host loader symbol audit ===="

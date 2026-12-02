@@ -71,6 +71,9 @@ public final class HardenedNativeFixture {
     /** Guest snprintf/vasprintf and Android log formatting probe. */
     public static native int nativeFormatProbe();
 
+    /** Guest libm single/double precision probe. */
+    public static native int nativeMathProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -243,5 +246,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndRegister();
         int result = nativeFormatProbe();
         return result == 596 ? 596 : result;
+    }
+
+    /** Guest libm symbols and FP return ABI -> 597. */
+    public static int probeMath() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAndRegister();
+        int result = nativeMathProbe();
+        return result == 597 ? 597 : result;
     }
 }

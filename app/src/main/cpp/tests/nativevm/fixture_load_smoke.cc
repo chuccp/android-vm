@@ -246,6 +246,13 @@ int main(int argc, char** argv) {
                 format.ok ? "fixture printf/varargs probe passed (result " +
                                 std::to_string(format.value) + ")"
                           : format.error);
+  dexvm::nativevm::NativeCallResult math = runtime.CallExport(
+      "Java_com_coke_vm_HardenedNativeFixture_nativeMathProbe",
+      {runtime.guest_jni_env(), 0});
+  pass &= Check(math.ok && math.value == 597,
+                math.ok ? "fixture libm probe passed (result " +
+                              std::to_string(math.value) + ")"
+                        : math.error);
 
   dexvm::nativevm::NativeCallResult identity = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_c", {0, 0});

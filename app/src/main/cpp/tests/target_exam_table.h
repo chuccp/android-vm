@@ -229,6 +229,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      595, "nativeSignalProbe raise/pthread_kill/SIGILL + Guest ucontext"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeFormat", nullptr, nullptr, 0, 0, "I", true,
      596, "nativeFormatProbe snprintf/vsnprintf/vasprintf/log"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeMath", nullptr, nullptr, 0, 0, "I", true,
+     597, "nativeMathProbe libm scalar ABI"},
 };
 
 inline constexpr int kTargetExamProbeCount =

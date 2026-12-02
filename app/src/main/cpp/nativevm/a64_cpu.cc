@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -72,16 +73,36 @@ uint64_t ExpandFpImmediate(uint32_t imm8, bool double_precision) {
   const uint64_t exponent_mid = (imm8 >> 4) & 0x3u;
   const uint64_t fraction = static_cast<uint64_t>(imm8 & 0xFu) << 48;
   if (double_precision) {
-    const uint64_t exponent =
-        (exponent_high << 10) | (repeated ? 0xFFull : 0) |
-        (exponent_mid << 8);
+    const uint64_t exponent = (exponent_high << 10) |
+                              (repeated ? 0xFFull << 2 : 0) |
+                              exponent_mid;
     return (sign << 63) | (exponent << 52) | fraction;
   }
-  const uint64_t exponent =
-      (exponent_high << 7) | (repeated ? 0x1Full : 0) |
-      (exponent_mid << 5);
+  const uint64_t exponent = (exponent_high << 7) |
+                            (repeated ? 0x1Full << 2 : 0) |
+                            exponent_mid;
   return ((sign << 31) | (exponent << 23) | (fraction >> 29)) &
          0xFFFFFFFFu;
+}
+
+double ReadScalarDouble(const A64ThreadContext& context, int reg) {
+  double value = 0;
+  std::memcpy(&value, context.vector[reg], sizeof(value));
+  return value;
+}
+
+float ReadScalarFloat(const A64ThreadContext& context, int reg) {
+  float value = 0;
+  std::memcpy(&value, context.vector[reg], sizeof(value));
+  return value;
+}
+
+void WriteScalarDouble(A64ThreadContext& context, int reg, double value) {
+  std::memcpy(context.vector[reg], &value, sizeof(value));
+}
+
+void WriteScalarFloat(A64ThreadContext& context, int reg, float value) {
+  std::memcpy(context.vector[reg], &value, sizeof(value));
 }
 
 }  // namespace
@@ -249,6 +270,20 @@ bool A64Cpu::MemoryFault(uint64_t address, const char* operation,
   return false;
 }
 
+bool A64Cpu::AccessVector(uint64_t address, int reg, size_t size, bool load,
+                          std::string* error) {
+  if (reg < 0 || reg >= 32 || size > sizeof(context_.vector[reg])) {
+    if (error != nullptr) *error = "nativevm: invalid SIMD register access";
+    return false;
+  }
+  if (load) {
+    if (address_space_.Read(address, context_.vector[reg], size)) return true;
+    return MemoryFault(address, "SIMD load", error);
+  }
+  if (address_space_.Write(address, context_.vector[reg], size)) return true;
+  return MemoryFault(address, "SIMD store", error);
+}
+
 bool A64Cpu::Step(std::string* error) {
   fault_kind_ = A64FaultKind::kNone;
   fault_address_ = 0;
@@ -350,6 +385,163 @@ bool A64Cpu::Step(std::string* error) {
     } else {
       if (error != nullptr) *error = "nativevm: unsupported FMOV immediate";
       return false;
+    }
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t fp_scalar_opcode = instruction & 0xFF20FC00u;
+  if (fp_scalar_opcode >= 0x1E200800u &&
+      fp_scalar_opcode <= 0x1E207800u) {
+    const bool double_precision = (instruction & 0x00400000u) != 0;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int operation = static_cast<int>((instruction >> 12) & 0x7u);
+    if (double_precision) {
+      const double a = ReadScalarDouble(context_, left);
+      const double b = ReadScalarDouble(context_, right);
+      double result = 0;
+      switch (operation) {
+        case 0:
+          result = a * b;
+          break;
+        case 1:
+          result = a / b;
+          break;
+        case 2:
+          result = a + b;
+          break;
+        case 3:
+          result = a - b;
+          break;
+        case 4:
+        case 6:
+          result = std::isnan(a) || std::isnan(b) ? a + b : std::fmax(a, b);
+          break;
+        case 5:
+        case 7:
+          result = std::isnan(a) || std::isnan(b) ? a + b : std::fmin(a, b);
+          break;
+        default:
+          break;
+      }
+      WriteScalarDouble(context_, destination, result);
+    } else {
+      const float a = ReadScalarFloat(context_, left);
+      const float b = ReadScalarFloat(context_, right);
+      float result = 0;
+      switch (operation) {
+        case 0:
+          result = a * b;
+          break;
+        case 1:
+          result = a / b;
+          break;
+        case 2:
+          result = a + b;
+          break;
+        case 3:
+          result = a - b;
+          break;
+        case 4:
+        case 6:
+          result = std::isnan(a) || std::isnan(b) ? a + b : std::fmax(a, b);
+          break;
+        case 5:
+        case 7:
+          result = std::isnan(a) || std::isnan(b) ? a + b : std::fmin(a, b);
+          break;
+        default:
+          break;
+      }
+      WriteScalarFloat(context_, destination, result);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if (fp_scalar_opcode == 0x1E20C000u ||
+      fp_scalar_opcode == 0x1E204000u ||
+      fp_scalar_opcode == 0x1E21C000u) {
+    const bool double_precision = (instruction & 0x00400000u) != 0;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const size_t width = double_precision ? sizeof(double) : sizeof(float);
+    if (fp_scalar_opcode == 0x1E20C000u) {
+      std::memcpy(context_.vector[destination], context_.vector[source], width);
+      if (double_precision) {
+        context_.vector[destination][7] &= 0x7F;
+      } else {
+        context_.vector[destination][3] &= 0x7F;
+      }
+    } else if (fp_scalar_opcode == 0x1E204000u) {
+      std::memcpy(context_.vector[destination], context_.vector[source], width);
+      if (double_precision) {
+        context_.vector[destination][7] ^= 0x80;
+      } else {
+        context_.vector[destination][3] ^= 0x80;
+      }
+    } else if (double_precision) {
+      WriteScalarDouble(context_, destination,
+                        std::sqrt(ReadScalarDouble(context_, source)));
+    } else {
+      WriteScalarFloat(context_, destination,
+                       std::sqrt(ReadScalarFloat(context_, source)));
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if (fp_scalar_opcode == 0x1E202000u) {
+    const bool double_precision = (instruction & 0x00400000u) != 0;
+    const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const bool unordered =
+        double_precision
+            ? std::isnan(ReadScalarDouble(context_, left)) ||
+                  std::isnan(ReadScalarDouble(context_, right))
+            : std::isnan(ReadScalarFloat(context_, left)) ||
+                  std::isnan(ReadScalarFloat(context_, right));
+    if (unordered) {
+      SetNzcv(false, false, true, true);
+    } else {
+      const bool equal =
+          double_precision
+              ? ReadScalarDouble(context_, left) ==
+                    ReadScalarDouble(context_, right)
+              : ReadScalarFloat(context_, left) ==
+                    ReadScalarFloat(context_, right);
+      const bool less =
+          double_precision
+              ? ReadScalarDouble(context_, left) <
+                    ReadScalarDouble(context_, right)
+              : ReadScalarFloat(context_, left) <
+                    ReadScalarFloat(context_, right);
+      SetNzcv(less, equal, !less, false);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xFF200000u) == 0x1F000000u) {
+    const bool double_precision = (instruction & 0x00400000u) != 0;
+    const bool negate_product = (instruction & 0x00200000u) != 0;
+    const bool subtract = (instruction & 0x00008000u) != 0;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int addend = static_cast<int>((instruction >> 10) & 0x1Fu);
+    if (double_precision) {
+      const double a = ReadScalarDouble(context_, left);
+      const double b = negate_product ? -ReadScalarDouble(context_, right)
+                                      : ReadScalarDouble(context_, right);
+      const double c = subtract ? -ReadScalarDouble(context_, addend)
+                                : ReadScalarDouble(context_, addend);
+      WriteScalarDouble(context_, destination, std::fma(a, b, c));
+    } else {
+      const float a = ReadScalarFloat(context_, left);
+      const float b = negate_product ? -ReadScalarFloat(context_, right)
+                                     : ReadScalarFloat(context_, right);
+      const float c = subtract ? -ReadScalarFloat(context_, addend)
+                               : ReadScalarFloat(context_, addend);
+      WriteScalarFloat(context_, destination, std::fma(a, b, c));
     }
     context_.pc += 4;
     return true;
@@ -579,6 +771,32 @@ bool A64Cpu::Step(std::string* error) {
     context_.pc += 4;
     return true;
   }
+  if ((instruction & 0x1FE00000u) == 0x1A800000u) {
+    const bool width64 = Is64(instruction);
+    const unsigned width = width64 ? 64 : 32;
+    const uint64_t mask = WidthMask(width);
+    const int condition = static_cast<int>((instruction >> 12) & 0xFu);
+    const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int operation =
+        static_cast<int>(((instruction >> 30) & 0x1u) << 1 |
+                         ((instruction >> 10) & 0x1u));
+    const bool condition_holds = ConditionHolds(condition);
+    uint64_t value = condition_holds ? ReadZ(left) : ReadZ(right);
+    if (!condition_holds) {
+      if (operation == 1) {
+        value = (value + 1) & mask;
+      } else if (operation == 2) {
+        value = (~value) & mask;
+      } else if (operation == 3) {
+        value = (0 - value) & mask;
+      }
+    }
+    WriteZ(destination, value & mask, width64);
+    context_.pc += 4;
+    return true;
+  }
   if ((instruction & 0x1F200000u) == 0x0B000000u) {
     const bool width64 = Is64(instruction);
     const bool subtract = (instruction & 0x40000000u) != 0;
@@ -719,31 +937,6 @@ bool A64Cpu::Step(std::string* error) {
     const int rd = static_cast<int>(instruction & 0x1Fu);
     WriteX(rd, static_cast<uint64_t>(
                    static_cast<int64_t>(static_cast<int32_t>(ReadZ(rn)))));
-    context_.pc += 4;
-    return true;
-  }
-  if ((instruction & 0x1FE00000u) == 0x1A800000u) {
-    const bool width64 = Is64(instruction);
-    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
-    const uint32_t condition = (instruction >> 12) & 0xFu;
-    const uint32_t op = (instruction >> 30) & 0x1u;
-    const uint32_t o2 = (instruction >> 10) & 0x1u;
-    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
-    const int rd = static_cast<int>(instruction & 0x1Fu);
-    const uint64_t mask = WidthMask(width64 ? 64 : 32);
-    uint64_t result = 0;
-    if (ConditionHolds(condition)) {
-      result = ReadZ(rn) & mask;
-    } else if (op == 0 && o2 == 0) {
-      result = ReadZ(rm) & mask;
-    } else if (op == 0 && o2 == 1) {
-      result = (ReadZ(rm) + 1) & mask;
-    } else if (op == 1 && o2 == 0) {
-      result = (~ReadZ(rm)) & mask;
-    } else {
-      result = (0 - ReadZ(rm)) & mask;
-    }
-    WriteZ(rd, result, width64);
     context_.pc += 4;
     return true;
   }
@@ -911,6 +1104,39 @@ bool A64Cpu::Step(std::string* error) {
       } else {
         WriteX(rn, writeback);
       }
+    }
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t scalar_memory_pattern =
+      instruction & 0x3F200C00u;
+  const unsigned scalar_memory_size = instruction >> 30;
+  if (scalar_memory_size != 0 &&
+      (scalar_memory_pattern == 0x3D000000u ||
+       scalar_memory_pattern == 0x3C000000u)) {
+    const unsigned opc = (instruction >> 22) & 0x3u;
+    if (opc > 1) {
+      if (error != nullptr) {
+        *error = "nativevm: unsupported scalar SIMD load/store";
+      }
+      return false;
+    }
+    const int reg = static_cast<int>(instruction & 0x1Fu);
+    const int base_register = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const uint64_t base =
+        base_register == kRegSp ? ReadSp() : ReadZ(base_register);
+    const unsigned element_size = 1u << scalar_memory_size;
+    int64_t offset = 0;
+    if (scalar_memory_pattern == 0x3D000000u) {
+      offset = static_cast<int64_t>((instruction >> 10) & 0xFFFu) *
+               element_size;
+    } else {
+      offset = SignExtend((instruction >> 12) & 0x1FFu, 9) * element_size;
+    }
+    const uint64_t address =
+        static_cast<uint64_t>(static_cast<int64_t>(base) + offset);
+    if (!AccessVector(address, reg, element_size, opc == 1, error)) {
+      return false;
     }
     context_.pc += 4;
     return true;

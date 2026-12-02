@@ -180,6 +180,63 @@ int main() {
 
   pass &= Check(
       WriteProgram(&memory, base, {
+          0x1E601000u,  // fmov d0, #2.0
+          0x1E611001u,  // fmov d1, #3.0
+          0x1E612802u,  // fadd d2, d0, d1
+          0x9E660040u,  // fmov x0, d2
+          0xD65F03C0u,  // ret
+      }),
+      "scalar double arithmetic fixture written");
+  A64CallResult fp_add = cpu.Call(base, {});
+  pass &= Check(fp_add.ok && fp_add.value == 0x4014000000000000ULL,
+                "FADD executes scalar double arithmetic");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x1E2E1000u,  // fmov s0, #1.0
+          0x1E211001u,  // fmov s1, #3.0
+          0x1E2C1002u,  // fmov s2, #0.5
+          0x1F010040u,  // fmadd s0, s2, s1, s0
+          0x1E260000u,  // fmov w0, s0
+          0xD65F03C0u,  // ret
+      }),
+      "scalar fused multiply-add fixture written");
+  A64CallResult fp_fma = cpu.Call(base, {});
+  if (!fp_fma.ok || fp_fma.value != 0x40200000u) {
+    std::cerr << "fma: ok=" << fp_fma.ok << " value=0x" << std::hex
+              << fp_fma.value << std::dec << " error=" << fp_fma.error << "\n";
+  }
+  pass &= Check(fp_fma.ok && fp_fma.value == 0x40200000u,
+                "FMADD executes scalar single-precision arithmetic");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x52800120u,  // mov w0, #9
+          0x528000E1u,  // mov w1, #7
+          0x6B00001Fu,  // cmp w0, w0
+          0x1A800020u,  // csel w0, w1, w0, eq
+          0xD65F03C0u,  // ret
+      }),
+      "conditional select fixture written");
+  A64CallResult csel = cpu.Call(base, {});
+  pass &= Check(csel.ok && csel.value == 7,
+                "CSEL selects the true source");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x52800120u,  // mov w0, #9
+          0x528000E1u,  // mov w1, #7
+          0x6B01001Fu,  // cmp w0, w1
+          0x5A810000u,  // csinv w0, w0, w1, eq
+          0xD65F03C0u,  // ret
+      }),
+      "conditional invert fixture written");
+  A64CallResult csinv = cpu.Call(base, {});
+  pass &= Check(csinv.ok && csinv.value == 0xFFFFFFF8u,
+                "CSINV selects and inverts the false source");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
           0x52800548u,  // mov w8, #42
           0x1E270100u,  // fmov s0, w8
           0x1E260009u,  // fmov w9, s0

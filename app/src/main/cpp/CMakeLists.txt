@@ -102,6 +102,7 @@ add_library(dexvm_nativevm STATIC
   nativevm/a64_cpu.cc
   nativevm/guest_futex.cc
   nativevm/guest_format.cc
+  nativevm/guest_math.cc
   nativevm/guest_native_runtime.cc
   nativevm/guest_syscall.cc
   nativevm/guest_signal.cc
@@ -150,6 +151,7 @@ target_link_libraries(dexvm
     dexvm_dex
     z
     log
+    m
 )
 
 # 对 App 只导出 JNI contract symbol（JNIEXPORT 已带 default visibility）

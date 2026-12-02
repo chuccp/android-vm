@@ -1,0 +1,164 @@
+#include "nativevm/guest_math.h"
+
+#include <cmath>
+#include <iterator>
+
+namespace dexvm::nativevm {
+namespace {
+
+struct UnaryDouble {
+  const char* name;
+  double (*function)(double);
+};
+
+struct UnaryFloat {
+  const char* name;
+  float (*function)(float);
+};
+
+struct BinaryDouble {
+  const char* name;
+  double (*function)(double, double);
+};
+
+struct BinaryFloat {
+  const char* name;
+  float (*function)(float, float);
+};
+
+constexpr UnaryDouble kUnaryDouble[] = {
+    {"acos", ::acos},       {"acosh", ::acosh},   {"asin", ::asin},
+    {"asinh", ::asinh},     {"atan", ::atan},     {"atanh", ::atanh},
+    {"cbrt", ::cbrt},       {"ceil", ::ceil},     {"cos", ::cos},
+    {"cosh", ::cosh},       {"erf", ::erf},       {"erfc", ::erfc},
+    {"exp", ::exp},         {"exp2", ::exp2},     {"expm1", ::expm1},
+    {"fabs", ::fabs},       {"floor", ::floor},   {"lgamma", ::lgamma},
+    {"log", ::log},         {"log10", ::log10},   {"log1p", ::log1p},
+    {"log2", ::log2},       {"logb", ::logb},     {"nearbyint", ::nearbyint},
+    {"rint", ::rint},       {"round", ::round},   {"sin", ::sin},
+    {"sinh", ::sinh},       {"sqrt", ::sqrt},     {"tan", ::tan},
+    {"tanh", ::tanh},       {"tgamma", ::tgamma}, {"trunc", ::trunc},
+};
+
+constexpr UnaryFloat kUnaryFloat[] = {
+    {"acosf", ::acosf},       {"acoshf", ::acoshf},
+    {"asinf", ::asinf},       {"asinhf", ::asinhf},
+    {"atanf", ::atanf},       {"atanhf", ::atanhf},
+    {"cbrtf", ::cbrtf},       {"ceilf", ::ceilf},
+    {"cosf", ::cosf},         {"coshf", ::coshf},
+    {"erff", ::erff},         {"erfcf", ::erfcf},
+    {"expf", ::expf},         {"exp2f", ::exp2f},
+    {"expm1f", ::expm1f},     {"fabsf", ::fabsf},
+    {"floorf", ::floorf},     {"lgammaf", ::lgammaf},
+    {"logf", ::logf},         {"log10f", ::log10f},
+    {"log1pf", ::log1pf},     {"log2f", ::log2f},
+    {"logbf", ::logbf},       {"nearbyintf", ::nearbyintf},
+    {"rintf", ::rintf},       {"roundf", ::roundf},
+    {"sinf", ::sinf},         {"sinhf", ::sinhf},
+    {"sqrtf", ::sqrtf},       {"tanf", ::tanf},
+    {"tanhf", ::tanhf},       {"tgammaf", ::tgammaf},
+    {"truncf", ::truncf},
+};
+
+constexpr BinaryDouble kBinaryDouble[] = {
+    {"atan2", ::atan2},       {"copysign", ::copysign},
+    {"fdim", ::fdim},         {"fmax", ::fmax},
+    {"fmin", ::fmin},         {"fmod", ::fmod},
+    {"hypot", ::hypot},       {"nextafter", ::nextafter},
+    {"pow", ::pow},           {"remainder", ::remainder},
+};
+
+constexpr BinaryFloat kBinaryFloat[] = {
+    {"atan2f", ::atan2f},       {"copysignf", ::copysignf},
+    {"fdimf", ::fdimf},         {"fmaxf", ::fmaxf},
+    {"fminf", ::fminf},         {"fmodf", ::fmodf},
+    {"hypotf", ::hypotf},       {"nextafterf", ::nextafterf},
+    {"powf", ::powf},           {"remainderf", ::remainderf},
+};
+
+template <typename Entry>
+void Visit(const Entry* entries, size_t count,
+           const GuestMathSymbolVisitor& visitor) {
+  for (size_t index = 0; index < count; ++index) {
+    visitor(entries[index].name);
+  }
+}
+
+}  // namespace
+
+void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
+  Visit(kUnaryDouble, std::size(kUnaryDouble), visitor);
+  Visit(kUnaryFloat, std::size(kUnaryFloat), visitor);
+  Visit(kBinaryDouble, std::size(kBinaryDouble), visitor);
+  Visit(kBinaryFloat, std::size(kBinaryFloat), visitor);
+  visitor("fma");
+  visitor("fmaf");
+  visitor("ldexp");
+  visitor("ldexpf");
+  visitor("scalbn");
+  visitor("scalbnf");
+}
+
+bool IsGuestMathSymbol(const std::string& name) {
+  bool found = false;
+  VisitGuestMathSymbols([&](const std::string& candidate) {
+    if (!found && candidate == name) found = true;
+  });
+  return found;
+}
+
+bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
+                           std::string* error) {
+  for (const UnaryDouble& entry : kUnaryDouble) {
+    if (name == entry.name) {
+      cpu.SetDoubleReturn(entry.function(cpu.ReadDouble(0)));
+      return true;
+    }
+  }
+  for (const UnaryFloat& entry : kUnaryFloat) {
+    if (name == entry.name) {
+      cpu.SetFloatReturn(entry.function(cpu.ReadFloat(0)));
+      return true;
+    }
+  }
+  for (const BinaryDouble& entry : kBinaryDouble) {
+    if (name == entry.name) {
+      cpu.SetDoubleReturn(entry.function(cpu.ReadDouble(0), cpu.ReadDouble(1)));
+      return true;
+    }
+  }
+  for (const BinaryFloat& entry : kBinaryFloat) {
+    if (name == entry.name) {
+      cpu.SetFloatReturn(entry.function(cpu.ReadFloat(0), cpu.ReadFloat(1)));
+      return true;
+    }
+  }
+  if (name == "fma" || name == "fmaf") {
+    if (name == "fma") {
+      cpu.SetDoubleReturn(::fma(cpu.ReadDouble(0), cpu.ReadDouble(1),
+                                cpu.ReadDouble(2)));
+    } else {
+      cpu.SetFloatReturn(::fmaf(cpu.ReadFloat(0), cpu.ReadFloat(1),
+                                cpu.ReadFloat(2)));
+    }
+    return true;
+  }
+  if (name == "ldexp" || name == "scalbn") {
+    cpu.SetDoubleReturn(
+        name == "ldexp"
+            ? ::ldexp(cpu.ReadDouble(0), static_cast<int>(cpu.ReadX(1)))
+            : ::scalbn(cpu.ReadDouble(0), static_cast<int>(cpu.ReadX(1))));
+    return true;
+  }
+  if (name == "ldexpf" || name == "scalbnf") {
+    cpu.SetFloatReturn(
+        name == "ldexpf"
+            ? ::ldexpf(cpu.ReadFloat(0), static_cast<int>(cpu.ReadX(1)))
+            : ::scalbnf(cpu.ReadFloat(0), static_cast<int>(cpu.ReadX(1))));
+    return true;
+  }
+  if (error != nullptr) *error = "nativevm: unsupported Guest math symbol";
+  return false;
+}
+
+}  // namespace dexvm::nativevm

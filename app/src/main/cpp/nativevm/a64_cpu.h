@@ -91,6 +91,8 @@ class A64Cpu {
   bool Step(std::string* error);
   bool HandleExternal(uint64_t token, std::string* error);
   bool PollCancellation();
+  bool AccessVector(uint64_t address, int reg, size_t size, bool load,
+                    std::string* error);
   bool MemoryFault(uint64_t address, const char* operation,
                    std::string* error);
 
