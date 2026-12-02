@@ -18,6 +18,12 @@ enum class A64CallTermination {
   kCancelled,
 };
 
+enum class A64FaultKind {
+  kNone,
+  kSegv,
+  kIll,
+};
+
 struct A64CallResult {
   bool ok = false;
   uint64_t value = 0;
@@ -36,6 +42,8 @@ class A64Cpu {
   using SyscallHandler = std::function<bool(A64Cpu& cpu, std::string* error)>;
   using BoundaryCheck =
       std::function<bool(A64Cpu& cpu, std::string* error)>;
+  using FaultHandler =
+      std::function<bool(A64FaultKind kind, A64Cpu& cpu, std::string* error)>;
 
   A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
          ExternalCall external_call);
@@ -71,6 +79,11 @@ class A64Cpu {
   void SetBoundaryCheck(BoundaryCheck check) {
     boundary_check_ = std::move(check);
   }
+  void SetFaultHandler(FaultHandler handler) {
+    fault_handler_ = std::move(handler);
+  }
+  A64FaultKind LastFault() const { return fault_kind_; }
+  uint64_t FaultAddress() const { return fault_address_; }
   A64ThreadContext& context() { return context_; }
 
  private:
@@ -92,6 +105,9 @@ class A64Cpu {
   ExternalCall external_call_;
   SyscallHandler syscall_handler_;
   BoundaryCheck boundary_check_;
+  FaultHandler fault_handler_;
+  A64FaultKind fault_kind_ = A64FaultKind::kNone;
+  uint64_t fault_address_ = 0;
   CancellationCheck cancellation_check_;
   bool termination_requested_ = false;
   A64CallTermination requested_termination_ = A64CallTermination::kReturned;

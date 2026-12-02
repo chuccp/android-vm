@@ -338,6 +338,7 @@ class GuestThreadManager {
     exit_callback_ = std::move(callback);
   }
   void SetBoundaryCheck(A64Cpu::BoundaryCheck check);
+  void SetFaultHandler(A64Cpu::FaultHandler handler);
 
  private:
   GuestThread* CreateThread(bool main, const GuestThreadAttributes& attributes,
@@ -376,6 +377,7 @@ class GuestThreadManager {
   uint64_t next_tls_offset_ = 512;
   ExitCallback exit_callback_;
   A64Cpu::BoundaryCheck boundary_check_;
+  A64Cpu::FaultHandler fault_handler_;
   uint32_t next_tid_ = 1;
   uint32_t main_tid_ = 0;
   uint32_t next_carrier_id_ = 1;

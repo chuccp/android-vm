@@ -143,5 +143,36 @@ int main() {
   pass &= Check(waited.ok && waited.value == 0 && waited_signal == 12 &&
                     handler_count == 2,
                 "sigwait consumes the pending Guest signal");
+
+  const uint64_t fault_handler = state + 0x500;
+  const uint64_t fault_counter = state + 0x600;
+  std::vector<uint32_t> fault_code;
+  MovWide(&fault_code, 9, fault_counter);
+  fault_code.push_back(0xB940012Au);  // ldr w10, [x9]
+  fault_code.push_back(0x1100054Au);  // add w10, w10, #1
+  fault_code.push_back(0xB900012Au);  // str w10, [x9]
+  fault_code.push_back(0xF940DC4Au);  // ldr x10, [x2, #440]
+  fault_code.push_back(0x9100114Au);  // add x10, x10, #4
+  fault_code.push_back(0xF900DC4Au);  // str x10, [x2, #440]
+  fault_code.push_back(0xD65F03C0u);  // ret
+  runtime.address_space().Write(fault_handler, fault_code.data(),
+                                fault_code.size() * sizeof(uint32_t));
+  runtime.address_space().WriteU32(action, 4);
+  runtime.address_space().WriteU64(action + 8, fault_handler);
+  pass &= Check(runtime.CallAddress(sigaction_token, {4, action, 0}).ok,
+                "Guest SIGILL action installed");
+  const uint64_t fault_program = state + 0x700;
+  const uint32_t fault_words[] = {
+      0x00000000u,  // undefined instruction
+      0x528000E0u,  // mov w0, #7
+      0xD65F03C0u,  // ret
+  };
+  runtime.address_space().Write(fault_program, fault_words,
+                                sizeof(fault_words));
+  NativeCallResult recovered = runtime.CallAddress(fault_program, {});
+  uint32_t fault_count = 0;
+  runtime.address_space().ReadU32(fault_counter, &fault_count);
+  pass &= Check(recovered.ok && recovered.value == 7 && fault_count == 1,
+                "SIGILL handler rewrites ucontext PC and resumes Guest");
   return pass ? 0 : 1;
 }

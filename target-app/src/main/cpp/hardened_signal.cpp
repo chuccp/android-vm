@@ -20,6 +20,9 @@ void GuestSignalHandler(int signal_number, siginfo_t*, void* raw_context) {
   observed_signal = signal_number;
   observed_pc = context->uc_mcontext.pc;
   observed_sp = context->uc_mcontext.sp;
+  if (signal_number == SIGILL) {
+    context->uc_mcontext.pc += 4;
+  }
   signal_count = signal_count + 1;
   cross_thread_seen = 1;
 }
@@ -29,6 +32,12 @@ void* CrossThreadSignalWorker(void*) {
     __asm__ __volatile__("yield");
   }
   return nullptr;
+}
+
+extern "C" __attribute__((naked, noinline)) int IllegalInstructionTarget() {
+  __asm__ __volatile__(
+      ".inst 0\n"
+      "ret\n");
 }
 
 }  // namespace
@@ -55,12 +64,21 @@ Java_com_coke_vm_HardenedNativeFixture_nativeSignalProbe(
   }
   if (pthread_kill(worker, SIGUSR1) != 0) return -4;
   if (pthread_join(worker, nullptr) != 0) return -5;
+  struct sigaction previous_ill = {};
+  if (sigaction(SIGILL, &replacement, &previous_ill) != 0) return -6;
+  signal_count = 0;
+  observed_signal = 0;
+  observed_pc = 0;
+  observed_sp = 0;
+  if (IllegalInstructionTarget() != 0) return -7;
+  sigaction(SIGILL, &previous_ill, nullptr);
+  const bool fault_ok =
+      signal_count == 1 && observed_signal == SIGILL &&
+      observed_pc != 0 && observed_sp != 0;
   sigaction(SIGUSR1, &previous, nullptr);
-  return signal_count == 1 && cross_thread_seen == 1 &&
-                 observed_signal == SIGUSR1 &&
-                 observed_pc != 0 && observed_sp != 0
+  return cross_thread_seen == 1 && fault_ok
              ? 595
-             : -6;
+             : -8;
 }
 
 #else

@@ -223,6 +223,8 @@ bool A64Cpu::PollCancellation() {
 }
 
 bool A64Cpu::Step(std::string* error) {
+  fault_kind_ = A64FaultKind::kNone;
+  fault_address_ = 0;
   if (boundary_check_ && !boundary_check_(*this, error)) return false;
   if (PollCancellation()) return true;
   uint32_t instruction = 0;
@@ -230,6 +232,8 @@ bool A64Cpu::Step(std::string* error) {
     if (context_.pc >= kExternalThunkBase && context_.pc < kReturnSentinel) {
       return HandleExternal(context_.pc, error);
     }
+    fault_kind_ = A64FaultKind::kSegv;
+    fault_address_ = context_.pc;
     if (error != nullptr) {
       *error = "nativevm: instruction fetch outside guest memory at 0x" +
                std::to_string(context_.pc);
@@ -977,6 +981,8 @@ bool A64Cpu::Step(std::string* error) {
   }
 
   if (error != nullptr) {
+    fault_kind_ = A64FaultKind::kIll;
+    fault_address_ = current_pc;
     char text[96];
     std::snprintf(text, sizeof(text),
                   "nativevm: unsupported A64 instruction 0x%08x at 0x%llx",
@@ -1014,6 +1020,10 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& argum
     }
     std::string error;
     if (!Step(&error)) {
+      if (fault_kind_ != A64FaultKind::kNone && fault_handler_ &&
+          fault_handler_(fault_kind_, *this, &error)) {
+        continue;
+      }
       result.error = std::move(error) + " (guest pc=0x" +
                      [&] {
                        char pc_text[32];

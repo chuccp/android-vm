@@ -169,9 +169,11 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   `sigaction/signal/sigprocmask/pthread_sigmask/raise/kill/tgkill/pthread_kill`、
   `sigpending/sigwait/sigtimedwait`、sigset 操作、`sigaltstack` 和
   Guest siginfo/ucontext frame。线程定向 pending signal 在目标 GuestThread
-  的下一条指令 boundary 投递。target `nativeSignalProbe` 同时覆盖 `raise`
-  与 `pthread_kill` worker，获取正确 PC/SP 并返回 595。timer signal 和同步
-  fault router 仍在继续。
+  的下一条指令 boundary 投递。非法指令与 Guest 取指越界已路由为
+  `SIGILL/SIGSEGV`，handler 可通过 ucontext 修改 PC 后恢复。target
+  `nativeSignalProbe` 同时覆盖 `raise`、`pthread_kill` worker 和
+  `SIGILL` fault recovery，返回 595。timer signal 和完整数据访存 fault
+  分类仍在继续。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   timer/同步 fault signal、JIT 和全部 JNI 边界。

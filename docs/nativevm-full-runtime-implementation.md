@@ -1622,11 +1622,11 @@ Guest siginfo + ucontext frame          implemented
 SA_SIGINFO / SA_ONSTACK / SA_NODEFER    implemented
 thread-directed instruction delivery    implemented
 sigwait/sigtimedwait                    implemented
+SIGILL/fetch SIGSEGV ucontext recovery  implemented
 target nativeSignalProbe                PASS (595)
 ```
 
-timer signal、同步 SIGSEGV/SIGILL/SIGFPE fault router 和宿主 handler 链
-仍待继续。
+timer signal、完整数据访存 fault 分类、SIGFPE 和宿主 handler 链仍待继续。
 
 交付：
 

@@ -69,7 +69,8 @@ bool GuestSignalDispatcher::WriteSet(uint64_t address, uint64_t mask) {
 }
 
 bool GuestSignalDispatcher::Deliver(int signal_number, GuestThread* thread,
-                                    A64Cpu& cpu, std::string* error) {
+                                    A64Cpu& cpu, std::string* error,
+                                    bool apply_context) {
   if (signal_number <= 0 || signal_number >= 64) {
     if (error != nullptr) *error = "nativevm: invalid Guest signal";
     return false;
@@ -136,6 +137,19 @@ bool GuestSignalDispatcher::Deliver(int signal_number, GuestThread* thread,
   }
   A64CallResult result = cpu.CallNested(action.handler, arguments);
   cpu.context().sp = original_sp;
+  if (apply_context) {
+    A64ThreadContext restored = cpu.context();
+    for (int index = 0; index < 31; ++index) {
+      address_space_.ReadU64(context + 184 + index * 8,
+                             &restored.x[index]);
+    }
+    address_space_.ReadU64(context + 432, &restored.sp);
+    address_space_.ReadU64(context + 440, &restored.pc);
+    uint64_t nzcv = 0;
+    address_space_.ReadU64(context + 448, &nzcv);
+    restored.nzcv = static_cast<uint32_t>(nzcv);
+    cpu.context() = restored;
+  }
   {
     std::lock_guard<std::mutex> lock(mutex_);
     ThreadState& mutable_state = StateFor(thread);
@@ -150,6 +164,27 @@ bool GuestSignalDispatcher::Deliver(int signal_number, GuestThread* thread,
     return false;
   }
   return true;
+}
+
+bool GuestSignalDispatcher::HandleFault(A64FaultKind kind, A64Cpu& cpu,
+                                        std::string* error) {
+  if (kind == A64FaultKind::kNone) return false;
+  GuestThread* current = threads_.Current();
+  const int signal_number =
+      kind == A64FaultKind::kIll ? 4 : 11;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto action = actions_.find(signal_number);
+    if (action == actions_.end() || action->second.handler <= 1) {
+      if (error != nullptr) {
+        *error = kind == A64FaultKind::kIll
+                     ? "nativevm: unhandled Guest SIGILL"
+                     : "nativevm: unhandled Guest SIGSEGV";
+      }
+      return false;
+    }
+  }
+  return Deliver(signal_number, current, cpu, error, true);
 }
 
 bool GuestSignalDispatcher::QueueSignal(int signal_number, GuestThread* thread,

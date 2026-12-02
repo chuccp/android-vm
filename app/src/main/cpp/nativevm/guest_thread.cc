@@ -244,6 +244,7 @@ GuestThread* GuestThreadManager::CreateThread(
   raw->SetJniEnv(reinterpret_cast<uint64_t>(jni_env));
   raw->SetName(main ? "main" : "guest-" + std::to_string(tid));
   raw->cpu().SetBoundaryCheck(boundary_check_);
+  raw->cpu().SetFaultHandler(fault_handler_);
   if (!InitializeThreadTls(raw, error)) return nullptr;
   threads_[tid] = std::move(thread);
   return raw;
@@ -275,6 +276,14 @@ void GuestThreadManager::SetBoundaryCheck(A64Cpu::BoundaryCheck check) {
   boundary_check_ = std::move(check);
   for (const auto& entry : threads_) {
     entry.second->cpu().SetBoundaryCheck(boundary_check_);
+  }
+}
+
+void GuestThreadManager::SetFaultHandler(A64Cpu::FaultHandler handler) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  fault_handler_ = std::move(handler);
+  for (const auto& entry : threads_) {
+    entry.second->cpu().SetFaultHandler(fault_handler_);
   }
 }
 

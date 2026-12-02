@@ -22,7 +22,8 @@ class GuestSignalDispatcher {
   bool HandleExternal(const std::string& name, A64Cpu& cpu,
                       std::string* error);
   bool Deliver(int signal_number, GuestThread* thread, A64Cpu& cpu,
-               std::string* error);
+               std::string* error, bool apply_context = false);
+  bool HandleFault(A64FaultKind kind, A64Cpu& cpu, std::string* error);
   bool CheckPending(A64Cpu& cpu, std::string* error);
 
  private:

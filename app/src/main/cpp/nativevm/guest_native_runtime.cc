@@ -32,6 +32,10 @@ GuestNativeRuntime::GuestNativeRuntime()
       [this](A64Cpu& cpu, std::string* error) {
         return signals_->CheckPending(cpu, error);
       });
+  threads_->SetFaultHandler(
+      [this](A64FaultKind kind, A64Cpu& cpu, std::string* error) {
+        return signals_->HandleFault(kind, cpu, error);
+      });
   syscalls_ = std::make_unique<GuestSyscallDispatcher>(
       address_space_, *threads_, 4096);
   threads_->SetExitCallback(
