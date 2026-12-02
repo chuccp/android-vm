@@ -74,6 +74,9 @@ public final class HardenedNativeFixture {
     /** Guest libm single/double precision probe. */
     public static native int nativeMathProbe();
 
+    /** Guest uname/time/prctl/ptrace observation probe. */
+    public static native int nativeSystemProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -254,5 +257,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndRegister();
         int result = nativeMathProbe();
         return result == 597 ? 597 : result;
+    }
+
+    /** Guest hardening observation surface -> 598. */
+    public static int probeSystem() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAndRegister();
+        int result = nativeSystemProbe();
+        return result == 598 ? 598 : result;
     }
 }

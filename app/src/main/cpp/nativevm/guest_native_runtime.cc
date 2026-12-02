@@ -90,10 +90,13 @@ GuestNativeRuntime::GuestNativeRuntime()
       "msync",
       "fcntl",                "dup",               "dup2",
       "pipe",                 "pipe2",             "clock_gettime",
-      "getrandom",            "ftruncate",         "access",
+      "gettimeofday",         "nanosleep",         "getrandom",
+      "ftruncate",            "access",
       "faccessat",            "readlinkat",        "mkdirat",
       "unlinkat",             "unlink",             "getcwd",
-      "getpagesize",
+      "getpagesize",          "uname",             "getppid",
+      "getuid",               "geteuid",           "getgid",
+      "getegid",              "prctl",             "ptrace",
       "sysconf",              "sched_yield",
       "pthread_mutex_init",   "pthread_mutex_destroy",
       "pthread_mutex_lock",   "pthread_mutex_trylock",
@@ -1918,8 +1921,12 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       name == "fcntl" ||
       name == "dup" || name == "pipe" || name == "pipe2" ||
       name == "clock_gettime" || name == "getrandom" ||
+      name == "gettimeofday" || name == "nanosleep" ||
       name == "memfd_create" || name == "ftruncate" ||
-      name == "sched_yield") {
+      name == "sched_yield" || name == "uname" ||
+      name == "getppid" || name == "getuid" || name == "geteuid" ||
+      name == "getgid" || name == "getegid" || name == "prctl" ||
+      name == "ptrace") {
     GuestSyscallDispatcher::Arguments arguments{};
     for (size_t index = 0; index < arguments.size(); ++index) {
       arguments[index] = cpu.ReadX(static_cast<int>(index));
@@ -1947,12 +1954,24 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     if (name == "clock_gettime") {
       number = guest_syscall_numbers::kClockGettime;
     }
+    if (name == "gettimeofday") {
+      number = guest_syscall_numbers::kGettimeofday;
+    }
+    if (name == "nanosleep") number = guest_syscall_numbers::kNanosleep;
     if (name == "getrandom") number = guest_syscall_numbers::kGetrandom;
     if (name == "memfd_create") {
       number = guest_syscall_numbers::kMemfdCreate;
     }
     if (name == "ftruncate") number = guest_syscall_numbers::kFtruncate;
     if (name == "sched_yield") number = guest_syscall_numbers::kSchedYield;
+    if (name == "uname") number = guest_syscall_numbers::kUname;
+    if (name == "getppid") number = guest_syscall_numbers::kGetppid;
+    if (name == "getuid") number = guest_syscall_numbers::kGetuid;
+    if (name == "geteuid") number = guest_syscall_numbers::kGeteuid;
+    if (name == "getgid") number = guest_syscall_numbers::kGetgid;
+    if (name == "getegid") number = guest_syscall_numbers::kGetegid;
+    if (name == "prctl") number = guest_syscall_numbers::kPrctl;
+    if (name == "ptrace") number = guest_syscall_numbers::kPtrace;
     return dispatch_guest_syscall(number, arguments, true);
   }
   if (name == "open") {

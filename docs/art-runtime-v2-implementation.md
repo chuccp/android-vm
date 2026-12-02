@@ -68,7 +68,7 @@ Guest 并发调度采用原生协程（GuestTask/Carrier）替代线程（第 14
 - 核心 VM / 加固 APK 启动主链 / 生命周期 / 首帧提交链路可用（证据见根
   `README.md` §0）；
 - Guest Native VM 首版闭环：target APK 内 arm64 ELF 由自研 loader、地址空间、
-  AArch64 CPU 和 Guest JNI runtime 执行；`JNI_OnLoad` 返回 1.6，R8 18/18；
+  AArch64 CPU 和 Guest JNI runtime 执行；`JNI_OnLoad` 返回 1.6，R8 19/19；
 - 设备 Guest native 路径不使用宿主 `dlopen/dlsym`，失败不回退宿主执行；
 - 解释器 native 派发由 `VMState` 持有，不注册进程级 Hook；
 - UI Bridge 当前实现为 **ViewSnapshot/ViewPatch + 宿主真控件物化**

@@ -6,8 +6,12 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sys/prctl.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -422,6 +426,34 @@ Java_com_coke_vm_HardenedNativeFixture_nativeMathProbe(
   return 597;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_vm_HardenedNativeFixture_nativeSystemProbe(
+    JNIEnv*, jclass) {
+  struct utsname identity = {};
+  if (uname(&identity) != 0) return -1;
+  if (std::strcmp(identity.sysname, "Linux") != 0 ||
+      std::strcmp(identity.machine, "aarch64") != 0) {
+    return -2;
+  }
+
+  struct timeval current = {};
+  if (gettimeofday(&current, nullptr) != 0 || current.tv_sec <= 0) {
+    return -3;
+  }
+
+  struct timespec delay = {};
+  delay.tv_nsec = 1000000;
+  if (nanosleep(&delay, nullptr) != 0) return -4;
+  if (prctl(PR_GET_DUMPABLE) != 1) return -5;
+
+  errno = 0;
+  if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != -1 ||
+      errno != EPERM) {
+    return -6;
+  }
+  return 598;
+}
+
 const JNINativeMethod kFixtureMethods[] = {
     {const_cast<char*>("a"), const_cast<char*>("(I)I"),
      reinterpret_cast<void*>(&Java_com_coke_vm_HardenedNativeFixture_a)},
@@ -449,6 +481,10 @@ const JNINativeMethod kFixtureMethods[] = {
      const_cast<char*>("()I"),
      reinterpret_cast<void*>(
          &Java_com_coke_vm_HardenedNativeFixture_nativeMathProbe)},
+    {const_cast<char*>("nativeSystemProbe"),
+     const_cast<char*>("()I"),
+     reinterpret_cast<void*>(
+         &Java_com_coke_vm_HardenedNativeFixture_nativeSystemProbe)},
 };
 
 extern "C" JNIEXPORT void JNICALL
