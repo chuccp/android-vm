@@ -110,6 +110,32 @@ int main() {
                     std::string(mapped_text) == "abc",
                 "Guest private file mmap copies file pages into Guest memory");
 
+  GuestSyscallResult shared_mapping = syscalls.Dispatch(
+      guest_syscall_numbers::kMmap,
+      {0, 4096, PROT_READ | PROT_WRITE, 0x01, opened.value, 0}, cpu,
+      main_thread);
+  GuestSyscallResult synced;
+  GuestSyscallResult unmapped_shared;
+  if (shared_mapping.error == 0) {
+    memory.WriteU8(shared_mapping.value, 'z');
+    synced = syscalls.Dispatch(guest_syscall_numbers::kMsync,
+                               {shared_mapping.value, 4096, MS_SYNC, 0, 0, 0},
+                               cpu, main_thread);
+    unmapped_shared = syscalls.Dispatch(
+        guest_syscall_numbers::kMunmap,
+        {shared_mapping.value, 4096, 0, 0, 0, 0}, cpu, main_thread);
+  }
+  syscalls.Dispatch(guest_syscall_numbers::kLseek,
+                    {opened.value, 0, SEEK_SET, 0, 0, 0}, cpu, main_thread);
+  syscalls.Dispatch(guest_syscall_numbers::kRead,
+                    {opened.value, buffer + 0x360, 1, 0, 0, 0}, cpu,
+                    main_thread);
+  uint8_t shared_byte = 0;
+  memory.ReadU8(buffer + 0x360, &shared_byte);
+  pass &= Check(shared_mapping.error == 0 && synced.error == 0 &&
+                    unmapped_shared.error == 0 && shared_byte == 'z',
+                "Guest MAP_SHARED mmap/msync writes back through the FD");
+
   GuestSyscallResult mapped = syscalls.Dispatch(
       guest_syscall_numbers::kMmap,
       {0, 4096, PROT_READ | PROT_WRITE, 0x22, static_cast<uint64_t>(-1), 0},

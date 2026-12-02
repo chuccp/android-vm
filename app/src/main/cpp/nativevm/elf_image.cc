@@ -35,6 +35,10 @@ constexpr int64_t kDtRelrEnt = 37;
 constexpr int64_t kDtAndroidRelr = 0x6fffe000;
 constexpr int64_t kDtAndroidRelrSz = 0x6fffe001;
 constexpr int64_t kDtAndroidRelrEnt = 0x6fffe003;
+constexpr int64_t kDtAndroidRel = 0x6000000f;
+constexpr int64_t kDtAndroidRelSz = 0x60000010;
+constexpr int64_t kDtAndroidRela = 0x60000011;
+constexpr int64_t kDtAndroidRelaSz = 0x60000012;
 
 constexpr uint32_t kRAarch64Abs64 = 257;
 constexpr uint32_t kRAarch64GlobDat = 1025;
@@ -455,6 +459,10 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   uint64_t relr = 0;
   uint64_t relr_size = 0;
   uint64_t relr_entry_size = 8;
+  uint64_t android_rel = 0;
+  uint64_t android_rel_size = 0;
+  uint64_t android_rela = 0;
+  uint64_t android_rela_size = 0;
   uint64_t init_array = 0;
   uint64_t init_array_size = 0;
   for (uint64_t offset = parsed.dynamic_file_offset;
@@ -515,6 +523,18 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       case kDtAndroidRelrEnt:
         relr_entry_size = entry.value;
         break;
+      case kDtAndroidRel:
+        android_rel = entry.value;
+        break;
+      case kDtAndroidRelSz:
+        android_rel_size = entry.value;
+        break;
+      case kDtAndroidRela:
+        android_rela = entry.value;
+        break;
+      case kDtAndroidRelaSz:
+        android_rela_size = entry.value;
+        break;
       default:
         break;
     }
@@ -528,6 +548,83 @@ std::unique_ptr<ElfImage> ElfImage::Load(
     if (error != nullptr) *error = "nativevm: only ELF RELA relocations are supported";
     return nullptr;
   }
+
+  auto apply_one_relocation = [&](uint64_t relocation_offset, uint64_t info,
+                                  int64_t addend, bool implicit_addend) {
+    const uintptr_t target = image->load_bias_ + relocation_offset;
+    if (implicit_addend) {
+      uint64_t current = 0;
+      if (!address_space.ReadU64(target, &current)) {
+        if (error != nullptr) *error = "nativevm: relocation target read fault";
+        return false;
+      }
+      addend = static_cast<int64_t>(current);
+    }
+    const uint32_t type = static_cast<uint32_t>(info & 0xffffffffu);
+    const uint32_t symbol_index = static_cast<uint32_t>(info >> 32);
+    uint64_t value = 0;
+    if (type == kRAarch64Relative) {
+      value = image->load_bias_ + static_cast<uint64_t>(addend);
+    } else if (type == kRAarch64Irelative) {
+      image->ifunc_relocations_.push_back(GuestIfuncRelocation{
+          target, image->load_bias_ + static_cast<uint64_t>(addend)});
+      return true;
+    } else if (type == kRAarch64Abs64 || type == kRAarch64GlobDat ||
+               type == kRAarch64JumpSlot) {
+      if (symbol_index >= symbols.size()) {
+        if (error != nullptr) {
+          *error = "nativevm: relocation symbol out of range";
+        }
+        return false;
+      }
+      std::string name = symbol_name(symbol_index);
+      const bool symbol_is_ifunc =
+          (symbols[symbol_index].info & 0xFu) == kSttGnuIfunc ||
+          external_ifunc_symbols.find(name) != external_ifunc_symbols.end();
+      const auto [version, hidden] = symbol_version(symbol_index);
+      auto defined = image->symbols_.find(name);
+      if (defined != image->symbols_.end()) {
+        if (symbol_is_ifunc) {
+          image->ifunc_relocations_.push_back(GuestIfuncRelocation{
+              target, defined->second.address + static_cast<uint64_t>(addend)});
+          return true;
+        }
+        value = defined->second.address + static_cast<uint64_t>(addend);
+      } else {
+        auto external = external_symbols.find(name);
+        if (!version.empty()) {
+          external = external_symbols.find(
+              name + (hidden ? "@" : "@@") + version);
+        }
+        if (external == external_symbols.end()) {
+          external = external_symbols.find(name);
+        }
+        if (external == external_symbols.end()) {
+          if (error != nullptr) *error = "nativevm: unresolved symbol " + name;
+          return false;
+        }
+        if (symbol_is_ifunc) {
+          image->ifunc_relocations_.push_back(GuestIfuncRelocation{
+              target, external->second + static_cast<uint64_t>(addend)});
+          image->external_symbol_count_++;
+          return true;
+        }
+        value = external->second + static_cast<uint64_t>(addend);
+        image->external_symbol_count_++;
+      }
+    } else {
+      if (error != nullptr) {
+        *error = "nativevm: unsupported relocation type " +
+                 std::to_string(type);
+      }
+      return false;
+    }
+    if (!address_space.WriteU64(target, value)) {
+      if (error != nullptr) *error = "nativevm: relocation target outside image";
+      return false;
+    }
+    return true;
+  };
 
   auto apply_relocations = [&](uint64_t table, uint64_t table_size) -> bool {
     if (table == 0 || table_size == 0) return true;
@@ -543,75 +640,119 @@ std::unique_ptr<ElfImage> ElfImage::Load(
           image->load_bias_ + static_cast<uintptr_t>(table + offset);
       if (!address_space.ReadU64(source, &relocation_offset) ||
           !address_space.ReadU64(source + 8, &info) ||
-          !address_space.ReadU64(source + 16, reinterpret_cast<uint64_t*>(&addend))) {
-        if (error != nullptr) *error = "nativevm: RELA outside image";
+          !address_space.ReadU64(
+              source + 16, reinterpret_cast<uint64_t*>(&addend)) ||
+          !apply_one_relocation(relocation_offset, info, addend, false)) {
+        if (error != nullptr && error->empty()) {
+          *error = "nativevm: RELA outside image";
+        }
         return false;
       }
-      const uint32_t type = static_cast<uint32_t>(info & 0xffffffffu);
-      const uint32_t symbol_index = static_cast<uint32_t>(info >> 32);
+    }
+    return true;
+  };
+
+  auto apply_android_packed = [&](uint64_t table, uint64_t table_size,
+                                  bool has_addends) -> bool {
+    if (table == 0 || table_size == 0) return true;
+    const uintptr_t data =
+        image->load_bias_ + static_cast<uintptr_t>(table);
+    uint64_t cursor = 0;
+    uint32_t magic = 0;
+    if (table_size >= sizeof(magic) &&
+        address_space.ReadU32(data, &magic) &&
+        magic == 0x32535041u) {  // "APS2"
+      cursor = sizeof(magic);
+    }
+    auto pop_sleb = [&](int64_t* output) {
       uint64_t value = 0;
-      if (type == kRAarch64Relative) {
-        value = image->load_bias_ + static_cast<uint64_t>(addend);
-      } else if (type == kRAarch64Irelative) {
-        image->ifunc_relocations_.push_back(GuestIfuncRelocation{
-            image->load_bias_ + relocation_offset,
-            image->load_bias_ + static_cast<uint64_t>(addend)});
-        continue;
-      } else if (type == kRAarch64Abs64 || type == kRAarch64GlobDat ||
-                 type == kRAarch64JumpSlot) {
-        if (symbol_index >= symbols.size()) {
-          if (error != nullptr) *error = "nativevm: relocation symbol out of range";
+      unsigned shift = 0;
+      uint8_t byte = 0;
+      do {
+        if (cursor >= table_size ||
+            !address_space.ReadU8(data + cursor, &byte) || shift >= 64) {
           return false;
         }
-        std::string name = symbol_name(symbol_index);
-        const bool symbol_is_ifunc =
-            (symbols[symbol_index].info & 0xFu) == kSttGnuIfunc ||
-            external_ifunc_symbols.find(name) !=
-                external_ifunc_symbols.end();
-        const auto [version, hidden] = symbol_version(symbol_index);
-        auto defined = image->symbols_.find(name);
-        if (defined != image->symbols_.end()) {
-          if (symbol_is_ifunc) {
-            image->ifunc_relocations_.push_back(GuestIfuncRelocation{
-                image->load_bias_ + relocation_offset,
-                defined->second.address + static_cast<uint64_t>(addend)});
-            continue;
-          }
-          value = defined->second.address + static_cast<uint64_t>(addend);
+        ++cursor;
+        value |= static_cast<uint64_t>(byte & 0x7Fu) << shift;
+        shift += 7;
+      } while ((byte & 0x80u) != 0);
+      if (shift < 64 && (byte & 0x40u) != 0) {
+        value |= ~uint64_t{0} << shift;
+      }
+      *output = static_cast<int64_t>(value);
+      return true;
+    };
+    auto pop_size = [&](uint64_t* output) {
+      int64_t value = 0;
+      if (!pop_sleb(&value) || value < 0) return false;
+      *output = static_cast<uint64_t>(value);
+      return true;
+    };
+    uint64_t relocation_count = 0;
+    uint64_t relocation_offset = 0;
+    if (!pop_size(&relocation_count) || !pop_size(&relocation_offset)) {
+      if (error != nullptr) *error = "nativevm: truncated packed relocation";
+      return false;
+    }
+    constexpr uint64_t kGroupedByInfo = 1;
+    constexpr uint64_t kGroupedByOffsetDelta = 2;
+    constexpr uint64_t kGroupedByAddend = 4;
+    constexpr uint64_t kHasAddend = 8;
+    uint64_t processed = 0;
+    int64_t addend = 0;
+    while (processed < relocation_count) {
+      uint64_t group_size = 0;
+      uint64_t group_flags = 0;
+      if (!pop_size(&group_size) || !pop_size(&group_flags) ||
+          group_size == 0 || group_size > relocation_count - processed) {
+        if (error != nullptr) *error = "nativevm: invalid packed group";
+        return false;
+      }
+      int64_t grouped_offset_delta = 0;
+      uint64_t info = 0;
+      if ((group_flags & kGroupedByOffsetDelta) != 0 &&
+          !pop_sleb(&grouped_offset_delta)) {
+        return false;
+      }
+      if ((group_flags & kGroupedByInfo) != 0 && !pop_size(&info)) {
+        return false;
+      }
+      const bool has = (group_flags & kHasAddend) != 0;
+      const bool grouped_addend = (group_flags & kGroupedByAddend) != 0;
+      if (has_addends) {
+        if (!has) {
+          addend = 0;
+        } else if (grouped_addend) {
+          int64_t delta = 0;
+          if (!pop_sleb(&delta)) return false;
+          addend += delta;
+        }
+      }
+      for (uint64_t index = 0; index < group_size; ++index) {
+        if ((group_flags & kGroupedByOffsetDelta) != 0) {
+          relocation_offset = static_cast<uint64_t>(
+              static_cast<int64_t>(relocation_offset) + grouped_offset_delta);
         } else {
-          auto external = external_symbols.find(name);
-          if (!version.empty()) {
-            external = external_symbols.find(
-                name + (hidden ? "@" : "@@") + version);
-          }
-          if (external == external_symbols.end()) {
-            external = external_symbols.find(name);
-          }
-          if (external == external_symbols.end()) {
-            if (error != nullptr) *error = "nativevm: unresolved symbol " + name;
-            return false;
-          }
-          if (symbol_is_ifunc) {
-            image->ifunc_relocations_.push_back(GuestIfuncRelocation{
-                image->load_bias_ + relocation_offset,
-                external->second + static_cast<uint64_t>(addend)});
-            image->external_symbol_count_++;
-            continue;
-          }
-          value = external->second + static_cast<uint64_t>(addend);
-          image->external_symbol_count_++;
+          int64_t delta = 0;
+          if (!pop_sleb(&delta)) return false;
+          relocation_offset = static_cast<uint64_t>(
+              static_cast<int64_t>(relocation_offset) + delta);
         }
-      } else {
-        if (error != nullptr) {
-          *error = "nativevm: unsupported relocation type " + std::to_string(type);
+        if ((group_flags & kGroupedByInfo) == 0 && !pop_size(&info)) {
+          return false;
         }
-        return false;
+        if (has_addends && has && !grouped_addend) {
+          int64_t delta = 0;
+          if (!pop_sleb(&delta)) return false;
+          addend += delta;
+        }
+        if (!apply_one_relocation(relocation_offset, info, addend,
+                                  !has_addends)) {
+          return false;
+        }
       }
-      const uintptr_t target = image->load_bias_ + relocation_offset;
-      if (!address_space.WriteU64(target, value)) {
-        if (error != nullptr) *error = "nativevm: relocation target outside image";
-        return false;
-      }
+      processed += group_size;
     }
     return true;
   };
@@ -667,7 +808,10 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   };
 
   if (!apply_relocations(rela, rela_size) ||
-      !apply_relocations(jmprel, jmprel_size) || !apply_relr()) {
+      !apply_relocations(jmprel, jmprel_size) ||
+      !apply_android_packed(android_rela, android_rela_size, true) ||
+      !apply_android_packed(android_rel, android_rel_size, false) ||
+      !apply_relr()) {
     return nullptr;
   }
 

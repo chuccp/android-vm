@@ -148,6 +148,9 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(
     case kMprotect:
       return Mprotect(arguments[0], arguments[1],
                       static_cast<int>(arguments[2]));
+    case kMsync:
+      return Msync(arguments[0], arguments[1],
+                   static_cast<int>(arguments[2]));
     case kFcntl:
       return Fcntl(arguments[0], static_cast<int>(arguments[1]), arguments[2]);
     case kDup:
@@ -446,15 +449,36 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments& arguments) {
     return GuestSyscallResult::Error(ENOTSUP);
   }
   const bool anonymous = (flags & kLinuxMapAnonymous) != 0;
-  if (!anonymous && (flags & kLinuxMapShared) != 0) {
-    return GuestSyscallResult::Error(ENODEV);
-  }
   if (arguments[1] == 0) {
     return GuestSyscallResult::Error(EINVAL);
   }
   const size_t size =
       static_cast<size_t>(AlignUp(arguments[1], guest_page_size_));
   const int requested_protection = HostProtection(static_cast<int>(arguments[2]));
+  if (!anonymous && (flags & kLinuxMapShared) != 0) {
+    const long host_page_size = ::sysconf(_SC_PAGESIZE);
+    if (host_page_size <= 0 ||
+        (arguments[5] % static_cast<uint64_t>(host_page_size)) != 0) {
+      return GuestSyscallResult::Error(EINVAL);
+    }
+    const int host_fd = HostFd(arguments[4]);
+    if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+    void* memory = ::mmap(nullptr, size, requested_protection, MAP_SHARED,
+                          host_fd, static_cast<off_t>(arguments[5]));
+    if (memory == MAP_FAILED) return GuestSyscallResult::Error(errno);
+    if ((reinterpret_cast<uintptr_t>(memory) &
+         (guest_page_size_ - 1)) != 0) {
+      ::munmap(memory, size);
+      return GuestSyscallResult::Error(ENOTSUP);
+    }
+    if (!address_space_.Adopt(memory, size, requested_protection, "guest-mmap",
+                              nullptr, GuestMemoryKind::kGeneric, 0,
+                              guest_page_size_)) {
+      ::munmap(memory, size);
+      return GuestSyscallResult::Error(ENOMEM);
+    }
+    return GuestSyscallResult::Ok(reinterpret_cast<uint64_t>(memory));
+  }
   std::string error;
   void* memory = address_space_.Reserve(
       size, anonymous ? requested_protection : (PROT_READ | PROT_WRITE),
@@ -507,6 +531,18 @@ GuestSyscallResult GuestSyscallDispatcher::Mprotect(uint64_t address,
                                 nullptr)
              ? GuestSyscallResult::Ok()
              : GuestSyscallResult::Error(EINVAL);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Msync(uint64_t address,
+                                                  uint64_t length,
+                                                  int flags) {
+  if (!address_space_.Contains(address, length)) {
+    return GuestSyscallResult::Error(ENOMEM);
+  }
+  return ::msync(reinterpret_cast<void*>(address),
+                 static_cast<size_t>(length), flags) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
 }
 
 GuestSyscallResult GuestSyscallDispatcher::Fcntl(uint64_t fd, int command,

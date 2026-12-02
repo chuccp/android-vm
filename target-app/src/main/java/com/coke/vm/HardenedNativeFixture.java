@@ -53,6 +53,9 @@ public final class HardenedNativeFixture {
     /** Packed RELR + IFUNC target module probe. */
     public static native int nativeAdvancedProbe();
 
+    /** Legacy Android packed RELA probe. */
+    public static native int nativeAndroidPackedProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -173,5 +176,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAdvanced();
         int result = nativeAdvancedProbe();
         return result == 590 ? 590 : result;
+    }
+
+    /** Android packed RELA 全通过 -> 591。 */
+    public static int probeAndroidPacked() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAndroidPacked();
+        int result = nativeAndroidPackedProbe();
+        return result == 591 ? 591 : result;
     }
 }

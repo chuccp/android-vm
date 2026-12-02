@@ -40,6 +40,7 @@ inline constexpr uint64_t kGettid = 178;
 inline constexpr uint64_t kMunmap = 215;
 inline constexpr uint64_t kMmap = 222;
 inline constexpr uint64_t kMprotect = 226;
+inline constexpr uint64_t kMsync = 227;
 inline constexpr uint64_t kMadvise = 233;
 inline constexpr uint64_t kGetrandom = 278;
 inline constexpr uint64_t kMemfdCreate = 279;
@@ -91,6 +92,7 @@ class GuestSyscallDispatcher {
   GuestSyscallResult Munmap(uint64_t address, uint64_t length);
   GuestSyscallResult Mprotect(uint64_t address, uint64_t length,
                               int protection);
+  GuestSyscallResult Msync(uint64_t address, uint64_t length, int flags);
   GuestSyscallResult Fcntl(uint64_t fd, int command, uint64_t argument);
   GuestSyscallResult Dup(uint64_t fd);
   GuestSyscallResult Dup3(uint64_t old_fd, uint64_t new_fd);

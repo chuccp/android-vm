@@ -34,4 +34,10 @@ public final class HardenedNativeLoader {
         System.loadLibrary("hardened_advanced");
         return 590;
     }
+
+    /** Load the legacy Android packed RELA compatibility module. */
+    public static int loadAndroidPacked() {
+        System.loadLibrary("hardened_android_packed");
+        return 591;
+    }
 }

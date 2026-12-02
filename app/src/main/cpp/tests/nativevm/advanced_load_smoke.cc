@@ -29,10 +29,14 @@ bool Check(bool condition, const std::string& message) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 3) return 2;
+  if (argc != 4) return 2;
   std::vector<uint8_t> provider;
   std::vector<uint8_t> elf;
-  if (!ReadFile(argv[1], &provider) || !ReadFile(argv[2], &elf)) return 2;
+  std::vector<uint8_t> unloadable;
+  if (!ReadFile(argv[1], &provider) || !ReadFile(argv[2], &elf) ||
+      !ReadFile(argv[3], &unloadable)) {
+    return 2;
+  }
   using namespace dexvm::nativevm;
   GuestNativeRuntime runtime;
   std::string error;
@@ -48,6 +52,7 @@ int main(int argc, char** argv) {
   pass &= Check(loaded.ok, loaded.ok ? "advanced Guest module loaded"
                                      : loaded.error);
   if (!loaded.ok) return 1;
+  const size_t base_module_count = runtime.loaded_module_count();
   pass &= Check(!runtime.image()->ifunc_relocations().empty(),
                 "ELF IFUNC relocations retained for Guest resolver execution");
   pass &= Check(runtime.PrepareJniShell(&error),
@@ -61,5 +66,72 @@ int main(int argc, char** argv) {
   }
   pass &= Check(call.ok && call.value == 590,
                 "packed RELR and IFUNC target probe returns 590");
+  runtime.SetGuestLibraryLoader([&](const std::string& path) {
+    if (path.find("libhardened_android_packed.so") != std::string::npos) {
+      return runtime.Load(
+          unloadable, "/data/app/lib/arm64/libhardened_android_packed.so");
+    }
+    NativeLoadResult missing;
+    missing.error = "nativevm: unknown test Guest library " + path;
+    return missing;
+  });
+  uint64_t dlopen_token = 0;
+  uint64_t dlclose_token = 0;
+  if (!runtime.FindExternalSymbol("dlopen", &dlopen_token) ||
+      !runtime.FindExternalSymbol("dlclose", &dlclose_token)) {
+    return 1;
+  }
+  const uint64_t arena = runtime.AllocateGuestMemory(0x1000, 16, &error);
+  if (arena == 0) return 1;
+  const uint64_t path_address = arena + 0x100;
+  const uint64_t handle_address = arena + 0x200;
+  const std::string packed_name = "libhardened_android_packed.so";
+  runtime.address_space().Write(path_address, packed_name.c_str(),
+                                packed_name.size() + 1);
+  const uint64_t open_program = arena + 0x400;
+  const uint64_t close_program = arena + 0x500;
+  auto mov_wide = [](std::vector<uint32_t>* code, int reg, uint64_t value) {
+    code->push_back(0xD2800000u |
+                    (static_cast<uint32_t>(value & 0xFFFFu) << 5) |
+                    static_cast<uint32_t>(reg));
+    for (int shift = 16; shift <= 48; shift += 16) {
+      code->push_back(0xF2800000u |
+                      (static_cast<uint32_t>(shift / 16) << 21) |
+                      (static_cast<uint32_t>((value >> shift) & 0xFFFFu) << 5) |
+                      static_cast<uint32_t>(reg));
+    }
+  };
+  std::vector<uint32_t> open_code;
+  open_code.push_back(0x910003D3u);
+  mov_wide(&open_code, 16, dlopen_token);
+  mov_wide(&open_code, 0, path_address);
+  open_code.push_back(0xD2800041u);  // mov x1, #2
+  open_code.push_back(0xD63F0200u);
+  mov_wide(&open_code, 16, handle_address);
+  open_code.push_back(0xF9000200u);
+  open_code.push_back(0x9100027Eu);
+  open_code.push_back(0xD65F03C0u);
+  std::vector<uint32_t> close_code;
+  close_code.push_back(0x910003D3u);
+  mov_wide(&close_code, 16, dlclose_token);
+  mov_wide(&close_code, 17, handle_address);
+  close_code.push_back(0xF9400220u);
+  close_code.push_back(0xD63F0200u);
+  close_code.push_back(0x9100027Eu);
+  close_code.push_back(0xD65F03C0u);
+  runtime.address_space().Write(open_program, open_code.data(),
+                                open_code.size() * sizeof(uint32_t));
+  runtime.address_space().Write(close_program, close_code.data(),
+                                close_code.size() * sizeof(uint32_t));
+  NativeCallResult opened = runtime.CallAddress(open_program, {});
+  uint64_t handle = 0;
+  runtime.address_space().ReadU64(handle_address, &handle);
+  pass &= Check(opened.ok && handle != 0 &&
+                    runtime.loaded_module_count() == base_module_count + 1,
+                "Guest dlopen loads a module through the Guest ELF loader");
+  NativeCallResult closed = runtime.CallAddress(close_program, {});
+  pass &= Check(closed.ok && closed.value == 0 &&
+                    runtime.loaded_module_count() == base_module_count,
+                "Guest dlclose unmaps an unreferenced Guest module");
   return pass ? 0 : 1;
 }

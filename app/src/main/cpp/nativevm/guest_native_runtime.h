@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,7 @@ class GuestNativeRuntime {
   bool BindJavaThreadPeer(uint64_t pthread_identity, uint64_t peer,
                           std::string* error);
   uint64_t FindJavaThreadPeer(uint64_t pthread_identity) const;
+  size_t loaded_module_count() const { return modules_.size(); }
 
   bool has_executable_guest_range() const {
     return address_space_.HasExecutableRange();
@@ -88,6 +90,8 @@ class GuestNativeRuntime {
   uint64_t AllocateGuestString(const std::string& value, std::string* error);
   uint64_t ResolveDlopen(uint64_t path_address, int flags);
   uint64_t ResolveDlsym(uint64_t handle, uint64_t name_address);
+  int ResolveDlclose(uint64_t handle, std::string* error);
+  bool UnloadGuestLibrary(uint64_t module_base, std::string* error);
   int64_t ResolveDlIterate(uint64_t callback, uint64_t data,
                            A64Cpu& cpu, std::string* error);
   bool ResolveGuestRam(uint64_t address, uint64_t* begin, uint64_t* end) const;
@@ -107,6 +111,8 @@ class GuestNativeRuntime {
   std::map<uint64_t, uint64_t> path_strings_;
   std::map<std::string, uint64_t> dl_handles_;
   std::map<uint64_t, uint64_t> dl_handle_modules_;
+  std::map<uint64_t, size_t> dl_handle_refs_;
+  std::set<uint64_t> dl_owned_modules_;
   std::map<uint64_t, uint64_t> dl_phdr_infos_;
   GuestLibraryLoader guest_library_loader_;
   std::mutex pthread_key_mutex_;

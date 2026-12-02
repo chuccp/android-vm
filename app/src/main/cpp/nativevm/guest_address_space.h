@@ -54,6 +54,10 @@ class GuestAddressSpace {
                 const std::string& name, std::string* error,
                 GuestMemoryKind kind = GuestMemoryKind::kGeneric,
                 uint32_t generation = 0, size_t page_size = 0);
+  bool Adopt(void* base, size_t size, int protection, const std::string& name,
+             std::string* error,
+             GuestMemoryKind kind = GuestMemoryKind::kGeneric,
+             uint32_t generation = 0, size_t page_size = 0);
   bool Unmap(uintptr_t begin, size_t size, std::string* error);
   bool Protect(uintptr_t begin, size_t size, int protection,
                std::string* error);
@@ -70,6 +74,7 @@ class GuestAddressSpace {
   bool ReadU16(uintptr_t address, uint16_t* out) const;
   bool ReadU32(uintptr_t address, uint32_t* out) const;
   bool ReadU64(uintptr_t address, uint64_t* out) const;
+  bool WriteU8(uintptr_t address, uint8_t value);
   bool WriteU16(uintptr_t address, uint16_t value);
   bool WriteU32(uintptr_t address, uint32_t value);
   bool WriteU64(uintptr_t address, uint64_t value);

@@ -12,6 +12,7 @@ PAYLOAD="$OUT/libhardened_payload.so"
 FIXTURE="$OUT/libhardened_fixture.so"
 ADVANCED="$OUT/libhardened_advanced.so"
 IFUNC_PROVIDER="$OUT/libhardened_ifunc_provider.so"
+ANDROID_PACKED="$OUT/libhardened_android_packed.so"
 
 mkdir -p "$OUT"
 
@@ -25,10 +26,12 @@ unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_payload.so > "$PAYLOAD"
 unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_fixture.so > "$FIXTURE"
 unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_advanced.so > "$ADVANCED"
 unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_ifunc_provider.so > "$IFUNC_PROVIDER"
+unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_android_packed.so > "$ANDROID_PACKED"
 test -s "$PAYLOAD"
 test -s "$FIXTURE"
 test -s "$ADVANCED"
 test -s "$IFUNC_PROVIDER"
+test -s "$ANDROID_PACKED"
 
 echo "==== source compliance ===="
 if rg -n '\b(dlopen|dlsym)\s*\(' "$CPP/nativevm"; then
@@ -127,6 +130,20 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_syscall.cc" \
+  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/tests/nativevm/android_packed_load_smoke.cc" \
+  -o "$OUT/android_packed_load_smoke"
+
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
@@ -190,6 +207,7 @@ echo "==== host loader symbol audit ===="
 if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" "$OUT/fixture_load_smoke" \
     "$OUT/guest_thread_smoke" "$OUT/runtime_pthread_smoke" \
     "$OUT/advanced_load_smoke" \
+    "$OUT/android_packed_load_smoke" \
     "$OUT/pthread_sync_smoke" "$OUT/futex_queue_smoke" \
     "$OUT/thread_identity_smoke" "$OUT/carrier_stress_smoke" \
     "$OUT/guest_syscall_smoke" "$OUT/address_space_thread_smoke" |
@@ -215,7 +233,10 @@ echo "==== guest pthread synchronization ===="
 "$OUT/pthread_sync_smoke"
 
 echo "==== Guest RELR/IFUNC/dynamic symbols ===="
-"$OUT/advanced_load_smoke" "$IFUNC_PROVIDER" "$ADVANCED"
+"$OUT/advanced_load_smoke" "$IFUNC_PROVIDER" "$ADVANCED" "$ANDROID_PACKED"
+
+echo "==== Android packed RELA ===="
+"$OUT/android_packed_load_smoke" "$ANDROID_PACKED"
 
 echo "==== guest futex queue/requeue/wake-op ===="
 "$OUT/futex_queue_smoke"

@@ -80,6 +80,24 @@ bool GuestAddressSpace::Register(uintptr_t begin, size_t size, int protection,
                         page_size, error);
 }
 
+bool GuestAddressSpace::Adopt(void* base, size_t size, int protection,
+                              const std::string& name, std::string* error,
+                              GuestMemoryKind kind, uint32_t generation,
+                              size_t page_size) {
+  if (base == nullptr) {
+    if (error != nullptr) *error = "nativevm: cannot adopt null mapping";
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (!RegisterLocked(reinterpret_cast<uintptr_t>(base), size, protection,
+                      name, kind, generation, page_size, error)) {
+    return false;
+  }
+  mappings_.push_back(GuestMapping{base, size, protection, kind, page_size,
+                                   generation, name});
+  return true;
+}
+
 bool GuestAddressSpace::Unmap(uintptr_t begin, size_t size,
                               std::string* error) {
   if (size == 0 || AddOverflows(begin, size)) {
@@ -278,6 +296,10 @@ bool GuestAddressSpace::ReadU32(uintptr_t address, uint32_t* out) const {
 
 bool GuestAddressSpace::ReadU64(uintptr_t address, uint64_t* out) const {
   return Read(address, out, sizeof(*out));
+}
+
+bool GuestAddressSpace::WriteU8(uintptr_t address, uint8_t value) {
+  return Write(address, &value, sizeof(value));
 }
 
 bool GuestAddressSpace::WriteU16(uintptr_t address, uint16_t value) {

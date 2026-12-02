@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -196,6 +197,29 @@ static jint JNICALL FixtureSyscall(JNIEnv*, jclass) {
       munmap(mapping, page_size) != 0) {
     return -3;
   }
+
+  const char* shared_path = "/tmp/dexvm-shared-mmap.tmp";
+  if (access("/data/user/0/com.dexvm.host/cache", F_OK) == 0) {
+    shared_path =
+        "/data/user/0/com.dexvm.host/cache/dexvm-shared-mmap.tmp";
+  }
+  const int shared_fd = open(shared_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (shared_fd < 0) return -9;
+  const uint8_t seed = 'a';
+  if (write(shared_fd, &seed, 1) != 1) return -10;
+  void* shared_mapping = mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                              MAP_SHARED, shared_fd, 0);
+  if (shared_mapping == MAP_FAILED) return -11;
+  *static_cast<uint8_t*>(shared_mapping) = 's';
+  if (msync(shared_mapping, page_size, MS_SYNC) != 0 ||
+      munmap(shared_mapping, page_size) != 0 ||
+      lseek(shared_fd, 0, SEEK_SET) != 0) {
+    return -12;
+  }
+  uint8_t shared_read = 0;
+  if (read(shared_fd, &shared_read, 1) != 1 || shared_read != 's') return -13;
+  close(shared_fd);
+  unlink(shared_path);
 
   g_syscall_stage = 3;
   int pipe_fds[2] = {-1, -1};

@@ -217,6 +217,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      589, "nativeSyscallProbe mmap/pipe/getrandom/dlopen/dlsym"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeAdvanced", nullptr, nullptr, 0, 0, "I", true,
      590, "nativeAdvancedProbe packed RELR + IFUNC"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeAndroidPacked", nullptr, nullptr, 0, 0, "I", true,
+     591, "nativeAndroidPackedProbe legacy Android packed RELA"},
 };
 
 inline constexpr int kTargetExamProbeCount =

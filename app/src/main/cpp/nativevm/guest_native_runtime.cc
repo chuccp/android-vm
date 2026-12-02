@@ -52,11 +52,13 @@ GuestNativeRuntime::GuestNativeRuntime()
       "pread",                "pwrite",            "fstat",
       "stat",                 "fstatat",           "mmap",
       "mmap64",               "munmap",            "mprotect",
+      "msync",
       "fcntl",                "dup",               "dup2",
       "pipe",                 "pipe2",             "clock_gettime",
       "getrandom",            "ftruncate",         "access",
       "faccessat",            "readlinkat",        "mkdirat",
-      "unlinkat",             "getcwd",            "getpagesize",
+      "unlinkat",             "unlink",             "getcwd",
+      "getpagesize",
       "sysconf",              "sched_yield",
       "pthread_mutex_init",   "pthread_mutex_destroy",
       "pthread_mutex_lock",   "pthread_mutex_trylock",
@@ -326,7 +328,11 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
       }();
   if (path.empty()) return 1;
   auto existing_handle = dl_handles_.find(path);
-  if (existing_handle != dl_handles_.end()) return existing_handle->second;
+  if (existing_handle != dl_handles_.end()) {
+    dl_handle_refs_[existing_handle->second]++;
+    return existing_handle->second;
+  }
+  bool loaded_by_dlopen = false;
   auto loaded = std::find_if(
       modules_.begin(), modules_.end(), [&](const auto& module) {
         const std::string& candidate = module->guest_path();
@@ -349,6 +355,7 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
           nullptr);
       return 0;
     }
+    loaded_by_dlopen = true;
     loaded = std::find_if(
         modules_.begin(), modules_.end(), [&](const auto& module) {
           const std::string& candidate = module->guest_path();
@@ -367,6 +374,8 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
   uint64_t handle = next_dl_handle_++;
   dl_handles_[path] = handle;
   dl_handle_modules_[handle] = (*loaded)->base();
+  dl_handle_refs_[handle] = 1;
+  if (loaded_by_dlopen) dl_owned_modules_.insert((*loaded)->base());
   return handle;
 }
 
@@ -402,6 +411,77 @@ uint64_t GuestNativeRuntime::ResolveDlsym(uint64_t handle,
   dl_error_ = AllocateGuestString(
       "nativevm: Guest symbol not found: " + name, nullptr);
   return 0;
+}
+
+int GuestNativeRuntime::ResolveDlclose(uint64_t handle, std::string* error) {
+  dl_error_ = 0;
+  if (handle == 0 || handle == 1) return 0;
+  auto reference = dl_handle_refs_.find(handle);
+  auto module = dl_handle_modules_.find(handle);
+  if (reference == dl_handle_refs_.end() ||
+      module == dl_handle_modules_.end()) {
+    if (error != nullptr) *error = "nativevm: invalid Guest dlopen handle";
+    return 0;
+  }
+  if (--reference->second != 0) return 0;
+  const uint64_t module_base = module->second;
+  const bool owned =
+      dl_owned_modules_.erase(module_base) != 0;
+  dl_handle_modules_.erase(module);
+  dl_handle_refs_.erase(reference);
+  for (auto it = dl_handles_.begin(); it != dl_handles_.end();) {
+    if (it->second == handle) {
+      it = dl_handles_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (!owned) return 0;
+  if (!UnloadGuestLibrary(module_base, error)) return EBUSY;
+  return 0;
+}
+
+bool GuestNativeRuntime::UnloadGuestLibrary(uint64_t module_base,
+                                            std::string* error) {
+  auto module = std::find_if(
+      modules_.begin(), modules_.end(), [&](const auto& candidate) {
+        return candidate->base() == module_base;
+      });
+  if (module == modules_.end()) {
+    if (error != nullptr) *error = "nativevm: unload module not found";
+    return false;
+  }
+  const std::string& path = (*module)->guest_path();
+  for (const auto& candidate : modules_) {
+    if (candidate.get() == module->get()) continue;
+    for (const std::string& needed : candidate->needed()) {
+      if (needed == path ||
+          (path.size() > needed.size() &&
+           path.compare(path.size() - needed.size(), needed.size(), needed) ==
+               0 &&
+           path[path.size() - needed.size() - 1] == '/')) {
+        if (error != nullptr) {
+          *error = "nativevm: Guest module is still referenced by " +
+                   candidate->guest_path();
+        }
+        return false;
+      }
+    }
+  }
+  const uint32_t generation = (*module)->generation();
+  const size_t mapped_size = (*module)->mapped_size();
+  if (!address_space_.Unmap(module_base, mapped_size, error)) return false;
+  for (auto it = exports_.begin(); it != exports_.end();) {
+    if (it->second.module.value == generation) {
+      it = exports_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  path_strings_.erase(module_base);
+  dl_phdr_infos_.erase(module_base);
+  modules_.erase(module);
+  return true;
 }
 
 int64_t GuestNativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
@@ -1412,7 +1492,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "read" || name == "write" || name == "close" ||
       name == "lseek" || name == "pread" || name == "pwrite" ||
       name == "fstat" || name == "mmap" || name == "mmap64" ||
-      name == "munmap" || name == "mprotect" || name == "fcntl" ||
+      name == "munmap" || name == "mprotect" || name == "msync" ||
+      name == "fcntl" ||
       name == "dup" || name == "pipe" || name == "pipe2" ||
       name == "clock_gettime" || name == "getrandom" ||
       name == "memfd_create" || name == "ftruncate" ||
@@ -1434,6 +1515,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     if (name == "munmap") number = guest_syscall_numbers::kMunmap;
     if (name == "mprotect") number = guest_syscall_numbers::kMprotect;
+    if (name == "msync") number = guest_syscall_numbers::kMsync;
     if (name == "fcntl") number = guest_syscall_numbers::kFcntl;
     if (name == "dup") number = guest_syscall_numbers::kDup;
     if (name == "pipe" || name == "pipe2") {
@@ -1489,6 +1571,12 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0};
     return dispatch_guest_syscall(
         guest_syscall_numbers::kFaccessAt, arguments, true);
+  }
+  if (name == "unlink") {
+    GuestSyscallDispatcher::Arguments arguments{
+        static_cast<uint64_t>(-100), cpu.ReadX(0), 0, 0, 0, 0};
+    return dispatch_guest_syscall(
+        guest_syscall_numbers::kUnlinkAt, arguments, true);
   }
   if (name == "syscall") {
     GuestSyscallDispatcher::Arguments arguments{};
@@ -1710,8 +1798,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(ResolveDlsym(cpu.ReadX(0), cpu.ReadX(1)));
   }
   if (name == "dlclose") {
-    dl_error_ = 0;
-    return set_result(0);
+    return set_result(static_cast<uint64_t>(
+        ResolveDlclose(cpu.ReadX(0), error)));
   }
   if (name == "dl_iterate_phdr") {
     return set_result(static_cast<uint64_t>(ResolveDlIterate(

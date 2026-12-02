@@ -63,7 +63,8 @@ fixture 方法并断言其返回的**哨兵 int**（VM 少实现一个语义就�
   `FUTEX_WAKE_OP`；`nativeSyscallProbe` 验证 mmap/mprotect/munmap、pipe、getrandom、
   clock_gettime 和 Guest `dlopen/dlsym`；独立 `libhardened_advanced.so` 由 lld
   生成 packed RELR，并通过 `libhardened_ifunc_provider.so` 验证 external IFUNC
-  和 `dl_iterate_phdr`：
+  和 `dl_iterate_phdr`；`libhardened_android_packed.so` 验证 legacy Android
+  packed RELA：
   `a(I)I` 跨库混合、`b()Ljava/lang/String;`="vm-hardened-so"、`c()I` dladdr+pid 键、`d([B)[B` 滚动 XOR+数组 JNI 拷贝+空指针 ThrowNew、
   `e()V` ThrowNew(`IllegalArgumentException`,"hardened-native-failure")、`f()I` 跨库完整性、`g()I` JNI 上调 Java 静态回调(0x4f21)
 - 注意：**target-app 的 Java 侧没有 `System.loadLibrary`**——加载考面属于 host/VM 侧
@@ -208,5 +209,5 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
   （elevation 浮层卡片 + 外点关闭回灌）；断言 = `uiautomator dump` 真控件树 +
   logcat `DexVmUiBridge/DexVmDialog/DexVmPopup` 事件。
 - 2026-12-02（本机可见 Android Emulator `emulator-5554`，API 37 arm64）：
-  宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 11/11，
+  宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 12/12，
   `JNI_OnLoad version=65542`；R7 `uiautomator` 抓到真实 Guest Gallery/TextView 树。
