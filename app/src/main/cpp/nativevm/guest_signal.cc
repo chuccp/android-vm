@@ -24,6 +24,10 @@ constexpr uint64_t kSignalMask = 0xFFFFFFFFFFFFFFFFull;
 constexpr uint64_t kSigBlock = 0;
 constexpr uint64_t kSigUnblock = 1;
 constexpr uint64_t kSigSetMask = 2;
+constexpr uint32_t kIllIllopc = 1;
+constexpr uint32_t kSegvMaperr = 1;
+constexpr uint32_t kSegvAccerr = 2;
+constexpr uint32_t kTrapBrkpt = 1;
 constexpr uint32_t kSaOnStack = 0x08000000u;
 constexpr uint32_t kSaNodefer = 0x40000000u;
 constexpr uint32_t kSaResetHand = 0x80000000u;
@@ -163,7 +167,23 @@ bool GuestSignalDispatcher::Deliver(int signal_number, GuestThread* thread,
   }
   address_space_.WriteU32(frame, static_cast<uint32_t>(signal_number));
   address_space_.WriteU32(frame + 4, 0);
-  address_space_.WriteU32(frame + 8, 0);
+  const A64FaultKind fault = apply_context ? cpu.LastFault()
+                                           : A64FaultKind::kNone;
+  const uint64_t fault_address =
+      fault == A64FaultKind::kNone ? 0 : cpu.FaultAddress();
+  uint32_t signal_code = 0;
+  if (fault == A64FaultKind::kIll) {
+    signal_code = kIllIllopc;
+  } else if (fault == A64FaultKind::kSegv) {
+    signal_code =
+        address_space_.Contains(fault_address) ? kSegvAccerr : kSegvMaperr;
+  } else if (fault == A64FaultKind::kTrap) {
+    signal_code = kTrapBrkpt;
+  }
+  address_space_.WriteU32(frame + 8, signal_code);
+  if (fault != A64FaultKind::kNone) {
+    address_space_.WriteU64(frame + 16, fault_address);
+  }
   const uint64_t context = frame + kSignalFrameContext;
   address_space_.WriteU32(context + 40,
                           static_cast<uint32_t>(state.blocked));
@@ -226,8 +246,9 @@ bool GuestSignalDispatcher::HandleFault(A64FaultKind kind, A64Cpu& cpu,
                                         std::string* error) {
   if (kind == A64FaultKind::kNone) return false;
   GuestThread* current = threads_.Current();
-  const int signal_number =
-      kind == A64FaultKind::kIll ? 4 : 11;
+  const int signal_number = kind == A64FaultKind::kIll
+                                ? 4
+                                : kind == A64FaultKind::kTrap ? 5 : 11;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     auto action = actions_.find(signal_number);
@@ -236,7 +257,9 @@ bool GuestSignalDispatcher::HandleFault(A64FaultKind kind, A64Cpu& cpu,
         *error =
             std::string(kind == A64FaultKind::kIll
                             ? "nativevm: unhandled Guest SIGILL"
-                            : "nativevm: unhandled Guest SIGSEGV") +
+                            : kind == A64FaultKind::kTrap
+                                  ? "nativevm: unhandled Guest SIGTRAP"
+                                  : "nativevm: unhandled Guest SIGSEGV") +
             " action=" +
             (action == actions_.end()
                  ? std::string("missing")

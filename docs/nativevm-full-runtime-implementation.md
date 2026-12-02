@@ -1624,11 +1624,13 @@ SA_SIGINFO / SA_ONSTACK / SA_NODEFER    implemented
 thread-directed instruction delivery    implemented
 sigwait/sigtimedwait                    implemented
 SIGILL/fetch SIGSEGV ucontext recovery  implemented
+data SIGSEGV si_addr/SEGV_MAPERR/ACCERR implemented
+A64 BRK -> SIGTRAP/TRAP_BRKPT           implemented
 alarm/setitimer/getitimer + SIGALRM      implemented
 target nativeSignalProbe                PASS (595)
 ```
 
-完整数据访存 fault 分类、SIGFPE 和宿主 handler 链仍待继续。
+SIGFPE 和宿主 handler 链仍待继续。
 
 交付：
 

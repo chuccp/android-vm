@@ -222,6 +222,17 @@ bool A64Cpu::PollCancellation() {
   return true;
 }
 
+bool A64Cpu::MemoryFault(uint64_t address, const char* operation,
+                         std::string* error) {
+  fault_kind_ = A64FaultKind::kSegv;
+  fault_address_ = address;
+  if (error != nullptr) {
+    *error = "nativevm: " + std::string(operation) +
+             " fault address=0x" + std::to_string(address);
+  }
+  return false;
+}
+
 bool A64Cpu::Step(std::string* error) {
   fault_kind_ = A64FaultKind::kNone;
   fault_address_ = 0;
@@ -260,6 +271,14 @@ bool A64Cpu::Step(std::string* error) {
     }
     context_.pc += 4;
     return true;
+  }
+  if ((instruction & 0xFFE0001Fu) == 0xD4200000u) {
+    fault_kind_ = A64FaultKind::kTrap;
+    fault_address_ = current_pc;
+    if (error != nullptr) {
+      *error = "nativevm: Guest BRK at 0x" + std::to_string(current_pc);
+    }
+    return false;
   }
   if ((instruction & 0xFFFFF01Fu) == 0xD503201Fu ||
       instruction == 0xD503245Fu ||
@@ -362,13 +381,11 @@ bool A64Cpu::Step(std::string* error) {
     const uint64_t address = base + offset;
     if (load) {
       if (!address_space_.Read(address, context_.vector[vector_register], 16)) {
-        if (error != nullptr) *error = "nativevm: SIMD load fault";
-        return false;
+        return MemoryFault(address, "SIMD load", error);
       }
     } else if (!address_space_.Write(address, context_.vector[vector_register],
                                      16)) {
-      if (error != nullptr) *error = "nativevm: SIMD store fault";
-      return false;
+      return MemoryFault(address, "SIMD store", error);
     }
     context_.pc += 4;
     return true;
@@ -828,9 +845,11 @@ bool A64Cpu::Step(std::string* error) {
                      static_cast<unsigned long long>(ReadZ(rt)), rt2,
                      static_cast<unsigned long long>(ReadZ(rt2)), element_size);
       }
-      if (!read_element(address, rt) || !read_element(second, rt2)) {
-        if (error != nullptr) *error = "nativevm: pair load fault";
-        return false;
+      if (!read_element(address, rt)) {
+        return MemoryFault(address, "pair load", error);
+      }
+      if (!read_element(second, rt2)) {
+        return MemoryFault(second, "pair load", error);
       }
     } else {
       if (trace) {
@@ -841,9 +860,11 @@ bool A64Cpu::Step(std::string* error) {
                      static_cast<unsigned long long>(ReadZ(rt)), rt2,
                      static_cast<unsigned long long>(ReadZ(rt2)), element_size);
       }
-      if (!write_element(address, rt) || !write_element(second, rt2)) {
-        if (error != nullptr) *error = "nativevm: pair store fault";
-        return false;
+      if (!write_element(address, rt)) {
+        return MemoryFault(address, "pair store", error);
+      }
+      if (!write_element(second, rt2)) {
+        return MemoryFault(second, "pair store", error);
       }
     }
     if (index_mode == 1 || index_mode == 3) {
@@ -892,10 +913,7 @@ bool A64Cpu::Step(std::string* error) {
         memory_ok = address_space_.ReadU64(address, &value);
       }
       if (!memory_ok) {
-        if (error != nullptr) {
-          *error = "nativevm: load fault address=0x" + std::to_string(address);
-        }
-        return false;
+        return MemoryFault(address, "load", error);
       }
       if (opc == 2) value = static_cast<uint64_t>(SignExtend(value, bits));
       WriteZ(rt, value, size == 3);
@@ -903,10 +921,7 @@ bool A64Cpu::Step(std::string* error) {
       uint64_t value = ReadZ(rt);
       size_t bytes = 1u << size;
       if (!address_space_.Write(address, &value, bytes)) {
-        if (error != nullptr) {
-          *error = "nativevm: store fault address=0x" + std::to_string(address);
-        }
-        return false;
+        return MemoryFault(address, "store", error);
       }
     }
     context_.pc += 4;
@@ -934,16 +949,14 @@ bool A64Cpu::Step(std::string* error) {
     if (opc != 0) {
       uint64_t value = 0;
       if (!address_space_.Read(address, &value, 1u << size)) {
-        if (error != nullptr) *error = "nativevm: register-offset load fault";
-        return false;
+        return MemoryFault(address, "register-offset load", error);
       }
       if (opc == 2) value = static_cast<uint64_t>(SignExtend(value, bits));
       WriteZ(rt, value, size == 3);
     } else {
       uint64_t value = ReadZ(rt);
       if (!address_space_.Write(address, &value, 1u << size)) {
-        if (error != nullptr) *error = "nativevm: register-offset store fault";
-        return false;
+        return MemoryFault(address, "register-offset store", error);
       }
     }
     context_.pc += 4;
@@ -965,16 +978,14 @@ bool A64Cpu::Step(std::string* error) {
     if (opc != 0) {
       uint64_t value = 0;
       if (!address_space_.Read(address, &value, 1u << size)) {
-        if (error != nullptr) *error = "nativevm: unscaled load fault";
-        return false;
+        return MemoryFault(address, "unscaled load", error);
       }
       if (opc == 2) value = static_cast<uint64_t>(SignExtend(value, bits));
       WriteZ(rt, value, size == 3);
     } else {
       uint64_t value = ReadZ(rt);
       if (!address_space_.Write(address, &value, 1u << size)) {
-        if (error != nullptr) *error = "nativevm: unscaled store fault";
-        return false;
+        return MemoryFault(address, "unscaled store", error);
       }
     }
     context_.pc += 4;

@@ -22,6 +22,7 @@ enum class A64FaultKind {
   kNone,
   kSegv,
   kIll,
+  kTrap,
 };
 
 struct A64CallResult {
@@ -90,6 +91,8 @@ class A64Cpu {
   bool Step(std::string* error);
   bool HandleExternal(uint64_t token, std::string* error);
   bool PollCancellation();
+  bool MemoryFault(uint64_t address, const char* operation,
+                   std::string* error);
 
   uint64_t ReadZ(int index) const;
   uint64_t ReadSp() const;

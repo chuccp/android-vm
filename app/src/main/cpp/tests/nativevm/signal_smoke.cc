@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <sys/mman.h>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -176,6 +177,112 @@ int main() {
   runtime.address_space().ReadU32(fault_counter, &fault_count);
   pass &= Check(recovered.ok && recovered.value == 7 && fault_count == 1,
                 "SIGILL handler rewrites ucontext PC and resumes Guest");
+
+  const uint64_t segv_handler = state + 0x800;
+  const uint64_t segv_counter = state + 0x900;
+  const uint64_t segv_address = state + 0x908;
+  const uint64_t segv_code = state + 0x910;
+  std::vector<uint32_t> segv_code_words;
+  MovWide(&segv_code_words, 9, segv_counter);
+  segv_code_words.push_back(0xB940012Au);  // ldr w10, [x9]
+  segv_code_words.push_back(0x1100054Au);  // add w10, w10, #1
+  segv_code_words.push_back(0xB900012Au);  // str w10, [x9]
+  segv_code_words.push_back(0xF940082Bu);  // ldr x11, [x1, #16]
+  MovWide(&segv_code_words, 10, segv_address);
+  segv_code_words.push_back(0xF900014Bu);  // str x11, [x10]
+  segv_code_words.push_back(0xB940082Bu);  // ldr w11, [x1, #8]
+  MovWide(&segv_code_words, 10, segv_code);
+  segv_code_words.push_back(0xB900014Bu);  // str w11, [x10]
+  segv_code_words.push_back(0xF940DC4Au);  // ldr x10, [x2, #440]
+  segv_code_words.push_back(0x9100114Au);  // add x10, x10, #4
+  segv_code_words.push_back(0xF900DC4Au);  // str x10, [x2, #440]
+  segv_code_words.push_back(0xD65F03C0u);  // ret
+  runtime.address_space().Write(segv_handler, segv_code_words.data(),
+                                segv_code_words.size() * sizeof(uint32_t));
+  runtime.address_space().WriteU32(action, 4);
+  runtime.address_space().WriteU64(action + 8, segv_handler);
+  pass &= Check(runtime.CallAddress(sigaction_token, {11, action, 0}).ok,
+                "Guest SIGSEGV action installed");
+  const uint64_t segv_program = state + 0x980;
+  std::vector<uint32_t> segv_program_words;
+  MovWide(&segv_program_words, 9, 0x12345000);
+  segv_program_words.push_back(0xB940012Au);  // ldr w10, [x9]
+  segv_program_words.push_back(0x52800120u);  // mov w0, #9
+  segv_program_words.push_back(0xD65F03C0u);  // ret
+  runtime.address_space().Write(segv_program, segv_program_words.data(),
+                                segv_program_words.size() * sizeof(uint32_t));
+  NativeCallResult segv_recovered = runtime.CallAddress(segv_program, {});
+  uint32_t segv_count = 0;
+  uint64_t segv_fault_address = 0;
+  uint32_t segv_fault_code = 0;
+  runtime.address_space().ReadU32(segv_counter, &segv_count);
+  runtime.address_space().ReadU64(segv_address, &segv_fault_address);
+  runtime.address_space().ReadU32(segv_code, &segv_fault_code);
+  if (!segv_recovered.ok || segv_recovered.value != 9 || segv_count != 1 ||
+      segv_fault_address != 0x12345000 || segv_fault_code != 1) {
+    std::cerr << "SIGSEGV recover: ok=" << segv_recovered.ok
+              << " value=" << segv_recovered.value
+              << " error=" << segv_recovered.error << " count=" << segv_count
+              << " address=0x" << std::hex << segv_fault_address
+              << " code=" << std::dec << segv_fault_code << "\n";
+  }
+  pass &= Check(segv_recovered.ok && segv_recovered.value == 9 &&
+                    segv_count == 1 && segv_fault_address == 0x12345000 &&
+                    segv_fault_code == 1,
+                "data access faults carry SIGSEGV si_addr/si_code and recover");
+  void* readonly_memory = runtime.address_space().Reserve(
+      0x1000, PROT_READ, "signal-readonly-probe", &error);
+  pass &= Check(readonly_memory != nullptr,
+                error.empty() ? "read-only fault probe mapped" : error);
+  if (readonly_memory == nullptr) return 1;
+  runtime.address_space().WriteU32(segv_counter, 0);
+  runtime.address_space().WriteU64(segv_address, 0);
+  runtime.address_space().WriteU32(segv_code, 0);
+  const uint64_t permission_program = state + 0x9c0;
+  std::vector<uint32_t> permission_program_words;
+  MovWide(&permission_program_words, 9,
+          reinterpret_cast<uintptr_t>(readonly_memory));
+  permission_program_words.push_back(0xB900013Fu);  // str wzr, [x9]
+  permission_program_words.push_back(0x52800140u);  // mov w0, #10
+  permission_program_words.push_back(0xD65F03C0u);  // ret
+  runtime.address_space().Write(permission_program,
+                                permission_program_words.data(),
+                                permission_program_words.size() *
+                                    sizeof(uint32_t));
+  NativeCallResult permission_recovered =
+      runtime.CallAddress(permission_program, {});
+  runtime.address_space().ReadU32(segv_counter, &segv_count);
+  runtime.address_space().ReadU64(segv_address, &segv_fault_address);
+  runtime.address_space().ReadU32(segv_code, &segv_fault_code);
+  pass &= Check(permission_recovered.ok && permission_recovered.value == 10 &&
+                    segv_count == 1 &&
+                    segv_fault_address ==
+                        reinterpret_cast<uintptr_t>(readonly_memory) &&
+                    segv_fault_code == 2,
+                "read-only writes report SIGSEGV SEGV_ACCERR");
+  runtime.address_space().WriteU32(segv_counter, 0);
+  runtime.address_space().WriteU64(segv_address, 0);
+  runtime.address_space().WriteU32(segv_code, 0);
+  runtime.address_space().WriteU32(action, 4);
+  runtime.address_space().WriteU64(action + 8, segv_handler);
+  pass &= Check(runtime.CallAddress(sigaction_token, {5, action, 0}).ok,
+                "Guest SIGTRAP action installed");
+  const uint64_t trap_program = state + 0xa00;
+  const uint32_t trap_words[] = {
+      0xD4200000u,  // brk #0
+      0x52800160u,  // mov w0, #11
+      0xD65F03C0u,  // ret
+  };
+  runtime.address_space().Write(trap_program, trap_words,
+                                sizeof(trap_words));
+  NativeCallResult trap_recovered = runtime.CallAddress(trap_program, {});
+  runtime.address_space().ReadU32(segv_counter, &segv_count);
+  runtime.address_space().ReadU64(segv_address, &segv_fault_address);
+  runtime.address_space().ReadU32(segv_code, &segv_fault_code);
+  pass &= Check(trap_recovered.ok && trap_recovered.value == 11 &&
+                    segv_count == 1 && segv_fault_address == trap_program &&
+                    segv_fault_code == 1,
+                "BRK reports SIGTRAP TRAP_BRKPT and resumes after the trap");
 
   runtime.address_space().WriteU32(action, 4);
   runtime.address_space().WriteU64(action + 8, handler);
