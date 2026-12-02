@@ -42,11 +42,13 @@ int main() {
   uint64_t procmask_token = 0;
   uint64_t pending_token = 0;
   uint64_t sigwait_token = 0;
+  uint64_t setitimer_token = 0;
   pass &= Check(runtime.FindExternalSymbol("sigaction", &sigaction_token) &&
                     runtime.FindExternalSymbol("raise", &raise_token) &&
                     runtime.FindExternalSymbol("sigprocmask", &procmask_token) &&
                     runtime.FindExternalSymbol("sigpending", &pending_token) &&
-                    runtime.FindExternalSymbol("sigwait", &sigwait_token),
+                    runtime.FindExternalSymbol("sigwait", &sigwait_token) &&
+                    runtime.FindExternalSymbol("setitimer", &setitimer_token),
                 "Guest signal entry points are installed");
 
   const uint64_t handler = runtime.AllocateGuestMemory(0x1000, 16, &error);
@@ -174,5 +176,32 @@ int main() {
   runtime.address_space().ReadU32(fault_counter, &fault_count);
   pass &= Check(recovered.ok && recovered.value == 7 && fault_count == 1,
                 "SIGILL handler rewrites ucontext PC and resumes Guest");
+
+  runtime.address_space().WriteU32(action, 4);
+  runtime.address_space().WriteU64(action + 8, handler);
+  pass &= Check(runtime.CallAddress(sigaction_token, {14, action, 0}).ok,
+                "Guest SIGALRM action installed");
+  const uint64_t timer_value = state + 0x680;
+  runtime.address_space().WriteU64(timer_value, 0);
+  runtime.address_space().WriteU64(timer_value + 8, 0);
+  runtime.address_space().WriteU64(timer_value + 16, 0);
+  runtime.address_space().WriteU64(timer_value + 24, 5000);
+  runtime.address_space().WriteU32(counter, 0);
+  NativeCallResult timer_set =
+      runtime.CallAddress(setitimer_token, {0, timer_value, 0});
+  const uint64_t timer_loop = state + 0x700;
+  std::vector<uint32_t> timer_code;
+  MovWide(&timer_code, 10, counter);
+  timer_code.push_back(0xB9400149u);  // ldr w9, [x10]
+  timer_code.push_back(0x35000049u);  // cbnz w9, +8
+  timer_code.push_back(0x17FFFFFEu);  // b -8
+  timer_code.push_back(0xD65F03C0u);  // ret
+  runtime.address_space().Write(timer_loop, timer_code.data(),
+                                timer_code.size() * sizeof(uint32_t));
+  NativeCallResult timer_wait = runtime.CallAddress(timer_loop, {});
+  runtime.address_space().ReadU32(counter, &handler_count);
+  pass &= Check(timer_set.ok && timer_set.value == 0 && timer_wait.ok &&
+                    handler_count == 1,
+                "setitimer posts SIGALRM at a Guest instruction boundary");
   return pass ? 0 : 1;
 }

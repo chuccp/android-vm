@@ -18,12 +18,12 @@ namespace dexvm::nativevm {
 namespace {
 
 constexpr int kSigKill = 9;
+constexpr int kSigalrm = 14;
 constexpr int kSigStop = 19;
 constexpr uint64_t kSignalMask = 0xFFFFFFFFFFFFFFFFull;
 constexpr uint64_t kSigBlock = 0;
 constexpr uint64_t kSigUnblock = 1;
 constexpr uint64_t kSigSetMask = 2;
-constexpr uint32_t kSaSigInfo = 0x4u;
 constexpr uint32_t kSaOnStack = 0x08000000u;
 constexpr uint32_t kSaNodefer = 0x40000000u;
 constexpr uint32_t kSaResetHand = 0x80000000u;
@@ -42,6 +42,16 @@ GuestSignalDispatcher::GuestSignalDispatcher(GuestAddressSpace& address_space,
                                              GuestThreadManager& threads)
     : address_space_(address_space), threads_(threads) {}
 
+GuestSignalDispatcher::~GuestSignalDispatcher() {
+  {
+    std::lock_guard<std::mutex> lock(timer_mutex_);
+    timer_stop_ = true;
+    timer_target_ = nullptr;
+  }
+  timer_cv_.notify_all();
+  if (timer_thread_.joinable()) timer_thread_.join();
+}
+
 bool GuestSignalDispatcher::IsSignalSymbol(const std::string& name) {
   static const std::set<std::string> symbols = {
       "signal",       "sigaction",    "sigprocmask", "pthread_sigmask",
@@ -49,9 +59,57 @@ bool GuestSignalDispatcher::IsSignalSymbol(const std::string& name) {
       "sigpending",   "sigsuspend",   "sigwait",     "sigwaitinfo",
       "sigtimedwait", "sigaltstack",  "sigemptyset", "sigfillset",
       "sigaddset",    "sigdelset",    "sigismember", "sigreturn",
-      "__restore_rt",
+      "__restore_rt", "alarm",        "setitimer",   "getitimer",
   };
   return symbols.find(name) != symbols.end();
+}
+
+void GuestSignalDispatcher::PostSignal(int signal_number,
+                                       GuestThread* thread) {
+  if (thread == nullptr || signal_number <= 0 || signal_number >= 64) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  StateFor(thread).pending |= SignalBit(signal_number);
+  pending_cv_.notify_all();
+}
+
+void GuestSignalDispatcher::StartTimer(
+    GuestThread* target, std::chrono::microseconds value,
+    std::chrono::microseconds interval) {
+  {
+    std::lock_guard<std::mutex> lock(timer_mutex_);
+    ++timer_generation_;
+    timer_target_ = value.count() > 0 ? target : nullptr;
+    timer_interval_ = interval;
+    timer_deadline_ = std::chrono::steady_clock::now() + value;
+    if (timer_target_ != nullptr && !timer_thread_.joinable()) {
+      timer_thread_ = std::thread([this] {
+        std::unique_lock<std::mutex> lock(timer_mutex_);
+        while (!timer_stop_) {
+          if (timer_target_ == nullptr) {
+            timer_cv_.wait(lock);
+            continue;
+          }
+          const uint64_t generation = timer_generation_;
+          timer_cv_.wait_until(lock, timer_deadline_);
+          if (timer_stop_ || timer_target_ == nullptr ||
+              generation != timer_generation_ ||
+              std::chrono::steady_clock::now() < timer_deadline_) {
+            continue;
+          }
+          GuestThread* target_thread = timer_target_;
+          if (timer_interval_.count() > 0) {
+            timer_deadline_ += timer_interval_;
+          } else {
+            timer_target_ = nullptr;
+          }
+          lock.unlock();
+          PostSignal(kSigalrm, target_thread);
+          lock.lock();
+        }
+      });
+    }
+  }
+  timer_cv_.notify_all();
 }
 
 GuestSignalDispatcher::ThreadState& GuestSignalDispatcher::StateFor(
@@ -125,10 +183,8 @@ bool GuestSignalDispatcher::Deliver(int signal_number, GuestThread* thread,
   }
   std::vector<uint64_t> arguments{
       static_cast<uint64_t>(signal_number)};
-  if ((action.flags & kSaSigInfo) != 0) {
-    arguments.push_back(frame);
-    arguments.push_back(context);
-  }
+  arguments.push_back(frame);
+  arguments.push_back(context);
   const uint64_t original_sp = cpu.context().sp;
   if ((action.flags & kSaOnStack) != 0 && state.alternate_stack != 0 &&
       state.alternate_size != 0) {
@@ -177,9 +233,14 @@ bool GuestSignalDispatcher::HandleFault(A64FaultKind kind, A64Cpu& cpu,
     auto action = actions_.find(signal_number);
     if (action == actions_.end() || action->second.handler <= 1) {
       if (error != nullptr) {
-        *error = kind == A64FaultKind::kIll
-                     ? "nativevm: unhandled Guest SIGILL"
-                     : "nativevm: unhandled Guest SIGSEGV";
+        *error =
+            std::string(kind == A64FaultKind::kIll
+                            ? "nativevm: unhandled Guest SIGILL"
+                            : "nativevm: unhandled Guest SIGSEGV") +
+            " action=" +
+            (action == actions_.end()
+                 ? std::string("missing")
+                 : std::to_string(action->second.handler));
       }
       return false;
     }
@@ -370,6 +431,81 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
       return ReadSet(cpu.ReadX(0), &set)
                  ? ((set & SignalBit(static_cast<int>(cpu.ReadX(1)))) != 0)
                  : EFAULT;
+    }
+    if (name == "alarm") {
+      const uint64_t seconds = cpu.ReadX(0);
+      std::chrono::microseconds old_remaining{0};
+      {
+        std::lock_guard<std::mutex> lock(timer_mutex_);
+        if (timer_target_ != nullptr) {
+          const auto remaining =
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  timer_deadline_ - std::chrono::steady_clock::now());
+          old_remaining = std::max(remaining, std::chrono::microseconds{0});
+        }
+      }
+      const auto value = std::chrono::seconds(seconds);
+      StartTimer(current, std::chrono::duration_cast<std::chrono::microseconds>(
+                              value),
+                 std::chrono::microseconds{0});
+      return static_cast<uint64_t>((old_remaining.count() + 999999) / 1000000);
+    }
+    if (name == "setitimer" || name == "getitimer") {
+      const int which = static_cast<int>(cpu.ReadX(0));
+      if (which != 0) return EINVAL;
+      auto write_timer = [&](uint64_t address,
+                             std::chrono::microseconds remaining,
+                             std::chrono::microseconds interval) {
+        if (address == 0) return true;
+        const auto remaining_count = remaining.count();
+        const auto interval_count = interval.count();
+        const uint64_t remaining_us =
+            remaining_count > 0 ? static_cast<uint64_t>(remaining_count) : 0;
+        const uint64_t interval_us =
+            interval_count > 0 ? static_cast<uint64_t>(interval_count) : 0;
+        return address_space_.WriteU64(address, interval_us / 1000000) &&
+               address_space_.WriteU64(address + 8,
+                                       interval_us % 1000000) &&
+               address_space_.WriteU64(address + 16,
+                                       remaining_us / 1000000) &&
+               address_space_.WriteU64(address + 24,
+                                       remaining_us % 1000000);
+      };
+      std::chrono::microseconds old_remaining{0};
+      std::chrono::microseconds old_interval{0};
+      {
+        std::lock_guard<std::mutex> lock(timer_mutex_);
+        old_interval = timer_interval_;
+        if (timer_target_ != nullptr) {
+          old_remaining =
+              std::max(std::chrono::duration_cast<std::chrono::microseconds>(
+                           timer_deadline_ - std::chrono::steady_clock::now()),
+                       std::chrono::microseconds{0});
+        }
+      }
+      if (!write_timer(cpu.ReadX(2), old_remaining, old_interval)) {
+        return EFAULT;
+      }
+      if (name == "getitimer") return 0;
+      if (cpu.ReadX(1) == 0) return 0;
+      uint64_t interval_sec = 0;
+      uint64_t interval_usec = 0;
+      uint64_t value_sec = 0;
+      uint64_t value_usec = 0;
+      if (!address_space_.ReadU64(cpu.ReadX(1), &interval_sec) ||
+          !address_space_.ReadU64(cpu.ReadX(1) + 8, &interval_usec) ||
+          !address_space_.ReadU64(cpu.ReadX(1) + 16, &value_sec) ||
+          !address_space_.ReadU64(cpu.ReadX(1) + 24, &value_usec) ||
+          interval_sec > 9000000 || value_sec > 9000000 ||
+          interval_usec >= 1000000 || value_usec >= 1000000) {
+        return EINVAL;
+      }
+      StartTimer(
+          current,
+          std::chrono::seconds(value_sec) + std::chrono::microseconds(value_usec),
+          std::chrono::seconds(interval_sec) +
+              std::chrono::microseconds(interval_usec));
+      return 0;
     }
     if (name == "sigaltstack") {
       std::lock_guard<std::mutex> lock(mutex_);

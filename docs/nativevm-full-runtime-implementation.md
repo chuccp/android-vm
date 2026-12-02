@@ -399,7 +399,7 @@ android.* Java framework
 | `libvulkan.so` | 233 |
 | `libbinder_ndk.so` | 148 |
 
-当前 target APK 的八个 arm64 `.so` 实测合计只有 **94 个去重 undefined
+当前 target APK 的八个 arm64 `.so` 实测合计只有 **95 个去重 undefined
 symbols**：
 
 ```text
@@ -420,7 +420,7 @@ libhardened_fixture.so
 
 | 层级 | 目标 | 说明 |
 | --- | --- | --- |
-| T0 target closure | 94 个实际 undefined symbols | 先让 target R8-R13 闭环 |
+| T0 target closure | 95 个实际 undefined symbols | 先让 target R8-R13 闭环 |
 | T1 common NDK ABI | 常用 libc/libm/libdl/pthread/NDK 平台库 | 跑普通商业 SDK |
 | T2 full export ABI | public API/version manifest 全量 | 完整平台兼容 |
 
@@ -1452,7 +1452,7 @@ device                                  emulator-5554 API 37
 JNIEnv slots                            233 (4 reserved + 229 callable)
 JavaVM slots                            8 (3 reserved + 5 callable)
 target arm64 modules                    8
-target unique undefined symbols         94
+target unique undefined symbols         95
 target unresolved symbols               0
 target LOAD alignment                   0x4000
 target instructions                     34,853
@@ -1509,6 +1509,7 @@ target native pthread probe          PASS (588)
 PT_TLS + per-thread TLS              PASS (592)
 dynamic TLSDESC TLS                  PASS
 A64 CCMP/CCMN                        implemented
+A64 HINT/YIELD/WFE/WFI/SEV            implemented
 ```
 
 重要边界：Android NDK/Bionic public headers 不提供 `pthread_cancel`、
@@ -1563,7 +1564,7 @@ private 和 shared 文件映射均已支持；PT_TLS 和动态 TLS 已闭环；�
 - SyscallDispatcher；
 - FD/VFS/Futex/mmap；
 - Bionic symbol manifest；
-- 当前 target 八个 `.so` 的 94 个 undefined symbols T0 closure；
+- 当前 target 八个 `.so` 的 95 个 undefined symbols T0 closure；
 - Guest module dependency graph 和 dlopen/dlsym/dladdr。
 - 4 KB/16 KB page policy 和 Guest API struct layout。
 
@@ -1623,10 +1624,11 @@ SA_SIGINFO / SA_ONSTACK / SA_NODEFER    implemented
 thread-directed instruction delivery    implemented
 sigwait/sigtimedwait                    implemented
 SIGILL/fetch SIGSEGV ucontext recovery  implemented
+alarm/setitimer/getitimer + SIGALRM      implemented
 target nativeSignalProbe                PASS (595)
 ```
 
-timer signal、完整数据访存 fault 分类、SIGFPE 和宿主 handler 链仍待继续。
+完整数据访存 fault 分类、SIGFPE 和宿主 handler 链仍待继续。
 
 交付：
 

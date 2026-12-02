@@ -261,7 +261,8 @@ bool A64Cpu::Step(std::string* error) {
     context_.pc += 4;
     return true;
   }
-  if (instruction == 0xD503201Fu || instruction == 0xD503245Fu ||
+  if ((instruction & 0xFFFFF01Fu) == 0xD503201Fu ||
+      instruction == 0xD503245Fu ||
       instruction == 0xD503233Fu || instruction == 0xD50323BFu ||
       instruction == 0xD503237Fu || instruction == 0xD50323FFu) {
     context_.pc += 4;

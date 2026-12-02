@@ -65,6 +65,7 @@ dependencies {
 // target-app-debug.apk -> generated assets（asset 落位；缺则先 :target-app:assembleDebug）
 val copyTargetApkAssets = tasks.register<Copy>("copyTargetApkAssets") {
     dependsOn(":target-app:assembleDebug")
+    outputs.upToDateWhen { false }
     from(project(":target-app").layout.buildDirectory.dir("outputs/apk/debug"))
     include("target-app-debug.apk")
     into(layout.buildDirectory.dir("generated/targetAssets"))

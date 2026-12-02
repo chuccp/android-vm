@@ -115,7 +115,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
-| `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、94 undefined、0 unresolved |
+| `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、95 undefined、0 unresolved |
 | target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
@@ -163,7 +163,8 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   完整浮点 varargs ABI、monitor 并发压力和所有边界诊断仍在继续。
 - P5 解释器 SMC 已接入：Guest 地址空间写操作和 `mprotect/unmap/__clear_cache`
   推进 per-range code epoch；`LSLV/LSRV/ASRV/RORV`、UBFM、`MRS CTR_EL0`、
-  `DC CVAU`、`IC IVAU` 和 cache barrier 已支持。target
+  `DC CVAU`、`IC IVAU`、cache barrier 和 A64 HINT（含 `YIELD`/`WFE`/
+  `WFI`/`SEV`）已支持。target
   `nativeSmcProbe` 覆盖指令覆写并返回 593。
 - P4 Guest signal 基础已接入：每线程 blocked/pending mask、signal action 表、
   `sigaction/signal/sigprocmask/pthread_sigmask/raise/kill/tgkill/pthread_kill`、
@@ -171,12 +172,12 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   Guest siginfo/ucontext frame。线程定向 pending signal 在目标 GuestThread
   的下一条指令 boundary 投递。非法指令与 Guest 取指越界已路由为
   `SIGILL/SIGSEGV`，handler 可通过 ucontext 修改 PC 后恢复。target
-  `nativeSignalProbe` 同时覆盖 `raise`、`pthread_kill` worker 和
-  `SIGILL` fault recovery，返回 595。timer signal 和完整数据访存 fault
-  分类仍在继续。
+  `nativeSignalProbe` 同时覆盖 `raise`、`pthread_kill` worker、
+  `SIGILL` fault recovery 和 `setitimer/SIGALRM`，返回 595。完整数据访存
+  fault 分类、SIGFPE 和宿主 signal handler 链仍在继续。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
-  timer/同步 fault signal、JIT 和全部 JNI 边界。
+  完整数据访存 fault signal、JIT 和全部 JNI 边界。
 - APK 内 `DT_NEEDED` 的自动 Guest 依赖图加载仍需扩展；当前 target 考卷按
   payload -> fixture 顺序显式加载。
 - Surface/TextureView/GL、动画资源管线、insets、无障碍和 IME 仍未接线。

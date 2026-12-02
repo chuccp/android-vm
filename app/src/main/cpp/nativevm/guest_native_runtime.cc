@@ -126,6 +126,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "sigtimedwait",          "sigaltstack",      "sigemptyset",
       "sigfillset",            "sigaddset",        "sigdelset",
       "sigismember",           "sigreturn",        "__restore_rt",
+      "alarm",                 "setitimer",         "getitimer",
       "__tls_get_addr",        "__tlsdesc_resolve",
       "pthread_getattr_np",    "pthread_gettid_np",
       "pthread_setname_np",    "pthread_getname_np",
