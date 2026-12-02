@@ -5,7 +5,7 @@ package com.coke.vm;
  *
  * 绑定 target-app 的 libhardened_fixture.so（预期值见 v1 GuestNativeLibraryTest.kt
  * / tests/jni_shell 壳形态同源手法）：静态导出 a/b/c + register() 走
- * RegisterNatives 注册 a-g 共 7 个方法，并导出 pthread 探测符号。加载走真实 app 路径：
+ * RegisterNatives 注册 a-g 共 7 个方法，并导出 pthread/syscall 探测符号。加载走真实 app 路径：
  * {@link HardenedNativeLoader} 的 static 块 System.loadLibrary（payload 先于
  * fixture，同 jni_shell 先例；fixture DT_NEEDED 直链 payload）。
  *
@@ -46,6 +46,9 @@ public final class HardenedNativeFixture {
 
     /** 完整 pthread 属性、身份、mutex/spin 与 FUTEX_WAKE_OP 路径。 */
     public static native int nativePthreadProbe();
+
+    /** Guest syscall、FD、mmap 与 Guest dlopen/dlsym 探针。 */
+    public static native int nativeSyscallProbe();
 
     public static int callbackValue() {
         return callbackValue;
@@ -151,5 +154,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndRegister();
         int result = nativePthreadProbe();
         return result == 588 ? 588 : result;
+    }
+
+    /** syscall/FD/mmap/dlopen 全通过 -> 589。 */
+    public static int probeSyscall() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAndRegister();
+        int result = nativeSyscallProbe();
+        return result == 589 ? 589 : result;
     }
 }

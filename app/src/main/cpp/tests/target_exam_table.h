@@ -213,6 +213,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      587, "g() JNI upcall 0x4f21"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probePthread", nullptr, nullptr, 0, 0, "I", true,
      588, "nativePthreadProbe attrs/identity/mutex/spin/FUTEX_WAKE_OP"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeSyscall", nullptr, nullptr, 0, 0, "I", true,
+     589, "nativeSyscallProbe mmap/pipe/getrandom/dlopen/dlsym"},
 };
 
 inline constexpr int kTargetExamProbeCount =

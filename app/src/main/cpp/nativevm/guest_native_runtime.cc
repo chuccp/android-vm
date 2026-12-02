@@ -21,14 +21,21 @@ GuestNativeRuntime::GuestNativeRuntime()
     : threads_(std::make_unique<GuestThreadManager>(
           address_space_, [this](uint64_t token, A64Cpu& cpu, std::string* error) {
             return HandleExternal(token, cpu, error);
+          },
+          [this](A64Cpu& cpu, std::string* error) {
+            return HandleGuestSyscall(cpu, error);
           })) {
+  syscalls_ = std::make_unique<GuestSyscallDispatcher>(
+      address_space_, *threads_, 4096);
   threads_->SetExitCallback(
       [this](GuestThread& thread, A64Cpu& cpu, std::string* error) {
         return RunThreadKeyDestructors(thread, cpu, error);
       });
   const char* symbols[] = {
       "__cxa_finalize",       "__cxa_atexit",      "__register_atfork",
-      "dladdr",               "dl_iterate_phdr",   "__android_log_print",
+      "dlopen",               "dlsym",             "dlclose",
+      "dlerror",              "dladdr",            "dl_iterate_phdr",
+      "__android_log_print",
       "__stack_chk_fail",     "fopen",             "fgets",
       "strtol",               "fclose",            "getpid",
       "__sF",
@@ -39,6 +46,17 @@ GuestNativeRuntime::GuestNativeRuntime()
       "abort",                "malloc",            "free",
       "posix_memalign",       "realloc",           "memcmp",
       "memmove",              "memchr",            "snprintf",
+      "read",                 "write",             "open",
+      "openat",               "close",             "lseek",
+      "pread",                "pwrite",            "fstat",
+      "stat",                 "fstatat",           "mmap",
+      "mmap64",               "munmap",            "mprotect",
+      "fcntl",                "dup",               "dup2",
+      "pipe",                 "pipe2",             "clock_gettime",
+      "getrandom",            "ftruncate",         "access",
+      "faccessat",            "readlinkat",        "mkdirat",
+      "unlinkat",             "getcwd",            "getpagesize",
+      "sysconf",              "sched_yield",
       "pthread_mutex_init",   "pthread_mutex_destroy",
       "pthread_mutex_lock",   "pthread_mutex_trylock",
       "pthread_mutex_timedlock", "pthread_mutex_timedlock_monotonic_np",
@@ -285,6 +303,131 @@ uint64_t GuestNativeRuntime::FindJavaThreadPeer(
   return thread == nullptr ? 0 : thread->java_thread_peer();
 }
 
+uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
+  (void)flags;
+  dl_error_ = 0;
+  const std::string path =
+      path_address == 0 ? std::string() : [&] {
+        const uint64_t length = GuestCStringLength(path_address);
+        std::string value(length, '\0');
+        if (length != 0) {
+          address_space_.Read(path_address, value.data(), length);
+        }
+        return value;
+      }();
+  if (path.empty()) return 1;
+  auto existing_handle = dl_handles_.find(path);
+  if (existing_handle != dl_handles_.end()) return existing_handle->second;
+  auto loaded = std::find_if(
+      modules_.begin(), modules_.end(), [&](const auto& module) {
+        const std::string& candidate = module->guest_path();
+        return candidate == path ||
+               (candidate.size() > path.size() &&
+                candidate.compare(candidate.size() - path.size(), path.size(),
+                                  path) == 0 &&
+                candidate[candidate.size() - path.size() - 1] == '/');
+      });
+  if (loaded == modules_.end()) {
+    if (!guest_library_loader_) {
+      dl_error_ = AllocateGuestString(
+          "nativevm: Guest library is not loaded: " + path, nullptr);
+      return 0;
+    }
+    NativeLoadResult result = guest_library_loader_(path);
+    if (!result.ok) {
+      dl_error_ = AllocateGuestString(
+          result.error.empty() ? "nativevm: Guest dlopen failed" : result.error,
+          nullptr);
+      return 0;
+    }
+    loaded = std::find_if(
+        modules_.begin(), modules_.end(), [&](const auto& module) {
+          const std::string& candidate = module->guest_path();
+          return candidate == path ||
+                 (candidate.size() > path.size() &&
+                  candidate.compare(candidate.size() - path.size(), path.size(),
+                                    path) == 0 &&
+                  candidate[candidate.size() - path.size() - 1] == '/');
+        });
+  }
+  if (loaded == modules_.end()) {
+    dl_error_ = AllocateGuestString(
+        "nativevm: Guest dlopen did not register a module: " + path, nullptr);
+    return 0;
+  }
+  uint64_t handle = next_dl_handle_++;
+  dl_handles_[path] = handle;
+  dl_handle_modules_[handle] = (*loaded)->base();
+  return handle;
+}
+
+uint64_t GuestNativeRuntime::ResolveDlsym(uint64_t handle,
+                                          uint64_t name_address) {
+  dl_error_ = 0;
+  if (name_address == 0) {
+    dl_error_ = AllocateGuestString("nativevm: dlsym null symbol", nullptr);
+    return 0;
+  }
+  const uint64_t length = GuestCStringLength(name_address);
+  std::string name(length, '\0');
+  if (length != 0) address_space_.Read(name_address, name.data(), length);
+  if (handle != 0 && handle != 1) {
+    auto module_entry = dl_handle_modules_.find(handle);
+    const uint64_t module_base =
+        module_entry == dl_handle_modules_.end() ? 0 : module_entry->second;
+    if (module_base == 0) {
+      dl_error_ = AllocateGuestString("nativevm: invalid Guest dlopen handle",
+                                      nullptr);
+      return 0;
+    }
+    for (const auto& module : modules_) {
+      if (module->base() != module_base) continue;
+      GuestSymbol symbol = module->FindSymbol(name);
+      if (symbol.address != 0) return symbol.address;
+      break;
+    }
+  } else {
+    GuestSymbol symbol;
+    if (FindExport(name, &symbol)) return symbol.address;
+  }
+  dl_error_ = AllocateGuestString(
+      "nativevm: Guest symbol not found: " + name, nullptr);
+  return 0;
+}
+
+bool GuestNativeRuntime::SetGuestPageSize(uint32_t page_size,
+                                          std::string* error) {
+  if (page_size != 4096 && page_size != 16384 && page_size != 65536) {
+    if (error != nullptr) {
+      *error = "nativevm: unsupported Guest page size";
+    }
+    return false;
+  }
+  syscalls_->SetGuestPageSize(page_size);
+  return true;
+}
+
+bool GuestNativeRuntime::HandleGuestSyscall(A64Cpu& cpu,
+                                            std::string* error) {
+  GuestSyscallDispatcher::Arguments arguments{};
+  for (size_t index = 0; index < arguments.size(); ++index) {
+    arguments[index] = cpu.ReadX(static_cast<int>(index));
+  }
+  GuestSyscallResult result = syscalls_->Dispatch(
+      cpu.ReadX(8), arguments, cpu, threads_->Current());
+  if (result.terminate_thread) {
+    cpu.RequestThreadExit(result.value);
+    return true;
+  }
+  if (result.error != 0) {
+    cpu.SetReturnValue(static_cast<uint64_t>(
+        -static_cast<int64_t>(result.error)));
+    return true;
+  }
+  cpu.SetReturnValue(result.value);
+  return true;
+}
+
 bool GuestNativeRuntime::RunThreadKeyDestructors(GuestThread& thread,
                                                 A64Cpu& cpu,
                                                 std::string* error) {
@@ -358,6 +501,27 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     return set_result(UINT64_MAX);
   };
+  auto dispatch_guest_syscall =
+      [&](uint64_t number, const GuestSyscallDispatcher::Arguments& arguments,
+          bool libc_abi) {
+        GuestSyscallResult result = syscalls_->Dispatch(
+            number, arguments, cpu, current_thread);
+        if (result.error == ECANCELED && current_thread != nullptr &&
+            current_thread->should_cancel_at_point()) {
+          cpu.RequestCancellation();
+          return true;
+        }
+        if (result.terminate_thread) {
+          cpu.RequestThreadExit(result.value);
+          return true;
+        }
+        if (result.error != 0) {
+          return libc_abi
+                     ? set_syscall_error(result.error)
+                     : set_negative_result(result.error);
+        }
+        return set_result(result.value);
+      };
   auto read_string = [&](uint64_t address) {
     const uint64_t length = GuestCStringLength(address);
     std::string value(length, '\0');
@@ -1127,66 +1291,101 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         cpu.ReadX(0), cpu.ReadX(1), static_cast<unsigned>(cpu.ReadX(2)),
         static_cast<unsigned>(cpu.ReadX(3)))));
   }
+  if (name == "getpagesize") {
+    return set_result(syscalls_->guest_page_size());
+  }
+  if (name == "sysconf") {
+    constexpr uint64_t kScPageSize = 30;
+    if (cpu.ReadX(0) != kScPageSize) return set_negative_result(EINVAL);
+    return set_result(syscalls_->guest_page_size());
+  }
+  if (name == "read" || name == "write" || name == "close" ||
+      name == "lseek" || name == "pread" || name == "pwrite" ||
+      name == "fstat" || name == "mmap" || name == "mmap64" ||
+      name == "munmap" || name == "mprotect" || name == "fcntl" ||
+      name == "dup" || name == "pipe" || name == "pipe2" ||
+      name == "clock_gettime" || name == "getrandom" ||
+      name == "memfd_create" || name == "ftruncate" ||
+      name == "sched_yield") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    uint64_t number = 0;
+    if (name == "read") number = guest_syscall_numbers::kRead;
+    if (name == "write") number = guest_syscall_numbers::kWrite;
+    if (name == "close") number = guest_syscall_numbers::kClose;
+    if (name == "lseek") number = guest_syscall_numbers::kLseek;
+    if (name == "pread") number = guest_syscall_numbers::kPread;
+    if (name == "pwrite") number = guest_syscall_numbers::kPwrite;
+    if (name == "fstat") number = guest_syscall_numbers::kFstat;
+    if (name == "mmap" || name == "mmap64") {
+      number = guest_syscall_numbers::kMmap;
+    }
+    if (name == "munmap") number = guest_syscall_numbers::kMunmap;
+    if (name == "mprotect") number = guest_syscall_numbers::kMprotect;
+    if (name == "fcntl") number = guest_syscall_numbers::kFcntl;
+    if (name == "dup") number = guest_syscall_numbers::kDup;
+    if (name == "pipe" || name == "pipe2") {
+      number = guest_syscall_numbers::kPipe2;
+      if (name == "pipe") arguments[1] = 0;
+    }
+    if (name == "clock_gettime") {
+      number = guest_syscall_numbers::kClockGettime;
+    }
+    if (name == "getrandom") number = guest_syscall_numbers::kGetrandom;
+    if (name == "memfd_create") {
+      number = guest_syscall_numbers::kMemfdCreate;
+    }
+    if (name == "ftruncate") number = guest_syscall_numbers::kFtruncate;
+    if (name == "sched_yield") number = guest_syscall_numbers::kSchedYield;
+    return dispatch_guest_syscall(number, arguments, true);
+  }
+  if (name == "open") {
+    GuestSyscallDispatcher::Arguments arguments{
+        static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2),
+        0, 0};
+    return dispatch_guest_syscall(
+        guest_syscall_numbers::kOpenAt, arguments, true);
+  }
+  if (name == "openat" || name == "fstatat" || name == "faccessat" ||
+      name == "readlinkat" || name == "mkdirat" || name == "unlinkat") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    uint64_t number = guest_syscall_numbers::kOpenAt;
+    if (name == "fstatat") number = guest_syscall_numbers::kNewfstatat;
+    if (name == "faccessat") number = guest_syscall_numbers::kFaccessAt;
+    if (name == "readlinkat") number = guest_syscall_numbers::kReadlinkAt;
+    if (name == "mkdirat") number = guest_syscall_numbers::kMkdirAt;
+    if (name == "unlinkat") number = guest_syscall_numbers::kUnlinkAt;
+    return dispatch_guest_syscall(number, arguments, true);
+  }
+  if (name == "stat") {
+    GuestSyscallDispatcher::Arguments arguments{
+        static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0};
+    return dispatch_guest_syscall(
+        guest_syscall_numbers::kNewfstatat, arguments, true);
+  }
+  if (name == "dup2") {
+    GuestSyscallDispatcher::Arguments arguments{cpu.ReadX(0), cpu.ReadX(1), 0,
+                                                0, 0, 0};
+    return dispatch_guest_syscall(
+        guest_syscall_numbers::kDup3, arguments, true);
+  }
+  if (name == "access") {
+    GuestSyscallDispatcher::Arguments arguments{
+        static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0};
+    return dispatch_guest_syscall(
+        guest_syscall_numbers::kFaccessAt, arguments, true);
+  }
   if (name == "syscall") {
-    constexpr uint64_t kA64SysFutex = 98;
-    constexpr uint64_t kA64SysGettid = 178;
-    constexpr uint64_t kA64SysGetpid = 172;
-    constexpr uint64_t kFutexPrivate = 128;
-    constexpr uint64_t kFutexClockRealtime = 256;
-    constexpr unsigned kFutexWait = 0;
-    constexpr unsigned kFutexWake = 1;
-    constexpr unsigned kFutexRequeue = 3;
-    constexpr unsigned kFutexWakeOp = 5;
-    constexpr unsigned kFutexWaitBitset = 9;
-    constexpr unsigned kFutexWakeBitset = 10;
-    const uint64_t number = cpu.ReadX(0);
-    if (number == kA64SysGettid) {
-      return set_result(current_thread == nullptr ? 0 : current_thread->tid());
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index + 1));
     }
-    if (number == kA64SysGetpid) {
-      return set_result(static_cast<uint64_t>(::getpid()));
-    }
-    if (number != kA64SysFutex) return set_syscall_error(ENOSYS);
-    const uint64_t address = cpu.ReadX(1);
-    const uint64_t flags = cpu.ReadX(2);
-    const unsigned operation =
-        static_cast<unsigned>(flags & ~(kFutexPrivate | kFutexClockRealtime));
-    if (operation == kFutexWait || operation == kFutexWaitBitset) {
-      if (operation == kFutexWaitBitset && cpu.ReadX(6) != UINT32_MAX) {
-        return set_syscall_error(ENOSYS);
-      }
-      const uint64_t timeout = cpu.ReadX(4);
-      const int status = threads_->FutexWait(
-          address, static_cast<uint32_t>(cpu.ReadX(3)), current_thread,
-          timeout == 0 ? std::chrono::system_clock::time_point::max()
-                       : read_deadline(timeout),
-          timeout != 0);
-      if (status == ECANCELED && current_thread != nullptr &&
-          current_thread->should_cancel_at_point()) {
-        cpu.RequestCancellation();
-        return true;
-      }
-      return status == 0 ? set_result(0) : set_syscall_error(status);
-    }
-    if (operation == kFutexWake || operation == kFutexWakeBitset) {
-      if (operation == kFutexWakeBitset && cpu.ReadX(6) != UINT32_MAX) {
-        return set_syscall_error(ENOSYS);
-      }
-      return set_result(static_cast<uint64_t>(
-          threads_->FutexWake(address, static_cast<unsigned>(cpu.ReadX(3)))));
-    }
-    if (operation == kFutexRequeue) {
-      return set_result(static_cast<uint64_t>(threads_->FutexRequeue(
-          address, cpu.ReadX(5), static_cast<unsigned>(cpu.ReadX(3)),
-          static_cast<unsigned>(cpu.ReadX(4)))));
-    }
-    if (operation == kFutexWakeOp) {
-      return set_result(static_cast<uint64_t>(threads_->FutexWakeOp(
-          address, static_cast<unsigned>(cpu.ReadX(3)), cpu.ReadX(5),
-          static_cast<unsigned>(cpu.ReadX(4)),
-          static_cast<uint32_t>(cpu.ReadX(6)))));
-    }
-    return set_syscall_error(ENOSYS);
+    return dispatch_guest_syscall(cpu.ReadX(0), arguments, true);
   }
   if (name == "pthread_create") {
     const uint64_t thread_out = cpu.ReadX(0);
@@ -1377,7 +1576,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "getauxval") {
     constexpr uint64_t kAtPagesz = 6;
     if (cpu.ReadX(0) == kAtPagesz) {
-      return set_result(static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)));
+      return set_result(syscalls_->guest_page_size());
     }
     return set_result(0);
   }
@@ -1393,6 +1592,21 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       return false;
     }
     return set_result(length);
+  }
+  if (name == "dlopen") {
+    return set_result(ResolveDlopen(cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))));
+  }
+  if (name == "dlsym") {
+    return set_result(ResolveDlsym(cpu.ReadX(0), cpu.ReadX(1)));
+  }
+  if (name == "dlclose") {
+    dl_error_ = 0;
+    return set_result(0);
+  }
+  if (name == "dlerror") {
+    const uint64_t error = dl_error_;
+    dl_error_ = 0;
+    return set_result(error);
   }
   if (name == "dladdr") {
     const uint64_t address = cpu.ReadX(0);

@@ -83,6 +83,7 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
                          uint64_t stack_size, uint64_t tls_block,
                          uint64_t errno_address, GuestAddressSpace& address_space,
                          A64Cpu::ExternalCall external_call,
+                         A64Cpu::SyscallHandler syscall_handler,
                          const GuestThreadAttributes& attributes)
     : tid_(tid),
       main_(main),
@@ -103,6 +104,7 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
     return cancellation_enabled() && cancellation_requested() &&
            asynchronous_cancellation();
   });
+  cpu_->SetSyscallHandler(std::move(syscall_handler));
 }
 
 std::string GuestThread::name() const {
@@ -116,8 +118,11 @@ void GuestThread::SetName(std::string name) {
 }
 
 GuestThreadManager::GuestThreadManager(GuestAddressSpace& address_space,
-                                       A64Cpu::ExternalCall external_call)
-    : address_space_(address_space), external_call_(std::move(external_call)) {}
+                                       A64Cpu::ExternalCall external_call,
+                                       A64Cpu::SyscallHandler syscall_handler)
+    : address_space_(address_space),
+      external_call_(std::move(external_call)),
+      syscall_handler_(std::move(syscall_handler)) {}
 
 GuestThreadManager::~GuestThreadManager() {
   std::vector<std::thread> carriers;
@@ -213,7 +218,7 @@ GuestThread* GuestThreadManager::CreateThread(
   }
   auto thread = std::unique_ptr<GuestThread>(new GuestThread(
       tid, main, stack_base, requested_stack_size, tls_base, errno_address,
-      address_space_, external_call_, attributes));
+      address_space_, external_call_, syscall_handler_, attributes));
   GuestThread* raw = thread.get();
   raw->carrier_id_ = next_carrier_id_++;
   raw->SetJniEnv(reinterpret_cast<uint64_t>(jni_env));

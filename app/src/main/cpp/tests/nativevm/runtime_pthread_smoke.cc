@@ -1,3 +1,5 @@
+#include <unistd.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -130,6 +132,7 @@ int main(int argc, char** argv) {
   const uint64_t name_out = arena + 0xD20;
   const uint64_t identity_probe = arena + 0x1C00;
   const uint64_t wake_op_program = arena + 0x1D00;
+  const uint64_t svc_program = arena + 0x1E00;
   const uint64_t wake_op_value = arena + 0xCF0;
 
   std::vector<uint32_t> create_code;
@@ -338,5 +341,17 @@ int main(int argc, char** argv) {
   pass &= Check(wake_op.ok && wake_op.value == 0 &&
                     wake_op_observed == 1,
                 "A64 syscall FUTEX_WAKE_OP reaches the Guest futex table");
+
+  std::vector<uint32_t> svc_code = {
+      0xD2801588u,  // mov x8, #172 (getpid)
+      0xD4000001u,  // svc #0
+      0xD65F03C0u,  // ret
+  };
+  pass &= Check(space.Write(svc_program, svc_code.data(),
+                            svc_code.size() * sizeof(uint32_t)),
+                "Guest SVC getpid program prepared");
+  NativeCallResult svc = runtime.CallAddress(svc_program, {});
+  pass &= Check(svc.ok && svc.value == static_cast<uint64_t>(::getpid()),
+                "Guest svc #0 enters the shared syscall dispatcher");
   return pass ? 0 : 1;
 }

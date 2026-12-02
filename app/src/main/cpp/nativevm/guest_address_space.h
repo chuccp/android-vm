@@ -54,6 +54,9 @@ class GuestAddressSpace {
                 const std::string& name, std::string* error,
                 GuestMemoryKind kind = GuestMemoryKind::kGeneric,
                 uint32_t generation = 0, size_t page_size = 0);
+  bool Unmap(uintptr_t begin, size_t size, std::string* error);
+  bool Protect(uintptr_t begin, size_t size, int protection,
+               std::string* error);
   void Clear();
 
   bool Contains(uintptr_t address, size_t size = 1) const;

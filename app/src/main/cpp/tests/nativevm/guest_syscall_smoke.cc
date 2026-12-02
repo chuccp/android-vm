@@ -1,0 +1,170 @@
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <string>
+
+#include "nativevm/guest_syscall.h"
+
+namespace {
+
+bool Check(bool condition, const std::string& message) {
+  if (!condition) {
+    std::cerr << "FAIL: " << message << "\n";
+    return false;
+  }
+  std::cout << "PASS: " << message << "\n";
+  return true;
+}
+
+uint64_t WriteString(dexvm::nativevm::GuestAddressSpace& memory,
+                     const std::string& value) {
+  const uint64_t address = reinterpret_cast<uint64_t>(memory.Reserve(
+      value.size() + 1, PROT_READ | PROT_WRITE, "syscall-string", nullptr));
+  if (address != 0) {
+    memory.Write(address, value.c_str(), value.size() + 1);
+  }
+  return address;
+}
+
+}  // namespace
+
+int main() {
+  using namespace dexvm::nativevm;
+  GuestAddressSpace memory;
+  std::string error;
+  void* scratch =
+      memory.Reserve(0x4000, PROT_READ | PROT_WRITE, "syscall-scratch", &error);
+  if (scratch == nullptr) {
+    std::cerr << "FAIL: reserve scratch: " << error << "\n";
+    return 1;
+  }
+  GuestThreadManager threads(
+      memory, [](uint64_t, A64Cpu&, std::string*) { return true; });
+  GuestThread* main_thread = threads.CreateMain(&error);
+  if (main_thread == nullptr) return 1;
+  A64Cpu cpu(memory, main_thread->context(),
+             [](uint64_t, A64Cpu&, std::string*) { return true; });
+  GuestSyscallDispatcher syscalls(memory, threads, 16384);
+  bool pass = true;
+
+  char path_template[] = "/tmp/dexvm-syscall-XXXXXX";
+  const int seed_fd = ::mkstemp(path_template);
+  if (seed_fd < 0) return 1;
+  ::close(seed_fd);
+  const uint64_t path = WriteString(memory, path_template);
+  constexpr uint64_t kAtFdcwd = static_cast<uint64_t>(-100);
+  constexpr int kOpenReadWriteCreateTrunc = 2 | 0100 | 01000;
+  GuestSyscallResult opened = syscalls.Dispatch(
+      guest_syscall_numbers::kOpenAt,
+      {kAtFdcwd, path, static_cast<uint64_t>(kOpenReadWriteCreateTrunc), 0600,
+       0, 0},
+      cpu, main_thread);
+  if (opened.error != 0) {
+    std::cerr << "openat: error=" << opened.error << " path="
+              << path_template << "\n";
+  }
+  pass &= Check(opened.error == 0, "Guest openat creates a host-backed file");
+
+  const uint64_t buffer = reinterpret_cast<uint64_t>(scratch);
+  memory.Write(buffer, "abc", 3);
+  GuestSyscallResult written = syscalls.Dispatch(
+      guest_syscall_numbers::kWrite, {opened.value, buffer, 3, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult seek =
+      syscalls.Dispatch(guest_syscall_numbers::kLseek,
+                        {opened.value, 0, SEEK_SET, 0, 0, 0}, cpu, main_thread);
+  GuestSyscallResult read = syscalls.Dispatch(
+      guest_syscall_numbers::kRead, {opened.value, buffer + 0x100, 3, 0, 0, 0},
+      cpu, main_thread);
+  char observed[4] = {};
+  memory.Read(buffer + 0x100, observed, 3);
+  pass &= Check(written.value == 3 && seek.value == 0 && read.value == 3 &&
+                    std::string(observed) == "abc",
+                "Guest write/lseek/read share one file descriptor table");
+
+  const uint64_t stat_output = buffer + 0x200;
+  GuestSyscallResult fstat = syscalls.Dispatch(
+      guest_syscall_numbers::kFstat, {opened.value, stat_output, 0, 0, 0, 0},
+      cpu, main_thread);
+  uint64_t guest_size = 0;
+  memory.ReadU64(stat_output + 48, &guest_size);
+  pass &= Check(fstat.error == 0 && guest_size == 3,
+                "Guest fstat writes the target AArch64 stat layout");
+
+  GuestSyscallResult file_mapping = syscalls.Dispatch(
+      guest_syscall_numbers::kMmap,
+      {0, 4096, PROT_READ, 0x02, opened.value, 0}, cpu, main_thread);
+  char mapped_text[4] = {};
+  if (file_mapping.error == 0) {
+    memory.Read(file_mapping.value, mapped_text, 3);
+    syscalls.Dispatch(guest_syscall_numbers::kMunmap,
+                      {file_mapping.value, 4096, 0, 0, 0, 0}, cpu,
+                      main_thread);
+  }
+  pass &= Check(file_mapping.error == 0 &&
+                    std::string(mapped_text) == "abc",
+                "Guest private file mmap copies file pages into Guest memory");
+
+  GuestSyscallResult mapped = syscalls.Dispatch(
+      guest_syscall_numbers::kMmap,
+      {0, 4096, PROT_READ | PROT_WRITE, 0x22, static_cast<uint64_t>(-1), 0},
+      cpu, main_thread);
+  const uint64_t mapped_page = mapped.value;
+  pass &= Check(mapped.error == 0 && mapped_page != 0 &&
+                    (mapped_page & (syscalls.guest_page_size() - 1)) == 0,
+                "Guest 16 KB mmap returns Guest-page-aligned memory");
+  memory.Write(mapped_page, &main_thread, sizeof(main_thread));
+  GuestSyscallResult protected_read = syscalls.Dispatch(
+      guest_syscall_numbers::kMprotect,
+      {mapped_page, 4096, PROT_READ, 0, 0, 0}, cpu, main_thread);
+  pass &= Check(protected_read.error == 0 &&
+                    memory.IsReadable(mapped_page, 4096) &&
+                    !memory.IsWritable(mapped_page, 4096),
+                "Guest mprotect updates host and range metadata protection");
+  GuestSyscallResult unmapped = syscalls.Dispatch(
+      guest_syscall_numbers::kMunmap, {mapped_page, 4096, 0, 0, 0, 0}, cpu,
+      main_thread);
+  pass &= Check(unmapped.error == 0 && !memory.Contains(mapped_page),
+                "Guest munmap removes the complete mapping");
+
+  const uint64_t pipe_output = buffer + 0x300;
+  GuestSyscallResult pipe = syscalls.Dispatch(
+      guest_syscall_numbers::kPipe2, {pipe_output, 0, 0, 0, 0, 0}, cpu,
+      main_thread);
+  uint32_t read_fd = 0;
+  uint32_t write_fd = 0;
+  memory.ReadU32(pipe_output, &read_fd);
+  memory.ReadU32(pipe_output + 4, &write_fd);
+  GuestSyscallResult pipe_write = syscalls.Dispatch(
+      guest_syscall_numbers::kWrite, {write_fd, buffer, 2, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult pipe_read = syscalls.Dispatch(
+      guest_syscall_numbers::kRead, {read_fd, buffer + 0x340, 2, 0, 0, 0}, cpu,
+      main_thread);
+  pass &= Check(pipe.error == 0 && pipe_write.value == 2 &&
+                    pipe_read.value == 2,
+                "Guest pipe2 descriptors route through the same FD table");
+
+  GuestSyscallResult clock = syscalls.Dispatch(
+      guest_syscall_numbers::kClockGettime, {0, buffer + 0x380, 0, 0, 0, 0},
+      cpu, main_thread);
+  GuestSyscallResult random = syscalls.Dispatch(
+      guest_syscall_numbers::kGetrandom, {buffer + 0x3A0, 16, 0, 0, 0, 0},
+      cpu, main_thread);
+  pass &= Check(clock.error == 0 && random.error == 0 && random.value == 16,
+                "Guest clock_gettime and getrandom use AArch64 syscall ABI");
+
+  syscalls.Dispatch(guest_syscall_numbers::kClose, {opened.value, 0, 0, 0, 0, 0},
+                    cpu, main_thread);
+  syscalls.Dispatch(guest_syscall_numbers::kClose, {read_fd, 0, 0, 0, 0, 0},
+                    cpu, main_thread);
+  syscalls.Dispatch(guest_syscall_numbers::kClose, {write_fd, 0, 0, 0, 0, 0},
+                    cpu, main_thread);
+  ::unlink(path_template);
+  return pass ? 0 : 1;
+}

@@ -218,6 +218,16 @@ bool A64Cpu::Step(std::string* error) {
                  static_cast<unsigned long long>(ReadX(30)), instruction);
   }
 
+  if ((instruction & 0xFFE0001Fu) == 0xD4000001u) {
+    if (!syscall_handler_ || !syscall_handler_(*this, error)) {
+      if (error != nullptr && error->empty()) {
+        *error = "nativevm: Guest SVC syscall failed";
+      }
+      return false;
+    }
+    context_.pc += 4;
+    return true;
+  }
   if (instruction == 0xD503201Fu || instruction == 0xD503245Fu ||
       instruction == 0xD503233Fu || instruction == 0xD50323BFu ||
       instruction == 0xD503237Fu || instruction == 0xD50323FFu) {
@@ -226,6 +236,55 @@ bool A64Cpu::Step(std::string* error) {
   }
   if ((instruction & 0xFFFFFFE0u) == 0xD53BD040u) {
     WriteX(static_cast<int>(instruction & 0x1Fu), context_.tpidr_el0);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xFFFFFC00u) == 0x9E670000u ||
+      (instruction & 0xFFFFFC00u) == 0x9E660000u ||
+      (instruction & 0xFFFFFC00u) == 0x1E270000u ||
+      (instruction & 0xFFFFFC00u) == 0x1E260000u) {
+    const int low_register = static_cast<int>(instruction & 0x1Fu);
+    const int high_register = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const bool to_vector = (instruction & 0x00010000u) != 0;
+    const bool double_width = (instruction & 0x80000000u) != 0;
+    const size_t width = double_width ? 8 : 4;
+    if (to_vector) {
+      const uint64_t value = ReadZ(high_register);
+      std::memcpy(context_.vector[low_register], &value, width);
+    } else {
+      uint64_t value = 0;
+      std::memcpy(&value, context_.vector[high_register], width);
+      WriteZ(low_register, value, double_width);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xBFFFFC00u) == 0x0E205800u) {
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const size_t lanes = (instruction & 0x40000000u) != 0 ? 16 : 8;
+    for (size_t lane = 0; lane < lanes; ++lane) {
+      uint8_t value = context_.vector[source][lane];
+      uint8_t count = 0;
+      while (value != 0) {
+        count += value & 1u;
+        value >>= 1;
+      }
+      context_.vector[destination][lane] = count;
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xBFFFFC00u) == 0x2E303800u) {
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const size_t lanes = (instruction & 0x40000000u) != 0 ? 16 : 8;
+    uint16_t sum = 0;
+    for (size_t lane = 0; lane < lanes; ++lane) {
+      sum = static_cast<uint16_t>(sum + context_.vector[source][lane]);
+    }
+    std::memset(context_.vector[destination], 0, 16);
+    std::memcpy(context_.vector[destination], &sum, sizeof(sum));
     context_.pc += 4;
     return true;
   }

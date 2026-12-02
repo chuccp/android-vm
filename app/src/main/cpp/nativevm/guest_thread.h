@@ -142,6 +142,7 @@ class GuestThread {
   GuestThread(uint32_t tid, bool main, uint64_t stack_base, uint64_t stack_size,
               uint64_t tls_block, uint64_t errno_address,
               GuestAddressSpace& address_space, A64Cpu::ExternalCall external_call,
+              A64Cpu::SyscallHandler syscall_handler,
               const GuestThreadAttributes& attributes);
 
   uint32_t tid_ = 0;
@@ -179,7 +180,8 @@ class GuestThreadManager {
       std::function<bool(GuestThread&, A64Cpu&, std::string*)>;
 
   GuestThreadManager(GuestAddressSpace& address_space,
-                     A64Cpu::ExternalCall external_call);
+                     A64Cpu::ExternalCall external_call,
+                     A64Cpu::SyscallHandler syscall_handler = {});
   GuestThreadManager(const GuestThreadManager&) = delete;
   GuestThreadManager& operator=(const GuestThreadManager&) = delete;
   ~GuestThreadManager();
@@ -339,6 +341,7 @@ class GuestThreadManager {
 
   GuestAddressSpace& address_space_;
   A64Cpu::ExternalCall external_call_;
+  A64Cpu::SyscallHandler syscall_handler_;
   std::mutex mutex_;
   std::map<uint32_t, std::unique_ptr<GuestThread>> threads_;
   mutable std::mutex sync_mutex_;

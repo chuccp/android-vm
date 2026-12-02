@@ -28,11 +28,31 @@ void* GuestAddressSpace::Reserve(size_t size, int protection,
     if (error != nullptr) *error = "nativevm: cannot reserve zero bytes";
     return nullptr;
   }
-  void* base = ::mmap(nullptr, size, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (base == MAP_FAILED) {
+  const size_t host_page_size =
+      static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  const size_t alignment =
+      page_size > host_page_size ? page_size : host_page_size;
+  if (size > std::numeric_limits<size_t>::max() - alignment) {
+    if (error != nullptr) *error = "nativevm: guest mapping size overflow";
+    return nullptr;
+  }
+  const size_t reservation = size + alignment;
+  void* raw =
+      ::mmap(nullptr, reservation, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (raw == MAP_FAILED) {
     if (error != nullptr) *error = "nativevm: mmap failed";
     return nullptr;
   }
+  const uintptr_t raw_begin = reinterpret_cast<uintptr_t>(raw);
+  const uintptr_t aligned_begin =
+      (raw_begin + alignment - 1) & ~(static_cast<uintptr_t>(alignment) - 1);
+  const size_t prefix = aligned_begin - raw_begin;
+  if (prefix != 0) ::munmap(reinterpret_cast<void*>(raw_begin), prefix);
+  const size_t suffix = reservation - prefix - size;
+  if (suffix != 0) {
+    ::munmap(reinterpret_cast<void*>(aligned_begin + size), suffix);
+  }
+  void* base = reinterpret_cast<void*>(aligned_begin);
   GuestMapping mapping;
   mapping.base = base;
   mapping.size = size;
@@ -58,6 +78,82 @@ bool GuestAddressSpace::Register(uintptr_t begin, size_t size, int protection,
   std::unique_lock<std::shared_mutex> lock(mutex_);
   return RegisterLocked(begin, size, protection, name, kind, generation,
                         page_size, error);
+}
+
+bool GuestAddressSpace::Unmap(uintptr_t begin, size_t size,
+                              std::string* error) {
+  if (size == 0 || AddOverflows(begin, size)) {
+    if (error != nullptr) *error = "nativevm: invalid unmap range";
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  auto mapping = std::find_if(
+      mappings_.begin(), mappings_.end(), [&](const GuestMapping& candidate) {
+        return reinterpret_cast<uintptr_t>(candidate.base) == begin &&
+               candidate.size == size;
+      });
+  if (mapping == mappings_.end()) {
+    if (error != nullptr) {
+      *error = "nativevm: unmap must cover one exact guest mapping";
+    }
+    return false;
+  }
+  if (::munmap(mapping->base, mapping->size) != 0) {
+    if (error != nullptr) *error = "nativevm: munmap failed";
+    return false;
+  }
+  const uintptr_t end = begin + size;
+  ranges_.erase(
+      std::remove_if(ranges_.begin(), ranges_.end(),
+                     [&](const GuestRange& range) {
+                       return range.begin >= begin && range.end <= end;
+                     }),
+      ranges_.end());
+  mappings_.erase(mapping);
+  return true;
+}
+
+bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
+                                std::string* error) {
+  if (size == 0 || AddOverflows(begin, size)) {
+    if (error != nullptr) *error = "nativevm: invalid mprotect range";
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (!ContainsLocked(begin, size)) {
+    if (error != nullptr) *error = "nativevm: mprotect outside guest memory";
+    return false;
+  }
+  if (::mprotect(reinterpret_cast<void*>(begin), size, protection) != 0) {
+    if (error != nullptr) *error = "nativevm: mprotect failed";
+    return false;
+  }
+  const uintptr_t end = begin + size;
+  std::vector<GuestRange> updated;
+  updated.reserve(ranges_.size() + 2);
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= begin || range.begin >= end) {
+      updated.push_back(range);
+      continue;
+    }
+    if (range.begin < begin) {
+      GuestRange left = range;
+      left.end = begin;
+      updated.push_back(std::move(left));
+    }
+    GuestRange changed = range;
+    changed.begin = std::max(range.begin, begin);
+    changed.end = std::min(range.end, end);
+    changed.protection = protection;
+    updated.push_back(std::move(changed));
+    if (range.end > end) {
+      GuestRange right = range;
+      right.begin = end;
+      updated.push_back(std::move(right));
+    }
+  }
+  ranges_ = std::move(updated);
+  return true;
 }
 
 bool GuestAddressSpace::RegisterLocked(

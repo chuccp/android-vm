@@ -27,6 +27,23 @@ bool Check(bool condition, const std::string& message) {
   return true;
 }
 
+void AppendMovWide(std::vector<uint32_t>* code, int reg, uint64_t value) {
+  code->push_back(0xD2800000u | (static_cast<uint32_t>(value & 0xFFFFu) << 5) |
+                  static_cast<uint32_t>(reg));
+  for (int shift = 16; shift <= 48; shift += 16) {
+    code->push_back(0xF2800000u |
+                    (static_cast<uint32_t>(shift / 16) << 21) |
+                    (static_cast<uint32_t>((value >> shift) & 0xFFFFu) << 5) |
+                    static_cast<uint32_t>(reg));
+  }
+}
+
+void AppendMovSmall(std::vector<uint32_t>* code, int reg, uint32_t value) {
+  code->push_back(0xD2800000u |
+                  (static_cast<uint32_t>(value & 0xFFFFu) << 5) |
+                  static_cast<uint32_t>(reg));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -97,6 +114,61 @@ int main(int argc, char** argv) {
       "Java_com_coke_vm_HardenedNativeFixture_a", {0, 0, 7});
   pass &= Check(mixed.ok && mixed.value == 722178,
                 "fixture a(7) executes through guest CPU and payload");
+
+  uint64_t dlopen_token = 0;
+  uint64_t dlsym_token = 0;
+  const uint64_t dl_arena = runtime.AllocateGuestMemory(0x1000, 16, &jni_error);
+  const std::string payload_path =
+      "/data/app/lib/arm64/libhardened_payload.so";
+  const std::string symbol_name = "hp_mix_7f";
+  if (dl_arena == 0 ||
+      !runtime.FindExternalSymbol("dlopen", &dlopen_token) ||
+      !runtime.FindExternalSymbol("dlsym", &dlsym_token)) {
+    return 1;
+  }
+  const uint64_t path_address = dl_arena + 0x100;
+  const uint64_t symbol_address = dl_arena + 0x180;
+  const uint64_t handle_out = dl_arena + 0x200;
+  const uint64_t function_out = dl_arena + 0x208;
+  const uint64_t dl_program = dl_arena + 0x400;
+  std::vector<uint32_t> dl_code;
+  dl_code.push_back(0x910003D3u);  // mov x19, x30
+  AppendMovWide(&dl_code, 16, dlopen_token);
+  AppendMovWide(&dl_code, 0, path_address);
+  AppendMovSmall(&dl_code, 1, 2);  // RTLD_NOW
+  dl_code.push_back(0xD63F0200u);  // blr x16
+  dl_code.push_back(0xAA0003F4u);  // mov x20, x0
+  AppendMovWide(&dl_code, 16, handle_out);
+  dl_code.push_back(0xF9000214u);  // str x20, [x16]
+  AppendMovWide(&dl_code, 16, dlsym_token);
+  dl_code.push_back(0xAA1403E0u);  // mov x0, x20
+  AppendMovWide(&dl_code, 1, symbol_address);
+  dl_code.push_back(0xD63F0200u);  // blr x16
+  dl_code.push_back(0xAA0003F5u);  // mov x21, x0
+  AppendMovWide(&dl_code, 16, function_out);
+  dl_code.push_back(0xF9000215u);  // str x21, [x16]
+  dl_code.push_back(0xAA1503F0u);  // mov x16, x21
+  AppendMovSmall(&dl_code, 0, 11);
+  dl_code.push_back(0xD63F0200u);  // blr x16
+  dl_code.push_back(0x9100027Eu);  // mov x30, x19
+  dl_code.push_back(0xD65F03C0u);  // ret
+  pass &= Check(
+      runtime.address_space().Write(path_address, payload_path.c_str(),
+                                    payload_path.size() + 1) &&
+          runtime.address_space().Write(symbol_address, symbol_name.c_str(),
+                                        symbol_name.size() + 1) &&
+          runtime.address_space().Write(dl_program, dl_code.data(),
+                                        dl_code.size() * sizeof(uint32_t)),
+      "Guest dlopen/dlsym program prepared");
+  dexvm::nativevm::NativeCallResult dl_result =
+      runtime.CallAddress(dl_program, {});
+  uint64_t dl_handle = 0;
+  uint64_t dl_function = 0;
+  runtime.address_space().ReadU64(handle_out, &dl_handle);
+  runtime.address_space().ReadU64(function_out, &dl_function);
+  pass &= Check(dl_result.ok && dl_result.value == 204 && dl_handle != 0 &&
+                    dl_function == mix.address,
+                "Guest dlopen/dlsym resolves the loaded Guest module without host loader");
   dexvm::nativevm::NativeCallResult pthread = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativePthreadProbe",
       {runtime.guest_jni_env(), 0});
@@ -104,6 +176,21 @@ int main(int argc, char** argv) {
                 pthread.ok ? "fixture pthread probe passed (result " +
                                  std::to_string(pthread.value) + ")"
                            : pthread.error);
+  dexvm::nativevm::NativeCallResult syscall = runtime.CallExport(
+      "Java_com_coke_vm_HardenedNativeFixture_nativeSyscallProbe",
+      {runtime.guest_jni_env(), 0});
+  if (!syscall.ok || syscall.value != 589) {
+    dexvm::nativevm::GuestSymbol stage_symbol;
+    if (runtime.FindExport("g_syscall_stage", &stage_symbol)) {
+      uint32_t stage = 0;
+      runtime.address_space().ReadU32(stage_symbol.address, &stage);
+      std::cerr << "syscall probe stage=" << stage << "\n";
+    }
+  }
+  pass &= Check(syscall.ok && syscall.value == 589,
+                syscall.ok ? "fixture syscall probe passed (result " +
+                                 std::to_string(syscall.value) + ")"
+                           : syscall.error);
 
   dexvm::nativevm::NativeCallResult identity = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_c", {0, 0});

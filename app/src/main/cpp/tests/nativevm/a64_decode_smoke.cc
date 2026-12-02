@@ -1,5 +1,6 @@
 #include <sys/mman.h>
 
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -99,6 +100,75 @@ int main() {
   }
   pass &= Check(ccmp.ok && ccmp.value == 1,
                 "CCMP updates flags without writing a destination");
+
+  cpu.SetSyscallHandler(
+      [](A64Cpu& syscall_cpu, std::string*) {
+        syscall_cpu.SetReturnValue(77);
+        return true;
+      });
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0xD4000001u,  // svc #0
+          0xD65F03C0u,  // ret
+      }),
+      "SVC fixture written");
+  A64CallResult svc = cpu.Call(base, {});
+  pass &= Check(svc.ok && svc.value == 77,
+                "SVC dispatches through the Guest syscall handler");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0xD2800553u,  // mov x19, #42
+          0x9E670260u,  // fmov d0, x19
+          0x9E660000u,  // fmov x0, d0
+          0xD65F03C0u,  // ret
+      }),
+      "FMOV GPR/vector fixture written");
+  A64CallResult fmov = cpu.Call(base, {});
+  pass &= Check(fmov.ok && fmov.value == 42,
+                "FMOV transfers scalar values between GPR and D registers");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x52800548u,  // mov w8, #42
+          0x1E270100u,  // fmov s0, w8
+          0x1E260009u,  // fmov w9, s0
+          0xAA0903E0u,  // mov x0, x9
+          0xD65F03C0u,  // ret
+      }),
+      "FMOV W/S register fixture written");
+  A64CallResult fmov_w = cpu.Call(base, {});
+  pass &= Check(fmov_w.ok && fmov_w.value == 42,
+                "FMOV preserves W/S source and destination register fields");
+
+  context.vector[0][0] = 0x0F;
+  context.vector[0][1] = 0x01;
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x0E205800u,  // cnt v0.8b, v0.8b
+          0xD65F03C0u,  // ret
+      }),
+      "NEON count fixture written");
+  A64CallResult count = cpu.Call(base, {});
+  pass &= Check(count.ok && context.vector[0][0] == 4 &&
+                    context.vector[0][1] == 1,
+                "NEON CNT counts set bits in each vector byte");
+
+  std::memset(context.vector[0], 0, sizeof(context.vector[0]));
+  context.vector[0][0] = 1;
+  context.vector[0][1] = 2;
+  context.vector[0][2] = 3;
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x2E303800u,  // uaddlv h0, v0.8b
+          0xD65F03C0u,  // ret
+      }),
+      "NEON widening sum fixture written");
+  A64CallResult sum = cpu.Call(base, {});
+  uint16_t vector_sum = 0;
+  std::memcpy(&vector_sum, context.vector[0], sizeof(vector_sum));
+  pass &= Check(sum.ok && vector_sum == 6,
+                "NEON UADDLV sums unsigned vector lanes");
 
   pass &= Check(
       WriteProgram(&memory, base, {0xFFFFFFFFu}),

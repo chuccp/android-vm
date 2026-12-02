@@ -5,7 +5,9 @@
 #include <errno.h>
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <array>
@@ -29,6 +31,7 @@ constexpr uint8_t kEncryptedText[] = {
 
 volatile uint32_t g_fixture_cookie = 0;
 volatile uint32_t g_fixture_calls = 0;
+extern "C" volatile uint32_t g_syscall_stage = 0;
 
 extern "C" void FixtureInitialize() __attribute__((constructor));
 extern "C" void FixtureInitialize() {
@@ -177,10 +180,67 @@ static jint JNICALL FixturePthread(JNIEnv*, jclass) {
   return 588;
 }
 
+static jint JNICALL FixtureSyscall(JNIEnv*, jclass) {
+  g_syscall_stage = 1;
+  const size_t page_size = static_cast<size_t>(getpagesize());
+  if (page_size < 4096 || (page_size & (page_size - 1)) != 0) return -1;
+  g_syscall_stage = 2;
+  void* mapping = mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mapping == MAP_FAILED ||
+      (reinterpret_cast<uintptr_t>(mapping) & (page_size - 1)) != 0) {
+    return -2;
+  }
+  *static_cast<uint32_t*>(mapping) = 0x5a17u;
+  if (mprotect(mapping, page_size, PROT_READ) != 0 ||
+      munmap(mapping, page_size) != 0) {
+    return -3;
+  }
+
+  g_syscall_stage = 3;
+  int pipe_fds[2] = {-1, -1};
+  if (pipe(pipe_fds) != 0) return -4;
+  const uint8_t byte = 0x7c;
+  uint8_t read_back = 0;
+  if (write(pipe_fds[1], &byte, 1) != 1 ||
+      read(pipe_fds[0], &read_back, 1) != 1 || read_back != byte) {
+    return -5;
+  }
+  close(pipe_fds[0]);
+  close(pipe_fds[1]);
+
+  g_syscall_stage = 4;
+  uint8_t random_bytes[8] = {};
+  struct timespec now {};
+  if (syscall(__NR_getrandom, random_bytes, sizeof(random_bytes), 0) !=
+          static_cast<ssize_t>(sizeof(random_bytes)) ||
+      clock_gettime(CLOCK_REALTIME, &now) != 0 || now.tv_sec <= 0) {
+    return -6;
+  }
+
+  g_syscall_stage = 5;
+  void* library = dlopen("libhardened_payload.so", RTLD_NOW);
+  if (library == nullptr) return -7;
+  g_syscall_stage = 6;
+  using Mix = int (*)(int);
+  auto mix = reinterpret_cast<Mix>(dlsym(library, "hp_mix_7f"));
+  if (mix == nullptr || mix(11) != 204) return -8;
+  g_syscall_stage = 7;
+  dlclose(library);
+  g_syscall_stage = 8;
+  return 589;
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_coke_vm_HardenedNativeFixture_nativePthreadProbe(
     JNIEnv* env, jclass fixture) {
   return FixturePthread(env, fixture);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_vm_HardenedNativeFixture_nativeSyscallProbe(
+    JNIEnv* env, jclass fixture) {
+  return FixtureSyscall(env, fixture);
 }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(
