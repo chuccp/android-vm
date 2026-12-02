@@ -41,10 +41,12 @@ int main() {
   uint64_t raise_token = 0;
   uint64_t procmask_token = 0;
   uint64_t pending_token = 0;
+  uint64_t sigwait_token = 0;
   pass &= Check(runtime.FindExternalSymbol("sigaction", &sigaction_token) &&
                     runtime.FindExternalSymbol("raise", &raise_token) &&
                     runtime.FindExternalSymbol("sigprocmask", &procmask_token) &&
-                    runtime.FindExternalSymbol("sigpending", &pending_token),
+                    runtime.FindExternalSymbol("sigpending", &pending_token) &&
+                    runtime.FindExternalSymbol("sigwait", &sigwait_token),
                 "Guest signal entry points are installed");
 
   const uint64_t handler = runtime.AllocateGuestMemory(0x1000, 16, &error);
@@ -129,5 +131,17 @@ int main() {
   runtime.address_space().ReadU32(counter, &handler_count);
   pass &= Check(handler_count == 2,
                 "unblocking delivers the pending Guest signal");
+  runtime.CallAddress(procmask_token, {0, blocked_set, 0});
+  runtime.CallAddress(raise_token, {12});
+  runtime.address_space().ReadU32(counter, &handler_count);
+  const uint64_t wait_result = state + 0x218;
+  NativeCallResult waited =
+      runtime.CallAddress(sigwait_token, {blocked_set, wait_result, 0});
+  uint32_t waited_signal = 0;
+  runtime.address_space().ReadU32(wait_result, &waited_signal);
+  runtime.address_space().ReadU32(counter, &handler_count);
+  pass &= Check(waited.ok && waited.value == 0 && waited_signal == 12 &&
+                    handler_count == 2,
+                "sigwait consumes the pending Guest signal");
   return pass ? 0 : 1;
 }

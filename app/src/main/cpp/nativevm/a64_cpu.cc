@@ -223,6 +223,7 @@ bool A64Cpu::PollCancellation() {
 }
 
 bool A64Cpu::Step(std::string* error) {
+  if (boundary_check_ && !boundary_check_(*this, error)) return false;
   if (PollCancellation()) return true;
   uint32_t instruction = 0;
   if (!address_space_.ReadU32(context_.pc, &instruction)) {

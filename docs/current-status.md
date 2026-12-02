@@ -115,7 +115,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
-| `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、93 undefined、0 unresolved |
+| `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、94 undefined、0 unresolved |
 | target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
@@ -167,9 +167,11 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   `nativeSmcProbe` 覆盖指令覆写并返回 593。
 - P4 Guest signal 基础已接入：每线程 blocked/pending mask、signal action 表、
   `sigaction/signal/sigprocmask/pthread_sigmask/raise/kill/tgkill/pthread_kill`、
-  `sigpending`、sigset 操作、`sigaltstack` 和 Guest siginfo/ucontext frame。
-  target `nativeSignalProbe` 获取正确 PC/SP 并返回 595。timer signal、
-  blocking `sigwait*` 和同步 fault router 仍在继续。
+  `sigpending/sigwait/sigtimedwait`、sigset 操作、`sigaltstack` 和
+  Guest siginfo/ucontext frame。线程定向 pending signal 在目标 GuestThread
+  的下一条指令 boundary 投递。target `nativeSignalProbe` 同时覆盖 `raise`
+  与 `pthread_kill` worker，获取正确 PC/SP 并返回 595。timer signal 和同步
+  fault router 仍在继续。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   timer/同步 fault signal、JIT 和全部 JNI 边界。

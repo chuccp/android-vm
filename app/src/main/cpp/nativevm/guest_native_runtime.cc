@@ -28,6 +28,10 @@ GuestNativeRuntime::GuestNativeRuntime()
           })) {
   signals_ =
       std::make_unique<GuestSignalDispatcher>(address_space_, *threads_);
+  threads_->SetBoundaryCheck(
+      [this](A64Cpu& cpu, std::string* error) {
+        return signals_->CheckPending(cpu, error);
+      });
   syscalls_ = std::make_unique<GuestSyscallDispatcher>(
       address_space_, *threads_, 4096);
   threads_->SetExitCallback(

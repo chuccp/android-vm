@@ -337,6 +337,7 @@ class GuestThreadManager {
   void SetExitCallback(ExitCallback callback) {
     exit_callback_ = std::move(callback);
   }
+  void SetBoundaryCheck(A64Cpu::BoundaryCheck check);
 
  private:
   GuestThread* CreateThread(bool main, const GuestThreadAttributes& attributes,
@@ -374,6 +375,7 @@ class GuestThreadManager {
   std::map<uint32_t, GuestTlsModule> tls_modules_;
   uint64_t next_tls_offset_ = 512;
   ExitCallback exit_callback_;
+  A64Cpu::BoundaryCheck boundary_check_;
   uint32_t next_tid_ = 1;
   uint32_t main_tid_ = 0;
   uint32_t next_carrier_id_ = 1;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <string>
@@ -22,6 +23,7 @@ class GuestSignalDispatcher {
                       std::string* error);
   bool Deliver(int signal_number, GuestThread* thread, A64Cpu& cpu,
                std::string* error);
+  bool CheckPending(A64Cpu& cpu, std::string* error);
 
  private:
   struct SignalAction {
@@ -50,6 +52,7 @@ class GuestSignalDispatcher {
   GuestAddressSpace& address_space_;
   GuestThreadManager& threads_;
   std::mutex mutex_;
+  std::condition_variable pending_cv_;
   std::map<GuestThread*, ThreadState> thread_states_;
   std::map<int, SignalAction> actions_;
 };

@@ -34,6 +34,8 @@ class A64Cpu {
       std::function<bool(uint64_t token, A64Cpu& cpu, std::string* error)>;
   using CancellationCheck = std::function<bool()>;
   using SyscallHandler = std::function<bool(A64Cpu& cpu, std::string* error)>;
+  using BoundaryCheck =
+      std::function<bool(A64Cpu& cpu, std::string* error)>;
 
   A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
          ExternalCall external_call);
@@ -66,6 +68,9 @@ class A64Cpu {
   void SetSyscallHandler(SyscallHandler handler) {
     syscall_handler_ = std::move(handler);
   }
+  void SetBoundaryCheck(BoundaryCheck check) {
+    boundary_check_ = std::move(check);
+  }
   A64ThreadContext& context() { return context_; }
 
  private:
@@ -86,6 +91,7 @@ class A64Cpu {
   A64ThreadContext& context_;
   ExternalCall external_call_;
   SyscallHandler syscall_handler_;
+  BoundaryCheck boundary_check_;
   CancellationCheck cancellation_check_;
   bool termination_requested_ = false;
   A64CallTermination requested_termination_ = A64CallTermination::kReturned;

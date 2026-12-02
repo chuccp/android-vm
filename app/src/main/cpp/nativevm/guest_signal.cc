@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -164,10 +165,31 @@ bool GuestSignalDispatcher::QueueSignal(int signal_number, GuestThread* thread,
     blocked = state.blocked;
     if ((blocked & SignalBit(signal_number)) != 0) {
       state.pending |= SignalBit(signal_number);
+      pending_cv_.notify_all();
       return true;
     }
   }
+  if (thread != threads_.Current()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    StateFor(thread).pending |= SignalBit(signal_number);
+    pending_cv_.notify_all();
+    return true;
+  }
   return Deliver(signal_number, thread, cpu, error);
+}
+
+bool GuestSignalDispatcher::CheckPending(A64Cpu& cpu, std::string* error) {
+  GuestThread* current = threads_.Current();
+  if (current == nullptr) return true;
+  int signal_number = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int pending =
+        std::countr_zero(StateFor(current).pending & ~StateFor(current).blocked);
+    if (pending != 64) signal_number = pending + 1;
+  }
+  return signal_number == 0 ||
+         Deliver(signal_number, current, cpu, error);
 }
 
 int GuestSignalDispatcher::SetErrno(GuestThread* thread, int errno_value) {
@@ -330,20 +352,53 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
       }
       return 0;
     }
+    if (name == "sigwait" || name == "sigwaitinfo" ||
+        name == "sigtimedwait") {
+      uint64_t set = 0;
+      if (!ReadSet(cpu.ReadX(0), &set)) return EFAULT;
+      std::unique_lock<std::mutex> lock(mutex_);
+      ThreadState& state = StateFor(current);
+      if (name == "sigtimedwait") {
+        uint64_t seconds = 0;
+        uint64_t nanoseconds = 0;
+        if (cpu.ReadX(2) != 0) {
+          address_space_.ReadU64(cpu.ReadX(2), &seconds);
+          address_space_.ReadU64(cpu.ReadX(2) + 8, &nanoseconds);
+        }
+        const auto timeout =
+            std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanoseconds);
+        pending_cv_.wait_for(lock, timeout, [&] {
+          return (state.pending & set) != 0;
+        });
+      } else {
+        pending_cv_.wait(lock, [&] { return (state.pending & set) != 0; });
+      }
+      const int pending = std::countr_zero(state.pending & set);
+      if (pending == 64) return EAGAIN;
+      const int signal_number = pending + 1;
+      state.pending &= ~SignalBit(signal_number);
+      lock.unlock();
+      if (name == "sigwait") {
+        address_space_.WriteU32(cpu.ReadX(1), signal_number);
+        return 0;
+      }
+      address_space_.WriteU32(cpu.ReadX(0), signal_number);
+      return signal_number;
+    }
     if (name == "sigsuspend") {
       uint64_t replacement = 0;
       ReadSet(cpu.ReadX(0), &replacement);
       uint64_t old_blocked = 0;
+      int pending = 0;
       {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         ThreadState& state = StateFor(current);
         old_blocked = state.blocked;
         state.blocked = replacement;
-      }
-      int pending = 0;
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        pending = std::countr_zero(StateFor(current).pending);
+        pending_cv_.wait(lock, [&] {
+          return (state.pending & ~state.blocked) != 0;
+        });
+        pending = std::countr_zero(state.pending & ~state.blocked);
       }
       if (pending != 64) Deliver(pending + 1, current, cpu, error);
       {

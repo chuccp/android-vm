@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <pthread.h>
 #include <signal.h>
 #include <ucontext.h>
 
@@ -12,6 +13,7 @@ volatile sig_atomic_t signal_count = 0;
 volatile sig_atomic_t observed_signal = 0;
 volatile uintptr_t observed_pc = 0;
 volatile uintptr_t observed_sp = 0;
+volatile sig_atomic_t cross_thread_seen = 0;
 
 void GuestSignalHandler(int signal_number, siginfo_t*, void* raw_context) {
   auto* context = static_cast<ucontext_t*>(raw_context);
@@ -19,6 +21,14 @@ void GuestSignalHandler(int signal_number, siginfo_t*, void* raw_context) {
   observed_pc = context->uc_mcontext.pc;
   observed_sp = context->uc_mcontext.sp;
   signal_count = signal_count + 1;
+  cross_thread_seen = 1;
+}
+
+void* CrossThreadSignalWorker(void*) {
+  while (cross_thread_seen == 0) {
+    __asm__ __volatile__("yield");
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -37,11 +47,20 @@ Java_com_coke_vm_HardenedNativeFixture_nativeSignalProbe(
   observed_pc = 0;
   observed_sp = 0;
   if (raise(SIGUSR1) != 0) return -2;
+  cross_thread_seen = 0;
+  signal_count = 0;
+  pthread_t worker;
+  if (pthread_create(&worker, nullptr, &CrossThreadSignalWorker, nullptr) != 0) {
+    return -3;
+  }
+  if (pthread_kill(worker, SIGUSR1) != 0) return -4;
+  if (pthread_join(worker, nullptr) != 0) return -5;
   sigaction(SIGUSR1, &previous, nullptr);
-  return signal_count == 1 && observed_signal == SIGUSR1 &&
+  return signal_count == 1 && cross_thread_seen == 1 &&
+                 observed_signal == SIGUSR1 &&
                  observed_pc != 0 && observed_sp != 0
              ? 595
-             : -3;
+             : -6;
 }
 
 #else
