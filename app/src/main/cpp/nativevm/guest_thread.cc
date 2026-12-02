@@ -11,11 +11,13 @@ namespace dexvm::nativevm {
 namespace {
 
 constexpr uint64_t kGuestStackSize = 1024 * 1024;
-constexpr uint64_t kGuestTlsSize = 4096;
+constexpr uint64_t kGuestTlsSize = 64 * 1024;
+constexpr uint64_t kThreadPointerOffset = 256;
 constexpr uint64_t kTlsSlotThreadId = 1;
 constexpr uint64_t kTlsSlotErrno = 2;
 constexpr uint64_t kTlsSlotStackGuard = 5;
-constexpr uint64_t kPthreadIdentityOffset = 256;
+constexpr uint64_t kPthreadIdentityOffset = 512;
+constexpr uint64_t kDtvOffset = 64;
 constexpr uint64_t kPthreadIdentityMagic = 0x5054485245414431ull;
 constexpr uint64_t kThreadStackMinimum = 16 * 1024;
 constexpr size_t kThreadNameMax = 16;
@@ -53,6 +55,13 @@ struct GuestCleanupHandler {
   uint64_t argument = 0;
 };
 
+struct GuestTlsModule {
+  uint64_t offset = 0;
+  uint64_t source = 0;
+  uint64_t filesz = 0;
+  uint64_t memsz = 0;
+};
+
 struct GuestCondState {
   std::condition_variable_any native;
   std::atomic<uint64_t> generation{0};
@@ -81,7 +90,8 @@ struct GuestOnceState {
 
 GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
                          uint64_t stack_size, uint64_t tls_block,
-                         uint64_t errno_address, GuestAddressSpace& address_space,
+                         uint64_t errno_address, uint64_t pthread_identity,
+                         GuestAddressSpace& address_space,
                          A64Cpu::ExternalCall external_call,
                          A64Cpu::SyscallHandler syscall_handler,
                          const GuestThreadAttributes& attributes)
@@ -98,7 +108,7 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
   context_.sp = AlignDown(context_.stack_top, 16);
   context_.tpidr_el0 = tls_block;
   tls_.block = tls_block;
-  tls_.pthread_identity = tls_block + kPthreadIdentityOffset;
+  tls_.pthread_identity = pthread_identity;
   tls_.errno_address = errno_address;
   cpu_->SetCancellationCheck([this] {
     return cancellation_enabled() && cancellation_requested() &&
@@ -197,18 +207,27 @@ GuestThread* GuestThreadManager::CreateThread(
       GuestMemoryKind::kGeneric);
   if (jni_env == nullptr) return nullptr;
   const uint64_t tls_base = reinterpret_cast<uint64_t>(tls);
-  const uint64_t errno_address = tls_base + kTlsSlotErrno * sizeof(uint64_t);
+  const uint64_t thread_pointer = tls_base + kThreadPointerOffset;
+  const uint64_t dtv_address = thread_pointer + kDtvOffset;
+  const uint64_t errno_address =
+      thread_pointer + kTlsSlotErrno * sizeof(uint64_t);
   const uint64_t identity = tls_base + kPthreadIdentityOffset;
   if (!address_space_.WriteU32(errno_address, 0)) {
     if (error != nullptr) *error = "nativevm: invalid guest TLS block";
     return nullptr;
   }
   const uint32_t tid = next_tid_++;
-  if (!address_space_.WriteU64(tls_base, identity) ||
-      !address_space_.WriteU64(tls_base + kTlsSlotThreadId * sizeof(uint64_t),
+  if (!address_space_.WriteU64(thread_pointer, dtv_address) ||
+      !address_space_.WriteU64(thread_pointer + kTlsSlotThreadId * sizeof(uint64_t),
                                identity) ||
-      !address_space_.WriteU64(tls_base + kTlsSlotStackGuard * sizeof(uint64_t),
+      !address_space_.WriteU64(thread_pointer + kTlsSlotStackGuard * sizeof(uint64_t),
                                0xA5A5A5A5A5A5A5A5ull) ||
+      !address_space_.WriteU64(thread_pointer - sizeof(uint64_t),
+                               thread_pointer + kDtvOffset) ||
+      !address_space_.WriteU64(thread_pointer - 2 * sizeof(uint64_t), 0) ||
+      !address_space_.WriteU64(thread_pointer - 3 * sizeof(uint64_t), 0) ||
+      !address_space_.WriteU64(dtv_address, 0) ||
+      !address_space_.WriteU64(dtv_address + sizeof(uint64_t), 0) ||
       !address_space_.WriteU64(identity, kPthreadIdentityMagic) ||
       !address_space_.WriteU64(identity + 8, tid) ||
       !address_space_.WriteU64(identity + 16, stack_base) ||
@@ -217,12 +236,14 @@ GuestThread* GuestThreadManager::CreateThread(
     return nullptr;
   }
   auto thread = std::unique_ptr<GuestThread>(new GuestThread(
-      tid, main, stack_base, requested_stack_size, tls_base, errno_address,
+      tid, main, stack_base, requested_stack_size, thread_pointer,
+      errno_address, identity,
       address_space_, external_call_, syscall_handler_, attributes));
   GuestThread* raw = thread.get();
   raw->carrier_id_ = next_carrier_id_++;
   raw->SetJniEnv(reinterpret_cast<uint64_t>(jni_env));
   raw->SetName(main ? "main" : "guest-" + std::to_string(tid));
+  if (!InitializeThreadTls(raw, error)) return nullptr;
   threads_[tid] = std::move(thread);
   return raw;
 }
@@ -398,6 +419,96 @@ void GuestThreadManager::SetSpecific(GuestThread* thread, uint32_t key,
 
 uint64_t GuestThreadManager::ErrnoAddress(GuestThread* thread) const {
   return thread == nullptr ? 0 : thread->tls_.errno_address;
+}
+
+uint64_t GuestThreadManager::ReserveTlsOffset(uint64_t size,
+                                              uint64_t alignment) {
+  if (size == 0) return 0;
+  if (alignment < 16) alignment = 16;
+  if ((alignment & (alignment - 1)) != 0) return 0;
+  std::lock_guard<std::mutex> lock(tls_mutex_);
+  const uint64_t offset =
+      (next_tls_offset_ + alignment - 1) & ~(alignment - 1);
+  const uint64_t available = kGuestTlsSize - kThreadPointerOffset;
+  if (size > available || offset > available - size) return 0;
+  next_tls_offset_ = offset + size;
+  return offset;
+}
+
+bool GuestThreadManager::InitializeThreadTls(GuestThread* thread,
+                                             std::string* error) {
+  if (thread == nullptr) return false;
+  std::vector<std::pair<uint64_t, GuestTlsModule>> modules;
+  {
+    std::lock_guard<std::mutex> lock(tls_mutex_);
+    modules.reserve(tls_modules_.size());
+    for (const auto& entry : tls_modules_) {
+      modules.emplace_back(entry.first, entry.second);
+    }
+  }
+  for (const auto& entry : modules) {
+    const GuestTlsModule& module = entry.second;
+    if (!InitializeThreadTlsModule(thread, module.offset, module.source,
+                                   module.filesz, module.memsz, error)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool GuestThreadManager::InitializeThreadTlsModule(
+    GuestThread* thread, uint64_t tls_offset, uint64_t source, uint64_t filesz,
+    uint64_t memsz, std::string* error) {
+  const uint64_t target = thread->tls_.block + tls_offset;
+  std::vector<uint8_t> initial(static_cast<size_t>(memsz), 0);
+  if (filesz != 0 &&
+      !address_space_.Read(source, initial.data(), static_cast<size_t>(filesz))) {
+    if (error != nullptr) *error = "nativevm: Guest TLS image fault";
+    return false;
+  }
+  if (!address_space_.Write(target, initial.data(), initial.size())) {
+    if (error != nullptr) *error = "nativevm: Guest TLS target fault";
+    return false;
+  }
+  return true;
+}
+
+bool GuestThreadManager::RegisterTlsModule(
+    uint32_t module_id, uint64_t tls_offset, uint64_t source, uint64_t filesz,
+    uint64_t memsz, std::string* error) {
+  std::vector<GuestThread*> threads;
+  GuestTlsModule module{tls_offset, source, filesz, memsz};
+  {
+    std::lock_guard<std::mutex> threads_lock(mutex_);
+    threads.reserve(threads_.size());
+    for (const auto& entry : threads_) threads.push_back(entry.second.get());
+    std::lock_guard<std::mutex> tls_lock(tls_mutex_);
+    tls_modules_[module_id] = module;
+  }
+  for (GuestThread* thread : threads) {
+    if (!InitializeThreadTlsModule(thread, module.offset, module.source,
+                                   module.filesz, module.memsz, error)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void GuestThreadManager::UnregisterTlsModule(uint32_t module_id) {
+  std::lock_guard<std::mutex> lock(tls_mutex_);
+  tls_modules_.erase(module_id);
+}
+
+uint64_t GuestThreadManager::TlsGetAddr(GuestThread* thread,
+                                        uint32_t module_id,
+                                        uint64_t offset) const {
+  if (thread == nullptr) return 0;
+  std::lock_guard<std::mutex> lock(tls_mutex_);
+  auto module = tls_modules_.find(module_id);
+  if (module == tls_modules_.end() || offset >= module->second.memsz) {
+    return 0;
+  }
+  return thread->tls_.block + module->second.offset + offset;
 }
 
 namespace {

@@ -40,4 +40,10 @@ public final class HardenedNativeLoader {
         System.loadLibrary("hardened_android_packed");
         return 591;
     }
+
+    /** Load the PT_TLS / per-thread ELF TLS compatibility module. */
+    public static int loadTls() {
+        System.loadLibrary("hardened_tls");
+        return 592;
+    }
 }

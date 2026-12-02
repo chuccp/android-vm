@@ -288,6 +288,51 @@ bool A64Cpu::Step(std::string* error) {
     context_.pc += 4;
     return true;
   }
+  if ((instruction & 0xBFE0FC00u) == 0x0E000C00u) {
+    const unsigned immediate = (instruction >> 16) & 0x1Fu;
+    const size_t element_size =
+        static_cast<size_t>(immediate & (~immediate + 1));
+    if (element_size != 1 && element_size != 2 && element_size != 4 &&
+        element_size != 8) {
+      if (error != nullptr) *error = "nativevm: invalid SIMD DUP immediate";
+      return false;
+    }
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const uint64_t value = element_size == 8
+                               ? ReadZ(source)
+                               : static_cast<uint32_t>(ReadZ(source));
+    const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16 : 8;
+    for (size_t offset = 0; offset < vector_size;
+         offset += element_size) {
+      std::memcpy(context_.vector[destination] + offset, &value, element_size);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xFFC00000u) == 0x3DC00000u ||
+      (instruction & 0xFFC00000u) == 0x3D800000u) {
+    const bool load = (instruction & 0x00400000u) != 0;
+    const int base_register = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int vector_register = static_cast<int>(instruction & 0x1Fu);
+    const uint64_t offset = ((instruction >> 10) & 0xFFFu) * 16u;
+    const uint64_t base = base_register == kRegSp
+                              ? ReadSp()
+                              : ReadZ(base_register);
+    const uint64_t address = base + offset;
+    if (load) {
+      if (!address_space_.Read(address, context_.vector[vector_register], 16)) {
+        if (error != nullptr) *error = "nativevm: SIMD load fault";
+        return false;
+      }
+    } else if (!address_space_.Write(address, context_.vector[vector_register],
+                                     16)) {
+      if (error != nullptr) *error = "nativevm: SIMD store fault";
+      return false;
+    }
+    context_.pc += 4;
+    return true;
+  }
   if ((instruction & 0xFFFFFC1Fu) == 0xD65F0000u) {
     context_.pc = ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
     return true;

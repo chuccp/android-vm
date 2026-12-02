@@ -20,12 +20,20 @@ bool ReadFile(const std::string& path, std::vector<uint8_t>* bytes) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
+  if (argc != 3) return 2;
+  std::vector<uint8_t> provider;
   std::vector<uint8_t> elf;
-  if (!ReadFile(argv[1], &elf)) return 2;
+  if (!ReadFile(argv[1], &provider) || !ReadFile(argv[2], &elf)) return 2;
   using namespace dexvm::nativevm;
   GuestNativeRuntime runtime;
   std::string error;
+  NativeLoadResult provider_loaded = runtime.Load(
+      provider, "/data/app/lib/arm64/libhardened_ifunc_provider.so");
+  if (!provider_loaded.ok) {
+    std::cerr << "FAIL: packed RELA dependency load: "
+              << provider_loaded.error << "\n";
+    return 1;
+  }
   NativeLoadResult loaded = runtime.Load(
       elf, "/data/app/lib/arm64/libhardened_android_packed.so");
   bool pass = loaded.ok;

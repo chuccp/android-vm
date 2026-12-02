@@ -66,10 +66,17 @@ int main(int argc, char** argv) {
   }
   pass &= Check(call.ok && call.value == 590,
                 "packed RELR and IFUNC target probe returns 590");
+  NativeCallResult finalizer_before =
+      runtime.CallExport("GuestModuleFinalizerCount", {});
+  pass &= Check(finalizer_before.ok && finalizer_before.value == 0,
+                "Guest module destructor has not run before dlclose");
+  std::string dynamic_load_error;
   runtime.SetGuestLibraryLoader([&](const std::string& path) {
     if (path.find("libhardened_android_packed.so") != std::string::npos) {
-      return runtime.Load(
+      NativeLoadResult result = runtime.Load(
           unloadable, "/data/app/lib/arm64/libhardened_android_packed.so");
+      dynamic_load_error = result.error;
+      return result;
     }
     NativeLoadResult missing;
     missing.error = "nativevm: unknown test Guest library " + path;
@@ -129,9 +136,20 @@ int main(int argc, char** argv) {
   pass &= Check(opened.ok && handle != 0 &&
                     runtime.loaded_module_count() == base_module_count + 1,
                 "Guest dlopen loads a module through the Guest ELF loader");
+  if (!opened.ok || handle == 0 ||
+      runtime.loaded_module_count() != base_module_count + 1) {
+    std::cerr << "dlopen: ok=" << opened.ok << " value=" << opened.value
+              << " handle=" << handle
+              << " modules=" << runtime.loaded_module_count()
+              << " load_error=" << dynamic_load_error << "\n";
+  }
   NativeCallResult closed = runtime.CallAddress(close_program, {});
   pass &= Check(closed.ok && closed.value == 0 &&
                     runtime.loaded_module_count() == base_module_count,
                 "Guest dlclose unmaps an unreferenced Guest module");
+  NativeCallResult finalizer_after =
+      runtime.CallExport("GuestModuleFinalizerCount", {});
+  pass &= Check(finalizer_after.ok && finalizer_after.value == 2,
+                "Guest dlclose runs fini_array and __cxa_atexit destructors");
   return pass ? 0 : 1;
 }

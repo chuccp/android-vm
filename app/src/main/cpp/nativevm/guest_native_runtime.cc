@@ -108,6 +108,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "pthread_create",       "pthread_join",
       "pthread_detach",        "pthread_self",     "pthread_equal",
       "pthread_exit",          "__errno",          "syscall",
+      "__tls_get_addr",        "__tlsdesc_resolve",
       "pthread_getattr_np",    "pthread_gettid_np",
       "pthread_setname_np",    "pthread_getname_np",
       "pthread_setschedparam", "pthread_getschedparam", "pthread_setschedprio",
@@ -197,7 +198,10 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
   }
   std::unique_ptr<ElfImage> image =
       ElfImage::Load(address_space_, elf, guest_path, external, generation,
-                     &error, external_ifuncs);
+                     &error, external_ifuncs,
+                     [this](uint64_t size, uint64_t alignment) {
+                       return threads_->ReserveTlsOffset(size, alignment);
+                     });
   if (image == nullptr) {
     result.error = std::move(error);
     return result;
@@ -206,7 +210,19 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
     result.error = std::move(error);
     return result;
   }
+  if (image->tls_segment().memsz != 0 &&
+      !threads_->RegisterTlsModule(
+          image->generation(), image->tls_offset(),
+          image->load_bias() + image->tls_segment().vaddr,
+          image->tls_segment().filesz, image->tls_segment().memsz, &error)) {
+    result.error = std::move(error);
+    return result;
+  }
   if (!ResolveIfuncs(*image, &error)) {
+    result.error = std::move(error);
+    return result;
+  }
+  if (!ResolveTlsdesc(*image, &error)) {
     result.error = std::move(error);
     return result;
   }
@@ -223,7 +239,7 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
                     initializer) == exported_addresses.end()) {
         continue;
       }
-      NativeCallResult init = CallAddress(initializer, {});
+      NativeCallResult init = CallInternal(initializer, {});
       result.initializer_steps += init.steps;
       if (!init.ok) {
         result.error = "nativevm: initializer failed: " + init.error;
@@ -413,7 +429,8 @@ uint64_t GuestNativeRuntime::ResolveDlsym(uint64_t handle,
   return 0;
 }
 
-int GuestNativeRuntime::ResolveDlclose(uint64_t handle, std::string* error) {
+int GuestNativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu& cpu,
+                                       std::string* error) {
   dl_error_ = 0;
   if (handle == 0 || handle == 1) return 0;
   auto reference = dl_handle_refs_.find(handle);
@@ -437,7 +454,31 @@ int GuestNativeRuntime::ResolveDlclose(uint64_t handle, std::string* error) {
     }
   }
   if (!owned) return 0;
+  auto module_image = std::find_if(
+      modules_.begin(), modules_.end(), [&](const auto& candidate) {
+        return candidate->base() == module_base;
+      });
+  if (module_image == modules_.end()) return EBUSY;
+  for (uint64_t finalizer : (*module_image)->finalizers()) {
+    A64CallResult result = cpu.CallNested(finalizer, {});
+    if (!result.ok) {
+      if (error != nullptr) {
+        *error = "nativevm: Guest module finalizer failed: " + result.error;
+      }
+      return EBUSY;
+    }
+  }
+  const uint32_t generation = (*module_image)->generation();
   if (!UnloadGuestLibrary(module_base, error)) return EBUSY;
+  threads_->UnregisterTlsModule(generation);
+  for (auto entry = tlsdesc_entries_.begin();
+       entry != tlsdesc_entries_.end();) {
+    if (entry->second.module_id == generation) {
+      entry = tlsdesc_entries_.erase(entry);
+    } else {
+      ++entry;
+    }
+  }
   return 0;
 }
 
@@ -621,20 +662,45 @@ bool GuestNativeRuntime::EnsureMainThread(std::string* error) {
   return main_thread_ != nullptr;
 }
 
-bool GuestNativeRuntime::ResolveIfuncs(ElfImage& image, std::string* error) {
+NativeCallResult GuestNativeRuntime::CallInternal(
+    uint64_t address, const std::vector<uint64_t>& arguments) {
   GuestThread* current = threads_->Current();
+  if (current == nullptr) return CallAddress(address, arguments);
+  A64CallResult run = current->cpu().CallNested(address, arguments);
+  NativeCallResult result;
+  result.ok = run.ok;
+  result.value = run.value;
+  result.steps = run.steps;
+  result.first_pc = run.first_pc;
+  result.last_pc = run.last_pc;
+  result.error = std::move(run.error);
+  result.termination = run.termination;
+  return result;
+}
+
+bool GuestNativeRuntime::ResolveTlsdesc(ElfImage& image, std::string* error) {
+  if (image.tlsdesc_relocations().empty()) return true;
+  auto resolver = external_symbols_.find("__tlsdesc_resolve");
+  if (resolver == external_symbols_.end()) {
+    if (error != nullptr) *error = "nativevm: TLSDESC resolver unavailable";
+    return false;
+  }
+  for (const GuestTlsdescRelocation& relocation :
+       image.tlsdesc_relocations()) {
+    if (!address_space_.WriteU64(relocation.target, resolver->second) ||
+        !address_space_.WriteU64(relocation.target + 8, 0)) {
+      if (error != nullptr) *error = "nativevm: invalid TLSDESC target";
+      return false;
+    }
+    tlsdesc_entries_[relocation.target] = relocation;
+  }
+  return true;
+}
+
+bool GuestNativeRuntime::ResolveIfuncs(ElfImage& image, std::string* error) {
   for (const GuestIfuncRelocation& relocation :
        image.ifunc_relocations()) {
-    A64CallResult resolver;
-    if (current != nullptr) {
-      resolver = current->cpu().CallNested(relocation.resolver, {});
-    } else {
-      GuestThreadResult run =
-          threads_->Run(main_thread_, relocation.resolver, {});
-      resolver.ok = run.ok;
-      resolver.value = run.value;
-      resolver.error = std::move(run.error);
-    }
+    NativeCallResult resolver = CallInternal(relocation.resolver, {});
     if (!resolver.ok) {
       if (error != nullptr) {
         *error = "nativevm: IFUNC resolver failed: " + resolver.error;
@@ -800,8 +866,41 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         return true;
       };
 
-  if (name == "__cxa_finalize" || name == "__cxa_atexit" ||
-      name == "__register_atfork" || name == "__android_log_print" ||
+  if (name == "__cxa_atexit") {
+    const uint64_t routine = cpu.ReadX(0);
+    if (routine == 0) return set_result(0);
+    cxa_finalizers_[cpu.ReadX(2)].emplace_back(routine, cpu.ReadX(1));
+    return set_result(0);
+  }
+  if (name == "__cxa_finalize") {
+    const uint64_t module_handle = cpu.ReadX(0);
+    std::vector<std::pair<uint64_t, uint64_t>> finalizers;
+    if (module_handle == 0) {
+      for (auto& entry : cxa_finalizers_) {
+        finalizers.insert(finalizers.end(), entry.second.begin(),
+                          entry.second.end());
+      }
+      cxa_finalizers_.clear();
+    } else {
+      auto entry = cxa_finalizers_.find(module_handle);
+      if (entry != cxa_finalizers_.end()) {
+        finalizers = std::move(entry->second);
+        cxa_finalizers_.erase(entry);
+      }
+    }
+    for (auto entry = finalizers.rbegin(); entry != finalizers.rend();
+         ++entry) {
+      A64CallResult result = cpu.CallNested(entry->first, {entry->second});
+      if (!result.ok) {
+        if (error != nullptr) {
+          *error = "nativevm: __cxa_finalize callback failed: " + result.error;
+        }
+        return false;
+      }
+    }
+    return set_result(0);
+  }
+  if (name == "__register_atfork" || name == "__android_log_print" ||
       name == "openlog" || name == "syslog" || name == "closelog" ||
       name == "android_set_abort_message" || name == "fflush") {
     return set_result(0);
@@ -1771,6 +1870,29 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "__errno") {
     return set_result(threads_->ErrnoAddress(current_thread));
   }
+  if (name == "__tls_get_addr") {
+    uint64_t module_id = 0;
+    uint64_t offset = 0;
+    if (!address_space_.ReadU64(cpu.ReadX(0), &module_id) ||
+        !address_space_.ReadU64(cpu.ReadX(0) + 8, &offset) ||
+        module_id > UINT32_MAX) {
+      return set_result(0);
+    }
+    return set_result(threads_->TlsGetAddr(
+        current_thread, static_cast<uint32_t>(module_id), offset));
+  }
+  if (name == "__tlsdesc_resolve") {
+    auto descriptor = tlsdesc_entries_.find(cpu.ReadX(0));
+    if (descriptor == tlsdesc_entries_.end() || current_thread == nullptr) {
+      return set_result(0);
+    }
+    const uint64_t address =
+        threads_->TlsGetAddr(current_thread, descriptor->second.module_id,
+                             descriptor->second.offset);
+    return set_result(address == 0
+                          ? 0
+                          : address - current_thread->tls().block);
+  }
   if (name == "getauxval") {
     constexpr uint64_t kAtPagesz = 6;
     if (cpu.ReadX(0) == kAtPagesz) {
@@ -1799,7 +1921,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "dlclose") {
     return set_result(static_cast<uint64_t>(
-        ResolveDlclose(cpu.ReadX(0), error)));
+        ResolveDlclose(cpu.ReadX(0), cpu, error)));
   }
   if (name == "dl_iterate_phdr") {
     return set_result(static_cast<uint64_t>(ResolveDlIterate(

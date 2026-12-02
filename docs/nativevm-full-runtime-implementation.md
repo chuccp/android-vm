@@ -10,7 +10,9 @@
 > P2 常用 syscall/FD/mmap、Guest `svc #0`、4/16/64 KB Guest page policy 和
 > Guest `dlopen/dlsym/dlerror/dl_iterate_phdr` 已接入；符号版本、外部 IFUNC、
 > packed RELR、legacy Android packed REL/RELA、共享文件映射和 module unload
-> 已完成。完整 Guest VFS 权限模型和 PT_TLS segment 仍在继续。
+> 已完成。PT_TLS、Bionic per-thread TLS、传统/descriptor TLS relocation、
+> dynamic TLS、`DT_FINI/DT_FINI_ARRAY` 和 `__cxa_atexit` finalizer 也已接入。
+> 完整 Guest VFS 权限模型仍在继续。
 > 日期：2026-12-02
 > 当前基线：[current-status.md](current-status.md)  
 > 目标：在现有 Guest Native VM 首版上实现完整 Bionic ABI、pthread/TLS、
@@ -397,7 +399,7 @@ android.* Java framework
 | `libvulkan.so` | 233 |
 | `libbinder_ndk.so` | 148 |
 
-当前 target APK 的五个 arm64 `.so` 实测合计只有 **87 个去重 undefined
+当前 target APK 的六个 arm64 `.so` 实测合计只有 **90 个去重 undefined
 symbols**：
 
 ```text
@@ -418,7 +420,7 @@ libhardened_fixture.so
 
 | 层级 | 目标 | 说明 |
 | --- | --- | --- |
-| T0 target closure | 87 个实际 undefined symbols | 先让 target R8-R13 闭环 |
+| T0 target closure | 90 个实际 undefined symbols | 先让 target R8-R13 闭环 |
 | T1 common NDK ABI | 常用 libc/libm/libdl/pthread/NDK 平台库 | 跑普通商业 SDK |
 | T2 full export ABI | public API/version manifest 全量 | 完整平台兼容 |
 
@@ -1449,8 +1451,8 @@ NDK stub API                            35
 device                                  emulator-5554 API 37
 JNIEnv slots                            233 (4 reserved + 229 callable)
 JavaVM slots                            8 (3 reserved + 5 callable)
-target arm64 modules                    5
-target unique undefined symbols         87
+target arm64 modules                    6
+target unique undefined symbols         90
 target unresolved symbols               0
 target LOAD alignment                   0x4000
 target instructions                     34,853
@@ -1504,6 +1506,8 @@ robust owner-death recovery          PASS
 internal deferred/async cancellation PASS
 32 blocked + 8 runnable carriers     PASS
 target native pthread probe          PASS (588)
+PT_TLS + per-thread TLS              PASS (592)
+dynamic TLSDESC TLS                  PASS
 A64 CCMP/CCMN                        implemented
 ```
 
@@ -1541,20 +1545,22 @@ legacy Android packed RELA           PASS
 target Android packed probe          PASS (591)
 shared file mmap/msync               PASS
 owned module dlclose/unmap           PASS
+PT_TLS/DTPMOD/DTPREL/TPREL/TLSDESC   PASS
+module fini_array/__cxa_atexit       PASS
 ```
 
 当前 syscall 表覆盖 `openat/read/write/close/lseek/pread/pwrite/fstat/
 newfstatat/mmap/mprotect/munmap/pipe2/dup/dup3/fcntl/clock_gettime/getrandom/
 memfd_create/ftruncate/getpid/gettid/futex/exit` 等常用路径。文件映射当前为
-private 和 shared 文件映射均已支持；完整 Guest VFS 权限模型和 PT_TLS segment
-属于后续 P2 收口项。
+private 和 shared 文件映射均已支持；PT_TLS 和动态 TLS 已闭环；完整 Guest VFS
+权限模型属于后续收口项。
 
 交付：
 
 - SyscallDispatcher；
 - FD/VFS/Futex/mmap；
 - Bionic symbol manifest；
-- 当前 target 五个 `.so` 的 87 个 undefined symbols T0 closure；
+- 当前 target 六个 `.so` 的 90 个 undefined symbols T0 closure；
 - Guest module dependency graph 和 dlopen/dlsym/dladdr。
 - 4 KB/16 KB page policy 和 Guest API struct layout。
 

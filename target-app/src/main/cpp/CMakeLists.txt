@@ -7,6 +7,7 @@ add_library(hardened_fixture SHARED hardened_fixture.cpp)
 add_library(hardened_advanced SHARED hardened_advanced.cpp)
 add_library(hardened_ifunc_provider SHARED hardened_ifunc_provider.cpp)
 add_library(hardened_android_packed SHARED hardened_android_packed.cpp)
+add_library(hardened_tls SHARED hardened_tls.cpp)
 target_compile_features(
     hardened_payload PRIVATE cxx_std_20
 )
@@ -21,6 +22,9 @@ target_compile_features(
 )
 target_compile_features(
     hardened_android_packed PRIVATE cxx_std_20
+)
+target_compile_features(
+    hardened_tls PRIVATE cxx_std_20
 )
 target_compile_options(
     hardened_payload PRIVATE -O2 -Wall -Wextra -Wpedantic
@@ -37,12 +41,19 @@ target_compile_options(
 target_compile_options(
     hardened_android_packed PRIVATE -O2 -Wall -Wextra -Wpedantic
 )
+target_compile_options(
+    hardened_tls PRIVATE -O2 -Wall -Wextra -Wpedantic
+    -fno-emulated-tls -ftls-model=initial-exec
+)
 target_link_libraries(hardened_payload PRIVATE dl)
 target_link_libraries(
     hardened_fixture PRIVATE hardened_payload log dl
 )
 target_link_libraries(
     hardened_advanced PRIVATE hardened_ifunc_provider dl
+)
+target_link_libraries(
+    hardened_android_packed PRIVATE hardened_ifunc_provider
 )
 target_link_options(
     hardened_advanced PRIVATE -Wl,-z,pack-relative-relocs

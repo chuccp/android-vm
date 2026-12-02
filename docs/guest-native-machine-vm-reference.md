@@ -302,14 +302,16 @@ GLES/Media    -> typed RuntimeService
 - `R_AARCH64_GLOB_DAT`；
 - `R_AARCH64_JUMP_SLOT`；
 - `R_AARCH64_ABS64`；
-- TLS relocation 的显式 unsupported 错误。
+- TLS relocation：`DTPMOD64`、`DTPREL64`、`TPREL64`、`TLSDESC`；
 
 后续支持：
 
-- `R_AARCH64_TLSDESC`；
 - `R_AARCH64_COPY`；
 - `R_AARCH64_IRELATIVE`/IFUNC；
 - RELR、symbol version、weak/visibility。
+
+当前实现已经支持 IRELATIVE/IFUNC、RELR 和 symbol version；
+`R_AARCH64_COPY` 与更完整的 weak/visibility 组合仍需扩展。
 
 重定位表执行后必须保留 relocation 边界，禁止未校验写入宿主内存。
 
@@ -797,7 +799,7 @@ hp_alive_7f()                                   1
 hp_mix_7f(11)                                   204
 fixture JNI_OnLoad                              JNI_VERSION_1_6
 fixture a(7) / c()                              PASS
-target APK R8                                   12/12
+target APK R8                                   13/13
 target APK R1-R8                                8/8
 ```
 

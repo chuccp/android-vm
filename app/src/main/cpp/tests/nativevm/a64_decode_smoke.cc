@@ -170,6 +170,28 @@ int main() {
   pass &= Check(sum.ok && vector_sum == 6,
                 "NEON UADDLV sums unsigned vector lanes");
 
+  context.x[0] = 0x1122334455667788ULL;
+  context.x[3] = 0xA7;
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x4E080C02u,  // dup v2.2d, x0
+          0x4E010C63u,  // dup v3.16b, w3
+          0xD65F03C0u,  // ret
+      }),
+      "NEON duplicate fixture written");
+  A64CallResult duplicate = cpu.Call(base, {});
+  bool duplicate_ok = true;
+  for (size_t offset = 0; offset < 16; offset += 8) {
+    uint64_t lane = 0;
+    std::memcpy(&lane, context.vector[2] + offset, sizeof(lane));
+    duplicate_ok &= lane == 0x1122334455667788ULL;
+  }
+  for (size_t offset = 0; offset < 16; ++offset) {
+    duplicate_ok &= context.vector[3][offset] == 0xA7;
+  }
+  pass &= Check(duplicate.ok && duplicate_ok,
+                "NEON DUP broadcasts integer lanes across the vector");
+
   pass &= Check(
       WriteProgram(&memory, base, {0xFFFFFFFFu}),
       "invalid instruction buffer written");

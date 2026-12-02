@@ -219,6 +219,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      590, "nativeAdvancedProbe packed RELR + IFUNC"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeAndroidPacked", nullptr, nullptr, 0, 0, "I", true,
      591, "nativeAndroidPackedProbe legacy Android packed RELA"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeTls", nullptr, nullptr, 0, 0, "I", true,
+     592, "nativeTlsProbe PT_TLS + GuestThread TLS isolation"},
 };
 
 inline constexpr int kTargetExamProbeCount =

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -28,8 +29,24 @@ struct GuestIfuncRelocation {
   uint64_t resolver = 0;
 };
 
+struct GuestTlsdescRelocation {
+  uint64_t target = 0;
+  uint32_t module_id = 0;
+  uint64_t offset = 0;
+};
+
+struct GuestTlsSegment {
+  uint64_t vaddr = 0;
+  uint64_t filesz = 0;
+  uint64_t memsz = 0;
+  uint64_t align = 0;
+};
+
 class ElfImage {
  public:
+  using TlsOffsetAllocator =
+      std::function<uint64_t(uint64_t size, uint64_t alignment)>;
+
   static std::unique_ptr<ElfImage> Load(
       GuestAddressSpace& address_space,
       const std::vector<uint8_t>& bytes,
@@ -37,7 +54,8 @@ class ElfImage {
       const std::map<std::string, uint64_t>& external_symbols,
       uint32_t generation,
       std::string* error,
-      const std::set<std::string>& external_ifunc_symbols = {});
+      const std::set<std::string>& external_ifunc_symbols = {},
+      TlsOffsetAllocator tls_offset_allocator = {});
 
   bool has_symbol(const std::string& name) const;
   GuestSymbol FindSymbol(const std::string& name) const;
@@ -46,6 +64,12 @@ class ElfImage {
   const std::string& guest_path() const { return guest_path_; }
   const std::vector<std::string>& needed() const { return needed_; }
   const std::vector<uint64_t>& initializers() const { return initializers_; }
+  const std::vector<uint64_t>& finalizers() const { return finalizers_; }
+  const std::vector<GuestTlsdescRelocation>& tlsdesc_relocations() const {
+    return tlsdesc_relocations_;
+  }
+  const GuestTlsSegment& tls_segment() const { return tls_segment_; }
+  uint64_t tls_offset() const { return tls_offset_; }
   const std::vector<GuestProgramHeader>& program_headers() const {
     return program_headers_;
   }
@@ -67,6 +91,10 @@ class ElfImage {
   std::string guest_path_;
   std::vector<std::string> needed_;
   std::vector<uint64_t> initializers_;
+  std::vector<uint64_t> finalizers_;
+  std::vector<GuestTlsdescRelocation> tlsdesc_relocations_;
+  GuestTlsSegment tls_segment_;
+  uint64_t tls_offset_ = 0;
   std::vector<GuestProgramHeader> program_headers_;
   std::vector<GuestIfuncRelocation> ifunc_relocations_;
   std::map<std::string, std::string> versioned_symbols_;

@@ -14,6 +14,7 @@ constexpr uint16_t kEtDyn = 3;
 constexpr uint16_t kEmAarch64 = 183;
 constexpr uint32_t kPtLoad = 1;
 constexpr uint32_t kPtDynamic = 2;
+constexpr uint32_t kPtTls = 7;
 constexpr uint32_t kShtDynsym = 11;
 constexpr uint32_t kShtGnuVerdef = 0x6ffffffd;
 constexpr uint32_t kShtGnuVerneed = 0x6ffffffe;
@@ -27,8 +28,11 @@ constexpr int64_t kDtRelaEnt = 9;
 constexpr int64_t kDtPltRel = 20;
 constexpr int64_t kDtJmpRel = 23;
 constexpr int64_t kDtPltRelSz = 2;
+constexpr int64_t kDtFini = 13;
 constexpr int64_t kDtInitArray = 25;
+constexpr int64_t kDtFiniArray = 26;
 constexpr int64_t kDtInitArraySz = 27;
+constexpr int64_t kDtFiniArraySz = 28;
 constexpr int64_t kDtRelrSz = 35;
 constexpr int64_t kDtRelr = 36;
 constexpr int64_t kDtRelrEnt = 37;
@@ -44,6 +48,10 @@ constexpr uint32_t kRAarch64Abs64 = 257;
 constexpr uint32_t kRAarch64GlobDat = 1025;
 constexpr uint32_t kRAarch64JumpSlot = 1026;
 constexpr uint32_t kRAarch64Relative = 1027;
+constexpr uint32_t kRAarch64TlsDtprel = 1028;
+constexpr uint32_t kRAarch64TlsDtpmod = 1029;
+constexpr uint32_t kRAarch64TlsTprel = 1030;
+constexpr uint32_t kRAarch64TlsDesc = 1031;
 constexpr uint32_t kRAarch64Irelative = 1032;
 constexpr uint8_t kSttGnuIfunc = 10;
 
@@ -147,6 +155,7 @@ struct ParsedElf {
   std::vector<ProgramHeader> programs;
   std::vector<SectionHeader> sections;
   size_t dynamic_file_offset = 0;
+  GuestTlsSegment tls_segment;
 };
 
 ParsedElf ParseHeaders(const std::vector<uint8_t>& data, std::string* error) {
@@ -196,6 +205,16 @@ ParsedElf ParseHeaders(const std::vector<uint8_t>& data, std::string* error) {
     std::memcpy(&header.memsz, data.data() + offset + 40, sizeof(header.memsz));
     std::memcpy(&header.align, data.data() + offset + 48, sizeof(header.align));
     if (header.type == kPtDynamic) parsed.dynamic_file_offset = header.offset;
+    if (header.type == kPtTls) {
+      if (header.filesz > header.memsz ||
+          !IsPowerOfTwo(header.align == 0 ? 1 : header.align)) {
+        if (error != nullptr) *error = "nativevm: invalid PT_TLS";
+        return {};
+      }
+      parsed.tls_segment = GuestTlsSegment{
+          header.vaddr, header.filesz, header.memsz,
+          header.align == 0 ? 1 : header.align};
+    }
     if (header.type == kPtLoad) {
       if (header.filesz > header.memsz || header.offset > data.size() ||
           header.filesz > data.size() - header.offset ||
@@ -248,7 +267,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
     const std::map<std::string, uint64_t>& external_symbols,
     uint32_t generation,
     std::string* error,
-    const std::set<std::string>& external_ifunc_symbols) {
+    const std::set<std::string>& external_ifunc_symbols,
+    TlsOffsetAllocator tls_offset_allocator) {
   if (generation == 0) {
     if (error != nullptr) *error = "nativevm: module generation is zero";
     return nullptr;
@@ -277,6 +297,19 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   image->load_bias_ = image->base_ - static_cast<uintptr_t>(image_start);
   image->mapped_size_ = static_cast<size_t>(image_end - image_start);
   image->generation_ = generation;
+  if (parsed.tls_segment.memsz != 0) {
+    if (!tls_offset_allocator) {
+      if (error != nullptr) *error = "nativevm: missing TLS offset allocator";
+      return nullptr;
+    }
+    image->tls_segment_ = parsed.tls_segment;
+    image->tls_offset_ = tls_offset_allocator(
+        parsed.tls_segment.memsz, parsed.tls_segment.align);
+    if (image->tls_offset_ == 0) {
+      if (error != nullptr) *error = "nativevm: Guest TLS space exhausted";
+      return nullptr;
+    }
+  }
 
   for (const ProgramHeader& header : parsed.programs) {
     image->program_headers_.push_back(GuestProgramHeader{
@@ -465,6 +498,9 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   uint64_t android_rela_size = 0;
   uint64_t init_array = 0;
   uint64_t init_array_size = 0;
+  uint64_t fini_array = 0;
+  uint64_t fini_array_size = 0;
+  uint64_t fini = 0;
   for (uint64_t offset = parsed.dynamic_file_offset;
        offset + 16 <= bytes.size();
        offset += 16) {
@@ -510,6 +546,15 @@ std::unique_ptr<ElfImage> ElfImage::Load(
         break;
       case kDtInitArraySz:
         init_array_size = entry.value;
+        break;
+      case kDtFiniArray:
+        fini_array = entry.value;
+        break;
+      case kDtFiniArraySz:
+        fini_array_size = entry.value;
+        break;
+      case kDtFini:
+        fini = entry.value;
         break;
       case kDtRelr:
       case kDtAndroidRelr:
@@ -568,6 +613,45 @@ std::unique_ptr<ElfImage> ElfImage::Load(
     } else if (type == kRAarch64Irelative) {
       image->ifunc_relocations_.push_back(GuestIfuncRelocation{
           target, image->load_bias_ + static_cast<uint64_t>(addend)});
+      return true;
+    } else if (type == kRAarch64TlsDtpmod ||
+               type == kRAarch64TlsDtprel ||
+               type == kRAarch64TlsTprel) {
+      if (image->tls_segment_.memsz == 0 ||
+          symbol_index >= symbols.size()) {
+        if (error != nullptr) *error = "nativevm: invalid TLS relocation";
+        return false;
+      }
+      if (type == kRAarch64TlsDtpmod) {
+        value = image->generation_;
+      } else {
+        const uint64_t symbol_offset =
+            symbol_index == 0
+                ? 0
+                : static_cast<uint64_t>(
+                      static_cast<int64_t>(symbols[symbol_index].value) -
+                      static_cast<int64_t>(image->tls_segment_.vaddr));
+        value = (type == kRAarch64TlsTprel ? image->tls_offset_ : 0) +
+                symbol_offset + static_cast<uint64_t>(addend);
+      }
+    } else if (type == kRAarch64TlsDesc) {
+      if (image->tls_segment_.memsz == 0) {
+        if (error != nullptr) *error = "nativevm: invalid TLSDESC relocation";
+        return false;
+      }
+      uint64_t symbol_offset = static_cast<uint64_t>(addend);
+      if (symbol_index != 0) {
+        if (symbol_index >= symbols.size()) {
+          if (error != nullptr) *error = "nativevm: invalid TLSDESC symbol";
+          return false;
+        }
+        symbol_offset +=
+            static_cast<uint64_t>(
+                static_cast<int64_t>(symbols[symbol_index].value) -
+                static_cast<int64_t>(image->tls_segment_.vaddr));
+      }
+      image->tlsdesc_relocations_.push_back(GuestTlsdescRelocation{
+          target, image->generation_, symbol_offset});
       return true;
     } else if (type == kRAarch64Abs64 || type == kRAarch64GlobDat ||
                type == kRAarch64JumpSlot) {
@@ -830,6 +914,28 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       }
       if (address != 0) image->initializers_.push_back(address);
     }
+  }
+  if (fini_array_size != 0) {
+    if (fini_array == 0 || fini_array_size % 8 != 0) {
+      if (error != nullptr) *error = "nativevm: invalid fini_array size";
+      return nullptr;
+    }
+    for (uint64_t offset = 0; offset < fini_array_size; offset += 8) {
+      uint64_t address = 0;
+      if (!address_space.ReadU64(
+              image->load_bias_ +
+                  static_cast<uintptr_t>(fini_array + fini_array_size - 8 -
+                                         offset),
+              &address)) {
+        if (error != nullptr) *error = "nativevm: fini_array outside image";
+        return nullptr;
+      }
+      if (address != 0) image->finalizers_.push_back(address);
+    }
+  }
+  if (fini != 0) {
+    const uint64_t address = image->load_bias_ + fini;
+    if (address != 0) image->finalizers_.push_back(address);
   }
   return image;
 }

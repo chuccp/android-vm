@@ -85,12 +85,15 @@ class GuestNativeRuntime {
   bool HandleExternal(uint64_t token, A64Cpu& cpu, std::string* error);
   bool HandleGuestSyscall(A64Cpu& cpu, std::string* error);
   bool EnsureMainThread(std::string* error);
+  NativeCallResult CallInternal(uint64_t address,
+                                const std::vector<uint64_t>& arguments);
   bool ResolveIfuncs(ElfImage& image, std::string* error);
+  bool ResolveTlsdesc(ElfImage& image, std::string* error);
   uint64_t AllocateGuest(size_t size, size_t alignment, std::string* error);
   uint64_t AllocateGuestString(const std::string& value, std::string* error);
   uint64_t ResolveDlopen(uint64_t path_address, int flags);
   uint64_t ResolveDlsym(uint64_t handle, uint64_t name_address);
-  int ResolveDlclose(uint64_t handle, std::string* error);
+  int ResolveDlclose(uint64_t handle, A64Cpu& cpu, std::string* error);
   bool UnloadGuestLibrary(uint64_t module_base, std::string* error);
   int64_t ResolveDlIterate(uint64_t callback, uint64_t data,
                            A64Cpu& cpu, std::string* error);
@@ -114,6 +117,9 @@ class GuestNativeRuntime {
   std::map<uint64_t, size_t> dl_handle_refs_;
   std::set<uint64_t> dl_owned_modules_;
   std::map<uint64_t, uint64_t> dl_phdr_infos_;
+  std::map<uint64_t, GuestTlsdescRelocation> tlsdesc_entries_;
+  std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>>
+      cxa_finalizers_;
   GuestLibraryLoader guest_library_loader_;
   std::mutex pthread_key_mutex_;
   std::map<uint32_t, uint64_t> pthread_key_destructors_;

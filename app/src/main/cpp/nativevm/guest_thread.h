@@ -28,6 +28,7 @@ struct GuestBarrierState;
 struct GuestOnceState;
 struct GuestSpinState;
 struct GuestCleanupHandler;
+struct GuestTlsModule;
 
 struct GuestMutexAttributes {
   int type = 0;
@@ -141,6 +142,7 @@ class GuestThread {
 
   GuestThread(uint32_t tid, bool main, uint64_t stack_base, uint64_t stack_size,
               uint64_t tls_block, uint64_t errno_address,
+              uint64_t pthread_identity,
               GuestAddressSpace& address_space, A64Cpu::ExternalCall external_call,
               A64Cpu::SyscallHandler syscall_handler,
               const GuestThreadAttributes& attributes);
@@ -205,6 +207,13 @@ class GuestThreadManager {
   uint64_t GetSpecific(GuestThread* thread, uint32_t key) const;
   void SetSpecific(GuestThread* thread, uint32_t key, uint64_t value);
   uint64_t ErrnoAddress(GuestThread* thread) const;
+  uint64_t ReserveTlsOffset(uint64_t size, uint64_t alignment);
+  bool RegisterTlsModule(uint32_t module_id, uint64_t tls_offset,
+                         uint64_t source, uint64_t filesz, uint64_t memsz,
+                         std::string* error);
+  void UnregisterTlsModule(uint32_t module_id);
+  uint64_t TlsGetAddr(GuestThread* thread, uint32_t module_id,
+                      uint64_t offset) const;
   int ThreadAttrInit(uint64_t address);
   int ThreadAttrDestroy(uint64_t address);
   int ThreadAttrSetDetachState(uint64_t address, int state);
@@ -332,6 +341,10 @@ class GuestThreadManager {
  private:
   GuestThread* CreateThread(bool main, const GuestThreadAttributes& attributes,
                             std::string* error);
+  bool InitializeThreadTlsModule(GuestThread* thread, uint64_t tls_offset,
+                                 uint64_t source, uint64_t filesz,
+                                 uint64_t memsz, std::string* error);
+  bool InitializeThreadTls(GuestThread* thread, std::string* error);
   int AcquireMutex(uint64_t address, GuestThread* thread,
                    std::chrono::system_clock::time_point deadline,
                    bool timed, bool nonblocking);
@@ -357,6 +370,9 @@ class GuestThreadManager {
   std::map<uint64_t, std::shared_ptr<GuestBarrierState>> barriers_;
   std::map<uint64_t, std::shared_ptr<GuestOnceState>> once_controls_;
   GuestFutexTable futex_table_;
+  mutable std::mutex tls_mutex_;
+  std::map<uint32_t, GuestTlsModule> tls_modules_;
+  uint64_t next_tls_offset_ = 512;
   ExitCallback exit_callback_;
   uint32_t next_tid_ = 1;
   uint32_t main_tid_ = 0;

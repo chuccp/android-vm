@@ -56,6 +56,9 @@ public final class HardenedNativeFixture {
     /** Legacy Android packed RELA probe. */
     public static native int nativeAndroidPackedProbe();
 
+    /** PT_TLS and per-thread ELF TLS probe. */
+    public static native int nativeTlsProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -184,5 +187,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndroidPacked();
         int result = nativeAndroidPackedProbe();
         return result == 591 ? 591 : result;
+    }
+
+    /** PT_TLS initial-exec + GuestThread TLS isolation -> 592。 */
+    public static int probeTls() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadTls();
+        int result = nativeTlsProbe();
+        return result == 592 ? 592 : result;
     }
 }
