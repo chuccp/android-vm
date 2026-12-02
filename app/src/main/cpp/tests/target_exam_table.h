@@ -223,6 +223,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      592, "nativeTlsProbe PT_TLS + GuestThread TLS isolation"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeSmc", nullptr, nullptr, 0, 0, "I", true,
      593, "nativeSmcProbe self-modifying code + code epoch"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeJniBehavior", nullptr, nullptr, 0, 0, "I", true,
+     594, "nativeJniBehaviorProbe JNI method/array/string dispatch"},
 };
 
 inline constexpr int kTargetExamProbeCount =

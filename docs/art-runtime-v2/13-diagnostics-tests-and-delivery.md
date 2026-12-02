@@ -354,14 +354,14 @@ regression.jsonl
 | M3 语义保真 | 🟡 主链通过 | 加固 APK 壳解密/动态加载/Application/Activity 生命周期通过；业务页面按 UI 物化桥逐屏回归 |
 | M4 Framework 深度 | 🟡 已落地（规格子集） | 生命周期 + 首帧 traversal + ViewSnapshot/ViewPatch 物化出画；Surface/PresentFrame/InputChannel 规格路径未接线（以宿主真 View 物化替代，见 09 章 18.8 / 10 章 19.7） |
 | M5 稳定化/回归 | 🟡 进行中 | 设备冷启动/会话回归、target-app widget 画廊持续扩展；启动速度与清理项见根 README §10 |
-| Guest Native VM | ✅ 首版闭环 | arm64 ELF loader + A64 CPU + Guest JNI；`JNI_OnLoad` 1.6，target R8 14/14，设备路径无宿主 loader fallback |
+| Guest Native VM | ✅ 首版闭环 | arm64 ELF loader + A64 CPU + Guest JNI；`JNI_OnLoad` 1.6，target R8 15/15，设备路径无宿主 loader fallback |
 
 2026-12-01 可见 Android Emulator `emulator-5554`（API 37 arm64）验收：
 
 | 检查 | 结果 |
 | --- | --- |
 | target exam R1-R8 | 8/8 ALL GREEN |
-| R8 Guest native | 14/14；七个 target `.so` 均由 Guest Native VM 执行 |
+| R8 Guest native | 15/15；七个 target `.so` 均由 Guest Native VM 执行 |
 | R7 UI bridge | `uiautomator` 真 Gallery/TextView 树 |
 | `nativevm_tests` | ALL PASS |
 | JNI full/deep/shell | ALL PASS |

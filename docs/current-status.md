@@ -18,7 +18,7 @@ R4 I/O / network                7/7  PASS
 R5 third-party libraries       16/16 PASS
 R6 Android framework            6/6  PASS
 R7 resources/media/first frame  3/3  PASS
-R8 hardened JNI                 14/14 PASS
+R8 hardened JNI                 15/15 PASS
 Total                           8/8 rounds ALL GREEN
 ```
 
@@ -153,11 +153,14 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   `DTPMOD64/DTPREL64/TPREL64/TLSDESC`、`__tls_get_addr`、动态 TLS
   descriptor resolver、`DT_FINI/DT_FINI_ARRAY`、`__cxa_atexit/__cxa_finalize`
   和模块 TLS 注销已通过 host 与设备探针。target `nativeTlsProbe` 返回 592；
-  R8 为 14/14。完整 VFS 权限模型仍未完成。
+  R8 为 15/15。完整 VFS 权限模型仍未完成。
 - P3 JNI ABI 基础设施已接入：229 个 JNIEnv callable 槽和 5 个 JavaVM
   callable 槽全部自动安装为 Guest token，不再出现空槽或宿主函数指针；
-  Guest A64 已实测调用 `GetVersion`、JavaVM `GetEnv`。其余槽的行为实现仍在
-  按 Field/Call/Array/String/Ref/Monitor/Buffer 类别补齐。
+  Guest A64 已实测调用 `GetVersion`、JavaVM `GetEnv`。行为层已接入
+  Field/Call/Nonvirtual/Static A/V/varargs、字符串、基础数组与
+  elements/region/critical、引用/异常、Monitor 和 DirectBuffer；target
+  `nativeJniBehaviorProbe` 已在设备上完成静态方法、int 数组和 UTF 字符串往返。
+  完整浮点 varargs ABI、monitor 并发压力和所有边界诊断仍在继续。
 - P5 解释器 SMC 已接入：Guest 地址空间写操作和 `mprotect/unmap/__clear_cache`
   推进 per-range code epoch；`LSLV/LSRV/ASRV/RORV`、UBFM、`MRS CTR_EL0`、
   `DC CVAU`、`IC IVAU` 和 cache barrier 已支持。target

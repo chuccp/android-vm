@@ -923,6 +923,148 @@ int main(int argc, char** argv) {
     CHECK(env_result.ok && env_result.value == JNI_OK &&
               observed_env == guest.guest_jni_env(),
           "JavaVM GetEnv executes through a Guest thunk");
+
+    auto token_at = [&](size_t offset) {
+      uint64_t token = 0;
+      guest.address_space().ReadU64(env_table + offset, &token);
+      return token;
+    };
+    auto call = [&](size_t offset, const std::vector<uint64_t>& args) {
+      return guest.CallAddress(token_at(offset), args);
+    };
+    auto guest_string = [&](const char* text) {
+      const uint64_t address =
+          guest.AllocateGuestMemory(std::strlen(text) + 1, 1, &guest_error);
+      guest.address_space().Write(address, text, std::strlen(text) + 1);
+      return address;
+    };
+
+    const uint64_t class_name = guest_string("fixture.NativeHost");
+    NativeCallResult found_class = call(
+        offsetof(JNINativeInterface, FindClass),
+        {guest.guest_jni_env(), class_name});
+    const uint64_t method_name = guest_string("snAdd");
+    const uint64_t method_sig = guest_string("(II)I");
+    NativeCallResult found_method = call(
+        offsetof(JNINativeInterface, GetStaticMethodID),
+        {guest.guest_jni_env(), found_class.value, method_name, method_sig});
+    const uint64_t values =
+        guest.AllocateGuestMemory(2 * sizeof(jvalue), alignof(jvalue),
+                                  &guest_error);
+    jvalue call_values[2] = {};
+    call_values[0].i = 20;
+    call_values[1].i = 22;
+    guest.address_space().Write(values, call_values, sizeof(call_values));
+    NativeCallResult called = call(
+        offsetof(JNINativeInterface, CallStaticIntMethodA),
+        {guest.guest_jni_env(), found_class.value, found_method.value, values});
+    CHECK(found_class.ok && found_class.value != 0 &&
+              found_method.ok && found_method.value != 0 &&
+              called.ok && called.value == 42,
+          "Guest CallStaticIntMethodA dispatches through the JNI thunk");
+
+    const uint64_t int_array = guest.AllocateGuestMemory(16, 16, &guest_error);
+    NativeCallResult new_array =
+        call(offsetof(JNINativeInterface, NewIntArray),
+             {guest.guest_jni_env(), 4});
+    const uint64_t int_source = guest.AllocateGuestMemory(16, 16, &guest_error);
+    const jint int_values[2] = {7, 9};
+    guest.address_space().Write(int_source, int_values, sizeof(int_values));
+    NativeCallResult set_region = call(
+        offsetof(JNINativeInterface, SetIntArrayRegion),
+        {guest.guest_jni_env(), new_array.value, 0, 2, int_source});
+    NativeCallResult get_region = call(
+        offsetof(JNINativeInterface, GetIntArrayRegion),
+        {guest.guest_jni_env(), new_array.value, 0, 2, int_array});
+    jint int_result[2] = {};
+    guest.address_space().Read(int_array, int_result, sizeof(int_result));
+    CHECK(new_array.ok && set_region.ok && get_region.ok &&
+              int_result[0] == 7 && int_result[1] == 9,
+          "Guest int-array region copy round-trips through JNI");
+    NativeCallResult elements =
+        call(offsetof(JNINativeInterface, GetIntArrayElements),
+             {guest.guest_jni_env(), new_array.value, 0});
+    if (elements.ok && elements.value != 0) {
+      guest.address_space().WriteU32(elements.value, 11);
+      call(offsetof(JNINativeInterface, ReleaseIntArrayElements),
+           {guest.guest_jni_env(), new_array.value, elements.value, 0});
+    }
+    NativeCallResult element_read = call(
+        offsetof(JNINativeInterface, GetIntArrayRegion),
+        {guest.guest_jni_env(), new_array.value, 0, 1, int_array});
+    guest.address_space().Read(int_array, int_result, sizeof(jint));
+    if (!elements.ok || elements.value == 0 || !element_read.ok ||
+        int_result[0] != 11) {
+      std::printf("  elements: ok=%d value=0x%llx read_ok=%d read=%d "
+                  "errors='%s'/'%s'\n",
+                  elements.ok ? 1 : 0,
+                  static_cast<unsigned long long>(elements.value),
+                  element_read.ok ? 1 : 0, int_result[0],
+                  elements.error.c_str(), element_read.error.c_str());
+    }
+    CHECK(elements.ok && elements.value != 0 && element_read.ok &&
+              int_result[0] == 11,
+          "Guest array elements copy back through JNI release");
+
+    NativeCallResult critical = call(
+        offsetof(JNINativeInterface, GetPrimitiveArrayCritical),
+        {guest.guest_jni_env(), new_array.value, 0});
+    if (critical.ok && critical.value != 0) {
+      guest.address_space().WriteU32(critical.value + sizeof(jint), 13);
+      call(offsetof(JNINativeInterface, ReleasePrimitiveArrayCritical),
+           {guest.guest_jni_env(), new_array.value, critical.value, 0});
+    }
+    NativeCallResult critical_read = call(
+        offsetof(JNINativeInterface, GetIntArrayRegion),
+        {guest.guest_jni_env(), new_array.value, 1, 1, int_array});
+    guest.address_space().Read(int_array, int_result, sizeof(jint));
+    if (!critical.ok || critical.value == 0 || !critical_read.ok ||
+        int_result[0] != 13) {
+      std::printf("  critical: ok=%d value=0x%llx read_ok=%d read=%d "
+                  "errors='%s'/'%s'\n",
+                  critical.ok ? 1 : 0,
+                  static_cast<unsigned long long>(critical.value),
+                  critical_read.ok ? 1 : 0, int_result[0],
+                  critical.error.c_str(), critical_read.error.c_str());
+    }
+    CHECK(critical.ok && critical.value != 0 && critical_read.ok &&
+              int_result[0] == 13,
+          "Guest primitive-array critical region copies back on release");
+
+    const uint64_t text = guest_string("guest-jni");
+    NativeCallResult new_text =
+        call(offsetof(JNINativeInterface, NewStringUTF),
+             {guest.guest_jni_env(), text});
+    NativeCallResult text_length =
+        call(offsetof(JNINativeInterface, GetStringUTFLength),
+             {guest.guest_jni_env(), new_text.value});
+    NativeCallResult chars =
+        call(offsetof(JNINativeInterface, GetStringUTFChars),
+             {guest.guest_jni_env(), new_text.value, 0});
+    char observed_text[16] = {};
+    if (chars.ok && chars.value != 0) {
+      guest.address_space().Read(chars.value, observed_text,
+                                 std::strlen("guest-jni") + 1);
+      call(offsetof(JNINativeInterface, ReleaseStringUTFChars),
+           {guest.guest_jni_env(), new_text.value, chars.value});
+    }
+    if (!new_text.ok || new_text.value == 0 || !text_length.ok ||
+        text_length.value != std::strlen("guest-jni") ||
+        std::strcmp(observed_text, "guest-jni") != 0) {
+      std::printf("  string: new_ok=%d new=0x%llx len_ok=%d len=%llu "
+                  "chars_ok=%d chars=0x%llx observed='%s' errors='%s'/'%s'\n",
+                  new_text.ok ? 1 : 0,
+                  static_cast<unsigned long long>(new_text.value),
+                  text_length.ok ? 1 : 0,
+                  static_cast<unsigned long long>(text_length.value),
+                  chars.ok ? 1 : 0,
+                  static_cast<unsigned long long>(chars.value), observed_text,
+                  new_text.error.c_str(), chars.error.c_str());
+    }
+    CHECK(new_text.ok && new_text.value != 0 && text_length.ok &&
+              text_length.value == std::strlen("guest-jni") &&
+              std::strcmp(observed_text, "guest-jni") == 0,
+          "Guest string conversion and release execute through JNI thunks");
   }
 
   if (g_failures == 0) {

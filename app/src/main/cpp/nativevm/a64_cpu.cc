@@ -93,6 +93,34 @@ uint64_t A64Cpu::ReadX(int index) const {
   return context_.x[index];
 }
 
+float A64Cpu::ReadFloat(int index) const {
+  if (index < 0 || index >= 32) return 0.0f;
+  float value = 0.0f;
+  std::memcpy(&value, context_.vector[index], sizeof(value));
+  return value;
+}
+
+double A64Cpu::ReadDouble(int index) const {
+  if (index < 0 || index >= 32) return 0.0;
+  double value = 0.0;
+  std::memcpy(&value, context_.vector[index], sizeof(value));
+  return value;
+}
+
+void A64Cpu::SetFloatReturn(float value) {
+  std::memcpy(context_.vector[0], &value, sizeof(value));
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  WriteW(0, bits);
+}
+
+void A64Cpu::SetDoubleReturn(double value) {
+  std::memcpy(context_.vector[0], &value, sizeof(value));
+  uint64_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  WriteX(0, bits);
+}
+
 uint64_t A64Cpu::ReadZ(int index) const {
   return index == kRegSp ? 0 : ReadX(index);
 }

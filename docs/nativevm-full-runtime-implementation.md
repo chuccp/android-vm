@@ -1583,9 +1583,14 @@ JavaVM callable slots                   5/5 Guest thunks
 reserved slots                          zero
 GetVersion Guest A64 call               PASS
 JavaVM GetEnv Guest A64 call            PASS
+Guest CallStaticIntMethodA              PASS
+Guest string/array elements             PASS
+target nativeJniBehaviorProbe           PASS (594)
 ```
 
-行为分发仍在继续补齐；未实现的具体槽会明确返回
+行为分发已覆盖 Field/Call/Nonvirtual/Static A/V/varargs、字符串、基础数组与
+elements/region/critical、引用/异常、Monitor 和 DirectBuffer。完整浮点 varargs
+ABI、monitor 并发压力和所有边界诊断仍在继续；未实现的具体槽会明确返回
 `unsupported JNI function slot`，不会落成空指针或宿主函数地址。
 
 交付：

@@ -327,6 +327,37 @@ Java_com_coke_vm_HardenedNativeFixture_c(
       : -2;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_vm_HardenedNativeFixture_nativeJniBehaviorProbe(
+    JNIEnv* env, jclass) {
+  jclass fixture = env->FindClass("com/coke/vm/HardenedNativeFixture");
+  if (fixture == nullptr) return -1;
+  jmethodID value_method = env->GetStaticMethodID(
+      fixture, "jniBehaviorValue", "()I");
+  if (value_method == nullptr) return -2;
+  if (env->CallStaticIntMethodA(fixture, value_method, nullptr) != 594) {
+    return -3;
+  }
+
+  jintArray array = env->NewIntArray(2);
+  jint source[2] = {17, 25};
+  jint observed[2] = {};
+  if (array == nullptr) return -4;
+  env->SetIntArrayRegion(array, 0, 2, source);
+  env->GetIntArrayRegion(array, 0, 2, observed);
+  if (observed[0] != 17 || observed[1] != 25) return -5;
+
+  jstring text = env->NewStringUTF("guest-jni");
+  if (text == nullptr) return -6;
+  const char* chars = env->GetStringUTFChars(text, nullptr);
+  if (chars == nullptr) return -7;
+  const bool text_ok =
+      env->GetStringUTFLength(text) == 9 &&
+      chars[0] == 'g' && chars[8] == 'i';
+  env->ReleaseStringUTFChars(text, chars);
+  return text_ok ? 594 : -8;
+}
+
 const JNINativeMethod kFixtureMethods[] = {
     {const_cast<char*>("a"), const_cast<char*>("(I)I"),
      reinterpret_cast<void*>(&Java_com_coke_vm_HardenedNativeFixture_a)},
@@ -342,6 +373,10 @@ const JNINativeMethod kFixtureMethods[] = {
      reinterpret_cast<void*>(&FixtureIntegrity)},
     {const_cast<char*>("g"), const_cast<char*>("()I"),
      reinterpret_cast<void*>(&FixtureCallback)},
+    {const_cast<char*>("nativeJniBehaviorProbe"),
+     const_cast<char*>("()I"),
+     reinterpret_cast<void*>(
+         &Java_com_coke_vm_HardenedNativeFixture_nativeJniBehaviorProbe)},
 };
 
 extern "C" JNIEXPORT void JNICALL

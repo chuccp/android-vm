@@ -46,7 +46,11 @@ class A64Cpu {
                            uint64_t max_steps = 1000000);
 
   uint64_t ReadX(int index) const;
+  float ReadFloat(int index) const;
+  double ReadDouble(int index) const;
   void SetReturnValue(uint64_t value) { WriteX(0, value); }
+  void SetFloatReturn(float value);
+  void SetDoubleReturn(double value);
   void RequestThreadExit(uint64_t value) {
     requested_termination_ = A64CallTermination::kExited;
     termination_requested_ = true;

@@ -7,6 +7,8 @@
 
 #include "nativevm/guest_native_runtime.h"
 
+union jvalue;
+
 namespace dexvm::runtime {
 struct VClass;
 struct VMethod;
@@ -38,21 +40,61 @@ class GuestNativeJniRuntime {
   }
 
  private:
+  enum class BorrowedStringKind {
+    kChars,
+    kUtfChars,
+    kCriticalChars,
+  };
+
+  struct BorrowedString {
+    BorrowedStringKind kind = BorrowedStringKind::kChars;
+    uint64_t host = 0;
+    uint64_t object = 0;
+    size_t size = 0;
+  };
+
+  struct BorrowedArray {
+    uint64_t host = 0;
+    uint64_t object = 0;
+    size_t size = 0;
+    size_t bytes = 0;
+    char kind = 0;
+    bool critical = false;
+  };
+
+  enum class CallStyle {
+    kVirtual,
+    kNonvirtual,
+    kStatic,
+    kNewObject,
+  };
+
   bool DispatchJni(uint64_t token, nativevm::A64Cpu& cpu, std::string* error);
   bool DispatchJavaVm(size_t offset, nativevm::A64Cpu& cpu,
                       std::string* error);
+  bool DispatchMethodCall(size_t offset, nativevm::A64Cpu& cpu,
+                          std::string* error);
+  bool DispatchArrayAccess(size_t offset, nativevm::A64Cpu& cpu,
+                           std::string* error);
+  bool ReadMethodArguments(nativevm::A64Cpu& cpu, const runtime::VMethod& method,
+                           CallStyle style, uint64_t va_list,
+                           std::vector<jvalue>* arguments, std::string* error);
+  bool InvokeMethod(CallStyle style, char return_type, uint64_t object,
+                    uint64_t clazz, runtime::VMethod* method,
+                    const std::vector<jvalue>& arguments,
+                    nativevm::A64Cpu& cpu);
   bool InstallFunction(size_t offset, std::string* error);
   bool InstallJavaVmFunction(size_t offset, std::string* error);
   std::string GuestString(uint64_t address) const;
   int32_t RegisterGuestNatives(nativevm::A64Cpu& cpu, std::string* error);
-  void CallStaticVoid(nativevm::A64Cpu& cpu);
-  void CallStaticVoidVa(nativevm::A64Cpu& cpu, std::string* error);
 
   nativevm::GuestNativeRuntime* runtime_ = nullptr;
   JNIEnvExt* env_ = nullptr;
   uint64_t jni_function_table_ = 0;
   uint64_t java_vm_table_ = 0;
   std::map<uint64_t, uint64_t> token_targets_;
+  std::map<uint64_t, BorrowedString> borrowed_strings_;
+  std::map<uint64_t, BorrowedArray> borrowed_arrays_;
 };
 
 }  // namespace dexvm::jni

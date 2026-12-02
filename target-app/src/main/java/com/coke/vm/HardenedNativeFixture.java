@@ -62,12 +62,19 @@ public final class HardenedNativeFixture {
     /** Guest self-modifying code and code-epoch invalidation probe. */
     public static native int nativeSmcProbe();
 
+    /** JNI method, primitive-array and string dispatch probe. */
+    public static native int nativeJniBehaviorProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
 
     public static void onNativeCallback(int value) {
         callbackValue = value;
+    }
+
+    public static int jniBehaviorValue() {
+        return 594;
     }
 
     // ---- 哨兵探针（R8 断言面；581..587=通过）----
@@ -206,5 +213,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadSmc();
         int result = nativeSmcProbe();
         return result == 593 ? 593 : result;
+    }
+
+    /** JNI method/array/string behavior -> 594。 */
+    public static int probeJniBehavior() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAndRegister();
+        int result = nativeJniBehaviorProbe();
+        return result == 594 ? 594 : result;
     }
 }
