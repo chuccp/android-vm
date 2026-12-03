@@ -104,6 +104,7 @@ class GuestNativeRuntime {
   uint64_t GuestCStringLength(uint64_t address) const;
   bool RunThreadKeyDestructors(GuestThread& thread, A64Cpu& cpu,
                                std::string* error);
+  bool RebuildGuestEnvironment(std::string* error);
 
   GuestAddressSpace address_space_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
@@ -117,6 +118,7 @@ class GuestNativeRuntime {
   std::mutex environment_mutex_;
   std::map<std::string, std::string> environment_;
   std::map<std::string, uint64_t> environment_strings_;
+  uint64_t guest_environ_storage_ = 0;
   std::mutex allocation_mutex_;
   std::map<uint64_t, size_t> allocations_;
   std::mutex file_mutex_;

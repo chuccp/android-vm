@@ -57,7 +57,7 @@ void VisitGuestStringSymbols(const GuestStringSymbolVisitor& visitor) {
   const char* symbols[] = {
       "strcpy",      "stpcpy",      "strncpy",    "strcat",
       "strncat",     "strchr",      "strchrnul",  "strrchr",
-      "__strchr_chk",
+      "__strchr_chk", "__strlen_chk",
       "strstr",      "strcasecmp",  "strncasecmp", "strspn",
       "strcspn",     "strpbrk",     "memccpy",    "mempcpy",
       "memrchr",     "bzero",       "bcopy",      "bcmp",
@@ -84,6 +84,17 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
                              GuestAddressSpace& address_space,
                              GuestThreadManager& threads,
                              GuestThread* current, std::string* error) {
+  if (name == "__strlen_chk") {
+    std::string value;
+    const uint64_t limit = cpu.ReadX(1);
+    if (limit > kStringLimit ||
+        !ReadGuestCString(address_space, cpu.ReadX(0), limit, &value,
+                          error)) {
+      return false;
+    }
+    cpu.SetReturnValue(value.size());
+    return true;
+  }
   if (name == "__strchr_chk") {
     const uint64_t address = cpu.ReadX(0);
     const uint64_t limit = cpu.ReadX(2);
