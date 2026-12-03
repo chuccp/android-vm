@@ -837,6 +837,86 @@ bool A64Cpu::Step(std::string* error) {
     context_.pc += 4;
     return true;
   }
+  if ((instruction & 0x7FE00000u) == 0x1B000000u) {
+    const bool width64 = (instruction & 0x80000000u) != 0;
+    const bool subtract = (instruction & 0x00008000u) != 0;
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int ra = static_cast<int>((instruction >> 10) & 0x1Fu);
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const uint64_t mask = WidthMask(width64 ? 64 : 32);
+    const uint64_t product = (ReadZ(rn) * ReadZ(rm)) & mask;
+    const uint64_t accumulator = ReadZ(ra) & mask;
+    const uint64_t result =
+        (subtract ? accumulator - product : accumulator + product) & mask;
+    WriteZ(rd, result, width64);
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t long_multiply_class = instruction & 0x7FE08000u;
+  if (long_multiply_class == 0x1B200000u ||
+      long_multiply_class == 0x1BA00000u) {
+    const bool subtract = (instruction & 0x00008000u) != 0;
+    const bool unsigned_multiply = long_multiply_class == 0x1BA00000u;
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int ra = static_cast<int>((instruction >> 10) & 0x1Fu);
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int64_t left = unsigned_multiply
+                             ? static_cast<int64_t>(ReadZ(rn) & 0xFFFFFFFFu)
+                             : static_cast<int64_t>(
+                                   static_cast<int32_t>(ReadZ(rn) & 0xFFFFFFFFu));
+    const int64_t right = unsigned_multiply
+                              ? static_cast<int64_t>(ReadZ(rm) & 0xFFFFFFFFu)
+                              : static_cast<int64_t>(
+                                    static_cast<int32_t>(ReadZ(rm) & 0xFFFFFFFFu));
+    const uint64_t accumulator = ReadZ(ra);
+    const uint64_t product = static_cast<uint64_t>(left * right);
+    WriteX(rd, subtract ? accumulator - product : accumulator + product);
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t divide_class = instruction & 0x7FE0FC00u;
+  if (divide_class == 0x1AC00800u || divide_class == 0x1AC00C00u) {
+    const bool width64 = (instruction & 0x80000000u) != 0;
+    const bool signed_divide = divide_class == 0x1AC00C00u;
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    uint64_t result = 0;
+    if (width64) {
+      const uint64_t divisor = ReadZ(rm);
+      if (divisor != 0) {
+        const int64_t signed_numerator = static_cast<int64_t>(ReadZ(rn));
+        const int64_t signed_divisor = static_cast<int64_t>(divisor);
+        if (signed_divide && signed_numerator == std::numeric_limits<int64_t>::min() &&
+            signed_divisor == -1) {
+          result = static_cast<uint64_t>(signed_numerator);
+        } else {
+          result = signed_divide
+                       ? static_cast<uint64_t>(signed_numerator / signed_divisor)
+                       : ReadZ(rn) / divisor;
+        }
+      }
+    } else {
+      const uint32_t divisor = static_cast<uint32_t>(ReadZ(rm));
+      if (divisor != 0) {
+        const int32_t signed_numerator = static_cast<int32_t>(ReadZ(rn));
+        const int32_t signed_divisor = static_cast<int32_t>(divisor);
+        if (signed_divide && signed_numerator == std::numeric_limits<int32_t>::min() &&
+            signed_divisor == -1) {
+          result = static_cast<uint32_t>(signed_numerator);
+        } else {
+          result = signed_divide
+                       ? static_cast<uint32_t>(signed_numerator / signed_divisor)
+                       : static_cast<uint32_t>(ReadZ(rn)) / divisor;
+        }
+      }
+    }
+    WriteZ(rd, result, width64);
+    context_.pc += 4;
+    return true;
+  }
   if ((instruction & 0x1F000000u) == 0x0A000000u) {
     const bool width64 = Is64(instruction);
     const uint32_t opc = (instruction >> 29) & 0x3u;
@@ -989,6 +1069,32 @@ bool A64Cpu::Step(std::string* error) {
       result = field << (width - immr);
     }
     WriteZ(destination, result, width64);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0x7F800000u) == 0x33000000u) {
+    const bool width64 = Is64(instruction);
+    const unsigned width = width64 ? 64 : 32;
+    const unsigned immr = (instruction >> 16) & 0x3Fu;
+    const unsigned imms = (instruction >> 10) & 0x3Fu;
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const uint64_t source_value = ReadZ(source);
+    const uint64_t destination_value = ReadZ(destination) & WidthMask(width);
+    uint64_t mask = 0;
+    uint64_t inserted = 0;
+    if (imms < immr) {
+      const unsigned field_width = imms + 1;
+      const unsigned lsb = (width - immr) & (width - 1);
+      mask = (WidthMask(field_width) << lsb) & WidthMask(width);
+      inserted = ((source_value & WidthMask(field_width)) << lsb) & mask;
+    } else {
+      const unsigned lsb = immr;
+      const unsigned field_width = imms - immr + 1;
+      mask = (WidthMask(field_width) << lsb) & WidthMask(width);
+      inserted = ((source_value & WidthMask(field_width)) << lsb) & mask;
+    }
+    WriteZ(destination, (destination_value & ~mask) | inserted, width64);
     context_.pc += 4;
     return true;
   }

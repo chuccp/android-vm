@@ -316,6 +316,12 @@ Value MsgSetTarget(VMState& state, VObject* self, const Value* args, size_t n, b
 Value OsMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsReadlink(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsUname(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsSysconf(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value WebViewCurrentPackage(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok);
 Value PILoadXmlMetaData(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetProviderInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetResourcesForApplication(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

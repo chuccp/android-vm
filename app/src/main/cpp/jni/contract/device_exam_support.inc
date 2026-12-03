@@ -1086,6 +1086,25 @@ Value I_SignatureToByteArray(VMState& state, VObject* self, const Value*, size_t
   r.ref = arr;
   return r;
 }
+Value I_SigningHasMultipleSigners(VMState&, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  return r;  // single APK signing identity
+}
+Value I_SigningApkContentsSigners(VMState& state, VObject* self, const Value*, size_t,
+                                  bool* ok) {
+  Value r{};
+  *ok = true;
+  if (self == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "SigningInfo is null");
+    *ok = false;
+    return r;
+  }
+  ObjHeader* signatures = nullptr;
+  std::memcpy(&signatures, self->field_data(), sizeof(signatures));
+  r.ref = signatures;
+  return r;
+}
 
 // 补全面注册 + 单例就绪。added：报告用补全清单。manifest = 值投影源
 // （versionCode/versionName、ApplicationInfo.metaData 真值 = <meta-data> AXML 投影）。
@@ -1143,7 +1162,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   // android.content.pm.ApplicationInfo（String 身份/路径面，docs 29.2①；
   // targetSdkVersion = manifest 真实 targetSdk 投影；metaData = <meta-data> 投影槽；
   // flags = manifest 投影位（AOSP ApplicationInfo.FLAG_* 同值））
-  VClass* ai = make("Landroid/content/pm/ApplicationInfo;", object, 112);
+  VClass* ai = make("Landroid/content/pm/ApplicationInfo;", object, 144);
   if (ai != nullptr) {
     AddField(ai, "packageName", "Ljava/lang/String;", 0);
     AddField(ai, "sourceDir", "Ljava/lang/String;", 8);
@@ -1162,6 +1181,9 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     AddField(ai, "splitPublicSourceDirs", "[Ljava/lang/String;", 96);
     AddField(ai, "splitNames", "[Ljava/lang/String;", 104);
     AddField(ai, "sharedLibraryFiles", "[Ljava/lang/String;", 112);
+    AddField(ai, "processName", "Ljava/lang/String;", 120);
+    AddField(ai, "enabled", "Z", 128);
+    AddField(ai, "deviceProtectedDataDir", "Ljava/lang/String;", 136);
     AddIntrinsic(ai, "loadLabel", {"Landroid/content/pm/PackageManager;"},
                  "Ljava/lang/CharSequence;", kPublic, I_LoadLabel);
     AddIntrinsic(ai, "loadIcon", {"Landroid/content/pm/PackageManager;"},
@@ -1174,7 +1196,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   }
   // android.content.pm.PackageInfo（versionCode/versionName = manifest 真值投影，
   // zonfig 请求构造链消费面）
-  VClass* pi = make("Landroid/content/pm/PackageInfo;", object, 72);
+  VClass* pi = make("Landroid/content/pm/PackageInfo;", object, 80);
   if (pi != nullptr) {
     AddField(pi, "packageName", "Ljava/lang/String;", 0);
     AddField(pi, "applicationInfo", "Landroid/content/pm/ApplicationInfo;", 8);
@@ -1185,6 +1207,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     AddField(pi, "lastUpdateTime", "J", 48);
     AddField(pi, "firstInstallTime", "J", 56);
     AddField(pi, "providers", "[Landroid/content/pm/ProviderInfo;", 64);
+    AddField(pi, "signingInfo", "Landroid/content/pm/SigningInfo;", 72);
     AddIntrinsic(pi, "getLongVersionCode", {}, "J", kPublic, I_GetLongVersionCode);
     added->push_back("field PackageInfo.{packageName,applicationInfo,signatures,versionName,"
                      "versionCode}");
@@ -1196,6 +1219,21 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     AddField(sig_cls, "mSignature", "[B", 0);
     AddIntrinsic(sig_cls, "toByteArray", {}, "[B", kPublic, I_SignatureToByteArray);
     added->push_back("method Signature.toByteArray()");
+  }
+  VClass* signing_info = make("Landroid/content/pm/SigningInfo;", object, 8);
+  if (signing_info != nullptr) {
+    AddField(signing_info, "mSignatures", "[Landroid/content/pm/Signature;", 0);
+    AddIntrinsic(signing_info, "hasMultipleSigners", {}, "Z", kPublic,
+                 I_SigningHasMultipleSigners);
+    AddIntrinsic(signing_info, "getApkContentsSigners",
+                 {}, "[Landroid/content/pm/Signature;", kPublic,
+                 I_SigningApkContentsSigners);
+    AddIntrinsic(signing_info, "getSigningCertificateHistory",
+                 {}, "[Landroid/content/pm/Signature;", kPublic,
+                 I_SigningApkContentsSigners);
+    added->push_back(
+        "method SigningInfo.{hasMultipleSigners,getApkContentsSigners,"
+        "getSigningCertificateHistory}");
   }
   // android.content.pm.PackageManager（framework 内建已有类面：resolveContentProvider/
   // getResourcesForApplication；此处补身份查询面 getPackageInfo/getApplicationInfo。
@@ -1590,14 +1628,26 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   ctx->application_info = linker->AllocObject(ai);
   ctx->package_info = linker->AllocObject(pi);
   // 字段区清零（AllocObject 不保证清零；未写槽必须零值 = 合法 null/0）
-  if (ctx->application_info != nullptr) std::memset(ctx->application_info->field_data(), 0, 88);
-  if (ctx->package_info != nullptr) std::memset(ctx->package_info->field_data(), 0, 72);
+  if (ctx->application_info != nullptr) {
+    std::memset(ctx->application_info->field_data(), 0, 144);
+  }
+  if (ctx->package_info != nullptr) std::memset(ctx->package_info->field_data(), 0, 80);
   ctx->package_manager = linker->AllocObject(pm);
   ctx->system_context = linker->AllocObject(ci);
   // Context 服务桥（AOSP 同 PM 全 Context 可得）：Context.getPackageManager()
   // 基础面全局单例落点（ContextImpl 覆写仍虚分发优先）。ApplicationInfo 同口径。
   dexvm::runtime::SetContextPackageManager(ctx->package_manager);
   dexvm::runtime::SetContextApplicationInfo(ctx->application_info);
+  if (VClass* webview = linker->FindClass("Landroid/webkit/WebView;")) {
+    for (const auto& field : webview->static_fields) {
+      if (field.name == "sCurrentPackageInfo" &&
+          field.offset < webview->static_storage.size()) {
+        webview->static_storage[field.offset].ref =
+            reinterpret_cast<ObjHeader*>(ctx->package_info);
+        break;
+      }
+    }
+  }
   // ActivityInfo.applicationInfo（ComponentInfo@48）= 同源单例（AOSP
   // ComponentInfo.applicationInfo 恒非空；getActivityInfo 消费方直接取用）
   for (auto& kv : s_activity_registry) {
@@ -1674,6 +1724,11 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   }
   SetRef(ctx->package_info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
   SetRef(ctx->package_info, 8, reinterpret_cast<ObjHeader*>(ctx->application_info));
+  SetRef(ctx->application_info, 120,
+         reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
+  *reinterpret_cast<uint64_t*>(ctx->application_info->field_data() + 128) = 1;
+  SetRef(ctx->application_info, 136,
+         reinterpret_cast<ObjHeader*>(AllocStr(linker, data_dir)));
   {
     // PackageInfo.{firstInstallTime,lastUpdateTime} = APK 文件 mtime（毫秒；
     // 文件不可达 = 0）。CloudID/设备信息链按安装时间排序/去重消费。
@@ -1730,6 +1785,13 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
           uint64_t slot = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sig_obj));
           std::memcpy(sigs->data(), &slot, 8);
           SetRef(ctx->package_info, 16, reinterpret_cast<ObjHeader*>(sigs));
+          if (signing_info != nullptr) {
+            VObject* info = linker->AllocObject(signing_info);
+            if (info != nullptr) {
+              SetRef(info, 0, reinterpret_cast<ObjHeader*>(sigs));
+              SetRef(ctx->package_info, 72, reinterpret_cast<ObjHeader*>(info));
+            }
+          }
           added->push_back("value PackageInfo.signatures = [Signature(real APK cert, " +
                            std::to_string(cert.size()) + " bytes DER)]");
         }

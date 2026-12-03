@@ -3478,6 +3478,7 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(process, "myPid", {}, "I", stat, ProcessMyPid);
     AddIntrinsicMethod(process, "myTid", {}, "I", stat, ProcessMyTid);
     AddIntrinsicMethod(process, "myUid", {}, "I", stat, ProcessMyUid);
+    AddIntrinsicMethod(process, "getUidForPid", {"I"}, "I", stat, ProcessMyUid);
     AddIntrinsicMethod(process, "myUserHandle", {}, "Landroid/os/UserHandle;", stat,
                        ProcessMyUserHandle);
     // 线程优先级面：协程调度优先级由 GuestTask 承担（主线程 P1/后台 P2），
@@ -3486,6 +3487,105 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(process, "setThreadPriority", {"I"}, "V", stat, NoOp);
     AddIntrinsicMethod(process, "getThreadPriority", {"I"}, "I", stat, ReturnZeroInt);
     (void)process;
+  }
+  VClass* debug = MakeClass(linker, &all, "Landroid/os/Debug;", object, 0,
+                            pub | kAccFinal);
+  if (debug != nullptr) {
+    AddIntrinsicMethod(debug, "isDebuggerConnected", {}, "Z", stat, ReturnZeroInt);
+    AddIntrinsicMethod(debug, "waitingForDebugger", {}, "Z", stat, ReturnZeroInt);
+  }
+  VClass* webview =
+      MakeClass(linker, &all, "Landroid/webkit/WebView;", object, 0, pub);
+  if (webview != nullptr) {
+    AddStaticField(webview, "sCurrentPackageInfo",
+                   "Landroid/content/pm/PackageInfo;");
+    AddMethodSkeleton(webview, "<init>", {"Landroid/content/Context;"}, "V", ctor);
+    AddIntrinsicMethod(webview, "getCurrentWebViewPackage", {},
+                       "Landroid/content/pm/PackageInfo;", stat,
+                       WebViewCurrentPackage);
+  }
+  VClass* egl_display =
+      MakeClass(linker, &all, "Landroid/opengl/EGLDisplay;", object, 0, pub);
+  VClass* egl_surface =
+      MakeClass(linker, &all, "Landroid/opengl/EGLSurface;", object, 0, pub);
+  VClass* egl_context =
+      MakeClass(linker, &all, "Landroid/opengl/EGLContext;", object, 0, pub);
+  VClass* egl_config =
+      MakeClass(linker, &all, "Landroid/opengl/EGLConfig;", object, 0, pub);
+  VClass* egl14 = MakeClass(linker, &all, "Landroid/opengl/EGL14;", object, 0, pub);
+  if (egl14 != nullptr && egl_display != nullptr && egl_surface != nullptr &&
+      egl_context != nullptr && egl_config != nullptr) {
+    const struct {
+      const char* name;
+      int32_t value;
+    } constants[] = {
+        {"EGL_DEFAULT_DISPLAY", 0},
+        {"EGL_RENDERABLE_TYPE", 0x3040},
+        {"EGL_OPENGL_ES2_BIT", 4},
+        {"EGL_SURFACE_TYPE", 0x3033},
+        {"EGL_PBUFFER_BIT", 1},
+        {"EGL_RED_SIZE", 0x3024},
+        {"EGL_GREEN_SIZE", 0x3023},
+        {"EGL_BLUE_SIZE", 0x3022},
+        {"EGL_ALPHA_SIZE", 0x3021},
+        {"EGL_NONE", 0x3038},
+        {"EGL_WIDTH", 0x3057},
+        {"EGL_HEIGHT", 0x3056},
+        {"EGL_CONTEXT_CLIENT_VERSION", 0x3098},
+    };
+    for (const auto& item : constants) {
+      AddStaticField(egl14, item.name, "I");
+      egl14->static_storage.back().i = item.value;
+    }
+    AddStaticField(egl14, "EGL_NO_DISPLAY", "Landroid/opengl/EGLDisplay;");
+    AddStaticField(egl14, "EGL_NO_SURFACE", "Landroid/opengl/EGLSurface;");
+    AddStaticField(egl14, "EGL_NO_CONTEXT", "Landroid/opengl/EGLContext;");
+    AddIntrinsicMethod(egl14, "eglGetDisplay", {"I"},
+                       "Landroid/opengl/EGLDisplay;", stat, ReturnZeroInt);
+    AddIntrinsicMethod(egl14, "eglInitialize",
+                       {"Landroid/opengl/EGLDisplay;", "[I", "I", "[I", "I"},
+                       "Z", stat, ReturnZeroInt);
+    AddIntrinsicMethod(egl14, "eglChooseConfig",
+                       {"Landroid/opengl/EGLDisplay;", "[I", "I",
+                        "[Landroid/opengl/EGLConfig;", "I", "I", "[I", "I"},
+                       "Z", stat, ReturnZeroInt);
+    AddIntrinsicMethod(egl14, "eglCreatePbufferSurface",
+                       {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLConfig;",
+                        "[I", "I"},
+                       "Landroid/opengl/EGLSurface;", stat, ReturnZeroInt);
+    AddIntrinsicMethod(egl14, "eglCreateContext",
+                       {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLConfig;",
+                        "Landroid/opengl/EGLContext;", "[I", "I"},
+                       "Landroid/opengl/EGLContext;", stat, ReturnZeroInt);
+    AddIntrinsicMethod(egl14, "eglMakeCurrent",
+                       {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLSurface;",
+                        "Landroid/opengl/EGLSurface;", "Landroid/opengl/EGLContext;"},
+                       "Z", stat, ReturnZeroInt);
+    AddIntrinsicMethod(egl14, "eglDestroyContext",
+                       {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLContext;"},
+                       "Z", stat, ReturnZeroInt);
+    AddIntrinsicMethod(egl14, "eglDestroySurface",
+                       {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLSurface;"},
+                       "Z", stat, ReturnZeroInt);
+    AddIntrinsicMethod(egl14, "eglTerminate", {"Landroid/opengl/EGLDisplay;"},
+                       "Z", stat, ReturnZeroInt);
+  }
+  VClass* gles20 = MakeClass(linker, &all, "Landroid/opengl/GLES20;", object, 0, pub);
+  if (gles20 != nullptr) {
+    const struct {
+      const char* name;
+      int32_t value;
+    } gl_constants[] = {
+        {"GL_VENDOR", 0x1F00},
+        {"GL_RENDERER", 0x1F01},
+        {"GL_VERSION", 0x1F02},
+    };
+    for (const auto& item : gl_constants) {
+      AddStaticField(gles20, item.name, "I");
+      gles20->static_storage.back().i = item.value;
+    }
+    AddIntrinsicMethod(gles20, "glGetString", {"I"}, "Ljava/lang/String;", stat,
+                       ReturnNull);
   }
   VClass* uh = MakeClass(linker, &all, "Landroid/os/UserHandle;", object, 8, pub);
   if (uh != nullptr) {
@@ -3503,11 +3603,64 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(sys_clock, "sleep", {"J"}, "V", stat, SCSleep);
   }
 
-  // android.system.Os / ErrnoException（考卷链 Os.readlink 探测面；真实 syscall）
+  // android.system.StructStat / Os / ErrnoException（真实 syscall 投影面）。
+  VClass* struct_stat =
+      MakeClass(linker, &all, "Landroid/system/StructStat;", object, 112,
+                pub | kAccFinal);
+  if (struct_stat != nullptr) {
+    AddInstanceField(struct_stat, "st_dev", "J", 0);
+    AddInstanceField(struct_stat, "st_ino", "J", 8);
+    AddInstanceField(struct_stat, "st_mode", "I", 16);
+    AddInstanceField(struct_stat, "st_nlink", "J", 24);
+    AddInstanceField(struct_stat, "st_uid", "I", 32);
+    AddInstanceField(struct_stat, "st_gid", "I", 40);
+    AddInstanceField(struct_stat, "st_rdev", "J", 48);
+    AddInstanceField(struct_stat, "st_size", "J", 56);
+    AddInstanceField(struct_stat, "st_blksize", "J", 64);
+    AddInstanceField(struct_stat, "st_blocks", "J", 72);
+    AddInstanceField(struct_stat, "st_atime", "J", 80);
+    AddInstanceField(struct_stat, "st_mtime", "J", 88);
+    AddInstanceField(struct_stat, "st_ctime", "J", 96);
+    AddMethodSkeleton(struct_stat, "<init>", {}, "V", ctor);
+  }
+  VClass* struct_utsname =
+      MakeClass(linker, &all, "Landroid/system/StructUtsname;", object, 40,
+                pub | kAccFinal);
+  if (struct_utsname != nullptr) {
+    AddInstanceField(struct_utsname, "sysname", "Ljava/lang/String;", 0);
+    AddInstanceField(struct_utsname, "nodename", "Ljava/lang/String;", 8);
+    AddInstanceField(struct_utsname, "release", "Ljava/lang/String;", 16);
+    AddInstanceField(struct_utsname, "version", "Ljava/lang/String;", 24);
+    AddInstanceField(struct_utsname, "machine", "Ljava/lang/String;", 32);
+    AddMethodSkeleton(struct_utsname, "<init>", {}, "V", ctor);
+  }
+  VClass* os_constants =
+      MakeClass(linker, &all, "Landroid/system/OsConstants;", object, 0,
+                pub | kAccFinal);
+  if (os_constants != nullptr) {
+    AddStaticField(os_constants, "_SC_NPROCESSORS_CONF", "I");
+    AddStaticField(os_constants, "_SC_NPROCESSORS_ONLN", "I");
+    AddStaticField(os_constants, "_SC_PAGESIZE", "I");
+    AddStaticField(os_constants, "R_OK", "I");
+    os_constants->static_storage[0].i = 100;
+    os_constants->static_storage[1].i = 101;
+    os_constants->static_storage[2].i = 102;
+    os_constants->static_storage[3].i = 4;
+  }
   VClass* os_cls = MakeClass(linker, &all, "Landroid/system/Os;", object, 0, pub | kAccFinal);
   if (os_cls != nullptr) {
     AddIntrinsicMethod(os_cls, "readlink", {"Ljava/lang/String;"}, "Ljava/lang/String;", stat,
                        OsReadlink);
+    AddIntrinsicMethod(os_cls, "lstat", {"Ljava/lang/String;"},
+                       "Landroid/system/StructStat;", stat, OsLstat);
+    AddIntrinsicMethod(os_cls, "stat", {"Ljava/lang/String;"},
+                       "Landroid/system/StructStat;", stat, OsLstat);
+    AddIntrinsicMethod(os_cls, "getxattr",
+                       {"Ljava/lang/String;", "Ljava/lang/String;"}, "[B", stat,
+                       OsGetxattr);
+    AddIntrinsicMethod(os_cls, "uname", {}, "Landroid/system/StructUtsname;", stat,
+                       OsUname);
+    AddIntrinsicMethod(os_cls, "sysconf", {"I"}, "J", stat, OsSysconf);
     AddIntrinsicMethod(os_cls, "getpid", {}, "I", stat, OsMyPid);
     AddIntrinsicMethod(os_cls, "getuid", {}, "I", stat, OsMyUid);
     AddIntrinsicMethod(os_cls, "geteuid", {}, "I", stat, OsMyUid);

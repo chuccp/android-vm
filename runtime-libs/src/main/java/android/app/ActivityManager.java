@@ -44,6 +44,13 @@ public class ActivityManager {
     public ActivityManager() {
     }
 
+    public static void getMyMemoryState(RunningAppProcessInfo outState) {
+        if (outState == null) return;
+        outState.pid = android.os.Process.myPid();
+        outState.uid = android.os.Process.myUid();
+        outState.importance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+    }
+
     /** API 19+ 的低内存设备判据（VM 环境恒 false，走常规 WAL 分支）。 */
     public boolean isLowRamDevice() {
         return false;

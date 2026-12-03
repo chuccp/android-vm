@@ -28,6 +28,14 @@ public class Binder implements IBinder {
         return android.os.Process.myUid();
     }
 
+    public static int getCallingWorkSourceUid() {
+        return getCallingUid();
+    }
+
+    public static UserHandle getCallingUserHandle() {
+        return Process.myUserHandle();
+    }
+
     public static long clearCallingIdentity() {
         return ((long) getCallingUid() << 32) | (getCallingPid() & 0xFFFFFFFFL);
     }

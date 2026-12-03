@@ -966,13 +966,15 @@ std::shared_mutex g_profile_gate;
 
 struct MethodProfileGuard {
   VMethod* prev = nullptr;
+  bool active = false;
   explicit MethodProfileGuard(VMethod* m) {
     if (g_method_profile_on.load(std::memory_order_relaxed)) {
+      active = true;
       prev = g_current_method.exchange(m, std::memory_order_relaxed);
     }
   }
   ~MethodProfileGuard() {
-    if (prev != nullptr) g_current_method.store(prev, std::memory_order_relaxed);
+    if (active) g_current_method.store(prev, std::memory_order_relaxed);
   }
 };
 }  // namespace

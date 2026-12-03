@@ -742,12 +742,13 @@ Value StrIndexOfChar(VMState& state, VObject* self, const Value* args, size_t n,
   (void)state; (void)ok;
   Value r{};
   r.i = -1;
-  std::u16string me = CopyChars(AsString(self));
+  const VString* me = AsString(self);
   int32_t ch = args[0].i & 0xFFFF;
   int32_t from = n >= 2 ? args[1].i : 0;
   if (from < 0) from = 0;
-  for (int32_t i = from; i < static_cast<int32_t>(me.size()); i++) {
-    if (me[static_cast<size_t>(i)] == ch) {
+  if (from > me->length) return r;
+  for (int32_t i = from; i < me->length; i++) {
+    if (me->chars()[i] == ch) {
       r.i = i;
       return r;
     }
@@ -763,13 +764,20 @@ Value StrIndexOfStr(VMState& state, VObject* self, const Value* args, size_t n, 
     *ok = false;
     return Value{};
   }
-  std::u16string me = CopyChars(AsString(self));
-  std::u16string needle = CopyChars(AsString(args[0].ref));
+  const VString* me = AsString(self);
+  const VString* needle = AsString(args[0].ref);
   int32_t from = n >= 2 ? args[1].i : 0;
   if (from < 0) from = 0;
-  if (from > static_cast<int32_t>(me.size())) return r;
-  size_t pos = me.find(needle, static_cast<size_t>(from));
-  r.i = pos == std::u16string::npos ? -1 : static_cast<int32_t>(pos);
+  if (from > me->length) return r;
+  if (needle->length == 0) {
+    r.i = from;
+    return r;
+  }
+  const uint16_t* first = me->chars() + from;
+  const uint16_t* last = me->chars() + me->length;
+  const uint16_t* found = std::search(first, last, needle->chars(),
+                                      needle->chars() + needle->length);
+  if (found != last) r.i = static_cast<int32_t>(found - me->chars());
   return r;
 }
 
@@ -777,12 +785,12 @@ Value StrLastIndexOfChar(VMState& state, VObject* self, const Value* args, size_
   (void)state; (void)ok;
   Value r{};
   r.i = -1;
-  std::u16string me = CopyChars(AsString(self));
+  const VString* me = AsString(self);
   int32_t ch = args[0].i & 0xFFFF;
-  int32_t from = n >= 2 ? args[1].i : static_cast<int32_t>(me.size()) - 1;
-  if (from > static_cast<int32_t>(me.size()) - 1) from = static_cast<int32_t>(me.size()) - 1;
+  int32_t from = n >= 2 ? args[1].i : me->length - 1;
+  if (from > me->length - 1) from = me->length - 1;
   for (int32_t i = from; i >= 0; i--) {
-    if (me[static_cast<size_t>(i)] == ch) {
+    if (me->chars()[i] == ch) {
       r.i = i;
       return r;
     }
@@ -798,13 +806,18 @@ Value StrLastIndexOfStr(VMState& state, VObject* self, const Value* args, size_t
     *ok = false;
     return Value{};
   }
-  std::u16string me = CopyChars(AsString(self));
-  std::u16string needle = CopyChars(AsString(args[0].ref));
-  int32_t from = n >= 2 ? args[1].i : static_cast<int32_t>(me.size());
-  if (from > static_cast<int32_t>(me.size())) from = static_cast<int32_t>(me.size());
+  const VString* me = AsString(self);
+  const VString* needle = AsString(args[0].ref);
+  int32_t from = n >= 2 ? args[1].i : me->length;
+  if (from > me->length) from = me->length;
+  if (needle->length == 0) {
+    r.i = from;
+    return r;
+  }
+  if (from > me->length - needle->length) from = me->length - needle->length;
   for (int32_t i = from; i >= 0; i--) {
-    if (static_cast<size_t>(i) + needle.size() <= me.size() &&
-        me.compare(static_cast<size_t>(i), needle.size(), needle) == 0) {
+    if (std::equal(needle->chars(), needle->chars() + needle->length,
+                   me->chars() + i)) {
       r.i = i;
       return r;
     }
@@ -871,10 +884,13 @@ Value StrSubstring1(VMState& state, VObject* self, const Value* args, size_t n, 
     *ok = false;
     return Value{};
   }
-  return MakeStr(state, CopyChars(s).substr(static_cast<size_t>(begin)), ok);
+  if (begin == s->length) return MakeStr(state, std::u16string(), ok);
+  return MakeStr(state,
+                 std::u16string(s->chars() + begin, s->chars() + s->length), ok);
 }
 
 Value StrSubstring2(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value r{};
   VString* s = AsString(self);
   int32_t begin = n >= 1 ? args[0].i : 0;
   int32_t end = n >= 2 ? args[1].i : 0;
@@ -885,9 +901,12 @@ Value StrSubstring2(VMState& state, VObject* self, const Value* args, size_t n, 
     *ok = false;
     return Value{};
   }
-  return MakeStr(state, CopyChars(s).substr(static_cast<size_t>(begin),
-                                            static_cast<size_t>(end - begin)),
-                 ok);
+  if (begin == 0 && end == s->length) {
+    r.ref = reinterpret_cast<ObjHeader*>(s);
+    return r;
+  }
+  return MakeStr(state,
+                 std::u16string(s->chars() + begin, s->chars() + end), ok);
 }
 
 Value StrSubSequence(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -2202,12 +2221,125 @@ Value ObjClone(VMState& state, VObject* self, const Value* args, size_t n, bool*
 // §31.7：String 是 A 档 VM 接缝类（builtin），split 为小面委托——regex 引擎语义
 // 全在 lib（runtime.dex java.util.regex.Pattern 纯 Java）；本节只做派发转发。
 namespace {
+bool IsJavaRegexMeta(char16_t c) {
+  constexpr std::u16string_view kMeta = u".$|()[{^?*+\\";
+  return kMeta.find(c) != std::u16string_view::npos;
+}
+
+bool IsJavaSimpleSpace(char16_t c) {
+  return c == u' ' || c == u'\t' || c == u'\n' || c == u'\v' || c == u'\f' ||
+         c == u'\r';
+}
+
+Value MakeSplitArray(VMState& state,
+                     const std::vector<std::pair<int32_t, int32_t>>& ranges,
+                     VString* source, bool* ok) {
+  VClass* string_cls = state.linker->FindClass("Ljava/lang/String;");
+  VClass* array_cls =
+      string_cls != nullptr ? state.linker->FindArrayClass(string_cls) : nullptr;
+  VArray* result = array_cls != nullptr
+                       ? state.linker->AllocArray(
+                             array_cls, static_cast<int32_t>(ranges.size()))
+                       : nullptr;
+  Value r{};
+  if (result == nullptr) {
+    ThrowOOM(state, "String.split result");
+    *ok = false;
+    return r;
+  }
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    const auto [begin, end] = ranges[i];
+    VString* piece = state.linker->AllocString(
+        std::u16string_view(reinterpret_cast<const char16_t*>(source->chars() + begin),
+                            static_cast<size_t>(end - begin)));
+    if (piece == nullptr) {
+      ThrowOOM(state, "String.split element");
+      *ok = false;
+      return Value{};
+    }
+    ObjHeader* ref = reinterpret_cast<ObjHeader*>(piece);
+    std::memcpy(result->data() + i * 8, &ref, sizeof(ref));
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(result);
+  return r;
+}
+
+bool TryFastSplit(VMState& state, VObject* self, const Value* args, size_t n,
+                  bool has_limit, Value* result, bool* ok) {
+  if (n < 1 || args[0].ref == nullptr) return false;
+  VString* source = AsString(self);
+  VString* regex = AsString(args[0].ref);
+  const int32_t limit = has_limit && n >= 2 ? args[1].i : 0;
+  if (source->length == 0) {
+    *result = MakeSplitArray(state, {{0, 0}}, source, ok);
+    return *ok;
+  }
+  if (limit == 1) {
+    *result = MakeSplitArray(state, {{0, source->length}}, source, ok);
+    return *ok;
+  }
+
+  bool whitespace_run = regex->length == 3 && regex->chars()[0] == u'\\' &&
+                        regex->chars()[1] == u's' && regex->chars()[2] == u'+';
+  char16_t delimiter = 0;
+  bool literal = false;
+  if (regex->length == 1 && !IsJavaRegexMeta(regex->chars()[0])) {
+    delimiter = regex->chars()[0];
+    literal = true;
+  } else if (regex->length == 2 && regex->chars()[0] == u'\\' &&
+             !std::isalnum(static_cast<unsigned char>(regex->chars()[1]))) {
+    delimiter = regex->chars()[1];
+    literal = true;
+  }
+  if (!literal && !whitespace_run) return false;
+
+  std::vector<std::pair<int32_t, int32_t>> ranges;
+  auto add_range = [&](int32_t begin, int32_t end) {
+    ranges.emplace_back(begin, end);
+  };
+  int32_t start = 0;
+  int32_t cursor = 0;
+  while (cursor < source->length) {
+    bool hit = literal ? source->chars()[cursor] == delimiter
+                       : IsJavaSimpleSpace(source->chars()[cursor]);
+    if (!hit) {
+      cursor++;
+      continue;
+    }
+    add_range(start, cursor);
+    if (whitespace_run) {
+      while (cursor < source->length && IsJavaSimpleSpace(source->chars()[cursor])) cursor++;
+    } else {
+      cursor++;
+    }
+    start = cursor;
+    if (limit > 0 && static_cast<int32_t>(ranges.size()) == limit - 1) {
+      add_range(start, source->length);
+      *result = MakeSplitArray(state, ranges, source, ok);
+      return *ok;
+    }
+  }
+  add_range(start, source->length);
+  if (limit == 0) {
+    while (!ranges.empty() && ranges.back().first == ranges.back().second) {
+      ranges.pop_back();
+    }
+  }
+  *result = MakeSplitArray(state, ranges, source, ok);
+  return *ok;
+}
+
 bool StrSplitImpl(VMState& state, VObject* self, const Value* args, size_t n, bool has_limit,
                   Value* result) {
   if (n < 1 || args[0].ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "split: regex == null");
     return false;
   }
+  bool fast_ok = true;
+  if (TryFastSplit(state, self, args, n, has_limit, result, &fast_ok)) {
+    return true;
+  }
+  if (!fast_ok) return false;
   VClass* pat_cls = state.linker->FindClass("Ljava/util/regex/Pattern;");
   if (pat_cls == nullptr || !CheckClassDefinition(state, pat_cls) ||
       !state.linker->InitializeClass(pat_cls, &state)) {

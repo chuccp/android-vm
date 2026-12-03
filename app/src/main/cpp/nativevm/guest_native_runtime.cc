@@ -2746,6 +2746,19 @@ NativeCallResult GuestNativeRuntime::CallAddress(
   result.last_pc = run.last_pc;
   result.error = std::move(run.error);
   result.termination = run.termination;
+  if (!result.ok) {
+    uint32_t instruction = 0;
+    const bool read = address_space_.ReadU32(run.last_pc, &instruction);
+#if defined(__ANDROID__)
+    __android_log_print(
+        ANDROID_LOG_INFO, "DexVmNative",
+        "guest call failed pc=%llx insn=%08x read=%d steps=%llu: %s",
+        static_cast<unsigned long long>(run.last_pc), instruction, read ? 1 : 0,
+        static_cast<unsigned long long>(run.steps), run.error.c_str());
+#else
+    (void)read;
+#endif
+  }
   return result;
 }
 

@@ -58,8 +58,13 @@ Host
   native 指令。
 - 常驻会话现在会排空运行期 `startActivity` 请求；新 Activity 完成
   `onCreate -> onResume -> onPostResume` 和首帧后，UI 桥以全量快照重基线。
+- `HookProbeActivity` 的完整 BDMS/VirtualBox/NPTH 风格检测已能在 VM 内跑完并
+  展示逐项结果；当前设备实测 Activity 提交约 3.2-3.6 秒。
 - Guest 运行页提供宿主侧浮窗日志：实时显示 VM 阶段，错误态高亮，可收起；
   Activity 切换期间显示明确的启动等待层。
+- `String.split` 对换行、单字符、转义标点和 `\\s+` 提供通用快路径；复杂模式
+  仍走 RE2J。`String.indexOf`/`substring` 改为范围拷贝，避免扫描 `/proc`
+  时反复复制整段文本。
 
 ## 3. Guest Native VM 能力
 

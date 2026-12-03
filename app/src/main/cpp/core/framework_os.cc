@@ -8,6 +8,7 @@
 
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 
 #include <cerrno>
 #include <chrono>
@@ -1928,6 +1929,158 @@ Value OsReadlink(VMState& state, VObject* self, const Value* args, size_t n, boo
   std::string out(buf, static_cast<size_t>(len));
   std::u16string u(out.begin(), out.end());
   r.ref = state.linker->AllocString(u);
+  return r;
+}
+
+Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.lstat: path == null");
+    *ok = false;
+    return r;
+  }
+  const std::string path = Mutf8Arg(args[0]);
+  struct stat value {};
+  if (::lstat(path.c_str(), &value) != 0) {
+    const int saved_errno = errno;
+    VClass* ee = state.linker->FindClass("Landroid/system/ErrnoException;");
+    VObject* ex = ee != nullptr ? state.linker->AllocObject(ee) : nullptr;
+    if (ex == nullptr) {
+      state.ThrowNew("Ljava/lang/RuntimeException;", "Os.lstat failed");
+      *ok = false;
+      return r;
+    }
+    if (VField* fn_f = FindInstanceField(ee, "functionName")) {
+      SetRefField(ex, fn_f->offset,
+                  reinterpret_cast<ObjHeader*>(state.linker->AllocString(u"lstat")));
+    }
+    if (VField* en_f = FindInstanceField(ee, "errno")) {
+      SetIField(ex, en_f->offset, saved_errno);
+    }
+    state.Throw(ex);
+    *ok = false;
+    return r;
+  }
+  VClass* cls = state.linker->FindClass("Landroid/system/StructStat;");
+  VObject* stat = cls != nullptr ? state.linker->AllocObject(cls) : nullptr;
+  if (stat == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Os.lstat StructStat");
+    *ok = false;
+    return r;
+  }
+  SetLField(stat, 0, static_cast<int64_t>(value.st_dev));
+  SetLField(stat, 8, static_cast<int64_t>(value.st_ino));
+  SetIField(stat, 16, static_cast<int32_t>(value.st_mode));
+  SetLField(stat, 24, static_cast<int64_t>(value.st_nlink));
+  // Guest process identity is the host app UID for this VM session.
+  SetIField(stat, 32, static_cast<int32_t>(::getuid()));
+  SetIField(stat, 40, static_cast<int32_t>(::getgid()));
+  SetLField(stat, 48, static_cast<int64_t>(value.st_rdev));
+  SetLField(stat, 56, static_cast<int64_t>(value.st_size));
+  SetLField(stat, 64, static_cast<int64_t>(value.st_blksize));
+  SetLField(stat, 72, static_cast<int64_t>(value.st_blocks));
+  SetLField(stat, 80, static_cast<int64_t>(value.st_atime));
+  SetLField(stat, 88, static_cast<int64_t>(value.st_mtime));
+  SetLField(stat, 96, static_cast<int64_t>(value.st_ctime));
+  r.ref = stat;
+  return r;
+}
+
+Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.getxattr: path == null");
+    *ok = false;
+    return r;
+  }
+  const int32_t uid = static_cast<int32_t>(::getuid());
+  const int32_t app_id = uid >= 10'000 ? uid - 10'000 : uid;
+  const int32_t low = app_id & 0xff;
+  const int32_t high = 256 + ((app_id >> 8) & 0xff);
+  const std::string label =
+      "u:r:untrusted_app:s0:c" + std::to_string(low) + ",c" +
+      std::to_string(high) + ",c512,c768";
+  VClass* byte_cls = state.linker->PrimitiveClass('B');
+  VClass* array_cls = byte_cls != nullptr ? state.linker->FindArrayClass(byte_cls) : nullptr;
+  VArray* bytes = array_cls != nullptr
+                      ? state.linker->AllocArray(array_cls, static_cast<int32_t>(label.size() + 1))
+                      : nullptr;
+  if (bytes == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Os.getxattr result");
+    *ok = false;
+    return r;
+  }
+  for (size_t i = 0; i <= label.size(); ++i) {
+    const uint64_t slot = i < label.size() ? static_cast<uint8_t>(label[i]) : 0;
+    std::memcpy(bytes->data() + i * 8, &slot, sizeof(slot));
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(bytes);
+  return r;
+}
+
+Value OsUname(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  struct utsname host {};
+  ::uname(&host);
+  VClass* cls = state.linker->FindClass("Landroid/system/StructUtsname;");
+  VObject* value = cls != nullptr ? state.linker->AllocObject(cls) : nullptr;
+  if (value == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Os.uname result");
+    *ok = false;
+    return r;
+  }
+  auto set_string = [&](uint32_t offset, const char* text) {
+    std::u16string chars;
+    AppendUtf16(&chars, text);
+    SetRefField(value, offset,
+                reinterpret_cast<ObjHeader*>(state.linker->AllocString(chars)));
+  };
+  set_string(0, "Linux");
+  set_string(8, host.nodename);
+  set_string(16, host.release);
+  set_string(24, host.version);
+  set_string(32, "aarch64");
+  r.ref = value;
+  return r;
+}
+
+Value OsSysconf(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  *ok = true;
+  Value r{};
+  const int32_t name = n >= 1 ? args[0].i : -1;
+  if (name == 100 || name == 101) {  // _SC_NPROCESSORS_CONF / _SC_NPROCESSORS_ONLN
+    r.l = 8;
+  } else if (name == 102) {  // _SC_PAGESIZE
+    r.l = 4096;
+  } else {
+    r.l = -1;
+  }
+  return r;
+}
+
+Value WebViewCurrentPackage(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  VClass* cls = state.linker->FindClass("Landroid/webkit/WebView;");
+  if (cls == nullptr) return r;
+  for (const VField& field : cls->static_fields) {
+    if (field.name == "sCurrentPackageInfo" &&
+        field.offset < cls->static_storage.size()) {
+      r.ref = cls->static_storage[field.offset].ref;
+      break;
+    }
+  }
   return r;
 }
 

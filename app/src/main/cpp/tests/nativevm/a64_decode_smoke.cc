@@ -103,6 +103,60 @@ int main() {
 
   pass &= Check(
       WriteProgram(&memory, base, {
+          0x52800068u,  // mov w8, #3
+          0x528000E9u,  // mov w9, #7
+          0x1B097D00u,  // madd w0, w8, w9, wzr
+          0xD65F03C0u,  // ret
+      }),
+      "integer multiply-add fixture written");
+  A64CallResult madd = cpu.Call(base, {});
+  pass &= Check(madd.ok && madd.value == 21,
+                "MADD executes 32-bit multiply-add");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x52800061u,  // mov w1, #3
+          0x528000E8u,  // mov w8, #7
+          0x9BA87C28u,  // umaddl x8, w1, w8, xzr
+          0xAA0803E0u,  // mov x0, x8
+          0xD65F03C0u,  // ret
+      }),
+      "unsigned widening multiply-add fixture written");
+  A64CallResult umaddl = cpu.Call(base, {});
+  if (!umaddl.ok || umaddl.value != 21) {
+    std::cerr << "umaddl: ok=" << umaddl.ok << " value=" << umaddl.value
+              << " error=" << umaddl.error << "\n";
+  }
+  pass &= Check(umaddl.ok && umaddl.value == 21,
+                "UMADDL executes unsigned widening multiply-add");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0xD28000E9u,  // mov x9, #7
+          0x9AC90809u,  // udiv x9, x0, x9
+          0xAA0903E0u,  // mov x0, x9
+          0xD65F03C0u,  // ret
+      }),
+      "unsigned divide fixture written");
+  A64CallResult udiv = cpu.Call(base, {42});
+  pass &= Check(udiv.ok && udiv.value == 6,
+                "UDIV executes 64-bit unsigned division");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0xD2800028u,  // mov x8, #1
+          0xD280006Au,  // mov x10, #3
+          0xB37FF948u,  // bfi x8, x10, #1, #63
+          0xAA0803E0u,  // mov x0, x8
+          0xD65F03C0u,  // ret
+      }),
+      "bitfield insert fixture written");
+  A64CallResult bfi = cpu.Call(base, {});
+  pass &= Check(bfi.ok && bfi.value == 7,
+                "BFI inserts a masked bitfield");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
           0xB204C7E8u,  // orr x8, xzr, #0x3030303030303030
           0xAA0803E0u,  // mov x0, x8
           0xD65F03C0u,  // ret
