@@ -332,6 +332,70 @@ bool LifecycleDriver::Instantiate(const std::string& class_name, VObject** out) 
   return true;
 }
 
+bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* intent,
+                                     VObject** out) {
+  auto step_t = std::chrono::steady_clock::now();
+  auto mark = [&](const char* step) {
+    auto now = std::chrono::steady_clock::now();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - step_t).count();
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmProgress",
+                        "launch step %s %lld ms", step, static_cast<long long>(ms));
+#endif
+    step_t = now;
+  };
+  if (activity_ != nullptr) {
+    CallVirtualOn(activity_, "onPause", {}, "V", nullptr, 0, nullptr);
+    CallVirtualOn(activity_, "onStop", {}, "V", nullptr, 0, nullptr);
+  }
+  mark("old.pause.stop");
+
+  VObject* next_activity = nullptr;
+  if (!Instantiate(class_name, &next_activity)) return false;
+  mark("instantiate");
+  if (VField* intent_f = FindInstanceField(next_activity->klass, "mIntent")) {
+    SetRefField(next_activity, intent_f->offset, intent);
+  }
+  Value attach_args[4] = {};
+  attach_args[0].ref = base_context_;
+  attach_args[1].ref = activity_thread_;
+  attach_args[2].ref = instrumentation_;
+  attach_args[3].ref = intent;
+  if (!CallVirtualOn(next_activity, "attach",
+                     {"Landroid/content/Context;", "Landroid/app/ActivityThread;",
+                      "Landroid/app/Instrumentation;", "Landroid/content/Intent;"},
+                     "V", attach_args, 4, nullptr)) {
+    return false;
+  }
+  mark("attach");
+  Value create_arg[1] = {};
+  if (!CallVirtualOn(next_activity, "onCreate", {"Landroid/os/Bundle;"}, "V",
+                     create_arg, 1, nullptr)) {
+    return false;
+  }
+  mark("onCreate");
+  if (!CallVirtualOn(next_activity, "onStart", {}, "V", nullptr, 0, nullptr)) {
+    return false;
+  }
+  mark("onStart");
+  Value post_create_arg[1] = {};
+  if (!CallVirtualOn(next_activity, "onPostCreate", {"Landroid/os/Bundle;"}, "V",
+                     post_create_arg, 1, nullptr)) {
+    return false;
+  }
+  mark("onPostCreate");
+  if (!CallVirtualOn(next_activity, "onResume", {}, "V", nullptr, 0, nullptr)) {
+    return false;
+  }
+  mark("onResume");
+  if (!CallVirtualOn(next_activity, "onPostResume", {}, "V", nullptr, 0, nullptr)) {
+    return false;
+  }
+  mark("onPostResume");
+  *out = next_activity;
+  return true;
+}
+
 // AOSP ProviderInfo 装配：manifest ProviderEntry -> 真实实例（字段面 =
 // framework_builtins ProviderInfo；值语义 = AOSP ProviderInfo/PackageItemInfo/
 // ComponentInfo 公开字段）。authority 保留 ';'-多值原串（AOSP ContentProvider
@@ -747,79 +811,14 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
                                                      &launch_intent)) {
         break;
       }
-      VObject* next_activity = nullptr;
       const std::string tag = "activity.launch[" +
                               dexvm::session::DescriptorToDot(launch_cls) + "]";
+      VObject* next_activity = nullptr;
       if (!phase(tag, [&](std::string* reason) {
-            auto step_t = std::chrono::steady_clock::now();
-            auto mark = [&](const char* step) {
-              auto now = std::chrono::steady_clock::now();
-              auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - step_t)
-                            .count();
-#if defined(__ANDROID__)
-              __android_log_print(ANDROID_LOG_INFO, "DexVmProgress",
-                                  "launch step %s %lld ms", step,
-                                  static_cast<long long>(ms));
-#endif
-              step_t = now;
-            };
-            // 旧 Activity 退前台（AOSP onPause -> onStop）
-            if (activity_ != nullptr) {
-              CallVirtualOn(activity_, "onPause", {}, "V", nullptr, 0, nullptr);
-              CallVirtualOn(activity_, "onStop", {}, "V", nullptr, 0, nullptr);
-            }
-            mark("old.pause.stop");
-            if (!Instantiate(launch_cls, &next_activity)) {
+            if (!LaunchActivity(launch_cls, launch_intent, &next_activity)) {
               *reason = error_;
               return false;
             }
-            mark("instantiate");
-            VField* intent_f = FindInstanceField(next_activity->klass, "mIntent");
-            if (intent_f != nullptr) {
-              SetRefField(next_activity, intent_f->offset, launch_intent);
-            }
-            Value attach_args[4] = {};
-            attach_args[0].ref = base_context_;
-            attach_args[1].ref = activity_thread_;
-            attach_args[2].ref = instrumentation_;
-            attach_args[3].ref = launch_intent;
-            if (!CallVirtualOn(next_activity, "attach",
-                               {"Landroid/content/Context;", "Landroid/app/ActivityThread;",
-                                "Landroid/app/Instrumentation;", "Landroid/content/Intent;"},
-                               "V", attach_args, 4, nullptr)) {
-              *reason = error_;
-              return false;
-            }
-            mark("attach");
-            Value bundle_arg[1] = {};
-            if (!CallVirtualOn(next_activity, "onCreate", {"Landroid/os/Bundle;"}, "V",
-                               bundle_arg, 1, nullptr)) {
-              *reason = error_;
-              return false;
-            }
-            mark("onCreate");
-            Value post_create_arg[1] = {};
-            if (!CallVirtualOn(next_activity, "onStart", {}, "V", nullptr, 0, nullptr)) {
-              *reason = error_;
-              return false;
-            }
-            mark("onStart");
-            if (!CallVirtualOn(next_activity, "onPostCreate", {"Landroid/os/Bundle;"}, "V",
-                               post_create_arg, 1, nullptr)) {
-              *reason = error_;
-              return false;
-            }
-            mark("onPostCreate");
-            if (!CallVirtualOn(next_activity, "onResume", {}, "V", nullptr, 0, nullptr)) {
-              *reason = error_;
-              return false;
-            }
-            mark("onResume");
-            if (!CallVirtualOn(next_activity, "onPostResume", {}, "V", nullptr, 0, nullptr)) {
-              *reason = error_;
-              return false;
-            }
-            mark("onPostResume");
             return true;
           })) {
         return false;
@@ -846,6 +845,63 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
   }
 
   return true;
+}
+
+bool LifecycleDriver::ResumePendingActivities() {
+  bool launched = false;
+  auto run_phase = [this](const std::string& name,
+                          const std::function<bool(std::string*)>& fn) {
+    PhaseRecord rec;
+    rec.name = name;
+    if (observer_) observer_(name, true, nullptr);
+    auto started = std::chrono::steady_clock::now();
+    rec.ok = fn(&rec.error);
+    rec.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - started).count();
+    phases_.push_back(rec);
+    if (observer_) observer_(name, false, &phases_.back());
+    if (!rec.ok) {
+      error_ = name + ": " + rec.error;
+      ok_ = false;
+    }
+    return rec.ok;
+  };
+
+  for (int guard = 0; guard < 8; guard++) {
+    std::string launch_pkg;
+    std::string launch_cls;
+    ObjHeader* launch_intent = nullptr;
+    if (!dexvm::runtime::TakePendingActivityLaunch(
+            &launch_pkg, &launch_cls, &launch_intent)) {
+      break;
+    }
+    VObject* next_activity = nullptr;
+    const std::string tag = "activity.resume[" +
+                            dexvm::session::DescriptorToDot(launch_cls) + "]";
+    if (!run_phase(tag, [&](std::string* reason) {
+          if (!LaunchActivity(launch_cls, launch_intent, &next_activity)) {
+            *reason = error_;
+            return false;
+          }
+          return true;
+        })) {
+      return false;
+    }
+    activity_ = next_activity;
+    launched = true;
+  }
+
+  if (launched && first_frame_presenter_ && activity_ != nullptr) {
+    std::string reason;
+    if (!first_frame_presenter_(activity_, run_phase, &reason)) {
+      if (error_.empty()) {
+        error_ = reason.empty() ? "firstFrame: failed" : "firstFrame: " + reason;
+      }
+      ok_ = false;
+      return false;
+    }
+  }
+  return launched;
 }
 
 }  // namespace dexvm::framework

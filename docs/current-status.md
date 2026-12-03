@@ -1,6 +1,6 @@
 # 当前实施状态
 
-> 更新时间：2026-12-03
+> 更新时间：2026-12-04
 > 基线：`4df86b5 feat(nativevm): execute target arm64 ELF in guest VM`  
 > 本文是各设计、规格、实施和测试文档的当前状态入口。正文中的章节编号、
 > Android/ART 行为规格和未来阶段仍保持原意；本文记录已经落地并验证的边界。
@@ -56,6 +56,10 @@ Host
 - 解释器到 JNI 的派发由每个 `VMState` 持有，不使用进程级 Hook 注册。
 - UI 和平台能力只通过显式 bridge/ABI 交互，不修改宿主 ART 方法、GOT/PLT 或
   native 指令。
+- 常驻会话现在会排空运行期 `startActivity` 请求；新 Activity 完成
+  `onCreate -> onResume -> onPostResume` 和首帧后，UI 桥以全量快照重基线。
+- Guest 运行页提供宿主侧浮窗日志：实时显示 VM 阶段，错误态高亮，可收起；
+  Activity 切换期间显示明确的启动等待层。
 
 ## 3. Guest Native VM 能力
 

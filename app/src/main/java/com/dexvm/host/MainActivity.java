@@ -92,6 +92,15 @@ public class MainActivity extends Activity {
     private FrameLayout guestCardView;
     private FrameLayout logCardView;
     private TextView logToggleView;
+    private LinearLayout guestFloatingLog;
+    private TextView guestFloatingLogTitle;
+    private TextView guestFloatingLogToggle;
+    private TextView guestFloatingLogText;
+    private ScrollView guestFloatingLogScroll;
+    private TextView activityLoadingView;
+    private boolean guestFloatingLogExpanded = true;
+    private String currentProgressText = "";
+    private String hostErrorText = "";
     private boolean guestAvailable = false;
     private String activeApkPath;
     private volatile boolean running = false;
@@ -187,7 +196,8 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "正在退出应用…", Toast.LENGTH_SHORT).show();
         try {
             NativeBridge.nativeSessionStop();
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            appendFloatingError("停止会话失败: " + error);
         }
     }
 
@@ -338,7 +348,7 @@ public class MainActivity extends Activity {
         guestActionBar = new LinearLayout(this);
         guestActionBar.setOrientation(LinearLayout.HORIZONTAL);
         guestActionBar.setGravity(Gravity.CENTER_VERTICAL);
-        guestActionBar.setPadding(dp(16), 0, dp(16), 0);
+        guestActionBar.setPadding(dp(16), dp(24), dp(16), 0);
         guestActionBar.setBackgroundColor(Color.WHITE);
         guestActionTitle = new TextView(this);
         guestActionTitle.setTextColor(COLOR_TEXT);
@@ -348,8 +358,6 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
         guestActionBar.setVisibility(View.GONE);
-        column.addView(guestActionBar, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(56)));
 
         // 内容区：启动日志全屏（默认）；首帧就绪后切 guest 全屏，可切回日志
         FrameLayout content = new FrameLayout(this);
@@ -390,7 +398,90 @@ public class MainActivity extends Activity {
         runLogView.setPadding(dp(14), dp(12), dp(14), dp(12));
         runLogView.setTextIsSelectable(true);
         runLogScroll.addView(runLogView);
+        // AOSP edge-to-edge 口径：ActionBar 覆盖在内容之上，不占 content 高度。
+        // 顶部 24dp 对应原生状态栏区域（本会话隐藏系统栏但保留其布局高度）。
+        FrameLayout.LayoutParams guestActionBarLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(75));
+        guestActionBarLp.gravity = Gravity.TOP;
+        content.addView(guestActionBar, guestActionBarLp);
+        activityLoadingView = new TextView(this);
+        activityLoadingView.setText("正在启动 Activity…\n浮窗显示实时运行阶段");
+        activityLoadingView.setTextColor(COLOR_TEXT);
+        activityLoadingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        activityLoadingView.setGravity(Gravity.CENTER);
+        activityLoadingView.setTypeface(Typeface.DEFAULT_BOLD);
+        activityLoadingView.setBackgroundColor(0xFFF8FAFD);
+        activityLoadingView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams loadingLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT);
+        loadingLp.topMargin = dp(75);
+        content.addView(activityLoadingView, loadingLp);
+        content.addView(buildGuestFloatingLog());
         return column;
+    }
+
+    private View buildGuestFloatingLog() {
+        guestFloatingLog = new LinearLayout(this);
+        guestFloatingLog.setOrientation(LinearLayout.VERTICAL);
+        guestFloatingLog.setBackground(card(0xF2071C24, 14));
+        guestFloatingLog.setPadding(dp(12), 0, dp(12), dp(8));
+        guestFloatingLog.setVisibility(View.GONE);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(0, dp(6), 0, dp(6));
+        guestFloatingLogTitle = new TextView(this);
+        guestFloatingLogTitle.setText("VM 运行日志");
+        guestFloatingLogTitle.setTextColor(0xFFB7D8D0);
+        guestFloatingLogTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        guestFloatingLogTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(guestFloatingLogTitle, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        guestFloatingLogToggle = new TextView(this);
+        guestFloatingLogToggle.setText("收起");
+        guestFloatingLogToggle.setTextColor(0xFFB7D8D0);
+        guestFloatingLogToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        guestFloatingLogToggle.setPadding(dp(12), dp(4), dp(4), dp(4));
+        header.addView(guestFloatingLogToggle);
+        header.setOnClickListener(v -> setFloatingLogExpanded(!guestFloatingLogExpanded));
+        guestFloatingLog.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        guestFloatingLogScroll = new ScrollView(this);
+        guestFloatingLogScroll.setFillViewport(true);
+        guestFloatingLogText = new TextView(this);
+        guestFloatingLogText.setTextColor(COLOR_DIAG_TEXT);
+        guestFloatingLogText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        guestFloatingLogText.setTypeface(Typeface.MONOSPACE);
+        guestFloatingLogText.setTextIsSelectable(true);
+        guestFloatingLogText.setLineSpacing(0f, 1.2f);
+        guestFloatingLogScroll.addView(guestFloatingLogText);
+        guestFloatingLog.addView(guestFloatingLogScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(220));
+        lp.setMargins(dp(12), 0, dp(12), dp(16));
+        lp.gravity = Gravity.BOTTOM;
+        guestFloatingLog.setLayoutParams(lp);
+        return guestFloatingLog;
+    }
+
+    private void setFloatingLogExpanded(boolean expanded) {
+        guestFloatingLogExpanded = expanded;
+        if (guestFloatingLog == null) return;
+        ViewGroup.LayoutParams lp = guestFloatingLog.getLayoutParams();
+        lp.height = dp(expanded ? 220 : 44);
+        guestFloatingLog.setLayoutParams(lp);
+        guestFloatingLogScroll.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        guestFloatingLogToggle.setText(expanded ? "收起" : "展开");
+        if (expanded) {
+            guestFloatingLogScroll.post(() ->
+                    guestFloatingLogScroll.scrollTo(0, guestFloatingLogText.getBottom()));
+        }
     }
 
     private void showDesktop() {
@@ -475,6 +566,8 @@ public class MainActivity extends Activity {
         if (guestCardView != null) guestCardView.setVisibility(View.GONE);
         if (logCardView != null) logCardView.setVisibility(View.VISIBLE);
         if (logToggleView != null) logToggleView.setVisibility(View.GONE);
+        if (guestFloatingLog != null) guestFloatingLog.setVisibility(View.GONE);
+        if (activityLoadingView != null) activityLoadingView.setVisibility(View.GONE);
     }
 
     /**
@@ -544,6 +637,8 @@ public class MainActivity extends Activity {
     private void showLogContent() {
         if (logCardView != null) logCardView.setVisibility(View.VISIBLE);
         if (guestCardView != null) guestCardView.setVisibility(View.GONE);
+        if (guestFloatingLog != null) guestFloatingLog.setVisibility(View.GONE);
+        if (activityLoadingView != null) activityLoadingView.setVisibility(View.GONE);
         if (logToggleView != null) {
             logToggleView.setVisibility(guestAvailable ? View.VISIBLE : View.GONE);
             logToggleView.setText("画面");
@@ -557,6 +652,8 @@ public class MainActivity extends Activity {
         }
         if (logCardView != null) logCardView.setVisibility(View.GONE);
         if (guestCardView != null) guestCardView.setVisibility(View.VISIBLE);
+        if (guestFloatingLog != null) guestFloatingLog.setVisibility(View.VISIBLE);
+        if (activityLoadingView != null) activityLoadingView.setVisibility(View.GONE);
         if (logToggleView != null) {
             logToggleView.setVisibility(View.VISIBLE);
             logToggleView.setText("日志");
@@ -669,6 +766,14 @@ public class MainActivity extends Activity {
         if (guestActionTitle != null) guestActionTitle.setText(label);
         NativeBridge.nativeClearRunProgress();
         runLogView.setText("");
+        currentProgressText = "";
+        hostErrorText = "";
+        if (guestFloatingLogText != null) guestFloatingLogText.setText("");
+        if (guestFloatingLogTitle != null) {
+            guestFloatingLogTitle.setText("VM 运行日志");
+            guestFloatingLogTitle.setTextColor(0xFFB7D8D0);
+        }
+        setFloatingLogExpanded(true);
         startProgressPoll();
         startSessionPoll();
         // 宿主传感器桥：SensorManager 注册要求 Looper 线程（宿主主线程，幂等）。
@@ -726,29 +831,32 @@ public class MainActivity extends Activity {
     private void awaitGuestSlotThenStart(final ApkEntry app, final String apkPath,
                                          final String label, final int attempt,
                                          final int lastW, final int lastH) {
-        if (guestSlot == null) return;
-        guestSlot.post(() -> {
-            int w = guestSlot.getWidth();
-            int h = guestSlot.getHeight();
+        if (guestSlot == null || guestCardView == null
+                || !(guestCardView.getParent() instanceof View)) {
+            return;
+        }
+        // guestSlot -> guestCardView 在启动阶段都是 GONE；再上一层的内容区
+        // 始终参与布局，以它为视口源才能得到真实宽高。
+        final View viewport = (View) guestCardView.getParent();
+        viewport.post(() -> {
+            int w = viewport.getWidth();
+            int h = viewport.getHeight();
             if (w > 0 && h > 0 && w == lastW && h == lastH) {
-                guestWinW = 720;
-                int gh = Math.round(guestWinW * (float) h / (float) w);
-                if (gh < 960) gh = 960;
-                if (gh > 2000) gh = 2000;
-                guestWinH = gh;
-                try {
-                    NativeBridge.nativeSetGuestWindowSize(guestWinW, guestWinH);
-                } catch (Throwable ignored) {
-                }
-                // 启动期先给默认开屏（本地图标，无网络依赖）；首帧到达后替换。
-                showSplashPreview(app);
-                startGuestSession(apkPath, label);
+                startGuestAtViewport(app, apkPath, label, w, h);
                 return;
             }
             if (attempt < 30) {
-                awaitGuestSlotThenStart(app, apkPath, label, attempt + 1, w, h);
+                // 等下一次真实布局。连续 post 会在同一 VSYNC 前耗尽重试次数，
+                // 最终误用固定兜底尺寸并让整棵 guest 树两侧留边。
+                viewport.postDelayed(
+                        () -> awaitGuestSlotThenStart(
+                                app, apkPath, label, attempt + 1, w, h),
+                        16);
+            } else if (w > 0 && h > 0) {
+                // 布局已稳定但尺寸仍在变化时，以当前真实视口计算比例；不能退回
+                // 固定 16:9 左右的画布，否则根节点两侧留黑边、滚动条内缩。
+                startGuestAtViewport(app, apkPath, label, w, h);
             } else {
-                // 兜底：按当前尺寸启动（极端布局异常时不永久卡住）。
                 guestWinW = 720;
                 guestWinH = 1600;
                 try {
@@ -759,6 +867,21 @@ public class MainActivity extends Activity {
                 startGuestSession(apkPath, label);
             }
         });
+    }
+
+    private void startGuestAtViewport(ApkEntry app, String apkPath, String label,
+                                      int viewportWidth, int viewportHeight) {
+        float guestDensity = 2.0f;
+        float hostDensity = getResources().getDisplayMetrics().density;
+        guestWinW = Math.round(viewportWidth * guestDensity / hostDensity);
+        int guestHeight = Math.round(guestWinW * (float) viewportHeight / viewportWidth);
+        guestWinH = Math.max(960, Math.min(guestHeight, 2000));
+        try {
+            NativeBridge.nativeSetGuestWindowSize(guestWinW, guestWinH);
+        } catch (Throwable ignored) {
+        }
+        showSplashPreview(app);
+        startGuestSession(apkPath, label);
     }
 
     private void startGuestSession(final String apkPath, final String label) {
@@ -792,6 +915,9 @@ public class MainActivity extends Activity {
         }
         // 报告追加到日志尾部（完整内容同时已写 logcat）
         runLogView.append("\n== 结果 ==\n" + result + "\n");
+        if (result != null && !result.startsWith("OK")) {
+            appendFloatingError(result);
+        }
         if (wasSession && sessionExitRequested) {
             sessionMode = false;
             showDesktop();
@@ -818,7 +944,8 @@ public class MainActivity extends Activity {
                 try {
                     byte[] frames = NativeBridge.nativeSessionPollFrames();
                     if (frames != null && frames.length >= 4) applySessionFrames(frames);
-                } catch (Throwable ignored) {
+                } catch (Throwable error) {
+                    appendFloatingError("会话轮询失败: " + error);
                 }
                 if (running) handler.postDelayed(this, 200);
             }
@@ -847,6 +974,7 @@ public class MainActivity extends Activity {
                 applySessionEnvelope(env);
             } catch (Throwable t) {
                 Log.e(TAG_OPEN, "session frame apply failed", t);
+                appendFloatingError("UI 帧应用失败: " + t);
             }
         }
     }
@@ -938,7 +1066,8 @@ public class MainActivity extends Activity {
                 attachGuestRootScaled(r.root);
                 guestAvailable = true;
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            appendFloatingError("首帧物化失败: " + error);
         }
     }
 
@@ -970,6 +1099,9 @@ public class MainActivity extends Activity {
         try {
             String progress = NativeBridge.nativeGetRunProgress();
             if (progress == null) progress = "";
+            currentProgressText = progress;
+            updateFloatingLog();
+            updateActivityLoadingState(progress);
             if (!progress.equals(runLogView.getText().toString())) {
                 boolean atBottom = runLogScroll.getChildCount() > 0
                         && runLogScroll.getScrollY() + runLogScroll.getHeight()
@@ -983,7 +1115,49 @@ public class MainActivity extends Activity {
                             runLogScroll.scrollTo(0, runLogView.getBottom()));
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            appendFloatingError("进度读取失败: " + error);
+        }
+    }
+
+    private void appendFloatingError(String message) {
+        if (message == null || message.isEmpty()) return;
+        String line = "[Host] " + message.trim();
+        if (!hostErrorText.contains(line)) {
+            hostErrorText = hostErrorText.isEmpty() ? line : hostErrorText + "\n" + line;
+        }
+        updateFloatingLog();
+    }
+
+    private void updateActivityLoadingState(String progress) {
+        if (activityLoadingView == null) return;
+        int started = progress.lastIndexOf("session activity resume: starting");
+        int finished = progress.lastIndexOf("phase activity.resume[");
+        int failed = progress.lastIndexOf("session activity resume failed");
+        boolean loading = started >= 0 && started > finished && started > failed;
+        activityLoadingView.setVisibility(loading ? View.VISIBLE : View.GONE);
+    }
+
+    private void updateFloatingLog() {
+        if (guestFloatingLogText == null || guestFloatingLog == null) return;
+        String combined = hostErrorText.isEmpty()
+                ? currentProgressText
+                : hostErrorText + (currentProgressText.isEmpty()
+                        ? "" : "\n\n" + currentProgressText);
+        String current = guestFloatingLogText.getText().toString();
+        if (combined.equals(current)) return;
+        guestFloatingLogText.setText(combined);
+        String lower = combined.toLowerCase(Locale.ROOT);
+        boolean error = lower.contains("fail") || lower.contains("error")
+                || lower.contains("exception") || lower.contains("nosuch")
+                || lower.contains("错误");
+        guestFloatingLogTitle.setText(error ? "VM 运行日志 · 错误" : "VM 运行日志");
+        guestFloatingLogTitle.setTextColor(error ? 0xFFFFB4A9 : 0xFFB7D8D0);
+        guestFloatingLog.setBackground(card(error ? 0xF23A1114 : 0xF2071C24, 14));
+        if (guestFloatingLogExpanded) {
+            guestFloatingLogScroll.postDelayed(() ->
+                    guestFloatingLogScroll.scrollTo(
+                            0, guestFloatingLogText.getBottom()), 50);
         }
     }
 

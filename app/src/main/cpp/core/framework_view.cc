@@ -795,13 +795,61 @@ std::map<VObject*, int> g_view_selected;
 std::map<VObject*, int> g_view_activated;
 std::map<VObject*, float> g_view_rotation;
 std::map<VObject*, ObjHeader*> g_view_content_desc;
+std::map<VObject*, int32_t> g_view_background_resource;
+std::map<VObject*, int32_t> g_view_background_tint;
+std::map<VObject*, int32_t> g_view_text_style;
+std::map<VObject*, std::string> g_view_font_family;
 }  // namespace
+
+void SetViewBackgroundResource(VObject* view, int32_t res_id) {
+  if (view == nullptr || res_id == 0) return;
+  g_view_background_resource[view] = res_id;
+}
+
+int32_t GetViewBackgroundResource(VObject* view) {
+  auto found = g_view_background_resource.find(view);
+  return found == g_view_background_resource.end() ? 0 : found->second;
+}
+
+void SetViewBackgroundTint(VObject* view, int32_t color) {
+  if (view == nullptr || color == 0) return;
+  g_view_background_tint[view] = color;
+}
+
+int32_t GetViewBackgroundTint(VObject* view) {
+  auto found = g_view_background_tint.find(view);
+  return found == g_view_background_tint.end() ? 0 : found->second;
+}
+
+void SetViewTextStyle(VObject* view, int32_t style) {
+  if (view == nullptr || style == 0) return;
+  g_view_text_style[view] = style;
+}
+
+int32_t GetViewTextStyle(VObject* view) {
+  auto found = g_view_text_style.find(view);
+  return found == g_view_text_style.end() ? 0 : found->second;
+}
+
+void SetViewFontFamily(VObject* view, const std::string& family) {
+  if (view == nullptr || family.empty()) return;
+  g_view_font_family[view] = family;
+}
+
+std::string GetViewFontFamily(VObject* view) {
+  auto found = g_view_font_family.find(view);
+  return found == g_view_font_family.end() ? std::string() : found->second;
+}
 
 void ResetViewStateRegistries() {
   g_view_selected.clear();
   g_view_activated.clear();
   g_view_rotation.clear();
   g_view_content_desc.clear();
+  g_view_background_resource.clear();
+  g_view_background_tint.clear();
+  g_view_text_style.clear();
+  g_view_font_family.clear();
 }
 
 Value ViewGroupIndexOfChild(VMState& state, VObject* self, const Value* args, size_t n,
@@ -970,8 +1018,30 @@ Value TVSetTextSize(VMState& state, VObject* self, const Value* args, size_t n, 
   *ok = true;
   if (n >= 1) {
     VField* f = FindInstanceField(self->klass, "mTextSize");
-    if (f != nullptr) SetFField(self, f->offset, args[0].f);
+    // TextView.setTextSize(float) uses COMPLEX_UNIT_SP. Guest DisplayMetrics
+    // uses density/scaledDensity 2.0 (framework_resources_theme.cc).
+    if (f != nullptr) SetFField(self, f->offset, args[0].f * 2.0f);
   }
+  return Value{};
+}
+
+Value TVSetTextSizeUnit(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n < 2) return Value{};
+  float scale = 2.0f;
+  switch (args[0].i) {
+    case 0: scale = 1.0f; break;                    // COMPLEX_UNIT_PX
+    case 1: scale = 2.0f; break;                    // COMPLEX_UNIT_DIP
+    case 2: scale = 2.0f; break;                    // COMPLEX_UNIT_SP
+    case 3: scale = 2.0f * 72.0f / 160.0f; break;  // PT
+    case 4: scale = 2.0f * 72.0f; break;           // IN
+    case 5: scale = 2.0f * 72.0f / 25.4f; break;   // MM
+    default: break;
+  }
+  VField* f = FindInstanceField(self->klass, "mTextSize");
+  if (f != nullptr) SetFField(self, f->offset, args[1].f * scale);
   return Value{};
 }
 

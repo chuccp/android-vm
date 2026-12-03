@@ -2140,6 +2140,29 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               !pump_err.empty()) {
             ProgressAppend("session pump error: " + pump_err);
           }
+          if (dexvm::runtime::HasPendingActivityLaunch()) {
+            ProgressAppend("session activity resume: starting");
+            dexvm::bridge::ResetUiBridgeProtocol();
+            dexvm::runtime::SetGuestMethodProfile(true);
+            bool resumed = run->driver->ResumePendingActivities();
+            dexvm::runtime::SetGuestMethodProfile(false);
+            if (!resumed) {
+              ProgressAppend("session activity resume failed: " + run->driver->error());
+            } else {
+              activity = run->activity_slot != nullptr ? *run->activity_slot : nullptr;
+              content = SessionFieldRef(activity, "mContentView");
+              if (content != nullptr) {
+                dexvm::runtime::SetDialogHostView(content, run->width, run->height);
+                last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+                std::vector<uint8_t> full = run->ui->last_view_tree();
+                if (!full.empty()) {
+                  session_presented++;
+                  std::lock_guard<std::mutex> lk(g_session_state.mu);
+                  g_session_state.frames.push_back(std::move(full));
+                }
+              }
+            }
+          }
           auto pump_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - pump_t0)
                              .count();

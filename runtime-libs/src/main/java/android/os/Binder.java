@@ -12,6 +12,10 @@ public class Binder implements IBinder {
     public Binder() {
     }
 
+    public IBinder asBinder() {
+        return this;
+    }
+
     public static IBinder getCallingBinder() {
         return null;
     }
@@ -22,6 +26,13 @@ public class Binder implements IBinder {
 
     public static int getCallingUid() {
         return android.os.Process.myUid();
+    }
+
+    public static long clearCallingIdentity() {
+        return ((long) getCallingUid() << 32) | (getCallingPid() & 0xFFFFFFFFL);
+    }
+
+    public static void restoreCallingIdentity(long token) {
     }
 
     public static final boolean isProxy() {

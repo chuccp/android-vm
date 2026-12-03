@@ -229,6 +229,10 @@ void SetPendingActivityLaunch(const std::string& pkg, const std::string& cls, VM
   if (state.heap != nullptr && intent != nullptr) state.heap->Pin(intent);  // 请求期 GC 根
 }
 
+bool HasPendingActivityLaunch() {
+  return !g_pending_class.empty();
+}
+
 bool TakePendingActivityLaunch(std::string* pkg, std::string* cls, ObjHeader** intent) {
   if (g_pending_class.empty()) return false;
   if (pkg != nullptr) *pkg = g_pending_pkg;

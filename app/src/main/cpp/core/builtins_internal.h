@@ -492,6 +492,7 @@ Value SysGetProperty(VMState& state, VObject* self, const Value* args, size_t n,
 Value SysGetProperties(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysGetSecurityManager(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysGetenvName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value SysGetenvAll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysIdentityHashCode(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysLineSeparator(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysLoad(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

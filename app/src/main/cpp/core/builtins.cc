@@ -1960,6 +1960,7 @@ void RegisterBuiltins(ClassLinker* linker) {
                          SysClearProperty);
       AddIntrinsicMethod(sys, "getenv", {"Ljava/lang/String;"}, "Ljava/lang/String;", stat,
                          SysGetenvName);
+      AddIntrinsicMethod(sys, "getenv", {}, "Ljava/util/Map;", stat, SysGetenvAll);
       AddIntrinsicMethod(sys, "lineSeparator", {}, "Ljava/lang/String;", stat, SysLineSeparator);
       AddIntrinsicMethod(sys, "mapLibraryName", {"Ljava/lang/String;"}, "Ljava/lang/String;", stat,
                          SysMapLibraryName);

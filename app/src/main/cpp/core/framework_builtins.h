@@ -46,6 +46,15 @@ std::string GetContextDataDir();
 // IllegalStateException（不伪造空服务）。ApplicationInfo 同口径。
 void SetContextPackageManager(VObject* pm);
 void SetContextApplicationInfo(VObject* app_info);
+// XML background drawable identity used by the host renderer.
+void SetViewBackgroundResource(VObject* view, int32_t res_id);
+int32_t GetViewBackgroundResource(VObject* view);
+void SetViewBackgroundTint(VObject* view, int32_t color);
+int32_t GetViewBackgroundTint(VObject* view);
+void SetViewTextStyle(VObject* view, int32_t style);
+int32_t GetViewTextStyle(VObject* view);
+void SetViewFontFamily(VObject* view, const std::string& family);
+std::string GetViewFontFamily(VObject* view);
 
 // 外部存储根（AOSP Environment.getExternalStorageDirectory 语义源）：
 // getExternalFilesDir(s)/getExternalCacheDir(s)/getExternalMediaDirs 的路径
@@ -115,6 +124,7 @@ void SetContextResources(VObject* resources);
 // Activity 生命周期（onPause/onStop 旧 -> attach/onCreate/onStart/onResume 新）。
 void SetPendingActivityLaunch(const std::string& pkg, const std::string& cls, VMState& state,
                               VObject* intent);
+bool HasPendingActivityLaunch();
 bool TakePendingActivityLaunch(std::string* pkg, std::string* cls, ObjHeader** intent);
 void ClearPendingActivityLaunch();
 

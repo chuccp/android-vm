@@ -2995,7 +2995,7 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(text_view, "setText", {"I"}, "V", pub, TVSetTextRes);
     AddIntrinsicMethod(text_view, "getText", {}, "Ljava/lang/CharSequence;", pub, TVGetText);
     AddIntrinsicMethod(text_view, "setTextSize", {"F"}, "V", pub, TVSetTextSize);
-    AddIntrinsicMethod(text_view, "setTextSize", {"I", "F"}, "V", pub, NoOp);
+    AddIntrinsicMethod(text_view, "setTextSize", {"I", "F"}, "V", pub, TVSetTextSizeUnit);
     // android.widget.HorizontalScrollView（ViewGroup 语义承接；Zhihu bottomnav /
     // androidx NestedScrollView 基类——缺失会让整段导航布局链接失败）
     VClass* hscroll =

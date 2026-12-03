@@ -73,8 +73,11 @@ const char* AttrNameById(uint32_t id) {
     case 0x0101014f: return "text";
     case 0x01010095: return "textSize";
     case 0x01010098: return "textColor";
+    case 0x01010097: return "textStyle";
     case 0x01010119: return "src";
-    case 0x0101013f: return "textStyle";
+    case 0x0101038c: return "textAllCaps";
+    case 0x010103ac: return "fontFamily";
+    case 0x0101046b: return "backgroundTint";
     case 0x01010106: return "checked";
     case 0x01010137: return "progress";
     default: return nullptr;
@@ -1145,10 +1148,23 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
         } else if (name == "textColor") {
           int32_t color = 0;
           if (ResolveColorValue(ctx, attr, &color)) SetIntFieldByName(view, "mTextColor", color);
+        } else if (name == "textStyle") {
+          int32_t style = ResolveIntValue(ctx, attr, 0);
+          if (style != 0) SetViewTextStyle(view, style);
+        } else if (name == "fontFamily") {
+          std::string family;
+          if (ResolveStringValue(ctx, attr, &family)) SetViewFontFamily(view, family);
+        } else if (name == "backgroundTint") {
+          int32_t color = 0;
+          if (ResolveColorValue(ctx, attr, &color)) SetViewBackgroundTint(view, color);
         } else if (name == "background") {
           int32_t color = 0;
           if (ResolveColorValue(ctx, attr, &color)) {
             SetIntFieldByName(view, "mBackgroundColor", color);
+          } else if (attr.value_type == kValueReference ||
+                     attr.value_type == kValueDynamicReference) {
+            SetViewBackgroundResource(
+                view, static_cast<int32_t>(attr.value_data));
           }
         } else if (name == "src") {
           // ImageView/ImageButton：XML 资源引用 id 落 mImageResource（宿主按

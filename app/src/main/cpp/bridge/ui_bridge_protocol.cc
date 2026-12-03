@@ -957,6 +957,13 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropTextSize, PropValue::Float(ViewF(view, "mTextSize")));
         add(kPropTextColor, PropValue::Int(ViewI(view, "mTextColor")));
         add(kPropBackgroundColor, PropValue::Int(ViewI(view, "mBackgroundColor")));
+        add(kPropBackgroundResource,
+            PropValue::Int(dexvm::runtime::GetViewBackgroundResource(view)));
+        add(kPropBackgroundTint,
+            PropValue::Int(dexvm::runtime::GetViewBackgroundTint(view)));
+        add(kPropTextStyle, PropValue::Int(dexvm::runtime::GetViewTextStyle(view)));
+        add(kPropFontFamily,
+            PropValue::String(dexvm::runtime::GetViewFontFamily(view)));
         add(kPropAlpha, PropValue::Float(ViewF(view, "mAlpha")));
         add(kPropScroll, PropValue::Point(ViewI(view, "mScrollX"), ViewI(view, "mScrollY")));
         add(kPropMeasured,

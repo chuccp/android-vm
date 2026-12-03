@@ -7,6 +7,7 @@
 #include <deque>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -870,8 +871,25 @@ bool NativeManager::InvokeGuestNative(
       abi_args.push_back(args[index].l);
     }
   }
+#if defined(__ANDROID__)
+  auto call_started = std::chrono::steady_clock::now();
+#endif
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args);
+#if defined(__ANDROID__)
+  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - call_started)
+                        .count();
+  if (elapsed_ms >= 100 || !guest.ok) {
+    __android_log_print(
+        ANDROID_LOG_INFO, "DexVmNative", "%s.%s -> %s ms=%lld steps=%llu pc=%llx %s",
+        method->declaring != nullptr ? method->declaring->descriptor.c_str() : "?",
+        method->name.c_str(), guest.ok ? "ok" : "FAIL",
+        static_cast<long long>(elapsed_ms),
+        static_cast<unsigned long long>(guest.steps),
+        static_cast<unsigned long long>(guest.last_pc), guest.error.c_str());
+  }
+#endif
   if (!guest.ok) {
     if (error != nullptr) *error = guest.error;
     return false;

@@ -9,11 +9,14 @@ import static com.dexvm.host.UiBridgeProtocol.PATCH_UPDATE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ALPHA;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_ITEMS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_SELECTION;
+import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_RESOURCE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_TINT;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BG_COLOR;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BOUNDS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_CHECKED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_DATE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_DRAWER_OPEN;
+import static com.dexvm.host.UiBridgeProtocol.PROP_FONT_FAMILY;
 import static com.dexvm.host.UiBridgeProtocol.PROP_GRAVITY;
 import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_CLICK;
 import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_ITEM_CLICK;
@@ -41,6 +44,7 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_SUGGESTIONS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_COLOR;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_SIZE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_STYLE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TIME;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TRANSLATION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_VIDEO_PATH;
@@ -64,9 +68,11 @@ import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.content.res.ColorStateList;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.Typeface;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
@@ -186,6 +192,7 @@ public final class UiBridgeMaterializer {
     // 宿主刚键入、guest 尚未追平的文本（uptime 毫秒）。在途旧 patch 不得覆盖
     // 宿主输入——否则会清掉刚键入的字符并关闭 AutoCompleteTextView 下拉。
     private final Map<View, Long> pendingHostEdits = new IdentityHashMap<>();
+    private final Map<View, Integer> appliedBackgroundTint = new IdentityHashMap<>();
     private View root;
     // Dialog 叠加层：窗口根（parentId 无父）出现时，用一个 wrapper 托管
     // Activity 根 + scrim + 窗口内容根；Dialog 对象本身不出 guest。
@@ -242,6 +249,7 @@ public final class UiBridgeMaterializer {
         suppressRatingEvents.clear();
         suppressTextEvents.clear();
         pendingHostEdits.clear();
+        appliedBackgroundTint.clear();
         dialogScrims.clear();
         appliedVideoPath.clear();
         overlayWrapper = null;
@@ -381,6 +389,11 @@ public final class UiBridgeMaterializer {
         } else {
             root = materializeMultiRoot(roots);
         }
+        final View initialRoot = root;
+        // Guest 首帧前会动态补 UID 行和适配器内容；第一轮 layout 完成后宿主
+        // ScrollView 可能按旧内容重新校正焦点，留下非零启动滚动偏移。全量树
+        // 落地后再归零一次，使初始画面与 guest mScrollY=0 一致。
+        root.postDelayed(() -> resetInitialScrollPositions(initialRoot), 350);
     }
 
     private View materializeTree(Node node) {
@@ -393,6 +406,18 @@ public final class UiBridgeMaterializer {
             attach(v, cv, child, node);
         }
         return v;
+    }
+
+    private static void resetInitialScrollPositions(View view) {
+        if (view instanceof ScrollView) {
+            ((ScrollView) view).scrollTo(0, 0);
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                resetInitialScrollPositions(group.getChildAt(i));
+            }
+        }
     }
 
     /** 多根快照（Activity 根 + Dialog/PopupWindow 窗口根）：wrapper 托管叠加层。 */
@@ -937,6 +962,16 @@ public final class UiBridgeMaterializer {
             // 否则文字透明不可见。
             Prop tc = node.prop(PROP_TEXT_COLOR);
             if (tc != null && tc.asInt() != 0) tv.setTextColor(tc.asInt());
+            Prop textStyle = node.prop(PROP_TEXT_STYLE);
+            Prop fontFamily = node.prop(PROP_FONT_FAMILY);
+            if ((textStyle != null && textStyle.asInt() != 0)
+                    || (fontFamily != null && fontFamily.s != null
+                            && !fontFamily.s.isEmpty())) {
+                Typeface base = fontFamily != null && "monospace".equalsIgnoreCase(fontFamily.s)
+                        ? Typeface.MONOSPACE : Typeface.DEFAULT;
+                int style = textStyle != null ? textStyle.asInt() : Typeface.NORMAL;
+                tv.setTypeface(base, style);
+            }
             Prop gv = node.prop(PROP_GRAVITY);
             if (gv != null && gv.asInt() != 0) tv.setGravity(gv.asInt());
         }
@@ -963,16 +998,36 @@ public final class UiBridgeMaterializer {
                 }
             }
         }
+        Prop backgroundResource = node.prop(PROP_BACKGROUND_RESOURCE);
+        int resourceId = backgroundResource != null ? backgroundResource.asInt() : 0;
+        boolean resourceApplied = false;
+        if (resourceId != 0 && drawableLoader != null) {
+            Drawable drawable = drawableLoader.load(resourceId);
+            if (drawable != null) {
+                if (v.getBackground() != drawable) {
+                    v.setBackground(drawable);
+                }
+                resourceApplied = true;
+            }
+        }
         Prop bg = node.prop(PROP_BG_COLOR);
-        if (bg != null && bg.asInt() != 0) {
-            // 0 = guest 未设背景（AOSP no background）：保留宿主控件默认背景
-            // （Button/EditText 的原生外观），不被透明色抹掉。同色不重设：
-            // 每帧 setBackgroundColor 会整体换 drawable 并触发 requestLayout。
+        if (!resourceApplied && bg != null && bg.asInt() != 0) {
+            // 0 = guest 未设背景（AOSP no background）：保留宿主控件默认背景。
+            // 同色不重设：每帧 setBackgroundColor 会触发一次布局。
             Drawable currentBg = v.getBackground();
             int currentColor =
                     currentBg instanceof ColorDrawable ? ((ColorDrawable) currentBg).getColor() : 0;
             if (currentColor != bg.asInt()) {
                 v.setBackgroundColor(bg.asInt());
+            }
+        }
+        Prop backgroundTint = node.prop(PROP_BACKGROUND_TINT);
+        if (backgroundTint != null && backgroundTint.asInt() != 0) {
+            Integer applied = appliedBackgroundTint.get(v);
+            int tint = backgroundTint.asInt();
+            if (applied == null || applied != tint) {
+                v.setBackgroundTintList(ColorStateList.valueOf(tint));
+                appliedBackgroundTint.put(v, tint);
             }
         }
         if (v instanceof ProgressBar) {

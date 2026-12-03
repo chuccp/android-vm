@@ -106,6 +106,10 @@ enum PropKey : uint16_t {
   kPropHasItemClick = 42,     // kBool    — AdapterView item-click listener present
   kPropAdapterItems = 43,     // kString  — adapter item labels (newline separated)
   kPropAdapterSelection = 44, // kInt     — AdapterView selected position
+  kPropBackgroundResource = 45, // kInt   — XML background drawable resource id
+  kPropTextStyle = 46,        // kInt     — Typeface style (bold/italic bits)
+  kPropFontFamily = 47,       // kString  — TextView font family
+  kPropBackgroundTint = 48,   // kInt     — View background tint ARGB
 };
 
 struct PropValue {

@@ -420,6 +420,8 @@ Value ImageViewSetImageResource(VMState& state, VObject* self, const Value* args
                                 bool* ok);
 Value TVSetText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value TVSetTextSize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value TVSetTextSizeUnit(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok);
 Value UriDecode(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UriEncode1(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UriEncode2(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

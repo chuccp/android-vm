@@ -326,6 +326,55 @@ Value SysGetenvName(VMState& state, VObject* self, const Value* args, size_t n, 
   AppendUtf16(&out, v);
   return MakeStr(state, out, ok);
 }
+Value SysGetenvAll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  VObject* env = NewLibObject(state, "Ljava/util/HashMap;", {}, nullptr, 0, ok);
+  if (env == nullptr) return r;
+  VMethod* put = nullptr;
+  for (VClass* k = env->klass; k != nullptr && put == nullptr; k = k->super_class) {
+    for (auto& m : k->virtual_methods) {
+      if (m.name == "put" && m.param_types.size() == 2 &&
+          m.param_types[0] == "Ljava/lang/Object;" &&
+          m.param_types[1] == "Ljava/lang/Object;") {
+        put = &m;
+        break;
+      }
+    }
+  }
+  const std::pair<const char*, const char*> guest_env[] = {
+      {"ANDROID_ROOT", "/system"},
+      {"ANDROID_DATA", "/data"},
+      {"ANDROID_ART_ROOT", "/apex/com.android.art"},
+      {"PATH", "/product/bin:/apex/com.android.runtime/bin:"
+               "/apex/com.android.art/bin:/system/bin:/system/xbin"},
+      {"TMPDIR", "/data/local/tmp"},
+  };
+  if (put != nullptr) {
+    for (const auto& entry : guest_env) {
+      Value call[3] = {};
+      call[0].ref = reinterpret_cast<ObjHeader*>(env);
+      call[1].ref = reinterpret_cast<ObjHeader*>(
+          state.linker->AllocString(std::u16string(entry.first,
+                                                   entry.first + std::strlen(entry.first))));
+      std::u16string value;
+      AppendUtf16(&value, entry.second);
+      call[2].ref = reinterpret_cast<ObjHeader*>(
+          state.linker->AllocString(value));
+      Value result{};
+      InvokeMethod(state, put, call, 3, &result);
+      if (state.HasPendingException()) {
+        *ok = false;
+        return r;
+      }
+    }
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(env);
+  return r;
+}
 Value SysLineSeparator(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self; (void)args; (void)n;
   return MakeStr(state, u"\n", ok);

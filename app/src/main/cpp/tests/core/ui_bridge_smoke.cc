@@ -540,7 +540,8 @@ int main(int argc, char** argv) {
               pad_a->value.rect[2] == 6 && pad_a->value.rect[3] == 7,
           "padding prop (4,5,6,7)");
     const Prop* ts_a = NodeProp(nd1, kPropTextSize);
-    CHECK(ts_a != nullptr && ts_a->value.f == 12.0f, "textSize prop (12)");
+    // TextView.setTextSize(12) uses SP; guest scaledDensity=2 -> 24px.
+    CHECK(ts_a != nullptr && ts_a->value.f == 24.0f, "textSize prop (12sp -> 24px)");
     const Prop* tc_a = NodeProp(nd1, kPropTextColor);
     CHECK(tc_a != nullptr && tc_a->value.i == static_cast<int32_t>(0xFFFF0000u),
           "textColor prop");

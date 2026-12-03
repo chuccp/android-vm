@@ -97,6 +97,9 @@ class LifecycleDriver {
 
   // 跑完整生命周期链；失败即停。成功 true。
   bool Run(const LifecycleConfig& config);
+  // 处理会话中 startActivity 排队的请求，并切到目标 Activity 的首帧。
+  // 返回是否实际启动了至少一个 Activity。
+  bool ResumePendingActivities();
 
   const std::vector<PhaseRecord>& phases() const { return phases_; }
   const std::string& error() const { return error_; }
@@ -118,6 +121,8 @@ class LifecycleDriver {
                      const dexvm::runtime::Value* args, size_t n,
                      dexvm::runtime::Value* out);
   bool Instantiate(const std::string& class_name, dexvm::runtime::VObject** out);
+  bool LaunchActivity(const std::string& class_name, dexvm::runtime::ObjHeader* intent,
+                      dexvm::runtime::VObject** out);
   // manifest ProviderEntry -> 真实 ProviderInfo 实例（AOSP ProviderInfo 公开
   // 字段面全装配；见 BuildProviderInfo 实现注释）。
   bool BuildProviderInfo(const LifecycleConfig& config, const ProviderSpec& spec,
