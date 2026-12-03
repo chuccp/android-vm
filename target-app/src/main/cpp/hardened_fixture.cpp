@@ -9,6 +9,7 @@
 #include <sys/prctl.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
@@ -492,6 +493,22 @@ Java_com_coke_vm_HardenedNativeFixture_nativeLibcProbe(
   return 599;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_vm_HardenedNativeFixture_nativeSocketProbe(
+    JNIEnv*, jclass) {
+  int pair[2] = {-1, -1};
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return -1;
+  const char outgoing[] = "ping";
+  char incoming[5] = {};
+  if (write(pair[0], outgoing, 4) != 4) return -2;
+  if (read(pair[1], incoming, 4) != 4) return -3;
+  if (std::memcmp(incoming, outgoing, 4) != 0) return -4;
+  if (shutdown(pair[0], SHUT_WR) != 0) return -5;
+  close(pair[0]);
+  close(pair[1]);
+  return 600;
+}
+
 const JNINativeMethod kFixtureMethods[] = {
     {const_cast<char*>("a"), const_cast<char*>("(I)I"),
      reinterpret_cast<void*>(&Java_com_coke_vm_HardenedNativeFixture_a)},
@@ -527,6 +544,10 @@ const JNINativeMethod kFixtureMethods[] = {
      const_cast<char*>("()I"),
      reinterpret_cast<void*>(
          &Java_com_coke_vm_HardenedNativeFixture_nativeLibcProbe)},
+    {const_cast<char*>("nativeSocketProbe"),
+     const_cast<char*>("()I"),
+     reinterpret_cast<void*>(
+         &Java_com_coke_vm_HardenedNativeFixture_nativeSocketProbe)},
 };
 
 extern "C" JNIEXPORT void JNICALL

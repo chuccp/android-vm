@@ -47,6 +47,9 @@ inline constexpr uint64_t kGettid = 178;
 inline constexpr uint64_t kExit = 93;
 inline constexpr uint64_t kExitGroup = 94;
 inline constexpr uint64_t kFutex = 98;
+inline constexpr uint64_t kSocket = 198;
+inline constexpr uint64_t kSocketPair = 199;
+inline constexpr uint64_t kShutdown = 210;
 inline constexpr uint64_t kMunmap = 215;
 inline constexpr uint64_t kMmap = 222;
 inline constexpr uint64_t kMprotect = 226;
@@ -107,6 +110,10 @@ class GuestSyscallDispatcher {
   GuestSyscallResult Dup(uint64_t fd);
   GuestSyscallResult Dup3(uint64_t old_fd, uint64_t new_fd);
   GuestSyscallResult Pipe2(uint64_t output, int flags);
+  GuestSyscallResult Socket(int domain, int type, int protocol);
+  GuestSyscallResult SocketPair(uint64_t output, int domain, int type,
+                                int protocol);
+  GuestSyscallResult Shutdown(uint64_t guest_fd, int how);
   GuestSyscallResult ClockGettime(int clock_id, uint64_t output);
   GuestSyscallResult Getrandom(uint64_t output, uint64_t length);
   GuestSyscallResult MemfdCreate(uint64_t name_address);

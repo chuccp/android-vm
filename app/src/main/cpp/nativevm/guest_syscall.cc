@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -266,6 +267,16 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(
       return Dup3(arguments[0], arguments[1]);
     case kPipe2:
       return Pipe2(arguments[0], static_cast<int>(arguments[1]));
+    case kSocket:
+      return Socket(static_cast<int>(arguments[0]),
+                    static_cast<int>(arguments[1]),
+                    static_cast<int>(arguments[2]));
+    case kSocketPair:
+      return SocketPair(arguments[3], static_cast<int>(arguments[0]),
+                        static_cast<int>(arguments[1]),
+                        static_cast<int>(arguments[2]));
+    case kShutdown:
+      return Shutdown(arguments[0], static_cast<int>(arguments[1]));
     case kClockGettime:
       return ClockGettime(static_cast<int>(arguments[0]), arguments[1]);
     case kGetrandom:
@@ -712,6 +723,41 @@ GuestSyscallResult GuestSyscallDispatcher::Pipe2(uint64_t output, int flags) {
   address_space_.WriteU32(output, static_cast<uint32_t>(read_fd));
   address_space_.WriteU32(output + 4, static_cast<uint32_t>(write_fd));
   return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Socket(int domain, int type,
+                                                  int protocol) {
+  const int host_fd = ::socket(domain, type & 0xF, protocol);
+  return host_fd < 0
+             ? GuestSyscallResult::Error(errno)
+             : GuestSyscallResult::Ok(AddGuestFd(host_fd, true));
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SocketPair(
+    uint64_t output, int domain, int type, int protocol) {
+  int host_pair[2] = {-1, -1};
+  if (::socketpair(domain, type & 0xF, protocol, host_pair) != 0) {
+    return GuestSyscallResult::Error(errno);
+  }
+  const uint64_t first = AddGuestFd(host_pair[0], true);
+  const uint64_t second = AddGuestFd(host_pair[1], true);
+  if (!address_space_.IsWritable(output, 8)) {
+    Close(first);
+    Close(second);
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  address_space_.WriteU32(output, static_cast<uint32_t>(first));
+  address_space_.WriteU32(output + 4, static_cast<uint32_t>(second));
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Shutdown(uint64_t guest_fd,
+                                                    int how) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  return ::shutdown(host_fd, how) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
 }
 
 GuestSyscallResult GuestSyscallDispatcher::ClockGettime(int clock_id,

@@ -90,7 +90,8 @@ GuestNativeRuntime::GuestNativeRuntime()
       "mmap64",               "munmap",            "mprotect",
       "msync",
       "fcntl",                "dup",               "dup2",
-      "pipe",                 "pipe2",             "clock_gettime",
+      "pipe",                 "pipe2",             "socket",
+      "socketpair",           "shutdown",          "clock_gettime",
       "gettimeofday",         "nanosleep",         "getrandom",
       "ftruncate",            "access",
       "faccessat",            "readlinkat",        "mkdirat",
@@ -1930,6 +1931,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       name == "munmap" || name == "mprotect" || name == "msync" ||
       name == "fcntl" ||
       name == "dup" || name == "pipe" || name == "pipe2" ||
+      name == "socket" || name == "socketpair" || name == "shutdown" ||
       name == "clock_gettime" || name == "getrandom" ||
       name == "gettimeofday" || name == "nanosleep" ||
       name == "memfd_create" || name == "ftruncate" ||
@@ -1961,6 +1963,11 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       number = guest_syscall_numbers::kPipe2;
       if (name == "pipe") arguments[1] = 0;
     }
+    if (name == "socket") number = guest_syscall_numbers::kSocket;
+    if (name == "socketpair") {
+      number = guest_syscall_numbers::kSocketPair;
+    }
+    if (name == "shutdown") number = guest_syscall_numbers::kShutdown;
     if (name == "clock_gettime") {
       number = guest_syscall_numbers::kClockGettime;
     }

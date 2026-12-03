@@ -399,7 +399,7 @@ android.* Java framework
 | `libvulkan.so` | 233 |
 | `libbinder_ndk.so` | 148 |
 
-当前 target APK 的八个 arm64 `.so` 实测合计只有 **110 个去重 undefined
+当前 target APK 的八个 arm64 `.so` 实测合计只有 **112 个去重 undefined
 symbols**：
 
 ```text
@@ -420,7 +420,7 @@ libhardened_fixture.so
 
 | 层级 | 目标 | 说明 |
 | --- | --- | --- |
-| T0 target closure | 110 个实际 undefined symbols | 先让 target R8-R13 闭环 |
+| T0 target closure | 112 个实际 undefined symbols | 先让 target R8-R13 闭环 |
 | T1 common NDK ABI | 常用 libc/libm/libdl/pthread/NDK 平台库 | 跑普通商业 SDK |
 | T2 full export ABI | public API/version manifest 全量 | 完整平台兼容 |
 
@@ -1452,7 +1452,7 @@ device                                  emulator-5554 API 37
 JNIEnv slots                            233 (4 reserved + 229 callable)
 JavaVM slots                            8 (3 reserved + 5 callable)
 target arm64 modules                    8
-target unique undefined symbols        110
+target unique undefined symbols        112
 target unresolved symbols               0
 target LOAD alignment                   0x4000
 target instructions                     34,853
@@ -1564,7 +1564,7 @@ private 和 shared 文件映射均已支持；PT_TLS 和动态 TLS 已闭环；�
 - SyscallDispatcher；
 - FD/VFS/Futex/mmap；
 - Bionic symbol manifest；
-- 当前 target 八个 `.so` 的 110 个 undefined symbols T0 closure；
+- 当前 target 八个 `.so` 的 112 个 undefined symbols T0 closure；
 - Guest module dependency graph 和 dlopen/dlsym/dladdr。
 - 4 KB/16 KB page policy 和 Guest API struct layout。
 
@@ -1592,6 +1592,7 @@ target nativeFormatProbe                PASS (596)
 target nativeMathProbe                  PASS (597)
 target nativeSystemProbe                PASS (598)
 target nativeLibcProbe                  PASS (599)
+target nativeSocketProbe                PASS (600)
 ```
 
 行为分发已覆盖 Field/Call/Nonvirtual/Static A/V/varargs、字符串、基础数组与

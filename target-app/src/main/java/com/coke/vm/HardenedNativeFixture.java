@@ -80,6 +80,9 @@ public final class HardenedNativeFixture {
     /** Guest string, ctype and numeric conversion probe. */
     public static native int nativeLibcProbe();
 
+    /** Guest socketpair/read/write/shutdown probe. */
+    public static native int nativeSocketProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -276,5 +279,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndRegister();
         int result = nativeLibcProbe();
         return result == 599 ? 599 : result;
+    }
+
+    /** Guest native socket path -> 600. */
+    public static int probeSocket() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAndRegister();
+        int result = nativeSocketProbe();
+        return result == 600 ? 600 : result;
     }
 }
