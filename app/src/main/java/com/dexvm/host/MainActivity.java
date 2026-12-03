@@ -17,6 +17,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
 import android.widget.GridView;
@@ -82,6 +84,10 @@ public class MainActivity extends Activity {
     private TextView runLogView;
     private ScrollView runLogScroll;
     private FrameLayout guestSlot;
+    private View runningHeaderView;
+    private LinearLayout guestActionBar;
+    private TextView guestActionTitle;
+    private FrameLayout.LayoutParams guestCardLayoutParams;
     private TextView backView;
     private FrameLayout guestCardView;
     private FrameLayout logCardView;
@@ -102,10 +108,10 @@ public class MainActivity extends Activity {
     // AOSP starting window（VM 解析，宿主显示；首帧/切换后不再应用）
     private boolean startingWindowApplied = false;
     private volatile boolean destroyed = false;
-    // guest 逻辑窗口尺寸（宽固定 540；高度按宿主内容区宽高比在启动前确定，
+    // guest 逻辑窗口尺寸（宽固定 720 = 360dp；高度按宿主内容区宽高比在启动前确定，
     // 保证 540xh -> 内容区的 x/y 缩放系数一致，文字不再纵向拉伸）。
-    private int guestWinW = 540;
-    private int guestWinH = 960;
+    private int guestWinW = 720;
+    private int guestWinH = 1600;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -324,8 +330,26 @@ public class MainActivity extends Activity {
         logToggleView.setVisibility(View.GONE);
         logToggleView.setOnClickListener(v -> toggleLogGuest());
         header.addView(logToggleView);
+        runningHeaderView = header;
         column.addView(header, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Guest Activity ActionBar（全屏会话显示；应用标题由 VM 会话提供）
+        guestActionBar = new LinearLayout(this);
+        guestActionBar.setOrientation(LinearLayout.HORIZONTAL);
+        guestActionBar.setGravity(Gravity.CENTER_VERTICAL);
+        guestActionBar.setPadding(dp(16), 0, dp(16), 0);
+        guestActionBar.setBackgroundColor(Color.WHITE);
+        guestActionTitle = new TextView(this);
+        guestActionTitle.setTextColor(COLOR_TEXT);
+        guestActionTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        guestActionTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        guestActionBar.addView(guestActionTitle, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        guestActionBar.setVisibility(View.GONE);
+        column.addView(guestActionBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(56)));
 
         // 内容区：启动日志全屏（默认）；首帧就绪后切 guest 全屏，可切回日志
         FrameLayout content = new FrameLayout(this);
@@ -337,10 +361,10 @@ public class MainActivity extends Activity {
         guestCardView.setBackground(card(COLOR_CARD_SOFT, 20));
         guestCardView.setPadding(dp(6), dp(6), dp(6), dp(6));
         guestCardView.setVisibility(View.GONE);
-        FrameLayout.LayoutParams guestLp = new FrameLayout.LayoutParams(
+        guestCardLayoutParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        guestLp.setMargins(dp(12), 0, dp(12), dp(10));
-        content.addView(guestCardView, guestLp);
+        guestCardLayoutParams.setMargins(dp(12), 0, dp(12), dp(10));
+        content.addView(guestCardView, guestCardLayoutParams);
         // guest 画面铺满内容区（540x960 逻辑窗口由 attachGuestRootScaled
         // 缩放映射到宿主尺寸；不再用横竖滚动容器，避免只显示左上角）。
         guestSlot = new FrameLayout(this);
@@ -371,12 +395,64 @@ public class MainActivity extends Activity {
 
     private void showDesktop() {
         if (!running) releaseSessionUi();
+        exitGuestFullscreen();
         runningView.setVisibility(View.GONE);
         desktopView.setVisibility(View.VISIBLE);
         refreshApps();
     }
 
+    private void enterGuestFullscreen() {
+        if (runningHeaderView != null) runningHeaderView.setVisibility(View.GONE);
+        if (guestActionBar != null) guestActionBar.setVisibility(View.VISIBLE);
+        if (guestCardView != null) {
+            guestCardView.setBackground(null);
+            guestCardView.setPadding(0, 0, 0, 0);
+        }
+        if (guestCardLayoutParams != null) {
+            guestCardLayoutParams.setMargins(0, 0, 0, 0);
+            if (guestCardView != null) guestCardView.setLayoutParams(guestCardLayoutParams);
+        }
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().setDecorFitsSystemWindows(false);
+        hideSystemBars();
+    }
+
+    private void exitGuestFullscreen() {
+        if (runningHeaderView != null) runningHeaderView.setVisibility(View.VISIBLE);
+        if (guestActionBar != null) guestActionBar.setVisibility(View.GONE);
+        if (guestCardView != null) {
+            guestCardView.setBackground(card(COLOR_CARD_SOFT, 20));
+            guestCardView.setPadding(dp(6), dp(6), dp(6), dp(6));
+        }
+        if (guestCardLayoutParams != null) {
+            guestCardLayoutParams.setMargins(dp(12), 0, dp(12), dp(10));
+            if (guestCardView != null) guestCardView.setLayoutParams(guestCardLayoutParams);
+        }
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().setDecorFitsSystemWindows(true);
+        WindowInsetsController controller = getWindow().getInsetsController();
+        if (controller != null) {
+            controller.show(WindowInsets.Type.systemBars());
+        }
+    }
+
+    private void hideSystemBars() {
+        WindowInsetsController controller = getWindow().getInsetsController();
+        if (controller == null) return;
+        controller.hide(WindowInsets.Type.statusBars() |
+                WindowInsets.Type.navigationBars());
+        controller.setSystemBarsBehavior(
+                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && running && sessionMode) hideSystemBars();
+    }
+
     private void releaseSessionUi() {
+        exitGuestFullscreen();
         sPopupMaterializer = null;
         if (sessionMaterializer != null) {
             sessionMaterializer.close();
@@ -584,11 +660,13 @@ public class MainActivity extends Activity {
         }
         sessionMode = true;
         sessionExitRequested = false;
+        enterGuestFullscreen();
         sessionMaterializer = null;
         sPopupMaterializer = null;
         sessionRootView = null;
         running = true;
         showRunning(label, "启动中…");
+        if (guestActionTitle != null) guestActionTitle.setText(label);
         NativeBridge.nativeClearRunProgress();
         runLogView.setText("");
         startProgressPoll();
@@ -633,6 +711,7 @@ public class MainActivity extends Activity {
         }
         sessionMode = true;
         sessionExitRequested = false;
+        enterGuestFullscreen();
         running = true;
         showRunning("恢复会话", "正在恢复画面…");
         startProgressPoll();
@@ -652,10 +731,10 @@ public class MainActivity extends Activity {
             int w = guestSlot.getWidth();
             int h = guestSlot.getHeight();
             if (w > 0 && h > 0 && w == lastW && h == lastH) {
-                guestWinW = 540;
+                guestWinW = 720;
                 int gh = Math.round(guestWinW * (float) h / (float) w);
                 if (gh < 960) gh = 960;
-                if (gh > 1400) gh = 1400;
+                if (gh > 2000) gh = 2000;
                 guestWinH = gh;
                 try {
                     NativeBridge.nativeSetGuestWindowSize(guestWinW, guestWinH);
@@ -670,8 +749,8 @@ public class MainActivity extends Activity {
                 awaitGuestSlotThenStart(app, apkPath, label, attempt + 1, w, h);
             } else {
                 // 兜底：按当前尺寸启动（极端布局异常时不永久卡住）。
-                guestWinW = 540;
-                guestWinH = 960;
+                guestWinW = 720;
+                guestWinH = 1600;
                 try {
                     NativeBridge.nativeSetGuestWindowSize(guestWinW, guestWinH);
                 } catch (Throwable ignored) {

@@ -319,6 +319,7 @@ Value OsReadlink(VMState& state, VObject* self, const Value* args, size_t n, boo
 Value PILoadXmlMetaData(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetProviderInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetResourcesForApplication(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetPackageUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMResolveContentProvider(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ProcessMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ProcessMyTid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

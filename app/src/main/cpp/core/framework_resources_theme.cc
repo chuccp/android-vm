@@ -1,6 +1,7 @@
 // Resources, themes, XML/assets and drawable registration.
 
 #include "core/framework_app_common.h"
+#include "core/framework_dialog.h"
 
 namespace dexvm::runtime {
 
@@ -1395,8 +1396,8 @@ VObject* ResDisplayMetrics(VMState& state, VObject* res) {
   auto setf = [&](const char* n, float v) {
     if (VField* ff = FindInstanceField(dm->klass, n)) SetFField(dm, ff->offset, v);
   };
-  seti("widthPixels", 540);
-  seti("heightPixels", 960);
+  seti("widthPixels", GuestWindowWidth());
+  seti("heightPixels", GuestWindowHeight());
   setf("density", 2.0f);
   seti("densityDpi", 320);
   setf("scaledDensity", 2.0f);

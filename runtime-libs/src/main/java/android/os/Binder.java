@@ -21,7 +21,7 @@ public class Binder implements IBinder {
     }
 
     public static int getCallingUid() {
-        return 0;
+        return android.os.Process.myUid();
     }
 
     public static final boolean isProxy() {

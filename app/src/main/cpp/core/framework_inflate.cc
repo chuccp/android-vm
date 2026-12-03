@@ -55,8 +55,10 @@ const char* AttrNameById(uint32_t id) {
     case 0x010100d4: return "background";
     case 0x010100d5: return "padding";
     case 0x010100d6: return "paddingLeft";
+    case 0x010103b3: return "paddingLeft";
     case 0x010100d7: return "paddingTop";
     case 0x010100d8: return "paddingRight";
+    case 0x010103b4: return "paddingRight";
     case 0x010100d9: return "paddingBottom";
     case 0x010100dc: return "visibility";
     case 0x010100af: return "gravity";
@@ -1081,7 +1083,47 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
       // ---- 属性映射 ----
       LayoutOverrides ov;
       const bool tab_layout_class = IsTabLayoutClass(view->klass);
+      std::vector<session::XmlResAttr> attrs = ev.attrs;
+      uint32_t style_id = 0;
       for (const auto& attr : ev.attrs) {
+        if (AttrName(attr) == "style" &&
+            (attr.value_type == kValueReference ||
+             attr.value_type == kValueDynamicReference)) {
+          style_id = attr.value_data;
+          break;
+        }
+      }
+      if (style_id != 0) {
+        const ResourceSeam* seam = GetResourceSeam();
+        std::vector<session::XmlResAttr> inherited;
+        std::vector<std::vector<session::StyleItem>> levels;
+        uint32_t current_style = style_id;
+        for (int depth = 0; depth < 32 && current_style != 0; ++depth) {
+          uint32_t parent = 0;
+          std::vector<session::StyleItem> items;
+          std::string ignored;
+          if (seam == nullptr || seam->lookup_style == nullptr ||
+              !seam->lookup_style(ctx.apk_path, current_style, &parent, &items,
+                                  &ignored)) {
+            break;
+          }
+          levels.push_back(std::move(items));
+          current_style = parent;
+        }
+        for (auto level = levels.rbegin(); level != levels.rend(); ++level) {
+          for (const auto& item : *level) {
+            session::XmlResAttr attr;
+            attr.res_id = item.name;
+            attr.value_type = item.type;
+            attr.value_data = item.data;
+            attr.value = item.string;
+            inherited.push_back(std::move(attr));
+          }
+        }
+        inherited.insert(inherited.end(), attrs.begin(), attrs.end());
+        attrs = std::move(inherited);
+      }
+      for (const auto& attr : attrs) {
         std::string_view name = AttrName(attr);
         if (name.empty()) continue;
         if (name == "id") {

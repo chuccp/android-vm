@@ -80,11 +80,11 @@ namespace {
 
 constexpr const char* kClassName = "com/dexvm/host/NativeBridge";
 
-// 首帧窗口（M4.2 固定 guest 窗口；窗口尺寸链后置）。默认 540x960；
+// 首帧窗口（M4.2 固定 guest 窗口；窗口尺寸链后置）。默认 720x1280；
 // 宿主可按内容区宽高比在启动前通过 nativeSetGuestWindowSize 调整高度，
 // 使物化画面的 x/y 缩放系数一致（避免文字被纵向拉伸）。
-constexpr int32_t kGuestWindowWidth = 540;
-constexpr int32_t kGuestWindowHeight = 960;
+constexpr int32_t kGuestWindowWidth = 720;
+constexpr int32_t kGuestWindowHeight = 1280;
 std::atomic<int32_t> g_guest_window_width{kGuestWindowWidth};
 std::atomic<int32_t> g_guest_window_height{kGuestWindowHeight};
 

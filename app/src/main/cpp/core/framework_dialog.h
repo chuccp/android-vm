@@ -17,6 +17,8 @@ struct VMState;
 
 // 会话宿主内容根与逻辑窗口尺寸（runtime_contract 会话启动时登记）。
 void SetDialogHostView(VObject* content, int32_t width, int32_t height);
+int32_t GuestWindowWidth();
+int32_t GuestWindowHeight();
 
 // Dialog.show(...) / Dialog.dismiss(...)：VmLayoutHost intrinsic 实现体。
 Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

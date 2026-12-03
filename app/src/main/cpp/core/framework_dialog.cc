@@ -63,8 +63,8 @@ std::vector<DialogEntry>& Registry() {
 }
 
 VObject* g_host_content = nullptr;
-int32_t g_host_width = 540;
-int32_t g_host_height = 960;
+int32_t g_host_width = 720;
+int32_t g_host_height = 1280;
 
 int32_t FieldI(VObject* o, const char* name, int32_t fallback) {
   if (o == nullptr || o->klass == nullptr) return fallback;
@@ -82,7 +82,7 @@ int32_t DialogHostWidth() {
     int32_t w = FieldI(g_host_content, "mRight", 0) - FieldI(g_host_content, "mLeft", 0);
     if (w > 0) return w;
   }
-  return g_host_width > 0 ? g_host_width : 540;
+  return g_host_width > 0 ? g_host_width : 720;
 }
 
 int32_t DialogHostHeight() {
@@ -90,7 +90,7 @@ int32_t DialogHostHeight() {
     int32_t h = FieldI(g_host_content, "mBottom", 0) - FieldI(g_host_content, "mTop", 0);
     if (h > 0) return h;
   }
-  return g_host_height > 0 ? g_host_height : 960;
+  return g_host_height > 0 ? g_host_height : 1280;
 }
 
 void Diag(const char* what, const std::string& detail) {
@@ -213,6 +213,9 @@ void SetDialogHostView(VObject* content, int32_t width, int32_t height) {
   if (width > 0) g_host_width = width;
   if (height > 0) g_host_height = height;
 }
+
+int32_t GuestWindowWidth() { return DialogHostWidth(); }
+int32_t GuestWindowHeight() { return DialogHostHeight(); }
 
 Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;

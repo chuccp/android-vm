@@ -1742,6 +1742,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(pm_cls, "getResourcesForApplication",
                        {"Landroid/content/pm/ApplicationInfo;"},
                        "Landroid/content/res/Resources;", pub, PMGetResourcesForApplication);
+    AddIntrinsicMethod(pm_cls, "getPackageUid", {"Ljava/lang/String;", "I"}, "I", pub,
+                       PMGetPackageUid);
     // 组件启用态面（AOSP PMS；VM 无 PackageManager 写入面——默认态/空转）
     AddIntrinsicMethod(pm_cls, "getComponentEnabledSetting",
                        {"Landroid/content/ComponentName;"}, "I", pub, ReturnZeroInt);

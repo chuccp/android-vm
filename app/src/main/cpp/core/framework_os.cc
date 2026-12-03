@@ -1939,6 +1939,17 @@ Value OsMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   return ProcessMyUid(state, self, args, n, ok);
 }
 
+Value PMGetPackageUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = static_cast<int32_t>(::getuid());
+  return r;
+}
+
 // ErrnoException(String functionName, int errno)：字段 + detailMessage（getMessage 继承面）
 Value ErrnoExceptionInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
