@@ -77,6 +77,9 @@ public final class HardenedNativeFixture {
     /** Guest uname/time/prctl/ptrace observation probe. */
     public static native int nativeSystemProbe();
 
+    /** Guest string, ctype and numeric conversion probe. */
+    public static native int nativeLibcProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -265,5 +268,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndRegister();
         int result = nativeSystemProbe();
         return result == 598 ? 598 : result;
+    }
+
+    /** Guest libc string/ctype conversion -> 599. */
+    public static int probeLibc() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAndRegister();
+        int result = nativeLibcProbe();
+        return result == 599 ? 599 : result;
     }
 }

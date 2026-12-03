@@ -260,6 +260,13 @@ int main(int argc, char** argv) {
                 system.ok ? "fixture system observation probe passed (result " +
                                 std::to_string(system.value) + ")"
                           : system.error);
+  dexvm::nativevm::NativeCallResult libc = runtime.CallExport(
+      "Java_com_coke_vm_HardenedNativeFixture_nativeLibcProbe",
+      {runtime.guest_jni_env(), 0});
+  pass &= Check(libc.ok && libc.value == 599,
+                libc.ok ? "fixture string/ctype probe passed (result " +
+                              std::to_string(libc.value) + ")"
+                        : libc.error);
 
   dexvm::nativevm::NativeCallResult identity = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_c", {0, 0});

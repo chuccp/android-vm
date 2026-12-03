@@ -20,6 +20,7 @@
 
 #include "nativevm/guest_format.h"
 #include "nativevm/guest_math.h"
+#include "nativevm/guest_string.h"
 
 namespace dexvm::nativevm {
 namespace {
@@ -170,6 +171,11 @@ GuestNativeRuntime::GuestNativeRuntime()
     ++token;
   }
   VisitGuestMathSymbols([&](const std::string& symbol) {
+    external_symbols_[symbol] = token;
+    external_names_[token] = symbol;
+    ++token;
+  });
+  VisitGuestStringSymbols([&](const std::string& symbol) {
     external_symbols_[symbol] = token;
     external_names_[token] = symbol;
     ++token;
@@ -786,6 +792,10 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   const std::string& name = it->second;
   GuestThread* current_thread = threads_->Current();
+  if (IsGuestStringSymbol(name)) {
+    return HandleGuestStringSymbol(name, cpu, address_space_, *threads_,
+                                   current_thread, error);
+  }
   if (IsGuestMathSymbol(name)) {
     return HandleGuestMathSymbol(name, cpu, error);
   }

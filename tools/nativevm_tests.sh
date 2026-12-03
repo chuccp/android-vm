@@ -63,6 +63,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -81,6 +82,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -99,6 +101,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -131,6 +134,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/tests/nativevm/runtime_pthread_smoke.cc" \
@@ -147,6 +151,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -165,6 +170,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -183,6 +189,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -201,6 +208,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -219,6 +227,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -237,6 +246,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
@@ -255,6 +265,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \

@@ -233,6 +233,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      597, "nativeMathProbe libm scalar ABI"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeSystem", nullptr, nullptr, 0, 0, "I", true,
      598, "nativeSystemProbe uname/time/prctl/ptrace"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeLibc", nullptr, nullptr, 0, 0, "I", true,
+     599, "nativeLibcProbe string/ctype/conversion"},
 };
 
 inline constexpr int kTargetExamProbeCount =

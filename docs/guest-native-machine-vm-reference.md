@@ -799,7 +799,7 @@ hp_alive_7f()                                   1
 hp_mix_7f(11)                                   204
 fixture JNI_OnLoad                              JNI_VERSION_1_6
 fixture a(7) / c()                              PASS
-target APK R8                                   19/19
+target APK R8                                   20/20
 target APK R1-R8                                8/8
 ```
 

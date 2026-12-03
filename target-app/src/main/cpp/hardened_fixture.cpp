@@ -16,12 +16,14 @@
 #include <unistd.h>
 
 #include <array>
+#include <cctype>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <strings.h>
 #include <vector>
 
 extern "C" int hp_mix_7f(int value);
@@ -454,6 +456,42 @@ Java_com_coke_vm_HardenedNativeFixture_nativeSystemProbe(
   return 598;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_vm_HardenedNativeFixture_nativeLibcProbe(
+    JNIEnv*, jclass) {
+  using Copy = char* (*)(char*, const char*);
+  using Append = char* (*)(char*, const char*);
+  using FindString = char* (*)(char*, const char*);
+  using CompareIgnoreCase = int (*)(const char*, const char*);
+  using ConvertLong = unsigned long (*)(const char*, char**, int);
+  using IsAlphaNumeric = int (*)(int);
+  using ToLower = int (*)(int);
+
+  volatile Copy copy = &strcpy;
+  volatile Append append = &strcat;
+  volatile FindString find_string = &strstr;
+  volatile CompareIgnoreCase compare_ignore_case = &strcasecmp;
+  volatile ConvertLong convert_long = &strtoul;
+  volatile IsAlphaNumeric is_alpha_numeric = &isalnum;
+  volatile ToLower to_lower = &tolower;
+
+  char value[64] = {};
+  if (copy(value, "Abc:123") != value) return -1;
+  if (append(value, ":x") != value) return -2;
+  if (std::strcmp(value, "Abc:123:x") != 0) return -3;
+  if (std::strchr(value, ':') != value + 3) return -4;
+  if (find_string(value, "123") != value + 4) return -5;
+  if (compare_ignore_case(value, "abc:123:x") != 0) return -6;
+  if (std::atoi("42") != 42) return -7;
+  char* end = nullptr;
+  if (convert_long("ff", &end, 16) != 255 || end == nullptr ||
+      *end != '\0') {
+    return -8;
+  }
+  if (is_alpha_numeric('A') == 0 || to_lower('A') != 'a') return -9;
+  return 599;
+}
+
 const JNINativeMethod kFixtureMethods[] = {
     {const_cast<char*>("a"), const_cast<char*>("(I)I"),
      reinterpret_cast<void*>(&Java_com_coke_vm_HardenedNativeFixture_a)},
@@ -485,6 +523,10 @@ const JNINativeMethod kFixtureMethods[] = {
      const_cast<char*>("()I"),
      reinterpret_cast<void*>(
          &Java_com_coke_vm_HardenedNativeFixture_nativeSystemProbe)},
+    {const_cast<char*>("nativeLibcProbe"),
+     const_cast<char*>("()I"),
+     reinterpret_cast<void*>(
+         &Java_com_coke_vm_HardenedNativeFixture_nativeLibcProbe)},
 };
 
 extern "C" JNIEXPORT void JNICALL

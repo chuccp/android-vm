@@ -103,6 +103,7 @@ add_library(dexvm_nativevm STATIC
   nativevm/guest_futex.cc
   nativevm/guest_format.cc
   nativevm/guest_math.cc
+  nativevm/guest_string.cc
   nativevm/guest_native_runtime.cc
   nativevm/guest_syscall.cc
   nativevm/guest_signal.cc
