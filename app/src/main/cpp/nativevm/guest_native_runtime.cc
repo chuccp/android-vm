@@ -59,6 +59,11 @@ GuestNativeRuntime::GuestNativeRuntime()
       });
   syscalls_ = std::make_unique<GuestSyscallDispatcher>(
       address_space_, *threads_, 4096);
+  environment_ = {
+      {"PATH", "/system/bin"},
+      {"ANDROID_ROOT", "/system"},
+      {"ANDROID_DATA", "/data"},
+  };
   threads_->SetExitCallback(
       [this](GuestThread& thread, A64Cpu& cpu, std::string* error) {
         return RunThreadKeyDestructors(thread, cpu, error);
@@ -144,6 +149,8 @@ GuestNativeRuntime::GuestNativeRuntime()
       "calloc",               "pthread_getspecific", "pthread_once",
       "pthread_setspecific",  "pthread_key_delete", "pthread_key_create",
       "getauxval",            "__system_property_get", "strncmp",
+      "getenv",               "setenv",             "unsetenv",
+      "clearenv",
       "memfd_create",         "fprintf",           "fflush",
       "pthread_create",       "pthread_join",
       "pthread_detach",        "pthread_self",     "pthread_equal",
@@ -1065,6 +1072,57 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(0);
   }
   if (name == "getpid") return set_result(static_cast<uint64_t>(::getpid()));
+  if (name == "getenv") {
+    const std::string key = read_string(cpu.ReadX(0));
+    uint64_t value_address = 0;
+    {
+      std::lock_guard<std::mutex> lock(environment_mutex_);
+      auto value = environment_.find(key);
+      if (value == environment_.end()) return set_result(0);
+      auto cached = environment_strings_.find(key);
+      if (cached != environment_strings_.end()) {
+        return set_result(cached->second);
+      }
+    }
+    std::string value;
+    {
+      std::lock_guard<std::mutex> lock(environment_mutex_);
+      value = environment_[key];
+    }
+    value_address = AllocateGuestString(value, error);
+    if (value_address == 0) return false;
+    {
+      std::lock_guard<std::mutex> lock(environment_mutex_);
+      environment_strings_[key] = value_address;
+    }
+    return set_result(value_address);
+  }
+  if (name == "setenv") {
+    const std::string key = read_string(cpu.ReadX(0));
+    const std::string value = read_string(cpu.ReadX(1));
+    if (key.empty() || key.find('=') != std::string::npos) {
+      return set_negative_result(EINVAL);
+    }
+    std::lock_guard<std::mutex> lock(environment_mutex_);
+    if (cpu.ReadX(2) != 0 || environment_.find(key) == environment_.end()) {
+      environment_[key] = value;
+      environment_strings_.erase(key);
+    }
+    return set_result(0);
+  }
+  if (name == "unsetenv") {
+    const std::string key = read_string(cpu.ReadX(0));
+    std::lock_guard<std::mutex> lock(environment_mutex_);
+    environment_.erase(key);
+    environment_strings_.erase(key);
+    return set_result(0);
+  }
+  if (name == "clearenv") {
+    std::lock_guard<std::mutex> lock(environment_mutex_);
+    environment_.clear();
+    environment_strings_.clear();
+    return set_result(0);
+  }
   if (name == "__android_log_print") {
     const std::string tag = read_string(cpu.ReadX(1));
     std::string message;

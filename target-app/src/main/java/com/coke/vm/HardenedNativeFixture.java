@@ -83,6 +83,9 @@ public final class HardenedNativeFixture {
     /** Guest socketpair/read/write/shutdown probe. */
     public static native int nativeSocketProbe();
 
+    /** Guest private environment table probe. */
+    public static native int nativeEnvProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -287,5 +290,13 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndRegister();
         int result = nativeSocketProbe();
         return result == 600 ? 600 : result;
+    }
+
+    /** Guest environment isolation -> 601. */
+    public static int probeEnv() {
+        HardenedNativeLoader.ensureLoaded();
+        HardenedNativeLoader.loadAndRegister();
+        int result = nativeEnvProbe();
+        return result == 601 ? 601 : result;
     }
 }

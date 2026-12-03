@@ -274,6 +274,13 @@ int main(int argc, char** argv) {
                 socket.ok ? "fixture native socket probe passed (result " +
                                 std::to_string(socket.value) + ")"
                           : socket.error);
+  dexvm::nativevm::NativeCallResult environment = runtime.CallExport(
+      "Java_com_coke_vm_HardenedNativeFixture_nativeEnvProbe",
+      {runtime.guest_jni_env(), 0});
+  pass &= Check(environment.ok && environment.value == 601,
+                environment.ok ? "fixture environment probe passed (result " +
+                                      std::to_string(environment.value) + ")"
+                                : environment.error);
 
   dexvm::nativevm::NativeCallResult identity = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_c", {0, 0});

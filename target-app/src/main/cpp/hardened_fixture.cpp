@@ -509,6 +509,23 @@ Java_com_coke_vm_HardenedNativeFixture_nativeSocketProbe(
   return 600;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_vm_HardenedNativeFixture_nativeEnvProbe(
+    JNIEnv*, jclass) {
+  if (setenv("NESTSPACE_VM_ENV", "guest", 1) != 0) return -1;
+  const char* value = getenv("NESTSPACE_VM_ENV");
+  if (value == nullptr || std::strcmp(value, "guest") != 0) return -2;
+  if (setenv("NESTSPACE_VM_ENV", "ignored", 0) != 0) return -3;
+  value = getenv("NESTSPACE_VM_ENV");
+  if (value == nullptr || std::strcmp(value, "guest") != 0) return -4;
+  if (setenv("NESTSPACE_VM_ENV", "updated", 1) != 0) return -5;
+  value = getenv("NESTSPACE_VM_ENV");
+  if (value == nullptr || std::strcmp(value, "updated") != 0) return -6;
+  if (unsetenv("NESTSPACE_VM_ENV") != 0) return -7;
+  if (getenv("NESTSPACE_VM_ENV") != nullptr) return -8;
+  return 601;
+}
+
 const JNINativeMethod kFixtureMethods[] = {
     {const_cast<char*>("a"), const_cast<char*>("(I)I"),
      reinterpret_cast<void*>(&Java_com_coke_vm_HardenedNativeFixture_a)},
@@ -548,6 +565,10 @@ const JNINativeMethod kFixtureMethods[] = {
      const_cast<char*>("()I"),
      reinterpret_cast<void*>(
          &Java_com_coke_vm_HardenedNativeFixture_nativeSocketProbe)},
+    {const_cast<char*>("nativeEnvProbe"),
+     const_cast<char*>("()I"),
+     reinterpret_cast<void*>(
+         &Java_com_coke_vm_HardenedNativeFixture_nativeEnvProbe)},
 };
 
 extern "C" JNIEXPORT void JNICALL

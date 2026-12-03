@@ -114,6 +114,9 @@ class GuestNativeRuntime {
   GuestThread* main_thread_ = nullptr;
   std::map<std::string, uint64_t> external_symbols_;
   std::map<uint64_t, std::string> external_names_;
+  std::mutex environment_mutex_;
+  std::map<std::string, std::string> environment_;
+  std::map<std::string, uint64_t> environment_strings_;
   std::mutex allocation_mutex_;
   std::map<uint64_t, size_t> allocations_;
   std::mutex file_mutex_;

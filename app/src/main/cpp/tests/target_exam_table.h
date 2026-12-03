@@ -237,6 +237,8 @@ inline constexpr TargetExamProbe kTargetExamProbes[] = {
      599, "nativeLibcProbe string/ctype/conversion"},
     {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeSocket", nullptr, nullptr, 0, 0, "I", true,
      600, "nativeSocketProbe socketpair/read/write/shutdown"},
+    {8, "Lcom/coke/vm/HardenedNativeFixture;", "probeEnv", nullptr, nullptr, 0, 0, "I", true,
+     601, "nativeEnvProbe private environment table"},
 };
 
 inline constexpr int kTargetExamProbeCount =

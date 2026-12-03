@@ -18,7 +18,7 @@ R4 I/O / network                7/7  PASS
 R5 third-party libraries       16/16 PASS
 R6 Android framework            6/6  PASS
 R7 resources/media/first frame  3/3  PASS
-R8 hardened JNI                 21/21 PASS
+R8 hardened JNI                 22/22 PASS
 Total                           8/8 rounds ALL GREEN
 ```
 
@@ -115,7 +115,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
-| `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、112 undefined、0 unresolved |
+| `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、115 undefined、0 unresolved |
 | target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
@@ -153,7 +153,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
   `DTPMOD64/DTPREL64/TPREL64/TLSDESC`、`__tls_get_addr`、动态 TLS
   descriptor resolver、`DT_FINI/DT_FINI_ARRAY`、`__cxa_atexit/__cxa_finalize`
   和模块 TLS 注销已通过 host 与设备探针。target `nativeTlsProbe` 返回 592；
-  R8 为 21/21。完整 VFS 权限模型仍未完成。
+  R8 为 22/22。完整 VFS 权限模型仍未完成。
 - P3 JNI ABI 基础设施已接入：229 个 JNIEnv callable 槽和 5 个 JavaVM
   callable 槽全部自动安装为 Guest token，不再出现空槽或宿主函数指针；
   Guest A64 已实测调用 `GetVersion`、JavaVM `GetEnv`。行为层已接入
@@ -182,6 +182,8 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 - P2 原生 socket 基础已接入：`socket/socketpair/shutdown` 复用 Guest FD 表，
   socket 数据继续通过统一 `read/write` 路径访问 Guest 缓冲；target
   `nativeSocketProbe` 完成 Unix socketpair 双向收发并返回 600。
+- P3 Guest 私有环境表已接入：`getenv/setenv/unsetenv/clearenv` 使用 VM
+  自己的变量表，不回读宿主环境；target `nativeEnvProbe` 返回 601。
 - P5 解释器 SMC 已接入：Guest 地址空间写操作和 `mprotect/unmap/__clear_cache`
   推进 per-range code epoch；`LSLV/LSRV/ASRV/RORV`、UBFM、`MRS CTR_EL0`、
   `DC CVAU`、`IC IVAU`、cache barrier 和 A64 HINT（含 `YIELD`/`WFE`/
