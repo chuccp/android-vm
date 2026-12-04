@@ -2365,6 +2365,13 @@ Value LPInit(VMState& state, VObject* self, const Value* args, size_t n, bool* o
     if (wf != nullptr) SetIField(self, wf->offset, args[0].i);
     if (hf != nullptr) SetIField(self, hf->offset, args[1].i);
   }
+  if (n >= 3) {
+    // LinearLayout.LayoutParams(width, height, weight)。漏存 weight 会让
+    // 0dp+weight=1 的主内容区永久保持 0 宽/0 高。
+    if (VField* wf = FindInstanceField(self->klass, "weight")) {
+      SetFField(self, wf->offset, args[2].f);
+    }
+  }
   return Value{};
 }
 

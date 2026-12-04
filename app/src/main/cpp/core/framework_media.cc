@@ -110,6 +110,13 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
   } else if (name == "phone") {
     // AOSP Context.TELEPHONY_SERVICE = "phone"
     r.ref = reinterpret_cast<ObjHeader*>(AllocTelephonyManager(state));
+  } else if (name == "activity") {
+    // AOSP Context.ACTIVITY_SERVICE：Glide/Room 等会读取内存类别。
+    bool am_ok = true;
+    VObject* am = NewLibObject(state, "Landroid/app/ActivityManager;", {}, nullptr, 0,
+                               &am_ok);
+    if (am == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(am);
   } else if (name == "connectivity") {
     // AOSP Context.CONNECTIVITY_SERVICE = "connectivity"（宿主在线投影）
     r.ref = reinterpret_cast<ObjHeader*>(AllocConnectivityManager(state));
@@ -190,6 +197,12 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
     r.ref = reinterpret_cast<ObjHeader*>(AllocAudioManager(state));
   } else if (klass->descriptor == "Landroid/telephony/TelephonyManager;") {
     r.ref = reinterpret_cast<ObjHeader*>(AllocTelephonyManager(state));
+  } else if (klass->descriptor == "Landroid/app/ActivityManager;") {
+    bool am_ok = true;
+    VObject* am = NewLibObject(state, "Landroid/app/ActivityManager;", {}, nullptr, 0,
+                               &am_ok);
+    if (am == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(am);
   } else if (klass->descriptor == "Landroid/net/ConnectivityManager;") {
     r.ref = reinterpret_cast<ObjHeader*>(AllocConnectivityManager(state));
   } else if (klass->descriptor == "Landroid/net/wifi/WifiManager;") {

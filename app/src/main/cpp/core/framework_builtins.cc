@@ -1282,6 +1282,22 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(activity, "onPostCreate", {"Landroid/os/Bundle;"}, "V", prot, NoOp);
     AddIntrinsicMethod(activity, "onResume", {}, "V", prot, NoOp);
     AddIntrinsicMethod(activity, "onPostResume", {}, "V", prot, NoOp);
+    // AOSP Activity.runOnUiThread：后台完成回调必须重新投递到主 Looper。
+    // 旧空桩会静默丢弃回调（TVClaw 会话创建成功后仍停在加载页）。
+    AddIntrinsicMethod(activity, "runOnUiThread", {"Ljava/lang/Runnable;"}, "V", pub,
+                       [](VMState& st, VObject*, const Value* args, size_t n, bool* ok) {
+                         *ok = true;
+                         if (n < 1 || args[0].ref == nullptr) {
+                           st.ThrowNew("Ljava/lang/NullPointerException;", "action == null");
+                           *ok = false;
+                           return Value{};
+                         }
+                         if (!PostRunnableToMainLooper(
+                                 st, static_cast<VObject*>(args[0].ref))) {
+                           *ok = false;
+                         }
+                         return Value{};
+                       });
     // Activity.getLayoutInflater（AOSP PhoneWindow.getLayoutInflater 等价面）：
     // api_stubs 的 null 桩会让 FragmentActivity host callback 的
     // LayoutInflater.cloneInContext 收到 null receiver（androidx Fragment

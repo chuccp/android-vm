@@ -492,6 +492,38 @@ bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
 }  // namespace
 size_t IdleHandlerRuns() { return g_idle_handler_runs; }
 
+bool PostRunnableToMainLooper(VMState& state, VObject* runnable) {
+  if (runnable == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "action == null");
+    return false;
+  }
+  VObject* looper = EnsureMainLooper(state);
+  if (looper == nullptr) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "main Looper unavailable");
+    return false;
+  }
+  VClass* handler_cls = state.linker->FindClass("Landroid/os/Handler;");
+  if (handler_cls == nullptr || !CheckClassDefinition(state, handler_cls) ||
+      !state.linker->InitializeClass(handler_cls, &state)) {
+    if (!state.HasPendingException()) {
+      state.ThrowNew("Ljava/lang/IllegalStateException;", "Handler unavailable");
+    }
+    return false;
+  }
+  VObject* handler = state.linker->AllocObject(handler_cls);
+  if (handler == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "runOnUiThread Handler");
+    return false;
+  }
+  SetRefField(handler, kHandlerLooper, reinterpret_cast<ObjHeader*>(looper));
+  SetRefField(handler, kHandlerQueue, GetRefField(looper, kLooperQueue));
+  Value action{};
+  action.ref = reinterpret_cast<ObjHeader*>(runnable);
+  bool ok = true;
+  HandlerPost(state, handler, &action, 1, &ok);
+  return ok;
+}
+
 // 实时泵（常驻会话）：只出队到期消息（postDelayed 按真实时间等待，不虚拟
 // 推进——应用自投递重试不会形成消息洪水）；无到期消息即返回。
 bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched, std::string* error) {

@@ -192,6 +192,8 @@ bool PumpLooperQueues(VMState& state, std::string* error);
 bool PumpLooperQueuesCount(VMState& state, std::string* error, size_t* dispatched);
 // 实时语义泵（常驻会话）：只派发已到期消息，postDelayed 按真实时间等待
 bool PumpLooperQueuesRealtime(VMState& state, std::string* error, size_t* dispatched);
+// AOSP Activity.runOnUiThread 公共落点：把 Runnable 投递到进程主 Looper。
+bool PostRunnableToMainLooper(VMState& state, VObject* runnable);
 // IdleHandler 执行轮数（会话诊断）
 size_t IdleHandlerRuns();
 
