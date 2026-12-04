@@ -518,6 +518,11 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path, boo
     dexvm::runtime::VObject* guest_activity = nullptr;  // 会话 loop 的内容根来源
     const int32_t guest_w = g_guest_window_width.load(std::memory_order_relaxed);
     const int32_t guest_h = g_guest_window_height.load(std::memory_order_relaxed);
+    // Activity/Application 初始化前就让 DisplayMetrics 看到最终 guest 画布。
+    // 若等到首帧后才设置，tvClaw 等按物理宽自算设计比例的 app 会先读到
+    // framework_dialog 的 720x1280 默认值并缓存 0.667 缩放，之后即使旋转
+    // 重排也不会重新计算，整页始终比正式版小 1/3。
+    dexvm::runtime::SetDialogHostView(nullptr, guest_w, guest_h);
     driver.set_first_frame_presenter([&](dexvm::runtime::VObject* activity,
                                     const dexvm::framework::PhaseRunner& run_phase,
                                     std::string* error) {

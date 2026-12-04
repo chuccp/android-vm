@@ -2098,7 +2098,7 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   // mLeft/mTop/mRight/mBottom、mMeasuredWidth/mMeasuredHeight、mBackgroundColor。
   // 长尾面字段（批量补充轮）：mVisibility/mLayoutParams/mParent/mTag/
   // mAlpha/mTranslationX/mTranslationY/mScrollX/mScrollY（104..168）。
-  VClass* view = MakeClass(linker, &all, "Landroid/view/View;", object, 176, kAccPublic);
+  VClass* view = MakeClass(linker, &all, "Landroid/view/View;", object, 184, kAccPublic);
   if (view != nullptr) {
     AddInstanceField(view, "mContext", "Landroid/content/Context;", 0);
     AddInstanceField(view, "mId", "I", 8);
@@ -2122,6 +2122,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddInstanceField(view, "mTranslationY", "F", 152);
     AddInstanceField(view, "mScrollX", "I", 160);
     AddInstanceField(view, "mScrollY", "I", 168);
+    AddInstanceField(view, "mMinWidth", "I", 176);
+    AddInstanceField(view, "mMinHeight", "I", 180);
     AddStaticField(view, "VISIBLE", "I");
     AddStaticField(view, "INVISIBLE", "I");
     AddStaticField(view, "GONE", "I");

@@ -169,6 +169,12 @@ ObjHeader* ViewRef(VObject* v, const char* name) {
 }
 
 void SetMeasured(VObject* v, int32_t w, int32_t h) {
+  if (VField* min_w = FindInstanceField(v->klass, "mMinWidth")) {
+    w = std::max(w, GetIField(v, min_w->offset));
+  }
+  if (VField* min_h = FindInstanceField(v->klass, "mMinHeight")) {
+    h = std::max(h, GetIField(v, min_h->offset));
+  }
   VField* wf = FindInstanceField(v->klass, "mMeasuredWidth");
   VField* hf = FindInstanceField(v->klass, "mMeasuredHeight");
   if (wf != nullptr) SetIField(v, wf->offset, w);
@@ -318,13 +324,54 @@ Value GetMeasuredHeightAndState(VMState& state, VObject* self, const Value* args
   return r;
 }
 
-Value GetMinimumSize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+Value ViewSetMinimumWidth(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
   (void)state;
-  (void)self;
+  *ok = true;
+  if (n >= 1) {
+    if (VField* f = FindInstanceField(self->klass, "mMinWidth")) {
+      SetIField(self, f->offset, std::max(args[0].i, 0));
+    }
+  }
+  return Value{};
+}
+
+Value ViewSetMinimumHeight(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) {
+    if (VField* f = FindInstanceField(self->klass, "mMinHeight")) {
+      SetIField(self, f->offset, std::max(args[0].i, 0));
+    }
+  }
+  return Value{};
+}
+
+Value ViewGetMinimumWidth(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  (void)state;
   (void)args;
   (void)n;
   *ok = true;
-  return Value{};  // AOSP 默认 suggestMinimum = 0（无背景）
+  Value r{};
+  if (VField* f = FindInstanceField(self->klass, "mMinWidth")) {
+    r.i = std::max(GetIField(self, f->offset), 0);
+  }
+  return r;
+}
+
+Value ViewGetMinimumHeight(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  if (VField* f = FindInstanceField(self->klass, "mMinHeight")) {
+    r.i = std::max(GetIField(self, f->offset), 0);
+  }
+  return r;
 }
 
 Value GetWidth(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -2480,10 +2527,12 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "getMeasuredState", {}, "I", kAccPublic, GetMeasuredState);
   AddIntrinsic(view, "getMeasuredWidthAndState", {}, "I", kAccPublic, GetMeasuredWidthAndState);
   AddIntrinsic(view, "getMeasuredHeightAndState", {}, "I", kAccPublic, GetMeasuredHeightAndState);
-  AddIntrinsic(view, "getMinimumWidth", {}, "I", kAccPublic, GetMinimumSize);
-  AddIntrinsic(view, "getMinimumHeight", {}, "I", kAccPublic, GetMinimumSize);
-  AddIntrinsic(view, "getSuggestedMinimumWidth", {}, "I", kAccPublic, GetMinimumSize);
-  AddIntrinsic(view, "getSuggestedMinimumHeight", {}, "I", kAccPublic, GetMinimumSize);
+  AddIntrinsic(view, "setMinimumWidth", {"I"}, "V", kAccPublic, ViewSetMinimumWidth);
+  AddIntrinsic(view, "setMinimumHeight", {"I"}, "V", kAccPublic, ViewSetMinimumHeight);
+  AddIntrinsic(view, "getMinimumWidth", {}, "I", kAccPublic, ViewGetMinimumWidth);
+  AddIntrinsic(view, "getMinimumHeight", {}, "I", kAccPublic, ViewGetMinimumHeight);
+  AddIntrinsic(view, "getSuggestedMinimumWidth", {}, "I", kAccPublic, ViewGetMinimumWidth);
+  AddIntrinsic(view, "getSuggestedMinimumHeight", {}, "I", kAccPublic, ViewGetMinimumHeight);
   AddIntrinsic(view, "getHeight", {}, "I", kAccPublic, GetHeight);
   AddIntrinsic(view, "setBackgroundColor", {"I"}, "V", kAccPublic, SetBackgroundColor);
   AddIntrinsic(view, "setFocusable", {"I"}, "V", kAccPublic, ViewSetFocusable);
