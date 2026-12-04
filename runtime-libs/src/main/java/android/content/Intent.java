@@ -108,6 +108,18 @@ public class Intent implements Cloneable {
         return this;
     }
 
+    /** AOSP Intent.setComponent：显式组件地址（package + class）。 */
+    public Intent setComponent(ComponentName component) {
+        if (component == null) {
+            mComponentPackage = null;
+            mComponentClass = null;
+        } else {
+            mComponentPackage = component.getPackageName();
+            mComponentClass = component.getClassName();
+        }
+        return this;
+    }
+
     public ComponentName getComponent() {
         if (mComponentPackage == null || mComponentClass == null) {
             return null;

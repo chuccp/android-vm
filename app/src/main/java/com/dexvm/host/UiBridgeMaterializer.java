@@ -1451,6 +1451,15 @@ public final class UiBridgeMaterializer {
 
     private void wireClick(final View v, final Node node) {
         final int objectId = node.objectId;
+        v.setOnFocusChangeListener((changed, hasFocus) -> {
+            try {
+                String status = NativeBridge.nativeDispatchViewFocus(objectId, hasFocus);
+                Log.i(TAG, "host focus objectId=" + objectId + " focused=" + hasFocus
+                        + " -> " + status);
+            } catch (Throwable t) {
+                Log.w(TAG, "host focus dispatch failed objectId=" + objectId, t);
+            }
+        });
         // 交互回灌面（与 click 独立）：文本键入 / SeekBar 拖拽 / 长按。
         wireEditTextBackflow(v, objectId);
         wireSeekBackflow(v, objectId);

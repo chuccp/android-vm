@@ -2939,6 +2939,28 @@ VObject* FindLiveViewByObjectId(uint32_t object_id) {
   return nullptr;
 }
 
+}  // namespace
+
+std::string InjectGuestObjectFocus(VMState* vm_state, uint32_t object_id, bool focused) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject* target = FindLiveViewByObjectId(object_id);
+  if (target == nullptr) {
+    return "no-view objectId=" + std::to_string(object_id);
+  }
+  if (focused) {
+    bool ok = RequestViewFocus(*vm_state, target);
+    return std::string("dispatched objectId=") + std::to_string(object_id) +
+           " focus=1 accepted=" + (ok ? "1" : "0");
+  }
+  ClearViewFocus(*vm_state);
+  return "dispatched objectId=" + std::to_string(object_id) + " focus=0";
+}
+
+namespace {
+
 std::u16string Utf8ToUtf16Local(const std::string& s) {
   std::u16string out;
   out.reserve(s.size());

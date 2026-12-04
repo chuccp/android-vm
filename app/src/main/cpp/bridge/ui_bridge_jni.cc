@@ -49,6 +49,7 @@ Java_com_dexvm_host_NativeBridge_nativeGetViewSnapshot(JNIEnv* env, jclass) {
 // listener；返回 false = 无活会话）。
 extern "C" bool DexVmSessionEnqueueClick(int32_t view_id);
 extern "C" bool DexVmSessionEnqueueObjectClick(uint32_t object_id);
+extern "C" bool DexVmSessionEnqueueFocus(uint32_t object_id, int32_t focused);
 extern "C" bool DexVmSessionEnqueueAdapterClick(uint32_t object_id, int32_t position,
                                                 int64_t row_id);
 extern "C" bool DexVmSessionEnqueueAdapterSelection(uint32_t object_id, int32_t position);
@@ -77,6 +78,21 @@ Java_com_dexvm_host_NativeBridge_nativeDispatchViewObjectClick(JNIEnv* env, jcla
     status = "queued objectId=" + std::to_string(id);
   } else {
     status = dexvm::bridge::InjectGuestObjectClick(nullptr, id);
+  }
+  return env->functions->NewStringUTF(env, status.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_dexvm_host_NativeBridge_nativeDispatchViewFocus(JNIEnv* env, jclass,
+                                                         jint object_id,
+                                                         jboolean focused) {
+  uint32_t id = static_cast<uint32_t>(object_id);
+  std::string status;
+  if (DexVmSessionEnqueueFocus(id, focused == JNI_TRUE ? 1 : 0)) {
+    status = "queued objectId=" + std::to_string(id) +
+             " focus=" + (focused == JNI_TRUE ? "1" : "0");
+  } else {
+    status = dexvm::bridge::InjectGuestObjectFocus(nullptr, id, focused == JNI_TRUE);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }

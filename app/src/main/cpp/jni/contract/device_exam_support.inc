@@ -2043,6 +2043,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           int32_t popup_index = 0;
           int32_t resize_width = 0;
           int32_t resize_height = 0;
+          uint32_t focus_object = 0;
+          int32_t focus_value = 0;
           bool stop = false;
           {
             std::lock_guard<std::mutex> lk(g_session_state.mu);
@@ -2074,6 +2076,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             popup_index = g_session_state.pending_popup_index;
             resize_width = g_session_state.pending_window_width;
             resize_height = g_session_state.pending_window_height;
+            focus_object = g_session_state.pending_focus_object;
+            focus_value = g_session_state.pending_focus_value;
             g_session_state.pending_click = -1;
             g_session_state.pending_object_click = 0;
             g_session_state.pending_adapter_object = 0;
@@ -2101,6 +2105,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             g_session_state.pending_popup_index = 0;
             g_session_state.pending_window_width = 0;
             g_session_state.pending_window_height = 0;
+            g_session_state.pending_focus_object = 0;
+            g_session_state.pending_focus_value = 0;
             stop = g_session_state.stop_requested;
           }
           if (resize_width > 0 && resize_height > 0 && content != nullptr) {
@@ -2125,6 +2131,12 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             dexvm::framework::PerformTraversals(s, content, resize_width, resize_height);
             ProgressAppend("session window resize=" + std::to_string(resize_width) + "x" +
                            std::to_string(resize_height));
+          }
+          if (focus_object != 0) {
+            std::string focus_status = dexvm::bridge::InjectGuestObjectFocus(
+                &s, focus_object, focus_value != 0);
+            ProgressAppend("session focus objectId=" + std::to_string(focus_object) +
+                           " focused=" + std::to_string(focus_value) + ": " + focus_status);
           }
           if (object_click != 0) {
             std::string click_status = dexvm::bridge::InjectGuestObjectClick(&s, object_click);
