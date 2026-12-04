@@ -12,11 +12,30 @@ public final class StrictMode {
     }
 
     public static final class ThreadPolicy {
+        private final int mask;
+        private final int penaltyMask;
+
         private ThreadPolicy() {
+            this(0, 0);
+        }
+
+        private ThreadPolicy(int mask, int penaltyMask) {
+            this.mask = mask;
+            this.penaltyMask = penaltyMask;
         }
 
         public static final class Builder {
+            private int mask;
+            private int penaltyMask;
+
             public Builder() {
+            }
+
+            public Builder(ThreadPolicy policy) {
+                if (policy != null) {
+                    mask = policy.mask;
+                    penaltyMask = policy.penaltyMask;
+                }
             }
 
             public Builder detectAll() {
@@ -36,6 +55,10 @@ public final class StrictMode {
             }
 
             public Builder detectCustomSlowCalls() {
+                return this;
+            }
+
+            public Builder permitUnbufferedIo() {
                 return this;
             }
 
@@ -60,7 +83,7 @@ public final class StrictMode {
             }
 
             public ThreadPolicy build() {
-                return new ThreadPolicy();
+                return new ThreadPolicy(mask, penaltyMask);
             }
         }
     }

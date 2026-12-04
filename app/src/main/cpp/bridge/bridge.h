@@ -51,9 +51,11 @@ class DrawSink {
                             int32_t sb, float dl, float dt, float dr, float db,
                             const int32_t* pixels) = 0;
   virtual void OnDrawLine(float x0, float y0, float x1, float y1, float stroke,
-                          uint32_t argb) = 0;
+                          uint32_t argb, int32_t cap) = 0;
   virtual void OnDrawCircle(float cx, float cy, float r, bool fill, float stroke,
-                            uint32_t argb) = 0;
+                            uint32_t argb, int32_t style) = 0;
+  virtual void OnDrawRoundRect(float l, float t, float r, float b, float rx, float ry,
+                               bool fill, float stroke, uint32_t argb, int32_t style) = 0;
 };
 
 // 全局 sink 登记（协议 TU 加载时设置）。

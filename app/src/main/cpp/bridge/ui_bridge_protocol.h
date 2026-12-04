@@ -124,7 +124,12 @@ enum PropKey : uint16_t {
   kPropImageScaleType = 60,   // kInt     — ImageView.ScaleType ordinal
   kPropImageRadii = 61,       // kBytes   — 8 float view-space radii
   kPropClipChildren = 62,     // kBool    — ViewGroup clipChildren
-  kPropCustomRadius = 63,     // kFloat   — custom focus/QR radius in CSS px
+  kPropNextFocusUp = 64,      // int      — View.getNextFocusUpId()
+  kPropNextFocusDown = 65,    // int      — View.getNextFocusDownId()
+  kPropNextFocusLeft = 66,    // int      — View.getNextFocusLeftId()
+  kPropNextFocusRight = 67,   // int      — View.getNextFocusRightId()
+  kPropCustomDraw = 68,       // kBytes   — guest View 自身 onDraw 的局部命令流
+  kPropIsViewGroup = 69,      // kBool    — guest 类继承自 android.view.ViewGroup
 };
 
 struct PropValue {
@@ -210,13 +215,15 @@ enum class DrawOp : uint8_t {
   kDrawLine = 11,
   kDrawCircle = 12,
   kFrameBegin = 13,
+  kDrawRoundRect = 14,
 };
 
 struct DrawCommand {
   DrawOp op = DrawOp::kSave;
   float f[4] = {0, 0, 0, 0};
   // i 槽位约定：text=(x,y)；restoreToCount=(count)；matrix=(e,f)定点4096；
-  // bitmap=(sw,sh,sl,st,sr,sb)；line=(stroke 定点)；circle=(fill,stroke 定点)。
+  // bitmap=(sw,sh,sl,st,sr,sb)；line=(stroke 定点,cap)；
+  // circle=(fill,stroke 定点,style)；roundRect=(rx,ry,fill,stroke 定点,style)。
   int32_t i[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   uint32_t color = 0;
   std::u16string text;        // kDrawText
@@ -287,9 +294,11 @@ class ProtocolDrawSink : public DrawSink {
                     int32_t sb, float dl, float dt, float dr, float db,
                     const int32_t* pixels) override;
   void OnDrawLine(float x0, float y0, float x1, float y1, float stroke,
-                  uint32_t argb) override;
+                  uint32_t argb, int32_t cap) override;
   void OnDrawCircle(float cx, float cy, float r, bool fill, float stroke,
-                    uint32_t argb) override;
+                    uint32_t argb, int32_t style) override;
+  void OnDrawRoundRect(float l, float t, float r, float b, float rx, float ry,
+                       bool fill, float stroke, uint32_t argb, int32_t style) override;
 
   const std::vector<DrawCommand>& stream() const { return stream_; }
   void Clear() { stream_.clear(); }
@@ -302,6 +311,12 @@ class ProtocolDrawSink : public DrawSink {
 // 自动挂载）。未链接本 TU = 自绘轨零行为变化。
 ProtocolDrawSink& GlobalProtocolSink();
 ViewTreeMirror& GlobalViewTreeMirror();
+// traversal 期间按 guest View 收集其自身 onDraw 的局部坐标命令；快照时随节点
+// 导出，宿主以通用 Drawable 重放。调用方不按应用类名判断。
+void StoreGuestViewDraw(dexvm::runtime::VObject* view,
+                        const std::vector<DrawCommand>& commands);
+const std::vector<DrawCommand>* GetGuestViewDraw(dexvm::runtime::VObject* view);
+void ClearGuestViewDraws();
 // 会话复位（镜像/命令流/映射清零；测试逐场景调用）。
 void ResetUiBridgeProtocol();
 

@@ -1283,7 +1283,7 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(activity, "onResume", {}, "V", prot, NoOp);
     AddIntrinsicMethod(activity, "onPostResume", {}, "V", prot, NoOp);
     // AOSP Activity.runOnUiThread：后台完成回调必须重新投递到主 Looper。
-    // 旧空桩会静默丢弃回调（TVClaw 会话创建成功后仍停在加载页）。
+    // 旧空桩会静默丢弃回调（guest 会话创建成功后仍停在加载页）。
     AddIntrinsicMethod(activity, "runOnUiThread", {"Ljava/lang/Runnable;"}, "V", pub,
                        [](VMState& st, VObject*, const Value* args, size_t n, bool* ok) {
                          *ok = true;
@@ -2757,7 +2757,23 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
                          {"Landroid/view/View$OnLongClickListener;"}, "V", pub,
                          ViewSetOnLongClickListener);
       AddIntrinsicMethod(view, "setOnFocusChangeListener",
-                         {"Landroid/view/View$OnFocusChangeListener;"}, "V", pub, NoOp);
+                         {"Landroid/view/View$OnFocusChangeListener;"}, "V", pub,
+                         [](VMState& st, VObject* self, const Value* a, size_t n, bool* ok) {
+                           (void)st;
+                           *ok = true;
+                           SetViewFocusListener(self, n >= 1 ? a[0].ref : nullptr);
+                           return Value{};
+                         });
+      AddIntrinsicMethod(
+          view, "getOnFocusChangeListener", {}, "Landroid/view/View$OnFocusChangeListener;",
+          pub,
+          [](VMState& st, VObject* self, const Value*, size_t, bool* ok) {
+            (void)st;
+            *ok = true;
+            Value r{};
+            r.ref = GetViewFocusListener(self);
+            return r;
+          });
       AddIntrinsicMethod(view, "setOnKeyListener", {"Landroid/view/View$OnKeyListener;"}, "V",
                          pub, NoOp);
       AddIntrinsicMethod(view, "setOnHoverListener", {"Landroid/view/View$OnHoverListener;"},
@@ -2899,10 +2915,10 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(view_group, "removeViewInLayout", {"Landroid/view/View;"}, "V", pub,
                        VGRemoveView);
     AddIntrinsicMethod(view_group, "bringChildToFront", {"Landroid/view/View;"}, "V", pub, NoOp);
-    AddIntrinsicMethod(view_group, "setClipChildren", {"Z"}, "V", pub, NoOp);
-    AddIntrinsicMethod(view_group, "getClipChildren", {}, "Z", pub, ReturnTrue);
-    AddIntrinsicMethod(view_group, "setClipToPadding", {"Z"}, "V", pub, NoOp);
-    AddIntrinsicMethod(view_group, "getClipToPadding", {}, "Z", pub, ReturnTrue);
+    AddIntrinsicMethod(view_group, "setClipChildren", {"Z"}, "V", pub, VGSetClipChildren);
+    AddIntrinsicMethod(view_group, "getClipChildren", {}, "Z", pub, VGGetClipChildren);
+    AddIntrinsicMethod(view_group, "setClipToPadding", {"Z"}, "V", pub, VGSetClipToPadding);
+    AddIntrinsicMethod(view_group, "getClipToPadding", {}, "Z", pub, VGGetClipToPadding);
     AddIntrinsicMethod(view_group, "setLayoutAnimation", {"Landroid/view/animation/LayoutAnimationController;"},
                        "V", pub, NoOp);
     AddIntrinsicMethod(view_group, "startLayoutAnimation", {}, "V", pub, NoOp);
@@ -3017,10 +3033,10 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
       // 的 measure/layout 结果，按 AOSP 默认值空转。
       AddIntrinsicMethod(view_group, "setChildrenDrawingOrderEnabled", {"Z"}, "V", pub, NoOp);
       AddIntrinsicMethod(view_group, "getChildrenDrawingOrderEnabled", {}, "Z", pub, NoOp);
-      AddIntrinsicMethod(view_group, "setClipChildren", {"Z"}, "V", pub, NoOp);
-      AddIntrinsicMethod(view_group, "getClipChildren", {}, "Z", pub, ReturnTrue);
-      AddIntrinsicMethod(view_group, "setClipToPadding", {"Z"}, "V", pub, NoOp);
-      AddIntrinsicMethod(view_group, "getClipToPadding", {}, "Z", pub, ReturnTrue);
+      AddIntrinsicMethod(view_group, "setClipChildren", {"Z"}, "V", pub, VGSetClipChildren);
+      AddIntrinsicMethod(view_group, "getClipChildren", {}, "Z", pub, VGGetClipChildren);
+      AddIntrinsicMethod(view_group, "setClipToPadding", {"Z"}, "V", pub, VGSetClipToPadding);
+      AddIntrinsicMethod(view_group, "getClipToPadding", {}, "Z", pub, VGGetClipToPadding);
       AddIntrinsicMethod(view_group, "setAddStatesFromChildren", {"Z"}, "V", pub, NoOp);
       AddIntrinsicMethod(view_group, "addStatesFromChildren", {}, "Z", pub, NoOp);
       AddIntrinsicMethod(view_group, "setAlwaysDrawnWithCacheEnabled", {"Z"}, "V", pub, NoOp);

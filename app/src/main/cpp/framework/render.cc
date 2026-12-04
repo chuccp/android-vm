@@ -22,6 +22,7 @@
 #endif
 
 #include "bridge/ui_bridge_input.h"
+#include "bridge/ui_bridge_protocol.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
 #include "core/intrinsic.h"
@@ -625,6 +626,104 @@ Canvas* UnwrapCanvas(VMState& state, ObjHeader* ref) {
   return reinterpret_cast<Canvas*>(GetLField(o, f->offset));
 }
 
+namespace {
+
+class ViewDrawTeeSink final : public dexvm::bridge::DrawSink {
+ public:
+  ViewDrawTeeSink(dexvm::bridge::DrawSink* outer, dexvm::bridge::DrawSink* local)
+      : outer_(outer), local_(local) {}
+
+  void OnFrameBegin() override {
+    if (outer_ != nullptr) outer_->OnFrameBegin();
+    if (local_ != nullptr) local_->OnFrameBegin();
+  }
+  void OnSave() override {
+    if (outer_ != nullptr) outer_->OnSave();
+    if (local_ != nullptr) local_->OnSave();
+  }
+  void OnRestore() override {
+    if (outer_ != nullptr) outer_->OnRestore();
+    if (local_ != nullptr) local_->OnRestore();
+  }
+  void OnRestoreToCount(int32_t count) override {
+    if (outer_ != nullptr) outer_->OnRestoreToCount(count);
+    if (local_ != nullptr) local_->OnRestoreToCount(count);
+  }
+  void OnTranslate(float dx, float dy) override {
+    if (outer_ != nullptr) outer_->OnTranslate(dx, dy);
+    if (local_ != nullptr) local_->OnTranslate(dx, dy);
+  }
+  void OnConcatMatrix(const float m[6]) override {
+    if (outer_ != nullptr) outer_->OnConcatMatrix(m);
+    if (local_ != nullptr) local_->OnConcatMatrix(m);
+  }
+  void OnSetMatrix(const float m[6]) override {
+    if (outer_ != nullptr) outer_->OnSetMatrix(m);
+    if (local_ != nullptr) local_->OnSetMatrix(m);
+  }
+  void OnClipRect(float l, float t, float r, float b) override {
+    if (outer_ != nullptr) outer_->OnClipRect(l, t, r, b);
+    if (local_ != nullptr) local_->OnClipRect(l, t, r, b);
+  }
+  void OnFillRect(float l, float t, float r, float b, uint32_t argb) override {
+    if (outer_ != nullptr) outer_->OnFillRect(l, t, r, b, argb);
+    if (local_ != nullptr) local_->OnFillRect(l, t, r, b, argb);
+  }
+  void OnDrawText(const uint16_t* chars, int32_t len, int32_t x, int32_t y, float text_size,
+                  uint32_t argb) override {
+    if (outer_ != nullptr) outer_->OnDrawText(chars, len, x, y, text_size, argb);
+    if (local_ != nullptr) local_->OnDrawText(chars, len, x, y, text_size, argb);
+  }
+  void OnDrawBitmap(int32_t sw, int32_t sh, int32_t sl, int32_t st, int32_t sr, int32_t sb,
+                    float dl, float dt, float dr, float db, const int32_t* pixels) override {
+    if (outer_ != nullptr) {
+      outer_->OnDrawBitmap(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels);
+    }
+    if (local_ != nullptr) {
+      local_->OnDrawBitmap(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels);
+    }
+  }
+  void OnDrawLine(float x0, float y0, float x1, float y1, float stroke, uint32_t argb,
+                  int32_t cap) override {
+    if (outer_ != nullptr) outer_->OnDrawLine(x0, y0, x1, y1, stroke, argb, cap);
+    if (local_ != nullptr) local_->OnDrawLine(x0, y0, x1, y1, stroke, argb, cap);
+  }
+  void OnDrawCircle(float cx, float cy, float r, bool fill, float stroke, uint32_t argb,
+                    int32_t style) override {
+    if (outer_ != nullptr) outer_->OnDrawCircle(cx, cy, r, fill, stroke, argb, style);
+    if (local_ != nullptr) local_->OnDrawCircle(cx, cy, r, fill, stroke, argb, style);
+  }
+  void OnDrawRoundRect(float l, float t, float r, float b, float rx, float ry, bool fill,
+                       float stroke, uint32_t argb, int32_t style) override {
+    if (outer_ != nullptr) outer_->OnDrawRoundRect(l, t, r, b, rx, ry, fill, stroke, argb, style);
+    if (local_ != nullptr) local_->OnDrawRoundRect(l, t, r, b, rx, ry, fill, stroke, argb, style);
+  }
+
+ private:
+  dexvm::bridge::DrawSink* outer_;
+  dexvm::bridge::DrawSink* local_;
+};
+
+// 叶子自定义 View 按 Android 类型关系识别，不依赖应用类名。ViewGroup 的自绘
+// 会连同子树一起进入 onDraw，当前宿主由子容器物化承接，故不重复投影。
+bool GuestViewOwnsCanvasDraw(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  bool custom_below_platform = false;
+  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+    const std::string& desc = k->descriptor;
+    if (desc == "Landroid/view/ViewGroup;") return false;
+    if (desc.rfind("Landroid/widget/", 0) == 0 ||
+        desc.rfind("Landroid/webkit/", 0) == 0) {
+      return false;
+    }
+    if (desc == "Landroid/view/View;") return custom_below_platform;
+    custom_below_platform = true;
+  }
+  return false;
+}
+
+}  // namespace
+
 // View.draw(Canvas)：背景铺底 + onDraw（可覆写）。
 // 约定：draw 被调时 Canvas 原点对齐该 View 左上角。
 Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -643,7 +742,22 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
   int32_t h = ViewI(self, "mBottom") - ViewI(self, "mTop");
   uint32_t bg = static_cast<uint32_t>(ViewI(self, "mBackgroundColor"));
   if (bg != 0 && w > 0 && h > 0) cx->FillRect(0, 0, w, h, bg);
-  if (!CallVirtual(state, self, "onDraw", {"Landroid/graphics/Canvas;"}, "V", args, 1, nullptr)) {
+  const bool capture_draw = GuestViewOwnsCanvasDraw(self);
+  dexvm::bridge::ProtocolDrawSink custom_draw;
+  dexvm::bridge::DrawSink* previous_sink = cx->draw_sink();
+  ViewDrawTeeSink tee(previous_sink, &custom_draw);
+  if (capture_draw) cx->SetDrawSink(&tee);
+  bool draw_ok =
+      CallVirtual(state, self, "onDraw", {"Landroid/graphics/Canvas;"}, "V", args, 1, nullptr);
+  if (capture_draw) {
+    cx->SetDrawSink(previous_sink);
+    if (draw_ok) {
+      dexvm::bridge::StoreGuestViewDraw(self, custom_draw.stream());
+    } else {
+      dexvm::bridge::StoreGuestViewDraw(self, {});
+    }
+  }
+  if (!draw_ok) {
     *ok = false;
   }
   return Value{};
@@ -1200,10 +1314,41 @@ Value ContainerOnMeasure(VMState& state, VObject* self, const Value* args, size_
       max_h = std::max(max_h, ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb);
     }
   }
-  SetMeasured(self, ResolveSize(max_w + ViewI(self, "mPaddingLeft") +
-                                    ViewI(self, "mPaddingRight"), wspec),
-              ResolveSize(max_h + ViewI(self, "mPaddingTop") + ViewI(self, "mPaddingBottom"),
-                          hspec));
+  int32_t measured_w =
+      ResolveSize(max_w + ViewI(self, "mPaddingLeft") + ViewI(self, "mPaddingRight"), wspec);
+  int32_t measured_h =
+      ResolveSize(max_h + ViewI(self, "mPaddingTop") + ViewI(self, "mPaddingBottom"), hspec);
+  SetMeasured(self, measured_w, measured_h);
+
+  // AOSP FrameLayout 第二轮：父规格不是 EXACTLY 时，MATCH_PARENT 子项要等
+  // 容器自身尺寸确定后再按该尺寸重测。否则 wrap_content 容器内的 match_parent
+  // 自绘 View 会保留首轮的 0 高（焦点环/光晕是直接受影响面）。
+  if (children != nullptr &&
+      (GetSpecMode(wspec) != kExactly || GetSpecMode(hspec) != kExactly)) {
+    for (int32_t i = 0; i < children->length; i++) {
+      ObjHeader* ref = GetArrRef(children, i);
+      if (ref == nullptr) continue;
+      VObject* child = reinterpret_cast<VObject*>(ref);
+      if (ViewI(child, "mVisibility") == 8) continue;
+      ChildLp lp = ReadChildLp(child);
+      if (lp.width != -1 && lp.height != -1) continue;
+      int32_t exact_w = std::max(measured_w - ViewI(self, "mPaddingLeft") -
+                                     ViewI(self, "mPaddingRight") - lp.ml - lp.mr,
+                                 0);
+      int32_t exact_h = std::max(measured_h - ViewI(self, "mPaddingTop") -
+                                     ViewI(self, "mPaddingBottom") - lp.mt - lp.mb,
+                                 0);
+      Value remeasure[2] = {};
+      remeasure[0].i = lp.width == -1 ? MakeMeasureSpec(exact_w, kExactly)
+                                      : MakeMeasureSpec(measured_w, kExactly);
+      remeasure[1].i = lp.height == -1 ? MakeMeasureSpec(exact_h, kExactly)
+                                       : MakeMeasureSpec(measured_h, kExactly);
+      if (!CallVirtual(state, child, "measure", {"I", "I"}, "V", remeasure, 2, nullptr)) {
+        *ok = false;
+        return Value{};
+      }
+    }
+  }
   return Value{};
 }
 
@@ -1394,6 +1539,18 @@ int PaintStyleOrdinal(VObject* paint) {
   return of != nullptr ? GetIField(style, of->offset) : 0;
 }
 
+// Paint$Cap 枚举 ordinal（0=BUTT, 1=ROUND, 2=SQUARE）。
+int PaintStrokeCapOrdinal(VObject* paint) {
+  if (paint == nullptr) return 0;
+  VField* f = FindInstanceField(paint->klass, "mStrokeCap");
+  if (f == nullptr) return 0;
+  ObjHeader* ref = GetRefField(paint, f->offset);
+  if (ref == nullptr) return 0;
+  VObject* cap = reinterpret_cast<VObject*>(ref);
+  VField* of = FindInstanceField(cap->klass, "ordinal");
+  return of != nullptr ? GetIField(cap, of->offset) : 0;
+}
+
 // Matrix.mValues float[9] -> 3x2（Android 平面序 {MSCALE_X,MSKEW_X,MTRANS_X,
 // MSKEW_Y,SCALE_Y,MTRANS_Y,...} -> {a,b,c,d,e,f}）。
 bool MatrixRead6(VObject* mo, float out[6]) {
@@ -1460,6 +1617,24 @@ bool BitmapRead(VObject* bmp, int32_t* w, int32_t* h, const int32_t** buf) {
   return true;
 }
 
+VArray* BitmapEncodedBytes(VObject* bmp) {
+  if (bmp == nullptr) return nullptr;
+  VField* f = FindInstanceField(bmp->klass, "mEncodedBytes");
+  if (f == nullptr) return nullptr;
+  return reinterpret_cast<VArray*>(GetRefField(bmp, f->offset));
+}
+
+void CopyBitmapEncodedBytes(VObject* target, VObject* source) {
+  if (target == nullptr || source == nullptr || target == source) return;
+  VArray* bytes = BitmapEncodedBytes(source);
+  if (bytes == nullptr || bytes->length <= 0) return;
+  VField* f = FindInstanceField(target->klass, "mEncodedBytes");
+  if (f != nullptr) {
+    ObjHeader* ref = reinterpret_cast<ObjHeader*>(bytes);
+    std::memcpy(target->field_data() + f->offset, &ref, sizeof(ref));
+  }
+}
+
 // Rect/RectF 字段读取
 bool RectReadI(VObject* ro, int32_t out[4]) {
   static const char* kNames[4] = {"left", "top", "right", "bottom"};
@@ -1505,6 +1680,7 @@ Value CanvasCtorBitmap(VMState& state, VObject* self, const Value* args, size_t 
     const int32_t* buf = nullptr;
     if (BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) && buf != nullptr) {
       cx->SetExternalPixels(reinterpret_cast<uint32_t*>(const_cast<int32_t*>(buf)), w, h);
+      cx->SetBitmapOwner(reinterpret_cast<VObject*>(args[0].ref));
     }
   }
   VField* f = FindInstanceField(self->klass, "mNativePtr");
@@ -1525,6 +1701,7 @@ Value CanvasSetBitmap(VMState& state, VObject* self, const Value* args, size_t n
     const int32_t* buf = nullptr;
     if (BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) && buf != nullptr) {
       cx->SetExternalPixels(reinterpret_cast<uint32_t*>(const_cast<int32_t*>(buf)), w, h);
+      cx->SetBitmapOwner(reinterpret_cast<VObject*>(args[0].ref));
     }
   }
   return Value{};
@@ -1829,7 +2006,7 @@ Value CanvasDrawLine(VMState& state, VObject* self, const Value* args, size_t n,
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
   cx->DrawLineF(args[0].f, args[1].f, args[2].f, args[3].f, PaintStrokeWidth(paint),
-                PaintColor(paint));
+                PaintColor(paint), PaintStrokeCapOrdinal(paint));
   return Value{};
 }
 
@@ -1852,7 +2029,7 @@ Value CanvasDrawLines(VMState& state, VObject* self, const Value* args, size_t n
   int32_t pairs = pts->length / 2;
   for (int32_t i = 0; i + 1 < pairs; i += 2) {
     cx->DrawLineF(slot_f(i * 2), slot_f(i * 2 + 1), slot_f(i * 2 + 2), slot_f(i * 2 + 3),
-                  PaintStrokeWidth(paint), PaintColor(paint));
+                  PaintStrokeWidth(paint), PaintColor(paint), PaintStrokeCapOrdinal(paint));
   }
   return Value{};
 }
@@ -1901,7 +2078,42 @@ Value CanvasDrawCircle(VMState& state, VObject* self, const Value* args, size_t 
   int style = PaintStyleOrdinal(paint);
   bool fill = style != 1;  // FILL / FILL_AND_STROKE
   cx->DrawCircleF(args[0].f, args[1].f, args[2].f, fill, PaintStrokeWidth(paint),
-                  PaintColor(paint));
+                  PaintColor(paint), style);
+  return Value{};
+}
+
+Value CanvasDrawRoundRect6(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 6) return Value{};
+  VObject* paint = reinterpret_cast<VObject*>(args[5].ref);
+  int style = PaintStyleOrdinal(paint);
+  cx->DrawRoundRectF(args[0].f, args[1].f, args[2].f, args[3].f, args[4].f,
+                     args[4].f, style != 1, PaintStrokeWidth(paint), PaintColor(paint),
+                     style);
+  return Value{};
+}
+
+Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 4) return Value{};
+  float rect[4];
+  if (!RectReadF(reinterpret_cast<VObject*>(args[0].ref), rect)) return Value{};
+  VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
+  int style = PaintStyleOrdinal(paint);
+  cx->DrawRoundRectF(rect[0], rect[1], rect[2], rect[3], args[1].f, args[2].f,
+                     style != 1, PaintStrokeWidth(paint), PaintColor(paint), style);
   return Value{};
 }
 
@@ -1928,8 +2140,34 @@ Value CanvasDrawBitmap4(VMState& state, VObject* self, const Value* args, size_t
   if (!BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) || buf == nullptr) {
     return Value{};
   }
+  CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
   cx->DrawBitmapBlock(buf, w, h, 0, 0, w, h, args[1].f, args[2].f, args[1].f + w,
                       args[2].f + h);
+  return Value{};
+}
+
+Value CanvasDrawBitmapMatrix(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 3 || args[0].ref == nullptr) return Value{};
+  int32_t w = 0;
+  int32_t h = 0;
+  const int32_t* buf = nullptr;
+  if (!BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) || buf == nullptr) {
+    return Value{};
+  }
+  CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
+  float m[6];
+  MatrixRead6(reinterpret_cast<VObject*>(args[1].ref), m);
+  int32_t save = cx->Save();
+  cx->Concat(m);
+  cx->DrawBitmapBlock(buf, w, h, 0, 0, w, h, 0, 0, static_cast<float>(w),
+                      static_cast<float>(h));
+  cx->RestoreToCount(save);
   return Value{};
 }
 
@@ -1947,6 +2185,7 @@ Value CanvasDrawBitmapRect(VMState& state, VObject* self, const Value* args, siz
   if (!BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) || buf == nullptr) {
     return Value{};
   }
+  CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
   int32_t sr[4];
   if (!RectReadI(reinterpret_cast<VObject*>(args[1].ref), sr)) {
     sr[0] = 0;
@@ -2160,12 +2399,22 @@ VClass* MakeCanvasClass(ClassLinker* linker) {
                CanvasDrawRectObj);
   AddIntrinsic(k, "drawCircle",
                {"F", "F", "F", "Landroid/graphics/Paint;"}, "V", kAccPublic, CanvasDrawCircle);
+  AddIntrinsic(k, "drawRoundRect",
+               {"F", "F", "F", "F", "F", "F", "Landroid/graphics/Paint;"}, "V",
+               kAccPublic, CanvasDrawRoundRect6);
+  AddIntrinsic(k, "drawRoundRect",
+               {"Landroid/graphics/RectF;", "F", "F", "Landroid/graphics/Paint;"}, "V",
+               kAccPublic, CanvasDrawRoundRectObj);
   AddIntrinsic(k, "drawPath",
                {"Landroid/graphics/Path;", "Landroid/graphics/Paint;"}, "V", kAccPublic,
                CanvasDrawPath);
   AddIntrinsic(k, "drawBitmap",
                {"Landroid/graphics/Bitmap;", "F", "F", "Landroid/graphics/Paint;"}, "V",
                kAccPublic, CanvasDrawBitmap4);
+  AddIntrinsic(k, "drawBitmap",
+               {"Landroid/graphics/Bitmap;", "Landroid/graphics/Matrix;",
+                "Landroid/graphics/Paint;"},
+               "V", kAccPublic, CanvasDrawBitmapMatrix);
   AddIntrinsic(k, "drawBitmap",
                {"Landroid/graphics/Bitmap;", "Landroid/graphics/Rect;",
                 "Landroid/graphics/Rect;", "Landroid/graphics/Paint;"},
@@ -2392,8 +2641,11 @@ bool Canvas::ClipRectF(float l, float t, float r, float b) {
   return clip_r_ > clip_l_ && clip_b_ > clip_t_;
 }
 
-void Canvas::DrawLineF(float x0, float y0, float x1, float y1, float stroke_w, uint32_t argb) {
-  if (sink_ != nullptr && !record_suppress_) sink_->OnDrawLine(x0, y0, x1, y1, stroke_w, argb);
+void Canvas::DrawLineF(float x0, float y0, float x1, float y1, float stroke_w, uint32_t argb,
+                       int32_t cap) {
+  if (sink_ != nullptr && !record_suppress_) {
+    sink_->OnDrawLine(x0, y0, x1, y1, stroke_w, argb, cap);
+  }
   if (ext_pixels_ == nullptr) return;  // 像素直写只剩 Canvas(Bitmap) 外置面
   float ax, ay, bx, by;
   MapPoint(x0, y0, &ax, &ay);
@@ -2415,9 +2667,10 @@ void Canvas::DrawLineF(float x0, float y0, float x1, float y1, float stroke_w, u
   }
 }
 
-void Canvas::DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w, uint32_t argb) {
+void Canvas::DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w, uint32_t argb,
+                         int32_t style) {
   if (sink_ != nullptr && !record_suppress_) {
-    sink_->OnDrawCircle(cx, cy, r, fill, stroke_w, argb);
+    sink_->OnDrawCircle(cx, cy, r, fill, stroke_w, argb, style);
   }
   if (ext_pixels_ == nullptr) return;  // 像素直写只剩 Canvas(Bitmap) 外置面
   float mx, my;
@@ -2449,6 +2702,13 @@ void Canvas::DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w,
         row[x] = argb;
       }
     }
+  }
+}
+
+void Canvas::DrawRoundRectF(float l, float t, float r, float b, float rx, float ry, bool fill,
+                            float stroke_w, uint32_t argb, int32_t style) {
+  if (sink_ != nullptr && !record_suppress_) {
+    sink_->OnDrawRoundRect(l, t, r, b, rx, ry, fill, stroke_w, argb, style);
   }
 }
 
@@ -2583,6 +2843,58 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "requestFocus", {"I"}, "Z", kAccPublic, ViewRequestFocus);
   AddIntrinsic(view, "requestFocus", {"I", "Landroid/graphics/Rect;"}, "Z", kAccPublic,
                ViewRequestFocus);
+  AddIntrinsic(view, "setNextFocusUpId", {"I"}, "V", kAccPublic,
+               [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+                 *ok = true;
+                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(self, 0, args[0].i);
+                 return Value{};
+               });
+  AddIntrinsic(view, "setNextFocusDownId", {"I"}, "V", kAccPublic,
+               [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+                 *ok = true;
+                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(self, 1, args[0].i);
+                 return Value{};
+               });
+  AddIntrinsic(view, "setNextFocusLeftId", {"I"}, "V", kAccPublic,
+               [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+                 *ok = true;
+                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(self, 2, args[0].i);
+                 return Value{};
+               });
+  AddIntrinsic(view, "setNextFocusRightId", {"I"}, "V", kAccPublic,
+               [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+                 *ok = true;
+                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(self, 3, args[0].i);
+                 return Value{};
+               });
+  AddIntrinsic(view, "getNextFocusUpId", {}, "I", kAccPublic,
+               [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+                 *ok = true;
+                 Value r{};
+                 r.i = dexvm::runtime::GetViewNextFocusId(self, 0);
+                 return r;
+               });
+  AddIntrinsic(view, "getNextFocusDownId", {}, "I", kAccPublic,
+               [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+                 *ok = true;
+                 Value r{};
+                 r.i = dexvm::runtime::GetViewNextFocusId(self, 1);
+                 return r;
+               });
+  AddIntrinsic(view, "getNextFocusLeftId", {}, "I", kAccPublic,
+               [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+                 *ok = true;
+                 Value r{};
+                 r.i = dexvm::runtime::GetViewNextFocusId(self, 2);
+                 return r;
+               });
+  AddIntrinsic(view, "getNextFocusRightId", {}, "I", kAccPublic,
+               [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+                 *ok = true;
+                 Value r{};
+                 r.i = dexvm::runtime::GetViewNextFocusId(self, 3);
+                 return r;
+               });
   AddIntrinsic(view, "clearFocus", {}, "V", kAccPublic, ViewClearFocus);
   AddIntrinsic(view, "isFocused", {}, "Z", kAccPublic, ViewIsFocused);
   AddIntrinsic(view, "hasFocus", {}, "Z", kAccPublic, ViewIsFocused);
@@ -2851,6 +3163,7 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     state.ClearException();
     return false;
   }
+  dexvm::bridge::ClearGuestViewDraws();
   Canvas canvas(width, height);
   canvas.BeginFrame();  // 缝A：帧起点（命令流清零）
   VObject* cx = WrapCanvas(state, &canvas);

@@ -46,6 +46,20 @@ public abstract class Drawable {
     public abstract void draw(Canvas canvas);
 
     /**
+     * Returns the drawable that actually owns the visible content.
+     *
+     * <p>This runtime does not yet provide DrawableWrapper, so concrete
+     * drawables are already their current representation.
+     */
+    public static Drawable getCurrent(Drawable drawable) {
+        return drawable;
+    }
+
+    public Drawable getCurrent() {
+        return this;
+    }
+
+    /**
      * AOSP Drawable.createFromXml：XML drawable 解析归宿主资源桥；当前返回
      * 空 ColorDrawable 占位，避免 framework 资源链 NoSuchMethodError。
      */

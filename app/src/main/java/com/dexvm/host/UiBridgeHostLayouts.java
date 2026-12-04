@@ -203,8 +203,10 @@ final class UiBridgeHostLayouts {
                 if (mode == LAYOUT_VERTICAL) totalHeight = Math.max(totalHeight, childHeight);
                 if (mode == LAYOUT_HORIZONTAL) totalWidth = Math.max(totalWidth, childWidth);
             } else {
-                child.measure(makeChildSpec(contentWidth, widthSpec, lp.width),
-                        makeChildSpec(contentHeight, heightSpec, lp.height));
+                child.measure(makeChildSpec(contentWidth, widthSpec, lp.width,
+                                horizontalMargin),
+                        makeChildSpec(contentHeight, heightSpec, lp.height,
+                                verticalMargin));
                 childWidth = child.getMeasuredWidth() + horizontalMargin;
                 childHeight = child.getMeasuredHeight() + verticalMargin;
                 maxWidth = Math.max(maxWidth, childWidth);
@@ -247,19 +249,21 @@ final class UiBridgeHostLayouts {
                 Math.max(extentHeight + group.getPaddingTop() + group.getPaddingBottom(), 0)};
     }
 
-    private static int makeChildSpec(int contentSize, int parentSpec, int childDimension) {
+    private static int makeChildSpec(int contentSize, int parentSpec, int childDimension,
+                                     int margins) {
         int parentMode = View.MeasureSpec.getMode(parentSpec);
+        int size = Math.max(0, contentSize - margins);
         if (childDimension >= 0) {
             int dimension = childDimension;
-            if (dimension > 16384 && contentSize > 0) dimension = contentSize;
+            if (dimension > 16384 && size > 0) dimension = size;
             return View.MeasureSpec.makeMeasureSpec(dimension, View.MeasureSpec.EXACTLY);
         }
         if (childDimension == ViewGroup.LayoutParams.MATCH_PARENT) {
-            return View.MeasureSpec.makeMeasureSpec(contentSize,
+            return View.MeasureSpec.makeMeasureSpec(size,
                     parentMode == View.MeasureSpec.UNSPECIFIED
                             ? View.MeasureSpec.UNSPECIFIED : View.MeasureSpec.EXACTLY);
         }
-        return View.MeasureSpec.makeMeasureSpec(contentSize,
+        return View.MeasureSpec.makeMeasureSpec(size,
                 parentMode == View.MeasureSpec.UNSPECIFIED
                         ? View.MeasureSpec.UNSPECIFIED : View.MeasureSpec.AT_MOST);
     }

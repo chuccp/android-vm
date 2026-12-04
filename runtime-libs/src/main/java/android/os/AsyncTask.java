@@ -3,7 +3,7 @@ package android.os;
 import java.util.concurrent.Executor;
 
 /**
- * Minimal AOSP AsyncTask compatibility surface. TVClaw's legacy helper classes
+ * Minimal AOSP AsyncTask compatibility surface. Legacy guest helper classes
  * derive from this type; missing superclass prevented their dex definitions from
  * linking and stopped the guest message pump.
  */

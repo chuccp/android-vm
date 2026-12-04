@@ -43,6 +43,10 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_LINE_SPACING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_MEASURED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_MENU_ITEMS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_NAV_CLICK;
+import static com.dexvm.host.UiBridgeProtocol.PROP_NEXT_FOCUS_DOWN;
+import static com.dexvm.host.UiBridgeProtocol.PROP_NEXT_FOCUS_LEFT;
+import static com.dexvm.host.UiBridgeProtocol.PROP_NEXT_FOCUS_RIGHT;
+import static com.dexvm.host.UiBridgeProtocol.PROP_NEXT_FOCUS_UP;
 import static com.dexvm.host.UiBridgeProtocol.PROP_NAV_ICON;
 import static com.dexvm.host.UiBridgeProtocol.PROP_NUM_STARS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ORIENTATION;
@@ -53,7 +57,7 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_RATING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_RADIO_CHECKED_ID;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SCALE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SUBTITLE;
-import static com.dexvm.host.UiBridgeProtocol.PROP_CUSTOM_RADIUS;
+import static com.dexvm.host.UiBridgeProtocol.PROP_CUSTOM_DRAW;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SUGGESTIONS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_COLOR;
@@ -78,12 +82,15 @@ import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.BackgroundColorSpan;
@@ -133,6 +140,7 @@ import androidx.core.view.GravityCompat;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -228,6 +236,7 @@ public final class UiBridgeMaterializer {
     private ApkDrawableLoader drawableLoader;
     private final Map<Integer, String> appliedVideoPath = new HashMap<>();
     private final Map<View, String> appliedWebContent = new IdentityHashMap<>();
+    private final Map<View, byte[]> appliedGuestDraws = new IdentityHashMap<>();
     private UiBridgeMediaResolver mediaResolver;
 
     public UiBridgeMaterializer(Context context) {
@@ -277,6 +286,7 @@ public final class UiBridgeMaterializer {
         suppressTextEvents.clear();
         pendingHostEdits.clear();
         appliedBackgroundTint.clear();
+        appliedGuestDraws.clear();
         dialogScrims.clear();
         appliedVideoPath.clear();
         overlayWrapper = null;
@@ -357,6 +367,13 @@ public final class UiBridgeMaterializer {
         result.root = root;
         UiBridgeDiagnostics.logApplied(TAG, revision, result.patch, result.nodeCount,
                 result.drawCommands, dirtyCount, root, nodes, views);
+        final View activeRoot = root;
+        activeRoot.post(() -> {
+            if (activeRoot.findFocus() == null) {
+                View guestFocused = findSelectedFocusable(activeRoot);
+                if (guestFocused != null) guestFocused.requestFocus();
+            }
+        });
         return result;
     }
 
@@ -421,7 +438,26 @@ public final class UiBridgeMaterializer {
         // Guest 首帧前会动态补 UID 行和适配器内容；第一轮 layout 完成后宿主
         // ScrollView 可能按旧内容重新校正焦点，留下非零启动滚动偏移。全量树
         // 落地后再归零一次，使初始画面与 guest mScrollY=0 一致。
-        root.postDelayed(() -> resetInitialScrollPositions(initialRoot), 350);
+        root.postDelayed(() -> {
+            View guestFocused = findSelectedFocusable(initialRoot);
+            if (guestFocused != null && !guestFocused.hasFocus()) {
+                guestFocused.requestFocus();
+            }
+            resetInitialScrollPositions(initialRoot);
+        }, 350);
+    }
+
+    private static View findSelectedFocusable(View view) {
+        if (view == null) return null;
+        if (view.isSelected() && view.isFocusable()) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findSelectedFocusable(group.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     private View materializeTree(Node node) {
@@ -606,6 +642,7 @@ public final class UiBridgeMaterializer {
             return;
         }
         ViewGroup group = (ViewGroup) parent;
+        if (node.guestViewId > 0) child.setId(node.guestViewId);
         if (group instanceof HostSpinner) {
             // Spinner is populated from its adapter projection; the guest selected
             // row is semantic detail rather than a second child of the dropdown.
@@ -699,20 +736,10 @@ public final class UiBridgeMaterializer {
                     && parent instanceof UiBridgeHostLayouts.Linear;
             if (weightedLinear) childWeight.put(child, wv);
             else childWeight.remove(child);
-            // guest 已测出 0x0 的 match_parent 子项（如 CoordinatorLayout 的
-            // ScrollingViewBehavior 在当前 AppBar 高度下给出 0 高）：保留 guest
-            // 测量结果，不再交宿主按 match_parent 撑满（否则滚动内容白底覆盖
-            // 整个 AppBar，首帧只剩白屏）。
-            boolean measuredCollapsedW =
-                    mw == 0 && gw == ViewGroup.LayoutParams.MATCH_PARENT;
-            boolean measuredCollapsedH =
-                    mh == 0 && gh == ViewGroup.LayoutParams.MATCH_PARENT;
             // 0dp + weight 是"剩余空间分配"占位（AOSP LinearLayout）：尺寸 0
             // 保留到宿主 measure 的权重轮再展开，不能当 WRAP_CONTENT。
-            int lw = measuredCollapsedW ? 0
-                    : weightedLinear && gw == 0 ? 0 : lpDimension(gw, mw);
-            int lh = measuredCollapsedH ? 0
-                    : weightedLinear && gh == 0 ? 0 : lpDimension(gh, mh);
+            int lw = weightedLinear && gw == 0 ? 0 : lpDimension(gw, mw);
+            int lh = weightedLinear && gh == 0 ? 0 : lpDimension(gh, mh);
             if (child instanceof ProgressBar
                     && gh == ViewGroup.LayoutParams.WRAP_CONTENT && mh > 0) {
                 lh = mh;
@@ -743,10 +770,14 @@ public final class UiBridgeMaterializer {
             }
             lp = new ViewGroup.MarginLayoutParams(lw, lh);
             if (margins != null) {
-                lp.leftMargin = Math.max(margins.rect[0], 0);
-                lp.topMargin = Math.max(margins.rect[1], 0);
-                lp.rightMargin = Math.max(margins.rect[2], 0);
-                lp.bottomMargin = Math.max(margins.rect[3], 0);
+                // ViewGroup.MarginLayoutParams keeps signed margins. Negative
+                // margins are valid Android geometry and intentionally make a
+                // child larger than its parent (canvas glow margins use this
+                // Android layout behavior), so clamping changes semantics.
+                lp.leftMargin = margins.rect[0];
+                lp.topMargin = margins.rect[1];
+                lp.rightMargin = margins.rect[2];
+                lp.bottomMargin = margins.rect[3];
             }
             if (child instanceof ToggleButton) {
                 lp.topMargin = Math.max(lp.topMargin, 16);
@@ -1078,6 +1109,7 @@ public final class UiBridgeMaterializer {
         if (v instanceof ImageView) {
             Prop pixels = node.prop(PROP_IMAGE_PIXELS);
             Prop img = node.prop(PROP_IMAGE_BYTES);
+            Drawable imageDrawable = HostRoundedDrawable.unwrap(((ImageView) v).getDrawable());
             Bitmap bmp = null;
             if (pixels != null && pixels.bytes != null) {
                 bmp = decodeGuestPixels(pixels.bytes);
@@ -1085,7 +1117,7 @@ public final class UiBridgeMaterializer {
                 bmp = BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.length);
             }
             if (bmp != null) {
-                ((ImageView) v).setImageDrawable(new BitmapDrawable(context.getResources(), bmp));
+                imageDrawable = new BitmapDrawable(context.getResources(), bmp);
             } else {
                 // XML vector / 非位图 drawable：按 guest resId 用 guest APK 的
                 // 真实资源表装载宿主 Drawable（图标/层列表等通用出画）。
@@ -1093,9 +1125,7 @@ public final class UiBridgeMaterializer {
                 int resId = ir != null ? ir.asInt() : 0;
                 if (resId != 0 && drawableLoader != null) {
                     Drawable d = drawableLoader.load(resId);
-                    if (d != null) {
-                        ((ImageView) v).setImageDrawable(d);
-                    }
+                    if (d != null) imageDrawable = d;
                 }
             }
             Prop scaleType = node.prop(PROP_IMAGE_SCALE_TYPE);
@@ -1103,15 +1133,15 @@ public final class UiBridgeMaterializer {
             int scaleOrdinal = scaleType != null
                     ? Math.max(0, Math.min(scaleType.asInt(), scaleTypes.length - 1)) : 3;
             ((ImageView) v).setScaleType(scaleTypes[scaleOrdinal]);
-            if (v instanceof HostRoundedImageView) {
-                Prop radii = node.prop(PROP_IMAGE_RADII);
-                if (radii != null && radii.bytes != null && radii.bytes.length >= 32) {
-                    ByteBuffer values = ByteBuffer.wrap(radii.bytes).order(ByteOrder.LITTLE_ENDIAN);
-                    float[] decoded = new float[8];
-                    for (int i = 0; i < 8; i++) decoded[i] = values.getFloat();
-                    ((HostRoundedImageView) v).setCornerRadii(decoded);
-                }
+            Prop radii = node.prop(PROP_IMAGE_RADII);
+            if (imageDrawable != null && radii != null && radii.bytes != null
+                    && radii.bytes.length >= 32) {
+                ByteBuffer values = ByteBuffer.wrap(radii.bytes).order(ByteOrder.LITTLE_ENDIAN);
+                float[] decoded = new float[8];
+                for (int i = 0; i < 8; i++) decoded[i] = values.getFloat();
+                imageDrawable = new HostRoundedDrawable(imageDrawable, decoded);
             }
+            ((ImageView) v).setImageDrawable(imageDrawable);
         }
         Prop backgroundResource = node.prop(PROP_BACKGROUND_RESOURCE);
         int resourceId = backgroundResource != null ? backgroundResource.asInt() : 0;
@@ -1130,6 +1160,9 @@ public final class UiBridgeMaterializer {
             Drawable drawable = decodeGuestDrawable(dynamicBackground.bytes);
             if (drawable != null) {
                 v.setBackground(drawable);
+                if (drawable.isStateful()) {
+                    drawable.setState(v.getDrawableState());
+                }
                 resourceApplied = true;
             }
         }
@@ -1317,6 +1350,7 @@ public final class UiBridgeMaterializer {
                         || v.getPaddingBottom() != pad.rect[3])) {
             v.setPadding(pad.rect[0], pad.rect[1], pad.rect[2], pad.rect[3]);
         }
+        applyGuestCanvasDraw(v, node);
         Prop vis = node.prop(PROP_VISIBILITY);
         if (vis != null) v.setVisibility(vis.asInt());
         Prop alpha = node.prop(PROP_ALPHA);
@@ -1341,20 +1375,47 @@ public final class UiBridgeMaterializer {
             if (Math.abs(v.getScaleY() - sy) > 0.001f) v.setScaleY(sy);
         }
         Prop focusable = node.prop(PROP_FOCUSABLE);
-        if (focusable != null) v.setFocusable(focusable.asInt() != 0);
+        if (focusable != null) {
+            boolean isFocusable = focusable.asInt() != 0;
+            v.setFocusable(isFocusable);
+            // The guest view supplies its own focus skin/ring. Android's default focus
+            // highlight would render as a second, nested border.
+            v.setDefaultFocusHighlightEnabled(false);
+        }
+        Prop nextUp = node.prop(PROP_NEXT_FOCUS_UP);
+        if (nextUp != null) v.setNextFocusUpId(nextUp.asInt());
+        Prop nextDown = node.prop(PROP_NEXT_FOCUS_DOWN);
+        if (nextDown != null) v.setNextFocusDownId(nextDown.asInt());
+        Prop nextLeft = node.prop(PROP_NEXT_FOCUS_LEFT);
+        if (nextLeft != null) v.setNextFocusLeftId(nextLeft.asInt());
+        Prop nextRight = node.prop(PROP_NEXT_FOCUS_RIGHT);
+        if (nextRight != null) v.setNextFocusRightId(nextRight.asInt());
         Prop focused = node.prop(PROP_FOCUSED);
         if (focused != null) v.setSelected(focused.asInt() != 0);
-        if (v instanceof HostFocusRingView) {
-            HostFocusRingView ring = (HostFocusRingView) v;
-            if (focused != null) ring.setActive(focused.asInt() != 0);
-            Prop radius = node.prop(PROP_CUSTOM_RADIUS);
-            if (radius != null) ring.setRadiusCss(radius.f);
-        }
         if (v instanceof ViewGroup) {
             Prop clipChildren = node.prop(PROP_CLIP_CHILDREN);
             if (clipChildren != null) {
                 ((ViewGroup) v).setClipChildren(clipChildren.asInt() != 0);
             }
+        }
+    }
+
+    private void applyGuestCanvasDraw(View view, Node node) {
+        Prop customDraw = node.prop(PROP_CUSTOM_DRAW);
+        byte[] bytes = customDraw != null ? customDraw.bytes : null;
+        byte[] applied = appliedGuestDraws.get(view);
+        if (bytes == null || bytes.length == 0) {
+            if (view.getForeground() instanceof HostGuestCanvasDrawable) {
+                view.setForeground(null);
+            }
+            appliedGuestDraws.remove(view);
+            return;
+        }
+        if (Arrays.equals(applied, bytes)) return;
+        HostGuestCanvasDrawable drawable = HostGuestCanvasDrawable.decode(bytes);
+        if (drawable != null) {
+            view.setForeground(drawable);
+            appliedGuestDraws.put(view, bytes);
         }
     }
 
@@ -1416,14 +1477,123 @@ public final class UiBridgeMaterializer {
             return drawable;
         }
         if (kind == 3) {
-            in.get(); // current focused/picked/pressed bits, retained for diagnostics
+            int state = in.get() & 0xFF;
             Drawable base = decodeGuestDrawable(in);
-            Drawable top = decodeGuestDrawable(in);
-            if (top == null) return base;
-            if (base == null) return top;
-            return new LayerDrawable(new Drawable[]{base, top});
+            Drawable focusLayer = decodeGuestDrawable(in);
+            Drawable pickedLayer = decodeGuestDrawable(in);
+            Drawable pickedFocusLayer = decodeGuestDrawable(in);
+            return new HostFocusSkinDrawable(base, focusLayer, pickedLayer,
+                    pickedFocusLayer, state);
         }
         return null;
+    }
+
+    /** guest FocusSkinDrawable 的四层宿主投影；状态切换不依赖下一帧快照。 */
+    private static final class HostFocusSkinDrawable extends Drawable {
+        private final Drawable base;
+        private final Drawable focusLayer;
+        private final Drawable pickedLayer;
+        private final Drawable pickedFocusLayer;
+        private boolean focused;
+        private final boolean picked;
+        private boolean pressed;
+
+        HostFocusSkinDrawable(Drawable base, Drawable focusLayer,
+                              Drawable pickedLayer, Drawable pickedFocusLayer,
+                              int initialState) {
+            this.base = base;
+            this.focusLayer = focusLayer;
+            this.pickedLayer = pickedLayer;
+            this.pickedFocusLayer = pickedFocusLayer;
+            this.focused = (initialState & 1) != 0;
+            this.picked = (initialState & 2) != 0;
+            this.pressed = (initialState & 4) != 0;
+        }
+
+        @Override
+        public boolean isStateful() {
+            return true;
+        }
+
+        @Override
+        protected boolean onStateChange(int[] state) {
+            boolean nextFocused = false;
+            boolean nextPressed = false;
+            for (int value : state) {
+                if (value == android.R.attr.state_focused
+                        || value == android.R.attr.state_selected) nextFocused = true;
+                if (value == android.R.attr.state_pressed) nextPressed = true;
+            }
+            if (nextFocused == focused && nextPressed == pressed) return false;
+            focused = nextFocused;
+            pressed = nextPressed;
+            invalidateSelf();
+            return true;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            if (base != null) base.draw(canvas);
+            Drawable top = currentTop();
+            if (top != null) top.draw(canvas);
+        }
+
+        @Override
+        protected void onBoundsChange(Rect bounds) {
+            setLayerBounds(base, bounds);
+            setLayerBounds(focusLayer, bounds);
+            setLayerBounds(pickedLayer, bounds);
+            setLayerBounds(pickedFocusLayer, bounds);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            setLayerAlpha(base, alpha);
+            setLayerAlpha(focusLayer, alpha);
+            setLayerAlpha(pickedLayer, alpha);
+            setLayerAlpha(pickedFocusLayer, alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            setLayerColorFilter(base, colorFilter);
+            setLayerColorFilter(focusLayer, colorFilter);
+            setLayerColorFilter(pickedLayer, colorFilter);
+            setLayerColorFilter(pickedFocusLayer, colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+
+        @Override
+        public boolean getPadding(Rect padding) {
+            padding.set(0, 0, 0, 0);
+            return false;
+        }
+
+        private Drawable currentTop() {
+            boolean lit = focused || pressed;
+            if (picked) {
+                return lit && pickedFocusLayer != null
+                        ? pickedFocusLayer
+                        : (pickedLayer != null ? pickedLayer : focusLayer);
+            }
+            return lit ? focusLayer : null;
+        }
+
+        private static void setLayerBounds(Drawable layer, Rect bounds) {
+            if (layer != null) layer.setBounds(bounds);
+        }
+
+        private static void setLayerAlpha(Drawable layer, int alpha) {
+            if (layer != null) layer.setAlpha(alpha);
+        }
+
+        private static void setLayerColorFilter(Drawable layer, ColorFilter filter) {
+            if (layer != null) layer.setColorFilter(filter);
+        }
     }
 
     // ---- VideoView 桥接（guest setVideoPath/seekTo/start -> 宿主真播放）----
@@ -1452,6 +1622,10 @@ public final class UiBridgeMaterializer {
     private void wireClick(final View v, final Node node) {
         final int objectId = node.objectId;
         v.setOnFocusChangeListener((changed, hasFocus) -> {
+            // 宿主焦点是即时状态；不要等下一轮 guest patch 才更新 selected，
+            // 否则旧焦点环和新落点会在两帧之间同时保留。
+            v.setSelected(hasFocus);
+            v.refreshDrawableState();
             try {
                 String status = NativeBridge.nativeDispatchViewFocus(objectId, hasFocus);
                 Log.i(TAG, "host focus objectId=" + objectId + " focused=" + hasFocus
@@ -1831,10 +2005,10 @@ public final class UiBridgeMaterializer {
                             nw = weightedLinear && gw == 0 ? 0 : lpDimension(gw, mw);
                             nh = weightedLinear && gh == 0 ? 0 : lpDimension(gh, mh);
                             if (margins != null) {
-                                nl = Math.max(margins.rect[0], 0);
-                                nt = Math.max(margins.rect[1], 0);
-                                nr = Math.max(margins.rect[2], 0);
-                                nb = Math.max(margins.rect[3], 0);
+                                nl = margins.rect[0];
+                                nt = margins.rect[1];
+                                nr = margins.rect[2];
+                                nb = margins.rect[3];
                             } else {
                                 nl = 0;
                                 nt = 0;

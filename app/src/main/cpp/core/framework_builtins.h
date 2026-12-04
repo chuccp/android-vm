@@ -60,6 +60,8 @@ std::string GetViewFontFamily(VObject* view);
 void SetViewFocusable(VObject* view, bool focusable);
 bool IsViewFocusable(VObject* view);
 bool IsViewFocused(VObject* view);
+void SetViewNextFocusId(VObject* view, int direction, int32_t id);
+int32_t GetViewNextFocusId(VObject* view, int direction);
 void SetViewFocusListener(VObject* view, ObjHeader* listener);
 ObjHeader* GetViewFocusListener(VObject* view);
 bool RequestViewFocus(VMState& state, VObject* view);
@@ -76,6 +78,8 @@ void SetViewLetterSpacing(VObject* view, float spacing);
 float GetViewLetterSpacing(VObject* view);
 void SetViewClipChildren(VObject* view, bool clip);
 bool GetViewClipChildren(VObject* view);
+void SetViewClipToPadding(VObject* view, bool clip);
+bool GetViewClipToPadding(VObject* view);
 
 // 外部存储根（AOSP Environment.getExternalStorageDirectory 语义源）：
 // getExternalFilesDir(s)/getExternalCacheDir(s)/getExternalMediaDirs 的路径

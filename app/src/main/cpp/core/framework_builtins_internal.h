@@ -506,6 +506,10 @@ Value MSGetMode(VMState& state, VObject* self, const Value* args, size_t n, bool
 Value MSGetSize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value MSMakeMeasureSpec(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VGGetChildMeasureSpec(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VGSetClipChildren(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VGGetClipChildren(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VGSetClipToPadding(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VGGetClipToPadding(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VGGetPaddingBottom(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VGGetPaddingLeft(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VGGetPaddingRight(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

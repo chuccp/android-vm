@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "bridge/ui_bridge_input.h"
@@ -34,6 +35,8 @@ using dexvm::runtime::VClass;
 using dexvm::runtime::VField;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VString;
+
+std::unordered_map<VObject*, std::vector<DrawCommand>> g_guest_view_draws;
 
 // ---- 字段槽读取（8 字节槽；同 core/framework_view.cc 约定）----
 
@@ -83,6 +86,14 @@ int32_t LayoutKindOf(VObject* view) {
     }
   }
   return 0;
+}
+
+bool IsViewGroupInstance(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/view/ViewGroup;") return true;
+  }
+  return false;
 }
 
 int32_t ViewI(VObject* v, const char* name) {
@@ -185,8 +196,9 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
     PutF32(out, ViewF(d, "mDashGap"));
     return;
   }
-  // tvClaw 的 FocusSkinDrawable 是四层状态皮肤。直接把当前应显示的两层
-  // （常态底 + 当前焦点/选中覆盖层）投影给宿主，不需要宿主执行 guest Drawable 代码。
+  // FocusSkinDrawable 是四层状态皮肤。四层必须一起投影：未聚焦时也要把焦点层
+  // 交给宿主，宿主之后收到 focus 变化才能立即切换，同时不重复执行 guest
+  // Drawable 代码。state 只作为宿主首次绘制前的当前状态快照。
   if (desc.find("FocusSkinDrawable") != std::string::npos) {
     PutU8(out, 3);
     bool focused = ViewI(d, "focused") != 0;
@@ -195,16 +207,10 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
     PutU8(out, static_cast<uint8_t>((focused ? 1 : 0) | (picked ? 2 : 0) |
                                     (pressed ? 4 : 0)));
     ObjHeader* base = ViewRef(d, "base");
-    ObjHeader* top = nullptr;
-    if (picked && (focused || pressed)) {
-      top = ViewRef(d, "pickedFocusLayer");
-    } else if (picked) {
-      top = ViewRef(d, "pickedLayer");
-    } else if (focused || pressed) {
-      top = ViewRef(d, "focusLayer");
-    }
     EncodeDrawableSpec(base, out, depth + 1);
-    EncodeDrawableSpec(top, out, depth + 1);
+    EncodeDrawableSpec(ViewRef(d, "focusLayer"), out, depth + 1);
+    EncodeDrawableSpec(ViewRef(d, "pickedLayer"), out, depth + 1);
+    EncodeDrawableSpec(ViewRef(d, "pickedFocusLayer"), out, depth + 1);
     return;
   }
   // 其他自定义 Drawable 交给宿主保留原背景，而不是错误地画一块黑底。
@@ -1184,10 +1190,16 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             PropValue::Int(dexvm::runtime::GetViewBackgroundResource(view)));
         add(kPropBackgroundTint,
             PropValue::Int(dexvm::runtime::GetViewBackgroundTint(view)));
+        add(kPropIsViewGroup, PropValue::Bool(IsViewGroupInstance(view)));
         if (ObjHeader* bg_drawable = dexvm::runtime::GetViewBackgroundDrawable(view)) {
           std::vector<uint8_t> encoded;
           EncodeDrawableSpec(bg_drawable, &encoded, 0);
           if (!encoded.empty()) add(kPropBackgroundDrawable, PropValue::Bytes(std::move(encoded)));
+        }
+        if (const std::vector<DrawCommand>* custom_draw = GetGuestViewDraw(view)) {
+          std::vector<uint8_t> encoded;
+          for (const DrawCommand& command : *custom_draw) PutDrawCmd(encoded, command);
+          if (!encoded.empty()) add(kPropCustomDraw, PropValue::Bytes(std::move(encoded)));
         }
         if (accent_color != 0) add(kPropAccentColor, PropValue::Int(accent_color));
         add(kPropTextStyle, PropValue::Int(dexvm::runtime::GetViewTextStyle(view)));
@@ -1210,7 +1222,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropOrientation, PropValue::Int(ViewI(view, "mOrientation")));
         int32_t layout_kind = LayoutKindOf(view);
         add(kPropLayoutKind, PropValue::Int(layout_kind));
-        if (layout_kind != 0) {
+        // clipChildren is a ViewGroup property, not a layout-kind property.
+        // Custom containers (AutoGridLayout/CenteredColumn/etc.) also expose it
+        // and rely on false to let focus glow draw outside child bounds.
+        if (FindField(view->klass, "mChildren") != nullptr) {
           add(kPropClipChildren,
               PropValue::Bool(dexvm::runtime::GetViewClipChildren(view)));
         }
@@ -1357,12 +1372,12 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             PropValue::Point(static_cast<int32_t>(ViewF(view, "mTranslationX")),
                              static_cast<int32_t>(ViewF(view, "mTranslationY"))));
         bool focused = dexvm::runtime::IsViewFocused(view);
-        if (desc.find("FocusRingView") != std::string::npos) {
-          focused = ViewI(view, "active") != 0;
-          add(kPropCustomRadius, PropValue::Float(ViewF(view, "radiusCss")));
-        }
         add(kPropFocused, PropValue::Bool(focused));
         add(kPropFocusable, PropValue::Bool(dexvm::runtime::IsViewFocusable(view)));
+        add(kPropNextFocusUp, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 0)));
+        add(kPropNextFocusDown, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 1)));
+        add(kPropNextFocusLeft, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 2)));
+        add(kPropNextFocusRight, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 3)));
         add(kPropScale,
             PropValue::Point(
                 static_cast<int32_t>(dexvm::runtime::GetViewScaleX(view) * 4096.0f),
@@ -1529,7 +1544,7 @@ void ProtocolDrawSink::OnDrawBitmap(int32_t sw, int32_t sh, int32_t sl, int32_t 
 }
 
 void ProtocolDrawSink::OnDrawLine(float x0, float y0, float x1, float y1, float stroke,
-                                  uint32_t argb) {
+                                  uint32_t argb, int32_t cap) {
   DrawCommand c;
   c.op = DrawOp::kDrawLine;
   c.f[0] = x0;
@@ -1537,12 +1552,13 @@ void ProtocolDrawSink::OnDrawLine(float x0, float y0, float x1, float y1, float 
   c.f[2] = x1;
   c.f[3] = y1;
   c.i[0] = static_cast<int32_t>(stroke * 4096.0f);
+  c.i[1] = cap;
   c.color = argb;
   stream_.push_back(c);
 }
 
 void ProtocolDrawSink::OnDrawCircle(float cx, float cy, float r, bool fill, float stroke,
-                                    uint32_t argb) {
+                                    uint32_t argb, int32_t style) {
   DrawCommand c;
   c.op = DrawOp::kDrawCircle;
   c.f[0] = cx;
@@ -1550,6 +1566,24 @@ void ProtocolDrawSink::OnDrawCircle(float cx, float cy, float r, bool fill, floa
   c.f[2] = r;
   c.i[0] = fill ? 1 : 0;
   c.i[1] = static_cast<int32_t>(stroke * 4096.0f);
+  c.i[2] = style;
+  c.color = argb;
+  stream_.push_back(c);
+}
+
+void ProtocolDrawSink::OnDrawRoundRect(float l, float t, float r, float b, float rx, float ry,
+                                       bool fill, float stroke, uint32_t argb, int32_t style) {
+  DrawCommand c;
+  c.op = DrawOp::kDrawRoundRect;
+  c.f[0] = l;
+  c.f[1] = t;
+  c.f[2] = r;
+  c.f[3] = b;
+  c.i[0] = static_cast<int32_t>(rx * 4096.0f);
+  c.i[1] = static_cast<int32_t>(ry * 4096.0f);
+  c.i[2] = fill ? 1 : 0;
+  c.i[3] = static_cast<int32_t>(stroke * 4096.0f);
+  c.i[4] = style;
   c.color = argb;
   stream_.push_back(c);
 }
@@ -1561,6 +1595,24 @@ ProtocolDrawSink& GlobalProtocolSink() {
   return sink;
 }
 
+void StoreGuestViewDraw(VObject* view, const std::vector<DrawCommand>& commands) {
+  if (view == nullptr) return;
+  if (commands.empty()) {
+    g_guest_view_draws.erase(view);
+    return;
+  }
+  g_guest_view_draws[view] = commands;
+}
+
+const std::vector<DrawCommand>* GetGuestViewDraw(VObject* view) {
+  auto found = g_guest_view_draws.find(view);
+  return found == g_guest_view_draws.end() ? nullptr : &found->second;
+}
+
+void ClearGuestViewDraws() {
+  g_guest_view_draws.clear();
+}
+
 ViewTreeMirror& GlobalViewTreeMirror() {
   static ViewTreeMirror mirror;
   return mirror;
@@ -1569,6 +1621,7 @@ ViewTreeMirror& GlobalViewTreeMirror() {
 void ResetUiBridgeProtocol() {
   GlobalProtocolSink().Clear();
   GlobalViewTreeMirror().Reset();
+  ClearGuestViewDraws();
 }
 
 bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_t height,

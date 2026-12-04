@@ -1,6 +1,7 @@
 package com.dexvm.host;
 
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_KIND;
+import static com.dexvm.host.UiBridgeProtocol.PROP_IS_VIEW_GROUP;
 
 import android.content.Context;
 import android.view.View;
@@ -65,9 +66,6 @@ final class UiBridgeViewFactory {
         }
         if (cls.endsWith("DatePicker")) return new DatePicker(context);
         if (cls.endsWith("TimePicker")) return new TimePicker(context);
-        if (cls.endsWith("FocusRingView")) return new HostFocusRingView(context);
-        if (cls.endsWith("DotsView")) return new HostDotsView(context);
-        if (cls.endsWith("MicDotView")) return new HostMicDotView(context);
         if (cls.endsWith("SearchView")) {
             SearchView search = new SearchView(context);
             search.setIconifiedByDefault(false);
@@ -88,7 +86,6 @@ final class UiBridgeViewFactory {
         }
         if (cls.endsWith("Switch") || cls.endsWith("SwitchCompat")) return new Switch(context);
         if (cls.endsWith("TextView")) return new TextView(context);
-        if (cls.contains("RoundedImageView")) return new HostRoundedImageView(context);
         if (cls.endsWith("ImageView") || cls.contains("DraweeView")) return new ImageView(context);
         if (cls.contains("ProgressBar")) {
             return new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
@@ -125,6 +122,8 @@ final class UiBridgeViewFactory {
         if (cls.endsWith("TableRow")) return layouts.tableRow();
         if (cls.endsWith("RelativeLayout")) return layouts.relative();
         if (isLinearContainer(node, cls)) return layouts.linear();
+        UiBridgeModels.Prop viewGroup = node.prop(PROP_IS_VIEW_GROUP);
+        if (viewGroup != null && viewGroup.asInt() == 0) return new View(context);
         return layouts.frame();
     }
 

@@ -42,17 +42,73 @@ public final class AssetManager {
     public InputStream open(String fileName, int accessMode) throws IOException {
         if ("okhttpsuffixes.bin".equals(fileName)) {
             // 原始 gzip 字节；解压由调用方（readTheList 的 GZIPInputStream）完成。
-            return new ByteArrayInputStream(EMPTY_SUFFIX_LIST_GZIP);
+            return new AssetInputStream(new ByteArrayInputStream(EMPTY_SUFFIX_LIST_GZIP));
         }
         // 真实资产：APK zip 的 assets/<name>（VM 资产缝；Tabbar_*.json /
         // appconfig / 证书等）。查无 = IOException（AOSP FileNotFoundException 同族）。
         byte[] data = VmAssets.open(fileName);
         if (data != null) {
-            return new ByteArrayInputStream(data);
+            return new AssetInputStream(new ByteArrayInputStream(data));
         }
         throw new IOException("AssetManager.open: asset not found: " + fileName);
     }
 
     public void close() {
+    }
+
+    /**
+     * Stream returned for an asset opened from this manager.
+     *
+     * <p>The concrete type is part of Android's public framework API. Libraries
+     * such as androidx.exifinterface use the type check to apply their asset
+     * ownership rules, so returning a plain ByteArrayInputStream is not
+     * equivalent even though the byte stream itself is the same.
+     */
+    public final class AssetInputStream extends InputStream {
+        private final InputStream delegate;
+
+        AssetInputStream(InputStream delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public int read() throws IOException {
+            return delegate.read();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            return delegate.read(b, off, len);
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            return delegate.skip(n);
+        }
+
+        @Override
+        public int available() throws IOException {
+            return delegate.available();
+        }
+
+        @Override
+        public synchronized void mark(int readLimit) {
+            delegate.mark(readLimit);
+        }
+
+        @Override
+        public synchronized void reset() throws IOException {
+            delegate.reset();
+        }
+
+        @Override
+        public boolean markSupported() {
+            return delegate.markSupported();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
+        }
     }
 }

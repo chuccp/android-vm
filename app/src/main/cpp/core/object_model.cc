@@ -52,19 +52,39 @@ VMethod* FindImplInClass(VClass* klass, const VMethod& target) {
 }  // namespace
 
 VMethod* VClass::FindInterfaceImpl(VMethod* interface_method) const {
+  // JVM/ART virtual dispatch first searches the receiver's class hierarchy.
+  // Interface defaults are consulted only after no class implementation exists.
+  // ArrayMap demonstrates why the order matters: its superclass SimpleArrayMap
+  // overrides getOrDefault(), while ArrayMap also implements Map whose default
+  // body calls get(). Visiting the Map interface first makes those two methods
+  // call each other forever.
   for (const VClass* k = this; k != nullptr; k = k->super_class) {
     if (VMethod* impl = FindImplInClass(const_cast<VClass*>(k), *interface_method)) {
       return impl;
     }
-    // 接口方法查找沿超接口传递（Collection.stream 默认方法：
-    // HashSet -> Set -> Collection）；只查直接接口会漏掉 Java 8+ 默认方法。
-    std::vector<VClass*> pending(k->interfaces.begin(), k->interfaces.end());
+  }
+  // No class implementation: search the interface closure. This preserves
+  // Java 8+ default-method dispatch (Collection.stream on HashSet etc.).
+  {
+    std::vector<VClass*> seen;
+    std::vector<VClass*> pending;
+    for (const VClass* k = this; k != nullptr; k = k->super_class) {
+      for (VClass* iface : k->interfaces) {
+        if (iface != nullptr &&
+            std::find(seen.begin(), seen.end(), iface) == seen.end()) {
+          seen.push_back(iface);
+          pending.push_back(iface);
+        }
+      }
+    }
     for (size_t i = 0; i < pending.size(); ++i) {
       VClass* iface = pending[i];
       if (iface == nullptr) continue;
       if (VMethod* impl = FindImplInClass(iface, *interface_method)) return impl;
       for (VClass* super_iface : iface->interfaces) {
-        if (std::find(pending.begin(), pending.end(), super_iface) == pending.end()) {
+        if (super_iface != nullptr &&
+            std::find(seen.begin(), seen.end(), super_iface) == seen.end()) {
+          seen.push_back(super_iface);
           pending.push_back(super_iface);
         }
       }

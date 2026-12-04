@@ -33,6 +33,7 @@ public final class Bitmap {
     Config mConfig = Config.ARGB_8888;
     int[] mBuffer;
     boolean mRecycled;
+    boolean mImmutable;
     boolean mHasAlpha = true;
     int mDensity = 160;
     byte[] mEncodedBytes;
@@ -210,6 +211,7 @@ public final class Bitmap {
         checkRecycled();
         Bitmap b = new Bitmap(this.mWidth, this.mHeight, config != null ? config : this.mConfig);
         b.mHasAlpha = this.mHasAlpha;
+        b.mImmutable = !isMutable;
         System.arraycopy(this.mBuffer, 0, b.mBuffer, 0, this.mBuffer.length);
         return b;
     }
@@ -248,6 +250,14 @@ public final class Bitmap {
 
     public boolean isRecycled() {
         return this.mRecycled;
+    }
+
+    public boolean isMutable() {
+        return !this.mRecycled && !this.mImmutable;
+    }
+
+    public void prepareToDraw() {
+        checkRecycled();
     }
 
     public ColorSpace getColorSpace() {

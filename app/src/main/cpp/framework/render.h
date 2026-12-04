@@ -82,6 +82,8 @@ class Canvas {
   bool ClipRectF(float l, float t, float r, float b);
   // Canvas(Bitmap)：外置像素面（VM 堆 int[] 直写）。
   void SetExternalPixels(uint32_t* px, int32_t w, int32_t h);
+  void SetBitmapOwner(runtime::VObject* bitmap) { bitmap_owner_ = bitmap; }
+  runtime::VObject* bitmap_owner() const { return bitmap_owner_; }
   int32_t Width() const;
   int32_t Height() const;
   bool GetClipBounds(int32_t out[4]) const;
@@ -93,8 +95,12 @@ class Canvas {
   // 8x8 字体光栅化已退役（不产像素）。
   void DrawText(const uint16_t* chars, int32_t len, int32_t x, int32_t y, float text_size,
                 uint32_t argb);
-  void DrawLineF(float x0, float y0, float x1, float y1, float stroke_w, uint32_t argb);
-  void DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w, uint32_t argb);
+  void DrawLineF(float x0, float y0, float x1, float y1, float stroke_w, uint32_t argb,
+                 int32_t cap);
+  void DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w, uint32_t argb,
+                   int32_t style);
+  void DrawRoundRectF(float l, float t, float r, float b, float rx, float ry, bool fill,
+                      float stroke_w, uint32_t argb, int32_t style);
   // 位图块（src int[] ARGB 行优先）→ 目的矩形（最近邻；仅外置像素面）。
   void DrawBitmapBlock(const int32_t* src, int32_t sw, int32_t sh, int32_t sl, int32_t st,
                        int32_t sr, int32_t sb, float dl, float dt, float dr, float db);
@@ -121,6 +127,7 @@ class Canvas {
   uint32_t* ext_pixels_ = nullptr;
   int32_t ext_w_ = 0;
   int32_t ext_h_ = 0;
+  runtime::VObject* bitmap_owner_ = nullptr;
   // 3x2 仿射：x' = a*x + c*y + e; y' = b*x + d*y + f（m_ = {a,b,c,d,e,f}）
   float m_[6] = {1, 0, 0, 1, 0, 0};
   int32_t clip_l_ = 0;

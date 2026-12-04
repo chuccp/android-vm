@@ -15,10 +15,19 @@ public class BitmapFactory {
         public boolean inJustDecodeBounds;
         public int inSampleSize = 1;
         public boolean inScaled = true;
+        public boolean inDither;
         public boolean inPremultiplied = true;
+        public boolean inMutable;
+        public byte[] inTempStorage;
+        public Bitmap inBitmap;
+        public int inDensity;
+        public int inTargetDensity;
+        public ColorSpace inPreferredColorSpace;
         public int outWidth;
         public int outHeight;
         public String outMimeType;
+        public ColorSpace outColorSpace;
+        public Bitmap.Config outConfig;
     }
 
     public static Bitmap decodeByteArray(byte[] data, int offset, int length) {

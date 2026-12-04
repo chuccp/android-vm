@@ -2609,6 +2609,11 @@ void RegisterBuiltins(ClassLinker* linker) {
       if (null_inst != nullptr) ref_queue->static_storage[0].ref = null_inst;
       AddIntrinsicMethod(ref_queue, "enqueue", {"Ljava/lang/ref/Reference;"}, "Z", pub, RefFalse);
       AddIntrinsicMethod(ref_queue, "poll", {}, "Ljava/lang/ref/Reference;", pub, RefQueuePoll);
+      // This VM does not enqueue references (there is no reference-handler
+      // thread); poll/remove therefore observe the empty queue.
+      AddIntrinsicMethod(ref_queue, "remove", {}, "Ljava/lang/ref/Reference;", pub, RefQueuePoll);
+      AddIntrinsicMethod(ref_queue, "remove", {"J"}, "Ljava/lang/ref/Reference;", pub,
+                         RefQueuePoll);
     }
     VClass* reference =
         reg(MakeClass(linker, &all, "Ljava/lang/ref/Reference;", object, 32, pub));

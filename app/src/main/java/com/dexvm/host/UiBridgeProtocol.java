@@ -74,7 +74,12 @@ final class UiBridgeProtocol {
     static final int PROP_IMAGE_SCALE_TYPE = 60;
     static final int PROP_IMAGE_RADII = 61;
     static final int PROP_CLIP_CHILDREN = 62;
-    static final int PROP_CUSTOM_RADIUS = 63;
+    static final int PROP_NEXT_FOCUS_UP = 64;
+    static final int PROP_NEXT_FOCUS_DOWN = 65;
+    static final int PROP_NEXT_FOCUS_LEFT = 66;
+    static final int PROP_NEXT_FOCUS_RIGHT = 67;
+    static final int PROP_CUSTOM_DRAW = 68;
+    static final int PROP_IS_VIEW_GROUP = 69;
 
     static final int TYPE_INT = 1;
     static final int TYPE_FLOAT = 2;

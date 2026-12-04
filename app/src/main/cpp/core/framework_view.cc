@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -816,6 +817,7 @@ std::map<VObject*, int32_t> g_view_text_style;
 std::map<VObject*, std::string> g_view_font_family;
 std::map<VObject*, bool> g_view_focusable;
 std::map<VObject*, bool> g_view_focused;
+std::map<VObject*, std::array<int32_t, 4>> g_view_next_focus;
 std::map<VObject*, ObjHeader*> g_view_focus_listener;
 std::map<VObject*, float> g_view_scale_x;
 std::map<VObject*, float> g_view_scale_y;
@@ -824,6 +826,7 @@ std::map<VObject*, float> g_view_line_spacing_extra;
 std::map<VObject*, float> g_view_line_spacing_multiplier;
 std::map<VObject*, float> g_view_letter_spacing;
 std::map<VObject*, bool> g_view_clip_children;
+std::map<VObject*, bool> g_view_clip_to_padding;
 VObject* g_focused_view = nullptr;
 }  // namespace
 
@@ -885,6 +888,17 @@ void SetViewFocusable(VObject* view, bool focusable) {
   if (view != nullptr) g_view_focusable[view] = focusable;
 }
 
+void SetViewNextFocusId(VObject* view, int direction, int32_t id) {
+  if (view == nullptr || direction < 0 || direction > 3) return;
+  g_view_next_focus[view][static_cast<size_t>(direction)] = id;
+}
+
+int32_t GetViewNextFocusId(VObject* view, int direction) {
+  if (view == nullptr || direction < 0 || direction > 3) return 0;
+  auto it = g_view_next_focus.find(view);
+  return it == g_view_next_focus.end() ? 0 : it->second[static_cast<size_t>(direction)];
+}
+
 bool IsViewFocusable(VObject* view) {
   auto found = g_view_focusable.find(view);
   return found != g_view_focusable.end() && found->second;
@@ -921,11 +935,17 @@ static void NotifyViewFocus(VMState& state, VObject* view, bool focused) {
 
 bool RequestViewFocus(VMState& state, VObject* view) {
   if (view == nullptr || !IsViewFocusable(view)) return false;
-  if (g_focused_view == view) return true;
-  if (g_focused_view != nullptr) {
-    g_view_focused[g_focused_view] = false;
-    NotifyViewFocus(state, g_focused_view, false);
+  // AOSP 全窗口只有一个 focused View。焦点身份可能在重建/布局切换期间留下
+  // 多条 true，必须按侧表真实状态逐项清理，否则旧焦点皮肤会永久亮着。
+  std::vector<VObject*> stale;
+  for (auto& [candidate, focused] : g_view_focused) {
+    if (focused && candidate != view) stale.push_back(candidate);
   }
+  for (VObject* candidate : stale) {
+    g_view_focused[candidate] = false;
+    NotifyViewFocus(state, candidate, false);
+  }
+  if (g_focused_view == view) return true;
   g_focused_view = view;
   g_view_focused[view] = true;
   NotifyViewFocus(state, view, true);
@@ -933,11 +953,15 @@ bool RequestViewFocus(VMState& state, VObject* view) {
 }
 
 void ClearViewFocus(VMState& state) {
-  if (g_focused_view == nullptr) return;
-  VObject* previous = g_focused_view;
+  std::vector<VObject*> stale;
+  for (auto& [candidate, focused] : g_view_focused) {
+    if (focused) stale.push_back(candidate);
+  }
   g_focused_view = nullptr;
-  g_view_focused[previous] = false;
-  NotifyViewFocus(state, previous, false);
+  for (VObject* candidate : stale) {
+    g_view_focused[candidate] = false;
+    NotifyViewFocus(state, candidate, false);
+  }
 }
 
 void SetViewScale(VObject* view, float x, float y) {
@@ -999,6 +1023,15 @@ bool GetViewClipChildren(VObject* view) {
   return found == g_view_clip_children.end() || found->second;
 }
 
+void SetViewClipToPadding(VObject* view, bool clip) {
+  if (view != nullptr) g_view_clip_to_padding[view] = clip;
+}
+
+bool GetViewClipToPadding(VObject* view) {
+  auto found = g_view_clip_to_padding.find(view);
+  return found == g_view_clip_to_padding.end() || found->second;
+}
+
 void ResetViewStateRegistries() {
   g_view_selected.clear();
   g_view_activated.clear();
@@ -1011,6 +1044,7 @@ void ResetViewStateRegistries() {
   g_view_font_family.clear();
   g_view_focusable.clear();
   g_view_focused.clear();
+  g_view_next_focus.clear();
   g_view_focus_listener.clear();
   g_view_scale_x.clear();
   g_view_scale_y.clear();
@@ -1019,6 +1053,7 @@ void ResetViewStateRegistries() {
   g_view_line_spacing_multiplier.clear();
   g_view_letter_spacing.clear();
   g_view_clip_children.clear();
+  g_view_clip_to_padding.clear();
   g_focused_view = nullptr;
 }
 
@@ -2149,6 +2184,40 @@ Value ViewResolveSize(VMState& state, VObject* self, const Value* args, size_t n
 }
 
 // ---- ViewGroup 长尾面 ----
+
+Value VGSetClipChildren(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) SetViewClipChildren(self, args[0].i != 0);
+  return Value{};
+}
+
+Value VGGetClipChildren(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = GetViewClipChildren(self) ? 1 : 0;
+  return r;
+}
+
+Value VGSetClipToPadding(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) SetViewClipToPadding(self, args[0].i != 0);
+  return Value{};
+}
+
+Value VGGetClipToPadding(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = GetViewClipToPadding(self) ? 1 : 0;
+  return r;
+}
 
 Value VGGetPaddingLeft(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
