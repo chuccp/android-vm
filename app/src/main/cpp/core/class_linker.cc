@@ -824,25 +824,43 @@ VString* ClassLinker::ResolveString(dex::DexFile* dex, uint32_t string_idx) {
   DexCache* cache = GetOrCreateDexCache(dex);
   if (cache->strings[string_idx] != nullptr) return cache->strings[string_idx];
   const std::string& mutf8 = dex->GetString(string_idx);
-  // MUTF-8 -> UTF-16（内嵌 \0 需按字节展开；这里按 DEX 字符串语义）
+  // DexFile::GetString 已经完成 MUTF-8 -> UTF-8；这里只做 UTF-8 -> UTF-16。
+  // 不能把 4 字节补充平面序列继续按 MUTF-8 三字节解码，否则 Emoji 会损坏成
+  // 随机 CJK 字符 + NUL。
   std::u16string chars;
   chars.reserve(mutf8.size());
   for (size_t i = 0; i < mutf8.size();) {
     unsigned char c = mutf8[i];
-    unsigned char c1 = i + 1 < mutf8.size() ? static_cast<unsigned char>(mutf8[i + 1]) : 0;
-    if (c == 0xC0 && c1 == 0x80) {
-      chars.push_back(0);  // MUTF-8 内嵌 \0
-      i += 2;
-    } else if (c < 0x80) {
+    if (c < 0x80) {
       chars.push_back(c);
       i += 1;
     } else if ((c & 0xE0) == 0xC0) {
-      chars.push_back(static_cast<char16_t>(((c & 0x1F) << 6) | (c1 & 0x3F)));
+      uint32_t cp = (c & 0x1F) << 6;
+      if (i + 1 < mutf8.size()) cp |= static_cast<unsigned char>(mutf8[i + 1]) & 0x3F;
+      chars.push_back(static_cast<char16_t>(cp));
       i += 2;
-    } else {
-      chars.push_back(static_cast<char16_t>(((c & 0x0F) << 12) | ((c1 & 0x3F) << 6) |
-                                            (static_cast<unsigned char>(mutf8[i + 2]) & 0x3F)));
+    } else if ((c & 0xF0) == 0xE0) {
+      uint32_t cp = (c & 0x0F) << 12;
+      if (i + 1 < mutf8.size()) cp |= (static_cast<unsigned char>(mutf8[i + 1]) & 0x3F) << 6;
+      if (i + 2 < mutf8.size()) cp |= static_cast<unsigned char>(mutf8[i + 2]) & 0x3F;
+      chars.push_back(static_cast<char16_t>(cp));
       i += 3;
+    } else if ((c & 0xF8) == 0xF0) {
+      uint32_t cp = (c & 0x07) << 18;
+      if (i + 1 < mutf8.size()) cp |= (static_cast<unsigned char>(mutf8[i + 1]) & 0x3F) << 12;
+      if (i + 2 < mutf8.size()) cp |= (static_cast<unsigned char>(mutf8[i + 2]) & 0x3F) << 6;
+      if (i + 3 < mutf8.size()) cp |= static_cast<unsigned char>(mutf8[i + 3]) & 0x3F;
+      if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        cp -= 0x10000;
+        chars.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+        chars.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+      } else {
+        chars.push_back(0xFFFD);
+      }
+      i += 4;
+    } else {
+      chars.push_back(0xFFFD);
+      i += 1;
     }
   }
   VString* interned = intern_->Lookup(chars);
