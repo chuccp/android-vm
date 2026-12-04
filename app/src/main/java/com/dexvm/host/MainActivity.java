@@ -122,6 +122,8 @@ public class MainActivity extends Activity {
     // 保证 540xh -> 内容区的 x/y 缩放系数一致，文字不再纵向拉伸）。
     private int guestWinW = 720;
     private int guestWinH = 1600;
+    private int lastGuestViewportW;
+    private int lastGuestViewportH;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -567,6 +569,12 @@ public class MainActivity extends Activity {
         if (hasFocus && running && sessionMode) hideSystemBars();
     }
 
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (guestSlot != null) guestSlot.post(() -> guestSlot.requestLayout());
+    }
+
     private void releaseSessionUi() {
         try {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
@@ -585,6 +593,8 @@ public class MainActivity extends Activity {
         sessionExitRequested = false;
         startingWindowApplied = false;
         guestLandscape = false;
+        lastGuestViewportW = 0;
+        lastGuestViewportH = 0;
     }
 
     private void showRunning(String title, String status) {
@@ -775,6 +785,8 @@ public class MainActivity extends Activity {
         activeApkPath = apkPath;
         final String label = app.label;
         guestSlot.removeAllViews();
+        lastGuestViewportW = 0;
+        lastGuestViewportH = 0;
         // 所有导入的 app 都走「生命周期 + 首帧 + 常驻会话」：知乎等真实 app 的
         // 启动链与测试 app 同一条语义链（Application→providers→Activity→首帧），
         // 首帧经 UI 桥接出画，会话内消息泵/点击回灌持续生效。
@@ -952,7 +964,7 @@ public class MainActivity extends Activity {
         float hostDensity = getResources().getDisplayMetrics().density;
         guestWinW = Math.round(viewportWidth * guestDensity / hostDensity);
         int guestHeight = Math.round(guestWinW * (float) viewportHeight / viewportWidth);
-        guestWinH = Math.max(960, Math.min(guestHeight, 2000));
+        guestWinH = Math.max(480, Math.min(guestHeight, 2000));
         try {
             NativeBridge.nativeSetGuestWindowSize(guestWinW, guestWinH);
         } catch (Throwable ignored) {
@@ -1114,6 +1126,33 @@ public class MainActivity extends Activity {
             int w = v.getWidth();
             int h = v.getHeight();
             if (w <= 0 || h <= 0) return;
+            boolean viewportChanged = lastGuestViewportW > 0 && lastGuestViewportH > 0
+                    && (w != lastGuestViewportW || h != lastGuestViewportH);
+            lastGuestViewportW = w;
+            lastGuestViewportH = h;
+            if (viewportChanged && running && sessionMode) {
+                int nextW;
+                int nextH;
+                if (guestLandscape) {
+                    nextW = 1920;
+                    nextH = 1080;
+                } else {
+                    float guestDensity = 2.0f;
+                    float hostDensity = getResources().getDisplayMetrics().density;
+                    nextW = Math.round(w * guestDensity / hostDensity);
+                    int desiredHeight = Math.round(nextW * (float) h / w);
+                    nextH = Math.max(480, Math.min(desiredHeight, 2000));
+                }
+                if (nextW != guestWinW || nextH != guestWinH) {
+                    guestWinW = nextW;
+                    guestWinH = nextH;
+                    try {
+                        NativeBridge.nativeSetGuestWindowSize(guestWinW, guestWinH);
+                    } catch (Throwable ignored) {
+                    }
+                    content.setLayoutParams(new FrameLayout.LayoutParams(guestWinW, guestWinH));
+                }
+            }
             content.setPivotX(0f);
             content.setPivotY(0f);
             // guest 窗口比例已按内容区确定，x/y 缩放基本一致；仍取统一比例

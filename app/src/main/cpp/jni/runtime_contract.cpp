@@ -41,6 +41,7 @@
 #include "bridge/ui_bridge_protocol.h"
 #include "core/boot_network.h"
 #include "core/builtins.h"
+#include "core/builtins_internal.h"
 #include "core/font_worker.h"
 #include "core/host_java.h"
 #include "core/class_linker.h"
@@ -377,6 +378,8 @@ struct ApkSessionState {
   uint32_t pending_popup_token = 0;   // 弹层回灌 token（0 = 无）
   int32_t pending_popup_kind = 0;     // 0 菜单项点击 / 1 外点关闭
   int32_t pending_popup_index = 0;    // 菜单项序号
+  int32_t pending_window_width = 0;   // 宿主旋转/窗口变化后的 guest 逻辑尺寸
+  int32_t pending_window_height = 0;
   std::deque<std::vector<uint8_t>> frames;  // UIBridge envelope 有序队列（full+patch）
 };
 ApkSessionState g_session_state;
@@ -390,7 +393,8 @@ bool SessionWakePred(void* arg) {
          s->pending_long_object != 0 || s->pending_text_object != 0 ||
          s->pending_seek_object != 0 || s->pending_rating_object != 0 ||
          s->pending_drawer_object != 0 || s->pending_menu_object != 0 ||
-         s->pending_fields_object != 0 || s->pending_popup_token != 0;
+         s->pending_fields_object != 0 || s->pending_popup_token != 0 ||
+         s->pending_window_width > 0;
 }
 
 // M4.1/M4.2 设备化入口：引导 VM 跑目标 APK 全生命周期链 + 首帧管线
@@ -764,6 +768,11 @@ void NativeSetGuestWindowSize(JNIEnv*, jclass, jint width, jint height) {
   int32_t h = height < 480 ? 480 : (height > 4096 ? 4096 : height);
   g_guest_window_width.store(w, std::memory_order_relaxed);
   g_guest_window_height.store(h, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lk(g_session_state.mu);
+  if (g_session_state.active) {
+    g_session_state.pending_window_width = w;
+    g_session_state.pending_window_height = h;
+  }
 }
 
 // 调试面：guest 方法入口 trace（逗号分隔类 descriptor 子串；空 = 关闭）。

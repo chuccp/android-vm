@@ -1444,6 +1444,41 @@ Value ResGetDisplayMetrics(VMState& state, VObject* self, const Value* args, siz
   return r;
 }
 
+VObject* UpdateGuestWindowConfiguration(VMState& state, int32_t width, int32_t height) {
+  if (g_context_resources == nullptr || width <= 0 || height <= 0) return nullptr;
+  if (VObject* dm = ResDisplayMetrics(state, g_context_resources)) {
+    if (VField* f = FindInstanceField(dm->klass, "widthPixels")) {
+      SetIField(dm, f->offset, width);
+    }
+    if (VField* f = FindInstanceField(dm->klass, "heightPixels")) {
+      SetIField(dm, f->offset, height);
+    }
+  }
+  bool cfg_ok = true;
+  Value cfg_value = ResGetConfiguration(state, g_context_resources, nullptr, 0, &cfg_ok);
+  if (!cfg_ok || cfg_value.ref == nullptr) {
+    state.ClearException();
+    return nullptr;
+  }
+  VObject* cfg = reinterpret_cast<VObject*>(cfg_value.ref);
+  auto set_i = [&](const char* name, int32_t value) {
+    if (VField* f = FindInstanceField(cfg->klass, name)) SetIField(cfg, f->offset, value);
+  };
+  auto set_f = [&](const char* name, float value) {
+    if (VField* f = FindInstanceField(cfg->klass, name)) SetFField(cfg, f->offset, value);
+  };
+  set_i("orientation", width >= height ? 2 : 1);
+  set_i("screenWidthDp", width / 2);
+  set_i("screenHeightDp", height / 2);
+  set_i("smallestScreenWidthDp", (width < height ? width : height) / 2);
+  set_i("densityDpi", 320);
+  set_f("density", 2.0f);
+  int32_t seq = 0;
+  if (VField* f = FindInstanceField(cfg->klass, "seq")) seq = GetIField(cfg, f->offset);
+  set_i("seq", seq + 1);
+  return cfg;
+}
+
 Value ResGetDimensionPx(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;

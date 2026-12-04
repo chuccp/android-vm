@@ -139,6 +139,7 @@ void ResetGuestDrawableResources();
 
 // Context.getResources() 单例落点（AOSP app Resources；semface/宿主测试装配）。
 void SetContextResources(VObject* resources);
+VObject* UpdateGuestWindowConfiguration(VMState& state, int32_t width, int32_t height);
 
 // Activity.startActivity 请求队列（AOSP AMS 调度等价面）：存储目标组件 +
 // Intent 引用（请求期 GC 钉住），LifecycleDriver 在阶段间排空并驱动目标

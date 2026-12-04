@@ -2041,6 +2041,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           uint32_t popup_token = 0;
           int32_t popup_kind = 0;
           int32_t popup_index = 0;
+          int32_t resize_width = 0;
+          int32_t resize_height = 0;
           bool stop = false;
           {
             std::lock_guard<std::mutex> lk(g_session_state.mu);
@@ -2070,6 +2072,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             popup_token = g_session_state.pending_popup_token;
             popup_kind = g_session_state.pending_popup_kind;
             popup_index = g_session_state.pending_popup_index;
+            resize_width = g_session_state.pending_window_width;
+            resize_height = g_session_state.pending_window_height;
             g_session_state.pending_click = -1;
             g_session_state.pending_object_click = 0;
             g_session_state.pending_adapter_object = 0;
@@ -2095,7 +2099,32 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             g_session_state.pending_popup_token = 0;
             g_session_state.pending_popup_kind = 0;
             g_session_state.pending_popup_index = 0;
+            g_session_state.pending_window_width = 0;
+            g_session_state.pending_window_height = 0;
             stop = g_session_state.stop_requested;
+          }
+          if (resize_width > 0 && resize_height > 0 && content != nullptr) {
+            run->width = resize_width;
+            run->height = resize_height;
+            dexvm::runtime::SetDialogHostView(content, resize_width, resize_height);
+            semface::VObject* configuration =
+                dexvm::runtime::UpdateGuestWindowConfiguration(s, resize_width, resize_height);
+            if (configuration != nullptr && activity != nullptr) {
+              semface::Value cfg_arg{};
+              cfg_arg.ref = reinterpret_cast<semface::ObjHeader*>(configuration);
+              if (!dexvm::runtime::CallVirtual(
+                      s, activity, "onConfigurationChanged",
+                      {"Landroid/content/res/Configuration;"}, "V", &cfg_arg, 1, nullptr)) {
+                s.ClearException();
+              }
+            }
+            dexvm::bridge::ResetUiBridgeProtocol();
+            dexvm::framework::PerformTraversals(s, content, resize_width, resize_height);
+            dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
+            dexvm::runtime::DispatchViewTreePreDraw(s, content);
+            dexvm::framework::PerformTraversals(s, content, resize_width, resize_height);
+            ProgressAppend("session window resize=" + std::to_string(resize_width) + "x" +
+                           std::to_string(resize_height));
           }
           if (object_click != 0) {
             std::string click_status = dexvm::bridge::InjectGuestObjectClick(&s, object_click);
