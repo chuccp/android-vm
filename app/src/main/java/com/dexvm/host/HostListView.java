@@ -17,8 +17,6 @@ final class HostListView extends ListView implements GuestChildContainer {
     HostListView(Context context) {
         super(context);
         setAdapter(adapter);
-        setDivider(null);
-        setDividerHeight(0);
     }
 
     @Override
@@ -60,9 +58,11 @@ final class HostListView extends ListView implements GuestChildContainer {
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
             View row = items.get(position);
+            int rowHeight = Math.round(
+                    48f * row.getResources().getDisplayMetrics().density);
             row.setLayoutParams(new LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
+                    rowHeight));
             return row;
         }
     }

@@ -4,7 +4,11 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.RelativeLayout;
+import android.widget.TableLayout;
+import android.widget.TableRow;
 
 import java.util.ArrayList;
 import java.util.Map;
@@ -51,7 +55,7 @@ final class UiBridgeHostLayouts {
     }
 
     @SuppressLint("ViewConstructor")
-    static final class Frame extends ViewGroup {
+    static final class Frame extends FrameLayout {
         private final Map<View, Boolean> absoluteViews;
         private final Map<View, Integer> childGravity;
 
@@ -63,8 +67,8 @@ final class UiBridgeHostLayouts {
         }
 
         @Override
-        protected ViewGroup.LayoutParams generateDefaultLayoutParams() {
-            return new ViewGroup.MarginLayoutParams(
+        protected FrameLayout.LayoutParams generateDefaultLayoutParams() {
+            return new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
         }
@@ -80,6 +84,84 @@ final class UiBridgeHostLayouts {
         @Override
         protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
             layoutChildren(this, LAYOUT_FRAME, 0, absoluteViews, childGravity);
+        }
+    }
+
+    @SuppressLint("ViewConstructor")
+    static final class Relative extends RelativeLayout {
+        private final Map<View, Boolean> absoluteViews;
+        private final Map<View, Integer> childGravity;
+
+        Relative(Context context, Map<View, Boolean> absoluteViews,
+                 Map<View, Integer> childGravity) {
+            super(context);
+            this.absoluteViews = absoluteViews;
+            this.childGravity = childGravity;
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            int[] extent = measureLayoutChildren(this, widthSpec, heightSpec, LAYOUT_FRAME,
+                    absoluteViews, java.util.Collections.emptyMap());
+            setMeasuredDimension(View.resolveSize(extent[0], widthSpec),
+                    View.resolveSize(extent[1], heightSpec));
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+            layoutChildren(this, LAYOUT_FRAME, 0, absoluteViews, childGravity);
+        }
+    }
+
+    @SuppressLint("ViewConstructor")
+    static final class Table extends TableLayout {
+        private final Map<View, Boolean> absoluteViews;
+        private final Map<View, Integer> childGravity;
+
+        Table(Context context, Map<View, Boolean> absoluteViews,
+              Map<View, Integer> childGravity) {
+            super(context);
+            this.absoluteViews = absoluteViews;
+            this.childGravity = childGravity;
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            int[] extent = measureLayoutChildren(this, widthSpec, heightSpec, LAYOUT_VERTICAL,
+                    absoluteViews, java.util.Collections.emptyMap());
+            setMeasuredDimension(View.resolveSize(extent[0], widthSpec),
+                    View.resolveSize(extent[1], heightSpec));
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+            layoutChildren(this, LAYOUT_VERTICAL, 0, absoluteViews, childGravity);
+        }
+    }
+
+    @SuppressLint("ViewConstructor")
+    static final class Row extends TableRow {
+        private final Map<View, Boolean> absoluteViews;
+        private final Map<View, Integer> childGravity;
+
+        Row(Context context, Map<View, Boolean> absoluteViews,
+            Map<View, Integer> childGravity) {
+            super(context);
+            this.absoluteViews = absoluteViews;
+            this.childGravity = childGravity;
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            int[] extent = measureLayoutChildren(this, widthSpec, heightSpec, LAYOUT_HORIZONTAL,
+                    absoluteViews, java.util.Collections.emptyMap());
+            setMeasuredDimension(View.resolveSize(extent[0], widthSpec),
+                    View.resolveSize(extent[1], heightSpec));
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+            layoutChildren(this, LAYOUT_HORIZONTAL, 0, absoluteViews, childGravity);
         }
     }
 

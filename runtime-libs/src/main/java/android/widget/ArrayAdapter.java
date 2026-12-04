@@ -21,6 +21,7 @@ public class ArrayAdapter<T> extends BaseAdapter {
     private final Context mContext;
     private final List<T> mObjects = new ArrayList<T>();
     private final int mResource;
+    private int mDropDownResource;
 
     public ArrayAdapter(Context context, int resource) {
         this.mContext = context;
@@ -77,6 +78,10 @@ public class ArrayAdapter<T> extends BaseAdapter {
         this.mObjects.clear();
     }
 
+    public void setDropDownViewResource(int resource) {
+        this.mDropDownResource = resource;
+    }
+
     @Override
     public int getCount() {
         return this.mObjects.size();
@@ -100,5 +105,10 @@ public class ArrayAdapter<T> extends BaseAdapter {
         view.setText(item == null ? "" : item.toString());
         view.setPadding(16, 16, 16, 16);
         return view;
+    }
+
+    @Override
+    public View getDropDownView(int position, View convertView, ViewGroup parent) {
+        return getView(position, convertView, parent);
     }
 }

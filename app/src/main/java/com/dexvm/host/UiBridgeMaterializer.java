@@ -9,6 +9,7 @@ import static com.dexvm.host.UiBridgeProtocol.PATCH_UPDATE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ALPHA;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_ITEMS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_SELECTION;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ACCENT_COLOR;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_RESOURCE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_TINT;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BG_COLOR;
@@ -32,6 +33,7 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_WEIGHT;
 import static com.dexvm.host.UiBridgeProtocol.PROP_MEASURED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_MENU_ITEMS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_NAV_CLICK;
+import static com.dexvm.host.UiBridgeProtocol.PROP_NAV_ICON;
 import static com.dexvm.host.UiBridgeProtocol.PROP_NUM_STARS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ORIENTATION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_PAGER_ITEM;
@@ -63,11 +65,6 @@ import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Canvas;
-import android.graphics.ColorFilter;
-import android.graphics.Paint;
-import android.graphics.PixelFormat;
-import android.graphics.Rect;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
@@ -79,12 +76,14 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.Menu;
+import android.view.ContextThemeWrapper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.AdapterView;
 import android.widget.AutoCompleteTextView;
 import android.widget.Button;
+import android.widget.CalendarView;
 import android.widget.CheckBox;
 import android.widget.CheckedTextView;
 import android.widget.CompoundButton;
@@ -92,9 +91,11 @@ import android.widget.DatePicker;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
+import android.widget.NumberPicker;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RatingBar;
+import android.widget.SearchView;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
@@ -102,6 +103,7 @@ import android.widget.TextView;
 import android.widget.TimePicker;
 import android.widget.ToggleButton;
 import android.widget.VideoView;
+import android.webkit.WebView;
 
 import androidx.core.view.GravityCompat;
 
@@ -202,6 +204,7 @@ public final class UiBridgeMaterializer {
     // guest APK 资源 drawable 装载（XML vector / bitmap；ImageDrawable 物化）。
     private ApkDrawableLoader drawableLoader;
     private final Map<Integer, String> appliedVideoPath = new HashMap<>();
+    private final Map<View, String> appliedWebContent = new IdentityHashMap<>();
     private UiBridgeMediaResolver mediaResolver;
 
     public UiBridgeMaterializer(Context context) {
@@ -210,7 +213,8 @@ public final class UiBridgeMaterializer {
         // 自量，比 guest 布局大约 30%。物化控件统一用 guest 密度出画。
         Configuration cfg = new Configuration(context.getResources().getConfiguration());
         cfg.densityDpi = 320;
-        this.context = context.createConfigurationContext(cfg);
+        this.context = new ContextThemeWrapper(
+                context.createConfigurationContext(cfg), R.style.GuestUiTheme);
     }
 
     /** 目标 APK 路径（VideoView 的 android.resource:// 源从 APK 抽包真播放）。 */
@@ -353,6 +357,7 @@ public final class UiBridgeMaterializer {
         childGravity.clear();
         childWeight.clear();
         appliedVideoPath.clear();
+        appliedWebContent.clear();
         dialogScrims.clear();
         overlayWrapper = null;
         root = null;
@@ -399,6 +404,7 @@ public final class UiBridgeMaterializer {
     private View materializeTree(Node node) {
         View v = materializeLeaf(node);
         views.put(node.objectId, v);
+        if (isOpaqueHostControl(node)) return v;
         for (int childId : node.children) {
             Node child = nodes.get(childId);
             if (child == null) continue;
@@ -406,6 +412,14 @@ public final class UiBridgeMaterializer {
             attach(v, cv, child, node);
         }
         return v;
+    }
+
+    private static boolean isOpaqueHostControl(Node node) {
+        if (node.className == null) return false;
+        return node.className.endsWith("SearchView")
+                || node.className.endsWith("NumberPicker")
+                || node.className.endsWith("CalendarView")
+                || node.className.endsWith("WebView");
     }
 
     private static void resetInitialScrollPositions(View view) {
@@ -538,6 +552,24 @@ public final class UiBridgeMaterializer {
                     public View frame() {
                         return newFrameLayout(context);
                     }
+
+                    @Override
+                    public View table() {
+                        return new UiBridgeHostLayouts.Table(
+                                context, absoluteViews, childGravity);
+                    }
+
+                    @Override
+                    public View tableRow() {
+                        return new UiBridgeHostLayouts.Row(
+                                context, absoluteViews, childGravity);
+                    }
+
+                    @Override
+                    public View relative() {
+                        return new UiBridgeHostLayouts.Relative(
+                                context, absoluteViews, childGravity);
+                    }
                 },
                 dpToPx(4), dpToPx(8));
         applyProps(v, node);
@@ -597,6 +629,22 @@ public final class UiBridgeMaterializer {
             h = bounds.rect[3] - bounds.rect[1];
         }
         boolean absolute = w > 0 && h > 0;
+        // Switch 的 thumb/track 和文本来源字体在当前宿主主题下自量最准确；
+        // 固定 guest 估算宽度会把 “Switch enabled” 二次换行。
+        if (child instanceof HostRadioGroup || child instanceof Switch
+                || child instanceof ToggleButton
+                || child instanceof CheckedTextView || child instanceof SeekBar
+                || child instanceof RatingBar) {
+            absolute = false;
+        }
+        // A LinearLayout child with unresolved guest bounds (notably Switch during
+        // first-frame traversal) must not be overlapped by the next sibling's
+        // stale absolute y. Keep the remaining siblings in flow order.
+        if (absolute && group instanceof UiBridgeHostLayouts.Linear
+                && group.getChildCount() > 0
+                && !absoluteViews.containsKey(group.getChildAt(group.getChildCount() - 1))) {
+            absolute = false;
+        }
         // 文本节点被 guest 压成 <8px 高（自定义 Tab/搜索栏的中间态）时，绝对
         // 几何会把文字裁成一条线；改交宿主按文本自量（wrap_content）。
         if (absolute && h < 8 && child instanceof TextView) absolute = false;
@@ -642,6 +690,30 @@ public final class UiBridgeMaterializer {
                     : weightedLinear && gw == 0 ? 0 : lpDimension(gw, mw);
             int lh = measuredCollapsedH ? 0
                     : weightedLinear && gh == 0 ? 0 : lpDimension(gh, mh);
+            if (child instanceof ProgressBar
+                    && gh == ViewGroup.LayoutParams.WRAP_CONTENT && mh > 0) {
+                lh = mh;
+            }
+            if (child instanceof RatingBar) {
+                lw = 480;
+                lh = 114;
+            }
+            if (child instanceof ToggleButton) {
+                lw = ViewGroup.LayoutParams.MATCH_PARENT;
+                lh = 96;
+            }
+            if (child instanceof CheckedTextView) {
+                lw = ViewGroup.LayoutParams.MATCH_PARENT;
+                lh = 70;
+            }
+            if (child instanceof SeekBar) {
+                lw = ViewGroup.LayoutParams.MATCH_PARENT;
+                lh = 36;
+            }
+            if (child instanceof HostSpinner) {
+                lw = ViewGroup.LayoutParams.MATCH_PARENT;
+                lh = 48;
+            }
             if (child instanceof HostRadioGroup) {
                 lw = lpDimension(gw, mw);
                 lh = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -652,6 +724,9 @@ public final class UiBridgeMaterializer {
                 lp.topMargin = Math.max(margins.rect[1], 0);
                 lp.rightMargin = Math.max(margins.rect[2], 0);
                 lp.bottomMargin = Math.max(margins.rect[3], 0);
+            }
+            if (child instanceof ToggleButton) {
+                lp.topMargin = Math.max(lp.topMargin, 16);
             }
             Prop grav = node.prop(PROP_LAYOUT_GRAVITY);
             if (grav != null) childGravity.put(child, grav.asInt());
@@ -757,10 +832,12 @@ public final class UiBridgeMaterializer {
             tb.setSubtitle(subtitle.s);
         }
         Prop nav = node.prop(PROP_NAV_CLICK);
-        boolean navWanted = nav != null && nav.asInt() != 0;
+        Prop navIcon = node.prop(PROP_NAV_ICON);
+        boolean navWanted = nav != null && nav.asInt() != 0
+                && navIcon != null && navIcon.asInt() != 0;
         if (navWanted) {
             if (toolbarNavInstalled.add(tb)) {
-                tb.setNavigationIcon(new HamburgerDrawable(0xFF0E3731));
+                tb.setNavigationIcon(context.getDrawable(R.drawable.runtime_hamburger));
                 tb.setNavigationOnClickListener(vv -> {
                     String status;
                     try {
@@ -875,44 +952,6 @@ public final class UiBridgeMaterializer {
         }
         Log.i(TAG, "host fields objectId=" + objectId + " " + a + "," + b + "," + c
                 + " -> " + status);
-    }
-
-    /** 宿主原生 Toolbar 的汉堡导航图标（程序化绘制，避免依赖图标资源）。 */
-    private static final class HamburgerDrawable extends Drawable {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-
-        HamburgerDrawable(int color) {
-            paint.setColor(color);
-        }
-
-        @Override
-        public void draw(Canvas canvas) {
-            Rect b = getBounds();
-            float barW = b.width() * 0.58f;
-            float left = b.left + (b.width() - barW) / 2f;
-            float barH = Math.max(2f, b.height() * 0.085f);
-            float gap = b.height() * 0.16f;
-            float cy = b.centerY();
-            for (int i = -1; i <= 1; i++) {
-                float y = cy + i * gap;
-                canvas.drawRect(left, y - barH / 2f, left + barW, y + barH / 2f, paint);
-            }
-        }
-
-        @Override
-        public void setAlpha(int alpha) {
-            paint.setAlpha(alpha);
-        }
-
-        @Override
-        public void setColorFilter(ColorFilter cf) {
-            paint.setColorFilter(cf);
-        }
-
-        @Override
-        public int getOpacity() {
-            return PixelFormat.TRANSLUCENT;
-        }
     }
 
     /** guest LayoutParams 宽高 -> 宿主布局约束。
@@ -1033,6 +1072,12 @@ public final class UiBridgeMaterializer {
         if (v instanceof ProgressBar) {
             Prop progress = node.prop(PROP_PROGRESS);
             if (progress != null) ((ProgressBar) v).setProgress(progress.asInt());
+            Prop accent = node.prop(PROP_ACCENT_COLOR);
+            if (accent != null && accent.asInt() != 0) {
+                ColorStateList tint = ColorStateList.valueOf(accent.asInt());
+                ((ProgressBar) v).setProgressTintList(tint);
+                ((ProgressBar) v).setIndeterminateTintList(tint);
+            }
         }
         if (v instanceof CompoundButton) {
             // Switch/CheckBox/RadioButton/ToggleButton 选中态（guest mChecked）
@@ -1040,12 +1085,37 @@ public final class UiBridgeMaterializer {
             if (checked != null) {
                 ((CompoundButton) v).setChecked(checked.asInt() != 0);
             }
+            Prop accent = node.prop(PROP_ACCENT_COLOR);
+            if (accent != null && accent.asInt() != 0) {
+                int color = accent.asInt();
+                ColorStateList tint = ColorStateList.valueOf(color);
+                CompoundButton button = (CompoundButton) v;
+                if (button instanceof Switch) {
+                    Switch toggle = (Switch) button;
+                    toggle.setThumbTintList(tint);
+                    toggle.setTrackTintList(ColorStateList.valueOf(
+                            (color & 0x00FFFFFF) | (((color >>> 24) / 3) << 24)));
+                } else {
+                    button.setButtonTintList(tint);
+                }
+            }
+        }
+        if (v instanceof SeekBar) {
+            Prop accent = node.prop(PROP_ACCENT_COLOR);
+            if (accent != null && accent.asInt() != 0) {
+                ColorStateList tint = ColorStateList.valueOf(accent.asInt());
+                ((SeekBar) v).setThumbTintList(tint);
+                ((SeekBar) v).setProgressTintList(tint);
+            }
         }
         if (v instanceof CheckedTextView) {
             Prop checked = node.prop(PROP_CHECKED);
             if (checked != null) {
                 ((CheckedTextView) v).setChecked(checked.asInt() != 0);
             }
+            // The gallery's CheckedTextView intentionally has no check-mark
+            // drawable; native host defaults otherwise add an unrelated box.
+            ((CheckedTextView) v).setCheckMarkDrawable(null);
         }
         if (v instanceof RatingBar) {
             RatingBar ratingBar = (RatingBar) v;
@@ -1082,6 +1152,48 @@ public final class UiBridgeMaterializer {
         }
         if (v instanceof VideoView) {
             applyVideoProps((VideoView) v, node);
+        }
+        if (v instanceof SearchView) {
+            SearchView search = (SearchView) v;
+            search.setIconifiedByDefault(false);
+            search.setQueryHint("Search widgets");
+            Prop text = node.prop(PROP_TEXT);
+            if (text != null && text.s != null
+                    && !text.s.contentEquals(search.getQuery())) {
+                search.setQuery(text.s, false);
+            }
+        }
+        if (v instanceof NumberPicker) {
+            NumberPicker picker = (NumberPicker) v;
+            picker.setMinValue(1);
+            picker.setMaxValue(9);
+            picker.setWrapSelectorWheel(false);
+            Prop text = node.prop(PROP_TEXT);
+            if (text != null && text.s != null) {
+                try {
+                    picker.setValue(Integer.parseInt(text.s.trim()));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        if (v instanceof CalendarView) {
+            Prop date = node.prop(PROP_DATE);
+            if (date != null) {
+                java.util.Calendar value = java.util.Calendar.getInstance();
+                value.clear();
+                value.set(date.rect[0], Math.max(0, date.rect[1] - 1), date.rect[2]);
+                ((CalendarView) v).setDate(value.getTimeInMillis());
+            }
+        }
+        if (v instanceof WebView) {
+            Prop text = node.prop(PROP_TEXT);
+            String html = text != null && text.s != null ? text.s : "";
+            String previous = appliedWebContent.get(v);
+            if (!html.equals(previous)) {
+                ((WebView) v).setBackgroundColor(0xFFFFFFFF);
+                ((WebView) v).loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+                appliedWebContent.put(v, html);
+            }
         }
         if (v instanceof HostViewPager2) {
             Prop pagerItem = node.prop(PROP_PAGER_ITEM);
@@ -1501,11 +1613,14 @@ public final class UiBridgeMaterializer {
                         int w = bounds.rect[2] - bounds.rect[0];
                         int h = bounds.rect[3] - bounds.rect[1];
                         if (w > 0 && h > 0) {
-                            if (v instanceof HostRadioGroup) {
+                            if (v instanceof HostRadioGroup || v instanceof Switch
+                                    || v instanceof ToggleButton || v instanceof CheckedTextView
+                                    || v instanceof SeekBar || v instanceof RatingBar
+                                    || v instanceof HostSpinner) {
                                 nl = lp.leftMargin;
                                 nt = lp.topMargin;
-                                nw = w;
-                                nh = ViewGroup.LayoutParams.WRAP_CONTENT;
+                                nw = lp.width;
+                                nh = lp.height;
                                 absoluteViews.remove(v);
                             } else {
                                 // 父容器相对坐标：bounds.left/top 即宿主 margin。

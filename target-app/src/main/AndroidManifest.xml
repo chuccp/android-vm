@@ -6,7 +6,8 @@
     <application
         android:name=".RuntimeLifecycleApp"
         android:allowBackup="false"
-        android:label="Minimal Android">
+        android:label="Minimal Android"
+        android:theme="@style/RuntimeTheme">
         <provider
             android:name=".RuntimeLifecycleProvider"
             android:authorities="com.coke.target.lifecycle"

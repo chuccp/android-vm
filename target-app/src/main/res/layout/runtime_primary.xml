@@ -137,6 +137,39 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="@dimen/runtime_gap"
                         android:progress="35" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="@string/section_advanced"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="18sp" />
+
+                    <SearchView
+                        android:id="@+id/runtime_search"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="@dimen/runtime_gap" />
+
+                    <NumberPicker
+                        android:id="@+id/runtime_number_picker"
+                        android:layout_width="match_parent"
+                        android:layout_height="120dp"
+                        android:layout_marginTop="@dimen/runtime_gap" />
+
+                    <CalendarView
+                        android:id="@+id/runtime_calendar"
+                        android:layout_width="match_parent"
+                        android:layout_height="220dp"
+                        android:layout_marginTop="@dimen/runtime_gap"
+                        android:showWeekNumber="false" />
+
+                    <android.webkit.WebView
+                        android:id="@+id/runtime_webview"
+                        android:layout_width="match_parent"
+                        android:layout_height="140dp"
+                        android:layout_marginTop="@dimen/runtime_gap" />
                 </LinearLayout>
 
                 <!-- Selection -->

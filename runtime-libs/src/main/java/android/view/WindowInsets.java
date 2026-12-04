@@ -114,6 +114,48 @@ public class WindowInsets {
         return "WindowInsets{" + this.mSystemWindowInsets.toShortString() + "}";
     }
 
+    /** Insets type masks consumed by {@link WindowInsetsController}. */
+    public static final class Type {
+        private Type() {
+        }
+
+        public static int statusBars() {
+            return 1;
+        }
+
+        public static int navigationBars() {
+            return 2;
+        }
+
+        public static int captionBar() {
+            return 4;
+        }
+
+        public static int systemBars() {
+            return statusBars() | navigationBars();
+        }
+
+        public static int ime() {
+            return 8;
+        }
+
+        public static int tappableElement() {
+            return 16;
+        }
+
+        public static int mandatorySystemGestures() {
+            return 32;
+        }
+
+        public static int systemGestures() {
+            return 64;
+        }
+
+        public static int displayCutout() {
+            return 128;
+        }
+    }
+
     /** 构建器（AOSP WindowInsets.Builder）。 */
     public static final class Builder {
         private final Rect mInsets = new Rect();

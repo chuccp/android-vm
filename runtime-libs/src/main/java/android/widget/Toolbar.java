@@ -26,6 +26,7 @@ public class Toolbar extends FrameLayout {
     private CharSequence mTitle;
     private CharSequence mSubtitle;
     private View.OnClickListener mNavigationClickListener;
+    private boolean mNavigationIconSet;
     private MenuBuilder mMenu;
     private OnMenuItemClickListener mOnMenuItemClickListener;
 
@@ -74,9 +75,11 @@ public class Toolbar extends FrameLayout {
     }
 
     public void setNavigationIcon(int resId) {
+        this.mNavigationIconSet = true;
     }
 
     public void setNavigationIcon(Drawable icon) {
+        this.mNavigationIconSet = icon != null;
     }
 
     public void setNavigationContentDescription(CharSequence description) {

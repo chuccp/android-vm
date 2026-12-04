@@ -110,6 +110,8 @@ enum PropKey : uint16_t {
   kPropTextStyle = 46,        // kInt     — Typeface style (bold/italic bits)
   kPropFontFamily = 47,       // kString  — TextView font family
   kPropBackgroundTint = 48,   // kInt     — View background tint ARGB
+  kPropAccentColor = 49,      // kInt     — guest theme colorAccent ARGB
+  kPropNavIcon = 50,          // kBool    — Toolbar navigation icon explicitly set
 };
 
 struct PropValue {

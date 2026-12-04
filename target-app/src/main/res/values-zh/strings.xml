@@ -4,6 +4,8 @@
     <string name="xml_netty_action">启动 Netty HTTP 服务器</string>
     <string name="netty_pending">Netty HTTP 未启动</string>
     <string name="section_components">组件实验室</string>
+    <string name="section_advanced">高级控件</string>
+    <string name="search_hint">搜索组件</string>
     <string name="component_chip_hint">点击选择组件拓扑</string>
     <string name="component_chip_vm">DEX 虚拟机</string>
     <string name="component_chip_native">原生宿主</string>
@@ -21,7 +23,7 @@
     <string name="component_step_materialize">物化</string>
     <string name="component_step_render">渲染</string>
     <string name="component_recycler_label">RecyclerView · 适配器与稳定 ID</string>
-    <string name="component_pager_label">ViewPager2 · FragmentStateAdapter</string>
+    <string name="component_pager_label">ViewPager2 · 适配器分页</string>
     <string name="component_pager_page1">第 1 页，共 3 页</string>
     <string name="component_pager_prev">上一页</string>
     <string name="component_pager_next">下一页</string>

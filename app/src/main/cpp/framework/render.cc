@@ -433,6 +433,22 @@ bool IsEditTextFamily(const VObject* view) {
   return false;
 }
 
+bool IsSwitchFamily(const VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/widget/Switch;") return true;
+  }
+  return false;
+}
+
+bool IsToggleButtonFamily(const VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/widget/ToggleButton;") return true;
+  }
+  return false;
+}
+
 
 Value TVOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
@@ -479,17 +495,24 @@ Value TVOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
     desired_w = TextMeasureWidth(chars, len, size) + pad_w;
     desired_h = TextMeasureHeight(chars, len, size) + pad_h;
   }
-  // AOSP Button 样式 minHeight=48dp（guest DisplayMetrics.density=2 -> 96px）：
-  // 裸文本高度（~22dp）会让宿主原生 Button 物化时被绝对 bounds 压成细条。
+  if (IsSwitchFamily(self)) {
+    // Switch 主题样式自带右侧 thumb/track，文本仍是单行；它不是 Button 的
+    // 48dp 最小高度口径。
+    desired_w += 64;
+    desired_h = std::max(desired_h, 55);
+  }
   // AOSP Button / EditText 默认样式 minHeight=48dp（guest DisplayMetrics
-  // .density=2 -> 96px）：裸文本高度（~22dp）会让宿主原生控件物化时被绝对
-  // bounds 压成细条，输入框点不中。
-  if ((IsButtonFamily(self) || IsEditTextFamily(self)) && desired_h < 96) desired_h = 96;
+  // .density=2 -> 96px）。
+  if (((IsButtonFamily(self) && !IsSwitchFamily(self)) || IsEditTextFamily(self))
+          && desired_h < 96) {
+    desired_h = 96;
+  }
+  if (IsToggleButtonFamily(self) && desired_h < 96) desired_h = 96;
   SetMeasured(self, ResolveSize(desired_w, args[0].i), ResolveSize(desired_h, args[1].i));
   return Value{};
 }
 
-// ProgressBar.onMeasure：横向进度条最小固有高度 8px（AOSP 主题样式近似面；
+// ProgressBar.onMeasure：横向进度条固有高度 16dp（AOSP 主题样式近似面；
 // 宿主物化 ProgressBar 用真实控件自绘）。
 Value PBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
@@ -499,7 +522,7 @@ Value PBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
     return Value{};
   }
   int32_t w = GetSpecMode(args[0].i) == kUnspecified ? 0 : GetSpecSize(args[0].i);
-  int32_t h = ResolveSize(8, args[1].i);
+  int32_t h = ResolveSize(32, args[1].i);
   SetMeasured(self, w, h);
   return Value{};
 }
@@ -2253,6 +2276,18 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(text_view, "onMeasure", {"I", "I"}, "V", kAccPublic, TVOnMeasure);
   AddIntrinsic(text_view, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, TVOnDraw);
   AddIntrinsic(text_view, "setTextColor", {"I"}, "V", kAccPublic, SetTextColor);
+  // Switch 由 framework builtins 单独注册（super=Button），显式挂同一个测量面，
+  // 避免其父类链在内建注册阶段未传播 onMeasure。
+  if (VClass* switch_view = linker->FindClass("Landroid/widget/Switch;")) {
+    AddIntrinsic(switch_view, "onMeasure", {"I", "I"}, "V", kAccPublic, TVOnMeasure);
+  }
+  for (const char* descriptor : {"Landroid/widget/CheckBox;",
+                                 "Landroid/widget/RadioButton;",
+                                 "Landroid/widget/ToggleButton;"}) {
+    if (VClass* compound = linker->FindClass(descriptor)) {
+      AddIntrinsic(compound, "onMeasure", {"I", "I"}, "V", kAccPublic, TVOnMeasure);
+    }
+  }
 
   // ViewGroup：递归 draw 子 View
   AddIntrinsic(view_group, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, VGOnDraw);

@@ -366,6 +366,7 @@ Value TVInit(VMState& state, VObject* self, const Value* args, size_t n, bool* o
 Value TVSetTextRes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ButtonInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value EditTextInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value SwitchInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 // 主线程 peer 单例（builtins_thread.cc）：确定性主线程身份（framework 侧
 // Looper 主绑定/身份判定用；不改 theCurrentThread 槽）。
 VObject* MainThreadPeer(VMState& state);

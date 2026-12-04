@@ -98,7 +98,7 @@ public class MainActivity extends Activity {
     private TextView guestFloatingLogText;
     private ScrollView guestFloatingLogScroll;
     private TextView activityLoadingView;
-    private boolean guestFloatingLogExpanded = true;
+    private boolean guestFloatingLogExpanded = false;
     private String currentProgressText = "";
     private String hostErrorText = "";
     private boolean guestAvailable = false;
@@ -424,8 +424,9 @@ public class MainActivity extends Activity {
     private View buildGuestFloatingLog() {
         guestFloatingLog = new LinearLayout(this);
         guestFloatingLog.setOrientation(LinearLayout.VERTICAL);
-        guestFloatingLog.setBackground(card(0xF2071C24, 14));
-        guestFloatingLog.setPadding(dp(12), 0, dp(12), dp(8));
+        guestFloatingLog.setBackground(card(0xF2071C24, 24));
+        guestFloatingLog.setGravity(Gravity.CENTER);
+        guestFloatingLog.setPadding(dp(4), 0, dp(4), 0);
         guestFloatingLog.setVisibility(View.GONE);
 
         LinearLayout header = new LinearLayout(this);
@@ -437,6 +438,7 @@ public class MainActivity extends Activity {
         guestFloatingLogTitle.setTextColor(0xFFB7D8D0);
         guestFloatingLogTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         guestFloatingLogTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        guestFloatingLogTitle.setGravity(Gravity.CENTER);
         header.addView(guestFloatingLogTitle, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         guestFloatingLogToggle = new TextView(this);
@@ -444,6 +446,7 @@ public class MainActivity extends Activity {
         guestFloatingLogToggle.setTextColor(0xFFB7D8D0);
         guestFloatingLogToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         guestFloatingLogToggle.setPadding(dp(12), dp(4), dp(4), dp(4));
+        guestFloatingLogToggle.setVisibility(View.GONE);
         header.addView(guestFloatingLogToggle);
         header.setOnClickListener(v -> setFloatingLogExpanded(!guestFloatingLogExpanded));
         guestFloatingLog.addView(header, new LinearLayout.LayoutParams(
@@ -452,6 +455,7 @@ public class MainActivity extends Activity {
 
         guestFloatingLogScroll = new ScrollView(this);
         guestFloatingLogScroll.setFillViewport(true);
+        guestFloatingLogScroll.setVisibility(View.GONE);
         guestFloatingLogText = new TextView(this);
         guestFloatingLogText.setTextColor(COLOR_DIAG_TEXT);
         guestFloatingLogText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
@@ -462,11 +466,11 @@ public class MainActivity extends Activity {
         guestFloatingLog.addView(guestFloatingLogScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, dp(220));
-        lp.setMargins(dp(12), 0, dp(12), dp(16));
-        lp.gravity = Gravity.BOTTOM;
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(48), dp(48));
+        lp.setMargins(0, 0, dp(16), dp(16));
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
         guestFloatingLog.setLayoutParams(lp);
+        setFloatingLogExpanded(false);
         return guestFloatingLog;
     }
 
@@ -474,11 +478,31 @@ public class MainActivity extends Activity {
         guestFloatingLogExpanded = expanded;
         if (guestFloatingLog == null) return;
         ViewGroup.LayoutParams lp = guestFloatingLog.getLayoutParams();
-        lp.height = dp(expanded ? 220 : 44);
+        if (lp instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
+            flp.width = expanded ? FrameLayout.LayoutParams.MATCH_PARENT : dp(48);
+            flp.height = dp(expanded ? 220 : 48);
+            if (expanded) {
+                flp.setMargins(dp(12), 0, dp(12), dp(16));
+            } else {
+                flp.setMargins(0, 0, dp(16), dp(16));
+            }
+            flp.gravity = Gravity.BOTTOM | Gravity.END;
+        } else {
+            lp.width = expanded ? ViewGroup.LayoutParams.MATCH_PARENT : dp(48);
+            lp.height = dp(expanded ? 220 : 48);
+        }
         guestFloatingLog.setLayoutParams(lp);
+        guestFloatingLog.setGravity(expanded ? Gravity.TOP : Gravity.CENTER);
+        guestFloatingLog.setPadding(expanded ? dp(12) : dp(4), 0,
+                expanded ? dp(12) : dp(4), expanded ? dp(8) : 0);
+        guestFloatingLogTitle.setText(expanded ? "VM 运行日志" : "日志");
+        guestFloatingLogTitle.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        guestFloatingLogToggle.setVisibility(expanded ? View.VISIBLE : View.GONE);
         guestFloatingLogScroll.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        guestFloatingLogToggle.setText(expanded ? "收起" : "展开");
+        guestFloatingLog.setBackground(card(0xF2071C24, expanded ? 14 : 24));
         if (expanded) {
+            guestFloatingLogToggle.setText("收起");
             guestFloatingLogScroll.post(() ->
                     guestFloatingLogScroll.scrollTo(0, guestFloatingLogText.getBottom()));
         }
@@ -494,7 +518,7 @@ public class MainActivity extends Activity {
 
     private void enterGuestFullscreen() {
         if (runningHeaderView != null) runningHeaderView.setVisibility(View.GONE);
-        if (guestActionBar != null) guestActionBar.setVisibility(View.VISIBLE);
+        if (guestActionBar != null) guestActionBar.setVisibility(View.GONE);
         if (guestCardView != null) {
             guestCardView.setBackground(null);
             guestCardView.setPadding(0, 0, 0, 0);
@@ -773,7 +797,7 @@ public class MainActivity extends Activity {
             guestFloatingLogTitle.setText("VM 运行日志");
             guestFloatingLogTitle.setTextColor(0xFFB7D8D0);
         }
-        setFloatingLogExpanded(true);
+        setFloatingLogExpanded(false);
         startProgressPoll();
         startSessionPoll();
         // 宿主传感器桥：SensorManager 注册要求 Looper 线程（宿主主线程，幂等）。
@@ -1151,9 +1175,12 @@ public class MainActivity extends Activity {
         boolean error = lower.contains("fail") || lower.contains("error")
                 || lower.contains("exception") || lower.contains("nosuch")
                 || lower.contains("错误");
-        guestFloatingLogTitle.setText(error ? "VM 运行日志 · 错误" : "VM 运行日志");
+        guestFloatingLogTitle.setText(guestFloatingLogExpanded
+                ? (error ? "VM 运行日志 · 错误" : "VM 运行日志")
+                : "日志");
         guestFloatingLogTitle.setTextColor(error ? 0xFFFFB4A9 : 0xFFB7D8D0);
-        guestFloatingLog.setBackground(card(error ? 0xF23A1114 : 0xF2071C24, 14));
+        guestFloatingLog.setBackground(card(error ? 0xF23A1114 : 0xF2071C24,
+                guestFloatingLogExpanded ? 14 : 24));
         if (guestFloatingLogExpanded) {
             guestFloatingLogScroll.postDelayed(() ->
                     guestFloatingLogScroll.scrollTo(

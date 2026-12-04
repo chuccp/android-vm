@@ -8,13 +8,17 @@ import android.widget.AutoCompleteTextView;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CheckedTextView;
+import android.widget.CalendarView;
 import android.widget.DatePicker;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageButton;
 import android.widget.ImageView;
+import android.widget.NumberPicker;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RatingBar;
+import android.widget.SearchView;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
@@ -22,6 +26,7 @@ import android.widget.TextView;
 import android.widget.TimePicker;
 import android.widget.ToggleButton;
 import android.widget.VideoView;
+import android.webkit.WebView;
 
 /** Creates host widgets from guest class names and layout metadata. */
 final class UiBridgeViewFactory {
@@ -29,6 +34,12 @@ final class UiBridgeViewFactory {
         View linear();
 
         View frame();
+
+        View table();
+
+        View tableRow();
+
+        View relative();
     }
 
     static View create(Context context, UiBridgeModels.Node node, LayoutProvider layouts,
@@ -43,9 +54,7 @@ final class UiBridgeViewFactory {
         if (cls.endsWith("SeekBar")) return new SeekBar(context);
         if (cls.endsWith("RatingBar")) return new RatingBar(context);
         if (cls.endsWith("CheckedTextView")) {
-            CheckedTextView view = new CheckedTextView(context);
-            view.setCheckMarkDrawable(android.R.drawable.checkbox_on_background);
-            return view;
+            return new CheckedTextView(context);
         }
         if (cls.endsWith("Toolbar")) {
             android.widget.Toolbar toolbar = new android.widget.Toolbar(context);
@@ -56,7 +65,19 @@ final class UiBridgeViewFactory {
         }
         if (cls.endsWith("DatePicker")) return new DatePicker(context);
         if (cls.endsWith("TimePicker")) return new TimePicker(context);
-        if (cls.endsWith("ImageButton")) return new ImageView(context);
+        if (cls.endsWith("SearchView")) {
+            SearchView search = new SearchView(context);
+            search.setIconifiedByDefault(false);
+            return search;
+        }
+        if (cls.endsWith("NumberPicker")) return new NumberPicker(context);
+        if (cls.endsWith("CalendarView")) return new CalendarView(context);
+        if (cls.endsWith("WebView")) return new WebView(context);
+        if (cls.endsWith("ImageButton")) {
+            ImageButton button = new ImageButton(context);
+            button.setBackground(null);
+            return button;
+        }
         if (cls.endsWith("Button") || cls.contains("Button")) return new Button(context);
         if (cls.endsWith("TextSwitcher") || cls.endsWith("ViewSwitcher")
                 || cls.endsWith("ViewAnimator")) {
@@ -96,6 +117,9 @@ final class UiBridgeViewFactory {
         }
         if (cls.endsWith("RecyclerView")) return new HostRecyclerView(context);
         if (cls.endsWith("ViewPager2")) return new HostViewPager2(context);
+        if (cls.endsWith("TableLayout")) return layouts.table();
+        if (cls.endsWith("TableRow")) return layouts.tableRow();
+        if (cls.endsWith("RelativeLayout")) return layouts.relative();
         if (isLinearContainer(node, cls)) return layouts.linear();
         return layouts.frame();
     }

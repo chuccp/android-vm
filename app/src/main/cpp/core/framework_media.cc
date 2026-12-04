@@ -57,6 +57,13 @@ void SetHostValue(const std::string& key, const std::string& value) {
   g_host_values[key] = value;
 }
 
+bool GetHostValue(const std::string& key, std::string* value) {
+  auto it = g_host_values.find(key);
+  if (it == g_host_values.end()) return false;
+  if (value != nullptr) *value = it->second;
+  return true;
+}
+
 void ClearHostValues() { g_host_values.clear(); }
 
 // com.dexvm.runtime.Host.get(String)：宿主快照读取（无键 = null）
@@ -354,7 +361,9 @@ Value VideoViewIsPlaying(VMState& state, VObject* self, const Value* args, size_
 void ResetMediaState() {
   g_audio_manager = nullptr;
   g_telephony_manager = nullptr;
-  g_host_values.clear();
+  // Host values are immutable scalar snapshots (locale, telephony, UI mode)
+  // published immediately before a session starts; they are not VM objects.
+  // Keep them across media-state reset so resource qualifiers can match.
 }
 
 }  // namespace dexvm::runtime

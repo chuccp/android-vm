@@ -131,6 +131,7 @@ void ClearPendingActivityLaunch();
 // 宿主桥接值面（Host.get 语义源）：宿主推入 telephony.* 等系统服务真值快照；
 // guest lib 类经 com.dexvm.runtime.Host.get(key) 读取（桥接优先）。
 void SetHostValue(const std::string& key, const std::string& value);
+bool GetHostValue(const std::string& key, std::string* value);
 void ClearHostValues();
 
 // app 主题资源 id（manifest <application android:theme> / launcher Activity theme
@@ -144,6 +145,11 @@ int32_t GetAppThemeResId();
 bool ResolveStartingWindowTheme(const std::string& apk, int32_t theme_res_id,
                                 uint32_t* out_color, std::vector<uint8_t>* out_bitmap,
                                 int32_t* out_gravity);
+
+// Guest theme color attribute (for host-materialized controls whose platform
+// theme cannot inherit the guest APK's Theme).
+bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
+                           uint32_t attr_id, uint32_t* out_color);
 
 // PackageManager.resolveContentProvider 数据源（manifest ProviderEntry ->
 // ProviderInfo 实例，authority 键注册表；AOSP PMS 查询面 VM 等价）。实例经

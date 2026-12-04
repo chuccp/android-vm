@@ -67,9 +67,11 @@ final class HostGridView extends GridView implements GuestChildContainer {
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
             View cell = items.get(position);
+            int cellHeight = Math.round(
+                    48f * cell.getResources().getDisplayMetrics().density);
             cell.setLayoutParams(new LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
+                    cellHeight));
             return cell;
         }
     }

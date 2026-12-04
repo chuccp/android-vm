@@ -404,6 +404,57 @@ Value ToastSetText(VMState& state, VObject* self, const Value* args, size_t n, b
   return Value{};
 }
 
+Value WebViewLoadData(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (self != nullptr && n > 0) {
+    if (VField* f = FindInstanceField(self->klass, "mText")) {
+      SetRefField(self, f->offset, args[0].ref);
+    }
+  }
+  return Value{};
+}
+
+Value WebViewLoadDataWithBaseUrl(VMState& state, VObject* self, const Value* args,
+                                 size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (self != nullptr && n > 1) {
+    if (VField* text = FindInstanceField(self->klass, "mText")) {
+      SetRefField(self, text->offset, args[1].ref);
+    }
+    if (VField* base = FindInstanceField(self->klass, "mUrl")) {
+      SetRefField(self, base->offset, args[0].ref);
+    }
+  }
+  return Value{};
+}
+
+Value WebViewLoadUrl(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (self != nullptr && n > 0) {
+    if (VField* f = FindInstanceField(self->klass, "mUrl")) {
+      SetRefField(self, f->offset, args[0].ref);
+    }
+  }
+  return Value{};
+}
+
+Value WebViewGetUrl(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  if (self != nullptr) {
+    if (VField* f = FindInstanceField(self->klass, "mUrl")) {
+      result.ref = GetRefField(self, f->offset);
+    }
+  }
+  return result;
+}
+
 // Toast.setDuration(int)：更新实例时长并返回 this（AOSP 链式语义）。
 Value ToastSetDuration(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
@@ -3109,7 +3160,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
                   216, kAccPublic);
     if (switch_cls != nullptr) {
       AddInstanceField(switch_cls, "mChecked", "Z", 208);
-      AddIntrinsicMethod(switch_cls, "<init>", {"Landroid/content/Context;"}, "V", ctor, TVInit);
+      AddIntrinsicMethod(switch_cls, "<init>", {"Landroid/content/Context;"}, "V", ctor,
+                         SwitchInit);
       AddIntrinsicMethod(switch_cls, "setChecked", {"Z"}, "V", pub, SwitchSetChecked);
       AddIntrinsicMethod(switch_cls, "isChecked", {}, "Z", pub, SwitchIsChecked);
       AddIntrinsicMethod(switch_cls, "toggle", {}, "V", pub, NoOp);
@@ -3494,12 +3546,35 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(debug, "isDebuggerConnected", {}, "Z", stat, ReturnZeroInt);
     AddIntrinsicMethod(debug, "waitingForDebugger", {}, "Z", stat, ReturnZeroInt);
   }
+  // WebView 必须是视图而不是 Object 空壳，否则 guest 侧没有 measure，首帧
+  // traversal 会在处理高级控件时中断；宿主仍物化为真实 WebView。
   VClass* webview =
-      MakeClass(linker, &all, "Landroid/webkit/WebView;", object, 0, pub);
+      MakeClass(linker, &all, "Landroid/webkit/WebView;", view_group, 224, pub);
   if (webview != nullptr) {
+    AddInstanceField(webview, "mText", "Ljava/lang/CharSequence;", 184);
+    AddInstanceField(webview, "mUrl", "Ljava/lang/String;", 192);
     AddStaticField(webview, "sCurrentPackageInfo",
                    "Landroid/content/pm/PackageInfo;");
-    AddMethodSkeleton(webview, "<init>", {"Landroid/content/Context;"}, "V", ctor);
+    AddIntrinsicMethod(webview, "<init>", {"Landroid/content/Context;"}, "V", ctor,
+                       ViewInit);
+    AddIntrinsicMethod(webview, "<init>",
+                       {"Landroid/content/Context;", "Landroid/util/AttributeSet;"}, "V",
+                       ctor, ViewInit);
+    AddIntrinsicMethod(webview, "<init>",
+                       {"Landroid/content/Context;", "Landroid/util/AttributeSet;", "I"},
+                       "V", ctor, ViewInit);
+    AddIntrinsicMethod(webview, "loadData",
+                       {"Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;"},
+                       "V", pub, WebViewLoadData);
+    AddIntrinsicMethod(
+        webview, "loadDataWithBaseURL",
+        {"Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;",
+         "Ljava/lang/String;", "Ljava/lang/String;"},
+        "V", pub, WebViewLoadDataWithBaseUrl);
+    AddIntrinsicMethod(webview, "loadUrl", {"Ljava/lang/String;"}, "V", pub,
+                       WebViewLoadUrl);
+    AddIntrinsicMethod(webview, "getUrl", {}, "Ljava/lang/String;", pub,
+                       WebViewGetUrl);
     AddIntrinsicMethod(webview, "getCurrentWebViewPackage", {},
                        "Landroid/content/pm/PackageInfo;", stat,
                        WebViewCurrentPackage);

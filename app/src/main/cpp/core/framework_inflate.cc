@@ -431,6 +431,11 @@ std::string WidgetDescriptorForTag(std::string_view tag, bool* constraint_approx
   if (tag == "AutoCompleteTextView") return "Landroid/widget/AutoCompleteTextView;";
   if (tag == "DatePicker") return "Landroid/widget/DatePicker;";
   if (tag == "TimePicker") return "Landroid/widget/TimePicker;";
+  if (tag == "SearchView") return "Landroid/widget/SearchView;";
+  if (tag == "NumberPicker") return "Landroid/widget/NumberPicker;";
+  if (tag == "CalendarView") return "Landroid/widget/CalendarView;";
+  if (tag == "WebView" || tag == "android.webkit.WebView")
+    return "Landroid/webkit/WebView;";
   if (tag == "VideoView") return "Landroid/widget/VideoView;";
   if (tag == "LinearLayout") return "Landroid/widget/LinearLayout;";
   if (tag == "FrameLayout") return "Landroid/widget/FrameLayout;";

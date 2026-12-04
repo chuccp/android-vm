@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -30,12 +31,15 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.CalendarView;
+import android.widget.NumberPicker;
 import android.widget.PopupMenu;
 import android.widget.PopupWindow;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.RatingBar;
+import android.widget.SearchView;
 import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.Switch;
@@ -45,6 +49,7 @@ import android.widget.Toast;
 import android.widget.ToggleButton;
 import android.widget.Toolbar;
 import android.widget.VideoView;
+import android.webkit.WebView;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -98,6 +103,39 @@ public final class MainActivity extends FragmentActivity {
             portable.setPadding(48, 48, 48, 48);
             setContentView(portable);
         }
+        configureWindowForGallery();
+    }
+
+    private void configureWindowForGallery() {
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            getWindow().setDecorFitsSystemWindows(false);
+            android.view.WindowInsetsController controller =
+                    getWindow().getInsetsController();
+            if (controller != null) {
+                controller.hide(android.view.WindowInsets.Type.statusBars()
+                        | android.view.WindowInsets.Type.navigationBars());
+                controller.setSystemBarsBehavior(
+                        android.view.WindowInsetsController
+                                .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            configureWindowForGallery();
+        }
     }
 
     /** 设备直跑线（UI/媒体/服务全考面；README 分发契约「设备侧直跑线」）。 */
@@ -132,6 +170,7 @@ public final class MainActivity extends FragmentActivity {
                 " " + contextResult);
         wireSectionDrawer();
         wireExtendedWidgets();
+        wireAdvancedWidgets();
         mainHandler = new Handler(Looper.getMainLooper());
         dynamicBadge = new TextView(this);
         dynamicBadge.setText("Dynamic guest badge");
@@ -230,6 +269,38 @@ public final class MainActivity extends FragmentActivity {
         startService(intent);
     }
 
+    private void wireAdvancedWidgets() {
+        SearchView search = (SearchView) findViewById(R.id.runtime_search);
+        if (search != null) {
+            search.setIconifiedByDefault(false);
+            search.setQueryHint(getString(R.string.search_hint));
+            search.setQuery("Gallery", false);
+        }
+
+        NumberPicker picker = (NumberPicker) findViewById(R.id.runtime_number_picker);
+        if (picker != null) {
+            picker.setMinValue(1);
+            picker.setMaxValue(9);
+            picker.setValue(5);
+            picker.setWrapSelectorWheel(false);
+        }
+
+        CalendarView calendar = (CalendarView) findViewById(R.id.runtime_calendar);
+        if (calendar != null) {
+            calendar.setDate(1795132800000L);
+        }
+
+        WebView webView = (WebView) findViewById(R.id.runtime_webview);
+        if (webView != null) {
+            webView.setBackgroundColor(0xFFFFFFFF);
+            webView.loadData(
+                    "<html><body style='font:16px sans-serif;color:#13866f;background:#fff'>"
+                            + "<h3>Offline WebView</h3><p>Guest HTML rendered by host WebView.</p>"
+                            + "</body></html>",
+                    "text/html", "UTF-8");
+        }
+    }
+
     /**
      * 侧滑菜单（androidx.DrawerLayout）：顶栏 Menu 开抽屉，菜单项切换主区
      * section 并关抽屉。guest 侧是 runtime.dex 的 DrawerLayout 垫片；宿主
@@ -255,6 +326,8 @@ public final class MainActivity extends FragmentActivity {
             toolbar.getMenu().add(android.view.Menu.NONE, 0, 0, "About");
             toolbar.getMenu().add(android.view.Menu.NONE, 1, 1, "Refresh");
             if (drawer != null) {
+                toolbar.setNavigationIcon(R.drawable.runtime_hamburger);
+                toolbar.setNavigationContentDescription(getString(R.string.menu_sections));
                 toolbar.setNavigationOnClickListener(
                         view -> drawer.openDrawer(Gravity.START));
             }
@@ -413,7 +486,8 @@ public final class MainActivity extends FragmentActivity {
         AutoCompleteTextView autoComplete =
                 (AutoCompleteTextView) findViewById(R.id.runtime_autocomplete);
         if (autoComplete != null) {
-            ArrayAdapter<String> acAdapter = new ArrayAdapter<String>(this, 0,
+            ArrayAdapter<String> acAdapter = new ArrayAdapter<String>(this,
+                    R.layout.runtime_dropdown_item,
                     new String[] {"Apple", "Banana", "Cherry", "Grape", "Mango"});
             autoComplete.setAdapter(acAdapter);
             autoComplete.setThreshold(1);
@@ -438,12 +512,13 @@ public final class MainActivity extends FragmentActivity {
 
         ListView listView = (ListView) findViewById(R.id.runtime_listview);
         if (listView != null) {
-            ArrayAdapter<String> listAdapter = new ArrayAdapter<String>(this, 0,
+            ArrayAdapter<String> listAdapter = new ArrayAdapter<String>(this,
+                    R.layout.runtime_list_item,
                     new String[] {"List row 1", "List row 2", "List row 3",
                             "List row 4", "List row 5"});
             listView.setAdapter(listAdapter);
-            listView.setOnClickListener(view ->
-                    capabilityStatus.setText("ListView clicked"));
+            listView.setOnItemClickListener((parent, view, position, id) ->
+                    capabilityStatus.setText("ListView clicked=" + position));
         }
 
         Button okhttpButton = (Button) findViewById(R.id.runtime_okhttp_action);
@@ -454,8 +529,10 @@ public final class MainActivity extends FragmentActivity {
 
         Spinner spinner = (Spinner) findViewById(R.id.runtime_spinner);
         if (spinner != null) {
-            ArrayAdapter<String> spinnerAdapter = new ArrayAdapter<String>(this, 0,
+            ArrayAdapter<String> spinnerAdapter = new ArrayAdapter<String>(this,
+                    R.layout.runtime_spinner_item,
                     new String[] {"Spinner one", "Spinner two", "Spinner three"});
+            spinnerAdapter.setDropDownViewResource(R.layout.runtime_dropdown_item);
             spinner.setAdapter(spinnerAdapter);
             spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
                 @Override
@@ -541,12 +618,13 @@ public final class MainActivity extends FragmentActivity {
 
         GridView gridView = (GridView) findViewById(R.id.runtime_gridview);
         if (gridView != null) {
-            ArrayAdapter<String> gridAdapter = new ArrayAdapter<String>(this, 0,
+            ArrayAdapter<String> gridAdapter = new ArrayAdapter<String>(this,
+                    R.layout.runtime_list_item,
                     new String[] {"Grid A", "Grid B", "Grid C", "Grid D", "Grid E", "Grid F"});
             gridView.setAdapter(gridAdapter);
             gridView.setNumColumns(2);
-            gridView.setOnClickListener(view ->
-                    capabilityStatus.setText("GridView clicked"));
+            gridView.setOnItemClickListener((parent, view, position, id) ->
+                    capabilityStatus.setText("GridView clicked=" + position));
         }
 
         ImageButton imageButton =
@@ -699,6 +777,7 @@ public final class MainActivity extends FragmentActivity {
                     new ViewPager2.OnPageChangeCallback() {
                         @Override
                         public void onPageSelected(int position) {
+                            pagerAdapter.showPage(position);
                             String status = "Page " + (position + 1) + " of 3";
                             if (pagerStatus != null) pagerStatus.setText(status);
                             if (capabilityStatus != null) {

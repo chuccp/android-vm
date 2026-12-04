@@ -1075,6 +1075,32 @@ bool ResolveStartingWindowTheme(const std::string& apk, int32_t theme_res_id,
   return got;
 }
 
+bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
+                           uint32_t attr_id, uint32_t* out_color) {
+  if (out_color == nullptr || theme_res_id == 0) return false;
+  std::vector<uint32_t> chain = ThemeChain(theme_res_id);
+  uint8_t type = 0;
+  uint32_t data = 0;
+  uint32_t rsrc = 0;
+  std::string value;
+  if (!ResolveThemeItem(apk, &chain, attr_id, &type, &data, &rsrc, &value)) return false;
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam != nullptr && seam->lookup_value != nullptr && rsrc != 0) {
+    uint8_t resolved_type = 0;
+    uint32_t resolved_data = 0;
+    std::string resolved_value;
+    std::string error;
+    if (seam->lookup_value(apk, rsrc, &resolved_type, &resolved_data, &resolved_value,
+                           &error)) {
+      type = resolved_type;
+      data = resolved_data;
+    }
+  }
+  if (type < 0x1c || type > 0x1f) return false;
+  *out_color = data;
+  return true;
+}
+
 // 包装 Context 主题面（AOSP ContextThemeWrapper）：mThemeResId 字段优先于
 // app 主题（wrapContext 的 defStyle 语义）；字段不存在回落 app 主题。
 int32_t ContextOwnThemeResId(VObject* self) {

@@ -1,5 +1,6 @@
 // APK Session：zip 解析（stored/deflate via zlib）+ binary xml Manifest 最小解析
 #include "session/session.h"
+#include "core/framework_builtins.h"
 
 #include <zlib.h>
 
@@ -1055,6 +1056,29 @@ namespace {
 int ResChunkScore(const ResTypeChunk& chunk) {
   if (chunk.default_config) return 0;
   int score = 16;
+  std::string language;
+  std::string country;
+  dexvm::runtime::GetHostValue("locale.language", &language);
+  dexvm::runtime::GetHostValue("locale.country", &country);
+  if (chunk.config.size() > 12) {
+    auto unpack = [](uint8_t a, uint8_t b, std::string* out) {
+      if (a == 0 && b == 0) return false;
+      if ((a & 0x80) != 0 || (b & 0x80) != 0) return false;
+      out->assign(1, static_cast<char>(a));
+      out->push_back(static_cast<char>(b));
+      return true;
+    };
+    std::string chunk_language;
+    std::string chunk_country;
+    if (unpack(chunk.config[8], chunk.config[9], &chunk_language)
+        && !language.empty() && chunk_language == language) {
+      score -= 100;
+    }
+    if (unpack(chunk.config[10], chunk.config[11], &chunk_country)
+        && !country.empty() && chunk_country == country) {
+      score -= 20;
+    }
+  }
   if (chunk.config.size() > 30) {
     uint8_t ui_mode = chunk.config[29];
     if ((ui_mode & 0x30) == 0x20) score += 40;  // UI_MODE_NIGHT_YES
@@ -1099,7 +1123,6 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
     if (score < hit_score) {
       hit_score = score;
       hit = &e;
-      if (score == 0) break;
     }
   }
   if (hit == nullptr || !hit->is_string || hit->str_idx >= table->global_strings.size()) {
@@ -1182,7 +1205,6 @@ const ResSimpleEntry* FindResEntryFor(const ResTableData& table, uint32_t pkg_id
     if (score < hit_score) {
       hit_score = score;
       hit = &e;
-      if (score == 0) break;
     }
   }
   return hit;

@@ -685,11 +685,12 @@ Value VGGetChildAt(VMState& state, VObject* self, const Value* args, size_t n, b
 // ---- android.widget.TextView ----
 
 // TextView.<init>(Context)：View 构造语义 + AOSP 默认文字面（15sp / 不透明黑）。
+// mTextSize 的存储单位是 guest 像素（DisplayMetrics.scaledDensity=2）。
 Value TVInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   ViewInit(state, self, args, n, ok);
   if (!*ok) return Value{};
   VField* size_f = FindInstanceField(self->klass, "mTextSize");
-  if (size_f != nullptr) SetFField(self, size_f->offset, 15.0f);
+  if (size_f != nullptr) SetFField(self, size_f->offset, 30.0f);
   VField* color_f = FindInstanceField(self->klass, "mTextColor");
   if (color_f != nullptr) SetIField(self, color_f->offset, static_cast<int32_t>(0xFF000000));
   return Value{};
@@ -701,6 +702,8 @@ Value TVInit(VMState& state, VObject* self, const Value* args, size_t n, bool* o
 Value ButtonInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   TVInit(state, self, args, n, ok);
   if (!*ok) return Value{};
+  VField* size_f = FindInstanceField(self->klass, "mTextSize");
+  if (size_f != nullptr) SetFField(self, size_f->offset, 28.0f);  // 14sp
   VField* l = FindInstanceField(self->klass, "mPaddingLeft");
   VField* t = FindInstanceField(self->klass, "mPaddingTop");
   VField* r = FindInstanceField(self->klass, "mPaddingRight");
@@ -716,6 +719,8 @@ Value ButtonInit(VMState& state, VObject* self, const Value* args, size_t n, boo
 Value EditTextInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   TVInit(state, self, args, n, ok);
   if (!*ok) return Value{};
+  VField* size_f = FindInstanceField(self->klass, "mTextSize");
+  if (size_f != nullptr) SetFField(self, size_f->offset, 32.0f);  // 16sp
   VField* l = FindInstanceField(self->klass, "mPaddingLeft");
   VField* t = FindInstanceField(self->klass, "mPaddingTop");
   VField* r = FindInstanceField(self->klass, "mPaddingRight");
@@ -724,6 +729,15 @@ Value EditTextInit(VMState& state, VObject* self, const Value* args, size_t n, b
   if (t != nullptr) SetIField(self, t->offset, 8);
   if (r != nullptr) SetIField(self, r->offset, 8);
   if (b != nullptr) SetIField(self, b->offset, 8);
+  return Value{};
+}
+
+// Switch 默认样式：单行文本 14sp；thumb/track 由宿主主题绘制，不套 Button 内边距。
+Value SwitchInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  TVInit(state, self, args, n, ok);
+  if (!*ok) return Value{};
+  VField* size_f = FindInstanceField(self->klass, "mTextSize");
+  if (size_f != nullptr) SetFField(self, size_f->offset, 28.0f);
   return Value{};
 }
 

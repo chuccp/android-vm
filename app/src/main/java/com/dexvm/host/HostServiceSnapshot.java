@@ -15,6 +15,7 @@ final class HostServiceSnapshot {
         appendTelephony(context, values);
         appendBluetooth(context, values);
         appendUiMode(context, values);
+        appendLocale(values);
         try {
             NativeBridge.nativeSetHostValues(values.toString());
         } catch (Throwable ignored) {
@@ -134,6 +135,13 @@ final class HostServiceSnapshot {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static void appendLocale(StringBuilder values) {
+        java.util.Locale locale = java.util.Locale.getDefault();
+        values.append("locale.language=").append(locale.getLanguage()).append('\n');
+        values.append("locale.country=").append(locale.getCountry()).append('\n');
+        values.append("locale.tag=").append(locale.toLanguageTag()).append('\n');
     }
 
     private static String sanitize(String value) {

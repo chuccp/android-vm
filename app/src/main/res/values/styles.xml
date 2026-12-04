@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Native controls are created by the host but must inherit the guest
+         gallery's Material style and accent. -->
+    <style name="GuestUiTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#FF13866F</item>
+        <item name="android:colorControlActivated">#FF13866F</item>
+        <item name="android:colorControlHighlight">#1F13866F</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

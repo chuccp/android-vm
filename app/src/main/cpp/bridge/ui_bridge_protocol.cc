@@ -89,6 +89,18 @@ int32_t ViewI(VObject* v, const char* name) {
   return f != nullptr ? GetIField(v, f->offset) : 0;
 }
 
+std::string GuestApkPath(dexvm::runtime::ClassLinker* linker) {
+  if (linker == nullptr) return {};
+  auto scan = [](session::LoaderState* loader) -> std::string {
+    if (loader == nullptr) return {};
+    for (auto it = loader->resource_zips.rbegin(); it != loader->resource_zips.rend(); ++it) {
+      if (it->size() >= 4 && it->compare(it->size() - 4, 4, ".apk") == 0) return *it;
+    }
+    return {};
+  };
+  return scan(linker->loaders().default_app());
+}
+
 float ViewF(VObject* v, const char* name) {
   VField* f = FindField(v->klass, name);
   return f != nullptr ? GetFField(v, f->offset) : 0.0f;
@@ -905,9 +917,14 @@ uint32_t StableViewId(dexvm::runtime::VObject* view) {
 }  // namespace
 
 ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
-  (void)state;
   ViewSnapshot snap;
   if (content_view == nullptr) return snap;
+  uint32_t accent_color = 0;
+  const std::string apk_path = GuestApkPath(state.linker);
+  if (!apk_path.empty()) {
+    dexvm::runtime::ResolveThemeColorAttr(apk_path, dexvm::runtime::GetAppThemeResId(),
+                                          0x01010435 /* android:colorAccent */, &accent_color);
+  }
   // 点击登记表代号推进（walk 到的视图标记为本代活视图；离树旧视图随后淘汰）。
   BeginGuestSnapshotWalk();
   std::map<uint32_t, VObject*> used_ids;
@@ -961,6 +978,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             PropValue::Int(dexvm::runtime::GetViewBackgroundResource(view)));
         add(kPropBackgroundTint,
             PropValue::Int(dexvm::runtime::GetViewBackgroundTint(view)));
+        if (accent_color != 0) add(kPropAccentColor, PropValue::Int(accent_color));
         add(kPropTextStyle, PropValue::Int(dexvm::runtime::GetViewTextStyle(view)));
         add(kPropFontFamily,
             PropValue::String(dexvm::runtime::GetViewFontFamily(view)));
@@ -1049,6 +1067,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (FindField(view->klass, "mNavigationClickListener") != nullptr) {
           add(kPropNavClick,
               PropValue::Bool(ViewRef(view, "mNavigationClickListener") != nullptr));
+          add(kPropNavIcon, PropValue::Bool(ViewI(view, "mNavigationIconSet") != 0));
         }
         if (VObject* menu = reinterpret_cast<VObject*>(ViewRef(view, "mMenu"))) {
           VArray* titles = reinterpret_cast<VArray*>(ViewRef(menu, "mTitleArray"));

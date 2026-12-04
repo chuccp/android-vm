@@ -28,7 +28,7 @@
     <string name="component_step_materialize">Materialize</string>
     <string name="component_step_render">Render</string>
     <string name="component_recycler_label">RecyclerView · adapter &amp; stable IDs</string>
-    <string name="component_pager_label">ViewPager2 · FragmentStateAdapter</string>
+    <string name="component_pager_label">ViewPager2 · adapter pages</string>
     <string name="component_pager_page1">Page 1 of 3</string>
     <string name="component_pager_prev">Previous page</string>
     <string name="component_pager_next">Next page</string>
@@ -47,6 +47,8 @@
     </string-array>
     <string name="section_actions">Actions</string>
     <string name="section_inputs">Inputs</string>
+    <string name="section_advanced">Advanced controls</string>
+    <string name="search_hint">Search widgets</string>
     <string name="section_selection">Selection</string>
     <string name="section_lists">Lists &amp; grids</string>
     <string name="section_dialogs">Dialogs &amp; feedback</string>

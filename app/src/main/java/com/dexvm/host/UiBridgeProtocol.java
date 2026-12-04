@@ -60,6 +60,8 @@ final class UiBridgeProtocol {
     static final int PROP_TEXT_STYLE = 46;
     static final int PROP_FONT_FAMILY = 47;
     static final int PROP_BACKGROUND_TINT = 48;
+    static final int PROP_ACCENT_COLOR = 49;
+    static final int PROP_NAV_ICON = 50;
 
     static final int TYPE_INT = 1;
     static final int TYPE_FLOAT = 2;
