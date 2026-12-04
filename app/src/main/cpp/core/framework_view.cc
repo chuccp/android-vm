@@ -810,9 +810,21 @@ std::map<VObject*, int> g_view_activated;
 std::map<VObject*, float> g_view_rotation;
 std::map<VObject*, ObjHeader*> g_view_content_desc;
 std::map<VObject*, int32_t> g_view_background_resource;
+std::map<VObject*, ObjHeader*> g_view_background_drawable;
 std::map<VObject*, int32_t> g_view_background_tint;
 std::map<VObject*, int32_t> g_view_text_style;
 std::map<VObject*, std::string> g_view_font_family;
+std::map<VObject*, bool> g_view_focusable;
+std::map<VObject*, bool> g_view_focused;
+std::map<VObject*, ObjHeader*> g_view_focus_listener;
+std::map<VObject*, float> g_view_scale_x;
+std::map<VObject*, float> g_view_scale_y;
+std::map<VObject*, bool> g_view_include_font_padding;
+std::map<VObject*, float> g_view_line_spacing_extra;
+std::map<VObject*, float> g_view_line_spacing_multiplier;
+std::map<VObject*, float> g_view_letter_spacing;
+std::map<VObject*, bool> g_view_clip_children;
+VObject* g_focused_view = nullptr;
 }  // namespace
 
 void SetViewBackgroundResource(VObject* view, int32_t res_id) {
@@ -823,6 +835,20 @@ void SetViewBackgroundResource(VObject* view, int32_t res_id) {
 int32_t GetViewBackgroundResource(VObject* view) {
   auto found = g_view_background_resource.find(view);
   return found == g_view_background_resource.end() ? 0 : found->second;
+}
+
+void SetViewBackgroundDrawable(VObject* view, ObjHeader* drawable) {
+  if (view == nullptr) return;
+  if (drawable == nullptr) {
+    g_view_background_drawable.erase(view);
+  } else {
+    g_view_background_drawable[view] = drawable;
+  }
+}
+
+ObjHeader* GetViewBackgroundDrawable(VObject* view) {
+  auto found = g_view_background_drawable.find(view);
+  return found == g_view_background_drawable.end() ? nullptr : found->second;
 }
 
 void SetViewBackgroundTint(VObject* view, int32_t color) {
@@ -855,15 +881,145 @@ std::string GetViewFontFamily(VObject* view) {
   return found == g_view_font_family.end() ? std::string() : found->second;
 }
 
+void SetViewFocusable(VObject* view, bool focusable) {
+  if (view != nullptr) g_view_focusable[view] = focusable;
+}
+
+bool IsViewFocusable(VObject* view) {
+  auto found = g_view_focusable.find(view);
+  return found != g_view_focusable.end() && found->second;
+}
+
+bool IsViewFocused(VObject* view) {
+  auto found = g_view_focused.find(view);
+  return found != g_view_focused.end() && found->second;
+}
+
+void SetViewFocusListener(VObject* view, ObjHeader* listener) {
+  if (view == nullptr) return;
+  if (listener == nullptr) {
+    g_view_focus_listener.erase(view);
+  } else {
+    g_view_focus_listener[view] = listener;
+  }
+}
+
+ObjHeader* GetViewFocusListener(VObject* view) {
+  auto found = g_view_focus_listener.find(view);
+  return found == g_view_focus_listener.end() ? nullptr : found->second;
+}
+
+static void NotifyViewFocus(VMState& state, VObject* view, bool focused) {
+  ObjHeader* listener = GetViewFocusListener(view);
+  if (listener == nullptr) return;
+  Value args[2] = {};
+  args[0].ref = view;
+  args[1].i = focused ? 1 : 0;
+  CallVirtual(state, reinterpret_cast<VObject*>(listener), "onFocusChange",
+              {"Landroid/view/View;", "Z"}, "V", args, 2, nullptr);
+}
+
+bool RequestViewFocus(VMState& state, VObject* view) {
+  if (view == nullptr || !IsViewFocusable(view)) return false;
+  if (g_focused_view == view) return true;
+  if (g_focused_view != nullptr) {
+    g_view_focused[g_focused_view] = false;
+    NotifyViewFocus(state, g_focused_view, false);
+  }
+  g_focused_view = view;
+  g_view_focused[view] = true;
+  NotifyViewFocus(state, view, true);
+  return true;
+}
+
+void ClearViewFocus(VMState& state) {
+  if (g_focused_view == nullptr) return;
+  VObject* previous = g_focused_view;
+  g_focused_view = nullptr;
+  g_view_focused[previous] = false;
+  NotifyViewFocus(state, previous, false);
+}
+
+void SetViewScale(VObject* view, float x, float y) {
+  if (view == nullptr) return;
+  g_view_scale_x[view] = x;
+  g_view_scale_y[view] = y;
+}
+
+float GetViewScaleX(VObject* view) {
+  auto found = g_view_scale_x.find(view);
+  return found == g_view_scale_x.end() ? 1.0f : found->second;
+}
+
+float GetViewScaleY(VObject* view) {
+  auto found = g_view_scale_y.find(view);
+  return found == g_view_scale_y.end() ? 1.0f : found->second;
+}
+
+void SetViewIncludeFontPadding(VObject* view, bool include) {
+  if (view != nullptr) g_view_include_font_padding[view] = include;
+}
+
+bool GetViewIncludeFontPadding(VObject* view) {
+  auto found = g_view_include_font_padding.find(view);
+  return found == g_view_include_font_padding.end() || found->second;
+}
+
+void SetViewLineSpacing(VObject* view, float extra, float multiplier) {
+  if (view == nullptr) return;
+  g_view_line_spacing_extra[view] = extra;
+  g_view_line_spacing_multiplier[view] = multiplier;
+}
+
+float GetViewLineSpacingExtra(VObject* view) {
+  auto found = g_view_line_spacing_extra.find(view);
+  return found == g_view_line_spacing_extra.end() ? 0.0f : found->second;
+}
+
+float GetViewLineSpacingMultiplier(VObject* view) {
+  auto found = g_view_line_spacing_multiplier.find(view);
+  return found == g_view_line_spacing_multiplier.end() ? 1.0f : found->second;
+}
+
+void SetViewLetterSpacing(VObject* view, float spacing) {
+  if (view != nullptr) g_view_letter_spacing[view] = spacing;
+}
+
+float GetViewLetterSpacing(VObject* view) {
+  auto found = g_view_letter_spacing.find(view);
+  return found == g_view_letter_spacing.end() ? 0.0f : found->second;
+}
+
+void SetViewClipChildren(VObject* view, bool clip) {
+  if (view != nullptr) g_view_clip_children[view] = clip;
+}
+
+bool GetViewClipChildren(VObject* view) {
+  auto found = g_view_clip_children.find(view);
+  return found == g_view_clip_children.end() || found->second;
+}
+
 void ResetViewStateRegistries() {
   g_view_selected.clear();
   g_view_activated.clear();
   g_view_rotation.clear();
   g_view_content_desc.clear();
   g_view_background_resource.clear();
+  g_view_background_drawable.clear();
   g_view_background_tint.clear();
   g_view_text_style.clear();
   g_view_font_family.clear();
+  g_view_focusable.clear();
+  g_view_focused.clear();
+  g_view_focus_listener.clear();
+  g_view_scale_x.clear();
+  g_view_scale_y.clear();
+  g_view_include_font_padding.clear();
+  g_view_line_spacing_extra.clear();
+  g_view_line_spacing_multiplier.clear();
+  g_view_letter_spacing.clear();
+  g_view_clip_children.clear();
+  g_focused_view = nullptr;
 }
 
 Value ViewGroupIndexOfChild(VMState& state, VObject* self, const Value* args, size_t n,
@@ -1121,12 +1277,15 @@ Value ViewGetBottom(VMState& state, VObject* self, const Value* args, size_t n, 
 // CircleImageView）会直接 getBackground().setAlpha(...)；本 VM 的背景
 // drawable 尚未做对象字段面，返回一个临时 ColorDrawable 占位，避免 NPE。
 Value ViewGetBackground(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
   (void)args;
   (void)n;
   *ok = true;
   Value r{};
   if (state.linker == nullptr) return r;
+  if (ObjHeader* stored = GetViewBackgroundDrawable(self)) {
+    r.ref = stored;
+    return r;
+  }
   VClass* k = state.linker->FindClass("Landroid/graphics/drawable/ColorDrawable;");
   if (k == nullptr) return r;
   r.ref = state.linker->AllocObject(k);

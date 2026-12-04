@@ -87,10 +87,12 @@ public class ViewPropertyAnimator {
     }
 
     public ViewPropertyAnimator scaleX(float value) {
+        if (mView != null) mView.setScaleX(value);
         return this;
     }
 
     public ViewPropertyAnimator scaleY(float value) {
+        if (mView != null) mView.setScaleY(value);
         return this;
     }
 

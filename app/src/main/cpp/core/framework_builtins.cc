@@ -455,6 +455,38 @@ Value WebViewGetUrl(VMState& state, VObject* self, const Value* args, size_t n, 
   return result;
 }
 
+Value TextViewGetPaint(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  if (state.linker == nullptr || self == nullptr) return result;
+  VField* holder = FindInstanceField(self->klass, "mTextPaint");
+  if (holder == nullptr) return result;
+  ObjHeader* existing = GetRefField(self, holder->offset);
+  if (existing != nullptr) {
+    result.ref = existing;
+  } else {
+    VClass* paint_class = state.linker->FindClass("Landroid/text/TextPaint;");
+    VObject* paint = paint_class != nullptr ? state.linker->AllocObject(paint_class) : nullptr;
+    if (paint == nullptr) return result;
+    SetRefField(self, holder->offset, paint);
+    result.ref = paint;
+  }
+  VObject* paint = reinterpret_cast<VObject*>(result.ref);
+  VField* source_text_size = FindInstanceField(self->klass, "mTextSize");
+  if (VField* text_size = FindInstanceField(paint->klass, "mTextSize")) {
+    float value = source_text_size != nullptr ? GetFField(self, source_text_size->offset) : 0.0f;
+    SetFField(paint, text_size->offset, value);
+  }
+  VField* source_color = FindInstanceField(self->klass, "mTextColor");
+  if (VField* color = FindInstanceField(paint->klass, "mColor")) {
+    int32_t value = source_color != nullptr ? GetIField(self, source_color->offset) : 0;
+    SetIField(paint, color->offset, value);
+  }
+  return result;
+}
+
 // Toast.setDuration(int)：更新实例时长并返回 this（AOSP 链式语义）。
 Value ToastSetDuration(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
@@ -2235,6 +2267,28 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(view, "getVisibility", {}, "I", pub, ViewGetVisibility);
     AddIntrinsicMethod(view, "getBackground", {}, "Landroid/graphics/drawable/Drawable;", pub,
                        ViewGetBackground);
+    auto set_background = [](VMState& s, VObject* self, const Value* a, size_t n, bool* ok) {
+      *ok = true;
+      if (n >= 1) {
+        SetViewBackgroundDrawable(self, a[0].ref);
+        if (a[0].ref != nullptr && s.heap != nullptr) {
+          // 侧表也是 GC 根：背景对象本身没有 guest 字段持有引用。
+          s.heap->Pin(a[0].ref);
+        }
+      }
+      return Value{};
+    };
+    AddIntrinsicMethod(view, "setBackground",
+                       {"Landroid/graphics/drawable/Drawable;"}, "V", pub, set_background);
+    AddIntrinsicMethod(view, "setBackgroundDrawable",
+                       {"Landroid/graphics/drawable/Drawable;"}, "V", pub, set_background);
+    AddIntrinsicMethod(view, "setBackgroundResource", {"I"}, "V", pub,
+                       [](VMState& s, VObject* self, const Value* a, size_t n, bool* ok) {
+                         (void)s;
+                         *ok = true;
+                         if (n >= 1) SetViewBackgroundResource(self, a[0].i);
+                         return Value{};
+                       });
     AddIntrinsicMethod(view, "onScrollChanged", {"I", "I", "I", "I"}, "V", pub,
                        ViewOnScrollChanged);
     // AOSP View.setBackgroundColor：字段态落 mBackgroundColor（宿主物化器按
@@ -3017,11 +3071,12 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     }
   }
   if (view != nullptr) {
-    VClass* text_view = MakeClass(linker, &all, "Landroid/widget/TextView;", view, 208, kAccPublic);
+    VClass* text_view = MakeClass(linker, &all, "Landroid/widget/TextView;", view, 216, kAccPublic);
     AddInstanceField(text_view, "mText", "Ljava/lang/CharSequence;", 176);
     AddInstanceField(text_view, "mTextSize", "F", 184);
     AddInstanceField(text_view, "mTextColor", "I", 192);
     AddInstanceField(text_view, "mGravity", "I", 200);
+    AddInstanceField(text_view, "mTextPaint", "Landroid/text/TextPaint;", 208);
     AddIntrinsicMethod(text_view, "<init>", {"Landroid/content/Context;"}, "V", ctor, TVInit);
     AddIntrinsicMethod(text_view, "<init>",
                        {"Landroid/content/Context;", "Landroid/util/AttributeSet;"}, "V", ctor,
@@ -3047,6 +3102,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(text_view, "getText", {}, "Ljava/lang/CharSequence;", pub, TVGetText);
     AddIntrinsicMethod(text_view, "setTextSize", {"F"}, "V", pub, TVSetTextSize);
     AddIntrinsicMethod(text_view, "setTextSize", {"I", "F"}, "V", pub, TVSetTextSizeUnit);
+    AddIntrinsicMethod(text_view, "getPaint", {}, "Landroid/text/TextPaint;", pub,
+                       TextViewGetPaint);
     // android.widget.HorizontalScrollView（ViewGroup 语义承接；Zhihu bottomnav /
     // androidx NestedScrollView 基类——缺失会让整段导航布局链接失败）
     VClass* hscroll =
@@ -3266,7 +3323,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     const char* kBuildStrs[] = {"MANUFACTURER", "MODEL",     "BRAND",      "DEVICE",
                                 "PRODUCT",      "HARDWARE",  "FINGERPRINT", "ID",
                                 "DISPLAY",      "TYPE",      "TAGS",       "BOARD",
-                                "BOOTLOADER",   "HOST",      "USER",       "SERIAL"};
+                                "BOOTLOADER",   "HOST",      "USER",       "SERIAL",
+                                "CPU_ABI",      "CPU_ABI2"};
     for (const char* n : kBuildStrs) AddStaticField(build, n, "Ljava/lang/String;");
     // ABI 数组面（Baidu Map/SoLoader 等 <clinit> 直接读 SUPPORTED_ABIS；
     // 缺失即 NoSuchFieldError → clinit 失败 → messagePump 中止）
@@ -3295,6 +3353,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     set_str(build, "HOST", u"aacf82aa7fb9");
     set_str(build, "USER", u"android-build");
     set_str(build, "SERIAL", u"unknown");
+    set_str(build, "CPU_ABI", u"arm64-v8a");
+    set_str(build, "CPU_ABI2", u"");
     set_str(build_ver, "SDK", u"37");
     set_str(build_ver, "RELEASE", u"17");
     set_str(build_ver, "CODENAME", u"REL");

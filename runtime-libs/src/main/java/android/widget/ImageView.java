@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.Matrix;
 import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.BitmapDrawable;
 import android.net.Uri;
 import android.util.AttributeSet;
 import android.view.View;
@@ -28,6 +29,7 @@ public class ImageView extends View {
     }
 
     private Drawable mDrawable;
+    private Bitmap mBitmap;
     private Matrix mMatrix;
     private ScaleType mScaleType = ScaleType.FIT_CENTER;
     // 字段名与桥接 props 契约对齐（ui_bridge_protocol 读 mImageResource）。
@@ -56,6 +58,8 @@ public class ImageView extends View {
 
     public void setImageDrawable(Drawable drawable) {
         this.mDrawable = drawable;
+        this.mBitmap = drawable instanceof BitmapDrawable
+                ? ((BitmapDrawable) drawable).getBitmap() : null;
     }
 
     /**
@@ -80,6 +84,7 @@ public class ImageView extends View {
     }
 
     public void setImageBitmap(Bitmap bm) {
+        this.mBitmap = bm;
         this.mDrawable = null;
     }
 

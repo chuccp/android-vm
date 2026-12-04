@@ -62,6 +62,19 @@ final class UiBridgeProtocol {
     static final int PROP_BACKGROUND_TINT = 48;
     static final int PROP_ACCENT_COLOR = 49;
     static final int PROP_NAV_ICON = 50;
+    static final int PROP_BACKGROUND_DRAWABLE = 51;
+    static final int PROP_FOCUSED = 52;
+    static final int PROP_FOCUSABLE = 53;
+    static final int PROP_SCALE = 54;
+    static final int PROP_TEXT_SPANS = 55;
+    static final int PROP_INCLUDE_FONT_PADDING = 56;
+    static final int PROP_LINE_SPACING = 57;
+    static final int PROP_LETTER_SPACING = 58;
+    static final int PROP_IMAGE_PIXELS = 59;
+    static final int PROP_IMAGE_SCALE_TYPE = 60;
+    static final int PROP_IMAGE_RADII = 61;
+    static final int PROP_CLIP_CHILDREN = 62;
+    static final int PROP_CUSTOM_RADIUS = 63;
 
     static final int TYPE_INT = 1;
     static final int TYPE_FLOAT = 2;

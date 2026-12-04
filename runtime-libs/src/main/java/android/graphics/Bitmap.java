@@ -35,6 +35,7 @@ public final class Bitmap {
     boolean mRecycled;
     boolean mHasAlpha = true;
     int mDensity = 160;
+    byte[] mEncodedBytes;
 
     Bitmap(int width, int height, Config config) {
         this.mWidth = Math.max(0, width);
@@ -110,6 +111,14 @@ public final class Bitmap {
 
     public int getWidth() {
         return this.mWidth;
+    }
+
+    void setEncodedBytes(byte[] bytes) {
+        mEncodedBytes = bytes;
+    }
+
+    byte[] getEncodedBytes() {
+        return mEncodedBytes;
     }
 
     public int getHeight() {

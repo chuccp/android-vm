@@ -13,6 +13,7 @@
 
 #include "bridge/ui_bridge_input.h"
 #include "core/class_linker.h"
+#include "core/builtins_internal.h"
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/interpreter.h"
@@ -45,13 +46,13 @@ VField* FindField(VClass* klass, const char* name) {
   return nullptr;
 }
 
-int32_t GetIField(VObject* o, uint32_t off) {
+int32_t LocalGetIField(VObject* o, uint32_t off) {
   uint64_t slot = 0;
   std::memcpy(&slot, o->field_data() + off, sizeof(slot));
   return static_cast<int32_t>(slot);
 }
 
-float GetFField(VObject* o, uint32_t off) {
+float LocalGetFField(VObject* o, uint32_t off) {
   uint64_t slot = 0;
   std::memcpy(&slot, o->field_data() + off, sizeof(slot));
   float v = 0;
@@ -86,7 +87,7 @@ int32_t LayoutKindOf(VObject* view) {
 
 int32_t ViewI(VObject* v, const char* name) {
   VField* f = FindField(v->klass, name);
-  return f != nullptr ? GetIField(v, f->offset) : 0;
+  return f != nullptr ? LocalGetIField(v, f->offset) : 0;
 }
 
 std::string GuestApkPath(dexvm::runtime::ClassLinker* linker) {
@@ -103,12 +104,111 @@ std::string GuestApkPath(dexvm::runtime::ClassLinker* linker) {
 
 float ViewF(VObject* v, const char* name) {
   VField* f = FindField(v->klass, name);
-  return f != nullptr ? GetFField(v, f->offset) : 0.0f;
+  return f != nullptr ? LocalGetFField(v, f->offset) : 0.0f;
 }
 
 ObjHeader* ViewRef(VObject* v, const char* name) {
   VField* f = FindField(v->klass, name);
   return f != nullptr ? GetRefField(v, f->offset) : nullptr;
+}
+
+int32_t ArrayI(VArray* a, int32_t index) {
+  int32_t v = 0;
+  if (a == nullptr || index < 0 || index >= a->length) return v;
+  std::memcpy(&v, a->data() + static_cast<size_t>(index) * 8, sizeof(v));
+  return v;
+}
+
+uint8_t ArrayU8(VArray* a, int32_t index) {
+  uint8_t value = 0;
+  if (a == nullptr || index < 0 || index >= a->length) return value;
+  std::memcpy(&value, a->data() + static_cast<size_t>(index) * 8, sizeof(value));
+  return value;
+}
+
+float ArrayF(VArray* a, int32_t index) {
+  float v = 0.0f;
+  if (a == nullptr || index < 0 || index >= a->length) return v;
+  std::memcpy(&v, a->data() + static_cast<size_t>(index) * 8, sizeof(v));
+  return v;
+}
+
+void PutU8(std::vector<uint8_t>* out, uint8_t value) { out->push_back(value); }
+
+void PutI32(std::vector<uint8_t>* out, int32_t value) {
+  size_t at = out->size();
+  out->resize(at + sizeof(value));
+  std::memcpy(out->data() + at, &value, sizeof(value));
+}
+
+void PutF32(std::vector<uint8_t>* out, float value) {
+  size_t at = out->size();
+  out->resize(at + sizeof(value));
+  std::memcpy(out->data() + at, &value, sizeof(value));
+}
+
+int32_t EnumOrdinal(ObjHeader* value) {
+  if (value == nullptr || value->klass == nullptr) return 0;
+  VField* f = FindField(value->klass, "ordinal");
+  return f != nullptr ? LocalGetIField(reinterpret_cast<VObject*>(value), f->offset) : 0;
+}
+
+void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int depth) {
+  if (drawable == nullptr || out == nullptr || depth > 3) {
+    PutU8(out, 0);
+    return;
+  }
+  VObject* d = reinterpret_cast<VObject*>(drawable);
+  const std::string& desc = d->klass != nullptr ? d->klass->descriptor : "";
+  if (desc == "Landroid/graphics/drawable/ColorDrawable;") {
+    PutU8(out, 1);
+    PutI32(out, ViewI(d, "mColor"));
+    return;
+  }
+  if (desc == "Landroid/graphics/drawable/GradientDrawable;") {
+    PutU8(out, 2);
+    PutI32(out, ViewI(d, "mShape"));
+    PutI32(out, EnumOrdinal(ViewRef(d, "mOrientation")));
+    PutI32(out, ViewI(d, "mColor"));
+    VArray* colors = reinterpret_cast<VArray*>(ViewRef(d, "mColors"));
+    int32_t color_count = colors != nullptr ? colors->length : 0;
+    PutI32(out, color_count);
+    for (int32_t i = 0; i < color_count; i++) PutI32(out, ArrayI(colors, i));
+    PutF32(out, ViewF(d, "mCornerRadius"));
+    VArray* radii = reinterpret_cast<VArray*>(ViewRef(d, "mCornerRadii"));
+    int32_t radius_count = radii != nullptr ? radii->length : 0;
+    PutI32(out, radius_count);
+    for (int32_t i = 0; i < radius_count; i++) PutF32(out, ArrayF(radii, i));
+    PutI32(out, ViewI(d, "mStrokeWidth"));
+    PutI32(out, ViewI(d, "mStrokeColor"));
+    PutF32(out, ViewF(d, "mDashWidth"));
+    PutF32(out, ViewF(d, "mDashGap"));
+    return;
+  }
+  // tvClaw 的 FocusSkinDrawable 是四层状态皮肤。直接把当前应显示的两层
+  // （常态底 + 当前焦点/选中覆盖层）投影给宿主，不需要宿主执行 guest Drawable 代码。
+  if (desc.find("FocusSkinDrawable") != std::string::npos) {
+    PutU8(out, 3);
+    bool focused = ViewI(d, "focused") != 0;
+    bool picked = ViewI(d, "picked") != 0;
+    bool pressed = ViewI(d, "pressed") != 0;
+    PutU8(out, static_cast<uint8_t>((focused ? 1 : 0) | (picked ? 2 : 0) |
+                                    (pressed ? 4 : 0)));
+    ObjHeader* base = ViewRef(d, "base");
+    ObjHeader* top = nullptr;
+    if (picked && (focused || pressed)) {
+      top = ViewRef(d, "pickedFocusLayer");
+    } else if (picked) {
+      top = ViewRef(d, "pickedLayer");
+    } else if (focused || pressed) {
+      top = ViewRef(d, "focusLayer");
+    }
+    EncodeDrawableSpec(base, out, depth + 1);
+    EncodeDrawableSpec(top, out, depth + 1);
+    return;
+  }
+  // 其他自定义 Drawable 交给宿主保留原背景，而不是错误地画一块黑底。
+  PutU8(out, 0);
 }
 
 // 引用字段若为 guest String 才当字符串读（CharSequence/Spannable 等跳过）。
@@ -118,6 +218,111 @@ VString* AsGuestString(ObjHeader* ref) {
   if (ref == nullptr || ref->klass == nullptr) return nullptr;
   if (ref->klass->descriptor != "Ljava/lang/String;") return nullptr;
   return reinterpret_cast<VString*>(ref);
+}
+
+std::string TextToString(VMState& state, ObjHeader* ref) {
+  if (VString* direct = AsGuestString(ref)) {
+    return Utf16ToUtf8(direct->chars(), direct->length);
+  }
+  if (ref == nullptr) return {};
+  dexvm::runtime::Value converted{};
+  if (!dexvm::runtime::CallVirtual(state, reinterpret_cast<VObject*>(ref), "toString", {},
+                                   "Ljava/lang/String;", nullptr, 0, &converted)) {
+    state.ClearException();
+    return {};
+  }
+  if (VString* text = AsGuestString(converted.ref)) {
+    return Utf16ToUtf8(text->chars(), text->length);
+  }
+  return {};
+}
+
+std::vector<uint8_t> EncodeTextSpans(ObjHeader* text) {
+  std::vector<uint8_t> out;
+  if (text == nullptr || text->klass == nullptr ||
+      text->klass->descriptor.find("Spannable") == std::string::npos) {
+    return out;
+  }
+  VObject* value = reinterpret_cast<VObject*>(text);
+  ObjHeader* spans_ref = ViewRef(value, "mSpans");
+  ObjHeader* ranges_ref = ViewRef(value, "mSpanRange");
+  if (spans_ref == nullptr || ranges_ref == nullptr) return out;
+  VObject* spans = reinterpret_cast<VObject*>(spans_ref);
+  VArray* span_data = reinterpret_cast<VArray*>(ViewRef(spans, "elementData"));
+  int32_t span_count = ViewI(spans, "size");
+  VObject* ranges = reinterpret_cast<VObject*>(ranges_ref);
+  VArray* range_data = reinterpret_cast<VArray*>(ViewRef(ranges, "elementData"));
+  int32_t range_count = ViewI(ranges, "size");
+  int32_t count = std::min(span_count, range_count);
+  PutI32(&out, count);
+  for (int32_t i = 0; i < count; i++) {
+    ObjHeader* span_ref = nullptr;
+    ObjHeader* range_ref = nullptr;
+    if (span_data != nullptr && i < span_data->length) {
+      std::memcpy(&span_ref, span_data->data() + static_cast<size_t>(i) * 8,
+                  sizeof(span_ref));
+    }
+    if (range_data != nullptr && i < range_data->length) {
+      std::memcpy(&range_ref, range_data->data() + static_cast<size_t>(i) * 8,
+                  sizeof(range_ref));
+    }
+    if (span_ref == nullptr || range_ref == nullptr || span_ref->klass == nullptr) continue;
+    VArray* range = reinterpret_cast<VArray*>(range_ref);
+    int32_t start = ArrayI(range, 0);
+    int32_t end = ArrayI(range, 1);
+    VObject* span = reinterpret_cast<VObject*>(span_ref);
+    const std::string& desc = span->klass->descriptor;
+    int32_t type = 0;
+    int32_t payload = 0;
+    if (desc == "Landroid/text/style/ForegroundColorSpan;") {
+      type = 1;
+      payload = ViewI(span, "mColor");
+    } else if (desc == "Landroid/text/style/BackgroundColorSpan;") {
+      type = 2;
+      payload = ViewI(span, "mColor");
+    } else if (desc == "Landroid/text/style/StyleSpan;") {
+      type = 3;
+      payload = ViewI(span, "mStyle");
+    } else if (desc == "Landroid/text/style/RelativeSizeSpan;") {
+      type = 4;
+      payload = static_cast<int32_t>(ViewF(span, "mProportion") * 1000.0f);
+    } else if (desc == "Landroid/text/style/StrikethroughSpan;") {
+      type = 5;
+    } else if (desc == "Landroid/text/style/TypefaceSpan;") {
+      type = 6;
+      ObjHeader* family = ViewRef(span, "mFamily");
+      VString* family_text = AsGuestString(family);
+      if (family_text != nullptr && family_text->length > 0) {
+        std::string name = Utf16ToUtf8(family_text->chars(), family_text->length);
+        if (name == "monospace") payload = 1;
+      }
+    } else {
+      continue;
+    }
+    PutI32(&out, type);
+    PutI32(&out, start);
+    PutI32(&out, end);
+    PutI32(&out, payload);
+  }
+  return out;
+}
+
+std::vector<uint8_t> EncodeBitmapPixels(ObjHeader* bitmap_ref) {
+  std::vector<uint8_t> out;
+  if (bitmap_ref == nullptr) return out;
+  VObject* bitmap = reinterpret_cast<VObject*>(bitmap_ref);
+  int32_t width = ViewI(bitmap, "mWidth");
+  int32_t height = ViewI(bitmap, "mHeight");
+  VArray* buffer = reinterpret_cast<VArray*>(ViewRef(bitmap, "mBuffer"));
+  if (width <= 0 || height <= 0 || buffer == nullptr ||
+      static_cast<int64_t>(width) * height > 16777216 ||
+      buffer->length < width * height) {
+    return out;
+  }
+  PutI32(&out, width);
+  PutI32(&out, height);
+  for (int32_t i = 0; i < width * height; i++) PutI32(&out, ArrayI(buffer, i));
+  return out;
 }
 
 // String[] 字段 -> '\n' 连接（菜单标题/建议项镜像）。
@@ -959,10 +1164,11 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           pr.value = std::move(v);
           nd.props.push_back(std::move(pr));
         };
-        VString* text = reinterpret_cast<VString*>(ViewRef(view, "mText"));
-        if (text != nullptr) {
-          add(kPropText,
-              PropValue::String(Utf16ToUtf8(text->chars(), text->length)));
+        ObjHeader* text_ref = ViewRef(view, "mText");
+        if (text_ref != nullptr) {
+          add(kPropText, PropValue::String(TextToString(state, text_ref)));
+          std::vector<uint8_t> spans = EncodeTextSpans(text_ref);
+          if (!spans.empty()) add(kPropTextSpans, PropValue::Bytes(std::move(spans)));
         }
         NoteGuestView(view, object_id);  // object_id -> view 映射（点击回灌查路）
         add(kPropVisibility, PropValue::Int(ViewI(view, "mVisibility")));
@@ -978,16 +1184,36 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             PropValue::Int(dexvm::runtime::GetViewBackgroundResource(view)));
         add(kPropBackgroundTint,
             PropValue::Int(dexvm::runtime::GetViewBackgroundTint(view)));
+        if (ObjHeader* bg_drawable = dexvm::runtime::GetViewBackgroundDrawable(view)) {
+          std::vector<uint8_t> encoded;
+          EncodeDrawableSpec(bg_drawable, &encoded, 0);
+          if (!encoded.empty()) add(kPropBackgroundDrawable, PropValue::Bytes(std::move(encoded)));
+        }
         if (accent_color != 0) add(kPropAccentColor, PropValue::Int(accent_color));
         add(kPropTextStyle, PropValue::Int(dexvm::runtime::GetViewTextStyle(view)));
         add(kPropFontFamily,
             PropValue::String(dexvm::runtime::GetViewFontFamily(view)));
+        if (FindField(view->klass, "mText") != nullptr) {
+          add(kPropIncludeFontPadding,
+              PropValue::Bool(dexvm::runtime::GetViewIncludeFontPadding(view)));
+          std::vector<uint8_t> spacing;
+          PutF32(&spacing, dexvm::runtime::GetViewLineSpacingExtra(view));
+          PutF32(&spacing, dexvm::runtime::GetViewLineSpacingMultiplier(view));
+          add(kPropLineSpacing, PropValue::Bytes(std::move(spacing)));
+          add(kPropLetterSpacing,
+              PropValue::Float(dexvm::runtime::GetViewLetterSpacing(view)));
+        }
         add(kPropAlpha, PropValue::Float(ViewF(view, "mAlpha")));
         add(kPropScroll, PropValue::Point(ViewI(view, "mScrollX"), ViewI(view, "mScrollY")));
         add(kPropMeasured,
             PropValue::Point(ViewI(view, "mMeasuredWidth"), ViewI(view, "mMeasuredHeight")));
         add(kPropOrientation, PropValue::Int(ViewI(view, "mOrientation")));
-        add(kPropLayoutKind, PropValue::Int(LayoutKindOf(view)));
+        int32_t layout_kind = LayoutKindOf(view);
+        add(kPropLayoutKind, PropValue::Int(layout_kind));
+        if (layout_kind != 0) {
+          add(kPropClipChildren,
+              PropValue::Bool(dexvm::runtime::GetViewClipChildren(view)));
+        }
         VObject* lp = reinterpret_cast<VObject*>(ViewRef(view, "mLayoutParams"));
         if (lp != nullptr) {
           add(kPropLayoutParams, PropValue::Point(ViewI(lp, "width"), ViewI(lp, "height")));
@@ -1016,6 +1242,36 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           std::vector<uint8_t> image_bytes;
           if (LoadImageResourceBytes(state, static_cast<uint32_t>(image_res), &image_bytes)) {
             add(kPropImageBytes, PropValue::Bytes(std::move(image_bytes)));
+          }
+        }
+        ObjHeader* bitmap_ref = ViewRef(view, "mBitmap");
+        if (bitmap_ref == nullptr && drawable != nullptr && drawable->klass != nullptr &&
+            drawable->klass->descriptor ==
+                "Landroid/graphics/drawable/BitmapDrawable;") {
+          bitmap_ref = ViewRef(reinterpret_cast<VObject*>(drawable), "mBitmap");
+        }
+        if (bitmap_ref != nullptr) {
+          VObject* bitmap = reinterpret_cast<VObject*>(bitmap_ref);
+          VArray* encoded = reinterpret_cast<VArray*>(ViewRef(bitmap, "mEncodedBytes"));
+          if (encoded != nullptr && encoded->length > 0 && encoded->length <= (8 << 20)) {
+            std::vector<uint8_t> bytes;
+            bytes.reserve(static_cast<size_t>(encoded->length));
+            for (int32_t i = 0; i < encoded->length; i++) bytes.push_back(ArrayU8(encoded, i));
+            add(kPropImageBytes, PropValue::Bytes(std::move(bytes)));
+          } else {
+            std::vector<uint8_t> pixels = EncodeBitmapPixels(bitmap_ref);
+            if (!pixels.empty()) add(kPropImagePixels, PropValue::Bytes(std::move(pixels)));
+          }
+        }
+        if (FindField(view->klass, "mScaleType") != nullptr) {
+          add(kPropImageScaleType,
+              PropValue::Int(EnumOrdinal(ViewRef(view, "mScaleType"))));
+        }
+        if (VArray* radii = reinterpret_cast<VArray*>(ViewRef(view, "radiiPx"))) {
+          if (radii->length == 8) {
+            std::vector<uint8_t> encoded;
+            for (int32_t i = 0; i < 8; i++) PutF32(&encoded, ArrayF(radii, i));
+            add(kPropImageRadii, PropValue::Bytes(std::move(encoded)));
           }
         }
         add(kPropProgress, PropValue::Int(ViewI(view, "mProgress")));
@@ -1100,6 +1356,17 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropTranslation,
             PropValue::Point(static_cast<int32_t>(ViewF(view, "mTranslationX")),
                              static_cast<int32_t>(ViewF(view, "mTranslationY"))));
+        bool focused = dexvm::runtime::IsViewFocused(view);
+        if (desc.find("FocusRingView") != std::string::npos) {
+          focused = ViewI(view, "active") != 0;
+          add(kPropCustomRadius, PropValue::Float(ViewF(view, "radiusCss")));
+        }
+        add(kPropFocused, PropValue::Bool(focused));
+        add(kPropFocusable, PropValue::Bool(dexvm::runtime::IsViewFocusable(view)));
+        add(kPropScale,
+            PropValue::Point(
+                static_cast<int32_t>(dexvm::runtime::GetViewScaleX(view) * 4096.0f),
+                static_cast<int32_t>(dexvm::runtime::GetViewScaleY(view) * 4096.0f)));
 
         uint32_t self_id = nd.handle.object_id;
         snap.nodes.push_back(std::move(nd));

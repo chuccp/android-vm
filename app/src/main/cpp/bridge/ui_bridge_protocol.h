@@ -112,6 +112,19 @@ enum PropKey : uint16_t {
   kPropBackgroundTint = 48,   // kInt     — View background tint ARGB
   kPropAccentColor = 49,      // kInt     — guest theme colorAccent ARGB
   kPropNavIcon = 50,          // kBool    — Toolbar navigation icon explicitly set
+  kPropBackgroundDrawable = 51, // kBytes — dynamic background drawable spec
+  kPropFocused = 52,          // kBool    — View has guest focus
+  kPropFocusable = 53,        // kBool    — View is focusable
+  kPropScale = 54,            // kPoint   — scaleX/scaleY fixed 4096
+  kPropTextSpans = 55,        // kBytes   — CharSequence span runs
+  kPropIncludeFontPadding = 56, // kBool  — TextView includeFontPadding
+  kPropLineSpacing = 57,      // kBytes   — spacing extra + multiplier (2 x f32)
+  kPropLetterSpacing = 58,    // kFloat   — TextView letterSpacing
+  kPropImagePixels = 59,      // kBytes   — width,height,ARGB pixels
+  kPropImageScaleType = 60,   // kInt     — ImageView.ScaleType ordinal
+  kPropImageRadii = 61,       // kBytes   — 8 float view-space radii
+  kPropClipChildren = 62,     // kBool    — ViewGroup clipChildren
+  kPropCustomRadius = 63,     // kFloat   — custom focus/QR radius in CSS px
 };
 
 struct PropValue {

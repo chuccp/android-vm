@@ -69,6 +69,14 @@ public class Intent implements Cloneable {
         return this;
     }
 
+    /**
+     * AOSP Intent.addCategory。查询应用清单时只要求链式返回 Intent；
+     * category 是否真正参与解析由宿主 PackageManager 面处理。
+     */
+    public Intent addCategory(String category) {
+        return this;
+    }
+
     public String getPackage() {
         return mPackage;
     }

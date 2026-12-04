@@ -273,8 +273,36 @@ final class UiBridgeHostLayouts {
                 groupWidth - group.getPaddingLeft() - group.getPaddingRight());
         int contentHeight = Math.max(0,
                 groupHeight - group.getPaddingTop() - group.getPaddingBottom());
+        int usedHeight = 0;
+        int usedWidth = 0;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child.getVisibility() == View.GONE) continue;
+            ViewGroup.MarginLayoutParams lp =
+                    (ViewGroup.MarginLayoutParams) child.getLayoutParams();
+            boolean absolute = absoluteViews.containsKey(child)
+                    && lp.width > 0 && lp.height > 0;
+            if (absolute) continue;
+            usedHeight += child.getMeasuredHeight() + lp.topMargin + lp.bottomMargin;
+            usedWidth += child.getMeasuredWidth() + lp.leftMargin + lp.rightMargin;
+        }
         int x = group.getPaddingLeft();
         int y = group.getPaddingTop();
+        if (mode == LAYOUT_VERTICAL) {
+            int vertical = gravityProp & 0x70;
+            if (vertical == 0x10) {
+                y += Math.max(0, (contentHeight - usedHeight) / 2);
+            } else if (vertical == 0x50) {
+                y += Math.max(0, contentHeight - usedHeight);
+            }
+        } else if (mode == LAYOUT_HORIZONTAL) {
+            int horizontal = gravityProp & 0x7;
+            if (horizontal == 0x1) {
+                x += Math.max(0, (contentWidth - usedWidth) / 2);
+            } else if (horizontal == 0x5) {
+                x += Math.max(0, contentWidth - usedWidth);
+            }
+        }
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
             if (child.getVisibility() == View.GONE) continue;

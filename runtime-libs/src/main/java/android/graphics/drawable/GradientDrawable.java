@@ -29,13 +29,20 @@ public class GradientDrawable extends Drawable {
     private int mGradientType;
     private Orientation mOrientation = Orientation.TOP_BOTTOM;
     private int mColor;
+    private int[] mColors;
     private float mCornerRadius;
+    private float[] mCornerRadii;
+    private int mStrokeWidth;
+    private int mStrokeColor;
+    private float mDashWidth;
+    private float mDashGap;
 
     public GradientDrawable() {
     }
 
     public GradientDrawable(Orientation orientation, int[] colors) {
         this.mOrientation = orientation;
+        this.mColors = colors != null ? colors.clone() : null;
     }
 
     public void setColor(int argb) {
@@ -43,6 +50,7 @@ public class GradientDrawable extends Drawable {
     }
 
     public void setColors(int[] colors) {
+        this.mColors = colors != null ? colors.clone() : null;
     }
 
     public void setOrientation(Orientation orientation) {
@@ -62,12 +70,18 @@ public class GradientDrawable extends Drawable {
     }
 
     public void setCornerRadii(float[] radii) {
+        this.mCornerRadii = radii != null ? radii.clone() : null;
     }
 
     public void setStroke(int width, int color) {
+        this.mStrokeWidth = width;
+        this.mStrokeColor = color;
     }
 
     public void setStroke(int width, int color, float dashWidth, float dashGap) {
+        setStroke(width, color);
+        this.mDashWidth = dashWidth;
+        this.mDashGap = dashGap;
     }
 
     public void setSize(int width, int height) {

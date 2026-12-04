@@ -49,12 +49,33 @@ void SetContextApplicationInfo(VObject* app_info);
 // XML background drawable identity used by the host renderer.
 void SetViewBackgroundResource(VObject* view, int32_t res_id);
 int32_t GetViewBackgroundResource(VObject* view);
+void SetViewBackgroundDrawable(VObject* view, ObjHeader* drawable);
+ObjHeader* GetViewBackgroundDrawable(VObject* view);
 void SetViewBackgroundTint(VObject* view, int32_t color);
 int32_t GetViewBackgroundTint(VObject* view);
 void SetViewTextStyle(VObject* view, int32_t style);
 int32_t GetViewTextStyle(VObject* view);
 void SetViewFontFamily(VObject* view, const std::string& family);
 std::string GetViewFontFamily(VObject* view);
+void SetViewFocusable(VObject* view, bool focusable);
+bool IsViewFocusable(VObject* view);
+bool IsViewFocused(VObject* view);
+void SetViewFocusListener(VObject* view, ObjHeader* listener);
+ObjHeader* GetViewFocusListener(VObject* view);
+bool RequestViewFocus(VMState& state, VObject* view);
+void ClearViewFocus(VMState& state);
+void SetViewScale(VObject* view, float x, float y);
+float GetViewScaleX(VObject* view);
+float GetViewScaleY(VObject* view);
+void SetViewIncludeFontPadding(VObject* view, bool include);
+bool GetViewIncludeFontPadding(VObject* view);
+void SetViewLineSpacing(VObject* view, float extra, float multiplier);
+float GetViewLineSpacingExtra(VObject* view);
+float GetViewLineSpacingMultiplier(VObject* view);
+void SetViewLetterSpacing(VObject* view, float spacing);
+float GetViewLetterSpacing(VObject* view);
+void SetViewClipChildren(VObject* view, bool clip);
+bool GetViewClipChildren(VObject* view);
 
 // 外部存储根（AOSP Environment.getExternalStorageDirectory 语义源）：
 // getExternalFilesDir(s)/getExternalCacheDir(s)/getExternalMediaDirs 的路径

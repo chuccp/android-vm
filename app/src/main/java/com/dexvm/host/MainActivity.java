@@ -116,6 +116,7 @@ public class MainActivity extends Activity {
     private Runnable sessionPoll;
     // AOSP starting window（VM 解析，宿主显示；首帧/切换后不再应用）
     private boolean startingWindowApplied = false;
+    private boolean guestLandscape = false;
     private volatile boolean destroyed = false;
     // guest 逻辑窗口尺寸（宽固定 720 = 360dp；高度按宿主内容区宽高比在启动前确定，
     // 保证 540xh -> 内容区的 x/y 缩放系数一致，文字不再纵向拉伸）。
@@ -567,6 +568,10 @@ public class MainActivity extends Activity {
     }
 
     private void releaseSessionUi() {
+        try {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        } catch (Throwable ignored) {
+        }
         exitGuestFullscreen();
         sPopupMaterializer = null;
         if (sessionMaterializer != null) {
@@ -579,6 +584,7 @@ public class MainActivity extends Activity {
         sessionMode = false;
         sessionExitRequested = false;
         startingWindowApplied = false;
+        guestLandscape = false;
     }
 
     private void showRunning(String title, String status) {
@@ -781,6 +787,7 @@ public class MainActivity extends Activity {
         }
         sessionMode = true;
         sessionExitRequested = false;
+        applyGuestOrientation(apkPath);
         enterGuestFullscreen();
         sessionMaterializer = null;
         sPopupMaterializer = null;
@@ -830,6 +837,41 @@ public class MainActivity extends Activity {
         // 固定 540x960 铺到 4xx x 9xx 的内容区会按 x/y 独立缩放，字体被
         // 纵向拉长。窗口比例 = 内容区比例后才能等比铺满。
         awaitGuestSlotThenStart(app, apkPath, label, 0, -1, -1);
+    }
+
+    private void applyGuestOrientation(String apkPath) {
+        guestLandscape = false;
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageArchiveInfo(
+                    apkPath, android.content.pm.PackageManager.GET_ACTIVITIES);
+            if (info == null || info.activities == null) return;
+            android.content.pm.ActivityInfo selected = null;
+            for (android.content.pm.ActivityInfo activity : info.activities) {
+                if (selected == null || activity.name.endsWith(".MainActivity")) {
+                    selected = activity;
+                }
+                if (activity.name.endsWith(".MainActivity")) break;
+            }
+            if (selected == null) return;
+            int orientation = selected.screenOrientation;
+            if (orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    || orientation == android.content.pm.ActivityInfo
+                            .SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    || orientation == android.content.pm.ActivityInfo
+                            .SCREEN_ORIENTATION_REVERSE_LANDSCAPE) {
+                guestLandscape = true;
+                setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+            } else if (orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    || orientation == android.content.pm.ActivityInfo
+                            .SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    || orientation == android.content.pm.ActivityInfo
+                            .SCREEN_ORIENTATION_REVERSE_PORTRAIT) {
+                setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            }
+            Log.i(TAG_OPEN, "guest orientation apk=" + apkPath + " value=" + orientation);
+        } catch (Throwable t) {
+            Log.w(TAG_OPEN, "guest orientation unavailable", t);
+        }
     }
 
     private void restoreRunningSession() {
@@ -895,6 +937,17 @@ public class MainActivity extends Activity {
 
     private void startGuestAtViewport(ApkEntry app, String apkPath, String label,
                                       int viewportWidth, int viewportHeight) {
+        if (guestLandscape) {
+            guestWinW = 1920;
+            guestWinH = 1080;
+            try {
+                NativeBridge.nativeSetGuestWindowSize(guestWinW, guestWinH);
+            } catch (Throwable ignored) {
+            }
+            showSplashPreview(app);
+            startGuestSession(apkPath, label);
+            return;
+        }
         float guestDensity = 2.0f;
         float hostDensity = getResources().getDisplayMetrics().density;
         guestWinW = Math.round(viewportWidth * guestDensity / hostDensity);

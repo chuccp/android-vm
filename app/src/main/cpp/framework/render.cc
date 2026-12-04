@@ -22,6 +22,7 @@
 
 #include "bridge/ui_bridge_input.h"
 #include "core/class_linker.h"
+#include "core/framework_builtins.h"
 #include "core/intrinsic.h"
 
 // 桥接缝（core/framework_view.cc 实现体）：setOnClickListener NoOp -> 监听器
@@ -178,6 +179,22 @@ void SetMeasured(VObject* v, int32_t w, int32_t h) {
 VString* ViewText(VObject* v) {
   ObjHeader* s = ViewRef(v, "mText");
   return reinterpret_cast<VString*>(s);
+}
+
+VString* ResolveViewText(VMState& state, VObject* v) {
+  VString* direct = ViewText(v);
+  if (direct == nullptr || v == nullptr) return direct;
+  if (direct->klass != nullptr &&
+      direct->klass->descriptor == "Ljava/lang/String;") {
+    return direct;
+  }
+  Value converted{};
+  if (!CallVirtual(state, reinterpret_cast<VObject*>(direct), "toString", {},
+                   "Ljava/lang/String;", nullptr, 0, &converted)) {
+    state.ClearException();
+    return nullptr;
+  }
+  return reinterpret_cast<VString*>(converted.ref);
 }
 
 VArray* ViewChildren(VObject* v) {
@@ -379,6 +396,178 @@ Value SetTextColor(VMState& state, VObject* self, const Value* args, size_t n, b
   return Value{};
 }
 
+Value ViewSetFocusable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) dexvm::runtime::SetViewFocusable(self, args[0].i != 0);
+  return Value{};
+}
+
+Value ViewGetFocusable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = dexvm::runtime::IsViewFocusable(self) ? 1 : 0;
+  return r;
+}
+
+Value ViewSetFocusListener(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  *ok = true;
+  if (n < 1) return Value{};
+  dexvm::runtime::SetViewFocusListener(self, args[0].ref);
+  if (args[0].ref != nullptr && state.heap != nullptr) state.heap->Pin(args[0].ref);
+  return Value{};
+}
+
+Value ViewGetFocusListener(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.ref = dexvm::runtime::GetViewFocusListener(self);
+  return r;
+}
+
+Value ViewIsFocused(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = dexvm::runtime::IsViewFocused(self) ? 1 : 0;
+  return r;
+}
+
+Value ViewRequestFocus(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = dexvm::runtime::RequestViewFocus(state, self) ? 1 : 0;
+  return r;
+}
+
+Value ViewClearFocus(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  dexvm::runtime::ClearViewFocus(state);
+  return Value{};
+}
+
+Value ViewSetScaleX(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) {
+    dexvm::runtime::SetViewScale(self, args[0].f, dexvm::runtime::GetViewScaleY(self));
+  }
+  return Value{};
+}
+
+Value ViewSetScaleY(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) {
+    dexvm::runtime::SetViewScale(self, dexvm::runtime::GetViewScaleX(self), args[0].f);
+  }
+  return Value{};
+}
+
+Value ViewGetScaleX(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.f = dexvm::runtime::GetViewScaleX(self);
+  return r;
+}
+
+Value ViewGetScaleY(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.f = dexvm::runtime::GetViewScaleY(self);
+  return r;
+}
+
+Value TextViewSetTypeface(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  (void)state;
+  *ok = true;
+  int32_t style = 0;
+  if (n >= 1 && args[0].ref != nullptr) {
+    VObject* typeface = reinterpret_cast<VObject*>(args[0].ref);
+    VField* field = FindInstanceField(typeface->klass, "mStyle");
+    if (field != nullptr) style = GetIField(typeface, field->offset);
+  }
+  if (n >= 2) style = args[1].i;
+  dexvm::runtime::SetViewTextStyle(self, style);
+  return Value{};
+}
+
+Value TextViewSetIncludeFontPadding(VMState& state, VObject* self, const Value* args,
+                                    size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) dexvm::runtime::SetViewIncludeFontPadding(self, args[0].i != 0);
+  return Value{};
+}
+
+Value TextViewSetLineSpacing(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 2) dexvm::runtime::SetViewLineSpacing(self, args[0].f, args[1].f);
+  return Value{};
+}
+
+Value TextViewSetLetterSpacing(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) dexvm::runtime::SetViewLetterSpacing(self, args[0].f);
+  return Value{};
+}
+
+Value TextViewGetLetterSpacing(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.f = dexvm::runtime::GetViewLetterSpacing(self);
+  return r;
+}
+
+Value ViewGroupSetClipChildren(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) dexvm::runtime::SetViewClipChildren(self, args[0].i != 0);
+  return Value{};
+}
+
+Value ViewGroupGetClipChildren(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = dexvm::runtime::GetViewClipChildren(self) ? 1 : 0;
+  return r;
+}
+
 // 原生 Canvas 解包（android.graphics.Canvas.mNativePtr）。
 Canvas* UnwrapCanvas(VMState& state, ObjHeader* ref) {
   if (ref == nullptr) return nullptr;
@@ -457,7 +646,7 @@ Value TVOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
     *ok = false;
     return Value{};
   }
-  VString* text = ViewText(self);
+  VString* text = ResolveViewText(state, self);
   const uint16_t* chars = text != nullptr ? text->chars() : nullptr;
   int32_t len = text != nullptr ? text->length : 0;
   float size = ViewF(self, "mTextSize");
@@ -554,7 +743,7 @@ Value TVOnDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
     *ok = false;
     return Value{};
   }
-  VString* text = ViewText(self);
+  VString* text = ResolveViewText(state, self);
   if (text == nullptr || text->length <= 0) return Value{};
   uint32_t color = static_cast<uint32_t>(ViewI(self, "mTextColor"));
   cx->DrawText(text->chars(), text->length, ViewI(self, "mPaddingLeft"), ViewI(self, "mPaddingTop"),
@@ -820,6 +1009,32 @@ Value LLOnLayout(VMState& state, VObject* self, const Value* args, size_t n, boo
   int32_t x = pad_l;
   VArray* children = ViewChildren(self);
   if (children == nullptr) return Value{};
+  int32_t used_main = 0;
+  for (int32_t i = 0; i < children->length; i++) {
+    ObjHeader* ref = GetArrRef(children, i);
+    if (ref == nullptr) continue;
+    VObject* child = reinterpret_cast<VObject*>(ref);
+    if (ViewI(child, "mVisibility") == 8) continue;
+    ChildLp lp = ReadChildLp(child);
+    if (horizontal) {
+      used_main += ViewI(child, "mMeasuredWidth") + lp.ml + lp.mr;
+    } else {
+      used_main += ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb;
+    }
+  }
+  if (horizontal) {
+    if ((gravity & 0x07) == 0x01) {
+      x += std::max(0, (content_w - used_main) / 2);
+    } else if ((gravity & 0x07) == 0x05) {
+      x += std::max(0, content_w - used_main);
+    }
+  } else {
+    if ((gravity & 0x70) == 0x10) {
+      y += std::max(0, (content_h - used_main) / 2);
+    } else if ((gravity & 0x70) == 0x50) {
+      y += std::max(0, content_h - used_main);
+    }
+  }
   for (int32_t i = 0; i < children->length; i++) {
     ObjHeader* ref = GetArrRef(children, i);
     if (ref == nullptr) continue;
@@ -2271,11 +2486,42 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "getSuggestedMinimumHeight", {}, "I", kAccPublic, GetMinimumSize);
   AddIntrinsic(view, "getHeight", {}, "I", kAccPublic, GetHeight);
   AddIntrinsic(view, "setBackgroundColor", {"I"}, "V", kAccPublic, SetBackgroundColor);
+  AddIntrinsic(view, "setFocusable", {"I"}, "V", kAccPublic, ViewSetFocusable);
+  AddIntrinsic(view, "setFocusable", {"Z"}, "V", kAccPublic, ViewSetFocusable);
+  AddIntrinsic(view, "isFocusable", {}, "Z", kAccPublic, ViewGetFocusable);
+  AddIntrinsic(view, "setOnFocusChangeListener",
+               {"Landroid/view/View$OnFocusChangeListener;"}, "V", kAccPublic,
+               ViewSetFocusListener);
+  AddIntrinsic(view, "getOnFocusChangeListener", {},
+               "Landroid/view/View$OnFocusChangeListener;", kAccPublic, ViewGetFocusListener);
+  AddIntrinsic(view, "requestFocus", {}, "Z", kAccPublic, ViewRequestFocus);
+  AddIntrinsic(view, "requestFocus", {"I"}, "Z", kAccPublic, ViewRequestFocus);
+  AddIntrinsic(view, "requestFocus", {"I", "Landroid/graphics/Rect;"}, "Z", kAccPublic,
+               ViewRequestFocus);
+  AddIntrinsic(view, "clearFocus", {}, "V", kAccPublic, ViewClearFocus);
+  AddIntrinsic(view, "isFocused", {}, "Z", kAccPublic, ViewIsFocused);
+  AddIntrinsic(view, "hasFocus", {}, "Z", kAccPublic, ViewIsFocused);
+  AddIntrinsic(view, "setScaleX", {"F"}, "V", kAccPublic, ViewSetScaleX);
+  AddIntrinsic(view, "setScaleY", {"F"}, "V", kAccPublic, ViewSetScaleY);
+  AddIntrinsic(view, "getScaleX", {}, "F", kAccPublic, ViewGetScaleX);
+  AddIntrinsic(view, "getScaleY", {}, "F", kAccPublic, ViewGetScaleY);
 
   // TextView：文字度量 + drawText 命令记录
   AddIntrinsic(text_view, "onMeasure", {"I", "I"}, "V", kAccPublic, TVOnMeasure);
   AddIntrinsic(text_view, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, TVOnDraw);
   AddIntrinsic(text_view, "setTextColor", {"I"}, "V", kAccPublic, SetTextColor);
+  AddIntrinsic(text_view, "setTypeface", {"Landroid/graphics/Typeface;"}, "V", kAccPublic,
+               TextViewSetTypeface);
+  AddIntrinsic(text_view, "setTypeface",
+               {"Landroid/graphics/Typeface;", "I"}, "V", kAccPublic, TextViewSetTypeface);
+  AddIntrinsic(text_view, "setIncludeFontPadding", {"Z"}, "V", kAccPublic,
+               TextViewSetIncludeFontPadding);
+  AddIntrinsic(text_view, "setLineSpacing", {"F", "F"}, "V", kAccPublic,
+               TextViewSetLineSpacing);
+  AddIntrinsic(text_view, "setLetterSpacing", {"F"}, "V", kAccPublic,
+               TextViewSetLetterSpacing);
+  AddIntrinsic(text_view, "getLetterSpacing", {}, "F", kAccPublic,
+               TextViewGetLetterSpacing);
   // Switch 由 framework builtins 单独注册（super=Button），显式挂同一个测量面，
   // 避免其父类链在内建注册阶段未传播 onMeasure。
   if (VClass* switch_view = linker->FindClass("Landroid/widget/Switch;")) {
@@ -2291,6 +2537,10 @@ void RegisterRenderPipeline(ClassLinker* linker) {
 
   // ViewGroup：递归 draw 子 View
   AddIntrinsic(view_group, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, VGOnDraw);
+  AddIntrinsic(view_group, "setClipChildren", {"Z"}, "V", kAccPublic,
+               ViewGroupSetClipChildren);
+  AddIntrinsic(view_group, "getClipChildren", {}, "Z", kAccPublic,
+               ViewGroupGetClipChildren);
   // AOSP ViewGroup 钩子默认空实现（addView 时 CallVirtual 派发覆写）
   AddIntrinsic(view_group, "onViewAdded", {"Landroid/view/View;"}, "V", kAccPublic, NoOp);
   AddIntrinsic(view_group, "onViewRemoved", {"Landroid/view/View;"}, "V", kAccPublic, NoOp);

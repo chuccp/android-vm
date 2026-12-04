@@ -11,25 +11,35 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_ITEMS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_SELECTION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ACCENT_COLOR;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_RESOURCE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_DRAWABLE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_TINT;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BG_COLOR;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BOUNDS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_CHECKED;
+import static com.dexvm.host.UiBridgeProtocol.PROP_CLIP_CHILDREN;
 import static com.dexvm.host.UiBridgeProtocol.PROP_DATE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_DRAWER_OPEN;
 import static com.dexvm.host.UiBridgeProtocol.PROP_FONT_FAMILY;
+import static com.dexvm.host.UiBridgeProtocol.PROP_FOCUSABLE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_FOCUSED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_GRAVITY;
 import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_CLICK;
 import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_ITEM_CLICK;
 import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_LONG_CLICK;
 import static com.dexvm.host.UiBridgeProtocol.PROP_GRID_COLUMNS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_BYTES;
+import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_PIXELS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_RESOURCE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_RADII;
+import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_SCALE_TYPE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_INCLUDE_FONT_PADDING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_GRAVITY;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_KIND;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_MARGINS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_PARAMS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_WEIGHT;
+import static com.dexvm.host.UiBridgeProtocol.PROP_LETTER_SPACING;
+import static com.dexvm.host.UiBridgeProtocol.PROP_LINE_SPACING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_MEASURED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_MENU_ITEMS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_NAV_CLICK;
@@ -41,12 +51,15 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_PADDING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_PROGRESS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_RATING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_RADIO_CHECKED_ID;
+import static com.dexvm.host.UiBridgeProtocol.PROP_SCALE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SUBTITLE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_CUSTOM_RADIUS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SUGGESTIONS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_COLOR;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_SIZE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_STYLE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_SPANS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TIME;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TRANSLATION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_VIDEO_PATH;
@@ -69,6 +82,16 @@ import android.content.res.ColorStateList;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
+import android.text.style.StrikethroughSpan;
+import android.text.style.StyleSpan;
+import android.text.style.TypefaceSpan;
 import android.graphics.Typeface;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -1011,18 +1034,58 @@ public final class UiBridgeMaterializer {
                 int style = textStyle != null ? textStyle.asInt() : Typeface.NORMAL;
                 tv.setTypeface(base, style);
             }
+            Prop includePadding = node.prop(PROP_INCLUDE_FONT_PADDING);
+            if (includePadding != null) {
+                tv.setIncludeFontPadding(includePadding.asInt() != 0);
+            }
+            Prop lineSpacing = node.prop(PROP_LINE_SPACING);
+            if (lineSpacing != null && lineSpacing.bytes != null
+                    && lineSpacing.bytes.length >= 8) {
+                ByteBuffer spacing = ByteBuffer.wrap(lineSpacing.bytes)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+                tv.setLineSpacing(spacing.getFloat(), spacing.getFloat());
+            }
+            Prop letterSpacing = node.prop(PROP_LETTER_SPACING);
+            if (letterSpacing != null) tv.setLetterSpacing(letterSpacing.f);
             Prop gv = node.prop(PROP_GRAVITY);
             if (gv != null && gv.asInt() != 0) tv.setGravity(gv.asInt());
+            Prop spans = node.prop(PROP_TEXT_SPANS);
+            if (spans != null && spans.bytes != null && text != null && text.s != null) {
+                SpannableString styled = new SpannableString(text.s);
+                ByteBuffer in = ByteBuffer.wrap(spans.bytes).order(ByteOrder.LITTLE_ENDIAN);
+                if (in.remaining() >= 4) {
+                    in.getInt(); // guest count; parse by payload length for forward tolerance
+                    while (in.remaining() >= 16) {
+                        int type = in.getInt();
+                        int start = Math.max(0, Math.min(in.getInt(), styled.length()));
+                        int end = Math.max(start, Math.min(in.getInt(), styled.length()));
+                        int value = in.getInt();
+                        Object span = null;
+                        if (type == 1) span = new ForegroundColorSpan(value);
+                        else if (type == 2) span = new BackgroundColorSpan(value);
+                        else if (type == 3) span = new StyleSpan(value);
+                        else if (type == 4) span = new RelativeSizeSpan(value / 1000f);
+                        else if (type == 5) span = new StrikethroughSpan();
+                        else if (type == 6 && value != 0) span = new TypefaceSpan("monospace");
+                        if (span != null && end > start) {
+                            styled.setSpan(span, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        }
+                    }
+                }
+                tv.setText(styled);
+            }
         }
         if (v instanceof ImageView) {
+            Prop pixels = node.prop(PROP_IMAGE_PIXELS);
             Prop img = node.prop(PROP_IMAGE_BYTES);
             Bitmap bmp = null;
-            if (img != null && img.bytes != null && img.bytes.length > 0) {
+            if (pixels != null && pixels.bytes != null) {
+                bmp = decodeGuestPixels(pixels.bytes);
+            } else if (img != null && img.bytes != null && img.bytes.length > 0) {
                 bmp = BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.length);
             }
             if (bmp != null) {
                 ((ImageView) v).setImageDrawable(new BitmapDrawable(context.getResources(), bmp));
-                ((ImageView) v).setScaleType(ImageView.ScaleType.FIT_CENTER);
             } else {
                 // XML vector / 非位图 drawable：按 guest resId 用 guest APK 的
                 // 真实资源表装载宿主 Drawable（图标/层列表等通用出画）。
@@ -1032,8 +1095,21 @@ public final class UiBridgeMaterializer {
                     Drawable d = drawableLoader.load(resId);
                     if (d != null) {
                         ((ImageView) v).setImageDrawable(d);
-                        ((ImageView) v).setScaleType(ImageView.ScaleType.FIT_CENTER);
                     }
+                }
+            }
+            Prop scaleType = node.prop(PROP_IMAGE_SCALE_TYPE);
+            ImageView.ScaleType[] scaleTypes = ImageView.ScaleType.values();
+            int scaleOrdinal = scaleType != null
+                    ? Math.max(0, Math.min(scaleType.asInt(), scaleTypes.length - 1)) : 3;
+            ((ImageView) v).setScaleType(scaleTypes[scaleOrdinal]);
+            if (v instanceof HostRoundedImageView) {
+                Prop radii = node.prop(PROP_IMAGE_RADII);
+                if (radii != null && radii.bytes != null && radii.bytes.length >= 32) {
+                    ByteBuffer values = ByteBuffer.wrap(radii.bytes).order(ByteOrder.LITTLE_ENDIAN);
+                    float[] decoded = new float[8];
+                    for (int i = 0; i < 8; i++) decoded[i] = values.getFloat();
+                    ((HostRoundedImageView) v).setCornerRadii(decoded);
                 }
             }
         }
@@ -1046,6 +1122,14 @@ public final class UiBridgeMaterializer {
                 if (v.getBackground() != drawable) {
                     v.setBackground(drawable);
                 }
+                resourceApplied = true;
+            }
+        }
+        Prop dynamicBackground = node.prop(PROP_BACKGROUND_DRAWABLE);
+        if (dynamicBackground != null && dynamicBackground.bytes != null) {
+            Drawable drawable = decodeGuestDrawable(dynamicBackground.bytes);
+            if (drawable != null) {
+                v.setBackground(drawable);
                 resourceApplied = true;
             }
         }
@@ -1249,6 +1333,97 @@ public final class UiBridgeMaterializer {
             v.setTranslationX(tr.rect[0]);
             v.setTranslationY(tr.rect[1]);
         }
+        Prop scale = node.prop(PROP_SCALE);
+        if (scale != null) {
+            float sx = scale.rect[0] / 4096.0f;
+            float sy = scale.rect[1] / 4096.0f;
+            if (Math.abs(v.getScaleX() - sx) > 0.001f) v.setScaleX(sx);
+            if (Math.abs(v.getScaleY() - sy) > 0.001f) v.setScaleY(sy);
+        }
+        Prop focusable = node.prop(PROP_FOCUSABLE);
+        if (focusable != null) v.setFocusable(focusable.asInt() != 0);
+        Prop focused = node.prop(PROP_FOCUSED);
+        if (focused != null) v.setSelected(focused.asInt() != 0);
+        if (v instanceof HostFocusRingView) {
+            HostFocusRingView ring = (HostFocusRingView) v;
+            if (focused != null) ring.setActive(focused.asInt() != 0);
+            Prop radius = node.prop(PROP_CUSTOM_RADIUS);
+            if (radius != null) ring.setRadiusCss(radius.f);
+        }
+        if (v instanceof ViewGroup) {
+            Prop clipChildren = node.prop(PROP_CLIP_CHILDREN);
+            if (clipChildren != null) {
+                ((ViewGroup) v).setClipChildren(clipChildren.asInt() != 0);
+            }
+        }
+    }
+
+    private static Drawable decodeGuestDrawable(byte[] encoded) {
+        try {
+            return decodeGuestDrawable(ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Bitmap decodeGuestPixels(byte[] encoded) {
+        if (encoded == null || encoded.length < 8) return null;
+        ByteBuffer in = ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN);
+        int width = in.getInt();
+        int height = in.getInt();
+        if (width <= 0 || height <= 0 || (long) width * height > 16777216
+                || in.remaining() < width * height * 4) {
+            return null;
+        }
+        int[] pixels = new int[width * height];
+        for (int i = 0; i < pixels.length; i++) pixels[i] = in.getInt();
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+        return bitmap;
+    }
+
+    private static Drawable decodeGuestDrawable(ByteBuffer in) {
+        int kind = in.get() & 0xFF;
+        if (kind == 1) {
+            return new ColorDrawable(in.getInt());
+        }
+        if (kind == 2) {
+            int shape = in.getInt();
+            int orientation = in.getInt();
+            int color = in.getInt();
+            int colorCount = in.getInt();
+            int[] colors = new int[Math.max(0, colorCount)];
+            for (int i = 0; i < colorCount; i++) colors[i] = in.getInt();
+            float cornerRadius = in.getFloat();
+            int radiusCount = in.getInt();
+            float[] radii = new float[Math.max(0, radiusCount)];
+            for (int i = 0; i < radiusCount; i++) radii[i] = in.getFloat();
+            int strokeWidth = in.getInt();
+            int strokeColor = in.getInt();
+            in.getFloat(); // dash width
+            in.getFloat(); // dash gap
+
+            GradientDrawable.Orientation[] orientations =
+                    GradientDrawable.Orientation.values();
+            GradientDrawable drawable = new GradientDrawable(
+                    orientations[Math.max(0, Math.min(orientation, orientations.length - 1))],
+                    colorCount > 0 ? colors : null);
+            drawable.setShape(shape);
+            if (colorCount == 0) drawable.setColor(color);
+            drawable.setCornerRadius(cornerRadius);
+            if (radiusCount == 8) drawable.setCornerRadii(radii);
+            if (strokeWidth > 0) drawable.setStroke(strokeWidth, strokeColor);
+            return drawable;
+        }
+        if (kind == 3) {
+            in.get(); // current focused/picked/pressed bits, retained for diagnostics
+            Drawable base = decodeGuestDrawable(in);
+            Drawable top = decodeGuestDrawable(in);
+            if (top == null) return base;
+            if (base == null) return top;
+            return new LayerDrawable(new Drawable[]{base, top});
+        }
+        return null;
     }
 
     // ---- VideoView 桥接（guest setVideoPath/seekTo/start -> 宿主真播放）----
