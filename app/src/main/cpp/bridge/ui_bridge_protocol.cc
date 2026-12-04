@@ -1199,7 +1199,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (const std::vector<DrawCommand>* custom_draw = GetGuestViewDraw(view)) {
           std::vector<uint8_t> encoded;
           for (const DrawCommand& command : *custom_draw) PutDrawCmd(encoded, command);
-          if (!encoded.empty()) add(kPropCustomDraw, PropValue::Bytes(std::move(encoded)));
+          // 空命令流也是有效状态：增量 patch 必须显式下发空值，才能清掉
+          // 上一帧仍有焦点时的覆盖层。
+          add(kPropCustomDraw, PropValue::Bytes(std::move(encoded)));
         }
         if (accent_color != 0) add(kPropAccentColor, PropValue::Int(accent_color));
         add(kPropTextStyle, PropValue::Int(dexvm::runtime::GetViewTextStyle(view)));
@@ -1597,10 +1599,6 @@ ProtocolDrawSink& GlobalProtocolSink() {
 
 void StoreGuestViewDraw(VObject* view, const std::vector<DrawCommand>& commands) {
   if (view == nullptr) return;
-  if (commands.empty()) {
-    g_guest_view_draws.erase(view);
-    return;
-  }
   g_guest_view_draws[view] = commands;
 }
 

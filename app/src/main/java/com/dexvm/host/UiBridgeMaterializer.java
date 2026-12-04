@@ -1945,6 +1945,7 @@ public final class UiBridgeMaterializer {
                                 have.i = p.i;
                                 have.f = p.f;
                                 have.s = p.s;
+                                have.bytes = p.bytes;
                                 System.arraycopy(p.rect, 0, have.rect, 0, 4);
                                 replaced = true;
                                 break;
