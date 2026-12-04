@@ -3313,6 +3313,12 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   // 值 = VM 宿主设备真实身份（emulator arm64，getprop 实测）；不伪造推断值。
   VClass* build = MakeClass(linker, &all, "Landroid/os/Build;", object, 0, kAccPublic);
   VClass* build_ver = MakeClass(linker, &all, "Landroid/os/Build$VERSION;", object, 0, kAccPublic);
+  VClass* sdk_ext = MakeClass(linker, &all, "Landroid/os/ext/SdkExtensions;", object, 0,
+                              kAccPublic);
+  if (sdk_ext != nullptr) {
+    // AndroidX BuildCompat 在 API 30+ 读取扩展版本；完整平台 API 的扩展按 0 投影。
+    AddIntrinsicMethod(sdk_ext, "getExtensionVersion", {"I"}, "I", stat, ReturnZeroInt);
+  }
   if (build != nullptr && build_ver != nullptr) {
     auto set_str = [&](VClass* k, const char* name, const char16_t* v) {
       for (auto& f : k->static_fields) {
