@@ -2388,6 +2388,65 @@ Value LPInitAttrs(VMState& state, VObject* self, const Value* args, size_t n, bo
   return Value{};
 }
 
+Value LPSetMargins(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n < 4) return Value{};
+  static const char* kNames[4] = {"leftMargin", "topMargin", "rightMargin", "bottomMargin"};
+  for (size_t i = 0; i < 4; i++) {
+    if (VField* f = FindInstanceField(self->klass, kNames[i])) {
+      SetIField(self, f->offset, args[i].i);
+    }
+  }
+  return Value{};
+}
+
+Value LPSetMarginStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) {
+    if (VField* f = FindInstanceField(self->klass, "leftMargin")) {
+      SetIField(self, f->offset, args[0].i);
+    }
+  }
+  return Value{};
+}
+
+Value LPSetMarginEnd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) {
+    if (VField* f = FindInstanceField(self->klass, "rightMargin")) {
+      SetIField(self, f->offset, args[0].i);
+    }
+  }
+  return Value{};
+}
+
+Value LPGetMarginStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  if (VField* f = FindInstanceField(self->klass, "leftMargin")) {
+    r.i = GetIField(self, f->offset);
+  }
+  return r;
+}
+
+Value LPGetMarginEnd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  if (VField* f = FindInstanceField(self->klass, "rightMargin")) {
+    r.i = GetIField(self, f->offset);
+  }
+  return r;
+}
+
 // View.getWindowInsetsController()（API 30）：androidx WindowInsetsControllerCompat
 // Impl30 直接 .show()——恒非 null（每次新 no-op 控制器）。
 Value ViewGetWindowInsetsController(VMState& state, VObject* self, const Value* args, size_t n,

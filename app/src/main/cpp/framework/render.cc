@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <new>
+#include <unordered_map>
 #include <utility>
 
 #if defined(__ANDROID__)
@@ -70,6 +71,10 @@ using dexvm::runtime::VString;
 
 constexpr uint32_t kAccPublic = 0x1;
 constexpr uint32_t kAccPrivate = 0x2;
+
+// View.setMinimumWidth/Height 侧表。不能扩 View 实例区：ViewGroup 的
+// mChildren 从 176 开始，扩字段会覆盖真实布局槽并导致 addView 崩溃。
+std::unordered_map<VObject*, std::pair<int32_t, int32_t>> g_view_min_sizes;
 
 // ---- 对象字段槽辅助（8 字节槽，同 core/framework_builtins.cc 约定） ----
 
@@ -169,11 +174,10 @@ ObjHeader* ViewRef(VObject* v, const char* name) {
 }
 
 void SetMeasured(VObject* v, int32_t w, int32_t h) {
-  if (VField* min_w = FindInstanceField(v->klass, "mMinWidth")) {
-    w = std::max(w, GetIField(v, min_w->offset));
-  }
-  if (VField* min_h = FindInstanceField(v->klass, "mMinHeight")) {
-    h = std::max(h, GetIField(v, min_h->offset));
+  auto min_it = g_view_min_sizes.find(v);
+  if (min_it != g_view_min_sizes.end()) {
+    w = std::max(w, min_it->second.first);
+    h = std::max(h, min_it->second.second);
   }
   VField* wf = FindInstanceField(v->klass, "mMeasuredWidth");
   VField* hf = FindInstanceField(v->klass, "mMeasuredHeight");
@@ -329,9 +333,7 @@ Value ViewSetMinimumWidth(VMState& state, VObject* self, const Value* args, size
   (void)state;
   *ok = true;
   if (n >= 1) {
-    if (VField* f = FindInstanceField(self->klass, "mMinWidth")) {
-      SetIField(self, f->offset, std::max(args[0].i, 0));
-    }
+    g_view_min_sizes[self].first = std::max(args[0].i, 0);
   }
   return Value{};
 }
@@ -341,9 +343,7 @@ Value ViewSetMinimumHeight(VMState& state, VObject* self, const Value* args, siz
   (void)state;
   *ok = true;
   if (n >= 1) {
-    if (VField* f = FindInstanceField(self->klass, "mMinHeight")) {
-      SetIField(self, f->offset, std::max(args[0].i, 0));
-    }
+    g_view_min_sizes[self].second = std::max(args[0].i, 0);
   }
   return Value{};
 }
@@ -355,9 +355,8 @@ Value ViewGetMinimumWidth(VMState& state, VObject* self, const Value* args, size
   (void)n;
   *ok = true;
   Value r{};
-  if (VField* f = FindInstanceField(self->klass, "mMinWidth")) {
-    r.i = std::max(GetIField(self, f->offset), 0);
-  }
+  auto it = g_view_min_sizes.find(self);
+  if (it != g_view_min_sizes.end()) r.i = std::max(it->second.first, 0);
   return r;
 }
 
@@ -368,9 +367,8 @@ Value ViewGetMinimumHeight(VMState& state, VObject* self, const Value* args, siz
   (void)n;
   *ok = true;
   Value r{};
-  if (VField* f = FindInstanceField(self->klass, "mMinHeight")) {
-    r.i = std::max(GetIField(self, f->offset), 0);
-  }
+  auto it = g_view_min_sizes.find(self);
+  if (it != g_view_min_sizes.end()) r.i = std::max(it->second.second, 0);
   return r;
 }
 
@@ -952,6 +950,14 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   int32_t pad_b = ViewI(self, "mPaddingBottom");
   int32_t content_w = GetSpecSize(wspec) - pad_l - pad_r;
   int32_t content_h = GetSpecSize(hspec) - pad_t - pad_b;
+  auto min_it = g_view_min_sizes.find(self);
+  if (min_it != g_view_min_sizes.end()) {
+    // weight 分配发生在 onMeasure 内；父布局先以 UNSPECIFIED 探查时，
+    // 必须把 setMinimumWidth/Height 作为可用主轴空间，否则 spacer 和
+    // 底部按钮会在后续 resolveSize 抬高容器前被锁死在 0 高。
+    content_w = std::max(content_w, min_it->second.first - pad_l - pad_r);
+    content_h = std::max(content_h, min_it->second.second - pad_t - pad_b);
+  }
   if (content_w < 0) content_w = 0;
   if (content_h < 0) content_h = 0;
   int32_t orientation = ViewI(self, "mOrientation");
@@ -970,7 +976,8 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
       VObject* child = reinterpret_cast<VObject*>(ref);
       if (ViewI(child, "mVisibility") == 8) continue;  // GONE：不参与 measure（AOSP）
       ChildLp lp = ReadChildLp(child);
-      if (lp.weight > 0.0f && (horizontal ? lp.width : lp.height) == 0) {
+      int32_t main_dimension = horizontal ? lp.width : lp.height;
+      if (lp.weight > 0.0f && main_dimension == 0) {
         total_weight += lp.weight;  // 0dp + weight：主轴剩余空间分配
         continue;
       }
@@ -988,8 +995,10 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
       max_child_h = std::max(max_child_h, ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb);
       sum_child_w += lp.ml + ViewI(child, "mMeasuredWidth") + lp.mr;
       sum_child_h += lp.mt + ViewI(child, "mMeasuredHeight") + lp.mb;
+      if (lp.weight > 0.0f) total_weight += lp.weight;
     }
-    // 第二遍：权重子 View 分主轴剩余空间（AOSP：剩余 = 父内容 - 已用）
+    // 第二遍：权重子 View 分主轴剩余空间（AOSP：剩余 = 父内容 - 已用）。
+    // weight 不只适用于 0dp：wrap_content + weight 也应在固有尺寸上追加剩余空间。
     if (total_weight > 0.0f) {
       int32_t remaining = (horizontal ? content_w - sum_child_w : content_h - sum_child_h);
       if (remaining < 0) remaining = 0;
@@ -999,21 +1008,38 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
         VObject* child = reinterpret_cast<VObject*>(ref);
         if (ViewI(child, "mVisibility") == 8) continue;
         ChildLp lp = ReadChildLp(child);
-        if (!(lp.weight > 0.0f && (horizontal ? lp.width : lp.height) == 0)) continue;
+        if (!(lp.weight > 0.0f)) continue;
+        int32_t main_dimension = horizontal ? lp.width : lp.height;
+        int32_t base = main_dimension == 0
+                           ? 0
+                           : (horizontal ? ViewI(child, "mMeasuredWidth")
+                                         : ViewI(child, "mMeasuredHeight"));
         int32_t share = static_cast<int32_t>(
             static_cast<float>(remaining) * (lp.weight / total_weight));
+        int32_t target = main_dimension == 0
+                             ? std::max(share - (horizontal ? lp.ml + lp.mr
+                                                            : lp.mt + lp.mb),
+                                        0)
+                             : std::max(base + share, 0);
         Value cargs[2] = {};
         cargs[0].i =
             horizontal
-                ? MakeMeasureSpec(std::max(share - lp.ml - lp.mr, 0), kExactly)
+                ? MakeMeasureSpec(std::max(target, 0), kExactly)
                 : ChildMeasureSpecFull(wspec, pad_l + pad_r, lp.ml, lp.mr, 0, lp.width);
         cargs[1].i =
             horizontal
                 ? ChildMeasureSpecFull(hspec, pad_t + pad_b, lp.mt, lp.mb, 0, lp.height)
-                : MakeMeasureSpec(std::max(share - lp.mt - lp.mb, 0), kExactly);
+                : MakeMeasureSpec(std::max(target, 0), kExactly);
         if (!CallVirtual(state, child, "measure", {"I", "I"}, "V", cargs, 2, nullptr)) {
           *ok = false;
           return Value{};
+        }
+        if (main_dimension == 0) {
+          // 主轴 0dp + weight 是精确规格；部分无内容 View 的 onMeasure 仍会
+          // 保留旧的 0 测量值，这里按 AOSP exact spec 的语义回填主轴尺寸。
+          VField* measured = FindInstanceField(
+              child->klass, horizontal ? "mMeasuredWidth" : "mMeasuredHeight");
+          if (measured != nullptr) SetIField(child, measured->offset, target);
         }
         max_child_w = std::max(max_child_w, ViewI(child, "mMeasuredWidth") + lp.ml + lp.mr);
         max_child_h = std::max(max_child_h, ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb);
@@ -1100,8 +1126,16 @@ Value LLOnLayout(VMState& state, VObject* self, const Value* args, size_t n, boo
       if (VObject* lpobj = reinterpret_cast<VObject*>(ViewRef(child, "mLayoutParams"))) {
         child_gravity = ViewI(lpobj, "gravity");
       }
-      if ((child_gravity & 0x70) == 0x10) {  // CENTER_VERTICAL
+      int32_t child_vgrav = child_gravity & 0x70;
+      int32_t parent_vgrav = gravity & 0x70;
+      if (child_vgrav == 0x10) {  // CENTER_VERTICAL
         cy = pad_t + std::max(0, (content_h - ch) / 2);
+      } else if (child_vgrav == 0x50) {
+        cy = pad_t + std::max(0, content_h - ch);
+      } else if (parent_vgrav == 0x10) {
+        cy = pad_t + std::max(0, (content_h - ch) / 2);
+      } else if (parent_vgrav == 0x50) {
+        cy = pad_t + std::max(0, content_h - ch);
       }
       x = cx + cw + lp.mr;
     } else {
@@ -1277,12 +1311,13 @@ Value ContainerOnLayout(VMState& state, VObject* self, const Value* args, size_t
     const int32_t hgrav = gravity & 0x07;   // Gravity.HORIZONTAL_GRAVITY_MASK
     const int32_t vgrav = gravity & 0x70;  // Gravity.VERTICAL_GRAVITY_MASK
     if (hgrav == 0x01) {  // CENTER_HORIZONTAL
-      x = pad_l + std::max(0, (customer_w - cw) / 2) + lp.ml;
+      // measured width 已扣除左右 margin；居中点即内容区中心。
+      x = pad_l + std::max(0, (customer_w - cw) / 2);
     } else if (hgrav == 0x05) {  // RIGHT
       x = self_w - pad_r - lp.mr - cw;
     }
     if (vgrav == 0x10) {  // CENTER_VERTICAL
-      cy = pad_t + std::max(0, (customer_h - ch) / 2) + lp.mt;
+      cy = pad_t + std::max(0, (customer_h - ch) / 2);
     } else if (vgrav == 0x50) {  // BOTTOM
       cy = self_h - pad_b - lp.mb - ch;
     }
@@ -2504,6 +2539,7 @@ int32_t GetSpecMode(int32_t spec) { return spec & ~0x3fffffff; }
 void RegisterRenderPipeline(ClassLinker* linker) {
   if (linker == nullptr) return;
   dexvm::runtime::ResetGuestDrawableResources();
+  g_view_min_sizes.clear();
   VClass* view = linker->FindClass("Landroid/view/View;");
   VClass* view_group = linker->FindClass("Landroid/view/ViewGroup;");
   VClass* text_view = linker->FindClass("Landroid/widget/TextView;");

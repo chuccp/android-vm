@@ -2098,7 +2098,7 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   // mLeft/mTop/mRight/mBottom、mMeasuredWidth/mMeasuredHeight、mBackgroundColor。
   // 长尾面字段（批量补充轮）：mVisibility/mLayoutParams/mParent/mTag/
   // mAlpha/mTranslationX/mTranslationY/mScrollX/mScrollY（104..168）。
-  VClass* view = MakeClass(linker, &all, "Landroid/view/View;", object, 184, kAccPublic);
+  VClass* view = MakeClass(linker, &all, "Landroid/view/View;", object, 176, kAccPublic);
   if (view != nullptr) {
     AddInstanceField(view, "mContext", "Landroid/content/Context;", 0);
     AddInstanceField(view, "mId", "I", 8);
@@ -2122,8 +2122,6 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddInstanceField(view, "mTranslationY", "F", 152);
     AddInstanceField(view, "mScrollX", "I", 160);
     AddInstanceField(view, "mScrollY", "I", 168);
-    AddInstanceField(view, "mMinWidth", "I", 176);
-    AddInstanceField(view, "mMinHeight", "I", 180);
     AddStaticField(view, "VISIBLE", "I");
     AddStaticField(view, "INVISIBLE", "I");
     AddStaticField(view, "GONE", "I");
@@ -3086,6 +3084,12 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
                          {"Landroid/view/ViewGroup$MarginLayoutParams;"}, "V", ctor, LPInitCopy);
       AddIntrinsicMethod(margin_params, "<init>", {"Landroid/view/ViewGroup$LayoutParams;"}, "V",
                          ctor, LPInitCopy);
+      AddIntrinsicMethod(margin_params, "setMargins", {"I", "I", "I", "I"}, "V", pub,
+                         LPSetMargins);
+      AddIntrinsicMethod(margin_params, "setMarginStart", {"I"}, "V", pub, LPSetMarginStart);
+      AddIntrinsicMethod(margin_params, "setMarginEnd", {"I"}, "V", pub, LPSetMarginEnd);
+      AddIntrinsicMethod(margin_params, "getMarginStart", {}, "I", pub, LPGetMarginStart);
+      AddIntrinsicMethod(margin_params, "getMarginEnd", {}, "I", pub, LPGetMarginEnd);
     }
   }
   if (view != nullptr) {

@@ -488,6 +488,11 @@ Value VGRemoveAllViews(VMState& state, VObject* self, const Value* args, size_t 
 Value LPInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value LPInitAttrs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value LPInitCopy(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value LPSetMargins(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value LPSetMarginStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value LPSetMarginEnd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value LPGetMarginStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value LPGetMarginEnd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 // 容器 LayoutParams 工厂（generateLayoutParams/generateDefaultLayoutParams）：
 // LP 类 = self 描述符 + "$LayoutParams"（AOSP 各容器自有 LP 类型）；无参形给
 // WRAP_CONTENT；带 ViewGroup$LayoutParams 源参形复制 width/height/margins。
