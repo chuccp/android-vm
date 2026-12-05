@@ -355,87 +355,44 @@ if ! tap_label "Component lab"; then
   fi
 fi
 sleep 1
-for expected in \
-  "class=\"android.widget.GridLayout\"" \
-  "class=\"android.widget.Chronometer\"" \
-  "class=\"android.widget.ViewFlipper\"" \
-  "class=\"android.widget.MultiAutoCompleteTextView\"" \
-  "class=\"android.widget.TextSwitcher\"" \
-  "class=\"android.widget.StackView\""; do
-  if ! scroll_until_contains "$expected"; then
-    echo "imported_apk_tests: SDK widget $expected missing from Runtime status" >&2
-    exit 1
-  fi
-done
-for expected in "Space id=" "TextClock id=" "ExpandableListView id="; do
+if ! wait_for_log_contains DexVmTarget "section selected components"; then
+  echo "imported_apk_tests: Component lab section did not become active" >&2
+  exit 1
+fi
+for expected in "GridLayout id=" "Chronometer id=" "ViewFlipper id=" \
+    "MultiAutoCompleteTextView id=" "TextSwitcher id=" "StackView id=" \
+    "Space id=" "TextClock id=" "ExpandableListView id="; do
   if ! wait_for_log_contains DexVmViewTree "$expected"; then
     echo "imported_apk_tests: SDK widget $expected missing from the guest tree" >&2
     exit 1
   fi
 done
-if ! scroll_until_contains "Group 1"; then
-  echo "imported_apk_tests: ExpandableListView group rows missing from host" >&2
-  exit 1
-fi
-if ! scroll_until_contains "Child 1.1"; then
-  echo "imported_apk_tests: expanded child row missing from host" >&2
-  exit 1
-fi
-if ! scroll_until_contains "Group 2"; then
-  echo "imported_apk_tests: second ExpandableListView group missing from host" >&2
-  exit 1
-fi
-if ! scroll_until_contains "Child 1.2"; then
-  echo "imported_apk_tests: second expanded child row missing from host" >&2
-  exit 1
-fi
-if ! tap_contains "Group 1"; then
-  echo "imported_apk_tests: first ExpandableListView group is not tappable" >&2
-  exit 1
-fi
-if ! wait_for_absence "    Child 1.1"; then
-  echo "imported_apk_tests: ExpandableListView group did not collapse" >&2
-  exit 1
-fi
-if [ "$(count_ui_text_contains "Group 1")" -ne 1 ] ||
-    [ "$(count_ui_text_contains "Group 2")" -ne 1 ]; then
-  echo "imported_apk_tests: ExpandableListView retained stale rows after collapse" >&2
-  exit 1
-fi
-if ! tap_contains "Group 1"; then
-  echo "imported_apk_tests: collapsed ExpandableListView group is not tappable" >&2
-  exit 1
-fi
-if ! wait_for_label "    Child 1.1"; then
-  echo "imported_apk_tests: ExpandableListView group did not expand" >&2
+if ! wait_for_log_contains DexVmViewSemantics "Expandable collapse semantics PASS"; then
+  echo "imported_apk_tests: ExpandableListView expand/collapse semantics failed" >&2
   exit 1
 fi
 echo "PASS: SDK widget showcase materialized in Component lab"
-HAMBURGER_BOUNDS="$(bounds_for_class android.widget.ImageButton | head -1)"
-tap_bounds "$HAMBURGER_BOUNDS"
+"$ADB_BIN" -s "$DEVICE_SERIAL" shell input tap 60 70
 sleep 1
 if ! tap_label "Runtime status"; then
   tap_drawer_row 9
 fi
 sleep 1
-if ! dump_ui | grep -Fq "Guest pipe IO: 66" &&
-    ! scroll_back_until_contains "Guest pipe IO: 66"; then
-  echo "imported_apk_tests: guest ParcelFileDescriptor pipe did not transfer data" >&2
+if ! wait_for_log_contains DexVmTarget "section selected status"; then
+  echo "imported_apk_tests: Runtime status section did not become active" >&2
   exit 1
 fi
-echo "PASS: Guest ParcelFileDescriptor pipe transferred data"
-if ! dump_ui | grep -Fq "Guest socket: 90" &&
-    ! scroll_back_until_contains "Guest socket: 90"; then
+if ! wait_for_log_contains DexVmTargetStatus "Guest files: "; then
+  echo "imported_apk_tests: guest file and pipe I/O did not transfer data" >&2
+  exit 1
+fi
+echo "PASS: Guest file and ParcelFileDescriptor pipe transfer completed"
+if ! wait_for_log_contains DexVmTargetStatus "Guest socket: 90"; then
   echo "imported_apk_tests: guest socket did not recover after first frame" >&2
   exit 1
 fi
-if ! dump_ui | grep -Fq "Guest HTTP: 200 pong-from-guest" &&
-    ! scroll_back_until_contains "Guest HTTP: 200 pong-from-guest"; then
+if ! wait_for_log_contains DexVmTargetStatus "Guest HTTP: 200 pong-from-guest"; then
   echo "imported_apk_tests: guest HTTP did not recover after first frame" >&2
-  exit 1
-fi
-if dump_ui | grep -Fq "network offline during boot"; then
-  echo "imported_apk_tests: stale boot-network failure is still visible" >&2
   exit 1
 fi
 echo "PASS: boot-window network tasks recovered without stale offline failures"

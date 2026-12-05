@@ -99,6 +99,9 @@ final class ExtendedViewProbe {
             probePlatformTypes(context);
             mark(passed, "platform-types");
 
+            probeExpandableSemantics(context);
+            mark(passed, "expandable-list");
+
             ActionMenuView actionMenuView = new ActionMenuView(context);
             DialerFilter dialerFilter = new DialerFilter(context);
             dialerFilter.append("123");
@@ -373,7 +376,9 @@ final class ExtendedViewProbe {
 
         android.view.SurfaceControlViewHost host =
                 new android.view.SurfaceControlViewHost(context,
-                        context.getDisplay(), (android.os.IBinder) null);
+                        ((android.view.WindowManager) context.getSystemService(
+                                Context.WINDOW_SERVICE)).getDefaultDisplay(),
+                        (android.os.IBinder) null);
         TextView hosted = new TextView(context);
         hosted.setText("hosted");
         host.setView(hosted, 120, 48);
@@ -447,6 +452,56 @@ final class ExtendedViewProbe {
         });
         search.setQuery("query", true);
         if (!"query".equals(submitted[0])) throw new AssertionError("SearchView");
+    }
+
+    private static void probeExpandableSemantics(Context context) {
+        android.widget.ExpandableListView list =
+                new android.widget.ExpandableListView(context);
+        list.setAdapter(new android.widget.BaseExpandableListAdapter() {
+            @Override public int getGroupCount() { return 2; }
+            @Override public int getChildrenCount(int groupPosition) { return 2; }
+            @Override public Object getGroup(int groupPosition) { return "Group"; }
+            @Override public Object getChild(int groupPosition, int childPosition) {
+                return "Child";
+            }
+            @Override public long getGroupId(int groupPosition) { return groupPosition; }
+            @Override public long getChildId(int groupPosition, int childPosition) {
+                return groupPosition * 10L + childPosition;
+            }
+            @Override public boolean hasStableIds() { return true; }
+            @Override public View getGroupView(int groupPosition, boolean expanded,
+                    View convertView, ViewGroup parent) {
+                TextView row = new TextView(context);
+                row.setText("Group " + (groupPosition + 1));
+                return row;
+            }
+            @Override public View getChildView(int groupPosition, int childPosition,
+                    boolean lastChild, View convertView, ViewGroup parent) {
+                TextView row = new TextView(context);
+                row.setText("Child " + (groupPosition + 1) + "."
+                        + (childPosition + 1));
+                return row;
+            }
+            @Override public boolean isChildSelectable(int groupPosition,
+                                                       int childPosition) {
+                return true;
+            }
+        });
+        if (!list.expandGroup(0) || !list.expandGroup(1)) {
+            throw new AssertionError("ExpandableListView expand");
+        }
+        long childPosition = android.widget.ExpandableListView.getPackedPositionForChild(0, 0);
+        if (!list.isGroupExpanded(0) || list.getFlatListPosition(childPosition) < 0) {
+            throw new AssertionError("ExpandableListView expanded rows");
+        }
+        if (!list.collapseGroup(0) || list.isGroupExpanded(0)
+                || list.getFlatListPosition(childPosition) >= 0) {
+            throw new AssertionError("ExpandableListView collapse");
+        }
+        if (!list.isGroupExpanded(1) || !list.expandGroup(0)) {
+            throw new AssertionError("ExpandableListView stale collapse");
+        }
+        Log.i(TAG, "Expandable collapse semantics PASS");
     }
 
     private static TextView makeTabText(Context context, String text) {

@@ -513,6 +513,18 @@ public final class MainActivity extends FragmentActivity {
         if (content instanceof android.widget.ScrollView) {
             ((android.widget.ScrollView) content).scrollTo(0, 0);
         }
+        String sectionName = "unknown";
+        if (sectionId == R.id.runtime_section_basics) sectionName = "basics";
+        else if (sectionId == R.id.runtime_section_selection) sectionName = "selection";
+        else if (sectionId == R.id.runtime_section_components) sectionName = "components";
+        else if (sectionId == R.id.runtime_section_animation) sectionName = "animation";
+        else if (sectionId == R.id.runtime_section_lists) sectionName = "lists";
+        else if (sectionId == R.id.runtime_section_layouts) sectionName = "layouts";
+        else if (sectionId == R.id.runtime_section_dialogs) sectionName = "dialogs";
+        else if (sectionId == R.id.runtime_section_network) sectionName = "network";
+        else if (sectionId == R.id.runtime_section_media) sectionName = "media";
+        else if (sectionId == R.id.runtime_section_status) sectionName = "status";
+        Log.i("DexVmTarget", "section selected " + sectionName);
     }
 
     private void wireLoadingAnimation() {

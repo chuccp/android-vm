@@ -1,6 +1,7 @@
 package com.coke.target;
 
 import android.content.Context;
+import android.util.Log;
 import android.view.Gravity;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -69,10 +70,12 @@ public final class RuntimePanel extends LinearLayout {
 
     public void updateFileStatus(String value) {
         fileLabel.setText(value);
+        Log.i("DexVmTargetStatus", value);
     }
 
     public void updateSocketStatus(String value) {
         socketLabel.setText(value);
+        Log.i("DexVmTargetStatus", value);
     }
 
     public void updateMonitorStatus(String value) {
@@ -81,6 +84,7 @@ public final class RuntimePanel extends LinearLayout {
 
     public void updateHttpStatus(String value) {
         httpLabel.setText(value);
+        Log.i("DexVmTargetStatus", value);
     }
 
     public void updateNettyStatus(String value) {
