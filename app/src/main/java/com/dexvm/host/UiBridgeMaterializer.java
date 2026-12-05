@@ -10,6 +10,9 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_ALPHA;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_ITEMS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ADAPTER_SELECTION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ACCENT_COLOR;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ACCESSIBILITY_IMPORTANCE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ACCESSIBILITY_LIVE_REGION;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ACTIVATED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_RESOURCE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_DRAWABLE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BACKGROUND_TINT;
@@ -17,10 +20,14 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_BG_COLOR;
 import static com.dexvm.host.UiBridgeProtocol.PROP_BOUNDS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_CHECKED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_CLIP_CHILDREN;
+import static com.dexvm.host.UiBridgeProtocol.PROP_CONTENT_DESCRIPTION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_DATE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_DRAWER_OPEN;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ELEVATION;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ENABLED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_FONT_FAMILY;
 import static com.dexvm.host.UiBridgeProtocol.PROP_FOCUSABLE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_FITS_SYSTEM_WINDOWS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_FOCUSED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_GRAVITY;
 import static com.dexvm.host.UiBridgeProtocol.PROP_HAS_CLICK;
@@ -55,7 +62,10 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_PADDING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_PROGRESS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_RATING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_RADIO_CHECKED_ID;
+import static com.dexvm.host.UiBridgeProtocol.PROP_ROTATION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SCALE;
+import static com.dexvm.host.UiBridgeProtocol.PROP_SCROLL;
+import static com.dexvm.host.UiBridgeProtocol.PROP_SELECTED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SUBTITLE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_CUSTOM_DRAW;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SUGGESTIONS;
@@ -66,6 +76,7 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_STYLE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_SPANS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TIME;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TRANSLATION;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TRANSLATION_Z;
 import static com.dexvm.host.UiBridgeProtocol.PROP_VIDEO_PATH;
 import static com.dexvm.host.UiBridgeProtocol.PROP_VIDEO_PLAYING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_VIDEO_SEEK;
@@ -493,6 +504,30 @@ public final class UiBridgeMaterializer {
         }
     }
 
+    private static int scrollContentWidth(Node node) {
+        Prop bounds = node.prop(PROP_BOUNDS);
+        int width = bounds == null ? 0 : bounds.rect[2] - bounds.rect[0];
+        Prop measured = node.prop(PROP_MEASURED);
+        if (width <= 0 && measured != null) width = measured.rect[0];
+        Prop layoutParams = node.prop(PROP_LAYOUT_PARAMS);
+        if (width <= 0 && layoutParams != null && layoutParams.rect[0] > 0) {
+            width = layoutParams.rect[0];
+        }
+        return width;
+    }
+
+    private static int scrollContentHeight(Node node) {
+        Prop bounds = node.prop(PROP_BOUNDS);
+        int height = bounds == null ? 0 : bounds.rect[3] - bounds.rect[1];
+        Prop measured = node.prop(PROP_MEASURED);
+        if (height <= 0 && measured != null) height = measured.rect[1];
+        Prop layoutParams = node.prop(PROP_LAYOUT_PARAMS);
+        if (height <= 0 && layoutParams != null && layoutParams.rect[1] > 0) {
+            height = layoutParams.rect[1];
+        }
+        return height;
+    }
+
     /** 多根快照（Activity 根 + Dialog/PopupWindow 窗口根）：wrapper 托管叠加层。 */
     private View materializeMultiRoot(List<Node> roots) {
         UiBridgeHostLayouts.Frame wrapper = newFrameLayout(context);
@@ -668,13 +703,30 @@ public final class UiBridgeMaterializer {
             if (group.getChildCount() > 0 && group.getChildAt(0) != child) {
                 group.removeAllViews();
             }
+            Prop childBounds = node.prop(PROP_BOUNDS);
+            int contentWidth = childBounds == null ? 0
+                    : childBounds.rect[2] - childBounds.rect[0];
+            int contentHeight = childBounds == null ? 0
+                    : childBounds.rect[3] - childBounds.rect[1];
+            Prop measured = node.prop(PROP_MEASURED);
+            if (contentWidth <= 0 && measured != null) contentWidth = measured.rect[0];
+            if (contentHeight <= 0 && measured != null) contentHeight = measured.rect[1];
+            Prop layoutParams = node.prop(PROP_LAYOUT_PARAMS);
+            if (contentWidth <= 0 && layoutParams != null && layoutParams.rect[0] > 0) {
+                contentWidth = layoutParams.rect[0];
+            }
+            if (contentHeight <= 0 && layoutParams != null && layoutParams.rect[1] > 0) {
+                contentHeight = layoutParams.rect[1];
+            }
             group.addView(child, group instanceof HorizontalScrollView
                     ? new HorizontalScrollView.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            contentWidth > 0
+                                    ? contentWidth : ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.MATCH_PARENT)
                     : new ScrollView.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT));
+                            contentHeight > 0
+                                    ? contentHeight : ViewGroup.LayoutParams.WRAP_CONTENT));
             return;
         }
         Prop bounds = node.prop(PROP_BOUNDS);
@@ -1353,6 +1405,49 @@ public final class UiBridgeMaterializer {
         applyGuestCanvasDraw(v, node);
         Prop vis = node.prop(PROP_VISIBILITY);
         if (vis != null) v.setVisibility(vis.asInt());
+        Prop scroll = node.prop(PROP_SCROLL);
+        if (scroll != null
+                && (v.getScrollX() != scroll.rect[0] || v.getScrollY() != scroll.rect[1])) {
+            final int targetScrollX = scroll.rect[0];
+            final int targetScrollY = scroll.rect[1];
+            v.scrollTo(targetScrollX, targetScrollY);
+            // ScrollView clamps scrollTo() while its content child is not attached
+            // yet. Reapply after the current materialization pass has measured it.
+            v.post(() -> {
+                boolean relayout = false;
+                if (v instanceof ViewGroup) {
+                    ViewGroup scrollGroup = (ViewGroup) v;
+                    if (scrollGroup.getChildCount() > 0) {
+                        View content = scrollGroup.getChildAt(0);
+                        ViewGroup.LayoutParams params = content.getLayoutParams();
+                        if (params != null && targetScrollY > 0
+                                && content.getHeight() < targetScrollY + v.getHeight()) {
+                            int requiredHeight = targetScrollY + v.getHeight();
+                            params.height = requiredHeight;
+                            content.setLayoutParams(params);
+                            content.setMinimumHeight(requiredHeight);
+                            relayout = true;
+                        }
+                        if (params != null && targetScrollX > 0
+                                && content.getWidth() < targetScrollX + v.getWidth()) {
+                            int requiredWidth = targetScrollX + v.getWidth();
+                            params.width = requiredWidth;
+                            content.setLayoutParams(params);
+                            content.setMinimumWidth(requiredWidth);
+                            relayout = true;
+                        }
+                    }
+                }
+                if (relayout) {
+                    v.requestLayout();
+                    v.post(() -> v.scrollTo(targetScrollX, targetScrollY));
+                    return;
+                }
+                if (v.getScrollX() != targetScrollX || v.getScrollY() != targetScrollY) {
+                    v.scrollTo(targetScrollX, targetScrollY);
+                }
+            });
+        }
         Prop alpha = node.prop(PROP_ALPHA);
         // alpha≈0 通常来自入场动画起始帧；宿主不跑 guest 动画器，直接采用 0
         // 会让整块内容永久透明（实测首帧只剩窗口背景灰块）。基础 UI 口径：
@@ -1374,6 +1469,19 @@ public final class UiBridgeMaterializer {
             if (Math.abs(v.getScaleX() - sx) > 0.001f) v.setScaleX(sx);
             if (Math.abs(v.getScaleY() - sy) > 0.001f) v.setScaleY(sy);
         }
+        Prop rotation = node.prop(PROP_ROTATION);
+        if (rotation != null && Math.abs(v.getRotation() - rotation.f) > 0.01f) {
+            v.setRotation(rotation.f);
+        }
+        Prop elevation = node.prop(PROP_ELEVATION);
+        if (elevation != null && Math.abs(v.getElevation() - elevation.f) > 0.01f) {
+            v.setElevation(elevation.f);
+        }
+        Prop translationZ = node.prop(PROP_TRANSLATION_Z);
+        if (translationZ != null
+                && Math.abs(v.getTranslationZ() - translationZ.f) > 0.01f) {
+            v.setTranslationZ(translationZ.f);
+        }
         Prop focusable = node.prop(PROP_FOCUSABLE);
         if (focusable != null) {
             boolean isFocusable = focusable.asInt() != 0;
@@ -1381,6 +1489,37 @@ public final class UiBridgeMaterializer {
             // The guest view supplies its own focus skin/ring. Android's default focus
             // highlight would render as a second, nested border.
             v.setDefaultFocusHighlightEnabled(false);
+        }
+        Prop contentDescription = node.prop(PROP_CONTENT_DESCRIPTION);
+        if (contentDescription != null && contentDescription.s != null) {
+            v.setContentDescription(contentDescription.s);
+        }
+        Prop enabled = node.prop(PROP_ENABLED);
+        if (enabled != null && v.isEnabled() != (enabled.asInt() != 0)) {
+            v.setEnabled(enabled.asInt() != 0);
+        }
+        Prop selected = node.prop(PROP_SELECTED);
+        if (selected != null && v.isSelected() != (selected.asInt() != 0)) {
+            v.setSelected(selected.asInt() != 0);
+        }
+        Prop activated = node.prop(PROP_ACTIVATED);
+        if (activated != null && v.isActivated() != (activated.asInt() != 0)) {
+            v.setActivated(activated.asInt() != 0);
+        }
+        Prop accessibilityImportance = node.prop(PROP_ACCESSIBILITY_IMPORTANCE);
+        if (accessibilityImportance != null
+                && v.getImportantForAccessibility() != accessibilityImportance.asInt()) {
+            v.setImportantForAccessibility(accessibilityImportance.asInt());
+        }
+        Prop liveRegion = node.prop(PROP_ACCESSIBILITY_LIVE_REGION);
+        if (liveRegion != null
+                && v.getAccessibilityLiveRegion() != liveRegion.asInt()) {
+            v.setAccessibilityLiveRegion(liveRegion.asInt());
+        }
+        Prop fitsSystemWindows = node.prop(PROP_FITS_SYSTEM_WINDOWS);
+        if (fitsSystemWindows != null
+                && v.getFitsSystemWindows() != (fitsSystemWindows.asInt() != 0)) {
+            v.setFitsSystemWindows(fitsSystemWindows.asInt() != 0);
         }
         Prop nextUp = node.prop(PROP_NEXT_FOCUS_UP);
         if (nextUp != null) v.setNextFocusUpId(nextUp.asInt());
@@ -1959,6 +2098,28 @@ public final class UiBridgeMaterializer {
                     // bounds 变更：有几何 -> guest 绝对布局；无几何 -> 宿主布局。
                     // 仅当布局参数实际变化才 setLayoutParams（每帧无谓 requestLayout
                     // 会让 AutoCompleteTextView 下拉等浮层随全局布局反复重排）。
+                    if (v.getParent() instanceof ScrollView) {
+                        // ScrollView content was sized from its guest measured/layout
+                        // intent during attach. Generic absolute geometry would collapse
+                        // an initially unresolved content node back to wrap_content.
+                        int contentHeight = scrollContentHeight(node);
+                        ViewGroup.LayoutParams params = v.getLayoutParams();
+                        if (contentHeight > 0 && params != null
+                                && params.height != contentHeight) {
+                            params.height = contentHeight;
+                            v.setLayoutParams(params);
+                        }
+                        break;
+                    }
+                    if (v.getParent() instanceof HorizontalScrollView) {
+                        int contentWidth = scrollContentWidth(node);
+                        ViewGroup.LayoutParams params = v.getLayoutParams();
+                        if (contentWidth > 0 && params != null && params.width != contentWidth) {
+                            params.width = contentWidth;
+                            v.setLayoutParams(params);
+                        }
+                        break;
+                    }
                     Prop bounds = node.prop(PROP_BOUNDS);
                     if (bounds != null && v.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
                         ViewGroup.MarginLayoutParams lp =

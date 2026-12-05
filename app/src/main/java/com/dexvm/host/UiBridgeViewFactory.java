@@ -96,19 +96,10 @@ final class UiBridgeViewFactory {
         if (cls.endsWith("GridView")) return new HostGridView(context);
         if (cls.endsWith("Spinner")) return new HostSpinner(context);
         if (cls.endsWith("ScrollView")) {
-            ScrollView scrollView = new ScrollView(context);
-            scrollView.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
-                private boolean corrected;
-
-                @Override
-                public void onLayoutChange(View view, int left, int top, int right, int bottom,
-                                           int oldLeft, int oldTop, int oldRight, int oldBottom) {
-                    if (corrected) return;
-                    corrected = true;
-                    scrollView.scrollTo(0, 0);
-                }
-            });
-            return scrollView;
+            // Initial focus can auto-scroll a newly attached ScrollView. The
+            // materializer resets the completed initial tree once; a one-shot
+            // layout listener here would also cancel later guest scrollTo() calls.
+            return new ScrollView(context);
         }
         if (cls.endsWith("DrawerLayout")) {
             androidx.drawerlayout.widget.DrawerLayout drawer =

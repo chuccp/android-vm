@@ -42,12 +42,15 @@ import java.util.Locale;
  * 桌面：已导入应用（files/apps/*.apk）网格 + "+" 导入瓦片；无应用时只有 "+"。
  * 打开：guest 应用经自研 VM 启动——启动/考卷过程实时显示进度日志（轮询
  *       nativeGetRunProgress），有首帧时桥接物化为宿主真 View 树。
- * 导入：SAF ACTION_OPEN_DOCUMENT，APK 拷入 files/apps/ 持久化。
+ * 导入：SAF 仅选择文件；APK 必须经设备内 MCP HTTP 服务安装到应用目录。
  *
  * 测试路径：将待测 APK 放入应用网格，点击后走与生产应用相同的
  * 生命周期、首帧和常驻会话链路。
  */
 public class MainActivity extends Activity {
+    public static final String ACTION_MCP_LAUNCH = "com.dexvm.host.mcp.LAUNCH_APK";
+    public static final String EXTRA_MCP_APK_NAME = "mcp_apk_name";
+
     private static final String TAG = "DexVmExam";
     private static final String TAG_OPEN = "DexVmOpen";
     private static final int REQ_IMPORT = 7001;
@@ -126,6 +129,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            startService(new Intent(this, McpServerService.class));
+        } catch (Throwable error) {
+            Log.e(TAG_OPEN, "MCP HTTP service start failed", error);
+        }
         apkCatalog = new ApkCatalog(this);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         // guest TLS 桥接线程（幂等）：宿主真 TLS 栈承接 guest javax.net.ssl。
@@ -222,6 +230,7 @@ public class MainActivity extends Activity {
         root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                HostServiceSnapshot.updateWindowInsets(insets);
                 v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                         insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
                 return insets;
@@ -740,15 +749,15 @@ public class MainActivity extends Activity {
         Uri uri = data.getData();
         if (uri == null) return;
         new Thread(() -> {
-            String result;
+            ApkCatalog.ImportResult imported;
             try {
-                result = apkCatalog.importFromUri(uri);
+                imported = McpImportClient.importUri(this, uri);
             } catch (Throwable t) {
-                result = "导入失败: " + t;
+                imported = new ApkCatalog.ImportResult(null, "导入失败: " + t);
             }
-            final String message = result;
+            final ApkCatalog.ImportResult result = imported;
             handler.post(() -> {
-                Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, result.message, Toast.LENGTH_SHORT).show();
                 refreshApps();
             });
         }, "dexvm-app-import").start();
@@ -1282,6 +1291,10 @@ public class MainActivity extends Activity {
 
     private void handleIntent(Intent intent) {
         if (intent == null) return;
+        if (ACTION_MCP_LAUNCH.equals(intent.getAction())) {
+            launchFromMcp(intent.getStringExtra(EXTRA_MCP_APK_NAME));
+            return;
+        }
         if (intent.getBooleanExtra("run_tls_selftest", false)) {
             String host = intent.getStringExtra("tls_host");
             runTlsSelfTest(host == null || host.isEmpty() ? "example.com" : host);
@@ -1289,6 +1302,17 @@ public class MainActivity extends Activity {
         }
         boolean zhihuAuto = intent.getBooleanExtra("run_exam", false);
         if (zhihuAuto) runExam();
+    }
+
+    private void launchFromMcp(String requestedName) {
+        if (requestedName == null || requestedName.isEmpty()) {
+            return;
+        }
+        File apk = new File(apkCatalog.appsDir(), new File(requestedName).getName());
+        if (!apk.isFile()) {
+            return;
+        }
+        openGuestApp(apkCatalog.entry(apk));
     }
 
     /** 知乎 M3 考卷：优先已导入的 zhihu apk；兼容旧 files/zhihu.apk。 */

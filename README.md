@@ -118,7 +118,7 @@ APK 自动兼容。下一步是扩大指令、Bionic、线程和真实业务页�
 | `app/src/main/cpp/bridge/` | UI 桥协议（ViewSnapshot/ViewPatch + DrawOps）、UI JNI |
 | `app/src/main/java/com/dexvm/host/` | 宿主入口、`UiBridgeMaterializer`、`PopupMenuBridge`/`ToastBridge`/`NotificationBridge`/`SensorBridge`/`TlsBridge`/`FontBridge` |
 | `runtime-libs/` | Guest boot classpath Java 源码（1805 个文件，其中 269 个 `android.*`），编译为 `runtime.dex` |
-| `target-app/` | 设备侧语义考卷 + UI 兼容考卷 app（36 个 fixture，见其 README） |
+| `target-app/` | 独立测试 APK，覆盖语义与 UI fixture；统一通过 MCP 导入后按普通 APK 启动 |
 | `docs/art-runtime-v2/` | 行为规格/实施手册（权威设计文档，15 篇） |
 | `tools/` | 各层测试入口脚本（host/device） |
 | `tests/`、`app/src/main/cpp/tests/` | C++ 冒烟测试与 fixture 源码 |
@@ -299,10 +299,10 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
 
 | 桥 | 目标 | 现状 |
 | --- | --- | --- |
-| 系统栏 | `WindowInsetsController.show/hide/Appearance` → 宿主系统栏 | `core/host_bridge.h` 的 `HostBridgeOps` 缝已定义，未接线 |
-| 无障碍 | 真实 enabled / touch exploration 状态、监听器注册 | 同上 |
+| 系统栏 / Insets | 宿主 Insets 快照、`getRootWindowInsets`、`requestApplyInsets`、listener、`fitsSystemWindows` | Insets 读取与回调已落地；`WindowInsetsController.show/hide/Appearance` 到宿主控制器仍未接线 |
+| 无障碍 | enabled / selected / activated / contentDescription / liveRegion / importance 状态 | 状态桥已落地；完整无障碍事件、探索与委派仍待接线 |
 | 输入法 | showSoftInput/hideSoftInput、编辑事件回灌 | 骨架已定，待接线 |
-| 动画资源管线 | XML 动画解析 + Choreographer 帧循环 + 属性回写 | 未实现 |
+| 动画资源管线 | XML/Java 属性动画、tween、帧动画、布局动画与 View 属性回写 | **已落地**；自定义 interpolator、PathMotion、`ofObject` 等高级面仍待补 |
 | TextureView/SurfaceTexture/Surface | 宿主对象代理、GL 帧回调、native 直通、lockCanvas | 未实现；PAG native 因此暂时被阻断 |
 | 宿主布局 | 物化后的真 View 自行 measure/layout，guest 不再算几何 | **已落地**：有 guest 绝对几何按 bounds 绝对布局，无几何节点宿主 measure/layout |
 
@@ -349,10 +349,11 @@ adb shell am start -n com.dexvm.host/.MainActivity
 ```
 
 启动 host 后点击「导入 APK」，选择 `target-app/build/outputs/apk/debug/target-app-debug.apk`。
-导入后点击应用网格中的「Minimal Android」，走普通 APK 生命周期、首帧和常驻会话链路。
+文件选择器只负责提供源文件，实际导入必须经过进程内 MCP HTTP `install_apk`。导入完成后
+点击应用网格中的「Minimal Android」，走普通 APK 生命周期、首帧和常驻会话链路。
 
 ```bash
-# 可重复的端到端测试：构建目标 APK -> SAF 导入 -> 点击应用 -> 首帧断言
+# 可重复的端到端测试：构建目标 APK -> MCP 上传/安装/启动 -> 首帧与 UI 回归
 tools/imported_apk_tests.sh
 ```
 
@@ -362,10 +363,18 @@ tools/imported_apk_tests.sh
 tools/host_tests.sh          # DEX/核心 VM/GC/JNI/协程/ClassLoader/APK/lifecycle/render 一条龙
 tools/render_tests.sh        # 首帧/traversal 专项
 tools/runtime_coverage_tests.sh
-tools/imported_apk_tests.sh  # 需要设备；独立构建 target-app 后通过 UI 导入并启动
+tools/imported_apk_tests.sh  # 需要设备；独立构建 target-app 后通过 MCP 导入并启动
 ```
 
 设备侧测试脚本在 `tools/*_tests.sh`（需要已连接设备/模拟器）。
+
+### 8.4 MCP
+
+Debug 宿主在应用进程内启动 `127.0.0.1:18765/mcp` HTTP MCP 服务。
+使用 `adb forward` 暴露给开发机后，可以调用 `install_apk`、`list_apks`、
+`launch_apk` 和 `remove_apk`。宿主 UI 和自动化测试的 APK 导入也都统一走该服务。
+安装链路及 Codex 注册方式见
+[MCP 文档](docs/mcp.md)。
 
 ---
 
@@ -402,13 +411,14 @@ tools/imported_apk_tests.sh  # 需要设备；独立构建 target-app 后通过 
    - 验收：断网冷启动后业务首页出现非空界面，`DexVmUiBridge: ... full nodes=N`
      且关键节点尺寸非 0。
 2. **HostBridgeOps 剩余面（P0）**
-   - 文字测量/字体度量已接线（`framework_font.cc` ↔ `FontBridge.java`）；
-     待接线 insets / accessibility / IME（`core/host_bridge.h` 缝）。
+   - 文字测量、Insets/listener、`fitsSystemWindows`、常见无障碍状态已接线；
+     待补完整 IME、系统栏控制器和无障碍事件/委派。
 3. **Surface/TextureView/GL 桥（P1）**
    - 宿主 Surface/SurfaceTexture 代理 + 帧回调 + native 直通；完成后移除
      `org.libpag.*` 临时阻断。
-4. **动画资源管线（P1）**
-   - AnimationUtils/XML 解析 → Choreographer 帧循环 → View 属性回写 → diff present。
+4. **高级动画语义（P1）**
+   - 常见 XML/Java 属性动画、tween、帧动画和布局动画已接线；
+     下一步补自定义 interpolator、PathMotion、`ofObject` 与复杂编排。
 5. **启动速度（P1）**
    - launch 期间派发 IdleHandler，消除 APM `LaunchIdleDispatcher` 的 6×15 s 等待。
 6. **清理与回归（P2）**
@@ -475,4 +485,4 @@ adb shell uiautomator dump /sdcard/ui.xml && adb pull /sdcard/ui.xml
 - 关键算法：[12-key-algorithms.md](docs/art-runtime-v2/12-key-algorithms.md)
 - 测试与验收：[13-diagnostics-tests-and-delivery.md](docs/art-runtime-v2/13-diagnostics-tests-and-delivery.md)
 - API 考纲：[14-implementation-api-checklist.md](docs/art-runtime-v2/14-implementation-api-checklist.md)
-- 设备考卷 app：[target-app/README.md](target-app/README.md)
+- 独立测试 APK：[target-app/README.md](target-app/README.md)

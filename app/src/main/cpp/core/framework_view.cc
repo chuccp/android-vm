@@ -821,12 +821,22 @@ std::map<VObject*, std::array<int32_t, 4>> g_view_next_focus;
 std::map<VObject*, ObjHeader*> g_view_focus_listener;
 std::map<VObject*, float> g_view_scale_x;
 std::map<VObject*, float> g_view_scale_y;
+std::map<VObject*, float> g_view_elevation;
+std::map<VObject*, float> g_view_translation_z;
 std::map<VObject*, bool> g_view_include_font_padding;
 std::map<VObject*, float> g_view_line_spacing_extra;
 std::map<VObject*, float> g_view_line_spacing_multiplier;
 std::map<VObject*, float> g_view_letter_spacing;
 std::map<VObject*, bool> g_view_clip_children;
 std::map<VObject*, bool> g_view_clip_to_padding;
+std::map<VObject*, bool> g_view_enabled;
+std::map<VObject*, bool> g_view_fits_system_windows;
+std::map<VObject*, int> g_view_important_for_accessibility;
+std::map<VObject*, int> g_view_accessibility_live_region;
+std::map<VObject*, VObject*> g_view_insets_listener;
+std::map<VObject*, VObject*> g_view_animation;
+std::map<VObject*, VObject*> g_view_layout_animation;
+std::map<VObject*, VObject*> g_view_layout_transition;
 VObject* g_focused_view = nullptr;
 }  // namespace
 
@@ -970,6 +980,14 @@ void SetViewScale(VObject* view, float x, float y) {
   g_view_scale_y[view] = y;
 }
 
+void SetViewScaleX(VObject* view, float x) {
+  if (view != nullptr) g_view_scale_x[view] = x;
+}
+
+void SetViewScaleY(VObject* view, float y) {
+  if (view != nullptr) g_view_scale_y[view] = y;
+}
+
 float GetViewScaleX(VObject* view) {
   auto found = g_view_scale_x.find(view);
   return found == g_view_scale_x.end() ? 1.0f : found->second;
@@ -978,6 +996,94 @@ float GetViewScaleX(VObject* view) {
 float GetViewScaleY(VObject* view) {
   auto found = g_view_scale_y.find(view);
   return found == g_view_scale_y.end() ? 1.0f : found->second;
+}
+
+void SetViewRotation(VObject* view, float degrees) {
+  if (view != nullptr) g_view_rotation[view] = degrees;
+}
+
+float GetViewRotation(VObject* view) {
+  auto found = g_view_rotation.find(view);
+  return found == g_view_rotation.end() ? 0.0f : found->second;
+}
+
+void SetViewElevation(VObject* view, float elevation) {
+  if (view != nullptr) g_view_elevation[view] = elevation;
+}
+
+float GetViewElevation(VObject* view) {
+  auto found = g_view_elevation.find(view);
+  return found == g_view_elevation.end() ? 0.0f : found->second;
+}
+
+void SetViewTranslationZ(VObject* view, float translationZ) {
+  if (view != nullptr) g_view_translation_z[view] = translationZ;
+}
+
+float GetViewTranslationZ(VObject* view) {
+  auto found = g_view_translation_z.find(view);
+  return found == g_view_translation_z.end() ? 0.0f : found->second;
+}
+
+bool IsViewSelected(VObject* view) {
+  auto found = g_view_selected.find(view);
+  return found != g_view_selected.end() && found->second != 0;
+}
+
+bool IsViewActivated(VObject* view) {
+  auto found = g_view_activated.find(view);
+  return found != g_view_activated.end() && found->second != 0;
+}
+
+bool IsViewEnabled(VObject* view) {
+  auto found = g_view_enabled.find(view);
+  return found == g_view_enabled.end() || found->second;
+}
+
+void SetViewEnabled(VObject* view, bool enabled) {
+  if (view != nullptr) g_view_enabled[view] = enabled;
+}
+
+bool GetViewFitsSystemWindows(VObject* view) {
+  auto found = g_view_fits_system_windows.find(view);
+  return found != g_view_fits_system_windows.end() && found->second;
+}
+
+void SetViewFitsSystemWindows(VObject* view, bool fits) {
+  if (view != nullptr) g_view_fits_system_windows[view] = fits;
+}
+
+void SetViewOnApplyWindowInsetsListener(VObject* view, VObject* listener) {
+  if (view != nullptr) g_view_insets_listener[view] = listener;
+}
+
+bool HasViewOnApplyWindowInsetsListener(VObject* view) {
+  auto found = g_view_insets_listener.find(view);
+  return found != g_view_insets_listener.end() && found->second != nullptr;
+}
+
+void SetViewImportantForAccessibility(VObject* view, int value) {
+  if (view != nullptr) g_view_important_for_accessibility[view] = value;
+}
+
+int GetViewImportantForAccessibility(VObject* view) {
+  auto found = g_view_important_for_accessibility.find(view);
+  return found == g_view_important_for_accessibility.end() ? 0 : found->second;
+}
+
+void SetViewAccessibilityLiveRegion(VObject* view, int value) {
+  if (view != nullptr) g_view_accessibility_live_region[view] = value;
+}
+
+int GetViewAccessibilityLiveRegion(VObject* view) {
+  auto found = g_view_accessibility_live_region.find(view);
+  return found == g_view_accessibility_live_region.end() ? 0 : found->second;
+}
+
+std::string GetViewContentDescriptionText(VObject* view) {
+  auto found = g_view_content_desc.find(view);
+  if (found == g_view_content_desc.end() || found->second == nullptr) return "";
+  return static_cast<VString*>(found->second)->ToModifiedUtf8();
 }
 
 void SetViewIncludeFontPadding(VObject* view, bool include) {
@@ -1048,13 +1154,105 @@ void ResetViewStateRegistries() {
   g_view_focus_listener.clear();
   g_view_scale_x.clear();
   g_view_scale_y.clear();
+  g_view_elevation.clear();
+  g_view_translation_z.clear();
   g_view_include_font_padding.clear();
   g_view_line_spacing_extra.clear();
   g_view_line_spacing_multiplier.clear();
   g_view_letter_spacing.clear();
   g_view_clip_children.clear();
   g_view_clip_to_padding.clear();
+  g_view_enabled.clear();
+  g_view_fits_system_windows.clear();
+  g_view_important_for_accessibility.clear();
+  g_view_accessibility_live_region.clear();
+  g_view_insets_listener.clear();
+  g_view_animation.clear();
+  g_view_layout_animation.clear();
+  g_view_layout_transition.clear();
   g_focused_view = nullptr;
+}
+
+Value ViewSetAnimation(VMState& state, VObject* self, const Value* args, size_t n,
+                       bool* ok) {
+  (void)state;
+  (void)n;
+  *ok = true;
+  g_view_animation[self] = reinterpret_cast<VObject*>(args[0].ref);
+  return Value{};
+}
+
+Value ViewGetAnimation(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+  (void)state;
+  *ok = true;
+  Value r{};
+  auto found = g_view_animation.find(self);
+  if (found != g_view_animation.end()) r.ref = found->second;
+  return r;
+}
+
+Value ViewStartAnimation(VMState& state, VObject* self, const Value* args, size_t n,
+                         bool* ok) {
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) return Value{};
+  VObject* animation = reinterpret_cast<VObject*>(args[0].ref);
+  g_view_animation[self] = animation;
+  Value argv[1] = {};
+  argv[0].ref = self;
+  CallVirtual(state, animation, "start", {"Landroid/view/View;"}, "V", argv, 1, nullptr);
+  RequestGuestLayout();
+  return Value{};
+}
+
+Value ViewClearAnimation(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  auto found = g_view_animation.find(self);
+  if (found != g_view_animation.end() && found->second != nullptr) {
+    CallVirtual(state, found->second, "cancel", {}, "V", nullptr, 0, nullptr);
+  }
+  g_view_animation.erase(self);
+  return Value{};
+}
+
+Value ViewGroupSetLayoutAnimation(VMState& state, VObject* self, const Value* args,
+                                  size_t n, bool* ok) {
+  (void)state;
+  (void)n;
+  *ok = true;
+  g_view_layout_animation[self] = reinterpret_cast<VObject*>(args[0].ref);
+  return Value{};
+}
+
+Value ViewGroupStartLayoutAnimation(VMState& state, VObject* self, const Value*,
+                                    size_t, bool* ok) {
+  *ok = true;
+  auto found = g_view_layout_animation.find(self);
+  if (found == g_view_layout_animation.end() || found->second == nullptr) return Value{};
+  Value argv[1] = {};
+  argv[0].ref = self;
+  CallVirtual(state, found->second, "start", {"Landroid/view/ViewGroup;"}, "V", argv, 1,
+              nullptr);
+  RequestGuestLayout();
+  return Value{};
+}
+
+Value ViewGroupSetLayoutTransition(VMState& state, VObject* self, const Value* args,
+                                   size_t n, bool* ok) {
+  (void)state;
+  (void)n;
+  *ok = true;
+  g_view_layout_transition[self] = reinterpret_cast<VObject*>(args[0].ref);
+  return Value{};
+}
+
+Value ViewGroupGetLayoutTransition(VMState& state, VObject* self, const Value*, size_t,
+                                   bool* ok) {
+  (void)state;
+  *ok = true;
+  Value r{};
+  auto found = g_view_layout_transition.find(self);
+  if (found != g_view_layout_transition.end()) r.ref = found->second;
+  return r;
 }
 
 Value ViewGroupIndexOfChild(VMState& state, VObject* self, const Value* args, size_t n,
@@ -1518,6 +1716,39 @@ Value ViewSetScrollY(VMState& state, VObject* self, const Value* args, size_t n,
     if (f != nullptr) SetIField(self, f->offset, args[0].i);
   }
   return Value{};
+}
+
+Value ViewScrollTo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n < 2) return Value{};
+  if (VField* x = FindInstanceField(self->klass, "mScrollX")) {
+    SetIField(self, x->offset, args[0].i);
+  }
+  if (VField* y = FindInstanceField(self->klass, "mScrollY")) {
+    SetIField(self, y->offset, args[1].i);
+  }
+  // AOSP scrollTo invalidates the view and requests drawing on the next frame.
+  MarkLayoutRequestedChain(self);
+  RequestGuestLayout();
+  return Value{};
+}
+
+Value ViewScrollBy(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n < 2) return Value{};
+  int32_t x = 0;
+  int32_t y = 0;
+  if (VField* xf = FindInstanceField(self->klass, "mScrollX")) {
+    x = GetIField(self, xf->offset);
+  }
+  if (VField* yf = FindInstanceField(self->klass, "mScrollY")) {
+    y = GetIField(self, yf->offset);
+  }
+  Value target[2];
+  target[0].i = x + args[0].i;
+  target[1].i = y + args[1].i;
+  return ViewScrollTo(state, self, target, 2, ok);
 }
 
 Value ViewRequestLayout(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -2514,6 +2745,132 @@ Value LPGetMarginEnd(VMState& state, VObject* self, const Value* args, size_t n,
     r.i = GetIField(self, f->offset);
   }
   return r;
+}
+
+Value ViewSetFitsSystemWindows(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)state;
+  *ok = true;
+  if (n >= 1) SetViewFitsSystemWindows(self, args[0].i != 0);
+  return Value{};
+}
+
+Value ViewGetFitsSystemWindows(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  result.i = GetViewFitsSystemWindows(self) ? 1 : 0;
+  return result;
+}
+
+Value ViewSetOnApplyWindowInsetsListener(VMState& state, VObject* self, const Value* args,
+                                         size_t n, bool* ok) {
+  *ok = true;
+  VObject* listener = n >= 1 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  SetViewOnApplyWindowInsetsListener(self, listener);
+  if (listener != nullptr && state.heap != nullptr) state.heap->Pin(listener);
+  return Value{};
+}
+
+Value ViewGetRootWindowInsets(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  VClass* klass = state.linker != nullptr
+                      ? state.linker->FindClass("Landroid/view/WindowInsets;")
+                      : nullptr;
+  if (klass == nullptr || !state.linker->InitializeClass(klass, &state)) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmInsets", "WindowInsets class unavailable");
+#endif
+    state.ClearException();
+    return result;
+  }
+  VObject* insets = state.linker->AllocObject(klass);
+  if (insets == nullptr) return result;
+  VMethod ctor_probe;
+  ctor_probe.name = "<init>";
+  ctor_probe.return_type = "V";
+  VMethod* ctor = klass->FindInterfaceImpl(&ctor_probe);
+  if (ctor == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmInsets", "WindowInsets ctor unavailable");
+#endif
+    return result;
+  }
+  Value call[1] = {};
+  call[0].ref = reinterpret_cast<ObjHeader*>(insets);
+  Value ignored{};
+  if (!InvokeMethod(state, ctor, call, 1, &ignored)) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmInsets", "WindowInsets ctor failed");
+#endif
+    state.ClearException();
+    return result;
+  }
+  result.ref = reinterpret_cast<ObjHeader*>(insets);
+  return result;
+}
+
+Value ViewRequestApplyInsets(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  auto found = g_view_insets_listener.find(self);
+  if (found == g_view_insets_listener.end() || found->second == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmInsets", "request without listener self=%p",
+                        static_cast<void*>(self));
+#endif
+    return Value{};
+  }
+  VObject* listener = found->second;
+  Value insets = ViewGetRootWindowInsets(state, self, nullptr, 0, ok);
+  if (!*ok || insets.ref == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmInsets", "request got null insets");
+#endif
+    return Value{};
+  }
+  Value call[2] = {};
+  call[0].ref = reinterpret_cast<ObjHeader*>(self);
+  call[1] = insets;
+  Value result{};
+  if (!CallVirtual(state, listener, "onApplyWindowInsets",
+                   {"Landroid/view/View;", "Landroid/view/WindowInsets;"},
+                   "Landroid/view/WindowInsets;", call, 2, &result)) {
+#if defined(__ANDROID__)
+    std::string exception = "unknown";
+    if (state.pending_exception != nullptr &&
+        state.pending_exception->klass != nullptr) {
+      exception = state.pending_exception->klass->descriptor;
+      for (VClass* k = state.pending_exception->klass; k != nullptr; k = k->super_class) {
+        for (const VField& field : k->instance_fields) {
+          if (field.name != "detailMessage") continue;
+          VString* message = reinterpret_cast<VString*>(
+              GetRefField(reinterpret_cast<VObject*>(state.pending_exception),
+                          field.offset));
+          if (message != nullptr) {
+            exception += ": ";
+            exception += message->ToModifiedUtf8();
+          }
+          break;
+        }
+      }
+    }
+    __android_log_print(ANDROID_LOG_WARN, "DexVmInsets", "listener dispatch failed %s",
+                        exception.c_str());
+#endif
+    state.ClearException();
+  }
+  return result;
 }
 
 // View.getWindowInsetsController()（API 30）：androidx WindowInsetsControllerCompat

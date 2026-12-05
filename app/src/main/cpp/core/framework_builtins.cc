@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -175,6 +176,127 @@ void SetArrRef(VArray* a, int32_t i, ObjHeader* v) {
 }
 
 namespace {
+int32_t ReadViewInt(VObject* view, const char* name) {
+  if (view == nullptr) return 0;
+  VField* field = FindInstanceField(view->klass, name);
+  return field != nullptr ? GetIField(view, field->offset) : 0;
+}
+
+void WriteViewInt(VObject* view, const char* name, int32_t value) {
+  if (view == nullptr) return;
+  VField* field = FindInstanceField(view->klass, name);
+  if (field != nullptr) SetIField(view, field->offset, value);
+}
+
+int32_t ScrollViewportExtent(VObject* view, bool horizontal) {
+  int32_t viewport = horizontal ? ReadViewInt(view, "mRight") - ReadViewInt(view, "mLeft")
+                                : ReadViewInt(view, "mBottom") - ReadViewInt(view, "mTop");
+  if (viewport <= 0) {
+    viewport = ReadViewInt(view, horizontal ? "mMeasuredWidth" : "mMeasuredHeight");
+  }
+  return std::max(0, viewport);
+}
+
+int32_t ScrollContentExtent(VObject* view, bool horizontal) {
+  int32_t extent = std::max(ScrollViewportExtent(view, horizontal),
+                            ReadViewInt(view, horizontal ? "mMeasuredWidth" : "mMeasuredHeight"));
+  VField* children_field = FindInstanceField(view->klass, "mChildren");
+  VArray* children = children_field != nullptr
+                         ? reinterpret_cast<VArray*>(GetRefField(view, children_field->offset))
+                         : nullptr;
+  if (children != nullptr) {
+    for (int32_t i = 0; i < children->length; ++i) {
+      VObject* child = reinterpret_cast<VObject*>(GetArrRef(children, i));
+      if (child == nullptr || ReadViewInt(child, "mVisibility") == 8) continue;
+      extent = std::max(extent, ReadViewInt(child, horizontal ? "mRight" : "mBottom"));
+      extent = std::max(
+          extent, ReadViewInt(child, horizontal ? "mMeasuredWidth" : "mMeasuredHeight"));
+    }
+  }
+  const char* trailing = horizontal ? "mPaddingRight" : "mPaddingBottom";
+  return std::max(0, extent + ReadViewInt(view, trailing));
+}
+
+int32_t MaximumScroll(VObject* view, bool horizontal) {
+  return std::max(0, ScrollContentExtent(view, horizontal) -
+                         ScrollViewportExtent(view, horizontal));
+}
+
+int32_t CurrentScroll(VObject* view, bool horizontal) {
+  return ReadViewInt(view, horizontal ? "mScrollX" : "mScrollY");
+}
+
+void SetContainerScroll(VObject* view, bool horizontal, int32_t target) {
+  target = std::clamp(target, 0, MaximumScroll(view, horizontal));
+  WriteViewInt(view, horizontal ? "mScrollX" : "mScrollY", target);
+}
+
+Value ScrollContainerTo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok,
+                        bool horizontal, bool by) {
+  *ok = true;
+  if (n < 2) return Value{};
+  int32_t target = horizontal ? args[0].i : args[1].i;
+  if (by) target += CurrentScroll(self, horizontal);
+  SetContainerScroll(self, horizontal, target);
+  const int32_t x = ReadViewInt(self, "mScrollX");
+  const int32_t y = ReadViewInt(self, "mScrollY");
+  Value scroll_args[2];
+  scroll_args[0].i = x;
+  scroll_args[1].i = y;
+  // State writes above use the same field path; invoke once more with the real state
+  // to request a traversal in this VM session.
+  return ViewScrollTo(state, self, scroll_args, 2, ok);
+}
+
+Value ScrollContainerFull(VMState& state, VObject* self, const Value* args, size_t n, bool* ok,
+                          bool horizontal) {
+  *ok = true;
+  if (n < 1) return Value{};
+  const int32_t direction = args[0].i;
+  const int32_t toward_end = horizontal ? 66 : 130;  // View.FOCUS_RIGHT / FOCUS_DOWN
+  const int32_t toward_start = horizontal ? 17 : 33; // View.FOCUS_LEFT / FOCUS_UP
+  if (direction != toward_end && direction != toward_start) {
+    return Value{};
+  }
+  const int32_t before = CurrentScroll(self, horizontal);
+  Value target_args[2];
+  target_args[0].i = horizontal ? (direction == toward_end ? MaximumScroll(self, true) : 0)
+                                : ReadViewInt(self, "mScrollX");
+  target_args[1].i = horizontal ? ReadViewInt(self, "mScrollY")
+                                : (direction == toward_end ? MaximumScroll(self, false) : 0);
+  ViewScrollTo(state, self, target_args, 2, ok);
+  Value result{};
+  result.i = CurrentScroll(self, horizontal) != before ? 1 : 0;
+  return result;
+}
+
+Value ScrollContainerPage(VMState& state, VObject* self, const Value* args, size_t n, bool* ok,
+                          bool horizontal) {
+  *ok = true;
+  if (n < 1) return Value{};
+  const int32_t direction = args[0].i;
+  const int32_t toward_end = horizontal ? 66 : 130;
+  const int32_t toward_start = horizontal ? 17 : 33;
+  if (direction != toward_end && direction != toward_start) {
+    return Value{};
+  }
+  const int32_t before = CurrentScroll(self, horizontal);
+  const int32_t step = std::max(1, ScrollViewportExtent(self, horizontal) * 9 / 10);
+  Value target_args[2];
+  target_args[0].i = horizontal
+                         ? std::clamp(before + (direction == toward_end ? step : -step), 0,
+                                      MaximumScroll(self, true))
+                         : ReadViewInt(self, "mScrollX");
+  target_args[1].i = horizontal
+                         ? ReadViewInt(self, "mScrollY")
+                         : std::clamp(before + (direction == toward_end ? step : -step), 0,
+                                      MaximumScroll(self, false));
+  ViewScrollTo(state, self, target_args, 2, ok);
+  Value result{};
+  result.i = CurrentScroll(self, horizontal) != before ? 1 : 0;
+  return result;
+}
+
 std::string Mutf8Arg(const Value& v) {
   if (v.ref == nullptr) return "";
   return static_cast<VString*>(v.ref)->ToModifiedUtf8();
@@ -2343,6 +2465,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(view, "getScrollY", {}, "I", pub, ViewGetScrollY);
     AddIntrinsicMethod(view, "setScrollX", {"I"}, "V", pub, ViewSetScrollX);
     AddIntrinsicMethod(view, "setScrollY", {"I"}, "V", pub, ViewSetScrollY);
+    AddIntrinsicMethod(view, "scrollTo", {"I", "I"}, "V", pub, ViewScrollTo);
+    AddIntrinsicMethod(view, "scrollBy", {"I", "I"}, "V", pub, ViewScrollBy);
     // 展示态侧表（AOSP View 属性面；实例布局无槽，走会话侧表）
     AddIntrinsicMethod(view, "setSelected", {"Z"}, "V", pub, ViewSetSelected);
     AddIntrinsicMethod(view, "isSelected", {}, "Z", pub, ViewIsSelected);
@@ -2350,6 +2474,13 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(view, "isActivated", {}, "Z", pub, ViewIsActivated);
     AddIntrinsicMethod(view, "setRotation", {"F"}, "V", pub, ViewSetRotation);
     AddIntrinsicMethod(view, "getRotation", {}, "F", pub, ViewGetRotation);
+    AddIntrinsicMethod(view, "startAnimation",
+                       {"Landroid/view/animation/Animation;"}, "V", pub, ViewStartAnimation);
+    AddIntrinsicMethod(view, "setAnimation",
+                       {"Landroid/view/animation/Animation;"}, "V", pub, ViewSetAnimation);
+    AddIntrinsicMethod(view, "getAnimation", {}, "Landroid/view/animation/Animation;", pub,
+                       ViewGetAnimation);
+    AddIntrinsicMethod(view, "clearAnimation", {}, "V", pub, ViewClearAnimation);
     AddIntrinsicMethod(view, "setContentDescription", {"Ljava/lang/CharSequence;"}, "V", pub,
                        ViewSetContentDescription);
     AddIntrinsicMethod(view, "getContentDescription", {}, "Ljava/lang/CharSequence;", pub,
@@ -2422,7 +2553,7 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     {
       const char* kVoidBoolSetters[] = {
           "setFocusable", "setFocusableInTouchMode", "setClickable", "setLongClickable",
-          "setEnabled", "setSoundEffectsEnabled", "setHapticFeedbackEnabled", "setSaveEnabled",
+          "setSoundEffectsEnabled", "setHapticFeedbackEnabled", "setSaveEnabled",
           "setSaveFromParentEnabled", "setFilterTouchesWhenObscured",
           "setDuplicateParentStateEnabled", "setNestedScrollingEnabled", "setKeepScreenOn",
           "setDrawingCacheEnabled", "setClipToOutline", "setHovered", "setPressed",
@@ -2431,24 +2562,65 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
       for (const char* name : kVoidBoolSetters) {
         AddIntrinsicMethod(view, name, {"Z"}, "V", pub, NoOp);
       }
-      AddIntrinsicMethod(view, "isEnabled", {}, "Z", pub, ReturnTrue);  // 默认可用
+      auto set_enabled = [](VMState& st, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+        (void)st; (void)n; *ok = true;
+        SetViewEnabled(self, args[0].i != 0);
+        return Value{};
+      };
+      auto is_enabled = [](VMState& st, VObject* self, const Value*, size_t, bool* ok) {
+        (void)st; *ok = true; Value r{}; r.i = IsViewEnabled(self) ? 1 : 0; return r;
+      };
+      AddIntrinsicMethod(view, "setEnabled", {"Z"}, "V", pub, set_enabled);
+      AddIntrinsicMethod(view, "isEnabled", {}, "Z", pub, is_enabled);
       const char* kBoolGetters[] = {"isClickable", "isLongClickable", "isPressed",
                                     "isSoundEffectsEnabled", "isHapticFeedbackEnabled",
                                     "isSaveEnabled", "isNestedScrollingEnabled", "isKeepScreenOn",
                                     "isDrawingCacheEnabled", "isClipToOutline", "isHovered",
-                                    "getFilterTouchesWhenObscured", "getFitsSystemWindows",
+                                    "getFilterTouchesWhenObscured",
                                     "isDuplicateParentStateEnabled"};
       for (const char* name : kBoolGetters) {
         AddIntrinsicMethod(view, name, {}, "Z", pub, ReturnZeroInt);
       }
-      AddIntrinsicMethod(view, "setFitsSystemWindows", {"Z"}, "V", pub, NoOp);
+      AddIntrinsicMethod(view, "setFitsSystemWindows", {"Z"}, "V", pub,
+                         ViewSetFitsSystemWindows);
+      AddIntrinsicMethod(view, "getFitsSystemWindows", {}, "Z", pub,
+                         ViewGetFitsSystemWindows);
       // 无障碍/Autofill/工具提示等单参组（属性面空转，getter 缺省）
-      AddIntrinsicMethod(view, "setImportantForAccessibility", {"I"}, "V", pub, NoOp);
-      AddIntrinsicMethod(view, "getImportantForAccessibility", {}, "I", pub, ReturnZeroInt);
+      auto set_accessibility_importance = [](VMState& st, VObject* self,
+                                              const Value* args, size_t n, bool* ok) {
+        (void)st; (void)n; *ok = true;
+        SetViewImportantForAccessibility(self, args[0].i);
+        return Value{};
+      };
+      auto get_accessibility_importance = [](VMState& st, VObject* self, const Value*,
+                                              size_t, bool* ok) {
+        (void)st; *ok = true; Value r{};
+        r.i = GetViewImportantForAccessibility(self);
+        return r;
+      };
+      auto set_live_region = [](VMState& st, VObject* self, const Value* args,
+                                size_t n, bool* ok) {
+        (void)st; (void)n; *ok = true;
+        SetViewAccessibilityLiveRegion(self, args[0].i);
+        return Value{};
+      };
+      auto get_live_region = [](VMState& st, VObject* self, const Value*, size_t,
+                                bool* ok) {
+        (void)st; *ok = true; Value r{};
+        r.i = GetViewAccessibilityLiveRegion(self);
+        return r;
+      };
+      AddIntrinsicMethod(view, "setImportantForAccessibility", {"I"}, "V", pub,
+                         set_accessibility_importance);
+      AddIntrinsicMethod(view, "getImportantForAccessibility", {}, "I", pub,
+                         get_accessibility_importance);
       AddIntrinsicMethod(view, "setAccessibilityDelegate",
                          {"Landroid/view/View$AccessibilityDelegate;"}, "V", pub, NoOp);
-      AddIntrinsicMethod(view, "setAccessibilityLiveRegion", {"I"}, "V", pub, NoOp);
-      AddIntrinsicMethod(view, "getAccessibilityLiveRegion", {}, "I", pub, ReturnZeroInt);
+      AddIntrinsicMethod(view, "setAccessibilityLiveRegion", {"I"}, "V", pub,
+                         set_live_region);
+      AddIntrinsicMethod(view, "getAccessibilityLiveRegion", {}, "I", pub,
+                         get_live_region);
       AddIntrinsicMethod(view, "announceForAccessibility", {"Ljava/lang/CharSequence;"}, "V",
                          pub, NoOp);
       AddIntrinsicMethod(view, "sendAccessibilityEvent", {"I"}, "V", pub, NoOp);
@@ -2464,17 +2636,66 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(view, "getImportantForAutofill", {}, "I", pub, ReturnZeroInt);
       AddIntrinsicMethod(view, "setLabelFor", {"I"}, "V", pub, NoOp);
       AddIntrinsicMethod(view, "getLabelFor", {}, "I", pub, ReturnZeroInt);
-      const char* kFloatSetters[] = {"setElevation", "setTranslationZ", "setZ", "setRotationX",
-                                     "setRotationY", "setScaleX", "setScaleY", "setPivotX",
+      const char* kFloatSetters[] = {"setRotationX", "setRotationY", "setPivotX",
                                      "setPivotY", "setCameraDistance"};
       for (const char* name : kFloatSetters) {
         AddIntrinsicMethod(view, name, {"F"}, "V", pub, NoOp);
       }
-      auto return_one_float = [](VMState& st, VObject*, const Value*, size_t, bool* ok) {
+      auto set_scale_x = [](VMState& st, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+        (void)st; (void)n; *ok = true; SetViewScaleX(self, args[0].f); return Value{};
+      };
+      auto set_scale_y = [](VMState& st, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+        (void)st; (void)n; *ok = true; SetViewScaleY(self, args[0].f); return Value{};
+      };
+      auto set_elevation = [](VMState& st, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+        (void)st; (void)n; *ok = true; SetViewElevation(self, args[0].f); return Value{};
+      };
+      auto set_translation_z = [](VMState& st, VObject* self, const Value* args, size_t n,
+                                  bool* ok) {
+        (void)st; (void)n; *ok = true; SetViewTranslationZ(self, args[0].f); return Value{};
+      };
+      auto set_z = [](VMState& st, VObject* self, const Value* args, size_t n,
+                      bool* ok) {
+        (void)st; (void)n; *ok = true; SetViewTranslationZ(self, args[0].f); return Value{};
+      };
+      AddIntrinsicMethod(view, "setScaleX", {"F"}, "V", pub, set_scale_x);
+      AddIntrinsicMethod(view, "setScaleY", {"F"}, "V", pub, set_scale_y);
+      AddIntrinsicMethod(view, "setElevation", {"F"}, "V", pub, set_elevation);
+      AddIntrinsicMethod(view, "setTranslationZ", {"F"}, "V", pub, set_translation_z);
+      AddIntrinsicMethod(view, "setZ", {"F"}, "V", pub, set_z);
+      auto return_scale_x = [](VMState& st, VObject* self, const Value*, size_t, bool* ok) {
         (void)st;
         *ok = true;
         Value r{};
-        r.f = 1.0f;  // 默认缩放 1.0
+        r.f = GetViewScaleX(self);
+        return r;
+      };
+      auto return_scale_y = [](VMState& st, VObject* self, const Value*, size_t, bool* ok) {
+        (void)st;
+        *ok = true;
+        Value r{};
+        r.f = GetViewScaleY(self);
+        return r;
+      };
+      auto return_translation_x = [](VMState& st, VObject* self, const Value*, size_t,
+                                     bool* ok) {
+        (void)st;
+        *ok = true;
+        Value r{};
+        VField* field = FindInstanceField(self->klass, "mTranslationX");
+        if (field != nullptr) r.f = GetFField(self, field->offset);
+        return r;
+      };
+      auto return_translation_y = [](VMState& st, VObject* self, const Value*, size_t,
+                                     bool* ok) {
+        (void)st;
+        *ok = true;
+        Value r{};
+        VField* field = FindInstanceField(self->klass, "mTranslationY");
+        if (field != nullptr) r.f = GetFField(self, field->offset);
         return r;
       };
       auto return_zero_float = [](VMState& st, VObject*, const Value*, size_t, bool* ok) {
@@ -2482,14 +2703,30 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
         *ok = true;
         return Value{};
       };
-      AddIntrinsicMethod(view, "getScaleX", {}, "F", pub, return_one_float);
-      AddIntrinsicMethod(view, "getScaleY", {}, "F", pub, return_one_float);
-      const char* kFloatZeroGetters[] = {"getElevation", "getTranslationZ", "getZ",
-                                         "getRotationX", "getRotationY", "getPivotX",
+      AddIntrinsicMethod(view, "getScaleX", {}, "F", pub, return_scale_x);
+      AddIntrinsicMethod(view, "getScaleY", {}, "F", pub, return_scale_y);
+      AddIntrinsicMethod(view, "getTranslationX", {}, "F", pub, return_translation_x);
+      AddIntrinsicMethod(view, "getTranslationY", {}, "F", pub, return_translation_y);
+      const char* kFloatZeroGetters[] = {"getRotationX", "getRotationY", "getPivotX",
                                          "getPivotY", "getCameraDistance"};
       for (const char* name : kFloatZeroGetters) {
         AddIntrinsicMethod(view, name, {}, "F", pub, return_zero_float);
       }
+      auto get_elevation = [](VMState& st, VObject* self, const Value*, size_t, bool* ok) {
+        (void)st; *ok = true; Value r{}; r.f = GetViewElevation(self); return r;
+      };
+      auto get_translation_z = [](VMState& st, VObject* self, const Value*, size_t,
+                                  bool* ok) {
+        (void)st; *ok = true; Value r{}; r.f = GetViewTranslationZ(self); return r;
+      };
+      auto get_z = [](VMState& st, VObject* self, const Value*, size_t, bool* ok) {
+        (void)st; *ok = true; Value r{};
+        r.f = GetViewElevation(self) + GetViewTranslationZ(self);
+        return r;
+      };
+      AddIntrinsicMethod(view, "getElevation", {}, "F", pub, get_elevation);
+      AddIntrinsicMethod(view, "getTranslationZ", {}, "F", pub, get_translation_z);
+      AddIntrinsicMethod(view, "getZ", {}, "F", pub, get_z);
     }
 
     // RTL/布局方向面（AOSP View：LTR 默认，无 RTL 资源覆盖）
@@ -2823,14 +3060,15 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(view, "removeOnAttachStateChangeListener",
                        {"Landroid/view/View$OnAttachStateChangeListener;"}, "V", pub, NoOp);
     AddIntrinsicMethod(view, "setOnApplyWindowInsetsListener",
-                       {"Landroid/view/View$OnApplyWindowInsetsListener;"}, "V", pub, NoOp);
-    AddIntrinsicMethod(view, "requestApplyInsets", {}, "V", pub, NoOp);
+                       {"Landroid/view/View$OnApplyWindowInsetsListener;"}, "V", pub,
+                       ViewSetOnApplyWindowInsetsListener);
+    AddIntrinsicMethod(view, "requestApplyInsets", {}, "V", pub, ViewRequestApplyInsets);
     // 滚动条动画面（ScrollView/ViewGroup 滚动路径调用；VM 无滚动条，恒 true）
     AddIntrinsicMethod(view, "awakenScrollBars", {}, "Z", pub, ReturnTrue);
     AddIntrinsicMethod(view, "awakenScrollBars", {"I"}, "Z", pub, ReturnTrue);
     AddIntrinsicMethod(view, "awakenScrollBars", {"I", "Z"}, "Z", pub, ReturnTrue);
     AddIntrinsicMethod(view, "getRootWindowInsets", {}, "Landroid/view/WindowInsets;", pub,
-                       ReturnNull);
+                       ViewGetRootWindowInsets);
     // API 30 WindowInsetsController 面（androidx Impl30 直接调用，恒非 null）
     AddIntrinsicMethod(view, "getWindowInsetsController", {},
                        "Landroid/view/WindowInsetsController;", pub,
@@ -2920,13 +3158,15 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(view_group, "setClipToPadding", {"Z"}, "V", pub, VGSetClipToPadding);
     AddIntrinsicMethod(view_group, "getClipToPadding", {}, "Z", pub, VGGetClipToPadding);
     AddIntrinsicMethod(view_group, "setLayoutAnimation", {"Landroid/view/animation/LayoutAnimationController;"},
-                       "V", pub, NoOp);
-    AddIntrinsicMethod(view_group, "startLayoutAnimation", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(view_group, "scheduleLayoutAnimation", {}, "V", pub, NoOp);
+                       "V", pub, ViewGroupSetLayoutAnimation);
+    AddIntrinsicMethod(view_group, "startLayoutAnimation", {}, "V", pub,
+                       ViewGroupStartLayoutAnimation);
+    AddIntrinsicMethod(view_group, "scheduleLayoutAnimation", {}, "V", pub,
+                       ViewGroupStartLayoutAnimation);
     AddIntrinsicMethod(view_group, "setLayoutTransition", {"Landroid/animation/LayoutTransition;"},
-                       "V", pub, NoOp);
+                       "V", pub, ViewGroupSetLayoutTransition);
     AddIntrinsicMethod(view_group, "getLayoutTransition", {}, "Landroid/animation/LayoutTransition;",
-                       pub, ReturnNull);
+                       pub, ViewGroupGetLayoutTransition);
     AddIntrinsicMethod(view_group, "setTransitioning", {"Z"}, "V", pub, NoOp);
     AddIntrinsicMethod(view_group, "setAddStatesFromChildren", {"Z"}, "V", pub, NoOp);
     AddIntrinsicMethod(view_group, "addStatesFromChildren", {}, "Z", pub, ReturnZeroInt);
@@ -3157,9 +3397,31 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
                          ctor, ViewInit);
       AddIntrinsicMethod(hscroll, "setFillViewport", {"Z"}, "V", pub, NoOp);
       AddIntrinsicMethod(hscroll, "setSmoothScrollingEnabled", {"Z"}, "V", pub, NoOp);
-      AddIntrinsicMethod(hscroll, "smoothScrollTo", {"I", "I"}, "V", pub, NoOp);
-      AddIntrinsicMethod(hscroll, "smoothScrollBy", {"I", "I"}, "V", pub, NoOp);
-      AddIntrinsicMethod(hscroll, "fullScroll", {"I"}, "Z", pub, ReturnZeroInt);
+      AddIntrinsicMethod(
+          hscroll, "scrollTo", {"I", "I"}, "V", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ViewScrollTo(state, self, args, n, ok);
+          });
+      AddIntrinsicMethod(
+          hscroll, "smoothScrollTo", {"I", "I"}, "V", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerTo(state, self, args, n, ok, true, false);
+          });
+      AddIntrinsicMethod(
+          hscroll, "smoothScrollBy", {"I", "I"}, "V", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerTo(state, self, args, n, ok, true, true);
+          });
+      AddIntrinsicMethod(
+          hscroll, "fullScroll", {"I"}, "Z", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerFull(state, self, args, n, ok, true);
+          });
+      AddIntrinsicMethod(
+          hscroll, "pageScroll", {"I"}, "Z", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerPage(state, self, args, n, ok, true);
+          });
       AddIntrinsicMethod(hscroll, "arrowScroll", {"I"}, "Z", pub, ReturnZeroInt);
       AddIntrinsicMethod(hscroll, "pageScroll", {"I"}, "Z", pub, ReturnZeroInt);
       AddIntrinsicMethod(hscroll, "getMaxScrollAmount", {}, "I", pub, ReturnZeroInt);
@@ -3314,6 +3576,31 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(scroll_view, "<init>",
                          {"Landroid/content/Context;", "Landroid/util/AttributeSet;", "I"}, "V",
                          ctor, ViewInit);
+      AddIntrinsicMethod(
+          scroll_view, "scrollTo", {"I", "I"}, "V", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ViewScrollTo(state, self, args, n, ok);
+          });
+      AddIntrinsicMethod(
+          scroll_view, "smoothScrollTo", {"I", "I"}, "V", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerTo(state, self, args, n, ok, false, false);
+          });
+      AddIntrinsicMethod(
+          scroll_view, "smoothScrollBy", {"I", "I"}, "V", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerTo(state, self, args, n, ok, false, true);
+          });
+      AddIntrinsicMethod(
+          scroll_view, "fullScroll", {"I"}, "Z", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerFull(state, self, args, n, ok, false);
+          });
+      AddIntrinsicMethod(
+          scroll_view, "pageScroll", {"I"}, "Z", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerPage(state, self, args, n, ok, false);
+          });
     }
   }
 

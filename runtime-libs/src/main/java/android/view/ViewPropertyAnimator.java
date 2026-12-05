@@ -1,17 +1,57 @@
 package android.view;
 
 import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.TimeInterpolator;
+import android.animation.ValueAnimator;
 
 /**
- * 视图属性动画（AOSP android.view.ViewPropertyAnimator 公开面；§31.7 C 档 lib
- * 骨架——链式 setter 面；动画执行归桥接渲染层，本面链式语义 + 监听器登记）。
+ * View property animator backed by the guest ValueAnimator frame pump.
  */
 public class ViewPropertyAnimator {
-
-    // 无参面保留给 VM 旧构造路径；绑定 View 后链式 setter 即时落到目标值
-    // （VM 无帧泵：动画语义按"立即到达终态"近似，避免停在动画起始偏移）。
     private final View mView;
+
+    private long mDuration = -1L;
+    private long mStartDelay = -1L;
+    private TimeInterpolator mInterpolator;
+    private Animator.AnimatorListener mListener;
+    private ValueAnimator.AnimatorUpdateListener mUpdateListener;
+    private Runnable mStartAction;
+    private Runnable mEndAction;
+    private ValueAnimator mAnimator;
+
+    private boolean mHasAlpha;
+    private boolean mHasTranslationX;
+    private boolean mHasTranslationY;
+    private boolean mHasTranslationZ;
+    private boolean mHasScaleX;
+    private boolean mHasScaleY;
+    private boolean mHasRotation;
+    private boolean mHasRotationX;
+    private boolean mHasRotationY;
+    private boolean mHasZ;
+
+    private float mAlpha;
+    private float mTranslationX;
+    private float mTranslationY;
+    private float mTranslationZ;
+    private float mScaleX;
+    private float mScaleY;
+    private float mRotation;
+    private float mRotationX;
+    private float mRotationY;
+    private float mZ;
+
+    private float mStartAlpha;
+    private float mStartTranslationX;
+    private float mStartTranslationY;
+    private float mStartTranslationZ;
+    private float mStartScaleX;
+    private float mStartScaleY;
+    private float mStartRotation;
+    private float mStartRotationX;
+    private float mStartRotationY;
+    private float mStartZ;
 
     public ViewPropertyAnimator() {
         this(null);
@@ -20,9 +60,6 @@ public class ViewPropertyAnimator {
     public ViewPropertyAnimator(View view) {
         this.mView = view;
     }
-
-    private long mDuration = -1;
-    private long mStartDelay = -1;
 
     public ViewPropertyAnimator setDuration(long duration) {
         this.mDuration = duration;
@@ -43,18 +80,22 @@ public class ViewPropertyAnimator {
     }
 
     public ViewPropertyAnimator setInterpolator(TimeInterpolator value) {
+        this.mInterpolator = value;
         return this;
     }
 
     public ViewPropertyAnimator setListener(Animator.AnimatorListener listener) {
+        this.mListener = listener;
         return this;
     }
 
     public ViewPropertyAnimator withEndAction(Runnable runnable) {
+        this.mEndAction = runnable;
         return this;
     }
 
     public ViewPropertyAnimator withStartAction(Runnable runnable) {
+        this.mStartAction = runnable;
         return this;
     }
 
@@ -63,68 +104,159 @@ public class ViewPropertyAnimator {
     }
 
     public ViewPropertyAnimator setUpdateListener(
-            android.animation.ValueAnimator.AnimatorUpdateListener listener) {
+            ValueAnimator.AnimatorUpdateListener listener) {
+        this.mUpdateListener = listener;
         return this;
     }
 
     public ViewPropertyAnimator alpha(float value) {
-        if (mView != null) mView.setAlpha(value);
+        mHasAlpha = true;
+        mAlpha = value;
         return this;
     }
 
     public ViewPropertyAnimator translationX(float value) {
-        if (mView != null) mView.setTranslationX(value);
+        mHasTranslationX = true;
+        mTranslationX = value;
         return this;
     }
 
     public ViewPropertyAnimator translationY(float value) {
-        if (mView != null) mView.setTranslationY(value);
+        mHasTranslationY = true;
+        mTranslationY = value;
         return this;
     }
 
     public ViewPropertyAnimator translationZ(float value) {
+        mHasTranslationZ = true;
+        mTranslationZ = value;
         return this;
     }
 
     public ViewPropertyAnimator scaleX(float value) {
-        if (mView != null) mView.setScaleX(value);
+        mHasScaleX = true;
+        mScaleX = value;
         return this;
     }
 
     public ViewPropertyAnimator scaleY(float value) {
-        if (mView != null) mView.setScaleY(value);
+        mHasScaleY = true;
+        mScaleY = value;
         return this;
     }
 
     public ViewPropertyAnimator rotation(float value) {
+        mHasRotation = true;
+        mRotation = value;
         return this;
     }
 
     public ViewPropertyAnimator rotationX(float value) {
+        mHasRotationX = true;
+        mRotationX = value;
         return this;
     }
 
     public ViewPropertyAnimator rotationY(float value) {
+        mHasRotationY = true;
+        mRotationY = value;
         return this;
     }
 
     public ViewPropertyAnimator x(float value) {
-        if (mView != null) mView.setTranslationX(value - mView.getLeft());
-        return this;
+        return translationX(mView != null ? value - mView.getLeft() : value);
     }
 
     public ViewPropertyAnimator y(float value) {
-        if (mView != null) mView.setTranslationY(value - mView.getTop());
-        return this;
+        return translationY(mView != null ? value - mView.getTop() : value);
     }
 
     public ViewPropertyAnimator z(float value) {
+        mHasZ = true;
+        mZ = value;
         return this;
     }
 
     public void start() {
+        if (mView == null) {
+            return;
+        }
+        cancel();
+        captureStartValues();
+        mAnimator = ValueAnimator.ofFloat(0f, 1f);
+        mAnimator.setDuration(mDuration >= 0L ? mDuration : 300L);
+        mAnimator.setStartDelay(mStartDelay > 0L ? mStartDelay : 0L);
+        mAnimator.setInterpolator(mInterpolator);
+        if (mListener != null) {
+            mAnimator.addListener(mListener);
+        }
+        mAnimator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationStart(Animator animation) {
+                if (mStartAction != null) {
+                    mStartAction.run();
+                }
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (mEndAction != null) {
+                    mEndAction.run();
+                }
+            }
+        });
+        mAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                applyFraction(animation.getAnimatedFraction());
+                if (mUpdateListener != null) {
+                    mUpdateListener.onAnimationUpdate(animation);
+                }
+            }
+        });
+        mAnimator.start();
     }
 
     public void cancel() {
+        if (mAnimator != null) {
+            mAnimator.cancel();
+            mAnimator = null;
+        }
+    }
+
+    private void captureStartValues() {
+        mStartAlpha = mView.getAlpha();
+        mStartTranslationX = mView.getTranslationX();
+        mStartTranslationY = mView.getTranslationY();
+        mStartTranslationZ = mView.getTranslationZ();
+        mStartScaleX = mView.getScaleX();
+        mStartScaleY = mView.getScaleY();
+        mStartRotation = mView.getRotation();
+        mStartRotationX = mView.getRotationX();
+        mStartRotationY = mView.getRotationY();
+        mStartZ = mView.getZ();
+    }
+
+    private void applyFraction(float fraction) {
+        if (mHasAlpha) mView.setAlpha(lerp(mStartAlpha, mAlpha, fraction));
+        if (mHasTranslationX) {
+            mView.setTranslationX(lerp(mStartTranslationX, mTranslationX, fraction));
+        }
+        if (mHasTranslationY) {
+            mView.setTranslationY(lerp(mStartTranslationY, mTranslationY, fraction));
+        }
+        if (mHasTranslationZ) {
+            mView.setTranslationZ(lerp(mStartTranslationZ, mTranslationZ, fraction));
+        }
+        if (mHasScaleX) mView.setScaleX(lerp(mStartScaleX, mScaleX, fraction));
+        if (mHasScaleY) mView.setScaleY(lerp(mStartScaleY, mScaleY, fraction));
+        if (mHasRotation) mView.setRotation(lerp(mStartRotation, mRotation, fraction));
+        if (mHasRotationX) mView.setRotationX(lerp(mStartRotationX, mRotationX, fraction));
+        if (mHasRotationY) mView.setRotationY(lerp(mStartRotationY, mRotationY, fraction));
+        if (mHasZ) mView.setZ(lerp(mStartZ, mZ, fraction));
+    }
+
+    private static float lerp(float start, float end, float fraction) {
+        return start + (end - start) * fraction;
     }
 }

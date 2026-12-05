@@ -1,10 +1,6 @@
 package com.dexvm.host;
 
 import android.content.Context;
-import android.database.Cursor;
-import android.net.Uri;
-import android.provider.OpenableColumns;
-
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -14,8 +10,18 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
-/** Persisted APK catalog and SAF import boundary. */
+/** Persisted APK catalog; writes are entered by the local MCP install tool. */
 final class ApkCatalog {
+    static final class ImportResult {
+        final File file;
+        final String message;
+
+        ImportResult(File file, String message) {
+            this.file = file;
+            this.message = message;
+        }
+    }
+
     private final Context context;
 
     ApkCatalog(Context context) {
@@ -37,21 +43,20 @@ final class ApkCatalog {
         return result;
     }
 
-    String importFromUri(Uri uri) {
-        String display = "imported.apk";
-        try {
-            try (Cursor cursor = context.getContentResolver()
-                    .query(uri, null, null, null, null)) {
-                if (cursor != null && cursor.moveToFirst()) {
-                    int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                    if (index >= 0) {
-                        String name = cursor.getString(index);
-                        if (name != null && !name.isEmpty()) display = name;
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
+    ImportResult importFromFile(File source, String displayName) {
+        if (source == null || !source.isFile()) {
+            return new ImportResult(null, "导入失败: 文件不存在");
         }
+        String display = displayName;
+        if (display == null || display.isEmpty()) display = source.getName();
+        try (InputStream in = new java.io.FileInputStream(source)) {
+            return importStream(in, display);
+        } catch (Throwable t) {
+            return new ImportResult(null, "导入失败: " + t);
+        }
+    }
+
+    private ImportResult importStream(InputStream in, String display) {
         String base = display.replaceAll("[^A-Za-z0-9._-]", "_");
         if (!base.toLowerCase(Locale.ROOT).endsWith(".apk")) base += ".apk";
         File output = new File(appsDir(), base);
@@ -61,17 +66,20 @@ final class ApkCatalog {
                     base.replaceFirst("\\.apk$", "") + "-" + suffix + ".apk");
             suffix++;
         }
-        try (InputStream in = context.getContentResolver().openInputStream(uri);
-             OutputStream out = new FileOutputStream(output)) {
-            if (in == null) return "导入失败: 无法读取文件";
+        try (OutputStream out = new FileOutputStream(output)) {
+            if (in == null) return new ImportResult(null, "导入失败: 无法读取文件");
             byte[] buffer = new byte[64 * 1024];
             int count;
             while ((count = in.read(buffer)) > 0) out.write(buffer, 0, count);
-            return "已导入 " + output.getName();
+            return new ImportResult(output, "已导入 " + output.getName());
         } catch (Throwable t) {
             output.delete();
-            return "导入失败: " + t;
+            return new ImportResult(null, "导入失败: " + t);
         }
+    }
+
+    ApkEntry entry(File apk) {
+        return describe(apk);
     }
 
     File findByNamePart(String part) {

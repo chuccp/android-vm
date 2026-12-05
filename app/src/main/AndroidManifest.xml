@@ -11,7 +11,8 @@
 
     <application
         android:label="DexVM Host"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:networkSecurityConfig="@xml/network_security_config">
 
         <activity
             android:name=".MainActivity"
@@ -22,6 +23,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".McpServerService"
+            android:exported="false"
+            android:stopWithTask="false" />
 
     </application>
 

@@ -19,6 +19,9 @@ public class ValueAnimator extends Animator {
     public static final int INFINITE = -1;
 
     private static final long FRAME_DELAY_MS = 16L;
+    private static final int VALUE_FLOAT = 0;
+    private static final int VALUE_ARGB = 1;
+    private static final int VALUE_OBJECT = 2;
 
     public interface AnimatorUpdateListener {
         void onAnimationUpdate(ValueAnimator animation);
@@ -41,6 +44,10 @@ public class ValueAnimator extends Animator {
     };
 
     private float[] mValues;
+    private int[] mIntValues;
+    private Object[] mObjectValues;
+    private TypeEvaluator mEvaluator;
+    private int mValueMode = VALUE_FLOAT;
     private Object mAnimatedValue;
     private long mDuration = 300L;
     private long mStartDelay;
@@ -58,12 +65,14 @@ public class ValueAnimator extends Animator {
 
     public static ValueAnimator ofFloat(float... values) {
         ValueAnimator a = new ValueAnimator();
+        a.mValueMode = VALUE_FLOAT;
         a.setValues(values);
         return a;
     }
 
     public static ValueAnimator ofInt(int... values) {
         ValueAnimator a = new ValueAnimator();
+        a.mValueMode = VALUE_FLOAT;
         if (values == null) {
             a.setValues();
         } else {
@@ -77,10 +86,22 @@ public class ValueAnimator extends Animator {
     }
 
     public static ValueAnimator ofObject(TypeEvaluator evaluator, Object... values) {
-        return new ValueAnimator();
+        ValueAnimator a = new ValueAnimator();
+        a.mValueMode = VALUE_OBJECT;
+        a.mEvaluator = evaluator;
+        a.mObjectValues = values;
+        return a;
+    }
+
+    public static ValueAnimator ofArgb(int... values) {
+        ValueAnimator a = new ValueAnimator();
+        a.mValueMode = VALUE_ARGB;
+        a.mIntValues = values;
+        return a;
     }
 
     public void setValues(float... values) {
+        mValueMode = VALUE_FLOAT;
         mValues = values;
     }
 
@@ -290,6 +311,25 @@ public class ValueAnimator extends Animator {
     }
 
     private Object valueAt(float fraction) {
+        if (mValueMode == VALUE_ARGB && mIntValues != null && mIntValues.length > 0) {
+            if (mIntValues.length == 1) return mIntValues[0];
+            float scaled = fraction * (mIntValues.length - 1);
+            int index = (int) scaled;
+            if (index >= mIntValues.length - 1) return mIntValues[mIntValues.length - 1];
+            return interpolateColor(mIntValues[index], mIntValues[index + 1],
+                    scaled - index);
+        }
+        if (mValueMode == VALUE_OBJECT && mObjectValues != null
+                && mObjectValues.length > 0 && mEvaluator != null) {
+            if (mObjectValues.length == 1) return mObjectValues[0];
+            float scaled = fraction * (mObjectValues.length - 1);
+            int index = (int) scaled;
+            if (index >= mObjectValues.length - 1) {
+                return mObjectValues[mObjectValues.length - 1];
+            }
+            return mEvaluator.evaluate(scaled - index,
+                    mObjectValues[index], mObjectValues[index + 1]);
+        }
         if (mValues == null || mValues.length == 0) {
             return fraction;
         }
@@ -303,6 +343,19 @@ public class ValueAnimator extends Animator {
         }
         float local = scaled - index;
         return mValues[index] + (mValues[index + 1] - mValues[index]) * local;
+    }
+
+    private static int interpolateColor(int start, int end, float fraction) {
+        int a = interpolateChannel(start >>> 24, end >>> 24, fraction);
+        int r = interpolateChannel(start >>> 16, end >>> 16, fraction);
+        int g = interpolateChannel(start >>> 8, end >>> 8, fraction);
+        int b = interpolateChannel(start, end, fraction);
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    private static int interpolateChannel(int start, int end, float fraction) {
+        return (start & 0xFF)
+                + (int) (((end & 0xFF) - (start & 0xFF)) * fraction + 0.5f);
     }
 
     private void notifyStart() {

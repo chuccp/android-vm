@@ -1379,7 +1379,8 @@ Value SVOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
       Value cargs[2] = {};
       cargs[0].i = ChildMeasureSpecFull(wspec, pad_w, lp.ml, lp.mr, 0, lp.width);
       // AOSP ScrollView：子项高度无界，由内容自量。
-      cargs[1].i = MakeMeasureSpec(0, kUnspecified);
+      cargs[1].i = ChildMeasureSpecFull(
+          MakeMeasureSpec(0, kUnspecified), pad_h, lp.mt, lp.mb, 0, lp.height);
       if (!CallVirtual(state, child, "measure", {"I", "I"}, "V", cargs, 2, nullptr)) {
         *ok = false;
         return Value{};

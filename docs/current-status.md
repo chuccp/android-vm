@@ -220,7 +220,9 @@ IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
   JIT 和全部 JNI 边界。
 - APK 内 `DT_NEEDED` 的自动 Guest 依赖图加载仍需扩展；当前 `target-app` 测试 APK 按
   payload -> fixture 顺序显式加载。
-- Surface/TextureView/GL、动画资源管线、insets、无障碍和 IME 仍未接线。
+- Surface/TextureView/GL 和完整 IME 输入链路仍未接线。
+- XML/Java 动画、帧动画、布局动画、无障碍状态、WindowInsets 读取/listener 和
+  `fitsSystemWindows` 已落地；自定义 XML interpolator、PathMotion 与完整无障碍事件流仍待补。
 - Service Runtime 目前是设计基线，尚未实现完整 `startService/bindService` 状态机。
 - “使用 VM”不等于任意加固检测必然通过；只对已建模并测试的 Guest 观察面提供
   一致性保证。
@@ -233,4 +235,4 @@ IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
 - [Guest Native Machine VM 技术规格](guest-native-machine-vm-reference.md)
 - [Guest Service Runtime 设计](service-runtime-design.md)
 - [架构重构与精简方案](runtime-architecture-refactor-plan.md)
-- [target-app 考卷说明](../target-app/README.md)
+- [target-app 独立测试 APK](../target-app/README.md)

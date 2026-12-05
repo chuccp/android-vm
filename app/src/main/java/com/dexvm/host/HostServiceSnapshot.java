@@ -5,7 +5,20 @@ import android.content.Context;
 
 /** Publishes optional host service values consumed by guest framework adapters. */
 final class HostServiceSnapshot {
+    private static volatile int[] windowInsets = new int[5];
+
     private HostServiceSnapshot() {
+    }
+
+    static void updateWindowInsets(android.view.WindowInsets insets) {
+        if (insets == null) return;
+        int left = insets.getSystemWindowInsetLeft();
+        int top = insets.getSystemWindowInsetTop();
+        int right = insets.getSystemWindowInsetRight();
+        int bottom = insets.getSystemWindowInsetBottom();
+        int imeBottom = android.os.Build.VERSION.SDK_INT >= 30
+                ? insets.getInsets(android.view.WindowInsets.Type.ime()).bottom : 0;
+        windowInsets = new int[] {left, top, right, bottom, imeBottom};
     }
 
     // Every protected probe below is optional and already guarded by the outer catch.
@@ -15,6 +28,7 @@ final class HostServiceSnapshot {
         appendTelephony(context, values);
         appendBluetooth(context, values);
         appendUiMode(context, values);
+        appendWindowInsets(values);
         appendLocale(values);
         try {
             NativeBridge.nativeSetHostValues(values.toString());
@@ -135,6 +149,15 @@ final class HostServiceSnapshot {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static void appendWindowInsets(StringBuilder values) {
+        int[] current = windowInsets;
+        values.append("window.insetsLeft=").append(current[0]).append('\n');
+        values.append("window.insetsTop=").append(current[1]).append('\n');
+        values.append("window.insetsRight=").append(current[2]).append('\n');
+        values.append("window.insetsBottom=").append(current[3]).append('\n');
+        values.append("window.imeBottom=").append(current[4]).append('\n');
     }
 
     private static void appendLocale(StringBuilder values) {

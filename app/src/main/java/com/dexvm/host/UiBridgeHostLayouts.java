@@ -42,8 +42,9 @@ final class UiBridgeHostLayouts {
                     ? LAYOUT_VERTICAL : LAYOUT_HORIZONTAL;
             int[] extent = measureLayoutChildren(this, widthSpec, heightSpec, mode,
                     absoluteViews, childWeight);
-            setMeasuredDimension(View.resolveSize(extent[0], widthSpec),
-                    View.resolveSize(extent[1], heightSpec));
+            setMeasuredDimension(
+                    View.resolveSize(Math.max(extent[0], getSuggestedMinimumWidth()), widthSpec),
+                    View.resolveSize(Math.max(extent[1], getSuggestedMinimumHeight()), heightSpec));
         }
 
         @Override
@@ -77,8 +78,9 @@ final class UiBridgeHostLayouts {
         protected void onMeasure(int widthSpec, int heightSpec) {
             int[] extent = measureLayoutChildren(this, widthSpec, heightSpec, LAYOUT_FRAME,
                     absoluteViews, java.util.Collections.emptyMap());
-            setMeasuredDimension(View.resolveSize(extent[0], widthSpec),
-                    View.resolveSize(extent[1], heightSpec));
+            setMeasuredDimension(
+                    View.resolveSize(Math.max(extent[0], getSuggestedMinimumWidth()), widthSpec),
+                    View.resolveSize(Math.max(extent[1], getSuggestedMinimumHeight()), heightSpec));
         }
 
         @Override
@@ -103,8 +105,9 @@ final class UiBridgeHostLayouts {
         protected void onMeasure(int widthSpec, int heightSpec) {
             int[] extent = measureLayoutChildren(this, widthSpec, heightSpec, LAYOUT_FRAME,
                     absoluteViews, java.util.Collections.emptyMap());
-            setMeasuredDimension(View.resolveSize(extent[0], widthSpec),
-                    View.resolveSize(extent[1], heightSpec));
+            setMeasuredDimension(
+                    View.resolveSize(Math.max(extent[0], getSuggestedMinimumWidth()), widthSpec),
+                    View.resolveSize(Math.max(extent[1], getSuggestedMinimumHeight()), heightSpec));
         }
 
         @Override
@@ -129,8 +132,9 @@ final class UiBridgeHostLayouts {
         protected void onMeasure(int widthSpec, int heightSpec) {
             int[] extent = measureLayoutChildren(this, widthSpec, heightSpec, LAYOUT_VERTICAL,
                     absoluteViews, java.util.Collections.emptyMap());
-            setMeasuredDimension(View.resolveSize(extent[0], widthSpec),
-                    View.resolveSize(extent[1], heightSpec));
+            setMeasuredDimension(
+                    View.resolveSize(Math.max(extent[0], getSuggestedMinimumWidth()), widthSpec),
+                    View.resolveSize(Math.max(extent[1], getSuggestedMinimumHeight()), heightSpec));
         }
 
         @Override
@@ -155,8 +159,9 @@ final class UiBridgeHostLayouts {
         protected void onMeasure(int widthSpec, int heightSpec) {
             int[] extent = measureLayoutChildren(this, widthSpec, heightSpec, LAYOUT_HORIZONTAL,
                     absoluteViews, java.util.Collections.emptyMap());
-            setMeasuredDimension(View.resolveSize(extent[0], widthSpec),
-                    View.resolveSize(extent[1], heightSpec));
+            setMeasuredDimension(
+                    View.resolveSize(Math.max(extent[0], getSuggestedMinimumWidth()), widthSpec),
+                    View.resolveSize(Math.max(extent[1], getSuggestedMinimumHeight()), heightSpec));
         }
 
         @Override

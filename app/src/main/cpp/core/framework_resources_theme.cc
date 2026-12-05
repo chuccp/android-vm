@@ -115,7 +115,23 @@ VObject* MakeXmlParserObject(VMState& state, const std::vector<session::XmlResEv
     std::memcpy(span->data() + (i * 2 + 1) * 8, &slot, sizeof(slot));
     for (const auto& a : e.attrs) {
       SetArrRef(keys, attr_cursor, reinterpret_cast<ObjHeader*>(ResAllocStr(state, a.name)));
-      SetArrRef(vals, attr_cursor, reinterpret_cast<ObjHeader*>(ResAllocStr(state, a.value)));
+      std::string value = a.value;
+      // XmlPullParser.getAttributeValue forms a string from the typed value
+      // when AXML has no raw string (numeric animator attributes commonly do).
+      if (value.empty()) {
+        if (a.value_type == 0x04) {  // TYPE_FLOAT
+          float f = 0.0f;
+          std::memcpy(&f, &a.value_data, sizeof(f));
+          value = std::to_string(f);
+        } else if (a.value_type == 0x10 || a.value_type == 0x11) {  // INT_DEC/HEX
+          value = std::to_string(static_cast<int32_t>(a.value_data));
+        } else if (a.value_type == 0x12) {  // BOOLEAN
+          value = a.value_data != 0 ? "true" : "false";
+        } else if (a.value_type != 0) {
+          value = std::to_string(a.value_data);
+        }
+      }
+      SetArrRef(vals, attr_cursor, reinterpret_cast<ObjHeader*>(ResAllocStr(state, value)));
       attr_cursor++;
     }
   }

@@ -692,6 +692,172 @@
                         android:text="@string/animation_ready"
                         android:textColor="@color/runtime_accent"
                         android:textSize="14sp" />
+
+                    <ScrollView
+                        android:id="@+id/runtime_scroll_probe"
+                        android:layout_width="match_parent"
+                        android:layout_height="96dp"
+                        android:layout_marginTop="12dp"
+                        android:background="#FFEAF0FB"
+                        android:fillViewport="true">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="320dp"
+                            android:gravity="top|center_horizontal"
+                            android:minHeight="320dp"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center"
+                                android:text="@string/animation_scroll_probe_content"
+                                android:textColor="#FF315CAB"
+                                android:textSize="14sp" />
+                        </LinearLayout>
+                    </ScrollView>
+
+                    <Button
+                        android:id="@+id/runtime_scroll_test_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_scroll_test" />
+
+                    <TextView
+                        android:id="@+id/runtime_scroll_status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_scroll_status"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
+                    <TextView
+                        android:id="@+id/runtime_insets_status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_insets_status"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
+                    <TextView
+                        android:id="@+id/runtime_animator_target"
+                        android:layout_width="180dp"
+                        android:layout_height="64dp"
+                        android:layout_marginTop="16dp"
+                        android:background="#FF315CAB"
+                        android:gravity="center"
+                        android:text="@string/animation_target"
+                        android:textColor="#FFFFFFFF"
+                        android:textSize="14sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/runtime_object_animator_action"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="@string/animation_object" />
+
+                        <Button
+                            android:id="@+id/runtime_view_animator_action"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:text="@string/animation_view_property" />
+                    </LinearLayout>
+
+                    <Button
+                        android:id="@+id/runtime_state_list_animator_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_state_list" />
+
+                    <Button
+                        android:id="@+id/runtime_xml_animator_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_xml" />
+
+                    <Button
+                        android:id="@+id/runtime_property_values_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_values_holder" />
+
+                    <LinearLayout
+                        android:id="@+id/runtime_layout_animation_strip"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="48dp"
+                            android:layout_weight="1"
+                            android:background="#FFE5F4EF"
+                            android:gravity="center"
+                            android:text="@string/animation_strip_one" />
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="48dp"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:background="#FFEAF0FB"
+                            android:gravity="center"
+                            android:text="@string/animation_strip_two" />
+                    </LinearLayout>
+
+                    <Button
+                        android:id="@+id/runtime_tween_animation_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_tween_xml" />
+
+                    <Button
+                        android:id="@+id/runtime_keyframe_animation_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_keyframe" />
+
+                    <Button
+                        android:id="@+id/runtime_drawable_animation_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_drawable" />
+
+                    <Button
+                        android:id="@+id/runtime_layout_animation_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_layout" />
+
+                    <TextView
+                        android:id="@+id/runtime_animator_api_status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:text="ANIMATOR API READY"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
                 </LinearLayout>
 
                 <!-- Lists & grids -->

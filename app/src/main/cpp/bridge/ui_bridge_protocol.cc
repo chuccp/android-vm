@@ -1218,6 +1218,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
               PropValue::Float(dexvm::runtime::GetViewLetterSpacing(view)));
         }
         add(kPropAlpha, PropValue::Float(ViewF(view, "mAlpha")));
+        add(kPropRotation, PropValue::Float(dexvm::runtime::GetViewRotation(view)));
+        add(kPropElevation, PropValue::Float(dexvm::runtime::GetViewElevation(view)));
+        add(kPropTranslationZ,
+            PropValue::Float(dexvm::runtime::GetViewTranslationZ(view)));
         add(kPropScroll, PropValue::Point(ViewI(view, "mScrollX"), ViewI(view, "mScrollY")));
         add(kPropMeasured,
             PropValue::Point(ViewI(view, "mMeasuredWidth"), ViewI(view, "mMeasuredHeight")));
@@ -1376,6 +1380,20 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         bool focused = dexvm::runtime::IsViewFocused(view);
         add(kPropFocused, PropValue::Bool(focused));
         add(kPropFocusable, PropValue::Bool(dexvm::runtime::IsViewFocusable(view)));
+        add(kPropEnabled, PropValue::Bool(dexvm::runtime::IsViewEnabled(view)));
+        add(kPropSelected, PropValue::Bool(dexvm::runtime::IsViewSelected(view)));
+        add(kPropActivated, PropValue::Bool(dexvm::runtime::IsViewActivated(view)));
+        std::string content_description =
+            dexvm::runtime::GetViewContentDescriptionText(view);
+        if (!content_description.empty()) {
+          add(kPropContentDescription, PropValue::String(content_description));
+        }
+        add(kPropAccessibilityImportance,
+            PropValue::Int(dexvm::runtime::GetViewImportantForAccessibility(view)));
+        add(kPropAccessibilityLiveRegion,
+            PropValue::Int(dexvm::runtime::GetViewAccessibilityLiveRegion(view)));
+        add(kPropFitsSystemWindows,
+            PropValue::Bool(dexvm::runtime::GetViewFitsSystemWindows(view)));
         add(kPropNextFocusUp, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 0)));
         add(kPropNextFocusDown, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 1)));
         add(kPropNextFocusLeft, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 2)));

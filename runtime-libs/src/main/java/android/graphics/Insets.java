@@ -1,8 +1,6 @@
 package android.graphics;
 
-/**
- * 嵌入矩形（AOSP android.graphics.Insets；§31.7 C 档 lib POJO）。
- */
+/** Immutable inset edges matching android.graphics.Insets. */
 public final class Insets {
     public static final Insets NONE = new Insets(0, 0, 0, 0);
 
@@ -19,38 +17,38 @@ public final class Insets {
     }
 
     public static Insets of(int left, int top, int right, int bottom) {
+        if (left == 0 && top == 0 && right == 0 && bottom == 0) return NONE;
         return new Insets(left, top, right, bottom);
     }
 
-    public static Insets of(Rect r) {
-        return r != null ? new Insets(r.left, r.top, r.right, r.bottom) : NONE;
+    public static Insets of(Rect rect) {
+        return rect == null ? NONE : of(rect.left, rect.top, rect.right, rect.bottom);
     }
 
-    public static Insets add(Insets a, Insets b) {
-        return new Insets(a.left + b.left, a.top + b.top, a.right + b.right, a.bottom + b.bottom);
-    }
-
-    public static Insets subtract(Insets a, Insets b) {
-        return new Insets(a.left - b.left, a.top - b.top, a.right - b.right, a.bottom - b.bottom);
+    public Rect toRect() {
+        return new Rect(left, top, right, bottom);
     }
 
     @Override
-    public boolean equals(Object o) {
-        if (this == o) return true;
-        if (!(o instanceof Insets)) return false;
-        Insets i = (Insets) o;
-        return this.left == i.left && this.top == i.top && this.right == i.right
-                && this.bottom == i.bottom;
+    public boolean equals(Object other) {
+        if (this == other) return true;
+        if (!(other instanceof Insets)) return false;
+        Insets value = (Insets) other;
+        return left == value.left && top == value.top
+                && right == value.right && bottom == value.bottom;
     }
 
     @Override
     public int hashCode() {
-        return ((this.left * 31 + this.top) * 31 + this.right) * 31 + this.bottom;
+        int result = left;
+        result = 31 * result + top;
+        result = 31 * result + right;
+        return 31 * result + bottom;
     }
 
     @Override
     public String toString() {
-        return "Insets{" + this.left + ", " + this.top + ", " + this.right + ", "
-                + this.bottom + "}";
+        return "Insets{left=" + left + ", top=" + top
+                + ", right=" + right + ", bottom=" + bottom + "}";
     }
 }

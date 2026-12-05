@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 # End-to-end test for the public app path:
-# build target-app as a standalone APK, import it through SAF, then open the
-# imported tile and wait for the normal persistent guest session.
+# build target-app as a standalone APK, upload/install/launch it through the
+# device-local HTTP MCP server, then wait for the normal persistent guest session.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEVICE_SERIAL="${IMPORTED_APK_DEVICE:-emulator-5554}"
 APK="${IMPORTED_APK:-${1:-$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk}}"
-EXPECTED_LABEL="${IMPORTED_APK_LABEL:-Minimal Android}"
 HOST_PACKAGE="com.dexvm.host"
-REMOTE_APK="/sdcard/Download/dexvm-imported-test.apk"
 
 find_adb() {
   if [ -n "${ADB:-}" ] && [ -x "$ADB" ]; then
@@ -109,6 +107,18 @@ bridge_revision_count() {
     awk '/materialized rev=/{count++} END{print count + 0}'
 }
 
+scroll_until_contains() {
+  local text="$1"
+  for _ in 1 2 3 4; do
+    if dump_ui | grep -Fq "$text"; then
+      return 0
+    fi
+    "$ADB_BIN" -s "$DEVICE_SERIAL" shell input swipe 540 2050 540 1150 250
+    sleep 1
+  done
+  return 1
+}
+
 bounds_for_class() {
   local class_name="$1"
   dump_ui | sed 's/></>\n</g' |
@@ -146,38 +156,46 @@ echo "==== install host and clear imported apps ===="
 "$ADB_BIN" -s "$DEVICE_SERIAL" install -r "$(host_path "$HOST_APK")" >/dev/null
 "$ADB_BIN" -s "$DEVICE_SERIAL" shell pm clear "$HOST_PACKAGE" >/dev/null
 "$ADB_BIN" -s "$DEVICE_SERIAL" shell am force-stop "$HOST_PACKAGE"
-"$ADB_BIN" -s "$DEVICE_SERIAL" shell mkdir -p /sdcard/Download
-"$ADB_BIN" -s "$DEVICE_SERIAL" push "$(host_path "$APK")" "$REMOTE_APK" >/dev/null
 "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -c || true
 sleep 1
 
-echo "==== import through the host UI ===="
+echo "==== import through the device-local MCP HTTP server ===="
 "$ADB_BIN" -s "$DEVICE_SERIAL" shell am start -W \
   -n "$HOST_PACKAGE/.MainActivity" >/dev/null
-wait_for_label "导入 APK" 20
-tap_label "导入 APK"
-if ! wait_for_label "dexvm-imported-test.apk" 8; then
-  wait_for_label "最近" 10 || wait_for_label "Recent" 5 || true
-  tap_desc "显示根目录" || tap_desc "Show roots"
-  wait_for_label "下载" 20 || wait_for_label "Downloads" 5
-  tap_label "下载" || tap_label "Downloads"
-  if ! wait_for_label "dexvm-imported-test.apk" 30; then
-    echo "imported_apk_tests: APK file is not visible in DocumentsUI" >&2
-    exit 1
+"$ADB_BIN" -s "$DEVICE_SERIAL" forward tcp:18765 tcp:18765 >/dev/null
+MCP_BASE="http://127.0.0.1:18765"
+MCP_READY=0
+for _ in $(seq 1 30); do
+  if curl -fsS "$MCP_BASE/health" 2>/dev/null | grep -q '"ok":true'; then
+    MCP_READY=1
+    break
   fi
+  sleep 1
+done
+if [ "$MCP_READY" -ne 1 ]; then
+  echo "imported_apk_tests: device-local MCP HTTP server is not ready" >&2
+  exit 1
 fi
-tap_label "dexvm-imported-test.apk"
 
-if ! wait_for_label "1 个应用" 30; then
-  echo "imported_apk_tests: SAF import did not add an app tile" >&2
+APK_HOST_PATH="$(host_path "$APK")"
+UPLOAD_RESPONSE="$(curl -fsS --max-time 300 -X POST \
+  --data-binary "@$APK_HOST_PATH" \
+  "$MCP_BASE/upload?filename=dexvm-imported-test.apk")"
+UPLOAD_ID="$(printf '%s' "$UPLOAD_RESPONSE" |
+  sed -n 's/.*"upload_id":"\([^"]*\)".*/\1/p')"
+if [ -z "$UPLOAD_ID" ]; then
+  echo "imported_apk_tests: MCP upload failed: $UPLOAD_RESPONSE" >&2
   exit 1
 fi
-if ! wait_for_label "$EXPECTED_LABEL" 10; then
-  echo "imported_apk_tests: imported tile '$EXPECTED_LABEL' not visible" >&2
-  exit 1
-fi
-if ! tap_label "$EXPECTED_LABEL"; then
-  echo "imported_apk_tests: cannot tap imported app tile" >&2
+
+INSTALL_REQUEST="$(printf \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"install_apk","arguments":{"upload_id":"%s","launch":true}}}' \
+  "$UPLOAD_ID")"
+INSTALL_RESPONSE="$(curl -fsS --max-time 300 -X POST \
+  -H 'Content-Type: application/json' \
+  --data-binary "$INSTALL_REQUEST" "$MCP_BASE/mcp")"
+if ! printf '%s' "$INSTALL_RESPONSE" | grep -q '"isError":false'; then
+  echo "imported_apk_tests: MCP install failed: $INSTALL_RESPONSE" >&2
   exit 1
 fi
 
@@ -201,8 +219,8 @@ if [ "$SESSION_OK" -ne 1 ]; then
   exit 1
 fi
 
-echo "PASS: APK imported through SAF"
-echo "PASS: imported APK opened from the application grid"
+echo "PASS: APK uploaded and installed through the device-local MCP HTTP server"
+echo "PASS: MCP install_apk launched the normal VM session"
 echo "PASS: normal session reached firstFrame.present"
 echo "PASS: guest View tree materialized in the host"
 
@@ -241,6 +259,59 @@ if ! wait_for_contains "AI 正在回复…" 4 &&
   echo "imported_apk_tests: bottom loading label missing" >&2
   exit 1
 fi
+ACCESSIBILITY_NODE="$(dump_ui | sed 's/></>\n</g' |
+  grep -F 'content-desc="VM accessibility status"' | head -1)"
+if ! printf '%s' "$ACCESSIBILITY_NODE" | grep -q 'enabled="false"'; then
+  echo "imported_apk_tests: accessibility/content description state not bridged" >&2
+  exit 1
+fi
+echo "PASS: contentDescription, enabled and accessibility state bridged"
+
+if ! dump_ui | grep -Fq "SMOOTH / PAGE / FULL"; then
+  echo "imported_apk_tests: scroll probe content missing" >&2
+  exit 1
+fi
+if ! tap_label "RUN SCROLL TEST" 2>/dev/null; then
+  tap_label "运行滚动测试"
+fi
+if ! wait_for_contains "SCROLL API COMPLETE" 5; then
+  echo "imported_apk_tests: scroll APIs did not complete" >&2
+  exit 1
+fi
+SCROLL_STATUS="$(dump_ui | sed 's/></>\n</g' |
+  grep -F 'text="SCROLL API COMPLETE' | head -1)"
+if ! printf '%s' "$SCROLL_STATUS" | grep -q 'page=true' ||
+    ! printf '%s' "$SCROLL_STATUS" | grep -q 'full=true' ||
+    ! printf '%s' "$SCROLL_STATUS" | grep -q 'clamped=true'; then
+  echo "imported_apk_tests: scroll API state invalid: $SCROLL_STATUS" >&2
+  exit 1
+fi
+SCROLL_VISUALLY_APPLIED=0
+for _ in 1 2 3; do
+  if ! dump_ui | grep -Fq "SMOOTH / PAGE / FULL"; then
+    SCROLL_VISUALLY_APPLIED=1
+    break
+  fi
+  sleep 1
+done
+if [ "$SCROLL_VISUALLY_APPLIED" -ne 1 ]; then
+  echo "imported_apk_tests: guest scroll position was not applied on the host" >&2
+  exit 1
+fi
+echo "PASS: scrollTo, pageScroll, fullScroll, smoothScrollBy and host scroll bridge"
+
+if ! wait_for_contains "INSETS APPLIED" 5; then
+  echo "imported_apk_tests: OnApplyWindowInsets listener was not dispatched" >&2
+  exit 1
+fi
+INSETS_STATUS="$(dump_ui | sed 's/></>\n</g' |
+  grep -F 'text="INSETS APPLIED' | head -1)"
+if ! printf '%s' "$INSETS_STATUS" | grep -q 'fits=true'; then
+  echo "imported_apk_tests: fitsSystemWindows state invalid: $INSETS_STATUS" >&2
+  exit 1
+fi
+echo "PASS: WindowInsets values, listener dispatch and fitsSystemWindows state"
+
 sleep 2
 REVISIONS_AFTER="$(bridge_revision_count)"
 if [ "$REVISIONS_AFTER" -le "$((REVISIONS_BEFORE + 5))" ]; then
@@ -274,4 +345,141 @@ if [ "$REVISIONS_STABLE" -gt "$((REVISIONS_STOPPED + 1))" ]; then
   exit 1
 fi
 echo "PASS: hide() stopped both loading animations"
+
+echo "==== property animator APIs ===="
+for _ in 1 2 3; do
+  if dump_ui | grep -Fq 'text="ObjectAnimator"'; then
+    break
+  fi
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell input swipe 540 2050 540 950 300
+  sleep 1
+done
+API_REVISIONS_BEFORE="$(bridge_revision_count)"
+if ! tap_label "OBJECTANIMATOR" 2>/dev/null &&
+    ! tap_label "ObjectAnimator" 2>/dev/null; then
+  echo "imported_apk_tests: ObjectAnimator button missing" >&2
+  exit 1
+fi
+if ! wait_for_contains "OBJECT ANIMATOR COMPLETE" 8; then
+  echo "imported_apk_tests: ObjectAnimator did not complete" >&2
+  exit 1
+fi
+if ! tap_label "VIEWPROPERTYANIMATOR" 2>/dev/null &&
+    ! tap_label "ViewPropertyAnimator" 2>/dev/null; then
+  echo "imported_apk_tests: ViewPropertyAnimator button missing" >&2
+  exit 1
+fi
+if ! wait_for_contains "VIEW ANIMATOR COMPLETE" 8; then
+  echo "imported_apk_tests: ViewPropertyAnimator did not complete" >&2
+  exit 1
+fi
+for _ in 1 2; do
+  if dump_ui | grep -Fq 'text="STATELISTANIMATOR"'; then
+    break
+  fi
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell input swipe 540 2050 540 1250 250
+  sleep 1
+done
+if ! tap_label "STATELISTANIMATOR" 2>/dev/null &&
+    ! tap_label "StateListAnimator" 2>/dev/null; then
+  echo "imported_apk_tests: StateListAnimator button missing" >&2
+  exit 1
+fi
+if ! wait_for_contains "STATE LIST ANIMATOR COMPLETE" 8; then
+  echo "imported_apk_tests: StateListAnimator did not select and complete" >&2
+  exit 1
+fi
+for _ in 1 2; do
+  if dump_ui | grep -Fq 'text="XML 动画集"' ||
+      dump_ui | grep -Fq 'text="XMLANIMATORSET"'; then
+    break
+  fi
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell input swipe 540 2050 540 1450 250
+  sleep 1
+done
+if ! tap_label "XML 动画集" 2>/dev/null &&
+    ! tap_label "XMLANIMATORSET" 2>/dev/null &&
+    ! tap_label "XML AnimatorSet" 2>/dev/null; then
+  echo "imported_apk_tests: XML AnimatorSet button missing" >&2
+  exit 1
+fi
+if ! wait_for_contains "XML ANIMATOR COMPLETE" 8; then
+  echo "imported_apk_tests: AnimatorInflater/AnimatorSet did not complete" >&2
+  exit 1
+fi
+for _ in 1 2; do
+  if dump_ui | grep -Fq 'text="PROPERTYVALUESHOLDER"'; then
+    break
+  fi
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell input swipe 540 2050 540 1450 250
+  sleep 1
+done
+if ! tap_label "PROPERTYVALUESHOLDER" 2>/dev/null &&
+    ! tap_label "PropertyValuesHolder" 2>/dev/null; then
+  echo "imported_apk_tests: PropertyValuesHolder button missing" >&2
+  exit 1
+fi
+if ! wait_for_contains "PROPERTY VALUES COMPLETE" 8; then
+  echo "imported_apk_tests: PropertyValuesHolder animation did not complete" >&2
+  exit 1
+fi
+
+scroll_until_contains "XML 补间动画" || scroll_until_contains "XMLTWEEN"
+if ! tap_label "XML 补间动画" 2>/dev/null &&
+    ! tap_label "XMLTWEEN" 2>/dev/null; then
+  echo "imported_apk_tests: XML tween button missing" >&2
+  exit 1
+fi
+if ! wait_for_contains "TWEEN ANIMATOR COMPLETE" 8; then
+  echo "imported_apk_tests: XML tween animation did not complete" >&2
+  exit 1
+fi
+
+scroll_until_contains "关键帧 + ARGB" || scroll_until_contains "KEYFRAME+ARGB"
+if ! tap_label "关键帧 + ARGB" 2>/dev/null &&
+    ! tap_label "KEYFRAME+ARGB" 2>/dev/null; then
+  echo "imported_apk_tests: keyframe/ARGB button missing" >&2
+  exit 1
+fi
+if ! wait_for_contains "KEYFRAME ANIMATOR COMPLETE" 8; then
+  echo "imported_apk_tests: keyframe/ARGB animation did not complete" >&2
+  exit 1
+fi
+
+scroll_until_contains "帧动画 DRAWABLE" || scroll_until_contains "ANIMATIONDRAWABLE"
+if ! tap_label "帧动画 DRAWABLE" 2>/dev/null &&
+    ! tap_label "ANIMATIONDRAWABLE" 2>/dev/null; then
+  echo "imported_apk_tests: AnimationDrawable button missing" >&2
+  exit 1
+fi
+if ! wait_for_contains "ANIMATION DRAWABLE COMPLETE frames=3" 8; then
+  echo "imported_apk_tests: AnimationDrawable did not complete" >&2
+  exit 1
+fi
+
+scroll_until_contains "布局动画" || scroll_until_contains "LAYOUTANIMATION"
+if ! tap_label "布局动画" 2>/dev/null &&
+    ! tap_label "LAYOUTANIMATION" 2>/dev/null; then
+  echo "imported_apk_tests: layout animation button missing" >&2
+  exit 1
+fi
+if ! wait_for_contains "LAYOUT ANIMATION COMPLETE transition=true" 8; then
+  echo "imported_apk_tests: layout animation integration failed" >&2
+  exit 1
+fi
+API_REVISIONS_AFTER="$(bridge_revision_count)"
+if [ "$API_REVISIONS_AFTER" -le "$((API_REVISIONS_BEFORE + 5))" ]; then
+  echo "FAIL: property animators did not produce bridge frames" \
+    "($API_REVISIONS_BEFORE -> $API_REVISIONS_AFTER)" >&2
+  exit 1
+fi
+echo "PASS: ObjectAnimator applied animated View properties"
+echo "PASS: ViewPropertyAnimator applied animated View properties"
+echo "PASS: StateListAnimator selected and started a matching state"
+echo "PASS: AnimatorInflater loaded and ran an XML AnimatorSet"
+echo "PASS: PropertyValuesHolder drove multiple View properties"
+echo "PASS: XML tween Animation ran through View.startAnimation"
+echo "PASS: Keyframe and ValueAnimator.ofArgb ran in AnimatorSet"
+echo "PASS: AnimationDrawable advanced all three frames"
+echo "PASS: LayoutAnimationController and LayoutTransition APIs are active"
 echo "IMPORTED APK TEST PASS"

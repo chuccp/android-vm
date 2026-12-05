@@ -1,18 +1,18 @@
 package android.view.animation;
 
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
 
 /**
- * 补间动画（AOSP android.view.animation.Animation 公开面；§31.7 C 档 lib 骨架
- * ——变换矩阵态；帧泵归桥接渲染层）。
+ * Guest tween animation with a main-Looper frame pump.
  */
 public abstract class Animation {
-
     public interface AnimationListener {
         void onAnimationStart(Animation animation);
-
         void onAnimationEnd(Animation animation);
-
         void onAnimationRepeat(Animation animation);
     }
 
@@ -25,97 +25,155 @@ public abstract class Animation {
     public static final int START_ON_FIRST_FRAME = -1;
 
     protected long mStartOffset;
-    protected long mDuration = 0;
+    protected long mDuration = 300L;
     protected boolean mFillAfter;
     protected boolean mFillBefore = true;
     protected boolean mFillEnabled;
     protected int mRepeatCount;
     protected int mRepeatMode = RESTART;
     protected Interpolator mInterpolator;
+    protected int mWidth;
+    protected int mHeight;
+    protected int mParentWidth;
+    protected int mParentHeight;
+
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mPulse = new Runnable() {
+        @Override
+        public void run() {
+            pulse();
+        }
+    };
     private AnimationListener mListener;
+    private View mView;
+    private long mStartTime = -1L;
+    private boolean mStarted;
+    private boolean mEnded;
+    private int mLastRepeat = -1;
 
     public Animation() {
     }
 
     public void reset() {
+        mHandler.removeCallbacks(mPulse);
+        mView = null;
+        mStartTime = -1L;
+        mStarted = false;
+        mEnded = false;
+        mLastRepeat = -1;
     }
 
     public void cancel() {
+        if (!mStarted) return;
+        mHandler.removeCallbacks(mPulse);
+        mStarted = false;
+        mEnded = true;
+        if (mListener != null) mListener.onAnimationEnd(this);
+    }
+
+    public void start(View view) {
+        reset();
+        mView = view;
+        mStarted = true;
+        mStartTime = SystemClock.uptimeMillis() + mStartOffset;
+        initialize(view.getWidth(), view.getHeight(),
+                view.getParent() instanceof View ? ((View) view.getParent()).getWidth() : 0,
+                view.getParent() instanceof View ? ((View) view.getParent()).getHeight() : 0);
+        if (mListener != null) mListener.onAnimationStart(this);
+        mHandler.post(mPulse);
     }
 
     public long getStartOffset() {
-        return this.mStartOffset;
+        return mStartOffset;
     }
 
     public void setStartOffset(long startOffset) {
-        this.mStartOffset = startOffset;
+        mStartOffset = startOffset;
     }
 
     public long getDuration() {
-        return this.mDuration;
+        return mDuration;
     }
 
     public void setDuration(long durationMillis) {
-        this.mDuration = durationMillis;
+        mDuration = Math.max(0L, durationMillis);
     }
 
     public long getStartTime() {
-        return 0;
+        return mStartTime;
     }
 
     public void setStartTime(long startTimeMillis) {
+        mStartTime = startTimeMillis;
     }
 
     public void restrictDuration(long durationMillis) {
+        if (mDuration > durationMillis) mDuration = durationMillis;
     }
 
     public void scaleCurrentDuration(float scale) {
-        this.mDuration = (long) (this.mDuration * scale);
+        mDuration = (long) (mDuration * scale);
+        mStartOffset = (long) (mStartOffset * scale);
     }
 
     public void setFillBefore(boolean fillBefore) {
-        this.mFillBefore = fillBefore;
+        mFillBefore = fillBefore;
     }
 
     public void setFillAfter(boolean fillAfter) {
-        this.mFillAfter = fillAfter;
+        mFillAfter = fillAfter;
     }
 
     public void setFillEnabled(boolean fillEnabled) {
-        this.mFillEnabled = fillEnabled;
+        mFillEnabled = fillEnabled;
     }
 
     public void setRepeatMode(int repeatMode) {
-        this.mRepeatMode = repeatMode;
+        mRepeatMode = repeatMode;
     }
 
     public void setRepeatCount(int repeatCount) {
-        this.mRepeatCount = repeatCount;
+        mRepeatCount = repeatCount;
     }
 
     public boolean isFillEnabled() {
-        return this.mFillEnabled;
+        return mFillEnabled;
     }
 
     public boolean isInitialized() {
-        return true;
+        return mStarted;
     }
 
     public void initialize(int width, int height, int parentWidth, int parentHeight) {
+        mWidth = width;
+        mHeight = height;
+        mParentWidth = parentWidth;
+        mParentHeight = parentHeight;
     }
 
     public void setInterpolator(Interpolator i) {
-        this.mInterpolator = i;
+        mInterpolator = i;
     }
 
-    public void setInterpolator(android.content.Context context, int resID) {
+    public void setInterpolator(Context context, int resID) {
+        mInterpolator = AnimationUtils.loadInterpolator(context, resID);
+    }
+
+    public Interpolator getInterpolator() {
+        return mInterpolator;
     }
 
     public void setAnimationListener(AnimationListener listener) {
-        this.mListener = listener;
+        mListener = listener;
     }
 
-    protected void applyTransformation(float interpolatedTime, android.view.animation.Transformation t) {
+    protected void applyTransformation(float interpolatedTime, Transformation t) {
+    }
+
+    protected void applyToView(View view, float interpolatedTime) {
+        Transformation t = new Transformation();
+        applyTransformation(interpolatedTime, t);
+        view.setAlpha(t.getAlpha());
     }
 
     public boolean willChangeBounds() {
@@ -127,14 +185,42 @@ public abstract class Animation {
     }
 
     public boolean hasStarted() {
-        return false;
+        return mStarted;
     }
 
     public boolean hasEnded() {
-        return true;
+        return mEnded;
     }
 
-    /** 变换载体（AOSP android.view.animation.Transformation）。 */
+    private void pulse() {
+        if (!mStarted || mView == null) return;
+        long now = SystemClock.uptimeMillis();
+        if (now < mStartTime) {
+            mHandler.postDelayed(mPulse, Math.max(1L, mStartTime - now));
+            return;
+        }
+        long elapsed = now - mStartTime;
+        long duration = Math.max(1L, mDuration);
+        int repeat = (int) (elapsed / duration);
+        if (mRepeatCount != INFINITE && repeat > mRepeatCount) {
+            applyToView(mView, mRepeatMode == REVERSE && (repeat & 1) == 1 ? 0f : 1f);
+            mStarted = false;
+            mEnded = true;
+            if (mListener != null) mListener.onAnimationEnd(this);
+            return;
+        }
+        if (repeat > 0 && repeat != mLastRepeat) {
+            mLastRepeat = repeat;
+            if (mListener != null) mListener.onAnimationRepeat(this);
+        }
+        float fraction = (elapsed % duration) / (float) duration;
+        if (mRepeatMode == REVERSE && (repeat & 1) == 1) fraction = 1f - fraction;
+        if (mInterpolator != null) fraction = mInterpolator.getInterpolation(fraction);
+        applyToView(mView, Math.max(0f, Math.min(1f, fraction)));
+        mView.invalidate();
+        mHandler.postDelayed(mPulse, 16L);
+    }
+
     public static class Transformation {
         protected float mAlpha = 1.0f;
         protected android.graphics.Matrix mMatrix = new android.graphics.Matrix();
@@ -143,18 +229,20 @@ public abstract class Animation {
         }
 
         public void clear() {
+            mAlpha = 1.0f;
+            mMatrix = new android.graphics.Matrix();
         }
 
         public float getAlpha() {
-            return this.mAlpha;
+            return mAlpha;
         }
 
         public void setAlpha(float alpha) {
-            this.mAlpha = alpha;
+            mAlpha = alpha;
         }
 
         public android.graphics.Matrix getMatrix() {
-            return this.mMatrix;
+            return mMatrix;
         }
 
         public int getTransformationType() {

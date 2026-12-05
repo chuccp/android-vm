@@ -130,6 +130,16 @@ enum PropKey : uint16_t {
   kPropNextFocusRight = 67,   // int      — View.getNextFocusRightId()
   kPropCustomDraw = 68,       // kBytes   — guest View 自身 onDraw 的局部命令流
   kPropIsViewGroup = 69,      // kBool    — guest 类继承自 android.view.ViewGroup
+  kPropRotation = 70,         // kFloat   — View rotation (degrees)
+  kPropElevation = 71,        // kFloat   — View elevation
+  kPropTranslationZ = 72,     // kFloat   — View translationZ
+  kPropEnabled = 73,          // kBool    — View enabled
+  kPropSelected = 74,         // kBool    — View selected
+  kPropActivated = 75,        // kBool    — View activated
+  kPropContentDescription = 76, // kString — View contentDescription
+  kPropAccessibilityImportance = 77, // kInt — importantForAccessibility
+  kPropAccessibilityLiveRegion = 78, // kInt — accessibilityLiveRegion
+  kPropFitsSystemWindows = 79, // kBool — View fits system windows
 };
 
 struct PropValue {

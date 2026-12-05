@@ -1,6 +1,16 @@
 package com.coke.target;
 
 import android.app.Activity;
+import android.animation.Animator;
+import android.animation.AnimatorInflater;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.AnimatorSet;
+import android.animation.Keyframe;
+import android.animation.LayoutTransition;
+import android.animation.ObjectAnimator;
+import android.animation.PropertyValuesHolder;
+import android.animation.StateListAnimator;
+import android.animation.ValueAnimator;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.Context;
@@ -41,6 +51,7 @@ import android.widget.RadioGroup;
 import android.widget.RatingBar;
 import android.widget.SearchView;
 import android.widget.SeekBar;
+import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -50,12 +61,18 @@ import android.widget.ToggleButton;
 import android.widget.Toolbar;
 import android.widget.VideoView;
 import android.webkit.WebView;
+import android.graphics.drawable.AnimationDrawable;
+import android.graphics.drawable.ColorDrawable;
+import android.view.animation.Animation;
+import android.view.animation.AnimationUtils;
+import android.view.animation.LayoutAnimationController;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.fragment.app.FragmentActivity;
 import androidx.viewpager2.widget.ViewPager2;
 
+import java.lang.reflect.Method;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.OkHttpClient;
@@ -83,6 +100,8 @@ public final class MainActivity extends FragmentActivity {
     private LoadingIndicatorView aiMessageLoading;
     private LoadingIndicatorView bottomLoading;
     private TextView loadingStatusView;
+    private View animatorTarget;
+    private TextView animatorApiStatus;
     private MediaPlayer audioPlayer;
     private boolean nettyServerRunning;
     private int touchCount;
@@ -175,6 +194,7 @@ public final class MainActivity extends FragmentActivity {
         wireExtendedWidgets();
         wireAdvancedWidgets();
         wireLoadingAnimation();
+        wireAnimatorApis();
         mainHandler = new Handler(Looper.getMainLooper());
         dynamicBadge = new TextView(this);
         dynamicBadge.setText("Dynamic guest badge");
@@ -471,6 +491,15 @@ public final class MainActivity extends FragmentActivity {
                 || progressButton == null || hideButton == null || loadingStatusView == null) {
             return;
         }
+        // Keep the accessibility-state fixture in the visible loading row so host
+        // UI tests do not depend on the animation status being scrolled into view.
+        loadingStatusView.setContentDescription("VM accessibility status");
+        loadingStatusView.setSelected(true);
+        loadingStatusView.setEnabled(false);
+        loadingStatusView.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        loadingStatusView.setAccessibilityLiveRegion(
+                View.ACCESSIBILITY_LIVE_REGION_POLITE);
 
         aiMessageLoading = new LoadingIndicatorView(this, true);
         aiSlot.addView(aiMessageLoading, new LinearLayout.LayoutParams(
@@ -516,6 +545,259 @@ public final class MainActivity extends FragmentActivity {
         if (loadingStatusView != null) {
             loadingStatusView.setText("LOADING DOTS HIDDEN");
         }
+    }
+
+    private void wireAnimatorApis() {
+        animatorTarget = findViewById(R.id.runtime_animator_target);
+        animatorApiStatus = (TextView) findViewById(R.id.runtime_animator_api_status);
+        Button objectButton = (Button) findViewById(R.id.runtime_object_animator_action);
+        Button viewButton = (Button) findViewById(R.id.runtime_view_animator_action);
+        Button stateListButton =
+                (Button) findViewById(R.id.runtime_state_list_animator_action);
+        Button xmlButton = (Button) findViewById(R.id.runtime_xml_animator_action);
+        Button valuesButton = (Button) findViewById(R.id.runtime_property_values_action);
+        Button tweenButton = (Button) findViewById(R.id.runtime_tween_animation_action);
+        Button keyframeButton = (Button) findViewById(R.id.runtime_keyframe_animation_action);
+        Button drawableButton = (Button) findViewById(R.id.runtime_drawable_animation_action);
+        Button layoutButton = (Button) findViewById(R.id.runtime_layout_animation_action);
+        LinearLayout layoutStrip =
+                (LinearLayout) findViewById(R.id.runtime_layout_animation_strip);
+        ScrollView scrollProbe = (ScrollView) findViewById(R.id.runtime_scroll_probe);
+        Button scrollTestButton = (Button) findViewById(R.id.runtime_scroll_test_action);
+        TextView scrollStatus = (TextView) findViewById(R.id.runtime_scroll_status);
+        TextView insetsStatus = (TextView) findViewById(R.id.runtime_insets_status);
+        if (animatorTarget == null || animatorApiStatus == null) {
+            return;
+        }
+        animatorApiStatus.setContentDescription("VM accessibility status");
+        animatorApiStatus.setSelected(true);
+        animatorApiStatus.setEnabled(false);
+        animatorApiStatus.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        animatorApiStatus.setAccessibilityLiveRegion(
+                View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        if (scrollProbe != null && scrollTestButton != null && scrollStatus != null) {
+            scrollTestButton.setOnClickListener(view -> {
+                scrollProbe.scrollTo(0, 0);
+                scrollProbe.scrollTo(0, 120);
+                int directY = scrollProbe.getScrollY();
+                scrollProbe.scrollTo(0, 0);
+                int childHeight = scrollProbe.getChildCount() > 0
+                        ? scrollProbe.getChildAt(0).getMeasuredHeight() : -1;
+                int probeHeight = scrollProbe.getMeasuredHeight();
+                boolean page = scrollProbe.pageScroll(View.FOCUS_DOWN);
+                int pageY = scrollProbe.getScrollY();
+                boolean full = scrollProbe.fullScroll(View.FOCUS_DOWN);
+                int fullY = scrollProbe.getScrollY();
+                scrollProbe.smoothScrollBy(0, -48);
+                int smoothY = scrollProbe.getScrollY();
+                boolean clamped = smoothY >= 0 && smoothY < fullY;
+                scrollStatus.setText("SCROLL API COMPLETE page=" + page
+                        + " pageY=" + pageY + " directY=" + directY
+                        + " childH=" + childHeight + " probeH=" + probeHeight
+                        + " full=" + full
+                        + " fullY=" + fullY + " smoothY=" + smoothY
+                        + " clamped=" + clamped);
+            });
+        }
+        if (insetsStatus != null) {
+            insetsStatus.setFitsSystemWindows(true);
+            insetsStatus.setOnApplyWindowInsetsListener((view, insets) -> {
+                view.setFitsSystemWindows(true);
+                int left = insets.getSystemWindowInsetLeft();
+                int top = insets.getSystemWindowInsetTop();
+                int right = insets.getSystemWindowInsetRight();
+                int bottom = insets.getSystemWindowInsetBottom();
+                int imeBottom = insets.getInsets(
+                        android.view.WindowInsets.Type.ime()).bottom;
+                insetsStatus.setText("INSETS APPLIED left=" + left + " top=" + top
+                        + " right=" + right + " bottom=" + bottom
+                        + " ime=" + imeBottom + " fits=" + view.getFitsSystemWindows());
+                return insets;
+            });
+            new Handler(Looper.getMainLooper()).postDelayed(
+                    insetsStatus::requestApplyInsets, 300L);
+        }
+        if (objectButton != null) objectButton.setOnClickListener(view -> {
+            resetAnimatorTarget();
+            animatorApiStatus.setText("OBJECT ANIMATOR RUNNING");
+            ObjectAnimator animator =
+                    ObjectAnimator.ofFloat(animatorTarget, "translationX", 0f, 120f);
+            animator.setDuration(700L);
+            animator.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    animatorApiStatus.setText("OBJECT ANIMATOR COMPLETE x="
+                            + animatorTarget.getTranslationX());
+                }
+            });
+            animator.start();
+        });
+        if (viewButton != null) viewButton.setOnClickListener(view -> {
+            resetAnimatorTarget();
+            animatorApiStatus.setText("VIEW ANIMATOR RUNNING");
+            animatorTarget.animate()
+                    .translationX(120f)
+                    .alpha(0.55f)
+                    .setDuration(700L)
+                    .withEndAction(() -> animatorApiStatus.setText(
+                            "VIEW ANIMATOR COMPLETE alpha=" + animatorTarget.getAlpha()))
+                    .start();
+        });
+        if (stateListButton != null) stateListButton.setOnClickListener(view -> {
+            resetAnimatorTarget();
+            animatorApiStatus.setText("STATE LIST ANIMATOR RUNNING");
+            StateListAnimator states = new StateListAnimator();
+            final ObjectAnimator pressed = ObjectAnimator.ofFloat(
+                    animatorTarget, "translationX", 0f, 84f);
+            pressed.setDuration(600L);
+            pressed.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    animatorApiStatus.setText("STATE LIST ANIMATOR COMPLETE");
+                }
+            });
+            ObjectAnimator released = ObjectAnimator.ofFloat(
+                    animatorTarget, "translationX", 84f, 0f);
+            released.setDuration(300L);
+            states.addState(new int[] {android.R.attr.state_pressed}, pressed);
+            states.addState(new int[0], released);
+            try {
+                Method setTarget = states.getClass().getMethod(
+                        "setTarget", Object.class);
+                setTarget.invoke(states, animatorTarget);
+                Method setState = states.getClass().getMethod(
+                        "setState", int[].class);
+                setState.invoke(states, new Object[] {
+                        new int[] {android.R.attr.state_pressed}
+                });
+            } catch (Throwable error) {
+                animatorApiStatus.setText("STATE LIST ANIMATOR FAILED " + error);
+            }
+        });
+        if (xmlButton != null) xmlButton.setOnClickListener(view -> {
+            resetAnimatorTarget();
+            animatorApiStatus.setText("XML ANIMATOR RUNNING");
+            try {
+                Animator animator = AnimatorInflater.loadAnimator(
+                        this, R.xml.animator_inflated);
+                animator.setTarget(animatorTarget);
+                animator.addListener(new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        animatorApiStatus.setText("XML ANIMATOR COMPLETE");
+                    }
+                });
+                animator.start();
+            } catch (Throwable error) {
+                animatorApiStatus.setText("XML ANIMATOR FAILED " + error);
+            }
+        });
+        if (valuesButton != null) valuesButton.setOnClickListener(view -> {
+            resetAnimatorTarget();
+            animatorApiStatus.setText("PROPERTY VALUES RUNNING");
+            ObjectAnimator animator = ObjectAnimator.ofPropertyValuesHolder(
+                    animatorTarget,
+                    PropertyValuesHolder.ofFloat("translationX", 0f, 72f),
+                    PropertyValuesHolder.ofFloat("alpha", 1f, 0.55f));
+            animator.setDuration(600L);
+            animator.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    animatorApiStatus.setText("PROPERTY VALUES COMPLETE");
+                }
+            });
+            animator.start();
+        });
+        if (tweenButton != null) tweenButton.setOnClickListener(view -> {
+            resetAnimatorTarget();
+            animatorApiStatus.setText("TWEEN ANIMATOR RUNNING");
+            try {
+                Animation animation = AnimationUtils.loadAnimation(
+                        this, R.anim.tween_demo);
+                animation.setAnimationListener(new Animation.AnimationListener() {
+                    @Override
+                    public void onAnimationStart(Animation animation) {
+                    }
+
+                    @Override
+                    public void onAnimationEnd(Animation animation) {
+                        animatorApiStatus.setText("TWEEN ANIMATOR COMPLETE");
+                    }
+
+                    @Override
+                    public void onAnimationRepeat(Animation animation) {
+                    }
+                });
+                animatorTarget.startAnimation(animation);
+            } catch (Throwable error) {
+                animatorApiStatus.setText("TWEEN ANIMATOR FAILED " + error);
+            }
+        });
+        if (keyframeButton != null) keyframeButton.setOnClickListener(view -> {
+            resetAnimatorTarget();
+            animatorApiStatus.setText("KEYFRAME ANIMATOR RUNNING");
+            ObjectAnimator keyframes = ObjectAnimator.ofPropertyValuesHolder(
+                    animatorTarget,
+                    PropertyValuesHolder.ofKeyframe("translationX",
+                            Keyframe.ofFloat(0f, 0f),
+                            Keyframe.ofFloat(0.5f, 84f),
+                            Keyframe.ofFloat(1f, 0f)),
+                    PropertyValuesHolder.ofFloat("alpha", 1f, 0.6f, 1f));
+            keyframes.setDuration(700L);
+            ValueAnimator colors = ValueAnimator.ofArgb(
+                    0xFF315CAB, 0xFFE68145, 0xFF315CAB);
+            colors.setDuration(700L);
+            colors.addUpdateListener(animation -> {
+                Object value = animation.getAnimatedValue();
+                if (value instanceof Number) {
+                    animatorTarget.setBackgroundColor(((Number) value).intValue());
+                }
+            });
+            AnimatorSet set = new AnimatorSet();
+            set.playTogether(keyframes, colors);
+            set.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    animatorApiStatus.setText("KEYFRAME ANIMATOR COMPLETE");
+                }
+            });
+            set.start();
+        });
+        if (drawableButton != null) drawableButton.setOnClickListener(view -> {
+            animatorApiStatus.setText("ANIMATION DRAWABLE RUNNING");
+            AnimationDrawable drawable = new AnimationDrawable();
+            drawable.addFrame(new ColorDrawable(0xFF315CAB), 120);
+            drawable.addFrame(new ColorDrawable(0xFFE68145), 120);
+            drawable.addFrame(new ColorDrawable(0xFF13866F), 120);
+            drawable.setOneShot(true);
+            drawable.start();
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() ->
+                    animatorApiStatus.setText("ANIMATION DRAWABLE COMPLETE frames="
+                            + drawable.getNumberOfFrames()), 450L);
+        });
+        if (layoutButton != null && layoutStrip != null) layoutButton.setOnClickListener(view -> {
+            LayoutAnimationController controller = new LayoutAnimationController(
+                    AnimationUtils.makeInAnimation(this, true));
+            controller.setDelay(0.35f);
+            layoutStrip.setLayoutAnimation(controller);
+            layoutStrip.startLayoutAnimation();
+            LayoutTransition transition = new LayoutTransition();
+            transition.setDuration(250L);
+            layoutStrip.setLayoutTransition(transition);
+            boolean retained = layoutStrip.getLayoutTransition() == transition;
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() ->
+                    animatorApiStatus.setText("LAYOUT ANIMATION COMPLETE transition="
+                            + retained), 700L);
+        });
+    }
+
+    private void resetAnimatorTarget() {
+        animatorTarget.setTranslationX(0f);
+        animatorTarget.setTranslationY(0f);
+        animatorTarget.setScaleX(1f);
+        animatorTarget.setScaleY(1f);
+        animatorTarget.setAlpha(1f);
     }
 
     /**

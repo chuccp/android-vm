@@ -1,4 +1,4 @@
-# target-app — v2 顶层测试 app（旧 guest 考卷继任）
+# target-app — 独立测试 APK
 
 ## 定位
 
@@ -151,9 +151,12 @@ dex 规模 5 个 classes*.dex（三方占大头）。
 由无限循环的 `ValueAnimator` 驱动相位、位移和明暗变化；两个
 `LoadingIndicatorView` 分别放在 AI 消息区和底栏，共享同一个自绘控件。
 页面还演示了工具进度文案的最短停留、只保留最后一条更新以及 hide() 停止动画。
+同一页继续验证 `ObjectAnimator`、`ViewPropertyAnimator` 和
+`StateListAnimator`：三者都复用 Guest 主线程帧泵并驱动真实 View 属性。
 
 1. **APK 导入主用法**：执行 `./gradlew :target-app:assembleDebug`，启动宿主后点击
-   「导入 APK」选择 `target-app-debug.apk`，再点击应用网格中的「Minimal Android」。
+   「导入 APK」选择 `target-app-debug.apk`。UI 会把文件上传到设备内 MCP，
+   通过 `install_apk` 安装后再点击应用网格中的「Minimal Android」。
    测试走与普通应用相同的生命周期、首帧物化和常驻会话链路；该 APK 不再进入宿主 assets。
 2. **VM 语义辅助测试（可选）**：按 `app/src/main/cpp/tests/core/apk_run_smoke.cc` 的引导链加载——
    boot classpath = runtime.dex，app loader = 本 APK（`Session::Open` + `AddAppDexFile` +
@@ -163,7 +166,7 @@ dex 规模 5 个 classes*.dex（三方占大头）。
    regex=101、stringIO=102、packageManager=103、localDate=104、calendar=105、map=106、suspendingInit=107、
    susEntry=108、genericReflection=109、mappedBuffer=110、delayedQueue=111、annotation=112、objects=113、
    androidValue=114、valueUtil=115、capabilities.run=283、协程 301-305、三方 401-413、netty 601-623）。
-3. **自动化导入回归**：`tools/imported_apk_tests.sh` 构建独立 APK，通过 SAF 导入，
+3. **自动化导入回归**：`tools/imported_apk_tests.sh` 构建独立 APK，通过进程内 MCP 上传/安装/启动，
    点击应用条目，并断言 `firstFrame.present` 与真实 View 物化。
 4. **加固 .so**：从 APK `lib/<abi>/` 提取 `libhardened_payload.so` + `libhardened_fixture.so`，
    经 Guest Native VM 的 ELF loader 和 AArch64 CPU 加载（先 payload 后 fixture，
@@ -197,7 +200,7 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
    - render_smoke → 桥接断言（首帧管线 phase 序保留；像素金样改桥轨结构断言：协议侧
      ViewSnapshot 字段/revision/首帧标记）
    - 设备 APK：宿主不再把 target-app 打入 assets；测试只使用独立
-     `target-app-debug.apk`，从宿主「导入 APK」入口进入应用网格
+     `target-app-debug.apk`，从宿主「导入 APK」入口经 MCP 进入应用网格
 3. **自绘渲染轨退役**：删像素光栅化输出（FrameBuffer 产出、8x8 字体光栅、PresentFrame 位图轨、
    nativeGetLastFrame 位图链）；保留 traversal/Canvas/measure/layout 与 draw 命令记录（缝A/缝B 输入引擎）。
 4. **旧 guest 考卷模块下线**：模块目录、settings include、assets 二进制、一切残留引用清零。
@@ -220,5 +223,5 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
 - 2026-12-02（本机可见 Android Emulator `emulator-5554`，API 37 arm64）：
   宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 16/16，
   `JNI_OnLoad version=65542`；R7 `uiautomator` 抓到真实 Guest Gallery/TextView 树。
-- 2026-12-05（API 37 模拟器）：独立 `target-app-debug.apk` 经 SAF 导入，点击应用条目后
+- 2026-12-05（API 37 模拟器）：独立 `target-app-debug.apk` 经设备内 MCP 导入并启动，
   `firstFrame.present` 与 `DexVmUiBridge materialized rev=` 断言通过；宿主底部说明文字已移除。

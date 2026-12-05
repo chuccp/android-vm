@@ -584,6 +584,18 @@ Value ViewSetAlpha(VMState& state, VObject* self, const Value* args, size_t n, b
 Value ViewSetLayoutParams(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewSetScrollX(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewSetScrollY(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ViewSetFitsSystemWindows(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok);
+Value ViewGetFitsSystemWindows(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok);
+Value ViewSetOnApplyWindowInsetsListener(VMState& state, VObject* self, const Value* args,
+                                         size_t n, bool* ok);
+Value ViewGetRootWindowInsets(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok);
+Value ViewRequestApplyInsets(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok);
+Value ViewScrollTo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ViewScrollBy(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewSetTag0(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewSetTagKeyed(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewSetTranslationX(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -606,6 +618,20 @@ Value ViewSetActivated(VMState& state, VObject* self, const Value* args, size_t 
 Value ViewIsActivated(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewSetRotation(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewGetRotation(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ViewSetAnimation(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ViewGetAnimation(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ViewStartAnimation(VMState& state, VObject* self, const Value* args, size_t n,
+                         bool* ok);
+Value ViewClearAnimation(VMState& state, VObject* self, const Value* args, size_t n,
+                         bool* ok);
+Value ViewGroupSetLayoutAnimation(VMState& state, VObject* self, const Value* args,
+                                  size_t n, bool* ok);
+Value ViewGroupStartLayoutAnimation(VMState& state, VObject* self, const Value*,
+                                    size_t, bool* ok);
+Value ViewGroupSetLayoutTransition(VMState& state, VObject* self, const Value* args,
+                                   size_t n, bool* ok);
+Value ViewGroupGetLayoutTransition(VMState& state, VObject* self, const Value*, size_t,
+                                   bool* ok);
 Value ViewSetContentDescription(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok);
 Value ViewGetContentDescription(VMState& state, VObject* self, const Value* args, size_t n,

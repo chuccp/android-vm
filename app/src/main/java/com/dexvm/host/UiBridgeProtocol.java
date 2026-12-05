@@ -80,6 +80,16 @@ final class UiBridgeProtocol {
     static final int PROP_NEXT_FOCUS_RIGHT = 67;
     static final int PROP_CUSTOM_DRAW = 68;
     static final int PROP_IS_VIEW_GROUP = 69;
+    static final int PROP_ROTATION = 70;
+    static final int PROP_ELEVATION = 71;
+    static final int PROP_TRANSLATION_Z = 72;
+    static final int PROP_ENABLED = 73;
+    static final int PROP_SELECTED = 74;
+    static final int PROP_ACTIVATED = 75;
+    static final int PROP_CONTENT_DESCRIPTION = 76;
+    static final int PROP_ACCESSIBILITY_IMPORTANCE = 77;
+    static final int PROP_ACCESSIBILITY_LIVE_REGION = 78;
+    static final int PROP_FITS_SYSTEM_WINDOWS = 79;
 
     static final int TYPE_INT = 1;
     static final int TYPE_FLOAT = 2;
