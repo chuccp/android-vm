@@ -25,6 +25,9 @@
     <string name="animation_scroll_test">RUN SCROLL TEST</string>
     <string name="animation_scroll_status">SCROLL API READY</string>
     <string name="animation_insets_status">INSETS API READY</string>
+    <string name="animation_advanced_status">ADVANCED ANIMATION READY</string>
+    <string name="animation_advanced_action">RUN ADVANCED ANIMATION</string>
+    <string name="animation_path_status">PATH API READY</string>
     <string name="animation_target">ANIMATOR TARGET</string>
     <string name="animation_object">ObjectAnimator</string>
     <string name="animation_view_property">ViewPropertyAnimator</string>

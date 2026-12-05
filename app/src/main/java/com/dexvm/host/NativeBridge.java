@@ -29,6 +29,13 @@ public final class NativeBridge {
     public static native void nativeFontComplete(long id, long handle, float width,
                                                  int[] metrics, boolean metricsOk);
 
+    // ---- Skia path worker（guest Path.op/drawPath -> 宿主真 Skia）----
+    public static native long nativeSkiaPathNextRequest();
+
+    public static native byte[] nativeSkiaPathRequest(long id);
+
+    public static native void nativeSkiaPathComplete(long id, byte[] response);
+
     /**
      * 宿主桥接值面：把系统服务真值快照（"k=v\n" 行编码，如 telephony.*）推入
      * VM；guest lib 类经 com.dexvm.runtime.Host.get(key) 读取（桥接优先口径）。

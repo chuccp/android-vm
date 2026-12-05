@@ -31,6 +31,7 @@
 #include "core/exception.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
+#include "core/skia_path_worker.h"
 #include "core/framework_builtins_internal.h"
 #include "core/framework_dialog.h"
 #include "core/toast_bridge.h"
@@ -1997,6 +1998,50 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   if (host_bridge != nullptr) {
     AddIntrinsicMethod(host_bridge, "get", {"Ljava/lang/String;"}, "Ljava/lang/String;", stat,
                        HostGet);
+  }
+
+  VClass* skia_path =
+      MakeClass(linker, &all, "Lcom/dexvm/runtime/SkiaPath;", object, 0, pub | kAccFinal);
+  if (skia_path != nullptr) {
+    AddIntrinsicMethod(
+        skia_path, "op", {"[F", "I", "[F", "I", "I"}, "[F", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          Value result{};
+          if (n < 5 || args[0].ref == nullptr || args[2].ref == nullptr) return result;
+          auto read_floats = [](VArray* array) {
+            std::vector<float> values;
+            if (array == nullptr) return values;
+            values.resize(static_cast<size_t>(std::max(0, array->length)));
+            for (int32_t i = 0; i < array->length; i++) {
+              float value = 0.0f;
+              std::memcpy(&value, array->data() + static_cast<size_t>(i) * 8,
+                          sizeof(value));
+              values[static_cast<size_t>(i)] = value;
+            }
+            return values;
+          };
+          std::vector<float> path_a =
+              read_floats(reinterpret_cast<VArray*>(args[0].ref));
+          std::vector<float> path_b =
+              read_floats(reinterpret_cast<VArray*>(args[2].ref));
+          std::vector<float> encoded;
+          if (!RequestSkiaPathBoolean(path_a, args[1].i, path_b, args[3].i,
+                                      args[4].i, &encoded)) {
+            return result;
+          }
+          VClass* array_class =
+              state.linker->FindArrayClass(state.linker->PrimitiveClass('F'));
+          VArray* array =
+              state.linker->AllocArray(array_class, static_cast<int32_t>(encoded.size()));
+          if (array == nullptr) return result;
+          for (size_t i = 0; i < encoded.size(); i++) {
+            float value = encoded[i];
+            std::memcpy(array->data() + i * 8, &value, sizeof(value));
+          }
+          result.ref = reinterpret_cast<ObjHeader*>(array);
+          return result;
+        });
   }
 
   // android.view.VmLayoutHost：lib VmLayoutInflater 的平台钩子（资源布局引擎

@@ -148,6 +148,11 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             Log.e(TAG_OPEN, "FontBridge start failed", t);
         }
+        try {
+            SkiaPathBridge.start();
+        } catch (Throwable t) {
+            Log.e(TAG_OPEN, "SkiaPathBridge start failed", t);
+        }
         buildUi();
         refreshApps();
         if (savedInstanceState != null) {

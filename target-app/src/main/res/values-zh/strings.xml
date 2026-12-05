@@ -18,6 +18,9 @@
     <string name="animation_scroll_test">运行滚动测试</string>
     <string name="animation_scroll_status">滚动 API 待测</string>
     <string name="animation_insets_status">系统栏 Insets API 待测</string>
+    <string name="animation_advanced_status">高级动画 API 待测</string>
+    <string name="animation_advanced_action">运行高级动画</string>
+    <string name="animation_path_status">Path API 待测</string>
     <string name="animation_target">属性动画目标</string>
     <string name="animation_object">ObjectAnimator</string>
     <string name="animation_view_property">ViewPropertyAnimator</string>

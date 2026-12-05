@@ -70,6 +70,7 @@ add_library(dexvm_runtime STATIC
   core/framework_digest.cc
   core/framework_collections.cc
   core/framework_font.cc
+  core/skia_path_worker.cc
   core/framework_fragment.cc
   core/framework_inflate.cc
   core/framework_media.cc

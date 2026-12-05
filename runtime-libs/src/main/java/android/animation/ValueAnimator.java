@@ -27,10 +27,6 @@ public class ValueAnimator extends Animator {
         void onAnimationUpdate(ValueAnimator animation);
     }
 
-    public interface TypeEvaluator<T> {
-        T evaluate(float fraction, T startValue, T endValue);
-    }
-
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final ArrayList<AnimatorUpdateListener> mUpdateListeners =
             new ArrayList<AnimatorUpdateListener>();
@@ -57,6 +53,8 @@ public class ValueAnimator extends Animator {
     private int mRepeatMode = RESTART;
     private int mLastRepeatCycle = -1;
     private float mAnimatedFraction;
+    private float mTimeScale = 1f;
+    private long mCurrentPlayTime;
     private boolean mRunning;
     private boolean mStarted;
 
@@ -91,6 +89,12 @@ public class ValueAnimator extends Animator {
         a.mEvaluator = evaluator;
         a.mObjectValues = values;
         return a;
+    }
+
+    protected void configureObjectValues(TypeEvaluator evaluator, Object... values) {
+        mValueMode = VALUE_OBJECT;
+        mEvaluator = evaluator;
+        mObjectValues = values;
     }
 
     public static ValueAnimator ofArgb(int... values) {
@@ -129,6 +133,49 @@ public class ValueAnimator extends Animator {
     }
 
     @Override
+    public long getTotalDuration() {
+        if (mRepeatCount == INFINITE) return -1;
+        return mStartDelay + mDuration * (mRepeatCount + 1L);
+    }
+
+    @Override
+    public void setCurrentPlayTime(long playTime) {
+        mCurrentPlayTime = Math.max(0L, playTime);
+        long active = Math.max(0L, mCurrentPlayTime - mStartDelay);
+        long total = mDuration * (mRepeatCount == INFINITE
+                ? 1L : Math.max(1L, mRepeatCount + 1L));
+        if (mRepeatCount != INFINITE && active >= total) {
+            applyFraction(1f, true);
+        } else {
+            long cycle = active / Math.max(1L, mDuration);
+            float fraction = (active % Math.max(1L, mDuration)) / (float) mDuration;
+            if (mRepeatMode == REVERSE && (cycle & 1L) == 1L) fraction = 1f - fraction;
+            applyFraction(fraction, true);
+        }
+        if (mRunning) {
+            mStartTime = SystemClock.uptimeMillis() - (long) (mCurrentPlayTime / mTimeScale);
+        }
+    }
+
+    @Override
+    public long getCurrentPlayTime() {
+        if (!mRunning || mStartTime == 0L) return mCurrentPlayTime;
+        long elapsed = (long) ((SystemClock.uptimeMillis() - mStartTime) * mTimeScale);
+        return Math.max(0L, Math.min(getTotalDuration() < 0 ? Long.MAX_VALUE
+                : getTotalDuration(), elapsed));
+    }
+
+    @Override
+    public void setTimeScale(float timeScale) {
+        mTimeScale = Math.max(0.0001f, timeScale);
+    }
+
+    @Override
+    public float getTimeScale() {
+        return mTimeScale;
+    }
+
+    @Override
     public void setInterpolator(TimeInterpolator value) {
         mInterpolator = value;
     }
@@ -139,7 +186,7 @@ public class ValueAnimator extends Animator {
     }
 
     public void setCurrentFraction(float fraction) {
-        applyFraction(fraction, false);
+        setCurrentPlayTime((long) (Math.max(0f, Math.min(1f, fraction)) * mDuration));
     }
 
     public float getAnimatedFraction() {
@@ -267,7 +314,7 @@ public class ValueAnimator extends Animator {
             return;
         }
 
-        long elapsed = now - mStartTime;
+        long elapsed = (long) ((now - mStartTime) * mTimeScale);
         long boundedDuration = Math.max(1L, mDuration);
         int cycle = (int) (elapsed / boundedDuration);
         long cycleElapsed = elapsed % boundedDuration;

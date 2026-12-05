@@ -16,6 +16,7 @@
 #include <new>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -26,6 +27,7 @@
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
 #include "core/intrinsic.h"
+#include "core/skia_path_worker.h"
 
 // 桥接缝（core/framework_view.cc 实现体）：setOnClickListener NoOp -> 监听器
 // 登记（viewId -> guest listener 注入面，bridge/ui_bridge_input.h 契约）。
@@ -1552,6 +1554,23 @@ int PaintStrokeCapOrdinal(VObject* paint) {
   return of != nullptr ? GetIField(cap, of->offset) : 0;
 }
 
+int PaintStrokeJoinOrdinal(VObject* paint) {
+  if (paint == nullptr) return 0;
+  VField* f = FindInstanceField(paint->klass, "mStrokeJoin");
+  if (f == nullptr) return 0;
+  ObjHeader* ref = GetRefField(paint, f->offset);
+  if (ref == nullptr) return 0;
+  VObject* join = reinterpret_cast<VObject*>(ref);
+  VField* of = FindInstanceField(join->klass, "ordinal");
+  return of != nullptr ? GetIField(join, of->offset) : 0;
+}
+
+bool PaintAntiAlias(VObject* paint) {
+  if (paint == nullptr) return false;
+  VField* flags = FindInstanceField(paint->klass, "mFlags");
+  return flags != nullptr && (GetIField(paint, flags->offset) & 1) != 0;
+}
+
 // Matrix.mValues float[9] -> 3x2（Android 平面序 {MSCALE_X,MSKEW_X,MTRANS_X,
 // MSKEW_Y,SCALE_Y,MTRANS_Y,...} -> {a,b,c,d,e,f}）。
 bool MatrixRead6(VObject* mo, float out[6]) {
@@ -2119,11 +2138,135 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
 }
 
 Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  (void)args;
-  (void)n;
-  // 路径光栅化缝后置：占位无操作（缺口记录于需求报告）。
   *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 2 || args[0].ref == nullptr) return Value{};
+  VObject* path = reinterpret_cast<VObject*>(args[0].ref);
+  VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
+  Value encoded;
+  if (!CallVirtual(state, path, "getRenderPathData", {}, "[F", nullptr, 0, &encoded) ||
+      encoded.ref == nullptr) {
+    state.ClearException();
+    return Value{};
+  }
+  VArray* data = reinterpret_cast<VArray*>(encoded.ref);
+  auto slot_f = [&](int32_t index) {
+    float value = 0;
+    std::memcpy(&value, data->data() + static_cast<size_t>(index) * 8, sizeof(value));
+    return value;
+  };
+  if (data->length < 1) return Value{};
+  int32_t contour_count = static_cast<int32_t>(slot_f(0));
+  std::vector<std::vector<std::pair<float, float>>> contours;
+  int32_t cursor = 1;
+  for (int32_t contour = 0; contour < contour_count; contour++) {
+    if (cursor + 1 >= data->length) break;
+    int32_t point_count = static_cast<int32_t>(slot_f(cursor++));
+    cursor++;  // closed flag; segment geometry already contains the closing edge
+    std::vector<std::pair<float, float>> points;
+    for (int32_t i = 0; i < point_count && cursor + 1 < data->length; i++) {
+      float x = slot_f(cursor++);
+      float y = slot_f(cursor++);
+      points.push_back({x, y});
+    }
+    if (points.size() >= 2) contours.push_back(std::move(points));
+  }
+  if (contours.empty()) return Value{};
+  const int32_t style = PaintStyleOrdinal(paint);
+  const uint32_t color = PaintColor(paint);
+  const float stroke = std::max(0.0f, PaintStrokeWidth(paint));
+  const int32_t cap = PaintStrokeCapOrdinal(paint);
+  float min_x = contours[0][0].first;
+  float min_y = contours[0][0].second;
+  float max_x = min_x;
+  float max_y = min_y;
+  for (const auto& contour : contours) {
+    for (const auto& point : contour) {
+      min_x = std::min(min_x, point.first);
+      min_y = std::min(min_y, point.second);
+      max_x = std::max(max_x, point.first);
+      max_y = std::max(max_y, point.second);
+    }
+  }
+  Value command_value;
+  std::vector<float> command_data;
+  if (CallVirtual(state, path, "getCommandData", {}, "[F", nullptr, 0,
+                  &command_value) &&
+      command_value.ref != nullptr) {
+    VArray* commands = reinterpret_cast<VArray*>(command_value.ref);
+    command_data.resize(static_cast<size_t>(std::max(0, commands->length)));
+    for (int32_t i = 0; i < commands->length; i++) {
+      float value = 0.0f;
+      std::memcpy(&value, commands->data() + static_cast<size_t>(i) * 8,
+                  sizeof(value));
+      command_data[static_cast<size_t>(i)] = value;
+    }
+  }
+  int fill_type = 0;
+  Value fill_value;
+  if (CallVirtual(state, path, "getFillTypeOrdinal", {}, "I", nullptr, 0,
+                  &fill_value)) {
+    fill_type = fill_value.i;
+  }
+  float padding = std::max(2.0f, stroke + 2.0f);
+  int raster_left = static_cast<int32_t>(std::floor(min_x - padding));
+  int raster_top = static_cast<int32_t>(std::floor(min_y - padding));
+  int raster_width =
+      static_cast<int32_t>(std::ceil(max_x + padding)) - raster_left;
+  int raster_height =
+      static_cast<int32_t>(std::ceil(max_y + padding)) - raster_top;
+  if (!command_data.empty() && raster_width > 0 && raster_height > 0 &&
+      static_cast<int64_t>(raster_width) * raster_height <= 16 * 1024 * 1024) {
+    std::vector<int32_t> pixels;
+    if (dexvm::runtime::RequestSkiaPathRaster(
+            command_data, fill_type, raster_left, raster_top,
+            raster_width, raster_height, static_cast<int32_t>(color), stroke,
+            style, cap, PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint),
+            &pixels)) {
+      std::vector<int32_t> slot_pixels(pixels.size() * 2, 0);
+      for (size_t i = 0; i < pixels.size(); i++) slot_pixels[i * 2] = pixels[i];
+      cx->DrawBitmapBlock(slot_pixels.data(), raster_width, raster_height, 0, 0,
+                          raster_width, raster_height,
+                          static_cast<float>(raster_left),
+                          static_cast<float>(raster_top),
+                          static_cast<float>(raster_left + raster_width),
+                          static_cast<float>(raster_top + raster_height));
+      return Value{};
+    }
+  }
+  if (style != 1) {
+    float top = min_y;
+    float bottom = max_y;
+    float fill_step = std::max(1.0f, std::min(2.0f, stroke <= 0 ? 1.0f : stroke));
+    for (float y = top; y <= bottom; y += fill_step) {
+      std::vector<float> crossings;
+      for (const auto& contour : contours) {
+        for (size_t i = 0; i < contour.size(); i++) {
+          const auto& a = contour[i];
+          const auto& b = contour[(i + 1) % contour.size()];
+          if ((a.second > y) == (b.second > y) || a.second == b.second) continue;
+          float t = (y - a.second) / (b.second - a.second);
+          crossings.push_back(a.first + (b.first - a.first) * t);
+        }
+      }
+      std::sort(crossings.begin(), crossings.end());
+      for (size_t i = 0; i + 1 < crossings.size(); i += 2) {
+        cx->DrawLineF(crossings[i], y, crossings[i + 1], y, fill_step, color, 0);
+      }
+    }
+  }
+  if (style != 0) {
+    for (const auto& contour : contours) {
+      for (size_t i = 1; i < contour.size(); i++) {
+        cx->DrawLineF(contour[i - 1].first, contour[i - 1].second, contour[i].first,
+                      contour[i].second, stroke, color, cap);
+      }
+    }
+  }
   return Value{};
 }
 

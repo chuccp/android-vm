@@ -2,11 +2,13 @@ package android.animation;
 
 import android.content.Context;
 import android.content.res.XmlResourceParser;
+import android.graphics.PathParser;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
 import android.view.animation.OvershootInterpolator;
+import android.view.animation.PathInterpolator;
 import org.xmlpull.v1.XmlPullParser;
 
 import java.util.ArrayList;
@@ -25,7 +27,7 @@ public class AnimatorInflater {
             int event = parser.next();
             while (event != XmlPullParser.END_DOCUMENT) {
                 if (event == XmlPullParser.START_TAG) {
-                    return inflateElement(parser);
+                    return inflateElement(context, parser);
                 }
                 event = parser.next();
             }
@@ -44,7 +46,7 @@ public class AnimatorInflater {
             int event = parser.next();
             while (event != XmlPullParser.END_DOCUMENT) {
                 if (event == XmlPullParser.START_TAG) {
-                    return inflateStateList(parser);
+                    return inflateStateList(context, parser);
                 }
                 event = parser.next();
             }
@@ -56,7 +58,16 @@ public class AnimatorInflater {
         return new StateListAnimator();
     }
 
-    private static Animator inflateElement(XmlResourceParser parser) throws Exception {
+    public static TimeInterpolator loadInterpolator(Context context, int id) {
+        try {
+            return loadInterpolatorResource(context, id);
+        } catch (Throwable ignored) {
+            return new LinearInterpolator();
+        }
+    }
+
+    private static Animator inflateElement(Context context, XmlResourceParser parser)
+            throws Exception {
         String tag = parser.getName();
         if ("set".equals(tag)) {
             AnimatorSet set = new AnimatorSet();
@@ -66,7 +77,7 @@ public class AnimatorInflater {
             int event = parser.next();
             while (event != XmlPullParser.END_DOCUMENT) {
                 if (event == XmlPullParser.START_TAG) {
-                    set.addChild(inflateElement(parser));
+                    set.addChild(inflateElement(context, parser));
                 } else if (event == XmlPullParser.END_TAG) {
                     break;
                 }
@@ -105,7 +116,17 @@ public class AnimatorInflater {
             animator = ValueAnimator.ofFloat(from, to);
             consumeEndTag(parser);
         }
-        animator.setInterpolator(interpolator(attr(parser, "interpolator")));
+        TimeInterpolator resolvedInterpolator = resolveInterpolator(
+                context, attr(parser, "interpolator"));
+        if (resolvedInterpolator instanceof LinearInterpolator
+                && attr(parser, "controlX1") != null) {
+            resolvedInterpolator = new PathInterpolator(
+                    attrFloat(parser, "controlX1", 0.5f),
+                    attrFloat(parser, "controlY1", 0f),
+                    attrFloat(parser, "controlX2", 0.5f),
+                    attrFloat(parser, "controlY2", 1f));
+        }
+        animator.setInterpolator(resolvedInterpolator);
         animator.setDuration(attrLong(parser, "duration", 300L));
         animator.setStartDelay(attrLong(parser, "startOffset", 0L));
         if (animator instanceof ValueAnimator) {
@@ -145,7 +166,9 @@ public class AnimatorInflater {
                 frames.toArray(new Keyframe[frames.size()]));
     }
 
-    private static StateListAnimator inflateStateList(XmlResourceParser parser) throws Exception {
+    private static StateListAnimator inflateStateList(Context context,
+                                                      XmlResourceParser parser)
+            throws Exception {
         StateListAnimator states = new StateListAnimator();
         int event = parser.next();
         while (event != XmlPullParser.END_DOCUMENT) {
@@ -158,7 +181,7 @@ public class AnimatorInflater {
                     childEvent = parser.next();
                 }
                 if (childEvent == XmlPullParser.START_TAG) {
-                    states.addState(specs, inflateElement(parser));
+                    states.addState(specs, inflateElement(context, parser));
                 }
             } else if (event == XmlPullParser.END_TAG) {
                 break;
@@ -237,13 +260,76 @@ public class AnimatorInflater {
         }
     }
 
-    private static TimeInterpolator interpolator(String value) {
+    private static TimeInterpolator resolveInterpolator(Context context, String value) {
         if ("accelerate".equals(value)) return new AccelerateInterpolator();
         if ("decelerate".equals(value)) return new DecelerateInterpolator();
         if ("accelerateDecelerate".equals(value)) {
             return new AccelerateDecelerateInterpolator();
         }
         if ("overshoot".equals(value)) return new OvershootInterpolator();
+        if (value != null && (value.startsWith("@anim/") || value.startsWith("@"))) {
+            String name = value.substring(value.lastIndexOf('/') + 1);
+            if (name.startsWith("@")) name = name.substring(1);
+            try {
+                int id = context.getResources().getIdentifier(
+                        name, "anim", context.getPackageName());
+                if (id != 0) return loadInterpolatorResource(context, id);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (value != null) {
+            String numeric = value.startsWith("@") ? value.substring(1) : value;
+            int slash = numeric.lastIndexOf('/');
+            if (slash >= 0) numeric = numeric.substring(slash + 1);
+            try {
+                int id = Integer.parseInt(numeric);
+                if (id != 0) return loadInterpolatorResource(context, id);
+            } catch (Throwable ignored) {
+            }
+        }
         return new LinearInterpolator();
     }
+
+    private static TimeInterpolator loadInterpolatorResource(Context context, int id)
+            throws Exception {
+        XmlResourceParser parser = context.getResources().getXml(id);
+        try {
+            int event = parser.next();
+            while (event != XmlPullParser.END_DOCUMENT) {
+                if (event == XmlPullParser.START_TAG) {
+                    String tag = parser.getName();
+                    if ("pathInterpolator".equals(tag)) {
+                        String pathData = attr(parser, "pathData");
+                        if (pathData != null) {
+                            return new PathInterpolator(
+                                    PathParser.createPathFromPathData(pathData));
+                        }
+                        return new PathInterpolator(
+                                attrFloat(parser, "controlX1", 0.5f),
+                                attrFloat(parser, "controlY1", 0f),
+                                attrFloat(parser, "controlX2", 0.5f),
+                                attrFloat(parser, "controlY2", 1f));
+                    }
+                    if ("linearInterpolator".equals(tag)) return new LinearInterpolator();
+                    if ("accelerateInterpolator".equals(tag)) {
+                        return new AccelerateInterpolator(attrFloat(parser, "factor", 1f));
+                    }
+                    if ("decelerateInterpolator".equals(tag)) {
+                        return new DecelerateInterpolator(attrFloat(parser, "factor", 1f));
+                    }
+                    if ("accelerateDecelerateInterpolator".equals(tag)) {
+                        return new AccelerateDecelerateInterpolator();
+                    }
+                    if ("overshootInterpolator".equals(tag)) {
+                        return new OvershootInterpolator(attrFloat(parser, "tension", 2f));
+                    }
+                }
+                event = parser.next();
+            }
+        } finally {
+            parser.close();
+        }
+        return new LinearInterpolator();
+    }
+
 }

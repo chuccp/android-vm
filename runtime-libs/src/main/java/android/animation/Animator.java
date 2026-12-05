@@ -44,6 +44,25 @@ public abstract class Animator implements Cloneable {
         return 0;
     }
 
+    public long getTotalDuration() {
+        long duration = getDuration();
+        return duration < 0 ? -1 : duration + getStartDelay();
+    }
+
+    public void setCurrentPlayTime(long playTime) {
+    }
+
+    public long getCurrentPlayTime() {
+        return 0;
+    }
+
+    public void setTimeScale(float timeScale) {
+    }
+
+    public float getTimeScale() {
+        return 1f;
+    }
+
     public void setInterpolator(TimeInterpolator value) {
     }
 

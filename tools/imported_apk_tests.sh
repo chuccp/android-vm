@@ -312,6 +312,47 @@ if ! printf '%s' "$INSETS_STATUS" | grep -q 'fits=true'; then
 fi
 echo "PASS: WindowInsets values, listener dispatch and fitsSystemWindows state"
 
+if ! tap_label "RUN ADVANCED ANIMATION" 2>/dev/null; then
+  tap_label "运行高级动画"
+fi
+if ! wait_for_contains "ADVANCED ANIMATION COMPLETE" 8; then
+  echo "imported_apk_tests: advanced animation APIs did not complete" >&2
+  exit 1
+fi
+ADVANCED_STATUS="$(dump_ui | sed 's/></>\n</g' |
+  grep -F 'text="ADVANCED ANIMATION COMPLETE' | head -1)"
+for expected in 'curve=true' 'order=true' 'scale=2.0' 'total=300' 'seekTime=250' \
+    'property=1.0' 'propertyObj=8.0,16.0' 'svgLength='; do
+  if ! printf '%s' "$ADVANCED_STATUS" | grep -Fq "$expected"; then
+    echo "imported_apk_tests: advanced animation state missing $expected" >&2
+    echo "$ADVANCED_STATUS" >&2
+    exit 1
+  fi
+done
+if ! wait_for_contains "PATH DRAW LENGTH=" 5; then
+  echo "imported_apk_tests: PathMeasure/drawPath probe did not run" >&2
+  exit 1
+fi
+PATH_STATUS="$(dump_ui | sed 's/></>\n</g' |
+  grep -F 'text="PATH DRAW LENGTH=' | head -1)"
+if ! printf '%s' "$PATH_STATUS" | grep -q 'POS_OK=true' ||
+    ! printf '%s' "$PATH_STATUS" | grep -q 'SEGMENT=true' ||
+    ! printf '%s' "$PATH_STATUS" | grep -q 'BOOLEAN=true' ||
+    ! printf '%s' "$PATH_STATUS" | grep -q 'BLEN='; then
+  echo "imported_apk_tests: PathMeasure position/segment invalid: $PATH_STATUS" >&2
+  exit 1
+fi
+SKIA_LOG="$("$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s DexVmSkia:I)"
+if ! printf '%s\n' "$SKIA_LOG" | grep 'worker started' >/dev/null ||
+    ! printf '%s\n' "$SKIA_LOG" | grep 'boolean op=' >/dev/null ||
+    ! printf '%s\n' "$SKIA_LOG" | grep 'rasterized ' >/dev/null; then
+  echo "imported_apk_tests: host Skia path worker was not exercised" >&2
+  printf '%s\n' "$SKIA_LOG" >&2
+  exit 1
+fi
+echo "PASS: XML PathInterpolator/SVG A-S-T, Property, ofObject, dependency graph, seek and timeScale"
+echo "PASS: host Skia Path.op/rasterization, PathMeasure and Path boolean union"
+
 sleep 2
 REVISIONS_AFTER="$(bridge_revision_count)"
 if [ "$REVISIONS_AFTER" -le "$((REVISIONS_BEFORE + 5))" ]; then

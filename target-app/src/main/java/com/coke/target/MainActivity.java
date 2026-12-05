@@ -9,7 +9,10 @@ import android.animation.Keyframe;
 import android.animation.LayoutTransition;
 import android.animation.ObjectAnimator;
 import android.animation.PropertyValuesHolder;
+import android.util.Property;
 import android.animation.StateListAnimator;
+import android.animation.TimeInterpolator;
+import android.animation.TypeEvaluator;
 import android.animation.ValueAnimator;
 import android.app.AlertDialog;
 import android.app.Dialog;
@@ -36,6 +39,7 @@ import android.widget.CheckBox;
 import android.widget.CheckedTextView;
 import android.widget.DatePicker;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.GridView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
@@ -63,9 +67,16 @@ import android.widget.VideoView;
 import android.webkit.WebView;
 import android.graphics.drawable.AnimationDrawable;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PathMeasure;
+import android.transition.PathMotion;
+import android.transition.PatternPathMotion;
 import android.view.animation.Animation;
 import android.view.animation.AnimationUtils;
 import android.view.animation.LayoutAnimationController;
+import android.view.animation.PathInterpolator;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -566,6 +577,11 @@ public final class MainActivity extends FragmentActivity {
         Button scrollTestButton = (Button) findViewById(R.id.runtime_scroll_test_action);
         TextView scrollStatus = (TextView) findViewById(R.id.runtime_scroll_status);
         TextView insetsStatus = (TextView) findViewById(R.id.runtime_insets_status);
+        Button advancedButton =
+                (Button) findViewById(R.id.runtime_advanced_animation_action);
+        TextView advancedStatus = (TextView) findViewById(R.id.runtime_advanced_status);
+        FrameLayout pathProbeSlot = (FrameLayout) findViewById(R.id.runtime_path_probe_slot);
+        TextView pathStatus = (TextView) findViewById(R.id.runtime_path_status);
         if (animatorTarget == null || animatorApiStatus == null) {
             return;
         }
@@ -617,6 +633,16 @@ public final class MainActivity extends FragmentActivity {
             });
             new Handler(Looper.getMainLooper()).postDelayed(
                     insetsStatus::requestApplyInsets, 300L);
+        }
+        if (advancedButton != null && advancedStatus != null) {
+            advancedButton.setOnClickListener(view ->
+                    runAdvancedAnimation(animatorTarget, advancedStatus));
+        }
+        if (pathProbeSlot != null && pathStatus != null) {
+            pathProbeSlot.addView(new PathProbeView(this, pathStatus),
+                    new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT));
         }
         if (objectButton != null) objectButton.setOnClickListener(view -> {
             resetAnimatorTarget();
@@ -790,6 +816,235 @@ public final class MainActivity extends FragmentActivity {
                     animatorApiStatus.setText("LAYOUT ANIMATION COMPLETE transition="
                             + retained), 700L);
         });
+    }
+
+    private void runAdvancedAnimation(View target, TextView status) {
+        try {
+            resetAnimatorTarget();
+            Animator customAnimator = AnimatorInflater.loadAnimator(
+                    this, R.animator.advanced_api_animator);
+            TimeInterpolator customInterpolator = customAnimator.getInterpolator();
+            Method loadInterpolator = AnimatorInflater.class.getMethod(
+                    "loadInterpolator", Context.class, int.class);
+            TimeInterpolator resourceInterpolator =
+                    (TimeInterpolator) loadInterpolator.invoke(
+                            null, this, R.anim.custom_path_interpolator);
+            if (resourceInterpolator != null) {
+                customInterpolator = resourceInterpolator;
+            }
+            float interpolatedMidpoint = customInterpolator.getInterpolation(0.5f);
+            boolean curveInterpolator = customInterpolator instanceof PathInterpolator;
+            customAnimator.setTarget(target);
+            customAnimator.start();
+
+            final AnimationModel model = new AnimationModel();
+            ObjectAnimator nonView = ObjectAnimator.ofFloat(model, "level", 0f, 1f);
+            nonView.setDuration(260L);
+
+            TypeEvaluator<PointValue> pointEvaluator =
+                    (fraction, start, end) -> {
+                return new PointValue(
+                        start.x + (end.x - start.x) * fraction,
+                        start.y + (end.y - start.y) * fraction);
+            };
+            ObjectAnimator objectTarget = ObjectAnimator.ofObject(
+                    model, "marker", pointEvaluator,
+                    new PointValue(0f, 0f), new PointValue(10f, 20f));
+            objectTarget.setDuration(260L);
+
+            final float[] objectValueResult = new float[2];
+            ValueAnimator objectValue = ValueAnimator.ofObject(pointEvaluator,
+                    new PointValue(2f, 4f), new PointValue(12f, 24f));
+            objectValue.setDuration(220L);
+            objectValue.addUpdateListener(animation -> {
+                Object value = animation.getAnimatedValue();
+                if (value instanceof PointValue) {
+                    objectValueResult[0] = ((PointValue) value).x;
+                    objectValueResult[1] = ((PointValue) value).y;
+                }
+            });
+
+            AnimationModel propertyModel = new AnimationModel();
+            Property<AnimationModel, Float> levelProperty =
+                    Property.of(AnimationModel.class, Float.class, "level");
+            ObjectAnimator propertyFloat = ObjectAnimator.ofFloat(
+                    propertyModel, levelProperty, 0f, 1f);
+            propertyFloat.setDuration(260L);
+            Property<AnimationModel, PointValue> markerProperty =
+                    Property.of(AnimationModel.class, PointValue.class, "marker");
+            ObjectAnimator propertyObject = ObjectAnimator.ofObject(
+                    propertyModel, markerProperty, pointEvaluator,
+                    new PointValue(1f, 2f), new PointValue(8f, 16f));
+            propertyObject.setDuration(260L);
+
+            AnimatorSet together = new AnimatorSet();
+            together.playTogether(nonView, objectTarget, objectValue,
+                    propertyFloat, propertyObject);
+            together.start();
+
+            Method pathParser = Class.forName("android.graphics.PathParser")
+                    .getMethod("createPathFromPathData", String.class);
+            Path svg = (Path) pathParser.invoke(null,
+                    "M8,60 H40 V20 Q60,0 80,20 T120,20 "
+                            + "C140,0 160,0 180,20 S220,40 240,20 "
+                            + "A30,30 0 0 1 300,50 Z");
+            PathMeasure svgMeasure = new PathMeasure(svg, false);
+            float svgLength = svgMeasure.getLength();
+
+            final boolean[] order = new boolean[3];
+            ValueAnimator first = dependencyAnimator(0, order, 100L);
+            ValueAnimator second = dependencyAnimator(1, order, 100L);
+            ValueAnimator third = dependencyAnimator(2, order, 100L);
+            AnimatorSet graph = new AnimatorSet();
+            graph.play(first).before(second);
+            graph.play(second).before(third);
+            Method setTimeScale = AnimatorSet.class.getMethod(
+                    "setTimeScale", float.class);
+            setTimeScale.invoke(graph, 2f);
+            Method getTimeScale = AnimatorSet.class.getMethod("getTimeScale");
+            float graphScale = ((Number) getTimeScale.invoke(graph)).floatValue();
+            long graphDuration = graph.getTotalDuration();
+
+            AnimationModel seekModel = new AnimationModel();
+            ObjectAnimator seekFirst =
+                    ObjectAnimator.ofFloat(seekModel, "level", 0f, 0.5f);
+            seekFirst.setDuration(100L);
+            ObjectAnimator seekSecond =
+                    ObjectAnimator.ofFloat(seekModel, "level", 0.5f, 1f);
+            seekSecond.setDuration(100L);
+            AnimatorSet seekSet = new AnimatorSet();
+            seekSet.play(seekFirst).before(seekSecond);
+            seekSet.setCurrentPlayTime(250L);
+            float seekLevel = seekModel.getLevel();
+            graph.start();
+
+            status.setText("ADVANCED ANIMATION RUNNING");
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                try {
+                    PointValue marker = model.getMarker();
+                    boolean ordered = order[0] && order[1] && order[2];
+                    status.setText("ADVANCED ANIMATION COMPLETE interp="
+                            + interpolatedMidpoint + " curve=" + curveInterpolator
+                            + " nonView=" + model.getLevel()
+                            + " object=" + marker
+                            + " ofObject=" + objectValueResult[0] + "," + objectValueResult[1]
+                            + " property=" + propertyModel.getLevel()
+                            + " propertyObj=" + propertyModel.getMarker()
+                            + " svgLength=" + svgLength
+                            + " seek=" + seekLevel
+                            + " seekTime=" + seekSet.getCurrentPlayTime()
+                            + " order=" + ordered
+                            + " scale=" + graphScale
+                            + " total=" + graphDuration);
+                } catch (Throwable error) {
+                    status.setText("ADVANCED ANIMATION FAILED " + error);
+                }
+            }, 1500L);
+        } catch (Throwable error) {
+            status.setText("ADVANCED ANIMATION FAILED " + error);
+        }
+    }
+
+    private static ValueAnimator dependencyAnimator(final int index, final boolean[] order,
+                                                    long duration) {
+        ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+        animator.setDuration(duration);
+        animator.addUpdateListener(animation -> {
+            float value = ((Number) animation.getAnimatedValue()).floatValue();
+            if (value > 0f) order[index] = true;
+        });
+        return animator;
+    }
+
+    public static final class PointValue {
+        final float x;
+        final float y;
+
+        PointValue(float x, float y) {
+            this.x = x;
+            this.y = y;
+        }
+
+        @Override
+        public String toString() {
+            return x + "," + y;
+        }
+    }
+
+    public static final class AnimationModel {
+        private float level;
+        private PointValue marker = new PointValue(0f, 0f);
+
+        public void setLevel(float level) {
+            this.level = level;
+        }
+
+        public float getLevel() {
+            return level;
+        }
+
+        public void setMarker(PointValue marker) {
+            this.marker = marker;
+        }
+
+        public PointValue getMarker() {
+            return marker;
+        }
+    }
+
+    private static final class PathProbeView extends View {
+        private final TextView status;
+        private boolean reported;
+
+        PathProbeView(Context context, TextView status) {
+            super(context);
+            this.status = status;
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(6f);
+            paint.setColor(0xFF315CAB);
+            Path pattern = new Path();
+            pattern.moveTo(0f, 0f);
+            pattern.cubicTo(0.15f, -1f, 0.75f, 1.4f, 1f, 0f);
+            PathMotion motion = new PatternPathMotion(pattern);
+            Path path = motion.getPath(16f, 58f, 500f, 58f);
+            canvas.drawPath(path, paint);
+
+            PathMeasure measure = new PathMeasure(path, false);
+            float length = measure.getLength();
+            float[] position = new float[2];
+            float[] tangent = new float[2];
+            boolean positioned = measure.getPosTan(length * 0.5f, position, tangent);
+            Path segment = new Path();
+            boolean segmented = measure.getSegment(0f, length * 0.5f, segment, true);
+            Path firstBoolean = new Path();
+            firstBoolean.addRect(8f, 18f, 300f, 82f,
+                    Path.Direction.CW);
+            Path secondBoolean = new Path();
+            secondBoolean.addCircle(250f, 50f, 42f,
+                    Path.Direction.CW);
+            Path booleanResult = new Path();
+            boolean booleanOk = booleanResult.op(firstBoolean, secondBoolean,
+                    Path.Op.UNION);
+            float booleanLength = new PathMeasure(booleanResult, false).getLength();
+            paint.setColor(0xFFE68145);
+            paint.setStrokeWidth(4f);
+            canvas.drawPath(segment, paint);
+            paint.setColor(0xFF13866F);
+            canvas.drawPath(booleanResult, paint);
+            if (!reported) {
+                reported = true;
+                status.setText("PATH DRAW LENGTH=" + length
+                        + " POS=" + position[0] + "," + position[1]
+                        + " TAN=" + tangent[0] + "," + tangent[1]
+                        + " POS_OK=" + positioned + " SEGMENT=" + segmented
+                        + " BOOLEAN=" + booleanOk + " BLEN=" + booleanLength);
+            }
+        }
     }
 
     private void resetAnimatorTarget() {

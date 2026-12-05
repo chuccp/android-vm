@@ -222,7 +222,9 @@ IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
   payload -> fixture 顺序显式加载。
 - Surface/TextureView/GL 和完整 IME 输入链路仍未接线。
 - XML/Java 动画、帧动画、布局动画、无障碍状态、WindowInsets 读取/listener 和
-  `fitsSystemWindows` 已落地；自定义 XML interpolator、PathMotion 与完整无障碍事件流仍待补。
+  `fitsSystemWindows` 已落地；XML SVG pathData（含 A/S/T）、PathMotion、Path/PathMeasure、
+  Path 布尔运算、宿主 Skia Path.op/drawPath、`Property<T,V>`、`ofObject`、
+  非 View ObjectAnimator 和 AnimatorSet 依赖图也已接线。完整无障碍事件流仍待补。
 - Service Runtime 目前是设计基线，尚未实现完整 `startService/bindService` 状态机。
 - “使用 VM”不等于任意加固检测必然通过；只对已建模并测试的 Guest 观察面提供
   一致性保证。

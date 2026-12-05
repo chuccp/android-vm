@@ -89,6 +89,10 @@ public class Path {
         return this.mFillType;
     }
 
+    public int getFillTypeOrdinal() {
+        return mFillType.ordinal();
+    }
+
     public void moveTo(float x, float y) {
         this.mOps.add(new float[] {0, x, y});
         this.mLastX = x;
@@ -134,17 +138,39 @@ public class Path {
     }
 
     public void arcTo(RectF oval, float startAngle, float sweepAngle) {
-        if (oval == null) return;
-        float rad = (float) Math.toRadians(startAngle);
+        arcTo(oval, startAngle, sweepAngle, false);
+    }
+
+    public void arcTo(RectF oval, float startAngle, float sweepAngle, boolean forceMoveTo) {
+        if (oval == null || sweepAngle == 0f) return;
         float cx = oval.centerX();
         float cy = oval.centerY();
         float rx = oval.width() * 0.5f;
         float ry = oval.height() * 0.5f;
-        moveTo(cx + rx * (float) Math.cos(rad), cy + ry * (float) Math.sin(rad));
-    }
-
-    public void arcTo(RectF oval, float startAngle, float sweepAngle, boolean forceMoveTo) {
-        arcTo(oval, startAngle, sweepAngle);
+        float a0 = (float) Math.toRadians(startAngle);
+        float startX = cx + rx * (float) Math.cos(a0);
+        float startY = cy + ry * (float) Math.sin(a0);
+        if (forceMoveTo) moveTo(startX, startY);
+        else lineTo(startX, startY);
+        int steps = Math.max(1, (int) Math.ceil(Math.abs(sweepAngle) / 90f));
+        float delta = (float) Math.toRadians(sweepAngle / steps);
+        float alpha = 4f / 3f * (float) Math.tan(delta / 4f);
+        float angle = a0;
+        for (int i = 0; i < steps; i++) {
+            float next = angle + delta;
+            float cos0 = (float) Math.cos(angle);
+            float sin0 = (float) Math.sin(angle);
+            float cos1 = (float) Math.cos(next);
+            float sin1 = (float) Math.sin(next);
+            float x1 = cx + rx * cos0 - rx * alpha * sin0;
+            float y1 = cy + ry * sin0 + ry * alpha * cos0;
+            float x2 = cx + rx * cos1 + rx * alpha * sin1;
+            float y2 = cy + ry * sin1 - ry * alpha * cos1;
+            float x3 = cx + rx * cos1;
+            float y3 = cy + ry * sin1;
+            cubicTo(x1, y1, x2, y2, x3, y3);
+            angle = next;
+        }
     }
 
     public void close() {
@@ -193,7 +219,29 @@ public class Path {
 
     public void addRoundRect(RectF rect, float rx, float ry, Direction dir) {
         if (rect == null) return;
-        addRect(rect, dir);
+        float w = rect.width();
+        float h = rect.height();
+        rx = Math.max(0f, Math.min(rx, w * 0.5f));
+        ry = Math.max(0f, Math.min(ry, h * 0.5f));
+        if (rx == 0f || ry == 0f) {
+            addRect(rect, dir);
+            return;
+        }
+        boolean ccw = dir == Direction.CCW;
+        moveTo(rect.left + rx, rect.top);
+        lineTo(rect.right - rx, rect.top);
+        arcTo(new RectF(rect.right - 2 * rx, rect.top, rect.right, rect.top + 2 * ry),
+                -90, ccw ? -90 : 90, false);
+        lineTo(rect.right, rect.bottom - ry);
+        arcTo(new RectF(rect.right - 2 * rx, rect.bottom - 2 * ry, rect.right, rect.bottom),
+                0, ccw ? -90 : 90, false);
+        lineTo(rect.left + rx, rect.bottom);
+        arcTo(new RectF(rect.left, rect.bottom - 2 * ry, rect.left + 2 * rx, rect.bottom),
+                90, ccw ? -90 : 90, false);
+        lineTo(rect.left, rect.top + ry);
+        arcTo(new RectF(rect.left, rect.top, rect.left + 2 * rx, rect.top + 2 * ry),
+                180, ccw ? -90 : 90, false);
+        close();
     }
 
     public void addRoundRect(RectF rect, float[] radii, Direction dir) {
@@ -281,17 +329,33 @@ public class Path {
     }
 
     public boolean op(Path path1, Path path2, Op op) {
-        // 布尔运算缝后置：占位 false（缺口显式）。
-        return false;
+        if (path1 == null || path2 == null) return false;
+        Path result = PathBoolean.combine(path1, path2, op);
+        set(result);
+        return true;
     }
 
     public boolean op(Path path, Op op) {
         return op(this, path, op);
     }
 
+    public static boolean op(Path path1, Path path2, Path result, Op op) {
+        if (path1 == null || path2 == null || result == null) return false;
+        result.set(PathBoolean.combine(path1, path2, op));
+        return true;
+    }
+
     public void setLastPoint(float dx, float dy) {
         this.mLastX = dx;
         this.mLastY = dy;
+    }
+
+    float lastX() {
+        return mLastX;
+    }
+
+    float lastY() {
+        return mLastY;
     }
 
     public void incReserve(int extraPtCount) {
@@ -341,5 +405,86 @@ public class Path {
     /** 命令序列（包内渲染缝消费；勿外传）。 */
     ArrayList<float[]> ops() {
         return this.mOps;
+    }
+
+    /**
+     * Flat float encoding for the Canvas bridge:
+     * [contourCount, pointCount, closed, x,y,..., pointCount, closed, x,y...].
+     */
+    public float[] getRenderPathData() {
+        ArrayList<PathGeometry.Contour> contours =
+                PathGeometry.flatten(this, 0.25f);
+        int size = 1;
+        for (int i = 0; i < contours.size(); i++) {
+            size += 2 + contours.get(i).points.size();
+        }
+        float[] data = new float[size];
+        int index = 0;
+        data[index++] = contours.size();
+        for (int i = 0; i < contours.size(); i++) {
+            PathGeometry.Contour contour = contours.get(i);
+            data[index++] = contour.points.size() / 2;
+            data[index++] = contour.closed ? 1 : 0;
+            for (int j = 0; j < contour.points.size(); j++) {
+                data[index++] = contour.points.get(j);
+            }
+        }
+        return data;
+    }
+
+    /** Exact command stream used by the host Skia boolean bridge. */
+    public float[] getCommandData() {
+        int count = 0;
+        for (int i = 0; i < mOps.size(); i++) count += mOps.get(i).length;
+        float[] data = new float[count];
+        int cursor = 0;
+        for (int i = 0; i < mOps.size(); i++) {
+            float[] op = mOps.get(i);
+            System.arraycopy(op, 0, data, cursor, op.length);
+            cursor += op.length;
+        }
+        return data;
+    }
+
+    /** Replaces this path from an exact command stream. */
+    public void setCommandData(float[] data) {
+        mOps.clear();
+        mLastX = mLastY = mStartX = mStartY = 0f;
+        if (data == null) return;
+        int cursor = 0;
+        while (cursor < data.length) {
+            int verb = (int) data[cursor++];
+            if (verb == 0 && cursor + 1 < data.length) {
+                float x = data[cursor++];
+                float y = data[cursor++];
+                mOps.add(new float[] {0f, x, y});
+                mLastX = mStartX = x;
+                mLastY = mStartY = y;
+            } else if (verb == 1 && cursor + 1 < data.length) {
+                float x = data[cursor++];
+                float y = data[cursor++];
+                mOps.add(new float[] {1f, x, y});
+                mLastX = x;
+                mLastY = y;
+            } else if (verb == 2 && cursor + 3 < data.length) {
+                float[] op = {2f, data[cursor++], data[cursor++], data[cursor++],
+                        data[cursor++]};
+                mOps.add(op);
+                mLastX = op[3];
+                mLastY = op[4];
+            } else if (verb == 3 && cursor + 5 < data.length) {
+                float[] op = {3f, data[cursor++], data[cursor++], data[cursor++],
+                        data[cursor++], data[cursor++], data[cursor++]};
+                mOps.add(op);
+                mLastX = op[5];
+                mLastY = op[6];
+            } else if (verb == 4) {
+                mOps.add(new float[] {4f});
+                mLastX = mStartX;
+                mLastY = mStartY;
+            } else {
+                break;
+            }
+        }
     }
 }

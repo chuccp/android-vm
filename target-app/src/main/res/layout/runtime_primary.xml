@@ -743,6 +743,38 @@
                         android:textColor="@color/runtime_accent"
                         android:textSize="14sp" />
 
+                    <Button
+                        android:id="@+id/runtime_advanced_animation_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_advanced_action" />
+
+                    <TextView
+                        android:id="@+id/runtime_advanced_status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_advanced_status"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
+                    <FrameLayout
+                        android:id="@+id/runtime_path_probe_slot"
+                        android:layout_width="match_parent"
+                        android:layout_height="96dp"
+                        android:layout_marginTop="6dp"
+                        android:background="#FFF2F8F5" />
+
+                    <TextView
+                        android:id="@+id/runtime_path_status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/animation_path_status"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
                     <TextView
                         android:id="@+id/runtime_animator_target"
                         android:layout_width="180dp"

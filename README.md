@@ -302,7 +302,7 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
 | 系统栏 / Insets | 宿主 Insets 快照、`getRootWindowInsets`、`requestApplyInsets`、listener、`fitsSystemWindows` | Insets 读取与回调已落地；`WindowInsetsController.show/hide/Appearance` 到宿主控制器仍未接线 |
 | 无障碍 | enabled / selected / activated / contentDescription / liveRegion / importance 状态 | 状态桥已落地；完整无障碍事件、探索与委派仍待接线 |
 | 输入法 | showSoftInput/hideSoftInput、编辑事件回灌 | 骨架已定，待接线 |
-| 动画资源管线 | XML/Java 属性动画、tween、帧动画、布局动画与 View 属性回写 | **已落地**；自定义 interpolator、PathMotion、`ofObject` 等高级面仍待补 |
+| 动画资源管线 | XML/Java 属性动画、SVG A/S/T pathData、PathMotion、Path/PathMeasure、宿主 Skia `Path.op/drawPath`、Property、`ofObject`、非 View ObjectAnimator、依赖图/timeScale/seek | **已落地** |
 | TextureView/SurfaceTexture/Surface | 宿主对象代理、GL 帧回调、native 直通、lockCanvas | 未实现；PAG native 因此暂时被阻断 |
 | 宿主布局 | 物化后的真 View 自行 measure/layout，guest 不再算几何 | **已落地**：有 guest 绝对几何按 bounds 绝对布局，无几何节点宿主 measure/layout |
 
@@ -416,9 +416,10 @@ Debug 宿主在应用进程内启动 `127.0.0.1:18765/mcp` HTTP MCP 服务。
 3. **Surface/TextureView/GL 桥（P1）**
    - 宿主 Surface/SurfaceTexture 代理 + 帧回调 + native 直通；完成后移除
      `org.libpag.*` 临时阻断。
-4. **高级动画语义（P1）**
-   - 常见 XML/Java 属性动画、tween、帧动画和布局动画已接线；
-     下一步补自定义 interpolator、PathMotion、`ofObject` 与复杂编排。
+4. **动画压力与性能（P2）**
+   - SVG A/S/T pathData、Path boolean engine、Path/PathMeasure、`Property<T,V>`、
+     `ofObject`、非 View ObjectAnimator、Builder 依赖图、time scale 与 seek 已接线；
+     下一步仅做复杂路径压力测试和 Skia worker 性能优化，不再保留功能空壳。
 5. **启动速度（P1）**
    - launch 期间派发 IdleHandler，消除 APM `LaunchIdleDispatcher` 的 6×15 s 等待。
 6. **清理与回归（P2）**

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android"
+    android:duration="420"
+    android:controlX1="0.15"
+    android:controlY1="0.9"
+    android:controlX2="0.75"
+    android:controlY2="0.2"
+    android:interpolator="@anim/custom_path_interpolator"
+    android:propertyName="translationX"
+    android:valueFrom="0"
+    android:valueTo="160"
+    android:valueType="floatType" />

@@ -54,6 +54,7 @@
 #include "core/toast_bridge.h"
 #include "core/popup_bridge.h"
 #include "core/sensor_bridge.h"
+#include "core/skia_path_worker.h"
 #include "core/tls_bridge.h"
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
@@ -132,6 +133,35 @@ void AttachProgressObserver(dexvm::framework::LifecycleDriver& driver) {
 
 jstring NativeVmVersion(JNIEnv* env, jclass) {
   return env->functions->NewStringUTF(env, "dexvm-m1");
+}
+
+jlong NativeSkiaPathNextRequest(JNIEnv*, jclass) {
+  return static_cast<jlong>(dexvm::runtime::HostSkiaPathNextRequest());
+}
+
+jbyteArray NativeSkiaPathRequest(JNIEnv* env, jclass, jlong id) {
+  std::vector<uint8_t> request =
+      dexvm::runtime::HostSkiaPathRequestBytes(static_cast<uint64_t>(id));
+  if (request.empty()) return nullptr;
+  jbyteArray array = env->functions->NewByteArray(env, static_cast<jsize>(request.size()));
+  if (array == nullptr) return nullptr;
+  env->functions->SetByteArrayRegion(
+      env, array, 0, static_cast<jsize>(request.size()),
+      reinterpret_cast<const jbyte*>(request.data()));
+  return array;
+}
+
+void NativeSkiaPathComplete(JNIEnv* env, jclass, jlong id, jbyteArray response) {
+  std::vector<uint8_t> bytes;
+  if (response != nullptr) {
+    const jsize length = env->functions->GetArrayLength(env, response);
+    if (length > 0) {
+      bytes.resize(static_cast<size_t>(length));
+      env->functions->GetByteArrayRegion(env, response, 0, length,
+                                         reinterpret_cast<jbyte*>(bytes.data()));
+    }
+  }
+  dexvm::runtime::HostSkiaPathComplete(static_cast<uint64_t>(id), bytes);
 }
 
 // 运行中进度日志快照（UI 轮询；guest/考卷线程写入，互斥保护）
@@ -962,6 +992,12 @@ const JNINativeMethod kMethods[] = {
     {"nativeFontString", "(J)Ljava/lang/String;", reinterpret_cast<void*>(NativeFontString)},
     {"nativeFontText", "(J)Ljava/lang/String;", reinterpret_cast<void*>(NativeFontText)},
     {"nativeFontComplete", "(JJF[IZ)V", reinterpret_cast<void*>(NativeFontComplete)},
+    {"nativeSkiaPathNextRequest", "()J",
+     reinterpret_cast<void*>(NativeSkiaPathNextRequest)},
+    {"nativeSkiaPathRequest", "(J)[B",
+     reinterpret_cast<void*>(NativeSkiaPathRequest)},
+    {"nativeSkiaPathComplete", "(J[B)V",
+     reinterpret_cast<void*>(NativeSkiaPathComplete)},
     {"nativeGetStartingWindow", "()[B",
      reinterpret_cast<void*>(NativeGetStartingWindow)},
     {"nativeSessionStop", "()V", reinterpret_cast<void*>(NativeSessionStop)},
