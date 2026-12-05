@@ -3,9 +3,9 @@
 > 本文是详细技术参考。当前执行顺序、阶段门槛和交付边界见
 > [Guest Native Machine VM 主实施计划](guest-native-machine-vm-design.md)。
 
-> 状态：架构决策与首版实施规格；target APK 设备路径已跑通。  
-> 日期：2026-12-01  
-> 当前实施与测试矩阵：[current-status.md](current-status.md)
+> 状态：架构决策与实施规格；独立测试 APK 的设备路径已跑通。
+> 日期：2026-12-05
+> 当前实施与回归矩阵：[current-status.md](current-status.md)
 > 完整 Bionic/JNI/signal/JIT/SMC 实施计划：[nativevm-full-runtime-implementation.md](nativevm-full-runtime-implementation.md)
 > 目标：Guest APK 内的 ELF `.so` 由本项目自己的 ELF loader 装载，由自己的
 > CPU 解释器/JIT 执行；不调用宿主 `dlopen/dlsym` 装载 Guest `.so`，不把 Guest
@@ -62,24 +62,25 @@ Machine 共享同一个 Guest Session、对象模型和 GC，但是否继续使�
 这些不是“借用宿主 ART 执行 Guest `.so`”。禁止的是让 Guest 原始 PC 进入宿主
 动态链接器或宿主 CPU 直接执行 Guest `.text`。
 
-### 2.3 “不怕加固检查”的准确含义
+### 2.3 Android 环境一致性的准确含义
 
-“虚拟机”本身不是安全证明。必须区分三个不同的保证等级：
+“虚拟机”本身不是兼容性证明。必须区分三个不同的保证等级：
 
 | 保证 | 含义 | 是否能由架构直接保证 |
 | --- | --- | --- |
 | G1 Native 执行隔离 | Guest `.so` 不进入宿主 linker/ART，原始 PC 不交给宿主 CPU 执行 | 可以，由加载器和 CPU 边界强制保证 |
 | G2 Guest 环境一致性 | Java、native、syscall、`/proc`、TLS、JNIEnv、module registry 返回同一套 Guest 状态 | 可以，但必须逐项实现并测试 |
-| G3 任意加固兼容 | 任意第三方 APK 的任意检测算法都成功 | 不能仅凭“使用了 VM”自动保证 |
+| G3 任意 APK 兼容 | 任意第三方 APK 的任意行为都成功 | 不能仅凭“使用了 VM”自动保证 |
 
 G1 是结构保证：只要新 backend 没有 host fallback、Guest code page 不可执行、
 JNIEnv 和 syscall 不暴露宿主任意入口，宿主 ART/链接器就无法参与 Guest native 执行。
 
-G2 是完整性保证：虚拟机必须覆盖检测器能看到的所有环境面。任何一处继续返回宿主
-值，都会形成可识别的不一致，例如 Java `Process.myPid()` 返回 Guest PID，而
-native `getpid()` 或 `/proc/self/status` 返回宿主 PID。
+G2 是完整性保证：虚拟机必须让应用通过 Java、JNI、syscall 和 `/proc` 观察到
+同一套 Android 环境。任何一处继续返回宿主机值都会造成语义冲突，例如 Java
+`Process.myPid()` 返回 Guest PID，而 native `getpid()` 或 `/proc/self/status`
+返回宿主 PID。
 
-G3 不是靠 VM 类型自动获得的，因为检查器可能依赖：
+G3 不是靠 VM 类型自动获得的，因为应用可能依赖：
 
 - PID/TID/UID、`/proc/self/status`、`/proc/self/maps`；
 - ELF base、SONAME、`dladdr`、`dl_iterate_phdr`；
@@ -89,18 +90,18 @@ G3 不是靠 VM 类型自动获得的，因为检查器可能依赖：
 - 代码段 CRC、动态加载顺序、跨 `.so` 调用；
 - syscall 返回值与 Java `Process`/native 读数是否一致。
 
-因此目标不是“识别并绕过检测器”，而是让 Guest 看到一致、可解释的设备环境。
-Guest Java、native、syscall 三条路径必须看到同一组 pid/uid、module、TLS 和
-内存语义。对已经纳入覆盖矩阵的检查，可以由 G1/G2 正确通过；对未知检查，不能
-在工程上诚实承诺“不可能失败”。
+因此目标是让 Guest 看到一致、可解释的 Android 设备环境，而不是识别或适配
+特定安全机制。Guest Java、native、syscall 三条路径必须看到同一组 pid/uid、
+module、TLS 和内存语义。对已经纳入覆盖矩阵的行为，可以由 G1/G2 正确执行；
+对未建模行为，不能承诺任意 APK 必然兼容。
 
 正式验收口径：
 
 ```text
 必须保证：Guest native 执行完全脱离宿主 ART 和宿主 Guest-SO 执行路径
 必须保证：已建模的 Guest 环境接口在所有读数间一致
-必须测试：约定的加固 APK/检测矩阵全部通过
-不承诺：未定义、未建模、依赖真实硬件随机性的任意检测算法绝对通过
+必须测试：代表性第三方 APK 与 Android API 矩阵全部通过
+不承诺：未定义、未建模或依赖真实硬件身份的任意 APK 行为绝对兼容
 ```
 
 ## 3. 当前实现边界
@@ -120,7 +121,7 @@ Guest Java、native、syscall 三条路径必须看到同一组 pid/uid、module
 APK 加载路径不会调用它；Guest native 失败不会回退到宿主 loader。
 
 当前已验证范围是 target payload/fixture：arm64-v8a、A64 subset、Guest JNI
-fixture 子集、基础 libc/pthread/TLS shim。任意商业加固 APK 的 native 尚未
+fixture 子集、基础 libc/pthread/TLS shim。任意大型商业 APK 的 native 尚未
 承诺自动兼容。
 
 ## 4. 目标架构
@@ -227,7 +228,7 @@ range 中。Guest code pointer 永远不能直接作为宿主函数指针。
 
 ### 6.1 输入与验证
 
-支持 ELF64 little-endian AArch64 ET_DYN。首版验证：
+支持 ELF64 little-endian AArch64 ET_DYN。当前验证：
 
 - Magic/class/data/machine/type；
 - program/section table 边界；
@@ -296,7 +297,7 @@ GLES/Media    -> typed RuntimeService
 
 ### 6.4 Relocation
 
-首版必须支持：
+当前必须支持：
 
 - `R_AARCH64_RELATIVE`；
 - `R_AARCH64_GLOB_DAT`；
@@ -382,7 +383,7 @@ backtrace、模块名和 module offset。
 
 **AArch64 pointer authentication**
 
-目标 fixture 出现 `PACIASP/AUTIASP`。首版可以选择：
+目标 fixture 出现 `PACIASP/AUTIASP`。当前可以选择：
 
 - 提供虚拟 PAC 指令语义；
 - 在明确授权范围内把 PACIA/AUTIA 作为 no-op，但必须记录兼容策略并与指针值一致。
@@ -500,7 +501,7 @@ Java `Process.myPid`、native `getpid`、`/proc/self/status`、Binder identity �
 
 ### 9.3 `/proc` 与 auxv
 
-首版至少模拟：
+当前至少模拟：
 
 - `/proc/self/status`：Pid/Tgid/TracerPid/Uid；
 - `/proc/self/maps`：Guest modules、Guest heap、Guest stack；
@@ -527,7 +528,7 @@ Java `Process.myPid`、native `getpid`、`/proc/self/status`、Binder identity �
 
 ### 9.6 信号与异常
 
-首版支持：
+当前支持：
 
 - Guest SIGSEGV/SIGILL/SIGBUS 的 VM trap；
 - 未处理异常生成 Guest crash record；
@@ -570,9 +571,9 @@ guest block(k) -> HostBlock(k, generation)
 - 失效后删除 block，下一次重新翻译；
 - 所有外部函数调用通过 Runtime thunk，不直接跳入宿主任意地址。
 
-## 11. 加固环境一致性
+## 11. Android 环境一致性
 
-目标不是“识别并绕过检测器”，而是提供真实且一致的 Guest 机器环境。
+目标是提供真实且一致的 Guest Android 机器环境，而不是处理特定安全机制。
 
 ### 11.1 必须统一的视图
 
@@ -595,7 +596,7 @@ guest block(k) -> HostBlock(k, generation)
 - Guest code page 映射成 `PROT_EXEC`；
 - `JNI_OnLoad` 使用宿主函数指针；
 - 通过宿主 `dlsym(RTLD_DEFAULT)` 暴露 libart、libc 或任意 JNI 函数地址；
-- 对检测函数写字符串/包名特判。
+- 对包名、类名、函数名或调用方写兼容性特判。
 
 ## 12. 与现有 VM 的集成
 
@@ -708,7 +709,7 @@ tools/nativevm_tests.sh
 
 通过条件：不调用宿主 `dlopen`，payload 结果与真机一致。
 
-### N2：JNI_OnLoad + fixture（已完成首版）
+### N2：JNI_OnLoad + fixture（已完成）
 
 1. Guest JNIEnv/JavaVM thunk table；
 2. JNI_OnLoad、dladdr、RegisterNatives；
@@ -716,7 +717,7 @@ tools/nativevm_tests.sh
 4. Guest local/global ref、异常、字符串/byte array；
 5. 运行现有 hardened fixture 的 a-g 方法。
 
-通过条件：R8 结果由 Native VM 产生；宿主执行路径关闭后仍通过。
+通过条件：Guest native/JNI fixture 结果由 Native VM 产生；宿主执行路径关闭后仍通过。
 
 ### N3：Bionic/OS ABI（target 子集已接入）
 
@@ -755,7 +756,7 @@ tools/nativevm_tests.sh
 2. Android Process/Service/Binder；
 3. GLES/Media/Audio/Sensor API bridge；
 4. 进程死亡和 Binder death；
-5. 真实加固 APK 的 native 库矩阵。
+5. 真实第三方 APK 的 native 库矩阵。
 
 ## 15. 测试与验收
 
@@ -788,7 +789,7 @@ tools/nativevm_tests.sh
 4. `uiautomator`/设备报告来自 guest native 结果；
 5. 真实 APK 的 native 库按 ABI/依赖/指令覆盖矩阵逐步纳入。
 
-### 15.4 2026-12-01 实测结果
+### 15.4 当前实测结果
 
 ```text
 tools/nativevm_tests.sh                         ALL PASS
@@ -799,15 +800,16 @@ hp_alive_7f()                                   1
 hp_mix_7f(11)                                   204
 fixture JNI_OnLoad                              JNI_VERSION_1_6
 fixture a(7) / c()                              PASS
-target APK R8                                   22/22
-target APK R1-R8                                8/8
+Guest native/JNI fixture                       22 项通过
+MCP imported APK / firstFrame.present           PASS
+UI / animation / Path / host Skia               PASS
 ```
 
 设备日志确认 payload 与 fixture 均走 `guest native VM`。
 
 ## 16. 完成标准
 
-Native VM 第一版完成必须同时满足：
+Native VM 完成必须同时满足：
 
 1. AArch64 Guest `.so` 由自研 ELF loader 装载；
 2. Guest 原始 PC 只进入自研 CPU；
@@ -817,7 +819,7 @@ Native VM 第一版完成必须同时满足：
 6. Guest PID/UID、TLS、dladdr 和 `/proc` 视图一致；
 7. Session 卸载无 Guest VA/JNI/FD 泄漏；
 8. 解释器未识别指令产生明确 Guest 错误，不进入 host fallback；
-9. DEX VM、UI bridge、Service 和现有 target exam 不回归；
+9. DEX VM、UI bridge、Service 和独立 APK 回归不退化；
 10. debug/release、host/device、ASAN/hygiene 通过。
 
 ## 17. 风险与不做事项
@@ -827,18 +829,18 @@ Native VM 第一版完成必须同时满足：
 - 任意第三方 `.so` 可能包含未覆盖的指令、异常、信号和线程语义；
 - libc++ 静态代码会显著扩大指令覆盖；
 - 自研 JNIEnv 的 ABI 错误会直接崩溃 Guest native；
-- `dladdr`/maps/PID 不一致会触发加固检查；
+- `dladdr`/maps/PID 不一致会造成 Android 多观察面语义冲突；
 - JIT 和 SMC 的性能/正确性冲突；
 - 多进程与 Android Binder/AMS 语义是另一个大阶段。
 
-### 首版不做
+### 当前不做
 
 - 不使用宿主 `dlopen` 执行 Guest `.so`；
 - 不把同一 AArch64 指令直接复制到宿主执行；
 - 不承诺所有 x86_64 Guest 立即支持；
 - 不承诺所有 Android 平台 libGLES/MediaCodec 都能作为 Guest ELF 执行；
-- 不通过包名/函数名字符串特判绕过检测。
+- 不通过包名、类名或函数名字符串增加样本特判。
 
-首版以 AArch64、当前 payload/fixture 和显式 RuntimeService 为范围，后续按
+当前以 AArch64、现有 payload/fixture 和显式 RuntimeService 为范围，后续按
 instruction census、undefined symbol census 和设备 APK 矩阵扩展。
 

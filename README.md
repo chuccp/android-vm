@@ -1,75 +1,76 @@
-# android-vm — ART Runtime v2 开发总结
+# android-vm — Android Guest APK Runtime
 
-在 Android 应用内嵌一个**全自研 DEX 运行时** `libdexvm.so`，直接加载并运行第三方加固 APK。
-当前测试方式：所有 APK 都通过宿主桌面导入，再按普通应用会话启动，不提供随宿主打包的测试 APK 或专用考卷入口。
-`target-app` 仍作为独立测试 APK 构建（`com.coke.target`），用于导入启动和 UI 兼容回归。
-首期里程碑：**加固壳解密 → 动态加载 → Application/Activity 生命周期 → Activity 首帧出画**。
-当前阶段：**Guest Native Machine VM 首版闭环 + UI 物化桥**。target APK 的 DEX、
-AArch64 Guest ELF、Guest JNI 和宿主真控件出画已在 arm64 模拟器完整跑通。
+`android-vm` 是一个在 Android 应用内运行的 Guest APK 运行时。宿主应用
+`com.dexvm.host` 管理 APK 导入和会话，`libdexvm.so` 负责 Guest DEX、AArch64
+ELF、JNI、Framework 语义与 UI 状态；宿主再把 Guest View 树物化为真实 Android
+控件，并将输入事件回灌给 Guest 应用。
 
-更新时间：2026-12-03（分支 `main`）
+当前完整主链：
 
-当前实现、测试矩阵和未完成边界以 [统一实施状态](docs/current-status.md) 为准。
-下一阶段完整 Bionic、pthread/TLS、signal、JNI 全表与 JIT/SMC 的实施顺序见
+```text
+APK
+  -> 设备内 MCP /upload + install_apk
+  -> 普通 Guest 应用会话
+  -> Application / Provider / Activity 生命周期
+  -> 自研 DEX VM + Guest Native Machine
+  -> ViewSnapshot / ViewPatch
+  -> 宿主真 View 树 + HWUI 出画
+  <- 点击 / 文本 / 滚动 / 焦点 / 弹层输入回灌
+```
+
+这不是把 APK 交给宿主 ART 直接运行，也不是桌面模拟器。DEX、Guest ELF、JNI、
+JNIEnv/JavaVM、AArch64 指令解释、协程调度和 Guest Framework 语义均由本项目
+实现；ART 源码只用于语义对照，不参与构建。
+
+项目的唯一验收方向是 **Android/AOSP 可观察语义一致**。APK 是否使用动态加载、
+额外 native 库或自建运行时只决定它覆盖哪些 Android API；VM 不识别或适配特定
+加固、加密或反调试产品，也不按包名、类名或厂商增加特判。
+
+更新时间：2026-12-05（分支 `main`）
+
+当前验证状态、设备证据和未完成边界以
+[统一实施状态](docs/current-status.md) 为准。Native ABI、Bionic、线程、signal、
+JNI 与 JIT 的后续工作见
 [完整平台运行时实施文档](docs/nativevm-full-runtime-implementation.md)。
 
 ---
 
-## 0. 当前进度
+## 0. 当前状态
 
-### 0.1 核心 VM 与加固 APK 主链（2026-11-19 起已验证）
+### 0.1 已打通的主链
 
-| 阶段 | 状态 | 设备侧证据 |
+| 能力 | 当前状态 | 关键证据 |
 | --- | --- | --- |
-| 加固壳解密 / 动态加载 | ✅ 通过 | `phase activity.launch[<launcher Activity>] ok`（16–21 s） |
-| Application / Provider / Activity 生命周期 | ✅ 通过 | 35 个 ContentProvider 后 `activity.onPostResume ok` |
-| 首帧 measure → layout → submit → present | 🟡 链路可用（target-app 全量通过） | `phase firstFrame.present ok`、`present root=…; nodes=236`；个别组件 measure 失败时按现树降级 present |
-| 宿主物化真实 View 出画 | ✅ 通过（target-app 全量验证） | 真 `android.view.View` 树 HWUI 出画；`DexVmUiBridge: full nodes=N`，设备验证截图在本地 `build/shots/`（不入库） |
-| 基础框架 UI（断网也有界面） | ✅ target-app 达成 | 「DexVM Gallery」全量 widget 画廊（侧滑菜单/Toolbar/列表/选择器/弹层） |
-| 会话 keep-alive / 增量 present / 交互回灌 | ✅ 闭环 | session pump + ViewPatch diff；点击/文本/长按/SeekBar/Rating/抽屉/菜单/日期时间/弹层回灌 |
+| APK 导入 | ✅ | 文件选择器只提供源文件，上传、安装、列表和删除均走设备内 HTTP MCP |
+| 普通会话启动 | ✅ | `install_apk(launch=true)` / `launch_apk` 进入与普通 APK 相同的会话链 |
+| 生命周期与首帧 | ✅ | `activity.onPostResume`、`firstFrame.present`、常驻 session pump |
+| Guest DEX | ✅ | 自研 ClassLinker、解释器、对象/堆/GC、JNI 与协程调度 |
+| Guest arm64 ELF | ✅ | 自研 ELF loader、地址空间、AArch64 CPU 与 Guest JNI native runtime |
+| 真实控件出画 | ✅ | `UiBridgeMaterializer` 把 ViewSnapshot/ViewPatch 物化为宿主真 View |
+| 交互回灌 | ✅ | 点击、长按、文本、SeekBar、Rating、Drawer、菜单、日期时间与弹层 |
+| 动画与绘制 | ✅ | XML/Java Animator、帧/布局动画、Path/PathMeasure、Path.op、宿主 Skia |
+| 设备回归 | ✅ | `tools/imported_apk_tests.sh` 输出 `IMPORTED APK TEST PASS` |
 
-### 0.2 UI 兼容批次（2026-11-20，target-app 验证）
+### 0.2 已验证的 Guest Native 能力
 
-| 批次 | 内容 | 验证 |
-| --- | --- | --- |
-| 基础画廊 | ListView/GridView/Spinner/Dialog/OkHttp 输出卡 | MuMu 截图 + logcat |
-| 交互回灌 | EditText 输入/长按/SeekBar 拖动 → guest listener | `input afterTextChanged`、`seek-phase` 日志 |
-| 原生容器 | androidx `DrawerLayout` 侧滑（手势/按钮双向同步）、第二批 widget | 开合状态 `kPropDrawerOpen` 回灌 |
-| 原生控件 | 真 `Toolbar`（标题/子标题/汉堡/溢出菜单）、AutoCompleteTextView、DatePicker/TimePicker | 菜单点击 `nativeDispatchViewMenuClick`、日期时间字段回灌 |
-| 窗口类弹层 | Dialog/AlertDialog（dim 叠加根）、Toast 宿主桥、PopupMenu（宿主真弹层菜单）、PopupWindow（elevation 浮层 + 外点关闭） | 点击/外点回灌 `nativeDispatchPopupEvent` |
+- arm64 ELF 映射、重定位、PT_TLS、init/fini、符号版本、IFUNC、RELR 和 Android
+  packed REL/RELA。
+- AArch64 整数、分支、访存、常用 SIMD、SMC 失效以及 Fault → Guest signal 路径。
+- Guest JNIEnv 229 个 callable 槽和 JavaVM 5 个 callable 槽安装为 Guest thunk。
+- 常用 syscall、FD/VFS、mmap、pthread/TLS、futex、signal 与 libc/libm 子集。
+- Guest 代码映射不可执行，设备端不通过宿主 `dlopen/dlsym` 执行 Guest `.so`，
+  失败也不会回退宿主 native backend。
 
-### 0.3 Guest Native Machine 启动批次（2026-12-02）
+### 0.3 真实边界
 
-| 阶段 | 状态 | 证据 |
-| --- | --- | --- |
-| AArch64 ELF 映射/重定位 | ✅ | 自研 loader 处理 PT_LOAD、RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64 |
-| AArch64 指令执行 | ✅ | `init_array`、`hp_alive_7f()==1`、`hp_mix_7f(11)==204` |
-| Guest 代码非执行映射 | ✅ | `tools/nativevm_tests.sh` 检查无 executable Guest range |
-| 宿主 Guest-SO loader 隔离 | ✅ 设备路径 | 设备 `NativeManager` 走 Guest ELF/JNI 后端，失败不回退宿主加载 |
-| JNI/R8 fixture | ✅ | Guest `JNI_OnLoad` 返回 1.6，R8 22/22；注册和调用均为 Guest PC |
-| target APK 全卷 | ✅ | arm64 API 37 可见模拟器 R1–R8 8/8，R7 UI 树真实物化 |
+当前通过的是已建模 fixture、AArch64/ABI 子集和导入 APK 回归，不代表任意商业
+APK 自动兼容。仍缺失的重点包括：
 
-详细计划见 [Guest Native Machine VM 主计划](docs/guest-native-machine-vm-design.md)。
-
-**结论**：target APK 已能从 `runtime.dex` 启动，并通过自研 Guest Native VM
-执行 arm64 ELF/JNI；宿主 `UiBridgeMaterializer` 把 Guest View 快照物化为真原生
-控件。当前覆盖的是 target fixture 和已验证 AArch64/ABI 子集，不等于任意商业加固
-APK 自动兼容。下一步是扩大指令、Bionic、线程和真实业务页面矩阵（见 §10）。
-
-### 0.4 无 Hook 执行策略（2026-12-02）
-
-| 边界 | 方案 |
-| --- | --- |
-| Guest DEX | 自研 ClassLinker + 解释器，不 Hook 宿主 ART |
-| Guest ELF / `.so` | 自研 ELF loader + AArch64 CPU，不借宿主 linker/CPU 执行原始代码 |
-| Guest JNI | 自研 JNIEnv/JavaVM 表；`JNI_OnLoad`、`RegisterNatives` 都保存 Guest PC |
-| Guest Framework | runtime-libs、builtins、RuntimeService 提供语义 |
-| UI | 显式 ViewSnapshot/ViewPatch/input bridge，不篡改宿主 View 方法 |
-| 平台能力 | TLS、字体、通知、弹层、传感器等显式 capability bridge |
-
-完整 VM 路线下，DEX 和 native 执行本身不再需要 Hook。bridge 是受控 ABI，
-不是对宿主 ART、GOT/PLT 或 native 指令做运行时篡改。解释器到 JNI 的派发也已
-从进程级 Hook 改为 `VMState` 持有的 native method dispatcher。
+- Surface / TextureView / GL/SurfaceTexture 桥；
+- 完整 IME、系统栏控制器和完整无障碍事件流；
+- 完整 Service Runtime、完整 Bionic/VFS/TLS 权限模型；
+- APK 内 `DT_NEEDED` 自动依赖图、AArch64 JIT、SIGFPE 和全部 JNI 边界；
+- 大型第三方 APK 的完整 A64 指令、线程、异常和系统服务覆盖。
 
 ---
 
@@ -77,17 +78,22 @@ APK 自动兼容。下一步是扩大指令、Bionic、线程和真实业务页�
 
 ### 1.1 定位
 
-- 运行时**全自研**：自写 DEX 解析、类链接、解释器、JNI、GC、Binder、协程调度；
-  不编译 ART 源码，`reference/art/` 只作语义对照。
-- 形态是 **Android app 内嵌 native 运行时**（`com.dexvm.host` + `libdexvm.so`），
-  不是桌面模拟器。
-- Guest 侧 Android Framework 语义由 **runtime-libs（Java boot classpath）**
-  与 **VM 内建类（builtin）** 共同承接；两者边界见 §4。
+- **宿主应用**：`com.dexvm.host` 负责应用目录、运行页面、设备内 MCP、宿主桥和
+  真实 View 物化。
+- **Guest Java Runtime**：`libdexvm.so` 自写 DEX 解析、类链接、解释器、对象、
+  GC、JNI、协程调度和 Binder。
+- **Guest Native Machine**：自写 arm64 ELF loader、GuestAddressSpace、AArch64
+  CPU、Guest JNIEnv/JavaVM、常用 syscall 与线程/TLS 语义。
+- **Framework 与 UI Bridge**：runtime-libs、VM 内建类和宿主 bridge 共同实现
+  Activity、资源、View、LayoutInflater、弹层、动画、Insets、无障碍状态与输入回灌。
+- **测试 APK**：`target-app` 是独立测试 APK，不作为宿主 asset 打包；所有设备测试
+  都先通过 MCP 导入，再走普通应用会话。
 
-### 1.2 原则
+### 1.2 开发原则
 
-1. **AOSP 语义是唯一裁判**：任何失败先归因"我们与 Android 原生语义的偏差"，
-   修正语义本身；不做加固壳/加密对抗专项，不针对某个 APK 打补丁。
+1. **AOSP 语义是唯一验收标准**：项目目标是让 Guest APK 获得与 Android 原生
+   一致的可观察行为，而不是解决加密、壳或反调试。任何失败先归因“我们与
+   Android 原生语义的偏差”，修正通用语义，不针对某个 APK 增加特判。
 2. **lib-first**：能用 runtime-libs Java 源码表达的，不放 native；
    只有 VM 必须亲自管理的（解释器、类链接、对象/堆/GC、JNI 核心、协程）
    才进 `app/src/main/cpp/core`。
@@ -105,21 +111,22 @@ APK 自动兼容。下一步是扩大指令、Bionic、线程和真实业务页�
 
 | 路径 | 内容 |
 | --- | --- |
-| `app/` | 宿主 Android app（`com.dexvm.host`）+ 全部 C++ VM 源码 + `libdexvm.so` 构建 |
+| `app/` | 宿主 Android app（`com.dexvm.host`）+ MCP、宿主桥、全部 C++ VM 源码 + `libdexvm.so` 构建 |
 | `app/src/main/cpp/dex/` | DEX 解析、校验、leb128/mutf8、opcode 表 |
 | `app/src/main/cpp/memory/` | 非移动 mark-sweep 堆、句柄表 |
 | `app/src/main/cpp/core/` | ClassLinker、解释器、对象模型、异常、内建类、framework 语义面 |
 | `app/src/main/cpp/coroutine/` | GuestTask / Fiber / Carrier 协作调度 |
 | `app/src/main/cpp/jni/` | JNI 环境、native 方法管理、反射、`runtime_contract.cpp`（宿主契约） |
-| `app/src/main/cpp/nativevm/` | Guest 地址空间、AArch64 ELF loader、CPU 与 Guest JNI native runtime |
+| `app/src/main/cpp/nativevm/` | Guest 地址空间、ELF loader、AArch64 CPU、JNI native runtime、syscall/thread/signal |
 | `app/src/main/cpp/session/` | APK Session、ClassLoader / DexPathList |
 | `app/src/main/cpp/binder/` | Guest Binder domain |
 | `app/src/main/cpp/framework/` | 生命周期驱动、首帧渲染管线（measure/layout/draw/present） |
 | `app/src/main/cpp/bridge/` | UI 桥协议（ViewSnapshot/ViewPatch + DrawOps）、UI JNI |
-| `app/src/main/java/com/dexvm/host/` | 宿主入口、`UiBridgeMaterializer`、`PopupMenuBridge`/`ToastBridge`/`NotificationBridge`/`SensorBridge`/`TlsBridge`/`FontBridge` |
+| `app/src/main/java/com/dexvm/host/` | 宿主入口、MCP server/client、View 物化、Skia worker 与平台 bridge |
 | `runtime-libs/` | Guest boot classpath Java 源码（1805 个文件，其中 269 个 `android.*`），编译为 `runtime.dex` |
 | `target-app/` | 独立测试 APK，覆盖语义与 UI fixture；统一通过 MCP 导入后按普通 APK 启动 |
-| `docs/art-runtime-v2/` | 行为规格/实施手册（权威设计文档，15 篇） |
+| `docs/current-status.md` | 当前实现、设备回归和真实缺口的统一入口 |
+| `docs/runtime/` | Guest Runtime 行为规格/实施手册（权威设计文档，15 篇） |
 | `tools/` | 各层测试入口脚本（host/device） |
 | `tests/`、`app/src/main/cpp/tests/` | C++ 冒烟测试与 fixture 源码 |
 | `reference/art/` | Android/ART 源码只读快照（本地 checkout，不入库），仅供语义对照 |
@@ -132,36 +139,43 @@ APK 自动兼容。下一步是扩大指令、Bionic、线程和真实业务页�
 ## 3. 架构总览
 
 ```
-┌────────────────────────── 宿主 Android app (com.dexvm.host) ──────────────────────────┐
-│  MainActivity / GridAdapter                                                           │
-│    │  JNI (NativeBridge)                                                              │
-│    ▼                                                                                  │
-│  libdexvm.so                                                                          │
-│  ┌──────────────────────────────────────────────────────────────────────────────────┐  │
-│  │ runtime_contract.cpp  ── session/class_loader  ──  APK 提取与多 dex 装载          │  │
-│  │        │                                                                         │  │
-│  │        ├─ ClassLinker ─ Interpreter ─ Object/Heap/GC ─ InternTable               │  │
-│  │        ├─ JNI env / native 库加载 / Binder domain / 协程调度                      │  │
-│  │        ├─ framework builtins（View / Activity / Resources / ...，119 类）          │  │
-│  │        └─ guest boot classpath：runtime.dex（runtime-libs）                        │  │
-│  └──────────────────────────────────────────────────────────────────────────────────┘  │
-│        │                                                                              │
-│        │ ViewSnapshot / ViewPatch / DrawCommand（UI 桥协议，小端二进制）                │
-│        ▼                                                                              │
-│  UiBridgeMaterializer ── 真 android.view.View 树 ── HWUI 出画                          │
-│        │                                                                              │
-│        └─ 交互回灌：objectId/token → nativeDispatch* → guest listener                  │
-└───────────────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────── 宿主 Android app (com.dexvm.host) ────────────────────────────┐
+│  桌面 / 运行页 / 应用目录                                                                │
+│      │                                                                                   │
+│      ├─ 设备内 MCP：health / upload / initialize / tools/list / tools/call                │
+│      │    install_apk · list_apks · launch_apk · remove_apk                              │
+│      │                                                                                   │
+│      └─ MainActivity / Session Controller                                                │
+│             │  JNI (NativeBridge)                                                        │
+│             ▼                                                                            │
+│  libdexvm.so                                                                             │
+│  ┌─────────────────────────────────────────────────────────────────────────────────────┐  │
+│  │ runtime_contract / APK Session / ClassLoader                                        │  │
+│  │    ├─ DEX VM：ClassLinker · Interpreter · Object/Heap/GC · JNI · Coroutine           │  │
+│  │    ├─ Guest Native Machine：ELF loader · AArch64 CPU · Guest JNI · syscall/thread    │  │
+│  │    ├─ Framework：Activity · Window · View · Resources · LayoutInflater · Binder      │  │
+│  │    └─ boot classpath：runtime.dex（runtime-libs）                                    │  │
+│  └─────────────────────────────────────────────────────────────────────────────────────┘  │
+│             │                                                                            │
+│             │ UIBR：ViewSnapshot / ViewPatch / DrawCommand（小端二进制）                   │
+│             ▼                                                                            │
+│  UiBridgeMaterializer ── 真 android.view.View 树 ── HWUI 出画                            │
+│             │                                                                            │
+│             └─ 输入回灌：objectId/token → nativeDispatch* → Guest listener                │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
 
-其它宿主通道：通知（NotificationBridge）、Toast（ToastBridge）、弹层（PopupMenuBridge）、
-             传感器（SensorBridge）、TLS（TlsBridge）、字体度量（FontBridge）。
-网络（URLConnection/Socket）由 VM 内建语义直接走宿主内核网络栈。
+平台能力桥：SkiaPathBridge、FontBridge、TlsBridge、ToastBridge、NotificationBridge、
+PopupMenuBridge、SensorBridge、窗口叠加与宿主布局。
 ```
 
 ### 3.1 分层职责
 
-- **VM 层**：DEX/类/对象/解释执行/异常/GC/JNI/协程/Binder。Guest 线程以协程
-  （GuestTask + Carrier）执行，对 guest 呈现 Thread/Looper/Handler 语义。
+- **宿主与 MCP 层**：管理应用目录、导入/安装/启动、运行页和 HTTP MCP；APK 不能
+  绕过 MCP 直接写入 Guest 应用目录。
+- **DEX VM 层**：DEX/类/对象/解释执行/异常/GC/JNI/协程/Binder。Guest 线程以
+  协程（GuestTask + Carrier）执行，对 Guest 呈现 Thread/Looper/Handler 语义。
+- **Guest Native Machine 层**：arm64 ELF、地址空间、AArch64 指令、Guest JNI、
+  syscall、线程/TLS、futex 和 signal。
 - **Framework 语义层**：`core/framework_*.cc` 以 AOSP 逻辑实现 Activity/Window/
   View/Resources/Inflater 等行为，补齐 runtime-libs 无法自洽的部分。
 - **runtime-libs**：guest boot classpath 的 Java 公开面；凡是可以纯 Java 实现的
@@ -180,7 +194,8 @@ APK 自动兼容。下一步是扩大指令、Bionic、线程和真实业务页�
   3. `tools/runtime_coverage_tests.sh` 的一致性断言。
 - `core/api_stubs.inc`（约 2600 条 `DEXVM_STUB`）只为**缺失方法**兜底：
   精确签名匹配，仅作用于 dex 类；NoOp / ReturnNull / ReturnZero / ReturnFalse
-  等默认值。它保证加固壳/三方库的类初始化不因个别冷门方法中断，但**不是**真实语义。
+  等默认值。它保证普通依赖和复杂类初始化不因个别冷门方法中断，但**不是**
+  真实语义。
 - **runtime-libs 编译陷阱**（血泪教训）：该模块只编译**自身源码树 + 工程内
   runtimeAndroidJar**，不引用 SDK `android.jar`。lib 中新增类若引用了不在
   源码树中的类，javac 会失败，构建脚本**静默跳过**并写入
@@ -236,7 +251,7 @@ window.attach
 
 ---
 
-## 6. UI 桥接协议（P1）
+## 6. UI 物化桥协议
 
 实现文件：
 
@@ -256,14 +271,15 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
 
 - `ViewNode`：`HostHandle{object_id, kind}`、guest viewId、类名、父/子索引、
   `Prop` 列表、children。
-- 属性（`PropKey`，1–44）：text、visibility、bounds、padding、textSize/textColor、
+- 属性（`PropKey`，1–79）：text、visibility、bounds、padding、textSize/textColor、
   backgroundColor、alpha、scroll、measured、layoutParams、hasClickListener、
   translation、gravity、imageResource/imageBytes、progress、video path/seek/playing、
   layout gravity/orientation/margins/weight/kind、windowDim、checked、
   hasLongClickListener、rating/numStars、drawerOpen、subtitle/navClick/menuItems、
   suggestions、date/time、windowPopupToken、ViewPager2 current item、
   RadioGroup checked id、GridView columns、AdapterView item-click presence、
-  Spinner adapter items/selection。
+  Spinner adapter items/selection、transform、elevation、enabled/selected/activated、
+  contentDescription、accessibility importance/live region、fitsSystemWindows。
 - `HostObjectKind` 预留：`kView`（已实现）、`kWindow`、`kContextService`、
   `kResource`——同一句柄/属性/patch 骨架可扩展非 View framework 对象。
 - `DrawCommand`：save/restore、translate、matrix、clip、fillRect、drawText、
@@ -283,7 +299,7 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
 
 ---
 
-## 7. 桥接清单与当前缺口
+## 7. 宿主桥与当前缺口
 
 ### 7.1 已实现的宿主通道
 
@@ -295,7 +311,7 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
   `Paint.measureText`/`FontMetrics` 走宿主真字体）；
 - TLS（`TlsBridge`）；网络、文件、Binder、MediaPlayer 等 VM 内建/系统服务面。
 
-### 7.2 已立项、待接线的桥（用户明确要求，不做空桩）
+### 7.2 宿主桥状态
 
 | 桥 | 目标 | 现状 |
 | --- | --- | --- |
@@ -334,7 +350,7 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
   `app/build/generated/runtimeAssets`（**禁止手抄** `app/src/main/assets/runtime.dex`）
 - `target-app-debug.apk` 由 `:target-app:assembleDebug` 单独生成，不进入宿主 assets
 
-### 8.2 安装与启动
+### 8.2 安装、导入与启动
 
 ```bash
 adb install -r app/build/outputs/apk/debug/app-debug.apk
@@ -342,15 +358,20 @@ adb shell am force-stop com.dexvm.host
 adb shell am start -n com.dexvm.host/.MainActivity
 ```
 
-在宿主界面点选目标 APK 启动 guest 会话。Guest 数据目录：
+Guest 数据目录：
 
 ```
 /data/user/0/com.dexvm.host/files/apps/<package>
 ```
 
-启动 host 后点击「导入 APK」，选择 `target-app/build/outputs/apk/debug/target-app-debug.apk`。
-文件选择器只负责提供源文件，实际导入必须经过进程内 MCP HTTP `install_apk`。导入完成后
-点击应用网格中的「Minimal Android」，走普通 APK 生命周期、首帧和常驻会话链路。
+从宿主界面点击「导入 APK」选择
+`target-app/build/outputs/apk/debug/target-app-debug.apk`。文件选择器只负责
+选取源文件；宿主随后调用设备内 MCP `/upload` 和 `install_apk`，不会直接把
+文件复制到 Guest 应用目录。导入完成后点击应用目录中的测试 APK，进入普通
+生命周期、首帧和常驻会话链路。
+
+开发机也可以先执行 `tools/mcp_forward.ps1`，再直接通过 MCP 完成上传、安装和
+启动，具体工具与参数见 [MCP 文档](docs/mcp.md)。
 
 ```bash
 # 可重复的端到端测试：构建目标 APK -> MCP 上传/安装/启动 -> 首帧与 UI 回归
@@ -405,9 +426,9 @@ Debug 宿主在应用进程内启动 `127.0.0.1:18765/mcp` HTTP MCP 服务。
 
 按优先级：
 
-1. **加固 APK 业务页面逐屏回归（P0）**
-   - UI 物化桥与 widget 画廊已在 target-app 全量验证；下一步用同一桥轨回归加固
-     APK 的真实业务页面（列表/图片/复杂布局），按 AOSP 语义修偏差。
+1. **真实业务 APK 逐屏回归（P0）**
+   - UI 物化桥与 widget 画廊已在 target-app 全量验证；下一步用同一桥轨回归
+     真实业务 APK 页面（列表/图片/复杂布局），按 AOSP 语义修偏差。
    - 验收：断网冷启动后业务首页出现非空界面，`DexVmUiBridge: ... full nodes=N`
      且关键节点尺寸非 0。
 2. **HostBridgeOps 剩余面（P0）**
@@ -427,9 +448,11 @@ Debug 宿主在应用进程内启动 `127.0.0.1:18765/mcp` HTTP MCP 服务。
    - runtime-libs `uncompilable.txt` 不新增条目（26 个 vendored JDK 基线例外保持稳定）；
    - 设备侧连续冷启动回归。
 7. **Guest Native VM 扩展（P0/P1）**
-   - 扩展 A64/SIMD/atomic、SMC、完整 Bionic/pthread/TLS 与 Guest JNI API；
+   - 扩展 A64/SIMD/atomic、解释器 SMC 的边界覆盖、AArch64 JIT、完整
+     Bionic/pthread/TLS 与 Guest JNI API；
    - 实现 APK 内 `DT_NEEDED` 的 Guest 模块自动依赖图加载；
-   - 当前只承诺 arm64-v8a target fixture，不承诺任意商业加固 APK 自动兼容。
+   - 当前只承诺 arm64-v8a 下已验证的独立测试 APK 和 ABI 子集，不承诺任意商业
+     APK 自动兼容。
 
 ---
 
@@ -448,6 +471,8 @@ Debug 宿主在应用进程内启动 `127.0.0.1:18765/mcp` HTTP MCP 服务。
 | `DexVmToast` | 宿主 Toast 桥 |
 | `DexVmNotify` / `DexVmSensors` | 通知 / 传感器宿主桥 |
 | `DexVmTlsBridge` | guest TLS ↔ 宿主 TLS 栈 |
+| `DexVmSkia` | Path 布尔运算 worker 与宿主 Canvas/Paint 光栅化 |
+| `DexVmMcp` | 设备内 MCP HTTP 服务、请求和工具调用 |
 | `DexVmHeap` | 堆越界 / BAD-FREE-BLOCK / BAD-ALLOC |
 | `DexVmFindMiss` / `DexVmDefineFail` | 类查找/定义失败（已限流） |
 | `DexVmJniStr` | JNI 字符串桥诊断（封顶 300 条） |
@@ -470,20 +495,23 @@ adb shell uiautomator dump /sdcard/ui.xml && adb pull /sdcard/ui.xml
 
 ## 12. 参考文档
 
-- 权威行为规格：[docs/art-runtime-v2-implementation.md](docs/art-runtime-v2-implementation.md)
-- 基础架构：[01-foundation.md](docs/art-runtime-v2/01-foundation.md)
-- 类加载/解释器：[03-bootstrap-and-class-loading.md](docs/art-runtime-v2/03-bootstrap-and-class-loading.md)
-- 协程运行时：[04-coroutine-runtime.md](docs/art-runtime-v2/04-coroutine-runtime.md)
-- JNI：[05-jni-core.md](docs/art-runtime-v2/05-jni-core.md)、[06-jni-callbacks.md](docs/art-runtime-v2/06-jni-callbacks.md)
-- Native 库：[07-native-libraries.md](docs/art-runtime-v2/07-native-libraries.md)
-- Binder：[08-binder.md](docs/art-runtime-v2/08-binder.md)
+- 当前实施状态：[current-status.md](docs/current-status.md)
+- Guest Runtime 行为规格：[runtime-implementation.md](docs/runtime-implementation.md)
+- HTTP MCP 与 APK 导入：[mcp.md](docs/mcp.md)
+- 动画与 Path/Skia 状态：[animation-runtime-status.md](docs/animation-runtime-status.md)
+- 基础架构：[01-foundation.md](docs/runtime/01-foundation.md)
+- 类加载/解释器：[03-bootstrap-and-class-loading.md](docs/runtime/03-bootstrap-and-class-loading.md)
+- 协程运行时：[04-coroutine-runtime.md](docs/runtime/04-coroutine-runtime.md)
+- JNI：[05-jni-core.md](docs/runtime/05-jni-core.md)、[06-jni-callbacks.md](docs/runtime/06-jni-callbacks.md)
+- Guest Native 库：[07-native-libraries.md](docs/runtime/07-native-libraries.md)
+- Binder：[08-binder.md](docs/runtime/08-binder.md)
 - Guest Service 设计与实施：[service-runtime-design.md](docs/service-runtime-design.md)
 - Guest Native Machine VM 主计划：[guest-native-machine-vm-design.md](docs/guest-native-machine-vm-design.md)
 - Guest Native Machine VM 技术规格：[guest-native-machine-vm-reference.md](docs/guest-native-machine-vm-reference.md)
-- Bridge：[09-bridge.md](docs/art-runtime-v2/09-bridge.md)
-- Framework 与首帧：[10-framework-and-warmup.md](docs/art-runtime-v2/10-framework-and-warmup.md)
-- 启动主线：[11-startup-pipeline.md](docs/art-runtime-v2/11-startup-pipeline.md)
-- 关键算法：[12-key-algorithms.md](docs/art-runtime-v2/12-key-algorithms.md)
-- 测试与验收：[13-diagnostics-tests-and-delivery.md](docs/art-runtime-v2/13-diagnostics-tests-and-delivery.md)
-- API 考纲：[14-implementation-api-checklist.md](docs/art-runtime-v2/14-implementation-api-checklist.md)
+- Host/UI/设备 Bridge：[09-bridge.md](docs/runtime/09-bridge.md)
+- Framework 与首帧：[10-framework-and-warmup.md](docs/runtime/10-framework-and-warmup.md)
+- 启动主线：[11-startup-pipeline.md](docs/runtime/11-startup-pipeline.md)
+- 关键算法：[12-key-algorithms.md](docs/runtime/12-key-algorithms.md)
+- 测试与验收：[13-diagnostics-tests-and-delivery.md](docs/runtime/13-diagnostics-tests-and-delivery.md)
+- API 清单：[14-implementation-api-checklist.md](docs/runtime/14-implementation-api-checklist.md)
 - 独立测试 APK：[target-app/README.md](target-app/README.md)

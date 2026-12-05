@@ -13,7 +13,8 @@ The server is started by `MainActivity` through `McpServerService`.
 All APK imports must pass through this MCP service. The Android file picker is
 only a source selector: after selection, the app uploads a temporary APK to
 `/upload` and calls the `install_apk` tool. `tools/imported_apk_tests.sh` also
-uploads and launches through MCP instead of copying into the catalog by SAF.
+uploads and launches through MCP, so the catalog is never populated by copying
+the picker result directly.
 
 ## Expose To Workstation
 

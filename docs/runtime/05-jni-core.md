@@ -1,8 +1,8 @@
 # JNI 核心接口
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](04-coroutine-runtime.md) · [下一部分](06-jni-callbacks.md)
 

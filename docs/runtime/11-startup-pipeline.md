@@ -1,8 +1,8 @@
 # 标准启动主线
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](10-framework-and-warmup.md) · [下一部分](12-key-algorithms.md)
 
@@ -53,7 +53,7 @@ APK session 尚未建立，无需 session 清理
 可重试：是。整体重建 MVContext，最多重试 2 次，不做部分复用
 ```
 
-### 21.3 S2 ART Runtime
+### 21.3 S2 Guest Runtime
 
 ```text
 Runtime::Create
@@ -68,7 +68,7 @@ verify JNI/main Thread peer/system classloader
 ```text
 失败判定：Runtime::Create/Init/Start 抛错或超时、runtime-libs boot
 classpath 校验失败、JNI main Thread peer/system classloader 缺失
-回滚动作：销毁 MVContext（含 ART Runtime shutdown），丢弃本 session
+回滚动作：销毁 MVContext（含 Guest Runtime shutdown），丢弃本 session
 全部 ART 状态，释放预热缓存引用
 可重试：Create/Init/Start 的资源型失败可整体重建一次；boot classpath
 校验失败为 runtime-libs 构建错误，不可重试
@@ -169,7 +169,7 @@ remove loading overlay
 enable input
 ```
 
-> 当前实现（as-built，2026-12-01）：S7 走 **View 树快照 + 宿主真控件物化**
+> 当前实现（as-built，2026-12-05）：S7 走 **View 树快照 + 宿主真控件物化**
 > 路径——traversal 后 `BuildSnapshotFromGuest` -> envelope -> 宿主
 > `UiBridgeMaterializer` 物化出画，首帧以 envelope present 确认；Surface
 > PresentFrame 规格路径未接线。语义目标不变（见 09 章 18.8）。
@@ -194,7 +194,7 @@ Host Surface present 确认超过阶段超时预算
 | --- | --- | --- |
 | S0 Host Preflight | 2,000 ms | APK/split/runtime-libs/ABI 校验、Manifest/预热缓存校验 |
 | S1 MVContext | 1,000 ms | MVContext、Memory/Coroutine 组件创建 |
-| S2 ART Runtime | 4,000 ms | Runtime::Create/Init/Start、boot classpath 校验 |
+| S2 Guest Runtime | 4,000 ms | Runtime::Create/Init/Start、boot classpath 校验 |
 | S3 APK Session | 2,500 ms | DEX 打开/verifier、ClassLoader、native entries/FD/ABI |
 | S4 Framework State | 1,500 ms | ActivityThread/Looper/Instrumentation/Resources 构建 |
 | S5 Application/Provider | 3,000 ms | Application/Provider onCreate |
@@ -253,7 +253,7 @@ main Looper 在首帧后继续处理消息
 后台 network/IO/media/sensor task 使用 coroutine wait
 ```
 
-目标应用的具体类名、加固壳和 native library 只进入启动观察记录，不进入
+目标应用的具体类名、动态加载器和 native library 只进入启动观察记录，不进入
 Runtime 分支规则。所有 App 使用同一套启动链。
 
 ### 21.11 验收度量口径

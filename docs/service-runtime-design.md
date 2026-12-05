@@ -1,9 +1,10 @@
 # Guest Service Runtime 设计与实施计划
 
 > 状态：设计基线，本轮只写文档，不修改运行时代码。  
-> 日期：2026-12-01  
-> 当前实施状态：[统一状态入口](current-status.md)。Guest Native VM 首版
-> 已跑通 target R1-R8，但本 Service 状态机仍是设计基线，尚未完整实现。
+> 日期：2026-12-05
+> 当前实施状态：[统一状态入口](current-status.md)。Guest Native VM、MCP
+> 导入、UI/动画桥和独立 APK 回归已跑通；本 Service 状态机仍是设计基线，
+> 尚未完整实现。
 > 范围：Guest APK 内 `android.app.Service`、`Context.startService`、
 > `Context.bindService`、started service、bound service、前台服务及本地 Binder。
 > 行为基线：Android/AOSP Service 生命周期和 `ActivityManagerService`/`ActiveServices`
@@ -54,7 +55,7 @@
 | `linkToDeath` 是 NoOp | 永远不派发 `binderDied` | 客户端无法感知 Service/Binder 死亡 |
 | 前台服务只保留 API 名称 | `startForeground`、`stopForeground` 为空操作 | 通知、状态和超时均不成立 |
 | `android:process` 未参与执行 | 所有 Service 都在同一个 VM 进程内 | `:bound` 等服务实际上没有进程隔离 |
-| Service 无专属测试入口 | 现有 target exam 未执行 `RuntimeBindingFixture` | 生命周期回归无法自动发现 |
+| Service 覆盖不足 | 当前独立 APK 回归未完整执行 `RuntimeBindingFixture` | 生命周期回归无法自动发现 |
 
 ### 2.3 明确不保留的伪语义
 
@@ -566,7 +567,7 @@ runtime-libs/src/main/java/android/
 6. ServiceRecord/GC root/Binder death 在 session 清理后归零。
 7. `BIND_AUTO_CREATE`、`stopSelfResult`、`onRebind` 有负向与正向测试。
 8. 不支持的隐式绑定/独立进程返回失败或明确 unsupported，不静默成功。
-9. 现有 VM、UI bridge、target exam 既有轮次不回归。
+9. 现有 VM、UI bridge 与独立 APK 回归不退化。
 10. Lint、debug/release 构建、ASAN/hygiene 测试保持通过。
 
 ## 15. 风险与决策

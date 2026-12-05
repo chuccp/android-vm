@@ -13,11 +13,15 @@
 > 已完成。PT_TLS、Bionic per-thread TLS、传统/descriptor TLS relocation、
 > dynamic TLS、`DT_FINI/DT_FINI_ARRAY` 和 `__cxa_atexit` finalizer 也已接入。
 > 完整 Guest VFS 权限模型仍在继续。
-> 日期：2026-12-02
+> P3 常用 JNI 行为、格式化、libm、string/ctype、环境表和 socket 基础路径已接入；
+> P4 signal 基础路径和 P5 解释器 SMC 已接入。AArch64 JIT 尚未实现。
+> APK 导入统一经设备内 HTTP MCP，普通会话、UI/动画/Skia 和 native fixture
+> 通过 `tools/imported_apk_tests.sh` 回归。
+> 日期：2026-12-05
 > 当前基线：[current-status.md](current-status.md)  
-> 目标：在现有 Guest Native VM 首版上实现完整 Bionic ABI、pthread/TLS、
+> 目标：在现有 Guest Native VM 上实现完整 Bionic ABI、pthread/TLS、
 > Guest signal、完整 JNI API、自修改代码语义和 AArch64 JIT，并将每一层接入
-> `target-app` 的设备考卷。
+> 独立测试 APK 的导入回归。
 
 ## 1. 目标定义
 
@@ -32,7 +36,8 @@
    保留槽为零，所有 callable 槽都有 Guest thunk。行为测试覆盖全部 API 类别。
 6. Guest 对代码页的写入能够可靠失效解释器/JIT 缓存，随后取到新指令。
 7. JIT 生成的是本项目自己的宿主机器码，执行结果与解释器逐项一致。
-8. target-app 新增 R9-R13 设备考卷，所有 native 结果由 Guest Native VM 产生。
+8. 独立测试 APK 覆盖 Bionic、pthread/TLS、signal、JNI 与 JIT/SMC 测试组，
+   所有 native 结果由 Guest Native VM 产生。
 
 这里的“完整 Bionic”定义为：
 
@@ -56,9 +61,9 @@
 | TLS | 单 CPU `TPIDR_EL0` 存储 | 每 GuestThread Bionic TLS block |
 | signal | 宿主 CrashGuard | GuestSignalDispatcher + Guest handler |
 | 代码执行 | 解释器 | 解释器 + SMC invalidation + tiered JIT |
-| target exam | R1-R8 | R1-R13 |
+| APK 回归 | 语义/UI/native 基础组 | 增加 Bionic、pthread/TLS、signal、JNI、JIT/SMC 测试组 |
 
-P0 前的 JNI 实现只覆盖 target R8 的 `JNI_OnLoad`、`RegisterNatives`、
+P0 前的 JNI 实现只覆盖 hardened fixture 的 `JNI_OnLoad`、`RegisterNatives`、
 字符串、byte array、异常和静态 void 回调，不能作为完整 JNI 运行时。
 
 ### 2.1 P0 前检查结论
@@ -71,27 +76,25 @@ P0 前的 JNI 实现只覆盖 target R8 的 `JNI_OnLoad`、`RegisterNatives`、
 - 当前 pthread 只有 mutex no-op/shim 与 key/value，没有真正的 GuestThread、
   futex wait queue、condition/rwlock/barrier 和 carrier 饥饿处理。
 - 当前 TLS 是单 CPU 的 `TPIDR_EL0` 槽，不是每线程 Bionic TLS block。
-- 当前 target exam 固定 8 轮；注册 native 报告只统计 `jni_native_fn`，需要
-  同时统计 `guest_native_pc`。
-- 当前 target exam 表实际路径是
-  `app/src/main/cpp/tests/target_exam_table.h`，不是只写 `tests/...`。
+- 既有 native 报告只统计 `jni_native_fn`，需要同时统计 `guest_native_pc`。
+- APK 测试入口和导出脚本以当前仓库 `tools/` 为准，不依赖已下线的旧轮次脚本。
 
 这些检查项已纳入下面的文件结构、阶段任务和验收矩阵。
 
-### 2.2 实施前必须同步修正的考卷代码
+### 2.2 实施前必须同步修正的测试编排
 
-当前仍存在少量与新执行路径不一致的注释/统计，实施 R9-R13 时一并修正：
+审计中发现的旧测试编排问题已按下列口径收敛：
 
-- `app/src/main/cpp/tests/target_exam_table.h` 仍写“依赖链 dlopen”；
+- 历史注释仍写“依赖链 dlopen”；
 - `app/src/main/cpp/jni/contract/exam_entrypoints.inc` 仍写“native 派发钩子”、
   “设备钩子”和“dlopen”；
 - `CountRegisteredNatives` 与报告列表只检查 `jni_native_fn`，必须加入
   `guest_native_pc`；
-- `target_exam_smoke.cc`、`exam_entrypoints.inc` 和 `target_exam_tests.sh`
-  仍固定 R1-R8；
+- 设备测试不得依赖宿主编译期打包的测试 APK；
 - target-app 说明中的历史 dlopen 记录只能保留为历史验收，不得描述当前设备路径。
 
-以上修正只改统计和文档口径，不改变现有 R1-R8 fixture 语义。
+普通测试 APK 只通过 MCP 上传、安装和启动；内部统计口径继续覆盖
+`guest_native_pc`。
 
 ### 2.3 P0 前第二次代码状态检查
 
@@ -105,8 +108,8 @@ P0 前的 JNI 实现只覆盖 target R8 的 `JNI_OnLoad`、`RegisterNatives`、
   完整 FPCR/FPSR 路径，不能直接开始 JIT codegen。
 - 当前 `TPIDR_EL0` 仅由 `SetStack` 初始化，JIT 绝不能写宿主硬件 TLS；
   Guest `MRS TPIDR_EL0` 必须返回虚拟 GuestTLS。
-- target exam 脚本仍固定 `1..8`、device 超时固定 300 秒；R9-R13 需要每轮
-  独立 timeout 和总超时。
+- 设备测试需要明确总超时和故障日志；当前统一入口是
+  `tools/imported_apk_tests.sh`。
 
 ### 2.4 整体检查补充项
 
@@ -117,7 +120,7 @@ P0 前的 JNI 实现只覆盖 target R8 的 `JNI_OnLoad`、`RegisterNatives`、
 - JIT atomic memory model 需要 Guest exclusive monitor；解释器/JIT 不能只把
   exclusive load/store 当普通 load/store。
 - 所有 ABI 清单应机器生成并接入 CI，防止手工漂移。
-- JNI/ELF/A64/syscall 需要 fuzz/stress，不把 target fixture 全绿当作完整覆盖。
+- JNI/ELF/A64/syscall 需要 fuzz/stress，不把 hardened fixture 全绿当作完整覆盖。
 
 ## 3. 强制不变量
 
@@ -420,7 +423,7 @@ libhardened_fixture.so
 
 | 层级 | 目标 | 说明 |
 | --- | --- | --- |
-| T0 target closure | 115 个实际 undefined symbols | 先让 target R8-R13 闭环 |
+| T0 target closure | 115 个实际 undefined symbols | 先让 hardened native 与平台测试组闭环 |
 | T1 common NDK ABI | 常用 libc/libm/libdl/pthread/NDK 平台库 | 跑普通商业 SDK |
 | T2 full export ABI | public API/version manifest 全量 | 完整平台兼容 |
 
@@ -1210,7 +1213,7 @@ IR 必须保留：
 
 正确性优先，之后测量：
 
-- R13 循环 fixture 解释器/JIT 结果一致；
+- 循环 fixture 的解释器/JIT 结果一致；
 - 热循环 JIT 吞吐不低于解释器 3 倍；
 - JIT 命中后单次分支 dispatch 开销显著下降；
 - SMC 后首条新指令结果正确，无旧 translation 重用。
@@ -1225,35 +1228,31 @@ IR 必须保留：
   做 golden 对照。
 - JIT 每 N 个 block 强制 flush 一次，验证 cache rebuild 不改变结果。
 
-## 12. target-app 扩展
+## 12. 独立测试 APK 的 native 覆盖
 
-### 12.1 新增 Java fixture
+### 12.1 Java 测试入口
 
 ```text
-target-app/src/main/java/com/coke/nativevm/
-  NativeProcessProbe.java
-  NativeBionicProbe.java
-  NativeThreadTlsProbe.java
-  NativeSignalProbe.java
-  NativeJniMatrixProbe.java
-  NativeJitSmcProbe.java
+target-app/src/main/java/com/coke/vm/HardenedNativeFixture.java
+target-app/src/main/java/com/coke/target/...
 ```
 
-Java probe 最终编译进 target APK 的 dex；owner descriptor 由
-`target_exam_table.h` 显式列出。不得给 APK 增加“测试注册表”或按类名
-特判产品行为。
+`HardenedNativeFixture` 最终编译进独立测试 APK 的 dex，通过公开的类、方法、
+JNI 签名和哨兵结果调用。不要给 APK 增加特殊注册表，也不要按测试类名特判
+宿主业务行为。
 
-不增加 in-APK 分发注册表；沿用现有 owner descriptor + 方法名 + JNI 签名选择。
-
-### 12.2 新增 native 源码
+### 12.2 native 源码
 
 ```text
-target-app/src/main/cpp/probes/
-  bionic_probe.cpp
-  thread_tls_probe.cpp
-  signal_probe.cpp
-  jni_matrix_probe.cpp
-  jit_smc_probe.cpp
+target-app/src/main/cpp/
+  hardened_payload.cpp
+  hardened_fixture.cpp
+  hardened_advanced.cpp
+  hardened_android_packed.cpp
+  hardened_ifunc_provider.cpp
+  hardened_tls.cpp
+  hardened_signal.cpp
+  hardened_smc.cpp
 ```
 
 CMake 必须生成 arm64-v8a probe `.so` 并打入 APK；x86_64 产物只用于普通
@@ -1268,15 +1267,15 @@ bit n = 子项 n 通过
 
 Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 
-| 轮次 | fixture | 哨兵 |
+| 测试组 | fixture | 哨兵 |
 | --- | --- | ---: |
-| R9 | `NativeBionicProbe.run` | 9009 |
-| R10 | `NativeThreadTlsProbe.run` | 9010 |
-| R11 | `NativeSignalProbe.run` | 9011 |
-| R12 | `NativeJniMatrixProbe.run` | 9012 |
-| R13 | `NativeJitSmcProbe.run` | 9013 |
+| Bionic | `nativeSyscallProbe` / `nativeLibcProbe` | 589 / 599 |
+| pthread/TLS | `nativePthreadProbe` / `nativeTlsProbe` | 588 / 592 |
+| signal | `nativeSignalProbe` | 595 |
+| JNI | `nativeJniBehaviorProbe` / `nativeFormatProbe` | 594 / 596 |
+| SMC | `nativeSmcProbe` | 593 |
 
-### 12.3 R9 Bionic
+### 12.3 Bionic
 
 覆盖：
 
@@ -1299,7 +1298,7 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 - 私有平台库被 `DT_NEEDED` 引用时必须进入显式 compatibility 报告，不能悄然
   落到宿主 namespace。
 
-### 12.4 R10 pthread/TLS
+### 12.4 pthread/TLS
 
 覆盖：
 
@@ -1313,7 +1312,7 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 - `__cxa_thread_atexit`；
 - JNI Attach/Detach。
 
-### 12.5 R11 signal
+### 12.5 signal
 
 覆盖：
 
@@ -1323,10 +1322,10 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 - alternate stack；
 - timer signal；
 - thread-directed signal；
-- SAFE fault：SIGSEGV/SIGILL/SIGFPE；
+- 已覆盖 fault：SIGSEGV/SIGILL/SIGTRAP；SIGFPE 仍待补齐；
 - ucontext 中的 PC/SP/寄存器。
 
-### 12.6 R12 JNI 全矩阵
+### 12.6 JNI 矩阵
 
 静态检查：
 
@@ -1346,66 +1345,49 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 - Attach/Detach/GetEnv；
 - weak/global/local ref 生命周期。
 
-`FatalError` 和 `DestroyJavaVM` 在独立的 GuestProcessDomain 子进程/会话中
-测试，避免破坏主考卷；测试记录子进程预期退出码，不把宿主 app 进程杀掉。
+`FatalError` 和 `DestroyJavaVM` 必须在独立的 GuestProcessDomain 子进程/会话中
+测试，避免破坏主会话；测试记录子进程预期退出码，不把宿主 app 进程杀掉。
 
-### 12.7 R13 JIT/SMC
+### 12.7 JIT/SMC
 
-覆盖：
+当前解释器 SMC 已覆盖：
 
-- 同一方法的解释器/JIT 结果哈希一致；
-- 热循环进入 translation cache；
 - Guest 改写代码后立即执行新指令；
 - 跨页 SMC；
 - 当前 block 自修改；
 - mprotect 后再写；
 - `__clear_cache`；
-- exclusive monitor 在 context switch、signal、普通 store 和 JIT code flush
-  后的失效；
-- acquire/release/DMB/DSB/ISB 跨 GuestThread 可见性；
-- 未识别指令退出 JIT 并产生 Guest SIGILL；
-- JIT 关闭时解释器结果仍然一致。
+- 代码页仍保持不可执行。
 
-### 12.8 考卷编排
+JIT 尚未实现，后续仍需覆盖解释器/JIT 哈希一致、translation cache、cache flush、
+exclusive monitor 失效、跨 GuestThread 内存可见性和 JIT 关闭时的结果一致。
 
-更新以下精确位置：
+### 12.8 编排入口
 
-```text
-app/src/main/cpp/tests/target_exam_table.h
-app/src/main/cpp/tests/core/target_exam_smoke.cc
-app/src/main/cpp/jni/contract/exam_entrypoints.inc
-tools/target_exam_tests.sh
-```
-
-从固定 `1..8` 改为 `1..13`，每轮保留独立 PASS/FAIL 和诊断日志。
-
-`target_exam_tests.sh` 目前总等待固定 300 秒。R9-R13 加入后改为：
+主机能力与 ABI 检查：
 
 ```text
-TARGET_EXAM_TIMEOUT_SEC default 900
-per-round timeout override table
-ROUND_SEL supports 1..13 and all
-host/device round sets are explicit arrays
+tools/nativevm_tests.sh
+tools/native_abi_audit.sh
 ```
 
-超时必须输出最后一轮、最后 phase、最后 JNI/syscall 和 native thread，不允许只
-报告“未完成”。
-
-当前 native 注册报告只检查 `jni_native_fn`；新轮次必须同时统计：
+设备端完整链路：
 
 ```text
-jni_native_fn != nullptr
-  OR guest_native_pc != 0
+tools/mcp_http_tests.ps1 -Apk target-app/build/outputs/apk/debug/target-app-debug.apk
+IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
 ```
 
-否则 Guest PC 注册会被错误显示为 0。R8 现有报告和 R12 全矩阵都要修正这个
-统计口径。
+测试 APK 由 MCP `/upload`、`install_apk` 和 `launch_apk` 安装启动，必须进入
+普通应用生命周期。超时日志至少包含最后 phase、JNI/syscall、Guest native
+thread 和 UI bridge revision。
 
 测试隔离：
 
 - `FatalError`、signal crash、`DestroyJavaVM` 使用子 GuestProcessDomain；
-- 主考卷进程必须始终存活并继续输出报告；
-- R10/R11 多线程用例使用固定 seed 和 barrier，避免偶发调度导致伪失败；
+- 主会话进程必须始终存活并继续输出报告；
+- pthread/TLS 与 signal 多线程用例使用固定 seed 和 barrier，避免偶发调度
+  导致伪失败；
 - JIT 测试分别运行 off/on/invalidate-each-block；
 - ASAN 仅用于 interpreter/fault-router 子轨；JIT cache 使用独立发布测试，
   避免 ASAN 对 W^X 可执行页产生无关误报。
@@ -1438,7 +1420,7 @@ DexVmNativeSmc
 
 门槛：
 
-- 当前 R1-R8 不回归；
+- 当前 MCP 导入、首帧、UI/动画和 hardened native fixture 不回归；
 - 所有缺失符号有明确 owner/task。
 - `libamidi`、`libicu`、`libnativehelper`、`libstdc++` 等非默认库有明确的
   public/private/legacy 分类，不能默默暴露给 Guest。
@@ -1474,7 +1456,7 @@ session module generation               first=1, second=2, new session=1
 
 门槛：
 
-- R10 pthread/TLS host 版先通过；
+- pthread/TLS host/device 测试先通过；
 - 多线程 JNI local frame 隔离。
 - 阻塞线程不耗尽 carrier。
 
@@ -1524,7 +1506,7 @@ ABI/系统库扩展预留；目标 APK 不能声称可以通过 public Android A
 `PTHREAD_PRIO_INHERIT` 属性已可保存和读取，但当前 dynamic carrier lease 调度器
 尚未实施真实优先级继承；这是调度性能/实时性深化项。
 
-### P2：Syscall、Bionic、Guest dl*
+### P2：Syscall、Bionic、Guest dl*（常用面已接入）
 
 2026-12-02 P2 当前结果：
 
@@ -1570,12 +1552,12 @@ private 和 shared 文件映射均已支持；PT_TLS 和动态 TLS 已闭环；�
 
 门槛：
 
-- R9 host/device 通过；
+- Bionic host/device 测试通过；
 - libc 与 `/proc` 身份一致。
 - target `.so` 的每个 undefined symbol 要么命中 T0 implementation，要么明确
   归入 bridge/unsupported，不允许静默 0。
 
-### P3：JNI 全表
+### P3：JNI 全表（ABI 基础设施与常用行为已接入）
 
 2026-12-03 已落地 ABI 基础设施：
 
@@ -1612,11 +1594,11 @@ ABI、monitor 并发压力和所有边界诊断仍在继续；未实现的具体
 门槛：
 
 - ABI offset 扫描零差异；
-- R12 全部 callable 槽覆盖；
+- JNI 全部 callable 槽覆盖；
 - 不可在调用槽中看到宿主函数指针。
 - stop-the-world + JNI critical/native allocation 压测通过。
 
-### P4：Signal
+### P4：Signal（基础路径已接入）
 
 2026-12-03 已落地基础信号面：
 
@@ -1648,11 +1630,11 @@ SIGFPE 和宿主 handler 链仍待继续。
 
 门槛：
 
-- R11 通过；
+- signal 测试通过；
 - Guest signal 不触发宿主进程退出；
 - VM 自身崩溃仍能区分。
 
-### P5：SMC
+### P5：SMC（解释器路径已接入）
 
 2026-12-03 解释器 SMC 已落地：
 
@@ -1678,7 +1660,7 @@ JIT translation cache 尚未实现，因此当前门槛完成的是“解释器 
 - 解释器 SMC 子项先通过；
 - 代码页仍无宿主执行权限。
 
-### P6：AArch64 JIT
+### P6：AArch64 JIT（尚未实现）
 
 交付：
 
@@ -1694,22 +1676,22 @@ JIT translation cache 尚未实现，因此当前门槛完成的是“解释器 
 门槛：
 
 - 解释器/JIT differential fixture；
-- R13 通过；
+- SMC 测试通过；
 - ASAN/hygiene 无回归。
 
-### P7：target APK 与加固矩阵
+### P7：独立 APK 与大型第三方应用矩阵
 
 交付：
 
-- R9-R13；
-- target-app 新 probes；
+- Bionic、pthread/TLS、signal、JNI、SMC 的独立 APK 测试组；
+- 现有 hardened native fixtures 扩展；
 - T1 common NDK ABI 清单和 T2 full export 差异报告；
 - 冷启动、重复运行、并发和卸载回归；
 - 未修改商业 APK 的 native census。
 
 门槛：
 
-- target APK R1-R13 全绿；
+- 独立测试 APK 的 MCP 导入、首帧、UI/动画与全部 native 测试组通过；
 - 设备日志证明每个 native 结果来自 Guest Native VM；
 - 不出现宿主 Guest-SO loader fallback。
 
@@ -1732,12 +1714,8 @@ tools/nativevm_tests.sh
 ### 14.2 Device
 
 ```text
-ROUND=9  tools/target_exam_tests.sh device
-ROUND=10 tools/target_exam_tests.sh device
-ROUND=11 tools/target_exam_tests.sh device
-ROUND=12 tools/target_exam_tests.sh device
-ROUND=13 tools/target_exam_tests.sh device
-TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
+tools/mcp_http_tests.ps1 -Apk target-app/build/outputs/apk/debug/target-app-debug.apk
+IMPORTED_APK_DEVICE=<serial> tools/imported_apk_tests.sh
 ```
 
 ### 14.3 组合矩阵
@@ -1768,7 +1746,7 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 - 设备连续冷启动 10 次无状态串扰。
 - fork/exec 子域和主域模块 generation/JNI ref/FD 不串扰。
 - C++ exception、longjmp 和 Guest tombstone 帧可归因到 module-relative PC。
-- target-app 每一轮都有独立 sentinel 和失败码。
+- native 测试组各有独立 sentinel 和失败码。
 - generated manifest 与 NDK、target device、public.libraries 和 APK 实际内容一致。
 
 ## 15. 交付物
@@ -1781,8 +1759,8 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 - 233 + 8 JNI 表；
 - Guest signal dispatcher/trampoline；
 - SMC generation/cache；
-- AArch64 JIT；
-- target-app R9-R13。
+- AArch64 JIT（尚未实现）；
+- 独立 APK 的 Bionic、pthread/TLS、signal、JNI、SMC 与 JIT 测试组。
 
 文档：
 
@@ -1790,7 +1768,7 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 - JNI 233/8 槽覆盖表；
 - signal ABI 和 fault routing 说明；
 - JIT IR/缓存/SMC 说明；
-- target exam R9-R13 失败码表；
+- native 测试组失败码表；
 - generated native platform/JNI/Bionic/A64/ABI-layout manifests；
 - 未支持 ABI/符号清单。
 
@@ -1807,7 +1785,7 @@ TARGET_EXAM_DEVICE=<serial> tools/target_exam_tests.sh device
 
 边界：
 
-- 不承诺任意商业加固 APK 的任意私有检测通过；
+- 不承诺任意大型商业 APK 的全部私有实现自动兼容；
 - 不借用宿主 ART/宿主 linker 执行 Guest `.so`；
 - 不伪造 TEE、硬件证明或真实系统服务权限；
 - 不用包名、类名或 fixture 名称做业务特判。
@@ -1871,12 +1849,13 @@ ASAN 轨覆盖 interpreter、VFS、JNI、GC，不做 JIT 可执行页的误报�
 本阶段可标记完成的最低条件：
 
 1. arm64 target APK 的 Bionic、pthread/TLS、signal、JNI、SMC、JIT 探针全部通过。
-2. target exam R1-R13 全绿，且每轮结果来自 Guest Native VM。
+2. 独立 APK 的 Bionic、pthread/TLS、signal、JNI、SMC 与 JIT 测试组全部通过，
+   且结果来自 Guest Native VM。
 3. JNI 233 + 8 槽静态覆盖和 NDK offsetof 校验通过。
 4. JIT 开启/关闭结果一致，SMC 后无旧 translation 重用。
 5. Guest 代码页始终不可执行，宿主动态链接器不装载 Guest `.so`。
 6. 连续冷启动与并发运行无 Guest VA、JNI ref、FD、pthread 或 signal 泄漏。
 7. ASAN、hygiene、runtime coverage、debug/release/lint 全部通过。
 
-满足以上条件后，才能把当前状态从“target fixture 首版闭环”提升为
-“完整 Guest 平台运行时候选”。
+当前 hardened fixture、常用 Bionic、pthread/TLS、signal 和解释器 SMC 已通过；
+JIT、完整 VFS/权限模型、SIGFPE、完整 JNI 边界和商业 APK 矩阵仍是未完成项。

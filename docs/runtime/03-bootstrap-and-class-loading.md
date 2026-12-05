@@ -1,8 +1,8 @@
 # Bootstrap、Classpath、Session 与 ClassLinker
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](02-memory-gc.md) · [下一部分](04-coroutine-runtime.md)
 
@@ -45,7 +45,7 @@ Runtime::Create
 输出：
 
 ```text
-ART Runtime INITIALIZED
+GUEST RUNTIME INITIALIZED
 main ART Thread ATTACHED_WITHOUT_PEER
 main JNIEnvExt READY
 ClassLinker READY
@@ -218,7 +218,7 @@ split classpath 创建。
 
 ## 9. runtime-libs
 
-runtime-libs 为 v1 遗产：可复用为 Guest boot classpath（vendored OpenJDK
+runtime-libs 为 既有兼容层：可复用为 Guest boot classpath（vendored OpenJDK
 源码、组件清单与 runtime.dex 构建流水线沿用），不作为实现约束。打包排除集
 由内建类清单**自动派生**（`core/builtin_classes.def` 为唯一权威；旧
 allowlist / excluded 表单已废除），内建类不入 runtime.dex（详见 14 章 §31.4）。
@@ -300,7 +300,7 @@ signature
 CodeItem hash
 ```
 
-ArtMethod 绑定所属 DexFile/DexCache。加固器产生新 DEX 版本时，使用 ART
+ArtMethod 绑定所属 DexFile/DexCache。动态加载器注册新 DEX 版本时，使用 ART
 DexFileLoader + dex::Verify 重新建立 DexFile、DexCache 和 class index。
 
 ### 10.3 Session 创建

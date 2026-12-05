@@ -1,8 +1,8 @@
 # 原生协程运行时
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](03-bootstrap-and-class-loading.md) · [下一部分](05-jni-core.md)
 
@@ -276,7 +276,7 @@ binder reply     -> Binder completion wait
 JNI_OnLoad       -> SharedLibrary condition wait
 ```
 
-当前 target 首版在单 Guest 主执行流上同步执行 `JNI_OnLoad`；condition wait
+当前 Guest native 路径在单 Guest 主执行流上同步执行 `JNI_OnLoad`；condition wait
 仍保留给后续并发同一 library 的加载语义。Guest `.so` 的执行体是 AArch64
 Guest CPU，不是宿主 native 函数。
 

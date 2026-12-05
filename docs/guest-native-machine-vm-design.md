@@ -1,9 +1,9 @@
 # Guest Native Machine VM 主实施计划
 
-> 状态：target APK 设备路径已闭环；Guest DEX、AArch64 ELF、CPU 与 JNI
+> 状态：独立测试 APK 的设备路径已闭环；Guest DEX、AArch64 ELF、CPU 与 JNI
 > 均进入自研运行时，已删除解释器全局 Hook。  
-> 日期：2026-12-01  
-> 当前实施与测试矩阵：[current-status.md](current-status.md)
+> 日期：2026-12-05
+> 当前实施与回归矩阵：[current-status.md](current-status.md)
 > 下一阶段完整平台实施：[nativevm-full-runtime-implementation.md](nativevm-full-runtime-implementation.md)
 > 详细技术规格：[guest-native-machine-vm-reference.md](guest-native-machine-vm-reference.md)  
 > 目标：Guest DEX 由自研 DEX VM 执行，Guest ELF `.so` 由自研 Native Machine
@@ -12,7 +12,7 @@
 
 ## 0. 当前代码基线
 
-target APK 的设备路径已经闭环：`System.loadLibrary` 提取 APK 内 `.so` 后交给
+独立测试 APK 的设备路径已经闭环：`System.loadLibrary` 提取 APK 内 `.so` 后交给
 Guest ELF loader，`JNI_OnLoad` 和注册方法均由 Guest CPU 执行。旧宿主 loader
 仅保留给宿主 JNI ABI 测试，不参与设备 Guest native 执行。
 
@@ -22,7 +22,7 @@ Guest ELF loader，`JNI_OnLoad` 和注册方法均由 Guest CPU 执行。旧宿�
 | `jni/native_manager` | 设备调用 `LoadGuestNativeLibrary`；失败不回退宿主加载 |
 | `jni/guest_native_jni_runtime` | Guest JNIEnv/JavaVM、`JNI_OnLoad`、`RegisterNatives` 和方法调用 |
 | `nativevm/` | Guest VA、AArch64 ELF、CPU、libc/JNI thunk 与模块图 |
-| `device_exam_support.inc` | APK `.so` 提取后直接进入 Guest Native VM，不再 `dlopen(RTLD_GLOBAL)` |
+| Native bridge/loader | APK `.so` 提取后直接进入 Guest Native VM，不再 `dlopen(RTLD_GLOBAL)` |
 | DEX VM/JNI/UI/Service | 复用 Guest 对象、ClassLinker、UI bridge 和 capability bridge |
 
 当前仓库已有自己的 DEX 解释器、JNI handle table、ClassLinker 和 Guest object
@@ -35,11 +35,12 @@ Guest ELF loader，`JNI_OnLoad` 和注册方法均由 Guest CPU 执行。旧宿�
 | --- | --- | --- |
 | G1 | Guest `.so` 不经宿主 linker/ART 执行 | 符号、调用栈、mapping、sentinel 测试 |
 | G2 | Guest Java/native/syscall/`/proc` 看到同一环境 | 多观察面一致性矩阵 |
-| G3 | 指定加固 APK 矩阵通过 | 业务调用、冷启动、重启回归 |
-| G4 | 任意未知检测都通过 | 不作虚假承诺 |
+| G3 | 代表性第三方 APK 矩阵按 Android 语义运行 | 业务调用、冷启动、重启回归 |
+| G4 | 任意未知 APK 行为都兼容 | 不作虚假承诺 |
 
-G1 是本路线相对 NestSpace 的根本改进；G2 的完整度决定加固兼容率；G3 必须按
-APK/ABI/native 能力矩阵验收；G4 不能由用户态虚拟机单方面保证。
+G1 是本路线相对 NestSpace 的结构性改进；G2 的完整度决定 Android ABI 和
+Framework 兼容性；G3 必须按 APK/ABI/native 能力矩阵验收；G4 不能由用户态
+虚拟机单方面保证。
 
 ## 1. 架构决定
 
@@ -120,10 +121,11 @@ NestSpace 运行在宿主 ART 进程内，Java、PackageManager 和部分 native
 伪装，但真实 UID、SELinux、Binder caller、namespace 和系统服务身份仍属于宿主。
 普通免 Root APK 无法改变这些内核事实。
 
-### 2.2 加固壳有自己的 Mini VM
+### 2.2 应用可能在 native 层嵌入自己的运行时
 
-目标壳会在 native 层建立私有的类表、方法表、字段表、引用表、虚拟 PC 和指令
-处理器。Java ClassLoader 能看到类，不代表壳的私有运行期状态正确。
+部分 APK 会在 native 层建立自己的类表、方法表、字段表、引用表、虚拟 PC 和
+指令处理器。项目不专门理解这些私有结构，而是让 Guest Java、JNI、ELF、
+syscall 和 Framework 保持一致的 Android 语义。
 
 NestSpace 最终观察到：
 
@@ -134,10 +136,10 @@ NestSpace 最终观察到：
 
 这说明只补 DEX、JNI 字段和 Activity 生命周期无法恢复这条执行链。
 
-### 2.3 Hook 时序存在不可解矛盾
+### 2.3 Hook 时序无法提供完整进程语义
 
-- syscall gateway 安装过早：加固运行时看到额外 seccomp/filter，拒绝初始化；
-- gateway 安装过晚：壳已经完成内部状态选择，再改身份没有作用。
+- syscall gateway 安装过早：应用可以观察到额外 seccomp/filter；
+- gateway 安装过晚：native runtime 已经读取并缓存了不一致的进程状态。
 
 完整 VM 的优势是环境从第一条 Guest 指令开始就存在，而不是等 Application
 启动后再修改。
@@ -150,14 +152,15 @@ GOT/PLT Hook 无法保证覆盖：
 - 直接 Binder ioctl；
 - 目标自建线程和 native 子进程；
 - 后续动态加载模块；
-- 静态缓存和壳私有运行期表。
+- 静态缓存和应用自建运行期表。
 
 每修一个接口就暴露下一个接口，不能形成“宿主不可观察 Guest”的结构性保证。
 
-### 2.5 自检通过不等于目标通过
+### 2.5 单个探针通过不等于整体语义一致
 
-NestSpace 的 UID、syscall、`/proc`、maps、pthread 和 property 探针可以全部通过，
-目标仍判定非官方客户端。测试探针只能覆盖已知观察面，不能代表未知检测组合。
+NestSpace 的 UID、syscall、`/proc`、maps、pthread 和 property 探针可以全部
+通过，但仍可能缺少其它 Android 行为。测试探针只能覆盖已知观察面，不能代表
+完整 Framework/ABI。
 
 ### 2.6 硬件和远程边界仍需单独声明
 
@@ -271,9 +274,9 @@ Guest libc shim or SVC
 
 ## 5. 第一阶段范围
 
-首版只承诺 AArch64 和当前 hardened fixture，不先承诺所有商业 APK。
+当前范围只承诺 AArch64 和现有 hardened fixture，不承诺所有商业 APK。
 
-| 能力 | V1 范围 |
+| 能力 | 当前范围 |
 | --- | --- |
 | ABI | arm64-v8a |
 | ELF | ET_DYN、PT_LOAD、RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64 |
@@ -287,16 +290,16 @@ Guest libc shim or SVC
 
 ### 5.1 不做的兼容捷径
 
-- 不按目标包名、类名、哈希或壳厂商写分支；
+- 不按目标包名、类名、哈希或来源写分支；
 - 不固定 patch native 偏移；
 - 不把 OOB 读取归零；
 - 不用字段猜填或异常吞噬推进；
 - 不允许“Native VM 失败后自动回退宿主 dlopen”；
 - 不把首次页面出现作为验收。
 
-### 5.2 首版二进制契约
+### 5.2 二进制契约
 
-当前 target APK 同时包含 arm64-v8a 和 x86_64。首版只取 arm64-v8a：
+当前测试 APK 同时包含 arm64-v8a 和 x86_64。当前 Guest Native VM 取 arm64-v8a：
 
 ```text
 lib/arm64-v8a/libhardened_payload.so
@@ -327,7 +330,7 @@ unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_fixture.so \
 - 导出 `PayloadInitialize`、`hp_mix_7f`、`hp_alive_7f`；
 - 不需要 JNI。
 
-首版期望：
+当前实现期望：
 
 ```text
 PayloadInitialize writes 0x517a30bc at image+0x4950
@@ -345,7 +348,7 @@ hp_mix_7f(11) == 204
 - 使用 Guest TLS/canary、JNIEnv、JNI byte array、ThrowNew 和 Java callback；
 - 导出 `a-g` 的 JNI 入口与 `register`。
 
-现成 Java 考卷：
+现有 Java 测试方法：
 
 ```text
 probeMixed       -> 581
@@ -360,9 +363,9 @@ probeCallback    -> 587
 Native VM 的最终目标是这七个结果由 Guest CPU/JNI 执行产生，而不是宿主
 `dlopen` 产生。
 
-### 5.3 首版 A64 指令预算
+### 5.3 A64 指令范围
 
-第一优先覆盖 payload：
+优先覆盖 payload：
 
 - ADR/ADRP、MOVZ/MOVK；
 - ADD/SUB/EOR；
@@ -449,7 +452,7 @@ class GuestLibraryBackend {
 
 - 任何新路径仍需要依赖宿主 `dlsym` 执行 Guest 函数，停止，不进入 P1。
 
-### P1：Guest ELF + AArch64 payload（首版已完成）
+### P1：Guest ELF + AArch64 payload（已完成）
 
 交付：
 
@@ -497,7 +500,7 @@ tools/nativevm_tests.sh
 当前限制：
 
 - 支持 arm64-v8a Guest ELF；x86_64 Guest 尚未实现；
-- Bionic、pthread、TLS 是首版 shim，不是完整 Bionic；
+- Bionic、pthread、TLS 已接入常用面，但不是完整 Bionic；
 - 未识别 A64 指令会明确失败，尚不能覆盖任意商业 native；
 - Guest JNI 表覆盖 target fixture 所需子集，不是完整 JNI API；
 - 非导出 `init_array` 和复杂 SIMD/JIT/SMC 路径仍需继续扩展。
@@ -570,7 +573,7 @@ class A64Cpu {
 - 需要直接复制同 ISA 指令到宿主任意地址执行；
 - 需要通过宿主 `dlsym` 取得 Guest 函数。
 
-### P2：JNI + hardened fixture（已完成首版）
+### P2：JNI + hardened fixture（已完成）
 
 交付：
 
@@ -587,15 +590,14 @@ class A64Cpu {
 - JNI 入口全部为 Guest PC；
 - fixture 的 JNI callback 可回调 DEX VM；
 - `RegisterNatives` 绑定不保存宿主函数指针；
-- 关闭旧 backend 后 R8 fixture 通过。
+- 关闭宿主 native backend 后 hardened fixture 通过。
 
 设备结果：
 
 ```text
 libhardened_payload.so   guest native VM ok, no JNI_OnLoad
 libhardened_fixture.so   guest native VM ok, JNI_OnLoad version=65542 ok
-R8                       22/22
-target APK R1-R8         8/8
+Guest native/JNI fixture  22 项通过
 ```
 
 P2 必须新增的真实接口：
@@ -620,7 +622,7 @@ C++ 函数地址直接写入 Guest 可见槽位。
 停止条件：
 
 - JNI 语义依赖宿主 ART 或宿主 JNIEnv；
-- 只能通过固定 native 偏移补充壳内部表。
+- 只能通过固定 native 偏移补充应用内部表。
 
 ### P3：Bionic / syscall / TLS
 
@@ -770,7 +772,7 @@ payload -> fixture 加载顺序建立模块图。
 
 ### 7.4 测试夹具
 
-第一版不修改 target-app 源码，只新增 Native VM test harness：
+当前测试通过独立 APK 导入，不增加宿主编译期专用入口：
 
 ```text
 tools/nativevm_tests.sh
@@ -880,7 +882,8 @@ test:
 ```text
 payload-only
   -> hardened_fixture
-  -> target-app R8
+  -> Guest native/JNI fixture
+  -> 页面交互与动画回归
   -> 真实商业 APK
 ```
 
@@ -918,21 +921,22 @@ N0/N1 是本项目必须完成的核心；N2/N3 按 APK 矩阵扩展；N4 不得
 
 ## 12. 当前进度与下一步
 
-P1 和 P2 首版均已落地：
+P1 和 P2 均已落地：
 
 1. `dexvm_nativevm` 支持 Guest VA、AArch64 ELF 和 CPU 解释执行；
 2. target APK 从 APK 内提取 payload/fixture，并由 Guest loader 加载；
 3. Guest JNIEnv/JavaVM、`JNI_OnLoad`、`RegisterNatives`、异常和回调已接通；
 4. 设备路径不再 `dlopen(RTLD_GLOBAL)`，失败不切回宿主 native backend；
 5. 解释器全局 Hook 已删除，native method dispatcher 归 `VMState` 所有；
-6. target APK 在 arm64 API 37 可见模拟器通过 R1-R8。
+6. 独立测试 APK 在 arm64 API 37 可见模拟器通过 MCP 导入、首帧、
+   UI/动画/Skia 和 Guest native/JNI 回归。
 
 下一阶段：
 
 1. 扩展 A64/SIMD/atomic/SMC 和完整 Bionic/pthread/TLS；
 2. 实现 Guest module 的 APK 内 DT_NEEDED 自动解析与加载；
 3. 扩大 JNI 函数表，覆盖真实商业库；
-4. 用未修改的加固 APK、不同 ABI 和冷启动矩阵继续验收。
+4. 用未修改的第三方 APK、不同 ABI 和冷启动矩阵继续验收。
 
 ### 12.1 当前硬边界
 
@@ -957,7 +961,7 @@ P1 和 P2 首版均已落地：
 
 ### 已决定
 
-- 首版 AArch64；
+- 当前 AArch64；
 - 解释器优先，JIT 后置；
 - Guest 原始代码不可执行；
 - Guest native PC 类型化保存；
@@ -997,6 +1001,6 @@ P1 和 P2 首版均已落地：
 6. 宿主执行路径关闭后测试仍通过；
 7. Guest code page 可证明不可执行；
 8. 未支持能力明确失败，不静默 fallback；
-9. DEX VM、UI、Service、现有 target exam 不回归；
+9. DEX VM、UI Bridge、Service 和独立 APK 回归不退化；
 10. 真实 APK 的 native 库按 capability matrix 纳入。
 

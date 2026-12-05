@@ -1,18 +1,18 @@
-# 实施 API 考纲
+# 实施 API 清单
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](13-diagnostics-tests-and-delivery.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
 > Android/ART 原生行为为准，本地 ART 源码快照仅作对照。
-> 本章是 M1/M2 里程碑的实施考纲：必须实现的 API 语义清单与对照出处。
+> 本章是 M1/M2 里程碑的实施清单：必须实现的 API 语义与对照出处。
 
-## 27. M1 考纲：核心 VM
+## 27. M1 清单：核心 VM
 
-跑通 fixture DEX（单 DEX、无加固壳）所需的最小面。语义细节见第 3/12 章。
+跑通 fixture DEX（单 DEX、普通 APK）所需的最小面。语义细节见第 3/12 章。
 
 ### 27.1 DEX 解析
 
@@ -66,12 +66,13 @@ GetFieldID、Call/Get/Set 系、异常组、Attach/Detach、generic JNI stub
 （clinit 检查→MonitorEnter→参数布局→PushLocalFrame→native→PopLocalFrame）。
 详见 28.3（M2 一次性补全）。
 
-## 28. M2 考纲：动态加载 API 面
+## 28. M2 清单：动态加载 API 面
 
-让加固壳的动态加载流程可完整走通。典型壳流程：`Application.attachBaseContext
-→ System.loadLibrary(shell) → JNI_OnLoad → RegisterNatives → 解密 DEX →
-DexClassLoader/InMemoryDexClassLoader/DexFile → defineClass/loadClass →
-invoke 入口`。
+让应用在运行期加载 DEX、native 库和动态组件的流程按 Android 语义走通。
+典型链路：`Application.attachBaseContext → System.loadLibrary →
+JNI_OnLoad → RegisterNatives → DexClassLoader/InMemoryDexClassLoader/
+DexFile → defineClass/loadClass → invoke 入口`。应用为什么生成或加载这些
+组件不进入 VM 的特殊判断。
 
 ### 28.1 ClassLoader 全家
 
@@ -106,105 +107,95 @@ invoke 入口`。
 | 反射 ID | FromReflectedMethod/Field、ToReflectedMethod/Field、NormalizeJniClassDescriptor | docs 05 章 15.8 |
 | String 特判 | AllocObject(String)→AllocEmptyString；NewObject(String)→StringFactory | docs 02 章 6.2 |
 
-### 28.4 壳专用加固项（v1 缺口补齐清单）
+### 28.4 运行期加载兼容项
 
 见 29 章。
 
-## 29. 加固壳 API 考纲（语义保真验证）
+## 29. 动态加载与复杂 APK 兼容清单
 
-加固 app 测试只是语义保真度验证：壳是普通 Android 代码，按 Android 原生
-语义实现即自然通行。失败归因语义偏差，修正语义；不做加密/对抗专项。
+项目目标是按 Android/AOSP 语义运行 Guest APK，而不是识别、解密或对抗某种
+加固产品。复杂 APK 可能自行加载 DEX、注册 JNI 方法、创建 native runtime 或
+读取系统状态；VM 只实现这些普通 Android API，不识别具体来源。
 
-**零壳适配原则**：不识别具体壳、不写壳专用路径/时序特判。任何
-「针对某加固产品的适配代码」都视为语义保真不足的 bug，修语义而非加特判
-（容器方案逐壳适配的教训——NestSpace 每种加固都要单独适配，不可取）。
-兼容性差异只允许归因到语义偏差或宿主特权边界两类。
+**无语义特判原则**：不按包名、类名、厂商、文件名或执行时序写专用分支。
+兼容性差异只能归因到 Android 语义偏差或真实的宿主特权边界，并通过通用语义
+实现修复。
 
-壳的加载链与考察点（逐项打勾作为 M3 验收）：
+动态加载链与考察点（逐项打勾作为 M3 验收）：
 
 | 加载链环节 | 考察的 API 面 | 语义要求 |
 | --- | --- | --- |
-| 壳启动 | Application.attachBaseContext、Context 类族 | docs 19 章生命周期 |
+| Application 启动 | Application.attachBaseContext、Context 类族 | docs 19 章生命周期 |
 | native 库 | System.loadLibrary、JNI_OnLoad、RegisterNatives、多参 JNI 调用约定 | 28.3 |
-| 解密产物加载 | DexClassLoader/InMemoryDexClassLoader/DexFile.openDexFile、defineClassNative | 28.1/28.2 |
+| 运行期 DEX | DexClassLoader/InMemoryDexClassLoader/DexFile.openDexFile、defineClassNative | 28.1/28.2 |
 | 运行时对象构造 | sun.misc.Unsafe（allocateInstance/CAS/park）、java.lang.reflect 全套（Method/Constructor/setAccessible） | VM 内建（见 30 章） |
 | 动态调用 | invoke-custom/invoke-polymorphic、java.lang.invoke（MethodHandle/MethodType/CallSite） | 解释器覆盖 + VM 内建 |
-| 指令面 | 全 opcode（含 packed/sparse switch、fill-array-data、宽指令、混淆后的非典型组合） | 27.3 |
+| 指令面 | 全 opcode（含 packed/sparse switch、fill-array-data、宽指令和非典型组合） | 27.3 |
 | 并发 | synchronized/monitor、LockSupport.park/unpark、真实多线程语义 | 协程模型下语义等价（docs 04/14 章） |
-| 大分配 | 数 MB~数十 MB byte[]（解密 payload） | 堆弹性/可配置（30 章定容堆教训） |
+| 大分配 | 数 MB 至数十 MB 的 byte[]、DEX 和资源缓冲 | 堆弹性/可配置（30 章定容堆教训） |
 | 环境读取 | /proc/self/*、System 属性、文件 IO | 语义对齐宿主 Android |
 
-### 29.1 壳加载路径六型（考纲细化）
+### 29.1 动态 DEX 加载路径
 
 | # | 路径 | 关键 API |
 | --- | --- | --- |
-| A | DexClassLoader/PathClassLoader 落地加载 | DexPathList.makeDexElements→DexFile；壳常反射改 dexElements |
-| B | DexFile cookie | openDexFileNative/loadClass/getCookie；cookie 结构语义需对齐 ART（vector<DexFile*>），壳会反射改写 |
-| C | InMemoryDexClassLoader | ByteBuffer/byte[] 内存加载（Android 8+ 壳主通道） |
-| D | ClassLoader.defineClass | 反射/JNI 形态；内部接 ClassLinker.defineClass；抽取壳会主动调用 |
+| A | DexClassLoader/PathClassLoader 落地加载 | DexPathList.makeDexElements → DexFile |
+| B | DexFile cookie | openDexFileNative/loadClass/getCookie；cookie 结构语义对齐 ART |
+| C | InMemoryDexClassLoader | ByteBuffer/byte[] 内存加载 |
+| D | ClassLoader.defineClass | 反射/JNI 形态；内部接 ClassLinker.defineClass |
 | E | dlsym 直捅 libart.so 符号 | art::DexFile::OpenFile/OpenMemory、ClassLinker::DefineClass 等；dlopen/dlsym 按 Android 语义返回 |
-| F | 壳自解析 DEX + mmap | 仅需 mmap/memcmp/fstat 等 libc 语义（壳 hook libc PLT，VM 对壳可见的 IO/映射必须走 libc PLT） |
+| F | 应用自行解析 DEX + mmap | mmap/memcmp/fstat 等 libc 语义；IO/映射统一走客可见 libc ABI |
 
-### 29.2 知乎现场情报（2026-11 调研）
+### 29.2 大型第三方 APK 样本观察
 
-**考卷实测指纹（2026-11-15，模拟器 NestSpace 容器取样）**：知乎 APK 171MB/18 dex，
-命中 libDexHelper.so + libbangcle_crypto_tool.so + libmsaoaidsec.so，无
-classes.des（DEX 完整），Application=真实类名 ZhihuApplication——梆梆系
-伪加固特征全部吻合。
+知乎 APK 作为大型第三方应用样本，暴露的是通用的 Android 语义面：
 
-- 壳栈：梆梆企业版**伪加固**（libDexHelper.so、classes.des；方法体未抽取、DEX
-  完整）+ libbangcle_crypto_tool.so（so 加固/白盒 AES）+ libmsaoaidsec.so
-  （强反调试/反 frida）。
-- 含义：**无需处理指令抽取/VMP**；跑通加载链即可见完整业务 DEX。
-- 环境检测（maps/属性/模拟器探测）不作对抗专项：失败按语义偏差归因；
-  模拟器检测类硬失败记录为环境限制，留待真机阶段验证。
-- 语义要求（NestSpace 实测提炼；每条都是 Android 语义，不是壳特判）：
-  ① SecNeo/Bangcle 在类加载期经 JNI_OnLoad 做包检查——虚拟身份
-  （包名/ApplicationInfo/dataDir）须在类加载**前**就绪；
-  ② 壳的 DEX 注入走 `AppComponentFactory.instantiateClassLoader()`，
-  容器/VM 环境须显式调用该路径（LoadedApk 框架路径之外）；
-  ③ 壳会重置 hidden-API policy，之后需按 Android 语义恢复；
-  ④ Tinker/ApplicationLike 链按**构造器签名关系**解析内嵌 Application，
-  解析失败输出诊断、不静默回退壳。
+- `JNI_OnLoad` 在类加载期读取包名、`ApplicationInfo` 和 dataDir，因此虚拟身份
+  必须在应用代码执行前就绪；
+- 动态 ClassLoader 经 `AppComponentFactory.instantiateClassLoader()` 注入，
+  Framework 必须执行与 Android 相同的加载路径；
+- hidden-API policy、`primaryCpuAbi`、文件 IO 和 System 属性必须保持可观察
+  语义；
+- Application 代理类按构造器和签名关系解析，失败应输出诊断，不能回退到
+  样本专用路径。
 
-### 29.3 NestSpace 对照验证流程（M3 基线）
+这些要求来自普通 Android API，而不是针对该 APK 的适配规则。
 
-只移植 NestSpace 的**验证闭环**（其逐壳适配模式是反面教材，不移植——见
-零壳适配原则）：
+### 29.3 跨观察面语义验证（M3 基线）
 
-| 环节 | NestSpace 实现 | VM M3 用法 |
+使用统一的语义探针检查 Java、JNI、native 与 syscall 是否看到同一套环境：
+
+| 环节 | 验证内容 | VM M3 用法 |
 | --- | --- | --- |
-| 能力探针 | RuntimeCapabilityProbe：UID 需 Java/native/syscall 三读数一致才发布能力 | VM 能力分级；能力≠承诺 |
-| 跨观察面断言 | VirtualEnvironmentValidator：包名/UID/dataDir 多观察面一致性错误码 | 解释器/JNI/GC 多观察面对照 |
-| 诊断快照 | RuntimeDiagnostics JSON：能力/环境三态（verified/unverified/available-unexercised），不伪造命中 | VM trace/保真报告格式 |
-| 启动阶段 trace | AndroidStartupCoordinator 14 阶段 outcome/duration | 知乎启动链路逐阶段 diff |
-| 用例集 | testapp（组件矩阵/PM 一致性/native 探针）+ eval 语料 + 录制回放 | M3 验收用例直接搬 |
+| 能力探针 | UID/PID/TID 需在 Java/native/syscall 三处一致 | VM 能力分级；能力不等于承诺 |
+| 跨观察面断言 | 包名、UID、dataDir、module、TLS 多观察面一致 | 解释器/JNI/GC/native 多观察面对照 |
+| 诊断快照 | verified / unverified / available-unexercised 三态 | VM trace 与语义保真报告 |
+| 启动阶段 trace | 生命周期与首帧阶段 outcome/duration | 大型 APK 启动链路逐阶段 diff |
+| 用例集 | 组件、PackageManager、native 与 UI 探针 | M3 验收用例 |
 
-知乎实测边界（对照时勿误判为语义失败）：headless 下 Fresco 图片不提交真实
-请求（占位）；TelephonyManager.getNetworkType() 的 SecurityException 属
-宿主特权边界（不伪造）；enableOnBackInvokedCallback 需按 Android 语义处理
-（否则 ViewRootImpl 返回键栈溢出）；primaryCpuAbi 须回填（动态 native
-加载器读取）。
+对照时需区分真实语义失败和环境边界：headless 下图片请求可能不提交；
+`TelephonyManager.getNetworkType()` 的 `SecurityException` 属于宿主权限边界；
+`enableOnBackInvokedCallback` 和 `primaryCpuAbi` 必须按 Android 行为处理。
 
-## 30. v1 差距情报与复用
+## 30. 既有实现差距情报与复用
 
-v1（com.coke.vm）= 原生 DEX 解释器 + 框架虚拟化桥 + runtime-libs guest
-boot classpath，普通 app 可跑；加固失败根因是 guest 世界是演示级封闭宇宙。
+早期原型（com.coke.vm）= 原生 DEX 解释器 + 框架虚拟化桥 + runtime-libs guest
+boot classpath。复杂 APK 失败的主要原因是 Guest Android 语义面不完整。
 
-### 30.1 v1 缺口（新 VM 必须补齐，按优先级）
+### 30.1 早期原型缺口（当前实现必须补齐，按优先级）
 
-1. **sun.misc.Unsafe**：v1 报 "theUnsafe is unavailable"；壳普遍依赖
+1. **sun.misc.Unsafe**：早期原型报 "theUnsafe is unavailable"；现代运行时和
    allocateInstance/CAS——必须内建完整 Unsafe 语义。
-2. **JNI 完整调用约定**：v1 "marshalling at most one parameter"、对象 ID
+2. **JNI 完整调用约定**：早期原型 "marshalling at most one parameter"、对象 ID
    空间有限；需要全参数 marshalling + Guest ELF loader/AArch64 CPU 策略。
-3. **dalvik.system.* 加载器**：v1 无（靠 host 桥）；必须 VM 内建
+3. **dalvik.system.* 加载器**：早期原型无（靠 host 桥）；必须 VM 内建
    DexClassLoader/InMemoryDexClassLoader/BaseDexClassLoader/DexFile/PathClassLoader。
 4. **解释器 opcode 覆盖**：invoke-custom/invoke-polymorphic/
    const-method-handle/const-method-type、switch、fill-array-data、宽指令。
-5. **并发语义**：v1 monitor 争用仅协程挂起；需要 LockSupport.park、
+5. **并发语义**：早期原型 monitor 争用仅协程挂起；需要 LockSupport.park、
    真实 native 线程与协程混合（docs 04 章 pthread shim）。
-6. **堆容量**：v1 定容堆（"capacity exhausted"）；堆需弹性。
-7. **反射/java.lang.invoke**：v1 只有 reflect.{Array,Field,Modifier}；
+6. **堆容量**：早期原型定容堆（"capacity exhausted"）；堆需弹性。
+7. **反射/java.lang.invoke**：早期原型只有 reflect.{Array,Field,Modifier}；
    Method/Constructor/Proxy/InvocationHandler 与 java.lang.invoke.* 是刚需。
 8. 零散但致命：Runtime.exec/Process、instrument、System.exit、文件 IO 语义。
 
@@ -212,9 +203,9 @@ boot classpath，普通 app 可跑；加固失败根因是 guest 世界是演示
 
 1. **runtime-libs 整模块**：OpenJDK 源树、android API 适配源码、d8→runtime.dex
    →manifest.json 流水线（打包排除集现由 `builtin_classes.def` 自动派生）。
-   适配点：v1 的 24 类内建名单按 §31 边界重新分档（Java 本体下沉 lib，VM 只留
+   适配点：早期原型的 24 类内建名单按 §31 边界重新分档（Java 本体下沉 lib，VM 只留
    native 面）；Context ~120 个 native 方法接宿主桥。
-2. **v1 夹具矩阵**（flow 清单）：类初始化/异常/数组/弱引用+finalize+GC/
+2. **早期原型夹具矩阵**（flow 清单）：类初始化/异常/数组/弱引用+finalize+GC/
    monitor/文件 IO/静态调用/Runtime——直接作 conformance 测试集蓝本。
 3. **进程模型**：isolated worker（:vm_worker）+ AIDL 协议 + 能力协商 +
    runtime.dex sha256 校验（docs 01 章 MVContext 即此设计）。
@@ -223,7 +214,7 @@ boot classpath，普通 app 可跑；加固失败根因是 guest 世界是演示
 
 ## 31. VM 内建 vs runtime-libs 边界决策准则（一次性定界）
 
-VM 内建面（`core/builtins.cc` + `core/framework_builtins.cc`）是多轮考卷缺口
+VM 内建面（`core/builtins.cc` + `core/framework_builtins.cc`）是多轮测试缺口
 修补长出来的"整类 C++ 化"形态。本节按 ART/libcore 真实分层模型一次性定死
 边界：新增/扩充任何内建面必须按 31.6 checklist 过审，避免再犯。
 
@@ -268,7 +259,7 @@ VM 必需类（Thread/System/ClassLoader/Runtime）也是**混合形态**：lib 
 Q1 → 只有"简单且热"才追加 Q3。整类内建只允许两种例外：
 
 - **镜像同体类**：java.lang.Class（VClass 即类对象；拆分=重构对象模型，收益低）；
-- **Java 本体≈无 的壳**：异常族构造器链、Object 琐碎方法。
+- **精简 Java 运行时**：异常族构造器链、Object 琐碎方法。
 
 ### 31.3 混合拆分流程（VM 必需类的标准形态）
 
@@ -289,7 +280,7 @@ Q1 → 只有"简单且热"才追加 Q3。整类内建只允许两种例外：
 
 ### 31.4 打包排除集口径（自动派生，无手工清单）
 
-旧口径（v1 "24 类 VM 内建不打包"、allowlist / jre-excluded.txt）已失效。
+旧口径（早期原型 "24 类 VM 内建不打包"、allowlist / jre-excluded.txt）已失效。
 当前实现（`runtime-libs/build.gradle.kts`）：
 
 - 打包排除集 = **`core/builtin_classes.def` 的类描述符全集**（构建期由
@@ -300,7 +291,7 @@ Q1 → 只有"简单且热"才追加 Q3。整类内建只允许两种例外：
   打包集合不再由它决定，`externalClasses` 仅用于第三方 jar 提取口径。
 - VM 必需（拆分）类在拆分完成前登记为 builtin（自动排除，防遮蔽死副本），
   拆分完成随 31.3 第 5 步删除 builtin 注册，排除集自动收缩。
-- v1 名单中未内建/未完整内建的类（reflect.Proxy、InvocationHandler、
+- 早期原型名单中未内建/未完整内建的类（reflect.Proxy、InvocationHandler、
   LockSupport、FileDescriptor、InputStream、FileInputStream、
   FileOutputStream、Socket、ServerSocket、Process、ProcessBuilder、
   sun.misc.Unsafe 等）按 C 档处理：类定义由 lib 承担；其 VM 语义
@@ -364,12 +355,13 @@ java_lang_*.cc 同构），native 侧随之收缩。
 3. 热路径且实现简单？→ 是 → native intrinsic；否 → lib。
 4. 复杂类（方法面多/语义重）→ 永远 lib。
 
-## 32. UI 兼容批次落地清单（as-built，2026-12-01）
+## 32. UI 兼容批次落地清单（as-built，2026-12-05）
 
 按 31.7「C 档：lib 默认」落地 UI 兼容批次：widget 语义在 runtime-libs
 （runtime.dex），出画/交互在宿主物化桥。历史 UI 批次在 MuMu 模拟器验证；
-2026-12-01 当前回归在可见 `emulator-5554` 重新通过。APK 导入启动回归使用
-`target-app`（`com.coke.target` Gallery 画廊），测试 APK 不再打入宿主。
+2026-12-05 完整回归在可见 `emulator-5554` 通过。APK 导入启动回归使用
+`target-app`（`com.coke.target` Gallery 画廊），测试 APK 通过设备内 MCP
+导入，不打入宿主。
 
 ### 32.1 runtime-libs 新增/扩展（guest boot classpath）
 
@@ -419,7 +411,7 @@ nativeDispatchPopupEvent(token, kind, index)
   外点关闭回灌。
 - logcat tag：`DexVmUiBridge`、`DexVmDialog`、`DexVmPopup`、`DexVmToast`。
 
-## 33. Guest Native VM API 落地（as-built，2026-12-01）
+## 33. Guest Native VM API 落地（as-built，2026-12-05）
 
 | API / 边界 | 当前状态 |
 | --- | --- |
@@ -433,8 +425,9 @@ nativeDispatchPopupEvent(token, kind, index)
 | 宿主 fallback | 设备路径禁止；失败明确返回 |
 | Hook 依赖 | 无；解释器 native 派发由 `VMState` 持有 |
 
-当前不包含 x86_64 Guest、完整 Bionic/TLS、自动 `DT_NEEDED` 图、JIT/SMC 和
-完整 JNI API。验收矩阵见 [当前实施状态](../current-status.md)。
+当前不包含 x86_64 Guest、完整 Bionic/VFS/TLS 权限模型、自动 `DT_NEEDED`
+图、AArch64 JIT、SIGFPE 和完整 JNI 边界。解释器 SMC 已实现；验收矩阵见
+[当前实施状态](../current-status.md)。
 
 ## 附录：语义对照源文件索引
 

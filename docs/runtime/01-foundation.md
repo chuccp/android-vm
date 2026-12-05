@@ -1,8 +1,8 @@
 # 基础架构与交付边界
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [下一部分](02-memory-gc.md)
 
@@ -94,11 +94,11 @@ app/
     framework/                ActivityThread/Application/Activity/首帧管线
     bridge/                   Host/UI Bridge（ViewSnapshot/ViewPatch + UI JNI）
     tests/                    host/device 测试与 fixture
-  src/main/java/              Android 宿主壳（MainActivity、NativeBridge、
+  src/main/java/              Android 宿主应用（MainActivity、NativeBridge、
                               UiBridgeMaterializer、Toast/通知/弹层/传感器/TLS/字体桥）
 
 runtime-libs/                 guest boot classpath（1805 个 Java 源文件 -> runtime.dex）
-target-app/                   设备侧语义考卷 + UI 兼容考卷 app（com.coke.target）
+target-app/                   独立测试 APK，包含语义、UI 与 native 测试面
 docs/                         本手册
 tools/                        fixture/测试入口脚本
 reference/art/                ART 行为对照快照（本地 checkout，只读，不入库）

@@ -1,7 +1,7 @@
-# Android VM 架构重构与精简方案
+# Android VM 架构重构与精简记录
 
-> 状态：一次性重构已完成；构建、Lint 与设备考卷结果见 §11。
-> 审查日期：2026-11-30；Guest Native VM 更新日期：2026-12-01
+> 状态：架构重构已完成；当前构建、Lint 与设备回归结果见 §11。
+> 审查日期：2026-11-30；当前代码更新日期：2026-12-05
 > 当前实施状态：[current-status.md](current-status.md)
 > 范围：宿主 Android App、C++ DEX VM、Android framework 语义层、宿主桥、runtime-libs、target-app 与测试入口。  
 > 最高约束：当前可观察功能行为、guest 语义、JNI/UI 协议和测试契约不得改变。
@@ -44,7 +44,7 @@
 | 应用生产 C++ | 73,074 行 | 主要体量，需按语义边界拆分 |
 | 宿主 Java | 11 个文件，4,735 行 | 两个文件占 3,309 行 |
 | runtime-libs Java | 1,805 个文件，278,114 行 | guest 兼容面，不是普通业务源码 |
-| target-app Java/Kotlin | 5,900 行 | 设备语义与 UI 考卷，不能按未引用代码删除 |
+| target-app Java/Kotlin | 5,900 行 | 独立设备语义与 UI 测试 APK，不能按未引用代码删除 |
 | C++ 测试 | 18,242 行 | 行为回归资产 |
 | builtin 清单 | 76 个 core + 119 个 framework | `builtin_classes.def` 注释仍写 124，已过期 |
 
@@ -53,12 +53,12 @@
 | 文件 | 行数 | 当前承担职责 | 风险 |
 | --- | ---: | --- | --- |
 | `app/src/main/cpp/core/framework_app.cc` | 5,573 | Activity、Window、URI、Context、Provider、资源、Theme、XML、文件、偏好、PM | 组件边界失焦，变更影响面过大 |
-| `app/src/main/cpp/jni/runtime_contract.cpp` | 5,364 | JNI 注册、VM 启动、会话、字体、桥邮箱、TLS、崩溃处理、两套考卷 | 生产契约与测试编排耦合 |
+| `app/src/main/cpp/jni/runtime_contract.cpp` | 5,364 | JNI 注册、VM 启动、会话、字体、桥邮箱、TLS、崩溃处理与测试支撑 | 生产契约与测试编排耦合 |
 | `app/src/main/cpp/core/interpreter.cc` | 3,962 | 解释器主循环、调用派发及大量临时现场诊断 | 诊断分支污染核心路径 |
 | `app/src/main/cpp/core/builtins_reflect.cc` | 3,904 | 反射、Generic、Annotation、Unsafe 辅助 | 高语义密度，暂以边界整理为主 |
 | `app/src/main/cpp/core/framework_builtins.cc` | 3,651 | framework 注册、Activity/View 基础方法和 2,605 条 API 默认桩 | 注册表与补桩策略混在一个文件 |
 | `app/src/main/java/com/dexvm/host/UiBridgeMaterializer.java` | 2,019 | 协议解析、View 工厂、属性应用、交互、自定义布局、视频、弹层、调试输出 | 典型上帝类 |
-| `app/src/main/java/com/dexvm/host/MainActivity.java` | 1,290 | 桌面 UI、APK 导入、会话控制、轮询、缩放、桥启动、考卷入口 | Activity 承担应用编排器职责 |
+| `app/src/main/java/com/dexvm/host/MainActivity.java` | 1,290 | 桌面 UI、APK 导入、会话控制、轮询、缩放与桥启动 | Activity 承担应用编排器职责 |
 
 ### 2.3 已执行的只读检查
 
@@ -67,7 +67,7 @@
 - 检查 JNI Java 声明、C++ 注册表和桥 JNI 导出；
 - 核对 42 个 `NativeBridge` native 声明：31 个由 `JNI_OnLoad` 注册，11 个
   UI bridge 入口由 JNI 命名符号直接导出，集合无遗漏、无 C++ 独有项；
-- 核对 UI 协议：38 个属性、8 个值类型、magic/version/patch kind 的编号在
+- 核对 UI 协议：当前 79 个属性、8 个值类型、magic/version/patch kind 的编号在
   C++ 与 Java 两端一致；
 - 检索重复 `#include`、重复 helper、临时诊断标记和调试输出；
 - 使用现有 Android NDK `compile_commands.json`，以 `-Wunused-function` 和
@@ -138,21 +138,20 @@ core/framework_builtins.h -> session/session.h
 2. VM/APK 生命周期和常驻会话；
 3. 字体、TLS、传感器、通知、Toast、Popup 宿主通道；
 4. crash handler、进度日志和诊断快照；
-5. `nativeRunExam`；
-6. `nativeRunTargetExam` 及测试探针表。
+5. `nativeRunExam` 与 `DiagnosticsRunner` 诊断入口；
+6. 设备 APK 测试支撑与测试探针表。
 
-生产 `libdexvm.so` 直接包含 `tests/target_exam_table.h`，说明测试编排已经进入
-生产链接单元。JNI 入口可以保留，但实现应移出薄契约文件，测试编排应作为独立
-harness。
+重构前 `libdexvm.so` 直接包含 target 测试表，测试编排进入了生产链接单元。
+当前目标是把 JNI 入口保留为薄契约，把测试实现移出宿主业务链接单元；普通
+测试 APK 不依赖该内部入口，统一走 MCP 导入和公开会话启动链。
 
 `bridge/ui_bridge_jni.cc` 还通过手写 `extern "C"` 直接调用
 `DexVmSessionEnqueue*`，而这些符号定义在 `runtime_contract.cpp`。UI bridge、
 JNI contract 和 session 因此形成隐式双向依赖，应改为显式 `SessionInputPort`。
 
-Gradle 侧同样把考卷混入统一打包链：`:app` 的 `preBuild` 无条件依赖
-`:target-app:assembleDebug`，并把 `target-app-debug.apk` 加入所有变体的 assets。
-`runtime.dex` 是生产输入，target-app 考卷不是。目标应按 debug/exam 变体隔离
-测试 APK，release 不携带；当前 debug 考卷入口行为保持不变。
+重构前 Gradle 会把 `target-app-debug.apk` 混入宿主 assets。当前 `:app` 只从
+生成目录收录 `runtime.dex`，不再构建或打包 `target-app`；测试 APK 单独构建，
+再通过设备内 MCP 导入。
 
 ### 3.4 UI 桥协议和 VM 表示耦合
 
@@ -160,7 +159,7 @@ Gradle 侧同样把考卷混入统一打包链：`:app` 的 `preBuild` 无条件
 ClassLinker、framework 和 session。结果是：
 
 - 纯字节协议无法独立测试；
-- Java 端必须手工镜像 38 个属性常量；
+- Java 端必须手工镜像 79 个属性常量；
 - 协议升级容易与 guest 对象模型变更互相牵连。
 
 目标不是建立复杂框架，而是拆成两层：
@@ -174,7 +173,7 @@ ClassLinker、framework 和 session。结果是：
 
 - envelope/full/patch 解析；
 - View 工厂；
-- 40 余项属性映射；
+- 79 项属性映射；
 - Toolbar、Drawer、DatePicker、TimePicker、VideoView 等专用逻辑；
 - TextWatcher/SeekBar/Rating/长按回灌；
 - 自定义 Frame/Linear layout；
@@ -195,7 +194,7 @@ ClassLinker、framework 和 session。结果是：
 - frame/progress 双轮询；
 - scale surface 和窗口比例；
 - 多个宿主桥的启动；
-- 考卷 intent；
+- 内部测试 intent；
 - host service snapshot；
 - asset 复制。
 
@@ -297,9 +296,9 @@ DiagMemberSig` 在默认构建中会被 `-Wunused-function` 报告，但
 | 小端字段/字符串编码 | 三个 bridge `.cc` | 一个 `BinaryWriter` |
 | Java UTF-8 字段读取 | Toast/Notification/Popup `readStr` | 一个 `BridgeBufferReader` |
 | 常驻 bridge 线程 | 三个 Java bridge | 共享阻塞取包/退避骨架，保留各自服务初始化与 dispatch |
-| 属性常量 | C++ header + Java 38 个常量 | 构建设置不变时先加一致性测试；后续可代码生成 |
+| 属性常量 | C++ header + Java 79 个常量 | 构建设置不变时先加一致性测试；后续可代码生成 |
 | 进度、崩溃、宿主快照 | `runtime_contract.cpp` | 独立 diagnostics/contract 组件 |
-| exam 编排 | `runtime_contract.cpp` 约 1,400 行 | 独立 exam harness |
+| 测试编排 | `runtime_contract.cpp` 中的测试支撑 | 独立 test harness |
 | 内建类跨域符号 | 两个 600～750 行 include-all 内部头 | 按 Java/framework/resources/bridge 拆分窄接口 |
 
 ### 4.4 明确不按“未引用”删除
@@ -308,7 +307,7 @@ DiagMemberSig` 在默认构建中会被 `-Wunused-function` 报告，但
 | --- | --- |
 | `core/api_stubs.inc` 的 2,605 个默认桩 | 保障第三方类初始化，精确签名匹配；属于兼容行为 |
 | `runtime-libs` 中暂未命中的 Android/Java API | guest boot classpath 的公开兼容面 |
-| `target-app` fixture 方法 | 大量由反射、DEX、JNI 和显式考卷表调用，静态引用搜索不可靠 |
+| `target-app` fixture 方法 | 大量由反射、DEX、JNI 和测试编排调用，静态引用搜索不可靠 |
 | `debuggable` 等 manifest 字段 | 表示解析后的可观察值，不是调试输出 |
 | 有状态 Log | 可能被设备脚本用于断言；先核对 `tools/` 和 logcat 契约 |
 | 带 TEMP 注释但当前生效的条件/常量 | 标签可清理，当前值不能未经行为验证修改 |
@@ -326,7 +325,7 @@ host bridge implementations
     |
 contract / JNI facade
     |
-session orchestration ---- exam harness
+session orchestration ---- test harness
     |
 Android framework semantics ---- resources
     |
@@ -337,12 +336,12 @@ VM interpreter / class linker / object model / GC / JNI / DEX / coroutine
 
 依赖规则：
 
-1. VM 不依赖 Android framework、宿主 Java 或 exam fixture；
+1. VM 不依赖 Android framework、宿主 Java 或测试 fixture；
 2. framework 不依赖 host Java，只依赖 bridge contract 和 VM API；
 3. bridge protocol 不依赖 VM 对象；
 4. session 负责 APK/DEX 生命周期，不拥有 VM 内部语义；
 5. contract 只做参数转换、错误边界和调用编排，不藏业务实现；
-6. exam 可以依赖 VM 与 framework，但生产主链不依赖 exam；
+6. 测试支撑可以依赖 VM 与 framework，但生产主链不依赖测试支撑；
 7. runtime-libs 是独立兼容输入，禁止反向依赖宿主 App。
 
 Java builtins 与 Android builtins 的跨族对象创建共同依赖 VM 的
@@ -358,7 +357,7 @@ session ──> vm
 builtins ──> hostbridge + session + vm
 framework ──> builtins + session + vm
 bridge/ui ──> framework + builtins + session + vm
-contract ──> session + bridge + builtins + framework + exam
+contract ──> session + bridge + builtins + framework + test support
 ```
 
 纯宿主请求/应答值、邮箱和小端编码属于低层 hostbridge，不得依赖 guest 堆或
@@ -467,10 +466,9 @@ app/src/main/cpp/
     diagnostics.cpp
     host_services.cpp
     ui_contract.cpp
-  exam/
-    runtime_exam.cpp
-    target_exam.cpp
-    target_exam_table.h
+  tests/
+    core/
+    device-side fixtures and smoke probes
 ```
 
 物理迁移可以一次性完成，但实现拆分必须按阶段验收。过渡期可以保留原 include
@@ -501,10 +499,8 @@ Uri 本身接近 900 行，完全可以独立。Context 文件系统与 Resource
 | `contract/runtime_session.cpp` | APK 引导、session 启动/停止、frame poll |
 | `contract/host_services.cpp` | sensor/TLS/notification/toast/popup 的 JNI 薄适配 |
 | `contract/diagnostics.cpp` | progress log、crash handler、host snapshot |
-| `bridge/ui/input_queue.*` | UI 输入事件的 session 输入端口，替代 `extern "C"` 直连；首版保持单槽覆盖语义 |
-| `exam/runtime_exam.cpp` | `nativeRunExam` |
-| `exam/target_exam.cpp` | `nativeRunTargetExam` |
-| `exam/target_exam_table.h` | 从生产 `tests/` include 路径迁入显式 harness |
+| `bridge/ui/input_queue.*` | UI 输入事件的 session 输入端口，替代 `extern "C"` 直连；当前保持单槽覆盖语义 |
+| `tests/` / device test support | 测试入口与 fixture 表，不进入普通 APK 导入启动链 |
 
 对外 JNI 名保持原样，Java 调用方无需改业务逻辑。
 
@@ -564,7 +560,7 @@ app/src/main/java/com/dexvm/host/
     SensorBridge.java
     FontBridge.java
   diagnostics/
-    ExamLauncher.java
+    DiagnosticsRunner.java
     ProgressLogPump.java
     HostServiceSnapshot.java
 ```
@@ -590,7 +586,7 @@ dexvm_builtins    Java + Android builtins + resources
 dexvm_framework
 dexvm_session
 dexvm_bridge      protocol/ui/host 子目录
-dexvm_exam
+test harness（按测试需要单独构建）
 dexvm_contract
 dexvm
 ```
@@ -610,10 +606,10 @@ Android 暴露的唯一 shared library。
 改动：无业务代码改动。
 
 1. 记录当前 commit、构建产物 hash 和运行环境；
-2. 运行核心、render、UI bridge、APK lifecycle、target exam、runtime coverage
+2. 运行核心、render、UI bridge、APK lifecycle、独立 APK 回归、runtime coverage
    和 hygiene 测试；
 3. 保存 `lintDebug` 的 13 errors / 23 warnings 基线及具体规则；
-4. 保存 target exam 全部轮次日志与关键 UI 截图；
+4. 保存独立 APK 回归日志与关键 UI 截图；
 5. 对临时诊断块逐项标记：纯日志、仍生效逻辑、已死 helper；
 6. 检查设备脚本是否解析特定 logcat 文本。
 
@@ -631,7 +627,7 @@ Android 暴露的唯一 shared library。
 2. 删除编译器确认未使用的函数、变量和常量；可选构建中仍有引用的项除外；
 3. 删除 Java 只写状态和无调用访问器；
 4. 将 `bridgedView` 局部化；
-5. 删除确定无调用的四个 JNI 入口，或按最终确认迁入 exam harness；
+5. 删除确定无调用的四个 JNI 入口，或按最终确认迁入测试支撑；
 6. 清理失效的行数/类数注释。
 
 不在此阶段：
@@ -662,22 +658,21 @@ Android 暴露的唯一 shared library。
 - 所有 host bridge 行为测试一致；
 - 旧重复实现删除，不保留两套路径。
 
-### 阶段 3：contract 与 exam 解耦
+### 阶段 3：contract 与测试支撑解耦
 
 1. 先抽 progress/crash/host-service 薄 JNI；
 2. 再抽 session 和 frame poll；
-3. 最后抽两套 exam；
+3. 最后抽测试支撑；
 4. `native_bridge_registry.cpp` 只保留注册表；
 5. 以 session 输入端口替换 UI JNI 对 `DexVmSessionEnqueue*` 的直接 extern；
-6. exam 源码与 fixture 表进入独立 `dexvm_exam` 依赖；在独立测试库/host 路由
-   完成前，`dexvm` 聚合目标仍可链接该模块，以保持当前 JNI 入口可调用。
+6. 测试源码与 fixture 表与生产 contract 解耦，普通 APK 导入链路不依赖测试表。
 
 通过条件：
 
 - 所有 JNI 签名和返回文本保持兼容；
 - VM/session/bridge/contract 源码不再包含 target fixture 数据；
-- target exam 由独立 harness 显式依赖，现有 JNI 调用行为保持可用；
-- debug/exam 构建仍可打包 target-app APK，release assets 不包含考卷 APK；
+- 独立 APK 测试由 MCP 导入，现有 JNI 调用行为保持可用；
+- `:app` 不打包 target-app APK，测试 APK 单独构建；
 - 生产主链可成功构建和启动。
 
 ### 阶段 4：UI bridge 拆分
@@ -758,7 +753,7 @@ Android 暴露的唯一 shared library。
 | JNI/native | `jni_tests`、`jni_full_tests`、`jni_deep_tests`、`security_unsafe_tests` |
 | Android framework | resource、shared_prefs、context_file、lifecycle、handler、looper |
 | UI bridge | `ui_bridge_tests`、`render_tests`、真实点击/文本/Seek/Rating/Drawer |
-| 第三方语义 | `third_party_conformance_tests`、target exam 全轮 |
+| 第三方语义 | `third_party_conformance_tests`、导入 APK 的 Gallery 与三方库测试面 |
 | 启动主链 | `apk_run_tests`，检查 phase 顺序与首帧 |
 | 清单一致性 | `runtime_coverage_tests`、`builtin_manifest_smoke` |
 | Android Lint | `:app:lintDebug`，错误/警告数量与规则集合不得增加 |
@@ -803,14 +798,14 @@ Android 暴露的唯一 shared library。
 
 ### 9.3 架构收益
 
-- VM 核心脱离 Android framework、宿主 UI 和 exam fixture；
+- VM 核心脱离 Android framework、宿主 UI 和测试 fixture；
 - JNI 契约层变为可审阅的入口表；
 - UI 协议可脱离 VM 单测；
 - UI 物化按 widget 子域隔离；
 - 宿主 Activity 不再管理线程、导入、协议和桥实现；
 - 共享原语只有一份，修改不再要求多点复制；
-- 测试考卷不再默认进入生产主链；
-- release 包不再携带 target-app 考卷 APK；
+- 测试入口不再默认进入普通 APK 启动主链；
+- 宿主 APK 不再携带 target-app；
 - 文件定位由“去 `core` 大文件里搜”变为按职责直接定位。
 
 ## 10. 实施建议
@@ -835,8 +830,8 @@ Android 暴露的唯一 shared library。
   解析、View 工厂、宿主布局、媒体解析和诊断输出已拆出独立类。
 - `MainActivity` 从 1,290 行降至 1,087 行；APK 目录/导入、asset 安装、宿主服务
   快照、诊断入口和桥线程骨架已拆分。
-- `runtime_contract.cpp` 从 5,363 行降至 1,098 行；device exam 支撑和两套 exam
-  入口进入 `jni/contract/*.inc` implementation fragment，共享同一 TU 的会话状态。
+- `runtime_contract.cpp` 从 5,363 行降至 1,098 行；设备测试支撑与入口进入
+  `jni/contract/*.inc` implementation fragment，共享同一 TU 的会话状态。
 - `framework_app.cc` 已删除并拆为 5 个独立编译单元：activity/window、intent/identity、
   uri、content/storage、resources/theme，最大单文件约 2,145 行。
 - `NewLibObject` 从 framework 实现迁到 VM 共享对象工厂；Java builtins 不再包含
@@ -845,8 +840,8 @@ Android 暴露的唯一 shared library。
   `BridgePump` 和 `BridgeBufferReader`，同时保留不同服务/分发生命周期。
 - CMake 新增低层 `dexvm_hostbridge` target；内部类计数、协议依赖和构建目录注释
   已校正。
-- debug 变体包含 target-app APK；release assets 仅包含 runtime.dex，不再构建或
-  打包考卷 APK。
+- `:app` 不再构建或打包 target-app APK；宿主 assets 只包含生成的
+  `runtime.dex`，测试 APK 单独构建并经 MCP 导入。
 - Activity 重建可通过 `nativeSessionIsRunning` 重拉快照并继续 session poll；
   物化器新增 `close()`，退出时释放 VideoView、监听器、overlay、drawable 和映射。
 - 删除 `MvWorkerService` 空占位、未用 Java 状态、19 个未注册 Atomic helper、
@@ -883,12 +878,12 @@ Android 暴露的唯一 shared library。
 | `tools/runtime_coverage_tests.sh` | PASS，显式/清单均为 195 |
 | `ui_bridge_smoke` | ALL PASS |
 | `tools/ui_bridge_tests.sh` | host + emulator + click + render ALL PASS |
-| `tools/target_exam_tests.sh` 设备 R1～R8 | 8/8 ALL GREEN |
+| `tools/mcp_http_tests.ps1` | PASS |
+| `tools/imported_apk_tests.sh` | IMPORTED APK TEST PASS |
 | `tools/nativevm_tests.sh` | ALL PASS |
 | JNI full/deep/shell | ALL PASS |
 | Component lab 设备交互 | 对芯片、进度和详情按钮真实点击；20%→40%、Show→Hide details 均生效 |
-| debug APK assets | runtime.dex + target-app-debug.apk |
-| release APK assets | runtime*.dex，无 target-app APK |
+| debug/release APK assets | runtime*.dex，无 target-app APK |
 
 ### 11.3 既有基线修正
 
@@ -898,7 +893,7 @@ Android 暴露的唯一 shared library。
   class；显式和清单均为 195（core 76 + framework 119），现在 PASS。
 - 以上修正只调整错误的测试前提，没有回退生产运行语义。
 - target-app 作为 API 37 语义夹具，其独立 Android Lint 仍有大量 `NewApi`、
-  `MissingTranslation` 和布局一致性告警；这些来自测试 APK 的跨版本考面，
+  `MissingTranslation` 和布局一致性告警；这些来自测试 APK 的跨 API 检查面，
   不属于 Host/VM 重构回归。
 
 ### 11.4 体量

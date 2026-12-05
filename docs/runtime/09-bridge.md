@@ -1,8 +1,8 @@
 # Host、UI 与设备 Bridge
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](08-binder.md) · [下一部分](10-framework-and-warmup.md)
 
@@ -583,7 +583,7 @@ Parcel FD（17.2/17.6）
   sessions -> invalidate Binder handles -> 关闭 Guest roots，Bridge 据此
   保证先停回调再失效 handle，避免回调落在已失效 generation 上。
 
-### 18.8 P1 UI 物化桥（当前实现，as-built 2026-12-01）
+### 18.8 P1 UI 物化桥（当前实现，as-built 2026-12-05）
 
 > 18.1–18.7 是 UIBridge 的**行为规格**（SurfaceControl / BufferQueue /
 > InputChannel / PresentFrame 路径）。P1 阶段先落地了更低成本的
@@ -606,7 +606,7 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision -> revi
 
 ViewNode { handle{object_id, kind}, guest_view_id, class_name,
            parent_id, child_index, props[], children[] }
-PropKey 1..38（PropValue 泛型：int/float/bool/string/rect/point/handle/bytes）
+PropKey 1..79（PropValue 泛型：int/float/bool/string/rect/point/handle/bytes）
 ```
 
 关键属性（完整清单见协议头文件）：
@@ -618,6 +618,7 @@ PropKey 1..38（PropValue 泛型：int/float/bool/string/rect/point/handle/bytes
 | 布局 | layoutGravity、orientation、margins、weight、layoutKind |
 | 控件状态 | checked、hasClickListener、hasLongClickListener、rating、numStars |
 | 容器/窗口 | drawerOpen、subtitle、navClick、menuItems、suggestions、date、time、windowDim、windowPopupToken |
+| 动画/无障碍 | transform、elevation、enabled、selected、activated、contentDescription、accessibility importance/liveRegion、fitsSystemWindows |
 
 **宿主物化**（`app/src/main/java/com/dexvm/host/UiBridgeMaterializer.java`）：
 

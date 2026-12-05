@@ -1,8 +1,8 @@
 # 诊断、测试与实施验收
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](12-key-algorithms.md) · [下一部分](14-implementation-api-checklist.md)
 
@@ -142,15 +142,15 @@ oracle：本地 ART 快照中对应测试的行为期望（只读对照，不编
 ```text
 M1 核心 VM（DEX/ClassLinker/Interpreter/对象模型/GC/协程最小/JNI 最小）
   -> M2 动态加载 API 面（ClassLoader 全家/DexFile/JNI 全面/引用/反射）
-  -> M3 语义保真验证（加固 APK 全程）
+  -> M3 Android 语义保真验证（代表性第三方 APK 全程）
   -> M4 Framework 深度（生命周期/首帧链路）
   -> M5 稳定化/回归
 ```
 
 M1 完成对象模型、解释器和协程最小面后，M2 才能推进。M3 是语义保真度
-验证关口：加固壳的解密与动态加载是普通 Android 代码，失败一律归因语义
-偏差并修正语义，不做加密/对抗专项。M4 在 M3 通过后接入 Framework 与
-首帧链路；Binder（第 17 章）可在 M2 后与 M4 并行。
+验证关口：应用自带动态加载、JNI 和 native 组件都只按 Android API 观察；
+失败一律归因语义偏差并修正通用语义，不做加密/对抗专项。M4 在 M3 通过后接入
+Framework 与首帧链路；Binder（第 17 章）可在 M2 后与 M4 并行。
 
 ### 25.2 可量化验收
 
@@ -292,7 +292,7 @@ regression.jsonl
 - 非移动 mark-sweep GC 与根扫描（含 JNI 根）。
 - 协程最小面：GuestTask/Carrier/safepoint/wait-wake。
 - JNI 最小面：引用表、GetMethodID/Call 系、generic JNI stub。
-- 跑通 fixture DEX（单 DEX、无加固壳）。
+- 跑通 fixture DEX（单 DEX、普通 APK）。
 
 ### M2：动态加载 API 面
 
@@ -302,14 +302,14 @@ regression.jsonl
   getClassNameList/closeDexFile、cookie）。
 - JNI 全面：RegisterNatives、System.loadLibrary/JNI_OnLoad/
   SetClassLoaderOverride、引用生命周期全套、反射 ID 面。
-- 加固器 DEX 再生成路径（DexFileLoader+Verify 重建 DexFile/DexCache）。
-- 壳的动态加载流程可完整走通（fixture 壳用例）。
+- 运行期 DEX 加载路径（DexFileLoader + Verify 重建 DexFile/DexCache）。
+- 动态 ClassLoader 与内存 DEX 路径可完整走通。
 
 ### M3：语义保真验证
 
-- 加固 APK（如知乎/B站）全程跑通：壳解密、动态加载、进入真实 Application。
-- 失败归因语义偏差并修正语义（不做加密/对抗专项）。
-- 对照第 14 章壳 API 考纲逐项打勾。
+- 代表性第三方 APK 全程跑通：动态加载、进入真实 Application、生命周期与首帧。
+- 失败归因 Android 语义偏差并修正通用语义（不做 APK/厂商专用适配）。
+- 对照第 14 章动态加载 API 清单逐项打勾。
 
 ### M4：Framework 深度
 
@@ -342,27 +342,29 @@ regression.jsonl
 - launcher Activity 提交 Guest 首帧后进入 Interactive。
 - 启动诊断包含 phase、generation、ART state 和 Bridge result。
 
-## 26.1 当前实施状态（as-built，2026-12-01）
+## 26.1 当前实施状态（as-built，2026-12-05）
 
-本节记录截至 2026-12-01 的里程碑实际状态；上面 23–26 章仍是验收规格。
+本节记录截至 2026-12-05 的里程碑实际状态；上面 23–26 章仍是验收规格。
 完整测试矩阵和边界见 [当前实施状态](../current-status.md)。
 
 | 里程碑 | 状态 | 说明 / 设备侧证据 |
 | --- | --- | --- |
 | M1 核心 VM | ✅ 通过 | DEX/ClassLinker/解释器/对象/GC/协程/JNI 最小面跑通 fixture；host/device 冒烟长期回归 |
-| M2 动态加载 API | ✅ 通过 | ClassLoader 全家/DexFile/JNI 全面/反射；加固 APK 动态加载走通 |
-| M3 语义保真 | 🟡 主链通过 | 加固 APK 壳解密/动态加载/Application/Activity 生命周期通过；业务页面按 UI 物化桥逐屏回归 |
+| M2 动态加载 API | ✅ 通过 | ClassLoader 全家/DexFile/JNI 全面/反射；运行期动态加载走通 |
+| M3 语义保真 | 🟡 主链通过 | 动态加载、Application/Activity 生命周期与首帧通过；业务页面按 UI 物化桥逐屏回归 |
 | M4 Framework 深度 | 🟡 已落地（规格子集） | 生命周期 + 首帧 traversal + ViewSnapshot/ViewPatch 物化出画；Surface/PresentFrame/InputChannel 规格路径未接线（以宿主真 View 物化替代，见 09 章 18.8 / 10 章 19.7） |
-| M5 稳定化/回归 | 🟡 进行中 | 设备冷启动/会话回归、target-app widget 画廊持续扩展；启动速度与清理项见根 README §10 |
-| Guest Native VM | ✅ 首版闭环 | arm64 ELF loader + A64 CPU + Guest JNI；`JNI_OnLoad` 1.6，target R8 22/22，设备路径无宿主 loader fallback |
+| M5 稳定化/回归 | 🟡 进行中 | MCP 导入、设备冷启动/会话回归和 target-app test surface 持续扩展；启动速度与清理项见根 README §10 |
+| Guest Native VM | ✅ 主链闭环 | arm64 ELF loader + A64 CPU + Guest JNI；`JNI_OnLoad` 1.6，Guest native/JNI fixture 22 项通过，设备路径无宿主 loader fallback |
 
-2026-12-01 可见 Android Emulator `emulator-5554`（API 37 arm64）验收：
+2026-12-05 可见 Android Emulator `emulator-5554`（API 37 arm64）验收：
 
 | 检查 | 结果 |
 | --- | --- |
-| imported APK launch | SAF import -> app tile -> normal session -> first frame |
-| R8 Guest native | 22/22；八个 target `.so` 均由 Guest Native VM 执行 |
-| R7 UI bridge | `uiautomator` 真 Gallery/TextView 树 |
+| imported APK launch | MCP upload/install -> normal session -> first frame |
+| Guest native/JNI | 22 项通过；八个 target `.so` 均由 Guest Native VM 执行 |
+| UI bridge | `uiautomator` 真 Gallery/TextView 树、交互回灌与动画状态 |
+| HTTP MCP | initialize、tools/list、upload、install PASS |
+| imported APK regression | `IMPORTED APK TEST PASS` |
 | `nativevm_tests` | ALL PASS |
 | JNI full/deep/shell | ALL PASS |
 | UI bridge host/device/click/render | ALL PASS |

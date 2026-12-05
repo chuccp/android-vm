@@ -1,28 +1,28 @@
 # 当前实施状态
 
-> 更新时间：2026-12-04
-> 基线：`4df86b5 feat(nativevm): execute target arm64 ELF in guest VM`  
+> 更新时间：2026-12-05
+> 基线：`a9937ba feat(runtime): align path animation with host Skia`
 > 本文是各设计、规格、实施和测试文档的当前状态入口。正文中的章节编号、
 > Android/ART 行为规格和未来阶段仍保持原意；本文记录已经落地并验证的边界。
 
 ## 1. 当前结论
 
-target APK 已能在本机可见 Android Emulator `emulator-5554`（API 37、
-arm64-v8a）启动并完整运行：
+独立测试 APK 已能在本机可见 Android Emulator `emulator-5554`（API 37、
+arm64-v8a）经设备内 MCP 导入，并按普通应用会话完成安装、启动、生命周期和
+首帧提交。`tools/imported_apk_tests.sh` 当前完整通过，最终输出
+`IMPORTED APK TEST PASS`。
 
 ```text
-R1 VM semantics                25/25 PASS
-R2 reflection / Unsafe          5/5  PASS
-R3 concurrency / coroutines    19/19 PASS
-R4 I/O / network                7/7  PASS
-R5 third-party libraries       16/16 PASS
-R6 Android framework            6/6  PASS
-R7 resources/media/first frame  3/3  PASS
-R8 hardened JNI                 22/22 PASS
-Total                           8/8 rounds ALL GREEN
+MCP initialize / tools/list                  PASS
+MCP APK upload / install / launch            PASS
+normal session / firstFrame.present          PASS
+host View materialization                    PASS
+drawer / scroll / insets / accessibility     PASS
+animation / Path / host Skia                 PASS
 ```
 
-R7 同时通过宿主 `uiautomator` 真控件树断言；R8 日志确认：
+宿主 `uiautomator` 真控件树同时验证窗口根尺寸、交互回灌和动画状态；设备日志
+确认 Guest native 资源由 Guest 路径加载：
 
 ```text
 libhardened_payload.so -> guest native VM ok, no JNI_OnLoad
@@ -58,8 +58,9 @@ Host
   native 指令。
 - 常驻会话现在会排空运行期 `startActivity` 请求；新 Activity 完成
   `onCreate -> onResume -> onPostResume` 和首帧后，UI 桥以全量快照重基线。
-- `HookProbeActivity` 的完整 BDMS/VirtualBox/NPTH 风格检测已能在 VM 内跑完并
-  展示逐项结果；当前设备实测 Activity 提交约 3.2-3.6 秒。
+- `HookProbeActivity` 作为兼容性诊断页，验证常见运行时和系统环境观察 API
+  能在 VM 内完成；它不是项目目标，也不引入针对具体检测器的特判。当前设备
+  实测 Activity 提交约 3.2-3.6 秒。
 - Guest 运行页提供宿主侧浮窗日志：实时显示 VM 阶段，错误态高亮，可收起；
   Activity 切换期间显示明确的启动等待层。
 - `String.split` 对换行、单字符、转义标点和 `\\s+` 提供通用快路径；复杂模式
@@ -97,6 +98,8 @@ JNI ABI 单元测试，不进入设备 Guest native 加载路径。
 ## 5. 回归入口
 
 ```bash
+tools/mcp_http_tests.ps1
+tools/imported_apk_tests.sh
 tools/nativevm_tests.sh
 tools/core_tests.sh
 tools/jni_tests.sh
@@ -109,13 +112,17 @@ tools/runtime_coverage_tests.sh
 tools/native_abi_audit.sh
 
 UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
-IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
 ```
 
-2026-12-02 最近一次结果：
+2026-12-05 最近一次完整设备结果：
 
 | 检查 | 结果 |
 | --- | --- |
+| `tools/mcp_http_tests.ps1` | HTTP initialize、tools/list 与 APK 上传/安装 PASS |
+| `tools/imported_apk_tests.sh` | IMPORTED APK TEST PASS |
+| MCP 导入与普通会话 | 上传、安装、启动、`firstFrame.present`、宿主 View 物化 PASS |
+| UI 回归 | Drawer、滚动、Insets、无障碍状态与自定义动画 PASS |
+| 动画与 Path | XML/Java 动画、PathMotion、PathMeasure、Path 布尔运算与宿主 Skia PASS |
 | `tools/nativevm_tests.sh` | ALL PASS |
 | `tools/core_tests.sh` | ALL PASS |
 | `tools/jni_full_tests.sh` | ALL PASS |
@@ -125,17 +132,16 @@ IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
 | `tools/hygiene_tests.sh` | regular + ASAN ALL PASS |
 | `tools/runtime_coverage_tests.sh` | PASS |
 | `tools/native_abi_audit.sh` | PASS；JNI 233+8、8 target modules、115 undefined、0 unresolved |
-| target APK R1-R8 | 8/8 ALL GREEN |
 | `:app:assembleDebug` | PASS |
 | `:app:assembleRelease` | PASS |
 | `:app:lintDebug` | PASS |
 
 ## 6. 尚未承诺
 
-- 完整 Bionic、pthread/TLS、signal、JNI 全表、SMC/JIT 和 target R9-R13 的
+- 完整 Bionic、pthread/TLS、signal、JNI 全表、AArch64 JIT 和扩展平台回归的
   实施顺序见 [完整平台运行时实施文档](nativevm-full-runtime-implementation.md)。
 - 完整平台 P0 已完成：generated JNI/Bionic/A64/target/ABI manifests、
-  `tools/native_abi_audit.sh`、Session-owned module generation。下一步 P1。
+  `tools/native_abi_audit.sh`、Session-owned module generation。
 - 完整平台 P1 基础已实现：`A64ThreadContext`、`GuestThreadManager`、
   Guest TLS/errno/pthread-specific 和基础 carrier create/join/exit；
   Guest A64 `pthread_create -> carrier -> pthread_join` 路径已通过；
@@ -162,7 +168,7 @@ IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
   `DTPMOD64/DTPREL64/TPREL64/TLSDESC`、`__tls_get_addr`、动态 TLS
   descriptor resolver、`DT_FINI/DT_FINI_ARRAY`、`__cxa_atexit/__cxa_finalize`
   和模块 TLS 注销已通过 host 与设备探针。target `nativeTlsProbe` 返回 592；
-  R8 为 22/22。完整 VFS 权限模型仍未完成。
+  Guest native/JNI fixture 22 项通过。完整 VFS 权限模型仍未完成。
 - P3 JNI ABI 基础设施已接入：229 个 JNIEnv callable 槽和 5 个 JavaVM
   callable 槽全部自动安装为 Guest token，不再出现空槽或宿主函数指针；
   Guest A64 已实测调用 `GetVersion`、JavaVM `GetEnv`。行为层已接入
@@ -216,7 +222,7 @@ IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
   `SIGILL`、数据 `SIGSEGV`、`SIGTRAP` fault recovery 和
   `setitimer/SIGALRM`，返回 595。SIGFPE 和宿主 signal handler 链仍在继续。
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
-- 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
+- 尚未覆盖任意大型商业 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   JIT 和全部 JNI 边界。
 - APK 内 `DT_NEEDED` 的自动 Guest 依赖图加载仍需扩展；当前 `target-app` 测试 APK 按
   payload -> fixture 顺序显式加载。
@@ -226,13 +232,13 @@ IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
   Path 布尔运算、宿主 Skia Path.op/drawPath、`Property<T,V>`、`ofObject`、
   非 View ObjectAnimator 和 AnimatorSet 依赖图也已接线。完整无障碍事件流仍待补。
 - Service Runtime 目前是设计基线，尚未实现完整 `startService/bindService` 状态机。
-- “使用 VM”不等于任意加固检测必然通过；只对已建模并测试的 Guest 观察面提供
-  一致性保证。
+- “使用 VM”不等于任意 APK 自动兼容；只对已建模并测试的 Android 可观察语义
+  提供一致性保证。
 
 ## 7. 文档导航
 
 - [项目总结](../README.md)
-- [ART Runtime v2 实施手册](art-runtime-v2-implementation.md)
+- [Guest Runtime 实施手册](runtime-implementation.md)
 - [Guest Native Machine VM 主计划](guest-native-machine-vm-design.md)
 - [Guest Native Machine VM 技术规格](guest-native-machine-vm-reference.md)
 - [Guest Service Runtime 设计](service-runtime-design.md)

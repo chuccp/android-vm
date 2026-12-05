@@ -1,8 +1,8 @@
 # Android Framework 与安装预热
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](09-bridge.md) · [下一部分](11-startup-pipeline.md)
 
@@ -161,7 +161,7 @@ start normal Looper/input dispatch
 continue background work
 ```
 
-### 19.7 当前实现：UI 语义物化（as-built，2026-12-01）
+### 19.7 当前实现：UI 语义物化（as-built，2026-12-05）
 
 19.4/19.6 的 Surface/PresentFrame 是规格路径；当前实现走 **View 树快照 +
 宿主真控件物化**（详见 09 章 18.8）：
@@ -195,9 +195,11 @@ Drawer、Toolbar 菜单、Date/Time 字段、PopupMenu 点击与外点关闭；g
 listener 在会话线程上派发（GC 外部根持有）。
 
 验收口径：真实设备或可见 Android Emulator 的 `uiautomator dump` 断言真
-控件树 + logcat 事件；
-UI 兼容考卷为 `target-app`（Gallery 画廊）。Surface/TextureView/GL、
-动画资源管线、insets/无障碍/输入法仍待接线（见根 README §10）。
+控件树 + logcat 事件；独立测试 APK 为 `target-app`（Gallery 画廊）。
+属性动画、帧动画、布局动画、XML interpolator/pathData、PathMotion、
+Path/PathMeasure、Property、ofObject 和宿主 Skia Path 已接线；滚动、Insets
+读取/回调、无障碍状态和 `fitsSystemWindows` 已接线。Surface/TextureView/GL、
+完整 IME、系统栏控制器和完整无障碍事件流仍待接线。
 
 ## 20. 安装预热
 

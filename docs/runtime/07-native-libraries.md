@@ -1,12 +1,12 @@
 # Guest Native Library
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](06-jni-callbacks.md) · [下一部分](08-binder.md)
 
-> 架构更新（2026-12-01）：完全虚拟机目标要求 Guest `.so` 的 ELF 装载和机器码
+> 架构更新（2026-12-05）：完全虚拟机目标要求 Guest `.so` 的 ELF 装载和机器码
 > 执行由自研 Native VM 完成。设备路径已切换到 `LoadGuestNativeLibrary`；
 > 宿主 `dlopen/dlsym` 仅保留给 JNI ABI 单元测试，不作为设备回退。自管
 > ELF、AArch64 CPU、JNI/syscall 和合规边界见
@@ -63,7 +63,7 @@ JNI_OnLoad state
 guest_native flag
 ```
 
-target 首版在单 Guest 主执行流上同步执行 `JNI_OnLoad`。JNI_OnLoad 返回
+当前 Guest native 路径在单 Guest 主执行流上同步执行 `JNI_OnLoad`。JNI_OnLoad 返回
 状态写入 SharedLibrary；并发 same-library condition wait 留作后续语义。
 
 ### 16.3 RegisterNatives
@@ -139,7 +139,7 @@ ClassLoader allocator
 Host platform namespace 的同名库；Host platform namespace 仅暴露桥接库和
 无冲突的宿主能力，避免 guest 库与宿主 libc 混用。
 
-当前 target 首版按显式 library 加载顺序建立 Guest symbol graph；APK 内
+当前测试路径按显式 library 加载顺序建立 Guest symbol graph；APK 内
 `DT_NEEDED` 的自动依赖图加载仍需扩展。已加载模块的跨库导出会在后续 ELF
 relocation 中解析。
 

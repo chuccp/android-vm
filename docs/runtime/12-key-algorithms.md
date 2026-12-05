@@ -1,8 +1,8 @@
 # 关键算法
 
-[返回实施手册索引](../art-runtime-v2-implementation.md)
+[返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-01）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
 
 [上一部分](11-startup-pipeline.md) · [下一部分](13-diagnostics-tests-and-delivery.md)
 
@@ -151,7 +151,7 @@ wait Host Surface present
 mark Interactive
 ```
 
-> 当前实现（as-built，2026-12-01）：traversal 后导出 ViewSnapshot（节点/字段态 +
+> 当前实现（as-built，2026-12-05）：traversal 后导出 ViewSnapshot（节点/字段态 +
 > DrawCommand），宿主 `UiBridgeMaterializer` 物化真 `android.view.View` 树
 > 出画，envelope present 即首帧确认；Surface PresentFrame 规格路径未接线，
 > 见 09 章 18.8 / 10 章 19.7。
