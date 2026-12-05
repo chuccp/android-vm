@@ -140,6 +140,10 @@ enum PropKey : uint16_t {
   kPropAccessibilityImportance = 77, // kInt — importantForAccessibility
   kPropAccessibilityLiveRegion = 78, // kInt — accessibilityLiveRegion
   kPropFitsSystemWindows = 79, // kBool — View fits system windows
+  kPropTextClockTimeZone = 80,
+  kPropTextClockFormat24 = 81,
+  kPropTextClockFormat12 = 82,
+  kPropDisplayedChild = 83,
 };
 
 struct PropValue {

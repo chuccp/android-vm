@@ -94,6 +94,16 @@
     <string name="status_thread_label">GUEST THREAD</string>
     <string name="status_io_label">GUEST I/O</string>
     <string name="status_android_label">ANDROID APIS</string>
+    <string name="status_sdk_widgets_label">SDK WIDGETS</string>
+    <string name="sdk_widget_grid_a">Grid A</string>
+    <string name="sdk_widget_grid_b">Grid B</string>
+    <string name="sdk_widget_grid_c">Grid C</string>
+    <string name="sdk_widget_grid_d">Grid D</string>
+    <string name="sdk_widget_flip_a">ViewFlipper · page 1</string>
+    <string name="sdk_widget_flip_b">ViewFlipper · page 2</string>
+    <string name="sdk_widget_multi_value">Alpha, Beta</string>
+    <string name="sdk_widget_switch_a">TextSwitcher · view 1</string>
+    <string name="sdk_widget_switch_b">TextSwitcher · view 2</string>
     <string name="label_seekbar">SeekBar</string>
     <string name="label_ratingbar">RatingBar</string>
     <string name="label_datepicker">DatePicker</string>

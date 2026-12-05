@@ -11,6 +11,16 @@
     <string name="status_thread_label">GUEST 线程</string>
     <string name="status_io_label">GUEST I/O</string>
     <string name="status_android_label">ANDROID API</string>
+    <string name="status_sdk_widgets_label">SDK 控件</string>
+    <string name="sdk_widget_grid_a">网格 A</string>
+    <string name="sdk_widget_grid_b">网格 B</string>
+    <string name="sdk_widget_grid_c">网格 C</string>
+    <string name="sdk_widget_grid_d">网格 D</string>
+    <string name="sdk_widget_flip_a">ViewFlipper · 第 1 页</string>
+    <string name="sdk_widget_flip_b">ViewFlipper · 第 2 页</string>
+    <string name="sdk_widget_multi_value">主线, 支线</string>
+    <string name="sdk_widget_switch_a">TextSwitcher · 视图 1</string>
+    <string name="sdk_widget_switch_b">TextSwitcher · 视图 2</string>
     <string name="animation_description">自定义插值驱动位移、缩放和透明度。</string>
     <string name="animation_ai_message">AI 消息</string>
     <string name="animation_bottom_bar">底部提示栏</string>

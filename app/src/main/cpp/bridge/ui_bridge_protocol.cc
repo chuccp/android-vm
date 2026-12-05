@@ -1176,6 +1176,37 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           std::vector<uint8_t> spans = EncodeTextSpans(text_ref);
           if (!spans.empty()) add(kPropTextSpans, PropValue::Bytes(std::move(spans)));
         }
+        bool text_clock = false;
+        for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+          if (k->descriptor == "Landroid/widget/TextClock;") {
+            text_clock = true;
+            break;
+          }
+        }
+        if (text_clock) {
+          if (ObjHeader* time_zone = ViewRef(view, "timeZone")) {
+            add(kPropTextClockTimeZone,
+                PropValue::String(TextToString(state, time_zone)));
+          }
+          if (ObjHeader* format_24 = ViewRef(view, "format24Hour")) {
+            add(kPropTextClockFormat24,
+                PropValue::String(TextToString(state, format_24)));
+          }
+          if (ObjHeader* format_12 = ViewRef(view, "format12Hour")) {
+            add(kPropTextClockFormat12,
+                PropValue::String(TextToString(state, format_12)));
+          }
+        }
+        bool view_animator = false;
+        for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+          if (k->descriptor == "Landroid/widget/ViewAnimator;") {
+            view_animator = true;
+            break;
+          }
+        }
+        if (view_animator && FindField(view->klass, "displayedChild") != nullptr) {
+          add(kPropDisplayedChild, PropValue::Int(ViewI(view, "displayedChild")));
+        }
         NoteGuestView(view, object_id);  // object_id -> view 映射（点击回灌查路）
         add(kPropVisibility, PropValue::Int(ViewI(view, "mVisibility")));
         add(kPropBounds, PropValue::Rect(ViewI(view, "mLeft"), ViewI(view, "mTop"),
@@ -1305,7 +1336,38 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (FindField(view->klass, "mNumColumns") != nullptr) {
           add(kPropGridColumns, PropValue::Int(ViewI(view, "mNumColumns")));
         }
+        if (FindField(view->klass, "columnCount") != nullptr) {
+          bool grid_layout = false;
+          for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+            if (k->descriptor == "Landroid/widget/GridLayout;") {
+              grid_layout = true;
+              break;
+            }
+          }
+          if (grid_layout) {
+            add(kPropGridColumns, PropValue::Int(ViewI(view, "columnCount")));
+          }
+        }
         if (FindField(view->klass, "mSelectedPosition") != nullptr) {
+          int32_t selected_position = -1;
+          std::vector<std::string> adapter_items =
+              dexvm::runtime::ProjectGuestSpinnerItems(state, view, &selected_position);
+          std::string joined_items;
+          for (size_t i = 0; i < adapter_items.size(); i++) {
+            if (i != 0) joined_items.push_back('\n');
+            joined_items += adapter_items[i];
+          }
+          add(kPropAdapterItems, PropValue::String(std::move(joined_items)));
+          add(kPropAdapterSelection, PropValue::Int(selected_position));
+        }
+        bool stack_view = false;
+        for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+          if (k->descriptor == "Landroid/widget/StackView;") {
+            stack_view = true;
+            break;
+          }
+        }
+        if (stack_view && FindField(view->klass, "mAdapter") != nullptr) {
           int32_t selected_position = -1;
           std::vector<std::string> adapter_items =
               dexvm::runtime::ProjectGuestSpinnerItems(state, view, &selected_position);

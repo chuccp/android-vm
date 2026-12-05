@@ -10,11 +10,15 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CheckedTextView;
 import android.widget.CalendarView;
+import android.widget.Chronometer;
 import android.widget.DatePicker;
 import android.widget.EditText;
+import android.widget.GridLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
+import android.widget.ImageSwitcher;
+import android.widget.MultiAutoCompleteTextView;
 import android.widget.NumberPicker;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
@@ -23,10 +27,14 @@ import android.widget.SearchView;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
+import android.widget.Space;
 import android.widget.TextView;
+import android.widget.TextClock;
+import android.widget.TextSwitcher;
 import android.widget.TimePicker;
 import android.widget.ToggleButton;
 import android.widget.VideoView;
+import android.widget.ViewFlipper;
 import android.webkit.WebView;
 
 /** Creates host widgets from guest class names and layout metadata. */
@@ -47,6 +55,11 @@ final class UiBridgeViewFactory {
                        int toolbarElevation, int drawerElevation) {
         String cls = node.className != null ? node.className : "";
         if (cls.endsWith("EditText")) return new EditText(context);
+        if (cls.endsWith("MultiAutoCompleteTextView")) {
+            MultiAutoCompleteTextView multi = new MultiAutoCompleteTextView(context);
+            multi.setTokenizer(new MultiAutoCompleteTextView.CommaTokenizer());
+            return multi;
+        }
         if (cls.endsWith("AutoCompleteTextView")) return new AutoCompleteTextView(context);
         if (cls.endsWith("CheckBox")) return new CheckBox(context);
         if (cls.endsWith("RadioGroup")) return new HostRadioGroup(context);
@@ -59,8 +72,8 @@ final class UiBridgeViewFactory {
         }
         if (cls.endsWith("Toolbar")) {
             android.widget.Toolbar toolbar = new android.widget.Toolbar(context);
-            toolbar.setTitleTextColor(0xFF0E3731);
-            toolbar.setSubtitleTextColor(0xFF13866F);
+            toolbar.setTitleTextColor(0xFF212121);
+            toolbar.setSubtitleTextColor(0xFF666666);
             toolbar.setElevation(toolbarElevation);
             return toolbar;
         }
@@ -80,11 +93,18 @@ final class UiBridgeViewFactory {
             return button;
         }
         if (cls.endsWith("Button") || cls.contains("Button")) return new Button(context);
-        if (cls.endsWith("TextSwitcher") || cls.endsWith("ViewSwitcher")
-                || cls.endsWith("ViewAnimator")) {
-            return new TextView(context);
+        if (cls.endsWith("TextSwitcher")) return new TextSwitcher(context);
+        if (cls.endsWith("ImageSwitcher")) return new ImageSwitcher(context);
+        if (cls.endsWith("StackView")) return new HostStackView(context);
+        if (cls.endsWith("AdapterViewFlipper")) return new ViewFlipper(context);
+        if (cls.endsWith("ViewFlipper")) return new ViewFlipper(context);
+        if (cls.endsWith("ViewSwitcher") || cls.endsWith("ViewAnimator")) {
+            return layouts.frame();
         }
         if (cls.endsWith("Switch") || cls.endsWith("SwitchCompat")) return new Switch(context);
+        if (cls.endsWith("TextClock")) return new TextClock(context);
+        if (cls.endsWith("Chronometer")) return new Chronometer(context);
+        if (cls.endsWith("Space")) return new Space(context);
         if (cls.endsWith("TextView")) return new TextView(context);
         if (cls.endsWith("ImageView") || cls.contains("DraweeView")) return new ImageView(context);
         if (cls.contains("ProgressBar")) {
@@ -109,6 +129,7 @@ final class UiBridgeViewFactory {
         }
         if (cls.endsWith("RecyclerView")) return new HostRecyclerView(context);
         if (cls.endsWith("ViewPager2")) return new HostViewPager2(context);
+        if (cls.endsWith("GridLayout")) return new HostGridLayout(context);
         if (cls.endsWith("TableLayout")) return layouts.table();
         if (cls.endsWith("TableRow")) return layouts.tableRow();
         if (cls.endsWith("RelativeLayout")) return layouts.relative();

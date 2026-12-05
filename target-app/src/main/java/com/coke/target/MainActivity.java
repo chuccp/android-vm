@@ -25,6 +25,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
@@ -37,14 +38,18 @@ import android.widget.AutoCompleteTextView;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CheckedTextView;
+import android.widget.Chronometer;
 import android.widget.DatePicker;
 import android.widget.EditText;
+import android.widget.ExpandableListView;
 import android.widget.FrameLayout;
 import android.widget.GridView;
+import android.widget.GridLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.MultiAutoCompleteTextView;
 import android.widget.CalendarView;
 import android.widget.NumberPicker;
 import android.widget.PopupMenu;
@@ -55,15 +60,20 @@ import android.widget.RadioGroup;
 import android.widget.RatingBar;
 import android.widget.SearchView;
 import android.widget.SeekBar;
+import android.widget.SimpleExpandableListAdapter;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.StackView;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.TextClock;
+import android.widget.TextSwitcher;
 import android.widget.TimePicker;
 import android.widget.Toast;
 import android.widget.ToggleButton;
 import android.widget.Toolbar;
 import android.widget.VideoView;
+import android.widget.ViewFlipper;
 import android.webkit.WebView;
 import android.graphics.drawable.AnimationDrawable;
 import android.graphics.drawable.ColorDrawable;
@@ -87,6 +97,13 @@ import androidx.fragment.app.FragmentActivity;
 import androidx.viewpager2.widget.ViewPager2;
 
 import java.lang.reflect.Method;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.OkHttpClient;
@@ -210,6 +227,7 @@ public final class MainActivity extends FragmentActivity {
         wireLoadingAnimation();
         wireAnimatorApis();
         wireNativeAbiStatus();
+        wireSdkWidgets();
         mainHandler = new Handler(Looper.getMainLooper());
         dynamicBadge = new TextView(this);
         dynamicBadge.setText("Dynamic guest badge");
@@ -845,6 +863,107 @@ public final class MainActivity extends FragmentActivity {
                 runOnUiThread(() -> nativeAbiStatus.setText(result));
             }
         }, "guest-native-abi-status").start();
+    }
+
+    private void wireSdkWidgets() {
+        moveSdkWidgetsCardToComponentLab();
+        GridLayout grid = (GridLayout) findViewById(R.id.runtime_sdk_grid);
+        if (grid != null) {
+            grid.setColumnCount(2);
+            grid.setOrientation(GridLayout.HORIZONTAL);
+        }
+        TextClock textClock = (TextClock) findViewById(R.id.runtime_sdk_text_clock);
+        if (textClock != null) {
+            textClock.setFormat24Hour("HH:mm");
+            textClock.setTimeZone("Asia/Shanghai");
+            textClock.refreshTime();
+            TimeZone zone = TimeZone.getTimeZone("Asia/Shanghai");
+            SimpleDateFormat formatter = new SimpleDateFormat("HH:mm");
+            formatter.setTimeZone(zone);
+            Log.i("DexVmTargetLifecycle", "TextClock zone=" + zone.getID()
+                    + " rawOffset=" + zone.getRawOffset()
+                    + " formatted=" + formatter.format(new Date()));
+        }
+        Chronometer chronometer =
+                (Chronometer) findViewById(R.id.runtime_sdk_chronometer);
+        if (chronometer != null) {
+            chronometer.setFormat("Chronometer %s");
+            chronometer.setBase(SystemClock.elapsedRealtime() - 5000L);
+        }
+        ViewFlipper flipper =
+                (ViewFlipper) findViewById(R.id.runtime_sdk_view_flipper);
+        if (flipper != null) {
+            flipper.setFlipInterval(1800);
+            flipper.setAutoStart(false);
+            flipper.showNext();
+        }
+        MultiAutoCompleteTextView multi =
+                (MultiAutoCompleteTextView) findViewById(R.id.runtime_sdk_multi_complete);
+        if (multi != null) {
+            multi.setTokenizer(new MultiAutoCompleteTextView.CommaTokenizer());
+            multi.setThreshold(1);
+        }
+        TextSwitcher switcher =
+                (TextSwitcher) findViewById(R.id.runtime_sdk_text_switcher);
+        if (switcher != null) {
+            switcher.setAnimateFirstView(false);
+            switcher.setDisplayedChild(0);
+        }
+        StackView stack = (StackView) findViewById(R.id.runtime_sdk_stack);
+        if (stack != null) {
+            stack.setAdapter(new ArrayAdapter<String>(
+                    this, android.R.layout.simple_list_item_1,
+                    new String[] {"Stack A", "Stack B", "Stack C"}));
+            stack.setDisplayedChild(0);
+        }
+        ExpandableListView expandable =
+                (ExpandableListView) findViewById(R.id.runtime_sdk_expandable);
+        if (expandable != null) {
+            List<Map<String, String>> groups = new ArrayList<Map<String, String>>();
+            List<List<Map<String, String>>> children =
+                    new ArrayList<List<Map<String, String>>>();
+            for (int group = 0; group < 2; group++) {
+                Map<String, String> item = new HashMap<String, String>();
+                item.put("group", "Group " + (group + 1));
+                groups.add(item);
+                List<Map<String, String>> groupChildren =
+                        new ArrayList<Map<String, String>>();
+                for (int child = 0; child < 2; child++) {
+                    Map<String, String> row = new HashMap<String, String>();
+                    row.put("child", "Child " + (group + 1) + "." + (child + 1));
+                    groupChildren.add(row);
+                }
+                children.add(groupChildren);
+            }
+            SimpleExpandableListAdapter adapter =
+                    new SimpleExpandableListAdapter(
+                            this, groups,
+                            android.R.layout.simple_expandable_list_item_1,
+                            new String[] {"group"},
+                            new int[] {android.R.id.text1},
+                            children,
+                            android.R.layout.simple_expandable_list_item_1,
+                            new String[] {"child"},
+                            new int[] {android.R.id.text1});
+            expandable.setAdapter(adapter);
+            expandable.expandGroup(0);
+        }
+    }
+
+    private void moveSdkWidgetsCardToComponentLab() {
+        View card = findViewById(R.id.runtime_sdk_widgets_card);
+        View components = findViewById(R.id.runtime_section_components);
+        if (card == null || !(components instanceof android.view.ViewGroup)) return;
+        android.view.ViewGroup target = (android.view.ViewGroup) components;
+        if (card.getParent() == target) return;
+        if (card.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) card.getParent()).removeView(card);
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.topMargin = getResources().getDimensionPixelSize(R.dimen.runtime_gap);
+        target.addView(card, params);
     }
 
     private void runAdvancedAnimation(View target, TextView status) {

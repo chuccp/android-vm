@@ -157,6 +157,8 @@ Value PSPrintlnFloat(VMState& state, VObject* self, const Value* args, size_t n,
 //   FileInputStream.fd (Ljava/io/FileDescriptor;)；FileDescriptor.fd (I 低 4 字节)。
 // 链上首用：sun.security.provider.SeedGenerator 读 /dev/urandom（SHA1PRNG 熵源）。
 namespace {
+int CooperativePoll(int fd, short events, long long deadline_ms);
+
 VObject* FISDescriptor(VMState& state, VObject* self, bool* ok) {
   if (self == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "FileInputStream receiver");
@@ -175,19 +177,20 @@ VObject* FISDescriptor(VMState& state, VObject* self, bool* ok) {
   }
   return fdobj;
 }
+}  // namespace
 
 int32_t FDHostFd(VObject* fdobj) {
+  if (fdobj == nullptr) return -1;
   VField* f = FindInstField(fdobj->klass, "fd");
   if (f == nullptr) return -1;
   return GetIField(fdobj, f->offset);
 }
 
 void FDSetHostFd(VObject* fdobj, int32_t hostfd) {
+  if (fdobj == nullptr) return;
   VField* f = FindInstField(fdobj->klass, "fd");
   if (f != nullptr) SetIField(fdobj, f->offset, hostfd);
 }
-
-}  // namespace
 Value FISInitIDs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)self; (void)args; (void)n; (void)ok;
   return Value{};
@@ -217,6 +220,13 @@ Value FISRead0(VMState& state, VObject* self, const Value* args, size_t n, bool*
   VObject* fdobj = FISDescriptor(state, self, ok);
   if (!*ok) return Value{};
   int32_t hostfd = FDHostFd(fdobj);
+  int ready = CooperativePoll(hostfd, POLLIN, -1);
+  if (ready <= 0) {
+    state.ThrowNew("Ljava/io/IOException;", ready < 0 ? std::strerror(errno)
+                                                       : "Read timed out");
+    *ok = false;
+    return Value{};
+  }
   unsigned char b = 0;
   ssize_t r = ::read(hostfd, &b, 1);
   if (r < 0) {
@@ -252,6 +262,13 @@ Value FISReadBytes(VMState& state, VObject* self, const Value* args, size_t n, b
   }
   std::vector<unsigned char> tmp(static_cast<size_t>(len));
   int32_t hostfd = FDHostFd(fdobj);
+  int ready = CooperativePoll(hostfd, POLLIN, -1);
+  if (ready <= 0) {
+    state.ThrowNew("Ljava/io/IOException;", ready < 0 ? std::strerror(errno)
+                                                       : "Read timed out");
+    *ok = false;
+    return Value{};
+  }
   ssize_t r = ::read(hostfd, tmp.data(), static_cast<size_t>(len));
   if (r < 0) {
     state.ThrowNew("Ljava/lang/IOException;", std::strerror(errno));
@@ -469,7 +486,203 @@ Value FOSWriteBytes(VMState& state, VObject* self, const Value* args, size_t n, 
 namespace {
 std::string FileArg(const Value& v) { return Mutf8Arg(v); }
 
+Value NewBoundFileDescriptor(VMState& state, int hostfd, bool* ok) {
+  VClass* fd_class = state.linker->FindClass("Ljava/io/FileDescriptor;");
+  VObject* descriptor = fd_class != nullptr ? state.linker->AllocObject(fd_class) : nullptr;
+  if (descriptor == nullptr) {
+    if (hostfd >= 0) ::close(hostfd);
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "FileDescriptor allocation failed");
+    *ok = false;
+    return Value{};
+  }
+  FDSetHostFd(descriptor, hostfd);
+  Value result{};
+  result.ref = descriptor;
+  return result;
+}
+
+Value NewDescriptorPair(VMState& state, int fds[2], bool* ok) {
+  VClass* fd_class = state.linker->FindClass("Ljava/io/FileDescriptor;");
+  VClass* array_class = fd_class != nullptr ? state.linker->FindArrayClass(fd_class) : nullptr;
+  VArray* array = array_class != nullptr ? state.linker->AllocArray(array_class, 2) : nullptr;
+  if (array == nullptr) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "FileDescriptor[] allocation failed");
+    *ok = false;
+    return Value{};
+  }
+  for (int i = 0; i < 2; i++) {
+    VObject* descriptor = state.linker->AllocObject(fd_class);
+    if (descriptor == nullptr) {
+      ::close(fds[0]);
+      ::close(fds[1]);
+      state.ThrowNew("Ljava/lang/OutOfMemoryError;", "FileDescriptor allocation failed");
+      *ok = false;
+      return Value{};
+    }
+    FDSetHostFd(descriptor, fds[i]);
+    ArrSetRef(array, i, descriptor);
+  }
+  Value result{};
+  result.ref = array;
+  return result;
+}
+
+VObject* SocketDescriptorArg(VObject* socket) {
+  if (socket == nullptr) return nullptr;
+  VObject* impl = reinterpret_cast<VObject*>(GetRefSlot(socket, socket->klass, "impl"));
+  if (impl == nullptr) return nullptr;
+  return reinterpret_cast<VObject*>(GetRefSlot(impl, impl->klass, "fd"));
+}
 }  // namespace
+
+Value PFDOpen(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "ParcelFileDescriptor.open path");
+    *ok = false;
+    return Value{};
+  }
+  int mode = args[1].i;
+  int access = mode & 0x30000000;
+  int flags = access == 0x10000000 ? O_RDONLY
+      : access == 0x20000000 ? O_WRONLY
+      : O_RDWR;
+  if ((mode & 0x08000000) != 0) flags |= O_CREAT;
+  if ((mode & 0x04000000) != 0) flags |= O_TRUNC;
+  if ((mode & 0x02000000) != 0) flags |= O_APPEND;
+#ifdef O_CLOEXEC
+  flags |= O_CLOEXEC;
+#endif
+  std::string path = FileArg(args[0]);
+  int hostfd = ::open(path.c_str(), flags, 0666);
+  if (hostfd < 0) {
+    state.ThrowNew("Ljava/io/FileNotFoundException;",
+                   path + " (" + std::strerror(errno) + ")");
+    *ok = false;
+    return Value{};
+  }
+  return NewBoundFileDescriptor(state, hostfd, ok);
+}
+
+Value PFDDup(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* descriptor = n > 0 ? static_cast<VObject*>(args[0].ref) : nullptr;
+  int hostfd = FDHostFd(descriptor);
+  if (hostfd < 0) {
+    state.ThrowNew("Ljava/io/IOException;", "Invalid FileDescriptor");
+    *ok = false;
+    return Value{};
+  }
+  int duplicate = ::fcntl(hostfd, F_DUPFD_CLOEXEC, 0);
+  if (duplicate < 0) duplicate = ::dup(hostfd);
+  if (duplicate < 0) {
+    state.ThrowNew("Ljava/io/IOException;", std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  return NewBoundFileDescriptor(state, duplicate, ok);
+}
+
+Value PFDWrapFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  int hostfd = n > 0 ? args[0].i : -1;
+  if (hostfd < 0) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Invalid fd");
+    *ok = false;
+    return Value{};
+  }
+  return NewBoundFileDescriptor(state, hostfd, ok);
+}
+
+Value PFDFromSocket(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* descriptor =
+      n > 0 ? SocketDescriptorArg(static_cast<VObject*>(args[0].ref)) : nullptr;
+  int hostfd = FDHostFd(descriptor);
+  if (hostfd < 0) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Socket has no descriptor");
+    *ok = false;
+    return Value{};
+  }
+  int duplicate = ::dup(hostfd);
+  if (duplicate < 0) {
+    state.ThrowNew("Ljava/io/IOException;", std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  return NewBoundFileDescriptor(state, duplicate, ok);
+}
+
+Value PFDFromDatagramSocket(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+  return PFDFromSocket(state, self, args, n, ok);
+}
+
+Value PFDCreatePipe(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  int fds[2] = {-1, -1};
+  if (::pipe(fds) != 0) {
+    state.ThrowNew("Ljava/io/IOException;", std::string("pipe: ") + std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  return NewDescriptorPair(state, fds, ok);
+}
+
+Value PFDCreateSocketPair(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  int fds[2] = {-1, -1};
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+    state.ThrowNew("Ljava/io/IOException;",
+                   std::string("socketpair: ") + std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  return NewDescriptorPair(state, fds, ok);
+}
+
+Value PFDGetFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)state;
+  (void)ok;
+  Value result{};
+  result.i = FDHostFd(n > 0 ? static_cast<VObject*>(args[0].ref) : nullptr);
+  return result;
+}
+
+Value PFDGetStatSize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)state;
+  (void)ok;
+  Value result{};
+  result.l = -1;
+  int hostfd = FDHostFd(n > 0 ? static_cast<VObject*>(args[0].ref) : nullptr);
+  struct stat st{};
+  if (hostfd >= 0 && ::fstat(hostfd, &st) == 0) result.l = st.st_size;
+  return result;
+}
+
+Value PFDCloseFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* descriptor = n > 0 ? static_cast<VObject*>(args[0].ref) : nullptr;
+  int hostfd = FDHostFd(descriptor);
+  if (hostfd < 0) return Value{};
+  if (::close(hostfd) != 0) {
+    state.ThrowNew("Ljava/io/IOException;", std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  FDSetHostFd(descriptor, -1);
+  return Value{};
+}
+
 Value FileResolvePath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self; (void)ok;
   std::string parent = (n >= 1 && args[0].ref != nullptr) ? FileArg(args[0]) : "";

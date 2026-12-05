@@ -23,6 +23,7 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_CLIP_CHILDREN;
 import static com.dexvm.host.UiBridgeProtocol.PROP_CONTENT_DESCRIPTION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_DATE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_DRAWER_OPEN;
+import static com.dexvm.host.UiBridgeProtocol.PROP_DISPLAYED_CHILD;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ELEVATION;
 import static com.dexvm.host.UiBridgeProtocol.PROP_ENABLED;
 import static com.dexvm.host.UiBridgeProtocol.PROP_FONT_FAMILY;
@@ -71,6 +72,9 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_CUSTOM_DRAW;
 import static com.dexvm.host.UiBridgeProtocol.PROP_SUGGESTIONS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_COLOR;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_CLOCK_FORMAT_12;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_CLOCK_FORMAT_24;
+import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_CLOCK_TIME_ZONE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_SIZE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_STYLE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_TEXT_SPANS;
@@ -132,6 +136,7 @@ import android.widget.DatePicker;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.NumberPicker;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
@@ -481,7 +486,54 @@ public final class UiBridgeMaterializer {
             View cv = materializeTree(child);
             attach(v, cv, child, node);
         }
+        if (v instanceof android.widget.TextSwitcher
+                || v instanceof android.widget.ImageSwitcher
+                || v instanceof android.widget.ViewFlipper) {
+            android.widget.ViewAnimator animator = (android.widget.ViewAnimator) v;
+            Prop displayedChild = node.prop(PROP_DISPLAYED_CHILD);
+            if (displayedChild != null) {
+                animator.setDisplayedChild(displayedChild.asInt());
+            } else {
+                for (int i = 0; i < animator.getChildCount(); i++) {
+                    if (animator.getChildAt(i).getVisibility() == View.VISIBLE) {
+                        if (animator.getDisplayedChild() != i) {
+                            animator.setDisplayedChild(i);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        applyRequiredHeight(v);
         return v;
+    }
+
+    private static void applyRequiredHeight(View view) {
+        if (!(view instanceof ViewGroup)) return;
+        ViewGroup group = (ViewGroup) view;
+        int required = group.getPaddingTop() + group.getPaddingBottom();
+        int used = group.getPaddingTop();
+        boolean vertical = group instanceof LinearLayout
+                && ((LinearLayout) group).getOrientation() == LinearLayout.VERTICAL;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child.getVisibility() == View.GONE) continue;
+            ViewGroup.LayoutParams params = child.getLayoutParams();
+            int childHeight = params != null ? params.height : 0;
+            if (childHeight <= 0) childHeight = child.getMinimumHeight();
+            if (childHeight <= 0) continue;
+            int top = params instanceof ViewGroup.MarginLayoutParams
+                    ? ((ViewGroup.MarginLayoutParams) params).topMargin : 0;
+            int bottom = params instanceof ViewGroup.MarginLayoutParams
+                    ? ((ViewGroup.MarginLayoutParams) params).bottomMargin : 0;
+            if (vertical) {
+                used += top + childHeight + bottom;
+                required = Math.max(required, used + group.getPaddingBottom());
+            } else {
+                required = Math.max(required, top + childHeight + bottom);
+            }
+        }
+        group.setMinimumHeight(Math.max(group.getMinimumHeight(), required));
     }
 
     private static boolean isOpaqueHostControl(Node node) {
@@ -489,6 +541,7 @@ public final class UiBridgeMaterializer {
         return node.className.endsWith("SearchView")
                 || node.className.endsWith("NumberPicker")
                 || node.className.endsWith("CalendarView")
+                || node.className.endsWith("StackView")
                 || node.className.endsWith("WebView");
     }
 
@@ -683,6 +736,9 @@ public final class UiBridgeMaterializer {
             // row is semantic detail rather than a second child of the dropdown.
             return;
         }
+        if (group instanceof HostStackView) {
+            return;
+        }
         if (group instanceof HostRadioGroup) {
             child.setId(node.guestViewId);
         }
@@ -760,6 +816,17 @@ public final class UiBridgeMaterializer {
         // 文本节点被 guest 压成 <8px 高（自定义 Tab/搜索栏的中间态）时，绝对
         // 几何会把文字裁成一条线；改交宿主按文本自量（wrap_content）。
         if (absolute && h < 8 && child instanceof TextView) absolute = false;
+        if (absolute && group instanceof HostGridLayout) absolute = false;
+        Prop childLayout = node.prop(PROP_LAYOUT_PARAMS);
+        if (absolute && child instanceof TextView
+                && group instanceof UiBridgeHostLayouts.Linear
+                && childLayout != null
+                && childLayout.rect[1] == ViewGroup.LayoutParams.WRAP_CONTENT) {
+            // LinearLayout's semantic placement is flow. Using stale guest
+            // top coordinates after the host font wraps to another line makes
+            // adjacent status rows overlap.
+            absolute = false;
+        }
         // RadioGroup 的 guest 行高贴近文本框，宿主 RadioButton 有最小触控尺寸；
         // 固定 guest 高度会裁掉第三项，交由 LinearLayout 按真实子项自量。
         if (absolute && child instanceof HostRadioGroup) absolute = false;
@@ -767,7 +834,15 @@ public final class UiBridgeMaterializer {
         if (absolute) {
             // guest bounds 为父容器相对坐标（AOSP View.mLeft/mTop 口径）：
             // 直接作为宿主的 left/top margin，不再减父原点。
-            lp = new ViewGroup.MarginLayoutParams(w, h);
+            int hostHeight = h;
+            Prop guestLayout = node.prop(PROP_LAYOUT_PARAMS);
+            if (child instanceof TextView && guestLayout != null
+                    && guestLayout.rect[1] == ViewGroup.LayoutParams.WRAP_CONTENT) {
+                hostHeight = estimatedTextViewHeight((TextView) child, w, h);
+            }
+            hostHeight = Math.max(hostHeight, child.getMinimumHeight());
+            child.setMinimumHeight(hostHeight);
+            lp = new ViewGroup.MarginLayoutParams(w, hostHeight);
             lp.leftMargin = left;
             lp.topMargin = top;
             absoluteViews.put(child, Boolean.TRUE);
@@ -792,6 +867,14 @@ public final class UiBridgeMaterializer {
             // 保留到宿主 measure 的权重轮再展开，不能当 WRAP_CONTENT。
             int lw = weightedLinear && gw == 0 ? 0 : lpDimension(gw, mw);
             int lh = weightedLinear && gh == 0 ? 0 : lpDimension(gh, mh);
+            if (!(group instanceof HostGridLayout)
+                    && child instanceof TextView
+                    && gh == ViewGroup.LayoutParams.WRAP_CONTENT) {
+                int availableWidth = lw > 0 ? lw : (w > 0 ? w : mw);
+                int estimated = estimatedTextViewHeight((TextView) child,
+                        availableWidth, h);
+                child.setMinimumHeight(estimated);
+            }
             if (child instanceof ProgressBar
                     && gh == ViewGroup.LayoutParams.WRAP_CONTENT && mh > 0) {
                 lh = mh;
@@ -838,7 +921,29 @@ public final class UiBridgeMaterializer {
             if (grav != null) childGravity.put(child, grav.asInt());
             absoluteViews.remove(child);
         }
+        if (group instanceof HostGridLayout && child instanceof TextView) {
+            Prop guestGravity = node.prop(PROP_GRAVITY);
+            if (guestGravity != null && guestGravity.asInt() != 0) {
+                TextView text = (TextView) child;
+                text.setGravity(guestGravity.asInt());
+                if ((guestGravity.asInt() & Gravity.HORIZONTAL_GRAVITY_MASK)
+                        == Gravity.CENTER_HORIZONTAL) {
+                    text.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
+                }
+            }
+        }
         group.addView(child, lp);
+    }
+
+    private static int estimatedTextViewHeight(TextView text, int width, int fallback) {
+        CharSequence value = text.getText();
+        int available = Math.max(1, width - text.getPaddingLeft()
+                - text.getPaddingRight());
+        int lines = Math.max(1, (int) Math.ceil(
+                text.getPaint().measureText(value == null ? "" : value.toString())
+                        / (float) available));
+        return Math.max(fallback, lines * text.getLineHeight()
+                + text.getPaddingTop() + text.getPaddingBottom());
     }
 
     // ---- DrawerLayout（guest androidx 垫片 -> 宿主真 DrawerLayout）----
@@ -1107,6 +1212,13 @@ public final class UiBridgeMaterializer {
             // 否则文字透明不可见。
             Prop tc = node.prop(PROP_TEXT_COLOR);
             if (tc != null && tc.asInt() != 0) tv.setTextColor(tc.asInt());
+            else if ("TextView".equals(node.className)
+                    || "android.widget.TextView".equals(node.className)) {
+                boolean night = (context.getResources().getConfiguration().uiMode
+                        & Configuration.UI_MODE_NIGHT_MASK)
+                        == Configuration.UI_MODE_NIGHT_YES;
+                tv.setTextColor(night ? 0xB3FFFFFF : 0x8A000000);
+            }
             Prop textStyle = node.prop(PROP_TEXT_STYLE);
             Prop fontFamily = node.prop(PROP_FONT_FAMILY);
             if ((textStyle != null && textStyle.asInt() != 0)
@@ -1310,6 +1422,21 @@ public final class UiBridgeMaterializer {
         if (v instanceof android.widget.Toolbar) {
             applyToolbarProps((android.widget.Toolbar) v, node);
         }
+        if (v instanceof android.widget.TextClock) {
+            android.widget.TextClock clock = (android.widget.TextClock) v;
+            Prop format12 = node.prop(PROP_TEXT_CLOCK_FORMAT_12);
+            Prop format24 = node.prop(PROP_TEXT_CLOCK_FORMAT_24);
+            Prop zone = node.prop(PROP_TEXT_CLOCK_TIME_ZONE);
+            if (format12 != null && format12.s != null) {
+                clock.setFormat12Hour(format12.s);
+            }
+            if (format24 != null && format24.s != null) {
+                clock.setFormat24Hour(format24.s);
+            }
+            if (zone != null && zone.s != null && !zone.s.isEmpty()) {
+                clock.setTimeZone(zone.s);
+            }
+        }
         if (v instanceof AutoCompleteTextView) {
             applySuggestions((AutoCompleteTextView) v, node);
         }
@@ -1389,11 +1516,30 @@ public final class UiBridgeMaterializer {
             spinner.setGuestSelectionListener(
                     position -> dispatchAdapterSelection(node.objectId, position));
         }
+        if (v instanceof HostStackView) {
+            Prop items = node.prop(PROP_ADAPTER_ITEMS);
+            Prop selection = node.prop(PROP_ADAPTER_SELECTION);
+            ((HostStackView) v).applyItems(items != null ? items.s : "",
+                    selection != null ? selection.asInt() : 0);
+        }
         if (v instanceof UiBridgeHostLayouts.Linear) {
             Prop g = node.prop(PROP_GRAVITY);
             if (g != null) ((UiBridgeHostLayouts.Linear) v).gravityProp = g.asInt();
             Prop o = node.prop(PROP_ORIENTATION);
             if (o != null) ((UiBridgeHostLayouts.Linear) v).orientationProp = o.asInt();
+        }
+        if (v instanceof android.widget.GridLayout) {
+            Prop o = node.prop(PROP_ORIENTATION);
+            if (o != null) {
+                ((android.widget.GridLayout) v).setOrientation(
+                        o.asInt() == android.widget.GridLayout.HORIZONTAL
+                                ? android.widget.GridLayout.HORIZONTAL
+                                : android.widget.GridLayout.VERTICAL);
+            }
+            Prop columns = node.prop(PROP_GRID_COLUMNS);
+            if (columns != null && v instanceof HostGridLayout) {
+                ((HostGridLayout) v).applyColumnCount(columns.asInt());
+            }
         }
         Prop pad = node.prop(PROP_PADDING);
         if (pad != null
@@ -1405,6 +1551,15 @@ public final class UiBridgeMaterializer {
         applyGuestCanvasDraw(v, node);
         Prop vis = node.prop(PROP_VISIBILITY);
         if (vis != null) v.setVisibility(vis.asInt());
+        if (v instanceof android.widget.TextSwitcher
+                || v instanceof android.widget.ImageSwitcher
+                || v instanceof android.widget.ViewFlipper) {
+            Prop displayedChild = node.prop(PROP_DISPLAYED_CHILD);
+            if (displayedChild != null) {
+                ((android.widget.ViewAnimator) v).setDisplayedChild(
+                        displayedChild.asInt());
+            }
+        }
         Prop scroll = node.prop(PROP_SCROLL);
         if (scroll != null
                 && (v.getScrollX() != scroll.rect[0] || v.getScrollY() != scroll.rect[1])) {
@@ -1786,7 +1941,13 @@ public final class UiBridgeMaterializer {
             Prop hasItemClick = node.prop(PROP_HAS_ITEM_CLICK);
             Prop hasClick = node.prop(PROP_HAS_CLICK);
             final AdapterView<?> adapterView = (AdapterView<?>) v;
-            if ((hasItemClick != null && hasItemClick.asInt() != 0)
+            // ExpandableListView handles row taps in the guest through its
+            // group/child click paths, which are not AdapterView item-listener
+            // fields and therefore do not set PROP_HAS_ITEM_CLICK.
+            boolean expandableList = node.className != null
+                    && node.className.endsWith("ExpandableListView");
+            if (expandableList
+                    || (hasItemClick != null && hasItemClick.asInt() != 0)
                     || (hasClick != null && hasClick.asInt() != 0)) {
                 adapterView.setOnItemClickListener((parent, view, position, id) ->
                         dispatchAdapterClick(objectId, position, id));

@@ -376,6 +376,33 @@ bool ResolveSizeValue(InflateContext& ctx, const session::XmlResAttr& attr, int3
   return false;
 }
 
+int32_t ParseGravityString(const std::string& value) {
+  int32_t gravity = 0;
+  size_t start = 0;
+  while (start < value.size()) {
+    size_t end = value.find('|', start);
+    if (end == std::string::npos) end = value.size();
+    std::string item = value.substr(start, end - start);
+    while (!item.empty() && item.front() == ' ') item.erase(item.begin());
+    while (!item.empty() && item.back() == ' ') item.pop_back();
+    if (item == "center") gravity |= 0x11;
+    else if (item == "center_horizontal") gravity |= 0x01;
+    else if (item == "center_vertical") gravity |= 0x10;
+    else if (item == "left") gravity |= 0x03;
+    else if (item == "right") gravity |= 0x05;
+    else if (item == "start") gravity |= 0x00800003;
+    else if (item == "end") gravity |= 0x00800005;
+    else if (item == "top") gravity |= 0x30;
+    else if (item == "bottom") gravity |= 0x50;
+    else if (item == "fill") gravity |= 0x77;
+    else if (item == "fill_horizontal") gravity |= 0x07;
+    else if (item == "fill_vertical") gravity |= 0x70;
+    if (end == value.size()) break;
+    start = end + 1;
+  }
+  return gravity;
+}
+
 VField* FindFieldInChain(VClass* klass, const char* name) {
   return klass != nullptr ? FindInstanceField(klass, name) : nullptr;
 }
@@ -421,6 +448,8 @@ std::string WidgetDescriptorForTag(std::string_view tag, bool* constraint_approx
   if (tag == "RadioGroup") return "Landroid/widget/RadioGroup;";
   if (tag == "ToggleButton") return "Landroid/widget/ToggleButton;";
   if (tag == "ListView") return "Landroid/widget/ListView;";
+  if (tag == "ExpandableListView")
+    return "Landroid/widget/ExpandableListView;";
   if (tag == "GridView") return "Landroid/widget/GridView;";
   if (tag == "Spinner") return "Landroid/widget/Spinner;";
   if (tag == "RatingBar") return "Landroid/widget/RatingBar;";
@@ -429,11 +458,27 @@ std::string WidgetDescriptorForTag(std::string_view tag, bool* constraint_approx
   if (tag == "TableRow") return "Landroid/widget/TableRow;";
   if (tag == "Toolbar") return "Landroid/widget/Toolbar;";
   if (tag == "AutoCompleteTextView") return "Landroid/widget/AutoCompleteTextView;";
+  if (tag == "MultiAutoCompleteTextView")
+    return "Landroid/widget/MultiAutoCompleteTextView;";
   if (tag == "DatePicker") return "Landroid/widget/DatePicker;";
   if (tag == "TimePicker") return "Landroid/widget/TimePicker;";
   if (tag == "SearchView") return "Landroid/widget/SearchView;";
   if (tag == "NumberPicker") return "Landroid/widget/NumberPicker;";
   if (tag == "CalendarView") return "Landroid/widget/CalendarView;";
+  if (tag == "GridLayout") return "Landroid/widget/GridLayout;";
+  if (tag == "Space") return "Landroid/widget/Space;";
+  if (tag == "TextClock") return "Landroid/widget/TextClock;";
+  if (tag == "Chronometer") return "Landroid/widget/Chronometer;";
+  if (tag == "TextSwitcher") return "Landroid/widget/TextSwitcher;";
+  if (tag == "ImageSwitcher") return "Landroid/widget/ImageSwitcher;";
+  if (tag == "ViewSwitcher") return "Landroid/widget/ViewSwitcher;";
+  if (tag == "ViewAnimator") return "Landroid/widget/ViewAnimator;";
+  if (tag == "ViewFlipper") return "Landroid/widget/ViewFlipper;";
+  if (tag == "AdapterViewFlipper")
+    return "Landroid/widget/AdapterViewFlipper;";
+  if (tag == "AdapterViewAnimator")
+    return "Landroid/widget/AdapterViewAnimator;";
+  if (tag == "StackView") return "Landroid/widget/StackView;";
   if (tag == "WebView" || tag == "android.webkit.WebView")
     return "Landroid/webkit/WebView;";
   if (tag == "VideoView") return "Landroid/widget/VideoView;";
@@ -442,7 +487,7 @@ std::string WidgetDescriptorForTag(std::string_view tag, bool* constraint_approx
   if (tag == "RelativeLayout") return "Landroid/widget/RelativeLayout;";
   if (tag == "ScrollView") return "Landroid/widget/ScrollView;";
   if (tag == "HorizontalScrollView") return "Landroid/widget/HorizontalScrollView;";
-  if (tag == "View" || tag == "Space") return "Landroid/view/View;";
+  if (tag == "View") return "Landroid/view/View;";
   if (tag == "ViewGroup") return "Landroid/view/ViewGroup;";
   return {};
 }
@@ -960,6 +1005,9 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
             }
           } else if (name == "layout_gravity") {
             inc_ov.layout_gravity = ResolveIntValue(ctx, attr, 0);
+            if (inc_ov.layout_gravity == 0 && !attr.value.empty()) {
+              inc_ov.layout_gravity = ParseGravityString(attr.value);
+            }
             inc_ov.has_layout_gravity = true;
             inc_ov.any = true;
           } else if (name == "visibility") {
@@ -1209,6 +1257,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
           }
         } else if (name == "gravity") {
           int32_t g = ResolveIntValue(ctx, attr, 0);
+          if (g == 0 && !attr.value.empty()) g = ParseGravityString(attr.value);
           SetIntFieldByName(view, "mGravity", g);
         } else if (name == "orientation") {
           int32_t orent = ResolveIntValue(ctx, attr, 1);
@@ -1287,6 +1336,9 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
           // FrameLayout/CoordinatorLayout 等容器摆放（缺失时字段为 -1，
           // 底部导航会被摆到左上）。
           ov.layout_gravity = ResolveIntValue(ctx, attr, 0);
+          if (ov.layout_gravity == 0 && !attr.value.empty()) {
+            ov.layout_gravity = ParseGravityString(attr.value);
+          }
           ov.has_layout_gravity = true;
           if (constraint_approx) ov.any = true;
         } else if (name == "layout_behavior") {

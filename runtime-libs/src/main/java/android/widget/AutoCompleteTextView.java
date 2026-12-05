@@ -58,6 +58,10 @@ public class AutoCompleteTextView extends EditText {
         return this.mThreshold;
     }
 
+    public boolean enoughToFilter() {
+        return length() >= this.mThreshold;
+    }
+
     public void showDropDown() {
         this.mPopupShowing = true;
     }
@@ -83,5 +87,11 @@ public class AutoCompleteTextView extends EditText {
 
     public CharSequence getCompletionHint() {
         return null;
+    }
+
+    public void performCompletion() {
+    }
+
+    public void performValidation() {
     }
 }

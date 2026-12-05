@@ -27,35 +27,35 @@ public final class RuntimePanel extends LinearLayout {
         label = new TextView(context);
         label.setText("Programmatic VM panel");
         label.setGravity(Gravity.CENTER);
-        addView(label);
+        addRow(label, 24);
 
         fileLabel = new TextView(context);
         fileLabel.setText("Guest file pending");
-        addView(fileLabel);
+        addRow(fileLabel, 36);
 
         socketLabel = new TextView(context);
         socketLabel.setText("Guest socket pending");
-        addView(socketLabel);
+        addRow(socketLabel, 24);
 
         monitorLabel = new TextView(context);
         monitorLabel.setText("Guest monitor pending");
-        addView(monitorLabel);
+        addRow(monitorLabel, 24);
 
         httpLabel = new TextView(context);
         httpLabel.setText("Guest HTTP pending");
-        addView(httpLabel);
+        addRow(httpLabel, 24);
 
         nettyLabel = new TextView(context);
         nettyLabel.setText("Netty HTTP pending");
-        addView(nettyLabel);
+        addRow(nettyLabel, 24);
 
         asyncLabel = new TextView(context);
         asyncLabel.setText("Guest Handler pending");
-        addView(asyncLabel);
+        addRow(asyncLabel, 24);
 
         cycleLabel = new TextView(context);
         cycleLabel.setText("UI cycle 0: VISIBLE alpha=1.0 selected=false");
-        addView(cycleLabel);
+        addRow(cycleLabel, 24);
     }
 
     public void updateScore(int value) {
@@ -93,5 +93,15 @@ public final class RuntimePanel extends LinearLayout {
 
     public void updateUiCycle(String value) {
         cycleLabel.setText(value);
+    }
+
+    private void addRow(TextView view, int heightDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, dp(heightDp));
+        addView(view, params);
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 }

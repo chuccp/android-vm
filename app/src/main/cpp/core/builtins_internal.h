@@ -154,7 +154,9 @@ Value FCNativeMap(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value FDClose0(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FDGetAppend(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FDGetHandle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+int32_t FDHostFd(VObject* fdobj);
 Value FDInitIDs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+void FDSetHostFd(VObject* fdobj, int32_t hostfd);
 Value FDSync(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FISAvailable0(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FISInitIDs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -310,6 +312,18 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 bool ObjectToString(VMState& state, ObjHeader* obj, std::u16string* out);
 Value PCLInit1(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PCLInit2(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PFDOpen(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PFDDup(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PFDWrapFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PFDFromSocket(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PFDFromDatagramSocket(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok);
+Value PFDCreatePipe(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PFDCreateSocketPair(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok);
+Value PFDGetFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PFDGetStatSize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PFDCloseFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PSPrintStr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PSPrintlnBool(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PSPrintlnChar(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

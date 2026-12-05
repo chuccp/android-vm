@@ -104,6 +104,19 @@ wait_for_contains() {
   return 1
 }
 
+wait_for_log_contains() {
+  local tag="$1"
+  local text="$2"
+  local tries="${3:-20}"
+  for _ in $(seq 1 "$tries"); do
+    if "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s "$tag:I" | grep -Fq "$text"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 bridge_revision_count() {
   "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s DexVmUiBridge:I |
     awk '/materialized rev=/{count++} END{print count + 0}'
@@ -269,11 +282,82 @@ if ! printf '%s' "$NATIVE_ABI_STATUS" | grep -q "text=\"$DEVICE_ABI" ||
 fi
 echo "PASS: Runtime status is the default section"
 echo "PASS: $DEVICE_ABI ABI-selected native ELF load, JNI_OnLoad, RegisterNatives and export call"
-if ! wait_for_contains "Guest socket: 90" 20; then
+if dump_ui | grep -Fq "SDK WIDGETS" ||
+    dump_ui | grep -Fq "SDK 控件"; then
+  echo "imported_apk_tests: SDK widget showcase leaked into Runtime status" >&2
+  exit 1
+fi
+echo "PASS: Runtime status contains runtime state only"
+HAMBURGER_BOUNDS="$(bounds_for_class android.widget.ImageButton | head -1)"
+if [ -z "$HAMBURGER_BOUNDS" ]; then
+  echo "imported_apk_tests: section menu button missing" >&2
+  exit 1
+fi
+tap_bounds "$HAMBURGER_BOUNDS"
+sleep 1
+if ! tap_label "Component lab"; then
+  if ! tap_label "组件实验室"; then
+    echo "imported_apk_tests: Component lab menu item missing" >&2
+    exit 1
+  fi
+fi
+sleep 1
+for expected in \
+  "class=\"android.widget.GridLayout\"" \
+  "class=\"android.widget.Chronometer\"" \
+  "class=\"android.widget.ViewFlipper\"" \
+  "class=\"android.widget.MultiAutoCompleteTextView\"" \
+  "class=\"android.widget.TextSwitcher\"" \
+  "class=\"android.widget.StackView\""; do
+  if ! scroll_until_contains "$expected"; then
+    echo "imported_apk_tests: SDK widget $expected missing from Runtime status" >&2
+    exit 1
+  fi
+done
+for expected in "Space id=" "TextClock id=" "ExpandableListView id="; do
+  if ! wait_for_log_contains DexVmViewTree "$expected"; then
+    echo "imported_apk_tests: SDK widget $expected missing from the guest tree" >&2
+    exit 1
+  fi
+done
+if ! scroll_until_contains "Group 1"; then
+  echo "imported_apk_tests: ExpandableListView group rows missing from host" >&2
+  exit 1
+fi
+if ! scroll_until_contains "Child 1.1"; then
+  echo "imported_apk_tests: expanded child row missing from host" >&2
+  exit 1
+fi
+if ! scroll_until_contains "Group 2"; then
+  echo "imported_apk_tests: second ExpandableListView group missing from host" >&2
+  exit 1
+fi
+if ! scroll_until_contains "Child 1.2"; then
+  echo "imported_apk_tests: second expanded child row missing from host" >&2
+  exit 1
+fi
+echo "PASS: SDK widget showcase materialized in Component lab"
+HAMBURGER_BOUNDS="$(bounds_for_class android.widget.ImageButton | head -1)"
+tap_bounds "$HAMBURGER_BOUNDS"
+sleep 1
+if ! tap_label "Runtime status"; then
+  echo "imported_apk_tests: Runtime status menu item missing" >&2
+  exit 1
+fi
+sleep 1
+if ! dump_ui | grep -Fq "Guest pipe IO: 66" &&
+    ! scroll_back_until_contains "Guest pipe IO: 66"; then
+  echo "imported_apk_tests: guest ParcelFileDescriptor pipe did not transfer data" >&2
+  exit 1
+fi
+echo "PASS: Guest ParcelFileDescriptor pipe transferred data"
+if ! dump_ui | grep -Fq "Guest socket: 90" &&
+    ! scroll_back_until_contains "Guest socket: 90"; then
   echo "imported_apk_tests: guest socket did not recover after first frame" >&2
   exit 1
 fi
-if ! wait_for_contains "Guest HTTP: 200 pong-from-guest" 20; then
+if ! dump_ui | grep -Fq "Guest HTTP: 200 pong-from-guest" &&
+    ! scroll_back_until_contains "Guest HTTP: 200 pong-from-guest"; then
   echo "imported_apk_tests: guest HTTP did not recover after first frame" >&2
   exit 1
 fi

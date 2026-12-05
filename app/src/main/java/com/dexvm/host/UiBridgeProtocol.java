@@ -90,6 +90,10 @@ final class UiBridgeProtocol {
     static final int PROP_ACCESSIBILITY_IMPORTANCE = 77;
     static final int PROP_ACCESSIBILITY_LIVE_REGION = 78;
     static final int PROP_FITS_SYSTEM_WINDOWS = 79;
+    static final int PROP_TEXT_CLOCK_TIME_ZONE = 80;
+    static final int PROP_TEXT_CLOCK_FORMAT_24 = 81;
+    static final int PROP_TEXT_CLOCK_FORMAT_12 = 82;
+    static final int PROP_DISPLAYED_CHILD = 83;
 
     static final int TYPE_INT = 1;
     static final int TYPE_FLOAT = 2;
