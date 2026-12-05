@@ -149,6 +149,15 @@ bool DispatchViewAttached(VMState& state, VObject* view, bool attached) {
   if (!CallVirtual(state, view, "onWindowVisibilityChanged", {"I"}, "V", vis, 1, &out)) {
     state.ClearException();
   }
+  auto observer = g_vto_by_view.find(view);
+  if (observer != g_vto_by_view.end() && observer->second != nullptr) {
+    Value attach_arg{};
+    attach_arg.i = attached ? 1 : 0;
+    if (!CallVirtual(state, observer->second, "dispatchOnWindowAttach", {"Z"}, "V",
+                     &attach_arg, 1, &out)) {
+      state.ClearException();
+    }
+  }
   VField* f = FindInstanceField(view->klass, "mChildren");
   if (f == nullptr) return true;
   VArray* children = reinterpret_cast<VArray*>(GetRefField(view, f->offset));

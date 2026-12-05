@@ -510,6 +510,48 @@ public class AccessibilityNodeInfo implements Parcelable {
         return 0;
     }
 
+    public static final class TouchDelegateInfo implements Parcelable {
+        private final java.util.Map<android.graphics.Region, android.view.View> mTargetMap;
+
+        public TouchDelegateInfo(java.util.Map<android.graphics.Region, android.view.View> targetMap,
+                                 int accessibilityFocusedDelegateIndex) {
+            mTargetMap = targetMap;
+        }
+
+        public int getTargetForRegion(android.graphics.Region region) {
+            if (mTargetMap == null || region == null) return -1;
+            int index = 0;
+            for (android.graphics.Region candidate : mTargetMap.keySet()) {
+                if (candidate.equals(region)) return index;
+                index++;
+            }
+            return -1;
+        }
+
+        public android.graphics.Region getRegionAt(int index) {
+            if (mTargetMap == null || index < 0 || index >= mTargetMap.size()) return null;
+            int i = 0;
+            for (android.graphics.Region region : mTargetMap.keySet()) {
+                if (i++ == index) return region;
+            }
+            return null;
+        }
+
+        public int getTargetCount() { return mTargetMap == null ? 0 : mTargetMap.size(); }
+        @Override public int describeContents() { return 0; }
+        @Override public void writeToParcel(Parcel dest, int flags) { }
+
+        public static final Parcelable.Creator<TouchDelegateInfo> CREATOR =
+                new Parcelable.Creator<TouchDelegateInfo>() {
+                    @Override public TouchDelegateInfo createFromParcel(Parcel source) {
+                        return new TouchDelegateInfo(null, -1);
+                    }
+                    @Override public TouchDelegateInfo[] newArray(int size) {
+                        return new TouchDelegateInfo[size];
+                    }
+                };
+    }
+
     @Override
     public void writeToParcel(Parcel parcel, int flags) {
     }

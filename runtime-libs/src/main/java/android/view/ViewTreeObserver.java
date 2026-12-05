@@ -43,6 +43,10 @@ public class ViewTreeObserver {
         void onWindowFocusChanged(boolean hasWindowFocus);
     }
 
+    public interface OnWindowVisibilityChangeListener {
+        void onWindowVisibilityChanged(int visibility);
+    }
+
     private final List<OnGlobalLayoutListener> mOnGlobalLayoutListeners =
             new ArrayList<OnGlobalLayoutListener>();
     private final List<OnPreDrawListener> mOnPreDrawListeners =
@@ -52,12 +56,31 @@ public class ViewTreeObserver {
             new ArrayList<OnScrollChangedListener>();
     private final List<OnWindowFocusChangeListener> mOnWindowFocusChangeListeners =
             new ArrayList<OnWindowFocusChangeListener>();
+    private final List<OnWindowAttachListener> mOnWindowAttachListeners =
+            new ArrayList<OnWindowAttachListener>();
+    private final List<OnTouchModeChangeListener> mOnTouchModeChangeListeners =
+            new ArrayList<OnTouchModeChangeListener>();
+    private final List<OnGlobalFocusChangeListener> mOnGlobalFocusChangeListeners =
+            new ArrayList<OnGlobalFocusChangeListener>();
+    private final List<OnWindowVisibilityChangeListener> mOnWindowVisibilityChangeListeners =
+            new ArrayList<OnWindowVisibilityChangeListener>();
     private boolean mAlive = true;
 
     public ViewTreeObserver() {
     }
 
     public void merge(ViewTreeObserver observer) {
+        if (observer == null) return;
+        mOnGlobalFocusChangeListeners.addAll(observer.mOnGlobalFocusChangeListeners);
+        mOnGlobalLayoutListeners.addAll(observer.mOnGlobalLayoutListeners);
+        mOnPreDrawListeners.addAll(observer.mOnPreDrawListeners);
+        mOnDrawListeners.addAll(observer.mOnDrawListeners);
+        mOnScrollChangedListeners.addAll(observer.mOnScrollChangedListeners);
+        mOnWindowFocusChangeListeners.addAll(observer.mOnWindowFocusChangeListeners);
+        mOnWindowAttachListeners.addAll(observer.mOnWindowAttachListeners);
+        mOnTouchModeChangeListeners.addAll(observer.mOnTouchModeChangeListeners);
+        mOnWindowVisibilityChangeListeners.addAll(
+                observer.mOnWindowVisibilityChangeListeners);
     }
 
     public boolean isAlive() {
@@ -65,9 +88,13 @@ public class ViewTreeObserver {
     }
 
     public void addOnGlobalFocusChangeListener(OnGlobalFocusChangeListener listener) {
+        if (listener != null && !mOnGlobalFocusChangeListeners.contains(listener)) {
+            mOnGlobalFocusChangeListeners.add(listener);
+        }
     }
 
     public void removeOnGlobalFocusChangeListener(OnGlobalFocusChangeListener listener) {
+        mOnGlobalFocusChangeListeners.remove(listener);
     }
 
     public void addOnGlobalLayoutListener(OnGlobalLayoutListener listener) {
@@ -108,15 +135,23 @@ public class ViewTreeObserver {
     }
 
     public void addOnTouchModeChangeListener(OnTouchModeChangeListener listener) {
+        if (listener != null && !mOnTouchModeChangeListeners.contains(listener)) {
+            mOnTouchModeChangeListeners.add(listener);
+        }
     }
 
     public void removeOnTouchModeChangeListener(OnTouchModeChangeListener listener) {
+        mOnTouchModeChangeListeners.remove(listener);
     }
 
     public void addOnWindowAttachListener(OnWindowAttachListener listener) {
+        if (listener != null && !mOnWindowAttachListeners.contains(listener)) {
+            mOnWindowAttachListeners.add(listener);
+        }
     }
 
     public void removeOnWindowAttachListener(OnWindowAttachListener listener) {
+        mOnWindowAttachListeners.remove(listener);
     }
 
     public void addOnWindowFocusChangeListener(OnWindowFocusChangeListener listener) {
@@ -125,6 +160,25 @@ public class ViewTreeObserver {
 
     public void removeOnWindowFocusChangeListener(OnWindowFocusChangeListener listener) {
         this.mOnWindowFocusChangeListeners.remove(listener);
+    }
+
+    public void addOnWindowVisibilityChangeListener(
+            OnWindowVisibilityChangeListener listener) {
+        if (listener != null && !mOnWindowVisibilityChangeListeners.contains(listener)) {
+            mOnWindowVisibilityChangeListeners.add(listener);
+        }
+    }
+
+    public void removeOnWindowVisibilityChangeListener(
+            OnWindowVisibilityChangeListener listener) {
+        mOnWindowVisibilityChangeListeners.remove(listener);
+    }
+
+    public void dispatchOnGlobalFocusChange(View oldFocus, View newFocus) {
+        for (OnGlobalFocusChangeListener listener
+                : new ArrayList<OnGlobalFocusChangeListener>(mOnGlobalFocusChangeListeners)) {
+            listener.onGlobalFocusChanged(oldFocus, newFocus);
+        }
     }
 
     public void dispatchOnGlobalLayout() {
@@ -164,6 +218,30 @@ public class ViewTreeObserver {
         }
     }
 
+    public void dispatchOnWindowAttach(boolean attached) {
+        for (OnWindowAttachListener listener
+                : new ArrayList<OnWindowAttachListener>(mOnWindowAttachListeners)) {
+            if (attached) listener.onWindowAttached();
+            else listener.onWindowDetached();
+        }
+    }
+
+    public void dispatchOnTouchModeChanged(boolean inTouchMode) {
+        for (OnTouchModeChangeListener listener
+                : new ArrayList<OnTouchModeChangeListener>(mOnTouchModeChangeListeners)) {
+            listener.onTouchModeChanged(inTouchMode);
+        }
+    }
+
+    public void dispatchOnWindowVisibilityChanged(int visibility) {
+        for (OnWindowVisibilityChangeListener listener
+                : new ArrayList<OnWindowVisibilityChangeListener>(
+                        mOnWindowVisibilityChangeListeners)) {
+            listener.onWindowVisibilityChanged(visibility);
+        }
+    }
+
     public void requestFitSystemWindows() {
+        dispatchOnGlobalLayout();
     }
 }

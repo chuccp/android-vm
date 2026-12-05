@@ -6,12 +6,50 @@ import android.os.Parcelable;
 /**
  * 按键事件（AOSP android.view.KeyEvent 公开面；§31.7 C 档 lib POJO）。
  */
-public class KeyEvent implements Parcelable {
+public class KeyEvent extends InputEvent {
+    public static class DispatcherState {
+        private static final class Target {
+            final Object target;
+            boolean longPress;
+            Target(Object target) { this.target = target; }
+        }
+
+        private final java.util.HashMap<Integer, Target> active =
+                new java.util.HashMap<Integer, Target>();
+
+        public DispatcherState() { }
+        public void reset() { active.clear(); }
+        public void reset(Object target) {
+            for (java.util.Iterator<Target> iterator = active.values().iterator();
+                    iterator.hasNext();) {
+                if (iterator.next().target == target) iterator.remove();
+            }
+        }
+        public void startTracking(KeyEvent event, Object target) {
+            if (event == null) throw new NullPointerException("event");
+            active.put(event.getKeyCode(), new Target(target));
+        }
+        public boolean isTracking(KeyEvent event) {
+            return event != null && active.containsKey(event.getKeyCode());
+        }
+        public void performedLongPress(KeyEvent event) {
+            Target target = event == null ? null : active.get(event.getKeyCode());
+            if (target != null) target.longPress = true;
+        }
+        public void handleUpEvent(KeyEvent event) {
+            if (event != null) active.remove(event.getKeyCode());
+        }
+    }
+
     public static final int ACTION_DOWN = 0;
     public static final int ACTION_UP = 1;
     public static final int ACTION_MULTIPLE = 2;
 
     public static final int KEYCODE_UNKNOWN = 0;
+    public static final int KEYCODE_0 = 7;
+    public static final int KEYCODE_9 = 16;
+    public static final int KEYCODE_A = 29;
+    public static final int KEYCODE_Z = 54;
     public static final int KEYCODE_SOFT_LEFT = 1;
     public static final int KEYCODE_HOME = 3;
     public static final int KEYCODE_BACK = 4;
@@ -38,6 +76,17 @@ public class KeyEvent implements Parcelable {
     public static final int META_ALT_ON = 0x2;
     public static final int META_CTRL_ON = 0x1000;
     public static final int META_META_ON = 0x10000;
+    public static final int META_CAPS_LOCK_ON = 0x00100000;
+
+    public static final int FLAG_SOFT_KEYBOARD = 0x00000002;
+    public static final int FLAG_KEEP_TOUCH_MODE = 0x00000004;
+    public static final int FLAG_FROM_SYSTEM = 0x00000008;
+    public static final int FLAG_EDITOR_ACTION = 0x00000010;
+    public static final int FLAG_CANCELED = 0x00000020;
+    public static final int FLAG_VIRTUAL_HARD_KEY = 0x00000040;
+    public static final int FLAG_LONG_PRESS = 0x00000080;
+    public static final int FLAG_CANCELED_LONG_PRESS = 0x00000100;
+    public static final int FLAG_TRACKING = 0x00000200;
 
     private final int mAction;
     private final int mKeyCode;
@@ -118,6 +167,12 @@ public class KeyEvent implements Parcelable {
     // 供 isModifierKey 的补充键码（省略全集；按需扩）
     public static final int KEYCODE_SHIFT_LEFT = 59;
     public static final int KEYCODE_SHIFT_RIGHT = 60;
+    public static final int KEYCODE_DPAD_LEFT = 21;
+    public static final int KEYCODE_DPAD_RIGHT = 22;
+    public static final int KEYCODE_DPAD_UP = 19;
+    public static final int KEYCODE_DPAD_DOWN = 20;
+    public static final int KEYCODE_MINUS = 69;
+    public static final int KEYCODE_PLUS = 81;
 
     public final int getAction() {
         return this.mAction;

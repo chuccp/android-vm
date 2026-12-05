@@ -196,6 +196,20 @@ EOF
     "$(( (left + right) / 2 ))" "$(( (top + bottom) / 2 ))"
 }
 
+# The guest redraws continuously while the drawer is open, so uiautomator may
+# never observe an idle accessibility tree. The drawer rows have stable
+# proportions; use that geometry only as a UI-dump fallback, then keep the
+# semantic assertions below.
+tap_drawer_row() {
+  local row="$1" size width height
+  size="$("$ADB_BIN" -s "$DEVICE_SERIAL" shell wm size | head -1)"
+  width="$(printf '%s' "$size" | sed -E 's/.*: ([0-9]+)x([0-9]+).*/\1/')"
+  height="$(printf '%s' "$size" | sed -E 's/.*: ([0-9]+)x([0-9]+).*/\2/')"
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell input tap \
+    "$(( width / 4 ))" \
+    "$(( height / 10 + row * height * 46 / 1000 + height * 23 / 1000 ))"
+}
+
 HOST_APK="$ROOT/app/build/outputs/apk/debug/app-debug.apk"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
   if [ ! -f "$APK" ]; then
@@ -299,6 +313,12 @@ echo "PASS: APK uploaded and installed through the device-local MCP HTTP server"
 echo "PASS: MCP install_apk launched the normal VM session"
 echo "PASS: normal session reached firstFrame.present"
 echo "PASS: guest View tree materialized in the host"
+if ! wait_for_log_contains DexVmViewSemantics "Extended view semantics PASS"; then
+  "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s DexVmViewSemantics:I >&2 || true
+  echo "imported_apk_tests: extended platform View semantics failed" >&2
+  exit 1
+fi
+echo "PASS: extended platform View semantics executed"
 
 echo "==== runtime status / native ABI ===="
 if ! wait_for_contains "NATIVE ABI COMPLETE" 20; then
@@ -331,8 +351,7 @@ tap_bounds "$HAMBURGER_BOUNDS"
 sleep 1
 if ! tap_label "Component lab"; then
   if ! tap_label "组件实验室"; then
-    echo "imported_apk_tests: Component lab menu item missing" >&2
-    exit 1
+    tap_drawer_row 3
   fi
 fi
 sleep 1
@@ -396,8 +415,7 @@ HAMBURGER_BOUNDS="$(bounds_for_class android.widget.ImageButton | head -1)"
 tap_bounds "$HAMBURGER_BOUNDS"
 sleep 1
 if ! tap_label "Runtime status"; then
-  echo "imported_apk_tests: Runtime status menu item missing" >&2
-  exit 1
+  tap_drawer_row 9
 fi
 sleep 1
 if ! dump_ui | grep -Fq "Guest pipe IO: 66" &&

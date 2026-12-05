@@ -41,6 +41,7 @@ Value ViewSetOnClickListener
 bool HostMeasureTextUtf16(const uint16_t* chars, int32_t len, float text_size,
                           float* out_width);
 bool HostFontMetricsInt(float text_size, int32_t out[5]);
+ObjHeader* GetViewOverlayObject(VObject* view);
 // Activity.addContentView 覆盖层登记（core/framework_inflate.cc 实现体）
 std::vector<VObject*> AddedContentViews(VObject* activity);
 // 窗口焦点语义（core/framework_view.cc 实现体）
@@ -710,18 +711,26 @@ class ViewDrawTeeSink final : public dexvm::bridge::DrawSink {
 // 会连同子树一起进入 onDraw，当前宿主由子容器物化承接，故不重复投影。
 bool GuestViewOwnsCanvasDraw(VObject* view) {
   if (view == nullptr || view->klass == nullptr) return false;
-  bool custom_below_platform = false;
+  const std::vector<std::string> on_draw_params = {"Landroid/graphics/Canvas;"};
+  bool owns_draw = false;
   for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
     const std::string& desc = k->descriptor;
-    if (desc == "Landroid/view/ViewGroup;") return false;
-    if (desc.rfind("Landroid/widget/", 0) == 0 ||
-        desc.rfind("Landroid/webkit/", 0) == 0) {
-      return false;
+    if (desc == "Landroid/view/View;") return owns_draw;
+    for (const VMethod& method : k->virtual_methods) {
+      if (method.name == "onDraw" && method.param_types == on_draw_params) {
+        owns_draw = true;
+        break;
+      }
     }
-    if (desc == "Landroid/view/View;") return custom_below_platform;
-    custom_below_platform = true;
+    for (const VMethod& method : k->direct_methods) {
+      if (!method.IsStatic() && method.name == "onDraw" &&
+          method.param_types == on_draw_params) {
+        owns_draw = true;
+        break;
+      }
+    }
   }
-  return false;
+  return owns_draw;
 }
 
 }  // namespace
@@ -751,6 +760,15 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
   if (capture_draw) cx->SetDrawSink(&tee);
   bool draw_ok =
       CallVirtual(state, self, "onDraw", {"Landroid/graphics/Canvas;"}, "V", args, 1, nullptr);
+  if (draw_ok) {
+    ObjHeader* overlay = GetViewOverlayObject(self);
+    if (overlay != nullptr) {
+      if (!CallVirtual(state, reinterpret_cast<VObject*>(overlay), "draw",
+                       {"Landroid/graphics/Canvas;"}, "V", args, 1, nullptr)) {
+        state.ClearException();
+      }
+    }
+  }
   if (capture_draw) {
     cx->SetDrawSink(previous_sink);
     if (draw_ok) {
@@ -2974,6 +2992,26 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "getSuggestedMinimumWidth", {}, "I", kAccPublic, ViewGetMinimumWidth);
   AddIntrinsic(view, "getSuggestedMinimumHeight", {}, "I", kAccPublic, ViewGetMinimumHeight);
   AddIntrinsic(view, "getHeight", {}, "I", kAccPublic, GetHeight);
+  AddIntrinsic(view, "getDrawingRect", {"Landroid/graphics/Rect;"}, "V", kAccPublic,
+               [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+                 *ok = true;
+                 if (n < 1 || args[0].ref == nullptr) return Value{};
+                 VObject* rect =
+                     reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+                 int32_t width = GetWidth(state, self, nullptr, 0, ok).i;
+                 int32_t height = GetHeight(state, self, nullptr, 0, ok).i;
+                 auto set = [&](const char* name, int32_t value) {
+                   if (VField* field = FindInstanceField(rect->klass, name)) {
+                     SetIField(rect, field->offset, value);
+                   }
+                 };
+                 set("left", 0);
+                 set("top", 0);
+                 set("right", width);
+                 set("bottom", height);
+                 *ok = true;
+                 return Value{};
+               });
   AddIntrinsic(view, "setBackgroundColor", {"I"}, "V", kAccPublic, SetBackgroundColor);
   AddIntrinsic(view, "setFocusable", {"I"}, "V", kAccPublic, ViewSetFocusable);
   AddIntrinsic(view, "setFocusable", {"Z"}, "V", kAccPublic, ViewSetFocusable);

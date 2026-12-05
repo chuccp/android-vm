@@ -10,7 +10,7 @@ import android.util.AttributeSet;
  * 绘制由宿主物化（Android 原生 SeekBar）承担。宿主拖拽经 UI 桥回灌到
  * onHost* 方法：进度按 fromUser=true 通知，起止跟踪按 AOSP 语义通知。
  */
-public class SeekBar extends ProgressBar {
+public class SeekBar extends AbsSeekBar {
 
     public interface OnSeekBarChangeListener {
         void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser);

@@ -6,8 +6,29 @@ import android.os.Parcelable;
  * 窗口管理器接口（AOSP android.view.WindowManager；§31.7 C 档 lib 接口面）。
  */
 public interface WindowManager extends ViewManager {
+    class BadTokenException extends RuntimeException {
+        public BadTokenException() { }
+        public BadTokenException(String message) { super(message); }
+    }
+
+    class InvalidDisplayException extends RuntimeException {
+        public InvalidDisplayException() { }
+        public InvalidDisplayException(String message) { super(message); }
+    }
 
     Display getDefaultDisplay();
+
+    default WindowMetrics getCurrentWindowMetrics() {
+        Display display = getDefaultDisplay();
+        return new WindowMetrics(new android.graphics.Rect(0, 0,
+                display.getWidth(), display.getHeight()),
+                new WindowInsets.Builder().build(),
+                display.getResourcesDensity());
+    }
+
+    default WindowMetrics getMaximumWindowMetrics() {
+        return getCurrentWindowMetrics();
+    }
 
     void removeViewImmediate(View view);
 

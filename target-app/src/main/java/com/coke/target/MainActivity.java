@@ -228,6 +228,7 @@ public final class MainActivity extends FragmentActivity {
         wireAnimatorApis();
         wireNativeAbiStatus();
         wireSdkWidgets();
+        ExtendedViewProbe.run(this);
         mainHandler = new Handler(Looper.getMainLooper());
         dynamicBadge = new TextView(this);
         dynamicBadge.setText("Dynamic guest badge");

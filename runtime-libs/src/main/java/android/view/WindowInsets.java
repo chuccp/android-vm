@@ -10,6 +10,14 @@ import com.dexvm.runtime.Host;
  */
 public class WindowInsets {
 
+    public static final class Side {
+        public static final int LEFT = 1;
+        public static final int TOP = 2;
+        public static final int RIGHT = 4;
+        public static final int BOTTOM = 8;
+        public static int all() { return LEFT | TOP | RIGHT | BOTTOM; }
+    }
+
     public static final int SIDE_LEFT = 1;
     public static final int SIDE_TOP = 2;
     public static final int SIDE_RIGHT = 4;

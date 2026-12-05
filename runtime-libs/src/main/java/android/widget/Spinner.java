@@ -12,7 +12,7 @@ import android.view.View;
  * 推进到下一项并派发 OnItemSelectedListener。视觉/位置语义与 AOSP 的收起态
  * 一致（当前选中项文本）。
  */
-public class Spinner extends AdapterView<SpinnerAdapter> implements View.OnClickListener {
+public class Spinner extends AbsSpinner implements View.OnClickListener {
 
     private int mSelectedPosition = 0;
 

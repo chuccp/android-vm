@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<SlidingDrawer xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/extended_sliding_drawer"
+    android:layout_width="match_parent"
+    android:layout_height="220dp"
+    android:content="@+id/extended_drawer_content"
+    android:handle="@+id/extended_drawer_handle"
+    android:orientation="vertical">
+
+    <TextView
+        android:id="@+id/extended_drawer_content"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:gravity="center"
+        android:text="SlidingDrawer content" />
+
+    <TextView
+        android:id="@+id/extended_drawer_handle"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:gravity="center"
+        android:text="Drawer handle" />
+</SlidingDrawer>

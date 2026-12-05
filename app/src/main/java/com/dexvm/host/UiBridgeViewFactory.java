@@ -5,6 +5,7 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_IS_VIEW_GROUP;
 
 import android.content.Context;
 import android.view.View;
+import android.widget.ActionMenuView;
 import android.widget.AutoCompleteTextView;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -55,6 +56,10 @@ final class UiBridgeViewFactory {
                        int toolbarElevation, int drawerElevation) {
         String cls = node.className != null ? node.className : "";
         if (cls.endsWith("EditText")) return new EditText(context);
+        if (cls.endsWith("DigitalClock")) return new TextView(context);
+        if (cls.endsWith("AnalogClock")) return new View(context);
+        if (cls.endsWith("SurfaceView")) return new View(context);
+        if (cls.endsWith("TextureView")) return new View(context);
         if (cls.endsWith("MultiAutoCompleteTextView")) {
             MultiAutoCompleteTextView multi = new MultiAutoCompleteTextView(context);
             multi.setTokenizer(new MultiAutoCompleteTextView.CommaTokenizer());
@@ -77,6 +82,7 @@ final class UiBridgeViewFactory {
             toolbar.setElevation(toolbarElevation);
             return toolbar;
         }
+        if (cls.endsWith("ActionMenuView")) return new ActionMenuView(context);
         if (cls.endsWith("DatePicker")) return new DatePicker(context);
         if (cls.endsWith("TimePicker")) return new TimePicker(context);
         if (cls.endsWith("SearchView")) {
@@ -91,6 +97,11 @@ final class UiBridgeViewFactory {
             ImageButton button = new ImageButton(context);
             button.setBackground(null);
             return button;
+        }
+        if (cls.endsWith("QuickContactBadge")) {
+            ImageView badge = new ImageView(context);
+            badge.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            return badge;
         }
         if (cls.endsWith("Button") || cls.contains("Button")) return new Button(context);
         if (cls.endsWith("TextSwitcher")) return new TextSwitcher(context);
@@ -112,6 +123,7 @@ final class UiBridgeViewFactory {
         }
         if (cls.endsWith("VideoView")) return new VideoView(context);
         if (cls.endsWith("HorizontalScrollView")) return new HorizontalScrollView(context);
+        if (cls.endsWith("Gallery")) return new HorizontalScrollView(context);
         if (cls.endsWith("ListView")) return new HostListView(context);
         if (cls.endsWith("GridView")) return new HostGridView(context);
         if (cls.endsWith("Spinner")) return new HostSpinner(context);
@@ -130,6 +142,15 @@ final class UiBridgeViewFactory {
         if (cls.endsWith("RecyclerView")) return new HostRecyclerView(context);
         if (cls.endsWith("ViewPager2")) return new HostViewPager2(context);
         if (cls.endsWith("GridLayout")) return new HostGridLayout(context);
+        if (cls.endsWith("TabHost") || cls.endsWith("MediaController")
+                || cls.endsWith("SlidingDrawer")) {
+            return layouts.frame();
+        }
+        if (cls.endsWith("TabWidget") || cls.endsWith("ZoomControls")
+                || cls.endsWith("DialerFilter")) {
+            return layouts.linear();
+        }
+        if (cls.endsWith("TwoLineListItem")) return layouts.relative();
         if (cls.endsWith("TableLayout")) return layouts.table();
         if (cls.endsWith("TableRow")) return layouts.tableRow();
         if (cls.endsWith("RelativeLayout")) return layouts.relative();

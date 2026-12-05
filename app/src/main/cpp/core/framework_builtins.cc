@@ -42,6 +42,135 @@ namespace dexvm::runtime {
 // 声明不重复引入——kAcc* 常量会二义）
 void ResetWindowCallbacks();
 
+namespace {
+bool CallVirtual(VMState& state, VObject* obj, const char* name,
+                 std::vector<std::string> params, const char* ret,
+                 const Value* args, size_t n, Value* out);
+std::map<VObject*, VObject*> g_view_overlays;
+std::map<VObject*, ObjHeader*> g_touch_delegates;
+std::map<VObject*, ObjHeader*> g_touch_listeners;
+
+Value ViewGetOverlay(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  if (self == nullptr) return result;
+  auto existing = g_view_overlays.find(self);
+  if (existing != g_view_overlays.end() && existing->second != nullptr) {
+    result.ref = reinterpret_cast<ObjHeader*>(existing->second);
+    return result;
+  }
+  const bool is_group = FindInstanceField(self->klass, "mChildren") != nullptr;
+  VClass* overlay_class = state.linker->FindClass(
+      is_group ? "Landroid/view/ViewGroupOverlay;" : "Landroid/view/ViewOverlay;");
+  if (overlay_class == nullptr || !state.linker->InitializeClass(overlay_class, &state)) {
+    state.ClearException();
+    return result;
+  }
+  VObject* overlay = state.linker->AllocObject(overlay_class);
+  if (overlay == nullptr) return result;
+  g_view_overlays[self] = overlay;
+  if (state.heap != nullptr) {
+    state.heap->Pin(self);
+    state.heap->Pin(overlay);
+  }
+  result.ref = reinterpret_cast<ObjHeader*>(overlay);
+  return result;
+}
+
+Value ViewGetTouchDelegate(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  if (self == nullptr) return result;
+  auto existing = g_touch_delegates.find(self);
+  if (existing != g_touch_delegates.end()) result.ref = existing->second;
+  return result;
+}
+
+Value ViewSetTouchDelegate(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  *ok = true;
+  if (self == nullptr) return Value{};
+  ObjHeader* delegate = n > 0 ? args[0].ref : nullptr;
+  if (delegate == nullptr) {
+    g_touch_delegates.erase(self);
+  } else {
+    g_touch_delegates[self] = delegate;
+    if (state.heap != nullptr) {
+      state.heap->Pin(self);
+      state.heap->Pin(delegate);
+    }
+  }
+  return Value{};
+}
+
+Value ViewSetOnTouchListener(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  *ok = true;
+  if (self == nullptr) return Value{};
+  ObjHeader* listener = n > 0 ? args[0].ref : nullptr;
+  if (listener == nullptr) {
+    g_touch_listeners.erase(self);
+  } else {
+    g_touch_listeners[self] = listener;
+    if (state.heap != nullptr) {
+      state.heap->Pin(self);
+      state.heap->Pin(listener);
+    }
+  }
+  return Value{};
+}
+
+Value ViewDispatchTouchEvent(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 1 || args[0].ref == nullptr) return Value{};
+  auto delegate = g_touch_delegates.find(self);
+  if (delegate != g_touch_delegates.end() && delegate->second != nullptr) {
+    Value handled{};
+    if (CallVirtual(state, reinterpret_cast<VObject*>(delegate->second), "onTouchEvent",
+                    {"Landroid/view/MotionEvent;"}, "Z", args, 1, &handled) &&
+        handled.i != 0) {
+      return handled;
+    }
+    if (state.HasPendingException()) state.ClearException();
+  }
+  auto listener = g_touch_listeners.find(self);
+  if (listener != g_touch_listeners.end() && listener->second != nullptr) {
+    Value listener_args[2] = {};
+    listener_args[0].ref = reinterpret_cast<ObjHeader*>(self);
+    listener_args[1] = args[0];
+    Value handled{};
+    if (CallVirtual(state, reinterpret_cast<VObject*>(listener->second), "onTouch",
+                    {"Landroid/view/View;", "Landroid/view/MotionEvent;"}, "Z",
+                    listener_args, 2, &handled) &&
+        handled.i != 0) {
+      return handled;
+    }
+    if (state.HasPendingException()) state.ClearException();
+  }
+  Value handled{};
+  if (!CallVirtual(state, self, "onTouchEvent", {"Landroid/view/MotionEvent;"}, "Z",
+                   args, 1, &handled)) {
+    state.ClearException();
+    handled.i = 0;
+  }
+  return handled;
+}
+}  // namespace
+
+ObjHeader* GetViewOverlayObject(VObject* view) {
+  auto existing = g_view_overlays.find(view);
+  return existing == g_view_overlays.end()
+             ? nullptr
+             : reinterpret_cast<ObjHeader*>(existing->second);
+}
+
 
 namespace {
 constexpr uint32_t kAccPublic = 0x1;
@@ -2498,6 +2627,16 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(view, "setLayoutParams", {"Landroid/view/ViewGroup$LayoutParams;"}, "V",
                        pub, ViewSetLayoutParams);
     AddIntrinsicMethod(view, "getParent", {}, "Landroid/view/ViewParent;", pub, ViewGetParent);
+    AddIntrinsicMethod(view, "getOverlay", {}, "Landroid/view/ViewOverlay;", pub,
+                       ViewGetOverlay);
+    AddIntrinsicMethod(view, "getTouchDelegate", {}, "Landroid/view/TouchDelegate;", pub,
+                       ViewGetTouchDelegate);
+    AddIntrinsicMethod(view, "setTouchDelegate", {"Landroid/view/TouchDelegate;"}, "V", pub,
+                       ViewSetTouchDelegate);
+    AddIntrinsicMethod(view, "setOnTouchListener", {"Landroid/view/View$OnTouchListener;"},
+                       "V", pub, ViewSetOnTouchListener);
+    AddIntrinsicMethod(view, "dispatchTouchEvent", {"Landroid/view/MotionEvent;"}, "Z",
+                       pub, ViewDispatchTouchEvent);
     AddIntrinsicMethod(view, "getTag", {}, "Ljava/lang/Object;", pub, ViewGetTag0);
     AddIntrinsicMethod(view, "setTag", {"Ljava/lang/Object;"}, "V", pub, ViewSetTag0);
     AddIntrinsicMethod(view, "getTag", {"I"}, "Ljava/lang/Object;", pub, ViewGetTagKeyed);

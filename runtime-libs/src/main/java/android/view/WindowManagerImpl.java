@@ -29,6 +29,18 @@ public class WindowManagerImpl implements WindowManager {
     }
 
     @Override
+    public WindowMetrics getCurrentWindowMetrics() {
+        return new WindowMetrics(new android.graphics.Rect(0, 0,
+                mDisplay.getWidth(), mDisplay.getHeight()),
+                new WindowInsets.Builder().build(), 2f);
+    }
+
+    @Override
+    public WindowMetrics getMaximumWindowMetrics() {
+        return getCurrentWindowMetrics();
+    }
+
+    @Override
     public void addView(View view, ViewGroup.LayoutParams params) {
     }
 

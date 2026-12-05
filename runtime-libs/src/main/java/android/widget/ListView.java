@@ -4,6 +4,9 @@ import android.content.Context;
 import android.util.AttributeSet;
 import android.view.View;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * 列表视图（AOSP android.widget.ListView 公开面；§31.7 C 档 lib）。
  *
@@ -16,6 +19,18 @@ public class ListView extends AbsListView {
 
     public interface OnItemClickListener extends AdapterView.OnItemClickListener {
     }
+
+    public static class FixedViewInfo {
+        public View view;
+        public Object data;
+        public boolean isSelectable;
+    }
+
+    private final ArrayList<FixedViewInfo> mHeaderViewInfos = new ArrayList<>();
+    private final ArrayList<FixedViewInfo> mFooterViewInfos = new ArrayList<>();
+    private ListAdapter mBaseAdapter;
+    private boolean mItemsCanFocus;
+    private int mSelectionPosition;
 
     public ListView(Context context) {
         super(context);
@@ -31,11 +46,27 @@ public class ListView extends AbsListView {
 
     @Override
     public void setAdapter(ListAdapter adapter) {
-        super.setAdapter(adapter);
+        mBaseAdapter = adapter;
+        wrapAdapter();
         rebuildChildren();
     }
 
-    private void rebuildChildren() {
+    private void wrapAdapter() {
+        if (mHeaderViewInfos.isEmpty() && mFooterViewInfos.isEmpty()) {
+            super.setAdapter(mBaseAdapter);
+        } else {
+            super.setAdapter(new HeaderViewListAdapter(
+                    new ArrayList<>(mHeaderViewInfos),
+                    new ArrayList<>(mFooterViewInfos), mBaseAdapter));
+        }
+    }
+
+    private void rebuildAdapter() {
+        wrapAdapter();
+        rebuildChildren();
+    }
+
+    protected void rebuildChildren() {
         super.removeAllViews();
         ListAdapter adapter = getAdapter();
         if (adapter == null) {
@@ -90,49 +121,91 @@ public class ListView extends AbsListView {
     }
 
     public void addHeaderView(View v) {
+        addHeaderView(v, null, true);
     }
 
     public void addHeaderView(View v, Object data, boolean isSelectable) {
+        FixedViewInfo info = new FixedViewInfo();
+        info.view = v;
+        info.data = data;
+        info.isSelectable = isSelectable;
+        mHeaderViewInfos.add(info);
+        rebuildAdapter();
     }
 
     public void addFooterView(View v) {
+        addFooterView(v, null, true);
     }
 
     public void addFooterView(View v, Object data, boolean isSelectable) {
+        FixedViewInfo info = new FixedViewInfo();
+        info.view = v;
+        info.data = data;
+        info.isSelectable = isSelectable;
+        mFooterViewInfos.add(info);
+        rebuildAdapter();
     }
 
     public int getHeaderViewsCount() {
-        return 0;
+        return mHeaderViewInfos.size();
     }
 
     public int getFooterViewsCount() {
-        return 0;
+        return mFooterViewInfos.size();
     }
 
     public boolean removeHeaderView(View v) {
+        for (int i = 0; i < mHeaderViewInfos.size(); i++) {
+            if (mHeaderViewInfos.get(i).view == v) {
+                mHeaderViewInfos.remove(i);
+                rebuildAdapter();
+                return true;
+            }
+        }
         return false;
     }
 
     public boolean removeFooterView(View v) {
+        for (int i = 0; i < mFooterViewInfos.size(); i++) {
+            FixedViewInfo info = mFooterViewInfos.get(i);
+            if (info.view == v) {
+                if (mBaseAdapter != null && mBaseAdapter.getCount() > 0) {
+                    mFooterViewInfos.remove(i);
+                    rebuildAdapter();
+                    return true;
+                }
+                mFooterViewInfos.remove(i);
+                rebuildAdapter();
+                return true;
+            }
+        }
         return false;
     }
 
     public void setSelection(int position) {
+        mSelectionPosition = Math.max(0, position);
+        mSelectedPosition = mSelectionPosition;
+        mSelectedRowId = getItemIdAtPosition(mSelectionPosition);
+        requestLayout();
+        invalidate();
     }
 
     public void setSelectionFromTop(int position, int y) {
+        setSelection(position);
     }
 
     public void setSelectionAfterHeaderView() {
+        setSelection(mHeaderViewInfos.size());
     }
 
     public void setItemChecked(int position, boolean value) {
     }
 
     public void setItemsCanFocus(boolean itemsCanFocus) {
+        mItemsCanFocus = itemsCanFocus;
     }
 
     public boolean getItemsCanFocus() {
-        return false;
+        return mItemsCanFocus;
     }
 }

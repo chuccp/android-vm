@@ -153,6 +153,12 @@ public abstract class AdapterView<T extends Adapter> extends ViewGroup {
         return this.mAdapter != null ? this.mAdapter.getItemId(position) : -1;
     }
 
+    public boolean performItemClick(View view, int position, long id) {
+        if (mOnItemClickListener == null) return false;
+        mOnItemClickListener.onItemClick(this, view, position, id);
+        return true;
+    }
+
     /** Host bridge item click -> the guest listener registered through AOSP API. */
     public boolean onHostItemClick(int position, long id) {
         if (this.mOnItemClickListener == null) {

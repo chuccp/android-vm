@@ -89,6 +89,59 @@ public class Path {
         return this.mFillType;
     }
 
+    /** Exact operation snapshot used by framework parcel bridges. */
+    public float[] copyOperations() {
+        int count = 0;
+        for (int i = 0; i < mOps.size(); i++) count += mOps.get(i).length;
+        float[] out = new float[count];
+        int offset = 0;
+        for (int i = 0; i < mOps.size(); i++) {
+            float[] op = mOps.get(i);
+            for (int j = 0; j < op.length; j++) out[offset++] = op[j];
+        }
+        return out;
+    }
+
+    /** Restores an exact operation snapshot produced by {@link #copyOperations()}. */
+    public void setOperations(float[] operations) {
+        reset();
+        if (operations == null) return;
+        int index = 0;
+        while (index < operations.length) {
+            int command = (int) operations[index++];
+            int count;
+            switch (command) {
+                case 0: count = 2; break;
+                case 1: count = 2; break;
+                case 2: count = 4; break;
+                case 3: count = 6; break;
+                case 4: count = 0; break;
+                default: return;
+            }
+            if (index + count > operations.length) return;
+            float[] op = new float[count + 1];
+            op[0] = command;
+            for (int i = 0; i < count; i++) op[i + 1] = operations[index++];
+            mOps.add(op);
+            if (command == 0) {
+                mStartX = mLastX = op[1];
+                mStartY = mLastY = op[2];
+            } else if (command == 1) {
+                mLastX = op[1];
+                mLastY = op[2];
+            } else if (command == 2) {
+                mLastX = op[3];
+                mLastY = op[4];
+            } else if (command == 3) {
+                mLastX = op[5];
+                mLastY = op[6];
+            } else if (command == 4) {
+                mLastX = mStartX;
+                mLastY = mStartY;
+            }
+        }
+    }
+
     public int getFillTypeOrdinal() {
         return mFillType.ordinal();
     }

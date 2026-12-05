@@ -13,7 +13,7 @@ import java.util.Set;
  * 链上暴露时按同法逐轮补。类型不符按泛型擦除运行时语义抛
  * ClassCastException；getString 等对 null 值返回 null（AOSP 语义）。
  */
-public class Bundle implements Cloneable {
+public class Bundle implements Cloneable, Parcelable {
     private final HashMap<String, Object> mMap;
     // AOSP BaseBundle.mClassLoader：Parcel 反序列化用的 ClassLoader 槽。
     // 本 VM 的 Bundle 存内存对象（无 Parcel 解包），仅保留 get/set 语义面
@@ -34,6 +34,11 @@ public class Bundle implements Cloneable {
 
     public Bundle(Map<String, Object> from) {
         mMap = (from == null) ? new HashMap<String, Object>() : new HashMap<>(from);
+    }
+
+    protected Bundle(Parcel parcel) {
+        mMap = new HashMap<>();
+        if (parcel != null) parcel.readMap(mMap, getClass().getClassLoader());
     }
 
     // ---- ClassLoader 面（AOSP BaseBundle）----
@@ -417,4 +422,19 @@ public class Bundle implements Cloneable {
     public String toString() {
         return "Bundle" + mMap.toString();
     }
+
+    @Override public int describeContents() { return 0; }
+
+    @Override
+    public void writeToParcel(Parcel dest, int flags) {
+        dest.writeMap(mMap);
+    }
+
+    public static final Parcelable.Creator<Bundle> CREATOR =
+            new Parcelable.Creator<Bundle>() {
+                @Override public Bundle createFromParcel(Parcel source) {
+                    return new Bundle(source);
+                }
+                @Override public Bundle[] newArray(int size) { return new Bundle[size]; }
+            };
 }

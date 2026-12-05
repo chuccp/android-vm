@@ -316,6 +316,16 @@ public final class Parcel {
         write(val);
     }
 
+    public <T> void readTypedList(List<T> list, Parcelable.Creator<T> creator) {
+        Object value = readOrNull();
+        if (!(value instanceof java.util.List)) return;
+        for (Object item : (java.util.List<?>) value) {
+            @SuppressWarnings("unchecked")
+            T typed = (T) item;
+            list.add(typed);
+        }
+    }
+
     public <T> ArrayList<T> createTypedArrayList(Parcelable.Creator<T> c) {
         Object v = readOrNull();
         @SuppressWarnings("unchecked")

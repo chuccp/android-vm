@@ -211,7 +211,7 @@ fun pathPatterns(prefixes: Iterable<String>): List<String> =
 
 // §31.4 排除集过滤（belt-and-braces：派生集前缀规则覆盖内部类，防误打包）。
 val activeExclusionPatterns: List<String> =
-    classFilePatterns(derivedExclusionClasses)
+    derivedExclusionClasses.map { it.replace('.', '/') + ".class" }
 
 val runtimeCompileClasspath: FileCollection =
     bootLibraries + files(runtimeAndroidJar)
@@ -301,8 +301,11 @@ abstract class CompileRuntimeClassesTask : DefaultTask() {
             outDir = androidOut,
             options = listOf(
                 "-g",
-                "-source", "11",
-                "-target", "11",
+                // Android framework overrides still use JDK 11 source syntax,
+                // but class files stay at Java 8 so D8 does not require
+                // builtin/excluded listener nestmates on the program path.
+                "-source", "8",
+                "-target", "8",
                 "-Xmaxerrs", "10000",
                 "-nowarn",
                 "-encoding", "UTF-8",
@@ -358,6 +361,28 @@ abstract class CompileRuntimeClassesTask : DefaultTask() {
                     units,
                 ).call()
                 if (ok) return
+                val androidErrors = diagnostics.diagnostics
+                    .filter {
+                        it.kind == javax.tools.Diagnostic.Kind.ERROR &&
+                            it.source != null &&
+                            File(it.source!!.toUri()).invariantSeparatorsPath
+                                .contains("/android/")
+                    }
+                    .take(80)
+                if (androidErrors.isNotEmpty()) {
+                    logger.lifecycle(
+                        buildString {
+                            appendLine("runtime compile round $round Android errors:")
+                            androidErrors.forEach { diagnostic ->
+                                appendLine(
+                                    "${diagnostic.source?.name.orEmpty()}:" +
+                                        "${diagnostic.lineNumber}: " +
+                                        diagnostic.getMessage(Locale.ROOT),
+                                )
+                            }
+                        }.trimEnd(),
+                    )
+                }
                 // 错误归属：带 ERROR 诊断的源文件整体剔除，迭代重编译至收敛
                 val failing = diagnostics.diagnostics
                     .filter {
@@ -447,11 +472,7 @@ abstract class VerifyRuntimePackagingTask : DefaultTask() {
                 }
                 .toList()
         }
-        val covered = { className: String ->
-            derived.any { prefix ->
-                className == prefix || className.startsWith("$prefix$")
-            }
-        }
+        val covered = { className: String -> derived.contains(className) }
         val packaged = compiled.filterNot(covered).sorted()
         val overrides = compiled.filter(covered).sorted()
         // 派生集 ∩ 打包集 = ∅（天然成立；显式断言防回归）
@@ -576,10 +597,8 @@ abstract class DexRuntimeLibraryTask : DefaultTask() {
                 .orEmpty()
                 .map { it.toString() }
         }
-        val excludedClassEntries = enforcedExcluded.flatMap {
-            prefix ->
-            val path = prefix.replace('.', '/')
-            listOf("$path.class", "$path\$")
+        val excludedClassEntries = enforcedExcluded.map {
+            it.replace('.', '/') + ".class"
         }
         val packagedEntries = classpath.files
             .filter { it.isFile && it.extension == "jar" }
@@ -589,11 +608,7 @@ abstract class DexRuntimeLibraryTask : DefaultTask() {
                         archive.entries().asSequence()
                             .map { it.name }
                             .filter { entry ->
-                                excludedClassEntries.any {
-                                    exclusion ->
-                                    entry == exclusion ||
-                                        entry.startsWith(exclusion)
-                                }
+                                excludedClassEntries.contains(entry)
                             }
                             .toList()
                     check(packagedExcluded.isEmpty()) {
@@ -659,7 +674,12 @@ abstract class DexRuntimeLibraryTask : DefaultTask() {
                     // （实测 min-api 26 不出 invoke-custom），无回归。
                     "--min-api",
                     "26",
-                    "--lib",
+                    // Nested framework types backed by a builtin outer class
+                    // are program classes here. Treating android.jar as a
+                    // library makes R8 synthesize a duplicate superclass graph
+                    // and can crash; classpath provides resolution without
+                    // claiming those nested types are library-owned.
+                    "--classpath",
                     androidJar.absolutePath,
                     "--output",
                     output.absolutePath,

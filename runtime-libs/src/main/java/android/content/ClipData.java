@@ -116,8 +116,10 @@ public class ClipData implements Parcelable {
         this.mItems.add(item);
     }
 
-    public String getDescription() {
-        return this.mLabel != null ? this.mLabel.toString() : null;
+    public ClipDescription getDescription() {
+        return mTextTypes == null || mTextTypes.length == 0
+                ? new ClipDescription(mLabel, new String[] {"text/plain"})
+                : new ClipDescription(mLabel, mTextTypes);
     }
 
     @Override

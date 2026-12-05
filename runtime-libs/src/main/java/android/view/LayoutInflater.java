@@ -9,6 +9,10 @@ import android.util.AttributeSet;
  */
 public abstract class LayoutInflater {
 
+    public interface Filter {
+        boolean onLoadClass(Class<?> clazz);
+    }
+
     public interface Factory {
         View onCreateView(String name, Context context, AttributeSet attrs);
     }

@@ -12,6 +12,10 @@ import android.view.MotionEvent;
  */
 public class Window {
 
+    public interface OnRestrictedCaptionAreaChangedListener {
+        void onRestrictedCaptionAreaChanged(android.graphics.Rect rect);
+    }
+
     private WindowInsetsController mInsetsController;
 
     // ---- VM 单窗口桥接面（Dialog 内容树经快照导出 -> 宿主物化叠加）----

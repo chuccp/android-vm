@@ -435,6 +435,19 @@ std::string WidgetDescriptorForTag(std::string_view tag, bool* constraint_approx
   *constraint_approx = false;
   if (tag == "TextView") return "Landroid/widget/TextView;";
   if (tag == "Button") return "Landroid/widget/Button;";
+  if (tag == "ActionMenuView") return "Landroid/widget/ActionMenuView;";
+  if (tag == "AnalogClock") return "Landroid/widget/AnalogClock;";
+  if (tag == "DigitalClock") return "Landroid/widget/DigitalClock;";
+  if (tag == "DialerFilter") return "Landroid/widget/DialerFilter;";
+  if (tag == "Gallery") return "Landroid/widget/Gallery;";
+  if (tag == "MediaController") return "Landroid/widget/MediaController;";
+  if (tag == "QuickContactBadge") return "Landroid/widget/QuickContactBadge;";
+  if (tag == "SlidingDrawer") return "Landroid/widget/SlidingDrawer;";
+  if (tag == "TabHost") return "Landroid/widget/TabHost;";
+  if (tag == "TabWidget") return "Landroid/widget/TabWidget;";
+  if (tag == "TwoLineListItem") return "Landroid/widget/TwoLineListItem;";
+  if (tag == "ZoomButton") return "Landroid/widget/ZoomButton;";
+  if (tag == "ZoomControls") return "Landroid/widget/ZoomControls;";
   if (tag == "EditText") return "Landroid/widget/EditText;";
   if (tag == "Switch") return "Landroid/widget/Switch;";
   if (tag == "ImageView") return "Landroid/widget/ImageView;";
@@ -488,7 +501,10 @@ std::string WidgetDescriptorForTag(std::string_view tag, bool* constraint_approx
   if (tag == "ScrollView") return "Landroid/widget/ScrollView;";
   if (tag == "HorizontalScrollView") return "Landroid/widget/HorizontalScrollView;";
   if (tag == "View") return "Landroid/view/View;";
+  if (tag == "ViewStub") return "Landroid/view/ViewStub;";
   if (tag == "ViewGroup") return "Landroid/view/ViewGroup;";
+  if (tag == "SurfaceView") return "Landroid/view/SurfaceView;";
+  if (tag == "TextureView") return "Landroid/view/TextureView;";
   return {};
 }
 
@@ -1275,6 +1291,25 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
         } else if (name == "progress") {
           int32_t progress = ResolveIntValue(ctx, attr, 0);
           SetIntFieldByName(view, "mProgress", progress);
+        } else if (name == "layout" &&
+                   FindFieldInChain(view->klass, "mLayoutResource") != nullptr) {
+          // ViewStub android:layout is a layout resource id, not a layout
+          // parameter. Keep the raw reference so ViewStub.inflate() can hand
+          // it back to LayoutInflater exactly as AOSP does.
+          if (attr.value_type == kValueReference ||
+              attr.value_type == kValueDynamicReference) {
+            SetIntFieldByName(view, "mLayoutResource",
+                              static_cast<int32_t>(attr.value_data));
+          }
+        } else if (name == "inflatedId" &&
+                   FindFieldInChain(view->klass, "mInflatedId") != nullptr) {
+          if (attr.value_type == kValueReference ||
+              attr.value_type == kValueDynamicReference) {
+            SetIntFieldByName(view, "mInflatedId",
+                              static_cast<int32_t>(attr.value_data));
+          } else {
+            SetIntFieldByName(view, "mInflatedId", ResolveIntValue(ctx, attr, -1));
+          }
         } else if (tab_layout_class && (name == "tabPadding" || name == "tabPaddingStart" ||
                                         name == "tabPaddingEnd" || name == "tabPaddingTop" ||
                                         name == "tabPaddingBottom")) {

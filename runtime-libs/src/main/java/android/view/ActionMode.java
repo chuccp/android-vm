@@ -18,6 +18,12 @@ public abstract class ActionMode {
         void onDestroyActionMode(ActionMode mode);
     }
 
+    public abstract static class Callback2 implements Callback {
+        public void onGetContentRect(ActionMode mode, View view, android.graphics.Rect outRect) {
+            if (view != null) view.getDrawingRect(outRect);
+        }
+    }
+
     public static final int TYPE_PRIMARY = 0;
     public static final int TYPE_FLOATING = 1;
 

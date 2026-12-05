@@ -7,7 +7,7 @@ import android.os.Parcelable;
  * 触摸事件（AOSP android.view.MotionEvent 公开面；§31.7 C 档 lib POJO——事件
  * 数据载体；多指针数组态）。
  */
-public final class MotionEvent implements Parcelable {
+public final class MotionEvent extends InputEvent {
     public static final int ACTION_MASK = 0xff;
     public static final int ACTION_DOWN = 0;
     public static final int ACTION_UP = 1;
@@ -23,6 +23,16 @@ public final class MotionEvent implements Parcelable {
     public static final int ACTION_POINTER_INDEX_MASK = 0xff00;
     public static final int ACTION_POINTER_INDEX_SHIFT = 8;
 
+    public static final int AXIS_X = 0;
+    public static final int AXIS_Y = 1;
+    public static final int AXIS_PRESSURE = 2;
+    public static final int AXIS_SIZE = 3;
+    public static final int AXIS_TOUCH_MAJOR = 4;
+    public static final int AXIS_TOUCH_MINOR = 5;
+    public static final int AXIS_TOOL_MAJOR = 6;
+    public static final int AXIS_TOOL_MINOR = 7;
+    public static final int AXIS_ORIENTATION = 8;
+
     public static final int TOOL_TYPE_UNKNOWN = 0;
     public static final int TOOL_TYPE_FINGER = 1;
     public static final int TOOL_TYPE_STYLUS = 2;
@@ -31,6 +41,10 @@ public final class MotionEvent implements Parcelable {
     public static final int EDGE_BOTTOM = 0x00000002;
     public static final int EDGE_LEFT = 0x00000004;
     public static final int EDGE_RIGHT = 0x00000008;
+
+    public static final int FLAG_WINDOW_IS_OBSCURED = 0x00000001;
+    public static final int FLAG_WINDOW_IS_PARTIALLY_OBSCURED = 0x00000002;
+    public static final int FLAG_TAINTED = 0x80000000;
 
     private static final int MAX_POINTERS = 16;
 

@@ -37,4 +37,9 @@ public interface WindowInsetsController {
     void addOnControllableInsetsChangedListener(OnControllableInsetsChangedListener listener);
 
     void removeOnControllableInsetsChangedListener(OnControllableInsetsChangedListener listener);
+
+    void controlWindowInsetsAnimation(int types, long durationMillis,
+                                     android.view.animation.Interpolator interpolator,
+                                     android.os.CancellationSignal cancellationSignal,
+                                     WindowInsetsAnimationControlListener listener);
 }

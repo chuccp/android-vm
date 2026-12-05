@@ -2,6 +2,7 @@ package android.content;
 
 import android.os.Bundle;
 import android.os.Parcelable;
+import android.net.Uri;
 
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -13,7 +14,14 @@ import java.util.ArrayList;
  * Bundle extras（putExtra 族/getXxxExtra 族），toString 为 Android 形态
  * （Intent { act=... pkg=... flg=... (has extras) }）。
  */
-public class Intent implements Cloneable {
+public class Intent implements Cloneable, Parcelable {
+    public static final String ACTION_VIEW = "android.intent.action.VIEW";
+    public static final String ACTION_DIAL = "android.intent.action.DIAL";
+    public static final String ACTION_SEND = "android.intent.action.SEND";
+    public static final String ACTION_CHOOSER = "android.intent.action.CHOOSER";
+    public static final String EXTRA_INTENT = "android.intent.extra.INTENT";
+    public static final String EXTRA_TITLE = "android.intent.extra.TITLE";
+    public static final int FLAG_ACTIVITY_NEW_TASK = 0x10000000;
 
     private String mAction;
     private String mPackage;
@@ -21,12 +29,25 @@ public class Intent implements Cloneable {
     private String mComponentPackage;
     private int mFlags;
     private Bundle mExtras;
+    private Uri mData;
 
     public Intent() {
     }
 
     public Intent(String action) {
         setAction(action);
+    }
+
+    public Intent(String action, Uri uri) {
+        setAction(action);
+        mData = uri;
+    }
+
+    public static Intent createChooser(Intent target, CharSequence title) {
+        Intent chooser = new Intent(ACTION_CHOOSER);
+        chooser.putExtra(EXTRA_INTENT, target);
+        chooser.putExtra(EXTRA_TITLE, title);
+        return chooser;
     }
 
     /**
@@ -54,8 +75,20 @@ public class Intent implements Cloneable {
             mComponentClass = other.mComponentClass;
             mComponentPackage = other.mComponentPackage;
             mFlags = other.mFlags;
+            mData = other.mData;
             mExtras = other.mExtras == null ? null : new Bundle(other.mExtras);
         }
+    }
+
+    protected Intent(android.os.Parcel source) {
+        mAction = source.readString();
+        mPackage = source.readString();
+        mComponentPackage = source.readString();
+        mComponentClass = source.readString();
+        mFlags = source.readInt();
+        String data = source.readString();
+        mData = data == null ? null : Uri.parse(data);
+        mExtras = source.readParcelable(Intent.class.getClassLoader());
     }
 
     // ---- action/package/component/flags 面 ----
@@ -68,6 +101,9 @@ public class Intent implements Cloneable {
         mAction = action;
         return this;
     }
+
+    public Uri getData() { return mData; }
+    public Intent setData(Uri data) { mData = data; return this; }
 
     /**
      * AOSP Intent.addCategory。查询应用清单时只要求链式返回 Intent；
@@ -398,4 +434,25 @@ public class Intent implements Cloneable {
         b.append(" }");
         return b.toString();
     }
+
+    @Override public int describeContents() { return 0; }
+
+    @Override
+    public void writeToParcel(android.os.Parcel dest, int flags) {
+        dest.writeString(mAction);
+        dest.writeString(mPackage);
+        dest.writeString(mComponentPackage);
+        dest.writeString(mComponentClass);
+        dest.writeInt(mFlags);
+        dest.writeString(mData == null ? null : mData.toString());
+        dest.writeParcelable(mExtras, flags);
+    }
+
+    public static final Parcelable.Creator<Intent> CREATOR =
+            new Parcelable.Creator<Intent>() {
+                @Override public Intent createFromParcel(android.os.Parcel source) {
+                    return new Intent(source);
+                }
+                @Override public Intent[] newArray(int size) { return new Intent[size]; }
+            };
 }
