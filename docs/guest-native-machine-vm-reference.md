@@ -114,15 +114,20 @@ module、TLS 和内存语义。对已经纳入覆盖矩阵的行为，可以由 
 | `NativeManager::LoadGuestNativeLibrary` | 读取 APK 内 ELF，交 Guest loader/CPU |
 | `GuestNativeJniRuntime` | 自研 JNIEnv/JavaVM，`JNI_OnLoad` 返回 Guest 可见版本 |
 | `RegisterNatives` | 保存 Guest PC，不写入宿主函数地址 |
-| `DeviceLibraryLoader` | 提取 `.so` 后不调用宿主 `dlopen(RTLD_GLOBAL)` |
+| `DeviceLibraryLoader` | 按设备 ABI 提取 `.so`；arm64 进入自研 Guest VM，x86_64 进入同 ABI Android backend |
 | 解释器 native 派发 | 每个 `VMState` 持有 dispatcher，无进程级 Hook |
 
-宿主 `NativeManager::LoadNativeLibrary` 仅用于宿主 JNI ABI 单元测试，设备
-APK 加载路径不会调用它；Guest native 失败不会回退到宿主 loader。
+arm64 设备 APK 加载路径不会调用宿主 `LoadNativeLibrary`；x86_64 Android
+构建使用同 ABI Android backend，但仍将 JNI_OnLoad/RegisterNatives 绑定到 VM
+的 JNIEnvExt/JavaVMExt。不会进行 arm64 ↔ x86_64 跨 ABI 回退。
 
 当前已验证范围是 target payload/fixture：arm64-v8a、A64 subset、Guest JNI
 fixture 子集、基础 libc/pthread/TLS shim。任意大型商业 APK 的 native 尚未
 承诺自动兼容。
+
+x86_64 Android 构建从导入 APK 选择 `lib/x86_64`；同 ABI backend 已覆盖
+JNI_OnLoad、RegisterNatives 与 native 导出调用，其他 x86_64 边界仍按实际测试
+矩阵继续扩展。
 
 ## 4. 目标架构
 
@@ -837,7 +842,7 @@ Native VM 完成必须同时满足：
 
 - 不使用宿主 `dlopen` 执行 Guest `.so`；
 - 不把同一 AArch64 指令直接复制到宿主执行；
-- 不承诺所有 x86_64 Guest 立即支持；
+- 不承诺未测试的 x86_64 ABI、库和运行时边界自动兼容；
 - 不承诺所有 Android 平台 libGLES/MediaCodec 都能作为 Guest ELF 执行；
 - 不通过包名、类名或函数名字符串增加样本特判。
 

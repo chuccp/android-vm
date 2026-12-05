@@ -9,6 +9,8 @@ import java.net.Socket;
 /** Exercises a local HTTP server and a plain Socket HTTP client. */
 public final class RuntimeHttpTask implements Runnable {
     private static final String BODY = "pong-from-guest";
+    private static final int RETRY_LIMIT = 100;
+    private static final long RETRY_DELAY_MS = 100L;
     private static volatile int port;
 
     private final RuntimePanel panel;
@@ -58,23 +60,41 @@ public final class RuntimeHttpTask implements Runnable {
     }
 
     private void runClient() throws IOException {
-        while (port == 0) Thread.yield();
-        Socket client = new Socket("127.0.0.1", port);
-        OutputStream output = client.getOutputStream();
-        String request = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                + "Connection: close\r\n\r\n";
-        for (int i = 0; i < request.length(); i++) output.write(request.charAt(i));
-        InputStream input = client.getInputStream();
-        StringBuilder response = new StringBuilder();
-        int value;
-        while ((value = input.read()) >= 0) response.append((char) value);
-        String text = response.toString();
-        panel.updateHttpStatus(
-                text.length() > 0
-                        ? "Guest HTTP: 200 " + BODY
-                        : "Guest HTTP: invalid response");
-        input.close();
-        output.close();
-        client.close();
+        panel.updateHttpStatus("Guest HTTP: waiting for boot");
+        IOException lastFailure = null;
+        for (int attempt = 0; attempt < RETRY_LIMIT; attempt++) {
+            while (port == 0) Thread.yield();
+            try (Socket client = new Socket("127.0.0.1", port);
+                 OutputStream output = client.getOutputStream();
+                 InputStream input = client.getInputStream()) {
+                String request = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        + "Connection: close\r\n\r\n";
+                for (int i = 0; i < request.length(); i++) {
+                    output.write(request.charAt(i));
+                }
+                StringBuilder response = new StringBuilder();
+                int value;
+                while ((value = input.read()) >= 0) response.append((char) value);
+                String text = response.toString();
+                panel.updateHttpStatus(
+                        text.contains(BODY) && text.startsWith("HTTP/1.1 200")
+                                ? "Guest HTTP: 200 " + BODY
+                                : "Guest HTTP: invalid response");
+                return;
+            } catch (IOException failure) {
+                lastFailure = failure;
+                panel.updateHttpStatus(
+                        "Guest HTTP: retrying " + failure.getMessage());
+            }
+            try {
+                Thread.sleep(RETRY_DELAY_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("HTTP retry interrupted", interrupted);
+            }
+        }
+        throw lastFailure != null
+                ? lastFailure
+                : new IOException("HTTP retry limit reached");
     }
 }

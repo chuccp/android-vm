@@ -6,6 +6,11 @@
     <string name="section_components">组件实验室</string>
     <string name="menu_animation">自定义动画</string>
     <string name="section_animation">自定义动画实验</string>
+    <string name="status_subtitle">Guest 运行状态实时快照</string>
+    <string name="status_native_label">NATIVE / ABI</string>
+    <string name="status_thread_label">GUEST 线程</string>
+    <string name="status_io_label">GUEST I/O</string>
+    <string name="status_android_label">ANDROID API</string>
     <string name="animation_description">自定义插值驱动位移、缩放和透明度。</string>
     <string name="animation_ai_message">AI 消息</string>
     <string name="animation_bottom_bar">底部提示栏</string>
@@ -20,6 +25,7 @@
     <string name="animation_insets_status">系统栏 Insets API 待测</string>
     <string name="animation_advanced_status">高级动画 API 待测</string>
     <string name="animation_advanced_action">运行高级动画</string>
+    <string name="animation_native_abi_status">Native ABI 待测</string>
     <string name="animation_path_status">Path API 待测</string>
     <string name="animation_target">属性动画目标</string>
     <string name="animation_object">ObjectAnimator</string>

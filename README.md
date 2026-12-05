@@ -46,20 +46,25 @@ JNI 与 JIT 的后续工作见
 | 生命周期与首帧 | ✅ | `activity.onPostResume`、`firstFrame.present`、常驻 session pump |
 | Guest DEX | ✅ | 自研 ClassLinker、解释器、对象/堆/GC、JNI 与协程调度 |
 | Guest arm64 ELF | ✅ | 自研 ELF loader、地址空间、AArch64 CPU 与 Guest JNI native runtime |
+| Guest x86_64 ELF | ✅ | x86_64 Android 构建按 APK ABI 选择并通过同 ABI native backend 执行 |
 | 真实控件出画 | ✅ | `UiBridgeMaterializer` 把 ViewSnapshot/ViewPatch 物化为宿主真 View |
 | 交互回灌 | ✅ | 点击、长按、文本、SeekBar、Rating、Drawer、菜单、日期时间与弹层 |
-| 动画与绘制 | ✅ | XML/Java Animator、帧/布局动画、Path/PathMeasure、Path.op、宿主 Skia |
+| 启动期网络 | ✅ | 首帧前快速跳过网络等待，首帧后 Socket/HTTP 自动重试并恢复成功状态 |
+| 动画与绘制 | ✅ 可选回归 | XML/Java Animator、帧/布局动画、Path/PathMeasure、Path.op、宿主 Skia |
 | 设备回归 | ✅ | `tools/imported_apk_tests.sh` 输出 `IMPORTED APK TEST PASS` |
 
 ### 0.2 已验证的 Guest Native 能力
 
+- arm64 设备使用自研 Guest Native Machine 执行 `arm64-v8a` ELF；x86_64 设备从
+  导入 APK 选择 `x86_64` ELF，并通过同 ABI Android native backend 执行。
 - arm64 ELF 映射、重定位、PT_TLS、init/fini、符号版本、IFUNC、RELR 和 Android
   packed REL/RELA。
 - AArch64 整数、分支、访存、常用 SIMD、SMC 失效以及 Fault → Guest signal 路径。
 - Guest JNIEnv 229 个 callable 槽和 JavaVM 5 个 callable 槽安装为 Guest thunk。
 - 常用 syscall、FD/VFS、mmap、pthread/TLS、futex、signal 与 libc/libm 子集。
 - Guest 代码映射不可执行，设备端不通过宿主 `dlopen/dlsym` 执行 Guest `.so`，
-  失败也不会回退宿主 native backend。
+  失败也不会跨 ABI 回退到宿主 native backend。x86_64 设备使用同 ABI backend，
+  不执行 arm64 机器码。
 
 ### 0.3 真实边界
 
@@ -69,7 +74,8 @@ APK 自动兼容。仍缺失的重点包括：
 - Surface / TextureView / GL/SurfaceTexture 桥；
 - 完整 IME、系统栏控制器和完整无障碍事件流；
 - 完整 Service Runtime、完整 Bionic/VFS/TLS 权限模型；
-- APK 内 `DT_NEEDED` 自动依赖图、AArch64 JIT、SIGFPE 和全部 JNI 边界；
+- arm64 设备跨 ABI 执行 x86_64 ELF、APK 内 `DT_NEEDED` 自动依赖图、
+  AArch64 JIT、SIGFPE 和全部 JNI 边界；
 - 大型第三方 APK 的完整 A64 指令、线程、异常和系统服务覆盖。
 
 ---
@@ -451,8 +457,8 @@ Debug 宿主在应用进程内启动 `127.0.0.1:18765/mcp` HTTP MCP 服务。
    - 扩展 A64/SIMD/atomic、解释器 SMC 的边界覆盖、AArch64 JIT、完整
      Bionic/pthread/TLS 与 Guest JNI API；
    - 实现 APK 内 `DT_NEEDED` 的 Guest 模块自动依赖图加载；
-   - 当前只承诺 arm64-v8a 下已验证的独立测试 APK 和 ABI 子集，不承诺任意商业
-     APK 自动兼容。
+   - 当前只承诺 arm64-v8a 自研 Guest VM 路径和 x86_64 同 ABI backend 上已验证的
+     独立测试 APK 与 ABI 子集，不承诺任意商业 APK 自动兼容。
 
 ---
 

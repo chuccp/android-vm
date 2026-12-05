@@ -3664,7 +3664,7 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   }
 
   // ---- android.os.Build / Build$VERSION（平台身份面；业务码 <clinit> 常读 SDK_INT）----
-  // 值 = VM 宿主设备真实身份（emulator arm64，getprop 实测）；不伪造推断值。
+  // 值 = 当前 Android 构建目标对应的设备/ABI 身份；不伪造推断值。
   VClass* build = MakeClass(linker, &all, "Landroid/os/Build;", object, 0, kAccPublic);
   VClass* build_ver = MakeClass(linker, &all, "Landroid/os/Build$VERSION;", object, 0, kAccPublic);
   VClass* sdk_ext = MakeClass(linker, &all, "Landroid/os/ext/SdkExtensions;", object, 0,
@@ -3713,23 +3713,46 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddStaticField(build_ver, "SDK_INT", "I");
     AddStaticField(build_ver, "PREVIEW_SDK_INT", "I");
     set_str(build, "MANUFACTURER", u"Google");
-    set_str(build, "MODEL", u"sdk_gphone64_arm64");
+#if defined(__x86_64__)
+    const char16_t* kBuildModel = u"sdk_gphone64_x86_64";
+    const char16_t* kBuildDevice = u"emu64xa";
+    const char16_t* kBuildProduct = u"sdk_gphone64_x86_64";
+    const char16_t* kBuildFingerprint =
+        u"google/sdk_gphone64_x86_64/emu64xa:17/CE2A.260420.051.A2/16418371:user/release-keys";
+    const char16_t* kBuildBoard = u"goldfish_x86_64";
+    const char16_t* kBuildAbi = u"x86_64";
+#elif defined(__aarch64__)
+    const char16_t* kBuildModel = u"sdk_gphone64_arm64";
+    const char16_t* kBuildDevice = u"emu64a";
+    const char16_t* kBuildProduct = u"sdk_gphone64_arm64";
+    const char16_t* kBuildFingerprint =
+        u"google/sdk_gphone64_arm64/emu64a:17/CE2A.260420.051.A2/16418371:user/release-keys";
+    const char16_t* kBuildBoard = u"goldfish_arm64";
+    const char16_t* kBuildAbi = u"arm64-v8a";
+#else
+    const char16_t* kBuildModel = u"android";
+    const char16_t* kBuildDevice = u"unknown";
+    const char16_t* kBuildProduct = u"unknown";
+    const char16_t* kBuildFingerprint = u"unknown";
+    const char16_t* kBuildBoard = u"unknown";
+    const char16_t* kBuildAbi = u"unknown";
+#endif
+    set_str(build, "MODEL", kBuildModel);
     set_str(build, "BRAND", u"google");
-    set_str(build, "DEVICE", u"emu64a");
-    set_str(build, "PRODUCT", u"sdk_gphone64_arm64");
+    set_str(build, "DEVICE", kBuildDevice);
+    set_str(build, "PRODUCT", kBuildProduct);
     set_str(build, "HARDWARE", u"ranchu");
-    set_str(build, "FINGERPRINT",
-            u"google/sdk_gphone64_arm64/emu64a:17/CE2A.260420.051.A2/16418371:user/release-keys");
+    set_str(build, "FINGERPRINT", kBuildFingerprint);
     set_str(build, "ID", u"CE2A.260420.051.A2");
     set_str(build, "DISPLAY", u"CE2A.260420.051.A2");
     set_str(build, "TYPE", u"user");
     set_str(build, "TAGS", u"release-keys");
-    set_str(build, "BOARD", u"goldfish_arm64");
+    set_str(build, "BOARD", kBuildBoard);
     set_str(build, "BOOTLOADER", u"unknown");
     set_str(build, "HOST", u"aacf82aa7fb9");
     set_str(build, "USER", u"android-build");
     set_str(build, "SERIAL", u"unknown");
-    set_str(build, "CPU_ABI", u"arm64-v8a");
+    set_str(build, "CPU_ABI", kBuildAbi);
     set_str(build, "CPU_ABI2", u"");
     set_str(build_ver, "SDK", u"37");
     set_str(build_ver, "RELEASE", u"17");
@@ -3761,9 +3784,15 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
         }
       }
     };
+#if defined(__x86_64__)
+    set_strs(build, "SUPPORTED_ABIS", {u"x86_64", u"arm64-v8a"});
+    set_strs(build, "SUPPORTED_32_BIT_ABIS", {});
+    set_strs(build, "SUPPORTED_64_BIT_ABIS", {u"x86_64", u"arm64-v8a"});
+#elif defined(__aarch64__)
     set_strs(build, "SUPPORTED_ABIS", {u"arm64-v8a", u"armeabi-v7a", u"armeabi"});
     set_strs(build, "SUPPORTED_32_BIT_ABIS", {u"armeabi-v7a", u"armeabi"});
     set_strs(build, "SUPPORTED_64_BIT_ABIS", {u"arm64-v8a"});
+#endif
   }
 
   // ---- android.os 消息循环子系统（M4.3，docs 04 章 14.10 / 10 章 19.1）----

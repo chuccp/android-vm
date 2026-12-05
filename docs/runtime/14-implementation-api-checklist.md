@@ -422,11 +422,12 @@ nativeDispatchPopupEvent(token, kind, index)
 | `RegisterNatives` | `JNINativeMethod.fnPtr` 保存为 Guest PC |
 | JNI 引用 | generationed handle；Guest JNIEnv 表独立于宿主 ART |
 | Java callback | 字符串、byte[]、ThrowNew 和静态 void 回调已接通 |
-| 宿主 fallback | 设备路径禁止；失败明确返回 |
+| 宿主 fallback | 跨 ABI fallback 禁止；x86_64 同 ABI backend 不执行 arm64 机器码 |
 | Hook 依赖 | 无；解释器 native 派发由 `VMState` 持有 |
 
-当前不包含 x86_64 Guest、完整 Bionic/VFS/TLS 权限模型、自动 `DT_NEEDED`
-图、AArch64 JIT、SIGFPE 和完整 JNI 边界。解释器 SMC 已实现；验收矩阵见
+当前不包含 arm64 设备跨 ABI 执行 x86_64 ELF、完整 Bionic/VFS/TLS 权限模型、
+自动 `DT_NEEDED` 图、AArch64 JIT、SIGFPE 和完整 JNI 边界。x86_64 Android
+构建已接入同 ABI backend；解释器 SMC 已实现。验收矩阵见
 [当前实施状态](../current-status.md)。
 
 ## 附录：语义对照源文件索引

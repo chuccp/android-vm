@@ -6,10 +6,11 @@
 
 [上一部分](06-jni-callbacks.md) · [下一部分](08-binder.md)
 
-> 架构更新（2026-12-05）：完全虚拟机目标要求 Guest `.so` 的 ELF 装载和机器码
-> 执行由自研 Native VM 完成。设备路径已切换到 `LoadGuestNativeLibrary`；
-> 宿主 `dlopen/dlsym` 仅保留给 JNI ABI 单元测试，不作为设备回退。自管
-> ELF、AArch64 CPU、JNI/syscall 和合规边界见
+> 架构更新（2026-12-05）：arm64 设备从 APK `lib/arm64-v8a` 提取 Guest `.so`，
+> 由自研 ELF loader、AArch64 CPU 和 Guest JNI runtime 执行。x86_64 Android
+> 构建从 `lib/x86_64` 提取，并交给同 ABI Android native backend；JNI_OnLoad
+> 和 RegisterNatives 仍绑定 VM 的 JNIEnvExt/JavaVMExt。不存在跨 ABI 回退。
+> 自管 ELF、AArch64 CPU、JNI/syscall 和合规边界见
 > [Guest Native Machine VM 主计划](../guest-native-machine-vm-design.md)。
 > 完整 ELF/CPU/JNI/ABI 细节见
 > [技术规格](../guest-native-machine-vm-reference.md)。
@@ -39,13 +40,13 @@ Guest module table / ELF index
 ```text
 System.loadLibrary
   -> LibraryLoader
-  -> 从 APK lib/arm64-v8a 提取到 Guest nativeLibDir
-  -> NativeManager::LoadGuestNativeLibrary
-  -> GuestNativeRuntime::Load
-  -> ElfImage（PT_LOAD/BSS/DYNAMIC/symbols/relocations/init_array）
-  -> Guest AArch64 CPU
-  -> JNI_OnLoad（Guest PC）
-  -> RegisterNatives（保存 Guest PC）
+  -> 按设备 ABI 从 APK lib/<abi> 提取到 Guest nativeLibDir
+  -> arm64: LoadGuestNativeLibrary
+       -> GuestNativeRuntime::Load
+       -> ElfImage -> Guest AArch64 CPU
+       -> JNI_OnLoad -> RegisterNatives（Guest PC）
+  -> x86_64: 同 ABI Android native backend
+       -> JNI_OnLoad -> RegisterNatives（VM JNIEnvExt）
 ```
 
 失败直接返回结构化错误，不调用宿主 loader。当前支持 ET_DYN AArch64、
@@ -105,12 +106,14 @@ ABI 选择：
 
 ```text
 当前设备 -> guest AArch64 ELF（arm64-v8a）
-后续目标 -> guest x86-64 ELF
+x86_64 设备 -> 同 ABI Android native backend（lib/x86_64）
+跨 ABI -> 不支持
 ```
 
-Guest 参数按 AAPCS64 在 Guest CPU 和 Guest JNI 表中转换。宿主 CPU 架构不
-决定 Guest ELF ABI；未支持 machine/relocation/指令时明确失败并记录 path、
-machine、class 和 expected ABI，不进入宿主 fallback。
+arm64 Guest 参数按 AAPCS64 在 Guest CPU 和 Guest JNI 表中转换。x86_64 构建
+使用 Android x86_64 ABI 并继续绑定 VM 的 JNIEnvExt/JavaVMExt。不会跨 ABI
+回退；未支持 machine/relocation/指令时明确失败并记录 path、machine、class
+和 expected ABI。
 
 ### 16.5 Namespace 和依赖
 
@@ -181,8 +184,9 @@ ArtMethod native entrypoint
   -> PopLocalReferences / restore ART native/managed state
 ```
 
-当前实现为 arm64-v8a：整数/引用参数使用 GPR，浮点参数使用 FPR，超出寄存
-区的参数进入 Guest stack；返回值从 Guest CPU 寄存器解码为 `jvalue`。
+arm64-v8a 实现中，整数/引用参数使用 GPR，浮点参数使用 FPR，超出寄存区的
+参数进入 Guest stack；返回值从 Guest CPU 寄存器解码为 `jvalue`。x86_64 构建
+按 Android x86_64 ABI 进入同 ABI native backend。
 
 ### 16.7 Native thread
 

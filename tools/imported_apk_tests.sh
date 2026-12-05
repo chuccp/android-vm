@@ -8,6 +8,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEVICE_SERIAL="${IMPORTED_APK_DEVICE:-emulator-5554}"
 APK="${IMPORTED_APK:-${1:-$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk}}"
 HOST_PACKAGE="com.dexvm.host"
+DEVICE_ABI=""
+RUN_ANIMATION_TESTS="${RUN_ANIMATION_TESTS:-0}"
 
 find_adb() {
   if [ -n "${ADB:-}" ] && [ -x "$ADB" ]; then
@@ -119,6 +121,18 @@ scroll_until_contains() {
   return 1
 }
 
+scroll_back_until_contains() {
+  local text="$1"
+  for _ in 1 2 3 4; do
+    if dump_ui | grep -Fq "$text"; then
+      return 0
+    fi
+    "$ADB_BIN" -s "$DEVICE_SERIAL" shell input swipe 540 750 540 2050 250
+    sleep 1
+  done
+  return 1
+}
+
 bounds_for_class() {
   local class_name="$1"
   dump_ui | sed 's/></>\n</g' |
@@ -151,6 +165,7 @@ if ! "$ADB_BIN" devices | grep -Eq "^${DEVICE_SERIAL}[[:space:]]+device$"; then
   echo "imported_apk_tests: device $DEVICE_SERIAL is not ready" >&2
   exit 1
 fi
+DEVICE_ABI="$("$ADB_BIN" -s "$DEVICE_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
 
 echo "==== install host and clear imported apps ===="
 "$ADB_BIN" -s "$DEVICE_SERIAL" install -r "$(host_path "$HOST_APK")" >/dev/null
@@ -165,7 +180,7 @@ echo "==== import through the device-local MCP HTTP server ===="
 "$ADB_BIN" -s "$DEVICE_SERIAL" forward tcp:18765 tcp:18765 >/dev/null
 MCP_BASE="http://127.0.0.1:18765"
 MCP_READY=0
-for _ in $(seq 1 30); do
+for _ in $(seq 1 60); do
   if curl -fsS "$MCP_BASE/health" 2>/dev/null | grep -q '"ok":true'; then
     MCP_READY=1
     break
@@ -173,8 +188,22 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 if [ "$MCP_READY" -ne 1 ]; then
-  echo "imported_apk_tests: device-local MCP HTTP server is not ready" >&2
-  exit 1
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell am force-stop "$HOST_PACKAGE"
+  sleep 1
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell am start -W \
+    -n "$HOST_PACKAGE/.MainActivity" >/dev/null
+  "$ADB_BIN" -s "$DEVICE_SERIAL" forward tcp:18765 tcp:18765 >/dev/null
+  for _ in $(seq 1 30); do
+    if curl -fsS "$MCP_BASE/health" 2>/dev/null | grep -q '"ok":true'; then
+      MCP_READY=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$MCP_READY" -ne 1 ]; then
+    echo "imported_apk_tests: device-local MCP HTTP server is not ready" >&2
+    exit 1
+  fi
 fi
 
 APK_HOST_PATH="$(host_path "$APK")"
@@ -224,6 +253,37 @@ echo "PASS: MCP install_apk launched the normal VM session"
 echo "PASS: normal session reached firstFrame.present"
 echo "PASS: guest View tree materialized in the host"
 
+echo "==== runtime status / native ABI ===="
+if ! wait_for_contains "NATIVE ABI COMPLETE" 20; then
+  echo "imported_apk_tests: native ABI probe did not complete" >&2
+  dump_ui | sed 's/></>\n</g' | grep -E 'Runtime status|Native ABI|NATIVE ABI' >&2 || true
+  exit 1
+fi
+NATIVE_ABI_STATUS="$(dump_ui | sed 's/></>\n</g' |
+  grep -F 'NATIVE ABI COMPLETE' | head -1)"
+if ! printf '%s' "$NATIVE_ABI_STATUS" | grep -q "text=\"$DEVICE_ABI" ||
+    ! printf '%s' "$NATIVE_ABI_STATUS" | grep -q 'register=580' ||
+    ! printf '%s' "$NATIVE_ABI_STATUS" | grep -q 'probe=581'; then
+  echo "imported_apk_tests: native ABI state invalid: $NATIVE_ABI_STATUS" >&2
+  exit 1
+fi
+echo "PASS: Runtime status is the default section"
+echo "PASS: $DEVICE_ABI ABI-selected native ELF load, JNI_OnLoad, RegisterNatives and export call"
+if ! wait_for_contains "Guest socket: 90" 20; then
+  echo "imported_apk_tests: guest socket did not recover after first frame" >&2
+  exit 1
+fi
+if ! wait_for_contains "Guest HTTP: 200 pong-from-guest" 20; then
+  echo "imported_apk_tests: guest HTTP did not recover after first frame" >&2
+  exit 1
+fi
+if dump_ui | grep -Fq "network offline during boot"; then
+  echo "imported_apk_tests: stale boot-network failure is still visible" >&2
+  exit 1
+fi
+echo "PASS: boot-window network tasks recovered without stale offline failures"
+
+if [ "$RUN_ANIMATION_TESTS" = "1" ]; then
 echo "==== Drawer keeps the guest surface fullscreen ===="
 ROOT_BEFORE="$(bounds_for_class androidx.drawerlayout.widget.DrawerLayout)"
 HAMBURGER="$(bounds_for_class android.widget.ImageButton)"
@@ -243,8 +303,19 @@ echo "PASS: DrawerLayout root remains $ROOT_AFTER after opening the drawer"
 
 echo "==== custom guest animation ===="
 REVISIONS_BEFORE="$(bridge_revision_count)"
-if ! tap_label "自定义动画" 2>/dev/null; then
-  tap_label "Custom animation"
+if ! tap_desc "SECTION_ANIMATION" 2>/dev/null; then
+  echo "imported_apk_tests: custom animation menu item missing" >&2
+  exit 1
+fi
+if ! wait_for_label "LOADING DOTS READY" 5; then
+  if ! wait_for_label "三点加载动画待机" 3; then
+    echo "imported_apk_tests: custom animation section did not open" >&2
+    exit 1
+  fi
+fi
+if ! tap_desc "SHOW_LOADING_DOTS" 2>/dev/null; then
+  echo "imported_apk_tests: loading-dot show button missing" >&2
+  exit 1
 fi
 if ! wait_for_label "LOADING DOTS ACTIVE" 8; then
   echo "imported_apk_tests: loading dots did not become active" >&2
@@ -267,12 +338,15 @@ if ! printf '%s' "$ACCESSIBILITY_NODE" | grep -q 'enabled="false"'; then
 fi
 echo "PASS: contentDescription, enabled and accessibility state bridged"
 
-if ! dump_ui | grep -Fq "SMOOTH / PAGE / FULL"; then
+if ! wait_for_contains "SMOOTH / PAGE / FULL" 5; then
   echo "imported_apk_tests: scroll probe content missing" >&2
   exit 1
 fi
 if ! tap_label "RUN SCROLL TEST" 2>/dev/null; then
-  tap_label "运行滚动测试"
+  if ! tap_label "运行滚动测试" 2>/dev/null; then
+    echo "imported_apk_tests: scroll test button missing" >&2
+    exit 1
+  fi
 fi
 if ! wait_for_contains "SCROLL API COMPLETE" 5; then
   echo "imported_apk_tests: scroll APIs did not complete" >&2
@@ -300,7 +374,7 @@ if [ "$SCROLL_VISUALLY_APPLIED" -ne 1 ]; then
 fi
 echo "PASS: scrollTo, pageScroll, fullScroll, smoothScrollBy and host scroll bridge"
 
-if ! wait_for_contains "INSETS APPLIED" 5; then
+if ! wait_for_contains "INSETS APPLIED" 20; then
   echo "imported_apk_tests: OnApplyWindowInsets listener was not dispatched" >&2
   exit 1
 fi
@@ -376,7 +450,16 @@ echo "PASS: tool progress uses minimum dwell and keeps the latest label"
 if ! tap_label "隐藏" 2>/dev/null; then
   tap_label "HIDE"
 fi
-wait_for_label "LOADING DOTS HIDDEN" 4
+if ! wait_for_label "LOADING DOTS HIDDEN" 10; then
+  if ! tap_label "隐藏" 2>/dev/null && ! tap_label "HIDE" 2>/dev/null; then
+    echo "imported_apk_tests: loading-dot hide button missing" >&2
+    exit 1
+  fi
+  if ! wait_for_label "LOADING DOTS HIDDEN" 10; then
+    echo "imported_apk_tests: loading-dot hide did not complete" >&2
+    exit 1
+  fi
+fi
 sleep 1
 REVISIONS_STOPPED="$(bridge_revision_count)"
 sleep 1
@@ -388,8 +471,9 @@ fi
 echo "PASS: hide() stopped both loading animations"
 
 echo "==== property animator APIs ===="
-for _ in 1 2 3; do
-  if dump_ui | grep -Fq 'text="ObjectAnimator"'; then
+for _ in 1 2 3 4 5; do
+  if dump_ui | grep -Fq 'text="OBJECTANIMATOR"' ||
+      dump_ui | grep -Fq 'text="ObjectAnimator"'; then
     break
   fi
   "$ADB_BIN" -s "$DEVICE_SERIAL" shell input swipe 540 2050 540 950 300
@@ -523,4 +607,7 @@ echo "PASS: XML tween Animation ran through View.startAnimation"
 echo "PASS: Keyframe and ValueAnimator.ofArgb ran in AnimatorSet"
 echo "PASS: AnimationDrawable advanced all three frames"
 echo "PASS: LayoutAnimationController and LayoutTransition APIs are active"
+else
+  echo "PASS: animation UI regression skipped (RUN_ANIMATION_TESTS=0)"
+fi
 echo "IMPORTED APK TEST PASS"

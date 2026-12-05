@@ -777,6 +777,40 @@ bool NativeManager::LoadGuestNativeLibrary(
   std::string local_error;
   if (error_msg == nullptr) error_msg = &local_error;
   error_msg->clear();
+  uint8_t elf_header[20] = {};
+  {
+    std::ifstream header(path, std::ios::binary);
+    if (!header ||
+        !header.read(reinterpret_cast<char*>(elf_header), sizeof(elf_header))) {
+      *error_msg = "nativevm: cannot read ELF header " + path;
+      return false;
+    }
+  }
+  if (std::memcmp(elf_header, "\x7f" "ELF", 4) != 0 ||
+      elf_header[4] != 2 || elf_header[5] != 1) {
+    *error_msg = "nativevm: invalid ELF64 header " + path;
+    return false;
+  }
+  const uint16_t machine =
+      static_cast<uint16_t>(elf_header[18] | (elf_header[19] << 8));
+  constexpr uint16_t kMachineX86_64 = 62;
+  constexpr uint16_t kMachineAarch64 = 183;
+  if (machine == kMachineX86_64) {
+#if defined(__x86_64__)
+    // The APK supplies x86_64 ELF; the same-ABI Android backend executes it
+    // while JNI_OnLoad/RegisterNatives still use VM-owned JNI tables.
+    return LoadNativeLibrary(env, path, class_loader, nullptr, error_msg);
+#else
+    *error_msg = "nativevm: x86_64 ELF requires an x86_64 Android build: " +
+                 path;
+    return false;
+#endif
+  }
+  if (machine != kMachineAarch64) {
+    *error_msg = "nativevm: unsupported ELF machine " +
+                 std::to_string(machine) + ": " + path;
+    return false;
+  }
   if (SharedLibrary* library = Find(path)) {
     if (library->class_loader != class_loader) {
       *error_msg = "guest native library class loader mismatch: " + path;

@@ -2469,10 +2469,15 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
   rec.ok = true;
   if (library != nullptr && library->on_load_called &&
       library->on_load_version != 0) {
-    rec.detail = "guest native VM ok, JNI_OnLoad version=" +
+    rec.detail = std::string(library->guest_native ? "guest native VM" :
+                             "host ABI native backend") +
+                 " ok, JNI_OnLoad version=" +
                  std::to_string(library->on_load_version) + " ok";
   } else {
-    rec.detail = "guest native VM ok, no JNI_OnLoad";
+    rec.detail = std::string(library != nullptr && library->guest_native
+                                 ? "guest native VM"
+                                 : "host ABI native backend") +
+                 " ok, no JNI_OnLoad";
   }
   rec.detail += ", registered natives now " +
                 std::to_string(CountRegisteredNatives(ctx->state->linker));

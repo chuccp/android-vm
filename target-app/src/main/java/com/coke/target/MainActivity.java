@@ -78,6 +78,9 @@ import android.view.animation.AnimationUtils;
 import android.view.animation.LayoutAnimationController;
 import android.view.animation.PathInterpolator;
 
+import com.coke.vm.HardenedNativeFixture;
+import com.coke.vm.HardenedNativeLoader;
+
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.fragment.app.FragmentActivity;
@@ -206,6 +209,7 @@ public final class MainActivity extends FragmentActivity {
         wireAdvancedWidgets();
         wireLoadingAnimation();
         wireAnimatorApis();
+        wireNativeAbiStatus();
         mainHandler = new Handler(Looper.getMainLooper());
         dynamicBadge = new TextView(this);
         dynamicBadge.setText("Dynamic guest badge");
@@ -407,7 +411,8 @@ public final class MainActivity extends FragmentActivity {
                 getString(R.string.section_media), drawer);
         wireSectionMenuItem(R.id.runtime_menu_status, R.id.runtime_section_status,
                 getString(R.string.section_status), drawer);
-        updateMenuSelection(R.id.runtime_menu_basics);
+        showSection(R.id.runtime_section_status, getString(R.string.section_status));
+        updateMenuSelection(R.id.runtime_menu_status);
     }
 
     private static final int[] MENU_ITEM_IDS = {
@@ -428,6 +433,9 @@ public final class MainActivity extends FragmentActivity {
         TextView item = (TextView) findViewById(menuId);
         if (item == null) {
             return;
+        }
+        if (menuId == R.id.runtime_menu_animation) {
+            item.setContentDescription("SECTION_ANIMATION");
         }
         item.setOnClickListener(view -> {
             showSection(sectionId, title);
@@ -486,9 +494,6 @@ public final class MainActivity extends FragmentActivity {
         if (content instanceof android.widget.ScrollView) {
             ((android.widget.ScrollView) content).scrollTo(0, 0);
         }
-        if (sectionId == R.id.runtime_section_animation) {
-            showLoadingDots();
-        }
     }
 
     private void wireLoadingAnimation() {
@@ -504,6 +509,7 @@ public final class MainActivity extends FragmentActivity {
         }
         // Keep the accessibility-state fixture in the visible loading row so host
         // UI tests do not depend on the animation status being scrolled into view.
+        showButton.setContentDescription("SHOW_LOADING_DOTS");
         loadingStatusView.setContentDescription("VM accessibility status");
         loadingStatusView.setSelected(true);
         loadingStatusView.setEnabled(false);
@@ -816,6 +822,29 @@ public final class MainActivity extends FragmentActivity {
                     animatorApiStatus.setText("LAYOUT ANIMATION COMPLETE transition="
                             + retained), 700L);
         });
+    }
+
+    private void wireNativeAbiStatus() {
+        TextView nativeAbiStatus =
+                (TextView) findViewById(R.id.runtime_native_abi_status);
+        if (nativeAbiStatus == null) {
+            return;
+        }
+        String abi = Build.SUPPORTED_ABIS.length > 0
+                ? Build.SUPPORTED_ABIS[0] : "unknown";
+        nativeAbiStatus.setText(abi + " · loading");
+        new Thread(() -> {
+            try {
+                int registered = HardenedNativeLoader.loadAndRegister();
+                int mixed = HardenedNativeFixture.probeMixed();
+                String result = abi + " · NATIVE ABI COMPLETE"
+                        + " · register=" + registered + " · probe=" + mixed;
+                runOnUiThread(() -> nativeAbiStatus.setText(result));
+            } catch (Throwable error) {
+                String result = abi + " · NATIVE ABI FAILED · " + error;
+                runOnUiThread(() -> nativeAbiStatus.setText(result));
+            }
+        }, "guest-native-abi-status").start();
     }
 
     private void runAdvancedAnimation(View target, TextView status) {
@@ -1636,6 +1665,10 @@ public final class MainActivity extends FragmentActivity {
         RuntimeLifecycleApp.lifecycleLog += "activity.onResume;";
         Log.i("DexVmTargetLifecycle", "activity.onResume");
         if (statusView != null) statusView.setText(R.string.status_resumed);
+        if (findViewById(R.id.runtime_toolbar) != null) {
+            showSection(R.id.runtime_section_status, getString(R.string.section_status));
+            updateMenuSelection(R.id.runtime_menu_status);
+        }
     }
 
     @Override

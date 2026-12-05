@@ -54,6 +54,8 @@ fixture 方法并断言其返回的**哨兵 int**（VM 少实现一个语义就�
 ### Native 兼容测试 .so（CMake/NDK，C++20，x86_64 + arm64-v8a）
 
 - `libhardened_payload.so`：`__attribute__((constructor))` cookie、导出 `hp_mix_7f` / `hp_alive_7f`（跨库活性/完整性）
+- x86_64 设备从 APK 选择 `lib/x86_64` 并经同 ABI Android native backend 执行；
+  arm64 设备从 `lib/arm64-v8a` 进入自研 ELF loader/AArch64 CPU。
 - `libhardened_fixture.so`：构建产物带 payload/log/dl 的 DT_NEEDED；设备运行时由
   Guest 模块图和自研 ELF loader 解析，不使用宿主 linker；
   constructor 初始化、`/proc/self/status` 与进程身份读取、滚动 XOR 字符串解码、
@@ -69,9 +71,9 @@ fixture 方法并断言其返回的**哨兵 int**（VM 少实现一个语义就�
   packed RELA：
   `a(I)I` 跨库混合、`b()Ljava/lang/String;`="vm-hardened-so"、`c()I` dladdr+pid 键、`d([B)[B` 滚动 XOR+数组 JNI 拷贝+空指针 ThrowNew、
   `e()V` ThrowNew(`IllegalArgumentException`,"hardened-native-failure")、`f()I` 跨库完整性、`g()I` JNI 上调 Java 静态回调(0x4f21)
-- 注意：**target-app 的 Java 侧没有 `System.loadLibrary`**——加载测试面属于 host/VM 侧
-  （设备路径为自研 Guest ELF loader + Guest CPU 执行 `JNI_OnLoad`），.so 从
-  APK `lib/arm64-v8a/` 提取
+- 注意：**target-app 的 Java 侧没有 `System.loadLibrary`**——加载测试面属于 host/VM 侧。
+  arm64 设备从 APK `lib/arm64-v8a/` 提取并进入自研 Guest VM；x86_64 设备从
+  `lib/x86_64/` 提取并进入同 ABI Android native backend
 
 ### 三方库（依赖面 = VM 内 classpath/链接测试面）
 

@@ -890,6 +890,7 @@
                         android:text="ANIMATOR API READY"
                         android:textColor="@color/runtime_accent"
                         android:textSize="14sp" />
+
                 </LinearLayout>
 
                 <!-- Lists & grids -->
@@ -1204,35 +1205,133 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="@string/section_status"
-                        android:textColor="@color/runtime_accent"
-                        android:textSize="18sp" />
+                        android:textColor="@color/runtime_title"
+                        android:textSize="22sp"
+                        android:textStyle="bold" />
 
                     <TextView
-                        android:id="@+id/runtime_thread_status"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="@dimen/runtime_gap"
-                        android:text="@string/thread_pending"
-                        android:textColor="@color/runtime_accent"
-                        android:textSize="@dimen/runtime_body_size" />
-
-                    <TextView
-                        android:id="@+id/runtime_io_status"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="@string/io_pending"
-                        android:textColor="@color/runtime_accent"
-                        android:textSize="@dimen/runtime_body_size" />
-
-                    <TextView
-                        android:id="@+id/runtime_capability_status"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="@string/capability_pending"
-                        android:textColor="@color/runtime_accent"
-                        android:textSize="@dimen/runtime_body_size" />
+                        android:layout_marginTop="2dp"
+                        android:text="@string/status_subtitle"
+                        android:textColor="@color/runtime_body"
+                        android:textSize="13sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:background="#FFF0F7F4"
+                        android:orientation="vertical"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/status_native_label"
+                            android:textColor="@color/runtime_accent"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/runtime_native_abi_status"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:lineSpacingExtra="2dp"
+                            android:text="@string/animation_native_abi_status"
+                            android:textColor="@color/runtime_title"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:baselineAligned="false"
+                        android:orientation="horizontal">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:background="#FFF6F9F8"
+                            android:orientation="vertical"
+                            android:padding="14dp">
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/status_thread_label"
+                                android:textColor="@color/runtime_accent"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/runtime_thread_status"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="6dp"
+                                android:text="@string/thread_pending"
+                                android:textColor="@color/runtime_title"
+                                android:textSize="15sp" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:layout_weight="1"
+                            android:background="#FFF6F9F8"
+                            android:orientation="vertical"
+                            android:padding="14dp">
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/status_io_label"
+                                android:textColor="@color/runtime_accent"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/runtime_io_status"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="6dp"
+                                android:text="@string/io_pending"
+                                android:textColor="@color/runtime_title"
+                                android:textSize="15sp" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:background="#FFF6F9F8"
+                        android:orientation="vertical"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/status_android_label"
+                            android:textColor="@color/runtime_accent"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/runtime_capability_status"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:lineSpacingExtra="2dp"
+                            android:text="@string/capability_pending"
+                            android:textColor="@color/runtime_title"
+                            android:textSize="14sp" />
+                    </LinearLayout>
 
                     <LinearLayout
                         android:id="@+id/runtime_panel_slot"

@@ -27,6 +27,7 @@
     <string name="animation_insets_status">INSETS API READY</string>
     <string name="animation_advanced_status">ADVANCED ANIMATION READY</string>
     <string name="animation_advanced_action">RUN ADVANCED ANIMATION</string>
+    <string name="animation_native_abi_status">NATIVE ABI READY</string>
     <string name="animation_path_status">PATH API READY</string>
     <string name="animation_target">ANIMATOR TARGET</string>
     <string name="animation_object">ObjectAnimator</string>
@@ -88,6 +89,11 @@
     <string name="section_network">Network</string>
     <string name="section_media">Media</string>
     <string name="section_status">Runtime status</string>
+    <string name="status_subtitle">Live guest execution snapshot</string>
+    <string name="status_native_label">NATIVE / ABI</string>
+    <string name="status_thread_label">GUEST THREAD</string>
+    <string name="status_io_label">GUEST I/O</string>
+    <string name="status_android_label">ANDROID APIS</string>
     <string name="label_seekbar">SeekBar</string>
     <string name="label_ratingbar">RatingBar</string>
     <string name="label_datepicker">DatePicker</string>

@@ -1,33 +1,35 @@
 # Guest Native Machine VM 主实施计划
 
-> 状态：独立测试 APK 的设备路径已闭环；Guest DEX、AArch64 ELF、CPU 与 JNI
-> 均进入自研运行时，已删除解释器全局 Hook。  
+> 状态：独立测试 APK 的设备路径已闭环；Guest DEX、AArch64 ELF/CPU/JNI 进入
+> 自研运行时，x86_64 Android 构建使用同 ABI native backend；已删除解释器全局
+> Hook。
 > 日期：2026-12-05
 > 当前实施与回归矩阵：[current-status.md](current-status.md)
 > 下一阶段完整平台实施：[nativevm-full-runtime-implementation.md](nativevm-full-runtime-implementation.md)
 > 详细技术规格：[guest-native-machine-vm-reference.md](guest-native-machine-vm-reference.md)  
-> 目标：Guest DEX 由自研 DEX VM 执行，Guest ELF `.so` 由自研 Native Machine
-> 装载并执行；不借宿主 ART、宿主 Guest-SO linker 或宿主 CPU 直接执行 Guest
-> 原始机器码。
+> 目标：Guest DEX 由自研 DEX VM 执行；arm64 Guest ELF 由自研 Native Machine
+> 装载并执行；x86_64 构建选择 APK 内同 ABI ELF 并进入 Android native backend。
+> 不做 arm64 ↔ x86_64 跨 ABI 回退。
 
 ## 0. 当前代码基线
 
-独立测试 APK 的设备路径已经闭环：`System.loadLibrary` 提取 APK 内 `.so` 后交给
-Guest ELF loader，`JNI_OnLoad` 和注册方法均由 Guest CPU 执行。旧宿主 loader
-仅保留给宿主 JNI ABI 测试，不参与设备 Guest native 执行。
+独立测试 APK 的设备路径已经闭环：`System.loadLibrary` 按设备 ABI 提取 APK
+内 `.so`。arm64 产物进入 Guest ELF loader/AArch64 CPU；x86_64 产物进入同 ABI
+Android native backend。两条路径都使用 VM 的 JNIEnvExt/JavaVMExt 完成
+`JNI_OnLoad` 和 `RegisterNatives`。
 
 | 位置 | 当前事实 |
 | --- | --- |
 | `core/vm_types.h::VMethod` | Guest native 入口以 `guest_native_pc` 和 module generation 保存 |
-| `jni/native_manager` | 设备调用 `LoadGuestNativeLibrary`；失败不回退宿主加载 |
+| `jni/native_manager` | arm64 进入 `LoadGuestNativeLibrary`；x86_64 进入同 ABI backend；无跨 ABI 回退 |
 | `jni/guest_native_jni_runtime` | Guest JNIEnv/JavaVM、`JNI_OnLoad`、`RegisterNatives` 和方法调用 |
 | `nativevm/` | Guest VA、AArch64 ELF、CPU、libc/JNI thunk 与模块图 |
-| Native bridge/loader | APK `.so` 提取后直接进入 Guest Native VM，不再 `dlopen(RTLD_GLOBAL)` |
+| Native bridge/loader | 按设备 ABI 选择 APK `.so` 并进入对应 backend |
 | DEX VM/JNI/UI/Service | 复用 Guest 对象、ClassLinker、UI bridge 和 capability bridge |
 
 当前仓库已有自己的 DEX 解释器、JNI handle table、ClassLinker 和 Guest object
-模型，这些是 Native VM 的优势。Native VM 复用 Guest 对象和 JNI 语义，但不复用
-宿主的 Guest `.so` 执行方式。
+模型，这些是 Native VM 的优势。arm64 路径复用 Guest 对象和 JNI 语义；x86_64
+路径复用同一 JNI 表面，但不进行跨 ABI 执行。
 
 ### 0.1 保证分级
 
@@ -274,11 +276,12 @@ Guest libc shim or SVC
 
 ## 5. 第一阶段范围
 
-当前范围只承诺 AArch64 和现有 hardened fixture，不承诺所有商业 APK。
+当前范围承诺 AArch64 Guest VM 和 x86_64 同 ABI backend 上的现有 fixture，
+不承诺所有商业 APK。
 
 | 能力 | 当前范围 |
 | --- | --- |
-| ABI | arm64-v8a |
+| ABI | arm64-v8a Guest VM；x86_64 同 ABI Android backend |
 | ELF | ET_DYN、PT_LOAD、RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64 |
 | CPU | 核心整数、分支、load/store、常用 SIMD/atomic |
 | JNI | JNI_OnLoad、RegisterNatives、当前 fixture a-g 所需 API |
@@ -499,7 +502,8 @@ tools/nativevm_tests.sh
 
 当前限制：
 
-- 支持 arm64-v8a Guest ELF；x86_64 Guest 尚未实现；
+- arm64-v8a 使用自研 Guest ELF loader/AArch64 CPU；x86_64 使用同 ABI Android
+  native backend；
 - Bionic、pthread、TLS 已接入常用面，但不是完整 Bionic；
 - 未识别 A64 指令会明确失败，尚不能覆盖任意商业 native；
 - Guest JNI 表覆盖 target fixture 所需子集，不是完整 JNI API；
@@ -977,11 +981,11 @@ P1 和 P2 均已落地：
 - JNI handle 在 Guest 侧的 token 编码；
 - libc++ 是源码移植、ABI shim 还是 Guest native library；
 - 解释器 trace 的默认采样率；
-- x86_64 backend 的引入时间。
+- x86_64 更多 native 边界和 libc/JNI 覆盖。
 
 ### 暂不支持
 
-- x86_64 Guest ELF；
+- arm64 设备跨 ABI 执行 x86_64 Guest ELF；
 - 真实 TEE/attestation；
 - 未实现 Android 系统服务；
 - 任意 `fork/exec`；

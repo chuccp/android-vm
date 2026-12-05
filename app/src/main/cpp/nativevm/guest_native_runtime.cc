@@ -2530,7 +2530,11 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     uint64_t out = cpu.ReadX(1);
     const char* value = "";
     if (key == "ro.build.version.sdk") value = "37";
+#if defined(__x86_64__)
+    if (key == "ro.product.cpu.abi") value = "x86_64";
+#elif defined(__aarch64__)
     if (key == "ro.product.cpu.abi") value = "arm64-v8a";
+#endif
     const size_t length = std::strlen(value);
     if (out != 0 && !address_space_.Write(out, value, length + 1)) {
       if (error != nullptr) *error = "nativevm: property output fault";

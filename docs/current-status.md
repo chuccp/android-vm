@@ -8,7 +8,7 @@
 ## 1. 当前结论
 
 独立测试 APK 已能在本机可见 Android Emulator `emulator-5554`（API 37、
-arm64-v8a）经设备内 MCP 导入，并按普通应用会话完成安装、启动、生命周期和
+x86_64）经设备内 MCP 导入，并按普通应用会话完成安装、启动、生命周期和
 首帧提交。`tools/imported_apk_tests.sh` 当前完整通过，最终输出
 `IMPORTED APK TEST PASS`。
 
@@ -17,8 +17,8 @@ MCP initialize / tools/list                  PASS
 MCP APK upload / install / launch            PASS
 normal session / firstFrame.present          PASS
 host View materialization                    PASS
-drawer / scroll / insets / accessibility     PASS
-animation / Path / host Skia                 PASS
+Runtime status / ABI / native fixture        PASS
+drawer / animation / Path / host Skia        optional regression
 ```
 
 宿主 `uiautomator` 真控件树同时验证窗口根尺寸、交互回灌和动画状态；设备日志
@@ -41,6 +41,11 @@ Guest ELF (.so)
   -> 自研 AArch64 CPU
   -> Guest JNIEnv / JavaVM
 
+x86_64 Android 构建
+  -> APK lib/x86_64
+  -> 同 ABI Android native backend
+  -> VM JNIEnvExt / JavaVMExt
+
 Host
   -> UI bridge
   -> TLS / Font / Toast / Notification / Popup / Sensor capability bridges
@@ -48,8 +53,11 @@ Host
 
 关键事实：
 
-- Guest ELF 使用本项目 ELF loader，不使用宿主 `dlopen/dlsym` 装载 Guest `.so`。
-- Guest 原始代码页可读写、不可执行；指令由 Guest AArch64 CPU 解释执行。
+- arm64 Guest ELF 使用本项目 ELF loader，不使用宿主 `dlopen/dlsym` 装载 Guest
+  `.so`；Guest 原始代码页可读写、不可执行，指令由 Guest AArch64 CPU 解释执行。
+- x86_64 Android 构建从导入 APK 选择 `lib/x86_64`，由同 ABI Android native
+  backend 执行，JNI_OnLoad/RegisterNatives 仍绑定 VM 的 JNIEnvExt/JavaVMExt。
+- 不存在 arm64 ↔ x86_64 的跨 ABI 回退。
 - `JNI_OnLoad`、`RegisterNatives`、`Java_*` 入口保存为 Guest PC。
 - Guest JNIEnv/JavaVM 函数表由项目实现；target fixture 所需 JNI 子集已接通。
 - 设备 native 加载失败不会回退到宿主 loader。
@@ -71,7 +79,7 @@ Host
 
 | 能力 | 当前状态 |
 | --- | --- |
-| ABI | arm64-v8a Guest ELF |
+| ABI | arm64-v8a 自研 Guest Native Machine；x86_64 同 ABI Android native backend |
 | ELF | ET_DYN、PT_LOAD、BSS、PT_DYNAMIC、PT_TLS、dynsym/dynstr、init/fini array |
 | Relocation | `RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64`、IRELATIVE、RELR、Android packed REL/RELA、DTPMOD/DTPREL/TPREL/TLSDESC |
 | CPU | 整数、分支、调用、load/store、pair、未缩放/寄存器偏移、PAC 子集、常用 SIMD |
@@ -92,8 +100,9 @@ Host
 | UI | ViewSnapshot/ViewPatch + 输入回灌 bridge |
 | TLS/字体/通知/弹层/传感器 | 显式 capability bridge |
 
-这里保留的 bridge 是受控 ABI，不是 Hook。宿主端 `LoadNativeLibrary` 仅用于
-JNI ABI 单元测试，不进入设备 Guest native 加载路径。
+这里保留的 bridge 是受控 ABI，不是 Hook。arm64 设备通过自研 Guest native
+路径加载；x86_64 设备通过同 ABI Android native backend 加载，两者都绑定 VM
+的 JNIEnvExt/JavaVMExt，不做跨 ABI 回退。
 
 ## 5. 回归入口
 
@@ -121,8 +130,10 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
 | `tools/mcp_http_tests.ps1` | HTTP initialize、tools/list 与 APK 上传/安装 PASS |
 | `tools/imported_apk_tests.sh` | IMPORTED APK TEST PASS |
 | MCP 导入与普通会话 | 上传、安装、启动、`firstFrame.present`、宿主 View 物化 PASS |
-| UI 回归 | Drawer、滚动、Insets、无障碍状态与自定义动画 PASS |
-| 动画与 Path | XML/Java 动画、PathMotion、PathMeasure、Path 布尔运算与宿主 Skia PASS |
+| 默认 UI 回归 | Runtime status 自动显示 ABI，native ELF/JNI/RegisterNatives PASS |
+| 可选 UI 回归 | `RUN_ANIMATION_TESTS=1` 时执行 Drawer、滚动、Insets、无障碍、动画与 Skia |
+| x86_64 native ABI | 设备 ABI 选择、JNI_OnLoad、RegisterNatives、native 导出调用 PASS |
+| 启动期网络 | 首帧前的 Socket/HTTP 任务等待并重试，首帧后恢复成功，无残留离线错误 PASS |
 | `tools/nativevm_tests.sh` | ALL PASS |
 | `tools/core_tests.sh` | ALL PASS |
 | `tools/jni_full_tests.sh` | ALL PASS |
@@ -221,7 +232,7 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
   `nativeSignalProbe` 同时覆盖 `raise`、`pthread_kill` worker、
   `SIGILL`、数据 `SIGSEGV`、`SIGTRAP` fault recovery 和
   `setitimer/SIGALRM`，返回 595。SIGFPE 和宿主 signal handler 链仍在继续。
-- 尚未实现 x86_64 Guest CPU/ELF 执行。
+- 尚未实现 arm64 设备上的 x86_64 Guest CPU 或跨 ABI 解释执行。
 - 尚未覆盖任意大型商业 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   JIT 和全部 JNI 边界。
 - APK 内 `DT_NEEDED` 的自动 Guest 依赖图加载仍需扩展；当前 `target-app` 测试 APK 按

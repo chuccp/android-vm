@@ -11,6 +11,8 @@ import java.net.Socket;
  * native cooperative scheduler.
  */
 public final class RuntimeSocketTask implements Runnable {
+    private static final int RETRY_LIMIT = 100;
+    private static final long RETRY_DELAY_MS = 100L;
     private static volatile int port;
 
     private final RuntimePanel target;
@@ -47,13 +49,30 @@ public final class RuntimeSocketTask implements Runnable {
     }
 
     private void runClient() throws IOException {
-        while (port == 0) {
-            Thread.yield();
+        target.updateSocketStatus("Guest socket: waiting for boot");
+        IOException lastFailure = null;
+        for (int attempt = 0; attempt < RETRY_LIMIT; attempt++) {
+            while (port == 0) {
+                Thread.yield();
+            }
+            try (Socket client = new Socket("127.0.0.1", port);
+                 OutputStream output = client.getOutputStream()) {
+                output.write(0x5A);
+                return;
+            } catch (IOException failure) {
+                lastFailure = failure;
+                target.updateSocketStatus(
+                        "Guest socket: retrying " + failure.getMessage());
+            }
+            try {
+                Thread.sleep(RETRY_DELAY_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("socket retry interrupted", interrupted);
+            }
         }
-        Socket client = new Socket("127.0.0.1", port);
-        OutputStream output = client.getOutputStream();
-        output.write(0x5A);
-        output.close();
-        client.close();
+        throw lastFailure != null
+                ? lastFailure
+                : new IOException("socket retry limit reached");
     }
 }

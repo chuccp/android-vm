@@ -17,6 +17,9 @@
 > P4 signal 基础路径和 P5 解释器 SMC 已接入。AArch64 JIT 尚未实现。
 > APK 导入统一经设备内 HTTP MCP，普通会话、UI/动画/Skia 和 native fixture
 > 通过 `tools/imported_apk_tests.sh` 回归。
+> x86_64 Android 构建从 APK `lib/x86_64` 选择 native 库，进入同 ABI Android
+> native backend；arm64 构建继续使用自研 ELF loader/AArch64 CPU。不存在
+> arm64 ↔ x86_64 跨 ABI 回退。
 > 日期：2026-12-05
 > 当前基线：[current-status.md](current-status.md)  
 > 目标：在现有 Guest Native VM 上实现完整 Bionic ABI、pthread/TLS、
@@ -25,7 +28,8 @@
 
 ## 1. 目标定义
 
-本阶段完成后，target APK 中的 arm64 native 库应满足：
+本阶段完成后，target APK 中的 arm64 native 库应满足（x86_64 同 ABI backend
+单独验证 ABI 选择、JNI_OnLoad、RegisterNatives 和 native 导出调用）：
 
 1. 不依赖宿主 ART、宿主 Guest-SO linker 或宿主 CPU 直接执行 Guest 原始代码。
 2. Bionic 公开 ABI 在定义的 Android API 矩阵内完整可用，系统调用和错误语义一致。
@@ -1255,8 +1259,8 @@ target-app/src/main/cpp/
   hardened_smc.cpp
 ```
 
-CMake 必须生成 arm64-v8a probe `.so` 并打入 APK；x86_64 产物只用于普通
-设备/构建兼容，不由当前 Guest Native VM 执行。
+CMake 必须生成 arm64-v8a 与 x86_64 probe `.so` 并打入 APK。arm64 产物进入
+Guest Native VM；x86_64 产物在 x86_64 Android 构建中进入同 ABI backend。
 
 每个 probe 返回 64-bit 结果位图：
 
