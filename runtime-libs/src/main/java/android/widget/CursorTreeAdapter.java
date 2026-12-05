@@ -161,8 +161,16 @@ public abstract class CursorTreeAdapter extends BaseExpandableListAdapter implem
 
     public void changeCursor(Cursor cursor) { setGroupCursor(cursor); }
     public Cursor getCursor() { return mGroupCursor; }
-    public CharSequence convertToString(Cursor cursor) {
+    public String convertToString(Cursor cursor) {
         return cursor == null ? "" : cursor.toString();
+    }
+
+    @Override public void notifyDataSetChanged() {
+        super.notifyDataSetChanged();
+    }
+
+    @Override public void notifyDataSetInvalidated() {
+        super.notifyDataSetInvalidated();
     }
 
     public void notifyDataSetChanged(boolean releaseCursors) {

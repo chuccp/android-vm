@@ -1,9 +1,12 @@
 package android.widget;
 
 import android.content.Context;
+import android.os.Bundle;
+import android.os.Parcelable;
 import android.util.AttributeSet;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.autofill.AutofillValue;
 
 /** Shared adapter and selection implementation for Spinner and Gallery. */
 public abstract class AbsSpinner extends AdapterView<SpinnerAdapter> {
@@ -111,4 +114,39 @@ public abstract class AbsSpinner extends AdapterView<SpinnerAdapter> {
     }
 
     @Override public CharSequence getAccessibilityClassName() { return AbsSpinner.class.getName(); }
+
+    @Override public void requestLayout() {
+        super.requestLayout();
+    }
+
+    @Override public Parcelable onSaveInstanceState() {
+        Bundle state = new Bundle();
+        state.putParcelable("superState", super.onSaveInstanceState());
+        state.putInt("selectedPosition", mSpinnerSelectedPosition);
+        state.putLong("selectedRowId", mSpinnerSelectedRowId);
+        return state;
+    }
+
+    @Override public void onRestoreInstanceState(Parcelable state) {
+        if (state instanceof Bundle) {
+            Bundle bundle = (Bundle) state;
+            mSpinnerSelectedPosition = bundle.getInt("selectedPosition", -1);
+            mSpinnerSelectedRowId = bundle.getLong("selectedRowId", -1L);
+            super.onRestoreInstanceState(bundle.getParcelable("superState"));
+            return;
+        }
+        super.onRestoreInstanceState(state);
+    }
+
+    @Override public int getAutofillType() {
+        return 3;  // AutofillManager.AUTOFILL_TYPE_LIST
+    }
+
+    @Override public AutofillValue getAutofillValue() {
+        return AutofillValue.forList(Math.max(0, mSpinnerSelectedPosition));
+    }
+
+    @Override public void autofill(AutofillValue value) {
+        if (value != null && value.isList()) setSelection(value.getListValue());
+    }
 }

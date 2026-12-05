@@ -103,4 +103,15 @@ public class Gallery extends AbsSpinner implements GestureDetector.OnGestureList
         return true;
     }
     protected android.view.ContextMenu.ContextMenuInfo getContextMenuInfo() { return null; }
+
+    @Override public boolean showContextMenu() { return super.showContextMenu(); }
+    @Override public boolean showContextMenu(float x, float y) {
+        return super.showContextMenu(x, y);
+    }
+    @Override public boolean showContextMenuForChild(View originalView) {
+        return super.showContextMenuForChild(originalView);
+    }
+    @Override public boolean showContextMenuForChild(View originalView, float x, float y) {
+        return super.showContextMenuForChild(originalView, x, y);
+    }
 }

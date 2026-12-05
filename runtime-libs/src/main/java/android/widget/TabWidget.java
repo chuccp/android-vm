@@ -85,5 +85,9 @@ public class TabWidget extends LinearLayout implements View.OnFocusChangeListene
         mRightStrip = getContext().getResources().getDrawable(resId, getContext().getTheme());
     }
     public void setStripEnabled(boolean enabled) { mStripEnabled = enabled; invalidate(); }
+    @Override public void setEnabled(boolean enabled) {
+        super.setEnabled(enabled);
+        for (int i = 0; i < getTabCount(); i++) getChildTabViewAt(i).setEnabled(enabled);
+    }
     @Override public void removeAllViews() { super.removeAllViews(); mCurrentTab = -1; }
 }

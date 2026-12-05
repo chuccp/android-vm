@@ -41,6 +41,19 @@ public abstract class SimpleCursorTreeAdapter extends ResourceCursorTreeAdapter 
     }
 
     public SimpleCursorTreeAdapter(Context context, Cursor cursor,
+                                   int collapsedGroupLayout, int expandedGroupLayout,
+                                   String[] groupFrom, int[] groupTo,
+                                   int childLayout,
+                                   String[] childFrom, int[] childTo) {
+        super(context, cursor, collapsedGroupLayout, expandedGroupLayout,
+                childLayout, childLayout);
+        mGroupFrom = groupFrom;
+        mGroupTo = groupTo;
+        mChildFrom = childFrom;
+        mChildTo = childTo;
+    }
+
+    public SimpleCursorTreeAdapter(Context context, Cursor cursor,
                                    int groupLayout, String[] groupFrom, int[] groupTo,
                                    int childLayout, String[] childFrom, int[] childTo) {
         super(context, cursor, groupLayout, childLayout);

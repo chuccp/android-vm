@@ -66,6 +66,7 @@ public class SlidingDrawer extends ViewGroup {
     public void close() { setProgress(0f); }
     public void animateOpen() { animateTo(1f); }
     public void animateClose() { animateTo(0f); }
+    public void animateToggle() { if (mOpened) animateClose(); else animateOpen(); }
 
     private void animateTo(float target) {
         if (mLocked || mAnimating || target == mProgress) return;

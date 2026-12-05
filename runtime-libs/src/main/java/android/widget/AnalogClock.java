@@ -19,6 +19,7 @@ public class AnalogClock extends View {
     private final Calendar calendar = Calendar.getInstance();
     private TimeZone timeZone = TimeZone.getDefault();
     private long lastDrawMinute = -1L;
+    private boolean visibilityAggregated = true;
     private android.graphics.BlendMode dialBlendMode;
     private android.graphics.BlendMode hourHandBlendMode;
     private android.graphics.BlendMode minuteHandBlendMode;
@@ -120,7 +121,13 @@ public class AnalogClock extends View {
 
     private void scheduleTick() {
         removeCallbacks(tick);
-        postDelayed(tick, 1000L);
+        if (visibilityAggregated) postDelayed(tick, 1000L);
+    }
+
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        visibilityAggregated = visible;
+        if (visible) scheduleTick(); else removeCallbacks(tick);
     }
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {

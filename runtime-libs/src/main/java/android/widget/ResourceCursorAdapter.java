@@ -11,6 +11,7 @@ public abstract class ResourceCursorAdapter extends CursorAdapter {
     private int mDropDownLayout;
     private int mLayout;
     private LayoutInflater mInflater;
+    private android.content.res.Resources.Theme mDropDownTheme;
 
     public ResourceCursorAdapter(Context context, int layout, Cursor c) {
         super(context, c);
@@ -43,4 +44,10 @@ public abstract class ResourceCursorAdapter extends CursorAdapter {
 
     public void setViewResource(int layout) { mLayout = layout; }
     public void setDropDownViewResource(int dropDownLayout) { mDropDownLayout = dropDownLayout; }
+    public void setDropDownViewTheme(android.content.res.Resources.Theme theme) {
+        mDropDownTheme = theme;
+    }
+    public android.content.res.Resources.Theme getDropDownViewTheme() {
+        return mDropDownTheme;
+    }
 }

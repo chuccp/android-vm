@@ -68,6 +68,11 @@ public class ActionMenuView extends LinearLayout {
 
     public void onConfigurationChanged(Configuration newConfig) { requestLayout(); }
 
+    @Override public void onDetachedFromWindow() {
+        hideOverflowMenu();
+        super.onDetachedFromWindow();
+    }
+
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         int width = MeasureSpec.getSize(widthSpec);
         int height = getSuggestedMinimumHeight();

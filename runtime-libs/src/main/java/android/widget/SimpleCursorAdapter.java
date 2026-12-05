@@ -73,6 +73,9 @@ public class SimpleCursorAdapter extends ResourceCursorAdapter {
 
     public ViewBinder getViewBinder() { return mViewBinder; }
     public void setViewBinder(ViewBinder binder) { mViewBinder = binder; }
+    @Override public Cursor swapCursor(Cursor newCursor) {
+        return super.swapCursor(newCursor);
+    }
     public CursorToStringConverter getCursorToStringConverter() {
         return mCursorToStringConverter;
     }
