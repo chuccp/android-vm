@@ -226,6 +226,12 @@ if ! "$ADB_BIN" devices | grep -Eq "^${DEVICE_SERIAL}[[:space:]]+device$"; then
   echo "imported_apk_tests: device $DEVICE_SERIAL is not ready" >&2
   exit 1
 fi
+
+"$ADB_BIN" -s "$DEVICE_SERIAL" shell setprop debug.dexvm.viewtree 1
+cleanup_viewtree_logging() {
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell setprop debug.dexvm.viewtree 0 >/dev/null 2>&1 || true
+}
+trap cleanup_viewtree_logging EXIT
 DEVICE_ABI="$("$ADB_BIN" -s "$DEVICE_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
 
 echo "==== install host and clear imported apps ===="
@@ -342,6 +348,11 @@ if dump_ui | grep -Fq "SDK WIDGETS" ||
   exit 1
 fi
 echo "PASS: Runtime status contains runtime state only"
+if dump_ui | grep -Fq 'text="Selection"'; then
+  echo "imported_apk_tests: DrawerLayout was unexpectedly open on the first frame" >&2
+  exit 1
+fi
+echo "PASS: DrawerLayout starts closed on the first frame"
 HAMBURGER_BOUNDS="$(bounds_for_class android.widget.ImageButton | head -1)"
 if [ -z "$HAMBURGER_BOUNDS" ]; then
   echo "imported_apk_tests: section menu button missing" >&2

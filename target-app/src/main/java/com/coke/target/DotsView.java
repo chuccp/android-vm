@@ -63,7 +63,13 @@ final class DotsView extends View implements ValueAnimator.AnimatorUpdateListene
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        start();
+        // LoadingIndicatorView starts hidden. A hidden parent must not start an
+        // infinite animator merely because its child became attached.
+        if (isShown()) {
+            start();
+        } else {
+            stop();
+        }
     }
 
     @Override

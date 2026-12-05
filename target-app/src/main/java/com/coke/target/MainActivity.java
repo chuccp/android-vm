@@ -569,6 +569,7 @@ public final class MainActivity extends FragmentActivity {
                     getString(R.string.loading_weather));
         });
         hideButton.setOnClickListener(view -> hideLoadingDots());
+        hideLoadingDots();
     }
 
     private void showLoadingDots() {
@@ -1797,6 +1798,12 @@ public final class MainActivity extends FragmentActivity {
         RuntimeLifecycleApp.lifecycleLog += "activity.onResume;";
         Log.i("DexVmTargetLifecycle", "activity.onResume");
         if (statusView != null) statusView.setText(R.string.status_resumed);
+        androidx.drawerlayout.widget.DrawerLayout drawer =
+                (androidx.drawerlayout.widget.DrawerLayout) findViewById(
+                        R.id.runtime_drawer_layout);
+        if (drawer != null && drawer.isDrawerOpen(Gravity.START)) {
+            drawer.closeDrawer(Gravity.START);
+        }
         if (findViewById(R.id.runtime_toolbar) != null) {
             showSection(R.id.runtime_section_status, getString(R.string.section_status));
             updateMenuSelection(R.id.runtime_menu_status);

@@ -51,6 +51,7 @@ final class LoadingIndicatorView extends LinearLayout {
         }
 
         dots = new DotsView(context);
+        dots.setVisibility(View.GONE);
         dots.setStyle(messageStyle ? 12 : 7, messageStyle ? 7 : 4,
                 messageStyle ? 0xFF13866F : 0xFF697587);
         addView(dots, new LinearLayout.LayoutParams(
@@ -69,6 +70,7 @@ final class LoadingIndicatorView extends LinearLayout {
 
     void show(String text) {
         setVisibility(View.VISIBLE);
+        dots.setVisibility(View.VISIBLE);
         pendingLabel = null;
         handler.removeCallbacks(drainPendingLabel);
         setLabelNow(text);
@@ -90,6 +92,7 @@ final class LoadingIndicatorView extends LinearLayout {
         pendingLabel = null;
         handler.removeCallbacks(drainPendingLabel);
         dots.stop();
+        dots.setVisibility(View.GONE);
         setVisibility(View.GONE);
     }
 

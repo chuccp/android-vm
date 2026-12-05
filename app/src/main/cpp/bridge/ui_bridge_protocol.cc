@@ -22,11 +22,22 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 
 namespace dexvm::bridge {
 
 namespace {
+
+bool ViewTreeLoggingEnabled() {
+#if defined(__ANDROID__)
+  char value[PROP_VALUE_MAX] = {};
+  return __system_property_get("debug.dexvm.viewtree", value) > 0
+      && std::strcmp(value, "1") == 0;
+#else
+  return false;
+#endif
+}
 
 using dexvm::runtime::VMState;
 using dexvm::runtime::ObjHeader;
@@ -1714,6 +1725,7 @@ bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_
   if (state == nullptr || content_view == nullptr || ui == nullptr) return false;
   ViewSnapshot snap = BuildSnapshotFromGuest(*state, content_view);
 #if defined(__ANDROID__)
+  if (ViewTreeLoggingEnabled()) {
   __android_log_print(ANDROID_LOG_INFO, "DexVmViewTree", "present root=%s nodes=%zu",
                       content_view->klass != nullptr ? content_view->klass->descriptor.c_str()
                                                      : "?",
@@ -1723,6 +1735,7 @@ bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_
     const ViewNode& node = snap.nodes[i];
     __android_log_print(ANDROID_LOG_INFO, "DexVmViewTree", "  [%zu] %s id=0x%x parent=%u",
                         i, node.class_name.c_str(), node.guest_view_id, node.parent_id);
+  }
   }
 #endif
   if (snap.nodes.empty()) return false;

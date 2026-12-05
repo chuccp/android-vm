@@ -712,25 +712,24 @@ class ViewDrawTeeSink final : public dexvm::bridge::DrawSink {
 bool GuestViewOwnsCanvasDraw(VObject* view) {
   if (view == nullptr || view->klass == nullptr) return false;
   const std::vector<std::string> on_draw_params = {"Landroid/graphics/Canvas;"};
-  bool owns_draw = false;
   for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
     const std::string& desc = k->descriptor;
-    if (desc == "Landroid/view/View;") return owns_draw;
+    if (desc == "Landroid/view/View;") return false;
     for (const VMethod& method : k->virtual_methods) {
       if (method.name == "onDraw" && method.param_types == on_draw_params) {
-        owns_draw = true;
-        break;
+        return desc.rfind("Landroid/", 0) != 0
+            && desc.rfind("Landroidx/", 0) != 0;
       }
     }
     for (const VMethod& method : k->direct_methods) {
       if (!method.IsStatic() && method.name == "onDraw" &&
           method.param_types == on_draw_params) {
-        owns_draw = true;
-        break;
+        return desc.rfind("Landroid/", 0) != 0
+            && desc.rfind("Landroidx/", 0) != 0;
       }
     }
   }
-  return owns_draw;
+  return false;
 }
 
 }  // namespace
