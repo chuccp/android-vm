@@ -7,11 +7,14 @@ import android.widget.BaseAdapter;
 import android.widget.ListView;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Native ListView whose rows are the materialized guest item views. */
 final class HostListView extends ListView implements GuestChildContainer {
     private final List<View> items = new ArrayList<>();
+    private final Map<Integer, View> itemsById = new LinkedHashMap<>();
     private final RowAdapter adapter = new RowAdapter();
 
     HostListView(Context context) {
@@ -21,6 +24,17 @@ final class HostListView extends ListView implements GuestChildContainer {
 
     @Override
     public void addGuestChild(View child) {
+        appendGuestChild(child);
+    }
+
+    @Override
+    public void addGuestChild(int objectId, View child) {
+        View previous = itemsById.put(objectId, child);
+        if (previous != null && previous != child) items.remove(previous);
+        appendGuestChild(child);
+    }
+
+    private void appendGuestChild(View child) {
         if (child.getParent() instanceof ViewGroup) {
             ((ViewGroup) child.getParent()).removeView(child);
         }
@@ -34,9 +48,17 @@ final class HostListView extends ListView implements GuestChildContainer {
     }
 
     @Override
+    public void removeGuestChild(int objectId, View child) {
+        View tracked = itemsById.remove(objectId);
+        View target = tracked != null ? tracked : child;
+        if (target != null && items.remove(target)) adapter.notifyDataSetChanged();
+    }
+
+    @Override
     public void clearGuestChildren() {
         items.clear();
-        adapter.notifyDataSetChanged();
+        itemsById.clear();
+        setAdapter(adapter);
     }
 
     private final class RowAdapter extends BaseAdapter {

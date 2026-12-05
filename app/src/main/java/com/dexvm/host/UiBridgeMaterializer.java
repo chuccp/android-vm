@@ -743,7 +743,7 @@ public final class UiBridgeMaterializer {
             child.setId(node.guestViewId);
         }
         if (group instanceof GuestChildContainer) {
-            ((GuestChildContainer) group).addGuestChild(child);
+            ((GuestChildContainer) group).addGuestChild(node.objectId, child);
             return;
         }
         // DrawerLayout：内容子项 match_parent，抽屉子项按 guest 窄宽 + 左缘
@@ -2161,9 +2161,10 @@ public final class UiBridgeMaterializer {
                     View prev = views.get(op.objectId);
                     Node prevNode = nodes.get(op.objectId);
                     if (prev != null) {
-                        removeFromGuestParent(prev,
+                        removeFromGuestParent(op.objectId, prev,
                                 prevNode != null ? prevNode.parentId : op.parentId);
-                        if (prev.getParent() instanceof ViewGroup) {
+                        if (prev.getParent() instanceof ViewGroup
+                                && !(prev.getParent() instanceof GuestChildContainer)) {
                             ((ViewGroup) prev.getParent()).removeView(prev);
                         }
                     }
@@ -2219,8 +2220,10 @@ public final class UiBridgeMaterializer {
                 case PATCH_REMOVE: {
                     View v = views.remove(op.objectId);
                     Node removedNode = nodes.remove(op.objectId);
-                    if (removedNode != null) removeFromGuestParent(v, removedNode.parentId);
-                    if (v != null && v.getParent() instanceof ViewGroup) {
+                    int parentId = removedNode != null ? removedNode.parentId : op.parentId;
+                    removeFromGuestParent(op.objectId, v, parentId);
+                    if (v != null && v.getParent() instanceof ViewGroup
+                            && !(v.getParent() instanceof GuestChildContainer)) {
                         ((ViewGroup) v.getParent()).removeView(v);
                     }
                     View scrim = dialogScrims.remove(op.objectId);
@@ -2361,11 +2364,10 @@ public final class UiBridgeMaterializer {
         }
     }
 
-    private void removeFromGuestParent(View child, int parentId) {
-        if (child == null) return;
+    private void removeFromGuestParent(int objectId, View child, int parentId) {
         View parent = views.get(parentId);
         if (parent instanceof GuestChildContainer) {
-            ((GuestChildContainer) parent).removeGuestChild(child);
+            ((GuestChildContainer) parent).removeGuestChild(objectId, child);
         }
     }
 

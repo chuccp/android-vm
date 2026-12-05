@@ -17,6 +17,7 @@ struct VField;
 // 对象头（docs 02 章 6.1：klass + monitor(LockWord)）
 struct ObjHeader {
   VClass* klass = nullptr;
+  uint32_t identity = 0; // Runtime-unique identity; survives address reuse.
   uint32_t monitor = 0;  // M1：简单锁字；monitor 语义后置
 };
 

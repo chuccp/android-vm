@@ -995,6 +995,8 @@ ViewPatch DiffSnapshots(const ViewSnapshot& base, const ViewSnapshot& next) {
       NodePatch rm;
       rm.op = PatchOpKind::kRemove;
       rm.handle = nd.handle;
+      rm.parent_id = old.parent_id;
+      rm.child_index = old.child_index;
       patch.ops.push_back(rm);
       NodePatch op;
       op.op = PatchOpKind::kAdd;
@@ -1025,6 +1027,8 @@ ViewPatch DiffSnapshots(const ViewSnapshot& base, const ViewSnapshot& next) {
       NodePatch rm;
       rm.op = PatchOpKind::kRemove;
       rm.handle = nd.handle;
+      rm.parent_id = nd.parent_id;
+      rm.child_index = nd.child_index;
       patch.ops.push_back(rm);
     }
   }
@@ -1115,6 +1119,7 @@ namespace {
 // （底部导航/空视图子项不物化、"布局有些乱"的根因）。指针哈希在同一
 // 快照内用 map 兜底防碰撞。
 uint32_t StableViewId(dexvm::runtime::VObject* view) {
+  if (view->identity != 0u) return view->identity;
   uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)) >> 4;
   h ^= h >> 33;
   h *= 0xff51afd7ed558ccdULL;

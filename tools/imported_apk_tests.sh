@@ -63,6 +63,23 @@ EOF
     "$(( (LEFT + RIGHT) / 2 ))" "$(( (TOP + BOTTOM) / 2 ))"
 }
 
+tap_contains() {
+  local label="$1"
+  local xml bounds
+  xml="$(dump_ui)"
+  bounds="$(printf '%s' "$xml" | sed 's/></>\n</g' |
+    grep -F "$label" | head -1 |
+    sed -E 's/.*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]".*/\1 \2 \3 \4/')"
+  if [ -z "$bounds" ]; then
+    return 1
+  fi
+  read -r LEFT TOP RIGHT BOTTOM <<EOF
+$bounds
+EOF
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell input tap \
+    "$(( (LEFT + RIGHT) / 2 ))" "$(( (TOP + BOTTOM) / 2 ))"
+}
+
 tap_desc() {
   local desc="$1"
   local xml bounds
@@ -102,6 +119,23 @@ wait_for_contains() {
     sleep 1
   done
   return 1
+}
+
+wait_for_absence() {
+  local text="$1"
+  local tries="${2:-10}"
+  for _ in $(seq 1 "$tries"); do
+    if ! dump_ui | grep -Fq "$text"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+count_ui_text_contains() {
+  local text="$1"
+  dump_ui | sed 's/></>\n</g' | grep -Fc "$text" || true
 }
 
 wait_for_log_contains() {
@@ -334,6 +368,27 @@ if ! scroll_until_contains "Group 2"; then
 fi
 if ! scroll_until_contains "Child 1.2"; then
   echo "imported_apk_tests: second expanded child row missing from host" >&2
+  exit 1
+fi
+if ! tap_contains "Group 1"; then
+  echo "imported_apk_tests: first ExpandableListView group is not tappable" >&2
+  exit 1
+fi
+if ! wait_for_absence "    Child 1.1"; then
+  echo "imported_apk_tests: ExpandableListView group did not collapse" >&2
+  exit 1
+fi
+if [ "$(count_ui_text_contains "Group 1")" -ne 1 ] ||
+    [ "$(count_ui_text_contains "Group 2")" -ne 1 ]; then
+  echo "imported_apk_tests: ExpandableListView retained stale rows after collapse" >&2
+  exit 1
+fi
+if ! tap_contains "Group 1"; then
+  echo "imported_apk_tests: collapsed ExpandableListView group is not tappable" >&2
+  exit 1
+fi
+if ! wait_for_label "    Child 1.1"; then
+  echo "imported_apk_tests: ExpandableListView group did not expand" >&2
   exit 1
 fi
 echo "PASS: SDK widget showcase materialized in Component lab"
