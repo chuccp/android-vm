@@ -49,18 +49,6 @@ bool FileExists(const std::string& path) {
   return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
-// 考卷阶段面包屑（logcat tag=DexVmTargetExam；hang 定位用）
-void ExamBreadcrumb(const char* fmt, ...) {
-#if defined(__ANDROID__)
-  va_list ap;
-  va_start(ap, fmt);
-  __android_log_vprint(ANDROID_LOG_INFO, "DexVmTargetExam", fmt, ap);
-  va_end(ap);
-#else
-  (void)fmt;
-#endif
-}
-
 std::string DirName(const std::string& path) {
   size_t slash = path.find_last_of('/');
   if (slash == std::string::npos) return ".";

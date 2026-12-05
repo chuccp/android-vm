@@ -1,7 +1,8 @@
 # android-vm — ART Runtime v2 开发总结
 
 在 Android 应用内嵌一个**全自研 DEX 运行时** `libdexvm.so`，直接加载并运行第三方加固 APK。
-当前考卷：某大型三方加固 APK（arm64-v8a，18 个 dex）；UI 兼容考卷：`target-app`（`com.coke.target`）。
+当前测试方式：所有 APK 都通过宿主桌面导入，再按普通应用会话启动，不提供随宿主打包的测试 APK 或专用考卷入口。
+`target-app` 仍作为独立测试 APK 构建（`com.coke.target`），用于导入启动和 UI 兼容回归。
 首期里程碑：**加固壳解密 → 动态加载 → Application/Activity 生命周期 → Activity 首帧出画**。
 当前阶段：**Guest Native Machine VM 首版闭环 + UI 物化桥**。target APK 的 DEX、
 AArch64 Guest ELF、Guest JNI 和宿主真控件出画已在 arm64 模拟器完整跑通。
@@ -322,7 +323,7 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
 # 改了 runtime-libs（guest boot classpath）时，必须先重出 runtime.dex
 ./gradlew :runtime-libs:dexRuntimeSdk :app:assembleDebug
 
-# 设备语义考卷 app（可选）
+# 独立测试 APK（可选；不会打进宿主 APK）
 ./gradlew :target-app:assembleDebug
 ```
 
@@ -331,7 +332,7 @@ kind: 1 = 全量快照（新基线），2 = 增量 patch（base_revision → rev
 - `app/build/outputs/apk/debug/app-debug.apk`
 - `runtime.dex` 由 `:runtime-libs:dexRuntimeSdk` 生成并复制进
   `app/build/generated/runtimeAssets`（**禁止手抄** `app/src/main/assets/runtime.dex`）
-- `target-app-debug.apk` 由 app 的 `preBuild` 依赖自动生成并落 asset
+- `target-app-debug.apk` 由 `:target-app:assembleDebug` 单独生成，不进入宿主 assets
 
 ### 8.2 安装与启动
 
@@ -347,16 +348,13 @@ adb shell am start -n com.dexvm.host/.MainActivity
 /data/user/0/com.dexvm.host/files/apps/<package>
 ```
 
-把 target-app 放进宿主桌面（UI 兼容考卷，需先构建 target-app）：
+启动 host 后点击「导入 APK」，选择 `target-app/build/outputs/apk/debug/target-app-debug.apk`。
+导入后点击应用网格中的「Minimal Android」，走普通 APK 生命周期、首帧和常驻会话链路。
 
 ```bash
-adb push target-app/build/outputs/apk/debug/target-app-debug.apk /data/local/tmp/target-app-debug.apk
-adb shell run-as com.dexvm.host cp /data/local/tmp/target-app-debug.apk files/apps/target-app-debug.apk
-# 考卷直跑线（nativeRunTargetExam）从 files/ 根读 asset 副本：
-adb shell run-as com.dexvm.host cp /data/local/tmp/target-app-debug.apk files/target-app-debug.apk
+# 可重复的端到端测试：构建目标 APK -> SAF 导入 -> 点击应用 -> 首帧断言
+tools/imported_apk_tests.sh
 ```
-
-桌面点选「Minimal Android」即启动 Gallery 画廊会话；日志断言见 §11。
 
 ### 8.3 主机侧测试
 
@@ -364,6 +362,7 @@ adb shell run-as com.dexvm.host cp /data/local/tmp/target-app-debug.apk files/ta
 tools/host_tests.sh          # DEX/核心 VM/GC/JNI/协程/ClassLoader/APK/lifecycle/render 一条龙
 tools/render_tests.sh        # 首帧/traversal 专项
 tools/runtime_coverage_tests.sh
+tools/imported_apk_tests.sh  # 需要设备；独立构建 target-app 后通过 UI 导入并启动
 ```
 
 设备侧测试脚本在 `tools/*_tests.sh`（需要已连接设备/模拟器）。

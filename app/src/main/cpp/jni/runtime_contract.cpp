@@ -63,7 +63,6 @@
 #include "memory/heap.h"
 #include "session/class_loader.h"
 #include "session/session.h"
-#include "tests/target_exam_table.h"
 
 #ifndef JNIEXPORT
 #define JNIEXPORT __attribute__((visibility("default")))
@@ -118,8 +117,7 @@ std::string ProgressSnapshot() {
   return g_progress_log;
 }
 
-// 生命周期阶段 -> 进度行（NativeRunApkLifecycle / NativeRunExam /
-// NativeRunTargetExam 共用观测器）
+// 生命周期阶段 -> 进度行（NativeRunApkLifecycle / NativeRunExam 共用观测器）
 void AttachProgressObserver(dexvm::framework::LifecycleDriver& driver) {
   driver.set_observer([](const std::string& phase, bool begin,
                          const dexvm::framework::PhaseRecord* rec) {
@@ -984,9 +982,6 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(NativeRunTlsSelfTest)},
     {"nativeRunExam", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeRunExam)},
-    {"nativeRunTargetExam",
-     "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-     reinterpret_cast<void*>(NativeRunTargetExam)},
 };
 
 }  // namespace

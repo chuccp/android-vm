@@ -368,8 +368,8 @@ java_lang_*.cc 同构），native 侧随之收缩。
 
 按 31.7「C 档：lib 默认」落地 UI 兼容批次：widget 语义在 runtime-libs
 （runtime.dex），出画/交互在宿主物化桥。历史 UI 批次在 MuMu 模拟器验证；
-2026-12-01 当前回归在可见 `emulator-5554` 重新通过。考卷 =
-`target-app`（`com.coke.target` Gallery 画廊）。
+2026-12-01 当前回归在可见 `emulator-5554` 重新通过。APK 导入启动回归使用
+`target-app`（`com.coke.target` Gallery 画廊），测试 APK 不再打入宿主。
 
 ### 32.1 runtime-libs 新增/扩展（guest boot classpath）
 

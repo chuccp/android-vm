@@ -80,6 +80,9 @@ public final class MainActivity extends FragmentActivity {
     private VideoView hlsVideo;
     private TextView hlsStatus;
     private TextView nettyStatus;
+    private LoadingIndicatorView aiMessageLoading;
+    private LoadingIndicatorView bottomLoading;
+    private TextView loadingStatusView;
     private MediaPlayer audioPlayer;
     private boolean nettyServerRunning;
     private int touchCount;
@@ -171,6 +174,7 @@ public final class MainActivity extends FragmentActivity {
         wireSectionDrawer();
         wireExtendedWidgets();
         wireAdvancedWidgets();
+        wireLoadingAnimation();
         mainHandler = new Handler(Looper.getMainLooper());
         dynamicBadge = new TextView(this);
         dynamicBadge.setText("Dynamic guest badge");
@@ -358,6 +362,8 @@ public final class MainActivity extends FragmentActivity {
                 getString(R.string.menu_selection), drawer);
         wireSectionMenuItem(R.id.runtime_menu_components, R.id.runtime_section_components,
                 getString(R.string.section_components), drawer);
+        wireSectionMenuItem(R.id.runtime_menu_animation, R.id.runtime_section_animation,
+                getString(R.string.section_animation), drawer);
         wireSectionMenuItem(R.id.runtime_menu_lists, R.id.runtime_section_lists,
                 getString(R.string.section_lists), drawer);
         wireSectionMenuItem(R.id.runtime_menu_layouts, R.id.runtime_section_layouts,
@@ -377,6 +383,7 @@ public final class MainActivity extends FragmentActivity {
             R.id.runtime_menu_basics,
             R.id.runtime_menu_selection,
             R.id.runtime_menu_components,
+            R.id.runtime_menu_animation,
             R.id.runtime_menu_lists,
             R.id.runtime_menu_layouts,
             R.id.runtime_menu_dialogs,
@@ -425,6 +432,7 @@ public final class MainActivity extends FragmentActivity {
                 R.id.runtime_section_basics,
                 R.id.runtime_section_selection,
                 R.id.runtime_section_components,
+                R.id.runtime_section_animation,
                 R.id.runtime_section_lists,
                 R.id.runtime_section_layouts,
                 R.id.runtime_section_dialogs,
@@ -446,6 +454,67 @@ public final class MainActivity extends FragmentActivity {
         android.view.View content = findViewById(R.id.runtime_content);
         if (content instanceof android.widget.ScrollView) {
             ((android.widget.ScrollView) content).scrollTo(0, 0);
+        }
+        if (sectionId == R.id.runtime_section_animation) {
+            showLoadingDots();
+        }
+    }
+
+    private void wireLoadingAnimation() {
+        LinearLayout aiSlot = (LinearLayout) findViewById(R.id.runtime_ai_loading_slot);
+        LinearLayout bottomSlot = (LinearLayout) findViewById(R.id.runtime_bottom_loading_slot);
+        Button showButton = (Button) findViewById(R.id.runtime_loading_show_action);
+        Button progressButton = (Button) findViewById(R.id.runtime_loading_progress_action);
+        Button hideButton = (Button) findViewById(R.id.runtime_loading_hide_action);
+        loadingStatusView = (TextView) findViewById(R.id.runtime_loading_status);
+        if (aiSlot == null || bottomSlot == null || showButton == null
+                || progressButton == null || hideButton == null || loadingStatusView == null) {
+            return;
+        }
+
+        aiMessageLoading = new LoadingIndicatorView(this, true);
+        aiSlot.addView(aiMessageLoading, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        bottomLoading = new LoadingIndicatorView(this, false);
+        bottomSlot.addView(bottomLoading, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        showButton.setOnClickListener(view -> showLoadingDots());
+        progressButton.setOnClickListener(view -> {
+            if (aiMessageLoading != null) {
+                aiMessageLoading.updateLabel(getString(R.string.loading_search_library));
+                aiMessageLoading.updateLabel(getString(R.string.loading_weather));
+            }
+            loadingStatusView.setText("TOOL PROGRESS QUEUED: " +
+                    getString(R.string.loading_weather));
+        });
+        hideButton.setOnClickListener(view -> hideLoadingDots());
+    }
+
+    private void showLoadingDots() {
+        if (aiMessageLoading != null) {
+            aiMessageLoading.show(getString(R.string.loading_reply));
+        }
+        if (bottomLoading != null) {
+            bottomLoading.show(getString(R.string.loading_bottom));
+        }
+        if (loadingStatusView != null) {
+            loadingStatusView.setText("LOADING DOTS ACTIVE");
+        }
+    }
+
+    private void hideLoadingDots() {
+        if (aiMessageLoading != null) {
+            aiMessageLoading.hide();
+        }
+        if (bottomLoading != null) {
+            bottomLoading.hide();
+        }
+        if (loadingStatusView != null) {
+            loadingStatusView.setText("LOADING DOTS HIDDEN");
         }
     }
 
@@ -1047,6 +1116,7 @@ public final class MainActivity extends FragmentActivity {
     @Override
     protected void onDestroy() {
         if (statusView != null) statusView.setText(R.string.status_destroyed);
+        hideLoadingDots();
         if (mediaVideo != null) {
             mediaVideo.stopPlayback();
         }

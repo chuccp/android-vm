@@ -360,7 +360,7 @@ regression.jsonl
 
 | 检查 | 结果 |
 | --- | --- |
-| target exam R1-R8 | 8/8 ALL GREEN |
+| imported APK launch | SAF import -> app tile -> normal session -> first frame |
 | R8 Guest native | 22/22；八个 target `.so` 均由 Guest Native VM 执行 |
 | R7 UI bridge | `uiautomator` 真 Gallery/TextView 树 |
 | `nativevm_tests` | ALL PASS |

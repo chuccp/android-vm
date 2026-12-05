@@ -147,16 +147,25 @@ dex 规模 5 个 classes*.dex（三方占大头）。
 
 ## 怎么用
 
-1. **VM 侧（考卷主用法）**：按 `app/src/main/cpp/tests/core/apk_run_smoke.cc` 的引导链加载——
-   boot classpath = runtime.dex，app loader = 本 APK（`Session::Open` + `AddAppDexFile` + 绑定 `default_app()` LoaderState）。
-   fixture 选取 = `Lcom/coke/target/<Class>;` + 方法名 + 签名，`InvokeMethod` 后断言哨兵 int
+「自定义动画」页面演示 AI 等待态的三点加载动画：`DotsView` 自绘三个圆点，
+由无限循环的 `ValueAnimator` 驱动相位、位移和明暗变化；两个
+`LoadingIndicatorView` 分别放在 AI 消息区和底栏，共享同一个自绘控件。
+页面还演示了工具进度文案的最短停留、只保留最后一条更新以及 hide() 停止动画。
+
+1. **APK 导入主用法**：执行 `./gradlew :target-app:assembleDebug`，启动宿主后点击
+   「导入 APK」选择 `target-app-debug.apk`，再点击应用网格中的「Minimal Android」。
+   测试走与普通应用相同的生命周期、首帧物化和常驻会话链路；该 APK 不再进入宿主 assets。
+2. **VM 语义辅助测试（可选）**：按 `app/src/main/cpp/tests/core/apk_run_smoke.cc` 的引导链加载——
+   boot classpath = runtime.dex，app loader = 本 APK（`Session::Open` + `AddAppDexFile` +
+   绑定 `default_app()` LoaderState）。fixture 选取 = `Lcom/coke/target/<Class>;` + 方法名 + 签名，
+   `InvokeMethod` 后断言哨兵 int
    （代表性哨兵：reflection=93、unsafe=94、digest=95、bigInteger=96、random=97、intent=98、timeLocale=99、
    regex=101、stringIO=102、packageManager=103、localDate=104、calendar=105、map=106、suspendingInit=107、
    susEntry=108、genericReflection=109、mappedBuffer=110、delayedQueue=111、annotation=112、objects=113、
    androidValue=114、valueUtil=115、capabilities.run=283、协程 301-305、三方 401-413、netty 601-623）。
-2. **设备侧**：`adb install -r target-app-debug.apk && adb shell am start -W -n com.coke.target/.MainActivity`——
-   冷启动即跑一轮线程/I/O/socket/HTTP/服务/媒体场景（直跑线契约见上文「分发契约」）。
-3. **加固 .so**：从 APK `lib/<abi>/` 提取 `libhardened_payload.so` + `libhardened_fixture.so`，
+3. **自动化导入回归**：`tools/imported_apk_tests.sh` 构建独立 APK，通过 SAF 导入，
+   点击应用条目，并断言 `firstFrame.present` 与真实 View 物化。
+4. **加固 .so**：从 APK `lib/<abi>/` 提取 `libhardened_payload.so` + `libhardened_fixture.so`，
    经 Guest Native VM 的 ELF loader 和 AArch64 CPU 加载（先 payload 后 fixture，
    `JNI_OnLoad` 版本协商），不使用宿主 `dlopen/dlsym`；
    JNI 方法经 host 侧 `com.coke.vm.HardenedNativeFixture` + `register()`（`RegisterNatives`）驱动，预期值参考 v1 `GuestNativeLibraryTest.kt`。
@@ -187,8 +196,8 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
      三件套，lifecycleLog 序断言迁移；`lifecycleLog` 字段名契约保留）
    - render_smoke → 桥接断言（首帧管线 phase 序保留；像素金样改桥轨结构断言：协议侧
      ViewSnapshot 字段/revision/首帧标记）
-   - 设备考/assets：宿主 MainActivity copyAsset 指 target-app（app 构建经 copyTargetApkAssets
-     落生成 assets）；tools 脚本考卷 APK 路径指 target-app 产出（缺则 `:target-app:assembleDebug`）
+   - 设备 APK：宿主不再把 target-app 打入 assets；测试只使用独立
+     `target-app-debug.apk`，从宿主「导入 APK」入口进入应用网格
 3. **自绘渲染轨退役**：删像素光栅化输出（FrameBuffer 产出、8x8 字体光栅、PresentFrame 位图轨、
    nativeGetLastFrame 位图链）；保留 traversal/Canvas/measure/layout 与 draw 命令记录（缝A/缝B 输入引擎）。
 4. **旧 guest 考卷模块下线**：模块目录、settings include、assets 二进制、一切残留引用清零。
@@ -211,3 +220,5 @@ gradle :target-app:assembleDebug            # 或 ./gradlew :target-app:assemble
 - 2026-12-02（本机可见 Android Emulator `emulator-5554`，API 37 arm64）：
   宿主 VM 加载 target APK，R1-R8 8/8；R8 Guest Native VM 16/16，
   `JNI_OnLoad version=65542`；R7 `uiautomator` 抓到真实 Guest Gallery/TextView 树。
+- 2026-12-05（API 37 模拟器）：独立 `target-app-debug.apk` 经 SAF 导入，点击应用条目后
+  `firstFrame.present` 与 `DexVmUiBridge materialized rev=` 断言通过；宿主底部说明文字已移除。

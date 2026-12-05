@@ -40,11 +40,6 @@ android {
             assets.directories.add(
                 "${layout.buildDirectory.get().asFile}/generated/runtimeAssets")
         }
-        getByName("debug") {
-            // 设备考卷 APK 仅用于 debug/exam 流程，release 不携带。
-            assets.directories.add(
-                "${layout.buildDirectory.get().asFile}/generated/targetAssets")
-        }
     }
 
     buildTypes {
@@ -62,15 +57,6 @@ dependencies {
     implementation("androidx.viewpager2:viewpager2:1.0.0")
 }
 
-// target-app-debug.apk -> generated assets（asset 落位；缺则先 :target-app:assembleDebug）
-val copyTargetApkAssets = tasks.register<Copy>("copyTargetApkAssets") {
-    dependsOn(":target-app:assembleDebug")
-    outputs.upToDateWhen { false }
-    from(project(":target-app").layout.buildDirectory.dir("outputs/apk/debug"))
-    include("target-app-debug.apk")
-    into(layout.buildDirectory.dir("generated/targetAssets"))
-}
-
 // runtime.dex -> generated assets（:runtime-libs:dexRuntimeSdk 产出；恒新鲜）
 val copyRuntimeDexAssets = tasks.register<Copy>("copyRuntimeDexAssets") {
     dependsOn(":runtime-libs:dexRuntimeSdk")
@@ -80,6 +66,3 @@ val copyRuntimeDexAssets = tasks.register<Copy>("copyRuntimeDexAssets") {
 }
 
 tasks.named("preBuild") { dependsOn(copyRuntimeDexAssets) }
-tasks.configureEach {
-    if (name == "preDebugBuild") dependsOn(copyTargetApkAssets)
-}

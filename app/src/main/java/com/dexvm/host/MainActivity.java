@@ -10,6 +10,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -43,14 +44,11 @@ import java.util.Locale;
  *       nativeGetRunProgress），有首帧时桥接物化为宿主真 View 树。
  * 导入：SAF ACTION_OPEN_DOCUMENT，APK 拷入 files/apps/ 持久化。
  *
- * 设备考卷契约（tools/target_exam_tests.sh）：
- * - run_target_exam=true / exam_round：跑 target-app 8 轮（tag DexVmTargetExam，
- *   "TARGET EXAM DONE" 结束标记；完成时首帧 guest 树已上屏供 uiautomator 断言）；
- * - run_exam=true：对导入的知乎 APK 跑 nativeRunExam（tag DexVmExam，"EXAM DONE"）。
+ * 测试路径：将待测 APK 放入应用网格，点击后走与生产应用相同的
+ * 生命周期、首帧和常驻会话链路。
  */
 public class MainActivity extends Activity {
     private static final String TAG = "DexVmExam";
-    private static final String TAG_TARGET = "DexVmTargetExam";
     private static final String TAG_OPEN = "DexVmOpen";
     private static final int REQ_IMPORT = 7001;
     private static final String STATE_APK_PATH = "active_apk_path";
@@ -288,13 +286,6 @@ public class MainActivity extends Activity {
         column.addView(appGrid, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        TextView hint = new TextView(this);
-        hint.setText("+ 导入 APK   点击应用由自研虚拟机打开（启动日志与首帧实时呈现）");
-        hint.setTextColor(COLOR_TEXT_SECONDARY);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        hint.setGravity(Gravity.CENTER);
-        hint.setPadding(dp(16), dp(4), dp(16), dp(18));
-        column.addView(hint);
         return column;
     }
 
@@ -731,7 +722,10 @@ public class MainActivity extends Activity {
     private void startImport() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
+        intent.setType("application/vnd.android.package-archive");
+        intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                Uri.parse("content://com.android.externalstorage.documents/"
+                        + "document/primary%3ADownload"));
         try {
             startActivityForResult(intent, REQ_IMPORT);
         } catch (Throwable t) {
@@ -1118,13 +1112,15 @@ public class MainActivity extends Activity {
         if (guestSlot == null) return;
         guestSlot.removeAllViews();
         FrameLayout box = new FrameLayout(this);
-        guestSlot.addView(box, new FrameLayout.LayoutParams(
+        box.addView(content, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
-        box.addView(content, new FrameLayout.LayoutParams(guestWinW, guestWinH));
+        guestSlot.addView(box, new FrameLayout.LayoutParams(guestWinW, guestWinH));
         box.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            int w = v.getWidth();
-            int h = v.getHeight();
+            View viewport = (View) v.getParent();
+            if (viewport == null) return;
+            int w = viewport.getWidth();
+            int h = viewport.getHeight();
             if (w <= 0 || h <= 0) return;
             boolean viewportChanged = lastGuestViewportW > 0 && lastGuestViewportH > 0
                     && (w != lastGuestViewportW || h != lastGuestViewportH);
@@ -1150,20 +1146,20 @@ public class MainActivity extends Activity {
                         NativeBridge.nativeSetGuestWindowSize(guestWinW, guestWinH);
                     } catch (Throwable ignored) {
                     }
-                    content.setLayoutParams(new FrameLayout.LayoutParams(guestWinW, guestWinH));
+                    v.setLayoutParams(new FrameLayout.LayoutParams(guestWinW, guestWinH));
                 }
             }
-            content.setPivotX(0f);
-            content.setPivotY(0f);
+            v.setPivotX(0f);
+            v.setPivotY(0f);
             // guest 窗口比例已按内容区确定，x/y 缩放基本一致；仍取统一比例
             // 兜底（不允许任一轴单独拉伸文字）。
             float sx = w / (float) guestWinW;
             float sy = h / (float) guestWinH;
             float s = Math.min(sx, sy);
-            content.setScaleX(s);
-            content.setScaleY(s);
-            content.setTranslationX((w - guestWinW * s) * 0.5f);
-            content.setTranslationY((h - guestWinH * s) * 0.5f);
+            v.setScaleX(s);
+            v.setScaleY(s);
+            v.setTranslationX((w - guestWinW * s) * 0.5f);
+            v.setTranslationY((h - guestWinH * s) * 0.5f);
         });
     }
 
@@ -1291,12 +1287,6 @@ public class MainActivity extends Activity {
             runTlsSelfTest(host == null || host.isEmpty() ? "example.com" : host);
             return;
         }
-        boolean targetAuto = intent.getBooleanExtra("run_target_exam", false);
-        if (targetAuto) {
-            String sel = intent.getStringExtra("exam_round");
-            runTargetExam(sel == null || sel.isEmpty() ? "all" : sel);
-            return;
-        }
         boolean zhihuAuto = intent.getBooleanExtra("run_exam", false);
         if (zhihuAuto) runExam();
     }
@@ -1342,26 +1332,6 @@ public class MainActivity extends Activity {
             handler.post(() -> finishRun("TLS 自检", report));
             DiagnosticsRunner.log("DexVmTlsSelfTest", report, "TLS SELFTEST DONE");
         }, "dexvm-tls-selftest").start();
-    }
-
-    /** target-app 8 轮考卷（设备脚本入口；完成时首帧 guest 树已上屏）。 */
-    private void runTargetExam(final String roundSel) {
-        if (running) return;
-        guestSlot.removeAllViews();
-        running = true;
-        showRunning("target-app 考卷", "运行中 (" + roundSel + ")");
-        NativeBridge.nativeClearRunProgress();
-        runLogView.setText("");
-        startProgressPoll();
-        Log.i(TAG_TARGET, "exam start rounds=" + roundSel);
-        new Thread(() -> {
-            final String result = DiagnosticsRunner.runTarget(this, roundSel);
-            handler.post(() -> {
-                finishRun("target-app 考卷", result);
-                // 完成标记在 guest 树/报告上屏之后写（脚本据此做 uiautomator 断言）
-                DiagnosticsRunner.log(TAG_TARGET, result, "TARGET EXAM DONE");
-            });
-        }, "dexvm-target-exam").start();
     }
 
     // =====================================================================

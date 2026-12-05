@@ -109,7 +109,7 @@ tools/runtime_coverage_tests.sh
 tools/native_abi_audit.sh
 
 UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
-TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
+IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
 ```
 
 2026-12-02 最近一次结果：
@@ -218,7 +218,7 @@ TARGET_EXAM_DEVICE=emulator-5554 tools/target_exam_tests.sh device
 - 尚未实现 x86_64 Guest CPU/ELF 执行。
 - 尚未覆盖任意商业加固 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   JIT 和全部 JNI 边界。
-- APK 内 `DT_NEEDED` 的自动 Guest 依赖图加载仍需扩展；当前 target 考卷按
+- APK 内 `DT_NEEDED` 的自动 Guest 依赖图加载仍需扩展；当前 `target-app` 测试 APK 按
   payload -> fixture 顺序显式加载。
 - Surface/TextureView/GL、动画资源管线、insets、无障碍和 IME 仍未接线。
 - Service Runtime 目前是设计基线，尚未实现完整 `startService/bindService` 状态机。

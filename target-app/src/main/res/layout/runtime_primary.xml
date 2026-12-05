@@ -596,6 +596,104 @@
                     </LinearLayout>
                 </LinearLayout>
 
+                <!-- Custom animation lab -->
+                <LinearLayout
+                    android:id="@+id/runtime_section_animation"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/runtime_gap"
+                    android:background="@color/runtime_card"
+                    android:orientation="vertical"
+                    android:padding="16dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/section_animation"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="18sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/runtime_gap"
+                        android:text="@string/animation_description"
+                        android:textColor="@color/runtime_body"
+                        android:textSize="14sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="@string/animation_ai_message"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
+                    <LinearLayout
+                        android:id="@+id/runtime_ai_loading_slot"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:background="#FFF2F8F5"
+                        android:orientation="vertical"
+                        android:padding="12dp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="@string/animation_bottom_bar"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+
+                    <LinearLayout
+                        android:id="@+id/runtime_bottom_loading_slot"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:orientation="vertical" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/runtime_gap"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/runtime_loading_show_action"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="@string/animation_show" />
+
+                        <Button
+                            android:id="@+id/runtime_loading_progress_action"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:text="@string/animation_progress" />
+
+                        <Button
+                            android:id="@+id/runtime_loading_hide_action"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:text="@string/animation_hide" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/runtime_loading_status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/runtime_gap"
+                        android:text="@string/animation_ready"
+                        android:textColor="@color/runtime_accent"
+                        android:textSize="14sp" />
+                </LinearLayout>
+
                 <!-- Lists & grids -->
                 <LinearLayout
                     android:id="@+id/runtime_section_lists"
@@ -1026,6 +1124,17 @@
             android:paddingStart="20dp"
             android:paddingEnd="20dp"
             android:text="@string/section_components"
+            android:textColor="@color/runtime_title"
+            android:textSize="16sp" />
+
+        <TextView
+            android:id="@+id/runtime_menu_animation"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:gravity="center_vertical"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:text="@string/menu_animation"
             android:textColor="@color/runtime_title"
             android:textSize="16sp" />
 

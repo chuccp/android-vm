@@ -166,15 +166,6 @@ public final class NativeBridge {
      */
     public static native String nativeRunExam(String runtimeDexPath, String apkPath);
 
-    /**
-     * target-app 考卷 8 轮（R1 VM 语义 → R8 加固 .so JNI）：
-     * tests/target_exam_table.h 哨兵契约表 + R4 直跑线任务 + R6 生命周期链 +
-     * R7 桥接出画 + R8 真实加载路径（guest System.loadLibrary）。
-     * roundSel: "all" / "1,3" / "R2"。返回结构化报告（逐轮 [Rn] PASS/FAIL）。
-     */
-    public static native String nativeRunTargetExam(String runtimeDexPath, String apkPath,
-            String roundSel);
-
     // ---- guest TLS -> 宿主 TLS 栈桥接（TlsBridge.java 消费；线格式见 core/tls_bridge.h）----
 
     /** 阻塞取一条 guest TLS 请求；返回 null = 桥接退出。 */
