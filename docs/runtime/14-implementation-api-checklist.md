@@ -2,7 +2,8 @@
 
 [返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-06）：[统一状态入口](../current-status.md)。
+> 逐项 Native/Bionic 缺口：[Guest Native / Bionic 缺口清单](../guest-native-bionic-gap-checklist.md)。
 
 [上一部分](13-diagnostics-tests-and-delivery.md)
 
@@ -411,24 +412,30 @@ nativeDispatchPopupEvent(token, kind, index)
   外点关闭回灌。
 - logcat tag：`DexVmUiBridge`、`DexVmDialog`、`DexVmPopup`、`DexVmToast`。
 
-## 33. Guest Native VM API 落地（as-built，2026-12-05）
+## 33. Guest Native VM API 落地（as-built，2026-12-06）
 
 | API / 边界 | 当前状态 |
 | --- | --- |
 | `System.loadLibrary` / `System.load` | APK arm64 ELF 提取后进入 GuestNativeRuntime |
-| ELF relocation | `RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64` |
-| A64 执行 | 已覆盖 target payload/fixture 所需整数、分支、访存、PAC/SIMD 子集 |
+| ELF relocation | `RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64`、IRELATIVE、RELR、Android packed REL/RELA、TLS relocation |
+| A64 执行 | 已覆盖 target payload/fixture、post/pre-index、核心 atomic/exclusive、常用 NEON、ASR/CLZ/REV/RBIT/高乘 |
 | `JNI_OnLoad` | Guest CPU 执行，返回 `JNI_VERSION_1_6` |
+| `JNI_OnUnload` | Guest module unmap 前执行，参数为 Guest JavaVM 和 null reserved |
 | `RegisterNatives` | `JNINativeMethod.fnPtr` 保存为 Guest PC |
-| JNI 引用 | generationed handle；Guest JNIEnv 表独立于宿主 ART |
+| JNI 表 / 引用 | 233 + 8 槽全部安装；generationed handle；Guest JNIEnv 表独立于宿主 ART |
 | Java callback | 字符串、byte[]、ThrowNew 和静态 void 回调已接通 |
+| DirectBuffer | ✅ `NewDirectByteBuffer` / Address / Capacity 已实现；heap buffer 正确拒绝，Guest native 与 Java put/get 往返通过 |
+| Directory | ✅ `opendir/readdir/closedir` 使用 Guest 目录句柄与 AArch64 `struct dirent` 布局 |
+| In-memory DEX | ✅ `byte[]`、`byte[][]`、heap ByteBuffer、direct ByteBuffer 四种输入均通过 ClassLoader 回归 |
+| Guest 身份 `/proc` | ✅ nativeHookProbe 完成 Java/JNI/libc/syscall/raw procfs 的 UID/GID/PID/cmdline/status、FD、maps、线程和子进程对照 |
 | 宿主 fallback | 跨 ABI fallback 禁止；x86_64 同 ABI backend 不执行 arm64 机器码 |
 | Hook 依赖 | 无；解释器 native 派发由 `VMState` 持有 |
 
-当前不包含 arm64 设备跨 ABI 执行 x86_64 ELF、完整 Bionic/VFS/TLS 权限模型、
-自动 `DT_NEEDED` 图、AArch64 JIT、SIGFPE 和完整 JNI 边界。x86_64 Android
-构建已接入同 ABI backend；解释器 SMC 已实现。验收矩阵见
-[当前实施状态](../current-status.md)。
+当前已接入核心 A64 atomic/exclusive、常用 NEON、statx/getdents64、fork/waitpid、
+IPv4 loopback socket、popen 和 Guest `/proc`。仍不包含完整 A64 FP/SIMD、
+完整进程/VFS/namespace/网络语义、自动 `DT_NEEDED` 图、AArch64 JIT、SIGFPE、
+完整 libc++/platform NDK 库和全部 JNI 边界。逐项验收矩阵见
+[Guest Native / Bionic 缺口清单](../guest-native-bionic-gap-checklist.md)。
 
 ## 附录：语义对照源文件索引
 

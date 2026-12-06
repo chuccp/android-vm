@@ -1,4 +1,7 @@
 #include <sys/mman.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <unistd.h>
 
 #include <array>
@@ -95,6 +98,14 @@ int main() {
   memory.ReadU64(stat_output + 48, &guest_size);
   pass &= Check(fstat.error == 0 && guest_size == 3,
                 "Guest fstat writes the target AArch64 stat layout");
+  const uint64_t statx_output = buffer + 0x500;
+  GuestSyscallResult statx = syscalls.Dispatch(
+      guest_syscall_numbers::kStatx,
+      {kAtFdcwd, path, 0, 0, statx_output, 0}, cpu, main_thread);
+  uint64_t statx_size = 0;
+  memory.ReadU64(statx_output + 40, &statx_size);
+  pass &= Check(statx.error == 0 && statx_size == 3,
+                "Guest statx writes the Android statx ABI layout");
 
   GuestSyscallResult file_mapping = syscalls.Dispatch(
       guest_syscall_numbers::kMmap,
@@ -175,6 +186,63 @@ int main() {
   pass &= Check(pipe.error == 0 && pipe_write.value == 2 &&
                     pipe_read.value == 2,
                 "Guest pipe2 descriptors route through the same FD table");
+
+  const uint64_t directory_path = WriteString(memory, "/tmp");
+  GuestSyscallResult directory = syscalls.Dispatch(
+      guest_syscall_numbers::kOpenAt,
+      {kAtFdcwd, directory_path, O_RDONLY | O_DIRECTORY, 0, 0, 0},
+      cpu, main_thread);
+  GuestSyscallResult entries = syscalls.Dispatch(
+      guest_syscall_numbers::kGetdents64,
+      {directory.value, buffer + 0x800, 4096, 0, 0, 0}, cpu, main_thread);
+  pass &= Check(directory.error == 0 && entries.error == 0 &&
+                    entries.value >= 19,
+                "Guest getdents64 returns Linux dirent64 records");
+  syscalls.Dispatch(guest_syscall_numbers::kClose,
+                    {directory.value, 0, 0, 0, 0, 0}, cpu, main_thread);
+
+  GuestSyscallResult server = syscalls.Dispatch(
+      guest_syscall_numbers::kSocket,
+      {AF_INET, SOCK_STREAM, 0, 0, 0, 0}, cpu, main_thread);
+  GuestSyscallResult client = syscalls.Dispatch(
+      guest_syscall_numbers::kSocket,
+      {AF_INET, SOCK_STREAM, 0, 0, 0, 0}, cpu, main_thread);
+  const uint64_t address_output = buffer + 0x1000;
+  const uint64_t address_length = buffer + 0x1080;
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  memory.Write(address_output, &address, sizeof(address));
+  memory.WriteU32(address_length, sizeof(address));
+  GuestSyscallResult bound = syscalls.Dispatch(
+      guest_syscall_numbers::kBind,
+      {server.value, address_output, sizeof(address), 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult listening = syscalls.Dispatch(
+      guest_syscall_numbers::kListen,
+      {server.value, 1, 0, 0, 0, 0}, cpu, main_thread);
+  GuestSyscallResult socket_name = syscalls.Dispatch(
+      guest_syscall_numbers::kGetsockname,
+      {server.value, address_output, address_length, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult connected = syscalls.Dispatch(
+      guest_syscall_numbers::kConnect,
+      {client.value, address_output, sizeof(address), 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult accepted = syscalls.Dispatch(
+      guest_syscall_numbers::kAccept,
+      {server.value, 0, 0, 0, 0, 0}, cpu, main_thread);
+  pass &= Check(server.error == 0 && client.error == 0 &&
+                    bound.error == 0 && listening.error == 0 &&
+                    socket_name.error == 0 && connected.error == 0 &&
+                    accepted.error == 0,
+                "Guest IPv4 loopback bind/listen/connect/accept works");
+  syscalls.Dispatch(guest_syscall_numbers::kClose,
+                    {accepted.value, 0, 0, 0, 0, 0}, cpu, main_thread);
+  syscalls.Dispatch(guest_syscall_numbers::kClose,
+                    {client.value, 0, 0, 0, 0, 0}, cpu, main_thread);
+  syscalls.Dispatch(guest_syscall_numbers::kClose,
+                    {server.value, 0, 0, 0, 0, 0}, cpu, main_thread);
 
   GuestSyscallResult clock = syscalls.Dispatch(
       guest_syscall_numbers::kClockGettime, {0, buffer + 0x380, 0, 0, 0, 0},

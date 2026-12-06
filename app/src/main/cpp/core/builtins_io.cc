@@ -47,9 +47,11 @@
 #endif
 
 #include "core/exception.h"
+#include "core/lib_object_factory.h"
 
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
+#include "core/framework_builtins_internal.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "session/class_loader.h"
@@ -567,7 +569,9 @@ Value FOSWriteBytes(VMState& state, VObject* self, const Value* args, size_t n, 
 // §31.4 Q2：类定义走 lib，VM 语义（文件系统）以 native 面补进 lib 类。
 // nativeToURI（java.net.URI 构造面）/nativeDeleteOnExit（VM 无退出泵）后置。
 namespace {
-std::string FileArg(const Value& v) { return Mutf8Arg(v); }
+std::string FileArg(const Value& v) {
+  return GuestPathToHost(Mutf8Arg(v));
+}
 
 Value NewBoundFileDescriptor(VMState& state, int hostfd, bool* ok) {
   VClass* fd_class = state.linker->FindClass("Ljava/io/FileDescriptor;");
@@ -1028,7 +1032,8 @@ Value FileNativeList(VMState& state, VObject* self, const Value* args, size_t n,
   while ((ent = ::readdir(dir)) != nullptr) {
     std::string name = ent->d_name;
     if (name == "." || name == "..") continue;
-    names.push_back(needs_sep ? path + "/" + name : path + name);
+    names.push_back(
+        HostPathToGuest(needs_sep ? path + "/" + name : path + name));
   }
   ::closedir(dir);
   VClass* arr_class = state.linker->FindClass("[Ljava/lang/String;");
@@ -2600,40 +2605,8 @@ Value FCNativeMap(VMState& state, VObject* self, const Value* args, size_t n, bo
 
   // lib java.nio.DirectByteBuffer(long addr, int cap, Object ob) 例化（数据面
   // 在 lib：Buffer.address 绝对地址 + Unsafe 地址形字节缝）
-  VClass* dbb = state.linker->FindClass("Ljava/nio/DirectByteBuffer;");
-  if (dbb == nullptr || !CheckClassDefinition(state, dbb) ||
-      !state.linker->InitializeClass(dbb, &state)) {
-    if (!state.HasPendingException()) {
-      state.ThrowNew("Ljava/lang/InternalError;", "java.nio.DirectByteBuffer missing");
-    }
-    *ok = false;
-    return r;
-  }
-  VMethod* ctor = nullptr;
-  for (auto& m : dbb->direct_methods) {
-    if (m.name == "<init>" && m.param_types.size() == 3 && m.param_types[0] == "J" &&
-        m.param_types[1] == "I" && m.param_types[2] == "Ljava/lang/Object;") {
-      ctor = &m;
-    }
-  }
-  VObject* buf = state.linker->AllocObject(dbb);
-  if (ctor == nullptr || buf == nullptr) {
-    state.ThrowNew("Ljava/lang/InternalError;", "DirectByteBuffer ctor missing");
-    *ok = false;
-    return r;
-  }
-  Value cargs[4] = {};
-  cargs[0].ref = buf;
-  cargs[1].l = user_addr;
-  cargs[2].i = static_cast<int32_t>(size);
-  cargs[3].ref = nullptr;
-  Value ignored{};
-  if (!InvokeMethod(state, ctor, cargs, 4, &ignored)) {
-    *ok = false;
-    return r;
-  }
-  r.ref = buf;
-  *ok = true;
+  r.ref = NewDirectByteBufferObject(state, user_addr,
+                                    static_cast<int32_t>(size), ok);
   return r;
 }
 
@@ -2655,41 +2628,9 @@ Value ByteBufferAllocateDirect(VMState& state, VObject* self, const Value* args,
     *ok = false;
     return Value{};
   }
-  VClass* dbb = state.linker->FindClass("Ljava/nio/DirectByteBuffer;");
-  if (dbb == nullptr || !CheckClassDefinition(state, dbb) ||
-      !state.linker->InitializeClass(dbb, &state)) {
-    if (!state.HasPendingException()) {
-      state.ThrowNew("Ljava/lang/InternalError;", "java.nio.DirectByteBuffer missing");
-    }
-    *ok = false;
-    return Value{};
-  }
-  VMethod* ctor = nullptr;
-  for (auto& m : dbb->direct_methods) {
-    if (m.name == "<init>" && m.param_types.size() == 3 && m.param_types[0] == "J" &&
-        m.param_types[1] == "I" && m.param_types[2] == "Ljava/lang/Object;") {
-      ctor = &m;
-    }
-  }
-  VObject* buf = state.linker->AllocObject(dbb);
-  if (ctor == nullptr || buf == nullptr) {
-    state.ThrowNew("Ljava/lang/InternalError;", "DirectByteBuffer ctor missing");
-    *ok = false;
-    return Value{};
-  }
-  Value cargs[4] = {};
-  cargs[0].ref = buf;
-  cargs[1].l = static_cast<int64_t>(reinterpret_cast<uintptr_t>(mem));
-  cargs[2].i = cap;
-  cargs[3].ref = nullptr;
-  Value ignored{};
-  if (!InvokeMethod(state, ctor, cargs, 4, &ignored)) {
-    *ok = false;
-    return Value{};
-  }
   Value r{};
-  r.ref = buf;
-  *ok = true;
+  r.ref = NewDirectByteBufferObject(
+      state, static_cast<int64_t>(reinterpret_cast<uintptr_t>(mem)), cap, ok);
   return r;
 }
 

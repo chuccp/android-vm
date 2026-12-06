@@ -801,6 +801,66 @@ const std::string& CtxDataRoot() {
   return g_ctx_data_dir;
 }
 
+namespace {
+std::string ContextPackageName() {
+  VObject* app = GetContextApplicationInfo();
+  if (app == nullptr) return {};
+  for (VClass* klass = app->klass; klass != nullptr;
+       klass = klass->super_class) {
+    for (const VField& field : klass->instance_fields) {
+      if (field.name != "packageName") continue;
+      ObjHeader* value = nullptr;
+      std::memcpy(&value, app->field_data() + field.offset, sizeof(value));
+      return value == nullptr
+                 ? std::string()
+                 : static_cast<VString*>(value)->ToModifiedUtf8();
+    }
+  }
+  return {};
+}
+}  // namespace
+
+std::string GuestPathToHost(const std::string& path) {
+  const std::string package = ContextPackageName();
+  if (package.empty()) return path;
+  const std::string root = CtxDataRoot();
+  for (const std::string& alias :
+       {"/data/data/" + package, "/data/user/0/" + package}) {
+    if (path == alias) return root;
+    if (path.rfind(alias + "/", 0) == 0) {
+      return root + path.substr(alias.size());
+    }
+  }
+  for (const std::string& prefix :
+       {"/storage/emulated/0/Android/data/" + package,
+        "/sdcard/Android/data/" + package}) {
+    if (path == prefix) return root + "/external";
+    if (path.rfind(prefix + "/", 0) == 0) {
+      return root + "/external" + path.substr(prefix.size());
+    }
+  }
+  if (path.rfind("/sdcard/", 0) == 0) {
+    return "/storage/emulated/0/" + path.substr(8);
+  }
+  return path;
+}
+
+std::string HostPathToGuest(const std::string& path) {
+  const std::string package = ContextPackageName();
+  if (package.empty()) return path;
+  const std::string root = CtxDataRoot();
+  if (path == root) return "/data/user/0/" + package;
+  if (path.rfind(root + "/", 0) == 0) {
+    const std::string suffix = path.substr(root.size());
+    if (suffix.rfind("/external", 0) == 0) {
+      return "/storage/emulated/0/Android/data/" + package +
+             suffix.substr(std::string("/external").size());
+    }
+    return "/data/user/0/" + package + suffix;
+  }
+  return path;
+}
+
 // mkdir -p（逐段创建；已有目录视为成功）
 namespace {
 bool EnsureDirPath(const std::string& path) {
@@ -936,7 +996,7 @@ VObject* CtxExternalDirFace(VMState& state, VObject* self, const std::string& ki
       path += "/" + type;
     }
   }
-  EnsureDirPath(path);  // best-effort（AOSP：失败仅日志）
+  EnsureDirPath(GuestPathToHost(path));  // best-effort（AOSP：失败仅日志）
   return CtxMakeFile(state, path, ok);
 }
 

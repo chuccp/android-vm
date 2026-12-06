@@ -86,9 +86,8 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
                              GuestThread* current, std::string* error) {
   if (name == "__strlen_chk") {
     std::string value;
-    const uint64_t limit = cpu.ReadX(1);
-    if (limit > kStringLimit ||
-        !ReadGuestCString(address_space, cpu.ReadX(0), limit, &value,
+    const uint64_t limit = std::min<uint64_t>(cpu.ReadX(1), kStringLimit);
+    if (!ReadGuestCString(address_space, cpu.ReadX(0), limit, &value,
                           error)) {
       return false;
     }

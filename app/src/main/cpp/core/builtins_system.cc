@@ -419,6 +419,14 @@ Value LoadLibraryCommon(VMState& state, const std::string& name, bool* ok) {
   LibraryLoader loader = g_library_loader;
   std::string error;
   bool loaded = loader != nullptr && loader(name, &error);
+#if defined(__ANDROID__)
+  if (!loaded) {
+    __android_log_print(
+        ANDROID_LOG_ERROR, "DexVmNative",
+        "System.loadLibrary failed name=%s loader=%s error=%s",
+        name.c_str(), loader != nullptr ? "armed" : "missing", error.c_str());
+  }
+#endif
   if (state.HasPendingException()) {
     *ok = false;
     return Value{};

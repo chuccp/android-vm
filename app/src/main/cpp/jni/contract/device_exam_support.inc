@@ -713,9 +713,15 @@ using dexvm::runtime::VClass;
 // ActivityInfo 注册表（类名 dot -> 实例；getActivityInfo 查询 + applicationInfo
 // 装配回填——单例就绪在 Complete 后段，故表置于命名空间级）
 static std::map<std::string, dexvm::runtime::VObject*> s_activity_registry;
+static std::map<std::string, dexvm::runtime::VObject*> s_service_registry;
+static dexvm::runtime::VObject* s_launcher_activity = nullptr;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VMState;
 using dexvm::runtime::VString;
+
+VObject* MakeResolveInfo(VMState& state, VObject* activity, VObject* service);
+VObject* ResolveActivityInfo(VObject* intent);
+VObject* ResolveServiceInfo(VObject* intent);
 
 constexpr uint32_t kPublic = 0x1;
 constexpr uint32_t kStatic = 0x8;
@@ -871,6 +877,220 @@ Value I_GetPackagesForUid(VMState& state, VObject*, const Value*, size_t, bool* 
   }
   r.ref = arr;
   return r;
+}
+
+VObject* AllocGuestList(VMState& state, bool* ok) {
+  VClass* list_class = state.linker->FindClass("Ljava/util/ArrayList;");
+  if (list_class == nullptr || !state.linker->InitializeClass(list_class, &state)) {
+    state.ThrowNew("Ljava/lang/InternalError;", "ArrayList unavailable");
+    *ok = false;
+    return nullptr;
+  }
+  VObject* list = state.linker->AllocObject(list_class);
+  if (list == nullptr) {
+    ThrowOOM(state, "PackageManager result list");
+    *ok = false;
+    return nullptr;
+  }
+  Value ignored{};
+  if (!dexvm::runtime::InvokeVirtualNamed(
+          state, list, "<init>", {}, "V", nullptr, 0, &ignored)) {
+    *ok = false;
+    return nullptr;
+  }
+  return list;
+}
+
+Value I_GetInstalledPackages(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  VObject* list = AllocGuestList(state, ok);
+  if (list == nullptr) return Value{};
+  if (g_exam != nullptr && g_exam->package_info != nullptr) {
+    Value item{};
+    item.ref = g_exam->package_info;
+    Value ignored{};
+    if (!dexvm::runtime::InvokeVirtualNamed(
+            state, list, "add", {"Ljava/lang/Object;"}, "Z",
+            &item, 1, &ignored)) {
+      *ok = false;
+      return Value{};
+    }
+  }
+  Value result{};
+  result.ref = list;
+  return result;
+}
+
+Value I_GetInstalledApplications(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  VObject* list = AllocGuestList(state, ok);
+  if (list == nullptr) return Value{};
+  if (g_exam != nullptr && g_exam->application_info != nullptr) {
+    Value item{};
+    item.ref = g_exam->application_info;
+    Value ignored{};
+    if (!dexvm::runtime::InvokeVirtualNamed(
+            state, list, "add", {"Ljava/lang/Object;"}, "Z",
+            &item, 1, &ignored)) {
+      *ok = false;
+      return Value{};
+    }
+  }
+  Value result{};
+  result.ref = list;
+  return result;
+}
+
+Value I_GetPackageGids(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  VClass* array_class =
+      state.linker->FindArrayClass(state.linker->PrimitiveClass('I'));
+  VArray* values =
+      array_class != nullptr ? state.linker->AllocArray(array_class, 1) : nullptr;
+  if (values == nullptr) {
+    ThrowOOM(state, "getPackageGids");
+    *ok = false;
+    return result;
+  }
+  const uint64_t gid = static_cast<uint32_t>(::getgid());
+  std::memcpy(values->data(), &gid, sizeof(gid));
+  result.ref = values;
+  return result;
+}
+
+Value I_GetNameForUid(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value result{};
+  const int32_t uid =
+      n == 0 ? -1 : static_cast<int32_t>(args[0].i);
+  if (uid == static_cast<int32_t>(::getuid()) &&
+      g_exam != nullptr) {
+    result.ref = g_exam->package_name_str;
+  }
+  return result;
+}
+
+Value I_QueryIntentActivities(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value result{};
+  VObject* list = AllocGuestList(state, ok);
+  if (list == nullptr) return result;
+  VObject* intent =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  VObject* activity = ResolveActivityInfo(intent);
+  if (activity != nullptr) {
+    VObject* resolved = MakeResolveInfo(state, activity, nullptr);
+    if (resolved != nullptr) {
+      Value item{};
+      item.ref = reinterpret_cast<ObjHeader*>(resolved);
+      Value ignored{};
+      if (!dexvm::runtime::InvokeVirtualNamed(
+              state, list, "add", {"Ljava/lang/Object;"}, "Z",
+              &item, 1, &ignored)) {
+        *ok = false;
+        return result;
+      }
+    }
+  }
+  result.ref = reinterpret_cast<ObjHeader*>(list);
+  return result;
+}
+
+Value I_QueryBroadcastReceivers(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  result.ref = AllocGuestList(state, ok);
+  return result;
+}
+
+Value I_GetCallingUidOrThrow(
+    VMState&, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  result.i = static_cast<int32_t>(::getuid());
+  return result;
+}
+
+VObject* MakeResolveInfo(VMState& state, VObject* activity, VObject* service) {
+  VClass* klass = state.linker->FindClass("Landroid/content/pm/ResolveInfo;");
+  VObject* info = klass != nullptr ? state.linker->AllocObject(klass) : nullptr;
+  if (info == nullptr) return nullptr;
+  std::memset(info->field_data(), 0, 16);
+  SetRef(info, 0, reinterpret_cast<ObjHeader*>(activity));
+  SetRef(info, 8, reinterpret_cast<ObjHeader*>(service));
+  return info;
+}
+
+std::string IntentComponentClass(VObject* intent) {
+  if (intent == nullptr) return {};
+  for (VClass* k = intent->klass; k != nullptr; k = k->super_class) {
+    for (const dexvm::runtime::VField& field : k->instance_fields) {
+      if (field.name != "mComponentClass") continue;
+      ObjHeader* value = nullptr;
+      std::memcpy(&value, intent->field_data() + field.offset, sizeof(value));
+      return value != nullptr
+                 ? static_cast<VString*>(value)->ToModifiedUtf8()
+                 : std::string();
+    }
+  }
+  return {};
+}
+
+VObject* ResolveActivityInfo(VObject* intent) {
+  const std::string component = IntentComponentClass(intent);
+  if (!component.empty()) {
+    auto found = s_activity_registry.find(component);
+    if (found != s_activity_registry.end()) return found->second;
+    return nullptr;
+  }
+  if (s_launcher_activity != nullptr) return s_launcher_activity;
+  return s_activity_registry.empty()
+             ? nullptr
+             : s_activity_registry.begin()->second;
+}
+
+VObject* ResolveServiceInfo(VObject* intent) {
+  const std::string component = IntentComponentClass(intent);
+  if (!component.empty()) {
+    auto found = s_service_registry.find(component);
+    return found != s_service_registry.end() ? found->second : nullptr;
+  }
+  return s_service_registry.empty()
+             ? nullptr
+             : s_service_registry.begin()->second;
+}
+
+Value I_ResolveActivity(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value result{};
+  VObject* intent =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  VObject* activity = ResolveActivityInfo(intent);
+  if (activity != nullptr) {
+    result.ref = MakeResolveInfo(state, activity, nullptr);
+  }
+  return result;
+}
+
+Value I_ResolveService(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value result{};
+  VObject* intent =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  VObject* service = ResolveServiceInfo(intent);
+  if (service != nullptr) {
+    result.ref = MakeResolveInfo(state, nullptr, service);
+  }
+  return result;
 }
 
 Value I_GetPackageInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
@@ -1229,10 +1449,69 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   VClass* pm = linker->FindClass("Landroid/content/pm/PackageManager;");
   if (pm == nullptr) pm = make("Landroid/content/pm/PackageManager;", object, 0);
   if (pm != nullptr) {
+    VClass* resolve_info =
+        make("Landroid/content/pm/ResolveInfo;", object, 16);
+    if (resolve_info != nullptr) {
+      AddField(resolve_info, "activityInfo",
+               "Landroid/content/pm/ActivityInfo;", 0);
+      AddField(resolve_info, "serviceInfo",
+               "Landroid/content/pm/ServiceInfo;", 8);
+      added->push_back(
+          "field ResolveInfo.{activityInfo,serviceInfo}");
+    }
     AddIntrinsic(pm, "getPackageInfo",
                  {"Ljava/lang/String;", "I"}, "Landroid/content/pm/PackageInfo;", kPublic,
                  I_GetPackageInfo);
     AddIntrinsic(pm, "getPackagesForUid", {"I"}, "[Ljava/lang/String;", kPublic, I_GetPackagesForUid);
+    AddIntrinsic(pm, "getNameForUid", {"I"}, "Ljava/lang/String;", kPublic,
+                 I_GetNameForUid);
+    AddIntrinsic(pm, "getInstalledPackages", {"I"}, "Ljava/util/List;", kPublic,
+                 I_GetInstalledPackages);
+    AddIntrinsic(pm, "getInstalledPackages",
+                 {"Landroid/content/pm/PackageManager$PackageInfoFlags;"},
+                 "Ljava/util/List;", kPublic, I_GetInstalledPackages);
+    AddIntrinsic(pm, "getInstalledApplications", {"I"}, "Ljava/util/List;",
+                 kPublic, I_GetInstalledApplications);
+    AddIntrinsic(pm, "getInstalledApplications",
+                 {"Landroid/content/pm/PackageManager$ApplicationInfoFlags;"},
+                 "Ljava/util/List;", kPublic, I_GetInstalledApplications);
+    AddIntrinsic(pm, "getPackageGids",
+                 {"Ljava/lang/String;", "I"}, "[I", kPublic,
+                 I_GetPackageGids);
+    AddIntrinsic(pm, "getPackageGids", {"Ljava/lang/String;"}, "[I", kPublic,
+                 I_GetPackageGids);
+    AddIntrinsic(pm, "queryIntentActivities",
+                 {"Landroid/content/Intent;", "I"}, "Ljava/util/List;",
+                 kPublic, I_QueryIntentActivities);
+    AddIntrinsic(pm, "queryIntentActivities",
+                 {"Landroid/content/Intent;",
+                  "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
+                 "Ljava/util/List;", kPublic, I_QueryIntentActivities);
+    AddIntrinsic(pm, "queryBroadcastReceivers",
+                 {"Landroid/content/Intent;", "I"}, "Ljava/util/List;",
+                 kPublic, I_QueryBroadcastReceivers);
+    AddIntrinsic(pm, "queryBroadcastReceivers",
+                 {"Landroid/content/Intent;",
+                  "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
+                 "Ljava/util/List;", kPublic, I_QueryBroadcastReceivers);
+    AddIntrinsic(pm, "resolveActivity",
+                 {"Landroid/content/Intent;", "I"},
+                 "Landroid/content/pm/ResolveInfo;", kPublic,
+                 I_ResolveActivity);
+    AddIntrinsic(pm, "resolveActivity",
+                 {"Landroid/content/Intent;",
+                  "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
+                 "Landroid/content/pm/ResolveInfo;", kPublic,
+                 I_ResolveActivity);
+    AddIntrinsic(pm, "resolveService",
+                 {"Landroid/content/Intent;", "I"},
+                 "Landroid/content/pm/ResolveInfo;", kPublic,
+                 I_ResolveService);
+    AddIntrinsic(pm, "resolveService",
+                 {"Landroid/content/Intent;",
+                  "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
+                 "Landroid/content/pm/ResolveInfo;", kPublic,
+                 I_ResolveService);
     AddIntrinsic(pm, "getApplicationInfo",
                  {"Ljava/lang/String;", "I"}, "Landroid/content/pm/ApplicationInfo;", kPublic,
                  I_GetApplicationInfo);
@@ -1247,6 +1526,12 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     AddIntrinsic(ci, "getApplicationInfo", {}, "Landroid/content/pm/ApplicationInfo;", kPublic,
                  I_GetApplicationInfo);
     added->push_back("method ContextImpl.{getPackageManager,getPackageName,getApplicationInfo}");
+  }
+  VClass* binder = linker->FindClass("Landroid/os/Binder;");
+  if (binder != nullptr) {
+    AddIntrinsic(binder, "getCallingUidOrThrow", {}, "I", kPublic | kStatic,
+                 I_GetCallingUidOrThrow);
+    added->push_back("method Binder.getCallingUidOrThrow()");
   }
   // ActivityThread.getSystemContext()（补到既有 framework 内建类上）
   VClass* at = linker->FindClass("Landroid/app/ActivityThread;");
@@ -1430,6 +1715,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     // NameNotFoundException（AOSP 同口径）。
     static std::map<std::string, VObject*>* s_registry = nullptr;
     s_registry = new std::map<std::string, VObject*>(std::move(service_registry));
+    s_service_registry = *s_registry;
     VClass* pm2 = linker->FindClass("Landroid/content/pm/PackageManager;");
     if (pm2 != nullptr) {
       AddIntrinsic(pm2, "getServiceInfo",
@@ -1550,6 +1836,9 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     }
     // getActivityInfo(ComponentName,int)：无主抛 NameNotFoundException（AOSP 同口径）
     s_activity_registry = std::move(activity_registry);
+    auto launcher = s_activity_registry.find(mi.launcher_activity);
+    s_launcher_activity =
+        launcher != s_activity_registry.end() ? launcher->second : nullptr;
 #if defined(__ANDROID__)
     // 诊断（临时）：manifest activity 注册表快照（MainActivity onCreate 自查询面归因）。
     __android_log_print(ANDROID_LOG_INFO, "DexVmPm", "activity registry=%zu",
@@ -1660,7 +1949,13 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   // ApplicationInfo.dataDir = 虚拟身份数据目录（<hostData>/<packageName>：
   // 容器虚拟身份面 docs 29.2①；真实文件 IO 仍走 Context data dir=宿主 files）
   std::string virtual_data_dir = data_dir;
-  if (!package_name.empty()) virtual_data_dir += "/" + package_name;
+  const std::string package_suffix = "/" + package_name;
+  if (!package_name.empty() &&
+      (virtual_data_dir.size() < package_suffix.size() ||
+       virtual_data_dir.compare(virtual_data_dir.size() - package_suffix.size(),
+                                package_suffix.size(), package_suffix) != 0)) {
+    virtual_data_dir += package_suffix;
+  }
   SetRef(ctx->application_info, 24,
          reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_data_dir)));
   SetRef(ctx->application_info, 32,
@@ -1929,9 +2224,12 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     // 会话数据根：guest Context 文件面 / SharedPreferences 落盘 = 虚拟应用数据
     // 目录（<hostFiles>/apps/<package>；AOSP dataDir 语义）。未显式设置时回落
     // TMPDIR → 设备上常不可写，且跨会话不持久（账户/配置状态每次丢失）。
-    dexvm::runtime::SetContextDataDir(run->files_dir + "/" + run->manifest->package_name);
-    ProgressAppend("guest data dir: " + run->files_dir + "/" + run->manifest->package_name);
-    semface::Complete(s, run->linker, *run->manifest, run->target_apk, run->files_dir,
+    const std::string data_dir =
+        run->files_dir + "/" + run->manifest->package_name;
+    ::mkdir(data_dir.c_str(), 0700);
+    dexvm::runtime::SetContextDataDir(data_dir);
+    ProgressAppend("guest data dir: " + data_dir);
+    semface::Complete(s, run->linker, *run->manifest, run->target_apk, data_dir,
                       native_lib_dir, &sem_added);
     ProgressAppend("phase frameworkState ok (semface context)");
     // java.io.tmpdir = files 目录（与考卷入口同口径；lib Runtime 依赖可写临时目录）
@@ -2442,13 +2740,22 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
   if (path.empty()) {
     rec.detail = *error;
     rec.ok = false;
+    ProgressAppend("native load FAIL " + name + ": " + *error);
     ctx->log.push_back(std::move(rec));
     return false;
   }
   rec.path = path;
+  ProgressAppend("native load " + name + " -> " + path);
 
   // Guest ELF -> Guest CPU -> Guest JNI_OnLoad。CrashGuard 只负责记录 Guest
   // VM 内的失败，不允许转交宿主 loader 执行。
+  const std::string package_name =
+      g_exam != nullptr && g_exam->package_name_str != nullptr
+          ? reinterpret_cast<dexvm::runtime::VString*>(
+                g_exam->package_name_str)->ToModifiedUtf8()
+          : std::string();
+  ctx->vm->natives.SetGuestProcessIdentity(
+      package_name, dexvm::runtime::GetContextDataDir());
   CrashGuard guard;
   std::string load_error;
   bool loaded = guard.Run(
@@ -2461,6 +2768,7 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
     *error = load_error;
     rec.detail = std::move(load_error);
     rec.ok = false;
+    ProgressAppend("native load FAIL " + name + ": " + *error);
     ctx->log.push_back(std::move(rec));
     return false;
   }
@@ -2498,6 +2806,7 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
     return false;
   }
   ctx->log.push_back(std::move(rec));
+  ProgressAppend("native load ok " + name + ": " + ctx->log.back().detail);
   return true;
 }
 

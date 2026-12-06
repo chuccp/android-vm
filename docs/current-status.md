@@ -1,16 +1,26 @@
 # 当前实施状态
 
-> 更新时间：2026-12-05
-> 基线：`a9937ba feat(runtime): align path animation with host Skia`
+> 更新时间：2026-12-06
+> 基线：`35df320 feat(runtime): project guest proc identity and drawer visibility`
 > 本文是各设计、规格、实施和测试文档的当前状态入口。正文中的章节编号、
 > Android/ART 行为规格和未来阶段仍保持原意；本文记录已经落地并验证的边界。
 
 ## 1. 当前结论
 
-独立测试 APK 已能在本机可见 Android Emulator `emulator-5554`（API 37、
-x86_64）经设备内 MCP 导入，并按普通应用会话完成安装、启动、生命周期和
+独立测试 APK 已能在本机可见 Android Emulator `emulator-5554`（API 36、
+arm64-v8a）经设备内 MCP 导入，并按普通应用会话完成安装、启动、生命周期和
 首帧提交。`tools/imported_apk_tests.sh` 当前完整通过，最终输出
 `IMPORTED APK TEST PASS`。
+
+需要区分“导入 APK 主链通过”和“完整 Bionic 语义通过”：当前 target APK 的
+生命周期、首帧、native fixture 和完整 `nativeHookProbe` 均可运行。报告已形成
+Java/JNI/libc/syscall/raw procfs 的统一 UID/GID、FD、ELF、maps、线程、子进程、
+socket、popen 和文件系统结果。此前的 `memmove dst=0` 根因是 A64 单寄存器
+pre/post-index 存取漏掉基址写回，破坏 libc++ `std::string`；后续栈 canary
+失败则由 `statfs/statvfs` 桩超出 AArch64 结构大小导致。两项均已修复并有设备回归。
+这不等于任意加固 APK 自动通过；完整 A64 ISA/JIT、完整 JNI 边界、
+libc++/NDK 平台库和商业 APK 矩阵仍是缺口。逐项状态见
+[Guest Native / Bionic 缺口清单](guest-native-bionic-gap-checklist.md)。
 
 ```text
 MCP initialize / tools/list                  PASS
@@ -82,16 +92,16 @@ Host
 
 ## 3. Guest Native VM 能力
 
-| 能力 | 当前状态 |
-| --- | --- |
-| ABI | arm64-v8a 自研 Guest Native Machine；x86_64 同 ABI Android native backend |
-| ELF | ET_DYN、PT_LOAD、BSS、PT_DYNAMIC、PT_TLS、dynsym/dynstr、init/fini array |
-| Relocation | `RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64`、IRELATIVE、RELR、Android packed REL/RELA、DTPMOD/DTPREL/TPREL/TLSDESC |
-| CPU | 整数、分支、调用、load/store、pair、未缩放/寄存器偏移、PAC 子集、常用 SIMD |
-| JNI | 233 槽 JNIEnv/8 槽 JavaVM 全部安装 Guest thunk；已实现常用类、字符串、数组、异常、注册和静态回调行为 |
-| libc | target fixture 所需的 libc/pthread/property/dladdr/getpid shim |
-| 模块 | 多模块 Guest symbol graph、跨库导出、`dlopen/dlsym/dlclose`、TLS 注册、finalizer 与引用计数 |
-| 失败策略 | 未识别指令/符号/ABI 明确失败，不自动执行宿主代码 |
+| 能力 | 已验证范围 | 完整度 |
+| --- | --- | --- |
+| ABI | arm64-v8a 自研 Guest Native Machine；x86_64 同 ABI Android native backend | 🟡 arm64 target 子集；无自研 x86 CPU |
+| ELF | ET_DYN、PT_LOAD、BSS、PT_DYNAMIC、PT_TLS、dynsym/dynstr、init/fini array | 🟡 常用路径；依赖图和完整 linker 语义未完成 |
+| Relocation | `RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64`、IRELATIVE、RELR、Android packed REL/RELA、DTPMOD/DTPREL/TPREL/TLSDESC | 🟡 已验证使用面；完整 relocation 集合未完成 |
+| CPU | 整数、分支、调用、load/store、pair、未缩放/寄存器偏移、ASR/CLZ/REV/RBIT/高乘、PAC 子集、原子/exclusive 核心组、常用 NEON | 🟡 无完整 FP/SIMD、全部原子变体、FPCR/FPSR 和 JIT |
+| JNI | 233 槽 JNIEnv/8 槽 JavaVM 全部安装 Guest thunk；常用类、字符串、数组、异常、注册、静态回调和 DirectBuffer 行为 | 🟡 ABI 完整；多项生命周期/边界未完成 |
+| libc / libm | target fixture 所需的 libc/pthread/property/dladdr/getpid shim；目录枚举已接通 | 🟡 仍存在固定返回值和 ENOSYS 桩 |
+| 模块 | 多模块 Guest symbol graph、跨库导出、`dlopen/dlsym/dlclose`、TLS 注册、finalizer 与引用计数 | 🟡 flags、namespace、lazy binding 和自动依赖图未完成 |
+| 失败策略 | 未识别指令/符号/ABI 明确失败，不自动执行宿主代码 | ✅ 当前路径成立 |
 
 ## 4. 无 Hook 边界
 
@@ -128,7 +138,8 @@ tools/native_abi_audit.sh
 UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
 ```
 
-2026-12-05 最近一次完整设备结果：
+2026-12-05 最近一次完整设备结果（当前可见设备为 API 36 arm64；x86_64 行来自
+对应 ABI backend 回归）：
 
 | 检查 | 结果 |
 | --- | --- |
@@ -154,8 +165,10 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
 
 ## 6. 尚未承诺
 
-- 完整 Bionic、pthread/TLS、signal、JNI 全表、AArch64 JIT 和扩展平台回归的
-  实施顺序见 [完整平台运行时实施文档](nativevm-full-runtime-implementation.md)。
+- 完整 Bionic、pthread/TLS、signal、JNI 行为、AArch64 JIT 和扩展平台回归的
+  实施顺序见 [完整平台运行时实施文档](nativevm-full-runtime-implementation.md)；
+  当前实际完成度和阻塞项以
+  [Guest Native / Bionic 缺口清单](guest-native-bionic-gap-checklist.md) 为准。
 - 完整平台 P0 已完成：generated JNI/Bionic/A64/target/ABI manifests、
   `tools/native_abi_audit.sh`、Session-owned module generation。
 - 完整平台 P1 基础已实现：`A64ThreadContext`、`GuestThreadManager`、
@@ -179,7 +192,7 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
   external IFUNC、packed RELR 和 `dl_iterate_phdr` 已接入；目标新增
   packed RELR + external IFUNC 模块，`nativeAdvancedProbe` 返回 590；
   legacy Android packed RELA 模块返回 591。共享文件 mmap/msync 和 owned
-  module `dlclose` unmap 已通过。
+  module `dlclose` unmap 已通过；Guest module 卸载前会执行 `JNI_OnUnload`。
 - P2 TLS/finalizer 已接入：PT_TLS template、每 GuestThread TLS block、
   `DTPMOD64/DTPREL64/TPREL64/TLSDESC`、`__tls_get_addr`、动态 TLS
   descriptor resolver、`DT_FINI/DT_FINI_ARRAY`、`__cxa_atexit/__cxa_finalize`
@@ -189,9 +202,11 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
   callable 槽全部自动安装为 Guest token，不再出现空槽或宿主函数指针；
   Guest A64 已实测调用 `GetVersion`、JavaVM `GetEnv`。行为层已接入
   Field/Call/Nonvirtual/Static A/V/varargs、字符串、基础数组与
-  elements/region/critical、引用/异常、Monitor 和 DirectBuffer；target
+  elements/region/critical、引用/异常、Monitor 和 DirectBuffer。target
   `nativeJniBehaviorProbe` 已在设备上完成静态方法、int 数组和 UTF 字符串往返。
   `long double`、positional varargs、monitor 并发压力和所有边界诊断仍在继续。
+  `NATIVE ABI COMPLETE · probe=581` 已包含 Guest `.so -> A64 -> JNIEnv ->
+  DirectByteBuffer -> Java put/get` 的完整设备探针。
 - P3 Bionic 格式化面已接入：`snprintf/vsnprintf/sprintf/vsprintf`、
   fortified `*_chk` 入口、`fprintf/vfprintf/vasprintf`、Android log 与
   Guest syslog 共用独立的 AArch64 varargs/format 模块。target
@@ -206,6 +221,16 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
   `Linux/aarch64`，`gettimeofday/nanosleep/getppid/getuid/getgid`、
   `prctl` 和 `ptrace` 进入自有 syscall 路由；无调试器时 `ptrace` 返回
   `EPERM`。target `nativeSystemProbe` 返回 598。
+- 完整 `nativeHookProbe` 已在 `emulator-5554` 通过：报告返回
+  `libc/syscall.getuid=10214`、Guest cmdline/status、procfs/FD/maps/smaps、
+  AArch64 stat/statx、popen、IPv4 loopback 和 fork/waitpid 子进程。
+- `__fread_chk` 的 Bionic AArch64 ABI 参数顺序已修正，`/proc` 文件不再被读空；
+  `fopen/fread/fgets/fwrite/popen/pclose` 使用 Guest 文件句柄，不向 Guest
+  暴露宿主 `FILE*`。
+- syscall/VFS 新增 `statx`、`getdents64`、`access/symlink/statvfs`、
+  IPv4 `bind/connect/listen/accept/getsockname/sendto/recvfrom` 和
+  fork/waitpid。Java `Os`、`AccountManager`、`AppOpsManager`、
+  `UsageStatsManager` 的缺类/缺方法已补齐；内部/外部存储使用统一虚拟路径映射。
 - P3 常用 string/ctype/conversion 面已接入：`strcpy/strcat/strncpy`、
   `strchr/strrchr/strstr`、大小写比较、span/search、`mem*` 扩展、
   `atoi/strto*` 和 ctype 函数由独立 `guest_string` 模块执行。target
@@ -215,6 +240,10 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
   `nativeSocketProbe` 完成 Unix socketpair 双向收发并返回 600。
 - P3 Guest 私有环境表已接入：`getenv/setenv/unsetenv/clearenv` 使用 VM
   自己的变量表，不回读宿主环境；target `nativeEnvProbe` 返回 601。
+- P3 目录枚举已接入：`opendir/readdir/closedir` 使用 Guest 目录句柄和 AArch64
+  `struct dirent` 布局；target advanced probe 已在 nativevm host 回归中验证目录枚举。
+- M2 内存 DEX 加载已覆盖 `byte[]`、`byte[][]`、heap ByteBuffer 和 direct ByteBuffer；
+  `InMemoryDexClassLoader` 可直接读取应用自行解密到直接缓冲区的 DEX。
 - P5 解释器 SMC 已接入：Guest 地址空间写操作和 `mprotect/unmap/__clear_cache`
   推进 per-range code epoch；`LSLV/LSRV/ASRV/RORV`、UBFM、`MRS CTR_EL0`、
   `DC CVAU`、`IC IVAU`、cache barrier 和 A64 HINT（含 `YIELD`/`WFE`/
@@ -239,7 +268,10 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
   `setitimer/SIGALRM`，返回 595。SIGFPE 和宿主 signal handler 链仍在继续。
 - 尚未实现 arm64 设备上的 x86_64 Guest CPU 或跨 ABI 解释执行。
 - 尚未覆盖任意大型商业 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
-  JIT 和全部 JNI 边界。
+  JIT 和全部 JNI 边界。现有证据是 target/testapp 和本仓库 native 回归，
+  不是“所有加固检查必然通过”的承诺。
+- Guest Native/Bionic 的逐项实际缺口、当前阻塞项和实施顺序见
+  [Guest Native / Bionic 缺口清单](guest-native-bionic-gap-checklist.md)。
 - APK 内 `DT_NEEDED` 的自动 Guest 依赖图加载仍需扩展；当前 `target-app` 测试 APK 按
   payload -> fixture 顺序显式加载。
 - Surface/TextureView/GL 和完整 IME 输入链路仍未接线。
@@ -257,6 +289,7 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
 - [Guest Runtime 实施手册](runtime-implementation.md)
 - [Guest Native Machine VM 主计划](guest-native-machine-vm-design.md)
 - [Guest Native Machine VM 技术规格](guest-native-machine-vm-reference.md)
+- [Guest Native / Bionic 缺口清单](guest-native-bionic-gap-checklist.md)
 - [Guest Service Runtime 设计](service-runtime-design.md)
 - [架构重构与精简方案](runtime-architecture-refactor-plan.md)
 - [target-app 独立测试 APK](../target-app/README.md)

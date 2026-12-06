@@ -201,7 +201,7 @@ class GuestThreadManager {
              const std::vector<uint64_t>& arguments, std::string* error);
   GuestThreadResult Run(GuestThread* thread, uint64_t pc,
                         const std::vector<uint64_t>& arguments,
-                        uint64_t max_steps = 1000000);
+                        uint64_t max_steps = 50000000);
   int Join(uint32_t tid, uint64_t* result, std::string* error);
   int Detach(uint32_t tid, std::string* error);
   uint64_t GetSpecific(GuestThread* thread, uint32_t key) const;

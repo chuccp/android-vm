@@ -28,6 +28,9 @@ public class ActivityManager {
         public int pid;
         public int uid;
         public int importance;
+        public int importanceReasonCode;
+        public int importanceReasonPid;
+        public int lru;
         public String[] pkgList;
         public int[] pkgListUid;
     }
@@ -48,7 +51,9 @@ public class ActivityManager {
         if (outState == null) return;
         outState.pid = android.os.Process.myPid();
         outState.uid = android.os.Process.myUid();
+        outState.processName = android.os.Process.myProcessName();
         outState.importance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+        outState.importanceReasonCode = 0;
     }
 
     /** API 19+ 的低内存设备判据（VM 环境恒 false，走常规 WAL 分支）。 */
@@ -77,7 +82,12 @@ public class ActivityManager {
     }
 
     public java.util.List<RunningAppProcessInfo> getRunningAppProcesses() {
-        return new java.util.ArrayList<RunningAppProcessInfo>();
+        java.util.ArrayList<RunningAppProcessInfo> result =
+            new java.util.ArrayList<RunningAppProcessInfo>();
+        RunningAppProcessInfo self = new RunningAppProcessInfo();
+        getMyMemoryState(self);
+        result.add(self);
+        return result;
     }
 
     public java.util.List<AppTask> getAppTasks() {

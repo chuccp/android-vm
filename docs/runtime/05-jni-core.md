@@ -2,12 +2,18 @@
 
 [返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-06）：[统一状态入口](../current-status.md)。
+> 逐项 JNI/Native 缺口：[Guest Native / Bionic 缺口清单](../guest-native-bionic-gap-checklist.md)。
 
 [上一部分](04-coroutine-runtime.md) · [下一部分](06-jni-callbacks.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
 > Android/ART 原生行为为准，本地 ART 源码快照仅作对照。
+
+> as-built 边界：JNIEnv 233 槽和 JavaVM 8 槽的函数表已安装，常用 Call/Field/
+> Array/String/Reference/Exception/Monitor 和 DirectBuffer 路径已接通，
+> `DestroyJavaVM` 和 Attach/Detach 生命周期、复杂引用跨线程及全部 CheckJNI
+> 边界仍未完成。下面是对齐 Android 的行为规格，不代表所有条目已经实现。
 
 ## 15. JNI
 

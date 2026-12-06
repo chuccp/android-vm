@@ -4,12 +4,16 @@
 > [Guest Native Machine VM 主实施计划](guest-native-machine-vm-design.md)。
 
 > 状态：架构决策与实施规格；独立测试 APK 的设备路径已跑通。
-> 日期：2026-12-05
+> 日期：2026-12-06
 > 当前实施与回归矩阵：[current-status.md](current-status.md)
 > 完整 Bionic/JNI/signal/JIT/SMC 实施计划：[nativevm-full-runtime-implementation.md](nativevm-full-runtime-implementation.md)
+> 逐项 Native/Bionic 缺口：[guest-native-bionic-gap-checklist.md](guest-native-bionic-gap-checklist.md)
 > 目标：Guest APK 内的 ELF `.so` 由本项目自己的 ELF loader 装载，由自己的
 > CPU 解释器/JIT 执行；不调用宿主 `dlopen/dlsym` 装载 Guest `.so`，不把 Guest
 > 机器码入口交给宿主 CPU 直接执行，不借用宿主 ART 的 JNI 执行环境。
+> 2026-12-06 状态：完整 `nativeHookProbe` 已通过，包含 native/Java/libc/
+> syscall 身份、FD、maps、mountinfo、fork/socket/popen。`memmove` 根因是
+> A64 index writeback；后续 `statvfs` ABI 越界和 `__fread_chk` 参数顺序也已修复。
 
 ## 1. 结论
 
@@ -692,7 +696,7 @@ tools/nativevm_tests.sh
 | N2 JNI_OnLoad + target fixture | ✅ |
 | N3 Bionic/OS ABI | 🟡 target 所需子集 |
 | N4 C++/异常 | ⏳ |
-| N5 JIT/SMC | ⏳ |
+| N5 JIT/SMC | 🟡 解释器 SMC 完成；JIT 未实现 |
 | N6 多进程/真实商业 APK 矩阵 | ⏳ |
 
 ### N0：边界与骨架（已完成）

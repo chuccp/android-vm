@@ -2,12 +2,17 @@
 
 [返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-06）：[统一状态入口](../current-status.md)。
+> 逐项 JNI/Native 缺口：[Guest Native / Bionic 缺口清单](../guest-native-bionic-gap-checklist.md)。
 
 [上一部分](05-jni-core.md) · [下一部分](07-native-libraries.md)
 
 > 本手册为行为规格：实现为全自研 libdexvm.so（不编译 ART），执行语义以
 > Android/ART 原生行为为准，本地 ART 源码快照仅作对照。
+
+> as-built 边界：Guest native 回调、字符串、基础数组、异常、静态方法和
+> `JNI_OnLoad`/`RegisterNatives`/`JNI_OnUnload` 主链已验证；完整 varargs、
+> 跨线程引用、GC 竞争和异常边界仍按缺口清单推进。
 
 ## 15.16 JNI callback
 

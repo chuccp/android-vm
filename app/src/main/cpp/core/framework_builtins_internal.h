@@ -115,6 +115,8 @@ Value CRUpdateExtras(VMState& state, VObject* self, const Value* args, size_t n,
 Value CWAttachBaseContext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CWInitBase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 const std::string& CtxDataRoot();
+std::string GuestPathToHost(const std::string& path);
+std::string HostPathToGuest(const std::string& path);
 Value CtxDeleteDatabase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxDeviceProtectedContext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 std::string CtxExternalRoot();
@@ -315,11 +317,15 @@ Value MsgSetData(VMState& state, VObject* self, const Value* args, size_t n, boo
 Value MsgSetTarget(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsMyGid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsReadlink(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsUname(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsSysconf(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsAccess(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsSymlink(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsStatvfs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value WebViewCurrentPackage(VMState& state, VObject* self, const Value* args, size_t n,
                             bool* ok);
 Value PILoadXmlMetaData(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

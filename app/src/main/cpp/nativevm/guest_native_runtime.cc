@@ -1,6 +1,13 @@
 #include "nativevm/guest_native_runtime.h"
 
 #include <sys/mman.h>
+#include <sys/statvfs.h>
+#if defined(__ANDROID__)
+#include <sys/sysinfo.h>
+#endif
+#include <sys/wait.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #if defined(__ANDROID__)
@@ -14,8 +21,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <limits>
+#include <sstream>
 #include <set>
+#include <thread>
 #include <utility>
 
 #include "nativevm/guest_format.h"
@@ -24,6 +34,87 @@
 
 namespace dexvm::nativevm {
 namespace {
+
+#if defined(__LP64__)
+struct GuestStatFs {
+  uint64_t type;
+  uint64_t block_size;
+  uint64_t blocks;
+  uint64_t blocks_free;
+  uint64_t blocks_available;
+  uint64_t files;
+  uint64_t files_free;
+  int32_t fsid[2];
+  uint64_t name_length;
+  uint64_t fragment_size;
+  uint64_t flags;
+  uint64_t spare[4];
+};
+
+struct GuestStatVfs {
+  uint64_t block_size;
+  uint64_t fragment_size;
+  uint64_t blocks;
+  uint64_t blocks_free;
+  uint64_t blocks_available;
+  uint64_t files;
+  uint64_t files_free;
+  uint64_t files_available;
+  uint64_t fsid;
+  uint64_t flags;
+  uint64_t name_max;
+  uint32_t reserved[6];
+};
+
+static_assert(sizeof(GuestStatFs) == 120,
+              "Android arm64 struct statfs size changed");
+static_assert(sizeof(GuestStatVfs) == 112,
+              "Android arm64 struct statvfs size changed");
+#endif
+
+bool ReadHostFile(const std::string& path, std::string* bytes) {
+  bytes->clear();
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  std::array<char, 4096> buffer{};
+  ssize_t count = 0;
+  while ((count = ::read(fd, buffer.data(), buffer.size())) > 0) {
+    bytes->append(buffer.data(), static_cast<size_t>(count));
+  }
+  const bool ok = count == 0;
+  ::close(fd);
+  return ok;
+}
+
+std::string ReplaceStatusIdentity(const std::string& input,
+                                  const std::string& package_name) {
+  const uint32_t pid = static_cast<uint32_t>(::getpid());
+  const uint32_t uid = static_cast<uint32_t>(::getuid());
+  const uint32_t gid = static_cast<uint32_t>(::getgid());
+  std::istringstream lines(input);
+  std::ostringstream output;
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (line.rfind("Name:", 0) == 0) {
+      output << "Name:\t" << package_name << '\n';
+    } else if (line.rfind("Tgid:", 0) == 0) {
+      output << "Tgid:\t" << pid << '\n';
+    } else if (line.rfind("Pid:", 0) == 0) {
+      output << "Pid:\t" << pid << '\n';
+    } else if (line.rfind("TracerPid:", 0) == 0) {
+      output << "TracerPid:\t0\n";
+    } else if (line.rfind("Uid:", 0) == 0) {
+      output << "Uid:\t" << uid << '\t' << uid << '\t' << uid << '\t'
+             << uid << '\n';
+    } else if (line.rfind("Gid:", 0) == 0) {
+      output << "Gid:\t" << gid << '\t' << gid << '\t' << gid << '\t'
+             << gid << '\n';
+    } else {
+      output << line << '\n';
+    }
+  }
+  return output.str();
+}
 
 int EmitGuestLog(int priority, const std::string& tag,
                  const std::string& message) {
@@ -38,6 +129,28 @@ int EmitGuestLog(int priority, const std::string& tag,
 }
 
 }  // namespace
+
+struct GuestNativeRuntime::GuestDirectoryState {
+  DIR* stream = nullptr;
+  uint64_t entry_buffer = 0;
+  std::vector<std::string> virtual_names;
+  size_t virtual_index = 0;
+
+  ~GuestDirectoryState() {
+    if (stream != nullptr) ::closedir(stream);
+  }
+};
+
+struct GuestNativeRuntime::GuestFileState {
+  int fd = -1;
+  FILE* stream = nullptr;
+  bool close_with_pclose = false;
+  bool owned = true;
+  bool virtual_file = false;
+  bool error = false;
+  size_t offset = 0;
+  std::string bytes;
+};
 
 GuestNativeRuntime::GuestNativeRuntime()
     : threads_(std::make_unique<GuestThreadManager>(
@@ -224,6 +337,17 @@ GuestNativeRuntime::GuestNativeRuntime()
   }
 }
 
+void GuestNativeRuntime::SetProcessIdentity(std::string package_name,
+                                            std::string data_root) {
+  process_package_name_ = std::move(package_name);
+  process_data_root_ = std::move(data_root);
+  if (syscalls_ != nullptr) {
+    syscalls_->SetPathMapping(process_package_name_, process_data_root_);
+  }
+}
+
+GuestNativeRuntime::~GuestNativeRuntime() = default;
+
 bool GuestNativeRuntime::RebuildGuestEnvironment(std::string* error) {
   std::vector<std::pair<std::string, std::string>> entries;
   {
@@ -285,6 +409,19 @@ uint64_t GuestNativeRuntime::AllocateGuest(size_t size, size_t alignment,
     allocations_[address] = mapped_size;
   }
   return address;
+}
+
+void GuestNativeRuntime::ReleaseGuestAllocation(uint64_t address) {
+  size_t size = 0;
+  {
+    std::lock_guard<std::mutex> lock(allocation_mutex_);
+    auto allocation = allocations_.find(address);
+    if (allocation == allocations_.end()) return;
+    size = allocation->second;
+    allocations_.erase(allocation);
+  }
+  std::string ignored;
+  address_space_.Unmap(address, size, &ignored);
 }
 
 uint64_t GuestNativeRuntime::AllocateGuestString(const std::string& value,
@@ -369,6 +506,8 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
     result.error = std::move(error);
     return result;
   }
+  result.module_base = image->base();
+  result.module_generation = image->generation();
   if (run_initializers) {
     std::vector<uint64_t> exported_addresses;
     if (exported_initializers_only) {
@@ -639,6 +778,17 @@ bool GuestNativeRuntime::UnloadGuestLibrary(uint64_t module_base,
     if (error != nullptr) *error = "nativevm: unload module not found";
     return false;
   }
+  GuestSymbol on_unload = (*module)->FindSymbol("JNI_OnUnload");
+  if (on_unload.address != 0) {
+    NativeCallResult callback =
+        CallInternal(on_unload.address, {guest_java_vm_, 0});
+    if (!callback.ok) {
+      if (error != nullptr) {
+        *error = "nativevm: JNI_OnUnload failed: " + callback.error;
+      }
+      return false;
+    }
+  }
   const std::string& path = (*module)->guest_path();
   for (const auto& candidate : modules_) {
     if (candidate.get() == module->get()) continue;
@@ -876,11 +1026,19 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   const std::string& name = it->second;
   GuestThread* current_thread = threads_->Current();
   if (IsGuestStringSymbol(name)) {
-    return HandleGuestStringSymbol(name, cpu, address_space_, *threads_,
-                                   current_thread, error);
+    const bool ok = HandleGuestStringSymbol(name, cpu, address_space_,
+                                            *threads_, current_thread, error);
+    if (!ok && error != nullptr && error->empty()) {
+      *error = "nativevm: string external failed: " + name;
+    }
+    return ok;
   }
   if (IsGuestMathSymbol(name)) {
-    return HandleGuestMathSymbol(name, cpu, error);
+    const bool ok = HandleGuestMathSymbol(name, cpu, error);
+    if (!ok && error != nullptr && error->empty()) {
+      *error = "nativevm: math external failed: " + name;
+    }
+    return ok;
   }
   if (signals_ != nullptr && GuestSignalDispatcher::IsSignalSymbol(name)) {
     return signals_->HandleExternal(name, cpu, error);
@@ -937,6 +1095,22 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
           return true;
         }
         if (result.error != 0) {
+#if defined(__ANDROID__)
+          if (number == guest_syscall_numbers::kMmap) {
+            __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+                                "mmap failed errno=%d length=%llu flags=0x%llx",
+                                result.error,
+                                static_cast<unsigned long long>(arguments[1]),
+                                static_cast<unsigned long long>(arguments[3]));
+          }
+          if (number == guest_syscall_numbers::kOpenAt) {
+            __android_log_print(
+                ANDROID_LOG_ERROR, "DexVmNative",
+                "openat failed errno=%d dirfd=%lld flags=0x%llx",
+                result.error, static_cast<long long>(arguments[0]),
+                static_cast<unsigned long long>(arguments[2]));
+          }
+#endif
           return libc_abi
                      ? set_syscall_error(result.error)
                      : set_negative_result(result.error);
@@ -951,22 +1125,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     return value;
   };
-  auto guest_file = [&](uint64_t address) -> FILE* {
-    FILE* file = reinterpret_cast<FILE*>(address);
+  auto guest_file = [&](uint64_t handle) -> GuestFileState* {
     std::lock_guard<std::mutex> lock(file_mutex_);
-    return guest_files_.find(file) == guest_files_.end() ? nullptr : file;
+    auto entry = guest_files_.find(handle);
+    return entry == guest_files_.end() ? nullptr : entry->second.get();
   };
-  auto discard_allocation = [&](uint64_t address) {
-    size_t size = 0;
-    {
-      std::lock_guard<std::mutex> lock(allocation_mutex_);
-      auto allocation = allocations_.find(address);
-      if (allocation == allocations_.end()) return;
-      size = allocation->second;
-      allocations_.erase(allocation);
-    }
-    std::string ignored;
-    address_space_.Unmap(address, size, &ignored);
+  auto guest_directory = [&](uint64_t handle) -> GuestDirectoryState* {
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    auto entry = guest_directories_.find(handle);
+    return entry == guest_directories_.end() ? nullptr : entry->second.get();
   };
   auto format_from_registers = [&](uint64_t format_address,
                                    unsigned first_gp_register,
@@ -1214,7 +1381,67 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       return set_negative_result(EFAULT);
     }
     std::vector<uint8_t> info(kSysinfoSize, 0);
-    address_space_.Write(cpu.ReadX(0), info.data(), info.size());
+    const long page_size = ::sysconf(_SC_PAGESIZE);
+    const long physical_pages = ::sysconf(_SC_PHYS_PAGES);
+    long available_pages = -1;
+#if defined(_SC_AVPHYS_PAGES)
+    available_pages = ::sysconf(_SC_AVPHYS_PAGES);
+#endif
+    const uint64_t unit =
+        page_size > 0 ? static_cast<uint64_t>(page_size) : 1;
+    struct timespec uptime {};
+    ::clock_gettime(CLOCK_MONOTONIC, &uptime);
+    uint64_t total =
+        physical_pages > 0 ? static_cast<uint64_t>(physical_pages) * unit : 0;
+    uint64_t available =
+        available_pages > 0
+            ? static_cast<uint64_t>(available_pages) * unit
+            : total;
+    uint16_t process_count = 1;
+#if defined(__ANDROID__)
+    struct ::sysinfo native_info {};
+    if (::sysinfo(&native_info) == 0) {
+      const uint64_t native_unit =
+          native_info.mem_unit == 0 ? 1 : native_info.mem_unit;
+      total = static_cast<uint64_t>(native_info.totalram) * native_unit;
+      available = static_cast<uint64_t>(native_info.freeram) * native_unit;
+      process_count = native_info.procs;
+    }
+#endif
+    std::string meminfo;
+    {
+      const int fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        std::array<char, 4096> buffer{};
+        ssize_t count = 0;
+        while ((count = ::read(fd, buffer.data(), buffer.size())) > 0) {
+          meminfo.append(buffer.data(), static_cast<size_t>(count));
+        }
+        ::close(fd);
+      }
+    }
+    std::istringstream lines(meminfo);
+    std::string line;
+    while (std::getline(lines, line)) {
+      auto read_kib = [&](const char* key, uint64_t* output) {
+        const std::string prefix = std::string(key) + ":";
+        if (line.rfind(prefix, 0) != 0) return;
+        std::istringstream input(line.substr(prefix.size()));
+        uint64_t kib = 0;
+        if (input >> kib) *output = kib * 1024;
+      };
+      read_kib("MemTotal", &total);
+      read_kib("MemAvailable", &available);
+    }
+    const uint64_t uptime_seconds =
+        static_cast<uint64_t>(uptime.tv_sec);
+    if (!address_space_.WriteU64(cpu.ReadX(0), uptime_seconds) ||
+        !address_space_.WriteU64(cpu.ReadX(0) + 32, total) ||
+        !address_space_.WriteU64(cpu.ReadX(0) + 40, available) ||
+        !address_space_.WriteU16(cpu.ReadX(0) + 80, process_count) ||
+        !address_space_.WriteU32(cpu.ReadX(0) + 104, 1)) {
+      return set_negative_result(EFAULT);
+    }
     return set_result(0);
   }
   if (name == "getenv") {
@@ -1369,12 +1596,27 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     if (!address_space_.IsReadable(source, count) ||
         !address_space_.IsWritable(destination, count)) {
       if (error != nullptr) {
-        char detail[160];
-        std::snprintf(detail, sizeof(detail),
-                      "nativevm: memmove memory fault dst=0x%llx src=0x%llx size=%llu",
-                      static_cast<unsigned long long>(destination),
-                      static_cast<unsigned long long>(source),
-                      static_cast<unsigned long long>(count));
+        const uint64_t return_address = cpu.ReadX(30);
+        uint64_t return_offset = return_address;
+        for (const auto& module : modules_) {
+          if (return_address >= module->base() &&
+              return_address < module->base() + module->mapped_size()) {
+            return_offset = return_address - module->base();
+            break;
+          }
+        }
+        char detail[192];
+        std::snprintf(
+            detail, sizeof(detail),
+            "nativevm: memmove memory fault dst=0x%llx src=0x%llx size=%llu "
+            "lr=0x%llx off=0x%llx sp=0x%llx x19=0x%llx",
+            static_cast<unsigned long long>(destination),
+            static_cast<unsigned long long>(source),
+            static_cast<unsigned long long>(count),
+            static_cast<unsigned long long>(return_address),
+            static_cast<unsigned long long>(return_offset),
+            static_cast<unsigned long long>(cpu.context().sp),
+            static_cast<unsigned long long>(cpu.ReadX(19)));
         *error = detail;
       }
       return false;
@@ -1455,7 +1697,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       if (copy_size != 0 &&
           !address_space_.Read(old_address, reinterpret_cast<void*>(new_address),
                                static_cast<size_t>(copy_size))) {
-        discard_allocation(new_address);
+        ReleaseGuestAllocation(new_address);
         if (error != nullptr) *error = "nativevm: realloc copy fault";
         return false;
       }
@@ -1467,7 +1709,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(new_address);
   }
   if (name == "free") {
-    discard_allocation(cpu.ReadX(0));
+    ReleaseGuestAllocation(cpu.ReadX(0));
     return set_result(0);
   }
   if (name == "posix_memalign") {
@@ -1478,7 +1720,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       return set_result(static_cast<uint64_t>(ENOMEM));
     }
     if (out == 0 || !address_space_.WriteU64(out, address)) {
-      discard_allocation(address);
+      ReleaseGuestAllocation(address);
       return set_result(static_cast<uint64_t>(EFAULT));
     }
     return set_result(0);
@@ -1486,34 +1728,142 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "fopen") {
     const std::string path = read_string(cpu.ReadX(0));
     const std::string mode = read_string(cpu.ReadX(1));
-    FILE* file = std::fopen(path.c_str(), mode.c_str());
-    if (file != nullptr) {
-      std::lock_guard<std::mutex> lock(file_mutex_);
-      guest_files_.insert(file);
+    int flags = O_RDONLY;
+    const bool plus = mode.find('+') != std::string::npos;
+    if (mode.rfind("r", 0) == 0) {
+      flags = plus ? O_RDWR : O_RDONLY;
+    } else if (mode.rfind("w", 0) == 0) {
+      flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
+    } else if (mode.rfind("a", 0) == 0) {
+      flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
+    } else {
+      errno = EINVAL;
+      set_syscall_error(EINVAL);
+      return true;
     }
-    return set_result(reinterpret_cast<uint64_t>(file));
+    std::string projected;
+    if (!plus && mode.rfind("r", 0) == 0 &&
+        ProjectVirtualFile(path, &projected)) {
+      auto file = std::make_unique<GuestFileState>();
+      file->virtual_file = true;
+      file->bytes = std::move(projected);
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      const uint64_t handle = next_file_handle_++;
+      guest_files_[handle] = std::move(file);
+      return set_result(handle);
+    }
+    std::string host_path = path;
+    if (!process_data_root_.empty()) {
+      for (const std::string& data_alias :
+           {"/data/data/" + process_package_name_,
+            "/data/user/0/" + process_package_name_}) {
+        if (path == data_alias) {
+          host_path = process_data_root_;
+          break;
+        }
+        if (path.rfind(data_alias + "/", 0) == 0) {
+          host_path = process_data_root_ + path.substr(data_alias.size());
+          break;
+        }
+      }
+      for (const std::string& external_prefix :
+           {"/storage/emulated/0/Android/data/" + process_package_name_,
+            "/sdcard/Android/data/" + process_package_name_}) {
+        if (path == external_prefix) {
+          host_path = process_data_root_ + "/external";
+          break;
+        }
+        if (path.rfind(external_prefix + "/", 0) == 0) {
+          host_path = process_data_root_ + "/external" +
+                      path.substr(external_prefix.size());
+          break;
+        }
+      }
+    }
+    if (host_path.rfind("/sdcard/", 0) == 0) {
+      host_path = "/storage/emulated/0/" + host_path.substr(8);
+    }
+    errno = 0;
+    const int fd = ::open(host_path.c_str(), flags | O_CLOEXEC, 0666);
+    if (fd >= 0) {
+      auto file = std::make_unique<GuestFileState>();
+      file->fd = fd;
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      const uint64_t handle = next_file_handle_++;
+      guest_files_[handle] = std::move(file);
+      return set_result(handle);
+    } else {
+      const int saved_errno = errno == 0 ? EIO : errno;
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+                          "fopen failed path=%s mode=%s errno=%d",
+                          path.c_str(), mode.c_str(), saved_errno);
+#endif
+      set_syscall_error(saved_errno);
+      return true;
+    }
   }
   if (name == "fgets") {
     const uint64_t buffer = cpu.ReadX(0);
     const int count = static_cast<int>(cpu.ReadX(1));
-    FILE* file = guest_file(cpu.ReadX(2));
+    GuestFileState* file = guest_file(cpu.ReadX(2));
     if (file == nullptr) return set_result(0);
     if (!address_space_.IsWritable(buffer, count)) {
       if (error != nullptr) *error = "nativevm: fgets memory fault";
       return false;
     }
-    char* result =
-        std::fgets(reinterpret_cast<char*>(buffer), count, file);
-    return set_result(result != nullptr ? buffer : 0);
+    if (count <= 0) return set_result(0);
+    size_t written = 0;
+    while (written + 1 < static_cast<size_t>(count)) {
+      char byte = 0;
+      if (file->virtual_file) {
+        if (file->offset >= file->bytes.size()) break;
+        byte = file->bytes[file->offset++];
+      } else if (file->stream != nullptr) {
+        const int value = std::fgetc(file->stream);
+        if (value == EOF) {
+          if (std::ferror(file->stream) != 0) file->error = true;
+          break;
+        }
+        byte = static_cast<char>(value);
+      } else {
+        const ssize_t read = ::read(file->fd, &byte, 1);
+        if (read < 0) {
+          file->error = true;
+          errno = errno;
+          break;
+        }
+        if (read == 0) break;
+      }
+      if (!address_space_.WriteU8(buffer + written, static_cast<uint8_t>(byte))) {
+        if (error != nullptr) *error = "nativevm: fgets output fault";
+        return false;
+      }
+      ++written;
+      if (byte == '\n') break;
+    }
+    if (written == 0) {
+      return set_result(0);
+    }
+    if (!address_space_.WriteU8(buffer + written, 0)) {
+      if (error != nullptr) *error = "nativevm: fgets terminator fault";
+      return false;
+    }
+    return set_result(buffer);
   }
   if (name == "fclose") {
-    FILE* file = guest_file(cpu.ReadX(0));
+    const uint64_t handle = cpu.ReadX(0);
+    GuestFileState* file = guest_file(handle);
     if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
-    {
-      std::lock_guard<std::mutex> lock(file_mutex_);
-      guest_files_.erase(file);
+    int status = 0;
+    if (!file->virtual_file && file->owned) {
+      status = file->close_with_pclose
+                   ? ::pclose(file->stream)
+                   : ::close(file->fd);
     }
-    return set_result(static_cast<uint64_t>(std::fclose(file)));
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    guest_files_.erase(handle);
+    return set_result(static_cast<uint64_t>(status));
   }
   if (name == "strtol") {
     const std::string text = read_string(cpu.ReadX(0));
@@ -1521,48 +1871,152 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         std::strtol(text.c_str(), nullptr, static_cast<int>(cpu.ReadX(2)))));
   }
   if (name == "fwrite") {
-    FILE* file = guest_file(cpu.ReadX(3));
+    GuestFileState* file = guest_file(cpu.ReadX(3));
     if (file == nullptr) return set_result(0);
-    return set_result(std::fwrite(reinterpret_cast<const void*>(cpu.ReadX(0)),
-                                  cpu.ReadX(1), cpu.ReadX(2), file));
+    if (file->virtual_file || cpu.ReadX(1) == 0) {
+      file->error = true;
+      return set_result(0);
+    }
+    const size_t bytes = cpu.ReadX(1) * cpu.ReadX(2);
+    if (file->stream != nullptr) {
+      const size_t written = std::fwrite(
+          reinterpret_cast<const void*>(cpu.ReadX(0)), cpu.ReadX(1),
+          cpu.ReadX(2), file->stream);
+      return set_result(written);
+    }
+    const ssize_t written = file->fd < 0
+                                ? -1
+                                : ::write(file->fd,
+                                          reinterpret_cast<const void*>(
+                                              cpu.ReadX(0)),
+                                          bytes);
+    return set_result(written < 0 ? 0
+                                  : static_cast<uint64_t>(written) /
+                                        cpu.ReadX(1));
   }
   if (name == "fread" || name == "__fread_chk") {
     const uint64_t buffer = cpu.ReadX(0);
-    const uint64_t size =
-        name == "fread" ? cpu.ReadX(1) : cpu.ReadX(2);
-    const uint64_t count =
-        name == "fread" ? cpu.ReadX(2) : cpu.ReadX(3);
-    FILE* file = guest_file(
-        name == "fread" ? cpu.ReadX(3) : cpu.ReadX(4));
+    const uint64_t size = cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(2);
+    GuestFileState* file = guest_file(cpu.ReadX(3));
+    const uint64_t buffer_capacity =
+        name == "__fread_chk" ? cpu.ReadX(4) : UINT64_MAX;
     if (file == nullptr || (size != 0 && count > (1u << 20) / size) ||
-        !address_space_.IsWritable(buffer, size * count)) {
+        size * count > buffer_capacity ||
+        !address_space_.IsWritable(
+            buffer, std::min<uint64_t>(size * count, buffer_capacity))) {
       return set_result(0);
     }
-    return set_result(std::fread(reinterpret_cast<void*>(buffer), size,
-                                 count, file));
+    if (size == 0 || count == 0) return set_result(0);
+    const size_t requested =
+        std::min<uint64_t>(size * count, buffer_capacity);
+    size_t read = 0;
+    if (file->virtual_file) {
+      const size_t available = file->bytes.size() - std::min(
+          file->offset, file->bytes.size());
+      read = std::min(requested, available);
+      if (read != 0 &&
+          !address_space_.Write(buffer, file->bytes.data() + file->offset,
+                                read)) {
+        return set_result(0);
+      }
+      file->offset += read;
+    } else if (file->stream != nullptr) {
+      const size_t elements =
+          std::fread(reinterpret_cast<void*>(buffer), size, count,
+                     file->stream);
+      read = elements * size;
+      file->error = std::ferror(file->stream) != 0;
+    } else {
+      errno = 0;
+      const ssize_t result =
+          ::read(file->fd, reinterpret_cast<void*>(buffer), requested);
+      if (result < 0) {
+        file->error = true;
+      } else {
+        read = static_cast<size_t>(result);
+      }
+    }
+#if defined(__ANDROID__)
+    if (read == 0 && count != 0 && file->error) {
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+                          "fread returned zero size=%llu count=%llu errno=%d",
+                          static_cast<unsigned long long>(size),
+                          static_cast<unsigned long long>(count), errno);
+    }
+#endif
+    return set_result(read / size);
   }
   if (name == "fputc") {
-    FILE* file = guest_file(cpu.ReadX(1));
+    GuestFileState* file = guest_file(cpu.ReadX(1));
     if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
-    return set_result(static_cast<uint64_t>(std::fputc(
-        static_cast<int>(cpu.ReadX(0)), file)));
+    if (file->virtual_file) {
+      file->error = true;
+      return set_result(static_cast<uint64_t>(-1LL));
+    }
+    const unsigned char byte = static_cast<unsigned char>(cpu.ReadX(0));
+    const int result =
+        file->stream != nullptr ? std::fputc(byte, file->stream)
+                                : ::write(file->fd, &byte, 1);
+    return set_result(result < 0 ? static_cast<uint64_t>(-1LL)
+                                 : static_cast<uint64_t>(byte));
   }
   if (name == "fputs") {
-    FILE* file = guest_file(cpu.ReadX(1));
+    GuestFileState* file = guest_file(cpu.ReadX(1));
     const std::string value = read_string(cpu.ReadX(0));
     if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
-    return set_result(std::fputs(value.c_str(), file) < 0
-                          ? static_cast<uint64_t>(-1LL)
-                          : static_cast<uint64_t>(value.size()));
+    if (file->virtual_file) {
+      file->error = true;
+      return set_result(static_cast<uint64_t>(-1LL));
+    }
+    const ssize_t written =
+        file->stream != nullptr
+            ? static_cast<ssize_t>(
+                  std::fputs(value.c_str(), file->stream)) < 0
+                  ? -1
+                  : static_cast<ssize_t>(value.size())
+            : ::write(file->fd, value.data(), value.size());
+    return set_result(written < 0 ? static_cast<uint64_t>(-1LL)
+                                  : static_cast<uint64_t>(written));
   }
   if (name == "fflush") {
     const uint64_t address = cpu.ReadX(0);
-    FILE* file = address == 0 ? nullptr : guest_file(address);
-    if (address != 0 && file == nullptr) {
+    if (address != 0 && guest_file(address) == nullptr) {
       return set_result(static_cast<uint64_t>(-1LL));
     }
-    return set_result(static_cast<uint64_t>(
-        std::fflush(file)));
+    GuestFileState* file = address == 0 ? nullptr : guest_file(address);
+    return set_result(
+        file != nullptr && file->stream != nullptr
+            ? static_cast<uint64_t>(std::fflush(file->stream))
+            : 0);
+  }
+  if (name == "popen") {
+    const std::string command = read_string(cpu.ReadX(0));
+    const std::string mode = read_string(cpu.ReadX(1));
+    FILE* stream = ::popen(command.c_str(), mode.c_str());
+    if (stream == nullptr) {
+      set_syscall_error(errno == 0 ? EIO : errno);
+      return true;
+    }
+    auto file = std::make_unique<GuestFileState>();
+    file->fd = ::fileno(stream);
+    file->stream = stream;
+    file->close_with_pclose = true;
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    const uint64_t handle = next_file_handle_++;
+    guest_files_[handle] = std::move(file);
+    return set_result(handle);
+  }
+  if (name == "pclose") {
+    const uint64_t handle = cpu.ReadX(0);
+    GuestFileState* file = guest_file(handle);
+    if (file == nullptr || file->stream == nullptr) {
+      return set_result(static_cast<uint64_t>(-1LL));
+    }
+    const int status = ::pclose(file->stream);
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    guest_files_.erase(handle);
+    return set_result(static_cast<uint64_t>(status));
   }
   if (name == "snprintf" || name == "__snprintf_chk") {
     const uint64_t format_address =
@@ -1619,11 +2073,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "fprintf") {
     std::string formatted;
     if (!format_from_registers(cpu.ReadX(1), 2, &formatted)) return false;
-    FILE* file = guest_file(cpu.ReadX(0));
+    GuestFileState* file = guest_file(cpu.ReadX(0));
     if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
-    const size_t written =
-        std::fwrite(formatted.data(), 1, formatted.size(), file);
-    return set_result(static_cast<uint64_t>(written));
+    if (file->virtual_file || file->fd < 0) {
+      return set_result(static_cast<uint64_t>(-1LL));
+    }
+    const ssize_t written =
+        ::write(file->fd, formatted.data(), formatted.size());
+    return set_result(written < 0 ? static_cast<uint64_t>(-1LL)
+                                  : static_cast<uint64_t>(written));
   }
   if (name == "dprintf") {
     std::string formatted;
@@ -1642,11 +2100,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     if (!format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted)) {
       return false;
     }
-    FILE* file = guest_file(cpu.ReadX(0));
+    GuestFileState* file = guest_file(cpu.ReadX(0));
     if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
-    const size_t written =
-        std::fwrite(formatted.data(), 1, formatted.size(), file);
-    return set_result(static_cast<uint64_t>(written));
+    if (file->virtual_file || file->fd < 0) {
+      return set_result(static_cast<uint64_t>(-1LL));
+    }
+    const ssize_t written =
+        ::write(file->fd, formatted.data(), formatted.size());
+    return set_result(written < 0 ? static_cast<uint64_t>(-1LL)
+                                  : static_cast<uint64_t>(written));
   }
   if (name == "vasprintf") {
     std::string formatted;
@@ -1661,11 +2123,11 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     if (!address_space_.Write(output, formatted.c_str(),
                               formatted.size() + 1)) {
-      discard_allocation(output);
+      ReleaseGuestAllocation(output);
       return set_syscall_error(EFAULT);
     }
     if (!address_space_.WriteU64(output_address, output)) {
-      discard_allocation(output);
+      ReleaseGuestAllocation(output);
       return set_syscall_error(EFAULT);
     }
     return set_result(static_cast<uint64_t>(
@@ -2176,9 +2638,28 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(syscalls_->guest_page_size());
   }
   if (name == "sysconf") {
-    constexpr uint64_t kScPageSize = 30;
-    if (cpu.ReadX(0) != kScPageSize) return set_negative_result(EINVAL);
-    return set_result(syscalls_->guest_page_size());
+    constexpr uint64_t kScProcessorsConf = 96;
+    constexpr uint64_t kScProcessorsOnline = 97;
+    constexpr uint64_t kScPageSize = 39;
+    constexpr uint64_t kScPhysicalPages = 98;
+    constexpr uint64_t kScAvailablePages = 99;
+    const uint64_t key = cpu.ReadX(0);
+    if (key == kScPageSize) return set_result(syscalls_->guest_page_size());
+    if (key == kScProcessorsConf || key == kScProcessorsOnline) {
+      return set_result(std::max(1u, std::thread::hardware_concurrency()));
+    }
+    if (key == kScPhysicalPages || key == kScAvailablePages) {
+#if defined(_SC_AVPHYS_PAGES)
+      const long pages =
+          ::sysconf(key == kScPhysicalPages ? _SC_PHYS_PAGES
+                                           : _SC_AVPHYS_PAGES);
+#else
+      const long pages =
+          key == kScPhysicalPages ? ::sysconf(_SC_PHYS_PAGES) : -1;
+#endif
+      return pages < 0 ? set_syscall_error(errno) : set_result(pages);
+    }
+    return set_syscall_error(EINVAL);
   }
   if (name == "read" || name == "__read_chk" || name == "write" ||
       name == "__write_chk" ||
@@ -2528,8 +3009,24 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "getauxval") {
     constexpr uint64_t kAtPagesz = 6;
-    if (cpu.ReadX(0) == kAtPagesz) {
+    constexpr uint64_t kAtExecfn = 2;
+    constexpr uint64_t kAtUid = 11;
+    constexpr uint64_t kAtEuid = 12;
+    constexpr uint64_t kAtGid = 13;
+    constexpr uint64_t kAtEgid = 14;
+    constexpr uint64_t kAtSecure = 23;
+    const uint64_t key = cpu.ReadX(0);
+    if (key == kAtPagesz) {
       return set_result(syscalls_->guest_page_size());
+    }
+    if (key == kAtUid) return set_result(static_cast<uint64_t>(::getuid()));
+    if (key == kAtEuid) return set_result(static_cast<uint64_t>(::geteuid()));
+    if (key == kAtGid) return set_result(static_cast<uint64_t>(::getgid()));
+    if (key == kAtEgid) return set_result(static_cast<uint64_t>(::getegid()));
+    if (key == kAtSecure) return set_result(0);
+    if (key == kAtExecfn && !process_package_name_.empty()) {
+      return set_result(
+          AllocateGuestString(process_package_name_, error));
     }
     return set_result(0);
   }
@@ -2538,6 +3035,11 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     uint64_t out = cpu.ReadX(1);
     const char* value = "";
     if (key == "ro.build.version.sdk") value = "37";
+    if (key == "ro.build.version.release") value = "16";
+    if (key == "ro.product.model") value = "sdk_gphone64_arm64";
+    if (key == "ro.product.manufacturer") value = "Google";
+    if (key == "ro.product.brand") value = "google";
+    if (key == "ro.product.device") value = "emu64a";
 #if defined(__x86_64__)
     if (key == "ro.product.cpu.abi") value = "x86_64";
 #elif defined(__aarch64__)
@@ -2600,6 +3102,9 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(1);
   }
   if (name == "_exit") {
+    if (forked_child_process_) {
+      ::_exit(static_cast<int>(cpu.ReadX(0)));
+    }
     cpu.RequestThreadExit(static_cast<uint32_t>(cpu.ReadX(0)));
     return true;
   }
@@ -2607,15 +3112,144 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     EmitGuestLog(7, "GuestAssert", read_string(cpu.ReadX(0)));
     return raise_guest_abort();
   }
-  if (name == "opendir" || name == "popen") {
-    return set_syscall_error(ENOSYS);
+  if (name == "opendir") {
+    const std::string path = read_string(cpu.ReadX(0));
+    errno = 0;
+    DIR* stream = path == "/proc/self/fd" ? nullptr
+                                          : ::opendir(path.c_str());
+    const bool virtual_fd_directory = path == "/proc/self/fd";
+    if (stream == nullptr && !virtual_fd_directory) {
+      set_syscall_error(errno == 0 ? EIO : errno);
+      return set_result(0);
+    }
+    const uint64_t handle = AllocateGuest(1, 8, error);
+    const uint64_t entry_buffer = AllocateGuest(280, 8, error);
+    if (handle == 0 || entry_buffer == 0) {
+      if (handle != 0) ReleaseGuestAllocation(handle);
+      if (entry_buffer != 0) ReleaseGuestAllocation(entry_buffer);
+      ::closedir(stream);
+      set_syscall_error(ENOMEM);
+      return set_result(0);
+    }
+    auto state = std::make_unique<GuestDirectoryState>();
+    state->stream = stream;
+    state->entry_buffer = entry_buffer;
+    if (virtual_fd_directory) {
+      state->virtual_names = {".", ".."};
+      for (uint64_t fd : syscalls_->GuestFdNumbers()) {
+        state->virtual_names.push_back(std::to_string(fd));
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      guest_directories_[handle] = std::move(state);
+    }
+    return set_result(handle);
   }
-  if (name == "readdir") return set_result(0);
-  if (name == "closedir") return set_result(0);
-  if (name == "pclose") return set_negative_result(ENOSYS);
-  if (name == "fork" || name == "execv" || name == "waitpid" ||
-      name == "accept" || name == "bind" || name == "connect" ||
+  if (name == "readdir") {
+    GuestDirectoryState* directory = guest_directory(cpu.ReadX(0));
+    if (directory == nullptr) {
+      set_syscall_error(EBADF);
+      return set_result(0);
+    }
+    dirent* value = nullptr;
+    std::string virtual_name;
+    uint64_t inode = 0;
+    int64_t offset = 0;
+    uint8_t type = 0;
+    if (directory->stream == nullptr) {
+      if (directory->virtual_index >= directory->virtual_names.size()) {
+        return set_result(0);
+      }
+      virtual_name =
+          directory->virtual_names[directory->virtual_index++];
+    } else {
+      errno = 0;
+      value = ::readdir(directory->stream);
+      if (value == nullptr) {
+        if (errno != 0) set_syscall_error(errno);
+        return set_result(0);
+      }
+      virtual_name = value->d_name;
+      inode = static_cast<uint64_t>(value->d_ino);
+#if defined(__ANDROID__) || defined(__linux__)
+      offset = static_cast<int64_t>(value->d_off);
+#endif
+#if defined(DT_UNKNOWN)
+      type = value->d_type;
+#endif
+    }
+    const size_t name_length =
+        std::min<size_t>(virtual_name.size(), 255);
+    constexpr uint64_t kGuestDirentSize = 280;
+    if (!address_space_.WriteU64(directory->entry_buffer, inode) ||
+        !address_space_.WriteU64(directory->entry_buffer + 8,
+                                 static_cast<uint64_t>(offset)) ||
+        !address_space_.WriteU16(directory->entry_buffer + 16,
+                                 static_cast<uint16_t>(kGuestDirentSize)) ||
+        !address_space_.WriteU8(directory->entry_buffer + 18, type) ||
+        !address_space_.Write(directory->entry_buffer + 19,
+                              virtual_name.c_str(),
+                              name_length + 1)) {
+      set_syscall_error(EFAULT);
+      return set_result(0);
+    }
+    return set_result(directory->entry_buffer);
+  }
+  if (name == "closedir") {
+    const uint64_t handle = cpu.ReadX(0);
+    std::unique_ptr<GuestDirectoryState> directory;
+    {
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      auto entry = guest_directories_.find(handle);
+      if (entry == guest_directories_.end()) {
+        set_syscall_error(EBADF);
+        return set_result(UINT64_MAX);
+      }
+      directory = std::move(entry->second);
+      guest_directories_.erase(entry);
+    }
+    const uint64_t entry_buffer = directory->entry_buffer;
+    directory.reset();
+    ReleaseGuestAllocation(entry_buffer);
+    ReleaseGuestAllocation(handle);
+    return set_result(0);
+  }
+  if (name == "accept" || name == "bind" || name == "connect" ||
       name == "getsockname" || name == "listen") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    uint64_t number = 0;
+    if (name == "bind") number = guest_syscall_numbers::kBind;
+    if (name == "listen") number = guest_syscall_numbers::kListen;
+    if (name == "accept") number = guest_syscall_numbers::kAccept;
+    if (name == "connect") number = guest_syscall_numbers::kConnect;
+    if (name == "getsockname") number = guest_syscall_numbers::kGetsockname;
+    return dispatch_guest_syscall(number, arguments, true);
+  }
+  if (name == "fork") {
+    errno = 0;
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      forked_child_process_ = true;
+      syscalls_->SetForkedChild(true);
+    }
+    return pid < 0 ? set_syscall_error(errno == 0 ? EAGAIN : errno)
+                   : set_result(static_cast<uint64_t>(pid));
+  }
+  if (name == "waitpid") {
+    int status = 0;
+    errno = 0;
+    const pid_t result = ::waitpid(
+        static_cast<pid_t>(cpu.ReadX(0)), &status,
+        static_cast<int>(cpu.ReadX(2)));
+    if (result < 0) return set_syscall_error(errno);
+    if (cpu.ReadX(1) != 0) address_space_.WriteU32(cpu.ReadX(1), status);
+    return set_result(static_cast<uint64_t>(result));
+  }
+  if (name == "execv") {
     return set_negative_result(ENOSYS);
   }
   if (name == "getrlimit") {
@@ -2628,9 +3262,41 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     address_space_.WriteU64(cpu.ReadX(1) + 8, limit);
     return set_result(0);
   }
-  if (name == "getxattr") return set_negative_result(ENODATA);
+  if (name == "getxattr") {
+    const uint32_t uid = static_cast<uint32_t>(::getuid());
+    const uint32_t app_id = uid >= 10000 ? uid - 10000 : uid;
+    const uint32_t low = app_id & 0xff;
+    const uint32_t high = 256 + ((app_id >> 8) & 0xff);
+    const std::string label =
+        "u:r:untrusted_app:s0:c" + std::to_string(low) + ",c" +
+        std::to_string(high) + ",c512,c768";
+    const size_t required = label.size() + 1;
+    const uint64_t output = cpu.ReadX(2);
+    const uint64_t capacity = cpu.ReadX(3);
+    if (output == 0) return set_result(required);
+    if (capacity < required) return set_syscall_error(ERANGE);
+    if (!address_space_.IsWritable(output, required) ||
+        !address_space_.Write(output, label.c_str(), required)) {
+      return set_syscall_error(EFAULT);
+    }
+    return set_result(required);
+  }
   if (name == "realpath") {
-    const std::string path = read_string(cpu.ReadX(0));
+    std::string path = read_string(cpu.ReadX(0));
+    const std::string data_alias = "/data/data/" + process_package_name_;
+    if (path == data_alias || path.rfind(data_alias + "/", 0) == 0 ||
+        path.rfind("/sdcard/", 0) == 0) {
+      // These namespaces are projected rather than host-mounted.
+    } else {
+      std::string host_path = path;
+      if (host_path.rfind("/sdcard/", 0) == 0) {
+        host_path = "/storage/emulated/0/" + host_path.substr(8);
+      }
+      std::array<char, PATH_MAX> resolved{};
+      if (::realpath(host_path.c_str(), resolved.data()) != nullptr) {
+        path = resolved.data();
+      }
+    }
     if (cpu.ReadX(1) == 0) {
       return set_result(AllocateGuestString(path, error));
     }
@@ -2641,13 +3307,68 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(cpu.ReadX(1));
   }
   if (name == "statfs" || name == "statvfs") {
-    constexpr size_t kFilesystemInfoSize = 256;
-    if (!address_space_.IsWritable(cpu.ReadX(1), kFilesystemInfoSize)) {
-      return set_negative_result(EFAULT);
+#if defined(__LP64__)
+    const uint64_t output = cpu.ReadX(1);
+    const size_t output_size =
+        name == "statfs" ? sizeof(GuestStatFs) : sizeof(GuestStatVfs);
+    if (!address_space_.IsWritable(output, output_size)) {
+      return set_syscall_error(EFAULT);
     }
-    std::vector<uint8_t> info(kFilesystemInfoSize, 0);
-    address_space_.Write(cpu.ReadX(1), info.data(), info.size());
+    struct ::statvfs host{};
+    const std::string guest_path = read_string(cpu.ReadX(0));
+    std::string path = guest_path;
+    if (!process_data_root_.empty()) {
+      const std::string data_alias = "/data/data/" + process_package_name_;
+      if (guest_path == data_alias) {
+        path = process_data_root_;
+      } else if (guest_path.rfind(data_alias + "/", 0) == 0) {
+        path = process_data_root_ + guest_path.substr(data_alias.size());
+      } else if (guest_path.rfind("/sdcard/", 0) == 0) {
+        path = "/storage/emulated/0/" + guest_path.substr(8);
+      }
+    }
+    errno = 0;
+    if (::statvfs(path.c_str(), &host) != 0) {
+      return set_syscall_error(errno == 0 ? EIO : errno);
+    }
+    if (name == "statfs") {
+      GuestStatFs info{};
+      info.block_size = host.f_bsize;
+      info.blocks = host.f_blocks;
+      info.blocks_free = host.f_bfree;
+      info.blocks_available = host.f_bavail;
+      info.files = host.f_files;
+      info.files_free = host.f_ffree;
+      info.name_length = host.f_namemax;
+      info.fragment_size = host.f_frsize;
+      info.flags = host.f_flag;
+      const uint64_t fsid = static_cast<uint64_t>(host.f_fsid);
+      info.fsid[0] = static_cast<int32_t>(fsid);
+      info.fsid[1] = static_cast<int32_t>(fsid >> 32);
+      if (!address_space_.Write(output, &info, sizeof(info))) {
+        return set_syscall_error(EFAULT);
+      }
+    } else {
+      GuestStatVfs info{};
+      info.block_size = host.f_bsize;
+      info.fragment_size = host.f_frsize;
+      info.blocks = host.f_blocks;
+      info.blocks_free = host.f_bfree;
+      info.blocks_available = host.f_bavail;
+      info.files = host.f_files;
+      info.files_free = host.f_ffree;
+      info.files_available = host.f_favail;
+      info.fsid = static_cast<uint64_t>(host.f_fsid);
+      info.flags = host.f_flag;
+      info.name_max = host.f_namemax;
+      if (!address_space_.Write(output, &info, sizeof(info))) {
+        return set_syscall_error(EFAULT);
+      }
+    }
     return set_result(0);
+#else
+    return set_syscall_error(ENOTSUP);
+#endif
   }
   if (name == "sscanf" || name == "swprintf") return set_result(0);
   if (name == "strtod" || name == "strtof" || name == "strtold") {
@@ -2732,6 +3453,137 @@ NativeCallResult GuestNativeRuntime::CallExport(
     return result;
   }
   return CallAddress(symbol.address, arguments);
+}
+
+bool GuestNativeRuntime::ProjectVirtualFile(const std::string& path,
+                                            std::string* bytes) const {
+  if (bytes == nullptr || process_package_name_.empty()) return false;
+  bytes->clear();
+  if (forked_child_process_ && path.rfind("/proc/", 0) == 0) {
+    const size_t pid_end = path.find('/', 6);
+    if (pid_end != std::string::npos) {
+      char* end = nullptr;
+      const long pid =
+          std::strtol(path.c_str() + 6, &end, 10);
+      if (end == path.c_str() + pid_end &&
+          pid == static_cast<long>(::getppid())) {
+        const std::string suffix = path.substr(pid_end);
+        if (suffix == "/cmdline") {
+          bytes->assign(process_package_name_);
+          bytes->push_back('\0');
+          return true;
+        }
+        if (suffix == "/comm") {
+          *bytes = process_package_name_ + "\n";
+          return true;
+        }
+        if (suffix == "/status") {
+          std::string status;
+          if (!ReadHostFile("/proc/self/status", &status)) return false;
+          *bytes = ReplaceStatusIdentity(status, process_package_name_);
+          return true;
+        }
+        if (suffix == "/attr/current") {
+          return ReadHostFile("/proc/self/attr/current", bytes);
+        }
+        if (suffix.rfind("/task/", 0) == 0 && suffix.size() >= 5 &&
+            suffix.compare(suffix.size() - 5, 5, "/comm") == 0) {
+          *bytes = process_package_name_ + "\n";
+          return true;
+        }
+        if (suffix.rfind("/task/", 0) == 0 && suffix.size() >= 7 &&
+            suffix.compare(suffix.size() - 7, 7, "/status") == 0) {
+          std::string status;
+          if (!ReadHostFile("/proc/self/status", &status)) return false;
+          *bytes = ReplaceStatusIdentity(status, process_package_name_);
+          return true;
+        }
+      }
+    }
+  }
+  if (path == "/proc/self/cmdline" ||
+      path == "/proc/thread-self/cmdline") {
+    bytes->assign(process_package_name_);
+    bytes->push_back('\0');
+    return true;
+  }
+  const bool status_path =
+      path == "/proc/self/status" || path == "/proc/thread-self/status" ||
+      (path.rfind("/proc/self/task/", 0) == 0 &&
+       path.size() >= 7 && path.compare(path.size() - 7, 7, "/status") == 0);
+  if (status_path) {
+    std::string status;
+    if (!ReadHostFile("/proc/self/status", &status)) return false;
+    *bytes = ReplaceStatusIdentity(status, process_package_name_);
+    return true;
+  }
+  const bool comm_path =
+      path == "/proc/thread-self/comm" ||
+      (path.rfind("/proc/self/task/", 0) == 0 &&
+       path.size() >= 5 && path.compare(path.size() - 5, 5, "/comm") == 0);
+  if (comm_path) {
+    *bytes = process_package_name_ + "\n";
+    return true;
+  }
+  const bool attr_path =
+      path == "/proc/self/attr/current" ||
+      path == "/proc/thread-self/attr/current" ||
+      (path.rfind("/proc/self/task/", 0) == 0 &&
+       path.size() >= 13 &&
+       path.compare(path.size() - 13, 13, "/attr/current") == 0);
+  if (attr_path) {
+    return ReadHostFile("/proc/self/attr/current", bytes);
+  }
+  if (path == "/proc/self/cgroup") {
+    return ReadHostFile("/proc/self/cgroup", bytes);
+  }
+  if (path == "/proc/self/mountinfo") {
+    *bytes =
+        "1 0 0:1 / / rw,relatime shared:1 - rootfs rootfs rw\n"
+        "2 1 0:2 / " +
+        process_data_root_ +
+        " rw,nosuid,nodev,noexec,relatime shared:2 - ext4 /dev/block/data rw\n";
+    return true;
+  }
+  const bool maps_path =
+      path == "/proc/self/maps" || path == "/proc/thread-self/maps";
+  const bool smaps_path =
+      path == "/proc/self/smaps" || path == "/proc/thread-self/smaps";
+  if (maps_path || smaps_path) {
+    std::ostringstream output;
+    for (const GuestRange& range : address_space_.ranges()) {
+      if (range.begin >= range.end) continue;
+      char permissions[5] = {
+          (range.protection & PROT_READ) != 0 ? 'r' : '-',
+          (range.protection & PROT_WRITE) != 0 ? 'w' : '-',
+          (range.protection & PROT_EXEC) != 0 ? 'x' : '-',
+          'p', '\0'};
+      char prefix[64];
+      std::snprintf(prefix, sizeof(prefix),
+                    "%08llx-%08llx %s 00000000 00:00 0 ",
+                    static_cast<unsigned long long>(range.begin),
+                    static_cast<unsigned long long>(range.end), permissions);
+      output << prefix << range.name << '\n';
+      if (smaps_path) {
+        output << "Size:              "
+               << ((range.end - range.begin) / 1024) << " kB\n"
+               << "Rss:               0 kB\n"
+               << "Pss:               0 kB\n";
+      }
+    }
+    *bytes = output.str();
+    return true;
+  }
+  if (path == "/proc/self/smaps_rollup" ||
+      path == "/proc/thread-self/smaps_rollup") {
+    *bytes =
+        "Rss:               0 kB\n"
+        "Pss:               0 kB\n"
+        "Pss_Anon:          0 kB\n"
+        "Pss_File:          0 kB\n";
+    return true;
+  }
+  return false;
 }
 
 bool GuestNativeRuntime::FindExport(const std::string& name,

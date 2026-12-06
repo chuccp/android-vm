@@ -16,6 +16,7 @@
 #include "core/class_linker.h"
 #include "core/exception.h"
 #include "core/interpreter.h"
+#include "core/lib_object_factory.h"
 #include "jni/native_manager.h"
 #include "jni/reflection.h"
 
@@ -2123,19 +2124,58 @@ void JniDeleteWeakGlobalRef(JNIEnv* env, jobject ref) {
   if (!e->vm->globals.Remove(ToHandle(ref))) e->Warn("DeleteWeakGlobalRef: stale reference");
 }
 
-// ---- Direct buffer（docs 15.9；M2 后置：告警桩）----
+// ---- Direct buffer（docs 15.9 / §28.3）----
 
-jobject JniNewDirectByteBuffer(JNIEnv* env, void*, jlong) {
-  Ext(env)->Warn("NewDirectByteBuffer: not supported (M2 后置)");
-  return nullptr;
+bool DirectBufferFields(JNIEnvExt* env, jobject buffer, uint64_t* address,
+                        int32_t* capacity) {
+  if (env == nullptr || env->vmstate == nullptr || buffer == nullptr) {
+    return false;
+  }
+  ObjHeader* obj = DecodeObj(env, buffer);
+  if (obj == nullptr || obj->klass == nullptr) return false;
+  VClass* direct = env->vmstate->linker->FindClass(
+      "Ljava/nio/DirectByteBuffer;");
+  if (direct == nullptr || !direct->IsAssignableFrom(obj->klass)) return false;
+  VField* address_field = FindField(obj->klass, "address", "J", false);
+  VField* capacity_field = FindField(obj->klass, "capacity", "I", false);
+  if (address_field == nullptr || capacity_field == nullptr) return false;
+  const uint8_t* data = static_cast<VObject*>(obj)->field_data();
+  if (address != nullptr) {
+    *address = LoadSlot(data + address_field->offset);
+  }
+  if (capacity != nullptr) {
+    *capacity = static_cast<int32_t>(
+        LoadSlot(data + capacity_field->offset));
+  }
+  return true;
 }
-void* JniGetDirectBufferAddress(JNIEnv* env, jobject) {
-  Ext(env)->Warn("GetDirectBufferAddress: not supported (M2 后置)");
-  return nullptr;
+
+jobject JniNewDirectByteBuffer(JNIEnv* env, void* address, jlong capacity) {
+  JNIEnvExt* e = Ext(env);
+  if (e->vmstate == nullptr) {
+    e->Warn("NewDirectByteBuffer: no Guest VM state");
+    return nullptr;
+  }
+  if (capacity < 0 || capacity > INT32_MAX) return nullptr;
+  bool ok = true;
+  VObject* buffer = dexvm::runtime::NewDirectByteBufferObject(
+      *e->vmstate, static_cast<int64_t>(reinterpret_cast<uintptr_t>(address)),
+      static_cast<int32_t>(capacity), &ok);
+  return ok ? EncodeObj(e, buffer) : nullptr;
 }
-jlong JniGetDirectBufferCapacity(JNIEnv* env, jobject) {
-  Ext(env)->Warn("GetDirectBufferCapacity: not supported (M2 后置)");
-  return -1;
+
+void* JniGetDirectBufferAddress(JNIEnv* env, jobject buffer) {
+  uint64_t address = 0;
+  return DirectBufferFields(Ext(env), buffer, &address, nullptr)
+             ? reinterpret_cast<void*>(static_cast<uintptr_t>(address))
+             : nullptr;
+}
+
+jlong JniGetDirectBufferCapacity(JNIEnv* env, jobject buffer) {
+  int32_t capacity = 0;
+  return DirectBufferFields(Ext(env), buffer, nullptr, &capacity)
+             ? static_cast<jlong>(capacity)
+             : -1;
 }
 
 // ---- JavaVM 函数表（M1 简化：单 VM / 主 Env）----

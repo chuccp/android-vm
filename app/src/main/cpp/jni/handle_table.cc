@@ -156,7 +156,7 @@ bool LocalRefTable::EnsureCapacity(int32_t capacity) const {
 
 // ---- GlobalRefTable ----
 
-Handle GlobalRefTable::Add(runtime::ObjHeader* obj) {
+Handle GlobalRefTable::AddLocked(runtime::ObjHeader* obj, bool weak) {
   if (obj == nullptr) return kNullHandle;
   // 新槽单调分配（同 LocalRefTable：陈旧句柄恒检出）
   if (slots_.size() >= kMaxHandleSlots) return kNullHandle;
@@ -165,21 +165,23 @@ Handle GlobalRefTable::Add(runtime::ObjHeader* obj) {
   Slot& s = slots_[index];
   s.obj = obj;
   s.live = true;
-  s.weak = false;
-  return MakeHandle(RefKind::kGlobal, s.generation, index);
+  s.weak = weak;
+  return MakeHandle(weak ? RefKind::kWeakGlobal : RefKind::kGlobal,
+                    s.generation, index);
+}
+
+Handle GlobalRefTable::Add(runtime::ObjHeader* obj) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return AddLocked(obj, false);
 }
 
 Handle GlobalRefTable::AddWeak(runtime::ObjHeader* obj) {
-  if (obj == nullptr) return kNullHandle;
-  Handle h = Add(obj);
-  if (h == kNullHandle) return kNullHandle;
-  uint32_t index = 0, generation = 0;
-  DecodeHandle(h, &index, &generation);
-  slots_[index].weak = true;
-  return MakeHandle(RefKind::kWeakGlobal, generation, index);
+  std::lock_guard<std::mutex> lock(mutex_);
+  return AddLocked(obj, true);
 }
 
 runtime::ObjHeader* GlobalRefTable::Get(Handle h) const {
+  std::lock_guard<std::mutex> lock(mutex_);
   uint32_t index = 0, generation = 0;
   RefKind kind = GetHandleKind(h);
   if (kind != RefKind::kGlobal && kind != RefKind::kWeakGlobal) return nullptr;
@@ -191,6 +193,7 @@ runtime::ObjHeader* GlobalRefTable::Get(Handle h) const {
 }
 
 bool GlobalRefTable::Remove(Handle h) {
+  std::lock_guard<std::mutex> lock(mutex_);
   uint32_t index = 0, generation = 0;
   RefKind kind = GetHandleKind(h);
   if (kind != RefKind::kGlobal && kind != RefKind::kWeakGlobal) return false;
@@ -208,9 +211,12 @@ bool GlobalRefTable::Remove(Handle h) {
   return true;
 }
 
-bool GlobalRefTable::Contains(Handle h) const { return Classify(h) != RefKind::kInvalid; }
+bool GlobalRefTable::Contains(Handle h) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return ClassifyLocked(h) != RefKind::kInvalid;
+}
 
-RefKind GlobalRefTable::Classify(Handle h) const {
+RefKind GlobalRefTable::ClassifyLocked(Handle h) const {
   uint32_t index = 0, generation = 0;
   RefKind kind = GetHandleKind(h);
   if (kind != RefKind::kGlobal && kind != RefKind::kWeakGlobal) return RefKind::kInvalid;
@@ -221,7 +227,13 @@ RefKind GlobalRefTable::Classify(Handle h) const {
   return s.weak ? RefKind::kWeakGlobal : RefKind::kGlobal;
 }
 
+RefKind GlobalRefTable::Classify(Handle h) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return ClassifyLocked(h);
+}
+
 bool GlobalRefTable::ClearWeak(Handle h) {
+  std::lock_guard<std::mutex> lock(mutex_);
   uint32_t index = 0, generation = 0;
   if (GetHandleKind(h) != RefKind::kWeakGlobal) return false;
   if (!DecodeHandle(h, &index, &generation)) return false;

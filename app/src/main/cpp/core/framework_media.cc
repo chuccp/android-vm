@@ -132,6 +132,27 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
   } else if (name == "notification") {
     // AOSP Context.NOTIFICATION_SERVICE = "notification"（宿主通知桥单例）
     r.ref = reinterpret_cast<ObjHeader*>(AllocNotificationManager(state));
+  } else if (name == "appops") {
+    bool app_ops_ok = true;
+    VObject* manager =
+        NewLibObject(state, "Landroid/app/AppOpsManager;", {}, nullptr, 0,
+                     &app_ops_ok);
+    if (manager == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(manager);
+  } else if (name == "account") {
+    bool account_ok = true;
+    VObject* manager =
+        NewLibObject(state, "Landroid/accounts/AccountManager;", {}, nullptr, 0,
+                     &account_ok);
+    if (manager == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(manager);
+  } else if (name == "usagestats") {
+    bool usage_ok = true;
+    VObject* manager =
+        NewLibObject(state, "Landroid/app/usage/UsageStatsManager;", {},
+                     nullptr, 0, &usage_ok);
+    if (manager == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(manager);
   } else if (name == "bluetooth") {
     // AOSP Context.BLUETOOTH_SERVICE = "bluetooth"（lib BluetoothManager；
     // 适配器身份/状态由宿主 bluetooth.* 快照投影）
@@ -214,6 +235,27 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
     r.ref = reinterpret_cast<ObjHeader*>(AllocSensorManager(state));
   } else if (klass->descriptor == "Landroid/app/NotificationManager;") {
     r.ref = reinterpret_cast<ObjHeader*>(AllocNotificationManager(state));
+  } else if (klass->descriptor == "Landroid/app/AppOpsManager;") {
+    bool app_ops_ok = true;
+    VObject* manager =
+        NewLibObject(state, "Landroid/app/AppOpsManager;", {}, nullptr, 0,
+                     &app_ops_ok);
+    if (manager == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(manager);
+  } else if (klass->descriptor == "Landroid/accounts/AccountManager;") {
+    bool account_ok = true;
+    VObject* manager =
+        NewLibObject(state, "Landroid/accounts/AccountManager;", {}, nullptr, 0,
+                     &account_ok);
+    if (manager == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(manager);
+  } else if (klass->descriptor == "Landroid/app/usage/UsageStatsManager;") {
+    bool usage_ok = true;
+    VObject* manager =
+        NewLibObject(state, "Landroid/app/usage/UsageStatsManager;", {},
+                     nullptr, 0, &usage_ok);
+    if (manager == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(manager);
   } else if (klass->descriptor == "Landroid/bluetooth/BluetoothManager;") {
     bool bt_ok = true;
     VObject* bt = NewLibObject(state, "Landroid/bluetooth/BluetoothManager;", {}, nullptr, 0,

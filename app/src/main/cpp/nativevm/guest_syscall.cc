@@ -1,6 +1,7 @@
 #include "nativevm/guest_syscall.h"
 
 #include <fcntl.h>
+#include <dirent.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -65,6 +66,11 @@ uint64_t AlignUp(uint64_t value, uint64_t alignment) {
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
+bool IsAtFdcwd(uint64_t value) {
+  return value == static_cast<uint64_t>(-100) ||
+         value == static_cast<uint32_t>(-100);
+}
+
 void WriteGuestStat(GuestAddressSpace& space, uint64_t output,
                     const struct stat& status) {
   std::array<uint8_t, 128> bytes{};
@@ -102,6 +108,19 @@ void WriteGuestStat(GuestAddressSpace& space, uint64_t output,
   space.Write(output, bytes.data(), bytes.size());
 }
 
+std::string ReadHostText(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return {};
+  std::string result;
+  std::array<char, 4096> buffer{};
+  ssize_t count = 0;
+  while ((count = ::read(fd, buffer.data(), buffer.size())) > 0) {
+    result.append(buffer.data(), static_cast<size_t>(count));
+  }
+  ::close(fd);
+  return result;
+}
+
 }  // namespace
 
 GuestSyscallDispatcher::GuestSyscallDispatcher(GuestAddressSpace& address_space,
@@ -109,9 +128,9 @@ GuestSyscallDispatcher::GuestSyscallDispatcher(GuestAddressSpace& address_space,
                                                uint32_t guest_page_size)
     : address_space_(address_space), threads_(threads) {
   SetGuestPageSize(guest_page_size);
-  files_[0] = {STDIN_FILENO, false};
-  files_[1] = {STDOUT_FILENO, false};
-  files_[2] = {STDERR_FILENO, false};
+  files_[0].host_fd = STDIN_FILENO;
+  files_[1].host_fd = STDOUT_FILENO;
+  files_[2].host_fd = STDERR_FILENO;
 }
 
 void GuestSyscallDispatcher::SetGuestPageSize(uint32_t page_size) {
@@ -132,6 +151,8 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(
       return Pread(arguments[0], arguments[1], arguments[2], arguments[3]);
     case kPwrite:
       return Pwrite(arguments[0], arguments[1], arguments[2], arguments[3]);
+    case kGetdents64:
+      return Getdents64(arguments[0], arguments[1], arguments[2]);
     case kOpenAt:
       return OpenAt(arguments);
     case kClose:
@@ -249,6 +270,8 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(
       return GuestSyscallResult::Error(EPERM);
     case kNewfstatat:
       return StatAt(arguments);
+    case kStatx:
+      return Statx(arguments);
     case kMmap:
       return Mmap(arguments);
     case kMunmap:
@@ -275,6 +298,34 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(
       return SocketPair(arguments[3], static_cast<int>(arguments[0]),
                         static_cast<int>(arguments[1]),
                         static_cast<int>(arguments[2]));
+    case kBind:
+      return Bind(arguments[0], arguments[1], arguments[2]);
+    case kListen:
+      return Listen(arguments[0], static_cast<int>(arguments[1]));
+    case kAccept:
+      return Accept(arguments[0], arguments[1], arguments[2], false);
+    case kConnect:
+      return Connect(arguments[0], arguments[1], arguments[2]);
+    case kGetsockname:
+      return SocketName(arguments[0], arguments[1], arguments[2], false);
+    case kGetpeername:
+      return SocketName(arguments[0], arguments[1], arguments[2], true);
+    case kSendto:
+      return SendTo(arguments[0], arguments[1], arguments[2],
+                    static_cast<int>(arguments[3]), arguments[4], arguments[5],
+                    false);
+    case kRecvfrom:
+      return SendTo(arguments[0], arguments[1], arguments[2],
+                    static_cast<int>(arguments[3]), arguments[4], arguments[5],
+                    true);
+    case kSetsockopt:
+      return SetSockOpt(arguments[0], static_cast<int>(arguments[1]),
+                        static_cast<int>(arguments[2]), arguments[3],
+                        arguments[4], false);
+    case kGetsockopt:
+      return SetSockOpt(arguments[0], static_cast<int>(arguments[1]),
+                        static_cast<int>(arguments[2]), arguments[3],
+                        arguments[4], true);
     case kShutdown:
       return Shutdown(arguments[0], static_cast<int>(arguments[1]));
     case kClockGettime:
@@ -290,19 +341,19 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(
     case kFtruncate:
       return Ftruncate(arguments[0], arguments[1]);
     case kMkdirAt: {
-      const bool cwd = arguments[0] == static_cast<uint64_t>(-100);
+      const bool cwd = IsAtFdcwd(arguments[0]);
       const int dirfd = cwd ? AT_FDCWD : HostFd(arguments[0]);
       if (!cwd && dirfd < 0) return GuestSyscallResult::Error(EBADF);
-      const std::string path = ReadString(arguments[1]);
+      const std::string path = HostPath(ReadString(arguments[1]));
       return ::mkdirat(dirfd, path.c_str(), static_cast<mode_t>(arguments[2])) == 0
                  ? GuestSyscallResult::Ok()
                  : GuestSyscallResult::Error(errno);
     }
     case kUnlinkAt: {
-      const bool cwd = arguments[0] == static_cast<uint64_t>(-100);
+      const bool cwd = IsAtFdcwd(arguments[0]);
       const int dirfd = cwd ? AT_FDCWD : HostFd(arguments[0]);
       if (!cwd && dirfd < 0) return GuestSyscallResult::Error(EBADF);
-      const std::string path = ReadString(arguments[1]);
+      const std::string path = HostPath(ReadString(arguments[1]));
       const bool directory = (arguments[2] & kLinuxAtRemoveDir) != 0;
       return ::unlinkat(dirfd, path.c_str(), directory ? AT_REMOVEDIR : 0) == 0
                  ? GuestSyscallResult::Ok()
@@ -343,6 +394,14 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(
     default:
       return GuestSyscallResult::Error(ENOSYS);
   }
+}
+
+std::vector<uint64_t> GuestSyscallDispatcher::GuestFdNumbers() const {
+  std::lock_guard<std::mutex> lock(fd_mutex_);
+  std::vector<uint64_t> result;
+  result.reserve(files_.size());
+  for (const auto& entry : files_) result.push_back(entry.first);
+  return result;
 }
 
 GuestSyscallResult GuestSyscallDispatcher::DispatchFutex(
@@ -415,6 +474,119 @@ std::string GuestSyscallDispatcher::ReadString(uint64_t address,
   return value;
 }
 
+std::string GuestSyscallDispatcher::HostPath(
+    const std::string& guest_path) const {
+  std::string path = guest_path;
+  if (!path_data_root_.empty() && !path_package_name_.empty()) {
+    for (const std::string& alias :
+         {"/data/data/" + path_package_name_,
+          "/data/user/0/" + path_package_name_}) {
+      if (path == alias) {
+        path = path_data_root_;
+        break;
+      }
+      if (path.rfind(alias + "/", 0) == 0) {
+        path = path_data_root_ + path.substr(alias.size());
+        break;
+      }
+    }
+    for (const std::string& external_prefix :
+         {"/storage/emulated/0/Android/data/" + path_package_name_,
+          "/sdcard/Android/data/" + path_package_name_}) {
+      if (path == external_prefix) {
+        return path_data_root_ + "/external";
+      }
+      if (path.rfind(external_prefix + "/", 0) == 0) {
+        return path_data_root_ + "/external" +
+               path.substr(external_prefix.size());
+      }
+    }
+  }
+  if (path.rfind("/sdcard/", 0) == 0) {
+    path = "/storage/emulated/0/" + path.substr(8);
+  }
+  return path;
+}
+
+bool GuestSyscallDispatcher::ProjectProcessFile(
+    const std::string& path, std::string* bytes) const {
+  if (bytes == nullptr || path_package_name_.empty() ||
+      path.rfind("/proc/", 0) != 0) {
+    return false;
+  }
+  long pid = ::getpid();
+  std::string suffix;
+  if (path.rfind("/proc/self/", 0) == 0) {
+    suffix = path.substr(11);
+  } else if (path.rfind("/proc/thread-self/", 0) == 0) {
+    suffix = path.substr(18);
+  } else if (path_forked_child_) {
+    const size_t slash = path.find('/', 6);
+    if (slash == std::string::npos) return false;
+    char* end = nullptr;
+    pid = std::strtol(path.c_str() + 6, &end, 10);
+    if (end != path.c_str() + slash ||
+        pid != static_cast<long>(::getppid())) {
+      return false;
+    }
+    suffix = path.substr(slash + 1);
+  } else {
+    return false;
+  }
+  const uint32_t uid = static_cast<uint32_t>(::getuid());
+  const uint32_t gid = static_cast<uint32_t>(::getgid());
+  if (suffix == "cmdline") {
+    bytes->assign(path_package_name_);
+    bytes->push_back('\0');
+    return true;
+  }
+  if (suffix == "comm") {
+    *bytes = path_package_name_ + "\n";
+    return true;
+  }
+  if (suffix == "status") {
+    *bytes =
+        "Name:\t" + path_package_name_ +
+        "\nTgid:\t" + std::to_string(pid) +
+        "\nPid:\t" + std::to_string(pid) +
+        "\nPPid:\t" + std::to_string(::getppid()) +
+        "\nTracerPid:\t0" +
+        "\nUid:\t" + std::to_string(uid) + "\t" +
+        std::to_string(uid) + "\t" + std::to_string(uid) + "\t" +
+        std::to_string(uid) +
+        "\nGid:\t" + std::to_string(gid) + "\t" +
+        std::to_string(gid) + "\t" + std::to_string(gid) + "\t" +
+        std::to_string(gid) + "\n";
+    return true;
+  }
+  if (suffix == "attr/current") {
+    *bytes = ReadHostText("/proc/self/attr/current");
+    return true;
+  }
+  if (suffix.rfind("task/", 0) == 0 &&
+      suffix.size() >= 5 &&
+      suffix.compare(suffix.size() - 5, 5, "/comm") == 0) {
+    *bytes = path_package_name_ + "\n";
+    return true;
+  }
+  if (suffix.rfind("task/", 0) == 0 &&
+      suffix.size() >= 7 &&
+      suffix.compare(suffix.size() - 7, 7, "/status") == 0) {
+    *bytes =
+        "Name:\t" + path_package_name_ +
+        "\nTgid:\t" + std::to_string(pid) +
+        "\nPid:\t" + std::to_string(pid) +
+        "\nUid:\t" + std::to_string(uid) + "\t" +
+        std::to_string(uid) + "\t" + std::to_string(uid) + "\t" +
+        std::to_string(uid) +
+        "\nGid:\t" + std::to_string(gid) + "\t" +
+        std::to_string(gid) + "\t" + std::to_string(gid) + "\t" +
+        std::to_string(gid) + "\n";
+    return true;
+  }
+  return false;
+}
+
 int GuestSyscallDispatcher::HostFd(uint64_t guest_fd) const {
   std::lock_guard<std::mutex> lock(fd_mutex_);
   auto found = files_.find(guest_fd);
@@ -425,18 +597,33 @@ uint64_t GuestSyscallDispatcher::AddGuestFd(int host_fd, bool owned) {
   std::lock_guard<std::mutex> lock(fd_mutex_);
   uint64_t guest_fd = 0;
   while (files_.find(guest_fd) != files_.end()) ++guest_fd;
-  files_[guest_fd] = {host_fd, owned};
+  files_[guest_fd].host_fd = host_fd;
+  files_[guest_fd].owned = owned;
   return guest_fd;
 }
 
 GuestSyscallResult GuestSyscallDispatcher::OpenAt(
     const Arguments& arguments) {
   const uint64_t raw_dirfd = arguments[0];
-  const bool cwd = raw_dirfd == static_cast<uint64_t>(-100);
+  const bool cwd = IsAtFdcwd(raw_dirfd);
   const int dirfd = cwd ? AT_FDCWD : HostFd(raw_dirfd);
   if (!cwd && dirfd < 0) return GuestSyscallResult::Error(EBADF);
-  const std::string path = ReadString(arguments[1]);
+  const std::string path = HostPath(ReadString(arguments[1]));
   if (path.empty()) return GuestSyscallResult::Error(ENOENT);
+  const std::string guest_path = ReadString(arguments[1]);
+  std::string projected;
+  if ((static_cast<int>(arguments[2]) & kLinuxOAccMode) == O_RDONLY &&
+      ProjectProcessFile(guest_path, &projected)) {
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    uint64_t guest_fd = 0;
+    while (files_.find(guest_fd) != files_.end()) ++guest_fd;
+    FdEntry entry;
+    entry.host_fd = -1;
+    entry.virtual_data = std::move(projected);
+    entry.guest_path = guest_path;
+    files_[guest_fd] = std::move(entry);
+    return GuestSyscallResult::Ok(guest_fd);
+  }
   const int host_fd = ::openat(dirfd, path.c_str(),
                               HostOpenFlags(static_cast<int>(arguments[2])),
                               static_cast<mode_t>(arguments[3]));
@@ -447,11 +634,38 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(
 
 GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
                                                 uint64_t count) {
-  const int host_fd = HostFd(fd);
-  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  int host_fd = -1;
+  size_t virtual_offset = 0;
+  std::string virtual_data;
+  {
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    auto found = files_.find(fd);
+    if (found == files_.end()) return GuestSyscallResult::Error(EBADF);
+    host_fd = found->second.host_fd;
+    if (host_fd < 0) {
+      virtual_offset = found->second.virtual_offset;
+      virtual_data = found->second.virtual_data;
+    }
+  }
   if (count == 0) return GuestSyscallResult::Ok();
   if (count > SIZE_MAX || !address_space_.IsWritable(address, count)) {
     return GuestSyscallResult::Error(EFAULT);
+  }
+  if (host_fd < 0) {
+    const size_t available =
+        virtual_data.size() - std::min(virtual_offset, virtual_data.size());
+    const size_t copied =
+        std::min<size_t>(static_cast<size_t>(count), available);
+    if (copied != 0 &&
+        !address_space_.Write(address, virtual_data.data() + virtual_offset,
+                              copied)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    auto found = files_.find(fd);
+    if (found == files_.end()) return GuestSyscallResult::Error(EBADF);
+    found->second.virtual_offset += copied;
+    return GuestSyscallResult::Ok(copied);
   }
   const ssize_t result =
       ::read(host_fd, reinterpret_cast<void*>(address), count);
@@ -476,14 +690,31 @@ GuestSyscallResult GuestSyscallDispatcher::Write(uint64_t fd, uint64_t address,
 GuestSyscallResult GuestSyscallDispatcher::Pread(uint64_t fd, uint64_t address,
                                                  uint64_t count,
                                                  uint64_t offset) {
-  const int host_fd = HostFd(fd);
-  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  int host_fd = -1;
+  std::string virtual_data;
+  {
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    auto found = files_.find(fd);
+    if (found == files_.end()) return GuestSyscallResult::Error(EBADF);
+    host_fd = found->second.host_fd;
+    virtual_data = found->second.virtual_data;
+  }
   if (count == 0) return GuestSyscallResult::Ok();
   if (count > SIZE_MAX || !address_space_.IsWritable(address, count)) {
     return GuestSyscallResult::Error(EFAULT);
   }
-  const ssize_t result =
-      ::pread(host_fd, reinterpret_cast<void*>(address), count, offset);
+  if (host_fd < 0) {
+    if (offset >= virtual_data.size()) return GuestSyscallResult::Ok();
+    const size_t copied = std::min<size_t>(
+        static_cast<size_t>(count), virtual_data.size() -
+                                        static_cast<size_t>(offset));
+    return address_space_.Write(address, virtual_data.data() + offset,
+                                copied)
+               ? GuestSyscallResult::Ok(copied)
+               : GuestSyscallResult::Error(EFAULT);
+  }
+  const ssize_t result = ::pread(
+      host_fd, reinterpret_cast<void*>(address), count, offset);
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }
@@ -504,6 +735,64 @@ GuestSyscallResult GuestSyscallDispatcher::Pwrite(uint64_t fd,
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }
 
+GuestSyscallResult GuestSyscallDispatcher::Getdents64(
+    uint64_t fd, uint64_t output, uint64_t count) {
+  if (count == 0 || count > SIZE_MAX ||
+      !address_space_.IsWritable(output, count)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  DIR* directory = nullptr;
+  int host_fd = -1;
+  {
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    auto found = files_.find(fd);
+    if (found == files_.end()) return GuestSyscallResult::Error(EBADF);
+    host_fd = found->second.host_fd;
+    if (found->second.directory == nullptr) {
+      const int duplicate = ::dup(host_fd);
+      if (duplicate >= 0) {
+        found->second.directory = ::fdopendir(duplicate);
+        if (found->second.directory == nullptr) ::close(duplicate);
+      }
+    }
+    directory = found->second.directory;
+  }
+  if (directory == nullptr) return GuestSyscallResult::Error(ENOTDIR);
+  std::vector<uint8_t> bytes;
+  bytes.reserve(static_cast<size_t>(count));
+  errno = 0;
+  while (dirent* entry = ::readdir(directory)) {
+    const size_t name_length = std::strlen(entry->d_name);
+    const size_t record_length = AlignUp(19 + name_length + 1, 8);
+    if (bytes.size() + record_length > count) break;
+    const size_t offset = bytes.size();
+    bytes.resize(offset + record_length, 0);
+    const uint64_t inode = static_cast<uint64_t>(entry->d_ino);
+    const int64_t next_offset = static_cast<int64_t>(bytes.size());
+    const uint16_t length = static_cast<uint16_t>(record_length);
+    const uint8_t type =
+#if defined(DT_UNKNOWN)
+        static_cast<uint8_t>(entry->d_type);
+#else
+        0;
+#endif
+    std::memcpy(bytes.data() + offset, &inode, sizeof(inode));
+    std::memcpy(bytes.data() + offset + 8, &next_offset,
+                sizeof(next_offset));
+    std::memcpy(bytes.data() + offset + 16, &length, sizeof(length));
+    bytes[offset + 18] = type;
+    std::memcpy(bytes.data() + offset + 19, entry->d_name, name_length);
+  }
+  if (bytes.empty() && errno != 0) {
+    return GuestSyscallResult::Error(errno);
+  }
+  if (!bytes.empty() && !address_space_.Write(output, bytes.data(),
+                                              bytes.size())) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  return GuestSyscallResult::Ok(bytes.size());
+}
+
 GuestSyscallResult GuestSyscallDispatcher::Close(uint64_t fd) {
   FdEntry entry;
   {
@@ -513,6 +802,7 @@ GuestSyscallResult GuestSyscallDispatcher::Close(uint64_t fd) {
     entry = found->second;
     files_.erase(found);
   }
+  if (entry.directory != nullptr) ::closedir(entry.directory);
   if (entry.owned && ::close(entry.host_fd) != 0) {
     return GuestSyscallResult::Error(errno);
   }
@@ -545,12 +835,33 @@ GuestSyscallResult GuestSyscallDispatcher::Fstat(uint64_t fd,
 
 GuestSyscallResult GuestSyscallDispatcher::StatAt(
     const Arguments& arguments) {
-  const bool cwd = arguments[0] == static_cast<uint64_t>(-100);
+  const bool cwd = IsAtFdcwd(arguments[0]);
   const int dirfd = cwd ? AT_FDCWD : HostFd(arguments[0]);
   if (!cwd && dirfd < 0) return GuestSyscallResult::Error(EBADF);
-  const std::string path = ReadString(arguments[1]);
+  const std::string guest_path = ReadString(arguments[1]);
+  const std::string path = HostPath(guest_path);
   if (!address_space_.IsWritable(arguments[2], 128)) {
     return GuestSyscallResult::Error(EFAULT);
+  }
+  if (guest_path == "/proc/self" ||
+      guest_path == "/proc/thread-self" ||
+      guest_path.rfind("/proc/self/task/", 0) == 0) {
+    struct stat status {};
+    const bool file =
+        guest_path.size() >= 5 &&
+        (guest_path.compare(guest_path.size() - 5, 5, "/comm") == 0 ||
+         (guest_path.size() >= 7 &&
+          guest_path.compare(guest_path.size() - 7, 7, "/status") == 0));
+    status.st_mode =
+        file ? (S_IFREG | 0444)
+             : (guest_path == "/proc/self" ||
+                        guest_path == "/proc/thread-self"
+                    ? (S_IFLNK | 0777)
+                    : (S_IFDIR | 0755));
+    status.st_uid = ::getuid();
+    status.st_gid = ::getgid();
+    WriteGuestStat(address_space_, arguments[2], status);
+    return GuestSyscallResult::Ok();
   }
   struct stat status;
   if (::fstatat(dirfd, path.c_str(), &status,
@@ -558,6 +869,69 @@ GuestSyscallResult GuestSyscallDispatcher::StatAt(
     return GuestSyscallResult::Error(errno);
   }
   WriteGuestStat(address_space_, arguments[2], status);
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Statx(
+    const Arguments& arguments) {
+  const bool cwd = IsAtFdcwd(arguments[0]);
+  const int dirfd = cwd ? AT_FDCWD : HostFd(arguments[0]);
+  if (!cwd && dirfd < 0) return GuestSyscallResult::Error(EBADF);
+  const std::string guest_path = ReadString(arguments[1]);
+  const std::string path = HostPath(guest_path);
+  if (!address_space_.IsWritable(arguments[4], 256)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  struct stat status {};
+  if (guest_path == "/proc/self" ||
+      guest_path == "/proc/thread-self" ||
+      guest_path.rfind("/proc/self/task/", 0) == 0) {
+    status.st_mode = S_IFDIR | 0755;
+    status.st_uid = ::getuid();
+    status.st_gid = ::getgid();
+  } else if (::fstatat(dirfd, path.c_str(), &status,
+                       static_cast<int>(arguments[2])) != 0) {
+    return GuestSyscallResult::Error(errno);
+  }
+  std::array<uint8_t, 256> output{};
+  auto put32 = [&](size_t offset, uint32_t value) {
+    std::memcpy(output.data() + offset, &value, sizeof(value));
+  };
+  auto put64 = [&](size_t offset, uint64_t value) {
+    std::memcpy(output.data() + offset, &value, sizeof(value));
+  };
+  constexpr uint32_t kStatxBasicStats = 0x7ff;
+  put32(0, kStatxBasicStats);
+  put32(4, static_cast<uint32_t>(status.st_blksize));
+  put32(16, static_cast<uint32_t>(status.st_nlink));
+  put32(20, static_cast<uint32_t>(::getuid()));
+  put32(24, static_cast<uint32_t>(::getgid()));
+  std::memcpy(output.data() + 28, &status.st_mode, sizeof(status.st_mode));
+  put64(32, static_cast<uint64_t>(status.st_ino));
+  put64(40, static_cast<uint64_t>(status.st_size));
+  put64(48, static_cast<uint64_t>(status.st_blocks));
+#if defined(__APPLE__)
+  put64(64, static_cast<uint64_t>(status.st_atimespec.tv_sec));
+  put32(72, static_cast<uint32_t>(status.st_atimespec.tv_nsec));
+  put64(80, static_cast<uint64_t>(status.st_birthtimespec.tv_sec));
+  put32(88, static_cast<uint32_t>(status.st_birthtimespec.tv_nsec));
+  put64(96, static_cast<uint64_t>(status.st_ctimespec.tv_sec));
+  put32(104, static_cast<uint32_t>(status.st_ctimespec.tv_nsec));
+  put64(112, static_cast<uint64_t>(status.st_mtimespec.tv_sec));
+  put32(120, static_cast<uint32_t>(status.st_mtimespec.tv_nsec));
+#else
+  put64(64, static_cast<uint64_t>(status.st_atim.tv_sec));
+  put32(72, static_cast<uint32_t>(status.st_atim.tv_nsec));
+  put64(96, static_cast<uint64_t>(status.st_ctim.tv_sec));
+  put32(104, static_cast<uint32_t>(status.st_ctim.tv_nsec));
+  put64(112, static_cast<uint64_t>(status.st_mtim.tv_sec));
+  put32(120, static_cast<uint32_t>(status.st_mtim.tv_nsec));
+#endif
+  put32(128, static_cast<uint32_t>(status.st_rdev >> 8));
+  put32(132, static_cast<uint32_t>(status.st_rdev & 0xff));
+  put32(136, static_cast<uint32_t>(status.st_dev >> 8));
+  put32(140, static_cast<uint32_t>(status.st_dev & 0xff));
+  address_space_.Write(arguments[4], output.data(), output.size());
   return GuestSyscallResult::Ok();
 }
 
@@ -697,7 +1071,8 @@ GuestSyscallResult GuestSyscallDispatcher::Dup3(uint64_t old_fd,
   if (host_new < 0) return GuestSyscallResult::Error(errno);
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
-    files_[new_fd] = {host_new, true};
+    files_[new_fd].host_fd = host_new;
+    files_[new_fd].owned = true;
   }
   return GuestSyscallResult::Ok(new_fd);
 }
@@ -749,6 +1124,141 @@ GuestSyscallResult GuestSyscallDispatcher::SocketPair(
   address_space_.WriteU32(output, static_cast<uint32_t>(first));
   address_space_.WriteU32(output + 4, static_cast<uint32_t>(second));
   return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Bind(
+    uint64_t guest_fd, uint64_t address, uint64_t address_length) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  if (address_length > 4096 ||
+      !address_space_.IsReadable(address, address_length)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  return ::bind(host_fd, reinterpret_cast<const sockaddr*>(address),
+                static_cast<socklen_t>(address_length)) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Listen(uint64_t guest_fd,
+                                                  int backlog) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  return ::listen(host_fd, backlog) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Accept(
+    uint64_t guest_fd, uint64_t address, uint64_t address_length,
+    bool peer) {
+  (void)peer;
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  socklen_t host_length = 0;
+  sockaddr* host_address = nullptr;
+  if (address_length != 0) {
+    uint32_t guest_length = 0;
+    if (!address_space_.ReadU32(address_length, &guest_length) ||
+        guest_length > 4096 ||
+        !address_space_.IsWritable(address, guest_length)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    host_length = guest_length;
+    host_address = reinterpret_cast<sockaddr*>(address);
+  }
+  const int accepted =
+      ::accept(host_fd, host_address, host_address == nullptr ? nullptr
+                                                             : &host_length);
+  if (accepted < 0) return GuestSyscallResult::Error(errno);
+  if (host_address != nullptr) {
+    address_space_.WriteU32(address_length, host_length);
+  }
+  return GuestSyscallResult::Ok(AddGuestFd(accepted, true));
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SocketName(
+    uint64_t guest_fd, uint64_t address, uint64_t address_length,
+    bool peer) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  uint32_t guest_length = 0;
+  if (address_length == 0 ||
+      !address_space_.ReadU32(address_length, &guest_length) ||
+      guest_length > 4096 ||
+      !address_space_.IsWritable(address, guest_length)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  socklen_t host_length = guest_length;
+  const int status =
+      peer ? ::getpeername(host_fd, reinterpret_cast<sockaddr*>(address),
+                           &host_length)
+           : ::getsockname(host_fd, reinterpret_cast<sockaddr*>(address),
+                           &host_length);
+  if (status != 0) return GuestSyscallResult::Error(errno);
+  address_space_.WriteU32(address_length, host_length);
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Connect(
+    uint64_t guest_fd, uint64_t address, uint64_t address_length) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  if (address_length > 4096 ||
+      !address_space_.IsReadable(address, address_length)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  return ::connect(host_fd, reinterpret_cast<const sockaddr*>(address),
+                   static_cast<socklen_t>(address_length)) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SendTo(
+    uint64_t guest_fd, uint64_t buffer, uint64_t length, int flags,
+    uint64_t address, uint64_t address_length, bool receive) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  if ((receive ? !address_space_.IsWritable(buffer, length)
+               : !address_space_.IsReadable(buffer, length)) ||
+      (address != 0 && address_length > 4096)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  const ssize_t result =
+      receive
+          ? ::recvfrom(host_fd, reinterpret_cast<void*>(buffer), length, flags,
+                       address == 0 ? nullptr
+                                    : reinterpret_cast<sockaddr*>(address),
+                       address == 0
+                           ? nullptr
+                           : reinterpret_cast<socklen_t*>(address_length))
+          : ::sendto(host_fd, reinterpret_cast<const void*>(buffer), length,
+                     flags,
+                     address == 0
+                         ? nullptr
+                         : reinterpret_cast<const sockaddr*>(address),
+                     static_cast<socklen_t>(address_length));
+  return result < 0 ? GuestSyscallResult::Error(errno)
+                    : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SetSockOpt(
+    uint64_t guest_fd, int level, int option, uint64_t value, uint64_t length,
+    bool get) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  if (get) {
+    socklen_t host_length = static_cast<socklen_t>(length);
+    return ::getsockopt(host_fd, level, option,
+                        reinterpret_cast<void*>(value), &host_length) == 0
+               ? GuestSyscallResult::Ok()
+               : GuestSyscallResult::Error(errno);
+  }
+  return ::setsockopt(host_fd, level, option,
+                      reinterpret_cast<const void*>(value),
+                      static_cast<socklen_t>(length)) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
 }
 
 GuestSyscallResult GuestSyscallDispatcher::Shutdown(uint64_t guest_fd,
@@ -823,10 +1333,10 @@ GuestSyscallResult GuestSyscallDispatcher::MemfdCreate(
 
 GuestSyscallResult GuestSyscallDispatcher::FaccessAt(
     const Arguments& arguments) {
-  const bool cwd = arguments[0] == static_cast<uint64_t>(-100);
+  const bool cwd = IsAtFdcwd(arguments[0]);
   const int dirfd = cwd ? AT_FDCWD : HostFd(arguments[0]);
   if (!cwd && dirfd < 0) return GuestSyscallResult::Error(EBADF);
-  const std::string path = ReadString(arguments[1]);
+  const std::string path = HostPath(ReadString(arguments[1]));
   return ::faccessat(dirfd, path.c_str(), static_cast<int>(arguments[2]),
                      static_cast<int>(arguments[3])) == 0
              ? GuestSyscallResult::Ok()
@@ -835,17 +1345,57 @@ GuestSyscallResult GuestSyscallDispatcher::FaccessAt(
 
 GuestSyscallResult GuestSyscallDispatcher::ReadlinkAt(
     const Arguments& arguments) {
-  const bool cwd = arguments[0] == static_cast<uint64_t>(-100);
+  const bool cwd = IsAtFdcwd(arguments[0]);
   const int dirfd = cwd ? AT_FDCWD : HostFd(arguments[0]);
   if (!cwd && dirfd < 0) return GuestSyscallResult::Error(EBADF);
   if (arguments[3] > SIZE_MAX || !address_space_.IsWritable(arguments[2],
                                                             arguments[3])) {
     return GuestSyscallResult::Error(EFAULT);
   }
-  const std::string path = ReadString(arguments[1]);
+  const std::string guest_path = ReadString(arguments[1]);
+  std::string path = HostPath(guest_path);
+  constexpr const char* kFdPrefix = "/proc/self/fd/";
+  if (guest_path.rfind(kFdPrefix, 0) == 0) {
+    char* end = nullptr;
+    const unsigned long guest_fd =
+        std::strtoul(guest_path.c_str() + std::strlen(kFdPrefix), &end, 10);
+    if (end != nullptr && *end == '\0') {
+      const int host_fd = HostFd(guest_fd);
+      if (host_fd < 0) {
+        std::lock_guard<std::mutex> lock(fd_mutex_);
+        auto entry = files_.find(guest_fd);
+        if (entry == files_.end() || entry->second.virtual_data.empty()) {
+          return GuestSyscallResult::Error(EBADF);
+        }
+        const std::string link = entry->second.guest_path;
+        if (link.size() > arguments[3]) {
+          return GuestSyscallResult::Error(ERANGE);
+        }
+        address_space_.Write(arguments[2], link.c_str(), link.size());
+        return GuestSyscallResult::Ok(link.size());
+      }
+      path = std::string("/proc/self/fd/") + std::to_string(host_fd);
+    }
+  }
   const ssize_t result =
       ::readlinkat(dirfd, path.c_str(), reinterpret_cast<char*>(arguments[2]),
                    static_cast<size_t>(arguments[3]));
+  if (result > 0 && guest_path.rfind(kFdPrefix, 0) == 0) {
+    std::vector<char> value(static_cast<size_t>(result) + 1, '\0');
+    address_space_.Read(arguments[2], value.data(), static_cast<size_t>(result));
+    constexpr const char* kHostAlias = "/data/data/com.dexvm.host";
+    constexpr const char* kHostCanonical = "/data/user/0/com.dexvm.host";
+    const std::string resolved(value.data());
+    if (resolved.rfind(kHostAlias, 0) == 0) {
+      const std::string rewritten =
+          std::string(kHostCanonical) + resolved.substr(std::strlen(kHostAlias));
+      if (rewritten.size() <= arguments[3]) {
+        address_space_.Write(arguments[2], rewritten.c_str(),
+                             rewritten.size());
+        return GuestSyscallResult::Ok(rewritten.size());
+      }
+    }
+  }
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }

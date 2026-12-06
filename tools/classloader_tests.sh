@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# ClassLoader/DexFile（M2）宿主测试：编译并跑 tests/core/classloader_smoke.cc。
+# ClassLoader/DexFile（M2）宿主测试：编译并跑 tests/core/classloader_smoke.cc，
+# 覆盖 byte[]/byte[][]/heap ByteBuffer/direct ByteBuffer 内存 DEX。
 # 独立脚本（不动既有 tools/*.sh）。
 # 用法: tools/classloader_tests.sh
 set -euo pipefail
@@ -9,6 +10,17 @@ CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_classloader_tests"
 
 mkdir -p "$OUT"
+
+RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
+if [ ! -f "$RUNTIME_DEX" ]; then
+  echo "==== build runtime-libs (runtime.dex) ===="
+  "$ROOT/gradlew" -p "$ROOT" :runtime-libs:build --console=plain
+fi
+if [ ! -f "$RUNTIME_DEX" ]; then
+  echo "classloader_tests: runtime.dex missing: $RUNTIME_DEX" >&2
+  exit 1
+fi
+
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -DDEXVM_SESSION_IO \
   -I "$CPP" \
@@ -21,4 +33,4 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lz \
   -o "$OUT/classloader_smoke"
 
-exec "$OUT/classloader_smoke"
+exec "$OUT/classloader_smoke" "$RUNTIME_DEX"

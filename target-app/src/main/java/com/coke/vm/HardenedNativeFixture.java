@@ -86,6 +86,9 @@ public final class HardenedNativeFixture {
     /** Guest private environment table probe. */
     public static native int nativeEnvProbe();
 
+    /** JNI direct-buffer address/capacity and Java read/write round-trip. */
+    public static native int nativeDirectBufferProbe();
+
     public static int callbackValue() {
         return callbackValue;
     }
@@ -105,7 +108,7 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.ensureLoaded();
         int expected = ((7 ^ 0x5a5a) * 31 + 4919) + (((7 * 17) ^ 0x33) + 0x44);
         nativeCalls++;
-        return a(7) == expected ? 581 : 0;
+        return a(7) == expected && nativeDirectBufferProbe() == 603 ? 581 : 0;
     }
 
     /** b() == "vm-hardened-so" -> 582。 */

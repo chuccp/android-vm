@@ -1158,6 +1158,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddInstanceField(ctx, "mPackageName", "Ljava/lang/String;", 0);
     AddInstanceField(ctx, "mApplicationContext", "Landroid/content/Context;", 8);
     AddIntrinsicMethod(ctx, "getPackageName", {}, "Ljava/lang/String;", pub, CtxGetPackageName);
+    AddIntrinsicMethod(ctx, "getOpPackageName", {}, "Ljava/lang/String;", pub,
+                       CtxGetPackageName);
     AddIntrinsicMethod(ctx, "getApplicationContext", {}, "Landroid/content/Context;", pub,
                        CtxGetApplicationContext);
     AddIntrinsicMethod(ctx, "getBaseContext", {}, "Landroid/content/Context;", pub,
@@ -1503,6 +1505,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(activity_thread, "currentApplication", {}, "Landroid/app/Application;", stat,
                        ATCurrentApplication);
     AddIntrinsicMethod(activity_thread, "currentPackageName", {}, "Ljava/lang/String;", stat,
+                       ATCurrentPackageName);
+    AddIntrinsicMethod(activity_thread, "currentOpPackageName", {}, "Ljava/lang/String;", stat,
                        ATCurrentPackageName);
     AddIntrinsicMethod(activity_thread, "getApplicationThread", {},
                        "Landroid/app/ActivityThread;", pub, ReturnNull);
@@ -4134,6 +4138,8 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(process, "myPid", {}, "I", stat, ProcessMyPid);
     AddIntrinsicMethod(process, "myTid", {}, "I", stat, ProcessMyTid);
     AddIntrinsicMethod(process, "myUid", {}, "I", stat, ProcessMyUid);
+    AddIntrinsicMethod(process, "myProcessName", {}, "Ljava/lang/String;", stat,
+                       AppGetProcessName);
     AddIntrinsicMethod(process, "getUidForPid", {"I"}, "I", stat, ProcessMyUid);
     AddIntrinsicMethod(process, "myUserHandle", {}, "Landroid/os/UserHandle;", stat,
                        ProcessMyUserHandle);
@@ -4313,6 +4319,23 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddInstanceField(struct_utsname, "machine", "Ljava/lang/String;", 32);
     AddMethodSkeleton(struct_utsname, "<init>", {}, "V", ctor);
   }
+  VClass* struct_statvfs =
+      MakeClass(linker, &all, "Landroid/system/StructStatVfs;", object, 112,
+                pub | kAccFinal);
+  if (struct_statvfs != nullptr) {
+    AddInstanceField(struct_statvfs, "f_bsize", "J", 0);
+    AddInstanceField(struct_statvfs, "f_frsize", "J", 8);
+    AddInstanceField(struct_statvfs, "f_blocks", "J", 16);
+    AddInstanceField(struct_statvfs, "f_bfree", "J", 24);
+    AddInstanceField(struct_statvfs, "f_bavail", "J", 32);
+    AddInstanceField(struct_statvfs, "f_files", "J", 40);
+    AddInstanceField(struct_statvfs, "f_ffree", "J", 48);
+    AddInstanceField(struct_statvfs, "f_favail", "J", 56);
+    AddInstanceField(struct_statvfs, "f_fsid", "J", 64);
+    AddInstanceField(struct_statvfs, "f_flag", "J", 72);
+    AddInstanceField(struct_statvfs, "f_namemax", "J", 80);
+    AddMethodSkeleton(struct_statvfs, "<init>", {}, "V", ctor);
+  }
   VClass* os_constants =
       MakeClass(linker, &all, "Landroid/system/OsConstants;", object, 0,
                 pub | kAccFinal);
@@ -4321,9 +4344,9 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddStaticField(os_constants, "_SC_NPROCESSORS_ONLN", "I");
     AddStaticField(os_constants, "_SC_PAGESIZE", "I");
     AddStaticField(os_constants, "R_OK", "I");
-    os_constants->static_storage[0].i = 100;
-    os_constants->static_storage[1].i = 101;
-    os_constants->static_storage[2].i = 102;
+    os_constants->static_storage[0].i = 96;
+    os_constants->static_storage[1].i = 97;
+    os_constants->static_storage[2].i = 39;
     os_constants->static_storage[3].i = 4;
   }
   VClass* os_cls = MakeClass(linker, &all, "Landroid/system/Os;", object, 0, pub | kAccFinal);
@@ -4337,12 +4360,21 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     AddIntrinsicMethod(os_cls, "getxattr",
                        {"Ljava/lang/String;", "Ljava/lang/String;"}, "[B", stat,
                        OsGetxattr);
+    AddIntrinsicMethod(os_cls, "access", {"Ljava/lang/String;", "I"}, "Z", stat,
+                       OsAccess);
+    AddIntrinsicMethod(os_cls, "symlink",
+                       {"Ljava/lang/String;", "Ljava/lang/String;"}, "V", stat,
+                       OsSymlink);
+    AddIntrinsicMethod(os_cls, "statvfs", {"Ljava/lang/String;"},
+                       "Landroid/system/StructStatVfs;", stat, OsStatvfs);
     AddIntrinsicMethod(os_cls, "uname", {}, "Landroid/system/StructUtsname;", stat,
                        OsUname);
     AddIntrinsicMethod(os_cls, "sysconf", {"I"}, "J", stat, OsSysconf);
     AddIntrinsicMethod(os_cls, "getpid", {}, "I", stat, OsMyPid);
     AddIntrinsicMethod(os_cls, "getuid", {}, "I", stat, OsMyUid);
     AddIntrinsicMethod(os_cls, "geteuid", {}, "I", stat, OsMyUid);
+    AddIntrinsicMethod(os_cls, "getgid", {}, "I", stat, OsMyGid);
+    AddIntrinsicMethod(os_cls, "getegid", {}, "I", stat, OsMyGid);
     AddIntrinsicMethod(os_cls, "gettid", {}, "I", stat, OsMyPid);
     AddIntrinsicMethod(os_cls, "getppid", {}, "I", stat, OsMyPid);
   }

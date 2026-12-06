@@ -2,7 +2,8 @@
 
 [返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-06）：[统一状态入口](../current-status.md)。
+> 逐项 Native/Bionic 缺口：[Guest Native / Bionic 缺口清单](../guest-native-bionic-gap-checklist.md)。
 
 [上一部分](12-key-algorithms.md) · [下一部分](14-implementation-api-checklist.md)
 
@@ -350,13 +351,13 @@ regression.jsonl
 | 里程碑 | 状态 | 说明 / 设备侧证据 |
 | --- | --- | --- |
 | M1 核心 VM | ✅ 通过 | DEX/ClassLinker/解释器/对象/GC/协程/JNI 最小面跑通 fixture；host/device 冒烟长期回归 |
-| M2 动态加载 API | ✅ 通过 | ClassLoader 全家/DexFile/JNI 全面/反射；运行期动态加载走通 |
+| M2 动态加载 API | 🟡 target 范围通过 | ClassLoader/DexFile/反射和运行期动态加载走通；JNI 233+8、DirectBuffer 和 Guest `JNI_OnUnload` 已接通，完整边界矩阵仍未完成 |
 | M3 语义保真 | 🟡 主链通过 | 动态加载、Application/Activity 生命周期与首帧通过；业务页面按 UI 物化桥逐屏回归 |
 | M4 Framework 深度 | 🟡 已落地（规格子集） | 生命周期 + 首帧 traversal + ViewSnapshot/ViewPatch 物化出画；Surface/PresentFrame/InputChannel 规格路径未接线（以宿主真 View 物化替代，见 09 章 18.8 / 10 章 19.7） |
 | M5 稳定化/回归 | 🟡 进行中 | MCP 导入、设备冷启动/会话回归和 target-app test surface 持续扩展；启动速度与清理项见根 README §10 |
-| Guest Native VM | ✅ 主链闭环 | arm64 ELF loader + A64 CPU + Guest JNI；`JNI_OnLoad` 1.6，Guest native/JNI fixture 22 项通过，设备路径无宿主 loader fallback |
+| Guest Native VM | 🟡 综合探针通过 | arm64 ELF loader + A64 CPU + Guest JNI；`JNI_OnLoad` 1.6，Guest native/JNI fixture 22 项通过；`nativeHookProbe` 已通过 |
 
-2026-12-05 可见 Android Emulator `emulator-5554`（API 37 arm64）验收：
+2026-12-05 可见 Android Emulator `emulator-5554`（当前为 API 36 arm64）验收：
 
 | 检查 | 结果 |
 | --- | --- |
@@ -365,6 +366,7 @@ regression.jsonl
 | UI bridge | `uiautomator` 真 Gallery/TextView 树、交互回灌与动画状态 |
 | HTTP MCP | initialize、tools/list、upload、install PASS |
 | imported APK regression | `IMPORTED APK TEST PASS` |
+| `HookProbeActivity` native 综合探针 | ✅ PASS：UID/GID、cmdline/status、FD/maps、stat/statx、fork、socket 和 popen 均已形成报告 |
 | `nativevm_tests` | ALL PASS |
 | JNI full/deep/shell | ALL PASS |
 | UI bridge host/device/click/render | ALL PASS |

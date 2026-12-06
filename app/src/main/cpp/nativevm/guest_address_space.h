@@ -72,6 +72,7 @@ class GuestAddressSpace {
   bool HasExecutableRange() const;
   uint64_t CodeEpoch() const;
   uint64_t CodeEpochFor(uintptr_t address) const;
+  uint64_t MemoryEpoch() const;
 
   bool Read(uintptr_t address, void* out, size_t size) const;
   bool Write(uintptr_t address, const void* data, size_t size);
@@ -99,6 +100,7 @@ class GuestAddressSpace {
 
   mutable std::shared_mutex mutex_;
   uint64_t code_epoch_ = 0;
+  uint64_t memory_epoch_ = 0;
   std::vector<GuestMapping> mappings_;
   std::vector<GuestRange> ranges_;
 };

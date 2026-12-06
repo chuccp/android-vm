@@ -16,6 +16,17 @@ NDK_INCLUDE="/Users/cao/Library/Android/sdk/ndk/27.2.12479018/toolchains/llvm/pr
 
 mkdir -p "$OUT"
 
+# runtime.dex（boot classpath：DirectByteBuffer / NIO 语义）
+RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
+if [ ! -f "$RUNTIME_DEX" ]; then
+  echo "==== build runtime-libs (runtime.dex) ===="
+  "$ROOT/gradlew" -p "$ROOT" :runtime-libs:build --console=plain
+fi
+if [ ! -f "$RUNTIME_DEX" ]; then
+  echo "jni_full_tests: runtime.dex missing: $RUNTIME_DEX" >&2
+  exit 1
+fi
+
 # fixture.dex（fixture 类 + loadLibrary 内 FindClass 用）
 if [ ! -f "$CPP/tests/out/fixture.dex" ]; then
   "$ROOT/tools/make_fixture.sh"
@@ -108,4 +119,5 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wl,-export_dynamic \
   -o "$OUT/jni_full_smoke"
 
-exec "$OUT/jni_full_smoke" "$CPP/tests/out/fixture.dex" "$OUT/libfixture_native.so"
+exec "$OUT/jni_full_smoke" "$RUNTIME_DEX" "$CPP/tests/out/fixture.dex" \
+  "$OUT/libfixture_native.so"

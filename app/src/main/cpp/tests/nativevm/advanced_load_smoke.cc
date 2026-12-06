@@ -57,6 +57,19 @@ int main(int argc, char** argv) {
                 "ELF IFUNC relocations retained for Guest resolver execution");
   pass &= Check(runtime.PrepareJniShell(&error),
                 error.empty() ? "advanced JNI shell ready" : error);
+  const uint64_t directory_path =
+      runtime.AllocateGuestMemory(32, 16, &error);
+  runtime.address_space().Write(directory_path, "/tmp", 5);
+  NativeCallResult directory = runtime.CallExport(
+      "AdvancedDirectoryProbe", {directory_path});
+  pass &= Check(directory.ok && directory.value == 602,
+                "Guest opendir/readdir/closedir enumerate /tmp");
+  const uint64_t unload_flag =
+      runtime.AllocateGuestMemory(16, 16, &error);
+  NativeCallResult set_unload_target = runtime.CallExport(
+      "AdvancedSetUnloadTarget", {unload_flag});
+  pass &= Check(set_unload_target.ok,
+                "advanced Guest unload-target hook installed");
   NativeCallResult call = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativeAdvancedProbe",
       {runtime.guest_jni_env(), 0});
@@ -151,5 +164,15 @@ int main(int argc, char** argv) {
       runtime.CallExport("GuestModuleFinalizerCount", {});
   pass &= Check(finalizer_after.ok && finalizer_after.value == 2,
                 "Guest dlclose runs fini_array and __cxa_atexit destructors");
+  std::string unload_error;
+  pass &= Check(runtime.UnloadGuestModule(loaded.module_base, &unload_error),
+                unload_error.empty()
+                    ? "Guest module unloaded through public runtime API"
+                    : unload_error);
+  uint32_t unload_seen = 0;
+  pass &= Check(runtime.address_space().ReadU32(unload_flag, &unload_seen) &&
+                    unload_seen == 1,
+                "Guest JNI_OnUnload executes before module unmap");
+  std::cout << (pass ? "ADVANCED LOAD ALL PASS\n" : "ADVANCED LOAD FAIL\n");
   return pass ? 0 : 1;
 }

@@ -49,6 +49,8 @@ struct SharedLibrary {
   bool on_load_ok = false;
   int32_t on_load_version = 0;
   bool guest_native = false;
+  uint64_t guest_module_base = 0;
+  uint32_t guest_module_generation = 0;
 };
 
 class NativeManager {
@@ -75,6 +77,14 @@ class NativeManager {
   SharedLibrary* Find(const std::string& path);
   const std::vector<std::unique_ptr<SharedLibrary>>& libraries() const { return libraries_; }
   bool GuestNativeActive() const { return guest_runtime_ != nullptr; }
+  void SetGuestProcessIdentity(const std::string& package_name,
+                               const std::string& data_root) {
+    guest_process_package_ = package_name;
+    guest_process_data_root_ = data_root;
+    if (guest_vm_ != nullptr) {
+      guest_vm_->SetProcessIdentity(package_name, data_root);
+    }
+  }
 
   // @CriticalNative 延迟设置缓冲（docs 16.3：类未 visibly initialized 时延迟）
   struct DeferredNative {
@@ -87,6 +97,8 @@ class NativeManager {
   std::vector<std::unique_ptr<SharedLibrary>> libraries_;
   std::unique_ptr<nativevm::GuestNativeRuntime> guest_vm_;
   std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;
+  std::string guest_process_package_;
+  std::string guest_process_data_root_;
 };
 
 // ---- RegisterNatives / UnregisterNatives（jni_internal.cc:2701-2830）----

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 namespace dexvm::runtime {
@@ -123,6 +124,9 @@ class GlobalRefTable {
   bool ClearWeak(Handle h);
 
  private:
+  Handle AddLocked(runtime::ObjHeader* obj, bool weak);
+  RefKind ClassifyLocked(Handle h) const;
+
   struct Slot {
     uint32_t generation = 0;
     runtime::ObjHeader* obj = nullptr;
@@ -130,6 +134,7 @@ class GlobalRefTable {
     bool retired = false;  // 释放/代位回绕即退役：永不再复用（过期句柄恒检出）
     bool weak = false;
   };
+  mutable std::mutex mutex_;
   std::vector<Slot> slots_;
 };
 

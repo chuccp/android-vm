@@ -26,12 +26,13 @@ JNIEnv/JavaVM、AArch64 指令解释、协程调度和 Guest Framework 语义均
 额外 native 库或自建运行时只决定它覆盖哪些 Android API；VM 不识别或适配特定
 加固、加密或反调试产品，也不按包名、类名或厂商增加特判。
 
-更新时间：2026-12-05（分支 `main`）
+更新时间：2026-12-06（分支 `main`）
 
 当前验证状态、设备证据和未完成边界以
 [统一实施状态](docs/current-status.md) 为准。Native ABI、Bionic、线程、signal、
 JNI 与 JIT 的后续工作见
-[完整平台运行时实施文档](docs/nativevm-full-runtime-implementation.md)。
+[完整平台运行时实施文档](docs/nativevm-full-runtime-implementation.md)；逐项实际缺口见
+[Guest Native / Bionic 缺口清单](docs/guest-native-bionic-gap-checklist.md)。
 
 ---
 
@@ -44,9 +45,9 @@ JNI 与 JIT 的后续工作见
 | APK 导入 | ✅ | 文件选择器只提供源文件，上传、安装、列表和删除均走设备内 HTTP MCP |
 | 普通会话启动 | ✅ | `install_apk(launch=true)` / `launch_apk` 进入与普通 APK 相同的会话链 |
 | 生命周期与首帧 | ✅ | `activity.onPostResume`、`firstFrame.present`、常驻 session pump |
-| Guest DEX | ✅ | 自研 ClassLinker、解释器、对象/堆/GC、JNI 与协程调度 |
-| Guest arm64 ELF | ✅ | 自研 ELF loader、地址空间、AArch64 CPU 与 Guest JNI native runtime |
-| Guest x86_64 ELF | ✅ | x86_64 Android 构建按 APK ABI 选择并通过同 ABI native backend 执行 |
+| Guest DEX | 🟡 主链可用 | 自研 ClassLinker、解释器、对象/堆/GC、JNI 与协程调度；完整 Java/Android 语义仍在扩展 |
+| Guest arm64 ELF | 🟡 主链可用 | 自研 loader/CPU/JNI 可运行 target fixture；完整 A64、syscall、Bionic 和 JIT 未完成 |
+| Guest x86_64 ELF | 🟡 同 ABI backend | x86_64 构建按 APK ABI 选择，并由宿主同 ABI backend 执行；不是自研 x86 CPU |
 | 真实控件出画 | ✅ | `UiBridgeMaterializer` 把 ViewSnapshot/ViewPatch 物化为宿主真 View |
 | 交互回灌 | ✅ | 点击、长按、文本、SeekBar、Rating、Drawer、菜单、日期时间与弹层 |
 | 启动期网络 | ✅ | 首帧前快速跳过网络等待，首帧后 Socket/HTTP 自动重试并恢复成功状态 |
@@ -60,8 +61,9 @@ JNI 与 JIT 的后续工作见
 - arm64 ELF 映射、重定位、PT_TLS、init/fini、符号版本、IFUNC、RELR 和 Android
   packed REL/RELA。
 - AArch64 整数、分支、访存、常用 SIMD、SMC 失效以及 Fault → Guest signal 路径。
-- Guest JNIEnv 229 个 callable 槽和 JavaVM 5 个 callable 槽安装为 Guest thunk。
-- 常用 syscall、FD/VFS、mmap、pthread/TLS、futex、signal 与 libc/libm 子集。
+- Guest JNIEnv 229 个 callable 槽和 JavaVM 5 个 callable 槽安装为 Guest thunk；
+  DirectBuffer、`JNI_OnUnload` 和设备内 Java put/get 往返已验证。
+- 常用 syscall、目录枚举、FD/VFS、mmap、pthread/TLS、futex、signal 与 libc/libm 子集。
 - Guest 代码映射不可执行，设备端不通过宿主 `dlopen/dlsym` 执行 Guest `.so`，
   失败也不会跨 ABI 回退到宿主 native backend。x86_64 设备使用同 ABI backend，
   不执行 arm64 机器码。
@@ -71,12 +73,17 @@ JNI 与 JIT 的后续工作见
 当前通过的是已建模 fixture、AArch64/ABI 子集和导入 APK 回归，不代表任意商业
 APK 自动兼容。仍缺失的重点包括：
 
+- 完整 `nativeHookProbe` 已通过，覆盖 native 身份、FD、ELF/maps、fork、
+  socket 和 popen；任意商业 APK 与完整 A64 ISA/JIT 仍未保证；
 - Surface / TextureView / GL/SurfaceTexture 桥；
 - 完整 IME、系统栏控制器和完整无障碍事件流；
 - 完整 Service Runtime、完整 Bionic/VFS/TLS 权限模型；
 - arm64 设备跨 ABI 执行 x86_64 ELF、APK 内 `DT_NEEDED` 自动依赖图、
   AArch64 JIT、SIGFPE 和全部 JNI 边界；
 - 大型第三方 APK 的完整 A64 指令、线程、异常和系统服务覆盖。
+
+Guest Native/Bionic 的精确缺口和优先级见
+[Guest Native / Bionic 缺口清单](docs/guest-native-bionic-gap-checklist.md)。
 
 ---
 
@@ -457,6 +464,8 @@ Debug 宿主在应用进程内启动 `127.0.0.1:18765/mcp` HTTP MCP 服务。
    - 扩展 A64/SIMD/atomic、解释器 SMC 的边界覆盖、AArch64 JIT、完整
      Bionic/pthread/TLS 与 Guest JNI API；
    - 实现 APK 内 `DT_NEEDED` 的 Guest 模块自动依赖图加载；
+   - 扩展 A64/JNI 边界差分，补齐完整 VFS/namespace、libc++ 和平台 NDK 库，
+     再跑商业 APK 矩阵；
    - 当前只承诺 arm64-v8a 自研 Guest VM 路径和 x86_64 同 ABI backend 上已验证的
      独立测试 APK 与 ABI 子集，不承诺任意商业 APK 自动兼容。
 
@@ -514,6 +523,7 @@ adb shell uiautomator dump /sdcard/ui.xml && adb pull /sdcard/ui.xml
 - Guest Service 设计与实施：[service-runtime-design.md](docs/service-runtime-design.md)
 - Guest Native Machine VM 主计划：[guest-native-machine-vm-design.md](docs/guest-native-machine-vm-design.md)
 - Guest Native Machine VM 技术规格：[guest-native-machine-vm-reference.md](docs/guest-native-machine-vm-reference.md)
+- Guest Native / Bionic 缺口清单：[guest-native-bionic-gap-checklist.md](docs/guest-native-bionic-gap-checklist.md)
 - Host/UI/设备 Bridge：[09-bridge.md](docs/runtime/09-bridge.md)
 - Framework 与首帧：[10-framework-and-warmup.md](docs/runtime/10-framework-and-warmup.md)
 - 启动主线：[11-startup-pipeline.md](docs/runtime/11-startup-pipeline.md)

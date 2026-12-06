@@ -1,6 +1,7 @@
 #include "nativevm/guest_thread.h"
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -216,7 +217,9 @@ GuestThread* GuestThreadManager::CreateThread(
     if (error != nullptr) *error = "nativevm: invalid guest TLS block";
     return nullptr;
   }
-  const uint32_t tid = next_tid_++;
+  const uint32_t tid =
+      main ? static_cast<uint32_t>(::getpid()) : next_tid_++;
+  if (main && next_tid_ <= tid) next_tid_ = tid + 1;
   if (!address_space_.WriteU64(thread_pointer, dtv_address) ||
       !address_space_.WriteU64(thread_pointer + kTlsSlotThreadId * sizeof(uint64_t),
                                identity) ||

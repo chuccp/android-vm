@@ -7,7 +7,7 @@
 //   Call 族全 9 返回类型 + CallNonvirtual 族（虚/非虚派发差异）
 //   GetStringRegion/GetStringUTFRegion、Get/SetPrimitiveArrayCritical/GetStringCritical 恒 pin
 //   IsAssignableFrom（ART 方向）、EnsureLocalCapacity 真实容量核算
-// 用法: jni_full_smoke <fixture.dex> <libfixture_native.so>
+// 用法: jni_full_smoke <runtime.dex> <fixture.dex> <libfixture_native.so>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -121,15 +121,30 @@ extern "C" void* dexvm_test_loader_probe(void* env) {
 }
 
 int main(int argc, char** argv) {
-  const char* dex_path = argc > 1 ? argv[1] : "app/src/main/cpp/tests/out/fixture.dex";
-  const char* so_path = argc > 2 ? argv[2] : "";
+  const char* runtime_path =
+      argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
+  const char* dex_path =
+      argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/fixture.dex";
+  const char* so_path = argc > 3 ? argv[3] : "";
 
+  static std::vector<uint8_t> runtime_bytes = ReadFile(runtime_path);
+  if (runtime_bytes.empty()) {
+    std::printf("FAIL: cannot read runtime dex: %s\n", runtime_path);
+    return 1;
+  }
   static std::vector<uint8_t> dex_bytes = ReadFile(dex_path);
   if (dex_bytes.empty()) {
     std::printf("FAIL: cannot read fixture dex: %s\n", dex_path);
     return 1;
   }
   std::string error;
+  auto runtime_dex = dexvm::dex::DexFile::Open(
+      runtime_bytes.data(), runtime_bytes.size(), &error);
+  if (runtime_dex == nullptr) {
+    std::printf("FAIL: runtime DexFile::Open: %s\n", error.c_str());
+    return 1;
+  }
+  error.clear();
   auto dex = dexvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
   if (dex == nullptr) {
     std::printf("FAIL: DexFile::Open: %s\n", error.c_str());
@@ -140,6 +155,7 @@ int main(int argc, char** argv) {
   dexvm::runtime::InternTable intern;
   dexvm::runtime::ClassLinker linker(&heap, &intern);
   dexvm::runtime::RegisterBuiltins(&linker);
+  linker.AddBootDexFile(runtime_dex.get());
   linker.AddAppDexFile(dex.get());
 
   dexvm::runtime::VMState state;
@@ -197,6 +213,55 @@ int main(int argc, char** argv) {
 
   jclass objectCls = e->functions->FindClass(e, "java.lang.Object");
   jclass stringCls = e->functions->FindClass(e, "java.lang.String");
+
+  // =================================================================
+  // 0. DirectBuffer：NewDirectByteBuffer / Address / Capacity
+  // =================================================================
+  std::printf("---- DirectBuffer ----\n");
+  {
+    jclass byteBufferCls = e->functions->FindClass(e, "java.nio.ByteBuffer");
+    CHECK(byteBufferCls != nullptr, "FindClass java.nio.ByteBuffer");
+    uint8_t storage[16] = {};
+    storage[0] = 0x41;
+    jobject direct = e->functions->NewDirectByteBuffer(
+        e, storage, static_cast<jlong>(sizeof(storage)));
+    CHECK(direct != nullptr && !e->functions->ExceptionCheck(e),
+          "NewDirectByteBuffer creates guest object");
+    CHECK(e->functions->GetDirectBufferAddress(e, direct) == storage,
+          "GetDirectBufferAddress preserves address");
+    CHECK(e->functions->GetDirectBufferCapacity(e, direct) ==
+              static_cast<jlong>(sizeof(storage)),
+          "GetDirectBufferCapacity preserves capacity");
+
+    jmethodID get = e->functions->GetMethodID(
+        e, byteBufferCls, "get", "(I)B");
+    jmethodID put = e->functions->GetMethodID(
+        e, byteBufferCls, "put", "(IB)Ljava/nio/ByteBuffer;");
+    CHECK(get != nullptr && put != nullptr, "ByteBuffer direct get/put IDs");
+    CHECK(e->functions->CallByteMethod(e, direct, get, 0) == 0x41,
+          "DirectByteBuffer reads native-backed storage");
+    e->functions->CallObjectMethod(e, direct, put, 1, 0x42);
+    CHECK(!e->functions->ExceptionCheck(e) && storage[1] == 0x42,
+          "DirectByteBuffer writes native-backed storage");
+
+    jobject heap = e->functions->CallStaticObjectMethod(
+        e, byteBufferCls,
+        e->functions->GetStaticMethodID(
+            e, byteBufferCls, "allocate", "(I)Ljava/nio/ByteBuffer;"),
+        8);
+    CHECK(heap != nullptr, "ByteBuffer.allocate heap object");
+    CHECK(e->functions->GetDirectBufferAddress(e, heap) == nullptr,
+          "heap buffer has no direct address");
+    CHECK(e->functions->GetDirectBufferCapacity(e, heap) == -1,
+          "heap buffer direct capacity is -1");
+
+    CHECK(e->functions->NewDirectByteBuffer(e, storage, -1) == nullptr,
+          "negative direct capacity rejected");
+    CHECK(e->functions->GetDirectBufferAddress(e, nullptr) == nullptr,
+          "null direct buffer address is null");
+    CHECK(e->functions->GetDirectBufferCapacity(e, nullptr) == -1,
+          "null direct buffer capacity is -1");
+  }
 
   // =================================================================
   // 1. 反射 ID 往返（java/lang/reflect 镜像骨架）

@@ -8,6 +8,7 @@
 
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/utsname.h>
 
 #include <cerrno>
@@ -17,6 +18,7 @@
 #include <map>
 #include <new>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -32,6 +34,36 @@ namespace dexvm::runtime {
 
 // ---- 宽字段槽（J） ----
 namespace {
+std::string ProjectGuestPath(const std::string& path) {
+  std::string projected = path;
+  VObject* app_info = GetContextApplicationInfo();
+  if (app_info != nullptr) {
+    for (VClass* k = app_info->klass; k != nullptr && projected == path;
+         k = k->super_class) {
+      for (const VField& field : k->instance_fields) {
+        if (field.name != "packageName") continue;
+        ObjHeader* value = nullptr;
+        std::memcpy(&value, app_info->field_data() + field.offset,
+                    sizeof(value));
+        if (value == nullptr) break;
+        const std::string package =
+            static_cast<VString*>(value)->ToModifiedUtf8();
+        const std::string alias = "/data/data/" + package;
+        if (path == alias) {
+          projected = GetContextDataDir();
+        } else if (path.rfind(alias + "/", 0) == 0) {
+          projected = GetContextDataDir() + path.substr(alias.size());
+        }
+        break;
+      }
+    }
+  }
+  if (projected.rfind("/sdcard/", 0) == 0) {
+    projected = "/storage/emulated/0/" + projected.substr(8);
+  }
+  return projected;
+}
+
 int64_t GetLField(VObject* o, uint32_t off) {
   int64_t slot = 0;
   std::memcpy(&slot, o->field_data() + off, sizeof(slot));
@@ -1973,7 +2005,7 @@ Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* 
     *ok = false;
     return r;
   }
-  const std::string path = Mutf8Arg(args[0]);
+  const std::string path = ProjectGuestPath(Mutf8Arg(args[0]));
   struct stat value {};
   if (::lstat(path.c_str(), &value) != 0) {
     const int saved_errno = errno;
@@ -2090,14 +2122,93 @@ Value OsSysconf(VMState& state, VObject* self, const Value* args, size_t n, bool
   *ok = true;
   Value r{};
   const int32_t name = n >= 1 ? args[0].i : -1;
-  if (name == 100 || name == 101) {  // _SC_NPROCESSORS_CONF / _SC_NPROCESSORS_ONLN
-    r.l = 8;
-  } else if (name == 102) {  // _SC_PAGESIZE
+  if (name == 96 || name == 97) {  // _SC_NPROCESSORS_CONF / _SC_NPROCESSORS_ONLN
+    r.l = std::max(1u, std::thread::hardware_concurrency());
+  } else if (name == 39) {  // _SC_PAGESIZE
     r.l = 4096;
+  } else if (name == 98) {
+    r.l = ::sysconf(_SC_PHYS_PAGES);
+  } else if (name == 99) {
+#if defined(_SC_AVPHYS_PAGES)
+    r.l = ::sysconf(_SC_AVPHYS_PAGES);
+#else
+    r.l = -1;
+#endif
   } else {
     r.l = -1;
   }
   return r;
+}
+
+Value OsAccess(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value result{};
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.access: path == null");
+    *ok = false;
+    return result;
+  }
+  const std::string path = ProjectGuestPath(Mutf8Arg(args[0]));
+  result.i = ::access(path.c_str(), static_cast<int>(args[1].i)) == 0 ? 1 : 0;
+  return result;
+}
+
+Value OsSymlink(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.symlink: null path");
+    *ok = false;
+    return Value{};
+  }
+  const std::string target = Mutf8Arg(args[0]);
+  const std::string link_path = ProjectGuestPath(Mutf8Arg(args[1]));
+  if (::symlink(target.c_str(), link_path.c_str()) != 0) {
+    state.ThrowNew("Ljava/lang/RuntimeException;",
+                   "symlink failed: errno " + std::to_string(errno));
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsStatvfs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value result{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.statvfs: path == null");
+    *ok = false;
+    return result;
+  }
+  struct statvfs value {};
+  const std::string path = ProjectGuestPath(Mutf8Arg(args[0]));
+  if (::statvfs(path.c_str(), &value) != 0) {
+    state.ThrowNew("Ljava/lang/RuntimeException;",
+                   "statvfs failed: errno " + std::to_string(errno));
+    *ok = false;
+    return result;
+  }
+  VClass* klass = state.linker->FindClass("Landroid/system/StructStatVfs;");
+  VObject* out = klass != nullptr ? state.linker->AllocObject(klass) : nullptr;
+  if (out == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Os.statvfs result");
+    *ok = false;
+    return result;
+  }
+  SetLField(out, 0, static_cast<int64_t>(value.f_bsize));
+  SetLField(out, 8, static_cast<int64_t>(value.f_frsize));
+  SetLField(out, 16, static_cast<int64_t>(value.f_blocks));
+  SetLField(out, 24, static_cast<int64_t>(value.f_bfree));
+  SetLField(out, 32, static_cast<int64_t>(value.f_bavail));
+  SetLField(out, 40, static_cast<int64_t>(value.f_files));
+  SetLField(out, 48, static_cast<int64_t>(value.f_ffree));
+  SetLField(out, 56, static_cast<int64_t>(value.f_favail));
+  SetLField(out, 64, static_cast<int64_t>(value.f_fsid));
+  SetLField(out, 72, static_cast<int64_t>(value.f_flag));
+  SetLField(out, 80, static_cast<int64_t>(value.f_namemax));
+  result.ref = out;
+  return result;
 }
 
 Value WebViewCurrentPackage(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
@@ -2122,6 +2233,17 @@ Value OsMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 
 Value OsMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   return ProcessMyUid(state, self, args, n, ok);
+}
+
+Value OsMyGid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  result.i = static_cast<int32_t>(::getgid());
+  return result;
 }
 
 Value PMGetPackageUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {

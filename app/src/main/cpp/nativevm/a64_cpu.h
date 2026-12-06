@@ -91,6 +91,11 @@ class A64Cpu {
   bool Step(std::string* error);
   bool HandleExternal(uint64_t token, std::string* error);
   bool PollCancellation();
+  bool ReadMemoryValue(uint64_t address, size_t size, uint64_t* value,
+                       const char* operation, std::string* error);
+  bool WriteMemoryValue(uint64_t address, size_t size, uint64_t value,
+                        const char* operation, std::string* error);
+  void ClearExclusiveMonitor();
   bool AccessVector(uint64_t address, int reg, size_t size, bool load,
                     std::string* error);
   bool MemoryFault(uint64_t address, const char* operation,
@@ -117,6 +122,12 @@ class A64Cpu {
   bool termination_requested_ = false;
   A64CallTermination requested_termination_ = A64CallTermination::kReturned;
   uint64_t requested_return_value_ = 0;
+  uint64_t exclusive_address_ = 0;
+  uint64_t exclusive_value_ = 0;
+  uint64_t exclusive_value_2_ = 0;
+  uint64_t exclusive_epoch_ = 0;
+  size_t exclusive_size_ = 0;
+  bool exclusive_pair_ = false;
 };
 
 }  // namespace dexvm::nativevm

@@ -14,6 +14,8 @@ import java.util.Set;
  * ClassCastException；getString 等对 null 值返回 null（AOSP 语义）。
  */
 public class Bundle implements Cloneable, Parcelable {
+    public static final Bundle EMPTY = new Bundle();
+
     private final HashMap<String, Object> mMap;
     // AOSP BaseBundle.mClassLoader：Parcel 反序列化用的 ClassLoader 槽。
     // 本 VM 的 Bundle 存内存对象（无 Parcel 解包），仅保留 get/set 语义面

@@ -471,7 +471,19 @@ bool ResolveNativeBySymbol(NativeManager* natives, VMethod* method) {
   if (method->jni_native_fn != nullptr) return true;
   if (method->guest_native_pc != 0) return true;
   if (natives->GuestNativeActive()) {
-    return natives->ResolveGuestNative(method);
+    const bool resolved = natives->ResolveGuestNative(method);
+#if defined(__ANDROID__)
+    if (!resolved) {
+      __android_log_print(
+          ANDROID_LOG_ERROR, "DexVmNative",
+          "Guest symbol lookup failed for %s.%s%s",
+          method->declaring != nullptr
+              ? method->declaring->descriptor.c_str()
+              : "?",
+          method->name.c_str(), MethodSignature(*method).c_str());
+    }
+#endif
+    return resolved;
   }
   std::string cls =
       method->declaring != nullptr ? JniClassName(method->declaring->descriptor) : std::string();
@@ -556,6 +568,13 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
     return true;
   }
   if (m->jni_native_fn == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(
+        ANDROID_LOG_ERROR, "DexVmNative",
+        "Unresolved native method %s.%s%s",
+        m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
+        m->name.c_str(), MethodSignature(*m).c_str());
+#endif
     if (env->vmstate != nullptr) {
       env->vmstate->ThrowNew("Ljava/lang/UnsatisfiedLinkError;",
                              m->declaring != nullptr ? m->declaring->descriptor + "." + m->name
@@ -820,6 +839,8 @@ bool NativeManager::LoadGuestNativeLibrary(
   }
   if (guest_vm_ == nullptr) {
     guest_vm_ = std::make_unique<nativevm::GuestNativeRuntime>();
+    guest_vm_->SetProcessIdentity(guest_process_package_,
+                                  guest_process_data_root_);
     guest_runtime_ =
         std::make_unique<GuestNativeJniRuntime>(guest_vm_.get(), env);
     if (!guest_runtime_->Initialize(error_msg)) {
@@ -847,6 +868,8 @@ bool NativeManager::LoadGuestNativeLibrary(
   entry->class_loader = class_loader;
   entry->class_loader_allocator = class_loader;
   entry->guest_native = true;
+  entry->guest_module_base = loaded.module_base;
+  entry->guest_module_generation = loaded.module_generation;
   SharedLibrary* library = entry.get();
   libraries_.push_back(std::move(entry));
 
@@ -934,6 +957,20 @@ bool NativeManager::InvokeGuestNative(
     if (return_type == 'L' || return_type == '[') {
       result->ref = DecodeJObject(
           env, reinterpret_cast<jobject>(static_cast<uintptr_t>(guest.value)));
+#if defined(__ANDROID__)
+      if (result->ref == nullptr && env->vmstate != nullptr &&
+          env->vmstate->pending_exception != nullptr &&
+          env->vmstate->pending_exception->klass != nullptr) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "DexVmNative",
+            "%s.%s returned null with pending %s",
+            method->declaring != nullptr
+                ? method->declaring->descriptor.c_str()
+                : "?",
+            method->name.c_str(),
+            env->vmstate->pending_exception->klass->descriptor.c_str());
+      }
+#endif
     } else if (return_type == 'F' || return_type == 'D') {
       if (error != nullptr) *error = "nativevm: floating native return unsupported";
       return false;
@@ -1050,7 +1087,18 @@ bool NativeManager::UnloadNativeLibrary(JNIEnvExt* env, const std::string& path,
     SharedLibrary* library = it->get();
     if (library->path != path) continue;
 
-    if (library->handle != nullptr) {
+    if (library->guest_native) {
+      if (guest_vm_ == nullptr) {
+        *error_msg = "nativevm: guest backend unavailable";
+        return false;
+      }
+      VObject* old_override = env->class_loader;
+      env->class_loader = library->class_loader;
+      bool unloaded =
+          guest_vm_->UnloadGuestModule(library->guest_module_base, error_msg);
+      env->class_loader = old_override;
+      if (!unloaded) return false;
+    } else if (library->handle != nullptr) {
       // JNI_OnUnload（docs 16.8：Find JNI_OnUnload -> call -> delete -> dlclose）
       void* sym = ::dlsym(library->handle, "JNI_OnUnload");
       if (sym != nullptr) {

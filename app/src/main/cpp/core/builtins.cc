@@ -164,10 +164,10 @@ bool ExtractDexBytes(const Value& v, std::vector<std::vector<uint8_t>>* out, std
     }
     return true;
   }
-  if (desc == "Ljava/nio/ByteBuffer;") {
-    // 堆 ByteBuffer：lib（OpenJDK 布局）byte[] hb + int offset/position/limit
-    // （hb/offset 在 ByteBuffer、position/limit 在 Buffer——按名沿继承链取）。
-    // direct buffer 无 hb（既有 JNI GetDirectBufferAddress 路径后置）。
+  if (desc == "Ljava/nio/ByteBuffer;" ||
+      desc == "Ljava/nio/DirectByteBuffer;") {
+    // 堆 ByteBuffer：lib（OpenJDK 布局）byte[] hb + int offset/position/limit。
+    // DirectByteBuffer：Buffer.address 绝对地址 + position/limit 窗口。
     VObject* buf = static_cast<VObject*>(obj);
     auto find_field = [](VClass* k, const char* name, const char* type) -> const VField* {
       for (VClass* c = k; c != nullptr; c = c->super_class) {
@@ -185,6 +185,48 @@ bool ExtractDexBytes(const Value& v, std::vector<std::vector<uint8_t>>* out, std
       }
       return def;
     };
+    bool direct = false;
+    for (VClass* k = buf->klass; k != nullptr; k = k->super_class) {
+      if (k->descriptor == "Ljava/nio/DirectByteBuffer;") {
+        direct = true;
+        break;
+      }
+    }
+    if (direct) {
+      const VField* address_f = find_field(buf->klass, "address", "J");
+      const VField* capacity_f = find_field(buf->klass, "capacity", "I");
+      if (address_f == nullptr || capacity_f == nullptr) {
+        if (err != nullptr) *err = "direct ByteBuffer layout missing";
+        return false;
+      }
+      uint64_t address_slot = 0;
+      uint64_t capacity_slot = 0;
+      std::memcpy(&address_slot, buf->field_data() + address_f->offset,
+                  sizeof(address_slot));
+      std::memcpy(&capacity_slot, buf->field_data() + capacity_f->offset,
+                  sizeof(capacity_slot));
+      const int32_t capacity = static_cast<int32_t>(capacity_slot);
+      const int32_t position = get_i32("position", 0);
+      const int32_t limit = get_i32("limit", capacity);
+      if (position < 0 || limit < position || limit > capacity) {
+        if (err != nullptr) *err = "direct ByteBuffer window out of range";
+        return false;
+      }
+      const size_t length = static_cast<size_t>(limit - position);
+      if (length != 0 && address_slot == 0) {
+        if (err != nullptr) *err = "direct ByteBuffer has null address";
+        return false;
+      }
+      std::vector<uint8_t> bytes(length);
+      if (length != 0) {
+        std::memcpy(bytes.data(),
+                    reinterpret_cast<const void*>(
+                        static_cast<uintptr_t>(address_slot + position)),
+                    length);
+      }
+      out->push_back(std::move(bytes));
+      return true;
+    }
     const VField* hb_f = find_field(buf->klass, "hb", "[B");
     if (hb_f != nullptr) {
       uint64_t slot = 0;
@@ -212,7 +254,7 @@ bool ExtractDexBytes(const Value& v, std::vector<std::vector<uint8_t>>* out, std
         return true;
       }
     }
-    if (err != nullptr) *err = "direct ByteBuffer not supported (heap hb only)";
+    if (err != nullptr) *err = "ByteBuffer has no backing storage";
     return false;
   }
   if (desc == "[Ljava/nio/ByteBuffer;") {

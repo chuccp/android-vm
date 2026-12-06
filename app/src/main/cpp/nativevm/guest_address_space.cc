@@ -297,6 +297,11 @@ uint64_t GuestAddressSpace::CodeEpochFor(uintptr_t address) const {
   return 0;
 }
 
+uint64_t GuestAddressSpace::MemoryEpoch() const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  return memory_epoch_;
+}
+
 bool GuestAddressSpace::InvalidateCode(uintptr_t begin, uintptr_t end,
                                        std::string* error) {
   if (end <= begin || AddOverflows(begin, end - begin)) {
@@ -336,6 +341,7 @@ bool GuestAddressSpace::Read(uintptr_t address, void* out, size_t size) const {
 bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
   if (data == nullptr || !IsWritableLocked(address, size)) return false;
+  ++memory_epoch_;
   if (std::memcmp(reinterpret_cast<const void*>(address), data, size) == 0) {
     return true;
   }

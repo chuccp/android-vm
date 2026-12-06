@@ -136,6 +136,48 @@ static jint JNICALL FixtureCallback(JNIEnv* env, jclass fixture) {
   return env->ExceptionCheck() ? -2 : 0x4f21;
 }
 
+static jint FixtureDirectBuffer(JNIEnv* env, jclass) {
+  unsigned char storage[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  jobject buffer = env->NewDirectByteBuffer(storage, sizeof(storage));
+  if (buffer == nullptr) return -1;
+  if (env->GetDirectBufferAddress(buffer) != storage) return -2;
+  if (env->GetDirectBufferCapacity(buffer) !=
+      static_cast<jlong>(sizeof(storage))) {
+    return -3;
+  }
+  jclass buffer_class = env->GetObjectClass(buffer);
+  jmethodID put = buffer_class == nullptr
+                      ? nullptr
+                      : env->GetMethodID(buffer_class, "put",
+                                         "(IB)Ljava/nio/ByteBuffer;");
+  jmethodID get = buffer_class == nullptr
+                      ? nullptr
+                      : env->GetMethodID(buffer_class, "get", "(I)B");
+  if (put == nullptr || get == nullptr) return -4;
+  env->CallObjectMethod(buffer, put, 3, 0x5a);
+  if (env->ExceptionCheck() || storage[3] != 0x5a) return -5;
+  if (env->CallByteMethod(buffer, get, 3) != 0x5a) return -6;
+
+  jclass byte_buffer =
+      env->FindClass("java/nio/ByteBuffer");
+  jmethodID allocate =
+      byte_buffer == nullptr
+          ? nullptr
+          : env->GetStaticMethodID(
+                byte_buffer, "allocate", "(I)Ljava/nio/ByteBuffer;");
+  if (allocate == nullptr) return -7;
+  jobject heap =
+      env->CallStaticObjectMethod(byte_buffer, allocate, 8);
+  if (heap == nullptr ||
+      env->GetDirectBufferAddress(heap) != nullptr ||
+      env->GetDirectBufferCapacity(heap) != -1) {
+    return -8;
+  }
+  env->DeleteLocalRef(heap);
+  env->DeleteLocalRef(buffer);
+  return 603;
+}
+
 static void JNICALL FixtureThrow(JNIEnv* env, jclass) {
   env->ThrowNew(
       env->FindClass("java/lang/IllegalArgumentException"),
@@ -569,6 +611,9 @@ const JNINativeMethod kFixtureMethods[] = {
      const_cast<char*>("()I"),
      reinterpret_cast<void*>(
          &Java_com_coke_vm_HardenedNativeFixture_nativeEnvProbe)},
+    {const_cast<char*>("nativeDirectBufferProbe"),
+     const_cast<char*>("()I"),
+     reinterpret_cast<void*>(&FixtureDirectBuffer)},
 };
 
 extern "C" JNIEXPORT void JNICALL

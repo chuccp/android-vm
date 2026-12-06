@@ -2,11 +2,12 @@
 
 [返回实施手册索引](../runtime-implementation.md)
 
-> 当前实施状态（2026-12-05）：[统一状态入口](../current-status.md)。
+> 当前实施状态（2026-12-06）：[统一状态入口](../current-status.md)。
+> 逐项 Native/Bionic 缺口：[Guest Native / Bionic 缺口清单](../guest-native-bionic-gap-checklist.md)。
 
 [上一部分](06-jni-callbacks.md) · [下一部分](08-binder.md)
 
-> 架构更新（2026-12-05）：arm64 设备从 APK `lib/arm64-v8a` 提取 Guest `.so`，
+> 架构更新（2026-12-06）：arm64 设备从 APK `lib/arm64-v8a` 提取 Guest `.so`，
 > 由自研 ELF loader、AArch64 CPU 和 Guest JNI runtime 执行。x86_64 Android
 > 构建从 `lib/x86_64` 提取，并交给同 ABI Android native backend；JNI_OnLoad
 > 和 RegisterNatives 仍绑定 VM 的 JNIEnvExt/JavaVMExt。不存在跨 ABI 回退。
@@ -49,9 +50,14 @@ System.loadLibrary
        -> JNI_OnLoad -> RegisterNatives（VM JNIEnvExt）
 ```
 
-失败直接返回结构化错误，不调用宿主 loader。当前支持 ET_DYN AArch64、
-`RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64` relocation、导出 `init_array` 和已验证
-libc/JNI 子集；完整 Bionic、TLS、IFUNC、SMC/JIT 仍待扩展。
+失败直接返回结构化错误，不调用宿主 loader。当前支持 ET_DYN AArch64、常用
+relocation、PT_TLS、IFUNC、RELR、Android packed REL/RELA、init/fini、常用
+libc/JNI 子集和解释器 SMC。完整 Bionic、A64 指令、`DT_NEEDED` 自动依赖图、
+libc++、JIT 和全部 JNI 边界仍待扩展。
+
+当前 target fixture、`JNI_OnLoad`、`RegisterNatives` 和完整
+`nativeHookProbe` 已验证；native 身份、FD、ELF/maps、fork、socket 和 popen
+等观察已形成报告。该证据仍不等价于任意加固 APK 的商业矩阵通过。
 
 SharedLibrary 保存：
 
@@ -210,13 +216,13 @@ Native thread 进入 Guest Java 前 attach，返回 native 后保留 native cont
 ```text
 class loader weak reference cleared
   -> Guest module unload
-  -> find JNI_OnUnload（待实现）
+  -> find JNI_OnUnload
   -> call JNI_OnUnload(GuestJavaVM, nullptr)
   -> revoke Guest JNI refs / module generation
   -> unmap Guest address ranges
 ```
 
-当前设备运行时不调用宿主 `dlclose` 卸载 Guest 模块；完整 Guest
-`JNI_OnUnload`、code-cache invalidation 和 pending-frame 延迟卸载仍在实施
-计划中。宿主 ABI 测试路径继续单独覆盖 `JNI_OnUnload/dlclose` 语义。
+当前设备运行时不调用宿主 `dlclose` 卸载 Guest 模块；Guest module 在 unmap 前执行
+Guest `JNI_OnUnload`。code-cache invalidation 和 pending-frame 延迟卸载仍在实施
+计划中。
 

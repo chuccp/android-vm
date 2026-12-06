@@ -17,9 +17,11 @@
 #include <vector>
 
 #include "core/builtins.h"
+#include "core/builtins_internal.h"
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
+#include "core/lib_object_factory.h"
 #include "dex/dex_file.h"
 #include "session/class_loader.h"
 
@@ -625,13 +627,31 @@ std::vector<uint8_t> BuildFallbackDex() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   std::printf("== classloader smoke ==\n");
+  const char* runtime_path =
+      argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
+  std::ifstream runtime_input(runtime_path, std::ios::binary);
+  if (!runtime_input) {
+    std::printf("FAIL: cannot open runtime dex: %s\n", runtime_path);
+    return 1;
+  }
+  std::vector<uint8_t> runtime_bytes(
+      (std::istreambuf_iterator<char>(runtime_input)),
+      std::istreambuf_iterator<char>());
+  std::string runtime_error;
+  auto runtime_dex = dexvm::dex::DexFile::Open(
+      runtime_bytes.data(), runtime_bytes.size(), &runtime_error);
+  if (runtime_dex == nullptr) {
+    std::printf("FAIL: runtime DexFile::Open: %s\n", runtime_error.c_str());
+    return 1;
+  }
 
   dexvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
   dexvm::runtime::RegisterBuiltins(&linker);
+  linker.AddBootDexFile(runtime_dex.get());
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
@@ -811,6 +831,28 @@ int main() {
     VClass* kb = linker.FindClass(&state, im2, "Ltest/Mem2b;");
     CHECK(ka != nullptr && InvokeStaticI(state, ka, "who") == 22, "Mem2a via byte[][] loader");
     CHECK(kb != nullptr && InvokeStaticI(state, kb, "who") == 23, "Mem2b via byte[][] loader");
+
+    std::vector<uint8_t> m3 = BuildWhoDex("Ltest/MemDirect;", "who", 24);
+    bool direct_ok = false;
+    VObject* direct = dexvm::runtime::NewDirectByteBufferObject(
+        state, static_cast<int64_t>(reinterpret_cast<uintptr_t>(m3.data())),
+        static_cast<int32_t>(m3.size()), &direct_ok);
+    CHECK(direct_ok && direct != nullptr, "create direct ByteBuffer");
+    std::vector<std::vector<uint8_t>> direct_bytes;
+    std::string direct_error;
+    const bool extracted = dexvm::runtime::ExtractDexBytes(
+        RefVal(direct), &direct_bytes, &direct_error);
+    const std::string direct_message =
+        extracted ? "extract DEX bytes from direct ByteBuffer" : direct_error;
+    CHECK(extracted,
+          direct_message.c_str());
+    VObject* im3 = NewObjectInit(
+        state, linker, "Ldalvik/system/InMemoryDexClassLoader;",
+        {RefVal(direct), NullVal()});
+    CHECK(im3 != nullptr, "InMemoryDexClassLoader(DirectByteBuffer) ctor");
+    VClass* kd = linker.FindClass(&state, im3, "Ltest/MemDirect;");
+    CHECK(kd != nullptr && InvokeStaticI(state, kd, "who") == 24,
+          "MemDirect via direct ByteBuffer loader");
   }
 
   // ================= H：二次 open 新版本类更新（generation，docs 03 章 10.2）=================

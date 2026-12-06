@@ -7,6 +7,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nativevm/a64_cpu.h"
@@ -23,6 +24,8 @@ struct NativeLoadResult {
   bool ok = false;
   std::string error;
   uint64_t initializer_steps = 0;
+  uint64_t module_base = 0;
+  uint32_t module_generation = 0;
 };
 
 struct NativeCallResult {
@@ -40,7 +43,7 @@ class GuestNativeRuntime {
   GuestNativeRuntime();
   GuestNativeRuntime(const GuestNativeRuntime&) = delete;
   GuestNativeRuntime& operator=(const GuestNativeRuntime&) = delete;
-  ~GuestNativeRuntime() = default;
+  ~GuestNativeRuntime();
 
   NativeLoadResult Load(const std::vector<uint8_t>& elf,
                         const std::string& guest_path,
@@ -64,6 +67,7 @@ class GuestNativeRuntime {
     external_fallback_ = std::move(fallback);
   }
   GuestAddressSpace& address_space() { return address_space_; }
+  void SetProcessIdentity(std::string package_name, std::string data_root);
   uint64_t AllocateGuestMemory(size_t size, size_t alignment, std::string* error) {
     return AllocateGuest(size, alignment, error);
   }
@@ -71,6 +75,9 @@ class GuestNativeRuntime {
   uint64_t guest_jni_env() const { return guest_jni_env_; }
   uint64_t CurrentGuestJniEnv() const;
   bool SetGuestPageSize(uint32_t page_size, std::string* error);
+  bool UnloadGuestModule(uint64_t module_base, std::string* error) {
+    return UnloadGuestLibrary(module_base, error);
+  }
   bool BindJavaThreadPeer(uint64_t pthread_identity, uint64_t peer,
                           std::string* error);
   uint64_t FindJavaThreadPeer(uint64_t pthread_identity) const;
@@ -93,6 +100,7 @@ class GuestNativeRuntime {
   bool ResolveIfuncs(ElfImage& image, std::string* error);
   bool ResolveTlsdesc(ElfImage& image, std::string* error);
   uint64_t AllocateGuest(size_t size, size_t alignment, std::string* error);
+  void ReleaseGuestAllocation(uint64_t address);
   uint64_t AllocateGuestString(const std::string& value, std::string* error);
   uint64_t ResolveDlopen(uint64_t path_address, int flags);
   uint64_t ResolveDlsym(uint64_t handle, uint64_t name_address);
@@ -105,6 +113,7 @@ class GuestNativeRuntime {
   bool RunThreadKeyDestructors(GuestThread& thread, A64Cpu& cpu,
                                std::string* error);
   bool RebuildGuestEnvironment(std::string* error);
+  bool ProjectVirtualFile(const std::string& path, std::string* bytes) const;
 
   GuestAddressSpace address_space_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
@@ -121,8 +130,12 @@ class GuestNativeRuntime {
   uint64_t guest_environ_storage_ = 0;
   std::mutex allocation_mutex_;
   std::map<uint64_t, size_t> allocations_;
+  struct GuestDirectoryState;
+  std::map<uint64_t, std::unique_ptr<GuestDirectoryState>> guest_directories_;
+  struct GuestFileState;
   std::mutex file_mutex_;
-  std::set<FILE*> guest_files_;
+  std::map<uint64_t, std::unique_ptr<GuestFileState>> guest_files_;
+  uint64_t next_file_handle_ = 0x100;
   std::map<uint64_t, uint64_t> path_strings_;
   std::map<std::string, uint64_t> dl_handles_;
   std::map<uint64_t, uint64_t> dl_handle_modules_;
@@ -133,6 +146,8 @@ class GuestNativeRuntime {
   std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>>
       cxa_finalizers_;
   GuestLibraryLoader guest_library_loader_;
+  std::string process_package_name_;
+  std::string process_data_root_;
   std::mutex pthread_key_mutex_;
   std::map<uint32_t, uint64_t> pthread_key_destructors_;
   A64Cpu::ExternalCall external_fallback_;
@@ -140,6 +155,7 @@ class GuestNativeRuntime {
   uint32_t next_module_generation_ = 1;
   uint32_t next_pthread_key_ = 0;
   uint64_t guest_java_vm_ = 0;
+  bool forked_child_process_ = false;
   uint64_t guest_jni_env_ = 0;
   uint64_t next_dl_handle_ = 2;
   uint64_t dl_error_ = 0;

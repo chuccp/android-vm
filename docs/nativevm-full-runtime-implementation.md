@@ -20,11 +20,15 @@
 > x86_64 Android 构建从 APK `lib/x86_64` 选择 native 库，进入同 ABI Android
 > native backend；arm64 构建继续使用自研 ELF loader/AArch64 CPU。不存在
 > arm64 ↔ x86_64 跨 ABI 回退。
-> 日期：2026-12-05
+> 日期：2026-12-06
 > 当前基线：[current-status.md](current-status.md)  
+> 逐项实际缺口：[guest-native-bionic-gap-checklist.md](guest-native-bionic-gap-checklist.md)
 > 目标：在现有 Guest Native VM 上实现完整 Bionic ABI、pthread/TLS、
 > Guest signal、完整 JNI API、自修改代码语义和 AArch64 JIT，并将每一层接入
 > 独立测试 APK 的导入回归。
+> 2026-12-06 设备结果：完整 `nativeHookProbe` 已通过。`memmove` 根因是 A64
+> pre/post-index 基址写回缺失；后续 `statvfs` ABI 尺寸越界和
+> `__fread_chk` 参数顺序也已修复。完整 A64 ISA、JIT 和商业 APK 矩阵仍是后续门槛。
 
 ## 1. 目标定义
 
@@ -51,6 +55,10 @@
 
 不把 Bionic 内部未导出的实现细节当作稳定性 ABI；发现目标 APK 依赖内部符号时，
 将其加入显式 compatibility matrix，而不是伪装成公开稳定接口。
+
+当前代码已经落地的能力和仍处于“未实现 / 桩 / 部分实现”状态的项目，以
+[Guest Native / Bionic 缺口清单](guest-native-bionic-gap-checklist.md) 为准。
+本文第 13 节之后的分阶段 PASS 是已经验证的子项，不等价于完整平台门槛全部通过。
 
 ## 2. P0 前初始基线
 
@@ -647,9 +655,9 @@ ANativeWindow/ASurfaceTexture 的实际 buffer 由 UI/GPU capability bridge 提�
 Guest 依赖。
 
 本地检查基线为 NDK 27.2.12479018；其 `meta/system_libs.json` 最大 API 为
-35。当前构建的 API 37 已额外读取 target emulator 的
-`/system/etc/public.libraries.txt`，不能把“NDK 当前最大 API 的清单”或某台
-设备的 allowlist 直接当成 API 37/OEM 永久全集。
+35。target-app 的 compileSdk/targetSdk 为 API 37，清单生成另外读取当前
+API 36 emulator 的 `/system/etc/public.libraries.txt`，不能把“NDK 当前最大 API
+的清单”或某台设备的 allowlist 直接当成 API 37 目标/OEM 永久全集。
 
 NDK system stubs 中常见库：
 
@@ -692,7 +700,7 @@ libbinder_ndk.so
 | `libamidi.so` | 29 | MIDI bridge |
 | `libbinder_ndk.so` | 29 | Guest Binder + 白名单 capability |
 
-API 37 emulator 的 public allowlist 还包含 `libicu.so`、`libicui18n.so`、
+当前 API 36 emulator 的 public allowlist 还包含 `libicu.so`、`libicui18n.so`、
 `libicuuc.so`、`libnativehelper.so`、`libstdc++.so`、`libneuralnetworks.so`、
 `libRS.so`、`libwebviewchromium_plat_support.so` 和 HWASan runtime 等。
 其中：
@@ -763,9 +771,9 @@ libselinux.so
 OEM/vendor private libraries
 ```
 
-`libnativehelper.so` 虽然不在“通用 NDK app API”推荐面，但确实出现在 API 37
-public allowlist 中；它属于 compatibility-only，不能与 `libart/libnativeloader`
-等完全私有库混为一类。
+`libnativehelper.so` 虽然不在“通用 NDK app API”推荐面，但确实出现在当前 API 36
+设备的 public allowlist 中；它属于 compatibility-only，不能与
+`libart/libnativeloader` 等完全私有库混为一类。
 
 `libcrypto.so`、`libssl.so` 即使出现在某些系统中，也不是稳定 NDK 公共 ABI，
 不能作为通用 Guest 依赖。优先让 APK 自带，或由 Guest runtime 提供兼容库。
@@ -1414,8 +1422,9 @@ DexVmNativeSmc
 交付：
 
 - 新 JNI slot manifest；
-- Bionic symbol census（`system_libs.json` + public headers + target device
-  API 37 + system/system_ext/vendor/product `public.libraries.txt`）；
+- Bionic symbol census（`system_libs.json` + public headers + targetSdk/API 37
+  目标 + 当前 API 36 device 的 system/system_ext/vendor/product
+  `public.libraries.txt`）；
 - A64 instruction/system-register census；
 - target APK undefined-symbol 报告；
 - GuestThread/ProcessDomain 所有权设计冻结。
@@ -1434,7 +1443,7 @@ DexVmNativeSmc
 ```text
 NDK                                     28.2.13676358
 NDK stub API                            35
-device                                  emulator-5554 API 37
+device                                  emulator-5554 API 36 arm64-v8a
 JNIEnv slots                            233 (4 reserved + 229 callable)
 JavaVM slots                            8 (3 reserved + 5 callable)
 target arm64 modules                    8
@@ -1580,12 +1589,17 @@ target nativeSystemProbe                PASS (598)
 target nativeLibcProbe                  PASS (599)
 target nativeSocketProbe                PASS (600)
 target nativeEnvProbe                   PASS (601)
+target nativeDirectBufferProbe          PASS (603)
+Guest opendir/readdir/closedir          PASS
+Guest JNI_OnUnload before unmap          PASS
 ```
 
 行为分发已覆盖 Field/Call/Nonvirtual/Static A/V/varargs、字符串、基础数组与
-elements/region/critical、引用/异常、Monitor 和 DirectBuffer。完整浮点 varargs
-ABI、monitor 并发压力和所有边界诊断仍在继续；未实现的具体槽会明确返回
-`unsupported JNI function slot`，不会落成空指针或宿主函数地址。
+elements/region/critical、引用/异常、Monitor 和 DirectBuffer。target
+`NATIVE ABI COMPLETE · probe=581` 已验证 Guest `.so -> A64 -> JNIEnv ->
+DirectByteBuffer -> Java put/get` 全链。完整浮点 varargs ABI、monitor 并发压力和
+所有边界诊断仍在继续；未实现的具体槽会明确返回 `unsupported JNI function slot`，
+不会落成空指针或宿主函数地址。
 
 交付：
 

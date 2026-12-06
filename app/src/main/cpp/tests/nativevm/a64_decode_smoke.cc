@@ -83,6 +83,110 @@ int main() {
   }
   pass &= Check(call.ok && call.value == 42, "BL/ RET returns 42");
 
+  const uintptr_t post_index_data = base + 0x800;
+  pass &= Check(memory.WriteU8(post_index_data, 0) &&
+                    memory.WriteU8(post_index_data + 1, 0x42),
+                "post-index load/store fixture prepared");
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x52800821u,  // mov w1, #0x41
+          0x38001401u,  // strb w1, [x0], #1
+          0x38401402u,  // ldrb w2, [x0], #1
+          0xD65F03C0u,  // ret (x0 is the updated pointer)
+      }),
+      "post-index load/store fixture written");
+  A64CallResult post_index = cpu.Call(base, {post_index_data});
+  uint8_t stored = 0;
+  memory.ReadU8(post_index_data, &stored);
+  pass &= Check(post_index.ok && stored == 0x41,
+                "STRB post-index stores at original base");
+  pass &= Check(post_index.ok && cpu.context().x[2] == 0x42,
+                "LDRB post-index loads from original base");
+  pass &= Check(post_index.ok &&
+                    post_index.value == post_index_data + 2,
+                "post-index advances the base register after each access");
+
+  const uintptr_t quad_data = base + 0x900;
+  for (size_t index = 0; index < 16; ++index) {
+    memory.WriteU8(quad_data + 0x10 + index,
+                   static_cast<uint8_t>(0x60 + index));
+    cpu.context().vector[0][index] =
+        static_cast<uint8_t>(0x20 + index);
+  }
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x3CC10001u,  // ldur q1, [x0, #0x10]
+          0x3C820000u,  // stur q0, [x0, #0x20]
+          0xD65F03C0u,  // ret
+      }),
+      "quad SIMD unscaled load/store fixture written");
+  A64CallResult quad = cpu.Call(base, {quad_data});
+  bool quad_loaded = quad.ok;
+  bool quad_stored = quad.ok;
+  for (size_t index = 0; index < 16; ++index) {
+    quad_loaded &=
+        cpu.context().vector[1][index] ==
+        static_cast<uint8_t>(0x60 + index);
+    uint8_t value = 0;
+    memory.ReadU8(quad_data + 0x20 + index, &value);
+    quad_stored &= value == static_cast<uint8_t>(0x20 + index);
+  }
+  pass &= Check(quad_loaded, "LDUR Q loads 16 bytes from unscaled offset");
+  pass &= Check(quad_stored, "STUR Q stores 16 bytes at unscaled offset");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0xAA0003E9u,  // mov x9, x0
+          0xDAC01129u,  // clz x9, x9
+          0xAA0903E0u,  // mov x0, x9
+          0xD65F03C0u,  // ret
+      }),
+      "count-leading-zeros fixture written");
+  A64CallResult clz = cpu.Call(base, {1});
+  pass &= Check(clz.ok && clz.value == 63, "CLZ counts leading zero bits");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x9341FC00u,  // asr x0, x0, #1
+          0xD65F03C0u,  // ret
+      }),
+      "arithmetic-shift fixture written");
+  A64CallResult asr = cpu.Call(base, {UINT64_MAX - 1});
+  pass &= Check(asr.ok && asr.value == UINT64_MAX,
+                "ASR sign-extends the shifted result");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0xDAC00C00u,  // rev x0, x0
+          0xD65F03C0u,  // ret
+      }),
+      "byte-reverse fixture written");
+  A64CallResult rev = cpu.Call(base, {0x1122334455667788ULL});
+  pass &= Check(rev.ok && rev.value == 0x8877665544332211ULL,
+                "REV reverses all eight bytes");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x9BC17C00u,  // umulh x0, x0, x1
+          0xD65F03C0u,  // ret
+      }),
+      "unsigned high-multiply fixture written");
+  A64CallResult umulh =
+      cpu.Call(base, {0x8000000000000000ULL, 2});
+  pass &= Check(umulh.ok && umulh.value == 1,
+                "UMULH returns the high 64 bits");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x9B417C00u,  // smulh x0, x0, x1
+          0xD65F03C0u,  // ret
+      }),
+      "signed high-multiply fixture written");
+  A64CallResult smulh =
+      cpu.Call(base, {0xFFFFFFFFFFFFFFFFULL, 2});
+  pass &= Check(smulh.ok && smulh.value == UINT64_MAX,
+                "SMULH returns the signed high 64 bits");
+
   pass &= Check(
       WriteProgram(&memory, base, {
           0xD2800000u,  // mov x0, #0
@@ -352,6 +456,203 @@ int main() {
   }
   pass &= Check(duplicate.ok && duplicate_ok,
                 "NEON DUP broadcasts integer lanes across the vector");
+
+  for (size_t lane = 0; lane < 4; ++lane) {
+    const uint32_t left = static_cast<uint32_t>(lane + 1);
+    const uint32_t right = static_cast<uint32_t>(10 + lane);
+    std::memcpy(context.vector[1] + lane * 4, &left, sizeof(left));
+    std::memcpy(context.vector[2] + lane * 4, &right, sizeof(right));
+  }
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x4EA28420u,  // add v0.4s, v1.4s, v2.4s
+          0xD65F03C0u,  // ret
+      }),
+      "NEON vector add fixture written");
+  A64CallResult vector_add = cpu.Call(base, {});
+  bool vector_add_ok = vector_add.ok;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    uint32_t value = 0;
+    std::memcpy(&value, context.vector[0] + lane * 4, sizeof(value));
+    vector_add_ok &= value == 11 + lane * 2;
+  }
+  pass &= Check(vector_add_ok,
+                "NEON ADD performs wrapping lane-wise arithmetic");
+
+  std::memset(context.vector[1], 0, 16);
+  std::memset(context.vector[2], 0, 16);
+  context.vector[1][0] = 0x3C;
+  context.vector[2][0] = 0x0F;
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x4E221C20u,  // and v0.16b, v1.16b, v2.16b
+          0x6E221C20u,  // eor v0.16b, v0.16b, v2.16b
+          0xD65F03C0u,  // ret
+      }),
+      "NEON logical fixture written");
+  A64CallResult vector_logic = cpu.Call(base, {});
+  pass &= Check(vector_logic.ok && context.vector[0][0] == 0x33,
+                "NEON AND/EOR apply byte-wise logical operations");
+
+  std::memset(context.vector[1], 0, 16);
+  std::memset(context.vector[2], 0, 16);
+  std::memset(context.vector[0], 0xEE, 16);
+  for (size_t index = 0; index < 16; ++index) {
+    context.vector[1][index] = static_cast<uint8_t>(index);
+    context.vector[2][index] = static_cast<uint8_t>(15 - index);
+  }
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x4E020020u,  // tbl v0.16b, {v1.16b}, v2.16b
+          0x4E021823u,  // uzp1 v3.16b, v1.16b, v2.16b
+          0x4E023824u,  // zip1 v4.16b, v1.16b, v2.16b
+          0x4E022825u,  // trn1 v5.16b, v1.16b, v2.16b
+          0xD65F03C0u,  // ret
+      }),
+      "NEON table/permute fixture written");
+  A64CallResult vector_permute = cpu.Call(base, {});
+  bool table_ok = vector_permute.ok;
+  bool tbl_ok = vector_permute.ok;
+  bool uzp_ok = vector_permute.ok;
+  bool zip_ok = vector_permute.ok;
+  bool trn_ok = vector_permute.ok;
+  const uint8_t expected_uzp[16] = {
+      0, 2, 4, 6, 8, 10, 12, 14, 15, 13, 11, 9, 7, 5, 3, 1};
+  const uint8_t expected_zip[16] = {
+      0, 15, 1, 14, 2, 13, 3, 12, 4, 11, 5, 10, 6, 9, 7, 8};
+  const uint8_t expected_trn[16] = {
+      0, 15, 2, 13, 4, 11, 6, 9, 8, 7, 10, 5, 12, 3, 14, 1};
+  for (size_t index = 0; index < 16; ++index) {
+    tbl_ok &= context.vector[0][index] == 15 - index;
+    uzp_ok &= context.vector[3][index] == expected_uzp[index];
+    zip_ok &= context.vector[4][index] == expected_zip[index];
+    trn_ok &= context.vector[5][index] == expected_trn[index];
+  }
+  table_ok = tbl_ok && uzp_ok && zip_ok && trn_ok;
+  if (!table_ok) {
+    std::cerr << "neon permute: tbl=" << tbl_ok << " uzp=" << uzp_ok
+              << " zip=" << zip_ok << " trn=" << trn_ok
+              << " error=" << vector_permute.error << "\n";
+    for (int reg = 0; reg <= 5; ++reg) {
+      if (reg == 1 || reg == 2) continue;
+      std::cerr << "  v" << reg << "=";
+      for (size_t index = 0; index < 16; ++index) {
+        std::cerr << std::hex << static_cast<int>(context.vector[reg][index])
+                  << " ";
+      }
+      std::cerr << std::dec << "\n";
+    }
+  }
+  pass &= Check(table_ok,
+                "NEON TBL/UZP1/ZIP1/TRN1 permute vector lanes");
+
+  for (size_t index = 0; index < 16; ++index) {
+    context.vector[1][index] = static_cast<uint8_t>(0x10 + index);
+    context.vector[2][index] = static_cast<uint8_t>(0x30 + index);
+  }
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x6E024020u,  // ext v0.16b, v1.16b, v2.16b, #8
+          0xD65F03C0u,  // ret
+      }),
+      "NEON EXT fixture written");
+  A64CallResult vector_ext = cpu.Call(base, {});
+  bool ext_ok = vector_ext.ok;
+  for (size_t index = 0; index < 8; ++index) {
+    ext_ok &= context.vector[0][index] == 0x18 + index;
+    ext_ok &= context.vector[0][8 + index] == 0x30 + index;
+  }
+  pass &= Check(ext_ok, "NEON EXT concatenates and extracts a byte window");
+
+  const uintptr_t atomic_data = base + 0xA00;
+  memory.WriteU32(atomic_data, 5);
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x885F7C01u,  // ldxr w1, [x0]
+          0x11000421u,  // add w1, w1, #1
+          0x88027C01u,  // stxr w2, w1, [x0]
+          0xB9400000u,  // ldr w0, [x0]
+          0xD65F03C0u,  // ret
+      }),
+      "exclusive load/store fixture written");
+  A64CallResult exclusive = cpu.Call(base, {atomic_data});
+  uint32_t atomic_value = 0;
+  memory.ReadU32(atomic_data, &atomic_value);
+  pass &= Check(exclusive.ok && exclusive.value == 6 &&
+                    cpu.context().x[2] == 0 && atomic_value == 6,
+                "LDXR/STXR updates memory when the reservation is valid");
+
+  memory.WriteU32(atomic_data, 5);
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x885F7C01u,  // ldxr w1, [x0]
+          0xB900001Fu,  // str wzr, [x0]
+          0x88027C01u,  // stxr w2, w1, [x0]
+          0xD65F03C0u,  // ret
+      }),
+      "exclusive invalidation fixture written");
+  A64CallResult invalidated = cpu.Call(base, {atomic_data});
+  pass &= Check(invalidated.ok && cpu.context().x[2] == 1,
+                "STXR reports failure after a conflicting memory write");
+
+  memory.WriteU32(atomic_data, 7);
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x528000E1u,  // mov w1, #7
+          0x52800122u,  // mov w2, #9
+          0x88A17C02u,  // cas w1, w2, [x0]
+          0xB9400000u,  // ldr w0, [x0]
+          0xD65F03C0u,  // ret
+      }),
+      "compare-and-swap fixture written");
+  A64CallResult cas = cpu.Call(base, {atomic_data});
+  memory.ReadU32(atomic_data, &atomic_value);
+  pass &= Check(cas.ok && cas.value == 9 && cpu.context().x[2] == 7 &&
+                    atomic_value == 9,
+                "CAS exchanges memory and returns the previous value");
+
+  memory.WriteU32(atomic_data, 7);
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x52800061u,  // mov w1, #3
+          0xB8210002u,  // ldadd w1, w2, [x0]
+          0xB9400000u,  // ldr w0, [x0]
+          0xD65F03C0u,  // ret
+      }),
+      "atomic add fixture written");
+  A64CallResult ldadd = cpu.Call(base, {atomic_data});
+  memory.ReadU32(atomic_data, &atomic_value);
+  if (!ldadd.ok || ldadd.value != 10 || cpu.context().x[2] != 7 ||
+      atomic_value != 10) {
+    std::cerr << "ldadd: ok=" << ldadd.ok << " value=" << ldadd.value
+              << " old=0x" << std::hex << cpu.context().x[2]
+              << " memory=0x" << atomic_value << std::dec
+              << " error=" << ldadd.error << "\n";
+  }
+  pass &= Check(ldadd.ok && ldadd.value == 10 && cpu.context().x[2] == 7 &&
+                    atomic_value == 10,
+                "LDADD atomically adds and returns the previous value");
+
+  pass &= Check(
+      WriteProgram(&memory, base, {
+          0x52800081u,  // mov w1, #4
+          0xB8218002u,  // swp w1, w2, [x0]
+          0xB9400000u,  // ldr w0, [x0]
+          0xD65F03C0u,  // ret
+      }),
+      "atomic swap fixture written");
+  A64CallResult swp = cpu.Call(base, {atomic_data});
+  memory.ReadU32(atomic_data, &atomic_value);
+  if (!swp.ok || swp.value != 4 || cpu.context().x[2] != 10 ||
+      atomic_value != 4) {
+    std::cerr << "swp: ok=" << swp.ok << " value=" << swp.value
+              << " old=0x" << std::hex << cpu.context().x[2]
+              << " memory=0x" << atomic_value << std::dec
+              << " error=" << swp.error << "\n";
+  }
+  pass &= Check(swp.ok && swp.value == 4 && cpu.context().x[2] == 10 &&
+                    atomic_value == 4,
+                "SWP atomically exchanges memory and returns the old value");
 
   pass &= Check(
       WriteProgram(&memory, base, {

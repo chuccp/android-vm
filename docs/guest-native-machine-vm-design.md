@@ -3,13 +3,17 @@
 > 状态：独立测试 APK 的设备路径已闭环；Guest DEX、AArch64 ELF/CPU/JNI 进入
 > 自研运行时，x86_64 Android 构建使用同 ABI native backend；已删除解释器全局
 > Hook。
-> 日期：2026-12-05
+> 日期：2026-12-06
 > 当前实施与回归矩阵：[current-status.md](current-status.md)
 > 下一阶段完整平台实施：[nativevm-full-runtime-implementation.md](nativevm-full-runtime-implementation.md)
+> Guest Native / Bionic 实际缺口：[guest-native-bionic-gap-checklist.md](guest-native-bionic-gap-checklist.md)
 > 详细技术规格：[guest-native-machine-vm-reference.md](guest-native-machine-vm-reference.md)  
 > 目标：Guest DEX 由自研 DEX VM 执行；arm64 Guest ELF 由自研 Native Machine
 > 装载并执行；x86_64 构建选择 APK 内同 ABI ELF 并进入 Android native backend。
 > 不做 arm64 ↔ x86_64 跨 ABI 回退。
+> 2026-12-06 设备状态：完整 `nativeHookProbe` 已通过。原 `memmove` 根因是
+> A64 pre/post-index 基址写回缺失，后续为 `statvfs` ABI 尺寸越界和
+> `__fread_chk` 参数顺序错误；均已修复。完整 A64 ISA、JIT、商业 APK 矩阵仍未完成。
 
 ## 0. 当前代码基线
 
@@ -29,7 +33,8 @@ Android native backend。两条路径都使用 VM 的 JNIEnvExt/JavaVMExt 完成
 
 当前仓库已有自己的 DEX 解释器、JNI handle table、ClassLinker 和 Guest object
 模型，这些是 Native VM 的优势。arm64 路径复用 Guest 对象和 JNI 语义；x86_64
-路径复用同一 JNI 表面，但不进行跨 ABI 执行。
+路径复用同一 JNI 表面，但不进行跨 ABI 执行。`target` fixture、`JNI_OnLoad` 和
+`RegisterNatives` 已验证；更完整的 Bionic/JNI 边界仍以缺口清单为准。
 
 ### 0.1 保证分级
 
@@ -925,15 +930,16 @@ N0/N1 是本项目必须完成的核心；N2/N3 按 APK 矩阵扩展；N4 不得
 
 ## 12. 当前进度与下一步
 
-P1 和 P2 均已落地：
+P1/P2 的常用路径均已落地，但不等于完整平台：
 
 1. `dexvm_nativevm` 支持 Guest VA、AArch64 ELF 和 CPU 解释执行；
 2. target APK 从 APK 内提取 payload/fixture，并由 Guest loader 加载；
 3. Guest JNIEnv/JavaVM、`JNI_OnLoad`、`RegisterNatives`、异常和回调已接通；
 4. 设备路径不再 `dlopen(RTLD_GLOBAL)`，失败不切回宿主 native backend；
 5. 解释器全局 Hook 已删除，native method dispatcher 归 `VMState` 所有；
-6. 独立测试 APK 在 arm64 API 37 可见模拟器通过 MCP 导入、首帧、
-   UI/动画/Skia 和 Guest native/JNI 回归。
+6. 独立测试 APK 在当前 arm64 API 36 可见模拟器通过 MCP 导入、首帧、
+   UI/动画/Skia 和 Guest native/JNI fixture 回归；`HookProbeActivity` 的
+   native 综合探针已通过，剩余缺口转为完整 ISA/JIT、VFS/namespace 和平台库矩阵。
 
 下一阶段：
 

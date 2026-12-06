@@ -52,4 +52,14 @@ VObject* NewLibObject(VMState& state, const char* desc, std::vector<std::string>
   return nullptr;
 }
 
+VObject* NewDirectByteBufferObject(VMState& state, int64_t address,
+                                   int32_t capacity, bool* ok) {
+  Value args[3] = {};
+  args[0].l = address;
+  args[1].i = capacity;
+  args[2].ref = nullptr;
+  return NewLibObject(state, "Ljava/nio/DirectByteBuffer;",
+                      {"J", "I", "Ljava/lang/Object;"}, args, 3, ok);
+}
+
 }  // namespace dexvm::runtime
