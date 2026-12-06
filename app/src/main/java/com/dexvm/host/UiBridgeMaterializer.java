@@ -1017,6 +1017,7 @@ public final class UiBridgeMaterializer {
     private void applyDrawerState(final androidx.drawerlayout.widget.DrawerLayout group,
                                   boolean open) {
         if (!hasDrawerChild(group)) return;
+        applyDrawerAccessibility(group, open);
         if (group.isDrawerOpen(GravityCompat.START) == open) return;
         suppressDrawerEvents.add(group);
         try {
@@ -1027,6 +1028,23 @@ public final class UiBridgeMaterializer {
             Log.w(TAG, "drawer state apply failed open=" + open, t);
         } finally {
             suppressDrawerEvents.remove(group);
+        }
+    }
+
+    private static void applyDrawerAccessibility(
+            androidx.drawerlayout.widget.DrawerLayout group, boolean open) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            ViewGroup.LayoutParams params = child.getLayoutParams();
+            boolean drawer = params instanceof androidx.drawerlayout.widget.DrawerLayout.LayoutParams
+                    && ((((androidx.drawerlayout.widget.DrawerLayout.LayoutParams) params).gravity
+                            & Gravity.HORIZONTAL_GRAVITY_MASK)
+                            == (GravityCompat.START & Gravity.HORIZONTAL_GRAVITY_MASK));
+            if (drawer) {
+                child.setImportantForAccessibility(open
+                        ? View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                        : View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            }
         }
     }
 

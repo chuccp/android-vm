@@ -49,6 +49,7 @@
 #include "core/exception.h"
 
 #include "core/class_linker.h"
+#include "core/framework_builtins.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "session/class_loader.h"
@@ -159,6 +160,85 @@ Value PSPrintlnFloat(VMState& state, VObject* self, const Value* args, size_t n,
 namespace {
 int CooperativePoll(int fd, short events, long long deadline_ms);
 
+std::string GuestPackageName() {
+  VObject* info = GetContextApplicationInfo();
+  if (info == nullptr || info->klass == nullptr) return "";
+  VField* field = FindInstField(info->klass, "packageName");
+  if (field == nullptr) return "";
+  ObjHeader* value = nullptr;
+  std::memcpy(&value, info->field_data() + field->offset, sizeof(value));
+  if (value == nullptr) return "";
+  return static_cast<VString*>(value)->ToModifiedUtf8();
+}
+
+bool ProcPathSuffix(const std::string& path, const char* suffix) {
+  const std::string tail = std::string("/") + suffix;
+  if (path.size() < tail.size() ||
+      path.compare(path.size() - tail.size(), tail.size(), tail) != 0) {
+    return false;
+  }
+  const size_t root_end = path.size() - tail.size();
+  if (path.compare(0, 6, "/proc/") != 0) return false;
+  const std::string owner = path.substr(6, root_end - 6);
+  return owner == "self" || owner == std::to_string(::getpid());
+}
+
+bool ReadHostFile(const std::string& path, std::string* content) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) return false;
+  content->assign(std::istreambuf_iterator<char>(input),
+                  std::istreambuf_iterator<char>());
+  return true;
+}
+
+void ReplaceStatusName(std::string* content, const std::string& process_name) {
+  const size_t start = content->find("Name:");
+  if (start == std::string::npos) return;
+  const size_t value = content->find_first_not_of(" \t", start + 5);
+  if (value == std::string::npos) return;
+  const size_t end = content->find('\n', value);
+  content->replace(value, end == std::string::npos ? std::string::npos : end - value,
+                   process_name);
+}
+
+bool GuestProcContent(const std::string& path, std::string* content) {
+  const std::string package_name = GuestPackageName();
+  if (package_name.empty()) return false;
+  const std::string process_name = package_name.substr(0, 15);
+  if (ProcPathSuffix(path, "cmdline")) {
+    content->assign(package_name);
+    content->push_back('\0');
+    return true;
+  }
+  if (ProcPathSuffix(path, "comm")) {
+    *content = process_name + "\n";
+    return true;
+  }
+  if (ProcPathSuffix(path, "status") && ReadHostFile(path, content)) {
+    ReplaceStatusName(content, process_name);
+    return true;
+  }
+  return false;
+}
+
+int PipeContent(const std::string& content) {
+  int fds[2] = {-1, -1};
+  if (::pipe(fds) != 0) return -1;
+  size_t written = 0;
+  while (written < content.size()) {
+    const ssize_t count =
+        ::write(fds[1], content.data() + written, content.size() - written);
+    if (count <= 0) {
+      ::close(fds[0]);
+      ::close(fds[1]);
+      return -1;
+    }
+    written += static_cast<size_t>(count);
+  }
+  ::close(fds[1]);
+  return fds[0];
+}
+
 VObject* FISDescriptor(VMState& state, VObject* self, bool* ok) {
   if (self == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "FileInputStream receiver");
@@ -205,7 +285,10 @@ Value FISOpen0(VMState& state, VObject* self, const Value* args, size_t n, bool*
   VObject* fdobj = FISDescriptor(state, self, ok);
   if (!*ok) return Value{};
   std::string path = Mutf8Arg(args[0]);
-  int hostfd = ::open(path.c_str(), O_RDONLY);
+  std::string guest_proc;
+  int hostfd = GuestProcContent(path, &guest_proc)
+                   ? PipeContent(guest_proc)
+                   : ::open(path.c_str(), O_RDONLY);
   if (hostfd < 0) {
     state.ThrowNew("Ljava/io/FileNotFoundException;", path + " (" + std::strerror(errno) + ")");
     *ok = false;

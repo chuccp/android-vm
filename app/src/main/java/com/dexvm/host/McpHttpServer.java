@@ -471,11 +471,19 @@ final class McpHttpServer {
         for (String item : target.substring(query + 1).split("&")) {
             int equals = item.indexOf('=');
             String key = equals >= 0 ? item.substring(0, equals) : item;
-            if (!name.equals(URLDecoder.decode(key, StandardCharsets.UTF_8))) continue;
+            if (!name.equals(decodeQueryComponent(key))) continue;
             String value = equals >= 0 ? item.substring(equals + 1) : "";
-            return URLDecoder.decode(value, StandardCharsets.UTF_8);
+            return decodeQueryComponent(value);
         }
         return null;
+    }
+
+    private static String decodeQueryComponent(String value) {
+        try {
+            return URLDecoder.decode(value, StandardCharsets.UTF_8.name());
+        } catch (java.io.UnsupportedEncodingException impossible) {
+            return value;
+        }
     }
 
     private File uploadDir() {

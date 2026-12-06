@@ -1368,7 +1368,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     const uint64_t count = cpu.ReadX(2);
     if (!address_space_.IsReadable(source, count) ||
         !address_space_.IsWritable(destination, count)) {
-      if (error != nullptr) *error = "nativevm: memmove memory fault";
+      if (error != nullptr) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail),
+                      "nativevm: memmove memory fault dst=0x%llx src=0x%llx size=%llu",
+                      static_cast<unsigned long long>(destination),
+                      static_cast<unsigned long long>(source),
+                      static_cast<unsigned long long>(count));
+        *error = detail;
+      }
       return false;
     }
     std::memmove(reinterpret_cast<void*>(destination),

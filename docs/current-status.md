@@ -74,6 +74,11 @@ Host
 - `String.split` 对换行、单字符、转义标点和 `\\s+` 提供通用快路径；复杂模式
   仍走 RE2J。`String.indexOf`/`substring` 改为范围拷贝，避免扫描 `/proc`
   时反复复制整段文本。
+- Java `FileInputStream` 对 `/proc/self|pid/{cmdline,comm,status}` 做 Guest
+  进程身份投影：cmdline 为 Guest 包名，comm/status Name 使用 Linux 15 字节
+  截断规则；其余 status 字段继续来自真实宿主内核视图。
+- 宿主 DrawerLayout 关闭时会从无障碍树隐藏抽屉后代，避免隐藏菜单仍被
+  uiautomator/辅助功能当成当前页面内容。
 
 ## 3. Guest Native VM 能力
 
