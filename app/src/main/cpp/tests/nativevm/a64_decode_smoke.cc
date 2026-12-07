@@ -1,8 +1,11 @@
 #include <sys/mman.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nativevm/a64_cpu.h"
@@ -105,13 +108,15 @@ int main() {
                              }),
                 "native control-flow fixture written");
   const uint64_t native_instructions_before = A64JitInstructionCount();
+  const uint64_t native_blocks_before = A64JitCompiledBlockCount();
   SetA64JitEnabled(true);
   A64CallResult native_control = cpu.Call(native_control_base, {});
   SetA64JitEnabled(false);
   const uint64_t native_instruction_delta =
       A64JitInstructionCount() - native_instructions_before;
   pass &= Check(native_control.ok && native_control.value == 711 &&
-                    native_instruction_delta == 18,
+                    native_instruction_delta == 18 &&
+                    A64JitCompiledBlockCount() > native_blocks_before,
                 "JIT executes flag comparison and conditional branch blocks");
 
   const uintptr_t native_bit_base = base + 0x200;
@@ -193,6 +198,33 @@ int main() {
                     A64JitInstructionCount() - literal_instructions_before == 2,
                 "JIT resolves literal loads against the guest PC");
 
+  const uintptr_t native_vector_literal_base = base + 0x600;
+  pass &= Check(WriteProgram(&memory, native_vector_literal_base,
+                             {
+                                 0x9C000040u,  // ldr q0, +8
+                                 0xD65F03C0u,  // ret
+                                 0x55667788u,
+                                 0x11223344u,
+                                 0xDDEEFF00u,
+                                 0x99AABBCCu,
+                             }),
+                "native vector literal fixture written");
+  const uint64_t vector_literal_instructions_before =
+      A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_vector_literal =
+      cpu.Call(native_vector_literal_base, {});
+  SetA64JitEnabled(false);
+  uint64_t vector_lanes[2] = {};
+  std::memcpy(vector_lanes, cpu.context().vector[0], sizeof(vector_lanes));
+  pass &= Check(native_vector_literal.ok &&
+                    vector_lanes[0] == 0x1122334455667788ULL &&
+                    vector_lanes[1] == 0x99AABBCCDDEEFF00ULL &&
+                    A64JitInstructionCount() -
+                            vector_literal_instructions_before ==
+                        2,
+                "JIT loads vector literals without clobbering Guest GPRs");
+
   const uintptr_t native_nzcv_base = base + 0x480;
   pass &= Check(WriteProgram(&memory, native_nzcv_base,
                              {
@@ -224,8 +256,8 @@ int main() {
   SetA64JitEnabled(false);
   pass &= Check(native_fpcr.ok && native_fpcr.value == 0x00C00900ULL &&
                     cpu.context().fpcr == 0x00C00900u &&
-                    A64JitInstructionCount() - fpcr_instructions_before == 3,
-                "JIT synchronizes FPCR with both host state and context");
+                    A64JitInstructionCount() - fpcr_instructions_before == 2,
+                "JIT routes FPCR writes through the shared system boundary");
 
   const uintptr_t native_tpidr_base = base + 0x500;
   pass &= Check(WriteProgram(&memory, native_tpidr_base,
@@ -244,6 +276,167 @@ int main() {
                     native_tpidr.value == 0x1122334455667788ULL &&
                     A64JitInstructionCount() - tpidr_instructions_before == 3,
                 "JIT round-trips the Guest TPIDR_EL0 context field");
+
+  const uintptr_t native_fault_base = base + 0x540;
+  pass &= Check(WriteProgram(&memory, native_fault_base,
+                             {
+                                 0xD2A24689u,  // movz x9, #0x1234, lsl #16
+                                 0xF28A0009u,  // movk x9, #0x5000
+                                 0xB9400120u,  // ldr w0, [x9]
+                                 0x52800120u,  // mov w0, #9
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native fault-recovery fixture written");
+  A64FaultKind jit_fault_kind = A64FaultKind::kNone;
+  uint64_t jit_fault_address = 0;
+  uint64_t jit_fault_pc = 0;
+  cpu.SetFaultHandler(
+      [&](A64FaultKind kind, A64Cpu& fault_cpu, std::string*) {
+        jit_fault_kind = kind;
+        jit_fault_address = fault_cpu.FaultAddress();
+        jit_fault_pc = fault_cpu.context().pc;
+        fault_cpu.context().pc += 4;
+        return true;
+      });
+  SetA64JitEnabled(true);
+  A64CallResult native_fault = cpu.Call(native_fault_base, {});
+  SetA64JitEnabled(false);
+  cpu.SetFaultHandler({});
+  pass &= Check(native_fault.ok && native_fault.value == 9 &&
+                    jit_fault_kind == A64FaultKind::kSegv &&
+                    jit_fault_address == 0x12345000 &&
+                    jit_fault_pc == native_fault_base + 8,
+                "JIT faults preserve Guest PC/address and recover through the handler");
+
+  const uintptr_t native_cancel_base = base + 0xD00;
+  pass &= Check(WriteProgram(&memory, native_cancel_base,
+                             {
+                                 0x52800000u,  // mov w0, #0
+                                 0x11000400u,  // add w0, w0, #1
+                                 0x17FFFFFEu,  // b -8
+                             }),
+                "native cancellation-loop fixture written");
+  int cancellation_polls = 0;
+  cpu.SetCancellationCheck([&] { return ++cancellation_polls >= 3; });
+  SetA64JitEnabled(true);
+  A64CallResult native_cancel =
+      cpu.Call(native_cancel_base, {}, 100000);
+  SetA64JitEnabled(false);
+  cpu.SetCancellationCheck({});
+  pass &= Check(native_cancel.termination == A64CallTermination::kCancelled &&
+                    native_cancel.steps < 20 && cancellation_polls >= 3,
+                "JIT polls cancellation at native block safepoints");
+
+  const uintptr_t parallel_fault_base = base + 0xE00;
+  pass &= Check(WriteProgram(&memory, parallel_fault_base,
+                             {
+                                 0xD2A24689u,  // movz x9, #0x1234, lsl #16
+                                 0xF28A0009u,  // movk x9, #0x5000
+                                 0xB9400120u,  // ldr w0, [x9]
+                                 0x52800120u,  // mov w0, #9
+                                 0xD65F03C0u,  // ret
+                             }),
+                "parallel JIT fault fixture written");
+  constexpr int kJitFaultThreads = 4;
+  std::array<void*, kJitFaultThreads> parallel_stacks{};
+  for (void*& parallel_stack : parallel_stacks) {
+    parallel_stack =
+        memory.Reserve(0x10000, PROT_READ | PROT_WRITE,
+                       "jit-parallel-stack", &error);
+    if (parallel_stack == nullptr) break;
+  }
+  const bool parallel_stacks_ready =
+      std::all_of(parallel_stacks.begin(), parallel_stacks.end(),
+                  [](void* value) { return value != nullptr; });
+  pass &= Check(parallel_stacks_ready, "parallel JIT stacks reserved");
+  std::atomic<int> parallel_faults{0};
+  std::atomic<int> parallel_successes{0};
+  SetA64JitEnabled(true);
+  std::vector<std::thread> workers;
+  workers.reserve(kJitFaultThreads);
+  for (int index = 0; index < kJitFaultThreads; ++index) {
+    workers.emplace_back([&, index] {
+      A64ThreadContext worker_context;
+      A64Cpu worker_cpu(
+          memory, worker_context,
+          [](uint64_t, A64Cpu&, std::string*) { return true; });
+      std::string worker_error;
+      if (!worker_cpu.SetStack(
+              reinterpret_cast<uintptr_t>(parallel_stacks[index]), 0x10000,
+              &worker_error)) {
+        return;
+      }
+      bool handled = false;
+      worker_cpu.SetFaultHandler(
+          [&](A64FaultKind kind, A64Cpu& fault_cpu, std::string*) {
+            handled = kind == A64FaultKind::kSegv &&
+                      fault_cpu.FaultAddress() == 0x12345000 &&
+                      fault_cpu.context().pc == parallel_fault_base + 8;
+            fault_cpu.context().pc += 4;
+            return true;
+          });
+      A64CallResult result = worker_cpu.Call(parallel_fault_base, {});
+      if (handled && result.ok && result.value == 9) {
+        parallel_successes.fetch_add(1, std::memory_order_relaxed);
+      }
+      parallel_faults.fetch_add(1, std::memory_order_relaxed);
+    });
+  }
+  for (std::thread& worker : workers) worker.join();
+  SetA64JitEnabled(false);
+  pass &= Check(parallel_stacks_ready &&
+                    parallel_faults.load(std::memory_order_relaxed) ==
+                        kJitFaultThreads &&
+                    parallel_successes.load(std::memory_order_relaxed) ==
+                        kJitFaultThreads,
+                "parallel JIT faults preserve thread-local Guest contexts");
+
+  void* readonly_memory = memory.Reserve(
+      0x1000, PROT_READ, "jit-readonly-fault", &error);
+  pass &= Check(readonly_memory != nullptr, "JIT read-only mapping created");
+  const uintptr_t native_write_fault_base = base + 0x580;
+  pass &= Check(WriteProgram(&memory, native_write_fault_base,
+                             {
+                                 0xB9000001u,  // str w1, [x0]
+                                 0x52800160u,  // mov w0, #11
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native write-fault fixture written");
+  jit_fault_kind = A64FaultKind::kNone;
+  jit_fault_address = 0;
+  jit_fault_pc = 0;
+  cpu.SetFaultHandler(
+      [&](A64FaultKind kind, A64Cpu& fault_cpu, std::string*) {
+        jit_fault_kind = kind;
+        jit_fault_address = fault_cpu.FaultAddress();
+        jit_fault_pc = fault_cpu.context().pc;
+        fault_cpu.context().pc += 4;
+        return true;
+      });
+  SetA64JitEnabled(true);
+  A64CallResult native_write_fault = cpu.Call(
+      native_write_fault_base,
+      {reinterpret_cast<uintptr_t>(readonly_memory), 7});
+  SetA64JitEnabled(false);
+  cpu.SetFaultHandler({});
+  if (!native_write_fault.ok || native_write_fault.value != 11 ||
+      jit_fault_kind != A64FaultKind::kSegv ||
+      jit_fault_address != reinterpret_cast<uintptr_t>(readonly_memory) ||
+      jit_fault_pc != native_write_fault_base) {
+    std::cerr << "JIT write fault: ok=" << native_write_fault.ok
+              << " value=" << native_write_fault.value
+              << " kind=" << static_cast<int>(jit_fault_kind)
+              << " address=0x" << std::hex << jit_fault_address
+              << " pc=0x" << jit_fault_pc << std::dec
+              << " expected_pc=0x" << native_write_fault_base
+              << " error=" << native_write_fault.error << "\n";
+  }
+  pass &= Check(native_write_fault.ok && native_write_fault.value == 11 &&
+                    jit_fault_kind == A64FaultKind::kSegv &&
+                    jit_fault_address ==
+                        reinterpret_cast<uintptr_t>(readonly_memory) &&
+                    jit_fault_pc == native_write_fault_base,
+                "JIT write faults use Guest SEGV_ACCERR address and PC");
 #endif
 
   const uintptr_t post_index_data = base + 0x800;
@@ -570,6 +763,150 @@ int main() {
   A64CallResult svc = cpu.Call(base, {});
   pass &= Check(svc.ok && svc.value == 77,
                 "SVC dispatches through the Guest syscall handler");
+
+#if defined(__aarch64__)
+  const uintptr_t native_svc_base = base + 0x640;
+  int native_syscall_count = 0;
+  cpu.SetSyscallHandler([&](A64Cpu& syscall_cpu, std::string*) {
+    ++native_syscall_count;
+    syscall_cpu.SetReturnValue(77);
+    return true;
+  });
+  pass &= Check(WriteProgram(&memory, native_svc_base,
+                             {
+                                 0x52800020u,  // mov w0, #1
+                                 0xD4000001u,  // svc #0
+                                 0x11000400u,  // add w0, w0, #1
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native SVC boundary fixture written");
+  const uint64_t svc_instructions_before = A64JitInstructionCount();
+  const uint64_t svc_boundaries_before = A64JitBoundaryCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_svc = cpu.Call(native_svc_base, {});
+  SetA64JitEnabled(false);
+  pass &= Check(native_svc.ok && native_svc.value == 78 &&
+                    native_syscall_count == 1 &&
+                    A64JitBoundaryCount() > svc_boundaries_before &&
+                    A64JitInstructionCount() - svc_instructions_before == 3,
+                "JIT executes SVC prefix and resumes after the shared syscall handler");
+
+  const uintptr_t native_brk_base = base + 0x680;
+  A64FaultKind native_brk_kind = A64FaultKind::kNone;
+  uint64_t native_brk_pc = 0;
+  cpu.SetFaultHandler(
+      [&](A64FaultKind kind, A64Cpu& fault_cpu, std::string*) {
+        native_brk_kind = kind;
+        native_brk_pc = fault_cpu.context().pc;
+        fault_cpu.context().pc += 4;
+        return true;
+      });
+  pass &= Check(WriteProgram(&memory, native_brk_base,
+                             {
+                                 0xD4200000u,  // brk #0
+                                 0x52800180u,  // mov w0, #12
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native BRK boundary fixture written");
+  const uint64_t brk_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_brk = cpu.Call(native_brk_base, {});
+  SetA64JitEnabled(false);
+  cpu.SetFaultHandler({});
+  cpu.SetSyscallHandler({});
+  pass &= Check(native_brk.ok && native_brk.value == 12 &&
+                    native_brk_kind == A64FaultKind::kTrap &&
+                    native_brk_pc == native_brk_base &&
+                    A64JitInstructionCount() - brk_instructions_before == 2,
+                "JIT BRK exits through the shared exception boundary");
+
+  const uintptr_t native_counter_base = base + 0x6C0;
+  pass &= Check(WriteProgram(&memory, native_counter_base,
+                             {
+                                 0xD53BE040u,  // mrs x0, cntvct_el0
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native counter boundary fixture written");
+  const uint64_t counter_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_counter = cpu.Call(native_counter_base, {});
+  SetA64JitEnabled(false);
+  pass &= Check(native_counter.ok && native_counter.value > 0 &&
+                    A64JitInstructionCount() - counter_instructions_before == 1,
+                "JIT routes monotonic counters through the runtime boundary");
+
+  const uintptr_t native_hint_base = base + 0x700;
+  pass &= Check(WriteProgram(&memory, native_hint_base,
+                             {
+                                 0xD503201Fu,  // nop
+                                 0xD503245Fu,  // bti c
+                                 0xD5033F9Fu,  // dsb sy
+                                 0x528001A0u,  // mov w0, #13
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native hint fixture written");
+  const uint64_t hint_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_hint = cpu.Call(native_hint_base, {});
+  SetA64JitEnabled(false);
+  pass &= Check(native_hint.ok && native_hint.value == 13 &&
+                    A64JitInstructionCount() - hint_instructions_before == 5,
+                "JIT treats NOP/BTI/PAC/barrier hints as native no-ops");
+
+  const uintptr_t native_cache_data = base + 0xBC0;
+  const uintptr_t native_cache_base = base + 0x780;
+  for (size_t index = 0; index < 8; ++index) {
+    memory.WriteU64(native_cache_data + index * 8,
+                    0xFFFFFFFFFFFFFFFFULL);
+  }
+  pass &= Check(WriteProgram(&memory, native_cache_base,
+                             {
+                                 0xD50B7420u,  // dc zva, x0
+                                 0xB9400000u,  // ldr w0, [x0]
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native cache-maintenance fixture written");
+  const uint64_t cache_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_cache = cpu.Call(native_cache_base, {native_cache_data});
+  SetA64JitEnabled(false);
+  pass &= Check(native_cache.ok && native_cache.value == 0 &&
+                    A64JitInstructionCount() - cache_instructions_before == 2,
+                "JIT routes DC ZVA through the shared memory/cache runtime");
+
+  const uintptr_t native_fpsr_base = base + 0xC00;
+  pass &= Check(WriteProgram(&memory, native_fpsr_base,
+                             {
+                                 0xD51B4420u,  // msr fpsr, x0
+                                 0xD53B4420u,  // mrs x0, fpsr
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native FPSR write-boundary fixture written");
+  const uint64_t fpsr_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_fpsr = cpu.Call(native_fpsr_base, {0x0800001Fu});
+  SetA64JitEnabled(false);
+  pass &= Check(native_fpsr.ok && native_fpsr.value == 0x0800001FULL &&
+                    A64JitInstructionCount() - fpsr_instructions_before == 2,
+                "JIT routes FPSR writes through the shared system runtime");
+
+  const uintptr_t native_daif_base = base + 0xC40;
+  pass &= Check(WriteProgram(&memory, native_daif_base,
+                             {
+                                 0xD51B4220u,  // msr daif, x0
+                                 0xD53B4220u,  // mrs x0, daif
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native DAIF write-boundary fixture written");
+  const uint64_t daif_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_daif =
+      cpu.Call(native_daif_base, {0xFFFFFFFFFFFFFFFFULL});
+  SetA64JitEnabled(false);
+  pass &= Check(native_daif.ok && native_daif.value == 0x3C0ULL &&
+                    A64JitInstructionCount() - daif_instructions_before == 2,
+                "JIT preserves the shared DAIF write mask");
+#endif
 
   pass &= Check(WriteProgram(&memory, base,
                              {
@@ -924,6 +1261,31 @@ int main() {
                     atomic_value == 10,
                 "LDADD atomically adds and returns the previous value");
 
+#if defined(__aarch64__)
+  const uintptr_t native_atomic_data = base + 0xB80;
+  const uintptr_t native_atomic_base = base + 0x740;
+  memory.WriteU32(native_atomic_data, 7);
+  pass &= Check(WriteProgram(&memory, native_atomic_base,
+                             {
+                                 0x52800061u,  // mov w1, #3
+                                 0xB8210002u,  // ldadd w1, w2, [x0]
+                                 0xB9400000u,  // ldr w0, [x0]
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native atomic boundary fixture written");
+  const uint64_t atomic_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_atomic = cpu.Call(native_atomic_base, {native_atomic_data});
+  SetA64JitEnabled(false);
+  uint32_t native_atomic_value = 0;
+  memory.ReadU32(native_atomic_data, &native_atomic_value);
+  pass &= Check(native_atomic.ok && native_atomic.value == 10 &&
+                    cpu.context().x[2] == 7 &&
+                    native_atomic_value == 10 &&
+                    A64JitInstructionCount() - atomic_instructions_before == 3,
+                "JIT routes LSE atomics through the shared atomic runtime");
+#endif
+
   pass &= Check(WriteProgram(&memory, base,
                              {
                                  0x52800081u, // mov w1, #4
@@ -959,6 +1321,43 @@ int main() {
           after_smc.value == 2 && memory.CodeEpoch() > smc_epoch &&
           memory.CodeEpochFor(base) == memory.CodeEpoch(),
       "Guest code writes advance the code epoch and refetch instructions");
+
+  const uintptr_t code_cache_probe = base + 0xE80;
+  pass &= Check(WriteProgram(&memory, code_cache_probe,
+                             {
+                                 0x52805940u,  // mov w0, #714
+                                 0xD65F03C0u,  // ret
+                             }),
+                "JIT code-cache lifetime fixture written");
+  const uint64_t blocks_before_lifetime = A64JitCompiledBlockCount();
+  bool cache_lifetime_ok = false;
+  {
+    A64ThreadContext cache_context;
+    A64Cpu cache_cpu(memory, cache_context,
+                     [](uint64_t, A64Cpu&, std::string*) { return true; });
+    std::string cache_error;
+    cache_lifetime_ok = cache_cpu.SetStack(
+        reinterpret_cast<uintptr_t>(stack), 0x10000, &cache_error);
+    SetA64JitEnabled(true);
+    A64CallResult cached = cache_cpu.Call(code_cache_probe, {});
+    SetA64JitEnabled(false);
+    cache_lifetime_ok &= cached.ok && cached.value == 714;
+  }
+  pass &= Check(cache_lifetime_ok &&
+                    A64JitCompiledBlockCount() == blocks_before_lifetime,
+                "JIT code-cache mappings are released with the CPU instance");
+
+  const uint64_t jit_fallbacks_before = A64JitFallbackCount();
+  pass &= Check(WriteProgram(&memory, base, {0xFFFFFFFFu}),
+                "native unknown instruction buffer written");
+  SetA64JitEnabled(true);
+  A64CallResult jit_invalid = cpu.Call(base, {}, 16);
+  SetA64JitEnabled(false);
+  pass &= Check(!jit_invalid.ok &&
+                    A64JitFallbackCount() > jit_fallbacks_before &&
+                    A64JitLastUnsupportedPc() == base &&
+                    A64JitLastUnsupportedInstruction() == 0xFFFFFFFFu,
+                "JIT records unknown opcode fallback diagnostics");
 
   pass &= Check(WriteProgram(&memory, base, {0xFFFFFFFFu}),
                 "invalid instruction buffer written");

@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include <pthread.h>
+#include <signal.h>
 
 #include <atomic>
 #include <cmath>
@@ -14,6 +15,8 @@ namespace {
 
 std::atomic<int> g_atomic_value{0};
 thread_local volatile uint32_t g_tls_marker = 714;
+volatile sig_atomic_t g_fault_count = 0;
+volatile uintptr_t g_fault_address = 0;
 constexpr jint kJniVersion18 = 0x00010008;
 constexpr jint kJniOk = 0;
 constexpr jint kJniDetached = -2;
@@ -22,6 +25,19 @@ struct AttachProbe {
   JavaVM* vm = nullptr;
   int result = -1;
 };
+
+void SegvHandler(int, siginfo_t* info, void* raw_context) {
+  g_fault_count = static_cast<sig_atomic_t>(g_fault_count + 1);
+  g_fault_address =
+      info == nullptr ? 0 : reinterpret_cast<uintptr_t>(info->si_addr);
+#if defined(__aarch64__)
+  auto* guest_pc = reinterpret_cast<uint64_t*>(
+      static_cast<uint8_t*>(raw_context) + 440);
+  *guest_pc += 4;
+#else
+  (void)raw_context;
+#endif
+}
 
 void* AttachWorker(void* data) {
   auto* probe = static_cast<AttachProbe*>(data);
@@ -127,6 +143,34 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_coke_target_RuntimeA64ProbeNative_nativeSystemProbe(
     JNIEnv*, jclass) {
   return g_tls_marker == 714 ? 714 : -1;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_target_RuntimeA64ProbeNative_nativeFaultProbe(
+    JNIEnv*, jclass) {
+  struct sigaction action {};
+  struct sigaction previous {};
+  action.sa_sigaction = &SegvHandler;
+  action.sa_flags = SA_SIGINFO;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGSEGV, &action, &previous) != 0) return -1;
+  g_fault_count = 0;
+  g_fault_address = 0;
+#if defined(__aarch64__)
+  asm volatile("movi v31.16b, #0x5a" ::: "v31", "memory");
+#endif
+  volatile int* invalid =
+      reinterpret_cast<volatile int*>(uintptr_t{0x12345000});
+  (void)*invalid;
+  sigaction(SIGSEGV, &previous, nullptr);
+#if defined(__aarch64__)
+  uint32_t preserved_lane = 0;
+  asm volatile("umov %w0, v31.b[0]" : "=r"(preserved_lane));
+  if (preserved_lane != 0x5a) return -4;
+#endif
+  if (g_fault_count != 1) return -1000 - g_fault_count;
+  if (g_fault_address != 0x12345000) return -3;
+  return 715;
 }
 
 extern "C" JNIEXPORT jint JNICALL

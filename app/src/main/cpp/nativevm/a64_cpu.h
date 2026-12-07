@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -58,6 +59,26 @@ inline std::atomic<uint64_t>& A64JitInstructionStorage() {
   static std::atomic<uint64_t> instructions{0};
   return instructions;
 }
+inline std::atomic<uint64_t>& A64JitFallbackStorage() {
+  static std::atomic<uint64_t> fallbacks{0};
+  return fallbacks;
+}
+inline std::atomic<uint64_t>& A64JitBoundaryStorage() {
+  static std::atomic<uint64_t> boundaries{0};
+  return boundaries;
+}
+inline std::atomic<uint64_t>& A64JitUnsupportedPcStorage() {
+  static std::atomic<uint64_t> pc{0};
+  return pc;
+}
+inline std::atomic<uint32_t>& A64JitUnsupportedInstructionStorage() {
+  static std::atomic<uint32_t> instruction{0};
+  return instruction;
+}
+inline std::atomic<uint64_t>& A64JitBlockCountStorage() {
+  static std::atomic<uint64_t> blocks{0};
+  return blocks;
+}
 inline void SetA64JitEnabled(bool enabled) {
   A64JitEnabledStorage().store(enabled, std::memory_order_release);
 }
@@ -70,6 +91,21 @@ inline uint64_t A64JitExecutionCount() {
 inline uint64_t A64JitInstructionCount() {
   return A64JitInstructionStorage().load(std::memory_order_relaxed);
 }
+inline uint64_t A64JitFallbackCount() {
+  return A64JitFallbackStorage().load(std::memory_order_relaxed);
+}
+inline uint64_t A64JitBoundaryCount() {
+  return A64JitBoundaryStorage().load(std::memory_order_relaxed);
+}
+inline uint64_t A64JitLastUnsupportedPc() {
+  return A64JitUnsupportedPcStorage().load(std::memory_order_relaxed);
+}
+inline uint32_t A64JitLastUnsupportedInstruction() {
+  return A64JitUnsupportedInstructionStorage().load(std::memory_order_relaxed);
+}
+inline uint64_t A64JitCompiledBlockCount() {
+  return A64JitBlockCountStorage().load(std::memory_order_relaxed);
+}
 
 struct A64CallResult {
   bool ok = false;
@@ -79,6 +115,12 @@ struct A64CallResult {
   uint64_t last_pc = 0;
   std::string error;
   A64CallTermination termination = A64CallTermination::kReturned;
+};
+
+struct NativeInstructionLocation {
+  uint32_t code_offset = 0;
+  uint64_t guest_pc = 0;
+  uint32_t instruction = 0;
 };
 
 class A64Cpu {
@@ -137,6 +179,7 @@ private:
   enum class BlockRunResult {
     kNotApplicable,
     kExecuted,
+    kRuntimeBoundary,
     kFailed,
   };
   struct DecodedBlock {
@@ -148,13 +191,19 @@ private:
     size_t code_size = 0;
     uint64_t code_epoch = 0;
     size_t instruction_count = 0;
+    size_t native_instruction_count = 0;
+    bool runtime_boundary = false;
+    size_t guest_code_offset = 0;
+    size_t guest_code_size = 0;
+    std::vector<NativeInstructionLocation> instructions;
   };
   bool Step(std::string *error);
   BlockRunResult ExecuteDecodedBlock(size_t *executed, std::string *error);
-  bool TryExecuteNativeBlock(size_t *executed, std::string *error);
+  BlockRunResult TryExecuteNativeBlock(size_t *executed, std::string *error);
   bool CompileNativeBlock(uint64_t guest_pc, size_t max_instructions,
                           std::string *error);
   bool IsNativeCompilableInstruction(uint32_t instruction) const;
+  void PurgeNativeBlocks();
   bool HandleExternal(uint64_t token, std::string *error);
   bool PollCancellation();
   bool ReadMemoryValue(uint64_t address, size_t size, uint64_t *value,
@@ -203,6 +252,8 @@ private:
   bool exclusive_pair_ = false;
   std::unordered_map<uint64_t, DecodedBlock> block_cache_;
   std::unordered_map<uint64_t, NativeBlock> native_blocks_;
+  std::deque<uint64_t> native_block_order_;
+  uint64_t native_code_epoch_ = 0;
   bool injected_instruction_active_ = false;
   uint32_t injected_instruction_ = 0;
 };

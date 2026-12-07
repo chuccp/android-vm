@@ -6,8 +6,8 @@
 >
 > 复核状态：已按当前源码与设备探针复核
 >
-> 验收结果：原生 GPR/FP/SIMD 数据流、PC-relative 寻址和直接控制流已通过
-> 设备/宿主差分探针；counter/system 全矩阵、异常/fault 与完整 ISA 覆盖仍为明确的
+> 验收结果：原生 GPR 数据流、PC-relative 寻址和直接控制流已通过
+> 设备/宿主差分探针；counter/system 全矩阵、完整异常状态与完整 ISA 覆盖仍为明确的
 > `a64.jit` GAP。
 >
 > 适用范围：Guest AArch64 native machine、Bionic/VFS、线程/JNI、ELF 动态加载、
@@ -91,8 +91,8 @@
 | AArch64 标量指令 | `nativevm/a64_cpu.cc` + decode smoke | 未证明覆盖全部用户态编码；部分未知编码显式失败 | 部分完成 |
 | FP/SIMD | 已覆盖 selected scalar/vector/NEON/atomic | FP 异常、NaN/舍入、全部 lane shape 和扩展未闭环 | 部分完成 |
 | Memory ordering/atomics | exclusive、CAS、LDADD、SWP 等有测试 | 完整 acquire/release 序列、跨线程压力和 fault 边界未闭环 | 部分完成 |
-| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR/FP/SIMD 数据流、访存、`ADR/ADRP`、literal load，`B.cond`、`CBZ/CBNZ/TBZ/TBNZ`、`BL/BR/RET` 直接控制流，以及 NZCV/FPCR/FPSR/TPIDR 子集 | counter/system 全矩阵、异常/fault、SVC/helper transition、完整 safepoint/ISA 未闭环 | 未完成 |
-| AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效和跨解释器 NZCV 位域转换 | 异常恢复与动态 runtime call 边界尚未完整 | 部分完成 |
+| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR 数据流、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复 | SIMD/scalar-FP 当前走共享 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
+| AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效、跨解释器 NZCV 位域转换和显式 runtime/fault 边界 | scalar-FP 原生 codegen 与完整 ISA/frames 尚未完成 | 部分完成 |
 | Bionic syscall | `guest_syscall.cc` 覆盖 FD、mmap、socket、stat、inotify 等 | UID/GID/SELinux/挂载/路径逃逸策略不完整 | 部分完成 |
 | pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试 | 取消/析构仍有扩展边界需继续压测 | 已验证主链 |
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
@@ -234,15 +234,53 @@ contract adapters
 - 未知编码按显式 fault 失败，不回退宿主执行。
 - `a64_decode_smoke`、`a64_extended_smoke` 已覆盖代表性编码，但不是完整 ISA
   枚举。
-- 已存在宿主 AArch64 原生 JIT：基本块执行 GPR/FP/SIMD 数据流、标量/向量访存、
-  PC-relative 地址/常量读取和直接控制流；解释器与 JIT 共享原始 A64 语义，
+- 已存在宿主 AArch64 原生 JIT：基本块执行 GPR 数据流、访存、
+  PC-relative 地址/常量读取和直接控制流；scalar FP 走共享 runtime boundary，
+  解释器与 JIT 共享原始 A64 语义，
   跨边界时显式转换 `NZCV` 的 PSTATE 高 4 位与上下文低 4 位表示。
 - `a64_decode_smoke` 对条件和位分支、`BL/RET`、`ADR`、literal load 使用精确
   原生指令计数，防止分支仍由解释器执行时出现假通过。
 - NZCV（含 PSTATE 高 4 位与上下文低 4 位转换）、FPCR/FPSR、TPIDR_EL0/
   TPIDRRO_EL0 及常用 ID 寄存器已接入 JIT；counter/system register 全矩阵、
-  SVC/native helper transition、JIT memory fault 恢复、完整 safepoint 和全指令族
-  仍未完成，因此不能把 `a64.jit` 标为 PASS。
+  完整 safepoint 和全指令族仍未完成。
+- SVC/BRK 作为显式 JIT runtime boundary：前缀由 JIT 执行，SVC 直接进入共享
+  `syscall_handler_`，BRK 直接进入共享 trap/fault 路径，处理后从 Guest PC+4
+  继续执行；native/JNI 调用通过既有 `BL/BR/RET` 与外部 thunk 边界复用同一调用桥，
+  不复制第二套实现。
+- scalar FP 指令暂时统一走共享 runtime boundary。全量差分证明宿主 `FCVTZS`
+  的 `FPSR` 累计异常位与 Guest 解释器不一致，且 trap 时目标寄存器可能已有
+  微架构中间值；在精确 FP 状态/提交语义完成前不把 scalar FP 计入原生 JIT 覆盖。
+- 通用 SIMD data/memory class 暂时走共享 boundary，只有已精确翻译的 literal load
+  保持原生。原因是旧 broad class mask 会把 `0xFFFFFFFF` 等未知编码误收为可编译
+  指令并触发宿主 UDf；新策略保证未知编码进入 fallback 诊断而非宿主执行。
+- JIT 增加 fallback 计数、最后 unsupported PC/instruction；设备 `VmJit` 暴露
+  `fallbacks/boundaries/blocks/lastUnsupportedPc/lastUnsupportedInstruction`
+  供兼容矩阵区分原生、显式边界和真正 fallback。
+- native code cache 改为 code-epoch 全局失效、每 CPU 最多 512 块，块映射随
+  CPU 实例销毁；避免 SMC、模块替换或长时间运行后旧块无界累积。
+- `CNTVCT_EL0`/`CNTPCT_EL0`/`PMCCNTR_EL0` 统一走显式 runtime boundary，由共享
+  decoder/时钟实现取值后再恢复 JIT，避免把宿主 counter frequency 错当 Guest
+  nanoseconds；对应 native system/libc 组合探针在 JIT 开启时通过。
+- 解释器支持的 `MSR DAIF/FPSR` 掩码写也走显式 system boundary，避免 JIT 与
+  Guest 上下文对保留位产生分歧；NZCV/FPCR/TPIDR 等可直接同步的状态继续原生执行。
+- `NOP/BTI/PAC/DSB` 等已声明为 no-op 的 hint/barrier 直接折叠为零机器码但保留
+  Guest 指令计数，不再截断包含编译器插桩的基本块。
+- exclusive/LSE 原子指令显式退出到共享 `exclusive_monitor_` 和
+  `GuestAddressSpace::AtomicReadModifyWrite/CompareExchange`，避免 JIT 直接使用
+  宿主 exclusive monitor 后与解释器状态分裂。
+- `DC ZVA`、I-cache invalidation 与 `__clear_cache` 相关路径显式退出到共享
+  Guest memory/code-epoch 逻辑；SMC fixture 每次执行先恢复原机器码，保证 JIT/
+  解释器重复差分可重入。
+- JIT 每个 native block 入口轮询 cancellation/safepoint；取消时直接回到
+  `kReturnSentinel`，不再把同轮解释路径误报成 instruction-fetch fault。
+- fault trampoline 使用 thread-local scope；多个 Guest CPU 线程可同时进入原生
+  fault、恢复各自 ucontext，并由 `JitFaultScope::previous` 支持嵌套作用域。
+- JIT 原生访存 fault 已通过宿主 `SIGSEGV/SIGBUS/SIGILL/SIGFPE` trampoline 回收：
+  使用 host PC→Guest PC 映射、ucontext 寄存器恢复和 fault 地址分类进入既有
+  GuestSignalDispatcher。普通非法地址和只读写入均可执行 Guest handler 并恢复；
+  Android `FPSIMD_MAGIC` 扩展记录和 Apple NEON state 均恢复 FPCR/FPSR/Q0-Q31，
+  Q31 已通过跨 fault 端到端探针。完整异常 frames/safepoint 仍未闭环，因此不能把
+  `a64.jit` 标为 PASS。
 
 #### 补齐范围
 
@@ -689,8 +727,26 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `A64-NJIT-002` | `a64.native_jit_control_flow` | `SUBS/CMP + B.cond` 循环由 JIT 执行，结果与解释器一致 |
 | `A64-NJIT-003` | `a64.native_jit_bit_branch` | `CBZ/CBNZ/TBZ/TBNZ` 双向块出口正确 |
 | `A64-NJIT-004` | `a64.native_jit_call` | `BL` 返回地址、跨块调用和 `RET Xn` 正确 |
-| `A64-NJIT-005` | `nativevm/a64_decode_smoke` | `ADR` 与 literal load 使用 Guest PC 语义，且原生指令增量精确 |
+| `A64-NJIT-005` | `nativevm/a64_decode_smoke` | `ADR`、GPR/NEON literal load 使用 Guest PC 语义，且原生指令增量精确 |
 | `A64-NJIT-006` | `a64.native_jit_system` | TLS 访问经 JIT 的 TPIDR_EL0 路径完成；NZCV/FPCR/TPIDR 有宿主精确差分 |
+| `A64-NJIT-007` | `a64.native_jit_fault` | JIT 非法访存转换为 Guest SIGSEGV，handler 修正 PC 后继续执行；Q31/FPSIMD state 跨 fault 保留，宿主另验证只读写 fault |
+| `A64-NJIT-008` | `a64.native_jit_syscall` | JIT SVC 显式退出到共享 syscall handler，返回后恢复原生执行；设备另跑 mmap/FD/random/dlopen 组合探针 |
+| `A64-NJIT-009` | `a64.native_jit_signal` | JIT BRK 进入共享 SIGTRAP/ucontext 路径；设备 signal fixture 覆盖 raise、SIGSEGV、BRK 与 timer |
+| `A64-NJIT-010` | `nativevm/a64_decode_smoke` | JIT 遇到 monotonic counter 读取时显式退出 runtime boundary，返回后继续原生执行 |
+| `A64-NJIT-011` | `a64.native_jit_system_libs` | JIT 开启时 `uname/gettimeofday/nanosleep/prctl/ptrace` 组合成功路径保持 598 |
+| `A64-NJIT-012` | `nativevm/a64_decode_smoke` | `NOP/BTI/DSB` 在同一原生块内折叠为 no-op，后续算术与返回结果正确 |
+| `A64-NJIT-013` | `nativevm/a64_decode_smoke` | JIT 将 LDADD 路由到共享 Guest 原子运行时，旧值、内存与返回结果正确 |
+| `A64-NJIT-014` | `a64.native_jit_atomic` | JIT 开启时 CAS/原子压力探针保持 702 |
+| `A64-NJIT-015` | `nativevm/a64_decode_smoke` | `DC ZVA` 经共享 cache/memory runtime 清零 64 字节并恢复 JIT |
+| `A64-NJIT-016` | `a64.native_jit_smc` | JIT 开启时写入机器码、clear-cache、code epoch 失效和重取指令均保持 593 |
+| `A64-NJIT-017` | `nativevm/a64_decode_smoke` | `MSR FPSR/DAIF` 经共享 system runtime 保留解释器掩码，返回后继续 JIT |
+| `A64-NJIT-018` | `nativevm/a64_extended_smoke` | 独立 JIT CPU 重跑 carry、系统寄存器、CRC、scalar/vector FP、结构化访存和 SIMD 全量套件，结果与解释器一致 |
+| `A64-NJIT-019` | `nativevm/a64_decode_smoke` | JIT 无限分支循环在第三个 block safepoint 响应取消，无取指 fault 或步骤失控 |
+| `A64-NJIT-020` | `nativevm/a64_decode_smoke` | 4 个 JIT Guest 线程同时触发非法访存，各自 fault PC/寄存器和恢复结果不串线 |
+| `A64-NJIT-021` | `nativevm/a64_decode_smoke` | 未知 `0xFFFFFFFF` 不得被 broad SIMD mask 接收；fallback 计数与最后 PC/opcode 可定位 |
+| `A64-NJIT-022` | `a64.native_jit` | 设备侧 `VmJit` fallback/last-unsupported 诊断入口可调用 |
+| `A64-NJIT-023` | `nativevm/a64_decode_smoke` | SVC boundary 计数增长，与 native instruction/fallback 指标独立 |
+| `A64-NJIT-024` | `nativevm/a64_decode_smoke` | JIT code-cache mapping 计数随 CPU 实例销毁归零，不泄漏全局 block |
 | `VFS-ROOT-001` | `RuntimeVfsProbe.privateRoots()` | files/cache/databases/shared_prefs/external 路径投影 |
 | `VFS-ESCAPE-001` | `RuntimeVfsProbe.hostEscapeDenied()` | 宿主私有目录不可见；路径穿越和 symlink 被拒绝 |
 | `VFS-FD-001` | `RuntimeVfsProbe.fdLifecycle()` | CLOEXEC、dup、readlink、rename/unlink、errno |
@@ -756,7 +812,7 @@ target-app/src/main/cpp/
 当前设备验收结果：
 
 ```text
-runtime completion: pass=47 gap=1 fail=0
+runtime completion: pass=53 gap=1 fail=0
 RUNTIME COMPLETION BASELINE PASS
 ```
 
@@ -937,11 +993,11 @@ build/reports/runtime-completion/latest.log
 
 当前边界仍需在更大矩阵中继续验证：
 
-- 已有 AArch64 原生 JIT 基线：`VmJit` 为 GPR/FP/SIMD 数据流、访存、
+- 已有 AArch64 原生 JIT 基线：`VmJit` 为 GPR 数据流、访存、
   PC-relative 操作和直接控制流生成宿主 AArch64 机器码，建立可执行 code cache，
   并通过设备 fixture 与宿主精确指令计数验证原生执行；
-- 完整 JIT 仍未完成：counter/system 全矩阵、SVC/helper transition、memory fault
-  恢复、异常与完整 safepoint 尚未闭环，因此 `a64.jit` 保持 GAP；
+- 完整 JIT 仍未完成：counter/system 全矩阵、完整异常 frames 与 safepoint 尚未
+  闭环，因此 `a64.jit` 保持 GAP；
 - ELF 循环依赖、完整 namespace/search path 和更大依赖图尚未作为独立压力项；
 - IME 的 composition/candidate 双向流、无障碍 provider/action 全事件顺序
   仍需扩大设备矩阵；

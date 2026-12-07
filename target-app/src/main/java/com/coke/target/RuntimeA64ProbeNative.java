@@ -16,5 +16,6 @@ final class RuntimeA64ProbeNative {
     static native int nativeJniAttachProbe();
     static native int nativeCheckJniProbe();
     static native int nativeSystemProbe();
+    static native int nativeFaultProbe();
     static native int nativeMemoryProbe();
 }

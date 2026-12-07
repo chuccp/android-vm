@@ -61,6 +61,12 @@ final class RuntimeA64Probe {
                 if (jitExecutions() <= before) {
                     throw new AssertionError("native JIT block was not executed");
                 }
+                if (jitFallbacks() < 0 || jitBoundaries() < 0 ||
+                        jitBlocks() < 0 ||
+                        jitLastUnsupportedPc() < 0) {
+                    throw new AssertionError("native JIT diagnostics unavailable");
+                }
+                jitLastUnsupportedInstruction();
             } finally {
                 setJitEnabled(false);
             }
@@ -73,8 +79,20 @@ final class RuntimeA64Probe {
                 HardenedNativeFixture::probeNativeJitCall);
         checkJitFixture("a64.native_jit_system", 714,
                 RuntimeA64ProbeNative::nativeSystemProbe);
+        checkJitFixture("a64.native_jit_fault", 715,
+                RuntimeA64ProbeNative::nativeFaultProbe);
+        checkJitFixture("a64.native_jit_syscall", 589,
+                HardenedNativeFixture::probeSyscall);
+        checkJitFixture("a64.native_jit_signal", 595,
+                HardenedNativeFixture::probeSignal);
+        checkJitFixture("a64.native_jit_system_libs", 598,
+                HardenedNativeFixture::probeSystem);
+        checkJitFixture("a64.native_jit_atomic", 702,
+                RuntimeA64ProbeNative::nativeAtomicProbe);
+        checkJitFixture("a64.native_jit_smc", 593,
+                HardenedNativeFixture::probeSmc);
         RuntimeCompletionProbe.gap("a64.jit",
-                "Native JIT covers GPR/FP/SIMD data flow, direct control flow, PC-relative access and core state registers; counters, exceptions, fault recovery and complete ISA remain");
+                "Native JIT covers GPR data flow, control flow, PC-relative access, state registers, fault recovery and runtime boundaries; SIMD/scalar-FP native codegen, unimplemented ISA families and complete exception frames remain");
     }
 
     private static void checkJitFixture(
@@ -164,6 +182,42 @@ final class RuntimeA64Probe {
         try {
             return (Long) Class.forName("com.dexvm.runtime.VmJit")
                     .getMethod("instructions")
+                    .invoke(null);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError("VmJit unavailable", error);
+        }
+    }
+
+    private static long jitFallbacks() {
+        return invokeJitLong("fallbacks");
+    }
+
+    private static long jitBoundaries() {
+        return invokeJitLong("boundaries");
+    }
+
+    private static long jitBlocks() {
+        return invokeJitLong("blocks");
+    }
+
+    private static long jitLastUnsupportedPc() {
+        return invokeJitLong("lastUnsupportedPc");
+    }
+
+    private static int jitLastUnsupportedInstruction() {
+        try {
+            return (Integer) Class.forName("com.dexvm.runtime.VmJit")
+                    .getMethod("lastUnsupportedInstruction")
+                    .invoke(null);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError("VmJit unavailable", error);
+        }
+    }
+
+    private static long invokeJitLong(String method) {
+        try {
+            return (Long) Class.forName("com.dexvm.runtime.VmJit")
+                    .getMethod(method)
                     .invoke(null);
         } catch (ReflectiveOperationException error) {
             throw new AssertionError("VmJit unavailable", error);

@@ -884,6 +884,67 @@ Value VmJitInstructions(VMState& state, VObject* self, const Value* args, size_t
   return result;
 }
 
+Value VmJitFallbacks(VMState& state, VObject* self, const Value* args, size_t n,
+                     bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  result.l = static_cast<int64_t>(dexvm::nativevm::A64JitFallbackCount());
+  return result;
+}
+
+Value VmJitBoundaries(VMState& state, VObject* self, const Value* args, size_t n,
+                      bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  result.l = static_cast<int64_t>(dexvm::nativevm::A64JitBoundaryCount());
+  return result;
+}
+
+Value VmJitBlocks(VMState& state, VObject* self, const Value* args, size_t n,
+                  bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  result.l = static_cast<int64_t>(dexvm::nativevm::A64JitCompiledBlockCount());
+  return result;
+}
+
+Value VmJitLastUnsupportedPc(VMState& state, VObject* self, const Value* args,
+                             size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  result.l = static_cast<int64_t>(dexvm::nativevm::A64JitLastUnsupportedPc());
+  return result;
+}
+
+Value VmJitLastUnsupportedInstruction(VMState& state, VObject* self,
+                                      const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  result.i = static_cast<int32_t>(
+      dexvm::nativevm::A64JitLastUnsupportedInstruction());
+  return result;
+}
+
 // 虚分发一次（Intrinsic 内再入解释器：对照 CallJavaLoadClass 先例）。
 bool CallVirtual(VMState& state, VObject* obj, const char* name, std::vector<std::string> params,
                  const char* ret, const Value* args, size_t n, Value* out) {
@@ -3839,6 +3900,13 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(vm_jit, "isEnabled", {}, "Z", stat, VmJitIsEnabled);
     AddIntrinsicMethod(vm_jit, "executions", {}, "J", stat, VmJitExecutions);
     AddIntrinsicMethod(vm_jit, "instructions", {}, "J", stat, VmJitInstructions);
+    AddIntrinsicMethod(vm_jit, "fallbacks", {}, "J", stat, VmJitFallbacks);
+    AddIntrinsicMethod(vm_jit, "boundaries", {}, "J", stat, VmJitBoundaries);
+    AddIntrinsicMethod(vm_jit, "blocks", {}, "J", stat, VmJitBlocks);
+    AddIntrinsicMethod(vm_jit, "lastUnsupportedPc", {}, "J", stat,
+                       VmJitLastUnsupportedPc);
+    AddIntrinsicMethod(vm_jit, "lastUnsupportedInstruction", {}, "I", stat,
+                       VmJitLastUnsupportedInstruction);
   }
 
   VClass* skia_path =

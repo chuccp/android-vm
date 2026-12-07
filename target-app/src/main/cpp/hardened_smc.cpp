@@ -17,6 +17,16 @@ Java_com_coke_vm_HardenedNativeFixture_nativeSmcProbe(
   using SmcFunction = int (*)();
   auto function = reinterpret_cast<SmcFunction>(
       reinterpret_cast<uintptr_t>(&SmcTarget));
+  const uint32_t original[] = {
+      0x52804A20u,  // mov w0, #593
+      0xD65F03C0u,  // ret
+  };
+  std::memcpy(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&SmcTarget)),
+              original, sizeof(original));
+  __builtin___clear_cache(
+      reinterpret_cast<char*>(reinterpret_cast<uintptr_t>(&SmcTarget)),
+      reinterpret_cast<char*>(reinterpret_cast<uintptr_t>(&SmcTarget)) +
+          sizeof(original));
   if (function() != 593) return -1;
 
   const uint32_t replacement[] = {

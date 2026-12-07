@@ -262,8 +262,10 @@ bool TestScalarFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
                                          0x9E780020u,  // fcvtzs x0, d1
                                          0xD65F03C0u,
                                      });
-  pass &= min_conversion.ok && min_conversion.value == 0x8000000000000000ULL &&
-          (cpu.context().fpsr & 0x1Fu) == 0;
+  const bool min_ok =
+      min_conversion.ok && min_conversion.value == 0x8000000000000000ULL &&
+      (cpu.context().fpsr & 0x1Fu) == 0;
+  pass &= min_ok;
   if (!min_conversion.ok || min_conversion.value != 0x8000000000000000ULL ||
       (cpu.context().fpsr & 0x1Fu) != 0) {
     std::cerr << "min conversion: ok=" << min_conversion.ok << " value=0x"
@@ -281,9 +283,11 @@ bool TestScalarFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
                                           0x9E780020u,  // fcvtzs x0, d1
                                           0xD65F03C0u,
                                       });
-  pass &= signed_overflow.ok &&
-          signed_overflow.value == 0x7FFFFFFFFFFFFFFFULL &&
-          (cpu.context().fpsr & 0x14u) == 0x14u;
+  const bool overflow_ok =
+      signed_overflow.ok &&
+      signed_overflow.value == 0x7FFFFFFFFFFFFFFFULL &&
+      (cpu.context().fpsr & 0x14u) == 0x14u;
+  pass &= overflow_ok;
   if (!signed_overflow.ok ||
       signed_overflow.value != 0x7FFFFFFFFFFFFFFFULL ||
       (cpu.context().fpsr & 0x14u) != 0x14u) {
@@ -302,8 +306,9 @@ bool TestScalarFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
                                          0xD65F03C0u,
                                      },
                                      {0x1234});
-  pass &= nan_conversion.ok && nan_conversion.value == 0 &&
-          (cpu.context().fpsr & 1u) != 0;
+  const bool nan_ok = nan_conversion.ok && nan_conversion.value == 0 &&
+                      (cpu.context().fpsr & 1u) != 0;
+  pass &= nan_ok;
   if (!nan_conversion.ok || nan_conversion.value != 0 ||
       (cpu.context().fpsr & 1u) == 0) {
     std::cerr << "nan conversion: ok=" << nan_conversion.ok << " value=0x"
@@ -320,8 +325,10 @@ bool TestScalarFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
                                   0xD65F03C0u,
                               },
                               {0x1234, 0, 0x100});
-  pass &= !trapped.ok && cpu.LastFault() == A64FaultKind::kFpe &&
-          cpu.context().x[0] == 0x1234;
+  const bool trap_ok = !trapped.ok &&
+                       cpu.LastFault() == A64FaultKind::kFpe &&
+                       cpu.context().x[0] == 0x1234;
+  pass &= trap_ok;
   if (trapped.ok || cpu.LastFault() != A64FaultKind::kFpe ||
       cpu.context().x[0] != 0x1234) {
     std::cerr << "fpe: ok=" << trapped.ok << " fault="
@@ -338,11 +345,20 @@ bool TestScalarFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
                                 0x9E660000u,  // fmov x0, d0
                                 0xD65F03C0u,
                             });
-  pass &= round.ok && round.value == overflow_bits;
+  const bool round_ok = round.ok && round.value == overflow_bits;
+  pass &= round_ok;
   if (!round.ok || round.value != overflow_bits) {
     std::cerr << "round: ok=" << round.ok << " value=0x" << std::hex
               << round.value << " expected=0x" << overflow_bits << std::dec
               << " error=" << round.error << "\n";
+  }
+  if (!pass) {
+    std::cerr << "scalar FP summary: min=" << min_ok << " overflow="
+              << overflow_ok << " nan=" << nan_ok << " trap=" << trap_ok
+              << " round=" << round_ok << " fault="
+              << static_cast<int>(cpu.LastFault()) << " x0=0x" << std::hex
+              << cpu.context().x[0] << " fpsr=0x" << cpu.context().fpsr
+              << std::dec << "\n";
   }
   return Check(pass,
                "scalar FP conversion boundaries, traps and FRINTA are exact");
@@ -996,6 +1012,8 @@ bool TestLiteralAndDcZva(A64Cpu& cpu, GuestAddressSpace& memory,
 }  // namespace
 
 int main() {
+  using dexvm::nativevm::A64JitInstructionCount;
+  using dexvm::nativevm::SetA64JitEnabled;
   GuestAddressSpace memory;
   std::string error;
   void* code =
@@ -1006,22 +1024,47 @@ int main() {
     std::cerr << "FAIL: reserve test memory: " << error << "\n";
     return 1;
   }
-  A64ThreadContext context;
-  A64Cpu cpu(memory, context,
-             [](uint64_t, A64Cpu&, std::string*) { return true; });
-  if (!cpu.SetStack(reinterpret_cast<uintptr_t>(stack), 0x10000, &error)) {
-    std::cerr << "FAIL: set stack: " << error << "\n";
+  const uintptr_t base = reinterpret_cast<uintptr_t>(code);
+  auto run_suite = [&](A64Cpu& cpu) {
+    bool pass = true;
+    pass &= TestCarryChain(cpu, memory, base);
+    pass &= TestSystemRegisters(cpu, memory, base);
+    pass &= TestCrc32(cpu, memory, base);
+    pass &= TestScalarFloatingPoint(cpu, memory, base);
+    pass &= TestVectorFloatingPoint(cpu, memory, base);
+    pass &= TestStructuredMemory(cpu, memory, base);
+    pass &= TestSimdInteger(cpu, memory, base);
+    pass &= TestLiteralAndDcZva(cpu, memory, base);
+    return pass;
+  };
+
+  A64ThreadContext interpreter_context;
+  A64Cpu interpreter_cpu(
+      memory, interpreter_context,
+      [](uint64_t, A64Cpu&, std::string*) { return true; });
+  if (!interpreter_cpu.SetStack(reinterpret_cast<uintptr_t>(stack), 0x10000,
+                                &error)) {
+    std::cerr << "FAIL: set interpreter stack: " << error << "\n";
     return 1;
   }
-  const uintptr_t base = reinterpret_cast<uintptr_t>(code);
-  bool pass = true;
-  pass &= TestCarryChain(cpu, memory, base);
-  pass &= TestSystemRegisters(cpu, memory, base);
-  pass &= TestCrc32(cpu, memory, base);
-  pass &= TestScalarFloatingPoint(cpu, memory, base);
-  pass &= TestVectorFloatingPoint(cpu, memory, base);
-  pass &= TestStructuredMemory(cpu, memory, base);
-  pass &= TestSimdInteger(cpu, memory, base);
-  pass &= TestLiteralAndDcZva(cpu, memory, base);
+  bool pass = run_suite(interpreter_cpu);
+
+#if defined(__aarch64__)
+  std::cout << "==== extended JIT differential ====\n";
+  A64ThreadContext jit_context;
+  A64Cpu jit_cpu(memory, jit_context,
+                 [](uint64_t, A64Cpu&, std::string*) { return true; });
+  if (!jit_cpu.SetStack(reinterpret_cast<uintptr_t>(stack), 0x10000, &error)) {
+    std::cerr << "FAIL: set JIT stack: " << error << "\n";
+    return 1;
+  }
+  const uint64_t instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  const bool jit_pass = run_suite(jit_cpu);
+  SetA64JitEnabled(false);
+  pass &= jit_pass;
+  pass &= A64JitInstructionCount() > instructions_before;
+  pass &= Check(jit_pass, "extended A64 suite matches under the native JIT");
+#endif
   return pass ? 0 : 1;
 }
