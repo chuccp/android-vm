@@ -457,7 +457,7 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
     // M1 兼容：null loader = boot→app 两级（FindClass(desc) 等价 boot loader 查询）
     if (VClass* k = FindClassInLoaderChain(loaders_.default_app(), desc)) return k;
   } else {
-    session::LoaderState* st = loaders_.Lookup(loader);
+    classpath::LoaderState* st = loaders_.Lookup(loader);
     if (st != nullptr) {
       if (VClass* k = FindClassInLoaderChain(st, desc)) return k;
     }
@@ -470,7 +470,7 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   // 定位 loader 链缺 dex 的诊断（低量）：descriptor 在 default_app_/boot_ 的
   // 可见性 + 请求 loader 的链状态。
   if (FirstFindMiss(desc)) {
-    session::LoaderState* st = loaders_.Lookup(loader);
+    classpath::LoaderState* st = loaders_.Lookup(loader);
     dex::DexFile* tmp = nullptr;
     int in_app = loaders_.FindClassDef(loaders_.default_app(), desc, &tmp);
     int in_boot = loaders_.FindClassDef(loaders_.boot(), desc, &tmp);
@@ -488,12 +488,12 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   return nullptr;
 }
 
-VClass* ClassLinker::FindClassInLoaderChain(session::LoaderState* state,
+VClass* ClassLinker::FindClassInLoaderChain(classpath::LoaderState* state,
                                             std::string_view descriptor) {
   std::string desc(descriptor);
   dex::DexFile* dex = nullptr;
   uint32_t idx = 0;
-  session::LoaderState* owner = nullptr;
+  classpath::LoaderState* owner = nullptr;
   if (!loaders_.FindInChain(state, desc, &dex, &idx, &owner)) return nullptr;
   VClass* k = DefineClassImpl(nullptr, dex, idx, owner != nullptr ? owner->loader_object : nullptr);
 #if defined(__ANDROID__)
@@ -540,7 +540,7 @@ VClass* ClassLinker::FindClassViaJavaLoadClass(VMState* state, VObject* loader,
     st = &local;
   }
 
-  std::string dot = session::DescriptorToDot(desc);
+  std::string dot = classpath::DescriptorToDot(desc);
   std::u16string udot(dot.begin(), dot.end());
   VString* name = AllocString(udot);
   if (name == nullptr) {
@@ -582,12 +582,12 @@ VClass* ClassLinker::FindClassViaJavaLoadClass(VMState* state, VObject* loader,
                   (why.empty() ? "" : ": " + why);
 #if defined(__ANDROID__)
     if (FirstFindMiss(desc)) {
-      session::LoaderState* lst = loaders_.Lookup(loader);
+      classpath::LoaderState* lst = loaders_.Lookup(loader);
       dex::DexFile* tmp = nullptr;
       int in_self = loaders_.FindClassDef(lst, desc, &tmp);
       int in_app = loaders_.FindClassDef(loaders_.default_app(), desc, &tmp);
       int in_boot = loaders_.FindClassDef(loaders_.boot(), desc, &tmp);
-      session::LoaderState* par = lst != nullptr ? lst->parent : nullptr;
+      classpath::LoaderState* par = lst != nullptr ? lst->parent : nullptr;
       int in_parent = par != nullptr ? loaders_.FindClassDef(par, desc, &tmp) : -2;
       __android_log_print(
           ANDROID_LOG_INFO, "DexVmFindMiss",
@@ -623,7 +623,7 @@ VClass* ClassLinker::FindClassViaJavaLoadClass(VMState* state, VObject* loader,
 }
 
 VClass* ClassLinker::DefineClass(dex::DexFile* dex, uint32_t class_def_idx) {
-  session::LoaderState* st = loaders_.GetDexLoader(dex);
+  classpath::LoaderState* st = loaders_.GetDexLoader(dex);
   return DefineClassImpl(nullptr, dex, class_def_idx,
                          st != nullptr ? st->loader_object : nullptr);
 }
@@ -822,7 +822,7 @@ VClass* ClassLinker::ResolveType(dex::DexFile* dex, uint32_t type_idx, VMState* 
   DexCache* cache = GetOrCreateDexCache(dex);
   if (cache->types[type_idx] != nullptr) return cache->types[type_idx];
   // 借 dex 归属 loader 做委派查找（ART：DexCache 按 ClassLoader 注册）
-  session::LoaderState* st = loaders_.GetDexLoader(dex);
+  classpath::LoaderState* st = loaders_.GetDexLoader(dex);
   VObject* loader = st != nullptr ? st->loader_object : nullptr;
   VClass* k = FindClassImpl(state, loader, dex->GetTypeDescriptor(type_idx));
   if (k != nullptr) cache->types[type_idx] = k;

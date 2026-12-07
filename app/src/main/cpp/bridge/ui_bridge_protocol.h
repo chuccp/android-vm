@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "bridge/bridge.h"
-#include "core/vm_types.h"
+#include "render_contract/draw_model.h"
 
 namespace dexvm::bridge {
 
@@ -214,35 +214,8 @@ struct ViewPatch {
 };
 
 // ---- draw 命令流（缝A：drawText/Rect/Bitmap/save/restore/矩阵进协议流）----
-
-enum class DrawOp : uint8_t {
-  kSave = 1,
-  kRestore = 2,
-  kRestoreToCount = 3,
-  kTranslate = 4,
-  kConcatMatrix = 5,
-  kSetMatrix = 6,
-  kClipRect = 7,
-  kFillRect = 8,
-  kDrawText = 9,
-  kDrawBitmap = 10,
-  kDrawLine = 11,
-  kDrawCircle = 12,
-  kFrameBegin = 13,
-  kDrawRoundRect = 14,
-};
-
-struct DrawCommand {
-  DrawOp op = DrawOp::kSave;
-  float f[4] = {0, 0, 0, 0};
-  // i 槽位约定：text=(x,y)；restoreToCount=(count)；matrix=(e,f)定点4096；
-  // bitmap=(sw,sh,sl,st,sr,sb)；line=(stroke 定点,cap)；
-  // circle=(fill,stroke 定点,style)；roundRect=(rx,ry,fill,stroke 定点,style)。
-  int32_t i[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  uint32_t color = 0;
-  std::u16string text;        // kDrawText
-  std::vector<uint32_t> bits; // kDrawBitmap（源像素紧密拷贝，ARGB8888 行主序）
-};
+using render::DrawCommand;
+using render::DrawOp;
 
 // ---- 序列化 ----
 
@@ -291,35 +264,7 @@ ViewSnapshot BuildSnapshotFromGuest(dexvm::runtime::VMState& state,
 
 // ---- 缝A 记录 sink（bridge::DrawSink 实现体；协议流收集）----
 
-class ProtocolDrawSink : public DrawSink {
- public:
-  void OnFrameBegin() override;
-  void OnSave() override;
-  void OnRestore() override;
-  void OnRestoreToCount(int32_t count) override;
-  void OnTranslate(float dx, float dy) override;
-  void OnConcatMatrix(const float m[6]) override;
-  void OnSetMatrix(const float m[6]) override;
-  void OnClipRect(float l, float t, float r, float b) override;
-  void OnFillRect(float l, float t, float r, float b, uint32_t argb) override;
-  void OnDrawText(const uint16_t* chars, int32_t len, int32_t x, int32_t y,
-                  float text_size, uint32_t argb) override;
-  void OnDrawBitmap(int32_t sw, int32_t sh, int32_t sl, int32_t st, int32_t sr,
-                    int32_t sb, float dl, float dt, float dr, float db,
-                    const int32_t* pixels) override;
-  void OnDrawLine(float x0, float y0, float x1, float y1, float stroke,
-                  uint32_t argb, int32_t cap) override;
-  void OnDrawCircle(float cx, float cy, float r, bool fill, float stroke,
-                    uint32_t argb, int32_t style) override;
-  void OnDrawRoundRect(float l, float t, float r, float b, float rx, float ry,
-                       bool fill, float stroke, uint32_t argb, int32_t style) override;
-
-  const std::vector<DrawCommand>& stream() const { return stream_; }
-  void Clear() { stream_.clear(); }
-
- private:
-  std::vector<DrawCommand> stream_;
-};
+using ProtocolDrawSink = render::DrawCommandRecorder;
 
 // 全局记录 sink（协议 TU 加载时登记进 bridge::SetGlobalDrawSink；Canvas 构造
 // 自动挂载）。未链接本 TU = 自绘轨零行为变化。
@@ -327,10 +272,6 @@ ProtocolDrawSink& GlobalProtocolSink();
 ViewTreeMirror& GlobalViewTreeMirror();
 // traversal 期间按 guest View 收集其自身 onDraw 的局部坐标命令；快照时随节点
 // 导出，宿主以通用 Drawable 重放。调用方不按应用类名判断。
-void StoreGuestViewDraw(dexvm::runtime::VObject* view,
-                        const std::vector<DrawCommand>& commands);
-const std::vector<DrawCommand>* GetGuestViewDraw(dexvm::runtime::VObject* view);
-void ClearGuestViewDraws();
 // 会话复位（镜像/命令流/映射清零；测试逐场景调用）。
 void ResetUiBridgeProtocol();
 
@@ -339,7 +280,7 @@ void ResetUiBridgeProtocol();
 // 确认即首帧条件）。加到 Bridge 注册面（加载即挂）。
 bool ExportViewTree(dexvm::runtime::VMState* state,
                     dexvm::runtime::VObject* content_view, int32_t width,
-                    int32_t height, UIBridge* ui);
+                    int32_t height, dexvm::render::RenderOutput* output);
 
 // 模块加载自注册（SetViewTreeExporter + SetGlobalDrawSink；幂等）。
 void RegisterUiBridgeProtocol();

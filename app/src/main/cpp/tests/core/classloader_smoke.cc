@@ -17,13 +17,14 @@
 #include <vector>
 
 #include "core/builtins.h"
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/builtins.h"
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "core/lib_object_factory.h"
 #include "dex/dex_file.h"
-#include "session/class_loader.h"
+#include "classpath/loader_registry.h"
 
 namespace {
 
@@ -878,7 +879,7 @@ int main(int argc, char** argv) {
     Value cookie_v = CallStatic(state, linker, "Ldalvik/system/DexFile;", "openDexFile",
                                 {"Ljava/lang/String;"}, {StrVal(linker, f)});
     CHECK(cookie_v.l != 0, "openDexFile convenience entry");
-    const dexvm::session::LoaderRegistry::DexEntry* entry =
+    const dexvm::classpath::LoaderRegistry::DexEntry* entry =
         linker.loaders().GetEntry(static_cast<uint64_t>(cookie_v.l));
     CHECK(entry != nullptr && entry->generation == 2, "dex generation == 2 after re-open");
   }

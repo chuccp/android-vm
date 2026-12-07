@@ -41,13 +41,18 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/builtins_api/exceptions.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- Throwable 构造器/消息面（detailMessage 布局，docs 02 章 6.2）----
 

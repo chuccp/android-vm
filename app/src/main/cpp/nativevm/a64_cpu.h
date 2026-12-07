@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,48 @@ enum class A64FaultKind {
   kFpe,
 };
 
+inline std::atomic<bool>& A64BlockCacheEnabledStorage() {
+  static std::atomic<bool> enabled{false};
+  return enabled;
+}
+inline std::atomic<uint64_t>& A64BlockExecutionStorage() {
+  static std::atomic<uint64_t> executions{0};
+  return executions;
+}
+inline void SetA64BlockCacheEnabled(bool enabled) {
+  A64BlockCacheEnabledStorage().store(enabled, std::memory_order_release);
+}
+inline bool A64BlockCacheEnabled() {
+  return A64BlockCacheEnabledStorage().load(std::memory_order_acquire);
+}
+inline uint64_t A64BlockExecutionCount() {
+  return A64BlockExecutionStorage().load(std::memory_order_relaxed);
+}
+inline std::atomic<bool>& A64JitEnabledStorage() {
+  static std::atomic<bool> enabled{false};
+  return enabled;
+}
+inline std::atomic<uint64_t>& A64JitExecutionStorage() {
+  static std::atomic<uint64_t> executions{0};
+  return executions;
+}
+inline std::atomic<uint64_t>& A64JitInstructionStorage() {
+  static std::atomic<uint64_t> instructions{0};
+  return instructions;
+}
+inline void SetA64JitEnabled(bool enabled) {
+  A64JitEnabledStorage().store(enabled, std::memory_order_release);
+}
+inline bool A64JitEnabled() {
+  return A64JitEnabledStorage().load(std::memory_order_acquire);
+}
+inline uint64_t A64JitExecutionCount() {
+  return A64JitExecutionStorage().load(std::memory_order_relaxed);
+}
+inline uint64_t A64JitInstructionCount() {
+  return A64JitInstructionStorage().load(std::memory_order_relaxed);
+}
+
 struct A64CallResult {
   bool ok = false;
   uint64_t value = 0;
@@ -49,6 +93,7 @@ public:
 
   A64Cpu(GuestAddressSpace &address_space, A64ThreadContext &context,
          ExternalCall external_call);
+  ~A64Cpu();
 
   bool SetStack(uintptr_t stack_base, size_t stack_size, std::string *error);
   A64CallResult Call(uint64_t guest_pc, const std::vector<uint64_t> &arguments,
@@ -89,7 +134,27 @@ public:
   A64ThreadContext &context() { return context_; }
 
 private:
+  enum class BlockRunResult {
+    kNotApplicable,
+    kExecuted,
+    kFailed,
+  };
+  struct DecodedBlock {
+    uint64_t code_epoch = 0;
+    std::vector<uint32_t> instructions;
+  };
+  struct NativeBlock {
+    uint8_t* code = nullptr;
+    size_t code_size = 0;
+    uint64_t code_epoch = 0;
+    size_t instruction_count = 0;
+  };
   bool Step(std::string *error);
+  BlockRunResult ExecuteDecodedBlock(size_t *executed, std::string *error);
+  bool TryExecuteNativeBlock(size_t *executed, std::string *error);
+  bool CompileNativeBlock(uint64_t guest_pc, size_t max_instructions,
+                          std::string *error);
+  bool IsNativeCompilableInstruction(uint32_t instruction) const;
   bool HandleExternal(uint64_t token, std::string *error);
   bool PollCancellation();
   bool ReadMemoryValue(uint64_t address, size_t size, uint64_t *value,
@@ -136,6 +201,10 @@ private:
   uint64_t exclusive_epoch_ = 0;
   size_t exclusive_size_ = 0;
   bool exclusive_pair_ = false;
+  std::unordered_map<uint64_t, DecodedBlock> block_cache_;
+  std::unordered_map<uint64_t, NativeBlock> native_blocks_;
+  bool injected_instruction_active_ = false;
+  uint32_t injected_instruction_ = 0;
 };
 
 } // namespace dexvm::nativevm

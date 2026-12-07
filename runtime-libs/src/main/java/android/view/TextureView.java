@@ -70,8 +70,10 @@ public class TextureView extends View {
         return bitmap;
     }
     public Bitmap getBitmap() { return getBitmap(null); }
-    public void getTransform(Matrix transform) {
-        if (transform != null) transform.set(mTransform);
+    public Matrix getTransform(Matrix transform) {
+        Matrix target = transform == null ? new Matrix() : transform;
+        target.set(mTransform);
+        return target;
     }
     public void setTransform(Matrix transform) {
         mTransform.set(transform == null ? new Matrix() : transform);

@@ -51,6 +51,7 @@ import javax.net.ssl.SSLSocketFactory;
  */
 public final class TlsBridge {
     private static final String TAG = "DexVmTls";
+    private static final int DIAGNOSTIC_PREVIEW_BYTES = 1024;
 
     // 与 core/tls_bridge.h 对齐
     private static final int OP_OPEN = 1;
@@ -344,11 +345,10 @@ public final class TlsBridge {
         return message;
     }
 
-    /** 明文协议预览（诊断面）：up to 160 bytes, non-printables as '.'。 */
+    /** 明文协议预览（诊断面）：限制字节数，non-printables as '.'。 */
     private static String preview(byte[] data) {
         if (data == null) return "";
-        // TEMP DIAG: 160 -> 1024（udid_guest 响应体完整归因；事后恢复 160）。
-        int n = Math.min(data.length, 1024);
+        int n = Math.min(data.length, DIAGNOSTIC_PREVIEW_BYTES);
         StringBuilder sb = new StringBuilder(n);
         for (int i = 0; i < n; i++) {
             int c = data[i] & 0xFF;

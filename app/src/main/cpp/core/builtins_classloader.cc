@@ -41,14 +41,21 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/builtins_api/classloader.h"
+#include "vm/virtual_invoke.h"
 #include "core/framework_builtins.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- intrinsic 实现（java/lang/ClassLoader 双亲委派模板 + dalvik.system）----
 
@@ -75,7 +82,7 @@ VClass* CallJavaLoadClass(VMState& state, VObject* target, const std::u16string&
 // findClass 核心：自身 DexFile 列表顺序查 ClassDef → DefineClass 绑定 loader
 VClass* FindClassOwnDex(VMState& state, VObject* self, const std::string& desc) {
   ClassLinker* linker = state.linker;
-  session::LoaderState* st = linker->loaders().Lookup(self);
+  classpath::LoaderState* st = linker->loaders().Lookup(self);
   dex::DexFile* dex = nullptr;
   int idx = linker->loaders().FindClassDef(st, desc, &dex);
   if (idx < 0) return nullptr;
@@ -86,12 +93,12 @@ VClass* FindClassOwnDex(VMState& state, VObject* self, const std::string& desc) 
 }  // namespace
 Value CLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
-  session::LoaderState* parent = nullptr;
+  classpath::LoaderState* parent = nullptr;
   if (n >= 1 && !IsNullArg(args[0])) {
     parent = state.linker->loaders().LookupOrCreate(static_cast<VObject*>(args[0].ref),
                                                     state.linker->loaders().boot());
   }
-  session::LoaderState* st = state.linker->loaders().CreateLoader(parent, "");
+  classpath::LoaderState* st = state.linker->loaders().CreateLoader(parent, "");
   state.linker->loaders().BindObject(self, st);
   return Value{};
 }
@@ -99,7 +106,7 @@ Value CLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* o
 // java/lang/ClassLoader.findClass(String)：自身 dex 查找，未命中抛 CNFE
 Value CLFindClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   std::string name = n >= 1 ? Mutf8Arg(args[0]) : "";
-  std::string desc = session::DotToDescriptor(name);
+  std::string desc = classpath::DotToDescriptor(name);
   if (VClass* k = FindClassOwnDex(state, self, desc)) {
     Value r{};
     r.ref = k;
@@ -114,10 +121,10 @@ Value CLFindClass(VMState& state, VObject* self, const Value* args, size_t n, bo
 //   parent.loadClass → 自身 findClass → ClassNotFoundException
 Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   std::string name = n >= 1 ? Mutf8Arg(args[0]) : "";
-  std::string desc = session::DotToDescriptor(name);
-  session::LoaderRegistry& reg = state.linker->loaders();
-  session::LoaderState* st = reg.Lookup(self);
-  session::LoaderState* parent =
+  std::string desc = classpath::DotToDescriptor(name);
+  classpath::LoaderRegistry& reg = state.linker->loaders();
+  classpath::LoaderState* st = reg.Lookup(self);
+  classpath::LoaderState* parent =
       st != nullptr ? (st->parent != nullptr ? st->parent : reg.boot()) : reg.boot();
 
   // 1. 双亲委派：parent.loadClass 虚拟调用（ART Java 模板）；boot 无对象走原生链
@@ -162,14 +169,14 @@ Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bo
 namespace {
 Value BdlInitCore(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   ClassLinker* linker = state.linker;
-  session::LoaderRegistry& reg = linker->loaders();
+  classpath::LoaderRegistry& reg = linker->loaders();
   std::string dex_path = n >= 1 && !IsNullArg(args[0]) ? Mutf8Arg(args[0]) : "";
   std::string lib_path = n >= 3 && !IsNullArg(args[2]) ? Mutf8Arg(args[2]) : "";
   VObject* parent_obj = (n >= 4 && !IsNullArg(args[3])) ? static_cast<VObject*>(args[3].ref) : nullptr;
 
-  session::LoaderState* parent =
+  classpath::LoaderState* parent =
       parent_obj != nullptr ? reg.LookupOrCreate(parent_obj, reg.boot()) : reg.boot();
-  session::LoaderState* st = reg.CreateLoader(parent, lib_path);
+  classpath::LoaderState* st = reg.CreateLoader(parent, lib_path);
 
   for (const std::string& seg : SplitPathList(dex_path)) {
     std::vector<std::vector<uint8_t>> bytes;
@@ -242,7 +249,7 @@ void DumpDexBytes(const std::vector<std::vector<uint8_t>>& bytes, const char* ta
 // InMemoryDexClassLoader 构造（ByteBuffer/byte[]/byte[][] → dex 字节）
 Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   ClassLinker* linker = state.linker;
-  session::LoaderRegistry& reg = linker->loaders();
+  classpath::LoaderRegistry& reg = linker->loaders();
   std::vector<std::vector<uint8_t>> bytes;
   std::string err;
   if (n < 1 || !ExtractDexBytes(args[0], &bytes, &err)) {
@@ -251,9 +258,9 @@ Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
     return Value{};
   }
   VObject* parent_obj = (n >= 2 && !IsNullArg(args[1])) ? static_cast<VObject*>(args[1].ref) : nullptr;
-  session::LoaderState* parent =
+  classpath::LoaderState* parent =
       parent_obj != nullptr ? reg.LookupOrCreate(parent_obj, reg.boot()) : reg.boot();
-  session::LoaderState* st = reg.CreateLoader(parent, "");
+  classpath::LoaderState* st = reg.CreateLoader(parent, "");
   static uint64_t g_mem_loc = 0;
   std::string loc = "<memory:" + std::to_string(++g_mem_loc) + ">";
   DumpDexBytes(bytes, "imcl");
@@ -319,8 +326,8 @@ Value DexDefineClassNative(VMState& state, VObject* self, const Value* args, siz
   std::string name = n >= 1 ? Mutf8Arg(args[0]) : "";
   VObject* loader = (n >= 2 && !IsNullArg(args[1])) ? static_cast<VObject*>(args[1].ref) : nullptr;
   int64_t cookie = n >= 3 ? args[2].l : 0;
-  std::string desc = session::DotToDescriptor(name);
-  session::LoaderRegistry& reg = state.linker->loaders();
+  std::string desc = classpath::DotToDescriptor(name);
+  classpath::LoaderRegistry& reg = state.linker->loaders();
   std::vector<dex::DexFile*> dex_files = reg.GetDexFiles(static_cast<uint64_t>(cookie));
   if (dex_files.empty()) {
     state.ThrowNew("Ljava/io/IOException;", "invalid dex cookie");
@@ -330,7 +337,7 @@ Value DexDefineClassNative(VMState& state, VObject* self, const Value* args, siz
   for (dex::DexFile* dex : dex_files) {
     int idx = dex->FindClassDefIndexByDescriptor(desc);
     if (idx < 0) continue;
-    session::LoaderState* st =
+    classpath::LoaderState* st =
         loader != nullptr ? reg.LookupOrCreate(loader, reg.boot()) : reg.boot();
     // RegisterDexFile + InsertDexFileInToClassLoader（dalvik_system_DexFile.cc:501-511）
     reg.AttachDex(st, dex);
@@ -348,9 +355,9 @@ Value DexLoadClass(VMState& state, VObject* self, const Value* args, size_t n, b
   (void)self;
   std::string name = n >= 1 ? Mutf8Arg(args[0]) : "";
   VObject* loader = (n >= 2 && !IsNullArg(args[1])) ? static_cast<VObject*>(args[1].ref) : nullptr;
-  std::string desc = session::DotToDescriptor(name);
-  session::LoaderRegistry& reg = state.linker->loaders();
-  session::LoaderState* st =
+  std::string desc = classpath::DotToDescriptor(name);
+  classpath::LoaderRegistry& reg = state.linker->loaders();
+  classpath::LoaderState* st =
       loader != nullptr ? reg.LookupOrCreate(loader, reg.boot()) : reg.boot();
   dex::DexFile* dex = nullptr;
   int idx = reg.FindClassDef(st, desc, &dex);
@@ -370,7 +377,7 @@ Value DexGetClassNameList(VMState& state, VObject* self, const Value* args, size
   for (dex::DexFile* dex : state.linker->loaders().GetDexFiles(static_cast<uint64_t>(cookie))) {
     for (uint32_t i = 0; i < dex->NumClassDefs(); i++) {
       const dex::ClassDef& def = dex->GetClassDef(i);
-      dots.insert(session::DescriptorToDot(dex->GetTypeDescriptor(def.class_idx)));
+      dots.insert(classpath::DescriptorToDot(dex->GetTypeDescriptor(def.class_idx)));
     }
   }
   ClassLinker* linker = state.linker;
@@ -447,10 +454,10 @@ void ParseServiceConfig(const std::vector<uint8_t>& bytes, std::vector<std::stri
 
 // 资源聚合（ClassLoader.getResources 语义；session IO 构建下走 zip entry 抽取，
 // 否则恒空——boot runtime.dex 无资源语义一致）
-void SLCollectResources(const std::string& name, session::LoaderState* st,
-                        std::vector<session::ResourceHit>* out) {
+void SLCollectResources(const std::string& name, classpath::LoaderState* st,
+                        std::vector<classpath::ResourceHit>* out) {
 #ifdef DEXVM_SESSION_IO
-  session::GetLoaderResources(st, name, out);
+  classpath::GetLoaderResources(st, name, out);
 #else
   (void)name;
   (void)st;
@@ -465,8 +472,8 @@ void SLCollectResources(const std::string& name, session::LoaderState* st,
 
 // 资源链查询（loader 对象 → LoaderState 链；parent 先）
 void CLCollectResources(VMState& state, VObject* self, const std::string& name,
-                        std::vector<session::ResourceHit>* out) {
-  session::LoaderState* st = self != nullptr
+                        std::vector<classpath::ResourceHit>* out) {
+  classpath::LoaderState* st = self != nullptr
                                  ? state.linker->loaders().Lookup(self)
                                  : state.linker->loaders().boot();
   if (st == nullptr) st = state.linker->loaders().boot();
@@ -529,7 +536,7 @@ std::string URLSpecFromFields(VObject* u) {
 
 // hit → java.net.URL 实例（lib 字段布局；spec = hit.url）
 }  // namespace
-Value MakeURL(VMState& state, const session::ResourceHit& hit, bool* ok) {
+Value MakeURL(VMState& state, const classpath::ResourceHit& hit, bool* ok) {
   VClass* url_cls = state.linker->FindClass("Ljava/net/URL;");
   VObject* u = url_cls != nullptr ? state.linker->AllocObject(url_cls) : nullptr;
   if (u == nullptr) {
@@ -574,9 +581,9 @@ Value CLGetParent(VMState& state, VObject* self, const Value* args, size_t n, bo
   (void)state;
   (void)args;
   (void)n;
-  session::LoaderState* st =
+  classpath::LoaderState* st =
       self != nullptr ? state.linker->loaders().Lookup(self) : nullptr;
-  session::LoaderState* p = st != nullptr ? st->parent : nullptr;
+  classpath::LoaderState* p = st != nullptr ? st->parent : nullptr;
   Value r{};
   r.ref = p != nullptr ? p->loader_object : nullptr;
   *ok = true;
@@ -590,7 +597,7 @@ Value CLGetSystemClassLoader(VMState& state, VObject* self, const Value* args, s
   (void)self;
   (void)args;
   (void)n;
-  session::LoaderState* st = state.linker->loaders().default_app();
+  classpath::LoaderState* st = state.linker->loaders().default_app();
   Value r{};
   r.ref = st != nullptr ? st->loader_object : nullptr;
   *ok = true;
@@ -600,7 +607,7 @@ Value CLGetSystemClassLoader(VMState& state, VObject* self, const Value* args, s
 Value CLGetResource(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)n;
   std::string name = Mutf8Arg(args[0]);
-  std::vector<session::ResourceHit> hits;
+  std::vector<classpath::ResourceHit> hits;
   CLCollectResources(state, self, name, &hits);
   if (hits.empty()) return Value{};  // null
   return MakeURL(state, hits[0], ok);
@@ -610,35 +617,16 @@ Value CLGetResource(VMState& state, VObject* self, const Value* args, size_t n, 
 bool InvokeVirtualNamed(VMState& state, VObject* obj, const char* name,
                         std::vector<std::string> params, const char* ret, const Value* args,
                         size_t n, Value* out) {
-  if (obj == nullptr || obj->klass == nullptr) {
-    state.ThrowNew("Ljava/lang/NullPointerException;", "invoke on null");
-    return false;
-  }
-  VMethod probe;
-  probe.name = name;
-  probe.param_types = std::move(params);
-  probe.return_type = ret;
-  VMethod* m = obj->klass->FindInterfaceImpl(&probe);
-  if (m == nullptr) {
-    state.ThrowNew("Ljava/lang/NoSuchMethodError;", name);
-    return false;
-  }
-  std::vector<Value> full;
-  full.reserve(n + 1);
-  Value self_v{};
-  self_v.ref = obj;
-  full.push_back(self_v);
-  for (size_t i = 0; i < n; i++) full.push_back(args[i]);
-  Value r{};
-  if (!InvokeMethod(state, m, full.data(), full.size(), &r)) return false;
-  if (out != nullptr) *out = r;
-  return true;
+  VirtualCallPolicy policy;
+  policy.null_message = "invoke on null";
+  return InvokeVirtualByName(state, obj, name, std::move(params), ret, args, n,
+                             out, policy);
 }
 
 Value CLGetResources(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)n;
   std::string name = Mutf8Arg(args[0]);
-  std::vector<session::ResourceHit> hits;
+  std::vector<classpath::ResourceHit> hits;
   CLCollectResources(state, self, name, &hits);
   // 返回 lib Enumeration<URL>：java.util.Vector 聚合 + elements()（java.util 语义；
   // 原 sun.misc.CompoundEnumeration 内建已删，聚合面由 lib Collection 承接）
@@ -838,9 +826,9 @@ Value SLParseConfig(VMState& state, VObject* self, const Value* args, size_t n, 
     if (bang != std::string::npos) {
       std::string zip = rest.substr(0, bang);
       std::string entry = rest.substr(bang + 2);
-      std::vector<session::ResourceHit> hits;
+      std::vector<classpath::ResourceHit> hits;
       std::string err;
-      if (session::ReadZipResources(zip, entry, &hits, &err)) {
+      if (apk::ReadZipResources(zip, entry, &hits, &err)) {
         for (const auto& h : hits) {
           if (h.url == spec) {
             bytes = h.bytes;

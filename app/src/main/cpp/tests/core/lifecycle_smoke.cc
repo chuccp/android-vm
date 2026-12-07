@@ -17,8 +17,8 @@
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -333,7 +333,7 @@ int main(int argc, char** argv) {
   std::string err;
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
 
-  auto app_session = dexvm::session::Session::Open(target_apk, &err);
+  auto app_session = dexvm::apk::Session::Open(target_apk, &err);
   CHECK(app_session != nullptr && !app_session->dex_blobs().empty(), "open target APK");
   if (app_session == nullptr) {
     std::printf("  error: %s\n", err.c_str());
@@ -341,7 +341,7 @@ int main(int argc, char** argv) {
   }
 
   {
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {
@@ -403,7 +403,7 @@ int main(int argc, char** argv) {
   }
 
   // ---- Manifest（docs 19.2/19.3 组件来源；aapt2 已展开相对名为全名） ----
-  const dexvm::session::ManifestInfo& mi = app_session->manifest();
+  const dexvm::apk::ManifestInfo& mi = app_session->manifest();
   CHECK(mi.package_name == "com.coke.target", "manifest package_name");
   CHECK(mi.application_class == "com.coke.target.RuntimeLifecycleApp",
         "manifest application_class");

@@ -286,6 +286,50 @@ ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
 
 } // namespace
 
+bool ElfImage::ReadDependencies(const std::vector<uint8_t> &bytes,
+                                std::vector<std::string> *dependencies,
+                                std::string *error) {
+  if (dependencies == nullptr) {
+    if (error != nullptr) *error = "nativevm: null dependency output";
+    return false;
+  }
+  dependencies->clear();
+  ParsedElf parsed = ParseHeaders(bytes, error);
+  if (parsed.image_max == 0 || parsed.dynamic_file_offset == 0) return false;
+  const SectionHeader *dynamic_strings = nullptr;
+  for (const SectionHeader &section : parsed.sections) {
+    if (section.type != kShtDynsym || section.link >= parsed.sections.size()) {
+      continue;
+    }
+    dynamic_strings = &parsed.sections[section.link];
+    break;
+  }
+  if (dynamic_strings == nullptr) {
+    if (error != nullptr) *error = "nativevm: ELF has no dynamic string table";
+    return false;
+  }
+  for (uint64_t offset = parsed.dynamic_file_offset;
+       offset + 16 <= bytes.size(); offset += 16) {
+    DynamicEntry entry{};
+    std::memcpy(&entry.tag, bytes.data() + static_cast<size_t>(offset),
+                sizeof(entry.tag));
+    std::memcpy(&entry.value, bytes.data() + static_cast<size_t>(offset) + 8,
+                sizeof(entry.value));
+    if (entry.tag == kDtNull) return true;
+    if (entry.tag != kDtNeeded) continue;
+    std::string needed = ReadCString(
+        bytes, static_cast<size_t>(dynamic_strings->offset + entry.value),
+        static_cast<size_t>(dynamic_strings->offset + dynamic_strings->size));
+    if (needed.empty()) {
+      if (error != nullptr) *error = "nativevm: empty DT_NEEDED entry";
+      return false;
+    }
+    dependencies->push_back(std::move(needed));
+  }
+  if (error != nullptr) *error = "nativevm: unterminated dynamic table";
+  return false;
+}
+
 std::unique_ptr<ElfImage>
 ElfImage::Load(GuestAddressSpace &address_space,
                const std::vector<uint8_t> &bytes, const std::string &guest_path,

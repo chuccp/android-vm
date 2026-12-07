@@ -99,24 +99,27 @@ std::string InjectGuestObjectPopup(dexvm::runtime::VMState* vm_state, uint32_t t
                                    int32_t kind, int32_t index);
 
 // 该 guest View 是否登记了 long-click 监听器（快照 kPropHasLongClickListener 用）。
-bool HasGuestLongClickListener(dexvm::runtime::VObject* view);
+bool HasGuestLongClickListener(dexvm::runtime::VMState& state,
+                               dexvm::runtime::VObject* view);
 
 // 当前登记的 guest 监听器个数（会话内断言用）。
-size_t GuestClickListenerCount();
+size_t GuestClickListenerCount(dexvm::runtime::VMState& state);
 
 // 该 guest View 是否登记了监听器（快照 kPropHasClickListener 用；无副作用）。
-bool HasGuestClickListener(dexvm::runtime::VObject* view);
+bool HasGuestClickListener(dexvm::runtime::VMState& state,
+                           dexvm::runtime::VObject* view);
 
 // 视图登记（快照导出 walk 时调用：object_id -> view 映射，点击回灌查路）。
-void NoteGuestView(dexvm::runtime::VObject* view, uint32_t object_id);
+void NoteGuestView(dexvm::runtime::VMState& state, dexvm::runtime::VObject* view,
+                   uint32_t object_id);
 
 // 快照 walk 边界（BuildSnapshotFromGuest 首尾调用）：推进/淘汰登记表代号，
 // 只让当前树内视图参与点击派发与 listener GC 根。
-void BeginGuestSnapshotWalk();
-void EndGuestSnapshotWalk();
+void BeginGuestSnapshotWalk(dexvm::runtime::VMState& state);
+void EndGuestSnapshotWalk(dexvm::runtime::VMState& state);
 
 // 登记表（监听器 + 视图映射）清空（RegisterRenderPipeline 每 VM 引导调用；
 // 防跨会话悬挂）。
-void ClearGuestClickListeners();
+void ClearGuestClickListeners(dexvm::runtime::VMState& state);
 
 }  // namespace dexvm::bridge

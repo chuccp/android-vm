@@ -735,4 +735,63 @@ echo "PASS: LayoutAnimationController and LayoutTransition APIs are active"
 else
   echo "PASS: animation UI regression skipped (RUN_ANIMATION_TESTS=0)"
 fi
+
+echo "==== MCP replace/relaunch/input/screenshot regression ===="
+UPLOAD_RESPONSE="$(curl -fsS --max-time 300 -X POST \
+  --data-binary "@$APK_HOST_PATH" \
+  "$MCP_BASE/upload?filename=dexvm-imported-test.apk")"
+UPLOAD_ID="$(printf '%s' "$UPLOAD_RESPONSE" |
+  sed -n 's/.*"upload_id":"\([^"]*\)".*/\1/p')"
+if [ -z "$UPLOAD_ID" ]; then
+  echo "imported_apk_tests: MCP replacement upload failed" >&2
+  exit 1
+fi
+REPLACE_REQUEST="$(printf \
+  '{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"install_app","arguments":{"upload_id":"%s","replace":true,"launch":false}}}' \
+  "$UPLOAD_ID")"
+REPLACE_RESPONSE="$(curl -fsS --max-time 300 -X POST \
+  -H 'Content-Type: application/json' --data-binary "$REPLACE_REQUEST" "$MCP_BASE/mcp")"
+if ! printf '%s' "$REPLACE_RESPONSE" | grep -Eq '"isError":[[:space:]]*false' ||
+    ! printf '%s' "$REPLACE_RESPONSE" | grep -q 'dexvm-imported-test.apk' ||
+    printf '%s' "$REPLACE_RESPONSE" | grep -q 'dexvm-imported-test-1.apk'; then
+  echo "imported_apk_tests: MCP replace did not preserve catalog path" >&2
+  exit 1
+fi
+RELAUNCH_RESPONSE="$(curl -fsS --max-time 120 -X POST \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"name":"launch_app","arguments":{"package":"com.coke.target","wait_for_ui":true,"timeout_ms":60000}}}' \
+  "$MCP_BASE/mcp")"
+if ! printf '%s' "$RELAUNCH_RESPONSE" | grep -Fq '\"ready\": true'; then
+  echo "imported_apk_tests: MCP relaunch after replace failed" >&2
+  exit 1
+fi
+DEVICE_SIZE="$("$ADB_BIN" -s "$DEVICE_SERIAL" shell wm size | head -1)"
+DEVICE_WIDTH="$(printf '%s' "$DEVICE_SIZE" | sed -E 's/.*: ([0-9]+)x([0-9]+).*/\1/')"
+DEVICE_HEIGHT="$(printf '%s' "$DEVICE_SIZE" | sed -E 's/.*: ([0-9]+)x([0-9]+).*/\2/')"
+SWIPE_X="$((DEVICE_WIDTH / 2))"
+SWIPE_Y1="$((DEVICE_HEIGHT * 3 / 4))"
+SWIPE_Y2="$((DEVICE_HEIGHT / 4))"
+SWIPE_RESPONSE="$(curl -fsS --max-time 30 -X POST \
+  -H 'Content-Type: application/json' \
+  --data-binary "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"tools/call\",\"params\":{\"name\":\"input_swipe\",\"arguments\":{\"x1\":$SWIPE_X,\"y1\":$SWIPE_Y1,\"x2\":$SWIPE_X,\"y2\":$SWIPE_Y2,\"duration_ms\":120}}}" \
+  "$MCP_BASE/mcp")"
+if ! printf '%s' "$SWIPE_RESPONSE" | grep -Fq '\"completed\": true'; then
+  echo "imported_apk_tests: MCP swipe did not wait for ACTION_UP" >&2
+  exit 1
+fi
+sleep 1
+SCREENSHOT_RESPONSE="$(curl -fsS --max-time 60 -X POST \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"jsonrpc":"2.0","id":94,"method":"tools/call","params":{"name":"screenshot","arguments":{"scale":0.25}}}' \
+  "$MCP_BASE/mcp")"
+if ! printf '%s' "$SCREENSHOT_RESPONSE" | grep -Fq '"type":"image"' ||
+    ! printf '%s' "$SCREENSHOT_RESPONSE" | grep -Fq 'image\/png'; then
+  printf '%s\n' "${SCREENSHOT_RESPONSE:0:800}" >&2
+  echo "imported_apk_tests: MCP screenshot did not return PNG" >&2
+  exit 1
+fi
+echo "PASS: MCP replace/relaunch keeps a single catalog entry"
+echo "PASS: MCP input_swipe completes before returning"
+echo "PASS: MCP screenshot returns a PNG image"
+
 echo "IMPORTED APK TEST PASS"

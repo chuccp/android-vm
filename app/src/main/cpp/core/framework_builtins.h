@@ -13,7 +13,8 @@
 #include <string>
 #include <vector>
 
-#include "session/session.h"  // XmlResEvent（resources 面字节缝）
+#include "apk_resources/session.h"  // XmlResEvent（resources 面字节缝）
+#include "core/vm_types.h"
 
 namespace dexvm::runtime {
 
@@ -47,60 +48,60 @@ std::string GetContextDataDir();
 void SetContextPackageManager(VObject* pm);
 void SetContextApplicationInfo(VObject* app_info);
 // XML background drawable identity used by the host renderer.
-void SetViewBackgroundResource(VObject* view, int32_t res_id);
-int32_t GetViewBackgroundResource(VObject* view);
-void SetViewBackgroundDrawable(VObject* view, ObjHeader* drawable);
-ObjHeader* GetViewBackgroundDrawable(VObject* view);
-void SetViewBackgroundTint(VObject* view, int32_t color);
-int32_t GetViewBackgroundTint(VObject* view);
-void SetViewTextStyle(VObject* view, int32_t style);
-int32_t GetViewTextStyle(VObject* view);
-void SetViewFontFamily(VObject* view, const std::string& family);
-std::string GetViewFontFamily(VObject* view);
-void SetViewFocusable(VObject* view, bool focusable);
-bool IsViewFocusable(VObject* view);
-bool IsViewFocused(VObject* view);
-void SetViewNextFocusId(VObject* view, int direction, int32_t id);
-int32_t GetViewNextFocusId(VObject* view, int direction);
-void SetViewFocusListener(VObject* view, ObjHeader* listener);
-ObjHeader* GetViewFocusListener(VObject* view);
+void SetViewBackgroundResource(VMState& state, VObject* view, int32_t res_id);
+int32_t GetViewBackgroundResource(VMState& state, VObject* view);
+void SetViewBackgroundDrawable(VMState& state, VObject* view, ObjHeader* drawable);
+ObjHeader* GetViewBackgroundDrawable(VMState& state, VObject* view);
+void SetViewBackgroundTint(VMState& state, VObject* view, int32_t color);
+int32_t GetViewBackgroundTint(VMState& state, VObject* view);
+void SetViewTextStyle(VMState& state, VObject* view, int32_t style);
+int32_t GetViewTextStyle(VMState& state, VObject* view);
+void SetViewFontFamily(VMState& state, VObject* view, const std::string& family);
+std::string GetViewFontFamily(VMState& state, VObject* view);
+void SetViewFocusable(VMState& state, VObject* view, bool focusable);
+bool IsViewFocusable(VMState& state, VObject* view);
+bool IsViewFocused(VMState& state, VObject* view);
+void SetViewNextFocusId(VMState& state, VObject* view, int direction, int32_t id);
+int32_t GetViewNextFocusId(VMState& state, VObject* view, int direction);
+void SetViewFocusListener(VMState& state, VObject* view, ObjHeader* listener);
+ObjHeader* GetViewFocusListener(VMState& state, VObject* view);
 bool RequestViewFocus(VMState& state, VObject* view);
 void ClearViewFocus(VMState& state);
-void SetViewScale(VObject* view, float x, float y);
-void SetViewScaleX(VObject* view, float x);
-void SetViewScaleY(VObject* view, float y);
-float GetViewScaleX(VObject* view);
-float GetViewScaleY(VObject* view);
-void SetViewRotation(VObject* view, float degrees);
-float GetViewRotation(VObject* view);
-void SetViewElevation(VObject* view, float elevation);
-float GetViewElevation(VObject* view);
-void SetViewTranslationZ(VObject* view, float translationZ);
-float GetViewTranslationZ(VObject* view);
-bool IsViewSelected(VObject* view);
-bool IsViewActivated(VObject* view);
-bool IsViewEnabled(VObject* view);
-void SetViewEnabled(VObject* view, bool enabled);
-bool GetViewFitsSystemWindows(VObject* view);
-void SetViewFitsSystemWindows(VObject* view, bool fits);
-void SetViewOnApplyWindowInsetsListener(VObject* view, VObject* listener);
-bool HasViewOnApplyWindowInsetsListener(VObject* view);
-void SetViewImportantForAccessibility(VObject* view, int value);
-int GetViewImportantForAccessibility(VObject* view);
-void SetViewAccessibilityLiveRegion(VObject* view, int value);
-int GetViewAccessibilityLiveRegion(VObject* view);
-std::string GetViewContentDescriptionText(VObject* view);
-void SetViewIncludeFontPadding(VObject* view, bool include);
-bool GetViewIncludeFontPadding(VObject* view);
-void SetViewLineSpacing(VObject* view, float extra, float multiplier);
-float GetViewLineSpacingExtra(VObject* view);
-float GetViewLineSpacingMultiplier(VObject* view);
-void SetViewLetterSpacing(VObject* view, float spacing);
-float GetViewLetterSpacing(VObject* view);
-void SetViewClipChildren(VObject* view, bool clip);
-bool GetViewClipChildren(VObject* view);
-void SetViewClipToPadding(VObject* view, bool clip);
-bool GetViewClipToPadding(VObject* view);
+void SetViewScale(VMState& state, VObject* view, float x, float y);
+void SetViewScaleX(VMState& state, VObject* view, float x);
+void SetViewScaleY(VMState& state, VObject* view, float y);
+float GetViewScaleX(VMState& state, VObject* view);
+float GetViewScaleY(VMState& state, VObject* view);
+void SetViewRotation(VMState& state, VObject* view, float degrees);
+float GetViewRotation(VMState& state, VObject* view);
+void SetViewElevation(VMState& state, VObject* view, float elevation);
+float GetViewElevation(VMState& state, VObject* view);
+void SetViewTranslationZ(VMState& state, VObject* view, float translationZ);
+float GetViewTranslationZ(VMState& state, VObject* view);
+bool IsViewSelected(VMState& state, VObject* view);
+bool IsViewActivated(VMState& state, VObject* view);
+bool IsViewEnabled(VMState& state, VObject* view);
+void SetViewEnabled(VMState& state, VObject* view, bool enabled);
+bool GetViewFitsSystemWindows(VMState& state, VObject* view);
+void SetViewFitsSystemWindows(VMState& state, VObject* view, bool fits);
+void SetViewOnApplyWindowInsetsListener(VMState& state, VObject* view, VObject* listener);
+bool HasViewOnApplyWindowInsetsListener(VMState& state, VObject* view);
+void SetViewImportantForAccessibility(VMState& state, VObject* view, int value);
+int GetViewImportantForAccessibility(VMState& state, VObject* view);
+void SetViewAccessibilityLiveRegion(VMState& state, VObject* view, int value);
+int GetViewAccessibilityLiveRegion(VMState& state, VObject* view);
+std::string GetViewContentDescriptionText(VMState& state, VObject* view);
+void SetViewIncludeFontPadding(VMState& state, VObject* view, bool include);
+bool GetViewIncludeFontPadding(VMState& state, VObject* view);
+void SetViewLineSpacing(VMState& state, VObject* view, float extra, float multiplier);
+float GetViewLineSpacingExtra(VMState& state, VObject* view);
+float GetViewLineSpacingMultiplier(VMState& state, VObject* view);
+void SetViewLetterSpacing(VMState& state, VObject* view, float spacing);
+float GetViewLetterSpacing(VMState& state, VObject* view);
+void SetViewClipChildren(VMState& state, VObject* view, bool clip);
+bool GetViewClipChildren(VMState& state, VObject* view);
+void SetViewClipToPadding(VMState& state, VObject* view, bool clip);
+bool GetViewClipToPadding(VMState& state, VObject* view);
 
 // 外部存储根（AOSP Environment.getExternalStorageDirectory 语义源）：
 // getExternalFilesDir(s)/getExternalCacheDir(s)/getExternalMediaDirs 的路径
@@ -114,7 +115,7 @@ std::string GetContextExternalRoot();
 VObject* GetContextApplicationInfo();
 
 // ---- Resources 面（docs 20 章；首个消费方 = FileProvider meta-data）----
-// 字节缝（§31.7：zip/字节解析 = VM native 缝档；session::ReadResourceFile/
+// 字节缝（§31.7：zip/字节解析 = VM native 缝档；apk::ReadResourceFile/
 // LookupResourceId/ParseResourceXml 挂入）。未挂 = getIdentifier 0、getXml
 // 抛 Resources.NotFoundException（既有测试面不变）。
 struct ResourceSeam {
@@ -124,7 +125,7 @@ struct ResourceSeam {
   int32_t (*lookup_resource_id)(const std::string& apk_path, const std::string& package_name,
                                 const std::string& type, const std::string& entry_name);
   bool (*parse_xml_events)(const std::vector<uint8_t>& axml,
-                           std::vector<session::XmlResEvent>* out, std::string* error);
+                           std::vector<apk::XmlResEvent>* out, std::string* error);
   // 值面（Resources.getString/getStringArray 语义源；未挂 = 查无语义不变）
   bool (*lookup_string)(const std::string& apk_path, uint32_t res_id, std::string* out,
                         std::string* error);
@@ -135,7 +136,7 @@ struct ResourceSeam {
                        uint32_t* out_data, std::string* out_string, std::string* error);
   // style 资源（Theme.obtainStyledAttributes 语义源；parent 链 + map 项）
   bool (*lookup_style)(const std::string& apk_path, uint32_t style_res_id, uint32_t* parent,
-                       std::vector<session::StyleItem>* items, std::string* error);
+                       std::vector<apk::StyleItem>* items, std::string* error);
   // resId -> (package, type, entry) 名（getResourceName 族语义源）
   bool (*lookup_name)(const std::string& apk_path, uint32_t res_id, std::string* package,
                       std::string* type, std::string* entry, std::string* error);
@@ -177,9 +178,6 @@ void ClearPendingActivityLaunch();
 
 // 宿主桥接值面（Host.get 语义源）：宿主推入 telephony.* 等系统服务真值快照；
 // guest lib 类经 com.dexvm.runtime.Host.get(key) 读取（桥接优先）。
-void SetHostValue(const std::string& key, const std::string& value);
-bool GetHostValue(const std::string& key, std::string* value);
-void ClearHostValues();
 
 // app 主题资源 id（manifest <application android:theme> / launcher Activity theme
 // 投影；Activity.getTheme/Context.getTheme 的 Theme 对象按此解析属性表）。
@@ -220,7 +218,7 @@ bool PumpLooperQueuesRealtime(VMState& state, std::string* error, size_t* dispat
 // AOSP Activity.runOnUiThread 公共落点：把 Runnable 投递到进程主 Looper。
 bool PostRunnableToMainLooper(VMState& state, VObject* runnable);
 // IdleHandler 执行轮数（会话诊断）
-size_t IdleHandlerRuns();
+size_t IdleHandlerRuns(VMState& state);
 
 // 全 Looper 队列排空（宿主测试专用：跨线程"虚拟时间推进"；生产路径不得用
 // ——AOSP 消息只在所属线程派发，全量泵会让后台工作挤占主线程）。

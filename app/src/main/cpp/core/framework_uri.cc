@@ -3,6 +3,7 @@
 #include "core/framework_app_common.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- android.content.Intent：lib 归位（§31.7 B 档 POJO→lib），内建面已删 ----
 

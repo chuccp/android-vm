@@ -97,6 +97,7 @@ import androidx.fragment.app.FragmentActivity;
 import androidx.viewpager2.widget.ViewPager2;
 
 import java.lang.reflect.Method;
+import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -325,6 +326,11 @@ public final class MainActivity extends FragmentActivity {
         Intent intent = new Intent();
         intent.setClassName("com.coke.target", "com.coke.target.RuntimeService");
         startService(intent);
+        File completionMarker = new File(getFilesDir(), "run_completion_probe");
+        if (completionMarker.isFile()) {
+            completionMarker.delete();
+            RuntimeCompletionProbe.runAsync(this);
+        }
     }
 
     private void wireAdvancedWidgets() {

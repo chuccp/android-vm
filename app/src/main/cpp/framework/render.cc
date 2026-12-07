@@ -14,7 +14,6 @@
 #include <cmath>
 #include <cstring>
 #include <new>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -23,16 +22,18 @@
 #endif
 
 #include "bridge/ui_bridge_input.h"
-#include "bridge/ui_bridge_protocol.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
 #include "core/intrinsic.h"
 #include "core/skia_path_worker.h"
+#include "model/object_access.h"
+#include "render_contract/draw_model.h"
+#include "vm/virtual_invoke.h"
 
 // 桥接缝（core/framework_view.cc 实现体）：setOnClickListener NoOp -> 监听器
 // 登记（viewId -> guest listener 注入面，bridge/ui_bridge_input.h 契约）。
 namespace dexvm::runtime {
-void ClearGuestLayoutRequested(VObject* v);
+void ClearGuestLayoutRequested(VMState& state, VObject* v);
 // Drawable 资源侧表（core/framework_resources_theme.cc）：每 VM 引导清表。
 void ResetGuestDrawableResources();
 Value ViewSetOnClickListener
@@ -41,14 +42,14 @@ Value ViewSetOnClickListener
 bool HostMeasureTextUtf16(const uint16_t* chars, int32_t len, float text_size,
                           float* out_width);
 bool HostFontMetricsInt(float text_size, int32_t out[5]);
-ObjHeader* GetViewOverlayObject(VObject* view);
+ObjHeader* GetViewOverlayObject(VMState& state, VObject* view);
 // Activity.addContentView 覆盖层登记（core/framework_inflate.cc 实现体）
-std::vector<VObject*> AddedContentViews(VObject* activity);
+std::vector<VObject*> AddedContentViews(VMState& state, VObject* activity);
 // 窗口焦点语义（core/framework_view.cc 实现体）
-void SetGuestWindowFocused(bool focused);
+void SetGuestWindowFocused(VMState& state, bool focused);
 bool DispatchWindowFocusChanged(VMState& state, VObject* view, bool focused);
 // 视图 attach / 窗口可见性语义（AOSP dispatchAttachedToWindow）
-void SetGuestViewAttached(bool attached);
+void SetGuestViewAttached(VMState& state, bool attached);
 bool DispatchViewAttached(VMState& state, VObject* view, bool attached);
 // ViewTreeObserver 派发（core/framework_view.cc 实现体）：AOSP performTraversals
 // 布局后 dispatchOnGlobalLayout——app 常以此作为内容容器创建闸门。
@@ -72,92 +73,25 @@ using dexvm::runtime::VMethod;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VMState;
 using dexvm::runtime::VString;
+using dexvm::runtime::object_access::FindInstanceField;
+using dexvm::runtime::object_access::GetArrRef;
+using dexvm::runtime::object_access::GetFField;
+using dexvm::runtime::object_access::GetIField;
+using dexvm::runtime::object_access::GetLField;
+using dexvm::runtime::object_access::GetRefField;
+using dexvm::runtime::object_access::SetArrRef;
+using dexvm::runtime::object_access::SetIField;
+using dexvm::runtime::object_access::SetLField;
 
 constexpr uint32_t kAccPublic = 0x1;
 constexpr uint32_t kAccPrivate = 0x2;
 
 // View.setMinimumWidth/Height 侧表。不能扩 View 实例区：ViewGroup 的
 // mChildren 从 176 开始，扩字段会覆盖真实布局槽并导致 addView 崩溃。
-std::unordered_map<VObject*, std::pair<int32_t, int32_t>> g_view_min_sizes;
-
-// ---- 对象字段槽辅助（8 字节槽，同 core/framework_builtins.cc 约定） ----
-
-VField* FindInstanceField(VClass* klass, const char* name) {
-  for (VClass* k = klass; k != nullptr; k = k->super_class) {
-    for (auto& f : k->instance_fields) {
-      if (f.name == name) return &f;
-    }
-  }
-  return nullptr;
-}
-
-ObjHeader* GetRefField(VObject* o, uint32_t off) {
-  ObjHeader* v = nullptr;
-  std::memcpy(&v, o->field_data() + off, sizeof(v));
-  return v;
-}
-
-int32_t GetIField(VObject* o, uint32_t off) {
-  uint64_t slot = 0;
-  std::memcpy(&slot, o->field_data() + off, sizeof(slot));
-  return static_cast<int32_t>(slot);
-}
-
-void SetIField(VObject* o, uint32_t off, int32_t v) {
-  uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(v));
-  std::memcpy(o->field_data() + off, &slot, sizeof(slot));
-}
-
-float GetFField(VObject* o, uint32_t off) {
-  uint64_t slot = 0;
-  std::memcpy(&slot, o->field_data() + off, sizeof(slot));
-  float v = 0;
-  std::memcpy(&v, &slot, sizeof(v));
-  return v;
-}
-
-int64_t GetLField(VObject* o, uint32_t off) {
-  int64_t v = 0;
-  std::memcpy(&v, o->field_data() + off, sizeof(v));
-  return v;
-}
-
-void SetLField(VObject* o, uint32_t off, int64_t v) {
-  std::memcpy(o->field_data() + off, &v, sizeof(v));
-}
-
-ObjHeader* GetArrRef(VArray* a, int32_t i) {
-  ObjHeader* v = nullptr;
-  std::memcpy(&v, a->data() + static_cast<size_t>(i) * 8, sizeof(v));
-  return v;
-}
-
 // 虚分发一次（对照 core/framework_builtins.cc CallVirtual）。
 bool CallVirtual(VMState& state, VObject* obj, const char* name, std::vector<std::string> params,
                  const char* ret, const Value* args, size_t n, Value* out) {
-  if (obj == nullptr || obj->klass == nullptr) {
-    state.ThrowNew("Ljava/lang/NullPointerException;", "call virtual on null");
-    return false;
-  }
-  VMethod probe;
-  probe.name = name;
-  probe.param_types = std::move(params);
-  probe.return_type = ret;
-  VMethod* m = obj->klass->FindInterfaceImpl(&probe);
-  if (m == nullptr) {
-    state.ThrowNew("Ljava/lang/NoSuchMethodError;", name);
-    return false;
-  }
-  std::vector<Value> full;
-  full.reserve(n + 1);
-  Value self_v{};
-  self_v.ref = obj;
-  full.push_back(self_v);
-  for (size_t i = 0; i < n; i++) full.push_back(args[i]);
-  Value r{};
-  if (!dexvm::runtime::InvokeMethod(state, m, full.data(), full.size(), &r)) return false;
-  if (out != nullptr) *out = r;
-  return true;
+  return InvokeVirtualByName(state, obj, name, std::move(params), ret, args, n, out);
 }
 
 // ---- View 字段读写（读不到按 0/空，字段面见 framework_builtins） ----
@@ -177,9 +111,9 @@ ObjHeader* ViewRef(VObject* v, const char* name) {
   return f != nullptr ? GetRefField(v, f->offset) : nullptr;
 }
 
-void SetMeasured(VObject* v, int32_t w, int32_t h) {
-  auto min_it = g_view_min_sizes.find(v);
-  if (min_it != g_view_min_sizes.end()) {
+void SetMeasured(VMState& state, VObject* v, int32_t w, int32_t h) {
+  auto min_it = state.guest.view_min_sizes.find(v);
+  if (min_it != state.guest.view_min_sizes.end()) {
     w = std::max(w, min_it->second.first);
     h = std::max(h, min_it->second.second);
   }
@@ -265,14 +199,14 @@ Value ViewOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, 
     *ok = false;
     return Value{};
   }
-  SetMeasured(self, DefaultSize(args[0].i), DefaultSize(args[1].i));
+  SetMeasured(state, self, DefaultSize(args[0].i), DefaultSize(args[1].i));
   return Value{};
 }
 
 Value SetMeasuredDimension(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 2) SetMeasured(self, args[0].i, args[1].i);
+  if (n >= 2) SetMeasured(state, self, args[0].i, args[1].i);
   return Value{};
 }
 
@@ -334,45 +268,41 @@ Value GetMeasuredHeightAndState(VMState& state, VObject* self, const Value* args
 
 Value ViewSetMinimumWidth(VMState& state, VObject* self, const Value* args, size_t n,
                           bool* ok) {
-  (void)state;
   *ok = true;
   if (n >= 1) {
-    g_view_min_sizes[self].first = std::max(args[0].i, 0);
+    state.guest.view_min_sizes[self].first = std::max(args[0].i, 0);
   }
   return Value{};
 }
 
 Value ViewSetMinimumHeight(VMState& state, VObject* self, const Value* args, size_t n,
                            bool* ok) {
-  (void)state;
   *ok = true;
   if (n >= 1) {
-    g_view_min_sizes[self].second = std::max(args[0].i, 0);
+    state.guest.view_min_sizes[self].second = std::max(args[0].i, 0);
   }
   return Value{};
 }
 
 Value ViewGetMinimumWidth(VMState& state, VObject* self, const Value* args, size_t n,
                           bool* ok) {
-  (void)state;
   (void)args;
   (void)n;
   *ok = true;
   Value r{};
-  auto it = g_view_min_sizes.find(self);
-  if (it != g_view_min_sizes.end()) r.i = std::max(it->second.first, 0);
+  auto it = state.guest.view_min_sizes.find(self);
+  if (it != state.guest.view_min_sizes.end()) r.i = std::max(it->second.first, 0);
   return r;
 }
 
 Value ViewGetMinimumHeight(VMState& state, VObject* self, const Value* args, size_t n,
                            bool* ok) {
-  (void)state;
   (void)args;
   (void)n;
   *ok = true;
   Value r{};
-  auto it = g_view_min_sizes.find(self);
-  if (it != g_view_min_sizes.end()) r.i = std::max(it->second.second, 0);
+  auto it = state.guest.view_min_sizes.find(self);
+  if (it != state.guest.view_min_sizes.end()) r.i = std::max(it->second.second, 0);
   return r;
 }
 
@@ -425,7 +355,7 @@ Value ViewLayout(VMState& state, VObject* self, const Value* args, size_t n, boo
     *ok = false;
   }
   // AOSP layout：清除 FORCE_LAYOUT（isLayoutRequested 状态位投影）。
-  ClearGuestLayoutRequested(self);
+  ClearGuestLayoutRequested(state, self);
   return Value{};
 }
 
@@ -448,7 +378,7 @@ Value SetTextColor(VMState& state, VObject* self, const Value* args, size_t n, b
 Value ViewSetFocusable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) dexvm::runtime::SetViewFocusable(self, args[0].i != 0);
+  if (n >= 1) dexvm::runtime::SetViewFocusable(state, self, args[0].i != 0);
   return Value{};
 }
 
@@ -458,7 +388,7 @@ Value ViewGetFocusable(VMState& state, VObject* self, const Value* args, size_t 
   (void)n;
   *ok = true;
   Value r{};
-  r.i = dexvm::runtime::IsViewFocusable(self) ? 1 : 0;
+  r.i = dexvm::runtime::IsViewFocusable(state, self) ? 1 : 0;
   return r;
 }
 
@@ -466,7 +396,7 @@ Value ViewSetFocusListener(VMState& state, VObject* self, const Value* args, siz
                            bool* ok) {
   *ok = true;
   if (n < 1) return Value{};
-  dexvm::runtime::SetViewFocusListener(self, args[0].ref);
+  dexvm::runtime::SetViewFocusListener(state, self, args[0].ref);
   if (args[0].ref != nullptr && state.heap != nullptr) state.heap->Pin(args[0].ref);
   return Value{};
 }
@@ -478,7 +408,7 @@ Value ViewGetFocusListener(VMState& state, VObject* self, const Value* args, siz
   (void)n;
   *ok = true;
   Value r{};
-  r.ref = dexvm::runtime::GetViewFocusListener(self);
+  r.ref = dexvm::runtime::GetViewFocusListener(state, self);
   return r;
 }
 
@@ -488,7 +418,7 @@ Value ViewIsFocused(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)n;
   *ok = true;
   Value r{};
-  r.i = dexvm::runtime::IsViewFocused(self) ? 1 : 0;
+  r.i = dexvm::runtime::IsViewFocused(state, self) ? 1 : 0;
   return r;
 }
 
@@ -514,7 +444,7 @@ Value ViewSetScaleX(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)state;
   *ok = true;
   if (n >= 1) {
-    dexvm::runtime::SetViewScale(self, args[0].f, dexvm::runtime::GetViewScaleY(self));
+    dexvm::runtime::SetViewScale(state, self, args[0].f, dexvm::runtime::GetViewScaleY(state, self));
   }
   return Value{};
 }
@@ -523,7 +453,7 @@ Value ViewSetScaleY(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)state;
   *ok = true;
   if (n >= 1) {
-    dexvm::runtime::SetViewScale(self, dexvm::runtime::GetViewScaleX(self), args[0].f);
+    dexvm::runtime::SetViewScale(state, self, dexvm::runtime::GetViewScaleX(state, self), args[0].f);
   }
   return Value{};
 }
@@ -534,7 +464,7 @@ Value ViewGetScaleX(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)n;
   *ok = true;
   Value r{};
-  r.f = dexvm::runtime::GetViewScaleX(self);
+  r.f = dexvm::runtime::GetViewScaleX(state, self);
   return r;
 }
 
@@ -544,7 +474,7 @@ Value ViewGetScaleY(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)n;
   *ok = true;
   Value r{};
-  r.f = dexvm::runtime::GetViewScaleY(self);
+  r.f = dexvm::runtime::GetViewScaleY(state, self);
   return r;
 }
 
@@ -559,7 +489,7 @@ Value TextViewSetTypeface(VMState& state, VObject* self, const Value* args, size
     if (field != nullptr) style = GetIField(typeface, field->offset);
   }
   if (n >= 2) style = args[1].i;
-  dexvm::runtime::SetViewTextStyle(self, style);
+  dexvm::runtime::SetViewTextStyle(state, self, style);
   return Value{};
 }
 
@@ -567,7 +497,7 @@ Value TextViewSetIncludeFontPadding(VMState& state, VObject* self, const Value* 
                                     size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) dexvm::runtime::SetViewIncludeFontPadding(self, args[0].i != 0);
+  if (n >= 1) dexvm::runtime::SetViewIncludeFontPadding(state, self, args[0].i != 0);
   return Value{};
 }
 
@@ -575,7 +505,7 @@ Value TextViewSetLineSpacing(VMState& state, VObject* self, const Value* args, s
                              bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 2) dexvm::runtime::SetViewLineSpacing(self, args[0].f, args[1].f);
+  if (n >= 2) dexvm::runtime::SetViewLineSpacing(state, self, args[0].f, args[1].f);
   return Value{};
 }
 
@@ -583,7 +513,7 @@ Value TextViewSetLetterSpacing(VMState& state, VObject* self, const Value* args,
                                bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) dexvm::runtime::SetViewLetterSpacing(self, args[0].f);
+  if (n >= 1) dexvm::runtime::SetViewLetterSpacing(state, self, args[0].f);
   return Value{};
 }
 
@@ -594,7 +524,7 @@ Value TextViewGetLetterSpacing(VMState& state, VObject* self, const Value* args,
   (void)n;
   *ok = true;
   Value r{};
-  r.f = dexvm::runtime::GetViewLetterSpacing(self);
+  r.f = dexvm::runtime::GetViewLetterSpacing(state, self);
   return r;
 }
 
@@ -602,7 +532,7 @@ Value ViewGroupSetClipChildren(VMState& state, VObject* self, const Value* args,
                                bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) dexvm::runtime::SetViewClipChildren(self, args[0].i != 0);
+  if (n >= 1) dexvm::runtime::SetViewClipChildren(state, self, args[0].i != 0);
   return Value{};
 }
 
@@ -613,7 +543,7 @@ Value ViewGroupGetClipChildren(VMState& state, VObject* self, const Value* args,
   (void)n;
   *ok = true;
   Value r{};
-  r.i = dexvm::runtime::GetViewClipChildren(self) ? 1 : 0;
+  r.i = dexvm::runtime::GetViewClipChildren(state, self) ? 1 : 0;
   return r;
 }
 
@@ -631,9 +561,9 @@ Canvas* UnwrapCanvas(VMState& state, ObjHeader* ref) {
 
 namespace {
 
-class ViewDrawTeeSink final : public dexvm::bridge::DrawSink {
+class ViewDrawTeeSink final : public dexvm::render::DrawSink {
  public:
-  ViewDrawTeeSink(dexvm::bridge::DrawSink* outer, dexvm::bridge::DrawSink* local)
+  ViewDrawTeeSink(dexvm::render::DrawSink* outer, dexvm::render::DrawSink* local)
       : outer_(outer), local_(local) {}
 
   void OnFrameBegin() override {
@@ -703,8 +633,8 @@ class ViewDrawTeeSink final : public dexvm::bridge::DrawSink {
   }
 
  private:
-  dexvm::bridge::DrawSink* outer_;
-  dexvm::bridge::DrawSink* local_;
+  dexvm::render::DrawSink* outer_;
+  dexvm::render::DrawSink* local_;
 };
 
 // 叶子自定义 View 按 Android 类型关系识别，不依赖应用类名。ViewGroup 的自绘
@@ -753,14 +683,14 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
   uint32_t bg = static_cast<uint32_t>(ViewI(self, "mBackgroundColor"));
   if (bg != 0 && w > 0 && h > 0) cx->FillRect(0, 0, w, h, bg);
   const bool capture_draw = GuestViewOwnsCanvasDraw(self);
-  dexvm::bridge::ProtocolDrawSink custom_draw;
-  dexvm::bridge::DrawSink* previous_sink = cx->draw_sink();
+  dexvm::render::DrawCommandRecorder custom_draw;
+  dexvm::render::DrawSink* previous_sink = cx->draw_sink();
   ViewDrawTeeSink tee(previous_sink, &custom_draw);
   if (capture_draw) cx->SetDrawSink(&tee);
   bool draw_ok =
       CallVirtual(state, self, "onDraw", {"Landroid/graphics/Canvas;"}, "V", args, 1, nullptr);
   if (draw_ok) {
-    ObjHeader* overlay = GetViewOverlayObject(self);
+    ObjHeader* overlay = GetViewOverlayObject(state, self);
     if (overlay != nullptr) {
       if (!CallVirtual(state, reinterpret_cast<VObject*>(overlay), "draw",
                        {"Landroid/graphics/Canvas;"}, "V", args, 1, nullptr)) {
@@ -771,9 +701,9 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
   if (capture_draw) {
     cx->SetDrawSink(previous_sink);
     if (draw_ok) {
-      dexvm::bridge::StoreGuestViewDraw(self, custom_draw.stream());
+      state.guest.view_draws[self] = custom_draw.stream();
     } else {
-      dexvm::bridge::StoreGuestViewDraw(self, {});
+      state.guest.view_draws.erase(self);
     }
   }
   if (!draw_ok) {
@@ -875,7 +805,7 @@ Value TVOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
     desired_h = 96;
   }
   if (IsToggleButtonFamily(self) && desired_h < 96) desired_h = 96;
-  SetMeasured(self, ResolveSize(desired_w, args[0].i), ResolveSize(desired_h, args[1].i));
+  SetMeasured(state, self, ResolveSize(desired_w, args[0].i), ResolveSize(desired_h, args[1].i));
   return Value{};
 }
 
@@ -890,7 +820,7 @@ Value PBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
   int32_t w = GetSpecMode(args[0].i) == kUnspecified ? 0 : GetSpecSize(args[0].i);
   int32_t h = ResolveSize(32, args[1].i);
-  SetMeasured(self, w, h);
+  SetMeasured(state, self, w, h);
   return Value{};
 }
 
@@ -905,7 +835,7 @@ Value SBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
   int32_t w = GetSpecMode(args[0].i) == kUnspecified ? 0 : GetSpecSize(args[0].i);
   int32_t h = ResolveSize(96, args[1].i);
-  SetMeasured(self, w, h);
+  SetMeasured(state, self, w, h);
   return Value{};
 }
 
@@ -1083,8 +1013,8 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   int32_t pad_b = ViewI(self, "mPaddingBottom");
   int32_t content_w = GetSpecSize(wspec) - pad_l - pad_r;
   int32_t content_h = GetSpecSize(hspec) - pad_t - pad_b;
-  auto min_it = g_view_min_sizes.find(self);
-  if (min_it != g_view_min_sizes.end()) {
+  auto min_it = state.guest.view_min_sizes.find(self);
+  if (min_it != state.guest.view_min_sizes.end()) {
     // weight 分配发生在 onMeasure 内；父布局先以 UNSPECIFIED 探查时，
     // 必须把 setMinimumWidth/Height 作为可用主轴空间，否则 spacer 和
     // 底部按钮会在后续 resolveSize 抬高容器前被锁死在 0 高。
@@ -1183,7 +1113,7 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
   int32_t desired_w = (horizontal ? sum_child_w : max_child_w) + pad_l + pad_r;
   int32_t desired_h = (horizontal ? max_child_h : sum_child_h) + pad_t + pad_b;
-  SetMeasured(self, ResolveSize(desired_w, wspec), ResolveSize(desired_h, hspec));
+  SetMeasured(state, self, ResolveSize(desired_w, wspec), ResolveSize(desired_h, hspec));
   return Value{};
 }
 
@@ -1337,7 +1267,7 @@ Value ContainerOnMeasure(VMState& state, VObject* self, const Value* args, size_
       ResolveSize(max_w + ViewI(self, "mPaddingLeft") + ViewI(self, "mPaddingRight"), wspec);
   int32_t measured_h =
       ResolveSize(max_h + ViewI(self, "mPaddingTop") + ViewI(self, "mPaddingBottom"), hspec);
-  SetMeasured(self, measured_w, measured_h);
+  SetMeasured(state, self, measured_w, measured_h);
 
   // AOSP FrameLayout 第二轮：父规格不是 EXACTLY 时，MATCH_PARENT 子项要等
   // 容器自身尺寸确定后再按该尺寸重测。否则 wrap_content 容器内的 match_parent
@@ -1408,7 +1338,7 @@ Value SVOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
       max_h = std::max(max_h, ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb);
     }
   }
-  SetMeasured(self, ResolveSize(max_w + pad_w, wspec), ResolveSize(max_h + pad_h, hspec));
+  SetMeasured(state, self, ResolveSize(max_w + pad_w, wspec), ResolveSize(max_h + pad_h, hspec));
   return Value{};
 }
 
@@ -2960,7 +2890,6 @@ int32_t GetSpecMode(int32_t spec) { return spec & ~0x3fffffff; }
 void RegisterRenderPipeline(ClassLinker* linker) {
   if (linker == nullptr) return;
   dexvm::runtime::ResetGuestDrawableResources();
-  g_view_min_sizes.clear();
   VClass* view = linker->FindClass("Landroid/view/View;");
   VClass* view_group = linker->FindClass("Landroid/view/ViewGroup;");
   VClass* text_view = linker->FindClass("Landroid/widget/TextView;");
@@ -3025,55 +2954,55 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "requestFocus", {"I", "Landroid/graphics/Rect;"}, "Z", kAccPublic,
                ViewRequestFocus);
   AddIntrinsic(view, "setNextFocusUpId", {"I"}, "V", kAccPublic,
-               [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+               [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
                  *ok = true;
-                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(self, 0, args[0].i);
+                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(state, self, 0, args[0].i);
                  return Value{};
                });
   AddIntrinsic(view, "setNextFocusDownId", {"I"}, "V", kAccPublic,
-               [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+               [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
                  *ok = true;
-                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(self, 1, args[0].i);
+                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(state, self, 1, args[0].i);
                  return Value{};
                });
   AddIntrinsic(view, "setNextFocusLeftId", {"I"}, "V", kAccPublic,
-               [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+               [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
                  *ok = true;
-                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(self, 2, args[0].i);
+                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(state, self, 2, args[0].i);
                  return Value{};
                });
   AddIntrinsic(view, "setNextFocusRightId", {"I"}, "V", kAccPublic,
-               [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+               [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
                  *ok = true;
-                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(self, 3, args[0].i);
+                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(state, self, 3, args[0].i);
                  return Value{};
                });
   AddIntrinsic(view, "getNextFocusUpId", {}, "I", kAccPublic,
-               [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+               [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value r{};
-                 r.i = dexvm::runtime::GetViewNextFocusId(self, 0);
+                 r.i = dexvm::runtime::GetViewNextFocusId(state, self, 0);
                  return r;
                });
   AddIntrinsic(view, "getNextFocusDownId", {}, "I", kAccPublic,
-               [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+               [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value r{};
-                 r.i = dexvm::runtime::GetViewNextFocusId(self, 1);
+                 r.i = dexvm::runtime::GetViewNextFocusId(state, self, 1);
                  return r;
                });
   AddIntrinsic(view, "getNextFocusLeftId", {}, "I", kAccPublic,
-               [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+               [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value r{};
-                 r.i = dexvm::runtime::GetViewNextFocusId(self, 2);
+                 r.i = dexvm::runtime::GetViewNextFocusId(state, self, 2);
                  return r;
                });
   AddIntrinsic(view, "getNextFocusRightId", {}, "I", kAccPublic,
-               [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+               [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value r{};
-                 r.i = dexvm::runtime::GetViewNextFocusId(self, 3);
+                 r.i = dexvm::runtime::GetViewNextFocusId(state, self, 3);
                  return r;
                });
   AddIntrinsic(view, "clearFocus", {}, "V", kAccPublic, ViewClearFocus);
@@ -3177,7 +3106,6 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   };
   override_listener(view->direct_methods);
   override_listener(view->virtual_methods);
-  dexvm::bridge::ClearGuestClickListeners();
 }
 
 VObject* WrapCanvas(VMState& state, Canvas* native) {
@@ -3194,7 +3122,7 @@ VObject* WrapCanvas(VMState& state, Canvas* native) {
 // Activity.addContentView 覆盖层（AOSP decor content parent 左上叠放）：
 // traversal 后按窗口原点 measure/layout（内容树照常在其下）。
 bool LayoutAddedContentViews(VMState& state, VObject* activity, int32_t width, int32_t height) {
-  for (VObject* view : dexvm::runtime::AddedContentViews(activity)) {
+  for (VObject* view : dexvm::runtime::AddedContentViews(state, activity)) {
     if (view == nullptr) continue;
     ChildLp lp = ReadChildLp(view);
     Value margs[2] = {};
@@ -3344,7 +3272,7 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     state.ClearException();
     return false;
   }
-  dexvm::bridge::ClearGuestViewDraws();
+  state.guest.view_draws.clear();
   Canvas canvas(width, height);
   canvas.BeginFrame();  // 缝A：帧起点（命令流清零）
   VObject* cx = WrapCanvas(state, &canvas);
@@ -3360,15 +3288,16 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
   return true;
 }
 
-bool RunFirstFramePipeline(VMState& state, VObject* activity, dexvm::bridge::UIBridge* ui,
+bool RunFirstFramePipeline(VMState& state, VObject* activity,
+                           dexvm::render::RenderOutput* output,
                            int32_t width, int32_t height, const PhaseRunner& run_phase,
                            std::string* error) {
-  if (activity == nullptr || ui == nullptr || run_phase == nullptr) {
-    if (error != nullptr) *error = "firstFrame: null activity/ui/run_phase";
+  if (activity == nullptr || output == nullptr || run_phase == nullptr) {
+    if (error != nullptr) *error = "firstFrame: null activity/output/run_phase";
     return false;
   }
   // 19.6 首帧完成条件首项：launcher Activity RESUMED（驱动器在 onPostResume 后调入）。
-  ui->MarkCondition(dexvm::bridge::kActivityResumed);
+  output->MarkCondition(dexvm::render::kActivityResumed);
 
   VObject* content =
       reinterpret_cast<VObject*>(ViewRef(activity, "mContentView"));  // setContentView 落点
@@ -3392,11 +3321,11 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity, dexvm::bridge::UIB
   // 19.6：addView -> WindowManagerGlobal addView（Guest Window attached）
   step("window.attach", [&](std::string* reason) {
     (void)reason;
-    ui->MarkCondition(dexvm::bridge::kWindowAttached);
+    output->MarkCondition(dexvm::render::kWindowAttached);
     // AOSP ViewRootImpl：窗口 attach 后整树收到 onAttachedToWindow +
     // onWindowVisibilityChanged(VISIBLE)。自定义导航/Pager 常在此启动控制器
     // （知乎 BottomNav 的 onWindowVisibilityChanged 即此形态）；异常不失败首帧。
-    dexvm::runtime::SetGuestViewAttached(true);
+    dexvm::runtime::SetGuestViewAttached(state, true);
     if (content != nullptr) {
       dexvm::runtime::DispatchViewAttached(state, content, true);
     }
@@ -3449,24 +3378,25 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity, dexvm::bridge::UIB
       DumpViewSubtree(appbar != nullptr ? appbar : content, 0, &subtree_budget);
     }
 #endif
-    ui->MarkCondition(dexvm::bridge::kTraversalComplete);
+    output->MarkCondition(dexvm::render::kTraversalComplete);
     return true;
   });
   // 19.6：HWUI/RenderThread submit（render submitted）
   step("firstFrame.submit", [&](std::string* reason) {
     (void)reason;
-    ui->MarkCondition(dexvm::bridge::kRenderSubmitted);
+    output->MarkCondition(dexvm::render::kRenderSubmitted);
     return true;
   });
   // 19.6：桥轨 present（缝A/缝B）：draw 命令流 + View 树快照 -> PresentViewTree
   // （宿主物化器消费面；自绘位图轨已退役，桥轨是唯一 present 形制）。
   step("firstFrame.present", [&](std::string* reason) {
-    dexvm::bridge::ViewTreeExporterFn exporter = dexvm::bridge::GetViewTreeExporter();
+    dexvm::render::ViewTreeExporterFn exporter =
+        dexvm::render::GetViewTreeExporter();
     if (exporter == nullptr) {
       *reason = "view tree exporter not registered (link ui_bridge_protocol)";
       return false;
     }
-    if (!exporter(&state, content, width, height, ui)) {
+    if (!exporter(&state, content, width, height, output)) {
       *reason = "view tree export/present rejected";
       return false;
     }
@@ -3474,14 +3404,14 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity, dexvm::bridge::UIB
   });
   // 19.6：frame-present callback -> mark first guest frame
   step("firstFrame.marked", [&](std::string* reason) {
-    if (!ui->first_frame_marked()) {
+    if (!output->first_frame_marked()) {
       *reason = "first frame conditions incomplete";
       return false;
     }
     // AOSP ViewRootImpl.handleWindowFocusChanged：首帧后窗口获得焦点，
     // Activity/View 树收到 onWindowFocusChanged(true)，hasWindowFocus() 变真。
     // app 常以此为数据加载闸门（知乎 feed 链即此形态）；回调异常不失败首帧。
-    dexvm::runtime::SetGuestWindowFocused(true);
+    dexvm::runtime::SetGuestWindowFocused(state, true);
     Value focus_args[1] = {};
     focus_args[0].i = 1;
     Value focus_out{};

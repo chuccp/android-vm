@@ -41,13 +41,19 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
+#include "vm/virtual_invoke.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ==== M4.2 知乎考卷：runtime.dex 类覆盖的 VM 内建依赖面 =====================
 // 零壳适配：jre-excluded/VM 职责类按语义建面（AtomicInteger 的 Unsafe 原子面、
@@ -156,8 +162,9 @@ UnsafeArrayRef UnsafeArrayOf(const Value* args, size_t n) {
 bool UnsafeArrayRange(VMState& state, const UnsafeArrayRef& a, int64_t byte_off, size_t width,
                       bool* ok) {
   int64_t bytes = static_cast<int64_t>(a.arr->length) * a.elem_size;
-  if (byte_off < kArrayLogicalBase || byte_off > bytes ||
-      static_cast<int64_t>(width) > bytes - byte_off) {
+  int64_t relative = byte_off - kArrayLogicalBase;
+  if (relative < 0 || relative > bytes ||
+      static_cast<int64_t>(width) > bytes - relative) {
     state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;",
                    "Unsafe array access out of bounds");
     *ok = false;
@@ -497,6 +504,23 @@ Value UnsafeCompareAndExchangeObject(VMState& state, VObject* self, const Value*
 Value UnsafeFence(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)self; (void)args; (void)n; (void)ok;
   return Value{};
+}
+
+Value UnsafeUnalignedAccess(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  result.i = 1;
+  return result;
+}
+
+Value UnsafeUnalignedAccess0(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  return UnsafeUnalignedAccess(state, self, args, n, ok);
 }
 
 // 数组基址/步长（HotSpot 暴露面）：arrayBaseOffset = 元素区相对 field_data()
@@ -1169,29 +1193,7 @@ Value UnsafeThrowException(VMState& state, VObject* self, const Value* args, siz
 // 虚分发一次（泛函面 UnaryOperator/BinaryOperator.apply 再入解释器）
 bool CallVirtual(VMState& state, VObject* obj, const char* name, std::vector<std::string> params,
                  const char* ret, const Value* args, size_t n, Value* out) {
-  if (obj == nullptr || obj->klass == nullptr) {
-    state.ThrowNew("Ljava/lang/NullPointerException;", "call virtual on null");
-    return false;
-  }
-  VMethod probe;
-  probe.name = name;
-  probe.param_types = std::move(params);
-  probe.return_type = ret;
-  VMethod* m = obj->klass->FindInterfaceImpl(&probe);
-  if (m == nullptr) {
-    state.ThrowNew("Ljava/lang/NoSuchMethodError;", name);
-    return false;
-  }
-  std::vector<Value> full;
-  full.reserve(n + 1);
-  Value self_v{};
-  self_v.ref = obj;
-  full.push_back(self_v);
-  for (size_t i = 0; i < n; i++) full.push_back(args[i]);
-  Value r{};
-  if (!InvokeMethod(state, m, full.data(), full.size(), &r)) return false;
-  if (out != nullptr) *out = r;
-  return true;
+  return InvokeVirtualByName(state, obj, name, std::move(params), ret, args, n, out);
 }
 
 namespace {
@@ -1207,16 +1209,6 @@ void AtomicSet(VObject* self, ObjHeader* v) {
 
 // 窄/宽字段槽（8 字节槽；I/Z 低 4 字节，J 全 8 字节）
 }  // namespace
-int32_t GetIField(VObject* o, uint32_t off) {
-  uint64_t slot = 0;
-  std::memcpy(&slot, o->field_data() + off, sizeof(slot));
-  return static_cast<int32_t>(slot);
-}
-
-void SetIField(VObject* o, uint32_t off, int32_t v) {
-  uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(v));
-  std::memcpy(o->field_data() + off, &slot, sizeof(slot));
-}
 
 Value AtomicRefGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;

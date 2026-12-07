@@ -98,8 +98,8 @@ echo "wrote $FIXTURE_OUT/uri_resolver.apk"
 SOURCES=(
   "$CPP"/core/*.cc
   "$CPP/memory/heap.cc"
-  "$CPP/session/session.cc"
-  "$CPP/session/class_loader.cc"
+  "$CPP/apk_resources/session.cc"
+  "$CPP/classpath/loader_registry.cc"
   "$CPP/framework/lifecycle_driver.cc"
   "$CPP"/dex/*.cc
   "$CPP/tests/core/uri_resolver_smoke.cc"

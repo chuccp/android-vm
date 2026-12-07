@@ -3,6 +3,7 @@
 #include "core/framework_app_common.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // =====================================================================
 // ContentResolver CRUD 路由（§31.7 B 档：内建只留钩子；authority →
@@ -13,8 +14,6 @@ namespace dexvm::runtime {
 // "Unknown URI <uri>"（acquireProvider 无主抛面）。
 // =====================================================================
 
-std::map<std::string, VObject*> g_provider_instances;  // authority -> provider（GC 钉住）
-
 namespace {
 void RegisterProviderInstance(VMState& state, const std::string& authorities, VObject* provider) {
   if (provider == nullptr) return;
@@ -23,7 +22,7 @@ void RegisterProviderInstance(VMState& state, const std::string& authorities, VO
     size_t semi = authorities.find(';', start);
     std::string one =
         authorities.substr(start, semi == std::string::npos ? std::string::npos : semi - start);
-    if (!one.empty()) g_provider_instances[one] = provider;
+    if (!one.empty()) state.guest.provider_instances[one] = provider;
     if (semi == std::string::npos) break;
     start = semi + 1;
   }
@@ -40,8 +39,8 @@ std::string UriAuthKey(const UriParts& p) {
 // 家族口径："Unknown URI <uri>"）。
 VObject* ResolveProviderInstance(VMState& state, const std::string& display,
                                  const std::string& auth_utf8, bool* ok) {
-  auto it = g_provider_instances.find(auth_utf8);
-  if (it != g_provider_instances.end()) return it->second;
+  auto it = state.guest.provider_instances.find(auth_utf8);
+  if (it != state.guest.provider_instances.end()) return it->second;
   state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Unknown URI " + display);
   *ok = false;
   return nullptr;
@@ -315,11 +314,6 @@ Value CRQuery(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   VObject* provider = ResolveForUri(state, args, n, &resolved_ok);
   if (provider == nullptr) {
     if (state.HasPendingException()) state.ClearException();
-#if defined(__ANDROID__)
-    // TEMP DIAG: 安静探测路径（事后移除）
-    __android_log_print(ANDROID_LOG_INFO, "DexVmQuery", "quiet miss pending=%d",
-                        state.HasPendingException() ? 1 : 0);
-#endif
     *ok = true;
     return r;
   }
@@ -603,15 +597,13 @@ Value CPSelfCall4(VMState& state, VObject* self, const Value* args, size_t n, bo
 
 // ContentResolver 单例（AOSP ContextImpl.mResolver 每 Context 单例；VM 单
 // 服务桥口径——同 PM/PackageManager 单例语义）。
-VObject* g_content_resolver = nullptr;
-
 Value CtxGetContentResolver(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   (void)args;
   (void)n;
   *ok = true;
   Value r{};
-  if (g_content_resolver == nullptr) {
+  if (state.guest.content_resolver == nullptr) {
     VClass* k = state.linker->FindClass("Landroid/content/ContentResolver;");
     VObject* cr = k != nullptr ? state.linker->AllocObject(k) : nullptr;
     if (cr == nullptr) {
@@ -619,10 +611,10 @@ Value CtxGetContentResolver(VMState& state, VObject* self, const Value* args, si
       *ok = false;
       return r;
     }
-    g_content_resolver = cr;
+    state.guest.content_resolver = cr;
     if (state.heap != nullptr) state.heap->Pin(cr);
   }
-  r.ref = g_content_resolver;
+  r.ref = state.guest.content_resolver;
   return r;
 }
 
@@ -672,7 +664,7 @@ Value CPGetContext(VMState& state, VObject* self, const Value* args, size_t n, b
 //
 // 线程模型（用户确认）：① 执行按单线程 + 协程（当前验收路径）；② Looper 一律
 // 按线程身份 key 化——myLooper/prepare/Handler 默认绑定走 Thread*->Looper*
-// 身份查找（g_thread_looper），每个 Looper 独立 MessageQueue（无全局单例队列）；
+// 身份查找（GuestVmState.thread_looper），每个 Looper 独立 MessageQueue（无全局单例队列）；
 // HandlerThread = 新 GuestTask + 自己的 Looper（执行暂由单线程泵驱动）。
 // 动态线程（GuestTask 1:1、Carrier 池扩容）就绪：新线程=新身份键，语义不变。
 // =====================================================================
@@ -818,12 +810,48 @@ std::string ContextPackageName() {
   }
   return {};
 }
+
+std::string HostPrivateDataRoot() {
+  const std::string root = CtxDataRoot();
+  const size_t apps = root.find("/files/apps/");
+  return apps == std::string::npos ? std::string() : root.substr(0, apps);
+}
 }  // namespace
 
+bool GuestPathAllowed(const std::string& path) {
+  const std::string guest_root = CtxDataRoot();
+  if (!guest_root.empty() &&
+      (path == guest_root || path.rfind(guest_root + "/", 0) == 0)) {
+    return true;
+  }
+  const std::string root = HostPrivateDataRoot();
+  if (root.empty()) return true;
+  std::vector<std::string> aliases{root};
+  const size_t user = root.find("/data/user/0/");
+  if (user == 0) {
+    aliases.push_back("/data/data/" + root.substr(std::strlen("/data/user/0/")));
+  }
+  const size_t direct = root.find("/data/data/");
+  if (direct == 0) {
+    aliases.push_back("/data/user/0/" + root.substr(std::strlen("/data/data/")));
+  }
+  for (const std::string& alias : aliases) {
+    if (path == alias || path.rfind(alias + "/", 0) == 0) return false;
+  }
+  return true;
+}
+
 std::string GuestPathToHost(const std::string& path) {
+  if (!GuestPathAllowed(path)) return "/.dexvm-denied-host-path";
   const std::string package = ContextPackageName();
   if (package.empty()) return path;
   const std::string root = CtxDataRoot();
+  if (path == "/tmp" || path.rfind("/tmp/", 0) == 0) {
+    const std::string tmp = root + "/cache/tmp";
+    ::mkdir((root + "/cache").c_str(), 0700);
+    ::mkdir(tmp.c_str(), 0700);
+    return path == "/tmp" ? tmp : tmp + path.substr(4);
+  }
   for (const std::string& alias :
        {"/data/data/" + package, "/data/user/0/" + package}) {
     if (path == alias) return root;

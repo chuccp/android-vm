@@ -9,18 +9,17 @@
 #include <cstring>
 #include <string>
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
-#include "core/framework_builtins_internal.h"
+#include "core/framework_api/misc.h"
 #include "core/intrinsic.h"
 #include "core/sensor_bridge.h"
 #include "core/vm_types.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 namespace {
-
-VObject* g_sensor_manager = nullptr;
 
 // UTF-8 -> UTF-16（宿主描述串；非法字节替换，不抛）。
 std::u16string Utf8ToUtf16(const std::string& bytes) {
@@ -62,7 +61,7 @@ std::u16string Utf8ToUtf16(const std::string& bytes) {
 
 // SensorManager 单例（AOSP getSystemService(SENSOR_SERVICE) 缓存面同形）。
 VObject* AllocSensorManager(VMState& state) {
-  if (g_sensor_manager != nullptr) return g_sensor_manager;
+  if (state.guest.sensor_manager != nullptr) return state.guest.sensor_manager;
   bool lib_ok = true;
   VObject* obj = NewLibObject(state, "Landroid/hardware/SensorManager;", {}, nullptr, 0, &lib_ok);
   if (obj == nullptr) {
@@ -72,7 +71,7 @@ VObject* AllocSensorManager(VMState& state) {
     obj = state.linker->AllocObject(klass);
   }
   if (obj == nullptr) return nullptr;
-  g_sensor_manager = obj;
+  state.guest.sensor_manager = obj;
   if (state.heap != nullptr) state.heap->Pin(obj);  // 系统服务缓存即 GC 根
   return obj;
 }

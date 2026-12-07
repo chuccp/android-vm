@@ -1,0 +1,3930 @@
+#include "diagnostics/device_exam/device_exam_api.h"
+
+#include <dlfcn.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <zlib.h>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
+#include "bridge/bridge.h"
+#include "bridge/ui_bridge_input.h"
+#include "bridge/ui_bridge_protocol.h"
+#include "core/boot_network.h"
+#include "core/builtins.h"
+#include "core/builtins_api/activity_window.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/classloader.h"
+#include "core/builtins_api/exceptions.h"
+#include "core/builtins_api/io.h"
+#include "core/builtins_api/ref.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/system.h"
+#include "core/builtins_api/thread.h"
+#include "core/builtins_api/tls_bridge.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/class_linker.h"
+#include "core/framework_builtins.h"
+#include "core/framework_dialog.h"
+#include "core/gc.h"
+#include "core/interpreter.h"
+#include "core/intrinsic.h"
+#include "dex/dex_file.h"
+#include "diagnostics/progress_log.h"
+#include "framework/lifecycle_driver.h"
+#include "framework/render.h"
+#include "guest_jni/jni_env.h"
+#include "memory/heap.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
+#include "native_binding/native_manager.h"
+#include "nativevm/elf_image.h"
+#include "runtime_session/presentation_state.h"
+#include "runtime_session/guest_session.h"
+#include "runtime_session/session_state.h"
+
+namespace dexvm::runtime {
+void DispatchViewTreeGlobalLayout(VMState& state, VObject* root);
+bool DispatchViewTreePreDraw(VMState& state, VObject* root);
+bool TakeGuestLayoutRequest(VMState& state);
+}  // namespace dexvm::runtime
+
+namespace dexvm::diagnostics {
+
+namespace dexvm = ::dexvm;
+
+using LifecycleGuestRun = dexvm::session::GuestSessionRun;
+using StartingWindowInfo = dexvm::session::StartingWindowState;
+
+auto& g_session_state = dexvm::session::CurrentSessionState();
+
+bool DeviceLibraryLoader(const std::string& name, std::string* error);
+
+void ProgressAppend(const std::string& line) {
+  AppendProgress(line);
+}
+
+void ProgressClear() {
+  ClearProgress();
+}
+
+bool SessionWakePred(void* state) {
+  return dexvm::session::SessionWakePredicate(state);
+}
+
+// =====================================================================
+// M3 加固考卷设备化（nativeRunExam）：
+// exam_smoke 同款引导 + LifecycleDriver 驱动 + 逐 phase/缺口诊断；
+// System.loadLibrary 设备钩子接真实 loader（lib/<abi>/*.so 解压 ->
+// Guest ELF loader -> Guest CPU JNI_OnLoad -> RegisterNatives 生效）。
+// 报告：phase 序列、停点、缺口清单（分类+guest 栈）、native 库执行结果。
+// =====================================================================
+
+// ---- 最小 zip 索引 + 单 entry 解压（APK lib/<abi>/*.so 提取；
+//      格式同 apk_resources/session.cc：EOCD -> central directory -> local entry）----
+constexpr uint32_t kZipSigLocal = 0x04034b50;
+constexpr uint32_t kZipSigCentral = 0x02014b50;
+constexpr uint32_t kZipSigEocd = 0x06054b50;
+constexpr uint16_t kMethodStored = 0;
+constexpr uint16_t kMethodDeflate = 8;
+
+#if defined(__aarch64__)
+constexpr const char* kAbiDir = "lib/arm64-v8a/";
+#elif defined(__x86_64__)
+constexpr const char* kAbiDir = "lib/x86_64/";
+#elif defined(__arm__)
+constexpr const char* kAbiDir = "lib/armeabi-v7a/";
+#else
+constexpr const char* kAbiDir = "lib/x86/";
+#endif
+
+uint16_t Rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+uint32_t Rd32(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+}
+
+bool InflateRaw(const uint8_t* src, size_t src_len, size_t dst_len, std::vector<uint8_t>* out) {
+  out->resize(dst_len);
+  z_stream zs{};
+  zs.next_in = const_cast<Bytef*>(src);
+  zs.avail_in = static_cast<uInt>(src_len);
+  zs.next_out = out->data();
+  zs.avail_out = static_cast<uInt>(dst_len);
+  if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;  // raw deflate
+  int rc = inflate(&zs, Z_FINISH);
+  inflateEnd(&zs);
+  return rc == Z_STREAM_END && zs.total_out == dst_len;
+}
+
+bool FileExists(const std::string& path) {
+  struct stat st{};
+  return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+std::string DirName(const std::string& path) {
+  size_t slash = path.find_last_of('/');
+  if (slash == std::string::npos) return ".";
+  if (slash == 0) return "/";
+  return path.substr(0, slash);
+}
+
+std::string BaseName(const std::string& path) {
+  size_t slash = path.find_last_of('/');
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+struct ApkSoEntry {
+  std::string name;  // zip 内全名 "lib/<abi>/libX.so"
+  uint16_t method = 0;
+  uint32_t comp_size = 0;
+  uint32_t uncomp_size = 0;
+  uint32_t local_off = 0;
+};
+
+class ApkSoIndex {
+ public:
+  // 解析 central directory，收集 lib/<abi>/*.so（目标 ABI 与 VM 同架构）
+  bool Build(const std::string& apk_path, std::string* error) {
+    apk_path_ = apk_path;
+    entries_.clear();
+    abi_total_ = 0;
+    other_abi_ = 0;
+    FILE* f = std::fopen(apk_path.c_str(), "rb");
+    if (f == nullptr) {
+      *error = "cannot open apk: " + apk_path;
+      return false;
+    }
+    auto fail = [&](const std::string& e) {
+      std::fclose(f);
+      *error = e;
+      return false;
+    };
+    std::fseek(f, 0, SEEK_END);
+    long fsize = std::ftell(f);
+    if (fsize < 22) return fail("apk too small");
+    size_t tail = fsize >= 65557 ? 65557 : static_cast<size_t>(fsize);
+    std::fseek(f, fsize - static_cast<long>(tail), SEEK_SET);
+    std::vector<uint8_t> buf(tail);
+    if (std::fread(buf.data(), 1, tail, f) != tail) return fail("apk tail read failed");
+    // EOCD（注释最长 64K）：自尾部向前扫描
+    size_t eocd = std::string::npos;
+    for (size_t i = tail - 22 + 1; i-- > 0;) {
+      if (Rd32(buf.data() + i) == kZipSigEocd) {
+        eocd = i;
+        break;
+      }
+    }
+    if (eocd == std::string::npos) return fail("zip EOCD not found");
+    uint16_t count = Rd16(buf.data() + eocd + 10);
+    uint32_t cd_size = Rd32(buf.data() + eocd + 12);
+    uint32_t cd_off = Rd32(buf.data() + eocd + 16);
+    if (cd_size > 256u * 1024u * 1024u || static_cast<long>(cd_off) + cd_size > fsize) {
+      return fail("bad central directory bounds");
+    }
+    std::vector<uint8_t> cd(cd_size);
+    std::fseek(f, static_cast<long>(cd_off), SEEK_SET);
+    if (cd_size > 0 && std::fread(cd.data(), 1, cd_size, f) != cd_size) {
+      return fail("central directory read failed");
+    }
+    std::fclose(f);
+    size_t p = 0;
+    for (uint16_t i = 0; i < count && p + 46 <= cd.size(); i++) {
+      if (Rd32(cd.data() + p) != kZipSigCentral) return fail("bad central directory entry");
+      uint16_t name_len = Rd16(cd.data() + p + 28);
+      uint16_t extra_len = Rd16(cd.data() + p + 30);
+      uint16_t comment_len = Rd16(cd.data() + p + 32);
+      if (p + 46 + name_len > cd.size()) return fail("central name out of bounds");
+      std::string name(reinterpret_cast<const char*>(cd.data() + p + 46), name_len);
+      bool is_so = name.rfind("lib/", 0) == 0 && name.size() > 4 &&
+                   name.compare(name.size() - 3, 3, ".so") == 0;
+      if (is_so && name.rfind(kAbiDir, 0) == 0) {
+        ApkSoEntry e;
+        e.name = name;
+        e.method = Rd16(cd.data() + p + 10);
+        e.comp_size = Rd32(cd.data() + p + 20);
+        e.uncomp_size = Rd32(cd.data() + p + 24);
+        e.local_off = Rd32(cd.data() + p + 42);
+        entries_.push_back(std::move(e));
+        abi_total_ += entries_.back().uncomp_size;
+      } else if (is_so) {
+        other_abi_++;
+      }
+      p += 46u + name_len + extra_len + comment_len;
+    }
+    return true;
+  }
+
+  const ApkSoEntry* Find(const std::string& base_name) const {
+    for (const auto& e : entries_) {
+      if (BaseName(e.name) == base_name) return &e;
+    }
+    return nullptr;
+  }
+
+  // 解出单 entry 到 dest（stored 直拷 / deflate 经 zlib raw）
+  bool ExtractTo(const ApkSoEntry& e, const std::string& dest, std::string* error) const {
+    FILE* f = std::fopen(apk_path_.c_str(), "rb");
+    if (f == nullptr) {
+      *error = "cannot reopen apk";
+      return false;
+    }
+    auto fail = [&](const std::string& msg) {
+      std::fclose(f);
+      *error = msg;
+      return false;
+    };
+    uint8_t lh[30];
+    std::fseek(f, static_cast<long>(e.local_off), SEEK_SET);
+    if (std::fread(lh, 1, 30, f) != 30) return fail("local header read failed");
+    if (Rd32(lh) != kZipSigLocal) return fail("bad local header sig");
+    uint32_t data_off = e.local_off + 30u + Rd16(lh + 26) + Rd16(lh + 28);
+    if (e.comp_size > 512u * 1024u * 1024u) return fail("entry too large");
+    std::vector<uint8_t> comp(e.comp_size);
+    std::fseek(f, static_cast<long>(data_off), SEEK_SET);
+    if (e.comp_size > 0 && std::fread(comp.data(), 1, e.comp_size, f) != e.comp_size) {
+      return fail("entry data read failed");
+    }
+    std::fclose(f);
+    std::vector<uint8_t> out;
+    if (e.method == kMethodStored) {
+      out = std::move(comp);
+    } else if (e.method == kMethodDeflate) {
+      if (!InflateRaw(comp.data(), comp.size(), e.uncomp_size, &out)) return fail("inflate failed");
+    } else {
+      return fail("unsupported zip method " + std::to_string(e.method));
+    }
+    if (out.size() != e.uncomp_size) return fail("size mismatch after decompress");
+    FILE* o = std::fopen(dest.c_str(), "wb");
+    if (o == nullptr) return fail("cannot write " + dest);
+    if (std::fwrite(out.data(), 1, out.size(), o) != out.size()) {
+      std::fclose(o);
+      return fail("short write " + dest);
+    }
+    std::fclose(o);
+    return true;
+  }
+
+  const std::vector<ApkSoEntry>& entries() const { return entries_; }
+  uint64_t abi_total_bytes() const { return abi_total_; }
+  int other_abi_count() const { return other_abi_; }
+
+ private:
+  std::string apk_path_;
+  std::vector<ApkSoEntry> entries_;
+  uint64_t abi_total_ = 0;
+  int other_abi_ = 0;
+};
+
+// ---- 设备 System.loadLibrary 真 loader（builtins.h LibraryLoader 落点）----
+// 名 -> nativeLibDir/<name>（缺则从 APK lib/<abi>/ 提取）-> NativeManager
+// LoadGuestNativeLibrary（Guest ELF -> JNI_OnLoad -> RegisterNatives 生效）。
+struct LibLoadRecord {
+  std::string name;    // 请求名（libX.so 或路径）
+  std::string path;    // 解析到的 .so 路径
+  std::string extract; // 提取说明
+  bool ok = false;
+  std::string detail;  // Guest Native VM / JNI_OnLoad 结果或错误
+};
+
+struct ExamDeviceContext {
+  dexvm::jni::JavaVMExt* vm = nullptr;
+  dexvm::jni::JNIEnvExt* env = nullptr;
+  dexvm::runtime::VMState* state = nullptr;
+  dexvm::runtime::VObject* app_loader = nullptr;
+  ApkSoIndex so_index;
+  std::string native_lib_dir;
+  std::vector<LibLoadRecord> log;
+  // JNI 面包屑（诊断）：FindClass/Get*ID/字段/字符串面调用轨迹（尾部 40 条入报告）
+  std::vector<std::string> jni_trace;
+  size_t jni_trace_calls = 0;  // 总笔数（环形队列丢尾前的全部调用计数）
+  // VM 语义面补全单例（ContextImpl/PackageManager/PackageInfo/ApplicationInfo）
+  dexvm::runtime::VObject* system_context = nullptr;
+  dexvm::runtime::VObject* package_manager = nullptr;
+  dexvm::runtime::VObject* package_info = nullptr;
+  dexvm::runtime::VObject* application_info = nullptr;
+  dexvm::runtime::VObject* package_name_str = nullptr;
+  dexvm::runtime::VObject* external_storage = nullptr;  // java.io.File("/storage/emulated/0")
+};
+
+// NativeRunExam 生命周期内有效（M3 单线程；结束后解除）
+ExamDeviceContext* g_exam = nullptr;
+
+void TraceAdd(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void TraceAdd(const char* fmt, ...) {
+  if (g_exam == nullptr) return;
+  g_exam->jni_trace_calls++;  // 总笔数（环形队列只留尾部；区分"循环仍在跑"与陈旧尾迹）
+  if (g_exam->jni_trace.size() >= 512) {
+    g_exam->jni_trace.erase(g_exam->jni_trace.begin(), g_exam->jni_trace.begin() + 128);
+  }
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n > 0) g_exam->jni_trace.push_back(std::string(buf, static_cast<size_t>(n)));
+}
+
+// ---- JNI 诊断面包屑：包装 guest JNIEnv 函数表（转发原实现 + 记录调用/结果）----
+// 目的：JNI_OnLoad 真实执行的缺口归因（哪次 FindClass/GetFieldID/GetStringUTFChars
+// 返回 NULL 导致 guest native 崩溃——诊断面，不改 jni_env 语义）。
+const JNINativeInterface* g_orig_table = nullptr;
+JNINativeInterface g_trace_table;
+
+jclass JNICALL T_FindClass(JNIEnv* env, const char* name) {
+  jclass r = g_orig_table->FindClass(env, name);
+  TraceAdd("FindClass(%s) -> %p", name != nullptr ? name : "(null)", (void*)r);
+  return r;
+}
+jmethodID JNICALL T_GetMethodID(JNIEnv* env, jclass c, const char* name, const char* sig) {
+  jmethodID r = g_orig_table->GetMethodID(env, c, name, sig);
+  TraceAdd("GetMethodID(%p, %s, %s) -> %p", (void*)c, name != nullptr ? name : "(null)",
+           sig != nullptr ? sig : "(null)", (void*)r);
+  return r;
+}
+jmethodID JNICALL T_GetStaticMethodID(JNIEnv* env, jclass c, const char* name, const char* sig) {
+  jmethodID r = g_orig_table->GetStaticMethodID(env, c, name, sig);
+  TraceAdd("GetStaticMethodID(%p, %s, %s) -> %p", (void*)c, name != nullptr ? name : "(null)",
+           sig != nullptr ? sig : "(null)", (void*)r);
+  return r;
+}
+jfieldID JNICALL T_GetFieldID(JNIEnv* env, jclass c, const char* name, const char* sig) {
+  jfieldID r = g_orig_table->GetFieldID(env, c, name, sig);
+  TraceAdd("GetFieldID(%p, %s, %s) -> %p", (void*)c, name != nullptr ? name : "(null)",
+           sig != nullptr ? sig : "(null)", (void*)r);
+  return r;
+}
+jfieldID JNICALL T_GetStaticFieldID(JNIEnv* env, jclass c, const char* name, const char* sig) {
+  jfieldID r = g_orig_table->GetStaticFieldID(env, c, name, sig);
+  TraceAdd("GetStaticFieldID(%p, %s, %s) -> %p", (void*)c, name != nullptr ? name : "(null)",
+           sig != nullptr ? sig : "(null)", (void*)r);
+  return r;
+}
+jobject JNICALL T_GetObjectField(JNIEnv* env, jobject o, jfieldID f) {
+  jobject r = g_orig_table->GetObjectField(env, o, f);
+  TraceAdd("GetObjectField(%p, fid=%p) -> %p", (void*)o, (void*)f, (void*)r);
+  return r;
+}
+jobject JNICALL T_GetStaticObjectField(JNIEnv* env, jclass c, jfieldID f) {
+  jobject r = g_orig_table->GetStaticObjectField(env, c, f);
+  TraceAdd("GetStaticObjectField(%p, fid=%p) -> %p", (void*)c, (void*)f, (void*)r);
+  return r;
+}
+const char* JNICALL T_GetStringUTFChars(JNIEnv* env, jstring s, jboolean* is_copy) {
+  const char* r = g_orig_table->GetStringUTFChars(env, s, is_copy);
+  std::string preview;
+  if (r != nullptr) {
+    preview = std::string(r, strnlen(r, 120));
+  } else if (s != nullptr) {
+    preview = static_cast<dexvm::runtime::VString*>(
+                  reinterpret_cast<dexvm::runtime::ObjHeader*>(s))
+                  ->ToModifiedUtf8();
+    if (preview.size() > 120) preview = preview.substr(0, 120);
+    preview = "\"" + preview + "\" -> NULL";
+  } else {
+    preview = "(str=null)";
+  }
+  TraceAdd("GetStringUTFChars(%p) -> %p %s", (void*)s, (void*)r,
+           r != nullptr ? ("\"" + preview + "\"").c_str() : preview.c_str());
+  return r;
+}
+jobject JNICALL T_CallObjectMethod(JNIEnv* env, jobject o, jmethodID m, ...) {
+  va_list ap;
+  va_start(ap, m);
+  jobject r = g_orig_table->CallObjectMethodV(env, o, m, ap);
+  va_end(ap);
+  TraceAdd("CallObjectMethod(%p, mid=%p) -> %p", (void*)o, (void*)m, (void*)r);
+  return r;
+}
+jobject JNICALL T_CallObjectMethodV(JNIEnv* env, jobject o, jmethodID m, va_list ap) {
+  jobject r = g_orig_table->CallObjectMethodV(env, o, m, ap);
+  TraceAdd("CallObjectMethodV(%p, mid=%p) -> %p", (void*)o, (void*)m, (void*)r);
+  return r;
+}
+jobject JNICALL T_CallStaticObjectMethod(JNIEnv* env, jclass c, jmethodID m, ...) {
+  va_list ap;
+  va_start(ap, m);
+  jobject r = g_orig_table->CallStaticObjectMethodV(env, c, m, ap);
+  va_end(ap);
+  TraceAdd("CallStaticObjectMethod(%p, mid=%p) -> %p", (void*)c, (void*)m, (void*)r);
+  return r;
+}
+jobject JNICALL T_CallStaticObjectMethodV(JNIEnv* env, jclass c, jmethodID m, va_list ap) {
+  jobject r = g_orig_table->CallStaticObjectMethodV(env, c, m, ap);
+  TraceAdd("CallStaticObjectMethodV(%p, mid=%p) -> %p", (void*)c, (void*)m, (void*)r);
+  return r;
+}
+void JNICALL T_CallStaticVoidMethod(JNIEnv* env, jclass c, jmethodID m, ...) {
+  va_list ap;
+  va_start(ap, m);
+  g_orig_table->CallStaticVoidMethodV(env, c, m, ap);
+  va_end(ap);
+  TraceAdd("CallStaticVoidMethod(%p, mid=%p)", (void*)c, (void*)m);
+}
+void JNICALL T_CallStaticVoidMethodV(JNIEnv* env, jclass c, jmethodID m, va_list ap) {
+  g_orig_table->CallStaticVoidMethodV(env, c, m, ap);
+  TraceAdd("CallStaticVoidMethodV(%p, mid=%p)", (void*)c, (void*)m);
+}
+void JNICALL T_CallVoidMethod(JNIEnv* env, jobject o, jmethodID m, ...) {
+  va_list ap;
+  va_start(ap, m);
+  g_orig_table->CallVoidMethodV(env, o, m, ap);
+  va_end(ap);
+  TraceAdd("CallVoidMethod(%p, mid=%p)", (void*)o, (void*)m);
+}
+void JNICALL T_CallVoidMethodV(JNIEnv* env, jobject o, jmethodID m, va_list ap) {
+  g_orig_table->CallVoidMethodV(env, o, m, ap);
+  TraceAdd("CallVoidMethodV(%p, mid=%p)", (void*)o, (void*)m);
+}
+
+// 挂接诊断面（InitJNIEnvExt 之后调用一次；拷表换槽，原表转发）
+void InstallJniTrace(dexvm::jni::JNIEnvExt* env) {
+  if (env == nullptr || env->functions == nullptr || g_orig_table != nullptr) return;
+  g_orig_table = env->functions;
+  g_trace_table = *g_orig_table;
+  g_trace_table.FindClass = T_FindClass;
+  g_trace_table.GetMethodID = T_GetMethodID;
+  g_trace_table.GetStaticMethodID = T_GetStaticMethodID;
+  g_trace_table.GetFieldID = T_GetFieldID;
+  g_trace_table.GetStaticFieldID = T_GetStaticFieldID;
+  g_trace_table.GetObjectField = T_GetObjectField;
+  g_trace_table.GetStaticObjectField = T_GetStaticObjectField;
+  g_trace_table.GetStringUTFChars = T_GetStringUTFChars;
+  g_trace_table.CallObjectMethod = T_CallObjectMethod;
+  g_trace_table.CallObjectMethodV = T_CallObjectMethodV;
+  g_trace_table.CallStaticObjectMethod = T_CallStaticObjectMethod;
+  g_trace_table.CallStaticObjectMethodV = T_CallStaticObjectMethodV;
+  g_trace_table.CallStaticVoidMethod = T_CallStaticVoidMethod;
+  g_trace_table.CallStaticVoidMethodV = T_CallStaticVoidMethodV;
+  g_trace_table.CallVoidMethod = T_CallVoidMethod;
+  g_trace_table.CallVoidMethodV = T_CallVoidMethodV;
+  env->functions = &g_trace_table;
+}
+
+// ---- guest native 崩溃护栏（JNI_OnLoad 真实执行的 SIGSEGV 等记录为缺口，不丢报告）----
+// 只包住 loader 调用（guest native 是真实执行、可崩的）；VM 自身崩溃不吞（诚实）。
+// 诊断位型（可归因）：siginfo_t 的 si_code/si_addr + ucontext PC/SP 记入报告
+// （"unknown signal" -> "SEGV_ACCERR @ 0x…" 形态）。jmp_buf 栈化：嵌套
+// CrashGuard（loadLibrary 钩子在 guest 执行护栏内）不再互相覆写 jmp_buf/清 armed。
+sigjmp_buf g_crash_guard_stack[4];
+volatile sig_atomic_t g_crash_depth = 0;  // 嵌套深度（栈顶 = depth-1）
+volatile sig_atomic_t g_crash_guard_armed = 0;
+volatile sig_atomic_t g_crash_sig = 0;
+volatile sig_atomic_t g_crash_si_code = 0;
+volatile unsigned long long g_crash_fault_addr = 0;
+volatile unsigned long long g_crash_pc = 0;
+volatile unsigned long long g_crash_sp = 0;
+volatile unsigned long long g_crash_fp = 0;
+// 崩溃点栈顶摘要（64 字 @ SP）+ fp-0x10 两槽（ScanRangeWords 形参溢出槽 =
+// 被扫区间 base/bytes——区间归因位型）。信号处理器内只做定长 memcpy 读。
+volatile unsigned long long g_crash_stack[8] = {};
+volatile unsigned long long g_crash_fparea[2] = {};
+
+extern "C" void ExamCrashHandler(int sig, siginfo_t* si, void* uc) {
+  if (!g_crash_guard_armed || g_crash_depth <= 0) {
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+    return;
+  }
+  g_crash_guard_armed = 0;
+  g_crash_sig = sig;
+  g_crash_si_code = si != nullptr ? si->si_code : 0;
+  g_crash_fault_addr =
+      si != nullptr ? reinterpret_cast<unsigned long long>(si->si_addr) : 0ull;
+  // 崩溃瞬间 PC/SP/FP（ucontext；各平台寄存器布局差异按宏分流，取不到置 0）
+  unsigned long long pc = 0, sp = 0, fp = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (uc != nullptr) {
+    auto* m = static_cast<ucontext_t*>(uc)->uc_mcontext;
+    pc = static_cast<unsigned long long>(m->__ss.__pc);
+    sp = static_cast<unsigned long long>(m->__ss.__sp);
+    fp = static_cast<unsigned long long>(m->__ss.__fp);
+  }
+#elif defined(__APPLE__) && defined(__x86_64__)
+  if (uc != nullptr) {
+    auto* m = static_cast<ucontext_t*>(uc)->uc_mcontext;
+    pc = static_cast<unsigned long long>(m->__ss.__rip);
+    sp = static_cast<unsigned long long>(m->__ss.__rsp);
+    fp = static_cast<unsigned long long>(m->__ss.__rbp);
+  }
+#elif defined(__linux__) && defined(__aarch64__)
+  if (uc != nullptr) {
+    auto* m = &static_cast<ucontext_t*>(uc)->uc_mcontext;
+    pc = static_cast<unsigned long long>(m->pc);
+    sp = static_cast<unsigned long long>(m->sp);
+    fp = static_cast<unsigned long long>(m->regs[29]);  // x29
+  }
+#elif defined(__linux__) && defined(__x86_64__)
+  if (uc != nullptr) {
+    auto* m = &static_cast<ucontext_t*>(uc)->uc_mcontext;
+    pc = static_cast<unsigned long long>(m->gregs[REG_RIP]);
+    sp = static_cast<unsigned long long>(m->gregs[REG_RSP]);
+    fp = static_cast<unsigned long long>(m->gregs[REG_RBP]);
+  }
+#endif
+  g_crash_pc = pc;
+  g_crash_sp = sp;
+  g_crash_fp = fp;
+  // 栈顶摘要 + fp 形参溢出槽（区间归因位型）：SP 处为被中断帧的活跃栈，
+  // 映射可读（fault 地址在他处）——定长 memcpy 读安全。fault 距 SP/FP 过近
+  // （栈溢出类）则跳过读（防处理期内二次故障）。
+  unsigned long long fa = g_crash_fault_addr;
+  bool sp_safe = sp != 0 && (sp > fa ? sp - fa : fa - sp) > 0x10000ull;
+  bool fp_safe = fp > 0x10000ull && (fp > fa ? fp - fa : fa - fp) > 0x10000ull;
+  if (sp_safe) {
+    std::memcpy(const_cast<unsigned long long*>(g_crash_stack), reinterpret_cast<const void*>(sp),
+                sizeof(g_crash_stack));
+  }
+  if (fp_safe) {
+    std::memcpy(const_cast<unsigned long long*>(g_crash_fparea),
+                reinterpret_cast<const void*>(fp - 0x10), sizeof(g_crash_fparea));
+  }
+  siglongjmp(g_crash_guard_stack[g_crash_depth - 1], 1);
+}
+
+namespace {
+
+// 信号/码名（可归因位型）：SEGV_ACCERR / BUS_ADRERR / ILL_ILLOPC / FPE_INTDIV ...
+const char* CrashCodeName(int sig, int code) {
+  if (sig == SIGSEGV) {
+    switch (code) {
+      case SEGV_MAPERR: return "SEGV_MAPERR";
+      case SEGV_ACCERR: return "SEGV_ACCERR";
+#ifdef SEGV_BNDERR
+      case SEGV_BNDERR: return "SEGV_BNDERR";
+#endif
+#ifdef SEGV_PKUERR
+      case SEGV_PKUERR: return "SEGV_PKUERR";
+#endif
+      default: break;
+    }
+  } else if (sig == SIGBUS) {
+    switch (code) {
+      case BUS_ADRALN: return "BUS_ADRALN";
+      case BUS_ADRERR: return "BUS_ADRERR";
+      case BUS_OBJERR: return "BUS_OBJERR";
+      default: break;
+    }
+  } else if (sig == SIGILL) {
+    switch (code) {
+      case ILL_ILLOPC: return "ILL_ILLOPC";
+      case ILL_ILLOPN: return "ILL_ILLOPN";
+      case ILL_ILLADR: return "ILL_ILLADR";
+      case ILL_ILLTRP: return "ILL_ILLTRP";
+      default: break;
+    }
+  } else if (sig == SIGFPE) {
+    switch (code) {
+      case FPE_INTDIV: return "FPE_INTDIV";
+      case FPE_INTOVF: return "FPE_INTOVF";
+      default: break;
+    }
+  }
+  return nullptr;
+}
+
+std::string HexAddr(unsigned long long v) {
+  char b[24];
+  std::snprintf(b, sizeof(b), "0x%llx", v);
+  return b;
+}
+
+// 崩溃诊断串（siglongjmp 后调用）："SEGV_ACCERR @ 0x…（sig/si_code/pc/sp/fp 位型
+// + 栈顶摘要 + fp 形参溢出槽——被扫区间 base/bytes 归因）"
+std::string CrashDetailString() {
+  int sig = g_crash_sig;
+  int code = g_crash_si_code;
+  const char* name = CrashCodeName(sig, code);
+  std::string s = name != nullptr ? name : ("signal " + std::to_string(sig));
+  s += " @ " + HexAddr(g_crash_fault_addr);
+  s += " (sig=" + std::to_string(sig);
+  s += " si_code=" + std::to_string(code);
+  s += " pc=" + HexAddr(g_crash_pc);
+  s += " sp=" + HexAddr(g_crash_sp);
+  s += " fp=" + HexAddr(g_crash_fp);
+  s += " fp[-2..-1]=" + HexAddr(g_crash_fparea[0]) + "," + HexAddr(g_crash_fparea[1]);
+  // crash pc 所属模块（dladdr；guest .so / libdexvm.so 归因）
+  Dl_info info{};
+  if (::dladdr(reinterpret_cast<void*>(g_crash_pc), &info) != 0 && info.dli_fname != nullptr) {
+    s += " module=" + std::string(info.dli_fname);
+    unsigned long long off =
+        g_crash_pc - reinterpret_cast<unsigned long long>(info.dli_fbase);
+    s += "+" + HexAddr(off);
+  }
+  s += " stack:";
+  for (unsigned long long w : g_crash_stack) s += " " + HexAddr(w);
+  s += ")";
+  return s;
+}
+
+}  // namespace
+
+class CrashGuard {
+ public:
+  CrashGuard() {
+    g_crash_sig = 0;
+    g_crash_si_code = 0;
+    g_crash_fault_addr = 0;
+    g_crash_pc = 0;
+    g_crash_sp = 0;
+    // 信号备用栈（SA_ONSTACK）：guest 递归栈溢出也可捕获（无备用栈时溢出
+    // 信号在已溢出的栈上投递 -> 处理器二次故障 -> sigchain 回落 SIG_DFL）。
+    static char altstack[256 * 1024];
+    stack_t ss{};
+    ss.ss_sp = altstack;
+    ss.ss_size = sizeof(altstack);
+    ss.ss_flags = 0;
+    ::sigaltstack(&ss, nullptr);
+    struct sigaction sa{};
+    sa.sa_sigaction = ExamCrashHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+    for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) {
+      ::sigaction(s, &sa, &old_[count_++]);
+    }
+  }
+  ~CrashGuard() {
+    // 仅最外层析构清 armed（嵌套：内层 loadLibrary 护栏析构不得缴掉外层）
+    if (g_crash_depth == 0) g_crash_guard_armed = 0;
+    for (int i = 0; i < count_; i++) {
+      ::sigaction(kSigs[i], &old_[i], nullptr);
+    }
+  }
+  // true = 正常返回；false = 捕获崩溃（位型诊断记入 error：SEGV_ACCERR @ 0x…）
+  bool Run(const std::function<bool(std::string*)>& fn, std::string* error) {
+    if (g_crash_depth >= 4) {
+      return fn(error);  // 嵌套超深：直通（最外层护栏兜底）
+    }
+    const int depth = g_crash_depth;
+    g_crash_depth = depth + 1;
+    if (sigsetjmp(g_crash_guard_stack[depth], 1) != 0) {
+      g_crash_depth = depth;
+      if (error != nullptr && error->empty()) {
+        *error = "guest native crash: " + CrashDetailString();
+      }
+      return false;
+    }
+    g_crash_guard_armed = 1;
+    bool ok = fn(error);
+    if (depth == 0) g_crash_guard_armed = 0;
+    g_crash_depth = depth;
+    return ok;
+  }
+
+ private:
+  static constexpr int kSigs[4] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
+  struct sigaction old_[4] = {};
+  int count_ = 0;
+};
+
+// ---- APK 签名证书提取（PackageManager.getPackageInfo(GET_SIGNATURES) 语义：
+//      APK Signature Scheme v2/v3 签名块 -> 首个 signer 证书 DER）----
+bool ExtractApkSigningCert(const std::string& apk_path, std::vector<uint8_t>* cert,
+                           std::string* error) {
+  FILE* f = std::fopen(apk_path.c_str(), "rb");
+  if (f == nullptr) {
+    *error = "cannot open apk";
+    return false;
+  }
+  auto fail = [&](const std::string& m) {
+    std::fclose(f);
+    *error = m;
+    return false;
+  };
+  std::fseek(f, 0, SEEK_END);
+  long fsize = std::ftell(f);
+  if (fsize < 64) return fail("apk too small");
+  size_t tail = fsize >= 65557 ? 65557 : static_cast<size_t>(fsize);
+  std::fseek(f, fsize - static_cast<long>(tail), SEEK_SET);
+  std::vector<uint8_t> buf(tail);
+  if (std::fread(buf.data(), 1, tail, f) != tail) return fail("tail read failed");
+  size_t eocd = std::string::npos;
+  for (size_t i = tail - 22 + 1; i-- > 0;) {
+    if (Rd32(buf.data() + i) == kZipSigEocd) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd == std::string::npos) return fail("EOCD not found");
+  uint32_t cd_off = Rd32(buf.data() + eocd + 16);
+  // 签名块尾部：size(8) + magic(16) 紧贴 central directory 之前
+  if (cd_off < 24) return fail("no signing block");
+  uint8_t trailer[24];
+  std::fseek(f, static_cast<long>(cd_off) - 24, SEEK_SET);
+  if (std::fread(trailer, 1, 24, f) != 24) return fail("signing trailer read failed");
+  if (std::memcmp(trailer + 8, "APK Sig Block 42", 16) != 0) {
+    return fail("no APK signing block (v2/v3)；v1 META-INF 证书解析后置");
+  }
+  uint64_t size_value = 0;
+  std::memcpy(&size_value, trailer, 8);
+  if (size_value < 24 || size_value > 64u * 1024u * 1024u) return fail("bad signing block size");
+  uint64_t start = cd_off - (size_value + 8);
+  std::vector<uint8_t> blk(static_cast<size_t>(size_value) + 8);
+  std::fseek(f, static_cast<long>(start), SEEK_SET);
+  if (std::fread(blk.data(), 1, blk.size(), f) != blk.size()) return fail("signing block read failed");
+  std::fclose(f);
+  // [size(8)][pairs][size(8)][magic(16)]：pair = len(8) id(4) value
+  size_t off = 8;
+  size_t end = blk.size() - 24;
+  while (off + 12 <= end) {
+    uint64_t pair_len = 0;
+    std::memcpy(&pair_len, blk.data() + off, 8);
+    if (pair_len < 4 || off + 8 + pair_len > end) break;
+    uint32_t id = Rd32(blk.data() + off + 8);
+    if (id == 0x7109871a || id == 0xf05368c0 || id == 0x1b93ad61) {  // v2/v3/v3.1
+      const uint8_t* v = blk.data() + off + 12;
+      size_t vlen = static_cast<size_t>(pair_len) - 4;
+      // signers[0].signed_data.certificates[0]（全 length-prefixed）
+      auto u32 = [&](size_t o) -> uint32_t {
+        uint32_t x = 0;
+        if (o + 4 <= vlen) std::memcpy(&x, v + o, 4);
+        return x;
+      };
+      size_t sd_len = u32(8);
+      const uint8_t* sd = v + 12;
+      if (12 + sd_len > vlen) return fail("bad signer signed_data");
+      uint32_t dig_len = u32(0);  // signed_data 内偏移 0
+      std::memcpy(&dig_len, sd, 4);
+      size_t certs_off = 4 + dig_len;
+      uint32_t certs_len = 0;
+      std::memcpy(&certs_len, sd + certs_off, 4);
+      size_t c_off = certs_off + 4;
+      size_t certs_end = c_off + certs_len;
+      if (certs_end > sd_len) return fail("bad certificates region");
+      if (c_off + 4 <= certs_end) {
+        uint32_t clen = 0;
+        std::memcpy(&clen, sd + c_off, 4);
+        if (c_off + 4 + clen <= certs_end) {
+          cert->assign(sd + c_off + 4, sd + c_off + 4 + clen);
+          return true;
+        }
+      }
+      return fail("no certificate in signer");
+    }
+    off += 8 + static_cast<size_t>(pair_len);
+  }
+  return fail("no v2/v3 signer found");
+}
+
+// ---- VM 语义面补全（M3 设备考卷引导面）：标准 Android framework API + 虚拟身份 ----
+// 归因（jni trace）：壳链 JNI_OnLoad 语义需求为
+//   ActivityThread.getSystemContext() -> ContextImpl.getPackageManager() ->
+//   PackageManager.getPackageInfo(pkg, flags) -> PackageInfo.applicationInfo ->
+//   ApplicationInfo.sourceDir/dataDir。
+// 全部为标准 Android framework API 面（零壳特判）；身份/路径取真实布局：
+// sourceDir=考卷 APK 路径、dataDir/nativeLibDir=宿主 files 布局、包名=manifest 身份
+// （docs 29.2① 虚拟身份）。规范落点为 core/framework_builtins（M3 文件约束下在
+// 设备考卷引导面注册，报告如实记录补全项）。
+namespace semface {
+
+using dexvm::runtime::ObjHeader;
+using dexvm::runtime::ToIntrinsicSlot;
+using dexvm::runtime::VArray;
+using dexvm::runtime::Value;
+using dexvm::runtime::VClass;
+
+// ActivityInfo 注册表（类名 dot -> 实例；getActivityInfo 查询 + applicationInfo
+// 装配回填——单例就绪在 Complete 后段，故表置于命名空间级）
+static std::map<std::string, dexvm::runtime::VObject*> s_activity_registry;
+static std::map<std::string, dexvm::runtime::VObject*> s_service_registry;
+static dexvm::runtime::VObject* s_launcher_activity = nullptr;
+using dexvm::runtime::VObject;
+using dexvm::runtime::VMState;
+using dexvm::runtime::VString;
+
+VObject* MakeResolveInfo(VMState& state, VObject* activity, VObject* service);
+VObject* ResolveActivityInfo(VObject* intent);
+VObject* ResolveServiceInfo(VObject* intent);
+
+constexpr uint32_t kPublic = 0x1;
+constexpr uint32_t kStatic = 0x8;
+
+// 8 字节槽实例字段（builtin 布局约定，同 framework_builtins AddInstanceField）
+void AddField(VClass* k, const char* name, const char* type, uint32_t byte_off) {
+  dexvm::runtime::VField f;
+  f.declaring = k;
+  f.name = name;
+  f.type_descriptor = type;
+  f.access_flags = 0x2;  // private（读写经 JNI/VM 字段面）
+  f.offset = byte_off;
+  f.is_static = false;
+  k->instance_fields.push_back(std::move(f));
+}
+
+// 方法骨架 + intrinsic 槽位（同 framework_builtins AddIntrinsicMethod 形态）
+void AddIntrinsic(VClass* k, const char* name, std::vector<std::string> params,
+                  const char* ret, uint32_t access, dexvm::runtime::IntrinsicFn fn) {
+  // 同签名已存在（ApplyApiStubs 先登记的 ReturnNull/NoOp 补桩）时以真实实现
+  // 覆盖：查找按方法表顺序命中第一条，追加会留下补桩优先的死实现
+  // （PackageManager.getPackagesForUid 返回 null 的根因）。
+  for (std::vector<dexvm::runtime::VMethod>* list :
+       {&k->direct_methods, &k->virtual_methods}) {
+    for (auto& m : *list) {
+      if (m.name == name && m.param_types == params && m.return_type == ret) {
+        m.declaring = k;
+        m.access_flags = access;
+        m.code = nullptr;
+        m.native_fn = ToIntrinsicSlot(fn);
+        return;
+      }
+    }
+  }
+  dexvm::runtime::VMethod m;
+  m.declaring = k;
+  m.name = name;
+  m.param_types = std::move(params);
+  m.return_type = ret;
+  std::string shorty;
+  shorty.push_back(ret[0] == 'L' || ret[0] == '[' ? 'L' : ret[0]);
+  for (const auto& p : m.param_types) {
+    shorty.push_back(p[0] == 'L' || p[0] == '[' ? 'L' : p[0]);
+  }
+  m.shorty = shorty;
+  m.access_flags = access;
+  m.code = nullptr;
+  m.native_fn = ToIntrinsicSlot(fn);
+  k->direct_methods.push_back(std::move(m));
+}
+
+VObject* AllocStr(dexvm::runtime::ClassLinker* linker, const std::string& s) {
+  std::u16string u(s.begin(), s.end());
+  return reinterpret_cast<VObject*>(linker->AllocString(u));
+}
+
+// java.io.File 实例（guest runtime.dex 类）：直写 path 字段（AOSP File.path），
+// 供 Environment.get{Data,DownloadCache}Directory 等路径投影面复用。
+VObject* MakeGuestFile(dexvm::runtime::VMState& state, const char* path) {
+  VClass* file_cls = state.linker->FindClass("Ljava/io/File;");
+  if (file_cls == nullptr) return nullptr;
+  VObject* file = state.linker->AllocObject(file_cls);
+  if (file == nullptr) return nullptr;
+  ObjHeader* path_str = reinterpret_cast<ObjHeader*>(AllocStr(state.linker, path));
+  for (VClass* k = file_cls; k != nullptr; k = k->super_class) {
+    for (const auto& f : k->instance_fields) {
+      if (f.name == "path") {
+        std::memcpy(file->field_data() + f.offset, &path_str, sizeof(path_str));
+        return file;
+      }
+    }
+  }
+  return file;  // 无 path 字段：仍返回裸对象（getPath 等调用面兜底）
+}
+
+void SetRef(VObject* o, uint32_t byte_off, ObjHeader* v) {
+  std::memcpy(o->field_data() + byte_off, &v, sizeof(v));
+}
+
+// ---- intrinsics（单例经 g_exam；真实身份/路径）----
+Value I_GetSystemContext(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  Value r{};
+  r.ref = g_exam != nullptr ? g_exam->system_context : nullptr;
+  if (r.ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "getSystemContext: no context");
+    *ok = false;
+  }
+  return r;
+}
+Value I_GetPackageManager(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  Value r{};
+  r.ref = g_exam != nullptr ? g_exam->package_manager : nullptr;
+  if (r.ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "getPackageManager: no pm");
+    *ok = false;
+  }
+  return r;
+}
+// PackageInfo.getLongVersionCode()（API 28+；versionCode 真值投影）
+Value I_GetLongVersionCode(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+  (void)state;
+  *ok = true;
+  Value r{};
+  int32_t code = 0;
+  if (self != nullptr && self->klass != nullptr) {
+    for (VClass* k = self->klass; k != nullptr; k = k->super_class) {
+      for (auto& f : k->instance_fields) {
+        if (f.name == "versionCode") {
+          std::memcpy(&code, self->field_data() + f.offset, sizeof(code));
+          break;
+        }
+      }
+    }
+  }
+  r.l = code;
+  return r;
+}
+
+// ApplicationInfo.loadLabel(PackageManager)：应用标签投影（包名；宿主 UI 显示
+// 面同源）。lib 无图标解码面，loadIcon/loadLogo 返回 null（调用方走默认图标）。
+Value I_LoadLabel(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+  (void)state;
+  *ok = true;
+  Value r{};
+  if (self != nullptr) {
+    std::memcpy(&r.ref, self->field_data() + 0, sizeof(r.ref));  // packageName @0
+  }
+  return r;
+}
+Value I_ReturnNullRef(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  (void)state;
+  *ok = true;
+  return Value{};
+}
+
+// PackageManager.getPackagesForUid(int)：当前安装的考卷包（单包）
+Value I_GetPackagesForUid(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  VClass* arr_cls = state.linker->FindClass("[Ljava/lang/String;");
+  VArray* arr = arr_cls != nullptr ? state.linker->AllocArray(arr_cls, 1) : nullptr;
+  if (arr == nullptr) {
+    ThrowOOM(state, "getPackagesForUid");
+    *ok = false;
+    return r;
+  }
+  ObjHeader* name = g_exam != nullptr ? g_exam->package_name_str : nullptr;
+  if (name != nullptr) {
+    std::memcpy(arr->data(), &name, sizeof(name));
+  } else {
+    ObjHeader* nullv = nullptr;
+    std::memcpy(arr->data(), &nullv, sizeof(nullv));
+  }
+  r.ref = arr;
+  return r;
+}
+
+VObject* AllocGuestList(VMState& state, bool* ok) {
+  VClass* list_class = state.linker->FindClass("Ljava/util/ArrayList;");
+  if (list_class == nullptr || !state.linker->InitializeClass(list_class, &state)) {
+    state.ThrowNew("Ljava/lang/InternalError;", "ArrayList unavailable");
+    *ok = false;
+    return nullptr;
+  }
+  VObject* list = state.linker->AllocObject(list_class);
+  if (list == nullptr) {
+    ThrowOOM(state, "PackageManager result list");
+    *ok = false;
+    return nullptr;
+  }
+  Value ignored{};
+  if (!dexvm::runtime::InvokeVirtualNamed(
+          state, list, "<init>", {}, "V", nullptr, 0, &ignored)) {
+    *ok = false;
+    return nullptr;
+  }
+  return list;
+}
+
+Value I_GetInstalledPackages(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  VObject* list = AllocGuestList(state, ok);
+  if (list == nullptr) return Value{};
+  if (g_exam != nullptr && g_exam->package_info != nullptr) {
+    Value item{};
+    item.ref = g_exam->package_info;
+    Value ignored{};
+    if (!dexvm::runtime::InvokeVirtualNamed(
+            state, list, "add", {"Ljava/lang/Object;"}, "Z",
+            &item, 1, &ignored)) {
+      *ok = false;
+      return Value{};
+    }
+  }
+  Value result{};
+  result.ref = list;
+  return result;
+}
+
+Value I_GetInstalledApplications(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  VObject* list = AllocGuestList(state, ok);
+  if (list == nullptr) return Value{};
+  if (g_exam != nullptr && g_exam->application_info != nullptr) {
+    Value item{};
+    item.ref = g_exam->application_info;
+    Value ignored{};
+    if (!dexvm::runtime::InvokeVirtualNamed(
+            state, list, "add", {"Ljava/lang/Object;"}, "Z",
+            &item, 1, &ignored)) {
+      *ok = false;
+      return Value{};
+    }
+  }
+  Value result{};
+  result.ref = list;
+  return result;
+}
+
+Value I_GetPackageGids(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  VClass* array_class =
+      state.linker->FindArrayClass(state.linker->PrimitiveClass('I'));
+  VArray* values =
+      array_class != nullptr ? state.linker->AllocArray(array_class, 1) : nullptr;
+  if (values == nullptr) {
+    ThrowOOM(state, "getPackageGids");
+    *ok = false;
+    return result;
+  }
+  const uint64_t gid = static_cast<uint32_t>(::getgid());
+  std::memcpy(values->data(), &gid, sizeof(gid));
+  result.ref = values;
+  return result;
+}
+
+Value I_GetNameForUid(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value result{};
+  const int32_t uid =
+      n == 0 ? -1 : static_cast<int32_t>(args[0].i);
+  if (uid == static_cast<int32_t>(::getuid()) &&
+      g_exam != nullptr) {
+    result.ref = g_exam->package_name_str;
+  }
+  return result;
+}
+
+Value I_QueryIntentActivities(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value result{};
+  VObject* list = AllocGuestList(state, ok);
+  if (list == nullptr) return result;
+  VObject* intent =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  VObject* activity = ResolveActivityInfo(intent);
+  if (activity != nullptr) {
+    VObject* resolved = MakeResolveInfo(state, activity, nullptr);
+    if (resolved != nullptr) {
+      Value item{};
+      item.ref = reinterpret_cast<ObjHeader*>(resolved);
+      Value ignored{};
+      if (!dexvm::runtime::InvokeVirtualNamed(
+              state, list, "add", {"Ljava/lang/Object;"}, "Z",
+              &item, 1, &ignored)) {
+        *ok = false;
+        return result;
+      }
+    }
+  }
+  result.ref = reinterpret_cast<ObjHeader*>(list);
+  return result;
+}
+
+Value I_QueryBroadcastReceivers(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  result.ref = AllocGuestList(state, ok);
+  return result;
+}
+
+Value I_GetCallingUidOrThrow(
+    VMState&, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  result.i = static_cast<int32_t>(::getuid());
+  return result;
+}
+
+VObject* MakeResolveInfo(VMState& state, VObject* activity, VObject* service) {
+  VClass* klass = state.linker->FindClass("Landroid/content/pm/ResolveInfo;");
+  VObject* info = klass != nullptr ? state.linker->AllocObject(klass) : nullptr;
+  if (info == nullptr) return nullptr;
+  std::memset(info->field_data(), 0, 16);
+  SetRef(info, 0, reinterpret_cast<ObjHeader*>(activity));
+  SetRef(info, 8, reinterpret_cast<ObjHeader*>(service));
+  return info;
+}
+
+std::string IntentComponentClass(VObject* intent) {
+  if (intent == nullptr) return {};
+  for (VClass* k = intent->klass; k != nullptr; k = k->super_class) {
+    for (const dexvm::runtime::VField& field : k->instance_fields) {
+      if (field.name != "mComponentClass") continue;
+      ObjHeader* value = nullptr;
+      std::memcpy(&value, intent->field_data() + field.offset, sizeof(value));
+      return value != nullptr
+                 ? static_cast<VString*>(value)->ToModifiedUtf8()
+                 : std::string();
+    }
+  }
+  return {};
+}
+
+VObject* ResolveActivityInfo(VObject* intent) {
+  const std::string component = IntentComponentClass(intent);
+  if (!component.empty()) {
+    auto found = s_activity_registry.find(component);
+    if (found != s_activity_registry.end()) return found->second;
+    return nullptr;
+  }
+  if (s_launcher_activity != nullptr) return s_launcher_activity;
+  return s_activity_registry.empty()
+             ? nullptr
+             : s_activity_registry.begin()->second;
+}
+
+VObject* ResolveServiceInfo(VObject* intent) {
+  const std::string component = IntentComponentClass(intent);
+  if (!component.empty()) {
+    auto found = s_service_registry.find(component);
+    return found != s_service_registry.end() ? found->second : nullptr;
+  }
+  return s_service_registry.empty()
+             ? nullptr
+             : s_service_registry.begin()->second;
+}
+
+Value I_ResolveActivity(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value result{};
+  VObject* intent =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  VObject* activity = ResolveActivityInfo(intent);
+  if (activity != nullptr) {
+    result.ref = MakeResolveInfo(state, activity, nullptr);
+  }
+  return result;
+}
+
+Value I_ResolveService(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value result{};
+  VObject* intent =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  VObject* service = ResolveServiceInfo(intent);
+  if (service != nullptr) {
+    result.ref = MakeResolveInfo(state, nullptr, service);
+  }
+  return result;
+}
+
+Value I_GetPackageInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  Value r{};
+  r.ref = g_exam != nullptr ? g_exam->package_info : nullptr;
+  if (r.ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "getPackageInfo: no info");
+    *ok = false;
+  }
+  return r;
+}
+Value I_GetPackageName(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  Value r{};
+  r.ref = g_exam != nullptr ? g_exam->package_name_str : nullptr;
+  if (r.ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "getPackageName: no name");
+    *ok = false;
+  }
+  return r;
+}
+Value I_GetApplicationInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  Value r{};
+  r.ref = g_exam != nullptr ? g_exam->application_info : nullptr;
+  if (r.ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "getApplicationInfo: no info");
+    *ok = false;
+  }
+  return r;
+}
+Value I_GetExternalStorageDir(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  Value r{};
+  r.ref = g_exam != nullptr ? g_exam->external_storage : nullptr;
+  if (r.ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "getExternalStorageDirectory: none");
+    *ok = false;
+  }
+  return r;
+}
+// android.os.Environment.getExternalStorageState()：外部存储挂载态投影。
+// 实测账户初始化链（T_AccountManagerInit -> CloudIDHelper）以本方法为可用性
+// 判据；缺失时 NoSuchMethodError 使账户体系停在 currentAccount=null，进而
+// 阻断 Zonfig 配置拉取与首页内容。设备存储恒为 mounted（AOSP 语义）。
+Value I_GetExternalStorageState(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(std::u16string(u"mounted")));
+  return r;
+}
+// Environment.getDataDirectory()/getDownloadCacheDirectory()：设备数据区投影
+//（CloudID 设备信息采集链消费；缺失时账号初始化在 currentAccount=null 处停摆）。
+Value I_GetDataDirectory(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.ref = reinterpret_cast<ObjHeader*>(MakeGuestFile(state, "/data"));
+  return r;
+}
+Value I_GetDownloadCacheDirectory(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.ref = reinterpret_cast<ObjHeader*>(MakeGuestFile(state, "/data/cache"));
+  return r;
+}
+Value I_GetExternalStorageStateFile(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  return I_GetExternalStorageState(state, nullptr, nullptr, 0, ok);
+}
+// Environment.getExternalStoragePublicDirectory(String type)：外部存储公共目录
+// 投影（/storage/emulated/0/<type>；宿主真实外部存储根）。
+Value I_GetExternalStoragePublicDirectory(VMState& state, VObject*, const Value* args, size_t n,
+                                          bool* ok) {
+  *ok = true;
+  Value r{};
+  std::string path = "/storage/emulated/0";
+  if (n >= 1 && args[0].ref != nullptr) {
+    std::string dir = reinterpret_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+    if (!dir.empty()) path += "/" + dir;
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(MakeGuestFile(state, path.c_str()));
+  return r;
+}
+Value I_IsExternalStorageEmulated(VMState&, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.i = 1;
+  return r;
+}
+Value I_IsExternalStorageRemovable(VMState&, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.i = 0;
+  return r;
+}
+// android.os.StatFs：设备存储统计面（CloudID 设备信息采集链消费）。实例字段
+// 槽：path@0、blockCount@8、blockSize@16、availBlocks@24、freeBlocks@32。
+// statvfs 失败按 AOSP 语义给零值（不抛，调用方只做容量展示/判空）。
+uint64_t StatFsSlot(VObject* self, uint32_t off) {
+  uint64_t v = 0;
+  if (self != nullptr) std::memcpy(&v, self->field_data() + off, sizeof(v));
+  return v;
+}
+Value I_StatFsInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (self == nullptr || n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "StatFs(path)");
+    *ok = false;
+    return r;
+  }
+  std::string path = reinterpret_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  struct statvfs st{};
+  uint64_t bc = 0, bs = 0, ab = 0, fb = 0;
+  if (::statvfs(path.c_str(), &st) == 0) {
+    bs = st.f_frsize != 0 ? static_cast<uint64_t>(st.f_frsize)
+                          : static_cast<uint64_t>(st.f_bsize);
+    bc = static_cast<uint64_t>(st.f_blocks);
+    ab = static_cast<uint64_t>(st.f_bavail);
+    fb = static_cast<uint64_t>(st.f_bfree);
+  }
+  ObjHeader* path_ref = args[0].ref;
+  std::memcpy(self->field_data() + 0, &path_ref, sizeof(path_ref));
+  std::memcpy(self->field_data() + 8, &bc, sizeof(bc));
+  std::memcpy(self->field_data() + 16, &bs, sizeof(bs));
+  std::memcpy(self->field_data() + 24, &ab, sizeof(ab));
+  std::memcpy(self->field_data() + 32, &fb, sizeof(fb));
+  return r;
+}
+Value I_StatFsBlockCount(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.i = static_cast<int32_t>(StatFsSlot(self, 8));
+  return r;
+}
+Value I_StatFsBlockCountLong(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.l = static_cast<int64_t>(StatFsSlot(self, 8));
+  return r;
+}
+Value I_StatFsBlockSize(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.i = static_cast<int32_t>(StatFsSlot(self, 16));
+  return r;
+}
+Value I_StatFsBlockSizeLong(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.l = static_cast<int64_t>(StatFsSlot(self, 16));
+  return r;
+}
+Value I_StatFsAvailableBlocks(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.i = static_cast<int32_t>(StatFsSlot(self, 24));
+  return r;
+}
+Value I_StatFsAvailableBlocksLong(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.l = static_cast<int64_t>(StatFsSlot(self, 24));
+  return r;
+}
+Value I_StatFsFreeBlocks(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.i = static_cast<int32_t>(StatFsSlot(self, 32));
+  return r;
+}
+Value I_StatFsFreeBlocksLong(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.l = static_cast<int64_t>(StatFsSlot(self, 32));
+  return r;
+}
+Value I_StatFsTotalBytes(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.l = static_cast<int64_t>(StatFsSlot(self, 8) * StatFsSlot(self, 16));
+  return r;
+}
+Value I_StatFsAvailableBytes(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.l = static_cast<int64_t>(StatFsSlot(self, 24) * StatFsSlot(self, 16));
+  return r;
+}
+Value I_StatFsFreeBytes(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.l = static_cast<int64_t>(StatFsSlot(self, 32) * StatFsSlot(self, 16));
+  return r;
+}
+Value I_SignatureToByteArray(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+  Value r{};
+  if (self == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Signature.toByteArray on null");
+    *ok = false;
+    return r;
+  }
+  ObjHeader* arr = nullptr;
+  std::memcpy(&arr, self->field_data() + 0, sizeof(arr));  // mSignature @0
+  r.ref = arr;
+  return r;
+}
+Value I_SigningHasMultipleSigners(VMState&, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  return r;  // single APK signing identity
+}
+Value I_SigningApkContentsSigners(VMState& state, VObject* self, const Value*, size_t,
+                                  bool* ok) {
+  Value r{};
+  *ok = true;
+  if (self == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "SigningInfo is null");
+    *ok = false;
+    return r;
+  }
+  ObjHeader* signatures = nullptr;
+  std::memcpy(&signatures, self->field_data(), sizeof(signatures));
+  r.ref = signatures;
+  return r;
+}
+
+// 补全面注册 + 单例就绪。added：报告用补全清单。manifest = 值投影源
+// （versionCode/versionName、ApplicationInfo.metaData 真值 = <meta-data> AXML 投影）。
+void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linker,
+              const dexvm::apk::ManifestInfo& mi, const std::string& source_dir,
+              const std::string& data_dir, const std::string& native_lib_dir,
+              std::vector<std::string>* added) {
+  const std::string& package_name = mi.package_name;
+  const int32_t target_sdk = mi.target_sdk;
+  VClass* object = linker->FindClass("Ljava/lang/Object;");
+  VClass* context = linker->FindClass("Landroid/content/Context;");
+  VClass* class_mirror = linker->FindClass("Ljava/lang/Class;");
+  if (object == nullptr || context == nullptr) return;
+
+  // Context 文件/存储面数据根（AOSP app data dir 语义；设备考语境 = 宿主 app
+  // files 目录投影，与 ApplicationInfo.dataDir 同一落点——路径自洽）。
+  dexvm::runtime::SetContextDataDir(data_dir);
+  added->push_back("value Context data dir = " + data_dir);
+  // 主题面：<application android:theme> 优先，其次 launcher Activity 的 theme
+  {
+    int32_t theme = mi.application_theme;
+    if (theme == 0 && !mi.launcher_activity.empty()) {
+      for (const auto& ae : mi.activities) {
+        std::string n = ae.name;
+        if (!n.empty() && n[0] == '.') n = package_name + n;
+        if (n == mi.launcher_activity) {
+          theme = ae.theme;
+          break;
+        }
+      }
+    }
+    dexvm::runtime::SetAppThemeResId(theme);
+    {
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "app theme resId = 0x%08x", theme);
+      ProgressAppend(std::string("value ") + buf);
+      added->push_back(std::string("value ") + buf);
+    }
+  }
+
+  auto make = [&](const char* desc, VClass* super, uint32_t extra) -> VClass* {
+    void* mem = linker->heap()->Alloc(sizeof(VClass));
+    if (mem == nullptr) return nullptr;
+    VClass* k = new (mem) VClass();
+    k->descriptor = desc;
+    k->super_class = super;
+    k->status = dexvm::runtime::ClassStatus::kInitialized;
+    k->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + extra;
+    k->klass = class_mirror;
+    linker->RegisterBuiltinClass(k);
+    added->push_back(std::string("class ") + desc);
+    return k;
+  };
+
+  // android.content.pm.ApplicationInfo（String 身份/路径面，docs 29.2①；
+  // targetSdkVersion = manifest 真实 targetSdk 投影；metaData = <meta-data> 投影槽；
+  // flags = manifest 投影位（AOSP ApplicationInfo.FLAG_* 同值））
+  VClass* ai = make("Landroid/content/pm/ApplicationInfo;", object, 144);
+  if (ai != nullptr) {
+    AddField(ai, "packageName", "Ljava/lang/String;", 0);
+    AddField(ai, "sourceDir", "Ljava/lang/String;", 8);
+    AddField(ai, "publicSourceDir", "Ljava/lang/String;", 16);
+    AddField(ai, "dataDir", "Ljava/lang/String;", 24);
+    AddField(ai, "nativeLibraryDir", "Ljava/lang/String;", 32);
+    AddField(ai, "targetSdkVersion", "I", 40);
+    AddField(ai, "metaData", "Landroid/os/Bundle;", 48);
+    AddField(ai, "flags", "I", 56);
+    AddField(ai, "minSdkVersion", "I", 64);
+    AddField(ai, "uid", "I", 72);
+    AddField(ai, "labelRes", "I", 80);
+    // React Native SoLoader 初始化读 split 路径数组（单 APK 安装为 null；
+    // 字段缺失会抛 NoSuchFieldError，中断 RN 引擎预初始化）。
+    AddField(ai, "splitSourceDirs", "[Ljava/lang/String;", 88);
+    AddField(ai, "splitPublicSourceDirs", "[Ljava/lang/String;", 96);
+    AddField(ai, "splitNames", "[Ljava/lang/String;", 104);
+    AddField(ai, "sharedLibraryFiles", "[Ljava/lang/String;", 112);
+    AddField(ai, "processName", "Ljava/lang/String;", 120);
+    AddField(ai, "enabled", "Z", 128);
+    AddField(ai, "deviceProtectedDataDir", "Ljava/lang/String;", 136);
+    AddIntrinsic(ai, "loadLabel", {"Landroid/content/pm/PackageManager;"},
+                 "Ljava/lang/CharSequence;", kPublic, I_LoadLabel);
+    AddIntrinsic(ai, "loadIcon", {"Landroid/content/pm/PackageManager;"},
+                 "Landroid/graphics/drawable/Drawable;", kPublic, I_ReturnNullRef);
+    AddIntrinsic(ai, "loadLogo", {"Landroid/content/pm/PackageManager;"},
+                 "Landroid/graphics/drawable/Drawable;", kPublic, I_ReturnNullRef);
+    added->push_back("method ApplicationInfo.{loadLabel,loadIcon,loadLogo}");
+    added->push_back("field ApplicationInfo.{packageName,sourceDir,publicSourceDir,dataDir,"
+                     "nativeLibraryDir,targetSdkVersion,metaData,flags}");
+  }
+  // android.content.pm.PackageInfo（versionCode/versionName = manifest 真值投影，
+  // zonfig 请求构造链消费面）
+  VClass* pi = make("Landroid/content/pm/PackageInfo;", object, 80);
+  if (pi != nullptr) {
+    AddField(pi, "packageName", "Ljava/lang/String;", 0);
+    AddField(pi, "applicationInfo", "Landroid/content/pm/ApplicationInfo;", 8);
+    AddField(pi, "signatures", "[Landroid/content/pm/Signature;", 16);
+    AddField(pi, "versionName", "Ljava/lang/String;", 24);
+    AddField(pi, "versionCode", "I", 32);
+    AddField(pi, "requestedPermissions", "[Ljava/lang/String;", 40);
+    AddField(pi, "lastUpdateTime", "J", 48);
+    AddField(pi, "firstInstallTime", "J", 56);
+    AddField(pi, "providers", "[Landroid/content/pm/ProviderInfo;", 64);
+    AddField(pi, "signingInfo", "Landroid/content/pm/SigningInfo;", 72);
+    AddIntrinsic(pi, "getLongVersionCode", {}, "J", kPublic, I_GetLongVersionCode);
+    added->push_back("field PackageInfo.{packageName,applicationInfo,signatures,versionName,"
+                     "versionCode}");
+    added->push_back("method PackageInfo.getLongVersionCode()");
+  }
+  // android.content.pm.Signature（包签名证书面：真实 APK 签名块证书）
+  VClass* sig_cls = make("Landroid/content/pm/Signature;", object, 8);
+  if (sig_cls != nullptr) {
+    AddField(sig_cls, "mSignature", "[B", 0);
+    AddIntrinsic(sig_cls, "toByteArray", {}, "[B", kPublic, I_SignatureToByteArray);
+    added->push_back("method Signature.toByteArray()");
+  }
+  VClass* signing_info = make("Landroid/content/pm/SigningInfo;", object, 8);
+  if (signing_info != nullptr) {
+    AddField(signing_info, "mSignatures", "[Landroid/content/pm/Signature;", 0);
+    AddIntrinsic(signing_info, "hasMultipleSigners", {}, "Z", kPublic,
+                 I_SigningHasMultipleSigners);
+    AddIntrinsic(signing_info, "getApkContentsSigners",
+                 {}, "[Landroid/content/pm/Signature;", kPublic,
+                 I_SigningApkContentsSigners);
+    AddIntrinsic(signing_info, "getSigningCertificateHistory",
+                 {}, "[Landroid/content/pm/Signature;", kPublic,
+                 I_SigningApkContentsSigners);
+    added->push_back(
+        "method SigningInfo.{hasMultipleSigners,getApkContentsSigners,"
+        "getSigningCertificateHistory}");
+  }
+  // android.content.pm.PackageManager（framework 内建已有类面：resolveContentProvider/
+  // getResourcesForApplication；此处补身份查询面 getPackageInfo/getApplicationInfo。
+  // 已注册则复用（不重复登记类——同名双 VClass 会静默换布局，builtin 断言红线））
+  VClass* pm = linker->FindClass("Landroid/content/pm/PackageManager;");
+  if (pm == nullptr) pm = make("Landroid/content/pm/PackageManager;", object, 0);
+  if (pm != nullptr) {
+    VClass* resolve_info =
+        make("Landroid/content/pm/ResolveInfo;", object, 16);
+    if (resolve_info != nullptr) {
+      AddField(resolve_info, "activityInfo",
+               "Landroid/content/pm/ActivityInfo;", 0);
+      AddField(resolve_info, "serviceInfo",
+               "Landroid/content/pm/ServiceInfo;", 8);
+      added->push_back(
+          "field ResolveInfo.{activityInfo,serviceInfo}");
+    }
+    AddIntrinsic(pm, "getPackageInfo",
+                 {"Ljava/lang/String;", "I"}, "Landroid/content/pm/PackageInfo;", kPublic,
+                 I_GetPackageInfo);
+    AddIntrinsic(pm, "getPackagesForUid", {"I"}, "[Ljava/lang/String;", kPublic, I_GetPackagesForUid);
+    AddIntrinsic(pm, "getNameForUid", {"I"}, "Ljava/lang/String;", kPublic,
+                 I_GetNameForUid);
+    AddIntrinsic(pm, "getInstalledPackages", {"I"}, "Ljava/util/List;", kPublic,
+                 I_GetInstalledPackages);
+    AddIntrinsic(pm, "getInstalledPackages",
+                 {"Landroid/content/pm/PackageManager$PackageInfoFlags;"},
+                 "Ljava/util/List;", kPublic, I_GetInstalledPackages);
+    AddIntrinsic(pm, "getInstalledApplications", {"I"}, "Ljava/util/List;",
+                 kPublic, I_GetInstalledApplications);
+    AddIntrinsic(pm, "getInstalledApplications",
+                 {"Landroid/content/pm/PackageManager$ApplicationInfoFlags;"},
+                 "Ljava/util/List;", kPublic, I_GetInstalledApplications);
+    AddIntrinsic(pm, "getPackageGids",
+                 {"Ljava/lang/String;", "I"}, "[I", kPublic,
+                 I_GetPackageGids);
+    AddIntrinsic(pm, "getPackageGids", {"Ljava/lang/String;"}, "[I", kPublic,
+                 I_GetPackageGids);
+    AddIntrinsic(pm, "queryIntentActivities",
+                 {"Landroid/content/Intent;", "I"}, "Ljava/util/List;",
+                 kPublic, I_QueryIntentActivities);
+    AddIntrinsic(pm, "queryIntentActivities",
+                 {"Landroid/content/Intent;",
+                  "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
+                 "Ljava/util/List;", kPublic, I_QueryIntentActivities);
+    AddIntrinsic(pm, "queryBroadcastReceivers",
+                 {"Landroid/content/Intent;", "I"}, "Ljava/util/List;",
+                 kPublic, I_QueryBroadcastReceivers);
+    AddIntrinsic(pm, "queryBroadcastReceivers",
+                 {"Landroid/content/Intent;",
+                  "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
+                 "Ljava/util/List;", kPublic, I_QueryBroadcastReceivers);
+    AddIntrinsic(pm, "resolveActivity",
+                 {"Landroid/content/Intent;", "I"},
+                 "Landroid/content/pm/ResolveInfo;", kPublic,
+                 I_ResolveActivity);
+    AddIntrinsic(pm, "resolveActivity",
+                 {"Landroid/content/Intent;",
+                  "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
+                 "Landroid/content/pm/ResolveInfo;", kPublic,
+                 I_ResolveActivity);
+    AddIntrinsic(pm, "resolveService",
+                 {"Landroid/content/Intent;", "I"},
+                 "Landroid/content/pm/ResolveInfo;", kPublic,
+                 I_ResolveService);
+    AddIntrinsic(pm, "resolveService",
+                 {"Landroid/content/Intent;",
+                  "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
+                 "Landroid/content/pm/ResolveInfo;", kPublic,
+                 I_ResolveService);
+    AddIntrinsic(pm, "getApplicationInfo",
+                 {"Ljava/lang/String;", "I"}, "Landroid/content/pm/ApplicationInfo;", kPublic,
+                 I_GetApplicationInfo);
+    added->push_back("method PackageManager.{getPackageInfo,getApplicationInfo}(String,int)");
+  }
+  // android.app.ContextImpl（AOSP：ContextImpl extends Context）
+  VClass* ci = make("Landroid/app/ContextImpl;", context, 16);
+  if (ci != nullptr) {
+    AddIntrinsic(ci, "getPackageManager", {}, "Landroid/content/pm/PackageManager;", kPublic,
+                 I_GetPackageManager);
+    AddIntrinsic(ci, "getPackageName", {}, "Ljava/lang/String;", kPublic, I_GetPackageName);
+    AddIntrinsic(ci, "getApplicationInfo", {}, "Landroid/content/pm/ApplicationInfo;", kPublic,
+                 I_GetApplicationInfo);
+    added->push_back("method ContextImpl.{getPackageManager,getPackageName,getApplicationInfo}");
+  }
+  VClass* binder = linker->FindClass("Landroid/os/Binder;");
+  if (binder != nullptr) {
+    AddIntrinsic(binder, "getCallingUidOrThrow", {}, "I", kPublic | kStatic,
+                 I_GetCallingUidOrThrow);
+    added->push_back("method Binder.getCallingUidOrThrow()");
+  }
+  // ActivityThread.getSystemContext()（补到既有 framework 内建类上）
+  VClass* at = linker->FindClass("Landroid/app/ActivityThread;");
+  if (at != nullptr) {
+    AddIntrinsic(at, "getSystemContext", {}, "Landroid/app/ContextImpl;", kPublic,
+                 I_GetSystemContext);
+    added->push_back("method ActivityThread.getSystemContext()");
+  }
+  // android.os.Environment.getExternalStorageDirectory()（标准 API：外部存储根）
+  VClass* env_cls = make("Landroid/os/Environment;", object, 0);
+  if (env_cls != nullptr) {
+    // AOSP Environment 公开常量（目录名/MEDIA_* 挂载态；业务码直读静态字段）
+    auto add_env_str = [&](const char* name, const char* value) {
+      dexvm::runtime::VField f;
+      f.declaring = env_cls;
+      f.name = name;
+      f.type_descriptor = "Ljava/lang/String;";
+      f.access_flags = kPublic | kStatic;
+      f.offset = static_cast<uint32_t>(env_cls->static_storage.size());
+      f.is_static = true;
+      env_cls->static_fields.push_back(std::move(f));
+      env_cls->static_storage.push_back(Value{});
+      env_cls->static_storage.back().ref =
+          reinterpret_cast<ObjHeader*>(AllocStr(linker, value));
+    };
+    add_env_str("MEDIA_MOUNTED", "mounted");
+    add_env_str("MEDIA_UNMOUNTED", "unmounted");
+    add_env_str("MEDIA_REMOVED", "removed");
+    add_env_str("MEDIA_BAD_REMOVAL", "bad_removal");
+    add_env_str("MEDIA_CHECKING", "checking");
+    add_env_str("DIRECTORY_MUSIC", "Music");
+    add_env_str("DIRECTORY_PODCASTS", "Podcasts");
+    add_env_str("DIRECTORY_RINGTONES", "Ringtones");
+    add_env_str("DIRECTORY_ALARMS", "Alarms");
+    add_env_str("DIRECTORY_NOTIFICATIONS", "Notifications");
+    add_env_str("DIRECTORY_PICTURES", "Pictures");
+    add_env_str("DIRECTORY_MOVIES", "Movies");
+    add_env_str("DIRECTORY_DOWNLOADS", "Download");
+    add_env_str("DIRECTORY_DCIM", "DCIM");
+    add_env_str("DIRECTORY_DOCUMENTS", "Documents");
+    AddIntrinsic(env_cls, "getExternalStorageDirectory", {}, "Ljava/io/File;", kStatic,
+                 I_GetExternalStorageDir);
+    AddIntrinsic(env_cls, "getExternalStoragePublicDirectory", {"Ljava/lang/String;"},
+                 "Ljava/io/File;", kStatic, I_GetExternalStoragePublicDirectory);
+    added->push_back("field Environment.{DIRECTORY_*,MEDIA_*}");
+    AddIntrinsic(env_cls, "getExternalStorageState", {}, "Ljava/lang/String;", kStatic,
+                 I_GetExternalStorageState);
+    AddIntrinsic(env_cls, "getExternalStorageState", {"Ljava/io/File;"}, "Ljava/lang/String;",
+                 kStatic, I_GetExternalStorageStateFile);
+    AddIntrinsic(env_cls, "getDataDirectory", {}, "Ljava/io/File;", kStatic, I_GetDataDirectory);
+    AddIntrinsic(env_cls, "getDownloadCacheDirectory", {}, "Ljava/io/File;", kStatic,
+                 I_GetDownloadCacheDirectory);
+    AddIntrinsic(env_cls, "isExternalStorageEmulated", {}, "Z", kStatic,
+                 I_IsExternalStorageEmulated);
+    AddIntrinsic(env_cls, "isExternalStorageRemovable", {}, "Z", kStatic,
+                 I_IsExternalStorageRemovable);
+    added->push_back("method Environment.getExternalStorageDirectory()");
+    added->push_back("method Environment.{getExternalStorageState,getDataDirectory,"
+                     "getDownloadCacheDirectory,isExternalStorage*}");
+  }
+  // android.os.StatFs（存储统计投影；CloudID 设备信息采集链 new StatFs(path)）
+  VClass* statfs_cls = make("Landroid/os/StatFs;", object, 40);
+  if (statfs_cls != nullptr) {
+    AddField(statfs_cls, "path", "Ljava/lang/String;", 0);
+    AddField(statfs_cls, "blockCount", "J", 8);
+    AddField(statfs_cls, "blockSize", "J", 16);
+    AddField(statfs_cls, "availBlocks", "J", 24);
+    AddField(statfs_cls, "freeBlocks", "J", 32);
+    AddIntrinsic(statfs_cls, "<init>", {"Ljava/lang/String;"}, "V", kPublic, I_StatFsInit);
+    AddIntrinsic(statfs_cls, "restat", {"Ljava/lang/String;"}, "V", kPublic, I_StatFsInit);
+    AddIntrinsic(statfs_cls, "getBlockCount", {}, "I", kPublic, I_StatFsBlockCount);
+    AddIntrinsic(statfs_cls, "getBlockCountLong", {}, "J", kPublic, I_StatFsBlockCountLong);
+    AddIntrinsic(statfs_cls, "getBlockSize", {}, "I", kPublic, I_StatFsBlockSize);
+    AddIntrinsic(statfs_cls, "getBlockSizeLong", {}, "J", kPublic, I_StatFsBlockSizeLong);
+    AddIntrinsic(statfs_cls, "getAvailableBlocks", {}, "I", kPublic, I_StatFsAvailableBlocks);
+    AddIntrinsic(statfs_cls, "getAvailableBlocksLong", {}, "J", kPublic,
+                 I_StatFsAvailableBlocksLong);
+    AddIntrinsic(statfs_cls, "getFreeBlocks", {}, "I", kPublic, I_StatFsFreeBlocks);
+    AddIntrinsic(statfs_cls, "getFreeBlocksLong", {}, "J", kPublic, I_StatFsFreeBlocksLong);
+    AddIntrinsic(statfs_cls, "getTotalBytes", {}, "J", kPublic, I_StatFsTotalBytes);
+    AddIntrinsic(statfs_cls, "getAvailableBytes", {}, "J", kPublic, I_StatFsAvailableBytes);
+    AddIntrinsic(statfs_cls, "getFreeBytes", {}, "J", kPublic, I_StatFsFreeBytes);
+    added->push_back("class android.os.StatFs");
+  }
+  // java.lang.Void（TYPE = void 原始类镜像；jre-excluded VM 内建面，
+  // runtime.dex 未含——guest 反射常用 Void.TYPE）
+  {
+    VClass* void_cls = make("Ljava/lang/Void;", object, 0);
+    VClass* pv = linker->PrimitiveClass('V');
+    if (pv != nullptr && pv->klass == nullptr && class_mirror != nullptr) {
+      pv->klass = class_mirror;  // 镜像面：guest invoke-virtual on mirror
+    }
+    if (void_cls != nullptr && pv != nullptr) {
+      dexvm::runtime::VField f;
+      f.declaring = void_cls;
+      f.name = "TYPE";
+      f.type_descriptor = "Ljava/lang/Class;";
+      f.access_flags = kPublic | kStatic;
+      f.offset = 0;
+      f.is_static = true;
+      void_cls->static_fields.push_back(std::move(f));
+      void_cls->static_storage.assign(1, Value{});
+      void_cls->static_storage[0].ref = reinterpret_cast<ObjHeader*>(pv);
+      added->push_back("class java.lang.Void + static TYPE = void class mirror");
+    }
+  }
+
+  // android.content.pm.ServiceInfo（getServiceInfo 值投影面；manifest <service>
+  // 全字段 + <meta-data> 投影——AGC ServiceDiscovery 消费面同型）。
+  // 注册表：组件类名（dot）-> ServiceInfo；getServiceInfo(ComponentName,int) 查询。
+  // AOSP：无主抛 PackageManager$NameNotFoundException（AGC 等调用方按此语义捕获）。
+  {
+    std::map<std::string, VObject*> service_registry;
+    VClass* si_cls = make("Landroid/content/pm/ServiceInfo;", object, 48);
+    if (si_cls != nullptr) {
+      AddField(si_cls, "name", "Ljava/lang/String;", 0);
+      AddField(si_cls, "packageName", "Ljava/lang/String;", 8);
+      AddField(si_cls, "metaData", "Landroid/os/Bundle;", 16);
+      AddField(si_cls, "permission", "Ljava/lang/String;", 24);
+      AddField(si_cls, "processName", "Ljava/lang/String;", 32);
+      AddField(si_cls, "exported", "Z", 40);
+      added->push_back("field ServiceInfo.{name,packageName,metaData,permission,processName,"
+                       "exported}");
+      auto expand_name = [](const std::string& pkg, const std::string& n) {
+        if (n.empty()) return n;
+        if (n[0] == '.') return pkg + n;
+        if (n.find('.') == std::string::npos) return pkg + "." + n;
+        return n;
+      };
+      for (const auto& se : mi.services) {
+        VObject* info = linker->AllocObject(si_cls);
+        if (info == nullptr) continue;
+        // 字段区清零（AllocObject 不保证清零；条件写槽外必须零值=合法 null ref）
+        std::memset(info->field_data(), 0, 48);
+        std::string full = expand_name(package_name, se.name);
+        SetRef(info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, full)));
+        SetRef(info, 8, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
+        if (!se.meta_data.empty()) {
+          VObject* meta = dexvm::framework::AssembleMetaBundle(state, se.meta_data);
+          SetRef(info, 16, reinterpret_cast<ObjHeader*>(meta));
+        }
+        if (!se.permission.empty()) {
+          SetRef(info, 24, reinterpret_cast<ObjHeader*>(AllocStr(linker, se.permission)));
+        }
+        std::string proc =
+            se.process_name.empty() ? package_name
+            : (se.process_name[0] == ':' ? package_name + se.process_name : se.process_name);
+        SetRef(info, 32, reinterpret_cast<ObjHeader*>(AllocStr(linker, proc)));
+        uint64_t slot = se.exported ? 1 : 0;
+        std::memcpy(info->field_data() + 40, &slot, sizeof(slot));
+        service_registry[full] = info;
+      }
+    }
+    // GC 保活：注册表对象钉在 ServiceInfo 静态槽（gc.cc 扫 static_storage；
+    // 原生 std::map 节点不在 GC 视野——不钉 = 回收后悬挂读 = dirty reference）。
+    if (si_cls != nullptr && !service_registry.empty()) {
+      VClass* obj_arr = linker->FindArrayClass(linker->FindClass("Ljava/lang/Object;"));
+      VArray* pinned = obj_arr != nullptr
+                          ? linker->AllocArray(obj_arr, static_cast<int32_t>(service_registry.size()))
+                          : nullptr;
+      if (pinned != nullptr) {
+        int32_t i = 0;
+        for (const auto& kv : service_registry) {
+          ObjHeader* ref = reinterpret_cast<ObjHeader*>(kv.second);
+          std::memcpy(pinned->data() + static_cast<size_t>(i) * 8, &ref, sizeof(ref));
+          i++;
+        }
+        dexvm::runtime::VField f;
+        f.declaring = si_cls;
+        f.name = "sPinnedRegistry";
+        f.type_descriptor = "[Ljava/lang/Object;";
+        f.access_flags = kPublic | kStatic;
+        f.offset = 0;
+        f.is_static = true;
+        si_cls->static_fields.push_back(std::move(f));
+        si_cls->static_storage.assign(1, Value{});
+        si_cls->static_storage[0].ref = reinterpret_cast<ObjHeader*>(pinned);
+      }
+    }
+    // getServiceInfo(ComponentName,int)：mClass 查询（dot 名）；无主抛
+    // NameNotFoundException（AOSP 同口径）。
+    static std::map<std::string, VObject*>* s_registry = nullptr;
+    s_registry = new std::map<std::string, VObject*>(std::move(service_registry));
+    s_service_registry = *s_registry;
+    VClass* pm2 = linker->FindClass("Landroid/content/pm/PackageManager;");
+    if (pm2 != nullptr) {
+      AddIntrinsic(pm2, "getServiceInfo",
+                   {"Landroid/content/ComponentName;", "I"}, "Landroid/content/pm/ServiceInfo;",
+                   kPublic,
+                   [](VMState& st, VObject*, const Value* a, size_t na, bool* ok) -> Value {
+                     Value r{};
+                     if (na < 1 || a[0].ref == nullptr) {
+                       st.ThrowNew("Ljava/lang/NullPointerException;", "component");
+                       *ok = false;
+                       return r;
+                     }
+                     VObject* cn = reinterpret_cast<VObject*>(a[0].ref);
+                     ObjHeader* cls_ref = nullptr;
+                     for (VClass* k = cn->klass; k != nullptr && cls_ref == nullptr;
+                          k = k->super_class) {
+                       for (auto& f : k->instance_fields) {
+                         if (f.name == "mClass") {
+                           std::memcpy(&cls_ref, cn->field_data() + f.offset, sizeof(cls_ref));
+                           break;
+                         }
+                       }
+                     }
+                     std::string cls_name;
+                     if (cls_ref != nullptr) {
+                       cls_name = reinterpret_cast<VString*>(cls_ref)->ToModifiedUtf8();
+                     }
+                     auto it = s_registry != nullptr ? s_registry->find(cls_name)
+                                                     : std::map<std::string, VObject*>::iterator();
+                     if (s_registry != nullptr && it != s_registry->end()) {
+                       r.ref = it->second;
+                       *ok = true;
+                       return r;
+                     }
+                     st.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
+                                 cls_name);
+                     *ok = false;
+                     return r;
+                   });
+      added->push_back("method PackageManager.getServiceInfo(ComponentName,int)");
+    }
+  }
+
+  // android.content.pm.ActivityInfo（getActivityInfo 值投影面；manifest
+  // <activity>/<activity-alias> 全字段 + <meta-data>——androidx 兼容初始化/
+  // 壳组件查询链；类由 framework_builtins 注册，此处只做值装配）。
+  {
+    using CV = dexvm::runtime::VObject;
+    std::map<std::string, CV*> activity_registry;
+    VClass* acls = linker->FindClass("Landroid/content/pm/ActivityInfo;");
+    if (acls != nullptr) {
+      auto expand_name = [](const std::string& pkg, const std::string& n) {
+        if (n.empty()) return n;
+        if (n[0] == '.') return pkg + n;
+        if (n.find('.') == std::string::npos) return pkg + "." + n;
+        return n;
+      };
+      for (const auto& ae : mi.activities) {
+        CV* info = linker->AllocObject(acls);
+        if (info == nullptr) continue;
+        std::memset(info->field_data(), 0, acls->object_size - sizeof(dexvm::runtime::ObjHeader));
+        std::string full = expand_name(package_name, ae.name);
+        SetRef(info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, full)));
+        SetRef(info, 8, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
+        if (!ae.meta_data.empty()) {
+          VObject* meta = dexvm::framework::AssembleMetaBundle(state, ae.meta_data);
+          SetRef(info, 56, reinterpret_cast<ObjHeader*>(meta));  // PackageItemInfo.metaData
+        }
+        std::string proc =
+            ae.process_name.empty() ? package_name
+            : (ae.process_name[0] == ':' ? package_name + ae.process_name : ae.process_name);
+        SetRef(info, 16, reinterpret_cast<ObjHeader*>(AllocStr(linker, proc)));
+        uint64_t exp = ae.exported ? 1 : 0;
+        std::memcpy(info->field_data() + 64, &exp, sizeof(exp));
+        uint64_t en = ae.enabled ? 1 : 0;
+        std::memcpy(info->field_data() + 72, &en, sizeof(en));
+        uint64_t th = static_cast<uint64_t>(static_cast<uint32_t>(ae.theme));
+        std::memcpy(info->field_data() + 80, &th, sizeof(th));
+        uint64_t lm = static_cast<uint64_t>(static_cast<uint32_t>(ae.launch_mode));
+        std::memcpy(info->field_data() + 88, &lm, sizeof(lm));
+        uint64_t cc = static_cast<uint64_t>(static_cast<uint32_t>(ae.config_changes));
+        std::memcpy(info->field_data() + 92, &cc, sizeof(cc));
+        // parentActivityName（NavUtils.getParentActivityName 消费面；缺省 null）
+        if (!ae.parent_name.empty()) {
+          SetRef(info, 96, reinterpret_cast<ObjHeader*>(
+                               AllocStr(linker, expand_name(package_name, ae.parent_name))));
+        }
+        activity_registry[full] = info;
+      }
+      // GC 保活：注册表钉在 ActivityInfo 静态槽（同 ServiceInfo 口径）
+      if (!activity_registry.empty()) {
+        VClass* obj_arr = linker->FindArrayClass(linker->FindClass("Ljava/lang/Object;"));
+        VArray* pinned =
+            obj_arr != nullptr
+                ? linker->AllocArray(obj_arr, static_cast<int32_t>(activity_registry.size()))
+                : nullptr;
+        if (pinned != nullptr) {
+          int32_t i = 0;
+          for (const auto& kv : activity_registry) {
+            ObjHeader* ref = reinterpret_cast<ObjHeader*>(kv.second);
+            std::memcpy(pinned->data() + static_cast<size_t>(i) * 8, &ref, sizeof(ref));
+            i++;
+          }
+          dexvm::runtime::VField f;
+          f.declaring = acls;
+          f.name = "sPinnedRegistry";
+          f.type_descriptor = "[Ljava/lang/Object;";
+          f.access_flags = kPublic | kStatic;
+          f.offset = 0;
+          f.is_static = true;
+          acls->static_fields.push_back(std::move(f));
+          acls->static_storage.assign(1, Value{});
+          acls->static_storage[0].ref = reinterpret_cast<ObjHeader*>(pinned);
+        }
+      }
+      added->push_back("value ActivityInfo registry (" +
+                       std::to_string(activity_registry.size()) + " activities)");
+    }
+    // getActivityInfo(ComponentName,int)：无主抛 NameNotFoundException（AOSP 同口径）
+    s_activity_registry = std::move(activity_registry);
+    auto launcher = s_activity_registry.find(mi.launcher_activity);
+    s_launcher_activity =
+        launcher != s_activity_registry.end() ? launcher->second : nullptr;
+#if defined(__ANDROID__)
+    // 诊断（临时）：manifest activity 注册表快照（MainActivity onCreate 自查询面归因）。
+    __android_log_print(ANDROID_LOG_INFO, "DexVmPm", "activity registry=%zu",
+                        s_activity_registry.size());
+    {
+      size_t n = 0;
+      for (const auto& kv : s_activity_registry) {
+        if (n++ >= 40) break;
+        __android_log_print(ANDROID_LOG_INFO, "DexVmPm", "  act %s", kv.first.c_str());
+      }
+    }
+#endif
+    VClass* pm3 = linker->FindClass("Landroid/content/pm/PackageManager;");
+    if (pm3 != nullptr) {
+      AddIntrinsic(pm3, "getActivityInfo",
+                   {"Landroid/content/ComponentName;", "I"},
+                   "Landroid/content/pm/ActivityInfo;", kPublic,
+                   [](VMState& st, VObject*, const Value* a, size_t na, bool* ok) -> Value {
+                     Value r{};
+                     if (na < 1 || a[0].ref == nullptr) {
+                       st.ThrowNew("Ljava/lang/NullPointerException;", "component");
+                       *ok = false;
+                       return r;
+                     }
+                     VObject* cn = reinterpret_cast<VObject*>(a[0].ref);
+                     std::string cls_name;
+                     for (VClass* k = cn->klass; k != nullptr && cls_name.empty();
+                          k = k->super_class) {
+                       for (auto& f : k->instance_fields) {
+                         if (f.name == "mClass") {
+                           ObjHeader* s = nullptr;
+                           std::memcpy(&s, cn->field_data() + f.offset, sizeof(s));
+                           if (s != nullptr) {
+                             cls_name = reinterpret_cast<VString*>(s)->ToModifiedUtf8();
+                           }
+                           break;
+                         }
+                       }
+                     }
+                     auto it = s_activity_registry.find(cls_name);
+                     if (it != s_activity_registry.end()) {
+                       r.ref = it->second;
+                       *ok = true;
+                       return r;
+                     }
+#if defined(__ANDROID__)
+                     __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+                                         "getActivityInfo miss cls=%s registry=%zu",
+                                         cls_name.c_str(), s_activity_registry.size());
+#endif
+                     st.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
+                                 "Unable to find explicit activity class {" + cls_name + "}");
+                     *ok = false;
+                     return r;
+                   });
+      added->push_back("method PackageManager.getActivityInfo(ComponentName,int)");
+    }
+  }
+
+  // 单例装配（真实布局：考卷 APK 即安装 APK；files 布局即宿主数据目录）
+  if (ai == nullptr || pi == nullptr || pm == nullptr || ci == nullptr) return;
+  ExamDeviceContext* ctx = g_exam;
+  if (ctx == nullptr) return;
+  ctx->application_info = linker->AllocObject(ai);
+  ctx->package_info = linker->AllocObject(pi);
+  // 字段区清零（AllocObject 不保证清零；未写槽必须零值 = 合法 null/0）
+  if (ctx->application_info != nullptr) {
+    std::memset(ctx->application_info->field_data(), 0, 144);
+  }
+  if (ctx->package_info != nullptr) std::memset(ctx->package_info->field_data(), 0, 80);
+  ctx->package_manager = linker->AllocObject(pm);
+  ctx->system_context = linker->AllocObject(ci);
+  // Context 服务桥（AOSP 同 PM 全 Context 可得）：Context.getPackageManager()
+  // 基础面全局单例落点（ContextImpl 覆写仍虚分发优先）。ApplicationInfo 同口径。
+  dexvm::runtime::SetContextPackageManager(ctx->package_manager);
+  dexvm::runtime::SetContextApplicationInfo(ctx->application_info);
+  if (VClass* webview = linker->FindClass("Landroid/webkit/WebView;")) {
+    for (const auto& field : webview->static_fields) {
+      if (field.name == "sCurrentPackageInfo" &&
+          field.offset < webview->static_storage.size()) {
+        webview->static_storage[field.offset].ref =
+            reinterpret_cast<ObjHeader*>(ctx->package_info);
+        break;
+      }
+    }
+  }
+  // ActivityInfo.applicationInfo（ComponentInfo@48）= 同源单例（AOSP
+  // ComponentInfo.applicationInfo 恒非空；getActivityInfo 消费方直接取用）
+  for (auto& kv : s_activity_registry) {
+    SetRef(kv.second, 48, reinterpret_cast<ObjHeader*>(ctx->application_info));
+  }
+  added->push_back("value Context.{getPackageManager,getApplicationInfo}() = system singletons");
+  {
+    // Context.getResources() = app 资源表（docs 20 章 Resources 面；考卷 APK 的
+    // resources.arsc 资源表——FileProvider meta-data 消费链取用）
+    dexvm::runtime::VObject* app_res =
+        dexvm::runtime::AllocResources(state, source_dir, package_name);
+    if (app_res != nullptr) {
+      dexvm::runtime::SetContextResources(app_res);
+      added->push_back("value Context.getResources() = Resources(" + source_dir + ")");
+    }
+  }
+  ctx->package_name_str = AllocStr(linker, package_name);
+  if (ctx->application_info == nullptr || ctx->package_info == nullptr) return;
+  SetRef(ctx->application_info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
+  SetRef(ctx->application_info, 8, reinterpret_cast<ObjHeader*>(AllocStr(linker, source_dir)));
+  SetRef(ctx->application_info, 16, reinterpret_cast<ObjHeader*>(AllocStr(linker, source_dir)));
+  // ApplicationInfo.dataDir = 虚拟身份数据目录（<hostData>/<packageName>：
+  // 容器虚拟身份面 docs 29.2①；真实文件 IO 仍走 Context data dir=宿主 files）
+  std::string virtual_data_dir = data_dir;
+  const std::string package_suffix = "/" + package_name;
+  if (!package_name.empty() &&
+      (virtual_data_dir.size() < package_suffix.size() ||
+       virtual_data_dir.compare(virtual_data_dir.size() - package_suffix.size(),
+                                package_suffix.size(), package_suffix) != 0)) {
+    virtual_data_dir += package_suffix;
+  }
+  SetRef(ctx->application_info, 24,
+         reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_data_dir)));
+  SetRef(ctx->application_info, 32,
+         reinterpret_cast<ObjHeader*>(AllocStr(linker, native_lib_dir)));
+  {
+    // targetSdkVersion = manifest 真实 targetSdk（虚拟身份如实投影）
+    uint64_t tslot = static_cast<uint64_t>(static_cast<uint32_t>(target_sdk));
+    std::memcpy(ctx->application_info->field_data() + 40, &tslot, sizeof(tslot));
+    added->push_back("value ApplicationInfo.targetSdkVersion = " + std::to_string(target_sdk));
+    uint64_t mslot = static_cast<uint64_t>(static_cast<uint32_t>(mi.min_sdk));
+    std::memcpy(ctx->application_info->field_data() + 64, &mslot, sizeof(mslot));
+    added->push_back("value ApplicationInfo.minSdkVersion = " + std::to_string(mi.min_sdk));
+    uint64_t uslot = static_cast<uint64_t>(static_cast<uint32_t>(::getuid()));
+    std::memcpy(ctx->application_info->field_data() + 72, &uslot, sizeof(uslot));
+  }
+  {
+    // ApplicationInfo.flags = manifest 投影位（AOSP ApplicationInfo.FLAG_* 同值；
+    // 用户安装考卷非系统包：FLAG_SYSTEM 不置位；其余安装态位不伪造）：
+    // hasCode -> FLAG_HAS_CODE、debuggable -> FLAG_DEBUGGABLE、
+    // largeHeap -> FLAG_LARGE_HEAP（AOSP parseBaseApplication 同口径）
+    constexpr uint32_t kFlagDebuggable = 0x2;
+    constexpr uint32_t kFlagHasCode = 0x4;
+    constexpr uint32_t kFlagLargeHeap = 0x1000000;
+    uint64_t flags = 0;
+    if (mi.has_code) flags |= kFlagHasCode;
+    if (mi.debuggable) flags |= kFlagDebuggable;
+    if (mi.large_heap) flags |= kFlagLargeHeap;
+    std::memcpy(ctx->application_info->field_data() + 56, &flags, sizeof(flags));
+    char fbuf[32];
+    std::snprintf(fbuf, sizeof(fbuf), "0x%llx", static_cast<unsigned long long>(flags));
+    added->push_back(std::string("value ApplicationInfo.flags = ") + fbuf +
+                     " (hasCode=" + std::to_string(mi.has_code ? 1 : 0) +
+                     ", debuggable=" + std::to_string(mi.debuggable ? 1 : 0) +
+                     ", largeHeap=" + std::to_string(mi.large_heap ? 1 : 0) + ")");
+  }
+  {
+    // metaData 真值 = <meta-data> AXML 投影（AOSP parseMetaData 同型：typed
+    // value 分型入 Bundle）；无 <meta-data> = null（AOSP 同口径）
+    VObject* bundle = dexvm::framework::AssembleMetaBundle(state, mi.application_meta_data);
+    if (bundle != nullptr) {
+      SetRef(ctx->application_info, 48, reinterpret_cast<ObjHeader*>(bundle));
+      added->push_back("value ApplicationInfo.metaData = Bundle(" +
+                       std::to_string(mi.application_meta_data.size()) + " entries)");
+    } else if (!mi.application_meta_data.empty()) {
+      added->push_back("value ApplicationInfo.metaData = null (Bundle assembly failed)");
+    } else {
+      added->push_back("value ApplicationInfo.metaData = null (no <meta-data>)");
+    }
+  }
+  SetRef(ctx->package_info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
+  SetRef(ctx->package_info, 8, reinterpret_cast<ObjHeader*>(ctx->application_info));
+  SetRef(ctx->application_info, 120,
+         reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
+  *reinterpret_cast<uint64_t*>(ctx->application_info->field_data() + 128) = 1;
+  SetRef(ctx->application_info, 136,
+         reinterpret_cast<ObjHeader*>(AllocStr(linker, data_dir)));
+  {
+    // PackageInfo.{firstInstallTime,lastUpdateTime} = APK 文件 mtime（毫秒；
+    // 文件不可达 = 0）。CloudID/设备信息链按安装时间排序/去重消费。
+    struct stat st {};
+    int64_t mtime_ms = 0;
+    if (::stat(source_dir.c_str(), &st) == 0) {
+      mtime_ms = static_cast<int64_t>(st.st_mtime) * 1000;
+    }
+    std::memcpy(ctx->package_info->field_data() + 48, &mtime_ms, sizeof(mtime_ms));
+    std::memcpy(ctx->package_info->field_data() + 56, &mtime_ms, sizeof(mtime_ms));
+    added->push_back("value PackageInfo.{firstInstallTime,lastUpdateTime} = " +
+                     std::to_string(mtime_ms));
+  }
+  {
+    // PackageInfo.requestedPermissions = 空 String[]（非 null：未带
+    // GET_PERMISSIONS 位时 AOSP 为 null，但调用方常直接遍历——空表两条路径
+    // 语义等价且不 NPE）。
+    VClass* str_cls = linker->FindClass("Ljava/lang/String;");
+    VClass* arr_cls = str_cls != nullptr ? linker->FindArrayClass(str_cls) : nullptr;
+    VArray* arr = arr_cls != nullptr ? linker->AllocArray(arr_cls, 0) : nullptr;
+    if (arr != nullptr) {
+      SetRef(ctx->package_info, 40, reinterpret_cast<ObjHeader*>(arr));
+    }
+  }
+  // PackageInfo.providers 保持 null（AOSP：未带 GET_PROVIDERS 位即 null）。
+  {
+    // PackageInfo.versionCode/versionName = manifest 真值（zonfig 请求构造链引用）
+    dexvm::framework::ProjectPackageInfo(state, ctx->package_info, mi);
+    added->push_back("value PackageInfo.versionCode = " + std::to_string(mi.version_code) +
+                     ", versionName = " + (mi.version_name.empty() ? "(null)" : mi.version_name));
+  }
+
+  // PackageInfo.signatures = [Signature(真实 APK 签名块证书)]（包检查语义：考卷即
+  // 真实 zhihu APK，签名证书为该包自身签名——虚拟身份如实投影，非伪造）
+  if (sig_cls != nullptr) {
+    std::vector<uint8_t> cert;
+    std::string cerr;
+    if (ExtractApkSigningCert(source_dir, &cert, &cerr) && !cert.empty()) {
+      VObject* sig_obj = linker->AllocObject(sig_cls);
+      VClass* byte_cls = linker->PrimitiveClass('B');
+      VClass* barr_cls = byte_cls != nullptr ? linker->FindArrayClass(byte_cls) : nullptr;
+      VArray* cert_arr =
+          barr_cls != nullptr ? linker->AllocArray(barr_cls, static_cast<int32_t>(cert.size()))
+                              : nullptr;
+      if (sig_obj != nullptr && cert_arr != nullptr) {
+        for (size_t i = 0; i < cert.size(); i++) {
+          uint64_t slot = cert[i];
+          std::memcpy(cert_arr->data() + i * 8, &slot, 8);
+        }
+        SetRef(sig_obj, 0, reinterpret_cast<ObjHeader*>(cert_arr));
+        VClass* sarr_cls = linker->FindArrayClass(sig_cls);
+        VArray* sigs = sarr_cls != nullptr ? linker->AllocArray(sarr_cls, 1) : nullptr;
+        if (sigs != nullptr) {
+          uint64_t slot = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sig_obj));
+          std::memcpy(sigs->data(), &slot, 8);
+          SetRef(ctx->package_info, 16, reinterpret_cast<ObjHeader*>(sigs));
+          if (signing_info != nullptr) {
+            VObject* info = linker->AllocObject(signing_info);
+            if (info != nullptr) {
+              SetRef(info, 0, reinterpret_cast<ObjHeader*>(sigs));
+              SetRef(ctx->package_info, 72, reinterpret_cast<ObjHeader*>(info));
+            }
+          }
+          added->push_back("value PackageInfo.signatures = [Signature(real APK cert, " +
+                           std::to_string(cert.size()) + " bytes DER)]");
+        }
+      }
+    } else {
+      added->push_back("signatures: cert extract failed: " + cerr);
+    }
+  }
+
+  // java.io.File 实例（guest 类，runtime.dex）：外部存储根，真实设备路径。
+  // 经 guest <init>(String) 构造（resolvePath 语义）；失败回落直写 path 字段。
+  VClass* file_cls = linker->FindClass("Ljava/io/File;");
+  if (file_cls != nullptr) {
+    VObject* file = linker->AllocObject(file_cls);
+    bool built = false;
+    if (file != nullptr) {
+      dexvm::runtime::VMethod* ctor = nullptr;
+      for (auto& m : file_cls->direct_methods) {
+        if (m.name == "<init>" && m.param_types.size() == 1 &&
+            m.param_types[0] == "Ljava/lang/String;") {
+          ctor = &m;
+          break;
+        }
+      }
+      if (ctor != nullptr) {
+        Value args[2] = {};
+        args[0].ref = file;
+        args[1].ref = reinterpret_cast<ObjHeader*>(AllocStr(linker, "/storage/emulated/0"));
+        Value ret{};
+        built = dexvm::runtime::InvokeMethod(state, ctor, args, 2, &ret) &&
+                !state.HasPendingException();
+        state.ClearException();
+      }
+      if (!built) {
+        for (const auto& f : file_cls->instance_fields) {
+          if (f.name == "path") {
+            SetRef(file, f.offset, reinterpret_cast<ObjHeader*>(AllocStr(linker, "/storage/emulated/0")));
+            built = true;
+            break;
+          }
+        }
+      }
+    }
+    if (built) {
+      ctx->external_storage = file;
+      added->push_back("value Environment.getExternalStorageDirectory() = File(/storage/emulated/0)");
+    }
+    // 外部存储根（getExternal*Dirs 基；Environment 单例同源）
+    dexvm::runtime::SetContextExternalRoot("/storage/emulated/0");
+    added->push_back("value Context external root = /storage/emulated/0");
+  }
+}
+
+}  // namespace semface
+
+// 实例字段按名取（超类链回溯；会话 loop 取 Activity.mContentView）。
+dexvm::runtime::VObject* SessionFieldRef(dexvm::runtime::VObject* o, const char* name) {
+  if (o == nullptr || o->klass == nullptr) return nullptr;
+  for (dexvm::runtime::VClass* k = o->klass; k != nullptr; k = k->super_class) {
+    for (const auto& f : k->instance_fields) {
+      if (f.name == name) {
+        dexvm::runtime::ObjHeader* v = nullptr;
+        std::memcpy(&v, o->field_data() + f.offset, sizeof(v));
+        return reinterpret_cast<dexvm::runtime::VObject*>(v);
+      }
+    }
+  }
+  return nullptr;
+}
+
+// 生命周期入口 guest 主任务装配（NativeRunApkLifecycle）：main GuestTask 上
+// 完成 semface Context 单例装配 + LifecycleDriver 全链（Thread.start/Handler
+// 依赖协程上下文；与考卷入口同一引导口径）。keep_alive=true 时首帧后进入
+// 常驻会话循环（消息泵/增量 present/点击回灌），直到宿主 nativeSessionStop。
+bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
+  if (run == nullptr || run->state == nullptr || run->linker == nullptr ||
+      run->manifest == nullptr || run->cfg == nullptr || run->driver == nullptr) {
+    if (error != nullptr) *error = "invalid lifecycle run args";
+    return false;
+  }
+  const std::string native_lib_dir = run->files_dir + "/nativeLibDir";
+  ::mkdir(native_lib_dir.c_str(), 0755);
+
+  // AOSP starting window（WindowManager 首帧前预览层）：launcher Activity 主题
+  // 的 android:windowBackground。主题选择按 Android 口径：activity theme 非 0
+  // 优先，否则 application theme。资源缝幂等挂载后由 framework 解析（宿主只
+  // 按协议显示，不做主题/资源逻辑）。
+  {
+    dexvm::framework::InstallResourceSeam();
+    int32_t sw_theme = run->manifest->application_theme;
+    const std::string& launcher = run->manifest->launcher_activity;
+    for (const auto& ae : run->manifest->activities) {
+      std::string n = ae.name;
+      if (!n.empty() && n[0] == '.') n = run->manifest->package_name + n;
+      if (n == launcher && ae.theme != 0) {
+        sw_theme = ae.theme;
+        break;
+      }
+    }
+    StartingWindowInfo info;
+    if (dexvm::runtime::ResolveStartingWindowTheme(run->target_apk, sw_theme, &info.color,
+                                                   &info.bitmap, &info.gravity)) {
+      info.valid = true;
+    }
+    const bool resolved = info.valid;
+    const size_t bitmap_bytes = info.bitmap.size();
+    dexvm::session::StoreStartingWindow(std::move(info));
+    ProgressAppend(std::string("starting window: ") + (resolved ? "resolved" : "none") +
+                   " theme=0x" + [&] {
+                     char b[16];
+                     std::snprintf(b, sizeof(b), "%08x", static_cast<uint32_t>(sw_theme));
+                     return std::string(b);
+                   }() +
+                   " bitmap=" + std::to_string(bitmap_bytes) + "B");
+  }
+
+  ExamDeviceContext ctx;
+  ctx.state = run->state;
+  ctx.native_lib_dir = native_lib_dir;
+  // APK 内 native 库索引（壳 System.loadLibrary("libDexHelper.so") 真实加载面；
+  // 与考卷入口同口径）
+  std::string so_err;
+  if (!ctx.so_index.Build(run->target_apk, &so_err)) {
+    ProgressAppend("apk native libs: index FAILED: " + so_err);
+  } else {
+    ProgressAppend("apk native libs: index ok");
+  }
+  // guest JNI 面（壳 native System.loadLibrary -> JNI_OnLoad(VM JNIEnvExt)）
+  dexvm::jni::JavaVMExt vm;
+  dexvm::jni::InitJavaVMExt(&vm);
+  dexvm::jni::JNIEnvExt jni_env;
+  dexvm::jni::InitJNIEnvExt(&jni_env, &vm, run->state);
+  ctx.vm = &vm;
+  ctx.env = &jni_env;
+  ctx.app_loader = run->app_loader;
+  dexvm::runtime::LibraryLoader previous_loader = dexvm::runtime::GetLibraryLoader();
+  dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
+  ExamDeviceContext* prev_exam = g_exam;
+  g_exam = &ctx;
+  dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
+  dexvm::runtime::SetGuestRunBudgetMs(30ll * 60 * 1000);
+  bool ok = dexvm::runtime::RunGuestMain(*run->state, [&](dexvm::runtime::VMState& s) -> bool {
+    std::vector<std::string> sem_added;
+    // 会话数据根：guest Context 文件面 / SharedPreferences 落盘 = 虚拟应用数据
+    // 目录（<hostFiles>/apps/<package>；AOSP dataDir 语义）。未显式设置时回落
+    // TMPDIR → 设备上常不可写，且跨会话不持久（账户/配置状态每次丢失）。
+    const std::string data_dir =
+        run->files_dir + "/" + run->manifest->package_name;
+    ::mkdir(data_dir.c_str(), 0700);
+    dexvm::runtime::SetContextDataDir(data_dir);
+    ProgressAppend("guest data dir: " + data_dir);
+    semface::Complete(s, run->linker, *run->manifest, run->target_apk, data_dir,
+                      native_lib_dir, &sem_added);
+    ProgressAppend("phase frameworkState ok (semface context)");
+    // java.io.tmpdir = files 目录（与考卷入口同口径；lib Runtime 依赖可写临时目录）
+    dexvm::runtime::VClass* sys_cls = run->linker->FindClass("Ljava/lang/System;");
+    if (sys_cls != nullptr) {
+      dexvm::runtime::VMethod* setp = nullptr;
+      for (auto& m : sys_cls->direct_methods) {
+        if (m.name == "setProperty" && m.IsStatic() && m.param_types.size() == 2 &&
+            m.param_types[0] == "Ljava/lang/String;" &&
+            m.param_types[1] == "Ljava/lang/String;") {
+          setp = &m;
+          break;
+        }
+      }
+      if (setp != nullptr) {
+        dexvm::runtime::Value sa[2] = {};
+        sa[0].ref = run->linker->AllocString(u"java.io.tmpdir");
+        sa[1].ref = run->linker->AllocString(
+            std::u16string(run->files_dir.begin(), run->files_dir.end()));
+        dexvm::runtime::Value sr{};
+        dexvm::runtime::InvokeMethod(s, setp, sa, 2, &sr);
+        s.ClearException();
+      }
+    }
+    run->driver_ok = run->driver->Run(*run->cfg);
+    // ---- 常驻会话：首帧后保持 VM 存活，泵消息/增量出画/处理点击 ----
+    dexvm::runtime::VObject* activity =
+        run->activity_slot != nullptr ? *run->activity_slot : nullptr;
+    if (run->keep_alive && run->driver_ok && run->ui != nullptr && activity != nullptr) {
+      dexvm::runtime::VObject* content = SessionFieldRef(activity, "mContentView");
+      if (content != nullptr) {
+        // Dialog 窗口根以会话内容根为逻辑屏幕（宽高为 guest 逻辑窗口）。
+        dexvm::runtime::SetDialogHostView(content, run->width, run->height);
+        {
+          std::lock_guard<std::mutex> lk(g_session_state.mu);
+          g_session_state.active = true;
+          g_session_state.pending_object_click = 0;
+          g_session_state.pending_adapter_object = 0;
+          g_session_state.pending_adapter_position = -1;
+          g_session_state.pending_adapter_id = -1;
+          g_session_state.pending_selection_object = 0;
+          g_session_state.pending_selection_position = -1;
+          g_session_state.pending_long_object = 0;
+          g_session_state.pending_text_object = 0;
+          g_session_state.pending_text.clear();
+          g_session_state.pending_seek_object = 0;
+          g_session_state.pending_seek_progress = 0;
+          g_session_state.pending_seek_phase = 0;
+          g_session_state.pending_rating_object = 0;
+          g_session_state.pending_rating_milli = 0;
+          g_session_state.pending_drawer_object = 0;
+          g_session_state.pending_drawer_open = 0;
+          g_session_state.pending_menu_object = 0;
+          g_session_state.pending_menu_index = 0;
+          g_session_state.pending_fields_object = 0;
+          g_session_state.pending_fields_a = 0;
+          g_session_state.pending_fields_b = 0;
+          g_session_state.pending_fields_c = 0;
+          g_session_state.frames.clear();
+          // 首帧全量 envelope 入队（宿主从 full 基线开始物化）
+          g_session_state.frames.push_back(run->ui->last_view_tree());
+        }
+        ProgressAppend("session: live (first frame ready)");
+        int64_t session_ticks = 0;
+        int64_t session_presented = 0;
+        dexvm::bridge::ViewSnapshot last_snap =
+            dexvm::bridge::BuildSnapshotFromGuest(s, content);
+        const dexvm::runtime::GuestSchedOps* sched = dexvm::runtime::GuestSched();
+        while (true) {
+          uint32_t object_click = 0;
+          uint32_t adapter_object = 0;
+          int32_t adapter_position = -1;
+          int64_t adapter_id = -1;
+          uint32_t selection_object = 0;
+          int32_t selection_position = -1;
+          uint32_t long_object = 0;
+          uint32_t text_object = 0;
+          std::string text;
+          uint32_t seek_object = 0;
+          int32_t seek_progress = 0;
+          int32_t seek_phase = 0;
+          uint32_t rating_object = 0;
+          int32_t rating_milli = 0;
+          uint32_t drawer_object = 0;
+          int32_t drawer_open = 0;
+          uint32_t menu_object = 0;
+          int32_t menu_index = 0;
+          uint32_t fields_object = 0;
+          int32_t fields_a = 0;
+          int32_t fields_b = 0;
+          int32_t fields_c = 0;
+          uint32_t popup_token = 0;
+          int32_t popup_kind = 0;
+          int32_t popup_index = 0;
+          int32_t resize_width = 0;
+          int32_t resize_height = 0;
+          uint32_t focus_object = 0;
+          int32_t focus_value = 0;
+          bool stop = false;
+          {
+            std::lock_guard<std::mutex> lk(g_session_state.mu);
+            object_click = g_session_state.pending_object_click;
+            adapter_object = g_session_state.pending_adapter_object;
+            adapter_position = g_session_state.pending_adapter_position;
+            adapter_id = g_session_state.pending_adapter_id;
+            selection_object = g_session_state.pending_selection_object;
+            selection_position = g_session_state.pending_selection_position;
+            long_object = g_session_state.pending_long_object;
+            text_object = g_session_state.pending_text_object;
+            text.swap(g_session_state.pending_text);
+            seek_object = g_session_state.pending_seek_object;
+            seek_progress = g_session_state.pending_seek_progress;
+            seek_phase = g_session_state.pending_seek_phase;
+            rating_object = g_session_state.pending_rating_object;
+            rating_milli = g_session_state.pending_rating_milli;
+            drawer_object = g_session_state.pending_drawer_object;
+            drawer_open = g_session_state.pending_drawer_open;
+            menu_object = g_session_state.pending_menu_object;
+            menu_index = g_session_state.pending_menu_index;
+            fields_object = g_session_state.pending_fields_object;
+            fields_a = g_session_state.pending_fields_a;
+            fields_b = g_session_state.pending_fields_b;
+            fields_c = g_session_state.pending_fields_c;
+            popup_token = g_session_state.pending_popup_token;
+            popup_kind = g_session_state.pending_popup_kind;
+            popup_index = g_session_state.pending_popup_index;
+            resize_width = g_session_state.pending_window_width;
+            resize_height = g_session_state.pending_window_height;
+            focus_object = g_session_state.pending_focus_object;
+            focus_value = g_session_state.pending_focus_value;
+            g_session_state.pending_object_click = 0;
+            g_session_state.pending_adapter_object = 0;
+            g_session_state.pending_adapter_position = -1;
+            g_session_state.pending_adapter_id = -1;
+            g_session_state.pending_selection_object = 0;
+            g_session_state.pending_selection_position = -1;
+            g_session_state.pending_long_object = 0;
+            g_session_state.pending_text_object = 0;
+            g_session_state.pending_seek_object = 0;
+            g_session_state.pending_seek_progress = 0;
+            g_session_state.pending_seek_phase = 0;
+            g_session_state.pending_rating_object = 0;
+            g_session_state.pending_rating_milli = 0;
+            g_session_state.pending_drawer_object = 0;
+            g_session_state.pending_drawer_open = 0;
+            g_session_state.pending_menu_object = 0;
+            g_session_state.pending_menu_index = 0;
+            g_session_state.pending_fields_object = 0;
+            g_session_state.pending_fields_a = 0;
+            g_session_state.pending_fields_b = 0;
+            g_session_state.pending_fields_c = 0;
+            g_session_state.pending_popup_token = 0;
+            g_session_state.pending_popup_kind = 0;
+            g_session_state.pending_popup_index = 0;
+            g_session_state.pending_window_width = 0;
+            g_session_state.pending_window_height = 0;
+            g_session_state.pending_focus_object = 0;
+            g_session_state.pending_focus_value = 0;
+            stop = g_session_state.stop_requested;
+          }
+          if (resize_width > 0 && resize_height > 0 && content != nullptr) {
+            run->width = resize_width;
+            run->height = resize_height;
+            dexvm::runtime::SetDialogHostView(content, resize_width, resize_height);
+            semface::VObject* configuration =
+                dexvm::runtime::UpdateGuestWindowConfiguration(s, resize_width, resize_height);
+            if (configuration != nullptr && activity != nullptr) {
+              semface::Value cfg_arg{};
+              cfg_arg.ref = reinterpret_cast<semface::ObjHeader*>(configuration);
+              if (!dexvm::runtime::CallVirtual(
+                      s, activity, "onConfigurationChanged",
+                      {"Landroid/content/res/Configuration;"}, "V", &cfg_arg, 1, nullptr)) {
+                s.ClearException();
+              }
+            }
+            dexvm::bridge::ResetUiBridgeProtocol();
+            dexvm::framework::PerformTraversals(s, content, resize_width, resize_height);
+            dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
+            dexvm::runtime::DispatchViewTreePreDraw(s, content);
+            dexvm::framework::PerformTraversals(s, content, resize_width, resize_height);
+            ProgressAppend("session window resize=" + std::to_string(resize_width) + "x" +
+                           std::to_string(resize_height));
+          }
+          if (focus_object != 0) {
+            std::string focus_status = dexvm::bridge::InjectGuestObjectFocus(
+                &s, focus_object, focus_value != 0);
+            ProgressAppend("session focus objectId=" + std::to_string(focus_object) +
+                           " focused=" + std::to_string(focus_value) + ": " + focus_status);
+          }
+          if (object_click != 0) {
+            std::string click_status = dexvm::bridge::InjectGuestObjectClick(&s, object_click);
+            ProgressAppend("session click objectId=" + std::to_string(object_click) + ": " +
+                           click_status);
+          } else if (adapter_object != 0) {
+            std::string click_status = dexvm::bridge::InjectGuestObjectAdapterClick(
+                &s, adapter_object, adapter_position, adapter_id);
+            ProgressAppend("session item-click objectId=" + std::to_string(adapter_object) +
+                           " position=" + std::to_string(adapter_position) + ": " +
+                           click_status);
+          } else if (selection_object != 0) {
+            std::string selection_status = dexvm::bridge::InjectGuestObjectAdapterSelection(
+                &s, selection_object, selection_position);
+            ProgressAppend("session selection objectId=" +
+                           std::to_string(selection_object) + " position=" +
+                           std::to_string(selection_position) + ": " + selection_status);
+          }
+          if (long_object != 0) {
+            std::string status = dexvm::bridge::InjectGuestObjectLongClick(&s, long_object);
+            ProgressAppend("session long-click objectId=" + std::to_string(long_object) + ": " +
+                           status);
+          }
+          if (text_object != 0) {
+            std::string status = dexvm::bridge::InjectGuestObjectText(&s, text_object, text);
+            ProgressAppend("session text objectId=" + std::to_string(text_object) + ": " +
+                           status);
+          }
+          if (seek_object != 0) {
+            std::string status = dexvm::bridge::InjectGuestObjectSeek(
+                &s, seek_object, seek_progress, seek_phase);
+            ProgressAppend("session seek objectId=" + std::to_string(seek_object) + ": " +
+                           status);
+          }
+          if (rating_object != 0) {
+            std::string status =
+                dexvm::bridge::InjectGuestObjectRating(&s, rating_object, rating_milli);
+            ProgressAppend("session rating objectId=" + std::to_string(rating_object) + ": " +
+                           status);
+          }
+          if (drawer_object != 0) {
+            std::string status = dexvm::bridge::InjectGuestObjectDrawer(
+                &s, drawer_object, drawer_open != 0);
+            ProgressAppend("session drawer objectId=" + std::to_string(drawer_object) + ": " +
+                           status);
+          }
+          if (menu_object != 0) {
+            std::string status =
+                dexvm::bridge::InjectGuestObjectMenuClick(&s, menu_object, menu_index);
+            ProgressAppend("session menu objectId=" + std::to_string(menu_object) + ": " +
+                           status);
+          }
+          if (fields_object != 0) {
+            std::string status = dexvm::bridge::InjectGuestObjectFields(
+                &s, fields_object, fields_a, fields_b, fields_c);
+            ProgressAppend("session fields objectId=" + std::to_string(fields_object) + ": " +
+                           status);
+          }
+          if (popup_token != 0) {
+            std::string status =
+                dexvm::bridge::InjectGuestObjectPopup(&s, popup_token, popup_kind, popup_index);
+            ProgressAppend("session popup token=" + std::to_string(popup_token) + ": " + status);
+          }
+          if (stop) break;
+          // 设备验证探针（marker 文件）：走真实 Dialog.show/dismiss 全链路
+          // （lib Dialog/Window -> VmLayoutHost intrinsic -> 快照叠加根 ->
+          // 宿主物化）。仅诊断用，marker 不存在时零行为。
+          {
+            const std::string appcompat_marker =
+                run->files_dir + "/vm_dialog_probe_appcompat";
+            if (session_ticks >= 1 && ::access(appcompat_marker.c_str(), F_OK) == 0) {
+              ::unlink(appcompat_marker.c_str());
+              if (dexvm::runtime::DebugDialogProbeShowAppCompat(s, activity)) {
+                ProgressAppend("dialog probe: appcompat show");
+              } else {
+                ProgressAppend("dialog probe: appcompat show FAILED");
+              }
+            }
+            const std::string show_marker = run->files_dir + "/vm_dialog_probe";
+            if (session_ticks >= 1 && ::access(show_marker.c_str(), F_OK) == 0) {
+              ::unlink(show_marker.c_str());
+              if (dexvm::runtime::DebugDialogProbeShow(s, activity)) {
+                ProgressAppend("dialog probe: show");
+              } else {
+                ProgressAppend("dialog probe: show FAILED");
+              }
+            }
+            const std::string dismiss_marker = run->files_dir + "/vm_dialog_probe_dismiss";
+            if (::access(dismiss_marker.c_str(), F_OK) == 0) {
+              ::unlink(dismiss_marker.c_str());
+              dexvm::runtime::DebugDialogProbeDismiss(s);
+              ProgressAppend("dialog probe: dismiss");
+            }
+          }
+          // 主线程消息泵（Handler post 派发；guest 线程任务经调度等待点运行）
+          session_ticks++;
+          auto pump_t0 = std::chrono::steady_clock::now();
+          std::string pump_err;
+          size_t pumped = 0;
+          if (!dexvm::runtime::PumpLooperQueuesRealtime(s, &pump_err, &pumped) &&
+              !pump_err.empty()) {
+            ProgressAppend("session pump error: " + pump_err);
+          }
+          if (dexvm::runtime::HasPendingActivityLaunch()) {
+            ProgressAppend("session activity resume: starting");
+            dexvm::bridge::ResetUiBridgeProtocol();
+            dexvm::runtime::SetGuestMethodProfile(true);
+            bool resumed = run->driver->ResumePendingActivities();
+            dexvm::runtime::SetGuestMethodProfile(false);
+            if (!resumed) {
+              ProgressAppend("session activity resume failed: " + run->driver->error());
+            } else {
+              activity = run->activity_slot != nullptr ? *run->activity_slot : nullptr;
+              content = SessionFieldRef(activity, "mContentView");
+              if (content != nullptr) {
+                dexvm::runtime::SetDialogHostView(content, run->width, run->height);
+                last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+                std::vector<uint8_t> full = run->ui->last_view_tree();
+                if (!full.empty()) {
+                  session_presented++;
+                  std::lock_guard<std::mutex> lk(g_session_state.mu);
+                  g_session_state.frames.push_back(std::move(full));
+                }
+              }
+            }
+          }
+          auto pump_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - pump_t0)
+                             .count();
+          if (session_ticks % 40 == 0) {
+            ProgressAppend("session tick " + std::to_string(session_ticks) + " pump=" +
+                           std::to_string(pump_ms) + "ms msgs=" + std::to_string(pumped) +
+                           " idle=" + std::to_string(dexvm::runtime::IdleHandlerRuns(s)) +
+                           " presented=" + std::to_string(session_presented));
+          }
+          // AOSP Choreographer doFrame 口径：requestLayout/invalidate 置脏
+          // 或视图树变化 → 本帧 traversal（measure/layout/draw + observer
+          // 派发）。异步 UI（ViewPager/RecyclerView adapter 绑定、延迟
+          // addView）全靠这个循环产生子视图。
+          bool layout_dirty = dexvm::runtime::TakeGuestLayoutRequest(s);
+          dexvm::bridge::ViewSnapshot probe =
+              dexvm::bridge::BuildSnapshotFromGuest(s, content);
+          bool tree_changed = !dexvm::bridge::DiffSnapshots(last_snap, probe).ops.empty();
+          if (layout_dirty || tree_changed) {
+            dexvm::framework::PerformTraversals(s, content, run->width, run->height);
+            dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
+            dexvm::runtime::DispatchViewTreePreDraw(s, content);
+            dexvm::framework::PerformTraversals(s, content, run->width, run->height);
+          }
+          // 视图树变化 -> present（mirror 出 patch）并入队
+          dexvm::bridge::ViewSnapshot snap =
+              dexvm::bridge::BuildSnapshotFromGuest(s, content);
+          dexvm::bridge::ViewPatch patch = dexvm::bridge::DiffSnapshots(last_snap, snap);
+          if (!patch.ops.empty()) {
+            if (dexvm::bridge::ViewTreeExporterFn exporter =
+                    dexvm::bridge::GetViewTreeExporter()) {
+              exporter(&s, content, run->width, run->height, run->ui);
+              last_snap = std::move(snap);
+              bool overflow = false;
+              {
+                std::lock_guard<std::mutex> lk(g_session_state.mu);
+                overflow = g_session_state.frames.size() > 256;
+                if (overflow) g_session_state.frames.clear();
+              }
+              if (overflow) {
+                // 队列防线：宿主滞后太多 -> 重置 mirror 并出全量快照重基
+                dexvm::bridge::ResetUiBridgeProtocol();
+                if (dexvm::bridge::ViewTreeExporterFn exp2 =
+                        dexvm::bridge::GetViewTreeExporter()) {
+                  exp2(&s, content, run->width, run->height, run->ui);
+                  last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+                }
+              }
+              std::vector<uint8_t> env = run->ui->last_view_tree();
+              session_presented++;
+              std::lock_guard<std::mutex> lk(g_session_state.mu);
+              g_session_state.frames.push_back(std::move(env));
+            }
+          }
+          // 50ms 协作等待（stop/点击可提前唤醒；等待点让出给 guest 线程）
+          if (sched != nullptr && sched->wait != nullptr && sched->now_ms != nullptr) {
+            sched->wait(0, sched->now_ms() + 50, SessionWakePred, &g_session_state);
+          } else {
+            ::usleep(50 * 1000);
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lk(g_session_state.mu);
+          g_session_state.active = false;
+          g_session_state.frames.clear();
+        }
+        ProgressAppend("session: stopped");
+      }
+    }
+    // 收卷：生命周期链完成即停调度器（残留 guest 线程不拖住 RunGuestMain）
+    if (const dexvm::runtime::GuestSchedOps* sched = dexvm::runtime::GuestSched()) {
+      sched->request_stop();
+    }
+    return true;
+  });
+  dexvm::runtime::SetLibraryLoader(previous_loader);
+  // 会话/生命周期收尾：清理 guest 线程上下文表（g_ctx_by_task 等跨 VM 残留
+  // 会让下一次 RunGuestMain 的新 task 句柄命中旧堆 Thread peer —— dirty
+  // intrinsic outside-heap。考卷入口同口径）。
+  dexvm::runtime::GuestRuntimeReset(run->state);
+  g_exam = prev_exam;
+  if (!ok) {
+    if (error != nullptr) *error = dexvm::runtime::GuestRunFailureReason();
+    return false;
+  }
+  return true;
+}
+
+size_t CountRegisteredNatives(dexvm::runtime::ClassLinker* linker) {
+  size_t n = 0;
+  if (linker == nullptr) return 0;
+  for (dexvm::runtime::VClass* k : linker->all_classes()) {
+    for (const auto& m : k->direct_methods) {
+      if (m.jni_native_fn != nullptr || m.guest_native_pc != 0) n++;
+    }
+    for (const auto& m : k->virtual_methods) {
+      if (m.jni_native_fn != nullptr || m.guest_native_pc != 0) n++;
+    }
+  }
+  return n;
+}
+
+// System.load(路径) 缺失时按 basename 回落 nativeLibDir（安装布局等价语义：
+// guest 全路径指向的 nativeLibraryDir 即本 VM 的 files/nativeLibDir）。
+std::string ResolveSoPath(ExamDeviceContext* ctx, const std::string& name, LibLoadRecord* rec,
+                          std::string* error) {
+  if (name.find('/') != std::string::npos && FileExists(name)) {
+    rec->extract = "resolved as given path";
+    return name;
+  }
+  const std::string base = BaseName(name);
+  std::string path = ctx->native_lib_dir + "/" + base;
+  if (FileExists(path)) {
+    rec->extract = name.find('/') != std::string::npos
+                       ? "basename fallback from " + name + " (already in nativeLibDir)"
+                       : "already in nativeLibDir";
+    return path;
+  }
+  const ApkSoEntry* e = ctx->so_index.Find(base);
+  if (e == nullptr) {
+    *error = "couldn't find " + name + " (no " + std::string(kAbiDir) + base +
+             " in APK; not in nativeLibDir)";
+    return "";
+  }
+  std::string xerr;
+  if (!ctx->so_index.ExtractTo(*e, path, &xerr)) {
+    *error = "extract " + e->name + " -> " + path + " failed: " + xerr;
+    return "";
+  }
+  rec->extract = "extracted " + std::to_string(e->uncomp_size) + " bytes from " + e->name +
+                 (name.find('/') != std::string::npos ? " (basename fallback from " + name + ")"
+                                                      : "");
+  return path;
+}
+
+bool ExtractNativeDependencies(ExamDeviceContext* ctx, const std::string& path,
+                               std::set<std::string>* visiting,
+                               std::string* error) {
+  if (ctx == nullptr || visiting == nullptr) {
+    *error = "native dependency resolver is unavailable";
+    return false;
+  }
+  if (!visiting->insert(path).second) return true;
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    *error = "cannot read native dependency: " + path;
+    return false;
+  }
+  std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input),
+                             std::istreambuf_iterator<char>()};
+  std::vector<std::string> dependencies;
+  if (!dexvm::nativevm::ElfImage::ReadDependencies(bytes, &dependencies, error)) {
+    return false;
+  }
+  static const std::set<std::string> kPlatformLibraries = {
+      "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
+      "libz.so", "libstdc++.so", "libnativehelper.so", "ld-android.so",
+  };
+  for (const std::string& dependency : dependencies) {
+    if (kPlatformLibraries.find(dependency) != kPlatformLibraries.end()) {
+      continue;
+    }
+    const std::string target = ctx->native_lib_dir + "/" + dependency;
+    if (!FileExists(target)) {
+      const ApkSoEntry* entry = ctx->so_index.Find(dependency);
+      if (entry == nullptr) {
+        *error = "DT_NEEDED missing from APK: " + dependency +
+                 " (required by " + path + ")";
+        return false;
+      }
+      if (!ctx->so_index.ExtractTo(*entry, target, error)) return false;
+    }
+    if (!ExtractNativeDependencies(ctx, target, visiting, error)) return false;
+  }
+  return true;
+}
+
+// guest 异常归因串（descriptor: detailMessage，cause 链 ≤4 级；loadLibrary 段
+// <clinit> 失败定位用——erroneous 收口后归因要落到底层 cause）。
+std::string DescribeGuestException(dexvm::runtime::ObjHeader* ex) {
+  std::string out;
+  dexvm::runtime::ObjHeader* cur = ex;
+  for (int depth = 0; cur != nullptr && cur->klass != nullptr && depth < 4; depth++) {
+    if (depth > 0) out += " <- ";
+    out += cur->klass->descriptor;
+    dexvm::runtime::VObject* eo = reinterpret_cast<dexvm::runtime::VObject*>(cur);
+    dexvm::runtime::ObjHeader* cause = nullptr;
+    for (dexvm::runtime::VClass* kk = eo->klass; kk != nullptr; kk = kk->super_class) {
+      for (const auto& f : kk->instance_fields) {
+        if (f.name == "detailMessage") {
+          dexvm::runtime::ObjHeader* s = nullptr;
+          std::memcpy(&s, eo->field_data() + f.offset, sizeof(s));
+          if (s != nullptr) {
+            out += ": " + static_cast<dexvm::runtime::VString*>(s)->ToModifiedUtf8();
+          }
+        } else if (f.name == "cause" && cause == nullptr) {
+          std::memcpy(&cause, eo->field_data() + f.offset, sizeof(cause));
+        }
+      }
+    }
+    if (cause == cur) cause = nullptr;  // cause 默认自指（未 initCause）
+    if (cause == nullptr) {
+      // InvocationTargetException.target（反射构造器/方法包装的根因）
+      for (dexvm::runtime::VClass* kk = eo->klass; kk != nullptr; kk = kk->super_class) {
+        for (const auto& f : kk->instance_fields) {
+          if (f.name == "target") {
+            std::memcpy(&cause, eo->field_data() + f.offset, sizeof(cause));
+            break;
+          }
+        }
+        if (cause != nullptr) break;
+      }
+    }
+    cur = cause;
+  }
+  return out;
+}
+
+// LibraryLoader 实装（docs 07 章 16.2 设备端）：真 loader，不伪造。
+bool DeviceLibraryLoader(const std::string& name, std::string* error) {
+  ExamDeviceContext* ctx = g_exam;
+  LibLoadRecord rec;
+  rec.name = name;
+  if (ctx == nullptr || ctx->vm == nullptr || ctx->env == nullptr) {
+    *error = "exam device loader not armed";
+    return false;
+  }
+  std::string path = ResolveSoPath(ctx, name, &rec, error);
+  if (path.empty()) {
+    rec.detail = *error;
+    rec.ok = false;
+    ProgressAppend("native load FAIL " + name + ": " + *error);
+    ctx->log.push_back(std::move(rec));
+    return false;
+  }
+  rec.path = path;
+  ProgressAppend("native load " + name + " -> " + path);
+  std::set<std::string> dependency_visiting;
+  if (!ExtractNativeDependencies(ctx, path, &dependency_visiting, error)) {
+    rec.detail = *error;
+    rec.ok = false;
+    ProgressAppend("native load FAIL " + name + ": " + *error);
+    ctx->log.push_back(std::move(rec));
+    return false;
+  }
+
+  // Guest ELF -> Guest CPU -> Guest JNI_OnLoad。CrashGuard 只负责记录 Guest
+  // VM 内的失败，不允许转交宿主 loader 执行。
+  const std::string package_name =
+      g_exam != nullptr && g_exam->package_name_str != nullptr
+          ? reinterpret_cast<dexvm::runtime::VString*>(
+                g_exam->package_name_str)->ToModifiedUtf8()
+          : std::string();
+  ctx->vm->natives.SetGuestProcessIdentity(
+      package_name, dexvm::runtime::GetContextDataDir());
+  CrashGuard guard;
+  std::string load_error;
+  bool loaded = guard.Run(
+      [&](std::string* e) {
+        return ctx->vm->natives.LoadGuestNativeLibrary(
+            ctx->env, path, ctx->app_loader, e);
+      },
+      &load_error);
+  if (!loaded) {
+    *error = load_error;
+    rec.detail = std::move(load_error);
+    rec.ok = false;
+    ProgressAppend("native load FAIL " + name + ": " + *error);
+    ctx->log.push_back(std::move(rec));
+    return false;
+  }
+
+  const dexvm::jni::SharedLibrary* library = ctx->vm->natives.Find(path);
+  rec.ok = true;
+  if (library != nullptr && library->on_load_called &&
+      library->on_load_version != 0) {
+    rec.detail = std::string(library->guest_native ? "guest native VM" :
+                             "host ABI native backend") +
+                 " ok, JNI_OnLoad version=" +
+                 std::to_string(library->on_load_version) + " ok";
+  } else {
+    rec.detail = std::string(library != nullptr && library->guest_native
+                                 ? "guest native VM"
+                                 : "host ABI native backend") +
+                 " ok, no JNI_OnLoad";
+  }
+  rec.detail += ", registered natives now " +
+                std::to_string(CountRegisteredNatives(ctx->state->linker));
+
+  // JNI_OnLoad 期间 RegisterNatives/FindClass 抛出的 Guest 异常按 loadLibrary
+  // 语义上抛（builtins LoadLibraryCommon 传播 pending）。
+  if (ctx->state->HasPendingException()) {
+    dexvm::runtime::ObjHeader* exception = ctx->state->pending_exception;
+    std::string description = DescribeGuestException(exception);
+    if (exception == nullptr) description = "Ljava/lang/Throwable;";
+    for (size_t i = 0; i < ctx->state->last_throw_backtrace.size() && i < 4; ++i) {
+      description += "\n        at " + ctx->state->last_throw_backtrace[i];
+    }
+    rec.ok = false;
+    rec.detail += "; guest exception pending after load: " + description;
+    *error = rec.detail;
+    ctx->log.push_back(std::move(rec));
+    return false;
+  }
+  ctx->log.push_back(std::move(rec));
+  ProgressAppend("native load ok " + name + ": " + ctx->log.back().detail);
+  return true;
+}
+
+// ---- 缺口分类（exam_smoke 同款；kNativeLib 建议修法按设备端措辞）----
+
+enum class GapType {
+  kMissingClass,
+  kMissingMethod,
+  kMissingMethodBody,
+  kMissingField,
+  kUnsupported,
+  kException,
+  kNativeLib,
+  kOther,
+};
+
+const char* GapTypeName(GapType t) {
+  switch (t) {
+    case GapType::kMissingClass: return "missing-class";
+    case GapType::kMissingMethod: return "missing-method";
+    case GapType::kMissingMethodBody: return "missing-method-body";
+    case GapType::kMissingField: return "missing-field";
+    case GapType::kUnsupported: return "unsupported";
+    case GapType::kException: return "exception";
+    case GapType::kNativeLib: return "native-lib";
+    default: return "other";
+  }
+}
+
+struct Gap {
+  GapType type = GapType::kOther;
+  std::string target;   // guest 类.方法/字段（descriptor/签名文本）
+  std::string phase;    // 生命周期 phase
+  std::string caller;   // 调用方（guest 栈顶或 phase）
+  std::vector<std::string> stack;  // guest 栈快照（抛出瞬间）
+  std::string diagnosis;  // 异常类:消息 / 原始错误
+  std::string fix;      // 建议修法（语义归因，非壳适配）
+};
+
+// jre-excluded 黑名单（runtime-libs/jre-excluded.txt：VM 内建职责）
+bool IsJreExcluded(const std::string& desc) {
+  static const char* kList[] = {
+      "Ljava/lang/Object;",       "Ljava/lang/Class;",
+      "Ljava/lang/ClassLoader;",  "Ljava/lang/Thread;",
+      "Ljava/lang/ThreadGroup;",  "Ljava/lang/Throwable;",
+      "Ljava/lang/System;",       "Ljava/lang/Runtime;",
+      "Ljava/lang/Enum;",         "Ljava/lang/reflect/Method;",
+      "Ljava/lang/reflect/Constructor;", "Ljava/lang/reflect/Proxy;",
+      "Ljava/lang/reflect/InvocationHandler;",
+      "Ljava/util/concurrent/locks/LockSupport;",
+      "Ljava/io/FileDescriptor;", "Ljava/io/InputStream;",
+      "Ljava/io/FileInputStream;", "Ljava/io/FileOutputStream;",
+      "Ljava/net/Socket;",        "Ljava/net/ServerSocket;",
+      "Ljava/lang/Process;",      "Ljava/lang/ProcessBuilder;",
+      // Lsun/misc/Unsafe; 已按 §31.7 归位 lib 壳（runtime.dex 打包，转发
+      // jdk.internal.misc.Unsafe）；VM 内建职责只剩 jdk 面。
+      "Ljdk/internal/misc/Unsafe;",
+  };
+  for (const char* d : kList) {
+    if (desc == d) return true;
+  }
+  return false;
+}
+
+// 建议修法：按缺口类型 + 目标 descriptor 家族归因（语义面，非壳特判）
+std::string SuggestFix(GapType type, const std::string& target) {
+  // 目标可能是类 descriptor、"Lcls;.name(sig)ret" 或 "Lcls;.name:type"
+  std::string cls = target;
+  size_t dot = cls.find('.');
+  if (dot != std::string::npos) cls = cls.substr(0, dot);
+  bool javaish = cls.rfind("Ljava/", 0) == 0 || cls.rfind("Lsun/", 0) == 0 ||
+                 cls.rfind("Ljdk/", 0) == 0;
+  bool androidish = cls.rfind("Landroid/", 0) == 0 || cls.rfind("Landroidx/", 0) == 0;
+  bool dalvik = cls.rfind("Ldalvik/", 0) == 0;
+
+  switch (type) {
+    case GapType::kMissingClass:
+      if (IsJreExcluded(cls)) {
+        return "VM 内建类（jre-excluded 黑名单，core/builtins 注册）";
+      }
+      if (javaish) return "VM 内建类（java 常用面，core/builtins 注册）";
+      if (dalvik) return "VM 内建（dalvik.system 语义面，core/builtins）";
+      if (androidish) return "framework 内建类补全（core/framework_builtins）";
+      return "app dex 类缺失（loader 覆盖范围/类不存在——归因后置）";
+    case GapType::kMissingMethod:
+    case GapType::kMissingMethodBody:
+      if (javaish || dalvik) return "VM intrinsic 方法面补全（core/builtins）";
+      if (androidish) return "framework 内建方法面补全（core/framework_builtins）";
+      return "guest 方法面缺口（接口/父类语义或解释器派发语义）";
+    case GapType::kMissingField:
+      if (javaish || dalvik) return "VM 内建字段面补全（core/builtins）";
+      if (androidish) return "framework 内建字段面补全（core/framework_builtins）";
+      return "guest 字段面缺口（类布局/链接语义）";
+    case GapType::kUnsupported:
+      return "解释器/内建语义缺口（core/interpreter 或 builtins 按 Android 语义补）";
+    case GapType::kNativeLib:
+      return "loadLibrary 语义面/库依赖/权限边界（设备 Guest Native VM 结果；"
+             "非设备环境时为宿主特权边界 docs 29.2）";
+    case GapType::kException:
+      return "异常路径按 Android 语义补齐（core/exception + builtins 异常类）";
+    default:
+      return "按卡点诊断归因（语义缺口或宿主特权边界）";
+  }
+}
+
+// 从 phase 失败诊断 + guest 栈快照提取缺口
+std::vector<Gap> ClassifyFailure(const std::string& phase, const std::string& error,
+                                 const std::vector<std::string>& stack) {
+  std::vector<Gap> out;
+  Gap g;
+  g.phase = phase;
+  g.diagnosis = error;
+  g.stack = stack;
+  g.caller = stack.empty() ? "(host) phase=" + phase : stack[0] + " (phase=" + phase + ")";
+
+  auto trim = [](std::string s) {
+    while (!s.empty() && (s.back() == ' ' || s.back() == ')')) s.pop_back();
+    return s;
+  };
+
+  // 1. "class not found: <desc>"
+  size_t p = error.find("class not found: ");
+  if (p != std::string::npos) {
+    std::string desc = error.substr(p + std::strlen("class not found: "));
+    size_t cut = desc.find(" (");
+    if (cut != std::string::npos) desc = desc.substr(0, cut);
+    g.type = GapType::kMissingClass;
+    g.target = trim(desc);
+    g.fix = SuggestFix(g.type, g.target);
+    out.push_back(g);
+    return out;
+  }
+  // 2. "no such method on <cls>"
+  p = error.find("no such method on ");
+  if (p != std::string::npos) {
+    std::string cls = error.substr(p + std::strlen("no such method on "));
+    size_t cut = cls.find(" (");
+    if (cut != std::string::npos) cls = cls.substr(0, cut);
+    g.type = GapType::kMissingMethod;
+    g.target = trim(cls);
+    g.fix = SuggestFix(g.type, g.target);
+    out.push_back(g);
+    return out;
+  }
+  // 3. 异常诊断 "<desc>;: <msg>"（desc 形如 Ljava/lang/XxxError;，可被外层
+  //    "(...)" 包裹——如 class init failed 包装）
+  {
+    size_t semi = error.rfind(";: ");
+    if (semi != std::string::npos) {
+      // 向前回溯 descriptor（'L' + [A-Za-z0-9_/$]* + ';'；'L' 是 alnum 会被
+      // 吞进回溯，故落点即 'L' 起点，校验前一字符为分隔符）
+      size_t start = semi;
+      while (start > 0) {
+        char c = error[start - 1];
+        if (isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$' || c == '/') {
+          start--;
+        } else {
+          break;
+        }
+      }
+      bool boundary_ok =
+          start < semi && error[start] == 'L' &&
+          (start == 0 || !(isalnum(static_cast<unsigned char>(error[start - 1])) ||
+                           error[start - 1] == '_' || error[start - 1] == '$' ||
+                           error[start - 1] == '/'));
+      if (boundary_ok) {
+        std::string desc = error.substr(start, semi + 1 - start);
+        std::string msg = error.substr(semi + 3);
+        while (!msg.empty() && (msg.back() == ')' || msg.back() == ' ')) msg.pop_back();
+        g.diagnosis = desc + ": " + msg;
+        if (desc == "Ljava/lang/NoClassDefFoundError;") {
+          g.type = GapType::kMissingClass;
+          g.target = trim(msg);
+        } else if (desc == "Ljava/lang/NoSuchMethodError;") {
+          g.type = GapType::kMissingMethod;
+          g.target = trim(msg);
+        } else if (desc == "Ljava/lang/NoSuchFieldError;") {
+          g.type = GapType::kMissingField;
+          g.target = trim(msg);
+        } else if (desc == "Ljava/lang/UnsupportedOperationException;" &&
+                   msg.rfind("no code: ", 0) == 0) {
+          g.type = GapType::kMissingMethodBody;
+          g.target = trim(msg.substr(std::strlen("no code: ")));
+        } else if (desc == "Ljava/lang/UnsupportedOperationException;") {
+          g.type = GapType::kUnsupported;
+          g.target = trim(msg);
+        } else if (desc == "Ljava/lang/UnsatisfiedLinkError;") {
+          g.type = GapType::kNativeLib;
+          g.target = trim(msg);
+        } else if (desc == "Ljava/lang/AbstractMethodError;") {
+          g.type = GapType::kMissingMethodBody;
+          g.target = trim(msg);
+        } else {
+          g.type = GapType::kException;
+          g.target = desc + (msg.empty() ? "" : ": " + trim(msg));
+        }
+        g.fix = SuggestFix(g.type, g.target);
+        out.push_back(g);
+        return out;
+      }
+    }
+  }
+  // 4. 其它（含 "no code: <sig>" 裸消息）
+  p = error.find("no code: ");
+  if (p != std::string::npos) {
+    g.type = GapType::kMissingMethodBody;
+    g.target = trim(error.substr(p + std::strlen("no code: ")));
+    g.fix = SuggestFix(g.type, g.target);
+    out.push_back(g);
+    return out;
+  }
+  g.type = GapType::kOther;
+  g.target = error;
+  g.fix = SuggestFix(g.type, g.target);
+  out.push_back(g);
+  return out;
+}
+
+// ---- 语义面自检（新内建面经真实解释器执行验证，报告记录）----
+struct Probe {
+  std::string name;
+  bool ok = false;
+  std::string detail;
+};
+
+dexvm::runtime::VMethod* ProbeFindStatic(dexvm::runtime::VClass* klass, const char* name,
+                                         std::vector<std::string> params, const char* ret) {
+  for (auto& m : klass->direct_methods) {
+    if (m.IsStatic() && m.name == name && m.return_type == ret && m.param_types == params) return &m;
+  }
+  return nullptr;
+}
+dexvm::runtime::VMethod* ProbeFindVirtual(dexvm::runtime::VClass* klass, const char* name,
+                                          std::vector<std::string> params, const char* ret) {
+  dexvm::runtime::VMethod probe;
+  probe.name = name;
+  probe.param_types = std::move(params);
+  probe.return_type = ret;
+  return klass->FindInterfaceImpl(&probe);
+}
+
+void RunFaceProbes(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker& linker,
+                   std::vector<Probe>* out) {
+  using dexvm::runtime::InvokeMethod;
+  using dexvm::runtime::ObjHeader;
+  using dexvm::runtime::Value;
+  using dexvm::runtime::VArray;
+  using dexvm::runtime::VClass;
+  using dexvm::runtime::VMethod;
+  using dexvm::runtime::VObject;
+  using dexvm::runtime::VString;
+
+  auto add = [&](const char* name, bool ok, const std::string& detail) {
+    Probe p;
+    p.name = name;
+    p.ok = ok;
+    p.detail = detail;
+    out->push_back(std::move(p));
+    state.ClearException();
+  };
+
+  // 1. 链接补全接口：java.util.ArrayList 可链接+初始化（Iterable/Cloneable 面）
+  {
+    VClass* al = linker.FindClass("Ljava/util/ArrayList;");
+    bool ok = al != nullptr && linker.InitializeClass(al, &state) && !state.HasPendingException();
+    std::string detail = al == nullptr ? linker.last_error() : "linked+initialized";
+    if (!ok && state.HasPendingException()) detail += " (pending)";
+    add("link java.util.ArrayList", ok, detail);
+  }
+  // 2. System 常用静态面：currentTimeMillis
+  {
+    VClass* sys = linker.FindClass("Ljava/lang/System;");
+    VMethod* m = sys != nullptr ? ProbeFindStatic(sys, "currentTimeMillis", {}, "J") : nullptr;
+    Value r{};
+    bool ok = m != nullptr && InvokeMethod(state, m, nullptr, 0, &r) && r.l != 0;
+    add("System.currentTimeMillis()", ok, ok ? std::to_string(r.l) : "invoke failed");
+  }
+  // 3. 反射面：Class.getDeclaredMethod + Method.invoke（docs 29 壳必用）
+  {
+    VClass* cls_class = linker.FindClass("Ljava/lang/Class;");
+    VClass* sb = linker.FindClass("Ljava/lang/StringBuilder;");
+    VClass* cls_arr = linker.FindArrayClass(cls_class);
+    bool ok = false;
+    std::string detail = "skipped";
+    if (cls_class != nullptr && sb != nullptr) {
+      // StringBuilder.append(String) 反射调用
+      VArray* params = linker.AllocArray(cls_arr, 1);
+      if (params != nullptr) {
+        ObjHeader* str_cls = reinterpret_cast<ObjHeader*>(linker.FindClass("Ljava/lang/String;"));
+        std::memcpy(params->data(), &str_cls, sizeof(str_cls));
+      }
+      VString* name = linker.AllocString(u"append");
+      VMethod* gdm = ProbeFindVirtual(cls_class, "getDeclaredMethod",
+                                      {"Ljava/lang/String;", "[Ljava/lang/Class;"},
+                                      "Ljava/lang/reflect/Method;");
+      Value args[3] = {};
+      args[0].ref = reinterpret_cast<ObjHeader*>(sb);
+      args[1].ref = reinterpret_cast<ObjHeader*>(name);
+      args[2].ref = reinterpret_cast<ObjHeader*>(params);
+      Value mirror{};
+      if (gdm != nullptr && InvokeMethod(state, gdm, args, 3, &mirror) && mirror.ref != nullptr) {
+        // setAccessible(true) + invoke(sbInstance, ["hi"])
+        VMethod* sa = ProbeFindVirtual(mirror.ref->klass, "setAccessible", {"Z"}, "V");
+        Value sa_a[2] = {};
+        sa_a[0].ref = mirror.ref;
+        sa_a[1].i = 1;
+        if (sa != nullptr) InvokeMethod(state, sa, sa_a, 2, nullptr);
+        VObject* sbi = linker.AllocObject(sb);
+        VMethod* ctor = ProbeFindVirtual(sb, "<init>", {}, "V");
+        Value cself{};
+        cself.ref = sbi;
+        if (ctor != nullptr) InvokeMethod(state, ctor, &cself, 1, nullptr);
+        VClass* obj_arr = linker.FindArrayClass(linker.FindClass("Ljava/lang/Object;"));
+        VArray* argv = linker.AllocArray(obj_arr, 1);
+        ObjHeader* hi = reinterpret_cast<ObjHeader*>(linker.AllocString(u"hi"));
+        if (argv != nullptr) std::memcpy(argv->data(), &hi, sizeof(hi));
+        VMethod* inv = ProbeFindVirtual(mirror.ref->klass, "invoke",
+                                        {"Ljava/lang/Object;", "[Ljava/lang/Object;"},
+                                        "Ljava/lang/Object;");
+        Value ia[3] = {};
+        ia[0].ref = mirror.ref;
+        ia[1].ref = reinterpret_cast<ObjHeader*>(sbi);
+        ia[2].ref = reinterpret_cast<ObjHeader*>(argv);
+        Value ret{};
+        if (inv != nullptr && InvokeMethod(state, inv, ia, 3, &ret) && ret.ref != nullptr) {
+          // append 返回 this；toString 应为 "hi"
+          VMethod* ts = ProbeFindVirtual(ret.ref->klass, "toString", {}, "Ljava/lang/String;");
+          Value tself{};
+          tself.ref = ret.ref;
+          Value outv{};
+          if (ts != nullptr && InvokeMethod(state, ts, &tself, 1, &outv) && outv.ref != nullptr) {
+            std::string got = static_cast<VString*>(outv.ref)->ToModifiedUtf8();
+            ok = got == "hi";
+            detail = ok ? "append(String) via reflection -> \"hi\"" : "got \"" + got + "\"";
+          }
+        }
+        if (!ok && detail == "skipped") detail = "invoke chain failed";
+      }
+    }
+    add("Class.getDeclaredMethod + Method.invoke", ok, detail);
+  }
+  // 4. hidden API 面：VMRuntime.setHiddenApiExemptions（docs 29.2③）
+  {
+    VClass* vmr = linker.FindClass("Ldalvik/system/VMRuntime;");
+    VMethod* gr = vmr != nullptr ? ProbeFindStatic(vmr, "getRuntime", {}, "Ldalvik/system/VMRuntime;")
+                                : nullptr;
+    Value rt{};
+    bool ok = gr != nullptr && InvokeMethod(state, gr, nullptr, 0, &rt) && rt.ref != nullptr;
+    std::string detail = "getRuntime failed";
+    if (ok) {
+      VClass* str_cls2 = linker.FindClass("Ljava/lang/String;");
+      VClass* str_arr = linker.FindArrayClass(str_cls2);
+      VArray* ex = linker.AllocArray(str_arr, 1);
+      ObjHeader* L = reinterpret_cast<ObjHeader*>(linker.AllocString(u"L"));
+      if (ex != nullptr) std::memcpy(ex->data(), &L, sizeof(L));
+      VMethod* se = ProbeFindVirtual(rt.ref->klass, "setHiddenApiExemptions",
+                                     {"[Ljava/lang/String;"}, "V");
+      Value sa[2] = {};
+      sa[0].ref = rt.ref;
+      sa[1].ref = reinterpret_cast<ObjHeader*>(ex);
+      ok = se != nullptr && InvokeMethod(state, se, sa, 2, nullptr);
+      detail = ok ? "setHiddenApiExemptions([L]) recorded" : "setHiddenApiExemptions failed";
+    }
+    add("VMRuntime.setHiddenApiExemptions", ok, detail);
+  }
+  // 5. Thread.currentThread 语义面
+  {
+    VClass* thr = linker.FindClass("Ljava/lang/Thread;");
+    VMethod* ct = thr != nullptr ? ProbeFindStatic(thr, "currentThread", {}, "Ljava/lang/Thread;")
+                                : nullptr;
+    Value r{};
+    bool ok = ct != nullptr && InvokeMethod(state, ct, nullptr, 0, &r) && r.ref != nullptr;
+    std::string detail = ok ? "current thread allocated" : "currentThread failed";
+    if (ok) {
+      VMethod* gn = ProbeFindVirtual(r.ref->klass, "getName", {}, "Ljava/lang/String;");
+      Value self{};
+      self.ref = r.ref;
+      Value nm{};
+      if (gn != nullptr && InvokeMethod(state, gn, &self, 1, &nm) && nm.ref != nullptr) {
+        detail += " name=" + static_cast<VString*>(nm.ref)->ToModifiedUtf8();
+      }
+    }
+    add("Thread.currentThread()", ok, detail);
+  }
+  // 6. 异常类补全面
+  {
+    const char* kNeed[] = {"Ljava/lang/UnsatisfiedLinkError;", "Ljava/lang/IllegalAccessError;",
+                           "Ljava/lang/NoSuchMethodException;", "Ljava/lang/SecurityException;",
+                           "Ljava/lang/reflect/InvocationTargetException;"};
+    bool ok = true;
+    std::string missing;
+    for (const char* d : kNeed) {
+      if (linker.FindClass(d) == nullptr) {
+        ok = false;
+        missing += d;
+      }
+    }
+    add("exception class batch", ok, ok ? "all present" : "missing " + missing);
+  }
+}
+
+// printf 风格报告拼装
+void AppendFmt(std::string* out, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void AppendFmt(std::string* out, const char* fmt, ...) {
+  char stack_buf[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = std::vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+  va_end(ap);
+  if (n < 0) return;
+  if (static_cast<size_t>(n) < sizeof(stack_buf)) {
+    out->append(stack_buf, static_cast<size_t>(n));
+    return;
+  }
+  std::vector<char> big(static_cast<size_t>(n) + 1);
+  va_start(ap, fmt);
+  std::vsnprintf(big.data(), big.size(), fmt, ap);
+  va_end(ap);
+  out->append(big.data(), static_cast<size_t>(n));
+}
+
+std::string FirstLine(const std::string& s, size_t max_len) {
+  size_t nl = s.find('\n');
+  std::string one = nl == std::string::npos ? s : s.substr(0, nl);
+  if (one.size() > max_len) one = one.substr(0, max_len) + "...";
+  return one;
+}
+// M3 考试入口：exam_smoke 同款引导 + LifecycleDriver + 逐 phase/缺口诊断 +
+// System.loadLibrary 设备真 loader。返回结构化报告（恒非 null）。
+std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
+                              const std::string& apk_path) {
+  const char* boot_path = runtime_dex_path.c_str();
+  const char* app_path = apk_path.c_str();
+  std::string report;
+
+  using dexvm::framework::ConfigFromManifest;
+  using dexvm::framework::LifecycleConfig;
+  using dexvm::framework::LifecycleDriver;
+  using dexvm::framework::PhaseRecord;
+  using dexvm::runtime::ClassLinker;
+  using dexvm::runtime::InternTable;
+  using dexvm::runtime::VClass;
+  using dexvm::runtime::VObject;
+  using dexvm::runtime::VMState;
+
+  do {
+    if (boot_path == nullptr || app_path == nullptr) {
+      report = "FAIL null path argument";
+      break;
+    }
+    const std::string runtime_dex(boot_path);
+    const std::string target_apk(app_path);
+    const std::string native_lib_dir = DirName(target_apk) + "/nativeLibDir";
+
+    // ---- 设备 loader 上下文（APK lib/<abi> 索引 + nativeLibDir）----
+    ExamDeviceContext ctx;
+    ctx.native_lib_dir = native_lib_dir;
+    ::mkdir(native_lib_dir.c_str(), 0755);
+    std::string so_err;
+    bool so_index_ok = ctx.so_index.Build(target_apk, &so_err);
+
+    // ---- 引导 VM（exam_smoke 同款：RegisterBuiltins + RegisterFrameworkBuiltins）----
+    dexvm::mem::Heap heap;
+    InternTable intern;
+    ClassLinker linker(&heap, &intern);
+    dexvm::runtime::RegisterBuiltins(&linker);
+    dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+    VMState state;
+    state.heap = &heap;
+    state.intern = &intern;
+    state.linker = &linker;
+    // 自动 GC 接线（docs 12 章 22.10）：分配失败→GC 重试链 + OOM 预留单例
+    dexvm::gc::GcAttach(state);
+    dexvm::runtime::EnsureOomReserve(state);
+
+    // guest JNI 面（InitJNIEnvExt：VMState->JNIEnvExt 登记 + native 派发钩子）
+    dexvm::jni::JavaVMExt vm;
+    dexvm::jni::InitJavaVMExt(&vm);
+    dexvm::jni::JNIEnvExt jni_env;
+    dexvm::jni::InitJNIEnvExt(&jni_env, &vm, &state);
+    InstallJniTrace(&jni_env);  // JNI 面包屑（诊断；缺口归因用）
+
+    std::string err;
+    std::vector<std::unique_ptr<dexvm::apk::Session>> sessions;
+    std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+
+    // boot classpath：runtime.dex
+    {
+      auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+      if (boot == nullptr || boot->dex_blobs().empty()) {
+        report = "FAIL: open runtime.dex: " + err;
+        break;
+      }
+      for (const auto& blob : boot->dex_blobs()) {
+        std::string derr;
+        auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+        if (dex_file == nullptr) {
+          report = "FAIL: parse boot dex " + blob.name + ": " + derr;
+          break;
+        }
+        linker.AddBootDexFile(dex_file.get());
+        owned_dex.push_back(std::move(dex_file));
+      }
+      if (!report.empty()) break;
+      sessions.push_back(std::move(boot));
+    }
+
+    // 考卷 APK：app loader（18 dex / 梆梆伪加固）
+    auto app_session = dexvm::apk::Session::Open(target_apk, &err);
+    if (app_session == nullptr || app_session->dex_blobs().empty()) {
+      report = "FAIL: open target APK: " + err;
+      break;
+    }
+    for (const auto& blob : app_session->dex_blobs()) {
+      std::string derr;
+      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      if (dex_file == nullptr) {
+        report = "FAIL: parse app dex " + blob.name + ": " + derr;
+        break;
+      }
+      linker.AddAppDexFile(dex_file.get());
+      owned_dex.push_back(std::move(dex_file));
+    }
+    if (report.rfind("FAIL", 0) == 0) break;
+    sessions.push_back(std::move(app_session));
+
+    VObject* app_loader = nullptr;
+    {
+      VClass* cl = linker.FindClass("Ljava/lang/ClassLoader;");
+      app_loader = cl != nullptr ? linker.AllocObject(cl) : nullptr;
+      if (app_loader == nullptr) {
+        report = "FAIL: app loader alloc";
+        break;
+      }
+      linker.loaders().BindObject(app_loader, linker.loaders().default_app());
+      // M5 资源面：APK zip 为 app loader 资源源（META-INF/services 等 entry）
+      linker.loaders().default_app()->resource_zips.push_back(target_apk);
+    }
+
+    // ---- System.loadLibrary 设备钩子（真 loader；exam 结束解除）----
+    ctx.vm = &vm;
+    ctx.env = &jni_env;
+    ctx.state = &state;
+    ctx.app_loader = app_loader;
+    g_exam = &ctx;
+    dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
+
+    ProgressClear();
+    ProgressAppend("target: " + target_apk);
+    ProgressAppend("boot: " + runtime_dex);
+    // ---- Manifest（考卷身份核对 = 测试数据断言，非壳适配）----
+    const dexvm::apk::ManifestInfo& mi = sessions.back()->manifest();
+    LifecycleConfig cfg = ConfigFromManifest(mi);
+    bool identity_ok = cfg.application_class == "com.zhihu.android.app.ZhihuApplication";
+
+    // ---- VM 语义面补全（标准 Android framework API + 虚拟身份，报告记录）----
+    std::vector<std::string> sem_added;
+    std::vector<Probe> probes;
+
+    // ---- LifecycleDriver 驱动 + 逐 phase 记录 ----
+    std::vector<PhaseRecord> records;
+    std::vector<std::vector<std::string>> stack_at_failure;
+    LifecycleDriver driver(state, app_loader);
+    driver.set_observer([&](const std::string& phase, bool begin, const PhaseRecord* rec) {
+      if (begin) {
+        // messagePump 的 begin 在 PumpLooperQueues 失败后才到达（泵先行、失败
+        // 才补记录）——此时 last_throw_backtrace 已是泵内抛出栈，清空会丢诊断；
+        // 其余 phase 正常清空隔离。
+        if (phase != "messagePump") state.last_throw_backtrace.clear();
+        return;
+      }
+      if (rec == nullptr) return;
+      records.push_back(*rec);
+      if (!rec->ok) {
+        stack_at_failure.push_back(state.last_throw_backtrace);
+        ProgressAppend("phase " + phase + " FAIL: " + rec->error);
+      } else {
+        stack_at_failure.push_back({});
+        ProgressAppend("phase " + phase + " ok (" + std::to_string(rec->elapsed_ms) + " ms)");
+      }
+    });
+    // ProviderInfo 预装配/注册诊断实时汇（FileProvider resolveContentProvider 面）
+    driver.set_diagnostic_sink(
+        [](const std::string& line) { ProgressAppend("preg " + line); });
+    // M4.3：guest 执行期 native 崩溃护栏（解释器 SIGSEGV/栈溢出等 -> 可观测
+    // 停点，报告照常产出；VM 自身 bug 如实记录为 vm-crash 缺口，不吞）。
+    // 覆盖 semface/探针/生命周期链全部 guest 执行面。
+    bool ran = false;
+    bool vm_crash = false;
+    bool vm_signal_crash = false;
+    std::string vm_crash_detail;
+    std::vector<std::string> crash_frames;  // 崩溃瞬间帧链（innermost 先）
+    std::string crash_frame_shape;          // 重复同帧 = 语义死循环；深链独帧 = 语义套娃
+    {
+      // M4.4：GuestTask 1:1 线程模型（docs 04 章 14.2）——guest 执行整体以
+      // main GuestTask 进协程调度器（Thread.start/join、Object.wait 的协程
+      // wait/wake 要求 guest 执行处于 guest task 上下文）。
+      dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
+      // 设备考 guest 全程预算放大（默认 60s 只救死锁；SecNeo 解密/业务链深跑
+      // 数分钟，60s 命中 = mid-flight 放弃、被误报 "unknown signal"——见
+      // GuestRunFailureReason 归因）。30min 仍是 hang 安全网。
+      dexvm::runtime::SetGuestRunBudgetMs(30ll * 60 * 1000);
+      CrashGuard guard;
+      bool ok = guard.Run(
+          [&](std::string* e) {
+            (void)e;
+            return dexvm::runtime::RunGuestMain(state, [&](dexvm::runtime::VMState&) -> bool {
+              semface::Complete(state, &linker, mi, target_apk, DirName(target_apk),
+                                native_lib_dir, &sem_added);
+              RunFaceProbes(state, linker, &probes);
+              ran = driver.Run(cfg);
+              // 考卷链驱动完成即收卷（guest 进程退出策略，builtins.h
+              // GuestSchedOps.request_stop 语义）：调度器残留 guest 线程（juc
+              // 线程池常驻 worker）不再把 run_main 拖到 30min 预算——链完成即
+              // 产出报告（预算仍兜底中途 hang）。
+              if (const dexvm::runtime::GuestSchedOps* sched =
+                      dexvm::runtime::GuestSched()) {
+                sched->request_stop();
+              }
+              return true;
+            });
+          },
+          &vm_crash_detail);
+      if (!ok) {
+        // 崩溃瞬间帧链快照（形态归因：重复同帧 = 语义死循环/终止条件失效；
+        // 深链独帧 = 语义套娃/人工递归）。siglongjmp 跳出 run_main，fiber 栈
+        // 未回收（调度器随 longjmp 弃置、栈仍映射），frame 指针可读；必须在
+        // GuestRuntimeReset 清表前快照。
+        const std::vector<dexvm::runtime::Frame*>& fs = state.frame_stack;
+        std::map<std::string, int> freq;
+        size_t depth = fs.size();
+        for (size_t i = depth; i > 0 && depth - i < 48; i--) {
+          const dexvm::runtime::Frame* f = fs[i - 1];
+          std::string s = "<unknown frame>";
+          if (f != nullptr && f->method != nullptr) {
+            s = (f->method->declaring != nullptr ? f->method->declaring->descriptor : "?") +
+                "." + f->method->name + " (dex_pc=" + std::to_string(f->dex_pc) + ")";
+          }
+          crash_frames.push_back(s);
+          std::string key = f != nullptr && f->method != nullptr ? f->method->name : "?";
+          freq[key]++;
+        }
+        std::string top;
+        int top_n = 0;
+        for (const auto& [name, n] : freq) {
+          if (n > top_n) {
+            top_n = n;
+            top = name;
+          }
+        }
+        crash_frame_shape = "guest frame depth=" + std::to_string(depth) +
+                            ", distinct methods=" + std::to_string(freq.size()) +
+                            ", most repeated=" + top + " x" + std::to_string(top_n) +
+                            (top_n >= 8 ? " (semantic loop suspect)" : "") +
+                            (depth >= 8 && top_n < 8 ? " (nesting/套娃 suspect)" : "");
+      }
+      // vm-crash（siglongjmp 跳出 run_main）后 guest task 句柄失效：复位防再入
+      dexvm::runtime::GuestRuntimeReset(&state);
+      if (!ok) {
+        vm_crash = true;
+        // 归因分流（"unknown signal" 误报修正）：CrashGuard 的 error 只在信号
+        // 路径写入（"guest native crash: SEGV_ACCERR @ 0x…"）；空 = 非信号失败
+        // （调度器预算中止/未进入），走 GuestRunFailureReason，不再冒充信号崩溃。
+        vm_signal_crash = vm_crash_detail.rfind("guest native crash", 0) == 0;
+        if (vm_crash_detail.empty()) {
+          const char* reason = dexvm::runtime::GuestRunFailureReason();
+          vm_crash_detail = std::string("guest execution failed without signal (") +
+                            (reason != nullptr && reason[0] != 0 ? reason
+                                                                : "RunGuestMain returned false") +
+                            ")";
+        }
+      }
+    }
+    if (vm_crash) {
+      PhaseRecord crash_rec;
+      crash_rec.name = vm_signal_crash ? "(vm-crash)" : "(guest-run-aborted)";
+      crash_rec.ok = false;
+      crash_rec.error = vm_crash_detail + " during guest execution (interpreter)";
+      records.push_back(crash_rec);
+      stack_at_failure.push_back({});
+    }
+
+    // ---- ExceptionInInitializerError 根因 post-mortem ----
+    // <clinit> 失败被 EnsureClassInitialized 包装（内层异常被遮蔽）：对失败类的
+    // <clinit> 直调复跑取内层异常与抛出栈（诊断面；失败 clinit 通常在首个缺口即
+    // 抛，复跑副作用可忽略）。root_cause[record 下标] = {内层诊断, 内层栈}。
+    std::map<size_t, std::pair<std::string, std::vector<std::string>>> root_cause;
+    if (!vm_crash) {  // vm-crash 后解释器状态不可信，不做 clinit 复跑
+    for (size_t i = 0; i < records.size(); i++) {
+      if (records[i].ok) continue;
+      const std::string& e = records[i].error;
+      size_t p = e.find("ExceptionInInitializerError;: ");
+      if (p == std::string::npos) continue;
+      size_t q = e.find(" <clinit> failed", p);
+      if (q == std::string::npos) continue;
+      std::string desc =
+          e.substr(p + std::strlen("ExceptionInInitializerError;: "), q - p -
+               std::strlen("ExceptionInInitializerError;: "));
+      VClass* k = linker.FindClass(desc);
+      dexvm::runtime::VMethod* clinit = nullptr;
+      if (k != nullptr) {
+        for (auto& m : k->direct_methods) {
+          if (m.name == "<clinit>") {
+            clinit = &m;
+            break;
+          }
+        }
+      }
+      if (clinit == nullptr) continue;
+      state.last_throw_backtrace.clear();
+      dexvm::runtime::Value rv{};
+      // 复跑同样经 guest main fiber（M4.4）：深 clinit 链递归按 4MB fiber 栈
+      // 承载，不压 1MB ART 线程栈（溢出根因修复）。
+      bool replay_ok = true;
+      dexvm::runtime::RunGuestMain(state, [&](dexvm::runtime::VMState& s) -> bool {
+        replay_ok = dexvm::runtime::InvokeMethod(s, clinit, nullptr, 0, &rv);
+        if (const dexvm::runtime::GuestSchedOps* sched = dexvm::runtime::GuestSched()) {
+          sched->request_stop();
+        }
+        return true;
+      });
+      dexvm::runtime::GuestRuntimeReset(&state);
+      if (!replay_ok && state.HasPendingException()) {
+        dexvm::runtime::ObjHeader* ex = state.pending_exception;
+        std::string idesc =
+            ex != nullptr && ex->klass != nullptr ? ex->klass->descriptor : "Ljava/lang/Throwable;";
+        std::string imsg;
+        if (ex != nullptr && ex->klass != nullptr) {
+          VObject* eo = reinterpret_cast<VObject*>(ex);
+          for (VClass* kk = eo->klass; kk != nullptr && imsg.empty(); kk = kk->super_class) {
+            for (const auto& f : kk->instance_fields) {
+              if (f.name == "detailMessage") {
+                dexvm::runtime::ObjHeader* s = nullptr;
+                std::memcpy(&s, eo->field_data() + f.offset, sizeof(s));
+                if (s != nullptr) {
+                  imsg = static_cast<dexvm::runtime::VString*>(s)->ToModifiedUtf8();
+                }
+                break;
+              }
+            }
+          }
+        }
+        state.ClearException();
+        root_cause[i] = {idesc + ": " + imsg, state.last_throw_backtrace};
+      } else {
+        state.ClearException();
+      }
+    }
+    }  // if (!vm_crash)
+
+    // ---- 缺口收集（内层根因优先归类；包装异常记录于 diagnosis）----
+    std::vector<Gap> gaps;
+    for (size_t i = 0; i < records.size(); i++) {
+      if (records[i].ok) continue;
+      auto it = root_cause.find(i);
+      if (it != root_cause.end()) {
+        std::vector<Gap> g = ClassifyFailure(records[i].name, it->second.first,
+                                             it->second.second);
+        for (Gap& gap : g) {
+          gap.diagnosis = it->second.first + " (wrapped: " + FirstLine(records[i].error, 160) + ")";
+        }
+        gaps.insert(gaps.end(), g.begin(), g.end());
+      } else {
+        std::vector<Gap> g = ClassifyFailure(records[i].name, records[i].error,
+                                             stack_at_failure[i]);
+        gaps.insert(gaps.end(), g.begin(), g.end());
+      }
+    }
+
+    // loadLibrary 段：全部尝试均成功（至少一次尝试）
+    const std::vector<LibLoadRecord>& loads = ctx.log;
+    for (const LibLoadRecord& l : loads) {
+      ProgressAppend("loadLibrary " + l.name + (l.ok ? " ok" : " FAIL") + " " + l.detail);
+    }
+    size_t loads_ok = 0;
+    for (const auto& l : loads) {
+      if (l.ok) loads_ok++;
+    }
+    bool loadlib_ok = !loads.empty() && loads_ok == loads.size();
+
+    // 断言底线（M3 设备端）：通过 loadLibrary 段 / 进入 application.attachBaseContext /
+    // 唯一卡点为明确记录的宿主特权·环境边界。
+    bool entered_attach = false;
+    for (const auto& r : records) {
+      if (r.name == "application.attachBaseContext") entered_attach = true;
+    }
+    bool native_boundary_only = !entered_attach && !records.empty() && !records.back().ok;
+    if (native_boundary_only) {
+      std::vector<Gap> blocking = ClassifyFailure(records.back().name, records.back().error, {});
+      for (const Gap& g : blocking) {
+        if (g.type != GapType::kNativeLib) native_boundary_only = false;
+      }
+    }
+    bool bottom_ok = entered_attach || loadlib_ok || native_boundary_only;
+
+    const char* verdict = "FAIL";
+    if (vm_crash) {
+      verdict = vm_signal_crash ? "FAIL (vm-crash)" : "FAIL (guest-run-aborted)";
+    } else if (identity_ok) {
+      if (entered_attach) verdict = "PASS (attachBaseContext)";
+      else if (loadlib_ok) verdict = "PASS (loadlib)";
+      else if (native_boundary_only) verdict = "PASS (env-boundary)";
+    } else {
+      verdict = "FAIL (identity)";
+    }
+
+    // ---- 结构化缺口报告 ----
+    AppendFmt(&report, "== zhihu exam report (M3 设备化 语义保真验证) ==\n");
+    AppendFmt(&report, "target: %s\n", target_apk.c_str());
+    AppendFmt(&report, "boot: %s (builtin classes after boot: %zu)\n", runtime_dex.c_str(),
+              linker.all_classes().size());
+    AppendFmt(&report, "nativeLibDir: %s\n", native_lib_dir.c_str());
+    if (so_index_ok) {
+      AppendFmt(&report, "apk native libs: %zu entries (%s), %.1f MB, other-abi %d\n",
+                ctx.so_index.entries().size(), kAbiDir,
+                static_cast<double>(ctx.so_index.abi_total_bytes()) / 1024.0 / 1024.0,
+                ctx.so_index.other_abi_count());
+    } else {
+      AppendFmt(&report, "apk native libs: index FAILED: %s\n", so_err.c_str());
+    }
+    AppendFmt(&report, "manifest: package=%s application=%s launcher=%s providers=%zu\n",
+              mi.package_name.c_str(), cfg.application_class.c_str(),
+              cfg.activity_class.c_str(), cfg.providers.size());
+    AppendFmt(&report, "identity check: %s\n", identity_ok ? "ok" : "MISMATCH");
+
+    AppendFmt(&report, "\n-- semantic face probes (%zu) --\n", probes.size());
+    for (const Probe& p : probes) {
+      AppendFmt(&report, "  %s %-40s %s\n", p.ok ? "ok  " : "FAIL", p.name.c_str(),
+                p.detail.c_str());
+    }
+
+    AppendFmt(&report, "\n-- vm semantic face completion (M3 exam boot, %zu items) --\n",
+              sem_added.size());
+    for (const std::string& s : sem_added) {
+      AppendFmt(&report, "  + %s\n", s.c_str());
+    }
+
+    // ProviderInfo 预装配/attach 注册诊断（FileProvider resolveContentProvider 面）
+    {
+      const auto& regs = driver.provider_registration();
+      AppendFmt(&report, "\n-- provider registration (%zu) --\n", regs.size());
+      for (const std::string& s : regs) {
+        AppendFmt(&report, "  %s\n", s.c_str());
+        ProgressAppend("preg " + s);
+      }
+    }
+
+    AppendFmt(&report, "\n-- native library execution (%zu loads, %zu ok) --\n", loads.size(),
+              loads_ok);
+    for (size_t i = 0; i < loads.size(); i++) {
+      const LibLoadRecord& l = loads[i];
+      AppendFmt(&report, "  [%zu] %s -> %s\n", i + 1, l.name.c_str(), l.path.c_str());
+      if (!l.extract.empty()) AppendFmt(&report, "      %s\n", l.extract.c_str());
+      AppendFmt(&report, "      %s %s\n", l.ok ? "ok  " : "FAIL", l.detail.c_str());
+    }
+
+    // RegisterNatives 生效证据：JNI_OnLoad 登记的 native 方法清单
+    {
+      std::vector<std::string> natives;
+      for (dexvm::runtime::VClass* k : linker.all_classes()) {
+        for (const auto& m : k->direct_methods) {
+          if (m.jni_native_fn != nullptr) {
+            natives.push_back(k->descriptor + "." + m.name + m.shorty + " (direct)");
+          }
+        }
+        for (const auto& m : k->virtual_methods) {
+          if (m.jni_native_fn != nullptr) {
+            natives.push_back(k->descriptor + "." + m.name + m.shorty + " (virtual)");
+          }
+        }
+      }
+      AppendFmt(&report, "\n-- registered native methods (%zu, RegisterNatives) --\n",
+                natives.size());
+      for (const std::string& s : natives) {
+        AppendFmt(&report, "  %s\n", s.c_str());
+      }
+    }
+
+    // JNI 面包屑尾部（诊断：guest native 崩溃前的 FindClass/Get*ID/字段链）
+    {
+      const std::vector<std::string>& tr = ctx.jni_trace;
+      size_t show = tr.size() > 40 ? 40 : tr.size();
+      AppendFmt(&report, "\n-- jni trace (last %zu of %zu in ring; %zu total) --\n", show, tr.size(),
+                ctx.jni_trace_calls);
+      for (size_t i = tr.size() - show; i < tr.size(); i++) {
+        AppendFmt(&report, "  %s\n", tr[i].c_str());
+      }
+    }
+
+    AppendFmt(&report, "\n-- phase sequence (%zu, chain %s) --\n", records.size(),
+              ran ? "completed" : "fail-stop");
+    for (size_t i = 0; i < records.size(); i++) {
+      AppendFmt(&report, "  [%zu] %-32s %s %lldms\n", i + 1, records[i].name.c_str(),
+                records[i].ok ? "ok  " : "FAIL",
+                static_cast<long long>(records[i].elapsed_ms));
+      if (!records[i].ok) {
+        AppendFmt(&report, "        diagnosis: %s\n",
+                  FirstLine(records[i].error, 400).c_str());
+      }
+    }
+    AppendFmt(&report, "stop point: %s\n",
+              records.empty() ? "(none)" : records.back().name.c_str());
+    if (!records.empty() && !records.back().ok) {
+      AppendFmt(&report, "stop diagnosis: %s\n", records.back().error.c_str());
+    }
+    if (!crash_frames.empty()) {
+      // 崩溃帧链形态（归因：同帧重复 = 语义死循环；深链独帧 = 语义套娃）
+      AppendFmt(&report, "\n-- crash frame chain (%zu innermost of %s) --\n", crash_frames.size(),
+                crash_frame_shape.c_str());
+      for (const std::string& f : crash_frames) {
+        AppendFmt(&report, "  at %s\n", f.c_str());
+      }
+    }
+
+    AppendFmt(&report, "\n-- gap list (%zu entries) --\n", gaps.size());
+    for (size_t i = 0; i < gaps.size(); i++) {
+      const Gap& g = gaps[i];
+      AppendFmt(&report, "  #%zu [%s] %s\n", i + 1, GapTypeName(g.type), g.target.c_str());
+      AppendFmt(&report, "      caller: %s\n", g.caller.c_str());
+      AppendFmt(&report, "      diagnosis: %s\n", g.diagnosis.c_str());
+      for (size_t f = 0; f < g.stack.size() && f < 12; f++) {
+        AppendFmt(&report, "        at %s\n", g.stack[f].c_str());
+      }
+      AppendFmt(&report, "      fix: %s\n", g.fix.c_str());
+    }
+    // 分类统计（unique target）
+    std::map<std::string, int> by_type;
+    std::map<std::string, int> unique;
+    for (const Gap& g : gaps) {
+      by_type[GapTypeName(g.type)]++;
+      unique[std::string(GapTypeName(g.type)) + " " + g.target]++;
+    }
+    AppendFmt(&report, "\n-- gap summary --\n");
+    for (const auto& [k, v] : by_type) {
+      AppendFmt(&report, "  %-22s %d\n", k.c_str(), v);
+    }
+    AppendFmt(&report, "  unique (type,target)   %zu\n", unique.size());
+
+    AppendFmt(&report, "\n-- bottom line --\n");
+    if (vm_crash) {
+      AppendFmt(&report, "%s (%s)\n",
+                vm_signal_crash ? "vm native crash: YES" : "guest run aborted (no signal)",
+                vm_crash_detail.c_str());
+    }
+    // 堆水位 + 自动 GC 观测（docs 12 章 22.10 AllocateInternalWithGc 重试链）：
+    // gc 轮数/累计回收/重试链救回次数。裸兜底异常诊断面：klass==null 兜底 =
+    // 异常类缺失或堆分配失败；used≈capacity 即 OOM 归因（自动 GC 耗尽 =
+    // 存活集超容量）。
+    AppendFmt(&report, "heap: %.1f MB used / %zu MB cap, live %zu, gc %zu runs (%.1f MB freed, %zu alloc recovered)\n",
+              heap.bytes_allocated() / (1024.0 * 1024.0), heap.capacity() / (1024 * 1024),
+              heap.live_count(), heap.gc_runs(), heap.gc_freed_bytes() / (1024.0 * 1024.0),
+              heap.alloc_recovered());
+    AppendFmt(&report, "loadLibrary segment passed: %s (%zu loads, %zu ok)\n",
+              loadlib_ok ? "YES" : "NO", loads.size(), loads_ok);
+    AppendFmt(&report, "entered application.attachBaseContext: %s\n",
+              entered_attach ? "YES" : "NO");
+    if (!entered_attach && native_boundary_only) {
+      AppendFmt(&report,
+                "blocked at native boundary: environment/privilege limitation "
+                "(docs 29.2)\n");
+    }
+    AppendFmt(&report, "last phase: %s\n",
+              records.empty() ? "(none)" : records.back().name.c_str());
+    AppendFmt(&report, "RESULT: %s\n", verdict);
+    (void)bottom_ok;
+
+    // 解除设备钩子（上下文随本调用销毁）
+    dexvm::runtime::SetLibraryLoader(nullptr);
+    g_exam = nullptr;
+  } while (false);
+
+  return report;
+}
+
+void InstallDeviceExamServices() {
+  dexvm::session::InstallGuestSessionRunner(&RunApkLifecycleGuest);
+}
+
+std::string RunDeviceExam(const std::string& runtime_dex_path,
+                          const std::string& apk_path) {
+  return RunDeviceExamImpl(runtime_dex_path, apk_path);
+}
+
+}  // namespace dexvm::diagnostics

@@ -23,8 +23,8 @@
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -490,7 +490,7 @@ int main(int argc, char** argv) {
   std::string err;
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
 
-  auto app_session = dexvm::session::Session::Open(target_apk, &err);
+  auto app_session = dexvm::apk::Session::Open(target_apk, &err);
   if (app_session == nullptr || app_session->dex_blobs().empty()) {
     std::printf("FAIL: open target APK: %s\n", err.c_str());
     return 1;
@@ -499,7 +499,7 @@ int main(int argc, char** argv) {
               app_session->dex_blobs().size());
 
   {
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     if (boot == nullptr || boot->dex_blobs().empty()) {
       std::printf("FAIL: open runtime.dex: %s\n", err.c_str());
       return 1;
@@ -537,7 +537,7 @@ int main(int argc, char** argv) {
   }
 
   // ---- Manifest（考卷身份核对 = 测试数据断言，非壳适配）----
-  const dexvm::session::ManifestInfo& mi = app_session->manifest();
+  const dexvm::apk::ManifestInfo& mi = app_session->manifest();
   LifecycleConfig cfg = ConfigFromManifest(mi);
   std::printf("manifest: pkg=%s application=%s launcher=%s providers=%zu\n",
               mi.package_name.c_str(), cfg.application_class.c_str(),

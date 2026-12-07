@@ -57,6 +57,10 @@ class ElfImage {
       const std::set<std::string>& external_ifunc_symbols = {},
       TlsOffsetAllocator tls_offset_allocator = {});
 
+  static bool ReadDependencies(const std::vector<uint8_t>& bytes,
+                               std::vector<std::string>* dependencies,
+                               std::string* error);
+
   bool has_symbol(const std::string& name) const;
   GuestSymbol FindSymbol(const std::string& name) const;
   const std::map<std::string, GuestSymbol>& symbols() const { return symbols_; }

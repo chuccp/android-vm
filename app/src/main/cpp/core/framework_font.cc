@@ -7,10 +7,11 @@
 //     执行真 Typeface/Paint（Java->native 方向，ART 安全）。
 // 为什么不能直接调：解释器跑在自研 fiber 栈，ART 用 Java 线程栈边界做 JNI
 // 栈溢出判定，从 fiber 直接 JNI 会 pending StackOverflowError 后 abort。
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
 #include "core/font_worker.h"
 #include "core/framework_builtins.h"
-#include "core/framework_builtins_internal.h"
+#include "core/framework_api/os.h"
+#include "core/framework_api/misc.h"
 #include "core/host_java.h"
 #include "core/intrinsic.h"
 #include "core/vm_types.h"
@@ -34,6 +35,7 @@
 #include <vector>
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 namespace {
 

@@ -24,8 +24,8 @@
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
   {
     std::string err;
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) {
       std::printf("  error: %s\n", err.c_str());
@@ -389,9 +389,9 @@ int main(int argc, char** argv) {
   CHECK(WriteZip(tmp + "_c.zip", {{"META-INF/services/test.Svc", "test.ImplB\n"}}),
         "write zipC (chain fixture)");
   {
-    std::vector<dexvm::session::ResourceHit> hits;
+    std::vector<dexvm::classpath::ResourceHit> hits;
     std::string err;
-    CHECK(dexvm::session::ReadZipResources(tmp + "_a.zip", "META-INF/services/test.Svc", &hits,
+    CHECK(dexvm::apk::ReadZipResources(tmp + "_a.zip", "META-INF/services/test.Svc", &hits,
                                            &err) &&
               hits.size() == 1,
           "ReadZipResources zipA: one hit");
@@ -429,11 +429,11 @@ int main(int argc, char** argv) {
 
   // ---- Loader 装配：parent(zipA) → child(zipB)；独立 loader 用 zipC ----
   auto& reg = linker.loaders();
-  dexvm::session::LoaderState* parent_st = reg.CreateLoader(reg.boot(), "");
+  dexvm::classpath::LoaderState* parent_st = reg.CreateLoader(reg.boot(), "");
   parent_st->resource_zips.push_back(tmp + "_a.zip");
-  dexvm::session::LoaderState* child_st = reg.CreateLoader(parent_st, "");
+  dexvm::classpath::LoaderState* child_st = reg.CreateLoader(parent_st, "");
   child_st->resource_zips.push_back(tmp + "_b.zip");
-  dexvm::session::LoaderState* solo_st = reg.CreateLoader(reg.boot(), "");
+  dexvm::classpath::LoaderState* solo_st = reg.CreateLoader(reg.boot(), "");
   solo_st->resource_zips.push_back(tmp + "_c.zip");
 
   VClass* cl_cls = linker.FindClass("Ljava/lang/ClassLoader;");
@@ -529,7 +529,7 @@ int main(int argc, char** argv) {
     CHECK(WriteZip(tmp + "_e1.zip",
                    {{"META-INF/services/test.Svc", "test.Missing\n"}}),
           "write zipE1 (missing class)");
-    dexvm::session::LoaderState* st = reg.CreateLoader(reg.boot(), "");
+    dexvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
     st->resource_zips.push_back(tmp + "_e1.zip");
     VObject* cl = linker.AllocObject(cl_cls);
     reg.BindObject(cl, st);
@@ -551,7 +551,7 @@ int main(int argc, char** argv) {
     CHECK(WriteZip(tmp + "_e2.zip",
                    {{"META-INF/services/test.Svc", "test.NotSubtype\n"}}),
           "write zipE2 (not a subtype)");
-    dexvm::session::LoaderState* st = reg.CreateLoader(reg.boot(), "");
+    dexvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
     st->resource_zips.push_back(tmp + "_e2.zip");
     VObject* cl = linker.AllocObject(cl_cls);
     reg.BindObject(cl, st);
@@ -572,7 +572,7 @@ int main(int argc, char** argv) {
     CHECK(WriteZip(tmp + "_e3.zip",
                    {{"META-INF/services/test.Svc", "test.NoCtor\ntest.AbstractImpl\n"}}),
           "write zipE3 (not instantiable)");
-    dexvm::session::LoaderState* st = reg.CreateLoader(reg.boot(), "");
+    dexvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
     st->resource_zips.push_back(tmp + "_e3.zip");
     VObject* cl = linker.AllocObject(cl_cls);
     reg.BindObject(cl, st);
@@ -642,7 +642,7 @@ int main(int argc, char** argv) {
   // 5b. 同 loader 多 zip：zipB 在前/zipC 在后（注入序）→ 名序 [ImplA, ImplB]
   {
     bool ok = false;
-    dexvm::session::LoaderState* st = reg.CreateLoader(reg.boot(), "");
+    dexvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
     st->resource_zips.push_back(tmp + "_b.zip");
     st->resource_zips.push_back(tmp + "_c.zip");
     VObject* cl = linker.AllocObject(cl_cls);

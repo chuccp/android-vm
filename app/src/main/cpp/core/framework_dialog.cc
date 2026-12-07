@@ -11,8 +11,9 @@
 #include <string>
 #include <vector>
 
-#include "core/builtins_internal.h"
-#include "core/framework_builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/framework_api/misc.h"
 #include "core/gc.h"
 #include "core/interpreter.h"
 
@@ -21,6 +22,7 @@
 #endif
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 namespace {
 
@@ -254,7 +256,7 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
     }
   }
   // 窗口根出现/内容变化 -> 下一轮 traversal 重绘
-  RequestGuestLayout();
+  RequestGuestLayout(state);
   return Value{};
 }
 
@@ -268,7 +270,7 @@ Value VmDialogDismiss(VMState& state, VObject* self, const Value* args, size_t n
   for (auto it = reg.begin(); it != reg.end(); ++it) {
     if (it->dialog == dialog) {
       reg.erase(it);
-      RequestGuestLayout();
+      RequestGuestLayout(state);
       break;
     }
   }
@@ -317,7 +319,7 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
       break;
     }
   }
-  RequestGuestLayout();
+  RequestGuestLayout(state);
 }
 
 void DismissPopupWindow(VMState& state, VObject* popup) {
@@ -328,7 +330,7 @@ void DismissPopupWindow(VMState& state, VObject* popup) {
     if (it->dialog == popup) {
       reg.erase(it);
       Diag("dismiss popup", "content=" + std::to_string(reinterpret_cast<uintptr_t>(popup)));
-      RequestGuestLayout();
+      RequestGuestLayout(state);
       break;
     }
   }

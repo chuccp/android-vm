@@ -116,6 +116,9 @@ class GuestThread {
   uint64_t jni_env() const {
     return jni_env_.load(std::memory_order_acquire);
   }
+  bool jni_attached() const {
+    return jni_attached_.load(std::memory_order_acquire);
+  }
   std::string name() const;
   void SetName(std::string name);
   void SetJavaThreadPeer(uint64_t peer) {
@@ -123,6 +126,9 @@ class GuestThread {
   }
   void SetJniEnv(uint64_t env) {
     jni_env_.store(env, std::memory_order_release);
+  }
+  void SetJniAttached(bool attached) {
+    jni_attached_.store(attached, std::memory_order_release);
   }
   bool cancellation_enabled() const {
     return cancellation_enabled_.load(std::memory_order_acquire);
@@ -166,6 +172,7 @@ class GuestThread {
   std::atomic<bool> asynchronous_cancellation_{false};
   std::atomic<uint64_t> java_thread_peer_{0};
   std::atomic<uint64_t> jni_env_{0};
+  std::atomic<bool> jni_attached_{false};
 
   std::thread carrier_;
   bool started_ = false;

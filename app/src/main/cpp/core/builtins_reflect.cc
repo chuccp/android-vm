@@ -48,13 +48,21 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/system.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/builtins_api/io.h"
+#include "model/object_access.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- java.lang.Class 元方法（const-class 对象即 VClass）----
 
@@ -112,22 +120,15 @@ VMethod* FindStaticM(VClass* klass, const char* name, std::vector<std::string> p
 
 // 实例字段查找（沿继承链）
 VField* FindInstField(VClass* klass, const char* name) {
-  for (VClass* k = klass; k != nullptr; k = k->super_class) {
-    for (auto& f : k->instance_fields) {
-      if (f.name == name) return &f;
-    }
-  }
-  return nullptr;
+  return FindInstanceField(klass, name);
 }
 
 // ---- 数组元素槽（VArray：元素 8 字节槽）----
 ObjHeader* ArrRef(const VArray* a, int32_t i) {
-  ObjHeader* o = nullptr;
-  std::memcpy(&o, a->data() + static_cast<size_t>(i) * 8, sizeof(o));
-  return o;
+  return GetArrRef(a, i);
 }
 void ArrSetRef(VArray* a, int32_t i, ObjHeader* o) {
-  std::memcpy(a->data() + static_cast<size_t>(i) * 8, &o, sizeof(o));
+  SetArrRef(a, i, o);
 }
 
 // ---- 装箱/拆箱（valueOf/xxxValue 走 guest runtime.dex 实现）----
@@ -202,7 +203,7 @@ bool UnboxValue(VMState& state, ObjHeader* obj, char type, Value* out) {
   return true;
 }
 
-// ---- 反射镜像（布局契约 jni/reflection.cc：artX @0、declaringClass @8、accessible @16）----
+// ---- 反射镜像（布局契约 guest_jni/reflection.cc：artX @0、declaringClass @8、accessible @16）----
 namespace {
 constexpr uint32_t kMirrorArt = 0;
 constexpr uint32_t kMirrorDecl = 8;
@@ -2515,6 +2516,17 @@ Value ClsIsPrimitive(VMState& state, VObject* self, const Value* args, size_t n,
   r.i = (k != nullptr && k->is_primitive) ? 1 : 0;
   return r;
 }
+
+Value ClsIsRecord(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  VClass* klass = reinterpret_cast<VClass*>(self);
+  result.i = klass != nullptr && (klass->access_flags & 0x10000u) != 0 ? 1 : 0;
+  return result;
+}
 Value ClsGetComponentType(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)args; (void)n; (void)ok;
   VClass* k = reinterpret_cast<VClass*>(self);
@@ -2781,7 +2793,7 @@ Value ClsDesiredAssertionStatus(VMState& state, VObject* self, const Value* args
 Value ClsForName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   std::string dot = (n > 0 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";
-  std::string desc = session::DotToDescriptor(dot);
+  std::string desc = classpath::DotToDescriptor(dot);
   VObject* loader = (n > 2) ? static_cast<VObject*>(args[2].ref) : nullptr;
   VClass* k = state.linker->FindClass(&state, loader, desc);
   if (k == nullptr) {
@@ -3519,6 +3531,19 @@ Value ClsGetModule(VMState& state, VObject* self, const Value* args, size_t n, b
     *ok = false;
   }
   return r;
+}
+
+Value ClassGetProtectionDomain(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  VClass* domain = state.linker->FindClass("Ljava/security/ProtectionDomain;");
+  if (domain == nullptr) return result;
+  result.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocObject(domain));
+  return result;
 }
 // java.lang.Class.getConstructor/getDeclaredConstructor（反射面补齐：
 // Constructor 镜像由 GetDeclaredConstructors 同源产出；public 过滤按 Java 语义）

@@ -11,26 +11,22 @@
 //   - MediaPlayer：数据源/播放状态机为宿主桥接前的最小可执行形态（不产声）。
 #include <string>
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/builtins.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
-#include "core/framework_builtins_internal.h"
+#include "core/framework_api/app.h"
+#include "core/framework_api/misc.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
 #include "core/vm_types.h"
+#include "hostbridge/host_values.h"
 
 namespace dexvm::runtime {
-namespace {
-
-VObject* g_audio_manager = nullptr;
-
-}  // namespace
-
-
-
+using namespace object_access;
 // AudioManager 单例（AOSP getSystemService(AUDIO_SERVICE) 缓存面同形）
 VObject* AllocAudioManager(VMState& state) {
-  if (g_audio_manager != nullptr) return g_audio_manager;
+  if (state.guest.audio_manager != nullptr) return state.guest.audio_manager;
   // AudioManager 已归位 lib（android/media/AudioManager.java）：经 lib 构造器
   // 建实例（字段态初始化 mVolumes 等），lib 不可得时回落裸分配。
   bool lib_ok = true;
@@ -42,29 +38,10 @@ VObject* AllocAudioManager(VMState& state) {
     obj = state.linker->AllocObject(klass);
   }
   if (obj == nullptr) return nullptr;
-  g_audio_manager = obj;
+  state.guest.audio_manager = obj;
   if (state.heap != nullptr) state.heap->Pin(obj);  // 系统服务缓存即 GC 根
   return obj;
 }
-
-// ---- 宿主桥接值面（Host.get：宿主启动时推入 telephony.* 等真值快照）----
-namespace {
-std::map<std::string, std::string> g_host_values;
-VObject* g_telephony_manager = nullptr;
-}  // namespace
-
-void SetHostValue(const std::string& key, const std::string& value) {
-  g_host_values[key] = value;
-}
-
-bool GetHostValue(const std::string& key, std::string* value) {
-  auto it = g_host_values.find(key);
-  if (it == g_host_values.end()) return false;
-  if (value != nullptr) *value = it->second;
-  return true;
-}
-
-void ClearHostValues() { g_host_values.clear(); }
 
 // com.dexvm.runtime.Host.get(String)：宿主快照读取（无键 = null）
 Value HostGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -73,15 +50,17 @@ Value HostGet(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   Value r{};
   if (n < 1 || args[0].ref == nullptr) return r;
   const std::string key = Mutf8Arg(args[0]);
-  auto it = g_host_values.find(key);
-  if (it == g_host_values.end()) return r;
-  std::u16string v(it->second.begin(), it->second.end());
+  std::string value;
+  if (!hostbridge::GetHostValue(key, &value)) return r;
+  std::u16string v(value.begin(), value.end());
   r.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(v));
   return r;
 }
 
 VObject* AllocTelephonyManager(VMState& state) {
-  if (g_telephony_manager != nullptr) return g_telephony_manager;
+  if (state.guest.telephony_manager != nullptr) {
+    return state.guest.telephony_manager;
+  }
   bool lib_ok = true;
   VObject* obj = NewLibObject(state, "Landroid/telephony/TelephonyManager;", {}, nullptr, 0,
                               &lib_ok);
@@ -92,7 +71,7 @@ VObject* AllocTelephonyManager(VMState& state) {
     obj = state.linker->AllocObject(klass);
   }
   if (obj == nullptr) return nullptr;
-  g_telephony_manager = obj;
+  state.guest.telephony_manager = obj;
   if (state.heap != nullptr) state.heap->Pin(obj);
   return obj;
 }
@@ -186,6 +165,15 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
                                nullptr, 0, &am_ok);
     if (am == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(am);
+  } else if (name == "input_method") {
+    if (state.guest.input_method_manager == nullptr) {
+      bool imm_ok = true;
+      state.guest.input_method_manager =
+          NewLibObject(state, "Landroid/view/inputmethod/InputMethodManager;", {},
+                       nullptr, 0, &imm_ok);
+      if (state.guest.input_method_manager == nullptr) state.ClearException();
+    }
+    r.ref = reinterpret_cast<ObjHeader*>(state.guest.input_method_manager);
   } else if (name == "jobscheduler") {
     // AOSP Context.JOB_SCHEDULER_SERVICE = "jobscheduler"（lib JobScheduler；
     // VM 无作业调度服务：调度调用本地 no-op，但不返回 null——AOSP 恒非空，
@@ -278,6 +266,15 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
                                nullptr, 0, &am_ok);
     if (am == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(am);
+  } else if (klass->descriptor == "Landroid/view/inputmethod/InputMethodManager;") {
+    if (state.guest.input_method_manager == nullptr) {
+      bool imm_ok = true;
+      state.guest.input_method_manager =
+          NewLibObject(state, "Landroid/view/inputmethod/InputMethodManager;", {},
+                       nullptr, 0, &imm_ok);
+      if (state.guest.input_method_manager == nullptr) state.ClearException();
+    }
+    r.ref = reinterpret_cast<ObjHeader*>(state.guest.input_method_manager);
   }
   return r;
 }
@@ -409,16 +406,6 @@ Value VideoViewIsPlaying(VMState& state, VObject* self, const Value* args, size_
   VField* f = FindInstanceField(self->klass, "mVideoPlaying");
   if (f != nullptr) r.i = GetIField(self, f->offset) != 0 ? 1 : 0;
   return r;
-}
-
-// 新 VM 引导复位（旧堆销毁后静态单例不得跨 VM 复用——dirty intrinsic 守卫
-// 会以 outside-heap 拒绝旧指针）。
-void ResetMediaState() {
-  g_audio_manager = nullptr;
-  g_telephony_manager = nullptr;
-  // Host values are immutable scalar snapshots (locale, telephony, UI mode)
-  // published immediately before a session starts; they are not VM objects.
-  // Keep them across media-state reset so resource qualifiers can match.
 }
 
 }  // namespace dexvm::runtime

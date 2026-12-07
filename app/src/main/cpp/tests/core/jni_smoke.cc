@@ -19,7 +19,7 @@
 #include "core/class_linker.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
-#include "jni/jni_env.h"
+#include "guest_jni/jni_env.h"
 #include "memory/heap.h"
 
 namespace {

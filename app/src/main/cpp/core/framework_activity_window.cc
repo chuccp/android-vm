@@ -3,6 +3,7 @@
 #include "core/framework_app_common.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 
 // ---- android.content.Context ----
@@ -155,7 +156,7 @@ Value ActGetWindow(VMState& state, VObject* self, const Value* args, size_t n, b
     __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "getWindow act=%p reuse win=%p",
                         (void*)self, (void*)existing);
 #endif
-    NoteWindowOwner(existing, self);
+  NoteWindowOwner(state, existing, self);
     if (state.heap != nullptr) state.heap->Pin(existing);  // 侧表键：GC 根
     r.ref = existing;
     return r;
@@ -177,10 +178,9 @@ Value ActGetWindow(VMState& state, VObject* self, const Value* args, size_t n, b
   }
   SetRefField(self, win_f->offset, reinterpret_cast<ObjHeader*>(window));
   // AOSP Activity.attach：Window.setCallback(this)——Activity 即 Window.Callback
-  NoteWindowOwner(window, self);
-  // 侧表（g_window_callback/g_decor_by_window/g_content_by_window）只存裸
-  // 指针，GC 不扫 C++ 容器；窗口对象必须钉住，否则键地址被复用时侧表命中
-  // 错误条目，decor 也可能随窗口一起被回收（findViewById 遍历悬空树 → SEGV）。
+  NoteWindowOwner(state, window, self);
+  // Guest 侧表只存裸指针，GC 不扫 C++ 容器；窗口对象必须钉住，否则键地址
+  // 被复用时侧表命中错误条目，decor 也可能随窗口一起被回收。
   if (state.heap != nullptr) state.heap->Pin(window);
 #if defined(__ANDROID__)
   __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "getWindow act=%p NEW win=%p", (void*)self,
@@ -197,9 +197,6 @@ Value ActGetWindow(VMState& state, VObject* self, const Value* args, size_t n, b
 // 窗口内容（window.setContentView）——本 VM 把窗口内容落回 Activity.mContentView
 // （桥接出画的内容根）。
 namespace {
-std::unordered_map<ObjHeader*, ObjHeader*> g_window_callback;
-std::unordered_map<ObjHeader*, VObject*> g_decor_by_window;
-std::unordered_map<ObjHeader*, VObject*> g_content_by_window;  // window -> content parent
 constexpr int32_t kAndroidRIdContent = 0x01020002;
 
 VObject* MakeGroup(VMState& state, const char* desc, VObject* context, int32_t id) {
@@ -263,9 +260,9 @@ bool IsActivityObject(VObject* o) {
   return false;
 }
 
-VObject* WindowOwnerActivity(VObject* window) {
-  auto it = g_window_callback.find(reinterpret_cast<ObjHeader*>(window));
-  if (it == g_window_callback.end()) return nullptr;
+VObject* WindowOwnerActivity(VMState& state, VObject* window) {
+  auto it = state.guest.window_callback.find(reinterpret_cast<ObjHeader*>(window));
+  if (it == state.guest.window_callback.end()) return nullptr;
   VObject* cb = reinterpret_cast<VObject*>(it->second);
   // Dialog 窗口的 callback 是 Dialog/AppCompatDialog（Window.setCallback(this)）：
   // 不是 Activity，不能当 owner 走 Activity 内容槽。
@@ -299,12 +296,12 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
   (void)n;
   *ok = true;
   Value r{};
-  auto it = g_decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
-  if (it != g_decor_by_window.end()) {
+  auto it = state.guest.decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
+  if (it != state.guest.decor_by_window.end()) {
     r.ref = it->second;
     return r;
   }
-  VObject* activity = WindowOwnerActivity(self);
+  VObject* activity = WindowOwnerActivity(state, self);
   // 无 owner Activity = Dialog/普通 Window：窗口自带上下文与内容槽。
   VObject* window_context = activity != nullptr ? activity : WindowSelfContext(self);
   VObject* decor = MakeGroup(state, "Landroid/widget/FrameLayout;", window_context, 0);
@@ -318,14 +315,14 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
   }
 #if defined(__ANDROID__)
   __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "win=%p getDecorView build owner=%p",
-                      (void*)self, (void*)WindowOwnerActivity(self));
+                      (void*)self, (void*)WindowOwnerActivity(state, self));
 #endif
   // 内容父容器（android.R.id.content）：AppCompat 从窗口搬移内容用
   VObject* content =
       MakeGroup(state, "Landroid/widget/FrameLayout;", window_context, kAndroidRIdContent);
   if (content != nullptr) {
     AddChildV(state, decor, content);
-    g_content_by_window[reinterpret_cast<ObjHeader*>(self)] = content;
+    state.guest.content_by_window[reinterpret_cast<ObjHeader*>(self)] = content;
     // decor/content 只被侧表与子树引用：钉住防 GC 回收后裸指针悬空。
     if (state.heap != nullptr) {
       state.heap->Pin(decor);
@@ -343,7 +340,7 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
     }
     if (existing != nullptr) AddChildV(state, content, existing);
   }
-  g_decor_by_window[reinterpret_cast<ObjHeader*>(self)] = decor;
+  state.guest.decor_by_window[reinterpret_cast<ObjHeader*>(self)] = decor;
   if (state.heap != nullptr) state.heap->Pin(decor);  // 侧表值：GC 根
   r.ref = reinterpret_cast<ObjHeader*>(decor);
   return r;
@@ -355,8 +352,8 @@ Value WindowFindViewById(VMState& state, VObject* self, const Value* args, size_
   *ok = true;
   Value r{};
   if (n < 1) return r;
-  auto it = g_decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
-  if (it != g_decor_by_window.end()) {
+  auto it = state.guest.decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
+  if (it != state.guest.decor_by_window.end()) {
     VObject* decor = it->second;
     Value found = ViewFindViewById(state, decor, args, 1, ok);
 #if defined(__ANDROID__)
@@ -364,7 +361,7 @@ Value WindowFindViewById(VMState& state, VObject* self, const Value* args, size_
 #endif
     if (found.ref != nullptr) return found;
   }
-  VObject* activity = WindowOwnerActivity(self);
+  VObject* activity = WindowOwnerActivity(state, self);
 #if defined(__ANDROID__)
 
 #endif
@@ -396,7 +393,7 @@ Value WindowSetContentView(VMState& state, VObject* self, const Value* args, siz
       state.heap != nullptr && state.heap->IsHeapStart(args[0].ref);
   // AOSP Window.setContentView(View)：窗口内容 = view；本 VM 内容根 =
   // owner Activity.mContentView（桥接出画消费面）。AppCompat 路径传 subDecor。
-  VObject* activity = WindowOwnerActivity(self);
+  VObject* activity = WindowOwnerActivity(state, self);
   if (activity != nullptr) {
     if (!is_view) return Value{};  // Activity 的 res 变体走 Activity intrinsic
     VObject* view = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
@@ -431,8 +428,8 @@ Value WindowSetContentView(VMState& state, VObject* self, const Value* args, siz
                       (void*)self,
                       view->klass != nullptr ? view->klass->descriptor.c_str() : "?");
 #endif
-  auto cit = g_content_by_window.find(reinterpret_cast<ObjHeader*>(self));
-  if (cit != g_content_by_window.end() && cit->second != nullptr) {
+  auto cit = state.guest.content_by_window.find(reinterpret_cast<ObjHeader*>(self));
+  if (cit != state.guest.content_by_window.end() && cit->second != nullptr) {
     VGRemoveAllViews(state, cit->second, nullptr, 0, ok);
     if (!*ok) return Value{};
     AddChildV(state, cit->second, view);
@@ -443,28 +440,21 @@ Value WindowSetContentView(VMState& state, VObject* self, const Value* args, siz
 // Window callback 面（AOSP：Activity.attach 内 setCallback(this)；AppCompat 的
 // WindowCallbackWrapper 断言 callback 非空）。Window 是 lib 类无实例槽——
 // 按窗口对象地址侧表；ActGetWindow 落 activity 为默认 callback
-// （g_window_callback 声明见上：decor/content 侧表层内共用）。
+  // （window_callback 声明见上：decor/content 侧表层内共用）。
 
-void NoteWindowOwner(VObject* window, VObject* activity) {
+void NoteWindowOwner(VMState& state, VObject* window, VObject* activity) {
   if (window == nullptr || activity == nullptr) return;
-  g_window_callback[reinterpret_cast<ObjHeader*>(window)] =
+  state.guest.window_callback[reinterpret_cast<ObjHeader*>(window)] =
       reinterpret_cast<ObjHeader*>(activity);
 }
 
-void ResetWindowCallbacks() {
-  g_window_callback.clear();
-  g_decor_by_window.clear();
-  g_content_by_window.clear();
-}
-
 Value WindowGetCallback(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   (void)args;
   (void)n;
   *ok = true;
   Value r{};
-  auto it = g_window_callback.find(reinterpret_cast<ObjHeader*>(self));
-  if (it != g_window_callback.end()) r.ref = it->second;
+  auto it = state.guest.window_callback.find(reinterpret_cast<ObjHeader*>(self));
+  if (it != state.guest.window_callback.end()) r.ref = it->second;
   return r;
 }
 
@@ -493,7 +483,7 @@ Value WindowSetStatusBarColor(VMState& state, VObject* self, const Value* args, 
 Value WindowSetCallback(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   if (n >= 1) {
-    g_window_callback[reinterpret_cast<ObjHeader*>(self)] =
+    state.guest.window_callback[reinterpret_cast<ObjHeader*>(self)] =
         const_cast<ObjHeader*>(args[0].ref);
     // callback（Activity/包装器）只被侧表引用：钉住防 GC 回收后悬空。
     if (state.heap != nullptr) {

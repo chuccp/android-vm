@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # JNI 全面（M2）宿主测试：
-#   1. ABI 槽位对照：NDK <jni.h> vs jni/jni_env.h 的 JNINativeInterface 同名字段
+#   1. ABI 槽位对照：NDK <jni.h> vs guest_jni/jni_env.h 的 JNINativeInterface 同名字段
 #      逐槽 offsetof 校验（真实 .so ABI 兼容的机械证明）
 #   2. tests/fixture-src/fixture_native.c -> 真实 <jni.h> C ABI 测试 .so
 #   3. tests/core/jni_full_smoke.cc 全量冒烟（RegisterNatives/loadLibrary/反射/
@@ -44,7 +44,7 @@ mkdir -p "$JNI_STAGE"
 cp "$NDK_INCLUDE/jni.h" "$JNI_STAGE/jni.h"
 
 # 从 jni_env.h 提取 JNINativeInterface 成员名（reserved0-3 + (JNICALL* Name)）
-FIELDS=$(sed -n '/^struct JNINativeInterface {/,/^};/p' "$CPP/jni/jni_env.h" \
+FIELDS=$(sed -n '/^struct JNINativeInterface {/,/^};/p' "$CPP/guest_jni/jni_env.h" \
   | grep -oE '(JNICALL\* [A-Za-z_][A-Za-z0-9_]*|void\* reserved[0-9])' \
   | sed -e 's/JNICALL\* //' -e 's/void\* //')
 if [ -z "$FIELDS" ]; then
@@ -74,7 +74,7 @@ EOF
 }
 
 gen_offsets '#include <jni.h>' "$OUT/offsets_sys.cc"
-gen_offsets '#include "jni/jni_env.h"' "$OUT/offsets_ours.cc"
+gen_offsets '#include "guest_jni/jni_env.h"' "$OUT/offsets_ours.cc"
 
 xcrun clang++ -std=c++20 -I "$JNI_STAGE" "$OUT/offsets_sys.cc" -o "$OUT/offsets_sys"
 xcrun clang++ -std=c++20 -I "$CPP" "$OUT/offsets_ours.cc" -o "$OUT/offsets_ours"
@@ -99,15 +99,15 @@ echo "==== jni full smoke ===="
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
-  "$CPP/jni/handle_table.cc" \
-  "$CPP/jni/jni_env.cc" \
-  "$CPP/jni/native_manager.cc" \
-  "$CPP/jni/guest_native_jni_runtime.cc" \
-  "$CPP/jni/reflection.cc" \
+  "$CPP/guest_jni/handle_table.cc" \
+  "$CPP/guest_jni/jni_env.cc" \
+  "$CPP/native_binding/native_manager.cc" \
+  "$CPP/native_binding/guest_native_jni_runtime.cc" \
+  "$CPP/guest_jni/reflection.cc" \
   "$CPP"/nativevm/*.cc \
   "$CPP"/core/*.cc \
-  "$CPP/session/class_loader.cc" \
-  "$CPP/session/session.cc" \
+  "$CPP/classpath/loader_registry.cc" \
+  "$CPP/apk_resources/session.cc" \
   "$CPP/memory/heap.cc" \
   "$CPP/dex/dex_file.cc" \
   "$CPP/dex/dex_verify.cc" \

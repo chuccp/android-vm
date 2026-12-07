@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/class_linker.h"
+#include "vm/runtime_state.h"
 #include "core/vm_types.h"
 
 namespace dexvm::runtime {
@@ -91,6 +92,7 @@ struct VMState {
   // 最近一次 Throw/ThrowNew 的 guest 栈快照（innermost 先；fillInStackTrace
   // 语义的诊断面）。ClearException 不清（供失败诊断读取）；Throw 时整体覆盖。
   std::vector<std::string> last_throw_backtrace;
+  GuestVmState guest;
 
   void ThrowNew(std::string_view descriptor, std::string_view msg);
   void Throw(ObjHeader* exception);

@@ -1,5 +1,6 @@
 package com.dexvm.host;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.util.Base64;
 import android.util.Log;
@@ -42,10 +43,15 @@ final class McpHttpServer {
     static final String PATH = "/mcp";
     private static final String TAG = "DexVmMcp";
     private static final long MAX_UPLOAD_BYTES = 512L * 1024 * 1024;
+    private static final int MAX_JSON_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_PENDING_UPLOADS = 32;
+    private static final long UPLOAD_TTL_MS = 60L * 60 * 1000;
+    @SuppressLint("StaticFieldLeak") // The context below is application-scoped.
     private static McpHttpServer instance;
 
     private final Context context;
     private final ApkCatalog catalog;
+    private final McpAppService appService;
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private final Map<String, UploadedApk> uploads = new ConcurrentHashMap<>();
     private final String sessionId = UUID.randomUUID().toString();
@@ -65,11 +71,13 @@ final class McpHttpServer {
 
     private McpHttpServer(Context context) {
         this.context = context;
-        this.catalog = new ApkCatalog(context);
+        this.catalog = HostApplication.catalog(context);
+        this.appService = new McpAppService(context, catalog, this::waitForUi);
     }
 
     private boolean startInternal() {
         try {
+            clearUploadDirectory();
             ServerSocket serverSocket = new ServerSocket();
             serverSocket.setReuseAddress(true);
             serverSocket.bind(new InetSocketAddress(
@@ -93,6 +101,10 @@ final class McpHttpServer {
         } catch (Throwable ignored) {
         }
         socket = null;
+        for (UploadedApk upload : uploads.values()) {
+            if (!upload.file.delete()) Log.w(TAG, "upload cleanup failed: " + upload.file);
+        }
+        uploads.clear();
         workers.shutdownNow();
     }
 
@@ -123,9 +135,19 @@ final class McpHttpServer {
             String target = first[1];
             Map<String, String> headers = readHeaders(rawIn);
             int length = parseLength(headers.get("content-length"));
-            if (length < 0 || length > MAX_UPLOAD_BYTES) {
+            if (length < 0) {
+                writeJson(rawOut, 400,
+                        new JSONObject().put("error", "invalid content-length"), false);
+                return;
+            }
+            if (length > MAX_UPLOAD_BYTES) {
                 writeJson(rawOut, 413, new JSONObject().put("error", "payload too large"), false);
                 return;
+            }
+            if ("100-continue".equalsIgnoreCase(headers.get("expect")) && length > 0) {
+                rawOut.write("HTTP/1.1 100 Continue\r\n\r\n"
+                        .getBytes(StandardCharsets.US_ASCII));
+                rawOut.flush();
             }
 
             if ("OPTIONS".equals(method)) {
@@ -147,8 +169,20 @@ final class McpHttpServer {
             }
             if ("POST".equals(method) && (PATH.equals(target)
                     || target.startsWith(PATH + "?"))) {
+                if (length > MAX_JSON_BYTES) {
+                    writeJson(rawOut, 413,
+                            new JSONObject().put("error", "JSON payload too large"), false);
+                    return;
+                }
                 byte[] body = readBody(rawIn, length);
-                JSONObject request = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                JSONObject request;
+                try {
+                    request = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                } catch (org.json.JSONException parseError) {
+                    writeJson(rawOut, 400,
+                            rpcError(JSONObject.NULL, -32700, "parse error"), false);
+                    return;
+                }
                 JSONObject reply = handleJsonRpc(request);
                 boolean sse = acceptsSse(headers.get("accept"));
                 if (reply == null) {
@@ -169,14 +203,23 @@ final class McpHttpServer {
         String filename = queryParameter(target, "filename");
         if (filename == null) filename = headers.get("x-filename");
         if (filename == null || filename.isEmpty()) filename = "uploaded.apk";
-        filename = safeName(filename);
+        filename = McpAppService.safeName(filename);
+        pruneUploads();
         String id = UUID.randomUUID().toString().replace("-", "");
         File dir = uploadDir();
         File file = new File(dir, id + ".apk");
-        try (FileOutputStream stream = new FileOutputStream(file)) {
-            copy(in, stream, length);
+        boolean accepted = false;
+        try {
+            try (FileOutputStream stream = new FileOutputStream(file)) {
+                copy(in, stream, length);
+            }
+            uploads.put(id, new UploadedApk(file, filename, System.currentTimeMillis()));
+            accepted = true;
+        } finally {
+            if (!accepted && !file.delete() && file.exists()) {
+                Log.w(TAG, "failed upload cleanup failed: " + file);
+            }
         }
-        uploads.put(id, new UploadedApk(file, filename));
         JSONObject result = new JSONObject()
                 .put("upload_id", id)
                 .put("filename", filename)
@@ -186,6 +229,7 @@ final class McpHttpServer {
 
     private JSONObject handleJsonRpc(JSONObject request) throws Exception {
         Object id = request.opt("id");
+        boolean notification = !request.has("id");
         String method = request.optString("method", "");
         JSONObject params = request.optJSONObject("params");
         if (params == null) params = new JSONObject();
@@ -206,7 +250,8 @@ final class McpHttpServer {
             }
             if ("ping".equals(method)) return result(id, new JSONObject());
             if ("tools/list".equals(method)) {
-                return result(id, new JSONObject().put("tools", toolDefinitions()));
+                return result(id, new JSONObject().put(
+                        "tools", McpToolCatalog.definitions()));
             }
             if ("resources/list".equals(method)) {
                 return result(id, new JSONObject().put("resources", new JSONArray()));
@@ -223,10 +268,11 @@ final class McpHttpServer {
                         .put("content", value.content)
                         .put("isError", value.error));
             }
-            if (method.startsWith("notifications/")) return null;
+            if (notification || method.startsWith("notifications/")) return null;
             return rpcError(id, -32601, "method not found: " + method);
         } catch (Throwable error) {
             Log.w(TAG, "MCP tool failed: " + method, error);
+            if (notification) return null;
             try {
                 return result(id, new JSONObject()
                         .put("content", new JSONArray().put(new JSONObject()
@@ -242,34 +288,34 @@ final class McpHttpServer {
     private ToolResult callTool(String name, JSONObject args) throws Exception {
         if ("device_status".equals(name)) return jsonTool(statusReport());
         if ("list_apps".equals(name)) {
-            JSONArray apps = packageList();
+            JSONArray apps = appService.list();
             return jsonTool(new JSONObject().put("apps", apps).put("count", apps.length()));
         }
-        if ("app_info".equals(name)) return jsonTool(packageInfo(args));
+        if ("app_info".equals(name)) return jsonTool(appService.info(args));
         if ("install_app".equals(name)) return jsonTool(installApp(args));
-        if ("uninstall_app".equals(name)) return jsonTool(removeApk(args));
-        if ("pull_app".equals(name)) return jsonTool(pullApk(args));
-        if ("launch_app".equals(name)) return jsonTool(launchApp(args));
+        if ("uninstall_app".equals(name)) return jsonTool(appService.remove(args));
+        if ("pull_app".equals(name)) return jsonTool(appService.pull(args));
+        if ("launch_app".equals(name)) return jsonTool(appService.launch(args));
         if ("stop_app".equals(name)) {
-            return jsonTool(stopPackage(stringArg(args, "package", "name")));
+            return jsonTool(appService.stop(McpArgs.stringArg(args, "package", "name")));
         }
         if ("input_tap".equals(name)) {
             JSONObject input = new JSONObject()
                     .put("action", "tap")
-                    .put("x", integerArg(args, "x"))
-                    .put("y", integerArg(args, "y"))
+                    .put("x", McpArgs.integerArg(args, "x"))
+                    .put("y", McpArgs.integerArg(args, "y"))
                     .put("duration_ms", args.optLong("duration_ms", 50));
-            return jsonTool(McpVmAutomation.input(input));
+            return jsonTool(McpVmGateway.input(input));
         }
         if ("input_swipe".equals(name)) {
             JSONObject input = new JSONObject()
                     .put("action", "swipe")
-                    .put("x1", integerArg(args, "x1"))
-                    .put("y1", integerArg(args, "y1"))
-                    .put("x2", integerArg(args, "x2"))
-                    .put("y2", integerArg(args, "y2"))
+                    .put("x1", McpArgs.integerArg(args, "x1"))
+                    .put("y1", McpArgs.integerArg(args, "y1"))
+                    .put("x2", McpArgs.integerArg(args, "x2"))
+                    .put("y2", McpArgs.integerArg(args, "y2"))
                     .put("duration_ms", args.optInt("duration_ms", 300));
-            return jsonTool(McpVmAutomation.input(input));
+            return jsonTool(McpVmGateway.input(input));
         }
         if ("input_text".equals(name)) {
             JSONObject input = new JSONObject()
@@ -277,21 +323,21 @@ final class McpHttpServer {
                     .put("text", args.optString("text", ""))
                     .put("object_id", args.optInt("object_id", 0))
                     .put("clear", args.optBoolean("clear", false));
-            return jsonTool(McpVmAutomation.input(input));
+            return jsonTool(McpVmGateway.input(input));
         }
         if ("input_key".equals(name)) {
             JSONObject input = new JSONObject()
                     .put("action", "keyevent")
                     .put("keycode", args.optString("keycode", ""));
-            return jsonTool(McpVmAutomation.input(input));
+            return jsonTool(McpVmGateway.input(input));
         }
         if ("dump_ui".equals(name)) {
-            return jsonTool(McpVmAutomation.uiDump(
+            return jsonTool(McpVmGateway.uiDump(
                     args.optString("format", "json"),
                     args.optBoolean("include_invisible", false)));
         }
-        if ("find_ui".equals(name)) return jsonTool(McpVmAutomation.findUi(args));
-        if ("tap_ui".equals(name)) return jsonTool(McpVmAutomation.tapUi(args));
+        if ("find_ui".equals(name)) return jsonTool(McpVmGateway.findUi(args));
+        if ("tap_ui".equals(name)) return jsonTool(McpVmGateway.tapUi(args));
         if ("screenshot".equals(name)) return screenshot(args);
         if ("read_logs".equals(name)) return jsonTool(logcat(args));
         if ("get_properties".equals(name)) return jsonTool(getProps(args));
@@ -311,7 +357,7 @@ final class McpHttpServer {
             source = upload.file;
             filename = upload.filename;
         } else if (!base64.isEmpty()) {
-            filename = safeName(args.optString("filename", "uploaded.apk"));
+            filename = McpAppService.safeName(args.optString("filename", "uploaded.apk"));
             source = new File(uploadDir(), UUID.randomUUID() + ".apk");
             try (FileOutputStream out = new FileOutputStream(source)) {
                 out.write(Base64.decode(base64, Base64.DEFAULT));
@@ -320,69 +366,10 @@ final class McpHttpServer {
             throw new IllegalArgumentException("upload_id or apk_base64 is required");
         }
         try {
-            String replacingPackage = "";
-            if (args.optBoolean("replace", false)) {
-                try {
-                    android.content.pm.PackageInfo archive =
-                            context.getPackageManager().getPackageArchiveInfo(
-                                    source.getAbsolutePath(), 0);
-                    if (archive != null) replacingPackage = archive.packageName;
-                } catch (Throwable ignored) {
-                }
-            }
-            ApkCatalog.ImportResult imported = catalog.importFromFile(source, filename);
-            if (imported.file == null) throw new IllegalStateException(imported.message);
-            if (!replacingPackage.isEmpty()) {
-                ApkEntry previous = catalog.findByPackage(replacingPackage);
-                if (previous != null && !previous.apk.equals(imported.file)) {
-                    JSONObject session = McpVmAutomation.status().getJSONObject("session");
-                    if (previous.apk.getName().equals(session.optString("apk", ""))
-                            && session.optBoolean("running", false)) {
-                        stopPackage(previous.apk.getName());
-                    }
-                    if (!previous.apk.delete()) {
-                        Log.w(TAG, "replace cleanup failed: " + previous.apk);
-                    }
-                }
-            }
-            JSONObject result = McpVmAutomation.packageJson(catalog.entry(imported.file), false);
-            if (args.optBoolean("launch", false)) {
-                JSONObject launched = McpVmAutomation.launch(imported.file.getName());
-                result.put("launch", launched);
-                if (args.optBoolean("wait_for_ui", false)) {
-                    result.put("wait", waitForUi(new JSONObject()
-                            .put("package", result.optString("package"))
-                            .put("timeout_ms", args.optLong("timeout_ms", 60_000))));
-                }
-            }
-            return result;
+            return appService.install(source, filename, args);
         } finally {
             if (!source.delete()) Log.w(TAG, "upload cleanup failed: " + source);
         }
-    }
-
-    private JSONObject launchApp(JSONObject args) throws Exception {
-        String target = stringArg(args, "package", "name");
-        if (target.isEmpty()) throw new IllegalArgumentException("package or name is required");
-        JSONObject launched = McpVmAutomation.launch(target);
-        if (args.optBoolean("wait_for_ui", false)) {
-            launched.put("wait", waitForUi(new JSONObject()
-                    .put("package", launched.optString("package"))
-                    .put("timeout_ms", args.optLong("timeout_ms", 60_000))));
-        }
-        return launched;
-    }
-
-    private String stringArg(JSONObject args, String primary, String fallback) {
-        String value = args.optString(primary, "");
-        return value.isEmpty() ? args.optString(fallback, "") : value;
-    }
-
-    private int integerArg(JSONObject args, String name) {
-        if (!args.has(name)) throw new IllegalArgumentException(name + " is required");
-        Object value = args.opt(name);
-        if (!(value instanceof Number)) throw new IllegalArgumentException(name + " must be an integer");
-        return ((Number) value).intValue();
     }
 
     private static final class ToolResult {
@@ -401,112 +388,6 @@ final class McpHttpServer {
                 .put("text", value.toString(2))), false);
     }
 
-    private JSONArray packageList() {
-        String activePackage = "";
-        String activeApk = "";
-        try {
-            JSONObject session = McpVmAutomation.status().getJSONObject("session");
-            activePackage = session.optString("package", "");
-            activeApk = session.optString("apk", "");
-        } catch (Throwable ignored) {
-            // Package listing remains useful while the VM activity is restarting.
-        }
-        JSONArray packages = new JSONArray();
-        for (ApkEntry entry : catalog.scan()) {
-            boolean active = !activeApk.isEmpty()
-                    ? activeApk.equals(entry.apk.getName())
-                    : !activePackage.isEmpty() && activePackage.equals(entry.packageName);
-            packages.put(McpVmAutomation.packageJson(entry, active));
-        }
-        return packages;
-    }
-
-    private JSONObject packageInfo(JSONObject args) throws Exception {
-        String target = args.optString("package", args.optString("name", ""));
-        if (target.isEmpty()) throw new IllegalArgumentException("package or name is required");
-        ApkEntry entry = McpVmAutomation.findPackageOrName(catalog, target);
-        if (entry == null) throw new IllegalArgumentException("package not found: " + target);
-        boolean active = false;
-        try {
-            JSONObject session = McpVmAutomation.status().getJSONObject("session");
-            active = entry.apk.getName().equals(session.optString("apk", ""));
-        } catch (Throwable ignored) {
-            // Package metadata remains available while the VM activity restarts.
-        }
-        return McpVmAutomation.packageJson(entry, active);
-    }
-
-    private JSONObject pullApk(JSONObject args) throws Exception {
-        String target = args.optString("package", args.optString("name", ""));
-        if (target.isEmpty()) throw new IllegalArgumentException("package or name is required");
-        ApkEntry entry = McpVmAutomation.findPackageOrName(catalog, target);
-        if (entry == null) throw new IllegalArgumentException("package not found: " + target);
-        long maxBytes = Math.max(1, Math.min(128L * 1024 * 1024,
-                args.optLong("max_bytes", 64L * 1024 * 1024)));
-        if (entry.apk.length() > maxBytes) {
-            throw new IllegalArgumentException("APK exceeds max_bytes: " + entry.apk.length());
-        }
-        byte[] bytes = java.nio.file.Files.readAllBytes(entry.apk.toPath());
-        JSONObject value = McpVmAutomation.packageJson(entry, false);
-        return value.put("size", bytes.length)
-                .put("apk_base64", Base64.encodeToString(bytes, Base64.NO_WRAP));
-    }
-
-    private JSONObject removeApk(JSONObject args) throws Exception {
-        String target = args.optString("package", args.optString("name", ""));
-        if (target.isEmpty()) throw new IllegalArgumentException("package or name is required");
-        ApkEntry entry = McpVmAutomation.findPackageOrName(catalog, target);
-        if (entry == null) {
-            String filename = safeName(target);
-            File apk = new File(catalog.appsDir(), filename);
-            if (!apk.isFile()) throw new IllegalArgumentException("package not found: " + target);
-            entry = catalog.entry(apk);
-        }
-        boolean active = false;
-        try {
-            JSONObject session = McpVmAutomation.status().getJSONObject("session");
-            active = entry.apk.getName().equals(session.optString("apk", ""));
-            if (active && session.optBoolean("running", false)) {
-                stopPackage(entry.apk.getName());
-            }
-        } catch (IllegalStateException unavailable) {
-            try {
-                if (NativeBridge.nativeSessionIsRunning()) throw unavailable;
-            } catch (IllegalStateException rethrow) {
-                throw rethrow;
-            } catch (Throwable ignored) {
-                // No live native session can survive without an attached activity.
-            }
-        }
-        if (!entry.apk.delete()) {
-            throw new IllegalStateException("failed to remove " + entry.apk.getName());
-        }
-        JSONObject value = McpVmAutomation.packageJson(entry, active);
-        return value.put("removed", true).put("was_running", active);
-    }
-
-    private void waitForSessionStopped(long timeoutMs) throws Exception {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            JSONObject session = McpVmAutomation.status().getJSONObject("session");
-            if (!session.optBoolean("running", false)
-                    && !session.optBoolean("native_session", false)) return;
-            Thread.sleep(100);
-        }
-        throw new IllegalStateException("timed out waiting for VM app to stop");
-    }
-
-    private JSONObject stopPackage(String target) throws Exception {
-        JSONObject value = McpVmAutomation.stop(target);
-        if (value.optBoolean("was_running", false)) {
-            waitForSessionStopped(15_000);
-            value.put("stopped", true);
-        } else {
-            value.put("stopped", false);
-        }
-        return value;
-    }
-
     private JSONObject statusReport() throws Exception {
         JSONObject value = new JSONObject()
                 .put("running", running)
@@ -516,7 +397,7 @@ final class McpHttpServer {
                 .put("mcp_path", PATH)
                 .put("uploads", uploads.size());
         try {
-            value.put("vm", McpVmAutomation.status());
+            value.put("vm", McpVmGateway.status());
         } catch (Throwable error) {
             value.put("vm_error", String.valueOf(error));
         }
@@ -592,7 +473,7 @@ final class McpHttpServer {
         if (!Double.isFinite(scale) || scale < 0.1 || scale > 2.0) {
             throw new IllegalArgumentException("scale must be between 0.1 and 2.0");
         }
-        JSONObject capture = McpVmAutomation.screenshot((float) scale);
+        JSONObject capture = McpVmGateway.screenshot((float) scale);
         String png = capture.getString("png_base64");
         JSONObject metadata = new JSONObject(capture.toString());
         metadata.remove("png_base64");
@@ -646,7 +527,7 @@ final class McpHttpServer {
                     JSONObject found = null;
                     if (!text.isEmpty()) {
                         try {
-                            found = McpVmAutomation.findUi(new JSONObject()
+                            found = McpVmGateway.findUi(new JSONObject()
                                     .put("text", text)
                                     .put("contains", contains));
                             if (found.optInt("match_count", 0) == 0) found = null;
@@ -675,179 +556,13 @@ final class McpHttpServer {
                 .put("status", statusReport())
                 .put("properties", getProps(new JSONObject()));
         try {
-            report.put("ui", McpVmAutomation.uiDump("json", false));
+            report.put("ui", McpVmGateway.uiDump("json", false));
         } catch (Throwable error) {
             report.put("ui_error", String.valueOf(error));
         }
         report.put("log", logcat(new JSONObject()
                 .put("lines", Math.max(1, Math.min(2_000, args.optInt("lines", 500))))));
         return report;
-    }
-
-    private JSONArray toolDefinitions() throws Exception {
-        JSONArray tools = new JSONArray();
-        tools.put(tool("device_status",
-                "Return VM device, display and active app/session status.",
-                new JSONObject(), new JSONArray()));
-        tools.put(tool("list_apps",
-                "List installed VM apps with package, version, UID, path and active state.",
-                new JSONObject(), new JSONArray()));
-        tools.put(tool("app_info",
-                "Return metadata for one installed VM app.",
-                new JSONObject()
-                        .put("package", stringProperty("Package name"))
-                        .put("name", stringProperty("APK filename or label")),
-                new JSONArray()));
-        tools.put(tool("install_app",
-                "Install an uploaded or base64 APK into the VM catalog.",
-                new JSONObject()
-                        .put("upload_id", stringProperty("ID returned by POST /upload"))
-                        .put("apk_base64", stringProperty("Base64 APK bytes"))
-                        .put("filename", stringProperty("APK filename"))
-                        .put("replace", booleanProperty("Replace the same package name"))
-                        .put("launch", booleanProperty("Launch after install"))
-                        .put("wait_for_ui", booleanProperty("Wait for first rendered UI after launch"))
-                        .put("timeout_ms", integerProperty("Launch/UI wait timeout", 100, 120_000)),
-                new JSONArray()));
-        tools.put(tool("launch_app",
-                "Launch an installed VM app by package, APK filename or label.",
-                new JSONObject()
-                        .put("package", stringProperty("Package name"))
-                        .put("name", stringProperty("APK filename or label"))
-                        .put("wait_for_ui", booleanProperty("Wait for first rendered UI"))
-                        .put("timeout_ms", integerProperty("UI wait timeout", 100, 120_000)),
-                new JSONArray()));
-        tools.put(tool("stop_app",
-                "Stop the currently running VM app.",
-                new JSONObject()
-                        .put("package", stringProperty("Expected package name"))
-                        .put("name", stringProperty("Expected APK filename")),
-                new JSONArray()));
-        tools.put(tool("uninstall_app",
-                "Stop if needed and remove an installed VM app.",
-                new JSONObject()
-                        .put("package", stringProperty("Package name"))
-                        .put("name", stringProperty("APK filename")),
-                new JSONArray()));
-        tools.put(tool("pull_app",
-                "Return an installed APK as base64.",
-                new JSONObject()
-                        .put("package", stringProperty("Package name"))
-                        .put("name", stringProperty("APK filename"))
-                        .put("max_bytes", integerProperty("Maximum APK size", 1, 134_217_728)),
-                new JSONArray()));
-        tools.put(tool("input_tap",
-                "Tap guest display coordinates.",
-                new JSONObject()
-                        .put("x", integerProperty("X in guest pixels", 0, 20_000))
-                        .put("y", integerProperty("Y in guest pixels", 0, 20_000))
-                        .put("duration_ms", integerProperty("Tap duration", 1, 60_000)),
-                new JSONArray().put("x").put("y")));
-        tools.put(tool("input_swipe",
-                "Swipe between guest display coordinates.",
-                new JSONObject()
-                        .put("x1", integerProperty("Start X", 0, 20_000))
-                        .put("y1", integerProperty("Start Y", 0, 20_000))
-                        .put("x2", integerProperty("End X", 0, 20_000))
-                        .put("y2", integerProperty("End Y", 0, 20_000))
-                        .put("duration_ms", integerProperty("Swipe duration", 1, 60_000)),
-                new JSONArray().put("x1").put("y1").put("x2").put("y2")));
-        tools.put(tool("input_text",
-                "Append text to the focused guest input field or a selected object id.",
-                new JSONObject()
-                        .put("text", stringProperty("UTF-8 text; %s is accepted as a space"))
-                        .put("object_id", integerProperty("Optional guest object id", 0,
-                                Integer.MAX_VALUE))
-                        .put("clear", booleanProperty("Replace existing field text")),
-                new JSONArray().put("text")));
-        tools.put(tool("input_key",
-                "Dispatch a key event to the focused guest view.",
-                new JSONObject().put("keycode", stringProperty(
-                        "Numeric or symbolic keycode, for example 4 or KEYCODE_BACK")),
-                new JSONArray().put("keycode")));
-        tools.put(tool("dump_ui",
-                "Dump the live guest UI tree with object ids, state and guest-pixel bounds.",
-                new JSONObject()
-                        .put("format", new JSONObject().put("type", "string")
-                                .put("enum", new JSONArray().put("json").put("xml")))
-                        .put("include_invisible", booleanProperty("Include invisible nodes")),
-                new JSONArray()));
-        tools.put(tool("find_ui",
-                "Find visible UI nodes by text, content description or object id.",
-                new JSONObject()
-                        .put("object_id", integerProperty("Guest object id", 0, Integer.MAX_VALUE))
-                        .put("text", stringProperty("Visible text"))
-                        .put("content_description", stringProperty("Content description"))
-                        .put("contains", booleanProperty("Use substring matching"))
-                        .put("limit", integerProperty("Maximum matches", 1, 1_000)),
-                new JSONArray()));
-        tools.put(tool("tap_ui",
-                "Tap a UI node by object id, text or content description.",
-                new JSONObject()
-                        .put("object_id", integerProperty("Guest object id", 0, Integer.MAX_VALUE))
-                        .put("text", stringProperty("Visible text"))
-                        .put("content_description", stringProperty("Content description"))
-                        .put("contains", booleanProperty("Use substring matching"))
-                        .put("index", integerProperty("Match index", 0, Integer.MAX_VALUE)),
-                new JSONArray()));
-        tools.put(tool("screenshot",
-                "Capture the guest display as a PNG MCP image.",
-                new JSONObject().put("scale", new JSONObject().put("type", "number")
-                        .put("minimum", 0.1).put("maximum", 2.0)),
-                new JSONArray()));
-        tools.put(tool("read_logs",
-                "Read the VM run progress log.",
-                new JSONObject()
-                        .put("lines", integerProperty("Trailing line count", 1, 5_000))
-                        .put("filter", stringProperty("Case-insensitive substring filter")),
-                new JSONArray()));
-        tools.put(tool("get_properties",
-                "Read VM device, display, package and runtime properties.",
-                new JSONObject().put("name", stringProperty("Optional property name")),
-                new JSONArray()));
-        tools.put(tool("wait_for_ui",
-                "Wait for a VM app to run, render UI, and optionally contain text.",
-                new JSONObject()
-                        .put("package", stringProperty("Expected package name"))
-                        .put("text", stringProperty("Text to wait for"))
-                        .put("contains", booleanProperty("Use substring matching for text"))
-                        .put("require_ui", booleanProperty("Require rendered UI"))
-                        .put("timeout_ms", integerProperty("Timeout", 100, 120_000)),
-                new JSONArray()));
-        tools.put(tool("bug_report",
-                "Collect VM status, properties, UI hierarchy and logs.",
-                new JSONObject().put("lines", integerProperty(
-                        "Trailing log lines", 1, 2_000)),
-                new JSONArray()));
-        return tools;
-    }
-
-    private JSONObject tool(String name, String description, JSONObject properties,
-                            JSONArray required) throws Exception {
-        return new JSONObject()
-                .put("name", name)
-                .put("description", description)
-                .put("inputSchema", new JSONObject()
-                        .put("type", "object")
-                        .put("properties", properties)
-                        .put("required", required)
-                        .put("additionalProperties", false));
-    }
-
-    private JSONObject stringProperty(String description) throws Exception {
-        return new JSONObject().put("type", "string").put("description", description);
-    }
-
-    private JSONObject booleanProperty(String description) throws Exception {
-        return new JSONObject().put("type", "boolean").put("description", description);
-    }
-
-    private JSONObject integerProperty(String description, int minimum, int maximum)
-            throws Exception {
-        return new JSONObject().put("type", "integer")
-                .put("description", description)
-                .put("minimum", minimum)
-                .put("maximum", maximum);
     }
 
     private JSONObject result(Object id, JSONObject result) throws Exception {
@@ -876,6 +591,9 @@ final class McpHttpServer {
                 + "Content-Length: " + payload.length + "\r\n"
                 + "Mcp-Session-Id: " + sessionId + "\r\n"
                 + "Access-Control-Allow-Origin: *\r\n"
+                + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                + "Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id\r\n"
+                + "Access-Control-Expose-Headers: Mcp-Session-Id\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(header.getBytes(StandardCharsets.US_ASCII));
         out.write(payload);
@@ -886,6 +604,9 @@ final class McpHttpServer {
         String header = "HTTP/1.1 " + status + " " + reason(status) + "\r\n"
                 + "Mcp-Session-Id: " + sessionId + "\r\n"
                 + "Access-Control-Allow-Origin: *\r\n"
+                + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                + "Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id\r\n"
+                + "Access-Control-Expose-Headers: Mcp-Session-Id\r\n"
                 + "Content-Length: 0\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(header.getBytes(StandardCharsets.US_ASCII));
@@ -904,9 +625,14 @@ final class McpHttpServer {
 
     private static Map<String, String> readHeaders(InputStream in) throws IOException {
         Map<String, String> headers = new LinkedHashMap<>();
+        int count = 0;
+        int totalBytes = 0;
         while (true) {
             String line = readLine(in);
             if (line == null || line.isEmpty()) break;
+            if (++count > 128 || (totalBytes += line.length()) > 64 * 1024) {
+                throw new IOException("request headers too large");
+            }
             int colon = line.indexOf(':');
             if (colon > 0) {
                 headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT),
@@ -956,7 +682,8 @@ final class McpHttpServer {
 
     private static boolean acceptsSse(String accept) {
         if (accept == null) return false;
-        return accept.contains("text/event-stream") && !accept.contains("application/json");
+        String value = accept.toLowerCase(Locale.ROOT);
+        return value.contains("text/event-stream") && !value.contains("application/json");
     }
 
     private static String queryParameter(String target, String name) {
@@ -986,20 +713,48 @@ final class McpHttpServer {
         return dir;
     }
 
-    private static String safeName(String name) {
-        String base = new File(name).getName().replaceAll("[^A-Za-z0-9._-]", "_");
-        if (base.isEmpty()) base = "uploaded.apk";
-        if (!base.toLowerCase(Locale.ROOT).endsWith(".apk")) base += ".apk";
-        return base;
+    private void pruneUploads() {
+        long cutoff = System.currentTimeMillis() - UPLOAD_TTL_MS;
+        for (Map.Entry<String, UploadedApk> entry : uploads.entrySet()) {
+            if (entry.getValue().createdAt < cutoff) {
+                UploadedApk removed = uploads.remove(entry.getKey());
+                if (removed != null && !removed.file.delete()) {
+                    Log.w(TAG, "upload cleanup failed: " + removed.file);
+                }
+            }
+        }
+        while (uploads.size() >= MAX_PENDING_UPLOADS) {
+            Map.Entry<String, UploadedApk> oldest = null;
+            for (Map.Entry<String, UploadedApk> entry : uploads.entrySet()) {
+                if (oldest == null || entry.getValue().createdAt < oldest.getValue().createdAt) {
+                    oldest = entry;
+                }
+            }
+            if (oldest == null) break;
+            UploadedApk removed = uploads.remove(oldest.getKey());
+            if (removed != null && !removed.file.delete()) {
+                Log.w(TAG, "upload cleanup failed: " + removed.file);
+            }
+        }
+    }
+
+    private void clearUploadDirectory() {
+        File[] files = uploadDir().listFiles((dir, name) -> name.endsWith(".apk"));
+        if (files == null) return;
+        for (File file : files) {
+            if (!file.delete()) Log.w(TAG, "orphan upload cleanup failed: " + file);
+        }
     }
 
     private static final class UploadedApk {
         final File file;
         final String filename;
+        final long createdAt;
 
-        UploadedApk(File file, String filename) {
+        UploadedApk(File file, String filename, long createdAt) {
             this.file = file;
             this.filename = filename;
+            this.createdAt = createdAt;
         }
     }
 }

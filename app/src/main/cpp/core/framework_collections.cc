@@ -8,9 +8,9 @@
 //
 // 这里按 AOSP “集合核心由运行时高效实现” 的口径，把 node/get 的遍历下沉到
 // C++：语义（双向就近遍历、越界异常）与 lib 源码一致，lib 侧仅保留签名。
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
 #include "core/framework_builtins.h"
-#include "core/framework_builtins_internal.h"
+#include "core/framework_api/os.h"
 #include "core/intrinsic.h"
 #include "core/vm_types.h"
 
@@ -18,6 +18,7 @@
 #include <mutex>
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 namespace {
 

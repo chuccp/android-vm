@@ -41,13 +41,17 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/unsafe.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ==== M3：java.lang.String 方法面（intrinsic）====
 // 语义对照 java_lang_String.cc（native 方法）+ libcore String.java（其余公开
@@ -152,7 +156,7 @@ std::string ClassName(const VClass* k) {
     std::replace(out.begin(), out.end(), '/', '.');
     return out;
   }
-  return session::DescriptorToDot(d);
+  return classpath::DescriptorToDot(d);
 }
 
 // ---- Java 数字格式化（Integer/Long/Float/Double.toString 语义）----

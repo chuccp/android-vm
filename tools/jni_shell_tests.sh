@@ -111,14 +111,14 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \
-  "$CPP/session/session.cc" \
-  "$CPP/session/class_loader.cc" \
+  "$CPP/apk_resources/session.cc" \
+  "$CPP/classpath/loader_registry.cc" \
   "$CPP"/dex/*.cc \
-  "$CPP"/jni/handle_table.cc \
-  "$CPP"/jni/jni_env.cc \
-  "$CPP"/jni/native_manager.cc \
-  "$CPP"/jni/guest_native_jni_runtime.cc \
-  "$CPP"/jni/reflection.cc \
+  "$CPP"/guest_jni/handle_table.cc \
+  "$CPP"/guest_jni/jni_env.cc \
+  "$CPP"/native_binding/native_manager.cc \
+  "$CPP"/native_binding/guest_native_jni_runtime.cc \
+  "$CPP"/guest_jni/reflection.cc \
   "$CPP"/nativevm/*.cc \
   "$CPP/tests/core/jni_shell_smoke.cc" \
   -lz \

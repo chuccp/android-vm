@@ -15,9 +15,9 @@
 #include <string>
 #include <vector>
 
-#include "bridge/bridge.h"
 #include "core/interpreter.h"
 #include "framework/lifecycle_driver.h"
+#include "render_contract/render_output.h"
 
 namespace dexvm::framework {
 
@@ -43,16 +43,16 @@ class Canvas {
  public:
   explicit Canvas(int32_t width, int32_t height) : vp_w_(width), vp_h_(height) {
     InitClip();
-    sink_ = dexvm::bridge::GetDrawSink();
+    sink_ = dexvm::render::GetDrawSink();
   }
   Canvas() : vp_w_(0), vp_h_(0) {
     InitClip();
-    sink_ = dexvm::bridge::GetDrawSink();
+    sink_ = dexvm::render::GetDrawSink();
   }
 
   // 显式挂载/查询记录 sink（测试可替换；nullptr = 不记录）。
-  void SetDrawSink(dexvm::bridge::DrawSink* sink) { sink_ = sink; }
-  dexvm::bridge::DrawSink* draw_sink() const { return sink_; }
+  void SetDrawSink(dexvm::render::DrawSink* sink) { sink_ = sink; }
+  dexvm::render::DrawSink* draw_sink() const { return sink_; }
   // 帧起点（清命令流）；PerformTraversals draw 前调用。
   void BeginFrame() {
     if (sink_ != nullptr) sink_->OnFrameBegin();
@@ -138,7 +138,7 @@ class Canvas {
   int32_t origin_x_ = 0;
   int32_t origin_y_ = 0;
   // 缝A 记录（bridge::DrawSink；nullptr = 不记录）。
-  dexvm::bridge::DrawSink* sink_ = nullptr;
+  dexvm::render::DrawSink* sink_ = nullptr;
   bool record_suppress_ = false;
 };
 
@@ -169,7 +169,7 @@ bool PerformTraversals(dexvm::runtime::VMState& state, dexvm::runtime::VObject* 
 // （PresentViewTree 桥轨；导出器未注册/导出失败即管线失败）。失败写 *error
 // 返回 false。
 bool RunFirstFramePipeline(dexvm::runtime::VMState& state, dexvm::runtime::VObject* activity,
-                           dexvm::bridge::UIBridge* ui, int32_t width, int32_t height,
+                           dexvm::render::RenderOutput* output, int32_t width, int32_t height,
                            const PhaseRunner& run_phase, std::string* error);
 
 }  // namespace dexvm::framework

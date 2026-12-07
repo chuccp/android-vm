@@ -62,6 +62,8 @@ public final class NativeBridge {
      * 小端线格式见 core/toast_bridge.h）。由 ToastBridge 分发线程调用。
      */
     public static native byte[] nativeToastTake();
+    public static native byte[] nativeUiTake();
+    public static native void nativeUiApplied(int kind, boolean success);
 
     /**
      * 宿主弹层桥：阻塞取一条 guest PopupMenu 请求（200ms 超时返回 null；
@@ -75,16 +77,9 @@ public final class NativeBridge {
     /** 清空进度日志（每次启动/跑卷前调用）。 */
     public static native void nativeClearRunProgress();
 
-    /** M1 验收入口：引导 VM 并执行 fixture DEX，返回诊断串。 */
-    public static native String nativeRunFixture(String dexPath);
-
-    /** M4.1 设备化入口：引导 VM 跑 APK 全生命周期链 + 首帧管线，返回 "OK <phases> |log=<log> |viewtree=<n>" 或 "FAIL <error>"。 */
-    public static native String nativeRunApkLifecycle(String runtimeDexPath, String apkPath);
-
     /**
      * 常驻会话入口：生命周期链 + 首帧后保持 VM 存活（消息泵/增量出画/点击
-     * 回灌），直到 {@link #nativeSessionStop()}；返回最终 phase 报告（同
-     * nativeRunApkLifecycle 形制）。
+     * 回灌），直到 {@link #nativeSessionStop()}；返回最终 phase 报告。
      */
     public static native String nativeRunApkSession(String runtimeDexPath, String apkPath);
 
@@ -121,13 +116,6 @@ public final class NativeBridge {
      * （符号按 JNI 命名约定由 bridge/ui_bridge_jni.cc 导出。）
      */
     public static native byte[] nativeGetViewSnapshot();
-
-    /**
-     * UI 桥接 P1：点击回灌通路（host 点击 -> viewId -> guest listener 注入）。
-     * 返回通路状态串（"dispatched viewId=N listener=…" / "channel-ok viewId=N
-     * guest-session=absent" 等；见 bridge/ui_bridge_input.h）。
-     */
-    public static native String nativeDispatchViewClick(int viewId);
 
     /**
      * UI 桥接：按快照 handle.object_id 的点击回灌（推荐路径）。object_id 是

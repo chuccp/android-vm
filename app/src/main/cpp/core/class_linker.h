@@ -10,7 +10,7 @@
 
 #include "core/vm_types.h"
 #include "memory/heap.h"
-#include "session/class_loader.h"
+#include "classpath/loader_registry.h"
 
 namespace dexvm::runtime {
 
@@ -56,7 +56,7 @@ class ClassLinker {
   VClass* PrimitiveClass(char type);  // 'V','Z','B','S','C','I','J','F','D'
 
   // 原生委派链检索（parent 递归→自身 DexFile 列表顺序；无 Java 回落）
-  VClass* FindClassInLoaderChain(session::LoaderState* state, std::string_view descriptor);
+  VClass* FindClassInLoaderChain(classpath::LoaderState* state, std::string_view descriptor);
 
   // 解析（带 DexCache；ResolveType 借 dex 归属 loader 做委派查找）
   VClass* ResolveType(dex::DexFile* dex, uint32_t type_idx, VMState* state = nullptr);
@@ -93,7 +93,7 @@ class ClassLinker {
 
   mem::Heap* heap() { return heap_; }
   InternTable* intern_table() { return intern_; }
-  session::LoaderRegistry& loaders() { return loaders_; }
+  classpath::LoaderRegistry& loaders() { return loaders_; }
   const std::vector<VClass*>& all_classes() const { return all_classes_; }
 
   // 实例身份（进程内单调递增；用于跨会话失效缓存——同进程重开 app 时
@@ -122,7 +122,7 @@ class ClassLinker {
   InternTable* intern_;
   uint64_t instance_id_ = 0;
   std::string last_error_;
-  session::LoaderRegistry loaders_;
+  classpath::LoaderRegistry loaders_;
   int fallback_depth_ = 0;  // Java loadClass 回落递归保护
 
   std::unordered_map<dex::DexFile*, std::unique_ptr<DexCache>> dex_caches_;

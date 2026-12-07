@@ -4,22 +4,20 @@
 #include <string>
 #include <utility>
 
-#include "core/builtins_internal.h"
-#include "core/framework_builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/builtins.h"
+#include "core/framework_api/misc.h"
 #include "core/intrinsic.h"
 #include "core/notification_bridge.h"
 #include "core/vm_types.h"
 
 namespace dexvm::runtime {
-namespace {
-
-VObject* g_notification_manager = nullptr;
-
-}  // namespace
-
+using namespace object_access;
 // NotificationManager 单例（AOSP getSystemService(NOTIFICATION_SERVICE) 同形）。
 VObject* AllocNotificationManager(VMState& state) {
-  if (g_notification_manager != nullptr) return g_notification_manager;
+  if (state.guest.notification_manager != nullptr) {
+    return state.guest.notification_manager;
+  }
   bool lib_ok = true;
   VObject* obj = NewLibObject(state, "Landroid/app/NotificationManager;", {}, nullptr, 0,
                               &lib_ok);
@@ -30,7 +28,7 @@ VObject* AllocNotificationManager(VMState& state) {
     obj = state.linker->AllocObject(klass);
   }
   if (obj == nullptr) return nullptr;
-  g_notification_manager = obj;
+  state.guest.notification_manager = obj;
   if (state.heap != nullptr) state.heap->Pin(obj);  // 系统服务缓存即 GC 根
   return obj;
 }

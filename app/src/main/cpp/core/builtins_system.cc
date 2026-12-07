@@ -46,13 +46,20 @@
 #include "core/intrinsic.h"
 #include "core/lib_object_factory.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/system.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/builtins_api/classloader.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- java.lang.System ----
 namespace {
@@ -742,16 +749,6 @@ Value EnumOrdinal(VMState& state, VObject* self, const Value* args, size_t n, bo
     int32_t v = 0;
     std::memcpy(&v, self->field_data() + of->offset, sizeof(v));
     r.i = v;
-#if defined(__ANDROID__)
-    // TEMP DIAG: Jackson MapperFeature 掩码（USE_ANNOTATIONS 关闭归因；事后移除）
-    if (self->klass != nullptr &&
-        self->klass->descriptor == "Lcom/fasterxml/jackson/databind/o;") {
-      static int mf_logs = 0;  // 降噪（高频枚举路径）
-      if (mf_logs++ < 50) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmAnno", "MapperFeature.ordinal=%d", v);
-      }
-    }
-#endif
   }
   return r;
 }

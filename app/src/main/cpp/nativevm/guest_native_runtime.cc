@@ -1,6 +1,9 @@
 #include "nativevm/guest_native_runtime.h"
 
 #include <sys/mman.h>
+#if defined(__ANDROID__)
+#include <sys/sendfile.h>
+#endif
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #if defined(__ANDROID__)
@@ -13,6 +16,8 @@
 #endif
 #include <dirent.h>
 #include <fcntl.h>
+#include <locale.h>
+#include <wchar.h>
 #include <unistd.h>
 
 #if defined(__ANDROID__)
@@ -29,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <limits>
 #include <random>
 #include <set>
@@ -162,6 +168,3001 @@ struct GuestNativeRuntime::GuestFileState {
   std::string bytes;
 };
 
+struct GuestNativeRuntime::ExternalCallContext {
+  GuestNativeRuntime &owner;
+  A64Cpu &cpu;
+  std::string *error;
+  const std::string &name;
+  GuestThread *current_thread;
+  GuestAddressSpace &address_space_;
+  std::unique_ptr<GuestThreadManager> &threads_;
+  std::unique_ptr<GuestSignalDispatcher> &signals_;
+  std::unique_ptr<GuestSyscallDispatcher> &syscalls_;
+  std::mutex &environment_mutex_;
+  std::map<std::string, std::string> &environment_;
+  std::map<std::string, uint64_t> &environment_strings_;
+  std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> &cxa_finalizers_;
+  uint64_t &guest_jni_env_;
+  std::mutex &allocation_mutex_;
+  std::map<uint64_t, size_t> &allocations_;
+  std::mutex &file_mutex_;
+  std::map<uint64_t, std::unique_ptr<GuestFileState>> &guest_files_;
+  std::map<uint64_t, std::unique_ptr<GuestDirectoryState>> &guest_directories_;
+  std::map<uint64_t, uint64_t> &path_strings_;
+  uint64_t &next_file_handle_;
+  std::mutex &pthread_key_mutex_;
+  std::map<uint32_t, uint64_t> &pthread_key_destructors_;
+  uint32_t &next_pthread_key_;
+  std::vector<std::unique_ptr<ElfImage>> &modules_;
+  std::map<std::string, uint64_t> &dl_handles_;
+  std::map<uint64_t, uint64_t> &dl_handle_modules_;
+  std::map<uint64_t, size_t> &dl_handle_refs_;
+  std::set<uint64_t> &dl_owned_modules_;
+  std::map<uint64_t, uint64_t> &dl_phdr_infos_;
+  std::map<uint64_t, GuestTlsdescRelocation> &tlsdesc_entries_;
+  uint64_t &next_dl_handle_;
+  uint64_t &dl_error_;
+  std::string &process_package_name_;
+  std::string &process_data_root_;
+  bool &forked_child_process_;
+#if defined(__ANDROID__)
+  uint64_t &crc_table_guest_;
+#endif
+  std::function<bool(uint64_t)> set_result;
+  std::function<bool(int)> set_cancelable_result;
+  std::function<bool(int)> set_negative_result;
+  std::function<bool(int)> set_syscall_error;
+  std::function<bool()> raise_guest_abort;
+  std::function<bool(uint64_t, const GuestSyscallDispatcher::Arguments &, bool)>
+      dispatch_guest_syscall;
+  std::function<std::string(uint64_t)> read_string;
+  std::function<GuestFileState *(uint64_t)> guest_file;
+  std::function<GuestDirectoryState *(uint64_t)> guest_directory;
+  std::function<bool(uint64_t, unsigned, std::string *)> format_from_registers;
+  std::function<bool(uint64_t, uint64_t, std::string *)> format_from_va_list;
+  std::function<bool(uint64_t, uint64_t, bool, const std::string &, uint64_t *)>
+      store_formatted;
+  std::function<std::chrono::system_clock::time_point(uint64_t)> read_deadline;
+  std::function<std::chrono::system_clock::time_point(uint64_t, int)>
+      read_deadline_for_clock;
+  std::function<bool(uint64_t, GuestThreadAttributes *)> read_thread_attributes;
+
+  uint64_t AllocateGuestString(const std::string &value, std::string *err) {
+    return owner.AllocateGuestString(value, err);
+  }
+  bool RebuildGuestEnvironment(std::string *err) {
+    return owner.RebuildGuestEnvironment(err);
+  }
+  uint64_t AllocateGuest(size_t size, size_t alignment, std::string *err) {
+    return owner.AllocateGuest(size, alignment, err);
+  }
+  void ReleaseGuestAllocation(uint64_t address) {
+    owner.ReleaseGuestAllocation(address);
+  }
+  bool ProjectVirtualFile(const std::string &path, std::string *bytes) const {
+    return owner.ProjectVirtualFile(path, bytes);
+  }
+  uint64_t GuestCStringLength(uint64_t address) const {
+    return owner.GuestCStringLength(address);
+  }
+  bool RunThreadKeyDestructors(GuestThread &thread) {
+    return owner.RunThreadKeyDestructors(thread, cpu, error);
+  }
+  uint64_t ResolveDlopen(uint64_t path, int flags) {
+    return owner.ResolveDlopen(path, flags);
+  }
+  uint64_t ResolveDlsym(uint64_t handle, uint64_t name_address) {
+    return owner.ResolveDlsym(handle, name_address);
+  }
+  int ResolveDlclose(uint64_t handle, A64Cpu &c, std::string *err) {
+    return owner.ResolveDlclose(handle, c, err);
+  }
+  int64_t ResolveDlIterate(uint64_t callback, uint64_t data, A64Cpu &c,
+                           std::string *err) {
+    return owner.ResolveDlIterate(callback, data, c, err);
+  }
+  bool UnloadGuestLibrary(uint64_t module_base) {
+    return owner.UnloadGuestLibrary(module_base, error);
+  }
+  bool ResolveGuestRam(uint64_t address, uint64_t *begin, uint64_t *end) const {
+    return owner.ResolveGuestRam(address, begin, end);
+  }
+
+  bool DispatchSystemAndLogging(bool *handled) {
+    *handled = false;
+    auto finish = [&](bool value) { *handled = true; return value; };
+  if (name == "__cxa_atexit") {
+    const uint64_t routine = cpu.ReadX(0);
+    if (routine == 0)
+      return finish(set_result(0));
+    cxa_finalizers_[cpu.ReadX(2)].emplace_back(routine, cpu.ReadX(1));
+    return finish(set_result(0));
+  }
+  if (name == "__cxa_finalize") {
+    const uint64_t module_handle = cpu.ReadX(0);
+    std::vector<std::pair<uint64_t, uint64_t>> finalizers;
+    if (module_handle == 0) {
+      for (auto &entry : cxa_finalizers_) {
+        finalizers.insert(finalizers.end(), entry.second.begin(),
+                          entry.second.end());
+      }
+      cxa_finalizers_.clear();
+    } else {
+      auto entry = cxa_finalizers_.find(module_handle);
+      if (entry != cxa_finalizers_.end()) {
+        finalizers = std::move(entry->second);
+        cxa_finalizers_.erase(entry);
+      }
+    }
+    for (auto entry = finalizers.rbegin(); entry != finalizers.rend();
+         ++entry) {
+      A64CallResult result = cpu.CallNested(entry->first, {entry->second});
+      if (!result.ok) {
+        if (error != nullptr) {
+          *error = "nativevm: __cxa_finalize callback failed: " + result.error;
+        }
+        return finish(false);
+      }
+    }
+    return finish(set_result(0));
+  }
+  if (name == "__register_atfork" || name == "openlog" || name == "closelog") {
+    return finish(set_result(0));
+  }
+  if (name == "getpid")
+    return finish(set_result(static_cast<uint64_t>(::getpid())));
+  if (name == "getresuid" || name == "getresgid") {
+    const uint32_t id =
+        static_cast<uint32_t>(name == "getresuid" ? ::getuid() : ::getgid());
+    if (!address_space_.WriteU32(cpu.ReadX(0), id) ||
+        !address_space_.WriteU32(cpu.ReadX(1), id) ||
+        !address_space_.WriteU32(cpu.ReadX(2), id)) {
+      return finish(set_negative_result(EFAULT));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "getgroups") {
+    return finish(set_result(static_cast<uint64_t>(::getgroups(
+        static_cast<int>(cpu.ReadX(0)),
+        reinterpret_cast<gid_t *>(static_cast<uintptr_t>(cpu.ReadX(1)))))));
+  }
+  if (name == "getsid") {
+    return finish(set_result(
+        static_cast<uint64_t>(::getsid(static_cast<pid_t>(cpu.ReadX(0))))));
+  }
+  if (name == "getpgid") {
+    return finish(set_result(
+        static_cast<uint64_t>(::getpgid(static_cast<pid_t>(cpu.ReadX(0))))));
+  }
+  if (name == "getpgrp") {
+    return finish(set_result(static_cast<uint64_t>(::getpgrp())));
+  }
+  if (name == "sched_getaffinity") {
+    const uint64_t size = cpu.ReadX(1);
+    if (size == 0 || size > 1024 ||
+        !address_space_.IsWritable(cpu.ReadX(2), size)) {
+      return finish(set_negative_result(EINVAL));
+    }
+    std::vector<uint8_t> mask(static_cast<size_t>(size), 0);
+    mask[0] = static_cast<uint8_t>((1u << 8) - 1);
+    address_space_.Write(cpu.ReadX(2), mask.data(), mask.size());
+    return finish(set_result(0));
+  }
+  if (name == "__sched_cpucount") {
+    const uint64_t size = cpu.ReadX(0);
+    if (size == 0 || size > 1024 ||
+        !address_space_.IsReadable(cpu.ReadX(1), size)) {
+      return finish(set_negative_result(EINVAL));
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    address_space_.Read(cpu.ReadX(1), bytes.data(), bytes.size());
+    uint64_t count = 0;
+    for (uint8_t byte : bytes) {
+      while (byte != 0) {
+        count += byte & 1u;
+        byte >>= 1;
+      }
+    }
+    return finish(set_result(count));
+  }
+  if (name == "__readlink_chk") {
+    GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
+                                                cpu.ReadX(0),
+                                                cpu.ReadX(1),
+                                                cpu.ReadX(2),
+                                                0,
+                                                0};
+    return finish(dispatch_guest_syscall(guest_syscall_numbers::kReadlinkAt, arguments,
+                                  true));
+  }
+  if (name == "sysinfo") {
+    constexpr size_t kSysinfoSize = 112;
+    if (!address_space_.IsWritable(cpu.ReadX(0), kSysinfoSize)) {
+      return finish(set_negative_result(EFAULT));
+    }
+    std::vector<uint8_t> info(kSysinfoSize, 0);
+    const long page_size = ::sysconf(_SC_PAGESIZE);
+    const long physical_pages = ::sysconf(_SC_PHYS_PAGES);
+    long available_pages = -1;
+#if defined(_SC_AVPHYS_PAGES)
+    available_pages = ::sysconf(_SC_AVPHYS_PAGES);
+#endif
+    const uint64_t unit = page_size > 0 ? static_cast<uint64_t>(page_size) : 1;
+    struct timespec uptime {};
+    ::clock_gettime(CLOCK_MONOTONIC, &uptime);
+    uint64_t total =
+        physical_pages > 0 ? static_cast<uint64_t>(physical_pages) * unit : 0;
+    uint64_t available = available_pages > 0
+                             ? static_cast<uint64_t>(available_pages) * unit
+                             : total;
+    uint16_t process_count = 1;
+#if defined(__ANDROID__)
+    struct ::sysinfo native_info {};
+    if (::sysinfo(&native_info) == 0) {
+      const uint64_t native_unit =
+          native_info.mem_unit == 0 ? 1 : native_info.mem_unit;
+      total = static_cast<uint64_t>(native_info.totalram) * native_unit;
+      available = static_cast<uint64_t>(native_info.freeram) * native_unit;
+      process_count = native_info.procs;
+    }
+#endif
+    std::string meminfo;
+    {
+      const int fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        std::array<char, 4096> buffer{};
+        ssize_t count = 0;
+        while ((count = ::read(fd, buffer.data(), buffer.size())) > 0) {
+          meminfo.append(buffer.data(), static_cast<size_t>(count));
+        }
+        ::close(fd);
+      }
+    }
+    std::istringstream lines(meminfo);
+    std::string line;
+    while (std::getline(lines, line)) {
+      auto read_kib = [&](const char *key, uint64_t *output) {
+        const std::string prefix = std::string(key) + ":";
+        if (line.rfind(prefix, 0) != 0)
+          return;
+        std::istringstream input(line.substr(prefix.size()));
+        uint64_t kib = 0;
+        if (input >> kib)
+          *output = kib * 1024;
+      };
+      read_kib("MemTotal", &total);
+      read_kib("MemAvailable", &available);
+    }
+    const uint64_t uptime_seconds = static_cast<uint64_t>(uptime.tv_sec);
+    if (!address_space_.WriteU64(cpu.ReadX(0), uptime_seconds) ||
+        !address_space_.WriteU64(cpu.ReadX(0) + 32, total) ||
+        !address_space_.WriteU64(cpu.ReadX(0) + 40, available) ||
+        !address_space_.WriteU16(cpu.ReadX(0) + 80, process_count) ||
+        !address_space_.WriteU32(cpu.ReadX(0) + 104, 1)) {
+      return finish(set_negative_result(EFAULT));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "getenv") {
+    const std::string key = read_string(cpu.ReadX(0));
+    uint64_t value_address = 0;
+    {
+      std::lock_guard<std::mutex> lock(environment_mutex_);
+      auto value = environment_.find(key);
+      if (value == environment_.end())
+        return finish(set_result(0));
+      auto cached = environment_strings_.find(key);
+      if (cached != environment_strings_.end()) {
+        return finish(set_result(cached->second));
+      }
+    }
+    std::string value;
+    {
+      std::lock_guard<std::mutex> lock(environment_mutex_);
+      value = environment_[key];
+    }
+    value_address = AllocateGuestString(value, error);
+    if (value_address == 0)
+      return finish(false);
+    {
+      std::lock_guard<std::mutex> lock(environment_mutex_);
+      environment_strings_[key] = value_address;
+    }
+    return finish(set_result(value_address));
+  }
+  if (name == "setenv") {
+    const std::string key = read_string(cpu.ReadX(0));
+    const std::string value = read_string(cpu.ReadX(1));
+    if (key.empty() || key.find('=') != std::string::npos) {
+      return finish(set_negative_result(EINVAL));
+    }
+    {
+      std::lock_guard<std::mutex> lock(environment_mutex_);
+      if (cpu.ReadX(2) != 0 || environment_.find(key) == environment_.end()) {
+        environment_[key] = value;
+        environment_strings_.erase(key);
+      }
+    }
+    if (!RebuildGuestEnvironment(error))
+      return finish(false);
+    return finish(set_result(0));
+  }
+  if (name == "unsetenv") {
+    const std::string key = read_string(cpu.ReadX(0));
+    {
+      std::lock_guard<std::mutex> lock(environment_mutex_);
+      environment_.erase(key);
+      environment_strings_.erase(key);
+    }
+    if (!RebuildGuestEnvironment(error))
+      return finish(false);
+    return finish(set_result(0));
+  }
+  if (name == "clearenv") {
+    {
+      std::lock_guard<std::mutex> lock(environment_mutex_);
+      environment_.clear();
+      environment_strings_.clear();
+    }
+    if (!RebuildGuestEnvironment(error))
+      return finish(false);
+    return finish(set_result(0));
+  }
+  if (name == "__android_log_print") {
+    const std::string tag = read_string(cpu.ReadX(1));
+    std::string message;
+    if (!format_from_registers(cpu.ReadX(2), 3, &message))
+      return finish(false);
+    return finish(set_result(static_cast<uint64_t>(
+        EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message))));
+  }
+  if (name == "__android_log_write") {
+    const std::string tag = read_string(cpu.ReadX(1));
+    const std::string message = read_string(cpu.ReadX(2));
+    return finish(set_result(static_cast<uint64_t>(
+        EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message))));
+  }
+  if (name == "__android_log_vprint") {
+    const std::string tag = read_string(cpu.ReadX(1));
+    std::string message;
+    if (!format_from_va_list(cpu.ReadX(2), cpu.ReadX(3), &message)) {
+      return finish(false);
+    }
+    return finish(set_result(static_cast<uint64_t>(
+        EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message))));
+  }
+  if (name == "__android_log_buf_print") {
+    const std::string tag = read_string(cpu.ReadX(2));
+    std::string message;
+    if (!format_from_registers(cpu.ReadX(3), 4, &message))
+      return finish(false);
+    return finish(set_result(static_cast<uint64_t>(
+        EmitGuestLog(static_cast<int>(cpu.ReadX(1)), tag, message))));
+  }
+  if (name == "__android_log_assert") {
+    const std::string tag = read_string(cpu.ReadX(1));
+    std::string message;
+    if (!format_from_registers(cpu.ReadX(2), 3, &message))
+      return finish(false);
+    EmitGuestLog(7, tag, message);
+    return finish(raise_guest_abort());
+  }
+  if (name == "android_set_abort_message") {
+    EmitGuestLog(7, "GuestAbort", read_string(cpu.ReadX(0)));
+    return finish(set_result(0));
+  }
+  if (name == "syslog") {
+    std::string message;
+    if (!format_from_registers(cpu.ReadX(1), 2, &message))
+      return finish(false);
+    const int severity = static_cast<int>(cpu.ReadX(0)) & 0x7;
+    const int android_priority = severity <= 3   ? 6
+                                 : severity == 4 ? 5
+                                 : severity < 7  ? 4
+                                                 : 3;
+    return finish(set_result(static_cast<uint64_t>(
+        EmitGuestLog(android_priority, "GuestSyslog", message))));
+  }
+  if (name == "abort")
+    return finish(raise_guest_abort());
+  if (name == "jni:GetEnv") {
+    const uint64_t out = cpu.ReadX(1);
+    const uint64_t env =
+        current_thread == nullptr ? guest_jni_env_ : current_thread->jni_env();
+    if (out == 0 || !address_space_.WriteU64(out, env)) {
+      if (error != nullptr)
+        *error = "nativevm: JNI GetEnv output fault";
+      return finish(false);
+    }
+    return finish(set_result(0));
+  }
+
+    return true;
+  }
+  bool DispatchMemoryAndStdio(bool *handled) {
+    *handled = false;
+    auto finish = [&](bool value) { *handled = true; return value; };
+  if (name == "strlen")
+    return finish(set_result(GuestCStringLength(cpu.ReadX(0))));
+  if (name == "memset" || name == "__memset_chk") {
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t count = cpu.ReadX(2);
+    if (!address_space_.IsWritable(destination, count)) {
+      if (error != nullptr)
+        *error = "nativevm: memset memory fault";
+      return finish(false);
+    }
+    std::memset(reinterpret_cast<void *>(destination),
+                static_cast<int>(cpu.ReadX(1)), count);
+    return finish(set_result(destination));
+  }
+  if (name == "memcpy" || name == "__memcpy_chk") {
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t source = cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(2);
+    if (count == 0) {
+      return finish(set_result(destination));
+    }
+    if (!address_space_.IsReadable(source, count) ||
+        !address_space_.IsWritable(destination, count)) {
+      if (error != nullptr)
+        *error = "nativevm: memcpy memory fault";
+      return finish(false);
+    }
+    std::memmove(reinterpret_cast<void *>(destination),
+                 reinterpret_cast<const void *>(source), count);
+    return finish(set_result(destination));
+  }
+  if (name == "wmemcpy" || name == "wmemmove" || name == "wmemset") {
+    const uint64_t destination = cpu.ReadX(0);
+    const size_t count = static_cast<size_t>(cpu.ReadX(2));
+    if (count > std::numeric_limits<size_t>::max() / sizeof(wchar_t)) {
+      return finish(set_syscall_error(ENOMEM));
+    }
+    const size_t bytes = count * sizeof(wchar_t);
+    if (!address_space_.IsWritable(destination, bytes)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    if (name == "wmemset") {
+      std::fill_n(reinterpret_cast<wchar_t *>(destination), count,
+                  static_cast<wchar_t>(cpu.ReadX(1)));
+    } else {
+      const uint64_t source = cpu.ReadX(1);
+      if (!address_space_.IsReadable(source, bytes)) {
+        return finish(set_syscall_error(EFAULT));
+      }
+      if (name == "wmemcpy") {
+        std::memcpy(reinterpret_cast<void *>(destination),
+                    reinterpret_cast<const void *>(source), bytes);
+      } else {
+        std::memmove(reinterpret_cast<void *>(destination),
+                     reinterpret_cast<const void *>(source), bytes);
+      }
+    }
+    return finish(set_result(destination));
+  }
+  if (name == "memmove") {
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t source = cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(2);
+    if (count == 0) {
+      return finish(set_result(destination));
+    }
+    if (!address_space_.IsReadable(source, count) ||
+        !address_space_.IsWritable(destination, count)) {
+      if (error != nullptr) {
+        const uint64_t return_address = cpu.ReadX(30);
+        uint64_t return_offset = return_address;
+        for (const auto &module : modules_) {
+          if (return_address >= module->base() &&
+              return_address < module->base() + module->mapped_size()) {
+            return_offset = return_address - module->base();
+            break;
+          }
+        }
+        char detail[192];
+        std::snprintf(
+            detail, sizeof(detail),
+            "nativevm: memmove memory fault dst=0x%llx src=0x%llx size=%llu "
+            "lr=0x%llx off=0x%llx sp=0x%llx x19=0x%llx",
+            static_cast<unsigned long long>(destination),
+            static_cast<unsigned long long>(source),
+            static_cast<unsigned long long>(count),
+            static_cast<unsigned long long>(return_address),
+            static_cast<unsigned long long>(return_offset),
+            static_cast<unsigned long long>(cpu.context().sp),
+            static_cast<unsigned long long>(cpu.ReadX(19)));
+        *error = detail;
+      }
+      return finish(false);
+    }
+    std::memmove(reinterpret_cast<void *>(destination),
+                 reinterpret_cast<const void *>(source), count);
+    return finish(set_result(destination));
+  }
+  if (name == "memcmp" || name == "strcmp" || name == "strncmp") {
+    const uint64_t left = cpu.ReadX(0);
+    const uint64_t right = cpu.ReadX(1);
+    int result = 0;
+    if (name == "memcmp") {
+      const uint64_t count = cpu.ReadX(2);
+      if (!address_space_.IsReadable(left, count) ||
+          !address_space_.IsReadable(right, count)) {
+        if (error != nullptr)
+          *error = "nativevm: memcmp memory fault";
+        return finish(false);
+      }
+      result = std::memcmp(reinterpret_cast<const void *>(left),
+                           reinterpret_cast<const void *>(right), count);
+    } else {
+      const uint64_t limit = name == "strncmp" ? cpu.ReadX(2) : (1u << 20);
+      uint64_t index = 0;
+      for (; index < limit; ++index) {
+        uint8_t a = 0;
+        uint8_t b = 0;
+        if (!address_space_.ReadU8(left + index, &a) ||
+            !address_space_.ReadU8(right + index, &b)) {
+          if (error != nullptr)
+            *error = "nativevm: strcmp memory fault";
+          return finish(false);
+        }
+        if (a != b) {
+          result = static_cast<int>(a) - static_cast<int>(b);
+          break;
+        }
+        if (a == 0)
+          break;
+      }
+    }
+    return finish(set_result(static_cast<uint64_t>(static_cast<int64_t>(result))));
+  }
+  if (name == "memchr") {
+    const uint64_t address = cpu.ReadX(0);
+    const uint8_t needle = static_cast<uint8_t>(cpu.ReadX(1));
+    const uint64_t count = cpu.ReadX(2);
+    for (uint64_t i = 0; i < count; ++i) {
+      uint8_t value = 0;
+      if (!address_space_.ReadU8(address + i, &value))
+        break;
+      if (value == needle)
+        return finish(set_result(address + i));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "malloc") {
+    const uint64_t size = cpu.ReadX(0);
+    const uint64_t address = AllocateGuest(size, 16, error);
+    return finish(set_result(address));
+  }
+  if (name == "calloc") {
+    const uint64_t count = cpu.ReadX(0);
+    const uint64_t size = cpu.ReadX(1);
+    if (count != 0 && size > std::numeric_limits<uint64_t>::max() / count) {
+      if (error != nullptr)
+        *error = "nativevm: calloc overflow";
+      return finish(false);
+    }
+    return finish(set_result(
+        AllocateGuest(static_cast<size_t>(count * size), 16, error)));
+  }
+  if (name == "realloc") {
+    const uint64_t old_address = cpu.ReadX(0);
+    const uint64_t new_size = cpu.ReadX(1);
+    size_t old_size = 0;
+    {
+      std::lock_guard<std::mutex> lock(allocation_mutex_);
+      auto old = allocations_.find(old_address);
+      if (old != allocations_.end())
+        old_size = old->second;
+    }
+    uint64_t new_address = AllocateGuest(new_size, 16, error);
+    if (new_address == 0)
+      return finish(set_result(0));
+    if (old_size != 0) {
+      const uint64_t copy_size = std::min<uint64_t>(old_size, new_size);
+      if (copy_size != 0 &&
+          !address_space_.Read(old_address,
+                               reinterpret_cast<void *>(new_address),
+                               static_cast<size_t>(copy_size))) {
+        ReleaseGuestAllocation(new_address);
+        if (error != nullptr)
+          *error = "nativevm: realloc copy fault";
+        return finish(false);
+      }
+      std::string ignored;
+      address_space_.Unmap(old_address, old_size, &ignored);
+      std::lock_guard<std::mutex> lock(allocation_mutex_);
+      allocations_.erase(old_address);
+    }
+    return finish(set_result(new_address));
+  }
+  if (name == "free") {
+    ReleaseGuestAllocation(cpu.ReadX(0));
+    return finish(set_result(0));
+  }
+  if (name == "posix_memalign") {
+    const uint64_t out = cpu.ReadX(0);
+    const uint64_t address =
+        AllocateGuest(cpu.ReadX(2), static_cast<size_t>(cpu.ReadX(1)), error);
+    if (address == 0) {
+      return finish(set_result(static_cast<uint64_t>(ENOMEM)));
+    }
+    if (out == 0 || !address_space_.WriteU64(out, address)) {
+      ReleaseGuestAllocation(address);
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "memalign") {
+    return finish(set_result(AllocateGuest(cpu.ReadX(1),
+                                           static_cast<size_t>(cpu.ReadX(0)),
+                                           error)));
+  }
+  if (name == "fopen") {
+    const std::string path = read_string(cpu.ReadX(0));
+    const std::string mode = read_string(cpu.ReadX(1));
+    int flags = O_RDONLY;
+    const bool plus = mode.find('+') != std::string::npos;
+    if (mode.rfind("r", 0) == 0) {
+      flags = plus ? O_RDWR : O_RDONLY;
+    } else if (mode.rfind("w", 0) == 0) {
+      flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
+    } else if (mode.rfind("a", 0) == 0) {
+      flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
+    } else {
+      errno = EINVAL;
+      set_syscall_error(EINVAL);
+      return finish(true);
+    }
+    std::string projected;
+    if (!plus && mode.rfind("r", 0) == 0 &&
+        ProjectVirtualFile(path, &projected)) {
+      auto file = std::make_unique<GuestFileState>();
+      file->virtual_file = true;
+      file->bytes = std::move(projected);
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      const uint64_t handle = next_file_handle_++;
+      guest_files_[handle] = std::move(file);
+      return finish(set_result(handle));
+    }
+    std::string host_path = path;
+    if (!process_data_root_.empty()) {
+      if (path == "/tmp" || path.rfind("/tmp/", 0) == 0) {
+        const std::string tmp = process_data_root_ + "/cache/tmp";
+        ::mkdir((process_data_root_ + "/cache").c_str(), 0700);
+        ::mkdir(tmp.c_str(), 0700);
+        host_path = path == "/tmp" ? tmp : tmp + path.substr(4);
+      }
+      for (const std::string &data_alias :
+           {"/data/data/" + process_package_name_,
+            "/data/user/0/" + process_package_name_}) {
+        if (path == data_alias) {
+          host_path = process_data_root_;
+          break;
+        }
+        if (path.rfind(data_alias + "/", 0) == 0) {
+          host_path = process_data_root_ + path.substr(data_alias.size());
+          break;
+        }
+      }
+      for (const std::string &external_prefix :
+           {"/storage/emulated/0/Android/data/" + process_package_name_,
+            "/sdcard/Android/data/" + process_package_name_}) {
+        if (path == external_prefix) {
+          host_path = process_data_root_ + "/external";
+          break;
+        }
+        if (path.rfind(external_prefix + "/", 0) == 0) {
+          host_path = process_data_root_ + "/external" +
+                      path.substr(external_prefix.size());
+          break;
+        }
+      }
+    }
+    if (host_path.rfind("/sdcard/", 0) == 0) {
+      host_path = "/storage/emulated/0/" + host_path.substr(8);
+    }
+    errno = 0;
+    const int fd = ::open(host_path.c_str(), flags | O_CLOEXEC, 0666);
+    if (fd >= 0) {
+      auto file = std::make_unique<GuestFileState>();
+      file->fd = fd;
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      const uint64_t handle = next_file_handle_++;
+      guest_files_[handle] = std::move(file);
+      return finish(set_result(handle));
+    } else {
+      const int saved_errno = errno == 0 ? EIO : errno;
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+                          "fopen failed path=%s mode=%s errno=%d", path.c_str(),
+                          mode.c_str(), saved_errno);
+#endif
+      set_syscall_error(saved_errno);
+      return finish(true);
+    }
+  }
+  if (name == "fgets") {
+    const uint64_t buffer = cpu.ReadX(0);
+    const int count = static_cast<int>(cpu.ReadX(1));
+    GuestFileState *file = guest_file(cpu.ReadX(2));
+    if (file == nullptr)
+      return finish(set_result(0));
+    if (!address_space_.IsWritable(buffer, count)) {
+      if (error != nullptr)
+        *error = "nativevm: fgets memory fault";
+      return finish(false);
+    }
+    if (count <= 0)
+      return finish(set_result(0));
+    size_t written = 0;
+    while (written + 1 < static_cast<size_t>(count)) {
+      char byte = 0;
+      if (file->virtual_file) {
+        if (file->offset >= file->bytes.size())
+          break;
+        byte = file->bytes[file->offset++];
+      } else if (file->stream != nullptr) {
+        const int value = std::fgetc(file->stream);
+        if (value == EOF) {
+          if (std::ferror(file->stream) != 0)
+            file->error = true;
+          break;
+        }
+        byte = static_cast<char>(value);
+      } else {
+        const ssize_t read = ::read(file->fd, &byte, 1);
+        if (read < 0) {
+          file->error = true;
+          errno = errno;
+          break;
+        }
+        if (read == 0)
+          break;
+      }
+      if (!address_space_.WriteU8(buffer + written,
+                                  static_cast<uint8_t>(byte))) {
+        if (error != nullptr)
+          *error = "nativevm: fgets output fault";
+        return finish(false);
+      }
+      ++written;
+      if (byte == '\n')
+        break;
+    }
+    if (written == 0) {
+      return finish(set_result(0));
+    }
+    if (!address_space_.WriteU8(buffer + written, 0)) {
+      if (error != nullptr)
+        *error = "nativevm: fgets terminator fault";
+      return finish(false);
+    }
+    return finish(set_result(buffer));
+  }
+  if (name == "fclose") {
+    const uint64_t handle = cpu.ReadX(0);
+    GuestFileState *file = guest_file(handle);
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    int status = 0;
+    if (!file->virtual_file && file->owned) {
+      status =
+          file->close_with_pclose ? ::pclose(file->stream) : ::close(file->fd);
+    }
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    guest_files_.erase(handle);
+    return finish(set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "ferror") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    return finish(set_result(file->error || (file->stream != nullptr &&
+                                      std::ferror(file->stream) != 0)
+                          ? 1
+                          : 0));
+  }
+  if (name == "fseek" || name == "rewind") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    const int64_t offset =
+        name == "rewind" ? 0 : static_cast<int64_t>(cpu.ReadX(1));
+    const int origin =
+        name == "rewind" ? SEEK_SET : static_cast<int>(cpu.ReadX(2));
+    int status = -1;
+    if (file->virtual_file) {
+      int64_t position = 0;
+      if (origin == SEEK_SET) {
+        position = offset;
+      } else if (origin == SEEK_CUR) {
+        position = static_cast<int64_t>(file->offset) + offset;
+      } else if (origin == SEEK_END) {
+        position = static_cast<int64_t>(file->bytes.size()) + offset;
+      }
+      if (position >= 0 &&
+          static_cast<uint64_t>(position) <= file->bytes.size()) {
+        file->offset = static_cast<size_t>(position);
+        status = 0;
+      }
+    } else if (file->stream != nullptr) {
+      status = name == "rewind" ? (::rewind(file->stream), 0)
+                                : std::fseek(file->stream,
+                                             static_cast<long>(offset), origin);
+    } else if (file->fd >= 0) {
+      status =
+          ::lseek(file->fd, static_cast<off_t>(offset), origin) < 0 ? -1 : 0;
+    }
+    if (status == 0)
+      file->error = false;
+    return finish(set_result(
+        name == "rewind" ? 0
+                         : static_cast<uint64_t>(static_cast<int64_t>(status))));
+  }
+  if (name == "ftell") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    if (file->virtual_file)
+      return finish(set_result(file->offset));
+    if (file->stream != nullptr) {
+      return finish(set_result(static_cast<uint64_t>(
+          static_cast<int64_t>(std::ftell(file->stream)))));
+    }
+    const off_t position =
+        file->fd >= 0 ? ::lseek(file->fd, 0, SEEK_CUR) : static_cast<off_t>(-1);
+    return finish(set_result(static_cast<uint64_t>(position)));
+  }
+  if (name == "fscanf") {
+    return finish(set_result(static_cast<uint64_t>(-1LL)));
+  }
+  if (name == "strtol") {
+    const std::string text = read_string(cpu.ReadX(0));
+    return finish(set_result(static_cast<uint64_t>(
+        std::strtol(text.c_str(), nullptr, static_cast<int>(cpu.ReadX(2))))));
+  }
+  if (name == "strdup") {
+    const std::string text = read_string(cpu.ReadX(0));
+    return finish(set_result(AllocateGuestString(text, error)));
+  }
+  if (name == "strerror") {
+    return finish(set_result(AllocateGuestString(
+        std::strerror(static_cast<int>(cpu.ReadX(0))), error)));
+  }
+  if (name == "strcasestr") {
+    const std::string haystack = read_string(cpu.ReadX(0));
+    const std::string needle = read_string(cpu.ReadX(1));
+    auto lower = [&](unsigned char value) {
+      return finish(static_cast<char>(
+          value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value));
+    };
+    std::string folded_haystack = haystack;
+    std::string folded_needle = needle;
+    for (char &value : folded_haystack) {
+      value = lower(static_cast<unsigned char>(value));
+    }
+    for (char &value : folded_needle) {
+      value = lower(static_cast<unsigned char>(value));
+    }
+    const size_t found = folded_haystack.find(folded_needle);
+    return finish(set_result(found == std::string::npos
+                          ? 0
+                          : cpu.ReadX(0) + static_cast<uint64_t>(found)));
+  }
+  if (name == "strtok") {
+    static thread_local uint64_t next_address = 0;
+    if (cpu.ReadX(0) != 0)
+      next_address = cpu.ReadX(0);
+    if (next_address == 0)
+      return finish(set_result(0));
+    const std::string delimiters = read_string(cpu.ReadX(1));
+    uint64_t start = next_address;
+    uint8_t byte = 0;
+    while (address_space_.ReadU8(start, &byte) && byte != 0 &&
+           delimiters.find(static_cast<char>(byte)) != std::string::npos) {
+      ++start;
+    }
+    if (byte == 0) {
+      next_address = 0;
+      return finish(set_result(0));
+    }
+    uint64_t end = start;
+    while (address_space_.ReadU8(end, &byte) && byte != 0 &&
+           delimiters.find(static_cast<char>(byte)) == std::string::npos) {
+      ++end;
+    }
+    if (byte == 0) {
+      next_address = 0;
+    } else {
+      address_space_.WriteU8(end, 0);
+      next_address = end + 1;
+    }
+    return finish(set_result(start));
+  }
+  if (name == "crc32" || name == "get_crc_table" || name == "inflate" ||
+      name == "inflateEnd" || name == "inflateInit2_") {
+#if defined(__ANDROID__)
+    if (name == "crc32") {
+      return finish(set_result(::crc32(static_cast<uLong>(cpu.ReadX(2)),
+                                reinterpret_cast<const Bytef *>(cpu.ReadX(0)),
+                                static_cast<uInt>(cpu.ReadX(1)))));
+    }
+    if (name == "get_crc_table") {
+      if (crc_table_guest_ == 0) {
+        const z_crc_t *table = ::get_crc_table();
+        crc_table_guest_ = AllocateGuest(256 * sizeof(z_crc_t), 8, error);
+        if (crc_table_guest_ == 0 ||
+            !address_space_.Write(crc_table_guest_, table,
+                                  256 * sizeof(z_crc_t))) {
+          return finish(false);
+        }
+      }
+      return finish(set_result(crc_table_guest_));
+    }
+    if (name == "inflateInit2_") {
+      return finish(set_result(static_cast<uint64_t>(
+          ::inflateInit2_(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
+                          static_cast<int>(cpu.ReadX(1)), ZLIB_VERSION,
+                          static_cast<int>(sizeof(z_stream))))));
+    }
+    if (name == "inflateEnd") {
+      return finish(set_result(static_cast<uint64_t>(
+          ::inflateEnd(reinterpret_cast<z_streamp>(cpu.ReadX(0))))));
+    }
+    return finish(set_result(static_cast<uint64_t>(
+        ::inflate(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
+                  static_cast<int>(cpu.ReadX(1))))));
+#else
+    return finish(set_syscall_error(ENOSYS));
+#endif
+  }
+  if (name == "fwrite") {
+    GuestFileState *file = guest_file(cpu.ReadX(3));
+    if (file == nullptr)
+      return finish(set_result(0));
+    if (file->virtual_file || cpu.ReadX(1) == 0) {
+      file->error = true;
+      return finish(set_result(0));
+    }
+    const size_t bytes = cpu.ReadX(1) * cpu.ReadX(2);
+    if (file->stream != nullptr) {
+      const size_t written =
+          std::fwrite(reinterpret_cast<const void *>(cpu.ReadX(0)),
+                      cpu.ReadX(1), cpu.ReadX(2), file->stream);
+      return finish(set_result(written));
+    }
+    const ssize_t written =
+        file->fd < 0
+            ? -1
+            : ::write(file->fd, reinterpret_cast<const void *>(cpu.ReadX(0)),
+                      bytes);
+    return finish(set_result(
+        written < 0 ? 0 : static_cast<uint64_t>(written) / cpu.ReadX(1)));
+  }
+  if (name == "fread" || name == "__fread_chk") {
+    const uint64_t buffer = cpu.ReadX(0);
+    const uint64_t size = cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(2);
+    GuestFileState *file = guest_file(cpu.ReadX(3));
+    const uint64_t buffer_capacity =
+        name == "__fread_chk" ? cpu.ReadX(4) : UINT64_MAX;
+    if (file == nullptr || (size != 0 && count > (1u << 20) / size) ||
+        size * count > buffer_capacity ||
+        !address_space_.IsWritable(
+            buffer, std::min<uint64_t>(size * count, buffer_capacity))) {
+      return finish(set_result(0));
+    }
+    if (size == 0 || count == 0)
+      return finish(set_result(0));
+    const size_t requested = std::min<uint64_t>(size * count, buffer_capacity);
+    size_t read = 0;
+    if (file->virtual_file) {
+      const size_t available =
+          file->bytes.size() - std::min(file->offset, file->bytes.size());
+      read = std::min(requested, available);
+      if (read != 0 && !address_space_.Write(
+                           buffer, file->bytes.data() + file->offset, read)) {
+        return finish(set_result(0));
+      }
+      file->offset += read;
+    } else if (file->stream != nullptr) {
+      const size_t elements = std::fread(reinterpret_cast<void *>(buffer), size,
+                                         count, file->stream);
+      read = elements * size;
+      file->error = std::ferror(file->stream) != 0;
+    } else {
+      errno = 0;
+      const ssize_t result =
+          ::read(file->fd, reinterpret_cast<void *>(buffer), requested);
+      if (result < 0) {
+        file->error = true;
+      } else {
+        read = static_cast<size_t>(result);
+      }
+    }
+#if defined(__ANDROID__)
+    if (read == 0 && count != 0 && file->error) {
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+                          "fread returned zero size=%llu count=%llu errno=%d",
+                          static_cast<unsigned long long>(size),
+                          static_cast<unsigned long long>(count), errno);
+    }
+#endif
+    return finish(set_result(read / size));
+  }
+  if (name == "fputc") {
+    GuestFileState *file = guest_file(cpu.ReadX(1));
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    if (file->virtual_file) {
+      file->error = true;
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    const unsigned char byte = static_cast<unsigned char>(cpu.ReadX(0));
+    const int result = file->stream != nullptr ? std::fputc(byte, file->stream)
+                                               : ::write(file->fd, &byte, 1);
+    return finish(set_result(result < 0 ? static_cast<uint64_t>(-1LL)
+                                 : static_cast<uint64_t>(byte)));
+  }
+  if (name == "fputs") {
+    GuestFileState *file = guest_file(cpu.ReadX(1));
+    const std::string value = read_string(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    if (file->virtual_file) {
+      file->error = true;
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    const ssize_t written =
+        file->stream != nullptr
+            ? static_cast<ssize_t>(std::fputs(value.c_str(), file->stream)) < 0
+                  ? -1
+                  : static_cast<ssize_t>(value.size())
+            : ::write(file->fd, value.data(), value.size());
+    return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
+                                  : static_cast<uint64_t>(written)));
+  }
+  if (name == "fflush") {
+    const uint64_t address = cpu.ReadX(0);
+    if (address != 0 && guest_file(address) == nullptr) {
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    GuestFileState *file = address == 0 ? nullptr : guest_file(address);
+    return finish(set_result(file != nullptr && file->stream != nullptr
+                          ? static_cast<uint64_t>(std::fflush(file->stream))
+                          : 0));
+  }
+  if (name == "popen") {
+    const std::string command = read_string(cpu.ReadX(0));
+    const std::string mode = read_string(cpu.ReadX(1));
+    FILE *stream = ::popen(command.c_str(), mode.c_str());
+    if (stream == nullptr) {
+      set_syscall_error(errno == 0 ? EIO : errno);
+      return finish(true);
+    }
+    auto file = std::make_unique<GuestFileState>();
+    file->fd = ::fileno(stream);
+    file->stream = stream;
+    file->close_with_pclose = true;
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    const uint64_t handle = next_file_handle_++;
+    guest_files_[handle] = std::move(file);
+    return finish(set_result(handle));
+  }
+  if (name == "pclose") {
+    const uint64_t handle = cpu.ReadX(0);
+    GuestFileState *file = guest_file(handle);
+    if (file == nullptr || file->stream == nullptr) {
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    const int status = ::pclose(file->stream);
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    guest_files_.erase(handle);
+    return finish(set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "snprintf" || name == "__snprintf_chk") {
+    const uint64_t format_address =
+        name == "snprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
+    const unsigned first_gp = name == "snprintf" ? 3 : 5;
+    std::string formatted;
+    uint64_t result = 0;
+    if (!format_from_registers(format_address, first_gp, &formatted) ||
+        !store_formatted(cpu.ReadX(0), cpu.ReadX(1), true, formatted,
+                         &result)) {
+      return finish(false);
+    }
+    return finish(set_result(result));
+  }
+  if (name == "fileno") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr) return finish(set_result(static_cast<uint64_t>(-1LL)));
+    int descriptor = file->fd;
+    if (file->stream != nullptr) descriptor = ::fileno(file->stream);
+    return finish(set_result(static_cast<uint64_t>(descriptor)));
+  }
+  if (name == "vsnprintf" || name == "__vsnprintf_chk") {
+    const uint64_t format_address =
+        name == "vsnprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
+    const uint64_t va_list_address =
+        name == "vsnprintf" ? cpu.ReadX(3) : cpu.ReadX(5);
+    std::string formatted;
+    uint64_t result = 0;
+    if (!format_from_va_list(format_address, va_list_address, &formatted) ||
+        !store_formatted(cpu.ReadX(0), cpu.ReadX(1), true, formatted,
+                         &result)) {
+      return finish(false);
+    }
+    return finish(set_result(result));
+  }
+  if (name == "sprintf" || name == "__sprintf_chk") {
+    const uint64_t format_address =
+        name == "sprintf" ? cpu.ReadX(1) : cpu.ReadX(3);
+    const unsigned first_gp = name == "sprintf" ? 2 : 4;
+    std::string formatted;
+    uint64_t result = 0;
+    if (!format_from_registers(format_address, first_gp, &formatted) ||
+        !store_formatted(cpu.ReadX(0), 0, false, formatted, &result)) {
+      return finish(false);
+    }
+    return finish(set_result(result));
+  }
+  if (name == "vsprintf" || name == "__vsprintf_chk") {
+    const uint64_t format_address =
+        name == "vsprintf" ? cpu.ReadX(1) : cpu.ReadX(3);
+    const uint64_t va_list_address =
+        name == "vsprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
+    std::string formatted;
+    uint64_t result = 0;
+    if (!format_from_va_list(format_address, va_list_address, &formatted) ||
+        !store_formatted(cpu.ReadX(0), 0, false, formatted, &result)) {
+      return finish(false);
+    }
+    return finish(set_result(result));
+  }
+  if (name == "fprintf") {
+    std::string formatted;
+    if (!format_from_registers(cpu.ReadX(1), 2, &formatted))
+      return finish(false);
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    if (file->virtual_file || file->fd < 0) {
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    const ssize_t written =
+        ::write(file->fd, formatted.data(), formatted.size());
+    return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
+                                  : static_cast<uint64_t>(written)));
+  }
+  if (name == "dprintf") {
+    std::string formatted;
+    if (!format_from_registers(cpu.ReadX(1), 2, &formatted))
+      return finish(false);
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), 0, formatted.size(), 0, 0, 0};
+    const uint64_t scratch = AllocateGuest(formatted.size() + 1, 16, error);
+    if (scratch == 0)
+      return finish(false);
+    address_space_.Write(scratch, formatted.c_str(), formatted.size() + 1);
+    arguments[1] = scratch;
+    return finish(dispatch_guest_syscall(guest_syscall_numbers::kWrite, arguments,
+                                  true));
+  }
+  if (name == "vfprintf") {
+    std::string formatted;
+    if (!format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted)) {
+      return finish(false);
+    }
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    if (file->virtual_file || file->fd < 0) {
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    const ssize_t written =
+        ::write(file->fd, formatted.data(), formatted.size());
+    return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
+                                  : static_cast<uint64_t>(written)));
+  }
+  if (name == "vasprintf") {
+    std::string formatted;
+    if (!format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted)) {
+      return finish(false);
+    }
+    const uint64_t output_address = cpu.ReadX(0);
+    if (output_address == 0)
+      return finish(set_syscall_error(EFAULT));
+    const uint64_t output = AllocateGuest(formatted.size() + 1, 16, error);
+    if (output == 0) {
+      return finish(set_syscall_error(ENOMEM));
+    }
+    if (!address_space_.Write(output, formatted.c_str(),
+                              formatted.size() + 1)) {
+      ReleaseGuestAllocation(output);
+      return finish(set_syscall_error(EFAULT));
+    }
+    if (!address_space_.WriteU64(output_address, output)) {
+      ReleaseGuestAllocation(output);
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(static_cast<uint64_t>(
+        std::min<size_t>(formatted.size(), static_cast<size_t>(INT_MAX)))));
+  }
+
+    return true;
+  }
+  bool DispatchPthread(bool *handled) {
+    *handled = false;
+    auto finish = [&](bool value) { *handled = true; return value; };
+  if (name == "pthread_key_create") {
+    const uint64_t key_out = cpu.ReadX(0);
+    const uint64_t destructor = cpu.ReadX(1);
+    uint32_t key = 0;
+    {
+      std::lock_guard<std::mutex> lock(pthread_key_mutex_);
+      key = next_pthread_key_++;
+      if (destructor != 0)
+        pthread_key_destructors_[key] = destructor;
+    }
+    if (!address_space_.WriteU32(key_out, key)) {
+      if (error != nullptr)
+        *error = "nativevm: pthread key output fault";
+      return finish(false);
+    }
+    return finish(set_result(0));
+  }
+  if (name == "pthread_key_delete") {
+    std::lock_guard<std::mutex> lock(pthread_key_mutex_);
+    pthread_key_destructors_.erase(static_cast<uint32_t>(cpu.ReadX(0)));
+    return finish(set_result(0));
+  }
+  if (name == "pthread_setspecific") {
+    threads_->SetSpecific(current_thread, static_cast<uint32_t>(cpu.ReadX(0)),
+                          cpu.ReadX(1));
+    return finish(set_result(0));
+  }
+  if (name == "pthread_getspecific") {
+    return finish(set_result(threads_->GetSpecific(
+        current_thread, static_cast<uint32_t>(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_once") {
+    return finish(set_result(static_cast<uint64_t>(
+        threads_->Once(cpu.ReadX(0), cpu.ReadX(1), current_thread, error))));
+  }
+  if (name == "pthread_attr_init") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->ThreadAttrInit(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_attr_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->ThreadAttrDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_attr_getdetachstate") {
+    int state = 0;
+    const int status = threads_->ThreadAttrGetDetachState(cpu.ReadX(0), &state);
+    return finish(status == 0
+               ? set_result(
+                     address_space_.WriteU32(cpu.ReadX(1), state) ? 0 : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_attr_setdetachstate") {
+    return finish(set_result(static_cast<uint64_t>(threads_->ThreadAttrSetDetachState(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_attr_getstacksize") {
+    uint64_t size = 0;
+    const int status = threads_->ThreadAttrGetStackSize(cpu.ReadX(0), &size);
+    return finish(status == 0
+               ? set_result(
+                     address_space_.WriteU64(cpu.ReadX(1), size) ? 0 : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_attr_setstacksize") {
+    return finish(set_result(static_cast<uint64_t>(
+        threads_->ThreadAttrSetStackSize(cpu.ReadX(0), cpu.ReadX(1)))));
+  }
+  if (name == "pthread_attr_getstack") {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    const int status = threads_->ThreadAttrGetStack(cpu.ReadX(0), &base, &size);
+    if (status != 0)
+      return finish(set_result(static_cast<uint64_t>(status)));
+    if (!address_space_.WriteU64(cpu.ReadX(1), base) ||
+        !address_space_.WriteU64(cpu.ReadX(2), size)) {
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "pthread_attr_setstack") {
+    return finish(set_result(static_cast<uint64_t>(threads_->ThreadAttrSetStack(
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2)))));
+  }
+  if (name == "pthread_attr_getguardsize") {
+    uint64_t size = 0;
+    const int status = threads_->ThreadAttrGetGuardSize(cpu.ReadX(0), &size);
+    return finish(status == 0
+               ? set_result(
+                     address_space_.WriteU64(cpu.ReadX(1), size) ? 0 : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_attr_setguardsize") {
+    return finish(set_result(static_cast<uint64_t>(
+        threads_->ThreadAttrSetGuardSize(cpu.ReadX(0), cpu.ReadX(1)))));
+  }
+  if (name == "pthread_attr_getschedpolicy") {
+    int policy = 0;
+    const int status =
+        threads_->ThreadAttrGetSchedPolicy(cpu.ReadX(0), &policy);
+    return finish(status == 0
+               ? set_result(
+                     address_space_.WriteU32(cpu.ReadX(1), policy) ? 0 : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_attr_setschedpolicy") {
+    return finish(set_result(static_cast<uint64_t>(threads_->ThreadAttrSetSchedPolicy(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_attr_getschedparam") {
+    int priority = 0;
+    const int status =
+        threads_->ThreadAttrGetSchedPriority(cpu.ReadX(0), &priority);
+    return finish(status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), priority)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_attr_setschedparam") {
+    uint32_t priority = 0;
+    if (!address_space_.ReadU32(cpu.ReadX(1), &priority)) {
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->ThreadAttrSetSchedPriority(
+            cpu.ReadX(0), static_cast<int>(priority)))));
+  }
+  if (name == "pthread_attr_getinheritsched") {
+    int inherit = 0;
+    const int status =
+        threads_->ThreadAttrGetInheritSched(cpu.ReadX(0), &inherit);
+    return finish(status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), inherit)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_attr_setinheritsched") {
+    return finish(set_result(static_cast<uint64_t>(threads_->ThreadAttrSetInheritSched(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_attr_getscope") {
+    int scope = 0;
+    const int status = threads_->ThreadAttrGetScope(cpu.ReadX(0), &scope);
+    return finish(status == 0
+               ? set_result(
+                     address_space_.WriteU32(cpu.ReadX(1), scope) ? 0 : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_attr_setscope") {
+    return finish(set_result(static_cast<uint64_t>(threads_->ThreadAttrSetScope(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_mutexattr_init") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->MutexAttrInit(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_mutexattr_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->MutexAttrDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_mutexattr_gettype") {
+    int type = 0;
+    const int status = threads_->MutexAttrGetType(cpu.ReadX(0), &type);
+    if (status == 0 && !address_space_.WriteU32(cpu.ReadX(1), type)) {
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_mutexattr_settype") {
+    return finish(set_result(static_cast<uint64_t>(threads_->MutexAttrSetType(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_mutexattr_getpshared") {
+    int pshared = 0;
+    const int status = threads_->MutexAttrGetPshared(cpu.ReadX(0), &pshared);
+    if (status == 0 && !address_space_.WriteU32(cpu.ReadX(1), pshared)) {
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_mutexattr_setpshared") {
+    return finish(set_result(static_cast<uint64_t>(threads_->MutexAttrSetPshared(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_mutexattr_getprotocol") {
+    int protocol = 0;
+    const int status = threads_->MutexAttrGetProtocol(cpu.ReadX(0), &protocol);
+    if (status == 0 && !address_space_.WriteU32(cpu.ReadX(1), protocol)) {
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_mutexattr_setprotocol") {
+    return finish(set_result(static_cast<uint64_t>(threads_->MutexAttrSetProtocol(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_mutex_init") {
+    int type = 0;
+    int protocol = 0;
+    if (cpu.ReadX(1) != 0) {
+      if (threads_->MutexAttrGetType(cpu.ReadX(1), &type) != 0) {
+        uint32_t guest_type = 0;
+        if (address_space_.ReadU32(cpu.ReadX(1), &guest_type)) {
+          type = static_cast<int>(guest_type);
+        }
+      }
+      threads_->MutexAttrGetProtocol(cpu.ReadX(1), &protocol);
+    }
+    return finish(set_result(static_cast<uint64_t>(
+        threads_->MutexInit(cpu.ReadX(0), type, false, protocol))));
+  }
+  if (name == "pthread_mutex_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->MutexDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_mutex_lock") {
+    return finish(set_cancelable_result(
+        threads_->MutexLock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_mutex_trylock") {
+    return finish(set_result(static_cast<uint64_t>(
+        threads_->MutexTryLock(cpu.ReadX(0), current_thread))));
+  }
+  if (name == "pthread_mutex_timedlock") {
+    return finish(set_cancelable_result(threads_->MutexTimedLock(
+        cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_mutex_timedlock_monotonic_np") {
+    return finish(set_cancelable_result(
+        threads_->MutexTimedLock(cpu.ReadX(0), current_thread,
+                                 read_deadline_for_clock(cpu.ReadX(1), 1))));
+  }
+  if (name == "pthread_mutex_clocklock") {
+    return finish(set_cancelable_result(threads_->MutexTimedLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(cpu.ReadX(2), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_mutex_unlock") {
+    return finish(set_result(static_cast<uint64_t>(
+        threads_->MutexUnlock(cpu.ReadX(0), current_thread))));
+  }
+  if (name == "pthread_cond_init") {
+    int clock_id = 0;
+    if (cpu.ReadX(1) != 0) {
+      threads_->CondAttrGetClock(cpu.ReadX(1), &clock_id);
+    }
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->CondInit(cpu.ReadX(0), clock_id))));
+  }
+  if (name == "pthread_cond_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->CondDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_condattr_init") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->CondAttrInit(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_condattr_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->CondAttrDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_condattr_getclock") {
+    int clock_id = 0;
+    const int status = threads_->CondAttrGetClock(cpu.ReadX(0), &clock_id);
+    return finish(status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), clock_id)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_condattr_setclock") {
+    return finish(set_result(static_cast<uint64_t>(threads_->CondAttrSetClock(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_condattr_getpshared") {
+    int pshared = 0;
+    const int status = threads_->CondAttrGetPshared(cpu.ReadX(0), &pshared);
+    return finish(status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_condattr_setpshared") {
+    return finish(set_result(static_cast<uint64_t>(threads_->CondAttrSetPshared(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_cond_wait") {
+    return finish(set_cancelable_result(
+        threads_->CondWait(cpu.ReadX(0), cpu.ReadX(1), current_thread)));
+  }
+  if (name == "pthread_cond_timedwait") {
+    int clock_id = 0;
+    threads_->CondGetClock(cpu.ReadX(0), &clock_id);
+    return finish(set_cancelable_result(threads_->CondTimedWait(
+        cpu.ReadX(0), cpu.ReadX(1), current_thread,
+        read_deadline_for_clock(cpu.ReadX(2), clock_id))));
+  }
+  if (name == "pthread_cond_timedwait_monotonic_np") {
+    return finish(set_cancelable_result(
+        threads_->CondTimedWait(cpu.ReadX(0), cpu.ReadX(1), current_thread,
+                                read_deadline_for_clock(cpu.ReadX(2), 1))));
+  }
+  if (name == "pthread_cond_clockwait") {
+    return finish(set_cancelable_result(threads_->CondTimedWait(
+        cpu.ReadX(0), cpu.ReadX(1), current_thread,
+        read_deadline_for_clock(cpu.ReadX(3), static_cast<int>(cpu.ReadX(2))))));
+  }
+  if (name == "pthread_cond_signal") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->CondSignal(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_cond_broadcast") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->CondBroadcast(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_rwlock_init") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->RwLockInit(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_rwlock_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->RwLockDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_rwlock_rdlock") {
+    return finish(set_cancelable_result(
+        threads_->RwLockReadLock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_rwlock_timedrdlock") {
+    return finish(set_cancelable_result(threads_->RwLockTimedReadLock(
+        cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_rwlock_timedrdlock_monotonic_np") {
+    return finish(set_cancelable_result(threads_->RwLockTimedReadLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(cpu.ReadX(1), 1))));
+  }
+  if (name == "pthread_rwlock_clockrdlock") {
+    return finish(set_cancelable_result(threads_->RwLockTimedReadLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(cpu.ReadX(2), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_rwlock_tryrdlock") {
+    return finish(set_result(static_cast<uint64_t>(
+        threads_->RwLockTryReadLock(cpu.ReadX(0), current_thread))));
+  }
+  if (name == "pthread_rwlock_wrlock") {
+    return finish(set_cancelable_result(
+        threads_->RwLockWriteLock(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_rwlock_timedwrlock") {
+    return finish(set_cancelable_result(threads_->RwLockTimedWriteLock(
+        cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1)))));
+  }
+  if (name == "pthread_rwlock_timedwrlock_monotonic_np") {
+    return finish(set_cancelable_result(threads_->RwLockTimedWriteLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(cpu.ReadX(1), 1))));
+  }
+  if (name == "pthread_rwlock_clockwrlock") {
+    return finish(set_cancelable_result(threads_->RwLockTimedWriteLock(
+        cpu.ReadX(0), current_thread,
+        read_deadline_for_clock(cpu.ReadX(2), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_rwlock_trywrlock") {
+    return finish(set_result(static_cast<uint64_t>(
+        threads_->RwLockTryWriteLock(cpu.ReadX(0), current_thread))));
+  }
+  if (name == "pthread_rwlock_unlock") {
+    return finish(set_result(static_cast<uint64_t>(
+        threads_->RwLockUnlock(cpu.ReadX(0), current_thread))));
+  }
+  if (name == "pthread_rwlockattr_init") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->RwLockAttrInit(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_rwlockattr_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->RwLockAttrDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_rwlockattr_getpshared") {
+    int pshared = 0;
+    const int status = threads_->RwLockAttrGetPshared(cpu.ReadX(0), &pshared);
+    return finish(status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_rwlockattr_setpshared") {
+    return finish(set_result(static_cast<uint64_t>(threads_->RwLockAttrSetPshared(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_rwlockattr_getkind_np") {
+    int kind = 0;
+    const int status = threads_->RwLockAttrGetKind(cpu.ReadX(0), &kind);
+    return finish(status == 0
+               ? set_result(
+                     address_space_.WriteU32(cpu.ReadX(1), kind) ? 0 : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_rwlockattr_setkind_np") {
+    return finish(set_result(static_cast<uint64_t>(threads_->RwLockAttrSetKind(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_barrier_init") {
+    return finish(set_result(static_cast<uint64_t>(threads_->BarrierInit(
+        cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(2))))));
+  }
+  if (name == "pthread_barrier_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->BarrierDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_barrier_wait") {
+    return finish(set_cancelable_result(
+        threads_->BarrierWait(cpu.ReadX(0), current_thread)));
+  }
+  if (name == "pthread_barrierattr_init") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->BarrierAttrInit(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_barrierattr_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->BarrierAttrDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_barrierattr_getpshared") {
+    int pshared = 0;
+    const int status = threads_->BarrierAttrGetPshared(cpu.ReadX(0), &pshared);
+    return finish(status == 0
+               ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
+                                ? 0
+                                : EFAULT)
+               : set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_barrierattr_setpshared") {
+    return finish(set_result(static_cast<uint64_t>(threads_->BarrierAttrSetPshared(
+        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_spin_init") {
+    return finish(set_result(static_cast<uint64_t>(threads_->SpinInit(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_spin_destroy") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->SpinDestroy(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_spin_lock") {
+    return finish(set_result(static_cast<uint64_t>(threads_->SpinLock(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_spin_trylock") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->SpinTryLock(cpu.ReadX(0)))));
+  }
+  if (name == "pthread_spin_unlock") {
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->SpinUnlock(cpu.ReadX(0)))));
+  }
+  if (name == "__futex_wait") {
+    const uint64_t timeout = cpu.ReadX(2);
+    return finish(set_negative_result(threads_->FutexWait(
+        cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(1)), current_thread,
+        timeout == 0 ? std::chrono::system_clock::time_point::max()
+                     : read_deadline(timeout),
+        timeout != 0)));
+  }
+  if (name == "__futex_wait_ex") {
+    const uint64_t timeout = cpu.ReadX(4);
+    return finish(set_negative_result(threads_->FutexWait(
+        cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(2)), current_thread,
+        timeout == 0 ? std::chrono::system_clock::time_point::max()
+                     : read_deadline(timeout),
+        timeout != 0)));
+  }
+  if (name == "__futex_wake") {
+    if (cpu.ReadX(0) == 0)
+      return finish(set_negative_result(EINVAL));
+    return finish(set_result(static_cast<uint64_t>(threads_->FutexWake(
+        cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(1))))));
+  }
+  if (name == "__futex_wake_ex") {
+    if (cpu.ReadX(0) == 0)
+      return finish(set_negative_result(EINVAL));
+    return finish(set_result(static_cast<uint64_t>(threads_->FutexWake(
+        cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(2))))));
+  }
+  if (name == "__futex_requeue") {
+    if (cpu.ReadX(0) == 0 || cpu.ReadX(1) == 0) {
+      return finish(set_negative_result(EINVAL));
+    }
+    return finish(set_result(static_cast<uint64_t>(threads_->FutexRequeue(
+        cpu.ReadX(0), cpu.ReadX(1), static_cast<unsigned>(cpu.ReadX(2)),
+        static_cast<unsigned>(cpu.ReadX(3))))));
+  }
+
+    return true;
+  }
+
+  bool DispatchPlatformRuntime(bool *handled) {
+    *handled = false;
+    auto finish = [&](bool value) { *handled = true; return value; };
+  if (name == "getpagesize") {
+    return finish(set_result(syscalls_->guest_page_size()));
+  }
+  if (name == "__cxa_thread_atexit_impl") {
+    return finish(set_result(0));
+  }
+  if (name == "btowc") {
+    const int value = static_cast<unsigned char>(cpu.ReadX(0));
+    return finish(set_result(value == 0 ? WEOF : static_cast<uint64_t>(value)));
+  }
+  if (name == "wctob") {
+    const wint_t value = static_cast<wint_t>(cpu.ReadX(0));
+    return finish(set_result(value <= 0x7f ? value : static_cast<uint64_t>(EOF)));
+  }
+  if (name == "isatty") {
+    return finish(set_result(::isatty(static_cast<int>(cpu.ReadX(0)))));
+  }
+  if (name == "chdir") {
+    return finish(set_negative_result(::chdir(read_string(cpu.ReadX(0)).c_str())));
+  }
+  if (name == "fchmod") {
+    return finish(set_negative_result(
+        ::fchmod(static_cast<int>(cpu.ReadX(0)), static_cast<mode_t>(cpu.ReadX(1)))));
+  }
+  if (name == "fchmodat") {
+    return finish(set_negative_result(::fchmodat(
+        static_cast<int>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str(),
+        static_cast<mode_t>(cpu.ReadX(2)), static_cast<int>(cpu.ReadX(3)))));
+  }
+  if (name == "fdopendir") {
+    return finish(set_result(reinterpret_cast<uint64_t>(
+        ::fdopendir(static_cast<int>(cpu.ReadX(0))))));
+  }
+  if (name == "fseeko") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr) return finish(set_syscall_error(EBADF));
+    const off_t result = ::lseek(file->fd, static_cast<off_t>(cpu.ReadX(1)),
+                                 static_cast<int>(cpu.ReadX(2)));
+    return finish(result < 0 ? set_syscall_error(errno) : set_result(0));
+  }
+  if (name == "ftello") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr) return finish(set_syscall_error(EBADF));
+    const off_t result = ::lseek(file->fd, 0, SEEK_CUR);
+    return finish(result < 0 ? set_syscall_error(errno)
+                            : set_result(static_cast<uint64_t>(result)));
+  }
+  if (name == "fputwc") {
+    GuestFileState *file = guest_file(cpu.ReadX(1));
+    if (file == nullptr || file->stream == nullptr) {
+      return finish(set_result(WEOF));
+    }
+    return finish(set_result(::fputwc(static_cast<wchar_t>(cpu.ReadX(0)), file->stream)));
+  }
+  if (name == "getwc") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    return finish(set_result(file == nullptr || file->stream == nullptr
+                                 ? WEOF
+                                 : ::getwc(file->stream)));
+  }
+  if (name == "ungetwc") {
+    GuestFileState *file = guest_file(cpu.ReadX(1));
+    return finish(set_result(file == nullptr || file->stream == nullptr
+                                 ? WEOF
+                                 : ::ungetwc(static_cast<wint_t>(cpu.ReadX(0)),
+                                             file->stream)));
+  }
+  if (name == "link") {
+    return finish(set_negative_result(
+        ::link(read_string(cpu.ReadX(0)).c_str(), read_string(cpu.ReadX(1)).c_str())));
+  }
+  if (name == "symlink") {
+    return finish(set_negative_result(
+        ::symlink(read_string(cpu.ReadX(0)).c_str(), read_string(cpu.ReadX(1)).c_str())));
+  }
+  if (name == "rename") {
+    return finish(set_negative_result(
+        ::rename(read_string(cpu.ReadX(0)).c_str(), read_string(cpu.ReadX(1)).c_str())));
+  }
+  if (name == "truncate") {
+    return finish(set_negative_result(
+        ::truncate(read_string(cpu.ReadX(0)).c_str(), static_cast<off_t>(cpu.ReadX(1)))));
+  }
+  if (name == "pathconf") {
+    return finish(set_result(static_cast<uint64_t>(
+        ::pathconf(read_string(cpu.ReadX(0)).c_str(), static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "sendfile") {
+#if defined(__ANDROID__)
+    return finish(set_result(static_cast<uint64_t>(::sendfile(
+        static_cast<int>(cpu.ReadX(0)), static_cast<int>(cpu.ReadX(1)),
+        reinterpret_cast<off_t *>(cpu.ReadX(2)), static_cast<size_t>(cpu.ReadX(3))))));
+#else
+    return finish(set_syscall_error(ENOSYS));
+#endif
+  }
+  if (name == "setlocale") {
+    return finish(set_result(reinterpret_cast<uint64_t>(::setlocale(
+        static_cast<int>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str()))));
+  }
+  if (name == "localeconv") {
+    return finish(set_result(reinterpret_cast<uint64_t>(::localeconv())));
+  }
+  if (name == "newlocale") {
+    return finish(set_result(reinterpret_cast<uint64_t>(::newlocale(
+        static_cast<int>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str(),
+        reinterpret_cast<locale_t>(cpu.ReadX(2))))));
+  }
+  if (name == "uselocale") {
+    return finish(set_result(reinterpret_cast<uint64_t>(
+        ::uselocale(reinterpret_cast<locale_t>(cpu.ReadX(0))))));
+  }
+  if (name == "freelocale") {
+    ::freelocale(reinterpret_cast<locale_t>(cpu.ReadX(0)));
+    return finish(set_result(0));
+  }
+  if (name == "strtoll" || name == "strtoul" || name == "strtoull") {
+    const std::string text_string = read_string(cpu.ReadX(0));
+    const char *text = text_string.c_str();
+    char *end = nullptr;
+    const int base = static_cast<int>(cpu.ReadX(2));
+    const uint64_t value =
+        name == "strtoll"
+            ? static_cast<uint64_t>(::strtoll(text, &end, base))
+            : (name == "strtoul"
+                   ? static_cast<uint64_t>(::strtoul(text, &end, base))
+                   : static_cast<uint64_t>(::strtoull(text, &end, base)));
+    if (cpu.ReadX(1) != 0 && end != nullptr) address_space_.WriteU64(cpu.ReadX(1), reinterpret_cast<uint64_t>(end));
+    return finish(set_result(value));
+  }
+  if (name == "iswalpha_l" || name == "iswblank_l" || name == "iswcntrl_l" ||
+      name == "iswdigit_l" || name == "iswprint_l" || name == "iswpunct_l" ||
+      name == "iswspace_l" || name == "iswupper_l" || name == "iswxdigit_l") {
+    const wint_t value = static_cast<wint_t>(cpu.ReadX(0));
+    int result = 0;
+    if (name == "iswalpha_l") result = ::iswalpha(value);
+    else if (name == "iswblank_l") result = ::iswblank(value);
+    else if (name == "iswcntrl_l") result = ::iswcntrl(value);
+    else if (name == "iswdigit_l") result = ::iswdigit(value);
+    else if (name == "iswprint_l") result = ::iswprint(value);
+    else if (name == "iswpunct_l") result = ::iswpunct(value);
+    else if (name == "iswspace_l") result = ::iswspace(value);
+    else if (name == "iswupper_l") result = ::iswupper(value);
+    else result = ::iswxdigit(value);
+    return finish(set_result(result != 0));
+  }
+  if (name == "towlower_l") {
+    return finish(set_result(static_cast<uint64_t>(
+        ::towlower(static_cast<wint_t>(cpu.ReadX(0))))));
+  }
+  if (name == "towupper_l") {
+    return finish(set_result(static_cast<uint64_t>(
+        ::towupper(static_cast<wint_t>(cpu.ReadX(0))))));
+  }
+  if (name == "strcoll_l") {
+    return finish(set_result(static_cast<uint64_t>(::strcoll(
+        read_string(cpu.ReadX(0)).c_str(), read_string(cpu.ReadX(1)).c_str()))));
+  }
+  if (name == "wcscoll_l" || name == "wcsxfrm_l") {
+    const wchar_t *left = reinterpret_cast<const wchar_t *>(cpu.ReadX(0));
+    if (name == "wcscoll_l") {
+      const wchar_t *right = reinterpret_cast<const wchar_t *>(cpu.ReadX(1));
+      return finish(set_result(static_cast<uint64_t>(::wcscoll(left, right))));
+    }
+    return finish(set_result(static_cast<uint64_t>(
+        ::wcsxfrm(reinterpret_cast<wchar_t *>(cpu.ReadX(1)), left,
+                  static_cast<size_t>(cpu.ReadX(2))))));
+  }
+  if (name == "strxfrm_l") {
+    return finish(set_result(static_cast<uint64_t>(::strxfrm(
+        reinterpret_cast<char *>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str(),
+        static_cast<size_t>(cpu.ReadX(3))))));
+  }
+  if (name == "utimensat") {
+    return finish(set_negative_result(::utimensat(
+        static_cast<int>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str(),
+        reinterpret_cast<const struct timespec *>(cpu.ReadX(2)),
+        static_cast<int>(cpu.ReadX(3)))));
+  }
+#if defined(__ANDROID__)
+  if (name == "ALooper_prepare") {
+    return finish(set_result(reinterpret_cast<uint64_t>(
+        ALooper_prepare(static_cast<int>(cpu.ReadX(0))))));
+  }
+  if (name == "ALooper_acquire") {
+    ALooper_acquire(reinterpret_cast<ALooper *>(cpu.ReadX(0)));
+    return finish(set_result(0));
+  }
+  if (name == "ALooper_release") {
+    ALooper_release(reinterpret_cast<ALooper *>(cpu.ReadX(0)));
+    return finish(set_result(0));
+  }
+  if (name == "ALooper_addFd") {
+    return finish(set_result(static_cast<uint64_t>(ALooper_addFd(
+        reinterpret_cast<ALooper *>(cpu.ReadX(0)),
+        static_cast<int>(cpu.ReadX(1)), static_cast<int>(cpu.ReadX(2)),
+        static_cast<int>(cpu.ReadX(3)),
+        reinterpret_cast<ALooper_callbackFunc>(cpu.ReadX(4)),
+        reinterpret_cast<void *>(cpu.ReadX(5))))));
+  }
+  if (name == "ALooper_removeFd") {
+    return finish(set_result(static_cast<uint64_t>(
+        ALooper_removeFd(reinterpret_cast<ALooper *>(cpu.ReadX(0)),
+                         static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "android_fdsan_exchange_owner_tag") {
+    if (android_fdsan_exchange_owner_tag != nullptr) {
+      android_fdsan_exchange_owner_tag(static_cast<int>(cpu.ReadX(0)),
+                                       cpu.ReadX(1), cpu.ReadX(2));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "__ctype_get_mb_cur_max") {
+    return finish(set_result(__ctype_get_mb_cur_max()));
+  }
+  if (name == "__FD_SET_chk" || name == "__FD_CLR_chk" ||
+      name == "__FD_ISSET_chk") {
+    const int fd = static_cast<int>(cpu.ReadX(0));
+    const uint64_t set = cpu.ReadX(1);
+    const size_t set_size = static_cast<size_t>(cpu.ReadX(2));
+    if (fd < 0 || static_cast<size_t>(fd) >= set_size * 8 ||
+        (name == "__FD_ISSET_chk"
+             ? !address_space_.IsReadable(set, set_size)
+             : !address_space_.IsWritable(set, set_size))) {
+      return finish(set_syscall_error(EINVAL));
+    }
+    uint8_t byte = 0;
+    if (!address_space_.ReadU8(set + static_cast<size_t>(fd) / 8, &byte)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    const uint8_t mask = static_cast<uint8_t>(1u << (fd & 7));
+    if (name == "__FD_ISSET_chk")
+      return finish(set_result((byte & mask) != 0));
+    const uint8_t value = name == "__FD_SET_chk"
+                              ? static_cast<uint8_t>(byte | mask)
+                              : static_cast<uint8_t>(byte & ~mask);
+    return finish(address_space_.WriteU8(set + static_cast<size_t>(fd) / 8, value)
+               ? set_result(0)
+               : set_syscall_error(EFAULT));
+  }
+#endif
+
+    return true;
+  }
+
+  bool DispatchTimeRuntime(bool *handled) {
+    *handled = false;
+    auto finish = [&](bool value) { *handled = true; return value; };
+  if (name == "sleep") {
+    return finish(set_result(::sleep(static_cast<unsigned int>(cpu.ReadX(0)))));
+  }
+  if (name == "srandom") {
+    ::srandom(static_cast<unsigned int>(cpu.ReadX(0)));
+    return finish(set_result(0));
+  }
+  if (name == "random") {
+    return finish(set_result(static_cast<uint32_t>(::random())));
+  }
+  if (name == "time") {
+    const time_t value = ::time(nullptr);
+    if (cpu.ReadX(0) != 0) {
+      address_space_.WriteU64(cpu.ReadX(0), static_cast<uint64_t>(value));
+    }
+    return finish(set_result(static_cast<uint64_t>(value)));
+  }
+  if (name == "localtime") {
+    const time_t value = static_cast<time_t>(cpu.ReadX(0));
+    struct tm host {};
+    if (::localtime_r(&value, &host) == nullptr)
+      return finish(set_result(0));
+    const uint64_t output = AllocateGuest(56, 8, error);
+    if (output == 0)
+      return finish(false);
+    address_space_.WriteU32(output, static_cast<uint32_t>(host.tm_sec));
+    address_space_.WriteU32(output + 4, static_cast<uint32_t>(host.tm_min));
+    address_space_.WriteU32(output + 8, static_cast<uint32_t>(host.tm_hour));
+    address_space_.WriteU32(output + 12, static_cast<uint32_t>(host.tm_mday));
+    address_space_.WriteU32(output + 16, static_cast<uint32_t>(host.tm_mon));
+    address_space_.WriteU32(output + 20, static_cast<uint32_t>(host.tm_year));
+    address_space_.WriteU32(output + 24, static_cast<uint32_t>(host.tm_wday));
+    address_space_.WriteU32(output + 28, static_cast<uint32_t>(host.tm_yday));
+    address_space_.WriteU32(output + 32, static_cast<uint32_t>(host.tm_isdst));
+    address_space_.WriteU64(output + 40, 0);
+    address_space_.WriteU64(output + 48, 0);
+    return finish(set_result(output));
+  }
+  if (name == "strftime") {
+    const uint64_t output = cpu.ReadX(0);
+    const size_t capacity = static_cast<size_t>(cpu.ReadX(1));
+    const std::string format = read_string(cpu.ReadX(2));
+    struct tm guest_tm {};
+    uint32_t field = 0;
+    address_space_.ReadU32(cpu.ReadX(3), &field);
+    guest_tm.tm_sec = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 4, &field);
+    guest_tm.tm_min = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 8, &field);
+    guest_tm.tm_hour = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 12, &field);
+    guest_tm.tm_mday = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 16, &field);
+    guest_tm.tm_mon = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 20, &field);
+    guest_tm.tm_year = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 24, &field);
+    guest_tm.tm_wday = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 28, &field);
+    guest_tm.tm_yday = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 32, &field);
+    guest_tm.tm_isdst = static_cast<int>(field);
+    std::vector<char> buffer(capacity + 1, '\0');
+    const size_t result =
+        capacity == 0
+            ? 0
+            : std::strftime(buffer.data(), capacity, format.c_str(), &guest_tm);
+    if (result != 0 &&
+        !address_space_.Write(output, buffer.data(), result + 1)) {
+      return finish(set_result(0));
+    }
+    return finish(set_result(result));
+  }
+  if (name == "setjmp") {
+    return finish(set_result(0));
+  }
+  if (name == "sysconf") {
+    constexpr uint64_t kScProcessorsConf = 96;
+    constexpr uint64_t kScProcessorsOnline = 97;
+    constexpr uint64_t kScPageSize = 39;
+    constexpr uint64_t kScPhysicalPages = 98;
+    constexpr uint64_t kScAvailablePages = 99;
+    const uint64_t key = cpu.ReadX(0);
+    if (key == kScPageSize)
+      return finish(set_result(syscalls_->guest_page_size()));
+    if (key == kScProcessorsConf || key == kScProcessorsOnline) {
+      return finish(set_result(std::max(1u, std::thread::hardware_concurrency())));
+    }
+    if (key == kScPhysicalPages || key == kScAvailablePages) {
+#if defined(_SC_AVPHYS_PAGES)
+      const long pages = ::sysconf(key == kScPhysicalPages ? _SC_PHYS_PAGES
+                                                           : _SC_AVPHYS_PAGES);
+#else
+      const long pages =
+          key == kScPhysicalPages ? ::sysconf(_SC_PHYS_PAGES) : -1;
+#endif
+      return finish(pages < 0 ? set_syscall_error(errno) : set_result(pages));
+    }
+    return finish(set_syscall_error(EINVAL));
+  }
+
+    return true;
+  }
+
+  bool DispatchFileThreadDl(bool *handled) {
+    *handled = false;
+    auto finish = [&](bool value) { *handled = true; return value; };
+  if (name == "read" || name == "__read_chk" || name == "write" ||
+      name == "__write_chk" || name == "close" || name == "lseek" ||
+      name == "pread" || name == "pwrite" || name == "fstat" ||
+      name == "mmap" || name == "mmap64" || name == "munmap" ||
+      name == "mprotect" || name == "msync" || name == "fcntl" ||
+      name == "ioctl" || name == "dup" || name == "pipe" || name == "pipe2" ||
+      name == "socket" || name == "socketpair" || name == "shutdown" ||
+      name == "clock_gettime" || name == "getrandom" ||
+      name == "gettimeofday" || name == "nanosleep" || name == "memfd_create" ||
+      name == "ftruncate" || name == "sched_yield" || name == "uname" ||
+      name == "getppid" || name == "getuid" || name == "geteuid" ||
+      name == "getgid" || name == "getegid" || name == "prctl" ||
+      name == "ptrace") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    uint64_t number = 0;
+    if (name == "read" || name == "__read_chk") {
+      number = guest_syscall_numbers::kRead;
+    }
+    if (name == "write" || name == "__write_chk") {
+      number = guest_syscall_numbers::kWrite;
+    }
+    if (name == "close")
+      number = guest_syscall_numbers::kClose;
+    if (name == "lseek")
+      number = guest_syscall_numbers::kLseek;
+    if (name == "pread")
+      number = guest_syscall_numbers::kPread;
+    if (name == "pwrite")
+      number = guest_syscall_numbers::kPwrite;
+    if (name == "fstat")
+      number = guest_syscall_numbers::kFstat;
+    if (name == "mmap" || name == "mmap64") {
+      number = guest_syscall_numbers::kMmap;
+    }
+    if (name == "munmap")
+      number = guest_syscall_numbers::kMunmap;
+    if (name == "mprotect")
+      number = guest_syscall_numbers::kMprotect;
+    if (name == "msync")
+      number = guest_syscall_numbers::kMsync;
+    if (name == "fcntl")
+      number = guest_syscall_numbers::kFcntl;
+    if (name == "ioctl")
+      number = guest_syscall_numbers::kIoctl;
+    if (name == "dup")
+      number = guest_syscall_numbers::kDup;
+    if (name == "pipe" || name == "pipe2") {
+      number = guest_syscall_numbers::kPipe2;
+      if (name == "pipe")
+        arguments[1] = 0;
+    }
+    if (name == "socket")
+      number = guest_syscall_numbers::kSocket;
+    if (name == "socketpair") {
+      number = guest_syscall_numbers::kSocketPair;
+    }
+    if (name == "shutdown")
+      number = guest_syscall_numbers::kShutdown;
+    if (name == "clock_gettime") {
+      number = guest_syscall_numbers::kClockGettime;
+    }
+    if (name == "gettimeofday") {
+      number = guest_syscall_numbers::kGettimeofday;
+    }
+    if (name == "nanosleep")
+      number = guest_syscall_numbers::kNanosleep;
+    if (name == "getrandom")
+      number = guest_syscall_numbers::kGetrandom;
+    if (name == "memfd_create") {
+      number = guest_syscall_numbers::kMemfdCreate;
+    }
+    if (name == "ftruncate")
+      number = guest_syscall_numbers::kFtruncate;
+    if (name == "sched_yield")
+      number = guest_syscall_numbers::kSchedYield;
+    if (name == "uname")
+      number = guest_syscall_numbers::kUname;
+    if (name == "getppid")
+      number = guest_syscall_numbers::kGetppid;
+    if (name == "getuid")
+      number = guest_syscall_numbers::kGetuid;
+    if (name == "geteuid")
+      number = guest_syscall_numbers::kGeteuid;
+    if (name == "getgid")
+      number = guest_syscall_numbers::kGetgid;
+    if (name == "getegid")
+      number = guest_syscall_numbers::kGetegid;
+    if (name == "prctl")
+      number = guest_syscall_numbers::kPrctl;
+    if (name == "ptrace")
+      number = guest_syscall_numbers::kPtrace;
+    return finish(dispatch_guest_syscall(number, arguments, true));
+  }
+  if (name == "inotify_init" || name == "inotify_init1" ||
+      name == "inotify_add_watch" || name == "inotify_rm_watch") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    if (name == "inotify_init" || name == "inotify_init1") {
+      return finish(dispatch_guest_syscall(guest_syscall_numbers::kInotifyInit,
+                                    arguments, true));
+    }
+    if (name == "inotify_add_watch") {
+      return finish(dispatch_guest_syscall(guest_syscall_numbers::kInotifyAddWatch,
+                                    arguments, true));
+    }
+    return finish(dispatch_guest_syscall(guest_syscall_numbers::kInotifyRmWatch,
+                                  arguments, true));
+  }
+  if (name == "open" || name == "__open_2") {
+    GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
+                                                cpu.ReadX(0),
+                                                cpu.ReadX(1),
+                                                cpu.ReadX(2),
+                                                0,
+                                                0};
+    return finish(dispatch_guest_syscall(guest_syscall_numbers::kOpenAt, arguments,
+                                  true));
+  }
+  if (name == "openat" || name == "fstatat" || name == "faccessat" ||
+      name == "readlinkat" || name == "mkdirat" || name == "unlinkat" ||
+      name == "__getcwd_chk" || name == "__readlinkat_chk") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    uint64_t number = guest_syscall_numbers::kOpenAt;
+    if (name == "fstatat")
+      number = guest_syscall_numbers::kNewfstatat;
+    if (name == "faccessat")
+      number = guest_syscall_numbers::kFaccessAt;
+    if (name == "readlinkat" || name == "__readlinkat_chk") {
+      number = guest_syscall_numbers::kReadlinkAt;
+    }
+    if (name == "mkdirat")
+      number = guest_syscall_numbers::kMkdirAt;
+    if (name == "unlinkat")
+      number = guest_syscall_numbers::kUnlinkAt;
+    if (name == "__getcwd_chk") {
+      number = guest_syscall_numbers::kGetcwd;
+    }
+    return finish(dispatch_guest_syscall(number, arguments, true));
+  }
+  if (name == "stat" || name == "lstat" || name == "lstat64") {
+    GuestSyscallDispatcher::Arguments arguments{
+        static_cast<uint64_t>(-100),
+        cpu.ReadX(0),
+        cpu.ReadX(1),
+        name == "lstat" || name == "lstat64" ? 0x100u : 0u,
+        0,
+        0};
+    return finish(dispatch_guest_syscall(guest_syscall_numbers::kNewfstatat, arguments,
+                                  true));
+  }
+  if (name == "mkdir") {
+    const std::string path = read_string(cpu.ReadX(0));
+    return finish(::mkdir(path.c_str(), static_cast<mode_t>(cpu.ReadX(1))) == 0
+               ? set_result(0)
+               : set_syscall_error(errno));
+  }
+  if (name == "remove") {
+    const std::string path = read_string(cpu.ReadX(0));
+    return finish(::remove(path.c_str()) == 0 ? set_result(0)
+                                       : set_syscall_error(errno));
+  }
+  if (name == "readlink") {
+    const std::string path = read_string(cpu.ReadX(0));
+    const uint64_t output = cpu.ReadX(1);
+    const size_t capacity = static_cast<size_t>(cpu.ReadX(2));
+    if (!address_space_.IsWritable(output, capacity)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    const ssize_t result =
+        ::readlink(path.c_str(), reinterpret_cast<char *>(output), capacity);
+    return finish(result < 0 ? set_syscall_error(errno)
+                      : set_result(static_cast<uint64_t>(result)));
+  }
+  if (name == "dup2") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0, 0};
+    return finish(dispatch_guest_syscall(guest_syscall_numbers::kDup3, arguments,
+                                  true));
+  }
+  if (name == "access") {
+    GuestSyscallDispatcher::Arguments arguments{
+        static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0};
+    return finish(dispatch_guest_syscall(guest_syscall_numbers::kFaccessAt, arguments,
+                                  true));
+  }
+  if (name == "unlink") {
+    GuestSyscallDispatcher::Arguments arguments{
+        static_cast<uint64_t>(-100), cpu.ReadX(0), 0, 0, 0, 0};
+    return finish(dispatch_guest_syscall(guest_syscall_numbers::kUnlinkAt, arguments,
+                                  true));
+  }
+  if (name == "syscall") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index + 1));
+    }
+    return finish(dispatch_guest_syscall(cpu.ReadX(0), arguments, true));
+  }
+  if (name == "pthread_create") {
+    const uint64_t thread_out = cpu.ReadX(0);
+    const uint64_t attr_address = cpu.ReadX(1);
+    const uint64_t start_routine = cpu.ReadX(2);
+    const uint64_t start_arg = cpu.ReadX(3);
+    GuestThreadAttributes attributes;
+    if (!read_thread_attributes(attr_address, &attributes)) {
+      return finish(set_result(static_cast<uint64_t>(EINVAL)));
+    }
+    std::string create_error;
+    GuestThread *thread = threads_->Create(attributes, &create_error);
+    if (thread == nullptr ||
+        !threads_->Start(thread, start_routine, {start_arg}, &create_error) ||
+        !address_space_.WriteU64(thread_out, thread->pthread_identity())) {
+      return finish(set_result(static_cast<uint64_t>(EAGAIN)));
+    }
+    if (attributes.detach_state != 0 &&
+        threads_->Detach(thread->tid(), &create_error) != 0) {
+      return finish(set_result(static_cast<uint64_t>(EAGAIN)));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "pthread_join") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    uint64_t joined_value = 0;
+    std::string join_error;
+    const int result =
+        threads_->Join(target->tid(), &joined_value, &join_error);
+    const uint64_t result_out = cpu.ReadX(1);
+    if (result == 0 && result_out != 0 &&
+        !address_space_.WriteU64(result_out, joined_value)) {
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_cancelable_result(result));
+  }
+  if (name == "pthread_detach") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    std::string detach_error;
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->Detach(target->tid(), &detach_error))));
+  }
+  if (name == "pthread_self") {
+    return finish(set_result(
+        current_thread == nullptr ? 0 : current_thread->pthread_identity()));
+  }
+  if (name == "pthread_equal") {
+    return finish(set_result(cpu.ReadX(0) == cpu.ReadX(1) ? 1 : 0));
+  }
+  if (name == "pthread_getattr_np") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    GuestThreadAttributes attributes;
+    const int read_status = threads_->GetThreadAttributes(target, &attributes);
+    if (read_status != 0)
+      return finish(set_result(static_cast<uint64_t>(read_status)));
+    const uint64_t attr_out = cpu.ReadX(1);
+    int status = threads_->ThreadAttrInit(attr_out);
+    if (status == 0) {
+      status =
+          threads_->ThreadAttrSetDetachState(attr_out, attributes.detach_state);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetStack(attr_out, attributes.stack_base,
+                                            attributes.stack_size);
+    }
+    if (status == 0) {
+      status =
+          threads_->ThreadAttrSetGuardSize(attr_out, attributes.guard_size);
+    }
+    if (status == 0) {
+      status =
+          threads_->ThreadAttrSetSchedPolicy(attr_out, attributes.sched_policy);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetSchedPriority(attr_out,
+                                                    attributes.sched_priority);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetInheritSched(attr_out,
+                                                   attributes.inherit_sched);
+    }
+    if (status == 0) {
+      status = threads_->ThreadAttrSetScope(attr_out, attributes.scope);
+    }
+    return finish(set_result(static_cast<uint64_t>(status)));
+  }
+  if (name == "pthread_gettid_np") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    return finish(set_result(target == nullptr ? ESRCH : target->tid()));
+  }
+  if (name == "pthread_setname_np") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    const std::string thread_name = read_string(cpu.ReadX(1));
+    return finish(set_result(
+        static_cast<uint64_t>(threads_->SetThreadName(target, thread_name))));
+  }
+  if (name == "pthread_getname_np") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    const uint64_t capacity = cpu.ReadX(2);
+    if (capacity == 0)
+      return finish(set_result(static_cast<uint64_t>(EINVAL)));
+    std::string thread_name;
+    const int status = threads_->GetThreadName(target, &thread_name);
+    if (status != 0)
+      return finish(set_result(static_cast<uint64_t>(status)));
+    if (capacity < thread_name.size() + 1) {
+      return finish(set_result(static_cast<uint64_t>(ERANGE)));
+    }
+    if (!address_space_.Write(cpu.ReadX(1), thread_name.c_str(),
+                              thread_name.size() + 1)) {
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "pthread_setschedparam") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    uint32_t priority = 0;
+    if (!address_space_.ReadU32(cpu.ReadX(2), &priority)) {
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_result(static_cast<uint64_t>(threads_->SetThreadSchedParam(
+        target, static_cast<int>(cpu.ReadX(1)), static_cast<int>(priority)))));
+  }
+  if (name == "pthread_getschedparam") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    int policy = 0;
+    int priority = 0;
+    const int status =
+        threads_->GetThreadSchedParam(target, &policy, &priority);
+    if (status != 0)
+      return finish(set_result(static_cast<uint64_t>(status)));
+    if (!address_space_.WriteU32(cpu.ReadX(1), policy) ||
+        !address_space_.WriteU32(cpu.ReadX(2), priority)) {
+      return finish(set_result(static_cast<uint64_t>(EFAULT)));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "pthread_setschedprio") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    int policy = 0;
+    int priority = 0;
+    threads_->GetThreadSchedParam(target, &policy, &priority);
+    return finish(set_result(static_cast<uint64_t>(threads_->SetThreadSchedParam(
+        target, policy, static_cast<int>(cpu.ReadX(1))))));
+  }
+  if (name == "pthread_setaffinity_np") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    const size_t size = static_cast<size_t>(cpu.ReadX(1));
+    const uint64_t mask = cpu.ReadX(2);
+    if (size < kGuestCpuSetSize || !address_space_.IsReadable(mask, size)) {
+      return finish(set_result(static_cast<uint64_t>(EINVAL)));
+    }
+    return finish(set_result(static_cast<uint64_t>(threads_->SetThreadAffinity(
+        target, reinterpret_cast<const void *>(mask), size))));
+  }
+  if (name == "pthread_getaffinity_np") {
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return finish(set_result(static_cast<uint64_t>(ESRCH)));
+    const size_t size = static_cast<size_t>(cpu.ReadX(1));
+    const uint64_t mask = cpu.ReadX(2);
+    if (size < kGuestCpuSetSize || !address_space_.IsWritable(mask, size)) {
+      return finish(set_result(static_cast<uint64_t>(EINVAL)));
+    }
+    return finish(set_result(static_cast<uint64_t>(threads_->GetThreadAffinity(
+        target, reinterpret_cast<void *>(mask), size))));
+  }
+  if (name == "pthread_exit") {
+    cpu.RequestThreadExit(cpu.ReadX(0));
+    return finish(true);
+  }
+  if (name == "__pthread_cleanup_push") {
+    return finish(set_result(static_cast<uint64_t>(threads_->PushCleanup(
+        current_thread, cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2)))));
+  }
+  if (name == "__pthread_cleanup_pop") {
+    return finish(set_result(static_cast<uint64_t>(threads_->PopCleanup(
+        current_thread, cpu.ReadX(0), cpu.ReadX(1) != 0, cpu, error))));
+  }
+  if (name == "__errno") {
+    return finish(set_result(threads_->ErrnoAddress(current_thread)));
+  }
+  if (name == "__clear_cache") {
+    if (!address_space_.InvalidateCode(cpu.ReadX(0), cpu.ReadX(1), error)) {
+      return finish(false);
+    }
+    return finish(set_result(0));
+  }
+  if (name == "__tls_get_addr") {
+    uint64_t module_id = 0;
+    uint64_t offset = 0;
+    if (!address_space_.ReadU64(cpu.ReadX(0), &module_id) ||
+        !address_space_.ReadU64(cpu.ReadX(0) + 8, &offset) ||
+        module_id > UINT32_MAX) {
+      return finish(set_result(0));
+    }
+    return finish(set_result(threads_->TlsGetAddr(
+        current_thread, static_cast<uint32_t>(module_id), offset)));
+  }
+  if (name == "__tlsdesc_resolve") {
+    auto descriptor = tlsdesc_entries_.find(cpu.ReadX(0));
+    if (descriptor == tlsdesc_entries_.end() || current_thread == nullptr) {
+      return finish(set_result(0));
+    }
+    const uint64_t address =
+        threads_->TlsGetAddr(current_thread, descriptor->second.module_id,
+                             descriptor->second.offset);
+    return finish(set_result(address == 0 ? 0 : address - current_thread->tls().block));
+  }
+  if (name == "getauxval") {
+    constexpr uint64_t kAtPagesz = 6;
+    constexpr uint64_t kAtExecfn = 2;
+    constexpr uint64_t kAtUid = 11;
+    constexpr uint64_t kAtEuid = 12;
+    constexpr uint64_t kAtGid = 13;
+    constexpr uint64_t kAtEgid = 14;
+    constexpr uint64_t kAtSecure = 23;
+    const uint64_t key = cpu.ReadX(0);
+    if (key == kAtPagesz) {
+      return finish(set_result(syscalls_->guest_page_size()));
+    }
+    if (key == kAtUid)
+      return finish(set_result(static_cast<uint64_t>(::getuid())));
+    if (key == kAtEuid)
+      return finish(set_result(static_cast<uint64_t>(::geteuid())));
+    if (key == kAtGid)
+      return finish(set_result(static_cast<uint64_t>(::getgid())));
+    if (key == kAtEgid)
+      return finish(set_result(static_cast<uint64_t>(::getegid())));
+    if (key == kAtSecure)
+      return finish(set_result(0));
+    if (key == kAtExecfn && !process_package_name_.empty()) {
+      return finish(set_result(AllocateGuestString(process_package_name_, error)));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "__system_property_get") {
+    const std::string key = read_string(cpu.ReadX(0));
+    uint64_t out = cpu.ReadX(1);
+    const char *value = "";
+    if (key == "ro.build.version.sdk")
+      value = "37";
+    if (key == "ro.build.version.release")
+      value = "16";
+    if (key == "ro.product.model")
+      value = "sdk_gphone64_arm64";
+    if (key == "ro.product.manufacturer")
+      value = "Google";
+    if (key == "ro.product.brand")
+      value = "google";
+    if (key == "ro.product.device")
+      value = "emu64a";
+#if defined(__x86_64__)
+    if (key == "ro.product.cpu.abi")
+      value = "x86_64";
+#elif defined(__aarch64__)
+    if (key == "ro.product.cpu.abi")
+      value = "arm64-v8a";
+#endif
+    const size_t length = std::strlen(value);
+    if (out != 0 && !address_space_.Write(out, value, length + 1)) {
+      if (error != nullptr)
+        *error = "nativevm: property output fault";
+      return finish(false);
+    }
+    return finish(set_result(length));
+  }
+  if (name == "dlopen") {
+    return finish(set_result(
+        ResolveDlopen(cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
+  }
+  if (name == "dlsym") {
+    return finish(set_result(ResolveDlsym(cpu.ReadX(0), cpu.ReadX(1))));
+  }
+  if (name == "dlclose") {
+    return finish(set_result(
+        static_cast<uint64_t>(ResolveDlclose(cpu.ReadX(0), cpu, error))));
+  }
+  if (name == "dl_iterate_phdr") {
+    return finish(set_result(static_cast<uint64_t>(
+        ResolveDlIterate(cpu.ReadX(0), cpu.ReadX(1), cpu, error))));
+  }
+  if (name == "dlerror") {
+    const uint64_t error = dl_error_;
+    dl_error_ = 0;
+    return finish(set_result(error));
+  }
+  if (name == "dladdr") {
+    const uint64_t address = cpu.ReadX(0);
+    const uint64_t info = cpu.ReadX(1);
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    if (!ResolveGuestRam(address, &begin, &end))
+      return finish(set_result(0));
+    const ElfImage *owner = nullptr;
+    for (const auto &module : modules_) {
+      if (module->base() == begin) {
+        owner = module.get();
+        break;
+      }
+    }
+    if (owner == nullptr)
+      return finish(set_result(0));
+    auto existing = path_strings_.find(begin);
+    uint64_t path = existing == path_strings_.end() ? 0 : existing->second;
+    if (path == 0) {
+      path = AllocateGuestString(owner->guest_path(), error);
+      if (path == 0)
+        return finish(false);
+      path_strings_[begin] = path;
+    }
+    if (!address_space_.WriteU64(info, path) ||
+        !address_space_.WriteU64(info + 8, begin) ||
+        !address_space_.WriteU64(info + 16, 0) ||
+        !address_space_.WriteU64(info + 24, address)) {
+      if (error != nullptr)
+        *error = "nativevm: dladdr output fault";
+      return finish(false);
+    }
+    return finish(set_result(1));
+  }
+
+    return true;
+  }
+
+  bool DispatchProcessFilesystem(bool *handled) {
+    *handled = false;
+    auto finish = [&](bool value) { *handled = true; return value; };
+  if (name == "_exit" || name == "exit") {
+    if (forked_child_process_) {
+      ::_exit(static_cast<int>(cpu.ReadX(0)));
+    }
+    cpu.RequestThreadExit(static_cast<uint32_t>(cpu.ReadX(0)));
+    return finish(true);
+  }
+  if (name == "__assert2") {
+    EmitGuestLog(7, "GuestAssert", read_string(cpu.ReadX(0)));
+    return finish(raise_guest_abort());
+  }
+  if (name == "opendir") {
+    const std::string path = read_string(cpu.ReadX(0));
+    errno = 0;
+    DIR *stream = path == "/proc/self/fd" ? nullptr : ::opendir(path.c_str());
+    const bool virtual_fd_directory = path == "/proc/self/fd";
+    if (stream == nullptr && !virtual_fd_directory) {
+      set_syscall_error(errno == 0 ? EIO : errno);
+      return finish(set_result(0));
+    }
+    const uint64_t handle = AllocateGuest(1, 8, error);
+    const uint64_t entry_buffer = AllocateGuest(280, 8, error);
+    if (handle == 0 || entry_buffer == 0) {
+      if (handle != 0)
+        ReleaseGuestAllocation(handle);
+      if (entry_buffer != 0)
+        ReleaseGuestAllocation(entry_buffer);
+      ::closedir(stream);
+      set_syscall_error(ENOMEM);
+      return finish(set_result(0));
+    }
+    auto state = std::make_unique<GuestDirectoryState>();
+    state->stream = stream;
+    state->entry_buffer = entry_buffer;
+    if (virtual_fd_directory) {
+      state->virtual_names = {".", ".."};
+      for (uint64_t fd : syscalls_->GuestFdNumbers()) {
+        state->virtual_names.push_back(std::to_string(fd));
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      guest_directories_[handle] = std::move(state);
+    }
+    return finish(set_result(handle));
+  }
+  if (name == "readdir") {
+    GuestDirectoryState *directory = guest_directory(cpu.ReadX(0));
+    if (directory == nullptr) {
+      set_syscall_error(EBADF);
+      return finish(set_result(0));
+    }
+    dirent *value = nullptr;
+    std::string virtual_name;
+    uint64_t inode = 0;
+    int64_t offset = 0;
+    uint8_t type = 0;
+    if (directory->stream == nullptr) {
+      if (directory->virtual_index >= directory->virtual_names.size()) {
+        return finish(set_result(0));
+      }
+      virtual_name = directory->virtual_names[directory->virtual_index++];
+    } else {
+      errno = 0;
+      value = ::readdir(directory->stream);
+      if (value == nullptr) {
+        if (errno != 0)
+          set_syscall_error(errno);
+        return finish(set_result(0));
+      }
+      virtual_name = value->d_name;
+      inode = static_cast<uint64_t>(value->d_ino);
+#if defined(__ANDROID__) || defined(__linux__)
+      offset = static_cast<int64_t>(value->d_off);
+#endif
+#if defined(DT_UNKNOWN)
+      type = value->d_type;
+#endif
+    }
+    const size_t name_length = std::min<size_t>(virtual_name.size(), 255);
+    constexpr uint64_t kGuestDirentSize = 280;
+    if (!address_space_.WriteU64(directory->entry_buffer, inode) ||
+        !address_space_.WriteU64(directory->entry_buffer + 8,
+                                 static_cast<uint64_t>(offset)) ||
+        !address_space_.WriteU16(directory->entry_buffer + 16,
+                                 static_cast<uint16_t>(kGuestDirentSize)) ||
+        !address_space_.WriteU8(directory->entry_buffer + 18, type) ||
+        !address_space_.Write(directory->entry_buffer + 19,
+                              virtual_name.c_str(), name_length + 1)) {
+      set_syscall_error(EFAULT);
+      return finish(set_result(0));
+    }
+    return finish(set_result(directory->entry_buffer));
+  }
+  if (name == "closedir") {
+    const uint64_t handle = cpu.ReadX(0);
+    std::unique_ptr<GuestDirectoryState> directory;
+    {
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      auto entry = guest_directories_.find(handle);
+      if (entry == guest_directories_.end()) {
+        set_syscall_error(EBADF);
+        return finish(set_result(UINT64_MAX));
+      }
+      directory = std::move(entry->second);
+      guest_directories_.erase(entry);
+    }
+    const uint64_t entry_buffer = directory->entry_buffer;
+    directory.reset();
+    ReleaseGuestAllocation(entry_buffer);
+    ReleaseGuestAllocation(handle);
+    return finish(set_result(0));
+  }
+  if (name == "accept" || name == "bind" || name == "connect" ||
+      name == "getsockname" || name == "listen") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    uint64_t number = 0;
+    if (name == "bind")
+      number = guest_syscall_numbers::kBind;
+    if (name == "listen")
+      number = guest_syscall_numbers::kListen;
+    if (name == "accept")
+      number = guest_syscall_numbers::kAccept;
+    if (name == "connect")
+      number = guest_syscall_numbers::kConnect;
+    if (name == "getsockname")
+      number = guest_syscall_numbers::kGetsockname;
+    return finish(dispatch_guest_syscall(number, arguments, true));
+  }
+  if (name == "fork") {
+    errno = 0;
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      forked_child_process_ = true;
+      syscalls_->SetForkedChild(true);
+    }
+    return finish(pid < 0 ? set_syscall_error(errno == 0 ? EAGAIN : errno)
+                   : set_result(static_cast<uint64_t>(pid)));
+  }
+  if (name == "waitpid") {
+    int status = 0;
+    errno = 0;
+    const pid_t result = ::waitpid(static_cast<pid_t>(cpu.ReadX(0)), &status,
+                                   static_cast<int>(cpu.ReadX(2)));
+    if (result < 0)
+      return finish(set_syscall_error(errno));
+    if (cpu.ReadX(1) != 0)
+      address_space_.WriteU32(cpu.ReadX(1), status);
+    return finish(set_result(static_cast<uint64_t>(result)));
+  }
+  if (name == "wait") {
+    int status = 0;
+    errno = 0;
+    const pid_t result = ::wait(&status);
+    if (result < 0)
+      return finish(set_syscall_error(errno));
+    if (cpu.ReadX(0) != 0)
+      address_space_.WriteU32(cpu.ReadX(0), status);
+    return finish(set_result(static_cast<uint64_t>(result)));
+  }
+  if (name == "execv") {
+    return finish(set_negative_result(ENOSYS));
+  }
+  if (name == "getrlimit") {
+    constexpr uint64_t kRlimitNofile = 7;
+    if (!address_space_.IsWritable(cpu.ReadX(1), 16)) {
+      return finish(set_negative_result(EFAULT));
+    }
+    const uint64_t limit = cpu.ReadX(0) == kRlimitNofile ? 1024 : 0;
+    address_space_.WriteU64(cpu.ReadX(1), limit);
+    address_space_.WriteU64(cpu.ReadX(1) + 8, limit);
+    return finish(set_result(0));
+  }
+  if (name == "getxattr") {
+    const uint32_t uid = static_cast<uint32_t>(::getuid());
+    const uint32_t app_id = uid >= 10000 ? uid - 10000 : uid;
+    const uint32_t low = app_id & 0xff;
+    const uint32_t high = 256 + ((app_id >> 8) & 0xff);
+    const std::string label = "u:r:untrusted_app:s0:c" + std::to_string(low) +
+                              ",c" + std::to_string(high) + ",c512,c768";
+    const size_t required = label.size() + 1;
+    const uint64_t output = cpu.ReadX(2);
+    const uint64_t capacity = cpu.ReadX(3);
+    if (output == 0)
+      return finish(set_result(required));
+    if (capacity < required)
+      return finish(set_syscall_error(ERANGE));
+    if (!address_space_.IsWritable(output, required) ||
+        !address_space_.Write(output, label.c_str(), required)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(required));
+  }
+  if (name == "realpath") {
+    std::string path = read_string(cpu.ReadX(0));
+    const std::string data_alias = "/data/data/" + process_package_name_;
+    if (path == data_alias || path.rfind(data_alias + "/", 0) == 0 ||
+        path.rfind("/sdcard/", 0) == 0) {
+      // These namespaces are projected rather than host-mounted.
+    } else {
+      std::string host_path = path;
+      if (host_path.rfind("/sdcard/", 0) == 0) {
+        host_path = "/storage/emulated/0/" + host_path.substr(8);
+      }
+      std::array<char, PATH_MAX> resolved{};
+      if (::realpath(host_path.c_str(), resolved.data()) != nullptr) {
+        path = resolved.data();
+      }
+    }
+    if (cpu.ReadX(1) == 0) {
+      return finish(set_result(AllocateGuestString(path, error)));
+    }
+    if (!address_space_.IsWritable(cpu.ReadX(1), path.size() + 1) ||
+        !address_space_.Write(cpu.ReadX(1), path.c_str(), path.size() + 1)) {
+      return finish(set_negative_result(EFAULT));
+    }
+    return finish(set_result(cpu.ReadX(1)));
+  }
+  if (name == "statfs" || name == "statvfs") {
+#if defined(__LP64__)
+    const uint64_t output = cpu.ReadX(1);
+    const size_t output_size =
+        name == "statfs" ? sizeof(GuestStatFs) : sizeof(GuestStatVfs);
+    if (!address_space_.IsWritable(output, output_size)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    struct ::statvfs host {};
+    const std::string guest_path = read_string(cpu.ReadX(0));
+    std::string path = guest_path;
+    if (!process_data_root_.empty()) {
+      const std::string data_alias = "/data/data/" + process_package_name_;
+      if (guest_path == data_alias) {
+        path = process_data_root_;
+      } else if (guest_path.rfind(data_alias + "/", 0) == 0) {
+        path = process_data_root_ + guest_path.substr(data_alias.size());
+      } else if (guest_path.rfind("/sdcard/", 0) == 0) {
+        path = "/storage/emulated/0/" + guest_path.substr(8);
+      }
+    }
+    errno = 0;
+    if (::statvfs(path.c_str(), &host) != 0) {
+      return finish(set_syscall_error(errno == 0 ? EIO : errno));
+    }
+    if (name == "statfs") {
+      GuestStatFs info{};
+      info.block_size = host.f_bsize;
+      info.blocks = host.f_blocks;
+      info.blocks_free = host.f_bfree;
+      info.blocks_available = host.f_bavail;
+      info.files = host.f_files;
+      info.files_free = host.f_ffree;
+      info.name_length = host.f_namemax;
+      info.fragment_size = host.f_frsize;
+      info.flags = host.f_flag;
+      const uint64_t fsid = static_cast<uint64_t>(host.f_fsid);
+      info.fsid[0] = static_cast<int32_t>(fsid);
+      info.fsid[1] = static_cast<int32_t>(fsid >> 32);
+      if (!address_space_.Write(output, &info, sizeof(info))) {
+        return finish(set_syscall_error(EFAULT));
+      }
+    } else {
+      GuestStatVfs info{};
+      info.block_size = host.f_bsize;
+      info.fragment_size = host.f_frsize;
+      info.blocks = host.f_blocks;
+      info.blocks_free = host.f_bfree;
+      info.blocks_available = host.f_bavail;
+      info.files = host.f_files;
+      info.files_free = host.f_ffree;
+      info.files_available = host.f_favail;
+      info.fsid = static_cast<uint64_t>(host.f_fsid);
+      info.flags = host.f_flag;
+      info.name_max = host.f_namemax;
+      if (!address_space_.Write(output, &info, sizeof(info))) {
+        return finish(set_syscall_error(EFAULT));
+      }
+    }
+    return finish(set_result(0));
+#else
+    return finish(set_syscall_error(ENOTSUP));
+#endif
+  }
+  if (name == "sscanf" || name == "swprintf")
+    return finish(set_result(0));
+  if (name == "strtod" || name == "strtof" || name == "strtold") {
+    const std::string text = read_string(cpu.ReadX(0));
+    char *end = nullptr;
+    const long double value = std::strtold(text.c_str(), &end);
+    if (cpu.ReadX(1) != 0) {
+      address_space_.WriteU64(cpu.ReadX(1),
+                              cpu.ReadX(0) +
+                                  static_cast<uint64_t>(end - text.c_str()));
+    }
+    if (name == "strtof")
+      cpu.SetFloatReturn(static_cast<float>(value));
+    else if (name == "strtod")
+      cpu.SetDoubleReturn(static_cast<double>(value));
+    else {
+      long double out = value;
+      std::memcpy(cpu.context().vector[0], &out, sizeof(out));
+    }
+    return finish(true);
+  }
+  if (name == "wcslen") {
+    uint64_t length = 0;
+    uint32_t value = 1;
+    while (length < (1u << 20) &&
+           address_space_.ReadU32(cpu.ReadX(0) + length * 4, &value) &&
+           value != 0) {
+      ++length;
+    }
+    return finish(set_result(length));
+  }
+  if (name == "wmemcmp" || name == "wmemchr") {
+    const uint64_t count = cpu.ReadX(2);
+    if (count > (1u << 20) ||
+        !address_space_.IsReadable(cpu.ReadX(0), count * 4) ||
+        (name == "wmemcmp" &&
+         !address_space_.IsReadable(cpu.ReadX(1), count * 4))) {
+      return finish(set_negative_result(EFAULT));
+    }
+    if (name == "wmemcmp") {
+      std::vector<uint32_t> left(static_cast<size_t>(count));
+      std::vector<uint32_t> right(static_cast<size_t>(count));
+      address_space_.Read(cpu.ReadX(0), left.data(), left.size() * 4);
+      address_space_.Read(cpu.ReadX(1), right.data(), right.size() * 4);
+      int result = 0;
+      for (size_t index = 0; index < left.size(); ++index) {
+        if (left[index] != right[index]) {
+          result = left[index] < right[index] ? -1 : 1;
+          break;
+        }
+      }
+      return finish(set_result(static_cast<uint64_t>(static_cast<int64_t>(result))));
+    }
+    const uint32_t needle = static_cast<uint32_t>(cpu.ReadX(1));
+    for (uint64_t index = 0; index < count; ++index) {
+      uint32_t value = 0;
+      address_space_.ReadU32(cpu.ReadX(0) + index * 4, &value);
+      if (value == needle)
+        return finish(set_result(cpu.ReadX(0) + index * 4));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "wcstod" || name == "wcstof" || name == "wcstol" ||
+      name == "wcstold" || name == "wcstoll" || name == "wcstoul" ||
+      name == "wcstoull") {
+    return finish(set_result(0));
+  }
+  if (name == "__stack_chk_fail") {
+    EmitGuestLog(7, "GuestAbort", "stack canary failure");
+    return finish(raise_guest_abort());
+  }
+
+    return true;
+  }
+
+};
+
 GuestNativeRuntime::GuestNativeRuntime()
     : threads_(std::make_unique<GuestThreadManager>(
           address_space_,
@@ -221,6 +3222,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "fwrite",
       "vfprintf",
       "fputc",
+      "fileno",
       "vasprintf",
       "android_set_abort_message",
       "openlog",
@@ -560,6 +3562,15 @@ GuestNativeRuntime::GuestNativeRuntime()
       "wcstoull",     "wmemchr",
       "wmemcmp",      "wmemcpy",
       "wmemmove",     "wmemset",
+      "__cxa_thread_atexit_impl", "btowc", "chdir", "fchmod",
+      "fchmodat", "fdopendir", "fputwc", "fseeko", "ftello",
+      "getwc", "isatty", "iswalpha_l", "iswblank_l", "iswcntrl_l",
+      "iswdigit_l", "iswprint_l", "iswpunct_l", "iswspace_l",
+      "iswupper_l", "iswxdigit_l", "link", "localeconv", "pathconf",
+      "rename", "sendfile", "setlocale", "strcoll_l", "strtoll",
+      "strtoul", "strtoull", "strxfrm_l", "symlink", "towlower_l",
+      "towupper_l", "truncate", "ungetwc", "utimensat", "wcscoll_l",
+      "wcsxfrm_l", "wctob",
   };
   for (const char *symbol : compatibility_symbols) {
     external_symbols_[symbol] = token;
@@ -899,7 +3910,28 @@ GuestNativeRuntime::FindJavaThreadPeer(uint64_t pthread_identity) const {
 
 uint64_t GuestNativeRuntime::CurrentGuestJniEnv() const {
   const GuestThread *thread = threads_->Current();
-  return thread == nullptr ? guest_jni_env_ : thread->jni_env();
+  if (thread == nullptr) return guest_jni_env_;
+  return thread->jni_attached() ? thread->jni_env() : 0;
+}
+
+uint64_t GuestNativeRuntime::AttachCurrentGuestThread() {
+  GuestThread *thread = threads_->Current();
+  if (thread == nullptr) return guest_jni_env_;
+  thread->SetJniEnv(guest_jni_env_);
+  thread->SetJniAttached(true);
+  return guest_jni_env_;
+}
+
+int GuestNativeRuntime::DetachCurrentGuestThread() {
+  GuestThread *thread = threads_->Current();
+  if (thread == nullptr) return -2;
+  thread->SetJniAttached(false);
+  return 0;
+}
+
+bool GuestNativeRuntime::CurrentGuestThreadAttached() const {
+  const GuestThread *thread = threads_->Current();
+  return thread == nullptr || thread->jni_attached();
 }
 
 uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
@@ -1586,2656 +4618,46 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     return true;
   };
 
-  if (name == "__cxa_atexit") {
-    const uint64_t routine = cpu.ReadX(0);
-    if (routine == 0)
-      return set_result(0);
-    cxa_finalizers_[cpu.ReadX(2)].emplace_back(routine, cpu.ReadX(1));
-    return set_result(0);
-  }
-  if (name == "__cxa_finalize") {
-    const uint64_t module_handle = cpu.ReadX(0);
-    std::vector<std::pair<uint64_t, uint64_t>> finalizers;
-    if (module_handle == 0) {
-      for (auto &entry : cxa_finalizers_) {
-        finalizers.insert(finalizers.end(), entry.second.begin(),
-                          entry.second.end());
-      }
-      cxa_finalizers_.clear();
-    } else {
-      auto entry = cxa_finalizers_.find(module_handle);
-      if (entry != cxa_finalizers_.end()) {
-        finalizers = std::move(entry->second);
-        cxa_finalizers_.erase(entry);
-      }
-    }
-    for (auto entry = finalizers.rbegin(); entry != finalizers.rend();
-         ++entry) {
-      A64CallResult result = cpu.CallNested(entry->first, {entry->second});
-      if (!result.ok) {
-        if (error != nullptr) {
-          *error = "nativevm: __cxa_finalize callback failed: " + result.error;
-        }
-        return false;
-      }
-    }
-    return set_result(0);
-  }
-  if (name == "__register_atfork" || name == "openlog" || name == "closelog") {
-    return set_result(0);
-  }
-  if (name == "getpid")
-    return set_result(static_cast<uint64_t>(::getpid()));
-  if (name == "getresuid" || name == "getresgid") {
-    const uint32_t id =
-        static_cast<uint32_t>(name == "getresuid" ? ::getuid() : ::getgid());
-    if (!address_space_.WriteU32(cpu.ReadX(0), id) ||
-        !address_space_.WriteU32(cpu.ReadX(1), id) ||
-        !address_space_.WriteU32(cpu.ReadX(2), id)) {
-      return set_negative_result(EFAULT);
-    }
-    return set_result(0);
-  }
-  if (name == "getgroups") {
-    return set_result(static_cast<uint64_t>(::getgroups(
-        static_cast<int>(cpu.ReadX(0)),
-        reinterpret_cast<gid_t *>(static_cast<uintptr_t>(cpu.ReadX(1))))));
-  }
-  if (name == "getsid") {
-    return set_result(
-        static_cast<uint64_t>(::getsid(static_cast<pid_t>(cpu.ReadX(0)))));
-  }
-  if (name == "getpgid") {
-    return set_result(
-        static_cast<uint64_t>(::getpgid(static_cast<pid_t>(cpu.ReadX(0)))));
-  }
-  if (name == "getpgrp") {
-    return set_result(static_cast<uint64_t>(::getpgrp()));
-  }
-  if (name == "sched_getaffinity") {
-    const uint64_t size = cpu.ReadX(1);
-    if (size == 0 || size > 1024 ||
-        !address_space_.IsWritable(cpu.ReadX(2), size)) {
-      return set_negative_result(EINVAL);
-    }
-    std::vector<uint8_t> mask(static_cast<size_t>(size), 0);
-    mask[0] = static_cast<uint8_t>((1u << 8) - 1);
-    address_space_.Write(cpu.ReadX(2), mask.data(), mask.size());
-    return set_result(0);
-  }
-  if (name == "__sched_cpucount") {
-    const uint64_t size = cpu.ReadX(0);
-    if (size == 0 || size > 1024 ||
-        !address_space_.IsReadable(cpu.ReadX(1), size)) {
-      return set_negative_result(EINVAL);
-    }
-    std::vector<uint8_t> bytes(static_cast<size_t>(size));
-    address_space_.Read(cpu.ReadX(1), bytes.data(), bytes.size());
-    uint64_t count = 0;
-    for (uint8_t byte : bytes) {
-      while (byte != 0) {
-        count += byte & 1u;
-        byte >>= 1;
-      }
-    }
-    return set_result(count);
-  }
-  if (name == "__readlink_chk") {
-    GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
-                                                cpu.ReadX(0),
-                                                cpu.ReadX(1),
-                                                cpu.ReadX(2),
-                                                0,
-                                                0};
-    return dispatch_guest_syscall(guest_syscall_numbers::kReadlinkAt, arguments,
-                                  true);
-  }
-  if (name == "sysinfo") {
-    constexpr size_t kSysinfoSize = 112;
-    if (!address_space_.IsWritable(cpu.ReadX(0), kSysinfoSize)) {
-      return set_negative_result(EFAULT);
-    }
-    std::vector<uint8_t> info(kSysinfoSize, 0);
-    const long page_size = ::sysconf(_SC_PAGESIZE);
-    const long physical_pages = ::sysconf(_SC_PHYS_PAGES);
-    long available_pages = -1;
-#if defined(_SC_AVPHYS_PAGES)
-    available_pages = ::sysconf(_SC_AVPHYS_PAGES);
-#endif
-    const uint64_t unit = page_size > 0 ? static_cast<uint64_t>(page_size) : 1;
-    struct timespec uptime {};
-    ::clock_gettime(CLOCK_MONOTONIC, &uptime);
-    uint64_t total =
-        physical_pages > 0 ? static_cast<uint64_t>(physical_pages) * unit : 0;
-    uint64_t available = available_pages > 0
-                             ? static_cast<uint64_t>(available_pages) * unit
-                             : total;
-    uint16_t process_count = 1;
+  ExternalCallContext context{
+      *this, cpu, error, name, current_thread,
+      address_space_, threads_, signals_, syscalls_,
+      environment_mutex_, environment_, environment_strings_,
+      cxa_finalizers_, guest_jni_env_, allocation_mutex_, allocations_,
+      file_mutex_, guest_files_, guest_directories_, path_strings_,
+      next_file_handle_, pthread_key_mutex_, pthread_key_destructors_,
+      next_pthread_key_, modules_, dl_handles_, dl_handle_modules_,
+      dl_handle_refs_, dl_owned_modules_, dl_phdr_infos_, tlsdesc_entries_,
+      next_dl_handle_, dl_error_,
+      process_package_name_, process_data_root_, forked_child_process_,
 #if defined(__ANDROID__)
-    struct ::sysinfo native_info {};
-    if (::sysinfo(&native_info) == 0) {
-      const uint64_t native_unit =
-          native_info.mem_unit == 0 ? 1 : native_info.mem_unit;
-      total = static_cast<uint64_t>(native_info.totalram) * native_unit;
-      available = static_cast<uint64_t>(native_info.freeram) * native_unit;
-      process_count = native_info.procs;
-    }
+      crc_table_guest_,
 #endif
-    std::string meminfo;
-    {
-      const int fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
-      if (fd >= 0) {
-        std::array<char, 4096> buffer{};
-        ssize_t count = 0;
-        while ((count = ::read(fd, buffer.data(), buffer.size())) > 0) {
-          meminfo.append(buffer.data(), static_cast<size_t>(count));
-        }
-        ::close(fd);
-      }
-    }
-    std::istringstream lines(meminfo);
-    std::string line;
-    while (std::getline(lines, line)) {
-      auto read_kib = [&](const char *key, uint64_t *output) {
-        const std::string prefix = std::string(key) + ":";
-        if (line.rfind(prefix, 0) != 0)
-          return;
-        std::istringstream input(line.substr(prefix.size()));
-        uint64_t kib = 0;
-        if (input >> kib)
-          *output = kib * 1024;
-      };
-      read_kib("MemTotal", &total);
-      read_kib("MemAvailable", &available);
-    }
-    const uint64_t uptime_seconds = static_cast<uint64_t>(uptime.tv_sec);
-    if (!address_space_.WriteU64(cpu.ReadX(0), uptime_seconds) ||
-        !address_space_.WriteU64(cpu.ReadX(0) + 32, total) ||
-        !address_space_.WriteU64(cpu.ReadX(0) + 40, available) ||
-        !address_space_.WriteU16(cpu.ReadX(0) + 80, process_count) ||
-        !address_space_.WriteU32(cpu.ReadX(0) + 104, 1)) {
-      return set_negative_result(EFAULT);
-    }
-    return set_result(0);
-  }
-  if (name == "getenv") {
-    const std::string key = read_string(cpu.ReadX(0));
-    uint64_t value_address = 0;
-    {
-      std::lock_guard<std::mutex> lock(environment_mutex_);
-      auto value = environment_.find(key);
-      if (value == environment_.end())
-        return set_result(0);
-      auto cached = environment_strings_.find(key);
-      if (cached != environment_strings_.end()) {
-        return set_result(cached->second);
-      }
-    }
-    std::string value;
-    {
-      std::lock_guard<std::mutex> lock(environment_mutex_);
-      value = environment_[key];
-    }
-    value_address = AllocateGuestString(value, error);
-    if (value_address == 0)
-      return false;
-    {
-      std::lock_guard<std::mutex> lock(environment_mutex_);
-      environment_strings_[key] = value_address;
-    }
-    return set_result(value_address);
-  }
-  if (name == "setenv") {
-    const std::string key = read_string(cpu.ReadX(0));
-    const std::string value = read_string(cpu.ReadX(1));
-    if (key.empty() || key.find('=') != std::string::npos) {
-      return set_negative_result(EINVAL);
-    }
-    {
-      std::lock_guard<std::mutex> lock(environment_mutex_);
-      if (cpu.ReadX(2) != 0 || environment_.find(key) == environment_.end()) {
-        environment_[key] = value;
-        environment_strings_.erase(key);
-      }
-    }
-    if (!RebuildGuestEnvironment(error))
-      return false;
-    return set_result(0);
-  }
-  if (name == "unsetenv") {
-    const std::string key = read_string(cpu.ReadX(0));
-    {
-      std::lock_guard<std::mutex> lock(environment_mutex_);
-      environment_.erase(key);
-      environment_strings_.erase(key);
-    }
-    if (!RebuildGuestEnvironment(error))
-      return false;
-    return set_result(0);
-  }
-  if (name == "clearenv") {
-    {
-      std::lock_guard<std::mutex> lock(environment_mutex_);
-      environment_.clear();
-      environment_strings_.clear();
-    }
-    if (!RebuildGuestEnvironment(error))
-      return false;
-    return set_result(0);
-  }
-  if (name == "__android_log_print") {
-    const std::string tag = read_string(cpu.ReadX(1));
-    std::string message;
-    if (!format_from_registers(cpu.ReadX(2), 3, &message))
-      return false;
-    return set_result(static_cast<uint64_t>(
-        EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message)));
-  }
-  if (name == "__android_log_write") {
-    const std::string tag = read_string(cpu.ReadX(1));
-    const std::string message = read_string(cpu.ReadX(2));
-    return set_result(static_cast<uint64_t>(
-        EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message)));
-  }
-  if (name == "__android_log_vprint") {
-    const std::string tag = read_string(cpu.ReadX(1));
-    std::string message;
-    if (!format_from_va_list(cpu.ReadX(2), cpu.ReadX(3), &message)) {
-      return false;
-    }
-    return set_result(static_cast<uint64_t>(
-        EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message)));
-  }
-  if (name == "__android_log_buf_print") {
-    const std::string tag = read_string(cpu.ReadX(2));
-    std::string message;
-    if (!format_from_registers(cpu.ReadX(3), 4, &message))
-      return false;
-    return set_result(static_cast<uint64_t>(
-        EmitGuestLog(static_cast<int>(cpu.ReadX(1)), tag, message)));
-  }
-  if (name == "__android_log_assert") {
-    const std::string tag = read_string(cpu.ReadX(1));
-    std::string message;
-    if (!format_from_registers(cpu.ReadX(2), 3, &message))
-      return false;
-    EmitGuestLog(7, tag, message);
-    return raise_guest_abort();
-  }
-  if (name == "android_set_abort_message") {
-    EmitGuestLog(7, "GuestAbort", read_string(cpu.ReadX(0)));
-    return set_result(0);
-  }
-  if (name == "syslog") {
-    std::string message;
-    if (!format_from_registers(cpu.ReadX(1), 2, &message))
-      return false;
-    const int severity = static_cast<int>(cpu.ReadX(0)) & 0x7;
-    const int android_priority = severity <= 3   ? 6
-                                 : severity == 4 ? 5
-                                 : severity < 7  ? 4
-                                                 : 3;
-    return set_result(static_cast<uint64_t>(
-        EmitGuestLog(android_priority, "GuestSyslog", message)));
-  }
-  if (name == "abort")
-    return raise_guest_abort();
-  if (name == "jni:GetEnv") {
-    const uint64_t out = cpu.ReadX(1);
-    const uint64_t env =
-        current_thread == nullptr ? guest_jni_env_ : current_thread->jni_env();
-    if (out == 0 || !address_space_.WriteU64(out, env)) {
-      if (error != nullptr)
-        *error = "nativevm: JNI GetEnv output fault";
-      return false;
-    }
-    return set_result(0);
-  }
-  if (name == "strlen")
-    return set_result(GuestCStringLength(cpu.ReadX(0)));
-  if (name == "memset" || name == "__memset_chk") {
-    const uint64_t destination = cpu.ReadX(0);
-    const uint64_t count = cpu.ReadX(2);
-    if (!address_space_.IsWritable(destination, count)) {
-      if (error != nullptr)
-        *error = "nativevm: memset memory fault";
-      return false;
-    }
-    std::memset(reinterpret_cast<void *>(destination),
-                static_cast<int>(cpu.ReadX(1)), count);
-    return set_result(destination);
-  }
-  if (name == "memcpy" || name == "__memcpy_chk") {
-    const uint64_t destination = cpu.ReadX(0);
-    const uint64_t source = cpu.ReadX(1);
-    const uint64_t count = cpu.ReadX(2);
-    if (count == 0) {
-      return set_result(destination);
-    }
-    if (!address_space_.IsReadable(source, count) ||
-        !address_space_.IsWritable(destination, count)) {
-      if (error != nullptr)
-        *error = "nativevm: memcpy memory fault";
-      return false;
-    }
-    std::memmove(reinterpret_cast<void *>(destination),
-                 reinterpret_cast<const void *>(source), count);
-    return set_result(destination);
-  }
-  if (name == "wmemcpy" || name == "wmemmove" || name == "wmemset") {
-    const uint64_t destination = cpu.ReadX(0);
-    const size_t count = static_cast<size_t>(cpu.ReadX(2));
-    if (count > std::numeric_limits<size_t>::max() / sizeof(wchar_t)) {
-      return set_syscall_error(ENOMEM);
-    }
-    const size_t bytes = count * sizeof(wchar_t);
-    if (!address_space_.IsWritable(destination, bytes)) {
-      return set_syscall_error(EFAULT);
-    }
-    if (name == "wmemset") {
-      std::fill_n(reinterpret_cast<wchar_t *>(destination), count,
-                  static_cast<wchar_t>(cpu.ReadX(1)));
-    } else {
-      const uint64_t source = cpu.ReadX(1);
-      if (!address_space_.IsReadable(source, bytes)) {
-        return set_syscall_error(EFAULT);
-      }
-      if (name == "wmemcpy") {
-        std::memcpy(reinterpret_cast<void *>(destination),
-                    reinterpret_cast<const void *>(source), bytes);
-      } else {
-        std::memmove(reinterpret_cast<void *>(destination),
-                     reinterpret_cast<const void *>(source), bytes);
-      }
-    }
-    return set_result(destination);
-  }
-  if (name == "memmove") {
-    const uint64_t destination = cpu.ReadX(0);
-    const uint64_t source = cpu.ReadX(1);
-    const uint64_t count = cpu.ReadX(2);
-    if (count == 0) {
-      return set_result(destination);
-    }
-    if (!address_space_.IsReadable(source, count) ||
-        !address_space_.IsWritable(destination, count)) {
-      if (error != nullptr) {
-        const uint64_t return_address = cpu.ReadX(30);
-        uint64_t return_offset = return_address;
-        for (const auto &module : modules_) {
-          if (return_address >= module->base() &&
-              return_address < module->base() + module->mapped_size()) {
-            return_offset = return_address - module->base();
-            break;
-          }
-        }
-        char detail[192];
-        std::snprintf(
-            detail, sizeof(detail),
-            "nativevm: memmove memory fault dst=0x%llx src=0x%llx size=%llu "
-            "lr=0x%llx off=0x%llx sp=0x%llx x19=0x%llx",
-            static_cast<unsigned long long>(destination),
-            static_cast<unsigned long long>(source),
-            static_cast<unsigned long long>(count),
-            static_cast<unsigned long long>(return_address),
-            static_cast<unsigned long long>(return_offset),
-            static_cast<unsigned long long>(cpu.context().sp),
-            static_cast<unsigned long long>(cpu.ReadX(19)));
-        *error = detail;
-      }
-      return false;
-    }
-    std::memmove(reinterpret_cast<void *>(destination),
-                 reinterpret_cast<const void *>(source), count);
-    return set_result(destination);
-  }
-  if (name == "memcmp" || name == "strcmp" || name == "strncmp") {
-    const uint64_t left = cpu.ReadX(0);
-    const uint64_t right = cpu.ReadX(1);
-    int result = 0;
-    if (name == "memcmp") {
-      const uint64_t count = cpu.ReadX(2);
-      if (!address_space_.IsReadable(left, count) ||
-          !address_space_.IsReadable(right, count)) {
-        if (error != nullptr)
-          *error = "nativevm: memcmp memory fault";
-        return false;
-      }
-      result = std::memcmp(reinterpret_cast<const void *>(left),
-                           reinterpret_cast<const void *>(right), count);
-    } else {
-      const uint64_t limit = name == "strncmp" ? cpu.ReadX(2) : (1u << 20);
-      uint64_t index = 0;
-      for (; index < limit; ++index) {
-        uint8_t a = 0;
-        uint8_t b = 0;
-        if (!address_space_.ReadU8(left + index, &a) ||
-            !address_space_.ReadU8(right + index, &b)) {
-          if (error != nullptr)
-            *error = "nativevm: strcmp memory fault";
-          return false;
-        }
-        if (a != b) {
-          result = static_cast<int>(a) - static_cast<int>(b);
-          break;
-        }
-        if (a == 0)
-          break;
-      }
-    }
-    return set_result(static_cast<uint64_t>(static_cast<int64_t>(result)));
-  }
-  if (name == "memchr") {
-    const uint64_t address = cpu.ReadX(0);
-    const uint8_t needle = static_cast<uint8_t>(cpu.ReadX(1));
-    const uint64_t count = cpu.ReadX(2);
-    for (uint64_t i = 0; i < count; ++i) {
-      uint8_t value = 0;
-      if (!address_space_.ReadU8(address + i, &value))
-        break;
-      if (value == needle)
-        return set_result(address + i);
-    }
-    return set_result(0);
-  }
-  if (name == "malloc") {
-    return set_result(AllocateGuest(cpu.ReadX(0), 16, error));
-  }
-  if (name == "calloc") {
-    const uint64_t count = cpu.ReadX(0);
-    const uint64_t size = cpu.ReadX(1);
-    if (count != 0 && size > std::numeric_limits<uint64_t>::max() / count) {
-      if (error != nullptr)
-        *error = "nativevm: calloc overflow";
-      return false;
-    }
-    return set_result(
-        AllocateGuest(static_cast<size_t>(count * size), 16, error));
-  }
-  if (name == "realloc") {
-    const uint64_t old_address = cpu.ReadX(0);
-    const uint64_t new_size = cpu.ReadX(1);
-    size_t old_size = 0;
-    {
-      std::lock_guard<std::mutex> lock(allocation_mutex_);
-      auto old = allocations_.find(old_address);
-      if (old != allocations_.end())
-        old_size = old->second;
-    }
-    uint64_t new_address = AllocateGuest(new_size, 16, error);
-    if (new_address == 0)
-      return set_result(0);
-    if (old_size != 0) {
-      const uint64_t copy_size = std::min<uint64_t>(old_size, new_size);
-      if (copy_size != 0 &&
-          !address_space_.Read(old_address,
-                               reinterpret_cast<void *>(new_address),
-                               static_cast<size_t>(copy_size))) {
-        ReleaseGuestAllocation(new_address);
-        if (error != nullptr)
-          *error = "nativevm: realloc copy fault";
-        return false;
-      }
-      std::string ignored;
-      address_space_.Unmap(old_address, old_size, &ignored);
-      std::lock_guard<std::mutex> lock(allocation_mutex_);
-      allocations_.erase(old_address);
-    }
-    return set_result(new_address);
-  }
-  if (name == "free") {
-    ReleaseGuestAllocation(cpu.ReadX(0));
-    return set_result(0);
-  }
-  if (name == "posix_memalign") {
-    const uint64_t out = cpu.ReadX(0);
-    const uint64_t address =
-        AllocateGuest(cpu.ReadX(2), static_cast<size_t>(cpu.ReadX(1)), error);
-    if (address == 0) {
-      return set_result(static_cast<uint64_t>(ENOMEM));
-    }
-    if (out == 0 || !address_space_.WriteU64(out, address)) {
-      ReleaseGuestAllocation(address);
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_result(0);
-  }
-  if (name == "fopen") {
-    const std::string path = read_string(cpu.ReadX(0));
-    const std::string mode = read_string(cpu.ReadX(1));
-    int flags = O_RDONLY;
-    const bool plus = mode.find('+') != std::string::npos;
-    if (mode.rfind("r", 0) == 0) {
-      flags = plus ? O_RDWR : O_RDONLY;
-    } else if (mode.rfind("w", 0) == 0) {
-      flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
-    } else if (mode.rfind("a", 0) == 0) {
-      flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
-    } else {
-      errno = EINVAL;
-      set_syscall_error(EINVAL);
-      return true;
-    }
-    std::string projected;
-    if (!plus && mode.rfind("r", 0) == 0 &&
-        ProjectVirtualFile(path, &projected)) {
-      auto file = std::make_unique<GuestFileState>();
-      file->virtual_file = true;
-      file->bytes = std::move(projected);
-      std::lock_guard<std::mutex> lock(file_mutex_);
-      const uint64_t handle = next_file_handle_++;
-      guest_files_[handle] = std::move(file);
-      return set_result(handle);
-    }
-    std::string host_path = path;
-    if (!process_data_root_.empty()) {
-      for (const std::string &data_alias :
-           {"/data/data/" + process_package_name_,
-            "/data/user/0/" + process_package_name_}) {
-        if (path == data_alias) {
-          host_path = process_data_root_;
-          break;
-        }
-        if (path.rfind(data_alias + "/", 0) == 0) {
-          host_path = process_data_root_ + path.substr(data_alias.size());
-          break;
-        }
-      }
-      for (const std::string &external_prefix :
-           {"/storage/emulated/0/Android/data/" + process_package_name_,
-            "/sdcard/Android/data/" + process_package_name_}) {
-        if (path == external_prefix) {
-          host_path = process_data_root_ + "/external";
-          break;
-        }
-        if (path.rfind(external_prefix + "/", 0) == 0) {
-          host_path = process_data_root_ + "/external" +
-                      path.substr(external_prefix.size());
-          break;
-        }
-      }
-    }
-    if (host_path.rfind("/sdcard/", 0) == 0) {
-      host_path = "/storage/emulated/0/" + host_path.substr(8);
-    }
-    errno = 0;
-    const int fd = ::open(host_path.c_str(), flags | O_CLOEXEC, 0666);
-    if (fd >= 0) {
-      auto file = std::make_unique<GuestFileState>();
-      file->fd = fd;
-      std::lock_guard<std::mutex> lock(file_mutex_);
-      const uint64_t handle = next_file_handle_++;
-      guest_files_[handle] = std::move(file);
-      return set_result(handle);
-    } else {
-      const int saved_errno = errno == 0 ? EIO : errno;
-#if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
-                          "fopen failed path=%s mode=%s errno=%d", path.c_str(),
-                          mode.c_str(), saved_errno);
-#endif
-      set_syscall_error(saved_errno);
-      return true;
-    }
-  }
-  if (name == "fgets") {
-    const uint64_t buffer = cpu.ReadX(0);
-    const int count = static_cast<int>(cpu.ReadX(1));
-    GuestFileState *file = guest_file(cpu.ReadX(2));
-    if (file == nullptr)
-      return set_result(0);
-    if (!address_space_.IsWritable(buffer, count)) {
-      if (error != nullptr)
-        *error = "nativevm: fgets memory fault";
-      return false;
-    }
-    if (count <= 0)
-      return set_result(0);
-    size_t written = 0;
-    while (written + 1 < static_cast<size_t>(count)) {
-      char byte = 0;
-      if (file->virtual_file) {
-        if (file->offset >= file->bytes.size())
-          break;
-        byte = file->bytes[file->offset++];
-      } else if (file->stream != nullptr) {
-        const int value = std::fgetc(file->stream);
-        if (value == EOF) {
-          if (std::ferror(file->stream) != 0)
-            file->error = true;
-          break;
-        }
-        byte = static_cast<char>(value);
-      } else {
-        const ssize_t read = ::read(file->fd, &byte, 1);
-        if (read < 0) {
-          file->error = true;
-          errno = errno;
-          break;
-        }
-        if (read == 0)
-          break;
-      }
-      if (!address_space_.WriteU8(buffer + written,
-                                  static_cast<uint8_t>(byte))) {
-        if (error != nullptr)
-          *error = "nativevm: fgets output fault";
-        return false;
-      }
-      ++written;
-      if (byte == '\n')
-        break;
-    }
-    if (written == 0) {
-      return set_result(0);
-    }
-    if (!address_space_.WriteU8(buffer + written, 0)) {
-      if (error != nullptr)
-        *error = "nativevm: fgets terminator fault";
-      return false;
-    }
-    return set_result(buffer);
-  }
-  if (name == "fclose") {
-    const uint64_t handle = cpu.ReadX(0);
-    GuestFileState *file = guest_file(handle);
-    if (file == nullptr)
-      return set_result(static_cast<uint64_t>(-1LL));
-    int status = 0;
-    if (!file->virtual_file && file->owned) {
-      status =
-          file->close_with_pclose ? ::pclose(file->stream) : ::close(file->fd);
-    }
-    std::lock_guard<std::mutex> lock(file_mutex_);
-    guest_files_.erase(handle);
-    return set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "ferror") {
-    GuestFileState *file = guest_file(cpu.ReadX(0));
-    if (file == nullptr)
-      return set_result(static_cast<uint64_t>(-1LL));
-    return set_result(file->error || (file->stream != nullptr &&
-                                      std::ferror(file->stream) != 0)
-                          ? 1
-                          : 0);
-  }
-  if (name == "fseek" || name == "rewind") {
-    GuestFileState *file = guest_file(cpu.ReadX(0));
-    if (file == nullptr)
-      return set_result(static_cast<uint64_t>(-1LL));
-    const int64_t offset =
-        name == "rewind" ? 0 : static_cast<int64_t>(cpu.ReadX(1));
-    const int origin =
-        name == "rewind" ? SEEK_SET : static_cast<int>(cpu.ReadX(2));
-    int status = -1;
-    if (file->virtual_file) {
-      int64_t position = 0;
-      if (origin == SEEK_SET) {
-        position = offset;
-      } else if (origin == SEEK_CUR) {
-        position = static_cast<int64_t>(file->offset) + offset;
-      } else if (origin == SEEK_END) {
-        position = static_cast<int64_t>(file->bytes.size()) + offset;
-      }
-      if (position >= 0 &&
-          static_cast<uint64_t>(position) <= file->bytes.size()) {
-        file->offset = static_cast<size_t>(position);
-        status = 0;
-      }
-    } else if (file->stream != nullptr) {
-      status = name == "rewind" ? (::rewind(file->stream), 0)
-                                : std::fseek(file->stream,
-                                             static_cast<long>(offset), origin);
-    } else if (file->fd >= 0) {
-      status =
-          ::lseek(file->fd, static_cast<off_t>(offset), origin) < 0 ? -1 : 0;
-    }
-    if (status == 0)
-      file->error = false;
-    return set_result(
-        name == "rewind" ? 0
-                         : static_cast<uint64_t>(static_cast<int64_t>(status)));
-  }
-  if (name == "ftell") {
-    GuestFileState *file = guest_file(cpu.ReadX(0));
-    if (file == nullptr)
-      return set_result(static_cast<uint64_t>(-1LL));
-    if (file->virtual_file)
-      return set_result(file->offset);
-    if (file->stream != nullptr) {
-      return set_result(static_cast<uint64_t>(
-          static_cast<int64_t>(std::ftell(file->stream))));
-    }
-    const off_t position =
-        file->fd >= 0 ? ::lseek(file->fd, 0, SEEK_CUR) : static_cast<off_t>(-1);
-    return set_result(static_cast<uint64_t>(position));
-  }
-  if (name == "fscanf") {
-    return set_result(static_cast<uint64_t>(-1LL));
-  }
-  if (name == "strtol") {
-    const std::string text = read_string(cpu.ReadX(0));
-    return set_result(static_cast<uint64_t>(
-        std::strtol(text.c_str(), nullptr, static_cast<int>(cpu.ReadX(2)))));
-  }
-  if (name == "strdup") {
-    const std::string text = read_string(cpu.ReadX(0));
-    return set_result(AllocateGuestString(text, error));
-  }
-  if (name == "strerror") {
-    return set_result(AllocateGuestString(
-        std::strerror(static_cast<int>(cpu.ReadX(0))), error));
-  }
-  if (name == "strcasestr") {
-    const std::string haystack = read_string(cpu.ReadX(0));
-    const std::string needle = read_string(cpu.ReadX(1));
-    auto lower = [](unsigned char value) {
-      return static_cast<char>(
-          value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value);
-    };
-    std::string folded_haystack = haystack;
-    std::string folded_needle = needle;
-    for (char &value : folded_haystack) {
-      value = lower(static_cast<unsigned char>(value));
-    }
-    for (char &value : folded_needle) {
-      value = lower(static_cast<unsigned char>(value));
-    }
-    const size_t found = folded_haystack.find(folded_needle);
-    return set_result(found == std::string::npos
-                          ? 0
-                          : cpu.ReadX(0) + static_cast<uint64_t>(found));
-  }
-  if (name == "strtok") {
-    static thread_local uint64_t next_address = 0;
-    if (cpu.ReadX(0) != 0)
-      next_address = cpu.ReadX(0);
-    if (next_address == 0)
-      return set_result(0);
-    const std::string delimiters = read_string(cpu.ReadX(1));
-    uint64_t start = next_address;
-    uint8_t byte = 0;
-    while (address_space_.ReadU8(start, &byte) && byte != 0 &&
-           delimiters.find(static_cast<char>(byte)) != std::string::npos) {
-      ++start;
-    }
-    if (byte == 0) {
-      next_address = 0;
-      return set_result(0);
-    }
-    uint64_t end = start;
-    while (address_space_.ReadU8(end, &byte) && byte != 0 &&
-           delimiters.find(static_cast<char>(byte)) == std::string::npos) {
-      ++end;
-    }
-    if (byte == 0) {
-      next_address = 0;
-    } else {
-      address_space_.WriteU8(end, 0);
-      next_address = end + 1;
-    }
-    return set_result(start);
-  }
-  if (name == "crc32" || name == "get_crc_table" || name == "inflate" ||
-      name == "inflateEnd" || name == "inflateInit2_") {
-#if defined(__ANDROID__)
-    if (name == "crc32") {
-      return set_result(::crc32(static_cast<uLong>(cpu.ReadX(2)),
-                                reinterpret_cast<const Bytef *>(cpu.ReadX(0)),
-                                static_cast<uInt>(cpu.ReadX(1))));
-    }
-    if (name == "get_crc_table") {
-      if (crc_table_guest_ == 0) {
-        const z_crc_t *table = ::get_crc_table();
-        crc_table_guest_ = AllocateGuest(256 * sizeof(z_crc_t), 8, error);
-        if (crc_table_guest_ == 0 ||
-            !address_space_.Write(crc_table_guest_, table,
-                                  256 * sizeof(z_crc_t))) {
-          return false;
-        }
-      }
-      return set_result(crc_table_guest_);
-    }
-    if (name == "inflateInit2_") {
-      return set_result(static_cast<uint64_t>(
-          ::inflateInit2_(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
-                          static_cast<int>(cpu.ReadX(1)), ZLIB_VERSION,
-                          static_cast<int>(sizeof(z_stream)))));
-    }
-    if (name == "inflateEnd") {
-      return set_result(static_cast<uint64_t>(
-          ::inflateEnd(reinterpret_cast<z_streamp>(cpu.ReadX(0)))));
-    }
-    return set_result(static_cast<uint64_t>(
-        ::inflate(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
-                  static_cast<int>(cpu.ReadX(1)))));
-#else
-    return set_syscall_error(ENOSYS);
-#endif
-  }
-  if (name == "fwrite") {
-    GuestFileState *file = guest_file(cpu.ReadX(3));
-    if (file == nullptr)
-      return set_result(0);
-    if (file->virtual_file || cpu.ReadX(1) == 0) {
-      file->error = true;
-      return set_result(0);
-    }
-    const size_t bytes = cpu.ReadX(1) * cpu.ReadX(2);
-    if (file->stream != nullptr) {
-      const size_t written =
-          std::fwrite(reinterpret_cast<const void *>(cpu.ReadX(0)),
-                      cpu.ReadX(1), cpu.ReadX(2), file->stream);
-      return set_result(written);
-    }
-    const ssize_t written =
-        file->fd < 0
-            ? -1
-            : ::write(file->fd, reinterpret_cast<const void *>(cpu.ReadX(0)),
-                      bytes);
-    return set_result(
-        written < 0 ? 0 : static_cast<uint64_t>(written) / cpu.ReadX(1));
-  }
-  if (name == "fread" || name == "__fread_chk") {
-    const uint64_t buffer = cpu.ReadX(0);
-    const uint64_t size = cpu.ReadX(1);
-    const uint64_t count = cpu.ReadX(2);
-    GuestFileState *file = guest_file(cpu.ReadX(3));
-    const uint64_t buffer_capacity =
-        name == "__fread_chk" ? cpu.ReadX(4) : UINT64_MAX;
-    if (file == nullptr || (size != 0 && count > (1u << 20) / size) ||
-        size * count > buffer_capacity ||
-        !address_space_.IsWritable(
-            buffer, std::min<uint64_t>(size * count, buffer_capacity))) {
-      return set_result(0);
-    }
-    if (size == 0 || count == 0)
-      return set_result(0);
-    const size_t requested = std::min<uint64_t>(size * count, buffer_capacity);
-    size_t read = 0;
-    if (file->virtual_file) {
-      const size_t available =
-          file->bytes.size() - std::min(file->offset, file->bytes.size());
-      read = std::min(requested, available);
-      if (read != 0 && !address_space_.Write(
-                           buffer, file->bytes.data() + file->offset, read)) {
-        return set_result(0);
-      }
-      file->offset += read;
-    } else if (file->stream != nullptr) {
-      const size_t elements = std::fread(reinterpret_cast<void *>(buffer), size,
-                                         count, file->stream);
-      read = elements * size;
-      file->error = std::ferror(file->stream) != 0;
-    } else {
-      errno = 0;
-      const ssize_t result =
-          ::read(file->fd, reinterpret_cast<void *>(buffer), requested);
-      if (result < 0) {
-        file->error = true;
-      } else {
-        read = static_cast<size_t>(result);
-      }
-    }
-#if defined(__ANDROID__)
-    if (read == 0 && count != 0 && file->error) {
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
-                          "fread returned zero size=%llu count=%llu errno=%d",
-                          static_cast<unsigned long long>(size),
-                          static_cast<unsigned long long>(count), errno);
-    }
-#endif
-    return set_result(read / size);
-  }
-  if (name == "fputc") {
-    GuestFileState *file = guest_file(cpu.ReadX(1));
-    if (file == nullptr)
-      return set_result(static_cast<uint64_t>(-1LL));
-    if (file->virtual_file) {
-      file->error = true;
-      return set_result(static_cast<uint64_t>(-1LL));
-    }
-    const unsigned char byte = static_cast<unsigned char>(cpu.ReadX(0));
-    const int result = file->stream != nullptr ? std::fputc(byte, file->stream)
-                                               : ::write(file->fd, &byte, 1);
-    return set_result(result < 0 ? static_cast<uint64_t>(-1LL)
-                                 : static_cast<uint64_t>(byte));
-  }
-  if (name == "fputs") {
-    GuestFileState *file = guest_file(cpu.ReadX(1));
-    const std::string value = read_string(cpu.ReadX(0));
-    if (file == nullptr)
-      return set_result(static_cast<uint64_t>(-1LL));
-    if (file->virtual_file) {
-      file->error = true;
-      return set_result(static_cast<uint64_t>(-1LL));
-    }
-    const ssize_t written =
-        file->stream != nullptr
-            ? static_cast<ssize_t>(std::fputs(value.c_str(), file->stream)) < 0
-                  ? -1
-                  : static_cast<ssize_t>(value.size())
-            : ::write(file->fd, value.data(), value.size());
-    return set_result(written < 0 ? static_cast<uint64_t>(-1LL)
-                                  : static_cast<uint64_t>(written));
-  }
-  if (name == "fflush") {
-    const uint64_t address = cpu.ReadX(0);
-    if (address != 0 && guest_file(address) == nullptr) {
-      return set_result(static_cast<uint64_t>(-1LL));
-    }
-    GuestFileState *file = address == 0 ? nullptr : guest_file(address);
-    return set_result(file != nullptr && file->stream != nullptr
-                          ? static_cast<uint64_t>(std::fflush(file->stream))
-                          : 0);
-  }
-  if (name == "popen") {
-    const std::string command = read_string(cpu.ReadX(0));
-    const std::string mode = read_string(cpu.ReadX(1));
-    FILE *stream = ::popen(command.c_str(), mode.c_str());
-    if (stream == nullptr) {
-      set_syscall_error(errno == 0 ? EIO : errno);
-      return true;
-    }
-    auto file = std::make_unique<GuestFileState>();
-    file->fd = ::fileno(stream);
-    file->stream = stream;
-    file->close_with_pclose = true;
-    std::lock_guard<std::mutex> lock(file_mutex_);
-    const uint64_t handle = next_file_handle_++;
-    guest_files_[handle] = std::move(file);
-    return set_result(handle);
-  }
-  if (name == "pclose") {
-    const uint64_t handle = cpu.ReadX(0);
-    GuestFileState *file = guest_file(handle);
-    if (file == nullptr || file->stream == nullptr) {
-      return set_result(static_cast<uint64_t>(-1LL));
-    }
-    const int status = ::pclose(file->stream);
-    std::lock_guard<std::mutex> lock(file_mutex_);
-    guest_files_.erase(handle);
-    return set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "snprintf" || name == "__snprintf_chk") {
-    const uint64_t format_address =
-        name == "snprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
-    const unsigned first_gp = name == "snprintf" ? 3 : 5;
-    std::string formatted;
-    uint64_t result = 0;
-    if (!format_from_registers(format_address, first_gp, &formatted) ||
-        !store_formatted(cpu.ReadX(0), cpu.ReadX(1), true, formatted,
-                         &result)) {
-      return false;
-    }
-    return set_result(result);
-  }
-  if (name == "vsnprintf" || name == "__vsnprintf_chk") {
-    const uint64_t format_address =
-        name == "vsnprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
-    const uint64_t va_list_address =
-        name == "vsnprintf" ? cpu.ReadX(3) : cpu.ReadX(5);
-    std::string formatted;
-    uint64_t result = 0;
-    if (!format_from_va_list(format_address, va_list_address, &formatted) ||
-        !store_formatted(cpu.ReadX(0), cpu.ReadX(1), true, formatted,
-                         &result)) {
-      return false;
-    }
-    return set_result(result);
-  }
-  if (name == "sprintf" || name == "__sprintf_chk") {
-    const uint64_t format_address =
-        name == "sprintf" ? cpu.ReadX(1) : cpu.ReadX(3);
-    const unsigned first_gp = name == "sprintf" ? 2 : 4;
-    std::string formatted;
-    uint64_t result = 0;
-    if (!format_from_registers(format_address, first_gp, &formatted) ||
-        !store_formatted(cpu.ReadX(0), 0, false, formatted, &result)) {
-      return false;
-    }
-    return set_result(result);
-  }
-  if (name == "vsprintf" || name == "__vsprintf_chk") {
-    const uint64_t format_address =
-        name == "vsprintf" ? cpu.ReadX(1) : cpu.ReadX(3);
-    const uint64_t va_list_address =
-        name == "vsprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
-    std::string formatted;
-    uint64_t result = 0;
-    if (!format_from_va_list(format_address, va_list_address, &formatted) ||
-        !store_formatted(cpu.ReadX(0), 0, false, formatted, &result)) {
-      return false;
-    }
-    return set_result(result);
-  }
-  if (name == "fprintf") {
-    std::string formatted;
-    if (!format_from_registers(cpu.ReadX(1), 2, &formatted))
-      return false;
-    GuestFileState *file = guest_file(cpu.ReadX(0));
-    if (file == nullptr)
-      return set_result(static_cast<uint64_t>(-1LL));
-    if (file->virtual_file || file->fd < 0) {
-      return set_result(static_cast<uint64_t>(-1LL));
-    }
-    const ssize_t written =
-        ::write(file->fd, formatted.data(), formatted.size());
-    return set_result(written < 0 ? static_cast<uint64_t>(-1LL)
-                                  : static_cast<uint64_t>(written));
-  }
-  if (name == "dprintf") {
-    std::string formatted;
-    if (!format_from_registers(cpu.ReadX(1), 2, &formatted))
-      return false;
-    GuestSyscallDispatcher::Arguments arguments{
-        cpu.ReadX(0), 0, formatted.size(), 0, 0, 0};
-    const uint64_t scratch = AllocateGuest(formatted.size() + 1, 16, error);
-    if (scratch == 0)
-      return false;
-    address_space_.Write(scratch, formatted.c_str(), formatted.size() + 1);
-    arguments[1] = scratch;
-    return dispatch_guest_syscall(guest_syscall_numbers::kWrite, arguments,
-                                  true);
-  }
-  if (name == "vfprintf") {
-    std::string formatted;
-    if (!format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted)) {
-      return false;
-    }
-    GuestFileState *file = guest_file(cpu.ReadX(0));
-    if (file == nullptr)
-      return set_result(static_cast<uint64_t>(-1LL));
-    if (file->virtual_file || file->fd < 0) {
-      return set_result(static_cast<uint64_t>(-1LL));
-    }
-    const ssize_t written =
-        ::write(file->fd, formatted.data(), formatted.size());
-    return set_result(written < 0 ? static_cast<uint64_t>(-1LL)
-                                  : static_cast<uint64_t>(written));
-  }
-  if (name == "vasprintf") {
-    std::string formatted;
-    if (!format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted)) {
-      return false;
-    }
-    const uint64_t output_address = cpu.ReadX(0);
-    if (output_address == 0)
-      return set_syscall_error(EFAULT);
-    const uint64_t output = AllocateGuest(formatted.size() + 1, 16, error);
-    if (output == 0) {
-      return set_syscall_error(ENOMEM);
-    }
-    if (!address_space_.Write(output, formatted.c_str(),
-                              formatted.size() + 1)) {
-      ReleaseGuestAllocation(output);
-      return set_syscall_error(EFAULT);
-    }
-    if (!address_space_.WriteU64(output_address, output)) {
-      ReleaseGuestAllocation(output);
-      return set_syscall_error(EFAULT);
-    }
-    return set_result(static_cast<uint64_t>(
-        std::min<size_t>(formatted.size(), static_cast<size_t>(INT_MAX))));
-  }
-  if (name == "pthread_key_create") {
-    const uint64_t key_out = cpu.ReadX(0);
-    const uint64_t destructor = cpu.ReadX(1);
-    uint32_t key = 0;
-    {
-      std::lock_guard<std::mutex> lock(pthread_key_mutex_);
-      key = next_pthread_key_++;
-      if (destructor != 0)
-        pthread_key_destructors_[key] = destructor;
-    }
-    if (!address_space_.WriteU32(key_out, key)) {
-      if (error != nullptr)
-        *error = "nativevm: pthread key output fault";
-      return false;
-    }
-    return set_result(0);
-  }
-  if (name == "pthread_key_delete") {
-    std::lock_guard<std::mutex> lock(pthread_key_mutex_);
-    pthread_key_destructors_.erase(static_cast<uint32_t>(cpu.ReadX(0)));
-    return set_result(0);
-  }
-  if (name == "pthread_setspecific") {
-    threads_->SetSpecific(current_thread, static_cast<uint32_t>(cpu.ReadX(0)),
-                          cpu.ReadX(1));
-    return set_result(0);
-  }
-  if (name == "pthread_getspecific") {
-    return set_result(threads_->GetSpecific(
-        current_thread, static_cast<uint32_t>(cpu.ReadX(0))));
-  }
-  if (name == "pthread_once") {
-    return set_result(static_cast<uint64_t>(
-        threads_->Once(cpu.ReadX(0), cpu.ReadX(1), current_thread, error)));
-  }
-  if (name == "pthread_attr_init") {
-    return set_result(
-        static_cast<uint64_t>(threads_->ThreadAttrInit(cpu.ReadX(0))));
-  }
-  if (name == "pthread_attr_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->ThreadAttrDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_attr_getdetachstate") {
-    int state = 0;
-    const int status = threads_->ThreadAttrGetDetachState(cpu.ReadX(0), &state);
-    return status == 0
-               ? set_result(
-                     address_space_.WriteU32(cpu.ReadX(1), state) ? 0 : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_attr_setdetachstate") {
-    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetDetachState(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_attr_getstacksize") {
-    uint64_t size = 0;
-    const int status = threads_->ThreadAttrGetStackSize(cpu.ReadX(0), &size);
-    return status == 0
-               ? set_result(
-                     address_space_.WriteU64(cpu.ReadX(1), size) ? 0 : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_attr_setstacksize") {
-    return set_result(static_cast<uint64_t>(
-        threads_->ThreadAttrSetStackSize(cpu.ReadX(0), cpu.ReadX(1))));
-  }
-  if (name == "pthread_attr_getstack") {
-    uint64_t base = 0;
-    uint64_t size = 0;
-    const int status = threads_->ThreadAttrGetStack(cpu.ReadX(0), &base, &size);
-    if (status != 0)
-      return set_result(static_cast<uint64_t>(status));
-    if (!address_space_.WriteU64(cpu.ReadX(1), base) ||
-        !address_space_.WriteU64(cpu.ReadX(2), size)) {
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_result(0);
-  }
-  if (name == "pthread_attr_setstack") {
-    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetStack(
-        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2))));
-  }
-  if (name == "pthread_attr_getguardsize") {
-    uint64_t size = 0;
-    const int status = threads_->ThreadAttrGetGuardSize(cpu.ReadX(0), &size);
-    return status == 0
-               ? set_result(
-                     address_space_.WriteU64(cpu.ReadX(1), size) ? 0 : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_attr_setguardsize") {
-    return set_result(static_cast<uint64_t>(
-        threads_->ThreadAttrSetGuardSize(cpu.ReadX(0), cpu.ReadX(1))));
-  }
-  if (name == "pthread_attr_getschedpolicy") {
-    int policy = 0;
-    const int status =
-        threads_->ThreadAttrGetSchedPolicy(cpu.ReadX(0), &policy);
-    return status == 0
-               ? set_result(
-                     address_space_.WriteU32(cpu.ReadX(1), policy) ? 0 : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_attr_setschedpolicy") {
-    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetSchedPolicy(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_attr_getschedparam") {
-    int priority = 0;
-    const int status =
-        threads_->ThreadAttrGetSchedPriority(cpu.ReadX(0), &priority);
-    return status == 0
-               ? set_result(address_space_.WriteU32(cpu.ReadX(1), priority)
-                                ? 0
-                                : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_attr_setschedparam") {
-    uint32_t priority = 0;
-    if (!address_space_.ReadU32(cpu.ReadX(1), &priority)) {
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_result(
-        static_cast<uint64_t>(threads_->ThreadAttrSetSchedPriority(
-            cpu.ReadX(0), static_cast<int>(priority))));
-  }
-  if (name == "pthread_attr_getinheritsched") {
-    int inherit = 0;
-    const int status =
-        threads_->ThreadAttrGetInheritSched(cpu.ReadX(0), &inherit);
-    return status == 0
-               ? set_result(address_space_.WriteU32(cpu.ReadX(1), inherit)
-                                ? 0
-                                : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_attr_setinheritsched") {
-    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetInheritSched(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_attr_getscope") {
-    int scope = 0;
-    const int status = threads_->ThreadAttrGetScope(cpu.ReadX(0), &scope);
-    return status == 0
-               ? set_result(
-                     address_space_.WriteU32(cpu.ReadX(1), scope) ? 0 : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_attr_setscope") {
-    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetScope(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_mutexattr_init") {
-    return set_result(
-        static_cast<uint64_t>(threads_->MutexAttrInit(cpu.ReadX(0))));
-  }
-  if (name == "pthread_mutexattr_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->MutexAttrDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_mutexattr_gettype") {
-    int type = 0;
-    const int status = threads_->MutexAttrGetType(cpu.ReadX(0), &type);
-    if (status == 0 && !address_space_.WriteU32(cpu.ReadX(1), type)) {
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_mutexattr_settype") {
-    return set_result(static_cast<uint64_t>(threads_->MutexAttrSetType(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_mutexattr_getpshared") {
-    int pshared = 0;
-    const int status = threads_->MutexAttrGetPshared(cpu.ReadX(0), &pshared);
-    if (status == 0 && !address_space_.WriteU32(cpu.ReadX(1), pshared)) {
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_mutexattr_setpshared") {
-    return set_result(static_cast<uint64_t>(threads_->MutexAttrSetPshared(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_mutexattr_getprotocol") {
-    int protocol = 0;
-    const int status = threads_->MutexAttrGetProtocol(cpu.ReadX(0), &protocol);
-    if (status == 0 && !address_space_.WriteU32(cpu.ReadX(1), protocol)) {
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_mutexattr_setprotocol") {
-    return set_result(static_cast<uint64_t>(threads_->MutexAttrSetProtocol(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_mutex_init") {
-    int type = 0;
-    int protocol = 0;
-    if (cpu.ReadX(1) != 0) {
-      if (threads_->MutexAttrGetType(cpu.ReadX(1), &type) != 0) {
-        uint32_t guest_type = 0;
-        if (address_space_.ReadU32(cpu.ReadX(1), &guest_type)) {
-          type = static_cast<int>(guest_type);
-        }
-      }
-      threads_->MutexAttrGetProtocol(cpu.ReadX(1), &protocol);
-    }
-    return set_result(static_cast<uint64_t>(
-        threads_->MutexInit(cpu.ReadX(0), type, false, protocol)));
-  }
-  if (name == "pthread_mutex_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->MutexDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_mutex_lock") {
-    return set_cancelable_result(
-        threads_->MutexLock(cpu.ReadX(0), current_thread));
-  }
-  if (name == "pthread_mutex_trylock") {
-    return set_result(static_cast<uint64_t>(
-        threads_->MutexTryLock(cpu.ReadX(0), current_thread)));
-  }
-  if (name == "pthread_mutex_timedlock") {
-    return set_cancelable_result(threads_->MutexTimedLock(
-        cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1))));
-  }
-  if (name == "pthread_mutex_timedlock_monotonic_np") {
-    return set_cancelable_result(
-        threads_->MutexTimedLock(cpu.ReadX(0), current_thread,
-                                 read_deadline_for_clock(cpu.ReadX(1), 1)));
-  }
-  if (name == "pthread_mutex_clocklock") {
-    return set_cancelable_result(threads_->MutexTimedLock(
-        cpu.ReadX(0), current_thread,
-        read_deadline_for_clock(cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_mutex_unlock") {
-    return set_result(static_cast<uint64_t>(
-        threads_->MutexUnlock(cpu.ReadX(0), current_thread)));
-  }
-  if (name == "pthread_cond_init") {
-    int clock_id = 0;
-    if (cpu.ReadX(1) != 0) {
-      threads_->CondAttrGetClock(cpu.ReadX(1), &clock_id);
-    }
-    return set_result(
-        static_cast<uint64_t>(threads_->CondInit(cpu.ReadX(0), clock_id)));
-  }
-  if (name == "pthread_cond_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->CondDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_condattr_init") {
-    return set_result(
-        static_cast<uint64_t>(threads_->CondAttrInit(cpu.ReadX(0))));
-  }
-  if (name == "pthread_condattr_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->CondAttrDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_condattr_getclock") {
-    int clock_id = 0;
-    const int status = threads_->CondAttrGetClock(cpu.ReadX(0), &clock_id);
-    return status == 0
-               ? set_result(address_space_.WriteU32(cpu.ReadX(1), clock_id)
-                                ? 0
-                                : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_condattr_setclock") {
-    return set_result(static_cast<uint64_t>(threads_->CondAttrSetClock(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_condattr_getpshared") {
-    int pshared = 0;
-    const int status = threads_->CondAttrGetPshared(cpu.ReadX(0), &pshared);
-    return status == 0
-               ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
-                                ? 0
-                                : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_condattr_setpshared") {
-    return set_result(static_cast<uint64_t>(threads_->CondAttrSetPshared(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_cond_wait") {
-    return set_cancelable_result(
-        threads_->CondWait(cpu.ReadX(0), cpu.ReadX(1), current_thread));
-  }
-  if (name == "pthread_cond_timedwait") {
-    int clock_id = 0;
-    threads_->CondGetClock(cpu.ReadX(0), &clock_id);
-    return set_cancelable_result(threads_->CondTimedWait(
-        cpu.ReadX(0), cpu.ReadX(1), current_thread,
-        read_deadline_for_clock(cpu.ReadX(2), clock_id)));
-  }
-  if (name == "pthread_cond_timedwait_monotonic_np") {
-    return set_cancelable_result(
-        threads_->CondTimedWait(cpu.ReadX(0), cpu.ReadX(1), current_thread,
-                                read_deadline_for_clock(cpu.ReadX(2), 1)));
-  }
-  if (name == "pthread_cond_clockwait") {
-    return set_cancelable_result(threads_->CondTimedWait(
-        cpu.ReadX(0), cpu.ReadX(1), current_thread,
-        read_deadline_for_clock(cpu.ReadX(3), static_cast<int>(cpu.ReadX(2)))));
-  }
-  if (name == "pthread_cond_signal") {
-    return set_result(
-        static_cast<uint64_t>(threads_->CondSignal(cpu.ReadX(0))));
-  }
-  if (name == "pthread_cond_broadcast") {
-    return set_result(
-        static_cast<uint64_t>(threads_->CondBroadcast(cpu.ReadX(0))));
-  }
-  if (name == "pthread_rwlock_init") {
-    return set_result(
-        static_cast<uint64_t>(threads_->RwLockInit(cpu.ReadX(0))));
-  }
-  if (name == "pthread_rwlock_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->RwLockDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_rwlock_rdlock") {
-    return set_cancelable_result(
-        threads_->RwLockReadLock(cpu.ReadX(0), current_thread));
-  }
-  if (name == "pthread_rwlock_timedrdlock") {
-    return set_cancelable_result(threads_->RwLockTimedReadLock(
-        cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1))));
-  }
-  if (name == "pthread_rwlock_timedrdlock_monotonic_np") {
-    return set_cancelable_result(threads_->RwLockTimedReadLock(
-        cpu.ReadX(0), current_thread,
-        read_deadline_for_clock(cpu.ReadX(1), 1)));
-  }
-  if (name == "pthread_rwlock_clockrdlock") {
-    return set_cancelable_result(threads_->RwLockTimedReadLock(
-        cpu.ReadX(0), current_thread,
-        read_deadline_for_clock(cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_rwlock_tryrdlock") {
-    return set_result(static_cast<uint64_t>(
-        threads_->RwLockTryReadLock(cpu.ReadX(0), current_thread)));
-  }
-  if (name == "pthread_rwlock_wrlock") {
-    return set_cancelable_result(
-        threads_->RwLockWriteLock(cpu.ReadX(0), current_thread));
-  }
-  if (name == "pthread_rwlock_timedwrlock") {
-    return set_cancelable_result(threads_->RwLockTimedWriteLock(
-        cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1))));
-  }
-  if (name == "pthread_rwlock_timedwrlock_monotonic_np") {
-    return set_cancelable_result(threads_->RwLockTimedWriteLock(
-        cpu.ReadX(0), current_thread,
-        read_deadline_for_clock(cpu.ReadX(1), 1)));
-  }
-  if (name == "pthread_rwlock_clockwrlock") {
-    return set_cancelable_result(threads_->RwLockTimedWriteLock(
-        cpu.ReadX(0), current_thread,
-        read_deadline_for_clock(cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_rwlock_trywrlock") {
-    return set_result(static_cast<uint64_t>(
-        threads_->RwLockTryWriteLock(cpu.ReadX(0), current_thread)));
-  }
-  if (name == "pthread_rwlock_unlock") {
-    return set_result(static_cast<uint64_t>(
-        threads_->RwLockUnlock(cpu.ReadX(0), current_thread)));
-  }
-  if (name == "pthread_rwlockattr_init") {
-    return set_result(
-        static_cast<uint64_t>(threads_->RwLockAttrInit(cpu.ReadX(0))));
-  }
-  if (name == "pthread_rwlockattr_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->RwLockAttrDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_rwlockattr_getpshared") {
-    int pshared = 0;
-    const int status = threads_->RwLockAttrGetPshared(cpu.ReadX(0), &pshared);
-    return status == 0
-               ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
-                                ? 0
-                                : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_rwlockattr_setpshared") {
-    return set_result(static_cast<uint64_t>(threads_->RwLockAttrSetPshared(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_rwlockattr_getkind_np") {
-    int kind = 0;
-    const int status = threads_->RwLockAttrGetKind(cpu.ReadX(0), &kind);
-    return status == 0
-               ? set_result(
-                     address_space_.WriteU32(cpu.ReadX(1), kind) ? 0 : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_rwlockattr_setkind_np") {
-    return set_result(static_cast<uint64_t>(threads_->RwLockAttrSetKind(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_barrier_init") {
-    return set_result(static_cast<uint64_t>(threads_->BarrierInit(
-        cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(2)))));
-  }
-  if (name == "pthread_barrier_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->BarrierDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_barrier_wait") {
-    return set_cancelable_result(
-        threads_->BarrierWait(cpu.ReadX(0), current_thread));
-  }
-  if (name == "pthread_barrierattr_init") {
-    return set_result(
-        static_cast<uint64_t>(threads_->BarrierAttrInit(cpu.ReadX(0))));
-  }
-  if (name == "pthread_barrierattr_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->BarrierAttrDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_barrierattr_getpshared") {
-    int pshared = 0;
-    const int status = threads_->BarrierAttrGetPshared(cpu.ReadX(0), &pshared);
-    return status == 0
-               ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
-                                ? 0
-                                : EFAULT)
-               : set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_barrierattr_setpshared") {
-    return set_result(static_cast<uint64_t>(threads_->BarrierAttrSetPshared(
-        cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_spin_init") {
-    return set_result(static_cast<uint64_t>(threads_->SpinInit(cpu.ReadX(0))));
-  }
-  if (name == "pthread_spin_destroy") {
-    return set_result(
-        static_cast<uint64_t>(threads_->SpinDestroy(cpu.ReadX(0))));
-  }
-  if (name == "pthread_spin_lock") {
-    return set_result(static_cast<uint64_t>(threads_->SpinLock(cpu.ReadX(0))));
-  }
-  if (name == "pthread_spin_trylock") {
-    return set_result(
-        static_cast<uint64_t>(threads_->SpinTryLock(cpu.ReadX(0))));
-  }
-  if (name == "pthread_spin_unlock") {
-    return set_result(
-        static_cast<uint64_t>(threads_->SpinUnlock(cpu.ReadX(0))));
-  }
-  if (name == "__futex_wait") {
-    const uint64_t timeout = cpu.ReadX(2);
-    return set_negative_result(threads_->FutexWait(
-        cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(1)), current_thread,
-        timeout == 0 ? std::chrono::system_clock::time_point::max()
-                     : read_deadline(timeout),
-        timeout != 0));
-  }
-  if (name == "__futex_wait_ex") {
-    const uint64_t timeout = cpu.ReadX(4);
-    return set_negative_result(threads_->FutexWait(
-        cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(2)), current_thread,
-        timeout == 0 ? std::chrono::system_clock::time_point::max()
-                     : read_deadline(timeout),
-        timeout != 0));
-  }
-  if (name == "__futex_wake") {
-    if (cpu.ReadX(0) == 0)
-      return set_negative_result(EINVAL);
-    return set_result(static_cast<uint64_t>(threads_->FutexWake(
-        cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(1)))));
-  }
-  if (name == "__futex_wake_ex") {
-    if (cpu.ReadX(0) == 0)
-      return set_negative_result(EINVAL);
-    return set_result(static_cast<uint64_t>(threads_->FutexWake(
-        cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(2)))));
-  }
-  if (name == "__futex_requeue") {
-    if (cpu.ReadX(0) == 0 || cpu.ReadX(1) == 0) {
-      return set_negative_result(EINVAL);
-    }
-    return set_result(static_cast<uint64_t>(threads_->FutexRequeue(
-        cpu.ReadX(0), cpu.ReadX(1), static_cast<unsigned>(cpu.ReadX(2)),
-        static_cast<unsigned>(cpu.ReadX(3)))));
-  }
-  if (name == "getpagesize") {
-    return set_result(syscalls_->guest_page_size());
-  }
-#if defined(__ANDROID__)
-  if (name == "ALooper_prepare") {
-    return set_result(reinterpret_cast<uint64_t>(
-        ALooper_prepare(static_cast<int>(cpu.ReadX(0)))));
-  }
-  if (name == "ALooper_acquire") {
-    ALooper_acquire(reinterpret_cast<ALooper *>(cpu.ReadX(0)));
-    return set_result(0);
-  }
-  if (name == "ALooper_release") {
-    ALooper_release(reinterpret_cast<ALooper *>(cpu.ReadX(0)));
-    return set_result(0);
-  }
-  if (name == "ALooper_addFd") {
-    return set_result(static_cast<uint64_t>(ALooper_addFd(
-        reinterpret_cast<ALooper *>(cpu.ReadX(0)),
-        static_cast<int>(cpu.ReadX(1)), static_cast<int>(cpu.ReadX(2)),
-        static_cast<int>(cpu.ReadX(3)),
-        reinterpret_cast<ALooper_callbackFunc>(cpu.ReadX(4)),
-        reinterpret_cast<void *>(cpu.ReadX(5)))));
-  }
-  if (name == "ALooper_removeFd") {
-    return set_result(static_cast<uint64_t>(
-        ALooper_removeFd(reinterpret_cast<ALooper *>(cpu.ReadX(0)),
-                         static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "android_fdsan_exchange_owner_tag") {
-    if (android_fdsan_exchange_owner_tag != nullptr) {
-      android_fdsan_exchange_owner_tag(static_cast<int>(cpu.ReadX(0)),
-                                       cpu.ReadX(1), cpu.ReadX(2));
-    }
-    return set_result(0);
-  }
-  if (name == "__ctype_get_mb_cur_max") {
-    return set_result(__ctype_get_mb_cur_max());
-  }
-  if (name == "__FD_SET_chk" || name == "__FD_CLR_chk" ||
-      name == "__FD_ISSET_chk") {
-    const int fd = static_cast<int>(cpu.ReadX(0));
-    const uint64_t set = cpu.ReadX(1);
-    const size_t set_size = static_cast<size_t>(cpu.ReadX(2));
-    if (fd < 0 || static_cast<size_t>(fd) >= set_size * 8 ||
-        (name == "__FD_ISSET_chk"
-             ? !address_space_.IsReadable(set, set_size)
-             : !address_space_.IsWritable(set, set_size))) {
-      return set_syscall_error(EINVAL);
-    }
-    uint8_t byte = 0;
-    if (!address_space_.ReadU8(set + static_cast<size_t>(fd) / 8, &byte)) {
-      return set_syscall_error(EFAULT);
-    }
-    const uint8_t mask = static_cast<uint8_t>(1u << (fd & 7));
-    if (name == "__FD_ISSET_chk")
-      return set_result((byte & mask) != 0);
-    const uint8_t value = name == "__FD_SET_chk"
-                              ? static_cast<uint8_t>(byte | mask)
-                              : static_cast<uint8_t>(byte & ~mask);
-    return address_space_.WriteU8(set + static_cast<size_t>(fd) / 8, value)
-               ? set_result(0)
-               : set_syscall_error(EFAULT);
-  }
-#endif
-  if (name == "sleep") {
-    return set_result(::sleep(static_cast<unsigned int>(cpu.ReadX(0))));
-  }
-  if (name == "srandom") {
-    ::srandom(static_cast<unsigned int>(cpu.ReadX(0)));
-    return set_result(0);
-  }
-  if (name == "random") {
-    return set_result(static_cast<uint32_t>(::random()));
-  }
-  if (name == "time") {
-    const time_t value = ::time(nullptr);
-    if (cpu.ReadX(0) != 0) {
-      address_space_.WriteU64(cpu.ReadX(0), static_cast<uint64_t>(value));
-    }
-    return set_result(static_cast<uint64_t>(value));
-  }
-  if (name == "localtime") {
-    const time_t value = static_cast<time_t>(cpu.ReadX(0));
-    struct tm host {};
-    if (::localtime_r(&value, &host) == nullptr)
-      return set_result(0);
-    const uint64_t output = AllocateGuest(56, 8, error);
-    if (output == 0)
-      return false;
-    address_space_.WriteU32(output, static_cast<uint32_t>(host.tm_sec));
-    address_space_.WriteU32(output + 4, static_cast<uint32_t>(host.tm_min));
-    address_space_.WriteU32(output + 8, static_cast<uint32_t>(host.tm_hour));
-    address_space_.WriteU32(output + 12, static_cast<uint32_t>(host.tm_mday));
-    address_space_.WriteU32(output + 16, static_cast<uint32_t>(host.tm_mon));
-    address_space_.WriteU32(output + 20, static_cast<uint32_t>(host.tm_year));
-    address_space_.WriteU32(output + 24, static_cast<uint32_t>(host.tm_wday));
-    address_space_.WriteU32(output + 28, static_cast<uint32_t>(host.tm_yday));
-    address_space_.WriteU32(output + 32, static_cast<uint32_t>(host.tm_isdst));
-    address_space_.WriteU64(output + 40, 0);
-    address_space_.WriteU64(output + 48, 0);
-    return set_result(output);
-  }
-  if (name == "strftime") {
-    const uint64_t output = cpu.ReadX(0);
-    const size_t capacity = static_cast<size_t>(cpu.ReadX(1));
-    const std::string format = read_string(cpu.ReadX(2));
-    struct tm guest_tm {};
-    uint32_t field = 0;
-    address_space_.ReadU32(cpu.ReadX(3), &field);
-    guest_tm.tm_sec = static_cast<int>(field);
-    address_space_.ReadU32(cpu.ReadX(3) + 4, &field);
-    guest_tm.tm_min = static_cast<int>(field);
-    address_space_.ReadU32(cpu.ReadX(3) + 8, &field);
-    guest_tm.tm_hour = static_cast<int>(field);
-    address_space_.ReadU32(cpu.ReadX(3) + 12, &field);
-    guest_tm.tm_mday = static_cast<int>(field);
-    address_space_.ReadU32(cpu.ReadX(3) + 16, &field);
-    guest_tm.tm_mon = static_cast<int>(field);
-    address_space_.ReadU32(cpu.ReadX(3) + 20, &field);
-    guest_tm.tm_year = static_cast<int>(field);
-    address_space_.ReadU32(cpu.ReadX(3) + 24, &field);
-    guest_tm.tm_wday = static_cast<int>(field);
-    address_space_.ReadU32(cpu.ReadX(3) + 28, &field);
-    guest_tm.tm_yday = static_cast<int>(field);
-    address_space_.ReadU32(cpu.ReadX(3) + 32, &field);
-    guest_tm.tm_isdst = static_cast<int>(field);
-    std::vector<char> buffer(capacity + 1, '\0');
-    const size_t result =
-        capacity == 0
-            ? 0
-            : std::strftime(buffer.data(), capacity, format.c_str(), &guest_tm);
-    if (result != 0 &&
-        !address_space_.Write(output, buffer.data(), result + 1)) {
-      return set_result(0);
-    }
-    return set_result(result);
-  }
-  if (name == "setjmp") {
-    return set_result(0);
-  }
-  if (name == "sysconf") {
-    constexpr uint64_t kScProcessorsConf = 96;
-    constexpr uint64_t kScProcessorsOnline = 97;
-    constexpr uint64_t kScPageSize = 39;
-    constexpr uint64_t kScPhysicalPages = 98;
-    constexpr uint64_t kScAvailablePages = 99;
-    const uint64_t key = cpu.ReadX(0);
-    if (key == kScPageSize)
-      return set_result(syscalls_->guest_page_size());
-    if (key == kScProcessorsConf || key == kScProcessorsOnline) {
-      return set_result(std::max(1u, std::thread::hardware_concurrency()));
-    }
-    if (key == kScPhysicalPages || key == kScAvailablePages) {
-#if defined(_SC_AVPHYS_PAGES)
-      const long pages = ::sysconf(key == kScPhysicalPages ? _SC_PHYS_PAGES
-                                                           : _SC_AVPHYS_PAGES);
-#else
-      const long pages =
-          key == kScPhysicalPages ? ::sysconf(_SC_PHYS_PAGES) : -1;
-#endif
-      return pages < 0 ? set_syscall_error(errno) : set_result(pages);
-    }
-    return set_syscall_error(EINVAL);
-  }
-  if (name == "read" || name == "__read_chk" || name == "write" ||
-      name == "__write_chk" || name == "close" || name == "lseek" ||
-      name == "pread" || name == "pwrite" || name == "fstat" ||
-      name == "mmap" || name == "mmap64" || name == "munmap" ||
-      name == "mprotect" || name == "msync" || name == "fcntl" ||
-      name == "ioctl" || name == "dup" || name == "pipe" || name == "pipe2" ||
-      name == "socket" || name == "socketpair" || name == "shutdown" ||
-      name == "clock_gettime" || name == "getrandom" ||
-      name == "gettimeofday" || name == "nanosleep" || name == "memfd_create" ||
-      name == "ftruncate" || name == "sched_yield" || name == "uname" ||
-      name == "getppid" || name == "getuid" || name == "geteuid" ||
-      name == "getgid" || name == "getegid" || name == "prctl" ||
-      name == "ptrace") {
-    GuestSyscallDispatcher::Arguments arguments{};
-    for (size_t index = 0; index < arguments.size(); ++index) {
-      arguments[index] = cpu.ReadX(static_cast<int>(index));
-    }
-    uint64_t number = 0;
-    if (name == "read" || name == "__read_chk") {
-      number = guest_syscall_numbers::kRead;
-    }
-    if (name == "write" || name == "__write_chk") {
-      number = guest_syscall_numbers::kWrite;
-    }
-    if (name == "close")
-      number = guest_syscall_numbers::kClose;
-    if (name == "lseek")
-      number = guest_syscall_numbers::kLseek;
-    if (name == "pread")
-      number = guest_syscall_numbers::kPread;
-    if (name == "pwrite")
-      number = guest_syscall_numbers::kPwrite;
-    if (name == "fstat")
-      number = guest_syscall_numbers::kFstat;
-    if (name == "mmap" || name == "mmap64") {
-      number = guest_syscall_numbers::kMmap;
-    }
-    if (name == "munmap")
-      number = guest_syscall_numbers::kMunmap;
-    if (name == "mprotect")
-      number = guest_syscall_numbers::kMprotect;
-    if (name == "msync")
-      number = guest_syscall_numbers::kMsync;
-    if (name == "fcntl")
-      number = guest_syscall_numbers::kFcntl;
-    if (name == "ioctl")
-      number = guest_syscall_numbers::kIoctl;
-    if (name == "dup")
-      number = guest_syscall_numbers::kDup;
-    if (name == "pipe" || name == "pipe2") {
-      number = guest_syscall_numbers::kPipe2;
-      if (name == "pipe")
-        arguments[1] = 0;
-    }
-    if (name == "socket")
-      number = guest_syscall_numbers::kSocket;
-    if (name == "socketpair") {
-      number = guest_syscall_numbers::kSocketPair;
-    }
-    if (name == "shutdown")
-      number = guest_syscall_numbers::kShutdown;
-    if (name == "clock_gettime") {
-      number = guest_syscall_numbers::kClockGettime;
-    }
-    if (name == "gettimeofday") {
-      number = guest_syscall_numbers::kGettimeofday;
-    }
-    if (name == "nanosleep")
-      number = guest_syscall_numbers::kNanosleep;
-    if (name == "getrandom")
-      number = guest_syscall_numbers::kGetrandom;
-    if (name == "memfd_create") {
-      number = guest_syscall_numbers::kMemfdCreate;
-    }
-    if (name == "ftruncate")
-      number = guest_syscall_numbers::kFtruncate;
-    if (name == "sched_yield")
-      number = guest_syscall_numbers::kSchedYield;
-    if (name == "uname")
-      number = guest_syscall_numbers::kUname;
-    if (name == "getppid")
-      number = guest_syscall_numbers::kGetppid;
-    if (name == "getuid")
-      number = guest_syscall_numbers::kGetuid;
-    if (name == "geteuid")
-      number = guest_syscall_numbers::kGeteuid;
-    if (name == "getgid")
-      number = guest_syscall_numbers::kGetgid;
-    if (name == "getegid")
-      number = guest_syscall_numbers::kGetegid;
-    if (name == "prctl")
-      number = guest_syscall_numbers::kPrctl;
-    if (name == "ptrace")
-      number = guest_syscall_numbers::kPtrace;
-    return dispatch_guest_syscall(number, arguments, true);
-  }
-  if (name == "inotify_init" || name == "inotify_init1" ||
-      name == "inotify_add_watch" || name == "inotify_rm_watch") {
-    GuestSyscallDispatcher::Arguments arguments{};
-    for (size_t index = 0; index < arguments.size(); ++index) {
-      arguments[index] = cpu.ReadX(static_cast<int>(index));
-    }
-    if (name == "inotify_init" || name == "inotify_init1") {
-      return dispatch_guest_syscall(guest_syscall_numbers::kInotifyInit,
-                                    arguments, true);
-    }
-    if (name == "inotify_add_watch") {
-      return dispatch_guest_syscall(guest_syscall_numbers::kInotifyAddWatch,
-                                    arguments, true);
-    }
-    return dispatch_guest_syscall(guest_syscall_numbers::kInotifyRmWatch,
-                                  arguments, true);
-  }
-  if (name == "open" || name == "__open_2") {
-    GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
-                                                cpu.ReadX(0),
-                                                cpu.ReadX(1),
-                                                cpu.ReadX(2),
-                                                0,
-                                                0};
-    return dispatch_guest_syscall(guest_syscall_numbers::kOpenAt, arguments,
-                                  true);
-  }
-  if (name == "openat" || name == "fstatat" || name == "faccessat" ||
-      name == "readlinkat" || name == "mkdirat" || name == "unlinkat" ||
-      name == "__getcwd_chk" || name == "__readlinkat_chk") {
-    GuestSyscallDispatcher::Arguments arguments{};
-    for (size_t index = 0; index < arguments.size(); ++index) {
-      arguments[index] = cpu.ReadX(static_cast<int>(index));
-    }
-    uint64_t number = guest_syscall_numbers::kOpenAt;
-    if (name == "fstatat")
-      number = guest_syscall_numbers::kNewfstatat;
-    if (name == "faccessat")
-      number = guest_syscall_numbers::kFaccessAt;
-    if (name == "readlinkat" || name == "__readlinkat_chk") {
-      number = guest_syscall_numbers::kReadlinkAt;
-    }
-    if (name == "mkdirat")
-      number = guest_syscall_numbers::kMkdirAt;
-    if (name == "unlinkat")
-      number = guest_syscall_numbers::kUnlinkAt;
-    if (name == "__getcwd_chk") {
-      number = guest_syscall_numbers::kGetcwd;
-    }
-    return dispatch_guest_syscall(number, arguments, true);
-  }
-  if (name == "stat" || name == "lstat" || name == "lstat64") {
-    GuestSyscallDispatcher::Arguments arguments{
-        static_cast<uint64_t>(-100),
-        cpu.ReadX(0),
-        cpu.ReadX(1),
-        name == "lstat" || name == "lstat64" ? 0x100u : 0u,
-        0,
-        0};
-    return dispatch_guest_syscall(guest_syscall_numbers::kNewfstatat, arguments,
-                                  true);
-  }
-  if (name == "mkdir") {
-    const std::string path = read_string(cpu.ReadX(0));
-    return ::mkdir(path.c_str(), static_cast<mode_t>(cpu.ReadX(1))) == 0
-               ? set_result(0)
-               : set_syscall_error(errno);
-  }
-  if (name == "remove") {
-    const std::string path = read_string(cpu.ReadX(0));
-    return ::remove(path.c_str()) == 0 ? set_result(0)
-                                       : set_syscall_error(errno);
-  }
-  if (name == "readlink") {
-    const std::string path = read_string(cpu.ReadX(0));
-    const uint64_t output = cpu.ReadX(1);
-    const size_t capacity = static_cast<size_t>(cpu.ReadX(2));
-    if (!address_space_.IsWritable(output, capacity)) {
-      return set_syscall_error(EFAULT);
-    }
-    const ssize_t result =
-        ::readlink(path.c_str(), reinterpret_cast<char *>(output), capacity);
-    return result < 0 ? set_syscall_error(errno)
-                      : set_result(static_cast<uint64_t>(result));
-  }
-  if (name == "dup2") {
-    GuestSyscallDispatcher::Arguments arguments{
-        cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0, 0};
-    return dispatch_guest_syscall(guest_syscall_numbers::kDup3, arguments,
-                                  true);
-  }
-  if (name == "access") {
-    GuestSyscallDispatcher::Arguments arguments{
-        static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0};
-    return dispatch_guest_syscall(guest_syscall_numbers::kFaccessAt, arguments,
-                                  true);
-  }
-  if (name == "unlink") {
-    GuestSyscallDispatcher::Arguments arguments{
-        static_cast<uint64_t>(-100), cpu.ReadX(0), 0, 0, 0, 0};
-    return dispatch_guest_syscall(guest_syscall_numbers::kUnlinkAt, arguments,
-                                  true);
-  }
-  if (name == "syscall") {
-    GuestSyscallDispatcher::Arguments arguments{};
-    for (size_t index = 0; index < arguments.size(); ++index) {
-      arguments[index] = cpu.ReadX(static_cast<int>(index + 1));
-    }
-    return dispatch_guest_syscall(cpu.ReadX(0), arguments, true);
-  }
-  if (name == "pthread_create") {
-    const uint64_t thread_out = cpu.ReadX(0);
-    const uint64_t attr_address = cpu.ReadX(1);
-    const uint64_t start_routine = cpu.ReadX(2);
-    const uint64_t start_arg = cpu.ReadX(3);
-    GuestThreadAttributes attributes;
-    if (!read_thread_attributes(attr_address, &attributes)) {
-      return set_result(static_cast<uint64_t>(EINVAL));
-    }
-    std::string create_error;
-    GuestThread *thread = threads_->Create(attributes, &create_error);
-    if (thread == nullptr ||
-        !threads_->Start(thread, start_routine, {start_arg}, &create_error) ||
-        !address_space_.WriteU64(thread_out, thread->pthread_identity())) {
-      return set_result(static_cast<uint64_t>(EAGAIN));
-    }
-    if (attributes.detach_state != 0 &&
-        threads_->Detach(thread->tid(), &create_error) != 0) {
-      return set_result(static_cast<uint64_t>(EAGAIN));
-    }
-    return set_result(0);
-  }
-  if (name == "pthread_join") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    uint64_t joined_value = 0;
-    std::string join_error;
-    const int result =
-        threads_->Join(target->tid(), &joined_value, &join_error);
-    const uint64_t result_out = cpu.ReadX(1);
-    if (result == 0 && result_out != 0 &&
-        !address_space_.WriteU64(result_out, joined_value)) {
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_cancelable_result(result);
-  }
-  if (name == "pthread_detach") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    std::string detach_error;
-    return set_result(
-        static_cast<uint64_t>(threads_->Detach(target->tid(), &detach_error)));
-  }
-  if (name == "pthread_self") {
-    return set_result(
-        current_thread == nullptr ? 0 : current_thread->pthread_identity());
-  }
-  if (name == "pthread_equal") {
-    return set_result(cpu.ReadX(0) == cpu.ReadX(1) ? 1 : 0);
-  }
-  if (name == "pthread_getattr_np") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    GuestThreadAttributes attributes;
-    const int read_status = threads_->GetThreadAttributes(target, &attributes);
-    if (read_status != 0)
-      return set_result(static_cast<uint64_t>(read_status));
-    const uint64_t attr_out = cpu.ReadX(1);
-    int status = threads_->ThreadAttrInit(attr_out);
-    if (status == 0) {
-      status =
-          threads_->ThreadAttrSetDetachState(attr_out, attributes.detach_state);
-    }
-    if (status == 0) {
-      status = threads_->ThreadAttrSetStack(attr_out, attributes.stack_base,
-                                            attributes.stack_size);
-    }
-    if (status == 0) {
-      status =
-          threads_->ThreadAttrSetGuardSize(attr_out, attributes.guard_size);
-    }
-    if (status == 0) {
-      status =
-          threads_->ThreadAttrSetSchedPolicy(attr_out, attributes.sched_policy);
-    }
-    if (status == 0) {
-      status = threads_->ThreadAttrSetSchedPriority(attr_out,
-                                                    attributes.sched_priority);
-    }
-    if (status == 0) {
-      status = threads_->ThreadAttrSetInheritSched(attr_out,
-                                                   attributes.inherit_sched);
-    }
-    if (status == 0) {
-      status = threads_->ThreadAttrSetScope(attr_out, attributes.scope);
-    }
-    return set_result(static_cast<uint64_t>(status));
-  }
-  if (name == "pthread_gettid_np") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    return set_result(target == nullptr ? ESRCH : target->tid());
-  }
-  if (name == "pthread_setname_np") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    const std::string thread_name = read_string(cpu.ReadX(1));
-    return set_result(
-        static_cast<uint64_t>(threads_->SetThreadName(target, thread_name)));
-  }
-  if (name == "pthread_getname_np") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    const uint64_t capacity = cpu.ReadX(2);
-    if (capacity == 0)
-      return set_result(static_cast<uint64_t>(EINVAL));
-    std::string thread_name;
-    const int status = threads_->GetThreadName(target, &thread_name);
-    if (status != 0)
-      return set_result(static_cast<uint64_t>(status));
-    if (capacity < thread_name.size() + 1) {
-      return set_result(static_cast<uint64_t>(ERANGE));
-    }
-    if (!address_space_.Write(cpu.ReadX(1), thread_name.c_str(),
-                              thread_name.size() + 1)) {
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_result(0);
-  }
-  if (name == "pthread_setschedparam") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    uint32_t priority = 0;
-    if (!address_space_.ReadU32(cpu.ReadX(2), &priority)) {
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_result(static_cast<uint64_t>(threads_->SetThreadSchedParam(
-        target, static_cast<int>(cpu.ReadX(1)), static_cast<int>(priority))));
-  }
-  if (name == "pthread_getschedparam") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    int policy = 0;
-    int priority = 0;
-    const int status =
-        threads_->GetThreadSchedParam(target, &policy, &priority);
-    if (status != 0)
-      return set_result(static_cast<uint64_t>(status));
-    if (!address_space_.WriteU32(cpu.ReadX(1), policy) ||
-        !address_space_.WriteU32(cpu.ReadX(2), priority)) {
-      return set_result(static_cast<uint64_t>(EFAULT));
-    }
-    return set_result(0);
-  }
-  if (name == "pthread_setschedprio") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    int policy = 0;
-    int priority = 0;
-    threads_->GetThreadSchedParam(target, &policy, &priority);
-    return set_result(static_cast<uint64_t>(threads_->SetThreadSchedParam(
-        target, policy, static_cast<int>(cpu.ReadX(1)))));
-  }
-  if (name == "pthread_setaffinity_np") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    const size_t size = static_cast<size_t>(cpu.ReadX(1));
-    const uint64_t mask = cpu.ReadX(2);
-    if (size < kGuestCpuSetSize || !address_space_.IsReadable(mask, size)) {
-      return set_result(static_cast<uint64_t>(EINVAL));
-    }
-    return set_result(static_cast<uint64_t>(threads_->SetThreadAffinity(
-        target, reinterpret_cast<const void *>(mask), size)));
-  }
-  if (name == "pthread_getaffinity_np") {
-    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr)
-      return set_result(static_cast<uint64_t>(ESRCH));
-    const size_t size = static_cast<size_t>(cpu.ReadX(1));
-    const uint64_t mask = cpu.ReadX(2);
-    if (size < kGuestCpuSetSize || !address_space_.IsWritable(mask, size)) {
-      return set_result(static_cast<uint64_t>(EINVAL));
-    }
-    return set_result(static_cast<uint64_t>(threads_->GetThreadAffinity(
-        target, reinterpret_cast<void *>(mask), size)));
-  }
-  if (name == "pthread_exit") {
-    cpu.RequestThreadExit(cpu.ReadX(0));
-    return true;
-  }
-  if (name == "__pthread_cleanup_push") {
-    return set_result(static_cast<uint64_t>(threads_->PushCleanup(
-        current_thread, cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2))));
-  }
-  if (name == "__pthread_cleanup_pop") {
-    return set_result(static_cast<uint64_t>(threads_->PopCleanup(
-        current_thread, cpu.ReadX(0), cpu.ReadX(1) != 0, cpu, error)));
-  }
-  if (name == "__errno") {
-    return set_result(threads_->ErrnoAddress(current_thread));
-  }
-  if (name == "__clear_cache") {
-    if (!address_space_.InvalidateCode(cpu.ReadX(0), cpu.ReadX(1), error)) {
-      return false;
-    }
-    return set_result(0);
-  }
-  if (name == "__tls_get_addr") {
-    uint64_t module_id = 0;
-    uint64_t offset = 0;
-    if (!address_space_.ReadU64(cpu.ReadX(0), &module_id) ||
-        !address_space_.ReadU64(cpu.ReadX(0) + 8, &offset) ||
-        module_id > UINT32_MAX) {
-      return set_result(0);
-    }
-    return set_result(threads_->TlsGetAddr(
-        current_thread, static_cast<uint32_t>(module_id), offset));
-  }
-  if (name == "__tlsdesc_resolve") {
-    auto descriptor = tlsdesc_entries_.find(cpu.ReadX(0));
-    if (descriptor == tlsdesc_entries_.end() || current_thread == nullptr) {
-      return set_result(0);
-    }
-    const uint64_t address =
-        threads_->TlsGetAddr(current_thread, descriptor->second.module_id,
-                             descriptor->second.offset);
-    return set_result(address == 0 ? 0 : address - current_thread->tls().block);
-  }
-  if (name == "getauxval") {
-    constexpr uint64_t kAtPagesz = 6;
-    constexpr uint64_t kAtExecfn = 2;
-    constexpr uint64_t kAtUid = 11;
-    constexpr uint64_t kAtEuid = 12;
-    constexpr uint64_t kAtGid = 13;
-    constexpr uint64_t kAtEgid = 14;
-    constexpr uint64_t kAtSecure = 23;
-    const uint64_t key = cpu.ReadX(0);
-    if (key == kAtPagesz) {
-      return set_result(syscalls_->guest_page_size());
-    }
-    if (key == kAtUid)
-      return set_result(static_cast<uint64_t>(::getuid()));
-    if (key == kAtEuid)
-      return set_result(static_cast<uint64_t>(::geteuid()));
-    if (key == kAtGid)
-      return set_result(static_cast<uint64_t>(::getgid()));
-    if (key == kAtEgid)
-      return set_result(static_cast<uint64_t>(::getegid()));
-    if (key == kAtSecure)
-      return set_result(0);
-    if (key == kAtExecfn && !process_package_name_.empty()) {
-      return set_result(AllocateGuestString(process_package_name_, error));
-    }
-    return set_result(0);
-  }
-  if (name == "__system_property_get") {
-    const std::string key = read_string(cpu.ReadX(0));
-    uint64_t out = cpu.ReadX(1);
-    const char *value = "";
-    if (key == "ro.build.version.sdk")
-      value = "37";
-    if (key == "ro.build.version.release")
-      value = "16";
-    if (key == "ro.product.model")
-      value = "sdk_gphone64_arm64";
-    if (key == "ro.product.manufacturer")
-      value = "Google";
-    if (key == "ro.product.brand")
-      value = "google";
-    if (key == "ro.product.device")
-      value = "emu64a";
-#if defined(__x86_64__)
-    if (key == "ro.product.cpu.abi")
-      value = "x86_64";
-#elif defined(__aarch64__)
-    if (key == "ro.product.cpu.abi")
-      value = "arm64-v8a";
-#endif
-    const size_t length = std::strlen(value);
-    if (out != 0 && !address_space_.Write(out, value, length + 1)) {
-      if (error != nullptr)
-        *error = "nativevm: property output fault";
-      return false;
-    }
-    return set_result(length);
-  }
-  if (name == "dlopen") {
-    return set_result(
-        ResolveDlopen(cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))));
-  }
-  if (name == "dlsym") {
-    return set_result(ResolveDlsym(cpu.ReadX(0), cpu.ReadX(1)));
-  }
-  if (name == "dlclose") {
-    return set_result(
-        static_cast<uint64_t>(ResolveDlclose(cpu.ReadX(0), cpu, error)));
-  }
-  if (name == "dl_iterate_phdr") {
-    return set_result(static_cast<uint64_t>(
-        ResolveDlIterate(cpu.ReadX(0), cpu.ReadX(1), cpu, error)));
-  }
-  if (name == "dlerror") {
-    const uint64_t error = dl_error_;
-    dl_error_ = 0;
-    return set_result(error);
-  }
-  if (name == "dladdr") {
-    const uint64_t address = cpu.ReadX(0);
-    const uint64_t info = cpu.ReadX(1);
-    uint64_t begin = 0;
-    uint64_t end = 0;
-    if (!ResolveGuestRam(address, &begin, &end))
-      return set_result(0);
-    const ElfImage *owner = nullptr;
-    for (const auto &module : modules_) {
-      if (module->base() == begin) {
-        owner = module.get();
-        break;
-      }
-    }
-    if (owner == nullptr)
-      return set_result(0);
-    auto existing = path_strings_.find(begin);
-    uint64_t path = existing == path_strings_.end() ? 0 : existing->second;
-    if (path == 0) {
-      path = AllocateGuestString(owner->guest_path(), error);
-      if (path == 0)
-        return false;
-      path_strings_[begin] = path;
-    }
-    if (!address_space_.WriteU64(info, path) ||
-        !address_space_.WriteU64(info + 8, begin) ||
-        !address_space_.WriteU64(info + 16, 0) ||
-        !address_space_.WriteU64(info + 24, address)) {
-      if (error != nullptr)
-        *error = "nativevm: dladdr output fault";
-      return false;
-    }
-    return set_result(1);
-  }
-  if (name == "_exit" || name == "exit") {
-    if (forked_child_process_) {
-      ::_exit(static_cast<int>(cpu.ReadX(0)));
-    }
-    cpu.RequestThreadExit(static_cast<uint32_t>(cpu.ReadX(0)));
-    return true;
-  }
-  if (name == "__assert2") {
-    EmitGuestLog(7, "GuestAssert", read_string(cpu.ReadX(0)));
-    return raise_guest_abort();
-  }
-  if (name == "opendir") {
-    const std::string path = read_string(cpu.ReadX(0));
-    errno = 0;
-    DIR *stream = path == "/proc/self/fd" ? nullptr : ::opendir(path.c_str());
-    const bool virtual_fd_directory = path == "/proc/self/fd";
-    if (stream == nullptr && !virtual_fd_directory) {
-      set_syscall_error(errno == 0 ? EIO : errno);
-      return set_result(0);
-    }
-    const uint64_t handle = AllocateGuest(1, 8, error);
-    const uint64_t entry_buffer = AllocateGuest(280, 8, error);
-    if (handle == 0 || entry_buffer == 0) {
-      if (handle != 0)
-        ReleaseGuestAllocation(handle);
-      if (entry_buffer != 0)
-        ReleaseGuestAllocation(entry_buffer);
-      ::closedir(stream);
-      set_syscall_error(ENOMEM);
-      return set_result(0);
-    }
-    auto state = std::make_unique<GuestDirectoryState>();
-    state->stream = stream;
-    state->entry_buffer = entry_buffer;
-    if (virtual_fd_directory) {
-      state->virtual_names = {".", ".."};
-      for (uint64_t fd : syscalls_->GuestFdNumbers()) {
-        state->virtual_names.push_back(std::to_string(fd));
-      }
-    }
-    {
-      std::lock_guard<std::mutex> lock(file_mutex_);
-      guest_directories_[handle] = std::move(state);
-    }
-    return set_result(handle);
-  }
-  if (name == "readdir") {
-    GuestDirectoryState *directory = guest_directory(cpu.ReadX(0));
-    if (directory == nullptr) {
-      set_syscall_error(EBADF);
-      return set_result(0);
-    }
-    dirent *value = nullptr;
-    std::string virtual_name;
-    uint64_t inode = 0;
-    int64_t offset = 0;
-    uint8_t type = 0;
-    if (directory->stream == nullptr) {
-      if (directory->virtual_index >= directory->virtual_names.size()) {
-        return set_result(0);
-      }
-      virtual_name = directory->virtual_names[directory->virtual_index++];
-    } else {
-      errno = 0;
-      value = ::readdir(directory->stream);
-      if (value == nullptr) {
-        if (errno != 0)
-          set_syscall_error(errno);
-        return set_result(0);
-      }
-      virtual_name = value->d_name;
-      inode = static_cast<uint64_t>(value->d_ino);
-#if defined(__ANDROID__) || defined(__linux__)
-      offset = static_cast<int64_t>(value->d_off);
-#endif
-#if defined(DT_UNKNOWN)
-      type = value->d_type;
-#endif
-    }
-    const size_t name_length = std::min<size_t>(virtual_name.size(), 255);
-    constexpr uint64_t kGuestDirentSize = 280;
-    if (!address_space_.WriteU64(directory->entry_buffer, inode) ||
-        !address_space_.WriteU64(directory->entry_buffer + 8,
-                                 static_cast<uint64_t>(offset)) ||
-        !address_space_.WriteU16(directory->entry_buffer + 16,
-                                 static_cast<uint16_t>(kGuestDirentSize)) ||
-        !address_space_.WriteU8(directory->entry_buffer + 18, type) ||
-        !address_space_.Write(directory->entry_buffer + 19,
-                              virtual_name.c_str(), name_length + 1)) {
-      set_syscall_error(EFAULT);
-      return set_result(0);
-    }
-    return set_result(directory->entry_buffer);
-  }
-  if (name == "closedir") {
-    const uint64_t handle = cpu.ReadX(0);
-    std::unique_ptr<GuestDirectoryState> directory;
-    {
-      std::lock_guard<std::mutex> lock(file_mutex_);
-      auto entry = guest_directories_.find(handle);
-      if (entry == guest_directories_.end()) {
-        set_syscall_error(EBADF);
-        return set_result(UINT64_MAX);
-      }
-      directory = std::move(entry->second);
-      guest_directories_.erase(entry);
-    }
-    const uint64_t entry_buffer = directory->entry_buffer;
-    directory.reset();
-    ReleaseGuestAllocation(entry_buffer);
-    ReleaseGuestAllocation(handle);
-    return set_result(0);
-  }
-  if (name == "accept" || name == "bind" || name == "connect" ||
-      name == "getsockname" || name == "listen") {
-    GuestSyscallDispatcher::Arguments arguments{};
-    for (size_t index = 0; index < arguments.size(); ++index) {
-      arguments[index] = cpu.ReadX(static_cast<int>(index));
-    }
-    uint64_t number = 0;
-    if (name == "bind")
-      number = guest_syscall_numbers::kBind;
-    if (name == "listen")
-      number = guest_syscall_numbers::kListen;
-    if (name == "accept")
-      number = guest_syscall_numbers::kAccept;
-    if (name == "connect")
-      number = guest_syscall_numbers::kConnect;
-    if (name == "getsockname")
-      number = guest_syscall_numbers::kGetsockname;
-    return dispatch_guest_syscall(number, arguments, true);
-  }
-  if (name == "fork") {
-    errno = 0;
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-      forked_child_process_ = true;
-      syscalls_->SetForkedChild(true);
-    }
-    return pid < 0 ? set_syscall_error(errno == 0 ? EAGAIN : errno)
-                   : set_result(static_cast<uint64_t>(pid));
-  }
-  if (name == "waitpid") {
-    int status = 0;
-    errno = 0;
-    const pid_t result = ::waitpid(static_cast<pid_t>(cpu.ReadX(0)), &status,
-                                   static_cast<int>(cpu.ReadX(2)));
-    if (result < 0)
-      return set_syscall_error(errno);
-    if (cpu.ReadX(1) != 0)
-      address_space_.WriteU32(cpu.ReadX(1), status);
-    return set_result(static_cast<uint64_t>(result));
-  }
-  if (name == "wait") {
-    int status = 0;
-    errno = 0;
-    const pid_t result = ::wait(&status);
-    if (result < 0)
-      return set_syscall_error(errno);
-    if (cpu.ReadX(0) != 0)
-      address_space_.WriteU32(cpu.ReadX(0), status);
-    return set_result(static_cast<uint64_t>(result));
-  }
-  if (name == "execv") {
-    return set_negative_result(ENOSYS);
-  }
-  if (name == "getrlimit") {
-    constexpr uint64_t kRlimitNofile = 7;
-    if (!address_space_.IsWritable(cpu.ReadX(1), 16)) {
-      return set_negative_result(EFAULT);
-    }
-    const uint64_t limit = cpu.ReadX(0) == kRlimitNofile ? 1024 : 0;
-    address_space_.WriteU64(cpu.ReadX(1), limit);
-    address_space_.WriteU64(cpu.ReadX(1) + 8, limit);
-    return set_result(0);
-  }
-  if (name == "getxattr") {
-    const uint32_t uid = static_cast<uint32_t>(::getuid());
-    const uint32_t app_id = uid >= 10000 ? uid - 10000 : uid;
-    const uint32_t low = app_id & 0xff;
-    const uint32_t high = 256 + ((app_id >> 8) & 0xff);
-    const std::string label = "u:r:untrusted_app:s0:c" + std::to_string(low) +
-                              ",c" + std::to_string(high) + ",c512,c768";
-    const size_t required = label.size() + 1;
-    const uint64_t output = cpu.ReadX(2);
-    const uint64_t capacity = cpu.ReadX(3);
-    if (output == 0)
-      return set_result(required);
-    if (capacity < required)
-      return set_syscall_error(ERANGE);
-    if (!address_space_.IsWritable(output, required) ||
-        !address_space_.Write(output, label.c_str(), required)) {
-      return set_syscall_error(EFAULT);
-    }
-    return set_result(required);
-  }
-  if (name == "realpath") {
-    std::string path = read_string(cpu.ReadX(0));
-    const std::string data_alias = "/data/data/" + process_package_name_;
-    if (path == data_alias || path.rfind(data_alias + "/", 0) == 0 ||
-        path.rfind("/sdcard/", 0) == 0) {
-      // These namespaces are projected rather than host-mounted.
-    } else {
-      std::string host_path = path;
-      if (host_path.rfind("/sdcard/", 0) == 0) {
-        host_path = "/storage/emulated/0/" + host_path.substr(8);
-      }
-      std::array<char, PATH_MAX> resolved{};
-      if (::realpath(host_path.c_str(), resolved.data()) != nullptr) {
-        path = resolved.data();
-      }
-    }
-    if (cpu.ReadX(1) == 0) {
-      return set_result(AllocateGuestString(path, error));
-    }
-    if (!address_space_.IsWritable(cpu.ReadX(1), path.size() + 1) ||
-        !address_space_.Write(cpu.ReadX(1), path.c_str(), path.size() + 1)) {
-      return set_negative_result(EFAULT);
-    }
-    return set_result(cpu.ReadX(1));
-  }
-  if (name == "statfs" || name == "statvfs") {
-#if defined(__LP64__)
-    const uint64_t output = cpu.ReadX(1);
-    const size_t output_size =
-        name == "statfs" ? sizeof(GuestStatFs) : sizeof(GuestStatVfs);
-    if (!address_space_.IsWritable(output, output_size)) {
-      return set_syscall_error(EFAULT);
-    }
-    struct ::statvfs host {};
-    const std::string guest_path = read_string(cpu.ReadX(0));
-    std::string path = guest_path;
-    if (!process_data_root_.empty()) {
-      const std::string data_alias = "/data/data/" + process_package_name_;
-      if (guest_path == data_alias) {
-        path = process_data_root_;
-      } else if (guest_path.rfind(data_alias + "/", 0) == 0) {
-        path = process_data_root_ + guest_path.substr(data_alias.size());
-      } else if (guest_path.rfind("/sdcard/", 0) == 0) {
-        path = "/storage/emulated/0/" + guest_path.substr(8);
-      }
-    }
-    errno = 0;
-    if (::statvfs(path.c_str(), &host) != 0) {
-      return set_syscall_error(errno == 0 ? EIO : errno);
-    }
-    if (name == "statfs") {
-      GuestStatFs info{};
-      info.block_size = host.f_bsize;
-      info.blocks = host.f_blocks;
-      info.blocks_free = host.f_bfree;
-      info.blocks_available = host.f_bavail;
-      info.files = host.f_files;
-      info.files_free = host.f_ffree;
-      info.name_length = host.f_namemax;
-      info.fragment_size = host.f_frsize;
-      info.flags = host.f_flag;
-      const uint64_t fsid = static_cast<uint64_t>(host.f_fsid);
-      info.fsid[0] = static_cast<int32_t>(fsid);
-      info.fsid[1] = static_cast<int32_t>(fsid >> 32);
-      if (!address_space_.Write(output, &info, sizeof(info))) {
-        return set_syscall_error(EFAULT);
-      }
-    } else {
-      GuestStatVfs info{};
-      info.block_size = host.f_bsize;
-      info.fragment_size = host.f_frsize;
-      info.blocks = host.f_blocks;
-      info.blocks_free = host.f_bfree;
-      info.blocks_available = host.f_bavail;
-      info.files = host.f_files;
-      info.files_free = host.f_ffree;
-      info.files_available = host.f_favail;
-      info.fsid = static_cast<uint64_t>(host.f_fsid);
-      info.flags = host.f_flag;
-      info.name_max = host.f_namemax;
-      if (!address_space_.Write(output, &info, sizeof(info))) {
-        return set_syscall_error(EFAULT);
-      }
-    }
-    return set_result(0);
-#else
-    return set_syscall_error(ENOTSUP);
-#endif
-  }
-  if (name == "sscanf" || name == "swprintf")
-    return set_result(0);
-  if (name == "strtod" || name == "strtof" || name == "strtold") {
-    const std::string text = read_string(cpu.ReadX(0));
-    char *end = nullptr;
-    const long double value = std::strtold(text.c_str(), &end);
-    if (cpu.ReadX(1) != 0) {
-      address_space_.WriteU64(cpu.ReadX(1),
-                              cpu.ReadX(0) +
-                                  static_cast<uint64_t>(end - text.c_str()));
-    }
-    if (name == "strtof")
-      cpu.SetFloatReturn(static_cast<float>(value));
-    else if (name == "strtod")
-      cpu.SetDoubleReturn(static_cast<double>(value));
-    else {
-      long double out = value;
-      std::memcpy(cpu.context().vector[0], &out, sizeof(out));
-    }
-    return true;
-  }
-  if (name == "wcslen") {
-    uint64_t length = 0;
-    uint32_t value = 1;
-    while (length < (1u << 20) &&
-           address_space_.ReadU32(cpu.ReadX(0) + length * 4, &value) &&
-           value != 0) {
-      ++length;
-    }
-    return set_result(length);
-  }
-  if (name == "wmemcmp" || name == "wmemchr") {
-    const uint64_t count = cpu.ReadX(2);
-    if (count > (1u << 20) ||
-        !address_space_.IsReadable(cpu.ReadX(0), count * 4) ||
-        (name == "wmemcmp" &&
-         !address_space_.IsReadable(cpu.ReadX(1), count * 4))) {
-      return set_negative_result(EFAULT);
-    }
-    if (name == "wmemcmp") {
-      std::vector<uint32_t> left(static_cast<size_t>(count));
-      std::vector<uint32_t> right(static_cast<size_t>(count));
-      address_space_.Read(cpu.ReadX(0), left.data(), left.size() * 4);
-      address_space_.Read(cpu.ReadX(1), right.data(), right.size() * 4);
-      int result = 0;
-      for (size_t index = 0; index < left.size(); ++index) {
-        if (left[index] != right[index]) {
-          result = left[index] < right[index] ? -1 : 1;
-          break;
-        }
-      }
-      return set_result(static_cast<uint64_t>(static_cast<int64_t>(result)));
-    }
-    const uint32_t needle = static_cast<uint32_t>(cpu.ReadX(1));
-    for (uint64_t index = 0; index < count; ++index) {
-      uint32_t value = 0;
-      address_space_.ReadU32(cpu.ReadX(0) + index * 4, &value);
-      if (value == needle)
-        return set_result(cpu.ReadX(0) + index * 4);
-    }
-    return set_result(0);
-  }
-  if (name == "wcstod" || name == "wcstof" || name == "wcstol" ||
-      name == "wcstold" || name == "wcstoll" || name == "wcstoul" ||
-      name == "wcstoull") {
-    return set_result(0);
-  }
-  if (name == "__stack_chk_fail") {
-    EmitGuestLog(7, "GuestAbort", "stack canary failure");
-    return raise_guest_abort();
-  }
+      set_result, set_cancelable_result,
+      set_negative_result, set_syscall_error, raise_guest_abort,
+      dispatch_guest_syscall, read_string, guest_file, guest_directory,
+      format_from_registers, format_from_va_list, store_formatted,
+      read_deadline, read_deadline_for_clock, read_thread_attributes,
+  };
+  bool handled = false;
+  if (!context.DispatchSystemAndLogging(&handled)) return false;
+  if (handled) return true;
+  if (!context.DispatchMemoryAndStdio(&handled)) return false;
+  if (handled) return true;
+  handled = false;
+  if (!context.DispatchPthread(&handled)) return false;
+  if (handled) return true;
+  handled = false;
+  if (!context.DispatchPlatformRuntime(&handled)) return false;
+  if (handled) return true;
+  handled = false;
+  if (!context.DispatchTimeRuntime(&handled)) return false;
+  if (handled) return true;
+  handled = false;
+  if (!context.DispatchFileThreadDl(&handled)) return false;
+  if (handled) return true;
+  handled = false;
+  if (!context.DispatchProcessFilesystem(&handled)) return false;
+  if (handled) return true;
   if (external_fallback_) {
     return external_fallback_(token, cpu, error);
   }

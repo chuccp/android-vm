@@ -15,7 +15,6 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <new>
 #include <string>
 #include <thread>
@@ -27,10 +26,24 @@
 #include "core/exception.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "core/framework_builtins_internal.h"
-#include "core/builtins_internal.h"
+#include "core/framework_api/app.h"
+#include "core/framework_api/os.h"
+#include "core/framework_api/misc.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
 
 namespace dexvm::runtime {
+using object_access::FindInstanceField;
+using object_access::GetArrRef;
+using object_access::GetIField;
+using object_access::GetLField;
+using object_access::GetRefField;
+using object_access::SetArrRef;
+using object_access::SetIField;
+using object_access::SetLField;
+using object_access::SetRefField;
 
 // ---- 宽字段槽（J） ----
 namespace {
@@ -64,16 +77,6 @@ std::string ProjectGuestPath(const std::string& path) {
   return projected;
 }
 
-int64_t GetLField(VObject* o, uint32_t off) {
-  int64_t slot = 0;
-  std::memcpy(&slot, o->field_data() + off, sizeof(slot));
-  return slot;
-}
-
-void SetLField(VObject* o, uint32_t off, int64_t v) {
-  std::memcpy(o->field_data() + off, &v, sizeof(v));
-}
-
 // SystemClock.uptimeMillis 基准（真实时钟，自首次取用；注册时复位）
 }  // namespace
 uint64_t g_uptime_anchor_us = 0;
@@ -94,12 +97,6 @@ int64_t UptimeNowMs() {
 // Thread*->Looper* 身份查找，每个 Looper 有自己的 MessageQueue（无全局单例队列）。
 // 动态线程（GuestTask 1:1、Carrier 池扩容）就绪：新线程=新身份键，语义不变。
 }  // namespace
-std::vector<VObject*> g_loopers;               // 全部已 prepare 的 Looper（泵目标；单线程泵统一驱动）
-std::map<VObject*, VObject*> g_thread_looper;  // 线程身份 -> Looper（myLooper 语义键）
-VObject* g_main_thread = nullptr;              // 主线程身份（引导约定：首个进入消息循环面的
-                                               // 线程 = ActivityThread.main 所在线程）
-bool g_pumping = false;                        // 泵重入护栏（loop/pump 嵌套不重复排空）
-
 // 泵收敛上限（单次 PumpQueues 的 dispatch 条数；M4.3 消息泵无界排空的收敛边界）：
 // 应用层重试循环（zonfig 配置 fetch 退避重试 = dispatch 内再 postDelayed 重投）
 // 会让"排空至空"永不终止——单次泵按条数封顶后返回（剩余消息留在队列，下个泵点/
@@ -109,10 +106,8 @@ namespace {
 constexpr size_t kPumpDispatchLimit = 1024;
 
 // Message 池（AOSP sPool 语义：单链经 next 字段、MAX_POOL_SIZE=50、recycleUnchecked
-// 收池 / obtain 复用）。同 g_loopers 口径：非移动 GC 下裸指针安全。
+// 收池 / obtain 复用）。同 state.guest.loopers 口径：非移动 GC 下裸指针安全。
 }  // namespace
-VObject* g_msg_pool = nullptr;
-int32_t g_msg_pool_size = 0;
 namespace {
 constexpr int32_t kMsgPoolMax = 50;
 
@@ -168,13 +163,14 @@ void MsgClear(VObject* msg) {
 
 // AOSP recycleUnchecked：clear + 收池（内部回收面：泵 dispatch 后/摘除/quit 清队）。
 // 不查 in-use（查面在公开 recycle()）。
-void MsgRecycleUnchecked(VObject* msg) {
+void MsgRecycleUnchecked(VMState& state, VObject* msg) {
   if (msg == nullptr) return;
   MsgClear(msg);
-  if (g_msg_pool_size < kMsgPoolMax) {
-    MsgSetNext(msg, g_msg_pool);
-    g_msg_pool = msg;
-    g_msg_pool_size++;
+  if (state.guest.message_pool_size < kMsgPoolMax) {
+    MsgSetNext(msg, state.guest.message_pool);
+    state.guest.message_pool = msg;
+    state.guest.message_pool_size++;
+    if (state.heap != nullptr) state.heap->Pin(msg);
   }
 }
 
@@ -228,14 +224,12 @@ void ArrSetRefAt(VArray* a, int32_t i, VObject* o) {
 
 // AOSP MessageQueue.next() 空档 idle 轮询：对每个 IdleHandler 调 queueIdle()，
 // 返回 false 的摘除（保序压缩）；异常经 ok 上抛。
-size_t g_idle_handler_runs = 0;  // 会话诊断：idle handler 执行轮数
-
 bool QueueRunIdleHandlers(VMState& state, VObject* q, bool* ok) {
   *ok = true;
   if (GetIField(q, kMqQuitting) != 0) return true;
   VObject* arr = reinterpret_cast<VObject*>(GetRefField(q, kMqIdleHandlers));
   if (arr == nullptr) return true;
-  g_idle_handler_runs++;
+  state.guest.idle_handler_runs++;
   int32_t count = GetIField(q, kMqIdleCount);
   VArray* a = reinterpret_cast<VArray*>(arr);
   int32_t out = 0;
@@ -292,7 +286,7 @@ VObject* QueueNext(VMState& state, VObject* q, bool* ok) {
 // quit：清空全部消息 + mQuitting（next() 即 null，loop 退出）。
 // quitSafely：移除未来消息、保留已到期（AOSP removeAllFutureMessagesLocked），
 // mQuitting 后剩余到期消息仍可出队。摘除消息一律 recycleUnchecked 收池（AOSP 同款）。
-void QueueQuit(VObject* q, bool safe) {
+void QueueQuit(VMState& state, VObject* q, bool safe) {
   SetIField(q, kMqQuitting, 1);
   if (!safe) {
     VObject* cur = reinterpret_cast<VObject*>(GetRefField(q, kMqMessages));
@@ -300,7 +294,7 @@ void QueueQuit(VObject* q, bool safe) {
     while (cur != nullptr) {
       VObject* next = MsgNext(cur);
       MsgSetNext(cur, nullptr);
-      MsgRecycleUnchecked(cur);
+      MsgRecycleUnchecked(state, cur);
       cur = next;
     }
     return;
@@ -317,7 +311,7 @@ void QueueQuit(VObject* q, bool safe) {
       } else {
         MsgSetNext(prev, next);
       }
-      MsgRecycleUnchecked(cur);
+      MsgRecycleUnchecked(state, cur);
     } else {
       prev = cur;
     }
@@ -327,7 +321,8 @@ void QueueQuit(VObject* q, bool safe) {
 
 // 按条件摘除消息（removeCallbacks/removeMessages/removeCallbacksAndMessages 语义）。
 // callback==nullptr = 不限；filter_what/filter_obj 控制 what/obj 匹配。
-void QueueRemoveMatching(VObject* q, VObject* target, VObject* callback, int32_t what,
+void QueueRemoveMatching(VMState& state, VObject* q, VObject* target, VObject* callback,
+                         int32_t what,
                          bool filter_what, VObject* obj, bool filter_obj) {
   VObject* prev = nullptr;
   VObject* cur = reinterpret_cast<VObject*>(GetRefField(q, kMqMessages));
@@ -349,7 +344,7 @@ void QueueRemoveMatching(VObject* q, VObject* target, VObject* callback, int32_t
       } else {
         MsgSetNext(prev, next);
       }
-      MsgRecycleUnchecked(cur);  // AOSP 摘除即收池
+      MsgRecycleUnchecked(state, cur);  // AOSP 摘除即收池
     } else {
       prev = cur;
     }
@@ -385,13 +380,17 @@ VObject* AllocLooper(VMState& state, VObject* thread) {
   if (looper == nullptr || queue == nullptr) return nullptr;
   SetRefField(looper, kLooperQueue, reinterpret_cast<ObjHeader*>(queue));
   SetRefField(looper, kLooperThread, thread);
-  if (thread != nullptr) g_thread_looper[thread] = looper;  // 线程身份键
-  g_loopers.push_back(looper);
+  if (thread != nullptr) state.guest.thread_looper[thread] = looper;  // 线程身份键
+  state.guest.loopers.push_back(looper);
+  if (state.heap != nullptr) {
+    state.heap->Pin(looper);
+    state.heap->Pin(queue);
+  }
   return looper;
 }
 
 // 主 Looper 就绪（docs 19.1 Process State：ActivityThread.main 已
-// prepareMainLooper，主业务码永远可见主 Looper）。主线程身份 = g_main_thread
+// prepareMainLooper，主业务码永远可见主 Looper）。主线程身份 = state.guest.main_thread
 // （引导约定首个进入消息循环面的线程；动态线程模型下 = main GuestTask 所在
 // 线程）；已有 prepare() 绑定则收编（AOSP prepareMainLooper = prepare + 记账）。
 VObject* EnsureMainLooper(VMState& state) {
@@ -404,9 +403,9 @@ VObject* EnsureMainLooper(VMState& state) {
   // 主 Looper 绑到调用者线程）。
   VObject* main_peer = MainThreadPeer(state);
   VObject* thread = main_peer != nullptr ? main_peer : CurrentThread(state);
-  if (g_main_thread == nullptr) g_main_thread = thread;  // 主线程身份固化
-  auto it = thread != nullptr ? g_thread_looper.find(thread) : g_thread_looper.end();
-  if (it != g_thread_looper.end()) {
+  if (state.guest.main_thread == nullptr) state.guest.main_thread = thread;  // 主线程身份固化
+  auto it = thread != nullptr ? state.guest.thread_looper.find(thread) : state.guest.thread_looper.end();
+  if (it != state.guest.thread_looper.end()) {
     main = it->second;  // 已 prepare：收编为 sMainLooper
   } else {
     main = AllocLooper(state, thread);
@@ -501,7 +500,7 @@ bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
     if (msg == nullptr) break;
     VObject* target = reinterpret_cast<VObject*>(GetRefField(msg, kMsgTarget));
     if (target == nullptr) {
-      MsgRecycleUnchecked(msg);  // 无 target（enqueueMessage 拒绝；防御丢弃收池）
+      MsgRecycleUnchecked(state, msg);  // 无 target（enqueueMessage 拒绝；防御丢弃收池）
       continue;
     }
     if (!DispatchMessage(state, target, msg)) {  // AOSP loopOnce：异常不回收
@@ -512,7 +511,7 @@ bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       return false;
     }
     (*dispatched)++;
-    MsgRecycleUnchecked(msg);  // AOSP loopOnce 尾：msg.recycleUnchecked()
+    MsgRecycleUnchecked(state, msg);  // AOSP loopOnce 尾：msg.recycleUnchecked()
   }
   return true;
 }
@@ -522,7 +521,7 @@ bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
 // 消息挤到主线程生命周期链上执行（启动慢/主线程被后台工作占满的根因）。
 // all_loopers=true 仅供宿主测试做"虚拟时间跨线程推进"（非 Android 语义面）。
 }  // namespace
-size_t IdleHandlerRuns() { return g_idle_handler_runs; }
+size_t IdleHandlerRuns(VMState& state) { return state.guest.idle_handler_runs; }
 
 bool PostRunnableToMainLooper(VMState& state, VObject* runnable) {
   if (runnable == nullptr) {
@@ -573,7 +572,7 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
     if (msg == nullptr) break;
     VObject* target = reinterpret_cast<VObject*>(GetRefField(msg, kMsgTarget));
     if (target == nullptr) {
-      MsgRecycleUnchecked(msg);
+      MsgRecycleUnchecked(state, msg);
       continue;
     }
     if (!DispatchMessage(state, target, msg)) {
@@ -584,38 +583,38 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       return false;
     }
     (*dispatched)++;
-    MsgRecycleUnchecked(msg);
+    MsgRecycleUnchecked(state, msg);
   }
   return true;
 }
 
 bool PumpQueuesRealtime(VMState& state, std::string* error, size_t* dispatched_out) {
-  if (g_pumping) return true;
-  g_pumping = true;
+  if (state.guest.pumping) return true;
+  state.guest.pumping = true;
   size_t dispatched = 0;
   VObject* thread = PumpCurrentThread(state);
   VObject* looper = nullptr;
   if (thread != nullptr) {
-    auto it = g_thread_looper.find(thread);
-    if (it != g_thread_looper.end()) looper = it->second;
+    auto it = state.guest.thread_looper.find(thread);
+    if (it != state.guest.thread_looper.end()) looper = it->second;
   }
   bool ok = true;
   if (looper != nullptr) {
     VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
     if (q != nullptr) ok = PumpDueQueue(state, q, &dispatched, error);
   }
-  g_pumping = false;
+  state.guest.pumping = false;
   if (dispatched_out != nullptr) *dispatched_out = dispatched;
   return ok;
 }
 
 bool PumpQueues(VMState& state, std::string* error, bool all_loopers, size_t* dispatched_out) {
-  if (g_pumping) return true;  // 重入（dispatch 内触发 pump/loop）：外层继续排空
-  g_pumping = true;
+  if (state.guest.pumping) return true;  // 重入（dispatch 内触发 pump/loop）：外层继续排空
+  state.guest.pumping = true;
   size_t dispatched = 0;
   bool ok = true;
   if (all_loopers) {
-    for (VObject* looper : g_loopers) {
+    for (VObject* looper : state.guest.loopers) {
       if (looper == nullptr) continue;
       VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
       if (q == nullptr) continue;
@@ -628,8 +627,8 @@ bool PumpQueues(VMState& state, std::string* error, bool all_loopers, size_t* di
     VObject* thread = PumpCurrentThread(state);
     VObject* looper = nullptr;
     if (thread != nullptr) {
-      auto it = g_thread_looper.find(thread);
-      if (it != g_thread_looper.end()) looper = it->second;
+      auto it = state.guest.thread_looper.find(thread);
+      if (it != state.guest.thread_looper.end()) looper = it->second;
     }
     if (looper != nullptr) {
       VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
@@ -637,7 +636,7 @@ bool PumpQueues(VMState& state, std::string* error, bool all_loopers, size_t* di
     }
     // 线程未 prepare Looper：无队列可泵（AOSP：无 looper 的线程没有消息循环）
   }
-  g_pumping = false;
+  state.guest.pumping = false;
   if (dispatched_out != nullptr) *dispatched_out = dispatched;
   return ok;
 }
@@ -658,10 +657,10 @@ Value MsgInit(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 // int/ref 类型，按槽位定型）。
 namespace {
 VObject* ObtainMsgCore(VMState& state, bool* ok) {
-  VObject* m = g_msg_pool;
+  VObject* m = state.guest.message_pool;
   if (m != nullptr) {
-    g_msg_pool = MsgNext(m);
-    g_msg_pool_size--;
+    state.guest.message_pool = MsgNext(m);
+    state.guest.message_pool_size--;
     MsgSetNext(m, nullptr);
     MsgReset(m);  // AOSP obtain()：m.flags = 0（池内字段已 clear，防御复清）
     return m;
@@ -838,7 +837,7 @@ Value MsgRecycle(VMState& state, VObject* self, const Value* args, size_t n, boo
     *ok = false;
     return Value{};
   }
-  MsgRecycleUnchecked(self);
+  MsgRecycleUnchecked(state, self);
   return Value{};
 }
 
@@ -1018,7 +1017,7 @@ Value MQEnqueueMessage(VMState& state, VObject* self, const Value* args, size_t 
     return r;
   }
   if (GetIField(self, kMqQuitting) != 0) {
-    MsgRecycleUnchecked(msg);  // AOSP：拒绝后回收
+    MsgRecycleUnchecked(state, msg);  // AOSP：拒绝后回收
     return r;
   }
   QueueInsert(self, msg, args[1].l);
@@ -1040,7 +1039,7 @@ Value MQQuit(VMState& state, VObject* self, const Value* args, size_t n, bool* o
   (void)args;
   (void)n;
   *ok = true;
-  QueueQuit(self, /*safe=*/false);
+  QueueQuit(state, self, /*safe=*/false);
   return Value{};
 }
 
@@ -1049,7 +1048,7 @@ Value MQQuitSafely(VMState& state, VObject* self, const Value* args, size_t n, b
   (void)args;
   (void)n;
   *ok = true;
-  QueueQuit(self, /*safe=*/true);
+  QueueQuit(state, self, /*safe=*/true);
   return Value{};
 }
 
@@ -1130,7 +1129,7 @@ Value LooperPrepare(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)n;
   *ok = true;
   VObject* thread = CurrentThread(state);
-  if (thread != nullptr && g_thread_looper.find(thread) != g_thread_looper.end()) {
+  if (thread != nullptr && state.guest.thread_looper.find(thread) != state.guest.thread_looper.end()) {
     state.ThrowNew("Ljava/lang/RuntimeException;", "Only one Looper may be created per thread");
     *ok = false;
     return Value{};
@@ -1161,7 +1160,7 @@ Value LooperPrepareMain(VMState& state, VObject* self, const Value* args, size_t
     return Value{};
   }
   VObject* thread = CurrentThread(state);
-  if (thread != nullptr && g_thread_looper.find(thread) != g_thread_looper.end()) {
+  if (thread != nullptr && state.guest.thread_looper.find(thread) != state.guest.thread_looper.end()) {
     state.ThrowNew("Ljava/lang/RuntimeException;", "Only one Looper may be created per thread");
     *ok = false;
     return Value{};
@@ -1172,7 +1171,7 @@ Value LooperPrepareMain(VMState& state, VObject* self, const Value* args, size_t
     *ok = false;
     return Value{};
   }
-  if (g_main_thread == nullptr) g_main_thread = thread;  // 主线程身份固化
+  if (state.guest.main_thread == nullptr) state.guest.main_thread = thread;  // 主线程身份固化
   looper_cls->static_storage[0].ref = main;
   return Value{};
 }
@@ -1185,8 +1184,8 @@ Value LooperMyLooper(VMState& state, VObject* self, const Value* args, size_t n,
   Value r{};
   VObject* thread = CurrentThread(state);
   // 身份查找路径（线程身份 key 化；动态线程 GuestTask 1:1 就绪——新线程即新键）
-  auto it = thread != nullptr ? g_thread_looper.find(thread) : g_thread_looper.end();
-  if (it != g_thread_looper.end()) {
+  auto it = thread != nullptr ? state.guest.thread_looper.find(thread) : state.guest.thread_looper.end();
+  if (it != state.guest.thread_looper.end()) {
     r.ref = it->second;
     return r;
   }
@@ -1247,7 +1246,7 @@ Value LooperQuit(VMState& state, VObject* self, const Value* args, size_t n, boo
   (void)n;
   *ok = true;
   VObject* q = reinterpret_cast<VObject*>(GetRefField(self, kLooperQueue));
-  if (q != nullptr) QueueQuit(q, /*safe=*/false);
+  if (q != nullptr) QueueQuit(state, q, /*safe=*/false);
   return Value{};
 }
 
@@ -1257,7 +1256,7 @@ Value LooperQuitSafely(VMState& state, VObject* self, const Value* args, size_t 
   (void)n;
   *ok = true;
   VObject* q = reinterpret_cast<VObject*>(GetRefField(self, kLooperQueue));
-  if (q != nullptr) QueueQuit(q, /*safe=*/true);
+  if (q != nullptr) QueueQuit(state, q, /*safe=*/true);
   return Value{};
 }
 
@@ -1703,10 +1702,11 @@ Value HandlerRemoveCallbacks(VMState& state, VObject* self, const Value* args, s
   VObject* q = reinterpret_cast<VObject*>(GetRefField(self, kHandlerQueue));
   if (q != nullptr && n >= 1) {
     if (n == 1) {
-      QueueRemoveMatching(q, self, reinterpret_cast<VObject*>(args[0].ref), 0, false, nullptr,
+      QueueRemoveMatching(state, q, self, reinterpret_cast<VObject*>(args[0].ref), 0, false,
+                          nullptr,
                           false);
     } else {
-      QueueRemoveMatching(q, self, reinterpret_cast<VObject*>(args[0].ref), 0, false,
+      QueueRemoveMatching(state, q, self, reinterpret_cast<VObject*>(args[0].ref), 0, false,
                           reinterpret_cast<VObject*>(args[1].ref), true);
     }
   }
@@ -1719,9 +1719,9 @@ Value HandlerRemoveMessages(VMState& state, VObject* self, const Value* args, si
   VObject* q = reinterpret_cast<VObject*>(GetRefField(self, kHandlerQueue));
   if (q != nullptr && n >= 1) {
     if (n == 1) {
-      QueueRemoveMatching(q, self, nullptr, args[0].i, true, nullptr, false);
+      QueueRemoveMatching(state, q, self, nullptr, args[0].i, true, nullptr, false);
     } else {
-      QueueRemoveMatching(q, self, nullptr, args[0].i, true,
+      QueueRemoveMatching(state, q, self, nullptr, args[0].i, true,
                           reinterpret_cast<VObject*>(args[1].ref), true);
     }
   }
@@ -1737,9 +1737,10 @@ Value HandlerRemoveCallbacksAndMessages(VMState& state, VObject* self, const Val
   VObject* q = reinterpret_cast<VObject*>(GetRefField(self, kHandlerQueue));
   if (q != nullptr) {
     if (n == 0 || args[0].ref == nullptr) {
-      QueueRemoveMatching(q, self, nullptr, 0, false, nullptr, false);
+      QueueRemoveMatching(state, q, self, nullptr, 0, false, nullptr, false);
     } else {
-      QueueRemoveMatching(q, self, nullptr, 0, false, reinterpret_cast<VObject*>(args[0].ref),
+      QueueRemoveMatching(state, q, self, nullptr, 0, false,
+                          reinterpret_cast<VObject*>(args[0].ref),
                           true);
     }
   }
@@ -1846,7 +1847,7 @@ Value HTQuit(VMState& state, VObject* self, const Value* args, size_t n, bool* o
   if (looper != nullptr) {
     VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
     if (q != nullptr) {
-      QueueQuit(q, /*safe=*/false);
+      QueueQuit(state, q, /*safe=*/false);
       r.i = 1;
     }
   }
@@ -1864,7 +1865,7 @@ Value HTQuitSafely(VMState& state, VObject* self, const Value* args, size_t n, b
   if (looper != nullptr) {
     VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
     if (q != nullptr) {
-      QueueQuit(q, /*safe=*/true);
+      QueueQuit(state, q, /*safe=*/true);
       r.i = 1;
     }
   }

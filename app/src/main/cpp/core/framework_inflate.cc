@@ -1,7 +1,7 @@
 // android.view.LayoutInflater 面（资源布局膨胀）——VM native 缝档。
 // Activity.setContentView(int) / Window.setContentView(int) 的落点：
-//   resources.arsc 查 layout 文件（session::ReadResourceFile）
-//   -> 编译态 binary XML 事件流（session::ParseResourceXml）
+//   resources.arsc 查 layout 文件（apk::ReadResourceFile）
+//   -> 编译态 binary XML 事件流（apk::ParseResourceXml）
 //   -> guest View 树（内建 widget 类；未知容器/ConstraintLayout 以
 //      LinearLayout(vertical) 近似承载，约束属性不解释——桥接出画近似面）
 //   -> Activity.mContentView（首帧管线 traversal/present 同径）。
@@ -22,19 +22,21 @@
 #define DEXVM_INFLATE_DUMP 0
 #endif
 #include <cstring>
-#include <map>
 #include <string>
 #include <vector>
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
-#include "core/framework_builtins_internal.h"
+#include "core/framework_api/app.h"
+#include "core/framework_api/view.h"
+#include "core/framework_api/misc.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
 #include "core/vm_types.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 namespace {
 
 constexpr uint8_t kValueReference = 0x01;
@@ -84,7 +86,7 @@ const char* AttrNameById(uint32_t id) {
   }
 }
 
-std::string_view AttrName(const session::XmlResAttr& a) {
+std::string_view AttrName(const apk::XmlResAttr& a) {
   if (!a.name.empty()) return a.name;
   const char* n = AttrNameById(a.res_id);
   return n != nullptr ? std::string_view(n) : std::string_view();
@@ -213,14 +215,14 @@ bool EndsWith(const std::string& s, const char* suffix) {
 
 // app APK 路径：Activity 类 loader 的 resource_zips 优先，其次 default_app。
 std::string ResolveApkPath(ClassLinker* linker, VObject* activity) {
-  auto scan = [](session::LoaderState* st) -> std::string {
+  auto scan = [](classpath::LoaderState* st) -> std::string {
     for (auto it = st->resource_zips.rbegin(); it != st->resource_zips.rend(); ++it) {
       if (EndsWith(*it, ".apk")) return *it;
     }
     return {};
   };
   if (activity != nullptr && activity->klass != nullptr && activity->klass->class_loader != nullptr) {
-    if (session::LoaderState* st = linker->loaders().Lookup(activity->klass->class_loader)) {
+    if (classpath::LoaderState* st = linker->loaders().Lookup(activity->klass->class_loader)) {
       if (std::string p = scan(st); !p.empty()) return p;
     }
   }
@@ -234,7 +236,7 @@ struct ResolvedValue {
   std::string string;
 };
 
-bool ResolveAttrValue(InflateContext& ctx, const session::XmlResAttr& attr, ResolvedValue* out) {
+bool ResolveAttrValue(InflateContext& ctx, const apk::XmlResAttr& attr, ResolvedValue* out) {
   out->type = attr.value_type;
   out->data = attr.value_data;
   out->string = attr.value;
@@ -255,7 +257,7 @@ bool ResolveAttrValue(InflateContext& ctx, const session::XmlResAttr& attr, Reso
   return true;
 }
 
-bool ResolveStringValue(InflateContext& ctx, const session::XmlResAttr& attr, std::string* out) {
+bool ResolveStringValue(InflateContext& ctx, const apk::XmlResAttr& attr, std::string* out) {
   ResolvedValue v;
   if (!ResolveAttrValue(ctx, attr, &v)) return false;
   if (!v.string.empty()) {
@@ -273,7 +275,7 @@ bool ResolveStringValue(InflateContext& ctx, const session::XmlResAttr& attr, st
   return false;
 }
 
-int32_t ResolveIntValue(InflateContext& ctx, const session::XmlResAttr& attr, int32_t fallback) {
+int32_t ResolveIntValue(InflateContext& ctx, const apk::XmlResAttr& attr, int32_t fallback) {
   ResolvedValue v;
   if (!ResolveAttrValue(ctx, attr, &v)) return fallback;
   switch (v.type) {
@@ -290,7 +292,7 @@ int32_t ResolveIntValue(InflateContext& ctx, const session::XmlResAttr& attr, in
   }
 }
 
-bool ResolveColorValue(InflateContext& ctx, const session::XmlResAttr& attr, int32_t* out) {
+bool ResolveColorValue(InflateContext& ctx, const apk::XmlResAttr& attr, int32_t* out) {
   ResolvedValue v;
   if (!ResolveAttrValue(ctx, attr, &v)) return false;
   switch (v.type) {
@@ -315,7 +317,7 @@ bool ResolveColorValue(InflateContext& ctx, const session::XmlResAttr& attr, int
   }
 }
 
-bool ResolveFloatValue(InflateContext& ctx, const session::XmlResAttr& attr, float* out) {
+bool ResolveFloatValue(InflateContext& ctx, const apk::XmlResAttr& attr, float* out) {
   ResolvedValue v;
   if (!ResolveAttrValue(ctx, attr, &v)) return false;
   switch (v.type) {
@@ -337,7 +339,7 @@ bool ResolveFloatValue(InflateContext& ctx, const session::XmlResAttr& attr, flo
   }
 }
 
-bool ResolveDimensionPx(InflateContext& ctx, const session::XmlResAttr& attr, float* out) {
+bool ResolveDimensionPx(InflateContext& ctx, const apk::XmlResAttr& attr, float* out) {
   ResolvedValue v;
   if (!ResolveAttrValue(ctx, attr, &v)) return false;
   if (v.type == kValueDimension || v.type == kValueFraction) {
@@ -359,7 +361,7 @@ bool ResolveDimensionPx(InflateContext& ctx, const session::XmlResAttr& attr, fl
 
 // 布局参数尺寸语义：-1 match_parent / -2 wrap_content / 数值 px。
 // ConstraintLayout 近似面：0dp = 约束匹配 -> 视作 match_parent。
-bool ResolveSizeValue(InflateContext& ctx, const session::XmlResAttr& attr, int32_t* out) {
+bool ResolveSizeValue(InflateContext& ctx, const apk::XmlResAttr& attr, int32_t* out) {
   ResolvedValue v;
   if (!ResolveAttrValue(ctx, attr, &v)) return false;
   if (v.type == 0x10 || v.type == 0x11) {
@@ -961,7 +963,7 @@ bool InflateLayout(InflateContext& ctx, uint32_t layout_res_id, VObject* parent,
                    VObject* lp_root, VObject** out_root, LayoutOverrides* out_overrides);
 
 // 事件流 -> View 树；parent != nullptr 时挂到 parent 下。
-bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>& events,
+bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& events,
                    VObject* parent, VObject* lp_root, VObject** out_root,
                    LayoutOverrides* out_overrides) {
   struct Frame {
@@ -973,7 +975,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
   LayoutOverrides root_ov;
 
   for (const auto& ev : events) {
-    if (ev.type == session::XmlResEvent::kStartTag) {
+    if (ev.type == apk::XmlResEvent::kStartTag) {
       if (ev.name == "merge") {
         // AOSP LayoutInflater：<merge/> 只允许作为「带根容器的 attachToRoot」
         // 的根；不产生节点，子 View 直接挂到当前容器（含 <include> 场景）。
@@ -1155,7 +1157,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
       // ---- 属性映射 ----
       LayoutOverrides ov;
       const bool tab_layout_class = IsTabLayoutClass(view->klass);
-      std::vector<session::XmlResAttr> attrs = ev.attrs;
+      std::vector<apk::XmlResAttr> attrs = ev.attrs;
       uint32_t style_id = 0;
       for (const auto& attr : ev.attrs) {
         if (AttrName(attr) == "style" &&
@@ -1167,12 +1169,12 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
       }
       if (style_id != 0) {
         const ResourceSeam* seam = GetResourceSeam();
-        std::vector<session::XmlResAttr> inherited;
-        std::vector<std::vector<session::StyleItem>> levels;
+        std::vector<apk::XmlResAttr> inherited;
+        std::vector<std::vector<apk::StyleItem>> levels;
         uint32_t current_style = style_id;
         for (int depth = 0; depth < 32 && current_style != 0; ++depth) {
           uint32_t parent = 0;
-          std::vector<session::StyleItem> items;
+          std::vector<apk::StyleItem> items;
           std::string ignored;
           if (seam == nullptr || seam->lookup_style == nullptr ||
               !seam->lookup_style(ctx.apk_path, current_style, &parent, &items,
@@ -1184,7 +1186,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
         }
         for (auto level = levels.rbegin(); level != levels.rend(); ++level) {
           for (const auto& item : *level) {
-            session::XmlResAttr attr;
+            apk::XmlResAttr attr;
             attr.res_id = item.name;
             attr.value_type = item.type;
             attr.value_data = item.data;
@@ -1219,21 +1221,21 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
           if (ResolveColorValue(ctx, attr, &color)) SetIntFieldByName(view, "mTextColor", color);
         } else if (name == "textStyle") {
           int32_t style = ResolveIntValue(ctx, attr, 0);
-          if (style != 0) SetViewTextStyle(view, style);
+          if (style != 0) SetViewTextStyle(ctx.state, view, style);
         } else if (name == "fontFamily") {
           std::string family;
-          if (ResolveStringValue(ctx, attr, &family)) SetViewFontFamily(view, family);
+          if (ResolveStringValue(ctx, attr, &family)) SetViewFontFamily(ctx.state, view, family);
         } else if (name == "backgroundTint") {
           int32_t color = 0;
-          if (ResolveColorValue(ctx, attr, &color)) SetViewBackgroundTint(view, color);
+          if (ResolveColorValue(ctx, attr, &color)) SetViewBackgroundTint(ctx.state, view, color);
         } else if (name == "background") {
           int32_t color = 0;
           if (ResolveColorValue(ctx, attr, &color)) {
             SetIntFieldByName(view, "mBackgroundColor", color);
           } else if (attr.value_type == kValueReference ||
                      attr.value_type == kValueDynamicReference) {
-            SetViewBackgroundResource(
-                view, static_cast<int32_t>(attr.value_data));
+            SetViewBackgroundResource(ctx.state, view,
+                                      static_cast<int32_t>(attr.value_data));
           }
         } else if (name == "src") {
           // ImageView/ImageButton：XML 资源引用 id 落 mImageResource（宿主按
@@ -1449,9 +1451,9 @@ bool InflateEvents(InflateContext& ctx, const std::vector<session::XmlResEvent>&
         AddChild(ctx, stack.back().view, view);
       }
       stack.push_back(Frame{view, IsViewGroupClass(view->klass)});
-    } else if (ev.type == session::XmlResEvent::kEndTag) {
+    } else if (ev.type == apk::XmlResEvent::kEndTag) {
       if (!stack.empty()) stack.pop_back();
-    } else if (ev.type == session::XmlResEvent::kEndDocument) {
+    } else if (ev.type == apk::XmlResEvent::kEndDocument) {
       break;
     }
   }
@@ -1480,7 +1482,7 @@ bool InflateLayout(InflateContext& ctx, uint32_t layout_res_id, VObject* parent,
     }() + " failed: " + err;
     return false;
   }
-  std::vector<session::XmlResEvent> events;
+  std::vector<apk::XmlResEvent> events;
   if (!seam->parse_xml_events(bytes, &events, &err)) {
     ctx.error = "inflate: parse " + entry_path + " failed: " + err;
     return false;
@@ -1506,13 +1508,6 @@ VObject* ActivityContentView(VObject* activity) {
   return nullptr;
 }
 
-// Activity.addContentView 登记表（AOSP decor content parent 覆盖层面）：
-// 首帧管线 traversal 后按窗口原点重新 measure/layout（覆盖在内容之上，
-// 与 AOSP addContentView 落 decor 左上角语义同形）。按 Activity 键，VM 复位清空。
-std::map<VObject*, std::vector<VObject*>> g_added_content_views;
-// Context -> 平台 LayoutInflater 单例（AOSP ContextImpl 缓存；ResetInflateState 清）
-std::map<VObject*, VObject*> g_layout_inflaters;
-
 void ThrowInflateError(VMState& state, const std::string& message, bool* ok) {
   state.ThrowNew("Ljava/lang/RuntimeException;", message);
   *ok = false;
@@ -1522,16 +1517,11 @@ void ThrowInflateError(VMState& state, const std::string& message, bool* ok) {
 
 // ---- 公开面（首帧管线/注册复位）----
 
-void ResetInflateState() {
-  g_added_content_views.clear();
-  g_layout_inflaters.clear();
-}
-
 // 平台 LayoutInflater 单例（Context 缓存；AOSP ContextImpl.mLayoutInflater 同形）。
 // 类 = lib VmLayoutInflater（extend lib LayoutInflater；inflate 委派 VmLayoutHost）。
 VObject* AllocPlatformLayoutInflater(VMState& state, VObject* context) {
-  auto it = g_layout_inflaters.find(context);
-  if (it != g_layout_inflaters.end()) return it->second;
+  auto it = state.guest.layout_inflaters.find(context);
+  if (it != state.guest.layout_inflaters.end()) return it->second;
   VClass* klass = state.linker->FindClass("Landroid/view/VmLayoutInflater;");
   if (klass == nullptr) return nullptr;
   if (!state.linker->InitializeClass(klass, &state)) {
@@ -1556,7 +1546,7 @@ VObject* AllocPlatformLayoutInflater(VMState& state, VObject* context) {
     }
     break;
   }
-  g_layout_inflaters[context] = inflater;
+  state.guest.layout_inflaters[context] = inflater;
   if (state.heap != nullptr) state.heap->Pin(inflater);
   return inflater;
 }
@@ -1633,9 +1623,9 @@ Value VmLayoutHostInflate(VMState& state, VObject* self, const Value* args, size
   return r;
 }
 
-std::vector<VObject*> AddedContentViews(VObject* activity) {
-  auto it = g_added_content_views.find(activity);
-  return it == g_added_content_views.end() ? std::vector<VObject*>() : it->second;
+std::vector<VObject*> AddedContentViews(VMState& state, VObject* activity) {
+  auto it = state.guest.added_content_views.find(activity);
+  return it == state.guest.added_content_views.end() ? std::vector<VObject*>() : it->second;
 }
 
 // ---- intrinsic 落点 ----
@@ -1752,7 +1742,7 @@ Value ActAddContentView(VMState& state, VObject* self, const Value* args, size_t
   }
   // 覆盖层面：首帧管线 traversal 后按窗口原点重新 measure/layout（decor
   // content parent 叠放语义；见 AddedContentViews）。
-  g_added_content_views[self].push_back(view);
+  state.guest.added_content_views[self].push_back(view);
   return Value{};
 }
 

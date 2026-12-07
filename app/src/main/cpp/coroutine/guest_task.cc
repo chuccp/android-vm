@@ -17,7 +17,7 @@ extern "C" void dexvm_fiber_init(void* buf, void* trampoline, void* stack_top);
 #include <cstdio>
 #include <cstdlib>
 
-#include "core/builtins.h"
+#include "coroutine/scheduler_ops.h"
 #include "coroutine/scheduler.h"
 
 namespace dexvm::coroutine {

@@ -15,10 +15,24 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-rtti -fno-exception
 # 的启动链会被放大数倍；Debug 也强制 -O2（保留 -g 便于栈归因）。
 add_compile_options($<$<CONFIG:Debug>:-O2>)
 
-# Android 构建带完整 session IO（apk/jar zip 解析，session/class_loader.cc）
+# Android 构建带完整 session IO（apk/jar zip 解析，classpath/loader_registry.cc）
 add_compile_definitions(DEXVM_SESSION_IO)
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+
+add_library(dexvm_model INTERFACE)
+target_include_directories(dexvm_model INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_library(dexvm_render_contract INTERFACE)
+target_include_directories(dexvm_render_contract INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_library(dexvm_runtime_session STATIC
+  runtime_session/guest_session.cc
+  runtime_session/guest_window.cc
+  runtime_session/presentation_state.cc
+  runtime_session/session_state.cc
+)
+target_link_libraries(dexvm_runtime_session PRIVATE dexvm_model)
 
 add_library(dexvm_dex STATIC
   dex/dex_file.cc
@@ -44,6 +58,7 @@ add_library(dexvm_hostbridge STATIC
   core/toast_bridge.cc
   core/popup_bridge.cc
   core/sensor_bridge.cc
+  core/ui_host_bridge.cc
 )
 
 add_library(dexvm_runtime STATIC
@@ -82,25 +97,28 @@ add_library(dexvm_runtime STATIC
   core/framework_content_storage.cc
   core/framework_resources_theme.cc
   core/framework_view.cc
+  core/framework_window_host.cc
   core/intern_table.cc
   core/gc.cc
 )
 
 target_link_libraries(dexvm_runtime PRIVATE dexvm_hostbridge)
+target_link_libraries(dexvm_runtime PRIVATE dexvm_model)
 
 add_library(dexvm_jni STATIC
-  jni/guest_native_jni_runtime.cc
-  jni/handle_table.cc
-  jni/jni_env.cc
-  jni/native_manager.cc
-  jni/native_shield.S
-  jni/reflection.cc
+  native_binding/guest_native_jni_runtime.cc
+  guest_jni/handle_table.cc
+  guest_jni/jni_env.cc
+  native_binding/native_manager.cc
+  guest_jni/native_shield.S
+  guest_jni/reflection.cc
 )
 
 add_library(dexvm_nativevm STATIC
   nativevm/guest_address_space.cc
   nativevm/elf_image.cc
   nativevm/a64_cpu.cc
+  nativevm/a64_cpu_memory.cc
   nativevm/guest_futex.cc
   nativevm/guest_format.cc
   nativevm/guest_math.cc
@@ -112,11 +130,17 @@ add_library(dexvm_nativevm STATIC
 )
 
 target_link_libraries(dexvm_jni PRIVATE dexvm_nativevm)
+target_link_libraries(dexvm_jni PRIVATE dexvm_model)
 
-add_library(dexvm_session STATIC
-  session/session.cc
-  session/class_loader.cc
+add_library(dexvm_apk_resources STATIC
+  apk_resources/session.cc
 )
+target_link_libraries(dexvm_apk_resources PRIVATE dexvm_model)
+
+add_library(dexvm_classpath STATIC
+  classpath/loader_registry.cc
+)
+target_link_libraries(dexvm_classpath PRIVATE dexvm_model dexvm_apk_resources)
 
 add_library(dexvm_binder STATIC
   binder/binder_domain.cc
@@ -127,24 +151,46 @@ add_library(dexvm_framework STATIC
   framework/lifecycle_driver.cc
   framework/render.cc
 )
+target_link_libraries(dexvm_framework PRIVATE dexvm_model dexvm_render_contract)
 
 add_library(dexvm_bridge STATIC
   bridge/bridge.cc
   bridge/ui_bridge_protocol.cc
 )
+target_link_libraries(dexvm_bridge PRIVATE dexvm_model dexvm_render_contract)
+
+add_library(dexvm_diagnostics STATIC
+  diagnostics/progress_log.cc
+  diagnostics/device_exam/device_exam.cc
+)
+target_link_libraries(dexvm_diagnostics
+  PRIVATE
+    dexvm_runtime_session
+    dexvm_runtime
+    dexvm_jni
+    dexvm_nativevm
+    dexvm_apk_resources
+    dexvm_classpath
+    dexvm_framework
+    dexvm_bridge
+    z
+)
 
 add_library(dexvm SHARED
-  jni/runtime_contract.cpp
-  bridge/ui_bridge_jni.cc
+  contract/host_jni/runtime_contract.cpp
+  contract/host_jni/ui_bridge_jni.cc
 )
 
 target_link_libraries(dexvm
   PRIVATE
+    dexvm_runtime_session
+    dexvm_diagnostics
     dexvm_runtime
     dexvm_hostbridge
     dexvm_jni
     dexvm_nativevm
-    dexvm_session
+    dexvm_apk_resources
+    dexvm_classpath
     dexvm_framework
     dexvm_bridge
     dexvm_binder
@@ -153,6 +199,8 @@ target_link_libraries(dexvm
     dexvm_dex
     z
     android
+    EGL
+    GLESv2
     log
     m
 )

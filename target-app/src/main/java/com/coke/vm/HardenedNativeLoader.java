@@ -41,6 +41,24 @@ public final class HardenedNativeLoader {
         return 591;
     }
 
+    /** Load an entry module whose leaf dependency is not preloaded. */
+    public static int loadNeededGraph() {
+        System.loadLibrary("hardened_dependency_entry");
+        return 706;
+    }
+
+    /** Load the module linked against the packaged libc++_shared runtime. */
+    public static int loadSharedCxx() {
+        System.loadLibrary("hardened_cxx_shared");
+        return 707;
+    }
+
+    /** Load the integer decoded-block cache equivalence fixture. */
+    public static int loadBlockCache() {
+        System.loadLibrary("hardened_block_cache");
+        return 708;
+    }
+
     /** Load the PT_TLS / per-thread ELF TLS compatibility module. */
     public static int loadTls() {
         System.loadLibrary("hardened_tls");

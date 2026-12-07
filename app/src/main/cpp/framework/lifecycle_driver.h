@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "core/interpreter.h"
-#include "session/session.h"
+#include "apk_resources/session.h"
 
 namespace dexvm::framework {
 
@@ -20,7 +20,7 @@ namespace dexvm::framework {
 struct ProviderSpec {
   std::string class_name;  // dot 名或 descriptor
   int32_t init_order = 0;
-  session::ProviderEntry entry;  // manifest 值投影源（缺省 = 无 manifest 条目）
+  apk::ProviderEntry entry;  // manifest 值投影源（缺省 = 无 manifest 条目）
 };
 
 struct LifecycleConfig {
@@ -31,19 +31,19 @@ struct LifecycleConfig {
 };
 
 // 从 ManifestInfo 生成配置（相对名按包名展开；providers 按 initOrder 降序）。
-LifecycleConfig ConfigFromManifest(const session::ManifestInfo& manifest);
+LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest);
 
 // ---- manifest 值投影装配（AOSP PackageParser/PackageItemInfo 同型语义）----
 // <meta-data> 投影 -> android.os.Bundle（typed value 分型 put：string/int/bool/
 // float/resource->int；AOSP parseMetaData 同口径）。空清单 / 无 Bundle 类 /
 // 构造失败 -> nullptr（AOSP：无 <meta-data> = metaData null）。
 dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
-                                           const std::vector<session::MetaEntry>& metas);
+                                           const std::vector<apk::MetaEntry>& metas);
 
 // PackageInfo.versionCode/versionName = manifest 真值（字段按名定位；
-// semface（jni/runtime_contract.cpp）与宿主测试共用同一投影）。
+// semface（contract/host_jni/runtime_contract.cpp）与宿主测试共用同一投影）。
 void ProjectPackageInfo(dexvm::runtime::VMState& state, dexvm::runtime::VObject* package_info,
-                        const session::ManifestInfo& manifest);
+                        const apk::ManifestInfo& manifest);
 
 // manifest ProviderEntry -> ProviderInfo 实例（AOSP ProviderInfo 公开字段面全
 // 装配：相对名已展开的 name 由调用方给；authority 原串保留；applicationInfo =
@@ -51,7 +51,7 @@ void ProjectPackageInfo(dexvm::runtime::VMState& state, dexvm::runtime::VObject*
 // resolveContentProvider 注册表（RegisterProviderInfo）共用本装配。
 dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
                                               const std::string& package_name,
-                                              const session::ProviderEntry& entry,
+                                              const apk::ProviderEntry& entry,
                                               dexvm::runtime::VObject** out);
 
 // Resources 面字节缝挂载（session arsc/zip/AXML -> framework_builtins 钩子；

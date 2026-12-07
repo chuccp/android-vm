@@ -1,6 +1,7 @@
 package android.view.accessibility;
 
 import android.content.Context;
+import android.os.Handler;
 
 import java.util.Collections;
 import java.util.List;
@@ -42,17 +43,29 @@ public class AccessibilityManager {
         return false;
     }
 
-    public void addAccessibilityStateChangeListener(AccessibilityStateChangeListener listener) {
+    public boolean addAccessibilityStateChangeListener(
+            AccessibilityStateChangeListener listener) {
+        return listener != null;
     }
 
-    public void removeAccessibilityStateChangeListener(AccessibilityStateChangeListener listener) {
+    public void addAccessibilityStateChangeListener(
+            AccessibilityStateChangeListener listener, Handler handler) {
+        addAccessibilityStateChangeListener(listener);
     }
 
-    public void addTouchExplorationStateChangeListener(TouchExplorationStateChangeListener listener) {
+    public boolean removeAccessibilityStateChangeListener(
+            AccessibilityStateChangeListener listener) {
+        return listener != null;
     }
 
-    public void removeTouchExplorationStateChangeListener(
+    public boolean addTouchExplorationStateChangeListener(
             TouchExplorationStateChangeListener listener) {
+        return listener != null;
+    }
+
+    public boolean removeTouchExplorationStateChangeListener(
+            TouchExplorationStateChangeListener listener) {
+        return listener != null;
     }
 
     public List<AccessibilityServiceInfo> getEnabledAccessibilityServiceList(

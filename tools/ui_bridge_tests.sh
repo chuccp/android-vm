@@ -49,8 +49,8 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \
-  "$CPP/session/session.cc" \
-  "$CPP/session/class_loader.cc" \
+  "$CPP/apk_resources/session.cc" \
+  "$CPP/classpath/loader_registry.cc" \
   "$CPP/framework/lifecycle_driver.cc" \
   "$CPP/framework/render.cc" \
   "$CPP/bridge/bridge.cc" \
@@ -153,13 +153,59 @@ echo "==== screenshot ===="
 ls -la "$OUT/ui_bridge_screen.png"
 
 echo "==== click injection（host tap -> viewId -> guest 通路） ===="
-# 从 dump 解析「Tap the virtual layout」按钮 bounds，点其中心（点击回灌）
-TAP_XY="$(echo "$DUMP_FLAT" | python3 -c "
+# target-app 可持久化 section 选择；先通过导航按钮进入 Basics，再点击 guest 按钮。
+"$ADB" -s "$DEVICE_SERIAL" shell uiautomator dump /sdcard/ui_bridge_nav.xml >/dev/null 2>&1
+NAV_XML="$("$ADB" -s "$DEVICE_SERIAL" shell cat /sdcard/ui_bridge_nav.xml)"
+NAV_XY="$(echo "$NAV_XML" | python3 -c "
 import re, sys
 s = sys.stdin.read()
 for m in re.finditer(r'<node[^>]*>', s):
-    if 'Tap the virtual layout' in m.group(0):
-        b = re.search(r'bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"', m.group(0))
+    tag = m.group(0)
+    if 'class=\"android.widget.ImageButton\"' not in tag or 'clickable=\"true\"' not in tag:
+        continue
+    b = re.search(r'bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"', tag)
+    if b:
+        x1, y1, x2, y2 = map(int, b.groups())
+        print((x1 + x2) // 2, (y1 + y2) // 2)
+        break
+")"
+if [ -z "$NAV_XY" ]; then
+  echo "FAIL: cannot locate section navigation button" >&2
+  exit 1
+fi
+"$ADB" -s "$DEVICE_SERIAL" shell input tap $NAV_XY
+sleep 1
+"$ADB" -s "$DEVICE_SERIAL" shell uiautomator dump /sdcard/ui_bridge_nav_open.xml >/dev/null 2>&1
+NAV_OPEN_XML="$("$ADB" -s "$DEVICE_SERIAL" shell cat /sdcard/ui_bridge_nav_open.xml)"
+BASICS_XY="$(echo "$NAV_OPEN_XML" | python3 -c "
+import re, sys
+s = sys.stdin.read()
+for m in re.finditer(r'<node[^>]*>', s):
+    tag = m.group(0)
+    if 'text=\"Basics\"' not in tag:
+        continue
+    b = re.search(r'bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"', tag)
+    if b:
+        x1, y1, x2, y2 = map(int, b.groups())
+        print((x1 + x2) // 2, (y1 + y2) // 2)
+        break
+")"
+if [ -z "$BASICS_XY" ]; then
+  echo "FAIL: cannot locate Basics section" >&2
+  exit 1
+fi
+"$ADB" -s "$DEVICE_SERIAL" shell input tap $BASICS_XY
+sleep 2
+"$ADB" -s "$DEVICE_SERIAL" shell uiautomator dump /sdcard/ui_bridge_actions.xml >/dev/null 2>&1
+ACTIONS_XML="$("$ADB" -s "$DEVICE_SERIAL" shell cat /sdcard/ui_bridge_actions.xml)"
+# 解析 Button bounds 后点中心；宿主按钮文本可能由平台转换为大写。
+TAP_XY="$(echo "$ACTIONS_XML" | python3 -c "
+import re, sys
+s = sys.stdin.read()
+for m in re.finditer(r'<node[^>]*>', s):
+    tag = m.group(0)
+    if 'tap the virtual layout' in tag.lower():
+        b = re.search(r'bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"', tag)
         if b:
             x1, y1, x2, y2 = map(int, b.groups())
             print((x1 + x2) // 2, (y1 + y2) // 2)

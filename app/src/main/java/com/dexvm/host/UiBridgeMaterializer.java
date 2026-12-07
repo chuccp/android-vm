@@ -42,7 +42,6 @@ import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_RADII;
 import static com.dexvm.host.UiBridgeProtocol.PROP_IMAGE_SCALE_TYPE;
 import static com.dexvm.host.UiBridgeProtocol.PROP_INCLUDE_FONT_PADDING;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_GRAVITY;
-import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_KIND;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_MARGINS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_PARAMS;
 import static com.dexvm.host.UiBridgeProtocol.PROP_LAYOUT_WEIGHT;
@@ -159,6 +158,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -173,21 +173,13 @@ import java.util.Set;
  * 为绝对坐标——物化容器按 bounds 绝对摆放子 View（不重跑宿主 measure 语义），
  * 文本/颜色等字段态直接映射宿主控件（像素不作金样，随宿主渲染器漂移）。
  * 属性 patch 增量应用（Update/加减节点）；点击回灌：宿主点击 -> viewId ->
- * guest listener 注入（NativeBridge.nativeDispatchViewClick）。
+ * guest listener 注入。
  *
  * <p>通用 framework 桥接形态：本解析面对 HostHandle/PropValue 泛型编码（kind
  * 扩展后续 Context 服务/Window/资源对象复用）；P1 只物化 kind=View。
  */
 public final class UiBridgeMaterializer {
     private static final String TAG = "DexVmUiBridge";
-
-    /** apply() 产物：物化根 + 协议面统计（revision 脏计数随 patch 累积）。 */
-    public static final class Result {
-        public View root;
-        public boolean patch;
-        public int nodeCount;
-        public int drawCommands;
-    }
 
     /** Stable, MCP-friendly view snapshot derived from the materialized tree. */
     static final class UiNodeSnapshot {
@@ -213,6 +205,7 @@ public final class UiBridgeMaterializer {
     // ---- 状态 ----
 
     private final Context context;
+    private final GuestInputPort input;
     private final Map<Integer, View> views = new HashMap<>(); // object_id -> host View
     private final Map<Integer, Node> nodes = new HashMap<>();
     // guest traversal 已产出有效绝对几何的节点；其余节点交给宿主 measure/layout
@@ -277,6 +270,10 @@ public final class UiBridgeMaterializer {
     private UiBridgeMediaResolver mediaResolver;
 
     public UiBridgeMaterializer(Context context) {
+        this(context, NativeGuestInput.INSTANCE);
+    }
+
+    UiBridgeMaterializer(Context context, GuestInputPort input) {
         // guest DisplayMetrics 固定 320dpi（framework_resources_theme.cc），宿主模拟器约
         // 420dpi；不覆盖会让 Switch/Button/EditText 等宿主控件按宿主密度
         // 自量，比 guest 布局大约 30%。物化控件统一用 guest 密度出画。
@@ -284,6 +281,7 @@ public final class UiBridgeMaterializer {
         cfg.densityDpi = 320;
         this.context = new ContextThemeWrapper(
                 context.createConfigurationContext(cfg), R.style.GuestUiTheme);
+        this.input = input;
     }
 
     /** 目标 APK 路径（VideoView 的 android.resource:// 源从 APK 抽包真播放）。 */
@@ -362,73 +360,96 @@ public final class UiBridgeMaterializer {
         return null;
     }
 
-    View findViewByObjectId(int objectId) {
-        return views.get(objectId);
-    }
-
     /** Snapshot all materialized nodes in guest logical coordinates. */
     List<UiNodeSnapshot> snapshotNodes() {
         List<UiNodeSnapshot> result = new ArrayList<>();
         if (root == null) return result;
         int[] rootLocation = new int[2];
         root.getLocationInWindow(rootLocation);
+        List<Node> roots = new ArrayList<>();
         for (Node node : nodes.values()) {
-            View view = views.get(node.objectId);
-            if (view == null) continue;
-            UiNodeSnapshot out = new UiNodeSnapshot();
-            out.objectId = node.objectId;
-            out.parentId = node.parentId;
-            out.guestViewId = node.guestViewId;
-            out.className = node.className == null ? "" : node.className;
-            out.children.addAll(node.children);
-            out.visible = view.getVisibility() == View.VISIBLE;
-            out.clickable = view.hasOnClickListeners()
-                    || hasInt(node.prop(PROP_HAS_CLICK), false)
-                    || hasInt(node.prop(PROP_HAS_ITEM_CLICK), false);
-            out.longClickable = view.isLongClickable()
-                    || hasInt(node.prop(PROP_HAS_LONG_CLICK), false);
-            out.focusable = view.isFocusable() || hasInt(node.prop(PROP_FOCUSABLE), false);
-            out.focused = view.isFocused() || hasInt(node.prop(PROP_FOCUSED), false);
-            out.enabled = view.isEnabled() && !hasExplicitFalse(node.prop(PROP_ENABLED));
-            out.selected = view.isSelected() || hasInt(node.prop(PROP_SELECTED), false);
-            out.checkable = view instanceof android.widget.Checkable;
-            out.checked = out.checkable
-                    ? ((android.widget.Checkable) view).isChecked()
-                    : hasInt(node.prop(PROP_CHECKED), false);
-
-            Prop text = node.prop(PROP_TEXT);
-            if (text != null && text.s != null) out.text = text.s;
-            else if (view instanceof TextView) out.text = ((TextView) view).getText().toString();
-            Prop description = node.prop(PROP_CONTENT_DESCRIPTION);
-            if (description != null && description.s != null) {
-                out.contentDescription = description.s;
-            } else if (view.getContentDescription() != null) {
-                out.contentDescription = view.getContentDescription().toString();
-            }
-
-            Prop bounds = node.prop(PROP_BOUNDS);
-            if (bounds != null && bounds.rect[2] > bounds.rect[0]
-                    && bounds.rect[3] > bounds.rect[1]) {
-                out.bounds.set(bounds.rect[0], bounds.rect[1],
-                        bounds.rect[2], bounds.rect[3]);
-            } else {
-                int[] location = new int[2];
-                view.getLocationInWindow(location);
-                float scaleX = 1f;
-                float scaleY = 1f;
-                if (root.getParent() instanceof View) {
-                    View hostSurface = (View) root.getParent();
-                    scaleX = Math.max(0.01f, hostSurface.getScaleX());
-                    scaleY = Math.max(0.01f, hostSurface.getScaleY());
-                }
-                int left = Math.round((location[0] - rootLocation[0]) / scaleX);
-                int top = Math.round((location[1] - rootLocation[1]) / scaleY);
-                out.bounds.set(left, top,
-                        left + view.getWidth(), top + view.getHeight());
-            }
-            result.add(out);
+            if (!nodes.containsKey(node.parentId)) roots.add(node);
+        }
+        roots.sort((left, right) -> {
+            int order = Integer.compare(left.childIndex, right.childIndex);
+            return order != 0 ? order : Integer.compare(left.objectId, right.objectId);
+        });
+        Set<Integer> visited = new HashSet<>();
+        for (Node node : roots) {
+            appendSnapshotNode(node, rootLocation, result, visited);
+        }
+        List<Node> remaining = new ArrayList<>();
+        for (Node node : nodes.values()) {
+            if (!visited.contains(node.objectId)) remaining.add(node);
+        }
+        remaining.sort((left, right) -> Integer.compare(left.objectId, right.objectId));
+        for (Node node : remaining) {
+            appendSnapshotNode(node, rootLocation, result, visited);
         }
         return result;
+    }
+
+    private void appendSnapshotNode(Node node, int[] rootLocation,
+                                    List<UiNodeSnapshot> result, Set<Integer> visited) {
+        if (!visited.add(node.objectId)) return;
+        View view = views.get(node.objectId);
+        if (view == null) return;
+        UiNodeSnapshot out = new UiNodeSnapshot();
+        out.objectId = node.objectId;
+        out.parentId = node.parentId;
+        out.guestViewId = node.guestViewId;
+        out.className = node.className == null ? "" : node.className;
+        out.children.addAll(node.children);
+        out.visible = view.isShown() && view.getAlpha() > 0f;
+        out.clickable = view.hasOnClickListeners()
+                || hasInt(node.prop(PROP_HAS_CLICK), false)
+                || hasInt(node.prop(PROP_HAS_ITEM_CLICK), false);
+        out.longClickable = view.isLongClickable()
+                || hasInt(node.prop(PROP_HAS_LONG_CLICK), false);
+        out.focusable = view.isFocusable() || hasInt(node.prop(PROP_FOCUSABLE), false);
+        out.focused = view.isFocused() || hasInt(node.prop(PROP_FOCUSED), false);
+        out.enabled = view.isEnabled() && !hasExplicitFalse(node.prop(PROP_ENABLED));
+        out.selected = view.isSelected() || hasInt(node.prop(PROP_SELECTED), false);
+        out.checkable = view instanceof android.widget.Checkable;
+        out.checked = out.checkable
+                ? ((android.widget.Checkable) view).isChecked()
+                : hasInt(node.prop(PROP_CHECKED), false);
+
+        Prop text = node.prop(PROP_TEXT);
+        if (text != null && text.s != null) out.text = text.s;
+        else if (view instanceof TextView) out.text = ((TextView) view).getText().toString();
+        Prop description = node.prop(PROP_CONTENT_DESCRIPTION);
+        if (description != null && description.s != null) {
+            out.contentDescription = description.s;
+        } else if (view.getContentDescription() != null) {
+            out.contentDescription = view.getContentDescription().toString();
+        }
+
+        Prop bounds = node.prop(PROP_BOUNDS);
+        if (bounds != null && bounds.rect[2] > bounds.rect[0]
+                && bounds.rect[3] > bounds.rect[1]) {
+            out.bounds.set(bounds.rect[0], bounds.rect[1],
+                    bounds.rect[2], bounds.rect[3]);
+        } else {
+            int[] location = new int[2];
+            view.getLocationInWindow(location);
+            float scaleX = 1f;
+            float scaleY = 1f;
+            if (root.getParent() instanceof View) {
+                View hostSurface = (View) root.getParent();
+                scaleX = Math.max(0.01f, hostSurface.getScaleX());
+                scaleY = Math.max(0.01f, hostSurface.getScaleY());
+            }
+            int left = Math.round((location[0] - rootLocation[0]) / scaleX);
+            int top = Math.round((location[1] - rootLocation[1]) / scaleY);
+            out.bounds.set(left, top,
+                    left + view.getWidth(), top + view.getHeight());
+        }
+        result.add(out);
+        for (Integer childId : node.children) {
+            Node child = nodes.get(childId);
+            if (child != null) appendSnapshotNode(child, rootLocation, result, visited);
+        }
     }
 
     private static boolean hasInt(Prop prop, boolean fallback) {
@@ -440,7 +461,7 @@ public final class UiBridgeMaterializer {
     }
 
     /** 全量/增量 envelope 应用 -> 物化（增量为 patch 时就地更新现有树）。 */
-    public Result apply(byte[] envelope) {
+    public View apply(byte[] envelope) {
         if (envelope == null || envelope.length < 20) {
             throw new IllegalStateException("ui-bridge: empty/short envelope");
         }
@@ -460,16 +481,16 @@ public final class UiBridgeMaterializer {
             throw new IllegalStateException("ui-bridge: segment length mismatch");
         }
 
-        Result result = new Result();
-        result.patch = kind == KIND_PATCH;
+        boolean patch = kind == KIND_PATCH;
+        int nodeCount;
 
         if (kind == KIND_FULL) {
             List<Node> list = UiBridgeEnvelopeParser.parseFull(buf);
-            result.nodeCount = list.size();
+            nodeCount = list.size();
             rebuild(list);
         } else if (kind == KIND_PATCH) {
             List<PatchOp> ops = UiBridgeEnvelopeParser.parsePatch(buf);
-            result.nodeCount = views.size();
+            nodeCount = views.size();
             dirtyCount += ops.size();
             applyOps(ops);
         } else {
@@ -477,10 +498,9 @@ public final class UiBridgeMaterializer {
         }
 
         buf.position(snapshotEnd);
-        result.drawCommands = UiBridgeEnvelopeParser.countDrawCommands(buf, drawBytes);
-        result.root = root;
-        UiBridgeDiagnostics.logApplied(TAG, revision, result.patch, result.nodeCount,
-                result.drawCommands, dirtyCount, root, nodes, views);
+        int drawCommands = UiBridgeEnvelopeParser.countDrawCommands(buf, drawBytes);
+        UiBridgeDiagnostics.logApplied(TAG, revision, patch, nodeCount, drawCommands,
+                dirtyCount, root, nodes, views);
         final View activeRoot = root;
         activeRoot.post(() -> {
             if (activeRoot.findFocus() == null) {
@@ -488,7 +508,7 @@ public final class UiBridgeMaterializer {
                 if (guestFocused != null) guestFocused.requestFocus();
             }
         });
-        return result;
+        return root;
     }
 
     // ---- 全量重建 ----
@@ -734,7 +754,7 @@ public final class UiBridgeMaterializer {
             @Override public void onClick(View v) {
                 String status;
                 try {
-                    status = NativeBridge.nativeDispatchPopupEvent(token, 1, 0);
+                    status = input.popupEvent(token, 1, 0);
                 } catch (Throwable t) {
                     status = "error: " + t;
                 }
@@ -1168,7 +1188,7 @@ public final class UiBridgeMaterializer {
                 tb.setNavigationOnClickListener(vv -> {
                     String status;
                     try {
-                        status = NativeBridge.nativeDispatchViewObjectClick(node.objectId);
+                        status = input.click(node.objectId);
                     } catch (Throwable t) {
                         status = "error: " + t;
                     }
@@ -1183,7 +1203,7 @@ public final class UiBridgeMaterializer {
             tb.setOnMenuItemClickListener(item -> {
                 String status;
                 try {
-                    status = NativeBridge.nativeDispatchViewMenuClick(objectId,
+                    status = input.menuClick(objectId,
                             item.getItemId());
                 } catch (Throwable t) {
                     status = "error: " + t;
@@ -1273,7 +1293,7 @@ public final class UiBridgeMaterializer {
     private void dispatchFields(int objectId, int a, int b, int c) {
         String status;
         try {
-            status = NativeBridge.nativeDispatchViewFields(objectId, a, b, c);
+            status = input.fields(objectId, a, b, c);
         } catch (Throwable t) {
             status = "error: " + t;
         }
@@ -1296,6 +1316,16 @@ public final class UiBridgeMaterializer {
     }
 
     private void applyProps(View v, Node node) {
+        applyTextProps(v, node);
+        applyImageProps(v, node);
+        applyBackgroundProps(v, node);
+        applyControlProps(v, node);
+        applySelectionProps(v, node);
+        applyWidgetProps(v, node);
+        applyLayoutProps(v, node);
+    }
+
+    private void applyTextProps(View v, Node node) {
         if (v instanceof TextView) {
             TextView tv = (TextView) v;
             Prop text = node.prop(PROP_TEXT);
@@ -1386,6 +1416,9 @@ public final class UiBridgeMaterializer {
                 tv.setText(styled);
             }
         }
+    }
+
+    private void applyImageProps(View v, Node node) {
         if (v instanceof ImageView) {
             Prop pixels = node.prop(PROP_IMAGE_PIXELS);
             Prop img = node.prop(PROP_IMAGE_BYTES);
@@ -1423,6 +1456,9 @@ public final class UiBridgeMaterializer {
             }
             ((ImageView) v).setImageDrawable(imageDrawable);
         }
+    }
+
+    private void applyBackgroundProps(View v, Node node) {
         Prop backgroundResource = node.prop(PROP_BACKGROUND_RESOURCE);
         int resourceId = backgroundResource != null ? backgroundResource.asInt() : 0;
         boolean resourceApplied = false;
@@ -1466,6 +1502,9 @@ public final class UiBridgeMaterializer {
                 appliedBackgroundTint.put(v, tint);
             }
         }
+    }
+
+    private void applyControlProps(View v, Node node) {
         if (v instanceof ProgressBar) {
             Prop progress = node.prop(PROP_PROGRESS);
             if (progress != null) ((ProgressBar) v).setProgress(progress.asInt());
@@ -1505,6 +1544,9 @@ public final class UiBridgeMaterializer {
                 ((SeekBar) v).setProgressTintList(tint);
             }
         }
+    }
+
+    private void applySelectionProps(View v, Node node) {
         if (v instanceof CheckedTextView) {
             Prop checked = node.prop(PROP_CHECKED);
             if (checked != null) {
@@ -1528,6 +1570,9 @@ public final class UiBridgeMaterializer {
                 suppressRatingEvents.remove(ratingBar);
             }
         }
+    }
+
+    private void applyWidgetProps(View v, Node node) {
         if (v instanceof androidx.drawerlayout.widget.DrawerLayout) {
             Prop open = node.prop(PROP_DRAWER_OPEN);
             if (open != null) {
@@ -1657,6 +1702,9 @@ public final class UiBridgeMaterializer {
                 ((HostGridLayout) v).applyColumnCount(columns.asInt());
             }
         }
+    }
+
+    private void applyLayoutProps(View v, Node node) {
         Prop pad = node.prop(PROP_PADDING);
         if (pad != null
                 && (v.getPaddingLeft() != pad.rect[0] || v.getPaddingTop() != pad.rect[1]
@@ -2037,7 +2085,7 @@ public final class UiBridgeMaterializer {
             v.setSelected(hasFocus);
             v.refreshDrawableState();
             try {
-                String status = NativeBridge.nativeDispatchViewFocus(objectId, hasFocus);
+                String status = input.focus(objectId, hasFocus);
                 Log.i(TAG, "host focus objectId=" + objectId + " focused=" + hasFocus
                         + " -> " + status);
             } catch (Throwable t) {
@@ -2094,7 +2142,7 @@ public final class UiBridgeMaterializer {
                     // 按快照 handle.object_id 回灌：mId 为 0 的视图（tab 容器/
                     // 自绘行）在 viewId 通道会撞到任意无 id 记录，派发到已回收
                     // 监听器（dirty reference InternalError）。
-                    status = NativeBridge.nativeDispatchViewObjectClick(objectId);
+                    status = input.click(objectId);
                 } catch (Throwable t) {
                     status = "error: " + t;
                 }
@@ -2103,10 +2151,10 @@ public final class UiBridgeMaterializer {
         });
     }
 
-    private static void dispatchAdapterClick(int objectId, int position, long id) {
+    private void dispatchAdapterClick(int objectId, int position, long id) {
         String status;
         try {
-            status = NativeBridge.nativeDispatchViewAdapter(objectId, position, id);
+            status = input.adapterClick(objectId, position, id);
         } catch (Throwable t) {
             status = "error: " + t;
         }
@@ -2114,10 +2162,10 @@ public final class UiBridgeMaterializer {
                 + " -> " + status);
     }
 
-    private static void dispatchAdapterSelection(int objectId, int position) {
+    private void dispatchAdapterSelection(int objectId, int position) {
         String status;
         try {
-            status = NativeBridge.nativeDispatchViewAdapterSelection(objectId, position);
+            status = input.adapterSelection(objectId, position);
         } catch (Throwable t) {
             status = "error: " + t;
         }
@@ -2145,7 +2193,7 @@ public final class UiBridgeMaterializer {
                 pendingHostEdits.put(v, android.os.SystemClock.uptimeMillis());
                 String status;
                 try {
-                    status = NativeBridge.nativeDispatchViewText(objectId, text);
+                    status = input.text(objectId, text);
                 } catch (Throwable t) {
                     status = "error: " + t;
                 }
@@ -2180,7 +2228,7 @@ public final class UiBridgeMaterializer {
     private void dispatchSeek(int objectId, int progress, int phase) {
         String status;
         try {
-            status = NativeBridge.nativeDispatchViewSeek(objectId, progress, phase);
+            status = input.seek(objectId, progress, phase);
         } catch (Throwable t) {
             status = "error: " + t;
         }
@@ -2201,7 +2249,7 @@ public final class UiBridgeMaterializer {
     private void dispatchRating(int objectId, int milliRating) {
         String status;
         try {
-            status = NativeBridge.nativeDispatchViewRating(objectId, milliRating);
+            status = input.rating(objectId, milliRating);
         } catch (Throwable t) {
             status = "error: " + t;
         }
@@ -2223,7 +2271,7 @@ public final class UiBridgeMaterializer {
             public boolean onLongClick(View vv) {
                 String status;
                 try {
-                    status = NativeBridge.nativeDispatchViewLongClick(objectId);
+                    status = input.longClick(objectId);
                 } catch (Throwable t) {
                     status = "error: " + t;
                 }
@@ -2259,7 +2307,7 @@ public final class UiBridgeMaterializer {
         if (last != null && last == open) return;
         String status;
         try {
-            status = NativeBridge.nativeDispatchViewDrawer(objectId, open);
+            status = input.drawer(objectId, open);
         } catch (Throwable t) {
             status = "error: " + t;
         }

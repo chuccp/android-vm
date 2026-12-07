@@ -23,7 +23,7 @@
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
-#include "session/session.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -240,7 +240,7 @@ int main(int argc, char** argv) {
 
   // ---- boot + fixture 装载 ----
   {
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {
@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
       owned_dex.push_back(std::move(dex_file));
     }
   }
-  auto app_session = dexvm::session::Session::Open(fixture_apk, &err);
+  auto app_session = dexvm::apk::Session::Open(fixture_apk, &err);
   CHECK(app_session != nullptr && !app_session->dex_blobs().empty(), "open fixture APK");
   if (app_session == nullptr) {
     std::printf("  error: %s\n", err.c_str());

@@ -16,7 +16,7 @@
 #include "core/class_linker.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
-#include "session/session.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
 
   {
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     if (boot == nullptr || boot->dex_blobs().empty()) {
       std::printf("FAIL: open runtime.dex: %s\n", err.c_str());
       return 1;
@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
     }
   }
   {
-    auto app = dexvm::session::Session::Open(fixture_dex, &err);
+    auto app = dexvm::apk::Session::Open(fixture_dex, &err);
     if (app == nullptr || app->dex_blobs().empty()) {
       std::printf("FAIL: open fixture dex: %s\n", err.c_str());
       return 1;

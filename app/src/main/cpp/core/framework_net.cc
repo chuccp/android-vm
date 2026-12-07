@@ -10,14 +10,18 @@
 // 这不是伪造宿主事实，而是 AOSP starting window 口径下“网络尚未就绪”的
 // 启动语义——app 的配置/埋点请求直接走本地默认值，避免首帧被网络等待拖住；
 // 首帧出现后立即恢复在线投影。
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/system.h"
+#include "core/builtins_api/classloader.h"
 #include "core/boot_network.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
-#include "core/framework_builtins_internal.h"
+#include "core/framework_api/net.h"
+#include "core/framework_api/misc.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "core/vm_types.h"
+#include "model/object_access.h"
 
 #include <atomic>
 #include <cstring>
@@ -25,6 +29,7 @@
 #include <vector>
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 namespace {
 std::atomic<bool> g_boot_network_offline{false};
@@ -148,46 +153,34 @@ void SetStaticRef(VClass* klass, const char* name, ObjHeader* value) {
 
 ObjHeader* GetStaticRef(VClass* klass, const char* name) {
   if (klass == nullptr) return nullptr;
-  for (size_t i = 0; i < klass->static_fields.size(); i++) {
-    if (klass->static_fields[i].name == name) return klass->static_storage[i].ref;
-  }
-  return nullptr;
+  VField* field = object_access::FindStaticField(klass, name);
+  if (field == nullptr || field->offset >= klass->static_storage.size()) return nullptr;
+  return klass->static_storage[field->offset].ref;
 }
 
 VField* FindField(VObject* obj, const char* name) {
   if (obj == nullptr || obj->klass == nullptr) return nullptr;
-  for (VClass* k = obj->klass; k != nullptr; k = k->super_class) {
-    for (auto& f : k->instance_fields) {
-      if (f.name == name) return &f;
-    }
-  }
-  return nullptr;
+  return object_access::FindInstanceField(obj->klass, name);
 }
 
 int32_t GetIntField(VObject* obj, const char* name) {
-  VField* f = FindField(obj, name);
-  if (f == nullptr) return 0;
-  int32_t v = 0;
-  std::memcpy(&v, obj->field_data() + f->offset, sizeof(v));
-  return v;
+  VField* field = FindField(obj, name);
+  return field != nullptr ? object_access::GetIField(obj, field->offset) : 0;
 }
 
 void SetIntField(VObject* obj, const char* name, int32_t value) {
-  VField* f = FindField(obj, name);
-  if (f != nullptr) std::memcpy(obj->field_data() + f->offset, &value, sizeof(value));
+  VField* field = FindField(obj, name);
+  if (field != nullptr) object_access::SetIField(obj, field->offset, value);
 }
 
 ObjHeader* GetRefField(VObject* obj, const char* name) {
-  VField* f = FindField(obj, name);
-  if (f == nullptr) return nullptr;
-  ObjHeader* v = nullptr;
-  std::memcpy(&v, obj->field_data() + f->offset, sizeof(v));
-  return v;
+  VField* field = FindField(obj, name);
+  return field != nullptr ? object_access::GetRefField(obj, field->offset) : nullptr;
 }
 
 void SetRefField(VObject* obj, const char* name, ObjHeader* value) {
-  VField* f = FindField(obj, name);
-  if (f != nullptr) std::memcpy(obj->field_data() + f->offset, &value, sizeof(value));
+  VField* field = FindField(obj, name);
+  if (field != nullptr) object_access::SetRefField(obj, field->offset, value);
 }
 
 ObjHeader* NewString(ClassLinker* linker, const std::string& text) {

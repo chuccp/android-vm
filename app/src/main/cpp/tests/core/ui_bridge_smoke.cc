@@ -25,8 +25,8 @@
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
 #include "framework/render.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -384,7 +384,7 @@ int main(int argc, char** argv) {
   std::string err;
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
   {
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {
@@ -400,7 +400,7 @@ int main(int argc, char** argv) {
   // 覆写（setOnClickListener/onMeasure/onLayout）随此落到真实类上。
   RegisterRenderPipeline(&linker);
   auto add_app_dex = [&](const std::string& path, const char* label) -> bool {
-    auto session = dexvm::session::Session::Open(path, &err);
+    auto session = dexvm::apk::Session::Open(path, &err);
     if (session == nullptr || session->dex_blobs().empty()) {
       CHECK(false, (std::string("open ") + label + ": " + err).c_str());
       return false;
@@ -697,15 +697,15 @@ int main(int argc, char** argv) {
           "probe alloc+init");
     if (probe == nullptr) return 1;
 
-    CHECK(dexvm::bridge::GuestClickListenerCount() == 0, "no listeners registered yet");
+    CHECK(dexvm::bridge::GuestClickListenerCount(state) == 0, "no listeners registered yet");
     Value lv{};
     lv.ref = probe;
     CHECK(CallVirtual(state, tv_a, "setOnClickListener", {"Landroid/view/View$OnClickListener;"},
                       "V", &lv, 1, nullptr),
           "setOnClickListener (bridge seam override)");
-    CHECK(dexvm::bridge::GuestClickListenerCount() == 1, "listener registered");
-    CHECK(dexvm::bridge::HasGuestClickListener(tv_a), "HasGuestClickListener(view)");
-    CHECK(!dexvm::bridge::HasGuestClickListener(tv_b), "other view has no listener");
+    CHECK(dexvm::bridge::GuestClickListenerCount(state) == 1, "listener registered");
+    CHECK(dexvm::bridge::HasGuestClickListener(state, tv_a), "HasGuestClickListener(view)");
+    CHECK(!dexvm::bridge::HasGuestClickListener(state, tv_b), "other view has no listener");
 
     // host 点击回灌：viewId=7 -> tv_a 的 listener.onClick(tv_a)
     std::string status = InjectGuestClick(&state, 7);
@@ -748,8 +748,9 @@ int main(int argc, char** argv) {
           "snapshot hasClickListener=true after set");
 
     // 登记表清空
-    dexvm::bridge::ClearGuestClickListeners();
-    CHECK(dexvm::bridge::GuestClickListenerCount() == 0, "ClearGuestClickListeners empties");
+    dexvm::bridge::ClearGuestClickListeners(state);
+    CHECK(dexvm::bridge::GuestClickListenerCount(state) == 0,
+          "ClearGuestClickListeners empties");
   }
 
   // ================================================================
@@ -758,7 +759,7 @@ int main(int argc, char** argv) {
   std::printf("---- bridge-track first frame (target-app lifecycle) ----\n");
   ResetUiBridgeProtocol();
   {
-    auto app_session = dexvm::session::Session::Open(target_apk, &err);
+    auto app_session = dexvm::apk::Session::Open(target_apk, &err);
     CHECK(app_session != nullptr && app_session->has_manifest(), "target manifest present");
     if (app_session == nullptr) return 1;
     LifecycleConfig cfg = ConfigFromManifest(app_session->manifest());

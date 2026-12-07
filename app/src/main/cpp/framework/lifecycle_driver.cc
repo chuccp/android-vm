@@ -17,7 +17,9 @@
 
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
-#include "session/class_loader.h"
+#include "model/object_access.h"
+#include "classpath/loader_registry.h"
+#include "vm/virtual_invoke.h"
 
 namespace dexvm::framework {
 
@@ -31,6 +33,9 @@ using dexvm::runtime::VMethod;
 using dexvm::runtime::VMState;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VString;
+using dexvm::runtime::object_access::FindInstanceField;
+using dexvm::runtime::object_access::GetRefField;
+using dexvm::runtime::object_access::SetRefField;
 
 // AOSP PackageParser 相对名展开：'.X' -> pkg.X；含 '.' 原样；否则 pkg.X。
 std::string ExpandName(const std::string& pkg, const std::string& name) {
@@ -38,25 +43,6 @@ std::string ExpandName(const std::string& pkg, const std::string& name) {
   if (name[0] == '.') return pkg + name;
   if (name.find('.') != std::string::npos) return name;
   return pkg + "." + name;
-}
-
-VField* FindInstanceField(VClass* klass, const char* name) {
-  for (VClass* k = klass; k != nullptr; k = k->super_class) {
-    for (auto& f : k->instance_fields) {
-      if (f.name == name) return &f;
-    }
-  }
-  return nullptr;
-}
-
-ObjHeader* GetRefField(VObject* o, uint32_t off) {
-  ObjHeader* v = nullptr;
-  std::memcpy(&v, o->field_data() + off, sizeof(v));
-  return v;
-}
-
-void SetRefField(VObject* o, uint32_t off, ObjHeader* v) {
-  std::memcpy(o->field_data() + off, &v, sizeof(v));
 }
 
 // UTF-8 -> UTF-16（manifest 值含非 ASCII 时字符串面保真；非法序列 U+FFFD）
@@ -121,26 +107,16 @@ VString* AllocUtf8String(VMState& state, const std::string& s) {
 // guest 虚调用（投影装配用；失败返回 false，pending exception 留给调用方处置）
 bool CallGuest(VMState& state, VObject* obj, const char* name, std::vector<std::string> params,
                const char* ret, const Value* args, size_t n) {
-  if (obj == nullptr || obj->klass == nullptr) return false;
-  VMethod probe;
-  probe.name = name;
-  probe.param_types = std::move(params);
-  probe.return_type = ret;
-  VMethod* m = obj->klass->FindInterfaceImpl(&probe);
-  if (m == nullptr) return false;
-  std::vector<Value> full;
-  full.reserve(n + 1);
-  Value self_v{};
-  self_v.ref = obj;
-  full.push_back(self_v);
-  for (size_t i = 0; i < n; i++) full.push_back(args[i]);
-  Value r{};
-  return dexvm::runtime::InvokeMethod(state, m, full.data(), full.size(), &r);
+  dexvm::runtime::VirtualCallPolicy policy;
+  policy.throw_on_null = false;
+  policy.missing_method = dexvm::runtime::VirtualCallFailure::kReturnFalse;
+  return InvokeVirtualByName(state, obj, name, std::move(params), ret, args, n,
+                             nullptr, policy);
 }
 
 }  // namespace
 
-LifecycleConfig ConfigFromManifest(const session::ManifestInfo& manifest) {
+LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest) {
   LifecycleConfig cfg;
   cfg.package_name = manifest.package_name;
   cfg.application_class =
@@ -163,7 +139,7 @@ LifecycleConfig ConfigFromManifest(const session::ManifestInfo& manifest) {
 }
 
 dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
-                                           const std::vector<session::MetaEntry>& metas) {
+                                           const std::vector<apk::MetaEntry>& metas) {
   if (metas.empty()) return nullptr;  // AOSP：无 <meta-data> = metaData null
   VClass* b = state.linker->FindClass("Landroid/os/Bundle;");
   if (b == nullptr) return nullptr;
@@ -180,7 +156,7 @@ dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
     args[0].ref = reinterpret_cast<ObjHeader*>(key);
     bool ok = false;
     switch (m.type) {
-      case session::MetaEntry::Type::kString: {
+      case apk::MetaEntry::Type::kString: {
         VString* v = AllocUtf8String(state, m.str);
         if (v == nullptr) return nullptr;
         args[1].ref = reinterpret_cast<ObjHeader*>(v);
@@ -188,16 +164,16 @@ dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
                        "V", args, 2);
         break;
       }
-      case session::MetaEntry::Type::kInt:
-      case session::MetaEntry::Type::kResource:  // AOSP parseMetaData：resource -> putInt(resId)
+      case apk::MetaEntry::Type::kInt:
+      case apk::MetaEntry::Type::kResource:  // AOSP parseMetaData：resource -> putInt(resId)
         args[1].l = m.num;
         ok = CallGuest(state, bundle, "putInt", {"Ljava/lang/String;", "I"}, "V", args, 2);
         break;
-      case session::MetaEntry::Type::kBool:
+      case apk::MetaEntry::Type::kBool:
         args[1].l = m.num != 0 ? 1 : 0;
         ok = CallGuest(state, bundle, "putBoolean", {"Ljava/lang/String;", "Z"}, "V", args, 2);
         break;
-      case session::MetaEntry::Type::kFloat: {
+      case apk::MetaEntry::Type::kFloat: {
         uint32_t bits = 0;
         std::memcpy(&bits, &m.f, sizeof(bits));
         args[1].l = bits;
@@ -214,7 +190,7 @@ dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
 }
 
 void ProjectPackageInfo(dexvm::runtime::VMState& state, dexvm::runtime::VObject* package_info,
-                        const session::ManifestInfo& manifest) {
+                        const apk::ManifestInfo& manifest) {
   if (package_info == nullptr || package_info->klass == nullptr) return;
   VField* vc = FindInstanceField(package_info->klass, "versionCode");
   if (vc != nullptr) {
@@ -295,7 +271,7 @@ bool LifecycleDriver::CallVirtualOn(VObject* obj, const char* name,
 
 // 实例化：FindClass -> InitializeClass -> AllocObject -> <init>()V
 bool LifecycleDriver::Instantiate(const std::string& class_name, VObject** out) {
-  std::string desc = session::DotToDescriptor(class_name);
+  std::string desc = classpath::DotToDescriptor(class_name);
   dexvm::runtime::VClass* klass =
       state_.linker->FindClass(&state_, app_loader_, desc);
   if (klass == nullptr) {
@@ -403,13 +379,13 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
 // 供 BuildProviderInfo（attachInfo 链）与 resolveContentProvider 注册表共用。
 dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
                                               const std::string& package_name,
-                                              const session::ProviderEntry& entry,
+                                              const apk::ProviderEntry& entry,
                                               dexvm::runtime::VObject** out) {
   VClass* klass = state.linker->FindClass("Landroid/content/pm/ProviderInfo;");
   if (klass == nullptr) return nullptr;
   VObject* info = state.linker->AllocObject(klass);
   if (info == nullptr) return nullptr;
-  const session::ProviderEntry& e = entry;
+  const apk::ProviderEntry& e = entry;
   auto set_str = [&](const char* field, const std::string& v) {
     if (v.empty()) return;  // AOSP：未声明属性保持 null
     VField* f = FindInstanceField(klass, field);
@@ -471,15 +447,15 @@ dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
 // Resources 面字节缝挂载（session -> framework_builtins；幂等）
 void InstallResourceSeam() {
   dexvm::runtime::SetResourceSeam(dexvm::runtime::ResourceSeam{
-      &session::ReadResourceFile,
-      &session::LookupResourceId,
-      &session::ParseResourceXml,
-      &session::LookupResourceString,
-      &session::LookupResourceStringArray,
-      &session::LookupResourceValue,
-      &session::LookupResourceStyle,
-      &session::LookupResourceName,
-      &session::ReadAssetFile,
+      &apk::ReadResourceFile,
+      &apk::LookupResourceId,
+      &apk::ParseResourceXml,
+      &apk::LookupResourceString,
+      &apk::LookupResourceStringArray,
+      &apk::LookupResourceValue,
+      &apk::LookupResourceStyle,
+      &apk::LookupResourceName,
+      &apk::ReadAssetFile,
   });
 }
 
@@ -812,7 +788,7 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
         break;
       }
       const std::string tag = "activity.launch[" +
-                              dexvm::session::DescriptorToDot(launch_cls) + "]";
+                              dexvm::classpath::DescriptorToDot(launch_cls) + "]";
       VObject* next_activity = nullptr;
       if (!phase(tag, [&](std::string* reason) {
             if (!LaunchActivity(launch_cls, launch_intent, &next_activity)) {
@@ -877,7 +853,7 @@ bool LifecycleDriver::ResumePendingActivities() {
     }
     VObject* next_activity = nullptr;
     const std::string tag = "activity.resume[" +
-                            dexvm::session::DescriptorToDot(launch_cls) + "]";
+                            dexvm::classpath::DescriptorToDot(launch_cls) + "]";
     if (!run_phase(tag, [&](std::string* reason) {
           if (!LaunchActivity(launch_cls, launch_intent, &next_activity)) {
             *reason = error_;

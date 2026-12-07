@@ -1,7 +1,7 @@
 // Host TLS bridge：请求队列 + 协程化回复等待 + guest 薄壳 intrinsic。
 //
 // 设计要点见 core/tls_bridge.h。本 TU 不依赖 JNI/OpenSSL：
-//   - Android 进程：jni/runtime_contract.cpp 的 nativeTlsTake/nativeTlsReply
+//   - Android 进程：contract/host_jni/runtime_contract.cpp 的 nativeTlsTake/nativeTlsReply
 //     把宿主 TlsBridge.java 线程接到 TlsTakeRequest/TlsDeliverReply；
 //   - 宿主探针：服务线程直接使用 TlsTakeRequest/TlsDeliverReply（OpenSSL 在
 //     探针 TU 内，core 不引入 TLS 库依赖）。
@@ -22,7 +22,11 @@
 #include <vector>
 
 #include "core/builtins.h"
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/thread.h"
+#include "core/builtins_api/tls_bridge.h"
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"

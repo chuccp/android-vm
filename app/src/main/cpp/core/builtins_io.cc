@@ -51,16 +51,26 @@
 
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
-#include "core/framework_builtins_internal.h"
+#include "core/framework_api/misc.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/system.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/builtins_api/classloader.h"
+#include "core/builtins_api/thread.h"
+#include "core/builtins_api/io.h"
+#include "core/builtins_api/exceptions.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- java.io.PrintStream 最小面（System.out/err 语义：宿主控制台）----
 void PSWrite(VMState& state, VObject* self, const std::u16string& text, bool newline) {

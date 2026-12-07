@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Mechanical include-boundary checks for the one-shot architecture refactor.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CPP="$ROOT/app/src/main/cpp"
+status=0
+
+check_forbidden() {
+  local directory="$1"
+  shift
+  local pattern="$1"
+  shift
+  local matches
+  matches="$(rg -n "$pattern" "$CPP/$directory" --glob '*.h' --glob '*.cc' || true)"
+  if [ -n "$matches" ]; then
+    printf 'boundary violation: %s\n%s\n' "$directory" "$matches" >&2
+    status=1
+  fi
+}
+
+check_forbidden "model" '#include "(vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
+check_forbidden "render_contract" '#include "(model|vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
+check_forbidden "apk_resources" '#include "(vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
+check_forbidden "classpath" '#include "(vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
+check_forbidden "nativevm" '#include "(model|vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
+check_forbidden "guest_jni" '#include "(nativevm)/'
+check_forbidden "framework" '#include "(bridge/ui_bridge_protocol|contract)/'
+check_forbidden "coroutine" '#include "core/'
+check_forbidden "diagnostics" '#include "contract/'
+check_forbidden "runtime_session" '#include "(contract|guest_jni|diagnostics)/'
+
+source_splicing="$(
+  rg -n '#include ".*\.inc"' "$CPP" \
+    --glob '!**/tests/**' --glob '!**/core/framework_builtins.cc' || true
+)"
+if [ -n "$source_splicing" ]; then
+  printf 'boundary violation: cross-module source splicing\n%s\n' "$source_splicing" >&2
+  status=1
+fi
+
+if [ -e "$CPP/core/builtins_internal.h" ] ||
+   [ -e "$CPP/core/framework_builtins_internal.h" ]; then
+  echo "boundary violation: include-all internal headers still exist" >&2
+  status=1
+fi
+
+stale="$(
+  rg -n 'src/main/cpp/(jni|session)/|#include "(jni|session)/(session|class_loader|jni_env|native_manager)|dexvm::session::(Session::|LoaderState\b|LoaderRegistry\b|DescriptorToDot\b|DotToDescriptor\b|ReadResource|ReadZip|LookupResource|ParseResource|ReadAsset)' \
+    "$CPP" "$ROOT/tools" "$ROOT/README.md" \
+    --glob '!**/tests/out/**' --glob '!architecture_boundaries.sh' || true
+)"
+if [ -n "$stale" ]; then
+  printf 'stale module path or namespace:\n%s\n' "$stale" >&2
+  status=1
+fi
+
+if [ "$status" -ne 0 ]; then
+  exit 1
+fi
+echo "PASS: module include boundaries"

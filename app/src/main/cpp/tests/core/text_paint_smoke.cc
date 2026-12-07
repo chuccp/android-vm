@@ -23,7 +23,7 @@
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "framework/render.h"
-#include "session/session.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
   std::string err;
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
   {
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {

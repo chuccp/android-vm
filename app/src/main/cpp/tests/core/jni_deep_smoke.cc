@@ -25,9 +25,9 @@
 #include "core/class_linker.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
-#include "jni/handle_table.h"
-#include "jni/jni_env.h"
-#include "jni/native_manager.h"
+#include "guest_jni/handle_table.h"
+#include "guest_jni/jni_env.h"
+#include "native_binding/native_manager.h"
 #include "memory/heap.h"
 
 namespace {

@@ -60,6 +60,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -79,6 +80,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -98,6 +100,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -117,6 +120,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -135,6 +139,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/guest_thread_smoke.cc" \
@@ -148,6 +153,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/nativevm/guest_native_runtime.cc" \
@@ -167,6 +173,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -186,6 +193,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -205,6 +213,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -224,6 +233,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -243,6 +253,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -262,6 +273,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -281,6 +293,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_format.cc" \
   "$CPP/nativevm/guest_math.cc" \
@@ -299,6 +312,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/pthread_sync_smoke.cc" \
@@ -311,6 +325,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/futex_queue_smoke.cc" \
@@ -323,6 +338,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/thread_identity_smoke.cc" \
@@ -335,6 +351,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
@@ -348,6 +365,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/a64_cpu_memory.cc" \
   "$CPP/nativevm/guest_futex.cc" \
   "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/carrier_stress_smoke.cc" \

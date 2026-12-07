@@ -10,17 +10,13 @@ namespace dexvm::bridge {
 
 namespace {
 
-// 全局 draw sink / 缝B 导出器钩子（协议 TU 登记；未登记 = 自绘轨零行为）。
-DrawSink* g_draw_sink = nullptr;
+// 缝B 导出器钩子（协议 TU 登记；未登记 = 自绘轨零行为）。
 ViewTreeExporterFn g_view_tree_exporter = nullptr;
 
 // 桥轨 present 全局留存（JNI nativeGetViewSnapshot 取走；本 TU 之外只读）。
 std::vector<uint8_t> g_last_view_tree;
 
 }  // namespace
-
-void SetGlobalDrawSink(DrawSink* sink) { g_draw_sink = sink; }
-DrawSink* GetDrawSink() { return g_draw_sink; }
 
 void SetViewTreeExporter(ViewTreeExporterFn fn) { g_view_tree_exporter = fn; }
 ViewTreeExporterFn GetViewTreeExporter() { return g_view_tree_exporter; }

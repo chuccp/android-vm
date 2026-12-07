@@ -14,11 +14,15 @@
 
 #include "bridge/ui_bridge_input.h"
 #include "core/class_linker.h"
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/system.h"
+#include "core/builtins_api/unsafe.h"
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
+#include "model/object_access.h"
+#include "classpath/loader_registry.h"
+#include "vm/virtual_invoke.h"
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -46,38 +50,20 @@ using dexvm::runtime::VClass;
 using dexvm::runtime::VField;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VString;
-
-std::unordered_map<VObject*, std::vector<DrawCommand>> g_guest_view_draws;
+using namespace dexvm::runtime::object_access;
 
 // ---- 字段槽读取（8 字节槽；同 core/framework_view.cc 约定）----
 
 VField* FindField(VClass* klass, const char* name) {
-  for (VClass* k = klass; k != nullptr; k = k->super_class) {
-    for (auto& f : k->instance_fields) {
-      if (f.name == name) return &f;
-    }
-  }
-  return nullptr;
+  return dexvm::runtime::object_access::FindInstanceField(klass, name);
 }
 
 int32_t LocalGetIField(VObject* o, uint32_t off) {
-  uint64_t slot = 0;
-  std::memcpy(&slot, o->field_data() + off, sizeof(slot));
-  return static_cast<int32_t>(slot);
+  return dexvm::runtime::object_access::GetIField(o, off);
 }
 
 float LocalGetFField(VObject* o, uint32_t off) {
-  uint64_t slot = 0;
-  std::memcpy(&slot, o->field_data() + off, sizeof(slot));
-  float v = 0;
-  std::memcpy(&v, &slot, sizeof(v));
-  return v;
-}
-
-ObjHeader* GetRefField(VObject* o, uint32_t off) {
-  ObjHeader* v = nullptr;
-  std::memcpy(&v, o->field_data() + off, sizeof(v));
-  return v;
+  return dexvm::runtime::object_access::GetFField(o, off);
 }
 
 // 容器布局语义（宿主 fallback measure/layout 的类事实）：按真实父类链判定，
@@ -114,7 +100,7 @@ int32_t ViewI(VObject* v, const char* name) {
 
 std::string GuestApkPath(dexvm::runtime::ClassLinker* linker) {
   if (linker == nullptr) return {};
-  auto scan = [](session::LoaderState* loader) -> std::string {
+  auto scan = [](classpath::LoaderState* loader) -> std::string {
     if (loader == nullptr) return {};
     for (auto it = loader->resource_zips.rbegin(); it != loader->resource_zips.rend(); ++it) {
       if (it->size() >= 4 && it->compare(it->size() - 4, 4, ".apk") == 0) return *it;
@@ -1095,7 +1081,7 @@ bool LoadImageResourceBytes(VMState& state, uint32_t res_id, std::vector<uint8_t
   static std::map<std::string, std::vector<uint8_t>> cache;
   if (state.linker == nullptr || out == nullptr || res_id == 0) return false;
   std::string apk;
-  session::LoaderState* st = state.linker->loaders().default_app();
+  classpath::LoaderState* st = state.linker->loaders().default_app();
   for (auto it = st->resource_zips.rbegin(); it != st->resource_zips.rend(); ++it) {
     if (it->size() >= 4 && it->compare(it->size() - 4, 4, ".apk") == 0) {
       apk = *it;
@@ -1153,7 +1139,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                                           0x01010435 /* android:colorAccent */, &accent_color);
   }
   // 点击登记表代号推进（walk 到的视图标记为本代活视图；离树旧视图随后淘汰）。
-  BeginGuestSnapshotWalk();
+  BeginGuestSnapshotWalk(state);
   std::map<uint32_t, VObject*> used_ids;
   std::function<void(VObject*, uint32_t, uint32_t)> walk =
       [&](VObject* view, uint32_t parent_id, uint32_t child_index) {
@@ -1223,7 +1209,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (view_animator && FindField(view->klass, "displayedChild") != nullptr) {
           add(kPropDisplayedChild, PropValue::Int(ViewI(view, "displayedChild")));
         }
-        NoteGuestView(view, object_id);  // object_id -> view 映射（点击回灌查路）
+        NoteGuestView(state, view, object_id);  // object_id -> view 映射（点击回灌查路）
         add(kPropVisibility, PropValue::Int(ViewI(view, "mVisibility")));
         add(kPropBounds, PropValue::Rect(ViewI(view, "mLeft"), ViewI(view, "mTop"),
                                          ViewI(view, "mRight"), ViewI(view, "mBottom")));
@@ -1234,41 +1220,42 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropTextColor, PropValue::Int(ViewI(view, "mTextColor")));
         add(kPropBackgroundColor, PropValue::Int(ViewI(view, "mBackgroundColor")));
         add(kPropBackgroundResource,
-            PropValue::Int(dexvm::runtime::GetViewBackgroundResource(view)));
+            PropValue::Int(dexvm::runtime::GetViewBackgroundResource(state, view)));
         add(kPropBackgroundTint,
-            PropValue::Int(dexvm::runtime::GetViewBackgroundTint(view)));
+            PropValue::Int(dexvm::runtime::GetViewBackgroundTint(state, view)));
         add(kPropIsViewGroup, PropValue::Bool(IsViewGroupInstance(view)));
-        if (ObjHeader* bg_drawable = dexvm::runtime::GetViewBackgroundDrawable(view)) {
+        if (ObjHeader* bg_drawable = dexvm::runtime::GetViewBackgroundDrawable(state, view)) {
           std::vector<uint8_t> encoded;
           EncodeDrawableSpec(bg_drawable, &encoded, 0);
           if (!encoded.empty()) add(kPropBackgroundDrawable, PropValue::Bytes(std::move(encoded)));
         }
-        if (const std::vector<DrawCommand>* custom_draw = GetGuestViewDraw(view)) {
+        auto custom_draw = state.guest.view_draws.find(view);
+        if (custom_draw != state.guest.view_draws.end()) {
           std::vector<uint8_t> encoded;
-          for (const DrawCommand& command : *custom_draw) PutDrawCmd(encoded, command);
+          for (const DrawCommand& command : custom_draw->second) PutDrawCmd(encoded, command);
           // 空命令流也是有效状态：增量 patch 必须显式下发空值，才能清掉
           // 上一帧仍有焦点时的覆盖层。
           add(kPropCustomDraw, PropValue::Bytes(std::move(encoded)));
         }
         if (accent_color != 0) add(kPropAccentColor, PropValue::Int(accent_color));
-        add(kPropTextStyle, PropValue::Int(dexvm::runtime::GetViewTextStyle(view)));
+        add(kPropTextStyle, PropValue::Int(dexvm::runtime::GetViewTextStyle(state, view)));
         add(kPropFontFamily,
-            PropValue::String(dexvm::runtime::GetViewFontFamily(view)));
+            PropValue::String(dexvm::runtime::GetViewFontFamily(state, view)));
         if (FindField(view->klass, "mText") != nullptr) {
           add(kPropIncludeFontPadding,
-              PropValue::Bool(dexvm::runtime::GetViewIncludeFontPadding(view)));
+              PropValue::Bool(dexvm::runtime::GetViewIncludeFontPadding(state, view)));
           std::vector<uint8_t> spacing;
-          PutF32(&spacing, dexvm::runtime::GetViewLineSpacingExtra(view));
-          PutF32(&spacing, dexvm::runtime::GetViewLineSpacingMultiplier(view));
+          PutF32(&spacing, dexvm::runtime::GetViewLineSpacingExtra(state, view));
+          PutF32(&spacing, dexvm::runtime::GetViewLineSpacingMultiplier(state, view));
           add(kPropLineSpacing, PropValue::Bytes(std::move(spacing)));
           add(kPropLetterSpacing,
-              PropValue::Float(dexvm::runtime::GetViewLetterSpacing(view)));
+              PropValue::Float(dexvm::runtime::GetViewLetterSpacing(state, view)));
         }
         add(kPropAlpha, PropValue::Float(ViewF(view, "mAlpha")));
-        add(kPropRotation, PropValue::Float(dexvm::runtime::GetViewRotation(view)));
-        add(kPropElevation, PropValue::Float(dexvm::runtime::GetViewElevation(view)));
+        add(kPropRotation, PropValue::Float(dexvm::runtime::GetViewRotation(state, view)));
+        add(kPropElevation, PropValue::Float(dexvm::runtime::GetViewElevation(state, view)));
         add(kPropTranslationZ,
-            PropValue::Float(dexvm::runtime::GetViewTranslationZ(view)));
+            PropValue::Float(dexvm::runtime::GetViewTranslationZ(state, view)));
         add(kPropScroll, PropValue::Point(ViewI(view, "mScrollX"), ViewI(view, "mScrollY")));
         add(kPropMeasured,
             PropValue::Point(ViewI(view, "mMeasuredWidth"), ViewI(view, "mMeasuredHeight")));
@@ -1280,7 +1267,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         // and rely on false to let focus glow draw outside child bounds.
         if (FindField(view->klass, "mChildren") != nullptr) {
           add(kPropClipChildren,
-              PropValue::Bool(dexvm::runtime::GetViewClipChildren(view)));
+              PropValue::Bool(dexvm::runtime::GetViewClipChildren(state, view)));
         }
         VObject* lp = reinterpret_cast<VObject*>(ViewRef(view, "mLayoutParams"));
         if (lp != nullptr) {
@@ -1291,8 +1278,8 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                               ViewI(lp, "rightMargin"), ViewI(lp, "bottomMargin")));
           add(kPropLayoutWeight, PropValue::Float(ViewF(lp, "weight")));
         }
-        add(kPropHasClickListener, PropValue::Bool(HasGuestClickListener(view)));
-        add(kPropHasLongClickListener, PropValue::Bool(HasGuestLongClickListener(view)));
+        add(kPropHasClickListener, PropValue::Bool(HasGuestClickListener(state, view)));
+        add(kPropHasLongClickListener, PropValue::Bool(HasGuestLongClickListener(state, view)));
         add(kPropHasItemClick,
             PropValue::Bool(ViewRef(view, "mOnItemClickListener") != nullptr));
         add(kPropGravity, PropValue::Int(ViewI(view, "mGravity")));
@@ -1455,31 +1442,31 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropTranslation,
             PropValue::Point(static_cast<int32_t>(ViewF(view, "mTranslationX")),
                              static_cast<int32_t>(ViewF(view, "mTranslationY"))));
-        bool focused = dexvm::runtime::IsViewFocused(view);
+        bool focused = dexvm::runtime::IsViewFocused(state, view);
         add(kPropFocused, PropValue::Bool(focused));
-        add(kPropFocusable, PropValue::Bool(dexvm::runtime::IsViewFocusable(view)));
-        add(kPropEnabled, PropValue::Bool(dexvm::runtime::IsViewEnabled(view)));
-        add(kPropSelected, PropValue::Bool(dexvm::runtime::IsViewSelected(view)));
-        add(kPropActivated, PropValue::Bool(dexvm::runtime::IsViewActivated(view)));
+        add(kPropFocusable, PropValue::Bool(dexvm::runtime::IsViewFocusable(state, view)));
+        add(kPropEnabled, PropValue::Bool(dexvm::runtime::IsViewEnabled(state, view)));
+        add(kPropSelected, PropValue::Bool(dexvm::runtime::IsViewSelected(state, view)));
+        add(kPropActivated, PropValue::Bool(dexvm::runtime::IsViewActivated(state, view)));
         std::string content_description =
-            dexvm::runtime::GetViewContentDescriptionText(view);
+            dexvm::runtime::GetViewContentDescriptionText(state, view);
         if (!content_description.empty()) {
           add(kPropContentDescription, PropValue::String(content_description));
         }
         add(kPropAccessibilityImportance,
-            PropValue::Int(dexvm::runtime::GetViewImportantForAccessibility(view)));
+            PropValue::Int(dexvm::runtime::GetViewImportantForAccessibility(state, view)));
         add(kPropAccessibilityLiveRegion,
-            PropValue::Int(dexvm::runtime::GetViewAccessibilityLiveRegion(view)));
+            PropValue::Int(dexvm::runtime::GetViewAccessibilityLiveRegion(state, view)));
         add(kPropFitsSystemWindows,
-            PropValue::Bool(dexvm::runtime::GetViewFitsSystemWindows(view)));
-        add(kPropNextFocusUp, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 0)));
-        add(kPropNextFocusDown, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 1)));
-        add(kPropNextFocusLeft, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 2)));
-        add(kPropNextFocusRight, PropValue::Int(dexvm::runtime::GetViewNextFocusId(view, 3)));
+            PropValue::Bool(dexvm::runtime::GetViewFitsSystemWindows(state, view)));
+        add(kPropNextFocusUp, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 0)));
+        add(kPropNextFocusDown, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 1)));
+        add(kPropNextFocusLeft, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 2)));
+        add(kPropNextFocusRight, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 3)));
         add(kPropScale,
             PropValue::Point(
-                static_cast<int32_t>(dexvm::runtime::GetViewScaleX(view) * 4096.0f),
-                static_cast<int32_t>(dexvm::runtime::GetViewScaleY(view) * 4096.0f)));
+                static_cast<int32_t>(dexvm::runtime::GetViewScaleX(state, view) * 4096.0f),
+                static_cast<int32_t>(dexvm::runtime::GetViewScaleY(state, view) * 4096.0f)));
 
         uint32_t self_id = nd.handle.object_id;
         snap.nodes.push_back(std::move(nd));
@@ -1519,171 +1506,8 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
     }
   }
   RebuildChildren(snap);  // children 向量（由 parent_id 重建）
-  EndGuestSnapshotWalk();
+  EndGuestSnapshotWalk(state);
   return snap;
-}
-
-// ---- 缝A 记录 sink ----
-
-void ProtocolDrawSink::OnFrameBegin() {
-  stream_.clear();
-  DrawCommand c;
-  c.op = DrawOp::kFrameBegin;
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnSave() {
-  DrawCommand c;
-  c.op = DrawOp::kSave;
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnRestore() {
-  DrawCommand c;
-  c.op = DrawOp::kRestore;
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnRestoreToCount(int32_t count) {
-  DrawCommand c;
-  c.op = DrawOp::kRestoreToCount;
-  c.i[0] = count;
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnTranslate(float dx, float dy) {
-  DrawCommand c;
-  c.op = DrawOp::kTranslate;
-  c.f[0] = dx;
-  c.f[1] = dy;
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnConcatMatrix(const float m[6]) {
-  DrawCommand c;
-  c.op = DrawOp::kConcatMatrix;
-  for (int i = 0; i < 4; i++) c.f[i] = m[i];
-  c.i[0] = static_cast<int32_t>(m[4] * 4096.0f);  // 平移量定点化（i 槽载）
-  c.i[1] = static_cast<int32_t>(m[5] * 4096.0f);
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnSetMatrix(const float m[6]) {
-  DrawCommand c;
-  c.op = DrawOp::kSetMatrix;
-  for (int i = 0; i < 4; i++) c.f[i] = m[i];
-  c.i[0] = static_cast<int32_t>(m[4] * 4096.0f);
-  c.i[1] = static_cast<int32_t>(m[5] * 4096.0f);
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnClipRect(float l, float t, float r, float b) {
-  DrawCommand c;
-  c.op = DrawOp::kClipRect;
-  c.f[0] = l;
-  c.f[1] = t;
-  c.f[2] = r;
-  c.f[3] = b;
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnFillRect(float l, float t, float r, float b, uint32_t argb) {
-  DrawCommand c;
-  c.op = DrawOp::kFillRect;
-  c.f[0] = l;
-  c.f[1] = t;
-  c.f[2] = r;
-  c.f[3] = b;
-  c.color = argb;
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnDrawText(const uint16_t* chars, int32_t len, int32_t x, int32_t y,
-                                  float text_size, uint32_t argb) {
-  DrawCommand c;
-  c.op = DrawOp::kDrawText;
-  c.f[0] = text_size;
-  c.i[0] = x;
-  c.i[1] = y;
-  c.color = argb;
-  if (chars != nullptr && len > 0) c.text.assign(chars, chars + len);
-  stream_.push_back(std::move(c));
-}
-
-void ProtocolDrawSink::OnDrawBitmap(int32_t sw, int32_t sh, int32_t sl, int32_t st, int32_t sr,
-                                    int32_t sb, float dl, float dt, float dr, float db,
-                                    const int32_t* pixels) {
-  DrawCommand c;
-  c.op = DrawOp::kDrawBitmap;
-  c.i[0] = sw;
-  c.i[1] = sh;
-  c.i[2] = sl;
-  c.i[3] = st;
-  c.i[4] = sr;
-  c.i[5] = sb;
-  c.f[0] = dl;
-  c.f[1] = dt;
-  c.f[2] = dr;
-  c.f[3] = db;
-  // VM int[] 8 字节/元素 -> 紧密 u32 拷贝（源矩形之外也保全量（P1 简化））。
-  if (pixels != nullptr && sw > 0 && sh > 0) {
-    c.bits.resize(static_cast<size_t>(sw) * static_cast<size_t>(sh));
-    for (int32_t y = 0; y < sh; y++) {
-      for (int32_t x = 0; x < sw; x++) {
-        uint32_t px = 0;
-        std::memcpy(&px, reinterpret_cast<const uint8_t*>(pixels) +
-                             (static_cast<size_t>(y) * sw + x) * 8,
-                    sizeof(px));
-        c.bits[static_cast<size_t>(y) * sw + x] = px;
-      }
-    }
-  }
-  stream_.push_back(std::move(c));
-}
-
-void ProtocolDrawSink::OnDrawLine(float x0, float y0, float x1, float y1, float stroke,
-                                  uint32_t argb, int32_t cap) {
-  DrawCommand c;
-  c.op = DrawOp::kDrawLine;
-  c.f[0] = x0;
-  c.f[1] = y0;
-  c.f[2] = x1;
-  c.f[3] = y1;
-  c.i[0] = static_cast<int32_t>(stroke * 4096.0f);
-  c.i[1] = cap;
-  c.color = argb;
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnDrawCircle(float cx, float cy, float r, bool fill, float stroke,
-                                    uint32_t argb, int32_t style) {
-  DrawCommand c;
-  c.op = DrawOp::kDrawCircle;
-  c.f[0] = cx;
-  c.f[1] = cy;
-  c.f[2] = r;
-  c.i[0] = fill ? 1 : 0;
-  c.i[1] = static_cast<int32_t>(stroke * 4096.0f);
-  c.i[2] = style;
-  c.color = argb;
-  stream_.push_back(c);
-}
-
-void ProtocolDrawSink::OnDrawRoundRect(float l, float t, float r, float b, float rx, float ry,
-                                       bool fill, float stroke, uint32_t argb, int32_t style) {
-  DrawCommand c;
-  c.op = DrawOp::kDrawRoundRect;
-  c.f[0] = l;
-  c.f[1] = t;
-  c.f[2] = r;
-  c.f[3] = b;
-  c.i[0] = static_cast<int32_t>(rx * 4096.0f);
-  c.i[1] = static_cast<int32_t>(ry * 4096.0f);
-  c.i[2] = fill ? 1 : 0;
-  c.i[3] = static_cast<int32_t>(stroke * 4096.0f);
-  c.i[4] = style;
-  c.color = argb;
-  stream_.push_back(c);
 }
 
 // ---- 全局面 ----
@@ -1691,20 +1515,6 @@ void ProtocolDrawSink::OnDrawRoundRect(float l, float t, float r, float b, float
 ProtocolDrawSink& GlobalProtocolSink() {
   static ProtocolDrawSink sink;
   return sink;
-}
-
-void StoreGuestViewDraw(VObject* view, const std::vector<DrawCommand>& commands) {
-  if (view == nullptr) return;
-  g_guest_view_draws[view] = commands;
-}
-
-const std::vector<DrawCommand>* GetGuestViewDraw(VObject* view) {
-  auto found = g_guest_view_draws.find(view);
-  return found == g_guest_view_draws.end() ? nullptr : &found->second;
-}
-
-void ClearGuestViewDraws() {
-  g_guest_view_draws.clear();
 }
 
 ViewTreeMirror& GlobalViewTreeMirror() {
@@ -1715,14 +1525,13 @@ ViewTreeMirror& GlobalViewTreeMirror() {
 void ResetUiBridgeProtocol() {
   GlobalProtocolSink().Clear();
   GlobalViewTreeMirror().Reset();
-  ClearGuestViewDraws();
 }
 
 bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_t height,
-                    UIBridge* ui) {
+                    dexvm::render::RenderOutput* output) {
   (void)width;
   (void)height;
-  if (state == nullptr || content_view == nullptr || ui == nullptr) return false;
+  if (state == nullptr || content_view == nullptr || output == nullptr) return false;
   ViewSnapshot snap = BuildSnapshotFromGuest(*state, content_view);
 #if defined(__ANDROID__)
   if (ViewTreeLoggingEnabled()) {
@@ -1741,11 +1550,19 @@ bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_
   if (snap.nodes.empty()) return false;
   std::vector<uint8_t> env =
       GlobalViewTreeMirror().Submit(snap, GlobalProtocolSink().stream());
-  return ui->PresentViewTree(std::move(env));
+  return output->PresentViewTree(std::move(env));
+}
+
+bool ExportViewTreeErased(void* state, void* content_view, int32_t width,
+                          int32_t height, dexvm::render::RenderOutput* output) {
+  return ExportViewTree(static_cast<VMState*>(state),
+                        static_cast<VObject*>(content_view), width, height,
+                        output);
 }
 
 void RegisterUiBridgeProtocol() {
   SetViewTreeExporter(&ExportViewTree);
+  dexvm::render::SetViewTreeExporter(&ExportViewTreeErased);
   SetGlobalDrawSink(&GlobalProtocolSink());
 }
 

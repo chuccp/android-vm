@@ -75,6 +75,9 @@ public:
   uint64_t guest_java_vm() const { return guest_java_vm_; }
   uint64_t guest_jni_env() const { return guest_jni_env_; }
   uint64_t CurrentGuestJniEnv() const;
+  uint64_t AttachCurrentGuestThread();
+  int DetachCurrentGuestThread();
+  bool CurrentGuestThreadAttached() const;
   bool SetGuestPageSize(uint32_t page_size, std::string *error);
   bool UnloadGuestModule(uint64_t module_base, std::string *error) {
     return UnloadGuestLibrary(module_base, error);
@@ -93,6 +96,7 @@ public:
   const GuestAddressSpace &address_space() const { return address_space_; }
 
 private:
+  struct ExternalCallContext;
   bool HandleExternal(uint64_t token, A64Cpu &cpu, std::string *error);
   bool HandleGuestSyscall(A64Cpu &cpu, std::string *error);
   bool EnsureMainThread(std::string *error);

@@ -4,6 +4,7 @@
 #include "core/framework_dialog.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- Resources 面（docs 20 章；首个消费方 = FileProvider meta-data）----
 // §31.7 分界：arsc/zip/AXML 字节解析 = VM native 缝（session/），本层只做
@@ -81,7 +82,7 @@ VString* ResAllocStr(VMState& state, const std::string& s) {
 // XmlBlock$Parser 装配：AXML 事件流摊平入对象字段（GC 传递闭包安全）。
 // 布局：mTypes[I]@0 mNames[Ljava/lang/String;]@8 mAttrKeys[..]@16 mAttrVals[..]@24
 // mSpan[I]@32（每事件 start,count 两槽）mPos[I]@40（下一个事件游标，0 起）。
-VObject* MakeXmlParserObject(VMState& state, const std::vector<session::XmlResEvent>& events) {
+VObject* MakeXmlParserObject(VMState& state, const std::vector<apk::XmlResEvent>& events) {
   ClassLinker* linker = state.linker;
   VClass* klass = linker->FindClass("Landroid/content/res/XmlBlock$Parser;");
   VClass* str_cls = linker->FindClass("Ljava/lang/String;");
@@ -102,7 +103,7 @@ VObject* MakeXmlParserObject(VMState& state, const std::vector<session::XmlResEv
   }
   int32_t attr_cursor = 0;
   for (size_t i = 0; i < events.size(); i++) {
-    const session::XmlResEvent& e = events[i];
+    const apk::XmlResEvent& e = events[i];
     uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(e.type));
     std::memcpy(types->data() + i * 8, &slot, sizeof(slot));
     if (!e.name.empty()) {
@@ -239,7 +240,7 @@ Value ResOpenXmlParser(VMState& state, VObject* self, const Value* args, size_t 
     *ok = false;
     return r;
   }
-  std::vector<session::XmlResEvent> events;
+  std::vector<apk::XmlResEvent> events;
   if (!g_resource_seam.parse_xml_events(bytes, &events, &err)) {
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
                    err.empty() ? "bad resource xml" : err);
@@ -304,19 +305,6 @@ Value ResGetStringArray(VMState& state, VObject* self, const Value* args, size_t
     return r;
   }
   VClass* str_cls = state.linker->FindClass("Ljava/lang/String;");
-#if defined(__ANDROID__)
-  // TEMP DIAG（NetworkMonitorDecorator 空串集合归因；事后移除）。
-  if (out.size() == 4) {
-    bool all_empty = true;
-    for (const auto& s : out) {
-      if (!s.empty()) all_empty = false;
-    }
-    if (all_empty) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmNet",
-                          "getStringArray res=0x%08x n=4 ALL EMPTY", res_id);
-    }
-  }
-#endif
   VClass* sarr_cls = str_cls != nullptr ? state.linker->FindArrayClass(str_cls) : nullptr;
   VArray* arr =
       sarr_cls != nullptr ? state.linker->AllocArray(sarr_cls, static_cast<int32_t>(out.size()))
@@ -831,7 +819,7 @@ bool ResolveThemeItem(const std::string& apk, std::vector<uint32_t>* chain,
     uint32_t cur = style_id;
     for (int depth = 0; depth < 32 && cur != 0; depth++) {
       uint32_t parent = 0;
-      std::vector<session::StyleItem> items;
+      std::vector<apk::StyleItem> items;
       std::string err;
       if (!seam->lookup_style(apk, cur, &parent, &items, &err)) break;
       for (const auto& it : items) {
@@ -1043,13 +1031,13 @@ bool ResolveStartingWindowTheme(const std::string& apk, int32_t theme_res_id,
     return out_bitmap != nullptr && !out_bitmap->empty();
   }
   if (seam->parse_xml_events == nullptr) return false;
-  std::vector<session::XmlResEvent> events;
+  std::vector<apk::XmlResEvent> events;
   if (!seam->parse_xml_events(bytes, &events, &err)) return false;
   bool got = false;
   // layer-list / bitmap drawable：android:drawable(0x01010199) 颜色项；
   // android:src(0x01010119) 位图项；android:gravity(0x010100af) 摆放。
   for (const auto& e : events) {
-    if (e.type != session::XmlResEvent::kStartTag) continue;
+    if (e.type != apk::XmlResEvent::kStartTag) continue;
     for (const auto& a : e.attrs) {
       if (a.res_id == 0x010100af) {
         if (out_gravity != nullptr) *out_gravity = static_cast<int32_t>(a.value_data);
@@ -1190,8 +1178,7 @@ Value CtxGetTheme(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
   if (th_f == nullptr) {
     // 类未预留 mTheme 槽：侧表（Activity 侧后续补槽前兼容）
-    static std::map<VObject*, VObject*> s_themes;
-    theme = s_themes[self] = theme;
+    theme = state.guest.context_themes[self] = theme;
   } else {
     SetRefField(self, th_f->offset, reinterpret_cast<ObjHeader*>(theme));
   }
@@ -1426,12 +1413,11 @@ VObject* ResDisplayMetrics(VMState& state, VObject* res) {
     VObject* existing = reinterpret_cast<VObject*>(GetRefField(res, f->offset));
     if (existing != nullptr) return existing;
   }
-  static VObject* fallback = nullptr;
   bool dm_ok = true;
   VObject* dm = NewLibObject(state, "Landroid/util/DisplayMetrics;", {}, nullptr, 0, &dm_ok);
-  if (dm == nullptr) dm = fallback;
+  if (dm == nullptr) dm = state.guest.display_metrics_fallback;
   if (dm == nullptr) return nullptr;
-  fallback = dm;
+  state.guest.display_metrics_fallback = dm;
   auto seti = [&](const char* n, int32_t v) {
     if (VField* ff = FindInstanceField(dm->klass, n)) SetIField(dm, ff->offset, v);
   };

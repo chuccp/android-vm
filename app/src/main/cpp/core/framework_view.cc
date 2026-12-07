@@ -12,20 +12,12 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
-#if defined(__ANDROID__)
-#include <android/log.h>
-#endif
-
-#include <atomic>
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <new>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -37,8 +29,12 @@
 #include "core/gc.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "core/framework_builtins_internal.h"
-#include "core/builtins_internal.h"
+#include "core/framework_api/view.h"
+#include "core/framework_api/os.h"
+#include "core/framework_api/misc.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
 #include "core/framework_dialog.h"
 #include "core/popup_bridge.h"
 
@@ -47,21 +43,22 @@
 #include "bridge/ui_bridge_input.h"
 
 namespace dexvm::runtime {
+using object_access::FindInstanceField;
+using object_access::GetArrRef;
+using object_access::GetFField;
+using object_access::GetIField;
+using object_access::GetRefField;
+using object_access::SetArrRef;
+using object_access::SetFField;
+using object_access::SetIField;
+using object_access::SetRefField;
 
 // 文本观察者通知（实现见本 TU 的监听登记段）：setText 后派发
 // beforeTextChanged/onTextChanged/afterTextChanged（宿主输入回灌与 guest
 // 程序化 setText 同口径）。
 void NotifyGuestTextWatchers(VMState& state, VObject* view, ObjHeader* text);
 
-// 浮点字段槽读取（8 字节槽；跨 TU 共享面，见 framework_builtins_internal.h）
-float GetFField(VObject* o, uint32_t off) {
-  uint64_t slot = 0;
-  std::memcpy(&slot, o->field_data() + off, sizeof(slot));
-  float v = 0;
-  std::memcpy(&v, &slot, sizeof(v));
-  return v;
-}
-
+// 浮点字段槽读取（8 字节槽；跨 TU 共享面，见 framework_api/common.h）
 // ---- android.view.View / TextView ----
 
 Value ViewInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -83,56 +80,43 @@ Value ViewInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
 }
 
 namespace {
-bool g_window_focused = false;
-bool g_view_attached = false;
-// View -> lib ViewTreeObserver（监听器登记面；Pin 保活。声明提前：窗口焦点
-// 派发也走 observer 面）。
-std::map<VObject*, VObject*> g_vto_by_view;
-// AOSP View.requestLayout/invalidate：标记树脏，下一次 choreographer 帧
-// 重新 measure/layout/draw。会话帧循环按此脏位触发 traversal（异步 UI
-// ——ViewPager/RecyclerView adapter 绑定、延迟 addView——全靠它）。
-std::atomic<bool> g_layout_requested{false};
-// AOSP View.mPrivateFlags & PFLAG_FORCE_LAYOUT 投影：requestLayout/addView 置位、
-// layout 清除。ConstraintLayout.updateHierarchy 用子 View.isLayoutRequested()
-// 判定是否重建约束（缺此状态位 -> 首测不建 widget -> 子项永不测量，整树按
-// empty container 回落到 AT_MOST 满高）。
-std::set<VObject*> g_layout_requested_views;
-
-void MarkLayoutRequestedChain(VObject* v) {
+void MarkLayoutRequestedChain(VMState& state, VObject* v) {
   for (int depth = 0; v != nullptr && depth < 64; ++depth) {
-    g_layout_requested_views.insert(v);
+    state.guest.layout_requested_views.insert(v);
     VField* pf = FindInstanceField(v->klass, "mParent");
     v = pf != nullptr ? reinterpret_cast<VObject*>(GetRefField(v, pf->offset)) : nullptr;
   }
 }
 
-bool IsLayoutRequestedView(VObject* v) {
-  return v != nullptr && g_layout_requested_views.count(v) != 0;
+bool IsLayoutRequestedView(VMState& state, VObject* v) {
+  return v != nullptr && state.guest.layout_requested_views.count(v) != 0;
 }
 }  // namespace
 
-void ClearGuestLayoutRequested(VObject* v) {
-  if (v != nullptr) g_layout_requested_views.erase(v);
+void ClearGuestLayoutRequested(VMState& state, VObject* v) {
+  if (v != nullptr) state.guest.layout_requested_views.erase(v);
 }
 
-void RequestGuestLayout() {
-  g_layout_requested.store(true, std::memory_order_relaxed);
+void RequestGuestLayout(VMState& state) {
+  state.guest.layout_requested = true;
 }
 
-bool TakeGuestLayoutRequest() {
-  return g_layout_requested.exchange(false, std::memory_order_relaxed);
+bool TakeGuestLayoutRequest(VMState& state) {
+  const bool requested = state.guest.layout_requested;
+  state.guest.layout_requested = false;
+  return requested;
 }
 
-void SetGuestWindowFocused(bool focused) {
-  g_window_focused = focused;
+void SetGuestWindowFocused(VMState& state, bool focused) {
+  state.guest.window_focused = focused;
 }
 
-void SetGuestViewAttached(bool attached) {
-  g_view_attached = attached;
+void SetGuestViewAttached(VMState& state, bool attached) {
+  state.guest.view_attached = attached;
 }
 
-bool GuestViewAttached() {
-  return g_view_attached;
+bool GuestViewAttached(VMState& state) {
+  return state.guest.view_attached;
 }
 
 // AOSP View.dispatchAttachedToWindow/onWindowVisibilityChanged 近似面：
@@ -149,8 +133,8 @@ bool DispatchViewAttached(VMState& state, VObject* view, bool attached) {
   if (!CallVirtual(state, view, "onWindowVisibilityChanged", {"I"}, "V", vis, 1, &out)) {
     state.ClearException();
   }
-  auto observer = g_vto_by_view.find(view);
-  if (observer != g_vto_by_view.end() && observer->second != nullptr) {
+  auto observer = state.guest.view_tree_observers.find(view);
+  if (observer != state.guest.view_tree_observers.end() && observer->second != nullptr) {
     Value attach_arg{};
     attach_arg.i = attached ? 1 : 0;
     if (!CallVirtual(state, observer->second, "dispatchOnWindowAttach", {"Z"}, "V",
@@ -171,8 +155,8 @@ bool DispatchViewAttached(VMState& state, VObject* view, bool attached) {
   return true;
 }
 
-bool GuestWindowFocused() {
-  return g_window_focused;
+bool GuestWindowFocused(VMState& state) {
+  return state.guest.window_focused;
 }
 
 Value ViewHasWindowFocus(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -182,7 +166,7 @@ Value ViewHasWindowFocus(VMState& state, VObject* self, const Value* args, size_
   (void)n;
   *ok = true;
   Value r{};
-  r.i = g_window_focused ? 1 : 0;
+  r.i = state.guest.window_focused ? 1 : 0;
   return r;
 }
 
@@ -198,8 +182,8 @@ bool DispatchWindowFocusChanged(VMState& state, VObject* view, bool focused) {
     state.ClearException();
   }
   // ViewTreeObserver.OnWindowFocusChangeListener 面（view 级 observer 单例）。
-  auto vto_it = g_vto_by_view.find(view);
-  if (vto_it != g_vto_by_view.end() && vto_it->second != nullptr) {
+  auto vto_it = state.guest.view_tree_observers.find(view);
+  if (vto_it != state.guest.view_tree_observers.end() && vto_it->second != nullptr) {
     Value obs_out{};
     if (!CallVirtual(state, vto_it->second, "dispatchOnWindowFocusChange", {"Z"}, "V", args, 1,
                      &obs_out)) {
@@ -222,7 +206,7 @@ bool DispatchWindowFocusChanged(VMState& state, VObject* view, bool focused) {
 Value ViewDispatchWindowFocusChanged(VMState& state, VObject* self, const Value* args, size_t n,
                                      bool* ok) {
   bool focused = n >= 1 && args[0].i != 0;
-  g_window_focused = focused;
+  state.guest.window_focused = focused;
   *ok = true;
   if (!DispatchWindowFocusChanged(state, self, focused)) {
     *ok = false;
@@ -242,8 +226,8 @@ Value ViewGetViewTreeObserver(VMState& state, VObject* self, const Value* args, 
   *ok = true;
   Value r{};
   if (self == nullptr || state.linker == nullptr) return r;
-  auto it = g_vto_by_view.find(self);
-  if (it != g_vto_by_view.end()) {
+  auto it = state.guest.view_tree_observers.find(self);
+  if (it != state.guest.view_tree_observers.end()) {
     r.ref = reinterpret_cast<ObjHeader*>(it->second);
     return r;
   }
@@ -263,7 +247,7 @@ Value ViewGetViewTreeObserver(VMState& state, VObject* self, const Value* args, 
     Value tmp{};
     if (!InvokeMethod(state, ctor, a, 1, &tmp)) state.ClearException();
   }
-  g_vto_by_view[self] = vto;
+  state.guest.view_tree_observers[self] = vto;
   if (state.heap != nullptr) {
     state.heap->Pin(self);
     state.heap->Pin(vto);
@@ -283,8 +267,8 @@ void DispatchViewTreeGlobalLayout(VMState& state, VObject* root) {
     stack.pop_back();
     if (cur == nullptr) continue;
     if (state.heap == nullptr || !state.heap->IsHeapStart(cur) || cur->klass == nullptr) continue;
-    auto it = g_vto_by_view.find(cur);
-    if (it != g_vto_by_view.end() && it->second != nullptr) {
+    auto it = state.guest.view_tree_observers.find(cur);
+    if (it != state.guest.view_tree_observers.end() && it->second != nullptr) {
       Value out{};
       if (!CallVirtual(state, it->second, "dispatchOnGlobalLayout", {}, "V", nullptr, 0, &out)) {
         state.ClearException();
@@ -314,8 +298,8 @@ bool DispatchViewTreePreDraw(VMState& state, VObject* root) {
     stack.pop_back();
     if (cur == nullptr) continue;
     if (state.heap == nullptr || !state.heap->IsHeapStart(cur) || cur->klass == nullptr) continue;
-    auto it = g_vto_by_view.find(cur);
-    if (it != g_vto_by_view.end() && it->second != nullptr) {
+    auto it = state.guest.view_tree_observers.find(cur);
+    if (it != state.guest.view_tree_observers.end() && it->second != nullptr) {
       Value out{};
       if (!CallVirtual(state, it->second, "dispatchOnPreDraw", {}, "Z", nullptr, 0, &out)) {
         state.ClearException();
@@ -334,7 +318,7 @@ bool DispatchViewTreePreDraw(VMState& state, VObject* root) {
       }
     }
   }
-  if (!proceed) RequestGuestLayout();
+  if (!proceed) RequestGuestLayout(state);
   return proceed;
 }
 
@@ -509,12 +493,12 @@ Value VGAddView(VMState& state, VObject* self, const Value* args, size_t n, bool
   // AOSP addViewInner：新子项与祖先链进入 FORCE_LAYOUT（ConstraintLayout
   // updateHierarchy 依赖子项 isLayoutRequested 才会重建约束）。
   if (VObject* added_child = reinterpret_cast<VObject*>(args[0].ref)) {
-    MarkLayoutRequestedChain(added_child);
+    MarkLayoutRequestedChain(state, added_child);
   }
-  MarkLayoutRequestedChain(self);
+  MarkLayoutRequestedChain(state, self);
   // 已附着树内新增子 View：AOSP 立即分发 attach/窗口可见性（BottomNav 等
   // 自定义导航在 onAttachedToWindow/onWindowVisibilityChanged 里启动控制器）。
-  if (GuestViewAttached() && args[0].ref != nullptr) {
+  if (GuestViewAttached(state) && args[0].ref != nullptr) {
     DispatchViewAttached(state, reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref)),
                          true);
   }
@@ -811,139 +795,113 @@ Value LLGetOrientation(VMState& state, VObject* self, const Value* args, size_t 
 }
 
 // ---- 属性侧表（selected/activated/rotation/contentDescription）----
-// View 实例布局已满（无空闲槽），这些展示态属性走侧表（VM 会话生命周期，
-// 引导时由 ResetViewStateRegistries 清空）。
+// View 实例布局已满（无空闲槽），这些展示态属性由 GuestVmState 持有并随
+// 当前 VM/heap 生命周期释放。
 
-namespace {
-std::map<VObject*, int> g_view_selected;
-std::map<VObject*, int> g_view_activated;
-std::map<VObject*, float> g_view_rotation;
-std::map<VObject*, ObjHeader*> g_view_content_desc;
-std::map<VObject*, int32_t> g_view_background_resource;
-std::map<VObject*, ObjHeader*> g_view_background_drawable;
-std::map<VObject*, int32_t> g_view_background_tint;
-std::map<VObject*, int32_t> g_view_text_style;
-std::map<VObject*, std::string> g_view_font_family;
-std::map<VObject*, bool> g_view_focusable;
-std::map<VObject*, bool> g_view_focused;
-std::map<VObject*, std::array<int32_t, 4>> g_view_next_focus;
-std::map<VObject*, ObjHeader*> g_view_focus_listener;
-std::map<VObject*, float> g_view_scale_x;
-std::map<VObject*, float> g_view_scale_y;
-std::map<VObject*, float> g_view_elevation;
-std::map<VObject*, float> g_view_translation_z;
-std::map<VObject*, bool> g_view_include_font_padding;
-std::map<VObject*, float> g_view_line_spacing_extra;
-std::map<VObject*, float> g_view_line_spacing_multiplier;
-std::map<VObject*, float> g_view_letter_spacing;
-std::map<VObject*, bool> g_view_clip_children;
-std::map<VObject*, bool> g_view_clip_to_padding;
-std::map<VObject*, bool> g_view_enabled;
-std::map<VObject*, bool> g_view_fits_system_windows;
-std::map<VObject*, int> g_view_important_for_accessibility;
-std::map<VObject*, int> g_view_accessibility_live_region;
-std::map<VObject*, VObject*> g_view_insets_listener;
-std::map<VObject*, VObject*> g_view_animation;
-std::map<VObject*, VObject*> g_view_layout_animation;
-std::map<VObject*, VObject*> g_view_layout_transition;
-VObject* g_focused_view = nullptr;
-}  // namespace
 
-void SetViewBackgroundResource(VObject* view, int32_t res_id) {
+void SetViewBackgroundResource(VMState& state, VObject* view, int32_t res_id) {
   if (view == nullptr || res_id == 0) return;
-  g_view_background_resource[view] = res_id;
+  state.guest.view_background_resource[view] = res_id;
 }
 
-int32_t GetViewBackgroundResource(VObject* view) {
-  auto found = g_view_background_resource.find(view);
-  return found == g_view_background_resource.end() ? 0 : found->second;
+int32_t GetViewBackgroundResource(VMState& state, VObject* view) {
+  auto found = state.guest.view_background_resource.find(view);
+  return found == state.guest.view_background_resource.end() ? 0 : found->second;
 }
 
-void SetViewBackgroundDrawable(VObject* view, ObjHeader* drawable) {
+void SetViewBackgroundDrawable(VMState& state, VObject* view, ObjHeader* drawable) {
   if (view == nullptr) return;
   if (drawable == nullptr) {
-    g_view_background_drawable.erase(view);
+    state.guest.view_background_drawable.erase(view);
   } else {
-    g_view_background_drawable[view] = drawable;
+    state.guest.view_background_drawable[view] = drawable;
+    if (state.heap != nullptr) {
+      state.heap->Pin(view);
+      state.heap->Pin(drawable);
+    }
   }
 }
 
-ObjHeader* GetViewBackgroundDrawable(VObject* view) {
-  auto found = g_view_background_drawable.find(view);
-  return found == g_view_background_drawable.end() ? nullptr : found->second;
+ObjHeader* GetViewBackgroundDrawable(VMState& state, VObject* view) {
+  auto found = state.guest.view_background_drawable.find(view);
+  return found == state.guest.view_background_drawable.end() ? nullptr : found->second;
 }
 
-void SetViewBackgroundTint(VObject* view, int32_t color) {
+void SetViewBackgroundTint(VMState& state, VObject* view, int32_t color) {
   if (view == nullptr || color == 0) return;
-  g_view_background_tint[view] = color;
+  state.guest.view_background_tint[view] = color;
 }
 
-int32_t GetViewBackgroundTint(VObject* view) {
-  auto found = g_view_background_tint.find(view);
-  return found == g_view_background_tint.end() ? 0 : found->second;
+int32_t GetViewBackgroundTint(VMState& state, VObject* view) {
+  auto found = state.guest.view_background_tint.find(view);
+  return found == state.guest.view_background_tint.end() ? 0 : found->second;
 }
 
-void SetViewTextStyle(VObject* view, int32_t style) {
+void SetViewTextStyle(VMState& state, VObject* view, int32_t style) {
   if (view == nullptr || style == 0) return;
-  g_view_text_style[view] = style;
+  state.guest.view_text_style[view] = style;
 }
 
-int32_t GetViewTextStyle(VObject* view) {
-  auto found = g_view_text_style.find(view);
-  return found == g_view_text_style.end() ? 0 : found->second;
+int32_t GetViewTextStyle(VMState& state, VObject* view) {
+  auto found = state.guest.view_text_style.find(view);
+  return found == state.guest.view_text_style.end() ? 0 : found->second;
 }
 
-void SetViewFontFamily(VObject* view, const std::string& family) {
+void SetViewFontFamily(VMState& state, VObject* view, const std::string& family) {
   if (view == nullptr || family.empty()) return;
-  g_view_font_family[view] = family;
+  state.guest.view_font_family[view] = family;
 }
 
-std::string GetViewFontFamily(VObject* view) {
-  auto found = g_view_font_family.find(view);
-  return found == g_view_font_family.end() ? std::string() : found->second;
+std::string GetViewFontFamily(VMState& state, VObject* view) {
+  auto found = state.guest.view_font_family.find(view);
+  return found == state.guest.view_font_family.end() ? std::string() : found->second;
 }
 
-void SetViewFocusable(VObject* view, bool focusable) {
-  if (view != nullptr) g_view_focusable[view] = focusable;
+void SetViewFocusable(VMState& state, VObject* view, bool focusable) {
+  if (view != nullptr) state.guest.view_focusable[view] = focusable;
 }
 
-void SetViewNextFocusId(VObject* view, int direction, int32_t id) {
+void SetViewNextFocusId(VMState& state, VObject* view, int direction, int32_t id) {
   if (view == nullptr || direction < 0 || direction > 3) return;
-  g_view_next_focus[view][static_cast<size_t>(direction)] = id;
+  state.guest.view_next_focus[view][static_cast<size_t>(direction)] = id;
 }
 
-int32_t GetViewNextFocusId(VObject* view, int direction) {
+int32_t GetViewNextFocusId(VMState& state, VObject* view, int direction) {
   if (view == nullptr || direction < 0 || direction > 3) return 0;
-  auto it = g_view_next_focus.find(view);
-  return it == g_view_next_focus.end() ? 0 : it->second[static_cast<size_t>(direction)];
+  auto it = state.guest.view_next_focus.find(view);
+  return it == state.guest.view_next_focus.end() ? 0 : it->second[static_cast<size_t>(direction)];
 }
 
-bool IsViewFocusable(VObject* view) {
-  auto found = g_view_focusable.find(view);
-  return found != g_view_focusable.end() && found->second;
+bool IsViewFocusable(VMState& state, VObject* view) {
+  auto found = state.guest.view_focusable.find(view);
+  return found != state.guest.view_focusable.end() && found->second;
 }
 
-bool IsViewFocused(VObject* view) {
-  auto found = g_view_focused.find(view);
-  return found != g_view_focused.end() && found->second;
+bool IsViewFocused(VMState& state, VObject* view) {
+  auto found = state.guest.view_focused.find(view);
+  return found != state.guest.view_focused.end() && found->second;
 }
 
-void SetViewFocusListener(VObject* view, ObjHeader* listener) {
+void SetViewFocusListener(VMState& state, VObject* view, ObjHeader* listener) {
   if (view == nullptr) return;
   if (listener == nullptr) {
-    g_view_focus_listener.erase(view);
+    state.guest.view_focus_listener.erase(view);
   } else {
-    g_view_focus_listener[view] = listener;
+    state.guest.view_focus_listener[view] = listener;
+    if (state.heap != nullptr) {
+      state.heap->Pin(view);
+      state.heap->Pin(listener);
+    }
   }
 }
 
-ObjHeader* GetViewFocusListener(VObject* view) {
-  auto found = g_view_focus_listener.find(view);
-  return found == g_view_focus_listener.end() ? nullptr : found->second;
+ObjHeader* GetViewFocusListener(VMState& state, VObject* view) {
+  auto found = state.guest.view_focus_listener.find(view);
+  return found == state.guest.view_focus_listener.end() ? nullptr : found->second;
 }
 
 static void NotifyViewFocus(VMState& state, VObject* view, bool focused) {
-  ObjHeader* listener = GetViewFocusListener(view);
+  ObjHeader* listener = GetViewFocusListener(state, view);
   if (listener == nullptr) return;
   Value args[2] = {};
   args[0].ref = view;
@@ -953,241 +911,217 @@ static void NotifyViewFocus(VMState& state, VObject* view, bool focused) {
 }
 
 bool RequestViewFocus(VMState& state, VObject* view) {
-  if (view == nullptr || !IsViewFocusable(view)) return false;
+  if (view == nullptr || !IsViewFocusable(state, view)) return false;
   // AOSP 全窗口只有一个 focused View。焦点身份可能在重建/布局切换期间留下
   // 多条 true，必须按侧表真实状态逐项清理，否则旧焦点皮肤会永久亮着。
   std::vector<VObject*> stale;
-  for (auto& [candidate, focused] : g_view_focused) {
+  for (auto& [candidate, focused] : state.guest.view_focused) {
     if (focused && candidate != view) stale.push_back(candidate);
   }
   for (VObject* candidate : stale) {
-    g_view_focused[candidate] = false;
+    state.guest.view_focused[candidate] = false;
     NotifyViewFocus(state, candidate, false);
   }
-  if (g_focused_view == view) return true;
-  g_focused_view = view;
-  g_view_focused[view] = true;
+  if (state.guest.focused_view == view) return true;
+  state.guest.focused_view = view;
+  state.guest.view_focused[view] = true;
   NotifyViewFocus(state, view, true);
   return true;
 }
 
 void ClearViewFocus(VMState& state) {
   std::vector<VObject*> stale;
-  for (auto& [candidate, focused] : g_view_focused) {
+  for (auto& [candidate, focused] : state.guest.view_focused) {
     if (focused) stale.push_back(candidate);
   }
-  g_focused_view = nullptr;
+  state.guest.focused_view = nullptr;
   for (VObject* candidate : stale) {
-    g_view_focused[candidate] = false;
+    state.guest.view_focused[candidate] = false;
     NotifyViewFocus(state, candidate, false);
   }
 }
 
-void SetViewScale(VObject* view, float x, float y) {
+void SetViewScale(VMState& state, VObject* view, float x, float y) {
   if (view == nullptr) return;
-  g_view_scale_x[view] = x;
-  g_view_scale_y[view] = y;
+  state.guest.view_scale_x[view] = x;
+  state.guest.view_scale_y[view] = y;
 }
 
-void SetViewScaleX(VObject* view, float x) {
-  if (view != nullptr) g_view_scale_x[view] = x;
+void SetViewScaleX(VMState& state, VObject* view, float x) {
+  if (view != nullptr) state.guest.view_scale_x[view] = x;
 }
 
-void SetViewScaleY(VObject* view, float y) {
-  if (view != nullptr) g_view_scale_y[view] = y;
+void SetViewScaleY(VMState& state, VObject* view, float y) {
+  if (view != nullptr) state.guest.view_scale_y[view] = y;
 }
 
-float GetViewScaleX(VObject* view) {
-  auto found = g_view_scale_x.find(view);
-  return found == g_view_scale_x.end() ? 1.0f : found->second;
+float GetViewScaleX(VMState& state, VObject* view) {
+  auto found = state.guest.view_scale_x.find(view);
+  return found == state.guest.view_scale_x.end() ? 1.0f : found->second;
 }
 
-float GetViewScaleY(VObject* view) {
-  auto found = g_view_scale_y.find(view);
-  return found == g_view_scale_y.end() ? 1.0f : found->second;
+float GetViewScaleY(VMState& state, VObject* view) {
+  auto found = state.guest.view_scale_y.find(view);
+  return found == state.guest.view_scale_y.end() ? 1.0f : found->second;
 }
 
-void SetViewRotation(VObject* view, float degrees) {
-  if (view != nullptr) g_view_rotation[view] = degrees;
+void SetViewRotation(VMState& state, VObject* view, float degrees) {
+  if (view != nullptr) state.guest.view_rotation[view] = degrees;
 }
 
-float GetViewRotation(VObject* view) {
-  auto found = g_view_rotation.find(view);
-  return found == g_view_rotation.end() ? 0.0f : found->second;
+float GetViewRotation(VMState& state, VObject* view) {
+  auto found = state.guest.view_rotation.find(view);
+  return found == state.guest.view_rotation.end() ? 0.0f : found->second;
 }
 
-void SetViewElevation(VObject* view, float elevation) {
-  if (view != nullptr) g_view_elevation[view] = elevation;
+void SetViewElevation(VMState& state, VObject* view, float elevation) {
+  if (view != nullptr) state.guest.view_elevation[view] = elevation;
 }
 
-float GetViewElevation(VObject* view) {
-  auto found = g_view_elevation.find(view);
-  return found == g_view_elevation.end() ? 0.0f : found->second;
+float GetViewElevation(VMState& state, VObject* view) {
+  auto found = state.guest.view_elevation.find(view);
+  return found == state.guest.view_elevation.end() ? 0.0f : found->second;
 }
 
-void SetViewTranslationZ(VObject* view, float translationZ) {
-  if (view != nullptr) g_view_translation_z[view] = translationZ;
+void SetViewTranslationZ(VMState& state, VObject* view, float translationZ) {
+  if (view != nullptr) state.guest.view_translation_z[view] = translationZ;
 }
 
-float GetViewTranslationZ(VObject* view) {
-  auto found = g_view_translation_z.find(view);
-  return found == g_view_translation_z.end() ? 0.0f : found->second;
+float GetViewTranslationZ(VMState& state, VObject* view) {
+  auto found = state.guest.view_translation_z.find(view);
+  return found == state.guest.view_translation_z.end() ? 0.0f : found->second;
 }
 
-bool IsViewSelected(VObject* view) {
-  auto found = g_view_selected.find(view);
-  return found != g_view_selected.end() && found->second != 0;
+bool IsViewSelected(VMState& state, VObject* view) {
+  auto found = state.guest.view_selected.find(view);
+  return found != state.guest.view_selected.end() && found->second != 0;
 }
 
-bool IsViewActivated(VObject* view) {
-  auto found = g_view_activated.find(view);
-  return found != g_view_activated.end() && found->second != 0;
+bool IsViewActivated(VMState& state, VObject* view) {
+  auto found = state.guest.view_activated.find(view);
+  return found != state.guest.view_activated.end() && found->second != 0;
 }
 
-bool IsViewEnabled(VObject* view) {
-  auto found = g_view_enabled.find(view);
-  return found == g_view_enabled.end() || found->second;
+bool IsViewEnabled(VMState& state, VObject* view) {
+  auto found = state.guest.view_enabled.find(view);
+  return found == state.guest.view_enabled.end() || found->second;
 }
 
-void SetViewEnabled(VObject* view, bool enabled) {
-  if (view != nullptr) g_view_enabled[view] = enabled;
+void SetViewEnabled(VMState& state, VObject* view, bool enabled) {
+  if (view != nullptr) state.guest.view_enabled[view] = enabled;
 }
 
-bool GetViewFitsSystemWindows(VObject* view) {
-  auto found = g_view_fits_system_windows.find(view);
-  return found != g_view_fits_system_windows.end() && found->second;
+bool GetViewFitsSystemWindows(VMState& state, VObject* view) {
+  auto found = state.guest.view_fits_system_windows.find(view);
+  return found != state.guest.view_fits_system_windows.end() && found->second;
 }
 
-void SetViewFitsSystemWindows(VObject* view, bool fits) {
-  if (view != nullptr) g_view_fits_system_windows[view] = fits;
+void SetViewFitsSystemWindows(VMState& state, VObject* view, bool fits) {
+  if (view != nullptr) state.guest.view_fits_system_windows[view] = fits;
 }
 
-void SetViewOnApplyWindowInsetsListener(VObject* view, VObject* listener) {
-  if (view != nullptr) g_view_insets_listener[view] = listener;
+void SetViewOnApplyWindowInsetsListener(VMState& state, VObject* view, VObject* listener) {
+  if (view != nullptr) {
+    state.guest.view_insets_listener[view] = listener;
+    if (listener != nullptr && state.heap != nullptr) {
+      state.heap->Pin(view);
+      state.heap->Pin(listener);
+    }
+  }
 }
 
-bool HasViewOnApplyWindowInsetsListener(VObject* view) {
-  auto found = g_view_insets_listener.find(view);
-  return found != g_view_insets_listener.end() && found->second != nullptr;
+bool HasViewOnApplyWindowInsetsListener(VMState& state, VObject* view) {
+  auto found = state.guest.view_insets_listener.find(view);
+  return found != state.guest.view_insets_listener.end() && found->second != nullptr;
 }
 
-void SetViewImportantForAccessibility(VObject* view, int value) {
-  if (view != nullptr) g_view_important_for_accessibility[view] = value;
+void SetViewImportantForAccessibility(VMState& state, VObject* view, int value) {
+  if (view != nullptr) state.guest.view_important_for_accessibility[view] = value;
 }
 
-int GetViewImportantForAccessibility(VObject* view) {
-  auto found = g_view_important_for_accessibility.find(view);
-  return found == g_view_important_for_accessibility.end() ? 0 : found->second;
+int GetViewImportantForAccessibility(VMState& state, VObject* view) {
+  auto found = state.guest.view_important_for_accessibility.find(view);
+  return found == state.guest.view_important_for_accessibility.end() ? 0 : found->second;
 }
 
-void SetViewAccessibilityLiveRegion(VObject* view, int value) {
-  if (view != nullptr) g_view_accessibility_live_region[view] = value;
+void SetViewAccessibilityLiveRegion(VMState& state, VObject* view, int value) {
+  if (view != nullptr) state.guest.view_accessibility_live_region[view] = value;
 }
 
-int GetViewAccessibilityLiveRegion(VObject* view) {
-  auto found = g_view_accessibility_live_region.find(view);
-  return found == g_view_accessibility_live_region.end() ? 0 : found->second;
+int GetViewAccessibilityLiveRegion(VMState& state, VObject* view) {
+  auto found = state.guest.view_accessibility_live_region.find(view);
+  return found == state.guest.view_accessibility_live_region.end() ? 0 : found->second;
 }
 
-std::string GetViewContentDescriptionText(VObject* view) {
-  auto found = g_view_content_desc.find(view);
-  if (found == g_view_content_desc.end() || found->second == nullptr) return "";
+std::string GetViewContentDescriptionText(VMState& state, VObject* view) {
+  auto found = state.guest.view_content_description.find(view);
+  if (found == state.guest.view_content_description.end() || found->second == nullptr) return "";
   return static_cast<VString*>(found->second)->ToModifiedUtf8();
 }
 
-void SetViewIncludeFontPadding(VObject* view, bool include) {
-  if (view != nullptr) g_view_include_font_padding[view] = include;
+void SetViewIncludeFontPadding(VMState& state, VObject* view, bool include) {
+  if (view != nullptr) state.guest.view_include_font_padding[view] = include;
 }
 
-bool GetViewIncludeFontPadding(VObject* view) {
-  auto found = g_view_include_font_padding.find(view);
-  return found == g_view_include_font_padding.end() || found->second;
+bool GetViewIncludeFontPadding(VMState& state, VObject* view) {
+  auto found = state.guest.view_include_font_padding.find(view);
+  return found == state.guest.view_include_font_padding.end() || found->second;
 }
 
-void SetViewLineSpacing(VObject* view, float extra, float multiplier) {
+void SetViewLineSpacing(VMState& state, VObject* view, float extra, float multiplier) {
   if (view == nullptr) return;
-  g_view_line_spacing_extra[view] = extra;
-  g_view_line_spacing_multiplier[view] = multiplier;
+  state.guest.view_line_spacing_extra[view] = extra;
+  state.guest.view_line_spacing_multiplier[view] = multiplier;
 }
 
-float GetViewLineSpacingExtra(VObject* view) {
-  auto found = g_view_line_spacing_extra.find(view);
-  return found == g_view_line_spacing_extra.end() ? 0.0f : found->second;
+float GetViewLineSpacingExtra(VMState& state, VObject* view) {
+  auto found = state.guest.view_line_spacing_extra.find(view);
+  return found == state.guest.view_line_spacing_extra.end() ? 0.0f : found->second;
 }
 
-float GetViewLineSpacingMultiplier(VObject* view) {
-  auto found = g_view_line_spacing_multiplier.find(view);
-  return found == g_view_line_spacing_multiplier.end() ? 1.0f : found->second;
+float GetViewLineSpacingMultiplier(VMState& state, VObject* view) {
+  auto found = state.guest.view_line_spacing_multiplier.find(view);
+  return found == state.guest.view_line_spacing_multiplier.end() ? 1.0f : found->second;
 }
 
-void SetViewLetterSpacing(VObject* view, float spacing) {
-  if (view != nullptr) g_view_letter_spacing[view] = spacing;
+void SetViewLetterSpacing(VMState& state, VObject* view, float spacing) {
+  if (view != nullptr) state.guest.view_letter_spacing[view] = spacing;
 }
 
-float GetViewLetterSpacing(VObject* view) {
-  auto found = g_view_letter_spacing.find(view);
-  return found == g_view_letter_spacing.end() ? 0.0f : found->second;
+float GetViewLetterSpacing(VMState& state, VObject* view) {
+  auto found = state.guest.view_letter_spacing.find(view);
+  return found == state.guest.view_letter_spacing.end() ? 0.0f : found->second;
 }
 
-void SetViewClipChildren(VObject* view, bool clip) {
-  if (view != nullptr) g_view_clip_children[view] = clip;
+void SetViewClipChildren(VMState& state, VObject* view, bool clip) {
+  if (view != nullptr) state.guest.view_clip_children[view] = clip;
 }
 
-bool GetViewClipChildren(VObject* view) {
-  auto found = g_view_clip_children.find(view);
-  return found == g_view_clip_children.end() || found->second;
+bool GetViewClipChildren(VMState& state, VObject* view) {
+  auto found = state.guest.view_clip_children.find(view);
+  return found == state.guest.view_clip_children.end() || found->second;
 }
 
-void SetViewClipToPadding(VObject* view, bool clip) {
-  if (view != nullptr) g_view_clip_to_padding[view] = clip;
+void SetViewClipToPadding(VMState& state, VObject* view, bool clip) {
+  if (view != nullptr) state.guest.view_clip_to_padding[view] = clip;
 }
 
-bool GetViewClipToPadding(VObject* view) {
-  auto found = g_view_clip_to_padding.find(view);
-  return found == g_view_clip_to_padding.end() || found->second;
+bool GetViewClipToPadding(VMState& state, VObject* view) {
+  auto found = state.guest.view_clip_to_padding.find(view);
+  return found == state.guest.view_clip_to_padding.end() || found->second;
 }
 
-void ResetViewStateRegistries() {
-  g_view_selected.clear();
-  g_view_activated.clear();
-  g_view_rotation.clear();
-  g_view_content_desc.clear();
-  g_view_background_resource.clear();
-  g_view_background_drawable.clear();
-  g_view_background_tint.clear();
-  g_view_text_style.clear();
-  g_view_font_family.clear();
-  g_view_focusable.clear();
-  g_view_focused.clear();
-  g_view_next_focus.clear();
-  g_view_focus_listener.clear();
-  g_view_scale_x.clear();
-  g_view_scale_y.clear();
-  g_view_elevation.clear();
-  g_view_translation_z.clear();
-  g_view_include_font_padding.clear();
-  g_view_line_spacing_extra.clear();
-  g_view_line_spacing_multiplier.clear();
-  g_view_letter_spacing.clear();
-  g_view_clip_children.clear();
-  g_view_clip_to_padding.clear();
-  g_view_enabled.clear();
-  g_view_fits_system_windows.clear();
-  g_view_important_for_accessibility.clear();
-  g_view_accessibility_live_region.clear();
-  g_view_insets_listener.clear();
-  g_view_animation.clear();
-  g_view_layout_animation.clear();
-  g_view_layout_transition.clear();
-  g_focused_view = nullptr;
-}
 
 Value ViewSetAnimation(VMState& state, VObject* self, const Value* args, size_t n,
                        bool* ok) {
   (void)state;
   (void)n;
   *ok = true;
-  g_view_animation[self] = reinterpret_cast<VObject*>(args[0].ref);
+  state.guest.view_animation[self] = reinterpret_cast<VObject*>(args[0].ref);
+  if (args[0].ref != nullptr && state.heap != nullptr) {
+    state.heap->Pin(self);
+    state.heap->Pin(args[0].ref);
+  }
   return Value{};
 }
 
@@ -1195,8 +1129,8 @@ Value ViewGetAnimation(VMState& state, VObject* self, const Value*, size_t, bool
   (void)state;
   *ok = true;
   Value r{};
-  auto found = g_view_animation.find(self);
-  if (found != g_view_animation.end()) r.ref = found->second;
+  auto found = state.guest.view_animation.find(self);
+  if (found != state.guest.view_animation.end()) r.ref = found->second;
   return r;
 }
 
@@ -1205,21 +1139,25 @@ Value ViewStartAnimation(VMState& state, VObject* self, const Value* args, size_
   *ok = true;
   if (n < 1 || args[0].ref == nullptr) return Value{};
   VObject* animation = reinterpret_cast<VObject*>(args[0].ref);
-  g_view_animation[self] = animation;
+  state.guest.view_animation[self] = animation;
+  if (animation != nullptr && state.heap != nullptr) {
+    state.heap->Pin(self);
+    state.heap->Pin(animation);
+  }
   Value argv[1] = {};
   argv[0].ref = self;
   CallVirtual(state, animation, "start", {"Landroid/view/View;"}, "V", argv, 1, nullptr);
-  RequestGuestLayout();
+  RequestGuestLayout(state);
   return Value{};
 }
 
 Value ViewClearAnimation(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
   *ok = true;
-  auto found = g_view_animation.find(self);
-  if (found != g_view_animation.end() && found->second != nullptr) {
+  auto found = state.guest.view_animation.find(self);
+  if (found != state.guest.view_animation.end() && found->second != nullptr) {
     CallVirtual(state, found->second, "cancel", {}, "V", nullptr, 0, nullptr);
   }
-  g_view_animation.erase(self);
+  state.guest.view_animation.erase(self);
   return Value{};
 }
 
@@ -1228,20 +1166,24 @@ Value ViewGroupSetLayoutAnimation(VMState& state, VObject* self, const Value* ar
   (void)state;
   (void)n;
   *ok = true;
-  g_view_layout_animation[self] = reinterpret_cast<VObject*>(args[0].ref);
+  state.guest.view_layout_animation[self] = reinterpret_cast<VObject*>(args[0].ref);
+  if (args[0].ref != nullptr && state.heap != nullptr) {
+    state.heap->Pin(self);
+    state.heap->Pin(args[0].ref);
+  }
   return Value{};
 }
 
 Value ViewGroupStartLayoutAnimation(VMState& state, VObject* self, const Value*,
                                     size_t, bool* ok) {
   *ok = true;
-  auto found = g_view_layout_animation.find(self);
-  if (found == g_view_layout_animation.end() || found->second == nullptr) return Value{};
+  auto found = state.guest.view_layout_animation.find(self);
+  if (found == state.guest.view_layout_animation.end() || found->second == nullptr) return Value{};
   Value argv[1] = {};
   argv[0].ref = self;
   CallVirtual(state, found->second, "start", {"Landroid/view/ViewGroup;"}, "V", argv, 1,
               nullptr);
-  RequestGuestLayout();
+  RequestGuestLayout(state);
   return Value{};
 }
 
@@ -1250,7 +1192,11 @@ Value ViewGroupSetLayoutTransition(VMState& state, VObject* self, const Value* a
   (void)state;
   (void)n;
   *ok = true;
-  g_view_layout_transition[self] = reinterpret_cast<VObject*>(args[0].ref);
+  state.guest.view_layout_transition[self] = reinterpret_cast<VObject*>(args[0].ref);
+  if (args[0].ref != nullptr && state.heap != nullptr) {
+    state.heap->Pin(self);
+    state.heap->Pin(args[0].ref);
+  }
   return Value{};
 }
 
@@ -1259,8 +1205,8 @@ Value ViewGroupGetLayoutTransition(VMState& state, VObject* self, const Value*, 
   (void)state;
   *ok = true;
   Value r{};
-  auto found = g_view_layout_transition.find(self);
-  if (found != g_view_layout_transition.end()) r.ref = found->second;
+  auto found = state.guest.view_layout_transition.find(self);
+  if (found != state.guest.view_layout_transition.end()) r.ref = found->second;
   return r;
 }
 
@@ -1286,7 +1232,7 @@ Value ViewGroupIndexOfChild(VMState& state, VObject* self, const Value* args, si
 Value ViewSetSelected(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) g_view_selected[self] = args[0].i != 0 ? 1 : 0;
+  if (n >= 1) state.guest.view_selected[self] = args[0].i != 0 ? 1 : 0;
   return Value{};
 }
 
@@ -1296,15 +1242,15 @@ Value ViewIsSelected(VMState& state, VObject* self, const Value* args, size_t n,
   (void)n;
   *ok = true;
   Value r{};
-  auto it = g_view_selected.find(self);
-  r.i = it != g_view_selected.end() ? it->second : 0;
+  auto it = state.guest.view_selected.find(self);
+  r.i = it != state.guest.view_selected.end() ? it->second : 0;
   return r;
 }
 
 Value ViewSetActivated(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) g_view_activated[self] = args[0].i != 0 ? 1 : 0;
+  if (n >= 1) state.guest.view_activated[self] = args[0].i != 0 ? 1 : 0;
   return Value{};
 }
 
@@ -1314,15 +1260,15 @@ Value ViewIsActivated(VMState& state, VObject* self, const Value* args, size_t n
   (void)n;
   *ok = true;
   Value r{};
-  auto it = g_view_activated.find(self);
-  r.i = it != g_view_activated.end() ? it->second : 0;
+  auto it = state.guest.view_activated.find(self);
+  r.i = it != state.guest.view_activated.end() ? it->second : 0;
   return r;
 }
 
 Value ViewSetRotation(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) g_view_rotation[self] = args[0].f;
+  if (n >= 1) state.guest.view_rotation[self] = args[0].f;
   return Value{};
 }
 
@@ -1332,8 +1278,8 @@ Value ViewGetRotation(VMState& state, VObject* self, const Value* args, size_t n
   (void)n;
   *ok = true;
   Value r{};
-  auto it = g_view_rotation.find(self);
-  r.f = it != g_view_rotation.end() ? it->second : 0.0f;
+  auto it = state.guest.view_rotation.find(self);
+  r.f = it != state.guest.view_rotation.end() ? it->second : 0.0f;
   return r;
 }
 
@@ -1341,7 +1287,13 @@ Value ViewSetContentDescription(VMState& state, VObject* self, const Value* args
                                 bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) g_view_content_desc[self] = args[0].ref;
+  if (n >= 1) {
+    state.guest.view_content_description[self] = args[0].ref;
+    if (args[0].ref != nullptr && state.heap != nullptr) {
+      state.heap->Pin(self);
+      state.heap->Pin(args[0].ref);
+    }
+  }
   return Value{};
 }
 
@@ -1352,8 +1304,8 @@ Value ViewGetContentDescription(VMState& state, VObject* self, const Value* args
   (void)n;
   *ok = true;
   Value r{};
-  auto it = g_view_content_desc.find(self);
-  if (it != g_view_content_desc.end()) r.ref = it->second;
+  auto it = state.guest.view_content_description.find(self);
+  if (it != state.guest.view_content_description.end()) r.ref = it->second;
   return r;
 }
 
@@ -1524,7 +1476,7 @@ Value ViewGetBackground(VMState& state, VObject* self, const Value* args, size_t
   *ok = true;
   Value r{};
   if (state.linker == nullptr) return r;
-  if (ObjHeader* stored = GetViewBackgroundDrawable(self)) {
+  if (ObjHeader* stored = GetViewBackgroundDrawable(state, self)) {
     r.ref = stored;
     return r;
   }
@@ -1566,8 +1518,8 @@ Value ViewSetVisibility(VMState& state, VObject* self, const Value* args, size_t
       // traversal）。缺此钩子时 XML 里 GONE、运行期转 VISIBLE 的控件
       // （TopNavigator tab、延迟加载区块）永远保持 0x0。
       if (old != args[0].i) {
-        MarkLayoutRequestedChain(self);
-        RequestGuestLayout();
+        MarkLayoutRequestedChain(state, self);
+        RequestGuestLayout(state);
       }
     }
   }
@@ -1738,8 +1690,8 @@ Value ViewScrollTo(VMState& state, VObject* self, const Value* args, size_t n, b
     SetIField(self, y->offset, args[1].i);
   }
   // AOSP scrollTo invalidates the view and requests drawing on the next frame.
-  MarkLayoutRequestedChain(self);
-  RequestGuestLayout();
+  MarkLayoutRequestedChain(state, self);
+  RequestGuestLayout(state);
   return Value{};
 }
 
@@ -1767,8 +1719,8 @@ Value ViewRequestLayout(VMState& state, VObject* self, const Value* args, size_t
   (void)n;
   *ok = true;
   // AOSP：标记树脏 -> 下一帧 traversal（异步 UI 的驱动面，不能是空实现）。
-  MarkLayoutRequestedChain(self);
-  RequestGuestLayout();
+  MarkLayoutRequestedChain(state, self);
+  RequestGuestLayout(state);
   return Value{};
 }
 
@@ -1779,7 +1731,7 @@ Value ViewIsLayoutRequested(VMState& state, VObject* self, const Value* args, si
   (void)n;
   *ok = true;
   Value r{};
-  r.i = IsLayoutRequestedView(self) ? 1 : 0;
+  r.i = IsLayoutRequestedView(state, self) ? 1 : 0;
   return r;
 }
 
@@ -1790,7 +1742,7 @@ Value ViewInvalidate(VMState& state, VObject* self, const Value* args, size_t n,
   (void)n;
   *ok = true;
   // invalidate 只要求重绘；本 VM 重绘 = 一次完整 traversal（draw 命令流记录）。
-  RequestGuestLayout();
+  RequestGuestLayout(state);
   return Value{};
 }
 
@@ -1800,68 +1752,33 @@ Value ViewInvalidate(VMState& state, VObject* self, const Value* args, size_t n,
 
 namespace {
 
-struct ClickEntry {
-  VObject* view = nullptr;
-  VObject* listener = nullptr;
-  // 长按监听器（setOnLongClickListener；快照 kPropHasLongClickListener）。
-  VObject* long_listener = nullptr;
-  // 文本观察者（addTextChangedListener；setText 后按 AOSP 三回调派发）。
-  std::vector<ObjHeader*> text_watchers;
-  // 快照 handle.object_id（guest View 身份；mId==0 的视图只能靠它寻址）。
-  uint32_t object_id = 0;
-  // 最近一次快照 walk 的代号（派发前校验：只派发当前树内的活视图）。
-  uint64_t seen_gen = 0;
-};
+using ClickEntry = dexvm::runtime::ClickEntry;
 
-std::unordered_map<VObject*, ClickEntry>& ClickRegistry() {
-  static std::unordered_map<VObject*, ClickEntry> registry;
-  return registry;
+std::unordered_map<VObject*, ClickEntry>& ClickRegistry(VMState& state) {
+  return state.guest.click_entries;
 }
 
 // 快照 walk 代号：每次 BuildSnapshotFromGuest 递增。登记表条目记录最近一次
 // 被 walk 到的代号；派发只接受 seen_gen == 当前代号（从树里移除的旧视图
 // 不再派发，避免把点击注入已被回收的监听器）。
-uint64_t& ClickGen() {
-  static uint64_t gen = 0;
-  return gen;
+uint64_t& ClickGen(VMState& state) {
+  return state.guest.click_generation;
 }
 
-ClickEntry* FindClickEntry(VObject* view) {
-  auto& reg = ClickRegistry();
+ClickEntry* FindClickEntry(VMState& state, VObject* view) {
+  auto& reg = ClickRegistry(state);
   auto it = reg.find(view);
   return it != reg.end() ? &it->second : nullptr;
 }
 
-VObject* FindClickListener(VObject* view) {
-  ClickEntry* e = FindClickEntry(view);
+VObject* FindClickListener(VMState& state, VObject* view) {
+  ClickEntry* e = FindClickEntry(state, view);
   return e != nullptr ? e->listener : nullptr;
 }
 
-VObject* FindLongClickListener(VObject* view) {
-  ClickEntry* e = FindClickEntry(view);
+VObject* FindLongClickListener(VMState& state, VObject* view) {
+  ClickEntry* e = FindClickEntry(state, view);
   return e != nullptr ? e->long_listener : nullptr;
-}
-
-// GC 外部根：listener 在 AOSP 由 View.mListenerInfo 持有；本 VM 的桥接表
-// 是它唯一的强引用（C++ 堆上的 std::unordered_map 不在保守静态根扫描面内），
-// 不登记就会被 GC 回收——这正是 tab 点击 "dirty reference ... onClick" 的根因。
-void MarkClickListenerRoots(void* ctx, dexvm::gc::ExternalMarkFn mark, void* mark_ctx) {
-  (void)ctx;
-  for (auto& kv : ClickRegistry()) {
-    if (kv.second.listener != nullptr) mark(mark_ctx, kv.second.listener);
-    if (kv.second.long_listener != nullptr) mark(mark_ctx, kv.second.long_listener);
-    for (ObjHeader* watcher : kv.second.text_watchers) {
-      if (watcher != nullptr) mark(mark_ctx, watcher);
-    }
-  }
-}
-
-void EnsureClickRootsRegistered() {
-  static bool registered = false;
-  if (!registered) {
-    registered = true;
-    dexvm::gc::SetExternalRootVisitor(&MarkClickListenerRoots, nullptr);
-  }
 }
 
 }  // namespace
@@ -1880,39 +1797,15 @@ void EnsureClickRootsRegistered() {
 
 namespace {
 
-struct PopupRef {
-  uint32_t token = 0;
-  VObject* popup = nullptr;
-  VObject* anchor = nullptr;
-};
+using PopupRef = dexvm::runtime::PopupRef;
 
-std::vector<PopupRef>& PopupRegistry() {
-  static std::vector<PopupRef> registry;
-  return registry;
+std::vector<PopupRef>& PopupRegistry(VMState& state) {
+  return state.guest.popup_refs;
 }
 
-uint32_t g_next_popup_token = 1;
-
-void MarkPopupRoots(void* ctx, dexvm::gc::ExternalMarkFn mark, void* mark_ctx) {
-  (void)ctx;
-  for (auto& e : PopupRegistry()) {
-    if (e.popup != nullptr) mark(mark_ctx, e.popup);
-    if (e.anchor != nullptr) mark(mark_ctx, e.anchor);
-  }
-}
-
-void EnsurePopupRootsRegistered() {
-  static bool registered = false;
-  if (!registered) {
-    registered = true;
-    dexvm::gc::AddExternalRootVisitor(&MarkPopupRoots, nullptr);
-  }
-}
-
-uint32_t RegisterPopup(VObject* popup, VObject* anchor) {
+uint32_t RegisterPopup(VMState& state, VObject* popup, VObject* anchor) {
   if (popup == nullptr) return 0;
-  EnsurePopupRootsRegistered();
-  auto& reg = PopupRegistry();
+  auto& reg = PopupRegistry(state);
   for (auto& e : reg) {
     if (e.popup == popup) {
       e.anchor = anchor;
@@ -1920,32 +1813,32 @@ uint32_t RegisterPopup(VObject* popup, VObject* anchor) {
     }
   }
   PopupRef ref;
-  ref.token = g_next_popup_token++;
-  if (ref.token == 0) ref.token = g_next_popup_token++;
+  ref.token = state.guest.next_popup_token++;
+  if (ref.token == 0) ref.token = state.guest.next_popup_token++;
   ref.popup = popup;
   ref.anchor = anchor;
   reg.push_back(ref);
   return ref.token;
 }
 
-uint32_t PopupTokenOf(VObject* popup) {
+uint32_t PopupTokenOf(VMState& state, VObject* popup) {
   if (popup == nullptr) return 0;
-  for (auto& e : PopupRegistry()) {
+  for (auto& e : PopupRegistry(state)) {
     if (e.popup == popup) return e.token;
   }
   return 0;
 }
 
-VObject* FindPopupByToken(uint32_t token) {
+VObject* FindPopupByToken(VMState& state, uint32_t token) {
   if (token == 0) return nullptr;
-  for (auto& e : PopupRegistry()) {
+  for (auto& e : PopupRegistry(state)) {
     if (e.token == token) return e.popup;
   }
   return nullptr;
 }
 
-void UnregisterPopup(VObject* popup) {
-  auto& reg = PopupRegistry();
+void UnregisterPopup(VMState& state, VObject* popup) {
+  auto& reg = PopupRegistry(state);
   for (auto it = reg.begin(); it != reg.end(); ++it) {
     if (it->popup == popup) {
       reg.erase(it);
@@ -2006,7 +1899,6 @@ std::string PopupJoinTitles(VArray* array) {
 
 // VmLayoutHost.showPopupMenu(Object popup, View anchor, String[] titles)
 Value VmPopupShowMenu(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   (void)self;
   *ok = true;
   if (n < 3 || args[0].ref == nullptr) return Value{};
@@ -2020,7 +1912,7 @@ Value VmPopupShowMenu(VMState& state, VObject* self, const Value* args, size_t n
   HostPopupRequest req;
   req.kind = 0;
   req.anchor_view_id = anchor_id;
-  req.token = RegisterPopup(popup, anchor);
+  req.token = RegisterPopup(state, popup, anchor);
   if (args[2].ref != nullptr) {
     req.titles = PopupJoinTitles(reinterpret_cast<VArray*>(args[2].ref));
   }
@@ -2030,19 +1922,18 @@ Value VmPopupShowMenu(VMState& state, VObject* self, const Value* args, size_t n
 
 // VmLayoutHost.dismissPopupMenu(Object popup)
 Value VmPopupDismissMenu(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   (void)self;
   *ok = true;
   if (n < 1 || args[0].ref == nullptr) return Value{};
   VObject* popup = reinterpret_cast<VObject*>(args[0].ref);
-  uint32_t token = PopupTokenOf(popup);
+  uint32_t token = PopupTokenOf(state, popup);
   if (token != 0) {
     HostPopupRequest req;
     req.kind = 1;
     req.token = token;
     PushHostPopupRequest(std::move(req));
   }
-  UnregisterPopup(popup);
+  UnregisterPopup(state, popup);
   return Value{};
 }
 
@@ -2054,7 +1945,7 @@ Value VmPopupShowWindow(VMState& state, VObject* self, const Value* args, size_t
   if (n < 6 || args[0].ref == nullptr || args[1].ref == nullptr) return Value{};
   VObject* popup = reinterpret_cast<VObject*>(args[0].ref);
   VObject* content = reinterpret_cast<VObject*>(args[1].ref);
-  uint32_t token = RegisterPopup(popup, nullptr);
+  uint32_t token = RegisterPopup(state, popup, nullptr);
   ShowPopupWindow(state, popup, content, static_cast<int32_t>(args[2].i),
                   static_cast<int32_t>(args[3].i), static_cast<int32_t>(args[4].i),
                   static_cast<int32_t>(args[5].i), token);
@@ -2069,7 +1960,7 @@ Value VmPopupDismissWindow(VMState& state, VObject* self, const Value* args, siz
   if (n < 1 || args[0].ref == nullptr) return Value{};
   VObject* popup = reinterpret_cast<VObject*>(args[0].ref);
   DismissPopupWindow(state, popup);
-  UnregisterPopup(popup);
+  UnregisterPopup(state, popup);
   return Value{};
 }
 
@@ -2077,19 +1968,17 @@ Value VmPopupDismissWindow(VMState& state, VObject* self, const Value* args, siz
 // NoOp 登记到此；listener==null 为清除）。
 Value ViewSetOnClickListener(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok) {
-  (void)state;
   *ok = true;
   VObject* listener = nullptr;
   if (n >= 1 && args[0].ref != nullptr) listener = reinterpret_cast<VObject*>(args[0].ref);
-  EnsureClickRootsRegistered();
-  ClickEntry* e = FindClickEntry(self);
+  ClickEntry* e = FindClickEntry(state, self);
   if (e != nullptr) {
     e->listener = listener;
   } else {
     ClickEntry entry;
     entry.view = self;
     entry.listener = listener;
-    ClickRegistry().emplace(self, entry);
+    ClickRegistry(state).emplace(self, entry);
   }
   return Value{};
 }
@@ -2100,7 +1989,7 @@ Value ViewPerformClick(VMState& state, VObject* self, const Value* args, size_t 
   (void)args;
   (void)n;
   *ok = true;
-  VObject* listener = FindClickListener(self);
+  VObject* listener = FindClickListener(state, self);
   if (listener != nullptr) {
     Value av{};
     av.ref = self;
@@ -2128,19 +2017,17 @@ Value ViewRemoveCallbacks(VMState& state, VObject* self, const Value* args, size
 // setOnLongClickListener(OnLongClickListener)：桥接缝存储（listener==null 清除）。
 Value ViewSetOnLongClickListener(VMState& state, VObject* self, const Value* args, size_t n,
                                  bool* ok) {
-  (void)state;
   *ok = true;
   VObject* listener = nullptr;
   if (n >= 1 && args[0].ref != nullptr) listener = reinterpret_cast<VObject*>(args[0].ref);
-  EnsureClickRootsRegistered();
-  ClickEntry* e = FindClickEntry(self);
+  ClickEntry* e = FindClickEntry(state, self);
   if (e != nullptr) {
     e->long_listener = listener;
   } else {
     ClickEntry entry;
     entry.view = self;
     entry.long_listener = listener;
-    ClickRegistry().emplace(self, entry);
+    ClickRegistry(state).emplace(self, entry);
   }
   return Value{};
 }
@@ -2152,7 +2039,7 @@ Value ViewPerformLongClick(VMState& state, VObject* self, const Value* args, siz
   (void)args;
   (void)n;
   *ok = true;
-  VObject* listener = FindLongClickListener(self);
+  VObject* listener = FindLongClickListener(state, self);
   Value r{};
   if (listener == nullptr) return r;
   Value av{};
@@ -2167,16 +2054,14 @@ Value ViewPerformLongClick(VMState& state, VObject* self, const Value* args, siz
 // addTextChangedListener(TextWatcher)：桥接缝存储（GC 外部根见 MarkClickListenerRoots）。
 Value TextViewAddTextWatcher(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok) {
-  (void)state;
   *ok = true;
   if (n < 1 || args[0].ref == nullptr) return Value{};
-  EnsureClickRootsRegistered();
-  ClickEntry* e = FindClickEntry(self);
+  ClickEntry* e = FindClickEntry(state, self);
   if (e == nullptr) {
     ClickEntry entry;
     entry.view = self;
     entry.text_watchers.push_back(args[0].ref);
-    ClickRegistry().emplace(self, entry);
+    ClickRegistry(state).emplace(self, entry);
     return Value{};
   }
   auto& watchers = e->text_watchers;
@@ -2188,10 +2073,9 @@ Value TextViewAddTextWatcher(VMState& state, VObject* self, const Value* args, s
 
 Value TextViewRemoveTextWatcher(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok) {
-  (void)state;
   *ok = true;
   if (n < 1 || args[0].ref == nullptr) return Value{};
-  ClickEntry* e = FindClickEntry(self);
+  ClickEntry* e = FindClickEntry(state, self);
   if (e == nullptr) return Value{};
   auto& watchers = e->text_watchers;
   watchers.erase(std::remove(watchers.begin(), watchers.end(), args[0].ref), watchers.end());
@@ -2201,7 +2085,7 @@ Value TextViewRemoveTextWatcher(VMState& state, VObject* self, const Value* args
 // setText 后的 TextWatcher 三回调（AOSP sendOnTextChanged 口径；start/before/
 // count 以整串替换近似）。回调异常按诊断面吞掉，不打断后续 setText 语义。
 void NotifyGuestTextWatchers(VMState& state, VObject* view, ObjHeader* text) {
-  ClickEntry* e = FindClickEntry(view);
+  ClickEntry* e = FindClickEntry(state, view);
   if (e == nullptr || e->text_watchers.empty()) return;
   std::vector<ObjHeader*> watchers = e->text_watchers;  // 回调中可能改表
   int32_t len = 0;
@@ -2428,7 +2312,7 @@ Value ViewResolveSize(VMState& state, VObject* self, const Value* args, size_t n
 Value VGSetClipChildren(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) SetViewClipChildren(self, args[0].i != 0);
+  if (n >= 1) SetViewClipChildren(state, self, args[0].i != 0);
   return Value{};
 }
 
@@ -2438,14 +2322,14 @@ Value VGGetClipChildren(VMState& state, VObject* self, const Value* args, size_t
   (void)n;
   *ok = true;
   Value r{};
-  r.i = GetViewClipChildren(self) ? 1 : 0;
+  r.i = GetViewClipChildren(state, self) ? 1 : 0;
   return r;
 }
 
 Value VGSetClipToPadding(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) SetViewClipToPadding(self, args[0].i != 0);
+  if (n >= 1) SetViewClipToPadding(state, self, args[0].i != 0);
   return Value{};
 }
 
@@ -2455,7 +2339,7 @@ Value VGGetClipToPadding(VMState& state, VObject* self, const Value* args, size_
   (void)n;
   *ok = true;
   Value r{};
-  r.i = GetViewClipToPadding(self) ? 1 : 0;
+  r.i = GetViewClipToPadding(state, self) ? 1 : 0;
   return r;
 }
 
@@ -2760,7 +2644,7 @@ Value ViewSetFitsSystemWindows(VMState& state, VObject* self, const Value* args,
                                bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) SetViewFitsSystemWindows(self, args[0].i != 0);
+  if (n >= 1) SetViewFitsSystemWindows(state, self, args[0].i != 0);
   return Value{};
 }
 
@@ -2771,7 +2655,7 @@ Value ViewGetFitsSystemWindows(VMState& state, VObject* self, const Value* args,
   (void)n;
   *ok = true;
   Value result{};
-  result.i = GetViewFitsSystemWindows(self) ? 1 : 0;
+  result.i = GetViewFitsSystemWindows(state, self) ? 1 : 0;
   return result;
 }
 
@@ -2779,7 +2663,7 @@ Value ViewSetOnApplyWindowInsetsListener(VMState& state, VObject* self, const Va
                                          size_t n, bool* ok) {
   *ok = true;
   VObject* listener = n >= 1 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  SetViewOnApplyWindowInsetsListener(self, listener);
+  SetViewOnApplyWindowInsetsListener(state, self, listener);
   if (listener != nullptr && state.heap != nullptr) state.heap->Pin(listener);
   return Value{};
 }
@@ -2832,8 +2716,8 @@ Value ViewRequestApplyInsets(VMState& state, VObject* self, const Value* args, s
   (void)args;
   (void)n;
   *ok = true;
-  auto found = g_view_insets_listener.find(self);
-  if (found == g_view_insets_listener.end() || found->second == nullptr) {
+  auto found = state.guest.view_insets_listener.find(self);
+  if (found == state.guest.view_insets_listener.end() || found->second == nullptr) {
 #if defined(__ANDROID__)
     __android_log_print(ANDROID_LOG_WARN, "DexVmInsets", "request without listener self=%p",
                         static_cast<void*>(self));
@@ -3189,10 +3073,9 @@ using dexvm::runtime::VMState;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VString;
 
-void NoteGuestView(VObject* view, uint32_t object_id) {
+void NoteGuestView(VMState& state, VObject* view, uint32_t object_id) {
   if (view == nullptr) return;
-  dexvm::runtime::EnsureClickRootsRegistered();
-  auto& reg = ClickRegistry();
+  auto& reg = ClickRegistry(state);
   auto it = reg.find(view);
   if (it == reg.end()) {
     ClickEntry entry;
@@ -3200,21 +3083,20 @@ void NoteGuestView(VObject* view, uint32_t object_id) {
     it = reg.emplace(view, entry).first;
   }
   it->second.object_id = object_id;  // 快照复算同一指针身份，刷新 handle id
-  it->second.seen_gen = dexvm::runtime::ClickGen();
+  it->second.seen_gen = dexvm::runtime::ClickGen(state);
 }
 
 // 快照 walk 边界：walk 内 NoteGuestView 刷新 seen_gen；walk 结束后只保留
 // 最近 kKeepGens 个代号内见过的条目（RecyclerView 复用视图在回收/再绑定期
 // 间不会丢 listener；彻底离树的旧视图随条目删除一起解除 GC 根）。
-void BeginGuestSnapshotWalk() {
-  ++dexvm::runtime::ClickGen();
-  dexvm::runtime::EnsureClickRootsRegistered();
+void BeginGuestSnapshotWalk(VMState& state) {
+  ++dexvm::runtime::ClickGen(state);
 }
 
-void EndGuestSnapshotWalk() {
+void EndGuestSnapshotWalk(VMState& state) {
   constexpr uint64_t kKeepGens = 600;
-  auto& reg = ClickRegistry();
-  const uint64_t gen = dexvm::runtime::ClickGen();
+  auto& reg = ClickRegistry(state);
+  const uint64_t gen = dexvm::runtime::ClickGen(state);
   for (auto it = reg.begin(); it != reg.end();) {
     if (gen > it->second.seen_gen && gen - it->second.seen_gen > kKeepGens) {
       it = reg.erase(it);
@@ -3224,9 +3106,9 @@ void EndGuestSnapshotWalk() {
   }
 }
 
-bool HasGuestClickListener(VObject* view) {
+bool HasGuestClickListener(VMState& state, VObject* view) {
   if (view == nullptr) return false;
-  if (FindClickListener(view) != nullptr) return true;
+  if (FindClickListener(state, view) != nullptr) return true;
   // CompoundButton 族（CheckBox/RadioButton/ToggleButton 等）：点击语义由
   // performClick 覆写承载（toggle + OnCheckedChangeListener），没有
   // OnClickListener 也必须是宿主可点击节点（AOSP isClickable 语义投影）。
@@ -3240,23 +3122,22 @@ bool HasGuestClickListener(VObject* view) {
   return false;
 }
 
-size_t GuestClickListenerCount() {
+size_t GuestClickListenerCount(VMState& state) {
   size_t count = 0;
-  for (const auto& kv : ClickRegistry()) {
+  for (const auto& kv : ClickRegistry(state)) {
     if (kv.second.listener != nullptr) count++;
   }
   return count;
 }
 
-void ClearGuestClickListeners() {
-  ClickRegistry().clear();
-  dexvm::runtime::ResetViewStateRegistries();  // selected/activated/rotation/desc 侧表
+void ClearGuestClickListeners(VMState& state) {
+  ClickRegistry(state).clear();
 }
 
 namespace {
 // 只派发当前快照树内的活视图（见 ClickEntry::seen_gen 注释）。
-bool IsLiveClickEntry(const ClickEntry& e) {
-  return e.view != nullptr && e.seen_gen == dexvm::runtime::ClickGen();
+bool IsLiveClickEntry(VMState& state, const ClickEntry& e) {
+  return e.view != nullptr && e.seen_gen == dexvm::runtime::ClickGen(state);
 }
 }  // namespace
 
@@ -3264,8 +3145,8 @@ namespace {
 
 // 可派发点击语义 = 点击监听器 或 工具栏导航监听器（Toolbar.performClick 覆写
 // 会把导航点击派发到 setNavigationOnClickListener 的 listener）。
-bool HasGuestDispatchListener(VObject* view) {
-  if (HasGuestClickListener(view)) return true;
+bool HasGuestDispatchListener(VMState& state, VObject* view) {
+  if (HasGuestClickListener(state, view)) return true;
   VField* nav = FindInstanceField(view->klass, "mNavigationClickListener");
   return nav != nullptr && GetRefField(view, nav->offset) != nullptr;
 }
@@ -3277,13 +3158,13 @@ bool HasGuestDispatchListener(VObject* view) {
 std::string DispatchGuestClick(VMState* vm_state, VObject* target, const std::string& key) {
   VObject* click_target = target;
   for (int depth = 0; click_target != nullptr && depth < 64 &&
-                      !HasGuestDispatchListener(click_target);
+                      !HasGuestDispatchListener(*vm_state, click_target);
        depth++) {
     VField* pf = FindInstanceField(click_target->klass, "mParent");
     click_target =
         pf != nullptr ? reinterpret_cast<VObject*>(GetRefField(click_target, pf->offset)) : nullptr;
   }
-  if (click_target == nullptr || !HasGuestDispatchListener(click_target)) {
+  if (click_target == nullptr || !HasGuestDispatchListener(*vm_state, click_target)) {
     return "dispatched " + key + " listener=0";
   }
   // AOSP 触摸口径：performClick()——CompoundButton 族在覆写里 toggle 并通知
@@ -3329,9 +3210,9 @@ std::string InjectGuestClick(VMState* vm_state, int32_t view_id) {
   }
   // viewId -> 登记的 guest view（mId 实时匹配；只认当前快照树内活视图）
   VObject* target = nullptr;
-  for (auto& kv : ClickRegistry()) {
+  for (auto& kv : ClickRegistry(*vm_state)) {
     const ClickEntry& e = kv.second;
-    if (!IsLiveClickEntry(e)) continue;
+    if (!IsLiveClickEntry(*vm_state, e)) continue;
     VField* f = FindInstanceField(e.view->klass, "mId");
     if (f != nullptr && GetIField(e.view, f->offset) == view_id) {
       target = e.view;
@@ -3351,9 +3232,9 @@ std::string InjectGuestObjectClick(VMState* vm_state, uint32_t object_id) {
   // object_id 是快照 handle 的 guest View 身份（mId 为 0 的视图无法按 id 寻址：
   // 多个无 id View 都会命中同一条 mId==0 记录，派发到已被回收的监听器）。
   VObject* target = nullptr;
-  for (auto& kv : ClickRegistry()) {
+  for (auto& kv : ClickRegistry(*vm_state)) {
     const ClickEntry& e = kv.second;
-    if (IsLiveClickEntry(e) && e.object_id == object_id) {
+    if (IsLiveClickEntry(*vm_state, e) && e.object_id == object_id) {
       target = e.view;
       break;
     }
@@ -3366,10 +3247,10 @@ std::string InjectGuestObjectClick(VMState* vm_state, uint32_t object_id) {
 
 namespace {
 
-VObject* FindLiveViewByObjectId(uint32_t object_id) {
-  for (auto& kv : ClickRegistry()) {
+VObject* FindLiveViewByObjectId(VMState& state, uint32_t object_id) {
+  for (auto& kv : ClickRegistry(state)) {
     const ClickEntry& e = kv.second;
-    if (IsLiveClickEntry(e) && e.object_id == object_id) return e.view;
+    if (IsLiveClickEntry(state, e) && e.object_id == object_id) return e.view;
   }
   return nullptr;
 }
@@ -3381,7 +3262,7 @@ std::string InjectGuestObjectFocus(VMState* vm_state, uint32_t object_id, bool f
     return "channel-ok objectId=" + std::to_string(object_id) +
            " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) {
     return "no-view objectId=" + std::to_string(object_id);
   }
@@ -3437,7 +3318,7 @@ std::string InjectGuestObjectAdapterClick(VMState* vm_state, uint32_t object_id,
     return "channel-ok objectId=" + std::to_string(object_id) +
            " adapter-position=" + std::to_string(position) + " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) {
     return "no-view objectId=" + std::to_string(object_id);
   }
@@ -3463,7 +3344,7 @@ std::string InjectGuestObjectAdapterSelection(VMState* vm_state, uint32_t object
     return "channel-ok objectId=" + std::to_string(object_id) +
            " selection-position=" + std::to_string(position) + " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) return "no-view objectId=" + std::to_string(object_id);
   Value arg{};
   arg.i = position;
@@ -3482,7 +3363,7 @@ std::string InjectGuestObjectLongClick(VMState* vm_state, uint32_t object_id) {
   if (vm_state == nullptr) {
     return "channel-ok objectId=" + std::to_string(object_id) + " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) return "no-view objectId=" + std::to_string(object_id);
   Value r{};
   if (!CallVirtual(*vm_state, target, "performLongClick", {}, "Z", nullptr, 0, &r)) {
@@ -3497,7 +3378,7 @@ std::string InjectGuestObjectText(VMState* vm_state, uint32_t object_id,
   if (vm_state == nullptr) {
     return "channel-ok objectId=" + std::to_string(object_id) + " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) return "no-view objectId=" + std::to_string(object_id);
   VString* s = vm_state->linker->AllocString(Utf8ToUtf16Local(text));
   if (s == nullptr) return "alloc-error objectId=" + std::to_string(object_id);
@@ -3518,7 +3399,7 @@ std::string InjectGuestObjectSeek(VMState* vm_state, uint32_t object_id, int32_t
   if (vm_state == nullptr) {
     return "channel-ok objectId=" + std::to_string(object_id) + " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) return "no-view objectId=" + std::to_string(object_id);
   bool ok = false;
   if (phase == 1) {
@@ -3544,9 +3425,9 @@ std::string InjectGuestObjectSeek(VMState* vm_state, uint32_t object_id, int32_t
          std::to_string(phase) + " value=" + std::to_string(progress);
 }
 
-bool HasGuestLongClickListener(VObject* view) {
+bool HasGuestLongClickListener(VMState& state, VObject* view) {
   if (view == nullptr) return false;
-  return FindLongClickListener(view) != nullptr;
+  return FindLongClickListener(state, view) != nullptr;
 }
 
 std::string InjectGuestObjectRating(VMState* vm_state, uint32_t object_id,
@@ -3554,7 +3435,7 @@ std::string InjectGuestObjectRating(VMState* vm_state, uint32_t object_id,
   if (vm_state == nullptr) {
     return "channel-ok objectId=" + std::to_string(object_id) + " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) return "no-view objectId=" + std::to_string(object_id);
   Value arg{};
   arg.f = static_cast<float>(milli_rating) / 1000.0f;
@@ -3570,7 +3451,7 @@ std::string InjectGuestObjectDrawer(VMState* vm_state, uint32_t object_id, bool 
   if (vm_state == nullptr) {
     return "channel-ok objectId=" + std::to_string(object_id) + " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) return "no-view objectId=" + std::to_string(object_id);
   Value arg{};
   arg.i = open ? 1 : 0;
@@ -3587,7 +3468,7 @@ std::string InjectGuestObjectMenuClick(VMState* vm_state, uint32_t object_id, in
   if (vm_state == nullptr) {
     return "channel-ok objectId=" + std::to_string(object_id) + " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) return "no-view objectId=" + std::to_string(object_id);
   Value arg{};
   arg.i = index;
@@ -3605,7 +3486,7 @@ std::string InjectGuestObjectFields(VMState* vm_state, uint32_t object_id, int32
   if (vm_state == nullptr) {
     return "channel-ok objectId=" + std::to_string(object_id) + " guest-session=absent";
   }
-  VObject* target = FindLiveViewByObjectId(object_id);
+  VObject* target = FindLiveViewByObjectId(*vm_state, object_id);
   if (target == nullptr) return "no-view objectId=" + std::to_string(object_id);
   Value args[3] = {};
   args[0].i = a;
@@ -3625,7 +3506,7 @@ std::string InjectGuestObjectPopup(VMState* vm_state, uint32_t token, int32_t ki
   if (vm_state == nullptr) {
     return "channel-ok token=" + std::to_string(token) + " guest-session=absent";
   }
-  VObject* target = dexvm::runtime::FindPopupByToken(token);
+  VObject* target = dexvm::runtime::FindPopupByToken(*vm_state, token);
   if (target == nullptr) return "no-popup token=" + std::to_string(token);
   if (kind == 0) {
     Value arg{};
@@ -3643,7 +3524,7 @@ std::string InjectGuestObjectPopup(VMState* vm_state, uint32_t token, int32_t ki
     if (vm_state->HasPendingException()) vm_state->ClearException();
   }
   dexvm::runtime::DismissPopupWindow(*vm_state, target);
-  dexvm::runtime::UnregisterPopup(target);
+  dexvm::runtime::UnregisterPopup(*vm_state, target);
   return "dispatched token=" + std::to_string(token) + " dismissed";
 }
 

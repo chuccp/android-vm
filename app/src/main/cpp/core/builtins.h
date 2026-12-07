@@ -9,6 +9,8 @@
 #include <string_view>
 #include <vector>
 
+#include "coroutine/scheduler_ops.h"
+
 namespace dexvm::runtime {
 
 class ClassLinker;
@@ -70,75 +72,6 @@ LibraryLoader GetLibraryLoader();
 // loadLibrary 钩子同约定）。----
 using MessagePump = bool (*)(VMState& state, std::string* error);
 void SetMessagePump(MessagePump pump);
-
-// ---- M4.4 Guest 线程运行时（docs 04 章 14.2/14.8：Thread.start/join/interrupt、
-// Object.wait/notify/notifyAll、Unsafe.park/unpark 的协程接线）----
-//
-// scheduler 接缝：VM 侧 Thread/Object/Unsafe 内建经本结构调用协程调度
-// （coroutine/ GuestTask/调度接线），保持既有宿主测试脚本零改——不链
-// coroutine/ 的二进制不装接线 = 旧单流退化（RunGuestMain 直通）。
-// 实现见 coroutine/scheduler.cc（InstallVmSchedBackend）。
-
-// wait 种类（与 coroutine WaitState 对齐的稳定值；接线侧映射）
-enum GuestWaitKind {
-  kGuestWaitMutex = 1,      // monitor 争用（mutex waiter list）
-  kGuestWaitMonitor = 2,    // Object.wait（object monitor waiter list）
-  kGuestWaitCondition = 3,  // park/unpark（condition wait queue）
-  kGuestWaitDeadline = 4,   // sleep/deadline（TimerHeap）
-  kGuestWaitJoin = 5,       // Thread.join（task completion wait channel）
-};
-
-struct GuestSchedOps {
-  // 建调度器并以 main GuestTask（entry(task_handle, arg)）跑至 RequestStop /
-  // 全部完成 / 超时（ms）。entry 在 main task 上下文执行（阻塞原语可用）。
-  bool (*run_main)(void (*entry)(void*, void*), void* arg, unsigned timeout_ms);
-  // 创建 GuestTask（entry(task_handle, arg)）；stack_bytes=0 取默认 fiber 栈。
-  void* (*spawn)(void (*entry)(void*, void*), void* arg, unsigned stack_bytes);
-  // 协程 wait 至 pred(arg) 成立或 deadline_ms 到期（now_ms() 约定的绝对单调
-  // 时刻；<0 = 无期限）。返回 true = 谓词成立；false = deadline 到期。
-  // 仅可在 guest task 上下文调用。
-  bool (*wait)(int kind, long long deadline_ms, bool (*pred)(void*), void* arg);
-  // 唤醒 task：kind == 0 = 任意等待（interrupt/unpark），否则同 kind 匹配唤醒。
-  void (*wake)(void* task, int kind);
-  // 让出当前 guest task（回边/Thread.yield 落点）；返回是否实际让出。
-  bool (*yield_now)();
-  bool (*has_ready)();     // 有其他可运行 task（让出压力判据）
-  void (*request_stop)();  // 请求结束 run_main 循环（guest 进程退出策略）
-  void* (*current_task)();  // 当前 guest task 句柄（非 task 上下文为 null）
-  long long (*now_ms)();    // 单调时钟毫秒
-  // GC 保守栈扫描接缝（docs 02 章 6.9）：枚举挂起 GuestTask 的 fiber 栈 +
-  // ucontext 寄存器保存区（add(base, bytes, arg) 登记一段）。由
-  // SetGuestSchedOps 装接时转发进 memory/heap.cc 栈区枚举口（gc.cc 消费）；
-  // 未装接线（nullptr）= 仅扫本线程 C++ 栈。
-  void (*visit_stacks)(void (*add)(void* base, size_t bytes, void* arg), void* arg);
-  // 当前 guest task 的 fiber 栈边界 [low, high)（low = guard 页下沿；high = 栈顶）。
-  // 解释器 C++ 栈护栏（StackOverflowError 预检）消费；非 task 上下文/未装 = false。
-  bool (*current_stack_bounds)(uintptr_t* low, uintptr_t* high);
-};
-
-// VM guest 解释执行 fiber 栈口径（递归解释器 C++ 栈；Thread.start 与 main
-// GuestTask 同口径——OpsRunMain 与 spawn 共用本常量）。
-inline constexpr unsigned kGuestStackBytes = 4u * 1024 * 1024;
-
-// 接线表（coroutine/scheduler.cc 实现）：消费方自行
-// SetGuestSchedOps(VmSchedBackendOps()) 装载（thread_wait 冒烟 / 设备考）。
-const GuestSchedOps* VmSchedBackendOps();
-const GuestSchedOps* GuestSched();        // 未装载 = nullptr（旧单流）
-void SetGuestSchedOps(const GuestSchedOps* ops);
-// guest task 结束回调（JNI local 引用表等按 task 资源回收接缝；nullptr = 无）。
-void SetGuestTaskCompletion(void (*fn)(void* task));
-void NotifyGuestTaskEnd(void* task);
-
-// 主流程驱动：以 main GuestTask 执行 fn（Thread.start/join、Object.wait 的
-// 协程 wait/wake 要求 guest 执行处于 guest task 上下文）；未装载接线时直通
-// fn（旧单流，既有宿主测试行为不变）。
-using GuestMainFn = bool (*)(VMState& state, void* arg);
-bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg);
-template <typename Fn>
-bool RunGuestMain(VMState& state, Fn fn) {
-  return RunGuestMainImpl(
-      state, [](VMState& s, void* arg) -> bool { return (*static_cast<Fn*>(arg))(s); }, &fn);
-}
 
 // guest 全程预算（RunGuestMain 的调度器 deadline；默认 60s 救死锁）。
 // 设备考业务链可深跑数分钟：按需放大（runtime_contract 设 30min），预算中止

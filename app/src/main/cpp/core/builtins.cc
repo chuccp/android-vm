@@ -4,7 +4,7 @@
 //   builtins_string.cc / builtins_system.cc / builtins_thread.cc / builtins_unsafe.cc
 //   builtins_reflect.cc / builtins_io.cc / builtins_ref.cc / builtins_exceptions.cc
 //   builtins_classloader.cc
-// 跨 TU 共享面（助手/内建 intrinsic）声明见 core/builtins_internal.h。
+// 跨 TU 共享面（助手/内建 intrinsic）声明见 core/builtins_api/common.h。
 
 #include "core/builtins.h"
 
@@ -46,13 +46,26 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/system.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/builtins_api/classloader.h"
+#include "core/builtins_api/thread.h"
+#include "core/builtins_api/io.h"
+#include "core/builtins_api/exceptions.h"
+#include "core/builtins_api/ref.h"
+#include "core/builtins_api/tls_bridge.h"
+#include "core/builtins_api/activity_window.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 
 
@@ -273,12 +286,12 @@ bool ExtractDexBytes(const Value& v, std::vector<std::vector<uint8_t>>* out, std
 }
 
 // 读单 .dex / .apk(.jar) 为 dex 字节组。完整形态（zip 解析）在
-// session/class_loader.cc，需 DEXVM_SESSION_IO 构建（classloader_tests.sh /
+// classpath/loader_registry.cc，需 DEXVM_SESSION_IO 构建（classloader_tests.sh /
 // Android CMake）；宿主旧脚本编译面退化为单 .dex 直读。
 bool ReadDexPathBytes(const std::string& path, std::vector<std::vector<uint8_t>>* out,
                       std::string* err) {
 #ifdef DEXVM_SESSION_IO
-  return session::ReadDexPathBytes(path, out, err);
+  return classpath::ReadDexPathBytes(path, out, err);
 #else
   std::ifstream f(path, std::ios::binary);
   if (!f) {
@@ -432,6 +445,14 @@ void BindWellKnownNatives(VClass* klass) {
     IntrinsicFn fn;
   };
   static const Known kKnown[] = {
+      {"Landroid/view/VmWindowInsets;", "show", {"I"}, "V", WindowInsetsHostShow},
+      {"Landroid/view/VmWindowInsets;", "hide", {"I"}, "V", WindowInsetsHostHide},
+      {"Landroid/view/VmWindowInsets;", "appearance", {"I", "I"}, "V",
+       WindowInsetsHostAppearance},
+      {"Landroid/view/VmWindowInsets;", "showIme", {}, "Z", WindowInsetsHostShowIme},
+      {"Landroid/view/VmWindowInsets;", "hideIme", {}, "Z", WindowInsetsHostHideIme},
+      {"Landroid/view/VmWindowInsets;", "appliedCount", {"I"}, "I",
+       WindowInsetsHostApplied},
       {"Ljava/lang/Float;", "floatToRawIntBits", {"F"}, "I", FloatFloatToRawIntBits},
       {"Ljava/lang/Float;", "intBitsToFloat", {"I"}, "F", FloatIntBitsToFloat},
       {"Ljava/lang/Double;", "doubleToRawLongBits", {"D"}, "J", DoubleDoubleToRawLongBits},
@@ -1690,7 +1711,7 @@ void RegisterBuiltins(ClassLinker* linker) {
       ite->instance_fields.push_back(std::move(tf));
     }
 
-    // -- java.lang.reflect 全套（镜像布局契约 jni/reflection.cc：artX @0、
+    // -- java.lang.reflect 全套（镜像布局契约 guest_jni/reflection.cc：artX @0、
     //    declaringClass @8、accessible @16；docs 29：getDeclaredMethod/setAccessible）--
     VClass* member = reg(MakeClass(linker, &all, "Ljava/lang/reflect/Member;", object, 0,
                                    pub | kAccIface | kAccAbstract));
@@ -1910,6 +1931,7 @@ void RegisterBuiltins(ClassLinker* linker) {
                          ClsCast);
       AddIntrinsicMethod(class_class, "isInterface", {}, "Z", pub, ClsIsInterface);
       AddIntrinsicMethod(class_class, "isEnum", {}, "Z", pub, ClsIsEnum);
+      AddIntrinsicMethod(class_class, "isRecord", {}, "Z", pub, ClsIsRecord);
       AddIntrinsicMethod(class_class, "isAnnotation", {}, "Z", pub, ClsIsAnnotation);
       AddIntrinsicMethod(class_class, "isArray", {}, "Z", pub, ClsIsArray);
       AddIntrinsicMethod(class_class, "isPrimitive", {}, "Z", pub, ClsIsPrimitive);
@@ -1947,6 +1969,9 @@ void RegisterBuiltins(ClassLinker* linker) {
       // P0 翻转接缝：getModule（unnamed module 单例，lib ServiceLoader checkCaller/
       // inExplicitModule/isNamed 链）+ getConstructor 系（反射面补齐，Constructor 镜像）
       AddIntrinsicMethod(class_class, "getModule", {}, "Ljava/lang/Module;", pub, ClsGetModule);
+      AddIntrinsicMethod(class_class, "getProtectionDomain", {},
+                         "Ljava/security/ProtectionDomain;", pub,
+                         ClassGetProtectionDomain);
       AddIntrinsicMethod(class_class, "getConstructor", {"[Ljava/lang/Class;"},
                          "Ljava/lang/reflect/Constructor;", pub, ClsGetConstructor);
       AddIntrinsicMethod(class_class, "getDeclaredConstructor", {"[Ljava/lang/Class;"},
@@ -2444,6 +2469,9 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(unsafe_cls, "getUnsafe", {}, "Ljdk/internal/misc/Unsafe;", stat,
                          UnsafeGetUnsafe);
       AddIntrinsicMethod(unsafe_cls, "isBigEndian", {}, "Z", pub, UnsafeIsBigEndian);
+      AddIntrinsicMethod(unsafe_cls, "unalignedAccess", {}, "Z", pub, UnsafeUnalignedAccess);
+      AddIntrinsicMethod(unsafe_cls, "unalignedAccess0", {}, "I", pub,
+                         UnsafeUnalignedAccess0);
       // M4.4 park/unpark（LockSupport/AQS 链；协程 wait/wake 承接）
       AddIntrinsicMethod(unsafe_cls, "park", {"Z", "J"}, "V", pub, UnsafePark);
       AddIntrinsicMethod(unsafe_cls, "unpark", {"Ljava/lang/Thread;"}, "V", pub, UnsafeUnpark);

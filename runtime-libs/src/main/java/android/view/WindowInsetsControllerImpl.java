@@ -15,6 +15,7 @@ class WindowInsetsControllerImpl implements WindowInsetsController {
 
     @Override
     public void show(int types) {
+        VmWindowInsets.show(types);
         int next = mVisibleTypes | types;
         if (next != mVisibleTypes) {
             mVisibleTypes = next;
@@ -24,6 +25,7 @@ class WindowInsetsControllerImpl implements WindowInsetsController {
 
     @Override
     public void hide(int types) {
+        VmWindowInsets.hide(types);
         int next = mVisibleTypes & ~types;
         if (next != mVisibleTypes) {
             mVisibleTypes = next;
@@ -43,6 +45,7 @@ class WindowInsetsControllerImpl implements WindowInsetsController {
 
     @Override
     public void setSystemBarsAppearance(int appearance, int mask) {
+        VmWindowInsets.appearance(appearance, mask);
         mAppearance = (mAppearance & ~mask) | (appearance & mask);
     }
 

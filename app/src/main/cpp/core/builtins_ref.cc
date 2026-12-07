@@ -41,13 +41,15 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/ref.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- java.lang.ref 链（ThreadLocalMap.Entry extends WeakReference）----
 // 语义：单线程 VM 无引用处理线程——referent 视为强引用（GC 不清扫），

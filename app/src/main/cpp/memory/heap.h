@@ -45,6 +45,7 @@ class Heap {
 
   // GC 钉住根（ART pre-allocated OOM 等）：Sweep 恒保留；gc.cc 标记传递闭包入口。
   void Pin(void* obj);
+  void Unpin(void* obj);
   const std::vector<void*>& pinned() const { return pinned_; }
 
   // GC 观测（runtime_contract 堆水位行扩展）：轮数/累计回收字节/

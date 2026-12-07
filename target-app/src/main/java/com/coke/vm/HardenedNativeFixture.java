@@ -50,6 +50,24 @@ public final class HardenedNativeFixture {
     /** Guest syscall、FD、mmap 与 Guest dlopen/dlsym 探针。 */
     public static native int nativeSyscallProbe();
 
+    /** Entry module resolves its sole DT_NEEDED dependency. */
+    public static native int nativeNeededProbe();
+
+    /** Runtime uses packaged libc++_shared for STL, locale and exceptions. */
+    public static native int nativeCxxSharedProbe();
+
+    /** Integer decoded-block cache equivalence probe. */
+    public static native int nativeBlockCacheProbe();
+
+    /** Native JIT conditional branch and flag-loop probe. */
+    public static native int nativeControlFlowProbe();
+
+    /** Native JIT CBZ/CBNZ/TBZ/TBNZ probe. */
+    public static native int nativeBitBranchProbe();
+
+    /** Native JIT BL and RET-register probe. */
+    public static native int nativeCallProbe();
+
     /** Packed RELR + IFUNC target module probe. */
     public static native int nativeAdvancedProbe();
 
@@ -205,6 +223,52 @@ public final class HardenedNativeFixture {
         HardenedNativeLoader.loadAndRegister();
         int result = nativeSyscallProbe();
         return result == 589 ? 589 : result;
+    }
+
+    /** Entry library loads an un-preloaded DT_NEEDED leaf module. */
+    public static int probeNeededGraph() {
+        HardenedNativeLoader.loadNeededGraph();
+        int result = nativeNeededProbe();
+        return result == 706 ? 706 : result;
+    }
+
+    /** Exercises C++ runtime services from a c++_shared-linked module. */
+    public static int probeSharedCxx() {
+        HardenedNativeLoader.loadSharedCxx();
+        int result = nativeCxxSharedProbe();
+        return result == 707 ? 707 : result;
+    }
+
+    /** Load and call the decoded-block cache equivalence fixture. */
+    public static int probeBlockCache() {
+        HardenedNativeLoader.loadBlockCache();
+        int result = nativeBlockCacheProbe();
+        return result == 708 ? 708 : result;
+    }
+
+    /** Use the same fixture to verify native JIT execution. */
+    public static int probeNativeJit() {
+        HardenedNativeLoader.loadBlockCache();
+        int result = nativeBlockCacheProbe();
+        return result == 708 ? 708 : result;
+    }
+
+    public static int probeNativeJitControlFlow() {
+        HardenedNativeLoader.loadBlockCache();
+        int result = nativeControlFlowProbe();
+        return result == 711 ? 711 : result;
+    }
+
+    public static int probeNativeJitBitBranch() {
+        HardenedNativeLoader.loadBlockCache();
+        int result = nativeBitBranchProbe();
+        return result == 712 ? 712 : result;
+    }
+
+    public static int probeNativeJitCall() {
+        HardenedNativeLoader.loadBlockCache();
+        int result = nativeCallProbe();
+        return result == 713 ? 713 : result;
     }
 
     /** packed RELR + IFUNC resolver 全通过 -> 590。 */

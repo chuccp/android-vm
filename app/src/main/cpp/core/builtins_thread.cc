@@ -41,11 +41,17 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/system.h"
+#include "core/builtins_api/reflect.h"
+#include "core/builtins_api/string.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/builtins_api/thread.h"
+#include "core/builtins_api/exceptions.h"
 #include "core/tls_bridge.h"
 
 #if defined(__ANDROID__)
@@ -53,11 +59,12 @@
 #endif
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- M4.4 Guest 线程运行时（docs 04 章 14.2/14.8）----
 // Thread.start/join/interrupt、Object.wait/notify/notifyAll、Unsafe.park/unpark
 // 的协程接线。线程模型口径：Thread.start() 创建 GuestTask（1:1 语义线程），
-// 动态线程数、单执行流协程泵。scheduler 经 core/builtins.h GuestSchedOps 接缝
+// 动态线程数、单执行流协程泵。scheduler 经 coroutine/scheduler_ops.h 接缝
 // 调入 coroutine/（不链 coroutine/ 的既有宿主脚本零改，退化旧单流）。
 // 簿记仅在 guest 执行流上访问（M1 单 carrier；wake 与谓词变更同点完成，
 // 防 lost wake 在单流下天然成立，docs 04 章 14.8）。
@@ -98,7 +105,6 @@ GuestThreadCtx* g_main_ctx = nullptr;
 // 主线程 Thread peer 单例（tid=1）。Thread.theCurrentThread 静态槽只是"当前
 // 执行流"镜像——worker 执行后槽会指向 worker，RunGuestMain 引导不得从槽取
 // 身份（否则下一轮 main 误用 worker ctx，继承其 interrupt/生命周期状态）。
-VObject* g_main_thread = nullptr;
 std::unordered_map<void*, GuestThreadCtx*> g_ctx_by_task;
 std::unordered_map<VObject*, GuestThreadCtx*> g_ctx_by_thread;
 std::unordered_map<ObjHeader*, MonitorRec> g_monitors;
@@ -159,16 +165,16 @@ void AppendThreadRegistry(VMState& state, VClass* thread_cls, VObject* thread) {
 
 // 当前线程身份（theCurrentThread 单例机制扩展为 per-GuestTask 身份：
 // task 上下文取各自 Thread peer，主流程 = main 单例；Looper 的
-// g_thread_looper 身份键模型随之按新身份 key 化）。
+// GuestVmState.thread_looper 身份键模型随之按新身份 key 化）。
 // 主线程 peer 单例（确定性身份；不做 theCurrentThread 槽同步——framework 侧
 // 线程身份判定用，避免在工作线程上调用时污染"当前执行流"镜像）。
 VObject* MainThreadPeerImpl(VMState& state) {
   VClass* k = state.linker != nullptr ? state.linker->FindClass("Ljava/lang/Thread;") : nullptr;
   if (k == nullptr || k->static_storage.empty()) return nullptr;
-  if (g_main_thread == nullptr) {
+  if (state.guest.main_thread == nullptr) {
     VObject* t = state.linker->AllocObject(k);
     if (t == nullptr) return nullptr;
-    g_main_thread = t;
+    state.guest.main_thread = t;
     VField* nf = FindInstField(k, "name");
     if (nf != nullptr) {
       VString* s = state.linker->AllocString(u"main");
@@ -189,7 +195,7 @@ VObject* MainThreadPeerImpl(VMState& state) {
     ctx->tid = 1;  // 主线程恒为 1
     AppendThreadRegistry(state, k, t);
   }
-  return g_main_thread;
+  return state.guest.main_thread;
 }
 
 // 主线程 peer + theCurrentThread 槽同步（当前执行流 = 主线程时的恢复面）。
@@ -1526,7 +1532,7 @@ void GuestRuntimeReset(VMState* state) {
   }
   g_monitors.clear();
   g_main_ctx = nullptr;
-  g_main_thread = nullptr;  // 主线程 peer 随 heap 生命周期（reset 后不得悬挂）
+  if (state != nullptr) state->guest.main_thread = nullptr;
   g_ctx_by_thread.clear();
   g_in_guest_main = false;
   g_main_done = false;

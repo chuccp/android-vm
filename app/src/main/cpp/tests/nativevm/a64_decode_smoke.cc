@@ -87,6 +87,165 @@ int main() {
   }
   pass &= Check(call.ok && call.value == 42, "BL/ RET returns 42");
 
+#if defined(__aarch64__)
+  const uintptr_t native_control_base = base + 0x100;
+  pass &= Check(WriteProgram(&memory, native_control_base,
+                             {
+                                 0x52800000u,  // mov w0, #0
+                                 0x52800081u,  // mov w1, #4
+                                 0x11000C00u,  // add w0, w0, #3
+                                 0x71000421u,  // subs w1, w1, #1
+                                 0x54FFFFC1u,  // b.ne -8
+                                 0x7100301Fu,  // cmp w0, #12
+                                 0x54000061u,  // b.ne +12
+                                 0x528058E0u,  // mov w0, #711
+                                 0xD65F03C0u,  // ret
+                                 0x12800000u,  // mov w0, #-1
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native control-flow fixture written");
+  const uint64_t native_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_control = cpu.Call(native_control_base, {});
+  SetA64JitEnabled(false);
+  const uint64_t native_instruction_delta =
+      A64JitInstructionCount() - native_instructions_before;
+  pass &= Check(native_control.ok && native_control.value == 711 &&
+                    native_instruction_delta == 18,
+                "JIT executes flag comparison and conditional branch blocks");
+
+  const uintptr_t native_bit_base = base + 0x200;
+  pass &= Check(WriteProgram(&memory, native_bit_base,
+                             {
+                                 0x52800002u,  // mov w2, #0
+                                 0x350000C2u,  // cbnz w2, +24
+                                 0x34000042u,  // cbz w2, +8
+                                 0x14000004u,  // b +16
+                                 0x52805900u,  // mov w0, #712
+                                 0x37000040u,  // tbnz w0, #0, +8
+                                 0x36000060u,  // tbz w0, #0, +12
+                                 0x12800000u,  // mov w0, #-1
+                                 0xD65F03C0u,  // ret
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native bit-branch fixture written");
+  const uint64_t bit_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_bit = cpu.Call(native_bit_base, {});
+  SetA64JitEnabled(false);
+  pass &= Check(native_bit.ok && native_bit.value == 712 &&
+                    A64JitInstructionCount() - bit_instructions_before == 7,
+                "JIT executes CBZ/CBNZ/TBZ/TBNZ two-way exits");
+
+  const uintptr_t native_call_base = base + 0x300;
+  pass &= Check(WriteProgram(&memory, native_call_base,
+                             {
+                                 0xAA1E03E9u,  // mov x9, x30
+                                 0x94000005u,  // bl +20
+                                 0x710B241Fu,  // cmp w0, #713
+                                 0x540000A1u,  // b.ne +20
+                                 0x52805920u,  // mov w0, #713
+                                 0xD65F0120u,  // ret x9
+                                 0x52805920u,  // mov w0, #713
+                                 0xD65F03C0u,  // ret
+                                 0x12800000u,  // mov w0, #-1
+                                 0xD65F0120u,  // ret x9
+                             }),
+                "native BL/RET fixture written");
+  const uint64_t call_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_call = cpu.Call(native_call_base, {});
+  SetA64JitEnabled(false);
+  pass &= Check(native_call.ok && native_call.value == 713 &&
+                    A64JitInstructionCount() - call_instructions_before == 8,
+                "JIT executes BL, return address and RET-register exits");
+
+  const uintptr_t native_adr_base = base + 0x400;
+  pass &= Check(WriteProgram(&memory, native_adr_base,
+                             {
+                                 0x10000061u,  // adr x1, +12
+                                 0xB9400020u,  // ldr w0, [x1]
+                                 0xD65F03C0u,  // ret
+                                 0x12345678u,  // data
+                             }),
+                "native ADR fixture written");
+  const uint64_t adr_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_adr = cpu.Call(native_adr_base, {});
+  SetA64JitEnabled(false);
+  pass &= Check(native_adr.ok && native_adr.value == 0x12345678u &&
+                    A64JitInstructionCount() - adr_instructions_before == 3,
+                "JIT materializes ADR with guest PC semantics");
+
+  const uintptr_t native_literal_base = base + 0x440;
+  pass &= Check(WriteProgram(&memory, native_literal_base,
+                             {
+                                 0x18000040u,  // ldr w0, +8
+                                 0xD65F03C0u,  // ret
+                                 0x12345678u,  // data
+                             }),
+                "native literal-load fixture written");
+  const uint64_t literal_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_literal = cpu.Call(native_literal_base, {});
+  SetA64JitEnabled(false);
+  pass &= Check(native_literal.ok && native_literal.value == 0x12345678u &&
+                    A64JitInstructionCount() - literal_instructions_before == 2,
+                "JIT resolves literal loads against the guest PC");
+
+  const uintptr_t native_nzcv_base = base + 0x480;
+  pass &= Check(WriteProgram(&memory, native_nzcv_base,
+                             {
+                                 0xD51B4200u,  // msr nzcv, x0
+                                 0xD53B4200u,  // mrs x0, nzcv
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native NZCV round-trip fixture written");
+  const uint64_t nzcv_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_nzcv = cpu.Call(native_nzcv_base, {0xA0000000u});
+  SetA64JitEnabled(false);
+  pass &= Check(native_nzcv.ok && native_nzcv.value == 0xA0000000ULL &&
+                    cpu.context().nzcv == 0xAu &&
+                    A64JitInstructionCount() - nzcv_instructions_before == 3,
+                "JIT preserves PSTATE NZCV bit placement across context state");
+
+  const uintptr_t native_fpcr_base = base + 0x4C0;
+  pass &= Check(WriteProgram(&memory, native_fpcr_base,
+                             {
+                                 0xD51B4400u,  // msr fpcr, x0
+                                 0xD53B4400u,  // mrs x0, fpcr
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native FPCR round-trip fixture written");
+  const uint64_t fpcr_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_fpcr = cpu.Call(native_fpcr_base, {0x00C00900u});
+  SetA64JitEnabled(false);
+  pass &= Check(native_fpcr.ok && native_fpcr.value == 0x00C00900ULL &&
+                    cpu.context().fpcr == 0x00C00900u &&
+                    A64JitInstructionCount() - fpcr_instructions_before == 3,
+                "JIT synchronizes FPCR with both host state and context");
+
+  const uintptr_t native_tpidr_base = base + 0x500;
+  pass &= Check(WriteProgram(&memory, native_tpidr_base,
+                             {
+                                 0xD51BD040u,  // msr tpidr_el0, x0
+                                 0xD53BD040u,  // mrs x0, tpidr_el0
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native TPIDR_EL0 round-trip fixture written");
+  const uint64_t tpidr_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_tpidr =
+      cpu.Call(native_tpidr_base, {0x1122334455667788ULL});
+  SetA64JitEnabled(false);
+  pass &= Check(native_tpidr.ok &&
+                    native_tpidr.value == 0x1122334455667788ULL &&
+                    A64JitInstructionCount() - tpidr_instructions_before == 3,
+                "JIT round-trips the Guest TPIDR_EL0 context field");
+#endif
+
   const uintptr_t post_index_data = base + 0x800;
   pass &= Check(memory.WriteU8(post_index_data, 0) &&
                     memory.WriteU8(post_index_data + 1, 0x42),

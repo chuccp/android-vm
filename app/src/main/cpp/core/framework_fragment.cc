@@ -9,20 +9,23 @@
 //     生命周期默认实现空转（子类覆写经虚分发命中）。
 #include <algorithm>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
-#include "core/framework_builtins_internal.h"
+#include "core/framework_api/misc.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
 #include "core/vm_types.h"
+#include "vm/virtual_invoke.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 namespace {
 
 constexpr uint32_t kPub = 0x1;
@@ -98,23 +101,11 @@ void SetInt(VObject* o, const char* name, int32_t v) {
 
 bool CallVirtual(VMState& state, VObject* obj, const char* name, std::vector<std::string> params,
                  const char* ret, Value* args, size_t n) {
-  if (obj == nullptr || obj->klass == nullptr) {
-    state.ThrowNew("Ljava/lang/NullPointerException;", "call on null");
-    return false;
-  }
-  VMethod probe;
-  probe.name = name;
-  probe.param_types = std::move(params);
-  probe.return_type = ret;
-  VMethod* m = obj->klass->FindInterfaceImpl(&probe);
-  if (m == nullptr) return true;  // 未覆写：基类默认即空转
-  Value self{};
-  self.ref = obj;
-  std::vector<Value> full;
-  full.push_back(self);
-  for (size_t i = 0; i < n; i++) full.push_back(args[i]);
-  Value r{};
-  return InvokeMethod(state, m, full.data(), full.size(), &r);
+  VirtualCallPolicy policy;
+  policy.missing_method = VirtualCallFailure::kReturnTrue;
+  policy.null_message = "call on null";
+  return InvokeVirtualByName(state, obj, name, std::move(params), ret, args, n,
+                             nullptr, policy);
 }
 
 VObject* NewObject(VMState& state, const char* desc) {
@@ -127,31 +118,21 @@ VObject* NewObject(VMState& state, const char* desc) {
   return state.linker->AllocObject(k);
 }
 
-// ---- 侧表（VM 会话生命周期；RegisterFrameworkBuiltins 复位） ----
-std::map<VObject*, VObject*> g_fragment_manager_by_activity;  // Activity -> FragmentManager
-std::map<VObject*, VObject*> g_fragment_manager_host;          // FragmentManager -> Activity
-std::map<VObject*, std::vector<VObject*>> g_fragment_lists;    // FragmentManager -> Fragment[]
-std::map<VObject*, std::vector<VObject*>> g_txn_adds;          // Transaction -> Fragment[]
-
 VObject* GetFragmentManager(VMState& state, VObject* activity) {
-  auto it = g_fragment_manager_by_activity.find(activity);
-  if (it != g_fragment_manager_by_activity.end()) return it->second;
+  auto it = state.guest.fragment_manager_by_activity.find(activity);
+  if (it != state.guest.fragment_manager_by_activity.end()) return it->second;
   VObject* fm = NewObject(state, "Landroid/app/FragmentManager;");
   if (fm == nullptr) return nullptr;
-  g_fragment_manager_by_activity[activity] = fm;
-  g_fragment_manager_host[fm] = activity;
-  if (state.heap != nullptr) state.heap->Pin(fm);
+  state.guest.fragment_manager_by_activity[activity] = fm;
+  state.guest.fragment_manager_host[fm] = activity;
+  if (state.heap != nullptr) {
+    state.heap->Pin(activity);
+    state.heap->Pin(fm);
+  }
   return fm;
 }
 
 }  // namespace
-
-void ResetFragmentState() {
-  g_fragment_manager_by_activity.clear();
-  g_fragment_manager_host.clear();
-  g_fragment_lists.clear();
-  g_txn_adds.clear();
-}
 
 // ---- Fragment 生命周期默认实现（空转；子类覆写经虚分发） ----
 Value FragNoOp(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -527,7 +508,7 @@ Value FMBeginTransaction(VMState& state, VObject* self, const Value* args, size_
   VObject* txn = NewObject(state, "Landroid/app/FragmentTransaction;");
   if (txn == nullptr) return r;
   SetRef(txn, "mManager", reinterpret_cast<ObjHeader*>(self));
-  g_txn_adds[txn].clear();
+  state.guest.fragment_transactions[txn].clear();
   r.ref = reinterpret_cast<ObjHeader*>(txn);
   return r;
 }
@@ -538,7 +519,7 @@ Value FMFindByTag(VMState& state, VObject* self, const Value* args, size_t n, bo
   Value r{};
   if (n < 1 || args[0].ref == nullptr) return r;
   std::string tag = Mutf8Arg(args[0]);
-  for (VObject* f : g_fragment_lists[self]) {
+  for (VObject* f : state.guest.fragment_lists[self]) {
     ObjHeader* t = Ref(f, "mTag");
     if (t != nullptr && static_cast<VString*>(t)->ToModifiedUtf8() == tag) {
       r.ref = reinterpret_cast<ObjHeader*>(f);
@@ -553,7 +534,7 @@ Value FMFindById(VMState& state, VObject* self, const Value* args, size_t n, boo
   *ok = true;
   Value r{};
   if (n < 1) return r;
-  for (VObject* f : g_fragment_lists[self]) {
+  for (VObject* f : state.guest.fragment_lists[self]) {
     if (Int(f, "mFragmentId") == args[0].i) {
       r.ref = reinterpret_cast<ObjHeader*>(f);
       break;
@@ -589,7 +570,7 @@ Value FMFragments(VMState& state, VObject* self, const Value* args, size_t n, bo
   Value r{};
   VObject* list = NewObject(state, "Ljava/util/ArrayList;");
   if (list == nullptr) return r;
-  for (VObject* f : g_fragment_lists[self]) {
+  for (VObject* f : state.guest.fragment_lists[self]) {
     VMethod probe;
     probe.name = "add";
     probe.param_types = {"Ljava/lang/Object;"};
@@ -633,7 +614,7 @@ Value TxnAdd(VMState& state, VObject* self, const Value* args, size_t n, bool* o
   }
   if (id != 0) SetInt(frag, "mContainerId", id);
   if (tag != nullptr) SetRef(frag, "mTag", tag);
-  g_txn_adds[self].push_back(frag);
+  state.guest.fragment_transactions[self].push_back(frag);
   Value r{};
   r.ref = reinterpret_cast<ObjHeader*>(self);  // AOSP 链式：返回 this
   return r;
@@ -654,23 +635,25 @@ Value TxnCommit(VMState& state, VObject* self, const Value* args, size_t n, bool
   (void)n;
   *ok = true;
   static int32_t s_txn_id = 0;
-  auto it = g_txn_adds.find(self);
-  if (it == g_txn_adds.end()) {
+  auto it = state.guest.fragment_transactions.find(self);
+  if (it == state.guest.fragment_transactions.end()) {
     Value r{};
     r.i = ++s_txn_id;
     return r;
   }
   ObjHeader* fm_ref = Ref(self, "mManager");
   for (VObject* frag : it->second) {
+    if (state.heap != nullptr && frag != nullptr) state.heap->Pin(frag);
     if (fm_ref != nullptr) {
       SetRef(frag, "mFragmentManager", fm_ref);
       VObject* fm = reinterpret_cast<VObject*>(fm_ref);
-      auto host = g_fragment_manager_host.find(fm);
-      if (host != g_fragment_manager_host.end()) {
+      auto host = state.guest.fragment_manager_host.find(fm);
+      if (host != state.guest.fragment_manager_host.end()) {
         SetRef(frag, "mActivity", reinterpret_cast<ObjHeader*>(host->second));
         SetRef(frag, "mContext", reinterpret_cast<ObjHeader*>(host->second));
       }
-      g_fragment_lists[fm].push_back(frag);
+      state.guest.fragment_lists[fm].push_back(frag);
+      if (state.heap != nullptr) state.heap->Pin(fm);
     }
     SetInt(frag, "mAdded", 1);
     // AOSP 派发顺序：onAttach(Context) -> onCreate(Bundle) -> onActivityCreated

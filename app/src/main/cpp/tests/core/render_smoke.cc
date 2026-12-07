@@ -25,8 +25,8 @@
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
 #include "framework/render.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
   std::string err;
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
   {
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {
@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
   }
   // boot dex 之后登记：lib widget 类（FrameLayout 等）此时才可 Find。
   RegisterRenderPipeline(&linker);
-  auto app_session = dexvm::session::Session::Open(target_apk, &err);
+  auto app_session = dexvm::apk::Session::Open(target_apk, &err);
   CHECK(app_session != nullptr && !app_session->dex_blobs().empty(), "open target APK");
   if (app_session == nullptr) return 1;
   VObject* app_loader = nullptr;
@@ -293,34 +293,34 @@ int main(int argc, char** argv) {
     CHECK(CallVirtual(state, tv, "setPadding", {"I", "I", "I", "I"}, "V", pv, 4, nullptr),
           "setPadding(4x4)");
 
-    // UNSPECIFIED：s=2 -> 文字 32x20 + padding 8x8 = 40x28
+    // 16sp @ scaledDensity=2 -> mTextSize=32px；网格 s=4 -> 64x40 + padding 8x8。
     measure(tv, MakeMeasureSpec(0, kUnspecified), MakeMeasureSpec(0, kUnspecified));
-    CHECK(ViewI(tv, "mMeasuredWidth") == 40, "TextView measured width == 40 (textSize 16)");
-    CHECK(ViewI(tv, "mMeasuredHeight") == 28, "TextView measured height == 28 (textSize 16)");
-    // AT_MOST(30)：宽被收敛到 30
-    measure(tv, MakeMeasureSpec(30, kAtMost), MakeMeasureSpec(0, kUnspecified));
-    CHECK(ViewI(tv, "mMeasuredWidth") == 30 && ViewI(tv, "mMeasuredHeight") == 28,
+    CHECK(ViewI(tv, "mMeasuredWidth") == 72, "TextView measured width == 72 (16sp @ 2x)");
+    CHECK(ViewI(tv, "mMeasuredHeight") == 48, "TextView measured height == 48 (16sp @ 2x)");
+    // AT_MOST(60)：宽被收敛到 60
+    measure(tv, MakeMeasureSpec(60, kAtMost), MakeMeasureSpec(0, kUnspecified));
+    CHECK(ViewI(tv, "mMeasuredWidth") == 60 && ViewI(tv, "mMeasuredHeight") == 48,
           "TextView AT_MOST clamp");
     // EXACTLY：100x50
     measure(tv, MakeMeasureSpec(100, kExactly), MakeMeasureSpec(50, kExactly));
     CHECK(ViewI(tv, "mMeasuredWidth") == 100 && ViewI(tv, "mMeasuredHeight") == 50,
           "TextView EXACTLY wins");
 
-    // 宽高随 textSize 变化：8 -> 24x18；24 -> 56x38（含 padding 8x8）
+    // 宽高随 textSize 变化：8sp -> 40x28；24sp -> 104x68（含 padding 8x8）
     set_text_size(tv, 8.0f);
     measure(tv, MakeMeasureSpec(0, kUnspecified), MakeMeasureSpec(0, kUnspecified));
-    CHECK(ViewI(tv, "mMeasuredWidth") == 24 && ViewI(tv, "mMeasuredHeight") == 18,
-          "textSize 8 -> 24x18");
+    CHECK(ViewI(tv, "mMeasuredWidth") == 40 && ViewI(tv, "mMeasuredHeight") == 28,
+          "textSize 8sp -> 40x28");
     set_text_size(tv, 24.0f);
     measure(tv, MakeMeasureSpec(0, kUnspecified), MakeMeasureSpec(0, kUnspecified));
-    CHECK(ViewI(tv, "mMeasuredWidth") == 56 && ViewI(tv, "mMeasuredHeight") == 38,
-          "textSize 24 -> 56x38");
+    CHECK(ViewI(tv, "mMeasuredWidth") == 104 && ViewI(tv, "mMeasuredHeight") == 68,
+          "textSize 24sp -> 104x68");
 
-    // 多行：'hi\nhi' textSize 16 pad 4 -> 40x48
+    // 多行：'hi\nhi' 16sp pad 4 -> 72x88
     set_text(tv, "hi\nhi");
     set_text_size(tv, 16.0f);
     measure(tv, MakeMeasureSpec(0, kUnspecified), MakeMeasureSpec(0, kUnspecified));
-    CHECK(ViewI(tv, "mMeasuredWidth") == 40 && ViewI(tv, "mMeasuredHeight") == 48,
+    CHECK(ViewI(tv, "mMeasuredWidth") == 72 && ViewI(tv, "mMeasuredHeight") == 88,
           "multiline height doubles");
 
     // draw 命令流：背景矩形红 + 文字 "ok" 蓝（坐标 = padding 起点）
@@ -341,8 +341,8 @@ int main(int argc, char** argv) {
           "background fillRect covers bounds (red)");
     const DrawCommand* tx = FindText(cmds, Utf16("ok"));
     CHECK(tx != nullptr && tx->i[0] == 4 && tx->i[1] == 4 && tx->color == kBlue &&
-              tx->f[0] == 16.0f,
-          "drawText('ok') at padding(4,4) size 16 color blue");
+              tx->f[0] == 32.0f,
+          "drawText('ok') at padding(4,4) size 32px color blue");
     CHECK(CountOp(cmds, DrawOp::kDrawText) == 1 && CountOp(cmds, DrawOp::kFillRect) == 1,
           "one drawText + one fillRect in leaf draw");
   }
@@ -397,20 +397,20 @@ int main(int argc, char** argv) {
               got.ref == kids[1].obj,
           "getChildAt(1) == second child");
 
-    // measure：宽 max(8,16,24)=24，高 10+10+10=30
+    // measure：8sp @ 2x；宽 max(16,32,48)=48，高 20+20+20=60
     measure(ll, MakeMeasureSpec(0, kUnspecified), MakeMeasureSpec(0, kUnspecified));
-    CHECK(ViewI(ll, "mMeasuredWidth") == 24 && ViewI(ll, "mMeasuredHeight") == 30,
-          "LinearLayout stacks children vertically (24x30)");
+    CHECK(ViewI(ll, "mMeasuredWidth") == 48 && ViewI(ll, "mMeasuredHeight") == 60,
+          "LinearLayout stacks children vertically (48x60)");
     // layout：子 View 纵向首尾相接
-    layout(ll, 0, 0, 24, 30);
+    layout(ll, 0, 0, 48, 60);
     bool order_ok = true;
     for (int i = 0; i < 3; i++) {
-      int32_t top = i * 10;
+      int32_t top = i * 20;
       order_ok = order_ok && ViewI(kids[i].obj, "mLeft") == 0 && ViewI(kids[i].obj, "mTop") == top &&
-                 ViewI(kids[i].obj, "mRight") == (i == 0 ? 8 : (i == 1 ? 16 : 24)) &&
-                 ViewI(kids[i].obj, "mBottom") == top + 10;
+                 ViewI(kids[i].obj, "mRight") == (i == 0 ? 16 : (i == 1 ? 32 : 48)) &&
+                 ViewI(kids[i].obj, "mBottom") == top + 20;
     }
-    CHECK(order_ok, "children laid out in addView order (0/10/20)");
+    CHECK(order_ok, "children laid out in addView order (0/20/40)");
     CHECK(ViewI(kids[1].obj, "mTop") == ViewI(kids[0].obj, "mBottom") &&
               ViewI(kids[2].obj, "mTop") == ViewI(kids[1].obj, "mBottom"),
           "child stacking contiguous");
@@ -452,7 +452,7 @@ int main(int argc, char** argv) {
   // ================================================================
   std::printf("---- target-app first frame chain (bridge track) ----\n");
   ResetUiBridgeProtocol();
-  const dexvm::session::ManifestInfo& mi = app_session->manifest();
+  const dexvm::apk::ManifestInfo& mi = app_session->manifest();
   LifecycleConfig cfg = ConfigFromManifest(mi);
   UIBridge ui;
   LifecycleDriver driver(state, app_loader);
@@ -522,7 +522,7 @@ int main(int argc, char** argv) {
                               "activity.onCreate;",
             "root text prop == lifecycle fixture content");
       const Prop* ts = NodeProp(*root, kPropTextSize);
-      CHECK(ts != nullptr && ts->value.f == 16.0f, "root textSize prop == 16");
+      CHECK(ts != nullptr && ts->value.f == 32.0f, "root textSize prop == 32px");
       const Prop* pad = NodeProp(*root, kPropPadding);
       CHECK(pad != nullptr && pad->value.rect[0] == 48 && pad->value.rect[1] == 48 &&
                 pad->value.rect[2] == 48 && pad->value.rect[3] == 48,

@@ -49,8 +49,8 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \
-  "$CPP/session/session.cc" \
-  "$CPP/session/class_loader.cc" \
+  "$CPP/apk_resources/session.cc" \
+  "$CPP/classpath/loader_registry.cc" \
   "$CPP/framework/lifecycle_driver.cc" \
   "$CPP/framework/render.cc" \
   "$CPP/bridge/bridge.cc" \

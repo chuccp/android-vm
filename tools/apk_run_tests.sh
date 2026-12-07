@@ -39,7 +39,7 @@ if [ ! -f "$TARGET_APK" ]; then
   exit 1
 fi
 
-# 1. 编译（DEXVM_SESSION_IO：session/*.cc + zlib，APK zip 解析；
+# 1. 编译（DEXVM_SESSION_IO：apk_resources/*.cc + zlib，APK zip 解析；
 #    coroutine：RunGuestMain main GuestTask 上下文——挂起式 clinit 探针需要）
 echo "==== compile apk_run_smoke ===="
 mkdir -p "$OUT"
@@ -49,8 +49,8 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \
-  "$CPP/session/session.cc" \
-  "$CPP/session/class_loader.cc" \
+  "$CPP/apk_resources/session.cc" \
+  "$CPP/classpath/loader_registry.cc" \
   "$CPP/coroutine/guest_task.cc" \
   "$CPP/coroutine/scheduler.cc" \
   "$CPP/coroutine/fiber_switch.S" \

@@ -10,12 +10,10 @@
 //   - 保守 C++ 栈扫描：解释器 pending_result、builtins 中间对象、ThrowNew
 //     中转对象等仅存于 C++ 局部的引用（HandleScope 后置）——扫描本线程栈
 //     + 挂起 GuestTask fiber 栈/寄存器保存区（经 memory/heap.cc 栈区枚举接缝）。
-//   - 保守静态根扫描：dexvm 模块 .data/.bss 全局（framework_builtins 的
-//     g_msg_pool 池链头等 C++ 全局对 guest 对象的隐性引用）。
+//   - 保守静态根扫描：仍存在的 dexvm 模块宿主/兼容全局。
 //   - 钉住根（Heap::Pin）：预分配 OutOfMemoryError 单例（ART pre-allocated OOM）。
-//   - framework 生命周期单例兜底：Looper 实例全量保活（g_loopers/g_thread_looper
-//     为 framework_builtins.cc 匿名命名空间簿记，GC 不可见；Looper->queue->
-//     消息链经传递闭包一并保活）。
+//   - framework 生命周期单例兜底：Looper/Queue 创建时显式 Pin；Looper->queue->
+//     消息链经传递闭包一并保活。
 //   - Thread.allThreads 静态数组经类静态根覆盖（挂起 task 的 Thread peer 保活）。
 // SoftReference 清除语义后置（无 ReferenceProcessor，docs 02 章 6.10）。
 #include "core/gc.h"
@@ -286,10 +284,44 @@ void VisitAsRange(void* base, size_t bytes, void* arg) {
 // 单流同步落法——无并发收集者，防递归）。
 bool g_in_gc = false;
 
+void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
+  auto* guest = static_cast<runtime::GuestVmState*>(ctx);
+  if (guest == nullptr) return;
+  for (const auto& [view, entry] : guest->click_entries) {
+    (void)view;
+    if (entry.listener != nullptr) mark(mark_ctx, entry.listener);
+    if (entry.long_listener != nullptr) mark(mark_ctx, entry.long_listener);
+    for (ObjHeader* watcher : entry.text_watchers) {
+      if (watcher != nullptr) mark(mark_ctx, watcher);
+    }
+  }
+  for (const runtime::PopupRef& popup : guest->popup_refs) {
+    if (popup.popup != nullptr) mark(mark_ctx, popup.popup);
+    if (popup.anchor != nullptr) mark(mark_ctx, popup.anchor);
+  }
+  if (guest->input_method_manager != nullptr) mark(mark_ctx, guest->input_method_manager);
+  for (const auto& [descriptor, service] : guest->service_records) {
+    (void)descriptor;
+    if (service.instance != nullptr) mark(mark_ctx, service.instance);
+    if (service.foreground_notification != nullptr) {
+      mark(mark_ctx, service.foreground_notification);
+    }
+    if (service.last_bind_intent != nullptr) mark(mark_ctx, service.last_bind_intent);
+    if (service.last_binder != nullptr) mark(mark_ctx, service.last_binder);
+    for (const runtime::GuestServiceBinding& binding : service.bindings) {
+      if (binding.connection != nullptr) mark(mark_ctx, binding.connection);
+      if (binding.binder != nullptr) mark(mark_ctx, binding.binder);
+      if (binding.intent != nullptr) mark(mark_ctx, binding.intent);
+    }
+  }
+}
+
 }  // namespace
 
 void GcAttach(VMState& state) {
   if (state.heap == nullptr) return;
+  ResetExternalRootVisitors();
+  AddExternalRootVisitor(&MarkGuestVmStateRoots, &state.guest);
   state.heap->SetGcTrigger(
       [](void* ctx) {
         CollectGarbage(*static_cast<VMState*>(ctx));
@@ -301,6 +333,11 @@ void SetExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
   std::lock_guard<std::mutex> lk(g_external_root_mu);
   g_external_root_visitors.clear();
   if (fn != nullptr) g_external_root_visitors.emplace_back(fn, ctx);
+}
+
+void ResetExternalRootVisitors() {
+  std::lock_guard<std::mutex> lk(g_external_root_mu);
+  g_external_root_visitors.clear();
 }
 
 void AddExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
@@ -388,8 +425,8 @@ size_t CollectGarbage(VMState& state) {
     for (auto& [b, n] : ranges) ScanRangeWords(b, n, m);
   }
 
-  // 根：保守静态根扫描（dexvm 模块全局——framework_builtins 的 g_msg_pool
-  // 池链头等；池链沿 Message.next 实例字段传递闭包）
+  // 根：保守静态根扫描（仍存在的纯宿主/兼容全局；Guest 侧表由
+  // GuestVmState 拥有，池对象在回收入池时显式 Pin）。
   {
     std::vector<std::pair<void*, size_t>> statics;
     ScanImageStaticRoots(&VisitAsRange, &statics);
@@ -397,10 +434,8 @@ size_t CollectGarbage(VMState& state) {
   }
 #endif  // !DEXVM_GC_ASAN
 
-  // 根：framework 生命周期单例兜底——Looper 实例全量保活。
-  // （g_loopers/g_thread_looper 在 framework_builtins.cc 匿名命名空间，簿记
-  // 不可见；Looper->queue->在队消息链经传递闭包一并保活。消息池不在此列：
-  // 池链头经静态根扫描覆盖，池内消息沿 next 链传递闭包。）
+  // 根：framework 生命周期单例兜底——Looper 实例全量保活。Looper/Queue 在
+  // 创建时显式 Pin；queue 到在队消息链经传递闭包一并保活。
   {
     VClass* looper_cls = nullptr;
     for (VClass* k : state.linker->all_classes()) {

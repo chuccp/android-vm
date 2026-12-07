@@ -1,0 +1,1575 @@
+#include "native_binding/guest_native_jni_runtime.h"
+
+#include <sys/mman.h>
+
+#include <cstddef>
+#include <cstring>
+#include <utility>
+
+#include "core/class_linker.h"
+#include "core/vm_types.h"
+#include "guest_jni/jni_env.h"
+
+namespace dexvm::jni {
+namespace {
+
+using dexvm::runtime::ObjHeader;
+using dexvm::runtime::VClass;
+using dexvm::runtime::VMethod;
+
+VMethod* FindMethod(VClass* klass, const std::string& name,
+                    const std::string& signature, bool want_static) {
+  std::string params = "(";
+  std::string result;
+  size_t close = signature.find(')');
+  if (close != std::string::npos) {
+    params = signature.substr(0, close + 1);
+    result = signature.substr(close + 1);
+  }
+  for (VClass* current = klass; current != nullptr; current = current->super_class) {
+    for (auto* list : {&current->direct_methods, &current->virtual_methods}) {
+      for (VMethod& method : *list) {
+        if (method.name != name || method.return_type != result ||
+            method.IsStatic() != want_static) {
+          continue;
+        }
+        std::string candidate = "(";
+        for (const std::string& parameter : method.param_types) candidate += parameter;
+        candidate += ")";
+        if (candidate == params) return &method;
+      }
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+GuestNativeJniRuntime::GuestNativeJniRuntime(
+    nativevm::GuestNativeRuntime* runtime, JNIEnvExt* env)
+    : runtime_(runtime), env_(env) {}
+
+namespace {
+
+constexpr uint64_t kJavaVmTarget = uint64_t{1} << 63;
+
+}  // namespace
+
+bool GuestNativeJniRuntime::Initialize(std::string* error) {
+  if (runtime_ == nullptr || env_ == nullptr) {
+    if (error != nullptr) *error = "nativevm: invalid JNI runtime context";
+    return false;
+  }
+  if (!runtime_->PrepareJniShell(error)) return false;
+  jni_function_table_ = runtime_->AllocateGuestMemory(
+      sizeof(JNINativeInterface), alignof(uint64_t), error);
+  if (jni_function_table_ == 0) return false;
+  if (!runtime_->address_space().WriteU64(runtime_->guest_jni_env(),
+                                          jni_function_table_)) {
+    if (error != nullptr) *error = "nativevm: failed to publish JNIEnv table";
+    return false;
+  }
+
+  for (size_t offset = 4 * sizeof(void *);
+       offset < sizeof(JNINativeInterface); offset += sizeof(void *)) {
+    if (!InstallFunction(offset, error)) return false;
+  }
+  if (!runtime_->address_space().ReadU64(runtime_->guest_java_vm(),
+                                          &java_vm_table_) ||
+      java_vm_table_ == 0) {
+    if (error != nullptr) *error = "nativevm: invalid JavaVM function table";
+    return false;
+  }
+  for (size_t offset = 3 * sizeof(void *);
+       offset < sizeof(JNIInvokeInterface); offset += sizeof(void *)) {
+    if (!InstallJavaVmFunction(offset, error)) return false;
+  }
+  runtime_->SetExternalFallback(
+      [this](uint64_t token, nativevm::A64Cpu& cpu, std::string* dispatch_error) {
+        return DispatchJni(token, cpu, dispatch_error);
+      });
+  return true;
+}
+
+bool GuestNativeJniRuntime::InstallFunction(size_t offset, std::string* error) {
+  const uint64_t token =
+      runtime_->RegisterExternalThunk("jni:" + std::to_string(offset));
+  token_targets_[token] = offset;
+  if (!runtime_->address_space().WriteU64(jni_function_table_ + offset, token)) {
+    if (error != nullptr) *error = "nativevm: failed to install JNI function";
+    return false;
+  }
+  return true;
+}
+
+bool GuestNativeJniRuntime::InstallJavaVmFunction(size_t offset,
+                                                  std::string* error) {
+  const uint64_t token =
+      runtime_->RegisterExternalThunk("javavm:" + std::to_string(offset));
+  token_targets_[token] = kJavaVmTarget | offset;
+  if (!runtime_->address_space().WriteU64(java_vm_table_ + offset, token)) {
+    if (error != nullptr) {
+      *error = "nativevm: failed to install JavaVM function";
+    }
+    return false;
+  }
+  return true;
+}
+
+bool GuestNativeJniRuntime::DispatchArrayAccess(size_t offset,
+                                                 nativevm::A64Cpu& cpu,
+                                                 std::string* error) {
+  struct TypeSlot {
+    char kind;
+    size_t element_size;
+    size_t get;
+    size_t release;
+  };
+  static const TypeSlot types[] = {
+      {'Z', sizeof(jboolean), offsetof(JNINativeInterface, GetBooleanArrayElements),
+       offsetof(JNINativeInterface, ReleaseBooleanArrayElements)},
+      {'B', sizeof(jbyte), offsetof(JNINativeInterface, GetByteArrayElements),
+       offsetof(JNINativeInterface, ReleaseByteArrayElements)},
+      {'C', sizeof(jchar), offsetof(JNINativeInterface, GetCharArrayElements),
+       offsetof(JNINativeInterface, ReleaseCharArrayElements)},
+      {'S', sizeof(jshort), offsetof(JNINativeInterface, GetShortArrayElements),
+       offsetof(JNINativeInterface, ReleaseShortArrayElements)},
+      {'I', sizeof(jint), offsetof(JNINativeInterface, GetIntArrayElements),
+       offsetof(JNINativeInterface, ReleaseIntArrayElements)},
+      {'J', sizeof(jlong), offsetof(JNINativeInterface, GetLongArrayElements),
+       offsetof(JNINativeInterface, ReleaseLongArrayElements)},
+      {'F', sizeof(jfloat), offsetof(JNINativeInterface, GetFloatArrayElements),
+       offsetof(JNINativeInterface, ReleaseFloatArrayElements)},
+      {'D', sizeof(jdouble), offsetof(JNINativeInterface, GetDoubleArrayElements),
+       offsetof(JNINativeInterface, ReleaseDoubleArrayElements)},
+  };
+  auto get_elements = [&](char kind, jarray array) -> void* {
+    auto* table = env_->functions;
+    auto is_copy = reinterpret_cast<jboolean*>(cpu.ReadX(2));
+    switch (kind) {
+      case 'Z':
+        return table->GetBooleanArrayElements(
+            env_, reinterpret_cast<jbooleanArray>(array), is_copy);
+      case 'B':
+        return table->GetByteArrayElements(
+            env_, reinterpret_cast<jbyteArray>(array), is_copy);
+      case 'C':
+        return table->GetCharArrayElements(
+            env_, reinterpret_cast<jcharArray>(array), is_copy);
+      case 'S':
+        return table->GetShortArrayElements(
+            env_, reinterpret_cast<jshortArray>(array), is_copy);
+      case 'I':
+        return table->GetIntArrayElements(
+            env_, reinterpret_cast<jintArray>(array), is_copy);
+      case 'J':
+        return table->GetLongArrayElements(
+            env_, reinterpret_cast<jlongArray>(array), is_copy);
+      case 'F':
+        return table->GetFloatArrayElements(
+            env_, reinterpret_cast<jfloatArray>(array), is_copy);
+      case 'D':
+        return table->GetDoubleArrayElements(
+            env_, reinterpret_cast<jdoubleArray>(array), is_copy);
+      default:
+        return nullptr;
+    }
+  };
+  auto release_elements = [&](char kind, jarray array, void* elements,
+                              jint mode) {
+    auto* table = env_->functions;
+    switch (kind) {
+      case 'Z':
+        table->ReleaseBooleanArrayElements(
+            env_, reinterpret_cast<jbooleanArray>(array),
+            reinterpret_cast<jboolean*>(elements), mode);
+        break;
+      case 'B':
+        table->ReleaseByteArrayElements(
+            env_, reinterpret_cast<jbyteArray>(array),
+            reinterpret_cast<jbyte*>(elements), mode);
+        break;
+      case 'C':
+        table->ReleaseCharArrayElements(
+            env_, reinterpret_cast<jcharArray>(array),
+            reinterpret_cast<jchar*>(elements), mode);
+        break;
+      case 'S':
+        table->ReleaseShortArrayElements(
+            env_, reinterpret_cast<jshortArray>(array),
+            reinterpret_cast<jshort*>(elements), mode);
+        break;
+      case 'I':
+        table->ReleaseIntArrayElements(
+            env_, reinterpret_cast<jintArray>(array),
+            reinterpret_cast<jint*>(elements), mode);
+        break;
+      case 'J':
+        table->ReleaseLongArrayElements(
+            env_, reinterpret_cast<jlongArray>(array),
+            reinterpret_cast<jlong*>(elements), mode);
+        break;
+      case 'F':
+        table->ReleaseFloatArrayElements(
+            env_, reinterpret_cast<jfloatArray>(array),
+            reinterpret_cast<jfloat*>(elements), mode);
+        break;
+      case 'D':
+        table->ReleaseDoubleArrayElements(
+            env_, reinterpret_cast<jdoubleArray>(array),
+            reinterpret_cast<jdouble*>(elements), mode);
+        break;
+    }
+  };
+
+  for (const TypeSlot& type : types) {
+    if (offset == type.get) {
+      const jarray array = reinterpret_cast<jarray>(cpu.ReadX(1));
+      void* host = get_elements(type.kind, array);
+      if (host == nullptr) {
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      const size_t bytes =
+          static_cast<size_t>(
+              env_->functions->GetArrayLength(env_, array)) *
+          type.element_size;
+      const size_t allocation_size = bytes == 0 ? 1 : bytes;
+      void* guest = runtime_->address_space().Reserve(
+          allocation_size, PROT_READ | PROT_WRITE, "jni-array-elements",
+          error);
+      if (guest == nullptr) {
+        release_elements(type.kind, array, host, JNI_ABORT);
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      const uint64_t guest_address = reinterpret_cast<uint64_t>(guest);
+      if (bytes != 0 &&
+          !runtime_->address_space().Write(guest_address, host, bytes)) {
+        release_elements(type.kind, array, host, JNI_ABORT);
+        runtime_->address_space().Unmap(guest_address, allocation_size, error);
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      borrowed_arrays_[guest_address] =
+          BorrowedArray{reinterpret_cast<uint64_t>(host), cpu.ReadX(1),
+                        allocation_size, bytes, type.kind, false};
+      cpu.SetReturnValue(guest_address);
+      return true;
+    }
+    if (offset == type.release) {
+      auto borrowed = borrowed_arrays_.find(cpu.ReadX(2));
+      if (borrowed == borrowed_arrays_.end() ||
+          borrowed->second.critical || borrowed->second.kind != type.kind) {
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      const jint mode = static_cast<jint>(cpu.ReadX(3));
+      if (mode != JNI_ABORT && borrowed->second.bytes != 0) {
+        runtime_->address_space().Read(
+            cpu.ReadX(2), reinterpret_cast<void*>(borrowed->second.host),
+            borrowed->second.bytes);
+      }
+      release_elements(type.kind,
+                       reinterpret_cast<jarray>(borrowed->second.object),
+                       reinterpret_cast<void*>(borrowed->second.host), mode);
+      if (mode != JNI_COMMIT) {
+        runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
+                                         error);
+        borrowed_arrays_.erase(borrowed);
+      }
+      cpu.SetReturnValue(0);
+      return true;
+    }
+  }
+
+  if (offset == offsetof(JNINativeInterface, GetPrimitiveArrayCritical)) {
+    const jarray array = reinterpret_cast<jarray>(cpu.ReadX(1));
+    void* host = env_->functions->GetPrimitiveArrayCritical(
+        env_, array, reinterpret_cast<jboolean*>(cpu.ReadX(2)));
+    if (host == nullptr) {
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    char kind = 0;
+    auto* object = reinterpret_cast<runtime::VArray*>(
+        DecodeJObject(env_, reinterpret_cast<jobject>(array)));
+    if (object != nullptr && object->klass != nullptr &&
+        object->klass->descriptor.size() > 1) {
+      kind = object->klass->descriptor[1];
+    }
+    size_t element_size = 0;
+    for (const TypeSlot& type : types) {
+      if (type.kind == kind) element_size = type.element_size;
+    }
+    if (element_size == 0) {
+      env_->functions->ReleasePrimitiveArrayCritical(env_, array, host,
+                                                     JNI_ABORT);
+      if (error != nullptr) *error = "nativevm: unknown primitive array type";
+      return false;
+    }
+    const size_t bytes =
+        static_cast<size_t>(env_->functions->GetArrayLength(env_, array)) *
+        element_size;
+    const size_t allocation_size = bytes == 0 ? 1 : bytes;
+    void* guest = runtime_->address_space().Reserve(
+        allocation_size, PROT_READ | PROT_WRITE, "jni-array-critical", error);
+    if (guest == nullptr) {
+      env_->functions->ReleasePrimitiveArrayCritical(env_, array, host,
+                                                     JNI_ABORT);
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    const uint64_t guest_address = reinterpret_cast<uint64_t>(guest);
+    runtime_->address_space().Write(guest_address, host, bytes);
+    borrowed_arrays_[guest_address] =
+        BorrowedArray{reinterpret_cast<uint64_t>(host), cpu.ReadX(1),
+                      allocation_size, bytes, kind, true};
+    cpu.SetReturnValue(guest_address);
+    return true;
+  }
+  if (offset == offsetof(JNINativeInterface, ReleasePrimitiveArrayCritical)) {
+    auto borrowed = borrowed_arrays_.find(cpu.ReadX(2));
+    if (borrowed == borrowed_arrays_.end() || !borrowed->second.critical) {
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    const jint mode = static_cast<jint>(cpu.ReadX(3));
+    if (mode != JNI_ABORT && borrowed->second.bytes != 0) {
+      runtime_->address_space().Read(
+          cpu.ReadX(2), reinterpret_cast<void*>(borrowed->second.host),
+          borrowed->second.bytes);
+    }
+    env_->functions->ReleasePrimitiveArrayCritical(
+        env_, reinterpret_cast<jarray>(borrowed->second.object),
+        reinterpret_cast<void*>(borrowed->second.host), mode);
+    if (mode != JNI_COMMIT) {
+      runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
+                                       error);
+      borrowed_arrays_.erase(borrowed);
+    }
+    cpu.SetReturnValue(0);
+    return true;
+  }
+  return false;
+}
+
+std::string GuestNativeJniRuntime::GuestString(uint64_t address) const {
+  if (runtime_ == nullptr || address == 0) return {};
+  std::string value;
+  while (value.size() <= (1u << 20)) {
+    uint8_t byte = 0;
+    if (!runtime_->address_space().ReadU8(address + value.size(), &byte)) return {};
+    if (byte == 0) break;
+    value.push_back(static_cast<char>(byte));
+  }
+  return value;
+}
+
+bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
+                                        std::string* error) {
+  auto found = token_targets_.find(token);
+  if (found == token_targets_.end()) return false;
+  const uint64_t target = found->second;
+  if ((target & kJavaVmTarget) != 0) {
+    return DispatchJavaVm(static_cast<size_t>(target & ~kJavaVmTarget), cpu,
+                          error);
+  }
+  const size_t offset = static_cast<size_t>(target);
+  std::string call_error;
+  if (DispatchMethodCall(offset, cpu, &call_error)) return true;
+  if (!call_error.empty()) {
+    if (error != nullptr) *error = std::move(call_error);
+    return false;
+  }
+  std::string array_error;
+  if (DispatchArrayAccess(offset, cpu, &array_error)) return true;
+  if (!array_error.empty()) {
+    if (error != nullptr) *error = std::move(array_error);
+    return false;
+  }
+  JNIEnv* host_env = env_;
+#define COPY_STRING_TO_GUEST(host_address, bytes, kind_value, object_value)    \
+  [&]() -> uint64_t {                                                        \
+    const uint64_t allocation_size = (bytes) == 0 ? 1 : (bytes);              \
+    void* guest_buffer = runtime_->address_space().Reserve(                   \
+        allocation_size, PROT_READ | PROT_WRITE, "jni-string-buffer", error); \
+    if (guest_buffer == nullptr) return 0;                                    \
+    const uint64_t guest_address = reinterpret_cast<uint64_t>(guest_buffer);  \
+    if ((bytes) != 0 &&                                                       \
+        !runtime_->address_space().Write(guest_address,                       \
+                                          reinterpret_cast<const void*>(       \
+                                              host_address),                  \
+                                          (bytes))) {                          \
+      runtime_->address_space().Unmap(guest_address, allocation_size, error);  \
+      return 0;                                                               \
+    }                                                                         \
+    borrowed_strings_[guest_address] =                                        \
+        BorrowedString{kind_value, reinterpret_cast<uint64_t>(host_address),  \
+                       (object_value), allocation_size};                      \
+    return guest_address;                                                     \
+  }()
+#define JNI_GET_FIELD_INT(name, receiver)                                     \
+  case offsetof(JNINativeInterface, name):                                    \
+    cpu.SetReturnValue(static_cast<uint64_t>(env_->functions->name(           \
+        host_env, reinterpret_cast<receiver>(cpu.ReadX(1)),                   \
+        reinterpret_cast<jfieldID>(cpu.ReadX(2)))));                          \
+    return true
+#define JNI_SET_FIELD(name, receiver)                                         \
+  case offsetof(JNINativeInterface, name):                                    \
+    env_->functions->name(host_env,                                           \
+                          reinterpret_cast<receiver>(cpu.ReadX(1)),            \
+                          reinterpret_cast<jfieldID>(cpu.ReadX(2)),            \
+                          cpu.ReadX(3));                                       \
+    cpu.SetReturnValue(0);                                                     \
+    return true
+#define JNI_GET_REGION(name, array_type, element_type)                        \
+  case offsetof(JNINativeInterface, name):                                    \
+    env_->functions->name(                                                    \
+        host_env, reinterpret_cast<array_type>(cpu.ReadX(1)),                 \
+        static_cast<jsize>(cpu.ReadX(2)), static_cast<jsize>(cpu.ReadX(3)),   \
+        reinterpret_cast<element_type>(cpu.ReadX(4)));                        \
+    cpu.SetReturnValue(0);                                                     \
+    return true
+#define JNI_SET_REGION(name, array_type, element_type)                        \
+  case offsetof(JNINativeInterface, name):                                    \
+    env_->functions->name(                                                    \
+        host_env, reinterpret_cast<array_type>(cpu.ReadX(1)),                 \
+        static_cast<jsize>(cpu.ReadX(2)), static_cast<jsize>(cpu.ReadX(3)),   \
+        reinterpret_cast<element_type>(cpu.ReadX(4)));                        \
+    cpu.SetReturnValue(0);                                                     \
+    return true
+  switch (offset) {
+    case offsetof(JNINativeInterface, GetVersion):
+      cpu.SetReturnValue(JNI_VERSION_1_6);
+      return true;
+    case offsetof(JNINativeInterface, DefineClass):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->DefineClass(
+              host_env, reinterpret_cast<const char*>(cpu.ReadX(1)),
+              reinterpret_cast<jobject>(cpu.ReadX(2)),
+              reinterpret_cast<const jbyte*>(cpu.ReadX(3)),
+              static_cast<jsize>(cpu.ReadX(4)))));
+      return true;
+    case offsetof(JNINativeInterface, FindClass): {
+      const char* name = reinterpret_cast<const char*>(cpu.ReadX(1));
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->FindClass(host_env, name)));
+      return true;
+    }
+    case offsetof(JNINativeInterface, FromReflectedMethod):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->FromReflectedMethod(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, FromReflectedField):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->FromReflectedField(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, ToReflectedMethod):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->ToReflectedMethod(
+              host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+              reinterpret_cast<jmethodID>(cpu.ReadX(2)),
+              static_cast<jboolean>(cpu.ReadX(3)))));
+      return true;
+    case offsetof(JNINativeInterface, GetSuperclass):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->GetSuperclass(
+              host_env, reinterpret_cast<jclass>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, IsAssignableFrom):
+      cpu.SetReturnValue(env_->functions->IsAssignableFrom(
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+          reinterpret_cast<jclass>(cpu.ReadX(2))));
+      return true;
+    case offsetof(JNINativeInterface, ToReflectedField):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->ToReflectedField(
+              host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+              reinterpret_cast<jfieldID>(cpu.ReadX(2)),
+              static_cast<jboolean>(cpu.ReadX(3)))));
+      return true;
+    case offsetof(JNINativeInterface, Throw):
+      cpu.SetReturnValue(env_->functions->Throw(
+          host_env, reinterpret_cast<jthrowable>(cpu.ReadX(1))));
+      return true;
+    case offsetof(JNINativeInterface, ThrowNew):
+      cpu.SetReturnValue(static_cast<uint64_t>(env_->functions->ThrowNew(
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+          reinterpret_cast<const char*>(cpu.ReadX(2)))));
+      return true;
+    case offsetof(JNINativeInterface, ExceptionCheck):
+      cpu.SetReturnValue(env_->functions->ExceptionCheck(host_env));
+      return true;
+    case offsetof(JNINativeInterface, ExceptionOccurred):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->ExceptionOccurred(host_env)));
+      return true;
+    case offsetof(JNINativeInterface, ExceptionDescribe):
+      env_->functions->ExceptionDescribe(host_env);
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, ExceptionClear):
+      env_->functions->ExceptionClear(host_env);
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, FatalError):
+      if (error != nullptr) *error = "nativevm: Guest JNI FatalError";
+      return false;
+    case offsetof(JNINativeInterface, PushLocalFrame):
+      cpu.SetReturnValue(env_->functions->PushLocalFrame(
+          host_env, static_cast<jint>(cpu.ReadX(1))));
+      return true;
+    case offsetof(JNINativeInterface, PopLocalFrame):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->PopLocalFrame(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, NewGlobalRef):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewGlobalRef(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, DeleteGlobalRef):
+      env_->functions->DeleteGlobalRef(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1)));
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, DeleteLocalRef):
+      env_->functions->DeleteLocalRef(host_env,
+                                      reinterpret_cast<jobject>(cpu.ReadX(1)));
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, IsSameObject):
+      cpu.SetReturnValue(env_->functions->IsSameObject(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1)),
+          reinterpret_cast<jobject>(cpu.ReadX(2))));
+      return true;
+    case offsetof(JNINativeInterface, NewLocalRef):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewLocalRef(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, EnsureLocalCapacity):
+      cpu.SetReturnValue(env_->functions->EnsureLocalCapacity(
+          host_env, static_cast<jint>(cpu.ReadX(1))));
+      return true;
+    case offsetof(JNINativeInterface, AllocObject):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->AllocObject(
+              host_env, reinterpret_cast<jclass>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, GetObjectClass):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->GetObjectClass(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, IsInstanceOf):
+      cpu.SetReturnValue(env_->functions->IsInstanceOf(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1)),
+          reinterpret_cast<jclass>(cpu.ReadX(2))));
+      return true;
+    case offsetof(JNINativeInterface, GetMethodID):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->GetMethodID(
+              host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+              reinterpret_cast<const char*>(cpu.ReadX(2)),
+              reinterpret_cast<const char*>(cpu.ReadX(3)))));
+      return true;
+    case offsetof(JNINativeInterface, GetFieldID):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->GetFieldID(
+              host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+              reinterpret_cast<const char*>(cpu.ReadX(2)),
+              reinterpret_cast<const char*>(cpu.ReadX(3)))));
+      return true;
+    case offsetof(JNINativeInterface, GetStaticFieldID):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->GetStaticFieldID(
+              host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+              reinterpret_cast<const char*>(cpu.ReadX(2)),
+              reinterpret_cast<const char*>(cpu.ReadX(3)))));
+      return true;
+    case offsetof(JNINativeInterface, GetObjectField):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->GetObjectField(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)),
+              reinterpret_cast<jfieldID>(cpu.ReadX(2)))));
+      return true;
+    JNI_GET_FIELD_INT(GetBooleanField, jobject);
+    JNI_GET_FIELD_INT(GetByteField, jobject);
+    JNI_GET_FIELD_INT(GetCharField, jobject);
+    JNI_GET_FIELD_INT(GetShortField, jobject);
+    JNI_GET_FIELD_INT(GetIntField, jobject);
+    JNI_GET_FIELD_INT(GetLongField, jobject);
+    case offsetof(JNINativeInterface, GetFloatField):
+      cpu.SetFloatReturn(env_->functions->GetFloatField(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2))));
+      return true;
+    case offsetof(JNINativeInterface, GetDoubleField):
+      cpu.SetDoubleReturn(env_->functions->GetDoubleField(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2))));
+      return true;
+    case offsetof(JNINativeInterface, SetObjectField):
+      env_->functions->SetObjectField(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2)),
+          reinterpret_cast<jobject>(cpu.ReadX(3)));
+      cpu.SetReturnValue(0);
+      return true;
+    JNI_SET_FIELD(SetBooleanField, jobject);
+    JNI_SET_FIELD(SetByteField, jobject);
+    JNI_SET_FIELD(SetCharField, jobject);
+    JNI_SET_FIELD(SetShortField, jobject);
+    JNI_SET_FIELD(SetIntField, jobject);
+    JNI_SET_FIELD(SetLongField, jobject);
+    case offsetof(JNINativeInterface, SetFloatField): {
+      env_->functions->SetFloatField(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2)), cpu.ReadFloat(0));
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    case offsetof(JNINativeInterface, SetDoubleField): {
+      env_->functions->SetDoubleField(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2)), cpu.ReadDouble(0));
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    case offsetof(JNINativeInterface, GetStaticObjectField):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->GetStaticObjectField(
+              host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+              reinterpret_cast<jfieldID>(cpu.ReadX(2)))));
+      return true;
+    JNI_GET_FIELD_INT(GetStaticBooleanField, jclass);
+    JNI_GET_FIELD_INT(GetStaticByteField, jclass);
+    JNI_GET_FIELD_INT(GetStaticCharField, jclass);
+    JNI_GET_FIELD_INT(GetStaticShortField, jclass);
+    JNI_GET_FIELD_INT(GetStaticIntField, jclass);
+    JNI_GET_FIELD_INT(GetStaticLongField, jclass);
+    case offsetof(JNINativeInterface, GetStaticFloatField):
+      cpu.SetFloatReturn(env_->functions->GetStaticFloatField(
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2))));
+      return true;
+    case offsetof(JNINativeInterface, GetStaticDoubleField):
+      cpu.SetDoubleReturn(env_->functions->GetStaticDoubleField(
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2))));
+      return true;
+    case offsetof(JNINativeInterface, SetStaticObjectField):
+      env_->functions->SetStaticObjectField(
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2)),
+          reinterpret_cast<jobject>(cpu.ReadX(3)));
+      cpu.SetReturnValue(0);
+      return true;
+    JNI_SET_FIELD(SetStaticBooleanField, jclass);
+    JNI_SET_FIELD(SetStaticByteField, jclass);
+    JNI_SET_FIELD(SetStaticCharField, jclass);
+    JNI_SET_FIELD(SetStaticShortField, jclass);
+    JNI_SET_FIELD(SetStaticIntField, jclass);
+    JNI_SET_FIELD(SetStaticLongField, jclass);
+    case offsetof(JNINativeInterface, SetStaticFloatField): {
+      env_->functions->SetStaticFloatField(
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2)), cpu.ReadFloat(0));
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    case offsetof(JNINativeInterface, SetStaticDoubleField): {
+      env_->functions->SetStaticDoubleField(
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+          reinterpret_cast<jfieldID>(cpu.ReadX(2)), cpu.ReadDouble(0));
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    case offsetof(JNINativeInterface, NewString):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewString(
+              host_env, reinterpret_cast<const jchar*>(cpu.ReadX(1)),
+              static_cast<jsize>(cpu.ReadX(2)))));
+      return true;
+    case offsetof(JNINativeInterface, GetStringLength):
+      cpu.SetReturnValue(env_->functions->GetStringLength(
+          host_env, reinterpret_cast<jstring>(cpu.ReadX(1))));
+      return true;
+    case offsetof(JNINativeInterface, GetStringChars): {
+      const jstring string =
+          reinterpret_cast<jstring>(cpu.ReadX(1));
+      const jchar* host_chars =
+          env_->functions->GetStringChars(
+              host_env, string, reinterpret_cast<jboolean*>(cpu.ReadX(2)));
+      if (host_chars == nullptr) {
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      const size_t bytes =
+          static_cast<size_t>(env_->functions->GetStringLength(host_env, string)) *
+          sizeof(jchar);
+      cpu.SetReturnValue(COPY_STRING_TO_GUEST(
+          host_chars, bytes, BorrowedStringKind::kChars, cpu.ReadX(1)));
+      return true;
+    }
+    case offsetof(JNINativeInterface, ReleaseStringChars): {
+      auto borrowed = borrowed_strings_.find(cpu.ReadX(2));
+      if (borrowed != borrowed_strings_.end() &&
+          borrowed->second.kind == BorrowedStringKind::kChars) {
+        env_->functions->ReleaseStringChars(
+            host_env, reinterpret_cast<jstring>(borrowed->second.object),
+            reinterpret_cast<const jchar*>(borrowed->second.host));
+        runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
+                                         error);
+        borrowed_strings_.erase(borrowed);
+      }
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    case offsetof(JNINativeInterface, NewStringUTF):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(env_->functions->NewStringUTF(
+          host_env, reinterpret_cast<const char*>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, GetStringUTFLength):
+      cpu.SetReturnValue(env_->functions->GetStringUTFLength(
+          host_env, reinterpret_cast<jstring>(cpu.ReadX(1))));
+      return true;
+    case offsetof(JNINativeInterface, GetStringUTFChars): {
+      const jstring string =
+          reinterpret_cast<jstring>(cpu.ReadX(1));
+      const char* host_chars =
+          env_->functions->GetStringUTFChars(
+              host_env, string, reinterpret_cast<jboolean*>(cpu.ReadX(2)));
+      if (host_chars == nullptr) {
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      cpu.SetReturnValue(COPY_STRING_TO_GUEST(
+          host_chars, std::strlen(host_chars) + 1,
+          BorrowedStringKind::kUtfChars, cpu.ReadX(1)));
+      return true;
+    }
+    case offsetof(JNINativeInterface, ReleaseStringUTFChars): {
+      auto borrowed = borrowed_strings_.find(cpu.ReadX(2));
+      if (borrowed != borrowed_strings_.end() &&
+          borrowed->second.kind == BorrowedStringKind::kUtfChars) {
+        env_->functions->ReleaseStringUTFChars(
+            host_env, reinterpret_cast<jstring>(borrowed->second.object),
+            reinterpret_cast<const char*>(borrowed->second.host));
+        runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
+                                         error);
+        borrowed_strings_.erase(borrowed);
+      }
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    case offsetof(JNINativeInterface, GetStringRegion):
+      env_->functions->GetStringRegion(
+          host_env, reinterpret_cast<jstring>(cpu.ReadX(1)),
+          static_cast<jsize>(cpu.ReadX(2)), static_cast<jsize>(cpu.ReadX(3)),
+          reinterpret_cast<jchar*>(cpu.ReadX(4)));
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, GetStringUTFRegion):
+      env_->functions->GetStringUTFRegion(
+          host_env, reinterpret_cast<jstring>(cpu.ReadX(1)),
+          static_cast<jsize>(cpu.ReadX(2)), static_cast<jsize>(cpu.ReadX(3)),
+          reinterpret_cast<char*>(cpu.ReadX(4)));
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, GetArrayLength):
+      cpu.SetReturnValue(env_->functions->GetArrayLength(
+          host_env, reinterpret_cast<jarray>(cpu.ReadX(1))));
+      return true;
+    case offsetof(JNINativeInterface, NewByteArray):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewByteArray(host_env, static_cast<jsize>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, NewObjectArray):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewObjectArray(
+              host_env, static_cast<jsize>(cpu.ReadX(1)),
+              reinterpret_cast<jclass>(cpu.ReadX(2)),
+              reinterpret_cast<jobject>(cpu.ReadX(3)))));
+      return true;
+    case offsetof(JNINativeInterface, GetObjectArrayElement):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->GetObjectArrayElement(
+              host_env, reinterpret_cast<jobjectArray>(cpu.ReadX(1)),
+              static_cast<jsize>(cpu.ReadX(2)))));
+      return true;
+    case offsetof(JNINativeInterface, SetObjectArrayElement):
+      env_->functions->SetObjectArrayElement(
+          host_env, reinterpret_cast<jobjectArray>(cpu.ReadX(1)),
+          static_cast<jsize>(cpu.ReadX(2)),
+          reinterpret_cast<jobject>(cpu.ReadX(3)));
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, NewBooleanArray):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewBooleanArray(
+              host_env, static_cast<jsize>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, NewCharArray):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewCharArray(
+              host_env, static_cast<jsize>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, NewShortArray):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewShortArray(
+              host_env, static_cast<jsize>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, NewIntArray):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewIntArray(
+              host_env, static_cast<jsize>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, NewLongArray):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewLongArray(
+              host_env, static_cast<jsize>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, NewFloatArray):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewFloatArray(
+              host_env, static_cast<jsize>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, NewDoubleArray):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewDoubleArray(
+              host_env, static_cast<jsize>(cpu.ReadX(1)))));
+      return true;
+    JNI_GET_REGION(GetBooleanArrayRegion, jbooleanArray, jboolean*);
+    JNI_GET_REGION(GetCharArrayRegion, jcharArray, jchar*);
+    JNI_GET_REGION(GetShortArrayRegion, jshortArray, jshort*);
+    JNI_GET_REGION(GetIntArrayRegion, jintArray, jint*);
+    JNI_GET_REGION(GetLongArrayRegion, jlongArray, jlong*);
+    JNI_GET_REGION(GetFloatArrayRegion, jfloatArray, jfloat*);
+    JNI_GET_REGION(GetDoubleArrayRegion, jdoubleArray, jdouble*);
+    JNI_SET_REGION(SetBooleanArrayRegion, jbooleanArray,
+                   const jboolean*);
+    JNI_SET_REGION(SetCharArrayRegion, jcharArray, const jchar*);
+    JNI_SET_REGION(SetShortArrayRegion, jshortArray, const jshort*);
+    JNI_SET_REGION(SetIntArrayRegion, jintArray, const jint*);
+    JNI_SET_REGION(SetLongArrayRegion, jlongArray, const jlong*);
+    JNI_SET_REGION(SetFloatArrayRegion, jfloatArray, const jfloat*);
+    JNI_SET_REGION(SetDoubleArrayRegion, jdoubleArray, const jdouble*);
+    case offsetof(JNINativeInterface, GetStringCritical): {
+      const jstring string =
+          reinterpret_cast<jstring>(cpu.ReadX(1));
+      const jchar* host_chars =
+          env_->functions->GetStringCritical(
+              host_env, string, reinterpret_cast<jboolean*>(cpu.ReadX(2)));
+      if (host_chars == nullptr) {
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      const size_t bytes =
+          static_cast<size_t>(env_->functions->GetStringLength(host_env, string)) *
+          sizeof(jchar);
+      cpu.SetReturnValue(COPY_STRING_TO_GUEST(
+          host_chars, bytes, BorrowedStringKind::kCriticalChars, cpu.ReadX(1)));
+      return true;
+    }
+    case offsetof(JNINativeInterface, ReleaseStringCritical): {
+      auto borrowed = borrowed_strings_.find(cpu.ReadX(2));
+      if (borrowed != borrowed_strings_.end() &&
+          borrowed->second.kind == BorrowedStringKind::kCriticalChars) {
+        env_->functions->ReleaseStringCritical(
+            host_env, reinterpret_cast<jstring>(borrowed->second.object),
+            reinterpret_cast<const jchar*>(borrowed->second.host));
+        runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
+                                         error);
+        borrowed_strings_.erase(borrowed);
+      }
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    case offsetof(JNINativeInterface, NewWeakGlobalRef):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewWeakGlobalRef(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, DeleteWeakGlobalRef):
+      env_->functions->DeleteWeakGlobalRef(
+          host_env, reinterpret_cast<jweak>(cpu.ReadX(1)));
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, NewDirectByteBuffer):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->NewDirectByteBuffer(
+              host_env, reinterpret_cast<void*>(cpu.ReadX(1)),
+              static_cast<jlong>(cpu.ReadX(2)))));
+      return true;
+    case offsetof(JNINativeInterface, GetDirectBufferAddress):
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          env_->functions->GetDirectBufferAddress(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, GetDirectBufferCapacity):
+      cpu.SetReturnValue(static_cast<uint64_t>(
+          env_->functions->GetDirectBufferCapacity(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, GetObjectRefType):
+      cpu.SetReturnValue(static_cast<uint64_t>(
+          env_->functions->GetObjectRefType(
+              host_env, reinterpret_cast<jobject>(cpu.ReadX(1)))));
+      return true;
+    case offsetof(JNINativeInterface, GetByteArrayRegion):
+      env_->functions->GetByteArrayRegion(
+          host_env, reinterpret_cast<jbyteArray>(cpu.ReadX(1)),
+          static_cast<jsize>(cpu.ReadX(2)), static_cast<jsize>(cpu.ReadX(3)),
+          reinterpret_cast<jbyte*>(cpu.ReadX(4)));
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, SetByteArrayRegion):
+      env_->functions->SetByteArrayRegion(
+          host_env, reinterpret_cast<jbyteArray>(cpu.ReadX(1)),
+          static_cast<jsize>(cpu.ReadX(2)), static_cast<jsize>(cpu.ReadX(3)),
+          reinterpret_cast<const jbyte*>(cpu.ReadX(4)));
+      cpu.SetReturnValue(0);
+      return true;
+    case offsetof(JNINativeInterface, GetStaticMethodID): {
+      const char* name = reinterpret_cast<const char*>(cpu.ReadX(2));
+      const char* signature = reinterpret_cast<const char*>(cpu.ReadX(3));
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(env_->functions->GetStaticMethodID(
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)), name, signature)));
+      return true;
+    }
+    case offsetof(JNINativeInterface, RegisterNatives):
+      cpu.SetReturnValue(RegisterGuestNatives(cpu, error));
+      return true;
+    case offsetof(JNINativeInterface, UnregisterNatives):
+      cpu.SetReturnValue(env_->functions->UnregisterNatives(
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1))));
+      return true;
+    case offsetof(JNINativeInterface, MonitorEnter):
+      cpu.SetReturnValue(env_->functions->MonitorEnter(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1))));
+      return true;
+    case offsetof(JNINativeInterface, MonitorExit):
+      cpu.SetReturnValue(env_->functions->MonitorExit(
+          host_env, reinterpret_cast<jobject>(cpu.ReadX(1))));
+      return true;
+    case offsetof(JNINativeInterface, GetJavaVM):
+      if (!runtime_->address_space().WriteU64(cpu.ReadX(1),
+                                               runtime_->guest_java_vm())) {
+        if (error != nullptr) *error = "nativevm: GetJavaVM output fault";
+        return false;
+      }
+      cpu.SetReturnValue(0);
+      return true;
+    default:
+      if (error != nullptr) *error = "nativevm: unsupported JNI function slot";
+      return false;
+  }
+#undef COPY_STRING_TO_GUEST
+#undef JNI_GET_FIELD_INT
+#undef JNI_GET_REGION
+#undef JNI_SET_FIELD
+#undef JNI_SET_REGION
+}
+
+bool GuestNativeJniRuntime::DispatchJavaVm(size_t offset,
+                                            nativevm::A64Cpu& cpu,
+                                            std::string* error) {
+  switch (offset) {
+    case offsetof(JNIInvokeInterface, DestroyJavaVM):
+      cpu.SetReturnValue(JNI_OK);
+      return true;
+    case offsetof(JNIInvokeInterface, AttachCurrentThread):
+    case offsetof(JNIInvokeInterface, AttachCurrentThreadAsDaemon): {
+      const uint64_t output = cpu.ReadX(1);
+      if (output == 0 ||
+          !runtime_->address_space().WriteU64(
+              output, runtime_->AttachCurrentGuestThread())) {
+        if (error != nullptr) *error = "nativevm: AttachCurrentThread fault";
+        return false;
+      }
+      cpu.SetReturnValue(JNI_OK);
+      return true;
+    }
+    case offsetof(JNIInvokeInterface, DetachCurrentThread):
+      cpu.SetReturnValue(runtime_->DetachCurrentGuestThread());
+      return true;
+    case offsetof(JNIInvokeInterface, GetEnv): {
+      const uint64_t output = cpu.ReadX(1);
+      if (output == 0) {
+        if (error != nullptr) *error = "nativevm: GetEnv output fault";
+        return false;
+      }
+      if (!runtime_->CurrentGuestThreadAttached()) {
+        cpu.SetReturnValue(JNI_EDETACHED);
+        return true;
+      }
+      if (!runtime_->address_space().WriteU64(
+              output, runtime_->CurrentGuestJniEnv())) {
+        if (error != nullptr) *error = "nativevm: GetEnv output fault";
+        return false;
+      }
+      cpu.SetReturnValue(JNI_OK);
+      return true;
+    }
+    default:
+      if (error != nullptr) *error = "nativevm: unsupported JavaVM function slot";
+      return false;
+  }
+}
+
+bool GuestNativeJniRuntime::ReadMethodArguments(
+    nativevm::A64Cpu& cpu, const VMethod& method, CallStyle style,
+    uint64_t va_list, std::vector<jvalue>* arguments, std::string* error) {
+  arguments->assign(method.param_types.size(), jvalue{});
+  uint64_t stack = cpu.ReadX(31);
+  int gp_index = style == CallStyle::kNonvirtual ? 4 : 3;
+  int fp_index = 0;
+  uint64_t gr_top = 0;
+  uint64_t vr_top = 0;
+  int32_t gr_offs = 0;
+  int32_t vr_offs = 0;
+  if (va_list != 0) {
+    if (!runtime_->address_space().ReadU64(va_list, &stack) ||
+        !runtime_->address_space().ReadU64(va_list + 8, &gr_top) ||
+        !runtime_->address_space().ReadU64(va_list + 16, &vr_top) ||
+        !runtime_->address_space().ReadU32(
+            va_list + 24, reinterpret_cast<uint32_t*>(&gr_offs)) ||
+        !runtime_->address_space().ReadU32(
+            va_list + 28, reinterpret_cast<uint32_t*>(&vr_offs))) {
+      if (error != nullptr) *error = "nativevm: Guest va_list fault";
+      return false;
+    }
+  }
+
+  auto next_gp = [&](uint64_t* value) {
+    if (va_list != 0) {
+      if (gr_offs >= 0) {
+        if (!runtime_->address_space().ReadU64(stack, value)) return false;
+        stack += 8;
+      } else {
+        if (!runtime_->address_space().ReadU64(
+                gr_top + static_cast<uint64_t>(gr_offs), value)) {
+          return false;
+        }
+        gr_offs += 8;
+      }
+      return true;
+    }
+    if (gp_index < 8) {
+      *value = cpu.ReadX(gp_index++);
+      return true;
+    }
+    if (!runtime_->address_space().ReadU64(stack, value)) return false;
+    stack += 8;
+    return true;
+  };
+  auto next_fp = [&](uint64_t* value) {
+    if (va_list != 0) {
+      if (vr_offs >= 0) {
+        if (!runtime_->address_space().ReadU64(stack, value)) return false;
+        stack += 8;
+      } else {
+        if (!runtime_->address_space().ReadU64(
+                vr_top + static_cast<uint64_t>(vr_offs), value)) {
+          return false;
+        }
+        vr_offs += 16;
+      }
+      return true;
+    }
+    if (fp_index < 8) {
+      std::memcpy(value, cpu.context().vector[fp_index], sizeof(*value));
+      ++fp_index;
+      return true;
+    }
+    if (!runtime_->address_space().ReadU64(stack, value)) return false;
+    stack += 8;
+    return true;
+  };
+
+  for (size_t index = 0; index < method.param_types.size(); ++index) {
+    const std::string& type = method.param_types[index];
+    const char kind = type.empty() ? 'V' : type[0];
+    uint64_t raw = 0;
+    if (kind == 'F' || kind == 'D') {
+      if (!next_fp(&raw)) {
+        if (error != nullptr) *error = "nativevm: Guest JNI argument fault";
+        return false;
+      }
+      if (kind == 'F') {
+        double promoted = 0.0;
+        std::memcpy(&promoted, &raw, sizeof(promoted));
+        (*arguments)[index].f = static_cast<jfloat>(promoted);
+      } else {
+        std::memcpy(&(*arguments)[index].d, &raw, sizeof(raw));
+      }
+    } else {
+      if (!next_gp(&raw)) {
+        if (error != nullptr) *error = "nativevm: Guest JNI argument fault";
+        return false;
+      }
+      switch (kind) {
+        case 'J':
+          (*arguments)[index].j = static_cast<jlong>(raw);
+          break;
+        case 'L':
+        case '[':
+          (*arguments)[index].l = reinterpret_cast<jobject>(raw);
+          break;
+        default:
+          (*arguments)[index].i = static_cast<jint>(raw);
+          break;
+      }
+    }
+  }
+  return true;
+}
+
+bool GuestNativeJniRuntime::InvokeMethod(
+    CallStyle style, char return_type, uint64_t object, uint64_t clazz,
+    VMethod* method, const std::vector<jvalue>& arguments,
+    nativevm::A64Cpu& cpu) {
+  const jvalue* values = arguments.empty() ? nullptr : arguments.data();
+  auto* table = env_->functions;
+  auto set_integer = [&](auto value) {
+    cpu.SetReturnValue(static_cast<uint64_t>(value));
+    return true;
+  };
+  auto set_object = [&](jobject value) {
+    cpu.SetReturnValue(reinterpret_cast<uint64_t>(value));
+    return true;
+  };
+  const jclass klass = reinterpret_cast<jclass>(clazz);
+  const jobject receiver = reinterpret_cast<jobject>(object);
+  const jmethodID method_id = reinterpret_cast<jmethodID>(method);
+
+  switch (style) {
+    case CallStyle::kNewObject:
+      return set_object(table->NewObjectA(env_, klass, method_id, values));
+    case CallStyle::kVirtual:
+      switch (return_type) {
+        case 'L':
+          return set_object(table->CallObjectMethodA(
+              env_, receiver, method_id, values));
+        case 'Z':
+          return set_integer(table->CallBooleanMethodA(
+              env_, receiver, method_id, values));
+        case 'B':
+          return set_integer(
+              table->CallByteMethodA(env_, receiver, method_id, values));
+        case 'C':
+          return set_integer(
+              table->CallCharMethodA(env_, receiver, method_id, values));
+        case 'S':
+          return set_integer(
+              table->CallShortMethodA(env_, receiver, method_id, values));
+        case 'I':
+          return set_integer(
+              table->CallIntMethodA(env_, receiver, method_id, values));
+        case 'J':
+          return set_integer(
+              table->CallLongMethodA(env_, receiver, method_id, values));
+        case 'F':
+          cpu.SetFloatReturn(
+              table->CallFloatMethodA(env_, receiver, method_id, values));
+          return true;
+        case 'D':
+          cpu.SetDoubleReturn(
+              table->CallDoubleMethodA(env_, receiver, method_id, values));
+          return true;
+        default:
+          table->CallVoidMethodA(env_, receiver, method_id, values);
+          cpu.SetReturnValue(0);
+          return true;
+      }
+    case CallStyle::kNonvirtual:
+      switch (return_type) {
+        case 'L':
+          return set_object(table->CallNonvirtualObjectMethodA(
+              env_, receiver, klass, method_id, values));
+        case 'Z':
+          return set_integer(table->CallNonvirtualBooleanMethodA(
+              env_, receiver, klass, method_id, values));
+        case 'B':
+          return set_integer(table->CallNonvirtualByteMethodA(
+              env_, receiver, klass, method_id, values));
+        case 'C':
+          return set_integer(table->CallNonvirtualCharMethodA(
+              env_, receiver, klass, method_id, values));
+        case 'S':
+          return set_integer(table->CallNonvirtualShortMethodA(
+              env_, receiver, klass, method_id, values));
+        case 'I':
+          return set_integer(table->CallNonvirtualIntMethodA(
+              env_, receiver, klass, method_id, values));
+        case 'J':
+          return set_integer(table->CallNonvirtualLongMethodA(
+              env_, receiver, klass, method_id, values));
+        case 'F':
+          cpu.SetFloatReturn(table->CallNonvirtualFloatMethodA(
+              env_, receiver, klass, method_id, values));
+          return true;
+        case 'D':
+          cpu.SetDoubleReturn(table->CallNonvirtualDoubleMethodA(
+              env_, receiver, klass, method_id, values));
+          return true;
+        default:
+          table->CallNonvirtualVoidMethodA(env_, receiver, klass, method_id,
+                                          values);
+          cpu.SetReturnValue(0);
+          return true;
+      }
+    case CallStyle::kStatic:
+      switch (return_type) {
+        case 'L':
+          return set_object(
+              table->CallStaticObjectMethodA(env_, klass, method_id, values));
+        case 'Z':
+          return set_integer(table->CallStaticBooleanMethodA(
+              env_, klass, method_id, values));
+        case 'B':
+          return set_integer(
+              table->CallStaticByteMethodA(env_, klass, method_id, values));
+        case 'C':
+          return set_integer(
+              table->CallStaticCharMethodA(env_, klass, method_id, values));
+        case 'S':
+          return set_integer(
+              table->CallStaticShortMethodA(env_, klass, method_id, values));
+        case 'I':
+          return set_integer(
+              table->CallStaticIntMethodA(env_, klass, method_id, values));
+        case 'J':
+          return set_integer(
+              table->CallStaticLongMethodA(env_, klass, method_id, values));
+        case 'F':
+          cpu.SetFloatReturn(
+              table->CallStaticFloatMethodA(env_, klass, method_id, values));
+          return true;
+        case 'D':
+          cpu.SetDoubleReturn(
+              table->CallStaticDoubleMethodA(env_, klass, method_id, values));
+          return true;
+        default:
+          table->CallStaticVoidMethodA(env_, klass, method_id, values);
+          cpu.SetReturnValue(0);
+          return true;
+      }
+  }
+  return false;
+}
+
+bool GuestNativeJniRuntime::DispatchMethodCall(size_t offset,
+                                                nativevm::A64Cpu& cpu,
+                                                std::string* error) {
+  struct Slot {
+    size_t varargs;
+    size_t va;
+    size_t array;
+    CallStyle style;
+    char return_type;
+  };
+  static const Slot slots[] = {
+      {offsetof(JNINativeInterface, NewObject),
+       offsetof(JNINativeInterface, NewObjectV),
+       offsetof(JNINativeInterface, NewObjectA), CallStyle::kNewObject, 'L'},
+      {offsetof(JNINativeInterface, CallObjectMethod),
+       offsetof(JNINativeInterface, CallObjectMethodV),
+       offsetof(JNINativeInterface, CallObjectMethodA), CallStyle::kVirtual,
+       'L'},
+      {offsetof(JNINativeInterface, CallBooleanMethod),
+       offsetof(JNINativeInterface, CallBooleanMethodV),
+       offsetof(JNINativeInterface, CallBooleanMethodA), CallStyle::kVirtual,
+       'Z'},
+      {offsetof(JNINativeInterface, CallByteMethod),
+       offsetof(JNINativeInterface, CallByteMethodV),
+       offsetof(JNINativeInterface, CallByteMethodA), CallStyle::kVirtual,
+       'B'},
+      {offsetof(JNINativeInterface, CallCharMethod),
+       offsetof(JNINativeInterface, CallCharMethodV),
+       offsetof(JNINativeInterface, CallCharMethodA), CallStyle::kVirtual,
+       'C'},
+      {offsetof(JNINativeInterface, CallShortMethod),
+       offsetof(JNINativeInterface, CallShortMethodV),
+       offsetof(JNINativeInterface, CallShortMethodA), CallStyle::kVirtual,
+       'S'},
+      {offsetof(JNINativeInterface, CallIntMethod),
+       offsetof(JNINativeInterface, CallIntMethodV),
+       offsetof(JNINativeInterface, CallIntMethodA), CallStyle::kVirtual, 'I'},
+      {offsetof(JNINativeInterface, CallLongMethod),
+       offsetof(JNINativeInterface, CallLongMethodV),
+       offsetof(JNINativeInterface, CallLongMethodA), CallStyle::kVirtual,
+       'J'},
+      {offsetof(JNINativeInterface, CallFloatMethod),
+       offsetof(JNINativeInterface, CallFloatMethodV),
+       offsetof(JNINativeInterface, CallFloatMethodA), CallStyle::kVirtual,
+       'F'},
+      {offsetof(JNINativeInterface, CallDoubleMethod),
+       offsetof(JNINativeInterface, CallDoubleMethodV),
+       offsetof(JNINativeInterface, CallDoubleMethodA), CallStyle::kVirtual,
+       'D'},
+      {offsetof(JNINativeInterface, CallVoidMethod),
+       offsetof(JNINativeInterface, CallVoidMethodV),
+       offsetof(JNINativeInterface, CallVoidMethodA), CallStyle::kVirtual,
+       'V'},
+      {offsetof(JNINativeInterface, CallNonvirtualObjectMethod),
+       offsetof(JNINativeInterface, CallNonvirtualObjectMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualObjectMethodA),
+       CallStyle::kNonvirtual, 'L'},
+      {offsetof(JNINativeInterface, CallNonvirtualBooleanMethod),
+       offsetof(JNINativeInterface, CallNonvirtualBooleanMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualBooleanMethodA),
+       CallStyle::kNonvirtual, 'Z'},
+      {offsetof(JNINativeInterface, CallNonvirtualByteMethod),
+       offsetof(JNINativeInterface, CallNonvirtualByteMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualByteMethodA),
+       CallStyle::kNonvirtual, 'B'},
+      {offsetof(JNINativeInterface, CallNonvirtualCharMethod),
+       offsetof(JNINativeInterface, CallNonvirtualCharMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualCharMethodA),
+       CallStyle::kNonvirtual, 'C'},
+      {offsetof(JNINativeInterface, CallNonvirtualShortMethod),
+       offsetof(JNINativeInterface, CallNonvirtualShortMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualShortMethodA),
+       CallStyle::kNonvirtual, 'S'},
+      {offsetof(JNINativeInterface, CallNonvirtualIntMethod),
+       offsetof(JNINativeInterface, CallNonvirtualIntMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualIntMethodA),
+       CallStyle::kNonvirtual, 'I'},
+      {offsetof(JNINativeInterface, CallNonvirtualLongMethod),
+       offsetof(JNINativeInterface, CallNonvirtualLongMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualLongMethodA),
+       CallStyle::kNonvirtual, 'J'},
+      {offsetof(JNINativeInterface, CallNonvirtualFloatMethod),
+       offsetof(JNINativeInterface, CallNonvirtualFloatMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualFloatMethodA),
+       CallStyle::kNonvirtual, 'F'},
+      {offsetof(JNINativeInterface, CallNonvirtualDoubleMethod),
+       offsetof(JNINativeInterface, CallNonvirtualDoubleMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualDoubleMethodA),
+       CallStyle::kNonvirtual, 'D'},
+      {offsetof(JNINativeInterface, CallNonvirtualVoidMethod),
+       offsetof(JNINativeInterface, CallNonvirtualVoidMethodV),
+       offsetof(JNINativeInterface, CallNonvirtualVoidMethodA),
+       CallStyle::kNonvirtual, 'V'},
+      {offsetof(JNINativeInterface, CallStaticObjectMethod),
+       offsetof(JNINativeInterface, CallStaticObjectMethodV),
+       offsetof(JNINativeInterface, CallStaticObjectMethodA),
+       CallStyle::kStatic, 'L'},
+      {offsetof(JNINativeInterface, CallStaticBooleanMethod),
+       offsetof(JNINativeInterface, CallStaticBooleanMethodV),
+       offsetof(JNINativeInterface, CallStaticBooleanMethodA),
+       CallStyle::kStatic, 'Z'},
+      {offsetof(JNINativeInterface, CallStaticByteMethod),
+       offsetof(JNINativeInterface, CallStaticByteMethodV),
+       offsetof(JNINativeInterface, CallStaticByteMethodA),
+       CallStyle::kStatic, 'B'},
+      {offsetof(JNINativeInterface, CallStaticCharMethod),
+       offsetof(JNINativeInterface, CallStaticCharMethodV),
+       offsetof(JNINativeInterface, CallStaticCharMethodA),
+       CallStyle::kStatic, 'C'},
+      {offsetof(JNINativeInterface, CallStaticShortMethod),
+       offsetof(JNINativeInterface, CallStaticShortMethodV),
+       offsetof(JNINativeInterface, CallStaticShortMethodA),
+       CallStyle::kStatic, 'S'},
+      {offsetof(JNINativeInterface, CallStaticIntMethod),
+       offsetof(JNINativeInterface, CallStaticIntMethodV),
+       offsetof(JNINativeInterface, CallStaticIntMethodA),
+       CallStyle::kStatic, 'I'},
+      {offsetof(JNINativeInterface, CallStaticLongMethod),
+       offsetof(JNINativeInterface, CallStaticLongMethodV),
+       offsetof(JNINativeInterface, CallStaticLongMethodA),
+       CallStyle::kStatic, 'J'},
+      {offsetof(JNINativeInterface, CallStaticFloatMethod),
+       offsetof(JNINativeInterface, CallStaticFloatMethodV),
+       offsetof(JNINativeInterface, CallStaticFloatMethodA),
+       CallStyle::kStatic, 'F'},
+      {offsetof(JNINativeInterface, CallStaticDoubleMethod),
+       offsetof(JNINativeInterface, CallStaticDoubleMethodV),
+       offsetof(JNINativeInterface, CallStaticDoubleMethodA),
+       CallStyle::kStatic, 'D'},
+      {offsetof(JNINativeInterface, CallStaticVoidMethod),
+       offsetof(JNINativeInterface, CallStaticVoidMethodV),
+       offsetof(JNINativeInterface, CallStaticVoidMethodA),
+       CallStyle::kStatic, 'V'},
+  };
+
+  for (const Slot& slot : slots) {
+    if (offset != slot.varargs && offset != slot.va &&
+        offset != slot.array) {
+      continue;
+    }
+    const int method_register =
+        slot.style == CallStyle::kNonvirtual ? 3 : 2;
+    VMethod* method = reinterpret_cast<VMethod*>(
+        cpu.ReadX(method_register));
+    if (method == nullptr) {
+      if (error != nullptr) *error = "nativevm: null JNI method ID";
+      return false;
+    }
+    std::vector<jvalue> arguments;
+    if (offset == slot.array) {
+      arguments.resize(method->param_types.size(), jvalue{});
+      const uint64_t address =
+          cpu.ReadX(slot.style == CallStyle::kNonvirtual ? 4 : 3);
+      for (size_t index = 0; index < arguments.size(); ++index) {
+        uint64_t raw = 0;
+        if (!runtime_->address_space().ReadU64(
+                address + index * sizeof(jvalue), &raw)) {
+          if (error != nullptr) *error = "nativevm: Guest jvalue array fault";
+          return false;
+        }
+        arguments[index].j = static_cast<jlong>(raw);
+      }
+    } else {
+      const uint64_t va_list =
+          offset == slot.va
+              ? cpu.ReadX(slot.style == CallStyle::kNonvirtual ? 4 : 3)
+              : 0;
+      if (!ReadMethodArguments(cpu, *method, slot.style, va_list, &arguments,
+                               error)) {
+        return false;
+      }
+    }
+    return InvokeMethod(
+        slot.style, slot.return_type,
+        slot.style == CallStyle::kStatic ? 0 : cpu.ReadX(1),
+        slot.style == CallStyle::kStatic ? cpu.ReadX(1)
+                                          : cpu.ReadX(2),
+        method, arguments, cpu);
+  }
+  return false;
+}
+
+int32_t GuestNativeJniRuntime::RegisterGuestNatives(nativevm::A64Cpu& cpu,
+                                                    std::string* error) {
+  VClass* klass = reinterpret_cast<VClass*>(
+      DecodeJObject(env_, reinterpret_cast<jobject>(cpu.ReadX(1))));
+  if (klass == nullptr) {
+    if (error != nullptr) *error = "nativevm: RegisterNatives null class";
+    return JNI_ERR;
+  }
+  const uint64_t methods = cpu.ReadX(2);
+  const int32_t count = static_cast<int32_t>(cpu.ReadX(3));
+  for (int32_t index = 0; index < count; ++index) {
+    const uint64_t entry = methods + static_cast<uint64_t>(index) * 24;
+    uint64_t name_address = 0;
+    uint64_t signature_address = 0;
+    uint64_t fn_address = 0;
+    if (!runtime_->address_space().ReadU64(entry, &name_address) ||
+        !runtime_->address_space().ReadU64(entry + 8, &signature_address) ||
+        !runtime_->address_space().ReadU64(entry + 16, &fn_address)) {
+      if (error != nullptr) *error = "nativevm: RegisterNatives table fault";
+      return JNI_ERR;
+    }
+    const std::string name = GuestString(name_address);
+    const std::string signature = GuestString(signature_address);
+    VMethod* method = FindMethod(klass, name, signature, true);
+    if (method == nullptr) {
+      method = FindMethod(klass, name, signature, false);
+    }
+    if (method == nullptr || fn_address == 0) {
+      env_->Warn("RegisterNatives: guest method not found " + name + signature);
+      if (error != nullptr) {
+        *error = "nativevm: RegisterNatives method not found " + name + signature;
+      }
+      return JNI_ERR;
+    }
+    method->guest_native_pc = fn_address;
+    method->guest_native_generation = 1;
+  }
+  return JNI_OK;
+}
+
+nativevm::NativeLoadResult GuestNativeJniRuntime::Load(
+    const std::vector<uint8_t>& elf, const std::string& guest_path) {
+  nativevm::NativeLoadResult result;
+  if (runtime_ == nullptr) {
+    result.error = "nativevm: JNI runtime not initialized";
+    return result;
+  }
+  return runtime_->Load(elf, guest_path, true, true);
+}
+
+nativevm::NativeCallResult GuestNativeJniRuntime::CallJniOnLoad() {
+  if (runtime_ == nullptr) {
+    nativevm::NativeCallResult result;
+    result.error = "nativevm: JNI runtime not initialized";
+    return result;
+  }
+  nativevm::GuestSymbol symbol;
+  if (!runtime_->FindExport("JNI_OnLoad", &symbol)) {
+    nativevm::NativeCallResult result;
+    result.ok = true;
+    result.value = 0;
+    return result;
+  }
+  return runtime_->CallJniOnLoad();
+}
+
+bool GuestNativeJniRuntime::BindDirectSymbol(VMethod* method) {
+  if (runtime_ == nullptr || method == nullptr || method->declaring == nullptr) {
+    return false;
+  }
+  std::string class_name = method->declaring->descriptor;
+  if (!class_name.empty() && class_name.front() == 'L') class_name.erase(class_name.begin());
+  if (!class_name.empty() && class_name.back() == ';') class_name.pop_back();
+  std::string symbol = "Java_";
+  for (char c : class_name) {
+    if (c == '/') {
+      symbol.push_back('_');
+    } else if (c == '_') {
+      symbol += "_1";
+    } else if (c == '$') {
+      symbol += "_0";
+    } else {
+      symbol.push_back(c);
+    }
+  }
+  symbol.push_back('_');
+  for (char c : method->name) {
+    if (c == '_') {
+      symbol += "_1";
+    } else if (c == '$') {
+      symbol += "_0";
+    } else {
+      symbol.push_back(c);
+    }
+  }
+  nativevm::GuestSymbol guest;
+  if (!runtime_->FindExport(symbol, &guest)) return false;
+  method->guest_native_pc = guest.address;
+  method->guest_native_generation = guest.module.value;
+  return true;
+}
+
+bool GuestNativeJniRuntime::BindDirectSymbols(VClass* klass) {
+  if (klass == nullptr) return false;
+  bool bound = false;
+  for (auto* list : {&klass->direct_methods, &klass->virtual_methods}) {
+    for (VMethod& method : *list) {
+      if ((method.access_flags & 0x100u) != 0 && method.guest_native_pc == 0) {
+        bound = BindDirectSymbol(&method) || bound;
+      }
+    }
+  }
+  return bound;
+}
+
+nativevm::NativeCallResult GuestNativeJniRuntime::CallNative(
+    VMethod* method, const std::vector<uint64_t>& arguments) {
+  if (runtime_ == nullptr || method == nullptr || method->guest_native_pc == 0) {
+    nativevm::NativeCallResult result;
+    result.error = "nativevm: native method has no guest binding";
+    return result;
+  }
+  return runtime_->CallAddress(method->guest_native_pc, arguments);
+}
+
+}  // namespace dexvm::jni

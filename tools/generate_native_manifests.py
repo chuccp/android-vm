@@ -77,7 +77,7 @@ def jni_offsets(
     lines = [
         "#include <cstddef>",
         "#include <cstdio>",
-        '#include "jni/jni_env.h"',
+        '#include "guest_jni/jni_env.h"',
         "int main() {",
         '  std::printf("{\\"env\\":{");',
     ]
@@ -499,7 +499,7 @@ def main() -> int:
     device = args.device if args.device is not None else first_device(adb_path())
 
     env_slots, vm_slots = parse_jni_interface(
-        root / "app/src/main/cpp/jni/jni_env.h"
+        root / "app/src/main/cpp/guest_jni/jni_env.h"
     )
     if (len(env_slots), len(vm_slots)) != (233, 8):
         raise SystemExit(

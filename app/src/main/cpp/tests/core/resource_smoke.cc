@@ -30,7 +30,7 @@
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
-#include "session/session.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -63,9 +63,9 @@ using dexvm::runtime::VMethod;
 using dexvm::runtime::VMState;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VString;
-using dexvm::session::ManifestInfo;
-using dexvm::session::ProviderEntry;
-using dexvm::session::XmlResEvent;
+using dexvm::apk::ManifestInfo;
+using dexvm::apk::ProviderEntry;
+using dexvm::apk::XmlResEvent;
 
 std::u16string ToU16(const std::string& s) { return std::u16string(s.begin(), s.end()); }
 
@@ -231,7 +231,7 @@ int main(int argc, char** argv) {
   std::string err;
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
 
-  auto app_session = dexvm::session::Session::Open(fixture_apk, &err);
+  auto app_session = dexvm::apk::Session::Open(fixture_apk, &err);
   CHECK(app_session != nullptr && !app_session->dex_blobs().empty(), "open resource fixture APK");
   if (app_session == nullptr) {
     std::printf("  error: %s\n", err.c_str());
@@ -251,7 +251,7 @@ int main(int argc, char** argv) {
     CHECK(pp.meta_data.size() == 1 && pp.meta_data[0].name == "android.support.FILE_PROVIDER_PATHS",
           "entry PathsProbe meta FILE_PROVIDER_PATHS");
     if (!pp.meta_data.empty()) {
-      CHECK(pp.meta_data[0].type == dexvm::session::MetaEntry::Type::kResource &&
+      CHECK(pp.meta_data[0].type == dexvm::apk::MetaEntry::Type::kResource &&
                 pp.meta_data[0].num != 0,
             "meta resource id != 0（android:resource 投影）");
     }
@@ -260,19 +260,19 @@ int main(int argc, char** argv) {
   }
 
   // ---- 2) resources.arsc 缝（C++ 直断言）----
-  int32_t rid = dexvm::session::LookupResourceId(fixture_apk, "com.dexvm.rtest", "xml",
+  int32_t rid = dexvm::apk::LookupResourceId(fixture_apk, "com.dexvm.rtest", "xml",
                                                  "file_paths");
   CHECK(rid != 0, "LookupResourceId(xml/file_paths) != 0");
   {
     std::string entry;
     std::vector<uint8_t> bytes;
     std::string rerr;
-    CHECK(dexvm::session::ReadResourceFile(fixture_apk, static_cast<uint32_t>(rid), &entry, &bytes,
+    CHECK(dexvm::apk::ReadResourceFile(fixture_apk, static_cast<uint32_t>(rid), &entry, &bytes,
                                            &rerr),
           "ReadResourceFile(resId)");
     CHECK(entry == "res/xml/file_paths.xml", "entry path = res/xml/file_paths.xml");
     std::vector<XmlResEvent> events;
-    CHECK(dexvm::session::ParseResourceXml(bytes, &events, &rerr), "ParseResourceXml(AXML)");
+    CHECK(dexvm::apk::ParseResourceXml(bytes, &events, &rerr), "ParseResourceXml(AXML)");
     size_t starts = 0;
     for (const auto& e : events) {
       if (e.type == XmlResEvent::kStartTag) starts++;
@@ -289,15 +289,15 @@ int main(int argc, char** argv) {
     }
     CHECK(attrs_ok, "cache-path name/path 属性解析");
     // getIdentifier 语义源对账（package/type/entry -> resId）
-    CHECK(dexvm::session::LookupResourceId(fixture_apk, "", "xml", "file_paths") == rid,
+    CHECK(dexvm::apk::LookupResourceId(fixture_apk, "", "xml", "file_paths") == rid,
           "LookupResourceId 空包名回落同 resId");
-    CHECK(dexvm::session::LookupResourceId(fixture_apk, "com.dexvm.rtest", "xml", "nope") == 0,
+    CHECK(dexvm::apk::LookupResourceId(fixture_apk, "com.dexvm.rtest", "xml", "nope") == 0,
           "LookupResourceId 未命中 == 0");
   }
 
   // ---- boot + app dex 装载 ----
   {
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {

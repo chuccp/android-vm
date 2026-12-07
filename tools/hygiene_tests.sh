@@ -93,8 +93,8 @@ mkdir -p "$OUT"
 SOURCES=(
   "$CPP"/core/*.cc
   "$CPP/memory/heap.cc"
-  "$CPP/session/session.cc"
-  "$CPP/session/class_loader.cc"
+  "$CPP/apk_resources/session.cc"
+  "$CPP/classpath/loader_registry.cc"
   "$CPP"/dex/dex_file.cc
   "$CPP"/dex/dex_verify.cc
   "$CPP"/dex/leb128.cc

@@ -5,6 +5,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -53,6 +56,43 @@ final class ApkCatalog {
             return importStream(in, display);
         } catch (Throwable t) {
             return new ImportResult(null, "导入失败: " + t);
+        }
+    }
+
+    ImportResult replaceFromFile(File source, File target) {
+        if (source == null || !source.isFile()) {
+            return new ImportResult(null, "替换失败: 文件不存在");
+        }
+        if (target == null || !target.isFile()) {
+            return new ImportResult(null, "替换失败: 目标文件不存在");
+        }
+        Path temporary = null;
+        try {
+            temporary = Files.createTempFile(appsDir().toPath(), ".replace-", ".tmp");
+            try (InputStream in = new java.io.FileInputStream(source);
+                 OutputStream out = Files.newOutputStream(temporary)) {
+                byte[] buffer = new byte[64 * 1024];
+                int count;
+                while ((count = in.read(buffer)) > 0) out.write(buffer, 0, count);
+            }
+            try {
+                Files.move(temporary, target.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                Files.move(temporary, target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+            return new ImportResult(target, "已替换 " + target.getName());
+        } catch (Throwable error) {
+            return new ImportResult(null, "替换失败: " + error);
+        } finally {
+            if (temporary != null) {
+                try {
+                    Files.deleteIfExists(temporary);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 

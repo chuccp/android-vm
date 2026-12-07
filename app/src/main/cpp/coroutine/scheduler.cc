@@ -5,7 +5,7 @@
 #include <cstdlib>
 #include <utility>
 
-#include "core/builtins.h"  // M4.4 VM scheduler 接线（GuestSchedOps POD 面）
+#include "coroutine/scheduler_ops.h"
 
 namespace dexvm::coroutine {
 
@@ -477,7 +477,7 @@ GuestTask* Scheduler::CurrentTaskLocked() const {
 }  // namespace dexvm::coroutine
 
 // ---- M4.4 VM scheduler 接线（GuestTask/调度接线，docs 04 章 14.2/14.8）----
-// core/builtins.cc 的 Thread/Object/Unsafe 内建经 core/builtins.h GuestSchedOps
+// core/builtins.cc 的 Thread/Object/Unsafe 内建经 coroutine/scheduler_ops.h
 // 调入本实现（Spawn/WaitGen/Wake/Yield 面）。链入本 TU 的二进制
 // （thread_wait 冒烟、设备 dexvm_coroutine）调 InstallVmSchedBackend 装载；
 // 不链 coroutine/ 的既有宿主测试脚本零改（VM 侧自动退化旧单流）。

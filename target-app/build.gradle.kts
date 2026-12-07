@@ -41,6 +41,28 @@ android {
     }
 }
 
+val generatedNdkJniLibs = layout.buildDirectory.dir("generated/ndkJniLibs").get().asFile
+android.sourceSets.getByName("main").jniLibs.srcDir(generatedNdkJniLibs)
+
+val copyNdkCxxShared = tasks.register<Copy>("copyNdkCxxShared") {
+    val ndk = androidComponents.sdkComponents.ndkDirectory.get().asFile
+    val prebuilt = ndk.resolve("toolchains/llvm/prebuilt")
+        .listFiles()
+        ?.firstOrNull { it.isDirectory }
+        ?: error("NDK prebuilt toolchain not found")
+    into(generatedNdkJniLibs)
+    from(prebuilt.resolve("sysroot/usr/lib/aarch64-linux-android/libc++_shared.so")) {
+        into("arm64-v8a")
+    }
+    from(prebuilt.resolve("sysroot/usr/lib/x86_64-linux-android/libc++_shared.so")) {
+        into("x86_64")
+    }
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(copyNdkCxxShared)
+}
+
 dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.0.4")
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")

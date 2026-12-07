@@ -511,6 +511,12 @@ std::string
 GuestSyscallDispatcher::HostPath(const std::string &guest_path) const {
   std::string path = guest_path;
   if (!path_data_root_.empty() && !path_package_name_.empty()) {
+    if (path == "/tmp" || path.rfind("/tmp/", 0) == 0) {
+      const std::string tmp = path_data_root_ + "/cache/tmp";
+      ::mkdir((path_data_root_ + "/cache").c_str(), 0700);
+      ::mkdir(tmp.c_str(), 0700);
+      return path == "/tmp" ? tmp : tmp + path.substr(4);
+    }
     for (const std::string &alias : {"/data/data/" + path_package_name_,
                                      "/data/user/0/" + path_package_name_}) {
       if (path == alias) {
@@ -532,6 +538,13 @@ GuestSyscallDispatcher::HostPath(const std::string &guest_path) const {
         return path_data_root_ + "/external" +
                path.substr(external_prefix.size());
       }
+    }
+  }
+  const size_t apps = path_data_root_.find("/files/apps/");
+  if (apps != std::string::npos) {
+    const std::string host_root = path_data_root_.substr(0, apps);
+    if (path == host_root || path.rfind(host_root + "/", 0) == 0) {
+      return "/.dexvm-denied-host-path";
     }
   }
   if (path.rfind("/sdcard/", 0) == 0) {

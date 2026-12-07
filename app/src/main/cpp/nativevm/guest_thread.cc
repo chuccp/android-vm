@@ -245,6 +245,7 @@ GuestThread* GuestThreadManager::CreateThread(
   GuestThread* raw = thread.get();
   raw->carrier_id_ = next_carrier_id_++;
   raw->SetJniEnv(reinterpret_cast<uint64_t>(jni_env));
+  raw->SetJniAttached(main);
   raw->SetName(main ? "main" : "guest-" + std::to_string(tid));
   raw->cpu().SetBoundaryCheck(boundary_check_);
   raw->cpu().SetFaultHandler(fault_handler_);

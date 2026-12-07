@@ -3,6 +3,7 @@
 #include "core/framework_app_common.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 // ---- android.app.ActivityThread ----
 
@@ -334,27 +335,13 @@ Value ActGetLocalClassName(VMState& state, VObject* self, const Value* args, siz
 // Application.registerComponentCallbacks / unregisterComponentCallbacks
 // （AOSP Application.mComponentCallbacks；当前 VM 无配置变更/低内存事件源，
 // 注册表保留，事件分发后置）。
-namespace {
-std::map<VObject*, std::vector<VObject*>> g_component_callbacks;
-// IntentFilter 值面（action/category 列表；广播派发源后置）
-std::map<VObject*, std::vector<std::string>> g_filter_actions;
-std::map<VObject*, std::vector<std::string>> g_filter_categories;
-}
-
-// 新 VM 引导复位（跨会话不留旧堆回调指针）
-void ResetComponentCallbacks() {
-  g_component_callbacks.clear();
-  g_filter_actions.clear();
-  g_filter_categories.clear();
-}
-
 Value IntentFilterInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  g_filter_actions[self].clear();
-  g_filter_categories[self].clear();
+  state.guest.intent_filter_actions[self].clear();
+  state.guest.intent_filter_categories[self].clear();
   if (n >= 1 && args[0].ref != nullptr) {
-    g_filter_actions[self].push_back(static_cast<VString*>(args[0].ref)->ToModifiedUtf8());
+    state.guest.intent_filter_actions[self].push_back(static_cast<VString*>(args[0].ref)->ToModifiedUtf8());
   }
   return Value{};
 }
@@ -363,7 +350,7 @@ Value IntentFilterAddAction(VMState& state, VObject* self, const Value* args, si
   (void)state;
   *ok = true;
   if (n >= 1 && args[0].ref != nullptr) {
-    g_filter_actions[self].push_back(static_cast<VString*>(args[0].ref)->ToModifiedUtf8());
+    state.guest.intent_filter_actions[self].push_back(static_cast<VString*>(args[0].ref)->ToModifiedUtf8());
   }
   return Value{};
 }
@@ -373,7 +360,7 @@ Value IntentFilterAddCategory(VMState& state, VObject* self, const Value* args, 
   (void)state;
   *ok = true;
   if (n >= 1 && args[0].ref != nullptr) {
-    g_filter_categories[self].push_back(static_cast<VString*>(args[0].ref)->ToModifiedUtf8());
+    state.guest.intent_filter_categories[self].push_back(static_cast<VString*>(args[0].ref)->ToModifiedUtf8());
   }
   return Value{};
 }
@@ -385,7 +372,7 @@ Value IntentFilterCountActions(VMState& state, VObject* self, const Value* args,
   (void)n;
   *ok = true;
   Value r{};
-  r.i = static_cast<int32_t>(g_filter_actions[self].size());
+  r.i = static_cast<int32_t>(state.guest.intent_filter_actions[self].size());
   return r;
 }
 
@@ -394,7 +381,7 @@ Value IntentFilterGetAction(VMState& state, VObject* self, const Value* args, si
   *ok = true;
   Value r{};
   if (n < 1) return r;
-  auto& list = g_filter_actions[self];
+  auto& list = state.guest.intent_filter_actions[self];
   int32_t i = args[0].i;
   if (i >= 0 && i < static_cast<int32_t>(list.size())) {
     std::u16string u16(list[i].begin(), list[i].end());
@@ -409,7 +396,7 @@ Value IntentFilterHasAction(VMState& state, VObject* self, const Value* args, si
   Value r{};
   if (n < 1 || args[0].ref == nullptr) return r;
   std::string want = static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
-  for (const auto& a : g_filter_actions[self]) {
+  for (const auto& a : state.guest.intent_filter_actions[self]) {
     if (a == want) {
       r.i = 1;
       break;
@@ -426,7 +413,7 @@ Value AppRegisterComponentCallbacks(VMState& state, VObject* self, const Value* 
     *ok = false;
     return Value{};
   }
-  g_component_callbacks[self].push_back(reinterpret_cast<VObject*>(args[0].ref));
+  state.guest.component_callbacks[self].push_back(reinterpret_cast<VObject*>(args[0].ref));
   return Value{};
 }
 
@@ -435,7 +422,7 @@ Value AppUnregisterComponentCallbacks(VMState& state, VObject* self, const Value
   (void)state;
   *ok = true;
   if (n < 1 || args[0].ref == nullptr) return Value{};
-  auto& list = g_component_callbacks[self];
+  auto& list = state.guest.component_callbacks[self];
   for (auto it = list.begin(); it != list.end(); ++it) {
     if (*it == reinterpret_cast<VObject*>(args[0].ref)) {
       list.erase(it);

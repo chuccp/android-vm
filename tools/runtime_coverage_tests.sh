@@ -31,8 +31,8 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \
-  "$CPP/session/session.cc" \
-  "$CPP/session/class_loader.cc" \
+  "$CPP/apk_resources/session.cc" \
+  "$CPP/classpath/loader_registry.cc" \
   "$CPP/framework/lifecycle_driver.cc" \
   "$CPP"/dex/*.cc \
   "$CPP/tests/core/builtin_manifest_smoke.cc" \
@@ -127,7 +127,8 @@ for cls in samples:
     if cls not in defined:
         failures.append('MISSING sample ' + cls)
 
-# 派生排除集（单一事实源 builtin_classes.def）零泄漏（前缀规则 name / name$…）
+# 派生排除集（单一事实源 builtin_classes.def）零泄漏。嵌套类是独立类型，
+# 只有 manifest 显式列出时才排除。
 excluded = []
 for line in open(manifest_path):
     m = re.match(r'^DEXVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("([^"]+)"\)', line.strip())
@@ -140,13 +141,8 @@ if len(excluded) != len(set(excluded)):
 if not excluded:
     failures.append('empty derived exclusion set from builtin_classes.def')
 
-leaked = []
-for cls in defined:
-    for name in excluded:
-        prefix = 'L' + name.replace('.', '/')
-        if cls == prefix + ';' or cls.startswith(prefix + '$'):
-            leaked.append(cls)
-            break
+excluded_descriptors = {'L' + name.replace('.', '/') + ';' for name in excluded}
+leaked = sorted(defined & excluded_descriptors)
 
 if leaked:
     failures.append('LEAKED derived-exclusion classes: ' + ', '.join(sorted(set(leaked))))

@@ -64,7 +64,7 @@ val runtimeAndroidClasses = layout.buildDirectory.dir("runtime-android-classes")
 // ---- 单一事实源：core/builtin_classes.def（X 宏内建类清单）----
 // 废除 allowlist（runtime-components runtimeClasses）/ excluded 表单
 // （builtin-excluded.txt / jre-excluded.txt）后，内建类集唯一权威表达。
-// 打包排除集由此自动派生（前缀规则 name / name$… 覆盖内部类）；C++ 注册面
+// 打包排除集由此自动派生（精确类名；嵌套类只有显式列入时才排除）；C++ 注册面
 // （core/builtins.cc、core/framework_builtins.cc）与 tools/runtime_coverage_tests.sh
 // 同源读取（「内建注册集 == 派生集」一致性断言，防再犯核心）。
 val builtinClassesDef =
@@ -200,16 +200,10 @@ val externalPackagePrefixes = runtimeComponentSpecs.flatMap {
     readStringList(it, "externalClasses")
 }.distinct()
 
-fun classFilePatterns(prefixes: Iterable<String>): List<String> =
-    prefixes.flatMap { prefix ->
-        val path = prefix.replace('.', '/')
-        listOf("$path.class", "$path\$*.class")
-    }
-
 fun pathPatterns(prefixes: Iterable<String>): List<String> =
     prefixes.map { it.replace('.', '/') + "/**" }
 
-// §31.4 排除集过滤（belt-and-braces：派生集前缀规则覆盖内部类，防误打包）。
+// §31.4 排除集过滤。嵌套类是独立类型：只有显式列入 manifest 时才排除。
 val activeExclusionPatterns: List<String> =
     derivedExclusionClasses.map { it.replace('.', '/') + ".class" }
 
@@ -607,9 +601,7 @@ abstract class DexRuntimeLibraryTask : DefaultTask() {
                     val packagedExcluded =
                         archive.entries().asSequence()
                             .map { it.name }
-                            .filter { entry ->
-                                excludedClassEntries.contains(entry)
-                            }
+                            .filter { excludedClassEntries.contains(it) }
                             .toList()
                     check(packagedExcluded.isEmpty()) {
                         "Derived-exclusion classes were packaged into ${jar.name}: " +

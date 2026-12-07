@@ -8,9 +8,10 @@
 // AOSP 语义下 MessageDigest 就是 native（Conscrypt/BoringSSL）承接；这里同口径：
 // 摘要算法（RFC 1321 / FIPS 180-1 / FIPS 180-4）在 libdexvm 内用 C++ 实现，
 // lib Java 侧只保留 SPI 形状，engineUpdate/engineDigest 直调本桥。
-#include "core/builtins_internal.h"
+#include "core/builtins_api/common.h"
+#include "core/builtins_api/builtins.h"
 #include "core/framework_builtins.h"
-#include "core/framework_builtins_internal.h"
+#include "core/framework_api/os.h"
 #include "core/intrinsic.h"
 #include "core/vm_types.h"
 
@@ -20,6 +21,7 @@
 #include <unordered_map>
 
 namespace dexvm::runtime {
+using namespace object_access;
 
 namespace {
 

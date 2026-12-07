@@ -1,6 +1,6 @@
 // M3 阶段 1（收官迁移轮）：target-app 考卷（34 fixture 类）在 VM 里执行。
 // boot classpath = runtime.dex（runtime-libs 流水线产物）；
-// app loader = target-app-debug.apk（session::Session + LoaderState，BaseDexClassLoader
+// app loader = target-app-debug.apk（apk::Session + LoaderState，BaseDexClassLoader
 // 语义：parent=boot；docs 03 章 8.5/10.3、14 章 28.1）。
 // 分发契约（target-app/README）：没有 in-APK 注册表——按 (owner 描述符
 // Lcom/coke/target/<Class>;, 方法名, JVM 签名) 选择 fixture 方法并断言其返回的
@@ -24,8 +24,8 @@
 #include "core/framework_builtins.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
-#include "session/class_loader.h"
-#include "session/session.h"
+#include "classpath/loader_registry.h"
+#include "apk_resources/session.h"
 
 namespace {
 
@@ -244,7 +244,7 @@ int main(int argc, char** argv) {
   // ---- boot classpath：runtime.dex（Session::Open 单 .dex → AddBootDexFile）----
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
   {
-    auto boot = dexvm::session::Session::Open(runtime_dex, &err);
+    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) {
       std::printf("  error: %s\n", err.c_str());
@@ -264,11 +264,11 @@ int main(int argc, char** argv) {
     std::printf("boot dex files: %zu (runtime.dex)\n", boot->dex_blobs().size());
   }
 
-  // ---- app loader：target-app APK（session::Session + LoaderState；BaseDexClassLoader
+  // ---- app loader：target-app APK（apk::Session + LoaderState；BaseDexClassLoader
   // 语义 parent=boot = loaders().default_app()）→ AddAppDexFile/DefineClass 绑定 loader ----
   VObject* app_loader = nullptr;
   {
-    auto app = dexvm::session::Session::Open(target_apk, &err);
+    auto app = dexvm::apk::Session::Open(target_apk, &err);
     CHECK(app != nullptr && !app->dex_blobs().empty(), "open target-app-debug.apk");
     if (app == nullptr) {
       std::printf("  error: %s\n", err.c_str());

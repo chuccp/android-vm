@@ -4,6 +4,7 @@
 
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -130,6 +131,10 @@ void Heap::Pin(void* obj) {
     if (p == obj) return;
   }
   pinned_.push_back(obj);
+}
+
+void Heap::Unpin(void* obj) {
+  pinned_.erase(std::remove(pinned_.begin(), pinned_.end(), obj), pinned_.end());
 }
 
 void Heap::NoteGcRun(size_t freed_bytes) {

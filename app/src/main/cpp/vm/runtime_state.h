@@ -1,0 +1,137 @@
+#pragma once
+
+#include <cstdint>
+#include <array>
+#include <map>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "render_contract/draw_model.h"
+
+namespace dexvm::runtime {
+
+struct VObject;
+struct ObjHeader;
+
+struct ClickEntry {
+  VObject* view = nullptr;
+  VObject* listener = nullptr;
+  VObject* long_listener = nullptr;
+  std::vector<ObjHeader*> text_watchers;
+  uint32_t object_id = 0;
+  uint64_t seen_gen = 0;
+};
+
+struct PopupRef {
+  uint32_t token = 0;
+  VObject* popup = nullptr;
+  VObject* anchor = nullptr;
+};
+
+struct GuestServiceBinding {
+  VObject* connection = nullptr;
+  VObject* binder = nullptr;
+  VObject* intent = nullptr;
+};
+
+struct GuestServiceRecord {
+  VObject* instance = nullptr;
+  int32_t next_start_id = 1;
+  int32_t last_start_id = 0;
+  int32_t start_count = 0;
+  int32_t bind_count = 0;
+  bool started = false;
+  bool dispatch_depth = false;
+  bool rebind_pending = false;
+  bool foreground = false;
+  int32_t foreground_id = 0;
+  VObject* foreground_notification = nullptr;
+  std::vector<GuestServiceBinding> bindings;
+  VObject* last_bind_intent = nullptr;
+  VObject* last_binder = nullptr;
+};
+
+// Heap-bound side tables owned by one VMState. This object must die with the
+// heap that produced its VObject pointers.
+struct GuestVmState {
+  std::map<std::string, GuestServiceRecord> service_records;
+  std::map<VObject*, VObject*> context_themes;
+  std::map<VObject*, VObject*> view_overlays;
+  std::map<VObject*, ObjHeader*> touch_delegates;
+  std::map<VObject*, ObjHeader*> touch_listeners;
+  std::map<VObject*, std::vector<VObject*>> component_callbacks;
+  std::map<VObject*, std::vector<std::string>> intent_filter_actions;
+  std::map<VObject*, std::vector<std::string>> intent_filter_categories;
+  std::map<VObject*, std::pair<int32_t, int32_t>> view_min_sizes;
+  std::map<VObject*, VObject*> fragment_manager_by_activity;
+  std::map<VObject*, VObject*> fragment_manager_host;
+  std::map<VObject*, std::vector<VObject*>> fragment_lists;
+  std::map<VObject*, std::vector<VObject*>> fragment_transactions;
+  std::map<VObject*, std::vector<VObject*>> added_content_views;
+  std::map<VObject*, VObject*> layout_inflaters;
+  std::unordered_map<ObjHeader*, ObjHeader*> window_callback;
+  std::unordered_map<ObjHeader*, VObject*> decor_by_window;
+  std::unordered_map<ObjHeader*, VObject*> content_by_window;
+  std::map<VObject*, std::vector<render::DrawCommand>> view_draws;
+  std::vector<VObject*> loopers;
+  std::map<VObject*, VObject*> thread_looper;
+  VObject* main_thread = nullptr;
+  bool pumping = false;
+  VObject* message_pool = nullptr;
+  int32_t message_pool_size = 0;
+  size_t idle_handler_runs = 0;
+  std::map<std::string, VObject*> provider_instances;
+  VObject* content_resolver = nullptr;
+  std::map<VObject*, VObject*> view_tree_observers;
+  std::set<VObject*> layout_requested_views;
+  bool layout_requested = false;
+  bool window_focused = false;
+  bool view_attached = false;
+  std::map<VObject*, int> view_selected;
+  std::map<VObject*, int> view_activated;
+  std::map<VObject*, float> view_rotation;
+  std::map<VObject*, ObjHeader*> view_content_description;
+  std::map<VObject*, int32_t> view_background_resource;
+  std::map<VObject*, ObjHeader*> view_background_drawable;
+  std::map<VObject*, int32_t> view_background_tint;
+  std::map<VObject*, int32_t> view_text_style;
+  std::map<VObject*, std::string> view_font_family;
+  std::map<VObject*, bool> view_focusable;
+  std::map<VObject*, bool> view_focused;
+  std::map<VObject*, std::array<int32_t, 4>> view_next_focus;
+  std::map<VObject*, ObjHeader*> view_focus_listener;
+  std::map<VObject*, float> view_scale_x;
+  std::map<VObject*, float> view_scale_y;
+  std::map<VObject*, float> view_elevation;
+  std::map<VObject*, float> view_translation_z;
+  std::map<VObject*, bool> view_include_font_padding;
+  std::map<VObject*, float> view_line_spacing_extra;
+  std::map<VObject*, float> view_line_spacing_multiplier;
+  std::map<VObject*, float> view_letter_spacing;
+  std::map<VObject*, bool> view_clip_children;
+  std::map<VObject*, bool> view_clip_to_padding;
+  std::map<VObject*, bool> view_enabled;
+  std::map<VObject*, bool> view_fits_system_windows;
+  std::map<VObject*, int> view_important_for_accessibility;
+  std::map<VObject*, int> view_accessibility_live_region;
+  std::map<VObject*, VObject*> view_insets_listener;
+  std::map<VObject*, VObject*> view_animation;
+  std::map<VObject*, VObject*> view_layout_animation;
+  std::map<VObject*, VObject*> view_layout_transition;
+  std::unordered_map<VObject*, ClickEntry> click_entries;
+  uint64_t click_generation = 0;
+  std::vector<PopupRef> popup_refs;
+  uint32_t next_popup_token = 1;
+  VObject* focused_view = nullptr;
+  VObject* notification_manager = nullptr;
+  VObject* audio_manager = nullptr;
+  VObject* telephony_manager = nullptr;
+  VObject* sensor_manager = nullptr;
+  VObject* input_method_manager = nullptr;
+  VObject* display_metrics_fallback = nullptr;
+};
+
+}  // namespace dexvm::runtime
