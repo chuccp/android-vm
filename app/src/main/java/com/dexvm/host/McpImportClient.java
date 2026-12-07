@@ -22,7 +22,7 @@ import java.nio.charset.StandardCharsets;
  *
  * The UI is not allowed to copy an APK directly into the catalog: selecting a
  * document produces a temporary upload, which is sent to the device-local MCP
- * HTTP endpoint and installed through the {@code install_apk} tool.
+ * HTTP endpoint and installed through the {@code install_app} tool.
  */
 final class McpImportClient {
     private static final String BASE_URL = "http://127.0.0.1:" + McpHttpServer.PORT;
@@ -88,10 +88,10 @@ final class McpImportClient {
                     .put("id", 2)
                     .put("method", "tools/call")
                     .put("params", new JSONObject()
-                            .put("name", "install_apk")
+                            .put("name", "install_app")
                             .put("arguments", new JSONObject()
                                     .put("upload_id", uploadId)
-                                    .put("launch", false)));
+                                    .put("replace", true)));
             JSONObject result = postMcp(install).getJSONObject("result");
             if (result.optBoolean("isError", false)) {
                 throw new IllegalStateException(toolText(result));

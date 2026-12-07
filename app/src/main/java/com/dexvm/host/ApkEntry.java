@@ -7,6 +7,11 @@ import java.io.File;
 final class ApkEntry {
     final File apk;
     String label;
+    String packageName = "";
+    String versionName = "";
+    long versionCode;
+    String processName = "";
+    int uid;
     Drawable icon;
 
     ApkEntry(File apk) {

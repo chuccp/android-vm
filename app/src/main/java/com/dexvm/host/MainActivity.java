@@ -48,9 +48,6 @@ import java.util.Locale;
  * 生命周期、首帧和常驻会话链路。
  */
 public class MainActivity extends Activity {
-    public static final String ACTION_MCP_LAUNCH = "com.dexvm.host.mcp.LAUNCH_APK";
-    public static final String EXTRA_MCP_APK_NAME = "mcp_apk_name";
-
     private static final String TAG = "DexVmExam";
     private static final String TAG_OPEN = "DexVmOpen";
     private static final int REQ_IMPORT = 7001;
@@ -104,6 +101,10 @@ public class MainActivity extends Activity {
     private String hostErrorText = "";
     private boolean guestAvailable = false;
     private String activeApkPath;
+    private String activePackageName = "";
+    private String activeLabel = "";
+    private String activeVersionName = "";
+    private long activeVersionCode;
     private volatile boolean running = false;
     private Runnable progressPoll;
     // 常驻会话面（打开 app 后保持 VM 存活：增量帧 + 点击回灌）
@@ -129,6 +130,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        McpVmController.attach(this);
         try {
             startService(new Intent(this, McpServerService.class));
         } catch (Throwable error) {
@@ -173,6 +175,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        McpVmController.detach(this);
         stopProgressPoll();
         stopSessionPoll();
         PopupMenuBridge.dismissAll();
@@ -524,6 +527,89 @@ public class MainActivity extends Activity {
         refreshApps();
     }
 
+    // =====================================================================
+    // Device-local ADB-equivalent MCP surface (called on the main thread)
+    // =====================================================================
+
+    boolean mcpIsRunning() {
+        return running;
+    }
+
+    boolean mcpIsSessionMode() {
+        return sessionMode;
+    }
+
+    boolean mcpGuestAvailable() {
+        return guestAvailable;
+    }
+
+    String mcpActiveApkPath() {
+        return activeApkPath;
+    }
+
+    String mcpActivePackageName() {
+        ensureActiveApkMetadata();
+        return activePackageName;
+    }
+
+    String mcpActiveLabel() {
+        ensureActiveApkMetadata();
+        return activeLabel;
+    }
+
+    String mcpActiveVersionName() {
+        ensureActiveApkMetadata();
+        return activeVersionName;
+    }
+
+    long mcpActiveVersionCode() {
+        ensureActiveApkMetadata();
+        return activeVersionCode;
+    }
+
+    int mcpGuestWidth() {
+        return guestWinW;
+    }
+
+    int mcpGuestHeight() {
+        return guestWinH;
+    }
+
+    View mcpGuestRoot() {
+        return sessionRootView;
+    }
+
+    UiBridgeMaterializer mcpMaterializer() {
+        return sessionMaterializer;
+    }
+
+    ApkCatalog mcpCatalog() {
+        return apkCatalog;
+    }
+
+    void mcpLaunchApk(String filename) {
+        File apk = new File(apkCatalog.appsDir(), new File(filename).getName());
+        if (!apk.isFile()) throw new IllegalArgumentException("APK not found: " + filename);
+        if (running) throw new IllegalStateException("another VM app session is running");
+        openGuestApp(apkCatalog.entry(apk));
+    }
+
+    void mcpStopSession() {
+        if (running) requestSessionExit();
+    }
+
+    private void ensureActiveApkMetadata() {
+        if (activePackageName != null && !activePackageName.isEmpty()) return;
+        if (activeApkPath == null || activeApkPath.isEmpty()) return;
+        File file = new File(activeApkPath);
+        if (!file.isFile()) return;
+        ApkEntry entry = apkCatalog.entry(file);
+        activePackageName = entry.packageName;
+        activeLabel = entry.label;
+        activeVersionName = entry.versionName;
+        activeVersionCode = entry.versionCode;
+    }
+
     private void enterGuestFullscreen() {
         if (runningHeaderView != null) runningHeaderView.setVisibility(View.GONE);
         if (guestActionBar != null) guestActionBar.setVisibility(View.GONE);
@@ -598,6 +684,10 @@ public class MainActivity extends Activity {
         sessionExitRequested = false;
         startingWindowApplied = false;
         guestLandscape = false;
+        activePackageName = "";
+        activeLabel = "";
+        activeVersionName = "";
+        activeVersionCode = 0;
         lastGuestViewportW = 0;
         lastGuestViewportH = 0;
     }
@@ -791,6 +881,10 @@ public class MainActivity extends Activity {
         }
         final String apkPath = app.apk.getAbsolutePath();
         activeApkPath = apkPath;
+        activePackageName = app.packageName;
+        activeLabel = app.label;
+        activeVersionName = app.versionName;
+        activeVersionCode = app.versionCode;
         final String label = app.label;
         guestSlot.removeAllViews();
         lastGuestViewportW = 0;
@@ -1296,10 +1390,6 @@ public class MainActivity extends Activity {
 
     private void handleIntent(Intent intent) {
         if (intent == null) return;
-        if (ACTION_MCP_LAUNCH.equals(intent.getAction())) {
-            launchFromMcp(intent.getStringExtra(EXTRA_MCP_APK_NAME));
-            return;
-        }
         if (intent.getBooleanExtra("run_tls_selftest", false)) {
             String host = intent.getStringExtra("tls_host");
             runTlsSelfTest(host == null || host.isEmpty() ? "example.com" : host);
@@ -1307,17 +1397,6 @@ public class MainActivity extends Activity {
         }
         boolean zhihuAuto = intent.getBooleanExtra("run_exam", false);
         if (zhihuAuto) runExam();
-    }
-
-    private void launchFromMcp(String requestedName) {
-        if (requestedName == null || requestedName.isEmpty()) {
-            return;
-        }
-        File apk = new File(apkCatalog.appsDir(), new File(requestedName).getName());
-        if (!apk.isFile()) {
-            return;
-        }
-        openGuestApp(apkCatalog.entry(apk));
     }
 
     /** 知乎 M3 考卷：优先已导入的 zhihu apk；兼容旧 files/zhihu.apk。 */

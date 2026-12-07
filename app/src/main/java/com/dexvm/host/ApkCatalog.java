@@ -99,6 +99,12 @@ final class ApkCatalog {
             if (info != null && info.applicationInfo != null) {
                 info.applicationInfo.sourceDir = apk.getAbsolutePath();
                 info.applicationInfo.publicSourceDir = apk.getAbsolutePath();
+                entry.packageName = info.packageName == null ? "" : info.packageName;
+                entry.versionName = info.versionName == null ? "" : info.versionName;
+                entry.versionCode = info.getLongVersionCode();
+                entry.processName = info.applicationInfo.processName == null
+                        ? entry.packageName : info.applicationInfo.processName;
+                entry.uid = info.applicationInfo.uid;
                 CharSequence label = manager.getApplicationLabel(info.applicationInfo);
                 if (label != null && label.length() > 0) entry.label = label.toString();
                 try {
@@ -109,5 +115,14 @@ final class ApkCatalog {
         } catch (Throwable ignored) {
         }
         return entry;
+    }
+
+    ApkEntry findByPackage(String packageName) {
+        if (packageName == null || packageName.isEmpty()) return null;
+        for (ApkEntry entry : scan()) {
+            if (packageName.equals(entry.packageName)
+                    || packageName.equals(entry.processName)) return entry;
+        }
+        return null;
     }
 }

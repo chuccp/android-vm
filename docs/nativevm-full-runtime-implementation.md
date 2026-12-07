@@ -1391,7 +1391,7 @@ tools/mcp_http_tests.ps1 -Apk target-app/build/outputs/apk/debug/target-app-debu
 IMPORTED_APK_DEVICE=emulator-5554 tools/imported_apk_tests.sh
 ```
 
-测试 APK 由 MCP `/upload`、`install_apk` 和 `launch_apk` 安装启动，必须进入
+测试 APK 由 MCP `/upload`、`install_app` 和 `launch_app` 安装启动，必须进入
 普通应用生命周期。超时日志至少包含最后 phase、JNI/syscall、Guest native
 thread 和 UI bridge revision。
 

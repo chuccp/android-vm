@@ -9,7 +9,7 @@ ELF、JNI、Framework 语义与 UI 状态；宿主再把 Guest View 树物化为
 
 ```text
 APK
-  -> 设备内 MCP /upload + install_apk
+  -> 设备内 MCP /upload + install_app
   -> 普通 Guest 应用会话
   -> Application / Provider / Activity 生命周期
   -> 自研 DEX VM + Guest Native Machine
@@ -43,7 +43,7 @@ JNI 与 JIT 的后续工作见
 | 能力 | 当前状态 | 关键证据 |
 | --- | --- | --- |
 | APK 导入 | ✅ | 文件选择器只提供源文件，上传、安装、列表和删除均走设备内 HTTP MCP |
-| 普通会话启动 | ✅ | `install_apk(launch=true)` / `launch_apk` 进入与普通 APK 相同的会话链 |
+| 普通会话启动 | ✅ | `install_app(launch=true)` / `launch_app` 进入与普通 APK 相同的会话链 |
 | 生命周期与首帧 | ✅ | `activity.onPostResume`、`firstFrame.present`、常驻 session pump |
 | Guest DEX | 🟡 主链可用 | 自研 ClassLinker、解释器、对象/堆/GC、JNI 与协程调度；完整 Java/Android 语义仍在扩展 |
 | Guest arm64 ELF | 🟡 主链可用 | 自研 loader/CPU/JNI 可运行 target fixture；完整 A64、syscall、Bionic 和 JIT 未完成 |
@@ -156,7 +156,7 @@ Guest Native/Bionic 的精确缺口和优先级见
 │  桌面 / 运行页 / 应用目录                                                                │
 │      │                                                                                   │
 │      ├─ 设备内 MCP：health / upload / initialize / tools/list / tools/call                │
-│      │    install_apk · list_apks · launch_apk · remove_apk                              │
+│      │    install_app · list_apps · launch_app · uninstall_app                           │
 │      │                                                                                   │
 │      └─ MainActivity / Session Controller                                                │
 │             │  JNI (NativeBridge)                                                        │
@@ -379,7 +379,7 @@ Guest 数据目录：
 
 从宿主界面点击「导入 APK」选择
 `target-app/build/outputs/apk/debug/target-app-debug.apk`。文件选择器只负责
-选取源文件；宿主随后调用设备内 MCP `/upload` 和 `install_apk`，不会直接把
+选取源文件；宿主随后调用设备内 MCP `/upload` 和 `install_app`，不会直接把
 文件复制到 Guest 应用目录。导入完成后点击应用目录中的测试 APK，进入普通
 生命周期、首帧和常驻会话链路。
 
@@ -405,9 +405,15 @@ tools/imported_apk_tests.sh  # 需要设备；独立构建 target-app 后通过 
 ### 8.4 MCP
 
 Debug 宿主在应用进程内启动 `127.0.0.1:18765/mcp` HTTP MCP 服务。
-使用 `adb forward` 暴露给开发机后，可以调用 `install_apk`、`list_apks`、
-`launch_apk` 和 `remove_apk`。宿主 UI 和自动化测试的 APK 导入也都统一走该服务。
-安装链路及 Codex 注册方式见
+MCP 直接控制 VM 自身，提供类似 ADB 的包安装/卸载、应用启动/停止、输入注入、
+截图、UI 树、属性、日志和设备状态。工具采用可读的语义化接口，例如
+`install_app`、`launch_app`、`input_tap`、`find_ui`、`tap_ui` 和 `screenshot`，
+调用方不需要模拟 ADB 命令行格式。使用 `adb forward` 暴露给开发机后，即可从
+Codex 完成“安装 → 启动 → 等待首帧 → UI 查询/点击 → 截图”的闭环。
+设备侧 MCP 回归可在安装 target-app 后追加 `-ExerciseUi`，验证启动、首帧、
+UI dump 和截图链路。
+宿主 UI 和自动化测试的 APK 导入仍统一走该服务。工具定义、坐标口径及 Codex
+注册方式见
 [MCP 文档](docs/mcp.md)。
 
 ---

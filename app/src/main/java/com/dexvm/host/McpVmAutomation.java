@@ -1,0 +1,615 @@
+package com.dexvm.host;
+
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.os.Build;
+import android.os.SystemClock;
+import android.util.Base64;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/** ADB-like operations implemented against the live VM session. */
+final class McpVmAutomation {
+    private McpVmAutomation() {
+    }
+
+    static JSONObject status() throws Exception {
+        return McpVmController.call(McpVmAutomation::statusOnMain);
+    }
+
+    static JSONObject screenshot(float scale) throws Exception {
+        return McpVmController.call(activity -> screenshotOnMain(activity, scale));
+    }
+
+    static JSONObject uiDump(String format, boolean includeInvisible) throws Exception {
+        return McpVmController.call(activity ->
+                uiDumpOnMain(activity, format, includeInvisible));
+    }
+
+    static JSONObject input(JSONObject args) throws Exception {
+        return McpVmController.call(activity -> inputOnMain(activity, args));
+    }
+
+    static JSONObject tapUi(JSONObject args) throws Exception {
+        return McpVmController.call(activity -> tapUiOnMain(activity, args));
+    }
+
+    static JSONObject findUi(JSONObject args) throws Exception {
+        return McpVmController.call(activity -> findUiOnMain(activity, args));
+    }
+
+    static JSONObject launch(String packageOrName) throws Exception {
+        return McpVmController.call(activity -> {
+            ApkCatalog catalog = activity.mcpCatalog();
+            ApkEntry entry = findPackageOrName(catalog, packageOrName);
+            if (entry == null) throw new IllegalArgumentException("package not found: " + packageOrName);
+            if (activity.mcpIsRunning()) {
+                JSONObject current = statusOnMain(activity);
+                JSONObject session = current.getJSONObject("session");
+                if (entry.apk.getName().equals(session.optString("apk", ""))) {
+                    return new JSONObject()
+                            .put("package", entry.packageName)
+                            .put("apk", entry.apk.getName())
+                            .put("launched", false)
+                            .put("already_running", true);
+                }
+                throw new IllegalStateException(
+                        "another VM app session is running: " + session.optString("package"));
+            }
+            activity.mcpLaunchApk(entry.apk.getName());
+            return new JSONObject()
+                    .put("package", entry.packageName)
+                    .put("apk", entry.apk.getName())
+                    .put("launched", true)
+                    .put("already_running", false);
+        });
+    }
+
+    static JSONObject stop(String packageOrName) throws Exception {
+        return McpVmController.call(activity -> {
+            JSONObject status = statusOnMain(activity);
+            JSONObject session = status.optJSONObject("session");
+            String active = session == null ? "" : session.optString("package", "");
+            String requested = packageOrName == null ? "" : packageOrName.trim();
+            if (!requested.isEmpty() && !requested.equals(active)
+                    && !requested.equals(session == null ? "" : session.optString("apk", ""))) {
+                throw new IllegalArgumentException("package is not running: " + requested);
+            }
+            boolean wasRunning = activity.mcpIsRunning();
+            activity.mcpStopSession();
+            return new JSONObject()
+                    .put("package", active)
+                    .put("was_running", wasRunning)
+                    .put("stop_requested", wasRunning);
+        });
+    }
+
+    static ApkEntry findPackageOrName(ApkCatalog catalog, String packageOrName) {
+        if (packageOrName == null || packageOrName.isEmpty()) return null;
+        ApkEntry byPackage = catalog.findByPackage(packageOrName);
+        if (byPackage != null) return byPackage;
+        String name = new File(packageOrName).getName();
+        if (!name.toLowerCase(Locale.ROOT).endsWith(".apk")) name += ".apk";
+        File apk = new File(catalog.appsDir(), name);
+        if (apk.isFile()) return catalog.entry(apk);
+        String lower = packageOrName.toLowerCase(Locale.ROOT);
+        for (ApkEntry entry : catalog.scan()) {
+            if (entry.label != null && entry.label.toLowerCase(Locale.ROOT).contains(lower)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    static JSONObject packageJson(ApkEntry entry, boolean active) {
+        JSONObject value = new JSONObject();
+        try {
+            value.put("name", entry.apk.getName())
+                    .put("label", entry.label)
+                    .put("package", entry.packageName)
+                    .put("process", entry.processName)
+                    .put("version_name", entry.versionName)
+                    .put("version_code", entry.versionCode)
+                    .put("uid", entry.uid)
+                    .put("path", entry.apk.getAbsolutePath())
+                    .put("size", entry.apk.length())
+                    .put("active", active);
+        } catch (Exception error) {
+            throw new IllegalStateException(error);
+        }
+        return value;
+    }
+
+    private static JSONObject statusOnMain(MainActivity activity) throws Exception {
+        String apkPath = activity.mcpActiveApkPath();
+        String packageName = activity.mcpActivePackageName();
+        String label = activity.mcpActiveLabel();
+        String versionName = activity.mcpActiveVersionName();
+        long versionCode = activity.mcpActiveVersionCode();
+        String apkName = "";
+        if (apkPath != null && !apkPath.isEmpty()) {
+            apkName = new File(apkPath).getName();
+        }
+        boolean nativeRunning;
+        try {
+            nativeRunning = NativeBridge.nativeSessionIsRunning();
+        } catch (Throwable ignored) {
+            nativeRunning = false;
+        }
+        String progress = NativeBridge.nativeGetRunProgress();
+        if (progress == null) progress = "";
+        if (progress.length() > 12_000) {
+            progress = progress.substring(progress.length() - 12_000);
+        }
+        return new JSONObject()
+                .put("device", new JSONObject()
+                        .put("manufacturer", Build.MANUFACTURER)
+                        .put("model", Build.MODEL)
+                        .put("release", Build.VERSION.RELEASE)
+                        .put("sdk", Build.VERSION.SDK_INT)
+                        .put("abi", Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "")
+                        .put("pid", android.os.Process.myPid())
+                        .put("vm_version", NativeBridge.nativeVmVersion()))
+                .put("session", new JSONObject()
+                        .put("running", activity.mcpIsRunning())
+                        .put("session_mode", activity.mcpIsSessionMode())
+                        .put("guest_available", activity.mcpGuestAvailable())
+                        .put("native_session", nativeRunning)
+                        .put("apk", apkName)
+                        .put("package", packageName)
+                        .put("label", label)
+                        .put("version_name", versionName)
+                        .put("version_code", versionCode)
+                        .put("width", activity.mcpGuestWidth())
+                        .put("height", activity.mcpGuestHeight())
+                        .put("progress", progress));
+    }
+
+    private static JSONObject screenshotOnMain(MainActivity activity, float scale)
+            throws Exception {
+        View root = activity.mcpGuestRoot();
+        int width;
+        int height;
+        boolean guest;
+        if (root != null) {
+            width = Math.max(1, activity.mcpGuestWidth());
+            height = Math.max(1, activity.mcpGuestHeight());
+            guest = true;
+        } else {
+            root = activity.getWindow().getDecorView();
+            width = Math.max(1, root.getWidth());
+            height = Math.max(1, root.getHeight());
+            guest = false;
+        }
+        if (root == null || width <= 0 || height <= 0) {
+            throw new IllegalStateException("VM display is not ready");
+        }
+        int outputWidth = Math.max(1, Math.round(width * scale));
+        int outputHeight = Math.max(1, Math.round(height * scale));
+        Bitmap bitmap = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        canvas.drawColor(0xFFFFFFFF);
+        canvas.scale(outputWidth / (float) width, outputHeight / (float) height);
+        root.draw(canvas);
+        ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, encoded)) {
+            bitmap.recycle();
+            throw new IllegalStateException("PNG encoding failed");
+        }
+        bitmap.recycle();
+        return new JSONObject()
+                .put("guest", guest)
+                .put("source_width", width)
+                .put("source_height", height)
+                .put("width", outputWidth)
+                .put("height", outputHeight)
+                .put("png_base64", Base64.encodeToString(encoded.toByteArray(), Base64.NO_WRAP));
+    }
+
+    private static JSONObject uiDumpOnMain(MainActivity activity, String format,
+                                           boolean includeInvisible) throws Exception {
+        UiBridgeMaterializer materializer = activity.mcpMaterializer();
+        if (materializer == null) throw new IllegalStateException("guest UI is not ready");
+        List<UiBridgeMaterializer.UiNodeSnapshot> nodes = materializer.snapshotNodes();
+        Map<Integer, UiBridgeMaterializer.UiNodeSnapshot> byId = new HashMap<>();
+        Set<Integer> ids = new HashSet<>();
+        for (UiBridgeMaterializer.UiNodeSnapshot node : nodes) {
+            byId.put(node.objectId, node);
+            ids.add(node.objectId);
+        }
+        List<Integer> roots = new ArrayList<>();
+        for (UiBridgeMaterializer.UiNodeSnapshot node : nodes) {
+            if (!ids.contains(node.parentId)) roots.add(node.objectId);
+        }
+        JSONArray array = new JSONArray();
+        for (UiBridgeMaterializer.UiNodeSnapshot node : nodes) {
+            if (!includeInvisible && !node.visible) continue;
+            JSONArray children = new JSONArray();
+            for (Integer child : node.children) if (byId.containsKey(child)) children.put(child);
+            array.put(nodeJson(node, children));
+        }
+        String activePackage = activity.mcpActivePackageName();
+        JSONObject result = new JSONObject()
+                .put("width", activity.mcpGuestWidth())
+                .put("height", activity.mcpGuestHeight())
+                .put("package", activePackage)
+                .put("node_count", array.length())
+                .put("nodes", array)
+                .put("roots", new JSONArray(roots));
+        if ("xml".equals(format)) result.put("xml", xmlDump(array, activePackage));
+        return result;
+    }
+
+    private static JSONObject nodeJson(UiBridgeMaterializer.UiNodeSnapshot node,
+                                       JSONArray children) throws Exception {
+        return new JSONObject()
+                .put("object_id", node.objectId)
+                .put("parent_id", node.parentId)
+                .put("view_id", node.guestViewId)
+                .put("class", simplifyClass(node.className))
+                .put("package_class", node.className)
+                .put("text", node.text)
+                .put("content_description", node.contentDescription)
+                .put("bounds", new JSONObject()
+                        .put("left", node.bounds.left)
+                        .put("top", node.bounds.top)
+                        .put("right", node.bounds.right)
+                        .put("bottom", node.bounds.bottom))
+                .put("bounds_string", node.bounds.toShortString())
+                .put("visible", node.visible)
+                .put("clickable", node.clickable)
+                .put("long_clickable", node.longClickable)
+                .put("focusable", node.focusable)
+                .put("focused", node.focused)
+                .put("enabled", node.enabled)
+                .put("checkable", node.checkable)
+                .put("checked", node.checked)
+                .put("selected", node.selected)
+                .put("children", children);
+    }
+
+    private static String simplifyClass(String className) {
+        if (className == null || className.isEmpty()) return "";
+        int dot = className.lastIndexOf('.');
+        return dot >= 0 ? className.substring(dot + 1) : className;
+    }
+
+    private static String xmlDump(JSONArray nodes, String packageName) {
+        StringBuilder out = new StringBuilder(4096);
+        out.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+                .append("<hierarchy rotation=\"0\">\n");
+        Map<Integer, JSONObject> byId = new HashMap<>();
+        List<JSONObject> ordered = new ArrayList<>();
+        for (int i = 0; i < nodes.length(); i++) {
+            JSONObject node = nodes.optJSONObject(i);
+            if (node == null) continue;
+            byId.put(node.optInt("object_id", 0), node);
+            ordered.add(node);
+        }
+        Set<Integer> appended = new HashSet<>();
+        int index = 0;
+        for (JSONObject node : ordered) {
+            int parent = node.optInt("parent_id", 0);
+            if (!byId.containsKey(parent)) {
+                index = appendXmlNode(out, node, byId, appended, packageName, 1, index);
+            }
+        }
+        out.append("</hierarchy>\n");
+        return out.toString();
+    }
+
+    private static int appendXmlNode(StringBuilder out, JSONObject node,
+                                     Map<Integer, JSONObject> byId, Set<Integer> appended,
+                                     String packageName, int depth, int index) {
+        int objectId = node.optInt("object_id", 0);
+        if (!appended.add(objectId)) return index;
+        StringBuilder indentBuilder = new StringBuilder(depth * 2);
+        for (int i = 0; i < depth; i++) indentBuilder.append("  ");
+        String indent = indentBuilder.toString();
+        String bounds = node.optString("bounds_string", "[0,0][0,0]");
+        out.append(indent).append("<node index=\"").append(index++)
+                .append("\" text=\"").append(xmlEscape(node.optString("text", "")))
+                .append("\" resource-id=\"").append(objectId)
+                .append("\" class=\"").append(xmlEscape(node.optString("class", "")))
+                .append("\" package=\"").append(xmlEscape(packageName))
+                .append("\" content-desc=\"")
+                .append(xmlEscape(node.optString("content_description", "")))
+                .append("\" checkable=\"").append(node.optBoolean("checkable", false))
+                .append("\" checked=\"")
+                .append(node.optBoolean("checked", false))
+                .append("\" clickable=\"").append(node.optBoolean("clickable", false))
+                .append("\" enabled=\"").append(node.optBoolean("enabled", true))
+                .append("\" focusable=\"").append(node.optBoolean("focusable", false))
+                .append("\" focused=\"").append(node.optBoolean("focused", false))
+                .append("\" long-clickable=\"")
+                .append(node.optBoolean("long_clickable", false))
+                .append("\" selected=\"").append(node.optBoolean("selected", false))
+                .append("\" bounds=\"").append(xmlEscape(bounds)).append("\">\n");
+        JSONArray children = node.optJSONArray("children");
+        if (children != null) {
+            for (int i = 0; i < children.length(); i++) {
+                JSONObject child = byId.get(children.optInt(i, 0));
+                if (child != null) {
+                    index = appendXmlNode(out, child, byId, appended,
+                            packageName, depth + 1, index);
+                }
+            }
+        }
+        out.append(indent).append("</node>\n");
+        return index;
+    }
+
+    private static String xmlEscape(String value) {
+        if (value == null) return "";
+        return value.replace("&", "&amp;")
+                .replace("\"", "&quot;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;");
+    }
+
+    private static JSONObject inputOnMain(MainActivity activity, JSONObject args)
+            throws Exception {
+        String action = args.optString("action", "").toLowerCase(Locale.ROOT);
+        if ("tap".equals(action)) {
+            int x = args.optInt("x", Integer.MIN_VALUE);
+            int y = args.optInt("y", Integer.MIN_VALUE);
+            long duration = Math.max(1, Math.min(60_000, args.optLong("duration_ms", 50)));
+            dispatchTap(activity, x, y, duration);
+            return new JSONObject().put("action", action).put("x", x).put("y", y)
+                    .put("duration_ms", duration).put("dispatched", true);
+        }
+        if ("swipe".equals(action)) {
+            int x1 = requiredInt(args, "x1");
+            int y1 = requiredInt(args, "y1");
+            int x2 = requiredInt(args, "x2");
+            int y2 = requiredInt(args, "y2");
+            int duration = Math.max(1, Math.min(60_000, args.optInt("duration_ms", 300)));
+            dispatchSwipe(activity, x1, y1, x2, y2, duration);
+            return new JSONObject().put("action", action)
+                    .put("x1", x1).put("y1", y1).put("x2", x2).put("y2", y2)
+                    .put("duration_ms", duration).put("dispatched", true);
+        }
+        if ("text".equals(action)) {
+            String text = args.optString("text", "").replace("%s", " ");
+            int objectId = args.optInt("object_id", 0);
+            boolean clear = args.optBoolean("clear", false);
+            String status = dispatchText(activity, objectId, text, clear);
+            return new JSONObject().put("action", action).put("text", text)
+                    .put("object_id", objectId).put("result", status);
+        }
+        if ("keyevent".equals(action)) {
+            int keyCode = parseKeyCode(args.optString("keycode", ""));
+            boolean handled = dispatchKey(activity, keyCode);
+            return new JSONObject().put("action", action)
+                    .put("keycode", KeyEvent.keyCodeToString(keyCode))
+                    .put("handled", handled);
+        }
+        throw new IllegalArgumentException("unsupported input action: " + action);
+    }
+
+    private static JSONObject tapUiOnMain(MainActivity activity, JSONObject args)
+            throws Exception {
+        UiBridgeMaterializer materializer = activity.mcpMaterializer();
+        if (materializer == null) throw new IllegalStateException("guest UI is not ready");
+        List<UiBridgeMaterializer.UiNodeSnapshot> nodes = materializer.snapshotNodes();
+        List<UiBridgeMaterializer.UiNodeSnapshot> matches = matchingNodes(nodes, args);
+        int index = Math.max(0, args.optInt("index", 0));
+        if (index >= matches.size()) {
+            throw new IllegalArgumentException("UI node not found (matches=" + matches.size() + ")");
+        }
+        UiBridgeMaterializer.UiNodeSnapshot target = nearestClickable(matches.get(index), nodes);
+        String status = NativeBridge.nativeDispatchViewObjectClick(target.objectId);
+        return new JSONObject()
+                .put("object_id", target.objectId)
+                .put("text", target.text)
+                .put("content_description", target.contentDescription)
+                .put("bounds", target.bounds.toShortString())
+                .put("matches", matches.size())
+                .put("result", status);
+    }
+
+    private static JSONObject findUiOnMain(MainActivity activity, JSONObject args)
+            throws Exception {
+        UiBridgeMaterializer materializer = activity.mcpMaterializer();
+        if (materializer == null) throw new IllegalStateException("guest UI is not ready");
+        List<UiBridgeMaterializer.UiNodeSnapshot> matches =
+                matchingNodes(materializer.snapshotNodes(), args);
+        int limit = Math.max(1, Math.min(1_000, args.optInt("limit", 100)));
+        JSONArray results = new JSONArray();
+        for (int i = 0; i < matches.size() && i < limit; i++) {
+            UiBridgeMaterializer.UiNodeSnapshot node = matches.get(i);
+            results.put(nodeJson(node, new JSONArray(node.children)));
+        }
+        return new JSONObject()
+                .put("match_count", matches.size())
+                .put("returned_count", results.length())
+                .put("nodes", results);
+    }
+
+    private static List<UiBridgeMaterializer.UiNodeSnapshot> matchingNodes(
+            List<UiBridgeMaterializer.UiNodeSnapshot> nodes, JSONObject args) {
+        int objectId = args.optInt("object_id", 0);
+        String text = args.optString("text", "");
+        String description = args.optString("content_description", "");
+        boolean contains = args.optBoolean("contains", false);
+        List<UiBridgeMaterializer.UiNodeSnapshot> matches = new ArrayList<>();
+        if (objectId != 0) {
+            for (UiBridgeMaterializer.UiNodeSnapshot node : nodes) {
+                if (node.objectId == objectId) matches.add(node);
+            }
+            return matches;
+        }
+        if (text.isEmpty() && description.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "object_id, text, or content_description is required");
+        }
+        for (UiBridgeMaterializer.UiNodeSnapshot node : nodes) {
+            if (!node.visible || !node.enabled) continue;
+            if (!text.isEmpty() && !matches(node.text, text, contains)) continue;
+            if (!description.isEmpty()
+                    && !matches(node.contentDescription, description, contains)) continue;
+            matches.add(node);
+        }
+        return matches;
+    }
+
+    private static boolean matches(String actual, String expected, boolean contains) {
+        if (actual == null) return false;
+        return contains ? actual.contains(expected) : actual.equals(expected);
+    }
+
+    private static UiBridgeMaterializer.UiNodeSnapshot nearestClickable(
+            UiBridgeMaterializer.UiNodeSnapshot target,
+            List<UiBridgeMaterializer.UiNodeSnapshot> nodes) {
+        if (target.clickable) return target;
+        Map<Integer, UiBridgeMaterializer.UiNodeSnapshot> byId = new HashMap<>();
+        for (UiBridgeMaterializer.UiNodeSnapshot node : nodes) byId.put(node.objectId, node);
+        int parent = target.parentId;
+        Set<Integer> seen = new HashSet<>();
+        while (parent != 0 && seen.add(parent)) {
+            UiBridgeMaterializer.UiNodeSnapshot node = byId.get(parent);
+            if (node == null) break;
+            if (node.clickable) return node;
+            parent = node.parentId;
+        }
+        return target;
+    }
+
+    private static void dispatchTap(MainActivity activity, int x, int y, long duration) {
+        View root = requireGuestRoot(activity);
+        requireCoordinates(activity, x, y);
+        long down = SystemClock.uptimeMillis();
+        MotionEvent press = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
+        root.dispatchTouchEvent(press);
+        press.recycle();
+        root.postDelayed(() -> {
+            View current = activity.mcpGuestRoot();
+            if (current == null) return;
+            long up = SystemClock.uptimeMillis();
+            MotionEvent release = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x, y, 0);
+            current.dispatchTouchEvent(release);
+            release.recycle();
+        }, duration);
+    }
+
+    private static void dispatchSwipe(MainActivity activity, int x1, int y1,
+                                      int x2, int y2, int duration) {
+        View root = requireGuestRoot(activity);
+        requireCoordinates(activity, x1, y1);
+        requireCoordinates(activity, x2, y2);
+        long down = SystemClock.uptimeMillis();
+        int steps = Math.max(2, Math.min(60, duration / 16));
+        MotionEvent press = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
+        root.dispatchTouchEvent(press);
+        press.recycle();
+        for (int i = 1; i <= steps; i++) {
+            final int step = i;
+            root.postDelayed(() -> {
+                View current = activity.mcpGuestRoot();
+                if (current == null) return;
+                float t = step / (float) steps;
+                int x = Math.round(x1 + (x2 - x1) * t);
+                int y = Math.round(y1 + (y2 - y1) * t);
+                long time = down + Math.round(duration * t);
+                MotionEvent move = MotionEvent.obtain(down, time,
+                        step == steps ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE,
+                        x, y, 0);
+                current.dispatchTouchEvent(move);
+                move.recycle();
+            }, Math.round(duration * i / (float) steps));
+        }
+    }
+
+    private static String dispatchText(MainActivity activity, int objectId, String text,
+                                       boolean clear) {
+        UiBridgeMaterializer materializer = activity.mcpMaterializer();
+        if (materializer == null) throw new IllegalStateException("guest UI is not ready");
+        UiBridgeMaterializer.UiNodeSnapshot target = null;
+        for (UiBridgeMaterializer.UiNodeSnapshot node : materializer.snapshotNodes()) {
+            if (objectId != 0 && node.objectId == objectId) {
+                target = node;
+                break;
+            }
+            if (objectId == 0 && node.focused) target = node;
+        }
+        if (target == null) {
+            throw new IllegalStateException(objectId == 0
+                    ? "no focused guest input field" : "UI node not found: " + objectId);
+        }
+        String next = clear ? text : (target.text == null ? "" : target.text) + text;
+        return NativeBridge.nativeDispatchViewText(target.objectId, next);
+    }
+
+    private static boolean dispatchKey(MainActivity activity, int keyCode) {
+        View root = requireGuestRoot(activity);
+        View focused = root.findFocus();
+        View target = focused != null ? focused : root;
+        long now = SystemClock.uptimeMillis();
+        boolean down = target.dispatchKeyEvent(new KeyEvent(now, now,
+                KeyEvent.ACTION_DOWN, keyCode, 0));
+        boolean up = target.dispatchKeyEvent(new KeyEvent(now, now + 10,
+                KeyEvent.ACTION_UP, keyCode, 0));
+        if (keyCode == KeyEvent.KEYCODE_BACK && !down && !up) {
+            activity.mcpStopSession();
+            return true;
+        }
+        return down || up;
+    }
+
+    private static int parseKeyCode(String value) {
+        String key = value == null ? "" : value.trim().toUpperCase(Locale.ROOT);
+        if (key.isEmpty()) throw new IllegalArgumentException("keycode is required");
+        if (key.chars().allMatch(Character::isDigit)) {
+            try {
+                return Integer.parseInt(key);
+            } catch (NumberFormatException ignored) {
+                // Fall through to the symbolic lookup.
+            }
+        }
+        if (!key.startsWith("KEYCODE_")) key = "KEYCODE_" + key;
+        for (java.lang.reflect.Field field : KeyEvent.class.getFields()) {
+            if (!field.getName().equals(key)) continue;
+            try {
+                return field.getInt(null);
+            } catch (IllegalAccessException ignored) {
+                break;
+            }
+        }
+        throw new IllegalArgumentException("unknown keycode: " + value);
+    }
+
+    private static int requiredInt(JSONObject args, String name) {
+        if (!args.has(name)) throw new IllegalArgumentException(name + " is required");
+        return args.optInt(name, Integer.MIN_VALUE);
+    }
+
+    private static View requireGuestRoot(MainActivity activity) {
+        View root = activity.mcpGuestRoot();
+        if (root == null || !activity.mcpGuestAvailable()) {
+            throw new IllegalStateException("guest display is not ready");
+        }
+        return root;
+    }
+
+    private static void requireCoordinates(MainActivity activity, int x, int y) {
+        if (x < 0 || y < 0 || x >= activity.mcpGuestWidth()
+                || y >= activity.mcpGuestHeight()) {
+            throw new IllegalArgumentException("coordinate outside guest display "
+                    + activity.mcpGuestWidth() + "x" + activity.mcpGuestHeight());
+        }
+    }
+}

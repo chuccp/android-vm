@@ -189,6 +189,27 @@ public final class UiBridgeMaterializer {
         public int drawCommands;
     }
 
+    /** Stable, MCP-friendly view snapshot derived from the materialized tree. */
+    static final class UiNodeSnapshot {
+        int objectId;
+        int parentId;
+        int guestViewId;
+        String className = "";
+        String text = "";
+        String contentDescription = "";
+        final Rect bounds = new Rect();
+        final List<Integer> children = new ArrayList<>();
+        boolean visible = true;
+        boolean clickable;
+        boolean longClickable;
+        boolean focusable;
+        boolean focused;
+        boolean enabled = true;
+        boolean checkable;
+        boolean checked;
+        boolean selected;
+    }
+
     // ---- 状态 ----
 
     private final Context context;
@@ -339,6 +360,83 @@ public final class UiBridgeMaterializer {
             if (n != null && n.guestViewId == guestViewId) return e.getValue();
         }
         return null;
+    }
+
+    View findViewByObjectId(int objectId) {
+        return views.get(objectId);
+    }
+
+    /** Snapshot all materialized nodes in guest logical coordinates. */
+    List<UiNodeSnapshot> snapshotNodes() {
+        List<UiNodeSnapshot> result = new ArrayList<>();
+        if (root == null) return result;
+        int[] rootLocation = new int[2];
+        root.getLocationInWindow(rootLocation);
+        for (Node node : nodes.values()) {
+            View view = views.get(node.objectId);
+            if (view == null) continue;
+            UiNodeSnapshot out = new UiNodeSnapshot();
+            out.objectId = node.objectId;
+            out.parentId = node.parentId;
+            out.guestViewId = node.guestViewId;
+            out.className = node.className == null ? "" : node.className;
+            out.children.addAll(node.children);
+            out.visible = view.getVisibility() == View.VISIBLE;
+            out.clickable = view.hasOnClickListeners()
+                    || hasInt(node.prop(PROP_HAS_CLICK), false)
+                    || hasInt(node.prop(PROP_HAS_ITEM_CLICK), false);
+            out.longClickable = view.isLongClickable()
+                    || hasInt(node.prop(PROP_HAS_LONG_CLICK), false);
+            out.focusable = view.isFocusable() || hasInt(node.prop(PROP_FOCUSABLE), false);
+            out.focused = view.isFocused() || hasInt(node.prop(PROP_FOCUSED), false);
+            out.enabled = view.isEnabled() && !hasExplicitFalse(node.prop(PROP_ENABLED));
+            out.selected = view.isSelected() || hasInt(node.prop(PROP_SELECTED), false);
+            out.checkable = view instanceof android.widget.Checkable;
+            out.checked = out.checkable
+                    ? ((android.widget.Checkable) view).isChecked()
+                    : hasInt(node.prop(PROP_CHECKED), false);
+
+            Prop text = node.prop(PROP_TEXT);
+            if (text != null && text.s != null) out.text = text.s;
+            else if (view instanceof TextView) out.text = ((TextView) view).getText().toString();
+            Prop description = node.prop(PROP_CONTENT_DESCRIPTION);
+            if (description != null && description.s != null) {
+                out.contentDescription = description.s;
+            } else if (view.getContentDescription() != null) {
+                out.contentDescription = view.getContentDescription().toString();
+            }
+
+            Prop bounds = node.prop(PROP_BOUNDS);
+            if (bounds != null && bounds.rect[2] > bounds.rect[0]
+                    && bounds.rect[3] > bounds.rect[1]) {
+                out.bounds.set(bounds.rect[0], bounds.rect[1],
+                        bounds.rect[2], bounds.rect[3]);
+            } else {
+                int[] location = new int[2];
+                view.getLocationInWindow(location);
+                float scaleX = 1f;
+                float scaleY = 1f;
+                if (root.getParent() instanceof View) {
+                    View hostSurface = (View) root.getParent();
+                    scaleX = Math.max(0.01f, hostSurface.getScaleX());
+                    scaleY = Math.max(0.01f, hostSurface.getScaleY());
+                }
+                int left = Math.round((location[0] - rootLocation[0]) / scaleX);
+                int top = Math.round((location[1] - rootLocation[1]) / scaleY);
+                out.bounds.set(left, top,
+                        left + view.getWidth(), top + view.getHeight());
+            }
+            result.add(out);
+        }
+        return result;
+    }
+
+    private static boolean hasInt(Prop prop, boolean fallback) {
+        return prop == null ? fallback : prop.asInt() != 0;
+    }
+
+    private static boolean hasExplicitFalse(Prop prop) {
+        return prop != null && prop.asInt() == 0;
     }
 
     /** 全量/增量 envelope 应用 -> 物化（增量为 patch 时就地更新现有树）。 */

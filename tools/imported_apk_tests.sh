@@ -285,7 +285,7 @@ if [ -z "$UPLOAD_ID" ]; then
 fi
 
 INSTALL_REQUEST="$(printf \
-  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"install_apk","arguments":{"upload_id":"%s","launch":true}}}' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"install_app","arguments":{"upload_id":"%s","replace":true,"launch":true}}}' \
   "$UPLOAD_ID")"
 INSTALL_RESPONSE="$(curl -fsS --max-time 300 -X POST \
   -H 'Content-Type: application/json' \
@@ -316,7 +316,7 @@ if [ "$SESSION_OK" -ne 1 ]; then
 fi
 
 echo "PASS: APK uploaded and installed through the device-local MCP HTTP server"
-echo "PASS: MCP install_apk launched the normal VM session"
+echo "PASS: MCP install_app launched the normal VM session"
 echo "PASS: normal session reached firstFrame.present"
 echo "PASS: guest View tree materialized in the host"
 if ! wait_for_log_contains DexVmViewSemantics "Extended view semantics PASS"; then
