@@ -225,6 +225,34 @@ int main() {
                         2,
                 "JIT loads vector literals without clobbering Guest GPRs");
 
+  const uintptr_t native_neon_base = base + 0xE40;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    const uint32_t left = 11 + static_cast<uint32_t>(lane * 2);
+    const uint32_t right = 100 + static_cast<uint32_t>(lane * 3);
+    std::memcpy(cpu.context().vector[1] + lane * 4, &left, sizeof(left));
+    std::memcpy(cpu.context().vector[2] + lane * 4, &right, sizeof(right));
+  }
+  pass &= Check(WriteProgram(&memory, native_neon_base,
+                             {
+                                 0x4EA28420u,  // add v0.4s, v1.4s, v2.4s
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native integer-SIMD fixture written");
+  const uint64_t neon_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_neon = cpu.Call(native_neon_base, {});
+  SetA64JitEnabled(false);
+  bool native_neon_ok = native_neon.ok;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    uint32_t value = 0;
+    std::memcpy(&value, cpu.context().vector[0] + lane * 4, sizeof(value));
+    native_neon_ok &=
+        value == 111 + static_cast<uint32_t>(lane * 5);
+  }
+  pass &= Check(native_neon_ok &&
+                    A64JitInstructionCount() - neon_instructions_before == 2,
+                "JIT executes whitelisted integer NEON natively");
+
   const uintptr_t native_nzcv_base = base + 0x480;
   pass &= Check(WriteProgram(&memory, native_nzcv_base,
                              {

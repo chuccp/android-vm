@@ -6,7 +6,7 @@
 >
 > 复核状态：已按当前源码与设备探针复核
 >
-> 验收结果：原生 GPR 数据流、PC-relative 寻址和直接控制流已通过
+> 验收结果：原生 GPR/整数 NEON 数据流、PC-relative 寻址和直接控制流已通过
 > 设备/宿主差分探针；counter/system 全矩阵、完整异常状态与完整 ISA 覆盖仍为明确的
 > `a64.jit` GAP。
 >
@@ -91,7 +91,7 @@
 | AArch64 标量指令 | `nativevm/a64_cpu.cc` + decode smoke | 未证明覆盖全部用户态编码；部分未知编码显式失败 | 部分完成 |
 | FP/SIMD | 已覆盖 selected scalar/vector/NEON/atomic | FP 异常、NaN/舍入、全部 lane shape 和扩展未闭环 | 部分完成 |
 | Memory ordering/atomics | exclusive、CAS、LDADD、SWP 等有测试 | 完整 acquire/release 序列、跨线程压力和 fault 边界未闭环 | 部分完成 |
-| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR 数据流、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复 | SIMD/scalar-FP 当前走共享 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
+| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、精确白名单整数 NEON、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复 | SIMD-FP/scalar-FP 当前走共享 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
 | AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效、跨解释器 NZCV 位域转换和显式 runtime/fault 边界 | scalar-FP 原生 codegen 与完整 ISA/frames 尚未完成 | 部分完成 |
 | Bionic syscall | `guest_syscall.cc` 覆盖 FD、mmap、socket、stat、inotify 等 | UID/GID/SELinux/挂载/路径逃逸策略不完整 | 部分完成 |
 | pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试 | 取消/析构仍有扩展边界需继续压测 | 已验证主链 |
@@ -234,7 +234,7 @@ contract adapters
 - 未知编码按显式 fault 失败，不回退宿主执行。
 - `a64_decode_smoke`、`a64_extended_smoke` 已覆盖代表性编码，但不是完整 ISA
   枚举。
-- 已存在宿主 AArch64 原生 JIT：基本块执行 GPR 数据流、访存、
+- 已存在宿主 AArch64 原生 JIT：基本块执行 GPR 与精确白名单整数 NEON、访存、
   PC-relative 地址/常量读取和直接控制流；scalar FP 走共享 runtime boundary，
   解释器与 JIT 共享原始 A64 语义，
   跨边界时显式转换 `NZCV` 的 PSTATE 高 4 位与上下文低 4 位表示。
@@ -250,8 +250,9 @@ contract adapters
 - scalar FP 指令暂时统一走共享 runtime boundary。全量差分证明宿主 `FCVTZS`
   的 `FPSR` 累计异常位与 Guest 解释器不一致，且 trap 时目标寄存器可能已有
   微架构中间值；在精确 FP 状态/提交语义完成前不把 scalar FP 计入原生 JIT 覆盖。
-- 通用 SIMD data/memory class 暂时走共享 boundary，只有已精确翻译的 literal load
-  保持原生。原因是旧 broad class mask 会把 `0xFFFFFFFF` 等未知编码误收为可编译
+- 通用 SIMD data/memory class 默认走共享 boundary；解释器已精确实现的整数
+  ADD/SUB/MUL、logical、shift、long/reduction 白名单恢复原生执行，SIMD-FP
+  仍走 boundary。旧 broad class mask 会把 `0xFFFFFFFF` 等未知编码误收为可编译
   指令并触发宿主 UDf；新策略保证未知编码进入 fallback 诊断而非宿主执行。
 - JIT 增加 fallback 计数、最后 unsupported PC/instruction；设备 `VmJit` 暴露
   `fallbacks/boundaries/blocks/lastUnsupportedPc/lastUnsupportedInstruction`
@@ -747,6 +748,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `A64-NJIT-022` | `a64.native_jit` | 设备侧 `VmJit` fallback/last-unsupported 诊断入口可调用 |
 | `A64-NJIT-023` | `nativevm/a64_decode_smoke` | SVC boundary 计数增长，与 native instruction/fallback 指标独立 |
 | `A64-NJIT-024` | `nativevm/a64_decode_smoke` | JIT code-cache mapping 计数随 CPU 实例销毁归零，不泄漏全局 block |
+| `A64-NJIT-025` | `nativevm/a64_decode_smoke` | 白名单整数 NEON ADD 由 JIT 原生执行，lane 结果与解释器一致 |
 | `VFS-ROOT-001` | `RuntimeVfsProbe.privateRoots()` | files/cache/databases/shared_prefs/external 路径投影 |
 | `VFS-ESCAPE-001` | `RuntimeVfsProbe.hostEscapeDenied()` | 宿主私有目录不可见；路径穿越和 symlink 被拒绝 |
 | `VFS-FD-001` | `RuntimeVfsProbe.fdLifecycle()` | CLOEXEC、dup、readlink、rename/unlink、errno |
@@ -993,7 +995,7 @@ build/reports/runtime-completion/latest.log
 
 当前边界仍需在更大矩阵中继续验证：
 
-- 已有 AArch64 原生 JIT 基线：`VmJit` 为 GPR 数据流、访存、
+- 已有 AArch64 原生 JIT 基线：`VmJit` 为 GPR/整数 NEON 数据流、访存、
   PC-relative 操作和直接控制流生成宿主 AArch64 机器码，建立可执行 code cache，
   并通过设备 fixture 与宿主精确指令计数验证原生执行；
 - 完整 JIT 仍未完成：counter/system 全矩阵、完整异常 frames 与 safepoint 尚未

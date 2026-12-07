@@ -387,11 +387,54 @@ constexpr uint32_t EncodeTbz(int rt, unsigned bit, int32_t offset,
 }
 #endif
 
+bool IsNativeIntegerVectorInstruction(uint32_t instruction) {
+  const uint32_t three_same = instruction & 0xBF20FC00u;
+  if (three_same == 0x0E208400u || three_same == 0x2E208400u ||
+      three_same == 0x0E209C00u || three_same == 0x0E206400u ||
+      three_same == 0x0E206C00u || three_same == 0x2E206400u ||
+      three_same == 0x2E206C00u || three_same == 0x0E20BC00u ||
+      three_same == 0x0E204400u || three_same == 0x2E204400u ||
+      three_same == 0x0E200C00u || three_same == 0x2E200C00u ||
+      three_same == 0x0E202C00u || three_same == 0x2E202C00u ||
+      three_same == 0x0E209400u || three_same == 0x2E209400u ||
+      three_same == 0x2E209C00u || three_same == 0x0E207C00u ||
+      three_same == 0x2E207C00u || three_same == 0x0E207400u ||
+      three_same == 0x2E207400u) {
+    return true;
+  }
+  const uint32_t reduction = instruction & 0xBF3FFC00u;
+  if (reduction == 0x0E30A800u || reduction == 0x0E31A800u ||
+      reduction == 0x2E30A800u || reduction == 0x2E31A800u ||
+      reduction == 0x0E31B800u) {
+    return true;
+  }
+  const uint32_t long_operation = instruction & 0xBF20FC00u;
+  if (long_operation == 0x0E200000u || long_operation == 0x2E200000u ||
+      long_operation == 0x0E201000u || long_operation == 0x2E201000u) {
+    return true;
+  }
+  const uint32_t logical = instruction & 0xBFE0FC00u;
+  if (logical == 0x0E201C00u || logical == 0x0EA01C00u ||
+      logical == 0x0E601C00u || logical == 0x2E201C00u ||
+      logical == 0x2EA01C00u || logical == 0x2E601C00u) {
+    return true;
+  }
+  const uint32_t immediate_shift = instruction & 0xBF80FC00u;
+  return immediate_shift == 0x0F005400u ||
+         immediate_shift == 0x0F003C00u ||
+         immediate_shift == 0x2F003C00u ||
+         immediate_shift == 0x0F001400u ||
+         immediate_shift == 0x2F001400u ||
+         immediate_shift == 0x2F004400u ||
+         immediate_shift == 0x2F005400u;
+}
+
 bool IsNativeRuntimeBoundary(uint32_t instruction) {
   const bool literal_load =
       (instruction & 0x3B000000u) == 0x18000000u;
   const uint32_t vector_class = instruction & 0x0E000000u;
-  if (!literal_load && (instruction & 0x80000000u) == 0 &&
+  if (!literal_load && !IsNativeIntegerVectorInstruction(instruction) &&
+      (instruction & 0x80000000u) == 0 &&
       (vector_class == 0x0E000000u || vector_class == 0x0C000000u)) {
     return true;
   }
@@ -1298,12 +1341,14 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   const bool scalar_memory =
       scalar_pair || scalar_unsigned || scalar_register || scalar_unscaled;
   const bool scalar_fp = IsNativeScalarFpInstruction(instruction);
+  const bool integer_vector = IsNativeIntegerVectorInstruction(instruction);
 
   return add_sub_immediate || add_sub_shifted || add_sub_carry ||
          conditional_compare || conditional_select || multiply_add ||
          long_multiply || high_multiply || divide || logical_shifted ||
          logical_immediate || move_wide || bitfield || one_source ||
-         sign_extend_word || crc || scalar_memory || scalar_fp;
+         sign_extend_word || crc || scalar_memory || scalar_fp ||
+         integer_vector;
 }
 
 bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,

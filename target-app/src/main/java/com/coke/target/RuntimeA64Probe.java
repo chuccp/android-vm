@@ -92,7 +92,7 @@ final class RuntimeA64Probe {
         checkJitFixture("a64.native_jit_smc", 593,
                 HardenedNativeFixture::probeSmc);
         RuntimeCompletionProbe.gap("a64.jit",
-                "Native JIT covers GPR data flow, control flow, PC-relative access, state registers, fault recovery and runtime boundaries; SIMD/scalar-FP native codegen, unimplemented ISA families and complete exception frames remain");
+                "Native JIT covers GPR and whitelisted integer NEON, control flow, PC-relative access, state registers, fault recovery and runtime boundaries; SIMD-FP/scalar-FP native codegen, remaining ISA families and complete exception frames remain");
     }
 
     private static void checkJitFixture(
