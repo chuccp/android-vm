@@ -14,6 +14,15 @@ bool AddOverflows(uintptr_t address, size_t size) {
   return size > std::numeric_limits<uintptr_t>::max() - address;
 }
 
+uint64_t SignExtendValue(uint64_t value, unsigned bits) {
+  const uint64_t sign = uint64_t{1} << (bits - 1);
+  const uint64_t mask =
+      bits == 64 ? std::numeric_limits<uint64_t>::max()
+                 : (uint64_t{1} << bits) - 1;
+  value &= mask;
+  return (value ^ sign) - sign;
+}
+
 }  // namespace
 
 GuestAddressSpace::~GuestAddressSpace() {
@@ -380,6 +389,95 @@ bool GuestAddressSpace::WriteU32(uintptr_t address, uint32_t value) {
 
 bool GuestAddressSpace::WriteU64(uintptr_t address, uint64_t value) {
   return Write(address, &value, sizeof(value));
+}
+
+bool GuestAddressSpace::AtomicReadModifyWrite(
+    uintptr_t address, size_t size, uint64_t operand,
+    GuestAtomicOperation operation, uint64_t* previous) {
+  if (previous == nullptr ||
+      (size != 1 && size != 2 && size != 4 && size != 8)) {
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (!IsReadableLocked(address, size) || !IsWritableLocked(address, size)) {
+    return false;
+  }
+  uint64_t old = 0;
+  std::memcpy(&old, reinterpret_cast<const void*>(address), size);
+  const unsigned bits = static_cast<unsigned>(size * 8);
+  const uint64_t mask =
+      bits == 64 ? std::numeric_limits<uint64_t>::max()
+                 : (uint64_t{1} << bits) - 1;
+  operand &= mask;
+  uint64_t updated = old;
+  switch (operation) {
+  case GuestAtomicOperation::kAdd:
+    updated = old + operand;
+    break;
+  case GuestAtomicOperation::kClear:
+    updated = old & ~operand;
+    break;
+  case GuestAtomicOperation::kXor:
+    updated = old ^ operand;
+    break;
+  case GuestAtomicOperation::kOr:
+    updated = old | operand;
+    break;
+  case GuestAtomicOperation::kSignedMax: {
+    const int64_t left = static_cast<int64_t>(SignExtendValue(old, bits));
+    const int64_t right =
+        static_cast<int64_t>(SignExtendValue(operand, bits));
+    updated = static_cast<uint64_t>(left > right ? left : right);
+    break;
+  }
+  case GuestAtomicOperation::kSignedMin: {
+    const int64_t left = static_cast<int64_t>(SignExtendValue(old, bits));
+    const int64_t right =
+        static_cast<int64_t>(SignExtendValue(operand, bits));
+    updated = static_cast<uint64_t>(left < right ? left : right);
+    break;
+  }
+  case GuestAtomicOperation::kUnsignedMax:
+    updated = old > operand ? old : operand;
+    break;
+  case GuestAtomicOperation::kUnsignedMin:
+    updated = old < operand ? old : operand;
+    break;
+  case GuestAtomicOperation::kSwap:
+    updated = operand;
+    break;
+  }
+  updated &= mask;
+  ++memory_epoch_;
+  if (updated != old) {
+    std::memcpy(reinterpret_cast<void*>(address), &updated, size);
+    TouchCodeLocked(address, size);
+  }
+  *previous = old;
+  return true;
+}
+
+bool GuestAddressSpace::CompareExchange(uintptr_t address, size_t size,
+                                        uint64_t expected, uint64_t desired,
+                                        uint64_t* previous) {
+  if (previous == nullptr ||
+      (size != 1 && size != 2 && size != 4 && size != 8)) {
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (!IsReadableLocked(address, size) || !IsWritableLocked(address, size)) {
+    return false;
+  }
+  uint64_t old = 0;
+  std::memcpy(&old, reinterpret_cast<const void*>(address), size);
+  *previous = old;
+  if (old != expected) return true;
+  ++memory_epoch_;
+  if (old != desired) {
+    std::memcpy(reinterpret_cast<void*>(address), &desired, size);
+    TouchCodeLocked(address, size);
+  }
+  return true;
 }
 
 }  // namespace dexvm::nativevm

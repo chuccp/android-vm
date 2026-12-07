@@ -1,6 +1,6 @@
 # 当前实施状态
 
-> 更新时间：2026-12-06
+> 更新时间：2026-12-07
 > 基线：`35df320 feat(runtime): project guest proc identity and drawer visibility`
 > 本文是各设计、规格、实施和测试文档的当前状态入口。正文中的章节编号、
 > Android/ART 行为规格和未来阶段仍保持原意；本文记录已经落地并验证的边界。
@@ -21,6 +21,42 @@ pre/post-index 存取漏掉基址写回，破坏 libc++ `std::string`；后续�
 这不等于任意加固 APK 自动通过；完整 A64 ISA/JIT、完整 JNI 边界、
 libc++/NDK 平台库和商业 APK 矩阵仍是缺口。逐项状态见
 [Guest Native / Bionic 缺口清单](guest-native-bionic-gap-checklist.md)。
+
+### 知乎 11.14.0 实测进度
+
+设备内通过 MCP 运行
+`futureve-app-market(zhihuwap64)-release-11.14.0(41410)-arm64-v8a-bangcle.apk`
+（SHA-256 `92cc6ae0e8e9f03aa28789e31f19ec5f65aca6ed60c7cbfcb94f000d69b1f52d`）。
+当前已验证的真实链路：
+
+```text
+ZhihuApplication
+  -> libDexHelper.so
+  -> Guest A64 ELF
+  -> JNI_OnLoad
+  -> APK certificate integrity check
+  -> application.create
+  -> application.attachBaseContext
+  -> provider[0..28] create/attachInfo/onCreate
+  -> libbangcle_crypto_tool.so / libtquic_jni.so / libpangleflipped.so
+```
+
+本轮由知乎实际执行暴露并修复的通用问题：
+
+- A64 extended-register offset、8 种 extend、SP 基址与 32/64 位 load/store。
+- A64 extended-register add/sub、signed byte/halfword/word load、`EXTR/ROR`。
+- SIMD `STR/LDR Q` 的 post-index/pre-index/unscaled 地址模式。
+- `STLR` 不再被误当成 `STXR` 从而把寄存器 31 写成 SP。
+- `SBFIZ` 不再错误保留目标寄存器低位。
+- ELF `STB_WEAK` 未定义符号按 ABI 绑定为 0。
+- Guest `dlsym(RTLD_DEFAULT, name)` 在 Guest 模块未命中时回落到已注册的
+  capability thunk，修复加固壳自行构建 `g_func_map` 的路径。
+- `_ctype_` Guest 数据表、`random/srandom`、`ALooper_*`、FD 检查函数、
+  `android_fdsan_exchange_owner_tag` 和常用 wmem 接口。
+
+尚未把“知乎完整进入主界面”列为通过：最新构建已越过签名校验和主加固初始化，
+但 `libdexjni.so` 的注册表初始化仍有长链路/后续故障需要继续差分。不得把本进度
+表述为“该 APK 或任意加固 APK 必然通过”。
 
 ```text
 MCP initialize / tools/list                  PASS
@@ -97,7 +133,7 @@ Host
 | ABI | arm64-v8a 自研 Guest Native Machine；x86_64 同 ABI Android native backend | 🟡 arm64 target 子集；无自研 x86 CPU |
 | ELF | ET_DYN、PT_LOAD、BSS、PT_DYNAMIC、PT_TLS、dynsym/dynstr、init/fini array | 🟡 常用路径；依赖图和完整 linker 语义未完成 |
 | Relocation | `RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64`、IRELATIVE、RELR、Android packed REL/RELA、DTPMOD/DTPREL/TPREL/TLSDESC | 🟡 已验证使用面；完整 relocation 集合未完成 |
-| CPU | 整数、分支、调用、load/store、pair、未缩放/寄存器偏移、ASR/CLZ/REV/RBIT/高乘、PAC 子集、原子/exclusive 核心组、常用 NEON | 🟡 无完整 FP/SIMD、全部原子变体、FPCR/FPSR 和 JIT |
+| CPU | 整数、分支、标量/pair/字面量 load-store、acquire/release 与 exclusive、CRC32、PAC/BTI HINT、常见 NEON 结构/lane 访存、S/D/H FP、常用整数向量与转换 | 🟡 解释器覆盖面显著扩大；仍未覆盖任意 ARMv8-A、完整异常环境和 AArch64 JIT |
 | JNI | 233 槽 JNIEnv/8 槽 JavaVM 全部安装 Guest thunk；常用类、字符串、数组、异常、注册、静态回调和 DirectBuffer 行为 | 🟡 ABI 完整；多项生命周期/边界未完成 |
 | libc / libm | target fixture 所需的 libc/pthread/property/dladdr/getpid shim；目录枚举已接通 | 🟡 仍存在固定返回值和 ENOSYS 桩 |
 | 模块 | 多模块 Guest symbol graph、跨库导出、`dlopen/dlsym/dlclose`、TLS 注册、finalizer 与引用计数 | 🟡 flags、namespace、lazy binding 和自动依赖图未完成 |
@@ -255,6 +291,22 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
   重复位模式、标量浮点、条件选择和链式 `CCMP` 回归。逻辑立即数缺陷此前会把
   `0x30303030...` 错解为
   `0x33333333...`，并影响真实 C++ `.so` 的字符串/格式比较。
+- AArch64 执行器新增 `ADCS/SBCS` 进位链、CRC32/CRC32C、`LDR` 字面量、
+  `DC ZVA`、`CNTPCT_EL0`/`PMCCNTR_EL0`/CPU 识别寄存器和通用
+  `FPCR/FPSR/NZCV/DAIF` 读写。FPCR 舍入、异常使能和 FPSR 累计标志已进入
+  Guest 上下文，不再借用宿主浮点环境。
+- SIMD/FP 新增 S/D/H 向量算术、比较、平方根、舍入、整数/浮点互转、
+  `FCVTN/FCVTL/FCVTXN`、`SHL/SSHR/USHR/SSRA/USRA/SRI/SLI`、
+  `SMAX/SMIN/UMAX/UMIN`、饱和加减、`MLA/MLS`、`SABD/SABA/UABD/UABA`、
+  `ADDP/UADDL/UADDW/SADDL/SADDW/USHLL/XTN`、整数与 lane `DUP/UMOV/SMOV`、
+  `MOVI/MVNI`。结构访存覆盖 `LD1-LD4`、`ST1-ST4`、`LD1R-LD4R` 及
+  single-structure lane/post-index。
+- A64 未对齐 exclusive/atomic 访问进入 Guest `SIGBUS/BUS_ADRALN`；启用
+  FPCR 异常时非法浮点转换进入 `SIGFPE/FPE_FLTINV`。signal ucontext 现保存并恢复
+  FPCR、FPSR、DAIF、TPIDR_EL0 和 32 个 SIMD 寄存器。
+- LSE `LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP` 与
+  `CAS` 的读改写已移入 `GuestAddressSpace` 单一写锁内执行，避免原先
+  “先读再单独写”的竞态；新增 8 线程、8000 次原子累加压力回归。
 - P4 Guest signal 基础已接入：每线程 blocked/pending mask、signal action 表、
   `sigaction/signal/sigprocmask/pthread_sigmask/raise/kill/tgkill/pthread_kill`、
   `sigpending/sigwait/sigtimedwait`、sigset 操作、`sigaltstack` 和
@@ -264,8 +316,8 @@ UI_BRIDGE_DEVICE=emulator-5554 tools/ui_bridge_tests.sh
   区分 `SEGV_MAPERR/SEGV_ACCERR`；A64 `BRK` 映射为
   `SIGTRAP/TRAP_BRKPT`。handler 可通过 ucontext 修改 PC 后恢复。target
   `nativeSignalProbe` 同时覆盖 `raise`、`pthread_kill` worker、
-  `SIGILL`、数据 `SIGSEGV`、`SIGTRAP` fault recovery 和
-  `setitimer/SIGALRM`，返回 595。SIGFPE 和宿主 signal handler 链仍在继续。
+  `SIGILL`、数据 `SIGSEGV`、`SIGTRAP`、`SIGBUS`、`SIGFPE` fault recovery 和
+  `setitimer/SIGALRM`，返回 595。宿主 signal handler 链仍未完成。
 - 尚未实现 arm64 设备上的 x86_64 Guest CPU 或跨 ABI 解释执行。
 - 尚未覆盖任意大型商业 APK 的任意 A64 指令、完整 Bionic、pthread/TLS、
   JIT 和全部 JNI 边界。现有证据是 target/testapp 和本仓库 native 回归，

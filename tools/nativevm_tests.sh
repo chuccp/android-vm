@@ -87,6 +87,25 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/nativevm/guest_signal.cc" \
   "$CPP/nativevm/guest_syscall.cc" \
   "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/tests/nativevm/a64_extended_smoke.cc" \
+  -lm \
+  -o "$OUT/a64_extended_smoke"
+
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/a64_cpu.cc" \
+  "$CPP/nativevm/guest_futex.cc" \
+  "$CPP/nativevm/guest_format.cc" \
+  "$CPP/nativevm/guest_math.cc" \
+  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/guest_native_runtime.cc" \
+  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/guest_syscall.cc" \
+  "$CPP/nativevm/guest_thread.cc" \
   "$CPP/tests/nativevm/a64_payload_smoke.cc" \
   -lm \
   -o "$OUT/a64_payload_smoke"
@@ -345,7 +364,8 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -o "$OUT/address_space_thread_smoke"
 
 echo "==== host loader symbol audit ===="
-if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" "$OUT/fixture_load_smoke" \
+if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" \
+    "$OUT/a64_extended_smoke" "$OUT/fixture_load_smoke" \
     "$OUT/guest_thread_smoke" "$OUT/runtime_pthread_smoke" \
     "$OUT/advanced_load_smoke" \
     "$OUT/android_packed_load_smoke" \
@@ -364,6 +384,9 @@ echo "PASS: payload smoke has no direct dlopen/dlsym import"
 
 echo "==== execute A64 decode smoke ===="
 "$OUT/a64_decode_smoke"
+
+echo "==== execute extended A64 CPU/FP/SIMD smoke ===="
+"$OUT/a64_extended_smoke"
 
 echo "==== execute payload through guest VM ===="
 "$OUT/a64_payload_smoke" "$PAYLOAD"

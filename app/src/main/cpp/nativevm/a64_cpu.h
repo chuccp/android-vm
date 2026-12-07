@@ -23,6 +23,8 @@ enum class A64FaultKind {
   kSegv,
   kIll,
   kTrap,
+  kAlignment,
+  kFpe,
 };
 
 struct A64CallResult {
@@ -36,24 +38,23 @@ struct A64CallResult {
 };
 
 class A64Cpu {
- public:
+public:
   using ExternalCall =
-      std::function<bool(uint64_t token, A64Cpu& cpu, std::string* error)>;
+      std::function<bool(uint64_t token, A64Cpu &cpu, std::string *error)>;
   using CancellationCheck = std::function<bool()>;
-  using SyscallHandler = std::function<bool(A64Cpu& cpu, std::string* error)>;
-  using BoundaryCheck =
-      std::function<bool(A64Cpu& cpu, std::string* error)>;
+  using SyscallHandler = std::function<bool(A64Cpu &cpu, std::string *error)>;
+  using BoundaryCheck = std::function<bool(A64Cpu &cpu, std::string *error)>;
   using FaultHandler =
-      std::function<bool(A64FaultKind kind, A64Cpu& cpu, std::string* error)>;
+      std::function<bool(A64FaultKind kind, A64Cpu &cpu, std::string *error)>;
 
-  A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
+  A64Cpu(GuestAddressSpace &address_space, A64ThreadContext &context,
          ExternalCall external_call);
 
-  bool SetStack(uintptr_t stack_base, size_t stack_size, std::string* error);
-  A64CallResult Call(uint64_t guest_pc, const std::vector<uint64_t>& arguments,
+  bool SetStack(uintptr_t stack_base, size_t stack_size, std::string *error);
+  A64CallResult Call(uint64_t guest_pc, const std::vector<uint64_t> &arguments,
                      uint64_t max_steps = 1000000);
   A64CallResult CallNested(uint64_t guest_pc,
-                           const std::vector<uint64_t>& arguments,
+                           const std::vector<uint64_t> &arguments,
                            uint64_t max_steps = 1000000);
 
   uint64_t ReadX(int index) const;
@@ -85,21 +86,28 @@ class A64Cpu {
   }
   A64FaultKind LastFault() const { return fault_kind_; }
   uint64_t FaultAddress() const { return fault_address_; }
-  A64ThreadContext& context() { return context_; }
+  A64ThreadContext &context() { return context_; }
 
- private:
-  bool Step(std::string* error);
-  bool HandleExternal(uint64_t token, std::string* error);
+private:
+  bool Step(std::string *error);
+  bool HandleExternal(uint64_t token, std::string *error);
   bool PollCancellation();
-  bool ReadMemoryValue(uint64_t address, size_t size, uint64_t* value,
-                       const char* operation, std::string* error);
+  bool ReadMemoryValue(uint64_t address, size_t size, uint64_t *value,
+                       const char *operation, std::string *error);
   bool WriteMemoryValue(uint64_t address, size_t size, uint64_t value,
-                        const char* operation, std::string* error);
+                        const char *operation, std::string *error);
+  bool Fault(A64FaultKind kind, uint64_t address, const char *operation,
+             std::string *error);
   void ClearExclusiveMonitor();
+  bool ExecuteStructureLoadStore(uint32_t instruction, uint64_t current_pc,
+                                 std::string *error);
+  bool ExecuteStructureReplicate(uint32_t instruction, uint64_t current_pc,
+                                 std::string *error);
+  bool ExecuteStructureSingle(uint32_t instruction, uint64_t current_pc,
+                              std::string *error);
   bool AccessVector(uint64_t address, int reg, size_t size, bool load,
-                    std::string* error);
-  bool MemoryFault(uint64_t address, const char* operation,
-                   std::string* error);
+                    std::string *error);
+  bool MemoryFault(uint64_t address, const char *operation, std::string *error);
 
   uint64_t ReadZ(int index) const;
   uint64_t ReadSp() const;
@@ -110,8 +118,8 @@ class A64Cpu {
   void SetNzcv(bool negative, bool zero, bool carry, bool overflow);
   bool ConditionHolds(uint32_t condition) const;
 
-  GuestAddressSpace& address_space_;
-  A64ThreadContext& context_;
+  GuestAddressSpace &address_space_;
+  A64ThreadContext &context_;
   ExternalCall external_call_;
   SyscallHandler syscall_handler_;
   BoundaryCheck boundary_check_;
@@ -130,4 +138,4 @@ class A64Cpu {
   bool exclusive_pair_ = false;
 };
 
-}  // namespace dexvm::nativevm
+} // namespace dexvm::nativevm

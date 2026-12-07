@@ -119,8 +119,9 @@ struct VersionNeedAux {
 };
 
 template <typename T>
-bool ReadObject(const std::vector<uint8_t>& data, size_t offset, T* out) {
-  if (out == nullptr || offset > data.size() || sizeof(T) > data.size() - offset) {
+bool ReadObject(const std::vector<uint8_t> &data, size_t offset, T *out) {
+  if (out == nullptr || offset > data.size() ||
+      sizeof(T) > data.size() - offset) {
     return false;
   }
   std::memcpy(out, data.data() + offset, sizeof(T));
@@ -133,7 +134,8 @@ uint64_t AlignDown(uint64_t value, uint64_t alignment) {
 
 uint64_t AlignUp(uint64_t value, uint64_t alignment) {
   const uint64_t mask = alignment - 1;
-  if (value > std::numeric_limits<uint64_t>::max() - mask) return 0;
+  if (value > std::numeric_limits<uint64_t>::max() - mask)
+    return 0;
   return (value + mask) & ~mask;
 }
 
@@ -141,11 +143,15 @@ bool IsPowerOfTwo(uint64_t value) {
   return value != 0 && (value & (value - 1)) == 0;
 }
 
-std::string ReadCString(const std::vector<uint8_t>& data, size_t start, size_t limit) {
-  if (start >= limit || limit > data.size()) return {};
+std::string ReadCString(const std::vector<uint8_t> &data, size_t start,
+                        size_t limit) {
+  if (start >= limit || limit > data.size())
+    return {};
   size_t end = start;
-  while (end < limit && data[end] != 0) ++end;
-  return std::string(reinterpret_cast<const char*>(data.data() + start), end - start);
+  while (end < limit && data[end] != 0)
+    ++end;
+  return std::string(reinterpret_cast<const char *>(data.data() + start),
+                     end - start);
 }
 
 struct ParsedElf {
@@ -158,11 +164,16 @@ struct ParsedElf {
   GuestTlsSegment tls_segment;
 };
 
-ParsedElf ParseHeaders(const std::vector<uint8_t>& data, std::string* error) {
+ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
   ParsedElf parsed;
-  if (data.size() < 64 || std::memcmp(data.data(), "\x7f" "ELF", 4) != 0 ||
+  if (data.size() < 64 ||
+      std::memcmp(data.data(),
+                  "\x7f"
+                  "ELF",
+                  4) != 0 ||
       data[4] != 2 || data[5] != 1 || data[6] != 1) {
-    if (error != nullptr) *error = "nativevm: invalid ELF64 identity";
+    if (error != nullptr)
+      *error = "nativevm: invalid ELF64 identity";
     return {};
   }
   uint16_t type = 0;
@@ -177,19 +188,22 @@ ParsedElf ParseHeaders(const std::vector<uint8_t>& data, std::string* error) {
   std::memcpy(&machine, data.data() + 18, sizeof(machine));
   std::memcpy(&program_offset, data.data() + 32, sizeof(program_offset));
   std::memcpy(&section_offset, data.data() + 40, sizeof(section_offset));
-  std::memcpy(&program_entry_size, data.data() + 54, sizeof(program_entry_size));
+  std::memcpy(&program_entry_size, data.data() + 54,
+              sizeof(program_entry_size));
   std::memcpy(&program_count, data.data() + 56, sizeof(program_count));
-  std::memcpy(&section_entry_size, data.data() + 58, sizeof(section_entry_size));
+  std::memcpy(&section_entry_size, data.data() + 58,
+              sizeof(section_entry_size));
   std::memcpy(&section_count, data.data() + 60, sizeof(section_count));
   if (type != kEtDyn || machine != kEmAarch64) {
-    if (error != nullptr) *error = "nativevm: ELF is not AArch64 ET_DYN";
+    if (error != nullptr)
+      *error = "nativevm: ELF is not AArch64 ET_DYN";
     return {};
   }
-  if (program_entry_size < 56 ||
-      program_offset > data.size() ||
+  if (program_entry_size < 56 || program_offset > data.size() ||
       static_cast<uint64_t>(program_count) * program_entry_size >
           data.size() - program_offset) {
-    if (error != nullptr) *error = "nativevm: invalid program header table";
+    if (error != nullptr)
+      *error = "nativevm: invalid program header table";
     return {};
   }
   for (uint16_t i = 0; i < program_count; ++i) {
@@ -198,49 +212,59 @@ ParsedElf ParseHeaders(const std::vector<uint8_t>& data, std::string* error) {
     ProgramHeader header;
     std::memcpy(&header.type, data.data() + offset, sizeof(header.type));
     std::memcpy(&header.flags, data.data() + offset + 4, sizeof(header.flags));
-    std::memcpy(&header.offset, data.data() + offset + 8, sizeof(header.offset));
+    std::memcpy(&header.offset, data.data() + offset + 8,
+                sizeof(header.offset));
     std::memcpy(&header.vaddr, data.data() + offset + 16, sizeof(header.vaddr));
     std::memcpy(&header.paddr, data.data() + offset + 24, sizeof(header.paddr));
-    std::memcpy(&header.filesz, data.data() + offset + 32, sizeof(header.filesz));
+    std::memcpy(&header.filesz, data.data() + offset + 32,
+                sizeof(header.filesz));
     std::memcpy(&header.memsz, data.data() + offset + 40, sizeof(header.memsz));
     std::memcpy(&header.align, data.data() + offset + 48, sizeof(header.align));
-    if (header.type == kPtDynamic) parsed.dynamic_file_offset = header.offset;
+    if (header.type == kPtDynamic)
+      parsed.dynamic_file_offset = header.offset;
     if (header.type == kPtTls) {
       if (header.filesz > header.memsz ||
           !IsPowerOfTwo(header.align == 0 ? 1 : header.align)) {
-        if (error != nullptr) *error = "nativevm: invalid PT_TLS";
+        if (error != nullptr)
+          *error = "nativevm: invalid PT_TLS";
         return {};
       }
-      parsed.tls_segment = GuestTlsSegment{
-          header.vaddr, header.filesz, header.memsz,
-          header.align == 0 ? 1 : header.align};
+      parsed.tls_segment =
+          GuestTlsSegment{header.vaddr, header.filesz, header.memsz,
+                          header.align == 0 ? 1 : header.align};
     }
     if (header.type == kPtLoad) {
       if (header.filesz > header.memsz || header.offset > data.size() ||
           header.filesz > data.size() - header.offset ||
           header.vaddr > std::numeric_limits<uint64_t>::max() - header.memsz) {
-        if (error != nullptr) *error = "nativevm: invalid PT_LOAD";
+        if (error != nullptr)
+          *error = "nativevm: invalid PT_LOAD";
         return {};
       }
       if (!IsPowerOfTwo(header.align)) {
-        if (error != nullptr) *error = "nativevm: invalid segment alignment";
+        if (error != nullptr)
+          *error = "nativevm: invalid segment alignment";
         return {};
       }
       parsed.image_min = std::min(parsed.image_min, header.vaddr);
-      parsed.image_max = std::max(parsed.image_max, header.vaddr + header.memsz);
+      parsed.image_max =
+          std::max(parsed.image_max, header.vaddr + header.memsz);
       parsed.image_align = std::max(parsed.image_align, header.align);
     }
     parsed.programs.push_back(header);
   }
-  if (parsed.image_min == std::numeric_limits<uint64_t>::max() || parsed.image_max <= parsed.image_min) {
-    if (error != nullptr) *error = "nativevm: ELF has no loadable image";
+  if (parsed.image_min == std::numeric_limits<uint64_t>::max() ||
+      parsed.image_max <= parsed.image_min) {
+    if (error != nullptr)
+      *error = "nativevm: ELF has no loadable image";
     return {};
   }
   if (section_offset != 0 && section_entry_size >= 64 && section_count != 0) {
     if (section_offset > data.size() ||
         static_cast<uint64_t>(section_count) * section_entry_size >
             data.size() - section_offset) {
-      if (error != nullptr) *error = "nativevm: invalid section header table";
+      if (error != nullptr)
+        *error = "nativevm: invalid section header table";
       return {};
     }
     for (uint16_t i = 0; i < section_count; ++i) {
@@ -248,48 +272,52 @@ ParsedElf ParseHeaders(const std::vector<uint8_t>& data, std::string* error) {
                             static_cast<size_t>(i) * section_entry_size;
       SectionHeader header;
       std::memcpy(&header.type, data.data() + offset + 4, sizeof(header.type));
-      std::memcpy(&header.offset, data.data() + offset + 24, sizeof(header.offset));
+      std::memcpy(&header.offset, data.data() + offset + 24,
+                  sizeof(header.offset));
       std::memcpy(&header.size, data.data() + offset + 32, sizeof(header.size));
       std::memcpy(&header.link, data.data() + offset + 40, sizeof(header.link));
-      std::memcpy(&header.entsize, data.data() + offset + 56, sizeof(header.entsize));
+      std::memcpy(&header.entsize, data.data() + offset + 56,
+                  sizeof(header.entsize));
       parsed.sections.push_back(header);
     }
   }
   return parsed;
 }
 
-}  // namespace
+} // namespace
 
-std::unique_ptr<ElfImage> ElfImage::Load(
-    GuestAddressSpace& address_space,
-    const std::vector<uint8_t>& bytes,
-    const std::string& guest_path,
-    const std::map<std::string, uint64_t>& external_symbols,
-    uint32_t generation,
-    std::string* error,
-    const std::set<std::string>& external_ifunc_symbols,
-    TlsOffsetAllocator tls_offset_allocator) {
+std::unique_ptr<ElfImage>
+ElfImage::Load(GuestAddressSpace &address_space,
+               const std::vector<uint8_t> &bytes, const std::string &guest_path,
+               const std::map<std::string, uint64_t> &external_symbols,
+               uint32_t generation, std::string *error,
+               const std::set<std::string> &external_ifunc_symbols,
+               TlsOffsetAllocator tls_offset_allocator) {
   if (generation == 0) {
-    if (error != nullptr) *error = "nativevm: module generation is zero";
+    if (error != nullptr)
+      *error = "nativevm: module generation is zero";
     return nullptr;
   }
   ParsedElf parsed = ParseHeaders(bytes, error);
-  if (parsed.image_max == 0) return nullptr;
+  if (parsed.image_max == 0)
+    return nullptr;
   const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
-  const uint64_t alignment =
-      std::max<uint64_t>(page_size, std::max<uint64_t>(0x1000, parsed.image_align));
+  const uint64_t alignment = std::max<uint64_t>(
+      page_size, std::max<uint64_t>(0x1000, parsed.image_align));
   const uint64_t image_start = AlignDown(parsed.image_min, alignment);
   const uint64_t image_end = AlignUp(parsed.image_max, alignment);
   if (image_end <= image_start ||
       image_end - image_start > std::numeric_limits<size_t>::max()) {
-    if (error != nullptr) *error = "nativevm: invalid image span";
+    if (error != nullptr)
+      *error = "nativevm: invalid image span";
     return nullptr;
   }
-  void* mapping = address_space.Reserve(
+  void *mapping = address_space.Reserve(
       static_cast<size_t>(image_end - image_start), PROT_READ | PROT_WRITE,
       guest_path, error, GuestMemoryKind::kModuleImage, generation,
       static_cast<size_t>(page_size));
-  if (mapping == nullptr) return nullptr;
+  if (mapping == nullptr)
+    return nullptr;
 
   auto image = std::unique_ptr<ElfImage>(new ElfImage());
   image->guest_path_ = guest_path;
@@ -299,41 +327,46 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   image->generation_ = generation;
   if (parsed.tls_segment.memsz != 0) {
     if (!tls_offset_allocator) {
-      if (error != nullptr) *error = "nativevm: missing TLS offset allocator";
+      if (error != nullptr)
+        *error = "nativevm: missing TLS offset allocator";
       return nullptr;
     }
     image->tls_segment_ = parsed.tls_segment;
-    image->tls_offset_ = tls_offset_allocator(
-        parsed.tls_segment.memsz, parsed.tls_segment.align);
+    image->tls_offset_ = tls_offset_allocator(parsed.tls_segment.memsz,
+                                              parsed.tls_segment.align);
     if (image->tls_offset_ == 0) {
-      if (error != nullptr) *error = "nativevm: Guest TLS space exhausted";
+      if (error != nullptr)
+        *error = "nativevm: Guest TLS space exhausted";
       return nullptr;
     }
   }
 
-  for (const ProgramHeader& header : parsed.programs) {
+  for (const ProgramHeader &header : parsed.programs) {
     image->program_headers_.push_back(GuestProgramHeader{
         header.type, header.flags, header.offset, header.vaddr, header.paddr,
         header.filesz, header.memsz, header.align});
-    if (header.type != kPtLoad) continue;
+    if (header.type != kPtLoad)
+      continue;
     uintptr_t target = image->load_bias_ + static_cast<uintptr_t>(header.vaddr);
     if (header.filesz != 0 &&
         !address_space.Write(target, bytes.data() + header.offset,
                              static_cast<size_t>(header.filesz))) {
-      if (error != nullptr) *error = "nativevm: failed to copy PT_LOAD";
+      if (error != nullptr)
+        *error = "nativevm: failed to copy PT_LOAD";
       return nullptr;
     }
   }
 
   std::vector<SymbolEntry> symbols;
   bool dynsym_found = false;
-  for (const SectionHeader& section : parsed.sections) {
+  for (const SectionHeader &section : parsed.sections) {
     if (section.type != kShtDynsym || section.entsize < 24 ||
-        section.offset > bytes.size() || section.size > bytes.size() - section.offset ||
+        section.offset > bytes.size() ||
+        section.size > bytes.size() - section.offset ||
         section.link >= parsed.sections.size()) {
       continue;
     }
-    const SectionHeader& string_section = parsed.sections[section.link];
+    const SectionHeader &string_section = parsed.sections[section.link];
     if (string_section.offset > bytes.size() ||
         string_section.size > bytes.size() - string_section.offset) {
       break;
@@ -341,61 +374,73 @@ std::unique_ptr<ElfImage> ElfImage::Load(
     dynsym_found = true;
     const size_t count = static_cast<size_t>(section.size / section.entsize);
     for (size_t i = 0; i < count; ++i) {
-      const size_t offset = static_cast<size_t>(section.offset) + i * section.entsize;
+      const size_t offset =
+          static_cast<size_t>(section.offset) + i * section.entsize;
       SymbolEntry symbol;
-      std::memcpy(&symbol.name_offset, bytes.data() + offset, sizeof(symbol.name_offset));
+      std::memcpy(&symbol.name_offset, bytes.data() + offset,
+                  sizeof(symbol.name_offset));
       std::memcpy(&symbol.info, bytes.data() + offset + 4, sizeof(symbol.info));
       std::memcpy(&symbol.section_index, bytes.data() + offset + 6,
                   sizeof(symbol.section_index));
-      std::memcpy(&symbol.value, bytes.data() + offset + 8, sizeof(symbol.value));
-      std::memcpy(&symbol.size, bytes.data() + offset + 16, sizeof(symbol.size));
+      std::memcpy(&symbol.value, bytes.data() + offset + 8,
+                  sizeof(symbol.value));
+      std::memcpy(&symbol.size, bytes.data() + offset + 16,
+                  sizeof(symbol.size));
       symbols.push_back(symbol);
     }
     auto resolve_symbol_name = [&](uint32_t name_offset) {
       const size_t string_start = static_cast<size_t>(string_section.offset);
-      return ReadCString(bytes, string_start + name_offset,
-                         static_cast<size_t>(string_section.offset + string_section.size));
+      return ReadCString(
+          bytes, string_start + name_offset,
+          static_cast<size_t>(string_section.offset + string_section.size));
     };
     for (size_t i = 0; i < symbols.size(); ++i) {
       std::string name = resolve_symbol_name(symbols[i].name_offset);
-      if (name.empty() || symbols[i].section_index == 0 || symbols[i].value == 0) continue;
+      if (name.empty() || symbols[i].section_index == 0 ||
+          symbols[i].value == 0)
+        continue;
       GuestSymbol guest_symbol;
       guest_symbol.module = GuestModuleId{image->generation_};
       guest_symbol.address =
           image->load_bias_ + static_cast<uintptr_t>(symbols[i].value);
       guest_symbol.size = symbols[i].size;
       guest_symbol.name = std::move(name);
-      guest_symbol.is_ifunc =
-          (symbols[i].info & 0xFu) == kSttGnuIfunc;
+      guest_symbol.is_ifunc = (symbols[i].info & 0xFu) == kSttGnuIfunc;
       image->symbols_[guest_symbol.name] = std::move(guest_symbol);
     }
     break;
   }
   if (symbols.empty() || !dynsym_found) {
-    if (error != nullptr) *error = "nativevm: missing .dynsym/.dynstr";
+    if (error != nullptr)
+      *error = "nativevm: missing .dynsym/.dynstr";
     return nullptr;
   }
 
   auto symbol_name = [&](uint32_t symbol_index) {
-    if (symbol_index >= symbols.size()) return std::string();
+    if (symbol_index >= symbols.size())
+      return std::string();
     const size_t string_start = 0;
     (void)string_start;
-    for (const SectionHeader& section : parsed.sections) {
-      if (section.type != kShtDynsym || section.link >= parsed.sections.size()) continue;
-      const SectionHeader& strings = parsed.sections[section.link];
-      return ReadCString(bytes, static_cast<size_t>(strings.offset) + symbols[symbol_index].name_offset,
+    for (const SectionHeader &section : parsed.sections) {
+      if (section.type != kShtDynsym || section.link >= parsed.sections.size())
+        continue;
+      const SectionHeader &strings = parsed.sections[section.link];
+      return ReadCString(bytes,
+                         static_cast<size_t>(strings.offset) +
+                             symbols[symbol_index].name_offset,
                          static_cast<size_t>(strings.offset + strings.size));
     }
     return std::string();
   };
 
   std::map<uint16_t, std::string> version_names;
-  for (const SectionHeader& section : parsed.sections) {
+  for (const SectionHeader &section : parsed.sections) {
     if (section.type != kShtGnuVerdef && section.type != kShtGnuVerneed) {
       continue;
     }
-    if (section.link >= parsed.sections.size()) continue;
-    const SectionHeader& strings = parsed.sections[section.link];
+    if (section.link >= parsed.sections.size())
+      continue;
+    const SectionHeader &strings = parsed.sections[section.link];
     if (strings.offset > bytes.size() ||
         strings.size > bytes.size() - strings.offset ||
         section.offset > bytes.size() ||
@@ -415,10 +460,11 @@ std::unique_ptr<ElfImage> ElfImage::Load(
         }
         VersionAux aux;
         std::memcpy(&aux, bytes.data() + entry + definition.aux, sizeof(aux));
-        version_names[definition.index] = ReadCString(
-            bytes, static_cast<size_t>(strings.offset) + aux.name,
-            static_cast<size_t>(strings.offset + strings.size));
-        if (definition.next == 0) break;
+        version_names[definition.index] =
+            ReadCString(bytes, static_cast<size_t>(strings.offset) + aux.name,
+                        static_cast<size_t>(strings.offset + strings.size));
+        if (definition.next == 0)
+          break;
         relative += definition.next;
       } else {
         VersionNeed need;
@@ -433,19 +479,21 @@ std::unique_ptr<ElfImage> ElfImage::Load(
              ++aux_index) {
           VersionNeedAux aux;
           std::memcpy(&aux, bytes.data() + entry + aux_relative, sizeof(aux));
-          version_names[aux.other & 0x7fffu] = ReadCString(
-              bytes, static_cast<size_t>(strings.offset) + aux.name,
-              static_cast<size_t>(strings.offset + strings.size));
-          if (aux.next == 0) break;
+          version_names[aux.other & 0x7fffu] =
+              ReadCString(bytes, static_cast<size_t>(strings.offset) + aux.name,
+                          static_cast<size_t>(strings.offset + strings.size));
+          if (aux.next == 0)
+            break;
           aux_relative += aux.next;
         }
-        if (need.next == 0) break;
+        if (need.next == 0)
+          break;
         relative += need.next;
       }
     }
   }
-  const SectionHeader* version_symbols = nullptr;
-  for (const SectionHeader& section : parsed.sections) {
+  const SectionHeader *version_symbols = nullptr;
+  for (const SectionHeader &section : parsed.sections) {
     if (section.type == kShtGnuVersym) {
       version_symbols = &section;
       break;
@@ -470,14 +518,16 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   };
   for (uint32_t index = 0; index < symbols.size(); ++index) {
     const auto [version, hidden] = symbol_version(index);
-    if (version.empty()) continue;
+    if (version.empty())
+      continue;
     const std::string name = symbol_name(index);
     if (!name.empty()) {
       image->versioned_symbols_[name + (hidden ? "@" : "@@") + version] =
           version;
     }
     auto symbol = image->symbols_.find(name);
-    if (symbol == image->symbols_.end()) continue;
+    if (symbol == image->symbols_.end())
+      continue;
     GuestSymbol aliased = symbol->second;
     aliased.name = name + (hidden ? "@" : "@@") + version;
     image->symbols_[aliased.name] = std::move(aliased);
@@ -502,95 +552,101 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   uint64_t fini_array_size = 0;
   uint64_t fini = 0;
   for (uint64_t offset = parsed.dynamic_file_offset;
-       offset + 16 <= bytes.size();
-       offset += 16) {
+       offset + 16 <= bytes.size(); offset += 16) {
     DynamicEntry entry;
-    std::memcpy(&entry.tag, bytes.data() + static_cast<size_t>(offset), sizeof(entry.tag));
+    std::memcpy(&entry.tag, bytes.data() + static_cast<size_t>(offset),
+                sizeof(entry.tag));
     std::memcpy(&entry.value, bytes.data() + static_cast<size_t>(offset) + 8,
                 sizeof(entry.value));
-    if (entry.tag == kDtNull) break;
+    if (entry.tag == kDtNull)
+      break;
     switch (entry.tag) {
-      case kDtNeeded: {
-        // DT_NEEDED values are dynstr offsets. Resolve through the first dynstr.
-        for (const SectionHeader& section : parsed.sections) {
-          if (section.type != kShtDynsym || section.link >= parsed.sections.size()) continue;
-          const SectionHeader& strings = parsed.sections[section.link];
-          std::string needed = ReadCString(
-              bytes, static_cast<size_t>(strings.offset + entry.value),
-              static_cast<size_t>(strings.offset + strings.size));
-          if (!needed.empty()) image->needed_.push_back(std::move(needed));
-          break;
-        }
+    case kDtNeeded: {
+      // DT_NEEDED values are dynstr offsets. Resolve through the first dynstr.
+      for (const SectionHeader &section : parsed.sections) {
+        if (section.type != kShtDynsym ||
+            section.link >= parsed.sections.size())
+          continue;
+        const SectionHeader &strings = parsed.sections[section.link];
+        std::string needed = ReadCString(
+            bytes, static_cast<size_t>(strings.offset + entry.value),
+            static_cast<size_t>(strings.offset + strings.size));
+        if (!needed.empty())
+          image->needed_.push_back(std::move(needed));
         break;
       }
-      case kDtRela:
-        rela = entry.value;
-        break;
-      case kDtRelaSz:
-        rela_size = entry.value;
-        break;
-      case kDtRelaEnt:
-        rela_entry_size = entry.value;
-        break;
-      case kDtPltRel:
-        plt_rel = entry.value;
-        break;
-      case kDtJmpRel:
-        jmprel = entry.value;
-        break;
-      case kDtPltRelSz:
-        jmprel_size = entry.value;
-        break;
-      case kDtInitArray:
-        init_array = entry.value;
-        break;
-      case kDtInitArraySz:
-        init_array_size = entry.value;
-        break;
-      case kDtFiniArray:
-        fini_array = entry.value;
-        break;
-      case kDtFiniArraySz:
-        fini_array_size = entry.value;
-        break;
-      case kDtFini:
-        fini = entry.value;
-        break;
-      case kDtRelr:
-      case kDtAndroidRelr:
-        relr = entry.value;
-        break;
-      case kDtRelrSz:
-      case kDtAndroidRelrSz:
-        relr_size = entry.value;
-        break;
-      case kDtRelrEnt:
-      case kDtAndroidRelrEnt:
-        relr_entry_size = entry.value;
-        break;
-      case kDtAndroidRel:
-        android_rel = entry.value;
-        break;
-      case kDtAndroidRelSz:
-        android_rel_size = entry.value;
-        break;
-      case kDtAndroidRela:
-        android_rela = entry.value;
-        break;
-      case kDtAndroidRelaSz:
-        android_rela_size = entry.value;
-        break;
-      default:
-        break;
+      break;
+    }
+    case kDtRela:
+      rela = entry.value;
+      break;
+    case kDtRelaSz:
+      rela_size = entry.value;
+      break;
+    case kDtRelaEnt:
+      rela_entry_size = entry.value;
+      break;
+    case kDtPltRel:
+      plt_rel = entry.value;
+      break;
+    case kDtJmpRel:
+      jmprel = entry.value;
+      break;
+    case kDtPltRelSz:
+      jmprel_size = entry.value;
+      break;
+    case kDtInitArray:
+      init_array = entry.value;
+      break;
+    case kDtInitArraySz:
+      init_array_size = entry.value;
+      break;
+    case kDtFiniArray:
+      fini_array = entry.value;
+      break;
+    case kDtFiniArraySz:
+      fini_array_size = entry.value;
+      break;
+    case kDtFini:
+      fini = entry.value;
+      break;
+    case kDtRelr:
+    case kDtAndroidRelr:
+      relr = entry.value;
+      break;
+    case kDtRelrSz:
+    case kDtAndroidRelrSz:
+      relr_size = entry.value;
+      break;
+    case kDtRelrEnt:
+    case kDtAndroidRelrEnt:
+      relr_entry_size = entry.value;
+      break;
+    case kDtAndroidRel:
+      android_rel = entry.value;
+      break;
+    case kDtAndroidRelSz:
+      android_rel_size = entry.value;
+      break;
+    case kDtAndroidRela:
+      android_rela = entry.value;
+      break;
+    case kDtAndroidRelaSz:
+      android_rela_size = entry.value;
+      break;
+    default:
+      break;
     }
   }
   if (parsed.dynamic_file_offset == 0 ||
       parsed.dynamic_file_offset >= bytes.size()) {
-    if (error != nullptr) *error = "nativevm: missing PT_DYNAMIC";
+    if (error != nullptr)
+      *error = "nativevm: missing PT_DYNAMIC";
     return nullptr;
   }
   if (rela_entry_size != 24 || plt_rel != kDtRela) {
-    if (error != nullptr) *error = "nativevm: only ELF RELA relocations are supported";
+    if (error != nullptr)
+      *error = "nativevm: only ELF RELA relocations are supported";
     return nullptr;
   }
 
@@ -600,7 +656,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
     if (implicit_addend) {
       uint64_t current = 0;
       if (!address_space.ReadU64(target, &current)) {
-        if (error != nullptr) *error = "nativevm: relocation target read fault";
+        if (error != nullptr)
+          *error = "nativevm: relocation target read fault";
         return false;
       }
       addend = static_cast<int64_t>(current);
@@ -614,12 +671,11 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       image->ifunc_relocations_.push_back(GuestIfuncRelocation{
           target, image->load_bias_ + static_cast<uint64_t>(addend)});
       return true;
-    } else if (type == kRAarch64TlsDtpmod ||
-               type == kRAarch64TlsDtprel ||
+    } else if (type == kRAarch64TlsDtpmod || type == kRAarch64TlsDtprel ||
                type == kRAarch64TlsTprel) {
-      if (image->tls_segment_.memsz == 0 ||
-          symbol_index >= symbols.size()) {
-        if (error != nullptr) *error = "nativevm: invalid TLS relocation";
+      if (image->tls_segment_.memsz == 0 || symbol_index >= symbols.size()) {
+        if (error != nullptr)
+          *error = "nativevm: invalid TLS relocation";
         return false;
       }
       if (type == kRAarch64TlsDtpmod) {
@@ -636,22 +692,23 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       }
     } else if (type == kRAarch64TlsDesc) {
       if (image->tls_segment_.memsz == 0) {
-        if (error != nullptr) *error = "nativevm: invalid TLSDESC relocation";
+        if (error != nullptr)
+          *error = "nativevm: invalid TLSDESC relocation";
         return false;
       }
       uint64_t symbol_offset = static_cast<uint64_t>(addend);
       if (symbol_index != 0) {
         if (symbol_index >= symbols.size()) {
-          if (error != nullptr) *error = "nativevm: invalid TLSDESC symbol";
+          if (error != nullptr)
+            *error = "nativevm: invalid TLSDESC symbol";
           return false;
         }
-        symbol_offset +=
-            static_cast<uint64_t>(
-                static_cast<int64_t>(symbols[symbol_index].value) -
-                static_cast<int64_t>(image->tls_segment_.vaddr));
+        symbol_offset += static_cast<uint64_t>(
+            static_cast<int64_t>(symbols[symbol_index].value) -
+            static_cast<int64_t>(image->tls_segment_.vaddr));
       }
-      image->tlsdesc_relocations_.push_back(GuestTlsdescRelocation{
-          target, image->generation_, symbol_offset});
+      image->tlsdesc_relocations_.push_back(
+          GuestTlsdescRelocation{target, image->generation_, symbol_offset});
       return true;
     } else if (type == kRAarch64Abs64 || type == kRAarch64GlobDat ||
                type == kRAarch64JumpSlot) {
@@ -677,43 +734,54 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       } else {
         auto external = external_symbols.find(name);
         if (!version.empty()) {
-          external = external_symbols.find(
-              name + (hidden ? "@" : "@@") + version);
+          external =
+              external_symbols.find(name + (hidden ? "@" : "@@") + version);
         }
         if (external == external_symbols.end()) {
           external = external_symbols.find(name);
         }
         if (external == external_symbols.end()) {
-          if (error != nullptr) *error = "nativevm: unresolved symbol " + name;
-          return false;
-        }
-        if (symbol_is_ifunc) {
-          image->ifunc_relocations_.push_back(GuestIfuncRelocation{
-              target, external->second + static_cast<uint64_t>(addend)});
+          const bool weak_undefined =
+              ((symbols[symbol_index].info >> 4) & 0xFu) == 2 &&
+              symbols[symbol_index].section_index == 0;
+          if (!weak_undefined) {
+            if (error != nullptr)
+              *error = "nativevm: unresolved symbol " + name;
+            return false;
+          }
+          value = static_cast<uint64_t>(addend);
+        } else {
+          if (symbol_is_ifunc) {
+            image->ifunc_relocations_.push_back(GuestIfuncRelocation{
+                target, external->second + static_cast<uint64_t>(addend)});
+            image->external_symbol_count_++;
+            return true;
+          }
+          value = external->second + static_cast<uint64_t>(addend);
           image->external_symbol_count_++;
-          return true;
         }
-        value = external->second + static_cast<uint64_t>(addend);
-        image->external_symbol_count_++;
       }
     } else {
       if (error != nullptr) {
-        *error = "nativevm: unsupported relocation type " +
-                 std::to_string(type);
+        *error =
+            "nativevm: unsupported relocation type " + std::to_string(type);
       }
       return false;
     }
     if (!address_space.WriteU64(target, value)) {
-      if (error != nullptr) *error = "nativevm: relocation target outside image";
+      if (error != nullptr)
+        *error = "nativevm: relocation target outside image";
       return false;
     }
     return true;
   };
 
   auto apply_relocations = [&](uint64_t table, uint64_t table_size) -> bool {
-    if (table == 0 || table_size == 0) return true;
+    if (table == 0 || table_size == 0)
+      return true;
     if (table_size % 24 != 0) {
-      if (error != nullptr) *error = "nativevm: invalid RELA size";
+      if (error != nullptr)
+        *error = "nativevm: invalid RELA size";
       return false;
     }
     for (uint64_t offset = 0; offset < table_size; offset += 24) {
@@ -724,8 +792,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
           image->load_bias_ + static_cast<uintptr_t>(table + offset);
       if (!address_space.ReadU64(source, &relocation_offset) ||
           !address_space.ReadU64(source + 8, &info) ||
-          !address_space.ReadU64(
-              source + 16, reinterpret_cast<uint64_t*>(&addend)) ||
+          !address_space.ReadU64(source + 16,
+                                 reinterpret_cast<uint64_t *>(&addend)) ||
           !apply_one_relocation(relocation_offset, info, addend, false)) {
         if (error != nullptr && error->empty()) {
           *error = "nativevm: RELA outside image";
@@ -738,17 +806,16 @@ std::unique_ptr<ElfImage> ElfImage::Load(
 
   auto apply_android_packed = [&](uint64_t table, uint64_t table_size,
                                   bool has_addends) -> bool {
-    if (table == 0 || table_size == 0) return true;
-    const uintptr_t data =
-        image->load_bias_ + static_cast<uintptr_t>(table);
+    if (table == 0 || table_size == 0)
+      return true;
+    const uintptr_t data = image->load_bias_ + static_cast<uintptr_t>(table);
     uint64_t cursor = 0;
     uint32_t magic = 0;
-    if (table_size >= sizeof(magic) &&
-        address_space.ReadU32(data, &magic) &&
-        magic == 0x32535041u) {  // "APS2"
+    if (table_size >= sizeof(magic) && address_space.ReadU32(data, &magic) &&
+        magic == 0x32535041u) { // "APS2"
       cursor = sizeof(magic);
     }
-    auto pop_sleb = [&](int64_t* output) {
+    auto pop_sleb = [&](int64_t *output) {
       uint64_t value = 0;
       unsigned shift = 0;
       uint8_t byte = 0;
@@ -767,16 +834,18 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       *output = static_cast<int64_t>(value);
       return true;
     };
-    auto pop_size = [&](uint64_t* output) {
+    auto pop_size = [&](uint64_t *output) {
       int64_t value = 0;
-      if (!pop_sleb(&value) || value < 0) return false;
+      if (!pop_sleb(&value) || value < 0)
+        return false;
       *output = static_cast<uint64_t>(value);
       return true;
     };
     uint64_t relocation_count = 0;
     uint64_t relocation_offset = 0;
     if (!pop_size(&relocation_count) || !pop_size(&relocation_offset)) {
-      if (error != nullptr) *error = "nativevm: truncated packed relocation";
+      if (error != nullptr)
+        *error = "nativevm: truncated packed relocation";
       return false;
     }
     constexpr uint64_t kGroupedByInfo = 1;
@@ -790,7 +859,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       uint64_t group_flags = 0;
       if (!pop_size(&group_size) || !pop_size(&group_flags) ||
           group_size == 0 || group_size > relocation_count - processed) {
-        if (error != nullptr) *error = "nativevm: invalid packed group";
+        if (error != nullptr)
+          *error = "nativevm: invalid packed group";
         return false;
       }
       int64_t grouped_offset_delta = 0;
@@ -809,7 +879,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
           addend = 0;
         } else if (grouped_addend) {
           int64_t delta = 0;
-          if (!pop_sleb(&delta)) return false;
+          if (!pop_sleb(&delta))
+            return false;
           addend += delta;
         }
       }
@@ -819,7 +890,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
               static_cast<int64_t>(relocation_offset) + grouped_offset_delta);
         } else {
           int64_t delta = 0;
-          if (!pop_sleb(&delta)) return false;
+          if (!pop_sleb(&delta))
+            return false;
           relocation_offset = static_cast<uint64_t>(
               static_cast<int64_t>(relocation_offset) + delta);
         }
@@ -828,7 +900,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
         }
         if (has_addends && has && !grouped_addend) {
           int64_t delta = 0;
-          if (!pop_sleb(&delta)) return false;
+          if (!pop_sleb(&delta))
+            return false;
           addend += delta;
         }
         if (!apply_one_relocation(relocation_offset, info, addend,
@@ -842,20 +915,22 @@ std::unique_ptr<ElfImage> ElfImage::Load(
   };
 
   auto apply_relr = [&]() -> bool {
-    if (relr == 0 || relr_size == 0) return true;
+    if (relr == 0 || relr_size == 0)
+      return true;
     if (relr_entry_size != sizeof(uint64_t) ||
         relr_size % sizeof(uint64_t) != 0) {
-      if (error != nullptr) *error = "nativevm: invalid RELR table";
+      if (error != nullptr)
+        *error = "nativevm: invalid RELR table";
       return false;
     }
     uint64_t next_offset = 0;
-    const uintptr_t table =
-        image->load_bias_ + static_cast<uintptr_t>(relr);
+    const uintptr_t table = image->load_bias_ + static_cast<uintptr_t>(relr);
     for (uint64_t relative = 0; relative < relr_size;
          relative += sizeof(uint64_t)) {
       uint64_t entry = 0;
       if (!address_space.ReadU64(table + relative, &entry)) {
-        if (error != nullptr) *error = "nativevm: RELR outside image";
+        if (error != nullptr)
+          *error = "nativevm: RELR outside image";
         return false;
       }
       if ((entry & 1u) == 0) {
@@ -863,8 +938,7 @@ std::unique_ptr<ElfImage> ElfImage::Load(
         uint64_t value = 0;
         const uintptr_t target = image->load_bias_ + next_offset;
         if (!address_space.ReadU64(target, &value) ||
-            !address_space.WriteU64(target,
-                                    value + image->load_bias_)) {
+            !address_space.WriteU64(target, value + image->load_bias_)) {
           if (error != nullptr) {
             *error = "nativevm: invalid RELR target";
           }
@@ -875,12 +949,12 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       }
       for (unsigned bit = 1; bit < 64; ++bit) {
         next_offset += sizeof(uint64_t);
-        if ((entry & (uint64_t{1} << bit)) == 0) continue;
+        if ((entry & (uint64_t{1} << bit)) == 0)
+          continue;
         uint64_t value = 0;
         const uintptr_t target = image->load_bias_ + next_offset;
         if (!address_space.ReadU64(target, &value) ||
-            !address_space.WriteU64(target,
-                                    value + image->load_bias_)) {
+            !address_space.WriteU64(target, value + image->load_bias_)) {
           if (error != nullptr) {
             *error = "nativevm: invalid RELR bitmap target";
           }
@@ -901,7 +975,8 @@ std::unique_ptr<ElfImage> ElfImage::Load(
 
   if (init_array != 0 && init_array_size != 0) {
     if (init_array_size % 8 != 0) {
-      if (error != nullptr) *error = "nativevm: invalid init_array size";
+      if (error != nullptr)
+        *error = "nativevm: invalid init_array size";
       return nullptr;
     }
     for (uint64_t offset = 0; offset < init_array_size; offset += 8) {
@@ -909,45 +984,52 @@ std::unique_ptr<ElfImage> ElfImage::Load(
       if (!address_space.ReadU64(
               image->load_bias_ + static_cast<uintptr_t>(init_array + offset),
               &address)) {
-        if (error != nullptr) *error = "nativevm: init_array outside image";
+        if (error != nullptr)
+          *error = "nativevm: init_array outside image";
         return nullptr;
       }
-      if (address != 0) image->initializers_.push_back(address);
+      if (address != 0)
+        image->initializers_.push_back(address);
     }
   }
   if (fini_array_size != 0) {
     if (fini_array == 0 || fini_array_size % 8 != 0) {
-      if (error != nullptr) *error = "nativevm: invalid fini_array size";
+      if (error != nullptr)
+        *error = "nativevm: invalid fini_array size";
       return nullptr;
     }
     for (uint64_t offset = 0; offset < fini_array_size; offset += 8) {
       uint64_t address = 0;
-      if (!address_space.ReadU64(
-              image->load_bias_ +
-                  static_cast<uintptr_t>(fini_array + fini_array_size - 8 -
-                                         offset),
-              &address)) {
-        if (error != nullptr) *error = "nativevm: fini_array outside image";
+      if (!address_space.ReadU64(image->load_bias_ +
+                                     static_cast<uintptr_t>(fini_array +
+                                                            fini_array_size -
+                                                            8 - offset),
+                                 &address)) {
+        if (error != nullptr)
+          *error = "nativevm: fini_array outside image";
         return nullptr;
       }
-      if (address != 0) image->finalizers_.push_back(address);
+      if (address != 0)
+        image->finalizers_.push_back(address);
     }
   }
   if (fini != 0) {
     const uint64_t address = image->load_bias_ + fini;
-    if (address != 0) image->finalizers_.push_back(address);
+    if (address != 0)
+      image->finalizers_.push_back(address);
   }
   return image;
 }
 
-bool ElfImage::has_symbol(const std::string& name) const {
+bool ElfImage::has_symbol(const std::string &name) const {
   return symbols_.find(name) != symbols_.end();
 }
 
-GuestSymbol ElfImage::FindSymbol(const std::string& name) const {
+GuestSymbol ElfImage::FindSymbol(const std::string &name) const {
   auto it = symbols_.find(name);
-  if (it == symbols_.end()) return {};
+  if (it == symbols_.end())
+    return {};
   return it->second;
 }
 
-}  // namespace dexvm::nativevm
+} // namespace dexvm::nativevm

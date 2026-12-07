@@ -1,10 +1,11 @@
 #include "nativevm/a64_cpu.h"
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cmath>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <utility>
 
@@ -19,6 +20,24 @@ namespace {
 
 constexpr int kRegSp = 31;
 
+struct ScalarMemoryOperation {
+  bool load;
+  bool prefetch;
+  bool sign_extend;
+  bool destination_64;
+};
+
+ScalarMemoryOperation DecodeScalarMemoryOperation(unsigned size, unsigned opc) {
+  const bool store = opc == 0;
+  const bool prefetch = opc == 3 && size >= 2;
+  return {
+      .load = !store && !prefetch,
+      .prefetch = prefetch,
+      .sign_extend = opc >= 2,
+      .destination_64 = opc == 2 || (opc == 1 && size == 3),
+  };
+}
+
 uint64_t SignExtend(uint64_t value, unsigned bits) {
   const uint64_t sign = 1ULL << (bits - 1);
   const uint64_t mask = (1ULL << bits) - 1;
@@ -29,6 +48,40 @@ uint64_t SignExtend(uint64_t value, unsigned bits) {
 uint64_t WidthMask(unsigned bits) {
   return bits >= 64 ? std::numeric_limits<uint64_t>::max()
                     : ((1ULL << bits) - 1);
+}
+
+uint64_t ExtendRegisterOffset(uint64_t value, unsigned option, unsigned shift) {
+  uint64_t extended = 0;
+  switch (option) {
+  case 0: // UXTB
+    extended = value & 0xFFu;
+    break;
+  case 1: // UXTH
+    extended = value & 0xFFFFu;
+    break;
+  case 2: // UXTW
+    extended = value & 0xFFFFFFFFu;
+    break;
+  case 3: // LSL, also encoded as UXTX
+    extended = value;
+    break;
+  case 4: // SXTB
+    extended =
+        static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(value)));
+    break;
+  case 5: // SXTH
+    extended = static_cast<uint64_t>(
+        static_cast<int64_t>(static_cast<int16_t>(value)));
+    break;
+  case 6: // SXTW
+    extended = static_cast<uint64_t>(
+        static_cast<int64_t>(static_cast<int32_t>(value)));
+    break;
+  case 7: // SXTX
+    extended = value;
+    break;
+  }
+  return extended << shift;
 }
 
 uint64_t RotateRightWidth(uint64_t value, unsigned rotation, unsigned bits) {
@@ -66,8 +119,8 @@ bool DecodeLogicalImmediate(uint32_t n, uint32_t immr, uint32_t imms,
   const uint32_t s = imms & level_mask;
   const uint32_t r = immr & level_mask;
   if (element_bits > bits || s == level_mask) return false;
-  uint64_t element =
-      s + 1 >= 64 ? std::numeric_limits<uint64_t>::max() : (1ULL << (s + 1)) - 1;
+  uint64_t element = s + 1 >= 64 ? std::numeric_limits<uint64_t>::max()
+                                 : (1ULL << (s + 1)) - 1;
   element = RotateRightWidth(element, r, element_bits);
   uint64_t result = 0;
   for (unsigned offset = 0; offset < bits; offset += element_bits) {
@@ -88,16 +141,13 @@ uint64_t ExpandFpImmediate(uint32_t imm8, bool double_precision) {
   const uint64_t exponent_mid = (imm8 >> 4) & 0x3u;
   const uint64_t fraction = static_cast<uint64_t>(imm8 & 0xFu) << 48;
   if (double_precision) {
-    const uint64_t exponent = (exponent_high << 10) |
-                              (repeated ? 0xFFull << 2 : 0) |
-                              exponent_mid;
+    const uint64_t exponent =
+        (exponent_high << 10) | (repeated ? 0xFFull << 2 : 0) | exponent_mid;
     return (sign << 63) | (exponent << 52) | fraction;
   }
-  const uint64_t exponent = (exponent_high << 7) |
-                            (repeated ? 0x1Full << 2 : 0) |
-                            exponent_mid;
-  return ((sign << 31) | (exponent << 23) | (fraction >> 29)) &
-         0xFFFFFFFFu;
+  const uint64_t exponent =
+      (exponent_high << 7) | (repeated ? 0x1Full << 2 : 0) | exponent_mid;
+  return ((sign << 31) | (exponent << 23) | (fraction >> 29)) & 0xFFFFFFFFu;
 }
 
 double ReadScalarDouble(const A64ThreadContext& context, int reg) {
@@ -120,16 +170,364 @@ void WriteScalarFloat(A64ThreadContext& context, int reg, float value) {
   std::memcpy(context.vector[reg], &value, sizeof(value));
 }
 
-}  // namespace
+constexpr uint32_t kFpInvalid = 1u << 0;
+constexpr uint32_t kFpDivideByZero = 1u << 1;
+constexpr uint32_t kFpOverflow = 1u << 2;
+constexpr uint32_t kFpUnderflow = 1u << 3;
+constexpr uint32_t kFpInexact = 1u << 4;
+constexpr uint32_t kFpCumulativeMask = 0x1Fu;
+
+void SetFpFlags(A64ThreadContext& context, uint32_t flags) {
+  context.fpsr |= flags & kFpCumulativeMask;
+}
+
+bool FpExceptionTrapped(const A64ThreadContext& context, uint32_t flags) {
+  const uint32_t raised = flags & kFpCumulativeMask;
+  const uint32_t enabled = (context.fpcr >> 8) & kFpCumulativeMask;
+  return (raised & enabled) != 0;
+}
+
+uint32_t ClassifyFpArithmetic(long double left, long double right,
+                              long double result, unsigned operation,
+                              bool single_precision) {
+  uint32_t flags = 0;
+  if (operation == 1) {
+    if ((left == 0 && right == 0) || (std::isinf(left) && std::isinf(right))) {
+      flags |= kFpInvalid;
+    } else if (right == 0) {
+      flags |= kFpDivideByZero;
+    }
+  }
+  if (std::isfinite(left) && std::isfinite(right) && std::isinf(result)) {
+    flags |= kFpOverflow | kFpInexact;
+  }
+  if (std::isfinite(result) && result != 0 &&
+      std::fabs(result) <
+          (single_precision
+               ? static_cast<long double>(std::numeric_limits<float>::min())
+               : static_cast<long double>(std::numeric_limits<double>::min()))) {
+    flags |= kFpUnderflow | kFpInexact;
+  }
+  return flags;
+}
+
+float RoundToOddFloat(double value) {
+  if (!std::isfinite(value) || value == 0.0) {
+    return static_cast<float>(value);
+  }
+  const bool negative = std::signbit(value);
+  const double magnitude = std::fabs(value);
+  float result = 0;
+  const double minimum_normal = std::ldexp(1.0, -126);
+  if (magnitude < minimum_normal) {
+    const long double scaled =
+        static_cast<long double>(magnitude) * std::ldexp(1.0L, 149);
+    uint64_t significand = static_cast<uint64_t>(scaled);
+    if (scaled != static_cast<long double>(significand)) significand |= 1u;
+    result = static_cast<float>(std::ldexp(
+        static_cast<long double>(significand), -149));
+  } else {
+    int exponent = 0;
+    const double fraction = std::frexp(magnitude, &exponent);
+    const long double scaled =
+        std::ldexp(static_cast<long double>(fraction), 24);
+    uint64_t significand = static_cast<uint64_t>(scaled);
+    if (scaled != static_cast<long double>(significand)) significand |= 1u;
+    result = static_cast<float>(
+        std::ldexp(static_cast<long double>(significand), exponent - 24));
+  }
+  return negative ? -result : result;
+}
+
+double RoundFloating(double value, uint32_t fpcr) {
+  if (!std::isfinite(value) || value == 0.0) return value;
+  const unsigned mode = (fpcr >> 22) & 0x3u;
+  if (mode == 1) return std::ceil(value);
+  if (mode == 2) return std::floor(value);
+  if (mode == 3) return std::trunc(value);
+  const double lower = std::floor(value);
+  const double fraction = value - lower;
+  if (fraction < 0.5) return lower;
+  if (fraction > 0.5) return lower + 1.0;
+  const double candidate = std::fmod(std::fabs(lower), 2.0) == 0.0
+                               ? lower
+                               : lower + 1.0;
+  return std::signbit(value) && candidate == 0.0 ? -0.0 : candidate;
+}
+
+uint64_t ConvertFpToInteger(long double value, bool width64,
+                            bool unsigned_result, unsigned rounding_mode,
+                            uint32_t* raised_flags) {
+  const uint32_t fake_fpcr = rounding_mode << 22;
+  const long double rounded = RoundFloating(static_cast<double>(value),
+                                            fake_fpcr);
+  if (std::isnan(rounded)) {
+    if (raised_flags != nullptr) *raised_flags |= kFpInvalid;
+    return 0;
+  }
+  if (width64) {
+    const long double minimum =
+        unsigned_result ? 0.0L
+                        : -9223372036854775808.0L;
+    const long double maximum_exclusive =
+        unsigned_result ? 18446744073709551616.0L
+                        : 9223372036854775808.0L;
+    if (rounded < minimum && !unsigned_result) {
+      if (raised_flags != nullptr) {
+        *raised_flags |= kFpOverflow | kFpInexact;
+      }
+      return static_cast<uint64_t>(static_cast<int64_t>(INT64_MIN));
+    }
+    if (rounded >= maximum_exclusive) {
+      if (raised_flags != nullptr) {
+        *raised_flags |= kFpOverflow | kFpInexact;
+      }
+      return unsigned_result ? UINT64_MAX
+                             : static_cast<uint64_t>(INT64_MAX);
+    }
+    if (rounded < minimum) {
+      if (raised_flags != nullptr) {
+        *raised_flags |= kFpOverflow | kFpInexact;
+      }
+      return 0;
+    }
+    if (unsigned_result) return static_cast<uint64_t>(rounded);
+    return static_cast<uint64_t>(static_cast<int64_t>(rounded));
+  }
+  const long double minimum = unsigned_result ? 0.0L : -2147483648.0L;
+  const long double maximum_exclusive =
+      unsigned_result ? 4294967296.0L : 2147483648.0L;
+  if (rounded < minimum && !unsigned_result) {
+    if (raised_flags != nullptr) {
+      *raised_flags |= kFpOverflow | kFpInexact;
+    }
+    return static_cast<uint32_t>(INT32_MIN);
+  }
+  if (rounded >= maximum_exclusive) {
+    if (raised_flags != nullptr) {
+      *raised_flags |= kFpOverflow | kFpInexact;
+    }
+    return unsigned_result ? UINT32_MAX : INT32_MAX;
+  }
+  if (rounded < minimum) {
+    if (raised_flags != nullptr) {
+      *raised_flags |= kFpOverflow | kFpInexact;
+    }
+    return 0;
+  }
+  return unsigned_result ? static_cast<uint32_t>(rounded)
+                         : static_cast<uint32_t>(static_cast<int32_t>(rounded));
+}
+
+float HalfToFloat(uint16_t half) {
+  const uint32_t sign = static_cast<uint32_t>(half & 0x8000u) << 16;
+  const uint32_t exponent = (half >> 10) & 0x1Fu;
+  const uint32_t fraction = half & 0x3FFu;
+  uint32_t bits = 0;
+  if (exponent == 0) {
+    if (fraction == 0) {
+      bits = sign;
+    } else {
+      unsigned shift = 0;
+      uint32_t value = fraction;
+      while ((value & 0x400u) == 0) {
+        value <<= 1;
+        ++shift;
+      }
+      value &= 0x3FFu;
+      bits = sign | ((127u - 14u - shift) << 23) | (value << 13);
+    }
+  } else if (exponent == 0x1Fu) {
+    bits = sign | 0x7F800000u | (fraction << 13);
+  } else {
+    bits = sign | ((exponent + (127u - 15u)) << 23) | (fraction << 13);
+  }
+  float result = 0;
+  std::memcpy(&result, &bits, sizeof(result));
+  return result;
+}
+
+uint16_t FloatToHalf(float value);
+
+long double ReadFpValue(const A64ThreadContext& context, int reg,
+                        unsigned type) {
+  if (type == 1) return ReadScalarDouble(context, reg);
+  if (type == 3) {
+    uint16_t half = 0;
+    std::memcpy(&half, context.vector[reg], sizeof(half));
+    return HalfToFloat(half);
+  }
+  return ReadScalarFloat(context, reg);
+}
+
+void WriteFpValue(A64ThreadContext& context, int reg, unsigned type,
+                  long double value) {
+  if (type == 1) {
+    WriteScalarDouble(context, reg, static_cast<double>(value));
+  } else if (type == 3) {
+    const uint16_t half = FloatToHalf(static_cast<float>(value));
+    std::memcpy(context.vector[reg], &half, sizeof(half));
+  } else {
+    WriteScalarFloat(context, reg, static_cast<float>(value));
+  }
+}
+
+uint16_t FloatToHalf(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+  const uint32_t exponent = (bits >> 23) & 0xFFu;
+  const uint32_t fraction = bits & 0x7FFFFFu;
+  if (exponent == 0xFFu) {
+    return static_cast<uint16_t>(
+        sign | 0x7C00u | (fraction == 0 ? 0 : 0x200u) |
+        static_cast<uint16_t>(fraction >> 13));
+  }
+  const int32_t half_exponent = static_cast<int32_t>(exponent) - 127 + 15;
+  if (half_exponent >= 0x1F) {
+    return static_cast<uint16_t>(sign | 0x7C00u);
+  }
+  if (half_exponent <= 0) {
+    if (half_exponent < -10) return sign;
+    const uint32_t mantissa = fraction | 0x800000u;
+    const unsigned shift = static_cast<unsigned>(14 - half_exponent);
+    uint32_t rounded = mantissa >> shift;
+    const uint32_t remainder = mantissa & ((1u << shift) - 1u);
+    const uint32_t halfway = 1u << (shift - 1u);
+    if (remainder > halfway || (remainder == halfway && (rounded & 1u) != 0)) {
+      ++rounded;
+    }
+    return static_cast<uint16_t>(sign | rounded);
+  }
+  uint32_t rounded_fraction = fraction >> 13;
+  const uint32_t remainder = fraction & 0x1FFFu;
+  if (remainder > 0x1000u ||
+      (remainder == 0x1000u && (rounded_fraction & 1u) != 0)) {
+    ++rounded_fraction;
+    if (rounded_fraction == 0x400u) {
+      rounded_fraction = 0;
+      if (half_exponent + 1 >= 0x1F) return sign | 0x7C00u;
+      return static_cast<uint16_t>(sign | ((half_exponent + 1) << 10));
+    }
+  }
+  return static_cast<uint16_t>(sign | (half_exponent << 10) |
+                               rounded_fraction);
+}
+
+long double ReadVectorFp(const A64ThreadContext& context, int reg,
+                         size_t offset, unsigned scalar_type) {
+  if (scalar_type == 1) {
+    double value = 0;
+    std::memcpy(&value, context.vector[reg] + offset, sizeof(value));
+    return value;
+  }
+  if (scalar_type == 2) {
+    uint16_t half = 0;
+    std::memcpy(&half, context.vector[reg] + offset, sizeof(half));
+    return HalfToFloat(half);
+  }
+  float value = 0;
+  std::memcpy(&value, context.vector[reg] + offset, sizeof(value));
+  return value;
+}
+
+void WriteVectorFp(A64ThreadContext& context, int reg, size_t offset,
+                   unsigned scalar_type, long double value) {
+  if (scalar_type == 1) {
+    const double output = static_cast<double>(value);
+    std::memcpy(context.vector[reg] + offset, &output, sizeof(output));
+  } else if (scalar_type == 2) {
+    const uint16_t output = FloatToHalf(static_cast<float>(value));
+    std::memcpy(context.vector[reg] + offset, &output, sizeof(output));
+  } else {
+    const float output = static_cast<float>(value);
+    std::memcpy(context.vector[reg] + offset, &output, sizeof(output));
+  }
+}
+
+uint32_t Crc32Instruction(uint32_t crc, uint64_t data, unsigned bytes,
+                          bool castagnoli) {
+  const uint32_t polynomial = castagnoli ? 0x82F63B78u : 0xEDB88320u;
+  for (unsigned bit = 0; bit < bytes * 8; ++bit) {
+    const uint32_t input_bit =
+        static_cast<uint32_t>((data >> bit) & 1u);
+    const uint32_t mix = (crc ^ input_bit) & 1u;
+    crc >>= 1;
+    if (mix != 0) crc ^= polynomial;
+  }
+  return crc;
+}
+
+int64_t SignedLane(uint64_t value, unsigned bits) {
+  return static_cast<int64_t>(SignExtend(value, bits));
+}
+
+uint64_t SaturatingAdd(uint64_t left, uint64_t right, unsigned bits,
+                       bool signed_values, bool* saturated) {
+  if (signed_values) {
+    const __int128 sum = static_cast<__int128>(SignedLane(left, bits)) +
+                         SignedLane(right, bits);
+    const __int128 minimum = -(static_cast<__int128>(1) << (bits - 1));
+    const __int128 maximum =
+        (static_cast<__int128>(1) << (bits - 1)) - 1;
+    if (sum < minimum) {
+      if (saturated != nullptr) *saturated = true;
+      return uint64_t{1} << (bits - 1);
+    }
+    if (sum > maximum) {
+      if (saturated != nullptr) *saturated = true;
+      return WidthMask(bits - 1);
+    }
+    return static_cast<uint64_t>(sum) & WidthMask(bits);
+  }
+  const unsigned __int128 sum =
+      static_cast<unsigned __int128>(left & WidthMask(bits)) +
+      (right & WidthMask(bits));
+  if (sum > WidthMask(bits)) {
+    if (saturated != nullptr) *saturated = true;
+    return WidthMask(bits);
+  }
+  return static_cast<uint64_t>(sum);
+}
+
+uint64_t SaturatingSub(uint64_t left, uint64_t right, unsigned bits,
+                       bool signed_values, bool* saturated) {
+  if (signed_values) {
+    const __int128 difference =
+        static_cast<__int128>(SignedLane(left, bits)) -
+        SignedLane(right, bits);
+    const __int128 minimum = -(static_cast<__int128>(1) << (bits - 1));
+    const __int128 maximum =
+        (static_cast<__int128>(1) << (bits - 1)) - 1;
+    if (difference < minimum) {
+      if (saturated != nullptr) *saturated = true;
+      return uint64_t{1} << (bits - 1);
+    }
+    if (difference > maximum) {
+      if (saturated != nullptr) *saturated = true;
+      return WidthMask(bits - 1);
+    }
+    return static_cast<uint64_t>(difference) & WidthMask(bits);
+  }
+  const uint64_t lhs = left & WidthMask(bits);
+  const uint64_t rhs = right & WidthMask(bits);
+  if (lhs < rhs) {
+    if (saturated != nullptr) *saturated = true;
+    return 0;
+  }
+  return lhs - rhs;
+}
+
+} // namespace
 
 A64Cpu::A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
                ExternalCall external_call)
     : address_space_(address_space), context_(context),
       external_call_(std::move(external_call)) {}
 
-bool A64Cpu::SetStack(uintptr_t stack_base, size_t stack_size, std::string* error) {
-  if (stack_size < 4096 ||
-      !address_space_.IsWritable(stack_base, stack_size)) {
+bool A64Cpu::SetStack(uintptr_t stack_base, size_t stack_size,
+                      std::string* error) {
+  if (stack_size < 4096 || !address_space_.IsWritable(stack_base, stack_size)) {
     if (error != nullptr) *error = "nativevm: invalid guest stack";
     return false;
   }
@@ -208,7 +606,7 @@ void A64Cpu::WriteSp(uint64_t value) {
 
 void A64Cpu::SetNzcv(bool negative, bool zero, bool carry, bool overflow) {
   context_.nzcv = (negative ? 8u : 0u) | (zero ? 4u : 0u) | (carry ? 2u : 0u) |
-          (overflow ? 1u : 0u);
+                  (overflow ? 1u : 0u);
 }
 
 bool A64Cpu::ConditionHolds(uint32_t condition) const {
@@ -218,32 +616,32 @@ bool A64Cpu::ConditionHolds(uint32_t condition) const {
   const bool v = (context_.nzcv & 1u) != 0;
   bool base = false;
   switch (condition >> 1) {
-    case 0:
-      base = z;
-      break;
-    case 1:
-      base = c;
-      break;
-    case 2:
-      base = n;
-      break;
-    case 3:
-      base = v;
-      break;
-    case 4:
-      base = c && !z;
-      break;
-    case 5:
-      base = n == v;
-      break;
-    case 6:
-      base = n == v && !z;
-      break;
-    case 7:
-      base = true;
-      break;
-    default:
-      break;
+  case 0:
+    base = z;
+    break;
+  case 1:
+    base = c;
+    break;
+  case 2:
+    base = n;
+    break;
+  case 3:
+    base = v;
+    break;
+  case 4:
+    base = c && !z;
+    break;
+  case 5:
+    base = n == v;
+    break;
+  case 6:
+    base = n == v && !z;
+    break;
+  case 7:
+    base = true;
+    break;
+  default:
+    break;
   }
   return (condition & 1u) != 0 ? !base : base;
 }
@@ -276,11 +674,16 @@ bool A64Cpu::PollCancellation() {
 
 bool A64Cpu::MemoryFault(uint64_t address, const char* operation,
                          std::string* error) {
-  fault_kind_ = A64FaultKind::kSegv;
+  return Fault(A64FaultKind::kSegv, address, operation, error);
+}
+
+bool A64Cpu::Fault(A64FaultKind kind, uint64_t address, const char* operation,
+                   std::string* error) {
+  fault_kind_ = kind;
   fault_address_ = address;
   if (error != nullptr) {
-    *error = "nativevm: " + std::string(operation) +
-             " fault address=0x" + std::to_string(address);
+    *error = "nativevm: " + std::string(operation) + " fault address=0x" +
+             std::to_string(address);
   }
   return false;
 }
@@ -321,6 +724,226 @@ bool A64Cpu::WriteMemoryValue(uint64_t address, size_t size, uint64_t value,
   if (!address_space_.Write(address, &value, size)) {
     return MemoryFault(address, operation, error);
   }
+  return true;
+}
+
+bool A64Cpu::ExecuteStructureLoadStore(uint32_t instruction,
+                                       uint64_t current_pc,
+                                       std::string* error) {
+  const unsigned opcode = (instruction >> 12) & 0xFu;
+  unsigned register_count = 0;
+  bool interleaved = false;
+  switch (opcode) {
+  case 0x2:
+  case 0x6:
+  case 0xA:
+  case 0x7:
+    register_count = opcode == 0x7 ? 1u : opcode == 0xA ? 2u
+                                    : opcode == 0x6 ? 3u
+                                                    : 4u;
+    break;
+  case 0x0:
+  case 0x4:
+  case 0x8:
+    register_count = opcode == 0x8 ? 2u : opcode == 0x4 ? 3u : 4u;
+    interleaved = true;
+    break;
+  default:
+    if (error != nullptr) *error = "nativevm: invalid structure opcode";
+    return Fault(A64FaultKind::kIll, current_pc, "structure load/store",
+                 error);
+  }
+  const unsigned size = (instruction >> 10) & 0x3u;
+  const size_t element_size = size_t{1} << size;
+  const bool wide_vector = (instruction & 0x40000000u) != 0;
+  const size_t vector_size = wide_vector ? 16u : 8u;
+  if (element_size > vector_size || register_count == 0) {
+    if (error != nullptr) *error = "nativevm: invalid structure load/store";
+    return Fault(A64FaultKind::kIll, current_pc, "structure load/store",
+                 error);
+  }
+  const bool load = (instruction & 0x00400000u) != 0;
+  const bool post_index = (instruction & 0x00800000u) != 0;
+  const int base_register = static_cast<int>((instruction >> 5) & 0x1Fu);
+  const int first_register = static_cast<int>(instruction & 0x1Fu);
+  if (first_register + static_cast<int>(register_count) > 32) {
+    if (error != nullptr) *error = "nativevm: invalid structure register list";
+    return Fault(A64FaultKind::kIll, current_pc, "structure load/store",
+                 error);
+  }
+  const uint64_t base =
+      base_register == kRegSp ? ReadSp() : ReadZ(base_register);
+  const size_t transfer_size = vector_size * register_count;
+  if (!interleaved) {
+    for (unsigned reg = 0; reg < register_count; ++reg) {
+      const uint64_t address = base + reg * vector_size;
+      if (!AccessVector(address, first_register + static_cast<int>(reg),
+                        vector_size, load, error)) {
+        return false;
+      }
+    }
+  } else if (load) {
+    for (size_t lane = 0; lane < vector_size / element_size; ++lane) {
+      for (unsigned reg = 0; reg < register_count; ++reg) {
+        const uint64_t address =
+            base + (lane * register_count + reg) * element_size;
+        if (!address_space_.Read(
+                address,
+                context_.vector[first_register + static_cast<int>(reg)] +
+                    lane * element_size,
+                element_size)) {
+          return MemoryFault(address, "structure load", error);
+        }
+      }
+    }
+  } else {
+    for (size_t lane = 0; lane < vector_size / element_size; ++lane) {
+      for (unsigned reg = 0; reg < register_count; ++reg) {
+        const uint64_t address =
+            base + (lane * register_count + reg) * element_size;
+        if (!address_space_.Write(
+                address,
+                context_.vector[first_register + static_cast<int>(reg)] +
+                    lane * element_size,
+                element_size)) {
+          return MemoryFault(address, "structure store", error);
+        }
+      }
+    }
+  }
+  if (post_index) {
+    const int offset_register = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const uint64_t offset = offset_register == kRegSp
+                                ? transfer_size
+                                : ReadZ(offset_register);
+    const uint64_t updated = base + offset;
+    if (base_register == kRegSp) {
+      WriteSp(updated);
+    } else {
+      WriteX(base_register, updated);
+    }
+  }
+  context_.pc += 4;
+  return true;
+}
+
+bool A64Cpu::ExecuteStructureReplicate(uint32_t instruction,
+                                       uint64_t current_pc,
+                                       std::string* error) {
+  const unsigned register_count =
+      1u + (((instruction >> 13) & 1u) << 1 | ((instruction >> 21) & 1u));
+  const unsigned size = (instruction >> 10) & 0x3u;
+  const size_t element_size = size_t{1} << size;
+  const size_t vector_size =
+      (instruction & 0x40000000u) != 0 ? 16u : 8u;
+  const int first_register = static_cast<int>(instruction & 0x1Fu);
+  if (element_size > vector_size ||
+      first_register + static_cast<int>(register_count) > 32) {
+    if (error != nullptr) *error = "nativevm: invalid structure replicate";
+    return Fault(A64FaultKind::kIll, current_pc, "structure replicate", error);
+  }
+  const int base_register = static_cast<int>((instruction >> 5) & 0x1Fu);
+  const uint64_t base =
+      base_register == kRegSp ? ReadSp() : ReadZ(base_register);
+  for (unsigned reg = 0; reg < register_count; ++reg) {
+    uint64_t element = 0;
+    const uint64_t address = base + reg * element_size;
+    if (!address_space_.Read(address, &element, element_size)) {
+      return MemoryFault(address, "structure replicate", error);
+    }
+    uint8_t* vector = context_.vector[first_register + static_cast<int>(reg)];
+    for (size_t offset = 0; offset < vector_size; offset += element_size) {
+      std::memcpy(vector + offset, &element, element_size);
+    }
+  }
+  if ((instruction & 0x00800000u) != 0) {
+    const int offset_register = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const uint64_t offset =
+        offset_register == kRegSp ? register_count * element_size
+                                  : ReadZ(offset_register);
+    if (base_register == kRegSp) {
+      WriteSp(base + offset);
+    } else {
+      WriteX(base_register, base + offset);
+    }
+  }
+  context_.pc += 4;
+  return true;
+}
+
+bool A64Cpu::ExecuteStructureSingle(uint32_t instruction, uint64_t current_pc,
+                                    std::string* error) {
+  const unsigned opcode = (instruction >> 13) & 0x7u;
+  const unsigned scale = (opcode >> 1) & 0x3u;
+  if (scale == 3) return false;
+  const bool s_field = (instruction & 0x00001000u) != 0;
+  const unsigned size = (instruction >> 10) & 0x3u;
+  const bool q_field = (instruction & 0x40000000u) != 0;
+  const bool r_field = (instruction & 0x00200000u) != 0;
+  const unsigned register_count = ((opcode & 1u) << 1 | (r_field ? 1u : 0u)) +
+                                  1u;
+  unsigned index = 0;
+  unsigned element_size = 0;
+  if (scale == 0) {
+    element_size = 1;
+    index = (q_field ? 8u : 0u) | (s_field ? 4u : 0u) | size;
+  } else if (scale == 1) {
+    if ((size & 1u) != 0) {
+      if (error != nullptr) *error = "nativevm: invalid H lane encoding";
+      return Fault(A64FaultKind::kIll, current_pc, "structure lane", error);
+    }
+    element_size = 2;
+    index = (q_field ? 4u : 0u) | (s_field ? 2u : 0u) | (size >> 1);
+  } else if ((size & 1u) == 0) {
+    element_size = 4;
+    index = (q_field ? 2u : 0u) | (s_field ? 1u : 0u);
+  } else if (!s_field) {
+    element_size = 8;
+    index = q_field ? 1u : 0u;
+  } else {
+    if (error != nullptr) *error = "nativevm: invalid D lane encoding";
+    return Fault(A64FaultKind::kIll, current_pc, "structure lane", error);
+  }
+  const size_t vector_size = q_field ? 16u : 8u;
+  if ((index + 1) * element_size > vector_size) {
+    if (error != nullptr) *error = "nativevm: lane index outside vector";
+    return Fault(A64FaultKind::kIll, current_pc, "structure lane", error);
+  }
+  const int base_register = static_cast<int>((instruction >> 5) & 0x1Fu);
+  const int first_register = static_cast<int>(instruction & 0x1Fu);
+  if (first_register + static_cast<int>(register_count) > 32) {
+    if (error != nullptr) *error = "nativevm: invalid structure register list";
+    return Fault(A64FaultKind::kIll, current_pc, "structure lane", error);
+  }
+  const uint64_t base =
+      base_register == kRegSp ? ReadSp() : ReadZ(base_register);
+  const bool load = (instruction & 0x00400000u) != 0;
+  for (unsigned structure = 0; structure < register_count; ++structure) {
+    const uint64_t address = base + structure * element_size;
+    uint8_t* lane =
+        context_.vector[first_register + static_cast<int>(structure)] +
+        index * element_size;
+    const bool success = load ? address_space_.Read(address, lane, element_size)
+                              : address_space_.Write(address, lane,
+                                                     element_size);
+    if (!success) {
+      return MemoryFault(address,
+                         load ? "structure lane load" : "structure lane store",
+                         error);
+    }
+  }
+  if ((instruction & 0x00800000u) != 0) {
+    const int offset_register = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const uint64_t offset =
+        offset_register == kRegSp ? register_count * element_size
+                                  : ReadZ(offset_register);
+    if (base_register == kRegSp) {
+      WriteSp(base + offset);
+    } else {
+      WriteX(base_register, base + offset);
+    }
+  }
+  context_.pc += 4;
   return true;
 }
 
@@ -382,21 +1005,160 @@ bool A64Cpu::Step(std::string* error) {
     }
     return false;
   }
-  if ((instruction & 0xFFFFF01Fu) == 0xD503201Fu ||
-      instruction == 0xD503245Fu ||
-      instruction == 0xD503233Fu || instruction == 0xD50323BFu ||
-      instruction == 0xD503237Fu || instruction == 0xD50323FFu) {
+  if ((instruction & 0xFFFFF01Fu) == 0xD503201Fu) {
+    // Guest hints include NOP, barriers, BTI and PAC instructions. PAC is
+    // deliberately disabled for the virtual CPU, so signed return addresses
+    // remain ordinary Guest pointers and authenticate as successful no-ops.
     context_.pc += 4;
     return true;
   }
-  if ((instruction & 0xFFFFFFE0u) == 0xD53BD040u) {
-    WriteX(static_cast<int>(instruction & 0x1Fu), context_.tpidr_el0);
+  if ((instruction & 0xFFFFF09Fu) == 0xD503309Fu ||
+      instruction == 0xD5033F9Fu || instruction == 0xD5033FBFu ||
+      instruction == 0xD5033FDFu) {
     context_.pc += 4;
     return true;
   }
-  if ((instruction & 0xFFFFFFE0u) == 0xD53B0020u) {
-    // CTR_EL0: 16-byte I/D cache lines, without IDC/DIC shortcuts.
-    WriteX(static_cast<int>(instruction & 0x1Fu), 0x8444u);
+  if (instruction == 0xD50B7420u) {
+    const uint64_t address =
+        ReadZ(static_cast<int>(instruction & 0x1Fu)) & ~uint64_t{63};
+    const std::array<uint8_t, 64> zero{};
+    if (!address_space_.Write(address, zero.data(), zero.size())) {
+      return MemoryFault(address, "DC ZVA", error);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if (instruction == 0xD508751Fu || instruction == 0xD508711Fu) {
+    std::string ignored;
+    address_space_.InvalidateCode(0, UINT64_MAX, &ignored);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xFFF00000u) == 0xD5300000u ||
+      (instruction & 0xFFF00000u) == 0xD5100000u) {
+    const bool read = (instruction & 0x00200000u) != 0;
+    const uint16_t system_register = (instruction >> 5) & 0xFFFFu;
+    const int rt = static_cast<int>(instruction & 0x1Fu);
+    uint64_t value = 0;
+    if (read) {
+      switch (system_register) {
+      case 0xD801:
+        value = 0x8444u;
+        break;
+      case 0xC000:
+        value = 0x410FD034u;
+        break;
+      case 0xC005:
+        value = 0x80000000u;
+        break;
+      case 0xC006:
+        value = 0;
+        break;
+      case 0xC020:
+        value = 0x000000000000FF11ULL;
+        break;
+      case 0xC021:
+        value = 0;
+        break;
+      case 0xC030:
+        value = 0x0000000000000100ULL;
+        break;
+      case 0xC031:
+      case 0xC032:
+      case 0xC038:
+      case 0xC039:
+      case 0xC03A:
+        value = 0;
+        break;
+      case 0xC080:
+        value = 0;
+        break;
+      case 0xDA10:
+        value = static_cast<uint64_t>(context_.nzcv) << 28;
+        break;
+      case 0xDA11:
+        value = context_.daif;
+        break;
+      case 0xDA20:
+        value = context_.fpcr;
+        break;
+      case 0xDA21:
+        value = context_.fpsr;
+        break;
+      case 0xDE82:
+        value = context_.tpidr_el0;
+        break;
+      case 0xDE83:
+        value = context_.tpidrro_el0;
+        break;
+      case 0xDF00:
+        value = 1000000000ULL;
+        break;
+      case 0xDF01:
+      case 0xDF02: {
+        timespec now{};
+        if (::clock_gettime(CLOCK_MONOTONIC_RAW, &now) != 0) {
+          if (error != nullptr) *error = "nativevm: CNTVCT_EL0 read failed";
+          return false;
+        }
+        value = static_cast<uint64_t>(now.tv_sec) * 1000000000ULL +
+                static_cast<uint64_t>(now.tv_nsec);
+        break;
+      }
+      case 0xDCE8: {
+        timespec now{};
+        if (::clock_gettime(CLOCK_MONOTONIC_RAW, &now) != 0) {
+          if (error != nullptr) *error = "nativevm: PMCCNTR_EL0 read failed";
+          return false;
+        }
+        value = static_cast<uint64_t>(now.tv_sec) * 1000000000ULL +
+                static_cast<uint64_t>(now.tv_nsec);
+        break;
+      }
+      default:
+        if (error != nullptr) {
+          char text[96];
+          std::snprintf(text, sizeof(text),
+                        "nativevm: unsupported MRS system register 0x%x",
+                        system_register);
+          *error = text;
+          fault_kind_ = A64FaultKind::kIll;
+          fault_address_ = current_pc;
+        }
+        return false;
+      }
+      WriteX(rt, value);
+    } else {
+      value = ReadZ(rt);
+      switch (system_register) {
+      case 0xDA10:
+        context_.nzcv = static_cast<uint32_t>(value >> 28) & 0xFu;
+        break;
+      case 0xDA11:
+        context_.daif = static_cast<uint32_t>(value) & 0x3C0u;
+        break;
+      case 0xDA20:
+        context_.fpcr = static_cast<uint32_t>(value);
+        break;
+      case 0xDA21:
+        context_.fpsr = static_cast<uint32_t>(value) & 0x0800001Fu;
+        break;
+      case 0xDE82:
+        context_.tpidr_el0 = value;
+        break;
+      default:
+        if (error != nullptr) {
+          char text[96];
+          std::snprintf(text, sizeof(text),
+                        "nativevm: unsupported MSR system register 0x%x",
+                        system_register);
+          *error = text;
+          fault_kind_ = A64FaultKind::kIll;
+          fault_address_ = current_pc;
+        }
+        return false;
+      }
+    }
     context_.pc += 4;
     return true;
   }
@@ -439,8 +1201,7 @@ bool A64Cpu::Step(std::string* error) {
     return true;
   }
   const uint32_t fp_scalar_opcode = instruction & 0xFF20FC00u;
-  if (fp_scalar_opcode >= 0x1E200800u &&
-      fp_scalar_opcode <= 0x1E207800u) {
+  if (fp_scalar_opcode >= 0x1E200800u && fp_scalar_opcode <= 0x1E207800u) {
     const bool double_precision = (instruction & 0x00400000u) != 0;
     const int destination = static_cast<int>(instruction & 0x1Fu);
     const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
@@ -451,28 +1212,44 @@ bool A64Cpu::Step(std::string* error) {
       const double b = ReadScalarDouble(context_, right);
       double result = 0;
       switch (operation) {
-        case 0:
-          result = a * b;
-          break;
-        case 1:
-          result = a / b;
-          break;
-        case 2:
-          result = a + b;
-          break;
-        case 3:
-          result = a - b;
-          break;
-        case 4:
-        case 6:
-          result = std::isnan(a) || std::isnan(b) ? a + b : std::fmax(a, b);
-          break;
-        case 5:
-        case 7:
-          result = std::isnan(a) || std::isnan(b) ? a + b : std::fmin(a, b);
-          break;
-        default:
-          break;
+      case 0:
+        result = a * b;
+        break;
+      case 1:
+        result = a / b;
+        break;
+      case 2:
+        result = a + b;
+        break;
+      case 3:
+        result = a - b;
+        break;
+      case 4:
+        result = std::isnan(a) || std::isnan(b)
+                     ? std::numeric_limits<double>::quiet_NaN()
+                     : std::fmax(a, b);
+        break;
+      case 5:
+        result = std::isnan(a) || std::isnan(b)
+                     ? std::numeric_limits<double>::quiet_NaN()
+                     : std::fmin(a, b);
+        break;
+      case 6:
+        result = std::fmax(a, b);
+        break;
+      case 7:
+        result = std::fmin(a, b);
+        break;
+      default:
+        break;
+      }
+      const uint32_t raised =
+          ClassifyFpArithmetic(a, b, result, static_cast<unsigned>(operation),
+                               false);
+      SetFpFlags(context_, raised);
+      if (FpExceptionTrapped(context_, raised)) {
+        return Fault(A64FaultKind::kFpe, current_pc, "scalar FP arithmetic",
+                     error);
       }
       WriteScalarDouble(context_, destination, result);
     } else {
@@ -480,61 +1257,106 @@ bool A64Cpu::Step(std::string* error) {
       const float b = ReadScalarFloat(context_, right);
       float result = 0;
       switch (operation) {
-        case 0:
-          result = a * b;
-          break;
-        case 1:
-          result = a / b;
-          break;
-        case 2:
-          result = a + b;
-          break;
-        case 3:
-          result = a - b;
-          break;
-        case 4:
-        case 6:
-          result = std::isnan(a) || std::isnan(b) ? a + b : std::fmax(a, b);
-          break;
-        case 5:
-        case 7:
-          result = std::isnan(a) || std::isnan(b) ? a + b : std::fmin(a, b);
-          break;
-        default:
-          break;
+      case 0:
+        result = a * b;
+        break;
+      case 1:
+        result = a / b;
+        break;
+      case 2:
+        result = a + b;
+        break;
+      case 3:
+        result = a - b;
+        break;
+      case 4:
+        result = std::isnan(a) || std::isnan(b)
+                     ? std::numeric_limits<float>::quiet_NaN()
+                     : std::fmax(a, b);
+        break;
+      case 5:
+        result = std::isnan(a) || std::isnan(b)
+                     ? std::numeric_limits<float>::quiet_NaN()
+                     : std::fmin(a, b);
+        break;
+      case 6:
+        result = std::fmax(a, b);
+        break;
+      case 7:
+        result = std::fmin(a, b);
+        break;
+      default:
+        break;
+      }
+      const uint32_t raised =
+          ClassifyFpArithmetic(a, b, result, static_cast<unsigned>(operation),
+                               true);
+      SetFpFlags(context_, raised);
+      if (FpExceptionTrapped(context_, raised)) {
+        return Fault(A64FaultKind::kFpe, current_pc, "scalar FP arithmetic",
+                     error);
       }
       WriteScalarFloat(context_, destination, result);
     }
     context_.pc += 4;
     return true;
   }
-  if (fp_scalar_opcode == 0x1E20C000u ||
-      fp_scalar_opcode == 0x1E204000u ||
-      fp_scalar_opcode == 0x1E21C000u) {
-    const bool double_precision = (instruction & 0x00400000u) != 0;
+  if ((instruction & 0x5F200000u) == 0x1E200000u &&
+      (instruction & 0x0000FC00u) >= 0x00004000u &&
+      (instruction & 0x0000FC00u) <= 0x0000FC00u) {
+    const unsigned type = (instruction >> 22) & 0x3u;
+    const unsigned operation = (instruction >> 15) & 0x3Fu;
     const int destination = static_cast<int>(instruction & 0x1Fu);
     const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
-    const size_t width = double_precision ? sizeof(double) : sizeof(float);
-    if (fp_scalar_opcode == 0x1E20C000u) {
-      std::memcpy(context_.vector[destination], context_.vector[source], width);
-      if (double_precision) {
-        context_.vector[destination][7] &= 0x7F;
-      } else {
-        context_.vector[destination][3] &= 0x7F;
+    const long double input = ReadFpValue(context_, source, type);
+    if (operation == 1) {
+      WriteFpValue(context_, destination, type, std::fabs(input));
+    } else if (operation == 2) {
+      WriteFpValue(context_, destination, type, -input);
+    } else if (operation == 3) {
+      uint32_t raised = 0;
+      if (input < 0) raised |= kFpInvalid;
+      SetFpFlags(context_, raised);
+      if (FpExceptionTrapped(context_, raised)) {
+        return Fault(A64FaultKind::kFpe, current_pc, "FP square root", error);
       }
-    } else if (fp_scalar_opcode == 0x1E204000u) {
-      std::memcpy(context_.vector[destination], context_.vector[source], width);
-      if (double_precision) {
-        context_.vector[destination][7] ^= 0x80;
+      WriteFpValue(context_, destination, type, std::sqrt(input));
+    } else if (operation == 4 && (type == 1 || type == 3)) {
+      WriteFpValue(context_, destination, 0, input);
+    } else if (operation == 5 && (type == 0 || type == 3)) {
+      WriteFpValue(context_, destination, 1, input);
+    } else if (operation == 7 && (type == 0 || type == 1)) {
+      WriteFpValue(context_, destination, 3, input);
+    } else if (operation >= 8 && operation <= 15) {
+      const unsigned rounding_mode =
+          operation == 8 ? 0u
+          : operation == 9 ? 1u
+          : operation == 10 ? 2u
+          : operation == 11 ? 3u
+          : 0u;
+      const uint32_t rounding_fpcr =
+          operation >= 13
+              ? context_.fpcr
+              : (context_.fpcr & ~uint64_t{0x00C00000u}) |
+                    (static_cast<uint64_t>(rounding_mode) << 22);
+      const long double rounded =
+          RoundFloating(static_cast<double>(input), rounding_fpcr);
+      if (operation == 12) {
+        const long double away =
+            input >= 0 ? std::floor(input + 0.5L) : std::ceil(input - 0.5L);
+        WriteFpValue(context_, destination, type, away);
       } else {
-        context_.vector[destination][3] ^= 0x80;
+        WriteFpValue(context_, destination, type, rounded);
       }
-    } else if (double_precision) {
-      WriteScalarDouble(context_, destination,
-                        std::sqrt(ReadScalarDouble(context_, source)));
     } else {
-      WriteScalarFloat(context_, destination,
-                       std::sqrt(ReadScalarFloat(context_, source)));
+      if (error != nullptr) {
+        char text[96];
+        std::snprintf(text, sizeof(text),
+                      "nativevm: unsupported FP one-source opcode %u",
+                      operation);
+        *error = text;
+      }
+      return false;
     }
     context_.pc += 4;
     return true;
@@ -543,28 +1365,76 @@ bool A64Cpu::Step(std::string* error) {
     const bool double_precision = (instruction & 0x00400000u) != 0;
     const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
-    const bool unordered =
-        double_precision
-            ? std::isnan(ReadScalarDouble(context_, left)) ||
-                  std::isnan(ReadScalarDouble(context_, right))
-            : std::isnan(ReadScalarFloat(context_, left)) ||
-                  std::isnan(ReadScalarFloat(context_, right));
+    const bool compare_zero = (instruction & 0x8u) != 0;
+    const long double a = ReadFpValue(context_, left, double_precision ? 1 : 0);
+    const long double b =
+        compare_zero ? 0.0L
+                     : ReadFpValue(context_, right, double_precision ? 1 : 0);
+    const bool unordered = std::isnan(a) || std::isnan(b);
     if (unordered) {
       SetNzcv(false, false, true, true);
     } else {
-      const bool equal =
-          double_precision
-              ? ReadScalarDouble(context_, left) ==
-                    ReadScalarDouble(context_, right)
-              : ReadScalarFloat(context_, left) ==
-                    ReadScalarFloat(context_, right);
-      const bool less =
-          double_precision
-              ? ReadScalarDouble(context_, left) <
-                    ReadScalarDouble(context_, right)
-              : ReadScalarFloat(context_, left) <
-                    ReadScalarFloat(context_, right);
+      const bool equal = a == b;
+      const bool less = a < b;
       SetNzcv(less, equal, !less, false);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0x5F200C10u) == 0x1E200400u) {
+    const unsigned precision = (instruction >> 22) & 0x3u;
+    if (precision > 1) {
+      if (error != nullptr) *error = "nativevm: invalid FCCMP precision";
+      return Fault(A64FaultKind::kIll, current_pc, "FCCMP", error);
+    }
+    const int condition = static_cast<int>((instruction >> 12) & 0xFu);
+    if (!ConditionHolds(static_cast<uint32_t>(condition))) {
+      context_.nzcv = instruction & 0xFu;
+    } else {
+      const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+      const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+      const long double a = ReadFpValue(context_, left, precision);
+      const long double b = ReadFpValue(context_, right, precision);
+      if (std::isnan(a) || std::isnan(b)) {
+        SetNzcv(false, false, true, true);
+      } else {
+        SetNzcv(a < b, a == b, a >= b, false);
+      }
+    }
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t fp_integer_class = instruction & 0x7F3E7C00u;
+  if ((fp_integer_class == 0x1E220000u ||
+       fp_integer_class == 0x1E380000u) &&
+      (instruction & 0x00008000u) == 0) {
+    const bool width64 = Is64(instruction);
+    const unsigned type = (instruction >> 22) & 0x3u;
+    const unsigned rounding_mode = (instruction >> 19) & 0x3u;
+    const unsigned operation = (instruction >> 16) & 0x7u;
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    if (fp_integer_class == 0x1E220000u) {
+      uint64_t integer = ReadZ(source);
+      if (!width64) integer = static_cast<uint32_t>(integer);
+      const bool unsigned_value = operation == 3;
+      const long double value =
+          unsigned_value
+              ? static_cast<long double>(integer)
+              : static_cast<long double>(
+                    width64 ? static_cast<int64_t>(integer)
+                            : static_cast<int32_t>(integer));
+      WriteFpValue(context_, destination, type, value);
+    } else {
+      uint32_t raised = 0;
+      const uint64_t converted = ConvertFpToInteger(
+          ReadFpValue(context_, source, type), width64, operation == 1,
+          rounding_mode, &raised);
+      SetFpFlags(context_, raised);
+      if (FpExceptionTrapped(context_, raised)) {
+        return Fault(A64FaultKind::kFpe, current_pc, "FP to integer", error);
+      }
+      WriteZ(destination, converted, width64);
     }
     context_.pc += 4;
     return true;
@@ -596,8 +1466,7 @@ bool A64Cpu::Step(std::string* error) {
     return true;
   }
   const uint32_t vector_three_same = instruction & 0xBF20FC00u;
-  if (vector_three_same == 0x0E208400u ||
-      vector_three_same == 0x2E208400u) {
+  if (vector_three_same == 0x0E208400u || vector_three_same == 0x2E208400u) {
     const bool subtract = vector_three_same == 0x2E208400u;
     const unsigned size = (instruction >> 22) & 0x3u;
     const size_t element_size = size_t{1} << size;
@@ -629,19 +1498,310 @@ bool A64Cpu::Step(std::string* error) {
       uint64_t b = 0;
       std::memcpy(&a, context_.vector[left] + offset, element_size);
       std::memcpy(&b, context_.vector[right] + offset, element_size);
-      const uint64_t value =
-          (a * b) & WidthMask(element_size * 8);
+      const uint64_t value = (a * b) & WidthMask(element_size * 8);
       std::memcpy(context_.vector[destination] + offset, &value, element_size);
     }
     context_.pc += 4;
     return true;
   }
+  const bool vector_three_qualified =
+      vector_three_same == 0x0E206400u ||
+      vector_three_same == 0x0E206C00u ||
+      vector_three_same == 0x2E206400u ||
+      vector_three_same == 0x2E206C00u ||
+      vector_three_same == 0x0E20BC00u ||
+      vector_three_same == 0x0E204400u ||
+      vector_three_same == 0x2E204400u ||
+      vector_three_same == 0x0E200C00u ||
+      vector_three_same == 0x2E200C00u ||
+      vector_three_same == 0x0E202C00u ||
+      vector_three_same == 0x2E202C00u ||
+      vector_three_same == 0x0E209400u ||
+      vector_three_same == 0x2E209400u ||
+      vector_three_same == 0x2E209C00u ||
+      vector_three_same == 0x0E207C00u ||
+      vector_three_same == 0x2E207C00u ||
+      vector_three_same == 0x0E207400u ||
+      vector_three_same == 0x2E207400u;
+  if (vector_three_qualified) {
+    const unsigned size = (instruction >> 22) & 0x3u;
+    const unsigned bits = 8u << size;
+    const size_t element_size = size_t{1} << size;
+    const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16u : 8u;
+    if (element_size > vector_size) {
+      if (error != nullptr) *error = "nativevm: invalid vector integer shape";
+      return Fault(A64FaultKind::kIll, current_pc, "vector integer", error);
+    }
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+    uint8_t output[16] = {};
+    for (size_t offset = 0; offset < vector_size; offset += element_size) {
+      uint64_t a = 0;
+      uint64_t b = 0;
+      uint64_t d = 0;
+      std::memcpy(&a, context_.vector[left] + offset, element_size);
+      std::memcpy(&b, context_.vector[right] + offset, element_size);
+      std::memcpy(&d, context_.vector[destination] + offset, element_size);
+      uint64_t result = 0;
+      bool saturated = false;
+      if (vector_three_same == 0x0E206400u ||
+          vector_three_same == 0x2E206400u ||
+          vector_three_same == 0x0E206C00u ||
+          vector_three_same == 0x2E206C00u) {
+        const bool signed_values =
+            vector_three_same == 0x0E206400u ||
+            vector_three_same == 0x0E206C00u;
+        const bool maximum =
+            vector_three_same == 0x0E206400u ||
+            vector_three_same == 0x2E206400u;
+        if (signed_values) {
+          const int64_t signed_a = SignedLane(a, bits);
+          const int64_t signed_b = SignedLane(b, bits);
+          result = static_cast<uint64_t>(
+              maximum ? (signed_a > signed_b ? signed_a : signed_b)
+                      : (signed_a < signed_b ? signed_a : signed_b));
+        } else {
+          result = maximum ? std::max(a, b) : std::min(a, b);
+        }
+      } else if (vector_three_same == 0x0E20BC00u) {
+        const size_t lane = offset / element_size;
+        const bool second_half = lane >= vector_size / element_size / 2;
+        const size_t source_lane =
+            (lane % (vector_size / element_size / 2)) ^ 1u;
+        const int source = second_half ? right : left;
+        uint64_t paired = 0;
+        std::memcpy(&paired, context_.vector[source] +
+                                 source_lane * element_size,
+                    element_size);
+        result = (a + paired) & WidthMask(bits);
+      } else if (vector_three_same == 0x0E204400u ||
+                 vector_three_same == 0x2E204400u) {
+        const int64_t signed_shift = SignedLane(b, bits);
+        const bool left_shift = signed_shift >= 0;
+        const uint64_t amount =
+            left_shift ? static_cast<uint64_t>(signed_shift)
+                       : static_cast<uint64_t>(-static_cast<__int128>(
+                             signed_shift));
+        if (amount >= bits) {
+          result = left_shift ? 0
+                              : vector_three_same == 0x0E204400u &&
+                                        SignedLane(a, bits) < 0
+                                    ? WidthMask(bits)
+                                    : 0;
+        } else if (left_shift) {
+          result = (a << amount) & WidthMask(bits);
+        } else if (vector_three_same == 0x0E204400u) {
+          result = static_cast<uint64_t>(SignedLane(a, bits) >> amount);
+        } else {
+          result = a >> amount;
+        }
+      } else if (vector_three_same == 0x0E200C00u ||
+                 vector_three_same == 0x2E200C00u ||
+                 vector_three_same == 0x0E202C00u ||
+                 vector_three_same == 0x2E202C00u) {
+        const bool signed_values =
+            vector_three_same == 0x0E200C00u ||
+            vector_three_same == 0x0E202C00u;
+        const bool add =
+            vector_three_same == 0x0E200C00u ||
+            vector_three_same == 0x2E200C00u;
+        result = add ? SaturatingAdd(a, b, bits, signed_values, &saturated)
+                     : SaturatingSub(a, b, bits, signed_values, &saturated);
+      } else if (vector_three_same == 0x0E209400u ||
+                 vector_three_same == 0x2E209400u) {
+        const uint64_t product = (a * b) & WidthMask(bits);
+        result = vector_three_same == 0x0E209400u ? d + product : d - product;
+      } else if (vector_three_same == 0x2E209C00u) {
+        result = a * b;
+      } else {
+        const bool signed_values =
+            vector_three_same == 0x0E207C00u ||
+            vector_three_same == 0x0E207400u;
+        const bool accumulate =
+            vector_three_same == 0x0E207C00u ||
+            vector_three_same == 0x2E207C00u;
+        uint64_t difference = 0;
+        if (signed_values) {
+          const __int128 delta =
+              static_cast<__int128>(SignedLane(a, bits)) -
+              SignedLane(b, bits);
+          difference = static_cast<uint64_t>(delta < 0 ? -delta : delta);
+        } else {
+          difference = a > b ? a - b : b - a;
+        }
+        result = accumulate ? d + difference : difference;
+      }
+      if (saturated) context_.fpsr |= 1u << 27;
+      std::memcpy(output + offset, &result, element_size);
+    }
+    std::memcpy(context_.vector[destination], output, vector_size);
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t vector_reduction = instruction & 0xBF3FFC00u;
+  const bool vector_reduce_smax = vector_reduction == 0x0E30A800u;
+  const bool vector_reduce_smin = vector_reduction == 0x0E31A800u;
+  const bool vector_reduce_umax = vector_reduction == 0x2E30A800u;
+  const bool vector_reduce_umin = vector_reduction == 0x2E31A800u;
+  const bool vector_reduce_add = vector_reduction == 0x0E31B800u;
+  if ((instruction & 0x40000000u) != 0 &&
+      (vector_reduce_smax || vector_reduce_smin || vector_reduce_umax ||
+       vector_reduce_umin || vector_reduce_add)) {
+    const unsigned size = (instruction >> 22) & 0x3u;
+    if (size > 2) {
+      if (error != nullptr) *error = "nativevm: invalid vector reduction";
+      return Fault(A64FaultKind::kIll, current_pc, "vector reduction", error);
+    }
+    const unsigned bits = 8u << size;
+    const size_t element_size = size_t{1} << size;
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    uint64_t result = vector_reduce_add ? 0 : 0;
+    bool first = true;
+    for (size_t offset = 0; offset < 16; offset += element_size) {
+      uint64_t lane = 0;
+      std::memcpy(&lane, context_.vector[source] + offset, element_size);
+      if (vector_reduce_add) {
+        result = (result + lane) & WidthMask(bits);
+      } else if (vector_reduce_smax || vector_reduce_smin) {
+        const int64_t value = SignedLane(lane, bits);
+        if (first) {
+          result = static_cast<uint64_t>(value);
+        } else if (vector_reduce_smax) {
+          if (value > static_cast<int64_t>(SignExtend(result, bits))) {
+            result = static_cast<uint64_t>(value);
+          }
+        } else if (value < static_cast<int64_t>(SignExtend(result, bits))) {
+          result = static_cast<uint64_t>(value);
+        }
+      } else if (first || (vector_reduce_umax ? lane > result : lane < result)) {
+        result = lane;
+      }
+      first = false;
+    }
+    std::memset(context_.vector[destination], 0, 16);
+    std::memcpy(context_.vector[destination], &result, element_size);
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t vector_long = instruction & 0xBF20FC00u;
+  if (vector_long == 0x0E200000u || vector_long == 0x2E200000u ||
+      vector_long == 0x0E201000u || vector_long == 0x2E201000u) {
+    const unsigned size = (instruction >> 22) & 0x3u;
+    if (size > 2) {
+      if (error != nullptr) *error = "nativevm: invalid widening vector op";
+      return Fault(A64FaultKind::kIll, current_pc, "widening vector", error);
+    }
+    const bool signed_values =
+        vector_long == 0x0E200000u || vector_long == 0x0E201000u;
+    const bool accumulate =
+        vector_long == 0x0E201000u || vector_long == 0x2E201000u;
+    const unsigned source_bits = 8u << size;
+    const size_t source_size = size_t{1} << size;
+    const size_t destination_size = source_size * 2;
+    const size_t destination_vector_size =
+        (instruction & 0x40000000u) != 0 ? 16u : 8u;
+    const size_t source_offset =
+        destination_vector_size == 16 ? destination_vector_size / 2 : 0;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+    uint8_t output[16] = {};
+    for (size_t offset = 0; offset < destination_vector_size;
+         offset += destination_size) {
+      uint64_t a = 0;
+      uint64_t b = 0;
+      std::memcpy(&a, context_.vector[left] +
+                           (accumulate ? offset : source_offset + offset),
+                  accumulate ? destination_size : source_size);
+      std::memcpy(&b, context_.vector[right] + source_offset + offset,
+                  source_size);
+      const uint64_t lhs = accumulate
+                               ? a
+                               : signed_values
+                                     ? static_cast<uint64_t>(
+                                           SignExtend(a, source_bits))
+                                     : a;
+      const uint64_t rhs =
+          signed_values
+              ? static_cast<uint64_t>(SignExtend(b, source_bits))
+              : b;
+      const uint64_t value = lhs + rhs;
+      std::memcpy(output + offset, &value, destination_size);
+    }
+    std::memcpy(context_.vector[destination], output, destination_vector_size);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xBF3FFC00u) == 0x0E212800u) {
+    const unsigned size = (instruction >> 22) & 0x3u;
+    if (size > 2) {
+      if (error != nullptr) *error = "nativevm: invalid XTN size";
+      return Fault(A64FaultKind::kIll, current_pc, "XTN", error);
+    }
+    const size_t source_size = size_t{2} << size;
+    const size_t destination_size = source_size / 2;
+    const size_t lane_count = 16u / source_size;
+    const bool upper = (instruction & 0x40000000u) != 0;
+    const size_t destination_offset = upper ? 8u : 0;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint8_t output[16] = {};
+    std::memcpy(output, context_.vector[destination], 16);
+    for (size_t lane = 0; lane < lane_count; ++lane) {
+      uint64_t value = 0;
+      std::memcpy(&value, context_.vector[source] + lane * source_size,
+                  source_size);
+      std::memcpy(output + destination_offset + lane * destination_size,
+                  &value, destination_size);
+    }
+    std::memcpy(context_.vector[destination], output,
+                upper ? 16u : 8u);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0x9F80FC00u) == 0x0F00A400u) {
+    const bool unsigned_values = (instruction & 0x20000000u) != 0;
+    const bool upper = (instruction & 0x40000000u) != 0;
+    const uint32_t immh = (instruction >> 19) & 0xFu;
+    if (immh == 0) {
+      if (error != nullptr) *error = "nativevm: invalid long shift";
+      return Fault(A64FaultKind::kIll, current_pc, "long shift", error);
+    }
+    unsigned source_bits = 8;
+    for (unsigned bit = 1; bit < 4; ++bit) {
+      if ((immh & (uint32_t{1} << bit)) != 0) source_bits = 8u << bit;
+    }
+    const unsigned destination_bits = source_bits * 2;
+    const unsigned shift = (instruction >> 16) & 0x7u;
+    const size_t source_size = source_bits / 8;
+    const size_t destination_size = destination_bits / 8;
+    const size_t lane_count = 8 / source_size;
+    const size_t source_offset = upper ? 8u : 0;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint8_t output[16] = {};
+    for (size_t lane = 0; lane < lane_count; ++lane) {
+      uint64_t value = 0;
+      std::memcpy(&value, context_.vector[source] + source_offset +
+                              lane * source_size,
+                  source_size);
+      if (!unsigned_values) {
+        value = static_cast<uint64_t>(SignExtend(value, source_bits));
+      }
+      value = (value << shift) & WidthMask(destination_bits);
+      std::memcpy(output + lane * destination_size, &value,
+                  destination_size);
+    }
+    std::memcpy(context_.vector[destination], output, 16);
+    context_.pc += 4;
+    return true;
+  }
   const uint32_t vector_logical = instruction & 0xBFE0FC00u;
-  if (vector_logical == 0x0E201C00u ||
-      vector_logical == 0x0EA01C00u ||
-      vector_logical == 0x0E601C00u ||
-      vector_logical == 0x2E201C00u ||
-      vector_logical == 0x2E601C00u) {
+  if (vector_logical == 0x0E201C00u || vector_logical == 0x0EA01C00u ||
+      vector_logical == 0x0E601C00u || vector_logical == 0x2E201C00u ||
+      vector_logical == 0x2EA01C00u || vector_logical == 0x2E601C00u) {
     const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16 : 8;
     const int destination = static_cast<int>(instruction & 0x1Fu);
     const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
@@ -658,6 +1818,8 @@ bool A64Cpu::Step(std::string* error) {
         value = a & ~b;
       } else if (vector_logical == 0x2E201C00u) {
         value = a ^ b;
+      } else if (vector_logical == 0x2EA01C00u) {
+        value = a | ~b;
       } else {
         value = (a & b) | (context_.vector[destination][index] & ~b);
       }
@@ -666,8 +1828,415 @@ bool A64Cpu::Step(std::string* error) {
     context_.pc += 4;
     return true;
   }
-  if (vector_three_same == 0x2E208C00u ||
-      vector_three_same == 0x0E203400u ||
+  const uint32_t vector_immediate_shift = instruction & 0xBF80FC00u;
+  const bool vector_shift_left = vector_immediate_shift == 0x0F005400u;
+  const bool vector_shift_signed_right =
+      vector_immediate_shift == 0x0F003C00u;
+  const bool vector_shift_unsigned_right =
+      vector_immediate_shift == 0x2F003C00u;
+  const bool vector_shift_signed_accumulate =
+      vector_immediate_shift == 0x0F001400u;
+  const bool vector_shift_unsigned_accumulate =
+      vector_immediate_shift == 0x2F001400u;
+  const bool vector_shift_insert = vector_immediate_shift == 0x2F004400u;
+  const bool vector_shift_left_insert = vector_immediate_shift == 0x2F005400u;
+  if (vector_shift_left || vector_shift_signed_right ||
+      vector_shift_unsigned_right || vector_shift_signed_accumulate ||
+      vector_shift_unsigned_accumulate || vector_shift_insert ||
+      vector_shift_left_insert) {
+    const uint32_t immh = (instruction >> 19) & 0xFu;
+    if (immh == 0) {
+      if (error != nullptr) *error = "nativevm: invalid vector shift";
+      return Fault(A64FaultKind::kIll, current_pc, "vector shift", error);
+    }
+    unsigned element_bits = 8;
+    for (unsigned bit = 1; bit < 4; ++bit) {
+      if ((immh & (uint32_t{1} << bit)) != 0) element_bits = 8u << bit;
+    }
+    const size_t element_size = element_bits / 8;
+    const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16u : 8u;
+    if (element_size > vector_size) {
+      if (error != nullptr) *error = "nativevm: invalid vector shift shape";
+      return Fault(A64FaultKind::kIll, current_pc, "vector shift", error);
+    }
+    const unsigned immb = (instruction >> 16) & 0x7u;
+    const unsigned amount = vector_shift_left || vector_shift_left_insert
+                                ? immb
+                                : 2u * element_bits - immb;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint8_t output[16] = {};
+    for (size_t offset = 0; offset < vector_size; offset += element_size) {
+      uint64_t source_value = 0;
+      uint64_t destination_value = 0;
+      std::memcpy(&source_value, context_.vector[source] + offset,
+                  element_size);
+      std::memcpy(&destination_value, context_.vector[destination] + offset,
+                  element_size);
+      const uint64_t mask = WidthMask(element_bits);
+      uint64_t result = 0;
+      if (vector_shift_left) {
+        result = (source_value << amount) & mask;
+      } else if (vector_shift_signed_right) {
+        result = static_cast<uint64_t>(
+            SignedLane(source_value, element_bits) >> amount);
+      } else if (vector_shift_unsigned_right) {
+        result = source_value >> amount;
+      } else if (vector_shift_signed_accumulate) {
+        const uint64_t shifted = static_cast<uint64_t>(
+            SignedLane(source_value, element_bits) >> amount);
+        result = destination_value + shifted;
+      } else if (vector_shift_unsigned_accumulate) {
+        result = destination_value + (source_value >> amount);
+      } else if (vector_shift_insert) {
+        const uint64_t mask_width = mask >> amount;
+        const uint64_t preserved = destination_value & ~mask_width;
+        result = preserved | (source_value >> amount);
+      } else {
+        const uint64_t mask_width = mask & ~(mask >> amount);
+        result = (destination_value & ~mask_width) |
+                 ((source_value << amount) & mask_width);
+      }
+      std::memcpy(output + offset, &result, element_size);
+    }
+    std::memcpy(context_.vector[destination], output, vector_size);
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t vector_fp_binary = instruction & 0x3FE0FC00u;
+  const bool vector_fp_add = vector_fp_binary == 0x0E20D400u ||
+                             vector_fp_binary == 0x0E60D400u;
+  const bool vector_fp_sub = vector_fp_binary == 0x0EA0D400u ||
+                             vector_fp_binary == 0x0EE0D400u;
+  const bool vector_fp_abd = vector_fp_binary == 0x2EA0D400u ||
+                             vector_fp_binary == 0x2EE0D400u;
+  const bool vector_fp_mul = vector_fp_binary == 0x2E20DC00u ||
+                             vector_fp_binary == 0x2E60DC00u;
+  const bool vector_fp_max = vector_fp_binary == 0x0E20F400u ||
+                             vector_fp_binary == 0x0E60F400u;
+  const bool vector_fp_min = vector_fp_binary == 0x2EA0F400u ||
+                             vector_fp_binary == 0x2EE0F400u;
+  const bool vector_fp_maxnm = vector_fp_binary == 0x0E20C400u ||
+                               vector_fp_binary == 0x0E60C400u;
+  const bool vector_fp_minnm = vector_fp_binary == 0x2EA0C400u ||
+                               vector_fp_binary == 0x2EE0C400u;
+  const bool vector_fp_cmpeq = vector_fp_binary == 0x0E20E400u ||
+                               vector_fp_binary == 0x0E60E400u;
+  const bool vector_fp_cmpge = vector_fp_binary == 0x0EA0E400u ||
+                               vector_fp_binary == 0x0EE0E400u;
+  const bool vector_fp_cmpgt = vector_fp_binary == 0x2E20E400u ||
+                               vector_fp_binary == 0x2E60E400u;
+  const bool vector_fp_add_half = vector_fp_binary == 0x0E401400u;
+  const bool vector_fp_sub_half = vector_fp_binary == 0x0EC01400u;
+  const bool vector_fp_abd_half = vector_fp_binary == 0x2EC01400u;
+  const bool vector_fp_mul_half = vector_fp_binary == 0x2E401C00u;
+  const bool vector_fp_max_half = vector_fp_binary == 0x0E403400u;
+  const bool vector_fp_min_half = vector_fp_binary == 0x0EC03400u;
+  const bool vector_fp_maxnm_half = vector_fp_binary == 0x0E400400u;
+  const bool vector_fp_minnm_half = vector_fp_binary == 0x2EC00400u;
+  const bool vector_fp_cmpeq_half = vector_fp_binary == 0x0E402400u;
+  const bool vector_fp_cmpge_half = vector_fp_binary == 0x2EC02400u;
+  const bool vector_fp_cmpgt_half = vector_fp_binary == 0x2E402400u;
+  const bool vector_fp_half =
+      vector_fp_add_half || vector_fp_sub_half || vector_fp_abd_half ||
+      vector_fp_mul_half || vector_fp_max_half || vector_fp_min_half ||
+      vector_fp_maxnm_half || vector_fp_minnm_half ||
+      vector_fp_cmpeq_half || vector_fp_cmpge_half || vector_fp_cmpgt_half;
+  if (vector_fp_add || vector_fp_sub || vector_fp_mul || vector_fp_max ||
+      vector_fp_min || vector_fp_maxnm || vector_fp_minnm || vector_fp_abd ||
+      vector_fp_cmpeq || vector_fp_cmpge || vector_fp_cmpgt ||
+      vector_fp_half) {
+    const unsigned scalar_type =
+        vector_fp_half ? 2u : static_cast<unsigned>((instruction >> 22) & 1u);
+    const size_t lane_size =
+        scalar_type == 1 ? 8u : scalar_type == 2 ? 2u : 4u;
+    const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16u : 8u;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+    for (size_t offset = 0; offset < vector_size; offset += lane_size) {
+      const long double a = ReadVectorFp(context_, left, offset, scalar_type);
+      const long double b = ReadVectorFp(context_, right, offset, scalar_type);
+      long double result = 0;
+      bool comparison = true;
+      bool match = false;
+      if (vector_fp_add || vector_fp_add_half) {
+        comparison = false;
+        result = a + b;
+      } else if (vector_fp_sub || vector_fp_sub_half) {
+        comparison = false;
+        result = a - b;
+      } else if (vector_fp_mul || vector_fp_mul_half) {
+        comparison = false;
+        result = a * b;
+      } else if (vector_fp_max || vector_fp_max_half) {
+        comparison = false;
+        result = std::isnan(a) || std::isnan(b)
+                     ? std::numeric_limits<double>::quiet_NaN()
+                     : std::max(a, b);
+      } else if (vector_fp_min || vector_fp_min_half) {
+        comparison = false;
+        result = std::isnan(a) || std::isnan(b)
+                     ? std::numeric_limits<double>::quiet_NaN()
+                     : std::min(a, b);
+      } else if (vector_fp_maxnm || vector_fp_maxnm_half) {
+        comparison = false;
+        result = std::fmax(a, b);
+      } else if (vector_fp_minnm || vector_fp_minnm_half) {
+        comparison = false;
+        result = std::fmin(a, b);
+      } else if (vector_fp_abd || vector_fp_abd_half) {
+        comparison = false;
+        result = std::fabs(a - b);
+      } else if (vector_fp_cmpeq || vector_fp_cmpeq_half) {
+        match = a == b;
+      } else if (vector_fp_cmpge || vector_fp_cmpge_half) {
+        match = a >= b;
+      } else {
+        match = a > b;
+      }
+      if (comparison) {
+        const uint64_t bits = match ? WidthMask(lane_size * 8) : 0;
+        std::memcpy(context_.vector[destination] + offset, &bits, lane_size);
+      } else {
+        WriteVectorFp(context_, destination, offset, scalar_type, result);
+      }
+    }
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t vector_fp_unary = instruction & 0x3FFFFC00u;
+  const bool vector_fp_abs = vector_fp_unary == 0x0EA0F800u ||
+                             vector_fp_unary == 0x0EE0F800u;
+  const bool vector_fp_neg = vector_fp_unary == 0x2EA0F800u ||
+                             vector_fp_unary == 0x2EE0F800u;
+  const bool vector_fp_sqrt = vector_fp_unary == 0x2EA1F800u ||
+                              vector_fp_unary == 0x2EE1F800u;
+  const bool vector_fp_round_nearest =
+      vector_fp_unary == 0x0E218800u || vector_fp_unary == 0x0E618800u;
+  const bool vector_fp_round_plus =
+      vector_fp_unary == 0x0EA18800u || vector_fp_unary == 0x0EE18800u;
+  const bool vector_fp_round_minus =
+      vector_fp_unary == 0x0E219800u || vector_fp_unary == 0x0E619800u;
+  const bool vector_fp_round_zero =
+      vector_fp_unary == 0x0EA19800u || vector_fp_unary == 0x0EE19800u;
+  const bool vector_fp_round_away =
+      vector_fp_unary == 0x2E218800u || vector_fp_unary == 0x2E618800u;
+  const bool vector_fp_round_current =
+      vector_fp_unary == 0x2E219800u || vector_fp_unary == 0x2E619800u ||
+      vector_fp_unary == 0x2EA19800u || vector_fp_unary == 0x2EE19800u;
+  const bool vector_fp_half_abs = vector_fp_unary == 0x0EF8F800u;
+  const bool vector_fp_half_neg = vector_fp_unary == 0x2EF8F800u;
+  const bool vector_fp_half_sqrt = vector_fp_unary == 0x2EF9F800u;
+  const bool vector_fp_half_round_nearest =
+      vector_fp_unary == 0x0E798800u;
+  const bool vector_fp_half_round_plus = vector_fp_unary == 0x0EF98800u;
+  const bool vector_fp_half_round_minus = vector_fp_unary == 0x0E799800u;
+  const bool vector_fp_half_round_zero = vector_fp_unary == 0x0EF99800u;
+  const bool vector_fp_half_round_away = vector_fp_unary == 0x2E798800u;
+  const bool vector_fp_half_round_current =
+      vector_fp_unary == 0x2E799800u || vector_fp_unary == 0x2EF99800u;
+  if (vector_fp_abs || vector_fp_neg || vector_fp_sqrt ||
+      vector_fp_round_nearest || vector_fp_round_plus ||
+      vector_fp_round_minus || vector_fp_round_zero ||
+      vector_fp_round_away || vector_fp_round_current ||
+      vector_fp_half_abs || vector_fp_half_neg || vector_fp_half_sqrt ||
+      vector_fp_half_round_nearest || vector_fp_half_round_plus ||
+      vector_fp_half_round_minus || vector_fp_half_round_zero ||
+      vector_fp_half_round_away || vector_fp_half_round_current) {
+    const bool half_precision =
+        vector_fp_half_abs || vector_fp_half_neg || vector_fp_half_sqrt ||
+        vector_fp_half_round_nearest || vector_fp_half_round_plus ||
+        vector_fp_half_round_minus || vector_fp_half_round_zero ||
+        vector_fp_half_round_away || vector_fp_half_round_current;
+    const unsigned scalar_type =
+        half_precision ? 2u : static_cast<unsigned>((instruction >> 22) & 1u);
+    const size_t lane_size =
+        scalar_type == 1 ? 8u : scalar_type == 2 ? 2u : 4u;
+    const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16u : 8u;
+    if (lane_size > vector_size) {
+      if (error != nullptr) *error = "nativevm: invalid vector FP shape";
+      return Fault(A64FaultKind::kIll, current_pc, "vector FP unary", error);
+    }
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint32_t raised = 0;
+    std::array<long double, 16> results{};
+    size_t lane = 0;
+    for (size_t offset = 0; offset < vector_size; offset += lane_size) {
+      const long double value =
+          ReadVectorFp(context_, source, offset, scalar_type);
+      long double result = value;
+      if (vector_fp_neg || vector_fp_half_neg) {
+        result = -value;
+      } else if (vector_fp_abs || vector_fp_half_abs) {
+        result = std::fabs(value);
+      } else if (vector_fp_sqrt || vector_fp_half_sqrt) {
+        if (value < 0) raised |= kFpInvalid;
+        result = std::sqrt(value);
+      } else if (vector_fp_round_plus || vector_fp_half_round_plus) {
+        result = std::ceil(value);
+      } else if (vector_fp_round_minus || vector_fp_half_round_minus) {
+        result = std::floor(value);
+      } else if (vector_fp_round_zero || vector_fp_half_round_zero) {
+        result = std::trunc(value);
+      } else if (vector_fp_round_away || vector_fp_half_round_away) {
+        result = value >= 0 ? std::floor(value + 0.5L)
+                            : std::ceil(value - 0.5L);
+      } else {
+        const uint32_t fpcr =
+            (vector_fp_round_nearest || vector_fp_half_round_nearest)
+                ? (context_.fpcr & ~uint32_t{0x00C00000u})
+                : context_.fpcr;
+        result = RoundFloating(static_cast<double>(value), fpcr);
+      }
+      results[lane++] = result;
+    }
+    SetFpFlags(context_, raised);
+    if (FpExceptionTrapped(context_, raised)) {
+      return Fault(A64FaultKind::kFpe, current_pc, "vector FP unary", error);
+    }
+    for (size_t index = 0; index < lane; ++index) {
+      WriteVectorFp(context_, destination, index * lane_size, scalar_type,
+                    results[index]);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  const bool vector_signed_to_fp =
+      vector_fp_unary == 0x0E21D800u || vector_fp_unary == 0x0E61D800u;
+  const bool vector_unsigned_to_fp =
+      vector_fp_unary == 0x2E21D800u || vector_fp_unary == 0x2E61D800u;
+  bool vector_fp_to_signed = false;
+  bool vector_fp_to_unsigned = false;
+  unsigned vector_fp_rounding = 0;
+  if (vector_fp_unary == 0x0E21A800u || vector_fp_unary == 0x0E61A800u) {
+    vector_fp_to_signed = true;
+  } else if (vector_fp_unary == 0x2E21A800u ||
+             vector_fp_unary == 0x2E61A800u) {
+    vector_fp_to_unsigned = true;
+  } else if (vector_fp_unary == 0x0E21B800u ||
+             vector_fp_unary == 0x0E61B800u) {
+    vector_fp_to_signed = true;
+    vector_fp_rounding = 2;
+  } else if (vector_fp_unary == 0x2E21B800u ||
+             vector_fp_unary == 0x2E61B800u) {
+    vector_fp_to_unsigned = true;
+    vector_fp_rounding = 2;
+  } else if (vector_fp_unary == 0x0EA1A800u ||
+             vector_fp_unary == 0x0EE1A800u) {
+    vector_fp_to_signed = true;
+    vector_fp_rounding = 1;
+  } else if (vector_fp_unary == 0x2EA1A800u ||
+             vector_fp_unary == 0x2EE1A800u) {
+    vector_fp_to_unsigned = true;
+    vector_fp_rounding = 1;
+  } else if (vector_fp_unary == 0x0EA1B800u ||
+             vector_fp_unary == 0x0EE1B800u) {
+    vector_fp_to_signed = true;
+    vector_fp_rounding = 3;
+  } else if (vector_fp_unary == 0x2EA1B800u ||
+             vector_fp_unary == 0x2EE1B800u) {
+    vector_fp_to_unsigned = true;
+    vector_fp_rounding = 3;
+  }
+  if (vector_signed_to_fp || vector_unsigned_to_fp || vector_fp_to_signed ||
+      vector_fp_to_unsigned) {
+    const unsigned scalar_type = (instruction >> 22) & 0x1u;
+    const size_t lane_size = scalar_type == 1 ? 8u : 4u;
+    const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16u : 8u;
+    if (lane_size > vector_size) {
+      if (error != nullptr) *error = "nativevm: invalid vector FP conversion";
+      return Fault(A64FaultKind::kIll, current_pc, "vector FP conversion",
+                   error);
+    }
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint8_t output[16] = {};
+    uint32_t raised = 0;
+    for (size_t offset = 0; offset < vector_size; offset += lane_size) {
+      if (vector_signed_to_fp || vector_unsigned_to_fp) {
+        uint64_t integer = 0;
+        std::memcpy(&integer, context_.vector[source] + offset, lane_size);
+        const long double value =
+            vector_unsigned_to_fp
+                ? static_cast<long double>(integer)
+                : static_cast<long double>(
+                      scalar_type == 1
+                          ? static_cast<int64_t>(integer)
+                          : static_cast<int32_t>(integer));
+        WriteVectorFp(context_, destination, offset, scalar_type, value);
+      } else {
+        const long double value =
+            ReadVectorFp(context_, source, offset, scalar_type);
+        const uint64_t integer = ConvertFpToInteger(
+            value, scalar_type == 1, vector_fp_to_unsigned,
+            vector_fp_rounding, &raised);
+        std::memcpy(output + offset, &integer, lane_size);
+      }
+    }
+    SetFpFlags(context_, raised);
+    if (FpExceptionTrapped(context_, raised)) {
+      return Fault(A64FaultKind::kFpe, current_pc, "vector FP conversion",
+                   error);
+    }
+    if (vector_fp_to_signed || vector_fp_to_unsigned) {
+      std::memcpy(context_.vector[destination], output, vector_size);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t vector_fp_widen_narrow = instruction & 0xBF3FFC00u;
+  const bool vector_fp_narrow =
+      vector_fp_widen_narrow == 0x0E216800u ||
+      vector_fp_widen_narrow == 0x0E616800u;
+  const bool vector_fp_narrow_round_odd =
+      vector_fp_widen_narrow == 0x2E616800u;
+  const bool vector_fp_widen =
+      vector_fp_widen_narrow == 0x0E217800u ||
+      vector_fp_widen_narrow == 0x0E617800u;
+  if (vector_fp_narrow || vector_fp_narrow_round_odd || vector_fp_widen) {
+    const bool half_pair = vector_fp_widen_narrow == 0x0E216800u ||
+                           vector_fp_widen_narrow == 0x0E217800u;
+    const size_t narrow_size = half_pair ? 2u : 4u;
+    const size_t wide_size = half_pair ? 4u : 8u;
+    const unsigned source_type = half_pair ? 0u : 1u;
+    const unsigned destination_type = half_pair ? 2u : 0u;
+    const bool upper_half = (instruction & 0x40000000u) != 0;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    if (vector_fp_widen) {
+      const size_t source_offset = upper_half ? 8u : 0;
+      const size_t lane_count = half_pair ? 4u : 2u;
+      for (size_t lane = 0; lane < lane_count; ++lane) {
+        const long double value =
+            ReadVectorFp(context_, source, source_offset + lane * narrow_size,
+                         destination_type);
+        WriteVectorFp(context_, destination, lane * wide_size,
+                      source_type, value);
+      }
+    } else {
+      const size_t destination_offset = upper_half ? 8u : 0;
+      const size_t lane_count = half_pair ? 4u : 2u;
+      for (size_t lane = 0; lane < lane_count; ++lane) {
+        const long double value =
+            ReadVectorFp(context_, source, lane * wide_size, source_type);
+        if (vector_fp_narrow_round_odd) {
+          WriteVectorFp(context_, destination,
+                        destination_offset + lane * narrow_size,
+                        destination_type,
+                        RoundToOddFloat(static_cast<double>(value)));
+        } else {
+          WriteVectorFp(context_, destination,
+                        destination_offset + lane * narrow_size,
+                        destination_type, value);
+        }
+      }
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if (vector_three_same == 0x2E208C00u || vector_three_same == 0x0E203400u ||
       vector_three_same == 0x2E203400u) {
     const unsigned size = (instruction >> 22) & 0x3u;
     const unsigned bits = 8u << size;
@@ -685,10 +2254,8 @@ bool A64Cpu::Step(std::string* error) {
       if (vector_three_same == 0x2E208C00u) {
         match = a == b;
       } else if (vector_three_same == 0x0E203400u) {
-        const int64_t signed_a =
-            static_cast<int64_t>(SignExtend(a, bits));
-        const int64_t signed_b =
-            static_cast<int64_t>(SignExtend(b, bits));
+        const int64_t signed_a = static_cast<int64_t>(SignExtend(a, bits));
+        const int64_t signed_b = static_cast<int64_t>(SignExtend(b, bits));
         match = signed_a > signed_b;
       } else {
         match = a > b;
@@ -715,8 +2282,7 @@ bool A64Cpu::Step(std::string* error) {
     return true;
   }
   const uint32_t vector_permute = instruction & 0xBFE0FC00u;
-  if (vector_permute == 0x0E001800u ||
-      vector_permute == 0x0E003800u ||
+  if (vector_permute == 0x0E001800u || vector_permute == 0x0E003800u ||
       vector_permute == 0x0E002800u) {
     const unsigned size = (instruction >> 22) & 0x3u;
     const size_t element_size = size_t{1} << size;
@@ -762,10 +2328,9 @@ bool A64Cpu::Step(std::string* error) {
     uint8_t output[16] = {};
     for (size_t index = 0; index < vector_size; ++index) {
       const size_t source_index = index + byte_offset;
-      output[index] =
-          source_index < vector_size
-              ? context_.vector[left][source_index]
-              : context_.vector[right][source_index - vector_size];
+      output[index] = source_index < vector_size
+                          ? context_.vector[left][source_index]
+                          : context_.vector[right][source_index - vector_size];
     }
     std::memcpy(context_.vector[destination], output, vector_size);
     context_.pc += 4;
@@ -815,12 +2380,134 @@ bool A64Cpu::Step(std::string* error) {
                                ? ReadZ(source)
                                : static_cast<uint32_t>(ReadZ(source));
     const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16 : 8;
-    for (size_t offset = 0; offset < vector_size;
-         offset += element_size) {
+    for (size_t offset = 0; offset < vector_size; offset += element_size) {
       std::memcpy(context_.vector[destination] + offset, &value, element_size);
     }
     context_.pc += 4;
     return true;
+  }
+  if ((instruction & 0x9F800400u) == 0x0F000400u) {
+    const bool invert = (instruction & 0x20000000u) != 0;
+    const unsigned cmode = (instruction >> 12) & 0xFu;
+    const uint64_t imm8 =
+        (static_cast<uint64_t>((instruction >> 16) & 0x7u) << 5) |
+        ((instruction >> 5) & 0x1Fu);
+    uint64_t expanded = 0;
+    switch (cmode) {
+    case 0x0:
+    case 0x2:
+    case 0x4:
+    case 0x6: {
+      const uint64_t word = imm8 << ((cmode >> 1) * 8);
+      expanded = word | (word << 32);
+      break;
+    }
+    case 0x8:
+    case 0xA: {
+      const uint16_t half =
+          static_cast<uint16_t>(imm8 << (cmode == 0xA ? 8 : 0));
+      for (unsigned shift = 0; shift < 64; shift += 16) {
+        expanded |= static_cast<uint64_t>(half) << shift;
+      }
+      break;
+    }
+    case 0xC:
+      for (unsigned shift = 0; shift < 64; shift += 8) {
+        expanded |= imm8 << shift;
+      }
+      break;
+    case 0xE:
+      if (!invert) {
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+          expanded |= imm8 << shift;
+        }
+      } else {
+        expanded = imm8 | (imm8 << 32);
+      }
+      break;
+    default:
+      if (error != nullptr) *error = "nativevm: unsupported SIMD MOVI mode";
+      return Fault(A64FaultKind::kIll, current_pc, "SIMD MOVI", error);
+    }
+    if (invert && cmode != 0xE) expanded = ~expanded;
+    if (trace) {
+      std::fprintf(stderr, "A64 MOVI cmode=%u imm8=0x%llx value=0x%llx\n",
+                   cmode, static_cast<unsigned long long>(imm8),
+                   static_cast<unsigned long long>(expanded));
+    }
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16u : 8u;
+    const uint64_t repeated[2] = {expanded, expanded};
+    std::memcpy(context_.vector[destination], repeated, vector_size);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xBFE0FC00u) == 0x0E000400u) {
+    const unsigned imm5 = (instruction >> 16) & 0x1Fu;
+    unsigned size = 0;
+    if (imm5 != 0) {
+      while ((imm5 & (1u << size)) == 0) ++size;
+    }
+    const unsigned index = imm5 >> (size + 1);
+    const size_t element_size = size_t{1} << size;
+    const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16u : 8u;
+    if (index * element_size >= vector_size) {
+      if (error != nullptr) *error = "nativevm: invalid SIMD DUP lane";
+      return Fault(A64FaultKind::kIll, current_pc, "SIMD DUP lane", error);
+    }
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint64_t value = 0;
+    std::memcpy(&value,
+                context_.vector[source] + index * element_size,
+                element_size);
+    for (size_t offset = 0; offset < vector_size; offset += element_size) {
+      std::memcpy(context_.vector[destination] + offset, &value, element_size);
+    }
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0x3FE0FC00u) == 0x0E003C00u ||
+      (instruction & 0x3FE0FC00u) == 0x0E002C00u) {
+    const bool sign_extend =
+        (instruction & 0x3FE0FC00u) == 0x0E002C00u;
+    const bool width64 = (instruction & 0x40000000u) != 0;
+    const unsigned imm5 = (instruction >> 16) & 0x1Fu;
+    unsigned size = 0;
+    if (imm5 != 0) {
+      while ((imm5 & (1u << size)) == 0) ++size;
+    }
+    if (size > 3) {
+      if (error != nullptr) *error = "nativevm: invalid SIMD move lane";
+      return Fault(A64FaultKind::kIll, current_pc, "SIMD move lane", error);
+    }
+    const unsigned index = imm5 >> (size + 1);
+    const size_t element_size = size_t{1} << size;
+    if (index * element_size >= 16u) {
+      if (error != nullptr) *error = "nativevm: invalid SIMD move lane";
+      return Fault(A64FaultKind::kIll, current_pc, "SIMD move lane", error);
+    }
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint64_t value = 0;
+    std::memcpy(&value,
+                context_.vector[source] + index * element_size,
+                element_size);
+    if (sign_extend) {
+      value = static_cast<uint64_t>(SignExtend(value, element_size * 8));
+    }
+    WriteZ(destination, value, width64);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0xBF00C000u) == 0x0D00C000u) {
+    return ExecuteStructureReplicate(instruction, current_pc, error);
+  }
+  if ((instruction & 0xBF000000u) == 0x0D000000u) {
+    return ExecuteStructureSingle(instruction, current_pc, error);
+  }
+  if ((instruction & 0xBF000000u) == 0x0C000000u) {
+    return ExecuteStructureLoadStore(instruction, current_pc, error);
   }
   if ((instruction & 0xFFC00000u) == 0x3DC00000u ||
       (instruction & 0xFFC00000u) == 0x3D800000u) {
@@ -828,9 +2515,8 @@ bool A64Cpu::Step(std::string* error) {
     const int base_register = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int vector_register = static_cast<int>(instruction & 0x1Fu);
     const uint64_t offset = ((instruction >> 10) & 0xFFFu) * 16u;
-    const uint64_t base = base_register == kRegSp
-                              ? ReadSp()
-                              : ReadZ(base_register);
+    const uint64_t base =
+        base_register == kRegSp ? ReadSp() : ReadZ(base_register);
     const uint64_t address = base + offset;
     if (load) {
       if (!address_space_.Read(address, context_.vector[vector_register], 16)) {
@@ -843,8 +2529,7 @@ bool A64Cpu::Step(std::string* error) {
     context_.pc += 4;
     return true;
   }
-  if (instruction == 0xD5033B9Fu ||
-      instruction == 0xD5033FDFu) {
+  if (instruction == 0xD5033B9Fu || instruction == 0xD5033FDFu) {
     // Guest cache barriers are host no-ops; fetches always go through
     // GuestAddressSpace and JIT caches use code epochs.
     context_.pc += 4;
@@ -881,40 +2566,44 @@ bool A64Cpu::Step(std::string* error) {
     const bool link = (instruction & 0x80000000u) != 0;
     const int64_t offset = SignExtend(instruction & 0x03FFFFFFu, 26) << 2;
     if (link) WriteX(30, context_.pc + 4);
-    context_.pc = static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset);
+    context_.pc =
+        static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset);
     return true;
   }
   if ((instruction & 0xFF000010u) == 0x54000000u) {
     const uint32_t condition = instruction & 0xFu;
     const int64_t offset = SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
-    context_.pc = ConditionHolds(condition)
-              ? static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset)
-              : context_.pc + 4;
+    context_.pc =
+        ConditionHolds(condition)
+            ? static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset)
+            : context_.pc + 4;
     return true;
   }
   if ((instruction & 0x7E000000u) == 0x34000000u) {
     const bool width64 = Is64(instruction);
     const bool not_zero = (instruction & 0x01000000u) != 0;
     const int rt = static_cast<int>(instruction & 0x1Fu);
-    const uint64_t value = width64 ? ReadZ(rt) : static_cast<uint32_t>(ReadZ(rt));
+    const uint64_t value =
+        width64 ? ReadZ(rt) : static_cast<uint32_t>(ReadZ(rt));
     const bool zero = value == 0;
     const int64_t offset = SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
     const bool take = not_zero ? !zero : zero;
-    context_.pc = take ? static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset)
-               : context_.pc + 4;
+    context_.pc =
+        take ? static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset)
+             : context_.pc + 4;
     return true;
   }
   if ((instruction & 0x7E000000u) == 0x36000000u) {
     const bool not_zero = (instruction & 0x01000000u) != 0;
-    const unsigned bit =
-        static_cast<unsigned>(((instruction >> 26) & 0x20u) |
-                              ((instruction >> 19) & 0x1Fu));
+    const unsigned bit = static_cast<unsigned>(((instruction >> 26) & 0x20u) |
+                                               ((instruction >> 19) & 0x1Fu));
     const int rt = static_cast<int>(instruction & 0x1Fu);
     const bool set = ((ReadZ(rt) >> bit) & 1u) != 0;
     const int64_t offset = SignExtend((instruction >> 5) & 0x3FFFu, 14) << 2;
     const bool take = not_zero ? set : !set;
-    context_.pc = take ? static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset)
-               : context_.pc + 4;
+    context_.pc =
+        take ? static_cast<uint64_t>(static_cast<int64_t>(context_.pc) + offset)
+             : context_.pc + 4;
     return true;
   }
   if ((instruction & 0x1F000000u) == 0x10000000u) {
@@ -923,8 +2612,9 @@ bool A64Cpu::Step(std::string* error) {
     const uint64_t immhi = (instruction >> 5) & 0x7FFFFu;
     const int64_t immediate = static_cast<int64_t>((immhi << 2) | immlo);
     const uint64_t base = page ? (context_.pc & ~uint64_t{0xFFF}) : context_.pc;
-    const uint64_t delta = page ? static_cast<uint64_t>(SignExtend(immediate, 21) << 12)
-                                : static_cast<uint64_t>(SignExtend(immediate, 21));
+    const uint64_t delta =
+        page ? static_cast<uint64_t>(SignExtend(immediate, 21) << 12)
+             : static_cast<uint64_t>(SignExtend(immediate, 21));
     WriteX(static_cast<int>(instruction & 0x1Fu), base + delta);
     context_.pc += 4;
     return true;
@@ -948,19 +2638,17 @@ bool A64Cpu::Step(std::string* error) {
       return true;
     }
     const uint64_t left = ReadZ(rn) & mask;
-    const uint64_t right = conditional_immediate
-                               ? ((instruction >> 16) & 0x1Fu)
-                               : (ReadZ(static_cast<int>((instruction >> 16) &
-                                                         0x1Fu)) &
-                                  mask);
+    const uint64_t right =
+        conditional_immediate
+            ? ((instruction >> 16) & 0x1Fu)
+            : (ReadZ(static_cast<int>((instruction >> 16) & 0x1Fu)) & mask);
     const uint64_t result =
         subtract ? (left - right) & mask : (left + right) & mask;
     const bool carry = subtract ? left >= right : result < left;
     const uint64_t sign_bit = 1ULL << (bits - 1);
     const bool overflow =
-        subtract
-            ? ((left ^ right) & (left ^ result) & sign_bit) != 0
-            : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
+        subtract ? ((left ^ right) & (left ^ result) & sign_bit) != 0
+                 : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
     SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
     context_.pc += 4;
     return true;
@@ -971,7 +2659,8 @@ bool A64Cpu::Step(std::string* error) {
     const bool set_flags = (instruction & 0x20000000u) != 0;
     const int shift = static_cast<int>((instruction >> 22) & 0x3u);
     const uint64_t immediate =
-        static_cast<uint64_t>((instruction >> 10) & 0xFFFu) << (shift == 1 ? 12 : 0);
+        static_cast<uint64_t>((instruction >> 10) & 0xFFFu)
+        << (shift == 1 ? 12 : 0);
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int rd = static_cast<int>(instruction & 0x1Fu);
     const unsigned bits = width64 ? 64 : 32;
@@ -983,9 +2672,9 @@ bool A64Cpu::Step(std::string* error) {
     if (set_flags) {
       const bool carry = subtract ? left >= right : result < left;
       const uint64_t sign_bit = 1ULL << (bits - 1);
-      const bool overflow = subtract
-                                ? ((left ^ right) & (left ^ result) & sign_bit) != 0
-                                : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
+      const bool overflow =
+          subtract ? ((left ^ right) & (left ^ result) & sign_bit) != 0
+                   : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
       SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
     }
     if (!set_flags && rd == kRegSp) {
@@ -993,6 +2682,56 @@ bool A64Cpu::Step(std::string* error) {
     } else {
       WriteZ(rd, result, width64);
     }
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0x1FE00000u) == 0x1A000000u) {
+    const bool width64 = Is64(instruction);
+    const unsigned width = width64 ? 64u : 32u;
+    const uint64_t mask = WidthMask(width);
+    const bool subtract = (instruction & 0x40000000u) != 0;
+    const bool set_flags = (instruction & 0x20000000u) != 0;
+    const unsigned shift_type = (instruction >> 22) & 0x3u;
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const unsigned amount = (instruction >> 10) & 0x3Fu;
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    if (amount >= width) {
+      if (error != nullptr) *error = "nativevm: invalid add/sub shift";
+      return false;
+    }
+    uint64_t right = ReadZ(rm) & mask;
+    if (shift_type == 0) {
+      right = (right << amount) & mask;
+    } else if (shift_type == 1) {
+      right >>= amount;
+    } else if (shift_type == 2) {
+      right = static_cast<uint64_t>(
+          static_cast<int64_t>(SignExtend(right, width)) >> amount);
+    } else {
+      right = RotateRightWidth(right, amount, width);
+    }
+    const uint64_t left = ReadZ(rn) & mask;
+    const uint64_t carry = (context_.nzcv & 2u) != 0 ? 1u : 0u;
+    const unsigned __int128 effective_right =
+        static_cast<unsigned __int128>(right) +
+        (subtract ? 1u - carry : 0u);
+    const unsigned __int128 wide_result =
+        subtract ? static_cast<unsigned __int128>(left) - effective_right
+                 : static_cast<unsigned __int128>(left) + right + carry;
+    const uint64_t result = static_cast<uint64_t>(wide_result) & mask;
+    if (set_flags) {
+      const bool carry_out =
+          subtract ? static_cast<unsigned __int128>(left) >= effective_right
+                   : wide_result > static_cast<unsigned __int128>(mask);
+      const uint64_t sign_bit = uint64_t{1} << (width - 1);
+      const bool overflow =
+          subtract
+              ? (((left ^ right) & (left ^ result) & sign_bit) != 0)
+              : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
+      SetNzcv((result & sign_bit) != 0, result == 0, carry_out, overflow);
+    }
+    WriteZ(rd, result, width64);
     context_.pc += 4;
     return true;
   }
@@ -1004,9 +2743,8 @@ bool A64Cpu::Step(std::string* error) {
     const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
     const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int destination = static_cast<int>(instruction & 0x1Fu);
-    const int operation =
-        static_cast<int>(((instruction >> 30) & 0x1u) << 1 |
-                         ((instruction >> 10) & 0x1u));
+    const int operation = static_cast<int>(((instruction >> 30) & 0x1u) << 1 |
+                                           ((instruction >> 10) & 0x1u));
     const bool condition_holds = ConditionHolds(condition);
     uint64_t value = condition_holds ? ReadZ(left) : ReadZ(right);
     if (!condition_holds) {
@@ -1019,6 +2757,44 @@ bool A64Cpu::Step(std::string* error) {
       }
     }
     WriteZ(destination, value & mask, width64);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0x1F200000u) == 0x0B200000u) {
+    const bool width64 = Is64(instruction);
+    const bool subtract = (instruction & 0x40000000u) != 0;
+    const bool set_flags = (instruction & 0x20000000u) != 0;
+    const unsigned option = (instruction >> 13) & 0x7u;
+    const unsigned amount = (instruction >> 10) & 0x7u;
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    if (amount > 4 || (!width64 && (option == 3 || option == 7))) {
+      if (error != nullptr) {
+        *error = "nativevm: invalid extended-register arithmetic";
+      }
+      return false;
+    }
+    const unsigned bits = width64 ? 64 : 32;
+    const uint64_t mask = WidthMask(bits);
+    const uint64_t left = (rn == kRegSp ? ReadSp() : ReadZ(rn)) & mask;
+    const uint64_t right =
+        ExtendRegisterOffset(ReadZ(rm), option, amount) & mask;
+    const uint64_t result =
+        subtract ? (left - right) & mask : (left + right) & mask;
+    if (set_flags) {
+      const bool carry = subtract ? left >= right : result < left;
+      const uint64_t sign_bit = 1ULL << (bits - 1);
+      const bool overflow =
+          subtract ? ((left ^ right) & (left ^ result) & sign_bit) != 0
+                   : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
+      SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
+    }
+    if (!set_flags && rd == kRegSp) {
+      WriteSp(result);
+    } else {
+      WriteZ(rd, result, width64);
+    }
     context_.pc += 4;
     return true;
   }
@@ -1042,9 +2818,10 @@ bool A64Cpu::Step(std::string* error) {
       right = static_cast<uint64_t>(
           static_cast<int64_t>(SignExtend(right, bits)) >> amount);
     } else {
-      right = amount == 0 ? right
-                          : ((right >> amount) |
-                             (right << ((bits - amount) & (bits - 1))));
+      right =
+          amount == 0
+              ? right
+              : ((right >> amount) | (right << ((bits - amount) & (bits - 1))));
       right &= mask;
     }
     const uint64_t left = ReadZ(rn) & mask;
@@ -1053,9 +2830,9 @@ bool A64Cpu::Step(std::string* error) {
     if (set_flags) {
       const bool carry = subtract ? left >= right : result < left;
       const uint64_t sign_bit = 1ULL << (bits - 1);
-      const bool overflow = subtract
-                                ? ((left ^ right) & (left ^ result) & sign_bit) != 0
-                                : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
+      const bool overflow =
+          subtract ? ((left ^ right) & (left ^ result) & sign_bit) != 0
+                   : (((~(left ^ right)) & (left ^ result) & sign_bit) != 0);
       SetNzcv((result & sign_bit) != 0, result == 0, carry, overflow);
     }
     WriteZ(rd, result, width64);
@@ -1080,8 +2857,7 @@ bool A64Cpu::Step(std::string* error) {
   }
   if ((instruction & 0x7FE0FC00u) == 0x1B407C00u ||
       (instruction & 0x7FE0FC00u) == 0x1BC07C00u) {
-    const bool unsigned_multiply =
-        (instruction & 0x7FE0FC00u) == 0x1BC07C00u;
+    const bool unsigned_multiply = (instruction & 0x7FE0FC00u) == 0x1BC07C00u;
     const int rd = static_cast<int>(instruction & 0x1Fu);
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
@@ -1094,8 +2870,8 @@ bool A64Cpu::Step(std::string* error) {
       const __int128 product =
           static_cast<__int128>(static_cast<int64_t>(ReadX(rn))) *
           static_cast<int64_t>(ReadX(rm));
-      result = static_cast<uint64_t>(
-          static_cast<unsigned __int128>(product) >> 64);
+      result =
+          static_cast<uint64_t>(static_cast<unsigned __int128>(product) >> 64);
     }
     WriteX(rd, result);
     context_.pc += 4;
@@ -1110,14 +2886,14 @@ bool A64Cpu::Step(std::string* error) {
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int ra = static_cast<int>((instruction >> 10) & 0x1Fu);
     const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
-    const int64_t left = unsigned_multiply
-                             ? static_cast<int64_t>(ReadZ(rn) & 0xFFFFFFFFu)
-                             : static_cast<int64_t>(
-                                   static_cast<int32_t>(ReadZ(rn) & 0xFFFFFFFFu));
-    const int64_t right = unsigned_multiply
-                              ? static_cast<int64_t>(ReadZ(rm) & 0xFFFFFFFFu)
-                              : static_cast<int64_t>(
-                                    static_cast<int32_t>(ReadZ(rm) & 0xFFFFFFFFu));
+    const int64_t left =
+        unsigned_multiply ? static_cast<int64_t>(ReadZ(rn) & 0xFFFFFFFFu)
+                          : static_cast<int64_t>(
+                                static_cast<int32_t>(ReadZ(rn) & 0xFFFFFFFFu));
+    const int64_t right =
+        unsigned_multiply ? static_cast<int64_t>(ReadZ(rm) & 0xFFFFFFFFu)
+                          : static_cast<int64_t>(
+                                static_cast<int32_t>(ReadZ(rm) & 0xFFFFFFFFu));
     const uint64_t accumulator = ReadZ(ra);
     const uint64_t product = static_cast<uint64_t>(left * right);
     WriteX(rd, subtract ? accumulator - product : accumulator + product);
@@ -1137,13 +2913,15 @@ bool A64Cpu::Step(std::string* error) {
       if (divisor != 0) {
         const int64_t signed_numerator = static_cast<int64_t>(ReadZ(rn));
         const int64_t signed_divisor = static_cast<int64_t>(divisor);
-        if (signed_divide && signed_numerator == std::numeric_limits<int64_t>::min() &&
+        if (signed_divide &&
+            signed_numerator == std::numeric_limits<int64_t>::min() &&
             signed_divisor == -1) {
           result = static_cast<uint64_t>(signed_numerator);
         } else {
-          result = signed_divide
-                       ? static_cast<uint64_t>(signed_numerator / signed_divisor)
-                       : ReadZ(rn) / divisor;
+          result =
+              signed_divide
+                  ? static_cast<uint64_t>(signed_numerator / signed_divisor)
+                  : ReadZ(rn) / divisor;
         }
       }
     } else {
@@ -1151,13 +2929,15 @@ bool A64Cpu::Step(std::string* error) {
       if (divisor != 0) {
         const int32_t signed_numerator = static_cast<int32_t>(ReadZ(rn));
         const int32_t signed_divisor = static_cast<int32_t>(divisor);
-        if (signed_divide && signed_numerator == std::numeric_limits<int32_t>::min() &&
+        if (signed_divide &&
+            signed_numerator == std::numeric_limits<int32_t>::min() &&
             signed_divisor == -1) {
           result = static_cast<uint32_t>(signed_numerator);
         } else {
-          result = signed_divide
-                       ? static_cast<uint32_t>(signed_numerator / signed_divisor)
-                       : static_cast<uint32_t>(ReadZ(rn)) / divisor;
+          result =
+              signed_divide
+                  ? static_cast<uint32_t>(signed_numerator / signed_divisor)
+                  : static_cast<uint32_t>(ReadZ(rn)) / divisor;
         }
       }
     }
@@ -1186,9 +2966,10 @@ bool A64Cpu::Step(std::string* error) {
       right = static_cast<uint64_t>(
           static_cast<int64_t>(SignExtend(right, bits)) >> amount);
     } else {
-      right = amount == 0 ? right
-                          : ((right >> amount) |
-                             (right << ((bits - amount) & (bits - 1))));
+      right =
+          amount == 0
+              ? right
+              : ((right >> amount) | (right << ((bits - amount) & (bits - 1))));
       right &= mask;
     }
     const uint64_t left = ReadZ(rn) & mask;
@@ -1284,8 +3065,7 @@ bool A64Cpu::Step(std::string* error) {
     const uint64_t mask = WidthMask(bits);
     const uint64_t left = ReadZ(rn) & mask;
     const uint64_t right = immediate & mask;
-    const uint64_t result =
-        add ? (left + right) & mask : (left - right) & mask;
+    const uint64_t result = add ? (left + right) & mask : (left - right) & mask;
     const bool carry = add ? result < left : left >= right;
     const uint64_t sign_bit = 1ULL << (bits - 1);
     const bool overflow =
@@ -1306,9 +3086,9 @@ bool A64Cpu::Step(std::string* error) {
     uint64_t result = 0;
     if (imms >= immr) {
       const unsigned field_width = imms - immr + 1;
-      result = (source_value >> immr) &
-               (field_width == 64 ? UINT64_MAX
-                                  : ((uint64_t{1} << field_width) - 1));
+      result =
+          (source_value >> immr) &
+          (field_width == 64 ? UINT64_MAX : ((uint64_t{1} << field_width) - 1));
     } else {
       const unsigned field_width = imms + 1;
       const uint64_t field =
@@ -1331,22 +3111,34 @@ bool A64Cpu::Step(std::string* error) {
     uint64_t result = 0;
     if (imms >= immr) {
       const unsigned field_width = imms - immr + 1;
-      const uint64_t field =
-          (source_value >> immr) & WidthMask(field_width);
-      result = static_cast<uint64_t>(
-          SignExtend(field, field_width));
+      const uint64_t field = (source_value >> immr) & WidthMask(field_width);
+      result = static_cast<uint64_t>(SignExtend(field, field_width));
     } else {
       const unsigned field_width = imms + 1;
       const uint64_t field = source_value & WidthMask(field_width);
-      const uint64_t signed_field = static_cast<uint64_t>(
-          SignExtend(field, field_width));
+      const uint64_t signed_field =
+          static_cast<uint64_t>(SignExtend(field, field_width));
       result = signed_field << (width - immr);
-      const uint64_t destination_mask = WidthMask(width - immr);
-      result |= ReadZ(destination) & destination_mask;
     }
     WriteZ(destination, result, width64);
     context_.pc += 4;
     return true;
+  }
+  if ((instruction & 0x7FE0C000u) == 0x1AC04000u) {
+    const unsigned operation = (instruction >> 10) & 0x1Fu;
+    if (operation >= 16 && operation <= 23) {
+      const bool castagnoli = operation >= 20;
+      const unsigned width_code = castagnoli ? operation - 20 : operation - 16;
+      const unsigned bytes = 1u << width_code;
+      const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+      const int accumulator = static_cast<int>((instruction >> 16) & 0x1Fu);
+      const int destination = static_cast<int>(instruction & 0x1Fu);
+      WriteW(destination, Crc32Instruction(
+                              static_cast<uint32_t>(ReadZ(accumulator)),
+                              ReadZ(source), bytes, castagnoli));
+      context_.pc += 4;
+      return true;
+    }
   }
   if ((instruction & 0xFFFF0000u) == 0x5AC00000u ||
       (instruction & 0xFFFF0000u) == 0xDAC00000u) {
@@ -1359,66 +3151,83 @@ bool A64Cpu::Step(std::string* error) {
     const uint64_t input = ReadZ(source) & mask;
     uint64_t result = 0;
     switch (operation) {
-      case 0: {  // RBIT
-        for (unsigned bit = 0; bit < bits; ++bit) {
-          if ((input & (uint64_t{1} << bit)) != 0) {
-            result |= uint64_t{1} << (bits - 1 - bit);
-          }
+    case 0: { // RBIT
+      for (unsigned bit = 0; bit < bits; ++bit) {
+        if ((input & (uint64_t{1} << bit)) != 0) {
+          result |= uint64_t{1} << (bits - 1 - bit);
         }
-        break;
       }
-      case 1: {  // REV16
-        const uint64_t bytes = bits / 8;
-        for (unsigned index = 0; index < bytes; ++index) {
-          const unsigned source_byte =
-              index ^ 1u;
-          result |= ((input >> (source_byte * 8)) & 0xFFu)
-                    << (index * 8);
+      break;
+    }
+    case 1: { // REV16
+      const uint64_t bytes = bits / 8;
+      for (unsigned index = 0; index < bytes; ++index) {
+        const unsigned source_byte = index ^ 1u;
+        result |= ((input >> (source_byte * 8)) & 0xFFu) << (index * 8);
+      }
+      break;
+    }
+    case 2: { // REV32 (REV for 32-bit)
+      if (!width64) {
+        for (unsigned index = 0; index < 4; ++index) {
+          result |= ((input >> (index * 8)) & 0xFFu) << ((3 - index) * 8);
         }
-        break;
+      } else {
+        const uint32_t low = static_cast<uint32_t>(input);
+        const uint32_t high = static_cast<uint32_t>(input >> 32);
+        const auto reverse = [](uint32_t value) {
+          return ((value & 0x000000FFu) << 24) | ((value & 0x0000FF00u) << 8) |
+                 ((value & 0x00FF0000u) >> 8) | ((value & 0xFF000000u) >> 24);
+        };
+        result = static_cast<uint64_t>(reverse(low)) << 32 | reverse(high);
       }
-      case 2: {  // REV32 (REV for 32-bit)
-        if (!width64) {
-          for (unsigned index = 0; index < 4; ++index) {
-            result |= ((input >> (index * 8)) & 0xFFu)
-                      << ((3 - index) * 8);
-          }
-        } else {
-          const uint32_t low = static_cast<uint32_t>(input);
-          const uint32_t high = static_cast<uint32_t>(input >> 32);
-          const auto reverse = [](uint32_t value) {
-            return ((value & 0x000000FFu) << 24) |
-                   ((value & 0x0000FF00u) << 8) |
-                   ((value & 0x00FF0000u) >> 8) |
-                   ((value & 0xFF000000u) >> 24);
-          };
-          result = static_cast<uint64_t>(reverse(low)) << 32 |
-                   reverse(high);
-        }
-        break;
+      break;
+    }
+    case 3: { // REV
+      const unsigned bytes = bits / 8;
+      for (unsigned index = 0; index < bytes; ++index) {
+        result |= ((input >> (index * 8)) & 0xFFu) << ((bytes - 1 - index) * 8);
       }
-      case 3: {  // REV
-        const unsigned bytes = bits / 8;
-        for (unsigned index = 0; index < bytes; ++index) {
-          result |= ((input >> (index * 8)) & 0xFFu)
-                    << ((bytes - 1 - index) * 8);
-        }
-        break;
-      }
-      case 4:
-        result = LeadingZeroCount(input, bits);
-        break;
-      case 5: {
-        uint64_t shifted = (input ^ (input << 1)) & mask;
-        result = LeadingZeroCount(shifted, bits);
-        if (result < bits) --result;
-        break;
-      }
-      default:
-        if (error != nullptr) *error = "nativevm: unsupported one-source SIMD";
-        return false;
+      break;
+    }
+    case 4:
+      result = LeadingZeroCount(input, bits);
+      break;
+    case 5: {
+      uint64_t shifted = (input ^ (input << 1)) & mask;
+      result = LeadingZeroCount(shifted, bits);
+      if (result < bits) --result;
+      break;
+    }
+    default:
+      if (error != nullptr) *error = "nativevm: unsupported one-source SIMD";
+      return false;
     }
     WriteZ(destination, result & mask, width64);
+    context_.pc += 4;
+    return true;
+  }
+  if ((instruction & 0x7FA00000u) == 0x13800000u) {
+    const bool width64 = Is64(instruction);
+    const bool n = (instruction & 0x00200000u) != 0;
+    const unsigned amount = (instruction >> 10) & 0x3Fu;
+    const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int rd = static_cast<int>(instruction & 0x1Fu);
+    if (n != width64) {
+      if (error != nullptr) *error = "nativevm: invalid EXTR encoding";
+      return false;
+    }
+    const unsigned width = width64 ? 64u : 32u;
+    const uint64_t mask = WidthMask(width);
+    const uint64_t low = ReadZ(rm) & mask;
+    const uint64_t high = ReadZ(rn) & mask;
+    const uint64_t result =
+        amount == 0
+            ? high
+            : ((low >> amount) | (high << ((width - amount) & (width - 1)))) &
+                  mask;
+    WriteZ(rd, result, width64);
     context_.pc += 4;
     return true;
   }
@@ -1456,8 +3265,7 @@ bool A64Cpu::Step(std::string* error) {
     const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
     const int destination = static_cast<int>(instruction & 0x1Fu);
-    const unsigned amount =
-        static_cast<unsigned>(ReadZ(right)) & (width - 1);
+    const unsigned amount = static_cast<unsigned>(ReadZ(right)) & (width - 1);
     const uint64_t value = ReadZ(left) & mask;
     uint64_t result = 0;
     if (operation == 0) {
@@ -1484,10 +3292,9 @@ bool A64Cpu::Step(std::string* error) {
   }
   const uint32_t exclusive_pattern = instruction & 0x3F200C00u;
   const bool exclusive_non_pair = exclusive_pattern == 0x08000C00u;
-  const bool exclusive_pair =
-      (instruction & 0x3F000C00u) == 0x08000C00u &&
-      (instruction & 0x00200000u) != 0 &&
-      ((instruction >> 10) & 0x1Fu) != 0x1Fu;
+  const bool exclusive_pair = (instruction & 0x3F000C00u) == 0x08000C00u &&
+                              (instruction & 0x00200000u) != 0 &&
+                              ((instruction >> 10) & 0x1Fu) != 0x1Fu;
   if (exclusive_non_pair || exclusive_pair) {
     const unsigned encoded_size = instruction >> 30;
     const bool pair = (instruction & 0x00200000u) != 0;
@@ -1497,15 +3304,16 @@ bool A64Cpu::Step(std::string* error) {
       return false;
     }
     const size_t size = pair ? sizeof(uint64_t) : (size_t{1} << encoded_size);
-    const int status_register =
-        static_cast<int>((instruction >> 16) & 0x1Fu);
-    const int base_register =
-        static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int status_register = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int base_register = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int first_register = static_cast<int>(instruction & 0x1Fu);
-    const int second_register =
-        static_cast<int>((instruction >> 10) & 0x1Fu);
+    const int second_register = static_cast<int>((instruction >> 10) & 0x1Fu);
     const uint64_t address =
         base_register == kRegSp ? ReadSp() : ReadZ(base_register);
+    if ((address & (size - 1)) != 0) {
+      return Fault(A64FaultKind::kAlignment, address,
+                   "unaligned exclusive access", error);
+    }
     if (load) {
       uint64_t first = 0;
       uint64_t second = 0;
@@ -1527,17 +3335,23 @@ bool A64Cpu::Step(std::string* error) {
     }
     uint64_t first = ReadZ(first_register);
     uint64_t second = pair ? ReadZ(second_register) : 0;
-    const bool reserved =
-        exclusive_address_ == address && exclusive_size_ == size &&
-        exclusive_pair_ == pair &&
-        exclusive_epoch_ == address_space_.MemoryEpoch();
+    if (!pair && status_register == kRegSp) {
+      if (!WriteMemoryValue(address, size, first, "store-release", error)) {
+        return false;
+      }
+      context_.pc += 4;
+      return true;
+    }
+    const bool reserved = exclusive_address_ == address &&
+                          exclusive_size_ == size && exclusive_pair_ == pair &&
+                          exclusive_epoch_ == address_space_.MemoryEpoch();
     uint32_t status = 1;
     if (reserved) {
       if (pair) {
         uint64_t current_first = 0;
         uint64_t current_second = 0;
-        if (!ReadMemoryValue(address, size, &current_first,
-                             "exclusive store", error) ||
+        if (!ReadMemoryValue(address, size, &current_first, "exclusive store",
+                             error) ||
             !ReadMemoryValue(address + size, size, &current_second,
                              "exclusive pair store", error)) {
           return false;
@@ -1554,16 +3368,12 @@ bool A64Cpu::Step(std::string* error) {
         }
       } else {
         uint64_t current = 0;
-        if (!ReadMemoryValue(address, size, &current, "exclusive store",
-                             error)) {
-          return false;
+        if (!address_space_.CompareExchange(address, size, exclusive_value_,
+                                            first, &current)) {
+          return MemoryFault(address, "exclusive store", error);
         }
         if (current == exclusive_value_) {
           status = 0;
-          if (!WriteMemoryValue(address, size, first, "exclusive store",
-                                error)) {
-            return false;
-          }
         }
       }
     }
@@ -1575,69 +3385,58 @@ bool A64Cpu::Step(std::string* error) {
   if ((instruction & 0x3B200C00u) == 0x38200000u) {
     const unsigned encoded_size = instruction >> 30;
     const size_t size = size_t{1} << encoded_size;
-    const int operand_register =
-        static_cast<int>((instruction >> 16) & 0x1Fu);
-    const int base_register =
-        static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int operand_register = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int base_register = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int result_register = static_cast<int>(instruction & 0x1Fu);
     const unsigned operation = (instruction >> 12) & 0xFu;
     const uint64_t address =
         base_register == kRegSp ? ReadSp() : ReadZ(base_register);
-    uint64_t old = 0;
-    if (!ReadMemoryValue(address, size, &old, "atomic memory operation",
-                         error)) {
-      return false;
+    if ((address & (size - 1)) != 0) {
+      return Fault(A64FaultKind::kAlignment, address,
+                   "unaligned atomic access", error);
     }
     const uint64_t mask = WidthMask(encoded_size * 8);
     const uint64_t operand = ReadZ(operand_register) & mask;
-    uint64_t next = old;
+    GuestAtomicOperation atomic_operation;
     switch (operation) {
-      case 0:
-        next = old + operand;
-        break;
-      case 1:
-        next = old & ~operand;
-        break;
-      case 2:
-        next = old ^ operand;
-        break;
-      case 3:
-        next = old | operand;
-        break;
-      case 4: {
-        const int64_t left =
-            static_cast<int64_t>(SignExtend(old, encoded_size * 8));
-        const int64_t right =
-            static_cast<int64_t>(SignExtend(operand, encoded_size * 8));
-        next = static_cast<uint64_t>(left > right ? left : right);
-        break;
+    case 0:
+      atomic_operation = GuestAtomicOperation::kAdd;
+      break;
+    case 1:
+      atomic_operation = GuestAtomicOperation::kClear;
+      break;
+    case 2:
+      atomic_operation = GuestAtomicOperation::kXor;
+      break;
+    case 3:
+      atomic_operation = GuestAtomicOperation::kOr;
+      break;
+    case 4:
+      atomic_operation = GuestAtomicOperation::kSignedMax;
+      break;
+    case 5:
+      atomic_operation = GuestAtomicOperation::kSignedMin;
+      break;
+    case 6:
+      atomic_operation = GuestAtomicOperation::kUnsignedMax;
+      break;
+    case 7:
+      atomic_operation = GuestAtomicOperation::kUnsignedMin;
+      break;
+    case 8:
+      atomic_operation = GuestAtomicOperation::kSwap;
+      break;
+    default:
+      if (error != nullptr) {
+        *error = "nativevm: unsupported atomic memory operation";
       }
-      case 5: {
-        const int64_t left =
-            static_cast<int64_t>(SignExtend(old, encoded_size * 8));
-        const int64_t right =
-            static_cast<int64_t>(SignExtend(operand, encoded_size * 8));
-        next = static_cast<uint64_t>(left < right ? left : right);
-        break;
-      }
-      case 6:
-        next = old > operand ? old : operand;
-        break;
-      case 7:
-        next = old < operand ? old : operand;
-        break;
-      case 8:
-        next = operand;
-        break;
-      default:
-        if (error != nullptr) {
-          *error = "nativevm: unsupported atomic memory operation";
-        }
-        return false;
+      return Fault(A64FaultKind::kIll, current_pc, "atomic memory operation",
+                   error);
     }
-    if (!WriteMemoryValue(address, size, next & mask, "atomic memory store",
-                          error)) {
-      return false;
+    uint64_t old = 0;
+    if (!address_space_.AtomicReadModifyWrite(address, size, operand,
+                                              atomic_operation, &old)) {
+      return MemoryFault(address, "atomic memory operation", error);
     }
     WriteZ(result_register, old & mask, encoded_size == 3);
     ClearExclusiveMonitor();
@@ -1647,28 +3446,26 @@ bool A64Cpu::Step(std::string* error) {
   if ((instruction & 0x3F200C00u) == 0x08200C00u) {
     const unsigned encoded_size = instruction >> 30;
     if (encoded_size < 2) {
-      if (error != nullptr) *error = "nativevm: unsupported compare-exchange size";
+      if (error != nullptr)
+        *error = "nativevm: unsupported compare-exchange size";
       return false;
     }
     const size_t size = size_t{1} << encoded_size;
-    const int expected_register =
-        static_cast<int>((instruction >> 16) & 0x1Fu);
-    const int base_register =
-        static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int expected_register = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const int base_register = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int desired_register = static_cast<int>(instruction & 0x1Fu);
     const uint64_t address =
         base_register == kRegSp ? ReadSp() : ReadZ(base_register);
+    if ((address & (size - 1)) != 0) {
+      return Fault(A64FaultKind::kAlignment, address,
+                   "unaligned compare-exchange", error);
+    }
     const uint64_t mask = WidthMask(encoded_size * 8);
     const uint64_t expected = ReadZ(expected_register) & mask;
     uint64_t old = 0;
-    if (!ReadMemoryValue(address, size, &old, "compare-exchange load",
-                         error)) {
-      return false;
-    }
-    if (old == expected &&
-        !WriteMemoryValue(address, size, ReadZ(desired_register) & mask,
-                          "compare-exchange store", error)) {
-      return false;
+    if (!address_space_.CompareExchange(address, size, expected,
+                                        ReadZ(desired_register) & mask, &old)) {
+      return MemoryFault(address, "compare-exchange", error);
     }
     WriteZ(desired_register, old, encoded_size == 3);
     ClearExclusiveMonitor();
@@ -1681,9 +3478,10 @@ bool A64Cpu::Step(std::string* error) {
     const bool load = (instruction & 0x00400000u) != 0;
     const uint32_t index_mode = (instruction >> 23) & 0x3u;
     int64_t immediate = SignExtend((instruction >> 15) & 0x7Fu, 7);
-    const unsigned element_size =
-        vector ? (opc == 0 ? 4u : opc == 1 ? 8u : 16u)
-               : (opc == 0 ? 4u : 8u);
+    const unsigned element_size = vector ? (opc == 0   ? 4u
+                                            : opc == 1 ? 8u
+                                                       : 16u)
+                                         : (opc == 0 ? 4u : 8u);
     immediate *= element_size;
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int rt = static_cast<int>(instruction & 0x1Fu);
@@ -1711,17 +3509,19 @@ bool A64Cpu::Step(std::string* error) {
       if (vector) {
         return address_space_.Write(where, context_.vector[reg], element_size);
       }
-      uint64_t value = element_size == 4 ? static_cast<uint32_t>(ReadZ(reg)) : ReadZ(reg);
+      uint64_t value =
+          element_size == 4 ? static_cast<uint32_t>(ReadZ(reg)) : ReadZ(reg);
       return address_space_.Write(where, &value, element_size);
     };
     if (load) {
       if (trace) {
-        std::fprintf(stderr,
-                     "PAIR load pc=0x%llx addr=0x%llx rt=%d/%llx rt2=%d/%llx size=%u\n",
-                     static_cast<unsigned long long>(current_pc),
-                     static_cast<unsigned long long>(address), rt,
-                     static_cast<unsigned long long>(ReadZ(rt)), rt2,
-                     static_cast<unsigned long long>(ReadZ(rt2)), element_size);
+        std::fprintf(
+            stderr,
+            "PAIR load pc=0x%llx addr=0x%llx rt=%d/%llx rt2=%d/%llx size=%u\n",
+            static_cast<unsigned long long>(current_pc),
+            static_cast<unsigned long long>(address), rt,
+            static_cast<unsigned long long>(ReadZ(rt)), rt2,
+            static_cast<unsigned long long>(ReadZ(rt2)), element_size);
       }
       if (!read_element(address, rt)) {
         return MemoryFault(address, "pair load", error);
@@ -1731,12 +3531,13 @@ bool A64Cpu::Step(std::string* error) {
       }
     } else {
       if (trace) {
-        std::fprintf(stderr,
-                     "PAIR store pc=0x%llx addr=0x%llx rt=%d/%llx rt2=%d/%llx size=%u\n",
-                     static_cast<unsigned long long>(current_pc),
-                     static_cast<unsigned long long>(address), rt,
-                     static_cast<unsigned long long>(ReadZ(rt)), rt2,
-                     static_cast<unsigned long long>(ReadZ(rt2)), element_size);
+        std::fprintf(
+            stderr,
+            "PAIR store pc=0x%llx addr=0x%llx rt=%d/%llx rt2=%d/%llx size=%u\n",
+            static_cast<unsigned long long>(current_pc),
+            static_cast<unsigned long long>(address), rt,
+            static_cast<unsigned long long>(ReadZ(rt)), rt2,
+            static_cast<unsigned long long>(ReadZ(rt2)), element_size);
       }
       if (!write_element(address, rt)) {
         return MemoryFault(address, "pair store", error);
@@ -1757,18 +3558,57 @@ bool A64Cpu::Step(std::string* error) {
     context_.pc += 4;
     return true;
   }
-  const uint32_t scalar_memory_pattern =
-      instruction & 0x3F200C00u;
+  if ((instruction & 0x3B000000u) == 0x18000000u) {
+    const uint32_t opc = (instruction >> 30) & 0x3u;
+    const bool vector = (instruction & 0x04000000u) != 0;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int64_t offset = SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
+    const uint64_t address =
+        static_cast<uint64_t>(static_cast<int64_t>(current_pc) + offset);
+    if (!vector && opc == 3) {
+      context_.pc += 4;
+      return true;
+    }
+    size_t size = 0;
+    if (vector) {
+      size = opc == 0 ? 4u : opc == 1 ? 8u : opc == 2 ? 16u : 0u;
+    } else {
+      size = opc == 0 ? 4u : 8u;
+    }
+    if (size == 0) {
+      if (error != nullptr) *error = "nativevm: invalid literal load";
+      return Fault(A64FaultKind::kIll, current_pc, "literal load", error);
+    }
+    if (vector) {
+      if (!address_space_.Read(address, context_.vector[destination], size)) {
+        return MemoryFault(address, "literal vector load", error);
+      }
+    } else {
+      uint64_t value = 0;
+      if (!address_space_.Read(address, &value, size)) {
+        return MemoryFault(address, "literal load", error);
+      }
+      if (opc == 2) {
+        value = static_cast<uint64_t>(SignExtend(value, 32));
+        WriteX(destination, value);
+      } else {
+        WriteZ(destination, value, opc == 1);
+      }
+    }
+    context_.pc += 4;
+    return true;
+  }
+  const uint32_t scalar_memory_pattern = instruction & 0x3F200000u;
   const unsigned scalar_memory_size = instruction >> 30;
   const unsigned scalar_memory_opc = (instruction >> 22) & 0x3u;
-  if ((scalar_memory_size != 0 ||
-       scalar_memory_opc >= 2) &&
+  if ((scalar_memory_size != 0 || scalar_memory_opc >= 2) &&
       (scalar_memory_pattern == 0x3D000000u ||
        scalar_memory_pattern == 0x3C000000u)) {
     const unsigned opc = scalar_memory_opc;
     const bool quad = scalar_memory_size == 0 && opc >= 2;
     if (!quad && opc > 1) {
-      if (error != nullptr) *error = "nativevm: unsupported SIMD load/store opc";
+      if (error != nullptr)
+        *error = "nativevm: unsupported SIMD load/store opc";
       return false;
     }
     const int reg = static_cast<int>(instruction & 0x1Fu);
@@ -1780,14 +3620,13 @@ bool A64Cpu::Step(std::string* error) {
     const unsigned index_mode = (instruction >> 10) & 0x3u;
     int64_t offset = 0;
     if (scalar_memory_pattern == 0x3D000000u) {
-      offset = static_cast<int64_t>((instruction >> 10) & 0xFFFu) *
-               offset_scale;
+      offset =
+          static_cast<int64_t>((instruction >> 10) & 0xFFFu) * offset_scale;
     } else {
       offset = SignExtend((instruction >> 12) & 0x1FFu, 9) * offset_scale;
     }
-    const bool writeback =
-        scalar_memory_pattern == 0x3C000000u &&
-        (index_mode == 1 || index_mode == 3);
+    const bool writeback = scalar_memory_pattern == 0x3C000000u &&
+                           (index_mode == 1 || index_mode == 3);
     const uint64_t address = static_cast<uint64_t>(
         static_cast<int64_t>(base) +
         (scalar_memory_pattern == 0x3D000000u || index_mode != 1 ? offset : 0));
@@ -1810,19 +3649,20 @@ bool A64Cpu::Step(std::string* error) {
   if ((instruction & 0x3B000000u) == 0x39000000u) {
     const unsigned size = instruction >> 30;
     const unsigned opc = (instruction >> 22) & 0x3u;
-    if (opc == 3) {
-      if (error != nullptr) *error = "nativevm: unsupported load/store opc";
-      return false;
-    }
-    const uint64_t offset =
-        static_cast<uint64_t>((instruction >> 10) & 0xFFFu) << size;
+    const ScalarMemoryOperation operation =
+        DecodeScalarMemoryOperation(size, opc);
+    const uint64_t offset = static_cast<uint64_t>((instruction >> 10) & 0xFFFu)
+                            << size;
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int rt = static_cast<int>(instruction & 0x1Fu);
     uint64_t address = rn == kRegSp ? ReadSp() : ReadZ(rn);
     address += offset;
-    const bool load = opc != 0;
     const unsigned bits = 8u << size;
-    if (load) {
+    if (operation.prefetch) {
+      context_.pc += 4;
+      return true;
+    }
+    if (operation.load) {
       uint64_t value = 0;
       bool memory_ok = false;
       if (size == 0) {
@@ -1843,8 +3683,10 @@ bool A64Cpu::Step(std::string* error) {
       if (!memory_ok) {
         return MemoryFault(address, "load", error);
       }
-      if (opc == 2) value = static_cast<uint64_t>(SignExtend(value, bits));
-      WriteZ(rt, value, size == 3);
+      if (operation.sign_extend) {
+        value = static_cast<uint64_t>(SignExtend(value, bits));
+      }
+      WriteZ(rt, value, operation.destination_64);
     } else {
       uint64_t value = ReadZ(rt);
       size_t bytes = 1u << size;
@@ -1858,29 +3700,30 @@ bool A64Cpu::Step(std::string* error) {
   if ((instruction & 0x3B200C00u) == 0x38200800u) {
     const unsigned size = instruction >> 30;
     const unsigned opc = (instruction >> 22) & 0x3u;
+    const ScalarMemoryOperation operation =
+        DecodeScalarMemoryOperation(size, opc);
     const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
     const unsigned option = (instruction >> 13) & 0x7u;
     const unsigned shift = (instruction >> 12) & 0x1u;
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int rt = static_cast<int>(instruction & 0x1Fu);
-    uint64_t index = ReadZ(rm);
-    if (option == 2) index = static_cast<uint64_t>(static_cast<int32_t>(index));
-    if (option == 3) index &= 0xFFFFFFFFu;
-    if (option > 3) {
-      if (error != nullptr) *error = "nativevm: unsupported register offset extend";
-      return false;
+    if (operation.prefetch) {
+      context_.pc += 4;
+      return true;
     }
-    if (shift != 0) index <<= size;
-    const uint64_t address =
-        (rn == kRegSp ? ReadSp() : ReadZ(rn)) + index;
+    const uint64_t index =
+        ExtendRegisterOffset(ReadZ(rm), option, shift != 0 ? size : 0);
+    const uint64_t address = (rn == kRegSp ? ReadSp() : ReadZ(rn)) + index;
     const unsigned bits = 8u << size;
-    if (opc != 0) {
+    if (operation.load) {
       uint64_t value = 0;
       if (!address_space_.Read(address, &value, 1u << size)) {
         return MemoryFault(address, "register-offset load", error);
       }
-      if (opc == 2) value = static_cast<uint64_t>(SignExtend(value, bits));
-      WriteZ(rt, value, size == 3);
+      if (operation.sign_extend) {
+        value = static_cast<uint64_t>(SignExtend(value, bits));
+      }
+      WriteZ(rt, value, operation.destination_64);
     } else {
       uint64_t value = ReadZ(rt);
       if (!address_space_.Write(address, &value, 1u << size)) {
@@ -1893,10 +3736,8 @@ bool A64Cpu::Step(std::string* error) {
   if ((instruction & 0x3B200000u) == 0x38000000u) {
     const unsigned size = instruction >> 30;
     const unsigned opc = (instruction >> 22) & 0x3u;
-    if (opc == 3) {
-      if (error != nullptr) *error = "nativevm: unsupported unscaled load/store";
-      return false;
-    }
+    const ScalarMemoryOperation operation =
+        DecodeScalarMemoryOperation(size, opc);
     const int64_t offset = SignExtend((instruction >> 12) & 0x1FFu, 9);
     const unsigned index_mode = (instruction >> 10) & 0x3u;
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
@@ -1907,13 +3748,19 @@ bool A64Cpu::Step(std::string* error) {
         static_cast<int64_t>(base) +
         (index_mode == 0 || index_mode == 2 || index_mode == 3 ? offset : 0));
     const unsigned bits = 8u << size;
-    if (opc != 0) {
+    if (operation.prefetch) {
+      context_.pc += 4;
+      return true;
+    }
+    if (operation.load) {
       uint64_t value = 0;
       if (!address_space_.Read(address, &value, 1u << size)) {
         return MemoryFault(address, "unscaled load", error);
       }
-      if (opc == 2) value = static_cast<uint64_t>(SignExtend(value, bits));
-      WriteZ(rt, value, size == 3);
+      if (operation.sign_extend) {
+        value = static_cast<uint64_t>(SignExtend(value, bits));
+      }
+      WriteZ(rt, value, operation.destination_64);
     } else {
       uint64_t value = ReadZ(rt);
       if (!address_space_.Write(address, &value, 1u << size)) {
@@ -1945,7 +3792,8 @@ bool A64Cpu::Step(std::string* error) {
   return false;
 }
 
-A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& arguments,
+A64CallResult A64Cpu::Call(uint64_t guest_pc,
+                           const std::vector<uint64_t>& arguments,
                            uint64_t max_steps) {
   A64CallResult result;
   termination_requested_ = false;
@@ -1982,15 +3830,12 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& argum
             static_cast<unsigned long long>(context_.sp),
             static_cast<unsigned long long>(ReadX(30)));
         if (result.value == 134) {
-          const size_t available =
-              std::min(recent_count, recent_pcs.size());
-          const size_t first =
-              (recent_count - available) % recent_pcs.size();
+          const size_t available = std::min(recent_count, recent_pcs.size());
+          const size_t first = (recent_count - available) % recent_pcs.size();
           for (size_t index = 0; index < available; ++index) {
             const size_t slot = (first + index) % recent_pcs.size();
             __android_log_print(
-                ANDROID_LOG_INFO, "DexVmA64Trace",
-                "pc=0x%llx insn=%08x",
+                ANDROID_LOG_INFO, "DexVmA64Trace", "pc=0x%llx insn=%08x",
                 static_cast<unsigned long long>(recent_pcs[slot]),
                 recent_instructions[slot]);
           }
@@ -2013,14 +3858,12 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& argum
           fault_handler_(fault_kind_, *this, &error)) {
         continue;
       }
-      result.error = std::move(error) + " (guest pc=0x" +
-                     [&] {
-                       char pc_text[32];
-                       std::snprintf(pc_text, sizeof(pc_text), "%llx",
-                                     static_cast<unsigned long long>(result.last_pc));
-                       return std::string(pc_text);
-                     }() +
-                     ")";
+      result.error = std::move(error) + " (guest pc=0x" + [&] {
+        char pc_text[32];
+        std::snprintf(pc_text, sizeof(pc_text), "%llx",
+                      static_cast<unsigned long long>(result.last_pc));
+        return std::string(pc_text);
+      }() + ")";
       const size_t available = std::min(recent_count, recent_pcs.size());
       const size_t first = (recent_count - available) % recent_pcs.size();
       for (size_t index = 0; index < available; ++index) {
@@ -2040,20 +3883,19 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const std::vector<uint64_t>& argum
   }
   result.error = "nativevm: instruction step limit exceeded";
 #if defined(__ANDROID__)
-  __android_log_print(
-      ANDROID_LOG_INFO, "DexVmA64Trace",
-      "step limit exceeded pc=0x%llx sp=0x%llx lr=0x%llx",
-      static_cast<unsigned long long>(result.last_pc),
-      static_cast<unsigned long long>(context_.sp),
-      static_cast<unsigned long long>(ReadX(30)));
+  __android_log_print(ANDROID_LOG_INFO, "DexVmA64Trace",
+                      "step limit exceeded pc=0x%llx sp=0x%llx lr=0x%llx",
+                      static_cast<unsigned long long>(result.last_pc),
+                      static_cast<unsigned long long>(context_.sp),
+                      static_cast<unsigned long long>(ReadX(30)));
   const size_t available = std::min(recent_count, recent_pcs.size());
   const size_t first = (recent_count - available) % recent_pcs.size();
   for (size_t index = 0; index < available; ++index) {
     const size_t slot = (first + index) % recent_pcs.size();
-    __android_log_print(
-        ANDROID_LOG_INFO, "DexVmA64Trace", "pc=0x%llx insn=%08x",
-        static_cast<unsigned long long>(recent_pcs[slot]),
-        recent_instructions[slot]);
+    __android_log_print(ANDROID_LOG_INFO, "DexVmA64Trace",
+                        "pc=0x%llx insn=%08x",
+                        static_cast<unsigned long long>(recent_pcs[slot]),
+                        recent_instructions[slot]);
   }
 #endif
   return result;
@@ -2074,4 +3916,4 @@ A64CallResult A64Cpu::CallNested(uint64_t guest_pc,
   return result;
 }
 
-}  // namespace dexvm::nativevm
+} // namespace dexvm::nativevm

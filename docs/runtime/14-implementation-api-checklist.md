@@ -418,7 +418,7 @@ nativeDispatchPopupEvent(token, kind, index)
 | --- | --- |
 | `System.loadLibrary` / `System.load` | APK arm64 ELF 提取后进入 GuestNativeRuntime |
 | ELF relocation | `RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64`、IRELATIVE、RELR、Android packed REL/RELA、TLS relocation |
-| A64 执行 | 已覆盖 target payload/fixture、post/pre-index、核心 atomic/exclusive、常用 NEON、ASR/CLZ/REV/RBIT/高乘 |
+| A64 执行 | 已覆盖 target payload/fixture、字面量/pair/结构/lane 访存、核心 atomic/exclusive、CRC32、S/D/H FP、常用 NEON、widen/narrow 和故障信号 |
 | `JNI_OnLoad` | Guest CPU 执行，返回 `JNI_VERSION_1_6` |
 | `JNI_OnUnload` | Guest module unmap 前执行，参数为 Guest JavaVM 和 null reserved |
 | `RegisterNatives` | `JNINativeMethod.fnPtr` 保存为 Guest PC |
@@ -431,9 +431,10 @@ nativeDispatchPopupEvent(token, kind, index)
 | 宿主 fallback | 跨 ABI fallback 禁止；x86_64 同 ABI backend 不执行 arm64 机器码 |
 | Hook 依赖 | 无；解释器 native 派发由 `VMState` 持有 |
 
-当前已接入核心 A64 atomic/exclusive、常用 NEON、statx/getdents64、fork/waitpid、
-IPv4 loopback socket、popen 和 Guest `/proc`。仍不包含完整 A64 FP/SIMD、
-完整进程/VFS/namespace/网络语义、自动 `DT_NEEDED` 图、AArch64 JIT、SIGFPE、
+当前已接入核心 A64 atomic/exclusive、结构/lane SIMD、S/D/H FP、
+FPCR/FPSR trap、SIGBUS/SIGFPE、statx/getdents64、fork/waitpid、
+IPv4 loopback socket、popen 和 Guest `/proc`。仍不包含任意 ARMv8-A 指令、
+完整 FP 环境和 JIT、完整进程/VFS/namespace/网络语义、自动 `DT_NEEDED` 图、
 完整 libc++/platform NDK 库和全部 JNI 边界。逐项验收矩阵见
 [Guest Native / Bionic 缺口清单](../guest-native-bionic-gap-checklist.md)。
 

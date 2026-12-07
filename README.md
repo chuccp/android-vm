@@ -79,7 +79,7 @@ APK 自动兼容。仍缺失的重点包括：
 - 完整 IME、系统栏控制器和完整无障碍事件流；
 - 完整 Service Runtime、完整 Bionic/VFS/TLS 权限模型；
 - arm64 设备跨 ABI 执行 x86_64 ELF、APK 内 `DT_NEEDED` 自动依赖图、
-  AArch64 JIT、SIGFPE 和全部 JNI 边界；
+  AArch64 JIT、完整 FP 环境和全部 JNI 边界；
 - 大型第三方 APK 的完整 A64 指令、线程、异常和系统服务覆盖。
 
 Guest Native/Bionic 的精确缺口和优先级见

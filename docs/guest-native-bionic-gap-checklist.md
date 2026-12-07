@@ -1,6 +1,6 @@
 # Guest Native / Bionic 缺口清单
 
-> 审计日期：2026-12-06
+> 审计日期：2026-12-07
 > 审计基线：`35df320 feat(runtime): project guest proc identity and drawer visibility`
 > 状态入口：[current-status.md](current-status.md)
 > 完整平台实施计划：[nativevm-full-runtime-implementation.md](nativevm-full-runtime-implementation.md)
@@ -24,10 +24,10 @@
 | 能力域 | 当前级别 | 结论 |
 | --- | --- | --- |
 | DEX / ClassLinker / Java 解释器 | 🟡 | 当前 APK 主链可运行，但不是完整 Android Runtime |
-| AArch64 ELF / CPU | 🟡 | 核心 atomic/exclusive 和常用 NEON 已补齐；完整 ISA、FP/SIMD 与 JIT 未完成 |
+| AArch64 ELF / CPU | 🟡 | 核心整数、atomic/exclusive、结构/lane SIMD、S/D/H FP 与故障路由已补齐；完整 ISA/JIT 未完成 |
 | syscall / VFS / socket | 🟡 | FD、mmap、futex、statx、getdents64、fork/wait 和 IPv4 loopback 可用；完整 VFS/namespace/网络语义未完成 |
 | Bionic libc / libm | 🟡 | 常用 target 子集可用；存在固定返回值和未实现符号 |
-| pthread / TLS / signal | 🟡 | 常用同步、TLS、futex 和信号路径可用；fork、SIGFPE 和完整调度缺失 |
+| pthread / TLS / signal | 🟡 | 常用同步、TLS、futex 和信号路径可用；fork、完整调度和宿主 signal 链缺失 |
 | JNI / JavaVM | 🟡 | 233 + 8 槽 ABI 完整；DirectBuffer 已接通；生命周期和边界行为仍不完整 |
 | libc++ / Android NDK 库 | ❌ | 没有完整 Guest C++ runtime 和平台 capability 实现 |
 | Guest 身份 / `/proc` | 🟡 | nativeHookProbe 已形成 Java/JNI/libc/syscall 身份对照；宿主线程名、模块 namespace 和完整 procfs 权限仍待收口 |
@@ -52,6 +52,10 @@
 | ✅ | Guest `memmove` 参数损坏 | A64 pre/post-index load/store 漏写回基址，导致 libc++ `std::string` 损坏并最终把错误参数传给 `memmove` |
 | ✅ | Guest 栈 canary 失败 | `statvfs` 桩曾固定写 256 字节；现按 AArch64 120/112 字节布局写真实文件系统字段 |
 | ✅ | native 观察面截断 | Bionic `__fread_chk` 参数顺序修正后完整 `nativeHookProbe` 已通过 |
+| ✅ | 知乎证书完整性校验误判 | SIMD post-index store 漏写导致 RC4 状态表损坏；修复后真实 APK 签名摘要校验通过 |
+| ✅ | 加固壳 `dlsym` 能力表为空 | RTLD_DEFAULT 只查 Guest 模块导出，未回落 capability thunk；补齐后 `g_func_map` 可由壳自身初始化 |
+| ✅ | `libdexjni` 指针表错位 | `SBFIZ` 错误保留目标低位，索引 0 被写成偏移 4；修复后按 8 字节索引 |
+| ✅ | `libtquic_jni` 栈指针被写为 1 | `STLR` 被误判为 `STXR`，状态寄存器 31 写入 SP；现按 store-release 语义执行 |
 
 相关入口：
 
@@ -67,9 +71,9 @@
 | ❌ | JIT/SMC 联合语义 | 当前只有解释器 code epoch 失效；没有 JIT block 失效和 entry safepoint 拒绝旧翻译 |
 | ❌ | JIT fault router | 没有把 JIT 访存/非法指令故障转换为 Guest signal 的完整路径 |
 | ❌ | 完整 A64 指令集 | 未覆盖任意 ARMv8-A 程序；当前是 target fixture 所需子集 |
-| 🟡 | 原子与 exclusive 指令 | `LDXR/STXR/LDAXR/STLXR`、pair exclusive、`LDADD/CAS/SWP` 及 LSE 核心操作已接入；完整内存序和全部 size 变体仍需差分 |
-| 🟡 | FP/SIMD | 标量 FP 基础、Q load/store、NEON 加减乘、逻辑、比较、TBL/UZP/ZIP/TRN/EXT 等已接入；FP16/SVE 和完整异常环境未完成 |
-| ❌ | 完整 FPCR/FPSR | 舍入模式、异常标志和浮点环境未完整建模 |
+| 🟡 | 原子与 exclusive 指令 | `LDXR/STXR/LDAXR/STLXR`、`LDAR/STLR`、pair exclusive、`LDADD/LDADDAL/CAS/SWP/SWPAL` 及核心 LSE 操作已接入；单字 RMW/CAS 在同一 GuestAddressSpace 写锁内完成；完整内存序和全部 size 变体仍需差分 |
+| 🟡 | FP/SIMD | S/D/H 标量/向量算术、比较、舍入、转换、常用整数 SIMD、结构/lane load-store、reduce/widen/narrow 已接入；FZ/DN/AH/FZ16、全部 NaN 差分、SVE/SME 未完成 |
+| 🟡 | FPCR/FPSR | 舍入模式、IEEE 累计标志、异常使能和部分 trap 已接入；FZ/FZ16、DN/AH、IDC/IOC 全语义及所有指令异常顺序未完成 |
 | 🟡 | PAC/BTI | 只有目标库所需子集和 HINT/landing 处理，不是完整指针认证语义 |
 | ❌ | x86_64 自研执行 | x86_64 Android 构建仍进入宿主同 ABI native backend，没有自研 x86 ELF loader/CPU/JIT |
 
@@ -241,9 +245,9 @@ sendto/recvfrom/setsockopt/getsockopt` 的核心路径，仍未完成：
 - ❌ `__register_atfork` 的真实 prepare/parent/child 回调。
 - ❌ `fork` 后的线程、TLS、FD、JNI 和 module 状态隔离。
 - ❌ 完整 dynamic TLS module generation 和极端 module unload 边界。
-- ❌ SIGFPE。
+- ✅ A64 可启用浮点异常进入 `SIGFPE/FPE_FLTINV` 并可由 Guest handler 恢复。
 - ❌ 完整宿主 signal handler 链。
-- ❌ JIT fault 到 Guest signal 的转换。
+- 🟡 解释器 fault 已覆盖 SIGSEGV/SIGILL/SIGTRAP/SIGBUS/SIGFPE；JIT fault 路由仍未实现。
 - ❌ 全部 signal/ucontext 异步竞争和错误边界。
 - 🟡 C++ exception unwinding、Guest stack frame 与 signal frame 协作。
 - 🟡 Android Bionic 未公开 pthread cancellation API 的完整内部实现边界。
@@ -342,7 +346,7 @@ Java/JNI/libc/syscall/raw procfs 已能形成同一 UID/GID/PID/cmdline/status �
 
 ## 12. 建议实施顺序
 
-1. 补 A64 剩余 atomic 变体、完整 FP/SIMD、SIGFPE 和 fault router。
+1. 补 A64 剩余 atomic 变体、完整 FP 环境、JIT fault router 和 AArch64 JIT。
 2. 补 `exec/vfork/clone/posix_spawn`、完整 VFS 权限、namespace、IPv6/UDP/DNS 和
    poll/epoll/eventfd/timerfd。
 3. 做 JNI CheckJNI、跨线程引用和完整边界差分。

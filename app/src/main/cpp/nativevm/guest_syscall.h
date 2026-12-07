@@ -1,8 +1,8 @@
 #pragma once
 
-#include <dirent.h>
 #include <array>
 #include <cstdint>
+#include <dirent.h>
 #include <map>
 #include <mutex>
 #include <string>
@@ -14,6 +14,10 @@ namespace dexvm::nativevm {
 
 namespace guest_syscall_numbers {
 inline constexpr uint64_t kGetcwd = 17;
+inline constexpr uint64_t kInotifyInit = 26;
+inline constexpr uint64_t kInotifyAddWatch = 27;
+inline constexpr uint64_t kInotifyRmWatch = 28;
+inline constexpr uint64_t kIoctl = 29;
 inline constexpr uint64_t kDup = 23;
 inline constexpr uint64_t kDup3 = 24;
 inline constexpr uint64_t kFcntl = 25;
@@ -71,7 +75,7 @@ inline constexpr uint64_t kMadvise = 233;
 inline constexpr uint64_t kGetrandom = 278;
 inline constexpr uint64_t kMemfdCreate = 279;
 inline constexpr uint64_t kStatx = 291;
-}  // namespace guest_syscall_numbers
+} // namespace guest_syscall_numbers
 
 struct GuestSyscallResult {
   uint64_t value = 0;
@@ -87,17 +91,17 @@ struct GuestSyscallResult {
 };
 
 class GuestSyscallDispatcher {
- public:
+public:
   using Arguments = std::array<uint64_t, 6>;
 
-  GuestSyscallDispatcher(GuestAddressSpace& address_space,
-                         GuestThreadManager& threads,
+  GuestSyscallDispatcher(GuestAddressSpace &address_space,
+                         GuestThreadManager &threads,
                          uint32_t guest_page_size = 4096);
-  GuestSyscallDispatcher(const GuestSyscallDispatcher&) = delete;
-  GuestSyscallDispatcher& operator=(const GuestSyscallDispatcher&) = delete;
+  GuestSyscallDispatcher(const GuestSyscallDispatcher &) = delete;
+  GuestSyscallDispatcher &operator=(const GuestSyscallDispatcher &) = delete;
 
-  GuestSyscallResult Dispatch(uint64_t number, const Arguments& arguments,
-                              A64Cpu& cpu, GuestThread* thread);
+  GuestSyscallResult Dispatch(uint64_t number, const Arguments &arguments,
+                              A64Cpu &cpu, GuestThread *thread);
   std::vector<uint64_t> GuestFdNumbers() const;
   void SetPathMapping(std::string package_name, std::string data_root) {
     path_package_name_ = std::move(package_name);
@@ -107,24 +111,23 @@ class GuestSyscallDispatcher {
   uint32_t guest_page_size() const { return guest_page_size_; }
   void SetGuestPageSize(uint32_t page_size);
 
- private:
-  GuestSyscallResult DispatchFutex(const Arguments& arguments, A64Cpu& cpu,
-                                   GuestThread* thread);
-  GuestSyscallResult OpenAt(const Arguments& arguments);
+private:
+  GuestSyscallResult DispatchFutex(const Arguments &arguments, A64Cpu &cpu,
+                                   GuestThread *thread);
+  GuestSyscallResult OpenAt(const Arguments &arguments);
   GuestSyscallResult Read(uint64_t fd, uint64_t address, uint64_t count);
   GuestSyscallResult Write(uint64_t fd, uint64_t address, uint64_t count);
   GuestSyscallResult Pread(uint64_t fd, uint64_t address, uint64_t count,
                            uint64_t offset);
   GuestSyscallResult Pwrite(uint64_t fd, uint64_t address, uint64_t count,
                             uint64_t offset);
-  GuestSyscallResult Getdents64(uint64_t fd, uint64_t output,
-                                uint64_t count);
+  GuestSyscallResult Getdents64(uint64_t fd, uint64_t output, uint64_t count);
   GuestSyscallResult Close(uint64_t fd);
   GuestSyscallResult Lseek(uint64_t fd, int64_t offset, int whence);
   GuestSyscallResult Fstat(uint64_t fd, uint64_t output);
-  GuestSyscallResult StatAt(const Arguments& arguments);
-  GuestSyscallResult Statx(const Arguments& arguments);
-  GuestSyscallResult Mmap(const Arguments& arguments);
+  GuestSyscallResult StatAt(const Arguments &arguments);
+  GuestSyscallResult Statx(const Arguments &arguments);
+  GuestSyscallResult Mmap(const Arguments &arguments);
   GuestSyscallResult Munmap(uint64_t address, uint64_t length);
   GuestSyscallResult Mprotect(uint64_t address, uint64_t length,
                               int protection);
@@ -145,37 +148,42 @@ class GuestSyscallDispatcher {
                                 uint64_t address_length, bool peer);
   GuestSyscallResult Connect(uint64_t guest_fd, uint64_t address,
                              uint64_t address_length);
-  GuestSyscallResult SendTo(uint64_t guest_fd, uint64_t buffer,
-                            uint64_t length, int flags, uint64_t address,
+  GuestSyscallResult SendTo(uint64_t guest_fd, uint64_t buffer, uint64_t length,
+                            int flags, uint64_t address,
                             uint64_t address_length, bool receive);
   GuestSyscallResult SetSockOpt(uint64_t guest_fd, int level, int option,
-                                uint64_t value, uint64_t length,
-                                bool get);
+                                uint64_t value, uint64_t length, bool get);
   GuestSyscallResult Shutdown(uint64_t guest_fd, int how);
   GuestSyscallResult ClockGettime(int clock_id, uint64_t output);
   GuestSyscallResult Getrandom(uint64_t output, uint64_t length);
   GuestSyscallResult MemfdCreate(uint64_t name_address);
-  GuestSyscallResult FaccessAt(const Arguments& arguments);
-  GuestSyscallResult ReadlinkAt(const Arguments& arguments);
+  GuestSyscallResult FaccessAt(const Arguments &arguments);
+  GuestSyscallResult ReadlinkAt(const Arguments &arguments);
   GuestSyscallResult Ftruncate(uint64_t fd, uint64_t length);
+  GuestSyscallResult Ioctl(uint64_t guest_fd, uint64_t request,
+                           uint64_t argument);
+  GuestSyscallResult InotifyInit(int flags);
+  GuestSyscallResult InotifyAddWatch(uint64_t guest_fd, uint64_t path_address,
+                                     uint32_t mask);
+  GuestSyscallResult InotifyRmWatch(uint64_t guest_fd, int watch);
 
   int HostFd(uint64_t guest_fd) const;
   uint64_t AddGuestFd(int host_fd, bool owned);
   std::string ReadString(uint64_t address, uint64_t limit = 1u << 20) const;
-  std::string HostPath(const std::string& guest_path) const;
-  bool ProjectProcessFile(const std::string& path, std::string* bytes) const;
+  std::string HostPath(const std::string &guest_path) const;
+  bool ProjectProcessFile(const std::string &path, std::string *bytes) const;
 
   struct FdEntry {
     int host_fd = -1;
     bool owned = false;
-    DIR* directory = nullptr;
+    DIR *directory = nullptr;
     std::string virtual_data;
     size_t virtual_offset = 0;
     std::string guest_path;
   };
 
-  GuestAddressSpace& address_space_;
-  GuestThreadManager& threads_;
+  GuestAddressSpace &address_space_;
+  GuestThreadManager &threads_;
   uint32_t guest_page_size_ = 4096;
   mutable std::mutex fd_mutex_;
   std::map<uint64_t, FdEntry> files_;
@@ -184,4 +192,4 @@ class GuestSyscallDispatcher {
   bool path_forked_child_ = false;
 };
 
-}  // namespace dexvm::nativevm
+} // namespace dexvm::nativevm

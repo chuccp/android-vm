@@ -284,6 +284,70 @@ int main() {
                     segv_fault_code == 1,
                 "BRK reports SIGTRAP TRAP_BRKPT and resumes after the trap");
 
+  runtime.address_space().WriteU32(segv_counter, 0);
+  runtime.address_space().WriteU64(segv_address, 0);
+  runtime.address_space().WriteU32(segv_code, 0);
+  runtime.address_space().WriteU32(action, 4);
+  runtime.address_space().WriteU64(action + 8, segv_handler);
+  pass &= Check(runtime.CallAddress(sigaction_token, {7, action, 0}).ok,
+                "Guest SIGBUS action installed");
+  const uint64_t bus_program = state + 0xb00;
+  const uint64_t misaligned_word = ((state + 0xc00) & ~uint64_t{7}) + 2;
+  std::vector<uint32_t> bus_words;
+  MovWide(&bus_words, 9, misaligned_word);
+  bus_words.push_back(0x885F7D20u);  // ldxr w0, [x9]
+  bus_words.push_back(0x528001A0u);  // mov w0, #13
+  bus_words.push_back(0xD65F03C0u);
+  runtime.address_space().Write(bus_program, bus_words.data(),
+                                bus_words.size() * sizeof(uint32_t));
+  NativeCallResult bus_recovered = runtime.CallAddress(bus_program, {});
+  runtime.address_space().ReadU32(segv_counter, &segv_count);
+  runtime.address_space().ReadU64(segv_address, &segv_fault_address);
+  runtime.address_space().ReadU32(segv_code, &segv_fault_code);
+  if (!bus_recovered.ok || bus_recovered.value != 13 || segv_count != 1 ||
+      segv_fault_address != misaligned_word || segv_fault_code != 1) {
+    std::cerr << "SIGBUS recover: ok=" << bus_recovered.ok
+              << " value=" << bus_recovered.value
+              << " error=" << bus_recovered.error << " count=" << segv_count
+              << " address=0x" << std::hex << segv_fault_address
+              << " code=" << std::dec << segv_fault_code << "\n";
+  }
+  pass &= Check(bus_recovered.ok && bus_recovered.value == 13 &&
+                    segv_count == 1 &&
+                    segv_fault_address == misaligned_word &&
+                    segv_fault_code == 1,
+                "unaligned exclusive access reports SIGBUS BUS_ADRALN");
+
+  runtime.address_space().WriteU32(segv_counter, 0);
+  runtime.address_space().WriteU64(segv_address, 0);
+  runtime.address_space().WriteU32(segv_code, 0);
+  pass &= Check(runtime.CallAddress(sigaction_token, {8, action, 0}).ok,
+                "Guest SIGFPE action installed");
+  const uint64_t fpe_program = state + 0xd00;
+  std::vector<uint32_t> fpe_words;
+  MovWide(&fpe_words, 1, 0x7FF8000000000000ULL);
+  fpe_words.push_back(0x9E670021u);  // fmov d1, x1
+  fpe_words.push_back(0xD2802000u);  // mov x0, #0x100
+  fpe_words.push_back(0xD51B4400u);  // msr fpcr, x0
+  fpe_words.push_back(0x9E780020u);  // fcvtzs x0, d1
+  fpe_words.push_back(0x528001C0u);  // mov w0, #14
+  fpe_words.push_back(0xD65F03C0u);
+  runtime.address_space().Write(fpe_program, fpe_words.data(),
+                                fpe_words.size() * sizeof(uint32_t));
+  NativeCallResult fpe_recovered = runtime.CallAddress(fpe_program, {});
+  runtime.address_space().ReadU32(segv_counter, &segv_count);
+  runtime.address_space().ReadU32(segv_code, &segv_fault_code);
+  if (!fpe_recovered.ok || fpe_recovered.value != 14 || segv_count != 1 ||
+      segv_fault_code != 7) {
+    std::cerr << "SIGFPE recover: ok=" << fpe_recovered.ok
+              << " value=" << fpe_recovered.value
+              << " error=" << fpe_recovered.error << " count=" << segv_count
+              << " code=" << segv_fault_code << "\n";
+  }
+  pass &= Check(fpe_recovered.ok && fpe_recovered.value == 14 &&
+                    segv_count == 1 && segv_fault_code == 7,
+                "enabled FP invalid operation reports SIGFPE FPE_FLTINV");
+
   runtime.address_space().WriteU32(action, 4);
   runtime.address_space().WriteU64(action + 8, handler);
   pass &= Check(runtime.CallAddress(sigaction_token, {14, action, 0}).ok,

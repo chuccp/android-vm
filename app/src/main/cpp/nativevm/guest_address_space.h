@@ -40,6 +40,18 @@ struct GuestMapping {
   std::string name;
 };
 
+enum class GuestAtomicOperation {
+  kAdd,
+  kClear,
+  kXor,
+  kOr,
+  kSignedMax,
+  kSignedMin,
+  kUnsignedMax,
+  kUnsignedMin,
+  kSwap,
+};
+
 class GuestAddressSpace {
  public:
   GuestAddressSpace() = default;
@@ -84,6 +96,11 @@ class GuestAddressSpace {
   bool WriteU16(uintptr_t address, uint16_t value);
   bool WriteU32(uintptr_t address, uint32_t value);
   bool WriteU64(uintptr_t address, uint64_t value);
+  bool AtomicReadModifyWrite(uintptr_t address, size_t size, uint64_t operand,
+                             GuestAtomicOperation operation,
+                             uint64_t* previous);
+  bool CompareExchange(uintptr_t address, size_t size, uint64_t expected,
+                       uint64_t desired, uint64_t* previous);
 
   const std::vector<GuestMapping>& mappings() const { return mappings_; }
   const std::vector<GuestRange>& ranges() const { return ranges_; }

@@ -1,21 +1,28 @@
 #include "nativevm/guest_native_runtime.h"
 
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #if defined(__ANDROID__)
 #include <sys/sysinfo.h>
 #endif
 #include <sys/wait.h>
+#if defined(__ANDROID__)
+#include <ctype.h>
+#include <zlib.h>
+#endif
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #if defined(__ANDROID__)
+#include <android/fdsan.h>
 #include <android/log.h>
+#include <android/looper.h>
 #endif
 
-#include <cerrno>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -23,8 +30,9 @@
 #include <cstring>
 #include <ctime>
 #include <limits>
-#include <sstream>
+#include <random>
 #include <set>
+#include <sstream>
 #include <thread>
 #include <utility>
 
@@ -72,10 +80,11 @@ static_assert(sizeof(GuestStatVfs) == 112,
               "Android arm64 struct statvfs size changed");
 #endif
 
-bool ReadHostFile(const std::string& path, std::string* bytes) {
+bool ReadHostFile(const std::string &path, std::string *bytes) {
   bytes->clear();
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
+  if (fd < 0)
+    return false;
   std::array<char, 4096> buffer{};
   ssize_t count = 0;
   while ((count = ::read(fd, buffer.data(), buffer.size())) > 0) {
@@ -86,8 +95,8 @@ bool ReadHostFile(const std::string& path, std::string* bytes) {
   return ok;
 }
 
-std::string ReplaceStatusIdentity(const std::string& input,
-                                  const std::string& package_name) {
+std::string ReplaceStatusIdentity(const std::string &input,
+                                  const std::string &package_name) {
   const uint32_t pid = static_cast<uint32_t>(::getpid());
   const uint32_t uid = static_cast<uint32_t>(::getuid());
   const uint32_t gid = static_cast<uint32_t>(::getgid());
@@ -104,11 +113,11 @@ std::string ReplaceStatusIdentity(const std::string& input,
     } else if (line.rfind("TracerPid:", 0) == 0) {
       output << "TracerPid:\t0\n";
     } else if (line.rfind("Uid:", 0) == 0) {
-      output << "Uid:\t" << uid << '\t' << uid << '\t' << uid << '\t'
-             << uid << '\n';
+      output << "Uid:\t" << uid << '\t' << uid << '\t' << uid << '\t' << uid
+             << '\n';
     } else if (line.rfind("Gid:", 0) == 0) {
-      output << "Gid:\t" << gid << '\t' << gid << '\t' << gid << '\t'
-             << gid << '\n';
+      output << "Gid:\t" << gid << '\t' << gid << '\t' << gid << '\t' << gid
+             << '\n';
     } else {
       output << line << '\n';
     }
@@ -116,8 +125,8 @@ std::string ReplaceStatusIdentity(const std::string& input,
   return output.str();
 }
 
-int EmitGuestLog(int priority, const std::string& tag,
-                 const std::string& message) {
+int EmitGuestLog(int priority, const std::string &tag,
+                 const std::string &message) {
 #if defined(__ANDROID__)
   return __android_log_write(priority, tag.c_str(), message.c_str());
 #else
@@ -128,22 +137,23 @@ int EmitGuestLog(int priority, const std::string& tag,
 #endif
 }
 
-}  // namespace
+} // namespace
 
 struct GuestNativeRuntime::GuestDirectoryState {
-  DIR* stream = nullptr;
+  DIR *stream = nullptr;
   uint64_t entry_buffer = 0;
   std::vector<std::string> virtual_names;
   size_t virtual_index = 0;
 
   ~GuestDirectoryState() {
-    if (stream != nullptr) ::closedir(stream);
+    if (stream != nullptr)
+      ::closedir(stream);
   }
 };
 
 struct GuestNativeRuntime::GuestFileState {
   int fd = -1;
-  FILE* stream = nullptr;
+  FILE *stream = nullptr;
   bool close_with_pclose = false;
   bool owned = true;
   bool virtual_file = false;
@@ -154,179 +164,404 @@ struct GuestNativeRuntime::GuestFileState {
 
 GuestNativeRuntime::GuestNativeRuntime()
     : threads_(std::make_unique<GuestThreadManager>(
-          address_space_, [this](uint64_t token, A64Cpu& cpu, std::string* error) {
+          address_space_,
+          [this](uint64_t token, A64Cpu &cpu, std::string *error) {
             return HandleExternal(token, cpu, error);
           },
-          [this](A64Cpu& cpu, std::string* error) {
+          [this](A64Cpu &cpu, std::string *error) {
             return HandleGuestSyscall(cpu, error);
           })) {
-  signals_ =
-      std::make_unique<GuestSignalDispatcher>(address_space_, *threads_);
-  threads_->SetBoundaryCheck(
-      [this](A64Cpu& cpu, std::string* error) {
-        return signals_->CheckPending(cpu, error);
-      });
+  signals_ = std::make_unique<GuestSignalDispatcher>(address_space_, *threads_);
+  threads_->SetBoundaryCheck([this](A64Cpu &cpu, std::string *error) {
+    return signals_->CheckPending(cpu, error);
+  });
   threads_->SetFaultHandler(
-      [this](A64FaultKind kind, A64Cpu& cpu, std::string* error) {
+      [this](A64FaultKind kind, A64Cpu &cpu, std::string *error) {
         return signals_->HandleFault(kind, cpu, error);
       });
-  syscalls_ = std::make_unique<GuestSyscallDispatcher>(
-      address_space_, *threads_, 4096);
+  syscalls_ =
+      std::make_unique<GuestSyscallDispatcher>(address_space_, *threads_, 4096);
   environment_ = {
       {"PATH", "/system/bin"},
       {"ANDROID_ROOT", "/system"},
       {"ANDROID_DATA", "/data"},
   };
   threads_->SetExitCallback(
-      [this](GuestThread& thread, A64Cpu& cpu, std::string* error) {
+      [this](GuestThread &thread, A64Cpu &cpu, std::string *error) {
         return RunThreadKeyDestructors(thread, cpu, error);
       });
-  const char* symbols[] = {
-      "__cxa_finalize",       "__cxa_atexit",      "__register_atfork",
-      "dlopen",               "dlsym",             "dlclose",
-      "dlerror",              "dladdr",            "dl_iterate_phdr",
-      "__android_log_print",  "__android_log_write", "__android_log_vprint",
-      "__android_log_assert", "__android_log_buf_print",
-      "__stack_chk_fail",     "fopen",             "fgets",
-      "strtol",               "fclose",            "getpid",
-      "fread",                "__fread_chk",
+  const char *symbols[] = {
+      "__cxa_finalize",
+      "__cxa_atexit",
+      "__register_atfork",
+      "dlopen",
+      "dlsym",
+      "dlclose",
+      "dlerror",
+      "dladdr",
+      "dl_iterate_phdr",
+      "__android_log_print",
+      "__android_log_write",
+      "__android_log_vprint",
+      "__android_log_assert",
+      "__android_log_buf_print",
+      "__stack_chk_fail",
+      "fopen",
+      "fgets",
+      "strtol",
+      "fclose",
+      "getpid",
+      "fread",
+      "__fread_chk",
       "__sF",
-      "memset",               "strlen",            "memcpy",
-      "strcmp",               "fwrite",            "vfprintf",
-      "fputc",                "vasprintf",         "android_set_abort_message",
-      "openlog",              "syslog",            "closelog",
-      "abort",                "malloc",            "free",
-      "posix_memalign",       "realloc",           "memcmp",
-      "memmove",              "memchr",            "snprintf",
-      "vsnprintf",            "sprintf",           "vsprintf",
-      "__snprintf_chk",       "__vsnprintf_chk",   "__sprintf_chk",
+      "memset",
+      "strlen",
+      "memcpy",
+      "strcmp",
+      "fwrite",
+      "vfprintf",
+      "fputc",
+      "vasprintf",
+      "android_set_abort_message",
+      "openlog",
+      "syslog",
+      "closelog",
+      "abort",
+      "malloc",
+      "free",
+      "posix_memalign",
+      "realloc",
+      "memcmp",
+      "memmove",
+      "memchr",
+      "snprintf",
+      "vsnprintf",
+      "sprintf",
+      "vsprintf",
+      "__snprintf_chk",
+      "__vsnprintf_chk",
+      "__sprintf_chk",
       "__vsprintf_chk",
-      "read",                 "write",             "open",
+      "read",
+      "write",
+      "open",
       "__read_chk",
       "__open_2",
-      "openat",               "close",             "lseek",
+      "openat",
+      "close",
+      "lseek",
       "__clear_cache",
-      "pread",                "pwrite",            "fstat",
-      "stat",                 "lstat",             "fstatat",
+      "pread",
+      "pwrite",
+      "fstat",
+      "stat",
+      "lstat",
+      "lstat64",
+      "fstatat",
+      "mkdir",
+      "remove",
+      "ferror",
+      "fseek",
+      "ftell",
+      "rewind",
+      "fscanf",
       "mmap",
-      "mmap64",               "munmap",            "mprotect",
+      "mmap64",
+      "munmap",
+      "mprotect",
       "msync",
-      "fcntl",                "dup",               "dup2",
-      "pipe",                 "pipe2",             "socket",
-      "socketpair",           "shutdown",          "clock_gettime",
-      "gettimeofday",         "nanosleep",         "getrandom",
-      "ftruncate",            "access",
-      "faccessat",            "readlinkat",        "mkdirat",
-      "unlinkat",             "unlink",             "getcwd",
+      "fcntl",
+      "dup",
+      "dup2",
+      "ioctl",
+      "select",
+      "pipe",
+      "pipe2",
+      "socket",
+      "socketpair",
+      "shutdown",
+      "clock_gettime",
+      "gettimeofday",
+      "nanosleep",
+      "sleep",
+      "getrandom",
+      "crc32",
+      "get_crc_table",
+      "inflate",
+      "inflateEnd",
+      "inflateInit2_",
+      "ftruncate",
+      "access",
+      "faccessat",
+      "readlinkat",
+      "mkdirat",
+      "unlinkat",
+      "unlink",
+      "getcwd",
       "__getcwd_chk",
-      "getpagesize",          "uname",             "getppid",
-      "getuid",               "geteuid",           "getgid",
-      "getegid",              "prctl",             "ptrace",
-      "getresuid",            "getresgid",
+      "__FD_CLR_chk",
+      "__FD_ISSET_chk",
+      "__FD_SET_chk",
+      "__ctype_get_mb_cur_max",
+      "ALooper_acquire",
+      "ALooper_addFd",
+      "ALooper_prepare",
+      "ALooper_release",
+      "ALooper_removeFd",
+      "android_fdsan_exchange_owner_tag",
+      "getpagesize",
+      "uname",
+      "getppid",
+      "getuid",
+      "geteuid",
+      "getgid",
+      "getegid",
+      "prctl",
+      "ptrace",
+      "getresuid",
+      "getresgid",
       "getgroups",
-      "getsid",               "getpgid",           "getpgrp",
+      "getsid",
+      "getpgid",
+      "getpgrp",
+      "wait",
       "sched_getaffinity",
       "__sched_cpucount",
       "__readlink_chk",
       "sysinfo",
-      "sysconf",              "sched_yield",
-      "pthread_mutex_init",   "pthread_mutex_destroy",
-      "pthread_mutex_lock",   "pthread_mutex_trylock",
-      "pthread_mutex_timedlock", "pthread_mutex_timedlock_monotonic_np",
-      "pthread_mutex_clocklock", "pthread_mutex_unlock",
-      "pthread_mutexattr_init", "pthread_mutexattr_destroy",
-      "pthread_mutexattr_gettype", "pthread_mutexattr_settype",
-      "pthread_mutexattr_getpshared", "pthread_mutexattr_setpshared",
-      "pthread_mutexattr_getprotocol", "pthread_mutexattr_setprotocol",
-      "pthread_attr_init",     "pthread_attr_destroy",
-      "pthread_attr_getdetachstate", "pthread_attr_setdetachstate",
-      "pthread_attr_getstacksize", "pthread_attr_setstacksize",
-      "pthread_attr_getstack", "pthread_attr_setstack",
-      "pthread_attr_getguardsize", "pthread_attr_setguardsize",
-      "pthread_attr_getschedpolicy", "pthread_attr_setschedpolicy",
-      "pthread_attr_getschedparam", "pthread_attr_setschedparam",
-      "pthread_attr_getinheritsched", "pthread_attr_setinheritsched",
-      "pthread_attr_getscope", "pthread_attr_setscope",
-      "pthread_cond_init",    "pthread_cond_destroy",
-      "pthread_condattr_init", "pthread_condattr_destroy",
-      "pthread_condattr_getclock", "pthread_condattr_setclock",
-      "pthread_condattr_getpshared", "pthread_condattr_setpshared",
-      "pthread_cond_wait",    "pthread_cond_timedwait",
-      "pthread_cond_timedwait_monotonic_np", "pthread_cond_clockwait",
-      "pthread_cond_signal",  "pthread_cond_broadcast",
-      "pthread_rwlock_init",  "pthread_rwlock_destroy",
-      "pthread_rwlock_rdlock", "pthread_rwlock_tryrdlock",
-      "pthread_rwlock_timedrdlock", "pthread_rwlock_timedrdlock_monotonic_np",
+      "time",
+      "localtime",
+      "strftime",
+      "strtok",
+      "strdup",
+      "strerror",
+      "strcasestr",
+      "setjmp",
+      "_ctype_",
+      "inotify_init",
+      "inotify_add_watch",
+      "inotify_rm_watch",
+      "random",
+      "srandom",
+      "sysconf",
+      "sched_yield",
+      "pthread_mutex_init",
+      "pthread_mutex_destroy",
+      "pthread_mutex_lock",
+      "pthread_mutex_trylock",
+      "pthread_mutex_timedlock",
+      "pthread_mutex_timedlock_monotonic_np",
+      "pthread_mutex_clocklock",
+      "pthread_mutex_unlock",
+      "pthread_mutexattr_init",
+      "pthread_mutexattr_destroy",
+      "pthread_mutexattr_gettype",
+      "pthread_mutexattr_settype",
+      "pthread_mutexattr_getpshared",
+      "pthread_mutexattr_setpshared",
+      "pthread_mutexattr_getprotocol",
+      "pthread_mutexattr_setprotocol",
+      "pthread_attr_init",
+      "pthread_attr_destroy",
+      "pthread_attr_getdetachstate",
+      "pthread_attr_setdetachstate",
+      "pthread_attr_getstacksize",
+      "pthread_attr_setstacksize",
+      "pthread_attr_getstack",
+      "pthread_attr_setstack",
+      "pthread_attr_getguardsize",
+      "pthread_attr_setguardsize",
+      "pthread_attr_getschedpolicy",
+      "pthread_attr_setschedpolicy",
+      "pthread_attr_getschedparam",
+      "pthread_attr_setschedparam",
+      "pthread_attr_getinheritsched",
+      "pthread_attr_setinheritsched",
+      "pthread_attr_getscope",
+      "pthread_attr_setscope",
+      "pthread_cond_init",
+      "pthread_cond_destroy",
+      "pthread_condattr_init",
+      "pthread_condattr_destroy",
+      "pthread_condattr_getclock",
+      "pthread_condattr_setclock",
+      "pthread_condattr_getpshared",
+      "pthread_condattr_setpshared",
+      "pthread_cond_wait",
+      "pthread_cond_timedwait",
+      "pthread_cond_timedwait_monotonic_np",
+      "pthread_cond_clockwait",
+      "pthread_cond_signal",
+      "pthread_cond_broadcast",
+      "pthread_rwlock_init",
+      "pthread_rwlock_destroy",
+      "pthread_rwlock_rdlock",
+      "pthread_rwlock_tryrdlock",
+      "pthread_rwlock_timedrdlock",
+      "pthread_rwlock_timedrdlock_monotonic_np",
       "pthread_rwlock_clockrdlock",
-      "pthread_rwlock_wrlock", "pthread_rwlock_trywrlock",
-      "pthread_rwlock_timedwrlock", "pthread_rwlock_timedwrlock_monotonic_np",
+      "pthread_rwlock_wrlock",
+      "pthread_rwlock_trywrlock",
+      "pthread_rwlock_timedwrlock",
+      "pthread_rwlock_timedwrlock_monotonic_np",
       "pthread_rwlock_clockwrlock",
-      "pthread_rwlock_unlock", "pthread_barrier_init",
-      "pthread_rwlockattr_init", "pthread_rwlockattr_destroy",
-      "pthread_rwlockattr_getpshared", "pthread_rwlockattr_setpshared",
-      "pthread_rwlockattr_getkind_np", "pthread_rwlockattr_setkind_np",
-      "pthread_barrier_destroy", "pthread_barrier_wait",
-      "pthread_barrierattr_init", "pthread_barrierattr_destroy",
-      "pthread_barrierattr_getpshared", "pthread_barrierattr_setpshared",
-      "pthread_spin_init",     "pthread_spin_destroy",
-      "pthread_spin_lock",     "pthread_spin_trylock",
+      "pthread_rwlock_unlock",
+      "pthread_barrier_init",
+      "pthread_rwlockattr_init",
+      "pthread_rwlockattr_destroy",
+      "pthread_rwlockattr_getpshared",
+      "pthread_rwlockattr_setpshared",
+      "pthread_rwlockattr_getkind_np",
+      "pthread_rwlockattr_setkind_np",
+      "pthread_barrier_destroy",
+      "pthread_barrier_wait",
+      "pthread_barrierattr_init",
+      "pthread_barrierattr_destroy",
+      "pthread_barrierattr_getpshared",
+      "pthread_barrierattr_setpshared",
+      "pthread_spin_init",
+      "pthread_spin_destroy",
+      "pthread_spin_lock",
+      "pthread_spin_trylock",
       "pthread_spin_unlock",
-      "calloc",               "pthread_getspecific", "pthread_once",
-      "pthread_setspecific",  "pthread_key_delete", "pthread_key_create",
-      "getauxval",            "__system_property_get", "strncmp",
-      "getenv",               "setenv",             "unsetenv",
+      "calloc",
+      "pthread_getspecific",
+      "pthread_once",
+      "pthread_setspecific",
+      "pthread_key_delete",
+      "pthread_key_create",
+      "getauxval",
+      "__system_property_get",
+      "strncmp",
+      "getenv",
+      "setenv",
+      "unsetenv",
       "clearenv",
-      "memfd_create",         "fprintf",           "fflush",
-      "pthread_create",       "pthread_join",
-      "pthread_detach",        "pthread_self",     "pthread_equal",
-      "pthread_exit",          "__errno",          "syscall",
-      "signal",                "sigaction",        "sigprocmask",
-      "pthread_sigmask",       "raise",            "kill",
-      "tgkill",                "pthread_kill",     "sigpending",
-      "sigsuspend",            "sigwait",          "sigwaitinfo",
-      "sigtimedwait",          "sigaltstack",      "sigemptyset",
-      "sigfillset",            "sigaddset",        "sigdelset",
-      "sigismember",           "sigreturn",        "__restore_rt",
-      "alarm",                 "setitimer",         "getitimer",
-      "__tls_get_addr",        "__tlsdesc_resolve",
-      "pthread_getattr_np",    "pthread_gettid_np",
-      "pthread_setname_np",    "pthread_getname_np",
-      "pthread_setschedparam", "pthread_getschedparam", "pthread_setschedprio",
-      "pthread_setaffinity_np", "pthread_getaffinity_np",
-      "__pthread_cleanup_push", "__pthread_cleanup_pop",
-      "__futex_wait",          "__futex_wait_ex",   "__futex_wake",
-      "__futex_wake_ex",       "__futex_requeue",
+      "memfd_create",
+      "fprintf",
+      "fflush",
+      "pthread_create",
+      "pthread_join",
+      "pthread_detach",
+      "pthread_self",
+      "pthread_equal",
+      "pthread_exit",
+      "__errno",
+      "syscall",
+      "signal",
+      "sigaction",
+      "sigprocmask",
+      "pthread_sigmask",
+      "raise",
+      "kill",
+      "tgkill",
+      "pthread_kill",
+      "sigpending",
+      "sigsuspend",
+      "sigwait",
+      "sigwaitinfo",
+      "sigtimedwait",
+      "sigaltstack",
+      "sigemptyset",
+      "sigfillset",
+      "sigaddset",
+      "sigdelset",
+      "sigismember",
+      "sigreturn",
+      "__restore_rt",
+      "alarm",
+      "setitimer",
+      "getitimer",
+      "__tls_get_addr",
+      "__tlsdesc_resolve",
+      "pthread_getattr_np",
+      "pthread_gettid_np",
+      "pthread_setname_np",
+      "pthread_getname_np",
+      "pthread_setschedparam",
+      "pthread_getschedparam",
+      "pthread_setschedprio",
+      "pthread_setaffinity_np",
+      "pthread_getaffinity_np",
+      "__pthread_cleanup_push",
+      "__pthread_cleanup_pop",
+      "__futex_wait",
+      "__futex_wait_ex",
+      "__futex_wake",
+      "__futex_wake_ex",
+      "__futex_requeue",
   };
   uint64_t token = kExternalThunkBase + 1;
-  for (const char* symbol : symbols) {
+  for (const char *symbol : symbols) {
     external_symbols_[symbol] = token;
     external_names_[token] = symbol;
     ++token;
   }
-  VisitGuestMathSymbols([&](const std::string& symbol) {
+  VisitGuestMathSymbols([&](const std::string &symbol) {
     external_symbols_[symbol] = token;
     external_names_[token] = symbol;
     ++token;
   });
-  VisitGuestStringSymbols([&](const std::string& symbol) {
+  VisitGuestStringSymbols([&](const std::string &symbol) {
     external_symbols_[symbol] = token;
     external_names_[token] = symbol;
     ++token;
   });
-  const char* compatibility_symbols[] = {
-      "__assert2",     "__memcpy_chk", "__memset_chk", "__readlinkat_chk",
-      "__write_chk",   "_exit",        "accept",       "bind",
-      "closedir",      "connect",      "dprintf",      "execv",
-      "fork",          "fputs",        "getrlimit",    "getsockname",
-      "getxattr",      "listen",       "opendir",      "pclose",
-      "popen",         "readdir",      "realpath",     "sscanf",
-      "statfs",        "statvfs",      "strtod",       "strtof",
-      "strtold",       "swprintf",     "waitpid",      "wcslen",
-      "wcstod",        "wcstof",       "wcstol",       "wcstold",
-      "wcstoll",       "wcstoul",      "wcstoull",     "wmemchr",
-      "wmemcmp",
+  const char *compatibility_symbols[] = {
+      "__assert2",    "__memcpy_chk",
+      "__memset_chk", "__readlinkat_chk",
+      "__strcpy_chk", "__strncpy_chk2",
+      "__write_chk",  "_exit",
+      "exit",         "accept",
+      "bind",         "bsearch",
+      "cbrt",         "closedir",
+      "connect",      "dprintf",
+      "epoll_create", "epoll_ctl",
+      "epoll_wait",   "eventfd",
+      "execv",        "exp",
+      "fork",         "fputs",
+      "freelocale",   "frexp",
+      "getaddrinfo",  "getc",
+      "getpeername",  "getrlimit",
+      "getsockname",  "getsockopt",
+      "gettid",       "getxattr",
+      "gmtime_r",     "inet_ntop",
+      "inet_pton",    "isdigit_l",
+      "islower_l",    "isupper_l",
+      "iswlower_l",   "isxdigit_l",
+      "ldexp",        "listen",
+      "localtime_r",  "log",
+      "madvise",      "mbrlen",
+      "mbrtowc",      "mbsnrtowcs",
+      "mbsrtowcs",    "mbtowc",
+      "memalign",     "mktime",
+      "newlocale",    "opendir",
+      "pclose",       "perror",
+      "poll",         "popen",
+      "qsort",        "readdir",
+      "realpath",     "recv",
+      "recvfrom",     "recvmsg",
+      "send",         "sendmmsg",
+      "sendto",       "readlink",
+      "setpriority",  "setsockopt",
+      "sscanf",       "statfs",
+      "statvfs",      "strerror_r",
+      "strftime_l",   "strtod",
+      "strtof",       "strtold",
+      "strtold_l",    "strtoll_l",
+      "strtoull_l",   "swprintf",
+      "timegm",       "ungetc",
+      "uselocale",    "vsscanf",
+      "waitpid",      "wcrtomb",
+      "wcslen",       "wcsnrtombs",
+      "wcstod",       "wcstof",
+      "wcstol",       "wcstold",
+      "wcstoll",      "wcstoul",
+      "wcstoull",     "wmemchr",
+      "wmemcmp",      "wmemcpy",
+      "wmemmove",     "wmemset",
   };
-  for (const char* symbol : compatibility_symbols) {
+  for (const char *symbol : compatibility_symbols) {
     external_symbols_[symbol] = token;
     external_names_[token] = symbol;
     ++token;
@@ -348,32 +583,35 @@ void GuestNativeRuntime::SetProcessIdentity(std::string package_name,
 
 GuestNativeRuntime::~GuestNativeRuntime() = default;
 
-bool GuestNativeRuntime::RebuildGuestEnvironment(std::string* error) {
+bool GuestNativeRuntime::RebuildGuestEnvironment(std::string *error) {
   std::vector<std::pair<std::string, std::string>> entries;
   {
     std::lock_guard<std::mutex> lock(environment_mutex_);
-    for (const auto& entry : environment_) {
+    for (const auto &entry : environment_) {
       entries.push_back(entry);
     }
   }
   constexpr uint64_t kStorageSize = 0x4000;
   constexpr uint64_t kVectorOffset = 0x2000;
   if (guest_environ_storage_ == 0) {
-    void* storage = address_space_.Reserve(
-        kStorageSize, PROT_READ | PROT_WRITE, "guest-environ", error);
-    if (storage == nullptr) return false;
+    void *storage = address_space_.Reserve(kStorageSize, PROT_READ | PROT_WRITE,
+                                           "guest-environ", error);
+    if (storage == nullptr)
+      return false;
     guest_environ_storage_ = reinterpret_cast<uint64_t>(storage);
   }
   std::vector<uint64_t> pointers;
   pointers.reserve(entries.size());
-  for (const auto& entry : entries) {
+  for (const auto &entry : entries) {
     const uint64_t string_address =
         AllocateGuestString(entry.first + "=" + entry.second, error);
-    if (string_address == 0) return false;
+    if (string_address == 0)
+      return false;
     pointers.push_back(string_address);
   }
   if (pointers.size() >= kVectorOffset / sizeof(uint64_t)) {
-    if (error != nullptr) *error = "nativevm: Guest environment overflow";
+    if (error != nullptr)
+      *error = "nativevm: Guest environment overflow";
     return false;
   }
   const uint64_t vector_address = guest_environ_storage_ + kVectorOffset;
@@ -381,8 +619,8 @@ bool GuestNativeRuntime::RebuildGuestEnvironment(std::string* error) {
     address_space_.WriteU64(vector_address + index * sizeof(uint64_t),
                             pointers[index]);
   }
-  address_space_.WriteU64(
-      vector_address + pointers.size() * sizeof(uint64_t), 0);
+  address_space_.WriteU64(vector_address + pointers.size() * sizeof(uint64_t),
+                          0);
   address_space_.WriteU64(guest_environ_storage_, vector_address);
   external_symbols_["environ"] = guest_environ_storage_;
   external_symbols_["__environ"] = guest_environ_storage_;
@@ -390,19 +628,22 @@ bool GuestNativeRuntime::RebuildGuestEnvironment(std::string* error) {
 }
 
 uint64_t GuestNativeRuntime::AllocateGuest(size_t size, size_t alignment,
-                                           std::string* error) {
-  if (size == 0) size = 1;
-  if (alignment < 16) alignment = 16;
+                                           std::string *error) {
+  if (size == 0)
+    size = 1;
+  if (alignment < 16)
+    alignment = 16;
   const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
   if (alignment > page_size || (alignment & (alignment - 1)) != 0) {
     alignment = page_size;
   }
   const size_t mapped_size =
       static_cast<size_t>((size + page_size - 1) & ~(page_size - 1));
-  void* allocation = address_space_.Reserve(
-      mapped_size, PROT_READ | PROT_WRITE, "guest-heap", error,
-      GuestMemoryKind::kHeap);
-  if (allocation == nullptr) return 0;
+  void *allocation =
+      address_space_.Reserve(mapped_size, PROT_READ | PROT_WRITE, "guest-heap",
+                             error, GuestMemoryKind::kHeap);
+  if (allocation == nullptr)
+    return 0;
   const uint64_t address = reinterpret_cast<uint64_t>(allocation);
   {
     std::lock_guard<std::mutex> lock(allocation_mutex_);
@@ -416,7 +657,8 @@ void GuestNativeRuntime::ReleaseGuestAllocation(uint64_t address) {
   {
     std::lock_guard<std::mutex> lock(allocation_mutex_);
     auto allocation = allocations_.find(address);
-    if (allocation == allocations_.end()) return;
+    if (allocation == allocations_.end())
+      return;
     size = allocation->second;
     allocations_.erase(allocation);
   }
@@ -424,25 +666,29 @@ void GuestNativeRuntime::ReleaseGuestAllocation(uint64_t address) {
   address_space_.Unmap(address, size, &ignored);
 }
 
-uint64_t GuestNativeRuntime::AllocateGuestString(const std::string& value,
-                                                 std::string* error) {
+uint64_t GuestNativeRuntime::AllocateGuestString(const std::string &value,
+                                                 std::string *error) {
   uint64_t address = AllocateGuest(value.size() + 1, 8, error);
-  if (address == 0) return 0;
+  if (address == 0)
+    return 0;
   if (!address_space_.Write(address, value.c_str(), value.size() + 1)) {
-    if (error != nullptr) *error = "nativevm: failed to write guest string";
+    if (error != nullptr)
+      *error = "nativevm: failed to write guest string";
     return 0;
   }
   return address;
 }
 
-bool GuestNativeRuntime::ResolveGuestRam(uint64_t address, uint64_t* begin,
-                                         uint64_t* end) const {
-  for (const auto& module : modules_) {
+bool GuestNativeRuntime::ResolveGuestRam(uint64_t address, uint64_t *begin,
+                                         uint64_t *end) const {
+  for (const auto &module : modules_) {
     const uint64_t module_begin = module->base();
     const uint64_t module_end = module_begin + module->mapped_size();
     if (address >= module_begin && address < module_end) {
-      if (begin != nullptr) *begin = module_begin;
-      if (end != nullptr) *end = module_end;
+      if (begin != nullptr)
+        *begin = module_begin;
+      if (end != nullptr)
+        *end = module_end;
       return true;
     }
   }
@@ -452,15 +698,15 @@ bool GuestNativeRuntime::ResolveGuestRam(uint64_t address, uint64_t* begin,
 uint64_t GuestNativeRuntime::GuestCStringLength(uint64_t address) const {
   uint64_t length = 0;
   uint8_t value = 0;
-  while (length < (1u << 20) && address_space_.ReadU8(address + length, &value) &&
-         value != 0) {
+  while (length < (1u << 20) &&
+         address_space_.ReadU8(address + length, &value) && value != 0) {
     ++length;
   }
   return length;
 }
 
-NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
-                                          const std::string& guest_path,
+NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t> &elf,
+                                          const std::string &guest_path,
                                           bool run_initializers,
                                           bool exported_initializers_only) {
   NativeLoadResult result;
@@ -470,18 +716,53 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
     return result;
   }
   const uint32_t generation = next_module_generation_;
+#if defined(__ANDROID__)
+  if (external_symbols_.find("_ctype_") == external_symbols_.end()) {
+    constexpr size_t kCTypeTableSize = 384;
+    const uint64_t table = AllocateGuest(kCTypeTableSize + 8, 8, &error);
+    if (table == 0 ||
+        !address_space_.Write(table, _ctype_ - 128, kCTypeTableSize)) {
+      if (table != 0)
+        ReleaseGuestAllocation(table);
+      result.error = "nativevm: cannot initialize Guest _ctype_";
+      return result;
+    }
+    const uint64_t pointer = table + kCTypeTableSize;
+    if (!address_space_.WriteU64(pointer, table + 128)) {
+      ReleaseGuestAllocation(table);
+      result.error = "nativevm: cannot publish Guest _ctype_";
+      return result;
+    }
+    external_symbols_["_ctype_"] = pointer;
+  }
+#endif
+  if (external_symbols_.find("__stack_chk_guard") == external_symbols_.end()) {
+    const uint64_t guard_address = AllocateGuest(8, 8, &error);
+    if (guard_address == 0) {
+      result.error = "nativevm: cannot allocate __stack_chk_guard: " + error;
+      return result;
+    }
+    std::random_device entropy;
+    const uint64_t guard = (static_cast<uint64_t>(entropy()) << 32) ^ entropy();
+    if (guard == 0 || !address_space_.WriteU64(guard_address, guard)) {
+      ReleaseGuestAllocation(guard_address);
+      result.error = "nativevm: cannot initialize __stack_chk_guard";
+      return result;
+    }
+    external_symbols_["__stack_chk_guard"] = guard_address;
+  }
   std::map<std::string, uint64_t> external = external_symbols_;
   std::set<std::string> external_ifuncs;
-  for (const auto& entry : exports_) {
+  for (const auto &entry : exports_) {
     external[entry.first] = entry.second.address;
-    if (entry.second.is_ifunc) external_ifuncs.insert(entry.first);
+    if (entry.second.is_ifunc)
+      external_ifuncs.insert(entry.first);
   }
-  std::unique_ptr<ElfImage> image =
-      ElfImage::Load(address_space_, elf, guest_path, external, generation,
-                     &error, external_ifuncs,
-                     [this](uint64_t size, uint64_t alignment) {
-                       return threads_->ReserveTlsOffset(size, alignment);
-                     });
+  std::unique_ptr<ElfImage> image = ElfImage::Load(
+      address_space_, elf, guest_path, external, generation, &error,
+      external_ifuncs, [this](uint64_t size, uint64_t alignment) {
+        return threads_->ReserveTlsOffset(size, alignment);
+      });
   if (image == nullptr) {
     result.error = std::move(error);
     return result;
@@ -511,7 +792,7 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
   if (run_initializers) {
     std::vector<uint64_t> exported_addresses;
     if (exported_initializers_only) {
-      for (const auto& symbol : image->symbols()) {
+      for (const auto &symbol : image->symbols()) {
         exported_addresses.push_back(symbol.second.address);
       }
     }
@@ -529,7 +810,7 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
       }
     }
   }
-  for (const auto& symbol : image->symbols()) {
+  for (const auto &symbol : image->symbols()) {
     exports_[symbol.first] = symbol.second;
   }
   modules_.push_back(std::move(image));
@@ -539,19 +820,23 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t>& elf,
   return result;
 }
 
-bool GuestNativeRuntime::PrepareJniShell(std::string* error) {
-  if (guest_java_vm_ != 0) return true;
-  if (!EnsureMainThread(error)) return false;
+bool GuestNativeRuntime::PrepareJniShell(std::string *error) {
+  if (guest_java_vm_ != 0)
+    return true;
+  if (!EnsureMainThread(error))
+    return false;
   const uint64_t java_vm_table = AllocateGuest(64, 8, error);
   const uint64_t java_vm = AllocateGuest(8, 8, error);
   const uint64_t jni_env = main_thread_->jni_env();
-  if (java_vm_table == 0 || java_vm == 0 || jni_env == 0) return false;
+  if (java_vm_table == 0 || java_vm == 0 || jni_env == 0)
+    return false;
   constexpr uint64_t kGetEnvOffset = 0x30;
   const uint64_t get_env_token = kExternalThunkBase + 0x10000;
   external_names_[get_env_token] = "jni:GetEnv";
   if (!address_space_.WriteU64(java_vm, java_vm_table) ||
       !address_space_.WriteU64(java_vm_table + kGetEnvOffset, get_env_token)) {
-    if (error != nullptr) *error = "nativevm: failed to build guest JavaVM table";
+    if (error != nullptr)
+      *error = "nativevm: failed to build guest JavaVM table";
     return false;
   }
   guest_java_vm_ = java_vm;
@@ -568,23 +853,24 @@ NativeCallResult GuestNativeRuntime::CallJniOnLoad() {
   return CallExport("JNI_OnLoad", {guest_java_vm_, 0});
 }
 
-uint64_t GuestNativeRuntime::RegisterExternalThunk(
-    const std::string& logical_name) {
+uint64_t
+GuestNativeRuntime::RegisterExternalThunk(const std::string &logical_name) {
   const uint64_t token = next_external_token_++;
   external_names_[token] = logical_name;
   return token;
 }
 
-bool GuestNativeRuntime::FindExternalSymbol(const std::string& name,
-                                            uint64_t* token) const {
-  if (token == nullptr) return false;
-  for (const auto& entry : external_symbols_) {
+bool GuestNativeRuntime::FindExternalSymbol(const std::string &name,
+                                            uint64_t *token) const {
+  if (token == nullptr)
+    return false;
+  for (const auto &entry : external_symbols_) {
     if (entry.first == name) {
       *token = entry.second;
       return true;
     }
   }
-  for (const auto& entry : external_names_) {
+  for (const auto &entry : external_names_) {
     if (entry.second == name) {
       *token = entry.first;
       return true;
@@ -594,50 +880,50 @@ bool GuestNativeRuntime::FindExternalSymbol(const std::string& name,
 }
 
 bool GuestNativeRuntime::BindJavaThreadPeer(uint64_t pthread_identity,
-                                            uint64_t peer,
-                                            std::string* error) {
-  GuestThread* thread = threads_->FindByPthread(pthread_identity);
+                                            uint64_t peer, std::string *error) {
+  GuestThread *thread = threads_->FindByPthread(pthread_identity);
   if (thread == nullptr) {
-    if (error != nullptr) *error = "nativevm: unknown Guest pthread identity";
+    if (error != nullptr)
+      *error = "nativevm: unknown Guest pthread identity";
     return false;
   }
   thread->SetJavaThreadPeer(peer);
   return true;
 }
 
-uint64_t GuestNativeRuntime::FindJavaThreadPeer(
-    uint64_t pthread_identity) const {
-  GuestThread* thread = threads_->FindByPthread(pthread_identity);
+uint64_t
+GuestNativeRuntime::FindJavaThreadPeer(uint64_t pthread_identity) const {
+  GuestThread *thread = threads_->FindByPthread(pthread_identity);
   return thread == nullptr ? 0 : thread->java_thread_peer();
 }
 
 uint64_t GuestNativeRuntime::CurrentGuestJniEnv() const {
-  const GuestThread* thread = threads_->Current();
+  const GuestThread *thread = threads_->Current();
   return thread == nullptr ? guest_jni_env_ : thread->jni_env();
 }
 
 uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
   (void)flags;
   dl_error_ = 0;
-  const std::string path =
-      path_address == 0 ? std::string() : [&] {
-        const uint64_t length = GuestCStringLength(path_address);
-        std::string value(length, '\0');
-        if (length != 0) {
-          address_space_.Read(path_address, value.data(), length);
-        }
-        return value;
-      }();
-  if (path.empty()) return 1;
+  const std::string path = path_address == 0 ? std::string() : [&] {
+    const uint64_t length = GuestCStringLength(path_address);
+    std::string value(length, '\0');
+    if (length != 0) {
+      address_space_.Read(path_address, value.data(), length);
+    }
+    return value;
+  }();
+  if (path.empty())
+    return 1;
   auto existing_handle = dl_handles_.find(path);
   if (existing_handle != dl_handles_.end()) {
     dl_handle_refs_[existing_handle->second]++;
     return existing_handle->second;
   }
   bool loaded_by_dlopen = false;
-  auto loaded = std::find_if(
-      modules_.begin(), modules_.end(), [&](const auto& module) {
-        const std::string& candidate = module->guest_path();
+  auto loaded =
+      std::find_if(modules_.begin(), modules_.end(), [&](const auto &module) {
+        const std::string &candidate = module->guest_path();
         return candidate == path ||
                (candidate.size() > path.size() &&
                 candidate.compare(candidate.size() - path.size(), path.size(),
@@ -658,9 +944,9 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
       return 0;
     }
     loaded_by_dlopen = true;
-    loaded = std::find_if(
-        modules_.begin(), modules_.end(), [&](const auto& module) {
-          const std::string& candidate = module->guest_path();
+    loaded =
+        std::find_if(modules_.begin(), modules_.end(), [&](const auto &module) {
+          const std::string &candidate = module->guest_path();
           return candidate == path ||
                  (candidate.size() > path.size() &&
                   candidate.compare(candidate.size() - path.size(), path.size(),
@@ -677,7 +963,8 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
   dl_handles_[path] = handle;
   dl_handle_modules_[handle] = (*loaded)->base();
   dl_handle_refs_[handle] = 1;
-  if (loaded_by_dlopen) dl_owned_modules_.insert((*loaded)->base());
+  if (loaded_by_dlopen)
+    dl_owned_modules_.insert((*loaded)->base());
   return handle;
 }
 
@@ -690,46 +977,55 @@ uint64_t GuestNativeRuntime::ResolveDlsym(uint64_t handle,
   }
   const uint64_t length = GuestCStringLength(name_address);
   std::string name(length, '\0');
-  if (length != 0) address_space_.Read(name_address, name.data(), length);
+  if (length != 0)
+    address_space_.Read(name_address, name.data(), length);
   if (handle != 0 && handle != 1) {
     auto module_entry = dl_handle_modules_.find(handle);
     const uint64_t module_base =
         module_entry == dl_handle_modules_.end() ? 0 : module_entry->second;
     if (module_base == 0) {
-      dl_error_ = AllocateGuestString("nativevm: invalid Guest dlopen handle",
-                                      nullptr);
+      dl_error_ =
+          AllocateGuestString("nativevm: invalid Guest dlopen handle", nullptr);
       return 0;
     }
-    for (const auto& module : modules_) {
-      if (module->base() != module_base) continue;
+    for (const auto &module : modules_) {
+      if (module->base() != module_base)
+        continue;
       GuestSymbol symbol = module->FindSymbol(name);
-      if (symbol.address != 0) return symbol.address;
+      if (symbol.address != 0)
+        return symbol.address;
       break;
     }
   } else {
     GuestSymbol symbol;
-    if (FindExport(name, &symbol)) return symbol.address;
+    if (FindExport(name, &symbol))
+      return symbol.address;
   }
-  dl_error_ = AllocateGuestString(
-      "nativevm: Guest symbol not found: " + name, nullptr);
+  uint64_t external = 0;
+  if (FindExternalSymbol(name, &external))
+    return external;
+  dl_error_ =
+      AllocateGuestString("nativevm: Guest symbol not found: " + name, nullptr);
   return 0;
 }
 
-int GuestNativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu& cpu,
-                                       std::string* error) {
+int GuestNativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu &cpu,
+                                       std::string *error) {
   dl_error_ = 0;
-  if (handle == 0 || handle == 1) return 0;
+  if (handle == 0 || handle == 1)
+    return 0;
   auto reference = dl_handle_refs_.find(handle);
   auto module = dl_handle_modules_.find(handle);
   if (reference == dl_handle_refs_.end() ||
       module == dl_handle_modules_.end()) {
-    if (error != nullptr) *error = "nativevm: invalid Guest dlopen handle";
+    if (error != nullptr)
+      *error = "nativevm: invalid Guest dlopen handle";
     return 0;
   }
-  if (--reference->second != 0) return 0;
+  if (--reference->second != 0)
+    return 0;
   const uint64_t module_base = module->second;
-  const bool owned =
-      dl_owned_modules_.erase(module_base) != 0;
+  const bool owned = dl_owned_modules_.erase(module_base) != 0;
   dl_handle_modules_.erase(module);
   dl_handle_refs_.erase(reference);
   for (auto it = dl_handles_.begin(); it != dl_handles_.end();) {
@@ -739,12 +1035,13 @@ int GuestNativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu& cpu,
       ++it;
     }
   }
-  if (!owned) return 0;
+  if (!owned)
+    return 0;
   auto module_image = std::find_if(
-      modules_.begin(), modules_.end(), [&](const auto& candidate) {
-        return candidate->base() == module_base;
-      });
-  if (module_image == modules_.end()) return EBUSY;
+      modules_.begin(), modules_.end(),
+      [&](const auto &candidate) { return candidate->base() == module_base; });
+  if (module_image == modules_.end())
+    return EBUSY;
   for (uint64_t finalizer : (*module_image)->finalizers()) {
     A64CallResult result = cpu.CallNested(finalizer, {});
     if (!result.ok) {
@@ -755,7 +1052,8 @@ int GuestNativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu& cpu,
     }
   }
   const uint32_t generation = (*module_image)->generation();
-  if (!UnloadGuestLibrary(module_base, error)) return EBUSY;
+  if (!UnloadGuestLibrary(module_base, error))
+    return EBUSY;
   threads_->UnregisterTlsModule(generation);
   for (auto entry = tlsdesc_entries_.begin();
        entry != tlsdesc_entries_.end();) {
@@ -769,13 +1067,13 @@ int GuestNativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu& cpu,
 }
 
 bool GuestNativeRuntime::UnloadGuestLibrary(uint64_t module_base,
-                                            std::string* error) {
+                                            std::string *error) {
   auto module = std::find_if(
-      modules_.begin(), modules_.end(), [&](const auto& candidate) {
-        return candidate->base() == module_base;
-      });
+      modules_.begin(), modules_.end(),
+      [&](const auto &candidate) { return candidate->base() == module_base; });
   if (module == modules_.end()) {
-    if (error != nullptr) *error = "nativevm: unload module not found";
+    if (error != nullptr)
+      *error = "nativevm: unload module not found";
     return false;
   }
   GuestSymbol on_unload = (*module)->FindSymbol("JNI_OnUnload");
@@ -789,15 +1087,15 @@ bool GuestNativeRuntime::UnloadGuestLibrary(uint64_t module_base,
       return false;
     }
   }
-  const std::string& path = (*module)->guest_path();
-  for (const auto& candidate : modules_) {
-    if (candidate.get() == module->get()) continue;
-    for (const std::string& needed : candidate->needed()) {
-      if (needed == path ||
-          (path.size() > needed.size() &&
-           path.compare(path.size() - needed.size(), needed.size(), needed) ==
-               0 &&
-           path[path.size() - needed.size() - 1] == '/')) {
+  const std::string &path = (*module)->guest_path();
+  for (const auto &candidate : modules_) {
+    if (candidate.get() == module->get())
+      continue;
+    for (const std::string &needed : candidate->needed()) {
+      if (needed == path || (path.size() > needed.size() &&
+                             path.compare(path.size() - needed.size(),
+                                          needed.size(), needed) == 0 &&
+                             path[path.size() - needed.size() - 1] == '/')) {
         if (error != nullptr) {
           *error = "nativevm: Guest module is still referenced by " +
                    candidate->guest_path();
@@ -808,7 +1106,8 @@ bool GuestNativeRuntime::UnloadGuestLibrary(uint64_t module_base,
   }
   const uint32_t generation = (*module)->generation();
   const size_t mapped_size = (*module)->mapped_size();
-  if (!address_space_.Unmap(module_base, mapped_size, error)) return false;
+  if (!address_space_.Unmap(module_base, mapped_size, error))
+    return false;
   for (auto it = exports_.begin(); it != exports_.end();) {
     if (it->second.module.value == generation) {
       it = exports_.erase(it);
@@ -823,24 +1122,24 @@ bool GuestNativeRuntime::UnloadGuestLibrary(uint64_t module_base,
 }
 
 int64_t GuestNativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
-                                             A64Cpu& cpu,
-                                             std::string* error) {
+                                             A64Cpu &cpu, std::string *error) {
   if (callback == 0) {
-    if (error != nullptr) *error = "nativevm: dl_iterate_phdr null callback";
+    if (error != nullptr)
+      *error = "nativevm: dl_iterate_phdr null callback";
     return -1;
   }
-  for (const auto& module : modules_) {
+  for (const auto &module : modules_) {
     uint64_t info_address = dl_phdr_infos_[module->base()];
     if (info_address == 0) {
       const uint64_t phdr_size =
           module->program_headers().size() * sizeof(GuestProgramHeader);
       info_address = AllocateGuest(64 + phdr_size, 8, error);
-      if (info_address == 0) return -1;
+      if (info_address == 0)
+        return -1;
       const uint64_t phdr_address = info_address + 64;
       for (size_t index = 0; index < module->program_headers().size();
            ++index) {
-        const GuestProgramHeader& source =
-            module->program_headers()[index];
+        const GuestProgramHeader &source = module->program_headers()[index];
         const uint64_t target =
             phdr_address + index * sizeof(GuestProgramHeader);
         if (!address_space_.WriteU32(target, source.type) ||
@@ -860,7 +1159,8 @@ int64_t GuestNativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
       uint64_t path = path_strings_[module->base()];
       if (path == 0) {
         path = AllocateGuestString(module->guest_path(), error);
-        if (path == 0) return -1;
+        if (path == 0)
+          return -1;
         path_strings_[module->base()] = path;
       }
       if (!address_space_.WriteU64(info_address, module->base()) ||
@@ -880,10 +1180,10 @@ int64_t GuestNativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
       }
       dl_phdr_infos_[module->base()] = info_address;
     }
-    A64CallResult called =
-        cpu.CallNested(callback, {info_address, 64, data});
+    A64CallResult called = cpu.CallNested(callback, {info_address, 64, data});
     if (!called.ok) {
-      if (error != nullptr) *error = called.error;
+      if (error != nullptr)
+        *error = called.error;
       return -1;
     }
     if (called.value != 0) {
@@ -894,7 +1194,7 @@ int64_t GuestNativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
 }
 
 bool GuestNativeRuntime::SetGuestPageSize(uint32_t page_size,
-                                          std::string* error) {
+                                          std::string *error) {
   if (page_size != 4096 && page_size != 16384 && page_size != 65536) {
     if (error != nullptr) {
       *error = "nativevm: unsupported Guest page size";
@@ -905,47 +1205,49 @@ bool GuestNativeRuntime::SetGuestPageSize(uint32_t page_size,
   return true;
 }
 
-bool GuestNativeRuntime::HandleGuestSyscall(A64Cpu& cpu,
-                                            std::string* error) {
+bool GuestNativeRuntime::HandleGuestSyscall(A64Cpu &cpu, std::string *error) {
   GuestSyscallDispatcher::Arguments arguments{};
   for (size_t index = 0; index < arguments.size(); ++index) {
     arguments[index] = cpu.ReadX(static_cast<int>(index));
   }
-  GuestSyscallResult result = syscalls_->Dispatch(
-      cpu.ReadX(8), arguments, cpu, threads_->Current());
+  GuestSyscallResult result =
+      syscalls_->Dispatch(cpu.ReadX(8), arguments, cpu, threads_->Current());
   if (result.terminate_thread) {
     cpu.RequestThreadExit(result.value);
     return true;
   }
   if (result.error != 0) {
-    cpu.SetReturnValue(static_cast<uint64_t>(
-        -static_cast<int64_t>(result.error)));
+    cpu.SetReturnValue(
+        static_cast<uint64_t>(-static_cast<int64_t>(result.error)));
     return true;
   }
   cpu.SetReturnValue(result.value);
   return true;
 }
 
-bool GuestNativeRuntime::RunThreadKeyDestructors(GuestThread& thread,
-                                                A64Cpu& cpu,
-                                                std::string* error) {
+bool GuestNativeRuntime::RunThreadKeyDestructors(GuestThread &thread,
+                                                 A64Cpu &cpu,
+                                                 std::string *error) {
   for (int iteration = 0; iteration < 4; ++iteration) {
     std::vector<std::pair<uint64_t, uint64_t>> pending;
     {
       std::lock_guard<std::mutex> lock(pthread_key_mutex_);
-      for (const auto& destructor : pthread_key_destructors_) {
+      for (const auto &destructor : pthread_key_destructors_) {
         auto value = thread.tls().pthread_specific.find(destructor.first);
-        if (value != thread.tls().pthread_specific.end() && value->second != 0) {
+        if (value != thread.tls().pthread_specific.end() &&
+            value->second != 0) {
           pending.emplace_back(destructor.second, value->second);
           value->second = 0;
         }
       }
     }
-    if (pending.empty()) return true;
-    for (const auto& entry : pending) {
+    if (pending.empty())
+      return true;
+    for (const auto &entry : pending) {
       A64CallResult result = cpu.CallNested(entry.first, {entry.second});
       if (!result.ok) {
-        if (error != nullptr) *error = result.error;
+        if (error != nullptr)
+          *error = result.error;
         return false;
       }
     }
@@ -953,16 +1255,19 @@ bool GuestNativeRuntime::RunThreadKeyDestructors(GuestThread& thread,
   return true;
 }
 
-bool GuestNativeRuntime::EnsureMainThread(std::string* error) {
-  if (main_thread_ != nullptr) return true;
+bool GuestNativeRuntime::EnsureMainThread(std::string *error) {
+  if (main_thread_ != nullptr)
+    return true;
   main_thread_ = threads_->CreateMain(error);
   return main_thread_ != nullptr;
 }
 
-NativeCallResult GuestNativeRuntime::CallInternal(
-    uint64_t address, const std::vector<uint64_t>& arguments) {
-  GuestThread* current = threads_->Current();
-  if (current == nullptr) return CallAddress(address, arguments);
+NativeCallResult
+GuestNativeRuntime::CallInternal(uint64_t address,
+                                 const std::vector<uint64_t> &arguments) {
+  GuestThread *current = threads_->Current();
+  if (current == nullptr)
+    return CallAddress(address, arguments);
   A64CallResult run = current->cpu().CallNested(address, arguments);
   NativeCallResult result;
   result.ok = run.ok;
@@ -975,18 +1280,20 @@ NativeCallResult GuestNativeRuntime::CallInternal(
   return result;
 }
 
-bool GuestNativeRuntime::ResolveTlsdesc(ElfImage& image, std::string* error) {
-  if (image.tlsdesc_relocations().empty()) return true;
+bool GuestNativeRuntime::ResolveTlsdesc(ElfImage &image, std::string *error) {
+  if (image.tlsdesc_relocations().empty())
+    return true;
   auto resolver = external_symbols_.find("__tlsdesc_resolve");
   if (resolver == external_symbols_.end()) {
-    if (error != nullptr) *error = "nativevm: TLSDESC resolver unavailable";
+    if (error != nullptr)
+      *error = "nativevm: TLSDESC resolver unavailable";
     return false;
   }
-  for (const GuestTlsdescRelocation& relocation :
-       image.tlsdesc_relocations()) {
+  for (const GuestTlsdescRelocation &relocation : image.tlsdesc_relocations()) {
     if (!address_space_.WriteU64(relocation.target, resolver->second) ||
         !address_space_.WriteU64(relocation.target + 8, 0)) {
-      if (error != nullptr) *error = "nativevm: invalid TLSDESC target";
+      if (error != nullptr)
+        *error = "nativevm: invalid TLSDESC target";
       return false;
     }
     tlsdesc_entries_[relocation.target] = relocation;
@@ -994,9 +1301,8 @@ bool GuestNativeRuntime::ResolveTlsdesc(ElfImage& image, std::string* error) {
   return true;
 }
 
-bool GuestNativeRuntime::ResolveIfuncs(ElfImage& image, std::string* error) {
-  for (const GuestIfuncRelocation& relocation :
-       image.ifunc_relocations()) {
+bool GuestNativeRuntime::ResolveIfuncs(ElfImage &image, std::string *error) {
+  for (const GuestIfuncRelocation &relocation : image.ifunc_relocations()) {
     NativeCallResult resolver = CallInternal(relocation.resolver, {});
     if (!resolver.ok) {
       if (error != nullptr) {
@@ -1014,8 +1320,8 @@ bool GuestNativeRuntime::ResolveIfuncs(ElfImage& image, std::string* error) {
   return true;
 }
 
-bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
-                                        std::string* error) {
+bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
+                                        std::string *error) {
   auto it = external_names_.find(token);
   if (it == external_names_.end()) {
     if (error != nullptr) {
@@ -1023,8 +1329,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     return false;
   }
-  const std::string& name = it->second;
-  GuestThread* current_thread = threads_->Current();
+  const std::string &name = it->second;
+  GuestThread *current_thread = threads_->Current();
   if (IsGuestStringSymbol(name)) {
     const bool ok = HandleGuestStringSymbol(name, cpu, address_space_,
                                             *threads_, current_thread, error);
@@ -1061,8 +1367,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       cpu.RequestCancellation();
       return true;
     }
-    return set_result(static_cast<uint64_t>(
-        static_cast<int64_t>(status == 0 ? 0 : -status)));
+    return set_result(
+        static_cast<uint64_t>(static_cast<int64_t>(status == 0 ? 0 : -status)));
   };
   auto set_syscall_error = [&](int status) {
     if (current_thread == nullptr ||
@@ -1081,10 +1387,10 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return true;
   };
   auto dispatch_guest_syscall =
-      [&](uint64_t number, const GuestSyscallDispatcher::Arguments& arguments,
+      [&](uint64_t number, const GuestSyscallDispatcher::Arguments &arguments,
           bool libc_abi) {
-        GuestSyscallResult result = syscalls_->Dispatch(
-            number, arguments, cpu, current_thread);
+        GuestSyscallResult result =
+            syscalls_->Dispatch(number, arguments, cpu, current_thread);
         if (result.error == ECANCELED && current_thread != nullptr &&
             current_thread->should_cancel_at_point()) {
           cpu.RequestCancellation();
@@ -1106,14 +1412,13 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
           if (number == guest_syscall_numbers::kOpenAt) {
             __android_log_print(
                 ANDROID_LOG_ERROR, "DexVmNative",
-                "openat failed errno=%d dirfd=%lld flags=0x%llx",
-                result.error, static_cast<long long>(arguments[0]),
+                "openat failed errno=%d dirfd=%lld flags=0x%llx", result.error,
+                static_cast<long long>(arguments[0]),
                 static_cast<unsigned long long>(arguments[2]));
           }
 #endif
-          return libc_abi
-                     ? set_syscall_error(result.error)
-                     : set_negative_result(result.error);
+          return libc_abi ? set_syscall_error(result.error)
+                          : set_negative_result(result.error);
         }
         return set_result(result.value);
       };
@@ -1125,19 +1430,19 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     return value;
   };
-  auto guest_file = [&](uint64_t handle) -> GuestFileState* {
+  auto guest_file = [&](uint64_t handle) -> GuestFileState * {
     std::lock_guard<std::mutex> lock(file_mutex_);
     auto entry = guest_files_.find(handle);
     return entry == guest_files_.end() ? nullptr : entry->second.get();
   };
-  auto guest_directory = [&](uint64_t handle) -> GuestDirectoryState* {
+  auto guest_directory = [&](uint64_t handle) -> GuestDirectoryState * {
     std::lock_guard<std::mutex> lock(file_mutex_);
     auto entry = guest_directories_.find(handle);
     return entry == guest_directories_.end() ? nullptr : entry->second.get();
   };
   auto format_from_registers = [&](uint64_t format_address,
                                    unsigned first_gp_register,
-                                   std::string* output) {
+                                   std::string *output) {
     std::string format;
     if (!ReadGuestCString(address_space_, format_address, 1u << 20, &format,
                           error)) {
@@ -1147,7 +1452,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         cpu, address_space_, first_gp_register);
     GuestFormatOutput formatted = FormatGuestString(arguments, format);
     if (!formatted.ok) {
-      if (error != nullptr) *error = std::move(formatted.error);
+      if (error != nullptr)
+        *error = std::move(formatted.error);
       return false;
     }
     *output = std::move(formatted.text);
@@ -1155,40 +1461,45 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   };
   auto format_from_va_list = [&](uint64_t format_address,
                                  uint64_t va_list_address,
-                                 std::string* output) {
+                                 std::string *output) {
     std::string format;
     if (!ReadGuestCString(address_space_, format_address, 1u << 20, &format,
                           error)) {
       return false;
     }
-    GuestVarargReader arguments = GuestVarargReader::FromVaList(
-        cpu, address_space_, va_list_address);
+    GuestVarargReader arguments =
+        GuestVarargReader::FromVaList(cpu, address_space_, va_list_address);
     GuestFormatOutput formatted = FormatGuestString(arguments, format);
     if (!formatted.ok) {
-      if (error != nullptr) *error = std::move(formatted.error);
+      if (error != nullptr)
+        *error = std::move(formatted.error);
       return false;
     }
     *output = std::move(formatted.text);
     return true;
   };
   auto store_formatted = [&](uint64_t destination, uint64_t capacity,
-                             bool bounded, const std::string& text,
-                             uint64_t* result) {
+                             bool bounded, const std::string &text,
+                             uint64_t *result) {
     if (bounded && capacity == 0) {
       *result = static_cast<uint64_t>(
           std::min<size_t>(text.size(), static_cast<size_t>(INT_MAX)));
       return true;
     }
     size_t writable = address_space_.WritableBytesFrom(destination);
-    if (bounded && capacity - 1 < writable) writable = capacity - 1;
-    if (writable > text.size()) writable = text.size();
+    if (bounded && capacity - 1 < writable)
+      writable = capacity - 1;
+    if (writable > text.size())
+      writable = text.size();
     if (writable != 0 &&
         !address_space_.Write(destination, text.data(), writable)) {
-      if (error != nullptr) *error = "nativevm: formatted output fault";
+      if (error != nullptr)
+        *error = "nativevm: formatted output fault";
       return false;
     }
     if (!address_space_.WriteU8(destination + writable, 0)) {
-      if (error != nullptr) *error = "nativevm: formatted NUL terminator fault";
+      if (error != nullptr)
+        *error = "nativevm: formatted NUL terminator fault";
       return false;
     }
     *result = static_cast<uint64_t>(
@@ -1209,19 +1520,18 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         std::chrono::duration_cast<std::chrono::system_clock::duration>(
             duration));
   };
-  auto read_deadline_for_clock = [&](uint64_t timespec_address,
-                                     int clock_id) {
-    if (clock_id == 0) return read_deadline(timespec_address);
+  auto read_deadline_for_clock = [&](uint64_t timespec_address, int clock_id) {
+    if (clock_id == 0)
+      return read_deadline(timespec_address);
     uint64_t seconds = 0;
     uint64_t nanoseconds = 0;
     if (!address_space_.ReadU64(timespec_address, &seconds) ||
         !address_space_.ReadU64(timespec_address + 8, &nanoseconds)) {
       return std::chrono::system_clock::time_point::max();
     }
-    const auto target =
-        std::chrono::steady_clock::time_point(
-            std::chrono::seconds(static_cast<int64_t>(seconds)) +
-            std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds)));
+    const auto target = std::chrono::steady_clock::time_point(
+        std::chrono::seconds(static_cast<int64_t>(seconds)) +
+        std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds)));
     const auto now = std::chrono::steady_clock::now();
     if (target <= now) {
       return std::chrono::system_clock::now() - std::chrono::seconds(1);
@@ -1230,54 +1540,56 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
            std::chrono::duration_cast<std::chrono::system_clock::duration>(
                target - now);
   };
-  auto read_thread_attributes =
-      [&](uint64_t address, GuestThreadAttributes* attributes) {
-        if (address == 0) return true;
-        uint64_t stack_base = 0;
-        if (threads_->ThreadAttrGetDetachState(
-                address, &attributes->detach_state) != 0 ||
-            threads_->ThreadAttrGetStack(
-                address, &stack_base, &attributes->stack_size) != 0 ||
-            threads_->ThreadAttrGetGuardSize(
-                address, &attributes->guard_size) != 0 ||
-            threads_->ThreadAttrGetSchedPolicy(
-                address, &attributes->sched_policy) != 0 ||
-            threads_->ThreadAttrGetSchedPriority(
-                address, &attributes->sched_priority) != 0 ||
-            threads_->ThreadAttrGetInheritSched(
-                address, &attributes->inherit_sched) != 0 ||
-            threads_->ThreadAttrGetScope(address, &attributes->scope) != 0) {
-          uint32_t flags = 0;
-          uint64_t stack_base = 0;
-          uint32_t sched_policy = 0;
-          uint32_t sched_priority = 0;
-          uint32_t inherit_sched = 0;
-          uint32_t scope = 0;
-          if (!address_space_.ReadU32(address, &flags) ||
-              !address_space_.ReadU64(address + 8, &stack_base) ||
-              !address_space_.ReadU64(address + 16, &attributes->stack_size) ||
-              !address_space_.ReadU64(address + 24, &attributes->guard_size) ||
-              !address_space_.ReadU32(address + 32, &sched_policy) ||
-              !address_space_.ReadU32(address + 36, &sched_priority) ||
-              !address_space_.ReadU32(address + 40, &inherit_sched) ||
-              !address_space_.ReadU32(address + 44, &scope)) {
-            return false;
-          }
-          attributes->detach_state = (flags & 1u) != 0 ? 1 : 0;
-          attributes->stack_base = stack_base;
-          attributes->sched_policy = static_cast<int>(sched_policy);
-          attributes->sched_priority = static_cast<int>(sched_priority);
-          attributes->inherit_sched = static_cast<int>(inherit_sched);
-          attributes->scope = static_cast<int>(scope);
-          return true;
-        }
-        attributes->stack_base = stack_base;
-        return true;
-      };
+  auto read_thread_attributes = [&](uint64_t address,
+                                    GuestThreadAttributes *attributes) {
+    if (address == 0)
+      return true;
+    uint64_t stack_base = 0;
+    if (threads_->ThreadAttrGetDetachState(address,
+                                           &attributes->detach_state) != 0 ||
+        threads_->ThreadAttrGetStack(address, &stack_base,
+                                     &attributes->stack_size) != 0 ||
+        threads_->ThreadAttrGetGuardSize(address, &attributes->guard_size) !=
+            0 ||
+        threads_->ThreadAttrGetSchedPolicy(address,
+                                           &attributes->sched_policy) != 0 ||
+        threads_->ThreadAttrGetSchedPriority(
+            address, &attributes->sched_priority) != 0 ||
+        threads_->ThreadAttrGetInheritSched(address,
+                                            &attributes->inherit_sched) != 0 ||
+        threads_->ThreadAttrGetScope(address, &attributes->scope) != 0) {
+      uint32_t flags = 0;
+      uint64_t stack_base = 0;
+      uint32_t sched_policy = 0;
+      uint32_t sched_priority = 0;
+      uint32_t inherit_sched = 0;
+      uint32_t scope = 0;
+      if (!address_space_.ReadU32(address, &flags) ||
+          !address_space_.ReadU64(address + 8, &stack_base) ||
+          !address_space_.ReadU64(address + 16, &attributes->stack_size) ||
+          !address_space_.ReadU64(address + 24, &attributes->guard_size) ||
+          !address_space_.ReadU32(address + 32, &sched_policy) ||
+          !address_space_.ReadU32(address + 36, &sched_priority) ||
+          !address_space_.ReadU32(address + 40, &inherit_sched) ||
+          !address_space_.ReadU32(address + 44, &scope)) {
+        return false;
+      }
+      attributes->detach_state = (flags & 1u) != 0 ? 1 : 0;
+      attributes->stack_base = stack_base;
+      attributes->sched_policy = static_cast<int>(sched_policy);
+      attributes->sched_priority = static_cast<int>(sched_priority);
+      attributes->inherit_sched = static_cast<int>(inherit_sched);
+      attributes->scope = static_cast<int>(scope);
+      return true;
+    }
+    attributes->stack_base = stack_base;
+    return true;
+  };
 
   if (name == "__cxa_atexit") {
     const uint64_t routine = cpu.ReadX(0);
-    if (routine == 0) return set_result(0);
+    if (routine == 0)
+      return set_result(0);
     cxa_finalizers_[cpu.ReadX(2)].emplace_back(routine, cpu.ReadX(1));
     return set_result(0);
   }
@@ -1285,7 +1597,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     const uint64_t module_handle = cpu.ReadX(0);
     std::vector<std::pair<uint64_t, uint64_t>> finalizers;
     if (module_handle == 0) {
-      for (auto& entry : cxa_finalizers_) {
+      for (auto &entry : cxa_finalizers_) {
         finalizers.insert(finalizers.end(), entry.second.begin(),
                           entry.second.end());
       }
@@ -1309,14 +1621,14 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     return set_result(0);
   }
-  if (name == "__register_atfork" || name == "openlog" ||
-      name == "closelog") {
+  if (name == "__register_atfork" || name == "openlog" || name == "closelog") {
     return set_result(0);
   }
-  if (name == "getpid") return set_result(static_cast<uint64_t>(::getpid()));
+  if (name == "getpid")
+    return set_result(static_cast<uint64_t>(::getpid()));
   if (name == "getresuid" || name == "getresgid") {
-    const uint32_t id = static_cast<uint32_t>(
-        name == "getresuid" ? ::getuid() : ::getgid());
+    const uint32_t id =
+        static_cast<uint32_t>(name == "getresuid" ? ::getuid() : ::getgid());
     if (!address_space_.WriteU32(cpu.ReadX(0), id) ||
         !address_space_.WriteU32(cpu.ReadX(1), id) ||
         !address_space_.WriteU32(cpu.ReadX(2), id)) {
@@ -1327,15 +1639,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "getgroups") {
     return set_result(static_cast<uint64_t>(::getgroups(
         static_cast<int>(cpu.ReadX(0)),
-        reinterpret_cast<gid_t*>(static_cast<uintptr_t>(cpu.ReadX(1))))));
+        reinterpret_cast<gid_t *>(static_cast<uintptr_t>(cpu.ReadX(1))))));
   }
   if (name == "getsid") {
-    return set_result(static_cast<uint64_t>(
-        ::getsid(static_cast<pid_t>(cpu.ReadX(0)))));
+    return set_result(
+        static_cast<uint64_t>(::getsid(static_cast<pid_t>(cpu.ReadX(0)))));
   }
   if (name == "getpgid") {
-    return set_result(static_cast<uint64_t>(
-        ::getpgid(static_cast<pid_t>(cpu.ReadX(0)))));
+    return set_result(
+        static_cast<uint64_t>(::getpgid(static_cast<pid_t>(cpu.ReadX(0)))));
   }
   if (name == "getpgrp") {
     return set_result(static_cast<uint64_t>(::getpgrp()));
@@ -1369,11 +1681,14 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(count);
   }
   if (name == "__readlink_chk") {
-    GuestSyscallDispatcher::Arguments arguments{
-        static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2),
-        0, 0};
-    return dispatch_guest_syscall(
-        guest_syscall_numbers::kReadlinkAt, arguments, true);
+    GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
+                                                cpu.ReadX(0),
+                                                cpu.ReadX(1),
+                                                cpu.ReadX(2),
+                                                0,
+                                                0};
+    return dispatch_guest_syscall(guest_syscall_numbers::kReadlinkAt, arguments,
+                                  true);
   }
   if (name == "sysinfo") {
     constexpr size_t kSysinfoSize = 112;
@@ -1387,16 +1702,14 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
 #if defined(_SC_AVPHYS_PAGES)
     available_pages = ::sysconf(_SC_AVPHYS_PAGES);
 #endif
-    const uint64_t unit =
-        page_size > 0 ? static_cast<uint64_t>(page_size) : 1;
+    const uint64_t unit = page_size > 0 ? static_cast<uint64_t>(page_size) : 1;
     struct timespec uptime {};
     ::clock_gettime(CLOCK_MONOTONIC, &uptime);
     uint64_t total =
         physical_pages > 0 ? static_cast<uint64_t>(physical_pages) * unit : 0;
-    uint64_t available =
-        available_pages > 0
-            ? static_cast<uint64_t>(available_pages) * unit
-            : total;
+    uint64_t available = available_pages > 0
+                             ? static_cast<uint64_t>(available_pages) * unit
+                             : total;
     uint16_t process_count = 1;
 #if defined(__ANDROID__)
     struct ::sysinfo native_info {};
@@ -1423,18 +1736,19 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     std::istringstream lines(meminfo);
     std::string line;
     while (std::getline(lines, line)) {
-      auto read_kib = [&](const char* key, uint64_t* output) {
+      auto read_kib = [&](const char *key, uint64_t *output) {
         const std::string prefix = std::string(key) + ":";
-        if (line.rfind(prefix, 0) != 0) return;
+        if (line.rfind(prefix, 0) != 0)
+          return;
         std::istringstream input(line.substr(prefix.size()));
         uint64_t kib = 0;
-        if (input >> kib) *output = kib * 1024;
+        if (input >> kib)
+          *output = kib * 1024;
       };
       read_kib("MemTotal", &total);
       read_kib("MemAvailable", &available);
     }
-    const uint64_t uptime_seconds =
-        static_cast<uint64_t>(uptime.tv_sec);
+    const uint64_t uptime_seconds = static_cast<uint64_t>(uptime.tv_sec);
     if (!address_space_.WriteU64(cpu.ReadX(0), uptime_seconds) ||
         !address_space_.WriteU64(cpu.ReadX(0) + 32, total) ||
         !address_space_.WriteU64(cpu.ReadX(0) + 40, available) ||
@@ -1450,7 +1764,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     {
       std::lock_guard<std::mutex> lock(environment_mutex_);
       auto value = environment_.find(key);
-      if (value == environment_.end()) return set_result(0);
+      if (value == environment_.end())
+        return set_result(0);
       auto cached = environment_strings_.find(key);
       if (cached != environment_strings_.end()) {
         return set_result(cached->second);
@@ -1462,7 +1777,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       value = environment_[key];
     }
     value_address = AllocateGuestString(value, error);
-    if (value_address == 0) return false;
+    if (value_address == 0)
+      return false;
     {
       std::lock_guard<std::mutex> lock(environment_mutex_);
       environment_strings_[key] = value_address;
@@ -1482,7 +1798,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         environment_strings_.erase(key);
       }
     }
-    if (!RebuildGuestEnvironment(error)) return false;
+    if (!RebuildGuestEnvironment(error))
+      return false;
     return set_result(0);
   }
   if (name == "unsetenv") {
@@ -1492,7 +1809,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       environment_.erase(key);
       environment_strings_.erase(key);
     }
-    if (!RebuildGuestEnvironment(error)) return false;
+    if (!RebuildGuestEnvironment(error))
+      return false;
     return set_result(0);
   }
   if (name == "clearenv") {
@@ -1501,13 +1819,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       environment_.clear();
       environment_strings_.clear();
     }
-    if (!RebuildGuestEnvironment(error)) return false;
+    if (!RebuildGuestEnvironment(error))
+      return false;
     return set_result(0);
   }
   if (name == "__android_log_print") {
     const std::string tag = read_string(cpu.ReadX(1));
     std::string message;
-    if (!format_from_registers(cpu.ReadX(2), 3, &message)) return false;
+    if (!format_from_registers(cpu.ReadX(2), 3, &message))
+      return false;
     return set_result(static_cast<uint64_t>(
         EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message)));
   }
@@ -1529,14 +1849,16 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "__android_log_buf_print") {
     const std::string tag = read_string(cpu.ReadX(2));
     std::string message;
-    if (!format_from_registers(cpu.ReadX(3), 4, &message)) return false;
+    if (!format_from_registers(cpu.ReadX(3), 4, &message))
+      return false;
     return set_result(static_cast<uint64_t>(
         EmitGuestLog(static_cast<int>(cpu.ReadX(1)), tag, message)));
   }
   if (name == "__android_log_assert") {
     const std::string tag = read_string(cpu.ReadX(1));
     std::string message;
-    if (!format_from_registers(cpu.ReadX(2), 3, &message)) return false;
+    if (!format_from_registers(cpu.ReadX(2), 3, &message))
+      return false;
     EmitGuestLog(7, tag, message);
     return raise_guest_abort();
   }
@@ -1546,59 +1868,101 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "syslog") {
     std::string message;
-    if (!format_from_registers(cpu.ReadX(1), 2, &message)) return false;
+    if (!format_from_registers(cpu.ReadX(1), 2, &message))
+      return false;
     const int severity = static_cast<int>(cpu.ReadX(0)) & 0x7;
-    const int android_priority =
-        severity <= 3 ? 6 : severity == 4 ? 5 : severity < 7 ? 4 : 3;
+    const int android_priority = severity <= 3   ? 6
+                                 : severity == 4 ? 5
+                                 : severity < 7  ? 4
+                                                 : 3;
     return set_result(static_cast<uint64_t>(
         EmitGuestLog(android_priority, "GuestSyslog", message)));
   }
-  if (name == "abort") return raise_guest_abort();
+  if (name == "abort")
+    return raise_guest_abort();
   if (name == "jni:GetEnv") {
     const uint64_t out = cpu.ReadX(1);
-    const uint64_t env = current_thread == nullptr
-                             ? guest_jni_env_
-                             : current_thread->jni_env();
+    const uint64_t env =
+        current_thread == nullptr ? guest_jni_env_ : current_thread->jni_env();
     if (out == 0 || !address_space_.WriteU64(out, env)) {
-      if (error != nullptr) *error = "nativevm: JNI GetEnv output fault";
+      if (error != nullptr)
+        *error = "nativevm: JNI GetEnv output fault";
       return false;
     }
     return set_result(0);
   }
-  if (name == "strlen") return set_result(GuestCStringLength(cpu.ReadX(0)));
+  if (name == "strlen")
+    return set_result(GuestCStringLength(cpu.ReadX(0)));
   if (name == "memset" || name == "__memset_chk") {
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t count = cpu.ReadX(2);
     if (!address_space_.IsWritable(destination, count)) {
-      if (error != nullptr) *error = "nativevm: memset memory fault";
+      if (error != nullptr)
+        *error = "nativevm: memset memory fault";
       return false;
     }
-    std::memset(reinterpret_cast<void*>(destination), static_cast<int>(cpu.ReadX(1)), count);
+    std::memset(reinterpret_cast<void *>(destination),
+                static_cast<int>(cpu.ReadX(1)), count);
     return set_result(destination);
   }
   if (name == "memcpy" || name == "__memcpy_chk") {
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t source = cpu.ReadX(1);
     const uint64_t count = cpu.ReadX(2);
+    if (count == 0) {
+      return set_result(destination);
+    }
     if (!address_space_.IsReadable(source, count) ||
         !address_space_.IsWritable(destination, count)) {
-      if (error != nullptr) *error = "nativevm: memcpy memory fault";
+      if (error != nullptr)
+        *error = "nativevm: memcpy memory fault";
       return false;
     }
-    std::memmove(reinterpret_cast<void*>(destination),
-                 reinterpret_cast<const void*>(source), count);
+    std::memmove(reinterpret_cast<void *>(destination),
+                 reinterpret_cast<const void *>(source), count);
+    return set_result(destination);
+  }
+  if (name == "wmemcpy" || name == "wmemmove" || name == "wmemset") {
+    const uint64_t destination = cpu.ReadX(0);
+    const size_t count = static_cast<size_t>(cpu.ReadX(2));
+    if (count > std::numeric_limits<size_t>::max() / sizeof(wchar_t)) {
+      return set_syscall_error(ENOMEM);
+    }
+    const size_t bytes = count * sizeof(wchar_t);
+    if (!address_space_.IsWritable(destination, bytes)) {
+      return set_syscall_error(EFAULT);
+    }
+    if (name == "wmemset") {
+      std::fill_n(reinterpret_cast<wchar_t *>(destination), count,
+                  static_cast<wchar_t>(cpu.ReadX(1)));
+    } else {
+      const uint64_t source = cpu.ReadX(1);
+      if (!address_space_.IsReadable(source, bytes)) {
+        return set_syscall_error(EFAULT);
+      }
+      if (name == "wmemcpy") {
+        std::memcpy(reinterpret_cast<void *>(destination),
+                    reinterpret_cast<const void *>(source), bytes);
+      } else {
+        std::memmove(reinterpret_cast<void *>(destination),
+                     reinterpret_cast<const void *>(source), bytes);
+      }
+    }
     return set_result(destination);
   }
   if (name == "memmove") {
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t source = cpu.ReadX(1);
     const uint64_t count = cpu.ReadX(2);
+    if (count == 0) {
+      return set_result(destination);
+    }
     if (!address_space_.IsReadable(source, count) ||
         !address_space_.IsWritable(destination, count)) {
       if (error != nullptr) {
         const uint64_t return_address = cpu.ReadX(30);
         uint64_t return_offset = return_address;
-        for (const auto& module : modules_) {
+        for (const auto &module : modules_) {
           if (return_address >= module->base() &&
               return_address < module->base() + module->mapped_size()) {
             return_offset = return_address - module->base();
@@ -1621,8 +1985,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       }
       return false;
     }
-    std::memmove(reinterpret_cast<void*>(destination),
-                 reinterpret_cast<const void*>(source), count);
+    std::memmove(reinterpret_cast<void *>(destination),
+                 reinterpret_cast<const void *>(source), count);
     return set_result(destination);
   }
   if (name == "memcmp" || name == "strcmp" || name == "strncmp") {
@@ -1633,11 +1997,12 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       const uint64_t count = cpu.ReadX(2);
       if (!address_space_.IsReadable(left, count) ||
           !address_space_.IsReadable(right, count)) {
-        if (error != nullptr) *error = "nativevm: memcmp memory fault";
+        if (error != nullptr)
+          *error = "nativevm: memcmp memory fault";
         return false;
       }
-      result = std::memcmp(reinterpret_cast<const void*>(left),
-                           reinterpret_cast<const void*>(right), count);
+      result = std::memcmp(reinterpret_cast<const void *>(left),
+                           reinterpret_cast<const void *>(right), count);
     } else {
       const uint64_t limit = name == "strncmp" ? cpu.ReadX(2) : (1u << 20);
       uint64_t index = 0;
@@ -1646,14 +2011,16 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         uint8_t b = 0;
         if (!address_space_.ReadU8(left + index, &a) ||
             !address_space_.ReadU8(right + index, &b)) {
-          if (error != nullptr) *error = "nativevm: strcmp memory fault";
+          if (error != nullptr)
+            *error = "nativevm: strcmp memory fault";
           return false;
         }
         if (a != b) {
           result = static_cast<int>(a) - static_cast<int>(b);
           break;
         }
-        if (a == 0) break;
+        if (a == 0)
+          break;
       }
     }
     return set_result(static_cast<uint64_t>(static_cast<int64_t>(result)));
@@ -1664,8 +2031,10 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     const uint64_t count = cpu.ReadX(2);
     for (uint64_t i = 0; i < count; ++i) {
       uint8_t value = 0;
-      if (!address_space_.ReadU8(address + i, &value)) break;
-      if (value == needle) return set_result(address + i);
+      if (!address_space_.ReadU8(address + i, &value))
+        break;
+      if (value == needle)
+        return set_result(address + i);
     }
     return set_result(0);
   }
@@ -1676,10 +2045,12 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     const uint64_t count = cpu.ReadX(0);
     const uint64_t size = cpu.ReadX(1);
     if (count != 0 && size > std::numeric_limits<uint64_t>::max() / count) {
-      if (error != nullptr) *error = "nativevm: calloc overflow";
+      if (error != nullptr)
+        *error = "nativevm: calloc overflow";
       return false;
     }
-    return set_result(AllocateGuest(static_cast<size_t>(count * size), 16, error));
+    return set_result(
+        AllocateGuest(static_cast<size_t>(count * size), 16, error));
   }
   if (name == "realloc") {
     const uint64_t old_address = cpu.ReadX(0);
@@ -1688,17 +2059,21 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     {
       std::lock_guard<std::mutex> lock(allocation_mutex_);
       auto old = allocations_.find(old_address);
-      if (old != allocations_.end()) old_size = old->second;
+      if (old != allocations_.end())
+        old_size = old->second;
     }
     uint64_t new_address = AllocateGuest(new_size, 16, error);
-    if (new_address == 0) return set_result(0);
+    if (new_address == 0)
+      return set_result(0);
     if (old_size != 0) {
       const uint64_t copy_size = std::min<uint64_t>(old_size, new_size);
       if (copy_size != 0 &&
-          !address_space_.Read(old_address, reinterpret_cast<void*>(new_address),
+          !address_space_.Read(old_address,
+                               reinterpret_cast<void *>(new_address),
                                static_cast<size_t>(copy_size))) {
         ReleaseGuestAllocation(new_address);
-        if (error != nullptr) *error = "nativevm: realloc copy fault";
+        if (error != nullptr)
+          *error = "nativevm: realloc copy fault";
         return false;
       }
       std::string ignored;
@@ -1754,7 +2129,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     }
     std::string host_path = path;
     if (!process_data_root_.empty()) {
-      for (const std::string& data_alias :
+      for (const std::string &data_alias :
            {"/data/data/" + process_package_name_,
             "/data/user/0/" + process_package_name_}) {
         if (path == data_alias) {
@@ -1766,7 +2141,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
           break;
         }
       }
-      for (const std::string& external_prefix :
+      for (const std::string &external_prefix :
            {"/storage/emulated/0/Android/data/" + process_package_name_,
             "/sdcard/Android/data/" + process_package_name_}) {
         if (path == external_prefix) {
@@ -1796,8 +2171,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       const int saved_errno = errno == 0 ? EIO : errno;
 #if defined(__ANDROID__)
       __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
-                          "fopen failed path=%s mode=%s errno=%d",
-                          path.c_str(), mode.c_str(), saved_errno);
+                          "fopen failed path=%s mode=%s errno=%d", path.c_str(),
+                          mode.c_str(), saved_errno);
 #endif
       set_syscall_error(saved_errno);
       return true;
@@ -1806,23 +2181,28 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "fgets") {
     const uint64_t buffer = cpu.ReadX(0);
     const int count = static_cast<int>(cpu.ReadX(1));
-    GuestFileState* file = guest_file(cpu.ReadX(2));
-    if (file == nullptr) return set_result(0);
+    GuestFileState *file = guest_file(cpu.ReadX(2));
+    if (file == nullptr)
+      return set_result(0);
     if (!address_space_.IsWritable(buffer, count)) {
-      if (error != nullptr) *error = "nativevm: fgets memory fault";
+      if (error != nullptr)
+        *error = "nativevm: fgets memory fault";
       return false;
     }
-    if (count <= 0) return set_result(0);
+    if (count <= 0)
+      return set_result(0);
     size_t written = 0;
     while (written + 1 < static_cast<size_t>(count)) {
       char byte = 0;
       if (file->virtual_file) {
-        if (file->offset >= file->bytes.size()) break;
+        if (file->offset >= file->bytes.size())
+          break;
         byte = file->bytes[file->offset++];
       } else if (file->stream != nullptr) {
         const int value = std::fgetc(file->stream);
         if (value == EOF) {
-          if (std::ferror(file->stream) != 0) file->error = true;
+          if (std::ferror(file->stream) != 0)
+            file->error = true;
           break;
         }
         byte = static_cast<char>(value);
@@ -1833,72 +2213,234 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
           errno = errno;
           break;
         }
-        if (read == 0) break;
+        if (read == 0)
+          break;
       }
-      if (!address_space_.WriteU8(buffer + written, static_cast<uint8_t>(byte))) {
-        if (error != nullptr) *error = "nativevm: fgets output fault";
+      if (!address_space_.WriteU8(buffer + written,
+                                  static_cast<uint8_t>(byte))) {
+        if (error != nullptr)
+          *error = "nativevm: fgets output fault";
         return false;
       }
       ++written;
-      if (byte == '\n') break;
+      if (byte == '\n')
+        break;
     }
     if (written == 0) {
       return set_result(0);
     }
     if (!address_space_.WriteU8(buffer + written, 0)) {
-      if (error != nullptr) *error = "nativevm: fgets terminator fault";
+      if (error != nullptr)
+        *error = "nativevm: fgets terminator fault";
       return false;
     }
     return set_result(buffer);
   }
   if (name == "fclose") {
     const uint64_t handle = cpu.ReadX(0);
-    GuestFileState* file = guest_file(handle);
-    if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
+    GuestFileState *file = guest_file(handle);
+    if (file == nullptr)
+      return set_result(static_cast<uint64_t>(-1LL));
     int status = 0;
     if (!file->virtual_file && file->owned) {
-      status = file->close_with_pclose
-                   ? ::pclose(file->stream)
-                   : ::close(file->fd);
+      status =
+          file->close_with_pclose ? ::pclose(file->stream) : ::close(file->fd);
     }
     std::lock_guard<std::mutex> lock(file_mutex_);
     guest_files_.erase(handle);
     return set_result(static_cast<uint64_t>(status));
+  }
+  if (name == "ferror") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return set_result(static_cast<uint64_t>(-1LL));
+    return set_result(file->error || (file->stream != nullptr &&
+                                      std::ferror(file->stream) != 0)
+                          ? 1
+                          : 0);
+  }
+  if (name == "fseek" || name == "rewind") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return set_result(static_cast<uint64_t>(-1LL));
+    const int64_t offset =
+        name == "rewind" ? 0 : static_cast<int64_t>(cpu.ReadX(1));
+    const int origin =
+        name == "rewind" ? SEEK_SET : static_cast<int>(cpu.ReadX(2));
+    int status = -1;
+    if (file->virtual_file) {
+      int64_t position = 0;
+      if (origin == SEEK_SET) {
+        position = offset;
+      } else if (origin == SEEK_CUR) {
+        position = static_cast<int64_t>(file->offset) + offset;
+      } else if (origin == SEEK_END) {
+        position = static_cast<int64_t>(file->bytes.size()) + offset;
+      }
+      if (position >= 0 &&
+          static_cast<uint64_t>(position) <= file->bytes.size()) {
+        file->offset = static_cast<size_t>(position);
+        status = 0;
+      }
+    } else if (file->stream != nullptr) {
+      status = name == "rewind" ? (::rewind(file->stream), 0)
+                                : std::fseek(file->stream,
+                                             static_cast<long>(offset), origin);
+    } else if (file->fd >= 0) {
+      status =
+          ::lseek(file->fd, static_cast<off_t>(offset), origin) < 0 ? -1 : 0;
+    }
+    if (status == 0)
+      file->error = false;
+    return set_result(
+        name == "rewind" ? 0
+                         : static_cast<uint64_t>(static_cast<int64_t>(status)));
+  }
+  if (name == "ftell") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return set_result(static_cast<uint64_t>(-1LL));
+    if (file->virtual_file)
+      return set_result(file->offset);
+    if (file->stream != nullptr) {
+      return set_result(static_cast<uint64_t>(
+          static_cast<int64_t>(std::ftell(file->stream))));
+    }
+    const off_t position =
+        file->fd >= 0 ? ::lseek(file->fd, 0, SEEK_CUR) : static_cast<off_t>(-1);
+    return set_result(static_cast<uint64_t>(position));
+  }
+  if (name == "fscanf") {
+    return set_result(static_cast<uint64_t>(-1LL));
   }
   if (name == "strtol") {
     const std::string text = read_string(cpu.ReadX(0));
     return set_result(static_cast<uint64_t>(
         std::strtol(text.c_str(), nullptr, static_cast<int>(cpu.ReadX(2)))));
   }
+  if (name == "strdup") {
+    const std::string text = read_string(cpu.ReadX(0));
+    return set_result(AllocateGuestString(text, error));
+  }
+  if (name == "strerror") {
+    return set_result(AllocateGuestString(
+        std::strerror(static_cast<int>(cpu.ReadX(0))), error));
+  }
+  if (name == "strcasestr") {
+    const std::string haystack = read_string(cpu.ReadX(0));
+    const std::string needle = read_string(cpu.ReadX(1));
+    auto lower = [](unsigned char value) {
+      return static_cast<char>(
+          value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value);
+    };
+    std::string folded_haystack = haystack;
+    std::string folded_needle = needle;
+    for (char &value : folded_haystack) {
+      value = lower(static_cast<unsigned char>(value));
+    }
+    for (char &value : folded_needle) {
+      value = lower(static_cast<unsigned char>(value));
+    }
+    const size_t found = folded_haystack.find(folded_needle);
+    return set_result(found == std::string::npos
+                          ? 0
+                          : cpu.ReadX(0) + static_cast<uint64_t>(found));
+  }
+  if (name == "strtok") {
+    static thread_local uint64_t next_address = 0;
+    if (cpu.ReadX(0) != 0)
+      next_address = cpu.ReadX(0);
+    if (next_address == 0)
+      return set_result(0);
+    const std::string delimiters = read_string(cpu.ReadX(1));
+    uint64_t start = next_address;
+    uint8_t byte = 0;
+    while (address_space_.ReadU8(start, &byte) && byte != 0 &&
+           delimiters.find(static_cast<char>(byte)) != std::string::npos) {
+      ++start;
+    }
+    if (byte == 0) {
+      next_address = 0;
+      return set_result(0);
+    }
+    uint64_t end = start;
+    while (address_space_.ReadU8(end, &byte) && byte != 0 &&
+           delimiters.find(static_cast<char>(byte)) == std::string::npos) {
+      ++end;
+    }
+    if (byte == 0) {
+      next_address = 0;
+    } else {
+      address_space_.WriteU8(end, 0);
+      next_address = end + 1;
+    }
+    return set_result(start);
+  }
+  if (name == "crc32" || name == "get_crc_table" || name == "inflate" ||
+      name == "inflateEnd" || name == "inflateInit2_") {
+#if defined(__ANDROID__)
+    if (name == "crc32") {
+      return set_result(::crc32(static_cast<uLong>(cpu.ReadX(2)),
+                                reinterpret_cast<const Bytef *>(cpu.ReadX(0)),
+                                static_cast<uInt>(cpu.ReadX(1))));
+    }
+    if (name == "get_crc_table") {
+      if (crc_table_guest_ == 0) {
+        const z_crc_t *table = ::get_crc_table();
+        crc_table_guest_ = AllocateGuest(256 * sizeof(z_crc_t), 8, error);
+        if (crc_table_guest_ == 0 ||
+            !address_space_.Write(crc_table_guest_, table,
+                                  256 * sizeof(z_crc_t))) {
+          return false;
+        }
+      }
+      return set_result(crc_table_guest_);
+    }
+    if (name == "inflateInit2_") {
+      return set_result(static_cast<uint64_t>(
+          ::inflateInit2_(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
+                          static_cast<int>(cpu.ReadX(1)), ZLIB_VERSION,
+                          static_cast<int>(sizeof(z_stream)))));
+    }
+    if (name == "inflateEnd") {
+      return set_result(static_cast<uint64_t>(
+          ::inflateEnd(reinterpret_cast<z_streamp>(cpu.ReadX(0)))));
+    }
+    return set_result(static_cast<uint64_t>(
+        ::inflate(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
+                  static_cast<int>(cpu.ReadX(1)))));
+#else
+    return set_syscall_error(ENOSYS);
+#endif
+  }
   if (name == "fwrite") {
-    GuestFileState* file = guest_file(cpu.ReadX(3));
-    if (file == nullptr) return set_result(0);
+    GuestFileState *file = guest_file(cpu.ReadX(3));
+    if (file == nullptr)
+      return set_result(0);
     if (file->virtual_file || cpu.ReadX(1) == 0) {
       file->error = true;
       return set_result(0);
     }
     const size_t bytes = cpu.ReadX(1) * cpu.ReadX(2);
     if (file->stream != nullptr) {
-      const size_t written = std::fwrite(
-          reinterpret_cast<const void*>(cpu.ReadX(0)), cpu.ReadX(1),
-          cpu.ReadX(2), file->stream);
+      const size_t written =
+          std::fwrite(reinterpret_cast<const void *>(cpu.ReadX(0)),
+                      cpu.ReadX(1), cpu.ReadX(2), file->stream);
       return set_result(written);
     }
-    const ssize_t written = file->fd < 0
-                                ? -1
-                                : ::write(file->fd,
-                                          reinterpret_cast<const void*>(
-                                              cpu.ReadX(0)),
-                                          bytes);
-    return set_result(written < 0 ? 0
-                                  : static_cast<uint64_t>(written) /
-                                        cpu.ReadX(1));
+    const ssize_t written =
+        file->fd < 0
+            ? -1
+            : ::write(file->fd, reinterpret_cast<const void *>(cpu.ReadX(0)),
+                      bytes);
+    return set_result(
+        written < 0 ? 0 : static_cast<uint64_t>(written) / cpu.ReadX(1));
   }
   if (name == "fread" || name == "__fread_chk") {
     const uint64_t buffer = cpu.ReadX(0);
     const uint64_t size = cpu.ReadX(1);
     const uint64_t count = cpu.ReadX(2);
-    GuestFileState* file = guest_file(cpu.ReadX(3));
+    GuestFileState *file = guest_file(cpu.ReadX(3));
     const uint64_t buffer_capacity =
         name == "__fread_chk" ? cpu.ReadX(4) : UINT64_MAX;
     if (file == nullptr || (size != 0 && count > (1u << 20) / size) ||
@@ -1907,30 +2449,28 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
             buffer, std::min<uint64_t>(size * count, buffer_capacity))) {
       return set_result(0);
     }
-    if (size == 0 || count == 0) return set_result(0);
-    const size_t requested =
-        std::min<uint64_t>(size * count, buffer_capacity);
+    if (size == 0 || count == 0)
+      return set_result(0);
+    const size_t requested = std::min<uint64_t>(size * count, buffer_capacity);
     size_t read = 0;
     if (file->virtual_file) {
-      const size_t available = file->bytes.size() - std::min(
-          file->offset, file->bytes.size());
+      const size_t available =
+          file->bytes.size() - std::min(file->offset, file->bytes.size());
       read = std::min(requested, available);
-      if (read != 0 &&
-          !address_space_.Write(buffer, file->bytes.data() + file->offset,
-                                read)) {
+      if (read != 0 && !address_space_.Write(
+                           buffer, file->bytes.data() + file->offset, read)) {
         return set_result(0);
       }
       file->offset += read;
     } else if (file->stream != nullptr) {
-      const size_t elements =
-          std::fread(reinterpret_cast<void*>(buffer), size, count,
-                     file->stream);
+      const size_t elements = std::fread(reinterpret_cast<void *>(buffer), size,
+                                         count, file->stream);
       read = elements * size;
       file->error = std::ferror(file->stream) != 0;
     } else {
       errno = 0;
       const ssize_t result =
-          ::read(file->fd, reinterpret_cast<void*>(buffer), requested);
+          ::read(file->fd, reinterpret_cast<void *>(buffer), requested);
       if (result < 0) {
         file->error = true;
       } else {
@@ -1948,31 +2488,31 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(read / size);
   }
   if (name == "fputc") {
-    GuestFileState* file = guest_file(cpu.ReadX(1));
-    if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
+    GuestFileState *file = guest_file(cpu.ReadX(1));
+    if (file == nullptr)
+      return set_result(static_cast<uint64_t>(-1LL));
     if (file->virtual_file) {
       file->error = true;
       return set_result(static_cast<uint64_t>(-1LL));
     }
     const unsigned char byte = static_cast<unsigned char>(cpu.ReadX(0));
-    const int result =
-        file->stream != nullptr ? std::fputc(byte, file->stream)
-                                : ::write(file->fd, &byte, 1);
+    const int result = file->stream != nullptr ? std::fputc(byte, file->stream)
+                                               : ::write(file->fd, &byte, 1);
     return set_result(result < 0 ? static_cast<uint64_t>(-1LL)
                                  : static_cast<uint64_t>(byte));
   }
   if (name == "fputs") {
-    GuestFileState* file = guest_file(cpu.ReadX(1));
+    GuestFileState *file = guest_file(cpu.ReadX(1));
     const std::string value = read_string(cpu.ReadX(0));
-    if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
+    if (file == nullptr)
+      return set_result(static_cast<uint64_t>(-1LL));
     if (file->virtual_file) {
       file->error = true;
       return set_result(static_cast<uint64_t>(-1LL));
     }
     const ssize_t written =
         file->stream != nullptr
-            ? static_cast<ssize_t>(
-                  std::fputs(value.c_str(), file->stream)) < 0
+            ? static_cast<ssize_t>(std::fputs(value.c_str(), file->stream)) < 0
                   ? -1
                   : static_cast<ssize_t>(value.size())
             : ::write(file->fd, value.data(), value.size());
@@ -1984,16 +2524,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     if (address != 0 && guest_file(address) == nullptr) {
       return set_result(static_cast<uint64_t>(-1LL));
     }
-    GuestFileState* file = address == 0 ? nullptr : guest_file(address);
-    return set_result(
-        file != nullptr && file->stream != nullptr
-            ? static_cast<uint64_t>(std::fflush(file->stream))
-            : 0);
+    GuestFileState *file = address == 0 ? nullptr : guest_file(address);
+    return set_result(file != nullptr && file->stream != nullptr
+                          ? static_cast<uint64_t>(std::fflush(file->stream))
+                          : 0);
   }
   if (name == "popen") {
     const std::string command = read_string(cpu.ReadX(0));
     const std::string mode = read_string(cpu.ReadX(1));
-    FILE* stream = ::popen(command.c_str(), mode.c_str());
+    FILE *stream = ::popen(command.c_str(), mode.c_str());
     if (stream == nullptr) {
       set_syscall_error(errno == 0 ? EIO : errno);
       return true;
@@ -2009,7 +2548,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "pclose") {
     const uint64_t handle = cpu.ReadX(0);
-    GuestFileState* file = guest_file(handle);
+    GuestFileState *file = guest_file(handle);
     if (file == nullptr || file->stream == nullptr) {
       return set_result(static_cast<uint64_t>(-1LL));
     }
@@ -2072,9 +2611,11 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "fprintf") {
     std::string formatted;
-    if (!format_from_registers(cpu.ReadX(1), 2, &formatted)) return false;
-    GuestFileState* file = guest_file(cpu.ReadX(0));
-    if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
+    if (!format_from_registers(cpu.ReadX(1), 2, &formatted))
+      return false;
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return set_result(static_cast<uint64_t>(-1LL));
     if (file->virtual_file || file->fd < 0) {
       return set_result(static_cast<uint64_t>(-1LL));
     }
@@ -2085,11 +2626,13 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "dprintf") {
     std::string formatted;
-    if (!format_from_registers(cpu.ReadX(1), 2, &formatted)) return false;
+    if (!format_from_registers(cpu.ReadX(1), 2, &formatted))
+      return false;
     GuestSyscallDispatcher::Arguments arguments{
         cpu.ReadX(0), 0, formatted.size(), 0, 0, 0};
     const uint64_t scratch = AllocateGuest(formatted.size() + 1, 16, error);
-    if (scratch == 0) return false;
+    if (scratch == 0)
+      return false;
     address_space_.Write(scratch, formatted.c_str(), formatted.size() + 1);
     arguments[1] = scratch;
     return dispatch_guest_syscall(guest_syscall_numbers::kWrite, arguments,
@@ -2100,8 +2643,9 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     if (!format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted)) {
       return false;
     }
-    GuestFileState* file = guest_file(cpu.ReadX(0));
-    if (file == nullptr) return set_result(static_cast<uint64_t>(-1LL));
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return set_result(static_cast<uint64_t>(-1LL));
     if (file->virtual_file || file->fd < 0) {
       return set_result(static_cast<uint64_t>(-1LL));
     }
@@ -2116,7 +2660,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       return false;
     }
     const uint64_t output_address = cpu.ReadX(0);
-    if (output_address == 0) return set_syscall_error(EFAULT);
+    if (output_address == 0)
+      return set_syscall_error(EFAULT);
     const uint64_t output = AllocateGuest(formatted.size() + 1, 16, error);
     if (output == 0) {
       return set_syscall_error(ENOMEM);
@@ -2140,10 +2685,12 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     {
       std::lock_guard<std::mutex> lock(pthread_key_mutex_);
       key = next_pthread_key_++;
-      if (destructor != 0) pthread_key_destructors_[key] = destructor;
+      if (destructor != 0)
+        pthread_key_destructors_[key] = destructor;
     }
     if (!address_space_.WriteU32(key_out, key)) {
-      if (error != nullptr) *error = "nativevm: pthread key output fault";
+      if (error != nullptr)
+        *error = "nativevm: pthread key output fault";
       return false;
     }
     return set_result(0);
@@ -2163,8 +2710,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         current_thread, static_cast<uint32_t>(cpu.ReadX(0))));
   }
   if (name == "pthread_once") {
-    return set_result(static_cast<uint64_t>(threads_->Once(
-        cpu.ReadX(0), cpu.ReadX(1), current_thread, error)));
+    return set_result(static_cast<uint64_t>(
+        threads_->Once(cpu.ReadX(0), cpu.ReadX(1), current_thread, error)));
   }
   if (name == "pthread_attr_init") {
     return set_result(
@@ -2178,8 +2725,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     int state = 0;
     const int status = threads_->ThreadAttrGetDetachState(cpu.ReadX(0), &state);
     return status == 0
-               ? set_result(address_space_.WriteU32(cpu.ReadX(1), state) ? 0
-                                                                         : EFAULT)
+               ? set_result(
+                     address_space_.WriteU32(cpu.ReadX(1), state) ? 0 : EFAULT)
                : set_result(static_cast<uint64_t>(status));
   }
   if (name == "pthread_attr_setdetachstate") {
@@ -2190,20 +2737,20 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     uint64_t size = 0;
     const int status = threads_->ThreadAttrGetStackSize(cpu.ReadX(0), &size);
     return status == 0
-               ? set_result(address_space_.WriteU64(cpu.ReadX(1), size) ? 0
-                                                                        : EFAULT)
+               ? set_result(
+                     address_space_.WriteU64(cpu.ReadX(1), size) ? 0 : EFAULT)
                : set_result(static_cast<uint64_t>(status));
   }
   if (name == "pthread_attr_setstacksize") {
-    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetStackSize(
-        cpu.ReadX(0), cpu.ReadX(1))));
+    return set_result(static_cast<uint64_t>(
+        threads_->ThreadAttrSetStackSize(cpu.ReadX(0), cpu.ReadX(1))));
   }
   if (name == "pthread_attr_getstack") {
     uint64_t base = 0;
     uint64_t size = 0;
-    const int status =
-        threads_->ThreadAttrGetStack(cpu.ReadX(0), &base, &size);
-    if (status != 0) return set_result(static_cast<uint64_t>(status));
+    const int status = threads_->ThreadAttrGetStack(cpu.ReadX(0), &base, &size);
+    if (status != 0)
+      return set_result(static_cast<uint64_t>(status));
     if (!address_space_.WriteU64(cpu.ReadX(1), base) ||
         !address_space_.WriteU64(cpu.ReadX(2), size)) {
       return set_result(static_cast<uint64_t>(EFAULT));
@@ -2218,22 +2765,21 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     uint64_t size = 0;
     const int status = threads_->ThreadAttrGetGuardSize(cpu.ReadX(0), &size);
     return status == 0
-               ? set_result(address_space_.WriteU64(cpu.ReadX(1), size) ? 0
-                                                                        : EFAULT)
+               ? set_result(
+                     address_space_.WriteU64(cpu.ReadX(1), size) ? 0 : EFAULT)
                : set_result(static_cast<uint64_t>(status));
   }
   if (name == "pthread_attr_setguardsize") {
-    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetGuardSize(
-        cpu.ReadX(0), cpu.ReadX(1))));
+    return set_result(static_cast<uint64_t>(
+        threads_->ThreadAttrSetGuardSize(cpu.ReadX(0), cpu.ReadX(1))));
   }
   if (name == "pthread_attr_getschedpolicy") {
     int policy = 0;
     const int status =
         threads_->ThreadAttrGetSchedPolicy(cpu.ReadX(0), &policy);
     return status == 0
-               ? set_result(address_space_.WriteU32(cpu.ReadX(1), policy)
-                                ? 0
-                                : EFAULT)
+               ? set_result(
+                     address_space_.WriteU32(cpu.ReadX(1), policy) ? 0 : EFAULT)
                : set_result(static_cast<uint64_t>(status));
   }
   if (name == "pthread_attr_setschedpolicy") {
@@ -2255,8 +2801,9 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     if (!address_space_.ReadU32(cpu.ReadX(1), &priority)) {
       return set_result(static_cast<uint64_t>(EFAULT));
     }
-    return set_result(static_cast<uint64_t>(threads_->ThreadAttrSetSchedPriority(
-        cpu.ReadX(0), static_cast<int>(priority))));
+    return set_result(
+        static_cast<uint64_t>(threads_->ThreadAttrSetSchedPriority(
+            cpu.ReadX(0), static_cast<int>(priority))));
   }
   if (name == "pthread_attr_getinheritsched") {
     int inherit = 0;
@@ -2276,9 +2823,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     int scope = 0;
     const int status = threads_->ThreadAttrGetScope(cpu.ReadX(0), &scope);
     return status == 0
-               ? set_result(address_space_.WriteU32(cpu.ReadX(1), scope)
-                                ? 0
-                                : EFAULT)
+               ? set_result(
+                     address_space_.WriteU32(cpu.ReadX(1), scope) ? 0 : EFAULT)
                : set_result(static_cast<uint64_t>(status));
   }
   if (name == "pthread_attr_setscope") {
@@ -2295,8 +2841,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "pthread_mutexattr_gettype") {
     int type = 0;
-    const int status =
-        threads_->MutexAttrGetType(cpu.ReadX(0), &type);
+    const int status = threads_->MutexAttrGetType(cpu.ReadX(0), &type);
     if (status == 0 && !address_space_.WriteU32(cpu.ReadX(1), type)) {
       return set_result(static_cast<uint64_t>(EFAULT));
     }
@@ -2308,8 +2853,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "pthread_mutexattr_getpshared") {
     int pshared = 0;
-    const int status =
-        threads_->MutexAttrGetPshared(cpu.ReadX(0), &pshared);
+    const int status = threads_->MutexAttrGetPshared(cpu.ReadX(0), &pshared);
     if (status == 0 && !address_space_.WriteU32(cpu.ReadX(1), pshared)) {
       return set_result(static_cast<uint64_t>(EFAULT));
     }
@@ -2321,8 +2865,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "pthread_mutexattr_getprotocol") {
     int protocol = 0;
-    const int status =
-        threads_->MutexAttrGetProtocol(cpu.ReadX(0), &protocol);
+    const int status = threads_->MutexAttrGetProtocol(cpu.ReadX(0), &protocol);
     if (status == 0 && !address_space_.WriteU32(cpu.ReadX(1), protocol)) {
       return set_result(static_cast<uint64_t>(EFAULT));
     }
@@ -2348,8 +2891,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         threads_->MutexInit(cpu.ReadX(0), type, false, protocol)));
   }
   if (name == "pthread_mutex_destroy") {
-    return set_result(static_cast<uint64_t>(
-        threads_->MutexDestroy(cpu.ReadX(0))));
+    return set_result(
+        static_cast<uint64_t>(threads_->MutexDestroy(cpu.ReadX(0))));
   }
   if (name == "pthread_mutex_lock") {
     return set_cancelable_result(
@@ -2364,15 +2907,14 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         cpu.ReadX(0), current_thread, read_deadline(cpu.ReadX(1))));
   }
   if (name == "pthread_mutex_timedlock_monotonic_np") {
-    return set_cancelable_result(threads_->MutexTimedLock(
-        cpu.ReadX(0), current_thread,
-        read_deadline_for_clock(cpu.ReadX(1), 1)));
+    return set_cancelable_result(
+        threads_->MutexTimedLock(cpu.ReadX(0), current_thread,
+                                 read_deadline_for_clock(cpu.ReadX(1), 1)));
   }
   if (name == "pthread_mutex_clocklock") {
     return set_cancelable_result(threads_->MutexTimedLock(
         cpu.ReadX(0), current_thread,
-        read_deadline_for_clock(
-            cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
+        read_deadline_for_clock(cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
   }
   if (name == "pthread_mutex_unlock") {
     return set_result(static_cast<uint64_t>(
@@ -2387,8 +2929,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         static_cast<uint64_t>(threads_->CondInit(cpu.ReadX(0), clock_id)));
   }
   if (name == "pthread_cond_destroy") {
-    return set_result(static_cast<uint64_t>(
-        threads_->CondDestroy(cpu.ReadX(0))));
+    return set_result(
+        static_cast<uint64_t>(threads_->CondDestroy(cpu.ReadX(0))));
   }
   if (name == "pthread_condattr_init") {
     return set_result(
@@ -2436,31 +2978,30 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         read_deadline_for_clock(cpu.ReadX(2), clock_id)));
   }
   if (name == "pthread_cond_timedwait_monotonic_np") {
-    return set_cancelable_result(threads_->CondTimedWait(
-        cpu.ReadX(0), cpu.ReadX(1), current_thread,
-        read_deadline_for_clock(cpu.ReadX(2), 1)));
+    return set_cancelable_result(
+        threads_->CondTimedWait(cpu.ReadX(0), cpu.ReadX(1), current_thread,
+                                read_deadline_for_clock(cpu.ReadX(2), 1)));
   }
   if (name == "pthread_cond_clockwait") {
     return set_cancelable_result(threads_->CondTimedWait(
         cpu.ReadX(0), cpu.ReadX(1), current_thread,
-        read_deadline_for_clock(
-            cpu.ReadX(3), static_cast<int>(cpu.ReadX(2)))));
+        read_deadline_for_clock(cpu.ReadX(3), static_cast<int>(cpu.ReadX(2)))));
   }
   if (name == "pthread_cond_signal") {
-    return set_result(static_cast<uint64_t>(
-        threads_->CondSignal(cpu.ReadX(0))));
+    return set_result(
+        static_cast<uint64_t>(threads_->CondSignal(cpu.ReadX(0))));
   }
   if (name == "pthread_cond_broadcast") {
-    return set_result(static_cast<uint64_t>(
-        threads_->CondBroadcast(cpu.ReadX(0))));
+    return set_result(
+        static_cast<uint64_t>(threads_->CondBroadcast(cpu.ReadX(0))));
   }
   if (name == "pthread_rwlock_init") {
-    return set_result(static_cast<uint64_t>(
-        threads_->RwLockInit(cpu.ReadX(0))));
+    return set_result(
+        static_cast<uint64_t>(threads_->RwLockInit(cpu.ReadX(0))));
   }
   if (name == "pthread_rwlock_destroy") {
-    return set_result(static_cast<uint64_t>(
-        threads_->RwLockDestroy(cpu.ReadX(0))));
+    return set_result(
+        static_cast<uint64_t>(threads_->RwLockDestroy(cpu.ReadX(0))));
   }
   if (name == "pthread_rwlock_rdlock") {
     return set_cancelable_result(
@@ -2478,8 +3019,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "pthread_rwlock_clockrdlock") {
     return set_cancelable_result(threads_->RwLockTimedReadLock(
         cpu.ReadX(0), current_thread,
-        read_deadline_for_clock(
-            cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
+        read_deadline_for_clock(cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
   }
   if (name == "pthread_rwlock_tryrdlock") {
     return set_result(static_cast<uint64_t>(
@@ -2501,8 +3041,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "pthread_rwlock_clockwrlock") {
     return set_cancelable_result(threads_->RwLockTimedWriteLock(
         cpu.ReadX(0), current_thread,
-        read_deadline_for_clock(
-            cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
+        read_deadline_for_clock(cpu.ReadX(2), static_cast<int>(cpu.ReadX(1)))));
   }
   if (name == "pthread_rwlock_trywrlock") {
     return set_result(static_cast<uint64_t>(
@@ -2522,8 +3061,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "pthread_rwlockattr_getpshared") {
     int pshared = 0;
-    const int status =
-        threads_->RwLockAttrGetPshared(cpu.ReadX(0), &pshared);
+    const int status = threads_->RwLockAttrGetPshared(cpu.ReadX(0), &pshared);
     return status == 0
                ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
                                 ? 0
@@ -2551,8 +3089,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(2)))));
   }
   if (name == "pthread_barrier_destroy") {
-    return set_result(static_cast<uint64_t>(
-        threads_->BarrierDestroy(cpu.ReadX(0))));
+    return set_result(
+        static_cast<uint64_t>(threads_->BarrierDestroy(cpu.ReadX(0))));
   }
   if (name == "pthread_barrier_wait") {
     return set_cancelable_result(
@@ -2568,8 +3106,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   }
   if (name == "pthread_barrierattr_getpshared") {
     int pshared = 0;
-    const int status =
-        threads_->BarrierAttrGetPshared(cpu.ReadX(0), &pshared);
+    const int status = threads_->BarrierAttrGetPshared(cpu.ReadX(0), &pshared);
     return status == 0
                ? set_result(address_space_.WriteU32(cpu.ReadX(1), pshared)
                                 ? 0
@@ -2581,16 +3118,14 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
   }
   if (name == "pthread_spin_init") {
-    return set_result(
-        static_cast<uint64_t>(threads_->SpinInit(cpu.ReadX(0))));
+    return set_result(static_cast<uint64_t>(threads_->SpinInit(cpu.ReadX(0))));
   }
   if (name == "pthread_spin_destroy") {
     return set_result(
         static_cast<uint64_t>(threads_->SpinDestroy(cpu.ReadX(0))));
   }
   if (name == "pthread_spin_lock") {
-    return set_result(
-        static_cast<uint64_t>(threads_->SpinLock(cpu.ReadX(0))));
+    return set_result(static_cast<uint64_t>(threads_->SpinLock(cpu.ReadX(0))));
   }
   if (name == "pthread_spin_trylock") {
     return set_result(
@@ -2617,12 +3152,14 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         timeout != 0));
   }
   if (name == "__futex_wake") {
-    if (cpu.ReadX(0) == 0) return set_negative_result(EINVAL);
+    if (cpu.ReadX(0) == 0)
+      return set_negative_result(EINVAL);
     return set_result(static_cast<uint64_t>(threads_->FutexWake(
         cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(1)))));
   }
   if (name == "__futex_wake_ex") {
-    if (cpu.ReadX(0) == 0) return set_negative_result(EINVAL);
+    if (cpu.ReadX(0) == 0)
+      return set_negative_result(EINVAL);
     return set_result(static_cast<uint64_t>(threads_->FutexWake(
         cpu.ReadX(0), static_cast<unsigned>(cpu.ReadX(2)))));
   }
@@ -2637,6 +3174,144 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "getpagesize") {
     return set_result(syscalls_->guest_page_size());
   }
+#if defined(__ANDROID__)
+  if (name == "ALooper_prepare") {
+    return set_result(reinterpret_cast<uint64_t>(
+        ALooper_prepare(static_cast<int>(cpu.ReadX(0)))));
+  }
+  if (name == "ALooper_acquire") {
+    ALooper_acquire(reinterpret_cast<ALooper *>(cpu.ReadX(0)));
+    return set_result(0);
+  }
+  if (name == "ALooper_release") {
+    ALooper_release(reinterpret_cast<ALooper *>(cpu.ReadX(0)));
+    return set_result(0);
+  }
+  if (name == "ALooper_addFd") {
+    return set_result(static_cast<uint64_t>(ALooper_addFd(
+        reinterpret_cast<ALooper *>(cpu.ReadX(0)),
+        static_cast<int>(cpu.ReadX(1)), static_cast<int>(cpu.ReadX(2)),
+        static_cast<int>(cpu.ReadX(3)),
+        reinterpret_cast<ALooper_callbackFunc>(cpu.ReadX(4)),
+        reinterpret_cast<void *>(cpu.ReadX(5)))));
+  }
+  if (name == "ALooper_removeFd") {
+    return set_result(static_cast<uint64_t>(
+        ALooper_removeFd(reinterpret_cast<ALooper *>(cpu.ReadX(0)),
+                         static_cast<int>(cpu.ReadX(1)))));
+  }
+  if (name == "android_fdsan_exchange_owner_tag") {
+    if (android_fdsan_exchange_owner_tag != nullptr) {
+      android_fdsan_exchange_owner_tag(static_cast<int>(cpu.ReadX(0)),
+                                       cpu.ReadX(1), cpu.ReadX(2));
+    }
+    return set_result(0);
+  }
+  if (name == "__ctype_get_mb_cur_max") {
+    return set_result(__ctype_get_mb_cur_max());
+  }
+  if (name == "__FD_SET_chk" || name == "__FD_CLR_chk" ||
+      name == "__FD_ISSET_chk") {
+    const int fd = static_cast<int>(cpu.ReadX(0));
+    const uint64_t set = cpu.ReadX(1);
+    const size_t set_size = static_cast<size_t>(cpu.ReadX(2));
+    if (fd < 0 || static_cast<size_t>(fd) >= set_size * 8 ||
+        (name == "__FD_ISSET_chk"
+             ? !address_space_.IsReadable(set, set_size)
+             : !address_space_.IsWritable(set, set_size))) {
+      return set_syscall_error(EINVAL);
+    }
+    uint8_t byte = 0;
+    if (!address_space_.ReadU8(set + static_cast<size_t>(fd) / 8, &byte)) {
+      return set_syscall_error(EFAULT);
+    }
+    const uint8_t mask = static_cast<uint8_t>(1u << (fd & 7));
+    if (name == "__FD_ISSET_chk")
+      return set_result((byte & mask) != 0);
+    const uint8_t value = name == "__FD_SET_chk"
+                              ? static_cast<uint8_t>(byte | mask)
+                              : static_cast<uint8_t>(byte & ~mask);
+    return address_space_.WriteU8(set + static_cast<size_t>(fd) / 8, value)
+               ? set_result(0)
+               : set_syscall_error(EFAULT);
+  }
+#endif
+  if (name == "sleep") {
+    return set_result(::sleep(static_cast<unsigned int>(cpu.ReadX(0))));
+  }
+  if (name == "srandom") {
+    ::srandom(static_cast<unsigned int>(cpu.ReadX(0)));
+    return set_result(0);
+  }
+  if (name == "random") {
+    return set_result(static_cast<uint32_t>(::random()));
+  }
+  if (name == "time") {
+    const time_t value = ::time(nullptr);
+    if (cpu.ReadX(0) != 0) {
+      address_space_.WriteU64(cpu.ReadX(0), static_cast<uint64_t>(value));
+    }
+    return set_result(static_cast<uint64_t>(value));
+  }
+  if (name == "localtime") {
+    const time_t value = static_cast<time_t>(cpu.ReadX(0));
+    struct tm host {};
+    if (::localtime_r(&value, &host) == nullptr)
+      return set_result(0);
+    const uint64_t output = AllocateGuest(56, 8, error);
+    if (output == 0)
+      return false;
+    address_space_.WriteU32(output, static_cast<uint32_t>(host.tm_sec));
+    address_space_.WriteU32(output + 4, static_cast<uint32_t>(host.tm_min));
+    address_space_.WriteU32(output + 8, static_cast<uint32_t>(host.tm_hour));
+    address_space_.WriteU32(output + 12, static_cast<uint32_t>(host.tm_mday));
+    address_space_.WriteU32(output + 16, static_cast<uint32_t>(host.tm_mon));
+    address_space_.WriteU32(output + 20, static_cast<uint32_t>(host.tm_year));
+    address_space_.WriteU32(output + 24, static_cast<uint32_t>(host.tm_wday));
+    address_space_.WriteU32(output + 28, static_cast<uint32_t>(host.tm_yday));
+    address_space_.WriteU32(output + 32, static_cast<uint32_t>(host.tm_isdst));
+    address_space_.WriteU64(output + 40, 0);
+    address_space_.WriteU64(output + 48, 0);
+    return set_result(output);
+  }
+  if (name == "strftime") {
+    const uint64_t output = cpu.ReadX(0);
+    const size_t capacity = static_cast<size_t>(cpu.ReadX(1));
+    const std::string format = read_string(cpu.ReadX(2));
+    struct tm guest_tm {};
+    uint32_t field = 0;
+    address_space_.ReadU32(cpu.ReadX(3), &field);
+    guest_tm.tm_sec = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 4, &field);
+    guest_tm.tm_min = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 8, &field);
+    guest_tm.tm_hour = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 12, &field);
+    guest_tm.tm_mday = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 16, &field);
+    guest_tm.tm_mon = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 20, &field);
+    guest_tm.tm_year = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 24, &field);
+    guest_tm.tm_wday = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 28, &field);
+    guest_tm.tm_yday = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 32, &field);
+    guest_tm.tm_isdst = static_cast<int>(field);
+    std::vector<char> buffer(capacity + 1, '\0');
+    const size_t result =
+        capacity == 0
+            ? 0
+            : std::strftime(buffer.data(), capacity, format.c_str(), &guest_tm);
+    if (result != 0 &&
+        !address_space_.Write(output, buffer.data(), result + 1)) {
+      return set_result(0);
+    }
+    return set_result(result);
+  }
+  if (name == "setjmp") {
+    return set_result(0);
+  }
   if (name == "sysconf") {
     constexpr uint64_t kScProcessorsConf = 96;
     constexpr uint64_t kScProcessorsOnline = 97;
@@ -2644,15 +3319,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     constexpr uint64_t kScPhysicalPages = 98;
     constexpr uint64_t kScAvailablePages = 99;
     const uint64_t key = cpu.ReadX(0);
-    if (key == kScPageSize) return set_result(syscalls_->guest_page_size());
+    if (key == kScPageSize)
+      return set_result(syscalls_->guest_page_size());
     if (key == kScProcessorsConf || key == kScProcessorsOnline) {
       return set_result(std::max(1u, std::thread::hardware_concurrency()));
     }
     if (key == kScPhysicalPages || key == kScAvailablePages) {
 #if defined(_SC_AVPHYS_PAGES)
-      const long pages =
-          ::sysconf(key == kScPhysicalPages ? _SC_PHYS_PAGES
-                                           : _SC_AVPHYS_PAGES);
+      const long pages = ::sysconf(key == kScPhysicalPages ? _SC_PHYS_PAGES
+                                                           : _SC_AVPHYS_PAGES);
 #else
       const long pages =
           key == kScPhysicalPages ? ::sysconf(_SC_PHYS_PAGES) : -1;
@@ -2662,18 +3337,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_syscall_error(EINVAL);
   }
   if (name == "read" || name == "__read_chk" || name == "write" ||
-      name == "__write_chk" ||
-      name == "close" ||
-      name == "lseek" || name == "pread" || name == "pwrite" ||
-      name == "fstat" || name == "mmap" || name == "mmap64" ||
-      name == "munmap" || name == "mprotect" || name == "msync" ||
-      name == "fcntl" ||
-      name == "dup" || name == "pipe" || name == "pipe2" ||
+      name == "__write_chk" || name == "close" || name == "lseek" ||
+      name == "pread" || name == "pwrite" || name == "fstat" ||
+      name == "mmap" || name == "mmap64" || name == "munmap" ||
+      name == "mprotect" || name == "msync" || name == "fcntl" ||
+      name == "ioctl" || name == "dup" || name == "pipe" || name == "pipe2" ||
       name == "socket" || name == "socketpair" || name == "shutdown" ||
       name == "clock_gettime" || name == "getrandom" ||
-      name == "gettimeofday" || name == "nanosleep" ||
-      name == "memfd_create" || name == "ftruncate" ||
-      name == "sched_yield" || name == "uname" ||
+      name == "gettimeofday" || name == "nanosleep" || name == "memfd_create" ||
+      name == "ftruncate" || name == "sched_yield" || name == "uname" ||
       name == "getppid" || name == "getuid" || name == "geteuid" ||
       name == "getgid" || name == "getegid" || name == "prctl" ||
       name == "ptrace") {
@@ -2688,57 +3360,104 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     if (name == "write" || name == "__write_chk") {
       number = guest_syscall_numbers::kWrite;
     }
-    if (name == "close") number = guest_syscall_numbers::kClose;
-    if (name == "lseek") number = guest_syscall_numbers::kLseek;
-    if (name == "pread") number = guest_syscall_numbers::kPread;
-    if (name == "pwrite") number = guest_syscall_numbers::kPwrite;
-    if (name == "fstat") number = guest_syscall_numbers::kFstat;
+    if (name == "close")
+      number = guest_syscall_numbers::kClose;
+    if (name == "lseek")
+      number = guest_syscall_numbers::kLseek;
+    if (name == "pread")
+      number = guest_syscall_numbers::kPread;
+    if (name == "pwrite")
+      number = guest_syscall_numbers::kPwrite;
+    if (name == "fstat")
+      number = guest_syscall_numbers::kFstat;
     if (name == "mmap" || name == "mmap64") {
       number = guest_syscall_numbers::kMmap;
     }
-    if (name == "munmap") number = guest_syscall_numbers::kMunmap;
-    if (name == "mprotect") number = guest_syscall_numbers::kMprotect;
-    if (name == "msync") number = guest_syscall_numbers::kMsync;
-    if (name == "fcntl") number = guest_syscall_numbers::kFcntl;
-    if (name == "dup") number = guest_syscall_numbers::kDup;
+    if (name == "munmap")
+      number = guest_syscall_numbers::kMunmap;
+    if (name == "mprotect")
+      number = guest_syscall_numbers::kMprotect;
+    if (name == "msync")
+      number = guest_syscall_numbers::kMsync;
+    if (name == "fcntl")
+      number = guest_syscall_numbers::kFcntl;
+    if (name == "ioctl")
+      number = guest_syscall_numbers::kIoctl;
+    if (name == "dup")
+      number = guest_syscall_numbers::kDup;
     if (name == "pipe" || name == "pipe2") {
       number = guest_syscall_numbers::kPipe2;
-      if (name == "pipe") arguments[1] = 0;
+      if (name == "pipe")
+        arguments[1] = 0;
     }
-    if (name == "socket") number = guest_syscall_numbers::kSocket;
+    if (name == "socket")
+      number = guest_syscall_numbers::kSocket;
     if (name == "socketpair") {
       number = guest_syscall_numbers::kSocketPair;
     }
-    if (name == "shutdown") number = guest_syscall_numbers::kShutdown;
+    if (name == "shutdown")
+      number = guest_syscall_numbers::kShutdown;
     if (name == "clock_gettime") {
       number = guest_syscall_numbers::kClockGettime;
     }
     if (name == "gettimeofday") {
       number = guest_syscall_numbers::kGettimeofday;
     }
-    if (name == "nanosleep") number = guest_syscall_numbers::kNanosleep;
-    if (name == "getrandom") number = guest_syscall_numbers::kGetrandom;
+    if (name == "nanosleep")
+      number = guest_syscall_numbers::kNanosleep;
+    if (name == "getrandom")
+      number = guest_syscall_numbers::kGetrandom;
     if (name == "memfd_create") {
       number = guest_syscall_numbers::kMemfdCreate;
     }
-    if (name == "ftruncate") number = guest_syscall_numbers::kFtruncate;
-    if (name == "sched_yield") number = guest_syscall_numbers::kSchedYield;
-    if (name == "uname") number = guest_syscall_numbers::kUname;
-    if (name == "getppid") number = guest_syscall_numbers::kGetppid;
-    if (name == "getuid") number = guest_syscall_numbers::kGetuid;
-    if (name == "geteuid") number = guest_syscall_numbers::kGeteuid;
-    if (name == "getgid") number = guest_syscall_numbers::kGetgid;
-    if (name == "getegid") number = guest_syscall_numbers::kGetegid;
-    if (name == "prctl") number = guest_syscall_numbers::kPrctl;
-    if (name == "ptrace") number = guest_syscall_numbers::kPtrace;
+    if (name == "ftruncate")
+      number = guest_syscall_numbers::kFtruncate;
+    if (name == "sched_yield")
+      number = guest_syscall_numbers::kSchedYield;
+    if (name == "uname")
+      number = guest_syscall_numbers::kUname;
+    if (name == "getppid")
+      number = guest_syscall_numbers::kGetppid;
+    if (name == "getuid")
+      number = guest_syscall_numbers::kGetuid;
+    if (name == "geteuid")
+      number = guest_syscall_numbers::kGeteuid;
+    if (name == "getgid")
+      number = guest_syscall_numbers::kGetgid;
+    if (name == "getegid")
+      number = guest_syscall_numbers::kGetegid;
+    if (name == "prctl")
+      number = guest_syscall_numbers::kPrctl;
+    if (name == "ptrace")
+      number = guest_syscall_numbers::kPtrace;
     return dispatch_guest_syscall(number, arguments, true);
   }
+  if (name == "inotify_init" || name == "inotify_init1" ||
+      name == "inotify_add_watch" || name == "inotify_rm_watch") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    if (name == "inotify_init" || name == "inotify_init1") {
+      return dispatch_guest_syscall(guest_syscall_numbers::kInotifyInit,
+                                    arguments, true);
+    }
+    if (name == "inotify_add_watch") {
+      return dispatch_guest_syscall(guest_syscall_numbers::kInotifyAddWatch,
+                                    arguments, true);
+    }
+    return dispatch_guest_syscall(guest_syscall_numbers::kInotifyRmWatch,
+                                  arguments, true);
+  }
   if (name == "open" || name == "__open_2") {
-    GuestSyscallDispatcher::Arguments arguments{
-        static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2),
-        0, 0};
-    return dispatch_guest_syscall(
-        guest_syscall_numbers::kOpenAt, arguments, true);
+    GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
+                                                cpu.ReadX(0),
+                                                cpu.ReadX(1),
+                                                cpu.ReadX(2),
+                                                0,
+                                                0};
+    return dispatch_guest_syscall(guest_syscall_numbers::kOpenAt, arguments,
+                                  true);
   }
   if (name == "openat" || name == "fstatat" || name == "faccessat" ||
       name == "readlinkat" || name == "mkdirat" || name == "unlinkat" ||
@@ -2748,42 +3467,73 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       arguments[index] = cpu.ReadX(static_cast<int>(index));
     }
     uint64_t number = guest_syscall_numbers::kOpenAt;
-    if (name == "fstatat") number = guest_syscall_numbers::kNewfstatat;
-    if (name == "faccessat") number = guest_syscall_numbers::kFaccessAt;
+    if (name == "fstatat")
+      number = guest_syscall_numbers::kNewfstatat;
+    if (name == "faccessat")
+      number = guest_syscall_numbers::kFaccessAt;
     if (name == "readlinkat" || name == "__readlinkat_chk") {
       number = guest_syscall_numbers::kReadlinkAt;
     }
-    if (name == "mkdirat") number = guest_syscall_numbers::kMkdirAt;
-    if (name == "unlinkat") number = guest_syscall_numbers::kUnlinkAt;
+    if (name == "mkdirat")
+      number = guest_syscall_numbers::kMkdirAt;
+    if (name == "unlinkat")
+      number = guest_syscall_numbers::kUnlinkAt;
     if (name == "__getcwd_chk") {
       number = guest_syscall_numbers::kGetcwd;
     }
     return dispatch_guest_syscall(number, arguments, true);
   }
-  if (name == "stat" || name == "lstat") {
+  if (name == "stat" || name == "lstat" || name == "lstat64") {
     GuestSyscallDispatcher::Arguments arguments{
-        static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1),
-        name == "lstat" ? 0x100u : 0u, 0, 0};
-    return dispatch_guest_syscall(
-        guest_syscall_numbers::kNewfstatat, arguments, true);
+        static_cast<uint64_t>(-100),
+        cpu.ReadX(0),
+        cpu.ReadX(1),
+        name == "lstat" || name == "lstat64" ? 0x100u : 0u,
+        0,
+        0};
+    return dispatch_guest_syscall(guest_syscall_numbers::kNewfstatat, arguments,
+                                  true);
+  }
+  if (name == "mkdir") {
+    const std::string path = read_string(cpu.ReadX(0));
+    return ::mkdir(path.c_str(), static_cast<mode_t>(cpu.ReadX(1))) == 0
+               ? set_result(0)
+               : set_syscall_error(errno);
+  }
+  if (name == "remove") {
+    const std::string path = read_string(cpu.ReadX(0));
+    return ::remove(path.c_str()) == 0 ? set_result(0)
+                                       : set_syscall_error(errno);
+  }
+  if (name == "readlink") {
+    const std::string path = read_string(cpu.ReadX(0));
+    const uint64_t output = cpu.ReadX(1);
+    const size_t capacity = static_cast<size_t>(cpu.ReadX(2));
+    if (!address_space_.IsWritable(output, capacity)) {
+      return set_syscall_error(EFAULT);
+    }
+    const ssize_t result =
+        ::readlink(path.c_str(), reinterpret_cast<char *>(output), capacity);
+    return result < 0 ? set_syscall_error(errno)
+                      : set_result(static_cast<uint64_t>(result));
   }
   if (name == "dup2") {
-    GuestSyscallDispatcher::Arguments arguments{cpu.ReadX(0), cpu.ReadX(1), 0,
-                                                0, 0, 0};
-    return dispatch_guest_syscall(
-        guest_syscall_numbers::kDup3, arguments, true);
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0, 0};
+    return dispatch_guest_syscall(guest_syscall_numbers::kDup3, arguments,
+                                  true);
   }
   if (name == "access") {
     GuestSyscallDispatcher::Arguments arguments{
         static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0};
-    return dispatch_guest_syscall(
-        guest_syscall_numbers::kFaccessAt, arguments, true);
+    return dispatch_guest_syscall(guest_syscall_numbers::kFaccessAt, arguments,
+                                  true);
   }
   if (name == "unlink") {
     GuestSyscallDispatcher::Arguments arguments{
         static_cast<uint64_t>(-100), cpu.ReadX(0), 0, 0, 0, 0};
-    return dispatch_guest_syscall(
-        guest_syscall_numbers::kUnlinkAt, arguments, true);
+    return dispatch_guest_syscall(guest_syscall_numbers::kUnlinkAt, arguments,
+                                  true);
   }
   if (name == "syscall") {
     GuestSyscallDispatcher::Arguments arguments{};
@@ -2802,7 +3552,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       return set_result(static_cast<uint64_t>(EINVAL));
     }
     std::string create_error;
-    GuestThread* thread = threads_->Create(attributes, &create_error);
+    GuestThread *thread = threads_->Create(attributes, &create_error);
     if (thread == nullptr ||
         !threads_->Start(thread, start_routine, {start_arg}, &create_error) ||
         !address_space_.WriteU64(thread_out, thread->pthread_identity())) {
@@ -2815,12 +3565,13 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(0);
   }
   if (name == "pthread_join") {
-    GuestThread* target =
-        threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     uint64_t joined_value = 0;
     std::string join_error;
-    const int result = threads_->Join(target->tid(), &joined_value, &join_error);
+    const int result =
+        threads_->Join(target->tid(), &joined_value, &join_error);
     const uint64_t result_out = cpu.ReadX(1);
     if (result == 0 && result_out != 0 &&
         !address_space_.WriteU64(result_out, joined_value)) {
@@ -2829,51 +3580,53 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_cancelable_result(result);
   }
   if (name == "pthread_detach") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     std::string detach_error;
-    return set_result(static_cast<uint64_t>(threads_->Detach(
-        target->tid(), &detach_error)));
+    return set_result(
+        static_cast<uint64_t>(threads_->Detach(target->tid(), &detach_error)));
   }
   if (name == "pthread_self") {
-    return set_result(current_thread == nullptr
-                          ? 0
-                          : current_thread->pthread_identity());
+    return set_result(
+        current_thread == nullptr ? 0 : current_thread->pthread_identity());
   }
   if (name == "pthread_equal") {
     return set_result(cpu.ReadX(0) == cpu.ReadX(1) ? 1 : 0);
   }
   if (name == "pthread_getattr_np") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     GuestThreadAttributes attributes;
     const int read_status = threads_->GetThreadAttributes(target, &attributes);
-    if (read_status != 0) return set_result(static_cast<uint64_t>(read_status));
+    if (read_status != 0)
+      return set_result(static_cast<uint64_t>(read_status));
     const uint64_t attr_out = cpu.ReadX(1);
     int status = threads_->ThreadAttrInit(attr_out);
     if (status == 0) {
-      status = threads_->ThreadAttrSetDetachState(
-          attr_out, attributes.detach_state);
+      status =
+          threads_->ThreadAttrSetDetachState(attr_out, attributes.detach_state);
     }
     if (status == 0) {
-      status = threads_->ThreadAttrSetStack(
-          attr_out, attributes.stack_base, attributes.stack_size);
+      status = threads_->ThreadAttrSetStack(attr_out, attributes.stack_base,
+                                            attributes.stack_size);
     }
     if (status == 0) {
-      status = threads_->ThreadAttrSetGuardSize(
-          attr_out, attributes.guard_size);
+      status =
+          threads_->ThreadAttrSetGuardSize(attr_out, attributes.guard_size);
     }
     if (status == 0) {
-      status = threads_->ThreadAttrSetSchedPolicy(
-          attr_out, attributes.sched_policy);
+      status =
+          threads_->ThreadAttrSetSchedPolicy(attr_out, attributes.sched_policy);
     }
     if (status == 0) {
-      status = threads_->ThreadAttrSetSchedPriority(
-          attr_out, attributes.sched_priority);
+      status = threads_->ThreadAttrSetSchedPriority(attr_out,
+                                                    attributes.sched_priority);
     }
     if (status == 0) {
-      status = threads_->ThreadAttrSetInheritSched(
-          attr_out, attributes.inherit_sched);
+      status = threads_->ThreadAttrSetInheritSched(attr_out,
+                                                   attributes.inherit_sched);
     }
     if (status == 0) {
       status = threads_->ThreadAttrSetScope(attr_out, attributes.scope);
@@ -2881,24 +3634,28 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(static_cast<uint64_t>(status));
   }
   if (name == "pthread_gettid_np") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
     return set_result(target == nullptr ? ESRCH : target->tid());
   }
   if (name == "pthread_setname_np") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     const std::string thread_name = read_string(cpu.ReadX(1));
-    return set_result(static_cast<uint64_t>(
-        threads_->SetThreadName(target, thread_name)));
+    return set_result(
+        static_cast<uint64_t>(threads_->SetThreadName(target, thread_name)));
   }
   if (name == "pthread_getname_np") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     const uint64_t capacity = cpu.ReadX(2);
-    if (capacity == 0) return set_result(static_cast<uint64_t>(EINVAL));
+    if (capacity == 0)
+      return set_result(static_cast<uint64_t>(EINVAL));
     std::string thread_name;
     const int status = threads_->GetThreadName(target, &thread_name);
-    if (status != 0) return set_result(static_cast<uint64_t>(status));
+    if (status != 0)
+      return set_result(static_cast<uint64_t>(status));
     if (capacity < thread_name.size() + 1) {
       return set_result(static_cast<uint64_t>(ERANGE));
     }
@@ -2909,8 +3666,9 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(0);
   }
   if (name == "pthread_setschedparam") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     uint32_t priority = 0;
     if (!address_space_.ReadU32(cpu.ReadX(2), &priority)) {
       return set_result(static_cast<uint64_t>(EFAULT));
@@ -2919,13 +3677,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         target, static_cast<int>(cpu.ReadX(1)), static_cast<int>(priority))));
   }
   if (name == "pthread_getschedparam") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     int policy = 0;
     int priority = 0;
     const int status =
         threads_->GetThreadSchedParam(target, &policy, &priority);
-    if (status != 0) return set_result(static_cast<uint64_t>(status));
+    if (status != 0)
+      return set_result(static_cast<uint64_t>(status));
     if (!address_space_.WriteU32(cpu.ReadX(1), policy) ||
         !address_space_.WriteU32(cpu.ReadX(2), priority)) {
       return set_result(static_cast<uint64_t>(EFAULT));
@@ -2933,8 +3693,9 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(0);
   }
   if (name == "pthread_setschedprio") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     int policy = 0;
     int priority = 0;
     threads_->GetThreadSchedParam(target, &policy, &priority);
@@ -2942,26 +3703,28 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
         target, policy, static_cast<int>(cpu.ReadX(1)))));
   }
   if (name == "pthread_setaffinity_np") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     const size_t size = static_cast<size_t>(cpu.ReadX(1));
     const uint64_t mask = cpu.ReadX(2);
     if (size < kGuestCpuSetSize || !address_space_.IsReadable(mask, size)) {
       return set_result(static_cast<uint64_t>(EINVAL));
     }
     return set_result(static_cast<uint64_t>(threads_->SetThreadAffinity(
-        target, reinterpret_cast<const void*>(mask), size)));
+        target, reinterpret_cast<const void *>(mask), size)));
   }
   if (name == "pthread_getaffinity_np") {
-    GuestThread* target = threads_->FindByPthread(cpu.ReadX(0));
-    if (target == nullptr) return set_result(static_cast<uint64_t>(ESRCH));
+    GuestThread *target = threads_->FindByPthread(cpu.ReadX(0));
+    if (target == nullptr)
+      return set_result(static_cast<uint64_t>(ESRCH));
     const size_t size = static_cast<size_t>(cpu.ReadX(1));
     const uint64_t mask = cpu.ReadX(2);
     if (size < kGuestCpuSetSize || !address_space_.IsWritable(mask, size)) {
       return set_result(static_cast<uint64_t>(EINVAL));
     }
     return set_result(static_cast<uint64_t>(threads_->GetThreadAffinity(
-        target, reinterpret_cast<void*>(mask), size)));
+        target, reinterpret_cast<void *>(mask), size)));
   }
   if (name == "pthread_exit") {
     cpu.RequestThreadExit(cpu.ReadX(0));
@@ -3003,9 +3766,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     const uint64_t address =
         threads_->TlsGetAddr(current_thread, descriptor->second.module_id,
                              descriptor->second.offset);
-    return set_result(address == 0
-                          ? 0
-                          : address - current_thread->tls().block);
+    return set_result(address == 0 ? 0 : address - current_thread->tls().block);
   }
   if (name == "getauxval") {
     constexpr uint64_t kAtPagesz = 6;
@@ -3019,52 +3780,66 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     if (key == kAtPagesz) {
       return set_result(syscalls_->guest_page_size());
     }
-    if (key == kAtUid) return set_result(static_cast<uint64_t>(::getuid()));
-    if (key == kAtEuid) return set_result(static_cast<uint64_t>(::geteuid()));
-    if (key == kAtGid) return set_result(static_cast<uint64_t>(::getgid()));
-    if (key == kAtEgid) return set_result(static_cast<uint64_t>(::getegid()));
-    if (key == kAtSecure) return set_result(0);
+    if (key == kAtUid)
+      return set_result(static_cast<uint64_t>(::getuid()));
+    if (key == kAtEuid)
+      return set_result(static_cast<uint64_t>(::geteuid()));
+    if (key == kAtGid)
+      return set_result(static_cast<uint64_t>(::getgid()));
+    if (key == kAtEgid)
+      return set_result(static_cast<uint64_t>(::getegid()));
+    if (key == kAtSecure)
+      return set_result(0);
     if (key == kAtExecfn && !process_package_name_.empty()) {
-      return set_result(
-          AllocateGuestString(process_package_name_, error));
+      return set_result(AllocateGuestString(process_package_name_, error));
     }
     return set_result(0);
   }
   if (name == "__system_property_get") {
     const std::string key = read_string(cpu.ReadX(0));
     uint64_t out = cpu.ReadX(1);
-    const char* value = "";
-    if (key == "ro.build.version.sdk") value = "37";
-    if (key == "ro.build.version.release") value = "16";
-    if (key == "ro.product.model") value = "sdk_gphone64_arm64";
-    if (key == "ro.product.manufacturer") value = "Google";
-    if (key == "ro.product.brand") value = "google";
-    if (key == "ro.product.device") value = "emu64a";
+    const char *value = "";
+    if (key == "ro.build.version.sdk")
+      value = "37";
+    if (key == "ro.build.version.release")
+      value = "16";
+    if (key == "ro.product.model")
+      value = "sdk_gphone64_arm64";
+    if (key == "ro.product.manufacturer")
+      value = "Google";
+    if (key == "ro.product.brand")
+      value = "google";
+    if (key == "ro.product.device")
+      value = "emu64a";
 #if defined(__x86_64__)
-    if (key == "ro.product.cpu.abi") value = "x86_64";
+    if (key == "ro.product.cpu.abi")
+      value = "x86_64";
 #elif defined(__aarch64__)
-    if (key == "ro.product.cpu.abi") value = "arm64-v8a";
+    if (key == "ro.product.cpu.abi")
+      value = "arm64-v8a";
 #endif
     const size_t length = std::strlen(value);
     if (out != 0 && !address_space_.Write(out, value, length + 1)) {
-      if (error != nullptr) *error = "nativevm: property output fault";
+      if (error != nullptr)
+        *error = "nativevm: property output fault";
       return false;
     }
     return set_result(length);
   }
   if (name == "dlopen") {
-    return set_result(ResolveDlopen(cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))));
+    return set_result(
+        ResolveDlopen(cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))));
   }
   if (name == "dlsym") {
     return set_result(ResolveDlsym(cpu.ReadX(0), cpu.ReadX(1)));
   }
   if (name == "dlclose") {
-    return set_result(static_cast<uint64_t>(
-        ResolveDlclose(cpu.ReadX(0), cpu, error)));
+    return set_result(
+        static_cast<uint64_t>(ResolveDlclose(cpu.ReadX(0), cpu, error)));
   }
   if (name == "dl_iterate_phdr") {
-    return set_result(static_cast<uint64_t>(ResolveDlIterate(
-        cpu.ReadX(0), cpu.ReadX(1), cpu, error)));
+    return set_result(static_cast<uint64_t>(
+        ResolveDlIterate(cpu.ReadX(0), cpu.ReadX(1), cpu, error)));
   }
   if (name == "dlerror") {
     const uint64_t error = dl_error_;
@@ -3076,32 +3851,36 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     const uint64_t info = cpu.ReadX(1);
     uint64_t begin = 0;
     uint64_t end = 0;
-    if (!ResolveGuestRam(address, &begin, &end)) return set_result(0);
-    const ElfImage* owner = nullptr;
-    for (const auto& module : modules_) {
+    if (!ResolveGuestRam(address, &begin, &end))
+      return set_result(0);
+    const ElfImage *owner = nullptr;
+    for (const auto &module : modules_) {
       if (module->base() == begin) {
         owner = module.get();
         break;
       }
     }
-    if (owner == nullptr) return set_result(0);
+    if (owner == nullptr)
+      return set_result(0);
     auto existing = path_strings_.find(begin);
     uint64_t path = existing == path_strings_.end() ? 0 : existing->second;
     if (path == 0) {
       path = AllocateGuestString(owner->guest_path(), error);
-      if (path == 0) return false;
+      if (path == 0)
+        return false;
       path_strings_[begin] = path;
     }
     if (!address_space_.WriteU64(info, path) ||
         !address_space_.WriteU64(info + 8, begin) ||
         !address_space_.WriteU64(info + 16, 0) ||
         !address_space_.WriteU64(info + 24, address)) {
-      if (error != nullptr) *error = "nativevm: dladdr output fault";
+      if (error != nullptr)
+        *error = "nativevm: dladdr output fault";
       return false;
     }
     return set_result(1);
   }
-  if (name == "_exit") {
+  if (name == "_exit" || name == "exit") {
     if (forked_child_process_) {
       ::_exit(static_cast<int>(cpu.ReadX(0)));
     }
@@ -3115,8 +3894,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "opendir") {
     const std::string path = read_string(cpu.ReadX(0));
     errno = 0;
-    DIR* stream = path == "/proc/self/fd" ? nullptr
-                                          : ::opendir(path.c_str());
+    DIR *stream = path == "/proc/self/fd" ? nullptr : ::opendir(path.c_str());
     const bool virtual_fd_directory = path == "/proc/self/fd";
     if (stream == nullptr && !virtual_fd_directory) {
       set_syscall_error(errno == 0 ? EIO : errno);
@@ -3125,8 +3903,10 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     const uint64_t handle = AllocateGuest(1, 8, error);
     const uint64_t entry_buffer = AllocateGuest(280, 8, error);
     if (handle == 0 || entry_buffer == 0) {
-      if (handle != 0) ReleaseGuestAllocation(handle);
-      if (entry_buffer != 0) ReleaseGuestAllocation(entry_buffer);
+      if (handle != 0)
+        ReleaseGuestAllocation(handle);
+      if (entry_buffer != 0)
+        ReleaseGuestAllocation(entry_buffer);
       ::closedir(stream);
       set_syscall_error(ENOMEM);
       return set_result(0);
@@ -3147,12 +3927,12 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_result(handle);
   }
   if (name == "readdir") {
-    GuestDirectoryState* directory = guest_directory(cpu.ReadX(0));
+    GuestDirectoryState *directory = guest_directory(cpu.ReadX(0));
     if (directory == nullptr) {
       set_syscall_error(EBADF);
       return set_result(0);
     }
-    dirent* value = nullptr;
+    dirent *value = nullptr;
     std::string virtual_name;
     uint64_t inode = 0;
     int64_t offset = 0;
@@ -3161,13 +3941,13 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       if (directory->virtual_index >= directory->virtual_names.size()) {
         return set_result(0);
       }
-      virtual_name =
-          directory->virtual_names[directory->virtual_index++];
+      virtual_name = directory->virtual_names[directory->virtual_index++];
     } else {
       errno = 0;
       value = ::readdir(directory->stream);
       if (value == nullptr) {
-        if (errno != 0) set_syscall_error(errno);
+        if (errno != 0)
+          set_syscall_error(errno);
         return set_result(0);
       }
       virtual_name = value->d_name;
@@ -3179,8 +3959,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       type = value->d_type;
 #endif
     }
-    const size_t name_length =
-        std::min<size_t>(virtual_name.size(), 255);
+    const size_t name_length = std::min<size_t>(virtual_name.size(), 255);
     constexpr uint64_t kGuestDirentSize = 280;
     if (!address_space_.WriteU64(directory->entry_buffer, inode) ||
         !address_space_.WriteU64(directory->entry_buffer + 8,
@@ -3189,8 +3968,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
                                  static_cast<uint16_t>(kGuestDirentSize)) ||
         !address_space_.WriteU8(directory->entry_buffer + 18, type) ||
         !address_space_.Write(directory->entry_buffer + 19,
-                              virtual_name.c_str(),
-                              name_length + 1)) {
+                              virtual_name.c_str(), name_length + 1)) {
       set_syscall_error(EFAULT);
       return set_result(0);
     }
@@ -3222,11 +4000,16 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
       arguments[index] = cpu.ReadX(static_cast<int>(index));
     }
     uint64_t number = 0;
-    if (name == "bind") number = guest_syscall_numbers::kBind;
-    if (name == "listen") number = guest_syscall_numbers::kListen;
-    if (name == "accept") number = guest_syscall_numbers::kAccept;
-    if (name == "connect") number = guest_syscall_numbers::kConnect;
-    if (name == "getsockname") number = guest_syscall_numbers::kGetsockname;
+    if (name == "bind")
+      number = guest_syscall_numbers::kBind;
+    if (name == "listen")
+      number = guest_syscall_numbers::kListen;
+    if (name == "accept")
+      number = guest_syscall_numbers::kAccept;
+    if (name == "connect")
+      number = guest_syscall_numbers::kConnect;
+    if (name == "getsockname")
+      number = guest_syscall_numbers::kGetsockname;
     return dispatch_guest_syscall(number, arguments, true);
   }
   if (name == "fork") {
@@ -3242,11 +4025,22 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (name == "waitpid") {
     int status = 0;
     errno = 0;
-    const pid_t result = ::waitpid(
-        static_cast<pid_t>(cpu.ReadX(0)), &status,
-        static_cast<int>(cpu.ReadX(2)));
-    if (result < 0) return set_syscall_error(errno);
-    if (cpu.ReadX(1) != 0) address_space_.WriteU32(cpu.ReadX(1), status);
+    const pid_t result = ::waitpid(static_cast<pid_t>(cpu.ReadX(0)), &status,
+                                   static_cast<int>(cpu.ReadX(2)));
+    if (result < 0)
+      return set_syscall_error(errno);
+    if (cpu.ReadX(1) != 0)
+      address_space_.WriteU32(cpu.ReadX(1), status);
+    return set_result(static_cast<uint64_t>(result));
+  }
+  if (name == "wait") {
+    int status = 0;
+    errno = 0;
+    const pid_t result = ::wait(&status);
+    if (result < 0)
+      return set_syscall_error(errno);
+    if (cpu.ReadX(0) != 0)
+      address_space_.WriteU32(cpu.ReadX(0), status);
     return set_result(static_cast<uint64_t>(result));
   }
   if (name == "execv") {
@@ -3267,14 +4061,15 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     const uint32_t app_id = uid >= 10000 ? uid - 10000 : uid;
     const uint32_t low = app_id & 0xff;
     const uint32_t high = 256 + ((app_id >> 8) & 0xff);
-    const std::string label =
-        "u:r:untrusted_app:s0:c" + std::to_string(low) + ",c" +
-        std::to_string(high) + ",c512,c768";
+    const std::string label = "u:r:untrusted_app:s0:c" + std::to_string(low) +
+                              ",c" + std::to_string(high) + ",c512,c768";
     const size_t required = label.size() + 1;
     const uint64_t output = cpu.ReadX(2);
     const uint64_t capacity = cpu.ReadX(3);
-    if (output == 0) return set_result(required);
-    if (capacity < required) return set_syscall_error(ERANGE);
+    if (output == 0)
+      return set_result(required);
+    if (capacity < required)
+      return set_syscall_error(ERANGE);
     if (!address_space_.IsWritable(output, required) ||
         !address_space_.Write(output, label.c_str(), required)) {
       return set_syscall_error(EFAULT);
@@ -3314,7 +4109,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     if (!address_space_.IsWritable(output, output_size)) {
       return set_syscall_error(EFAULT);
     }
-    struct ::statvfs host{};
+    struct ::statvfs host {};
     const std::string guest_path = read_string(cpu.ReadX(0));
     std::string path = guest_path;
     if (!process_data_root_.empty()) {
@@ -3370,18 +4165,21 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     return set_syscall_error(ENOTSUP);
 #endif
   }
-  if (name == "sscanf" || name == "swprintf") return set_result(0);
+  if (name == "sscanf" || name == "swprintf")
+    return set_result(0);
   if (name == "strtod" || name == "strtof" || name == "strtold") {
     const std::string text = read_string(cpu.ReadX(0));
-    char* end = nullptr;
+    char *end = nullptr;
     const long double value = std::strtold(text.c_str(), &end);
     if (cpu.ReadX(1) != 0) {
-      address_space_.WriteU64(
-          cpu.ReadX(1),
-          cpu.ReadX(0) + static_cast<uint64_t>(end - text.c_str()));
+      address_space_.WriteU64(cpu.ReadX(1),
+                              cpu.ReadX(0) +
+                                  static_cast<uint64_t>(end - text.c_str()));
     }
-    if (name == "strtof") cpu.SetFloatReturn(static_cast<float>(value));
-    else if (name == "strtod") cpu.SetDoubleReturn(static_cast<double>(value));
+    if (name == "strtof")
+      cpu.SetFloatReturn(static_cast<float>(value));
+    else if (name == "strtod")
+      cpu.SetDoubleReturn(static_cast<double>(value));
     else {
       long double out = value;
       std::memcpy(cpu.context().vector[0], &out, sizeof(out));
@@ -3424,7 +4222,8 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
     for (uint64_t index = 0; index < count; ++index) {
       uint32_t value = 0;
       address_space_.ReadU32(cpu.ReadX(0) + index * 4, &value);
-      if (value == needle) return set_result(cpu.ReadX(0) + index * 4);
+      if (value == needle)
+        return set_result(cpu.ReadX(0) + index * 4);
     }
     return set_result(0);
   }
@@ -3440,12 +4239,14 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu& cpu,
   if (external_fallback_) {
     return external_fallback_(token, cpu, error);
   }
-  if (error != nullptr) *error = "nativevm: unsupported external " + name;
+  if (error != nullptr)
+    *error = "nativevm: unsupported external " + name;
   return false;
 }
 
-NativeCallResult GuestNativeRuntime::CallExport(
-    const std::string& name, const std::vector<uint64_t>& arguments) {
+NativeCallResult
+GuestNativeRuntime::CallExport(const std::string &name,
+                               const std::vector<uint64_t> &arguments) {
   NativeCallResult result;
   GuestSymbol symbol;
   if (!FindExport(name, &symbol)) {
@@ -3455,16 +4256,16 @@ NativeCallResult GuestNativeRuntime::CallExport(
   return CallAddress(symbol.address, arguments);
 }
 
-bool GuestNativeRuntime::ProjectVirtualFile(const std::string& path,
-                                            std::string* bytes) const {
-  if (bytes == nullptr || process_package_name_.empty()) return false;
+bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
+                                            std::string *bytes) const {
+  if (bytes == nullptr || process_package_name_.empty())
+    return false;
   bytes->clear();
   if (forked_child_process_ && path.rfind("/proc/", 0) == 0) {
     const size_t pid_end = path.find('/', 6);
     if (pid_end != std::string::npos) {
-      char* end = nullptr;
-      const long pid =
-          std::strtol(path.c_str() + 6, &end, 10);
+      char *end = nullptr;
+      const long pid = std::strtol(path.c_str() + 6, &end, 10);
       if (end == path.c_str() + pid_end &&
           pid == static_cast<long>(::getppid())) {
         const std::string suffix = path.substr(pid_end);
@@ -3479,7 +4280,8 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string& path,
         }
         if (suffix == "/status") {
           std::string status;
-          if (!ReadHostFile("/proc/self/status", &status)) return false;
+          if (!ReadHostFile("/proc/self/status", &status))
+            return false;
           *bytes = ReplaceStatusIdentity(status, process_package_name_);
           return true;
         }
@@ -3494,33 +4296,34 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string& path,
         if (suffix.rfind("/task/", 0) == 0 && suffix.size() >= 7 &&
             suffix.compare(suffix.size() - 7, 7, "/status") == 0) {
           std::string status;
-          if (!ReadHostFile("/proc/self/status", &status)) return false;
+          if (!ReadHostFile("/proc/self/status", &status))
+            return false;
           *bytes = ReplaceStatusIdentity(status, process_package_name_);
           return true;
         }
       }
     }
   }
-  if (path == "/proc/self/cmdline" ||
-      path == "/proc/thread-self/cmdline") {
+  if (path == "/proc/self/cmdline" || path == "/proc/thread-self/cmdline") {
     bytes->assign(process_package_name_);
     bytes->push_back('\0');
     return true;
   }
   const bool status_path =
       path == "/proc/self/status" || path == "/proc/thread-self/status" ||
-      (path.rfind("/proc/self/task/", 0) == 0 &&
-       path.size() >= 7 && path.compare(path.size() - 7, 7, "/status") == 0);
+      (path.rfind("/proc/self/task/", 0) == 0 && path.size() >= 7 &&
+       path.compare(path.size() - 7, 7, "/status") == 0);
   if (status_path) {
     std::string status;
-    if (!ReadHostFile("/proc/self/status", &status)) return false;
+    if (!ReadHostFile("/proc/self/status", &status))
+      return false;
     *bytes = ReplaceStatusIdentity(status, process_package_name_);
     return true;
   }
   const bool comm_path =
       path == "/proc/thread-self/comm" ||
-      (path.rfind("/proc/self/task/", 0) == 0 &&
-       path.size() >= 5 && path.compare(path.size() - 5, 5, "/comm") == 0);
+      (path.rfind("/proc/self/task/", 0) == 0 && path.size() >= 5 &&
+       path.compare(path.size() - 5, 5, "/comm") == 0);
   if (comm_path) {
     *bytes = process_package_name_ + "\n";
     return true;
@@ -3528,8 +4331,7 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string& path,
   const bool attr_path =
       path == "/proc/self/attr/current" ||
       path == "/proc/thread-self/attr/current" ||
-      (path.rfind("/proc/self/task/", 0) == 0 &&
-       path.size() >= 13 &&
+      (path.rfind("/proc/self/task/", 0) == 0 && path.size() >= 13 &&
        path.compare(path.size() - 13, 13, "/attr/current") == 0);
   if (attr_path) {
     return ReadHostFile("/proc/self/attr/current", bytes);
@@ -3551,13 +4353,13 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string& path,
       path == "/proc/self/smaps" || path == "/proc/thread-self/smaps";
   if (maps_path || smaps_path) {
     std::ostringstream output;
-    for (const GuestRange& range : address_space_.ranges()) {
-      if (range.begin >= range.end) continue;
-      char permissions[5] = {
-          (range.protection & PROT_READ) != 0 ? 'r' : '-',
-          (range.protection & PROT_WRITE) != 0 ? 'w' : '-',
-          (range.protection & PROT_EXEC) != 0 ? 'x' : '-',
-          'p', '\0'};
+    for (const GuestRange &range : address_space_.ranges()) {
+      if (range.begin >= range.end)
+        continue;
+      char permissions[5] = {(range.protection & PROT_READ) != 0 ? 'r' : '-',
+                             (range.protection & PROT_WRITE) != 0 ? 'w' : '-',
+                             (range.protection & PROT_EXEC) != 0 ? 'x' : '-',
+                             'p', '\0'};
       char prefix[64];
       std::snprintf(prefix, sizeof(prefix),
                     "%08llx-%08llx %s 00000000 00:00 0 ",
@@ -3565,8 +4367,8 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string& path,
                     static_cast<unsigned long long>(range.end), permissions);
       output << prefix << range.name << '\n';
       if (smaps_path) {
-        output << "Size:              "
-               << ((range.end - range.begin) / 1024) << " kB\n"
+        output << "Size:              " << ((range.end - range.begin) / 1024)
+               << " kB\n"
                << "Rss:               0 kB\n"
                << "Pss:               0 kB\n";
       }
@@ -3576,33 +4378,33 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string& path,
   }
   if (path == "/proc/self/smaps_rollup" ||
       path == "/proc/thread-self/smaps_rollup") {
-    *bytes =
-        "Rss:               0 kB\n"
-        "Pss:               0 kB\n"
-        "Pss_Anon:          0 kB\n"
-        "Pss_File:          0 kB\n";
+    *bytes = "Rss:               0 kB\n"
+             "Pss:               0 kB\n"
+             "Pss_Anon:          0 kB\n"
+             "Pss_File:          0 kB\n";
     return true;
   }
   return false;
 }
 
-bool GuestNativeRuntime::FindExport(const std::string& name,
-                                    GuestSymbol* symbol) const {
+bool GuestNativeRuntime::FindExport(const std::string &name,
+                                    GuestSymbol *symbol) const {
   auto it = exports_.find(name);
-  if (it == exports_.end() || symbol == nullptr) return false;
+  if (it == exports_.end() || symbol == nullptr)
+    return false;
   *symbol = it->second;
   return true;
 }
 
-NativeCallResult GuestNativeRuntime::CallAddress(
-    uint64_t address, const std::vector<uint64_t>& arguments) {
+NativeCallResult
+GuestNativeRuntime::CallAddress(uint64_t address,
+                                const std::vector<uint64_t> &arguments) {
   NativeCallResult result;
   if (main_thread_ == nullptr) {
     result.error = "nativevm: main guest thread is not initialized";
     return result;
   }
-  GuestThreadResult run =
-      threads_->Run(main_thread_, address, arguments);
+  GuestThreadResult run = threads_->Run(main_thread_, address, arguments);
   result.ok = run.ok;
   result.value = run.value;
   result.steps = run.steps;
@@ -3626,4 +4428,4 @@ NativeCallResult GuestNativeRuntime::CallAddress(
   return result;
 }
 
-}  // namespace dexvm::nativevm
+} // namespace dexvm::nativevm

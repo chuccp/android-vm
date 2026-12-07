@@ -1103,7 +1103,8 @@ GuestSignalState
 | --- | --- |
 | 非 Guest/权限错误访存 | SIGSEGV + SEGV_MAPERR/ACCERR |
 | 未识别或非法指令 | SIGILL |
-| 除零/整数陷阱 | SIGFPE |
+| 启用 FPCR.IOC 的非法浮点操作 | SIGFPE + FPE_FLTINV |
+| 未对齐 exclusive/atomic 访问 | SIGBUS + BUS_ADRALN |
 | 断点指令 | SIGTRAP |
 | abort | SIGABRT |
 
@@ -1334,7 +1335,7 @@ Java wrapper 只有在 mask 等于 expected mask 时返回正式哨兵：
 - alternate stack；
 - timer signal；
 - thread-directed signal；
-- 已覆盖 fault：SIGSEGV/SIGILL/SIGTRAP；SIGFPE 仍待补齐；
+- 已覆盖解释器 fault：SIGSEGV/SIGILL/SIGTRAP/SIGBUS/SIGFPE；JIT fault 路由仍待补齐；
 - ucontext 中的 PC/SP/寄存器。
 
 ### 12.6 JNI 矩阵
@@ -1632,11 +1633,13 @@ sigwait/sigtimedwait                    implemented
 SIGILL/fetch SIGSEGV ucontext recovery  implemented
 data SIGSEGV si_addr/SEGV_MAPERR/ACCERR implemented
 A64 BRK -> SIGTRAP/TRAP_BRKPT           implemented
+unaligned exclusive -> SIGBUS/BUS_ADRALN implemented
+FPCR trapped invalid conversion -> SIGFPE/FPE_FLTINV implemented
 alarm/setitimer/getitimer + SIGALRM      implemented
 target nativeSignalProbe                PASS (595)
 ```
 
-SIGFPE 和宿主 handler 链仍待继续。
+宿主 handler 链仍待继续。
 
 交付：
 
@@ -1875,5 +1878,6 @@ ASAN 轨覆盖 interpreter、VFS、JNI、GC，不做 JIT 可执行页的误报�
 6. 连续冷启动与并发运行无 Guest VA、JNI ref、FD、pthread 或 signal 泄漏。
 7. ASAN、hygiene、runtime coverage、debug/release/lint 全部通过。
 
-当前 hardened fixture、常用 Bionic、pthread/TLS、signal 和解释器 SMC 已通过；
-JIT、完整 VFS/权限模型、SIGFPE、完整 JNI 边界和商业 APK 矩阵仍是未完成项。
+当前 hardened fixture、常用 Bionic、pthread/TLS、signal、扩展 A64 FP/SIMD 和
+解释器 SMC 已通过；JIT、完整 VFS/权限模型、完整 FP 环境、完整 JNI 边界和
+商业 APK 矩阵仍是未完成项。

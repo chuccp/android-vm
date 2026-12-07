@@ -679,6 +679,7 @@ app/src/main/cpp/nativevm/
 ```text
 app/src/main/cpp/tests/nativevm/
   a64_decode_smoke.cc
+  a64_extended_smoke.cc
   a64_payload_smoke.cc
   fixture_load_smoke.cc
 

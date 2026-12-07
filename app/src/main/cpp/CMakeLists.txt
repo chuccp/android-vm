@@ -152,6 +152,7 @@ target_link_libraries(dexvm
     dexvm_memory
     dexvm_dex
     z
+    android
     log
     m
 )

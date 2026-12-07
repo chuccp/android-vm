@@ -524,6 +524,7 @@ nativevm/relocator_a64.h/.cc
 nativevm/cpu_a64.h/.cc
 tests/nativevm/elf_loader_smoke.cc
 tests/nativevm/a64_decode_smoke.cc
+tests/nativevm/a64_extended_smoke.cc
 tests/nativevm/a64_payload_smoke.cc
 ```
 
