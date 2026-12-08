@@ -4257,24 +4257,18 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
 
   // ---- android.os.Bundle：lib 归位（§31.7 B 档 POJO→lib），不再内建 ----
 
-  // ---- android.app.Instrumentation ----
-  VClass* instrumentation =
-      MakeClass(linker, &all, "Landroid/app/Instrumentation;", object, 0, kAccPublic);
-  if (instrumentation != nullptr) {
-    AddMethodSkeleton(instrumentation, "<init>", {}, "V", ctor);
-    AddIntrinsicMethod(instrumentation, "newApplication",
+  VClass* vm_instrumentation =
+      MakeClass(linker, &all, "Landroid/app/VmInstrumentation;", object, 0, pub | kAccFinal);
+  if (vm_instrumentation != nullptr) {
+    AddIntrinsicMethod(vm_instrumentation, "newApplication",
                        {"Ljava/lang/Class;", "Landroid/content/Context;"}, "Landroid/app/Application;",
                        stat, InstrNewApplication);
-    AddIntrinsicMethod(instrumentation, "callApplicationOnCreate", {"Landroid/app/Application;"},
-                       "V", pub, InstrCallApplicationOnCreate);
-    AddIntrinsicMethod(instrumentation, "callActivityOnCreate",
-                       {"Landroid/app/Activity;", "Landroid/os/Bundle;"}, "V", pub,
+    AddIntrinsicMethod(vm_instrumentation, "callApplicationOnCreate",
+                       {"Landroid/app/Application;"}, "V", stat, InstrCallApplicationOnCreate);
+    AddIntrinsicMethod(vm_instrumentation, "callActivityOnCreate",
+                       {"Landroid/app/Activity;", "Landroid/os/Bundle;"}, "V", stat,
                        InstrCallActivityOnCreate);
-    AddIntrinsicMethod(instrumentation, "callActivityOnResume", {"Landroid/app/Activity;"}, "V",
-                       pub, NoOp);
   }
-
-  (void)instrumentation;
 
   VClass* vm_activity =
       MakeClass(linker, &all, "Landroid/app/VmActivity;", object, 0, pub | kAccFinal);

@@ -105,7 +105,7 @@ DEXVM_CORE_BUILTIN_CLASS("Ljdk/internal/misc/Unsafe;")
 //  纯逻辑→lib；android.content.ContentResolver = B 档 CRUD 路由钩子内建。）
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/app/VmActivity;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/app/VmFragment;")
-DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/app/Instrumentation;")
+DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/app/VmInstrumentation;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/app/VmService;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/content/ContentResolver;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/content/Context;")
