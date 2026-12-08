@@ -1796,45 +1796,6 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(debug, "isDebuggerConnected", {}, "Z", stat, ReturnZeroInt);
     AddIntrinsicMethod(debug, "waitingForDebugger", {}, "Z", stat, ReturnZeroInt);
   }
-  // WebView 必须是视图而不是 Object 空壳，否则 guest 侧没有 measure，首帧
-  // traversal 会在处理高级控件时中断；宿主仍物化为真实 WebView。
-  VClass* webview =
-      MakeClass(linker, &all, "Landroid/webkit/WebView;", view_group, 224, pub);
-  if (webview != nullptr) {
-    AddInstanceField(webview, "mText", "Ljava/lang/CharSequence;", 184);
-    AddInstanceField(webview, "mUrl", "Ljava/lang/String;", 192);
-    AddInstanceField(webview, "mDestroyed", "I", 200);
-    AddStaticField(webview, "sDataDirectorySuffix", "Ljava/lang/String;");
-    AddStaticField(webview, "sCurrentPackageInfo",
-                   "Landroid/content/pm/PackageInfo;");
-    AddIntrinsicMethod(webview, "<init>", {"Landroid/content/Context;"}, "V", ctor,
-                       ViewInit);
-    AddIntrinsicMethod(webview, "<init>",
-                       {"Landroid/content/Context;", "Landroid/util/AttributeSet;"}, "V",
-                       ctor, ViewInit);
-    AddIntrinsicMethod(webview, "<init>",
-                       {"Landroid/content/Context;", "Landroid/util/AttributeSet;", "I"},
-                       "V", ctor, ViewInit);
-    AddIntrinsicMethod(webview, "loadData",
-                       {"Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;"},
-                       "V", pub, WebViewLoadData);
-    AddIntrinsicMethod(
-        webview, "loadDataWithBaseURL",
-        {"Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;",
-         "Ljava/lang/String;", "Ljava/lang/String;"},
-        "V", pub, WebViewLoadDataWithBaseUrl);
-    AddIntrinsicMethod(webview, "loadUrl", {"Ljava/lang/String;"}, "V", pub,
-                       WebViewLoadUrl);
-    AddIntrinsicMethod(webview, "getUrl", {}, "Ljava/lang/String;", pub,
-                       WebViewGetUrl);
-    AddIntrinsicMethod(webview, "setDataDirectorySuffix",
-                       {"Ljava/lang/String;"}, "V", stat,
-                       WebViewSetDataDirectorySuffix);
-    AddIntrinsicMethod(webview, "destroy", {}, "V", pub, WebViewDestroy);
-    AddIntrinsicMethod(webview, "getCurrentWebViewPackage", {},
-                       "Landroid/content/pm/PackageInfo;", stat,
-                       WebViewCurrentPackage);
-  }
   VClass* egl_display =
       MakeClass(linker, &all, "Landroid/opengl/EGLDisplay;", object, 8, pub);
   VClass* egl_surface =

@@ -44,7 +44,7 @@
 | Resources / Theme / TypedArray | `framework_resources_theme.cc` 约 2.1k 行 builtin | ARSC/AXML 字节解析与公开 API 包装、theme resolve、TypedArray 状态混在同一层 | ARSC/XML/drawable 字节解析留 core；`Resources`/`Theme`/`TypedArray` 的公开组合移到 lib，经窄 resource seam 访问 | P1 |
 | ContentResolver / ContentProvider / Context storage | Provider/Broadcast 已迁移；ContentResolver/Context 存储仍为 builtin seam | `ContentProvider` 生命周期、上下文和重载委派，`BroadcastReceiver` abort/result 状态现由 runtime.dex 提供 | syscall/VFS、resolver/provider/broadcast dispatch 留 core；Context 存储面继续拆 | 部分完成 |
 | Service Runtime | 公开 Service 已迁 lib；状态机仍在 `framework_builtins.cc` | Service 生命周期默认实现和 foreground/stopSelf API 由 runtime.dex 提供；GuestServiceRuntime 记录与绑定状态仍 native | 记录表已通过 `VmService` 解耦；后续继续拆到独立 GuestServiceRuntime seam | 部分完成 |
-| GLES / EGL / WebView | `framework_builtins.cc` 内 builtin + 宿主调用 | 公开类注册、参数转换、host EGL/GLES 调用和状态查询集中在 registrar 文件 | public wrapper 与参数校验迁 lib；core 暴露 GL/WebView command bridge 与能力查询 | P1 |
+| GLES / EGL / WebView | WebView 已迁 lib；GLES/EGL 仍 builtin | WebView 加载状态、destroy 与 package 查询由 runtime.dex 提供；EGL/GLES 宿主调用仍集中 registrar | 后续把 GLES/EGL public wrapper 迁 lib，core 只留 command bridge | 部分完成 |
 | Connectivity / NetworkInfo / Wi-Fi DTO | DTO 面已迁移；Connectivity/Wi‑Fi manager 仍为 builtin seam | WifiInfo、Network、NetworkRequest/Builder、NetworkInfo、NetworkCapabilities、LinkProperties、LinkAddress、RouteInfo 均由 runtime.dex 提供 | manager 保持宿主快照 seam；DNS/TLS/套接字继续由 host/native 承担 | 已完成基础 |
 | Notification / MediaSession | 已迁移到 lib | 值模型、Builder、同进程 session/controller 状态机已由 runtime.dex 提供 | 后续只补宿主通知/媒体系统桥 | 已完成基础 |
 | Surface / TextureView | CPU Bitmap lib backend + bridge | UI 类与 surface/frame handoff 仍分属 builtin、协议和宿主 ViewFactory | 公共 surface 状态迁 lib；frame/fence/GL 句柄留 bridge | P2 |
@@ -186,7 +186,7 @@ app/src/main/cpp/core/
 2. Resources/Theme/TypedArray：先定义 resource 表查询 seam，再迁公开 API 和状态。
 3. Service：公开类已完成；继续把 GuestServiceRuntime 记录与绑定图拆为独立 core seam。
 4. Network DTO：已完成；后续只扩展宿主快照字段，不把网络 I/O 搬入 Java DTO。
-5. GLES/EGL/WebView：先固定 command/capability protocol，再迁 public wrappers。
+5. GLES/EGL：WebView 已完成；固定 command/capability protocol 后迁剩余 public wrappers。
 
 每一步必须满足：
 

@@ -7,6 +7,7 @@ import android.widget.AbsoluteLayout;
 /** Offline WebView surface; HTML bytes are mirrored to a real host WebView. */
 public class WebView extends AbsoluteLayout {
     private static String sDataDirectorySuffix;
+    private static android.content.pm.PackageInfo sCurrentPackageInfo;
     private CharSequence mText = "";
     private String mUrl = "about:blank";
     private boolean mDestroyed;
@@ -49,6 +50,10 @@ public class WebView extends AbsoluteLayout {
             throw new IllegalStateException("WebView data directory suffix already set");
         }
         sDataDirectorySuffix = suffix;
+    }
+
+    public static android.content.pm.PackageInfo getCurrentWebViewPackage() {
+        return sCurrentPackageInfo;
     }
 
     public void destroy() {
