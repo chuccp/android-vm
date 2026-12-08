@@ -48,22 +48,18 @@ class DirectByteBuffer extends MappedByteBuffer {
 
     @Override public ByteBuffer slice() {
         DirectByteBuffer b = new DirectByteBuffer(address + position(), remaining(), null);
-        b.order(order());
         return b;
     }
 
     @Override public ByteBuffer slice(int index, int length) {
         checkIndex(index, length);
-        DirectByteBuffer b = new DirectByteBuffer(address + index, length, null);
-        b.order(order());
-        return b;
+        return new DirectByteBuffer(address + index, length, null);
     }
 
     @Override public ByteBuffer duplicate() {
         DirectByteBuffer b = new DirectByteBuffer(address, capacity(), null);
         b.limit(limit());
         b.position(position());
-        b.order(order());
         return b;
     }
 
@@ -141,11 +137,6 @@ class DirectByteBuffer extends MappedByteBuffer {
 
     @Override public int getInt(int i) {
         checkIndex(i, 4);
-        if (littleEndian()) {
-            return (byteAt(i) & 0xff) | ((byteAt(i + 1) & 0xff) << 8)
-                    | ((byteAt(i + 2) & 0xff) << 16)
-                    | ((byteAt(i + 3) & 0xff) << 24);
-        }
         return ((byteAt(i) & 0xff) << 24) | ((byteAt(i + 1) & 0xff) << 16)
                 | ((byteAt(i + 2) & 0xff) << 8) | (byteAt(i + 3) & 0xff);
     }
@@ -157,13 +148,6 @@ class DirectByteBuffer extends MappedByteBuffer {
 
     @Override public ByteBuffer putInt(int i, int v) {
         checkIndex(i, 4);
-        if (littleEndian()) {
-            setByteAt(i, (byte) v);
-            setByteAt(i + 1, (byte) (v >> 8));
-            setByteAt(i + 2, (byte) (v >> 16));
-            setByteAt(i + 3, (byte) (v >> 24));
-            return this;
-        }
         setByteAt(i, (byte) (v >> 24));
         setByteAt(i + 1, (byte) (v >> 16));
         setByteAt(i + 2, (byte) (v >> 8));
