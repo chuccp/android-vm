@@ -48,18 +48,22 @@ class DirectByteBuffer extends MappedByteBuffer {
 
     @Override public ByteBuffer slice() {
         DirectByteBuffer b = new DirectByteBuffer(address + position(), remaining(), null);
+        b.order(order());
         return b;
     }
 
     @Override public ByteBuffer slice(int index, int length) {
         checkIndex(index, length);
-        return new DirectByteBuffer(address + index, length, null);
+        DirectByteBuffer b = new DirectByteBuffer(address + index, length, null);
+        b.order(order());
+        return b;
     }
 
     @Override public ByteBuffer duplicate() {
         DirectByteBuffer b = new DirectByteBuffer(address, capacity(), null);
         b.limit(limit());
         b.position(position());
+        b.order(order());
         return b;
     }
 

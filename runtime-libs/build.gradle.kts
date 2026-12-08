@@ -378,6 +378,28 @@ abstract class CompileRuntimeClassesTask : DefaultTask() {
                         }.trimEnd(),
                     )
                 }
+                val javaErrors = diagnostics.diagnostics
+                    .filter {
+                        it.kind == javax.tools.Diagnostic.Kind.ERROR &&
+                            it.source != null &&
+                            !File(it.source!!.toUri()).invariantSeparatorsPath
+                                .contains("/android/")
+                    }
+                    .take(80)
+                if (javaErrors.isNotEmpty()) {
+                    logger.lifecycle(
+                        buildString {
+                            appendLine("runtime compile round $round Java errors:")
+                            javaErrors.forEach { diagnostic ->
+                                appendLine(
+                                    "${diagnostic.source?.name.orEmpty()}:" +
+                                        "${diagnostic.lineNumber}: " +
+                                        diagnostic.getMessage(Locale.ROOT),
+                                )
+                            }
+                        }.trimEnd(),
+                    )
+                }
                 // 错误归属：带 ERROR 诊断的源文件整体剔除，迭代重编译至收敛
                 val failing = diagnostics.diagnostics
                     .filter {

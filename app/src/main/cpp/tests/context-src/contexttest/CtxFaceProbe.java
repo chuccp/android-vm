@@ -126,6 +126,21 @@ public class CtxFaceProbe {
         }
         check("byteOrder", boOk, boDetail);
 
+        boolean bbOk = false;
+        String bbDetail = "";
+        try {
+            java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocate(4)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            bb.putInt(0x01020304).flip();
+            int little = bb.getInt();
+            java.nio.ByteBuffer slice = bb.order(java.nio.ByteOrder.LITTLE_ENDIAN).slice();
+            bbOk = little == 0x01020304 && slice.order() == java.nio.ByteOrder.LITTLE_ENDIAN;
+            bbDetail = "v=0x" + Integer.toHexString(little) + " order=" + slice.order();
+        } catch (Throwable e) {
+            bbDetail = e.toString();
+        }
+        check("byteBufferEndian", bbOk, bbDetail);
+
         // getDir(name, mode)：<root>/<name> 取用即建
         File dir = ctx.getDir("mydir", 0);
         check("ctxGetDir",
