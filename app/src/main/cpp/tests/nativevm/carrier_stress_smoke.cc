@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -11,6 +12,8 @@
 #include "nativevm/guest_thread.h"
 
 namespace {
+
+std::atomic<bool> g_external_cancel{false};
 
 bool Check(bool condition, const std::string& message) {
   if (!condition) {
@@ -107,5 +110,22 @@ int main() {
   }
   pass &= Check(true,
                 "detached guest carrier cancellation completes before destruction");
+
+  {
+    SetGuestExecutionCancellationCheck([] { return g_external_cancel.load(); });
+    GuestThreadManager external_manager(
+        memory, [](uint64_t, A64Cpu&, std::string*) { return true; });
+    GuestThread* external = external_manager.Create(&error);
+    pass &= Check(external != nullptr &&
+                      external_manager.Start(external, loop_pc, {}, &error),
+                  "external cancellation carrier starts");
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    g_external_cancel.store(true);
+    uint64_t result = 0;
+    pass &= Check(external_manager.Join(external->tid(), &result, &error) == 0 &&
+                      result == std::numeric_limits<uint64_t>::max(),
+                  "external cancellation stops a running AArch64 carrier");
+    SetGuestExecutionCancellationCheck(nullptr);
+  }
   return pass ? 0 : 1;
 }

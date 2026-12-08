@@ -28,6 +28,8 @@ constexpr int kCancelDeferred = 0;
 constexpr int kCancelAsynchronous = 1;
 constexpr auto kCancellationPollInterval = std::chrono::milliseconds(10);
 thread_local GuestThread* g_current_thread = nullptr;
+std::atomic<GuestExecutionCancellationCheck>
+    g_guest_execution_cancellation_check{nullptr};
 
 uint64_t AlignDown(uint64_t value, uint64_t alignment) {
   return value & ~(alignment - 1);
@@ -112,10 +114,19 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
   tls_.pthread_identity = pthread_identity;
   tls_.errno_address = errno_address;
   cpu_->SetCancellationCheck([this] {
-    return cancellation_enabled() && cancellation_requested() &&
-           asynchronous_cancellation();
+    GuestExecutionCancellationCheck external =
+        g_guest_execution_cancellation_check.load(std::memory_order_acquire);
+    return (external != nullptr && external()) ||
+           (cancellation_enabled() && cancellation_requested() &&
+            asynchronous_cancellation());
   });
   cpu_->SetSyscallHandler(std::move(syscall_handler));
+}
+
+void SetGuestExecutionCancellationCheck(
+    GuestExecutionCancellationCheck check) {
+  g_guest_execution_cancellation_check.store(check,
+                                             std::memory_order_release);
 }
 
 std::string GuestThread::name() const {

@@ -292,6 +292,7 @@ std::string DirName(const std::string& path) {
 // 失败 "FAIL <error>"。
 std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
   std::string result;
+  dexvm::runtime::ResetGuestExecutionCancel();
 
   do {
     if (boot_path == nullptr || app_path == nullptr) {
@@ -453,10 +454,18 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
       run.height = guest_h;
       std::string guest_err;
       if (!dexvm::session::RunGuestSession(&run, &guest_err)) {
+        if (dexvm::runtime::GuestExecutionCancelled()) {
+          result = "OK stopped";
+          break;
+        }
         result = "FAIL guest runtime: " + guest_err;
         break;
       }
       if (!run.driver_ok) {
+        if (dexvm::runtime::GuestExecutionCancelled()) {
+          result = "OK stopped";
+          break;
+        }
         result = "FAIL " + driver.error();
         break;
       }
@@ -648,6 +657,7 @@ jbyteArray NativeGetStartingWindow(JNIEnv* env, jclass) {
 }
 
 void NativeSessionStop(JNIEnv*, jclass) {
+  dexvm::runtime::RequestGuestExecutionCancel();
   std::lock_guard<std::mutex> lk(g_session_state.mu);
   g_session_state.stop_requested = true;
 }

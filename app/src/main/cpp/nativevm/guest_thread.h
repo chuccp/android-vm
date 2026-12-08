@@ -50,6 +50,10 @@ struct GuestBarrierAttributes {
   int pshared = 0;
 };
 
+using GuestExecutionCancellationCheck = bool (*)();
+void SetGuestExecutionCancellationCheck(
+    GuestExecutionCancellationCheck check);
+
 inline constexpr size_t kGuestCpuSetSize = 128;
 
 struct GuestThreadAttributes {

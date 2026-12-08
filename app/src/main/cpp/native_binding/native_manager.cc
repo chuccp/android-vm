@@ -910,6 +910,8 @@ bool NativeManager::LoadGuestNativeLibrary(
     return library->on_load_ok;
   }
   if (guest_vm_ == nullptr) {
+    nativevm::SetGuestExecutionCancellationCheck(
+        &dexvm::runtime::GuestExecutionCancelled);
     guest_vm_ = std::make_unique<nativevm::GuestNativeRuntime>();
     guest_vm_->SetProcessIdentity(guest_process_package_,
                                   guest_process_data_root_);

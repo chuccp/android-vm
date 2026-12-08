@@ -129,7 +129,7 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、精确白名单整数 NEON、无 flag 副作用的 FMOV/FABS/FNEG/vector ABS/NEG、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复；`TPIDR_EL0` 只更新 guest context，不写宿主 TLS | 带 FPSR/异常语义的 SIMD-FP/scalar-FP 仍走 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
 | AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效、跨解释器 NZCV 位域转换和显式 runtime/fault 边界 | scalar-FP 原生 codegen 与完整 ISA/frames 尚未完成 | 部分完成 |
 | Bionic syscall | `guest_syscall.cc` 覆盖 FD、mmap、socket、stat、inotify 等 | UID/GID/SELinux/挂载/路径逃逸策略不完整 | 部分完成 |
-| pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试；运行时销毁会取消并等待所有活动 carrier，分离线程也不能越过 signal/syscall seam 析构 | 长时间阻塞宿主 I/O 的强制回收、完整 TSAN soak 和更多取消点仍需扩展 | 已验证主链与销毁边界 |
+| pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试；运行时销毁会取消并等待所有活动 carrier，分离线程也不能越过 signal/syscall seam 析构；会话停止会同时关闭调度器并传递到解释器、JIT 和 Guest AArch64 carrier | 长时间阻塞宿主 I/O 的强制回收、完整 TSAN soak 和更多取消点仍需扩展 | 已验证主链、销毁与启动期取消边界 |
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer；pending 聚合计数让空闲指令边界跳过全局锁 | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
 | ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、handle 依赖闭包 dlsym、RTLD_GLOBAL/LOCAL、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |

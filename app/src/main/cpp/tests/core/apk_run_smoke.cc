@@ -308,6 +308,23 @@ int main(int argc, char** argv) {
           "java.lang.StringBuilder: VM builtin wins (runtime.dex 不得遮蔽)");
   }
 
+  // Session stop must abort guest execution without fabricating a Java exception.
+  {
+    VClass* entry = linker.FindClass(&state, app_loader, "Lcom/coke/target/TargetEntry;");
+    CHECK(entry != nullptr && linker.InitializeClass(entry, &state),
+          "cancellation fixture class ready");
+    VMethod* run = entry != nullptr ? FindMethod(entry, "run", {}, "I", true) : nullptr;
+    CHECK(run != nullptr, "cancellation fixture method ready");
+    dexvm::runtime::RequestGuestExecutionCancel();
+    Value result{};
+    bool invoked = run != nullptr &&
+                   InvokeMethod(state, run, nullptr, 0, &result);
+    CHECK(!invoked && dexvm::runtime::GuestExecutionCancelled() &&
+              !state.HasPendingException(),
+          "guest execution cancellation aborts without a Java exception");
+    dexvm::runtime::ResetGuestExecutionCancel();
+  }
+
   // ---- 哨兵 int 断言表（34 类分发契约；main GuestTask 上下文执行）----
   int g_gaps = 0;  // 已知 VM 缺口观测（api_matrix 口径：不计 FAIL）
   for (const Probe& probe : kProbes) {

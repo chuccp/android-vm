@@ -959,6 +959,7 @@ namespace {
 // 原子交换）；宿主侧采样线程周期性读取，定位 MainActivity.onCreate 内的热点。
 std::atomic<bool> g_method_profile_on{false};
 std::atomic<VMethod*> g_current_method{nullptr};
+std::atomic<bool> g_guest_execution_cancelled{false};
 // 采样读者闸门：采样线程在共享锁内读取 g_current_method 并拷出描述串；
 // 关闭采样（随后调用方会销毁 linker）取独占锁——保证返回后不再有读者
 // 解引用 VMethod*（修复会话失败拆栈时采样线程踩释放内存的 SIGSEGV）。
@@ -1875,11 +1876,26 @@ void SetGuestMethodTrace(std::string patterns) {
   g_guest_trace_on.store(!g_guest_trace_patterns.empty(), std::memory_order_relaxed);
 }
 
+void RequestGuestExecutionCancel() {
+  g_guest_execution_cancelled.store(true, std::memory_order_release);
+  const GuestSchedOps* ops = GuestSched();
+  if (ops != nullptr && ops->request_stop != nullptr) ops->request_stop();
+}
+
+void ResetGuestExecutionCancel() {
+  g_guest_execution_cancelled.store(false, std::memory_order_release);
+}
+
+bool GuestExecutionCancelled() {
+  return g_guest_execution_cancelled.load(std::memory_order_relaxed);
+}
+
 bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg_count,
                   Value* result) {
   Value local_result{};
   if (result == nullptr) result = &local_result;
   result->l = 0;
+  if (GuestExecutionCancelled()) return false;
   if (method == nullptr) {
     ThrowUnsupportedOperationException(state, "invoke null method");
     return false;
@@ -2681,6 +2697,7 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
   Value pending_result{};  // invoke/filled-new-array 结果，move-result* 读取
   ObjHeader* delivered = nullptr;  // handler 入口待 move-exception 取走的异常
   bool have_delivered = false;
+  uint32_t cancellation_poll = 0;
 
   state.frame_stack.push_back(&frame);
   // M4.4：frame_stack 为多 GuestTask 共享的活跃帧集（GC root / 抛点栈快照）。
@@ -2701,6 +2718,9 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
   } guard{&state.frame_stack, &frame};
 
   for (;;) {
+    if ((++cancellation_poll & 0xffu) == 0 && GuestExecutionCancelled()) {
+      return false;
+    }
     // 异常停步：当前 frame 查 handler；未命中 unwind 递交 caller
     if (state.HasPendingException()) {
       // 裸兜底异常升级（docs 12 章 22.10）：堆耗尽归因的裸对象换预分配真
@@ -3614,6 +3634,7 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
         }
         Value call_result{};
         if (!DoCall(state, frame, resolved, kind, cs, &call_result)) {
+          if (GuestExecutionCancelled()) return false;
           // 异常驱动控制流：DoCall 失败必须挂 pending exception（否则本 pc 无前进
           // 无限重试——intrinsic 裸 *ok=false 挂死根因防御）。无异常按内部错误兜底。
           if (!state.HasPendingException()) {

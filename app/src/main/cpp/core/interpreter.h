@@ -114,6 +114,12 @@ bool FormatCurrentGuestMethod(std::string* out);
 bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg_count,
                   Value* result);
 
+// Session-owned execution cancellation. A stop request is visible to every
+// active GuestTask and aborts guest code without fabricating a Java exception.
+void RequestGuestExecutionCancel();
+void ResetGuestExecutionCancel();
+bool GuestExecutionCancelled();
+
 // JNI NewObject(String, ...) 承接面：ART 中 String.<init> 是真实构造器，JNI
 // 与解释器同语义；本 VM 的 String 为 VString 布局、<init> 是骨架，JNI 直调
 // InvokeMethod 不会填充内容。此入口按 StringFactory 同一套规则从构造器实参
