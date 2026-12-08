@@ -106,6 +106,15 @@ public final class ShellChecks {
         return got == expected ? "integrity:ok" : "integrity:fail:" + got;
     }
 
+    public static String checkNonvirtualReentry() {
+        String err = ensureReady();
+        if (err != null) return "nonvirtual:fail:" + err;
+        int got = ShellNative.nonvirtualRoundtrip(new ShellNative.CallbackTarget());
+        if (got != 0x4f22) return "nonvirtual:fail:return:" + got;
+        return ShellNative.nonvirtualCallbackValue() == 0x4f22
+                ? "nonvirtual:ok" : "nonvirtual:fail:value";
+    }
+
     public static String checkTracerProbe() {
         String err = ensureReady();
         if (err != null) return "tracerProbe:fail:" + err;

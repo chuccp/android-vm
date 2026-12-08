@@ -72,6 +72,28 @@ public final class ThirdPartyChecks {
         }
     }
 
+    public static String checkJacksonReadValueNode() {
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            com.fasterxml.jackson.databind.JsonNode empty =
+                    mapper.readValue("{}", com.fasterxml.jackson.databind.JsonNode.class);
+            if (empty == null || !empty.isObject()) {
+                return "jacksonReadValueNode:fail:empty";
+            }
+            com.fasterxml.jackson.databind.JsonNode parsed = mapper.readValue(
+                    "{\"count\":3,\"nested\":{\"enabled\":true}}",
+                    com.fasterxml.jackson.databind.JsonNode.class);
+            if (parsed == null || !parsed.path("nested").path("enabled").asBoolean()) {
+                return "jacksonReadValueNode:fail:tree";
+            }
+            return parsed.path("count").asLong(7L) == 3L
+                    ? "jacksonReadValueNode:ok"
+                    : "jacksonReadValueNode:fail:asLong";
+        } catch (Throwable failure) {
+            return "jacksonReadValueNode:fail:" + reason(failure);
+        }
+    }
+
     public static String checkGson() {
         try {
             Gson gson = new Gson();

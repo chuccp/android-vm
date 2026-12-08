@@ -164,6 +164,7 @@ int main(int argc, char** argv) {
   } kChecks[] = {
       {"checkJacksonTree", "jacksonTree:ok", true},
       {"checkJacksonPretty", "jacksonPretty:ok", false},
+      {"checkJacksonReadValueNode", "jacksonReadValueNode:ok", true},
       {"checkGson", "gson:ok", true},
       {"checkCommonsLang", "commonsLang:ok", false},
       {"checkOkioHash", "okioHash:ok", true},

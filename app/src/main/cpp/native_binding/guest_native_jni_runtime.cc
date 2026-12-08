@@ -1281,12 +1281,26 @@ bool GuestNativeJniRuntime::InvokeMethod(
     nativevm::A64Cpu& cpu) {
   const jvalue* values = arguments.empty() ? nullptr : arguments.data();
   auto* table = env_->functions;
+  const nativevm::A64ThreadContext saved_context = cpu.context();
+  const auto restore_context = [&] { cpu.context() = saved_context; };
   auto set_integer = [&](auto value) {
+    restore_context();
     cpu.SetReturnValue(static_cast<uint64_t>(value));
     return true;
   };
   auto set_object = [&](jobject value) {
+    restore_context();
     cpu.SetReturnValue(reinterpret_cast<uint64_t>(value));
+    return true;
+  };
+  auto set_float = [&](jfloat value) {
+    restore_context();
+    cpu.SetFloatReturn(value);
+    return true;
+  };
+  auto set_double = [&](jdouble value) {
+    restore_context();
+    cpu.SetDoubleReturn(value);
     return true;
   };
   const jclass klass = reinterpret_cast<jclass>(clazz);
@@ -1320,15 +1334,14 @@ bool GuestNativeJniRuntime::InvokeMethod(
           return set_integer(
               table->CallLongMethodA(env_, receiver, method_id, values));
         case 'F':
-          cpu.SetFloatReturn(
+          return set_float(
               table->CallFloatMethodA(env_, receiver, method_id, values));
-          return true;
         case 'D':
-          cpu.SetDoubleReturn(
+          return set_double(
               table->CallDoubleMethodA(env_, receiver, method_id, values));
-          return true;
         default:
           table->CallVoidMethodA(env_, receiver, method_id, values);
+          restore_context();
           cpu.SetReturnValue(0);
           return true;
       }
@@ -1356,16 +1369,15 @@ bool GuestNativeJniRuntime::InvokeMethod(
           return set_integer(table->CallNonvirtualLongMethodA(
               env_, receiver, klass, method_id, values));
         case 'F':
-          cpu.SetFloatReturn(table->CallNonvirtualFloatMethodA(
+          return set_float(table->CallNonvirtualFloatMethodA(
               env_, receiver, klass, method_id, values));
-          return true;
         case 'D':
-          cpu.SetDoubleReturn(table->CallNonvirtualDoubleMethodA(
+          return set_double(table->CallNonvirtualDoubleMethodA(
               env_, receiver, klass, method_id, values));
-          return true;
         default:
           table->CallNonvirtualVoidMethodA(env_, receiver, klass, method_id,
                                           values);
+          restore_context();
           cpu.SetReturnValue(0);
           return true;
       }
@@ -1393,15 +1405,14 @@ bool GuestNativeJniRuntime::InvokeMethod(
           return set_integer(
               table->CallStaticLongMethodA(env_, klass, method_id, values));
         case 'F':
-          cpu.SetFloatReturn(
+          return set_float(
               table->CallStaticFloatMethodA(env_, klass, method_id, values));
-          return true;
         case 'D':
-          cpu.SetDoubleReturn(
+          return set_double(
               table->CallStaticDoubleMethodA(env_, klass, method_id, values));
-          return true;
         default:
           table->CallStaticVoidMethodA(env_, klass, method_id, values);
+          restore_context();
           cpu.SetReturnValue(0);
           return true;
       }

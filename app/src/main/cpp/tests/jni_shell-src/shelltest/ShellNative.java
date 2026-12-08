@@ -11,6 +11,7 @@ package shelltest;
  */
 public final class ShellNative {
     private static volatile int callbackValue;
+    private static volatile int nonvirtualCallbackValue;
 
     private ShellNative() {
     }
@@ -39,6 +40,9 @@ public final class ShellNative {
     /** CallStaticVoidMethod 回调（0x4f21 观测值）。 */
     public static native int callbackRoundtrip();
 
+    /** CallNonvirtualVoidMethod 返回后外层 native 继续执行的回归面。 */
+    public static native int nonvirtualRoundtrip(CallbackTarget target);
+
     /** TracerPid 反调试探测素材（0/1，观测值不作强判据）。 */
     public static native int tracerProbe();
 
@@ -48,5 +52,15 @@ public final class ShellNative {
 
     public static void onNativeCallback(int value) {
         callbackValue = value;
+    }
+
+    public static int nonvirtualCallbackValue() {
+        return nonvirtualCallbackValue;
+    }
+
+    public static final class CallbackTarget {
+        public void onNonvirtualCallback(int value) {
+            nonvirtualCallbackValue = value;
+        }
     }
 }

@@ -133,6 +133,21 @@ static jint JNICALL ShellCallback(JNIEnv* env, jclass fixture) {
   return env->ExceptionCheck() ? -2 : 0x4f21;
 }
 
+static jint JNICALL ShellNonvirtualRoundtrip(JNIEnv* env, jclass, jobject target) {
+  if (target == nullptr) return -1;
+  jclass target_class = env->GetObjectClass(target);
+  if (target_class == nullptr) return -2;
+  const jmethodID callback =
+      env->GetMethodID(target_class, "onNonvirtualCallback", "(I)V");
+  if (callback == nullptr) {
+    env->DeleteLocalRef(target_class);
+    return -3;
+  }
+  env->CallNonvirtualVoidMethod(target, target_class, callback, 0x4f22);
+  env->DeleteLocalRef(target_class);
+  return env->ExceptionCheck() ? -4 : 0x4f22;
+}
+
 static jint JNICALL ShellTracerProbe(JNIEnv*, jclass) {
   return TracerDetected() ? 1 : 0;
 }
@@ -152,6 +167,9 @@ const JNINativeMethod kShellMethods[] = {
      reinterpret_cast<void*>(&ShellIntegrity)},
     {const_cast<char*>("callbackRoundtrip"), const_cast<char*>("()I"),
      reinterpret_cast<void*>(&ShellCallback)},
+    {const_cast<char*>("nonvirtualRoundtrip"),
+     const_cast<char*>("(Lshelltest/ShellNative$CallbackTarget;)I"),
+     reinterpret_cast<void*>(&ShellNonvirtualRoundtrip)},
     {const_cast<char*>("tracerProbe"), const_cast<char*>("()I"),
      reinterpret_cast<void*>(&ShellTracerProbe)},
 };

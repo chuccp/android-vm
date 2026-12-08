@@ -252,6 +252,8 @@ int main(int argc, char** argv) {
   RunCheck(state, linker, checks, "checkFailThrows", {}, nullptr, "throw:ok");
   RunCheck(state, linker, checks, "checkCallback", {}, nullptr, "callback:ok");
   RunCheck(state, linker, checks, "checkIntegrity", {}, nullptr, "integrity:ok");
+  RunCheck(state, linker, checks, "checkNonvirtualReentry", {}, nullptr,
+           "nonvirtual:ok");
   RunCheck(state, linker, checks, "checkTracerProbe", {}, nullptr,
            "tracerProbe:ok");
 
