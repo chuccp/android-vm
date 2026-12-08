@@ -4478,7 +4478,7 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                        "Landroid/app/FragmentManager;", stat, VmFragmentManagerForActivity);
   }
 
-  return activity;
+  return nullptr;
 }
 
 namespace {

@@ -20,6 +20,7 @@
 #include "core/framework_api/misc.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
+#include "core/lib_object_factory.h"
 #include "core/vm_types.h"
 #include "model/object_access.h"
 
@@ -724,7 +725,8 @@ Value WifiInfoToString(VMState& state, VObject*, const Value*, size_t, bool* ok)
 }
 
 VObject* NewWifiInfo(VMState& state) {
-  return Alloc(state, "Landroid/net/wifi/WifiInfo;");
+  bool ok = true;
+  return NewLibObject(state, "Landroid/net/wifi/WifiInfo;", {}, nullptr, 0, &ok);
 }
 
 VObject* NewConnectivityManager(VMState& state) {
@@ -973,23 +975,6 @@ void RegisterNetworkBuiltins(ClassLinker* linker, std::vector<VClass*>* all) {
     AddIntrinsicMethod(wifi, "isWifiEnabled", {}, "Z", kPub, WifiIsEnabled);
     AddIntrinsicMethod(wifi, "setWifiEnabled", {"Z"}, "Z", kPub, WifiIsEnabled);
     AddIntrinsicMethod(wifi, "getWifiState", {}, "I", kPub, WifiGetState);
-  }
-  VClass* wifi_info =
-      MakeClass(linker, all, "Landroid/net/wifi/WifiInfo;", object, 0, kPub);
-  if (wifi_info != nullptr) {
-    AddIntrinsicMethod(wifi_info, "<init>", {}, "V", kPub | kCtor, NetNoOp);
-    AddIntrinsicMethod(wifi_info, "getSSID", {}, "Ljava/lang/String;", kPub,
-                       WifiInfoGetSSID);
-    AddIntrinsicMethod(wifi_info, "getBSSID", {}, "Ljava/lang/String;", kPub,
-                       WifiInfoGetBSSID);
-    AddIntrinsicMethod(wifi_info, "getMacAddress", {}, "Ljava/lang/String;", kPub,
-                       WifiInfoGetMac);
-    AddIntrinsicMethod(wifi_info, "getNetworkId", {}, "I", kPub, ReturnMinusOne);
-    AddIntrinsicMethod(wifi_info, "getRssi", {}, "I", kPub, ReturnNegative55);
-    AddIntrinsicMethod(wifi_info, "getLinkSpeed", {}, "I", kPub, Return866);
-    AddIntrinsicMethod(wifi_info, "getFrequency", {}, "I", kPub, Return5180);
-    AddIntrinsicMethod(wifi_info, "toString", {}, "Ljava/lang/String;", kPub,
-                       WifiInfoToString);
   }
 }
 
