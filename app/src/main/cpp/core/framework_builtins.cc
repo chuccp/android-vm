@@ -1466,6 +1466,31 @@ Value ServiceIsForeground(VMState& state, VObject* self, const Value* args, size
   return result;
 }
 
+VObject* VmServiceArg(const Value* args, size_t n) {
+  return n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+}
+
+Value VmServiceStopSelf(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  return ServiceStopSelf(state, VmServiceArg(args, n), nullptr, 0, ok);
+}
+
+Value VmServiceStopSelfResult(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  return ServiceStopSelfResult(state, VmServiceArg(args, n), nullptr, 0, ok);
+}
+
+Value VmServiceStartForeground(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  return ServiceStartForeground(state, VmServiceArg(args, n), n > 1 ? args + 1 : nullptr,
+                                n > 1 ? n - 1 : 0, ok);
+}
+
+Value VmServiceStopForeground(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  return ServiceStopForeground(state, VmServiceArg(args, n), nullptr, 0, ok);
+}
+
+Value VmServiceIsForeground(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  return ServiceIsForeground(state, VmServiceArg(args, n), nullptr, 0, ok);
+}
+
 // 数据根读写（framework_builtins.h 公开面；内部态在匿名域）
 }  // namespace
 void SetContextDataDir(const std::string& dir) { g_ctx_data_dir = dir; }
@@ -4295,43 +4320,23 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     }
   }
 
-// ---- android.app.Service（bindService 同进程本地服务基类） ----
-  // AOSP Service 生命周期面：子类覆写；VM 的 bindService 走本地投影直调
-  // onCreate/onBind（不经 AMS）。binder 缝由 lib Binder 本地接口短路承接。
-  VClass* service = nullptr;
-  if (ctx_wrapper != nullptr) {
-    service = MakeClass(linker, &all, "Landroid/app/Service;", ctx_wrapper, 24,
-                        kAccPublic | kAccAbstract);
-    AddMethodSkeleton(service, "<init>", {}, "V", ctor);
-    AddIntrinsicMethod(service, "onCreate", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(service, "onStartCommand", {"Landroid/content/Intent;", "I", "I"}, "I",
-                       pub, ReturnZeroInt);
-    AddIntrinsicMethod(service, "onBind", {"Landroid/content/Intent;"}, "Landroid/os/IBinder;",
-                       pub, ReturnNull);
-    AddIntrinsicMethod(service, "onUnbind", {"Landroid/content/Intent;"}, "Z", pub,
-                       ReturnZeroInt);
-    AddIntrinsicMethod(service, "onRebind", {"Landroid/content/Intent;"}, "V", pub, NoOp);
-    AddIntrinsicMethod(service, "onDestroy", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(service, "onConfigurationChanged",
-                       {"Landroid/content/res/Configuration;"}, "V", pub, NoOp);
-    AddIntrinsicMethod(service, "onLowMemory", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(service, "onTrimMemory", {"I"}, "V", pub, NoOp);
-    AddIntrinsicMethod(service, "onTaskRemoved", {"Landroid/content/Intent;"}, "V", pub, NoOp);
-    AddIntrinsicMethod(service, "getApplication", {}, "Landroid/app/Application;", pub,
-                       ReturnNull);
-    AddIntrinsicMethod(service, "stopSelf", {}, "V", pub, ServiceStopSelf);
-    AddIntrinsicMethod(service, "stopSelf", {"I"}, "V", pub, ServiceStopSelf);
-    AddIntrinsicMethod(service, "stopSelfResult", {"I"}, "Z", pub, ServiceStopSelfResult);
-    AddIntrinsicMethod(service, "startForeground", {"I", "Landroid/app/Notification;"}, "V",
-                       pub, ServiceStartForeground);
-    AddIntrinsicMethod(service, "startForeground",
-                       {"I", "Landroid/app/Notification;", "I"}, "V", pub,
-                       ServiceStartForeground);
-    AddIntrinsicMethod(service, "stopForeground", {"Z"}, "V", pub, ServiceStopForeground);
-    AddIntrinsicMethod(service, "stopForeground", {"I"}, "V", pub, ServiceStopForeground);
-    AddIntrinsicMethod(service, "isForeground", {}, "Z", pub, ServiceIsForeground);
+  // android.app.Service is a runtime-lib class. These statics are the narrow
+  // seam to the VM-owned GuestServiceRuntime record.
+  VClass* vm_service =
+      MakeClass(linker, &all, "Landroid/app/VmService;", object, 0, pub | kAccFinal);
+  if (vm_service != nullptr) {
+    AddIntrinsicMethod(vm_service, "stopSelf", {"Landroid/app/Service;"}, "V", stat,
+                       VmServiceStopSelf);
+    AddIntrinsicMethod(vm_service, "stopSelfResult", {"Landroid/app/Service;"}, "Z", stat,
+                       VmServiceStopSelfResult);
+    AddIntrinsicMethod(vm_service, "startForeground",
+                       {"Landroid/app/Service;", "I", "Landroid/app/Notification;"}, "V", stat,
+                       VmServiceStartForeground);
+    AddIntrinsicMethod(vm_service, "stopForeground", {"Landroid/app/Service;"}, "V", stat,
+                       VmServiceStopForeground);
+    AddIntrinsicMethod(vm_service, "isForeground", {"Landroid/app/Service;"}, "Z", stat,
+                       VmServiceIsForeground);
   }
-  (void)service;
 
   // ---- android.content.Intent：lib 归位（§31.7 B 档 POJO→lib——Intent 数据面
   // putExtra/getXxxExtra 族随 runtime.dex android/content/Intent.java 承接），
