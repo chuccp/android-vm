@@ -1605,7 +1605,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
   // 值 = 当前 Android 构建目标对应的设备/ABI 身份；不伪造推断值。
   VClass* build = MakeClass(linker, &all, "Landroid/os/Build;", object, 0, kAccPublic);
   VClass* build_ver = MakeClass(linker, &all, "Landroid/os/Build$VERSION;", object, 0, kAccPublic);
-  VClass* sdk_ext = MakeClass(linker, &all, "Landroid/os/ext/SdkExtensions;", object, 0,
+  VClass* sdk_ext = MakeClass(linker, &all, "Landroid/os/ext/VmSdkExtensions;", object, 0,
                               kAccPublic);
   if (sdk_ext != nullptr) {
     // AndroidX BuildCompat 在 API 30+ 读取扩展版本；完整平台 API 的扩展按 0 投影。
