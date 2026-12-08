@@ -782,8 +782,11 @@ Value PFDCloseFd(VMState& state, VObject* self, const Value* args, size_t n, boo
 
 Value FileResolvePath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self; (void)ok;
-  std::string parent = (n >= 1 && args[0].ref != nullptr) ? FileArg(args[0]) : "";
-  std::string child = (n >= 2 && args[1].ref != nullptr) ? FileArg(args[1]) : "";
+  // java.io.File.path is a Guest-visible name. VFS projection belongs only to
+  // syscall/file-operation natives; applying it here corrupts child paths and
+  // makes later native calls translate an already translated path again.
+  std::string parent = (n >= 1 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";
+  std::string child = (n >= 2 && args[1].ref != nullptr) ? Mutf8Arg(args[1]) : "";
   std::string joined;
   if (parent.empty()) {
     joined = child;

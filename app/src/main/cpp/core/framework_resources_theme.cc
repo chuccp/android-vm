@@ -117,7 +117,7 @@ VObject* MakeXmlParserObject(VMState& state, const std::vector<apk::XmlResEvent>
     for (const auto& a : e.attrs) {
       SetArrRef(keys, attr_cursor, reinterpret_cast<ObjHeader*>(ResAllocStr(state, a.name)));
       std::string value = a.value;
-      // XmlPullParser.getAttributeValue forms a string from the typed value
+// XML.getAttributeValue forms a string from the typed value
       // when AXML has no raw string (numeric animator attributes commonly do).
       if (value.empty()) {
         if (a.value_type == 0x04) {  // TYPE_FLOAT
@@ -136,12 +136,22 @@ VObject* MakeXmlParserObject(VMState& state, const std::vector<apk::XmlResEvent>
       attr_cursor++;
     }
   }
-  SetRefField(obj, 0, reinterpret_cast<ObjHeader*>(types));
-  SetRefField(obj, 8, reinterpret_cast<ObjHeader*>(names));
-  SetRefField(obj, 16, reinterpret_cast<ObjHeader*>(keys));
-  SetRefField(obj, 24, reinterpret_cast<ObjHeader*>(vals));
-  SetRefField(obj, 32, reinterpret_cast<ObjHeader*>(span));
-  SetIField(obj, 40, 0);
+  auto set_ref = [&](const char* name, ObjHeader* value) {
+    VField* field = FindInstanceField(klass, name);
+    if (field == nullptr) return false;
+    SetRefField(obj, field->offset, value);
+    return true;
+  };
+  if (!set_ref("mTypes", reinterpret_cast<ObjHeader*>(types)) ||
+      !set_ref("mNames", reinterpret_cast<ObjHeader*>(names)) ||
+      !set_ref("mAttrKeys", reinterpret_cast<ObjHeader*>(keys)) ||
+      !set_ref("mAttrVals", reinterpret_cast<ObjHeader*>(vals)) ||
+      !set_ref("mSpan", reinterpret_cast<ObjHeader*>(span))) {
+    return nullptr;
+  }
+  VField* pos = FindInstanceField(klass, "mPos");
+  if (pos == nullptr) return nullptr;
+  SetIField(obj, pos->offset, 0);
   return obj;
 }
 
@@ -319,96 +329,6 @@ Value ResGetStringArray(VMState& state, VObject* self, const Value* args, size_t
               reinterpret_cast<ObjHeader*>(ResAllocStr(state, out[i])));
   }
   r.ref = arr;
-  return r;
-}
-
-// XmlBlock$Parser.next()：XmlPullParser 事件流（1=END_DOCUMENT 2=START_TAG 3=END_TAG）
-Value XmlNext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  VField* pos_f = FindInstanceField(self->klass, "mPos");
-  VField* types_f = FindInstanceField(self->klass, "mTypes");
-  int32_t pos = pos_f != nullptr ? GetIField(self, pos_f->offset) : 0;
-  ObjHeader* arr = types_f != nullptr ? GetRefField(self, types_f->offset) : nullptr;
-  VArray* types = reinterpret_cast<VArray*>(arr);
-  if (types == nullptr || pos >= types->length) {
-    r.i = 1;  // END_DOCUMENT（到尾恒定）
-    return r;
-  }
-  uint64_t slot = 0;
-  std::memcpy(&slot, types->data() + static_cast<size_t>(pos) * 8, sizeof(slot));
-  r.i = static_cast<int32_t>(slot);
-  if (pos_f != nullptr) SetIField(self, pos_f->offset, pos + 1);
-  return r;
-}
-
-// 当前事件（mPos-1）属性游标辅助
-namespace {
-bool XmlCurrentSpan(VObject* self, int32_t* ev_idx, int32_t* start, int32_t* count) {
-  VField* pos_f = FindInstanceField(self->klass, "mPos");
-  VField* span_f = FindInstanceField(self->klass, "mSpan");
-  ObjHeader* span_arr = span_f != nullptr ? GetRefField(self, span_f->offset) : nullptr;
-  int32_t pos = pos_f != nullptr ? GetIField(self, pos_f->offset) : 0;
-  VArray* span = reinterpret_cast<VArray*>(span_arr);
-  if (span == nullptr || pos <= 0 || pos * 2 > span->length) return false;
-  int32_t idx = pos - 1;
-  uint64_t s0 = 0;
-  uint64_t s1 = 0;
-  std::memcpy(&s0, span->data() + static_cast<size_t>(idx) * 2 * 8, sizeof(s0));
-  std::memcpy(&s1, span->data() + static_cast<size_t>(idx) * 2 * 8 + 8, sizeof(s1));
-  *ev_idx = idx;
-  *start = static_cast<int32_t>(s0);
-  *count = static_cast<int32_t>(s1);
-  return true;
-}
-
-}  // namespace
-Value XmlGetName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  int32_t idx = 0, start = 0, count = 0;
-  if (!XmlCurrentSpan(self, &idx, &start, &count)) return r;
-  VField* names_f = FindInstanceField(self->klass, "mNames");
-  ObjHeader* arr = names_f != nullptr ? GetRefField(self, names_f->offset) : nullptr;
-  VArray* names = reinterpret_cast<VArray*>(arr);
-  if (names == nullptr || idx >= names->length) return r;
-  r.ref = GetArrRef(names, idx);
-  if (r.ref == nullptr) {
-    r.ref = ResAllocStr(state, "");  // 无名事件（END_DOCUMENT）= 空串非 null（最小面）
-  }
-  return r;
-}
-
-Value XmlGetAttributeValue(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)n;
-  *ok = true;
-  Value r{};
-  std::string want = Mutf8Arg(args[1]);
-  int32_t idx = 0, start = 0, count = 0;
-  if (!XmlCurrentSpan(self, &idx, &start, &count)) return r;
-  VField* keys_f = FindInstanceField(self->klass, "mAttrKeys");
-  VField* vals_f = FindInstanceField(self->klass, "mAttrVals");
-  VArray* keys = reinterpret_cast<VArray*>(keys_f != nullptr ? GetRefField(self, keys_f->offset)
-                                                             : nullptr);
-  VArray* vals = reinterpret_cast<VArray*>(vals_f != nullptr ? GetRefField(self, vals_f->offset)
-                                                             : nullptr);
-  if (keys == nullptr || vals == nullptr) return r;
-  // namespace 最小面：paths XML 属性无命名空间，按名匹配（AOSP getAttributeValue(ns,
-  // name) 的 ns 参数在本消费面为 null；带前缀属性后置）
-  for (int32_t i = 0; i < count; i++) {
-    ObjHeader* k = GetArrRef(keys, start + i);
-    if (k == nullptr) continue;
-    if (static_cast<VString*>(k)->ToModifiedUtf8() == want) {
-      r.ref = GetArrRef(vals, start + i);  // AOSP：未命中返回 null
-      return r;
-    }
-  }
   return r;
 }
 

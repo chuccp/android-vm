@@ -138,7 +138,7 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | 媒体元数据 | `PlaybackState`、`MediaMetadata`、`MediaDescription`、`Rating`，以及同进程 `MediaSession`/`MediaController`、transport callback、状态订阅和 `VolumeProvider` | `MediaBrowser` 跨服务连接、队列订阅和跨进程 token 仍需扩展 | 已验证同进程状态机 |
 | 通知消息模型 | `RemoteInput` 结果/来源、`Person`、`Notification.Action.Builder`、`MessagingStyle/Message` 和 action 数组投影 | 宿主通知桥仍需消费 action/messaging 样式并映射系统消息模板 | 已验证构建链 |
 | Transition 模型 | `Transition`/`TransitionSet` 目标与排除目标、时长/延迟/插值器、listener、Epicenter、PathMotion、顺序集合和 `TransitionValues` | 实际 View 属性捕获与 Scene/动画驱动仍需由宿主渲染层接入 | 配置语义已验证 |
-| XML 引擎 | packaged KXML pull parser/serializer、`android.util.Xml.newPullParser/newSerializer/findEncodingByName` 和完整 XmlPull 接口面 | DOM/SAX 高级处理器和 AXML 资源事件流仍分别由资源模块承担 | 已验证文本 XML 往返 |
+| XML 引擎 | packaged KXML、lib 侧 XmlPull/XmlResource/XmlBlock parser、`android.util.Xml` 工厂；core 仅解析 AXML 字节和装配事件数组 | DOM/SAX 高级处理器仍未扩展 | 已验证文本 XML 与 AXML 往返 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
 | Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端；WebView data-directory 进程状态与 destroy 后拒绝继续加载 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
 | GLES/EGL | 宿主 EGL display/config/context、pbuffer、shader、readPixels | SurfaceTexture GPU 直连和 fence handoff 仍可扩展 | 已验证 host roundtrip |

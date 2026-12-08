@@ -374,6 +374,29 @@ int main(int argc, char** argv) {
       bool nok = CallVirtual(state, reinterpret_cast<VObject*>(out.ref), "next", {}, "I", nullptr,
                              0, &t);
       CHECK(nok && static_cast<int32_t>(t.i) == 2, "parser.next() 首事件 == START_TAG(paths)");
+      Value child_event{};
+      nok = CallVirtual(state, reinterpret_cast<VObject*>(out.ref), "next", {}, "I", nullptr,
+                        0, &child_event);
+      CHECK(nok && static_cast<int32_t>(child_event.i) == 2,
+            "parser.next() 子节点 == START_TAG");
+      auto read_attribute = [&](const char* name) {
+        Value attrs[2];
+        attrs[1].ref =
+            reinterpret_cast<ObjHeader*>(state.linker->AllocString(ToU16(name)));
+        Value value{};
+        const bool read =
+            CallVirtual(state, reinterpret_cast<VObject*>(out.ref),
+                        "getAttributeValue",
+                        {"Ljava/lang/String;", "Ljava/lang/String;"},
+                        "Ljava/lang/String;", attrs, 2, &value);
+        return read && value.ref != nullptr
+                   ? static_cast<VString*>(value.ref)->ToModifiedUtf8()
+                   : std::string();
+      };
+      CHECK(read_attribute("name") == "files",
+            "parser.getAttributeValue(name) == files");
+      CHECK(read_attribute("path") == "d1",
+            "parser.getAttributeValue(path) == d1");
     }
     state.ClearException();
   }

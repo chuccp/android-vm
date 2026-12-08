@@ -538,6 +538,7 @@ val runtimeClassesJar = tasks.register<Jar>("runtimeClassesJar") {
 
 val filteredBootLibrariesJar =
     tasks.register<Jar>("filteredBootLibrariesJar") {
+        inputs.property("derivedExclusions", derivedExclusionClasses)
         archiveFileName.set("runtime-boot-libraries.jar")
         destinationDirectory.set(
             layout.buildDirectory.dir("runtime-jar"),
