@@ -3984,15 +3984,88 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddStaticField(pull, "START_TAG", "I");
     AddStaticField(pull, "END_TAG", "I");
     AddStaticField(pull, "TEXT", "I");
+    AddStaticField(pull, "NO_NAMESPACE", "Ljava/lang/String;");
+    AddStaticField(pull, "XML_NS", "Ljava/lang/String;");
+    AddStaticField(pull, "FEATURE_PROCESS_NAMESPACES",
+                   "Ljava/lang/String;");
     pull->static_storage[0].i = 0;
     pull->static_storage[1].i = 1;
     pull->static_storage[2].i = 2;
     pull->static_storage[3].i = 3;
     pull->static_storage[4].i = 4;
-    AddMethodSkeleton(pull, "next", {}, "I", pub | kAccAbstract);
-    AddMethodSkeleton(pull, "getName", {}, "Ljava/lang/String;", pub | kAccAbstract);
-    AddMethodSkeleton(pull, "getAttributeValue", {"Ljava/lang/String;", "Ljava/lang/String;"},
+    pull->static_storage[5].ref = reinterpret_cast<ObjHeader*>(
+        linker->AllocString(u""));
+    pull->static_storage[6].ref = reinterpret_cast<ObjHeader*>(linker->AllocString(
+        u"http://www.w3.org/XML/1998/namespace"));
+    pull->static_storage[7].ref = reinterpret_cast<ObjHeader*>(linker->AllocString(
+        u"http://xmlpull.org/v1/doc/features.html#process-namespaces"));
+    AddMethodSkeleton(pull, "setFeature", {"Ljava/lang/String;", "Z"}, "V",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getFeature", {"Ljava/lang/String;"}, "Z",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "setProperty", {"Ljava/lang/String;", "Ljava/lang/Object;"},
+                      "V", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getProperty", {"Ljava/lang/String;"},
+                      "Ljava/lang/Object;", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "setInput",
+                      {"Ljava/io/Reader;"}, "V", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "setInput",
+                      {"Ljava/io/InputStream;", "Ljava/lang/String;"}, "V",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getInputEncoding", {}, "Ljava/lang/String;",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "defineEntityReplacementText",
+                      {"Ljava/lang/String;", "Ljava/lang/String;"}, "V",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getNamespaceCount", {"I"}, "I",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getNamespacePrefix", {"I"}, "Ljava/lang/String;",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getNamespaceUri", {"I"}, "Ljava/lang/String;",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getNamespace", {"Ljava/lang/String;"},
                       "Ljava/lang/String;", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getDepth", {}, "I", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getPositionDescription", {},
+                      "Ljava/lang/String;", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getLineNumber", {}, "I", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getColumnNumber", {}, "I", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getText", {}, "Ljava/lang/String;",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getTextCharacters", {}, "[C",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "isAttributeDefault", {"I"}, "Z",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getAttributeCount", {}, "I",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getAttributeNamespace", {"I"},
+                      "Ljava/lang/String;", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getAttributeName", {"I"},
+                      "Ljava/lang/String;", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getAttributePrefix", {"I"},
+                      "Ljava/lang/String;", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getAttributeType", {"I"},
+                      "Ljava/lang/String;", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getAttributeValue", {"I"},
+                      "Ljava/lang/String;", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getAttributeValue",
+                      {"Ljava/lang/String;", "Ljava/lang/String;"},
+                      "Ljava/lang/String;", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "isWhitespace", {}, "Z", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "isEmptyElementTag", {}, "Z", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getName", {}, "Ljava/lang/String;",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getNamespace", {}, "Ljava/lang/String;",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getPrefix", {}, "Ljava/lang/String;",
+                      pub | kAccAbstract);
+    AddMethodSkeleton(pull, "getEventType", {}, "I", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "next", {}, "I", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "nextToken", {}, "I", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "require", {"I", "Ljava/lang/String;", "Ljava/lang/String;"},
+                      "V", pub | kAccAbstract);
+    AddMethodSkeleton(pull, "nextText", {}, "Ljava/lang/String;",
+                      pub | kAccAbstract);
   }
   // XmlResourceParser（AOSP：extends XmlPullParser + AttributeSet + AutoCloseable；
   // 最小面 = 标签/属性遍历 + close；AttributeSet 全面后置）

@@ -67,6 +67,18 @@
       ]
     },
     {
+      "id": "net-sf-kxml2",
+      "version": "2.3.0",
+      "classes": [
+        "org.kxml2",
+        "org.xmlpull.v1"
+      ],
+      "externalClasses": [
+        "org.kxml2",
+        "org.xmlpull.v1"
+      ]
+    },
+    {
       "id": "java-io",
       "version": "1",
       "classes": [

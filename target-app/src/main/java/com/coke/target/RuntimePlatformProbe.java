@@ -18,8 +18,14 @@ import android.media.session.MediaController;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.util.LruCache;
+import android.util.Xml;
+
+import org.xmlpull.v1.XmlPullParser;
+import org.xmlpull.v1.XmlSerializer;
 
 import java.lang.reflect.Method;
+import java.io.StringReader;
+import java.io.StringWriter;
 
 final class RuntimePlatformProbe {
     private RuntimePlatformProbe() {}
@@ -355,6 +361,37 @@ final class RuntimePlatformProbe {
                     set.getOrdering() != TransitionSet.ORDERING_SEQUENTIAL ||
                     set.getDuration() != 500L) {
                 throw new AssertionError("transition model");
+            }
+        });
+        RuntimeCompletionProbe.check("platform.xml_roundtrip", () -> {
+            StringWriter output = new StringWriter();
+            XmlSerializer serializer = Xml.newSerializer();
+            serializer.setOutput(output);
+            serializer.startDocument("UTF-8", Boolean.TRUE);
+            serializer.startTag(null, "root");
+            serializer.attribute(null, "id", "7");
+            serializer.text("hello");
+            serializer.endTag(null, "root");
+            serializer.endDocument();
+            serializer.flush();
+
+            XmlPullParser parser = Xml.newPullParser();
+            parser.setInput(new StringReader(output.toString()));
+            boolean sawRoot = false;
+            boolean sawText = false;
+            for (int event = parser.getEventType();
+                    event != XmlPullParser.END_DOCUMENT;
+                    event = parser.next()) {
+                if (event == XmlPullParser.START_TAG) {
+                    sawRoot = "root".equals(parser.getName())
+                            && "7".equals(parser.getAttributeValue(null, "id"));
+                } else if (event == XmlPullParser.TEXT) {
+                    sawText = "hello".equals(parser.getText());
+                }
+            }
+            if (!sawRoot || !sawText ||
+                    Xml.findEncodingByName("utf-8") != Xml.Encoding.UTF_8) {
+                throw new AssertionError("XML pull/serializer roundtrip");
             }
         });
     }

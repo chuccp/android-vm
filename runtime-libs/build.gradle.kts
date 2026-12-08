@@ -34,6 +34,7 @@ val bootLibraries = configurations.create("bootLibraries")
 
 dependencies {
     bootLibraries("com.google.re2j:re2j:1.8")
+    bootLibraries("net.sf.kxml:kxml2:2.3.0")
     bootLibraries("org.json:json:20240303")
 }
 
@@ -545,6 +546,7 @@ val filteredBootLibrariesJar =
             bootLibraries.files.map { zipTree(it) }
         }) {
             include(pathPatterns(externalPackagePrefixes))
+            exclude(activeExclusionPatterns)
             exclude("META-INF/**", "module-info.class")
         }
     }

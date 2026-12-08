@@ -138,6 +138,7 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | 媒体元数据 | `PlaybackState`、`MediaMetadata`、`MediaDescription`、`Rating`，以及同进程 `MediaSession`/`MediaController`、transport callback、状态订阅和 `VolumeProvider` | `MediaBrowser` 跨服务连接、队列订阅和跨进程 token 仍需扩展 | 已验证同进程状态机 |
 | 通知消息模型 | `RemoteInput` 结果/来源、`Person`、`Notification.Action.Builder`、`MessagingStyle/Message` 和 action 数组投影 | 宿主通知桥仍需消费 action/messaging 样式并映射系统消息模板 | 已验证构建链 |
 | Transition 模型 | `Transition`/`TransitionSet` 目标与排除目标、时长/延迟/插值器、listener、Epicenter、PathMotion、顺序集合和 `TransitionValues` | 实际 View 属性捕获与 Scene/动画驱动仍需由宿主渲染层接入 | 配置语义已验证 |
+| XML 引擎 | packaged KXML pull parser/serializer、`android.util.Xml.newPullParser/newSerializer/findEncodingByName` 和完整 XmlPull 接口面 | DOM/SAX 高级处理器和 AXML 资源事件流仍分别由资源模块承担 | 已验证文本 XML 往返 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
 | Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端；WebView data-directory 进程状态与 destroy 后拒绝继续加载 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
 | GLES/EGL | 宿主 EGL display/config/context、pbuffer、shader、readPixels | SurfaceTexture GPU 直连和 fence handoff 仍可扩展 | 已验证 host roundtrip |
@@ -856,6 +857,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `PLATFORM-MEDIA-002` | `RuntimePlatformProbe` | 同进程 MediaSession/Controller 的 play/pause/seek/custom action、State/Metadata 订阅和 session release |
 | `PLATFORM-NOTIFICATION-001` | `RuntimePlatformProbe` | RemoteInput 结果往返、Person、Action remote inputs、MessagingStyle 消息顺序与通知内容投影 |
 | `UI-TRANSITION-001` | `RuntimePlatformProbe` | Transition target/exclude、时长/延迟、listener start/end、TransitionSet 顺序与成员访问 |
+| `PLATFORM-XML-001` | `RuntimePlatformProbe` | KXML serializer 写出文档，pull parser 读回元素、属性与文本，并校验编码枚举 |
 | `UI-WEBVIEW-001` | `RuntimeInputUiProbe` | data-directory suffix 仅允许设置一次；destroy 幂等，销毁后 loadUrl 抛 IllegalStateException |
 | `UI-A11Y-COLLECTION-001` | `RuntimeInputUiProbe` | 集合行列、层级、选择模式和 item 跨行列/heading/selected 元数据可设置、复制和读回 |
 | `ELFX-001` | `RuntimeElfProbe.libcxxShared()` | exceptions/RTTI/STL allocator/locale |
@@ -914,7 +916,7 @@ target-app/src/main/cpp/
 当前设备验收结果：
 
 ```text
-runtime completion: pass=65 gap=1 fail=0
+runtime completion: pass=66 gap=1 fail=0
 RUNTIME COMPLETION BASELINE PASS
 ```
 
