@@ -1404,6 +1404,17 @@ void ApplyApiStubs(ClassLinker* linker, bool dex_classes_only) {
 
 void ApplyFrameworkApiStubs(ClassLinker* linker) {
   ApplyApiStubs(linker, /*dex_classes_only=*/true);
+  if (VClass* application_info = linker->FindClass("Landroid/content/pm/ApplicationInfo;")) {
+    if (FindInstanceField(application_info, "nonLocalizedLabel") == nullptr) {
+      VField field;
+      field.declaring = application_info;
+      field.name = "nonLocalizedLabel";
+      field.type_descriptor = "Ljava/lang/CharSequence;";
+      field.access_flags = kAccPublic;
+      field.is_static = false;
+      application_info->instance_fields.push_back(std::move(field));
+    }
+  }
 }
 
 void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
@@ -1602,6 +1613,18 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(process, "myUid", {}, "I", stat, ProcessMyUid);
     AddIntrinsicMethod(process, "myProcessName", {}, "Ljava/lang/String;", stat,
                        AppGetProcessName);
+    AddIntrinsicMethod(process, "currentProcessName", {}, "Ljava/lang/String;", stat,
+                       [](VMState& state, VObject*, const Value*, size_t, bool* ok) {
+                         *ok = true;
+                         Value result{};
+                         const std::string& name = state.guest.current_process_name;
+                         if (!name.empty()) {
+                           std::u16string text(name.begin(), name.end());
+                           result.ref =
+                               reinterpret_cast<ObjHeader*>(state.linker->AllocString(text));
+                         }
+                         return result;
+                       });
     AddIntrinsicMethod(process, "myUserHandle", {}, "Landroid/os/UserHandle;", stat,
                        ProcessMyUserHandle);
     (void)process;

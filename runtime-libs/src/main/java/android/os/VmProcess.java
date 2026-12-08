@@ -9,5 +9,6 @@ public final class VmProcess {
     public static native int myTid();
     public static native int myUid();
     public static native String myProcessName();
+    public static native String currentProcessName();
     public static native UserHandle myUserHandle();
 }

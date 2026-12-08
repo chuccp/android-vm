@@ -484,6 +484,54 @@ Value RuntimeGetRuntime(VMState& state, VObject* self, const Value* args, size_t
   r.ref = k->static_storage[0].ref;
   return r;
 }
+
+Value RuntimeAddShutdownHook(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "hook == null");
+    *ok = false;
+    return Value{};
+  }
+  ObjHeader* hook = args[0].ref;
+  auto& hooks = state.guest.shutdown_hooks;
+  if (std::find(hooks.begin(), hooks.end(), hook) != hooks.end()) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Hook previously registered");
+    *ok = false;
+    return Value{};
+  }
+  hooks.push_back(hook);
+  if (state.heap != nullptr) state.heap->Pin(hook);
+  return Value{};
+}
+
+Value RuntimeRemoveShutdownHook(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "hook == null");
+    *ok = false;
+    Value result{};
+    return result;
+  }
+  auto& hooks = state.guest.shutdown_hooks;
+  auto found = std::find(hooks.begin(), hooks.end(), args[0].ref);
+  Value result{};
+  if (found == hooks.end()) return result;
+  hooks.erase(found);
+  result.i = 1;
+  return result;
+}
+
+void RunRuntimeShutdownHooks(VMState& state) {
+  std::vector<ObjHeader*> hooks;
+  hooks.swap(state.guest.shutdown_hooks);
+  for (ObjHeader* hook : hooks) {
+    if (hook != nullptr) {
+      CallVirtual(state, reinterpret_cast<VObject*>(hook), "run", {}, "V", nullptr, 0, nullptr);
+      if (state.HasPendingException()) state.ClearException();
+    }
+  }
+}
+
 Value RuntimeLoadLibrary(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   std::string name = (n > 0 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";

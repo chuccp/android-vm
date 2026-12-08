@@ -45,6 +45,11 @@ Value RuntimeFreeMemory(VMState& state, VObject* self, const Value* args, size_t
 Value RuntimeExec(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value RuntimeGc(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value RuntimeGetRuntime(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value RuntimeAddShutdownHook(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok);
+Value RuntimeRemoveShutdownHook(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok);
+void RunRuntimeShutdownHooks(VMState& state);
 Value RuntimeLoad(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value RuntimeLoadLibrary(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value RuntimeMaxMemory(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

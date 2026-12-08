@@ -82,6 +82,8 @@ struct GuestVmState {
   bool pumping = false;
   VObject* message_pool = nullptr;
   int32_t message_pool_size = 0;
+  std::vector<ObjHeader*> shutdown_hooks;
+  std::string current_process_name;
   size_t idle_handler_runs = 0;
   std::map<std::string, VObject*> provider_instances;
   VObject* content_resolver = nullptr;

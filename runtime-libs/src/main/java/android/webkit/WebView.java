@@ -1,12 +1,16 @@
 package android.webkit;
 
 import android.content.Context;
+import android.os.VmProcess;
 import android.util.AttributeSet;
 import android.widget.AbsoluteLayout;
+
+import java.util.HashMap;
 
 /** Offline WebView surface; HTML bytes are mirrored to a real host WebView. */
 public class WebView extends AbsoluteLayout {
     private static String sDataDirectorySuffix;
+    private static final HashMap<String, String> sSuffixByProcess = new HashMap<>();
     private static android.content.pm.PackageInfo sCurrentPackageInfo;
     private CharSequence mText = "";
     private String mUrl = "about:blank";
@@ -46,9 +50,12 @@ public class WebView extends AbsoluteLayout {
 
     public static void setDataDirectorySuffix(String suffix) {
         if (suffix == null) throw new NullPointerException("suffix == null");
-        if (sDataDirectorySuffix != null) {
+        String process = VmProcess.currentProcessName();
+        if (process == null) process = "";
+        if (sSuffixByProcess.containsKey(process)) {
             throw new IllegalStateException("WebView data directory suffix already set");
         }
+        sSuffixByProcess.put(process, suffix);
         sDataDirectorySuffix = suffix;
     }
 

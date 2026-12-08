@@ -327,6 +327,10 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     dexvm::runtime::RegisterBuiltins(&linker);
     dexvm::runtime::RegisterFrameworkBuiltins(&linker);
     dexvm::runtime::VMState state;
+    struct ShutdownHookScope {
+      dexvm::runtime::VMState* state;
+      ~ShutdownHookScope() { dexvm::runtime::RunRuntimeShutdownHooks(*state); }
+    } shutdown_hooks{&state};
     state.heap = &heap;
     state.intern = &intern;
     state.linker = &linker;
@@ -429,10 +433,9 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     // 生命周期全链 + 首帧：main GuestTask 上跑（semface Context 单例装配 +
     // 协程调度器；Thread/Handler/Looper 语义前提）
     {
-      // 首帧前离线启动（仅常驻会话）：MainActivity.onCreate 里串行的配置/
-      // 埋点请求立即失败，直接走本地默认配置和骨架，避免 30s+ 网络等待；
-      // 首帧钩子成功后恢复。
-      dexvm::runtime::SetBootNetworkOffline(true);
+      // 常驻会话使用真实宿主网络状态。Android 应用在首帧前同样可以访问网络；
+      // 不能为了缩短首帧把在线宿主投影成断网。
+      dexvm::runtime::SetBootNetworkOffline(false);
       dexvm::runtime::SetGuestMethodProfile(true);
       dexvm::session::GuestSessionRun run;
       run.state = &state;

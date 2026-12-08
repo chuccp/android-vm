@@ -2107,6 +2107,10 @@ void RegisterBuiltins(ClassLinker* linker) {
       rt->static_fields.push_back(std::move(cur));
       rt->static_storage.assign(1, ZeroValue());
       AddIntrinsicMethod(rt, "getRuntime", {}, "Ljava/lang/Runtime;", stat, RuntimeGetRuntime);
+      AddIntrinsicMethod(rt, "addShutdownHook", {"Ljava/lang/Thread;"}, "V", pub,
+                         RuntimeAddShutdownHook);
+      AddIntrinsicMethod(rt, "removeShutdownHook", {"Ljava/lang/Thread;"}, "Z", pub,
+                         RuntimeRemoveShutdownHook);
       AddIntrinsicMethod(rt, "loadLibrary", {"Ljava/lang/String;"}, "V", pub, RuntimeLoadLibrary);
       AddIntrinsicMethod(rt, "load", {"Ljava/lang/String;"}, "V", pub, RuntimeLoad);
       AddIntrinsicMethod(rt, "availableProcessors", {}, "I", pub, RuntimeAvailableProcessors);

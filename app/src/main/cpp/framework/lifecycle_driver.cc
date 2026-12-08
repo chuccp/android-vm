@@ -653,6 +653,14 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
   std::vector<VObject*> provider_objs;
   provider_objs.reserve(providers.size());
   for (size_t i = 0; i < providers.size(); i++) {
+    const std::string declared_process = providers[i].entry.process_name;
+    if (declared_process.empty()) {
+      state_.guest.current_process_name = config.package_name;
+    } else if (declared_process.front() == ':') {
+      state_.guest.current_process_name = config.package_name + declared_process;
+    } else {
+      state_.guest.current_process_name = declared_process;
+    }
     const std::string tag = "provider[" + std::to_string(i) + "]";
     VObject* pobj = nullptr;
     if (!phase(tag + ".create", [&](std::string* reason) {
@@ -700,6 +708,7 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
       return false;
     }
   }
+  state_.guest.current_process_name = config.package_name;
 
   if (!phase("application.onCreate", [&](std::string* reason) {
         if (!CallVirtualOn(application_, "onCreate", {}, "V", nullptr, 0, nullptr)) {
