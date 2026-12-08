@@ -147,6 +147,10 @@ uint32_t RotateLeft32(uint32_t value, unsigned amount) {
   return (value << amount) | (value >> (32 - amount));
 }
 
+uint64_t RotateRight64(uint64_t value, unsigned amount) {
+  return (value >> amount) | (value << (64 - amount));
+}
+
 uint32_t Choose(uint32_t x, uint32_t y, uint32_t z) {
   return (x & (y ^ z)) ^ z;
 }
@@ -315,6 +319,95 @@ bool ExecuteSha256(uint32_t instruction, A64ThreadContext& context) {
   return true;
 }
 
+bool ExecuteSha512(uint32_t instruction, A64ThreadContext& context) {
+  const uint32_t operation = instruction & 0xFF20FC00u;
+  if (operation != 0xCE208000u && operation != 0xCE208400u &&
+      operation != 0xCE008000u && operation != 0xCE208800u) {
+    return false;
+  }
+  const int destination = static_cast<int>(instruction & 0x1Fu);
+  const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+  const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+  uint64_t d[2] = {};
+  uint64_t n[2] = {};
+  uint64_t m[2] = {};
+  std::memcpy(d, context.vector[destination], sizeof(d));
+  std::memcpy(n, context.vector[left], sizeof(n));
+  if (operation != 0xCE008000u) {
+    std::memcpy(m, context.vector[right], sizeof(m));
+  }
+  if (operation == 0xCE208000u) {
+    d[1] += (RotateRight64(m[1], 14) ^ RotateRight64(m[1], 18) ^
+             RotateRight64(m[1], 41)) +
+            ((m[1] & (n[0] ^ n[1])) ^ n[1]);
+    const uint64_t sum = d[1] + m[0];
+    d[0] += (RotateRight64(sum, 14) ^ RotateRight64(sum, 18) ^
+             RotateRight64(sum, 41)) +
+            ((sum & (m[1] ^ n[0])) ^ n[0]);
+  } else if (operation == 0xCE208400u) {
+    d[1] += (RotateRight64(m[0], 28) ^ RotateRight64(m[0], 34) ^
+             RotateRight64(m[0], 39)) +
+            ((n[0] & m[1]) | ((n[0] | m[1]) & m[0]));
+    d[0] += (RotateRight64(d[1], 28) ^ RotateRight64(d[1], 34) ^
+             RotateRight64(d[1], 39)) +
+            ((d[1] & m[0]) | ((d[1] | m[0]) & m[1]));
+  } else if (operation == 0xCE008000u) {
+    d[0] += RotateRight64(d[1], 1) ^ RotateRight64(d[1], 8) ^ (d[1] >> 7);
+    d[1] += RotateRight64(n[0], 1) ^ RotateRight64(n[0], 8) ^ (n[0] >> 7);
+  } else {
+    d[0] += (RotateRight64(n[0], 19) ^ RotateRight64(n[0], 61) ^
+             (n[0] >> 6)) +
+            m[0];
+    d[1] += (RotateRight64(n[1], 19) ^ RotateRight64(n[1], 61) ^
+             (n[1] >> 6)) +
+            m[1];
+  }
+  std::memcpy(context.vector[destination], d, sizeof(d));
+  return true;
+}
+
+bool ExecuteSha3(uint32_t instruction, A64ThreadContext& context) {
+  const uint32_t ternary = instruction & 0xFFE00000u;
+  const bool eor3 = ternary == 0xCE000000u;
+  const bool bcax = ternary == 0xCE200000u;
+  const bool rax1 = ternary == 0xCE600000u;
+  const bool xar = (instruction & 0xFFC00C00u) == 0xCE800400u;
+  if (!eor3 && !bcax && !rax1 && !xar) return false;
+  const int destination = static_cast<int>(instruction & 0x1Fu);
+  const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+  const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+  uint8_t output[16] = {};
+  if (eor3 || bcax) {
+    const int addend = static_cast<int>((instruction >> 10) & 0x1Fu);
+    for (size_t index = 0; index < sizeof(output); ++index) {
+      output[index] =
+          bcax ? context.vector[left][index] ^
+                     (context.vector[right][index] &
+                      ~context.vector[addend][index])
+               : context.vector[left][index] ^
+                     context.vector[right][index] ^
+                     context.vector[addend][index];
+    }
+  } else {
+    uint64_t inputs[4] = {};
+    std::memcpy(inputs, context.vector[left], 16);
+    std::memcpy(inputs + 2, context.vector[right], 16);
+    for (size_t lane = 0; lane < 2; ++lane) {
+      uint64_t value = inputs[lane] ^ inputs[2 + lane];
+      if (rax1) {
+        value = inputs[lane] ^
+                ((inputs[2 + lane] << 1) | (inputs[2 + lane] >> 63));
+      } else {
+        const unsigned amount = (instruction >> 10) & 0x3Fu;
+        value = amount == 0 ? value : RotateRight64(value, amount);
+      }
+      std::memcpy(output + lane * sizeof(value), &value, sizeof(value));
+    }
+  }
+  std::memcpy(context.vector[destination], output, sizeof(output));
+  return true;
+}
+
 uint16_t PolynomialMultiply8(uint8_t left, uint8_t right) {
   uint16_t result = 0;
   for (unsigned left_bit = 0; left_bit < 8; ++left_bit) {
@@ -390,7 +483,9 @@ A64CryptoResult ExecuteA64CryptoInstruction(A64ThreadContext& context,
   if (ExecutePmull(context, instruction)) return A64CryptoResult::kExecuted;
   if (ExecuteAes(instruction, context)) return A64CryptoResult::kExecuted;
   if (ExecuteSha1(instruction, context) ||
-      ExecuteSha256(instruction, context)) {
+      ExecuteSha256(instruction, context) ||
+      ExecuteSha512(instruction, context) ||
+      ExecuteSha3(instruction, context)) {
     return A64CryptoResult::kExecuted;
   }
   return A64CryptoResult::kNotHandled;

@@ -1818,7 +1818,129 @@ bool TestArmCrypto(A64Cpu& cpu, GuestAddressSpace& memory, uintptr_t base) {
     std::cerr << "SHA zero-numbered source failed: "
               << sha_zero_operand.error << "\n";
   }
-  return Check(pass, "ARMv8 AES, PMULL, SHA-1 and SHA-256 instructions");
+
+  const uint64_t sha512_destination[2] = {
+      0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL};
+  const uint64_t sha512_left[2] = {
+      0x0F1E2D3C4B5A6978ULL, 0x8796A5B4C3D2E1F0ULL};
+  const uint64_t sha512_right[2] = {
+      0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL};
+  for (int destination : {0, 4, 5, 6}) {
+    std::memcpy(cpu.context().vector[destination], sha512_destination,
+                sizeof(sha512_destination));
+  }
+  std::memcpy(cpu.context().vector[1], sha512_left, sizeof(sha512_left));
+  std::memcpy(cpu.context().vector[2], sha512_right, sizeof(sha512_right));
+  A64CallResult sha512 =
+      Run(cpu, memory, base,
+          {
+              0xCE628020u,  // sha512h q0,q1,v2.2d
+              0xCE628424u,  // sha512h2 q4,q1,v2.2d
+              0xCEC08025u,  // sha512su0 v5.2d,v1.2d
+              0xCE628826u,  // sha512su1 v6.2d,v1.2d,v2.2d
+              0xD65F03C0u,
+          });
+  const uint8_t sha512h_expected[16] = {
+      0xBE, 0x91, 0xC0, 0x52, 0xAF, 0x7F, 0x7D, 0xA6,
+      0x88, 0x8B, 0x7A, 0x6E, 0xE6, 0xD7, 0xC5, 0x31,
+  };
+  const uint8_t sha512h2_expected[16] = {
+      0x3E, 0x57, 0x33, 0x21, 0x48, 0xCF, 0x4B, 0x95,
+      0x23, 0x2A, 0xC8, 0x35, 0x19, 0x63, 0x8E, 0x60,
+  };
+  const uint8_t sha512su0_expected[16] = {
+      0x09, 0xC4, 0xF7, 0x90, 0x6E, 0xD5, 0xA1, 0x5E,
+      0x07, 0xD9, 0x5F, 0x3F, 0xB6, 0xF0, 0x48, 0x19,
+  };
+  const uint8_t sha512su1_expected[16] = {
+      0x85, 0xF0, 0x6B, 0x4D, 0x61, 0x89, 0x27, 0x48,
+      0x89, 0x0D, 0x72, 0x6D, 0x27, 0xDE, 0x1C, 0xFB,
+  };
+  bool sha512_ok = sha512.ok;
+  sha512_ok &= std::memcmp(cpu.context().vector[0], sha512h_expected,
+                           sizeof(sha512h_expected)) == 0;
+  sha512_ok &= std::memcmp(cpu.context().vector[4], sha512h2_expected,
+                           sizeof(sha512h2_expected)) == 0;
+  sha512_ok &= std::memcmp(cpu.context().vector[5], sha512su0_expected,
+                           sizeof(sha512su0_expected)) == 0;
+  sha512_ok &= std::memcmp(cpu.context().vector[6], sha512su1_expected,
+                           sizeof(sha512su1_expected)) == 0;
+  pass &= sha512_ok;
+  if (!sha512_ok) {
+    std::cerr << "SHA-512 operations failed: " << sha512.error << "\n";
+  }
+
+  uint8_t sha3_left[16] = {};
+  uint8_t sha3_right[16] = {};
+  uint8_t sha3_addend[16] = {};
+  for (size_t index = 0; index < 16; ++index) {
+    sha3_left[index] = static_cast<uint8_t>(index * 7 + 3);
+    sha3_right[index] = static_cast<uint8_t>(index * 11 + 5);
+    sha3_addend[index] = static_cast<uint8_t>(index * 13 + 9);
+  }
+  std::memcpy(cpu.context().vector[1], sha3_left, sizeof(sha3_left));
+  std::memcpy(cpu.context().vector[2], sha3_right, sizeof(sha3_right));
+  std::memcpy(cpu.context().vector[3], sha3_addend, sizeof(sha3_addend));
+  A64CallResult sha3 =
+      Run(cpu, memory, base,
+          {
+              0xCE020C27u,  // eor3 v7.16b,v1.16b,v2.16b,v3.16b
+              0xCE220C28u,  // bcax v8.16b,v1.16b,v2.16b,v3.16b
+              0xCE638C49u,  // rax1 v9.2d,v2.2d,v3.2d
+              0xCE83344Au,  // xar v10.2d,v2.2d,v3.2d,#13
+              0xD65F03C0u,
+          });
+  const uint8_t eor3_expected[16] = {
+      0x0F, 0x0C, 0x29, 0x0E, 0x13, 0x50, 0x3D, 0x02,
+      0x17, 0x54, 0xB1, 0xB6, 0x7B, 0x78, 0x45, 0x0A,
+  };
+  const uint8_t bcax_expected[16] = {
+      0x07, 0x0A, 0x09, 0x1E, 0x1F, 0x12, 0x2D, 0x26,
+      0x37, 0x42, 0x39, 0x36, 0x5F, 0x5A, 0x65, 0x4E,
+  };
+  const uint8_t rax1_expected[16] = {
+      0x17, 0x3C, 0x5D, 0x46, 0x4B, 0xA8, 0xE9, 0x9A,
+      0xBE, 0x94, 0x65, 0x4F, 0xC2, 0xF1, 0xE0, 0x33,
+  };
+  const uint8_t xar_expected[16] = {
+      0xC0, 0xB1, 0x60, 0xB0, 0x83, 0xB0, 0x61, 0x30,
+      0xC0, 0x37, 0x67, 0x31, 0x01, 0x31, 0x63, 0xB1,
+  };
+  bool sha3_ok = sha3.ok;
+  sha3_ok &= std::memcmp(cpu.context().vector[7], eor3_expected,
+                         sizeof(eor3_expected)) == 0;
+  sha3_ok &= std::memcmp(cpu.context().vector[8], bcax_expected,
+                         sizeof(bcax_expected)) == 0;
+  sha3_ok &= std::memcmp(cpu.context().vector[9], rax1_expected,
+                         sizeof(rax1_expected)) == 0;
+  sha3_ok &= std::memcmp(cpu.context().vector[10], xar_expected,
+                         sizeof(xar_expected)) == 0;
+  pass &= sha3_ok;
+  if (!sha3_ok) {
+    std::cerr << "SHA-3 operations failed: " << sha3.error << "\n";
+  }
+
+  std::memcpy(cpu.context().vector[0], sha3_addend, sizeof(sha3_addend));
+  std::memcpy(cpu.context().vector[1], sha3_left, sizeof(sha3_left));
+  std::memcpy(cpu.context().vector[2], sha3_right, sizeof(sha3_right));
+  A64CallResult eor3_zero =
+      Run(cpu, memory, base,
+          {
+              0xCE010040u,  // eor3 v0.16b,v2.16b,v1.16b,v0.16b
+              0xD65F03C0u,
+          });
+  pass &= eor3_zero.ok &&
+          std::memcmp(cpu.context().vector[0], eor3_expected,
+                      sizeof(eor3_expected)) == 0;
+  if (!eor3_zero.ok ||
+      std::memcmp(cpu.context().vector[0], eor3_expected,
+                  sizeof(eor3_expected)) != 0) {
+    std::cerr << "EOR3 register-zero encoding failed: " << eor3_zero.error
+              << "\n";
+  }
+  return Check(
+      pass,
+      "ARMv8 AES, PMULL, SHA-1/256/512 and SHA-3 logical instructions");
 }
 
 bool TestLiteralAndDcZva(A64Cpu& cpu, GuestAddressSpace& memory,

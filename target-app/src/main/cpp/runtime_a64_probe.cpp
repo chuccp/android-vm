@@ -10,7 +10,7 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#define A64_CRYPTO_TARGET __attribute__((target("aes,sha2")))
+#define A64_CRYPTO_TARGET __attribute__((target("aes,sha2,sha3")))
 #else
 #define A64_CRYPTO_TARGET
 #endif
@@ -237,6 +237,46 @@ Java_com_coke_target_RuntimeA64ProbeNative_nativeCryptoProbe(
                           vld1q_u32(right_words)));
   if (std::memcmp(sha_result, sha_expected, sizeof(sha_result)) != 0) {
     return -3;
+  }
+
+  const uint64_t sha512_destination[2] = {
+      0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL};
+  const uint64_t sha512_left[2] = {
+      0x0F1E2D3C4B5A6978ULL, 0x8796A5B4C3D2E1F0ULL};
+  const uint64_t sha512_right[2] = {
+      0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL};
+  const uint8_t sha512_expected[16] = {
+      0xBE, 0x91, 0xC0, 0x52, 0xAF, 0x7F, 0x7D, 0xA6,
+      0x88, 0x8B, 0x7A, 0x6E, 0xE6, 0xD7, 0xC5, 0x31,
+  };
+  uint8_t sha512_result[16] = {};
+  vst1q_u8(sha512_result,
+           vreinterpretq_u8_u64(
+               vsha512hq_u64(vld1q_u64(sha512_destination),
+                             vld1q_u64(sha512_left),
+                             vld1q_u64(sha512_right))));
+  if (std::memcmp(sha512_result, sha512_expected, sizeof(sha512_result)) != 0) {
+    return -4;
+  }
+
+  uint8_t sha3_left[16] = {};
+  uint8_t sha3_right[16] = {};
+  uint8_t sha3_addend[16] = {};
+  for (size_t index = 0; index < 16; ++index) {
+    sha3_left[index] = static_cast<uint8_t>(index * 7 + 3);
+    sha3_right[index] = static_cast<uint8_t>(index * 11 + 5);
+    sha3_addend[index] = static_cast<uint8_t>(index * 13 + 9);
+  }
+  const uint8_t eor3_expected[16] = {
+      0x0F, 0x0C, 0x29, 0x0E, 0x13, 0x50, 0x3D, 0x02,
+      0x17, 0x54, 0xB1, 0xB6, 0x7B, 0x78, 0x45, 0x0A,
+  };
+  uint8_t eor3_result[16] = {};
+  vst1q_u8(eor3_result,
+           veor3q_u8(vld1q_u8(sha3_left), vld1q_u8(sha3_right),
+                     vld1q_u8(sha3_addend)));
+  if (std::memcmp(eor3_result, eor3_expected, sizeof(eor3_result)) != 0) {
+    return -5;
   }
   return 716;
 #else
