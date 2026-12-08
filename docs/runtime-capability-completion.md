@@ -126,10 +126,10 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | AArch64 标量指令 | `nativevm/a64_cpu.cc` + decode smoke | 未证明覆盖全部用户态编码；部分未知编码显式失败 | 部分完成 |
 | FP/SIMD/加密 | 已覆盖 selected scalar/vector/NEON/atomic、整数 compare/pairwise、ABS/NEG/CLZ/RBIT/byte reverse、saturating narrow/shift-narrow、widening multiply-long、SQDMULH/SQRDMULH，以及 AES/PMULL/SHA-1/SHA-256/SHA-512/SHA-3 指令 | FP 异常、NaN/舍入、SM3/SM4/SVE 和剩余 lane shape 未闭环 | 部分完成 |
 | Memory ordering/atomics | exclusive、CAS、LDADD、SWP 等有测试 | 完整 acquire/release 序列、跨线程压力和 fault 边界未闭环 | 部分完成 |
-| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、精确白名单整数 NEON、无 flag 副作用的 FMOV/FABS/FNEG/vector ABS/NEG、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复 | 带 FPSR/异常语义的 SIMD-FP/scalar-FP 仍走 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
+| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、精确白名单整数 NEON、无 flag 副作用的 FMOV/FABS/FNEG/vector ABS/NEG、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复；`TPIDR_EL0` 只更新 guest context，不写宿主 TLS | 带 FPSR/异常语义的 SIMD-FP/scalar-FP 仍走 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
 | AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效、跨解释器 NZCV 位域转换和显式 runtime/fault 边界 | scalar-FP 原生 codegen 与完整 ISA/frames 尚未完成 | 部分完成 |
 | Bionic syscall | `guest_syscall.cc` 覆盖 FD、mmap、socket、stat、inotify 等 | UID/GID/SELinux/挂载/路径逃逸策略不完整 | 部分完成 |
-| pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试 | 取消/析构仍有扩展边界需继续压测 | 已验证主链 |
+| pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试；运行时销毁会取消并等待所有活动 carrier，分离线程也不能越过 signal/syscall seam 析构 | 长时间阻塞宿主 I/O 的强制回收、完整 TSAN soak 和更多取消点仍需扩展 | 已验证主链与销毁边界 |
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer；pending 聚合计数让空闲指令边界跳过全局锁 | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
 | ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、handle 依赖闭包 dlsym、RTLD_GLOBAL/LOCAL、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |
@@ -139,6 +139,7 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | 通知消息模型 | `RemoteInput` 结果/来源、`Person`、`Notification.Action.Builder`、`MessagingStyle/Message` 和 action 数组投影 | 宿主通知桥仍需消费 action/messaging 样式并映射系统消息模板 | 已验证构建链 |
 | Transition 模型 | `Transition`/`TransitionSet` 目标与排除目标、时长/延迟/插值器、listener、Epicenter、PathMotion、顺序集合和 `TransitionValues` | 实际 View 属性捕获与 Scene/动画驱动仍需由宿主渲染层接入 | 配置语义已验证 |
 | XML 引擎 | packaged KXML、lib 侧 XmlPull/XmlResource/XmlBlock parser、`android.util.Xml` 工厂；core 仅解析 AXML 字节和装配事件数组 | DOM/SAX 高级处理器仍未扩展 | 已验证文本 XML 与 AXML 往返 |
+| Activity 状态 API | `setRequestedOrientation/getRequestedOrientation` 保存最后一次请求，`ActivityInfo` 方向常量可见，非法值抛 `IllegalArgumentException` | 尚未把方向请求转成宿主窗口旋转/重建策略 | 已验证状态语义 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
 | Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端；WebView data-directory 进程状态与 destroy 后拒绝继续加载 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
 | GLES/EGL | 宿主 EGL display/config/context、pbuffer、shader、readPixels | SurfaceTexture GPU 直连和 fence handoff 仍可扩展 | 已验证 host roundtrip |
