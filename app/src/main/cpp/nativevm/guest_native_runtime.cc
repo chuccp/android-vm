@@ -131,6 +131,26 @@ std::string ReplaceStatusIdentity(const std::string &input,
   return output.str();
 }
 
+bool IsPlatformLibraryDependency(const std::string &name) {
+  static const std::set<std::string> kPlatformLibraries = {
+      "libandroid.so",   "libc.so",       "libdl.so",
+      "libEGL.so",       "libGLESv2.so",  "libGLESv3.so",
+      "libjnigraphics.so", "liblog.so",   "libm.so",
+      "libnativehelper.so", "libstdc++.so", "libz.so", "ld-android.so",
+  };
+  return kPlatformLibraries.find(name) != kPlatformLibraries.end();
+}
+
+bool GuestPathMatches(const std::string &candidate, const std::string &name) {
+  if (candidate == name) return true;
+  if (candidate.size() <= name.size() ||
+      candidate.compare(candidate.size() - name.size(), name.size(), name) !=
+          0) {
+    return false;
+  }
+  return candidate[candidate.size() - name.size() - 1] == '/';
+}
+
 int EmitGuestLog(int priority, const std::string &tag,
                  const std::string &message) {
 #if defined(__ANDROID__)
@@ -3831,6 +3851,105 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t> &elf,
   return result;
 }
 
+NativeLoadResult GuestNativeRuntime::LoadWithDependencies(
+    const std::vector<uint8_t> &elf, const std::string &guest_path,
+    GuestLibraryResolver resolver, bool run_initializers) {
+  NativeLoadResult result;
+  if (!resolver) {
+    result.error = "nativevm: null Guest dependency resolver";
+    return result;
+  }
+  std::map<std::string, int> states;
+  std::set<std::string> dependencies;
+  std::vector<std::string> chain;
+  auto is_loaded = [&](const std::string &name) {
+    return std::any_of(modules_.begin(), modules_.end(),
+                       [&](const auto &module) {
+                         return GuestPathMatches(module->guest_path(), name);
+                       });
+  };
+  std::function<bool(const std::string &, const std::vector<uint8_t> &,
+                     NativeLoadResult *)>
+      load_node;
+  load_node = [&](const std::string &path, const std::vector<uint8_t> &bytes,
+                  NativeLoadResult *loaded_result) {
+    if (chain.size() >= 64) {
+      loaded_result->error =
+          "nativevm: Guest dependency depth exceeds 64 at " + path;
+      return false;
+    }
+    const auto state = states.find(path);
+    if (state != states.end() && state->second == 2) {
+      *loaded_result = NativeLoadResult{};
+      loaded_result->ok = true;
+      return true;
+    }
+    if (state != states.end() && state->second == 1) {
+      std::string cycle;
+      for (const std::string &entry : chain) {
+        if (!cycle.empty()) cycle += " -> ";
+        cycle += entry;
+      }
+      if (!cycle.empty()) cycle += " -> ";
+      cycle += path;
+      loaded_result->error =
+          "nativevm: Guest dependency cycle: " + cycle;
+      return false;
+    }
+    states[path] = 1;
+    chain.push_back(path);
+    std::vector<std::string> needed;
+    std::string error;
+    if (!ElfImage::ReadDependencies(bytes, &needed, &error)) {
+      chain.pop_back();
+      loaded_result->error =
+          "nativevm: cannot inspect dependencies for " + path + ": " + error;
+      return false;
+    }
+    uint64_t dependency_steps = 0;
+    for (const std::string &dependency : needed) {
+      dependencies.insert(dependency);
+      if (IsPlatformLibraryDependency(dependency) || is_loaded(dependency)) {
+        continue;
+      }
+      std::vector<uint8_t> dependency_bytes;
+      if (!resolver(dependency, &dependency_bytes, &error) ||
+          dependency_bytes.empty()) {
+        chain.pop_back();
+        loaded_result->error =
+            "nativevm: missing DT_NEEDED " + dependency + " required by " +
+            path + (error.empty() ? std::string() : ": " + error);
+        return false;
+      }
+      NativeLoadResult dependency_result;
+      if (!load_node(dependency, dependency_bytes, &dependency_result)) {
+        chain.pop_back();
+        loaded_result->error =
+            "nativevm: dependency chain " + path + " -> " + dependency +
+            ": " + dependency_result.error;
+        return false;
+      }
+      dependency_steps += dependency_result.initializer_steps;
+    }
+    NativeLoadResult image_result =
+        Load(bytes, path, run_initializers, false);
+    chain.pop_back();
+    if (!image_result.ok) {
+      loaded_result->error =
+          "nativevm: load of " + path + " failed: " + image_result.error;
+      return false;
+    }
+    states[path] = 2;
+    image_result.initializer_steps += dependency_steps;
+    *loaded_result = std::move(image_result);
+    loaded_result->dependencies.assign(dependencies.begin(),
+                                       dependencies.end());
+    return true;
+  };
+  if (!load_node(guest_path, elf, &result)) return result;
+  return result;
+}
+
 bool GuestNativeRuntime::PrepareJniShell(std::string *error) {
   if (guest_java_vm_ != 0)
     return true;
@@ -3963,19 +4082,43 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
                 candidate[candidate.size() - path.size() - 1] == '/');
       });
   if (loaded == modules_.end()) {
-    if (!guest_library_loader_) {
+    if (guest_library_resolver_) {
+      std::vector<uint8_t> elf;
+      std::string resolver_error;
+      if (!guest_library_resolver_(path, &elf, &resolver_error) ||
+          elf.empty()) {
+        dl_error_ = AllocateGuestString(
+            "nativevm: Guest library is not loaded: " + path +
+                (resolver_error.empty() ? std::string()
+                                        : ": " + resolver_error),
+            nullptr);
+        return 0;
+      }
+      NativeLoadResult result =
+          LoadWithDependencies(elf, path, guest_library_resolver_, true);
+      if (!result.ok) {
+        dl_error_ = AllocateGuestString(
+            result.error.empty() ? "nativevm: Guest dlopen failed"
+                                 : result.error,
+            nullptr);
+        return 0;
+      }
+      loaded_by_dlopen = true;
+    } else if (!guest_library_loader_) {
       dl_error_ = AllocateGuestString(
           "nativevm: Guest library is not loaded: " + path, nullptr);
       return 0;
+    } else {
+      NativeLoadResult result = guest_library_loader_(path);
+      if (!result.ok) {
+        dl_error_ = AllocateGuestString(
+            result.error.empty() ? "nativevm: Guest dlopen failed"
+                                 : result.error,
+            nullptr);
+        return 0;
+      }
+      loaded_by_dlopen = true;
     }
-    NativeLoadResult result = guest_library_loader_(path);
-    if (!result.ok) {
-      dl_error_ = AllocateGuestString(
-          result.error.empty() ? "nativevm: Guest dlopen failed" : result.error,
-          nullptr);
-      return 0;
-    }
-    loaded_by_dlopen = true;
     loaded =
         std::find_if(modules_.begin(), modules_.end(), [&](const auto &module) {
           const std::string &candidate = module->guest_path();

@@ -26,6 +26,7 @@ struct NativeLoadResult {
   uint64_t initializer_steps = 0;
   uint64_t module_base = 0;
   uint32_t module_generation = 0;
+  std::vector<std::string> dependencies;
 };
 
 struct NativeCallResult {
@@ -49,6 +50,12 @@ public:
                         const std::string &guest_path,
                         bool run_initializers = true,
                         bool exported_initializers_only = false);
+  using GuestLibraryResolver = std::function<bool(
+      const std::string &guest_path, std::vector<uint8_t> *elf,
+      std::string *error)>;
+  NativeLoadResult LoadWithDependencies(
+      const std::vector<uint8_t> &elf, const std::string &guest_path,
+      GuestLibraryResolver resolver, bool run_initializers = true);
   NativeCallResult CallExport(const std::string &name,
                               const std::vector<uint64_t> &arguments);
   NativeCallResult CallAddress(uint64_t address,
@@ -57,6 +64,9 @@ public:
       std::function<NativeLoadResult(const std::string &guest_path)>;
   void SetGuestLibraryLoader(GuestLibraryLoader loader) {
     guest_library_loader_ = std::move(loader);
+  }
+  void SetGuestLibraryResolver(GuestLibraryResolver resolver) {
+    guest_library_resolver_ = std::move(resolver);
   }
   bool FindExport(const std::string &name, GuestSymbol *symbol) const;
   bool PrepareJniShell(std::string *error);
@@ -151,6 +161,7 @@ private:
   std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>>
       cxa_finalizers_;
   GuestLibraryLoader guest_library_loader_;
+  GuestLibraryResolver guest_library_resolver_;
   std::string process_package_name_;
   std::string process_data_root_;
   std::mutex pthread_key_mutex_;

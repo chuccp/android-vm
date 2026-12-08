@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -173,6 +174,61 @@ int main(int argc, char** argv) {
   pass &= Check(runtime.address_space().ReadU32(unload_flag, &unload_seen) &&
                     unload_seen == 1,
                 "Guest JNI_OnUnload executes before module unmap");
+
+  GuestNativeRuntime dependency_runtime;
+  std::vector<std::string> resolved_dependencies;
+  NativeLoadResult dependency_loaded = dependency_runtime.LoadWithDependencies(
+      elf, "/data/app/lib/arm64/libhardened_advanced.so",
+      [&](const std::string& name, std::vector<uint8_t>* bytes,
+          std::string* load_error) {
+        resolved_dependencies.push_back(name);
+        if (name == "libhardened_ifunc_provider.so") {
+          *bytes = provider;
+          return true;
+        }
+        if (load_error != nullptr) {
+          *load_error = "test resolver has no Guest copy";
+        }
+        return false;
+      });
+  const bool dependency_list_ok =
+      std::find(dependency_loaded.dependencies.begin(),
+                dependency_loaded.dependencies.end(),
+                "libhardened_ifunc_provider.so") !=
+          dependency_loaded.dependencies.end() &&
+      std::find(dependency_loaded.dependencies.begin(),
+                dependency_loaded.dependencies.end(), "libc.so") !=
+          dependency_loaded.dependencies.end() &&
+      std::find(resolved_dependencies.begin(), resolved_dependencies.end(),
+                "libc.so") == resolved_dependencies.end();
+  GuestSymbol advanced_directory;
+  pass &= Check(dependency_loaded.ok &&
+                    dependency_runtime.loaded_module_count() == 2 &&
+                    dependency_list_ok &&
+                    dependency_runtime.FindExport("AdvancedDirectoryProbe",
+                                                  &advanced_directory) &&
+                    advanced_directory.address != 0,
+                dependency_loaded.ok
+                    ? "DT_NEEDED graph recursively loads the IFUNC provider"
+                    : dependency_loaded.error);
+
+  GuestNativeRuntime missing_runtime;
+  NativeLoadResult missing_dependency =
+      missing_runtime.LoadWithDependencies(
+          elf, "/data/app/lib/arm64/libhardened_advanced.so",
+          [](const std::string&, std::vector<uint8_t>*, std::string* load_error) {
+            if (load_error != nullptr) *load_error = "not present";
+            return false;
+          });
+  pass &= Check(
+      !missing_dependency.ok &&
+          missing_dependency.error.find(
+              "missing DT_NEEDED libhardened_ifunc_provider.so") !=
+              std::string::npos &&
+          missing_dependency.error.find("libhardened_advanced.so") !=
+              std::string::npos &&
+          missing_dependency.error.find("not present") != std::string::npos,
+      "missing DT_NEEDED reports the dependency and parent module");
   std::cout << (pass ? "ADVANCED LOAD ALL PASS\n" : "ADVANCED LOAD FAIL\n");
   return pass ? 0 : 1;
 }
