@@ -395,6 +395,39 @@ int main() {
   pass &= Check(advanced_neon_boundary_ok,
                 "JIT routes extended NEON through the shared boundary");
 
+  const uintptr_t crypto_base = base + 0xF60;
+  const uint8_t aes_state[16] = {
+      0x03, 0x14, 0x25, 0x36, 0x47, 0x58, 0x69, 0x7A,
+      0x8B, 0x9C, 0xAD, 0xBE, 0xCF, 0xE0, 0xF1, 0x02,
+  };
+  const uint8_t aes_key[16] = {
+      0x07, 0x24, 0x41, 0x5E, 0x7B, 0x98, 0xB5, 0xD2,
+      0xEF, 0x0C, 0x29, 0x46, 0x63, 0x80, 0x9D, 0xBA,
+  };
+  const uint8_t aes_expected[16] = {
+      0xF2, 0xBA, 0x5F, 0x6C, 0xEB, 0x60, 0x50, 0x45,
+      0x43, 0xD0, 0x43, 0xC2, 0x91, 0x04, 0x86, 0x41,
+  };
+  std::memcpy(cpu.context().vector[0], aes_state, sizeof(aes_state));
+  std::memcpy(cpu.context().vector[1], aes_key, sizeof(aes_key));
+  pass &= Check(WriteProgram(&memory, crypto_base,
+                             {
+                                 0x4E284820u,  // aese v0.16b,v1.16b
+                                 0xD65F03C0u,
+                             }),
+                "ARMv8 crypto JIT boundary fixture written");
+  const uint64_t crypto_boundaries_before = A64JitBoundaryCount();
+  const uint64_t crypto_fallbacks_before = A64JitFallbackCount();
+  SetA64JitEnabled(true);
+  A64CallResult crypto = cpu.Call(crypto_base, {});
+  SetA64JitEnabled(false);
+  pass &= Check(crypto.ok &&
+                    std::memcmp(cpu.context().vector[0], aes_expected,
+                                sizeof(aes_expected)) == 0 &&
+                    A64JitBoundaryCount() > crypto_boundaries_before &&
+                    A64JitFallbackCount() == crypto_fallbacks_before,
+                "JIT routes ARMv8 crypto through the shared boundary");
+
   const uintptr_t native_nzcv_base = base + 0x480;
   pass &= Check(WriteProgram(&memory, native_nzcv_base,
                              {

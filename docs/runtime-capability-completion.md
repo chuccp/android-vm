@@ -89,7 +89,7 @@
 | 能力 | 当前实现 | 当前缺口 | 结论 |
 | --- | --- | --- | --- |
 | AArch64 标量指令 | `nativevm/a64_cpu.cc` + decode smoke | 未证明覆盖全部用户态编码；部分未知编码显式失败 | 部分完成 |
-| FP/SIMD | 已覆盖 selected scalar/vector/NEON/atomic，以及整数 compare/pairwise、ABS/NEG/CLZ/RBIT/byte reverse、saturating narrow/shift-narrow、widening multiply-long 和 SQDMULH/SQRDMULH | FP 异常、NaN/舍入、剩余 lane shape 和扩展未闭环 | 部分完成 |
+| FP/SIMD/加密 | 已覆盖 selected scalar/vector/NEON/atomic、整数 compare/pairwise、ABS/NEG/CLZ/RBIT/byte reverse、saturating narrow/shift-narrow、widening multiply-long、SQDMULH/SQRDMULH，以及 AES/PMULL/SHA-1/SHA-256 | FP 异常、NaN/舍入、SHA-512/SHA-3 和剩余 lane shape 未闭环 | 部分完成 |
 | Memory ordering/atomics | exclusive、CAS、LDADD、SWP 等有测试 | 完整 acquire/release 序列、跨线程压力和 fault 边界未闭环 | 部分完成 |
 | 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、精确白名单整数 NEON、无 flag 副作用的 FMOV/FABS/FNEG/vector ABS/NEG、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复 | 带 FPSR/异常语义的 SIMD-FP/scalar-FP 仍走 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
 | AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效、跨解释器 NZCV 位域转换和显式 runtime/fault 边界 | scalar-FP 原生 codegen 与完整 ISA/frames 尚未完成 | 部分完成 |
@@ -261,6 +261,10 @@ contract adapters
   新补齐的扩展 NEON 默认走显式 boundary，SIMD-FP
   仍走 boundary。旧 broad class mask 会把 `0xFFFFFFFF` 等未知编码误收为可编译
   指令并触发宿主 UDf；新策略保证未知编码进入 fallback 诊断而非宿主执行。
+- ARMv8 crypto 已拆入独立 `nativevm/a64_crypto.cc`：实现 AESE/AESD/AESMC/
+  AESIMC、PMULL/PMULL2 的 byte 与 64-bit polynomial form，以及 SHA-1
+  C/P/M/H/SU0/SU1 和 SHA-256 H/H2/SU0/SU1；golden 值来自宿主真实
+  ARMv8 crypto 指令，设备探针同时覆盖解释器与 JIT boundary。
 - JIT 增加 fallback 计数、最后 unsupported PC/instruction；设备 `VmJit` 暴露
   `fallbacks/boundaries/blocks/lastUnsupportedPc/lastUnsupportedInstruction`
   供兼容矩阵区分原生、显式边界和真正 fallback。
@@ -763,8 +767,10 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `A64-NJIT-028` | `nativevm/a64_decode_smoke` | vector FABS/FNEG 无 FPSR 副作用并原生执行，lanes 精确 |
 | `A64-NJIT-029` | `nativevm/a64_decode_smoke` | 600 个独立入口触发 512 块上限、FIFO 淘汰与销毁回收 |
 | `A64-NJIT-030` | `nativevm/a64_decode_smoke` | 扩展 NEON fixture 经 JIT 显式 boundary 执行，不增加 unknown-opcode fallback |
+| `A64-NJIT-031` | `nativevm/a64_decode_smoke` / `a64.native_jit_crypto` | AES crypto fixture 经 JIT 显式 boundary 执行，结果正确且 fallback 不增长 |
 | `A64-SIMD-002` | `nativevm/a64_extended_smoke` | integer compare/pairwise、ABS/NEG/CLZ/RBIT/reverse、饱和 narrow、SQDMULH/SQRDMULH 的解释器/JIT 差分与非法 shape fault |
 | `A64-SIMD-003` | `nativevm/a64_extended_smoke` | 饱和 shift-narrow、widening multiply-long、128-bit 向量上下半区、源/目标别名与 QC 饱和边界在解释器/JIT 下逐 lane 一致 |
+| `A64-CRYPTO-001` | `nativevm/a64_extended_smoke` / `a64.crypto` | AESE/AESD/AESMC/AESIMC、PMULL/PMULL2、SHA-1、SHA-256 的完整向量结果与宿主 oracle 一致 |
 | `VFS-ROOT-001` | `RuntimeVfsProbe.privateRoots()` | files/cache/databases/shared_prefs/external 路径投影 |
 | `VFS-ESCAPE-001` | `RuntimeVfsProbe.hostEscapeDenied()` | 宿主私有目录不可见；路径穿越和 symlink 被拒绝 |
 | `VFS-FD-001` | `RuntimeVfsProbe.fdLifecycle()` | CLOEXEC、dup、readlink、rename/unlink、errno |
@@ -962,7 +968,7 @@ Service、线程、Surface 和 JNI ref 在单个用例结束时清理。
 
 | 领域 | 当前证据 |
 | --- | --- |
-| AArch64 ISA / 解码块缓存 | `nativevm/a64_cpu.cc`、`nativevm/a64_cpu.h`、`target-app/src/main/cpp/a64_block_cache.S`、`target-app/src/main/cpp/runtime_a64_probe.cpp` |
+| AArch64 ISA / 解码块缓存 | `nativevm/a64_cpu.cc`、`nativevm/a64_cpu.h`、`nativevm/a64_crypto.cc`、`nativevm/a64_crypto.h`、`target-app/src/main/cpp/a64_block_cache.S`、`target-app/src/main/cpp/runtime_a64_probe.cpp` |
 | AArch64 测试入口 | `tools/nativevm_tests.sh` |
 | VFS/syscall | `nativevm/guest_syscall.h`、`nativevm/guest_syscall.cc`、`nativevm/guest_native_runtime.cc` |
 | pthread/TLS | `nativevm/guest_thread.h`、`nativevm/guest_futex.h`、`nativevm/guest_address_space.h` |

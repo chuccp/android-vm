@@ -6,9 +6,13 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#define A64_CRYPTO_TARGET __attribute__((target("aes,sha2")))
+#else
+#define A64_CRYPTO_TARGET
 #endif
 
 namespace {
@@ -179,4 +183,63 @@ Java_com_coke_target_RuntimeA64ProbeNative_nativeMemoryProbe(
   volatile uint64_t values[4] = {9, 11, 20, 0};
   values[3] = values[0] + values[1] + values[2];
   return values[3] == 40 ? 709 : -1;
+}
+
+extern "C" JNIEXPORT jint JNICALL A64_CRYPTO_TARGET
+Java_com_coke_target_RuntimeA64ProbeNative_nativeCryptoProbe(
+    JNIEnv*, jclass) {
+#if defined(__aarch64__)
+  const uint8_t state_bytes[16] = {
+      0x03, 0x14, 0x25, 0x36, 0x47, 0x58, 0x69, 0x7A,
+      0x8B, 0x9C, 0xAD, 0xBE, 0xCF, 0xE0, 0xF1, 0x02,
+  };
+  const uint8_t key_bytes[16] = {
+      0x07, 0x24, 0x41, 0x5E, 0x7B, 0x98, 0xB5, 0xD2,
+      0xEF, 0x0C, 0x29, 0x46, 0x63, 0x80, 0x9D, 0xBA,
+  };
+  const uint8_t aes_expected[16] = {
+      0xF2, 0xBA, 0x5F, 0x6C, 0xEB, 0x60, 0x50, 0x45,
+      0x43, 0xD0, 0x43, 0xC2, 0x91, 0x04, 0x86, 0x41,
+  };
+  uint8_t aes_result[16] = {};
+  vst1q_u8(aes_result,
+           vaeseq_u8(vld1q_u8(state_bytes), vld1q_u8(key_bytes)));
+  if (std::memcmp(aes_result, aes_expected, sizeof(aes_result)) != 0) {
+    return -1;
+  }
+
+  uint8_t polynomial_left[16] = {};
+  uint8_t polynomial_right[16] = {};
+  for (size_t index = 0; index < 16; ++index) {
+    polynomial_left[index] = static_cast<uint8_t>(index * 7 + 3);
+    polynomial_right[index] = static_cast<uint8_t>(index * 11 + 5);
+  }
+  const uint8_t pmull_expected[8] = {
+      0x0F, 0x00, 0xA0, 0x00, 0xAB, 0x01, 0x50, 0x03};
+  uint16_t pmull_result[8] = {};
+  vst1q_u16(pmull_result,
+            vmull_p8(vld1_u8(polynomial_left), vld1_u8(polynomial_right)));
+  if (std::memcmp(pmull_result, pmull_expected, sizeof(pmull_expected)) != 0) {
+    return -2;
+  }
+
+  const uint32_t state_words[4] = {
+      0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00};
+  const uint32_t left_words[4] = {
+      0x89ABCDEF, 0x01234567, 0xFEDCBA98, 0x76543210};
+  const uint32_t right_words[4] = {
+      0x0F1E2D3C, 0x4B5A6978, 0x8796A5B4, 0xC3D2E1F0};
+  const uint32_t sha_expected[4] = {
+      0x15AED470, 0x9FD2161F, 0x8F795340, 0xFAE28D9D};
+  uint32_t sha_result[4] = {};
+  vst1q_u32(sha_result,
+            vsha256hq_u32(vld1q_u32(state_words), vld1q_u32(left_words),
+                          vld1q_u32(right_words)));
+  if (std::memcmp(sha_result, sha_expected, sizeof(sha_result)) != 0) {
+    return -3;
+  }
+  return 716;
+#else
+  return -1;
+#endif
 }

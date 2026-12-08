@@ -1591,6 +1591,236 @@ bool TestVectorNarrowAndLongMultiply(A64Cpu& cpu, GuestAddressSpace& memory,
                "NEON saturating shift-narrow and widening multiply-long");
 }
 
+bool TestArmCrypto(A64Cpu& cpu, GuestAddressSpace& memory, uintptr_t base) {
+  bool pass = true;
+  const uint8_t aes_state[16] = {
+      0x03, 0x14, 0x25, 0x36, 0x47, 0x58, 0x69, 0x7A,
+      0x8B, 0x9C, 0xAD, 0xBE, 0xCF, 0xE0, 0xF1, 0x02,
+  };
+  const uint8_t aes_key[16] = {
+      0x07, 0x24, 0x41, 0x5E, 0x7B, 0x98, 0xB5, 0xD2,
+      0xEF, 0x0C, 0x29, 0x46, 0x63, 0x80, 0x9D, 0xBA,
+  };
+  std::memcpy(cpu.context().vector[0], aes_state, sizeof(aes_state));
+  std::memcpy(cpu.context().vector[1], aes_key, sizeof(aes_key));
+  A64CallResult aese = Run(cpu, memory, base,
+                           {
+                               0x4E284820u,  // aese v0.16b,v1.16b
+                               0xD65F03C0u,
+                           });
+  const uint8_t aese_expected[16] = {
+      0xF2, 0xBA, 0x5F, 0x6C, 0xEB, 0x60, 0x50, 0x45,
+      0x43, 0xD0, 0x43, 0xC2, 0x91, 0x04, 0x86, 0x41,
+  };
+  const uint8_t aesd_expected[16] = {
+      0x30, 0x90, 0x4F, 0x6F, 0x6D, 0x08, 0xB8, 0xE1,
+      0x8C, 0x1F, 0x8C, 0x9A, 0xAA, 0x96, 0x93, 0xF7,
+  };
+  const uint8_t aesmc_expected[16] = {
+      0x29, 0x72, 0x07, 0x58, 0x75, 0x36, 0x43, 0x0C,
+      0xA1, 0xFA, 0x8F, 0xD0, 0x4D, 0x1E, 0xD0, 0x5F,
+  };
+  const uint8_t aesimc_expected[16] = {
+      0x91, 0xDA, 0xBF, 0xF0, 0xAD, 0xDE, 0x9B, 0xE4,
+      0x19, 0x52, 0x37, 0x78, 0x0F, 0x01, 0x92, 0x40,
+  };
+  bool aes_ok = aese.ok;
+  aes_ok &= std::memcmp(cpu.context().vector[0], aese_expected,
+                        sizeof(aese_expected)) == 0;
+  std::memcpy(cpu.context().vector[0], aes_state, sizeof(aes_state));
+  A64CallResult aesd = Run(cpu, memory, base,
+                           {
+                               0x4E285820u,  // aesd v0.16b,v1.16b
+                               0xD65F03C0u,
+                           });
+  aes_ok &= aesd.ok &&
+          std::memcmp(cpu.context().vector[0], aesd_expected,
+                        sizeof(aesd_expected)) == 0;
+  std::memcpy(cpu.context().vector[1], aes_state, sizeof(aes_state));
+  A64CallResult aesmc = Run(cpu, memory, base,
+                            {
+                                0x4E286820u,  // aesmc v0.16b,v1.16b
+                                0xD65F03C0u,
+                            });
+  aes_ok &= aesmc.ok &&
+          std::memcmp(cpu.context().vector[0], aesmc_expected,
+                        sizeof(aesmc_expected)) == 0;
+  A64CallResult aesimc = Run(cpu, memory, base,
+                             {
+                                 0x4E287820u,  // aesimc v0.16b,v1.16b
+                                 0xD65F03C0u,
+                             });
+  aes_ok &= aesimc.ok &&
+          std::memcmp(cpu.context().vector[0], aesimc_expected,
+                        sizeof(aesimc_expected)) == 0;
+  pass &= aes_ok;
+  if (!aes_ok) {
+    std::cerr << "AES round operations failed: " << aese.error << " "
+              << aesd.error << " " << aesmc.error << " " << aesimc.error
+              << "\n";
+  }
+
+  uint8_t polynomial_left[16] = {};
+  uint8_t polynomial_right[16] = {};
+  for (size_t index = 0; index < 16; ++index) {
+    polynomial_left[index] = static_cast<uint8_t>(index * 7 + 3);
+    polynomial_right[index] = static_cast<uint8_t>(index * 11 + 5);
+  }
+  std::memcpy(cpu.context().vector[1], polynomial_left,
+              sizeof(polynomial_left));
+  std::memcpy(cpu.context().vector[2], polynomial_right,
+              sizeof(polynomial_right));
+  A64CallResult pmull = Run(cpu, memory, base,
+                            {
+                                0x0E22E020u,  // pmull v0.8h,v1.8b,v2.8b
+                                0x4E22E023u,  // pmull2 v3.8h,v1.16b,v2.16b
+                                0x0EE2E024u,  // pmull v4.1q,v1.1d,v2.1d
+                                0x4EE2E025u,  // pmull2 v5.1q,v1.2d,v2.2d
+                                0xD65F03C0u,
+                            });
+  const uint8_t pmull_low_expected[16] = {
+      0x0F, 0x00, 0xA0, 0x00, 0xAB, 0x01, 0x50, 0x03,
+      0x0F, 0x02, 0x08, 0x07, 0x83, 0x0B, 0x28, 0x0E,
+  };
+  const uint8_t pmull_high_expected[16] = {
+      0x7F, 0x0C, 0xD0, 0x1A, 0x2B, 0x1F, 0x60, 0x18,
+      0x6F, 0x29, 0x98, 0x2B, 0xC3, 0x36, 0x38, 0x38,
+  };
+  const uint8_t pmull_d_expected[16] = {
+      0x0F, 0x12, 0xD8, 0xEC, 0x66, 0xCF, 0xF3, 0x8A,
+      0xB6, 0xD8, 0x40, 0x22, 0x93, 0x42, 0x2C, 0x0E,
+  };
+  const uint8_t pmull2_d_expected[16] = {
+      0x7F, 0x8E, 0x67, 0xC9, 0xAB, 0x4D, 0x66, 0xA4,
+      0x08, 0x6B, 0xD2, 0xB1, 0x35, 0x47, 0x37, 0x38,
+  };
+  bool pmull_ok = pmull.ok;
+  pmull_ok &= std::memcmp(cpu.context().vector[0], pmull_low_expected,
+                          sizeof(pmull_low_expected)) == 0;
+  pmull_ok &= std::memcmp(cpu.context().vector[3], pmull_high_expected,
+                          sizeof(pmull_high_expected)) == 0;
+  pmull_ok &= std::memcmp(cpu.context().vector[4], pmull_d_expected,
+                          sizeof(pmull_d_expected)) == 0;
+  pmull_ok &= std::memcmp(cpu.context().vector[5], pmull2_d_expected,
+                          sizeof(pmull2_d_expected)) == 0;
+  pass &= pmull_ok;
+  if (!pmull_ok) {
+    std::cerr << "PMULL operations failed: " << pmull.error << "\n";
+  }
+
+  const uint32_t sha_destination[4] = {
+      0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00};
+  const uint32_t sha_left[4] = {
+      0x89ABCDEF, 0x01234567, 0xFEDCBA98, 0x76543210};
+  const uint32_t sha_right[4] = {
+      0x0F1E2D3C, 0x4B5A6978, 0x8796A5B4, 0xC3D2E1F0};
+  for (int destination : {0, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
+    std::memcpy(cpu.context().vector[destination], sha_destination,
+                sizeof(sha_destination));
+  }
+  std::memcpy(cpu.context().vector[1], sha_left, sizeof(sha_left));
+  std::memcpy(cpu.context().vector[2], sha_right, sizeof(sha_right));
+  A64CallResult sha = Run(cpu, memory, base,
+                          {
+                              0x5E020020u,  // sha1c q0,s1,v2.4s
+                              0x5E021023u,  // sha1p q3,s1,v2.4s
+                              0x5E022024u,  // sha1m q4,s1,v2.4s
+                              0x5E280825u,  // sha1h s5,s1
+                              0x5E023026u,  // sha1su0 v6.4s,v1.4s,v2.4s
+                              0x5E281827u,  // sha1su1 v7.4s,v1.4s
+                              0x5E024028u,  // sha256h q8,q1,v2.4s
+                              0x5E025029u,  // sha256h2 q9,q1,v2.4s
+                              0x5E28282Au,  // sha256su0 v10.4s,v1.4s
+                              0x5E02602Bu,  // sha256su1 v11.4s,v1.4s,v2.4s
+                              0xD65F03C0u,
+                          });
+  const uint8_t sha1c_expected[16] = {
+      0x78, 0xB9, 0x7A, 0x96, 0xA6, 0x0B, 0x47, 0x6D,
+      0x3A, 0x7A, 0x8D, 0xA6, 0xCD, 0xC7, 0xAE, 0x55,
+  };
+  const uint8_t sha1p_expected[16] = {
+      0xBD, 0x8B, 0xE3, 0x95, 0xB3, 0x6C, 0x10, 0xAE,
+      0x06, 0x57, 0x5B, 0xE3, 0xBC, 0xA5, 0x8C, 0x73,
+  };
+  const uint8_t sha1m_expected[16] = {
+      0x2F, 0xB5, 0x1E, 0x15, 0x64, 0x4D, 0xAC, 0x81,
+      0xBB, 0x22, 0x98, 0xE6, 0xCD, 0xD8, 0xBF, 0x66,
+  };
+  const uint8_t sha1h_expected[16] = {
+      0x7B, 0xF3, 0x6A, 0xE2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  const uint8_t sha1su0_expected[16] = {
+      0xB4, 0xA5, 0x96, 0x87, 0xF0, 0xE1, 0xD2, 0xC3,
+      0x97, 0xD3, 0x97, 0x97, 0x97, 0x5B, 0x1F, 0x1F,
+  };
+  const uint8_t sha1su1_expected[16] = {
+      0x46, 0xEC, 0x02, 0x20, 0x21, 0x9A, 0x75, 0x57,
+      0xB9, 0x13, 0xFD, 0xDF, 0x8D, 0x26, 0xD8, 0xFB,
+  };
+  const uint8_t sha256h_expected[16] = {
+      0x70, 0xD4, 0xAE, 0x15, 0x1F, 0x16, 0xD2, 0x9F,
+      0x40, 0x53, 0x79, 0x8F, 0x9D, 0x8D, 0xE2, 0xFA,
+  };
+  const uint8_t sha256h2_expected[16] = {
+      0x64, 0xDD, 0x03, 0xE3, 0x35, 0x43, 0x79, 0x9D,
+      0xDF, 0xB1, 0xFB, 0x15, 0x57, 0x28, 0xEB, 0xE6,
+  };
+  const uint8_t sha256su0_expected[16] = {
+      0x8B, 0x4A, 0x06, 0x99, 0xEC, 0x9B, 0x5B, 0x7A,
+      0x31, 0xF1, 0x70, 0x3F, 0x4C, 0xCB, 0x4C, 0x1B,
+  };
+  const uint8_t sha256su1_expected[16] = {
+      0x3B, 0xAF, 0x92, 0x98, 0x4B, 0xBF, 0x39, 0x81,
+      0xCC, 0x89, 0x5B, 0x12, 0x10, 0x2B, 0x7A, 0xD5,
+  };
+  bool sha_ok = sha.ok;
+  sha_ok &= std::memcmp(cpu.context().vector[0], sha1c_expected,
+                        sizeof(sha1c_expected)) == 0;
+  sha_ok &= std::memcmp(cpu.context().vector[3], sha1p_expected,
+                        sizeof(sha1p_expected)) == 0;
+  sha_ok &= std::memcmp(cpu.context().vector[4], sha1m_expected,
+                        sizeof(sha1m_expected)) == 0;
+  sha_ok &= std::memcmp(cpu.context().vector[5], sha1h_expected,
+                        sizeof(sha1h_expected)) == 0;
+  sha_ok &= std::memcmp(cpu.context().vector[6], sha1su0_expected,
+                        sizeof(sha1su0_expected)) == 0;
+  sha_ok &= std::memcmp(cpu.context().vector[7], sha1su1_expected,
+                        sizeof(sha1su1_expected)) == 0;
+  sha_ok &= std::memcmp(cpu.context().vector[8], sha256h_expected,
+                        sizeof(sha256h_expected)) == 0;
+  sha_ok &= std::memcmp(cpu.context().vector[9], sha256h2_expected,
+                        sizeof(sha256h2_expected)) == 0;
+  sha_ok &= std::memcmp(cpu.context().vector[10], sha256su0_expected,
+                        sizeof(sha256su0_expected)) == 0;
+  sha_ok &= std::memcmp(cpu.context().vector[11], sha256su1_expected,
+                        sizeof(sha256su1_expected)) == 0;
+  pass &= sha_ok;
+  if (!sha_ok) {
+    std::cerr << "SHA operations failed: " << sha.error << "\n";
+  }
+
+  std::memcpy(cpu.context().vector[0], sha_right,
+              sizeof(sha_right));
+  std::memcpy(cpu.context().vector[1], sha_left, sizeof(sha_left));
+  std::memcpy(cpu.context().vector[3], sha_destination,
+              sizeof(sha_destination));
+  A64CallResult sha_zero_operand =
+      Run(cpu, memory, base,
+          {
+              0x5E004023u,  // sha256h q3,q1,v0.4s
+              0xD65F03C0u,
+          });
+  pass &= sha_zero_operand.ok &&
+          std::memcmp(cpu.context().vector[3], sha256h_expected,
+                      sizeof(sha256h_expected)) == 0;
+  if (!sha_zero_operand.ok ||
+      std::memcmp(cpu.context().vector[3], sha256h_expected,
+                  sizeof(sha256h_expected)) != 0) {
+    std::cerr << "SHA zero-numbered source failed: "
+              << sha_zero_operand.error << "\n";
+  }
+  return Check(pass, "ARMv8 AES, PMULL, SHA-1 and SHA-256 instructions");
+}
+
 bool TestLiteralAndDcZva(A64Cpu& cpu, GuestAddressSpace& memory,
                          uintptr_t base) {
   bool pass = true;
@@ -1651,6 +1881,7 @@ int main() {
     pass &= TestSimdInteger(cpu, memory, base);
     pass &= TestAdvancedSimdInteger(cpu, memory, base);
     pass &= TestVectorNarrowAndLongMultiply(cpu, memory, base);
+    pass &= TestArmCrypto(cpu, memory, base);
     pass &= TestLiteralAndDcZva(cpu, memory, base);
     return pass;
   };

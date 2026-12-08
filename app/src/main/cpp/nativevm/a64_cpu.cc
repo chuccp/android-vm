@@ -4,6 +4,7 @@
 #endif
 
 #include "nativevm/a64_cpu.h"
+#include "nativevm/a64_crypto.h"
 
 #include <algorithm>
 #include <array>
@@ -2964,6 +2965,15 @@ bool A64Cpu::Step(std::string* error) {
           instruction, current_pc, &vector_handled, error) ||
       vector_handled) {
     return vector_handled;
+  }
+  const A64CryptoResult crypto_result =
+      ExecuteA64CryptoInstruction(context_, instruction);
+  if (crypto_result == A64CryptoResult::kInvalid) {
+    return Fault(A64FaultKind::kIll, current_pc, "crypto instruction", error);
+  }
+  if (crypto_result == A64CryptoResult::kExecuted) {
+    context_.pc += 4;
+    return true;
   }
   const uint32_t vector_three_same = instruction & 0xBF20FC00u;
   if (vector_three_same == 0x0E208400u || vector_three_same == 0x2E208400u) {

@@ -12,6 +12,9 @@ final class RuntimeA64Probe {
                 RuntimeCompletionProbe.expect(RuntimeA64ProbeNative.nativeAtomicProbe(), 702));
         RuntimeCompletionProbe.check("a64.simd", () ->
                 RuntimeCompletionProbe.expect(RuntimeA64ProbeNative.nativeSimdProbe(), 703));
+        RuntimeCompletionProbe.check("a64.crypto", () ->
+                RuntimeCompletionProbe.expect(
+                        RuntimeA64ProbeNative.nativeCryptoProbe(), 716));
         RuntimeCompletionProbe.check("a64.pthread", () ->
                 RuntimeCompletionProbe.expect(HardenedNativeFixture.probePthread(), 588));
         RuntimeCompletionProbe.check("a64.math", () ->
@@ -89,10 +92,12 @@ final class RuntimeA64Probe {
                 HardenedNativeFixture::probeSystem);
         checkJitFixture("a64.native_jit_atomic", 702,
                 RuntimeA64ProbeNative::nativeAtomicProbe);
+        checkJitFixture("a64.native_jit_crypto", 716,
+                RuntimeA64ProbeNative::nativeCryptoProbe);
         checkJitFixture("a64.native_jit_smc", 593,
                 HardenedNativeFixture::probeSmc);
         RuntimeCompletionProbe.gap("a64.jit",
-                "Native JIT covers GPR, whitelisted integer NEON and non-flag FP moves/ABS/NEG, control flow, PC-relative access, state registers, fault recovery and runtime boundaries; integer NEON compare, pairwise, narrow, shift-narrow, multiply-long and related families execute through explicit boundaries; flag-preserving SIMD-FP/scalar-FP codegen, remaining ISA families and complete exception frames remain");
+                "Native JIT covers GPR, whitelisted integer NEON and non-flag FP moves/ABS/NEG, control flow, PC-relative access, state registers, fault recovery and runtime boundaries; extended integer NEON and AES/PMULL/SHA families execute through explicit boundaries; flag-preserving SIMD-FP/scalar-FP codegen, remaining ISA families and complete exception frames remain");
     }
 
     private static void checkJitFixture(

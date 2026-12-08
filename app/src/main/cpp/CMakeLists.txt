@@ -119,6 +119,7 @@ add_library(dexvm_nativevm STATIC
   nativevm/elf_image.cc
   nativevm/a64_cpu.cc
   nativevm/a64_cpu_memory.cc
+  nativevm/a64_crypto.cc
   nativevm/guest_futex.cc
   nativevm/guest_format.cc
   nativevm/guest_math.cc
