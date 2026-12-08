@@ -5,6 +5,7 @@ import android.content.Context;
 import android.view.WindowInsetsController;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.WebView;
@@ -95,6 +96,31 @@ final class RuntimeInputUiProbe {
             }
             if (!duplicateSuffixRejected) {
                 throw new AssertionError("duplicate data-directory suffix accepted");
+            }
+        });
+        RuntimeCompletionProbe.check("ui.accessibility_collection_info", () -> {
+            AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain();
+            node.setCollectionInfo(AccessibilityNodeInfo.CollectionInfo.obtain(
+                    3, 2, true,
+                    AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_MULTIPLE));
+            node.setCollectionItemInfo(AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                    1, 1, 0, 2, true, true));
+            AccessibilityNodeInfo copy = AccessibilityNodeInfo.obtain(node);
+            AccessibilityNodeInfo.CollectionInfo collection =
+                    copy.getCollectionInfo();
+            AccessibilityNodeInfo.CollectionItemInfo item =
+                    copy.getCollectionItemInfo();
+            if (collection == null || collection.getRowCount() != 3 ||
+                    collection.getColumnCount() != 2 ||
+                    !collection.isHierarchical() ||
+                    collection.getSelectionMode() !=
+                            AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_MULTIPLE ||
+                    item == null || item.getRowIndex() != 1 ||
+                    item.getRowSpan() != 1 ||
+                    item.getColumnIndex() != 0 ||
+                    item.getColumnSpan() != 2 ||
+                    !item.isHeading() || !item.isSelected()) {
+                throw new AssertionError("accessibility collection metadata");
             }
         });
         RuntimeCompletionProbe.check("ui.accessibility_manager", () -> {

@@ -140,7 +140,7 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | GLES/EGL | 宿主 EGL display/config/context、pbuffer、shader、readPixels | SurfaceTexture GPU 直连和 fence handoff 仍可扩展 | 已验证 host roundtrip |
 | IME | InputMethodManager/InputConnection/EditorInfo、Guest 状态、宿主 show/hide | 完整 composition/candidate 双向流仍需扩展 | 已验证基础通道 |
 | 系统栏 | Guest Controller 请求驱动宿主 `WindowInsetsController` | 更细粒度 appearance/insets 动画仍需扩展 | 已验证宿主通道 |
-| 无障碍 | 新布尔监听签名、事件发送、宿主节点属性 | 完整 provider/action/event 顺序仍需扩展 | 部分完成 |
+| 无障碍 | 新布尔监听签名、事件发送、宿主节点属性，以及 `CollectionInfo/CollectionItemInfo` 集合元数据与节点复制语义 | 完整 provider/action/event 顺序仍需扩展 | 部分完成 |
 | Service Runtime | start/bind/unbind/rebind/stop/stopSelf/foreground/destroy | 跨进程 Service/AMS 隔离仍不在目标内 | 已验证同进程状态机 |
 | 大型 APK | Jackson/Gson/Okio/commons/coroutines/RxJava/fastjson/fastjson2/Netty | 商业 APK 矩阵和长时 soak 仍应独立运行 | 已验证库级成功路径 |
 
@@ -850,6 +850,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `PLATFORM-LRU-001` | `RuntimePlatformProbe` | LRU 的访问顺序、最旧项淘汰、淘汰计数和 resize/evictAll 与 Android 契约一致 |
 | `PLATFORM-JAVA8-001` | `RuntimePlatformProbe` | 缺失外层实现的 streamsupport marker interface 按实际二进制名可加载 |
 | `UI-WEBVIEW-001` | `RuntimeInputUiProbe` | data-directory suffix 仅允许设置一次；destroy 幂等，销毁后 loadUrl 抛 IllegalStateException |
+| `UI-A11Y-COLLECTION-001` | `RuntimeInputUiProbe` | 集合行列、层级、选择模式和 item 跨行列/heading/selected 元数据可设置、复制和读回 |
 | `ELFX-001` | `RuntimeElfProbe.libcxxShared()` | exceptions/RTTI/STL allocator/locale |
 | `GFX-SURFACE-001` | `RuntimeGraphicsProbe.surfaceCanvas()` | CPU Canvas publish、frame callback、resize/release |
 | `GFX-TEXTURE-001` | `RuntimeGraphicsProbe.textureLifecycle()` | attach/detach/recreate/frame timestamp |
@@ -906,7 +907,7 @@ target-app/src/main/cpp/
 当前设备验收结果：
 
 ```text
-runtime completion: pass=60 gap=1 fail=0
+runtime completion: pass=61 gap=1 fail=0
 RUNTIME COMPLETION BASELINE PASS
 ```
 

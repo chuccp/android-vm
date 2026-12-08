@@ -197,6 +197,8 @@ public class AccessibilityNodeInfo implements Parcelable {
     List<AccessibilityAction> mActionsList;
     Bundle mExtras;
     List<AccessibilityNodeInfo> mChildren;
+    CollectionInfo mCollectionInfo;
+    CollectionItemInfo mCollectionItemInfo;
 
     public AccessibilityNodeInfo() {
     }
@@ -225,6 +227,8 @@ public class AccessibilityNodeInfo implements Parcelable {
         this.mPackageName = other.mPackageName;
         this.mText = other.mText;
         this.mContentDescription = other.mContentDescription;
+        this.mCollectionInfo = other.mCollectionInfo;
+        this.mCollectionItemInfo = other.mCollectionItemInfo;
     }
 
     public void setSource(View source) {
@@ -487,6 +491,22 @@ public class AccessibilityNodeInfo implements Parcelable {
         return this.mExtras;
     }
 
+    public void setCollectionInfo(CollectionInfo collectionInfo) {
+        this.mCollectionInfo = collectionInfo;
+    }
+
+    public CollectionInfo getCollectionInfo() {
+        return this.mCollectionInfo;
+    }
+
+    public void setCollectionItemInfo(CollectionItemInfo collectionItemInfo) {
+        this.mCollectionItemInfo = collectionItemInfo;
+    }
+
+    public CollectionItemInfo getCollectionItemInfo() {
+        return this.mCollectionItemInfo;
+    }
+
     public void recycle() {
     }
 
@@ -508,6 +528,189 @@ public class AccessibilityNodeInfo implements Parcelable {
     @Override
     public int describeContents() {
         return 0;
+    }
+
+    public static final class CollectionInfo {
+        public static final int SELECTION_MODE_NONE = 0;
+        public static final int SELECTION_MODE_SINGLE = 1;
+        public static final int SELECTION_MODE_MULTIPLE = 2;
+
+        private int mRowCount;
+        private int mColumnCount;
+        private boolean mHierarchical;
+        private int mSelectionMode;
+
+        public CollectionInfo(int rowCount, int columnCount, boolean hierarchical) {
+            this(rowCount, columnCount, hierarchical, SELECTION_MODE_NONE);
+        }
+
+        public CollectionInfo(int rowCount, int columnCount, boolean hierarchical,
+                              int selectionMode) {
+            setRowCount(rowCount);
+            setColumnCount(columnCount);
+            setHierarchical(hierarchical);
+            setSelectionMode(selectionMode);
+        }
+
+        public static CollectionInfo obtain(CollectionInfo other) {
+            if (other == null) return null;
+            return new CollectionInfo(other.mRowCount, other.mColumnCount,
+                    other.mHierarchical, other.mSelectionMode);
+        }
+
+        public static CollectionInfo obtain(int rowCount, int columnCount,
+                                            boolean hierarchical) {
+            return new CollectionInfo(rowCount, columnCount, hierarchical);
+        }
+
+        public static CollectionInfo obtain(int rowCount, int columnCount,
+                                            boolean hierarchical, int selectionMode) {
+            return new CollectionInfo(rowCount, columnCount, hierarchical,
+                    selectionMode);
+        }
+
+        public int getRowCount() {
+            return mRowCount;
+        }
+
+        public void setRowCount(int rowCount) {
+            if (rowCount < -1) throw new IllegalArgumentException("rowCount < -1");
+            mRowCount = rowCount;
+        }
+
+        public int getColumnCount() {
+            return mColumnCount;
+        }
+
+        public void setColumnCount(int columnCount) {
+            if (columnCount < -1) {
+                throw new IllegalArgumentException("columnCount < -1");
+            }
+            mColumnCount = columnCount;
+        }
+
+        public boolean isHierarchical() {
+            return mHierarchical;
+        }
+
+        public void setHierarchical(boolean hierarchical) {
+            mHierarchical = hierarchical;
+        }
+
+        public int getSelectionMode() {
+            return mSelectionMode;
+        }
+
+        public void setSelectionMode(int selectionMode) {
+            if (selectionMode != SELECTION_MODE_NONE
+                    && selectionMode != SELECTION_MODE_SINGLE
+                    && selectionMode != SELECTION_MODE_MULTIPLE) {
+                throw new IllegalArgumentException("invalid selectionMode");
+            }
+            mSelectionMode = selectionMode;
+        }
+    }
+
+    public static final class CollectionItemInfo {
+        private int mRowIndex;
+        private int mRowSpan;
+        private int mColumnIndex;
+        private int mColumnSpan;
+        private boolean mHeading;
+        private boolean mSelected;
+
+        public CollectionItemInfo(int rowIndex, int rowSpan, int columnIndex,
+                                  int columnSpan, boolean heading) {
+            this(rowIndex, rowSpan, columnIndex, columnSpan, heading, false);
+        }
+
+        public CollectionItemInfo(int rowIndex, int rowSpan, int columnIndex,
+                                  int columnSpan, boolean heading,
+                                  boolean selected) {
+            setRowIndex(rowIndex);
+            setRowSpan(rowSpan);
+            setColumnIndex(columnIndex);
+            setColumnSpan(columnSpan);
+            setHeading(heading);
+            setSelected(selected);
+        }
+
+        public static CollectionItemInfo obtain(CollectionItemInfo other) {
+            if (other == null) return null;
+            return new CollectionItemInfo(other.mRowIndex, other.mRowSpan,
+                    other.mColumnIndex, other.mColumnSpan, other.mHeading,
+                    other.mSelected);
+        }
+
+        public static CollectionItemInfo obtain(int rowIndex, int rowSpan,
+                                                int columnIndex, int columnSpan,
+                                                boolean heading) {
+            return new CollectionItemInfo(rowIndex, rowSpan, columnIndex,
+                    columnSpan, heading);
+        }
+
+        public static CollectionItemInfo obtain(int rowIndex, int rowSpan,
+                                                int columnIndex, int columnSpan,
+                                                boolean heading, boolean selected) {
+            return new CollectionItemInfo(rowIndex, rowSpan, columnIndex,
+                    columnSpan, heading, selected);
+        }
+
+        public int getRowIndex() {
+            return mRowIndex;
+        }
+
+        public void setRowIndex(int rowIndex) {
+            if (rowIndex < 0) throw new IllegalArgumentException("rowIndex < 0");
+            mRowIndex = rowIndex;
+        }
+
+        public int getRowSpan() {
+            return mRowSpan;
+        }
+
+        public void setRowSpan(int rowSpan) {
+            if (rowSpan < 1) throw new IllegalArgumentException("rowSpan < 1");
+            mRowSpan = rowSpan;
+        }
+
+        public int getColumnIndex() {
+            return mColumnIndex;
+        }
+
+        public void setColumnIndex(int columnIndex) {
+            if (columnIndex < 0) {
+                throw new IllegalArgumentException("columnIndex < 0");
+            }
+            mColumnIndex = columnIndex;
+        }
+
+        public int getColumnSpan() {
+            return mColumnSpan;
+        }
+
+        public void setColumnSpan(int columnSpan) {
+            if (columnSpan < 1) {
+                throw new IllegalArgumentException("columnSpan < 1");
+            }
+            mColumnSpan = columnSpan;
+        }
+
+        public boolean isHeading() {
+            return mHeading;
+        }
+
+        public void setHeading(boolean heading) {
+            mHeading = heading;
+        }
+
+        public boolean isSelected() {
+            return mSelected;
+        }
+
+        public void setSelected(boolean selected) {
+            mSelected = selected;
+        }
     }
 
     public static final class TouchDelegateInfo implements Parcelable {
