@@ -1,0 +1,13 @@
+package android.os;
+
+/** Native process identity seam. */
+public final class VmProcess {
+    private VmProcess() {
+    }
+
+    public static native int myPid();
+    public static native int myTid();
+    public static native int myUid();
+    public static native String myProcessName();
+    public static native UserHandle myUserHandle();
+}

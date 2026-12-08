@@ -1771,8 +1771,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(vm_looper, "noteIdleRun", {}, "V", stat, VmLooperNoteIdleRun);
   }
 
-  // android.os.Process / UserHandle（虚拟身份：真实 pid/uid，docs 29.2① 同源）
-  VClass* process = MakeClass(linker, &all, "Landroid/os/Process;", object, 0,
+  VClass* process = MakeClass(linker, &all, "Landroid/os/VmProcess;", object, 0,
                               pub | kAccFinal);
   if (process != nullptr) {
     AddIntrinsicMethod(process, "myPid", {}, "I", stat, ProcessMyPid);
@@ -1780,14 +1779,8 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(process, "myUid", {}, "I", stat, ProcessMyUid);
     AddIntrinsicMethod(process, "myProcessName", {}, "Ljava/lang/String;", stat,
                        AppGetProcessName);
-    AddIntrinsicMethod(process, "getUidForPid", {"I"}, "I", stat, ProcessMyUid);
     AddIntrinsicMethod(process, "myUserHandle", {}, "Landroid/os/UserHandle;", stat,
                        ProcessMyUserHandle);
-    // 线程优先级面：协程调度优先级由 GuestTask 承担（主线程 P1/后台 P2），
-    // guest setThreadPriority 为语义可调用面（不映射 OS nice）。
-    AddIntrinsicMethod(process, "setThreadPriority", {"I", "I"}, "V", stat, NoOp);
-    AddIntrinsicMethod(process, "setThreadPriority", {"I"}, "V", stat, NoOp);
-    AddIntrinsicMethod(process, "getThreadPriority", {"I"}, "I", stat, ReturnZeroInt);
     (void)process;
   }
   VClass* debug = MakeClass(linker, &all, "Landroid/os/Debug;", object, 0,
