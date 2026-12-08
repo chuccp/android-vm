@@ -14,6 +14,7 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
     final byte[] hb;
     final int offset;
     boolean isReadOnly;
+    private ByteOrder byteOrder = ByteOrder.BIG_ENDIAN;
 
     ByteBuffer(int mark, int pos, int lim, int cap, byte[] hb, int offset, Object ob) {
         super(mark, pos, lim, cap);
@@ -165,11 +166,17 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
     }
 
     public final ByteOrder order() {
-        return ByteOrder.BIG_ENDIAN;
+        return byteOrder;
     }
 
     public ByteBuffer order(ByteOrder bo) {
+        if (bo == null) throw new NullPointerException("order");
+        byteOrder = bo;
         return this;
+    }
+
+    protected final boolean littleEndian() {
+        return byteOrder == ByteOrder.LITTLE_ENDIAN;
     }
 
     @Override
@@ -266,18 +273,23 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
         }
 
         @Override public ByteBuffer slice() {
-            return new HeapByteBuffer(hb, offset + position(), remaining());
+            HeapByteBuffer b = new HeapByteBuffer(hb, offset + position(), remaining());
+            b.byteOrder = byteOrder;
+            return b;
         }
 
         @Override public ByteBuffer slice(int index, int length) {
             checkIndex(index, length);
-            return new HeapByteBuffer(hb, offset + index, length);
+            HeapByteBuffer b = new HeapByteBuffer(hb, offset + index, length);
+            b.byteOrder = byteOrder;
+            return b;
         }
 
         @Override public ByteBuffer duplicate() {
             HeapByteBuffer b = new HeapByteBuffer(hb, offset, capacity());
             b.limit(limit());
             b.position(position());
+            b.byteOrder = byteOrder;
             return b;
         }
 
@@ -286,6 +298,7 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
             b.limit(limit());
             b.position(position());
             b.isReadOnly = true;
+            b.byteOrder = byteOrder;
             return b;
         }
 
@@ -360,18 +373,35 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
 
         @Override public int getInt() {
             int i = nextGetIndex(4);
+            if (littleEndian()) {
+                return (hb[offset + i] & 0xff) | ((hb[offset + i + 1] & 0xff) << 8)
+                    | ((hb[offset + i + 2] & 0xff) << 16)
+                    | ((hb[offset + i + 3] & 0xff) << 24);
+            }
             return ((hb[offset + i] & 0xff) << 24) | ((hb[offset + i + 1] & 0xff) << 16)
                 | ((hb[offset + i + 2] & 0xff) << 8) | (hb[offset + i + 3] & 0xff);
         }
 
         @Override public int getInt(int i) {
             checkIndex(i, 4);
+            if (littleEndian()) {
+                return (hb[offset + i] & 0xff) | ((hb[offset + i + 1] & 0xff) << 8)
+                    | ((hb[offset + i + 2] & 0xff) << 16)
+                    | ((hb[offset + i + 3] & 0xff) << 24);
+            }
             return ((hb[offset + i] & 0xff) << 24) | ((hb[offset + i + 1] & 0xff) << 16)
                 | ((hb[offset + i + 2] & 0xff) << 8) | (hb[offset + i + 3] & 0xff);
         }
 
         @Override public ByteBuffer putInt(int v) {
             int i = nextPutIndex(4);
+            if (littleEndian()) {
+                hb[offset + i] = (byte) v;
+                hb[offset + i + 1] = (byte) (v >> 8);
+                hb[offset + i + 2] = (byte) (v >> 16);
+                hb[offset + i + 3] = (byte) (v >> 24);
+                return this;
+            }
             hb[offset + i] = (byte) (v >> 24);
             hb[offset + i + 1] = (byte) (v >> 16);
             hb[offset + i + 2] = (byte) (v >> 8);
@@ -381,6 +411,13 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
 
         @Override public ByteBuffer putInt(int i, int v) {
             checkIndex(i, 4);
+            if (littleEndian()) {
+                hb[offset + i] = (byte) v;
+                hb[offset + i + 1] = (byte) (v >> 8);
+                hb[offset + i + 2] = (byte) (v >> 16);
+                hb[offset + i + 3] = (byte) (v >> 24);
+                return this;
+            }
             hb[offset + i] = (byte) (v >> 24);
             hb[offset + i + 1] = (byte) (v >> 16);
             hb[offset + i + 2] = (byte) (v >> 8);
