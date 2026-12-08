@@ -1075,18 +1075,14 @@ bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
     if (probe) {
       static std::atomic<int> caller_probe_logs{0};
       if (caller_probe_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
-        std::string chain;
-        Frame* f = &frame;
-        for (int i = 0; i < 10 && f != nullptr; i++) {
-          if (f->method != nullptr) {
-            if (!chain.empty()) chain += " <- ";
-            if (f->method->declaring != nullptr) chain += f->method->declaring->descriptor;
-            chain += "." + f->method->name;
-          }
-          f = f->caller;
+        std::string caller = "?";
+        if (frame.method != nullptr) {
+          caller.clear();
+          if (frame.method->declaring != nullptr) caller += frame.method->declaring->descriptor;
+          caller += "." + frame.method->name;
         }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmCaller", "%s.%s <- %s", td.c_str(),
-                            target->name.c_str(), chain.c_str());
+        __android_log_print(ANDROID_LOG_INFO, "DexVmCaller", "invoke %s.%s from %s", td.c_str(),
+                            target->name.c_str(), caller.c_str());
       }
     }
   }

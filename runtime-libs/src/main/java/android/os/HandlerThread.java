@@ -3,14 +3,20 @@ package android.os;
 /** Thread with a dedicated guest Looper and message queue. */
 public class HandlerThread extends Thread {
     private Looper mLooper;
+    private final int mPriority;
 
     public HandlerThread(String name) {
         super(name);
+        mPriority = 0;
     }
 
     public HandlerThread(String name, int priority) {
         super(name);
-        setPriority(priority);
+        mPriority = priority;
+    }
+
+    public int getThreadPriority() {
+        return mPriority;
     }
 
     public synchronized void start() {
