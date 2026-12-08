@@ -1,5 +1,5 @@
 // M4.3 android.os 消息循环子系统冒烟（docs 04 章 14.10 / 10 章 19.1）：
-// 纯内建引导（无需 runtime.dex）——Looper/Handler/MessageQueue/Message/
+// boot classpath = runtime.dex；Looper/Handler/MessageQueue/Message/
 // HandlerThread/Process/SystemClock 语义面 + 消息泵（虚拟时间推进）：
 //   消息 FIFO / 延迟出队（when 排序）/ dispatchMessage 顺序（callback ->
 //   mCallback.handleMessage -> handleMessage）/ removeCallbacks(-AndMessages) /
@@ -8,6 +8,7 @@
 // 独立 TU（tools/looper_tests.sh 选择性编译，不动既有十套）。
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
 #include <utility>
@@ -18,8 +19,12 @@
 #include "core/framework_builtins.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
+#include "core/lib_object_factory.h"
 #include "core/vm_types.h"
+#include "apk_resources/session.h"
+#include "dex/dex_file.h"
 #include "memory/heap.h"
+#include "model/object_access.h"
 
 namespace {
 
@@ -53,12 +58,11 @@ using dexvm::runtime::VString;
 // 事件日志（测试内建面记录 dispatch 轨迹）
 std::vector<std::string> g_events;
 
-// Message 字段布局契约（core/framework_builtins.cc kMsg* 常量；8 字节槽）
-constexpr uint32_t kMsgWhat = 0;
-constexpr uint32_t kMsgObj = 24;
-constexpr uint32_t kMsgTarget = 32;
-constexpr uint32_t kMsgCallback = 40;
-constexpr uint32_t kMsgWhen = 48;
+uint32_t kMsgWhat;
+uint32_t kMsgObj;
+uint32_t kMsgTarget;
+uint32_t kMsgCallback;
+uint32_t kMsgWhen;
 
 ObjHeader* GetRef(VObject* o, uint32_t off) {
   ObjHeader* v = nullptr;
@@ -81,6 +85,20 @@ int64_t GetL(VObject* o, uint32_t off) {
 void SetI(VObject* o, uint32_t off, int32_t v) {
   uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(v));
   std::memcpy(o->field_data() + off, &slot, sizeof(slot));
+}
+
+void InitMessageOffsets(ClassLinker& linker) {
+  VClass* message = linker.FindClass("Landroid/os/Message;");
+  auto offset = [&](const char* name) {
+    dexvm::runtime::VField* field =
+        dexvm::runtime::object_access::FindInstanceField(message, name);
+    return field != nullptr ? field->offset : 0;
+  };
+  kMsgWhat = offset("what");
+  kMsgObj = offset("obj");
+  kMsgTarget = offset("target");
+  kMsgCallback = offset("callback");
+  kMsgWhen = offset("when");
 }
 
 // ---- 测试内建面：TaggedRunnable / RecHandler / RecCallback ----
@@ -313,15 +331,34 @@ void Pump(const char* what) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  (void)argc;
-  (void)argv;
   std::printf("== looper smoke (M4.3 android.os 消息循环子系统) ==\n");
+  const std::string runtime_dex =
+      argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
 
   dexvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
   dexvm::runtime::RegisterBuiltins(&linker);
   dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+
+  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::string error;
+  auto boot = dexvm::apk::Session::Open(runtime_dex, &error);
+  CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
+  if (boot == nullptr) {
+    std::printf("  error: %s\n", error.c_str());
+    return 1;
+  }
+  for (const auto& blob : boot->dex_blobs()) {
+    std::string dex_error;
+    auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &dex_error);
+    CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
+    if (dex_file == nullptr) return 1;
+    linker.AddBootDexFile(dex_file.get());
+    owned_dex.push_back(std::move(dex_file));
+  }
+  InitMessageOffsets(linker);
+
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
@@ -705,7 +742,11 @@ int main(int argc, char** argv) {
   std::printf("\n-- 9. MessageQueue face --\n");
   {
     VClass* mq_cls = linker.FindClass("Landroid/os/MessageQueue;");
-    VObject* q = mq_cls != nullptr ? Alloc(mq_cls) : nullptr;
+    bool queue_ok = true;
+    VObject* q = mq_cls != nullptr
+                     ? dexvm::runtime::NewLibObject(*g_state, "Landroid/os/MessageQueue;", {},
+                                                    nullptr, 0, &queue_ok)
+                     : nullptr;
     CHECK(q != nullptr, "new MessageQueue()");
     // 无 target 拒绝（IllegalArgumentException）
     Value msg{};

@@ -352,6 +352,7 @@ int main(int argc, char** argv) {
       linker.AddBootDexFile(dex_file.get());
       owned_dex.push_back(std::move(dex_file));
     }
+    dexvm::runtime::ApplyFrameworkApiStubs(&linker);
   }
   VObject* app_loader = nullptr;
   {
@@ -442,10 +443,17 @@ int main(int argc, char** argv) {
       "frameworkState",           "application.create",        "application.attachBaseContext",
       "provider[0].create",       "provider[0].attachInfo",    "provider[0].onCreate",
       "application.onCreate",     "activity.create",           "activity.attach",
-      "activity.onCreate",        "activity.onStart",          "activity.onResume",
-      "activity.onPostResume",
+      "activity.onCreate",        "activity.onStart",          "activity.onPostCreate",
+      "activity.onResume",        "activity.onPostResume",
   };
   bool phases_ok = driver.phases().size() == std::size(kPhases);
+  if (!phases_ok) {
+    std::printf("  phases: got %zu, want %zu\n", driver.phases().size(), std::size(kPhases));
+    for (size_t i = 0; i < driver.phases().size(); i++) {
+      std::printf("    [%zu] %s ok=%d\n", i, driver.phases()[i].name.c_str(),
+                  driver.phases()[i].ok ? 1 : 0);
+    }
+  }
   for (size_t i = 0; phases_ok && i < std::size(kPhases); i++) {
     if (driver.phases()[i].name != kPhases[i] || !driver.phases()[i].ok) {
       std::printf("  phase[%zu]: got %s (ok=%d), want %s\n", i,
@@ -530,7 +538,7 @@ int main(int argc, char** argv) {
         CHECK(got == expected, "TextView text == lifecycle fixture concat content");
         VField* size_f = FindField(tv->klass, "mTextSize");
         float ts = size_f != nullptr ? ReadFField(tv, size_f->offset) : -1;
-        CHECK(ts == 16.0f, "TextView textSize == 16");
+        CHECK(ts == 32.0f, "TextView textSize stores 16sp as 32 guest pixels");
         VField* pl = FindField(tv->klass, "mPaddingLeft");
         VField* pt = FindField(tv->klass, "mPaddingTop");
         VField* pr = FindField(tv->klass, "mPaddingRight");

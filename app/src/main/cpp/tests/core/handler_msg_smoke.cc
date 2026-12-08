@@ -6,7 +6,8 @@
 //   dispatch 后 Looper 自动收池、在用 recycle/重发抛 IllegalStateException）
 //   + Message.obtain 全重载（含 obtain(Message) 值拷贝）+ copyFrom/getWhen/getCallback
 //   + isAsynchronous/setAsynchronous。
-// 纯内建引导（无需 runtime.dex）。
+// boot classpath = runtime.dex（Handler/Looper/Message/MessageQueue 为 lib 版）。
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -18,8 +19,12 @@
 #include "core/framework_builtins.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
+#include "core/lib_object_factory.h"
 #include "core/vm_types.h"
+#include "apk_resources/session.h"
+#include "dex/dex_file.h"
 #include "memory/heap.h"
+#include "model/object_access.h"
 
 namespace {
 
@@ -42,19 +47,20 @@ using dexvm::runtime::InvokeMethod;
 using dexvm::runtime::ObjHeader;
 using dexvm::runtime::Value;
 using dexvm::runtime::VClass;
+using dexvm::runtime::VField;
 using dexvm::runtime::VMethod;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VMState;
 
-// Message 字段布局契约（core/framework_builtins.cc kMsg* 常量；8 字节槽）
-constexpr uint32_t kMsgWhat = 0;
-constexpr uint32_t kMsgArg1 = 8;
-constexpr uint32_t kMsgArg2 = 16;
-constexpr uint32_t kMsgObj = 24;
-constexpr uint32_t kMsgTarget = 32;
-constexpr uint32_t kMsgCallback = 40;
-constexpr uint32_t kMsgWhen = 48;
-constexpr uint32_t kMsgFlags = 64;
+// Runtime-dex field offsets are resolved from the linked class, never guessed.
+uint32_t kMsgWhat;
+uint32_t kMsgArg1;
+uint32_t kMsgArg2;
+uint32_t kMsgObj;
+uint32_t kMsgTarget;
+uint32_t kMsgCallback;
+uint32_t kMsgWhen;
+uint32_t kMsgFlags;
 constexpr int32_t kFlagInUse = 1;
 
 ObjHeader* GetRef(VObject* o, uint32_t off) {
@@ -77,6 +83,22 @@ int64_t GetL(VObject* o, uint32_t off) {
 }
 void SetL(VObject* o, uint32_t off, int64_t v) {
   std::memcpy(o->field_data() + off, &v, sizeof(v));
+}
+
+void InitMessageOffsets(ClassLinker& linker) {
+  VClass* message = linker.FindClass("Landroid/os/Message;");
+  auto offset = [&](const char* name) {
+    VField* field = dexvm::runtime::object_access::FindInstanceField(message, name);
+    return field != nullptr ? field->offset : 0;
+  };
+  kMsgWhat = offset("what");
+  kMsgArg1 = offset("arg1");
+  kMsgArg2 = offset("arg2");
+  kMsgObj = offset("obj");
+  kMsgTarget = offset("target");
+  kMsgCallback = offset("callback");
+  kMsgWhen = offset("when");
+  kMsgFlags = offset("flags");
 }
 
 ClassLinker* g_linker = nullptr;
@@ -234,16 +256,34 @@ void RegisterBundleStub(ClassLinker& linker) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  (void)argc;
-  (void)argv;
   std::printf("== handler/msg smoke (obtainMessage 全家族 / Message.obtain 全重载 / 复用语义) ==\n");
+  const std::string runtime_dex =
+      argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
 
   dexvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
   dexvm::runtime::RegisterBuiltins(&linker);
   dexvm::runtime::RegisterFrameworkBuiltins(&linker);
-  RegisterBundleStub(linker);  // lib Bundle 桩（RegisterFrameworkBuiltins 断言后登记，不入 def 面）
+
+  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::string error;
+  auto boot = dexvm::apk::Session::Open(runtime_dex, &error);
+  CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
+  if (boot == nullptr) {
+    std::printf("  error: %s\n", error.c_str());
+    return 1;
+  }
+  for (const auto& blob : boot->dex_blobs()) {
+    std::string dex_error;
+    auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &dex_error);
+    CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
+    if (dex_file == nullptr) return 1;
+    linker.AddBootDexFile(dex_file.get());
+    owned_dex.push_back(std::move(dex_file));
+  }
+  InitMessageOffsets(linker);
+
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
@@ -621,7 +661,11 @@ int main(int argc, char** argv) {
     CallStatic("Landroid/os/Message;", "obtain", {}, "Landroid/os/Message;", nullptr, 0, &m2);
     VObject* msg2 = reinterpret_cast<VObject*>(m2.ref);
     Value b{};
-    b.ref = Alloc(g_linker->FindClass("Landroid/os/Bundle;"));
+    bool bundle_ok = true;
+    VObject* bundle = dexvm::runtime::NewLibObject(*g_state, "Landroid/os/Bundle;", {}, nullptr,
+                                                   0, &bundle_ok);
+    CHECK(bundle_ok && bundle != nullptr, "new Bundle()");
+    b.ref = bundle;
     Value sa[1] = {};
     sa[0] = b;
     CHECK(CallVirtualOn(msg2, "setData", {"Landroid/os/Bundle;"}, "V", sa, 1), "setData(b)");

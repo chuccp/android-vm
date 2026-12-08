@@ -97,11 +97,9 @@ Value SwitchInit(VMState& state, VObject* self, const Value* args, size_t n, boo
 // 主线程 peer 单例（builtins_thread.cc）：确定性主线程身份（framework 侧
 // Looper 主绑定/身份判定用；不改 theCurrentThread 槽）。
 VObject* MainThreadPeer(VMState& state);
-// android.app.Fragment/FragmentManager/FragmentTransaction（framework_fragment.cc）
-void RegisterFragmentBuiltins(ClassLinker* linker, std::vector<VClass*>* all,
-                              VClass* activity);
-Value FMGetFragmentManagerForActivity(VMState& state, VObject* self, const Value* args, size_t n,
-                                      bool* ok);
+// android.app.VmFragment：Activity-scoped FragmentManager singleton seam.
+Value VmFragmentManagerForActivity(VMState& state, VObject* self, const Value* args, size_t n,
+                                   bool* ok);
 
 // android.media 最小面（core/framework_media.cc）
 Value HostGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

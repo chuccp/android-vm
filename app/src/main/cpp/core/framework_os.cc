@@ -26,6 +26,7 @@
 #include "core/exception.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
+#include "core/lib_object_factory.h"
 #include "core/framework_api/app.h"
 #include "core/framework_api/os.h"
 #include "core/framework_api/misc.h"
@@ -222,65 +223,25 @@ void ArrSetRefAt(VArray* a, int32_t i, VObject* o) {
   std::memcpy(a->data() + static_cast<size_t>(i) * 8, &o, sizeof(o));
 }
 
-// AOSP MessageQueue.next() 空档 idle 轮询：对每个 IdleHandler 调 queueIdle()，
-// 返回 false 的摘除（保序压缩）；异常经 ok 上抛。
-bool QueueRunIdleHandlers(VMState& state, VObject* q, bool* ok) {
-  *ok = true;
-  if (GetIField(q, kMqQuitting) != 0) return true;
-  VObject* arr = reinterpret_cast<VObject*>(GetRefField(q, kMqIdleHandlers));
-  if (arr == nullptr) return true;
-  state.guest.idle_handler_runs++;
-  int32_t count = GetIField(q, kMqIdleCount);
-  VArray* a = reinterpret_cast<VArray*>(arr);
-  int32_t out = 0;
-  for (int32_t i = 0; i < count; i++) {
-    VObject* h = ArrGetRefAt(a, i);
-    if (h == nullptr) continue;
-    Value r{};
-    if (!CallVirtual(state, h, "queueIdle", {}, "Z", nullptr, 0, &r)) {
-      *ok = false;
-      return false;
-    }
-    if (r.i != 0) ArrSetRefAt(a, out++, h);  // keep（AOSP：true 留任）
-  }
-  for (int32_t i = out; i < count; i++) ArrSetRefAt(a, i, nullptr);  // 尾清（防残槽保活）
-  SetIField(q, kMqIdleCount, out);
-  return true;
-}
-
 // 实时语义出队（会话泵）：队首未到期 = 返回 null（不虚拟推进；IdleHandler 先跑）。
 VObject* QueueNextDue(VMState& state, VObject* q, bool* ok) {
   *ok = true;
-  VObject* head = reinterpret_cast<VObject*>(GetRefField(q, kMqMessages));
-  int64_t now = UptimeNowMs();
-  if (head == nullptr || GetLField(head, kMsgWhen) > now) {
-    if (!QueueRunIdleHandlers(state, q, ok)) return nullptr;
-    head = reinterpret_cast<VObject*>(GetRefField(q, kMqMessages));
-    if (head == nullptr || GetLField(head, kMsgWhen) > UptimeNowMs()) return nullptr;
+  Value result{};
+  if (!CallVirtual(state, q, "nextDue", {}, "Landroid/os/Message;", nullptr, 0, &result)) {
+    *ok = false;
+    return nullptr;
   }
-  SetRefField(q, kMqMessages, reinterpret_cast<ObjHeader*>(MsgNext(head)));
-  MsgSetNext(head, nullptr);
-  return head;
+  return reinterpret_cast<VObject*>(result.ref);
 }
 
 VObject* QueueNext(VMState& state, VObject* q, bool* ok) {
   *ok = true;
-  VObject* head = reinterpret_cast<VObject*>(GetRefField(q, kMqMessages));
-  if (head == nullptr) {
-    if (!QueueRunIdleHandlers(state, q, ok)) return nullptr;
-    head = reinterpret_cast<VObject*>(GetRefField(q, kMqMessages));
-    if (head == nullptr) return nullptr;
-  } else if (GetLField(head, kMsgWhen) > UptimeNowMs()) {
-    // AOSP next()：队首未到期（无 due 消息）先跑 IdleHandler——FragmentManager
-    // 的 execPendingActions 等 idle 动作依赖此点；本 VM 泵随后按虚拟时间直接
-    // 出队（保留 postDelayed 必达语义）。
-    if (!QueueRunIdleHandlers(state, q, ok)) return nullptr;
-    head = reinterpret_cast<VObject*>(GetRefField(q, kMqMessages));
-    if (head == nullptr) return nullptr;
+  Value result{};
+  if (!CallVirtual(state, q, "next", {}, "Landroid/os/Message;", nullptr, 0, &result)) {
+    *ok = false;
+    return nullptr;
   }
-  SetRefField(q, kMqMessages, reinterpret_cast<ObjHeader*>(MsgNext(head)));
-  MsgSetNext(head, nullptr);
-  return head;
+  return reinterpret_cast<VObject*>(result.ref);
 }
 
 // quit：清空全部消息 + mQuitting（next() 即 null，loop 退出）。
@@ -372,14 +333,30 @@ VObject* CurrentThread(VMState& state) {
 
 // 建 Looper 并按线程身份绑定（一人一 Looper 一队列；泵表登记）。
 VObject* AllocLooper(VMState& state, VObject* thread) {
+  if (thread != nullptr) {
+    auto existing = state.guest.thread_looper.find(thread);
+    if (existing != state.guest.thread_looper.end()) return existing->second;
+  }
+  bool ctor_ok = true;
+  VObject* looper = nullptr;
+  if (thread != nullptr) {
+    Value arg{};
+    arg.ref = reinterpret_cast<ObjHeader*>(thread);
+    looper = NewLibObject(state, "Landroid/os/Looper;", {"Ljava/lang/Thread;"}, &arg, 1,
+                          &ctor_ok);
+  } else {
+    looper = NewLibObject(state, "Landroid/os/Looper;", {}, nullptr, 0, &ctor_ok);
+  }
+  if (looper == nullptr) {
+    state.ClearException();
+    return nullptr;
+  }
   VClass* looper_cls = state.linker->FindClass("Landroid/os/Looper;");
-  VClass* queue_cls = state.linker->FindClass("Landroid/os/MessageQueue;");
-  if (looper_cls == nullptr || queue_cls == nullptr) return nullptr;
-  VObject* looper = state.linker->AllocObject(looper_cls);
-  VObject* queue = state.linker->AllocObject(queue_cls);
-  if (looper == nullptr || queue == nullptr) return nullptr;
-  SetRefField(looper, kLooperQueue, reinterpret_cast<ObjHeader*>(queue));
-  SetRefField(looper, kLooperThread, thread);
+  VField* queue_field = looper_cls != nullptr ? FindInstanceField(looper_cls, "mQueue") : nullptr;
+  VObject* queue =
+      queue_field != nullptr ? reinterpret_cast<VObject*>(GetRefField(looper, queue_field->offset))
+                             : nullptr;
+  if (queue == nullptr) return nullptr;
   if (thread != nullptr) state.guest.thread_looper[thread] = looper;  // 线程身份键
   state.guest.loopers.push_back(looper);
   if (state.heap != nullptr) {
@@ -414,6 +391,105 @@ VObject* EnsureMainLooper(VMState& state) {
   return main;
 }
 
+}  // namespace
+
+Value VmLooperPrepare(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  const bool main = n > 0 && args[0].i != 0;
+  VObject* thread = CurrentThread(state);
+  if (thread != nullptr &&
+      state.guest.thread_looper.find(thread) != state.guest.thread_looper.end()) {
+    state.ThrowNew("Ljava/lang/RuntimeException;", "Only one Looper may be created per thread");
+    *ok = false;
+    return Value{};
+  }
+  VObject* looper = AllocLooper(state, thread);
+  if (looper == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Looper.prepare alloc failed");
+    *ok = false;
+    return Value{};
+  }
+  if (main) {
+    VClass* looper_cls = state.linker->FindClass("Landroid/os/Looper;");
+    if (looper_cls == nullptr || looper_cls->static_storage.empty()) {
+      state.ThrowNew("Ljava/lang/InternalError;", "Looper class missing");
+      *ok = false;
+      return Value{};
+    }
+    if (looper_cls->static_storage[0].ref != nullptr) {
+      state.ThrowNew("Ljava/lang/IllegalStateException;",
+                     "The main Looper has already been prepared.");
+      *ok = false;
+      return Value{};
+    }
+    looper_cls->static_storage[0].ref = reinterpret_cast<ObjHeader*>(looper);
+    if (state.guest.main_thread == nullptr) state.guest.main_thread = thread;
+  }
+  return Value{};
+}
+
+Value VmLooperMyLooper(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  VObject* thread = CurrentThread(state);
+  if (thread != nullptr) {
+    auto found = state.guest.thread_looper.find(thread);
+    if (found != state.guest.thread_looper.end()) {
+      result.ref = reinterpret_cast<ObjHeader*>(found->second);
+      return result;
+    }
+  }
+  VObject* main_peer = MainThreadPeer(state);
+  if (thread != nullptr && main_peer != nullptr && thread == main_peer) {
+    result.ref = reinterpret_cast<ObjHeader*>(EnsureMainLooper(state));
+  }
+  return result;
+}
+
+Value VmLooperGetMainLooper(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  result.ref = reinterpret_cast<ObjHeader*>(EnsureMainLooper(state));
+  if (result.ref == nullptr) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "main Looper unavailable");
+    *ok = false;
+  }
+  return result;
+}
+
+Value VmLooperPrepareForThread(VMState& state, VObject*, const Value* args, size_t n,
+                               bool* ok) {
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "thread == null");
+    *ok = false;
+    return Value{};
+  }
+  VObject* thread = reinterpret_cast<VObject*>(args[0].ref);
+  Value result{};
+  result.ref = reinterpret_cast<ObjHeader*>(AllocLooper(state, thread));
+  if (result.ref == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Looper.prepareForThread alloc failed");
+    *ok = false;
+  }
+  return result;
+}
+
+Value VmLooperUptimeMillis(VMState&, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  result.l = UptimeNowMs();
+  return result;
+}
+
+Value VmLooperNoteIdleRun(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  state.guest.idle_handler_runs++;
+  return Value{};
+}
+
+namespace {
+
 // Handler 投递（AOSP sendMessageAtTime 收敛面）
 bool HandlerSendAt(VMState& state, VObject* handler, VObject* msg, int64_t when, bool front) {
   if (handler == nullptr) {
@@ -444,24 +520,32 @@ bool HandlerSendAt(VMState& state, VObject* handler, VObject* msg, int64_t when,
 // （返回 true 即止）-> handleMessage(msg)。
 bool DispatchMessage(VMState& state, VObject* handler, VObject* msg) {
   if (msg == nullptr) return true;
-  VObject* cb = reinterpret_cast<VObject*>(GetRefField(msg, kMsgCallback));
-  if (cb != nullptr) {
-    return CallVirtual(state, cb, "run", {}, "V", nullptr, 0, nullptr);
+  Value message{};
+  message.ref = reinterpret_cast<ObjHeader*>(msg);
+  return CallVirtual(state, handler, "dispatchMessage", {"Landroid/os/Message;"}, "V", &message,
+                     1, nullptr);
+}
+
+VObject* MessageTarget(VObject* message) {
+  if (message == nullptr || message->klass == nullptr) return nullptr;
+  VField* field = FindInstanceField(message->klass, "target");
+  return field != nullptr
+             ? reinterpret_cast<VObject*>(GetRefField(message, field->offset))
+             : nullptr;
+}
+
+void RecycleMessage(VMState& state, VObject* message) {
+  if (message == nullptr) return;
+  if (!CallVirtual(state, message, "recycleUnchecked", {}, "V", nullptr, 0, nullptr)) {
+    state.ClearException();
   }
-  VObject* mcb = reinterpret_cast<VObject*>(GetRefField(handler, kHandlerCallback));
-  if (mcb != nullptr) {
-    Value mv{};
-    mv.ref = msg;
-    Value r{};
-    if (!CallVirtual(state, mcb, "handleMessage", {"Landroid/os/Message;"}, "Z", &mv, 1, &r)) {
-      return false;
-    }
-    if (r.i != 0) return true;  // Callback 消费
-  }
-  Value mv{};
-  mv.ref = msg;
-  return CallVirtual(state, handler, "handleMessage", {"Landroid/os/Message;"}, "V", &mv, 1,
-                     nullptr);
+}
+
+VObject* LooperQueue(VObject* looper) {
+  if (looper == nullptr || looper->klass == nullptr) return nullptr;
+  VField* field = FindInstanceField(looper->klass, "mQueue");
+  return field != nullptr ? reinterpret_cast<VObject*>(GetRefField(looper, field->offset))
+                          : nullptr;
 }
 
 // 当前执行流的 Thread 身份（Thread.currentThread intrinsic——per-GuestTask；
@@ -498,9 +582,9 @@ bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       return false;
     }
     if (msg == nullptr) break;
-    VObject* target = reinterpret_cast<VObject*>(GetRefField(msg, kMsgTarget));
+    VObject* target = MessageTarget(msg);
     if (target == nullptr) {
-      MsgRecycleUnchecked(state, msg);  // 无 target（enqueueMessage 拒绝；防御丢弃收池）
+      RecycleMessage(state, msg);
       continue;
     }
     if (!DispatchMessage(state, target, msg)) {  // AOSP loopOnce：异常不回收
@@ -511,7 +595,7 @@ bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       return false;
     }
     (*dispatched)++;
-    MsgRecycleUnchecked(state, msg);  // AOSP loopOnce 尾：msg.recycleUnchecked()
+    RecycleMessage(state, msg);
   }
   return true;
 }
@@ -533,26 +617,20 @@ bool PostRunnableToMainLooper(VMState& state, VObject* runnable) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", "main Looper unavailable");
     return false;
   }
-  VClass* handler_cls = state.linker->FindClass("Landroid/os/Handler;");
-  if (handler_cls == nullptr || !CheckClassDefinition(state, handler_cls) ||
-      !state.linker->InitializeClass(handler_cls, &state)) {
-    if (!state.HasPendingException()) {
-      state.ThrowNew("Ljava/lang/IllegalStateException;", "Handler unavailable");
-    }
-    return false;
-  }
-  VObject* handler = state.linker->AllocObject(handler_cls);
+  bool ctor_ok = true;
+  Value looper_arg{};
+  looper_arg.ref = reinterpret_cast<ObjHeader*>(looper);
+  VObject* handler =
+      NewLibObject(state, "Landroid/os/Handler;", {"Landroid/os/Looper;"}, &looper_arg, 1,
+                   &ctor_ok);
   if (handler == nullptr) {
-    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "runOnUiThread Handler");
     return false;
   }
-  SetRefField(handler, kHandlerLooper, reinterpret_cast<ObjHeader*>(looper));
-  SetRefField(handler, kHandlerQueue, GetRefField(looper, kLooperQueue));
   Value action{};
   action.ref = reinterpret_cast<ObjHeader*>(runnable);
-  bool ok = true;
-  HandlerPost(state, handler, &action, 1, &ok);
-  return ok;
+  Value posted{};
+  return CallVirtual(state, handler, "post", {"Ljava/lang/Runnable;"}, "Z", &action, 1, &posted) &&
+         posted.i != 0;
 }
 
 // 实时泵（常驻会话）：只出队到期消息（postDelayed 按真实时间等待，不虚拟
@@ -570,9 +648,9 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       return false;
     }
     if (msg == nullptr) break;
-    VObject* target = reinterpret_cast<VObject*>(GetRefField(msg, kMsgTarget));
+    VObject* target = MessageTarget(msg);
     if (target == nullptr) {
-      MsgRecycleUnchecked(state, msg);
+      RecycleMessage(state, msg);
       continue;
     }
     if (!DispatchMessage(state, target, msg)) {
@@ -583,7 +661,7 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       return false;
     }
     (*dispatched)++;
-    MsgRecycleUnchecked(state, msg);
+    RecycleMessage(state, msg);
   }
   return true;
 }
@@ -600,7 +678,7 @@ bool PumpQueuesRealtime(VMState& state, std::string* error, size_t* dispatched_o
   }
   bool ok = true;
   if (looper != nullptr) {
-    VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
+    VObject* q = LooperQueue(looper);
     if (q != nullptr) ok = PumpDueQueue(state, q, &dispatched, error);
   }
   state.guest.pumping = false;
@@ -616,7 +694,7 @@ bool PumpQueues(VMState& state, std::string* error, bool all_loopers, size_t* di
   if (all_loopers) {
     for (VObject* looper : state.guest.loopers) {
       if (looper == nullptr) continue;
-      VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
+      VObject* q = LooperQueue(looper);
       if (q == nullptr) continue;
       if (!PumpOneQueue(state, q, &dispatched, error)) {
         ok = false;
@@ -631,7 +709,7 @@ bool PumpQueues(VMState& state, std::string* error, bool all_loopers, size_t* di
       if (it != state.guest.thread_looper.end()) looper = it->second;
     }
     if (looper != nullptr) {
-      VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
+      VObject* q = LooperQueue(looper);
       if (q != nullptr) ok = PumpOneQueue(state, q, &dispatched, error);
     }
     // 线程未 prepare Looper：无队列可泵（AOSP：无 looper 的线程没有消息循环）

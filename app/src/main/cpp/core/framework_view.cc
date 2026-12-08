@@ -29,6 +29,7 @@
 #include "core/gc.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
+#include "core/lib_object_factory.h"
 #include "core/framework_api/view.h"
 #include "core/framework_api/os.h"
 #include "core/framework_api/misc.h"
@@ -2135,20 +2136,8 @@ Value ViewPost(VMState& state, VObject* self, const Value* args, size_t n, bool*
   // AOSP View.post：未 attach 走 RunQueue（attach 时执行），已 attach 投
   // AttachInfo.mHandler。本 VM 未实现 RunQueue，统一投主线程 Handler——
   // 语义可观察结果一致（UI 线程执行），且不会像旧实现那样静默丢弃。
-  VClass* handler_cls =
-      state.linker != nullptr ? state.linker->FindClass("Landroid/os/Handler;") : nullptr;
-  if (handler_cls == nullptr) {
-    *ok = false;
-    return r;
-  }
-  VObject* handler = state.linker->AllocObject(handler_cls);
-  if (handler == nullptr) {
-    ThrowOOM(state, "View.post handler");
-    *ok = false;
-    return r;
-  }
   bool lok = true;
-  Value looper = LooperGetMainLooper(state, nullptr, nullptr, 0, &lok);
+  Value looper = VmLooperGetMainLooper(state, nullptr, nullptr, 0, &lok);
   if (!lok || looper.ref == nullptr) {
     *ok = false;
     return r;
@@ -2156,16 +2145,21 @@ Value ViewPost(VMState& state, VObject* self, const Value* args, size_t n, bool*
   bool hok = true;
   Value larg[1] = {};
   larg[0].ref = looper.ref;
-  HandlerInitLooper(state, handler, larg, 1, &hok);
-  if (!hok) {
+  VObject* handler =
+      NewLibObject(state, "Landroid/os/Handler;", {"Landroid/os/Looper;"}, larg, 1, &hok);
+  if (handler == nullptr) {
     *ok = false;
     return r;
   }
   if (n >= 2) {
-    Value pr = HandlerPostDelayed(state, handler, args, n, ok);
-    return pr;
+    if (!CallVirtual(state, handler, "postDelayed", {"Ljava/lang/Runnable;", "J"}, "Z", args, 2,
+                     &r)) {
+      *ok = false;
+    }
+  } else if (!CallVirtual(state, handler, "post", {"Ljava/lang/Runnable;"}, "Z", args, 1, &r)) {
+    *ok = false;
   }
-  return HandlerPost(state, handler, args, n, ok);
+  return r;
 }
 
 // animate()：返回绑定 self 的 lib ViewPropertyAnimator（链式 setter 即时落值；

@@ -24,6 +24,15 @@ Value ActLifecycleCallbacks(VMState& state, VObject* self, const Value* args, si
                             bool* ok);
 Value ActGetComponentName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ActGetLocalClassName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmActivityGetWindow(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmActivityGetApplication(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok);
+Value VmActivitySetContentView(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok);
+Value VmActivityStartActivity(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok);
+Value VmActivityGetProcessName(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok);
 Value IntentFilterInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value IntentFilterAddAction(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value IntentFilterAddCategory(VMState& state, VObject* self, const Value* args, size_t n,

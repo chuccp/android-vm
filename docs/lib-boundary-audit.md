@@ -38,9 +38,9 @@
 | --- | --- | --- | --- | --- |
 | XML / XmlPull | 已迁移到 lib | KXML parser/serializer、`XmlPullParser`、`XmlResourceParser`、`XmlBlock$Parser` 均由 runtime.dex 提供；core 仅解析 AXML 字节并写事件数组 | 保持当前结构 | 已完成 |
 | View / ViewGroup / Widget | `framework_view.cc` 约 3.5k 行 builtin | measure/layout/focus/visibility/listener、View 属性存储和子节点规则大量属于 Java 状态机；core 同时承担 VM 对象操作与 UI bridge | Java 类迁入 `android.view`/`android.widget`；core 只保留 layout/presentation seam 和协议快照 | P0 |
-| Handler / Looper / MessageQueue | `framework_os.cc` 约 2.3k 行 builtin | 消息池、队列排序、remove/has、Looper 状态和部分调度逻辑在 C++；与 GuestTask/协程边界耦合 | Message/Bundle DTO、队列比较和 public Handler API 迁 lib；core 保留阻塞唤醒、GuestTask 调度和 safepoint seam | P0 |
-| Activity / Application | `framework_builtins.cc` 注册 + `framework_activity_window.cc` 约 654 行 | Activity 有 273 个内建方法面；生命周期默认实现、结果/监听器/窗口字段与宿主驱动混在 C++ registrar | `android.app` 公共对象、字段、监听器和与宿主无关的生命周期默认实现迁 lib；core 只保留 attach、阶段驱动和 Window/View bridge | P0 |
-| Fragment / FragmentManager / Transaction | `framework_fragment.cc` 约 848 行 builtin | Fragment 列表、tag/id 查找、transaction 收集、commit 顺序和生命周期默认实现是纯 Guest Java 状态机 | 三个公开类及事务模型迁 lib；core 只保留 Activity/View 树查询和跨层调度 seam | P0 |
+| Handler / Looper / MessageQueue | 已迁移到 lib | Message/MessageQueue/Looper/Handler/HandlerThread 的字段、池、排序、remove/has、dispatch、quit 均由 runtime.dex 实现；`framework_os.cc` 只保留线程绑定、时钟和泵步进 | 保持当前结构 | 已完成基础 |
+| Activity / Application | 已迁移到 lib | 公开 Activity/Application 状态、生命周期默认实现、标题、监听器和窗口单例由 runtime.dex 提供；`VmActivity` 只承接 Window/资源布局/启动请求 | 保持当前结构 | 已完成基础 |
+| Fragment / FragmentManager / Transaction | 已迁移到 lib | 三个公开类、列表、查询、transaction 和 commit 顺序均由 runtime.dex 实现；C++ 只保留 Activity 级 manager 单例 | 保持当前结构 | 已完成基础 |
 | Resources / Theme / TypedArray | `framework_resources_theme.cc` 约 2.1k 行 builtin | ARSC/AXML 字节解析与公开 API 包装、theme resolve、TypedArray 状态混在同一层 | ARSC/XML/drawable 字节解析留 core；`Resources`/`Theme`/`TypedArray` 的公开组合移到 lib，经窄 resource seam 访问 | P1 |
 | ContentResolver / ContentProvider / Context storage | `framework_content_storage.cc` 约 1.5k 行 builtin | Provider 路由和 CRUD 需要 VM 对象交互；`ContentProvider` 的重载委派、上下文持有和 `BroadcastReceiver` 结果状态却是纯 Java | syscall/VFS 和 provider/broadcast dispatch 留 core；公开包装、重载委派、结果状态和值对象迁 lib | P1 |
 | Service Runtime | `framework_builtins.cc` 约 307 行状态机（1172–1479）+ Service 注册 | 公开 `Service` 壳、记录表、start/bind/stop/foreground 和宿主通知处理集中在一个 registrar TU | `Service` 公共 API/字段迁 lib；GuestServiceRuntime 独立成 seam，阶段编排留 core，通知/前台桥留 host bridge | P1 |
@@ -59,9 +59,9 @@
 | `android.content.Context` | `framework_builtins.cc` 注册大量 intrinsic | `runtime-libs/.../Context.java` 约 27KB | 公开基类应有单一 lib owner；当前 Java 源主要承担编译形态，实际运行被 builtin 遮蔽 |
 | `android.webkit.WebView` | `framework_builtins.cc` 注册 View、加载/销毁状态 | `runtime-libs/.../WebView.java` | load data/URL、destroy、data directory 状态应全部迁 lib；core 只留宿主 WebView command bridge |
 | `android.widget.Button` | builtin 注册构造链 | `runtime-libs/.../Button.java` | 纯 View 子类应由 lib 提供，不应保留同名 builtin |
-| `android.content.ComponentCallbacks` | builtin 注册抽象接口 | `runtime-libs/.../ComponentCallbacks.java` | 纯接口应由 lib 独占；当前 lib 源被排除，形成无意义影子 |
-| `android.animation.TypeEvaluator` | builtin 注册抽象接口 | `runtime-libs/.../TypeEvaluator.java` | 同上 |
-| `android.widget.ViewSwitcher$ViewFactory` | builtin 注册抽象接口 | `runtime-libs/.../ViewSwitcher$ViewFactory.java` | 同上 |
+| `android.content.ComponentCallbacks` | 已删除 builtin | `runtime-libs/.../ComponentCallbacks.java` | lib 独占 |
+| `android.animation.TypeEvaluator` | 已删除 builtin | `runtime-libs/.../TypeEvaluator.java` | lib 独占 |
+| `android.widget.ViewSwitcher$ViewFactory` | 已删除 builtin | `runtime-libs/.../ViewSwitcher$ViewFactory.java` | lib 独占 |
 
 以下 `Vm*` 类型不是公开 API 的重复实现，而是显式 intrinsic seam 的 Java
 编译壳，应保留：
@@ -178,18 +178,15 @@ app/src/main/cpp/core/
 
 ## 4. 推荐迁移顺序
 
-1. Handler/MessageQueue：先迁纯 DTO、消息池、排序和 remove/has，保留
-   GuestTask 唤醒/阻塞 seam。
-2. 删除三个纯接口影子：`ComponentCallbacks`、`TypeEvaluator`、
-   `ViewSwitcher$ViewFactory` 改由 lib 独占。
-3. View/Widget：先迁无宿主句柄的字段状态和 listener 分发，再迁 measure/layout；
+已完成：纯接口影子、Handler 子系统、Fragment 三件套、Activity/Application。
+剩余迁移顺序：
+
+1. View/Widget：先迁无宿主句柄的字段状态和 listener 分发，再迁 measure/layout；
    UI bridge 继续消费只读快照。
-4. Fragment 三件套：整体迁为 lib 对象模型，最后才清理 builtin 注册。
-5. Activity/Application：先拆公开对象状态与宿主阶段驱动，再迁默认生命周期。
-6. Resources/Theme/TypedArray：先定义 resource 表查询 seam，再迁公开 API 和状态。
-7. Provider/Broadcast/Service：先拆 host dispatch 与 Guest Java 状态，再迁公开类。
-8. Network DTO：先建立只读宿主快照，再迁值对象和 Builder。
-9. GLES/EGL/WebView：先固定 command/capability protocol，再迁 public wrappers。
+2. Resources/Theme/TypedArray：先定义 resource 表查询 seam，再迁公开 API 和状态。
+3. Provider/Broadcast/Service：先拆 host dispatch 与 Guest Java 状态，再迁公开类。
+4. Network DTO：先建立只读宿主快照，再迁值对象和 Builder。
+5. GLES/EGL/WebView：先固定 command/capability protocol，再迁 public wrappers。
 
 每一步必须满足：
 

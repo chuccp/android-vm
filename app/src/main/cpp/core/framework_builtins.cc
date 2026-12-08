@@ -586,16 +586,6 @@ Value VmConfigCtxGetResources(VMState& state, VObject* self, const Value* args, 
   return r;
 }
 
-Value ReturnOneInt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)self;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  r.i = 1;
-  return r;
-}
 
 Value ReturnZeroInt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
@@ -1741,197 +1731,19 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        SystemPropertiesSet);
   }
 
-  // ---- android.os 消息循环子系统（M4.3，docs 04 章 14.10 / 10 章 19.1）----
-  // 布局与本 TU 顶部 kMsg*/kMq*/kLooper*/kHandler*/kHt* 常量一致。
-  // 同步屏障（postSyncBarrier）后置；Message 已池化（recycleUnchecked 收池 /
-  // obtain 复用，MAX_POOL_SIZE=50；flags@64 = AOSP IN_USE/ASYNCHRONOUS 位）。
-  VClass* message = MakeClass(linker, &all, "Landroid/os/Message;", object, 80, pub);
-  if (message != nullptr) {
-    AddInstanceField(message, "what", "I", 0);
-    AddInstanceField(message, "arg1", "I", 8);
-    AddInstanceField(message, "arg2", "I", 16);
-    AddInstanceField(message, "obj", "Ljava/lang/Object;", 24);
-    AddInstanceField(message, "target", "Landroid/os/Handler;", 32);
-    AddInstanceField(message, "callback", "Ljava/lang/Runnable;", 40);
-    AddInstanceField(message, "when", "J", 48);
-    AddInstanceField(message, "next", "Landroid/os/Message;", 56);
-    AddInstanceField(message, "flags", "I", 64);
-    AddInstanceField(message, "data", "Landroid/os/Bundle;", 72);
-    AddIntrinsicMethod(message, "<init>", {}, "V", ctor, MsgInit);
-    AddIntrinsicMethod(message, "obtain", {}, "Landroid/os/Message;", stat, MsgObtain0);
-    AddIntrinsicMethod(message, "obtain", {"Landroid/os/Message;"}, "Landroid/os/Message;", stat,
-                       MsgObtainOrig);
-    AddIntrinsicMethod(message, "obtain", {"Landroid/os/Handler;"}, "Landroid/os/Message;", stat,
-                       MsgObtainHandler);
-    AddIntrinsicMethod(message, "obtain", {"Landroid/os/Handler;", "Ljava/lang/Runnable;"},
-                       "Landroid/os/Message;", stat, MsgObtainHandlerRunnable);
-    AddIntrinsicMethod(message, "obtain", {"Landroid/os/Handler;", "I"}, "Landroid/os/Message;",
-                       stat, MsgObtainHandlerWhat);
-    AddIntrinsicMethod(message, "obtain", {"Landroid/os/Handler;", "I", "Ljava/lang/Object;"},
-                       "Landroid/os/Message;", stat, MsgObtainHandlerWhatObj);
-    AddIntrinsicMethod(message, "obtain", {"Landroid/os/Handler;", "I", "I", "I"},
-                       "Landroid/os/Message;", stat, MsgObtainHandlerWhatArg1Arg2);
-    AddIntrinsicMethod(message,
-                       "obtain", {"Landroid/os/Handler;", "I", "I", "I", "Ljava/lang/Object;"},
-                       "Landroid/os/Message;", stat, MsgObtainHandlerWhatArg1Arg2Obj);
-    AddIntrinsicMethod(message, "recycle", {}, "V", pub, MsgRecycle);
-    AddIntrinsicMethod(message, "copyFrom", {"Landroid/os/Message;"}, "V", pub, MsgCopyFrom);
-    AddIntrinsicMethod(message, "sendToTarget", {}, "V", pub, MsgSendToTarget);
-    AddIntrinsicMethod(message, "getTarget", {}, "Landroid/os/Handler;", pub, MsgGetTarget);
-    AddIntrinsicMethod(message, "setTarget", {"Landroid/os/Handler;"}, "V", pub, MsgSetTarget);
-    AddIntrinsicMethod(message, "getWhen", {}, "J", pub, MsgGetWhen);
-    AddIntrinsicMethod(message, "getCallback", {}, "Ljava/lang/Runnable;", pub, MsgGetCallback);
-    AddIntrinsicMethod(message, "isAsynchronous", {}, "Z", pub, MsgIsAsynchronous);
-    AddIntrinsicMethod(message, "setAsynchronous", {"Z"}, "V", pub, MsgSetAsynchronous);
-    AddIntrinsicMethod(message, "getData", {}, "Landroid/os/Bundle;", pub, MsgGetData);
-    AddIntrinsicMethod(message, "peekData", {}, "Landroid/os/Bundle;", pub, MsgPeekData);
-    AddIntrinsicMethod(message, "setData", {"Landroid/os/Bundle;"}, "V", pub, MsgSetData);
-  }
-
-  // MessageQueue$IdleHandler（AOSP 嵌套接口）：queueIdle()Z 抽象面。
-  // app 实现类（如 zhihu lifecycleProvider/a implements IdleHandler）链接
-  // 依赖此接口定义；派发经 CallVirtual 名字面命中实现类 queueIdle。
-  VClass* idle_handler =
-      MakeClass(linker, &all, "Landroid/os/MessageQueue$IdleHandler;", object, 0,
-                pub | kAccInterface | kAccAbstract);
-  if (idle_handler != nullptr) {
-    AddMethodSkeleton(idle_handler, "queueIdle", {}, "Z", pub | kAccAbstract);
-  }
-
-  VClass* mq = MakeClass(linker, &all, "Landroid/os/MessageQueue;", object, 32, pub);
-  if (mq != nullptr) {
-    AddInstanceField(mq, "mMessages", "Landroid/os/Message;", 0);
-    AddInstanceField(mq, "mQuitting", "Z", 8);
-    AddInstanceField(mq, "mIdleHandlers", "[Landroid/os/MessageQueue$IdleHandler;", 16);
-    AddInstanceField(mq, "mIdleCount", "I", 24);
-    AddIntrinsicMethod(mq, "<init>", {}, "V", ctor, MQInit);
-    AddIntrinsicMethod(mq, "enqueueMessage", {"Landroid/os/Message;", "J"}, "Z", pub,
-                       MQEnqueueMessage);
-    AddIntrinsicMethod(mq, "next", {}, "Landroid/os/Message;", pub, MQNext);
-    AddIntrinsicMethod(mq, "quit", {}, "V", pub, MQQuit);
-    AddIntrinsicMethod(mq, "quitSafely", {}, "V", pub, MQQuitSafely);
-    AddIntrinsicMethod(mq, "addIdleHandler",
-                       {"Landroid/os/MessageQueue$IdleHandler;"}, "V", pub, MQAddIdleHandler);
-    AddIntrinsicMethod(mq, "removeIdleHandler",
-                       {"Landroid/os/MessageQueue$IdleHandler;"}, "V", pub, MQRemoveIdleHandler);
-  }
-
-  VClass* looper = MakeClass(linker, &all, "Landroid/os/Looper;", object, 16,
-                             pub | kAccFinal);
-  if (looper != nullptr) {
-    AddInstanceField(looper, "mQueue", "Landroid/os/MessageQueue;", 0);
-    AddInstanceField(looper, "mThread", "Ljava/lang/Thread;", 8);
-    AddStaticField(looper, "sMainLooper", "Landroid/os/Looper;");
-    AddIntrinsicMethod(looper, "prepare", {}, "V", stat, LooperPrepare);
-    AddIntrinsicMethod(looper, "prepare", {"Z"}, "V", stat, LooperPrepare);
-    AddIntrinsicMethod(looper, "prepareMainLooper", {}, "V", stat, LooperPrepareMain);
-    AddIntrinsicMethod(looper, "loop", {}, "V", stat, LooperLoop);
-    AddIntrinsicMethod(looper, "myLooper", {}, "Landroid/os/Looper;", stat, LooperMyLooper);
-    AddIntrinsicMethod(looper, "getMainLooper", {}, "Landroid/os/Looper;", stat,
-                       LooperGetMainLooper);
-    AddIntrinsicMethod(looper, "quit", {}, "V", pub, LooperQuit);
-    AddIntrinsicMethod(looper, "quitSafely", {}, "V", pub, LooperQuitSafely);
-    AddIntrinsicMethod(looper, "getThread", {}, "Ljava/lang/Thread;", pub, LooperGetThread);
-    AddIntrinsicMethod(looper, "getQueue", {}, "Landroid/os/MessageQueue;", pub, LooperGetQueue);
-    AddIntrinsicMethod(looper, "myQueue", {}, "Landroid/os/MessageQueue;", stat, LooperMyQueue);
-  }
-
-  MakeClass(linker, &all, "Landroid/os/Handler$Callback;", object, 0,
-            pub | kAccInterface | kAccAbstract);
-  VClass* handler = MakeClass(linker, &all, "Landroid/os/Handler;", object, 24, pub);
-  if (handler != nullptr) {
-    AddInstanceField(handler, "mLooper", "Landroid/os/Looper;", 0);
-    AddInstanceField(handler, "mQueue", "Landroid/os/MessageQueue;", 8);
-    AddInstanceField(handler, "mCallback", "Landroid/os/Handler$Callback;", 16);
-    AddIntrinsicMethod(handler, "<init>", {}, "V", ctor, HandlerInit0);
-    AddIntrinsicMethod(handler, "<init>", {"Landroid/os/Handler$Callback;"}, "V", ctor,
-                       HandlerInitCallback);
-    AddIntrinsicMethod(handler, "<init>", {"Landroid/os/Looper;"}, "V", ctor, HandlerInitLooper);
-    AddIntrinsicMethod(handler, "<init>", {"Landroid/os/Looper;", "Landroid/os/Handler$Callback;"},
-                       "V", ctor, HandlerInitLooperCallback);
-    // createAsync 静态工厂（API 28+；androidx DefaultTaskExecutor 主线程投递面）。
-    AddIntrinsicMethod(handler, "createAsync", {"Landroid/os/Looper;"}, "Landroid/os/Handler;",
-                       stat, HandlerCreateAsync);
-    AddIntrinsicMethod(handler, "createAsync",
-                       {"Landroid/os/Looper;", "Landroid/os/Handler$Callback;"},
-                       "Landroid/os/Handler;", stat, HandlerCreateAsyncCallback);
-    // obtainMessage 全家族（AOSP public final；(I,I,Object) 任务面补全，防 dex 引用缺口）
-    AddIntrinsicMethod(handler, "obtainMessage", {}, "Landroid/os/Message;", pub_final,
-                       HandlerObtainMessage0);
-    AddIntrinsicMethod(handler, "obtainMessage", {"I"}, "Landroid/os/Message;", pub_final,
-                       HandlerObtainMessageWhat);
-    AddIntrinsicMethod(handler, "obtainMessage", {"I", "Ljava/lang/Object;"},
-                       "Landroid/os/Message;", pub_final, HandlerObtainMessageWhatObj);
-    AddIntrinsicMethod(handler, "obtainMessage", {"I", "I", "I"}, "Landroid/os/Message;", pub_final,
-                       HandlerObtainMessageWhatArg1Arg2);
-    AddIntrinsicMethod(handler, "obtainMessage", {"I", "I", "Ljava/lang/Object;"},
-                       "Landroid/os/Message;", pub_final, HandlerObtainMessageWhatArg1Obj);
-    AddIntrinsicMethod(handler, "obtainMessage", {"I", "I", "I", "Ljava/lang/Object;"},
-                       "Landroid/os/Message;", pub_final, HandlerObtainMessageWhatArg1Arg2Obj);
-    AddIntrinsicMethod(handler, "post", {"Ljava/lang/Runnable;"}, "Z", pub, HandlerPost);
-    AddIntrinsicMethod(handler, "postAtTime", {"Ljava/lang/Runnable;", "J"}, "Z", pub,
-                       HandlerPostAtTime);
-    AddIntrinsicMethod(handler, "postAtTime",
-                       {"Ljava/lang/Runnable;", "Ljava/lang/Object;", "J"}, "Z", pub,
-                       HandlerPostAtTime);
-    AddIntrinsicMethod(handler, "postDelayed", {"Ljava/lang/Runnable;", "J"}, "Z", pub,
-                       HandlerPostDelayed);
-    AddIntrinsicMethod(handler, "postDelayed",
-                       {"Ljava/lang/Runnable;", "Ljava/lang/Object;", "J"}, "Z", pub,
-                       HandlerPostDelayed);
-    AddIntrinsicMethod(handler, "postAtFrontOfQueue", {"Ljava/lang/Runnable;"}, "Z", pub,
-                       HandlerPostAtFrontOfQueue);
-    AddIntrinsicMethod(handler, "sendMessage", {"Landroid/os/Message;"}, "Z", pub,
-                       HandlerSendMessage);
-    AddIntrinsicMethod(handler, "sendMessageDelayed", {"Landroid/os/Message;", "J"}, "Z", pub,
-                       HandlerSendMessageDelayed);
-    AddIntrinsicMethod(handler, "sendMessageAtTime", {"Landroid/os/Message;", "J"}, "Z", pub,
-                       HandlerSendMessageAtTime);
-    AddIntrinsicMethod(handler, "sendMessageAtFrontOfQueue", {"Landroid/os/Message;"}, "Z", pub,
-                       HandlerSendMessageAtFrontOfQueue);
-    AddIntrinsicMethod(handler, "sendEmptyMessage", {"I"}, "Z", pub, HandlerSendEmptyMessage);
-    AddIntrinsicMethod(handler, "sendEmptyMessageDelayed", {"I", "J"}, "Z", pub,
-                       HandlerSendEmptyMessage);
-    AddIntrinsicMethod(handler, "sendEmptyMessageAtTime", {"I", "J"}, "Z", pub,
-                       HandlerSendEmptyMessageAtTime);
-    AddIntrinsicMethod(handler, "handleMessage", {"Landroid/os/Message;"}, "V", pub,
-                       HandlerHandleMessage);
-    AddIntrinsicMethod(handler, "dispatchMessage", {"Landroid/os/Message;"}, "V", pub,
-                       HandlerDispatchMessage);
-    AddIntrinsicMethod(handler, "getLooper", {}, "Landroid/os/Looper;", pub, HandlerGetLooper);
-    AddIntrinsicMethod(handler, "removeCallbacks", {"Ljava/lang/Runnable;"}, "V", pub,
-                       HandlerRemoveCallbacks);
-    AddIntrinsicMethod(handler, "removeCallbacks", {"Ljava/lang/Runnable;", "Ljava/lang/Object;"},
-                       "V", pub, HandlerRemoveCallbacks);
-    AddIntrinsicMethod(handler, "removeMessages", {"I"}, "V", pub, HandlerRemoveMessages);
-    AddIntrinsicMethod(handler, "removeMessages", {"I", "Ljava/lang/Object;"}, "V", pub,
-                       HandlerRemoveMessages);
-    AddIntrinsicMethod(handler, "removeCallbacksAndMessages", {"Ljava/lang/Object;"}, "V", pub,
-                       HandlerRemoveCallbacksAndMessages);
-    AddIntrinsicMethod(handler, "hasMessages", {"I"}, "Z", pub, HandlerHasMessages);
-    AddIntrinsicMethod(handler, "hasMessages", {"I", "Ljava/lang/Object;"}, "Z", pub,
-                       HandlerHasMessages);
-    AddIntrinsicMethod(handler, "hasCallbacks", {"Ljava/lang/Runnable;"}, "Z", pub,
-                       HandlerHasCallbacks);
-  }
-
-  // HandlerThread（extends Thread；start = 单线程投影建 Looper，见 HTStart 注释）
-  // 实例布局：Thread 104 字节 + mLooper@104（M4.4 Thread 扩槽后移）
-  VClass* thread_cls = linker->FindClass("Ljava/lang/Thread;");
-  VClass* ht =
-      thread_cls != nullptr
-          ? MakeClass(linker, &all, "Landroid/os/HandlerThread;", thread_cls, 112, pub)
-          : nullptr;
-  if (ht != nullptr) {
-    AddInstanceField(ht, "mLooper", "Landroid/os/Looper;", 104);
-    AddIntrinsicMethod(ht, "<init>", {"Ljava/lang/String;"}, "V", ctor, HTInit);
-    AddIntrinsicMethod(ht, "<init>", {"Ljava/lang/String;", "I"}, "V", ctor, HTInit);
-    AddIntrinsicMethod(ht, "start", {}, "V", pub, HTStart);
-    AddIntrinsicMethod(ht, "run", {}, "V", pub, HTRun);
-    AddIntrinsicMethod(ht, "getLooper", {}, "Landroid/os/Looper;", pub, HTGetLooper);
-    AddIntrinsicMethod(ht, "quit", {}, "Z", pub, HTQuit);
-    AddIntrinsicMethod(ht, "quitSafely", {}, "Z", pub, HTQuitSafely);
-    (void)thread_cls;
+  // Handler/Looper/Message/MessageQueue are runtime-libs classes. Only the
+  // scheduler seam remains native.
+  VClass* vm_looper =
+      MakeClass(linker, &all, "Landroid/os/VmLooper;", object, 0, pub | kAccFinal);
+  if (vm_looper != nullptr) {
+    AddIntrinsicMethod(vm_looper, "prepare", {"Z"}, "V", stat, VmLooperPrepare);
+    AddIntrinsicMethod(vm_looper, "myLooper", {}, "Landroid/os/Looper;", stat, VmLooperMyLooper);
+    AddIntrinsicMethod(vm_looper, "getMainLooper", {}, "Landroid/os/Looper;", stat,
+                       VmLooperGetMainLooper);
+    AddIntrinsicMethod(vm_looper, "prepareForThread", {"Ljava/lang/Thread;"}, "Landroid/os/Looper;",
+                       stat, VmLooperPrepareForThread);
+    AddIntrinsicMethod(vm_looper, "uptimeMillis", {}, "J", stat, VmLooperUptimeMillis);
+    AddIntrinsicMethod(vm_looper, "noteIdleRun", {}, "V", stat, VmLooperNoteIdleRun);
   }
 
   // android.os.Process / UserHandle（虚拟身份：真实 pid/uid，docs 29.2① 同源）
@@ -2967,8 +2779,6 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
            {"Landroid/view/SurfaceHolder;", "I", "I", "I"}},
           {"Landroid/view/SurfaceHolder$Callback;", "surfaceDestroyed", "V",
            {"Landroid/view/SurfaceHolder;"}},
-          {"Landroid/animation/TypeEvaluator;", "evaluate", "Ljava/lang/Object;",
-           {"F", "Ljava/lang/Object;", "Ljava/lang/Object;"}},
           {"Landroid/util/Printer;", "println", "V", {"Ljava/lang/String;"}},
           {"Landroid/media/ImageReader$OnImageAvailableListener;", "onImageAvailable", "V",
            {"Landroid/media/ImageReader;"}},
@@ -2989,7 +2799,6 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
           {"Landroid/widget/Checkable;", "setChecked", "V", {"Z"}},
           {"Landroid/widget/Checkable;", "isChecked", "Z", {}},
           {"Landroid/widget/Checkable;", "toggle", "V", {}},
-          {"Landroid/widget/ViewSwitcher$ViewFactory;", "makeView", "Landroid/view/View;", {}},
       };
       // 同描述符多条方法：首次遇到时建类，后续追加入同表。
       std::vector<VClass*> created;
@@ -4563,43 +4372,7 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     }
   }
 
-  // ---- android.app.Application ----
-  VClass* application = nullptr;
-  if (ctx_wrapper != nullptr) {
-    application = MakeClass(linker, &all, "Landroid/app/Application;", ctx_wrapper, 24, kAccPublic);
-    AddMethodSkeleton(application, "<init>", {}, "V", ctor);
-    AddIntrinsicMethod(application, "onCreate", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(application, "onTerminate", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(application, "getProcessName", {}, "Ljava/lang/String;", stat,
-                       AppGetProcessName);
-    AddIntrinsicMethod(application, "registerActivityLifecycleCallbacks",
-                       {"Landroid/app/Application$ActivityLifecycleCallbacks;"}, "V", pub, NoOp);
-    AddIntrinsicMethod(application, "unregisterActivityLifecycleCallbacks",
-                       {"Landroid/app/Application$ActivityLifecycleCallbacks;"}, "V", pub, NoOp);
-    // ComponentCallbacks（AOSP Application.registerComponentCallbacks）：
-    // 注册表保留（配置变更/低内存事件面后置；当前 VM 无这两类事件源），
-    // 接口类形态齐全（壳/SDK 反射面）。
-    VClass* component_callbacks = MakeClass(
-        linker, &all, "Landroid/content/ComponentCallbacks;", object, 0,
-        kAccPublic | kAccInterface | kAccAbstract);
-    if (component_callbacks != nullptr) {
-      AddMethodSkeleton(component_callbacks, "onConfigurationChanged",
-                        {"Landroid/content/res/Configuration;"}, "V", pub | kAccAbstract);
-      AddMethodSkeleton(component_callbacks, "onLowMemory", {}, "V", pub | kAccAbstract);
-    }
-    AddIntrinsicMethod(application, "registerComponentCallbacks",
-                       {"Landroid/content/ComponentCallbacks;"}, "V", pub,
-                       AppRegisterComponentCallbacks);
-    AddIntrinsicMethod(application, "unregisterComponentCallbacks",
-                       {"Landroid/content/ComponentCallbacks;"}, "V", pub,
-                       AppUnregisterComponentCallbacks);
-    // ActivityLifecycleCallbacks 回调面（19.3：pre/post 穿插，骨架接口）
-    VClass* alc = MakeClass(linker, &all, "Landroid/app/Application$ActivityLifecycleCallbacks;",
-                            object, 0, kAccPublic | kAccInterface | kAccAbstract);
-    (void)alc;
-  }
-
-  // ---- android.app.Service（bindService 同进程本地服务基类） ----
+// ---- android.app.Service（bindService 同进程本地服务基类） ----
   // AOSP Service 生命周期面：子类覆写；VM 的 bindService 走本地投影直调
   // onCreate/onBind（不经 AMS）。binder 缝由 lib Binder 本地接口短路承接。
   VClass* service = nullptr;
@@ -4662,7 +4435,7 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
 
   // ---- android.app.ActivityThread（壳反射面：mInitialApplication/mAllApplications） ----
   VClass* activity_thread = nullptr;
-  if (instrumentation != nullptr && application != nullptr) {
+  if (instrumentation != nullptr) {
     activity_thread = MakeClass(linker, &all, "Landroid/app/ActivityThread;", object, 24, kAccPublic);
     AddInstanceField(activity_thread, "mInitialApplication", "Landroid/app/Application;", 0);
     AddInstanceField(activity_thread, "mAllApplications", "Ljava/util/ArrayList;", 8);
@@ -4682,211 +4455,27 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     (void)instrumentation;
   }
 
-  // ---- android.app.Activity ----
-  VClass* activity = nullptr;
-  if (ctx_theme != nullptr && activity_thread != nullptr) {
-    activity = MakeClass(linker, &all, "Landroid/app/Activity;", ctx_theme, 72, kAccPublic);
-    AddInstanceField(activity, "mIntent", "Landroid/content/Intent;", 24);
-    AddInstanceField(activity, "mActivityThread", "Landroid/app/ActivityThread;", 32);
-    AddInstanceField(activity, "mInstrumentation", "Landroid/app/Instrumentation;", 40);
-    AddInstanceField(activity, "mContentView", "Landroid/view/View;", 48);
-    AddInstanceField(activity, "mWindow", "Landroid/view/Window;", 56);
-    // 主题资源 id（继承 ContextThemeWrapper.mThemeResId@24 会与 mIntent 撞槽；
-    // Activity 子布局追加在 64，ContextOwnThemeResId 近者优先命中）
-    AddInstanceField(activity, "mThemeResId", "I", 64);
-    AddMethodSkeleton(activity, "<init>", {}, "V", ctor);
-    AddIntrinsicMethod(activity, "attach",
-                       {"Landroid/content/Context;", "Landroid/app/ActivityThread;",
-                        "Landroid/app/Instrumentation;", "Landroid/content/Intent;"},
-                       "V", prot, ActAttach);
-    AddIntrinsicMethod(activity, "onCreate", {"Landroid/os/Bundle;"}, "V", prot, NoOp);
-    AddIntrinsicMethod(activity, "onStart", {}, "V", prot, NoOp);
-    // AOSP Activity.onPostCreate(savedInstanceState)：AppCompat/FragmentActivity
-    // super 调用面（app 的一次性建立动作挂此：知乎 SetupTabsOnCreate → 首页
-    // Tab 容器）。缺注册即 NoSuchMethodError，后续 onResume 链中断。
-    AddIntrinsicMethod(activity, "onPostCreate", {"Landroid/os/Bundle;"}, "V", prot, NoOp);
-    AddIntrinsicMethod(activity, "onResume", {}, "V", prot, NoOp);
-    AddIntrinsicMethod(activity, "onPostResume", {}, "V", prot, NoOp);
-    // AOSP Activity.runOnUiThread：后台完成回调必须重新投递到主 Looper。
-    // 旧空桩会静默丢弃回调（guest 会话创建成功后仍停在加载页）。
-    AddIntrinsicMethod(activity, "runOnUiThread", {"Ljava/lang/Runnable;"}, "V", pub,
-                       [](VMState& st, VObject*, const Value* args, size_t n, bool* ok) {
-                         *ok = true;
-                         if (n < 1 || args[0].ref == nullptr) {
-                           st.ThrowNew("Ljava/lang/NullPointerException;", "action == null");
-                           *ok = false;
-                           return Value{};
-                         }
-                         if (!PostRunnableToMainLooper(
-                                 st, static_cast<VObject*>(args[0].ref))) {
-                           *ok = false;
-                         }
-                         return Value{};
-                       });
-    // Activity.getLayoutInflater（AOSP PhoneWindow.getLayoutInflater 等价面）：
-    // api_stubs 的 null 桩会让 FragmentActivity host callback 的
-    // LayoutInflater.cloneInContext 收到 null receiver（androidx Fragment
-    // 创建链 NPE）。返回本 VM 平台 inflater（lib VmLayoutInflater 单例）。
-    AddIntrinsicMethod(activity, "getLayoutInflater", {}, "Landroid/view/LayoutInflater;", pub,
-                       [](VMState& st, VObject* self, const Value*, size_t, bool* ok) {
-                         *ok = true;
-                         Value r{};
-                         VObject* inflater = AllocPlatformLayoutInflater(st, self);
-                         if (inflater == nullptr) {
-                           st.ThrowNew("Ljava/lang/OutOfMemoryError;",
-                                       "Activity.getLayoutInflater");
-                           *ok = false;
-                           return r;
-                         }
-                         r.ref = inflater;
-                         return r;
-                       });
-    // onPause/onStop：AppCompat/FragmentActivity super 调用面（Activity 为
-    // framework builtin，lib Activity 被剔除；缺注册即 NoSuchMethodError，
-    // 旧 Activity 退前台链中断）
-    AddIntrinsicMethod(activity, "onPause", {}, "V", prot, NoOp);
-    AddIntrinsicMethod(activity, "onStop", {}, "V", prot, NoOp);
-    AddIntrinsicMethod(activity, "onRestart", {}, "V", prot, NoOp);
-    AddIntrinsicMethod(activity, "onDestroy", {}, "V", prot, NoOp);
-    AddIntrinsicMethod(activity, "setContentView", {"Landroid/view/View;"}, "V", pub,
-                       ActSetContentView);
-    // 资源布局面（docs 20 章）：AXML 膨胀 -> guest View 树（framework_inflate.cc）
-    AddIntrinsicMethod(activity, "setContentView", {"I"}, "V", pub, ActSetContentViewInt);
-    AddIntrinsicMethod(activity, "findViewById", {"I"}, "Landroid/view/View;", pub,
-                       ActFindViewById);
-    AddIntrinsicMethod(activity, "addContentView",
-                       {"Landroid/view/View;", "Landroid/view/ViewGroup$LayoutParams;"}, "V", pub,
-                       ActAddContentView);
-    AddIntrinsicMethod(activity, "getIntent", {}, "Landroid/content/Intent;", pub, ActGetIntent);
-    AddIntrinsicMethod(activity, "getWindow", {}, "Landroid/view/Window;", pub, ActGetWindow);
-    AddIntrinsicMethod(activity, "getWindowManager", {}, "Landroid/view/WindowManager;", pub,
-                       [](VMState& s, VObject*, const Value*, size_t, bool* ok) {
-                         *ok = true;
-                         Value r{};
-                         bool good = true;
-                         VObject* wm = NewLibObject(s, "Landroid/view/WindowManagerImpl;", {},
-                                                    nullptr, 0, &good);
-                         if (wm == nullptr) s.ClearException();
-                         r.ref = reinterpret_cast<ObjHeader*>(wm);
-                         return r;
-                       });
-    AddIntrinsicMethod(activity, "getApplication", {}, "Landroid/app/Application;", pub,
-                       ActGetApplication);
-    AddIntrinsicMethod(activity, "getTitle", {}, "Ljava/lang/CharSequence;", pub, ReturnNull);
-    AddIntrinsicMethod(activity, "getComponentName", {}, "Landroid/content/ComponentName;", pub,
-                       ActGetComponentName);
-    AddIntrinsicMethod(activity, "getLocalClassName", {}, "Ljava/lang/String;", pub,
-                       ActGetLocalClassName);
-    AddIntrinsicMethod(activity, "getCallingActivity", {}, "Landroid/content/ComponentName;", pub,
-                       ReturnNull);
-    AddIntrinsicMethod(activity, "getFragmentManager", {}, "Landroid/app/FragmentManager;", pub,
-                       FMGetFragmentManagerForActivity);
-    AddIntrinsicMethod(activity, "getCallingPackage", {}, "Ljava/lang/String;", pub, ReturnNull);
-    AddIntrinsicMethod(activity, "isTaskRoot", {}, "Z", pub, ReturnTrue);
-    AddIntrinsicMethod(activity, "isDestroyed", {}, "Z", pub, ReturnZeroInt);
-    // 任务/父级/方向面（单任务 VM：taskId 恒 1，AOSP 单 Activity task 形制）
-    AddIntrinsicMethod(activity, "getTaskId", {}, "I", pub, ReturnOneInt);
-    AddIntrinsicMethod(activity, "getParent", {}, "Landroid/app/Activity;", pub, ReturnNull);
-    AddIntrinsicMethod(activity, "getParentActivityIntent", {}, "Landroid/content/Intent;", pub,
-                       ReturnNull);
-    AddIntrinsicMethod(activity, "getRequestedOrientation", {}, "I", pub,
-                       [](VMState& st, VObject*, const Value*, size_t, bool* ok) {
-                         (void)st;
-                         *ok = true;
-                         Value r{};
-                         r.i = -1;  // AOSP SCREEN_ORIENTATION_UNSPECIFIED
-                         return r;
-                       });
-    AddIntrinsicMethod(activity, "setRequestedOrientation", {"I"}, "V", pub, NoOp);
-    AddIntrinsicMethod(activity, "getChangingConfigurations", {}, "I", pub, ReturnZeroInt);
-    // 组件启动/结束面（AOSP Activity->Instrumentation->AMS 链；VM 单 Activity
-    // 生命周期模型下为可调用空转——多 Activity 栈后置）
-    AddIntrinsicMethod(activity, "startActivity", {"Landroid/content/Intent;"}, "V", pub,
-                       ActStartActivityImpl);
-    AddIntrinsicMethod(activity, "startActivity", {"Landroid/content/Intent;",
-                                                   "Landroid/os/Bundle;"}, "V", pub,
-                       ActStartActivityImpl);
-    AddIntrinsicMethod(activity, "startActivityForResult",
-                       {"Landroid/content/Intent;", "I"}, "V", pub, ActStartActivityImpl);
-    AddIntrinsicMethod(activity, "startActivityForResult",
-                       {"Landroid/content/Intent;", "I", "Landroid/os/Bundle;"}, "V", pub,
-                       ActStartActivityImpl);
-    AddIntrinsicMethod(activity, "startActivityIfNeeded",
-                       {"Landroid/content/Intent;", "I"}, "Z", pub, ReturnZeroInt);
-    AddIntrinsicMethod(activity, "startActivityIfNeeded",
-                       {"Landroid/content/Intent;", "I", "Landroid/os/Bundle;"}, "Z", pub,
-                       ReturnZeroInt);
-    AddIntrinsicMethod(activity, "finish", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(activity, "finishAffinity", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(activity, "finishAndRemoveTask", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(activity, "overridePendingTransition", {"I", "I"}, "V", pub, NoOp);
-    AddIntrinsicMethod(activity, "shouldUpRecreateTask", {"Landroid/content/Intent;"}, "Z", pub,
-                       ReturnZeroInt);
-    AddIntrinsicMethod(activity, "navigateUpTo", {"Landroid/content/Intent;"}, "Z", pub,
-                       ReturnZeroInt);
-    AddIntrinsicMethod(activity, "setResult", {"I"}, "V", pub, NoOp);
-    AddIntrinsicMethod(activity, "setResult", {"I", "Landroid/content/Intent;"}, "V", pub, NoOp);
-    AddIntrinsicMethod(activity, "isChangingConfigurations", {}, "Z", pub, ReturnZeroInt);
-    AddIntrinsicMethod(activity, "isChild", {}, "Z", pub, ReturnZeroInt);
-    AddIntrinsicMethod(activity, "moveTaskToBack", {"Z"}, "Z", pub, ReturnZeroInt);
-    AddIntrinsicMethod(activity, "registerActivityLifecycleCallbacks",
-                       {"Landroid/app/Application$ActivityLifecycleCallbacks;"}, "V", pub,
-                       ActLifecycleCallbacks);
-    AddIntrinsicMethod(activity, "unregisterActivityLifecycleCallbacks",
-                       {"Landroid/app/Application$ActivityLifecycleCallbacks;"}, "V", pub,
-                       ActLifecycleCallbacks);
-    AddIntrinsicMethod(activity, "isFinishing", {}, "Z", pub, ReturnNull);  // 骨架：未 finish
-    // 非配置实例保留面（AOSP：无重建 = null；onRetainNonConfigurationInstance 默认 null）
-    AddIntrinsicMethod(activity, "getLastNonConfigurationInstance", {}, "Ljava/lang/Object;",
-                       pub, ReturnNull);
-    AddIntrinsicMethod(activity, "onRetainNonConfigurationInstance", {}, "Ljava/lang/Object;",
-                       prot, ReturnNull);
-    AddIntrinsicMethod(activity, "getLastCustomNonConfigurationInstance", {},
-                       "Ljava/lang/Object;", pub, ReturnNull);
-    // ---- Window.Callback（AOSP Activity implements Window.Callback；窗口回调默认面）----
-    if (VClass* wcb = linker->FindClass("Landroid/view/Window$Callback;")) {
-      activity->interfaces.push_back(wcb);
-      const char* kEv = "Landroid/view/KeyEvent;";
-      const char* kMe = "Landroid/view/MotionEvent;";
-      const char* kMenu = "Landroid/view/Menu;";
-      AddIntrinsicMethod(activity, "dispatchKeyEvent", {kEv}, "Z", pub, ReturnZeroInt);
-      AddIntrinsicMethod(activity, "dispatchKeyShortcutEvent", {kEv}, "Z", pub, ReturnZeroInt);
-      AddIntrinsicMethod(activity, "dispatchTouchEvent", {kMe}, "Z", pub, ReturnZeroInt);
-      AddIntrinsicMethod(activity, "dispatchTrackballEvent", {kMe}, "Z", pub, ReturnZeroInt);
-      AddIntrinsicMethod(activity, "dispatchGenericMotionEvent", {kMe}, "Z", pub, ReturnZeroInt);
-      AddIntrinsicMethod(activity, "dispatchPopulateAccessibilityEvent",
-                         {"Landroid/view/accessibility/AccessibilityEvent;"}, "Z", pub,
-                         ReturnZeroInt);
-      AddIntrinsicMethod(activity, "onCreatePanelView", {"I"}, "Landroid/view/View;", pub,
-                         ReturnNull);
-      AddIntrinsicMethod(activity, "onCreatePanelMenu", {"I", kMenu}, "Z", pub, ReturnZeroInt);
-      AddIntrinsicMethod(activity, "onPreparePanel",
-                         {"I", "Landroid/view/View;", kMenu}, "Z", pub, ReturnZeroInt);
-      AddIntrinsicMethod(activity, "onMenuOpened", {"I", kMenu}, "Z", pub, ReturnTrue);
-      AddIntrinsicMethod(activity, "onMenuItemSelected",
-                         {"I", "Landroid/view/MenuItem;"}, "Z", pub, ReturnZeroInt);
-      AddIntrinsicMethod(activity, "onWindowAttributesChanged",
-                         {"Landroid/view/WindowManager$LayoutParams;"}, "V", pub, NoOp);
-      AddIntrinsicMethod(activity, "onContentChanged", {}, "V", pub, NoOp);
-      AddIntrinsicMethod(activity, "onWindowFocusChanged", {"Z"}, "V", pub, NoOp);
-      AddIntrinsicMethod(activity, "onAttachedToWindow", {}, "V", pub, NoOp);
-      AddIntrinsicMethod(activity, "onDetachedFromWindow", {}, "V", pub, NoOp);
-      AddIntrinsicMethod(activity, "onPanelClosed", {"I", kMenu}, "V", pub, NoOp);
-      AddIntrinsicMethod(activity, "onSearchRequested", {}, "Z", pub, ReturnZeroInt);
-      AddIntrinsicMethod(activity, "onSearchRequested",
-                         {"Landroid/view/accessibility/AccessibilityEvent;"}, "Z", pub,
-                         ReturnZeroInt);
-      AddIntrinsicMethod(activity, "onWindowStartingActionMode",
-                         {"Landroid/view/ActionMode$Callback;"}, "Landroid/view/ActionMode;", pub,
-                         ReturnNull);
-      AddIntrinsicMethod(activity, "onWindowStartingActionMode",
-                         {"Landroid/view/ActionMode$Callback;", "I"}, "Landroid/view/ActionMode;",
-                         pub, ReturnNull);
-      AddIntrinsicMethod(activity, "onActionModeStarted", {"Landroid/view/ActionMode;"}, "V", pub,
-                         NoOp);
-      AddIntrinsicMethod(activity, "onActionModeFinished", {"Landroid/view/ActionMode;"}, "V",
-                         pub, NoOp);
-    }
+  VClass* vm_activity =
+      MakeClass(linker, &all, "Landroid/app/VmActivity;", object, 0, pub | kAccFinal);
+  if (vm_activity != nullptr) {
+    AddIntrinsicMethod(vm_activity, "getWindow", {"Landroid/app/Activity;"},
+                       "Landroid/view/Window;", stat, VmActivityGetWindow);
+    AddIntrinsicMethod(vm_activity, "getApplication", {"Landroid/app/Activity;"},
+                       "Landroid/app/Application;", stat, VmActivityGetApplication);
+    AddIntrinsicMethod(vm_activity, "setContentView", {"Landroid/app/Activity;", "I"}, "V", stat,
+                       VmActivitySetContentView);
+    AddIntrinsicMethod(vm_activity, "startActivity",
+                       {"Landroid/app/Activity;", "Landroid/content/Intent;"}, "V", stat,
+                       VmActivityStartActivity);
+    AddIntrinsicMethod(vm_activity, "getProcessName", {}, "Ljava/lang/String;", stat,
+                       VmActivityGetProcessName);
+  }
+
+  VClass* vm_fragment =
+      MakeClass(linker, &all, "Landroid/app/VmFragment;", object, 0, pub | kAccFinal);
+  if (vm_fragment != nullptr) {
+    AddIntrinsicMethod(vm_fragment, "managerFor", {"Landroid/app/Activity;"},
+                       "Landroid/app/FragmentManager;", stat, VmFragmentManagerForActivity);
   }
 
   return activity;
@@ -5247,16 +4836,12 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   const uint32_t stat = kAccPublic | kAccStatic;
   const uint32_t pub_final = kAccPublic | kAccFinal;
 
-  VClass* activity = RegisterApplicationBuiltins(
-      linker, all, object, ctor, prot, pub, stat);
+  (void)RegisterApplicationBuiltins(linker, all, object, ctor, prot, pub, stat);
   RegisterContentResourcesBuiltins(linker, all, object, ctor, pub, stat);
   VClass* view_group = RegisterViewDomainBuiltins(
       linker, all, object, ctor, prot, pub, stat);
   RegisterOsPlatformBuiltins(linker, all, object, ctor, pub, stat, pub_final,
                              view_group);
-  // Fragment 族（android.app.Fragment/FragmentManager/FragmentTransaction；
-  // androidx lifecycle ReportFragment 等以 android.app.Fragment 为基类）
-  RegisterFragmentBuiltins(linker, &all, activity);
   // android.net.* 连接性面（ConnectivityManager/NetworkInfo/Wifi*；宿主在线
   // 投影——TLS 上游网络初始化依赖，见 framework_net.cc）
   RegisterNetworkBuiltins(linker, &all);
