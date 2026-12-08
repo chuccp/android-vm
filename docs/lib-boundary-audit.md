@@ -45,7 +45,7 @@
 | ContentResolver / ContentProvider / Context storage | `framework_content_storage.cc` 约 1.5k 行 builtin | Provider 路由和 CRUD 需要 VM 对象交互；`ContentProvider` 的重载委派、上下文持有和 `BroadcastReceiver` 结果状态却是纯 Java | syscall/VFS 和 provider/broadcast dispatch 留 core；公开包装、重载委派、结果状态和值对象迁 lib | P1 |
 | Service Runtime | `framework_builtins.cc` 约 307 行状态机（1172–1479）+ Service 注册 | 公开 `Service` 壳、记录表、start/bind/stop/foreground 和宿主通知处理集中在一个 registrar TU | `Service` 公共 API/字段迁 lib；GuestServiceRuntime 独立成 seam，阶段编排留 core，通知/前台桥留 host bridge | P1 |
 | GLES / EGL / WebView | `framework_builtins.cc` 内 builtin + 宿主调用 | 公开类注册、参数转换、host EGL/GLES 调用和状态查询集中在 registrar 文件 | public wrapper 与参数校验迁 lib；core 暴露 GL/WebView command bridge 与能力查询 | P1 |
-| Connectivity / NetworkInfo / Wi-Fi DTO | Wi-Fi snapshot 已迁移；其余 `framework_net.cc` builtin | `WifiInfo` 的 getter/toString 已由 runtime.dex 提供；Network/NetworkInfo/Request/Capabilities/LinkProperties 仍为 builtin | 其余 DTO、Builder 和常量继续迁 lib；host connectivity/DNS/TLS 留 seam | P1 |
+| Connectivity / NetworkInfo / Wi-Fi DTO | Wi-Fi snapshot、NetworkRequest/Builder 已迁移；其余 `framework_net.cc` builtin | `WifiInfo` 与请求对象的构造/链式配置/build 已由 runtime.dex 提供；Network/NetworkInfo/Capabilities/LinkProperties 仍为 builtin | 其余 DTO 和常量继续迁 lib；host connectivity/DNS/TLS 留 seam | P1 |
 | Notification / MediaSession | 已迁移到 lib | 值模型、Builder、同进程 session/controller 状态机已由 runtime.dex 提供 | 后续只补宿主通知/媒体系统桥 | 已完成基础 |
 | Surface / TextureView | CPU Bitmap lib backend + bridge | UI 类与 surface/frame handoff 仍分属 builtin、协议和宿主 ViewFactory | 公共 surface 状态迁 lib；frame/fence/GL 句柄留 bridge | P2 |
 
@@ -185,7 +185,7 @@ app/src/main/cpp/core/
    UI bridge 继续消费只读快照。
 2. Resources/Theme/TypedArray：先定义 resource 表查询 seam，再迁公开 API 和状态。
 3. Provider/Broadcast/Service：先拆 host dispatch 与 Guest Java 状态，再迁公开类。
-4. Network DTO：`WifiInfo` 已完成；继续迁 Network/NetworkInfo/Request/Builder/Capabilities/LinkProperties。
+4. Network DTO：`WifiInfo`、`NetworkRequest/Builder` 已完成；继续迁 Network/NetworkInfo/Capabilities/LinkProperties。
 5. GLES/EGL/WebView：先固定 command/capability protocol，再迁 public wrappers。
 
 每一步必须满足：

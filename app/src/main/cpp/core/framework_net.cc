@@ -612,29 +612,9 @@ Value CMStartUsingFeature(VMState& state, VObject*, const Value*, size_t, bool* 
   return r;
 }
 
-Value NetworkRequestInit(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  return Value{};
-}
-
-Value NetworkRequestBuilderAdd(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.ref = self;
-  return r;
-}
-
-Value NetworkRequestBuilderBuild(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  *ok = true;
-  Value r{};
-  r.ref = NewNetworkRequest(state);
-  return r;
-}
-
 VObject* NewNetworkRequest(VMState& state) {
-  return Alloc(state, "Landroid/net/NetworkRequest;");
+  bool ok = true;
+  return NewLibObject(state, "Landroid/net/NetworkRequest;", {}, nullptr, 0, &ok);
 }
 
 // ---------------------------------------------------------------------------
@@ -862,24 +842,6 @@ void RegisterNetworkBuiltins(ClassLinker* linker, std::vector<VClass*>* all) {
   }
   MakeClass(linker, all, "Landroid/net/LinkAddress;", object, 0, kPub);
   MakeClass(linker, all, "Landroid/net/RouteInfo;", object, 0, kPub);
-
-  // ---- NetworkRequest / Builder ----
-  VClass* request = MakeClass(linker, all, "Landroid/net/NetworkRequest;", object, 0, kPub);
-  if (request != nullptr) {
-    AddIntrinsicMethod(request, "<init>", {}, "V", kPub | kCtor, NetworkRequestInit);
-  }
-  VClass* builder =
-      MakeClass(linker, all, "Landroid/net/NetworkRequest$Builder;", object, 0, kPub);
-  if (builder != nullptr) {
-    AddIntrinsicMethod(builder, "<init>", {}, "V", kPub | kCtor, NetworkRequestInit);
-    for (const char* name : {"addCapability", "removeCapability", "addTransportType",
-                             "removeTransportType"}) {
-      AddIntrinsicMethod(builder, name, {"I"}, "Landroid/net/NetworkRequest$Builder;", kPub,
-                         NetworkRequestBuilderAdd);
-    }
-    AddIntrinsicMethod(builder, "build", {}, "Landroid/net/NetworkRequest;", kPub,
-                       NetworkRequestBuilderBuild);
-  }
 
   // ---- ConnectivityManager + NetworkCallback ----
   VClass* cm =
