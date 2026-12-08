@@ -3192,6 +3192,9 @@ GuestNativeRuntime::GuestNativeRuntime()
           [this](A64Cpu &cpu, std::string *error) {
             return HandleGuestSyscall(cpu, error);
           })) {
+#if defined(__aarch64__)
+  SetA64BlockCacheEnabled(true);
+#endif
   signals_ = std::make_unique<GuestSignalDispatcher>(address_space_, *threads_);
   threads_->SetBoundaryCheck([this](A64Cpu &cpu, std::string *error) {
     return signals_->CheckPending(cpu, error);

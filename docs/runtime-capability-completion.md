@@ -273,6 +273,9 @@ contract adapters
   CPU 实例销毁；避免 SMC、模块替换或长时间运行后旧块无界累积。
 - 新增 600 入口/512 块容量压力 fixture，验证淘汰后继续执行且 CPU 销毁后
   code-cache 计数回到基线。
+- AArch64 Guest native session 默认启用 decoded block cache；native JIT 保持
+  显式开关，避免在真实 fault 组合尚未完全闭环时影响 Host 稳定性。两者都不包含
+  APK、包名或类名特判，未支持编码继续进入显式 boundary/fallback。
 - `CNTVCT_EL0`/`CNTPCT_EL0`/`PMCCNTR_EL0` 统一走显式 runtime boundary，由共享
   decoder/时钟实现取值后再恢复 JIT，避免把宿主 counter frequency 错当 Guest
   nanoseconds；对应 native system/libc 组合探针在 JIT 开启时通过。
@@ -784,6 +787,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `A64-NJIT-029` | `nativevm/a64_decode_smoke` | 600 个独立入口触发 512 块上限、FIFO 淘汰与销毁回收 |
 | `A64-NJIT-030` | `nativevm/a64_decode_smoke` | 扩展 NEON fixture 经 JIT 显式 boundary 执行，不增加 unknown-opcode fallback |
 | `A64-NJIT-031` | `nativevm/a64_decode_smoke` / `a64.native_jit_crypto` | AES crypto fixture 经 JIT 显式 boundary 执行，结果正确且 fallback 不增长 |
+| `A64-NJIT-032` | `nativevm/advanced_load_smoke` | 新 AArch64 GuestNativeRuntime 默认启用 decoded block cache；JIT 仍由显式开关控制 |
 | `A64-SIMD-002` | `nativevm/a64_extended_smoke` | integer compare/pairwise、ABS/NEG/CLZ/RBIT/reverse、饱和 narrow、SQDMULH/SQRDMULH 的解释器/JIT 差分与非法 shape fault |
 | `A64-SIMD-003` | `nativevm/a64_extended_smoke` | 饱和 shift-narrow、widening multiply-long、128-bit 向量上下半区、源/目标别名与 QC 饱和边界在解释器/JIT 下逐 lane 一致 |
 | `A64-CRYPTO-001` | `nativevm/a64_extended_smoke` / `a64.crypto` | AESE/AESD/AESMC/AESIMC、PMULL/PMULL2、SHA-1、SHA-256、SHA-512 与 SHA-3 logical 的完整向量结果与宿主 oracle 一致 |

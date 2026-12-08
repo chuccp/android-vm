@@ -26,14 +26,19 @@ fi
 "$ADB" -s "$DEVICE_SERIAL" install -r "$HOST_APK" >/dev/null
 "$ADB" -s "$DEVICE_SERIAL" shell pm clear com.dexvm.host >/dev/null
 "$ADB" -s "$DEVICE_SERIAL" shell am force-stop com.dexvm.host
+sleep 5
 "$ADB" -s "$DEVICE_SERIAL" logcat -c || true
-"$ADB" -s "$DEVICE_SERIAL" shell am start -n com.dexvm.host/.MainActivity >/dev/null
 "$ADB" -s "$DEVICE_SERIAL" forward tcp:18765 tcp:18765 >/dev/null
 
-for _ in $(seq 1 60); do
-  if curl -fsS "$MCP_BASE/health" 2>/dev/null | grep -q '"ok":true'; then
-    break
-  fi
+for _ in $(seq 1 12); do
+  "$ADB" -s "$DEVICE_SERIAL" shell am start \
+    -n com.dexvm.host/.MainActivity >/dev/null 2>&1 || true
+  for _ in $(seq 1 5); do
+    if curl -fsS "$MCP_BASE/health" 2>/dev/null | grep -q '"ok":true'; then
+      break 2
+    fi
+    sleep 1
+  done
   sleep 1
 done
 if ! curl -fsS "$MCP_BASE/health" 2>/dev/null | grep -q '"ok":true'; then

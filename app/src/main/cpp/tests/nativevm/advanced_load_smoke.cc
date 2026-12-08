@@ -44,12 +44,14 @@ int main(int argc, char** argv) {
   using namespace dexvm::nativevm;
   GuestNativeRuntime runtime;
   std::string error;
+  bool pass = Check(A64BlockCacheEnabled(),
+                    "Guest native sessions enable the decoded block cache");
+  SetA64BlockCacheEnabled(false);
   NativeLoadResult provider_loaded = runtime.Load(
       provider, "/data/app/lib/arm64/libhardened_ifunc_provider.so");
-  bool pass = Check(provider_loaded.ok,
-                    provider_loaded.ok
-                        ? "IFUNC provider Guest module loaded"
-                        : provider_loaded.error);
+  pass &= Check(provider_loaded.ok,
+                provider_loaded.ok ? "IFUNC provider Guest module loaded"
+                                   : provider_loaded.error);
   if (!provider_loaded.ok) return 1;
   NativeLoadResult loaded = runtime.Load(
       elf, "/data/app/lib/arm64/libhardened_advanced.so");
