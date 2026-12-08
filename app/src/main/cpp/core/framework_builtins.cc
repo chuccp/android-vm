@@ -616,40 +616,6 @@ Value ReturnNull(VMState& state, VObject* self, const Value* args, size_t n, boo
 
 // android.widget.Toast（宿主 Toast 桥：文案/时长入队，宿主 ToastBridge 用
 // 真 Toast.makeText().show() 呈现）。
-Value ToastMakeText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  *ok = true;
-  Value r{};
-  VClass* k = state.linker->FindClass("Landroid/widget/Toast;");
-  if (k == nullptr) return r;
-  VObject* toast = state.linker->AllocObject(k);
-  if (toast == nullptr) return r;
-  if (n > 1) {
-    std::memcpy(toast->field_data() + 0, &args[1].ref, sizeof(args[1].ref));
-  }
-  if (n > 2) {
-    std::memcpy(toast->field_data() + 8, &args[2].i, sizeof(args[2].i));
-  }
-  r.ref = toast;
-  return r;
-}
-
-// makeText(Context, int resId, int)：int 参数不是引用，mText 置 null。
-Value ToastMakeTextRes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  *ok = true;
-  Value r{};
-  VClass* k = state.linker->FindClass("Landroid/widget/Toast;");
-  if (k == nullptr) return r;
-  VObject* toast = state.linker->AllocObject(k);
-  if (toast == nullptr) return r;
-  if (n > 2) {
-    std::memcpy(toast->field_data() + 8, &args[2].i, sizeof(args[2].i));
-  }
-  r.ref = toast;
-  return r;
-}
-
 // Toast.show()：文案/时长入宿主 Toast 桥队列（宿主 ToastBridge 用真
 // Toast.makeText().show() 呈现；guest 侧 show/cancel 不再空转）。
 Value ToastShow(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
@@ -666,123 +632,6 @@ Value ToastShow(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
     }
   }
   PushHostToastRequest(std::move(req));
-  return Value{};
-}
-
-// Toast.setText(CharSequence)：更新实例文案（show 时读取）。
-Value ToastSetText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  if (self != nullptr && n > 0) {
-    if (VField* f = FindInstanceField(self->klass, "mText")) {
-      SetRefField(self, f->offset, args[0].ref);
-    }
-  }
-  return Value{};
-}
-
-bool WebViewAcceptsLoad(VMState& state, VObject* self, bool* ok) {
-  *ok = true;
-  VField* destroyed =
-      self != nullptr ? FindInstanceField(self->klass, "mDestroyed") : nullptr;
-  if (destroyed == nullptr || GetIField(self, destroyed->offset) == 0) {
-    return true;
-  }
-  state.ThrowNew("Ljava/lang/IllegalStateException;",
-                 "WebView has been destroyed");
-  *ok = false;
-  return false;
-}
-
-Value WebViewLoadData(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  if (!WebViewAcceptsLoad(state, self, ok)) return Value{};
-  if (self != nullptr && n > 0) {
-    if (VField* f = FindInstanceField(self->klass, "mText")) {
-      SetRefField(self, f->offset, args[0].ref);
-    }
-  }
-  return Value{};
-}
-
-Value WebViewLoadDataWithBaseUrl(VMState& state, VObject* self, const Value* args,
-                                 size_t n, bool* ok) {
-  if (!WebViewAcceptsLoad(state, self, ok)) return Value{};
-  if (self != nullptr && n > 1) {
-    if (VField* text = FindInstanceField(self->klass, "mText")) {
-      SetRefField(self, text->offset, args[1].ref);
-    }
-    if (VField* base = FindInstanceField(self->klass, "mUrl")) {
-      SetRefField(self, base->offset, args[0].ref);
-    }
-  }
-  return Value{};
-}
-
-Value WebViewLoadUrl(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  if (!WebViewAcceptsLoad(state, self, ok)) return Value{};
-  if (self != nullptr && n > 0) {
-    if (VField* f = FindInstanceField(self->klass, "mUrl")) {
-      SetRefField(self, f->offset, args[0].ref);
-    }
-  }
-  return Value{};
-}
-
-Value WebViewGetUrl(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value result{};
-  if (self != nullptr) {
-    if (VField* f = FindInstanceField(self->klass, "mUrl")) {
-      result.ref = GetRefField(self, f->offset);
-    }
-  }
-  return result;
-}
-
-Value WebViewSetDataDirectorySuffix(VMState& state, VObject* self,
-                                    const Value* args, size_t n, bool* ok) {
-  (void)self;
-  *ok = true;
-  if (n < 1 || args[0].ref == nullptr) {
-    state.ThrowNew("Ljava/lang/NullPointerException;", "suffix == null");
-    *ok = false;
-    return Value{};
-  }
-  VClass* webview = state.linker->FindClass("Landroid/webkit/WebView;");
-  VField* suffix = webview != nullptr
-                       ? FindStaticField(webview, "sDataDirectorySuffix")
-                       : nullptr;
-  if (suffix == nullptr) {
-    *ok = false;
-    return Value{};
-  }
-  if (webview->static_storage[suffix->offset].ref != nullptr) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;",
-                   "WebView data directory suffix already set");
-    *ok = false;
-    return Value{};
-  }
-  webview->static_storage[suffix->offset].ref = args[0].ref;
-  return Value{};
-}
-
-Value WebViewDestroy(VMState& state, VObject* self, const Value* args, size_t n,
-                     bool* ok) {
-  (void)args;
-  (void)n;
-  *ok = true;
-  if (self == nullptr) return Value{};
-  VField* destroyed = FindInstanceField(self->klass, "mDestroyed");
-  if (destroyed == nullptr || GetIField(self, destroyed->offset) != 0) {
-    return Value{};
-  }
-  SetIField(self, destroyed->offset, 1);
-  if (VField* text = FindInstanceField(self->klass, "mText")) {
-    SetRefField(self, text->offset, state.linker->AllocString(std::u16string()));
-  }
   return Value{};
 }
 
@@ -923,32 +772,6 @@ Value TextViewGetPaint(VMState& state, VObject* self, const Value* args, size_t 
     SetIField(paint, color->offset, value);
   }
   return result;
-}
-
-// Toast.setDuration(int)：更新实例时长并返回 this（AOSP 链式语义）。
-Value ToastSetDuration(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.ref = self;
-  if (self != nullptr && n > 0) {
-    if (VField* f = FindInstanceField(self->klass, "mDuration")) {
-      SetIField(self, f->offset, args[0].i);
-    }
-  }
-  return r;
-}
-
-Value ToastGetDuration(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  if (self != nullptr) {
-    if (VField* f = FindInstanceField(self->klass, "mDuration")) {
-      r.i = GetIField(self, f->offset);
-    }
-  }
-  return r;
 }
 
 Value ReturnTrue(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
