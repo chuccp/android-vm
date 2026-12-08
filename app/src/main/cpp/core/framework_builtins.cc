@@ -3363,23 +3363,33 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
     }
     // android.widget.ImageView：lib 源（runtime-libs android/widget/ImageView.java，
     // C 档）提供类本体 + ImageView$ScaleType 枚举；不在此注册内建（lib 优先）。
-    VClass* video_view =
-        MakeClass(linker, &all, "Landroid/widget/VideoView;", view, 200, kAccPublic);
-    if (video_view != nullptr) {
-      // 宿主桥接出画面：路径/seek/播放态 -> bridge props（materializer 真播放）
-      AddInstanceField(video_view, "mVideoPath", "Ljava/lang/String;", 176);
-      AddInstanceField(video_view, "mVideoSeek", "I", 184);
-      AddInstanceField(video_view, "mVideoPlaying", "Z", 192);
-      AddIntrinsicMethod(video_view, "<init>", {"Landroid/content/Context;"}, "V", ctor, ViewInit);
-      AddIntrinsicMethod(video_view, "setVideoPath", {"Ljava/lang/String;"}, "V", pub,
-                         VideoViewSetVideoPath);
-      AddIntrinsicMethod(video_view, "setVideoURI", {"Landroid/net/Uri;"}, "V", pub, NoOp);
-      AddIntrinsicMethod(video_view, "start", {}, "V", pub, VideoViewStart);
-      AddIntrinsicMethod(video_view, "stopPlayback", {}, "V", pub, VideoViewStop);
-      AddIntrinsicMethod(video_view, "pause", {}, "V", pub, VideoViewStop);
-      AddIntrinsicMethod(video_view, "stop", {}, "V", pub, VideoViewStop);
-      AddIntrinsicMethod(video_view, "seekTo", {"I"}, "V", pub, VideoViewSeekTo);
-      AddIntrinsicMethod(video_view, "isPlaying", {}, "Z", pub, VideoViewIsPlaying);
+    VClass* vm_video_view =
+        MakeClass(linker, &all, "Landroid/widget/VmVideoView;", object, 0, pub | kAccFinal);
+    if (vm_video_view != nullptr) {
+      AddIntrinsicMethod(vm_video_view, "start", {"Landroid/widget/VideoView;"}, "V", stat,
+                         [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
+                           return VideoViewStart(s, n > 0 ? reinterpret_cast<VObject*>(a[0].ref)
+                                                         : nullptr,
+                                                 nullptr, 0, ok);
+                         });
+      AddIntrinsicMethod(vm_video_view, "stop", {"Landroid/widget/VideoView;"}, "V", stat,
+                         [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
+                           return VideoViewStop(s, n > 0 ? reinterpret_cast<VObject*>(a[0].ref)
+                                                        : nullptr,
+                                                nullptr, 0, ok);
+                         });
+      AddIntrinsicMethod(vm_video_view, "pause", {"Landroid/widget/VideoView;"}, "V", stat,
+                         [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
+                           return VideoViewStop(s, n > 0 ? reinterpret_cast<VObject*>(a[0].ref)
+                                                        : nullptr,
+                                                nullptr, 0, ok);
+                         });
+      AddIntrinsicMethod(vm_video_view, "seekTo", {"Landroid/widget/VideoView;", "I"}, "V", stat,
+                         [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
+                           return VideoViewSeekTo(
+                               s, n > 0 ? reinterpret_cast<VObject*>(a[0].ref) : nullptr,
+                               n > 1 ? a + 1 : nullptr, n > 1 ? 1 : 0, ok);
+                         });
     }
     // android.widget.FrameLayout：lib 源（runtime-libs android/widget/FrameLayout.java，
     // C 档）提供类本体 + $LayoutParams；不在此注册内建（lib 优先，见 builtin_classes.def）。
