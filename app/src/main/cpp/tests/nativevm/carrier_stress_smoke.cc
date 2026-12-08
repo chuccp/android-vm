@@ -37,6 +37,13 @@ int main() {
   memory.WriteU32(reinterpret_cast<uint64_t>(futex), 0);
   const uint64_t pc = reinterpret_cast<uint64_t>(code);
   const uint64_t futex_address = reinterpret_cast<uint64_t>(futex);
+  void* loop_code =
+      memory.Reserve(0x1000, PROT_READ | PROT_WRITE, "carrier-loop", &error);
+  if (loop_code == nullptr) return 1;
+  const uint32_t loop_program[] = {0x14000000u};  // b .
+  memory.Write(reinterpret_cast<uint64_t>(loop_code), loop_program,
+               sizeof(loop_program));
+  const uint64_t loop_pc = reinterpret_cast<uint64_t>(loop_code);
 
   GuestThreadManager manager(
       memory, [](uint64_t, A64Cpu&, std::string*) { return true; });
@@ -87,5 +94,18 @@ int main() {
   pass &= Check(released.load(std::memory_order_relaxed) ==
                     static_cast<int>(blocked.size()),
                 "all blocked carriers wake and release their wait leases");
+
+  {
+    GuestThreadManager shutdown_manager(
+        memory, [](uint64_t, A64Cpu&, std::string*) { return true; });
+    GuestThread* detached = shutdown_manager.Create(&error);
+    pass &= Check(detached != nullptr &&
+                      shutdown_manager.Start(detached, loop_pc, {}, &error) &&
+                      shutdown_manager.Detach(detached->tid(), &error) == 0,
+                  "detached guest carrier starts");
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  pass &= Check(true,
+                "detached guest carrier cancellation completes before destruction");
   return pass ? 0 : 1;
 }

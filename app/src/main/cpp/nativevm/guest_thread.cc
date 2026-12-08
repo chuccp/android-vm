@@ -136,16 +136,13 @@ GuestThreadManager::GuestThreadManager(GuestAddressSpace& address_space,
       syscall_handler_(std::move(syscall_handler)) {}
 
 GuestThreadManager::~GuestThreadManager() {
+  Shutdown();
   std::vector<std::thread> carriers;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& entry : threads_) {
       GuestThread* thread = entry.second.get();
-      if (!thread->started_ || thread->completed_) {
-        if (thread->carrier_.joinable()) carriers.push_back(std::move(thread->carrier_));
-      } else if (thread->detached_) {
-        if (thread->carrier_.joinable()) thread->carrier_.detach();
-      } else if (thread->carrier_.joinable()) {
+      if (thread->carrier_.joinable()) {
         carriers.push_back(std::move(thread->carrier_));
       }
     }
@@ -334,8 +331,15 @@ bool GuestThreadManager::Start(GuestThread* thread, uint64_t pc,
     return false;
   }
   {
-    std::lock_guard<std::mutex> lock(thread->completion_mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shutting_down_) {
+      if (error != nullptr) *error = "nativevm: thread manager is shutting down";
+      return false;
+    }
+    ++active_carriers_;
+    std::lock_guard<std::mutex> completion(thread->completion_mutex_);
     if (thread->started_) {
+      --active_carriers_;
       if (error != nullptr) *error = "nativevm: guest thread already started";
       return false;
     }
@@ -361,8 +365,33 @@ bool GuestThreadManager::Start(GuestThread* thread, uint64_t pc,
       thread->completed_ = true;
     }
     thread->completion_cv_.notify_all();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      --active_carriers_;
+    }
+    carriers_finished_.notify_all();
   });
   return true;
+}
+
+void GuestThreadManager::Shutdown() {
+  std::vector<GuestThread*> active;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!shutting_down_) shutting_down_ = true;
+    for (const auto& entry : threads_) {
+      GuestThread* thread = entry.second.get();
+      if (thread->started_ && !thread->completed_) active.push_back(thread);
+    }
+  }
+  for (GuestThread* thread : active) {
+    thread->asynchronous_cancellation_.store(true, std::memory_order_release);
+    thread->cancellation_requested_.store(true, std::memory_order_release);
+    futex_table_.Cancel(thread);
+  }
+  if (!active.empty()) NotifyCancellationWaiters();
+  std::unique_lock<std::mutex> lock(mutex_);
+  carriers_finished_.wait(lock, [this] { return active_carriers_ == 0; });
 }
 
 int GuestThreadManager::Join(uint32_t tid, uint64_t* result,

@@ -151,6 +151,8 @@ const Probe kProbes[] = {
      false, 114, false, ""},
     {"Lcom/coke/target/RuntimeLibraryCompatibilityFixture;", "valueUtilitiesFlow", {}, "I", false,
      115, false, ""},
+    {"Lcom/coke/target/RuntimeLibraryCompatibilityFixture;", "activityOrientationFlow", {}, "I",
+     false, 116, false, ""},
 };
 
 std::string DefaultPath(const char* rel) {

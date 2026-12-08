@@ -22,6 +22,7 @@ public class Activity extends ContextThemeWrapper {
     Window mWindow;
     int mThemeResId;
     private CharSequence mTitle = "";
+    private int mRequestedOrientation = -1;
 
     public Activity() {
         super();
@@ -209,6 +210,18 @@ public class Activity extends ContextThemeWrapper {
     }
 
     public void overridePendingTransition(int enterAnim, int exitAnim) {
+    }
+
+    public void setRequestedOrientation(int requestedOrientation) {
+        if (requestedOrientation < -1 || requestedOrientation > 15) {
+            throw new IllegalArgumentException(
+                    "Invalid requested orientation: " + requestedOrientation);
+        }
+        mRequestedOrientation = requestedOrientation;
+    }
+
+    public int getRequestedOrientation() {
+        return mRequestedOrientation;
     }
 
     public void setResult(int resultCode) {

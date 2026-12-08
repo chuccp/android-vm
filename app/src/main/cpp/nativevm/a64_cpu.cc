@@ -1592,9 +1592,8 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
         } else if (system_id == 0xDA20) {
           emit(EncodeStrW(30, 29, kThreadFpcrOffset));
           emit(EncodeMsrX(0xDA20, 30));
-        } else {
+        } else if (system_id == 0xDE82) {
           emit(EncodeStrX(30, 29, kThreadTpidrOffset));
-          emit(EncodeMsrX(0xDE82, 30));
         }
         emit(EncodeLdrX(30, 28, 120));
         emit(EncodeLdrX(29, 28, 112));

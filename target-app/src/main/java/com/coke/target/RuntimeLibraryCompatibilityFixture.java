@@ -1,10 +1,12 @@
 package com.coke.target;
 
+import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -28,6 +30,7 @@ import java.lang.annotation.RetentionPolicy;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.Calendar;
@@ -121,6 +124,14 @@ public final class RuntimeLibraryCompatibilityFixture {
             random.setLength(64);
             FileLock lock = random.getChannel().lock();
             if (!lock.isValid()) return -3;
+            RandomAccessFile overlapping = new RandomAccessFile(file, "rw");
+            try {
+                overlapping.getChannel().lock();
+                return -5;
+            } catch (OverlappingFileLockException expected) {
+            } finally {
+                overlapping.close();
+            }
             lock.release();
             if (lock.isValid()) return -4;
             MappedByteBuffer buffer = random.getChannel().map(
@@ -291,6 +302,30 @@ public final class RuntimeLibraryCompatibilityFixture {
             return -2;
         }
         return 114;
+    }
+
+    public int activityOrientationFlow() {
+        Activity activity = new Activity();
+        if (activity.getRequestedOrientation() !=
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+            return -1;
+        }
+        activity.setRequestedOrientation(
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        if (activity.getRequestedOrientation() !=
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+            return -2;
+        }
+        activity.setRequestedOrientation(15);
+        if (activity.getRequestedOrientation() != 15) {
+            return -3;
+        }
+        try {
+            activity.setRequestedOrientation(16);
+            return -4;
+        } catch (IllegalArgumentException expected) {
+            return 116;
+        }
     }
 
     public int calendarFlow() {

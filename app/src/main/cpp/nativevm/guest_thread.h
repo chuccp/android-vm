@@ -350,6 +350,7 @@ class GuestThreadManager {
  private:
   GuestThread* CreateThread(bool main, const GuestThreadAttributes& attributes,
                             std::string* error);
+  void Shutdown();
   bool InitializeThreadTlsModule(GuestThread* thread, uint64_t tls_offset,
                                  uint64_t source, uint64_t filesz,
                                  uint64_t memsz, std::string* error);
@@ -388,6 +389,9 @@ class GuestThreadManager {
   uint32_t next_tid_ = 1;
   uint32_t main_tid_ = 0;
   uint32_t next_carrier_id_ = 1;
+  size_t active_carriers_ = 0;
+  bool shutting_down_ = false;
+  std::condition_variable carriers_finished_;
 };
 
 }  // namespace dexvm::nativevm

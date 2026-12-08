@@ -3508,6 +3508,34 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
       MakeClass(linker, &all, "Landroid/content/pm/ActivityInfo;", component_info, 104,
                 kAccPublic);
   if (activity_info != nullptr) {
+    const struct {
+      const char* name;
+      int32_t value;
+    } orientation_fields[] = {
+        {"SCREEN_ORIENTATION_UNSET", -2},
+        {"SCREEN_ORIENTATION_UNSPECIFIED", -1},
+        {"SCREEN_ORIENTATION_LANDSCAPE", 0},
+        {"SCREEN_ORIENTATION_PORTRAIT", 1},
+        {"SCREEN_ORIENTATION_USER", 2},
+        {"SCREEN_ORIENTATION_BEHIND", 3},
+        {"SCREEN_ORIENTATION_SENSOR", 4},
+        {"SCREEN_ORIENTATION_NOSENSOR", 5},
+        {"SCREEN_ORIENTATION_SENSOR_LANDSCAPE", 6},
+        {"SCREEN_ORIENTATION_SENSOR_PORTRAIT", 7},
+        {"SCREEN_ORIENTATION_REVERSE_LANDSCAPE", 8},
+        {"SCREEN_ORIENTATION_REVERSE_PORTRAIT", 9},
+        {"SCREEN_ORIENTATION_FULL_SENSOR", 10},
+        {"SCREEN_ORIENTATION_USER_LANDSCAPE", 11},
+        {"SCREEN_ORIENTATION_USER_PORTRAIT", 12},
+        {"SCREEN_ORIENTATION_FULL_USER", 13},
+        {"SCREEN_ORIENTATION_LOCKED", 14},
+    };
+    for (const auto& field : orientation_fields) {
+      AddStaticField(activity_info, field.name, "I");
+      activity_info->static_fields.back().access_flags =
+          kAccPublic | kAccStatic | kAccFinal;
+      activity_info->static_storage.back().i = field.value;
+    }
     AddInstanceField(activity_info, "theme", "I", 80);
     AddInstanceField(activity_info, "launchMode", "I", 88);
     AddInstanceField(activity_info, "configChanges", "I", 92);

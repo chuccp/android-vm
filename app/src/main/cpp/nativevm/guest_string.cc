@@ -63,7 +63,8 @@ void VisitGuestStringSymbols(const GuestStringSymbolVisitor& visitor) {
       "strcspn",     "strpbrk",     "memccpy",    "mempcpy",
       "memrchr",     "bzero",       "bcopy",      "bcmp",
       "atoi",        "atol",        "atoll",       "strtol",
-      "strtoll",     "strtoul",     "strtoull",    "abs",
+      "strtoll",     "strtoul",     "strtoull",    "strtoimax",
+      "strtoumax",   "abs",
       "labs",        "llabs",       "imaxabs",     "isalnum",
       "isalpha",     "isblank",     "iscntrl",     "isdigit",
       "isgraph",     "islower",     "isprint",     "ispunct",
@@ -333,24 +334,30 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
   }
   if (name == "atoi" || name == "atol" || name == "atoll" ||
       name == "strtol" || name == "strtoll" || name == "strtoul" ||
-      name == "strtoull") {
+      name == "strtoull" || name == "strtoimax" || name == "strtoumax") {
     std::string text;
     if (!ReadString(address_space, cpu.ReadX(0), &text, error)) return false;
     char* end = nullptr;
     const int base = (name == "strtol" || name == "strtoll" ||
-                      name == "strtoul" || name == "strtoull")
+                      name == "strtoul" || name == "strtoull" ||
+                      name == "strtoimax" || name == "strtoumax")
                          ? static_cast<int>(cpu.ReadX(2))
                          : 10;
     uint64_t value = 0;
     errno = 0;
-    if (name == "strtoul") {
-      value = std::strtoul(text.c_str(), &end, base);
+    if (name == "strtoul" || name == "strtoumax") {
+      value = name == "strtoul"
+                  ? std::strtoul(text.c_str(), &end, base)
+                  : std::strtoull(text.c_str(), &end, base);
     } else if (name == "strtoull") {
       value = std::strtoull(text.c_str(), &end, base);
     } else {
       const int64_t signed_value =
-          name == "strtoll" ? std::strtoll(text.c_str(), &end, base)
-                            : std::strtol(text.c_str(), &end, base);
+          name == "strtoll"
+              ? std::strtoll(text.c_str(), &end, base)
+              : (name == "strtoimax"
+                     ? std::strtoll(text.c_str(), &end, base)
+                     : std::strtol(text.c_str(), &end, base));
       value = static_cast<uint64_t>(signed_value);
     }
     if (name == "atoi") value = static_cast<uint32_t>(value);

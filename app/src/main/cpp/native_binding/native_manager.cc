@@ -43,6 +43,24 @@ namespace dexvm::jni {
 
 NativeManager::~NativeManager() = default;
 
+namespace {
+
+bool IsPlatformLibraryName(const std::string &path) {
+  static const std::set<std::string> kPlatformLibraries = {
+      "libc.so",          "libm.so",         "libdl.so",
+      "liblog.so",        "libandroid.so",   "libjnigraphics.so",
+      "libEGL.so",        "libGLESv2.so",    "libGLESv3.so",
+      "libz.so",          "libstdc++.so",    "libnativehelper.so",
+      "ld-android.so",
+  };
+  const size_t slash = path.find_last_of('/');
+  const std::string name =
+      slash == std::string::npos ? path : path.substr(slash + 1);
+  return kPlatformLibraries.find(name) != kPlatformLibraries.end();
+}
+
+}  // namespace
+
 // ---- 调用期诊断（TEMP DIAG；默认构建空实现）----
 // 只对加固 native（com/bangcle/andjni）开启，避免 PAG/MMKV 等高频 native 把
 // 预算耗尽；budget 上限兜底 logcat 体量。
@@ -825,6 +843,24 @@ bool NativeManager::LoadGuestNativeLibrary(
   std::string local_error;
   if (error_msg == nullptr) error_msg = &local_error;
   error_msg->clear();
+  if (IsPlatformLibraryName(path)) {
+    if (SharedLibrary* library = Find(path)) {
+      if (library->class_loader != class_loader) {
+        *error_msg =
+            "guest native library class loader mismatch: " + path;
+        return false;
+      }
+      return library->on_load_ok;
+    }
+    auto platform = std::make_unique<SharedLibrary>();
+    platform->path = path;
+    platform->class_loader = class_loader;
+    platform->class_loader_allocator = class_loader;
+    platform->on_load_called = true;
+    platform->on_load_ok = true;
+    libraries_.push_back(std::move(platform));
+    return true;
+  }
   std::string library_path;
   if (!ResolveGuestNativeLibraryPath(path, guest_native_search_paths_,
                                      &library_path, error_msg)) {
@@ -911,12 +947,7 @@ bool NativeManager::LoadGuestNativeLibrary(
       *error_msg = "nativevm: unsupported DT_NEEDED path " + dependency;
       return false;
     }
-    static const std::set<std::string> kPlatformLibraries = {
-        "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
-        "libjnigraphics.so", "libEGL.so", "libGLESv2.so", "libGLESv3.so",
-        "libz.so", "libstdc++.so", "libnativehelper.so", "ld-android.so",
-    };
-    if (kPlatformLibraries.find(dependency) != kPlatformLibraries.end()) {
+    if (IsPlatformLibraryName(dependency)) {
       continue;
     }
     std::string candidate;

@@ -30,6 +30,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -918,6 +919,34 @@ struct GuestNativeRuntime::ExternalCallContext {
       set_syscall_error(saved_errno);
       return finish(true);
     }
+  }
+  if (name == "fdopen") {
+    const int fd = static_cast<int>(cpu.ReadX(0));
+    const std::string mode = read_string(cpu.ReadX(1));
+    errno = 0;
+    FILE *stream = ::fdopen(fd, mode.c_str());
+    if (stream == nullptr) {
+      const int saved_errno = errno == 0 ? EIO : errno;
+      set_syscall_error(saved_errno);
+      return finish(true);
+    }
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    uint64_t handle = 0;
+    for (auto &entry : guest_files_) {
+      if (entry.second->fd == fd && entry.second->stream == nullptr) {
+        handle = entry.first;
+        entry.second->stream = stream;
+        break;
+      }
+    }
+    if (handle == 0) {
+      auto file = std::make_unique<GuestFileState>();
+      file->fd = fd;
+      file->stream = stream;
+      handle = next_file_handle_++;
+      guest_files_[handle] = std::move(file);
+    }
+    return finish(set_result(handle));
   }
   if (name == "fgets") {
     const uint64_t buffer = cpu.ReadX(0);
@@ -2242,6 +2271,11 @@ struct GuestNativeRuntime::ExternalCallContext {
     }
     return finish(set_result(static_cast<uint64_t>(value)));
   }
+  if (name == "gettid") {
+    return finish(set_result(current_thread != nullptr
+                                 ? current_thread->tid()
+                                 : 0));
+  }
   if (name == "usleep") {
     const uint64_t microseconds = cpu.ReadX(0);
     if (microseconds > 3600ull * 1000ull * 1000ull) {
@@ -2252,6 +2286,28 @@ struct GuestNativeRuntime::ExternalCallContext {
         static_cast<long>((microseconds % 1000000ull) * 1000ull)};
     if (::nanosleep(&delay, nullptr) != 0) {
       return finish(set_syscall_error(errno));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "sincos" || name == "sincosf") {
+    const uint64_t sine_out = cpu.ReadX(0);
+    const uint64_t cosine_out = cpu.ReadX(1);
+    if (!address_space_.IsWritable(sine_out, sizeof(double)) ||
+        !address_space_.IsWritable(cosine_out, sizeof(double))) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    if (name == "sincos") {
+      const double value = cpu.ReadDouble(0);
+      const double sine = std::sin(value);
+      address_space_.Write(sine_out, &sine, sizeof(sine));
+      const double cosine = std::cos(value);
+      address_space_.Write(cosine_out, &cosine, sizeof(cosine));
+    } else {
+      const float value = cpu.ReadFloat(0);
+      const float sine = std::sin(value);
+      address_space_.Write(sine_out, &sine, sizeof(sine));
+      const float cosine = std::cos(value);
+      address_space_.Write(cosine_out, &cosine, sizeof(cosine));
     }
     return finish(set_result(0));
   }
@@ -3466,6 +3522,8 @@ GuestNativeRuntime::GuestNativeRuntime()
       "arc4random_buf",
       "srandom",
       "usleep",
+      "sincos",
+      "sincosf",
       "sysconf",
       "sched_yield",
       "pthread_mutex_init",
@@ -3648,6 +3706,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "epoll_wait",   "eventfd",
       "execv",        "exp",
       "fork",         "fputs",
+      "fdopen",
       "puts",
       "freelocale",   "frexp",
       "getaddrinfo",  "getc",
@@ -3719,7 +3778,12 @@ void GuestNativeRuntime::SetProcessIdentity(std::string package_name,
   }
 }
 
-GuestNativeRuntime::~GuestNativeRuntime() = default;
+GuestNativeRuntime::~GuestNativeRuntime() {
+  // Workers capture signal/syscall seams owned by this runtime. Join them while
+  // every dependency is still alive; reverse member destruction would otherwise
+  // tear down those seams before the worker carriers stop.
+  threads_.reset();
+}
 
 bool GuestNativeRuntime::RebuildGuestEnvironment(std::string *error) {
   std::vector<std::pair<std::string, std::string>> entries;

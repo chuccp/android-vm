@@ -83,6 +83,7 @@ int main(int argc, char** argv) {
   uint64_t getattr_token = 0;
   uint64_t getstacksize_token = 0;
   uint64_t gettid_token = 0;
+  uint64_t bionic_gettid_token = 0;
   uint64_t setname_token = 0;
   uint64_t getname_token = 0;
   uint64_t syscall_token = 0;
@@ -103,6 +104,8 @@ int main(int argc, char** argv) {
                                                &getstacksize_token) &&
                     runtime.FindExternalSymbol("pthread_gettid_np",
                                                &gettid_token) &&
+                    runtime.FindExternalSymbol("gettid",
+                                               &bionic_gettid_token) &&
                     runtime.FindExternalSymbol("pthread_setname_np",
                                                &setname_token) &&
                     runtime.FindExternalSymbol("pthread_getname_np",
@@ -129,8 +132,9 @@ int main(int argc, char** argv) {
   const uint64_t stacksize_out = arena + 0xCC8;
   const uint64_t stacksize_status = arena + 0xCD0;
   const uint64_t tid_out = arena + 0xCD8;
-  const uint64_t name_status = arena + 0xCE0;
-  const uint64_t getname_status = arena + 0xCE8;
+  const uint64_t bionic_tid_out = arena + 0xCE0;
+  const uint64_t name_status = arena + 0xCE8;
+  const uint64_t getname_status = arena + 0xCF0;
   const uint64_t guest_name = arena + 0xD00;
   const uint64_t name_out = arena + 0xD20;
   const uint64_t identity_probe = arena + 0x1C00;
@@ -263,6 +267,10 @@ int main(int argc, char** argv) {
   identity_code.push_back(0xD63F0200u);  // blr x16
   AppendMovWide(&identity_code, 21, tid_out);
   identity_code.push_back(0xF90002A0u);  // str x0, [x21]
+  AppendMovWide(&identity_code, 16, bionic_gettid_token);
+  identity_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&identity_code, 21, bionic_tid_out);
+  identity_code.push_back(0xF90002A0u);  // str x0, [x21]
   AppendMovWide(&identity_code, 16, setname_token);
   identity_code.push_back(0xAA1403E0u);  // mov x0, x20
   AppendMovWide(&identity_code, 1, guest_name);
@@ -291,6 +299,7 @@ int main(int argc, char** argv) {
   uint32_t get_name_status = 1;
   uint64_t stack_size = 0;
   uint64_t guest_tid = 0;
+  uint64_t bionic_tid = 0;
   char observed_name[32] = {};
   space.ReadU32(attr_status, &attr_read_status);
   space.ReadU32(stacksize_status, &stack_status);
@@ -298,17 +307,20 @@ int main(int argc, char** argv) {
   space.ReadU32(name_status, &set_name_status);
   space.ReadU32(getname_status, &get_name_status);
   space.ReadU64(tid_out, &guest_tid);
+  space.ReadU64(bionic_tid_out, &bionic_tid);
   space.Read(name_out, observed_name, sizeof(observed_name));
   const bool identity_ok =
       identity.ok && attr_read_status == 0 && stack_status == 0 &&
       stack_size == 0x10000u && guest_tid != 0 && set_name_status == 0 &&
-      get_name_status == 0 && guest_name_text == observed_name;
+      get_name_status == 0 && guest_name_text == observed_name &&
+      bionic_tid == static_cast<uint64_t>(::getpid());
   if (!identity_ok) {
     std::cerr << "identity probe: ok=" << identity.ok
               << " attr=" << attr_read_status << " stack=" << stack_status
               << " stack_size=" << stack_size << " tid=" << guest_tid
               << " setname=" << set_name_status
               << " getname=" << get_name_status
+              << " gettid=" << bionic_tid
               << " name=" << observed_name << " error=" << identity.error
               << "\n";
   }
