@@ -19,4 +19,5 @@ final class RuntimeA64ProbeNative {
     static native int nativeFaultProbe();
     static native int nativeMemoryProbe();
     static native int nativeCryptoProbe();
+    static native int nativeJniGraphicsProbe(android.graphics.Bitmap bitmap);
 }

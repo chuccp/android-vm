@@ -74,6 +74,7 @@ public:
   NativeCallResult CallJniOnLoad();
   uint64_t RegisterExternalThunk(const std::string &logical_name);
   bool FindExternalSymbol(const std::string &name, uint64_t *token) const;
+  bool ExternalNameForToken(uint64_t token, std::string *name) const;
   void SetExternalFallback(A64Cpu::ExternalCall fallback) {
     external_fallback_ = std::move(fallback);
   }

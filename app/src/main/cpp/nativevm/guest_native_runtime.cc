@@ -3454,6 +3454,9 @@ GuestNativeRuntime::GuestNativeRuntime()
       "pthread_key_create",
       "getauxval",
       "__system_property_get",
+      "AndroidBitmap_getInfo",
+      "AndroidBitmap_lockPixels",
+      "AndroidBitmap_unlockPixels",
       "strncmp",
       "getenv",
       "setenv",
@@ -4059,6 +4062,14 @@ bool GuestNativeRuntime::FindExternalSymbol(const std::string &name,
     }
   }
   return false;
+}
+
+bool GuestNativeRuntime::ExternalNameForToken(uint64_t token,
+                                              std::string *name) const {
+  auto found = external_names_.find(token);
+  if (found == external_names_.end() || name == nullptr) return false;
+  *name = found->second;
+  return true;
 }
 
 bool GuestNativeRuntime::BindJavaThreadPeer(uint64_t pthread_identity,

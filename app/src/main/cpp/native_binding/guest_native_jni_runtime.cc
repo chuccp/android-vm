@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #include "core/class_linker.h"
@@ -42,6 +43,38 @@ VMethod* FindMethod(VClass* klass, const std::string& name,
   }
   return nullptr;
 }
+
+runtime::VField* FindInstanceField(VClass* klass, const std::string& name) {
+  for (VClass* current = klass; current != nullptr;
+       current = current->super_class) {
+    for (auto& field : current->instance_fields) {
+      if (field.name == name) return &field;
+    }
+  }
+  return nullptr;
+}
+
+template <typename T>
+bool ReadObjectField(runtime::VObject* object, const std::string& name,
+                     T* value) {
+  if (object == nullptr || object->klass == nullptr || value == nullptr) {
+    return false;
+  }
+  auto* field = FindInstanceField(object->klass, name);
+  if (field == nullptr) return false;
+  std::memcpy(value, object->field_data() + field->offset, sizeof(*value));
+  return true;
+}
+
+struct GuestAndroidBitmapInfo {
+  uint32_t width;
+  uint32_t height;
+  uint32_t stride;
+  int32_t format;
+  uint32_t flags;
+};
+
+static_assert(sizeof(GuestAndroidBitmapInfo) == 20);
 
 }  // namespace
 
@@ -86,6 +119,13 @@ bool GuestNativeJniRuntime::Initialize(std::string* error) {
   }
   runtime_->SetExternalFallback(
       [this](uint64_t token, nativevm::A64Cpu& cpu, std::string* dispatch_error) {
+        std::string name;
+        bool handled = false;
+        if (runtime_->ExternalNameForToken(token, &name)) {
+          const bool success =
+              DispatchPlatformSymbol(name, cpu, &handled, dispatch_error);
+          if (handled) return success;
+        }
         return DispatchJni(token, cpu, dispatch_error);
       });
   return true;
@@ -352,6 +392,110 @@ bool GuestNativeJniRuntime::DispatchArrayAccess(size_t offset,
     return true;
   }
   return false;
+}
+
+bool GuestNativeJniRuntime::DispatchPlatformSymbol(
+    const std::string& name, nativevm::A64Cpu& cpu, bool* handled,
+    std::string* error) {
+  if (handled == nullptr) return false;
+  *handled = false;
+  if (name != "AndroidBitmap_getInfo" &&
+      name != "AndroidBitmap_lockPixels" &&
+      name != "AndroidBitmap_unlockPixels") {
+    return true;
+  }
+  *handled = true;
+  constexpr int32_t kSuccess = 0;
+  constexpr int32_t kBadParameter = -1;
+  constexpr int32_t kAllocationFailed = -3;
+  auto finish = [&](int32_t result) {
+    cpu.SetReturnValue(static_cast<uint64_t>(static_cast<int64_t>(result)));
+    return true;
+  };
+  ObjHeader* decoded = DecodeJObject(
+      env_, reinterpret_cast<jobject>(cpu.ReadX(1)));
+  auto* bitmap = reinterpret_cast<runtime::VObject*>(decoded);
+  if (bitmap == nullptr || bitmap->klass == nullptr) {
+    return finish(kBadParameter);
+  }
+  int32_t width = 0;
+  int32_t height = 0;
+  bool recycled = false;
+  bool has_alpha = true;
+  ObjHeader* buffer_header = nullptr;
+  if (!ReadObjectField(bitmap, "mWidth", &width) ||
+      !ReadObjectField(bitmap, "mHeight", &height) ||
+      !ReadObjectField(bitmap, "mRecycled", &recycled) ||
+      !ReadObjectField(bitmap, "mHasAlpha", &has_alpha) ||
+      !ReadObjectField(bitmap, "mBuffer", &buffer_header) ||
+      width < 0 || height < 0 || recycled ||
+      buffer_header == nullptr) {
+    return finish(kBadParameter);
+  }
+  auto* buffer = reinterpret_cast<runtime::VArray*>(buffer_header);
+  const size_t pixel_count = static_cast<size_t>(width) * height;
+  if (pixel_count > static_cast<size_t>(buffer->length) ||
+      pixel_count > std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
+    return finish(kBadParameter);
+  }
+  const size_t bytes = pixel_count * sizeof(uint32_t);
+  GuestAndroidBitmapInfo info{};
+  info.width = static_cast<uint32_t>(width);
+  info.height = static_cast<uint32_t>(height);
+  info.stride = static_cast<uint32_t>(width * sizeof(uint32_t));
+  info.format = 1;  // ANDROID_BITMAP_FORMAT_RGBA_8888
+  info.flags = has_alpha ? 0u : 1u;
+  if (name == "AndroidBitmap_getInfo") {
+    const uint64_t info_address = cpu.ReadX(2);
+    if (info_address == 0 ||
+        !runtime_->address_space().Write(info_address, &info, sizeof(info))) {
+      return finish(kBadParameter);
+    }
+    return finish(kSuccess);
+  }
+  if (name == "AndroidBitmap_lockPixels") {
+    const uint64_t address_output = cpu.ReadX(2);
+    if (address_output == 0 || bitmap_locks_.find(decoded) != bitmap_locks_.end()) {
+      return finish(kBadParameter);
+    }
+    const size_t allocation_size = bytes == 0 ? 1 : bytes;
+    void* guest = runtime_->address_space().Reserve(
+        allocation_size, PROT_READ | PROT_WRITE, "jnigraphics-pixels", error);
+    if (guest == nullptr) return finish(kAllocationFailed);
+    const uint64_t guest_pixels = reinterpret_cast<uint64_t>(guest);
+    std::vector<uint32_t> packed_pixels(pixel_count);
+    for (size_t index = 0; index < pixel_count; ++index) {
+      uint64_t slot = 0;
+      std::memcpy(&slot, buffer->data() + index * sizeof(uint64_t),
+                  sizeof(slot));
+      packed_pixels[index] = static_cast<uint32_t>(slot);
+    }
+    if ((bytes != 0 && !runtime_->address_space().Write(
+                           guest_pixels, packed_pixels.data(), bytes)) ||
+        !runtime_->address_space().WriteU64(address_output, guest_pixels)) {
+      runtime_->address_space().Unmap(guest_pixels, allocation_size, nullptr);
+      return finish(kAllocationFailed);
+    }
+    bitmap_locks_[decoded] = BitmapLock{buffer, guest_pixels, allocation_size};
+    return finish(kSuccess);
+  }
+  auto lock = bitmap_locks_.find(decoded);
+  if (lock == bitmap_locks_.end()) return finish(kBadParameter);
+  std::vector<uint32_t> packed_pixels(pixel_count);
+  if (bytes != 0 &&
+      !runtime_->address_space().Read(lock->second.guest_pixels,
+                                      packed_pixels.data(), bytes)) {
+    return finish(kBadParameter);
+  }
+  for (size_t index = 0; index < pixel_count; ++index) {
+    const uint64_t slot = packed_pixels[index];
+    std::memcpy(lock->second.buffer->data() + index * sizeof(uint64_t), &slot,
+                sizeof(slot));
+  }
+  runtime_->address_space().Unmap(lock->second.guest_pixels, lock->second.size,
+                                  nullptr);
+  bitmap_locks_.erase(lock);
+  return finish(kSuccess);
 }
 
 std::string GuestNativeJniRuntime::GuestString(uint64_t address) const {

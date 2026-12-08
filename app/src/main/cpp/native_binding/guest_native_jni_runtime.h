@@ -10,8 +10,10 @@
 union jvalue;
 
 namespace dexvm::runtime {
+struct ObjHeader;
 struct VClass;
 struct VMethod;
+struct VArray;
 }  // namespace dexvm::runtime
 
 namespace dexvm::jni {
@@ -62,6 +64,12 @@ class GuestNativeJniRuntime {
     bool critical = false;
   };
 
+  struct BitmapLock {
+    runtime::VArray* buffer = nullptr;
+    uint64_t guest_pixels = 0;
+    size_t size = 0;
+  };
+
   enum class CallStyle {
     kVirtual,
     kNonvirtual,
@@ -76,6 +84,8 @@ class GuestNativeJniRuntime {
                           std::string* error);
   bool DispatchArrayAccess(size_t offset, nativevm::A64Cpu& cpu,
                            std::string* error);
+  bool DispatchPlatformSymbol(const std::string& name, nativevm::A64Cpu& cpu,
+                              bool* handled, std::string* error);
   bool ReadMethodArguments(nativevm::A64Cpu& cpu, const runtime::VMethod& method,
                            CallStyle style, uint64_t va_list,
                            std::vector<jvalue>* arguments, std::string* error);
@@ -95,6 +105,7 @@ class GuestNativeJniRuntime {
   std::map<uint64_t, uint64_t> token_targets_;
   std::map<uint64_t, BorrowedString> borrowed_strings_;
   std::map<uint64_t, BorrowedArray> borrowed_arrays_;
+  std::map<runtime::ObjHeader*, BitmapLock> bitmap_locks_;
 };
 
 }  // namespace dexvm::jni

@@ -902,6 +902,7 @@ bool NativeManager::LoadGuestNativeLibrary(
     }
     static const std::set<std::string> kPlatformLibraries = {
         "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
+        "libjnigraphics.so", "libEGL.so", "libGLESv2.so", "libGLESv3.so",
         "libz.so", "libstdc++.so", "libnativehelper.so", "ld-android.so",
     };
     if (kPlatformLibraries.find(dependency) != kPlatformLibraries.end()) {

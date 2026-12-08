@@ -15,6 +15,30 @@ final class RuntimeA64Probe {
         RuntimeCompletionProbe.check("a64.crypto", () ->
                 RuntimeCompletionProbe.expect(
                         RuntimeA64ProbeNative.nativeCryptoProbe(), 716));
+        RuntimeCompletionProbe.check("a64.jnigraphics", () -> {
+            android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(
+                    2, 2, android.graphics.Bitmap.Config.ARGB_8888);
+            RuntimeCompletionProbe.expect(
+                    RuntimeA64ProbeNative.nativeJniGraphicsProbe(bitmap), 717);
+            RuntimeCompletionProbe.expect(bitmap.getPixel(0, 0), 0xFF102030);
+            RuntimeCompletionProbe.expect(bitmap.getPixel(1, 1), 0xFFA0B0C0);
+            setJitEnabled(true);
+            try {
+                android.graphics.Bitmap jitBitmap =
+                        android.graphics.Bitmap.createBitmap(
+                                2, 2,
+                                android.graphics.Bitmap.Config.ARGB_8888);
+                RuntimeCompletionProbe.expect(
+                        RuntimeA64ProbeNative.nativeJniGraphicsProbe(jitBitmap),
+                        717);
+                RuntimeCompletionProbe.expect(jitBitmap.getPixel(0, 0),
+                        0xFF102030);
+                RuntimeCompletionProbe.expect(jitBitmap.getPixel(1, 1),
+                        0xFFA0B0C0);
+            } finally {
+                setJitEnabled(false);
+            }
+        });
         RuntimeCompletionProbe.check("a64.pthread", () ->
                 RuntimeCompletionProbe.expect(HardenedNativeFixture.probePthread(), 588));
         RuntimeCompletionProbe.check("a64.math", () ->

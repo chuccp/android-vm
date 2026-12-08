@@ -114,6 +114,7 @@ target_link_libraries(
 target_link_libraries(
     hardened_advanced PRIVATE hardened_ifunc_provider dl
 )
+target_link_libraries(runtime_a64_probe PRIVATE jnigraphics)
 target_link_libraries(
     hardened_android_packed PRIVATE hardened_ifunc_provider
 )

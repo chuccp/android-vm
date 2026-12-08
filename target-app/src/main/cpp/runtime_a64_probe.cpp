@@ -1,5 +1,7 @@
 #include <jni.h>
 
+#include <android/bitmap.h>
+
 #include <pthread.h>
 #include <signal.h>
 
@@ -183,6 +185,34 @@ Java_com_coke_target_RuntimeA64ProbeNative_nativeMemoryProbe(
   volatile uint64_t values[4] = {9, 11, 20, 0};
   values[3] = values[0] + values[1] + values[2];
   return values[3] == 40 ? 709 : -1;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_coke_target_RuntimeA64ProbeNative_nativeJniGraphicsProbe(
+    JNIEnv* env, jclass, jobject bitmap) {
+  AndroidBitmapInfo info{};
+  if (AndroidBitmap_getInfo(env, bitmap, &info) !=
+          ANDROID_BITMAP_RESULT_SUCCESS ||
+      info.width != 2 || info.height != 2 || info.stride != 8 ||
+      info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+    return -1;
+  }
+  void* pixels = nullptr;
+  if (AndroidBitmap_lockPixels(env, bitmap, &pixels) !=
+          ANDROID_BITMAP_RESULT_SUCCESS ||
+      pixels == nullptr) {
+    return -2;
+  }
+  auto* colors = static_cast<uint32_t*>(pixels);
+  colors[0] = 0xFF102030u;
+  colors[1] = 0xFF405060u;
+  colors[2] = 0xFF708090u;
+  colors[3] = 0xFFA0B0C0u;
+  if (AndroidBitmap_unlockPixels(env, bitmap) !=
+      ANDROID_BITMAP_RESULT_SUCCESS) {
+    return -3;
+  }
+  return 717;
 }
 
 extern "C" JNIEXPORT jint JNICALL A64_CRYPTO_TARGET

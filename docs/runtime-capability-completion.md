@@ -98,7 +98,7 @@
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
 | ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、handle 依赖闭包 dlsym、RTLD_GLOBAL/LOCAL、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |
-| 平台 NDK 库 | libc/libm/libdl/liblog 与真实 EGL/GLES 面 | libandroid/jnigraphics 的完整符号矩阵仍需扩展 | 部分完成 |
+| 平台 NDK 库 | libc/libm/libdl/liblog、jnigraphics BitmapInfo/lock/unlock，以及真实 EGL/GLES 面 | libandroid 和 jnigraphics 其余高级符号仍需扩展 | 部分完成 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
 | Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
 | GLES/EGL | 宿主 EGL display/config/context、pbuffer、shader、readPixels | SurfaceTexture GPU 直连和 fence handoff 仍可扩展 | 已验证 host roundtrip |
@@ -494,7 +494,9 @@ contract adapters
 3. `dlsym`/`dladdr`/`dl_iterate_phdr` 返回 Guest 模块视图，不暴露宿主 module base。
 4. 平台 library provider：
    - 已有 libc/libm/libdl/liblog 符号分派继续作为稳定 ABI；
-   - 补齐 libandroid、libjnigraphics、libEGL/libGLESv2/libGLESv3 的具名 port；
+   - `libjnigraphics` 已提供 `AndroidBitmap_getInfo/lockPixels/unlockPixels`，
+     VM 的 8-byte array slot 与 Android 连续 4-byte RGBA 像素在 lock 边界转换；
+   - 继续补齐 libandroid 和其余 jnigraphics 高级符号；
    - 未实现符号仍返回 `UnsatisfiedLinkError`/errno，不伪造成功。
 5. libc++：
    - Guest 自带 `libc++_shared.so` 按 ELF 依赖图加载；
@@ -799,6 +801,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `ELF-GRAPH-004` | `nativevm/advanced_load_smoke` | A↔B 互相依赖模块先加载全图，再统一解析延迟 JUMP_SLOT，跨模块调用链返回正确结果 |
 | `ELF-GRAPH-005` | `nativevm/guest_native_search_smoke` | namespace roots 有序解析、缺失诊断、父目录穿越和 symlink 越界拒绝 |
 | `ELF-GRAPH-006` | `nativevm/advanced_load_smoke` | `dlsym(handle)` 搜索递归依赖闭包，`RTLD_GLOBAL` 发布到默认符号作用域 |
+| `PLATFORM-JNIGRAPHICS-001` | `a64.jnigraphics` | Guest native 读取 BitmapInfo、lock 像素、写入 2×2 RGBA 像素，unlock 后 Java Bitmap 可见；解释器和 JIT mode 均通过 |
 | `ELFX-001` | `RuntimeElfProbe.libcxxShared()` | exceptions/RTTI/STL allocator/locale |
 | `GFX-SURFACE-001` | `RuntimeGraphicsProbe.surfaceCanvas()` | CPU Canvas publish、frame callback、resize/release |
 | `GFX-TEXTURE-001` | `RuntimeGraphicsProbe.textureLifecycle()` | attach/detach/recreate/frame timestamp |
