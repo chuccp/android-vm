@@ -2093,7 +2093,7 @@ jint JniMonitorEnter(JNIEnv* env, jobject obj) {
     dexvm::runtime::ThrowNullPointerException(*e->vmstate, "monitor-enter on null");
     return JNI_ERR;
   }
-  o->monitor += 1;
+  dexvm::runtime::MonitorEnterImpl(*e->vmstate, o);
   return 0;
 }
 
@@ -2104,12 +2104,7 @@ jint JniMonitorExit(JNIEnv* env, jobject obj) {
     dexvm::runtime::ThrowNullPointerException(*e->vmstate, "monitor-exit on null");
     return JNI_ERR;
   }
-  if (o->monitor == 0) {
-    e->vmstate->ThrowNew("Ljava/lang/IllegalMonitorStateException;", "monitor-exit count=0");
-    return JNI_ERR;
-  }
-  o->monitor -= 1;
-  return 0;
+  return dexvm::runtime::MonitorExitImpl(*e->vmstate, o) ? 0 : JNI_ERR;
 }
 
 // ---- RegisterNatives / UnregisterNatives（native_manager.cc 实现）----

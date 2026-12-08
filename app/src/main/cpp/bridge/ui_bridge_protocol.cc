@@ -20,6 +20,7 @@
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/interpreter.h"
+#include "memory/heap.h"
 #include "model/object_access.h"
 #include "classpath/loader_registry.h"
 #include "vm/virtual_invoke.h"
@@ -1113,10 +1114,13 @@ namespace {
 // object_id 必须随 guest View 身份稳定：位置序 id 在树结构变化（插入/删除
 // 子树、RecyclerView 复用 item）时整体错位，DiffSnapshots 会把"新节点"
 // 误判成"旧节点属性更新"，宿主镜像因此丢失新子树或保留错误类/父级
-// （底部导航/空视图子项不物化、"布局有些乱"的根因）。指针哈希在同一
-// 快照内用 map 兜底防碰撞。
-uint32_t StableViewId(dexvm::runtime::VObject* view) {
-  if (view->identity != 0u) return view->identity;
+// （底部导航/空视图子项不物化、"布局有些乱"的根因）。Heap 身份是主键，
+// 未登记对象再退回对象地址哈希；同一快照内仍用 map 兜底防碰撞。
+uint32_t StableViewId(dexvm::mem::Heap* heap, dexvm::runtime::VObject* view) {
+  if (heap != nullptr) {
+    uint32_t identity = heap->ObjectIdentity(view);
+    if (identity != 0u) return identity;
+  }
   uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)) >> 4;
   h ^= h >> 33;
   h *= 0xff51afd7ed558ccdULL;
@@ -1145,7 +1149,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
       [&](VObject* view, uint32_t parent_id, uint32_t child_index) {
         if (view == nullptr) return;
         ViewNode nd;
-        uint32_t object_id = StableViewId(view);
+        uint32_t object_id = StableViewId(state.heap, view);
         auto clash = used_ids.find(object_id);
         while (clash != used_ids.end() && clash->second != view) {
           ++object_id;

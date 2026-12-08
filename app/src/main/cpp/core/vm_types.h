@@ -14,11 +14,11 @@ struct VClass;
 struct VMethod;
 struct VField;
 
-// 对象头（docs 02 章 6.1：klass + monitor(LockWord)）
+// ART 兼容对象头：managed object 只包含 8 字节 klass 指针。
+// monitor/identity 元数据不得占用实例字段区，否则 native 代码按 ART 的
+// 8 字节字段起点直接读取实例字段时会错位到 VM 私有槽。
 struct ObjHeader {
   VClass* klass = nullptr;
-  uint32_t identity = 0; // Runtime-unique identity; survives address reuse.
-  uint32_t monitor = 0;  // M1：简单锁字；monitor 语义后置
 };
 
 // 普通对象：实例字段区紧随对象头之后（byte 偏移 = sizeof(ObjHeader)+field.offset）

@@ -266,6 +266,7 @@ int main(int argc, char** argv) {
   // =================================================================
   // 1. 反射 ID 往返（java/lang/reflect 镜像骨架）
   // =================================================================
+  CHECK(sizeof(ObjHeader) == 8, "object header matches ART 8-byte klass slot");
   std::printf("---- 反射 ID ----\n");
   dexvm::jni::EnsureReflectionClasses(&linker);
   jclass methodCls = e->functions->FindClass(e, "java.lang.reflect.Method");

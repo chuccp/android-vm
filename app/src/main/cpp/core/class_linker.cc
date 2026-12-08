@@ -161,15 +161,6 @@ uint32_t FieldSlotSize(const std::string& desc) {
 
 namespace {
 std::atomic<uint64_t> g_next_linker_id{1};
-std::atomic<uint32_t> g_next_object_identity{1};
-
-uint32_t NextObjectIdentity() {
-  uint32_t identity;
-  do {
-    identity = g_next_object_identity.fetch_add(1, std::memory_order_relaxed);
-  } while (identity == 0u || identity == 0xFFFFFFFFu);
-  return identity;
-}
 }  // namespace
 
 ClassLinker::ClassLinker(mem::Heap* heap, InternTable* intern)
@@ -1132,7 +1123,6 @@ VObject* ClassLinker::AllocObject(VClass* klass) {
   // 整实例区——dex 允许在 invoke-direct super 之前写字段（合成 this$0），
   // 超级构造器整块清零会冲掉它（TabLayout$SlidingTabIndicator 实锤）。
   obj->klass = klass;
-  obj->identity = NextObjectIdentity();
   return obj;
 }
 
@@ -1144,7 +1134,6 @@ VArray* ClassLinker::AllocArray(VClass* array_class, int32_t length) {
   if (mem == nullptr) return nullptr;
   VArray* arr = new (mem) VArray();
   arr->klass = array_class;
-  arr->identity = NextObjectIdentity();
   arr->length = length;
   return arr;
 }
@@ -1154,7 +1143,6 @@ VString* ClassLinker::AllocString(std::u16string_view chars) {
   void* mem = heap_->Alloc(size);
   if (mem == nullptr) return nullptr;
   VString* str = new (mem) VString();
-  str->identity = NextObjectIdentity();
   str->klass = nullptr;  // 由 VM 内置 String 类填充（见 builtins）
   auto it = class_table_.find("Ljava/lang/String;");
   if (it != class_table_.end()) str->klass = it->second;

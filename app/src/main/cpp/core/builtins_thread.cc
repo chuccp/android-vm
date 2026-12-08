@@ -90,11 +90,12 @@ struct GuestThreadCtx {
   std::vector<void*> joiners;  // Thread.join 等待者 task 句柄
 };
 
-// monitor 侧表（owner/等待队列；重入计数仍在 ObjHeader.monitor）。
+// monitor 侧表（owner/等待队列/重入计数）。
 // 对照 docs 04 章 14.8：monitor waiter list + 防 lost wake 协议。
 struct MonitorRec {
   VClass* klass = nullptr;  // 地址复用陈旧校验（GC 防御）
   GuestThreadCtx* owner = nullptr;
+  uint32_t count = 0;
   std::vector<GuestThreadCtx*> entry_waiters;  // 争用者（mutex waiter list）
   std::vector<GuestThreadCtx*> wait_waiters;   // Object.wait 池
 };
@@ -256,7 +257,7 @@ void GrantEntryWaiter(MonitorRec& rec, ObjHeader* obj) {
   GuestThreadCtx* w = rec.entry_waiters.front();
   rec.entry_waiters.erase(rec.entry_waiters.begin());
   rec.owner = w;
-  obj->monitor = 1;
+  rec.count = 1;
   if (w->task != nullptr && g_guest_sched_ops != nullptr) {
     g_guest_sched_ops->wake(w->task, kGuestWaitMutex);
   }
@@ -443,7 +444,8 @@ void RestoreMonitorAfterWait(VMState& state, ObjHeader* obj, GuestThreadCtx* me,
                              uint32_t saved) {
   MonitorEnterImpl(state, obj);
   if (state.HasPendingException()) return;
-  if (GetMonitor(obj).owner == me) obj->monitor = saved;  // 恢复重入计数
+  MonitorRec& rec = GetMonitor(obj);
+  if (rec.owner == me) rec.count = saved;  // 恢复重入计数
 }
 
 }  // namespace
@@ -667,7 +669,7 @@ Value ThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
-  r.i = o->monitor > 0 ? 1 : 0;
+  r.i = GetMonitor(o).count > 0 ? 1 : 0;
   (void)state;
   return r;
 }
@@ -1064,9 +1066,9 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
     *ok = false;
     return Value{};
   }
-  uint32_t saved = self->monitor;
+  uint32_t saved = rec.count;
   // 完全释放（含重入计数）并放行争用队首（授予语义）
-  self->monitor = 0;
+  rec.count = 0;
   rec.owner = nullptr;
   GrantEntryWaiter(rec, self);
   me->wait_notified = false;
@@ -1098,7 +1100,7 @@ Value ObjNotify(VMState& state, VObject* self, const Value* args, size_t n, bool
   (void)args; (void)n;
   GuestThreadCtx* me = CurrentCtx();
   MonitorRec& rec = GetMonitor(self);
-  if (rec.owner != me || (me == nullptr && self->monitor == 0)) {
+  if (rec.owner != me || (me == nullptr && rec.count == 0)) {
     state.ThrowNew("Ljava/lang/IllegalMonitorStateException;", "Object.notify: not owner");
     *ok = false;
     return Value{};
@@ -1118,7 +1120,7 @@ Value ObjNotifyAll(VMState& state, VObject* self, const Value* args, size_t n, b
   (void)args; (void)n;
   GuestThreadCtx* me = CurrentCtx();
   MonitorRec& rec = GetMonitor(self);
-  if (rec.owner != me || (me == nullptr && self->monitor == 0)) {
+  if (rec.owner != me || (me == nullptr && rec.count == 0)) {
     state.ThrowNew("Ljava/lang/IllegalMonitorStateException;", "Object.notifyAll: not owner");
     *ok = false;
     return Value{};
@@ -1385,19 +1387,19 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
   GuestThreadCtx* me = CurrentCtx();
   MonitorRec& rec = GetMonitor(obj);
   if (me != nullptr && rec.owner == me) {
-    obj->monitor += 1;  // 重入
+    rec.count += 1;  // 重入
     return;
   }
   if (rec.owner == nullptr) {
     rec.owner = me;  // 无主取得（含旧单流 nullptr owner）
-    obj->monitor += 1;
+    rec.count += 1;
     return;
   }
   // 争用（owner 挂起持锁中）：协程挂起等授予（Java synchronized 不可中断）
   if (g_guest_sched_ops == nullptr || me == nullptr || me->task == nullptr) {
     // 旧单流防御：不可能真争用——接管保活
     rec.owner = me;
-    obj->monitor += 1;
+    rec.count += 1;
     return;
   }
   rec.entry_waiters.push_back(me);
@@ -1420,15 +1422,19 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
 bool MonitorExitImpl(VMState& state, ObjHeader* obj) {
   GuestThreadCtx* me = CurrentCtx();
   MonitorRec& rec = GetMonitor(obj);
-  if (rec.owner != me || obj->monitor == 0) {
+  if (rec.owner != me || rec.count == 0) {
     state.ThrowNew("Ljava/lang/IllegalMonitorStateException;", "monitor-exit: not owner");
     return false;
   }
-  obj->monitor -= 1;
-  if (obj->monitor != 0) return true;  // 重入未清
+  rec.count -= 1;
+  if (rec.count != 0) return true;  // 重入未清
   rec.owner = nullptr;
   GrantEntryWaiter(rec, obj);
   return true;
+}
+
+uint32_t ObjectMonitorCount(const ObjHeader* obj) {
+  return obj != nullptr ? GetMonitor(const_cast<ObjHeader*>(obj)).count : 0;
 }
 
 void SetGuestRunBudgetMs(long long ms) {
@@ -1491,16 +1497,9 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
   }
   g_ctx_by_task.clear();
   // 被终止 task 的帧残留在共享 frame_stack（fiber 已回收 = 悬挂指针）：
-  // 清活跃帧集（GC root / 抛点栈快照安全），并归零挂死 owner 的 monitor 计数。
+  // 清活跃帧集（GC root / 抛点栈快照安全），并丢弃全部 monitor 侧表状态。
   state.frame_stack.clear();
   state.last_throw_backtrace.clear();
-  for (auto& [obj, rec] : g_monitors) {
-    (void)rec;
-    // 存活校验（IsHeapStart = sizes_ 成员判，不解引用）：防脏键悬挂指针
-    if (obj != nullptr && state.heap != nullptr && state.heap->IsHeapStart(obj)) {
-      obj->monitor = 0;
-    }
-  }
   g_monitors.clear();
   g_main_ctx = nullptr;
   g_in_guest_main = false;
@@ -1509,7 +1508,7 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
 
 void GuestRuntimeReset(VMState* state) {
   // vm-crash 后 guest task 句柄失效（siglongjmp 跳出 run_main，调度器已弃）：
-  // 防再入踩悬挂指针；残留帧/monitor 计数同 RunGuestMainImpl 收尾口径。
+  // 防再入踩悬挂指针；残留帧与 monitor 侧表同 RunGuestMainImpl 收尾口径。
   TlsResetWaiters();  // TLS 桥接 waiter task 同口径作废
   for (auto& [task, c] : g_ctx_by_task) {
     (void)task;
@@ -1522,13 +1521,6 @@ void GuestRuntimeReset(VMState* state) {
     state->frame_stack.clear();
     state->last_throw_backtrace.clear();
     state->ClearException();
-  }
-  for (auto& [obj, rec] : g_monitors) {
-    (void)rec;
-    if (obj != nullptr && state != nullptr && state->heap != nullptr &&
-        state->heap->IsHeapStart(obj)) {
-      obj->monitor = 0;
-    }
   }
   g_monitors.clear();
   g_main_ctx = nullptr;

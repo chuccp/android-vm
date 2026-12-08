@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +19,15 @@ namespace dexvm::mem {
 namespace {
 constexpr size_t kAlign = 16;
 size_t AlignUp(size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); }
+std::atomic<uint32_t> g_next_object_identity{1};
+
+uint32_t NextObjectIdentity() {
+  uint32_t identity;
+  do {
+    identity = g_next_object_identity.fetch_add(1, std::memory_order_relaxed);
+  } while (identity == 0u || identity == 0xFFFFFFFFu);
+  return identity;
+}
 
 // 堆不变量诊断（低量：仅新建 region / 坏块时打点）。设备 logcat 标签 DexVmHeap；
 // 宿主测试无 android/log.h → printf。
@@ -87,7 +97,7 @@ void* Heap::AllocRaw(size_t size) {
               size, p, regions_.size());
       continue;
     }
-    sizes_[p] = size;
+    allocations_[p] = {size, NextObjectIdentity()};
     used_ += size;
     std::memset(p, 0, size);
     return p;
@@ -98,7 +108,7 @@ void* Heap::AllocRaw(size_t size) {
     if (r.used + size <= r.size) {
       void* p = r.base + r.used;
       r.used += size;
-      sizes_[p] = size;
+      allocations_[p] = {size, NextObjectIdentity()};
       used_ += size;
       std::memset(p, 0, size);
       return p;
@@ -115,7 +125,7 @@ void* Heap::AllocRaw(size_t size) {
   void* p = r.base;
   std::memset(p, 0, size);
   regions_.push_back(r);
-  sizes_[p] = size;
+  allocations_[p] = {size, NextObjectIdentity()};
   HeapLog("new region %p..%p used=%zu total=%zu", r.base, r.base + rs, size, used_);
   return p;
 }
@@ -182,7 +192,14 @@ void* Heap::Alloc(size_t size) {
   return p;
 }
 
-bool Heap::IsHeapStart(const void* p) const { return sizes_.find(const_cast<void*>(p)) != sizes_.end(); }
+bool Heap::IsHeapStart(const void* p) const {
+  return allocations_.find(const_cast<void*>(p)) != allocations_.end();
+}
+
+uint32_t Heap::ObjectIdentity(const void* p) const {
+  auto it = allocations_.find(const_cast<void*>(p));
+  return it != allocations_.end() ? it->second.identity : 0;
+}
 
 // 快速路径：区域范围判别（解释器引用卫生墙常驻调用；O(#regions) 无哈希）。
 bool Heap::IsHeapPointer(const void* p) const {
@@ -200,7 +217,7 @@ Heap::PtrShape Heap::ClassifyPtr(const void* p, const void** owner, size_t* owne
   if (owner_off != nullptr) *owner_off = 0;
   if (p == nullptr) return PtrShape::kNull;
   void* key = const_cast<void*>(p);
-  if (sizes_.find(key) != sizes_.end()) return PtrShape::kHeapStart;
+  if (allocations_.find(key) != allocations_.end()) return PtrShape::kHeapStart;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
   bool in_alloc_zone = false;
   for (const Region& r : regions_) {
@@ -212,9 +229,9 @@ Heap::PtrShape Heap::ClassifyPtr(const void* p, const void** owner, size_t* owne
   }
   if (!in_alloc_zone) return PtrShape::kOutside;
   // 存活对象内部？（含已回收块：不命中即残骸）
-  for (const auto& [op, sz] : sizes_) {
+  for (const auto& [op, info] : allocations_) {
     uintptr_t ob = reinterpret_cast<uintptr_t>(op);
-    if (addr > ob && addr < ob + sz) {
+    if (addr > ob && addr < ob + info.size) {
       if (owner != nullptr) *owner = op;
       if (owner_off != nullptr) *owner_off = static_cast<size_t>(addr - ob);
       return PtrShape::kHeapInterior;
@@ -224,34 +241,34 @@ Heap::PtrShape Heap::ClassifyPtr(const void* p, const void** owner, size_t* owne
 }
 
 void Heap::ForEachAllocated(void (*fn)(void* obj, void* arg), void* arg) const {
-  for (const auto& [p, sz] : sizes_) {
-    (void)sz;
+  for (const auto& [p, info] : allocations_) {
+    (void)info;
     fn(p, arg);
   }
 }
 
 void Heap::Sweep(const std::vector<void*>& live) {
-  std::unordered_map<void*, size_t> next;
+  std::unordered_map<void*, AllocationInfo> next;
   next.reserve(live.size() + pinned_.size());
   size_t used = 0;
   for (void* p : live) {
-    auto it = sizes_.find(p);
-    if (it == sizes_.end()) continue;
+    auto it = allocations_.find(p);
+    if (it == allocations_.end()) continue;
     next[p] = it->second;
-    used += it->second;
+    used += it->second.size;
   }
   // 钉住根恒保留（传递闭包由 gc.cc 标记；这里兜底防测试驱动 Sweep 漏标）
   for (void* p : pinned_) {
     if (next.find(p) != next.end()) continue;
-    auto it = sizes_.find(p);
-    if (it == sizes_.end()) continue;
+    auto it = allocations_.find(p);
+    if (it == allocations_.end()) continue;
     next[p] = it->second;
-    used += it->second;
+    used += it->second.size;
   }
-  for (auto& [p, sz] : sizes_) {
-    if (next.find(p) == next.end()) free_lists_[sz].push_back(p);
+  for (const auto& [p, info] : allocations_) {
+    if (next.find(p) == next.end()) free_lists_[info.size].push_back(p);
   }
-  sizes_.swap(next);
+  allocations_.swap(next);
   used_ = used;
 }
 

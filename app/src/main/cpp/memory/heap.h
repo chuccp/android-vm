@@ -57,6 +57,7 @@ class Heap {
 
   // 是否为在堆对象起始地址（存活对象）
   bool IsHeapStart(const void* p) const;
+  uint32_t ObjectIdentity(const void* p) const;
 
   // 是否为堆分配区地址（快速范围判别：O(#regions)，无哈希查找）。
   // 解释器引用卫生墙的常驻判真路径——ART debug IsValidObject 同型空间范围
@@ -82,13 +83,17 @@ class Heap {
 
   size_t bytes_allocated() const { return used_; }
   size_t capacity() const { return capacity_; }
-  size_t live_count() const { return sizes_.size(); }
+  size_t live_count() const { return allocations_.size(); }
 
  private:
   struct Region {
     uint8_t* base;
     size_t size;
     size_t used;
+  };
+  struct AllocationInfo {
+    size_t size;
+    uint32_t identity;
   };
   // 纯分配（空闲链复用 + arena bump + 扩区）；失败返回 nullptr，无 GC。
   void* AllocRaw(size_t size);
@@ -97,7 +102,7 @@ class Heap {
   bool InAnyRegion(const void* p, size_t size) const;
 
   std::vector<Region> regions_;
-  std::unordered_map<void*, size_t> sizes_;            // 存活对象 -> 块大小
+  std::unordered_map<void*, AllocationInfo> allocations_;
   std::unordered_map<size_t, std::vector<void*>> free_lists_;
   size_t capacity_;
   size_t used_ = 0;

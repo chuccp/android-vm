@@ -456,12 +456,25 @@ int main(int argc, char** argv) {
   // ================= Monitor 重入 =================
   jobject mon = e->functions->AllocObject(e, objectCls);
   CHECK(mon != nullptr, "AllocObject java.lang.Object");
+  {
+    auto* object = reinterpret_cast<dexvm::runtime::VObject*>(
+        dexvm::jni::DecodeJObject(&env, mon));
+    CHECK(object != nullptr &&
+              object->field_data() ==
+                  reinterpret_cast<uint8_t*>(object) +
+                      sizeof(dexvm::runtime::ObjHeader),
+          "first instance field starts at ART-compatible offset 8");
+    CHECK(state.heap != nullptr && state.heap->ObjectIdentity(object) != 0,
+          "object identity survives outside the ART header");
+  }
   CHECK(e->functions->MonitorEnter(e, mon) == 0 && e->functions->MonitorEnter(e, mon) == 0,
         "MonitorEnter reentrant");
-  CHECK(dexvm::jni::DecodeJObject(&env, mon)->monitor == 2, "monitor count == 2");
+  CHECK(dexvm::runtime::ObjectMonitorCount(dexvm::jni::DecodeJObject(&env, mon)) == 2,
+        "monitor count == 2");
   CHECK(e->functions->MonitorExit(e, mon) == 0 && e->functions->MonitorExit(e, mon) == 0,
         "MonitorExit unwinds");
-  CHECK(dexvm::jni::DecodeJObject(&env, mon)->monitor == 0, "monitor count == 0");
+  CHECK(dexvm::runtime::ObjectMonitorCount(dexvm::jni::DecodeJObject(&env, mon)) == 0,
+        "monitor count == 0");
   e->functions->MonitorExit(e, mon);
   CHECK(e->functions->ExceptionCheck(e) == JNI_TRUE, "MonitorExit underflow -> IllegalMonitorState");
   e->functions->ExceptionClear(e);

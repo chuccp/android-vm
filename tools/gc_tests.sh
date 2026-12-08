@@ -12,5 +12,6 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/memory/heap.cc" \
   "$CPP"/dex/*.cc \
   "$CPP/tests/core/gc_smoke.cc" \
+  -lz \
   -o "$OUT/gc_smoke"
 exec "$OUT/gc_smoke"

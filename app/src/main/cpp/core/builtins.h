@@ -83,10 +83,11 @@ long long GuestRunBudgetMs();
 const char* GuestRunFailureReason();
 
 // monitor 进/出（core/interpreter.cc kMonitorEnter/kMonitorExit 落点）：
-// ObjHeader.monitor 保持重入计数；owner/等待队列在 guest 线程运行时侧表。
+// 重入计数、owner 与等待队列统一保存在 guest 线程运行时侧表。
 // Enter 可争用协程挂起；Exit 返回 false = 已挂 IllegalMonitorStateException。
 void MonitorEnterImpl(VMState& state, ObjHeader* obj);
 bool MonitorExitImpl(VMState& state, ObjHeader* obj);
+uint32_t ObjectMonitorCount(const ObjHeader* obj);
 
 // 回边让出点（解释器后向分支；多 GuestTask 并发推进。单任务/旧单流直返）。
 void GuestYieldPoint();

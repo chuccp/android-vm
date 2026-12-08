@@ -76,8 +76,10 @@ bool NativeDiagBegin(runtime::VMethod* m) {
             reinterpret_cast<uintptr_t>(di.dli_fbase));
       }
       __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni",
-                          "enter %s.%s fn=%p %s+0x%llx", m->declaring->descriptor.c_str(),
-                          m->name.c_str(), m->jni_native_fn, fname, foff);
+                          "enter %s.%s fn=%p guest=0x%llx %s+0x%llx",
+                          m->declaring->descriptor.c_str(), m->name.c_str(),
+                          m->jni_native_fn,
+                          static_cast<unsigned long long>(m->guest_native_pc), fname, foff);
     }
   }
   return true;
@@ -103,13 +105,16 @@ bool NativeDiagActive() { return g_native_diag_depth > 0; }
 int NativeDiagDepth() { return g_native_diag_depth; }
 
 void NativeDiagRecord(const std::string& entry) {
-  if (g_native_ring.size() >= 600) g_native_ring.pop_front();
+  // cL 在解密循环前会完成方法枚举和反射调用；600 条会被后续字符串解密挤出。
+  // 保留完整初始化尾段，确保能看到错误方法选择发生的起点。
+  constexpr size_t kRingCapacity = 4096;
+  if (g_native_ring.size() >= kRingCapacity) g_native_ring.pop_front();
   g_native_ring.push_back(entry);
 }
 
 void NativeDiagDumpRing(const char* why) {
   static std::atomic<int> dumps{0};
-  if (dumps.fetch_add(1) >= 4) return;
+  if (dumps.fetch_add(1) >= 128) return;
   __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "ring dump (%s) entries=%zu", why,
                       g_native_ring.size());
   size_t i = 0;
