@@ -1783,7 +1783,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        ProcessMyUserHandle);
     (void)process;
   }
-  VClass* debug = MakeClass(linker, &all, "Landroid/os/Debug;", object, 0,
+  VClass* debug = MakeClass(linker, &all, "Landroid/os/VmDebug;", object, 0,
                             pub | kAccFinal);
   if (debug != nullptr) {
     AddIntrinsicMethod(debug, "isDebuggerConnected", {}, "Z", stat, ReturnZeroInt);
