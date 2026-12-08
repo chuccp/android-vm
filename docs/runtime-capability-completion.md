@@ -84,7 +84,26 @@
 
 这些结果证明主链可用，不代表任意大型 APK 已达到完整兼容。
 
-### 2.2 能力现状矩阵
+### 2.2 外部商业 APK 复核
+
+最近一次 arm64-v8a 商业 APK 设备复核使用通用 Android/ELF/A64/JNI 路径，
+没有增加包名、厂商、加固产品或业务类名特判。观察结果：
+
+- Manifest、Application、36 个 Provider 的 create/attachInfo/onCreate 已完成；
+- `libDexHelper.so`、`libbangcle_crypto_tool.so`、`libdexjni.so`、
+  `libtquic_jni.so`、`libpangleflipped.so` 均完成 Guest native 加载和 native 注册；
+- `WebView.setDataDirectorySuffix/destroy` 与 `android.os.SystemProperties` 的原
+  `NoSuchMethodError`/类缺失已消失；
+- `android.util.LruCache` 的缺失已由通用实现补齐，原 `super not found` 消失；
+- 未观察到未知 A64 指令、SIGILL、SIGSEGV 或 unresolved native symbol；
+- 当前主要阻断是加固 native 初始化耗时约 107 秒，且其 registry 初始化返回 null，
+  使业务 config 初始化进入错误状态；120 秒窗口内未记录到
+  `application.onCreate ok` 或 `activity.create`。
+
+该证据要求下一轮优化落在通用 native/JNI 调用桥、A64 热点执行和加固 common
+initialization 所需的标准 JNI/reflection 行为上，不能通过业务名称分支绕过。
+
+### 2.3 能力现状矩阵
 
 | 能力 | 当前实现 | 当前缺口 | 结论 |
 | --- | --- | --- | --- |
@@ -813,6 +832,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `PLATFORM-JNIGRAPHICS-001` | `a64.jnigraphics` | Guest native 读取 BitmapInfo、lock 像素、写入 2×2 RGBA 像素，unlock 后 Java Bitmap 可见；解释器和 JIT mode 均通过 |
 | `PLATFORM-SYSPROP-001` | `RuntimePlatformProbe` | `SystemProperties.get/getInt/getBoolean` 读取宿主平台值，缺失键返回调用方默认值 |
 | `PLATFORM-LRU-001` | `RuntimePlatformProbe` | LRU 的访问顺序、最旧项淘汰、淘汰计数和 resize/evictAll 与 Android 契约一致 |
+| `PLATFORM-JAVA8-001` | `RuntimePlatformProbe` | 缺失外层实现的 streamsupport marker interface 按实际二进制名可加载 |
 | `UI-WEBVIEW-001` | `RuntimeInputUiProbe` | data-directory suffix 仅允许设置一次；destroy 幂等，销毁后 loadUrl 抛 IllegalStateException |
 | `ELFX-001` | `RuntimeElfProbe.libcxxShared()` | exceptions/RTTI/STL allocator/locale |
 | `GFX-SURFACE-001` | `RuntimeGraphicsProbe.surfaceCanvas()` | CPU Canvas publish、frame callback、resize/release |
@@ -870,7 +890,7 @@ target-app/src/main/cpp/
 当前设备验收结果：
 
 ```text
-runtime completion: pass=59 gap=1 fail=0
+runtime completion: pass=60 gap=1 fail=0
 RUNTIME COMPLETION BASELINE PASS
 ```
 

@@ -59,5 +59,12 @@ final class RuntimePlatformProbe {
                 throw new AssertionError("LRU evictAll");
             }
         });
+        RuntimeCompletionProbe.check("platform.java8_completion_marker", () -> {
+            Class<?> marker = Class.forName(
+                    "java8.util.concurrent.CompletableFuture$AsynchronousCompletionTask");
+            if (!marker.isInterface()) {
+                throw new AssertionError("asynchronous completion marker is not an interface");
+            }
+        });
     }
 }
