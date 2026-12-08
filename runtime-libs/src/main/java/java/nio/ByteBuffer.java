@@ -184,67 +184,165 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
         return hb;
     }
 
-    public abstract char getChar();
+    public final char getChar() {
+        return getChar(nextGetIndex(2));
+    }
 
-    public abstract char getChar(int index);
+    public final char getChar(int index) {
+        checkIndex(index, 2);
+        return (char) (littleEndian()
+                ? (get(index) & 0xff) | ((get(index + 1) & 0xff) << 8)
+                : ((get(index) & 0xff) << 8) | (get(index + 1) & 0xff));
+    }
 
-    public abstract ByteBuffer putChar(char value);
+    public final ByteBuffer putChar(char value) {
+        return putChar(nextPutIndex(2), value);
+    }
 
-    public abstract ByteBuffer putChar(int index, char value);
+    public final ByteBuffer putChar(int index, char value) {
+        checkIndex(index, 2);
+        if (littleEndian()) {
+            put(index, (byte) value);
+            put(index + 1, (byte) (value >> 8));
+        } else {
+            put(index, (byte) (value >> 8));
+            put(index + 1, (byte) value);
+        }
+        return this;
+    }
 
     public abstract CharBuffer asCharBuffer();
 
-    public abstract short getShort();
+    public final short getShort() {
+        return getShort(nextGetIndex(2));
+    }
 
-    public abstract short getShort(int index);
+    public final short getShort(int index) {
+        return (short) getChar(index);
+    }
 
-    public abstract ByteBuffer putShort(short value);
+    public final ByteBuffer putShort(short value) {
+        return putShort(nextPutIndex(2), value);
+    }
 
-    public abstract ByteBuffer putShort(int index, short value);
+    public final ByteBuffer putShort(int index, short value) {
+        return putChar(index, (char) value);
+    }
 
     public abstract ShortBuffer asShortBuffer();
 
-    public abstract int getInt();
+    public final int getInt() {
+        return getInt(nextGetIndex(4));
+    }
 
-    public abstract int getInt(int index);
+    public final int getInt(int index) {
+        checkIndex(index, 4);
+        if (littleEndian()) {
+            return (get(index) & 0xff) | ((get(index + 1) & 0xff) << 8)
+                    | ((get(index + 2) & 0xff) << 16) | ((get(index + 3) & 0xff) << 24);
+        }
+        return ((get(index) & 0xff) << 24) | ((get(index + 1) & 0xff) << 16)
+                | ((get(index + 2) & 0xff) << 8) | (get(index + 3) & 0xff);
+    }
 
-    public abstract ByteBuffer putInt(int value);
+    public final ByteBuffer putInt(int value) {
+        return putInt(nextPutIndex(4), value);
+    }
 
-    public abstract ByteBuffer putInt(int index, int value);
+    public final ByteBuffer putInt(int index, int value) {
+        checkIndex(index, 4);
+        if (littleEndian()) {
+            put(index, (byte) value);
+            put(index + 1, (byte) (value >> 8));
+            put(index + 2, (byte) (value >> 16));
+            put(index + 3, (byte) (value >> 24));
+        } else {
+            put(index, (byte) (value >> 24));
+            put(index + 1, (byte) (value >> 16));
+            put(index + 2, (byte) (value >> 8));
+            put(index + 3, (byte) value);
+        }
+        return this;
+    }
 
     public abstract IntBuffer asIntBuffer();
 
-    public abstract long getLong();
+    public final long getLong() {
+        return getLong(nextGetIndex(8));
+    }
 
-    public abstract long getLong(int index);
+    public final long getLong(int index) {
+        checkIndex(index, 8);
+        long value = 0;
+        if (littleEndian()) {
+            for (int i = 7; i >= 0; i--)
+                value = (value << 8) | (get(index + i) & 0xffL);
+        } else {
+            for (int i = 0; i < 8; i++)
+                value = (value << 8) | (get(index + i) & 0xffL);
+        }
+        return value;
+    }
 
-    public abstract ByteBuffer putLong(long value);
+    public final ByteBuffer putLong(long value) {
+        return putLong(nextPutIndex(8), value);
+    }
 
-    public abstract ByteBuffer putLong(int index, long value);
+    public final ByteBuffer putLong(int index, long value) {
+        checkIndex(index, 8);
+        if (littleEndian()) {
+            for (int i = 0; i < 8; i++) {
+                put(index + i, (byte) value);
+                value >>= 8;
+            }
+        } else {
+            for (int i = 7; i >= 0; i--) {
+                put(index + i, (byte) value);
+                value >>= 8;
+            }
+        }
+        return this;
+    }
 
     public abstract LongBuffer asLongBuffer();
 
-    public abstract float getFloat();
+    public final float getFloat() {
+        return Float.intBitsToFloat(getInt());
+    }
 
-    public abstract float getFloat(int index);
+    public final float getFloat(int index) {
+        return Float.intBitsToFloat(getInt(index));
+    }
 
-    public abstract ByteBuffer putFloat(float value);
+    public final ByteBuffer putFloat(float value) {
+        return putInt(Float.floatToRawIntBits(value));
+    }
 
-    public abstract ByteBuffer putFloat(int index, float value);
+    public final ByteBuffer putFloat(int index, float value) {
+        return putInt(index, Float.floatToRawIntBits(value));
+    }
 
     public abstract FloatBuffer asFloatBuffer();
 
-    public abstract double getDouble();
+    public final double getDouble() {
+        return Double.longBitsToDouble(getLong());
+    }
 
-    public abstract double getDouble(int index);
+    public final double getDouble(int index) {
+        return Double.longBitsToDouble(getLong(index));
+    }
 
-    public abstract ByteBuffer putDouble(double value);
+    public final ByteBuffer putDouble(double value) {
+        return putLong(Double.doubleToRawLongBits(value));
+    }
 
-    public abstract ByteBuffer putDouble(int index, double value);
+    public final ByteBuffer putDouble(int index, double value) {
+        return putLong(index, Double.doubleToRawLongBits(value));
+    }
 
     public abstract DoubleBuffer asDoubleBuffer();
 
-    // 堆 buffer 最小实现（wrap/allocate 落点；hb 全量 + 窗口语义；BIG_ENDIAN）
+    // 堆 buffer 最小实现（wrap/allocate 落点；hb 全量 + 窗口语义）
     private static final class HeapByteBuffer extends ByteBuffer {
         HeapByteBuffer(byte[] buf, int off, int len) {
             super(-1, off, off + len, buf.length, buf, 0, null);
@@ -319,169 +417,15 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
             return this;
         }
 
-        @Override public char getChar() {
-            int i = nextGetIndex(2);
-            return (char) (((hb[offset + i] & 0xff) << 8) | (hb[offset + i + 1] & 0xff));
-        }
-
-        @Override public char getChar(int i) {
-            checkIndex(i, 2);
-            return (char) (((hb[offset + i] & 0xff) << 8) | (hb[offset + i + 1] & 0xff));
-        }
-
-        @Override public ByteBuffer putChar(char v) {
-            int i = nextPutIndex(2);
-            hb[offset + i] = (byte) (v >> 8);
-            hb[offset + i + 1] = (byte) v;
-            return this;
-        }
-
-        @Override public ByteBuffer putChar(int i, char v) {
-            checkIndex(i, 2);
-            hb[offset + i] = (byte) (v >> 8);
-            hb[offset + i + 1] = (byte) v;
-            return this;
-        }
-
         @Override public CharBuffer asCharBuffer() { throw uoe(); }
-
-        @Override public short getShort() {
-            int i = nextGetIndex(2);
-            return (short) (((hb[offset + i] & 0xff) << 8) | (hb[offset + i + 1] & 0xff));
-        }
-
-        @Override public short getShort(int i) {
-            checkIndex(i, 2);
-            return (short) (((hb[offset + i] & 0xff) << 8) | (hb[offset + i + 1] & 0xff));
-        }
-
-        @Override public ByteBuffer putShort(short v) {
-            int i = nextPutIndex(2);
-            hb[offset + i] = (byte) (v >> 8);
-            hb[offset + i + 1] = (byte) v;
-            return this;
-        }
-
-        @Override public ByteBuffer putShort(int i, short v) {
-            checkIndex(i, 2);
-            hb[offset + i] = (byte) (v >> 8);
-            hb[offset + i + 1] = (byte) v;
-            return this;
-        }
 
         @Override public ShortBuffer asShortBuffer() { throw uoe(); }
 
-        @Override public int getInt() {
-            int i = nextGetIndex(4);
-            return ((hb[offset + i] & 0xff) << 24) | ((hb[offset + i + 1] & 0xff) << 16)
-                | ((hb[offset + i + 2] & 0xff) << 8) | (hb[offset + i + 3] & 0xff);
-        }
-
-        @Override public int getInt(int i) {
-            checkIndex(i, 4);
-            return ((hb[offset + i] & 0xff) << 24) | ((hb[offset + i + 1] & 0xff) << 16)
-                | ((hb[offset + i + 2] & 0xff) << 8) | (hb[offset + i + 3] & 0xff);
-        }
-
-        @Override public ByteBuffer putInt(int v) {
-            int i = nextPutIndex(4);
-            hb[offset + i] = (byte) (v >> 24);
-            hb[offset + i + 1] = (byte) (v >> 16);
-            hb[offset + i + 2] = (byte) (v >> 8);
-            hb[offset + i + 3] = (byte) v;
-            return this;
-        }
-
-        @Override public ByteBuffer putInt(int i, int v) {
-            checkIndex(i, 4);
-            hb[offset + i] = (byte) (v >> 24);
-            hb[offset + i + 1] = (byte) (v >> 16);
-            hb[offset + i + 2] = (byte) (v >> 8);
-            hb[offset + i + 3] = (byte) v;
-            return this;
-        }
-
         @Override public IntBuffer asIntBuffer() { throw uoe(); }
-
-        @Override public long getLong() {
-            int i = nextGetIndex(8);
-            return getLongAt(i);
-        }
-
-        @Override public long getLong(int i) {
-            checkIndex(i, 8);
-            return getLongAt(i);
-        }
-
-        private long getLongAt(int i) {
-            return ((long) (hb[offset + i] & 0xff) << 56) | ((long) (hb[offset + i + 1] & 0xff) << 48)
-                | ((long) (hb[offset + i + 2] & 0xff) << 40) | ((long) (hb[offset + i + 3] & 0xff) << 32)
-                | ((long) (hb[offset + i + 4] & 0xff) << 24) | ((long) (hb[offset + i + 5] & 0xff) << 16)
-                | ((long) (hb[offset + i + 6] & 0xff) << 8) | ((long) (hb[offset + i + 7] & 0xff));
-        }
-
-        @Override public ByteBuffer putLong(long v) {
-            int i = nextPutIndex(8);
-            putLongAt(i, v);
-            return this;
-        }
-
-        @Override public ByteBuffer putLong(int i, long v) {
-            checkIndex(i, 8);
-            putLongAt(i, v);
-            return this;
-        }
-
-        private void putLongAt(int i, long v) {
-            hb[offset + i] = (byte) (v >> 56);
-            hb[offset + i + 1] = (byte) (v >> 48);
-            hb[offset + i + 2] = (byte) (v >> 40);
-            hb[offset + i + 3] = (byte) (v >> 32);
-            hb[offset + i + 4] = (byte) (v >> 24);
-            hb[offset + i + 5] = (byte) (v >> 16);
-            hb[offset + i + 6] = (byte) (v >> 8);
-            hb[offset + i + 7] = (byte) v;
-        }
 
         @Override public LongBuffer asLongBuffer() { throw uoe(); }
 
-        @Override public float getFloat() {
-            return Float.intBitsToFloat(getInt());
-        }
-
-        @Override public float getFloat(int i) {
-            return Float.intBitsToFloat(getInt(i));
-        }
-
-        @Override public ByteBuffer putFloat(float v) {
-            putInt(Float.floatToRawIntBits(v));
-            return this;
-        }
-
-        @Override public ByteBuffer putFloat(int i, float v) {
-            putInt(i, Float.floatToRawIntBits(v));
-            return this;
-        }
-
         @Override public FloatBuffer asFloatBuffer() { throw uoe(); }
-
-        @Override public double getDouble() {
-            return Double.longBitsToDouble(getLong());
-        }
-
-        @Override public double getDouble(int i) {
-            return Double.longBitsToDouble(getLong(i));
-        }
-
-        @Override public ByteBuffer putDouble(double v) {
-            putLong(Double.doubleToRawLongBits(v));
-            return this;
-        }
-
-        @Override public ByteBuffer putDouble(int i, double v) {
-            putLong(i, Double.doubleToRawLongBits(v));
-            return this;
-        }
 
         @Override public DoubleBuffer asDoubleBuffer() { throw uoe(); }
 

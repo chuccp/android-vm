@@ -129,13 +129,41 @@ public class CtxFaceProbe {
         boolean bbOk = false;
         String bbDetail = "";
         try {
-            java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocate(4)
+            java.nio.ByteBuffer heap = java.nio.ByteBuffer.allocate(32)
                     .order(java.nio.ByteOrder.LITTLE_ENDIAN);
-            bb.putInt(0x01020304).flip();
-            int little = bb.getInt();
-            java.nio.ByteBuffer slice = bb.order(java.nio.ByteOrder.LITTLE_ENDIAN).slice();
-            bbOk = little == 0x01020304 && slice.order() == java.nio.ByteOrder.LITTLE_ENDIAN;
-            bbDetail = "v=0x" + Integer.toHexString(little) + " order=" + slice.order();
+            heap.putShort((short) 0x1234)
+                    .putInt(0x01020304)
+                    .putLong(0x1122334455667788L)
+                    .putFloat(1.5f)
+                    .putDouble(-2.25d)
+                    .clear();
+            boolean heapOk = heap.getShort() == (short) 0x1234
+                    && heap.getInt() == 0x01020304
+                    && heap.getLong() == 0x1122334455667788L
+                    && heap.getFloat() == 1.5f
+                    && heap.getDouble() == -2.25d
+                    && heap.getInt(1) == 0x02030412
+                    && heap.order(java.nio.ByteOrder.BIG_ENDIAN).getInt(1) == 0x12040302;
+
+            java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(32)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            direct.putShort((short) 0x1234)
+                    .putInt(0x01020304)
+                    .putLong(0x1122334455667788L)
+                    .putFloat(1.5f)
+                    .putDouble(-2.25d)
+                    .clear();
+            boolean directOk = direct.getShort() == (short) 0x1234
+                    && direct.getInt() == 0x01020304
+                    && direct.getLong() == 0x1122334455667788L
+                    && direct.getFloat() == 1.5f
+                    && direct.getDouble() == -2.25d
+                    && direct.getInt(1) == 0x02030412;
+
+            java.nio.ByteBuffer slice = heap.order(java.nio.ByteOrder.LITTLE_ENDIAN).slice();
+            bbOk = heapOk && directOk
+                    && slice.order() == java.nio.ByteOrder.LITTLE_ENDIAN;
+            bbDetail = "heap=" + heapOk + " direct=" + directOk + " order=" + slice.order();
         } catch (Throwable e) {
             bbDetail = e.toString();
         }
