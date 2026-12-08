@@ -97,6 +97,10 @@ void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
   visitor("ldexpf");
   visitor("scalbn");
   visitor("scalbnf");
+  visitor("lrint");
+  visitor("lrintf");
+  visitor("llrint");
+  visitor("llrintf");
 }
 
 bool IsGuestMathSymbol(const std::string& name) {
@@ -155,6 +159,14 @@ bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
         name == "ldexpf"
             ? ::ldexpf(cpu.ReadFloat(0), static_cast<int>(cpu.ReadX(1)))
             : ::scalbnf(cpu.ReadFloat(0), static_cast<int>(cpu.ReadX(1))));
+    return true;
+  }
+  if (name == "lrint" || name == "llrint") {
+    cpu.SetReturnValue(static_cast<uint64_t>(::llrint(cpu.ReadDouble(0))));
+    return true;
+  }
+  if (name == "lrintf" || name == "llrintf") {
+    cpu.SetReturnValue(static_cast<uint64_t>(::llrintf(cpu.ReadFloat(0))));
     return true;
   }
   if (error != nullptr) *error = "nativevm: unsupported Guest math symbol";

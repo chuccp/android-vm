@@ -9,6 +9,7 @@ CPP="$ROOT/app/src/main/cpp"
 TARGET_APK="$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk"
 OUT="${TMPDIR:-/tmp}/dexvm_nativevm_tests"
 PAYLOAD="$OUT/libhardened_payload.so"
+SECTIONLESS="$OUT/libhardened_sectionless.so"
 FIXTURE="$OUT/libhardened_fixture.so"
 ADVANCED="$OUT/libhardened_advanced.so"
 IFUNC_PROVIDER="$OUT/libhardened_ifunc_provider.so"
@@ -24,6 +25,7 @@ ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}"
 NDK_CLANG="$(find "$ANDROID_SDK_ROOT/ndk" \
   -path '*/toolchains/llvm/prebuilt/*/bin/clang++' |
   sort -V | tail -1)"
+NDK_OBJCOPY="$(dirname "$NDK_CLANG")/llvm-objcopy"
 if [ -z "$NDK_CLANG" ]; then
   echo "nativevm_tests: Android NDK clang++ not found" >&2
   exit 1
@@ -62,6 +64,7 @@ unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_android_packed.so > "$ANDROID_P
 unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_tls.so > "$TLS_LIBRARY"
 unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_smc.so > "$SMC_LIBRARY"
 unzip -p "$TARGET_APK" lib/arm64-v8a/libhardened_signal.so > "$SIGNAL_LIBRARY"
+"$NDK_OBJCOPY" --strip-sections "$PAYLOAD" "$SECTIONLESS"
 test -s "$PAYLOAD"
 test -s "$FIXTURE"
 test -s "$ADVANCED"
@@ -70,6 +73,7 @@ test -s "$ANDROID_PACKED"
 test -s "$TLS_LIBRARY"
 test -s "$SMC_LIBRARY"
 test -s "$SIGNAL_LIBRARY"
+test -s "$SECTIONLESS"
 
 echo "==== source compliance ===="
 if rg -n '\b(dlopen|dlsym)\s*\(' "$CPP/nativevm"; then
@@ -123,6 +127,14 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/tests/nativevm/a64_extended_smoke.cc" \
   -lm \
   -o "$OUT/a64_extended_smoke"
+
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -I "$CPP" \
+  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/tests/nativevm/sectionless_elf_smoke.cc" \
+  -o "$OUT/sectionless_elf_smoke"
 
 xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
@@ -463,6 +475,9 @@ echo "==== execute extended A64 CPU/FP/SIMD smoke ===="
 
 echo "==== execute payload through guest VM ===="
 "$OUT/a64_payload_smoke" "$PAYLOAD"
+
+echo "==== execute sectionless ELF module ===="
+"$OUT/sectionless_elf_smoke" "$SECTIONLESS" hp_alive_7f
 
 echo "==== guest thread/TLS smoke ===="
 "$OUT/guest_thread_smoke"

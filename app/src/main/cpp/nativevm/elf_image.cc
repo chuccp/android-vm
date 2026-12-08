@@ -22,6 +22,12 @@ constexpr uint32_t kShtGnuVersym = 0x6fffffff;
 
 constexpr int64_t kDtNull = 0;
 constexpr int64_t kDtNeeded = 1;
+constexpr int64_t kDtHash = 4;
+constexpr int64_t kDtGnuHash = 0x6ffffef5;
+constexpr int64_t kDtStrtab = 5;
+constexpr int64_t kDtSymtab = 6;
+constexpr int64_t kDtStrsz = 10;
+constexpr int64_t kDtSyment = 11;
 constexpr int64_t kDtSoname = 14;
 constexpr int64_t kDtRela = 7;
 constexpr int64_t kDtRelaSz = 8;
@@ -165,6 +171,28 @@ struct ParsedElf {
   GuestTlsSegment tls_segment;
 };
 
+bool VaddrToFileOffset(const ParsedElf &parsed,
+                       const std::vector<uint8_t> &data, uint64_t address,
+                       uint64_t size, uint64_t *file_offset) {
+  if (file_offset == nullptr) return false;
+  for (const ProgramHeader &header : parsed.programs) {
+    if (header.type != kPtLoad || address < header.vaddr ||
+        address - header.vaddr > header.filesz ||
+        size > header.filesz - (address - header.vaddr)) {
+      continue;
+    }
+    const uint64_t relative = address - header.vaddr;
+    if (header.offset > data.size() ||
+        relative > data.size() - header.offset ||
+        size > data.size() - header.offset - relative) {
+      return false;
+    }
+    *file_offset = header.offset + relative;
+    return true;
+  }
+  return false;
+}
+
 ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
   ParsedElf parsed;
   if (data.size() < 64 ||
@@ -280,6 +308,118 @@ ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
       std::memcpy(&header.entsize, data.data() + offset + 56,
                   sizeof(header.entsize));
       parsed.sections.push_back(header);
+    }
+  }
+  bool has_dynamic_symbols = false;
+  for (const SectionHeader &section : parsed.sections) {
+    if (section.type == kShtDynsym && section.link < parsed.sections.size()) {
+      has_dynamic_symbols = true;
+      break;
+    }
+  }
+  if (!has_dynamic_symbols && parsed.dynamic_file_offset != 0 &&
+      parsed.dynamic_file_offset + 16 <= data.size()) {
+    uint64_t strings_address = 0;
+    uint64_t strings_size = 0;
+    uint64_t symbols_address = 0;
+    uint64_t symbol_entry_size = 24;
+    uint64_t hash_address = 0;
+    uint64_t gnu_hash_address = 0;
+    for (uint64_t offset = parsed.dynamic_file_offset;
+         offset + 16 <= data.size(); offset += 16) {
+      DynamicEntry entry;
+      std::memcpy(&entry.tag, data.data() + static_cast<size_t>(offset),
+                  sizeof(entry.tag));
+      std::memcpy(&entry.value, data.data() + static_cast<size_t>(offset) + 8,
+                  sizeof(entry.value));
+      if (entry.tag == kDtNull) break;
+      if (entry.tag == kDtStrtab) strings_address = entry.value;
+      if (entry.tag == kDtStrsz) strings_size = entry.value;
+      if (entry.tag == kDtSymtab) symbols_address = entry.value;
+      if (entry.tag == kDtSyment) symbol_entry_size = entry.value;
+      if (entry.tag == kDtHash) hash_address = entry.value;
+      if (entry.tag == kDtGnuHash) gnu_hash_address = entry.value;
+    }
+    uint64_t strings_offset = 0;
+    uint64_t symbols_offset = 0;
+    uint64_t hash_offset = 0;
+    uint64_t symbol_count = 0;
+    if (hash_address != 0) {
+      uint32_t hash_words[2] = {};
+      if (VaddrToFileOffset(parsed, data, hash_address, sizeof(hash_words),
+                            &hash_offset) &&
+          ReadObject(data, static_cast<size_t>(hash_offset), &hash_words)) {
+        symbol_count = hash_words[1];
+      }
+    } else if (gnu_hash_address != 0) {
+      uint32_t gnu_header[4] = {};
+      if (VaddrToFileOffset(parsed, data, gnu_hash_address,
+                            sizeof(gnu_header), &hash_offset) &&
+          ReadObject(data, static_cast<size_t>(hash_offset), &gnu_header) &&
+          gnu_header[0] != 0 && gnu_header[2] != 0 &&
+          gnu_header[0] <= (1u << 20) && gnu_header[2] <= (1u << 20)) {
+        const uint64_t buckets_offset =
+            hash_offset + sizeof(gnu_header) +
+            static_cast<uint64_t>(gnu_header[2]) * sizeof(uint64_t);
+        uint32_t maximum_bucket = 0;
+        bool buckets_valid = true;
+        for (uint32_t index = 0; index < gnu_header[0]; ++index) {
+          uint32_t bucket = 0;
+          if (!ReadObject(data,
+                          static_cast<size_t>(buckets_offset +
+                                              static_cast<uint64_t>(index) * 4),
+                          &bucket)) {
+            buckets_valid = false;
+            break;
+          }
+          maximum_bucket = std::max(maximum_bucket, bucket);
+        }
+        if (buckets_valid) {
+          symbol_count = std::max<uint64_t>(maximum_bucket, gnu_header[1]);
+          if (maximum_bucket >= gnu_header[1]) {
+            uint32_t chain_index = maximum_bucket - gnu_header[1];
+            for (;;) {
+              uint32_t chain = 0;
+              const uint64_t chain_offset =
+                  buckets_offset +
+                  static_cast<uint64_t>(gnu_header[0]) * 4 +
+                  static_cast<uint64_t>(chain_index) * 4;
+              if (!ReadObject(data, static_cast<size_t>(chain_offset), &chain)) {
+                symbol_count = 0;
+                break;
+              }
+              ++symbol_count;
+              if ((chain & 1u) != 0 || symbol_count > (1u << 24)) break;
+              ++chain_index;
+            }
+          }
+        }
+      }
+    }
+    const bool dynamic_table_valid =
+        strings_address != 0 && strings_size != 0 && symbols_address != 0 &&
+        symbol_entry_size >= 24 && symbol_entry_size <= 1024 &&
+        symbol_count != 0 && symbol_count <= (1u << 24) &&
+        symbol_count <= std::numeric_limits<uint64_t>::max() /
+                            symbol_entry_size &&
+        VaddrToFileOffset(parsed, data, strings_address, strings_size,
+                          &strings_offset) &&
+        VaddrToFileOffset(parsed, data, symbols_address,
+                          symbol_count * symbol_entry_size, &symbols_offset);
+    if (dynamic_table_valid) {
+      SectionHeader strings;
+      strings.offset = strings_offset;
+      strings.size = strings_size;
+      parsed.sections.push_back(strings);
+      const uint32_t strings_index =
+          static_cast<uint32_t>(parsed.sections.size() - 1);
+      SectionHeader symbols;
+      symbols.type = kShtDynsym;
+      symbols.offset = symbols_offset;
+      symbols.size = symbol_count * symbol_entry_size;
+      symbols.link = strings_index;
+      symbols.entsize = symbol_entry_size;
+      parsed.sections.push_back(symbols);
     }
   }
   return parsed;

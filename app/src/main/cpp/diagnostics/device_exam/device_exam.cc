@@ -1468,7 +1468,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   // android.content.pm.ApplicationInfo（String 身份/路径面，docs 29.2①；
   // targetSdkVersion = manifest 真实 targetSdk 投影；metaData = <meta-data> 投影槽；
   // flags = manifest 投影位（AOSP ApplicationInfo.FLAG_* 同值））
-  VClass* ai = make("Landroid/content/pm/ApplicationInfo;", object, 144);
+  VClass* ai = make("Landroid/content/pm/ApplicationInfo;", object, 160);
   if (ai != nullptr) {
     AddField(ai, "packageName", "Ljava/lang/String;", 0);
     AddField(ai, "sourceDir", "Ljava/lang/String;", 8);
@@ -1490,6 +1490,8 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     AddField(ai, "processName", "Ljava/lang/String;", 120);
     AddField(ai, "enabled", "Z", 128);
     AddField(ai, "deviceProtectedDataDir", "Ljava/lang/String;", 136);
+    AddField(ai, "nonLocalizedLabel", "Ljava/lang/CharSequence;", 144);
+    AddField(ai, "nonLocalizedDescription", "Ljava/lang/CharSequence;", 152);
     AddIntrinsic(ai, "loadLabel", {"Landroid/content/pm/PackageManager;"},
                  "Ljava/lang/CharSequence;", kPublic, I_LoadLabel);
     AddIntrinsic(ai, "loadIcon", {"Landroid/content/pm/PackageManager;"},

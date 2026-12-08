@@ -857,16 +857,10 @@ struct GuestNativeRuntime::ExternalCallContext {
       set_syscall_error(EINVAL);
       return finish(true);
     }
-    std::string projected;
+    uint64_t virtual_handle = 0;
     if (!plus && mode.rfind("r", 0) == 0 &&
-        ProjectVirtualFile(path, &projected)) {
-      auto file = std::make_unique<GuestFileState>();
-      file->virtual_file = true;
-      file->bytes = std::move(projected);
-      std::lock_guard<std::mutex> lock(file_mutex_);
-      const uint64_t handle = next_file_handle_++;
-      guest_files_[handle] = std::move(file);
-      return finish(set_result(handle));
+        owner.OpenVirtualFile(path, flags, &virtual_handle)) {
+      return finish(set_result(virtual_handle));
     }
     std::string host_path = path;
     if (!process_data_root_.empty()) {
@@ -1265,6 +1259,13 @@ struct GuestNativeRuntime::ExternalCallContext {
             : ::write(file->fd, value.data(), value.size());
     return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
                                   : static_cast<uint64_t>(written)));
+  }
+  if (name == "puts") {
+    std::string output = read_string(cpu.ReadX(0));
+    output.push_back('\n');
+    const ssize_t written = ::write(STDOUT_FILENO, output.data(), output.size());
+    return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
+                                  : 0));
   }
   if (name == "fflush") {
     const uint64_t address = cpu.ReadX(0);
@@ -2200,6 +2201,9 @@ struct GuestNativeRuntime::ExternalCallContext {
   if (name == "random") {
     return finish(set_result(static_cast<uint32_t>(::random())));
   }
+  if (name == "rand") {
+    return finish(set_result(static_cast<uint32_t>(::rand())));
+  }
   if (name == "arc4random") {
     std::random_device entropy;
     return finish(set_result(static_cast<uint32_t>(entropy())));
@@ -2237,6 +2241,19 @@ struct GuestNativeRuntime::ExternalCallContext {
       address_space_.WriteU64(cpu.ReadX(0), static_cast<uint64_t>(value));
     }
     return finish(set_result(static_cast<uint64_t>(value)));
+  }
+  if (name == "usleep") {
+    const uint64_t microseconds = cpu.ReadX(0);
+    if (microseconds > 3600ull * 1000ull * 1000ull) {
+      return finish(set_syscall_error(EINVAL));
+    }
+    const struct timespec delay{
+        static_cast<time_t>(microseconds / 1000000ull),
+        static_cast<long>((microseconds % 1000000ull) * 1000ull)};
+    if (::nanosleep(&delay, nullptr) != 0) {
+      return finish(set_syscall_error(errno));
+    }
+    return finish(set_result(0));
   }
   if (name == "localtime") {
     const time_t value = static_cast<time_t>(cpu.ReadX(0));
@@ -2442,6 +2459,12 @@ struct GuestNativeRuntime::ExternalCallContext {
                                   arguments, true));
   }
   if (name == "open" || name == "__open_2") {
+    uint64_t virtual_handle = 0;
+    if (owner.OpenVirtualFile(read_string(cpu.ReadX(0)),
+                              static_cast<int>(cpu.ReadX(1)),
+                              &virtual_handle)) {
+      return finish(set_result(virtual_handle));
+    }
     GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
                                                 cpu.ReadX(0),
                                                 cpu.ReadX(1),
@@ -2454,6 +2477,17 @@ struct GuestNativeRuntime::ExternalCallContext {
   if (name == "openat" || name == "fstatat" || name == "faccessat" ||
       name == "readlinkat" || name == "mkdirat" || name == "unlinkat" ||
       name == "__getcwd_chk" || name == "__readlinkat_chk") {
+    if (name == "openat") {
+      const std::string path = read_string(cpu.ReadX(1));
+      const int dirfd = static_cast<int32_t>(cpu.ReadX(0));
+      uint64_t virtual_handle = 0;
+      if ((!path.empty() && path[0] == '/') || dirfd == AT_FDCWD) {
+        if (owner.OpenVirtualFile(path, static_cast<int>(cpu.ReadX(2)),
+                                  &virtual_handle)) {
+          return finish(set_result(virtual_handle));
+        }
+      }
+    }
     GuestSyscallDispatcher::Arguments arguments{};
     for (size_t index = 0; index < arguments.size(); ++index) {
       arguments[index] = cpu.ReadX(static_cast<int>(index));
@@ -3426,10 +3460,12 @@ GuestNativeRuntime::GuestNativeRuntime()
       "inotify_add_watch",
       "inotify_rm_watch",
       "random",
+      "rand",
       "arc4random",
       "arc4random_uniform",
       "arc4random_buf",
       "srandom",
+      "usleep",
       "sysconf",
       "sched_yield",
       "pthread_mutex_init",
@@ -3600,7 +3636,8 @@ GuestNativeRuntime::GuestNativeRuntime()
   const char *compatibility_symbols[] = {
       "__assert2",    "__memcpy_chk",
       "__memset_chk", "__readlinkat_chk",
-      "__strcpy_chk", "__strncat_chk",
+      "__strcat_chk", "__strcpy_chk",
+      "__strncat_chk",
       "__strncpy_chk2",
       "__write_chk",  "_exit",
       "exit",         "accept",
@@ -3611,6 +3648,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "epoll_wait",   "eventfd",
       "execv",        "exp",
       "fork",         "fputs",
+      "puts",
       "freelocale",   "frexp",
       "getaddrinfo",  "getc",
       "getpeername",  "getrlimit",
@@ -5182,6 +5220,23 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
     return true;
   }
   return false;
+}
+
+bool GuestNativeRuntime::OpenVirtualFile(const std::string &path, int flags,
+                                         uint64_t *handle) {
+  if (handle == nullptr ||
+      (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) {
+    return false;
+  }
+  std::string bytes;
+  if (!ProjectVirtualFile(path, &bytes)) return false;
+  auto file = std::make_unique<GuestFileState>();
+  file->virtual_file = true;
+  file->bytes = std::move(bytes);
+  std::lock_guard<std::mutex> lock(file_mutex_);
+  *handle = next_file_handle_++;
+  guest_files_[*handle] = std::move(file);
+  return true;
 }
 
 bool GuestNativeRuntime::FindExport(const std::string &name,

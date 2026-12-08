@@ -132,6 +132,7 @@ private:
                                std::string *error);
   bool RebuildGuestEnvironment(std::string *error);
   bool ProjectVirtualFile(const std::string &path, std::string *bytes) const;
+  bool OpenVirtualFile(const std::string &path, int flags, uint64_t *handle);
 
   GuestAddressSpace address_space_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
