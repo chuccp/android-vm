@@ -1935,8 +1935,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        {"I", "I", "I", "I", "I", "I", "Ljava/nio/Buffer;"}, "V", stat,
                        GlesReadPixels);
   }
-  // android.os.SystemClock（uptimeMillis=真实单调时钟；elapsedRealtime=墙钟投影）
-  VClass* sys_clock = MakeClass(linker, &all, "Landroid/os/SystemClock;", object, 0,
+  VClass* sys_clock = MakeClass(linker, &all, "Landroid/os/VmClock;", object, 0,
                                 pub | kAccFinal);
   if (sys_clock != nullptr) {
     AddIntrinsicMethod(sys_clock, "uptimeMillis", {}, "J", stat, SCUptimeMillis);
