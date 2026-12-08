@@ -49,7 +49,6 @@ namespace {
 constexpr uint32_t kPub = 0x1;
 constexpr uint32_t kPriv = 0x2;
 constexpr uint32_t kStatic = 0x8;
-constexpr uint32_t kFinal = 0x10;
 constexpr uint32_t kCtor = 0x10000;
 
 Value NetNoOp(VMState& state, VObject*, const Value*, size_t, bool* ok) {
@@ -107,17 +106,6 @@ void AddIntrinsicMethod(VClass* klass, const char* name, std::vector<std::string
                         const char* return_type, uint32_t access, IntrinsicFn fn) {
   AddMethodSkeleton(klass, name, std::move(param_types), return_type, access);
   klass->direct_methods.back().native_fn = ToIntrinsicSlot(fn);
-}
-
-void AddInstanceField(VClass* klass, const char* name, const char* type, uint32_t offset) {
-  VField f;
-  f.declaring = klass;
-  f.name = name;
-  f.type_descriptor = type;
-  f.access_flags = kPriv;
-  f.offset = offset;
-  f.is_static = false;
-  klass->instance_fields.push_back(std::move(f));
 }
 
 void AddStaticField(VClass* klass, const char* name, const char* type) {
@@ -195,20 +183,6 @@ VObject* Alloc(VMState& state, const char* descriptor) {
   return state.linker->AllocObject(k);
 }
 
-Value MakeIntArray(VMState& state, const std::vector<int32_t>& values) {
-  Value r{};
-  VClass* arr_cls =
-      state.linker->FindArrayClass(state.linker->PrimitiveClass('I'));
-  if (arr_cls == nullptr) return r;
-  VArray* arr = state.linker->AllocArray(arr_cls, static_cast<int32_t>(values.size()));
-  if (arr == nullptr) return r;
-  for (size_t i = 0; i < values.size(); i++) {
-    std::memcpy(arr->data() + i * 8, &values[i], sizeof(int32_t));
-  }
-  r.ref = arr;
-  return r;
-}
-
 VObject* NewNetworkInfo(VMState& state, int32_t type);
 VObject* NewNetwork(VMState& state, int32_t net_id);
 VObject* NewNetworkCapabilities(VMState& state);
@@ -218,156 +192,19 @@ VObject* NewNetworkRequest(VMState& state);
 VObject* NewConnectivityManager(VMState& state);
 
 // ---------------------------------------------------------------------------
-// NetworkInfo / State / DetailedState
+// NetworkInfo host snapshot
 // ---------------------------------------------------------------------------
 
-Value NetworkInfoIsConnected(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.i = 1;
-  return r;
-}
-
-Value NetworkInfoGetType(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.i = GetIntField(self, "mType");
-  return r;
-}
-
-Value NetworkInfoGetSubtype(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.i = GetIntField(self, "mSubtype");
-  return r;
-}
-
-Value NetworkInfoGetStringField(VMState& state, VObject* self, const char* name, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.ref = GetRefField(self, name);
-  return r;
-}
-
-Value NetworkInfoGetTypeName(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  return NetworkInfoGetStringField(state, self, "mTypeName", ok);
-}
-Value NetworkInfoGetSubtypeName(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  return NetworkInfoGetStringField(state, self, "mSubtypeName", ok);
-}
-Value NetworkInfoGetExtraInfo(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  return NetworkInfoGetStringField(state, self, "mExtraInfo", ok);
-}
-Value NetworkInfoGetReason(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  return NetworkInfoGetStringField(state, self, "mReason", ok);
-}
-
-Value NetworkInfoGetState(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  *ok = true;
-  Value r{};
-  r.ref = GetStaticRef(state.linker->FindClass("Landroid/net/NetworkInfo$State;"), "CONNECTED");
-  return r;
-}
-
-Value NetworkInfoGetDetailedState(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  *ok = true;
-  Value r{};
-  r.ref = GetStaticRef(state.linker->FindClass("Landroid/net/NetworkInfo$DetailedState;"),
-                       "CONNECTED");
-  return r;
-}
-
-Value NetworkInfoToString(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  std::string text = "NetworkInfo: type: ";
-  ObjHeader* type_name = GetRefField(self, "mTypeName");
-  text += type_name != nullptr ? static_cast<VString*>(type_name)->ToModifiedUtf8() : "?";
-  text += ", state: CONNECTED/CONNECTED, reason: (unspecified), extra: ";
-  ObjHeader* extra = GetRefField(self, "mExtraInfo");
-  text += extra != nullptr ? static_cast<VString*>(extra)->ToModifiedUtf8() : "";
-  r.ref = NewString(state.linker, text);
-  return r;
-}
-
-Value NetworkInfoInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  *ok = true;
-  int32_t type = n > 0 ? args[0].i : 1;  // TYPE_WIFI
-  SetIntField(self, "mType", type);
-  SetIntField(self, "mSubtype", 0);
-  SetRefField(self, "mTypeName",
-              NewString(state.linker, type == 1 ? "WIFI" : "MOBILE"));
-  SetRefField(self, "mSubtypeName", NewString(state.linker, ""));
-  SetRefField(self, "mExtraInfo", NewString(state.linker, type == 1 ? "wifi" : "mobile"));
-  SetRefField(self, "mReason", NewString(state.linker, "(unspecified)"));
-  return Value{};
-}
-
 VObject* NewNetworkInfo(VMState& state, int32_t type) {
-  VObject* info = Alloc(state, "Landroid/net/NetworkInfo;");
-  if (info == nullptr) return nullptr;
-  SetIntField(info, "mType", type);
-  SetIntField(info, "mSubtype", 0);
-  SetRefField(info, "mTypeName", NewString(state.linker, type == 1 ? "WIFI" : "MOBILE"));
-  SetRefField(info, "mSubtypeName", NewString(state.linker, ""));
-  SetRefField(info, "mExtraInfo", NewString(state.linker, type == 1 ? "wifi" : "mobile"));
-  SetRefField(info, "mReason", NewString(state.linker, "(unspecified)"));
-  return info;
+  bool ok = true;
+  Value arg{};
+  arg.i = type;
+  return NewLibObject(state, "Landroid/net/NetworkInfo;", {"I"}, &arg, 1, &ok);
 }
 
 // ---------------------------------------------------------------------------
 // Network / NetworkCapabilities / LinkProperties / LinkAddress / RouteInfo
 // ---------------------------------------------------------------------------
-
-Value CapHasCapability(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  int32_t cap = n > 0 ? args[0].i : -1;
-  // 宿主在线：INTERNET/NOT_RESTRICTED/NOT_ROAMING/TRUSTED/NOT_VPN/VALIDATED
-  bool has = cap == 12 || cap == 11 || cap == 13 || cap == 14 || cap == 15 || cap == 16;
-  Value r{};
-  r.i = has ? 1 : 0;
-  return r;
-}
-
-Value CapHasTransport(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  int32_t transport = n > 0 ? args[0].i : -1;
-  Value r{};
-  r.i = transport == 1 ? 1 : 0;  // TRANSPORT_WIFI
-  return r;
-}
-
-Value CapGetCapabilities(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  *ok = true;
-  return MakeIntArray(state, {12, 11, 13, 14, 15, 16});
-}
-
-Value CapGetTransportTypes(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  *ok = true;
-  return MakeIntArray(state, {1});
-}
-
-Value CapGetBandwidth(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.i = 100000;
-  return r;
-}
-
-Value CapToString(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  *ok = true;
-  Value r{};
-  r.ref = NewString(state.linker, "NetworkCapabilities[WIFI, INTERNET, VALIDATED]");
-  return r;
-}
 
 VObject* NewNetwork(VMState& state, int32_t net_id) {
   bool ok = true;
@@ -377,54 +214,17 @@ VObject* NewNetwork(VMState& state, int32_t net_id) {
 }
 
 VObject* NewNetworkCapabilities(VMState& state) {
-  return Alloc(state, "Landroid/net/NetworkCapabilities;");
+  bool ok = true;
+  return NewLibObject(state, "Landroid/net/NetworkCapabilities;", {}, nullptr, 0, &ok);
 }
 
 VObject* NewLinkProperties(VMState& state) {
-  return Alloc(state, "Landroid/net/LinkProperties;");
-}
-
-Value LinkGetInterfaceName(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  *ok = true;
-  Value r{};
-  r.ref = NewString(state.linker, "wlan0");
-  return r;
-}
-
-Value LinkGetEmptyArray(VMState& state, VObject*, const Value*, size_t, bool* ok,
-                        const char* element_desc) {
-  *ok = true;
-  Value r{};
-  VClass* elem = state.linker->FindClass(element_desc);
-  if (elem == nullptr) return r;
-  VClass* arr_cls = state.linker->FindArrayClass(elem);
-  if (arr_cls == nullptr) return r;
-  r.ref = state.linker->AllocArray(arr_cls, 0);
-  return r;
-}
-
-Value LinkGetLinkAddresses(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  return LinkGetEmptyArray(state, nullptr, nullptr, 0, ok, "Landroid/net/LinkAddress;");
-}
-Value LinkGetRoutes(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  return LinkGetEmptyArray(state, nullptr, nullptr, 0, ok, "Landroid/net/RouteInfo;");
-}
-Value LinkGetDnsServers(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  return LinkGetEmptyArray(state, nullptr, nullptr, 0, ok, "Ljava/net/InetAddress;");
-}
-Value LinkGetHttpProxy(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  return Value{};
-}
-Value LinkToString(VMState& state, VObject*, const Value*, size_t, bool* ok) {
-  *ok = true;
-  Value r{};
-  r.ref = NewString(state.linker, "LinkProperties {InterfaceName: wlan0}");
-  return r;
+  bool ok = true;
+  return NewLibObject(state, "Landroid/net/LinkProperties;", {}, nullptr, 0, &ok);
 }
 
 // ---------------------------------------------------------------------------
+// ConnectivityManager// ---------------------------------------------------------------------------
 // ConnectivityManager / NetworkRequest / NetworkCallback
 // ---------------------------------------------------------------------------
 
@@ -674,26 +474,7 @@ VObject* NewConnectivityManager(VMState& state) {
   return Alloc(state, "Landroid/net/ConnectivityManager;");
 }
 
-// 枚举类（NetworkInfo$State / $DetailedState）：实例 name 字段 + 静态常量对象。
-void RegisterEnumClass(ClassLinker* linker, std::vector<VClass*>* all, const char* descriptor,
-                       const char* const* names, size_t count) {
-  VClass* object = linker->FindClass("Ljava/lang/Object;");
-  VClass* k = MakeClass(linker, all, descriptor, object, 8, kPub | kFinal);
-  if (k == nullptr) return;
-  AddInstanceField(k, "name", "Ljava/lang/String;", 0);
-  AddMethodSkeleton(k, "<init>", {}, "V", kPriv | kCtor);
-  AddIntrinsicMethod(k, "name", {}, "Ljava/lang/String;", kPub, EnumName);
-  AddIntrinsicMethod(k, "toString", {}, "Ljava/lang/String;", kPub, EnumToString);
-  AddIntrinsicMethod(k, "ordinal", {}, "I", kPub, ReturnMinusOne);
-  for (size_t i = 0; i < count; i++) AddStaticField(k, names[i], descriptor);
-  for (size_t i = 0; i < count; i++) {
-    VObject* value = linker->AllocObject(k);
-    if (value == nullptr) continue;
-    SetRefField(value, "name", NewString(linker, names[i]));
-    linker->heap()->Pin(value);
-    SetStaticRef(k, names[i], reinterpret_cast<ObjHeader*>(value));
-  }
-}
+// ConnectivityManager owns the host snapshot; DTOs are runtime-lib classes.
 
 }  // namespace
 
@@ -707,90 +488,6 @@ void RegisterNetworkBuiltins(ClassLinker* linker, std::vector<VClass*>* all) {
   if (linker == nullptr || all == nullptr) return;
   VClass* object = linker->FindClass("Ljava/lang/Object;");
   if (object == nullptr) return;
-
-  // ---- NetworkInfo ----
-  VClass* network_info =
-      MakeClass(linker, all, "Landroid/net/NetworkInfo;", object, 48, kPub);
-  if (network_info != nullptr) {
-    AddInstanceField(network_info, "mType", "I", 0);
-    AddInstanceField(network_info, "mSubtype", "I", 8);
-    AddInstanceField(network_info, "mTypeName", "Ljava/lang/String;", 16);
-    AddInstanceField(network_info, "mSubtypeName", "Ljava/lang/String;", 24);
-    AddInstanceField(network_info, "mExtraInfo", "Ljava/lang/String;", 32);
-    AddInstanceField(network_info, "mReason", "Ljava/lang/String;", 40);
-    AddIntrinsicMethod(network_info, "<init>", {}, "V", kPub | kCtor, NetworkInfoInit);
-    AddIntrinsicMethod(network_info, "<init>", {"I"}, "V", kPub | kCtor, NetworkInfoInit);
-    AddMethodSkeleton(network_info, "toString", {}, "Ljava/lang/String;", kPub);
-    AddIntrinsicMethod(network_info, "toString", {}, "Ljava/lang/String;", kPub,
-                       NetworkInfoToString);
-    AddIntrinsicMethod(network_info, "isConnected", {}, "Z", kPub, NetworkInfoIsConnected);
-    AddIntrinsicMethod(network_info, "isConnectedOrConnecting", {}, "Z", kPub,
-                       NetworkInfoIsConnected);
-    AddIntrinsicMethod(network_info, "isAvailable", {}, "Z", kPub, NetworkInfoIsConnected);
-    AddIntrinsicMethod(network_info, "isFailover", {}, "Z", kPub, NetZeroInt);
-    AddIntrinsicMethod(network_info, "isRoaming", {}, "Z", kPub, NetZeroInt);
-    AddIntrinsicMethod(network_info, "getType", {}, "I", kPub, NetworkInfoGetType);
-    AddIntrinsicMethod(network_info, "getSubtype", {}, "I", kPub, NetworkInfoGetSubtype);
-    AddIntrinsicMethod(network_info, "getTypeName", {}, "Ljava/lang/String;", kPub,
-                       NetworkInfoGetTypeName);
-    AddIntrinsicMethod(network_info, "getSubtypeName", {}, "Ljava/lang/String;", kPub,
-                       NetworkInfoGetSubtypeName);
-    AddIntrinsicMethod(network_info, "getExtraInfo", {}, "Ljava/lang/String;", kPub,
-                       NetworkInfoGetExtraInfo);
-    AddIntrinsicMethod(network_info, "getReason", {}, "Ljava/lang/String;", kPub,
-                       NetworkInfoGetReason);
-    AddIntrinsicMethod(network_info, "getState", {}, "Landroid/net/NetworkInfo$State;", kPub,
-                       NetworkInfoGetState);
-    AddIntrinsicMethod(network_info, "getDetailedState", {},
-                       "Landroid/net/NetworkInfo$DetailedState;", kPub,
-                       NetworkInfoGetDetailedState);
-  }
-
-  const char* state_names[] = {"CONNECTED", "CONNECTING", "DISCONNECTED",
-                               "DISCONNECTING", "SUSPENDED", "UNKNOWN"};
-  RegisterEnumClass(linker, all, "Landroid/net/NetworkInfo$State;", state_names, 6);
-  const char* detailed_names[] = {"IDLE",          "SCANNING",   "CONNECTING",
-                                  "AUTHENTICATING", "OBTAINING_IPADDR", "CONNECTED",
-                                  "SUSPENDED",     "DISCONNECTING", "DISCONNECTED",
-                                  "FAILED",        "BLOCKED",    "VERIFYING_POOR_LINK",
-                                  "CAPTIVE_PORTAL_CHECK"};
-  RegisterEnumClass(linker, all, "Landroid/net/NetworkInfo$DetailedState;", detailed_names,
-                    13);
-
-  // ---- NetworkCapabilities ----
-  VClass* caps =
-      MakeClass(linker, all, "Landroid/net/NetworkCapabilities;", object, 0, kPub);
-  if (caps != nullptr) {
-    const char* int_consts[] = {"TRANSPORT_CELLULAR", "TRANSPORT_WIFI", "TRANSPORT_BLUETOOTH",
-                                "TRANSPORT_ETHERNET", "TRANSPORT_VPN"};
-    for (size_t i = 0; i < 5; i++) AddStaticField(caps, int_consts[i], "I");
-    for (size_t i = 0; i < 5; i++) SetStaticInt(caps, int_consts[i], static_cast<int32_t>(i));
-    AddIntrinsicMethod(caps, "<init>", {}, "V", kPub | kCtor, NetNoOp);
-    AddIntrinsicMethod(caps, "hasCapability", {"I"}, "Z", kPub, CapHasCapability);
-    AddIntrinsicMethod(caps, "hasTransport", {"I"}, "Z", kPub, CapHasTransport);
-    AddIntrinsicMethod(caps, "getCapabilities", {}, "[I", kPub, CapGetCapabilities);
-    AddIntrinsicMethod(caps, "getTransportTypes", {}, "[I", kPub, CapGetTransportTypes);
-    AddIntrinsicMethod(caps, "getLinkDownstreamBandwidthKbps", {}, "I", kPub, CapGetBandwidth);
-    AddIntrinsicMethod(caps, "getLinkUpstreamBandwidthKbps", {}, "I", kPub, CapGetBandwidth);
-    AddIntrinsicMethod(caps, "toString", {}, "Ljava/lang/String;", kPub, CapToString);
-  }
-
-  // ---- LinkProperties / LinkAddress / RouteInfo ----
-  VClass* link = MakeClass(linker, all, "Landroid/net/LinkProperties;", object, 0, kPub);
-  if (link != nullptr) {
-    AddIntrinsicMethod(link, "<init>", {}, "V", kPub | kCtor, NetNoOp);
-    AddIntrinsicMethod(link, "getInterfaceName", {}, "Ljava/lang/String;", kPub,
-                       LinkGetInterfaceName);
-    AddIntrinsicMethod(link, "getLinkAddresses", {}, "Ljava/util/List;", kPub,
-                       LinkGetLinkAddresses);
-    AddIntrinsicMethod(link, "getRoutes", {}, "Ljava/util/List;", kPub, LinkGetRoutes);
-    AddIntrinsicMethod(link, "getDnsServers", {}, "Ljava/util/List;", kPub, LinkGetDnsServers);
-    AddIntrinsicMethod(link, "getHttpProxy", {}, "Landroid/net/ProxyInfo;", kPub,
-                       LinkGetHttpProxy);
-    AddIntrinsicMethod(link, "toString", {}, "Ljava/lang/String;", kPub, LinkToString);
-  }
-  MakeClass(linker, all, "Landroid/net/LinkAddress;", object, 0, kPub);
-  MakeClass(linker, all, "Landroid/net/RouteInfo;", object, 0, kPub);
 
   // ---- ConnectivityManager + NetworkCallback ----
   VClass* cm =
