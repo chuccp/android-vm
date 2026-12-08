@@ -14,6 +14,7 @@
 #if defined(__ANDROID__)
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <sys/system_properties.h>
 #else
 using EGLBoolean = int;
 using EGLConfig = void*;
@@ -69,6 +70,7 @@ inline void glReadPixels(int, int, int, int, GLenum, GLenum, void*) {}
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -689,9 +691,21 @@ Value ToastSetText(VMState& state, VObject* self, const Value* args, size_t n, b
   return Value{};
 }
 
-Value WebViewLoadData(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
+bool WebViewAcceptsLoad(VMState& state, VObject* self, bool* ok) {
   *ok = true;
+  VField* destroyed =
+      self != nullptr ? FindInstanceField(self->klass, "mDestroyed") : nullptr;
+  if (destroyed == nullptr || GetIField(self, destroyed->offset) == 0) {
+    return true;
+  }
+  state.ThrowNew("Ljava/lang/IllegalStateException;",
+                 "WebView has been destroyed");
+  *ok = false;
+  return false;
+}
+
+Value WebViewLoadData(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  if (!WebViewAcceptsLoad(state, self, ok)) return Value{};
   if (self != nullptr && n > 0) {
     if (VField* f = FindInstanceField(self->klass, "mText")) {
       SetRefField(self, f->offset, args[0].ref);
@@ -702,8 +716,7 @@ Value WebViewLoadData(VMState& state, VObject* self, const Value* args, size_t n
 
 Value WebViewLoadDataWithBaseUrl(VMState& state, VObject* self, const Value* args,
                                  size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
+  if (!WebViewAcceptsLoad(state, self, ok)) return Value{};
   if (self != nullptr && n > 1) {
     if (VField* text = FindInstanceField(self->klass, "mText")) {
       SetRefField(self, text->offset, args[1].ref);
@@ -716,8 +729,7 @@ Value WebViewLoadDataWithBaseUrl(VMState& state, VObject* self, const Value* arg
 }
 
 Value WebViewLoadUrl(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
+  if (!WebViewAcceptsLoad(state, self, ok)) return Value{};
   if (self != nullptr && n > 0) {
     if (VField* f = FindInstanceField(self->klass, "mUrl")) {
       SetRefField(self, f->offset, args[0].ref);
@@ -738,6 +750,157 @@ Value WebViewGetUrl(VMState& state, VObject* self, const Value* args, size_t n, 
     }
   }
   return result;
+}
+
+Value WebViewSetDataDirectorySuffix(VMState& state, VObject* self,
+                                    const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "suffix == null");
+    *ok = false;
+    return Value{};
+  }
+  VClass* webview = state.linker->FindClass("Landroid/webkit/WebView;");
+  VField* suffix = webview != nullptr
+                       ? FindStaticField(webview, "sDataDirectorySuffix")
+                       : nullptr;
+  if (suffix == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (webview->static_storage[suffix->offset].ref != nullptr) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;",
+                   "WebView data directory suffix already set");
+    *ok = false;
+    return Value{};
+  }
+  webview->static_storage[suffix->offset].ref = args[0].ref;
+  return Value{};
+}
+
+Value WebViewDestroy(VMState& state, VObject* self, const Value* args, size_t n,
+                     bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  if (self == nullptr) return Value{};
+  VField* destroyed = FindInstanceField(self->klass, "mDestroyed");
+  if (destroyed == nullptr || GetIField(self, destroyed->offset) != 0) {
+    return Value{};
+  }
+  SetIField(self, destroyed->offset, 1);
+  if (VField* text = FindInstanceField(self->klass, "mText")) {
+    SetRefField(self, text->offset, state.linker->AllocString(std::u16string()));
+  }
+  return Value{};
+}
+
+std::string ReadSystemProperty(const std::string& key) {
+#if defined(__ANDROID__)
+  char value[PROP_VALUE_MAX]{};
+  const int length = __system_property_get(key.c_str(), value);
+  return length > 0 ? std::string(value, static_cast<size_t>(length))
+                    : std::string();
+#else
+  const char* value = std::getenv(key.c_str());
+  return value != nullptr ? value : "";
+#endif
+}
+
+void WriteSystemProperty(const std::string& key, const std::string& value) {
+#if defined(__ANDROID__)
+  __system_property_set(key.c_str(), value.c_str());
+#else
+  ::setenv(key.c_str(), value.c_str(), 1);
+#endif
+}
+
+Value SystemPropertiesGet(VMState& state, VObject* self, const Value* args,
+                          size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) return Value{};
+  const std::string value = ReadSystemProperty(Mutf8Arg(args[0]));
+  if (!value.empty()) {
+    Value result{};
+    result.ref = reinterpret_cast<ObjHeader*>(
+        state.linker->AllocString(std::u16string(value.begin(), value.end())));
+    return result;
+  }
+  Value result{};
+  if (n >= 2) result.ref = args[1].ref;
+  return result;
+}
+
+int64_t SystemPropertyInteger(const Value* args, size_t n, int64_t fallback) {
+  if (n < 1 || args[0].ref == nullptr) return fallback;
+  const std::string value = ReadSystemProperty(Mutf8Arg(args[0]));
+  if (value.empty()) return fallback;
+  char* end = nullptr;
+  errno = 0;
+  const long long parsed = std::strtoll(value.c_str(), &end, 10);
+  if (errno != 0 || end == value.c_str() || *end != '\0') return fallback;
+  return parsed;
+}
+
+Value SystemPropertiesGetInt(VMState& state, VObject* self, const Value* args,
+                             size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  *ok = true;
+  Value result{};
+  result.i = static_cast<int32_t>(
+      SystemPropertyInteger(args, n, n >= 2 ? args[1].i : 0));
+  return result;
+}
+
+Value SystemPropertiesGetLong(VMState& state, VObject* self, const Value* args,
+                              size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  *ok = true;
+  Value result{};
+  result.l = SystemPropertyInteger(args, n, n >= 2 ? args[1].l : 0);
+  return result;
+}
+
+Value SystemPropertiesGetBoolean(VMState& state, VObject* self,
+                                 const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  *ok = true;
+  const int32_t fallback = n >= 2 ? (args[1].i != 0 ? 1 : 0) : 0;
+  if (n < 1 || args[0].ref == nullptr) {
+    Value result{};
+    result.i = fallback;
+    return result;
+  }
+  std::string value = ReadSystemProperty(Mutf8Arg(args[0]));
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char ch) {
+                   return static_cast<char>(std::tolower(ch));
+                 });
+  Value result{};
+  result.i =
+      value == "1" || value == "y" || value == "yes" || value == "true" ||
+              value == "on"
+          ? 1
+          : 0;
+  if (value.empty()) result.i = fallback;
+  return result;
+}
+
+Value SystemPropertiesSet(VMState& state, VObject* self, const Value* args,
+                          size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  *ok = true;
+  if (n >= 2 && args[0].ref != nullptr) {
+    WriteSystemProperty(Mutf8Arg(args[0]),
+                        args[1].ref != nullptr ? Mutf8Arg(args[1]) : "");
+  }
+  return Value{};
 }
 
 Value TextViewGetPaint(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -1555,6 +1718,29 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
 #endif
   }
 
+  VClass* system_properties =
+      MakeClass(linker, &all, "Landroid/os/SystemProperties;", object, 0,
+                kAccPublic | kAccFinal);
+  if (system_properties != nullptr) {
+    AddIntrinsicMethod(system_properties, "get", {"Ljava/lang/String;"},
+                       "Ljava/lang/String;", stat, SystemPropertiesGet);
+    AddIntrinsicMethod(system_properties, "get",
+                       {"Ljava/lang/String;", "Ljava/lang/String;"},
+                       "Ljava/lang/String;", stat, SystemPropertiesGet);
+    AddIntrinsicMethod(system_properties, "getInt",
+                       {"Ljava/lang/String;", "I"}, "I", stat,
+                       SystemPropertiesGetInt);
+    AddIntrinsicMethod(system_properties, "getLong",
+                       {"Ljava/lang/String;", "J"}, "J", stat,
+                       SystemPropertiesGetLong);
+    AddIntrinsicMethod(system_properties, "getBoolean",
+                       {"Ljava/lang/String;", "Z"}, "Z", stat,
+                       SystemPropertiesGetBoolean);
+    AddIntrinsicMethod(system_properties, "set",
+                       {"Ljava/lang/String;", "Ljava/lang/String;"}, "V", stat,
+                       SystemPropertiesSet);
+  }
+
   // ---- android.os 消息循环子系统（M4.3，docs 04 章 14.10 / 10 章 19.1）----
   // 布局与本 TU 顶部 kMsg*/kMq*/kLooper*/kHandler*/kHt* 常量一致。
   // 同步屏障（postSyncBarrier）后置；Message 已池化（recycleUnchecked 收池 /
@@ -1780,6 +1966,8 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
   if (webview != nullptr) {
     AddInstanceField(webview, "mText", "Ljava/lang/CharSequence;", 184);
     AddInstanceField(webview, "mUrl", "Ljava/lang/String;", 192);
+    AddInstanceField(webview, "mDestroyed", "I", 200);
+    AddStaticField(webview, "sDataDirectorySuffix", "Ljava/lang/String;");
     AddStaticField(webview, "sCurrentPackageInfo",
                    "Landroid/content/pm/PackageInfo;");
     AddIntrinsicMethod(webview, "<init>", {"Landroid/content/Context;"}, "V", ctor,
@@ -1802,6 +1990,10 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        WebViewLoadUrl);
     AddIntrinsicMethod(webview, "getUrl", {}, "Ljava/lang/String;", pub,
                        WebViewGetUrl);
+    AddIntrinsicMethod(webview, "setDataDirectorySuffix",
+                       {"Ljava/lang/String;"}, "V", stat,
+                       WebViewSetDataDirectorySuffix);
+    AddIntrinsicMethod(webview, "destroy", {}, "V", pub, WebViewDestroy);
     AddIntrinsicMethod(webview, "getCurrentWebViewPackage", {},
                        "Landroid/content/pm/PackageInfo;", stat,
                        WebViewCurrentPackage);

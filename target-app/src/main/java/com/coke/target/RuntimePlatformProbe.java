@@ -1,0 +1,37 @@
+package com.coke.target;
+
+import android.os.Build;
+
+import java.lang.reflect.Method;
+
+final class RuntimePlatformProbe {
+    private RuntimePlatformProbe() {}
+
+    static void run() {
+        RuntimeCompletionProbe.check("platform.system_properties", () -> {
+            Class<?> type = Class.forName("android.os.SystemProperties");
+            Method get = type.getMethod("get", String.class);
+            Method getWithDefault = type.getMethod("get", String.class, String.class);
+            Method getInt = type.getMethod("getInt", String.class, int.class);
+            Method getBoolean = type.getMethod("getBoolean", String.class, boolean.class);
+
+            String sdk = (String) get.invoke(null, "ro.build.version.sdk");
+            if (!Integer.toString(Build.VERSION.SDK_INT).equals(sdk)) {
+                throw new AssertionError("SDK property=" + sdk);
+            }
+            if (!Integer.valueOf(Build.VERSION.SDK_INT).equals(getInt.invoke(
+                    null, "ro.build.version.sdk", -1))) {
+                throw new AssertionError("integer system property");
+            }
+            String fallback = (String) getWithDefault.invoke(
+                    null, "dexvm.missing.system.property", "fallback");
+            if (!"fallback".equals(fallback)) {
+                throw new AssertionError("default system property");
+            }
+            if (!Boolean.TRUE.equals(getBoolean.invoke(
+                    null, "dexvm.missing.system.property", true))) {
+                throw new AssertionError("boolean system property default");
+            }
+        });
+    }
+}

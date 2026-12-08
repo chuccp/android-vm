@@ -98,9 +98,9 @@
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer；pending 聚合计数让空闲指令边界跳过全局锁 | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
 | ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、handle 依赖闭包 dlsym、RTLD_GLOBAL/LOCAL、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |
-| 平台 NDK 库 | libc/libm/libdl/liblog、jnigraphics BitmapInfo/lock/unlock，以及真实 EGL/GLES 面 | libandroid 和 jnigraphics 其余高级符号仍需扩展 | 部分完成 |
+| 平台 NDK 库 | libc/libm/libdl/liblog、jnigraphics BitmapInfo/lock/unlock，以及真实 EGL/GLES 面；`SystemProperties` 转发宿主平台属性 API | libandroid 和 jnigraphics 其余高级符号仍需扩展 | 部分完成 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
-| Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
+| Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端；WebView data-directory 进程状态与 destroy 后拒绝继续加载 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
 | GLES/EGL | 宿主 EGL display/config/context、pbuffer、shader、readPixels | SurfaceTexture GPU 直连和 fence handoff 仍可扩展 | 已验证 host roundtrip |
 | IME | InputMethodManager/InputConnection/EditorInfo、Guest 状态、宿主 show/hide | 完整 composition/candidate 双向流仍需扩展 | 已验证基础通道 |
 | 系统栏 | Guest Controller 请求驱动宿主 `WindowInsetsController` | 更细粒度 appearance/insets 动画仍需扩展 | 已验证宿主通道 |
@@ -810,6 +810,8 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `ELF-GRAPH-005` | `nativevm/guest_native_search_smoke` | namespace roots 有序解析、缺失诊断、父目录穿越和 symlink 越界拒绝 |
 | `ELF-GRAPH-006` | `nativevm/advanced_load_smoke` | `dlsym(handle)` 搜索递归依赖闭包，`RTLD_GLOBAL` 发布到默认符号作用域 |
 | `PLATFORM-JNIGRAPHICS-001` | `a64.jnigraphics` | Guest native 读取 BitmapInfo、lock 像素、写入 2×2 RGBA 像素，unlock 后 Java Bitmap 可见；解释器和 JIT mode 均通过 |
+| `PLATFORM-SYSPROP-001` | `RuntimePlatformProbe` | `SystemProperties.get/getInt/getBoolean` 读取宿主平台值，缺失键返回调用方默认值 |
+| `UI-WEBVIEW-001` | `RuntimeInputUiProbe` | data-directory suffix 仅允许设置一次；destroy 幂等，销毁后 loadUrl 抛 IllegalStateException |
 | `ELFX-001` | `RuntimeElfProbe.libcxxShared()` | exceptions/RTTI/STL allocator/locale |
 | `GFX-SURFACE-001` | `RuntimeGraphicsProbe.surfaceCanvas()` | CPU Canvas publish、frame callback、resize/release |
 | `GFX-TEXTURE-001` | `RuntimeGraphicsProbe.textureLifecycle()` | attach/detach/recreate/frame timestamp |
@@ -866,7 +868,7 @@ target-app/src/main/cpp/
 当前设备验收结果：
 
 ```text
-runtime completion: pass=56 gap=1 fail=0
+runtime completion: pass=58 gap=1 fail=0
 RUNTIME COMPLETION BASELINE PASS
 ```
 

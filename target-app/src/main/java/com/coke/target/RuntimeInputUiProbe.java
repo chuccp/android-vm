@@ -7,6 +7,7 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.WebView;
 import android.widget.TextView;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -67,6 +68,34 @@ final class RuntimeInputUiProbe {
             manager.hideSoftInputFromWindow(null, 0);
             waitUntil(() -> hostAppliedCount(4) > beforeShow
                     && hostAppliedCount(5) > beforeHide);
+        });
+        RuntimeCompletionProbe.check("ui.webview_lifecycle", () -> {
+            WebView.setDataDirectorySuffix("dexvm-runtime-probe");
+            WebView webView = new WebView(context);
+            webView.loadUrl("https://example.invalid/runtime-probe");
+            if (!"https://example.invalid/runtime-probe".equals(webView.getUrl())) {
+                throw new AssertionError("WebView URL state");
+            }
+            webView.destroy();
+            webView.destroy();
+            boolean destroyedLoadRejected = false;
+            try {
+                webView.loadUrl("about:blank");
+            } catch (IllegalStateException expected) {
+                destroyedLoadRejected = true;
+            }
+            if (!destroyedLoadRejected) {
+                throw new AssertionError("destroyed WebView accepted loadUrl");
+            }
+            boolean duplicateSuffixRejected = false;
+            try {
+                WebView.setDataDirectorySuffix("second-suffix");
+            } catch (IllegalStateException expected) {
+                duplicateSuffixRejected = true;
+            }
+            if (!duplicateSuffixRejected) {
+                throw new AssertionError("duplicate data-directory suffix accepted");
+            }
         });
         RuntimeCompletionProbe.check("ui.accessibility_manager", () -> {
             AccessibilityManager manager = (AccessibilityManager)
