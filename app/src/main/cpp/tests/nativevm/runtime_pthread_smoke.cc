@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,8 @@ int main(int argc, char** argv) {
   pass &= Check(loaded.ok, loaded.ok ? "runtime main thread initialized"
                                      : loaded.error);
   if (!loaded.ok) return 1;
+  runtime.SetProcessIdentity("com.example.nativevm",
+                             "/tmp/dexvm-nativevm-process");
 
   uint64_t create_token = 0;
   uint64_t join_token = 0;
@@ -311,6 +314,75 @@ int main(int argc, char** argv) {
   }
   pass &= Check(identity_ok,
                 "Guest pthread attrs, tid and name flow through A64 thunks");
+
+  const uint64_t procfs_io = runtime.AllocateGuestMemory(0x1000, 16, &error);
+  pass &= Check(procfs_io != 0,
+                procfs_io == 0 ? error : "Guest procfs probe storage allocated");
+  const std::string task_status_path =
+      "/proc/" + std::to_string(::getpid()) + "/task/" +
+      std::to_string(::getpid()) + "/status";
+  const std::string read_mode = "r";
+  uint64_t fopen_token = 0;
+  uint64_t fgets_token = 0;
+  uint64_t fclose_token = 0;
+  pass &= Check(runtime.FindExternalSymbol("fopen", &fopen_token) &&
+                    runtime.FindExternalSymbol("fgets", &fgets_token) &&
+                    runtime.FindExternalSymbol("fclose", &fclose_token),
+                "Guest procfs stdio external tokens found");
+  pass &= Check(
+      space.Write(procfs_io, task_status_path.c_str(),
+                  task_status_path.size() + 1) &&
+          space.Write(procfs_io + 0x100, read_mode.c_str(),
+                      read_mode.size() + 1),
+      "Guest procfs task-status path prepared");
+  std::vector<uint32_t> procfs_code;
+  procfs_code.push_back(0x910003D3u);  // mov x19, x30
+  AppendMovWide(&procfs_code, 20, procfs_io + 0x200);
+  AppendMovWide(&procfs_code, 16, fopen_token);
+  AppendMovWide(&procfs_code, 0, procfs_io);
+  AppendMovWide(&procfs_code, 1, procfs_io + 0x100);
+  procfs_code.push_back(0xD63F0200u);  // blr x16
+  procfs_code.push_back(0xF9000280u);  // str x0, [x20]
+  AppendMovWide(&procfs_code, 16, fgets_token);
+  AppendMovWide(&procfs_code, 0, procfs_io + 0x400);
+  AppendMovSmall(&procfs_code, 1, 768);
+  procfs_code.push_back(0xF9400282u);  // ldr x2, [x20]
+  procfs_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&procfs_code, 17, procfs_io + 0x208);
+  procfs_code.push_back(0xF9000220u);  // str x0, [x17]
+  AppendMovWide(&procfs_code, 16, fclose_token);
+  procfs_code.push_back(0xF9400280u);  // ldr x0, [x20]
+  procfs_code.push_back(0xD63F0200u);  // blr x16
+  procfs_code.push_back(0x9100027Eu);  // mov x30, x19
+  procfs_code.push_back(0xD65F03C0u);  // ret
+  pass &= Check(
+      space.Write(procfs_io + 0x800, procfs_code.data(),
+                  procfs_code.size() * sizeof(uint32_t)),
+      "Guest procfs stdio program prepared");
+  NativeCallResult task_probe =
+      runtime.CallAddress(procfs_io + 0x800, {});
+  uint64_t task_file = 0;
+  uint64_t task_read = 0;
+  space.ReadU64(procfs_io + 0x200, &task_file);
+  space.ReadU64(procfs_io + 0x208, &task_read);
+  pass &= Check(task_probe.ok && task_file != 0 &&
+                    task_file != std::numeric_limits<uint64_t>::max(),
+                task_probe.ok ? "Guest fopen opens its pthread task status"
+                              : task_probe.error);
+  char task_status[512] = {};
+  space.Read(procfs_io + 0x400, task_status, sizeof(task_status) - 1);
+  const std::string task_status_text(task_status);
+  const bool task_status_ok =
+      task_probe.ok && task_read != 0 &&
+      task_status_text.find("Name:\tmain\n") !=
+          std::string::npos;
+  if (!task_status_ok) {
+    std::cerr << "task status: open=" << task_file
+              << " read=" << task_read << " path=" << task_status_path
+              << " text=" << task_status_text << "\n";
+  }
+  pass &= Check(task_status_ok,
+                "Guest /proc/<pid>/task/<tid>/status exposes its own identity");
 
   std::vector<uint32_t> wake_op_code;
   wake_op_code.push_back(0x910003D3u);  // mov x19, x30

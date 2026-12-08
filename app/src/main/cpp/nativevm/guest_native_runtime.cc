@@ -102,8 +102,10 @@ bool ReadHostFile(const std::string &path, std::string *bytes) {
 }
 
 std::string ReplaceStatusIdentity(const std::string &input,
-                                  const std::string &package_name) {
-  const uint32_t pid = static_cast<uint32_t>(::getpid());
+                                  const std::string &package_name,
+                                  uint32_t pid = 0,
+                                  const std::string &thread_name = {}) {
+  if (pid == 0) pid = static_cast<uint32_t>(::getpid());
   const uint32_t uid = static_cast<uint32_t>(::getuid());
   const uint32_t gid = static_cast<uint32_t>(::getgid());
   std::istringstream lines(input);
@@ -111,7 +113,8 @@ std::string ReplaceStatusIdentity(const std::string &input,
   std::string line;
   while (std::getline(lines, line)) {
     if (line.rfind("Name:", 0) == 0) {
-      output << "Name:\t" << package_name << '\n';
+      output << "Name:\t"
+             << (thread_name.empty() ? package_name : thread_name) << '\n';
     } else if (line.rfind("Tgid:", 0) == 0) {
       output << "Tgid:\t" << pid << '\n';
     } else if (line.rfind("Pid:", 0) == 0) {
@@ -129,6 +132,26 @@ std::string ReplaceStatusIdentity(const std::string &input,
     }
   }
   return output.str();
+}
+
+std::string GuestStatusDocument(const std::string &package_name, uint32_t pid = 0,
+                                const std::string &thread_name = {}) {
+  std::string status;
+  if (!ReadHostFile("/proc/self/status", &status)) {
+    const uint32_t process_pid = static_cast<uint32_t>(::getpid());
+    if (pid == 0) pid = process_pid;
+    const uint32_t uid = static_cast<uint32_t>(::getuid());
+    const uint32_t gid = static_cast<uint32_t>(::getgid());
+    std::ostringstream fallback;
+    fallback << "Name:\t" << (thread_name.empty() ? package_name : thread_name)
+             << "\nState:\tS (sleeping)\nTgid:\t" << process_pid
+             << "\nPid:\t" << pid << "\nPPid:\t" << ::getppid()
+             << "\nTracerPid:\t0\nUid:\t" << uid << '\t' << uid << '\t' << uid
+             << '\t' << uid << "\nGid:\t" << gid << '\t' << gid << '\t' << gid
+             << '\t' << gid << '\n';
+    status = fallback.str();
+  }
+  return ReplaceStatusIdentity(status, package_name, pid, thread_name);
 }
 
 bool IsPlatformLibraryDependency(const std::string &name) {
@@ -4945,45 +4968,74 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
   if (bytes == nullptr || process_package_name_.empty())
     return false;
   bytes->clear();
-  if (forked_child_process_ && path.rfind("/proc/", 0) == 0) {
+  const uint32_t current_pid = static_cast<uint32_t>(::getpid());
+  std::string process_suffix;
+  bool current_process_path = false;
+  if (path.rfind("/proc/self/", 0) == 0) {
+    process_suffix = path.substr(std::string("/proc/self/").size());
+    current_process_path = true;
+  } else if (path.rfind("/proc/thread-self/", 0) == 0) {
+    process_suffix = path.substr(std::string("/proc/thread-self/").size());
+    current_process_path = true;
+  } else if (path.rfind("/proc/", 0) == 0) {
     const size_t pid_end = path.find('/', 6);
     if (pid_end != std::string::npos) {
       char *end = nullptr;
       const long pid = std::strtol(path.c_str() + 6, &end, 10);
       if (end == path.c_str() + pid_end &&
-          pid == static_cast<long>(::getppid())) {
-        const std::string suffix = path.substr(pid_end);
-        if (suffix == "/cmdline") {
-          bytes->assign(process_package_name_);
-          bytes->push_back('\0');
-          return true;
-        }
-        if (suffix == "/comm") {
-          *bytes = process_package_name_ + "\n";
-          return true;
-        }
-        if (suffix == "/status") {
-          std::string status;
-          if (!ReadHostFile("/proc/self/status", &status))
-            return false;
-          *bytes = ReplaceStatusIdentity(status, process_package_name_);
-          return true;
-        }
-        if (suffix == "/attr/current") {
-          return ReadHostFile("/proc/self/attr/current", bytes);
-        }
-        if (suffix.rfind("/task/", 0) == 0 && suffix.size() >= 5 &&
-            suffix.compare(suffix.size() - 5, 5, "/comm") == 0) {
-          *bytes = process_package_name_ + "\n";
-          return true;
-        }
-        if (suffix.rfind("/task/", 0) == 0 && suffix.size() >= 7 &&
-            suffix.compare(suffix.size() - 7, 7, "/status") == 0) {
-          std::string status;
-          if (!ReadHostFile("/proc/self/status", &status))
-            return false;
-          *bytes = ReplaceStatusIdentity(status, process_package_name_);
-          return true;
+          (pid == static_cast<long>(current_pid) ||
+           (forked_child_process_ && pid == static_cast<long>(::getppid())))) {
+        process_suffix = path.substr(pid_end);
+        current_process_path = pid == static_cast<long>(current_pid);
+      }
+    }
+  }
+  if (!process_suffix.empty()) {
+    if (process_suffix == "/cmdline") {
+      bytes->assign(process_package_name_);
+      bytes->push_back('\0');
+      return true;
+    }
+    if (process_suffix == "/comm") {
+      *bytes = process_package_name_ + "\n";
+      return true;
+    }
+    if (process_suffix == "/status") {
+      *bytes = GuestStatusDocument(process_package_name_);
+      return true;
+    }
+    if (process_suffix == "/attr/current") {
+      return ReadHostFile("/proc/self/attr/current", bytes);
+    }
+    if (process_suffix.rfind("/task/", 0) == 0) {
+      const size_t tid_start = std::string("/task/").size();
+      const size_t tid_end = process_suffix.find('/', tid_start);
+      if (tid_end != std::string::npos) {
+        char *tid_last = nullptr;
+        const long tid =
+            std::strtol(process_suffix.c_str() + tid_start, &tid_last, 10);
+        if (tid_last == process_suffix.c_str() + tid_end) {
+          GuestThread *thread =
+              current_process_path && threads_
+                  ? threads_->Find(static_cast<uint32_t>(tid))
+                  : nullptr;
+          if (current_process_path && thread == nullptr) return false;
+          const std::string task_suffix = process_suffix.substr(tid_end);
+          if (task_suffix == "/status") {
+            *bytes = GuestStatusDocument(
+                process_package_name_, static_cast<uint32_t>(tid),
+                thread != nullptr ? thread->name() : "");
+            return true;
+          }
+          if (task_suffix == "/comm") {
+            *bytes =
+                (thread != nullptr ? thread->name() : process_package_name_) +
+                "\n";
+            return true;
+          }
+          if (task_suffix == "/attr/current") {
+            return ReadHostFile("/proc/self/attr/current", bytes);
+          }
         }
       }
     }
@@ -4998,10 +5050,7 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
       (path.rfind("/proc/self/task/", 0) == 0 && path.size() >= 7 &&
        path.compare(path.size() - 7, 7, "/status") == 0);
   if (status_path) {
-    std::string status;
-    if (!ReadHostFile("/proc/self/status", &status))
-      return false;
-    *bytes = ReplaceStatusIdentity(status, process_package_name_);
+    *bytes = GuestStatusDocument(process_package_name_);
     return true;
   }
   const bool comm_path =
