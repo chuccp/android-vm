@@ -79,8 +79,8 @@
 - `tools/imported_apk_tests.sh`：target-app 的 UI/native/MCP 主链通过；
 - Native manifest：由 `tools/generate_native_manifests.py` 生成；fixture 14 个
   模块、224 个 unique undefined symbols，当前 fixture 内 unresolved=0；
-- 最新静态需求扫描：`android.*` 引用类 1253 个，已覆盖 620、缺口 633，
-  类覆盖率 49.5%；引用成员 11522 个，缺口 7978，成员名覆盖率 30.8%。
+- 最新静态需求扫描：`android.*` 引用类 1253 个，已覆盖 625、缺口 628，
+  类覆盖率 49.9%；引用成员 11522 个，缺口 7961，成员名覆盖率 30.9%。
 
 这些结果证明主链可用，不代表任意大型 APK 已达到完整兼容。
 
