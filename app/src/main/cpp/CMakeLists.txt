@@ -10,6 +10,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-rtti -fno-exceptions
                     -fvisibility=hidden)
 
+option(DEXVM_CALL_DIAGNOSTICS "Enable bounded guest JNI call diagnostics" OFF)
+if(DEXVM_CALL_DIAGNOSTICS)
+  add_compile_definitions(DEXVM_CALL_DIAGNOSTICS=1)
+endif()
+
 # ART 对齐：设备侧运行时是优化构建（官方 ART 解释器/运行时以 -O2 编译）。
 # Android Gradle 的 Debug 变体默认不给 -O 标志（clang 默认 -O0），switch 解释器
 # 的启动链会被放大数倍；Debug 也强制 -O2（保留 -g 便于栈归因）。

@@ -16,6 +16,13 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
+        externalNativeBuild {
+            cmake {
+                arguments += "-DDEXVM_CALL_DIAGNOSTICS=" +
+                        (providers.gradleProperty("dexvmCallDiagnostics")
+                            .orNull?.toBoolean() == true).toString().uppercase()
+            }
+        }
     }
 
     compileOptions {

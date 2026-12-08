@@ -113,13 +113,14 @@ VClass* DecodeClass(JNIEnvExt* e, jclass clazz) {
 #define DEXVM_CALL_DIAGNOSTICS 0
 #endif
 #if DEXVM_CALL_DIAGNOSTICS
-inline std::string DiagClassDesc(JNIEnvExt* e, jclass clazz) {
-  VClass* k = DecodeClass(e, clazz);
-  return k != nullptr ? k->descriptor : std::string("<null-class>");
-}
 inline std::string DiagObjDesc(JNIEnvExt* e, jobject obj) {
   ObjHeader* h = DecodeObj(e, obj);
   return (h != nullptr && h->klass != nullptr) ? h->klass->descriptor : std::string("<null>");
+}
+inline std::string DiagObjDesc(ObjHeader* obj) {
+  return (obj != nullptr && obj->klass != nullptr)
+             ? obj->klass->descriptor
+             : std::string("<null>");
 }
 inline std::string DiagMethodDesc(const VMethod* m) {
   if (m == nullptr) return "<null-method>";
@@ -1411,16 +1412,45 @@ jobject JniGetObjectField(JNIEnv* env, jobject obj, jfieldID fid) {
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
-  if (slot == nullptr) return nullptr;
-  return EncodeObj(e, reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(LoadSlot(slot))));
+  if (slot == nullptr) {
+#if DEXVM_CALL_DIAGNOSTICS
+    DEXVM_JNI_DIAG("GetObjectField-fail",
+                   DiagObjDesc(e, obj) + " fieldID=" +
+                       (f != nullptr ? f->name : std::string("<invalid>")));
+#endif
+    return nullptr;
+  }
+  ObjHeader* value =
+      reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(LoadSlot(slot)));
+#if DEXVM_CALL_DIAGNOSTICS
+  DEXVM_JNI_DIAG("GetObjectField",
+                 DiagObjDesc(e, obj) + " " +
+                     (f != nullptr ? f->name : std::string("?")) + "=" +
+                     DiagObjDesc(value));
+#endif
+  return EncodeObj(e, value);
 }
 
 void JniSetObjectField(JNIEnv* env, jobject obj, jfieldID fid, jobject value) {
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
-  if (slot == nullptr) return;
-  StoreSlot(slot, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(DecodeObj(e, value))));
+  if (slot == nullptr) {
+#if DEXVM_CALL_DIAGNOSTICS
+    DEXVM_JNI_DIAG("SetObjectField-fail",
+                   DiagObjDesc(e, obj) + " fieldID=" +
+                       (f != nullptr ? f->name : std::string("<invalid>")));
+#endif
+    return;
+  }
+  ObjHeader* decoded = DecodeObj(e, value);
+#if DEXVM_CALL_DIAGNOSTICS
+  DEXVM_JNI_DIAG("SetObjectField",
+                 DiagObjDesc(e, obj) + " " +
+                     (f != nullptr ? f->name : std::string("?")) + "=" +
+                     DiagObjDesc(decoded));
+#endif
+  StoreSlot(slot, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(decoded)));
 }
 
 // 窄类型字段（Boolean/Byte/Char/Short：8 字节槽低半位型，与 Narrow 一致）

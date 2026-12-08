@@ -88,7 +88,13 @@ void NativeDiagEnd(bool entered) {
   if (!entered) return;
   if (g_native_diag_depth > 0) {
     --g_native_diag_depth;
-    if (g_native_diag_depth == 0) g_native_diag_owner.clear();
+    if (g_native_diag_depth == 0) {
+      if (!g_native_ring.empty()) {
+        NativeDiagDumpRing(g_native_diag_owner.c_str());
+        g_native_ring.clear();
+      }
+      g_native_diag_owner.clear();
+    }
   }
 }
 
@@ -999,8 +1005,10 @@ bool NativeManager::InvokeGuestNative(
 #if defined(__ANDROID__)
   auto call_started = std::chrono::steady_clock::now();
 #endif
+  const bool diag_entered = NativeDiagBegin(method);
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args);
+  NativeDiagEnd(diag_entered);
 #if defined(__ANDROID__)
   auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - call_started)
@@ -1019,12 +1027,36 @@ bool NativeManager::InvokeGuestNative(
     if (error != nullptr) *error = guest.error;
     return false;
   }
+#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
+  if (method->declaring != nullptr &&
+      method->declaring->descriptor.rfind("Lcom/bangcle/andjni/", 0) == 0) {
+    __android_log_print(
+        ANDROID_LOG_INFO, "DexVmNativeJni",
+        "result %s type=%s result_ptr=%p raw=0x%llx", method->name.c_str(),
+        method->return_type.c_str(), result,
+        static_cast<unsigned long long>(guest.value));
+  }
+#endif
   if (result != nullptr) {
     const char return_type =
         method->return_type.empty() ? 'V' : method->return_type[0];
     if (return_type == 'L' || return_type == '[') {
+      const jobject returned_handle =
+          reinterpret_cast<jobject>(static_cast<uintptr_t>(guest.value));
       result->ref = DecodeJObject(
-          env, reinterpret_cast<jobject>(static_cast<uintptr_t>(guest.value)));
+          env, returned_handle);
+#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
+      if (method->declaring != nullptr &&
+          method->declaring->descriptor.rfind("Lcom/bangcle/andjni/", 0) == 0) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "DexVmNativeJni",
+            "return %s handle=%p decoded=%s", method->name.c_str(),
+            returned_handle,
+            result->ref != nullptr && result->ref->klass != nullptr
+                ? result->ref->klass->descriptor.c_str()
+                : "<null>");
+      }
+#endif
 #if defined(__ANDROID__)
       if (result->ref == nullptr && env->vmstate != nullptr &&
           env->vmstate->pending_exception != nullptr &&

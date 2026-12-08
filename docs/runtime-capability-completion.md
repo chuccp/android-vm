@@ -99,9 +99,22 @@
 - 当前主要阻断是加固 native 初始化耗时约 107 秒，且其 registry 初始化返回 null，
   使业务 config 初始化进入错误状态；120 秒窗口内未记录到
   `application.onCreate ok` 或 `activity.create`。
+- JNI 诊断已确认 `JniLib.cV` 成功执行 `SetObjectField`：
+  `ZHObjectAllRegistry.registry` 被设为有效 `ConcurrentHashMap`；随后
+  `JniLib.cL` 的原生返回值仍为字面量 `0`。受控 JIT 实验将其执行时间从约
+  10 秒降到约 2.7 秒，但返回值不变，因此该阻断不是字段写入错误或执行超时。
 
 该证据要求下一轮优化落在通用 native/JNI 调用桥、A64 热点执行和加固 common
 initialization 所需的标准 JNI/reflection 行为上，不能通过业务名称分支绕过。
+
+JNI 调用诊断默认关闭，需要时使用：
+
+```text
+./gradlew :app:assembleDebug -PdexvmCallDiagnostics=true
+```
+
+该构建会启用有界环形记录，输出加固 native 的 Get/SetField、
+FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响。
 
 ### 2.3 能力现状矩阵
 
