@@ -17,3 +17,6 @@ captures/
 *.bin
 *.png
 .codex-*
+
+# Local runtime audit notes for third-party apps.
+/docs/*zhihu*.md
