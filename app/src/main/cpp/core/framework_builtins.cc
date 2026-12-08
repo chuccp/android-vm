@@ -3274,31 +3274,15 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
       AddIntrinsicMethod(hscroll, "pageScroll", {"I"}, "Z", pub, ReturnZeroInt);
       AddIntrinsicMethod(hscroll, "getMaxScrollAmount", {}, "I", pub, ReturnZeroInt);
     }
-    // android.widget.Toast（应用提示面：文案入实例，显示空转；宿主无 UI 通道）
-    VClass* toast = MakeClass(linker, &all, "Landroid/widget/Toast;", object, 16, kAccPublic);
-    if (toast != nullptr) {
-      AddInstanceField(toast, "mText", "Ljava/lang/CharSequence;", 0);
-      AddInstanceField(toast, "mDuration", "I", 8);
-      AddStaticField(toast, "LENGTH_SHORT", "I");
-      AddStaticField(toast, "LENGTH_LONG", "I");
-      toast->static_storage[0].i = 0;
-      toast->static_storage[1].i = 1;
-      AddIntrinsicMethod(toast, "<init>", {"Landroid/content/Context;"}, "V", kAccPublic, NoOp);
-      AddIntrinsicMethod(toast, "makeText",
-                         {"Landroid/content/Context;", "Ljava/lang/CharSequence;", "I"},
-                         "Landroid/widget/Toast;", pub | kAccStatic, ToastMakeText);
-      AddIntrinsicMethod(toast, "makeText", {"Landroid/content/Context;", "I", "I"},
-                         "Landroid/widget/Toast;", pub | kAccStatic, ToastMakeTextRes);
-      AddIntrinsicMethod(toast, "show", {}, "V", pub, ToastShow);
-      AddIntrinsicMethod(toast, "cancel", {}, "V", pub, NoOp);
-      AddIntrinsicMethod(toast, "setDuration", {"I"}, "Landroid/widget/Toast;", pub,
-                         ToastSetDuration);
-      AddIntrinsicMethod(toast, "setText", {"Ljava/lang/CharSequence;"}, "V", pub,
-                         ToastSetText);
-      AddIntrinsicMethod(toast, "setGravity", {"I", "I", "I"}, "V", pub, NoOp);
-      AddIntrinsicMethod(toast, "setView", {"Landroid/view/View;"}, "V", pub, NoOp);
-      AddIntrinsicMethod(toast, "getView", {}, "Landroid/view/View;", pub, ReturnNull);
-      AddIntrinsicMethod(toast, "getDuration", {}, "I", pub, ToastGetDuration);
+    VClass* vm_toast =
+        MakeClass(linker, &all, "Landroid/widget/VmToast;", object, 0, pub | kAccFinal);
+    if (vm_toast != nullptr) {
+      AddIntrinsicMethod(vm_toast, "show", {"Landroid/widget/Toast;"}, "V", stat,
+                         [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
+                           return ToastShow(s, n > 0 ? reinterpret_cast<VObject*>(a[0].ref)
+                                                    : nullptr,
+                                            nullptr, 0, ok);
+                         });
     }
     (void)view_group;
     VClass* linear_layout =
