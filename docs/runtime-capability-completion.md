@@ -97,7 +97,7 @@
 | pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试 | 取消/析构仍有扩展边界需继续压测 | 已验证主链 |
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
-| ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、平台库分类、缺失链诊断、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |
+| ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、handle 依赖闭包 dlsym、RTLD_GLOBAL/LOCAL、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |
 | 平台 NDK 库 | libc/libm/libdl/liblog 与真实 EGL/GLES 面 | libandroid/jnigraphics 的完整符号矩阵仍需扩展 | 部分完成 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
 | Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
@@ -471,6 +471,9 @@ contract adapters
 - `NativeManager` 支持有序 native namespace roots；路径 canonicalize 后必须仍在
   配置根内，父目录穿越和 symlink 越界会确定失败。进程数据目录默认登记
   `nativeLibDir`，同时保留 class-loader allocator 冲突检查。
+- `dlsym(handle, name)` 按模块自身及递归 `DT_NEEDED` 闭包查找；
+  `RTLD_GLOBAL` 将同一闭包发布到默认 `dlsym` 作用域，`RTLD_LOCAL` 新加载模块
+  默认不进入全局集合。
 - `native_manager` 对 Guest AArch64 ELF 使用自研 native backend；宿主
   `dlopen` 只用于非 Guest native 路径。
 - native manifest 已能审计 fixture 的 needed symbols，但覆盖库集合有限。
@@ -795,6 +798,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `ELF-GRAPH-003` | `nativevm/advanced_load_smoke` | provider 以重命名路径加载后，advanced 的 `DT_NEEDED` 仍按 `DT_SONAME` 去重，不重复解析 |
 | `ELF-GRAPH-004` | `nativevm/advanced_load_smoke` | A↔B 互相依赖模块先加载全图，再统一解析延迟 JUMP_SLOT，跨模块调用链返回正确结果 |
 | `ELF-GRAPH-005` | `nativevm/guest_native_search_smoke` | namespace roots 有序解析、缺失诊断、父目录穿越和 symlink 越界拒绝 |
+| `ELF-GRAPH-006` | `nativevm/advanced_load_smoke` | `dlsym(handle)` 搜索递归依赖闭包，`RTLD_GLOBAL` 发布到默认符号作用域 |
 | `ELFX-001` | `RuntimeElfProbe.libcxxShared()` | exceptions/RTTI/STL allocator/locale |
 | `GFX-SURFACE-001` | `RuntimeGraphicsProbe.surfaceCanvas()` | CPU Canvas publish、frame callback、resize/release |
 | `GFX-TEXTURE-001` | `RuntimeGraphicsProbe.textureLifecycle()` | attach/detach/recreate/frame timestamp |

@@ -3846,6 +3846,7 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t> &elf,
   for (const auto &symbol : image->symbols()) {
     exports_[symbol.first] = symbol.second;
   }
+  dl_global_modules_.insert(image->base());
   modules_.push_back(std::move(image));
   next_module_generation_ =
       generation == std::numeric_limits<uint32_t>::max() ? 0 : generation + 1;
@@ -4104,8 +4105,39 @@ bool GuestNativeRuntime::CurrentGuestThreadAttached() const {
   return thread == nullptr || thread->jni_attached();
 }
 
+std::vector<uint64_t> GuestNativeRuntime::DlopenModuleScope(
+    uint64_t root_base) const {
+  std::vector<uint64_t> scope;
+  std::set<uint64_t> visited;
+  std::deque<uint64_t> pending;
+  if (root_base != 0) pending.push_back(root_base);
+  while (!pending.empty()) {
+    const uint64_t base = pending.front();
+    pending.pop_front();
+    if (!visited.insert(base).second) continue;
+    const auto module = std::find_if(
+        modules_.begin(), modules_.end(),
+        [&](const auto &candidate) { return candidate->base() == base; });
+    if (module == modules_.end()) continue;
+    scope.push_back(base);
+    for (const std::string &needed : (*module)->needed()) {
+      if (IsPlatformLibraryDependency(needed)) continue;
+      const auto dependency =
+          std::find_if(modules_.begin(), modules_.end(),
+                       [&](const auto &candidate) {
+                         return candidate->soname() == needed ||
+                                GuestPathMatches(candidate->guest_path(), needed);
+                       });
+      if (dependency != modules_.end()) {
+        pending.push_back((*dependency)->base());
+      }
+    }
+  }
+  return scope;
+}
+
 uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
-  (void)flags;
+  constexpr int kRtldGlobal = 0x100;
   dl_error_ = 0;
   const std::string path = path_address == 0 ? std::string() : [&] {
     const uint64_t length = GuestCStringLength(path_address);
@@ -4120,8 +4152,18 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
   auto existing_handle = dl_handles_.find(path);
   if (existing_handle != dl_handles_.end()) {
     dl_handle_refs_[existing_handle->second]++;
+    if ((flags & kRtldGlobal) != 0) {
+      auto module = dl_handle_modules_.find(existing_handle->second);
+      if (module != dl_handle_modules_.end()) {
+        for (uint64_t base : DlopenModuleScope(module->second)) {
+          dl_global_modules_.insert(base);
+        }
+      }
+    }
     return existing_handle->second;
   }
+  std::set<uint64_t> bases_before_load;
+  for (const auto &module : modules_) bases_before_load.insert(module->base());
   bool loaded_by_dlopen = false;
   auto loaded =
       std::find_if(modules_.begin(), modules_.end(), [&](const auto &module) {
@@ -4189,6 +4231,14 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
   dl_handles_[path] = handle;
   dl_handle_modules_[handle] = (*loaded)->base();
   dl_handle_refs_[handle] = 1;
+  const std::vector<uint64_t> scope = DlopenModuleScope((*loaded)->base());
+  for (uint64_t base : scope) {
+    if ((flags & kRtldGlobal) != 0) {
+      dl_global_modules_.insert(base);
+    } else if (bases_before_load.find(base) == bases_before_load.end()) {
+      dl_global_modules_.erase(base);
+    }
+  }
   if (loaded_by_dlopen)
     dl_owned_modules_.insert((*loaded)->base());
   return handle;
@@ -4214,18 +4264,22 @@ uint64_t GuestNativeRuntime::ResolveDlsym(uint64_t handle,
           AllocateGuestString("nativevm: invalid Guest dlopen handle", nullptr);
       return 0;
     }
-    for (const auto &module : modules_) {
-      if (module->base() != module_base)
-        continue;
-      GuestSymbol symbol = module->FindSymbol(name);
-      if (symbol.address != 0)
-        return symbol.address;
-      break;
+    for (uint64_t base : DlopenModuleScope(module_base)) {
+      for (const auto &module : modules_) {
+        if (module->base() != base) continue;
+        GuestSymbol symbol = module->FindSymbol(name);
+        if (symbol.address != 0) return symbol.address;
+        break;
+      }
     }
   } else {
-    GuestSymbol symbol;
-    if (FindExport(name, &symbol))
-      return symbol.address;
+    for (const auto &module : modules_) {
+      if (dl_global_modules_.find(module->base()) == dl_global_modules_.end()) {
+        continue;
+      }
+      GuestSymbol symbol = module->FindSymbol(name);
+      if (symbol.address != 0) return symbol.address;
+    }
   }
   uint64_t external = 0;
   if (FindExternalSymbol(name, &external))
@@ -4252,6 +4306,7 @@ int GuestNativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu &cpu,
     return 0;
   const uint64_t module_base = module->second;
   const bool owned = dl_owned_modules_.erase(module_base) != 0;
+  dl_global_modules_.erase(module_base);
   dl_handle_modules_.erase(module);
   dl_handle_refs_.erase(reference);
   for (auto it = dl_handles_.begin(); it != dl_handles_.end();) {

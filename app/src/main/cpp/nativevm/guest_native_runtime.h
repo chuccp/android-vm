@@ -121,6 +121,7 @@ private:
   uint64_t ResolveDlopen(uint64_t path_address, int flags);
   uint64_t ResolveDlsym(uint64_t handle, uint64_t name_address);
   int ResolveDlclose(uint64_t handle, A64Cpu &cpu, std::string *error);
+  std::vector<uint64_t> DlopenModuleScope(uint64_t root_base) const;
   bool UnloadGuestLibrary(uint64_t module_base, std::string *error);
   int64_t ResolveDlIterate(uint64_t callback, uint64_t data, A64Cpu &cpu,
                            std::string *error);
@@ -157,6 +158,7 @@ private:
   std::map<uint64_t, uint64_t> dl_handle_modules_;
   std::map<uint64_t, size_t> dl_handle_refs_;
   std::set<uint64_t> dl_owned_modules_;
+  std::set<uint64_t> dl_global_modules_;
   std::map<uint64_t, uint64_t> dl_phdr_infos_;
   std::map<uint64_t, GuestTlsdescRelocation> tlsdesc_entries_;
   std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>>

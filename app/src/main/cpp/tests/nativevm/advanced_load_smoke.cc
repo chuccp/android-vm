@@ -168,6 +168,107 @@ int main(int argc, char** argv) {
       runtime.CallExport("GuestModuleFinalizerCount", {});
   pass &= Check(finalizer_after.ok && finalizer_after.value == 2,
                 "Guest dlclose runs fini_array and __cxa_atexit destructors");
+
+  GuestNativeRuntime scope_runtime;
+  scope_runtime.SetGuestLibraryResolver(
+      [&](const std::string& name, std::vector<uint8_t>* bytes,
+          std::string* load_error) {
+        if (name == "libhardened_advanced.so") {
+          *bytes = elf;
+          return true;
+        }
+        if (name == "libhardened_ifunc_provider.so") {
+          *bytes = provider;
+          return true;
+        }
+        if (load_error != nullptr) {
+          *load_error = "unexpected scoped dependency " + name;
+        }
+        return false;
+      });
+  scope_runtime.PrepareJniShell(&error);
+  uint64_t scoped_dlopen_token = 0;
+  uint64_t scoped_dlsym_token = 0;
+  scope_runtime.FindExternalSymbol("dlopen", &scoped_dlopen_token);
+  scope_runtime.FindExternalSymbol("dlsym", &scoped_dlsym_token);
+  const uint64_t scope_arena =
+      scope_runtime.AllocateGuestMemory(0x1000, 16, &error);
+  const uint64_t scoped_path = scope_arena + 0x100;
+  const uint64_t scoped_symbol_name = scope_arena + 0x180;
+  const uint64_t scoped_symbol_result = scope_arena + 0x220;
+  const std::string scoped_library = "libhardened_advanced.so";
+  const std::string scoped_symbol = "ExternalIfuncImplementation";
+  scope_runtime.address_space().Write(scoped_path, scoped_library.c_str(),
+                                      scoped_library.size() + 1);
+  scope_runtime.address_space().Write(scoped_symbol_name,
+                                      scoped_symbol.c_str(),
+                                      scoped_symbol.size() + 1);
+  std::vector<uint32_t> scoped_code;
+  scoped_code.push_back(0xAA1E03F3u);  // mov x19, x30
+  mov_wide(&scoped_code, 16, scoped_dlopen_token);
+  mov_wide(&scoped_code, 0, scoped_path);
+  scoped_code.push_back(0xD2800041u);  // mov x1, RTLD_NOW
+  scoped_code.push_back(0xD63F0200u);  // blr x16
+  scoped_code.push_back(0xAA0003E9u);  // mov x9, x0
+  mov_wide(&scoped_code, 16, scoped_dlsym_token);
+  scoped_code.push_back(0xAA0903E0u);  // mov x0, x9
+  mov_wide(&scoped_code, 1, scoped_symbol_name);
+  scoped_code.push_back(0xD63F0200u);  // blr x16
+  mov_wide(&scoped_code, 9, scoped_symbol_result);
+  scoped_code.push_back(0xF9000120u);  // str x0, [x9]
+  scoped_code.push_back(0xAA1303FEu);  // mov x30, x19
+  scoped_code.push_back(0xD65F03C0u);
+  const uint64_t scoped_program = scope_arena + 0x400;
+  scope_runtime.address_space().Write(
+      scoped_program, scoped_code.data(),
+      scoped_code.size() * sizeof(uint32_t));
+  NativeCallResult scoped_call = scope_runtime.CallAddress(scoped_program, {});
+  uint64_t scoped_symbol_address = 0;
+  scope_runtime.address_space().ReadU64(scoped_symbol_result,
+                                        &scoped_symbol_address);
+  GuestSymbol provider_symbol;
+  const bool provider_symbol_found =
+      scope_runtime.FindExport(scoped_symbol, &provider_symbol);
+  const bool scoped_symbol_ok =
+      scoped_call.ok && provider_symbol_found &&
+      scoped_symbol_address == provider_symbol.address;
+  if (!scoped_symbol_ok) {
+    std::cerr << "scoped dlsym: call_ok=" << scoped_call.ok
+              << " value=" << scoped_call.value
+              << " symbol=0x" << std::hex << scoped_symbol_address
+              << " expected=0x" << provider_symbol.address << std::dec
+              << " error=" << scoped_call.error << "\n";
+  }
+  pass &= Check(scoped_symbol_ok,
+                "dlsym(handle) searches the dlopen dependency closure");
+
+  const uint64_t global_symbol_result = scope_arena + 0x228;
+  std::vector<uint32_t> global_code;
+  global_code.push_back(0xAA1E03F3u);  // mov x19, x30
+  mov_wide(&global_code, 16, scoped_dlopen_token);
+  mov_wide(&global_code, 0, scoped_path);
+  mov_wide(&global_code, 1, 0x102);  // RTLD_NOW | RTLD_GLOBAL
+  global_code.push_back(0xD63F0200u);
+  mov_wide(&global_code, 16, scoped_dlsym_token);
+  mov_wide(&global_code, 0, 0);
+  mov_wide(&global_code, 1, scoped_symbol_name);
+  global_code.push_back(0xD63F0200u);
+  mov_wide(&global_code, 9, global_symbol_result);
+  global_code.push_back(0xF9000120u);
+  global_code.push_back(0xAA1303FEu);  // mov x30, x19
+  global_code.push_back(0xD65F03C0u);
+  const uint64_t global_program = scope_arena + 0x600;
+  scope_runtime.address_space().Write(
+      global_program, global_code.data(),
+      global_code.size() * sizeof(uint32_t));
+  NativeCallResult global_call =
+      scope_runtime.CallAddress(global_program, {});
+  uint64_t global_symbol_address = 0;
+  scope_runtime.address_space().ReadU64(global_symbol_result,
+                                        &global_symbol_address);
+  pass &= Check(global_call.ok &&
+                    global_symbol_address == provider_symbol.address,
+                "RTLD_GLOBAL publishes the dependency closure to default dlsym");
   std::string unload_error;
   pass &= Check(runtime.UnloadGuestModule(loaded.module_base, &unload_error),
                 unload_error.empty()
