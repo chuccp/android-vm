@@ -44,6 +44,7 @@ public class Notification implements Parcelable {
     public boolean vibrateSet;
     public long[] vibrate;
     public boolean silent;
+    public Action[] actions;
     /** 渠道 id（AOSP Notification.mChannelId 公开投影；宿主通知桥消费）。 */
     public String channelId;
 
@@ -114,6 +115,11 @@ public class Notification implements Parcelable {
         public CharSequence title;
         public PendingIntent actionIntent;
         public Bundle extras;
+        private Icon mIcon;
+        private boolean mAllowGeneratedReplies;
+        private boolean mShowsUserInterface = true;
+        private int mSemanticAction;
+        private RemoteInput[] mRemoteInputs;
 
         public Action() {
         }
@@ -124,6 +130,55 @@ public class Notification implements Parcelable {
             this.actionIntent = intent;
         }
 
+        private Action(Builder builder) {
+            icon = builder.mIconResId;
+            mIcon = builder.mIcon;
+            title = builder.mTitle;
+            actionIntent = builder.mIntent;
+            extras = builder.mExtras;
+            mAllowGeneratedReplies = builder.mAllowGeneratedReplies;
+            mShowsUserInterface = builder.mShowsUserInterface;
+            mSemanticAction = builder.mSemanticAction;
+            mRemoteInputs = builder.mRemoteInputs == null
+                    ? null : builder.mRemoteInputs.clone();
+        }
+
+        public Icon getIcon() {
+            return mIcon;
+        }
+
+        public CharSequence getTitle() {
+            return title;
+        }
+
+        public PendingIntent getActionIntent() {
+            return actionIntent;
+        }
+
+        public Bundle getExtras() {
+            return extras;
+        }
+
+        public boolean getAllowGeneratedReplies() {
+            return mAllowGeneratedReplies;
+        }
+
+        public boolean getShowsUserInterface() {
+            return mShowsUserInterface;
+        }
+
+        public int getSemanticAction() {
+            return mSemanticAction;
+        }
+
+        public RemoteInput[] getRemoteInputs() {
+            return mRemoteInputs == null ? null : mRemoteInputs.clone();
+        }
+
+        public Action clone() {
+            return new Builder(this).build();
+        }
+
         @Override
         public int describeContents() {
             return 0;
@@ -131,6 +186,91 @@ public class Notification implements Parcelable {
 
         @Override
         public void writeToParcel(Parcel out, int flags) {
+        }
+
+        public static final class Builder {
+            private int mIconResId;
+            private Icon mIcon;
+            private CharSequence mTitle;
+            private PendingIntent mIntent;
+            private Bundle mExtras;
+            private boolean mAllowGeneratedReplies;
+            private boolean mShowsUserInterface = true;
+            private int mSemanticAction;
+            private RemoteInput[] mRemoteInputs;
+
+            public Builder(int icon, CharSequence title,
+                           PendingIntent intent) {
+                mIconResId = icon;
+                mTitle = title;
+                mIntent = intent;
+            }
+
+            public Builder(Icon icon, CharSequence title,
+                           PendingIntent intent) {
+                mIcon = icon;
+                mTitle = title;
+                mIntent = intent;
+            }
+
+            public Builder(Action action) {
+                if (action == null) return;
+                mIconResId = action.icon;
+                mIcon = action.mIcon;
+                mTitle = action.title;
+                mIntent = action.actionIntent;
+                mExtras = action.extras;
+                mAllowGeneratedReplies = action.mAllowGeneratedReplies;
+                mShowsUserInterface = action.mShowsUserInterface;
+                mSemanticAction = action.mSemanticAction;
+                mRemoteInputs = action.getRemoteInputs();
+            }
+
+            public Builder addExtras(Bundle extras) {
+                if (extras != null) {
+                    if (mExtras == null) mExtras = new Bundle();
+                    mExtras.putAll(extras);
+                }
+                return this;
+            }
+
+            public Bundle getExtras() {
+                if (mExtras == null) mExtras = new Bundle();
+                return mExtras;
+            }
+
+            public Builder addRemoteInput(RemoteInput remoteInput) {
+                if (remoteInput == null) {
+                    throw new IllegalArgumentException("remoteInput is null");
+                }
+                int count = mRemoteInputs == null ? 0 : mRemoteInputs.length;
+                RemoteInput[] expanded = new RemoteInput[count + 1];
+                if (count > 0) {
+                    System.arraycopy(mRemoteInputs, 0, expanded, 0, count);
+                }
+                expanded[count] = remoteInput;
+                mRemoteInputs = expanded;
+                return this;
+            }
+
+            public Builder setAllowGeneratedReplies(boolean allow) {
+                mAllowGeneratedReplies = allow;
+                return this;
+            }
+
+            public Builder setShowsUserInterface(boolean shows) {
+                mShowsUserInterface = shows;
+                return this;
+            }
+
+            public Builder setSemanticAction(int semanticAction) {
+                mSemanticAction = semanticAction;
+                return this;
+            }
+
+            public Action build() {
+                return new Action(this);
+            }
         }
     }
 
@@ -257,12 +397,123 @@ public class Notification implements Parcelable {
         public Notification build() {
             return this.mBuilder != null ? this.mBuilder.build() : new Notification();
         }
+
+        void applyTo(Notification notification) {}
+    }
+
+    /** Conversation style with ordered person-tagged messages. */
+    public static class MessagingStyle extends Style {
+        private final Person mUser;
+        private final java.util.ArrayList<Message> mMessages =
+                new java.util.ArrayList<Message>();
+        private CharSequence mConversationTitle;
+        private boolean mGroupConversation;
+
+        public MessagingStyle(Person user) {
+            if (user == null) throw new IllegalArgumentException("user is null");
+            mUser = user;
+        }
+
+        public MessagingStyle(CharSequence userDisplayName) {
+            this(new Person.Builder().setName(userDisplayName).build());
+        }
+
+        public Person getUser() {
+            return mUser;
+        }
+
+        public MessagingStyle setConversationTitle(CharSequence title) {
+            mConversationTitle = title;
+            return this;
+        }
+
+        public CharSequence getConversationTitle() {
+            return mConversationTitle;
+        }
+
+        public MessagingStyle setGroupConversation(boolean group) {
+            mGroupConversation = group;
+            return this;
+        }
+
+        public boolean isGroupConversation() {
+            return mGroupConversation;
+        }
+
+        public MessagingStyle addMessage(CharSequence text, long timestamp,
+                                         Person sender) {
+            mMessages.add(new Message(text, timestamp, sender));
+            return this;
+        }
+
+        public MessagingStyle addMessage(CharSequence text, long timestamp) {
+            return addMessage(text, timestamp, null);
+        }
+
+        public MessagingStyle addMessage(Message message) {
+            if (message == null) throw new IllegalArgumentException("message is null");
+            mMessages.add(message);
+            return this;
+        }
+
+        public java.util.List<Message> getMessages() {
+            return new java.util.ArrayList<Message>(mMessages);
+        }
+
+        @Override
+        void applyTo(Notification notification) {
+            notification.contentTitle = mConversationTitle != null
+                    ? mConversationTitle : mUser.getName();
+            if (!mMessages.isEmpty()) {
+                notification.contentText =
+                        mMessages.get(mMessages.size() - 1).getText();
+            }
+        }
+
+        public static final class Message {
+            private final CharSequence mText;
+            private final long mTimestamp;
+            private final Person mSender;
+            private final Bundle mExtras;
+
+            public Message(CharSequence text, long timestamp, Person sender) {
+                this(text, timestamp, sender, null);
+            }
+
+            public Message(CharSequence text, long timestamp, Person sender,
+                           Bundle extras) {
+                if (text == null) throw new IllegalArgumentException("text is null");
+                mText = text;
+                mTimestamp = timestamp;
+                mSender = sender;
+                mExtras = extras;
+            }
+
+            public CharSequence getText() {
+                return mText;
+            }
+
+            public long getTimestamp() {
+                return mTimestamp;
+            }
+
+            public Person getSenderPerson() {
+                return mSender;
+            }
+
+            public Bundle getExtras() {
+                return mExtras;
+            }
+        }
     }
 
     /** 构建器（AOSP Notification.Builder）。 */
     public static class Builder {
         private final Context mContext;
         private final Notification mN = new Notification();
+        private final java.util.ArrayList<Action> mActions =
+                new java.util.ArrayList<Action>();
+        private Style mStyle;
         private int mDefaults;
 
         public Builder(Context context) {
@@ -400,15 +651,17 @@ public class Notification implements Parcelable {
         }
 
         public Builder addAction(int icon, CharSequence title, PendingIntent intent) {
-            return this;
+            return addAction(new Action(icon, title, intent));
         }
 
         public Builder addAction(Notification.Action action) {
+            if (action != null) mActions.add(action);
             return this;
         }
 
         public Builder setStyle(Style style) {
             if (style != null) style.setBuilder(this);
+            mStyle = style;
             return this;
         }
 
@@ -430,11 +683,14 @@ public class Notification implements Parcelable {
         }
 
         public Notification build() {
+            mN.actions = mActions.isEmpty()
+                    ? null : mActions.toArray(new Action[mActions.size()]);
+            if (mStyle != null) mStyle.applyTo(mN);
             return this.mN;
         }
 
         public Notification getNotification() {
-            return this.mN;
+            return build();
         }
     }
 }

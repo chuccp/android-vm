@@ -1,6 +1,11 @@
 package com.coke.target;
 
 import android.content.Context;
+import android.content.Intent;
+import android.app.Notification;
+import android.app.Person;
+import android.app.RemoteInput;
+import android.os.Bundle;
 import android.os.Build;
 import android.media.MediaDescription;
 import android.media.MediaMetadata;
@@ -190,6 +195,83 @@ final class RuntimePlatformProbe {
                 throw new AssertionError("media session/controller state");
             }
             session.release();
+        });
+        RuntimeCompletionProbe.check("platform.notification_actions", () -> {
+            RemoteInput input = new RemoteInput.Builder("reply")
+                    .setLabel("Reply")
+                    .setChoices(new CharSequence[]{"Yes", "No"})
+                    .setAllowFreeFormInput(true)
+                    .setAllowDataType("text/plain", true)
+                    .build();
+            Intent resultIntent = new Intent();
+            Bundle results = new Bundle();
+            results.putCharSequence("reply", "Yes");
+            RemoteInput.addResultsToIntent(new RemoteInput[]{input},
+                    resultIntent, results);
+            RemoteInput.setResultsSource(
+                    resultIntent, RemoteInput.SOURCE_CHOICE);
+            Bundle restored = RemoteInput.getResultsFromIntent(resultIntent);
+            if (restored == null || !"Yes".equals(
+                    restored.getCharSequence("reply").toString()) ||
+                    RemoteInput.getResultsSource(resultIntent) !=
+                            RemoteInput.SOURCE_CHOICE) {
+                throw new AssertionError("remote input results");
+            }
+
+            Person sender = new Person.Builder()
+                    .setName("Alice")
+                    .setKey("alice")
+                    .setImportant(true)
+                    .build();
+            Person user = new Person.Builder()
+                    .setName("Me")
+                    .setKey("me")
+                    .build();
+            Notification.Action action = new Notification.Action.Builder(
+                    android.graphics.drawable.Icon.createWithContentUri(
+                            "content://probe/icon"),
+                    "Reply", null)
+                    .addRemoteInput(input)
+                    .setAllowGeneratedReplies(true)
+                    .build();
+            Notification.MessagingStyle style =
+                    new Notification.MessagingStyle(user)
+                            .setConversationTitle("Conversation")
+                            .setGroupConversation(true)
+                            .addMessage("Hello", 1L, sender)
+                            .addMessage("Latest", 2L, sender);
+            Notification notification = new Notification.Builder(
+                    context, "messages")
+                    .setStyle(style)
+                    .addAction(action)
+                    .build();
+            String appliedTitle;
+            String appliedText;
+            try {
+                java.lang.reflect.Field titleField =
+                        Notification.class.getDeclaredField("contentTitle");
+                java.lang.reflect.Field textField =
+                        Notification.class.getDeclaredField("contentText");
+                titleField.setAccessible(true);
+                textField.setAccessible(true);
+                appliedTitle = titleField.get(notification).toString();
+                appliedText = textField.get(notification).toString();
+            } catch (ReflectiveOperationException error) {
+                throw new AssertionError("notification content fields", error);
+            }
+            if (notification.actions == null ||
+                    notification.actions.length != 1 ||
+                    notification.actions[0].getRemoteInputs() == null ||
+                    notification.actions[0].getRemoteInputs().length != 1 ||
+                    !notification.actions[0].getAllowGeneratedReplies() ||
+                    !"Conversation".equals(appliedTitle) ||
+                    !"Latest".equals(appliedText) ||
+                    !style.isGroupConversation() ||
+                    style.getMessages().size() != 2 ||
+                    !"Alice".equals(style.getMessages().get(1)
+                            .getSenderPerson().getName().toString())) {
+                throw new AssertionError("notification action/messaging style");
+            }
         });
     }
 }
