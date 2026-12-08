@@ -10,6 +10,7 @@ public class Button extends TextView {
 
     public Button(Context context) {
         super(context);
+        VmWidgets.initButton(this);
     }
 
     public Button(Context context, AttributeSet attrs) {

@@ -3348,28 +3348,27 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
     }
 
     // ---- 资源布局 widget 族（LayoutInflater/XML 面最小可执行骨架）----
-    // 层级按 AOSP（Button/EditText extends TextView；Switch extends Button；
-    // 容器 extends ViewGroup），保证资源布局里的类型转换语义成立。
-    VClass* button = MakeClass(linker, &all, "Landroid/widget/Button;", text_view, 208, kAccPublic);
-    if (button != nullptr) {
-      AddIntrinsicMethod(button, "<init>", {"Landroid/content/Context;"}, "V", ctor, ButtonInit);
+    VClass* vm_widgets =
+        MakeClass(linker, &all, "Landroid/widget/VmWidgets;", object, 0, pub | kAccFinal);
+    if (vm_widgets != nullptr) {
+      AddIntrinsicMethod(vm_widgets, "initButton", {"Landroid/widget/Button;"}, "V", stat,
+                         [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
+                           return ButtonInit(s, n > 0 ? reinterpret_cast<VObject*>(a[0].ref)
+                                                      : nullptr,
+                                             nullptr, 0, ok);
+                         });
+      AddIntrinsicMethod(vm_widgets, "initSwitch", {"Landroid/widget/Switch;"}, "V", stat,
+                         [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
+                           return SwitchInit(s, n > 0 ? reinterpret_cast<VObject*>(a[0].ref)
+                                                      : nullptr,
+                                             nullptr, 0, ok);
+                         });
     }
     VClass* edit_text =
         MakeClass(linker, &all, "Landroid/widget/EditText;", text_view, 208, kAccPublic);
     if (edit_text != nullptr) {
       AddIntrinsicMethod(edit_text, "<init>", {"Landroid/content/Context;"}, "V", ctor,
                          EditTextInit);
-    }
-    VClass* switch_cls =
-        MakeClass(linker, &all, "Landroid/widget/Switch;", button != nullptr ? button : text_view,
-                  216, kAccPublic);
-    if (switch_cls != nullptr) {
-      AddInstanceField(switch_cls, "mChecked", "Z", 208);
-      AddIntrinsicMethod(switch_cls, "<init>", {"Landroid/content/Context;"}, "V", ctor,
-                         SwitchInit);
-      AddIntrinsicMethod(switch_cls, "setChecked", {"Z"}, "V", pub, SwitchSetChecked);
-      AddIntrinsicMethod(switch_cls, "isChecked", {}, "Z", pub, SwitchIsChecked);
-      AddIntrinsicMethod(switch_cls, "toggle", {}, "V", pub, NoOp);
     }
     VClass* progress_bar =
         MakeClass(linker, &all, "Landroid/widget/ProgressBar;", view, 184, kAccPublic);
