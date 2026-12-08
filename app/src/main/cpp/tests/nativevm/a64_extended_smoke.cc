@@ -976,6 +976,621 @@ bool TestSimdInteger(A64Cpu& cpu, GuestAddressSpace& memory,
                "SIMD max/shift/widen/narrow/saturation execute lane semantics");
 }
 
+bool TestAdvancedSimdInteger(A64Cpu& cpu, GuestAddressSpace& memory,
+                             uintptr_t base) {
+  bool pass = true;
+  const uint8_t unary_source[16] = {
+      0x80, 0xFF, 0x01, 0x7F, 0x02, 0xFE, 0x03, 0xFD,
+      0x04, 0xFC, 0x05, 0xFB, 0x06, 0xFA, 0x07, 0xF9,
+  };
+  std::memcpy(cpu.context().vector[1], unary_source, sizeof(unary_source));
+  A64CallResult unary = Run(cpu, memory, base,
+                            {
+                                0x4E20B820u,  // abs v0.16b, v1.16b
+                                0x6E20B822u,  // neg v2.16b, v1.16b
+                                0x6E205823u,  // mvn v3.16b, v1.16b
+                                0x4E200824u,  // rev64 v4.16b, v1.16b
+                                0x6E200825u,  // rev32 v5.16b, v1.16b
+                                0x4E201826u,  // rev16 v6.16b, v1.16b
+                                0x6E605827u,  // rbit v7.16b, v1.16b
+                                0x6E204828u,  // clz v8.16b, v1.16b
+                                0x6E604829u,  // clz v9.8h, v1.8h
+                                0x6EA0482Au,  // clz v10.4s, v1.4s
+                                0xD65F03C0u,
+                            });
+  bool unary_ok = unary.ok;
+  auto check_bytes = [&](int reg, const uint8_t (&expected)[16]) {
+    return std::memcmp(cpu.context().vector[reg], expected,
+                       sizeof(expected)) == 0;
+  };
+  uint8_t expected_abs[16] = {};
+  uint8_t expected_neg[16] = {};
+  uint8_t expected_not[16] = {};
+  uint8_t expected_rev64[16] = {};
+  uint8_t expected_rev32[16] = {};
+  uint8_t expected_rev16[16] = {};
+  uint8_t expected_rbit[16] = {};
+  uint8_t expected_clz[16] = {};
+  uint16_t expected_clz_half[8] = {};
+  uint32_t expected_clz_word[4] = {};
+  for (size_t index = 0; index < 16; ++index) {
+    const uint8_t value = unary_source[index];
+    expected_abs[index] =
+        value < 0x80 ? value
+                     : value == 0x80 ? 0x80
+                                     : static_cast<uint8_t>(0u - value);
+    expected_neg[index] = static_cast<uint8_t>(0u - value);
+    expected_not[index] = static_cast<uint8_t>(~value);
+    expected_rev64[index] =
+        unary_source[(index / 8) * 8 + 7 - index % 8];
+    expected_rev32[index] =
+        unary_source[(index / 4) * 4 + 3 - index % 4];
+    expected_rev16[index] =
+        unary_source[(index / 2) * 2 + 1 - index % 2];
+    for (unsigned bit = 0; bit < 8; ++bit) {
+      expected_rbit[index] |=
+          ((value >> bit) & 1u) << (7 - bit);
+    }
+    uint8_t remaining = value;
+    while (remaining != 0 && (remaining & 0x80u) == 0) {
+      ++expected_clz[index];
+      remaining <<= 1;
+    }
+    const size_t half_index = index / 2;
+    std::memcpy(&expected_clz_half[half_index],
+                unary_source + half_index * 2, sizeof(uint16_t));
+    const size_t word_index = index / 4;
+    std::memcpy(&expected_clz_word[word_index],
+                unary_source + word_index * 4, sizeof(uint32_t));
+  }
+  for (uint16_t& value : expected_clz_half) {
+    uint16_t remaining = value;
+    value = 0;
+    while (remaining != 0 && (remaining & 0x8000u) == 0) {
+      ++value;
+      remaining <<= 1;
+    }
+    if (remaining == 0) value = 16;
+  }
+  for (uint32_t& value : expected_clz_word) {
+    uint32_t remaining = value;
+    value = 0;
+    while (remaining != 0 && (remaining & 0x80000000u) == 0) {
+      ++value;
+      remaining <<= 1;
+    }
+    if (remaining == 0) value = 32;
+  }
+  unary_ok &= check_bytes(0, expected_abs);
+  unary_ok &= check_bytes(2, expected_neg);
+  unary_ok &= check_bytes(3, expected_not);
+  unary_ok &= check_bytes(4, expected_rev64);
+  unary_ok &= check_bytes(5, expected_rev32);
+  unary_ok &= check_bytes(6, expected_rev16);
+  unary_ok &= check_bytes(7, expected_rbit);
+  unary_ok &= check_bytes(8, expected_clz);
+  unary_ok &= std::memcmp(cpu.context().vector[9], expected_clz_half,
+                          sizeof(expected_clz_half)) == 0;
+  unary_ok &= std::memcmp(cpu.context().vector[10], expected_clz_word,
+                          sizeof(expected_clz_word)) == 0;
+  pass &= unary_ok;
+  if (!unary_ok) {
+    std::cerr << "advanced unary SIMD: error=" << unary.error << "\n";
+  }
+
+  const int32_t compare_left[4] = {-2, 5, 0,
+                                   std::numeric_limits<int32_t>::min()};
+  const int32_t compare_right[4] = {
+      1, -5, 0, std::numeric_limits<int32_t>::max()};
+  std::memcpy(cpu.context().vector[1], compare_left, sizeof(compare_left));
+  std::memcpy(cpu.context().vector[2], compare_right, sizeof(compare_right));
+  A64CallResult compare = Run(cpu, memory, base,
+                              {
+                                  0x6EA28C20u,  // cmeq v0.4s, v1.4s, v2.4s
+                                  0x4EA23C23u,  // cmge v3.4s, v1.4s, v2.4s
+                                  0x4EA23424u,  // cmgt v4.4s, v1.4s, v2.4s
+                                  0x6EA23425u,  // cmhi v5.4s, v1.4s, v2.4s
+                                  0x6EA23C26u,  // cmhs v6.4s, v1.4s, v2.4s
+                                  0x4EA28C27u,  // cmtst v7.4s, v1.4s, v2.4s
+                                  0xD65F03C0u,
+                              });
+  const bool compare_expected[6][4] = {
+      {false, false, true, false},
+      {false, true, true, false},
+      {false, true, false, false},
+      {true, false, false, true},
+      {true, false, true, true},
+      {false, true, false, false},
+  };
+  bool compare_ok = compare.ok;
+  for (size_t operation = 0; operation < 6; ++operation) {
+    const int reg = operation == 0 ? 0 : static_cast<int>(operation + 2);
+    for (size_t lane = 0; lane < 4; ++lane) {
+      uint32_t value = 0;
+      std::memcpy(&value, cpu.context().vector[reg] + lane * 4,
+                  sizeof(value));
+      const uint32_t expected =
+          compare_expected[operation][lane] ? UINT32_MAX : 0;
+      if (value != expected) {
+        std::cerr << "compare mismatch op=" << operation
+                  << " reg=" << reg << " lane=" << lane << " got=0x"
+                  << std::hex << value << " expected=0x" << expected
+                  << std::dec << "\n";
+      }
+      compare_ok &= value == expected;
+    }
+  }
+  pass &= compare_ok;
+  if (!compare_ok) {
+    std::cerr << "advanced compare SIMD: ok=" << compare.ok
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " error=" << compare.error << "\n";
+    for (int reg = 0; reg <= 7; ++reg) {
+      std::cerr << "  v" << reg << "=";
+      for (size_t lane = 0; lane < 4; ++lane) {
+        uint32_t value = 0;
+        std::memcpy(&value, cpu.context().vector[reg] + lane * 4,
+                    sizeof(value));
+        std::cerr << "0x" << std::hex << value << " ";
+      }
+      std::cerr << std::dec << "\n";
+    }
+  }
+
+  const uint8_t pairwise_left[16] = {
+      0x80, 0x7F, 0xFF, 0x01, 0x02, 0xFD, 0x03, 0xFC,
+      0x04, 0xFB, 0x05, 0xFA, 0x06, 0xF9, 0x07, 0xF8,
+  };
+  const uint8_t pairwise_right[16] = {
+      0x02, 0xFF, 0x10, 0xEF, 0x20, 0xDF, 0x30, 0xCF,
+      0x40, 0xBF, 0x50, 0xAF, 0x60, 0x9F, 0x70, 0x8F,
+  };
+  std::memcpy(cpu.context().vector[1], pairwise_left, sizeof(pairwise_left));
+  std::memcpy(cpu.context().vector[2], pairwise_right,
+              sizeof(pairwise_right));
+  A64CallResult pairwise = Run(cpu, memory, base,
+                               {
+                                   0x4E22A420u,  // smaxp v0.16b,v1.16b,v2.16b
+                                   0x4E22AC23u,  // sminp v3.16b,v1.16b,v2.16b
+                                   0x6E22A424u,  // umaxp v4.16b,v1.16b,v2.16b
+                                   0x6E22AC25u,  // uminp v5.16b,v1.16b,v2.16b
+                                   0xD65F03C0u,
+                               });
+  const uint8_t pairwise_expected[4][16] = {
+      {0x7F, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+       0x02, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70},
+      {0x80, 0xFF, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9, 0xF8,
+       0xFF, 0xEF, 0xDF, 0xCF, 0xBF, 0xAF, 0x9F, 0x8F},
+      {0x80, 0xFF, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9, 0xF8,
+       0xFF, 0xEF, 0xDF, 0xCF, 0xBF, 0xAF, 0x9F, 0x8F},
+      {0x7F, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+       0x02, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70},
+  };
+  bool pairwise_ok = pairwise.ok;
+  for (size_t operation = 0; operation < 4; ++operation) {
+    const int reg = operation == 0 ? 0 : static_cast<int>(operation + 2);
+    pairwise_ok &=
+        std::memcmp(cpu.context().vector[reg], pairwise_expected[operation],
+                    sizeof(pairwise_expected[operation])) == 0;
+  }
+  pass &= pairwise_ok;
+  if (!pairwise_ok) {
+    std::cerr << "advanced pairwise SIMD: error=" << pairwise.error << "\n";
+    for (int reg = 0; reg <= 5; ++reg) {
+      std::cerr << "  v" << reg << "=";
+      for (size_t lane = 0; lane < 16; ++lane) {
+        std::cerr << std::hex
+                  << static_cast<unsigned>(cpu.context().vector[reg][lane])
+                  << " ";
+      }
+      std::cerr << std::dec << "\n";
+    }
+  }
+
+  const int16_t narrow_source[8] = {
+      127, 128, -129, -32768, 32767, -1, 256, -256,
+  };
+  std::memcpy(cpu.context().vector[1], narrow_source,
+              sizeof(narrow_source));
+  std::memset(cpu.context().vector[4], 0xAA, 16);
+  std::memset(cpu.context().vector[5], 0x55, 16);
+  cpu.context().fpsr = 0;
+  A64CallResult narrow = Run(cpu, memory, base,
+                             {
+                                 0x0E214822u,  // sqxtn v2.8b, v1.8h
+                                 0x2E214823u,  // uqxtn v3.8b, v1.8h
+                                 0x4E214824u,  // sqxtn2 v4.16b, v1.8h
+                                 0x6E214825u,  // uqxtn2 v5.16b, v1.8h
+                                 0xD65F03C0u,
+                             });
+  const uint8_t signed_narrow_expected[8] = {
+      127, 127, 128, 128, 127, 255, 127, 128,
+  };
+  const uint8_t unsigned_narrow_expected[8] = {
+      127, 128, 255, 255, 255, 255, 255, 255,
+  };
+  bool narrow_ok = narrow.ok && (cpu.context().fpsr & (1u << 27)) != 0;
+  narrow_ok &= std::memcmp(cpu.context().vector[2], signed_narrow_expected,
+                           sizeof(signed_narrow_expected)) == 0;
+  narrow_ok &= std::memcmp(cpu.context().vector[3], unsigned_narrow_expected,
+                           sizeof(unsigned_narrow_expected)) == 0;
+  narrow_ok &=
+      std::all_of(cpu.context().vector[4], cpu.context().vector[4] + 8,
+                  [](uint8_t value) { return value == 0xAA; });
+  narrow_ok &=
+      std::all_of(cpu.context().vector[5], cpu.context().vector[5] + 8,
+                  [](uint8_t value) { return value == 0x55; });
+  narrow_ok &= std::memcmp(cpu.context().vector[4] + 8,
+                           signed_narrow_expected,
+                           sizeof(signed_narrow_expected)) == 0;
+  narrow_ok &= std::memcmp(cpu.context().vector[5] + 8,
+                           unsigned_narrow_expected,
+                           sizeof(unsigned_narrow_expected)) == 0;
+  pass &= narrow_ok;
+  if (!narrow_ok) {
+    std::cerr << "advanced narrow SIMD: error=" << narrow.error
+              << " fpsr=0x" << std::hex << cpu.context().fpsr << std::dec
+              << "\n";
+  }
+
+  const int16_t multiply_left[8] = {
+      32767, -32768, 1, -2, 16384, -16384, 12345, -12345};
+  const int16_t multiply_right[8] = {
+      32767, -32768, 1, 3, 2, 2, -2, 2};
+  std::memcpy(cpu.context().vector[1], multiply_left,
+              sizeof(multiply_left));
+  std::memcpy(cpu.context().vector[3], multiply_right,
+              sizeof(multiply_right));
+  cpu.context().fpsr = 0;
+  A64CallResult multiply = Run(cpu, memory, base,
+                               {
+                                   0x4E63B422u,  // sqdmulh v2.8h,v1.8h,v3.8h
+                                   0x6E63B424u,  // sqrdmulh v4.8h,v1.8h,v3.8h
+                                   0xD65F03C0u,
+                               });
+  const int16_t multiply_expected[8] = {
+      32766, 32767, 0, -1, 1, -1, -1, -1};
+  const int16_t rounding_expected[8] = {
+      32766, 32767, 0, 0, 1, -1, -1, -1};
+  bool multiply_ok = multiply.ok && (cpu.context().fpsr & (1u << 27)) != 0;
+  multiply_ok &= std::memcmp(cpu.context().vector[2], multiply_expected,
+                             sizeof(multiply_expected)) == 0;
+  multiply_ok &= std::memcmp(cpu.context().vector[4], rounding_expected,
+                             sizeof(rounding_expected)) == 0;
+  pass &= multiply_ok;
+  if (!multiply_ok) {
+    std::cerr << "advanced multiply-high SIMD: error=" << multiply.error
+              << " fpsr=0x" << std::hex << cpu.context().fpsr << std::dec
+              << "\n";
+  }
+
+  A64CallResult invalid_pairwise =
+      Run(cpu, memory, base,
+          {
+              0x4EE2A420u,  // smaxp with an invalid 2D shape
+              0xD65F03C0u,
+          });
+  const bool invalid_pairwise_ok =
+      !invalid_pairwise.ok && cpu.LastFault() == A64FaultKind::kIll;
+  pass &= invalid_pairwise_ok;
+  if (!invalid_pairwise_ok) {
+    std::cerr << "invalid pairwise: ok=" << invalid_pairwise.ok
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " error=" << invalid_pairwise.error << "\n";
+  }
+  return Check(pass,
+               "extended NEON compare/pairwise/narrow/multiply-high semantics");
+}
+
+bool TestVectorNarrowAndLongMultiply(A64Cpu& cpu, GuestAddressSpace& memory,
+                                     uintptr_t base) {
+  bool pass = true;
+  const int16_t shift_source[8] = {
+      126, -130, 130, -127, 511, 512, -513, -512,
+  };
+  std::memcpy(cpu.context().vector[1], shift_source, sizeof(shift_source));
+  std::memset(cpu.context().vector[8], 0xA5, 16);
+  std::memset(cpu.context().vector[9], 0x5A, 16);
+  cpu.context().fpsr = 0;
+  A64CallResult narrow_shift = Run(cpu, memory, base,
+                                   {
+                                       0x0F0E9422u,  // sqshrn v2.8b,v1.8h,#2
+                                       0x0F0E9C23u,  // sqrshrn v3.8b,v1.8h,#2
+                                       0x2F0E9424u,  // uqshrn v4.8b,v1.8h,#2
+                                       0x2F0E9C25u,  // uqrshrn v5.8b,v1.8h,#2
+                                       0x2F0E8426u,  // sqshrun v6.8b,v1.8h,#2
+                                       0x2F0E8C27u,  // sqrshrun v7.8b,v1.8h,#2
+                                       0x4F0E9428u,  // sqshrn2 v8.16b,v1.8h,#2
+                                       0x6F0E9429u,  // uqshrn2 v9.16b,v1.8h,#2
+                                       0xD65F03C0u,
+                                   });
+  const uint8_t sqshrn_expected[8] = {
+      31, 0xDF, 32, 0xE0, 127, 127, 0x80, 0x80};
+  const uint8_t sqrshrn_expected[8] = {
+      32, 0xE0, 33, 0xE0, 127, 127, 0x80, 0x80};
+  const uint8_t uqshrn_expected[8] = {31, 255, 32, 255, 127, 128, 255, 255};
+  const uint8_t uqrshrn_expected[8] = {
+      32, 255, 33, 255, 128, 128, 255, 255};
+  const uint8_t sqshrun_expected[8] = {31, 0, 32, 0, 127, 128, 0, 0};
+  const uint8_t sqrshrun_expected[8] = {32, 0, 33, 0, 128, 128, 0, 0};
+  bool narrow_shift_ok =
+      narrow_shift.ok && (cpu.context().fpsr & (1u << 27)) != 0;
+  narrow_shift_ok &=
+      std::memcmp(cpu.context().vector[2], sqshrn_expected,
+                  sizeof(sqshrn_expected)) == 0;
+  narrow_shift_ok &=
+      std::memcmp(cpu.context().vector[3], sqrshrn_expected,
+                  sizeof(sqrshrn_expected)) == 0;
+  narrow_shift_ok &=
+      std::memcmp(cpu.context().vector[4], uqshrn_expected,
+                  sizeof(uqshrn_expected)) == 0;
+  narrow_shift_ok &=
+      std::memcmp(cpu.context().vector[5], uqrshrn_expected,
+                  sizeof(uqrshrn_expected)) == 0;
+  narrow_shift_ok &=
+      std::memcmp(cpu.context().vector[6], sqshrun_expected,
+                  sizeof(sqshrun_expected)) == 0;
+  narrow_shift_ok &=
+      std::memcmp(cpu.context().vector[7], sqrshrun_expected,
+                  sizeof(sqrshrun_expected)) == 0;
+  narrow_shift_ok &=
+      std::all_of(cpu.context().vector[8], cpu.context().vector[8] + 8,
+                  [](uint8_t value) { return value == 0xA5; }) &&
+      std::memcmp(cpu.context().vector[8] + 8, sqshrn_expected,
+                  sizeof(sqshrn_expected)) == 0;
+  narrow_shift_ok &=
+      std::all_of(cpu.context().vector[9], cpu.context().vector[9] + 8,
+                  [](uint8_t value) { return value == 0x5A; }) &&
+      std::memcmp(cpu.context().vector[9] + 8, uqshrn_expected,
+                  sizeof(uqshrn_expected)) == 0;
+  pass &= narrow_shift_ok;
+  if (!narrow_shift_ok) {
+    std::cerr << "saturating shift narrow: error=" << narrow_shift.error
+              << " fpsr=0x" << std::hex << cpu.context().fpsr << std::dec
+              << "\n";
+    for (int reg = 2; reg <= 9; ++reg) {
+      std::cerr << "  v" << reg << "=";
+      for (size_t lane = 0; lane < 16; ++lane) {
+        std::cerr << std::hex
+                  << static_cast<unsigned>(cpu.context().vector[reg][lane])
+                  << " ";
+      }
+      std::cerr << std::dec << "\n";
+    }
+  }
+
+  const int32_t word_shift_source[4] = {
+      1000, -1000, 8388608, -8388608};
+  std::memcpy(cpu.context().vector[1], word_shift_source,
+              sizeof(word_shift_source));
+  A64CallResult word_narrow_shift =
+      Run(cpu, memory, base,
+          {
+              0x0F1D9420u,  // sqshrn v0.4h,v1.4s,#3
+              0xD65F03C0u,
+          });
+  const int16_t word_narrow_expected[4] = {
+      125, -125, std::numeric_limits<int16_t>::max(),
+      std::numeric_limits<int16_t>::min()};
+  const bool word_narrow_ok =
+      word_narrow_shift.ok &&
+      std::memcmp(cpu.context().vector[0], word_narrow_expected,
+                  sizeof(word_narrow_expected)) == 0;
+  pass &= word_narrow_ok;
+  if (!word_narrow_ok) {
+    std::cerr << "word narrow shift failed: " << word_narrow_shift.error
+              << "\n";
+  }
+
+  const int64_t double_shift_source[2] = {
+      std::numeric_limits<int64_t>::max(),
+      std::numeric_limits<int64_t>::min()};
+  std::memcpy(cpu.context().vector[1], double_shift_source,
+              sizeof(double_shift_source));
+  A64CallResult double_narrow_shift =
+      Run(cpu, memory, base,
+          {
+              0x0F3C9422u,  // sqshrn v2.2s,v1.2d,#4
+              0xD65F03C0u,
+          });
+  const int32_t double_narrow_expected[2] = {
+      std::numeric_limits<int32_t>::max(),
+      std::numeric_limits<int32_t>::min()};
+  const bool double_narrow_ok =
+      double_narrow_shift.ok &&
+      std::memcmp(cpu.context().vector[2], double_narrow_expected,
+                  sizeof(double_narrow_expected)) == 0;
+  pass &= double_narrow_ok;
+  if (!double_narrow_ok) {
+    std::cerr << "double narrow shift failed: "
+              << double_narrow_shift.error << "\n";
+  }
+
+  const int8_t multiply_left[16] = {
+      -1, 2, -128, 127, 3, -4, 5, -6,
+      7, -8, 9, -10, 11, -12, 13, -14};
+  const int8_t multiply_right[16] = {
+      2, -3, -128, 127, -5, 6, -7, 8,
+      -9, 10, -11, 12, -13, 14, -15, 16};
+  std::memcpy(cpu.context().vector[1], multiply_left,
+              sizeof(multiply_left));
+  std::memcpy(cpu.context().vector[2], multiply_right,
+              sizeof(multiply_right));
+  const int16_t accumulate_signed_seed[8] = {
+      100, -100, 200, -200, 300, -300, 400, -400};
+  const uint16_t accumulate_unsigned_seed[8] = {
+      100, 200, 300, 400, 500, 600, 700, 800};
+  std::memcpy(cpu.context().vector[4], accumulate_signed_seed,
+              sizeof(accumulate_signed_seed));
+  std::memcpy(cpu.context().vector[5], accumulate_unsigned_seed,
+              sizeof(accumulate_unsigned_seed));
+  A64CallResult long_multiply =
+      Run(cpu, memory, base,
+          {
+              0x0E22C020u,  // smull v0.8h,v1.8b,v2.8b
+              0x2E22C023u,  // umull v3.8h,v1.8b,v2.8b
+              0x0E228024u,  // smlal v4.8h,v1.8b,v2.8b
+              0x2E228025u,  // umlal v5.8h,v1.8b,v2.8b
+              0x4E22C026u,  // smull2 v6.8h,v1.16b,v2.16b
+              0xD65F03C0u,
+          });
+  int16_t smull_expected[8] = {};
+  uint16_t umull_expected[8] = {};
+  int16_t smlal_expected[8] = {};
+  uint16_t umlal_expected[8] = {};
+  int16_t smull2_expected[8] = {};
+  for (size_t lane = 0; lane < 8; ++lane) {
+    smull_expected[lane] =
+        static_cast<int16_t>(multiply_left[lane] * multiply_right[lane]);
+    umull_expected[lane] = static_cast<uint16_t>(
+        static_cast<uint8_t>(multiply_left[lane]) *
+        static_cast<uint8_t>(multiply_right[lane]));
+    smlal_expected[lane] = static_cast<int16_t>(
+        accumulate_signed_seed[lane] + smull_expected[lane]);
+    umlal_expected[lane] = static_cast<uint16_t>(
+        accumulate_unsigned_seed[lane] + umull_expected[lane]);
+    smull2_expected[lane] = static_cast<int16_t>(
+        multiply_left[lane + 8] * multiply_right[lane + 8]);
+  }
+  bool long_multiply_ok = long_multiply.ok;
+  long_multiply_ok &=
+      std::memcmp(cpu.context().vector[0], smull_expected,
+                  sizeof(smull_expected)) == 0;
+  long_multiply_ok &=
+      std::memcmp(cpu.context().vector[3], umull_expected,
+                  sizeof(umull_expected)) == 0;
+  long_multiply_ok &=
+      std::memcmp(cpu.context().vector[4], smlal_expected,
+                  sizeof(smlal_expected)) == 0;
+  long_multiply_ok &=
+      std::memcmp(cpu.context().vector[5], umlal_expected,
+                  sizeof(umlal_expected)) == 0;
+  long_multiply_ok &=
+      std::memcmp(cpu.context().vector[6], smull2_expected,
+                  sizeof(smull2_expected)) == 0;
+  pass &= long_multiply_ok;
+  if (!long_multiply_ok) {
+    std::cerr << "widening multiply-long: error=" << long_multiply.error
+              << "\n";
+    for (int reg : {0, 3, 4, 5, 6}) {
+      std::cerr << "  v" << reg << "=";
+      for (size_t lane = 0; lane < 8; ++lane) {
+        uint16_t value = 0;
+        std::memcpy(&value, cpu.context().vector[reg] + lane * 2,
+                    sizeof(value));
+        std::cerr << "0x" << std::hex << value << " ";
+      }
+      std::cerr << std::dec << "\n";
+    }
+  }
+
+  const int16_t half_multiply_left[4] = {30000, -30000, 32767, -32768};
+  const int16_t half_multiply_right[4] = {2, -3, 32767, -32768};
+  std::memcpy(cpu.context().vector[1], half_multiply_left,
+              sizeof(half_multiply_left));
+  std::memcpy(cpu.context().vector[2], half_multiply_right,
+              sizeof(half_multiply_right));
+  A64CallResult half_multiply =
+      Run(cpu, memory, base,
+          {
+              0x0E62C020u,  // smull v0.4s,v1.4h,v2.4h
+              0x2E62C022u,  // umull v2.4s,v1.4h,v2.4h
+              0xD65F03C0u,
+          });
+  const int32_t signed_half_expected[4] = {
+      60000, 90000, 1073676289, 1073741824};
+  const uint32_t unsigned_half_expected[4] = {
+      60000, 35536u * 65533u, 32767u * 32767u,
+      32768u * 32768u};
+  const bool half_multiply_ok =
+      half_multiply.ok &&
+      std::memcmp(cpu.context().vector[0], signed_half_expected,
+                  sizeof(signed_half_expected)) == 0 &&
+      std::memcmp(cpu.context().vector[2], unsigned_half_expected,
+                  sizeof(unsigned_half_expected)) == 0;
+  pass &= half_multiply_ok;
+  if (!half_multiply_ok) {
+    std::cerr << "half multiply-long failed: " << half_multiply.error << "\n";
+  }
+
+  const int16_t signed_multiply_left[8] = {
+      32767, -32768, 1000, -1000, 1, -2, 3, -4};
+  const int16_t signed_multiply_right[8] = {
+      32767, -32768, -1000, 1000, 5, -6, 7, -8};
+  std::memcpy(cpu.context().vector[1], signed_multiply_left,
+              sizeof(signed_multiply_left));
+  std::memcpy(cpu.context().vector[2], signed_multiply_right,
+              sizeof(signed_multiply_right));
+  cpu.context().fpsr = 0;
+  A64CallResult saturating_multiply =
+      Run(cpu, memory, base,
+          {
+              0x0E62D020u,  // sqdmull v0.4s,v1.4h,v2.4h
+              0x4E62D026u,  // sqdmull2 v6.4s,v1.8h,v2.8h
+              0xD65F03C0u,
+          });
+  const int32_t saturating_expected[4] = {
+      2147352578, std::numeric_limits<int32_t>::max(), -2000000, -2000000};
+  const int32_t saturating_upper_expected[4] = {10, 24, 42, 64};
+  bool saturating_multiply_ok =
+      saturating_multiply.ok && (cpu.context().fpsr & (1u << 27)) != 0;
+  saturating_multiply_ok &=
+      std::memcmp(cpu.context().vector[0], saturating_expected,
+                  sizeof(saturating_expected)) == 0;
+  saturating_multiply_ok &=
+      std::memcmp(cpu.context().vector[6], saturating_upper_expected,
+                  sizeof(saturating_upper_expected)) == 0;
+  pass &= saturating_multiply_ok;
+  if (!saturating_multiply_ok) {
+    std::cerr << "saturating multiply-long: error="
+              << saturating_multiply.error << " fpsr=0x" << std::hex
+              << cpu.context().fpsr << std::dec << "\n";
+    for (int reg : {0, 6}) {
+      std::cerr << "  v" << reg << "=";
+      for (size_t lane = 0; lane < 4; ++lane) {
+        int32_t value = 0;
+        std::memcpy(&value, cpu.context().vector[reg] + lane * 4,
+                    sizeof(value));
+        std::cerr << value << " ";
+      }
+      std::cerr << "\n";
+    }
+  }
+
+  const int32_t signed_word_multiply_left[2] = {
+      std::numeric_limits<int32_t>::max(),
+      std::numeric_limits<int32_t>::min()};
+  const int32_t signed_word_multiply_right[2] = {
+      std::numeric_limits<int32_t>::max(),
+      std::numeric_limits<int32_t>::min()};
+  std::memcpy(cpu.context().vector[1], signed_word_multiply_left,
+              sizeof(signed_word_multiply_left));
+  std::memcpy(cpu.context().vector[2], signed_word_multiply_right,
+              sizeof(signed_word_multiply_right));
+  cpu.context().fpsr = 0;
+  A64CallResult word_saturating_multiply =
+      Run(cpu, memory, base,
+          {
+              0x0EA2D020u,  // sqdmull v0.2d,v1.2s,v2.2s
+              0xD65F03C0u,
+          });
+  const int64_t word_saturating_expected[2] = {
+      9223372028264841218LL, std::numeric_limits<int64_t>::max()};
+  const bool word_saturating_ok =
+      word_saturating_multiply.ok &&
+      (cpu.context().fpsr & (1u << 27)) != 0 &&
+      std::memcmp(cpu.context().vector[0], word_saturating_expected,
+                  sizeof(word_saturating_expected)) == 0;
+  pass &= word_saturating_ok;
+  if (!word_saturating_ok) {
+    std::cerr << "word saturating multiply-long failed: "
+              << word_saturating_multiply.error << "\n";
+  }
+
+  return Check(pass,
+               "NEON saturating shift-narrow and widening multiply-long");
+}
+
 bool TestLiteralAndDcZva(A64Cpu& cpu, GuestAddressSpace& memory,
                          uintptr_t base) {
   bool pass = true;
@@ -1034,6 +1649,8 @@ int main() {
     pass &= TestVectorFloatingPoint(cpu, memory, base);
     pass &= TestStructuredMemory(cpu, memory, base);
     pass &= TestSimdInteger(cpu, memory, base);
+    pass &= TestAdvancedSimdInteger(cpu, memory, base);
+    pass &= TestVectorNarrowAndLongMultiply(cpu, memory, base);
     pass &= TestLiteralAndDcZva(cpu, memory, base);
     return pass;
   };

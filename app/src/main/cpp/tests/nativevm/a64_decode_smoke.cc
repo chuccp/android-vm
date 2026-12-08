@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -279,6 +280,120 @@ int main() {
                             neon_count_instructions_before ==
                         3,
                 "JIT executes whitelisted CNT/DUP NEON natively");
+
+  const uintptr_t native_safe_scalar_fp_base = base + 0xF00;
+  pass &= Check(WriteProgram(&memory, native_safe_scalar_fp_base,
+                             {
+                                 0x1E6F1000u,  // fmov d0, #1.5
+                                 0x9E660000u,  // fmov x0, d0
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native safe scalar-FP fixture written");
+  const uint64_t safe_scalar_fp_instructions_before =
+      A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_safe_scalar_fp =
+      cpu.Call(native_safe_scalar_fp_base, {});
+  SetA64JitEnabled(false);
+  if (!native_safe_scalar_fp.ok ||
+      native_safe_scalar_fp.value != 0x3FF8000000000000ULL ||
+      A64JitInstructionCount() - safe_scalar_fp_instructions_before != 3) {
+    std::cerr << "safe scalar FP: ok=" << native_safe_scalar_fp.ok
+              << " value=0x" << std::hex << native_safe_scalar_fp.value
+              << " delta="
+              << A64JitInstructionCount() - safe_scalar_fp_instructions_before
+              << std::dec << " error=" << native_safe_scalar_fp.error << "\n";
+  }
+  pass &= Check(native_safe_scalar_fp.ok &&
+                    native_safe_scalar_fp.value ==
+                        0x3FF8000000000000ULL &&
+                    A64JitInstructionCount() -
+                            safe_scalar_fp_instructions_before ==
+                        3,
+                "JIT executes non-flag scalar FP moves natively");
+
+  const uintptr_t native_safe_vector_fp_base = base + 0xF20;
+  const float vector_fp_source[4] = {-1.5f, -2.25f, 0.0f, -4.0f};
+  const float vector_fp_neg_source[4] = {1.5f, -2.25f, 3.0f, -4.0f};
+  std::memcpy(cpu.context().vector[1], vector_fp_source,
+              sizeof(vector_fp_source));
+  std::memcpy(cpu.context().vector[3], vector_fp_neg_source,
+              sizeof(vector_fp_neg_source));
+  pass &= Check(WriteProgram(&memory, native_safe_vector_fp_base,
+                             {
+                                 0x4EA0F820u,  // fabs v0.4s, v1.4s
+                                 0x6EA0F862u,  // fneg v2.4s, v3.4s
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native safe vector-FP fixture written");
+  const uint64_t safe_vector_fp_instructions_before =
+      A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_safe_vector_fp =
+      cpu.Call(native_safe_vector_fp_base, {});
+  SetA64JitEnabled(false);
+  bool native_safe_vector_fp_ok = native_safe_vector_fp.ok;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    float absolute = 0;
+    float negated = 0;
+    std::memcpy(&absolute, cpu.context().vector[0] + lane * 4,
+                sizeof(absolute));
+    std::memcpy(&negated, cpu.context().vector[2] + lane * 4,
+                sizeof(negated));
+    native_safe_vector_fp_ok &=
+        absolute == std::fabs(vector_fp_source[lane]) &&
+        negated == -vector_fp_neg_source[lane];
+  }
+  pass &= Check(native_safe_vector_fp_ok &&
+                    A64JitInstructionCount() -
+                            safe_vector_fp_instructions_before ==
+                        3,
+                "JIT executes non-flag vector FP ABS/NEG natively");
+
+  const uintptr_t advanced_neon_base = base + 0xF40;
+  const uint8_t neon_left[16] = {
+      5, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+  const uint8_t neon_right[16] = {
+      3, 0, 0, 0, 0, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1};
+  std::memcpy(cpu.context().vector[1], neon_left, sizeof(neon_left));
+  std::memcpy(cpu.context().vector[2], neon_right, sizeof(neon_right));
+  pass &= Check(WriteProgram(&memory, advanced_neon_base,
+                             {
+                                 0x4E228C20u,  // cmtst v0.16b,v1.16b,v2.16b
+                                 0xD65F03C0u,
+                             }),
+                "advanced NEON JIT boundary fixture written");
+  const uint64_t neon_boundaries_before = A64JitBoundaryCount();
+  const uint64_t neon_fallbacks_before = A64JitFallbackCount();
+  SetA64JitEnabled(true);
+  A64CallResult advanced_neon = cpu.Call(advanced_neon_base, {});
+  SetA64JitEnabled(false);
+  bool advanced_neon_ok = advanced_neon.ok;
+  for (size_t lane = 0; lane < 16; ++lane) {
+    const uint8_t expected =
+        (neon_left[lane] & neon_right[lane]) != 0 ? 0xFF : 0;
+    advanced_neon_ok &= cpu.context().vector[0][lane] == expected;
+  }
+  const bool advanced_neon_boundary_ok =
+      advanced_neon_ok &&
+      A64JitBoundaryCount() > neon_boundaries_before &&
+      A64JitFallbackCount() == neon_fallbacks_before;
+  if (!advanced_neon_boundary_ok) {
+    std::cerr << "advanced NEON boundary: ok=" << advanced_neon.ok
+              << " value=" << advanced_neon.value
+              << " boundary_delta="
+              << A64JitBoundaryCount() - neon_boundaries_before
+              << " fallback_delta="
+              << A64JitFallbackCount() - neon_fallbacks_before
+              << " error=" << advanced_neon.error << "\n";
+    std::cerr << "  v0=";
+    for (uint8_t value : cpu.context().vector[0]) {
+      std::cerr << std::hex << static_cast<unsigned>(value) << " ";
+    }
+    std::cerr << std::dec << "\n";
+  }
+  pass &= Check(advanced_neon_boundary_ok,
+                "JIT routes extended NEON through the shared boundary");
 
   const uintptr_t native_nzcv_base = base + 0x480;
   pass &= Check(WriteProgram(&memory, native_nzcv_base,
@@ -1401,6 +1516,43 @@ int main() {
   pass &= Check(cache_lifetime_ok &&
                     A64JitCompiledBlockCount() == blocks_before_lifetime,
                 "JIT code-cache mappings are released with the CPU instance");
+
+  constexpr size_t kCapacityProbeBlocks = 600;
+  constexpr size_t kJitBlockLimit = 512;
+  void* capacity_code = memory.Reserve(
+      0x2000, PROT_READ | PROT_WRITE, "jit-capacity-code", &error);
+  pass &= Check(capacity_code != nullptr, "JIT capacity code reserved");
+  bool capacity_ok = capacity_code != nullptr;
+  uint64_t capacity_peak = 0;
+  const uint64_t blocks_before_capacity = A64JitCompiledBlockCount();
+  if (capacity_code != nullptr) {
+    const uintptr_t capacity_base =
+        reinterpret_cast<uintptr_t>(capacity_code);
+    capacity_ok =
+        WriteProgram(&memory, capacity_base,
+                     std::vector<uint32_t>(kCapacityProbeBlocks,
+                                           0xD65F03C0u));
+    A64ThreadContext capacity_context;
+    A64Cpu capacity_cpu(
+        memory, capacity_context,
+        [](uint64_t, A64Cpu&, std::string*) { return true; });
+    std::string capacity_error;
+    capacity_ok &=
+        capacity_cpu.SetStack(reinterpret_cast<uintptr_t>(stack), 0x10000,
+                              &capacity_error);
+    SetA64JitEnabled(true);
+    for (size_t index = 0; capacity_ok && index < kCapacityProbeBlocks;
+         ++index) {
+      A64CallResult result = capacity_cpu.Call(capacity_base + index * 4, {});
+      capacity_ok &= result.ok;
+    }
+    capacity_peak =
+        A64JitCompiledBlockCount() - blocks_before_capacity;
+    SetA64JitEnabled(false);
+  }
+  pass &= Check(capacity_ok && capacity_peak == kJitBlockLimit &&
+                    A64JitCompiledBlockCount() == blocks_before_capacity,
+                "JIT code cache enforces its 512-block capacity");
 
   const uint64_t jit_fallbacks_before = A64JitFallbackCount();
   pass &= Check(WriteProgram(&memory, base, {0xFFFFFFFFu}),

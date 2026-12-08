@@ -219,6 +219,21 @@ private:
                                  std::string *error);
   bool ExecuteStructureSingle(uint32_t instruction, uint64_t current_pc,
                               std::string *error);
+  bool ExecuteVectorPairwise(uint32_t instruction, uint64_t current_pc,
+                             bool *handled, std::string *error);
+  bool ExecuteVectorComparison(uint32_t instruction, uint64_t current_pc,
+                               bool *handled, std::string *error);
+  bool ExecuteVectorIntegerUnary(uint32_t instruction, uint64_t current_pc,
+                                 bool *handled, std::string *error);
+  bool ExecuteVectorSaturatingNarrow(uint32_t instruction, uint64_t current_pc,
+                                     bool *handled, std::string *error);
+  bool ExecuteVectorSaturatingMultiplyHigh(uint32_t instruction,
+                                           uint64_t current_pc, bool *handled,
+                                           std::string *error);
+  bool ExecuteVectorShiftNarrow(uint32_t instruction, uint64_t current_pc,
+                                bool *handled, std::string *error);
+  bool ExecuteVectorLongMultiply(uint32_t instruction, uint64_t current_pc,
+                                 bool *handled, std::string *error);
   bool AccessVector(uint64_t address, int reg, size_t size, bool load,
                     std::string *error);
   bool MemoryFault(uint64_t address, const char *operation, std::string *error);

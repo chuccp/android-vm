@@ -89,9 +89,9 @@
 | 能力 | 当前实现 | 当前缺口 | 结论 |
 | --- | --- | --- | --- |
 | AArch64 标量指令 | `nativevm/a64_cpu.cc` + decode smoke | 未证明覆盖全部用户态编码；部分未知编码显式失败 | 部分完成 |
-| FP/SIMD | 已覆盖 selected scalar/vector/NEON/atomic | FP 异常、NaN/舍入、全部 lane shape 和扩展未闭环 | 部分完成 |
+| FP/SIMD | 已覆盖 selected scalar/vector/NEON/atomic，以及整数 compare/pairwise、ABS/NEG/CLZ/RBIT/byte reverse、saturating narrow/shift-narrow、widening multiply-long 和 SQDMULH/SQRDMULH | FP 异常、NaN/舍入、剩余 lane shape 和扩展未闭环 | 部分完成 |
 | Memory ordering/atomics | exclusive、CAS、LDADD、SWP 等有测试 | 完整 acquire/release 序列、跨线程压力和 fault 边界未闭环 | 部分完成 |
-| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、精确白名单整数 NEON、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复 | SIMD-FP/scalar-FP 当前走共享 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
+| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、精确白名单整数 NEON、无 flag 副作用的 FMOV/FABS/FNEG/vector ABS/NEG、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复 | 带 FPSR/异常语义的 SIMD-FP/scalar-FP 仍走 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
 | AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效、跨解释器 NZCV 位域转换和显式 runtime/fault 边界 | scalar-FP 原生 codegen 与完整 ISA/frames 尚未完成 | 部分完成 |
 | Bionic syscall | `guest_syscall.cc` 覆盖 FD、mmap、socket、stat、inotify 等 | UID/GID/SELinux/挂载/路径逃逸策略不完整 | 部分完成 |
 | pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试 | 取消/析构仍有扩展边界需继续压测 | 已验证主链 |
@@ -247,12 +247,18 @@ contract adapters
   `syscall_handler_`，BRK 直接进入共享 trap/fault 路径，处理后从 Guest PC+4
   继续执行；native/JNI 调用通过既有 `BL/BR/RET` 与外部 thunk 边界复用同一调用桥，
   不复制第二套实现。
-- scalar FP 指令暂时统一走共享 runtime boundary。全量差分证明宿主 `FCVTZS`
+- 带舍入/flag/trap 语义的 scalar FP 指令走共享 runtime boundary。全量差分证明宿主 `FCVTZS`
   的 `FPSR` 累计异常位与 Guest 解释器不一致，且 trap 时目标寄存器可能已有
-  微架构中间值；在精确 FP 状态/提交语义完成前不把 scalar FP 计入原生 JIT 覆盖。
+  微架构中间值；带 flag/异常语义的 scalar FP 保持 boundary。
+- FMOV（GPR/SIMD immediate 等）以及 scalar/vector FABS/FNEG 不写 FPSR，已恢复
+  原生执行；ABI 的 Q8-Q15 和完整 Q0-Q31 仍在 JIT 私有帧中保存/恢复。
 - 通用 SIMD data/memory class 默认走共享 boundary；解释器已精确实现的整数
   ADD/SUB/MUL、logical、shift、long/reduction、CNT/UADDLV、DUP/MOVI、TBL/
-  permute/EXT 白名单恢复原生执行，SIMD-FP
+  permute/EXT、pairwise min/max、integer compare/test、ABS/NEG/MVN/CLZ/RBIT/
+  REV16/32/64、SQXTN/UQXTN、SQDMULH/SQRDMULH、SQSHRN/UQSHRN/
+  SQSHRUN/SQRSHRN/UQRSHRN/SQRSHRUN、SMULL/UMULL/SMLAL/UMLAL/
+  SQDMULL 已补齐共享解释器语义；
+  新补齐的扩展 NEON 默认走显式 boundary，SIMD-FP
   仍走 boundary。旧 broad class mask 会把 `0xFFFFFFFF` 等未知编码误收为可编译
   指令并触发宿主 UDf；新策略保证未知编码进入 fallback 诊断而非宿主执行。
 - JIT 增加 fallback 计数、最后 unsupported PC/instruction；设备 `VmJit` 暴露
@@ -260,6 +266,8 @@ contract adapters
   供兼容矩阵区分原生、显式边界和真正 fallback。
 - native code cache 改为 code-epoch 全局失效、每 CPU 最多 512 块，块映射随
   CPU 实例销毁；避免 SMC、模块替换或长时间运行后旧块无界累积。
+- 新增 600 入口/512 块容量压力 fixture，验证淘汰后继续执行且 CPU 销毁后
+  code-cache 计数回到基线。
 - `CNTVCT_EL0`/`CNTPCT_EL0`/`PMCCNTR_EL0` 统一走显式 runtime boundary，由共享
   decoder/时钟实现取值后再恢复 JIT，避免把宿主 counter frequency 错当 Guest
   nanoseconds；对应 native system/libc 组合探针在 JIT 开启时通过。
@@ -751,6 +759,12 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `A64-NJIT-024` | `nativevm/a64_decode_smoke` | JIT code-cache mapping 计数随 CPU 实例销毁归零，不泄漏全局 block |
 | `A64-NJIT-025` | `nativevm/a64_decode_smoke` | 白名单整数 NEON ADD 由 JIT 原生执行，lane 结果与解释器一致 |
 | `A64-NJIT-026` | `nativevm/a64_decode_smoke` | 白名单 CNT/DUP 在同一原生块执行，bit-count 与广播 lane 正确 |
+| `A64-NJIT-027` | `nativevm/a64_decode_smoke` | FMOV immediate/GPR 在同一 JIT 块执行，位模式精确 |
+| `A64-NJIT-028` | `nativevm/a64_decode_smoke` | vector FABS/FNEG 无 FPSR 副作用并原生执行，lanes 精确 |
+| `A64-NJIT-029` | `nativevm/a64_decode_smoke` | 600 个独立入口触发 512 块上限、FIFO 淘汰与销毁回收 |
+| `A64-NJIT-030` | `nativevm/a64_decode_smoke` | 扩展 NEON fixture 经 JIT 显式 boundary 执行，不增加 unknown-opcode fallback |
+| `A64-SIMD-002` | `nativevm/a64_extended_smoke` | integer compare/pairwise、ABS/NEG/CLZ/RBIT/reverse、饱和 narrow、SQDMULH/SQRDMULH 的解释器/JIT 差分与非法 shape fault |
+| `A64-SIMD-003` | `nativevm/a64_extended_smoke` | 饱和 shift-narrow、widening multiply-long、128-bit 向量上下半区、源/目标别名与 QC 饱和边界在解释器/JIT 下逐 lane 一致 |
 | `VFS-ROOT-001` | `RuntimeVfsProbe.privateRoots()` | files/cache/databases/shared_prefs/external 路径投影 |
 | `VFS-ESCAPE-001` | `RuntimeVfsProbe.hostEscapeDenied()` | 宿主私有目录不可见；路径穿越和 symlink 被拒绝 |
 | `VFS-FD-001` | `RuntimeVfsProbe.fdLifecycle()` | CLOEXEC、dup、readlink、rename/unlink、errno |
