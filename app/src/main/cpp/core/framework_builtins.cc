@@ -1734,7 +1734,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
   }
 
   VClass* system_properties =
-      MakeClass(linker, &all, "Landroid/os/SystemProperties;", object, 0,
+      MakeClass(linker, &all, "Landroid/os/VmSystemProperties;", object, 0,
                 kAccPublic | kAccFinal);
   if (system_properties != nullptr) {
     AddIntrinsicMethod(system_properties, "get", {"Ljava/lang/String;"},
