@@ -103,6 +103,9 @@
   `ZHObjectAllRegistry.registry` 被设为有效 `ConcurrentHashMap`；随后
   `JniLib.cL` 的原生返回值仍为字面量 `0`。受控 JIT 实验将其执行时间从约
   10 秒降到约 2.7 秒，但返回值不变，因此该阻断不是字段写入错误或执行超时。
+- 默认 JIT 受控实验能执行到 native fault fixture，但 Guest 运行期间的通用
+  CrashGuard 会替换进程级同步信号 action；当前没有不侵入第三方 native 的安全
+  链式方案，因此 JIT 继续保持显式开关，显式 JIT 差分和 fault 套件仍全部通过。
 
 该证据要求下一轮优化落在通用 native/JNI 调用桥、A64 热点执行和加固 common
 initialization 所需的标准 JNI/reflection 行为上，不能通过业务名称分支绕过。
