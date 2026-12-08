@@ -253,6 +253,33 @@ int main() {
                     A64JitInstructionCount() - neon_instructions_before == 2,
                 "JIT executes whitelisted integer NEON natively");
 
+  const uintptr_t native_neon_count_base = base + 0xE60;
+  cpu.context().vector[0][0] = 0x0F;
+  cpu.context().vector[0][1] = 0x01;
+  pass &= Check(WriteProgram(&memory, native_neon_count_base,
+                             {
+                                 0x0E205800u,  // cnt v0.8b, v0.8b
+                                 0x4E010C01u,  // dup v1.16b, w0
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native integer-SIMD misc fixture written");
+  const uint64_t neon_count_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_neon_count =
+      cpu.Call(native_neon_count_base, {0xA5});
+  SetA64JitEnabled(false);
+  bool native_neon_count_ok = native_neon_count.ok &&
+                              cpu.context().vector[0][0] == 4 &&
+                              cpu.context().vector[0][1] == 1;
+  for (uint8_t value : cpu.context().vector[1]) {
+    native_neon_count_ok &= value == 0xA5;
+  }
+  pass &= Check(native_neon_count_ok &&
+                    A64JitInstructionCount() -
+                            neon_count_instructions_before ==
+                        3,
+                "JIT executes whitelisted CNT/DUP NEON natively");
+
   const uintptr_t native_nzcv_base = base + 0x480;
   pass &= Check(WriteProgram(&memory, native_nzcv_base,
                              {

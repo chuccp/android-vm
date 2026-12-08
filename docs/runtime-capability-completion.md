@@ -251,7 +251,8 @@ contract adapters
   的 `FPSR` 累计异常位与 Guest 解释器不一致，且 trap 时目标寄存器可能已有
   微架构中间值；在精确 FP 状态/提交语义完成前不把 scalar FP 计入原生 JIT 覆盖。
 - 通用 SIMD data/memory class 默认走共享 boundary；解释器已精确实现的整数
-  ADD/SUB/MUL、logical、shift、long/reduction 白名单恢复原生执行，SIMD-FP
+  ADD/SUB/MUL、logical、shift、long/reduction、CNT/UADDLV、DUP/MOVI、TBL/
+  permute/EXT 白名单恢复原生执行，SIMD-FP
   仍走 boundary。旧 broad class mask 会把 `0xFFFFFFFF` 等未知编码误收为可编译
   指令并触发宿主 UDf；新策略保证未知编码进入 fallback 诊断而非宿主执行。
 - JIT 增加 fallback 计数、最后 unsupported PC/instruction；设备 `VmJit` 暴露
@@ -749,6 +750,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `A64-NJIT-023` | `nativevm/a64_decode_smoke` | SVC boundary 计数增长，与 native instruction/fallback 指标独立 |
 | `A64-NJIT-024` | `nativevm/a64_decode_smoke` | JIT code-cache mapping 计数随 CPU 实例销毁归零，不泄漏全局 block |
 | `A64-NJIT-025` | `nativevm/a64_decode_smoke` | 白名单整数 NEON ADD 由 JIT 原生执行，lane 结果与解释器一致 |
+| `A64-NJIT-026` | `nativevm/a64_decode_smoke` | 白名单 CNT/DUP 在同一原生块执行，bit-count 与广播 lane 正确 |
 | `VFS-ROOT-001` | `RuntimeVfsProbe.privateRoots()` | files/cache/databases/shared_prefs/external 路径投影 |
 | `VFS-ESCAPE-001` | `RuntimeVfsProbe.hostEscapeDenied()` | 宿主私有目录不可见；路径穿越和 symlink 被拒绝 |
 | `VFS-FD-001` | `RuntimeVfsProbe.fdLifecycle()` | CLOEXEC、dup、readlink、rename/unlink、errno |

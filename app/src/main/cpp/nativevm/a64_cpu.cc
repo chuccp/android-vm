@@ -420,13 +420,31 @@ bool IsNativeIntegerVectorInstruction(uint32_t instruction) {
     return true;
   }
   const uint32_t immediate_shift = instruction & 0xBF80FC00u;
-  return immediate_shift == 0x0F005400u ||
-         immediate_shift == 0x0F003C00u ||
-         immediate_shift == 0x2F003C00u ||
-         immediate_shift == 0x0F001400u ||
-         immediate_shift == 0x2F001400u ||
-         immediate_shift == 0x2F004400u ||
-         immediate_shift == 0x2F005400u;
+  if (immediate_shift == 0x0F005400u ||
+      immediate_shift == 0x0F003C00u ||
+      immediate_shift == 0x2F003C00u ||
+      immediate_shift == 0x0F001400u ||
+      immediate_shift == 0x2F001400u ||
+      immediate_shift == 0x2F004400u ||
+      immediate_shift == 0x2F005400u) {
+    return true;
+  }
+  if ((instruction & 0xBFFFFC00u) == 0x0E205800u ||
+      (instruction & 0xBFFFFC00u) == 0x2E303800u ||
+      (instruction & 0xBFFFFC00u) == 0x0E020000u ||
+      (instruction & 0xBFE0FC00u) == 0x0E000C00u ||
+      (instruction & 0xBFE0FC00u) == 0x0E000400u ||
+      (instruction & 0x9F800400u) == 0x0F000400u ||
+      (instruction & 0xBFF8FC00u) == 0x2E004000u) {
+    return true;
+  }
+  const uint32_t move_lane = instruction & 0x3FE0FC00u;
+  if (move_lane == 0x0E003C00u || move_lane == 0x0E002C00u) {
+    return true;
+  }
+  const uint32_t permute = instruction & 0xBFE0FC00u;
+  return permute == 0x0E001800u || permute == 0x0E003800u ||
+         permute == 0x0E002800u;
 }
 
 bool IsNativeRuntimeBoundary(uint32_t instruction) {
