@@ -78,7 +78,7 @@
   okio 的裁剪集合；
 - `tools/imported_apk_tests.sh`：target-app 的 UI/native/MCP 主链通过；
 - Native manifest：由 `tools/generate_native_manifests.py` 生成；fixture 14 个
-  模块、221 个 unique undefined symbols，当前 fixture 内 unresolved=0；
+  模块、224 个 unique undefined symbols，当前 fixture 内 unresolved=0；
 - `tools/demand_report/demand_classes.tsv`：静态需求扫描记录 979 个 `MISS`、
   226 个 `lib`、158 个 `apk`、48 个 `builtin` 类。
 
@@ -95,7 +95,7 @@
 | AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效、跨解释器 NZCV 位域转换和显式 runtime/fault 边界 | scalar-FP 原生 codegen 与完整 ISA/frames 尚未完成 | 部分完成 |
 | Bionic syscall | `guest_syscall.cc` 覆盖 FD、mmap、socket、stat、inotify 等 | UID/GID/SELinux/挂载/路径逃逸策略不完整 | 部分完成 |
 | pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试 | 取消/析构仍有扩展边界需继续压测 | 已验证主链 |
-| signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
+| signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer；pending 聚合计数让空闲指令边界跳过全局锁 | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
 | ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、handle 依赖闭包 dlsym、RTLD_GLOBAL/LOCAL、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |
 | 平台 NDK 库 | libc/libm/libdl/liblog、jnigraphics BitmapInfo/lock/unlock，以及真实 EGL/GLES 面 | libandroid 和 jnigraphics 其余高级符号仍需扩展 | 部分完成 |
@@ -409,6 +409,9 @@ contract adapters
 - `GuestThreadManager` 已覆盖 create/join/detach、mutex/cond/rwlock/barrier/
   once/spin、cleanup、cancel、TLS module、futex 和 carrier。
 - `GuestSignalDispatcher` 已覆盖 per-thread mask/pending、ucontext、timer。
+  每条 Guest 指令的 pending 检查先通过原子计数判断；没有待处理 signal 时直接
+  返回，不再获取全局 dispatcher mutex。pending 位仍只在同一 mutex 下修改，
+  快路径不改变 signal 的排队与投递语义。
 - JNI handle table 已区分 local/global/weak global，并有 local frame。
 - `AttachCurrentThread` 当前只返回已有 Env；`DetachCurrentThread` 是 no-op。
 - 尚未实现完整 CheckJNI。
@@ -797,6 +800,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `THREAD-001` | `RuntimeThreadProbe.pthreadLifecycle()` | create/join/detach/cancel/cleanup/robust mutex |
 | `TLS-001` | `RuntimeThreadProbe.perThreadIdentity()` | TLS module、DTV、errno、Java Thread/JNIEnv 一致 |
 | `SIGNAL-001` | `RuntimeSignalProbe.threadDirected()` | mask/pending/ucontext/altstack/SA_RESTART |
+| `SIGNAL-002` | `nativevm/signal_smoke` | blocked→pending→unblock→sigwait 完整跨越 pending 计数的零/非零状态，消费后仍可继续投递与故障恢复 |
 | `JNI-ATTACH-001` | `RuntimeJniProbe.attachCycle()` | Attach/Detach、thread-local ref、异常跨越 native 返回 |
 | `JNI-CHECK-001` | `RuntimeJniProbe.invalidCalls()` | CheckJNI 对非法 class/ref/thread/signature 的诊断 |
 | `ELF-GRAPH-001` | `RuntimeElfProbe.neededGraph()` | A→B→C、循环、版本符号、缺失依赖错误链 |
@@ -862,7 +866,7 @@ target-app/src/main/cpp/
 当前设备验收结果：
 
 ```text
-runtime completion: pass=53 gap=1 fail=0
+runtime completion: pass=56 gap=1 fail=0
 RUNTIME COMPLETION BASELINE PASS
 ```
 

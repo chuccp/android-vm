@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <chrono>
 #include <condition_variable>
@@ -47,6 +48,8 @@ class GuestSignalDispatcher {
   };
 
   ThreadState& StateFor(GuestThread* thread);
+  void SetPending(ThreadState& state, int signal_number);
+  void ClearPending(ThreadState& state, int signal_number);
   bool QueueSignal(int signal_number, GuestThread* thread, A64Cpu& cpu,
                    std::string* error);
   int SetErrno(GuestThread* thread, int errno_value);
@@ -71,6 +74,7 @@ class GuestSignalDispatcher {
   GuestThread* timer_target_ = nullptr;
   std::map<GuestThread*, ThreadState> thread_states_;
   std::map<int, SignalAction> actions_;
+  std::atomic<uint64_t> pending_signal_count_{0};
 };
 
 }  // namespace dexvm::nativevm

@@ -106,11 +106,29 @@ bool GuestSignalDispatcher::IsSignalSymbol(const std::string& name) {
   return symbols.find(name) != symbols.end();
 }
 
+void GuestSignalDispatcher::SetPending(ThreadState& state,
+                                       int signal_number) {
+  const uint64_t bit = SignalBit(signal_number);
+  if ((state.pending & bit) == 0) {
+    state.pending |= bit;
+    pending_signal_count_.fetch_add(1, std::memory_order_release);
+  }
+}
+
+void GuestSignalDispatcher::ClearPending(ThreadState& state,
+                                         int signal_number) {
+  const uint64_t bit = SignalBit(signal_number);
+  if ((state.pending & bit) != 0) {
+    state.pending &= ~bit;
+    pending_signal_count_.fetch_sub(1, std::memory_order_release);
+  }
+}
+
 void GuestSignalDispatcher::PostSignal(int signal_number,
                                        GuestThread* thread) {
   if (thread == nullptr || signal_number <= 0 || signal_number >= 64) return;
   std::lock_guard<std::mutex> lock(mutex_);
-  StateFor(thread).pending |= SignalBit(signal_number);
+  SetPending(StateFor(thread), signal_number);
   pending_cv_.notify_all();
 }
 
@@ -244,7 +262,7 @@ bool GuestSignalDispatcher::Deliver(int signal_number, GuestThread* thread,
   {
     std::lock_guard<std::mutex> lock(mutex_);
     ThreadState& mutable_state = StateFor(thread);
-    mutable_state.pending &= ~bit;
+    ClearPending(mutable_state, signal_number);
     mutable_state.blocked |=
         action.mask | ((action.flags & kSaNodefer) != 0 ? 0 : bit);
   }
@@ -337,14 +355,14 @@ bool GuestSignalDispatcher::QueueSignal(int signal_number, GuestThread* thread,
     ThreadState& state = StateFor(thread);
     blocked = state.blocked;
     if ((blocked & SignalBit(signal_number)) != 0) {
-      state.pending |= SignalBit(signal_number);
+      SetPending(state, signal_number);
       pending_cv_.notify_all();
       return true;
     }
   }
   if (thread != threads_.Current()) {
     std::lock_guard<std::mutex> lock(mutex_);
-    StateFor(thread).pending |= SignalBit(signal_number);
+    SetPending(StateFor(thread), signal_number);
     pending_cv_.notify_all();
     return true;
   }
@@ -354,6 +372,9 @@ bool GuestSignalDispatcher::QueueSignal(int signal_number, GuestThread* thread,
 bool GuestSignalDispatcher::CheckPending(A64Cpu& cpu, std::string* error) {
   GuestThread* current = threads_.Current();
   if (current == nullptr) return true;
+  if (pending_signal_count_.load(std::memory_order_acquire) == 0) {
+    return true;
+  }
   int signal_number = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -624,7 +645,7 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
       const int pending = std::countr_zero(state.pending & set);
       if (pending == 64) return EAGAIN;
       const int signal_number = pending + 1;
-      state.pending &= ~SignalBit(signal_number);
+      ClearPending(state, signal_number);
       lock.unlock();
       if (name == "sigwait") {
         address_space_.WriteU32(cpu.ReadX(1), signal_number);

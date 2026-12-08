@@ -146,6 +146,11 @@ int main() {
   pass &= Check(waited.ok && waited.value == 0 && waited_signal == 12 &&
                     handler_count == 2,
                 "sigwait consumes the pending Guest signal");
+  runtime.CallAddress(procmask_token, {1, blocked_set, 0});
+  runtime.CallAddress(raise_token, {12});
+  runtime.address_space().ReadU32(counter, &handler_count);
+  pass &= Check(handler_count == 3,
+                "signal delivery resumes after sigwait clears the pending state");
 
   const uint64_t fault_handler = state + 0x500;
   const uint64_t fault_counter = state + 0x600;
