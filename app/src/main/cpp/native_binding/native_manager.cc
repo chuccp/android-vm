@@ -6,6 +6,7 @@
 
 #include <deque>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iterator>
 #include <map>
 #include <set>
@@ -28,6 +30,7 @@
 #include "core/exception.h"
 #include "core/interpreter.h"
 #include "native_binding/guest_native_jni_runtime.h"
+#include "native_binding/guest_native_search.h"
 #include "guest_jni/jni_env.h"
 #include "nativevm/elf_image.h"
 #include "nativevm/guest_native_runtime.h"
@@ -792,24 +795,42 @@ void RegisterEnvForState(VMState* state, JNIEnvExt* env) {
 // Guest Native VM backend
 // =====================================================================
 
+void NativeManager::AddGuestNativeSearchPath(const std::string& path) {
+  if (path.empty()) return;
+  std::error_code error;
+  const std::string normalized =
+      std::filesystem::weakly_canonical(path, error).string();
+  const std::string value = error ? path : normalized;
+  if (std::find(guest_native_search_paths_.begin(),
+                guest_native_search_paths_.end(),
+                value) == guest_native_search_paths_.end()) {
+    guest_native_search_paths_.push_back(value);
+  }
+}
+
 bool NativeManager::LoadGuestNativeLibrary(
     JNIEnvExt* env, const std::string& path, VObject* class_loader,
     std::string* error_msg) {
   std::string local_error;
   if (error_msg == nullptr) error_msg = &local_error;
   error_msg->clear();
+  std::string library_path;
+  if (!ResolveGuestNativeLibraryPath(path, guest_native_search_paths_,
+                                     &library_path, error_msg)) {
+    return false;
+  }
   uint8_t elf_header[20] = {};
   {
-    std::ifstream header(path, std::ios::binary);
+    std::ifstream header(library_path, std::ios::binary);
     if (!header ||
         !header.read(reinterpret_cast<char*>(elf_header), sizeof(elf_header))) {
-      *error_msg = "nativevm: cannot read ELF header " + path;
+      *error_msg = "nativevm: cannot read ELF header " + library_path;
       return false;
     }
   }
   if (std::memcmp(elf_header, "\x7f" "ELF", 4) != 0 ||
       elf_header[4] != 2 || elf_header[5] != 1) {
-    *error_msg = "nativevm: invalid ELF64 header " + path;
+    *error_msg = "nativevm: invalid ELF64 header " + library_path;
     return false;
   }
   const uint16_t machine =
@@ -820,21 +841,23 @@ bool NativeManager::LoadGuestNativeLibrary(
 #if defined(__x86_64__)
     // The APK supplies x86_64 ELF; the same-ABI Android backend executes it
     // while JNI_OnLoad/RegisterNatives still use VM-owned JNI tables.
-    return LoadNativeLibrary(env, path, class_loader, nullptr, error_msg);
+    return LoadNativeLibrary(env, library_path, class_loader, nullptr,
+                             error_msg);
 #else
     *error_msg = "nativevm: x86_64 ELF requires an x86_64 Android build: " +
-                 path;
+                 library_path;
     return false;
 #endif
   }
   if (machine != kMachineAarch64) {
     *error_msg = "nativevm: unsupported ELF machine " +
-                 std::to_string(machine) + ": " + path;
+                 std::to_string(machine) + ": " + library_path;
     return false;
   }
-  if (SharedLibrary* library = Find(path)) {
+  if (SharedLibrary* library = Find(library_path)) {
     if (library->class_loader != class_loader) {
-      *error_msg = "guest native library class loader mismatch: " + path;
+      *error_msg =
+          "guest native library class loader mismatch: " + library_path;
       return false;
     }
     return library->on_load_ok;
@@ -852,9 +875,9 @@ bool NativeManager::LoadGuestNativeLibrary(
     }
   }
 
-  std::ifstream input(path, std::ios::binary);
+  std::ifstream input(library_path, std::ios::binary);
   if (!input) {
-    *error_msg = "nativevm: cannot read " + path;
+    *error_msg = "nativevm: cannot read " + library_path;
     return false;
   }
   std::vector<uint8_t> image{std::istreambuf_iterator<char>(input),
@@ -863,26 +886,34 @@ bool NativeManager::LoadGuestNativeLibrary(
   if (!nativevm::ElfImage::ReadDependencies(image, &dependencies, error_msg)) {
     return false;
   }
-  const size_t slash = path.find_last_of('/');
+  const size_t slash = library_path.find_last_of('/');
   const std::string directory =
-      slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
+      slash == std::string::npos ? std::string()
+                                 : library_path.substr(0, slash);
+  std::vector<std::string> dependency_roots;
+  if (!directory.empty()) dependency_roots.push_back(directory);
+  dependency_roots.insert(dependency_roots.end(),
+                          guest_native_search_paths_.begin(),
+                          guest_native_search_paths_.end());
   for (const std::string& dependency : dependencies) {
     if (dependency.empty() || dependency.find('/') != std::string::npos) {
       *error_msg = "nativevm: unsupported DT_NEEDED path " + dependency;
       return false;
     }
-    const std::string candidate = directory + dependency;
-    std::ifstream exists(candidate, std::ios::binary);
-    if (!exists) {
-      static const std::set<std::string> kPlatformLibraries = {
-          "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
-          "libz.so", "libstdc++.so", "libnativehelper.so", "ld-android.so",
-      };
-      if (kPlatformLibraries.find(dependency) != kPlatformLibraries.end()) {
-        continue;
-      }
+    static const std::set<std::string> kPlatformLibraries = {
+        "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
+        "libz.so", "libstdc++.so", "libnativehelper.so", "ld-android.so",
+    };
+    if (kPlatformLibraries.find(dependency) != kPlatformLibraries.end()) {
+      continue;
+    }
+    std::string candidate;
+    std::string resolution_error;
+    if (!ResolveGuestNativeLibraryPath(dependency, dependency_roots,
+                                       &candidate, &resolution_error)) {
       *error_msg = "nativevm: DT_NEEDED not found: " + dependency +
-                   " (required by " + path + ")";
+                   " (required by " + library_path + "): " +
+                   resolution_error;
       return false;
     }
     if (Find(candidate) == nullptr &&
@@ -892,14 +923,15 @@ bool NativeManager::LoadGuestNativeLibrary(
       return false;
     }
   }
-  nativevm::NativeLoadResult loaded = guest_runtime_->Load(image, path);
+  nativevm::NativeLoadResult loaded =
+      guest_runtime_->Load(image, library_path);
   if (!loaded.ok) {
     *error_msg = loaded.error;
     return false;
   }
 
   auto entry = std::make_unique<SharedLibrary>();
-  entry->path = path;
+  entry->path = library_path;
   entry->class_loader = class_loader;
   entry->class_loader_allocator = class_loader;
   entry->guest_native = true;

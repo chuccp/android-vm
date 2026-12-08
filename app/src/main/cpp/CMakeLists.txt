@@ -107,6 +107,7 @@ target_link_libraries(dexvm_runtime PRIVATE dexvm_model)
 
 add_library(dexvm_jni STATIC
   native_binding/guest_native_jni_runtime.cc
+  native_binding/guest_native_search.cc
   guest_jni/handle_table.cc
   guest_jni/jni_env.cc
   native_binding/native_manager.cc

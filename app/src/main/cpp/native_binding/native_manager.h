@@ -81,10 +81,14 @@ class NativeManager {
                                const std::string& data_root) {
     guest_process_package_ = package_name;
     guest_process_data_root_ = data_root;
+    if (!data_root.empty()) {
+      AddGuestNativeSearchPath(data_root + "/nativeLibDir");
+    }
     if (guest_vm_ != nullptr) {
       guest_vm_->SetProcessIdentity(package_name, data_root);
     }
   }
+  void AddGuestNativeSearchPath(const std::string& path);
 
   // @CriticalNative 延迟设置缓冲（docs 16.3：类未 visibly initialized 时延迟）
   struct DeferredNative {
@@ -99,6 +103,7 @@ class NativeManager {
   std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;
   std::string guest_process_package_;
   std::string guest_process_data_root_;
+  std::vector<std::string> guest_native_search_paths_;
 };
 
 // ---- RegisterNatives / UnregisterNatives（jni_internal.cc:2701-2830）----

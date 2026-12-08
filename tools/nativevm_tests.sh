@@ -226,6 +226,14 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
+  "$CPP/native_binding/guest_native_search.cc" \
+  "$CPP/tests/nativevm/guest_native_search_smoke.cc" \
+  -o "$OUT/guest_native_search_smoke"
+
+xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
@@ -468,6 +476,8 @@ echo "==== guest pthread synchronization ===="
 echo "==== Guest RELR/IFUNC/dynamic symbols ===="
 "$OUT/advanced_load_smoke" "$IFUNC_PROVIDER" "$ADVANCED" "$ANDROID_PACKED" \
   "$CYCLE_A" "$CYCLE_B"
+echo "==== Guest native namespace search ===="
+"$OUT/guest_native_search_smoke"
 
 echo "==== Android packed RELA ===="
 "$OUT/android_packed_load_smoke" "$IFUNC_PROVIDER" "$ANDROID_PACKED"
