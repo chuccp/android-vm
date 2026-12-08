@@ -30,12 +30,15 @@ bool Check(bool condition, const std::string& message) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 4) return 2;
+  if (argc != 6) return 2;
   std::vector<uint8_t> provider;
   std::vector<uint8_t> elf;
   std::vector<uint8_t> unloadable;
+  std::vector<uint8_t> cycle_a;
+  std::vector<uint8_t> cycle_b;
   if (!ReadFile(argv[1], &provider) || !ReadFile(argv[2], &elf) ||
-      !ReadFile(argv[3], &unloadable)) {
+      !ReadFile(argv[3], &unloadable) || !ReadFile(argv[4], &cycle_a) ||
+      !ReadFile(argv[5], &cycle_b)) {
     return 2;
   }
   using namespace dexvm::nativevm;
@@ -254,6 +257,28 @@ int main(int argc, char** argv) {
                     !provider_resolved_again &&
                     soname_runtime.loaded_module_count() == 2,
                 "DT_SONAME deduplicates a dependency loaded under a new path");
+
+  GuestNativeRuntime cycle_runtime;
+  NativeLoadResult cycle_loaded = cycle_runtime.LoadWithDependencies(
+      cycle_a, "libcycle_a.so",
+      [&](const std::string& name, std::vector<uint8_t>* bytes,
+          std::string* load_error) {
+        if (name == "libcycle_b.so") {
+          *bytes = cycle_b;
+          return true;
+        }
+        if (load_error != nullptr) {
+          *load_error = "unexpected cycle dependency " + name;
+        }
+        return false;
+      });
+  NativeCallResult cycle_call =
+      cycle_runtime.CallExport("CycleAThroughB", {5});
+  pass &= Check(cycle_loaded.ok && cycle_call.ok && cycle_call.value == 9 &&
+                    cycle_runtime.loaded_module_count() == 2,
+                cycle_loaded.ok
+                    ? "mutually dependent Guest modules resolve deferred relocations"
+                    : cycle_loaded.error);
   std::cout << (pass ? "ADVANCED LOAD ALL PASS\n" : "ADVANCED LOAD FAIL\n");
   return pass ? 0 : 1;
 }

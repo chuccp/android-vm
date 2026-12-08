@@ -16,8 +16,37 @@ ANDROID_PACKED="$OUT/libhardened_android_packed.so"
 TLS_LIBRARY="$OUT/libhardened_tls.so"
 SMC_LIBRARY="$OUT/libhardened_smc.so"
 SIGNAL_LIBRARY="$OUT/libhardened_signal.so"
+CYCLE_A="$OUT/libcycle_a.so"
+CYCLE_B="$OUT/libcycle_b.so"
+CYCLE_STUBS="$OUT/cycle-stubs"
+
+ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}"
+NDK_CLANG="$(find "$ANDROID_SDK_ROOT/ndk" \
+  -path '*/toolchains/llvm/prebuilt/*/bin/clang++' |
+  sort -V | tail -1)"
+if [ -z "$NDK_CLANG" ]; then
+  echo "nativevm_tests: Android NDK clang++ not found" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT"
+mkdir -p "$CYCLE_STUBS"
+
+"$NDK_CLANG" --target=aarch64-linux-android26 -fPIC -shared -nostdlib++ \
+  -Wl,-soname,libcycle_a.so \
+  "$CPP/tests/nativevm/fixtures/cycle_a_stub.cpp" \
+  -o "$CYCLE_STUBS/libcycle_a.so"
+"$NDK_CLANG" --target=aarch64-linux-android26 -fPIC -shared -nostdlib++ \
+  -Wl,-soname,libcycle_b.so \
+  "$CPP/tests/nativevm/fixtures/cycle_b_stub.cpp" \
+  -o "$CYCLE_STUBS/libcycle_b.so"
+
+"$NDK_CLANG" --target=aarch64-linux-android26 -fPIC -shared -nostdlib++ \
+  -Wl,-soname,libcycle_a.so -L"$CYCLE_STUBS" -Wl,--no-as-needed -lcycle_b \
+  "$CPP/tests/nativevm/fixtures/cycle_a.cpp" -o "$CYCLE_A"
+"$NDK_CLANG" --target=aarch64-linux-android26 -fPIC -shared -nostdlib++ \
+  -Wl,-soname,libcycle_b.so -L"$CYCLE_STUBS" -Wl,--no-as-needed -lcycle_a \
+  "$CPP/tests/nativevm/fixtures/cycle_b.cpp" -o "$CYCLE_B"
 
 if [ ! -f "$TARGET_APK" ]; then
   echo "==== build target-app ===="
@@ -437,7 +466,8 @@ echo "==== guest pthread synchronization ===="
 "$OUT/pthread_sync_smoke"
 
 echo "==== Guest RELR/IFUNC/dynamic symbols ===="
-"$OUT/advanced_load_smoke" "$IFUNC_PROVIDER" "$ADVANCED" "$ANDROID_PACKED"
+"$OUT/advanced_load_smoke" "$IFUNC_PROVIDER" "$ADVANCED" "$ANDROID_PACKED" \
+  "$CYCLE_A" "$CYCLE_B"
 
 echo "==== Android packed RELA ===="
 "$OUT/android_packed_load_smoke" "$IFUNC_PROVIDER" "$ANDROID_PACKED"

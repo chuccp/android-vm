@@ -55,7 +55,13 @@ class ElfImage {
       uint32_t generation,
       std::string* error,
       const std::set<std::string>& external_ifunc_symbols = {},
-      TlsOffsetAllocator tls_offset_allocator = {});
+      TlsOffsetAllocator tls_offset_allocator = {},
+      bool allow_unresolved_symbols = false);
+
+  bool ResolvePendingRelocations(
+      GuestAddressSpace& address_space,
+      const std::map<std::string, uint64_t>& external_symbols,
+      std::string* error);
 
   static bool ReadDependencies(const std::vector<uint8_t>& bytes,
                                std::vector<std::string>* dependencies,
@@ -93,6 +99,14 @@ class ElfImage {
  private:
   ElfImage() = default;
 
+  struct PendingRelocation {
+    uintptr_t target = 0;
+    std::string symbol;
+    std::string version;
+    int64_t addend = 0;
+    bool hidden_version = false;
+  };
+
   std::string guest_path_;
   std::string soname_;
   std::vector<std::string> needed_;
@@ -110,6 +124,7 @@ class ElfImage {
   size_t mapped_size_ = 0;
   uint32_t generation_ = 0;
   size_t external_symbol_count_ = 0;
+  std::vector<PendingRelocation> pending_relocations_;
 };
 
 }  // namespace dexvm::nativevm

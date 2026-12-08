@@ -49,7 +49,8 @@ public:
   NativeLoadResult Load(const std::vector<uint8_t> &elf,
                         const std::string &guest_path,
                         bool run_initializers = true,
-                        bool exported_initializers_only = false);
+                        bool exported_initializers_only = false,
+                        bool allow_unresolved_symbols = false);
   using GuestLibraryResolver = std::function<bool(
       const std::string &guest_path, std::vector<uint8_t> *elf,
       std::string *error)>;

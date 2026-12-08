@@ -337,7 +337,8 @@ ElfImage::Load(GuestAddressSpace &address_space,
                const std::map<std::string, uint64_t> &external_symbols,
                uint32_t generation, std::string *error,
                const std::set<std::string> &external_ifunc_symbols,
-               TlsOffsetAllocator tls_offset_allocator) {
+               TlsOffsetAllocator tls_offset_allocator,
+               bool allow_unresolved_symbols) {
   if (generation == 0) {
     if (error != nullptr)
       *error = "nativevm: module generation is zero";
@@ -804,6 +805,18 @@ ElfImage::Load(GuestAddressSpace &address_space,
               ((symbols[symbol_index].info >> 4) & 0xFu) == 2 &&
               symbols[symbol_index].section_index == 0;
           if (!weak_undefined) {
+            if (allow_unresolved_symbols && !symbol_is_ifunc) {
+              image->pending_relocations_.push_back(
+                  PendingRelocation{target, name, version, addend, hidden});
+              value = 0;
+              if (!address_space.WriteU64(target, value)) {
+                if (error != nullptr) {
+                  *error = "nativevm: relocation target outside image";
+                }
+                return false;
+              }
+              return true;
+            }
             if (error != nullptr)
               *error = "nativevm: unresolved symbol " + name;
             return false;
@@ -1078,6 +1091,42 @@ ElfImage::Load(GuestAddressSpace &address_space,
       image->finalizers_.push_back(address);
   }
   return image;
+}
+
+bool ElfImage::ResolvePendingRelocations(
+    GuestAddressSpace &address_space,
+    const std::map<std::string, uint64_t> &external_symbols,
+    std::string *error) {
+  for (const PendingRelocation &relocation : pending_relocations_) {
+    uint64_t symbol = 0;
+    auto resolved = external_symbols.find(relocation.symbol);
+    if (!relocation.version.empty()) {
+      resolved = external_symbols.find(
+          relocation.symbol +
+          (relocation.hidden_version ? "@" : "@@") + relocation.version);
+    }
+    if (resolved == external_symbols.end()) {
+      resolved = external_symbols.find(relocation.symbol);
+    }
+    if (resolved == external_symbols.end()) {
+      if (error != nullptr) {
+        *error = "nativevm: unresolved cyclic dependency symbol " +
+                 relocation.symbol;
+      }
+      return false;
+    }
+    symbol = resolved->second;
+    const uint64_t value =
+        symbol + static_cast<uint64_t>(relocation.addend);
+    if (!address_space.WriteU64(relocation.target, value)) {
+      if (error != nullptr) {
+        *error = "nativevm: pending relocation target outside image";
+      }
+      return false;
+    }
+  }
+  pending_relocations_.clear();
+  return true;
 }
 
 bool ElfImage::has_symbol(const std::string &name) const {

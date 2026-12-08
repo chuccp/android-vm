@@ -3739,7 +3739,8 @@ uint64_t GuestNativeRuntime::GuestCStringLength(uint64_t address) const {
 NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t> &elf,
                                           const std::string &guest_path,
                                           bool run_initializers,
-                                          bool exported_initializers_only) {
+                                          bool exported_initializers_only,
+                                          bool allow_unresolved_symbols) {
   NativeLoadResult result;
   std::string error;
   if (next_module_generation_ == 0) {
@@ -3793,7 +3794,8 @@ NativeLoadResult GuestNativeRuntime::Load(const std::vector<uint8_t> &elf,
       address_space_, elf, guest_path, external, generation, &error,
       external_ifuncs, [this](uint64_t size, uint64_t alignment) {
         return threads_->ReserveTlsOffset(size, alignment);
-      });
+      },
+      allow_unresolved_symbols);
   if (image == nullptr) {
     result.error = std::move(error);
     return result;
@@ -3859,95 +3861,143 @@ NativeLoadResult GuestNativeRuntime::LoadWithDependencies(
     result.error = "nativevm: null Guest dependency resolver";
     return result;
   }
-  std::map<std::string, int> states;
+  std::map<std::string, int> discovery_states;
+  std::map<std::string, std::vector<uint8_t>> graph;
+  std::vector<std::string> load_order;
   std::set<std::string> dependencies;
   std::vector<std::string> chain;
-  auto is_loaded = [&](const std::string &name) {
-    return std::any_of(modules_.begin(), modules_.end(),
-                       [&](const auto &module) {
-                         return GuestPathMatches(module->guest_path(), name) ||
-                                module->soname() == name;
-                       });
+  auto find_loaded = [&](const std::string &name) {
+    return std::find_if(modules_.begin(), modules_.end(),
+                        [&](const auto &module) {
+                          return GuestPathMatches(module->guest_path(), name) ||
+                                 module->soname() == name;
+                        });
   };
   std::function<bool(const std::string &, const std::vector<uint8_t> &,
-                     NativeLoadResult *)>
-      load_node;
-  load_node = [&](const std::string &path, const std::vector<uint8_t> &bytes,
-                  NativeLoadResult *loaded_result) {
+                     std::string *)>
+      discover_node;
+  discover_node = [&](const std::string &path,
+                      const std::vector<uint8_t> &bytes, std::string *error) {
     if (chain.size() >= 64) {
-      loaded_result->error =
-          "nativevm: Guest dependency depth exceeds 64 at " + path;
+      *error = "nativevm: Guest dependency depth exceeds 64 at " + path;
       return false;
     }
-    const auto state = states.find(path);
-    if (state != states.end() && state->second == 2) {
-      *loaded_result = NativeLoadResult{};
-      loaded_result->ok = true;
-      return true;
-    }
-    if (state != states.end() && state->second == 1) {
-      std::string cycle;
-      for (const std::string &entry : chain) {
-        if (!cycle.empty()) cycle += " -> ";
-        cycle += entry;
-      }
-      if (!cycle.empty()) cycle += " -> ";
-      cycle += path;
-      loaded_result->error =
-          "nativevm: Guest dependency cycle: " + cycle;
-      return false;
-    }
-    states[path] = 1;
+    const auto state = discovery_states.find(path);
+    if (state != discovery_states.end() && state->second >= 1) return true;
+    discovery_states[path] = 1;
     chain.push_back(path);
     std::vector<std::string> needed;
-    std::string error;
-    if (!ElfImage::ReadDependencies(bytes, &needed, &error)) {
+    std::string dependency_error;
+    if (!ElfImage::ReadDependencies(bytes, &needed, &dependency_error)) {
       chain.pop_back();
-      loaded_result->error =
-          "nativevm: cannot inspect dependencies for " + path + ": " + error;
+      *error = "nativevm: cannot inspect dependencies for " + path + ": " +
+               dependency_error;
       return false;
     }
-    uint64_t dependency_steps = 0;
     for (const std::string &dependency : needed) {
       dependencies.insert(dependency);
-      if (IsPlatformLibraryDependency(dependency) || is_loaded(dependency)) {
+      if (IsPlatformLibraryDependency(dependency) ||
+          find_loaded(dependency) != modules_.end()) {
+        continue;
+      }
+      const auto dependency_state = discovery_states.find(dependency);
+      if (dependency_state != discovery_states.end() &&
+          dependency_state->second >= 1) {
         continue;
       }
       std::vector<uint8_t> dependency_bytes;
-      if (!resolver(dependency, &dependency_bytes, &error) ||
+      if (!resolver(dependency, &dependency_bytes, &dependency_error) ||
           dependency_bytes.empty()) {
         chain.pop_back();
-        loaded_result->error =
-            "nativevm: missing DT_NEEDED " + dependency + " required by " +
-            path + (error.empty() ? std::string() : ": " + error);
+        *error = "nativevm: missing DT_NEEDED " + dependency +
+                 " required by " + path +
+                 (dependency_error.empty() ? std::string()
+                                           : ": " + dependency_error);
         return false;
       }
-      NativeLoadResult dependency_result;
-      if (!load_node(dependency, dependency_bytes, &dependency_result)) {
+      if (!discover_node(dependency, dependency_bytes, error)) {
         chain.pop_back();
-        loaded_result->error =
-            "nativevm: dependency chain " + path + " -> " + dependency +
-            ": " + dependency_result.error;
+        *error = "nativevm: dependency chain " + path + " -> " + dependency +
+                 ": " + *error;
         return false;
       }
-      dependency_steps += dependency_result.initializer_steps;
     }
-    NativeLoadResult image_result =
-        Load(bytes, path, run_initializers, false);
     chain.pop_back();
-    if (!image_result.ok) {
-      loaded_result->error =
-          "nativevm: load of " + path + " failed: " + image_result.error;
-      return false;
+    discovery_states[path] = 2;
+    if (graph.find(path) == graph.end()) {
+      graph.emplace(path, bytes);
+      load_order.push_back(path);
     }
-    states[path] = 2;
-    image_result.initializer_steps += dependency_steps;
-    *loaded_result = std::move(image_result);
-    loaded_result->dependencies.assign(dependencies.begin(),
-                                       dependencies.end());
     return true;
   };
-  if (!load_node(guest_path, elf, &result)) return result;
+  std::string graph_error;
+  if (!discover_node(guest_path, elf, &graph_error)) {
+    result.error = std::move(graph_error);
+    return result;
+  }
+
+  std::vector<ElfImage *> loaded_images;
+  for (const std::string &path : load_order) {
+    const auto existing = find_loaded(path);
+    if (existing != modules_.end()) {
+      loaded_images.push_back(existing->get());
+      continue;
+    }
+    NativeLoadResult image_result =
+        Load(graph[path], path, false, false, true);
+    if (!image_result.ok) {
+      result.error =
+          "nativevm: load of " + path + " failed: " + image_result.error;
+      return result;
+    }
+    const auto loaded = find_loaded(path);
+    if (loaded == modules_.end()) {
+      result.error =
+          "nativevm: loaded image missing from module graph: " + path;
+      return result;
+    }
+    loaded_images.push_back(loaded->get());
+  }
+
+  std::map<std::string, uint64_t> relocation_symbols = external_symbols_;
+  for (const auto &entry : exports_) {
+    relocation_symbols[entry.first] = entry.second.address;
+  }
+  for (ElfImage *image : loaded_images) {
+    std::string relocation_error;
+    if (!image->ResolvePendingRelocations(address_space_,
+                                          relocation_symbols,
+                                          &relocation_error)) {
+      result.error = "nativevm: cyclic relocation failed for " +
+                     image->guest_path() + ": " + relocation_error;
+      return result;
+    }
+  }
+
+  if (run_initializers) {
+    for (ElfImage *image : loaded_images) {
+      for (uint64_t initializer : image->initializers()) {
+        NativeCallResult init = CallInternal(initializer, {});
+        result.initializer_steps += init.steps;
+        if (!init.ok) {
+          result.error = "nativevm: initializer failed in " +
+                         image->guest_path() + ": " + init.error;
+          return result;
+        }
+      }
+    }
+  }
+
+  const auto root = find_loaded(guest_path);
+  if (root == modules_.end()) {
+    result.error =
+        "nativevm: root module missing after dependency load: " + guest_path;
+    return result;
+  }
+  result.module_base = (*root)->base();
+  result.module_generation = (*root)->generation();
+  result.dependencies.assign(dependencies.begin(), dependencies.end());
+  result.ok = true;
   return result;
 }
 
