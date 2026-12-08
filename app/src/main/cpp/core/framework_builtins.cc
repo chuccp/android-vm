@@ -3363,21 +3363,19 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
                                                       : nullptr,
                                              nullptr, 0, ok);
                          });
-    }
-    VClass* edit_text =
-        MakeClass(linker, &all, "Landroid/widget/EditText;", text_view, 208, kAccPublic);
-    if (edit_text != nullptr) {
-      AddIntrinsicMethod(edit_text, "<init>", {"Landroid/content/Context;"}, "V", ctor,
-                         EditTextInit);
-    }
-    VClass* progress_bar =
-        MakeClass(linker, &all, "Landroid/widget/ProgressBar;", view, 184, kAccPublic);
-    if (progress_bar != nullptr) {
-      AddInstanceField(progress_bar, "mProgress", "I", 176);
-      AddIntrinsicMethod(progress_bar, "<init>", {"Landroid/content/Context;"}, "V", ctor,
-                         ViewInit);
-      AddIntrinsicMethod(progress_bar, "setProgress", {"I"}, "V", pub, ProgressBarSetProgress);
-      AddIntrinsicMethod(progress_bar, "getProgress", {}, "I", pub, ProgressBarGetProgress);
+      AddIntrinsicMethod(vm_widgets, "initEditText", {"Landroid/widget/EditText;"}, "V", stat,
+                         [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
+                           return EditTextInit(s, n > 0 ? reinterpret_cast<VObject*>(a[0].ref)
+                                                        : nullptr,
+                                               nullptr, 0, ok);
+                         });
+      AddIntrinsicMethod(vm_widgets, "initProgressBar",
+                         {"Landroid/widget/ProgressBar;"}, "V", stat,
+                         [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
+                           return ViewInit(s, n > 0 ? reinterpret_cast<VObject*>(a[0].ref)
+                                                    : nullptr,
+                                           nullptr, 0, ok);
+                         });
     }
     // android.widget.ImageView：lib 源（runtime-libs android/widget/ImageView.java，
     // C 档）提供类本体 + ImageView$ScaleType 枚举；不在此注册内建（lib 优先）。
