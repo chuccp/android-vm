@@ -2732,27 +2732,6 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
           // 属纯接口（Q4）→ lib 源随 runtime.dex 打包（§31.7 默认档），不再内建。
           {"Landroid/widget/TextView$OnEditorActionListener;", "onEditorAction", "Z",
            {"Landroid/widget/TextView;", "I", "Landroid/view/KeyEvent;"}},
-          {"Landroid/view/GestureDetector$OnGestureListener;", "onDown", "Z",
-           {"Landroid/view/MotionEvent;"}},
-          {"Landroid/view/GestureDetector$OnGestureListener;", "onShowPress", "V",
-           {"Landroid/view/MotionEvent;"}},
-          {"Landroid/view/GestureDetector$OnGestureListener;", "onSingleTapUp", "Z",
-           {"Landroid/view/MotionEvent;"}},
-          {"Landroid/view/GestureDetector$OnGestureListener;", "onScroll", "Z",
-           {"Landroid/view/MotionEvent;", "Landroid/view/MotionEvent;", "F", "F"}},
-          {"Landroid/view/GestureDetector$OnGestureListener;", "onLongPress", "V",
-           {"Landroid/view/MotionEvent;"}},
-          {"Landroid/view/GestureDetector$OnGestureListener;", "onFling", "Z",
-           {"Landroid/view/MotionEvent;", "Landroid/view/MotionEvent;", "F", "F"}},
-          {"Landroid/webkit/ValueCallback;", "onReceiveValue", "V", {"Ljava/lang/Object;"}},
-          {"Landroid/location/LocationListener;", "onLocationChanged", "V",
-           {"Landroid/location/Location;"}},
-          {"Landroid/location/LocationListener;", "onStatusChanged", "V",
-           {"Ljava/lang/String;", "I", "Landroid/os/Bundle;"}},
-          {"Landroid/location/LocationListener;", "onProviderEnabled", "V",
-           {"Ljava/lang/String;"}},
-          {"Landroid/location/LocationListener;", "onProviderDisabled", "V",
-           {"Ljava/lang/String;"}},
           {"Landroid/view/Choreographer$FrameCallback;", "doFrame", "V", {"J"}},
           {"Landroid/text/InputFilter;", "filter", "Ljava/lang/CharSequence;",
            {"Ljava/lang/CharSequence;", "I", "I", "Landroid/text/Spanned;", "I", "I"}},
@@ -2770,12 +2749,6 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
            {"Landroid/media/ImageReader;"}},
           {"Landroid/media/MediaPlayer$OnInfoListener;", "onInfo", "Z",
            {"Landroid/media/MediaPlayer;", "I", "I"}},
-          {"Landroid/view/ScaleGestureDetector$OnScaleGestureListener;", "onScale", "Z",
-           {"Landroid/view/ScaleGestureDetector;"}},
-          {"Landroid/view/ScaleGestureDetector$OnScaleGestureListener;", "onScaleBegin", "Z",
-           {"Landroid/view/ScaleGestureDetector;"}},
-          {"Landroid/view/ScaleGestureDetector$OnScaleGestureListener;", "onScaleEnd", "V",
-           {"Landroid/view/ScaleGestureDetector;"}},
           {"Landroid/view/ViewGroup$OnHierarchyChangeListener;", "onChildViewAdded", "V",
            {"Landroid/view/View;", "Landroid/view/View;"}},
           {"Landroid/view/ViewGroup$OnHierarchyChangeListener;", "onChildViewRemoved", "V",
@@ -2867,18 +2840,6 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
                          {"Landroid/view/View$OnGenericMotionListener;"}, "V", pub, NoOp);
       AddIntrinsicMethod(view, "setOnScrollChangeListener",
                          {"Landroid/view/View$OnScrollChangeListener;"}, "V", pub, NoOp);
-    }
-    // android.webkit.DownloadListener：AOSP 公开接口（WebView 下载回调）。
-    // 知乎 WebViewFragment2 实现它——缺注册即 interface not found → 定义失败
-    // 级联（UserLevelFragment super not found → router p3$a.<clinit> 失败）。
-    VClass* dl_listener = MakeClass(
-        linker, &all, "Landroid/webkit/DownloadListener;", object, 0,
-        kAccPublic | kAccInterface | kAccAbstract);
-    if (dl_listener != nullptr) {
-      AddMethodSkeleton(dl_listener, "onDownloadStart",
-                        {"Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;",
-                         "Ljava/lang/String;", "J"},
-                        "V", pub | kAccAbstract);
     }
     // View.OnLayoutChangeListener：material TabLayout$TabView$1 等实现的公开
     // 内嵌接口（缺注册 -> interface not found -> 链接失败）。

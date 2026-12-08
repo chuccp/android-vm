@@ -62,6 +62,7 @@
 | `android.content.ComponentCallbacks` | 已删除 builtin | `runtime-libs/.../ComponentCallbacks.java` | lib 独占 |
 | `android.animation.TypeEvaluator` | 已删除 builtin | `runtime-libs/.../TypeEvaluator.java` | lib 独占 |
 | `android.widget.ViewSwitcher$ViewFactory` | 已删除 builtin | `runtime-libs/.../ViewSwitcher$ViewFactory.java` | lib 独占 |
+| Gesture/Scale/Location/WebView callbacks | 已删除 builtin | `GestureDetector`、`ScaleGestureDetector`、`LocationListener`、`DownloadListener`、`ValueCallback` | lib 独占 |
 
 以下 `Vm*` 类型不是公开 API 的重复实现，而是显式 intrinsic seam 的 Java
 编译壳，应保留：
