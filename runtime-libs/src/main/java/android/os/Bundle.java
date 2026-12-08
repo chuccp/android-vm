@@ -76,6 +76,14 @@ public class Bundle implements Cloneable, Parcelable {
         return mMap.get(key);
     }
 
+    public void putValue(String key, Object value) {
+        mMap.put(key, value);
+    }
+
+    public Object getValue(String key) {
+        return mMap.get(key);
+    }
+
     /** AOSP 签名：android.os.Bundle.remove(String) 返回 void（非 Map 语义）。 */
     public void remove(String key) {
         mMap.remove(key);

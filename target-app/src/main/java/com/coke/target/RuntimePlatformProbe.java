@@ -1,8 +1,12 @@
 package com.coke.target;
 
+import android.content.Context;
 import android.os.Build;
 import android.media.MediaDescription;
+import android.media.MediaMetadata;
 import android.media.Rating;
+import android.media.session.MediaController;
+import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.util.LruCache;
 
@@ -11,7 +15,7 @@ import java.lang.reflect.Method;
 final class RuntimePlatformProbe {
     private RuntimePlatformProbe() {}
 
-    static void run() {
+    static void run(Context context) {
         RuntimeCompletionProbe.check("platform.system_properties", () -> {
             Class<?> type = Class.forName("android.os.SystemProperties");
             Method get = type.getMethod("get", String.class);
@@ -114,6 +118,78 @@ final class RuntimePlatformProbe {
                     Rating.newPercentageRating(62.5f).getPercentRating() != 62.5f) {
                 throw new AssertionError("rating");
             }
+        });
+        RuntimeCompletionProbe.check("platform.media_session", () -> {
+            int[] transport = new int[4];
+            int[] notifications = new int[2];
+            MediaSession session = new MediaSession(context, "runtime-probe");
+            session.setCallback(new MediaSession.Callback() {
+                @Override
+                public void onPlay() {
+                    transport[0]++;
+                }
+
+                @Override
+                public void onPause() {
+                    transport[1]++;
+                }
+
+                @Override
+                public void onSeekTo(long position) {
+                    transport[2] = (int) position;
+                }
+
+                @Override
+                public void onCustomAction(String action,
+                                           android.os.Bundle extras) {
+                    if ("probe".equals(action)) transport[3]++;
+                }
+            });
+            MediaController controller =
+                    new MediaController(context, session.getSessionToken());
+            controller.registerCallback(new MediaController.Callback() {
+                @Override
+                public void onPlaybackStateChanged(PlaybackState state) {
+                    notifications[0]++;
+                }
+
+                @Override
+                public void onMetadataChanged(MediaMetadata metadata) {
+                    notifications[1]++;
+                }
+            });
+            session.setActive(true);
+            MediaMetadata metadata = new MediaMetadata.Builder()
+                    .putText(MediaMetadata.METADATA_KEY_TITLE, "Runtime Track")
+                    .putText(MediaMetadata.METADATA_KEY_ARTIST, "VM")
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, 5000L)
+                    .build();
+            session.setMetadata(metadata);
+            PlaybackState playing = new PlaybackState.Builder()
+                    .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f, 1L)
+                    .setActions(PlaybackState.ACTION_PLAY
+                            | PlaybackState.ACTION_PAUSE
+                            | PlaybackState.ACTION_SEEK_TO)
+                    .build();
+            session.setPlaybackState(playing);
+            controller.getTransportControls().play();
+            controller.getTransportControls().pause();
+            controller.getTransportControls().seekTo(2400L);
+            controller.getTransportControls().sendCustomAction(
+                    "probe", null);
+            if (!session.isActive() ||
+                    controller.getPlaybackState() != playing ||
+                    controller.getMetadata() != metadata ||
+                    !"Runtime Track".equals(controller.getMetadata().getString(
+                            MediaMetadata.METADATA_KEY_TITLE)) ||
+                    controller.getMetadata().getLong(
+                            MediaMetadata.METADATA_KEY_DURATION) != 5000L ||
+                    transport[0] != 1 || transport[1] != 1 ||
+                    transport[2] != 2400 || transport[3] != 1 ||
+                    notifications[0] != 1 || notifications[1] != 1) {
+                throw new AssertionError("media session/controller state");
+            }
+            session.release();
         });
     }
 }

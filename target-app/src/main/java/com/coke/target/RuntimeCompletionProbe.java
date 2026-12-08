@@ -29,7 +29,7 @@ final class RuntimeCompletionProbe {
         domain("thread-jni", RuntimeThreadJniProbe::run, failCount);
         domain("elf", RuntimeElfProbe::run, failCount);
         domain("graphics", () -> RuntimeGraphicsProbe.run(context), failCount);
-        domain("platform", RuntimePlatformProbe::run, failCount);
+        domain("platform", () -> RuntimePlatformProbe.run(context), failCount);
         domain("input-ui", () -> RuntimeInputUiProbe.run(context), failCount);
         domain("service", () -> RuntimeServiceProbe.run(context), failCount);
         domain("large-app", RuntimeLargeAppProbe::run, failCount);
