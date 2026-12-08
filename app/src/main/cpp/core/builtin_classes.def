@@ -103,7 +103,6 @@ DEXVM_CORE_BUILTIN_CLASS("Ljdk/internal/misc/Unsafe;")
 //  android.os.Bundle 亦已归位 lib（POJO→lib，内存 HashMap 数据载体）；
 //  android.content.ContentValues 同（POJO→lib）；android.content.UriMatcher
 //  纯逻辑→lib；android.content.ContentResolver = B 档 CRUD 路由钩子内建。）
-DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/app/ActivityThread;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/app/VmActivity;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/app/VmFragment;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/app/Instrumentation;")

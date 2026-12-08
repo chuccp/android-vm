@@ -39,7 +39,7 @@
 | XML / XmlPull | 已迁移到 lib | KXML parser/serializer、`XmlPullParser`、`XmlResourceParser`、`XmlBlock$Parser` 均由 runtime.dex 提供；core 仅解析 AXML 字节并写事件数组 | 保持当前结构 | 已完成 |
 | View / ViewGroup / Widget | Button/Switch/EditText/ProgressBar/Toast/VideoView 已迁 lib；View/ViewGroup/Container 仍 builtin | 常用 widget 层级和状态已由 runtime.dex 提供；measure/layout/focus/listener 等大面仍在 C++ | 继续迁 View/ViewGroup；core 只保留 layout/presentation seam 和协议快照 | P0 |
 | Handler / Looper / MessageQueue | 已迁移到 lib | Message/MessageQueue/Looper/Handler/HandlerThread 的字段、池、排序、remove/has、dispatch、quit 均由 runtime.dex 实现；`framework_os.cc` 只保留线程绑定、时钟和泵步进 | 保持当前结构 | 已完成基础 |
-| Activity / Application | 已迁移到 lib | 公开 Activity/Application 状态、生命周期默认实现、标题、监听器和窗口单例由 runtime.dex 提供；`VmActivity` 只承接 Window/资源布局/启动请求 | 保持当前结构 | 已完成基础 |
+| Activity / Application | 已迁移到 lib | 公开 Activity/Application/ActivityThread 状态、生命周期默认实现、标题、监听器和窗口单例由 runtime.dex 提供；`VmActivity` 只承接 Window/资源布局/启动请求 | 保持当前结构 | 已完成基础 |
 | Fragment / FragmentManager / Transaction | 已迁移到 lib | 三个公开类、列表、查询、transaction 和 commit 顺序均由 runtime.dex 实现；C++ 只保留 Activity 级 manager 单例 | 保持当前结构 | 已完成基础 |
 | Resources / Theme / TypedArray | `framework_resources_theme.cc` 约 2.1k 行 builtin | ARSC/AXML 字节解析与公开 API 包装、theme resolve、TypedArray 状态混在同一层 | ARSC/XML/drawable 字节解析留 core；`Resources`/`Theme`/`TypedArray` 的公开组合移到 lib，经窄 resource seam 访问 | P1 |
 | ContentResolver / ContentProvider / Context storage | Provider/Broadcast 已迁移；ContentResolver/Context 存储仍为 builtin seam | `ContentProvider` 生命周期、上下文和重载委派，`BroadcastReceiver` abort/result 状态现由 runtime.dex 提供 | syscall/VFS、resolver/provider/broadcast dispatch 留 core；Context 存储面继续拆 | 部分完成 |

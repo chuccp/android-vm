@@ -4274,27 +4274,7 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                        pub, NoOp);
   }
 
-  // ---- android.app.ActivityThread（壳反射面：mInitialApplication/mAllApplications） ----
-  VClass* activity_thread = nullptr;
-  if (instrumentation != nullptr) {
-    activity_thread = MakeClass(linker, &all, "Landroid/app/ActivityThread;", object, 24, kAccPublic);
-    AddInstanceField(activity_thread, "mInitialApplication", "Landroid/app/Application;", 0);
-    AddInstanceField(activity_thread, "mAllApplications", "Ljava/util/ArrayList;", 8);
-    AddInstanceField(activity_thread, "mInstrumentation", "Landroid/app/Instrumentation;", 16);
-    AddStaticField(activity_thread, "sCurrentActivityThread", "Landroid/app/ActivityThread;");
-    AddMethodSkeleton(activity_thread, "<init>", {}, "V", ctor);
-    AddIntrinsicMethod(activity_thread, "currentActivityThread", {}, "Landroid/app/ActivityThread;",
-                       stat, ATCurrentActivityThread);
-    AddIntrinsicMethod(activity_thread, "currentApplication", {}, "Landroid/app/Application;", stat,
-                       ATCurrentApplication);
-    AddIntrinsicMethod(activity_thread, "currentPackageName", {}, "Ljava/lang/String;", stat,
-                       ATCurrentPackageName);
-    AddIntrinsicMethod(activity_thread, "currentOpPackageName", {}, "Ljava/lang/String;", stat,
-                       ATCurrentPackageName);
-    AddIntrinsicMethod(activity_thread, "getApplicationThread", {},
-                       "Landroid/app/ActivityThread;", pub, ReturnNull);
-    (void)instrumentation;
-  }
+  (void)instrumentation;
 
   VClass* vm_activity =
       MakeClass(linker, &all, "Landroid/app/VmActivity;", object, 0, pub | kAccFinal);
