@@ -135,6 +135,7 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、handle 依赖闭包 dlsym、RTLD_GLOBAL/LOCAL、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |
 | 平台 NDK 库 | libc/libm/libdl/liblog、jnigraphics BitmapInfo/lock/unlock，以及真实 EGL/GLES 面；`SystemProperties` 转发宿主平台属性 API | libandroid 和 jnigraphics 其余高级符号仍需扩展 | 部分完成 |
 | Android 集合工具 | `android.util.LruCache` 提供 get 刷新顺序、容量淘汰、sizeOf/entryRemoved 钩子、resize、snapshot 和 evictAll | 更大容量的并发压力仍需继续覆盖 | 已验证行为 |
+| 媒体元数据 | `PlaybackState` 状态/位置/动作/custom action、`MediaDescription` 标题/图标/extras、`Rating` 星级/heart/thumb/百分比值语义 | `MediaSession`、`MediaController` 与 `MediaBrowser` 连接状态机仍需扩展 | 部分完成 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
 | Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端；WebView data-directory 进程状态与 destroy 后拒绝继续加载 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
 | GLES/EGL | 宿主 EGL display/config/context、pbuffer、shader、readPixels | SurfaceTexture GPU 直连和 fence handoff 仍可扩展 | 已验证 host roundtrip |
@@ -849,6 +850,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `PLATFORM-SYSPROP-001` | `RuntimePlatformProbe` | `SystemProperties.get/getInt/getBoolean` 读取宿主平台值，缺失键返回调用方默认值 |
 | `PLATFORM-LRU-001` | `RuntimePlatformProbe` | LRU 的访问顺序、最旧项淘汰、淘汰计数和 resize/evictAll 与 Android 契约一致 |
 | `PLATFORM-JAVA8-001` | `RuntimePlatformProbe` | 缺失外层实现的 streamsupport marker interface 按实际二进制名可加载 |
+| `PLATFORM-MEDIA-001` | `RuntimePlatformProbe` | PlaybackState Builder 复制与 custom action、MediaDescription 元数据、Rating 各评分风格值语义 |
 | `UI-WEBVIEW-001` | `RuntimeInputUiProbe` | data-directory suffix 仅允许设置一次；destroy 幂等，销毁后 loadUrl 抛 IllegalStateException |
 | `UI-A11Y-COLLECTION-001` | `RuntimeInputUiProbe` | 集合行列、层级、选择模式和 item 跨行列/heading/selected 元数据可设置、复制和读回 |
 | `ELFX-001` | `RuntimeElfProbe.libcxxShared()` | exceptions/RTTI/STL allocator/locale |
@@ -907,7 +909,7 @@ target-app/src/main/cpp/
 当前设备验收结果：
 
 ```text
-runtime completion: pass=61 gap=1 fail=0
+runtime completion: pass=62 gap=1 fail=0
 RUNTIME COMPLETION BASELINE PASS
 ```
 

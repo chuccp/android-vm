@@ -1,6 +1,9 @@
 package com.coke.target;
 
 import android.os.Build;
+import android.media.MediaDescription;
+import android.media.Rating;
+import android.media.session.PlaybackState;
 import android.util.LruCache;
 
 import java.lang.reflect.Method;
@@ -64,6 +67,52 @@ final class RuntimePlatformProbe {
                     "java8.util.concurrent.CompletableFuture$AsynchronousCompletionTask");
             if (!marker.isInterface()) {
                 throw new AssertionError("asynchronous completion marker is not an interface");
+            }
+        });
+        RuntimeCompletionProbe.check("platform.media_metadata", () -> {
+            PlaybackState state = new PlaybackState.Builder()
+                    .setState(PlaybackState.STATE_PLAYING, 1200L, 1.25f, 99L)
+                    .setBufferedPosition(2400L)
+                    .setActions(PlaybackState.ACTION_PLAY
+                            | PlaybackState.ACTION_PAUSE
+                            | PlaybackState.ACTION_SEEK_TO)
+                    .addCustomAction("favorite", "Favorite", 7)
+                    .build();
+            PlaybackState copy = new PlaybackState.Builder(state).build();
+            if (copy.getState() != PlaybackState.STATE_PLAYING ||
+                    copy.getPosition() != 1200L ||
+                    copy.getBufferedPosition() != 2400L ||
+                    copy.getPlaybackSpeed() != 1.25f ||
+                    copy.getLastPositionUpdateTime() != 99L ||
+                    copy.getCustomActions().size() != 1 ||
+                    !"favorite".equals(
+                            copy.getCustomActions().get(0).getAction())) {
+                throw new AssertionError("playback state");
+            }
+
+            MediaDescription description = new MediaDescription.Builder()
+                    .setTitle("Track")
+                    .setSubtitle("Artist")
+                    .setDescription("Album")
+                    .build();
+            MediaDescription descriptionCopy = new MediaDescription.Builder()
+                    .setTitle(description.getTitle())
+                    .setSubtitle(description.getSubtitle())
+                    .setDescription(description.getDescription())
+                    .build();
+            if (!"Track".equals(descriptionCopy.getTitle().toString()) ||
+                    !"Artist".equals(descriptionCopy.getSubtitle().toString()) ||
+                    !"Album".equals(descriptionCopy.getDescription().toString())) {
+                throw new AssertionError("media description");
+            }
+
+            Rating stars = Rating.newStarRating(Rating.RATING_5_STARS, 4.0f);
+            if (!stars.isRated() || stars.getStarRating() != 4.0f ||
+                    stars.getRatingStyle() != Rating.RATING_5_STARS ||
+                    !Rating.newHeartRating(true).hasHeart() ||
+                    !Rating.newThumbRating(true).isThumbUp() ||
+                    Rating.newPercentageRating(62.5f).getPercentRating() != 62.5f) {
+                throw new AssertionError("rating");
             }
         });
     }
