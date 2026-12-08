@@ -1935,12 +1935,6 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        {"I", "I", "I", "I", "I", "I", "Ljava/nio/Buffer;"}, "V", stat,
                        GlesReadPixels);
   }
-  VClass* uh = MakeClass(linker, &all, "Landroid/os/UserHandle;", object, 8, pub);
-  if (uh != nullptr) {
-    AddInstanceField(uh, "mHandle", "I", 0);
-    AddMethodSkeleton(uh, "<init>", {}, "V", ctor);
-  }
-
   // android.os.SystemClock（uptimeMillis=真实单调时钟；elapsedRealtime=墙钟投影）
   VClass* sys_clock = MakeClass(linker, &all, "Landroid/os/SystemClock;", object, 0,
                                 pub | kAccFinal);

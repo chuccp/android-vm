@@ -2015,15 +2015,15 @@ Value ProcessMyUserHandle(VMState& state, VObject* self, const Value* args, size
   (void)n;
   *ok = true;
   Value r{};
-  VClass* uh = state.linker->FindClass("Landroid/os/UserHandle;");
-  VObject* o = uh != nullptr ? state.linker->AllocObject(uh) : nullptr;
+  bool ctor_ok = true;
+  Value arg{};
+  arg.i = static_cast<int32_t>(::getuid() / 100000);
+  VObject* o = NewLibObject(state, "Landroid/os/UserHandle;", {"I"}, &arg, 1, &ctor_ok);
   if (o == nullptr) {
     state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Process.myUserHandle alloc failed");
     *ok = false;
     return r;
   }
-  // UserHandle 语义：Android user id = uid / PER_USER_RANGE(100000)
-  SetIField(o, kUhHandle, static_cast<int32_t>(::getuid() / 100000));
   r.ref = o;
   return r;
 }
