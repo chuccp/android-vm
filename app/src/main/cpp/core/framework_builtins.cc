@@ -3472,63 +3472,6 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
 void RegisterContentResourcesBuiltins(ClassLinker* linker,
                                       std::vector<VClass*>& all, VClass* object,
                                       uint32_t ctor, uint32_t pub, uint32_t stat) {
-  // ---- android.content.ContentProvider ----
-  VClass* provider = MakeClass(linker, &all, "Landroid/content/ContentProvider;", object, 8,
-                               kAccPublic | kAccAbstract);
-  if (provider != nullptr) {
-    AddInstanceField(provider, "mContext", "Landroid/content/Context;", 0);
-    AddMethodSkeleton(provider, "<init>", {}, "V", ctor);
-    AddIntrinsicMethod(provider, "attachInfo",
-                       {"Landroid/content/Context;", "Landroid/content/pm/ProviderInfo;"}, "V",
-                       pub, CPAttachInfo);
-    AddIntrinsicMethod(provider, "getContext", {}, "Landroid/content/Context;", pub,
-                       CPGetContext);
-    AddIntrinsicMethod(provider, "onCreate", {}, "Z", pub, ReturnTrue);
-    // CRUD 抽象面（AOSP abstract；无覆写调用按 AbstractMethodError 语义落骨架）
-    AddMethodSkeleton(provider, "query",
-                      {"Landroid/net/Uri;", "[Ljava/lang/String;", "Ljava/lang/String;",
-                       "[Ljava/lang/String;", "Ljava/lang/String;"},
-                      "Landroid/database/Cursor;", pub);
-    AddMethodSkeleton(provider, "getType", {"Landroid/net/Uri;"}, "Ljava/lang/String;", pub);
-    AddMethodSkeleton(provider, "insert", {"Landroid/net/Uri;", "Landroid/content/ContentValues;"},
-                      "Landroid/net/Uri;", pub);
-    AddMethodSkeleton(provider, "delete", {"Landroid/net/Uri;", "Ljava/lang/String;",
-                                           "[Ljava/lang/String;"},
-                      "I", pub);
-    AddMethodSkeleton(provider, "update",
-                      {"Landroid/net/Uri;", "Landroid/content/ContentValues;", "Ljava/lang/String;",
-                       "[Ljava/lang/String;"},
-                      "I", pub);
-    // overload 归一面（AOSP ContentProvider 具体委派形）：6 号 query（+信号）、
-    // Bundle queryArgs、insert/update/delete extras 形、call 族——全部委派经典形，
-    // 子类只覆写经典形即全形可达。
-    AddIntrinsicMethod(provider, "query",
-                       {"Landroid/net/Uri;", "[Ljava/lang/String;", "Ljava/lang/String;",
-                        "[Ljava/lang/String;", "Ljava/lang/String;",
-                        "Landroid/os/CancellationSignal;"},
-                       "Landroid/database/Cursor;", pub, CPSelfQuerySignal);
-    AddIntrinsicMethod(provider, "query",
-                       {"Landroid/net/Uri;", "[Ljava/lang/String;", "Landroid/os/Bundle;",
-                        "Landroid/os/CancellationSignal;"},
-                       "Landroid/database/Cursor;", pub, CPSelfQueryBundle);
-    AddIntrinsicMethod(provider, "insert",
-                       {"Landroid/net/Uri;", "Landroid/content/ContentValues;", "Landroid/os/Bundle;"},
-                       "Landroid/net/Uri;", pub, CPSelfInsertExtras);
-    AddIntrinsicMethod(provider, "update",
-                       {"Landroid/net/Uri;", "Landroid/content/ContentValues;", "Landroid/os/Bundle;"},
-                       "I", pub, CPSelfUpdateExtras);
-    AddIntrinsicMethod(provider, "delete", {"Landroid/net/Uri;", "Landroid/os/Bundle;"}, "I", pub,
-                       CPSelfDeleteExtras);
-    // AOSP ContentProvider.call：具体默认 null（可覆写；ContentResolver.call 路由面）
-    AddIntrinsicMethod(provider, "call",
-                       {"Ljava/lang/String;", "Ljava/lang/String;", "Landroid/os/Bundle;"},
-                       "Landroid/os/Bundle;", pub, ReturnNull);
-    AddIntrinsicMethod(provider, "call",
-                       {"Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;",
-                        "Landroid/os/Bundle;"},
-                       "Landroid/os/Bundle;", pub, CPSelfCall4);
-  }
-
   // ---- ContentProvider 签名类型面（ContentValues/Cursor/Uri/ProviderInfo） ----
   // ContentValues 已按 §31.7 POJO→lib 归位（runtime-libs android/content/
   // ContentValues.java 随 runtime.dex 打包；HashMap 数据载体），不再内建。
@@ -3637,26 +3580,6 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
   // pm 信息族续（ServiceInfo/ActivityInfo/ApplicationInfo/PackageInfo）按既有
   // 分工归 semface（contract/host_jni/runtime_contract.cpp Complete：同 ApplicationInfo 形态
   // 值投影；framework_builtins 不重复登记防双 VClass 换布局红线）。
-
-  // ---- android.content.BroadcastReceiver（壳/SDK 广播接收器基类）----
-  VClass* broadcast_receiver = MakeClass(
-      linker, &all, "Landroid/content/BroadcastReceiver;", object, 0, pub | kAccAbstract);
-  if (broadcast_receiver != nullptr) {
-    AddMethodSkeleton(broadcast_receiver, "<init>", {}, "V", ctor);
-    AddMethodSkeleton(broadcast_receiver, "onReceive",
-                      {"Landroid/content/Context;", "Landroid/content/Intent;"}, "V",
-                      pub | kAccAbstract);
-    // 结果/中止面（AOSP 默认实现；无广播派发源时安全空转）
-    AddIntrinsicMethod(broadcast_receiver, "abortBroadcast", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(broadcast_receiver, "getAbortBroadcast", {}, "Z", pub, ReturnZeroInt);
-    AddIntrinsicMethod(broadcast_receiver, "clearAbortBroadcast", {}, "V", pub, NoOp);
-    AddIntrinsicMethod(broadcast_receiver, "getResultCode", {}, "I", pub, ReturnZeroInt);
-    AddIntrinsicMethod(broadcast_receiver, "setResultCode", {"I"}, "V", pub, NoOp);
-    AddIntrinsicMethod(broadcast_receiver, "getResultData", {}, "Ljava/lang/String;", pub,
-                       ReturnNull);
-    AddIntrinsicMethod(broadcast_receiver, "setResultData", {"Ljava/lang/String;"}, "V", pub,
-                       NoOp);
-  }
 
   // ---- android.content.res / pm.PackageManager（docs 20 章 Resources 面）----
   // Resources（每 APK 资源表；mApkPath/mPackageName = 资源表身份）。
