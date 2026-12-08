@@ -1408,9 +1408,13 @@ struct GuestNativeRuntime::ExternalCallContext {
     return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
                                   : static_cast<uint64_t>(written)));
   }
-  if (name == "vasprintf") {
+  if (name == "asprintf" || name == "vasprintf") {
     std::string formatted;
-    if (!format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted)) {
+    const bool formatted_ok =
+        name == "asprintf"
+            ? format_from_registers(cpu.ReadX(1), 2, &formatted)
+            : format_from_va_list(cpu.ReadX(1), cpu.ReadX(2), &formatted);
+    if (!formatted_ok) {
       return finish(false);
     }
     const uint64_t output_address = cpu.ReadX(0);
@@ -2195,6 +2199,37 @@ struct GuestNativeRuntime::ExternalCallContext {
   }
   if (name == "random") {
     return finish(set_result(static_cast<uint32_t>(::random())));
+  }
+  if (name == "arc4random") {
+    std::random_device entropy;
+    return finish(set_result(static_cast<uint32_t>(entropy())));
+  }
+  if (name == "arc4random_uniform") {
+    const uint32_t upper = static_cast<uint32_t>(cpu.ReadX(0));
+    if (upper < 2) return finish(set_result(0));
+    const uint32_t threshold = -upper % upper;
+    std::random_device entropy;
+    uint32_t value = 0;
+    do {
+      value = static_cast<uint32_t>(entropy());
+    } while (value < threshold);
+    return finish(set_result(value % upper));
+  }
+  if (name == "arc4random_buf") {
+    const uint64_t buffer = cpu.ReadX(0);
+    const uint64_t size = cpu.ReadX(1);
+    if (size > (1u << 20) || !address_space_.IsWritable(buffer, size)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    std::random_device entropy;
+    for (size_t offset = 0; offset < bytes.size(); offset += sizeof(uint32_t)) {
+      const uint32_t value = static_cast<uint32_t>(entropy());
+      std::memcpy(bytes.data() + offset, &value,
+                  std::min(sizeof(value), bytes.size() - offset));
+    }
+    if (!bytes.empty()) address_space_.Write(buffer, bytes.data(), bytes.size());
+    return finish(set_result(0));
   }
   if (name == "time") {
     const time_t value = ::time(nullptr);
@@ -3269,6 +3304,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "vfprintf",
       "fputc",
       "fileno",
+      "asprintf",
       "vasprintf",
       "android_set_abort_message",
       "openlog",
@@ -3390,6 +3426,9 @@ GuestNativeRuntime::GuestNativeRuntime()
       "inotify_add_watch",
       "inotify_rm_watch",
       "random",
+      "arc4random",
+      "arc4random_uniform",
+      "arc4random_buf",
       "srandom",
       "sysconf",
       "sched_yield",
@@ -3561,7 +3600,8 @@ GuestNativeRuntime::GuestNativeRuntime()
   const char *compatibility_symbols[] = {
       "__assert2",    "__memcpy_chk",
       "__memset_chk", "__readlinkat_chk",
-      "__strcpy_chk", "__strncpy_chk2",
+      "__strcpy_chk", "__strncat_chk",
+      "__strncpy_chk2",
       "__write_chk",  "_exit",
       "exit",         "accept",
       "bind",         "bsearch",
@@ -4199,6 +4239,13 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
     }
     return existing_handle->second;
   }
+  if (IsPlatformLibraryDependency(path)) {
+    const uint64_t handle = next_dl_handle_++;
+    dl_handles_[path] = handle;
+    dl_handle_refs_[handle] = 1;
+    dl_platform_handles_.insert(handle);
+    return handle;
+  }
   std::set<uint64_t> bases_before_load;
   for (const auto &module : modules_) bases_before_load.insert(module->base());
   bool loaded_by_dlopen = false;
@@ -4293,6 +4340,13 @@ uint64_t GuestNativeRuntime::ResolveDlsym(uint64_t handle,
   if (length != 0)
     address_space_.Read(name_address, name.data(), length);
   if (handle != 0 && handle != 1) {
+    if (dl_platform_handles_.find(handle) != dl_platform_handles_.end()) {
+      uint64_t external = 0;
+      if (FindExternalSymbol(name, &external)) return external;
+      dl_error_ =
+          AllocateGuestString("nativevm: Guest symbol not found: " + name, nullptr);
+      return 0;
+    }
     auto module_entry = dl_handle_modules_.find(handle);
     const uint64_t module_base =
         module_entry == dl_handle_modules_.end() ? 0 : module_entry->second;
@@ -4332,6 +4386,16 @@ int GuestNativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu &cpu,
   if (handle == 0 || handle == 1)
     return 0;
   auto reference = dl_handle_refs_.find(handle);
+  if (dl_platform_handles_.find(handle) != dl_platform_handles_.end()) {
+    if (reference == dl_handle_refs_.end()) return 0;
+    if (--reference->second != 0) return 0;
+    dl_handle_refs_.erase(reference);
+    dl_platform_handles_.erase(handle);
+    for (auto it = dl_handles_.begin(); it != dl_handles_.end();) {
+      it = it->second == handle ? dl_handles_.erase(it) : std::next(it);
+    }
+    return 0;
+  }
   auto module = dl_handle_modules_.find(handle);
   if (reference == dl_handle_refs_.end() ||
       module == dl_handle_modules_.end()) {

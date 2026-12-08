@@ -160,6 +160,7 @@ private:
   std::map<uint64_t, size_t> dl_handle_refs_;
   std::set<uint64_t> dl_owned_modules_;
   std::set<uint64_t> dl_global_modules_;
+  std::set<uint64_t> dl_platform_handles_;
   std::map<uint64_t, uint64_t> dl_phdr_infos_;
   std::map<uint64_t, GuestTlsdescRelocation> tlsdesc_entries_;
   std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>>

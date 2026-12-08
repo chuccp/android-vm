@@ -384,6 +384,127 @@ int main(int argc, char** argv) {
   pass &= Check(task_status_ok,
                 "Guest /proc/<pid>/task/<tid>/status exposes its own identity");
 
+  const uint64_t compat_io = runtime.AllocateGuestMemory(0x1000, 16, &error);
+  const std::string platform_library = "liblog.so";
+  const std::string platform_symbol = "__android_log_write";
+  uint64_t dlopen_token = 0;
+  uint64_t dlsym_token = 0;
+  uint64_t dlclose_token = 0;
+  pass &= Check(compat_io != 0 &&
+                    runtime.FindExternalSymbol("dlopen", &dlopen_token) &&
+                    runtime.FindExternalSymbol("dlsym", &dlsym_token) &&
+                    runtime.FindExternalSymbol("dlclose", &dlclose_token),
+                "Guest platform-library symbols found");
+  pass &= Check(
+      space.Write(compat_io, platform_library.c_str(),
+                  platform_library.size() + 1) &&
+          space.Write(compat_io + 0x40, platform_symbol.c_str(),
+                      platform_symbol.size() + 1),
+      "Guest platform-library probe strings prepared");
+  std::vector<uint32_t> platform_code;
+  platform_code.push_back(0x910003D3u);  // mov x19, x30
+  AppendMovWide(&platform_code, 16, dlopen_token);
+  AppendMovWide(&platform_code, 0, compat_io);
+  AppendMovSmall(&platform_code, 1, 2);
+  platform_code.push_back(0xD63F0200u);  // blr x16
+  platform_code.push_back(0xAA0003F4u);  // mov x20, x0
+  AppendMovWide(&platform_code, 17, compat_io + 0x100);
+  platform_code.push_back(0xF9000220u);  // str x0, [x17]
+  AppendMovWide(&platform_code, 16, dlsym_token);
+  platform_code.push_back(0xAA1403E0u);  // mov x0, x20
+  AppendMovWide(&platform_code, 1, compat_io + 0x40);
+  platform_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&platform_code, 17, compat_io + 0x108);
+  platform_code.push_back(0xF9000220u);  // str x0, [x17]
+  AppendMovWide(&platform_code, 16, dlclose_token);
+  platform_code.push_back(0xAA1403E0u);  // mov x0, x20
+  platform_code.push_back(0xD63F0200u);  // blr x16
+  platform_code.push_back(0x9100027Eu);  // mov x30, x19
+  platform_code.push_back(0xD65F03C0u);  // ret
+  pass &= Check(
+      space.Write(compat_io + 0x200, platform_code.data(),
+                  platform_code.size() * sizeof(uint32_t)),
+      "Guest platform-library dlopen program prepared");
+  NativeCallResult platform_probe =
+      runtime.CallAddress(compat_io + 0x200, {});
+  uint64_t platform_handle = 0;
+  uint64_t platform_symbol_address = 0;
+  space.ReadU64(compat_io + 0x100, &platform_handle);
+  space.ReadU64(compat_io + 0x108, &platform_symbol_address);
+  pass &= Check(platform_probe.ok && platform_handle != 0 &&
+                    platform_symbol_address != 0,
+                "Guest dlopen/dlsym resolves liblog.so through platform symbols");
+
+  const std::string format_text = "vm-%d";
+  const std::string concat_destination = "ab";
+  const std::string concat_source = "cdef";
+  uint64_t asprintf_token = 0;
+  uint64_t strncat_check_token = 0;
+  uint64_t arc4random_uniform_token = 0;
+  pass &= Check(
+      runtime.FindExternalSymbol("asprintf", &asprintf_token) &&
+          runtime.FindExternalSymbol("__strncat_chk", &strncat_check_token) &&
+          runtime.FindExternalSymbol("arc4random_uniform",
+                                     &arc4random_uniform_token),
+      "Guest Bionic compatibility symbols found");
+  pass &= Check(
+      space.Write(compat_io + 0x300, format_text.c_str(),
+                  format_text.size() + 1) &&
+          space.Write(compat_io + 0x340, concat_destination.c_str(),
+                      concat_destination.size() + 1) &&
+          space.Write(compat_io + 0x350, concat_source.c_str(),
+                      concat_source.size() + 1),
+      "Guest Bionic compatibility probe strings prepared");
+  std::vector<uint32_t> compatibility_code;
+  compatibility_code.push_back(0x910003D3u);  // mov x19, x30
+  AppendMovWide(&compatibility_code, 16, asprintf_token);
+  AppendMovWide(&compatibility_code, 0, compat_io + 0x380);
+  AppendMovWide(&compatibility_code, 1, compat_io + 0x300);
+  AppendMovSmall(&compatibility_code, 2, 7);
+  compatibility_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&compatibility_code, 17, compat_io + 0x388);
+  compatibility_code.push_back(0xF9000220u);  // str x0, [x17]
+  AppendMovWide(&compatibility_code, 16, strncat_check_token);
+  AppendMovWide(&compatibility_code, 0, compat_io + 0x340);
+  AppendMovWide(&compatibility_code, 1, compat_io + 0x350);
+  AppendMovSmall(&compatibility_code, 2, 2);
+  AppendMovSmall(&compatibility_code, 3, 5);
+  compatibility_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&compatibility_code, 17, compat_io + 0x390);
+  compatibility_code.push_back(0xF9000220u);  // str x0, [x17]
+  AppendMovWide(&compatibility_code, 16, arc4random_uniform_token);
+  AppendMovSmall(&compatibility_code, 0, 1);
+  compatibility_code.push_back(0xD63F0200u);  // blr x16
+  AppendMovWide(&compatibility_code, 17, compat_io + 0x398);
+  compatibility_code.push_back(0xF9000220u);  // str x0, [x17]
+  compatibility_code.push_back(0x9100027Eu);  // mov x30, x19
+  compatibility_code.push_back(0xD65F03C0u);  // ret
+  pass &= Check(
+      space.Write(compat_io + 0x500, compatibility_code.data(),
+                  compatibility_code.size() * sizeof(uint32_t)),
+      "Guest Bionic compatibility program prepared");
+  NativeCallResult compatibility_probe =
+      runtime.CallAddress(compat_io + 0x500, {});
+  uint64_t formatted_string = 0;
+  uint64_t formatted_length = 0;
+  uint64_t concat_return = 0;
+  uint64_t bounded_random = 1;
+  char formatted_text[16] = {};
+  char concat_text[16] = {};
+  space.ReadU64(compat_io + 0x380, &formatted_string);
+  space.ReadU64(compat_io + 0x388, &formatted_length);
+  space.ReadU64(compat_io + 0x390, &concat_return);
+  space.ReadU64(compat_io + 0x398, &bounded_random);
+  if (formatted_string != 0) {
+    space.Read(formatted_string, formatted_text, sizeof(formatted_text) - 1);
+  }
+  space.Read(compat_io + 0x340, concat_text, sizeof(concat_text) - 1);
+  pass &= Check(compatibility_probe.ok && formatted_length == 4 &&
+                    std::string(formatted_text) == "vm-7" &&
+                    concat_return == compat_io + 0x340 &&
+                    std::string(concat_text) == "abcd" && bounded_random == 0,
+                "Guest asprintf, fortified strncat and arc4random execute");
+
   std::vector<uint32_t> wake_op_code;
   wake_op_code.push_back(0x910003D3u);  // mov x19, x30
   AppendMovWide(&wake_op_code, 16, syscall_token);

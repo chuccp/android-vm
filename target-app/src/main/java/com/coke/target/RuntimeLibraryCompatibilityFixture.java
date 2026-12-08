@@ -27,6 +27,7 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.Calendar;
@@ -118,6 +119,10 @@ public final class RuntimeLibraryCompatibilityFixture {
         RandomAccessFile random = new RandomAccessFile(file, "rw");
         try {
             random.setLength(64);
+            FileLock lock = random.getChannel().lock();
+            if (!lock.isValid()) return -3;
+            lock.release();
+            if (lock.isValid()) return -4;
             MappedByteBuffer buffer = random.getChannel().map(
                     FileChannel.MapMode.READ_WRITE,
                     0,

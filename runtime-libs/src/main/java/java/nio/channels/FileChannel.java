@@ -90,7 +90,9 @@ public class FileChannel implements SeekableByteChannel {
     public FileLock lock(long position, long size, boolean shared)
             throws IOException {
         requireOpen();
-        return nativeLock(position, size, shared);
+        return FileLockImpl.acquire(
+                this, randomAccess == null ? null : randomAccess.getPath(),
+                position, size, shared);
     }
 
     public FileLock tryLock() throws IOException {
@@ -100,7 +102,9 @@ public class FileChannel implements SeekableByteChannel {
     public FileLock tryLock(
             long position, long size, boolean shared) throws IOException {
         requireOpen();
-        return nativeLock(position, size, shared);
+        return FileLockImpl.acquire(
+                this, randomAccess == null ? null : randomAccess.getPath(),
+                position, size, shared);
     }
 
     public int read(ByteBuffer destination) throws IOException {
@@ -217,6 +221,7 @@ public class FileChannel implements SeekableByteChannel {
     public void close() throws IOException {
         if (!open) return;
         open = false;
+        FileLockImpl.releaseAll(this);
         if (randomAccess != null) randomAccess.close();
     }
 
@@ -226,6 +231,4 @@ public class FileChannel implements SeekableByteChannel {
 
     private static native MappedByteBuffer nativeMap(
             String path, boolean writable, long position, long size);
-    private native FileLock nativeLock(
-            long position, long size, boolean shared);
 }

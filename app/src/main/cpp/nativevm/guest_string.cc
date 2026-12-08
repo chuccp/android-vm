@@ -56,7 +56,8 @@ bool HandleCtype(const std::string& name, int value, A64Cpu& cpu,
 void VisitGuestStringSymbols(const GuestStringSymbolVisitor& visitor) {
   const char* symbols[] = {
       "strcpy",      "stpcpy",      "strncpy",    "strcat",
-      "strncat",     "strchr",      "strchrnul",  "strrchr",
+      "strncat",     "__strncat_chk", "strchr",    "strchrnul",
+      "strrchr",
       "__strchr_chk", "__strlen_chk",
       "strstr",      "strcasecmp",  "strncasecmp", "strspn",
       "strcspn",     "strpbrk",     "memccpy",    "mempcpy",
@@ -147,17 +148,24 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
     cpu.SetReturnValue(destination);
     return true;
   }
-  if (name == "strcat" || name == "strncat") {
+  if (name == "strcat" || name == "strncat" || name == "__strncat_chk") {
     std::string destination;
     std::string source;
     if (!ReadString(address_space, cpu.ReadX(0), &destination, error) ||
         !ReadString(address_space, cpu.ReadX(1), &source, error)) {
       return false;
     }
-    if (name == "strncat") {
+    if (name != "strcat") {
       source.resize(std::min<size_t>(source.size(), cpu.ReadX(2)));
     }
     destination.append(source);
+    if (name == "__strncat_chk" &&
+        destination.size() + 1 > cpu.ReadX(3)) {
+      if (error != nullptr) {
+        *error = "nativevm: __strncat_chk destination overflow";
+      }
+      return false;
+    }
     if (!WriteString(address_space, cpu.ReadX(0), destination.c_str(),
                      destination.size() + 1, error)) {
       return false;
