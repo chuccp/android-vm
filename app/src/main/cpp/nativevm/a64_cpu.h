@@ -48,7 +48,7 @@ inline uint64_t A64BlockExecutionCount() {
   return A64BlockExecutionStorage().load(std::memory_order_relaxed);
 }
 inline std::atomic<bool>& A64JitEnabledStorage() {
-  static std::atomic<bool> enabled{false};
+  static std::atomic<bool> enabled{true};
   return enabled;
 }
 inline std::atomic<uint64_t>& A64JitExecutionStorage() {

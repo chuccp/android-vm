@@ -41,7 +41,7 @@ ART 源码仅用于语义对照，不参与构建。
 | Guest arm64 ELF | 主链可用，完整 ISA/Bionic 仍在扩展 |
 | Guest x86_64 ELF | x86_64 宿主使用同 ABI Android native backend |
 | MCP UI 自动化与截图 | 可用 |
-| AArch64 JIT | 尚未实现 |
+| AArch64 JIT | ARM64 默认启用，覆盖当前 A64/NEON/故障回归 |
 
 最近通过的主要验证：
 
