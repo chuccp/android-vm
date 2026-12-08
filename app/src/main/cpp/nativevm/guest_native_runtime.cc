@@ -3865,7 +3865,8 @@ NativeLoadResult GuestNativeRuntime::LoadWithDependencies(
   auto is_loaded = [&](const std::string &name) {
     return std::any_of(modules_.begin(), modules_.end(),
                        [&](const auto &module) {
-                         return GuestPathMatches(module->guest_path(), name);
+                         return GuestPathMatches(module->guest_path(), name) ||
+                                module->soname() == name;
                        });
   };
   std::function<bool(const std::string &, const std::vector<uint8_t> &,
@@ -4075,7 +4076,7 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
   auto loaded =
       std::find_if(modules_.begin(), modules_.end(), [&](const auto &module) {
         const std::string &candidate = module->guest_path();
-        return candidate == path ||
+        return module->soname() == path || candidate == path ||
                (candidate.size() > path.size() &&
                 candidate.compare(candidate.size() - path.size(), path.size(),
                                   path) == 0 &&
@@ -4122,7 +4123,7 @@ uint64_t GuestNativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
     loaded =
         std::find_if(modules_.begin(), modules_.end(), [&](const auto &module) {
           const std::string &candidate = module->guest_path();
-          return candidate == path ||
+          return module->soname() == path || candidate == path ||
                  (candidate.size() > path.size() &&
                   candidate.compare(candidate.size() - path.size(), path.size(),
                                     path) == 0 &&
@@ -4263,14 +4264,13 @@ bool GuestNativeRuntime::UnloadGuestLibrary(uint64_t module_base,
     }
   }
   const std::string &path = (*module)->guest_path();
+  const std::string &soname = (*module)->soname();
   for (const auto &candidate : modules_) {
     if (candidate.get() == module->get())
       continue;
     for (const std::string &needed : candidate->needed()) {
-      if (needed == path || (path.size() > needed.size() &&
-                             path.compare(path.size() - needed.size(),
-                                          needed.size(), needed) == 0 &&
-                             path[path.size() - needed.size() - 1] == '/')) {
+      if (needed == path || (!soname.empty() && needed == soname) ||
+          GuestPathMatches(path, needed)) {
         if (error != nullptr) {
           *error = "nativevm: Guest module is still referenced by " +
                    candidate->guest_path();

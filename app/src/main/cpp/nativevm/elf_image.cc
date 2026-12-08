@@ -22,6 +22,7 @@ constexpr uint32_t kShtGnuVersym = 0x6fffffff;
 
 constexpr int64_t kDtNull = 0;
 constexpr int64_t kDtNeeded = 1;
+constexpr int64_t kDtSoname = 14;
 constexpr int64_t kDtRela = 7;
 constexpr int64_t kDtRelaSz = 8;
 constexpr int64_t kDtRelaEnt = 9;
@@ -617,6 +618,20 @@ ElfImage::Load(GuestAddressSpace &address_space,
             static_cast<size_t>(strings.offset + strings.size));
         if (!needed.empty())
           image->needed_.push_back(std::move(needed));
+        break;
+      }
+      break;
+    }
+    case kDtSoname: {
+      for (const SectionHeader &section : parsed.sections) {
+        if (section.type != kShtDynsym ||
+            section.link >= parsed.sections.size()) {
+          continue;
+        }
+        const SectionHeader &strings = parsed.sections[section.link];
+        image->soname_ = ReadCString(
+            bytes, static_cast<size_t>(strings.offset + entry.value),
+            static_cast<size_t>(strings.offset + strings.size));
         break;
       }
       break;

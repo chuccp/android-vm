@@ -66,6 +66,7 @@ class ElfImage {
   const std::map<std::string, GuestSymbol>& symbols() const { return symbols_; }
 
   const std::string& guest_path() const { return guest_path_; }
+  const std::string& soname() const { return soname_; }
   const std::vector<std::string>& needed() const { return needed_; }
   const std::vector<uint64_t>& initializers() const { return initializers_; }
   const std::vector<uint64_t>& finalizers() const { return finalizers_; }
@@ -93,6 +94,7 @@ class ElfImage {
   ElfImage() = default;
 
   std::string guest_path_;
+  std::string soname_;
   std::vector<std::string> needed_;
   std::vector<uint64_t> initializers_;
   std::vector<uint64_t> finalizers_;

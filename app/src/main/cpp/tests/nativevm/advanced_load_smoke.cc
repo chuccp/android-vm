@@ -229,6 +229,31 @@ int main(int argc, char** argv) {
               std::string::npos &&
           missing_dependency.error.find("not present") != std::string::npos,
       "missing DT_NEEDED reports the dependency and parent module");
+
+  GuestNativeRuntime soname_runtime;
+  NativeLoadResult renamed_provider = soname_runtime.Load(
+      provider, "/data/local/tmp/renamed-ifunc-provider.so");
+  const bool provider_soname_ok =
+      renamed_provider.ok &&
+      soname_runtime.image()->soname() ==
+          "libhardened_ifunc_provider.so";
+  bool provider_resolved_again = false;
+  NativeLoadResult soname_loaded = soname_runtime.LoadWithDependencies(
+      elf, "/data/local/tmp/tests/libhardened_advanced.so",
+      [&](const std::string& name, std::vector<uint8_t>* bytes,
+          std::string* load_error) {
+        if (name == "libhardened_ifunc_provider.so") {
+          provider_resolved_again = true;
+          *bytes = provider;
+          return true;
+        }
+        if (load_error != nullptr) *load_error = "unexpected dependency";
+        return false;
+      });
+  pass &= Check(provider_soname_ok && soname_loaded.ok &&
+                    !provider_resolved_again &&
+                    soname_runtime.loaded_module_count() == 2,
+                "DT_SONAME deduplicates a dependency loaded under a new path");
   std::cout << (pass ? "ADVANCED LOAD ALL PASS\n" : "ADVANCED LOAD FAIL\n");
   return pass ? 0 : 1;
 }

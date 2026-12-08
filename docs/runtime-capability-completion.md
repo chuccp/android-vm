@@ -97,7 +97,7 @@
 | pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试 | 取消/析构仍有扩展边界需继续压测 | 已验证主链 |
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
-| ELF 依赖 | `DT_NEEDED` 统一递归加载、平台库分类、依赖列表 dump、缺失链诊断、卸载引用检查 | 循环依赖实体加载和完整 namespace/search path 仍需扩展 | 已验证依赖图 |
+| ELF 依赖 | `DT_NEEDED` 统一递归加载、`DT_SONAME` 去重、平台库分类、依赖列表 dump、缺失链诊断、卸载引用检查 | 循环依赖实体加载和完整 namespace/search path 仍需扩展 | 已验证依赖图 |
 | 平台 NDK 库 | libc/libm/libdl/liblog 与真实 EGL/GLES 面 | libandroid/jnigraphics 的完整符号矩阵仍需扩展 | 部分完成 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
 | Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
@@ -462,6 +462,8 @@ contract adapters
   与 Guest 自带库区分开。
 - `dlopen` 可配置 `GuestLibraryResolver`，由同一依赖图加载入口及其 `DT_NEEDED`；
   缺失库报告 parent 与具体依赖，循环在进入无效重定位前被明确拒绝。
+- `DT_SONAME` 已进入模块身份模型；同一库即使从重命名路径、APK 路径或软链接
+  加载，依赖解析和卸载引用检查仍按 SONAME 归一，不会重复加载。
 - 尚未完成 namespace/search path 策略和真正的循环依赖两阶段加载；当前循环会
   给出确定错误，而不是崩溃或无限递归。
 - `native_manager` 对 Guest AArch64 ELF 使用自研 native backend；宿主
@@ -785,6 +787,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `JNI-CHECK-001` | `RuntimeJniProbe.invalidCalls()` | CheckJNI 对非法 class/ref/thread/signature 的诊断 |
 | `ELF-GRAPH-001` | `RuntimeElfProbe.neededGraph()` | A→B→C、循环、版本符号、缺失依赖错误链 |
 | `ELF-GRAPH-002` | `nativevm/advanced_load_smoke` | advanced→IFUNC provider 自动递归加载、平台库跳过、依赖列表与缺失 parent/dependency 错误链 |
+| `ELF-GRAPH-003` | `nativevm/advanced_load_smoke` | provider 以重命名路径加载后，advanced 的 `DT_NEEDED` 仍按 `DT_SONAME` 去重，不重复解析 |
 | `ELFX-001` | `RuntimeElfProbe.libcxxShared()` | exceptions/RTTI/STL allocator/locale |
 | `GFX-SURFACE-001` | `RuntimeGraphicsProbe.surfaceCanvas()` | CPU Canvas publish、frame callback、resize/release |
 | `GFX-TEXTURE-001` | `RuntimeGraphicsProbe.textureLifecycle()` | attach/detach/recreate/frame timestamp |
