@@ -1,6 +1,7 @@
 package com.coke.target;
 
 import android.os.Build;
+import android.util.LruCache;
 
 import java.lang.reflect.Method;
 
@@ -31,6 +32,31 @@ final class RuntimePlatformProbe {
             if (!Boolean.TRUE.equals(getBoolean.invoke(
                     null, "dexvm.missing.system.property", true))) {
                 throw new AssertionError("boolean system property default");
+            }
+        });
+        RuntimeCompletionProbe.check("platform.lru_cache", () -> {
+            LruCache<String, Integer> cache = new LruCache<>(2);
+            cache.put("a", 1);
+            cache.put("b", 2);
+            if (!Integer.valueOf(1).equals(cache.get("a"))) {
+                throw new AssertionError("LRU get");
+            }
+            cache.put("c", 3);
+            if (cache.get("b") != null || cache.size() != 2 ||
+                    !Integer.valueOf(1).equals(cache.get("a")) ||
+                    !Integer.valueOf(3).equals(cache.get("c"))) {
+                throw new AssertionError("LRU eviction order");
+            }
+            if (cache.evictionCount() != 1) {
+                throw new AssertionError("LRU eviction count");
+            }
+            cache.resize(1);
+            if (cache.size() != 1 || cache.snapshot().size() != 1) {
+                throw new AssertionError("LRU resize");
+            }
+            cache.evictAll();
+            if (cache.size() != 0 || !cache.snapshot().isEmpty()) {
+                throw new AssertionError("LRU evictAll");
             }
         });
     }

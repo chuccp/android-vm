@@ -99,6 +99,7 @@
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
 | ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、handle 依赖闭包 dlsym、RTLD_GLOBAL/LOCAL、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |
 | 平台 NDK 库 | libc/libm/libdl/liblog、jnigraphics BitmapInfo/lock/unlock，以及真实 EGL/GLES 面；`SystemProperties` 转发宿主平台属性 API | libandroid 和 jnigraphics 其余高级符号仍需扩展 | 部分完成 |
+| Android 集合工具 | `android.util.LruCache` 提供 get 刷新顺序、容量淘汰、sizeOf/entryRemoved 钩子、resize、snapshot 和 evictAll | 更大容量的并发压力仍需继续覆盖 | 已验证行为 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
 | Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端；WebView data-directory 进程状态与 destroy 后拒绝继续加载 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
 | GLES/EGL | 宿主 EGL display/config/context、pbuffer、shader、readPixels | SurfaceTexture GPU 直连和 fence handoff 仍可扩展 | 已验证 host roundtrip |
@@ -811,6 +812,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `ELF-GRAPH-006` | `nativevm/advanced_load_smoke` | `dlsym(handle)` 搜索递归依赖闭包，`RTLD_GLOBAL` 发布到默认符号作用域 |
 | `PLATFORM-JNIGRAPHICS-001` | `a64.jnigraphics` | Guest native 读取 BitmapInfo、lock 像素、写入 2×2 RGBA 像素，unlock 后 Java Bitmap 可见；解释器和 JIT mode 均通过 |
 | `PLATFORM-SYSPROP-001` | `RuntimePlatformProbe` | `SystemProperties.get/getInt/getBoolean` 读取宿主平台值，缺失键返回调用方默认值 |
+| `PLATFORM-LRU-001` | `RuntimePlatformProbe` | LRU 的访问顺序、最旧项淘汰、淘汰计数和 resize/evictAll 与 Android 契约一致 |
 | `UI-WEBVIEW-001` | `RuntimeInputUiProbe` | data-directory suffix 仅允许设置一次；destroy 幂等，销毁后 loadUrl 抛 IllegalStateException |
 | `ELFX-001` | `RuntimeElfProbe.libcxxShared()` | exceptions/RTTI/STL allocator/locale |
 | `GFX-SURFACE-001` | `RuntimeGraphicsProbe.surfaceCanvas()` | CPU Canvas publish、frame callback、resize/release |
@@ -868,7 +870,7 @@ target-app/src/main/cpp/
 当前设备验收结果：
 
 ```text
-runtime completion: pass=58 gap=1 fail=0
+runtime completion: pass=59 gap=1 fail=0
 RUNTIME COMPLETION BASELINE PASS
 ```
 
