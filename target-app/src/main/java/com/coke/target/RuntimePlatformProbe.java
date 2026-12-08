@@ -5,6 +5,10 @@ import android.content.Intent;
 import android.app.Notification;
 import android.app.Person;
 import android.app.RemoteInput;
+import android.transition.Transition;
+import android.transition.TransitionSet;
+import android.transition.TransitionValues;
+import android.view.View;
 import android.os.Bundle;
 import android.os.Build;
 import android.media.MediaDescription;
@@ -19,6 +23,16 @@ import java.lang.reflect.Method;
 
 final class RuntimePlatformProbe {
     private RuntimePlatformProbe() {}
+
+    private static final class ProbeTransition extends Transition {
+        @Override
+        public void captureStartValues(
+                TransitionValues transitionValues) {}
+
+        @Override
+        public void captureEndValues(
+                TransitionValues transitionValues) {}
+    }
 
     static void run(Context context) {
         RuntimeCompletionProbe.check("platform.system_properties", () -> {
@@ -273,5 +287,83 @@ final class RuntimePlatformProbe {
                 throw new AssertionError("notification action/messaging style");
             }
         });
+        RuntimeCompletionProbe.check("platform.transition_model", () -> {
+            ProbeTransition first = new ProbeTransition();
+            first.addTarget(7)
+                    .addTarget("hero")
+                    .addTarget(View.class)
+                    .setDuration(220L)
+                    .setStartDelay(30L);
+            first.excludeTarget(9, true);
+            int[] listenerEvents = new int[2];
+            first.addListener(new Transition.TransitionListener() {
+                @Override
+                public void onTransitionStart(Transition transition) {
+                    listenerEvents[0]++;
+                }
+
+                @Override
+                public void onTransitionEnd(Transition transition) {
+                    listenerEvents[1]++;
+                }
+
+                @Override
+                public void onTransitionCancel(Transition transition) {}
+
+                @Override
+                public void onTransitionPause(Transition transition) {}
+
+                @Override
+                public void onTransitionResume(Transition transition) {}
+            });
+            int targetCount;
+            int excludedCount;
+            try {
+                java.lang.reflect.Method start = Transition.class
+                        .getDeclaredMethod("notifyListenersStart");
+                java.lang.reflect.Method end = Transition.class
+                        .getDeclaredMethod("notifyListenersEnd");
+                start.setAccessible(true);
+                end.setAccessible(true);
+                start.invoke(first);
+                end.invoke(first);
+                targetCount = reflectListSize(first, "mTargetIds")
+                        + reflectListSize(first, "mTargetNames")
+                        + reflectListSize(first, "mTargetTypes")
+                        + reflectListSize(first, "mTargets");
+                excludedCount = reflectListSize(first, "mExcludedTargetIds")
+                        + reflectListSize(first, "mExcludedTargetNames")
+                        + reflectListSize(first, "mExcludedTargetTypes")
+                        + reflectListSize(first, "mExcludedTargets");
+            } catch (ReflectiveOperationException error) {
+                throw new AssertionError("transition internals", error);
+            }
+
+            ProbeTransition second = new ProbeTransition();
+            TransitionSet set = new TransitionSet()
+                    .addTransition(first)
+                    .addTransition(second)
+                    .setOrdering(TransitionSet.ORDERING_SEQUENTIAL)
+                    .setDuration(500L)
+                    .addTarget("scene");
+            if (targetCount != 3 || excludedCount != 1 ||
+                    first.getDuration() != 220L ||
+                    first.getStartDelay() != 30L ||
+                    listenerEvents[0] != 1 || listenerEvents[1] != 1 ||
+                    set.getTransitionCount() != 2 ||
+                    set.getTransitionAt(0) != first ||
+                    set.getOrdering() != TransitionSet.ORDERING_SEQUENTIAL ||
+                    set.getDuration() != 500L) {
+                throw new AssertionError("transition model");
+            }
+        });
+    }
+
+    private static int reflectListSize(Object target, String fieldName)
+            throws ReflectiveOperationException {
+        java.lang.reflect.Field field =
+                Transition.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return ((java.util.List<?>) field.get(target)).size();
     }
 }
