@@ -324,45 +324,6 @@ VObject* NewNetworkInfo(VMState& state, int32_t type) {
 // Network / NetworkCapabilities / LinkProperties / LinkAddress / RouteInfo
 // ---------------------------------------------------------------------------
 
-Value NetworkInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  SetIntField(self, "netId", n > 0 ? args[0].i : 1);
-  return Value{};
-}
-
-Value NetworkGetNetworkHandle(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.l = 0x100000000LL + GetIntField(self, "netId");
-  return r;
-}
-
-Value NetworkToString(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.ref = NewString(state.linker, "Network(" + std::to_string(GetIntField(self, "netId")) + ")");
-  return r;
-}
-
-Value ObjectEquals(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.i = n > 0 && args[0].ref == reinterpret_cast<ObjHeader*>(self) ? 1 : 0;
-  return r;
-}
-
-Value ObjectHashCode(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
-  (void)state;
-  *ok = true;
-  Value r{};
-  r.i = static_cast<int32_t>(reinterpret_cast<uintptr_t>(self) & 0x7FFFFFFF);
-  return r;
-}
-
 Value CapHasCapability(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
@@ -409,10 +370,10 @@ Value CapToString(VMState& state, VObject*, const Value*, size_t, bool* ok) {
 }
 
 VObject* NewNetwork(VMState& state, int32_t net_id) {
-  VObject* network = Alloc(state, "Landroid/net/Network;");
-  if (network == nullptr) return nullptr;
-  SetIntField(network, "netId", net_id);
-  return network;
+  bool ok = true;
+  Value arg{};
+  arg.i = net_id;
+  return NewLibObject(state, "Landroid/net/Network;", {"I"}, &arg, 1, &ok);
 }
 
 VObject* NewNetworkCapabilities(VMState& state) {
@@ -795,18 +756,6 @@ void RegisterNetworkBuiltins(ClassLinker* linker, std::vector<VClass*>* all) {
                                   "CAPTIVE_PORTAL_CHECK"};
   RegisterEnumClass(linker, all, "Landroid/net/NetworkInfo$DetailedState;", detailed_names,
                     13);
-
-  // ---- Network ----
-  VClass* network = MakeClass(linker, all, "Landroid/net/Network;", object, 8, kPub);
-  if (network != nullptr) {
-    AddInstanceField(network, "netId", "I", 0);
-    AddIntrinsicMethod(network, "<init>", {}, "V", kPub | kCtor, NetworkInit);
-    AddIntrinsicMethod(network, "<init>", {"I"}, "V", kPub | kCtor, NetworkInit);
-    AddIntrinsicMethod(network, "getNetworkHandle", {}, "J", kPub, NetworkGetNetworkHandle);
-    AddIntrinsicMethod(network, "toString", {}, "Ljava/lang/String;", kPub, NetworkToString);
-    AddIntrinsicMethod(network, "equals", {"Ljava/lang/Object;"}, "Z", kPub, ObjectEquals);
-    AddIntrinsicMethod(network, "hashCode", {}, "I", kPub, ObjectHashCode);
-  }
 
   // ---- NetworkCapabilities ----
   VClass* caps =
