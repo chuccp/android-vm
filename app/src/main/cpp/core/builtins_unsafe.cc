@@ -1409,7 +1409,7 @@ struct FieldUpdaterRec {
   VClass* klass = nullptr;  // updater 实例类（地址复用校验）
   uint32_t offset = 0;      // 目标字段槽偏移（field_data() 基准）
 };
-std::unordered_map<VObject*, FieldUpdaterRec> g_field_updaters;
+thread_local std::unordered_map<VObject*, FieldUpdaterRec> g_field_updaters;
 
 FieldUpdaterRec* FindFieldUpdater(VObject* self) {
   if (self == nullptr) return nullptr;

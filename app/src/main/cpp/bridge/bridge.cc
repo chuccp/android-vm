@@ -4,6 +4,7 @@
 // 留存供 JNI 侧取走物化；自绘位图轨（PresentFrame/FrameBuffer）已退役。
 #include "bridge/bridge.h"
 
+#include <mutex>
 #include <utility>
 
 namespace dexvm::bridge {
@@ -15,6 +16,7 @@ ViewTreeExporterFn g_view_tree_exporter = nullptr;
 
 // 桥轨 present 全局留存（JNI nativeGetViewSnapshot 取走；本 TU 之外只读）。
 std::vector<uint8_t> g_last_view_tree;
+std::mutex g_last_view_tree_mu;
 
 }  // namespace
 
@@ -22,10 +24,19 @@ void SetViewTreeExporter(ViewTreeExporterFn fn) { g_view_tree_exporter = fn; }
 ViewTreeExporterFn GetViewTreeExporter() { return g_view_tree_exporter; }
 
 const std::vector<uint8_t>* LastPresentedViewTree() {
+  std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
   return g_last_view_tree.empty() ? nullptr : &g_last_view_tree;
 }
 
-void ClearLastPresentedViewTree() { g_last_view_tree.clear(); }
+std::vector<uint8_t> CopyLastPresentedViewTree() {
+  std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
+  return g_last_view_tree;
+}
+
+void ClearLastPresentedViewTree() {
+  std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
+  g_last_view_tree.clear();
+}
 
 void UIBridge::MarkCondition(uint32_t conditions) {
   conditions_ |= conditions;
@@ -43,7 +54,10 @@ bool UIBridge::PresentViewTree(std::vector<uint8_t> envelope) {
   }
   last_view_tree_ = std::move(envelope);
   view_tree_present_count_++;
-  g_last_view_tree = last_view_tree_;
+  {
+    std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
+    g_last_view_tree = last_view_tree_;
+  }
   // 桥轨 present 确认（frame-present 回调直落）-> 标记首帧条件。
   MarkCondition(kFramePresented);
   return true;

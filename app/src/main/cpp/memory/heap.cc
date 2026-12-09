@@ -44,8 +44,8 @@ void HeapLog(const char* fmt, ...) {
 }
 
 // 挂起 GuestTask 栈区枚举接缝（gc.cc 消费；core/builtins.cc 装接协程侧）
-StackRangeVisitorFn g_stack_visitor = nullptr;
-void* g_stack_visitor_ctx = nullptr;
+thread_local StackRangeVisitorFn g_stack_visitor = nullptr;
+thread_local void* g_stack_visitor_ctx = nullptr;
 }  // namespace
 
 void SetGlobalStackProvider(StackRangeVisitorFn fn, void* ctx) {

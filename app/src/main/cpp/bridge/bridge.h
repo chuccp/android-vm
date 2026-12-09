@@ -78,6 +78,7 @@ class UIBridge : public render::RenderOutput {
 
 // 全局留存面（JNI/宿主物化器取走；PresentViewTree 成功时更新）。
 const std::vector<uint8_t>* LastPresentedViewTree();
+std::vector<uint8_t> CopyLastPresentedViewTree();
 void ClearLastPresentedViewTree();
 
 }  // namespace dexvm::bridge

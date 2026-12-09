@@ -24,15 +24,18 @@ ART 源码仅用于语义对照，不参与构建。
 [`docs/architecture-refactor-baseline.md`](docs/architecture-refactor-baseline.md)。
 运行时能力补齐范围、依赖顺序和验收矩阵见
 [`docs/runtime-capability-completion.md`](docs/runtime-capability-completion.md)。
+共享父进程的多 App task、Guest VM PID/UID 身份和状态隔离见
+[`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md)。
 
 ## 当前状态
 
-最近一次验证日期：2026-12-07。
+最近一次验证日期：2026-12-09。
 
 | 能力 | 状态 |
 | --- | --- |
 | APK 上传、安装、替换、卸载 | 可用 |
 | 普通 Guest APK 会话 | 可用 |
+| 多 Guest App 任务切换 | 可用；共享 Android 父进程，Guest PID/PPID/UID 使用 VM 身份 |
 | Application / Provider / Activity 生命周期 | 可用 |
 | Guest 首帧、增量 ViewPatch | 可用 |
 | 宿主真实 View 控件物化 | 可用 |
@@ -53,6 +56,7 @@ ART 源码仅用于语义对照，不参与构建。
 - Native ABI 审计和 Guest Native fixtures
 - JNI full/deep/shell 测试
 - UI Bridge 协议、首帧、真实控件、点击和 render 回归
+- MuMu 上 A/B 两个 Guest App 同时运行、切回后计数保持和 Guest PID/PPID/UID 身份一致
 - runtime class 覆盖与内建类清单一致性
 - 非无头 API 36 arm64 模拟器上的导入 APK 完整回归
 
@@ -82,6 +86,10 @@ com.dexvm.host
           | JNI
           v
 libdexvm.so
+  AppProcessManager
+    app A: Heap / ClassLinker / VMState / SessionState
+    app B: Heap / ClassLinker / VMState / SessionState
+          |
   runtime contract
     |
     +-- DEX VM
@@ -133,6 +141,17 @@ IntentFilter、Fragment/Window/Inflater 和 draw 命令 side table 由
 `GuestVmState` 与当前 `VMState` 和 heap 同生命周期，避免旧会话的 `VObject*`
 进入新会话。`framework_view.cc` 的展示态属性、ViewTreeObserver、焦点/动画
 侧表以及消息循环的 Looper/Message 池均已迁入该状态对象。
+
+多应用任务由 `runtime_session/app_process_manager.*` 在 VM 内管理。桌面返回
+不会销毁当前 Guest app 的 VM；打开另一个 app 会创建独立 `AppProcess`，并可
+从桌面应用网格切回。宿主始终只维护一个 `MainActivity` 和一个前台显示槽。
+各 App 使用独立 Heap、ClassLoader、VMState、帧队列和输入队列。Guest 的
+`Process.myPid()/myUid()`、`Os.getpid()/getppid()/getuid()`、native
+`getpid()/getppid()/getuid()` 和 `/proc/self/status` 使用 VM 身份；A/B 的父 PID
+都是 VM init `10000`，UID 分别分配。Android `ps`、宿主侧 `/proc/<PID>` 和宿主
+`::getpid()` 看到的仍是同一个真实父进程。VM PID/UID 不暴露宿主身份，也不代表
+独立 OS 进程或文件权限隔离。完整说明见
+[`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md)。
 
 ## 仓库结构
 
@@ -281,6 +300,8 @@ JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' \
 
 JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' \
 ./tools/nativevm_tests.sh
+
+./tools/app_process_manager_tests.sh
 ```
 
 JNI 测试：
@@ -354,5 +375,6 @@ DexVmMcp
 
 ## 文档约定
 
-本文件是仓库唯一项目文档。实现细节以源码、测试脚本和 MCP tool schema 为准。
+本文件是项目总览；专题设计见 `docs/` 下对应文档。实现细节以源码、测试脚本和
+MCP tool schema 为准。
 第三方 ART 参考快照和 OpenJDK 法律声明保留各自原始说明，不属于项目文档。

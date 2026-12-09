@@ -1517,12 +1517,12 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
 // ---- 全局面 ----
 
 ProtocolDrawSink& GlobalProtocolSink() {
-  static ProtocolDrawSink sink;
+  static thread_local ProtocolDrawSink sink;
   return sink;
 }
 
 ViewTreeMirror& GlobalViewTreeMirror() {
-  static ViewTreeMirror mirror;
+  static thread_local ViewTreeMirror mirror;
   return mirror;
 }
 

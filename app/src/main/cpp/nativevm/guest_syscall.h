@@ -107,6 +107,12 @@ public:
     path_package_name_ = std::move(package_name);
     path_data_root_ = std::move(data_root);
   }
+  void SetProcessIdentity(uint32_t process_pid, uint32_t parent_process_pid,
+                          uint32_t process_uid) {
+    process_virtual_pid_ = process_pid;
+    process_virtual_parent_pid_ = parent_process_pid;
+    process_virtual_uid_ = process_uid;
+  }
   void SetForkedChild(bool forked) { path_forked_child_ = forked; }
   uint32_t guest_page_size() const { return guest_page_size_; }
   void SetGuestPageSize(uint32_t page_size);
@@ -189,6 +195,9 @@ private:
   std::map<uint64_t, FdEntry> files_;
   std::string path_package_name_;
   std::string path_data_root_;
+  uint32_t process_virtual_pid_ = 0;
+  uint32_t process_virtual_parent_pid_ = 0;
+  uint32_t process_virtual_uid_ = 0;
   bool path_forked_child_ = false;
 };
 

@@ -67,6 +67,7 @@
 #include "nativevm/elf_image.h"
 #include "runtime_session/presentation_state.h"
 #include "runtime_session/guest_session.h"
+#include "runtime_session/app_process_manager.h"
 #include "runtime_session/session_state.h"
 
 namespace dexvm::runtime {
@@ -83,6 +84,7 @@ using LifecycleGuestRun = dexvm::session::GuestSessionRun;
 using StartingWindowInfo = dexvm::session::StartingWindowState;
 
 auto& g_session_state = dexvm::session::CurrentSessionState();
+#define g_session_state dexvm::session::CurrentSessionState()
 
 bool DeviceLibraryLoader(const std::string& name, std::string* error);
 
@@ -92,6 +94,11 @@ void ProgressAppend(const std::string& line) {
 
 void ProgressClear() {
   ClearProgress();
+}
+
+uint32_t AllocateGuestChildPid(void*) {
+  return static_cast<uint32_t>(
+      dexvm::session::AppProcessManager::Instance().AllocateChildPid());
 }
 
 bool SessionWakePred(void* state) {
@@ -114,15 +121,9 @@ constexpr uint32_t kZipSigEocd = 0x06054b50;
 constexpr uint16_t kMethodStored = 0;
 constexpr uint16_t kMethodDeflate = 8;
 
-#if defined(__aarch64__)
+// Guest ELF execution currently has one native ABI: AArch64. On x86_64
+// emulator hosts this VM still executes packaged arm64-v8a libraries.
 constexpr const char* kAbiDir = "lib/arm64-v8a/";
-#elif defined(__x86_64__)
-constexpr const char* kAbiDir = "lib/x86_64/";
-#elif defined(__arm__)
-constexpr const char* kAbiDir = "lib/armeabi-v7a/";
-#else
-constexpr const char* kAbiDir = "lib/x86/";
-#endif
 
 uint16_t Rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 uint32_t Rd32(const uint8_t* p) {
@@ -333,7 +334,7 @@ struct ExamDeviceContext {
 };
 
 // NativeRunExam 生命周期内有效（M3 单线程；结束后解除）
-ExamDeviceContext* g_exam = nullptr;
+thread_local ExamDeviceContext* g_exam = nullptr;
 
 void TraceAdd(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void TraceAdd(const char* fmt, ...) {
@@ -2255,7 +2256,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     if (error != nullptr) *error = "invalid lifecycle run args";
     return false;
   }
-  const std::string native_lib_dir = run->files_dir + "/nativeLibDir";
+  const std::string native_lib_dir =
+      run->files_dir + "/" + run->manifest->package_name + "/nativeLibDir";
   ::mkdir(native_lib_dir.c_str(), 0755);
 
   // AOSP starting window（WindowManager 首帧前预览层）：launcher Activity 主题
@@ -2388,6 +2390,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           g_session_state.frames.clear();
           // 首帧全量 envelope 入队（宿主从 full 基线开始物化）
           g_session_state.frames.push_back(run->ui->last_view_tree());
+          if (auto process = dexvm::session::CurrentAppProcess()) {
+            std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
+            process->last_view_tree = run->ui->last_view_tree();
+          }
         }
         ProgressAppend("session: live (first frame ready)");
         int64_t session_ticks = 0;
@@ -2426,6 +2432,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           uint32_t focus_object = 0;
           int32_t focus_value = 0;
           bool stop = false;
+          bool reset_ui = false;
           {
             std::lock_guard<std::mutex> lk(g_session_state.mu);
             object_click = g_session_state.pending_object_click;
@@ -2457,6 +2464,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             resize_height = g_session_state.pending_window_height;
             focus_object = g_session_state.pending_focus_object;
             focus_value = g_session_state.pending_focus_value;
+            reset_ui = g_session_state.reset_ui_requested;
+            g_session_state.reset_ui_requested = false;
             g_session_state.pending_object_click = 0;
             g_session_state.pending_adapter_object = 0;
             g_session_state.pending_adapter_position = -1;
@@ -2486,6 +2495,24 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             g_session_state.pending_focus_object = 0;
             g_session_state.pending_focus_value = 0;
             stop = g_session_state.stop_requested;
+          }
+          if (reset_ui) {
+            dexvm::bridge::ResetUiBridgeProtocol();
+            last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+            if (dexvm::bridge::ViewTreeExporterFn exporter =
+                    dexvm::bridge::GetViewTreeExporter()) {
+              exporter(&s, content, run->width, run->height, run->ui);
+              std::vector<uint8_t> full = run->ui->last_view_tree();
+              if (!full.empty()) {
+                if (auto process = dexvm::session::CurrentAppProcess()) {
+                  std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
+                  process->last_view_tree = full;
+                }
+                std::lock_guard<std::mutex> lk(g_session_state.mu);
+                g_session_state.frames.clear();
+                g_session_state.frames.push_back(std::move(full));
+              }
+            }
           }
           if (resize_width > 0 && resize_height > 0 && content != nullptr) {
             run->width = resize_width;
@@ -2635,6 +2662,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 std::vector<uint8_t> full = run->ui->last_view_tree();
                 if (!full.empty()) {
                   session_presented++;
+                  if (auto process = dexvm::session::CurrentAppProcess()) {
+                    std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
+                    process->last_view_tree = full;
+                  }
                   std::lock_guard<std::mutex> lk(g_session_state.mu);
                   g_session_state.frames.push_back(std::move(full));
                 }
@@ -2690,6 +2721,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               }
               std::vector<uint8_t> env = run->ui->last_view_tree();
               session_presented++;
+              if (auto process = dexvm::session::CurrentAppProcess()) {
+                std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
+                process->last_view_tree = env;
+              }
               std::lock_guard<std::mutex> lk(g_session_state.mu);
               g_session_state.frames.push_back(std::move(env));
             }
@@ -2752,14 +2787,14 @@ std::string ResolveSoPath(ExamDeviceContext* ctx, const std::string& name, LibLo
   }
   const std::string base = BaseName(name);
   std::string path = ctx->native_lib_dir + "/" + base;
-  if (FileExists(path)) {
-    rec->extract = name.find('/') != std::string::npos
-                       ? "basename fallback from " + name + " (already in nativeLibDir)"
-                       : "already in nativeLibDir";
-    return path;
-  }
   const ApkSoEntry* e = ctx->so_index.Find(base);
   if (e == nullptr) {
+    if (FileExists(path)) {
+      rec->extract = name.find('/') != std::string::npos
+                         ? "basename fallback from " + name + " (already in nativeLibDir)"
+                         : "already in nativeLibDir";
+      return path;
+    }
     *error = "couldn't find " + name + " (no " + std::string(kAbiDir) + base +
              " in APK; not in nativeLibDir)";
     return "";
@@ -2894,8 +2929,22 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
           ? reinterpret_cast<dexvm::runtime::VString*>(
                 g_exam->package_name_str)->ToModifiedUtf8()
           : std::string();
+  auto app_process = dexvm::session::CurrentAppProcess();
+  const uint32_t virtual_pid =
+      app_process == nullptr ? 0
+                             : static_cast<uint32_t>(app_process->native_pid);
+  const uint32_t virtual_parent_pid =
+      app_process == nullptr
+          ? static_cast<uint32_t>(
+                dexvm::session::AppProcess::kGuestVmInitPid)
+          : static_cast<uint32_t>(app_process->virtual_parent_pid);
+  const uint32_t virtual_uid =
+      app_process == nullptr ? 0
+                             : static_cast<uint32_t>(app_process->native_uid);
   ctx->vm->natives.SetGuestProcessIdentity(
-      package_name, dexvm::runtime::GetContextDataDir());
+      package_name, dexvm::runtime::GetContextDataDir(), virtual_pid,
+      virtual_parent_pid, virtual_uid,
+      &AllocateGuestChildPid, nullptr);
   CrashGuard guard;
   std::string load_error;
   bool loaded = guard.Run(

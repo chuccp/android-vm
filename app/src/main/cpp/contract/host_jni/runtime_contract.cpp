@@ -81,6 +81,7 @@
 #include "apk_resources/session.h"
 #include "runtime_session/guest_window.h"
 #include "runtime_session/guest_session.h"
+#include "runtime_session/app_process_manager.h"
 #include "runtime_session/presentation_state.h"
 #include "runtime_session/runtime_context.h"
 #include "runtime_session/session_state.h"
@@ -276,7 +277,17 @@ void NativeClearRunProgress(JNIEnv* env, jclass) {
 }
 
 using ApkSessionState = dexvm::session::SessionState;
-ApkSessionState& g_session_state = dexvm::session::CurrentSessionState();
+ApkSessionState& g_fallback_session_state = dexvm::session::CurrentSessionState();
+
+dexvm::session::SessionState& ActiveAppSessionState() {
+  auto process = dexvm::session::AppProcessManager::Instance().Active();
+  return process == nullptr ? g_fallback_session_state : process->session;
+}
+
+// JNI host-side calls carry no VMState pointer. All legacy input/display entry
+// points therefore route to the selected foreground VM app process.
+#define g_session_state ActiveAppSessionState()
+
 
 std::string DirName(const std::string& path) {
   const size_t slash = path.find_last_of('/');
@@ -328,6 +339,21 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     dexvm::runtime::RegisterBuiltins(&linker);
     dexvm::runtime::RegisterFrameworkBuiltins(&linker);
     dexvm::runtime::VMState state;
+    auto app_process = dexvm::session::CurrentAppProcess();
+    if (app_process != nullptr) {
+      app_process->vm_state = &state;
+      state.guest.vm_process_id = app_process->native_pid;
+      state.guest.vm_parent_process_id = app_process->virtual_parent_pid;
+      state.guest.vm_uid = app_process->native_uid;
+      state.guest.vm_child_process_id = app_process->native_pid;
+    }
+    state.guest.host_process_id = static_cast<int32_t>(::getpid());
+    struct AppProcessStateBinding {
+      std::shared_ptr<dexvm::session::AppProcess> process;
+      ~AppProcessStateBinding() {
+        if (process != nullptr) process->vm_state = nullptr;
+      }
+    } app_process_binding{app_process};
     struct ShutdownHookScope {
       dexvm::runtime::VMState* state;
       ~ShutdownHookScope() { dexvm::runtime::RunRuntimeShutdownHooks(*state); }
@@ -550,6 +576,137 @@ jstring NativeRunApkSession(JNIEnv* env, jclass, jstring runtime_dex_path, jstri
   if (boot_path != nullptr) env->functions->ReleaseStringUTFChars(env, runtime_dex_path, boot_path);
   if (app_path != nullptr) env->functions->ReleaseStringUTFChars(env, apk_path, app_path);
   return env->functions->NewStringUTF(env, result.c_str());
+}
+
+jint NativeCreateAppProcess(JNIEnv* env, jclass, jstring runtime_dex_path,
+                            jstring apk_path) {
+  if (runtime_dex_path == nullptr || apk_path == nullptr) return 0;
+  const char* runtime = env->functions->GetStringUTFChars(env, runtime_dex_path, nullptr);
+  const char* apk = env->functions->GetStringUTFChars(env, apk_path, nullptr);
+  int32_t id = 0;
+  if (runtime != nullptr && apk != nullptr) {
+    id = dexvm::session::AppProcessManager::Instance().Create(runtime, apk);
+  }
+  if (runtime != nullptr) {
+    env->functions->ReleaseStringUTFChars(env, runtime_dex_path, runtime);
+  }
+  if (apk != nullptr) env->functions->ReleaseStringUTFChars(env, apk_path, apk);
+  return id;
+}
+
+jstring NativeRunAppProcess(JNIEnv* env, jclass, jint id, jstring runtime_dex_path,
+                            jstring apk_path) {
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr) return env->functions->NewStringUTF(env, "FAIL unknown app process");
+
+  JavaVM* host_vm = nullptr;
+  env->functions->GetJavaVM(env, &host_vm);
+  dexvm::runtime::SetHostJavaVM(reinterpret_cast<void*>(host_vm));
+  const char* boot_path = env->functions->GetStringUTFChars(env, runtime_dex_path, nullptr);
+  const char* app_path = env->functions->GetStringUTFChars(env, apk_path, nullptr);
+  {
+    std::lock_guard<std::mutex> lk(process->session.mu);
+    if (process->session.running) {
+      if (boot_path != nullptr) {
+        env->functions->ReleaseStringUTFChars(env, runtime_dex_path, boot_path);
+      }
+      if (app_path != nullptr) {
+        env->functions->ReleaseStringUTFChars(env, apk_path, app_path);
+      }
+      return env->functions->NewStringUTF(env, "FAIL app process already running");
+    }
+    process->session.running = true;
+    process->session.active = false;
+  }
+  dexvm::session::BindCurrentAppProcess(process);
+  std::string result = RunApkLifecycleImpl(boot_path, app_path);
+  dexvm::session::BindCurrentAppProcess(nullptr);
+  {
+    std::lock_guard<std::mutex> lk(process->session.mu);
+    process->session.active = false;
+    process->session.running = false;
+    process->session.frames.clear();
+  }
+  if (boot_path != nullptr) {
+    env->functions->ReleaseStringUTFChars(env, runtime_dex_path, boot_path);
+  }
+  if (app_path != nullptr) env->functions->ReleaseStringUTFChars(env, apk_path, app_path);
+  return env->functions->NewStringUTF(env, result.c_str());
+}
+
+void NativeSetActiveAppProcess(JNIEnv*, jclass, jint id) {
+  dexvm::session::AppProcessManager::Instance().SetActive(id);
+}
+
+jboolean NativeAppProcessIsRunning(JNIEnv*, jclass, jint id) {
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr) return JNI_FALSE;
+  std::lock_guard<std::mutex> lk(process->session.mu);
+  return process->session.running ? JNI_TRUE : JNI_FALSE;
+}
+
+void NativeStopAppProcess(JNIEnv*, jclass, jint id) {
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr) return;
+  dexvm::runtime::RequestGuestExecutionCancelForState(process->vm_state);
+  std::lock_guard<std::mutex> lk(process->session.mu);
+  process->session.stop_requested = true;
+}
+
+void NativeReleaseAppProcess(JNIEnv*, jclass, jint id) {
+  dexvm::session::AppProcessManager::Instance().Release(id);
+}
+
+void NativeRequestAppProcessSnapshot(JNIEnv*, jclass, jint id) {
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr) return;
+  std::lock_guard<std::mutex> lk(process->session.mu);
+  process->session.reset_ui_requested = true;
+}
+
+void NativeSetAppProcessWindowSize(JNIEnv*, jclass, jint id, jint width, jint height) {
+  int32_t w = width < 320 ? 320 : (width > 2048 ? 2048 : width);
+  int32_t h = height < 480 ? 480 : (height > 4096 ? 4096 : height);
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr) return;
+  dexvm::session::AppProcessManager::Instance().SetWindowSize(id, w, h);
+  std::lock_guard<std::mutex> lk(process->session.mu);
+  if (process->session.active) {
+    process->session.pending_window_width = w;
+    process->session.pending_window_height = h;
+  }
+}
+
+jbyteArray NativePollAppProcessFrames(JNIEnv* env, jclass, jint id) {
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr) return nullptr;
+  std::deque<std::vector<uint8_t>> frames;
+  {
+    std::lock_guard<std::mutex> lk(process->session.mu);
+    if (process->session.frames.empty()) return nullptr;
+    frames.swap(process->session.frames);
+  }
+  size_t total = 4;
+  for (const auto& f : frames) total += 4 + f.size();
+  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(total));
+  if (arr == nullptr) return nullptr;
+  std::vector<uint8_t> blob(total);
+  size_t off = 0;
+  auto put_u32 = [&](uint32_t v) {
+    blob[off++] = static_cast<uint8_t>(v);
+    blob[off++] = static_cast<uint8_t>(v >> 8);
+    blob[off++] = static_cast<uint8_t>(v >> 16);
+    blob[off++] = static_cast<uint8_t>(v >> 24);
+  };
+  put_u32(static_cast<uint32_t>(frames.size()));
+  for (const auto& f : frames) {
+    put_u32(static_cast<uint32_t>(f.size()));
+    std::memcpy(blob.data() + off, f.data(), f.size());
+    off += f.size();
+  }
+  env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(blob.size()),
+                                     reinterpret_cast<const jbyte*>(blob.data()));
+  return arr;
 }
 
 // ---- 常驻会话 JNI 通道（宿主轮询拉帧/点击/停止）----
@@ -865,6 +1022,24 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(NativeSetHostValues)},
     {"nativeRunApkSession", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeRunApkSession)},
+    {"nativeCreateAppProcess", "(Ljava/lang/String;Ljava/lang/String;)I",
+     reinterpret_cast<void*>(NativeCreateAppProcess)},
+    {"nativeRunAppProcess",
+     "(ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+     reinterpret_cast<void*>(NativeRunAppProcess)},
+    {"nativeSetActiveAppProcess", "(I)V",
+     reinterpret_cast<void*>(NativeSetActiveAppProcess)},
+    {"nativeAppProcessIsRunning", "(I)Z",
+     reinterpret_cast<void*>(NativeAppProcessIsRunning)},
+    {"nativeStopAppProcess", "(I)V", reinterpret_cast<void*>(NativeStopAppProcess)},
+    {"nativeReleaseAppProcess", "(I)V",
+     reinterpret_cast<void*>(NativeReleaseAppProcess)},
+    {"nativeRequestAppProcessSnapshot", "(I)V",
+     reinterpret_cast<void*>(NativeRequestAppProcessSnapshot)},
+    {"nativeSetAppProcessWindowSize", "(III)V",
+     reinterpret_cast<void*>(NativeSetAppProcessWindowSize)},
+    {"nativePollAppProcessFrames", "(I)[B",
+     reinterpret_cast<void*>(NativePollAppProcessFrames)},
     {"nativeSessionPollFrames", "()[B", reinterpret_cast<void*>(NativeSessionPollFrames)},
     {"nativeFontNextRequest", "()J", reinterpret_cast<void*>(NativeFontNextRequest)},
     {"nativeFontOp", "(J)I", reinterpret_cast<void*>(NativeFontOp)},

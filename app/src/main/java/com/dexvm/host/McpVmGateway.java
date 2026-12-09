@@ -130,8 +130,6 @@ final class McpVmGateway {
                             .put("launched", false)
                             .put("already_running", true);
                 }
-                throw new IllegalStateException(
-                        "another VM app session is running: " + session.optString("package"));
             }
             activity.mcpLaunchApk(entry.apk.getName());
             return new JSONObject()

@@ -137,8 +137,9 @@ struct Marker {
 
 // 外部根提供者（桥接层登记表；见 gc.h）。Marker 定义之后才能做 thunk。
 // 多提供者互不覆盖（点击登记表 / Dialog 窗口登记表各自注册）。
-std::mutex g_external_root_mu;
-std::vector<std::pair<ExternalRootVisitorFn, void*>> g_external_root_visitors;
+thread_local std::mutex g_external_root_mu;
+thread_local std::vector<std::pair<ExternalRootVisitorFn, void*>>
+    g_external_root_visitors;
 
 void MarkExternalRoot(void* mark_ctx, void* obj) {
   static_cast<Marker*>(mark_ctx)->Mark(reinterpret_cast<ObjHeader*>(obj));
@@ -186,7 +187,7 @@ struct ReadableVma {
   uintptr_t lo;
   uintptr_t hi;
 };
-std::vector<ReadableVma> g_readable_vmas;
+thread_local std::vector<ReadableVma> g_readable_vmas;
 
 void LoadReadableVmas() {
   g_readable_vmas.clear();
@@ -282,7 +283,7 @@ void VisitAsRange(void* base, size_t bytes, void* arg) {
 
 // 重入护栏：GC 过程中的分配失败不再触发新一轮（22.10「等待在跑 GC」的
 // 单流同步落法——无并发收集者，防递归）。
-bool g_in_gc = false;
+thread_local bool g_in_gc = false;
 
 void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
   auto* guest = static_cast<runtime::GuestVmState*>(ctx);

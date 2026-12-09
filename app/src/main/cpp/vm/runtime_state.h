@@ -134,6 +134,11 @@ struct GuestVmState {
   VObject* sensor_manager = nullptr;
   VObject* input_method_manager = nullptr;
   VObject* display_metrics_fallback = nullptr;
+  int32_t vm_process_id = 0;
+  int32_t vm_parent_process_id = 10000;
+  int32_t vm_uid = 0;
+  int32_t vm_child_process_id = 0;
+  int32_t host_process_id = 0;
 };
 
 }  // namespace dexvm::runtime

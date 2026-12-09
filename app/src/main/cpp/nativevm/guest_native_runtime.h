@@ -7,6 +7,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <sys/types.h>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,8 @@ struct NativeCallResult {
 
 class GuestNativeRuntime {
 public:
+  using GuestChildPidAllocator = uint32_t (*)(void*);
+
   GuestNativeRuntime();
   GuestNativeRuntime(const GuestNativeRuntime &) = delete;
   GuestNativeRuntime &operator=(const GuestNativeRuntime &) = delete;
@@ -79,7 +82,13 @@ public:
     external_fallback_ = std::move(fallback);
   }
   GuestAddressSpace &address_space() { return address_space_; }
-  void SetProcessIdentity(std::string package_name, std::string data_root);
+  void SetProcessIdentity(
+      std::string package_name, std::string data_root,
+      uint32_t process_pid = 0,
+      uint32_t parent_process_pid = 0,
+      uint32_t process_uid = 0,
+      GuestChildPidAllocator child_pid_allocator = nullptr,
+      void* child_pid_allocator_ctx = nullptr);
   uint64_t AllocateGuestMemory(size_t size, size_t alignment,
                                std::string *error) {
     return AllocateGuest(size, alignment, error);
@@ -170,6 +179,14 @@ private:
   GuestLibraryResolver guest_library_resolver_;
   std::string process_package_name_;
   std::string process_data_root_;
+  uint32_t process_virtual_pid_ = 0;
+  uint32_t process_virtual_parent_pid_ = 0;
+  uint32_t process_virtual_uid_ = 0;
+  uint32_t next_fork_pid_ = 20000;
+  GuestChildPidAllocator child_pid_allocator_ = nullptr;
+  void* child_pid_allocator_ctx_ = nullptr;
+  std::map<uint32_t, pid_t> guest_to_host_child_pid_;
+  std::map<pid_t, uint32_t> host_to_guest_child_pid_;
   std::mutex pthread_key_mutex_;
   std::map<uint32_t, uint64_t> pthread_key_destructors_;
   A64Cpu::ExternalCall external_fallback_;

@@ -78,14 +78,28 @@ class NativeManager {
   const std::vector<std::unique_ptr<SharedLibrary>>& libraries() const { return libraries_; }
   bool GuestNativeActive() const { return guest_runtime_ != nullptr; }
   void SetGuestProcessIdentity(const std::string& package_name,
-                               const std::string& data_root) {
+                               const std::string& data_root,
+                               uint32_t process_pid,
+                               uint32_t parent_process_pid,
+                               uint32_t process_uid,
+                               nativevm::GuestNativeRuntime::GuestChildPidAllocator
+                                   child_pid_allocator,
+                               void* child_pid_allocator_ctx) {
     guest_process_package_ = package_name;
     guest_process_data_root_ = data_root;
+    guest_process_pid_ = process_pid;
+    guest_process_parent_pid_ = parent_process_pid;
+    guest_process_uid_ = process_uid;
+    guest_child_pid_allocator_ = child_pid_allocator;
+    guest_child_pid_allocator_ctx_ = child_pid_allocator_ctx;
     if (!data_root.empty()) {
       AddGuestNativeSearchPath(data_root + "/nativeLibDir");
     }
     if (guest_vm_ != nullptr) {
-      guest_vm_->SetProcessIdentity(package_name, data_root);
+      guest_vm_->SetProcessIdentity(
+          package_name, data_root, process_pid, parent_process_pid,
+          process_uid,
+          child_pid_allocator, child_pid_allocator_ctx);
     }
   }
   void AddGuestNativeSearchPath(const std::string& path);
@@ -103,6 +117,12 @@ class NativeManager {
   std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;
   std::string guest_process_package_;
   std::string guest_process_data_root_;
+  uint32_t guest_process_pid_ = 0;
+  uint32_t guest_process_parent_pid_ = 0;
+  uint32_t guest_process_uid_ = 0;
+  nativevm::GuestNativeRuntime::GuestChildPidAllocator
+      guest_child_pid_allocator_ = nullptr;
+  void* guest_child_pid_allocator_ctx_ = nullptr;
   std::vector<std::string> guest_native_search_paths_;
 };
 

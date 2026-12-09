@@ -14,10 +14,10 @@ using namespace object_access;
 // pm.getResourcesForApplication(ai).getXml(resId) -> XmlResourceParser
 // next/getName/getAttributeValue(null, "name"/"path")。
 
-ResourceSeam g_resource_seam = {};
-VObject* g_context_resources = nullptr;
-std::map<std::string, VObject*> g_resources_by_apk;   // apk -> Resources（GC 钉住）
-std::map<std::string, VObject*> g_provider_registry;  // authority -> ProviderInfo（GC 钉住）
+thread_local ResourceSeam g_resource_seam = {};
+thread_local VObject* g_context_resources = nullptr;
+thread_local std::map<std::string, VObject*> g_resources_by_apk;
+thread_local std::map<std::string, VObject*> g_provider_registry;
 
 // UTF-8 -> UTF-16（AXML 字符串面保真；非法序列 U+FFFD，同 lifecycle_driver 口径）
 namespace {
@@ -492,7 +492,7 @@ Value ResGetSystem(VMState& state, VObject* self, const Value* args, size_t n, b
 // lib open() 抛 IOException —— OkHttp PublicSuffixDatabase.readTheListUninterruptibly
 // 捕获并降级（"Failed to read public suffix list"），但不接受 null 接收者。
 namespace {
-VObject* g_context_assets = nullptr;
+thread_local VObject* g_context_assets = nullptr;
 }  // namespace
 
 Value ResGetAssets(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -719,7 +719,7 @@ Value CtxObtainStyledAttrsRes(VMState& state, VObject* self, const Value* args, 
 // 产物 = lib TypedArray（mRsrcs/mData/mStrings 布局，getter 走真实值面）。
 
 namespace {
-int32_t g_app_theme_res_id = 0;
+thread_local int32_t g_app_theme_res_id = 0;
 
 std::string ThemeApkPath(VObject* theme) {
   VObject* res = reinterpret_cast<VObject*>(GetRefField(theme, 0));
@@ -1788,8 +1788,8 @@ Value VectorDrawableMutateSelf(VMState& state, VObject* self, const Value* args,
 
 // ---- Drawable 资源登记（桥接快照按 ImageView.mDrawable 反查 resId）----
 namespace {
-std::mutex g_drawable_res_mu;
-std::map<ObjHeader*, uint32_t> g_drawable_res;
+thread_local std::mutex g_drawable_res_mu;
+thread_local std::map<ObjHeader*, uint32_t> g_drawable_res;
 
 void RegisterDrawableOne(VMState& state, ObjHeader* o, uint32_t res_id) {
   if (o == nullptr) return;

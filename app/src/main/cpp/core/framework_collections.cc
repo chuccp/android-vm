@@ -36,8 +36,8 @@ struct LinkedListLayout {
   uint32_t prev_off = 0;
 };
 
-LinkedListLayout g_ll;
-std::mutex g_ll_mu;
+thread_local LinkedListLayout g_ll;
+thread_local std::mutex g_ll_mu;
 
 bool EnsureLinkedListLayout(VMState& state) {
   const uint64_t linker_id = state.linker->InstanceId();

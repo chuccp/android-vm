@@ -957,9 +957,10 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
 namespace {
 // 启动期慢方法采样：DoCall 入口记录当前 guest 方法（仅 profile 开启时做
 // 原子交换）；宿主侧采样线程周期性读取，定位 MainActivity.onCreate 内的热点。
-std::atomic<bool> g_method_profile_on{false};
+thread_local std::atomic<bool> g_method_profile_on{false};
 std::atomic<VMethod*> g_current_method{nullptr};
-std::atomic<bool> g_guest_execution_cancelled{false};
+thread_local std::atomic<bool> g_guest_execution_cancelled{false};
+thread_local VMState* g_current_vm_state = nullptr;
 // 采样读者闸门：采样线程在共享锁内读取 g_current_method 并拷出描述串；
 // 关闭采样（随后调用方会销毁 linker）取独占锁——保证返回后不再有读者
 // 解引用 VMethod*（修复会话失败拆栈时采样线程踩释放内存的 SIGSEGV）。
@@ -1877,16 +1878,41 @@ void SetGuestMethodTrace(std::string patterns) {
 }
 
 void RequestGuestExecutionCancel() {
+  if (g_current_vm_state != nullptr) {
+    g_current_vm_state->execution_cancel_requested.store(
+        true, std::memory_order_release);
+    return;
+  }
   g_guest_execution_cancelled.store(true, std::memory_order_release);
   const GuestSchedOps* ops = GuestSched();
   if (ops != nullptr && ops->request_stop != nullptr) ops->request_stop();
 }
 
+void RequestGuestExecutionCancelForState(void* state) {
+  if (state != nullptr) {
+    static_cast<VMState*>(state)->execution_cancel_requested.store(
+        true, std::memory_order_release);
+  }
+}
+
+void SetCurrentVMStateForExecution(VMState* state) {
+  g_current_vm_state = state;
+}
+
 void ResetGuestExecutionCancel() {
+  if (g_current_vm_state != nullptr) {
+    g_current_vm_state->execution_cancel_requested.store(
+        false, std::memory_order_release);
+    return;
+  }
   g_guest_execution_cancelled.store(false, std::memory_order_release);
 }
 
 bool GuestExecutionCancelled() {
+  if (g_current_vm_state != nullptr) {
+    return g_current_vm_state->execution_cancel_requested.load(
+        std::memory_order_relaxed);
+  }
   return g_guest_execution_cancelled.load(std::memory_order_relaxed);
 }
 

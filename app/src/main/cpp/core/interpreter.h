@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -88,6 +89,7 @@ struct VMState {
   ClassLinker* linker = nullptr;
   NativeMethodDispatch native_method_dispatch = nullptr;
   ObjHeader* pending_exception = nullptr;
+  std::atomic<bool> execution_cancel_requested{false};
   std::vector<Frame*> frame_stack;
   // 最近一次 Throw/ThrowNew 的 guest 栈快照（innermost 先；fillInStackTrace
   // 语义的诊断面）。ClearException 不清（供失败诊断读取）；Throw 时整体覆盖。
@@ -117,6 +119,8 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
 // Session-owned execution cancellation. A stop request is visible to every
 // active GuestTask and aborts guest code without fabricating a Java exception.
 void RequestGuestExecutionCancel();
+void RequestGuestExecutionCancelForState(void* state);
+void SetCurrentVMStateForExecution(VMState* state);
 void ResetGuestExecutionCancel();
 bool GuestExecutionCancelled();
 

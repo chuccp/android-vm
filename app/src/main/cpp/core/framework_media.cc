@@ -50,6 +50,28 @@ Value HostGet(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   Value r{};
   if (n < 1 || args[0].ref == nullptr) return r;
   const std::string key = Mutf8Arg(args[0]);
+  if (key == "vm.app.process_id" || key == "vm.app.child_process_id") {
+    std::string id = std::to_string(state.guest.vm_process_id);
+    std::u16string value16(id.begin(), id.end());
+    r.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(value16));
+    return r;
+  }
+  if (key == "vm.app.parent_process_id") {
+    std::string id = std::to_string(state.guest.vm_parent_process_id);
+    std::u16string value16(id.begin(), id.end());
+    r.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(value16));
+    return r;
+  }
+  if (key == "vm.app.uid") {
+    std::string id = std::to_string(state.guest.vm_uid);
+    std::u16string value16(id.begin(), id.end());
+    r.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(value16));
+    return r;
+  }
+  if (key == "vm.host.pid") {
+    // Host process identity is not part of the Guest VM namespace.
+    return r;
+  }
   std::string value;
   if (!hostbridge::GetHostValue(key, &value)) return r;
   std::u16string v(value.begin(), value.end());

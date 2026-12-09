@@ -53,7 +53,22 @@ int main() {
   A64Cpu cpu(memory, main_thread->context(),
              [](uint64_t, A64Cpu&, std::string*) { return true; });
   GuestSyscallDispatcher syscalls(memory, threads, 16384);
+  syscalls.SetProcessIdentity(10001, 10000, 20001);
   bool pass = true;
+
+  GuestSyscallResult guest_pid = syscalls.Dispatch(
+      guest_syscall_numbers::kGetpid, {0, 0, 0, 0, 0, 0}, cpu, main_thread);
+  GuestSyscallResult guest_ppid = syscalls.Dispatch(
+      guest_syscall_numbers::kGetppid, {0, 0, 0, 0, 0, 0}, cpu, main_thread);
+  GuestSyscallResult guest_uid = syscalls.Dispatch(
+      guest_syscall_numbers::kGetuid, {0, 0, 0, 0, 0, 0}, cpu, main_thread);
+  GuestSyscallResult guest_euid = syscalls.Dispatch(
+      guest_syscall_numbers::kGeteuid, {0, 0, 0, 0, 0, 0}, cpu, main_thread);
+  pass &= Check(guest_pid.error == 0 && guest_pid.value == 10001 &&
+                    guest_ppid.error == 0 && guest_ppid.value == 10000 &&
+                    guest_uid.error == 0 && guest_uid.value == 20001 &&
+                    guest_euid.error == 0 && guest_euid.value == 20001,
+                "Guest getpid/getppid/getuid return VM process identity");
 
   char path_template[] = "/tmp/dexvm-syscall-XXXXXX";
   const int seed_fd = ::mkstemp(path_template);
@@ -74,6 +89,33 @@ int main() {
   pass &= Check(opened.error == 0, "Guest openat creates a host-backed file");
 
   const uint64_t buffer = reinterpret_cast<uint64_t>(scratch);
+  syscalls.SetPathMapping("com.dexvm.test", "/tmp");
+  const uint64_t status_path = WriteString(memory, "/proc/self/status");
+  GuestSyscallResult opened_status = syscalls.Dispatch(
+      guest_syscall_numbers::kOpenAt,
+      {kAtFdcwd, status_path, O_RDONLY, 0, 0, 0}, cpu, main_thread);
+  GuestSyscallResult read_status;
+  if (opened_status.error == 0) {
+    read_status = syscalls.Dispatch(
+        guest_syscall_numbers::kRead,
+        {opened_status.value, buffer + 0x1700, 4095, 0, 0, 0}, cpu,
+        main_thread);
+  }
+  std::string status_text;
+  if (read_status.error == 0 && read_status.value > 0) {
+    std::vector<char> status(static_cast<size_t>(read_status.value) + 1, '\0');
+    memory.Read(buffer + 0x1700, status.data(), status.size() - 1);
+    status_text.assign(status.data(), status.size() - 1);
+  }
+  if (opened_status.error == 0) {
+    syscalls.Dispatch(guest_syscall_numbers::kClose,
+                      {opened_status.value, 0, 0, 0, 0, 0}, cpu, main_thread);
+  }
+  pass &= Check(opened_status.error == 0 && read_status.error == 0 &&
+                    status_text.find("Tgid:\t10001") != std::string::npos &&
+                    status_text.find("PPid:\t10000") != std::string::npos &&
+                    status_text.find("Uid:\t20001") != std::string::npos,
+                "Guest /proc/self/status projects VM pid, ppid and uid");
   memory.Write(buffer, "abc", 3);
   GuestSyscallResult written = syscalls.Dispatch(
       guest_syscall_numbers::kWrite, {opened.value, buffer, 3, 0, 0, 0}, cpu,

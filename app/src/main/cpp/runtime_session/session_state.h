@@ -8,13 +8,14 @@
 
 namespace dexvm::session {
 
-// Input and presentation state for the single live Guest session. The fields
-// retain the original single-slot overwrite semantics of the host UI bridge.
+// Input and presentation state owned by one VM application process. The fields
+// retain the original single-slot overwrite semantics within that process.
 struct SessionState {
   std::mutex mu;
   bool running = false;
   bool active = false;
   bool stop_requested = false;
+  bool reset_ui_requested = false;
   uint32_t pending_object_click = 0;
   uint32_t pending_focus_object = 0;
   int32_t pending_focus_value = 0;

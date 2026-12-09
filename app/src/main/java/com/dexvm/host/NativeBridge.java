@@ -83,6 +83,29 @@ public final class NativeBridge {
      */
     public static native String nativeRunApkSession(String runtimeDexPath, String apkPath);
 
+    /** Creates an independent VM-owned application process. */
+    public static native int nativeCreateAppProcess(String runtimeDexPath, String apkPath);
+
+    /** Runs one VM application process on the calling worker thread. */
+    public static native String nativeRunAppProcess(
+            int processId, String runtimeDexPath, String apkPath);
+
+    /** Selects the foreground VM process used by the single host display. */
+    public static native void nativeSetActiveAppProcess(int processId);
+
+    public static native boolean nativeAppProcessIsRunning(int processId);
+
+    public static native void nativeStopAppProcess(int processId);
+
+    public static native void nativeReleaseAppProcess(int processId);
+
+    public static native void nativeRequestAppProcessSnapshot(int processId);
+
+    public static native void nativeSetAppProcessWindowSize(
+            int processId, int width, int height);
+
+    public static native byte[] nativePollAppProcessFrames(int processId);
+
     /**
      * 拉取会话帧队列：u32 count + 每帧 (u32 len + UIBridge envelope 字节)。
      * 无帧返回 null；宿主按序 apply（full 基线 + patch 增量）。

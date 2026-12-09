@@ -261,7 +261,7 @@ Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
   classpath::LoaderState* parent =
       parent_obj != nullptr ? reg.LookupOrCreate(parent_obj, reg.boot()) : reg.boot();
   classpath::LoaderState* st = reg.CreateLoader(parent, "");
-  static uint64_t g_mem_loc = 0;
+  static thread_local uint64_t g_mem_loc = 0;
   std::string loc = "<memory:" + std::to_string(++g_mem_loc) + ">";
   DumpDexBytes(bytes, "imcl");
   uint64_t cookie = reg.OpenDexSet(loc, std::move(bytes), &err);
@@ -315,7 +315,7 @@ Value DexOpenNativeBytes(VMState& state, VObject* self, const Value* args, size_
     *ok = false;
     return Value{};
   }
-  static uint64_t g_mem_loc = 0;
+  static thread_local uint64_t g_mem_loc = 0;
   return OpenDexCommon(state, std::move(bytes), "<dexfile:" + std::to_string(++g_mem_loc) + ">", ok);
 }
 

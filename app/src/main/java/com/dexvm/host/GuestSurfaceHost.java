@@ -35,6 +35,7 @@ final class GuestSurfaceHost {
     private UiBridgeMaterializer materializer;
     private View root;
     private String apkPath;
+    private int processId;
     private int windowWidth = 720;
     private int windowHeight = 1600;
     private int lastViewportWidth;
@@ -54,11 +55,19 @@ final class GuestSurfaceHost {
         if (materializer != null) materializer.setApkPath(apkPath);
     }
 
+    void setProcessId(int processId) {
+        this.processId = processId;
+    }
+
     void setWindowSize(int width, int height) {
         windowWidth = width;
         windowHeight = height;
         try {
-            NativeBridge.nativeSetGuestWindowSize(width, height);
+            if (processId > 0) {
+                NativeBridge.nativeSetAppProcessWindowSize(processId, width, height);
+            } else {
+                NativeBridge.nativeSetGuestWindowSize(width, height);
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -212,7 +221,12 @@ final class GuestSurfaceHost {
         windowWidth = nextWidth;
         windowHeight = nextHeight;
         try {
-            NativeBridge.nativeSetGuestWindowSize(windowWidth, windowHeight);
+            if (processId > 0) {
+                NativeBridge.nativeSetAppProcessWindowSize(
+                        processId, windowWidth, windowHeight);
+            } else {
+                NativeBridge.nativeSetGuestWindowSize(windowWidth, windowHeight);
+            }
         } catch (Throwable ignored) {
         }
         view.setLayoutParams(new FrameLayout.LayoutParams(windowWidth, windowHeight));

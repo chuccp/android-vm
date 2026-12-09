@@ -80,7 +80,7 @@ std::string ProjectGuestPath(const std::string& path) {
 
 // SystemClock.uptimeMillis 基准（真实时钟，自首次取用；注册时复位）
 }  // namespace
-uint64_t g_uptime_anchor_us = 0;
+thread_local uint64_t g_uptime_anchor_us = 0;
 
 namespace {
 int64_t UptimeNowMs() {
@@ -1983,13 +1983,14 @@ Value HTRun(VMState& state, VObject* self, const Value* args, size_t n, bool* ok
 // ---- android.os.Process / UserHandle ----
 
 Value ProcessMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   (void)self;
   (void)args;
   (void)n;
   *ok = true;
   Value r{};
-  r.i = static_cast<int32_t>(::getpid());
+  r.i = state.guest.vm_process_id != 0
+            ? state.guest.vm_process_id
+            : static_cast<int32_t>(::getpid());
   return r;
 }
 
@@ -1999,13 +2000,14 @@ Value ProcessMyTid(VMState& state, VObject* self, const Value* args, size_t n, b
 }
 
 Value ProcessMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   (void)self;
   (void)args;
   (void)n;
   *ok = true;
   Value r{};
-  r.i = static_cast<int32_t>(::getuid());
+  r.i = state.guest.vm_uid != 0
+            ? state.guest.vm_uid
+            : static_cast<int32_t>(::getuid());
   return r;
 }
 
@@ -2308,6 +2310,19 @@ Value WebViewCurrentPackage(VMState& state, VObject* self, const Value*, size_t,
 
 Value OsMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   return ProcessMyPid(state, self, args, n, ok);
+}
+
+Value OsGetPpid(VMState& state, VObject* self, const Value* args, size_t n,
+                bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = state.guest.vm_parent_process_id != 0
+            ? state.guest.vm_parent_process_id
+            : static_cast<int32_t>(::getppid());
+  return r;
 }
 
 Value OsMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {

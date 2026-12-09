@@ -256,12 +256,11 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     }
     return GuestSyscallResult::Ok();
   }
-  case kGetppid:
-    return GuestSyscallResult::Ok(static_cast<uint64_t>(::getppid()));
   case kGetuid:
-    return GuestSyscallResult::Ok(static_cast<uint64_t>(::getuid()));
   case kGeteuid:
-    return GuestSyscallResult::Ok(static_cast<uint64_t>(::geteuid()));
+    return GuestSyscallResult::Ok(
+        process_virtual_uid_ != 0 ? process_virtual_uid_
+                                  : static_cast<uint32_t>(::getuid()));
   case kGetgid:
     return GuestSyscallResult::Ok(static_cast<uint64_t>(::getgid()));
   case kGetegid:
@@ -404,7 +403,14 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
   case kFutex:
     return DispatchFutex(arguments, cpu, thread);
   case kGetpid:
-    return GuestSyscallResult::Ok(static_cast<uint64_t>(::getpid()));
+    return GuestSyscallResult::Ok(
+        process_virtual_pid_ != 0 ? process_virtual_pid_
+                                  : static_cast<uint32_t>(::getpid()));
+  case kGetppid:
+    return GuestSyscallResult::Ok(
+        process_virtual_parent_pid_ != 0
+            ? process_virtual_parent_pid_
+            : static_cast<uint32_t>(::getppid()));
   case kGettid:
     return GuestSyscallResult::Ok(thread == nullptr ? 0 : thread->tid());
   case kSchedYield:
@@ -559,27 +565,38 @@ bool GuestSyscallDispatcher::ProjectProcessFile(const std::string &path,
       path.rfind("/proc/", 0) != 0) {
     return false;
   }
-  long pid = ::getpid();
+  const uint32_t host_pid = static_cast<uint32_t>(::getpid());
+  const uint32_t host_parent_pid = static_cast<uint32_t>(::getppid());
+  const uint32_t pid = process_virtual_pid_ != 0 ? process_virtual_pid_
+                                                  : host_pid;
+  const uint32_t parent_pid =
+      process_virtual_parent_pid_ != 0 ? process_virtual_parent_pid_
+                                       : host_parent_pid;
   std::string suffix;
   if (path.rfind("/proc/self/", 0) == 0) {
     suffix = path.substr(11);
   } else if (path.rfind("/proc/thread-self/", 0) == 0) {
     suffix = path.substr(18);
-  } else if (path_forked_child_) {
+  } else {
     const size_t slash = path.find('/', 6);
     if (slash == std::string::npos)
       return false;
     char *end = nullptr;
-    pid = std::strtol(path.c_str() + 6, &end, 10);
-    if (end != path.c_str() + slash || pid != static_cast<long>(::getppid())) {
+    const long requested_pid = std::strtol(path.c_str() + 6, &end, 10);
+    const bool current_host =
+        requested_pid == static_cast<long>(host_pid);
+    const bool child_parent =
+        path_forked_child_ &&
+        requested_pid == static_cast<long>(host_parent_pid);
+    if (end != path.c_str() + slash || (!current_host && !child_parent)) {
       return false;
     }
     suffix = path.substr(slash + 1);
-  } else {
-    return false;
   }
-  const uint32_t uid = static_cast<uint32_t>(::getuid());
-  const uint32_t gid = static_cast<uint32_t>(::getgid());
+  const uint32_t uid = process_virtual_uid_ != 0
+                           ? process_virtual_uid_
+                           : static_cast<uint32_t>(::getuid());
+  const uint32_t gid = uid;
   if (suffix == "cmdline") {
     bytes->assign(path_package_name_);
     bytes->push_back('\0');
@@ -592,7 +609,7 @@ bool GuestSyscallDispatcher::ProjectProcessFile(const std::string &path,
   if (suffix == "status") {
     *bytes = "Name:\t" + path_package_name_ + "\nTgid:\t" +
              std::to_string(pid) + "\nPid:\t" + std::to_string(pid) +
-             "\nPPid:\t" + std::to_string(::getppid()) + "\nTracerPid:\t0" +
+             "\nPPid:\t" + std::to_string(parent_pid) + "\nTracerPid:\t0" +
              "\nUid:\t" + std::to_string(uid) + "\t" + std::to_string(uid) +
              "\t" + std::to_string(uid) + "\t" + std::to_string(uid) +
              "\nGid:\t" + std::to_string(gid) + "\t" + std::to_string(gid) +

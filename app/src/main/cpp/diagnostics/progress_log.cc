@@ -2,6 +2,8 @@
 
 #include <mutex>
 
+#include "runtime_session/app_process_manager.h"
+
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
@@ -18,6 +20,21 @@ std::string g_progress_log;
 }  // namespace
 
 void AppendProgress(const std::string& line) {
+  if (auto process = dexvm::session::CurrentAppProcess()) {
+    {
+      std::lock_guard<std::mutex> lock(process->progress_mu);
+      if (process->progress.size() > kMaxProgressBytes) {
+        process->progress.erase(
+            0, process->progress.size() - kRetainedProgressBytes);
+      }
+      process->progress += line;
+      process->progress += '\n';
+    }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmProgress", "%s", line.c_str());
+#endif
+    return;
+  }
   {
     std::lock_guard<std::mutex> lock(g_progress_mutex);
     if (g_progress_log.size() > kMaxProgressBytes) {
@@ -32,11 +49,20 @@ void AppendProgress(const std::string& line) {
 }
 
 void ClearProgress() {
+  if (auto process = dexvm::session::AppProcessManager::Instance().Active()) {
+    std::lock_guard<std::mutex> lock(process->progress_mu);
+    process->progress.clear();
+    return;
+  }
   std::lock_guard<std::mutex> lock(g_progress_mutex);
   g_progress_log.clear();
 }
 
 std::string SnapshotProgress() {
+  if (auto process = dexvm::session::AppProcessManager::Instance().Active()) {
+    std::lock_guard<std::mutex> lock(process->progress_mu);
+    return process->progress;
+  }
   std::lock_guard<std::mutex> lock(g_progress_mutex);
   return g_progress_log;
 }

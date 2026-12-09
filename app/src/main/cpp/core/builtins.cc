@@ -330,10 +330,10 @@ std::vector<std::string> SplitPathList(const std::string& s) {
 // 零壳适配：按 Android 语义建面（不识别壳、不特判、不伪造返回值）。
 
 // ---- LibraryLoader（builtins.h；System.loadLibrary 语义落点，docs 07 章 16.2）----
-LibraryLoader g_library_loader = nullptr;
+thread_local LibraryLoader g_library_loader = nullptr;
 
 // ---- MessagePump（builtins.h；M4.3 Thread.sleep 泵点，docs 14.10 投影）----
-MessagePump g_message_pump = nullptr;
+thread_local MessagePump g_message_pump = nullptr;
 
 // 8 字节全零 Value（注意：`Value{}` 花括号聚合初始化只清首成员 i，
 // 高 4 字节不确定——static 存储等全宽清零必须用本辅助，JLS 默认值语义）。
@@ -356,7 +356,7 @@ void SetMessagePump(MessagePump pump) { g_message_pump = pump; }
 // 堆未满时预建 + Heap::Pin 钉住根，gc.cc 标记恒保活）。
 namespace {
 
-std::unordered_map<VMState*, ObjHeader*> g_oom_reserves;
+thread_local std::unordered_map<VMState*, ObjHeader*> g_oom_reserves;
 
 // detailMessage 沿继承链字段写（同 exception.cc SetDetailMessage 语义；
 // 堆耗尽时字符串建不了——保留旧文案）。

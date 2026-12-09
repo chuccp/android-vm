@@ -365,6 +365,9 @@ int main(int argc, char** argv) {
   state.linker = &linker;
   g_linker = &linker;
   g_state = &state;
+  state.guest.vm_process_id = 12345;
+  state.guest.vm_parent_process_id = 10000;
+  state.guest.vm_uid = 20001;
   RegisterTestFaces(linker);
 
   std::printf("\n-- 0. test faces registered --\n");
@@ -394,14 +397,27 @@ int main(int argc, char** argv) {
             cur.ref == thr.ref,
         "Looper.getThread() == Thread.currentThread()");
   Value pid{};
-  CHECK(CallStatic("Landroid/os/Process;", "myPid", {}, "I", nullptr, 0, &pid) && pid.i > 0,
-        "Process.myPid() > 0");
+  CHECK(CallStatic("Landroid/os/Process;", "myPid", {}, "I", nullptr, 0, &pid) &&
+            pid.i == 12345,
+        "Process.myPid() returns the VM process id");
   Value tid{};
-  CHECK(CallStatic("Landroid/os/Process;", "myTid", {}, "I", nullptr, 0, &tid) && tid.i > 0,
-        "Process.myTid() > 0");
+  CHECK(CallStatic("Landroid/os/Process;", "myTid", {}, "I", nullptr, 0, &tid) &&
+            tid.i == 12345,
+        "Process.myTid() returns the VM main-thread id");
+  Value ppid{};
+  CHECK(CallStatic("Landroid/system/Os;", "getppid", {}, "I", nullptr, 0,
+                   &ppid) &&
+            ppid.i == 10000,
+        "Os.getppid() returns the VM parent id");
   Value uid{};
-  CHECK(CallStatic("Landroid/os/Process;", "myUid", {}, "I", nullptr, 0, &uid) && uid.i >= 0,
-        "Process.myUid() >= 0");
+  CHECK(CallStatic("Landroid/os/Process;", "myUid", {}, "I", nullptr, 0, &uid) &&
+            uid.i == 20001,
+        "Process.myUid() returns the VM uid");
+  Value os_uid{};
+  CHECK(CallStatic("Landroid/system/Os;", "getuid", {}, "I", nullptr, 0,
+                   &os_uid) &&
+            os_uid.i == 20001,
+        "Os.getuid() returns the VM uid");
   Value uh{};
   CHECK(CallStatic("Landroid/os/Process;", "myUserHandle", {}, "Landroid/os/UserHandle;", nullptr,
                    0, &uh) &&

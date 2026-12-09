@@ -217,9 +217,9 @@ Value ActStartActivityImpl(VMState& state, VObject* self, const Value* args, siz
 
 // ---- 待启动 Activity 请求（startActivity -> 驱动排空；AOSP AMS 调度等价面）----
 namespace {
-std::string g_pending_pkg;
-std::string g_pending_class;
-ObjHeader* g_pending_intent = nullptr;
+thread_local std::string g_pending_pkg;
+thread_local std::string g_pending_class;
+thread_local ObjHeader* g_pending_intent = nullptr;
 }  // namespace
 
 void SetPendingActivityLaunch(const std::string& pkg, const std::string& cls, VMState& state,

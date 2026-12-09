@@ -125,9 +125,11 @@ final class HostShell {
         setFloatingLogExpanded(false);
     }
 
-    void notifyAppsChanged(int count) {
+    void notifyAppsChanged(int count, int runningCount) {
         ((ApkGridAdapter) appGrid.getAdapter()).notifyDataSetChanged();
-        appCountView.setText(count + " 个应用");
+        appCountView.setText(runningCount > 0
+                ? count + " 个应用 · " + runningCount + " 个运行中"
+                : count + " 个应用");
     }
 
     boolean isFloatingLogExpanded() {

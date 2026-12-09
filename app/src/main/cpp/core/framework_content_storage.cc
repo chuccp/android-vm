@@ -726,8 +726,8 @@ Value CtxMoveDatabaseFrom(VMState& state, VObject* self, const Value* args, size
 // AOSP：所有 Context 的 getPackageManager() 返回同一系统 PM；getApplicationInfo()
 // 返回本 app 身份。VM 口径 = 全局单例（设备考 semface 装配后落点；宿主测试
 // 自设）。ContextImpl 等子类可另有更具体实现（虚分发优先）。
-VObject* g_context_pm = nullptr;
-VObject* g_context_app_info = nullptr;
+thread_local VObject* g_context_pm = nullptr;
+thread_local VObject* g_context_app_info = nullptr;
 
 Value CtxGetPackageManager(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
@@ -775,7 +775,7 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
 // File 产出 = java.io.File 构造经 lib（<init>(String)，失败回落直写 path 字段，
 // 同 runtime_contract semface 先例）。
 
-std::string g_ctx_data_dir;  // 显式落点（设备/宿主测试各自生命周期设置）
+thread_local std::string g_ctx_data_dir;  // 每个 VM app 进程独立
 
 const std::string& CtxDataRoot() {
   if (g_ctx_data_dir.empty()) {
@@ -981,7 +981,7 @@ Value CtxDirFace(VMState& state, const std::string& rel, bool create, bool* ok) 
 // best-effort（AOSP ensurePrivateExternalDirsExist：失败仅记日志不抛——
 // FileProvider paths 装配只取路径不写入）。----
 }  // namespace
-std::string g_ctx_external_root;  // 空 = "/storage/emulated/0"（真机语义缺省）
+thread_local std::string g_ctx_external_root;  // 空 = /storage/emulated/0
 
 std::string CtxExternalRoot() {
   if (g_ctx_external_root.empty()) return "/storage/emulated/0";

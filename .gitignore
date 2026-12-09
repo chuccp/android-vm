@@ -20,3 +20,5 @@ captures/
 
 # Local runtime audit notes for third-party apps.
 /docs/*zhihu*.md
+/multi-app-a
+/multi-app-b

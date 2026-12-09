@@ -1,5 +1,7 @@
 #include "runtime_session/session_state.h"
 
+#include "runtime_session/app_process_manager.h"
+
 namespace dexvm::session {
 namespace {
 
@@ -8,6 +10,7 @@ SessionState g_session_state;
 }  // namespace
 
 SessionState& CurrentSessionState() {
+  if (auto process = CurrentAppProcess()) return process->session;
   return g_session_state;
 }
 

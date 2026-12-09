@@ -329,7 +329,7 @@ Ret CallGrid(void* fn, JNIEnv* env, void* self, const int64_t* g, int ng, const 
 
 // ---- VMState -> JNIEnvExt 登记（解释器派发面）----
 std::map<VMState*, JNIEnvExt*>& EnvRegistry() {
-  static std::map<VMState*, JNIEnvExt*> registry;
+  static thread_local std::map<VMState*, JNIEnvExt*> registry;
   return registry;
 }
 
@@ -913,8 +913,11 @@ bool NativeManager::LoadGuestNativeLibrary(
     nativevm::SetGuestExecutionCancellationCheck(
         &dexvm::runtime::GuestExecutionCancelled);
     guest_vm_ = std::make_unique<nativevm::GuestNativeRuntime>();
-    guest_vm_->SetProcessIdentity(guest_process_package_,
-                                  guest_process_data_root_);
+    guest_vm_->SetProcessIdentity(
+        guest_process_package_, guest_process_data_root_, guest_process_pid_,
+        guest_process_parent_pid_, guest_process_uid_,
+        guest_child_pid_allocator_,
+        guest_child_pid_allocator_ctx_);
     guest_runtime_ =
         std::make_unique<GuestNativeJniRuntime>(guest_vm_.get(), env);
     if (!guest_runtime_->Initialize(error_msg)) {

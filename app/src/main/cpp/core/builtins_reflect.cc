@@ -3611,8 +3611,8 @@ struct ProxyDispatchTarget {
   VMethod* iface_method = nullptr;
 };
 namespace {
-std::vector<ProxyDispatchTarget> g_proxy_dispatch[kProxyDispatchSlots];
-std::vector<std::pair<std::string, VClass*>> g_proxy_defined;  // key -> 合成类（幂等缓存）
+thread_local std::vector<ProxyDispatchTarget> g_proxy_dispatch[kProxyDispatchSlots];
+thread_local std::vector<std::pair<std::string, VClass*>> g_proxy_defined;
 
 VMethod* ProxyTargetFor(VClass* klass, size_t slot) {
   if (klass == nullptr || slot >= kProxyDispatchSlots) return nullptr;

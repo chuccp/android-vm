@@ -3416,8 +3416,8 @@ namespace {
 // select 协程化：等待中的 guest task 登记（read fd -> task），wakeup 直醒；
 // 常规就绪变化由切片超时（≤kSelectSliceMs）兜底，避免单 carrier 被 poll 独占。
 constexpr int kSelectSliceMs = 20;
-std::unordered_map<int, int> g_wake_read_by_write;
-std::unordered_map<int, void*> g_wait_task_by_read;
+thread_local std::unordered_map<int, int> g_wake_read_by_write;
+thread_local std::unordered_map<int, void*> g_wait_task_by_read;
 }  // namespace
 
 Value ChannelNewWakeupPipe(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {

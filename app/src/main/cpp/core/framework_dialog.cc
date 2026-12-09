@@ -60,13 +60,13 @@ struct DialogEntry {
 };
 
 std::vector<DialogEntry>& Registry() {
-  static std::vector<DialogEntry> registry;
+  static thread_local std::vector<DialogEntry> registry;
   return registry;
 }
 
-VObject* g_host_content = nullptr;
-int32_t g_host_width = 720;
-int32_t g_host_height = 1280;
+thread_local VObject* g_host_content = nullptr;
+thread_local int32_t g_host_width = 720;
+thread_local int32_t g_host_height = 1280;
 
 int32_t FieldI(VObject* o, const char* name, int32_t fallback) {
   if (o == nullptr || o->klass == nullptr) return fallback;
@@ -115,7 +115,7 @@ void MarkDialogRoots(void* ctx, dexvm::gc::ExternalMarkFn mark, void* mark_ctx) 
 }
 
 void EnsureDialogRootsRegistered() {
-  static bool registered = false;
+  static thread_local bool registered = false;
   if (!registered) {
     registered = true;
     dexvm::gc::AddExternalRootVisitor(&MarkDialogRoots, nullptr);
@@ -359,7 +359,7 @@ size_t CollectDialogWindows(DialogWindowInfo* out, size_t max) {
 // 两端与 dim 遮罩，避免只能等 app 恰好走到某个弹框路径。
 namespace {
 
-VObject* g_probe_dialog = nullptr;
+thread_local VObject* g_probe_dialog = nullptr;
 
 void ProbeClearException(VMState& state) {
   if (state.HasPendingException()) state.ClearException();

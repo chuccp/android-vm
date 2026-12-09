@@ -11,6 +11,7 @@
 #include "bridge/bridge.h"
 #include "bridge/ui_bridge_input.h"
 #include "bridge/ui_bridge_protocol.h"
+#include "runtime_session/app_process_manager.h"
 
 #if defined(__ANDROID__)
 
@@ -30,12 +31,18 @@ struct JniAnchor {
 
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_dexvm_host_NativeBridge_nativeGetViewSnapshot(JNIEnv* env, jclass) {
-  const std::vector<uint8_t>* bytes = dexvm::bridge::LastPresentedViewTree();
-  if (bytes == nullptr || bytes->empty()) return nullptr;
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(bytes->size()));
+  std::vector<uint8_t> bytes;
+  if (auto process = dexvm::session::AppProcessManager::Instance().Active()) {
+    std::lock_guard<std::mutex> lock(process->snapshot_mu);
+    bytes = process->last_view_tree;
+  } else {
+    bytes = dexvm::bridge::CopyLastPresentedViewTree();
+  }
+  if (bytes.empty()) return nullptr;
+  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(bytes.size()));
   if (arr != nullptr) {
-    env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(bytes->size()),
-                                       reinterpret_cast<const jbyte*>(bytes->data()));
+    env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(bytes.size()),
+                                       reinterpret_cast<const jbyte*>(bytes.data()));
   }
   return arr;
 }

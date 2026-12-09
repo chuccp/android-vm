@@ -70,7 +70,7 @@ using namespace object_access;
 // 防 lost wake 在单流下天然成立，docs 04 章 14.8）。
 namespace {
 
-const GuestSchedOps* g_guest_sched_ops = nullptr;
+thread_local const GuestSchedOps* g_guest_sched_ops = nullptr;
 
 struct GuestThreadCtx {
   VMState* state = nullptr;
@@ -100,22 +100,22 @@ struct MonitorRec {
   std::vector<GuestThreadCtx*> wait_waiters;   // Object.wait 池
 };
 
-bool g_in_guest_main = false;
-bool g_main_done = false;
-GuestThreadCtx* g_main_ctx = nullptr;
+thread_local bool g_in_guest_main = false;
+thread_local bool g_main_done = false;
+thread_local GuestThreadCtx* g_main_ctx = nullptr;
 // 主线程 Thread peer 单例（tid=1）。Thread.theCurrentThread 静态槽只是"当前
 // 执行流"镜像——worker 执行后槽会指向 worker，RunGuestMain 引导不得从槽取
 // 身份（否则下一轮 main 误用 worker ctx，继承其 interrupt/生命周期状态）。
-std::unordered_map<void*, GuestThreadCtx*> g_ctx_by_task;
-std::unordered_map<VObject*, GuestThreadCtx*> g_ctx_by_thread;
-std::unordered_map<ObjHeader*, MonitorRec> g_monitors;
-VObject* g_default_ueh = nullptr;
-int64_t g_tid_counter = 1;  // 1 = 主线程
-int g_thread_name_counter = 0;
+thread_local std::unordered_map<void*, GuestThreadCtx*> g_ctx_by_task;
+thread_local std::unordered_map<VObject*, GuestThreadCtx*> g_ctx_by_thread;
+thread_local std::unordered_map<ObjHeader*, MonitorRec> g_monitors;
+thread_local VObject* g_default_ueh = nullptr;
+thread_local int64_t g_tid_counter = 1;  // 1 = 主线程
+thread_local int g_thread_name_counter = 0;
 // 设备考 guest 全程预算（默认 60s 救死锁；设备按需 SetGuestRunBudgetMs 放大——
 // 预算中止归 GuestRunFailureReason，非信号失败不报 "unknown signal"）
-long long g_guest_run_budget_ms = 60000;
-std::string g_guest_run_error;
+thread_local long long g_guest_run_budget_ms = 60000;
+thread_local std::string g_guest_run_error;
 // kGuestStackBytes 见 core/builtins.h（main GuestTask 与 Thread.start 同口径）
 
 GuestThreadCtx* CurrentCtx() {
@@ -1373,7 +1373,7 @@ const GuestSchedOps* GuestSched() { return g_guest_sched_ops; }
 
 // guest task 结束钩子（JNI local ref 表等按 task 资源回收；单 carrier 访问）
 namespace {
-void (*g_guest_task_completion)(void*) = nullptr;
+thread_local void (*g_guest_task_completion)(void*) = nullptr;
 }  // namespace
 
 void SetGuestTaskCompletion(void (*fn)(void* task)) { g_guest_task_completion = fn; }
@@ -1445,13 +1445,16 @@ const char* GuestRunFailureReason() { return g_guest_run_error.c_str(); }
 
 
 bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
+  SetCurrentVMStateForExecution(&state);
   EnsureOomReserve(state);  // 预分配 OOM 单例（堆耗尽后无法再建；引导点预建）
   // 上一轮调度器已销毁：TLS 桥接残留 waiter task 指针作废（防跨轮 wake 悬挂）。
   TlsResetWaiters();
   g_guest_run_error.clear();
   const GuestSchedOps* ops = g_guest_sched_ops;
   if (ops == nullptr || g_in_guest_main) {
-    return fn(state, arg);  // 旧单流 / 嵌套：直通
+    bool ok = fn(state, arg);  // 旧单流 / 嵌套：直通
+    SetCurrentVMStateForExecution(nullptr);
+    return ok;
   }
   // 主线程身份取单例（不走 theCurrentThread 槽——worker 执行后槽指向 worker，
   // 误取会让下一轮 main 继承 worker 的 ctx：interrupted/completed 等状态污染）。
@@ -1503,6 +1506,7 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
   g_monitors.clear();
   g_main_ctx = nullptr;
   g_in_guest_main = false;
+  SetCurrentVMStateForExecution(nullptr);
   return payload.ok;
 }
 

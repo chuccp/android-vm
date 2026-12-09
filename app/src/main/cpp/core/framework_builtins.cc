@@ -1871,7 +1871,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(os_cls, "getgid", {}, "I", stat, OsMyGid);
     AddIntrinsicMethod(os_cls, "getegid", {}, "I", stat, OsMyGid);
     AddIntrinsicMethod(os_cls, "gettid", {}, "I", stat, OsMyPid);
-    AddIntrinsicMethod(os_cls, "getppid", {}, "I", stat, OsMyPid);
+    AddIntrinsicMethod(os_cls, "getppid", {}, "I", stat, OsGetPpid);
   }
   VClass* errno_ex = MakeClass(linker, &all, "Landroid/system/ErrnoException;",
                                linker->FindClass("Ljava/lang/Exception;"), 32, pub);

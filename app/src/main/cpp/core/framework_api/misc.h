@@ -194,14 +194,14 @@ Value TextViewAddTextWatcher(VMState& state, VObject* self, const Value* args, s
                              bool* ok);
 Value TextViewRemoveTextWatcher(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok);
-extern VObject* g_context_app_info;
-extern VObject* g_context_pm;
-extern VObject* g_context_resources;
-extern std::string g_ctx_data_dir;
-extern std::string g_ctx_external_root;
-extern std::map<std::string, VObject*> g_provider_registry;
-extern ResourceSeam g_resource_seam;
-extern std::map<std::string, VObject*> g_resources_by_apk;
-extern uint64_t g_uptime_anchor_us;
+extern thread_local VObject* g_context_app_info;
+extern thread_local VObject* g_context_pm;
+extern thread_local VObject* g_context_resources;
+extern thread_local std::string g_ctx_data_dir;
+extern thread_local std::string g_ctx_external_root;
+extern thread_local std::map<std::string, VObject*> g_provider_registry;
+extern thread_local ResourceSeam g_resource_seam;
+extern thread_local std::map<std::string, VObject*> g_resources_by_apk;
+extern thread_local uint64_t g_uptime_anchor_us;
 
 }  // namespace dexvm::runtime

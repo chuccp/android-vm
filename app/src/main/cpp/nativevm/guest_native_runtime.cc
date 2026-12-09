@@ -104,11 +104,15 @@ bool ReadHostFile(const std::string &path, std::string *bytes) {
 
 std::string ReplaceStatusIdentity(const std::string &input,
                                   const std::string &package_name,
-                                  uint32_t pid = 0,
+                                  uint32_t tgid, uint32_t pid,
+                                  uint32_t parent_pid, uint32_t uid,
                                   const std::string &thread_name = {}) {
   if (pid == 0) pid = static_cast<uint32_t>(::getpid());
-  const uint32_t uid = static_cast<uint32_t>(::getuid());
-  const uint32_t gid = static_cast<uint32_t>(::getgid());
+  if (tgid == 0) tgid = pid;
+  if (parent_pid == 0)
+    parent_pid = static_cast<uint32_t>(::getppid());
+  if (uid == 0) uid = static_cast<uint32_t>(::getuid());
+  const uint32_t gid = uid;
   std::istringstream lines(input);
   std::ostringstream output;
   std::string line;
@@ -117,9 +121,11 @@ std::string ReplaceStatusIdentity(const std::string &input,
       output << "Name:\t"
              << (thread_name.empty() ? package_name : thread_name) << '\n';
     } else if (line.rfind("Tgid:", 0) == 0) {
-      output << "Tgid:\t" << pid << '\n';
+      output << "Tgid:\t" << tgid << '\n';
     } else if (line.rfind("Pid:", 0) == 0) {
       output << "Pid:\t" << pid << '\n';
+    } else if (line.rfind("PPid:", 0) == 0) {
+      output << "PPid:\t" << parent_pid << '\n';
     } else if (line.rfind("TracerPid:", 0) == 0) {
       output << "TracerPid:\t0\n";
     } else if (line.rfind("Uid:", 0) == 0) {
@@ -135,24 +141,23 @@ std::string ReplaceStatusIdentity(const std::string &input,
   return output.str();
 }
 
-std::string GuestStatusDocument(const std::string &package_name, uint32_t pid = 0,
+std::string GuestStatusDocument(const std::string &package_name, uint32_t tgid,
+                                uint32_t pid, uint32_t parent_pid, uint32_t uid,
                                 const std::string &thread_name = {}) {
   std::string status;
   if (!ReadHostFile("/proc/self/status", &status)) {
-    const uint32_t process_pid = static_cast<uint32_t>(::getpid());
-    if (pid == 0) pid = process_pid;
-    const uint32_t uid = static_cast<uint32_t>(::getuid());
-    const uint32_t gid = static_cast<uint32_t>(::getgid());
+    const uint32_t gid = uid;
     std::ostringstream fallback;
     fallback << "Name:\t" << (thread_name.empty() ? package_name : thread_name)
-             << "\nState:\tS (sleeping)\nTgid:\t" << process_pid
-             << "\nPid:\t" << pid << "\nPPid:\t" << ::getppid()
+             << "\nState:\tS (sleeping)\nTgid:\t" << tgid
+             << "\nPid:\t" << pid << "\nPPid:\t" << parent_pid
              << "\nTracerPid:\t0\nUid:\t" << uid << '\t' << uid << '\t' << uid
              << '\t' << uid << "\nGid:\t" << gid << '\t' << gid << '\t' << gid
              << '\t' << gid << '\n';
     status = fallback.str();
   }
-  return ReplaceStatusIdentity(status, package_name, pid, thread_name);
+  return ReplaceStatusIdentity(status, package_name, tgid, pid, parent_pid,
+                               uid, thread_name);
 }
 
 bool IsPlatformLibraryDependency(const std::string &name) {
@@ -248,6 +253,14 @@ struct GuestNativeRuntime::ExternalCallContext {
   uint64_t &dl_error_;
   std::string &process_package_name_;
   std::string &process_data_root_;
+  uint32_t &process_virtual_pid_;
+  uint32_t &process_virtual_parent_pid_;
+  uint32_t &process_virtual_uid_;
+  GuestNativeRuntime::GuestChildPidAllocator &child_pid_allocator_;
+  void *&child_pid_allocator_ctx_;
+  uint32_t &next_fork_pid_;
+  std::map<uint32_t, pid_t> &guest_to_host_child_pid_;
+  std::map<pid_t, uint32_t> &host_to_guest_child_pid_;
   bool &forked_child_process_;
 #if defined(__ANDROID__)
   uint64_t &crc_table_guest_;
@@ -353,11 +366,33 @@ struct GuestNativeRuntime::ExternalCallContext {
   if (name == "__register_atfork" || name == "openlog" || name == "closelog") {
     return finish(set_result(0));
   }
-  if (name == "getpid")
-    return finish(set_result(static_cast<uint64_t>(::getpid())));
-  if (name == "getresuid" || name == "getresgid") {
+  if (name == "getpid") {
+    const uint32_t pid = process_virtual_pid_ != 0
+                             ? process_virtual_pid_
+                             : static_cast<uint32_t>(::getpid());
+    return finish(set_result(static_cast<uint64_t>(pid)));
+  }
+  if (name == "getppid") {
+    const uint32_t parent_pid =
+        process_virtual_parent_pid_ != 0
+            ? process_virtual_parent_pid_
+            : static_cast<uint32_t>(::getppid());
+    return finish(set_result(static_cast<uint64_t>(parent_pid)));
+  }
+  if (name == "getresuid") {
     const uint32_t id =
-        static_cast<uint32_t>(name == "getresuid" ? ::getuid() : ::getgid());
+        process_virtual_uid_ != 0
+            ? process_virtual_uid_
+            : static_cast<uint32_t>(::getuid());
+    if (!address_space_.WriteU32(cpu.ReadX(0), id) ||
+        !address_space_.WriteU32(cpu.ReadX(1), id) ||
+        !address_space_.WriteU32(cpu.ReadX(2), id)) {
+      return finish(set_negative_result(EFAULT));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "getresgid") {
+    const uint32_t id = static_cast<uint32_t>(::getgid());
     if (!address_space_.WriteU32(cpu.ReadX(0), id) ||
         !address_space_.WriteU32(cpu.ReadX(1), id) ||
         !address_space_.WriteU32(cpu.ReadX(2), id)) {
@@ -3102,25 +3137,54 @@ struct GuestNativeRuntime::ExternalCallContext {
     return finish(dispatch_guest_syscall(number, arguments, true));
   }
   if (name == "fork") {
+    const uint32_t child_pid =
+        child_pid_allocator_ != nullptr
+            ? child_pid_allocator_(child_pid_allocator_ctx_)
+            : ++next_fork_pid_;
     errno = 0;
     const pid_t pid = ::fork();
     if (pid == 0) {
       forked_child_process_ = true;
+      process_virtual_parent_pid_ =
+          process_virtual_pid_ != 0
+              ? process_virtual_pid_
+              : static_cast<uint32_t>(::getppid());
+      process_virtual_pid_ = child_pid;
+      syscalls_->SetProcessIdentity(process_virtual_pid_,
+                                    process_virtual_parent_pid_,
+                                    process_virtual_uid_);
       syscalls_->SetForkedChild(true);
+      return finish(set_result(0));
+    } else if (pid > 0) {
+      guest_to_host_child_pid_[child_pid] = pid;
+      host_to_guest_child_pid_[pid] = child_pid;
     }
     return finish(pid < 0 ? set_syscall_error(errno == 0 ? EAGAIN : errno)
-                   : set_result(static_cast<uint64_t>(pid)));
+                          : set_result(static_cast<uint64_t>(child_pid)));
   }
   if (name == "waitpid") {
+    const pid_t requested = static_cast<pid_t>(cpu.ReadX(0));
+    pid_t host_target = requested;
+    auto mapped = guest_to_host_child_pid_.find(static_cast<uint32_t>(requested));
+    if (requested > 0 && mapped != guest_to_host_child_pid_.end()) {
+      host_target = mapped->second;
+    }
     int status = 0;
     errno = 0;
-    const pid_t result = ::waitpid(static_cast<pid_t>(cpu.ReadX(0)), &status,
+    const pid_t result = ::waitpid(host_target, &status,
                                    static_cast<int>(cpu.ReadX(2)));
     if (result < 0)
       return finish(set_syscall_error(errno));
     if (cpu.ReadX(1) != 0)
       address_space_.WriteU32(cpu.ReadX(1), status);
-    return finish(set_result(static_cast<uint64_t>(result)));
+    uint32_t guest_result = static_cast<uint32_t>(result);
+    auto guest = host_to_guest_child_pid_.find(result);
+    if (guest != host_to_guest_child_pid_.end()) {
+      guest_result = guest->second;
+      guest_to_host_child_pid_.erase(guest_result);
+      host_to_guest_child_pid_.erase(guest);
+    }
+    return finish(set_result(static_cast<uint64_t>(guest_result)));
   }
   if (name == "wait") {
     int status = 0;
@@ -3130,7 +3194,14 @@ struct GuestNativeRuntime::ExternalCallContext {
       return finish(set_syscall_error(errno));
     if (cpu.ReadX(0) != 0)
       address_space_.WriteU32(cpu.ReadX(0), status);
-    return finish(set_result(static_cast<uint64_t>(result)));
+    uint32_t guest_result = static_cast<uint32_t>(result);
+    auto guest = host_to_guest_child_pid_.find(result);
+    if (guest != host_to_guest_child_pid_.end()) {
+      guest_result = guest->second;
+      guest_to_host_child_pid_.erase(guest_result);
+      host_to_guest_child_pid_.erase(guest);
+    }
+    return finish(set_result(static_cast<uint64_t>(guest_result)));
   }
   if (name == "execv") {
     return finish(set_negative_result(ENOSYS));
@@ -3769,12 +3840,23 @@ GuestNativeRuntime::GuestNativeRuntime()
   }
 }
 
-void GuestNativeRuntime::SetProcessIdentity(std::string package_name,
-                                            std::string data_root) {
+void GuestNativeRuntime::SetProcessIdentity(
+    std::string package_name, std::string data_root, uint32_t process_pid,
+    uint32_t parent_process_pid, uint32_t process_uid,
+    GuestChildPidAllocator child_pid_allocator,
+    void* child_pid_allocator_ctx) {
   process_package_name_ = std::move(package_name);
   process_data_root_ = std::move(data_root);
+  process_virtual_pid_ = process_pid;
+  process_virtual_parent_pid_ = parent_process_pid;
+  process_virtual_uid_ = process_uid;
+  child_pid_allocator_ = child_pid_allocator;
+  child_pid_allocator_ctx_ = child_pid_allocator_ctx;
   if (syscalls_ != nullptr) {
     syscalls_->SetPathMapping(process_package_name_, process_data_root_);
+    syscalls_->SetProcessIdentity(process_virtual_pid_,
+                                  process_virtual_parent_pid_,
+                                  process_virtual_uid_);
   }
 }
 
@@ -5079,7 +5161,11 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
       next_pthread_key_, modules_, dl_handles_, dl_handle_modules_,
       dl_handle_refs_, dl_owned_modules_, dl_phdr_infos_, tlsdesc_entries_,
       next_dl_handle_, dl_error_,
-      process_package_name_, process_data_root_, forked_child_process_,
+      process_package_name_, process_data_root_, process_virtual_pid_,
+      process_virtual_parent_pid_, process_virtual_uid_, child_pid_allocator_,
+      child_pid_allocator_ctx_, next_fork_pid_,
+      guest_to_host_child_pid_, host_to_guest_child_pid_,
+      forked_child_process_,
 #if defined(__ANDROID__)
       crc_table_guest_,
 #endif
@@ -5135,6 +5221,12 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
     return false;
   bytes->clear();
   const uint32_t current_pid = static_cast<uint32_t>(::getpid());
+  const uint32_t current_parent_pid = static_cast<uint32_t>(::getppid());
+  const uint32_t virtual_pid =
+      process_virtual_pid_ != 0 ? process_virtual_pid_ : current_pid;
+  const uint32_t virtual_parent_pid =
+      process_virtual_parent_pid_ != 0 ? process_virtual_parent_pid_
+                                       : current_parent_pid;
   std::string process_suffix;
   bool current_process_path = false;
   if (path.rfind("/proc/self/", 0) == 0) {
@@ -5150,9 +5242,14 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
       const long pid = std::strtol(path.c_str() + 6, &end, 10);
       if (end == path.c_str() + pid_end &&
           (pid == static_cast<long>(current_pid) ||
-           (forked_child_process_ && pid == static_cast<long>(::getppid())))) {
+           pid == static_cast<long>(virtual_pid) ||
+           (forked_child_process_ &&
+            (pid == static_cast<long>(current_parent_pid) ||
+             pid == static_cast<long>(virtual_parent_pid))))) {
         process_suffix = path.substr(pid_end);
-        current_process_path = pid == static_cast<long>(current_pid);
+        current_process_path =
+            pid == static_cast<long>(current_pid) ||
+            pid == static_cast<long>(virtual_pid);
       }
     }
   }
@@ -5167,7 +5264,9 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
       return true;
     }
     if (process_suffix == "/status") {
-      *bytes = GuestStatusDocument(process_package_name_);
+      *bytes = GuestStatusDocument(process_package_name_, virtual_pid,
+                                   virtual_pid, virtual_parent_pid,
+                                   process_virtual_uid_);
       return true;
     }
     if (process_suffix == "/attr/current") {
@@ -5189,7 +5288,8 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
           const std::string task_suffix = process_suffix.substr(tid_end);
           if (task_suffix == "/status") {
             *bytes = GuestStatusDocument(
-                process_package_name_, static_cast<uint32_t>(tid),
+                process_package_name_, virtual_pid, static_cast<uint32_t>(tid),
+                virtual_parent_pid, process_virtual_uid_,
                 thread != nullptr ? thread->name() : "");
             return true;
           }
@@ -5216,7 +5316,9 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
       (path.rfind("/proc/self/task/", 0) == 0 && path.size() >= 7 &&
        path.compare(path.size() - 7, 7, "/status") == 0);
   if (status_path) {
-    *bytes = GuestStatusDocument(process_package_name_);
+    *bytes = GuestStatusDocument(process_package_name_, virtual_pid,
+                                 virtual_pid, virtual_parent_pid,
+                                 process_virtual_uid_);
     return true;
   }
   const bool comm_path =

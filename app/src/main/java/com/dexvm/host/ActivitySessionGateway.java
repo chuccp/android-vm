@@ -128,9 +128,6 @@ final class ActivitySessionGateway implements GuestSessionGateway {
     public void mcpLaunchApk(String filename) {
         File apk = activity.catalogController.appsFile(filename);
         if (!apk.isFile()) throw new IllegalArgumentException("APK not found: " + filename);
-        if (activity.running) {
-            throw new IllegalStateException("another VM app session is running");
-        }
         activity.openGuestApp(activity.apkCatalog.entry(apk));
     }
 

@@ -25,8 +25,8 @@ constexpr uint32_t kAccFinal = 0x10;
 constexpr uint32_t kAccStatic = 0x8;
 constexpr uint32_t kAccAbstract = 0x400;
 constexpr uint32_t kAccConstructor = 0x10000;
-extern LibraryLoader g_library_loader;
-extern MessagePump g_message_pump;
+extern thread_local LibraryLoader g_library_loader;
+extern thread_local MessagePump g_message_pump;
 Value FieldGetTypedImpl(VMState& state, VObject* self, const Value* args,
                         size_t n, bool* ok, char want);
 Value FieldSetTypedImpl(VMState& state, VObject* self, const Value* args,

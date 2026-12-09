@@ -13,7 +13,7 @@ final class AssetInstaller {
     private AssetInstaller() {
     }
 
-    static String install(Context context, String name) throws Exception {
+    static synchronized String install(Context context, String name) throws Exception {
         File output = new File(context.getFilesDir(), name);
         File stamp = new File(context.getFilesDir(), name + ".stamp");
         long packageStamp = -1;

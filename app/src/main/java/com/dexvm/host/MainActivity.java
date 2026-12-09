@@ -1,6 +1,7 @@
 package com.dexvm.host;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
@@ -15,7 +16,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 宿主入口（Android 原生 View；v1 桌面信息架构）。
@@ -78,6 +81,8 @@ public class MainActivity extends Activity {
     private GuestSessionPump sessionPump;
     private ActivitySessionGateway sessionGateway;
     private volatile boolean destroyed = false;
+    private final Map<String, GuestAppTask> guestTasks = new LinkedHashMap<>();
+    volatile GuestAppTask activeTask;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -129,10 +134,12 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void startSession(String apkPath, String label) {
-                        startGuestSession(apkPath, label);
+                        if (activeTask != null) startOrResumeGuestTask(activeTask);
                     }
                 });
-        sessionPump = new GuestSessionPump(() -> running, new GuestSessionPump.Listener() {
+        sessionPump = new GuestSessionPump(() -> running,
+                () -> activeTask == null ? 0 : activeTask.processId,
+                new GuestSessionPump.Listener() {
             @Override
             public void onFrames(byte[] frames) {
                 applySessionFrames(frames);
@@ -147,7 +154,7 @@ public class MainActivity extends Activity {
             public void onError(String message, Throwable error) {
                 presentation.appendError(message + ": " + error);
             }
-        });
+                });
         refreshApps();
         if (savedInstanceState != null) {
             activeApkPath = savedInstanceState.getString(STATE_APK_PATH);
@@ -170,6 +177,15 @@ public class MainActivity extends Activity {
         HostApplication.from(this).sessionCoordinator().detach(sessionGateway);
         stopProgressPoll();
         stopSessionPoll();
+        for (GuestAppTask task : guestTasks.values()) {
+            int id = task.processId;
+            if (id > 0) {
+                try {
+                    NativeBridge.nativeStopAppProcess(id);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
         PopupMenuBridge.dismissAll();
         releaseSessionUi();
         super.onDestroy();
@@ -184,11 +200,7 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (running) {
-            if (sessionMode) {
-                requestSessionExit();
-            } else {
-                Toast.makeText(this, "虚拟机运行中，请稍候…", Toast.LENGTH_SHORT).show();
-            }
+            showDesktop();
             return;
         }
         if (runningView != null && runningView.getVisibility() == View.VISIBLE) {
@@ -204,7 +216,11 @@ public class MainActivity extends Activity {
         runStatusView.setText("正在退出…");
         Toast.makeText(this, "正在退出应用…", Toast.LENGTH_SHORT).show();
         try {
-            NativeBridge.nativeSessionStop();
+            if (activeTask != null && activeTask.processId > 0) {
+                NativeBridge.nativeStopAppProcess(activeTask.processId);
+            } else {
+                NativeBridge.nativeSessionStop();
+            }
         } catch (Throwable error) {
             presentation.appendError("停止会话失败: " + error);
         }
@@ -236,12 +252,7 @@ public class MainActivity extends Activity {
             @Override
             public void onBackRequested() {
                 if (running) {
-                    if (sessionMode) {
-                        requestSessionExit();
-                    } else {
-                        Toast.makeText(MainActivity.this, "虚拟机运行中，请稍候…",
-                                Toast.LENGTH_SHORT).show();
-                    }
+                    showDesktop();
                     return;
                 }
                 showDesktop();
@@ -259,6 +270,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onFirstFrame() {
+                if (activeTask != null) activeTask.state = "running";
                 runStatusView.setText("运行中");
                 presentation.showGuestContent();
             }
@@ -314,8 +326,16 @@ public class MainActivity extends Activity {
 
     private void refreshApps() {
         catalogController.refresh(() -> {
-            hostShell.notifyAppsChanged(apps.size());
+            hostShell.notifyAppsChanged(apps.size(), liveTaskCount());
         });
+    }
+
+    private int liveTaskCount() {
+        int count = 0;
+        for (GuestAppTask task : guestTasks.values()) {
+            if ("starting".equals(task.state) || task.hasLiveProcess()) count++;
+        }
+        return count;
     }
 
     private void startImport() {
@@ -333,7 +353,27 @@ public class MainActivity extends Activity {
     }
 
     private void confirmRemove(ApkEntry app) {
+        GuestAppTask task = guestTasks.get(app.apk.getAbsolutePath());
+        if (task != null && ("starting".equals(task.state) || task.hasLiveProcess())) {
+            new AlertDialog.Builder(this)
+                    .setTitle(app.label)
+                    .setItems(new CharSequence[]{"停止运行"},
+                            (dialog, which) -> stopGuestTask(task))
+                    .show();
+            return;
+        }
         catalogController.confirmRemove(app, this::refreshApps);
+    }
+
+    private void stopGuestTask(GuestAppTask task) {
+        if (task == null) return;
+        task.state = "stopping";
+        if (activeTask == task) {
+            requestSessionExit();
+        } else if (task.processId > 0) {
+            NativeBridge.nativeStopAppProcess(task.processId);
+        }
+        refreshApps();
     }
 
     // =====================================================================
@@ -341,10 +381,20 @@ public class MainActivity extends Activity {
     // =====================================================================
 
     void openGuestApp(final ApkEntry app) {
-        if (running) {
-            Toast.makeText(this, "已有应用运行中", Toast.LENGTH_SHORT).show();
-            return;
+        if (app == null || app.apk == null) return;
+        String key = app.apk.getAbsolutePath();
+        GuestAppTask task = guestTasks.get(key);
+        if (task == null) {
+            task = new GuestAppTask(app);
+            guestTasks.put(key, task);
         }
+        activateGuestTask(task);
+    }
+
+    private void activateGuestTask(final GuestAppTask task) {
+        activeTask = task;
+        if (hostShell != null) hostShell.notifyAppsChanged(apps.size(), liveTaskCount());
+        final ApkEntry app = task.entry;
         final String apkPath = app.apk.getAbsolutePath();
         activeApkPath = apkPath;
         activePackageName = app.packageName;
@@ -353,11 +403,8 @@ public class MainActivity extends Activity {
         activeVersionCode = app.versionCode;
         final String label = app.label;
         surfaceHost.clear();
+        surfaceHost.setProcessId(task.processId);
         surfaceHost.setApkPath(apkPath);
-        // 所有导入的 app 都走「生命周期 + 首帧 + 常驻会话」：知乎等真实 app 的
-        // 启动链与测试 app 同一条语义链（Application→providers→Activity→首帧），
-        // 首帧经 UI 桥接出画，会话内消息泵/点击回灌持续生效。
-        // 调试：intent 传 trace_prefix 时开启 guest 方法入口 trace（默认关闭）。
         try {
             String trace = getIntent() != null
                     ? getIntent().getStringExtra("trace_prefix") : null;
@@ -369,9 +416,9 @@ public class MainActivity extends Activity {
         viewportController.applyOrientation(apkPath);
         presentation.enterFullscreen();
         running = true;
-        presentation.showRunning(label, "启动中…");
+        presentation.showRunning(label,
+                task.hasLiveProcess() ? "恢复中…" : "启动中…");
         if (guestActionTitle != null) guestActionTitle.setText(label);
-        NativeBridge.nativeClearRunProgress();
         runLogView.setText("");
         presentation.clearRunText();
         startProgressPoll();
@@ -402,10 +449,24 @@ public class MainActivity extends Activity {
             PopupMenuBridge.start(this, surfaceHost::findViewByGuestId);
         } catch (Throwable ignored) {
         }
-        // 等 guestSlot 尺寸收敛后按内容区宽高比确定 guest 逻辑窗口高度：
-        // 固定 540x960 铺到 4xx x 9xx 的内容区会按 x/y 独立缩放，字体被
-        // 纵向拉长。窗口比例 = 内容区比例后才能等比铺满。
         viewportController.startWhenReady(app, apkPath, label);
+    }
+
+    private void startOrResumeGuestTask(final GuestAppTask task) {
+        task.windowWidth = surfaceHost.windowWidth();
+        task.windowHeight = surfaceHost.windowHeight();
+        int id = task.processId;
+        if (id > 0 && task.hasLiveProcess()) {
+            NativeBridge.nativeSetActiveAppProcess(id);
+            NativeBridge.nativeSetAppProcessWindowSize(
+                    id, task.windowWidth, task.windowHeight);
+            NativeBridge.nativeRequestAppProcessSnapshot(id);
+            surfaceHost.setProcessId(id);
+            startProgressPoll();
+            startSessionPoll();
+            return;
+        }
+        startGuestSession(task);
     }
 
     private void restoreRunningSession() {
@@ -424,25 +485,67 @@ public class MainActivity extends Activity {
         startSessionPoll();
     }
 
-    private void startGuestSession(final String apkPath, final String label) {
+    private void startGuestSession(final GuestAppTask task) {
+        if ("starting".equals(task.state) || "stopping".equals(task.state)) {
+            return;
+        }
+        task.state = "starting";
+        final String apkPath = task.apkPath();
+        final String label = task.entry.label;
         new Thread(() -> {
             String report;
+            int processId = 0;
             try {
                 TlsBridge.start();  // 幂等（桥接线程异常退出时兜底重启）
                 HostServiceSnapshot.push(this);
                 String runtimeDex = AssetInstaller.install(this, "runtime.dex");
-                report = NativeBridge.nativeRunApkSession(runtimeDex, apkPath);
+                processId = NativeBridge.nativeCreateAppProcess(runtimeDex, apkPath);
+                if (processId <= 0) throw new IllegalStateException("无法创建 VM 应用进程");
+                task.processId = processId;
+                NativeBridge.nativeSetAppProcessWindowSize(
+                        processId, task.windowWidth, task.windowHeight);
+                if ("stopping".equals(task.state)) {
+                    NativeBridge.nativeReleaseAppProcess(processId);
+                    processId = 0;
+                    report = "OK stopped";
+                } else {
+                    final int createdId = processId;
+                    handler.post(() -> {
+                        if (destroyed || activeTask != task) return;
+                        NativeBridge.nativeSetActiveAppProcess(createdId);
+                        surfaceHost.setProcessId(createdId);
+                        startSessionPoll();
+                    });
+                    report = NativeBridge.nativeRunAppProcess(processId, runtimeDex, apkPath);
+                }
             } catch (Throwable t) {
                 report = "error: " + t;
             }
             final String result = report;
+            final int completedId = processId;
             DiagnosticsRunner.log(TAG_OPEN, result, "RUN DONE");
-            handler.post(() -> finishRun(label, result));
-        }, "dexvm-open").start();
+            handler.post(() -> finishGuestTask(task, completedId, result));
+        }, "dexvm-app-" + label).start();
+    }
+
+    private void finishGuestTask(GuestAppTask task, int processId, String result) {
+        task.state = result != null && result.startsWith("OK") ? "stopped" : "failed";
+        task.report = result == null ? "" : result;
+        if (!destroyed && activeTask == task) finishRun(task.entry.label, result);
+        if (processId > 0) {
+            try {
+                NativeBridge.nativeReleaseAppProcess(processId);
+            } catch (Throwable ignored) {
+            }
+        }
+        task.processId = 0;
+        guestTasks.remove(task.apkPath(), task);
+        if (!destroyed) refreshApps();
     }
 
     private void finishRun(String label, String result) {
         if (destroyed) return;
+        if (result == null) result = "";
         running = false;
         stopProgressPoll();
         stopSessionPoll();
@@ -450,12 +553,10 @@ public class MainActivity extends Activity {
         boolean wasSession = sessionMode;
         runStatusView.setText(result.startsWith("OK") ? (wasSession ? "已退出" : "已出画") : "已结束");
         if (!wasSession || surfaceHost == null || !surfaceHost.isAvailable()) {
-            // 非会话，或会话未出帧（失败/未拉到）：一次性首帧快照回落
             attachBridgeIfAvailable();
         }
-        // 报告追加到日志尾部（完整内容同时已写 logcat）
         runLogView.append("\n== 结果 ==\n" + result + "\n");
-        if (result != null && !result.startsWith("OK")) {
+        if (!result.startsWith("OK")) {
             presentation.appendError(result);
         }
         if (wasSession && sessionExitRequested) {

@@ -490,7 +490,7 @@ using dexvm::coroutine::Scheduler;
 using dexvm::coroutine::TimePoint;
 using dexvm::coroutine::WaitState;
 
-Scheduler* g_vm_sched = nullptr;  // run_main 期间有效（M1 单执行流）
+thread_local Scheduler* g_vm_sched = nullptr;
 
 struct VmEntryPayload {
   void (*entry)(void*, void*);

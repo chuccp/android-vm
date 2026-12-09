@@ -32,6 +32,7 @@ add_library(dexvm_render_contract INTERFACE)
 target_include_directories(dexvm_render_contract INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_library(dexvm_runtime_session STATIC
+  runtime_session/app_process_manager.cc
   runtime_session/guest_session.cc
   runtime_session/guest_window.cc
   runtime_session/presentation_state.cc
