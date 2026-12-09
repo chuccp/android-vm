@@ -314,6 +314,10 @@ void ThrowUnsupportedOperationException(VMState& state, std::string_view msg) {
   state.ThrowNew("Ljava/lang/UnsupportedOperationException;", msg);
 }
 
+void ThrowSecurityException(VMState& state, std::string_view msg) {
+  state.ThrowNew("Ljava/lang/SecurityException;", msg);
+}
+
 // ---- FindCatchBlock ----
 
 bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_t* handler_pc) {

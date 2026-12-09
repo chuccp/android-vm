@@ -41,6 +41,21 @@ void ApplyFrameworkApiStubs(ClassLinker* linker);
 // VM 存储面单一（createDeviceProtectedStorageContext 等价 this 的同一口径）。
 void SetContextDataDir(const std::string& dir);
 std::string GetContextDataDir();
+void SetContextGrantedPermissions(const std::vector<std::string>& permissions);
+void SetContextPermissionMaxSdk(const std::string& permission,
+                                uint32_t max_sdk);
+void SetContextPackageName(const std::string& package_name);
+void SetContextSigningCertificate(std::string certificate);
+void RegisterContextPermissionDefinition(const std::string& owner_package,
+                                         const std::string& permission,
+                                         const std::string& protection_level,
+                                         std::string owner_certificate);
+bool ContextHasPermission(const std::string& permission);
+void SetContextProcessIdentity(uint32_t pid, uint32_t uid);
+bool ContextPermissionAllows(const std::string& permission, uint32_t pid,
+                             uint32_t uid);
+void ScheduleContextPermissionRevocation(const std::string& permission);
+void ApplyPendingContextPermissionRevocations();
 
 // Context 服务桥系统单例（AOSP：所有 Context 同一系统 PackageManager）：
 // 设备考 semface 装配后落点；宿主测试自设。getPackageManager() 未装时抛

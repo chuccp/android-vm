@@ -19,6 +19,7 @@ namespace {
 
 constexpr int kSigKill = 9;
 constexpr int kSigalrm = 14;
+constexpr int kSigCont = 18;
 constexpr int kSigStop = 19;
 constexpr uint64_t kSignalMask = 0xFFFFFFFFFFFFFFFFull;
 constexpr uint64_t kSigBlock = 0;
@@ -85,6 +86,8 @@ GuestSignalDispatcher::GuestSignalDispatcher(GuestAddressSpace& address_space,
     : address_space_(address_space), threads_(threads) {}
 
 GuestSignalDispatcher::~GuestSignalDispatcher() {
+  process_stopped_.store(false, std::memory_order_release);
+  stop_cv_.notify_all();
   {
     std::lock_guard<std::mutex> lock(timer_mutex_);
     timer_stop_ = true;
@@ -349,6 +352,18 @@ bool GuestSignalDispatcher::QueueSignal(int signal_number, GuestThread* thread,
     if (error != nullptr) *error = "nativevm: invalid Guest signal target";
     return false;
   }
+  if (signal_number == kSigKill) {
+    TerminateThreadGroup(signal_number);
+    return true;
+  }
+  if (signal_number == kSigStop) {
+    StopThreadGroup();
+    return true;
+  }
+  if (signal_number == kSigCont) {
+    ContinueThreadGroup();
+    return true;
+  }
   uint64_t blocked = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -369,9 +384,77 @@ bool GuestSignalDispatcher::QueueSignal(int signal_number, GuestThread* thread,
   return Deliver(signal_number, thread, cpu, error);
 }
 
+void GuestSignalDispatcher::TerminateThreadGroup(int signal_number) {
+  ContinueThreadGroup();
+  const uint64_t status = static_cast<uint64_t>(128 + signal_number);
+  for (GuestThread* thread : threads_.SnapshotThreads()) {
+    thread->cpu().RequestThreadExit(status);
+  }
+}
+
+void GuestSignalDispatcher::StopThreadGroup() {
+  process_stopped_.store(true, std::memory_order_release);
+}
+
+void GuestSignalDispatcher::ContinueThreadGroup() {
+  process_stopped_.store(false, std::memory_order_release);
+  stop_cv_.notify_all();
+}
+
+bool GuestSignalDispatcher::SendProcessSignal(int signal_number) {
+  if (signal_number <= 0 || signal_number >= 64) return false;
+  if (signal_number == kSigKill) {
+    TerminateThreadGroup(signal_number);
+    return true;
+  }
+  if (signal_number == kSigStop) {
+    StopThreadGroup();
+    return true;
+  }
+  if (signal_number == kSigCont) {
+    ContinueThreadGroup();
+    return true;
+  }
+  return false;
+}
+
+bool GuestSignalDispatcher::QueueProcessSignal(int signal_number,
+                                               GuestThread* current,
+                                               A64Cpu& cpu,
+                                               std::string* error) {
+  if (signal_number <= 0 || signal_number >= 64 || current == nullptr) {
+    if (error != nullptr) *error = "nativevm: invalid Guest process signal";
+    return false;
+  }
+  std::vector<GuestThread*> threads = threads_.SnapshotThreads();
+  if (threads.empty()) return false;
+  GuestThread* target = current;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t bit = SignalBit(signal_number);
+    if ((StateFor(current).blocked & bit) != 0) {
+      target = nullptr;
+      for (GuestThread* thread : threads) {
+        if ((StateFor(thread).blocked & bit) == 0) {
+          target = thread;
+          break;
+        }
+      }
+      if (target == nullptr) target = current;
+    }
+  }
+  return QueueSignal(signal_number, target, cpu, error);
+}
+
 bool GuestSignalDispatcher::CheckPending(A64Cpu& cpu, std::string* error) {
   GuestThread* current = threads_.Current();
   if (current == nullptr) return true;
+  if (process_stopped_.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> lock(stop_mutex_);
+    stop_cv_.wait(lock, [&] {
+      return !process_stopped_.load(std::memory_order_acquire);
+    });
+  }
   if (pending_signal_count_.load(std::memory_order_acquire) == 0) {
     return true;
   }
@@ -394,9 +477,48 @@ int GuestSignalDispatcher::SetErrno(GuestThread* thread, int errno_value) {
   return -1;
 }
 
+bool GuestSignalDispatcher::HasPendingSignal(uint64_t mask) {
+  GuestThread* current = threads_.Current();
+  if (current == nullptr) {
+    std::vector<GuestThread*> threads = threads_.SnapshotThreads();
+    if (!threads.empty()) current = threads.front();
+  }
+  if (current == nullptr || mask == 0) return false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  return (StateFor(current).pending & mask) != 0;
+}
+
+bool GuestSignalDispatcher::WaitForPendingSignal(uint64_t mask,
+                                                 bool nonblocking,
+                                                 uint32_t* signal_number) {
+  GuestThread* current = threads_.Current();
+  if (current == nullptr) {
+    std::vector<GuestThread*> threads = threads_.SnapshotThreads();
+    if (!threads.empty()) current = threads.front();
+  }
+  if (current == nullptr || mask == 0 || signal_number == nullptr) {
+    return false;
+  }
+  std::unique_lock<std::mutex> lock(mutex_);
+  ThreadState& state = StateFor(current);
+  if ((state.pending & mask) == 0) {
+    if (nonblocking) return false;
+    pending_cv_.wait(lock, [&] { return (state.pending & mask) != 0; });
+  }
+  const int pending = std::countr_zero(state.pending & mask);
+  if (pending == 64) return false;
+  *signal_number = static_cast<uint32_t>(pending + 1);
+  ClearPending(state, pending + 1);
+  return true;
+}
+
 bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
                                            std::string* error) {
   GuestThread* current = threads_.Current();
+  if (current == nullptr) {
+    std::vector<GuestThread*> threads = threads_.SnapshotThreads();
+    if (!threads.empty()) current = threads.front();
+  }
   const uint64_t result = [&]() -> uint64_t {
     if (name == "signal") {
       const int signal_number = static_cast<int>(cpu.ReadX(0));
@@ -485,31 +607,57 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
     }
     if (name == "raise") {
       const int signal_number = static_cast<int>(cpu.ReadX(0));
+      if (signal_number <= 0 || signal_number >= 64) {
+        SetErrno(current, EINVAL);
+        return UINT64_MAX;
+      }
       return QueueSignal(signal_number, current, cpu, error)
                  ? 0
-                 : static_cast<uint64_t>(-1);
+                 : static_cast<uint64_t>(SetErrno(current, ESRCH));
     }
     if (name == "kill") {
       const int signal_number = static_cast<int>(cpu.ReadX(1));
       if (signal_number == 0) return 0;
-      return QueueSignal(signal_number, current, cpu, error)
+      if (signal_number < 0 || signal_number >= 64) {
+        SetErrno(current, EINVAL);
+        return UINT64_MAX;
+      }
+      return QueueProcessSignal(signal_number, current, cpu, error)
                  ? 0
-                 : static_cast<uint64_t>(-1);
+                 : static_cast<uint64_t>(SetErrno(current, ESRCH));
     }
     if (name == "tgkill") {
-      GuestThread* target =
-          threads_.Find(static_cast<uint32_t>(cpu.ReadX(1)));
+      const uint32_t tgid = static_cast<uint32_t>(cpu.ReadX(0));
+      GuestThread* target = threads_.Find(static_cast<uint32_t>(cpu.ReadX(1)));
       const int signal_number = static_cast<int>(cpu.ReadX(2));
+      if (signal_number < 0 || signal_number >= 64) {
+        SetErrno(current, EINVAL);
+        return UINT64_MAX;
+      }
+      if (tgid != process_id_ || target == nullptr) {
+        SetErrno(current, ESRCH);
+        return UINT64_MAX;
+      }
+      if (signal_number == 0) return 0;
       return QueueSignal(signal_number, target, cpu, error)
                  ? 0
-                 : static_cast<uint64_t>(ESRCH);
+                 : static_cast<uint64_t>(SetErrno(current, ESRCH));
     }
     if (name == "pthread_kill") {
       GuestThread* target = threads_.FindByPthread(cpu.ReadX(0));
       const int signal_number = static_cast<int>(cpu.ReadX(1));
+      if (signal_number < 0 || signal_number >= 64) {
+        SetErrno(current, EINVAL);
+        return UINT64_MAX;
+      }
+      if (target == nullptr) {
+        SetErrno(current, ESRCH);
+        return UINT64_MAX;
+      }
+      if (signal_number == 0) return 0;
       return QueueSignal(signal_number, target, cpu, error)
                  ? 0
-                 : static_cast<uint64_t>(ESRCH);
+                 : static_cast<uint64_t>(SetErrno(current, ESRCH));
     }
     if (name == "sigemptyset") return WriteSet(cpu.ReadX(0), 0) ? 0 : EFAULT;
     if (name == "sigfillset") return WriteSet(cpu.ReadX(0), kSignalMask) ? 0 : EFAULT;
@@ -625,17 +773,32 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
         name == "sigtimedwait") {
       uint64_t set = 0;
       if (!ReadSet(cpu.ReadX(0), &set)) return EFAULT;
+      if (set == 0) {
+        SetErrno(current, EINVAL);
+        return UINT64_MAX;
+      }
+      const uint64_t result_address = cpu.ReadX(1);
+      const size_t result_size = name == "sigwait" ? 4 : 32;
+      if (result_address != 0 &&
+          !address_space_.IsWritable(result_address, result_size)) {
+        return EFAULT;
+      }
+      uint64_t timeout_seconds = 0;
+      uint64_t timeout_nanoseconds = 0;
+      const bool timed = name == "sigtimedwait" && cpu.ReadX(2) != 0;
+      if (timed &&
+          (!address_space_.ReadU64(cpu.ReadX(2), &timeout_seconds) ||
+           !address_space_.ReadU64(cpu.ReadX(2) + 8, &timeout_nanoseconds) ||
+           timeout_nanoseconds >= 1000000000)) {
+        SetErrno(current, EINVAL);
+        return UINT64_MAX;
+      }
       std::unique_lock<std::mutex> lock(mutex_);
       ThreadState& state = StateFor(current);
-      if (name == "sigtimedwait") {
-        uint64_t seconds = 0;
-        uint64_t nanoseconds = 0;
-        if (cpu.ReadX(2) != 0) {
-          address_space_.ReadU64(cpu.ReadX(2), &seconds);
-          address_space_.ReadU64(cpu.ReadX(2) + 8, &nanoseconds);
-        }
+      if (timed) {
         const auto timeout =
-            std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanoseconds);
+            std::chrono::seconds(timeout_seconds) +
+            std::chrono::nanoseconds(timeout_nanoseconds);
         pending_cv_.wait_for(lock, timeout, [&] {
           return (state.pending & set) != 0;
         });
@@ -643,20 +806,38 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
         pending_cv_.wait(lock, [&] { return (state.pending & set) != 0; });
       }
       const int pending = std::countr_zero(state.pending & set);
-      if (pending == 64) return EAGAIN;
+      if (pending == 64) {
+        lock.unlock();
+        if (name != "sigtimedwait") {
+          SetErrno(current, EINTR);
+          return UINT64_MAX;
+        }
+        SetErrno(current, EAGAIN);
+        return UINT64_MAX;
+      }
       const int signal_number = pending + 1;
       ClearPending(state, signal_number);
       lock.unlock();
       if (name == "sigwait") {
-        address_space_.WriteU32(cpu.ReadX(1), signal_number);
-        return 0;
+        return result_address != 0 &&
+                       address_space_.WriteU32(result_address, signal_number)
+                   ? 0
+                   : EFAULT;
       }
-      address_space_.WriteU32(cpu.ReadX(0), signal_number);
+      if (result_address != 0) {
+        address_space_.WriteU32(result_address, signal_number);
+        address_space_.WriteU32(result_address + 4, 0);
+        address_space_.WriteU32(result_address + 8, 0);
+        address_space_.WriteU32(result_address + 16,
+                                process_id_);
+      }
       return signal_number;
     }
     if (name == "sigsuspend") {
       uint64_t replacement = 0;
-      ReadSet(cpu.ReadX(0), &replacement);
+      if (!ReadSet(cpu.ReadX(0), &replacement)) return EFAULT;
+      replacement &=
+          ~(SignalBit(kSigKill) | SignalBit(kSigStop));
       uint64_t old_blocked = 0;
       int pending = 0;
       {

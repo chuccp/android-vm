@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -43,6 +44,11 @@ int main(int argc, char** argv) {
   }
   using namespace dexvm::nativevm;
   GuestNativeRuntime runtime;
+  char process_root_template[] = "/tmp/dexvm-advanced-root-XXXXXX";
+  char* process_root = ::mkdtemp(process_root_template);
+  if (process_root == nullptr) return 1;
+  runtime.SetProcessIdentity("com.dexvm.host", process_root, 10001, 10000,
+                             20001);
   std::string error;
   bool pass = Check(A64BlockCacheEnabled(),
                     "Guest native sessions enable the decoded block cache");

@@ -280,6 +280,14 @@ GuestThread* GuestThreadManager::FindByPthread(uint64_t identity) {
   return Find(static_cast<uint32_t>(tid));
 }
 
+std::vector<GuestThread*> GuestThreadManager::SnapshotThreads() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<GuestThread*> threads;
+  threads.reserve(threads_.size());
+  for (const auto& entry : threads_) threads.push_back(entry.second.get());
+  return threads;
+}
+
 GuestThread* GuestThreadManager::Current() { return g_current_thread; }
 const GuestThread* GuestThreadManager::Current() const { return g_current_thread; }
 

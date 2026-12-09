@@ -1,6 +1,8 @@
 // Activity, Window, Application and Instrumentation semantics.
 
 #include "core/framework_app_common.h"
+#include "core/builtins_api/classloader.h"
+#include "core/exception.h"
 
 namespace dexvm::runtime {
 using namespace object_access;
@@ -29,6 +31,159 @@ Value CtxGetPackageName(VMState& state, VObject* self, const Value* args, size_t
   }
   r.ref = state.linker->AllocString(u"");
   return r;
+}
+
+namespace {
+
+bool PermissionArgument(VMState& state, const Value* args, size_t n,
+                        std::string* permission) {
+  if (n < 1 || args[0].ref == nullptr) {
+    ThrowNullPointerException(state, "permission == null");
+    return false;
+  }
+  *permission =
+      reinterpret_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  return true;
+}
+
+Value CheckPermission(VMState& state, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  std::string permission;
+  Value result{};
+  result.i = -1;  // PERMISSION_DENIED
+  if (!PermissionArgument(state, args, n, &permission)) {
+    *ok = false;
+    return result;
+  }
+  result.i = ContextHasPermission(permission) ? 0 : -1;
+  return result;
+}
+
+Value CheckPermissionForIdentity(VMState& state, const Value* args, size_t n,
+                                 bool* ok) {
+  *ok = true;
+  std::string permission;
+  Value result{};
+  result.i = -1;
+  if (!PermissionArgument(state, args, n, &permission)) {
+    *ok = false;
+    return result;
+  }
+  if (n < 3) {
+    ThrowIllegalArgumentException(state, "checkPermission: pid/uid required");
+    *ok = false;
+    return result;
+  }
+  result.i = ContextPermissionAllows(
+                 permission, static_cast<uint32_t>(args[1].i),
+                 static_cast<uint32_t>(args[2].i))
+                 ? 0
+                 : -1;
+  return result;
+}
+
+Value EnforcePermission(VMState& state, const Value* args, size_t n,
+                        size_t message_index, bool check_identity, bool* ok) {
+  *ok = true;
+  std::string permission;
+  if (!PermissionArgument(state, args, n, &permission)) {
+    *ok = false;
+    return Value{};
+  }
+  const bool allowed =
+      check_identity
+          ? (n >= 4 &&
+             ContextPermissionAllows(permission,
+                                     static_cast<uint32_t>(args[1].i),
+                                     static_cast<uint32_t>(args[2].i)))
+          : ContextHasPermission(permission);
+  if (allowed) return Value{};
+  std::string message = "Permission denial: " + permission;
+  if (message_index < n && args[message_index].ref != nullptr) {
+    message =
+        reinterpret_cast<VString*>(args[message_index].ref)->ToModifiedUtf8();
+  }
+  ThrowSecurityException(state, message);
+  *ok = false;
+  return Value{};
+}
+
+}  // namespace
+
+Value CtxCheckSelfPermission(VMState& state, VObject*, const Value* args,
+                             size_t n, bool* ok) {
+  return CheckPermission(state, args, n, ok);
+}
+
+Value CtxCheckCallingOrSelfPermission(VMState& state, VObject*,
+                                      const Value* args, size_t n, bool* ok) {
+  return CheckPermission(state, args, n, ok);
+}
+
+Value CtxCheckCallingPermission(VMState& state, VObject*, const Value* args,
+                                size_t n, bool* ok) {
+  return CheckPermission(state, args, n, ok);
+}
+
+Value CtxCheckPermission(VMState& state, VObject*, const Value* args,
+                         size_t n, bool* ok) {
+  return CheckPermissionForIdentity(state, args, n, ok);
+}
+
+Value CtxEnforceCallingOrSelfPermission(VMState& state, VObject*,
+                                        const Value* args, size_t n, bool* ok) {
+  return EnforcePermission(state, args, n, 1, false, ok);
+}
+
+Value CtxEnforcePermission(VMState& state, VObject*, const Value* args,
+                           size_t n, bool* ok) {
+  return EnforcePermission(state, args, n, 3, true, ok);
+}
+
+Value CtxRevokeSelfPermissionOnKill(VMState& state, VObject*,
+                                    const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  std::string permission;
+  if (!PermissionArgument(state, args, n, &permission)) {
+    *ok = false;
+    return Value{};
+  }
+  ScheduleContextPermissionRevocation(permission);
+  return Value{};
+}
+
+Value CtxRevokeSelfPermissionsOnKill(VMState& state, VObject*,
+                                     const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    ThrowNullPointerException(state, "permissions == null");
+    *ok = false;
+    return Value{};
+  }
+  Value array_value{};
+  if (!InvokeVirtualNamed(state,
+                          reinterpret_cast<VObject*>(args[0].ref), "toArray",
+                          {}, "[Ljava/lang/Object;", nullptr, 0,
+                          &array_value) ||
+      array_value.ref == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  VArray* permissions = reinterpret_cast<VArray*>(array_value.ref);
+  for (int32_t index = 0; index < permissions->length; ++index) {
+    ObjHeader* element = nullptr;
+    std::memcpy(&element,
+                permissions->data() + static_cast<size_t>(index) * sizeof(element),
+                sizeof(element));
+    if (element == nullptr) {
+      ThrowNullPointerException(state, "permission == null");
+      *ok = false;
+      return Value{};
+    }
+    ScheduleContextPermissionRevocation(
+        reinterpret_cast<VString*>(element)->ToModifiedUtf8());
+  }
+  return Value{};
 }
 
 // getApplicationContext：mBase 链上首个非空 mApplicationContext，否则 self。

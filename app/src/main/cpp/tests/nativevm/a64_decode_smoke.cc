@@ -471,18 +471,28 @@ int main() {
                              }),
                 "native TPIDR_EL0 round-trip fixture written");
   const uint64_t tpidr_instructions_before = A64JitInstructionCount();
+  SetA64JitEnabled(true);
   uint64_t host_tpidr_before = 0;
   asm volatile("mrs %0, tpidr_el0" : "=r"(host_tpidr_before));
-  SetA64JitEnabled(true);
   A64CallResult native_tpidr =
       cpu.Call(native_tpidr_base, {0x1122334455667788ULL});
-  SetA64JitEnabled(false);
   uint64_t host_tpidr_after = 0;
   asm volatile("mrs %0, tpidr_el0" : "=r"(host_tpidr_after));
-  pass &= Check(native_tpidr.ok &&
-                    native_tpidr.value == 0x1122334455667788ULL &&
-                    host_tpidr_after == host_tpidr_before &&
-                    A64JitInstructionCount() - tpidr_instructions_before == 3,
+  SetA64JitEnabled(false);
+  const bool tpidr_ok =
+      native_tpidr.ok && native_tpidr.value == 0x1122334455667788ULL &&
+      host_tpidr_after == host_tpidr_before &&
+      A64JitInstructionCount() - tpidr_instructions_before == 3;
+  if (!tpidr_ok) {
+    std::cerr << "TPIDR ok=" << native_tpidr.ok
+              << " value=0x" << std::hex << native_tpidr.value
+              << " host_before=0x" << host_tpidr_before
+              << " host_after=0x" << host_tpidr_after
+              << " instructions=" << std::dec
+              << (A64JitInstructionCount() - tpidr_instructions_before)
+              << " error=" << native_tpidr.error << "\n";
+  }
+  pass &= Check(tpidr_ok,
                 "JIT round-trips Guest TPIDR_EL0 without touching host TLS");
 
   const uintptr_t native_fault_base = base + 0x540;

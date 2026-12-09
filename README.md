@@ -26,6 +26,12 @@ ART 源码仅用于语义对照，不参与构建。
 [`docs/runtime-capability-completion.md`](docs/runtime-capability-completion.md)。
 共享父进程的多 App task、Guest VM PID/UID 身份和状态隔离见
 [`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md)。
+`runtime-libs` 与 native 的职责边界及剩余拆分项见
+[`docs/lib-boundary-audit.md`](docs/lib-boundary-audit.md)。
+
+快速导航：[当前状态](#当前状态) · [构建](#构建) · [运行](#运行) ·
+[MCP 自动化](#mcp-自动化) · [测试](#测试) · [故障排查](#故障排查) ·
+[已知边界](#已知边界)
 
 ## 当前状态
 
@@ -147,10 +153,13 @@ IntentFilter、Fragment/Window/Inflater 和 draw 命令 side table 由
 从桌面应用网格切回。宿主始终只维护一个 `MainActivity` 和一个前台显示槽。
 各 App 使用独立 Heap、ClassLoader、VMState、帧队列和输入队列。Guest 的
 `Process.myPid()/myUid()`、`Os.getpid()/getppid()/getuid()`、native
-`getpid()/getppid()/getuid()` 和 `/proc/self/status` 使用 VM 身份；A/B 的父 PID
-都是 VM init `10000`，UID 分别分配。Android `ps`、宿主侧 `/proc/<PID>` 和宿主
-`::getpid()` 看到的仍是同一个真实父进程。VM PID/UID 不暴露宿主身份，也不代表
-独立 OS 进程或文件权限隔离。完整说明见
+`getpid()/getppid()/getuid()/fork()/waitpid()/kill()/tgkill()`、
+`getpgrp()/getpgid()/setpgid()` 以及 `/proc/self/{status,stat,fd}` 使用 VM 身份；
+逻辑子 PID/PGID 只在创建它的 AppProcess 内映射，group signal/wait 不会落到
+宿主机或其他 Guest App。A/B 的父 PID 都是 VM init `10000`，UID 分别分配。
+Android `ps`、宿主侧 `/proc/<PID>` 和宿主 `::getpid()` 看到的仍是同一个真实
+父进程。VM PID/UID/PGID 不暴露宿主身份，也不代表独立 OS 进程或文件权限隔离。
+完整说明见
 [`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md)。
 
 ## 仓库结构
@@ -174,6 +183,11 @@ IntentFilter、Fragment/Window/Inflater 和 draw 命令 side table 由
 | `app/src/main/cpp/binder/` | Guest Binder |
 | `app/src/main/cpp/framework/` | 生命周期、measure/layout/draw/present |
 | `app/src/main/cpp/bridge/` | UI、输入和宿主能力桥 |
+| `app/src/main/cpp/runtime_session/` | App task、会话、窗口、呈现状态和输入/frame 所有权 |
+| `app/src/main/cpp/hostbridge/` | 通知、Toast、Popup、Sensor 和 UI host 桥接实现 |
+| `app/src/main/cpp/model/` | VM、对象和会话共享的轻量数据模型 |
+| `app/src/main/cpp/render_contract/` | draw command、RenderOutput 和渲染端口 |
+| `app/src/main/cpp/vm/` | 当前 VM state 和会话所有者 |
 | `app/src/main/java/com/dexvm/host/` | Activity、MCP、View 物化和平台 bridge |
 | `runtime-libs/` | Guest boot classpath Java 源码，构建为 `runtime.dex` |
 | `target-app/` | 独立语义与 UI 测试 APK |
@@ -182,14 +196,31 @@ IntentFilter、Fragment/Window/Inflater 和 draw 命令 side table 由
 
 ## 构建
 
+版本基线：
+
+- Host `:app`：`compileSdk/targetSdk 35`，`minSdk 31`
+- 测试 APK `:target-app`：`compileSdk/targetSdk 37`，`minSdk 26`
+- ABI：`arm64-v8a`、`x86_64`
+- JDK 17 或更新版本；当前验证使用 Android Studio JBR 25
+- CMake 3.22.1
+- Android NDK 与 Platform Tools；`nativevm` 测试同时使用 NDK host linker 构建
+  fixture
+- macOS；主机侧 C++ 测试脚本使用 `xcrun clang++`
+
 环境要求：
 
 - macOS
 - Android Studio
-- Android SDK 35
+- Android SDK Platform 35 和 37
 - Android SDK Platform Tools
 - 可用的 Android NDK/CMake 配置
-- Android Studio 自带 JDK，或兼容的 JDK
+- JDK 17 或更新版本
+
+先创建本地 SDK 配置。`local.properties` 已被 Git 忽略，不应提交：
+
+```properties
+sdk.dir=/absolute/path/to/Android/sdk
+```
 
 构建宿主和测试 APK：
 
@@ -205,6 +236,9 @@ app/build/outputs/apk/debug/app-debug.apk
 target-app/build/outputs/apk/debug/target-app-debug.apk
 ```
 
+`runtime-libs` 的 `runtime.dex` 由 Gradle 生成并自动放入宿主 assets；不要在
+`app/src/main/assets/` 手工维护副本。首次构建会下载 Gradle、AGP 和依赖。
+
 运行 Android Lint：
 
 ```bash
@@ -213,6 +247,9 @@ JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' \
 ```
 
 ## 运行
+
+下面的命令以本地 AVD `NestSpace_API_36_16G` 为例；也可以连接任意满足
+`minSdk 31` 且 ABI 受支持的设备。
 
 启动本地非无头模拟器：
 
@@ -230,11 +267,47 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n com.dexvm.host/.MainActivity
 ```
 
+安装后先确认 MCP 服务可用。MCP 随宿主进程启动，若 Activity 刚启动后请求失败，
+等待一到两秒再重试：
+
+```bash
+adb forward tcp:18765 tcp:18765
+curl -fsS http://127.0.0.1:18765/health
+```
+
+健康响应形如：
+
+```json
+{"ok":true,"server":"android-vm","bind_address":"0.0.0.0","port":18765,"mcp":"/mcp"}
+```
+
+在宿主桌面点击 `+` 可从系统文件选择器导入 APK。该路径同样会把文件交给设备内
+MCP 的 `/upload` 和 `install_app` 完成安装，不会绕过 APK catalog。
+
+## MCP 自动化
+
 Debug 宿主在设备内提供 MCP HTTP 服务，端口为 `18765`：
 
 ```bash
 adb forward tcp:18765 tcp:18765
 ```
+
+MCP endpoint 为 `http://127.0.0.1:18765/mcp`。支持 MCP 的客户端可直接使用
+[`mcp.example.json`](mcp.example.json)：
+
+```json
+{
+  "mcpServers": {
+    "android-vm": {
+      "url": "http://127.0.0.1:18765/mcp"
+    }
+  }
+}
+```
+
+APK 导入分两步：先上传临时文件，再调用 `install_app`。上传结果中的
+`upload_id` 是一次性的安装令牌；当前上限为 512 MiB，未安装的上传会在一小时后
+清理。
 
 上传测试 APK：
 
@@ -244,7 +317,38 @@ curl -X POST \
   'http://127.0.0.1:18765/upload?filename=target-app-debug.apk'
 ```
 
-上传响应中的 `upload_id` 可用于 `install_app`。主要 MCP 工具：
+把响应中的 `upload_id` 填入安装请求：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "install_app",
+    "arguments": {
+      "upload_id": "<upload_id>",
+      "replace": true,
+      "launch": false
+    }
+  }
+}
+```
+
+直接使用 HTTP 时可发送该 JSON：
+
+```bash
+curl -fsS -X POST \
+  -H 'Content-Type: application/json' \
+  --data-binary @request.json \
+  http://127.0.0.1:18765/mcp
+```
+
+也可以将 APK 字节作为 `apk_base64` 直接传给 `install_app`。常规 MCP 客户端会
+自动完成 `initialize`、`tools/list` 和工具调用；自建 HTTP 客户端若依赖标准
+握手，应先发送 `initialize` 并保留响应中的 `Mcp-Session-Id`。
+
+主要 MCP 工具：
 
 ```text
 device_status
@@ -269,7 +373,7 @@ wait_for_ui
 bug_report
 ```
 
-例如启动已安装应用并等待首帧：
+例如启动已安装应用并等待首个可物化 UI：
 
 ```json
 {
@@ -287,7 +391,16 @@ bug_report
 }
 ```
 
+`tools/call` 的业务失败通过 `result.isError: true` 返回；JSON-RPC 协议错误则通过
+顶层 `error` 返回。安装成功只代表 APK 进入 catalog，是否完成 Guest 生命周期
+和首帧应以 `launch_app` 或 `wait_for_ui` 的结果为准。
+
 ## 测试
+
+主机侧测试覆盖 DEX、VM、JNI、native machine、UI bridge 协议和架构边界，不依赖
+Android 设备。设备测试默认使用 `emulator-5554`；脚本会安装宿主，部分端到端
+脚本还会执行 `pm clear com.dexvm.host`，从而清空已导入 APK、设置和会话数据。
+在保存有本地 catalog 的设备上运行前应先确认这一点。
 
 主机侧核心测试：
 
@@ -318,6 +431,7 @@ UI、render 和 runtime class 覆盖：
 UI_BRIDGE_DEVICE=emulator-5554 ./tools/ui_bridge_tests.sh
 ./tools/render_tests.sh
 ./tools/runtime_coverage_tests.sh
+./tools/architecture_boundaries.sh
 ```
 
 设备导入 APK 完整回归：
@@ -331,6 +445,28 @@ IMPORTED_APK_DEVICE=emulator-5554 ./tools/imported_apk_tests.sh
 ```text
 IMPORTED APK TEST PASS
 ```
+
+能力完成度探针默认允许记录已知 `GAP`，但任何意外 `FAIL` 都会使测试失败：
+
+```bash
+COMPLETION_DEVICE=emulator-5554 ./tools/runtime_completion_tests.sh
+```
+
+发布前若要求所有 `GAP` 都已关闭，可设置 `REQUIRE_COMPLETE=1`；在当前已知边界
+仍存在时，这个严格门槛预计会失败。报告写入
+`build/reports/runtime-completion/latest.log`。
+
+脚本使用的常用环境变量：
+
+| 变量 | 作用 |
+| --- | --- |
+| `ADB` | 指定 `adb` 可执行文件 |
+| `UI_BRIDGE_DEVICE` | `ui_bridge_tests.sh` 的目标设备 serial |
+| `IMPORTED_APK_DEVICE` | 导入 APK 回归的目标设备 serial |
+| `COMPLETION_DEVICE` | 能力完成度探针的目标设备 serial |
+| `IMPORTED_APK` | 导入回归使用的 APK 路径 |
+| `ANDROID_SDK_ROOT` | `nativevm_tests.sh` 查找 NDK 的 SDK 根目录 |
+| `CXX` | `app_process_manager_tests.sh` 使用的 host C++ 编译器 |
 
 常用日志标签：
 
@@ -371,10 +507,75 @@ DexVmMcp
 - 完整 Service Runtime 状态机
 - 大型第三方 APK 的完整指令、线程、异常和系统服务覆盖
 
+AArch64 JIT 默认启用表示当前已建模指令走 native fast path；未覆盖指令仍回到
+解释器或有显式边界，因此不等于完整 AArch64 JIT 或完整 ISA 已闭环。
+
+多 App 任务共享同一个 Android 父进程。Guest PID/UID 是 VM 投影，不是 Linux PID
+namespace、独立 UID、SELinux 域或文件权限边界；Guest `/proc` 也只投影已支持的
+入口，不是完整 procfs。单 App 的 native fatal fault 仍可能影响同进程内的其他
+Guest task。
+
+Guest VFS 与 syscall 已覆盖常用 FD、mmap、socket、procfs/devfs 投影、
+向量 I/O（`readv/writev` 系列）、`copy_file_range`、`statfs/fstatfs`、
+`sendfile`、`fallocate`/fadvise、`ppoll`、clock/affinity、刷盘和时间戳 API；
+剩余边界主要是真实 SELinux 强制、完整 mount namespace、其余 procfs/devfs
+入口和更完整的 Bionic 兼容面。
+
 这些边界的共同判断方式仍然是：先确认 Android 原生行为，再修复通用运行时语义。
+
+## 故障排查
+
+`NO-JAVA`、找不到 Java runtime，或 Gradle 使用错误 JDK：
+
+```bash
+export JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home'
+"$JAVA_HOME/bin/java" -version
+```
+
+`sdk.dir is missing from local.properties` 或缺少 Android platform：
+
+```properties
+# local.properties
+sdk.dir=/absolute/path/to/Android/sdk
+```
+
+确认 SDK Manager 已安装 Platform 35、Platform 37 和至少一个 NDK。构建 native
+stage 同时需要 CMake 3.22.1。
+
+`MCP server not ready`、`curl: connection refused` 或上传失败：
+
+```bash
+adb devices
+adb forward tcp:18765 tcp:18765
+adb shell am start -n com.dexvm.host/.MainActivity
+curl -i http://127.0.0.1:18765/health
+adb logcat -s DexVmMcp DexVmHostApp DexVmExam
+```
+
+设备测试提示 serial 不匹配时，查看 `adb devices` 并设置对应环境变量，例如
+`UI_BRIDGE_DEVICE=192.168.1.20:5555`。不要依赖脚本默认的
+`emulator-5554`。
+
+已安装应用存在但启动后没有首帧时，先读取 VM 进度和 UI bridge 日志，再判断是
+APK 能力缺口、宿主物化问题还是环境问题：
+
+```bash
+adb logcat -s DexVmProgress DexVmOpen DexVmUiBridge DexVmViewSemantics
+```
+
+设备诊断和完整回归会留下运行 data；需要干净测试时使用 `pm clear` 或卸载重装，
+并在执行前确认不会丢失需要保留的本地 APK。
 
 ## 文档约定
 
 本文件是项目总览；专题设计见 `docs/` 下对应文档。实现细节以源码、测试脚本和
 MCP tool schema 为准。
+
+| 文档 | 内容 |
+| --- | --- |
+| [`docs/architecture-refactor-baseline.md`](docs/architecture-refactor-baseline.md) | 架构职责、重构基线、验证记录和已知架构差异 |
+| [`docs/runtime-capability-completion.md`](docs/runtime-capability-completion.md) | AArch64、Bionic、JNI、UI、Service 和大型 APK 能力矩阵 |
+| [`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md) | 多 App task、共享父进程和 Guest PID/UID 映射 |
+| [`docs/lib-boundary-audit.md`](docs/lib-boundary-audit.md) | `runtime-libs` 与 native 的边界及剩余拆分项 |
+
 第三方 ART 参考快照和 OpenJDK 法律声明保留各自原始说明，不属于项目文档。

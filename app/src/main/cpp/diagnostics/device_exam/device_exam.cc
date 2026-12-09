@@ -1429,6 +1429,28 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   // Context 文件/存储面数据根（AOSP app data dir 语义；设备考语境 = 宿主 app
   // files 目录投影，与 ApplicationInfo.dataDir 同一落点——路径自洽）。
   dexvm::runtime::SetContextDataDir(data_dir);
+  dexvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
+  dexvm::runtime::SetContextPackageName(mi.package_name);
+  std::vector<uint8_t> context_certificate;
+  std::string certificate_error;
+  if (ExtractApkSigningCert(source_dir, &context_certificate,
+                            &certificate_error)) {
+    dexvm::runtime::SetContextSigningCertificate(std::string(
+        context_certificate.begin(), context_certificate.end()));
+  } else {
+    dexvm::runtime::SetContextSigningCertificate({});
+  }
+  for (const auto& permission : mi.requested_permission_entries) {
+    dexvm::runtime::SetContextPermissionMaxSdk(permission.name,
+                                                permission.max_sdk);
+  }
+  for (const auto& permission : mi.permissions) {
+    dexvm::runtime::RegisterContextPermissionDefinition(
+        mi.package_name, permission.name, permission.protection_level,
+        std::string(context_certificate.begin(), context_certificate.end()));
+  }
+  added->push_back("manifest requested permissions = " +
+                   std::to_string(mi.requested_permissions.size()));
   added->push_back("value Context data dir = " + data_dir);
   // 主题面：<application android:theme> 优先，其次 launcher Activity 的 theme
   {
@@ -2127,13 +2149,22 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
                      std::to_string(mtime_ms));
   }
   {
-    // PackageInfo.requestedPermissions = 空 String[]（非 null：未带
-    // GET_PERMISSIONS 位时 AOSP 为 null，但调用方常直接遍历——空表两条路径
-    // 语义等价且不 NPE）。
+    // PackageInfo.requestedPermissions = manifest 声明序快照。
     VClass* str_cls = linker->FindClass("Ljava/lang/String;");
     VClass* arr_cls = str_cls != nullptr ? linker->FindArrayClass(str_cls) : nullptr;
-    VArray* arr = arr_cls != nullptr ? linker->AllocArray(arr_cls, 0) : nullptr;
+    VArray* arr =
+        arr_cls != nullptr
+            ? linker->AllocArray(
+                  arr_cls, static_cast<int32_t>(mi.requested_permissions.size()))
+            : nullptr;
     if (arr != nullptr) {
+      for (size_t index = 0; index < mi.requested_permissions.size(); ++index) {
+        const std::string& permission = mi.requested_permissions[index];
+        VString* string = linker->AllocString(
+            std::u16string(permission.begin(), permission.end()));
+        ObjHeader* ref = reinterpret_cast<ObjHeader*>(string);
+        std::memcpy(arr->data() + index * sizeof(ref), &ref, sizeof(ref));
+      }
       SetRef(ctx->package_info, 40, reinterpret_cast<ObjHeader*>(arr));
     }
   }
@@ -3548,6 +3579,11 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     ProgressAppend("boot: " + runtime_dex);
     // ---- Manifest（考卷身份核对 = 测试数据断言，非壳适配）----
     const dexvm::apk::ManifestInfo& mi = sessions.back()->manifest();
+    if (auto app_process = dexvm::session::CurrentAppProcess()) {
+      dexvm::runtime::SetContextProcessIdentity(
+          static_cast<uint32_t>(app_process->native_pid),
+          static_cast<uint32_t>(app_process->native_uid));
+    }
     LifecycleConfig cfg = ConfigFromManifest(mi);
     bool identity_ok = cfg.application_class == "com.zhihu.android.app.ZhihuApplication";
 

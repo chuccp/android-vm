@@ -241,6 +241,119 @@ int main(int argc, char** argv) {
   // ---- 1) grantUri 投影（session 解析面）----
   const ManifestInfo& mi = app_session->manifest();
   CHECK(mi.package_name == "com.dexvm.rtest", "manifest package_name");
+  CHECK(mi.requested_permissions.size() == 6 &&
+            mi.requested_permissions[0] == "android.permission.INTERNET" &&
+            mi.requested_permissions[1] == "com.dexvm.rtest.TEST_PERMISSION" &&
+            mi.requested_permissions[2] == "android.permission.INSTALL_PACKAGES" &&
+            mi.requested_permissions[3] == "android.permission.BLUETOOTH" &&
+            mi.requested_permissions[4] ==
+                "com.dexvm.other.SIGNATURE_PERMISSION" &&
+            mi.requested_permissions[5] ==
+                "com.dexvm.samecert.SIGNATURE_PERMISSION",
+        "manifest uses-permission declaration order");
+  CHECK(mi.requested_permission_entries.size() == 6 &&
+            mi.requested_permission_entries[3].name ==
+                "android.permission.BLUETOOTH" &&
+            mi.requested_permission_entries[3].max_sdk == 30,
+        "manifest uses-permission maxSdkVersion metadata");
+  CHECK(mi.permissions.size() == 1 &&
+            mi.permissions[0].name == "com.dexvm.rtest.TEST_PERMISSION" &&
+            mi.permissions[0].protection_level == "signature",
+        "manifest custom permission protectionLevel");
+  dexvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
+  dexvm::runtime::SetContextPackageName(mi.package_name);
+  dexvm::runtime::SetContextSigningCertificate("cert-A");
+  for (const auto& permission : mi.requested_permission_entries) {
+    dexvm::runtime::SetContextPermissionMaxSdk(permission.name,
+                                               permission.max_sdk);
+  }
+  dexvm::runtime::RegisterContextPermissionDefinition(
+      mi.package_name, "com.dexvm.rtest.TEST_PERMISSION", "signature",
+      "cert-A");
+  dexvm::runtime::RegisterContextPermissionDefinition(
+      "com.dexvm.other", "com.dexvm.other.SIGNATURE_PERMISSION", "signature",
+      {});
+  dexvm::runtime::RegisterContextPermissionDefinition(
+      "com.dexvm.samecert", "com.dexvm.samecert.SIGNATURE_PERMISSION",
+      "signature", "cert-A");
+  dexvm::runtime::SetContextProcessIdentity(10001, 20001);
+  CHECK(dexvm::runtime::ContextHasPermission("android.permission.INTERNET") &&
+            dexvm::runtime::ContextHasPermission(
+                "com.dexvm.rtest.TEST_PERMISSION") &&
+            !dexvm::runtime::ContextHasPermission(
+                "android.permission.INSTALL_PACKAGES") &&
+            !dexvm::runtime::ContextHasPermission(
+                "android.permission.BLUETOOTH") &&
+            !dexvm::runtime::ContextHasPermission(
+                "com.dexvm.other.SIGNATURE_PERMISSION") &&
+            dexvm::runtime::ContextHasPermission(
+                "com.dexvm.samecert.SIGNATURE_PERMISSION") &&
+            !dexvm::runtime::ContextHasPermission("android.permission.CAMERA"),
+        "Context permission snapshot applies manifest and signature policy");
+  {
+    VClass* context_cls = linker.FindClass("Landroid/content/Context;");
+    VObject* context = context_cls != nullptr ? linker.AllocObject(context_cls)
+                                              : nullptr;
+    Value args[3] = {};
+    args[0].ref = reinterpret_cast<ObjHeader*>(
+        linker.AllocString(u"android.permission.INTERNET"));
+    Value granted{};
+    CHECK(context != nullptr &&
+              CallVirtual(state, context, "checkSelfPermission",
+                          {"Ljava/lang/String;"}, "I", args, 1, &granted) &&
+              granted.i == 0,
+          "Context.checkSelfPermission grants a requested permission");
+    args[0].ref = reinterpret_cast<ObjHeader*>(
+        linker.AllocString(u"android.permission.CAMERA"));
+    Value denied{};
+    CHECK(context != nullptr &&
+              CallVirtual(state, context, "checkSelfPermission",
+                          {"Ljava/lang/String;"}, "I", args, 1, &denied) &&
+              denied.i == -1,
+          "Context.checkSelfPermission denies an undeclared permission");
+    args[0].ref = reinterpret_cast<ObjHeader*>(
+        linker.AllocString(u"android.permission.INTERNET"));
+    args[1].i = 10001;
+    args[2].i = 20001;
+    Value same_identity{};
+    CHECK(context != nullptr &&
+              CallVirtual(state, context, "checkPermission",
+                          {"Ljava/lang/String;", "I", "I"}, "I", args, 3,
+                          &same_identity) &&
+              same_identity.i == 0,
+          "Context.checkPermission accepts the current Guest pid/uid");
+    args[2].i = 20002;
+    Value other_uid{};
+    CHECK(context != nullptr &&
+              CallVirtual(state, context, "checkPermission",
+                          {"Ljava/lang/String;", "I", "I"}, "I", args, 3,
+                          &other_uid) &&
+              other_uid.i == -1,
+          "Context.checkPermission rejects another Guest uid");
+    args[0].ref = reinterpret_cast<ObjHeader*>(
+        linker.AllocString(u"android.permission.INTERNET"));
+    Value revoked{};
+    CHECK(context != nullptr &&
+              CallVirtual(state, context, "revokeSelfPermissionOnKill",
+                          {"Ljava/lang/String;"}, "V", args, 1, &revoked),
+          "Context.revokeSelfPermissionOnKill schedules revocation");
+    Value still_granted{};
+    CHECK(CallVirtual(state, context, "checkSelfPermission",
+                      {"Ljava/lang/String;"}, "I", args, 1, &still_granted) &&
+              still_granted.i == 0,
+          "scheduled revocation remains granted before process exit");
+    dexvm::runtime::ApplyPendingContextPermissionRevocations();
+    Value after_exit{};
+    CHECK(CallVirtual(state, context, "checkSelfPermission",
+                      {"Ljava/lang/String;"}, "I", args, 1, &after_exit) &&
+              after_exit.i == -1,
+          "scheduled revocation applies on process release");
+    dexvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
+    for (const auto& permission : mi.requested_permission_entries) {
+      dexvm::runtime::SetContextPermissionMaxSdk(permission.name,
+                                                 permission.max_sdk);
+    }
+  }
   CHECK(mi.providers.size() == 2, "manifest provider count == 2");
   if (mi.providers.size() == 2) {
     const ProviderEntry& pp = mi.providers[0];  // 声明序：Paths/Plain

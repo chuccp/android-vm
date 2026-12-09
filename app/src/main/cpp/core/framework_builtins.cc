@@ -75,8 +75,10 @@ inline void glReadPixels(int, int, int, int, GLenum, GLenum, void*) {}
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <new>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -100,6 +102,49 @@ inline void glReadPixels(int, int, int, int, GLenum, GLenum, void*) {}
 
 namespace dexvm::runtime {
 using namespace object_access;
+
+thread_local std::set<std::string> g_ctx_granted_permissions;
+thread_local std::set<std::string> g_ctx_pending_permission_revocations;
+thread_local std::map<std::string, uint32_t> g_ctx_permission_max_sdk;
+thread_local std::string g_ctx_package_name;
+thread_local std::string g_ctx_signing_certificate;
+struct ContextPermissionDefinition {
+  std::string owner_package;
+  std::string protection_level;
+  std::string owner_certificate;
+};
+std::mutex g_ctx_permission_definitions_mutex;
+std::map<std::string, ContextPermissionDefinition>
+    g_ctx_permission_definitions;
+thread_local uint32_t g_ctx_process_pid = 0;
+thread_local uint32_t g_ctx_process_uid = 0;
+
+namespace {
+
+bool IsPlatformSignaturePermission(const std::string& permission) {
+  if (permission.rfind("android.permission.BIND_", 0) == 0) return true;
+  static constexpr const char* kSignaturePermissions[] = {
+      "android.permission.ACCESS_SURFACE_FLINGER",
+      "android.permission.CHANGE_COMPONENT_ENABLED_STATE",
+      "android.permission.DELETE_PACKAGES",
+      "android.permission.GRANT_RUNTIME_PERMISSIONS",
+      "android.permission.INSTALL_PACKAGES",
+      "android.permission.INTERACT_ACROSS_USERS",
+      "android.permission.INTERACT_ACROSS_USERS_FULL",
+      "android.permission.MANAGE_APP_OPS_MODES",
+      "android.permission.MANAGE_USERS",
+      "android.permission.MOUNT_UNMOUNT_FILESYSTEMS",
+      "android.permission.READ_LOGS",
+      "android.permission.REVOKE_RUNTIME_PERMISSIONS",
+      "android.permission.SET_ACTIVITY_WATCHER",
+      "android.permission.WRITE_SECURE_SETTINGS",
+  };
+  return std::find(std::begin(kSignaturePermissions),
+                   std::end(kSignaturePermissions),
+                   permission) != std::end(kSignaturePermissions);
+}
+
+}  // namespace
 
 namespace {
 constexpr const char* kEglNativeField = "mNativeObject";
@@ -1318,6 +1363,89 @@ Value VmServiceIsForeground(VMState& state, VObject*, const Value* args, size_t 
 }  // namespace
 void SetContextDataDir(const std::string& dir) { g_ctx_data_dir = dir; }
 std::string GetContextDataDir() { return CtxDataRoot(); }
+void SetContextGrantedPermissions(
+    const std::vector<std::string>& permissions) {
+  g_ctx_granted_permissions.clear();
+  g_ctx_pending_permission_revocations.clear();
+  g_ctx_permission_max_sdk.clear();
+  g_ctx_granted_permissions.insert(permissions.begin(), permissions.end());
+}
+void SetContextPermissionMaxSdk(const std::string& permission,
+                                uint32_t max_sdk) {
+  if (max_sdk != 0) {
+    g_ctx_permission_max_sdk[permission] = max_sdk;
+  }
+}
+bool ContextHasPermission(const std::string& permission) {
+  if (permission.empty() ||
+      IsPlatformSignaturePermission(permission) ||
+      g_ctx_granted_permissions.find(permission) ==
+          g_ctx_granted_permissions.end()) {
+    return false;
+  }
+  auto max_sdk = g_ctx_permission_max_sdk.find(permission);
+  if (max_sdk != g_ctx_permission_max_sdk.end() &&
+      max_sdk->second < 37) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_permission_definitions_mutex);
+    auto definition = g_ctx_permission_definitions.find(permission);
+    if (definition != g_ctx_permission_definitions.end()) {
+      const std::string& level = definition->second.protection_level;
+      if ((level == "signature" || level == "signatureOrSystem") &&
+          definition->second.owner_package != g_ctx_package_name &&
+          (definition->second.owner_certificate.empty() ||
+           g_ctx_signing_certificate.empty() ||
+           definition->second.owner_certificate !=
+               g_ctx_signing_certificate)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+void SetContextPackageName(const std::string& package_name) {
+  g_ctx_package_name = package_name;
+}
+void SetContextSigningCertificate(std::string certificate) {
+  g_ctx_signing_certificate = std::move(certificate);
+}
+void RegisterContextPermissionDefinition(const std::string& owner_package,
+                                         const std::string& permission,
+                                         const std::string& protection_level,
+                                         std::string owner_certificate) {
+  if (permission.empty()) return;
+  std::lock_guard<std::mutex> lock(g_ctx_permission_definitions_mutex);
+  g_ctx_permission_definitions[permission] =
+      ContextPermissionDefinition{owner_package, protection_level,
+                                  std::move(owner_certificate)};
+}
+void SetContextProcessIdentity(uint32_t pid, uint32_t uid) {
+  g_ctx_process_pid = pid;
+  g_ctx_process_uid = uid;
+}
+bool ContextPermissionAllows(const std::string& permission, uint32_t pid,
+                             uint32_t uid) {
+  if (g_ctx_process_pid != 0 && pid != 0 && pid != g_ctx_process_pid) {
+    return false;
+  }
+  if (g_ctx_process_uid != 0 && uid != 0 && uid != g_ctx_process_uid) {
+    return false;
+  }
+  return ContextHasPermission(permission);
+}
+void ScheduleContextPermissionRevocation(const std::string& permission) {
+  if (ContextHasPermission(permission)) {
+    g_ctx_pending_permission_revocations.insert(permission);
+  }
+}
+void ApplyPendingContextPermissionRevocations() {
+  for (const std::string& permission : g_ctx_pending_permission_revocations) {
+    g_ctx_granted_permissions.erase(permission);
+  }
+  g_ctx_pending_permission_revocations.clear();
+}
 void SetContextExternalRoot(const std::string& root) { g_ctx_external_root = root; }
 std::string GetContextExternalRoot() { return CtxExternalRoot(); }
 void SetContextPackageManager(VObject* pm) { g_context_pm = pm; }
@@ -3867,15 +3995,26 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(ctx, "getMainExecutor", {}, "Ljava/util/concurrent/Executor;", pub,
                        ReturnNull);
     AddIntrinsicMethod(ctx, "checkSelfPermission", {"Ljava/lang/String;"}, "I", pub,
-                       ReturnZeroInt);  // PERMISSION_GRANTED
+                       CtxCheckSelfPermission);
     AddIntrinsicMethod(ctx, "checkCallingOrSelfPermission", {"Ljava/lang/String;"}, "I", pub,
-                       ReturnZeroInt);
+                       CtxCheckCallingOrSelfPermission);
     AddIntrinsicMethod(ctx, "checkCallingPermission", {"Ljava/lang/String;"}, "I", pub,
-                       ReturnZeroInt);
+                       CtxCheckCallingPermission);
+    AddIntrinsicMethod(ctx, "checkPermission",
+                       {"Ljava/lang/String;", "I", "I"}, "I", pub,
+                       CtxCheckPermission);
     AddIntrinsicMethod(ctx, "enforceCallingOrSelfPermission",
-                       {"Ljava/lang/String;", "Ljava/lang/String;"}, "V", pub, NoOp);
+                       {"Ljava/lang/String;", "Ljava/lang/String;"}, "V", pub,
+                       CtxEnforceCallingOrSelfPermission);
     AddIntrinsicMethod(ctx, "enforcePermission",
-                       {"Ljava/lang/String;", "I", "I", "Ljava/lang/String;"}, "V", pub, NoOp);
+                       {"Ljava/lang/String;", "I", "I", "Ljava/lang/String;"}, "V",
+                       pub, CtxEnforcePermission);
+    AddIntrinsicMethod(ctx, "revokeSelfPermissionOnKill",
+                       {"Ljava/lang/String;"}, "V", pub,
+                       CtxRevokeSelfPermissionOnKill);
+    AddIntrinsicMethod(ctx, "revokeSelfPermissionsOnKill",
+                       {"Ljava/util/Collection;"}, "V", pub,
+                       CtxRevokeSelfPermissionsOnKill);
     AddIntrinsicMethod(ctx, "getObbDir", {}, "Ljava/io/File;", pub, CtxGetCacheDir);
     AddIntrinsicMethod(ctx, "getExternalMediaDirs", {}, "[Ljava/io/File;", pub,
                        CtxGetExternalMediaDirs);

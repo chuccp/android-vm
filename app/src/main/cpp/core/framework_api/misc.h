@@ -87,6 +87,21 @@ Value SCSleep(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 Value SCUptimeMillis(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 void SetContextApplicationInfo(VObject* app_info);
 void SetContextDataDir(const std::string& dir);
+void SetContextGrantedPermissions(const std::vector<std::string>& permissions);
+void SetContextPermissionMaxSdk(const std::string& permission,
+                                uint32_t max_sdk);
+void SetContextPackageName(const std::string& package_name);
+void SetContextSigningCertificate(std::string certificate);
+void RegisterContextPermissionDefinition(const std::string& owner_package,
+                                         const std::string& permission,
+                                         const std::string& protection_level,
+                                         std::string owner_certificate);
+bool ContextHasPermission(const std::string& permission);
+void SetContextProcessIdentity(uint32_t pid, uint32_t uid);
+bool ContextPermissionAllows(const std::string& permission, uint32_t pid,
+                             uint32_t uid);
+void ScheduleContextPermissionRevocation(const std::string& permission);
+void ApplyPendingContextPermissionRevocations();
 void SetContextExternalRoot(const std::string& root);
 void SetContextPackageManager(VObject* pm);
 void SetContextResources(VObject* resources);

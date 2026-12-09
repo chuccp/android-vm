@@ -87,6 +87,8 @@ int main(int argc, char** argv) {
   uint64_t setname_token = 0;
   uint64_t getname_token = 0;
   uint64_t syscall_token = 0;
+  uint64_t tgkill_token = 0;
+  uint64_t kill_token = 0;
   pass &= Check(runtime.FindExternalSymbol("pthread_create", &create_token) &&
                     runtime.FindExternalSymbol("pthread_join", &join_token) &&
                     runtime.FindExternalSymbol("__pthread_cleanup_push",
@@ -110,7 +112,9 @@ int main(int argc, char** argv) {
                                                &setname_token) &&
                     runtime.FindExternalSymbol("pthread_getname_np",
                                                &getname_token) &&
-                    runtime.FindExternalSymbol("syscall", &syscall_token),
+                    runtime.FindExternalSymbol("syscall", &syscall_token) &&
+                    runtime.FindExternalSymbol("tgkill", &tgkill_token) &&
+                    runtime.FindExternalSymbol("kill", &kill_token),
                 "pthread lifecycle external tokens found");
   const uint64_t arena = runtime.AllocateGuestMemory(0x2000, 16, &error);
   pass &= Check(arena != 0, arena == 0 ? error : "guest synthetic arena allocated");
@@ -205,6 +209,54 @@ int main(int argc, char** argv) {
   pass &= Check(runtime.BindJavaThreadPeer(tid, 0x4a415641u, &error) &&
                     runtime.FindJavaThreadPeer(tid) == 0x4a415641u,
                 "Guest pthread identity binds its Java Thread peer");
+  NativeCallResult worker_tid_result =
+      runtime.CallAddress(gettid_token, {tid});
+  const uint32_t worker_tid =
+      static_cast<uint32_t>(worker_tid_result.value);
+  NativeCallResult valid_tgkill =
+      runtime.CallAddress(
+          tgkill_token,
+          {static_cast<uint64_t>(::getpid()), worker_tid, 0});
+  NativeCallResult wrong_process =
+      runtime.CallAddress(tgkill_token,
+                          {static_cast<uint64_t>(::getpid()) + 1, worker_tid, 0});
+  NativeCallResult invalid_signal =
+      runtime.CallAddress(
+          tgkill_token,
+          {static_cast<uint64_t>(::getpid()), worker_tid, 64});
+  NativeCallResult self_process_signal =
+      runtime.CallAddress(
+          kill_token, {static_cast<uint64_t>(::getpid()), 0});
+  NativeCallResult invalid_process_signal =
+      runtime.CallAddress(
+          kill_token, {static_cast<uint64_t>(::getpid()), 64});
+  if (!worker_tid_result.ok || worker_tid == 0 ||
+      !valid_tgkill.ok || valid_tgkill.value != 0 ||
+      !wrong_process.ok || wrong_process.value != UINT64_MAX ||
+      !invalid_signal.ok || invalid_signal.value != UINT64_MAX ||
+      !self_process_signal.ok || self_process_signal.value != 0 ||
+      !invalid_process_signal.ok ||
+      invalid_process_signal.value != UINT64_MAX) {
+    std::cerr << "signal identity: valid=" << valid_tgkill.value
+              << "/" << valid_tgkill.error
+              << " wrong=" << wrong_process.value << "/"
+              << wrong_process.error
+              << " badsig=" << invalid_signal.value << "/"
+              << invalid_signal.error
+              << " self=" << self_process_signal.value << "/"
+              << self_process_signal.error
+              << " badkill=" << invalid_process_signal.value << "/"
+              << invalid_process_signal.error << "\n";
+  }
+  pass &= Check(worker_tid_result.ok && worker_tid != 0 &&
+                    valid_tgkill.ok && valid_tgkill.value == 0 &&
+                    wrong_process.ok && wrong_process.value == UINT64_MAX &&
+                    invalid_signal.ok && invalid_signal.value == UINT64_MAX &&
+                    self_process_signal.ok &&
+                    self_process_signal.value == 0 &&
+                    invalid_process_signal.ok &&
+                    invalid_process_signal.value == UINT64_MAX,
+                "tgkill validates VM tgid/tid and returns libc errno shape");
 
   NativeCallResult joined = runtime.CallAddress(join_program, {});
   pass &= Check(joined.ok && joined.value == 0,
@@ -335,10 +387,10 @@ int main(int argc, char** argv) {
       std::to_string(::getpid()) + "/status";
   const std::string read_mode = "r";
   uint64_t fopen_token = 0;
-  uint64_t fgets_token = 0;
+  uint64_t fread_token = 0;
   uint64_t fclose_token = 0;
   pass &= Check(runtime.FindExternalSymbol("fopen", &fopen_token) &&
-                    runtime.FindExternalSymbol("fgets", &fgets_token) &&
+                    runtime.FindExternalSymbol("fread", &fread_token) &&
                     runtime.FindExternalSymbol("fclose", &fclose_token),
                 "Guest procfs stdio external tokens found");
   pass &= Check(
@@ -355,10 +407,11 @@ int main(int argc, char** argv) {
   AppendMovWide(&procfs_code, 1, procfs_io + 0x100);
   procfs_code.push_back(0xD63F0200u);  // blr x16
   procfs_code.push_back(0xF9000280u);  // str x0, [x20]
-  AppendMovWide(&procfs_code, 16, fgets_token);
+  AppendMovWide(&procfs_code, 16, fread_token);
   AppendMovWide(&procfs_code, 0, procfs_io + 0x400);
-  AppendMovSmall(&procfs_code, 1, 768);
-  procfs_code.push_back(0xF9400282u);  // ldr x2, [x20]
+  AppendMovSmall(&procfs_code, 1, 1);
+  AppendMovSmall(&procfs_code, 2, 768);
+  procfs_code.push_back(0xF9400283u);  // ldr x3, [x20]
   procfs_code.push_back(0xD63F0200u);  // blr x16
   AppendMovWide(&procfs_code, 17, procfs_io + 0x208);
   procfs_code.push_back(0xF9000220u);  // str x0, [x17]
@@ -381,12 +434,20 @@ int main(int argc, char** argv) {
                     task_file != std::numeric_limits<uint64_t>::max(),
                 task_probe.ok ? "Guest fopen opens its pthread task status"
                               : task_probe.error);
-  char task_status[512] = {};
+  char task_status[768] = {};
   space.Read(procfs_io + 0x400, task_status, sizeof(task_status) - 1);
   const std::string task_status_text(task_status);
   const bool task_status_ok =
       task_probe.ok && task_read != 0 &&
       task_status_text.find("Name:\tmain\n") !=
+          std::string::npos &&
+      task_status_text.find("NSpid:\t" + std::to_string(::getpid())) !=
+          std::string::npos &&
+      task_status_text.find("NSpgid:\t" +
+                            std::to_string(static_cast<uint32_t>(::getpgrp()))) !=
+          std::string::npos &&
+      task_status_text.find("NSsid:\t" +
+                            std::to_string(static_cast<uint32_t>(::getsid(0)))) !=
           std::string::npos;
   if (!task_status_ok) {
     std::cerr << "task status: open=" << task_file

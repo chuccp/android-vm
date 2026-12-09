@@ -1,7 +1,13 @@
 #include <cstdint>
+#include <csignal>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nativevm/guest_native_runtime.h"
@@ -43,14 +49,372 @@ int main() {
   uint64_t procmask_token = 0;
   uint64_t pending_token = 0;
   uint64_t sigwait_token = 0;
+  uint64_t sigwaitinfo_token = 0;
+  uint64_t sigtimedwait_token = 0;
+  uint64_t sigsuspend_token = 0;
   uint64_t setitimer_token = 0;
+  uint64_t fork_token = 0;
+  uint64_t kill_token = 0;
+  uint64_t waitpid_token = 0;
+  uint64_t wait_token = 0;
+  uint64_t getpgrp_token = 0;
+  uint64_t getpgid_token = 0;
+  uint64_t setpgid_token = 0;
+  uint64_t getsid_token = 0;
   pass &= Check(runtime.FindExternalSymbol("sigaction", &sigaction_token) &&
                     runtime.FindExternalSymbol("raise", &raise_token) &&
                     runtime.FindExternalSymbol("sigprocmask", &procmask_token) &&
                     runtime.FindExternalSymbol("sigpending", &pending_token) &&
                     runtime.FindExternalSymbol("sigwait", &sigwait_token) &&
-                    runtime.FindExternalSymbol("setitimer", &setitimer_token),
+                    runtime.FindExternalSymbol("sigwaitinfo",
+                                               &sigwaitinfo_token) &&
+                    runtime.FindExternalSymbol("sigtimedwait",
+                                               &sigtimedwait_token) &&
+                    runtime.FindExternalSymbol("sigsuspend",
+                                               &sigsuspend_token) &&
+                    runtime.FindExternalSymbol("setitimer", &setitimer_token) &&
+                    runtime.FindExternalSymbol("fork", &fork_token) &&
+                    runtime.FindExternalSymbol("kill", &kill_token) &&
+                    runtime.FindExternalSymbol("waitpid", &waitpid_token) &&
+                    runtime.FindExternalSymbol("wait", &wait_token) &&
+                    runtime.FindExternalSymbol("getpgrp", &getpgrp_token) &&
+                    runtime.FindExternalSymbol("getpgid", &getpgid_token) &&
+                    runtime.FindExternalSymbol("setpgid", &setpgid_token) &&
+                    runtime.FindExternalSymbol("getsid", &getsid_token),
                 "Guest signal entry points are installed");
+
+  uint32_t next_child_pid = 31000;
+  runtime.SetProcessIdentity(
+      "com.dexvm.signal-test", "/tmp", 30001, 10000, 20001,
+      [](void* context) {
+        return ++*static_cast<uint32_t*>(context);
+      },
+      &next_child_pid);
+  NativeCallResult self_group =
+      runtime.CallAddress(getpgrp_token, {});
+  NativeCallResult own_pid_group =
+      runtime.CallAddress(getpgid_token, {30001});
+  NativeCallResult unknown_group =
+      runtime.CallAddress(getpgid_token, {999999});
+  NativeCallResult own_session =
+      runtime.CallAddress(getsid_token, {30001});
+  auto fork_blocked_child = [&](pid_t* host_pid) {
+    int child_ready[2] = {-1, -1};
+    if (::pipe(child_ready) != 0) return NativeCallResult{};
+    NativeCallResult result = runtime.CallAddress(fork_token, {});
+    if (result.ok && result.value == 0) {
+      ::close(child_ready[0]);
+      const pid_t child_host_pid = ::getpid();
+      (void)::write(child_ready[1], &child_host_pid, sizeof(child_host_pid));
+      ::close(child_ready[1]);
+      for (;;) ::pause();
+    }
+    ::close(child_ready[1]);
+    (void)::read(child_ready[0], host_pid, sizeof(*host_pid));
+    ::close(child_ready[0]);
+    return result;
+  };
+  pass &= Check(self_group.ok && self_group.value == 30001 &&
+                    own_pid_group.ok && own_pid_group.value == 30001 &&
+                    unknown_group.ok && unknown_group.value == UINT64_MAX &&
+                    own_session.ok && own_session.value == 30001,
+                "Guest process-group/session queries use VM identity");
+  pid_t host_child_pid = 0;
+  NativeCallResult forked = fork_blocked_child(&host_child_pid);
+  const uint32_t guest_child_pid = static_cast<uint32_t>(forked.value);
+  NativeCallResult unknown_target;
+  NativeCallResult self_target;
+  NativeCallResult group_target;
+  NativeCallResult unknown_group_target;
+  NativeCallResult child_initial_group;
+  NativeCallResult child_set_group;
+  NativeCallResult child_moved_group;
+  NativeCallResult child_session;
+  NativeCallResult killed;
+  NativeCallResult reaped;
+  NativeCallResult stale_target;
+  int child_status = 0;
+  const uint64_t child_status_address =
+      runtime.AllocateGuestMemory(16, 16, &error);
+  if (forked.ok && forked.value > 0) {
+    child_initial_group =
+        runtime.CallAddress(getpgid_token, {guest_child_pid});
+    child_set_group =
+        runtime.CallAddress(setpgid_token, {guest_child_pid, 0});
+    child_moved_group =
+        runtime.CallAddress(getpgid_token, {guest_child_pid});
+    child_session =
+        runtime.CallAddress(getsid_token, {guest_child_pid});
+    unknown_target =
+        runtime.CallAddress(kill_token, {guest_child_pid + 1000u, 0});
+    self_target = runtime.CallAddress(kill_token, {30001, 0});
+    group_target = runtime.CallAddress(kill_token, {30001, 0});
+    unknown_group_target =
+        runtime.CallAddress(kill_token, {static_cast<uint64_t>(-999999), 0});
+    killed = runtime.CallAddress(
+        kill_token, {guest_child_pid, static_cast<uint64_t>(SIGKILL)});
+    reaped = runtime.CallAddress(
+        waitpid_token, {guest_child_pid, child_status_address, 0});
+    runtime.address_space().ReadU32(child_status_address,
+                                    reinterpret_cast<uint32_t*>(&child_status));
+    stale_target = runtime.CallAddress(kill_token, {guest_child_pid, 0});
+  }
+  if (!killed.ok || killed.value != 0) {
+    if (host_child_pid > 0) ::kill(host_child_pid, SIGKILL);
+    if (host_child_pid > 0) ::waitpid(host_child_pid, nullptr, 0);
+  }
+  if (!forked.ok) {
+    std::cerr << "fork: error=" << forked.error << "\n";
+  }
+  pass &= Check(forked.ok && forked.value == 31001 &&
+                    child_initial_group.ok &&
+                    child_initial_group.value == 30001 &&
+                    child_set_group.ok && child_set_group.value == 0 &&
+                    child_moved_group.ok &&
+                    child_moved_group.value == guest_child_pid &&
+                    child_session.ok && child_session.value == 30001 &&
+                    unknown_target.ok && unknown_target.value == UINT64_MAX &&
+                    self_target.ok && self_target.value == 0 &&
+                    group_target.ok && group_target.value == 0 &&
+                    unknown_group_target.ok &&
+                    unknown_group_target.value == UINT64_MAX,
+                "Guest process groups cover only mapped VM members");
+  if (!killed.ok || killed.value != 0 || !reaped.ok ||
+      reaped.value != guest_child_pid || !WIFSIGNALED(child_status) ||
+      WTERMSIG(child_status) != SIGKILL) {
+    std::cerr << "child kill: host_pid=" << host_child_pid
+              << " guest_pid=" << guest_child_pid
+              << " killed_ok=" << killed.ok
+              << " killed_value=" << killed.value
+              << " killed_error=" << killed.error
+              << " reaped_ok=" << reaped.ok
+              << " reaped_value=" << reaped.value
+              << " reaped_error=" << reaped.error
+              << " status=" << child_status << "\n";
+  }
+  pass &= Check(killed.ok && killed.value == 0 && reaped.ok &&
+                    reaped.value == guest_child_pid &&
+                    WIFSIGNALED(child_status) &&
+                    WTERMSIG(child_status) == SIGKILL,
+                "Guest kill reaches the host child behind a VM PID");
+  pass &= Check(stale_target.ok && stale_target.value == UINT64_MAX,
+                "reaped Guest child PID no longer maps to a host process");
+
+  pid_t host_any_child_pid = 0;
+  NativeCallResult forked_any = fork_blocked_child(&host_any_child_pid);
+  const uint32_t guest_any_child_pid =
+      static_cast<uint32_t>(forked_any.value);
+  NativeCallResult any_set_group;
+  NativeCallResult any_group;
+  NativeCallResult any_not_ready;
+  NativeCallResult killed_any;
+  NativeCallResult reaped_any;
+  int any_status = 0;
+  if (forked_any.ok && forked_any.value > 0) {
+    any_set_group =
+        runtime.CallAddress(setpgid_token, {guest_any_child_pid, 0});
+    any_group =
+        runtime.CallAddress(getpgid_token, {guest_any_child_pid});
+    runtime.address_space().WriteU32(child_status_address, 0);
+    any_not_ready = runtime.CallAddress(
+        waitpid_token,
+        {static_cast<uint64_t>(-static_cast<int64_t>(guest_any_child_pid)),
+         child_status_address,
+                        static_cast<uint64_t>(WNOHANG)});
+    killed_any = runtime.CallAddress(
+        kill_token, {static_cast<uint64_t>(-static_cast<int64_t>(
+                         guest_any_child_pid)),
+                     static_cast<uint64_t>(SIGKILL)});
+    reaped_any = runtime.CallAddress(
+        waitpid_token,
+        {static_cast<uint64_t>(-static_cast<int64_t>(guest_any_child_pid)),
+         child_status_address, 0});
+    runtime.address_space().ReadU32(
+        child_status_address, reinterpret_cast<uint32_t*>(&any_status));
+  }
+  if (!killed_any.ok || killed_any.value != 0) {
+    if (host_any_child_pid > 0) ::kill(host_any_child_pid, SIGKILL);
+    if (host_any_child_pid > 0) {
+      ::waitpid(host_any_child_pid, nullptr, 0);
+    }
+  }
+  if (!forked_any.ok) {
+    std::cerr << "fork any: error=" << forked_any.error << "\n";
+  }
+  pass &= Check(forked_any.ok && forked_any.value == 31002 &&
+                    any_set_group.ok && any_set_group.value == 0 &&
+                    any_group.ok && any_group.value == guest_any_child_pid &&
+                    any_not_ready.ok && any_not_ready.value == 0 &&
+                    killed_any.ok && killed_any.value == 0 &&
+                    reaped_any.ok && reaped_any.value == guest_any_child_pid &&
+                    WIFSIGNALED(any_status) &&
+                    WTERMSIG(any_status) == SIGKILL,
+                "Guest process-group signal and wait stay in the App map");
+
+  pid_t host_anywait_child_pid = 0;
+  NativeCallResult forked_anywait =
+      fork_blocked_child(&host_anywait_child_pid);
+  const uint32_t guest_anywait_child_pid =
+      static_cast<uint32_t>(forked_anywait.value);
+  NativeCallResult killed_anywait;
+  NativeCallResult reaped_anywait;
+  int anywait_status = 0;
+  if (forked_anywait.ok && forked_anywait.value > 0) {
+    runtime.address_space().WriteU32(child_status_address, 0);
+    killed_anywait = runtime.CallAddress(
+        kill_token,
+        {guest_anywait_child_pid, static_cast<uint64_t>(SIGKILL)});
+    reaped_anywait = runtime.CallAddress(
+        waitpid_token, {0, child_status_address, 0});
+    runtime.address_space().ReadU32(
+        child_status_address, reinterpret_cast<uint32_t*>(&anywait_status));
+  }
+  if (!killed_anywait.ok || killed_anywait.value != 0) {
+    if (host_anywait_child_pid > 0) {
+      ::kill(host_anywait_child_pid, SIGKILL);
+    }
+    if (host_anywait_child_pid > 0) {
+      ::waitpid(host_anywait_child_pid, nullptr, 0);
+    }
+  }
+  if (!forked_anywait.ok) {
+    std::cerr << "fork anywait: error=" << forked_anywait.error << "\n";
+  }
+  pass &= Check(forked_anywait.ok && forked_anywait.value == 31003 &&
+                    killed_anywait.ok && killed_anywait.value == 0 &&
+                    reaped_anywait.ok &&
+                    reaped_anywait.value == guest_anywait_child_pid &&
+                    WIFSIGNALED(anywait_status) &&
+                    WTERMSIG(anywait_status) == SIGKILL,
+                "waitpid(0) selects the current Guest process group");
+
+  pid_t host_anypid_child_pid = 0;
+  NativeCallResult forked_anypid =
+      fork_blocked_child(&host_anypid_child_pid);
+  const uint32_t guest_anypid_child_pid =
+      static_cast<uint32_t>(forked_anypid.value);
+  NativeCallResult killed_anypid;
+  NativeCallResult reaped_anypid;
+  int anypid_status = 0;
+  if (forked_anypid.ok && forked_anypid.value > 0) {
+    runtime.address_space().WriteU32(child_status_address, 0);
+    killed_anypid = runtime.CallAddress(
+        kill_token,
+        {guest_anypid_child_pid, static_cast<uint64_t>(SIGKILL)});
+    reaped_anypid = runtime.CallAddress(
+        waitpid_token, {UINT64_MAX, child_status_address, 0});
+    runtime.address_space().ReadU32(
+        child_status_address, reinterpret_cast<uint32_t*>(&anypid_status));
+  }
+  if (!killed_anypid.ok || killed_anypid.value != 0) {
+    if (host_anypid_child_pid > 0) {
+      ::kill(host_anypid_child_pid, SIGKILL);
+    }
+    if (host_anypid_child_pid > 0) {
+      ::waitpid(host_anypid_child_pid, nullptr, 0);
+    }
+  }
+  if (!forked_anypid.ok) {
+    std::cerr << "fork anypid: error=" << forked_anypid.error << "\n";
+  }
+  pass &= Check(forked_anypid.ok && forked_anypid.value == 31004 &&
+                    killed_anypid.ok && killed_anypid.value == 0 &&
+                    reaped_anypid.ok &&
+                    reaped_anypid.value == guest_anypid_child_pid &&
+                    WIFSIGNALED(anypid_status) &&
+                    WTERMSIG(anypid_status) == SIGKILL,
+                "waitpid(-1) selects only children in the current App map");
+
+  pid_t host_wait_child_pid = 0;
+  NativeCallResult forked_wait = fork_blocked_child(&host_wait_child_pid);
+  const uint32_t guest_wait_child_pid =
+      static_cast<uint32_t>(forked_wait.value);
+  NativeCallResult killed_wait;
+  NativeCallResult waited_any;
+  int wait_status = 0;
+  if (forked_wait.ok && forked_wait.value > 0) {
+    runtime.address_space().WriteU32(child_status_address, 0);
+    killed_wait = runtime.CallAddress(
+        kill_token,
+        {guest_wait_child_pid, static_cast<uint64_t>(SIGKILL)});
+    waited_any = runtime.CallAddress(wait_token, {child_status_address});
+    runtime.address_space().ReadU32(
+        child_status_address, reinterpret_cast<uint32_t*>(&wait_status));
+  }
+  if (!killed_wait.ok || killed_wait.value != 0) {
+    if (host_wait_child_pid > 0) ::kill(host_wait_child_pid, SIGKILL);
+    if (host_wait_child_pid > 0) {
+      ::waitpid(host_wait_child_pid, nullptr, 0);
+    }
+  }
+  if (!forked_wait.ok) {
+    std::cerr << "fork wait: error=" << forked_wait.error << "\n";
+  }
+  pass &= Check(forked_wait.ok && forked_wait.value == 31005 &&
+                    killed_wait.ok && killed_wait.value == 0 &&
+                    waited_any.ok && waited_any.value == guest_wait_child_pid &&
+                    WIFSIGNALED(wait_status) &&
+                    WTERMSIG(wait_status) == SIGKILL,
+                "wait() reaps only a child from the current App map");
+
+  pid_t host_job_child_pid = 0;
+  NativeCallResult forked_job = fork_blocked_child(&host_job_child_pid);
+  const uint32_t guest_job_child_pid =
+      static_cast<uint32_t>(forked_job.value);
+  NativeCallResult job_stopped;
+  NativeCallResult job_stop_reaped;
+  NativeCallResult job_still_mapped;
+  NativeCallResult job_continued;
+  NativeCallResult job_killed;
+  NativeCallResult job_final_reaped;
+  int job_stop_status = 0;
+  int job_final_status = 0;
+  if (forked_job.ok && forked_job.value > 0) {
+    job_stopped = runtime.CallAddress(
+        kill_token,
+        {guest_job_child_pid, static_cast<uint64_t>(SIGSTOP)});
+    job_stop_reaped = runtime.CallAddress(
+        waitpid_token,
+        {guest_job_child_pid, child_status_address,
+         static_cast<uint64_t>(WUNTRACED)});
+    runtime.address_space().ReadU32(
+        child_status_address, reinterpret_cast<uint32_t*>(&job_stop_status));
+    job_still_mapped =
+        runtime.CallAddress(kill_token, {guest_job_child_pid, 0});
+    job_continued = runtime.CallAddress(
+        kill_token,
+        {guest_job_child_pid, static_cast<uint64_t>(SIGCONT)});
+    job_killed = runtime.CallAddress(
+        kill_token,
+        {guest_job_child_pid, static_cast<uint64_t>(SIGKILL)});
+    job_final_reaped = runtime.CallAddress(
+        waitpid_token, {guest_job_child_pid, child_status_address, 0});
+    runtime.address_space().ReadU32(
+        child_status_address, reinterpret_cast<uint32_t*>(&job_final_status));
+  }
+  if (!job_killed.ok || job_killed.value != 0) {
+    if (host_job_child_pid > 0) {
+      ::kill(host_job_child_pid, SIGCONT);
+      ::kill(host_job_child_pid, SIGKILL);
+      ::waitpid(host_job_child_pid, nullptr, 0);
+    }
+  }
+  if (!forked_job.ok) {
+    std::cerr << "fork job: error=" << forked_job.error << "\n";
+  }
+  pass &= Check(
+      forked_job.ok && forked_job.value == 31006 && job_stopped.ok &&
+          job_stopped.value == 0 && job_stop_reaped.ok &&
+          job_stop_reaped.value == guest_job_child_pid &&
+          WIFSTOPPED(job_stop_status) &&
+          WSTOPSIG(job_stop_status) == SIGSTOP && job_still_mapped.ok &&
+          job_still_mapped.value == 0 && job_continued.ok &&
+          job_continued.value == 0 && job_killed.ok && job_killed.value == 0 &&
+          job_final_reaped.ok &&
+          job_final_reaped.value == guest_job_child_pid &&
+          WIFSIGNALED(job_final_status) &&
+          WTERMSIG(job_final_status) == SIGKILL,
+      "STOP/CONT preserves child mapping until final termination");
 
   const uint64_t handler = runtime.AllocateGuestMemory(0x1000, 16, &error);
   const uint64_t state = runtime.AllocateGuestMemory(0x1000, 16, &error);
@@ -100,6 +464,13 @@ int main() {
                     handler_count == 1 && context_pc != 0 &&
                     context_sp != 0,
                 "raise executes the Guest handler with siginfo/ucontext");
+  NativeCallResult process_signal =
+      runtime.CallAddress(kill_token, {30001, 10});
+  runtime.address_space().ReadU32(counter, &handler_count);
+  pass &= Check(process_signal.ok && process_signal.value == 0 &&
+                    handler_count == 2,
+                "kill(self) delivers through the Guest process thread group");
+  runtime.address_space().WriteU32(counter, 0);
 
   runtime.address_space().WriteU64(blocked_set, uint64_t{1} << 11);
   pass &= Check(runtime.CallAddress(sigaction_token, {12, action, 0}).ok,
@@ -115,10 +486,10 @@ int main() {
                 "Guest SIGUSR2 blocked");
   runtime.CallAddress(raise_token, {12});
   runtime.address_space().ReadU32(counter, &handler_count);
-  if (handler_count != 1) {
+  if (handler_count != 0) {
     std::cerr << "blocked raise count=" << handler_count << "\n";
   }
-  pass &= Check(handler_count == 1,
+  pass &= Check(handler_count == 0,
                 "blocked Guest signal remains pending");
   pass &= Check(runtime.CallAddress(pending_token, {pending_set, 0, 0}).ok,
                 "sigpending reads the Guest thread mask");
@@ -132,7 +503,7 @@ int main() {
   pass &= Check(runtime.CallAddress(procmask_token, {1, blocked_set, 0}).ok,
                 "Guest SIGUSR2 unblocked");
   runtime.address_space().ReadU32(counter, &handler_count);
-  pass &= Check(handler_count == 2,
+  pass &= Check(handler_count == 1,
                 "unblocking delivers the pending Guest signal");
   runtime.CallAddress(procmask_token, {0, blocked_set, 0});
   runtime.CallAddress(raise_token, {12});
@@ -144,13 +515,34 @@ int main() {
   runtime.address_space().ReadU32(wait_result, &waited_signal);
   runtime.address_space().ReadU32(counter, &handler_count);
   pass &= Check(waited.ok && waited.value == 0 && waited_signal == 12 &&
-                    handler_count == 2,
+                    handler_count == 1,
                 "sigwait consumes the pending Guest signal");
   runtime.CallAddress(procmask_token, {1, blocked_set, 0});
   runtime.CallAddress(raise_token, {12});
   runtime.address_space().ReadU32(counter, &handler_count);
-  pass &= Check(handler_count == 3,
+  pass &= Check(handler_count == 2,
                 "signal delivery resumes after sigwait clears the pending state");
+
+  runtime.CallAddress(procmask_token, {0, blocked_set, 0});
+  runtime.CallAddress(raise_token, {12});
+  const uint64_t info_address = state + 0x240;
+  NativeCallResult waited_info =
+      runtime.CallAddress(sigwaitinfo_token, {blocked_set, info_address, 0});
+  uint32_t info_signal = 0;
+  uint32_t info_error = 1;
+  runtime.address_space().ReadU32(info_address, &info_signal);
+  runtime.address_space().ReadU32(info_address + 4, &info_error);
+  pass &= Check(waited_info.ok && waited_info.value == 12 &&
+                    info_signal == 12 && info_error == 0,
+                "sigwaitinfo writes siginfo to its result pointer");
+  const uint64_t timeout_address = state + 0x280;
+  runtime.address_space().WriteU64(timeout_address, 0);
+  runtime.address_space().WriteU64(timeout_address + 8, 1000000);
+  NativeCallResult timed_out = runtime.CallAddress(
+      sigtimedwait_token, {blocked_set, info_address, timeout_address});
+  pass &= Check(timed_out.ok && timed_out.value == UINT64_MAX,
+                "sigtimedwait returns -1 when its timespec expires");
+  runtime.CallAddress(procmask_token, {1, blocked_set, 0});
 
   const uint64_t fault_handler = state + 0x500;
   const uint64_t fault_counter = state + 0x600;
@@ -365,6 +757,17 @@ int main() {
   runtime.address_space().WriteU32(counter, 0);
   NativeCallResult timer_set =
       runtime.CallAddress(setitimer_token, {0, timer_value, 0});
+  NativeCallResult suspended_alarm =
+      runtime.CallAddress(sigsuspend_token, {blocked_set});
+  runtime.address_space().ReadU32(counter, &handler_count);
+  pass &= Check(timer_set.ok && timer_set.value == 0 &&
+                    suspended_alarm.ok &&
+                    suspended_alarm.value == UINT64_MAX &&
+                    handler_count == 1,
+                "sigsuspend restores handler delivery and returns EINTR");
+  runtime.address_space().WriteU32(counter, 0);
+  timer_set =
+      runtime.CallAddress(setitimer_token, {0, timer_value, 0});
   const uint64_t timer_loop = state + 0x700;
   std::vector<uint32_t> timer_code;
   MovWide(&timer_code, 10, counter);
@@ -379,5 +782,78 @@ int main() {
   pass &= Check(timer_set.ok && timer_set.value == 0 && timer_wait.ok &&
                     handler_count == 1,
                 "setitimer posts SIGALRM at a Guest instruction boundary");
+
+  GuestNativeRuntime stop_runtime;
+  std::string stop_error;
+  bool stop_ready = stop_runtime.PrepareJniShell(&stop_error);
+  stop_runtime.SetProcessIdentity("com.dexvm.stop-test", "/tmp", 50001, 10000,
+                                  20003);
+  uint64_t stop_kill_token = 0;
+  stop_ready &= stop_runtime.FindExternalSymbol("kill", &stop_kill_token);
+  const uint64_t stop_program =
+      stop_runtime.AllocateGuestMemory(0x1000, 16, &stop_error);
+  std::vector<uint32_t> stop_code;
+  stop_code.push_back(0x910003D3u);  // mov x19, x30
+  MovWide(&stop_code, 16, stop_kill_token);
+  MovWide(&stop_code, 0, 50001);
+  MovWide(&stop_code, 1, 19);  // Android/Linux SIGSTOP
+  stop_code.push_back(0xD63F0200u);  // blr x16
+  stop_code.push_back(0x528000E0u);  // mov w0, #7
+  stop_code.push_back(0x9100027Eu);  // mov x30, x19
+  stop_code.push_back(0xD65F03C0u);  // ret
+  stop_ready &=
+      stop_program != 0 &&
+      stop_runtime.address_space().Write(
+          stop_program, stop_code.data(),
+          stop_code.size() * sizeof(uint32_t));
+  std::atomic<bool> resumed{false};
+  std::thread resume_thread([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    resumed.store(stop_runtime.SendProcessSignal(18),  // Android/Linux SIGCONT
+                  std::memory_order_release);
+  });
+  const auto stop_started = std::chrono::steady_clock::now();
+  NativeCallResult stopped_call =
+      stop_ready ? stop_runtime.CallAddress(stop_program, {})
+                 : NativeCallResult{};
+  const auto stop_elapsed = std::chrono::steady_clock::now() - stop_started;
+  resume_thread.join();
+  if (!stop_ready || !stopped_call.ok || stopped_call.value != 7 ||
+      !resumed.load(std::memory_order_acquire) ||
+      stop_elapsed < std::chrono::milliseconds(40)) {
+    std::cerr << "stop: ready=" << stop_ready
+              << " ok=" << stopped_call.ok
+              << " value=" << stopped_call.value
+              << " error=" << stopped_call.error
+              << " resumed=" << resumed.load(std::memory_order_acquire)
+              << " elapsed_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     stop_elapsed)
+                     .count()
+              << "\n";
+  }
+  pass &= Check(stop_ready && stopped_call.ok && stopped_call.value == 7 &&
+                    resumed.load(std::memory_order_acquire) &&
+                    stop_elapsed >= std::chrono::milliseconds(40),
+                "SIGSTOP pauses the Guest thread group until SIGCONT");
+
+  GuestNativeRuntime kill_runtime;
+  std::string kill_error;
+  bool kill_ready =
+      kill_runtime.PrepareJniShell(&kill_error);
+  kill_runtime.SetProcessIdentity("com.dexvm.kill-test", "/tmp", 40001, 10000,
+                                  20002);
+  uint64_t kill_self_token = 0;
+  kill_ready &=
+      kill_runtime.FindExternalSymbol("kill", &kill_self_token);
+  NativeCallResult killed_process =
+      kill_ready ? kill_runtime.CallAddress(
+                       kill_self_token,
+                       {40001, static_cast<uint64_t>(SIGKILL)})
+                 : NativeCallResult{};
+  pass &= Check(
+      kill_ready && killed_process.ok &&
+          killed_process.termination == A64CallTermination::kExited,
+      "SIGKILL terminates the Guest thread group without running handlers");
   return pass ? 0 : 1;
 }

@@ -132,7 +132,12 @@ add_library(dexvm_nativevm STATIC
   nativevm/guest_math.cc
   nativevm/guest_string.cc
   nativevm/guest_native_runtime.cc
-  nativevm/guest_syscall.cc
+  nativevm/syscall_dispatch.cc
+  nativevm/syscall_event.cc
+  nativevm/syscall_fd.cc
+  nativevm/syscall_io.cc
+  nativevm/syscall_net.cc
+  nativevm/syscall_vfs.cc
   nativevm/guest_signal.cc
   nativevm/guest_thread.cc
 )

@@ -654,6 +654,7 @@ void NativeStopAppProcess(JNIEnv*, jclass, jint id) {
 }
 
 void NativeReleaseAppProcess(JNIEnv*, jclass, jint id) {
+  dexvm::runtime::ApplyPendingContextPermissionRevocations();
   dexvm::session::AppProcessManager::Instance().Release(id);
 }
 

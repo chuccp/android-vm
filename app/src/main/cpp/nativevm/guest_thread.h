@@ -205,6 +205,7 @@ class GuestThreadManager {
                       std::string* error);
   GuestThread* Find(uint32_t tid);
   GuestThread* FindByPthread(uint64_t identity);
+  std::vector<GuestThread*> SnapshotThreads();
   GuestThread* Current();
   const GuestThread* Current() const;
 

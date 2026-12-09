@@ -128,7 +128,7 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | Memory ordering/atomics | exclusive、CAS、LDADD、SWP 等有测试 | 完整 acquire/release 序列、跨线程压力和 fault 边界未闭环 | 部分完成 |
 | 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、精确白名单整数 NEON、无 flag 副作用的 FMOV/FABS/FNEG/vector ABS/NEG、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复；`TPIDR_EL0` 只更新 guest context，不写宿主 TLS | 带 FPSR/异常语义的 SIMD-FP/scalar-FP 仍走 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
 | AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效、跨解释器 NZCV 位域转换和显式 runtime/fault 边界 | scalar-FP 原生 codegen 与完整 ISA/frames 尚未完成 | 部分完成 |
-| Bionic syscall | `guest_syscall.cc` 覆盖 FD、mmap、socket、stat、inotify 等 | UID/GID/SELinux/挂载/路径逃逸策略不完整 | 部分完成 |
+| Bionic syscall | `syscall_dispatch/fd/vfs/io/event/net.cc` 分域覆盖 FD、mmap、socket、stat、向量 I/O、`fstatfs/statfs`、`copy_file_range/sendfile`、`fallocate`、I/O advice、刷盘、时间戳、`ppoll`、clock/affinity、inotify、`renameat/renameat2`、ashmem；VFS 统一做 Guest 路径规范化、data/external/tmp root confinement、dirfd、symlink 和 no-follow 检查，`stat/statx/fstat` 与 `getuid/getgid/getresuid/getresgid/getauxval` 投影 Guest uid/gid；libc 文件入口复用同一策略，`fchmod/isatty/fdopendir/sendfile` 映射 Guest FD，`task/maps/smaps/statm/limits/mounts/mountinfo/attr/current/cgroup` 只投影 Guest 视图；Manifest `uses-permission`/`<permission>` 驱动 Context 权限快照、自定义 protectionLevel、已知平台 signature 拒绝和进程释放撤销 | 完整 protection flags/跨版本策略、真实 SELinux 强制、完整 mount namespace 和其余 procfs/devfs 入口仍不完整 | 部分完成 |
 | pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试；运行时销毁会取消并等待所有活动 carrier，分离线程也不能越过 signal/syscall seam 析构；会话停止会同时关闭调度器并传递到解释器、JIT 和 Guest AArch64 carrier | 长时间阻塞宿主 I/O 的强制回收、完整 TSAN soak 和更多取消点仍需扩展 | 已验证主链、销毁与启动期取消边界 |
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer；pending 聚合计数让空闲指令边界跳过全局锁 | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
@@ -391,11 +391,113 @@ contract adapters
 
 #### 现状
 
-- `guest_syscall.cc` 已维护 Guest FD 表和常用 syscall。
-- `HostPath` 只处理 package data、external data 和部分 `/proc/self` 投影。
-- UID/GID 当前直接使用宿主值；没有 Guest app-id、包权限或 SELinux 投影。
-- 没有完整 mount namespace、路径逃逸检查、FD 继承/CLOEXEC、`/dev` 伪文件和
-  `/proc/self/fd` 语义闭环。
+- `syscall_dispatch/fd/vfs/io/event/net.cc` 按模块维护 Guest FD 表和常用 syscall。
+- VFS 先合成 Guest 绝对路径，再做词法规范化和宿主 `realpath` 检查；
+  package data、external、`/tmp` 必须留在配置 root 内，宿主私有路径默认拒绝。
+- `openat/faccessat/readlinkat/mkdirat/unlinkat/renameat/renameat2/inotify`
+  使用同一路径解析入口；相对路径绑定 Guest dirfd 的 guest path，支持
+  `O_NOFOLLOW` 和 `AT_SYMLINK_NOFOLLOW`。
+- `stat/statx/fstat` 投影 Guest uid/gid，支持 `AT_EMPTY_PATH`；FD/CLOEXEC、
+  `/proc/self/fd` 和常用 `/dev` 伪文件已有正反向测试。
+- `getuid/geteuid/getgid/getegid/getresuid/getresgid/getauxval(AT_UID..AT_EGID)`
+  与 stat 使用同一虚拟身份，不再泄漏宿主 UID/GID。
+- `setuid/setgid/setreuid/setregid/setresuid/setresgid` 只允许写入当前虚拟
+  ID；`setgroups` 返回 `EPERM`，`setfsuid/setfsgid` 保持虚拟身份不变。
+- Manifest 解析 `<uses-permission>` 与 `<uses-permission-sdk-23>` 声明序；
+  `Context.checkSelfPermission/checkCallingPermission` 对已声明权限返回
+  `PERMISSION_GRANTED`、未声明返回 `PERMISSION_DENIED`，enforce API 抛
+  `SecurityException`；PackageInfo 暴露同一 requestedPermissions 数组。
+- `uses-permission` 的 `maxSdkVersion` 进入请求快照；低于当前 Guest
+  `SDK_INT` 上限的权限即使仍出现在 Manifest 中也返回 DENIED。
+- Manifest 解析 `<permission>` 的 name/protectionLevel/group；同 App 声明的
+  signature 权限可自授，已知平台 signature/privileged 权限即使出现在
+  requestedPermissions 中也返回 DENIED。
+- 进程内维护跨 App 自定义权限定义注册表；其他 App 定义的 signature
+  permission 仅在同 APK 证书时放行；不同证书即使被当前 Manifest 请求也
+  返回 DENIED。证书来自 APK Signature Scheme v2/v3 signer 证书 DER。
+- `Context.checkPermission(permission,pid,uid)` 校验 Guest VM PID/UID；
+  跨 App PID/UID 查询即使权限名相同也返回 `PERMISSION_DENIED`，
+  `enforcePermission` 使用相同身份检查。
+- `revokeSelfPermissionOnKill(String/Collection)` 只登记 pending revocation，
+  当前进程内继续返回 GRANTED；AppProcess 释放时应用撤销，后续进程重新从
+  Manifest 快照建立权限。
+- `chmod/chown/lchown/fchown` 通过统一 VFS policy；chown 只允许保持当前
+  Guest UID/GID，跨身份所有权修改返回 `EPERM`，`lchown` 不跟随最终 symlink。
+- Guest `umask` 为进程级独立状态，并作用于 syscall `open(O_CREAT)`、
+  `mkdir` 与 libc `fopen` 的新建权限；宿主全局 umask 不再影响 Guest 模式。
+- `/proc/self/attr/current` 根据 Guest UID 生成稳定的
+  `untrusted_app` category label；`cgroup`、`loginuid`、`oom_score*`
+  使用 Guest 投影，不再读取宿主进程状态。该 label 是可见性投影，不声明已
+  建立真实 SELinux domain 强制。
+- libc `fopen`、`chdir`、`rename`、`symlink`、`readlink`、`realpath`、
+  `truncate`、`fchmodat`、`statfs`、`remove`、`mkdir`、`pathconf`、
+  `utimensat` 已复用 syscall VFS resolver；`realpath` 返回 Guest 路径，
+  `fopen` 失败返回 `NULL` 并保留 Guest errno。
+- `fchmod`、`isatty` 和 `fdopendir` 已通过 Guest FD 表解析宿主持久对象；
+  `fdopendir` 会把 Guest FD 所有权移交给目录句柄。
+- `sendfile` 通过 Guest FD 表完成受限复制，支持显式 Guest offset 指针和输入
+  当前文件位置，不再把 Guest fd 直接传给宿主。
+- `readv/writev/preadv/pwritev/preadv2/pwritev2` 通过 Guest iovec 边界校验和
+  Guest FD 表执行；v2 flags 当前只接受 0，非零 flags、负 offset、超限 vector
+  数量和非 Guest 可访问缓冲区均返回确定 errno。libc 与直接 syscall 入口共用
+  同一实现。
+- `fstatfs/fstatfs64` 从 Guest FD 读取持久对象状态并写出 Android arm64
+  `struct statfs`；普通文件使用宿主 filesystem 配额，proc/dev 虚拟 fd 返回
+  Guest proc/tmpfs 类型，不把 Guest fd 直接传给宿主。
+- `statfs` 直接 syscall 复用 VFS resolver；普通路径返回宿主配额投影，
+  `/proc` 与 `/dev` 返回 Guest proc/tmpfs magic，不要求先打开再查 FD。
+- `copy_file_range` 支持显式或当前文件 position、逐块部分复制、Guest offset
+  回写、非零 flags 拒绝和同一文件重叠范围 `EINVAL`；源和目标均限定为
+  Guest FD 表中的宿主持久对象。
+- `sendfile` 同时支持 libc 和直接 SVC 入口，输入 offset 指针、当前 position、
+  Guest FD 映射和部分复制语义保持一致。
+- `fallocate` 支持 mode `0` 与 `FALLOC_FL_KEEP_SIZE`，拒绝未知 mode、溢出、
+  无持久后端的虚拟 fd 和已加 seal 的 memfd。Darwin 使用安全扩展/恢复文件长度
+  提供逻辑预分配；Android/Linux 调用宿主 `fallocate`。
+- `posix_fallocate`、`posix_fadvise` 按 POSIX 契约直接返回错误号；
+  `posix_fadvise/readahead` 接受 Guest FD 和合法 advice/range，非法 advice 返回
+  `EINVAL`，不把宿主 fd 直接暴露给调用方。
+- `fsync/fdatasync/sync` 已接通 syscall 与 libc 入口；`fsync/fdatasync` 仅对
+  有宿主持久对象的 Guest FD 生效，procfs 等虚拟 fd 返回 `EINVAL`。Darwin 没有
+  独立 `fdatasync` 时退化为 `fsync`，Android Guest ABI 不变。
+- `utimensat` 的直接 SVC 和 libc 入口共享 VFS resolver；支持
+  `AT_SYMLINK_NOFOLLOW`、空路径及 `futimens` 的 fd-relative 形式。非法 flags、
+  不可读 timespec、`AT_FDCWD + 空路径` 和虚拟 fd 返回确定 errno。
+- `futimes/futimesat` 将 Guest timeval 转换为 timespec 后复用同一路径策略，
+  支持 fd-relative 和时间集合路径形式；负 usec 或 usec ≥ 1,000,000 返回
+  `EINVAL`。
+- `/proc/self/maps`、`smaps`、`smaps_rollup` 和 `mountinfo` 输出 Guest 地址空间
+  与虚拟挂载；runtime 与 syscall/libc 共用同一投影，不包含宿主 data root。
+- `/proc/self/task` 和 `/proc/thread-self/task` 只枚举 GuestThread；每个任务目录
+  暴露 `comm/stat/status`；同时投影 `statm`、`limits` 和 `mounts`。
+- `/dev/ashmem` 使用匿名临时后端，维护 name、page-aligned size 和 protection
+  mask；支持 `SET/GET_NAME`、`SET/GET_SIZE`、`SET/GET_PROT_MASK`、pin 查询、
+  file id、`mmap(MAP_SHARED)` 以及 NDK
+  `ASharedMemory_create/getSize/setProt`。
+- `/dev/full` 提供零读、写 `ENOSPC`、字符设备 stat 和 `isatty=0`；
+  `/dev/tty` 在无控制终端的 Guest 中确定性返回 `ENXIO`。
+- `poll/pselect/epoll` 对无宿主 fd 的 procfs、`/dev/full` 和虚拟文件计算
+  Guest readiness 计数；`pselect/select` 使用映射后的最大宿主 fd 计算宿主
+  `nfds`，不会因 Guest fd 编号较小而漏掉较高的宿主 fd。
+- `ppoll` 支持 timespec 相对超时并转换到 host poll；空 sigmask 走完整 Guest
+  fd readiness 路径，非空 sigmask 当前明确返回 `ENOTSUP`，不会静默忽略。
+- `clock_getres` 对 realtime/monotonic 返回当前 1 ns 建模精度；
+  `clock_nanosleep` 支持相对睡眠和 `TIMER_ABSTIME` 绝对 deadline，非法 clock
+  id/flags/timespec 返回确定 errno。libc `clock_nanosleep` 按 Bionic 契约直接
+  返回错误号，而不是 `-1 + errno`。
+- `sched_getaffinity/sched_setaffinity` 只接受当前 Guest VM PID，向 Guest 投影
+  8 个 CPU 的稳定 affinity mask；其他 VM PID 返回 `ESRCH`，空 mask、越界 CPU
+  和过小/不可访问 mask 返回 `EINVAL/EFAULT`。`getcpu` 投影 CPU 0、NUMA node 0。
+- `mmap(MAP_FIXED)` 可原子替换一个完整、已登记的 Guest mapping；不存在的
+  固定地址或部分范围仍返回 `ENOTSUP`，避免向宿主任意地址映射。
+- `renameat2` 支持 `RENAME_NOREPLACE` 与 `RENAME_EXCHANGE`；源/目标仍分别
+  经过 dirfd、root confinement 和 symlink 策略，冲突 flags 返回 `ENOTSUP`。
+- `memfd_create` 保留 Guest 名称、`MFD_CLOEXEC`、`/proc/self/fd` 链接和
+  `MAP_SHARED` 映射语义；`F_ADD_SEALS/F_GET_SEALS` 支持
+  `SEAL/SEAL_WRITE/SEAL_FUTURE_WRITE/SEAL_SHRINK/SEAL_GROW`，并约束
+  write/pwrite/ftruncate/可写 mmap。
+- Manifest requested/permission 定义和延迟撤销已有进程内快照；仍没有真实
+  SELinux domain 强制、完整 mount namespace，以及其余 procfs/devfs 入口。
 
 #### 补齐范围
 
@@ -435,7 +537,8 @@ contract adapters
 
 #### 验收
 
-- 新增 `tools/bionic_vfs_policy_tests.sh`。
+- 继续扩展独立的 `tools/bionic_vfs_policy_tests.sh`；当前
+  `nativevm/syscall_core_smoke` 已覆盖 syscall VFS 主链和负向矩阵。
 - 路径穿越、symlink、dirfd、只读挂载、越界、FD_CLOEXEC、rename/unlink
   负向矩阵全部通过。
 - `/proc/self`、`/proc/self/fd/*`、`/proc/self/maps`、`/proc/self/mountinfo`
@@ -836,8 +939,39 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `A64-SIMD-003` | `nativevm/a64_extended_smoke` | 饱和 shift-narrow、widening multiply-long、128-bit 向量上下半区、源/目标别名与 QC 饱和边界在解释器/JIT 下逐 lane 一致 |
 | `A64-CRYPTO-001` | `nativevm/a64_extended_smoke` / `a64.crypto` | AESE/AESD/AESMC/AESIMC、PMULL/PMULL2、SHA-1、SHA-256、SHA-512 与 SHA-3 logical 的完整向量结果与宿主 oracle 一致 |
 | `VFS-ROOT-001` | `RuntimeVfsProbe.privateRoots()` | files/cache/databases/shared_prefs/external 路径投影 |
-| `VFS-ESCAPE-001` | `RuntimeVfsProbe.hostEscapeDenied()` | 宿主私有目录不可见；路径穿越和 symlink 被拒绝 |
+| `VFS-ESCAPE-001` | `RuntimeVfsProbe.hostEscapeDenied()` / `nativevm/syscall_core_smoke` | 宿主私有目录不可见；路径穿越、只读根和 symlink 被拒绝 |
 | `VFS-FD-001` | `RuntimeVfsProbe.fdLifecycle()` | CLOEXEC、dup、readlink、rename/unlink、errno |
+| `VFS-FD-002` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | sendfile 直接 SVC/libc Guest FD 映射、offset 指针更新与当前位置复制 |
+| `VFS-ALLOC-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | fallocate KEEP_SIZE、posix_fallocate、posix_fadvise/readahead、非法 mode/advice 和 Guest FD |
+| `VFS-IOV-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | readv/writev/preadv/pwritev Guest iovec 边界、positioned offset、v2 flags 拒绝和 libc 路由 |
+| `VFS-STATFS-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | fstatfs/fstatfs64 与直接 statfs 的 Guest FD/路径映射、Android statfs ABI 和无效 fd 拒绝 |
+| `VFS-COPY-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | copy_file_range 显式 offset、当前 position、部分复制、flags 和重叠范围拒绝 |
+| `VFS-FSYNC-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | fsync/fdatasync/sync 的 Guest FD、libc 路由和虚拟 fd EINVAL |
+| `VFS-TIMESTAMP-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | utimensat/futimens/futimes/futimesat 显式 atime/mtime、空路径、timeval 转换、flags 与 errno |
+| `VFS-SYSCALL-001` | `nativevm/syscall_core_smoke` | dirfd 相对 open/mkdir/rename、`O_NOFOLLOW`、`AT_EMPTY_PATH` 和 Guest stat uid/gid |
+| `VFS-ID-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | getgid/getegid/getresgid/getauxval 和 stat 统一返回 Guest UID/GID |
+| `VFS-ID-002` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | 同值 setuid/setgid/setres* 成功，跨 ID 提权和 setgroups 返回 EPERM |
+| `VFS-META-001` | `nativevm/guest_libc_vfs_smoke` | chmod 路径策略、lchown nofollow、fchown Guest FD 和跨身份拒绝 |
+| `VFS-UMASK-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | Guest umask 对 open/mkdir/fopen 创建模式的隔离 |
+| `PERM-001` | `core/resource_smoke` | Manifest uses-permission 声明序、Context.checkSelfPermission 正负路径和权限快照 |
+| `PERM-002` | `core/resource_smoke` | checkPermission 当前 Guest pid/uid 放行、跨 Guest uid 拒绝 |
+| `PERM-003` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | attr/current、cgroup、loginuid、oom_score_adj 仅输出 Guest SELinux/进程投影 |
+| `PERM-004` | `core/resource_smoke` | revokeSelfPermissionOnKill 进程内延迟和释放后 DENIED |
+| `PERM-005` | `core/resource_smoke` | 自定义 signature 权限解析与自授、平台 signature 权限拒绝 |
+| `PERM-006` | `core/resource_smoke` | uses-permission maxSdkVersion 解析与过期权限拒绝 |
+| `PERM-007` | `core/resource_smoke` | 同 App signature 自授、其他 App signature 定义拒绝 |
+| `PERM-008` | `core/resource_smoke` | 不同包同证书 signature 共享与不同证书拒绝 |
+| `VFS-LIBC-001` | `nativevm/guest_libc_vfs_smoke` | libc 文件入口统一路径策略、Guest errno、fchmod/isatty Guest FD 映射和 fdopendir 所有权转移 |
+| `VFS-PROC-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | maps/smaps/mountinfo 只输出 Guest range、虚拟挂载和 Guest 路径 |
+| `VFS-PROC-002` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | task 目录枚举、任务文件、statm/limits/mounts 和 Guest-only 内容 |
+| `VFS-ASHMEM-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | /dev/ashmem ioctl 状态、ASharedMemory NDK 边界和共享映射持久性 |
+| `VFS-DEV-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | /dev/full 读写/stat/isatty 和 /dev/tty ENXIO |
+| `VFS-POLL-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | poll/ppoll/pselect/epoll readiness、timespec timeout、返回计数及宿主 fd 上界映射 |
+| `VFS-MMAP-001` | `nativevm/syscall_core_smoke` | MAP_FIXED 覆盖完整 Guest mapping、清零语义和越界地址拒绝 |
+| `VFS-RENAME-001` | `nativevm/syscall_core_smoke` | renameat2 NOREPLACE/EXCHANGE、冲突与越界路径策略 |
+| `VFS-MEMFD-001` | `nativevm/syscall_core_smoke` | memfd 名称、CLOEXEC、fd 链接、共享映射、seal 状态和写/截断/mmap 拒绝 |
+| `TIME-002` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | clock_getres、相对/绝对 clock_nanosleep、timespec/flags 和 libc 错误号契约 |
+| `SCHED-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | Guest PID affinity mask、跨 VM PID ESRCH、空/越界 mask 和 getcpu 投影 |
 | `THREAD-001` | `RuntimeThreadProbe.pthreadLifecycle()` | create/join/detach/cancel/cleanup/robust mutex |
 | `TLS-001` | `RuntimeThreadProbe.perThreadIdentity()` | TLS module、DTV、errno、Java Thread/JNIEnv 一致 |
 | `SIGNAL-001` | `RuntimeSignalProbe.threadDirected()` | mask/pending/ucontext/altstack/SA_RESTART |
@@ -1051,7 +1185,7 @@ Service、线程、Surface 和 JNI ref 在单个用例结束时清理。
 | --- | --- |
 | AArch64 ISA / 解码块缓存 | `nativevm/a64_cpu.cc`、`nativevm/a64_cpu.h`、`nativevm/a64_crypto.cc`、`nativevm/a64_crypto.h`、`target-app/src/main/cpp/a64_block_cache.S`、`target-app/src/main/cpp/runtime_a64_probe.cpp` |
 | AArch64 测试入口 | `tools/nativevm_tests.sh` |
-| VFS/syscall | `nativevm/guest_syscall.h`、`nativevm/guest_syscall.cc`、`nativevm/guest_native_runtime.cc` |
+| VFS/syscall | `nativevm/syscall_runtime.h`、`nativevm/syscall_{dispatch,fd,vfs,io,event,net}.cc`、`nativevm/guest_native_runtime.cc` |
 | pthread/TLS | `nativevm/guest_thread.h`、`nativevm/guest_futex.h`、`nativevm/guest_address_space.h` |
 | signal | `nativevm/guest_signal.h`、`nativevm/guest_signal.cc` |
 | JNI 线程与引用 | `guest_jni/jni_env.cc`、`guest_jni/handle_table.h`、`native_binding/guest_native_jni_runtime.cc` |

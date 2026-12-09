@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include <cstdlib>
 #include <unistd.h>
 
 #include "nativevm/guest_native_runtime.h"
@@ -59,6 +60,11 @@ int main(int argc, char** argv) {
   }
 
   dexvm::nativevm::GuestNativeRuntime runtime;
+  char process_root_template[] = "/tmp/dexvm-fixture-root-XXXXXX";
+  char* process_root = ::mkdtemp(process_root_template);
+  if (process_root == nullptr) return 1;
+  runtime.SetProcessIdentity("com.dexvm.host", process_root, 10001, 10000,
+                             20001);
   dexvm::nativevm::NativeLoadResult payload =
       runtime.Load(payload_elf, "/data/app/lib/arm64/libhardened_payload.so");
   if (!payload.ok) {
@@ -285,7 +291,7 @@ int main(int argc, char** argv) {
   dexvm::nativevm::NativeCallResult identity = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_c", {0, 0});
   const uint32_t expected_identity =
-      1u ^ static_cast<uint32_t>(::getpid());
+      1u ^ 10001u;
   if (!identity.ok ||
       (static_cast<uint32_t>(identity.value) != expected_identity &&
        static_cast<uint32_t>(identity.value) != (expected_identity ^ 1u))) {

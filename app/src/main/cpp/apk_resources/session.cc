@@ -875,6 +875,48 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
       } else if (f.elem == "uses-sdk") {
         AttrInt(f, "minSdkVersion", &manifest_.min_sdk);
         AttrInt(f, "targetSdkVersion", &manifest_.target_sdk);
+      } else if (f.elem == "uses-permission" ||
+                 f.elem == "uses-permission-sdk-23" ||
+                 f.elem == "uses-permission-sdk-m") {
+        const std::string permission = AttrStr(f, "name");
+        if (!permission.empty() &&
+            std::find(manifest_.requested_permissions.begin(),
+                      manifest_.requested_permissions.end(),
+                      permission) ==
+                manifest_.requested_permissions.end()) {
+          manifest_.requested_permissions.push_back(permission);
+          RequestedPermissionEntry entry;
+          entry.name = permission;
+          entry.sdk_23 = f.elem == "uses-permission-sdk-23";
+          AttrInt(f, "maxSdkVersion", &entry.max_sdk);
+          manifest_.requested_permission_entries.push_back(std::move(entry));
+        }
+      } else if (f.elem == "permission") {
+        PermissionEntry permission;
+        permission.name = AttrStr(f, "name");
+        if (!permission.name.empty()) {
+          int32_t level = 0;
+          if (AttrInt(f, "protectionLevel", &level)) {
+            const uint32_t base = static_cast<uint32_t>(level) & 0xf;
+            if (base == 0) {
+              permission.protection_level = "normal";
+            } else if (base == 1) {
+              permission.protection_level = "dangerous";
+            } else if (base == 2) {
+              permission.protection_level = "signature";
+            } else if (base == 3) {
+              permission.protection_level = "signatureOrSystem";
+            } else if (base == 4) {
+              permission.protection_level = "internal";
+            } else {
+              permission.protection_level = std::to_string(level);
+            }
+          } else {
+            permission.protection_level = AttrStr(f, "protectionLevel");
+          }
+          permission.permission_group = AttrStr(f, "permissionGroup");
+          manifest_.permissions.push_back(std::move(permission));
+        }
       } else if (f.elem == "application") {
         manifest_.application_class = AttrStr(f, "name");
         manifest_.application_meta_data = std::move(f.metas);

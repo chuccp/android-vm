@@ -1,0 +1,507 @@
+#include "nativevm/syscall_runtime.h"
+#include "nativevm/guest_signal.h"
+#include "nativevm/syscall_internal.h"
+
+namespace dexvm::nativevm {
+using namespace syscall_internal;
+
+GuestSyscallResult GuestSyscallDispatcher::Socket(int domain, int type,
+                                                  int protocol) {
+  const int guest_flags =
+      ((type & kGuestSockNonblock) != 0 ? kLinuxONonblock : 0) |
+      ((type & kGuestSockCloexec) != 0 ? kLinuxOCloexec : 0);
+  const int host_fd = ::socket(domain, type & 0xF, protocol);
+  if (host_fd < 0) return GuestSyscallResult::Error(errno);
+  if ((guest_flags & kLinuxONonblock) != 0) {
+    ::fcntl(host_fd, F_SETFL, ::fcntl(host_fd, F_GETFL) | O_NONBLOCK);
+  }
+  if ((guest_flags & kLinuxOCloexec) != 0) {
+    ::fcntl(host_fd, F_SETFD, FD_CLOEXEC);
+  }
+  const uint64_t guest_fd = AddGuestFd(host_fd, true, {}, guest_flags);
+  {
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    files_[guest_fd].guest_path =
+        "socket:[" + std::to_string(guest_fd) + "]";
+  }
+  return GuestSyscallResult::Ok(guest_fd);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SocketPair(uint64_t output,
+                                                      int domain, int type,
+                                                      int protocol) {
+  const int guest_flags =
+      ((type & kGuestSockNonblock) != 0 ? kLinuxONonblock : 0) |
+      ((type & kGuestSockCloexec) != 0 ? kLinuxOCloexec : 0);
+  int host_pair[2] = {-1, -1};
+  if (::socketpair(domain, type & 0xF, protocol, host_pair) != 0) {
+    return GuestSyscallResult::Error(errno);
+  }
+  for (int host_fd : host_pair) {
+    if ((guest_flags & kLinuxONonblock) != 0) {
+      ::fcntl(host_fd, F_SETFL, ::fcntl(host_fd, F_GETFL) | O_NONBLOCK);
+    }
+    if ((guest_flags & kLinuxOCloexec) != 0) {
+      ::fcntl(host_fd, F_SETFD, FD_CLOEXEC);
+    }
+  }
+  const uint64_t first = AddGuestFd(host_pair[0], true, {}, guest_flags);
+  const uint64_t second = AddGuestFd(host_pair[1], true, {}, guest_flags);
+  {
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    files_[first].guest_path =
+        "socket:[" + std::to_string(first) + "]";
+    files_[second].guest_path =
+        "socket:[" + std::to_string(second) + "]";
+  }
+  if (!address_space_.IsWritable(output, 8)) {
+    Close(first);
+    Close(second);
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  address_space_.WriteU32(output, static_cast<uint32_t>(first));
+  address_space_.WriteU32(output + 4, static_cast<uint32_t>(second));
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Bind(uint64_t guest_fd,
+                                                uint64_t address,
+                                                uint64_t address_length) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0)
+    return GuestSyscallResult::Error(EBADF);
+  if (address_length > 4096 ||
+      !address_space_.IsReadable(address, address_length)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  return ::bind(host_fd, reinterpret_cast<const sockaddr *>(address),
+                static_cast<socklen_t>(address_length)) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Listen(uint64_t guest_fd,
+                                                  int backlog) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0)
+    return GuestSyscallResult::Error(EBADF);
+  return ::listen(host_fd, backlog) == 0 ? GuestSyscallResult::Ok()
+                                         : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Accept(uint64_t guest_fd,
+                                                  uint64_t address,
+                                                  uint64_t address_length,
+                                                  bool peer, int flags) {
+  (void)peer;
+  if ((flags & ~(kLinuxONonblock | kLinuxOCloexec)) != 0) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0)
+    return GuestSyscallResult::Error(EBADF);
+  socklen_t host_length = 0;
+  sockaddr *host_address = nullptr;
+  if (address_length != 0) {
+    uint32_t guest_length = 0;
+    if (!address_space_.ReadU32(address_length, &guest_length) ||
+        guest_length > 4096 ||
+        !address_space_.IsWritable(address, guest_length)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    host_length = guest_length;
+    host_address = reinterpret_cast<sockaddr *>(address);
+  }
+  const int accepted = ::accept(
+      host_fd, host_address, host_address == nullptr ? nullptr : &host_length);
+  if (accepted < 0)
+    return GuestSyscallResult::Error(errno);
+  if (host_address != nullptr) {
+    address_space_.WriteU32(address_length, host_length);
+  }
+  if ((flags & kLinuxONonblock) != 0) {
+    ::fcntl(accepted, F_SETFL, ::fcntl(accepted, F_GETFL) | O_NONBLOCK);
+  }
+  if ((flags & kLinuxOCloexec) != 0) {
+    ::fcntl(accepted, F_SETFD, FD_CLOEXEC);
+  }
+  const uint64_t accepted_guest_fd =
+      AddGuestFd(accepted, true, {}, flags);
+  {
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    files_[accepted_guest_fd].guest_path =
+        "socket:[" + std::to_string(accepted_guest_fd) + "]";
+  }
+  return GuestSyscallResult::Ok(accepted_guest_fd);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SocketName(uint64_t guest_fd,
+                                                      uint64_t address,
+                                                      uint64_t address_length,
+                                                      bool peer) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0)
+    return GuestSyscallResult::Error(EBADF);
+  uint32_t guest_length = 0;
+  if (address_length == 0 ||
+      !address_space_.ReadU32(address_length, &guest_length) ||
+      guest_length > 4096 ||
+      !address_space_.IsWritable(address, guest_length)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  socklen_t host_length = guest_length;
+  const int status =
+      peer ? ::getpeername(host_fd, reinterpret_cast<sockaddr *>(address),
+                           &host_length)
+           : ::getsockname(host_fd, reinterpret_cast<sockaddr *>(address),
+                           &host_length);
+  if (status != 0)
+    return GuestSyscallResult::Error(errno);
+  address_space_.WriteU32(address_length, host_length);
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Connect(uint64_t guest_fd,
+                                                   uint64_t address,
+                                                   uint64_t address_length) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0)
+    return GuestSyscallResult::Error(EBADF);
+  if (address_length > 4096 ||
+      !address_space_.IsReadable(address, address_length)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  return ::connect(host_fd, reinterpret_cast<const sockaddr *>(address),
+                   static_cast<socklen_t>(address_length)) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult
+GuestSyscallDispatcher::SendTo(uint64_t guest_fd, uint64_t buffer,
+                               uint64_t length, int flags, uint64_t address,
+                               uint64_t address_length, bool receive) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0)
+    return GuestSyscallResult::Error(EBADF);
+  if ((receive ? !address_space_.IsWritable(buffer, length)
+               : !address_space_.IsReadable(buffer, length)) ||
+      (address != 0 && address_length > 4096)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  const ssize_t result =
+      receive
+          ? ::recvfrom(
+                host_fd, reinterpret_cast<void *>(buffer), length, flags,
+                address == 0 ? nullptr : reinterpret_cast<sockaddr *>(address),
+                address == 0 ? nullptr
+                             : reinterpret_cast<socklen_t *>(address_length))
+          : ::sendto(host_fd, reinterpret_cast<const void *>(buffer), length,
+                     flags,
+                     address == 0 ? nullptr
+                                  : reinterpret_cast<const sockaddr *>(address),
+                     static_cast<socklen_t>(address_length));
+  return result < 0 ? GuestSyscallResult::Error(errno)
+                    : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SendMsg(uint64_t guest_fd,
+                                                   uint64_t message,
+                                                   int flags) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  GuestMsgHdr guest{};
+  if (!address_space_.Read(message, &guest, sizeof(guest)) ||
+      guest.iov_length > 1024 || guest.control_length > 65536 ||
+      guest.name_length > 4096) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  std::vector<iovec> vectors(static_cast<size_t>(guest.iov_length));
+  for (size_t index = 0; index < vectors.size(); ++index) {
+    GuestIoVec vector{};
+    if (!address_space_.Read(
+            guest.iov + index * sizeof(GuestIoVec), &vector, sizeof(vector)) ||
+        vector.length > SIZE_MAX ||
+        !address_space_.IsReadable(vector.base, vector.length)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    vectors[index].iov_base = reinterpret_cast<void *>(vector.base);
+    vectors[index].iov_len = static_cast<size_t>(vector.length);
+  }
+  if (guest.name != 0 &&
+      !address_space_.IsReadable(guest.name, guest.name_length)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  std::vector<uint8_t> host_control;
+  if (guest.control != 0 && guest.control_length != 0) {
+    std::vector<uint8_t> control(static_cast<size_t>(guest.control_length));
+    if (!address_space_.Read(guest.control, control.data(), control.size())) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    size_t offset = 0;
+    while (offset + sizeof(GuestControlHeader) <= control.size()) {
+      GuestControlHeader header{};
+      std::memcpy(&header, control.data() + offset, sizeof(header));
+      if (header.length < sizeof(header) ||
+          header.length > control.size() - offset ||
+          GuestControlAlign(header.length) > control.size() - offset) {
+        return GuestSyscallResult::Error(EINVAL);
+      }
+      if (header.level == 1 && header.type == 1) {
+        const size_t payload =
+            static_cast<size_t>(header.length) - sizeof(header);
+        if (payload % sizeof(uint32_t) != 0) {
+          return GuestSyscallResult::Error(EINVAL);
+        }
+        const size_t count = payload / sizeof(uint32_t);
+        std::vector<int> host_fds(count);
+        for (size_t index = 0; index < count; ++index) {
+          uint32_t passed_fd = 0;
+          std::memcpy(&passed_fd,
+                      control.data() + offset + sizeof(header) +
+                          index * sizeof(uint32_t),
+                      sizeof(passed_fd));
+          host_fds[index] = HostFd(passed_fd);
+          if (host_fds[index] < 0) {
+            return GuestSyscallResult::Error(EBADF);
+          }
+        }
+        const size_t begin = host_control.size();
+        const size_t cmsg_length = CMSG_LEN(count * sizeof(int));
+        host_control.resize(begin + CMSG_SPACE(count * sizeof(int)), 0);
+        cmsghdr *cmsg =
+            reinterpret_cast<cmsghdr *>(host_control.data() + begin);
+        cmsg->cmsg_len = cmsg_length;
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        if (!host_fds.empty()) {
+          std::memcpy(CMSG_DATA(cmsg), host_fds.data(),
+                      host_fds.size() * sizeof(int));
+        }
+      }
+      offset += GuestControlAlign(header.length);
+    }
+  }
+  msghdr host{};
+  host.msg_name = guest.name == 0 ? nullptr
+                                  : reinterpret_cast<void *>(guest.name);
+  host.msg_namelen = guest.name_length;
+  host.msg_iov = vectors.data();
+  host.msg_iovlen = vectors.size();
+  host.msg_control =
+      host_control.empty() ? nullptr : host_control.data();
+  host.msg_controllen = host_control.size();
+  host.msg_flags = 0;
+  const ssize_t result = ::sendmsg(host_fd, &host, flags);
+  return result < 0 ? GuestSyscallResult::Error(errno)
+                    : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
+}
+
+GuestSyscallResult GuestSyscallDispatcher::RecvMsg(uint64_t guest_fd,
+                                                   uint64_t message,
+                                                   int flags) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  GuestMsgHdr guest{};
+  if (!address_space_.Read(message, &guest, sizeof(guest)) ||
+      guest.iov_length > 1024 || guest.control_length > 65536 ||
+      guest.name_length > 4096) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  std::vector<iovec> vectors(static_cast<size_t>(guest.iov_length));
+  for (size_t index = 0; index < vectors.size(); ++index) {
+    GuestIoVec vector{};
+    if (!address_space_.Read(
+            guest.iov + index * sizeof(GuestIoVec), &vector, sizeof(vector)) ||
+        vector.length > SIZE_MAX ||
+        !address_space_.IsWritable(vector.base, vector.length)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    vectors[index].iov_base = reinterpret_cast<void *>(vector.base);
+    vectors[index].iov_len = static_cast<size_t>(vector.length);
+  }
+  if (guest.name != 0 &&
+      !address_space_.IsWritable(guest.name, guest.name_length)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  std::vector<uint8_t> host_control(
+      static_cast<size_t>(guest.control_length));
+  msghdr host{};
+  host.msg_name = guest.name == 0 ? nullptr
+                                  : reinterpret_cast<void *>(guest.name);
+  host.msg_namelen = guest.name_length;
+  host.msg_iov = vectors.data();
+  host.msg_iovlen = vectors.size();
+  host.msg_control =
+      host_control.empty() ? nullptr : host_control.data();
+  host.msg_controllen = host_control.size();
+  host.msg_flags = 0;
+  const ssize_t result = ::recvmsg(host_fd, &host, flags);
+  if (result < 0) return GuestSyscallResult::Error(errno);
+
+  std::vector<uint32_t> passed_fds;
+  std::vector<int> host_received_fds;
+  for (cmsghdr *cmsg = CMSG_FIRSTHDR(&host); cmsg != nullptr;
+       cmsg = CMSG_NXTHDR(&host, cmsg)) {
+    if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len < CMSG_LEN(0)) {
+      continue;
+    }
+    const size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
+    const size_t count = payload / sizeof(int);
+    const int *fds = reinterpret_cast<const int *>(CMSG_DATA(cmsg));
+    for (size_t index = 0; index < count; ++index) {
+      host_received_fds.push_back(fds[index]);
+    }
+  }
+  size_t guest_control_length = 0;
+  const size_t required_control =
+      host_received_fds.empty()
+          ? 0
+          : GuestControlAlign(sizeof(GuestControlHeader) +
+                              host_received_fds.size() * sizeof(uint32_t));
+  if (!host_received_fds.empty() &&
+      guest.control_length >= required_control) {
+    for (int received_fd : host_received_fds) {
+      passed_fds.push_back(
+          static_cast<uint32_t>(AddGuestFd(received_fd, true)));
+    }
+    guest_control_length =
+        GuestControlAlign(sizeof(GuestControlHeader) +
+                          passed_fds.size() * sizeof(uint32_t));
+  } else {
+    for (int received_fd : host_received_fds) ::close(received_fd);
+  }
+  if (guest.control != 0) {
+    const size_t copy_length =
+        std::min<size_t>(guest_control_length, host_control.size());
+    std::vector<uint8_t> control(guest_control_length, 0);
+    if (!passed_fds.empty() && copy_length >= sizeof(GuestControlHeader)) {
+      GuestControlHeader header{
+          sizeof(GuestControlHeader) +
+              passed_fds.size() * sizeof(uint32_t),
+          1,
+          1};
+      std::memcpy(control.data(), &header, sizeof(header));
+      std::memcpy(control.data() + sizeof(header), passed_fds.data(),
+                  passed_fds.size() * sizeof(uint32_t));
+    }
+    if (copy_length != 0 &&
+        !address_space_.Write(guest.control, control.data(), copy_length)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+  }
+  address_space_.WriteU32(message + 8, host.msg_namelen);
+  address_space_.WriteU64(message + 40,
+                          std::min<size_t>(guest_control_length,
+                                           guest.control_length));
+  address_space_.WriteU32(message + 48, host.msg_flags);
+  return GuestSyscallResult::Ok(static_cast<uint64_t>(result));
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SendMmsg(uint64_t guest_fd,
+                                                    uint64_t messages,
+                                                    uint64_t count,
+                                                    int flags) {
+  if (count > 1024 || (HostFd(guest_fd) < 0)) {
+    return GuestSyscallResult::Error(
+        count > 1024 ? EINVAL : EBADF);
+  }
+  uint64_t sent = 0;
+  for (; sent < count; ++sent) {
+    const uint64_t message = messages + sent * sizeof(GuestMmsgHdr);
+    GuestSyscallResult result = SendMsg(guest_fd, message, flags);
+    if (result.error != 0) {
+      if (sent == 0) return GuestSyscallResult::Error(result.error);
+      break;
+    }
+    address_space_.WriteU32(
+        message + offsetof(GuestMmsgHdr, message_length),
+        static_cast<uint32_t>(result.value));
+  }
+  return GuestSyscallResult::Ok(sent);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::RecvMmsg(
+    uint64_t guest_fd, uint64_t messages, uint64_t count, int flags,
+    uint64_t timeout) {
+  if (count > 1024) return GuestSyscallResult::Error(EINVAL);
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  uint64_t timeout_seconds = 0;
+  uint64_t timeout_nanoseconds = 0;
+  if (timeout != 0 &&
+      (!address_space_.ReadU64(timeout, &timeout_seconds) ||
+       !address_space_.ReadU64(timeout + 8, &timeout_nanoseconds) ||
+       timeout_nanoseconds >= 1000000000)) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  const auto timeout_duration =
+      std::chrono::seconds(timeout_seconds) +
+      std::chrono::nanoseconds(timeout_nanoseconds);
+  const auto deadline = std::chrono::steady_clock::now() + timeout_duration;
+  uint64_t received = 0;
+  for (; received < count; ++received) {
+    if (timeout != 0) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        if (received == 0) return GuestSyscallResult::Error(EAGAIN);
+        break;
+      }
+      const int milliseconds =
+          static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                               deadline - now)
+                               .count());
+      pollfd ready{host_fd, POLLIN, 0};
+      const int status = ::poll(&ready, 1, milliseconds);
+      if (status < 0) {
+        if (received == 0) return GuestSyscallResult::Error(errno);
+        break;
+      }
+      if (status == 0) {
+        if (received == 0) return GuestSyscallResult::Error(EAGAIN);
+        break;
+      }
+    }
+    const uint64_t message = messages + received * sizeof(GuestMmsgHdr);
+    GuestSyscallResult result = RecvMsg(guest_fd, message, flags);
+    if (result.error != 0) {
+      if (received == 0) return GuestSyscallResult::Error(result.error);
+      break;
+    }
+    address_space_.WriteU32(
+        message + offsetof(GuestMmsgHdr, message_length),
+        static_cast<uint32_t>(result.value));
+  }
+  return GuestSyscallResult::Ok(received);
+}
+
+GuestSyscallResult
+GuestSyscallDispatcher::SetSockOpt(uint64_t guest_fd, int level, int option,
+                                   uint64_t value, uint64_t length, bool get) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0)
+    return GuestSyscallResult::Error(EBADF);
+  if (get) {
+    socklen_t host_length = static_cast<socklen_t>(length);
+    return ::getsockopt(host_fd, level, option, reinterpret_cast<void *>(value),
+                        &host_length) == 0
+               ? GuestSyscallResult::Ok()
+               : GuestSyscallResult::Error(errno);
+  }
+  return ::setsockopt(host_fd, level, option,
+                      reinterpret_cast<const void *>(value),
+                      static_cast<socklen_t>(length)) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Shutdown(uint64_t guest_fd,
+                                                    int how) {
+  const int host_fd = HostFd(guest_fd);
+  if (host_fd < 0)
+    return GuestSyscallResult::Error(EBADF);
+  return ::shutdown(host_fd, how) == 0 ? GuestSyscallResult::Ok()
+                                       : GuestSyscallResult::Error(errno);
+}
+} // namespace dexvm::nativevm

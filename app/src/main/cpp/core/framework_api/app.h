@@ -112,6 +112,22 @@ Value ActSetTheme(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value CtxGetNoBackupFilesDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetPackageManager(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetPackageName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CtxCheckSelfPermission(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok);
+Value CtxCheckCallingOrSelfPermission(VMState& state, VObject* self,
+                                      const Value* args, size_t n, bool* ok);
+Value CtxCheckCallingPermission(VMState& state, VObject* self, const Value* args,
+                                size_t n, bool* ok);
+Value CtxCheckPermission(VMState& state, VObject* self, const Value* args,
+                         size_t n, bool* ok);
+Value CtxEnforceCallingOrSelfPermission(VMState& state, VObject* self,
+                                        const Value* args, size_t n, bool* ok);
+Value CtxEnforcePermission(VMState& state, VObject* self, const Value* args,
+                           size_t n, bool* ok);
+Value CtxRevokeSelfPermissionOnKill(VMState& state, VObject* self,
+                                    const Value* args, size_t n, bool* ok);
+Value CtxRevokeSelfPermissionsOnKill(VMState& state, VObject* self,
+                                     const Value* args, size_t n, bool* ok);
 Value CtxGetSharedPreferences(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetSharedPreferencesPath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

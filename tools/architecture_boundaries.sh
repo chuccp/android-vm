@@ -45,6 +45,16 @@ if [ -e "$CPP/core/builtins_internal.h" ] ||
   status=1
 fi
 
+legacy_syscall_files="$(
+  find "$CPP/nativevm" "$CPP/tests/nativevm" -maxdepth 1 \
+    -name 'guest_syscall*' -print
+)"
+if [ -n "$legacy_syscall_files" ]; then
+  printf 'boundary violation: legacy Guest syscall files still exist\n%s\n' \
+    "$legacy_syscall_files" >&2
+  status=1
+fi
+
 stale="$(
   rg -n 'src/main/cpp/(jni|session)/|#include "(jni|session)/(session|class_loader|jni_env|native_manager)|dexvm::session::(Session::|LoaderState\b|LoaderRegistry\b|DescriptorToDot\b|DotToDescriptor\b|ReadResource|ReadZip|LookupResource|ParseResource|ReadAsset)' \
     "$CPP" "$ROOT/tools" "$ROOT/README.md" \

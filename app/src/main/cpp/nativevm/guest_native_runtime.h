@@ -16,7 +16,7 @@
 #include "nativevm/guest_address_space.h"
 #include "nativevm/guest_native_types.h"
 #include "nativevm/guest_signal.h"
-#include "nativevm/guest_syscall.h"
+#include "nativevm/syscall_runtime.h"
 #include "nativevm/guest_thread.h"
 
 namespace dexvm::nativevm {
@@ -100,6 +100,7 @@ public:
   int DetachCurrentGuestThread();
   bool CurrentGuestThreadAttached() const;
   bool SetGuestPageSize(uint32_t page_size, std::string *error);
+  bool SendProcessSignal(int signal_number);
   bool UnloadGuestModule(uint64_t module_base, std::string *error) {
     return UnloadGuestLibrary(module_base, error);
   }
@@ -182,11 +183,16 @@ private:
   uint32_t process_virtual_pid_ = 0;
   uint32_t process_virtual_parent_pid_ = 0;
   uint32_t process_virtual_uid_ = 0;
+  uint32_t process_virtual_group_id_ = 0;
+  uint32_t process_virtual_session_id_ = 0;
   uint32_t next_fork_pid_ = 20000;
   GuestChildPidAllocator child_pid_allocator_ = nullptr;
   void* child_pid_allocator_ctx_ = nullptr;
+  std::mutex process_children_mutex_;
   std::map<uint32_t, pid_t> guest_to_host_child_pid_;
   std::map<pid_t, uint32_t> host_to_guest_child_pid_;
+  std::map<uint32_t, uint32_t> guest_child_process_group_;
+  std::map<uint32_t, uint32_t> guest_child_session_id_;
   std::mutex pthread_key_mutex_;
   std::map<uint32_t, uint64_t> pthread_key_destructors_;
   A64Cpu::ExternalCall external_fallback_;

@@ -33,6 +33,18 @@ struct MetaEntry {
   float f = 0.0f;    // kFloat 值
 };
 
+struct PermissionEntry {
+  std::string name;
+  std::string protection_level;
+  std::string permission_group;
+};
+
+struct RequestedPermissionEntry {
+  std::string name;
+  int32_t max_sdk = 0;
+  bool sdk_23 = false;
+};
+
 // manifest 声明的 Provider（docs 19.2 install 顺序：descending initOrder）。
 // 值投影面 = AOSP android.content.pm.ProviderInfo 公开字段语义源：
 // authorities 原串保留（';' 多值不拆，ProviderInfo.authority 同口径）；
@@ -91,6 +103,11 @@ struct ManifestInfo {
   std::string application_class;  // android:name，无则空
   int32_t min_sdk = 0;
   int32_t target_sdk = 0;
+  // <uses-permission> / <uses-permission-sdk-23> 声明序；PackageInfo 与
+  // Context.checkSelfPermission 的安装期请求快照。
+  std::vector<std::string> requested_permissions;
+  std::vector<RequestedPermissionEntry> requested_permission_entries;
+  std::vector<PermissionEntry> permissions;  // <permission> 声明
   std::vector<ProviderEntry> providers;   // 声明顺序
   std::vector<ServiceEntry> services;     // 声明顺序（getServiceInfo 投影面）
   std::vector<ActivityEntry> activities;  // 声明顺序（getActivityInfo 投影面）

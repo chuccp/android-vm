@@ -16,6 +16,7 @@ void ThrowClassCastException(VMState& state, std::string_view from_desc, std::st
 void ThrowOutOfMemoryError(VMState& state, std::string_view msg);
 void ThrowArithmeticException(VMState& state, std::string_view msg);
 void ThrowUnsupportedOperationException(VMState& state, std::string_view msg);
+void ThrowSecurityException(VMState& state, std::string_view msg);
 
 // try/handler 解析（art_method.cc:328-365）：
 // 在 frame 所属方法的 try 区中查找覆盖 dex_pc 的 handler。

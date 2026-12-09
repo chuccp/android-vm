@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 #include "nativevm/a64_cpu.h"
 #include "nativevm/guest_thread.h"
@@ -23,8 +24,16 @@ class GuestSignalDispatcher {
   ~GuestSignalDispatcher();
 
   static bool IsSignalSymbol(const std::string& name);
+  void SetProcessIdentity(uint32_t process_id) {
+    process_id_ = process_id != 0 ? process_id
+                                  : static_cast<uint32_t>(::getpid());
+  }
   bool HandleExternal(const std::string& name, A64Cpu& cpu,
                       std::string* error);
+  bool SendProcessSignal(int signal_number);
+  bool HasPendingSignal(uint64_t mask);
+  bool WaitForPendingSignal(uint64_t mask, bool nonblocking,
+                            uint32_t *signal_number);
   bool Deliver(int signal_number, GuestThread* thread, A64Cpu& cpu,
                std::string* error, bool apply_context = false);
   bool HandleFault(A64FaultKind kind, A64Cpu& cpu, std::string* error);
@@ -52,6 +61,11 @@ class GuestSignalDispatcher {
   void ClearPending(ThreadState& state, int signal_number);
   bool QueueSignal(int signal_number, GuestThread* thread, A64Cpu& cpu,
                    std::string* error);
+  bool QueueProcessSignal(int signal_number, GuestThread* current,
+                          A64Cpu& cpu, std::string* error);
+  void TerminateThreadGroup(int signal_number);
+  void StopThreadGroup();
+  void ContinueThreadGroup();
   int SetErrno(GuestThread* thread, int errno_value);
   bool WriteSet(uint64_t address, uint64_t mask);
   bool ReadSet(uint64_t address, uint64_t* mask) const;
@@ -75,6 +89,10 @@ class GuestSignalDispatcher {
   std::map<GuestThread*, ThreadState> thread_states_;
   std::map<int, SignalAction> actions_;
   std::atomic<uint64_t> pending_signal_count_{0};
+  std::atomic<bool> process_stopped_{false};
+  std::mutex stop_mutex_;
+  std::condition_variable stop_cv_;
+  uint32_t process_id_ = 0;
 };
 
 }  // namespace dexvm::nativevm

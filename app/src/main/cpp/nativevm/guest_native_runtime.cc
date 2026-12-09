@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <locale.h>
+#include <signal.h>
 #include <wchar.h>
 #include <unistd.h>
 
@@ -46,9 +47,12 @@
 #include "nativevm/guest_format.h"
 #include "nativevm/guest_math.h"
 #include "nativevm/guest_string.h"
+#include "nativevm/syscall_internal.h"
 
 namespace dexvm::nativevm {
 namespace {
+
+constexpr uint64_t kGuestAtFdcwd = static_cast<uint64_t>(-100);
 
 #if defined(__LP64__)
 struct GuestStatFs {
@@ -106,6 +110,7 @@ std::string ReplaceStatusIdentity(const std::string &input,
                                   const std::string &package_name,
                                   uint32_t tgid, uint32_t pid,
                                   uint32_t parent_pid, uint32_t uid,
+                                  uint32_t group_id, uint32_t session_id,
                                   const std::string &thread_name = {}) {
   if (pid == 0) pid = static_cast<uint32_t>(::getpid());
   if (tgid == 0) tgid = pid;
@@ -126,6 +131,9 @@ std::string ReplaceStatusIdentity(const std::string &input,
       output << "Pid:\t" << pid << '\n';
     } else if (line.rfind("PPid:", 0) == 0) {
       output << "PPid:\t" << parent_pid << '\n';
+      output << "NStgid:\t" << tgid << "\nNSpid:\t" << pid
+             << "\nNSpgid:\t" << group_id << "\nNSsid:\t" << session_id
+             << '\n';
     } else if (line.rfind("TracerPid:", 0) == 0) {
       output << "TracerPid:\t0\n";
     } else if (line.rfind("Uid:", 0) == 0) {
@@ -134,6 +142,11 @@ std::string ReplaceStatusIdentity(const std::string &input,
     } else if (line.rfind("Gid:", 0) == 0) {
       output << "Gid:\t" << gid << '\t' << gid << '\t' << gid << '\t' << gid
              << '\n';
+    } else if (line.rfind("NStgid:", 0) == 0 ||
+               line.rfind("NSpid:", 0) == 0 ||
+               line.rfind("NSpgid:", 0) == 0 ||
+               line.rfind("NSsid:", 0) == 0) {
+      continue;
     } else {
       output << line << '\n';
     }
@@ -143,6 +156,7 @@ std::string ReplaceStatusIdentity(const std::string &input,
 
 std::string GuestStatusDocument(const std::string &package_name, uint32_t tgid,
                                 uint32_t pid, uint32_t parent_pid, uint32_t uid,
+                                uint32_t group_id, uint32_t session_id,
                                 const std::string &thread_name = {}) {
   std::string status;
   if (!ReadHostFile("/proc/self/status", &status)) {
@@ -157,7 +171,9 @@ std::string GuestStatusDocument(const std::string &package_name, uint32_t tgid,
     status = fallback.str();
   }
   return ReplaceStatusIdentity(status, package_name, tgid, pid, parent_pid,
-                               uid, thread_name);
+                               uid, group_id != 0 ? group_id : pid,
+                               session_id != 0 ? session_id : pid,
+                               thread_name);
 }
 
 bool IsPlatformLibraryDependency(const std::string &name) {
@@ -256,11 +272,16 @@ struct GuestNativeRuntime::ExternalCallContext {
   uint32_t &process_virtual_pid_;
   uint32_t &process_virtual_parent_pid_;
   uint32_t &process_virtual_uid_;
+  uint32_t &process_virtual_group_id_;
+  uint32_t &process_virtual_session_id_;
   GuestNativeRuntime::GuestChildPidAllocator &child_pid_allocator_;
   void *&child_pid_allocator_ctx_;
   uint32_t &next_fork_pid_;
+  std::mutex &process_children_mutex_;
   std::map<uint32_t, pid_t> &guest_to_host_child_pid_;
   std::map<pid_t, uint32_t> &host_to_guest_child_pid_;
+  std::map<uint32_t, uint32_t> &guest_child_process_group_;
+  std::map<uint32_t, uint32_t> &guest_child_session_id_;
   bool &forked_child_process_;
 #if defined(__ANDROID__)
   uint64_t &crc_table_guest_;
@@ -271,7 +292,7 @@ struct GuestNativeRuntime::ExternalCallContext {
   std::function<bool(int)> set_syscall_error;
   std::function<bool()> raise_guest_abort;
   std::function<bool(uint64_t, const GuestSyscallDispatcher::Arguments &, bool)>
-      dispatch_guest_syscall;
+      dispatch_syscall;
   std::function<std::string(uint64_t)> read_string;
   std::function<GuestFileState *(uint64_t)> guest_file;
   std::function<GuestDirectoryState *(uint64_t)> guest_directory;
@@ -298,6 +319,13 @@ struct GuestNativeRuntime::ExternalCallContext {
   }
   bool ProjectVirtualFile(const std::string &path, std::string *bytes) const {
     return owner.ProjectVirtualFile(path, bytes);
+  }
+  int ResolveHostPath(uint64_t dirfd, const std::string &path,
+                      bool follow_final, bool write_access,
+                      std::string *host_path,
+                      std::string *resolved_guest_path = nullptr) const {
+    return syscalls_->ResolveHostPath(dirfd, path, follow_final, write_access,
+                                      host_path, resolved_guest_path);
   }
   uint64_t GuestCStringLength(uint64_t address) const {
     return owner.GuestCStringLength(address);
@@ -392,7 +420,10 @@ struct GuestNativeRuntime::ExternalCallContext {
     return finish(set_result(0));
   }
   if (name == "getresgid") {
-    const uint32_t id = static_cast<uint32_t>(::getgid());
+    const uint32_t id =
+        process_virtual_uid_ != 0
+            ? process_virtual_uid_
+            : static_cast<uint32_t>(::getgid());
     if (!address_space_.WriteU32(cpu.ReadX(0), id) ||
         !address_space_.WriteU32(cpu.ReadX(1), id) ||
         !address_space_.WriteU32(cpu.ReadX(2), id)) {
@@ -401,31 +432,115 @@ struct GuestNativeRuntime::ExternalCallContext {
     return finish(set_result(0));
   }
   if (name == "getgroups") {
-    return finish(set_result(static_cast<uint64_t>(::getgroups(
-        static_cast<int>(cpu.ReadX(0)),
-        reinterpret_cast<gid_t *>(static_cast<uintptr_t>(cpu.ReadX(1)))))));
+    const uint32_t count = static_cast<uint32_t>(cpu.ReadX(0));
+    if (count != 0 &&
+        !address_space_.IsWritable(cpu.ReadX(1), count * sizeof(uint32_t))) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(0));
   }
   if (name == "getsid") {
-    return finish(set_result(
-        static_cast<uint64_t>(::getsid(static_cast<pid_t>(cpu.ReadX(0))))));
+    const int32_t requested = static_cast<int32_t>(cpu.ReadX(0));
+    const uint32_t self_pid =
+        process_virtual_pid_ != 0 ? process_virtual_pid_
+                                  : static_cast<uint32_t>(::getpid());
+    if (requested == 0 || static_cast<uint32_t>(requested) == self_pid) {
+      return finish(set_result(process_virtual_session_id_));
+    }
+    if (requested > 0) {
+      std::lock_guard<std::mutex> lock(process_children_mutex_);
+      auto session =
+          guest_child_session_id_.find(static_cast<uint32_t>(requested));
+      if (session != guest_child_session_id_.end()) {
+        return finish(set_result(session->second));
+      }
+    }
+    return finish(set_syscall_error(ESRCH));
   }
   if (name == "getpgid") {
-    return finish(set_result(
-        static_cast<uint64_t>(::getpgid(static_cast<pid_t>(cpu.ReadX(0))))));
+    const int32_t requested = static_cast<int32_t>(cpu.ReadX(0));
+    const uint32_t self_pid =
+        process_virtual_pid_ != 0 ? process_virtual_pid_
+                                  : static_cast<uint32_t>(::getpid());
+    if (requested == 0 || static_cast<uint32_t>(requested) == self_pid) {
+      return finish(set_result(process_virtual_group_id_));
+    }
+    if (requested > 0) {
+      std::lock_guard<std::mutex> lock(process_children_mutex_);
+      auto group =
+          guest_child_process_group_.find(static_cast<uint32_t>(requested));
+      if (group != guest_child_process_group_.end()) {
+        return finish(set_result(group->second));
+      }
+    }
+    return finish(set_syscall_error(ESRCH));
   }
   if (name == "getpgrp") {
-    return finish(set_result(static_cast<uint64_t>(::getpgrp())));
+    return finish(set_result(process_virtual_group_id_));
+  }
+  if (name == "setpgid") {
+    const int32_t pid_arg = static_cast<int32_t>(cpu.ReadX(0));
+    const int32_t group_arg = static_cast<int32_t>(cpu.ReadX(1));
+    const uint32_t self_pid =
+        process_virtual_pid_ != 0 ? process_virtual_pid_
+                                  : static_cast<uint32_t>(::getpid());
+    const uint32_t target =
+        pid_arg == 0 ? self_pid : static_cast<uint32_t>(pid_arg);
+    const uint32_t group =
+        group_arg == 0 ? target : static_cast<uint32_t>(group_arg);
+    if (pid_arg < 0 || group_arg < 0 || target == 0 || group == 0 ||
+        (group != target && group != process_virtual_group_id_)) {
+      return finish(set_syscall_error(EINVAL));
+    }
+    if (target == self_pid) {
+      process_virtual_group_id_ = group;
+      syscalls_->SetProcessIdentity(
+          process_virtual_pid_, process_virtual_parent_pid_,
+          process_virtual_uid_, process_virtual_group_id_,
+          process_virtual_session_id_);
+      return finish(set_result(0));
+    }
+    std::lock_guard<std::mutex> lock(process_children_mutex_);
+    auto child = guest_to_host_child_pid_.find(target);
+    if (child == guest_to_host_child_pid_.end()) {
+      return finish(set_syscall_error(ESRCH));
+    }
+    guest_child_process_group_[target] = group;
+    return finish(set_result(0));
   }
   if (name == "sched_getaffinity") {
-    const uint64_t size = cpu.ReadX(1);
-    if (size == 0 || size > 1024 ||
-        !address_space_.IsWritable(cpu.ReadX(2), size)) {
-      return finish(set_negative_result(EINVAL));
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), 0, 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kSchedGetAffinity,
+                                  arguments, true));
+  }
+  if (name == "sched_setaffinity") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), 0, 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kSchedSetAffinity,
+                                  arguments, true));
+  }
+  if (name == "getcpu") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), 0, 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kGetcpu, arguments, true));
+  }
+  if (name == "clock_nanosleep") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
     }
-    std::vector<uint8_t> mask(static_cast<size_t>(size), 0);
-    mask[0] = static_cast<uint8_t>((1u << 8) - 1);
-    address_space_.Write(cpu.ReadX(2), mask.data(), mask.size());
-    return finish(set_result(0));
+    const GuestSyscallResult result = syscalls_->Dispatch(
+        syscall_numbers::kClockNanosleep, arguments, cpu, threads_->Current());
+    return finish(set_result(result.error == 0
+                                 ? 0
+                                 : static_cast<uint64_t>(result.error)));
+  }
+  if (name == "clock_getres") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kClockGetres, arguments,
+                                  true));
   }
   if (name == "__sched_cpucount") {
     const uint64_t size = cpu.ReadX(0);
@@ -451,7 +566,7 @@ struct GuestNativeRuntime::ExternalCallContext {
                                                 cpu.ReadX(2),
                                                 0,
                                                 0};
-    return finish(dispatch_guest_syscall(guest_syscall_numbers::kReadlinkAt, arguments,
+    return finish(dispatch_syscall(syscall_numbers::kReadlinkAt, arguments,
                                   true));
   }
   if (name == "sysinfo") {
@@ -891,53 +1006,44 @@ struct GuestNativeRuntime::ExternalCallContext {
     } else {
       errno = EINVAL;
       set_syscall_error(EINVAL);
-      return finish(true);
+      return finish(set_result(0));
     }
     uint64_t virtual_handle = 0;
     if (!plus && mode.rfind("r", 0) == 0 &&
         owner.OpenVirtualFile(path, flags, &virtual_handle)) {
       return finish(set_result(virtual_handle));
     }
-    std::string host_path = path;
-    if (!process_data_root_.empty()) {
-      if (path == "/tmp" || path.rfind("/tmp/", 0) == 0) {
-        const std::string tmp = process_data_root_ + "/cache/tmp";
-        ::mkdir((process_data_root_ + "/cache").c_str(), 0700);
-        ::mkdir(tmp.c_str(), 0700);
-        host_path = path == "/tmp" ? tmp : tmp + path.substr(4);
-      }
-      for (const std::string &data_alias :
-           {"/data/data/" + process_package_name_,
-            "/data/user/0/" + process_package_name_}) {
-        if (path == data_alias) {
-          host_path = process_data_root_;
-          break;
-        }
-        if (path.rfind(data_alias + "/", 0) == 0) {
-          host_path = process_data_root_ + path.substr(data_alias.size());
-          break;
-        }
-      }
-      for (const std::string &external_prefix :
-           {"/storage/emulated/0/Android/data/" + process_package_name_,
-            "/sdcard/Android/data/" + process_package_name_}) {
-        if (path == external_prefix) {
-          host_path = process_data_root_ + "/external";
-          break;
-        }
-        if (path.rfind(external_prefix + "/", 0) == 0) {
-          host_path = process_data_root_ + "/external" +
-                      path.substr(external_prefix.size());
-          break;
-        }
-      }
+    std::string host_path;
+    const bool write_access =
+        (flags & O_ACCMODE) != O_RDONLY ||
+        (flags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
+    const int path_error =
+        ResolveHostPath(kGuestAtFdcwd, path, true, write_access, &host_path);
+    if (path_error != 0) {
+      errno = path_error;
+      set_syscall_error(path_error);
+      return finish(set_result(0));
     }
-    if (host_path.rfind("/sdcard/", 0) == 0) {
-      host_path = "/storage/emulated/0/" + host_path.substr(8);
+    bool creating_new_file = false;
+    if ((flags & O_CREAT) != 0) {
+      struct stat existing {};
+      if (::stat(host_path.c_str(), &existing) != 0 && errno == ENOENT) {
+        creating_new_file = true;
+      }
     }
     errno = 0;
     const int fd = ::open(host_path.c_str(), flags | O_CLOEXEC, 0666);
     if (fd >= 0) {
+      if (creating_new_file) {
+        const mode_t guest_mode = static_cast<mode_t>(
+            syscalls_->GuestCreationMode(0666));
+        if (::fchmod(fd, guest_mode) != 0) {
+          const int status = errno;
+          ::close(fd);
+          set_syscall_error(status);
+          return finish(set_result(0));
+        }
+      }
       auto file = std::make_unique<GuestFileState>();
       file->fd = fd;
       std::lock_guard<std::mutex> lock(file_mutex_);
@@ -952,7 +1058,7 @@ struct GuestNativeRuntime::ExternalCallContext {
                           mode.c_str(), saved_errno);
 #endif
       set_syscall_error(saved_errno);
-      return finish(true);
+      return finish(set_result(0));
     }
   }
   if (name == "fdopen") {
@@ -1454,7 +1560,7 @@ struct GuestNativeRuntime::ExternalCallContext {
       return finish(false);
     address_space_.Write(scratch, formatted.c_str(), formatted.size() + 1);
     arguments[1] = scratch;
-    return finish(dispatch_guest_syscall(guest_syscall_numbers::kWrite, arguments,
+    return finish(dispatch_syscall(syscall_numbers::kWrite, arguments,
                                   true));
   }
   if (name == "vfprintf") {
@@ -2022,23 +2128,109 @@ struct GuestNativeRuntime::ExternalCallContext {
     return finish(set_result(value <= 0x7f ? value : static_cast<uint64_t>(EOF)));
   }
   if (name == "isatty") {
-    return finish(set_result(::isatty(static_cast<int>(cpu.ReadX(0)))));
+    const GuestSyscallResult result = syscalls_->IsTerminal(cpu.ReadX(0));
+    return finish(result.error == 0 ? set_result(result.value)
+                                    : set_syscall_error(result.error));
   }
   if (name == "chdir") {
-    return finish(set_negative_result(::chdir(read_string(cpu.ReadX(0)).c_str())));
+    const int status = syscalls_->ChangeDirectory(read_string(cpu.ReadX(0)));
+    return finish(status == 0 ? set_result(0) : set_syscall_error(status));
   }
   if (name == "fchmod") {
+    const GuestSyscallResult result =
+        syscalls_->FchmodFd(cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(1)));
+    return finish(result.error == 0 ? set_result(0)
+                                    : set_syscall_error(result.error));
+  }
+  if (name == "chmod") {
+    std::string host_path;
+    const int path_error =
+        ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(0)), true, true,
+                        &host_path);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
     return finish(set_negative_result(
-        ::fchmod(static_cast<int>(cpu.ReadX(0)), static_cast<mode_t>(cpu.ReadX(1)))));
+        ::chmod(host_path.c_str(), static_cast<mode_t>(cpu.ReadX(1)))));
+  }
+  if (name == "chown" || name == "lchown") {
+    const uint32_t uid = static_cast<uint32_t>(cpu.ReadX(1));
+    const uint32_t gid = static_cast<uint32_t>(cpu.ReadX(2));
+    const uint32_t current = process_virtual_uid_ != 0
+                                 ? process_virtual_uid_
+                                 : static_cast<uint32_t>(::getuid());
+    if ((uid != UINT32_MAX && uid != current) ||
+        (gid != UINT32_MAX && gid != current)) {
+      return finish(set_syscall_error(EPERM));
+    }
+    std::string host_path;
+    const int path_error = ResolveHostPath(
+        kGuestAtFdcwd, read_string(cpu.ReadX(0)), name == "chown", true,
+        &host_path);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
+    return finish(set_result(0));
+  }
+  if (name == "fchown") {
+    const uint32_t uid = static_cast<uint32_t>(cpu.ReadX(1));
+    const uint32_t gid = static_cast<uint32_t>(cpu.ReadX(2));
+    const uint32_t current = process_virtual_uid_ != 0
+                                 ? process_virtual_uid_
+                                 : static_cast<uint32_t>(::getuid());
+    if ((uid != UINT32_MAX && uid != current) ||
+        (gid != UINT32_MAX && gid != current)) {
+      return finish(set_syscall_error(EPERM));
+    }
+    const GuestSyscallResult fd = syscalls_->ValidateFd(cpu.ReadX(0));
+    if (fd.error != 0) return finish(set_syscall_error(fd.error));
+    return finish(set_result(0));
   }
   if (name == "fchmodat") {
+    const int flags = static_cast<int>(cpu.ReadX(3));
+    std::string host_path;
+    const int path_error =
+        ResolveHostPath(cpu.ReadX(0), read_string(cpu.ReadX(1)),
+                        (flags & 0x100) == 0, true, &host_path);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
     return finish(set_negative_result(::fchmodat(
-        static_cast<int>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str(),
-        static_cast<mode_t>(cpu.ReadX(2)), static_cast<int>(cpu.ReadX(3)))));
+        AT_FDCWD, host_path.c_str(), static_cast<mode_t>(cpu.ReadX(2)),
+        flags)));
+  }
+  if (name == "fstatfs" || name == "fstatfs64") {
+    const GuestSyscallResult result =
+        syscalls_->Fstatfs(cpu.ReadX(0), cpu.ReadX(1));
+    return finish(result.error == 0 ? set_result(result.value)
+                                    : set_syscall_error(result.error));
   }
   if (name == "fdopendir") {
-    return finish(set_result(reinterpret_cast<uint64_t>(
-        ::fdopendir(static_cast<int>(cpu.ReadX(0))))));
+    const GuestSyscallResult duplicate =
+        syscalls_->DuplicateHostFd(cpu.ReadX(0));
+    if (duplicate.error != 0) {
+      return finish(set_syscall_error(duplicate.error));
+    }
+    errno = 0;
+    DIR *stream = ::fdopendir(static_cast<int>(duplicate.value));
+    if (stream == nullptr) {
+      const int status = errno == 0 ? EIO : errno;
+      ::close(static_cast<int>(duplicate.value));
+      return finish(set_syscall_error(status));
+    }
+    GuestSyscallDispatcher::Arguments close_arguments{cpu.ReadX(0), 0, 0, 0,
+                                                      0, 0};
+    dispatch_syscall(syscall_numbers::kClose, close_arguments, true);
+    const uint64_t handle = AllocateGuest(1, 8, error);
+    const uint64_t entry_buffer = AllocateGuest(280, 8, error);
+    if (handle == 0 || entry_buffer == 0) {
+      if (handle != 0) ReleaseGuestAllocation(handle);
+      if (entry_buffer != 0) ReleaseGuestAllocation(entry_buffer);
+      ::closedir(stream);
+      return finish(set_syscall_error(ENOMEM));
+    }
+    auto state = std::make_unique<GuestDirectoryState>();
+    state->stream = stream;
+    state->entry_buffer = entry_buffer;
+    {
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      guest_directories_[handle] = std::move(state);
+    }
+    return finish(set_result(handle));
   }
   if (name == "fseeko") {
     GuestFileState *file = guest_file(cpu.ReadX(0));
@@ -2075,33 +2267,95 @@ struct GuestNativeRuntime::ExternalCallContext {
                                              file->stream)));
   }
   if (name == "link") {
+    std::string source;
+    std::string destination;
+    int path_error = ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(0)),
+                                     false, false, &source);
+    if (path_error == 0) {
+      path_error = ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(1)),
+                                   false,
+                                   true, &destination);
+    }
+    if (path_error != 0) return finish(set_syscall_error(path_error));
     return finish(set_negative_result(
-        ::link(read_string(cpu.ReadX(0)).c_str(), read_string(cpu.ReadX(1)).c_str())));
+        ::link(source.c_str(), destination.c_str())));
   }
   if (name == "symlink") {
+    std::string destination;
+    const int path_error = ResolveHostPath(kGuestAtFdcwd,
+                                           read_string(cpu.ReadX(1)),
+                                           false, true, &destination);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
     return finish(set_negative_result(
-        ::symlink(read_string(cpu.ReadX(0)).c_str(), read_string(cpu.ReadX(1)).c_str())));
+        ::symlink(read_string(cpu.ReadX(0)).c_str(), destination.c_str())));
   }
   if (name == "rename") {
-    return finish(set_negative_result(
-        ::rename(read_string(cpu.ReadX(0)).c_str(), read_string(cpu.ReadX(1)).c_str())));
+    std::string source;
+    std::string destination;
+    int path_error = ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(0)),
+                                     false, true, &source);
+    if (path_error == 0) {
+      path_error = ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(1)),
+                                   false,
+                                   true, &destination);
+    }
+    if (path_error != 0) return finish(set_syscall_error(path_error));
+    return finish(
+        set_negative_result(::rename(source.c_str(), destination.c_str())));
   }
   if (name == "truncate") {
+    std::string host_path;
+    const int path_error = ResolveHostPath(
+        kGuestAtFdcwd, read_string(cpu.ReadX(0)), true, true, &host_path);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
     return finish(set_negative_result(
-        ::truncate(read_string(cpu.ReadX(0)).c_str(), static_cast<off_t>(cpu.ReadX(1)))));
+        ::truncate(host_path.c_str(), static_cast<off_t>(cpu.ReadX(1)))));
   }
   if (name == "pathconf") {
-    return finish(set_result(static_cast<uint64_t>(
-        ::pathconf(read_string(cpu.ReadX(0)).c_str(), static_cast<int>(cpu.ReadX(1))))));
+    std::string host_path;
+    const int path_error = ResolveHostPath(
+        kGuestAtFdcwd, read_string(cpu.ReadX(0)), true, false, &host_path);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
+    errno = 0;
+    const long result =
+        ::pathconf(host_path.c_str(), static_cast<int>(cpu.ReadX(1)));
+    return finish(result < 0 && errno != 0 ? set_syscall_error(errno)
+                                          : set_result(result));
   }
   if (name == "sendfile") {
-#if defined(__ANDROID__)
-    return finish(set_result(static_cast<uint64_t>(::sendfile(
-        static_cast<int>(cpu.ReadX(0)), static_cast<int>(cpu.ReadX(1)),
-        reinterpret_cast<off_t *>(cpu.ReadX(2)), static_cast<size_t>(cpu.ReadX(3))))));
-#else
-    return finish(set_syscall_error(ENOSYS));
-#endif
+    const GuestSyscallResult result =
+        syscalls_->Sendfile(cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2),
+                            cpu.ReadX(3));
+    return finish(result.error == 0 ? set_result(result.value)
+                                    : set_syscall_error(result.error));
+  }
+  if (name == "fallocate") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kFallocate, arguments,
+                                  true));
+  }
+  if (name == "posix_fallocate") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), 0, cpu.ReadX(1), cpu.ReadX(2), 0, 0};
+    const GuestSyscallResult result = syscalls_->Dispatch(
+        syscall_numbers::kFallocate, arguments, cpu, threads_->Current());
+    return finish(set_result(result.error));
+  }
+  if (name == "posix_fadvise") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    const GuestSyscallResult result = syscalls_->Dispatch(
+        syscall_numbers::kFadvise64, arguments, cpu, threads_->Current());
+    return finish(set_result(result.error));
+  }
+  if (name == "readahead") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), 0, 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kReadahead, arguments,
+                                  true));
   }
   if (name == "setlocale") {
     return finish(set_result(reinterpret_cast<uint64_t>(::setlocale(
@@ -2181,10 +2435,52 @@ struct GuestNativeRuntime::ExternalCallContext {
         static_cast<size_t>(cpu.ReadX(3))))));
   }
   if (name == "utimensat") {
-    return finish(set_negative_result(::utimensat(
-        static_cast<int>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str(),
-        reinterpret_cast<const struct timespec *>(cpu.ReadX(2)),
-        static_cast<int>(cpu.ReadX(3)))));
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    return finish(dispatch_syscall(syscall_numbers::kUtimensat, arguments,
+                                  true));
+  }
+  if (name == "futimens") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), 0, cpu.ReadX(1), 0, 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kUtimensat, arguments,
+                                  true));
+  }
+  if (name == "futimes" || name == "futimesat") {
+    const uint64_t fd = cpu.ReadX(0);
+    const uint64_t path = name == "futimes" ? 0 : cpu.ReadX(1);
+    const uint64_t timeval_address =
+        name == "futimes" ? cpu.ReadX(1) : cpu.ReadX(2);
+    uint64_t times = 0;
+    if (timeval_address != 0) {
+      if (!address_space_.IsReadable(timeval_address, 32)) {
+        return finish(set_syscall_error(EFAULT));
+      }
+      times = AllocateGuest(32, 8, error);
+      if (times == 0) return finish(set_syscall_error(ENOMEM));
+      for (size_t index = 0; index < 2; ++index) {
+        uint64_t seconds = 0;
+        uint64_t microseconds = 0;
+        address_space_.ReadU64(timeval_address + index * 16, &seconds);
+        address_space_.ReadU64(timeval_address + index * 16 + 8,
+                               &microseconds);
+        if (static_cast<int64_t>(microseconds) < 0 ||
+            microseconds >= 1000000) {
+          ReleaseGuestAllocation(times);
+          return finish(set_syscall_error(EINVAL));
+        }
+        address_space_.WriteU64(times + index * 16, seconds);
+        address_space_.WriteU64(times + index * 16 + 8,
+                                microseconds * 1000);
+      }
+    }
+    GuestSyscallDispatcher::Arguments arguments{fd, path, times, 0, 0, 0};
+    const bool result =
+        dispatch_syscall(syscall_numbers::kUtimensat, arguments, true);
+    if (times != 0) ReleaseGuestAllocation(times);
+    return finish(result);
   }
 #if defined(__ANDROID__)
   if (name == "ALooper_prepare") {
@@ -2438,6 +2734,9 @@ struct GuestNativeRuntime::ExternalCallContext {
     auto finish = [&](bool value) { *handled = true; return value; };
   if (name == "read" || name == "__read_chk" || name == "write" ||
       name == "__write_chk" || name == "close" || name == "lseek" ||
+      name == "readv" || name == "writev" || name == "preadv" ||
+      name == "pwritev" || name == "preadv2" || name == "pwritev2" ||
+      name == "copy_file_range" ||
       name == "pread" || name == "pwrite" || name == "fstat" ||
       name == "mmap" || name == "mmap64" || name == "munmap" ||
       name == "mprotect" || name == "msync" || name == "fcntl" ||
@@ -2446,91 +2745,136 @@ struct GuestNativeRuntime::ExternalCallContext {
       name == "clock_gettime" || name == "getrandom" ||
       name == "gettimeofday" || name == "nanosleep" || name == "memfd_create" ||
       name == "ftruncate" || name == "sched_yield" || name == "uname" ||
+      name == "umask" ||
       name == "getppid" || name == "getuid" || name == "geteuid" ||
       name == "getgid" || name == "getegid" || name == "prctl" ||
-      name == "ptrace") {
+      name == "ptrace" || name == "setregid" || name == "setgid" ||
+      name == "setreuid" || name == "setuid" || name == "setresuid" ||
+      name == "setresgid" || name == "setfsuid" || name == "setfsgid" ||
+      name == "setgroups" || name == "fsync" || name == "fdatasync" ||
+      name == "sync") {
     GuestSyscallDispatcher::Arguments arguments{};
     for (size_t index = 0; index < arguments.size(); ++index) {
       arguments[index] = cpu.ReadX(static_cast<int>(index));
     }
     uint64_t number = 0;
     if (name == "read" || name == "__read_chk") {
-      number = guest_syscall_numbers::kRead;
+      number = syscall_numbers::kRead;
     }
     if (name == "write" || name == "__write_chk") {
-      number = guest_syscall_numbers::kWrite;
+      number = syscall_numbers::kWrite;
     }
+    if (name == "readv")
+      number = syscall_numbers::kReadv;
+    if (name == "writev")
+      number = syscall_numbers::kWritev;
     if (name == "close")
-      number = guest_syscall_numbers::kClose;
+      number = syscall_numbers::kClose;
     if (name == "lseek")
-      number = guest_syscall_numbers::kLseek;
+      number = syscall_numbers::kLseek;
     if (name == "pread")
-      number = guest_syscall_numbers::kPread;
+      number = syscall_numbers::kPread;
     if (name == "pwrite")
-      number = guest_syscall_numbers::kPwrite;
+      number = syscall_numbers::kPwrite;
+    if (name == "preadv")
+      number = syscall_numbers::kPreadv;
+    if (name == "pwritev")
+      number = syscall_numbers::kPwritev;
+    if (name == "preadv2")
+      number = syscall_numbers::kPreadv2;
+    if (name == "pwritev2")
+      number = syscall_numbers::kPwritev2;
+    if (name == "copy_file_range")
+      number = syscall_numbers::kCopyFileRange;
     if (name == "fstat")
-      number = guest_syscall_numbers::kFstat;
+      number = syscall_numbers::kFstat;
     if (name == "mmap" || name == "mmap64") {
-      number = guest_syscall_numbers::kMmap;
+      number = syscall_numbers::kMmap;
     }
     if (name == "munmap")
-      number = guest_syscall_numbers::kMunmap;
+      number = syscall_numbers::kMunmap;
     if (name == "mprotect")
-      number = guest_syscall_numbers::kMprotect;
+      number = syscall_numbers::kMprotect;
     if (name == "msync")
-      number = guest_syscall_numbers::kMsync;
+      number = syscall_numbers::kMsync;
     if (name == "fcntl")
-      number = guest_syscall_numbers::kFcntl;
+      number = syscall_numbers::kFcntl;
     if (name == "ioctl")
-      number = guest_syscall_numbers::kIoctl;
+      number = syscall_numbers::kIoctl;
     if (name == "dup")
-      number = guest_syscall_numbers::kDup;
+      number = syscall_numbers::kDup;
     if (name == "pipe" || name == "pipe2") {
-      number = guest_syscall_numbers::kPipe2;
+      number = syscall_numbers::kPipe2;
       if (name == "pipe")
         arguments[1] = 0;
     }
     if (name == "socket")
-      number = guest_syscall_numbers::kSocket;
+      number = syscall_numbers::kSocket;
     if (name == "socketpair") {
-      number = guest_syscall_numbers::kSocketPair;
+      number = syscall_numbers::kSocketPair;
     }
     if (name == "shutdown")
-      number = guest_syscall_numbers::kShutdown;
+      number = syscall_numbers::kShutdown;
     if (name == "clock_gettime") {
-      number = guest_syscall_numbers::kClockGettime;
+      number = syscall_numbers::kClockGettime;
     }
     if (name == "gettimeofday") {
-      number = guest_syscall_numbers::kGettimeofday;
+      number = syscall_numbers::kGettimeofday;
     }
     if (name == "nanosleep")
-      number = guest_syscall_numbers::kNanosleep;
+      number = syscall_numbers::kNanosleep;
     if (name == "getrandom")
-      number = guest_syscall_numbers::kGetrandom;
+      number = syscall_numbers::kGetrandom;
     if (name == "memfd_create") {
-      number = guest_syscall_numbers::kMemfdCreate;
+      number = syscall_numbers::kMemfdCreate;
     }
     if (name == "ftruncate")
-      number = guest_syscall_numbers::kFtruncate;
+      number = syscall_numbers::kFtruncate;
+    if (name == "fsync")
+      number = syscall_numbers::kFsync;
+    if (name == "fdatasync")
+      number = syscall_numbers::kFdatasync;
+    if (name == "sync")
+      number = syscall_numbers::kSync;
     if (name == "sched_yield")
-      number = guest_syscall_numbers::kSchedYield;
+      number = syscall_numbers::kSchedYield;
     if (name == "uname")
-      number = guest_syscall_numbers::kUname;
+      number = syscall_numbers::kUname;
+    if (name == "umask")
+      number = syscall_numbers::kUmask;
     if (name == "getppid")
-      number = guest_syscall_numbers::kGetppid;
+      number = syscall_numbers::kGetppid;
     if (name == "getuid")
-      number = guest_syscall_numbers::kGetuid;
+      number = syscall_numbers::kGetuid;
     if (name == "geteuid")
-      number = guest_syscall_numbers::kGeteuid;
+      number = syscall_numbers::kGeteuid;
     if (name == "getgid")
-      number = guest_syscall_numbers::kGetgid;
+      number = syscall_numbers::kGetgid;
     if (name == "getegid")
-      number = guest_syscall_numbers::kGetegid;
+      number = syscall_numbers::kGetegid;
     if (name == "prctl")
-      number = guest_syscall_numbers::kPrctl;
+      number = syscall_numbers::kPrctl;
     if (name == "ptrace")
-      number = guest_syscall_numbers::kPtrace;
-    return finish(dispatch_guest_syscall(number, arguments, true));
+      number = syscall_numbers::kPtrace;
+    if (name == "setregid")
+      number = syscall_numbers::kSetregid;
+    if (name == "setgid")
+      number = syscall_numbers::kSetgid;
+    if (name == "setreuid")
+      number = syscall_numbers::kSetreuid;
+    if (name == "setuid")
+      number = syscall_numbers::kSetuid;
+    if (name == "setresuid")
+      number = syscall_numbers::kSetresuid;
+    if (name == "setresgid")
+      number = syscall_numbers::kSetresgid;
+    if (name == "setfsuid")
+      number = syscall_numbers::kSetfsuid;
+    if (name == "setfsgid")
+      number = syscall_numbers::kSetfsgid;
+    if (name == "setgroups")
+      number = syscall_numbers::kSetgroups;
+    return finish(dispatch_syscall(number, arguments, true));
   }
   if (name == "inotify_init" || name == "inotify_init1" ||
       name == "inotify_add_watch" || name == "inotify_rm_watch") {
@@ -2539,14 +2883,14 @@ struct GuestNativeRuntime::ExternalCallContext {
       arguments[index] = cpu.ReadX(static_cast<int>(index));
     }
     if (name == "inotify_init" || name == "inotify_init1") {
-      return finish(dispatch_guest_syscall(guest_syscall_numbers::kInotifyInit,
+      return finish(dispatch_syscall(syscall_numbers::kInotifyInit,
                                     arguments, true));
     }
     if (name == "inotify_add_watch") {
-      return finish(dispatch_guest_syscall(guest_syscall_numbers::kInotifyAddWatch,
+      return finish(dispatch_syscall(syscall_numbers::kInotifyAddWatch,
                                     arguments, true));
     }
-    return finish(dispatch_guest_syscall(guest_syscall_numbers::kInotifyRmWatch,
+    return finish(dispatch_syscall(syscall_numbers::kInotifyRmWatch,
                                   arguments, true));
   }
   if (name == "open" || name == "__open_2") {
@@ -2562,7 +2906,7 @@ struct GuestNativeRuntime::ExternalCallContext {
                                                 cpu.ReadX(2),
                                                 0,
                                                 0};
-    return finish(dispatch_guest_syscall(guest_syscall_numbers::kOpenAt, arguments,
+    return finish(dispatch_syscall(syscall_numbers::kOpenAt, arguments,
                                   true));
   }
   if (name == "openat" || name == "fstatat" || name == "faccessat" ||
@@ -2583,22 +2927,22 @@ struct GuestNativeRuntime::ExternalCallContext {
     for (size_t index = 0; index < arguments.size(); ++index) {
       arguments[index] = cpu.ReadX(static_cast<int>(index));
     }
-    uint64_t number = guest_syscall_numbers::kOpenAt;
+    uint64_t number = syscall_numbers::kOpenAt;
     if (name == "fstatat")
-      number = guest_syscall_numbers::kNewfstatat;
+      number = syscall_numbers::kNewfstatat;
     if (name == "faccessat")
-      number = guest_syscall_numbers::kFaccessAt;
+      number = syscall_numbers::kFaccessAt;
     if (name == "readlinkat" || name == "__readlinkat_chk") {
-      number = guest_syscall_numbers::kReadlinkAt;
+      number = syscall_numbers::kReadlinkAt;
     }
     if (name == "mkdirat")
-      number = guest_syscall_numbers::kMkdirAt;
+      number = syscall_numbers::kMkdirAt;
     if (name == "unlinkat")
-      number = guest_syscall_numbers::kUnlinkAt;
+      number = syscall_numbers::kUnlinkAt;
     if (name == "__getcwd_chk") {
-      number = guest_syscall_numbers::kGetcwd;
+      number = syscall_numbers::kGetcwd;
     }
-    return finish(dispatch_guest_syscall(number, arguments, true));
+    return finish(dispatch_syscall(number, arguments, true));
   }
   if (name == "stat" || name == "lstat" || name == "lstat64") {
     GuestSyscallDispatcher::Arguments arguments{
@@ -2608,48 +2952,62 @@ struct GuestNativeRuntime::ExternalCallContext {
         name == "lstat" || name == "lstat64" ? 0x100u : 0u,
         0,
         0};
-    return finish(dispatch_guest_syscall(guest_syscall_numbers::kNewfstatat, arguments,
+    return finish(dispatch_syscall(syscall_numbers::kNewfstatat, arguments,
                                   true));
   }
   if (name == "mkdir") {
-    const std::string path = read_string(cpu.ReadX(0));
-    return finish(::mkdir(path.c_str(), static_cast<mode_t>(cpu.ReadX(1))) == 0
-               ? set_result(0)
-               : set_syscall_error(errno));
+    std::string host_path;
+    const int path_error =
+        ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(0)), false, true,
+                        &host_path);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
+    return finish(::mkdir(host_path.c_str(), static_cast<mode_t>(cpu.ReadX(1))) ==
+                          0
+                      ? set_result(0)
+                      : set_syscall_error(errno));
   }
   if (name == "remove") {
-    const std::string path = read_string(cpu.ReadX(0));
-    return finish(::remove(path.c_str()) == 0 ? set_result(0)
-                                       : set_syscall_error(errno));
+    std::string host_path;
+    const int path_error =
+        ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(0)), false, true,
+                        &host_path);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
+    return finish(::remove(host_path.c_str()) == 0 ? set_result(0)
+                                                   : set_syscall_error(errno));
   }
   if (name == "readlink") {
-    const std::string path = read_string(cpu.ReadX(0));
+    std::string host_path;
+    const int path_error =
+        ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(0)), false, false,
+                        &host_path);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
     const uint64_t output = cpu.ReadX(1);
     const size_t capacity = static_cast<size_t>(cpu.ReadX(2));
     if (!address_space_.IsWritable(output, capacity)) {
       return finish(set_syscall_error(EFAULT));
     }
     const ssize_t result =
-        ::readlink(path.c_str(), reinterpret_cast<char *>(output), capacity);
+        ::readlink(host_path.c_str(), reinterpret_cast<char *>(output),
+                   capacity);
     return finish(result < 0 ? set_syscall_error(errno)
                       : set_result(static_cast<uint64_t>(result)));
   }
   if (name == "dup2") {
     GuestSyscallDispatcher::Arguments arguments{
         cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0, 0};
-    return finish(dispatch_guest_syscall(guest_syscall_numbers::kDup3, arguments,
+    return finish(dispatch_syscall(syscall_numbers::kDup3, arguments,
                                   true));
   }
   if (name == "access") {
     GuestSyscallDispatcher::Arguments arguments{
         static_cast<uint64_t>(-100), cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0};
-    return finish(dispatch_guest_syscall(guest_syscall_numbers::kFaccessAt, arguments,
+    return finish(dispatch_syscall(syscall_numbers::kFaccessAt, arguments,
                                   true));
   }
   if (name == "unlink") {
     GuestSyscallDispatcher::Arguments arguments{
         static_cast<uint64_t>(-100), cpu.ReadX(0), 0, 0, 0, 0};
-    return finish(dispatch_guest_syscall(guest_syscall_numbers::kUnlinkAt, arguments,
+    return finish(dispatch_syscall(syscall_numbers::kUnlinkAt, arguments,
                                   true));
   }
   if (name == "syscall") {
@@ -2657,7 +3015,7 @@ struct GuestNativeRuntime::ExternalCallContext {
     for (size_t index = 0; index < arguments.size(); ++index) {
       arguments[index] = cpu.ReadX(static_cast<int>(index + 1));
     }
-    return finish(dispatch_guest_syscall(cpu.ReadX(0), arguments, true));
+    return finish(dispatch_syscall(cpu.ReadX(0), arguments, true));
   }
   if (name == "pthread_create") {
     const uint64_t thread_out = cpu.ReadX(0);
@@ -2897,14 +3255,18 @@ struct GuestNativeRuntime::ExternalCallContext {
     if (key == kAtPagesz) {
       return finish(set_result(syscalls_->guest_page_size()));
     }
-    if (key == kAtUid)
-      return finish(set_result(static_cast<uint64_t>(::getuid())));
-    if (key == kAtEuid)
-      return finish(set_result(static_cast<uint64_t>(::geteuid())));
-    if (key == kAtGid)
-      return finish(set_result(static_cast<uint64_t>(::getgid())));
-    if (key == kAtEgid)
-      return finish(set_result(static_cast<uint64_t>(::getegid())));
+    const uint32_t virtual_uid =
+        process_virtual_uid_ != 0
+            ? process_virtual_uid_
+            : static_cast<uint32_t>(::getuid());
+    const uint32_t virtual_gid =
+        process_virtual_uid_ != 0
+            ? process_virtual_uid_
+            : static_cast<uint32_t>(::getgid());
+    if (key == kAtUid || key == kAtEuid)
+      return finish(set_result(virtual_uid));
+    if (key == kAtGid || key == kAtEgid)
+      return finish(set_result(virtual_gid));
     if (key == kAtSecure)
       return finish(set_result(0));
     if (key == kAtExecfn && !process_package_name_.empty()) {
@@ -3004,6 +3366,80 @@ struct GuestNativeRuntime::ExternalCallContext {
   bool DispatchProcessFilesystem(bool *handled) {
     *handled = false;
     auto finish = [&](bool value) { *handled = true; return value; };
+  auto wait_guest_child = [&](pid_t requested, int options, int *status,
+                              uint32_t *guest_pid) {
+    const bool group_wait = requested == 0 || requested < -1;
+    const uint32_t requested_group =
+        requested == 0 ? process_virtual_group_id_
+                       : static_cast<uint32_t>(-static_cast<int64_t>(requested));
+    const bool nonblocking = (options & WNOHANG) != 0;
+    for (;;) {
+      std::vector<std::pair<pid_t, uint32_t>> targets;
+      {
+        std::lock_guard<std::mutex> lock(process_children_mutex_);
+        if (requested > 0) {
+          auto mapped =
+              guest_to_host_child_pid_.find(static_cast<uint32_t>(requested));
+          if (mapped != guest_to_host_child_pid_.end()) {
+            targets.emplace_back(mapped->second, mapped->first);
+          }
+        } else if (requested == -1) {
+          targets.reserve(host_to_guest_child_pid_.size());
+          for (const auto &entry : host_to_guest_child_pid_) {
+            targets.emplace_back(entry.first, entry.second);
+          }
+        } else if (group_wait) {
+          for (const auto &entry : host_to_guest_child_pid_) {
+            auto group = guest_child_process_group_.find(entry.second);
+            if (group != guest_child_process_group_.end() &&
+                group->second == requested_group) {
+              targets.emplace_back(entry.first, entry.second);
+            }
+          }
+        }
+      }
+      if (targets.empty()) return ECHILD;
+      for (const auto &target : targets) {
+        errno = 0;
+        const pid_t result =
+            ::waitpid(target.first, status, options | WNOHANG);
+        if (result > 0) {
+          const bool terminated =
+              WIFEXITED(*status) || WIFSIGNALED(*status);
+          {
+            std::lock_guard<std::mutex> lock(process_children_mutex_);
+            auto mapped = host_to_guest_child_pid_.find(result);
+            if (mapped != host_to_guest_child_pid_.end()) {
+              *guest_pid = mapped->second;
+              if (terminated) {
+                guest_to_host_child_pid_.erase(*guest_pid);
+                host_to_guest_child_pid_.erase(mapped);
+                guest_child_process_group_.erase(*guest_pid);
+                guest_child_session_id_.erase(*guest_pid);
+              }
+            } else {
+              *guest_pid = target.second;
+            }
+          }
+          return 0;
+        }
+        if (result < 0 && errno == ECHILD) {
+          std::lock_guard<std::mutex> lock(process_children_mutex_);
+          guest_to_host_child_pid_.erase(target.second);
+          host_to_guest_child_pid_.erase(target.first);
+          guest_child_process_group_.erase(target.second);
+          guest_child_session_id_.erase(target.second);
+          continue;
+        }
+        if (result < 0 && errno != 0) return errno;
+      }
+      if (nonblocking) {
+        *guest_pid = 0;
+        return 0;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
   if (name == "_exit" || name == "exit") {
     if (forked_child_process_) {
       ::_exit(static_cast<int>(cpu.ReadX(0)));
@@ -3017,10 +3453,64 @@ struct GuestNativeRuntime::ExternalCallContext {
   }
   if (name == "opendir") {
     const std::string path = read_string(cpu.ReadX(0));
+    std::string host_path;
+    bool virtual_directory = false;
+    std::vector<std::string> virtual_names;
+    if (path == "/proc/self/fd") {
+      virtual_directory = true;
+      virtual_names = {".", ".."};
+      for (uint64_t fd : syscalls_->GuestFdNumbers()) {
+        virtual_names.push_back(std::to_string(fd));
+      }
+    } else {
+      const uint32_t virtual_pid =
+          process_virtual_pid_ != 0
+              ? process_virtual_pid_
+              : static_cast<uint32_t>(::getpid());
+      const std::vector<std::string> task_roots = {
+          "/proc/self/task", "/proc/thread-self/task",
+          "/proc/" + std::to_string(virtual_pid) + "/task"};
+      for (const std::string& task_root : task_roots) {
+        if (path == task_root) {
+          virtual_directory = true;
+          virtual_names = {".", ".."};
+          std::vector<uint32_t> tids;
+          for (GuestThread *task : threads_->SnapshotThreads()) {
+            if (task != nullptr) tids.push_back(task->tid());
+          }
+          std::sort(tids.begin(), tids.end());
+          for (uint32_t tid : tids) {
+            virtual_names.push_back(std::to_string(tid));
+          }
+          break;
+        }
+        const std::string prefix = task_root + "/";
+        if (path.rfind(prefix, 0) != 0) continue;
+        char *end = nullptr;
+        const unsigned long tid =
+            std::strtoul(path.c_str() + prefix.size(), &end, 10);
+        if (end == nullptr || *end != '\0' || tid > UINT32_MAX ||
+            threads_->Find(static_cast<uint32_t>(tid)) == nullptr) {
+          set_syscall_error(ENOENT);
+          return finish(set_result(0));
+        }
+        virtual_directory = true;
+        virtual_names = {".", "..", "comm", "stat", "status"};
+        break;
+      }
+    }
+    if (!virtual_directory) {
+      const int path_error =
+          ResolveHostPath(kGuestAtFdcwd, path, true, false, &host_path);
+      if (path_error != 0) {
+        set_syscall_error(path_error);
+        return finish(set_result(0));
+      }
+    }
     errno = 0;
-    DIR *stream = path == "/proc/self/fd" ? nullptr : ::opendir(path.c_str());
-    const bool virtual_fd_directory = path == "/proc/self/fd";
-    if (stream == nullptr && !virtual_fd_directory) {
+    DIR *stream =
+        virtual_directory ? nullptr : ::opendir(host_path.c_str());
+    if (stream == nullptr && !virtual_directory) {
       set_syscall_error(errno == 0 ? EIO : errno);
       return finish(set_result(0));
     }
@@ -3038,12 +3528,7 @@ struct GuestNativeRuntime::ExternalCallContext {
     auto state = std::make_unique<GuestDirectoryState>();
     state->stream = stream;
     state->entry_buffer = entry_buffer;
-    if (virtual_fd_directory) {
-      state->virtual_names = {".", ".."};
-      for (uint64_t fd : syscalls_->GuestFdNumbers()) {
-        state->virtual_names.push_back(std::to_string(fd));
-      }
-    }
+    if (virtual_directory) state->virtual_names = std::move(virtual_names);
     {
       std::lock_guard<std::mutex> lock(file_mutex_);
       guest_directories_[handle] = std::move(state);
@@ -3117,7 +3602,109 @@ struct GuestNativeRuntime::ExternalCallContext {
     ReleaseGuestAllocation(handle);
     return finish(set_result(0));
   }
-  if (name == "accept" || name == "bind" || name == "connect" ||
+  if (name == "poll") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), 0, 0, 0};
+    return finish(dispatch_syscall(
+        syscall_numbers::kPoll, arguments, true));
+  }
+  if (name == "ppoll") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kPpoll, arguments, true));
+  }
+  if (name == "select" || name == "pselect") {
+    GuestSyscallResult selected = syscalls_->PSelect(
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), cpu.ReadX(4),
+        name == "pselect", 0);
+    return finish(selected.error != 0 ? set_syscall_error(selected.error)
+                                      : set_result(selected.value));
+  }
+  if (name == "epoll_create" || name == "epoll_create1") {
+    const int flags = name == "epoll_create1"
+                          ? static_cast<int>(cpu.ReadX(0))
+                          : 0;
+    GuestSyscallDispatcher::Arguments arguments{
+        static_cast<uint64_t>(flags), 0, 0, 0, 0, 0};
+    return finish(dispatch_syscall(
+        syscall_numbers::kEpollCreate1, arguments, true));
+  }
+  if (name == "eventfd" || name == "eventfd2") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0, 0};
+    return finish(dispatch_syscall(
+        syscall_numbers::kEventFd2, arguments, true));
+  }
+  if (name == "timerfd_create") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0, 0};
+    return finish(dispatch_syscall(
+        syscall_numbers::kTimerFdCreate, arguments, true));
+  }
+  if (name == "timerfd_settime") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
+    return finish(dispatch_syscall(
+        syscall_numbers::kTimerFdSettime, arguments, true));
+  }
+  if (name == "timerfd_gettime") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0, 0};
+    return finish(dispatch_syscall(
+        syscall_numbers::kTimerFdGettime, arguments, true));
+  }
+  if (name == "signalfd" || name == "signalfd4") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), 0, 0, 0};
+    return finish(dispatch_syscall(
+        syscall_numbers::kSignalFd4, arguments, true));
+  }
+  if (name == "epoll_ctl") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < 4; ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    return finish(dispatch_syscall(
+        syscall_numbers::kEpollCtl, arguments, true));
+  }
+  if (name == "epoll_wait" || name == "epoll_pwait") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
+    return finish(dispatch_syscall(
+        syscall_numbers::kEpollPwait, arguments, true));
+  }
+  if (name == "send" || name == "recv" || name == "sendto" ||
+      name == "recvfrom" || name == "sendmsg" || name == "recvmsg" ||
+      name == "sendmmsg" || name == "recvmmsg") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    const bool message = name == "sendmsg" || name == "recvmsg";
+    const bool messages = name == "sendmmsg" || name == "recvmmsg";
+    const bool receive =
+        name == "recv" || name == "recvfrom" || name == "recvmsg" ||
+        name == "recvmmsg";
+    if (name == "send" || name == "recv") {
+      arguments[4] = 0;
+      arguments[5] = 0;
+    }
+    if (message) {
+      arguments[3] = 0;
+      arguments[4] = 0;
+      arguments[5] = 0;
+    }
+    const uint64_t number =
+        messages ? (receive ? syscall_numbers::kRecvmmsg
+                            : syscall_numbers::kSendmmsg)
+                 : message ? (receive ? syscall_numbers::kRecvmsg
+                                      : syscall_numbers::kSendmsg)
+                : (receive ? syscall_numbers::kRecvfrom
+                           : syscall_numbers::kSendto);
+    return finish(dispatch_syscall(number, arguments, true));
+  }
+  if (name == "accept" || name == "accept4" || name == "bind" ||
+      name == "connect" ||
       name == "getsockname" || name == "listen") {
     GuestSyscallDispatcher::Arguments arguments{};
     for (size_t index = 0; index < arguments.size(); ++index) {
@@ -3125,16 +3712,18 @@ struct GuestNativeRuntime::ExternalCallContext {
     }
     uint64_t number = 0;
     if (name == "bind")
-      number = guest_syscall_numbers::kBind;
+      number = syscall_numbers::kBind;
     if (name == "listen")
-      number = guest_syscall_numbers::kListen;
+      number = syscall_numbers::kListen;
     if (name == "accept")
-      number = guest_syscall_numbers::kAccept;
+      number = syscall_numbers::kAccept;
+    if (name == "accept4")
+      number = syscall_numbers::kAccept4;
     if (name == "connect")
-      number = guest_syscall_numbers::kConnect;
+      number = syscall_numbers::kConnect;
     if (name == "getsockname")
-      number = guest_syscall_numbers::kGetsockname;
-    return finish(dispatch_guest_syscall(number, arguments, true));
+      number = syscall_numbers::kGetsockname;
+    return finish(dispatch_syscall(number, arguments, true));
   }
   if (name == "fork") {
     const uint32_t child_pid =
@@ -3152,55 +3741,41 @@ struct GuestNativeRuntime::ExternalCallContext {
       process_virtual_pid_ = child_pid;
       syscalls_->SetProcessIdentity(process_virtual_pid_,
                                     process_virtual_parent_pid_,
-                                    process_virtual_uid_);
+                                    process_virtual_uid_,
+                                    process_virtual_group_id_,
+                                    process_virtual_session_id_);
+      signals_->SetProcessIdentity(process_virtual_pid_);
       syscalls_->SetForkedChild(true);
       return finish(set_result(0));
     } else if (pid > 0) {
+      std::lock_guard<std::mutex> lock(process_children_mutex_);
       guest_to_host_child_pid_[child_pid] = pid;
       host_to_guest_child_pid_[pid] = child_pid;
+      guest_child_process_group_[child_pid] = process_virtual_group_id_;
+      guest_child_session_id_[child_pid] = process_virtual_session_id_;
     }
     return finish(pid < 0 ? set_syscall_error(errno == 0 ? EAGAIN : errno)
                           : set_result(static_cast<uint64_t>(child_pid)));
   }
   if (name == "waitpid") {
     const pid_t requested = static_cast<pid_t>(cpu.ReadX(0));
-    pid_t host_target = requested;
-    auto mapped = guest_to_host_child_pid_.find(static_cast<uint32_t>(requested));
-    if (requested > 0 && mapped != guest_to_host_child_pid_.end()) {
-      host_target = mapped->second;
-    }
     int status = 0;
-    errno = 0;
-    const pid_t result = ::waitpid(host_target, &status,
-                                   static_cast<int>(cpu.ReadX(2)));
-    if (result < 0)
-      return finish(set_syscall_error(errno));
+    uint32_t guest_result = 0;
+    const int wait_error =
+        wait_guest_child(requested, static_cast<int>(cpu.ReadX(2)), &status,
+                         &guest_result);
+    if (wait_error != 0) return finish(set_syscall_error(wait_error));
     if (cpu.ReadX(1) != 0)
       address_space_.WriteU32(cpu.ReadX(1), status);
-    uint32_t guest_result = static_cast<uint32_t>(result);
-    auto guest = host_to_guest_child_pid_.find(result);
-    if (guest != host_to_guest_child_pid_.end()) {
-      guest_result = guest->second;
-      guest_to_host_child_pid_.erase(guest_result);
-      host_to_guest_child_pid_.erase(guest);
-    }
     return finish(set_result(static_cast<uint64_t>(guest_result)));
   }
   if (name == "wait") {
     int status = 0;
-    errno = 0;
-    const pid_t result = ::wait(&status);
-    if (result < 0)
-      return finish(set_syscall_error(errno));
+    uint32_t guest_result = 0;
+    const int wait_error = wait_guest_child(-1, 0, &status, &guest_result);
+    if (wait_error != 0) return finish(set_syscall_error(wait_error));
     if (cpu.ReadX(0) != 0)
       address_space_.WriteU32(cpu.ReadX(0), status);
-    uint32_t guest_result = static_cast<uint32_t>(result);
-    auto guest = host_to_guest_child_pid_.find(result);
-    if (guest != host_to_guest_child_pid_.end()) {
-      guest_result = guest->second;
-      guest_to_host_child_pid_.erase(guest_result);
-      host_to_guest_child_pid_.erase(guest);
-    }
     return finish(set_result(static_cast<uint64_t>(guest_result)));
   }
   if (name == "execv") {
@@ -3217,12 +3792,11 @@ struct GuestNativeRuntime::ExternalCallContext {
     return finish(set_result(0));
   }
   if (name == "getxattr") {
-    const uint32_t uid = static_cast<uint32_t>(::getuid());
-    const uint32_t app_id = uid >= 10000 ? uid - 10000 : uid;
-    const uint32_t low = app_id & 0xff;
-    const uint32_t high = 256 + ((app_id >> 8) & 0xff);
-    const std::string label = "u:r:untrusted_app:s0:c" + std::to_string(low) +
-                              ",c" + std::to_string(high) + ",c512,c768";
+    const uint32_t uid =
+        process_virtual_uid_ != 0
+            ? process_virtual_uid_
+            : static_cast<uint32_t>(::getuid());
+    const std::string label = syscall_internal::GuestSelinuxLabel(uid);
     const size_t required = label.size() + 1;
     const uint64_t output = cpu.ReadX(2);
     const uint64_t capacity = cpu.ReadX(3);
@@ -3236,28 +3810,40 @@ struct GuestNativeRuntime::ExternalCallContext {
     }
     return finish(set_result(required));
   }
+  if (name == "ASharedMemory_create") {
+    const GuestSyscallResult result =
+        syscalls_->CreateAshmem(cpu.ReadX(0), cpu.ReadX(1));
+    return finish(result.error == 0 ? set_result(result.value)
+                                    : set_syscall_error(result.error));
+  }
+  if (name == "ASharedMemory_getSize") {
+    const GuestSyscallResult result = syscalls_->AshmemGetSize(cpu.ReadX(0));
+    return finish(result.error == 0 ? set_result(result.value)
+                                    : set_syscall_error(result.error));
+  }
+  if (name == "ASharedMemory_setProt") {
+    const GuestSyscallResult result =
+        syscalls_->AshmemSetProt(cpu.ReadX(0), cpu.ReadX(1));
+    return finish(result.error == 0 ? set_result(result.value)
+                                    : set_syscall_error(result.error));
+  }
   if (name == "realpath") {
-    std::string path = read_string(cpu.ReadX(0));
-    const std::string data_alias = "/data/data/" + process_package_name_;
-    if (path == data_alias || path.rfind(data_alias + "/", 0) == 0 ||
-        path.rfind("/sdcard/", 0) == 0) {
-      // These namespaces are projected rather than host-mounted.
-    } else {
-      std::string host_path = path;
-      if (host_path.rfind("/sdcard/", 0) == 0) {
-        host_path = "/storage/emulated/0/" + host_path.substr(8);
-      }
-      std::array<char, PATH_MAX> resolved{};
-      if (::realpath(host_path.c_str(), resolved.data()) != nullptr) {
-        path = resolved.data();
-      }
+    std::string host_path;
+    std::string path;
+    const int path_error =
+        ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(0)), true, false,
+                        &host_path, &path);
+    if (path_error != 0 && path.rfind("/proc/", 0) != 0) {
+      return finish(set_syscall_error(path_error));
     }
     if (cpu.ReadX(1) == 0) {
       return finish(set_result(AllocateGuestString(path, error)));
     }
-    if (!address_space_.IsWritable(cpu.ReadX(1), path.size() + 1) ||
-        !address_space_.Write(cpu.ReadX(1), path.c_str(), path.size() + 1)) {
-      return finish(set_negative_result(EFAULT));
+    if (!address_space_.IsWritable(cpu.ReadX(1), path.size() + 1)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    if (!address_space_.Write(cpu.ReadX(1), path.c_str(), path.size() + 1)) {
+      return finish(set_syscall_error(EFAULT));
     }
     return finish(set_result(cpu.ReadX(1)));
   }
@@ -3271,16 +3857,11 @@ struct GuestNativeRuntime::ExternalCallContext {
     }
     struct ::statvfs host {};
     const std::string guest_path = read_string(cpu.ReadX(0));
-    std::string path = guest_path;
-    if (!process_data_root_.empty()) {
-      const std::string data_alias = "/data/data/" + process_package_name_;
-      if (guest_path == data_alias) {
-        path = process_data_root_;
-      } else if (guest_path.rfind(data_alias + "/", 0) == 0) {
-        path = process_data_root_ + guest_path.substr(data_alias.size());
-      } else if (guest_path.rfind("/sdcard/", 0) == 0) {
-        path = "/storage/emulated/0/" + guest_path.substr(8);
-      }
+    std::string path;
+    const int path_error =
+        ResolveHostPath(kGuestAtFdcwd, guest_path, true, false, &path);
+    if (path_error != 0) {
+      return finish(set_syscall_error(path_error));
     }
     errno = 0;
     if (::statvfs(path.c_str(), &host) != 0) {
@@ -3415,6 +3996,7 @@ GuestNativeRuntime::GuestNativeRuntime()
   SetA64BlockCacheEnabled(true);
 #endif
   signals_ = std::make_unique<GuestSignalDispatcher>(address_space_, *threads_);
+  signals_->SetProcessIdentity(process_virtual_pid_);
   threads_->SetBoundaryCheck([this](A64Cpu &cpu, std::string *error) {
     return signals_->CheckPending(cpu, error);
   });
@@ -3424,6 +4006,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       });
   syscalls_ =
       std::make_unique<GuestSyscallDispatcher>(address_space_, *threads_, 4096);
+  syscalls_->SetSignalDispatcher(signals_.get());
   environment_ = {
       {"PATH", "/system/bin"},
       {"ANDROID_ROOT", "/system"},
@@ -3489,6 +4072,8 @@ GuestNativeRuntime::GuestNativeRuntime()
       "__vsprintf_chk",
       "read",
       "write",
+      "readv",
+      "writev",
       "open",
       "__read_chk",
       "__open_2",
@@ -3498,6 +4083,10 @@ GuestNativeRuntime::GuestNativeRuntime()
       "__clear_cache",
       "pread",
       "pwrite",
+      "preadv",
+      "pwritev",
+      "preadv2",
+      "pwritev2",
       "fstat",
       "stat",
       "lstat",
@@ -3526,6 +4115,8 @@ GuestNativeRuntime::GuestNativeRuntime()
       "socketpair",
       "shutdown",
       "clock_gettime",
+      "clock_getres",
+      "clock_nanosleep",
       "gettimeofday",
       "nanosleep",
       "sleep",
@@ -3569,8 +4160,11 @@ GuestNativeRuntime::GuestNativeRuntime()
       "getsid",
       "getpgid",
       "getpgrp",
+      "setpgid",
       "wait",
       "sched_getaffinity",
+      "sched_setaffinity",
+      "getcpu",
       "__sched_cpucount",
       "__readlink_chk",
       "sysinfo",
@@ -3763,21 +4357,27 @@ GuestNativeRuntime::GuestNativeRuntime()
     ++token;
   });
   const char *compatibility_symbols[] = {
+      "ASharedMemory_create", "ASharedMemory_getSize",
+      "ASharedMemory_setProt",
       "__assert2",    "__memcpy_chk",
       "__memset_chk", "__readlinkat_chk",
       "__strcat_chk", "__strcpy_chk",
       "__strncat_chk",
       "__strncpy_chk2",
       "__write_chk",  "_exit",
-      "exit",         "accept",
+      "exit",         "accept",       "accept4",
       "bind",         "bsearch",
       "cbrt",         "closedir",
       "connect",      "dprintf",
-      "epoll_create", "epoll_ctl",
-      "epoll_wait",   "eventfd",
+      "epoll_create", "epoll_create1",
+      "epoll_ctl",    "epoll_wait",
+      "epoll_pwait",  "eventfd",      "eventfd2",
+      "pselect",      "timerfd_create",
+      "timerfd_settime", "timerfd_gettime",
+      "signalfd",     "signalfd4",
       "execv",        "exp",
       "fork",         "fputs",
-      "fdopen",
+      "fdopen",       "fchown",
       "puts",
       "freelocale",   "frexp",
       "getaddrinfo",  "getc",
@@ -3796,13 +4396,17 @@ GuestNativeRuntime::GuestNativeRuntime()
       "memalign",     "mktime",
       "newlocale",    "opendir",
       "pclose",       "perror",
-      "poll",         "popen",
-      "qsort",        "readdir",
+      "poll",         "ppoll",        "popen",
+      "qsort",        "chmod",        "chown",
+      "lchown",       "readdir",
       "realpath",     "recv",
-      "recvfrom",     "recvmsg",
+      "recvfrom",     "recvmsg",      "recvmmsg",
       "send",         "sendmmsg",
       "sendto",       "readlink",
-      "setpriority",  "setsockopt",
+      "setfsgid",     "setfsuid",     "setgid",
+      "setgroups",    "setpriority",  "setregid",
+      "setresgid",    "setresuid",    "setreuid",
+      "setsockopt",   "setuid",
       "sscanf",       "statfs",
       "statvfs",      "strerror_r",
       "strftime_l",   "strtod",
@@ -3820,13 +4424,17 @@ GuestNativeRuntime::GuestNativeRuntime()
       "wmemcmp",      "wmemcpy",
       "wmemmove",     "wmemset",
       "__cxa_thread_atexit_impl", "btowc", "chdir", "fchmod",
+      "copy_file_range",
       "fchmodat", "fdopendir", "fputwc", "fseeko", "ftello",
+      "fstatfs", "fstatfs64",
+      "fsync", "fdatasync", "futimens", "futimes", "futimesat", "sync",
+      "fallocate", "posix_fallocate", "posix_fadvise", "readahead",
       "getwc", "isatty", "iswalpha_l", "iswblank_l", "iswcntrl_l",
       "iswdigit_l", "iswprint_l", "iswpunct_l", "iswspace_l",
       "iswupper_l", "iswxdigit_l", "link", "localeconv", "pathconf",
       "rename", "sendfile", "setlocale", "strcoll_l", "strtoll",
       "strtoul", "strtoull", "strxfrm_l", "symlink", "towlower_l",
-      "towupper_l", "truncate", "ungetwc", "utimensat", "wcscoll_l",
+      "towupper_l", "truncate", "umask", "ungetwc", "utimensat", "wcscoll_l",
       "wcsxfrm_l", "wctob",
   };
   for (const char *symbol : compatibility_symbols) {
@@ -3850,13 +4458,31 @@ void GuestNativeRuntime::SetProcessIdentity(
   process_virtual_pid_ = process_pid;
   process_virtual_parent_pid_ = parent_process_pid;
   process_virtual_uid_ = process_uid;
+  process_virtual_group_id_ =
+      process_virtual_pid_ != 0 ? process_virtual_pid_
+                                : static_cast<uint32_t>(::getpgrp());
+  process_virtual_session_id_ =
+      process_virtual_pid_ != 0 ? process_virtual_pid_
+                                : static_cast<uint32_t>(::getsid(0));
+  {
+    std::lock_guard<std::mutex> lock(process_children_mutex_);
+    guest_to_host_child_pid_.clear();
+    host_to_guest_child_pid_.clear();
+    guest_child_process_group_.clear();
+    guest_child_session_id_.clear();
+  }
   child_pid_allocator_ = child_pid_allocator;
   child_pid_allocator_ctx_ = child_pid_allocator_ctx;
   if (syscalls_ != nullptr) {
     syscalls_->SetPathMapping(process_package_name_, process_data_root_);
     syscalls_->SetProcessIdentity(process_virtual_pid_,
                                   process_virtual_parent_pid_,
-                                  process_virtual_uid_);
+                                  process_virtual_uid_,
+                                  process_virtual_group_id_,
+                                  process_virtual_session_id_);
+    if (signals_ != nullptr) {
+      signals_->SetProcessIdentity(process_virtual_pid_);
+    }
   }
 }
 
@@ -4770,6 +5396,10 @@ bool GuestNativeRuntime::SetGuestPageSize(uint32_t page_size,
   return true;
 }
 
+bool GuestNativeRuntime::SendProcessSignal(int signal_number) {
+  return signals_ != nullptr && signals_->SendProcessSignal(signal_number);
+}
+
 bool GuestNativeRuntime::HandleGuestSyscall(A64Cpu &cpu, std::string *error) {
   GuestSyscallDispatcher::Arguments arguments{};
   for (size_t index = 0; index < arguments.size(); ++index) {
@@ -4911,6 +5541,87 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     }
     return ok;
   }
+  if (name == "kill" && signals_ != nullptr) {
+    const int64_t requested = static_cast<int64_t>(cpu.ReadX(0));
+    auto finish_error = [&](int status) {
+      if (current_thread != nullptr) {
+        address_space_.WriteU32(threads_->ErrnoAddress(current_thread),
+                                static_cast<uint32_t>(status));
+      }
+      cpu.SetReturnValue(UINT64_MAX);
+      return true;
+    };
+    if (requested > 0) {
+      pid_t host_target = 0;
+      {
+        std::lock_guard<std::mutex> lock(process_children_mutex_);
+        auto mapped =
+            guest_to_host_child_pid_.find(static_cast<uint32_t>(requested));
+        if (mapped != guest_to_host_child_pid_.end()) {
+          host_target = mapped->second;
+        }
+      }
+      if (host_target != 0) {
+        errno = 0;
+        if (::kill(host_target, static_cast<int>(cpu.ReadX(1))) == 0) {
+          cpu.SetReturnValue(0);
+          return true;
+        }
+        return finish_error(errno == 0 ? ESRCH : errno);
+      }
+      const uint32_t self_pid =
+          process_virtual_pid_ != 0 ? process_virtual_pid_
+                                    : static_cast<uint32_t>(::getpid());
+      if (requested != static_cast<int64_t>(self_pid)) {
+        return finish_error(ESRCH);
+      }
+    } else if (requested < 0) {
+      const uint32_t requested_group =
+          requested == -1
+              ? process_virtual_group_id_
+              : static_cast<uint32_t>(-static_cast<int64_t>(requested));
+      std::vector<pid_t> host_targets;
+      if (requested == -1) {
+        std::lock_guard<std::mutex> lock(process_children_mutex_);
+        host_targets.reserve(host_to_guest_child_pid_.size());
+        for (const auto &entry : host_to_guest_child_pid_) {
+          host_targets.push_back(entry.first);
+        }
+      } else {
+        std::lock_guard<std::mutex> lock(process_children_mutex_);
+        for (const auto &entry : guest_child_process_group_) {
+          if (entry.second != requested_group) continue;
+          auto host = guest_to_host_child_pid_.find(entry.first);
+          if (host != guest_to_host_child_pid_.end()) {
+            host_targets.push_back(host->second);
+          }
+        }
+      }
+      const bool includes_self =
+          requested == -1 || process_virtual_group_id_ == requested_group;
+      if (host_targets.empty() && !includes_self) {
+        return finish_error(ESRCH);
+      }
+      const int signal_number = static_cast<int>(cpu.ReadX(1));
+      if (signal_number < 0 || signal_number >= 64) {
+        return finish_error(EINVAL);
+      }
+      if (signal_number != 0) {
+        bool delivered = false;
+        for (pid_t host_target : host_targets) {
+          if (::kill(host_target, signal_number) == 0) delivered = true;
+        }
+        if (includes_self &&
+            signals_->HandleExternal(name, cpu, error)) {
+          delivered = true;
+        }
+        if (!delivered) return finish_error(ESRCH);
+      }
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    return signals_->HandleExternal(name, cpu, error);
+  }
   if (signals_ != nullptr && GuestSignalDispatcher::IsSignalSymbol(name)) {
     return signals_->HandleExternal(name, cpu, error);
   }
@@ -4951,7 +5662,7 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     cpu.RequestThreadExit(128 + 6);
     return true;
   };
-  auto dispatch_guest_syscall =
+  auto dispatch_syscall =
       [&](uint64_t number, const GuestSyscallDispatcher::Arguments &arguments,
           bool libc_abi) {
         GuestSyscallResult result =
@@ -4967,14 +5678,14 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
         }
         if (result.error != 0) {
 #if defined(__ANDROID__)
-          if (number == guest_syscall_numbers::kMmap) {
+          if (number == syscall_numbers::kMmap) {
             __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
                                 "mmap failed errno=%d length=%llu flags=0x%llx",
                                 result.error,
                                 static_cast<unsigned long long>(arguments[1]),
                                 static_cast<unsigned long long>(arguments[3]));
           }
-          if (number == guest_syscall_numbers::kOpenAt) {
+          if (number == syscall_numbers::kOpenAt) {
             __android_log_print(
                 ANDROID_LOG_ERROR, "DexVmNative",
                 "openat failed errno=%d dirfd=%lld flags=0x%llx", result.error,
@@ -5162,16 +5873,19 @@ bool GuestNativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
       dl_handle_refs_, dl_owned_modules_, dl_phdr_infos_, tlsdesc_entries_,
       next_dl_handle_, dl_error_,
       process_package_name_, process_data_root_, process_virtual_pid_,
-      process_virtual_parent_pid_, process_virtual_uid_, child_pid_allocator_,
-      child_pid_allocator_ctx_, next_fork_pid_,
+      process_virtual_parent_pid_, process_virtual_uid_,
+      process_virtual_group_id_, process_virtual_session_id_,
+      child_pid_allocator_,
+      child_pid_allocator_ctx_, next_fork_pid_, process_children_mutex_,
       guest_to_host_child_pid_, host_to_guest_child_pid_,
+      guest_child_process_group_, guest_child_session_id_,
       forked_child_process_,
 #if defined(__ANDROID__)
       crc_table_guest_,
 #endif
       set_result, set_cancelable_result,
       set_negative_result, set_syscall_error, raise_guest_abort,
-      dispatch_guest_syscall, read_string, guest_file, guest_directory,
+      dispatch_syscall, read_string, guest_file, guest_directory,
       format_from_registers, format_from_va_list, store_formatted,
       read_deadline, read_deadline_for_clock, read_thread_attributes,
   };
@@ -5227,6 +5941,11 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
   const uint32_t virtual_parent_pid =
       process_virtual_parent_pid_ != 0 ? process_virtual_parent_pid_
                                        : current_parent_pid;
+  const uint32_t virtual_group_id =
+      process_virtual_group_id_ != 0 ? process_virtual_group_id_ : virtual_pid;
+  const uint32_t virtual_session_id =
+      process_virtual_session_id_ != 0 ? process_virtual_session_id_
+                                       : virtual_pid;
   std::string process_suffix;
   bool current_process_path = false;
   if (path.rfind("/proc/self/", 0) == 0) {
@@ -5266,7 +5985,14 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
     if (process_suffix == "/status") {
       *bytes = GuestStatusDocument(process_package_name_, virtual_pid,
                                    virtual_pid, virtual_parent_pid,
-                                   process_virtual_uid_);
+                                   process_virtual_uid_, virtual_group_id,
+                                   virtual_session_id);
+      return true;
+    }
+    if (process_suffix == "/stat") {
+      *bytes = GuestProcessStat(virtual_pid, virtual_parent_pid,
+                                virtual_group_id, virtual_session_id,
+                                process_package_name_);
       return true;
     }
     if (process_suffix == "/attr/current") {
@@ -5289,8 +6015,16 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
           if (task_suffix == "/status") {
             *bytes = GuestStatusDocument(
                 process_package_name_, virtual_pid, static_cast<uint32_t>(tid),
-                virtual_parent_pid, process_virtual_uid_,
+                virtual_parent_pid, process_virtual_uid_, virtual_group_id,
+                virtual_session_id,
                 thread != nullptr ? thread->name() : "");
+            return true;
+          }
+          if (task_suffix == "/stat") {
+            *bytes = GuestProcessStat(
+                static_cast<uint32_t>(tid), virtual_parent_pid,
+                virtual_group_id, virtual_session_id,
+                thread != nullptr ? thread->name() : process_package_name_);
             return true;
           }
           if (task_suffix == "/comm") {
@@ -5318,7 +6052,8 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
   if (status_path) {
     *bytes = GuestStatusDocument(process_package_name_, virtual_pid,
                                  virtual_pid, virtual_parent_pid,
-                                 process_virtual_uid_);
+                                 process_virtual_uid_, virtual_group_id,
+                                 virtual_session_id);
     return true;
   }
   const bool comm_path =
@@ -5335,17 +6070,31 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
       (path.rfind("/proc/self/task/", 0) == 0 && path.size() >= 13 &&
        path.compare(path.size() - 13, 13, "/attr/current") == 0);
   if (attr_path) {
-    return ReadHostFile("/proc/self/attr/current", bytes);
+    const uint32_t uid =
+        process_virtual_uid_ != 0
+            ? process_virtual_uid_
+            : static_cast<uint32_t>(::getuid());
+    *bytes = syscall_internal::GuestSelinuxLabel(uid) + "\n";
+    return true;
   }
   if (path == "/proc/self/cgroup") {
-    return ReadHostFile("/proc/self/cgroup", bytes);
+    *bytes = "0::/\n";
+    return true;
+  }
+  if (path == "/proc/self/loginuid") {
+    *bytes = "4294967295\n";
+    return true;
+  }
+  if (path == "/proc/self/oom_score") {
+    *bytes = "0\n";
+    return true;
+  }
+  if (path == "/proc/self/oom_score_adj") {
+    *bytes = "0\n";
+    return true;
   }
   if (path == "/proc/self/mountinfo") {
-    *bytes =
-        "1 0 0:1 / / rw,relatime shared:1 - rootfs rootfs rw\n"
-        "2 1 0:2 / " +
-        process_data_root_ +
-        " rw,nosuid,nodev,noexec,relatime shared:2 - ext4 /dev/block/data rw\n";
+    *bytes = syscall_internal::GuestMountInfoDocument(process_package_name_);
     return true;
   }
   const bool maps_path =
@@ -5353,28 +6102,7 @@ bool GuestNativeRuntime::ProjectVirtualFile(const std::string &path,
   const bool smaps_path =
       path == "/proc/self/smaps" || path == "/proc/thread-self/smaps";
   if (maps_path || smaps_path) {
-    std::ostringstream output;
-    for (const GuestRange &range : address_space_.ranges()) {
-      if (range.begin >= range.end)
-        continue;
-      char permissions[5] = {(range.protection & PROT_READ) != 0 ? 'r' : '-',
-                             (range.protection & PROT_WRITE) != 0 ? 'w' : '-',
-                             (range.protection & PROT_EXEC) != 0 ? 'x' : '-',
-                             'p', '\0'};
-      char prefix[64];
-      std::snprintf(prefix, sizeof(prefix),
-                    "%08llx-%08llx %s 00000000 00:00 0 ",
-                    static_cast<unsigned long long>(range.begin),
-                    static_cast<unsigned long long>(range.end), permissions);
-      output << prefix << range.name << '\n';
-      if (smaps_path) {
-        output << "Size:              " << ((range.end - range.begin) / 1024)
-               << " kB\n"
-               << "Rss:               0 kB\n"
-               << "Pss:               0 kB\n";
-      }
-    }
-    *bytes = output.str();
+    *bytes = syscall_internal::GuestMapsDocument(address_space_, smaps_path);
     return true;
   }
   if (path == "/proc/self/smaps_rollup" ||

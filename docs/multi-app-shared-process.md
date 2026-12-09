@@ -46,8 +46,9 @@ Android 实际父进程 PID：P（所有 Guest App 共用）
 
 Guest 的 `Process.myPid()/myUid()`、`Os.getpid()/getppid()/getuid()`、native
 `getpid()/getppid()/getuid()`、`fork()/waitpid()` 和 `/proc/self/status` 使用
-同一套 VM PID/UID 身份。Android 宿主 PID/UID 不会从这些 Guest Android/native
-身份面暴露。
+同一套 VM PID/UID 身份。`/proc/self/stat`、task `stat/status` 以及
+`NSpid/NSpgid/NSsid` 也使用对应的 VM PID/TID、PGID 和 session ID。Android
+宿主 PID/UID/PGID 不会从这些 Guest Android/native 身份面暴露。
 
 从 Android `ps`、宿主侧 `/proc` 或宿主 `::getpid()` 观察，A/B 仍运行在同一个
 Android 父进程中；这是 Host 观测面，不是 Guest 观测面。
@@ -102,7 +103,28 @@ PID 与 UID 属于不同命名空间，数值可以相同。例如 App A 的 UID
 
 该映射不是完整 OS PID namespace，也不会改变 Android 的真实进程表。不能把
 Guest PID 直接交给宿主 Android API、宿主 `kill/waitpid` 或宿主
-`/proc/<pid>`。Guest 的 `kill()` 目前没有把逻辑子 PID 映射成宿主子进程 PID。
+`/proc/<pid>`。Guest runtime 在 `kill()`/`waitpid()` 内部把当前 App 的逻辑子
+PID 映射到真实宿主子进程；映射只对创建该子进程的 AppProcess 可见。
+
+Guest `kill()` 的正 PID 只有在属于当前 App 的 child map 中才会转发给宿主
+`kill()`。未知正 PID 返回 `-1/ESRCH`，不会回落到宿主进程或另一个 Guest App
+的 child map。信号目标为当前 Guest PID 或 `0` 时走 Guest signal dispatcher；
+负 PID 表示 Guest process group，只匹配当前 App 的虚拟组；没有成员时返回
+`-1/ESRCH`，不会向共享 Android process group 发送信号。
+
+`waitpid(child_pid)` 只接受当前 App map 中的正 PID。`waitpid(-1)` 和 `wait()`
+逐个检查当前 App 的 child map，支持 `WNOHANG`、停止和继续等待，不会使用宿主
+全局 `wait(-1)` 去回收另一个 Guest App 的子进程。`waitpid(0)` 匹配当前 Guest
+PGID，`waitpid(-pgid)` 匹配指定虚拟组，同样只遍历当前 App 的 child map。
+`WUNTRACED`/`WCONTINUED` 返回的 STOPPED/CONTINUED 事件不会释放 child map；
+只有 `WIFEXITED` 或 `WIFSIGNALED` 的最终终止事件才回收 PID/PGID/session 映射，
+因此 Stop 后仍可继续发送 `SIGCONT` 或再次等待。
+
+每个 AppProcess 以 Guest PID 作为初始 PGID；fork 子进程继承该组。
+`getpgrp()`、`getpgid()` 和 `setpgid()` 只操作当前 App 的虚拟组成员。将子进程
+的 PGID 设置为自身 PID 可以建立子进程组，之后 `kill(-child_pgid)` 和
+`waitpid(-child_pgid)` 只影响该组。该 PGID 不改变宿主进程组，也不能用于宿主
+`kill`。`getsid()` 同样使用从 App 初始 Guest PID 继承的 VM session ID。
 
 ### 2.1 必须明确的限制
 
@@ -117,7 +139,58 @@ Guest PID 不是 Linux OS PID：
 - Java `android.system.Os.getppid()` 和 Guest native `getppid()` 返回 `10000`；
 - native `fork()` 子进程的 `getppid()` 返回对应 App 的 Guest PID；
 - native `getuid()/geteuid()` 和 fork 子进程继承当前 App 的 Guest UID；
-- `/proc/self/status` 的 `Tgid/Pid/PPid/Uid` 使用上述 VM 身份；
+- native `kill()` 能把当前 App 的逻辑子 PID 转发到对应宿主子进程；
+- native `kill(self/0/-pgid)` 在 Guest 线程组内选择一个未被屏蔽的接收线程；
+- native `tgkill(tgid, tid)` 只接受当前 VM TGID 和有效 Guest TID，失败返回
+  `-1/ESRCH` 或 `-1/EINVAL`；
+- `SIGKILL` 不进入 Guest handler/mask，直接终止当前 VM 线程组中的全部
+  GuestThread；
+- `SIGSTOP` 在当前执行边界暂停整个 Guest 线程组，`SIGCONT` 唤醒全部线程；
+  宿主控制面可通过 runtime 的 process-signal 入口发送 Continue；
+- `sigwaitinfo/sigtimedwait` 将 siginfo 写入调用方的结果指针；超时返回
+  `-1/EAGAIN`；`sigsuspend` 临时替换 mask，投递后恢复原 mask 并返回
+  `-1/EINTR`；
+- native `getpgrp()/getpgid()/setpgid()` 使用 App 内虚拟 PGID；
+- native `kill(-pgid)` 和 `waitpid(0/-pgid)` 只匹配当前 App 的虚拟组成员；
+- 真实 fork 子进程拥有 VM 状态的进程内副本；子进程内部修改 PGID/session 不会
+  反向同步到父 App 的管理表，父进程应通过 `setpgid(child_pid, ...)` 设置子组；
+- `/proc/self/status` 的 `Tgid/Pid/PPid/Uid` 和 `NSpid/NSpgid/NSsid` 使用上述
+  VM 身份；
+- `/proc/self/stat` 的前六个字段使用 VM PID、command、state、PPID、PGID 和
+  session；task `stat` 的首字段使用 Guest TID；
+- `/proc/self/fd` 由 Guest 虚拟 FD 表生成，`getdents64`/`readlink`/`fstat`
+  不打开或枚举宿主 fd；普通文件链接返回 Guest 路径，匿名 fd 返回
+  `anon_inode:[guest_fd]`；
+- `/proc/self/fdinfo/<n>`、`statx(/proc/self/fd/<n>)` 和通过
+  `/proc/self/fd/<n>` reopen 同样使用 Guest fd/path/offset/flags，不读取宿主
+  `fdinfo` 或宿主文件描述；
+- `fcntl(F_GETFD/F_SETFD/F_GETFL/F_SETFL/F_DUPFD/F_DUPFD_CLOEXEC)` 按
+  Android 命令号解释；Guest FD_CLOEXEC、O_NONBLOCK、O_APPEND 与 fdinfo
+  同步，`F_DUPFD*` 返回不低于请求值的 Guest fd；
+- `dup3` 只接受 Guest `O_CLOEXEC`，新 fd 的 cloexec 状态保存在 Guest FD 表；
+- `SOCK_NONBLOCK/SOCK_CLOEXEC` 和 `pipe2` flags 会同步到 Guest FD 表；
+  readlink 分别返回 `socket:[guest_fd]` 与 `pipe:[guest_fd]`；
+- `accept4` 支持 `SOCK_NONBLOCK/SOCK_CLOEXEC`，accepted socket 的 flags、
+  readlink 和 fdinfo 与连接 fd 保持一致；
+- `poll` syscall 与 libc `poll` 将 Guest `pollfd` 转换为宿主 fd 后等待，
+  再把 revents 写回 Guest；virtual fd 不进入宿主 poll 表；
+- libc `send/recv/sendto/recvfrom` 走 Guest syscall FD 表，不在 ExternalCall
+  中直接使用宿主 socket fd；
+- `sendmsg/recvmsg` 解析 Guest `msghdr/iovec/cmsghdr` ABI，支持 scatter-gather
+  和 `SCM_RIGHTS`；发送时 Guest fd 转宿主 fd，接收时宿主 fd 重新分配为 Guest fd；
+- `sendmmsg/recvmmsg` 按 Guest `mmsghdr` 数组批量复用 msghdr/SCM_RIGHTS 转换，
+  回写每条 `msg_len`，recvmmsg timeout 到期返回 EAGAIN；
+- `epoll_create1/epoll_ctl/epoll_wait` 维护 Guest epoll 注册表，`epoll_event`
+  使用 Android packed ABI；等待时才将 Guest fd 转成宿主 poll 表；EPOLLET
+  按 fd readiness 边沿只返回一次，直到变为未就绪后再次触发；
+- `select/pselect` 按 Guest fd_set 位图转换宿主 fd，返回时重建 Guest 位图并
+  更新 select timeout；非空 pselect sigmask 明确返回 `ENOTSUP`；
+- `eventfd/eventfd2` 使用共享 Guest 虚拟计数器，支持阻塞/非阻塞 Read、8 字节
+  Write、EFD_SEMAPHORE、EFD_CLOEXEC，并接入 poll/select/epoll readiness；
+- `timerfd_create/settime/gettime/read` 使用 Guest 虚拟 deadline；poll/select/
+  epoll 会把最近的 virtual timer deadline 纳入宿主等待上限；
+- `signalfd/signalfd4` 使用 Guest signal mask 与线程 pending 状态，Read 返回
+  128 字节 `signalfd_siginfo`，非阻塞空读返回 EAGAIN，并接入 poll/select/epoll；
 - VM UID 只用于 Guest 可观察身份，不提供独立文件权限或 SELinux 隔离；
 - STDOUT/STDERR、signal 和宿主诊断桥仍不是独立的 OS 隔离边界；
 - 不提供崩溃、OOM、FD、signal 或 SELinux 隔离；
@@ -254,7 +327,7 @@ Guest task 本身不使用 Android Service。
 | `app_process_manager.*` | VM App ID、SessionState、flow、Guest parent/child PID 计数 |
 | `device_exam.cc` | Guest PID/UID、VM parent PID 和 child PID 投影 |
 | `framework_os.cc` | Java `Process` / `Os` 的 VM PID/UID 身份 |
-| `guest_native_runtime.*` | SO `getpid/getppid/getuid/fork/waitpid` 和 `/proc` 身份映射 |
+| `guest_native_runtime.*` | SO PID/UID/PGID、`fork/waitpid/kill` 和 `/proc` 身份映射 |
 
 ## 8. 测试 APK
 
@@ -298,10 +371,34 @@ MuMu 已验证结果：
 - 从桌面网格切回 A/B，编号保持不变；
 - 两个 App 的计数互不影响；
 - SO child 能被对应 Guest task 的 `waitpid()` 回收；
+- `waitpid(-1)`/`wait()` 只选择当前 App child map 中的子进程；
+- `waitpid(0/-pgid)` 只选择当前 Guest process group；
+- `WUNTRACED` 观察到 STOP 后保留 child map，`SIGCONT` 后可继续 kill/wait；
+- SO parent 能用 Guest child PID 调用 `kill()` 并终止对应宿主子进程；
+- SO parent 能用负 Guest PGID 调用 `kill()` 并终止对应组成员；
+- `tgkill` 使用 VM TGID/TID 校验，失败返回 libc 的 `-1 + errno`；
+- `SIGKILL` 终止整个 Guest 线程组，不执行 Guest signal handler；
+- `SIGSTOP` 会实际暂停 Guest 线程组，`SIGCONT` 后继续执行；
+- signal wait 系列不会覆盖等 signal set，并正确实现 timeout/EINTR 返回；
 - `Process.myPid()`、`Os.getpid()` 和 SO `getpid()` 返回相同 Guest PID；
 - `Process.myUid()`、`Os.getuid()`、SO 父/子进程 `getuid()` 返回相同 Guest UID；
 - App 和 SO 的 `getppid()` 返回 `10000`，fork 子进程返回对应 App PID；
-- `/proc/self/status` 不包含真实 Android PID/UID；
+- `/proc/self/status` 不包含真实 Android PID/UID/PGID；
+- `/proc/self/stat` 与 task `stat` 不包含真实 Android PGID/session；
+- `/proc/self/fd` 的文件编号和链接目标只来自 Guest FD 表；
+- `fdinfo`、fd link stat 和 fd reopen 不暴露宿主 offset/flags/path；
+- `fcntl/dup3` 使用 Guest 命令号、最小 fd 和 cloexec/status flags；
+- socket/pipe 的 flags、readlink 和 fdinfo 只暴露 Guest 状态；
+- `accept4` 返回的连接 fd 保留请求的 nonblock/cloexec；
+- `poll` 和 socket send/recv helper 使用 Guest FD 与 Guest pollfd 布局；
+- `sendmsg/recvmsg` 的 SCM_RIGHTS 只在 Guest FD 表内传号，不暴露宿主 fd；
+- 批量消息收发使用 Guest mmsghdr 布局与 Guest FD；
+- epoll 注册、data 和事件结果只使用 Guest fd；virtual fd 不进入宿主 epoll；
+- EPOLLET 状态保存在 Guest epoll interest 中，不依赖宿主 epoll 实例；
+- select/pselect 的 fd_set 和 timeout 不暴露宿主 fd 位图；
+- eventfd 计数器不映射为宿主 fd，poll/select/epoll 直接读取 Guest 状态；
+- timerfd 不需要宿主 fd 或宿主 timerfd，deadline/counter 均在 VM 内维护；
+- signalfd 不读取宿主 signal fd，signal number/pid/uid 均由 VM 投影；
 - Android 侧两个 Guest App 共享同一个真实父进程 PID。
 
 ## 9. 验收标准

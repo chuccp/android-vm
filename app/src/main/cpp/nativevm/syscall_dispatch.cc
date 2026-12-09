@@ -1,0 +1,701 @@
+#include "nativevm/syscall_runtime.h"
+#include "nativevm/guest_signal.h"
+#include "nativevm/syscall_internal.h"
+
+namespace dexvm::nativevm {
+using namespace syscall_internal;
+
+GuestSyscallDispatcher::GuestSyscallDispatcher(GuestAddressSpace &address_space,
+                                               GuestThreadManager &threads,
+                                               uint32_t guest_page_size)
+    : address_space_(address_space), threads_(threads) {
+  SetGuestPageSize(guest_page_size);
+  files_[0].host_fd = STDIN_FILENO;
+  files_[1].host_fd = STDOUT_FILENO;
+  files_[2].host_fd = STDERR_FILENO;
+}
+
+void GuestSyscallDispatcher::SetGuestPageSize(uint32_t page_size) {
+  if (page_size == 4096 || page_size == 16384 || page_size == 65536) {
+    guest_page_size_ = page_size;
+  }
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
+                                                    const Arguments &arguments,
+                                                    A64Cpu &cpu,
+                                                    GuestThread *thread) {
+  switch (number) {
+  case kPoll:
+    return Poll(arguments[0], arguments[1], static_cast<int>(arguments[2]));
+  case kPpoll:
+    return PPoll(arguments[0], arguments[1], arguments[2], arguments[3]);
+  case kEventFd2:
+    return EventFd(arguments[0], static_cast<int>(arguments[1]));
+  case kTimerFdCreate:
+    return TimerFdCreate(static_cast<int>(arguments[0]),
+                         static_cast<int>(arguments[1]));
+  case kTimerFdSettime:
+    return TimerFdSetTime(arguments[0], static_cast<int>(arguments[1]),
+                          arguments[2], arguments[3]);
+  case kTimerFdGettime:
+    return TimerFdGetTime(arguments[0], arguments[1]);
+  case kEpollCreate1:
+    return EpollCreate(static_cast<int>(arguments[0]));
+  case kEpollCtl:
+    return EpollCtl(arguments[0], static_cast<int>(arguments[1]),
+                    arguments[2], arguments[3]);
+  case kEpollPwait:
+    return EpollWait(arguments[0], arguments[1],
+                     static_cast<int>(arguments[2]),
+                     static_cast<int>(arguments[3]));
+  case kPselect6:
+    return PSelect(arguments[0], arguments[1], arguments[2], arguments[3],
+                   arguments[4], true, arguments[5]);
+  case kSignalFd4:
+    return SignalFd(static_cast<int>(arguments[0]), arguments[1],
+                    static_cast<int>(arguments[2]));
+  case kInotifyInit:
+    return InotifyInit(static_cast<int>(arguments[0]));
+  case kInotifyAddWatch:
+    return InotifyAddWatch(arguments[0], arguments[1],
+                           static_cast<uint32_t>(arguments[2]));
+  case kInotifyRmWatch:
+    return InotifyRmWatch(arguments[0], static_cast<int>(arguments[1]));
+  case kIoctl:
+    return Ioctl(arguments[0], arguments[1], arguments[2]);
+  case kRead:
+    return Read(arguments[0], arguments[1], arguments[2]);
+  case kWrite:
+    return Write(arguments[0], arguments[1], arguments[2]);
+  case kReadv:
+    return Readv(arguments[0], arguments[1], arguments[2], 0, false);
+  case kWritev:
+    return Writev(arguments[0], arguments[1], arguments[2], 0, false);
+  case kPread:
+    return Pread(arguments[0], arguments[1], arguments[2], arguments[3]);
+  case kPwrite:
+    return Pwrite(arguments[0], arguments[1], arguments[2], arguments[3]);
+  case kPreadv:
+  case kPreadv2:
+    if (number == kPreadv2 && arguments[4] != 0) {
+      return GuestSyscallResult::Error(EINVAL);
+    }
+    return Readv(arguments[0], arguments[1], arguments[2], arguments[3], true);
+  case kPwritev:
+  case kPwritev2:
+    if (number == kPwritev2 && arguments[4] != 0) {
+      return GuestSyscallResult::Error(EINVAL);
+    }
+    return Writev(arguments[0], arguments[1], arguments[2], arguments[3], true);
+  case kSendfile:
+    return Sendfile(arguments[0], arguments[1], arguments[2], arguments[3]);
+  case kGetdents64:
+    return Getdents64(arguments[0], arguments[1], arguments[2]);
+  case kOpenAt:
+    return OpenAt(arguments);
+  case kClose:
+    return Close(arguments[0]);
+  case kLseek:
+    return Lseek(arguments[0], static_cast<int64_t>(arguments[1]),
+                 static_cast<int>(arguments[2]));
+  case kFstat:
+    return Fstat(arguments[0], arguments[1]);
+  case kUname: {
+    constexpr size_t kUtsFieldSize = 65;
+    constexpr size_t kUtsSize = kUtsFieldSize * 6;
+    if (!address_space_.IsWritable(arguments[0], kUtsSize)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    std::array<char, kUtsSize> uts{};
+    const auto write_field = [&](size_t index, const char *value) {
+      std::strncpy(uts.data() + index * kUtsFieldSize, value,
+                   kUtsFieldSize - 1);
+    };
+    write_field(0, "Linux");
+    write_field(1, "localhost");
+    write_field(2, "6.1.0-android");
+    write_field(3, "#1 SMP PREEMPT");
+    write_field(4, "aarch64");
+    address_space_.Write(arguments[0], uts.data(), uts.size());
+    return GuestSyscallResult::Ok();
+  }
+  case kUmask:
+    return GuestSyscallResult::Ok(Umask(static_cast<uint32_t>(arguments[0])));
+  case kGettimeofday: {
+    if (arguments[0] != 0 && !address_space_.IsWritable(arguments[0], 16)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    if (arguments[1] != 0 && !address_space_.IsWritable(arguments[1], 8)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const int64_t seconds =
+        std::chrono::duration_cast<std::chrono::seconds>(now).count();
+    const int64_t microseconds =
+        std::chrono::duration_cast<std::chrono::microseconds>(now).count() -
+        seconds * 1000000;
+    if (arguments[0] != 0) {
+      address_space_.WriteU64(arguments[0], static_cast<uint64_t>(seconds));
+      address_space_.WriteU64(arguments[0] + 8,
+                              static_cast<uint64_t>(microseconds));
+    }
+    if (arguments[1] != 0) {
+      address_space_.WriteU32(arguments[1], 0);
+      address_space_.WriteU32(arguments[1] + 4, 0);
+    }
+    return GuestSyscallResult::Ok();
+  }
+  case kNanosleep: {
+    uint64_t seconds = 0;
+    uint64_t nanoseconds = 0;
+    if (!address_space_.ReadU64(arguments[0], &seconds) ||
+        !address_space_.ReadU64(arguments[0] + 8, &nanoseconds)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    if (nanoseconds >= 1000000000ULL ||
+        seconds > static_cast<uint64_t>(INT64_MAX / 1000000000LL)) {
+      return GuestSyscallResult::Error(EINVAL);
+    }
+    if (arguments[1] != 0 && !address_space_.IsWritable(arguments[1], 16)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(seconds) +
+                                std::chrono::nanoseconds(nanoseconds));
+    if (arguments[1] != 0) {
+      address_space_.WriteU64(arguments[1], 0);
+      address_space_.WriteU64(arguments[1] + 8, 0);
+    }
+    return GuestSyscallResult::Ok();
+  }
+  case kGetuid:
+  case kGeteuid:
+    return GuestSyscallResult::Ok(
+        process_virtual_uid_ != 0 ? process_virtual_uid_
+                                  : static_cast<uint32_t>(::getuid()));
+  case kGetgid:
+  case kGetegid:
+    return GuestSyscallResult::Ok(GuestGid());
+  case kGetresuid: {
+    if (!address_space_.IsWritable(arguments[0], 12)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    const uint32_t uid = GuestUid();
+    address_space_.WriteU32(arguments[0], uid);
+    address_space_.WriteU32(arguments[0] + 4, uid);
+    address_space_.WriteU32(arguments[0] + 8, uid);
+    return GuestSyscallResult::Ok();
+  }
+  case kGetresgid: {
+    if (!address_space_.IsWritable(arguments[0], 12)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    const uint32_t gid = GuestGid();
+    address_space_.WriteU32(arguments[0], gid);
+    address_space_.WriteU32(arguments[0] + 4, gid);
+    address_space_.WriteU32(arguments[0] + 8, gid);
+    return GuestSyscallResult::Ok();
+  }
+  case kGetgroups: {
+    const uint32_t count = static_cast<uint32_t>(arguments[0]);
+    if (count != 0 && !address_space_.IsWritable(arguments[1], count * 4ULL)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    return GuestSyscallResult::Ok();
+  }
+  case kSetuid:
+  case kSetgid:
+    return arguments[0] == GuestUid() ? GuestSyscallResult::Ok()
+                                      : GuestSyscallResult::Error(EPERM);
+  case kSetreuid:
+  case kSetregid: {
+    const uint32_t current = GuestUid();
+    const auto allowed = [&](uint64_t value) {
+      const uint32_t id = static_cast<uint32_t>(value);
+      return id == UINT32_MAX || id == current;
+    };
+    return allowed(arguments[0]) && allowed(arguments[1])
+               ? GuestSyscallResult::Ok()
+               : GuestSyscallResult::Error(EPERM);
+  }
+  case kSetresuid:
+  case kSetresgid: {
+    const uint32_t current = GuestUid();
+    const auto allowed = [&](uint64_t value) {
+      const uint32_t id = static_cast<uint32_t>(value);
+      return id == UINT32_MAX || id == current;
+    };
+    return allowed(arguments[0]) && allowed(arguments[1]) &&
+                   allowed(arguments[2])
+               ? GuestSyscallResult::Ok()
+               : GuestSyscallResult::Error(EPERM);
+  }
+  case kSetfsuid:
+  case kSetfsgid:
+    return GuestSyscallResult::Ok(GuestUid());
+  case kSetgroups:
+    return GuestSyscallResult::Error(EPERM);
+  case kPrctl: {
+    constexpr int kPrGetDumpable = 3;
+    constexpr int kPrSetDumpable = 4;
+    constexpr int kPrSetName = 15;
+    constexpr int kPrGetName = 16;
+    const int option = static_cast<int>(arguments[0]);
+    if (option == kPrGetDumpable)
+      return GuestSyscallResult::Ok(1);
+    if (option == kPrSetDumpable)
+      return GuestSyscallResult::Ok();
+    if (option == kPrSetName) {
+      const std::string name = ReadString(arguments[1], 16);
+      return threads_.SetThreadName(thread, name) == 0
+                 ? GuestSyscallResult::Ok()
+                 : GuestSyscallResult::Error(ERANGE);
+    }
+    if (option == kPrGetName) {
+      if (!address_space_.IsWritable(arguments[1], 16)) {
+        return GuestSyscallResult::Error(EFAULT);
+      }
+      std::array<char, 16> name{};
+      std::strncpy(name.data(), thread == nullptr ? "" : thread->name().c_str(),
+                   name.size() - 1);
+      address_space_.Write(arguments[1], name.data(), name.size());
+      return GuestSyscallResult::Ok();
+    }
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  case kPtrace:
+    return GuestSyscallResult::Error(EPERM);
+  case kNewfstatat:
+    return StatAt(arguments);
+  case kStatx:
+    return Statx(arguments);
+  case kMmap:
+    return Mmap(arguments);
+  case kMunmap:
+    return Munmap(arguments[0], arguments[1]);
+  case kMprotect:
+    return Mprotect(arguments[0], arguments[1], static_cast<int>(arguments[2]));
+  case kMsync:
+    return Msync(arguments[0], arguments[1], static_cast<int>(arguments[2]));
+  case kFcntl:
+    return Fcntl(arguments[0], static_cast<int>(arguments[1]), arguments[2]);
+  case kDup:
+    return Dup(arguments[0]);
+  case kDup3:
+    return Dup3(arguments[0], arguments[1], static_cast<int>(arguments[2]));
+  case kPipe2:
+    return Pipe2(arguments[0], static_cast<int>(arguments[1]));
+  case kSocket:
+    return Socket(static_cast<int>(arguments[0]),
+                  static_cast<int>(arguments[1]),
+                  static_cast<int>(arguments[2]));
+  case kSocketPair:
+    return SocketPair(arguments[3], static_cast<int>(arguments[0]),
+                      static_cast<int>(arguments[1]),
+                      static_cast<int>(arguments[2]));
+  case kBind:
+    return Bind(arguments[0], arguments[1], arguments[2]);
+  case kListen:
+    return Listen(arguments[0], static_cast<int>(arguments[1]));
+  case kAccept:
+    return Accept(arguments[0], arguments[1], arguments[2], false);
+  case kAccept4:
+    return Accept(arguments[0], arguments[1], arguments[2], false,
+                  static_cast<int>(arguments[3]));
+  case kSendmsg:
+    return SendMsg(arguments[0], arguments[1],
+                   static_cast<int>(arguments[2]));
+  case kRecvmsg:
+    return RecvMsg(arguments[0], arguments[1],
+                   static_cast<int>(arguments[2]));
+  case kSendmmsg:
+    return SendMmsg(arguments[0], arguments[1], arguments[2],
+                    static_cast<int>(arguments[3]));
+  case kRecvmmsg:
+    return RecvMmsg(arguments[0], arguments[1], arguments[2],
+                    static_cast<int>(arguments[3]), arguments[4]);
+  case kConnect:
+    return Connect(arguments[0], arguments[1], arguments[2]);
+  case kGetsockname:
+    return SocketName(arguments[0], arguments[1], arguments[2], false);
+  case kGetpeername:
+    return SocketName(arguments[0], arguments[1], arguments[2], true);
+  case kSendto:
+    return SendTo(arguments[0], arguments[1], arguments[2],
+                  static_cast<int>(arguments[3]), arguments[4], arguments[5],
+                  false);
+  case kRecvfrom:
+    return SendTo(arguments[0], arguments[1], arguments[2],
+                  static_cast<int>(arguments[3]), arguments[4], arguments[5],
+                  true);
+  case kSetsockopt:
+    return SetSockOpt(arguments[0], static_cast<int>(arguments[1]),
+                      static_cast<int>(arguments[2]), arguments[3],
+                      arguments[4], false);
+  case kGetsockopt:
+    return SetSockOpt(arguments[0], static_cast<int>(arguments[1]),
+                      static_cast<int>(arguments[2]), arguments[3],
+                      arguments[4], true);
+  case kShutdown:
+    return Shutdown(arguments[0], static_cast<int>(arguments[1]));
+  case kClockGettime:
+    return ClockGettime(static_cast<int>(arguments[0]), arguments[1]);
+  case kGetrandom:
+    return Getrandom(arguments[0], arguments[1]);
+  case kClockGetres:
+    return ClockGetres(static_cast<int>(arguments[0]), arguments[1]);
+  case kClockNanosleep:
+    return ClockNanosleep(static_cast<int>(arguments[0]),
+                          static_cast<int>(arguments[1]), arguments[2],
+                          arguments[3]);
+  case kSchedSetAffinity:
+    return SchedSetAffinity(arguments[0], arguments[1], arguments[2]);
+  case kSchedGetAffinity:
+    return SchedGetAffinity(arguments[0], arguments[1], arguments[2]);
+  case kGetcpu:
+    return Getcpu(arguments[0], arguments[1]);
+  case kMemfdCreate:
+    return MemfdCreate(arguments[0], static_cast<int>(arguments[1]));
+  case kFaccessAt:
+    return FaccessAt(arguments);
+  case kReadlinkAt:
+    return ReadlinkAt(arguments);
+  case kFtruncate:
+    return Ftruncate(arguments[0], arguments[1]);
+  case kFallocate:
+    return Fallocate(arguments[0], static_cast<int>(arguments[1]),
+                     arguments[2], arguments[3]);
+  case kFadvise64:
+    return Fadvise(arguments[0], arguments[1], arguments[2],
+                   static_cast<int>(arguments[3]));
+  case kReadahead:
+    return Readahead(arguments[0], arguments[1], arguments[2]);
+  case kMkdirAt: {
+    const ResolvedPath resolved =
+        ResolvePath(arguments[0], ReadString(arguments[1]), false, true);
+    if (resolved.error != 0) {
+      return GuestSyscallResult::Error(resolved.error);
+    }
+    if (::mkdirat(AT_FDCWD, resolved.host_path.c_str(),
+                  static_cast<mode_t>(arguments[2])) != 0) {
+      return GuestSyscallResult::Error(errno);
+    }
+    const mode_t guest_mode =
+        static_cast<mode_t>(arguments[2] & ~process_umask_);
+    if (::chmod(resolved.host_path.c_str(), guest_mode) != 0) {
+      return GuestSyscallResult::Error(errno);
+    }
+    return GuestSyscallResult::Ok();
+  }
+  case kUnlinkAt: {
+    const ResolvedPath resolved =
+        ResolvePath(arguments[0], ReadString(arguments[1]), false, true);
+    if (resolved.error != 0) {
+      return GuestSyscallResult::Error(resolved.error);
+    }
+    const bool directory = (arguments[2] & kLinuxAtRemoveDir) != 0;
+    return ::unlinkat(AT_FDCWD, resolved.host_path.c_str(),
+                      directory ? AT_REMOVEDIR : 0) == 0
+               ? GuestSyscallResult::Ok()
+               : GuestSyscallResult::Error(errno);
+  }
+  case kRenameAt:
+    return RenameAt(arguments, false);
+  case kRenameAt2:
+    return RenameAt(arguments, true);
+  case kGetcwd: {
+    const uint64_t capacity = arguments[1];
+    if (path_guest_cwd_.size() + 1 > capacity || capacity > (1u << 20) ||
+        !address_space_.IsWritable(arguments[0], path_guest_cwd_.size() + 1)) {
+      return GuestSyscallResult::Error(ERANGE);
+    }
+    if (!address_space_.Write(arguments[0], path_guest_cwd_.c_str(),
+                              path_guest_cwd_.size() + 1)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    return GuestSyscallResult::Ok(arguments[0]);
+  }
+  case kFstatfs:
+    return Fstatfs(arguments[0], arguments[1]);
+  case kStatfs:
+    return Statfs(arguments);
+  case kUtimensat:
+    return Utimensat(arguments);
+  case kFsync:
+    return Fsync(arguments[0], false);
+  case kFdatasync:
+    return Fsync(arguments[0], true);
+  case kSync:
+    ::sync();
+    return GuestSyscallResult::Ok();
+  case kCopyFileRange:
+    return CopyFileRange(arguments[0], arguments[1], arguments[2],
+                         arguments[3], arguments[4], arguments[5]);
+  case kFutex:
+    return DispatchFutex(arguments, cpu, thread);
+  case kGetpid:
+    return GuestSyscallResult::Ok(
+        process_virtual_pid_ != 0 ? process_virtual_pid_
+                                  : static_cast<uint32_t>(::getpid()));
+  case kGetppid:
+    return GuestSyscallResult::Ok(
+        process_virtual_parent_pid_ != 0
+            ? process_virtual_parent_pid_
+            : static_cast<uint32_t>(::getppid()));
+  case kGettid:
+    return GuestSyscallResult::Ok(thread == nullptr ? 0 : thread->tid());
+  case kSchedYield:
+    ::sched_yield();
+    return GuestSyscallResult::Ok();
+  case kMadvise:
+    return address_space_.Contains(arguments[0], arguments[1])
+               ? GuestSyscallResult::Ok()
+               : GuestSyscallResult::Error(EINVAL);
+  case kExit:
+  case kExitGroup: {
+    GuestSyscallResult result = GuestSyscallResult::Ok(arguments[0]);
+    result.terminate_thread = true;
+    return result;
+  }
+  default:
+    return GuestSyscallResult::Error(ENOSYS);
+  }
+}
+
+GuestSyscallResult
+GuestSyscallDispatcher::DispatchFutex(const Arguments &arguments, A64Cpu &cpu,
+                                      GuestThread *thread) {
+  constexpr uint64_t kFutexPrivate = 128;
+  constexpr uint64_t kFutexClockRealtime = 256;
+  constexpr unsigned kFutexWait = 0;
+  constexpr unsigned kFutexWake = 1;
+  constexpr unsigned kFutexRequeue = 3;
+  constexpr unsigned kFutexWakeOp = 5;
+  constexpr unsigned kFutexWaitBitset = 9;
+  constexpr unsigned kFutexWakeBitset = 10;
+  const unsigned operation = static_cast<unsigned>(
+      arguments[1] & ~(kFutexPrivate | kFutexClockRealtime));
+  auto read_deadline = [&](uint64_t address) {
+    uint64_t seconds = 0;
+    uint64_t nanoseconds = 0;
+    if (!address_space_.ReadU64(address, &seconds) ||
+        !address_space_.ReadU64(address + 8, &nanoseconds)) {
+      return std::chrono::system_clock::time_point::max();
+    }
+    return std::chrono::system_clock::time_point(
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::seconds(static_cast<int64_t>(seconds)) +
+            std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds))));
+  };
+  if (operation == kFutexWait || operation == kFutexWaitBitset) {
+    if (operation == kFutexWaitBitset && arguments[5] != UINT32_MAX) {
+      return GuestSyscallResult::Error(ENOSYS);
+    }
+    const uint64_t timeout = arguments[3];
+    const int status = threads_.FutexWait(
+        arguments[0], static_cast<uint32_t>(arguments[2]), thread,
+        timeout == 0 ? std::chrono::system_clock::time_point::max()
+                     : read_deadline(timeout),
+        timeout != 0);
+    return status == 0 ? GuestSyscallResult::Ok()
+                       : GuestSyscallResult::Error(status);
+  }
+  if (operation == kFutexWake || operation == kFutexWakeBitset) {
+    if (operation == kFutexWakeBitset && arguments[5] != UINT32_MAX) {
+      return GuestSyscallResult::Error(ENOSYS);
+    }
+    return GuestSyscallResult::Ok(
+        threads_.FutexWake(arguments[0], static_cast<unsigned>(arguments[2])));
+  }
+  if (operation == kFutexRequeue) {
+    return GuestSyscallResult::Ok(threads_.FutexRequeue(
+        arguments[0], arguments[4], static_cast<unsigned>(arguments[2]),
+        static_cast<unsigned>(arguments[3])));
+  }
+  if (operation == kFutexWakeOp) {
+    return GuestSyscallResult::Ok(
+        threads_.FutexWakeOp(arguments[0], static_cast<unsigned>(arguments[2]),
+                             arguments[4], static_cast<unsigned>(arguments[3]),
+                             static_cast<uint32_t>(arguments[5])));
+  }
+  return GuestSyscallResult::Error(ENOSYS);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::ClockGettime(int clock_id,
+                                                        uint64_t output) {
+  if (!address_space_.IsWritable(output, 16)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  int64_t seconds = 0;
+  int64_t nanoseconds = 0;
+  if (clock_id == 0) {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    seconds = std::chrono::duration_cast<std::chrono::seconds>(now).count();
+    nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      now - std::chrono::seconds(seconds))
+                      .count();
+  } else if (clock_id == 1 || clock_id == 4) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    seconds = std::chrono::duration_cast<std::chrono::seconds>(now).count();
+    nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      now - std::chrono::seconds(seconds))
+                      .count();
+  } else {
+    return GuestSyscallResult::Error(ENOTSUP);
+  }
+  address_space_.WriteU64(output, static_cast<uint64_t>(seconds));
+  address_space_.WriteU64(output + 8, static_cast<uint64_t>(nanoseconds));
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::ClockGetres(int clock_id,
+                                                       uint64_t output) {
+  if (clock_id != 0 && clock_id != 1 && clock_id != 4) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  if (output != 0 && !address_space_.IsWritable(output, 16)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  if (output != 0) {
+    address_space_.WriteU64(output, 0);
+    address_space_.WriteU64(output + 8, 1);
+  }
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::ClockNanosleep(
+    int clock_id, int flags, uint64_t request, uint64_t remain) {
+  if (clock_id != 0 && clock_id != 1 && clock_id != 4) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  if ((flags & ~1) != 0) return GuestSyscallResult::Error(EINVAL);
+  uint64_t seconds = 0;
+  uint64_t nanoseconds = 0;
+  if (!address_space_.ReadU64(request, &seconds) ||
+      !address_space_.ReadU64(request + 8, &nanoseconds) ||
+      nanoseconds >= 1000000000ULL ||
+      seconds > static_cast<uint64_t>(INT64_MAX / 1000000000LL)) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  if (remain != 0 && !address_space_.IsWritable(remain, 16)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  const auto duration = std::chrono::seconds(static_cast<int64_t>(seconds)) +
+                        std::chrono::nanoseconds(
+                            static_cast<int64_t>(nanoseconds));
+  if ((flags & 1) != 0) {
+    if (clock_id == 0) {
+      const auto deadline =
+          std::chrono::system_clock::time_point(
+              std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                  duration));
+      if (deadline > std::chrono::system_clock::now()) {
+        std::this_thread::sleep_until(deadline);
+      }
+    } else {
+      const auto deadline = std::chrono::steady_clock::time_point(
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              duration));
+      if (deadline > std::chrono::steady_clock::now()) {
+        std::this_thread::sleep_until(deadline);
+      }
+    }
+  } else {
+    std::this_thread::sleep_for(duration);
+  }
+  if (remain != 0) {
+    address_space_.WriteU64(remain, 0);
+    address_space_.WriteU64(remain + 8, 0);
+  }
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SchedSetAffinity(
+    uint64_t pid, uint64_t size, uint64_t mask_address) {
+  if (pid > static_cast<uint64_t>(INT32_MAX)) {
+    return GuestSyscallResult::Error(ESRCH);
+  }
+  const uint32_t self =
+      process_virtual_pid_ != 0 ? process_virtual_pid_
+                                : static_cast<uint32_t>(::getpid());
+  const uint32_t target =
+      pid == 0 ? self : static_cast<uint32_t>(pid);
+  if (target != self) return GuestSyscallResult::Error(ESRCH);
+  if (size < sizeof(uint64_t) || size > 1024 ||
+      !address_space_.IsReadable(mask_address, size)) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  uint64_t bits = 0;
+  address_space_.ReadU64(mask_address, &bits);
+  if (bits == 0 || (bits & ~uint64_t{0xff}) != 0) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  for (uint64_t offset = sizeof(uint64_t); offset < size; ++offset) {
+    uint8_t extra = 0;
+    address_space_.ReadU8(mask_address + offset, &extra);
+    if (extra != 0) return GuestSyscallResult::Error(EINVAL);
+  }
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::SchedGetAffinity(
+    uint64_t pid, uint64_t size, uint64_t mask_address) {
+  if (pid > static_cast<uint64_t>(INT32_MAX)) {
+    return GuestSyscallResult::Error(ESRCH);
+  }
+  const uint32_t self =
+      process_virtual_pid_ != 0 ? process_virtual_pid_
+                                : static_cast<uint32_t>(::getpid());
+  const uint32_t target =
+      pid == 0 ? self : static_cast<uint32_t>(pid);
+  if (target != self) return GuestSyscallResult::Error(ESRCH);
+  if (size < sizeof(uint64_t) || size > 1024 ||
+      !address_space_.IsWritable(mask_address, size)) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  std::vector<uint8_t> mask(static_cast<size_t>(size), 0);
+  mask[0] = 0xff;
+  return address_space_.Write(mask_address, mask.data(), mask.size())
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(EFAULT);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Getcpu(uint64_t cpu_address,
+                                                  uint64_t node_address) {
+  if ((cpu_address != 0 &&
+       !address_space_.IsWritable(cpu_address, sizeof(uint32_t))) ||
+      (node_address != 0 &&
+       !address_space_.IsWritable(node_address, sizeof(uint32_t)))) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  if (cpu_address != 0) address_space_.WriteU32(cpu_address, 0);
+  if (node_address != 0) address_space_.WriteU32(node_address, 0);
+  return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Getrandom(uint64_t output,
+                                                     uint64_t length) {
+  if (length > SIZE_MAX || !address_space_.IsWritable(output, length)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  std::vector<uint8_t> bytes(static_cast<size_t>(length));
+  const int random_fd = ::open("/dev/urandom", O_RDONLY);
+  if (random_fd < 0)
+    return GuestSyscallResult::Error(errno);
+  size_t consumed = 0;
+  while (consumed < bytes.size()) {
+    const ssize_t read_size =
+        ::read(random_fd, bytes.data() + consumed, bytes.size() - consumed);
+    if (read_size <= 0) {
+      const int status = read_size == 0 ? EIO : errno;
+      ::close(random_fd);
+      return GuestSyscallResult::Error(status);
+    }
+    consumed += static_cast<size_t>(read_size);
+  }
+  ::close(random_fd);
+  address_space_.Write(output, bytes.data(), bytes.size());
+  return GuestSyscallResult::Ok(bytes.size());
+}
+
+} // namespace dexvm::nativevm
