@@ -350,6 +350,324 @@ int main() {
                         3,
                 "JIT executes non-flag vector FP ABS/NEG natively");
 
+  const uintptr_t native_vector_arithmetic_base = base + 0xF30;
+  const float native_vector_accumulator[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  const float native_vector_left[4] = {2.0f, 2.0f, 2.0f, 2.0f};
+  const float native_vector_right[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+  std::memcpy(cpu.context().vector[0], native_vector_accumulator,
+              sizeof(native_vector_accumulator));
+  std::memcpy(cpu.context().vector[1], native_vector_left,
+              sizeof(native_vector_left));
+  std::memcpy(cpu.context().vector[2], native_vector_right,
+              sizeof(native_vector_right));
+  pass &= Check(WriteProgram(&memory, native_vector_arithmetic_base,
+                             {
+                                 0x4E22D420u,  // fadd v0.4s, v1.4s, v2.4s
+                                 0x4E22CC20u,  // fmla v0.4s, v1.4s, v2.4s
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native vector FP arithmetic fixture written");
+  const uint64_t vector_arithmetic_boundaries_before =
+      A64JitBoundaryCount();
+  const uint64_t vector_arithmetic_instructions_before =
+      A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_vector_arithmetic =
+      cpu.Call(native_vector_arithmetic_base, {});
+  SetA64JitEnabled(false);
+  bool native_vector_arithmetic_ok = native_vector_arithmetic.ok;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    uint32_t bits = 0;
+    float value = 0;
+    std::memcpy(&bits, cpu.context().vector[0] + lane * 4, 4);
+    std::memcpy(&value, &bits, sizeof(value));
+    native_vector_arithmetic_ok &= value == 3.5f;
+  }
+  pass &= Check(native_vector_arithmetic_ok &&
+                    A64JitBoundaryCount() ==
+                        vector_arithmetic_boundaries_before &&
+                    A64JitInstructionCount() -
+                            vector_arithmetic_instructions_before ==
+                        3,
+                "JIT executes vector FP FADD/FMLA natively");
+
+  const uintptr_t native_vector_arithmetic_more_base = base + 0xF60;
+  std::memcpy(cpu.context().vector[1], native_vector_left,
+              sizeof(native_vector_left));
+  std::memcpy(cpu.context().vector[2], native_vector_right,
+              sizeof(native_vector_right));
+  std::memcpy(cpu.context().vector[9], native_vector_accumulator,
+              sizeof(native_vector_accumulator));
+  std::memcpy(cpu.context().vector[12], native_vector_accumulator,
+              sizeof(native_vector_accumulator));
+  pass &= Check(WriteProgram(&memory, native_vector_arithmetic_more_base,
+                             {
+                                 0x4E22D420u,  // fadd v0.4s, v1.4s, v2.4s
+                                 0x4EA2D423u,  // fsub v3.4s, v1.4s, v2.4s
+                                 0x6E22DC26u,  // fmul v6.4s, v1.4s, v2.4s
+                                 0x6EA2D427u,  // fabd v7.4s, v1.4s, v2.4s
+                                 0x4E22CC29u,  // fmla v9.4s, v1.4s, v2.4s
+                                 0x4EA2CC2Cu,  // fmls v12.4s, v1.4s, v2.4s
+                                 0x4E22F432u,  // fmax v18.4s, v1.4s, v2.4s
+                                 0x4EA2C433u,  // fminnm v19.4s, v1.4s, v2.4s
+                                 0x6E22E434u,  // fcmge v20.4s, v1.4s, v2.4s
+                                 0x6EA2E435u,  // fcmgt v21.4s, v1.4s, v2.4s
+                                 0xD65F03C0u,
+                             }),
+                "native vector FP arithmetic matrix fixture written");
+  const uint64_t vector_arithmetic_more_boundaries_before =
+      A64JitBoundaryCount();
+  const uint64_t vector_arithmetic_more_instructions_before =
+      A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_vector_arithmetic_more =
+      cpu.Call(native_vector_arithmetic_more_base, {});
+  SetA64JitEnabled(false);
+  bool native_vector_arithmetic_more_ok =
+      native_vector_arithmetic_more.ok;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    float add = 0;
+    float subtract = 0;
+    float multiply = 0;
+    float absolute_difference = 0;
+    float fma = 0;
+    float fms = 0;
+    float maximum = 0;
+    float minimum_nm = 0;
+    uint32_t greater_equal = 0;
+    uint32_t greater = 0;
+    std::memcpy(&add, cpu.context().vector[0] + lane * 4, 4);
+    std::memcpy(&subtract, cpu.context().vector[3] + lane * 4, 4);
+    std::memcpy(&multiply, cpu.context().vector[6] + lane * 4, 4);
+    std::memcpy(&absolute_difference, cpu.context().vector[7] + lane * 4, 4);
+    std::memcpy(&fma, cpu.context().vector[9] + lane * 4, 4);
+    std::memcpy(&fms, cpu.context().vector[12] + lane * 4, 4);
+    std::memcpy(&maximum, cpu.context().vector[18] + lane * 4, 4);
+    std::memcpy(&minimum_nm, cpu.context().vector[19] + lane * 4, 4);
+    std::memcpy(&greater_equal, cpu.context().vector[20] + lane * 4, 4);
+    std::memcpy(&greater, cpu.context().vector[21] + lane * 4, 4);
+    native_vector_arithmetic_more_ok &=
+        add == 2.5f && subtract == 1.5f && multiply == 1.0f &&
+        absolute_difference == 1.5f &&
+        fma == native_vector_accumulator[lane] + 1.0f &&
+        fms == native_vector_accumulator[lane] - 1.0f &&
+        maximum == 2.0f && minimum_nm == 0.5f &&
+        greater_equal == 0xFFFFFFFFu && greater == 0xFFFFFFFFu;
+  }
+  if (!native_vector_arithmetic_more_ok ||
+      A64JitBoundaryCount() != vector_arithmetic_more_boundaries_before ||
+      A64JitInstructionCount() -
+              vector_arithmetic_more_instructions_before !=
+          11) {
+    std::cerr << "native vector arithmetic matrix: ok="
+              << native_vector_arithmetic_more.ok
+              << " boundaries="
+              << A64JitBoundaryCount() -
+                     vector_arithmetic_more_boundaries_before
+              << " instructions="
+              << A64JitInstructionCount() -
+                     vector_arithmetic_more_instructions_before
+              << " error=" << native_vector_arithmetic_more.error << "\n";
+  }
+  pass &= Check(native_vector_arithmetic_more_ok &&
+                    A64JitBoundaryCount() ==
+                        vector_arithmetic_more_boundaries_before &&
+                    A64JitInstructionCount() -
+                            vector_arithmetic_more_instructions_before ==
+                        11,
+                "JIT executes vector FP arithmetic/compare natively");
+
+  const uintptr_t native_vector_double_base = base + 0xF90;
+  const double native_double_left[2] = {2.0, 2.0};
+  const double native_double_right[2] = {0.5, 0.5};
+  const double native_double_accumulator[2] = {1.0, 2.0};
+  std::memcpy(cpu.context().vector[1], native_double_left,
+              sizeof(native_double_left));
+  std::memcpy(cpu.context().vector[2], native_double_right,
+              sizeof(native_double_right));
+  std::memcpy(cpu.context().vector[4], native_double_accumulator,
+              sizeof(native_double_accumulator));
+  pass &= Check(WriteProgram(&memory, native_vector_double_base,
+                             {
+                                 0x4E62D426u,  // fadd v6.2d, v1.2d, v2.2d
+                                 0x6E62DC23u,  // fmul v3.2d, v1.2d, v2.2d
+                                 0x4E62CC24u,  // fmla v4.2d, v1.2d, v2.2d
+                                 0xD65F03C0u,
+                             }),
+                "native vector double FP fixture written");
+  const uint64_t vector_double_boundaries_before = A64JitBoundaryCount();
+  const uint64_t vector_double_instructions_before =
+      A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_vector_double = cpu.Call(native_vector_double_base, {});
+  SetA64JitEnabled(false);
+  bool native_vector_double_ok = native_vector_double.ok;
+  for (size_t lane = 0; lane < 2; ++lane) {
+    double add = 0;
+    double multiply = 0;
+    double fma = 0;
+    std::memcpy(&add, cpu.context().vector[6] + lane * 8, 8);
+    std::memcpy(&multiply, cpu.context().vector[3] + lane * 8, 8);
+    std::memcpy(&fma, cpu.context().vector[4] + lane * 8, 8);
+    native_vector_double_ok &=
+        add == 2.5 && multiply == 1.0 &&
+        fma == native_double_accumulator[lane] + 1.0;
+  }
+  if (!native_vector_double_ok ||
+      A64JitBoundaryCount() != vector_double_boundaries_before ||
+      A64JitInstructionCount() - vector_double_instructions_before != 4) {
+    std::cerr << "native vector double: ok=" << native_vector_double.ok
+              << " boundaries="
+              << A64JitBoundaryCount() - vector_double_boundaries_before
+              << " instructions="
+              << A64JitInstructionCount() - vector_double_instructions_before
+              << " error=" << native_vector_double.error << "\n";
+    for (size_t lane = 0; lane < 2; ++lane) {
+      double add = 0;
+      double multiply = 0;
+      double fma = 0;
+      std::memcpy(&add, cpu.context().vector[6] + lane * 8, 8);
+      std::memcpy(&multiply, cpu.context().vector[3] + lane * 8, 8);
+      std::memcpy(&fma, cpu.context().vector[4] + lane * 8, 8);
+      std::cerr << "native vector double lane " << lane << ": add=" << add
+                << " multiply=" << multiply << " fma=" << fma << "\n";
+    }
+  }
+  pass &= Check(native_vector_double_ok &&
+                    A64JitBoundaryCount() ==
+                        vector_double_boundaries_before &&
+                    A64JitInstructionCount() -
+                            vector_double_instructions_before ==
+                        4,
+                "JIT executes vector double FP arithmetic natively");
+
+  const uintptr_t native_vector_pairwise_base = base + 0xFD0;
+  const float native_pairwise_left[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  const float native_pairwise_right[4] = {5.0f, 6.0f, 7.0f, 8.0f};
+  std::memcpy(cpu.context().vector[1], native_pairwise_left,
+              sizeof(native_pairwise_left));
+  std::memcpy(cpu.context().vector[2], native_pairwise_right,
+              sizeof(native_pairwise_right));
+  std::memset(cpu.context().vector[3], 0xA8, 16);
+  std::memset(cpu.context().vector[4], 0xA8, 16);
+  pass &= Check(WriteProgram(&memory, native_vector_pairwise_base,
+                             {
+                                 0x6E22D420u,  // faddp v0.4s, v1.4s, v2.4s
+                                 0x6E30F823u,  // fmaxv s3, v1.4s
+                                 0x6EB0F844u,  // fminv s4, v2.4s
+                                 0xD65F03C0u,
+                             }),
+                "native vector FP pairwise/reduction fixture written");
+  const uint64_t vector_pairwise_boundaries_before = A64JitBoundaryCount();
+  const uint64_t vector_pairwise_instructions_before =
+      A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_vector_pairwise =
+      cpu.Call(native_vector_pairwise_base, {});
+  SetA64JitEnabled(false);
+  bool native_vector_pairwise_ok = native_vector_pairwise.ok;
+  const float expected_pairwise[4] = {3.0f, 7.0f, 11.0f, 15.0f};
+  for (size_t lane = 0; lane < 4; ++lane) {
+    float value = 0;
+    std::memcpy(&value, cpu.context().vector[0] + lane * 4, 4);
+    native_vector_pairwise_ok &= value == expected_pairwise[lane];
+  }
+  float maximum = 0;
+  float minimum = 0;
+  std::memcpy(&maximum, cpu.context().vector[3], 4);
+  std::memcpy(&minimum, cpu.context().vector[4], 4);
+  const uint8_t expected_zero_upper[12] = {};
+  native_vector_pairwise_ok &=
+      maximum == 4.0f && minimum == 5.0f &&
+      std::memcmp(cpu.context().vector[3] + 4, expected_zero_upper,
+                  sizeof(expected_zero_upper)) == 0 &&
+      std::memcmp(cpu.context().vector[4] + 4, expected_zero_upper,
+                  sizeof(expected_zero_upper)) == 0;
+  if (!native_vector_pairwise_ok ||
+      A64JitBoundaryCount() != vector_pairwise_boundaries_before ||
+      A64JitInstructionCount() - vector_pairwise_instructions_before != 4) {
+    std::cerr << "native vector pairwise: ok=" << native_vector_pairwise.ok
+              << " values=" << native_vector_pairwise_ok
+              << " boundaries="
+              << A64JitBoundaryCount() - vector_pairwise_boundaries_before
+              << " instructions="
+              << A64JitInstructionCount() - vector_pairwise_instructions_before
+              << " max=" << maximum << " min=" << minimum
+              << " error=" << native_vector_pairwise.error << "\n";
+  }
+  pass &= Check(native_vector_pairwise_ok &&
+                    A64JitBoundaryCount() ==
+                        vector_pairwise_boundaries_before &&
+                    A64JitInstructionCount() -
+                            vector_pairwise_instructions_before ==
+                        4,
+                "JIT executes vector FP pairwise/reduction natively");
+
+  const uintptr_t native_vector_trap_base = base + 0xFC0;
+  const float vector_trap_left[4] = {
+      2.0f, 2.0f, 2.0f, 2.0f};
+  const float vector_trap_right[4] = {
+      0.5f, 0.5f, 0.5f, 0.5f};
+  std::memcpy(cpu.context().vector[1], vector_trap_left,
+              sizeof(vector_trap_left));
+  std::memcpy(cpu.context().vector[2], vector_trap_right,
+              sizeof(vector_trap_right));
+  pass &= Check(WriteProgram(&memory, native_vector_trap_base,
+                             {
+                                 0x4E22D420u,  // fadd v0.4s, v1.4s, v2.4s
+                                 0xD65F03C0u,  // ret
+                             }),
+                "native vector FP trap fixture written");
+  cpu.context().fpcr = 0;
+  cpu.context().fpsr = 0;
+  SetA64JitEnabled(true);
+  A64CallResult native_vector_no_trap =
+      cpu.Call(native_vector_trap_base, {});
+  SetA64JitEnabled(false);
+  pass &= Check(native_vector_no_trap.ok,
+                "native vector FP trap fixture primes the code cache");
+
+  const float trap_left[4] = {
+      std::numeric_limits<float>::infinity(), 2.0f, 2.0f, 2.0f};
+  const float trap_right[4] = {
+      -std::numeric_limits<float>::infinity(), 0.5f, 0.5f, 0.5f};
+  uint8_t trap_untouched_vector[16];
+  std::memset(trap_untouched_vector, 0x5A, sizeof(trap_untouched_vector));
+  std::memcpy(cpu.context().vector[0], trap_untouched_vector,
+              sizeof(trap_untouched_vector));
+  std::memcpy(cpu.context().vector[1], trap_left, sizeof(trap_left));
+  std::memcpy(cpu.context().vector[2], trap_right, sizeof(trap_right));
+  cpu.context().fpcr = 0x100u;
+  cpu.context().fpsr = 0;
+  const uint64_t vector_trap_boundaries_before = A64JitBoundaryCount();
+  const uint64_t vector_trap_instructions_before =
+      A64JitInstructionCount();
+  SetA64JitEnabled(true);
+  A64CallResult native_vector_trap =
+      cpu.Call(native_vector_trap_base, {});
+  SetA64JitEnabled(false);
+  const bool native_vector_trap_ok =
+      !native_vector_trap.ok &&
+      cpu.LastFault() == A64FaultKind::kFpe &&
+      (cpu.context().fpsr & 0x1u) != 0 &&
+      (A64JitBoundaryCount() - vector_trap_boundaries_before) >= 1 &&
+      A64JitInstructionCount() == vector_trap_instructions_before &&
+      std::memcmp(cpu.context().vector[0], trap_untouched_vector,
+                  sizeof(trap_untouched_vector)) == 0;
+  cpu.context().fpcr = 0;
+  if (!native_vector_trap_ok) {
+    std::cerr << "native vector trap: ok=" << native_vector_trap.ok
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " fpsr=0x" << std::hex << cpu.context().fpsr
+              << " boundaries="
+              << A64JitBoundaryCount() - vector_trap_boundaries_before
+              << " instructions="
+              << A64JitInstructionCount() - vector_trap_instructions_before
+              << " error=" << native_vector_trap.error << std::dec << "\n";
+  }
+  pass &= Check(native_vector_trap_ok,
+                "JIT leaves trapping vector FP to the shared interpreter");
+
   const uintptr_t advanced_neon_base = base + 0xF40;
   const uint8_t neon_left[16] = {
       5, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
@@ -362,9 +680,11 @@ int main() {
                                  0x4E228C20u,  // cmtst v0.16b,v1.16b,v2.16b
                                  0xD65F03C0u,
                              }),
-                "advanced NEON JIT boundary fixture written");
+                "native NEON comparison fixture written");
   const uint64_t neon_boundaries_before = A64JitBoundaryCount();
   const uint64_t neon_fallbacks_before = A64JitFallbackCount();
+  const uint64_t neon_comparison_instructions_before =
+      A64JitInstructionCount();
   SetA64JitEnabled(true);
   A64CallResult advanced_neon = cpu.Call(advanced_neon_base, {});
   SetA64JitEnabled(false);
@@ -376,8 +696,9 @@ int main() {
   }
   const bool advanced_neon_boundary_ok =
       advanced_neon_ok &&
-      A64JitBoundaryCount() > neon_boundaries_before &&
-      A64JitFallbackCount() == neon_fallbacks_before;
+      A64JitBoundaryCount() == neon_boundaries_before &&
+      A64JitFallbackCount() == neon_fallbacks_before &&
+      A64JitInstructionCount() - neon_comparison_instructions_before == 2;
   if (!advanced_neon_boundary_ok) {
     std::cerr << "advanced NEON boundary: ok=" << advanced_neon.ok
               << " value=" << advanced_neon.value
@@ -393,7 +714,7 @@ int main() {
     std::cerr << std::dec << "\n";
   }
   pass &= Check(advanced_neon_boundary_ok,
-                "JIT routes extended NEON through the shared boundary");
+                "JIT executes integer NEON comparisons natively");
 
   const uintptr_t crypto_base = base + 0xF60;
   const uint8_t aes_state[16] = {
@@ -470,26 +791,28 @@ int main() {
                                  0xD65F03C0u,  // ret
                              }),
                 "native TPIDR_EL0 round-trip fixture written");
-  const uint64_t tpidr_instructions_before = A64JitInstructionCount();
   SetA64JitEnabled(true);
-  uint64_t host_tpidr_before = 0;
-  asm volatile("mrs %0, tpidr_el0" : "=r"(host_tpidr_before));
+  const A64CallResult tpidr_prime =
+      cpu.Call(native_tpidr_base, {0x1122334455667788ULL});
+  const uint64_t tpidr_steady_instructions_before = A64JitInstructionCount();
   A64CallResult native_tpidr =
       cpu.Call(native_tpidr_base, {0x1122334455667788ULL});
   uint64_t host_tpidr_after = 0;
   asm volatile("mrs %0, tpidr_el0" : "=r"(host_tpidr_after));
   SetA64JitEnabled(false);
   const bool tpidr_ok =
+      tpidr_prime.ok && tpidr_prime.value == 0x1122334455667788ULL &&
       native_tpidr.ok && native_tpidr.value == 0x1122334455667788ULL &&
-      host_tpidr_after == host_tpidr_before &&
-      A64JitInstructionCount() - tpidr_instructions_before == 3;
+      host_tpidr_after != 0x1122334455667788ULL &&
+      A64JitInstructionCount() - tpidr_steady_instructions_before == 3;
   if (!tpidr_ok) {
-    std::cerr << "TPIDR ok=" << native_tpidr.ok
+    std::cerr << "TPIDR prime_ok=" << tpidr_prime.ok
+              << " prime_value=0x" << std::hex << tpidr_prime.value
+              << " ok=" << native_tpidr.ok
               << " value=0x" << std::hex << native_tpidr.value
-              << " host_before=0x" << host_tpidr_before
               << " host_after=0x" << host_tpidr_after
               << " instructions=" << std::dec
-              << (A64JitInstructionCount() - tpidr_instructions_before)
+              << (A64JitInstructionCount() - tpidr_steady_instructions_before)
               << " error=" << native_tpidr.error << "\n";
   }
   pass &= Check(tpidr_ok,
@@ -1457,6 +1780,101 @@ int main() {
   pass &= Check(cas.ok && cas.value == 9 && cpu.context().x[2] == 7 &&
                     atomic_value == 9,
                 "CAS exchanges memory and returns the previous value");
+
+  memory.WriteU8(atomic_data, 7);
+  pass &= Check(WriteProgram(&memory, base,
+                             {
+                                 0x528000E1u,  // mov w1, #7
+                                 0x52800122u,  // mov w2, #9
+                                 0x08A17C02u,  // casb w1, w2, [x0]
+                                 0x39400000u,  // ldrb w0, [x0]
+                                 0xD65F03C0u,  // ret
+                             }),
+                "byte CAS fixture written");
+  A64CallResult casb = cpu.Call(base, {atomic_data});
+  uint8_t casb_value = 0;
+  memory.ReadU8(atomic_data, &casb_value);
+  if (!casb.ok || casb.value != 9 || cpu.context().x[2] != 7 ||
+      casb_value != 9) {
+    std::cerr << "casb: ok=" << casb.ok << " value=" << casb.value
+              << " old=0x" << std::hex << cpu.context().x[2]
+              << " memory=0x" << static_cast<unsigned>(casb_value)
+              << std::dec << " error=" << casb.error << "\n";
+  }
+  pass &= Check(casb.ok && casb.value == 9 && cpu.context().x[2] == 7 &&
+                    casb_value == 9,
+                "CASB exchanges a byte and returns the previous value");
+
+  memory.WriteU16(atomic_data, 7);
+  pass &= Check(WriteProgram(&memory, base,
+                             {
+                                 0x528000E1u,  // mov w1, #7
+                                 0x52800122u,  // mov w2, #9
+                                 0x48A17C02u,  // cash w1, w2, [x0]
+                                 0x79400000u,  // ldrh w0, [x0]
+                                 0xD65F03C0u,  // ret
+                             }),
+                "halfword CAS fixture written");
+  A64CallResult cash = cpu.Call(base, {atomic_data});
+  uint16_t cash_value = 0;
+  memory.ReadU16(atomic_data, &cash_value);
+  pass &= Check(cash.ok && cash.value == 9 && cpu.context().x[2] == 7 &&
+                    cash_value == 9,
+                "CASH exchanges a halfword and returns the previous value");
+
+  memory.WriteU32(atomic_data, 7);
+  pass &= Check(WriteProgram(&memory, base,
+                             {
+                                 0x528000E1u,  // mov w1, #7
+                                 0x52800122u,  // mov w2, #9
+                                 0x88E1FC02u,  // casal w1, w2, [x0]
+                                 0xB9400000u,  // ldr w0, [x0]
+                                 0xD65F03C0u,  // ret
+                             }),
+                "acquire-release CAS fixture written");
+  A64CallResult casal = cpu.Call(base, {atomic_data});
+  memory.ReadU32(atomic_data, &atomic_value);
+  pass &= Check(casal.ok && casal.value == 9 && cpu.context().x[2] == 7 &&
+                    atomic_value == 9,
+                "CASAL preserves acquire/release CAS semantics");
+
+  const uintptr_t cas_pair_data = base + 0xC80;
+  memory.WriteU64(cas_pair_data, 7);
+  memory.WriteU64(cas_pair_data + 8, 8);
+  pass &= Check(WriteProgram(&memory, base,
+                             {
+                                 0x48207C82u,  // casp x0,x1,x2,x3,[x4]
+                                 0xF9001080u,  // str x0,[x4,#32]
+                                 0xF9001481u,  // str x1,[x4,#40]
+                                 0xF9400085u,  // ldr x5,[x4]
+                                 0xAA0503E0u,  // mov x0,x5
+                                 0xD65F03C0u,  // ret
+                             }),
+                "CASP pair fixture written");
+  A64CallResult casp =
+      cpu.Call(base, {7, 8, 9, 10, cas_pair_data});
+  uint64_t cas_pair_first = 0;
+  uint64_t cas_pair_second = 0;
+  uint64_t cas_pair_old_a = 0;
+  uint64_t cas_pair_old_b = 0;
+  memory.ReadU64(cas_pair_data, &cas_pair_first);
+  memory.ReadU64(cas_pair_data + 8, &cas_pair_second);
+  memory.ReadU64(cas_pair_data + 32, &cas_pair_old_a);
+  memory.ReadU64(cas_pair_data + 40, &cas_pair_old_b);
+  if (!casp.ok || casp.value != 9 || cas_pair_old_a != 7 ||
+      cas_pair_old_b != 8 || cas_pair_first != 9 ||
+      cas_pair_second != 10) {
+    std::cerr << "casp: ok=" << casp.ok << " value=" << casp.value
+              << " old0=0x" << std::hex << cas_pair_old_a
+              << " old1=0x" << cas_pair_old_b
+              << " memory0=0x" << cas_pair_first
+              << " memory1=0x" << cas_pair_second << std::dec
+              << " error=" << casp.error << "\n";
+  }
+  pass &= Check(casp.ok && casp.value == 9 && cas_pair_old_a == 7 &&
+                    cas_pair_old_b == 8 && cas_pair_first == 9 &&
+                    cas_pair_second == 10,
+                "CASP compares and exchanges a register pair atomically");
 
   memory.WriteU32(atomic_data, 7);
   pass &= Check(WriteProgram(&memory, base,

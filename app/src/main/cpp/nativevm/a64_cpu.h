@@ -234,6 +234,10 @@ private:
                                 bool *handled, std::string *error);
   bool ExecuteVectorLongMultiply(uint32_t instruction, uint64_t current_pc,
                                  bool *handled, std::string *error);
+  bool ExecuteFloatingPointSimd(uint32_t instruction, uint64_t current_pc,
+                                bool *handled, std::string *error);
+  bool ExecuteAtomicMemory(uint32_t instruction, uint64_t current_pc,
+                           bool *handled, std::string *error);
   bool AccessVector(uint64_t address, int reg, size_t size, bool load,
                     std::string *error);
   bool MemoryFault(uint64_t address, const char *operation, std::string *error);

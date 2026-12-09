@@ -352,6 +352,431 @@ bool TestScalarFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
               << round.value << " expected=0x" << overflow_bits << std::dec
               << " error=" << round.error << "\n";
   }
+
+  const double select_left = 2.0;
+  const double select_right = -3.0;
+  std::memcpy(cpu.context().vector[1], &select_left, sizeof(select_left));
+  std::memcpy(cpu.context().vector[2], &select_right, sizeof(select_right));
+  cpu.context().nzcv = 4;
+  cpu.context().fpsr = 0;
+  A64CallResult fcsel_eq = Run(cpu, memory, base,
+                               {
+                                   0x1E620C20u,  // fcsel d0, d1, d2, eq
+                                   0x9E660000u,  // fmov x0, d0
+                                   0xD65F03C0u,
+                               });
+  const bool fcsel_eq_ok =
+      fcsel_eq.ok && DoubleBits(select_left) == fcsel_eq.value &&
+      (cpu.context().fpsr & 0x1Fu) == 0;
+  pass &= fcsel_eq_ok;
+
+  cpu.context().nzcv = 0;
+  A64CallResult fcsel_false = Run(cpu, memory, base,
+                                  {
+                                      0x1E620C20u,  // fcsel d0, d1, d2, eq
+                                      0x9E660000u,  // fmov x0, d0
+                                      0xD65F03C0u,
+                                  });
+  const bool fcsel_false_ok =
+      fcsel_false.ok && DoubleBits(select_right) == fcsel_false.value;
+  pass &= fcsel_false_ok;
+  if (!fcsel_eq_ok || !fcsel_false_ok) {
+    std::cerr << "fcsel: eq_ok=" << fcsel_eq_ok
+              << " eq=0x" << std::hex << fcsel_eq.value
+              << " false_ok=" << fcsel_false_ok << " false=0x"
+              << fcsel_false.value
+              << " fpsr=0x" << cpu.context().fpsr << std::dec << "\n";
+  }
+
+  const double reciprocal_input = 2.0;
+  std::memcpy(cpu.context().vector[1], &reciprocal_input,
+              sizeof(reciprocal_input));
+  A64CallResult reciprocal =
+      Run(cpu, memory, base,
+          {
+              0x5EE1D820u,  // frecpe d0, d1
+              0x9E660000u,  // fmov x0, d0
+              0xD65F03C0u,
+          });
+  double reciprocal_result = 0;
+  const uint64_t reciprocal_bits = reciprocal.value;
+  std::memcpy(&reciprocal_result, &reciprocal_bits,
+              sizeof(reciprocal_result));
+  const double square_root_input = 4.0;
+  std::memcpy(cpu.context().vector[1], &square_root_input,
+              sizeof(square_root_input));
+  A64CallResult reciprocal_sqrt =
+      Run(cpu, memory, base,
+          {
+              0x7EE1D820u,  // frsqrte d0, d1
+              0x9E660000u,  // fmov x0, d0
+              0xD65F03C0u,
+          });
+  double reciprocal_sqrt_result = 0;
+  const uint64_t reciprocal_sqrt_bits = reciprocal_sqrt.value;
+  std::memcpy(&reciprocal_sqrt_result, &reciprocal_sqrt_bits,
+              sizeof(reciprocal_sqrt_result));
+  const bool estimates_ok =
+      reciprocal.ok && std::fabs(reciprocal_result - 0.5) < 1e-6 &&
+      reciprocal_sqrt.ok &&
+      std::fabs(reciprocal_sqrt_result - 0.5) < 1e-6;
+  pass &= estimates_ok;
+  if (!estimates_ok) {
+    std::cerr << "fp estimates: reciprocal_ok=" << reciprocal.ok
+              << " reciprocal=" << reciprocal_result
+              << " rsqrt_ok=" << reciprocal_sqrt.ok
+              << " rsqrt=" << reciprocal_sqrt_result << "\n";
+  }
+
+  const double reciprocal_step_left = 2.0;
+  const double reciprocal_step_right = 0.25;
+  std::memcpy(cpu.context().vector[1], &reciprocal_step_left,
+              sizeof(reciprocal_step_left));
+  std::memcpy(cpu.context().vector[2], &reciprocal_step_right,
+              sizeof(reciprocal_step_right));
+  A64CallResult reciprocal_step =
+      Run(cpu, memory, base,
+          {
+              0x5E62FC20u,  // frecps d0, d1, d2
+              0x9E660000u,  // fmov x0, d0
+              0xD65F03C0u,
+          });
+  double reciprocal_step_result = 0;
+  const uint64_t reciprocal_step_bits = reciprocal_step.value;
+  std::memcpy(&reciprocal_step_result, &reciprocal_step_bits,
+              sizeof(reciprocal_step_result));
+  A64CallResult reciprocal_sqrt_step =
+      Run(cpu, memory, base,
+          {
+              0x5EE2FC20u,  // frsqrts d0, d1, d2
+              0x9E660000u,  // fmov x0, d0
+              0xD65F03C0u,
+          });
+  double reciprocal_sqrt_step_result = 0;
+  const uint64_t reciprocal_sqrt_step_bits = reciprocal_sqrt_step.value;
+  std::memcpy(&reciprocal_sqrt_step_result, &reciprocal_sqrt_step_bits,
+              sizeof(reciprocal_sqrt_step_result));
+  const bool reciprocal_steps_ok =
+      reciprocal_step.ok &&
+      std::fabs(reciprocal_step_result - 1.5) < 1e-12 &&
+      reciprocal_sqrt_step.ok &&
+      std::fabs(reciprocal_sqrt_step_result - 1.25) < 1e-12;
+  pass &= reciprocal_steps_ok;
+  if (!reciprocal_steps_ok) {
+    std::cerr << "fp reciprocal steps: ok=" << reciprocal_step.ok
+              << " value=" << reciprocal_step_result
+              << " rsqrt_ok=" << reciprocal_sqrt_step.ok
+              << " rsqrt=" << reciprocal_sqrt_step_result << "\n";
+  }
+
+  const double infinity = std::numeric_limits<double>::infinity();
+  const double negative_infinity = -infinity;
+  const double zero = 0.0;
+  std::memcpy(cpu.context().vector[1], &infinity, sizeof(infinity));
+  std::memcpy(cpu.context().vector[2], &negative_infinity,
+              sizeof(negative_infinity));
+  cpu.context().fpsr = 0;
+  A64CallResult invalid_add = Run(cpu, memory, base,
+                                  {
+                                      0x1E622820u,  // fadd d0, d1, d2
+                                      0xD65F03C0u,
+                                  });
+  const bool invalid_add_ok =
+      invalid_add.ok && (cpu.context().fpsr & 1u) != 0;
+  std::memcpy(cpu.context().vector[2], &zero, sizeof(zero));
+  cpu.context().fpsr = 0;
+  A64CallResult invalid_multiply = Run(cpu, memory, base,
+                                       {
+                                           0x1E620820u,  // fmul d0, d1, d2
+                                           0xD65F03C0u,
+                                       });
+  const bool invalid_multiply_ok =
+      invalid_multiply.ok && (cpu.context().fpsr & 1u) != 0;
+  const double one = 1.0;
+  const double third = 1.0 / 3.0;
+  std::memcpy(cpu.context().vector[1], &one, sizeof(one));
+  std::memcpy(cpu.context().vector[2], &zero, sizeof(zero));
+  cpu.context().fpsr = 0;
+  A64CallResult divide_zero = Run(cpu, memory, base,
+                                  {
+                                      0x1E621820u,  // fdiv d0, d1, d2
+                                      0xD65F03C0u,
+                                  });
+  const bool divide_zero_ok =
+      divide_zero.ok && (cpu.context().fpsr & 2u) != 0;
+  std::memcpy(cpu.context().vector[2], &third, sizeof(third));
+  cpu.context().fpsr = 0;
+  A64CallResult inexact_divide = Run(cpu, memory, base,
+                                     {
+                                         0x1E621820u,  // fdiv d0, d1, d2
+                                         0xD65F03C0u,
+                                     });
+  const bool inexact_divide_ok =
+      inexact_divide.ok && (cpu.context().fpsr & 0x10u) != 0;
+  pass &= invalid_add_ok && invalid_multiply_ok && divide_zero_ok &&
+          inexact_divide_ok;
+  if (!invalid_add_ok || !invalid_multiply_ok || !divide_zero_ok ||
+      !inexact_divide_ok) {
+    std::cerr << "fp flags: invalid_add=" << invalid_add_ok
+              << " invalid_mul=" << invalid_multiply_ok
+              << " div0=" << divide_zero_ok
+              << " inexact=" << inexact_divide_ok
+              << " fpsr=0x" << std::hex << cpu.context().fpsr << std::dec
+              << "\n";
+  }
+
+  const double fma_left = 2.0;
+  const double fma_right = 3.0;
+  const double fma_addend = 4.0;
+  std::memcpy(cpu.context().vector[1], &fma_left, sizeof(fma_left));
+  std::memcpy(cpu.context().vector[2], &fma_right, sizeof(fma_right));
+  std::memcpy(cpu.context().vector[3], &fma_addend, sizeof(fma_addend));
+  cpu.context().fpcr = 0;
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_fma = Run(cpu, memory, base,
+                                 {
+                                     0x1F420C20u,  // fmadd d0, d1, d2, d3
+                                     0x9E660000u,  // fmov x0, d0
+                                     0xD65F03C0u,
+                                 });
+  const bool scalar_fma_ok =
+      scalar_fma.ok && scalar_fma.value == DoubleBits(10.0) &&
+      (cpu.context().fpsr & 0x1Fu) == 0;
+
+  const float single_fma_left = 2.0f;
+  const float single_fma_right = 3.0f;
+  const float single_fma_addend = 4.0f;
+  std::memcpy(cpu.context().vector[1], &single_fma_left,
+              sizeof(single_fma_left));
+  std::memcpy(cpu.context().vector[2], &single_fma_right,
+              sizeof(single_fma_right));
+  std::memcpy(cpu.context().vector[3], &single_fma_addend,
+              sizeof(single_fma_addend));
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_single_fma =
+      Run(cpu, memory, base,
+          {
+              0x1F020C20u,  // fmadd s0, s1, s2, s3
+              0xD65F03C0u,
+          });
+  float scalar_single_fma_result = 0;
+  std::memcpy(&scalar_single_fma_result, cpu.context().vector[0],
+              sizeof(scalar_single_fma_result));
+  const bool scalar_single_fma_ok =
+      scalar_single_fma.ok && scalar_single_fma_result == 10.0f &&
+      (cpu.context().fpsr & 0x1Fu) == 0;
+
+  const double fma_inexact_left = 1.0e20;
+  const double fma_one = 1.0;
+  std::memcpy(cpu.context().vector[1], &fma_inexact_left,
+              sizeof(fma_inexact_left));
+  std::memcpy(cpu.context().vector[2], &fma_one, sizeof(fma_one));
+  std::memcpy(cpu.context().vector[3], &fma_one, sizeof(fma_one));
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_fma_inexact =
+      Run(cpu, memory, base,
+          {
+              0x1F420C20u,  // fmadd d0, d1, d2, d3
+              0x9E660000u,  // fmov x0, d0
+              0xD65F03C0u,
+          });
+  const bool scalar_fma_inexact_ok =
+      scalar_fma_inexact.ok && scalar_fma_inexact.value ==
+                                   DoubleBits(fma_inexact_left) &&
+      (cpu.context().fpsr & 0x1Fu) == 0x10u;
+
+  std::memcpy(cpu.context().vector[1], &infinity, sizeof(infinity));
+  std::memcpy(cpu.context().vector[2], &zero, sizeof(zero));
+  std::memcpy(cpu.context().vector[3], &fma_one, sizeof(fma_one));
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_fma_invalid =
+      Run(cpu, memory, base,
+          {
+              0x1F420C20u,  // fmadd d0, d1, d2, d3
+              0xD65F03C0u,
+          });
+  const bool scalar_fma_invalid_ok =
+      scalar_fma_invalid.ok && (cpu.context().fpsr & 0x1u) != 0;
+
+  uint8_t scalar_fma_trap_untouched[16];
+  std::memset(scalar_fma_trap_untouched, 0xC3,
+              sizeof(scalar_fma_trap_untouched));
+  std::memcpy(cpu.context().vector[0], scalar_fma_trap_untouched,
+              sizeof(scalar_fma_trap_untouched));
+  cpu.context().fpcr = 0x100u;
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_fma_invalid_trap =
+      Run(cpu, memory, base,
+          {
+              0x1F420C20u,  // fmadd d0, d1, d2, d3
+              0xD65F03C0u,
+          });
+  cpu.context().fpcr = 0;
+  const bool scalar_fma_invalid_trap_ok =
+      !scalar_fma_invalid_trap.ok &&
+      cpu.LastFault() == A64FaultKind::kFpe &&
+      (cpu.context().fpsr & 0x1u) != 0 &&
+      std::memcmp(cpu.context().vector[0], scalar_fma_trap_untouched,
+                  sizeof(scalar_fma_trap_untouched)) == 0;
+
+  const bool scalar_fma_flags_ok =
+      scalar_fma_ok && scalar_single_fma_ok && scalar_fma_inexact_ok &&
+      scalar_fma_invalid_ok && scalar_fma_invalid_trap_ok;
+  pass &= scalar_fma_flags_ok;
+  if (!scalar_fma_flags_ok) {
+    std::cerr << "scalar FP FMA flags: exact=" << scalar_fma_ok
+              << " single_exact=" << scalar_single_fma_ok
+              << " inexact=" << scalar_fma_inexact_ok
+              << " invalid=" << scalar_fma_invalid_ok
+              << " trap=" << scalar_fma_invalid_trap_ok
+              << " fpsr=0x" << std::hex << cpu.context().fpsr
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " error=" << scalar_fma_invalid_trap.error << std::dec
+              << "\n";
+  }
+
+  const uint64_t quiet_nan_payload = 0x7FF8000000000011ULL;
+  const uint64_t signaling_nan_payload = 0x7FF0000000000022ULL;
+  std::memcpy(cpu.context().vector[1], &quiet_nan_payload,
+              sizeof(quiet_nan_payload));
+  std::memcpy(cpu.context().vector[2], &fma_one, sizeof(fma_one));
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_max_quiet_nan =
+      Run(cpu, memory, base,
+          {
+              0x1E624820u,  // fmax d0, d1, d2
+              0x9E660000u,  // fmov x0, d0
+              0xD65F03C0u,
+          });
+  const bool scalar_max_quiet_nan_ok =
+      scalar_max_quiet_nan.ok &&
+      scalar_max_quiet_nan.value == quiet_nan_payload &&
+      (cpu.context().fpsr & 0x1Fu) == 0;
+
+  std::memcpy(cpu.context().vector[1], &signaling_nan_payload,
+              sizeof(signaling_nan_payload));
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_maxnm_signaling_nan =
+      Run(cpu, memory, base,
+          {
+              0x1E626820u,  // fmaxnm d0, d1, d2
+              0x9E660000u,  // fmov x0, d0
+              0xD65F03C0u,
+          });
+  const bool scalar_maxnm_signaling_nan_ok =
+      scalar_maxnm_signaling_nan.ok &&
+      scalar_maxnm_signaling_nan.value ==
+          (signaling_nan_payload | 0x0008000000000000ULL) &&
+      (cpu.context().fpsr & 0x1Fu) == 0x1u;
+
+  uint8_t scalar_max_trap_untouched[16];
+  std::memset(scalar_max_trap_untouched, 0x6D,
+              sizeof(scalar_max_trap_untouched));
+  std::memcpy(cpu.context().vector[0], scalar_max_trap_untouched,
+              sizeof(scalar_max_trap_untouched));
+  cpu.context().fpcr = 0x100u;
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_max_signaling_trap =
+      Run(cpu, memory, base,
+          {
+              0x1E624820u,  // fmax d0, d1, d2
+              0xD65F03C0u,
+          });
+  cpu.context().fpcr = 0;
+  const bool scalar_max_signaling_trap_ok =
+      !scalar_max_signaling_trap.ok &&
+      cpu.LastFault() == A64FaultKind::kFpe &&
+      (cpu.context().fpsr & 0x1u) != 0 &&
+      std::memcmp(cpu.context().vector[0], scalar_max_trap_untouched,
+                  sizeof(scalar_max_trap_untouched)) == 0;
+
+  const bool scalar_nan_minmax_ok =
+      scalar_max_quiet_nan_ok && scalar_maxnm_signaling_nan_ok &&
+      scalar_max_signaling_trap_ok;
+  pass &= scalar_nan_minmax_ok;
+  if (!scalar_nan_minmax_ok) {
+    std::cerr << "scalar NaN min/max: quiet=" << scalar_max_quiet_nan_ok
+              << " signaling_nm=" << scalar_maxnm_signaling_nan_ok
+              << " trap=" << scalar_max_signaling_trap_ok
+              << " fpsr=0x" << std::hex << cpu.context().fpsr
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " error=" << scalar_max_signaling_trap.error << std::dec
+              << "\n";
+  }
+
+  std::memcpy(cpu.context().vector[1], &quiet_nan_payload,
+              sizeof(quiet_nan_payload));
+  std::memcpy(cpu.context().vector[2], &fma_one, sizeof(fma_one));
+  cpu.context().fpcr = 0;
+  cpu.context().fpsr = 0;
+  cpu.context().nzcv = 0;
+  A64CallResult scalar_fcmp_quiet_nan =
+      Run(cpu, memory, base,
+          {
+              0x1E622020u,  // fcmp d1, d2
+              0xD65F03C0u,
+          });
+  const bool scalar_fcmp_quiet_nan_ok =
+      scalar_fcmp_quiet_nan.ok && (cpu.context().fpsr & 0x1Fu) == 0 &&
+      (cpu.context().nzcv & 0xFu) == 0x3u;
+
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_fcmpe_quiet_nan =
+      Run(cpu, memory, base,
+          {
+              0x1E622030u,  // fcmpe d1, d2
+              0xD65F03C0u,
+          });
+  const bool scalar_fcmpe_quiet_nan_ok =
+      scalar_fcmpe_quiet_nan.ok && (cpu.context().fpsr & 0x1Fu) == 0x1u &&
+      (cpu.context().nzcv & 0xFu) == 0x3u;
+
+  std::memcpy(cpu.context().vector[1], &signaling_nan_payload,
+              sizeof(signaling_nan_payload));
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_fcmp_signaling_nan =
+      Run(cpu, memory, base,
+          {
+              0x1E622020u,  // fcmp d1, d2
+              0xD65F03C0u,
+          });
+  const bool scalar_fcmp_signaling_nan_ok =
+      scalar_fcmp_signaling_nan.ok &&
+      (cpu.context().fpsr & 0x1Fu) == 0x1u &&
+      (cpu.context().nzcv & 0xFu) == 0x3u;
+
+  std::memcpy(cpu.context().vector[1], &quiet_nan_payload,
+              sizeof(quiet_nan_payload));
+  cpu.context().nzcv = 0xAu;
+  cpu.context().fpcr = 0x100u;
+  cpu.context().fpsr = 0;
+  A64CallResult scalar_fcmpe_trap =
+      Run(cpu, memory, base,
+          {
+              0x1E622030u,  // fcmpe d1, d2
+              0xD65F03C0u,
+          });
+  cpu.context().fpcr = 0;
+  const bool scalar_fcmpe_trap_ok =
+      !scalar_fcmpe_trap.ok &&
+      cpu.LastFault() == A64FaultKind::kFpe &&
+      (cpu.context().fpsr & 0x1u) != 0 &&
+      (cpu.context().nzcv & 0xFu) == 0xAu;
+
+  const bool scalar_compare_nan_ok =
+      scalar_fcmp_quiet_nan_ok && scalar_fcmpe_quiet_nan_ok &&
+      scalar_fcmp_signaling_nan_ok && scalar_fcmpe_trap_ok;
+  pass &= scalar_compare_nan_ok;
+  if (!scalar_compare_nan_ok) {
+    std::cerr << "scalar FP compare: quiet=" << scalar_fcmp_quiet_nan_ok
+              << " quiet_e=" << scalar_fcmpe_quiet_nan_ok
+              << " signaling=" << scalar_fcmp_signaling_nan_ok
+              << " trap=" << scalar_fcmpe_trap_ok
+              << " fpsr=0x" << std::hex << cpu.context().fpsr
+              << " nzcv=0x" << cpu.context().nzcv
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " error=" << scalar_fcmpe_trap.error << std::dec << "\n";
+  }
   if (!pass) {
     std::cerr << "scalar FP summary: min=" << min_ok << " overflow="
               << overflow_ok << " nan=" << nan_ok << " trap=" << trap_ok
@@ -413,6 +838,184 @@ bool TestVectorFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
               << " fabd_error=" << fabd.error << "\n";
   }
 
+  const float positive_infinity =
+      std::numeric_limits<float>::infinity();
+  const float negative_infinity = -positive_infinity;
+  const float vector_invalid_left[4] = {
+      positive_infinity, 0.0f, -1.0f, 1.0f};
+  const float vector_invalid_right[4] = {
+      negative_infinity, positive_infinity, 0.0f, 3.0f};
+  std::memcpy(cpu.context().vector[1], vector_invalid_left,
+              sizeof(vector_invalid_left));
+  std::memcpy(cpu.context().vector[2], vector_invalid_right,
+              sizeof(vector_invalid_right));
+  cpu.context().fpcr = 0;
+  cpu.context().fpsr = 0;
+  A64CallResult vector_invalid_add =
+      Run(cpu, memory, base,
+          {
+              0x4E22D420u,  // fadd v0.4s, v1.4s, v2.4s
+              0xD65F03C0u,
+          });
+  const bool vector_invalid_add_ok =
+      vector_invalid_add.ok && (cpu.context().fpsr & 0x1u) != 0;
+
+  cpu.context().fpsr = 0;
+  A64CallResult vector_invalid_multiply =
+      Run(cpu, memory, base,
+          {
+              0x6E22DC20u,  // fmul v0.4s, v1.4s, v2.4s
+              0xD65F03C0u,
+          });
+  const bool vector_invalid_multiply_ok =
+      vector_invalid_multiply.ok && (cpu.context().fpsr & 0x1u) != 0;
+
+  cpu.context().fpsr = 0;
+  const float vector_sqrt_values[4] = {1.0f, 2.0f, 4.0f, 9.0f};
+  std::memcpy(cpu.context().vector[1], vector_sqrt_values,
+              sizeof(vector_sqrt_values));
+  A64CallResult vector_inexact_sqrt =
+      Run(cpu, memory, base,
+          {
+              0x6EA1F820u,  // fsqrt v0.4s, v1.4s
+              0xD65F03C0u,
+          });
+  const bool vector_inexact_sqrt_ok =
+      vector_inexact_sqrt.ok &&
+      (cpu.context().fpsr & (0x1u | 0x10u)) == 0x10u;
+
+  const double vector_inexact_left[2] = {1.0e20, -1.0e20};
+  const double vector_inexact_right[2] = {1.0, -1.0};
+  std::memcpy(cpu.context().vector[1], vector_inexact_left,
+              sizeof(vector_inexact_left));
+  std::memcpy(cpu.context().vector[2], vector_inexact_right,
+              sizeof(vector_inexact_right));
+  cpu.context().fpsr = 0;
+  A64CallResult vector_inexact_add =
+      Run(cpu, memory, base,
+          {
+              0x4E62D420u,  // fadd v0.2d, v1.2d, v2.2d
+              0xD65F03C0u,
+          });
+  const bool vector_inexact_add_ok =
+      vector_inexact_add.ok &&
+      (cpu.context().fpsr & (0x1u | 0x10u)) == 0x10u;
+
+  uint8_t untouched_vector[16];
+  std::memset(untouched_vector, 0xA5, sizeof(untouched_vector));
+  std::memcpy(cpu.context().vector[0], untouched_vector,
+              sizeof(untouched_vector));
+  std::memcpy(cpu.context().vector[1], vector_invalid_left,
+              sizeof(vector_invalid_left));
+  std::memcpy(cpu.context().vector[2], vector_invalid_right,
+              sizeof(vector_invalid_right));
+  cpu.context().fpcr = 0x100u;
+  cpu.context().fpsr = 0;
+  A64CallResult vector_trap =
+      Run(cpu, memory, base,
+          {
+              0x4E22D420u,  // fadd v0.4s, v1.4s, v2.4s
+              0xD65F03C0u,
+          });
+  const bool vector_trap_ok =
+      !vector_trap.ok && cpu.LastFault() == A64FaultKind::kFpe &&
+      (cpu.context().fpsr & 0x1u) != 0 &&
+      std::memcmp(cpu.context().vector[0], untouched_vector,
+                  sizeof(untouched_vector)) == 0;
+  cpu.context().fpcr = 0;
+
+  const bool vector_fp_flags_ok =
+      vector_invalid_add_ok && vector_invalid_multiply_ok &&
+      vector_inexact_sqrt_ok && vector_inexact_add_ok && vector_trap_ok;
+  pass &= vector_fp_flags_ok;
+  if (!vector_fp_flags_ok) {
+    std::cerr << "vector FP flags: invalid_add=" << vector_invalid_add_ok
+              << " invalid_mul=" << vector_invalid_multiply_ok
+              << " sqrt_inexact=" << vector_inexact_sqrt_ok
+              << " add_inexact=" << vector_inexact_add_ok
+              << " trap=" << vector_trap_ok << " fpsr=0x" << std::hex
+              << cpu.context().fpsr << " fpcr=0x" << cpu.context().fpcr
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " error=" << vector_trap.error << std::dec << "\n";
+  }
+
+  const uint32_t vector_signaling_nan[4] = {
+      0x7F800011u, 0x7F800011u, 0x7F800011u, 0x7F800011u};
+  std::memcpy(cpu.context().vector[1], vector_signaling_nan,
+              sizeof(vector_signaling_nan));
+  std::memcpy(cpu.context().vector[2], right, sizeof(right));
+  cpu.context().fpsr = 0;
+  A64CallResult vector_maxnm_signaling_nan =
+      Run(cpu, memory, base,
+          {
+              0x4E22C420u,  // fmaxnm v0.4s, v1.4s, v2.4s
+              0xD65F03C0u,
+          });
+  uint32_t vector_quiet_payload = 0;
+  std::memcpy(&vector_quiet_payload, cpu.context().vector[0],
+              sizeof(vector_quiet_payload));
+  const bool vector_maxnm_signaling_nan_ok =
+      vector_maxnm_signaling_nan.ok &&
+      vector_quiet_payload == 0x7FC00011u &&
+      (cpu.context().fpsr & 0x1Fu) == 0x1u;
+
+  const uint32_t vector_quiet_nan[4] = {
+      0x7FC00022u, 0x7FC00022u, 0x7FC00022u, 0x7FC00022u};
+  std::memcpy(cpu.context().vector[1], vector_quiet_nan,
+              sizeof(vector_quiet_nan));
+  cpu.context().fpsr = 0;
+  A64CallResult vector_maxnm_quiet_nan =
+      Run(cpu, memory, base,
+          {
+              0x4E22C420u,  // fmaxnm v0.4s, v1.4s, v2.4s
+              0xD65F03C0u,
+          });
+  uint32_t vector_numeric_result = 0;
+  std::memcpy(&vector_numeric_result, cpu.context().vector[0],
+              sizeof(vector_numeric_result));
+  const bool vector_maxnm_quiet_nan_ok =
+      vector_maxnm_quiet_nan.ok &&
+      BitsFloat(vector_numeric_result) == right[0] &&
+      (cpu.context().fpsr & 0x1Fu) == 0;
+
+  std::memcpy(cpu.context().vector[1], vector_signaling_nan,
+              sizeof(vector_signaling_nan));
+  std::memset(cpu.context().vector[0], 0x96, 16);
+  const uint8_t vector_max_trap_untouched[16] = {
+      0x96, 0x96, 0x96, 0x96, 0x96, 0x96, 0x96, 0x96,
+      0x96, 0x96, 0x96, 0x96, 0x96, 0x96, 0x96, 0x96};
+  cpu.context().fpcr = 0x100u;
+  cpu.context().fpsr = 0;
+  A64CallResult vector_max_signaling_trap =
+      Run(cpu, memory, base,
+          {
+              0x4E22F420u,  // fmax v0.4s, v1.4s, v2.4s
+              0xD65F03C0u,
+          });
+  cpu.context().fpcr = 0;
+  const bool vector_max_signaling_trap_ok =
+      !vector_max_signaling_trap.ok &&
+      cpu.LastFault() == A64FaultKind::kFpe &&
+      (cpu.context().fpsr & 0x1u) != 0 &&
+      std::memcmp(cpu.context().vector[0], vector_max_trap_untouched,
+                  sizeof(vector_max_trap_untouched)) == 0;
+
+  const bool vector_nan_minmax_ok =
+      vector_maxnm_signaling_nan_ok && vector_maxnm_quiet_nan_ok &&
+      vector_max_signaling_trap_ok;
+  pass &= vector_nan_minmax_ok;
+  if (!vector_nan_minmax_ok) {
+    std::cerr << "vector NaN min/max: signaling_nm="
+              << vector_maxnm_signaling_nan_ok
+              << " quiet_nm=" << vector_maxnm_quiet_nan_ok
+              << " trap=" << vector_max_signaling_trap_ok
+              << " fpsr=0x" << std::hex << cpu.context().fpsr
+              << " payload=0x" << vector_quiet_payload
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " error=" << vector_max_signaling_trap.error << std::dec
+              << "\n";
+  }
+
   cpu.context().vector[1][0] = 0xFF;
   cpu.context().vector[1][1] = 0xFF;
   cpu.context().vector[1][2] = 0xFF;
@@ -428,19 +1031,130 @@ bool TestVectorFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
   pass &= maxnm.ok && BitsFloat(maxnm_lane) == right[0];
   A64CallResult compare = Run(cpu, memory, base,
                               {
-                                  0x6E22E420u,  // fcmgt v0.4s
+                                  0x6E22E420u,  // fcmge v0.4s
                                   0xD65F03C0u,
                               });
   uint32_t compare_lane = 0;
   std::memcpy(&compare_lane, cpu.context().vector[0], 4);
-  pass &= compare.ok && compare_lane == 0;
+  pass &= compare.ok && compare_lane == 0 &&
+          (cpu.context().fpsr & 0x1u) != 0;
   if (!maxnm.ok || BitsFloat(maxnm_lane) != right[0] ||
-      !compare.ok || compare_lane != 0) {
+      !compare.ok || compare_lane != 0 ||
+      (cpu.context().fpsr & 0x1u) == 0) {
     std::cerr << "vector fp cmp: maxnm_ok=" << maxnm.ok
               << " maxnm=0x" << std::hex << maxnm_lane
+              << " expected=0x" << std::hex
+              << [&] {
+                   uint32_t bits = 0;
+                   std::memcpy(&bits, &right[0], sizeof(bits));
+                   return bits;
+                 }()
               << " compare_ok=" << compare.ok << " compare=0x"
               << compare_lane << std::dec << " maxnm_error=" << maxnm.error
               << " compare_error=" << compare.error << "\n";
+  }
+
+  const float ordered_compare_left[4] = {2.0f, 2.0f, 2.0f, 2.0f};
+  const float ordered_compare_right[4] = {2.0f, 1.0f, 3.0f, 2.0f};
+  std::memcpy(cpu.context().vector[1], ordered_compare_left,
+              sizeof(ordered_compare_left));
+  std::memcpy(cpu.context().vector[2], ordered_compare_right,
+              sizeof(ordered_compare_right));
+  cpu.context().fpsr = 0;
+  A64CallResult ordered_ge = Run(cpu, memory, base,
+                                 {
+                                     0x6E22E420u,  // fcmge v0.4s
+                                     0xD65F03C0u,
+                                 });
+  uint32_t ordered_ge_lanes[4] = {};
+  std::memcpy(ordered_ge_lanes, cpu.context().vector[0],
+              sizeof(ordered_ge_lanes));
+  const bool ordered_ge_ok =
+      ordered_ge.ok && ordered_ge_lanes[0] == 0xFFFFFFFFu &&
+      ordered_ge_lanes[1] == 0xFFFFFFFFu && ordered_ge_lanes[2] == 0 &&
+      ordered_ge_lanes[3] == 0xFFFFFFFFu &&
+      (cpu.context().fpsr & 0x1Fu) == 0;
+
+  cpu.context().fpsr = 0;
+  A64CallResult ordered_gt = Run(cpu, memory, base,
+                                 {
+                                     0x6EA2E420u,  // fcmgt v0.4s
+                                     0xD65F03C0u,
+                                 });
+  uint32_t ordered_gt_lanes[4] = {};
+  std::memcpy(ordered_gt_lanes, cpu.context().vector[0],
+              sizeof(ordered_gt_lanes));
+  const bool ordered_gt_ok =
+      ordered_gt.ok && ordered_gt_lanes[0] == 0 &&
+      ordered_gt_lanes[1] == 0xFFFFFFFFu && ordered_gt_lanes[2] == 0 &&
+      ordered_gt_lanes[3] == 0 && (cpu.context().fpsr & 0x1Fu) == 0;
+
+  const uint16_t half_compare_left[8] = {
+      0x4000u, 0x4000u, 0x4000u, 0x4000u,
+      0x4000u, 0x4000u, 0x4000u, 0x4000u};
+  const uint16_t half_compare_right[8] = {
+      0x4000u, 0x3C00u, 0x4200u, 0x4000u,
+      0x4000u, 0x4000u, 0x4000u, 0x4000u};
+  std::memcpy(cpu.context().vector[1], half_compare_left,
+              sizeof(half_compare_left));
+  std::memcpy(cpu.context().vector[2], half_compare_right,
+              sizeof(half_compare_right));
+  A64CallResult half_ge = Run(cpu, memory, base,
+                              {
+                                  0x6E422420u,  // fcmge v0.8h
+                                  0xD65F03C0u,
+                              });
+  uint16_t half_ge_lanes[4] = {};
+  std::memcpy(half_ge_lanes, cpu.context().vector[0],
+              sizeof(half_ge_lanes));
+  A64CallResult half_gt = Run(cpu, memory, base,
+                              {
+                                  0x6EC22420u,  // fcmgt v0.8h
+                                  0xD65F03C0u,
+                              });
+  uint16_t half_gt_lanes[4] = {};
+  std::memcpy(half_gt_lanes, cpu.context().vector[0],
+              sizeof(half_gt_lanes));
+  const bool half_ordered_compare_ok =
+      half_ge.ok && half_ge_lanes[0] == 0xFFFFu &&
+      half_ge_lanes[1] == 0xFFFFu && half_ge_lanes[2] == 0 &&
+      half_ge_lanes[3] == 0xFFFFu && half_gt.ok &&
+      half_gt_lanes[0] == 0 && half_gt_lanes[1] == 0xFFFFu &&
+      half_gt_lanes[2] == 0 && half_gt_lanes[3] == 0;
+
+  std::memcpy(cpu.context().vector[1], vector_quiet_nan,
+              sizeof(vector_quiet_nan));
+  std::memset(cpu.context().vector[0], 0xB4, 16);
+  const uint8_t compare_trap_untouched[16] = {
+      0xB4, 0xB4, 0xB4, 0xB4, 0xB4, 0xB4, 0xB4, 0xB4,
+      0xB4, 0xB4, 0xB4, 0xB4, 0xB4, 0xB4, 0xB4, 0xB4};
+  cpu.context().fpcr = 0x100u;
+  cpu.context().fpsr = 0;
+  A64CallResult vector_compare_trap =
+      Run(cpu, memory, base,
+          {
+              0x6E22E420u,  // fcmge v0.4s
+              0xD65F03C0u,
+          });
+  cpu.context().fpcr = 0;
+  const bool vector_compare_trap_ok =
+      !vector_compare_trap.ok &&
+      cpu.LastFault() == A64FaultKind::kFpe &&
+      (cpu.context().fpsr & 0x1u) != 0 &&
+      std::memcmp(cpu.context().vector[0], compare_trap_untouched,
+                  sizeof(compare_trap_untouched)) == 0;
+  const bool vector_ordered_compare_ok =
+      ordered_ge_ok && ordered_gt_ok && half_ordered_compare_ok &&
+      vector_compare_trap_ok;
+  pass &= vector_ordered_compare_ok;
+  if (!vector_ordered_compare_ok) {
+    std::cerr << "vector FP compare: ge=" << ordered_ge_ok
+              << " gt=" << ordered_gt_ok
+              << " half=" << half_ordered_compare_ok
+              << " trap=" << vector_compare_trap_ok
+              << " fpsr=0x" << std::hex << cpu.context().fpsr
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " error=" << vector_compare_trap.error << std::dec << "\n";
   }
 
   const float sqrt_values[4] = {4.0f, 9.0f, 16.0f, 25.0f};
@@ -478,6 +1192,138 @@ bool TestVectorFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
   if (!half_add.ok || half_sum != 0x4200u) {
     std::cerr << "half add: ok=" << half_add.ok << " lane=0x" << std::hex
               << half_sum << std::dec << " error=" << half_add.error << "\n";
+  }
+  std::memcpy(cpu.context().vector[1], half_left, sizeof(half_left));
+  std::memcpy(cpu.context().vector[2], half_right, sizeof(half_right));
+  A64CallResult half_minnm = Run(cpu, memory, base,
+                                 {
+                                     0x4EC20420u,  // fminnm v0.8h
+                                     0xD65F03C0u,
+                                 });
+  uint16_t half_minimum = 0;
+  std::memcpy(&half_minimum, cpu.context().vector[0],
+              sizeof(half_minimum));
+  const bool half_minnm_ok =
+      half_minnm.ok && half_minimum == half_left[0];
+  pass &= half_minnm_ok;
+  if (!half_minnm_ok) {
+    std::cerr << "half minnm: ok=" << half_minnm.ok << " lane=0x"
+              << std::hex << half_minimum << std::dec
+              << " error=" << half_minnm.error << "\n";
+  }
+
+  const uint16_t half_minimum_normal[8] = {
+      0x0400u, 0x0400u, 0x0400u, 0x0400u,
+      0x0400u, 0x0400u, 0x0400u, 0x0400u};
+  const uint16_t half_half[8] = {
+      0x3800u, 0x3800u, 0x3800u, 0x3800u,
+      0x3800u, 0x3800u, 0x3800u, 0x3800u};
+  std::memcpy(cpu.context().vector[1], half_minimum_normal,
+              sizeof(half_minimum_normal));
+  std::memcpy(cpu.context().vector[2], half_half, sizeof(half_half));
+  cpu.context().fpcr = 0;
+  cpu.context().fpsr = 0;
+  A64CallResult half_underflow =
+      Run(cpu, memory, base,
+          {
+              0x6E421C20u,  // fmul v0.8h, v1.8h, v2.8h
+              0xD65F03C0u,
+          });
+  uint16_t half_subnormal = 0;
+  std::memcpy(&half_subnormal, cpu.context().vector[0],
+              sizeof(half_subnormal));
+  const bool half_underflow_ok =
+      half_underflow.ok && half_subnormal == 0x0200u &&
+      (cpu.context().fpsr & 0x1Fu) == 0x18u;
+
+  const uint16_t half_maximum_finite[8] = {
+      0x7BFFu, 0x7BFFu, 0x7BFFu, 0x7BFFu,
+      0x7BFFu, 0x7BFFu, 0x7BFFu, 0x7BFFu};
+  const uint16_t half_two[8] = {
+      0x4000u, 0x4000u, 0x4000u, 0x4000u,
+      0x4000u, 0x4000u, 0x4000u, 0x4000u};
+  std::memcpy(cpu.context().vector[1], half_maximum_finite,
+              sizeof(half_maximum_finite));
+  std::memcpy(cpu.context().vector[2], half_two, sizeof(half_two));
+  cpu.context().fpsr = 0;
+  A64CallResult half_overflow =
+      Run(cpu, memory, base,
+          {
+              0x6E421C20u,  // fmul v0.8h, v1.8h, v2.8h
+              0xD65F03C0u,
+          });
+  uint16_t half_infinity = 0;
+  std::memcpy(&half_infinity, cpu.context().vector[0],
+              sizeof(half_infinity));
+  const bool half_overflow_ok =
+      half_overflow.ok && half_infinity == 0x7C00u &&
+      (cpu.context().fpsr & 0x1Fu) == 0x14u;
+
+  const uint16_t half_one[8] = {
+      0x3C00u, 0x3C00u, 0x3C00u, 0x3C00u,
+      0x3C00u, 0x3C00u, 0x3C00u, 0x3C00u};
+  const uint16_t half_minimum_subnormal[8] = {
+      0x0001u, 0x0001u, 0x0001u, 0x0001u,
+      0x0001u, 0x0001u, 0x0001u, 0x0001u};
+  std::memcpy(cpu.context().vector[1], half_one, sizeof(half_one));
+  std::memcpy(cpu.context().vector[2], half_minimum_subnormal,
+              sizeof(half_minimum_subnormal));
+  cpu.context().fpsr = 0;
+  A64CallResult half_inexact =
+      Run(cpu, memory, base,
+          {
+              0x4E421420u,  // fadd v0.8h, v1.8h, v2.8h
+              0xD65F03C0u,
+          });
+  uint16_t half_rounded_one = 0;
+  std::memcpy(&half_rounded_one, cpu.context().vector[0],
+              sizeof(half_rounded_one));
+  const bool half_inexact_ok =
+      half_inexact.ok && half_rounded_one == 0x3C00u &&
+      (cpu.context().fpsr & (0x1u | 0x10u)) == 0x10u;
+
+  const uint16_t half_infinity_values[8] = {
+      0x7C00u, 0x7C00u, 0x7C00u, 0x7C00u,
+      0x7C00u, 0x7C00u, 0x7C00u, 0x7C00u};
+  const uint16_t half_negative_infinity_values[8] = {
+      0xFC00u, 0xFC00u, 0xFC00u, 0xFC00u,
+      0xFC00u, 0xFC00u, 0xFC00u, 0xFC00u};
+  std::memcpy(cpu.context().vector[1], half_infinity_values,
+              sizeof(half_infinity_values));
+  std::memcpy(cpu.context().vector[2], half_negative_infinity_values,
+              sizeof(half_negative_infinity_values));
+  uint8_t half_trap_untouched[16];
+  std::memset(half_trap_untouched, 0x5A, sizeof(half_trap_untouched));
+  std::memcpy(cpu.context().vector[0], half_trap_untouched,
+              sizeof(half_trap_untouched));
+  cpu.context().fpsr = 0;
+  cpu.context().fpcr = 0x100u;
+  A64CallResult half_invalid_trap =
+      Run(cpu, memory, base,
+          {
+              0x4E421420u,  // fadd v0.8h, v1.8h, v2.8h
+              0xD65F03C0u,
+          });
+  cpu.context().fpcr = 0;
+  const bool half_invalid_trap_ok =
+      !half_invalid_trap.ok &&
+      cpu.LastFault() == A64FaultKind::kFpe &&
+      (cpu.context().fpsr & 0x1u) != 0 &&
+      std::memcmp(cpu.context().vector[0], half_trap_untouched,
+                  sizeof(half_trap_untouched)) == 0;
+
+  const bool half_fp_flags_ok =
+      half_underflow_ok && half_overflow_ok && half_inexact_ok &&
+      half_invalid_trap_ok;
+  pass &= half_fp_flags_ok;
+  if (!half_fp_flags_ok) {
+    std::cerr << "half FP flags: underflow=" << half_underflow_ok
+              << " overflow=" << half_overflow_ok
+              << " inexact=" << half_inexact_ok
+              << " invalid_trap=" << half_invalid_trap_ok
+              << " fpsr=0x" << std::hex << cpu.context().fpsr
+              << " fault=" << static_cast<int>(cpu.LastFault())
+              << " error=" << half_invalid_trap.error << std::dec << "\n";
   }
 
   const int32_t converted_source[4] = {1, -2, 100, -1000};
@@ -542,6 +1388,185 @@ bool TestVectorFloatingPoint(A64Cpu& cpu, GuestAddressSpace& memory,
     widen_ok &= BitsFloat(bits) == narrow_source[lane];
   }
   pass &= narrow_ok && widen_ok;
+
+  const float fma_accumulator[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  const float fma_left[4] = {2.0f, 3.0f, 4.0f, 5.0f};
+  const float fma_right[4] = {0.5f, -0.5f, 1.5f, -1.5f};
+  std::memcpy(cpu.context().vector[0], fma_accumulator,
+              sizeof(fma_accumulator));
+  std::memcpy(cpu.context().vector[1], fma_left, sizeof(fma_left));
+  std::memcpy(cpu.context().vector[2], fma_right, sizeof(fma_right));
+  A64CallResult fmla = Run(cpu, memory, base,
+                           {
+                               0x4E22CC20u,  // fmla v0.4s, v1.4s, v2.4s
+                               0xD65F03C0u,
+                           });
+  bool fmla_ok = fmla.ok;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, cpu.context().vector[0] + lane * 4, 4);
+    fmla_ok &= BitsFloat(bits) ==
+               std::fma(fma_left[lane], fma_right[lane],
+                        fma_accumulator[lane]);
+  }
+  std::memcpy(cpu.context().vector[0], fma_accumulator,
+              sizeof(fma_accumulator));
+  A64CallResult fmls = Run(cpu, memory, base,
+                           {
+                               0x4EA2CC20u,  // fmls v0.4s, v1.4s, v2.4s
+                               0xD65F03C0u,
+                           });
+  bool fmls_ok = fmls.ok;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, cpu.context().vector[0] + lane * 4, 4);
+    fmls_ok &= BitsFloat(bits) ==
+               std::fma(-fma_left[lane], fma_right[lane],
+                        fma_accumulator[lane]);
+  }
+  pass &= fmla_ok && fmls_ok;
+  if (!fmla_ok || !fmls_ok) {
+    std::cerr << "vector FMA: fmla=" << fmla_ok
+              << " fmls=" << fmls_ok << " errors=" << fmla.error << " / "
+              << fmls.error << "\n";
+  }
+
+  const float pairwise_left[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  const float pairwise_right[4] = {5.0f, 6.0f, 7.0f, 8.0f};
+  std::memcpy(cpu.context().vector[1], pairwise_left,
+              sizeof(pairwise_left));
+  std::memcpy(cpu.context().vector[2], pairwise_right,
+              sizeof(pairwise_right));
+  A64CallResult faddp = Run(cpu, memory, base,
+                            {
+                                0x6E22D420u,  // faddp v0.4s, v1.4s, v2.4s
+                                0xD65F03C0u,
+                            });
+  const float faddp_expected[4] = {3.0f, 7.0f, 11.0f, 15.0f};
+  bool faddp_ok = faddp.ok;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, cpu.context().vector[0] + lane * 4, 4);
+    faddp_ok &= BitsFloat(bits) == faddp_expected[lane];
+  }
+  A64CallResult fmaxp = Run(cpu, memory, base,
+                            {
+                                0x6E22F420u,  // fmaxp v0.4s, v1.4s, v2.4s
+                                0xD65F03C0u,
+                            });
+  const float fmaxp_expected[4] = {2.0f, 4.0f, 6.0f, 8.0f};
+  bool fmaxp_ok = fmaxp.ok;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, cpu.context().vector[0] + lane * 4, 4);
+    fmaxp_ok &= BitsFloat(bits) == fmaxp_expected[lane];
+  }
+  pass &= faddp_ok && fmaxp_ok;
+  if (!faddp_ok || !fmaxp_ok) {
+    std::cerr << "vector pairwise FP: faddp=" << faddp_ok
+              << " fmaxp=" << fmaxp_ok << " errors=" << faddp.error << " / "
+              << fmaxp.error << "\n";
+  }
+  const uint32_t pairwise_nan_left[4] = {
+      0x7F800033u, 0x40000000u, 0x40400000u, 0x40800000u};
+  std::memcpy(cpu.context().vector[1], pairwise_nan_left,
+              sizeof(pairwise_nan_left));
+  cpu.context().fpsr = 0;
+  A64CallResult fmaxp_nan = Run(cpu, memory, base,
+                                {
+                                    0x6E22F420u,  // fmaxp v0.4s
+                                    0xD65F03C0u,
+                                });
+  uint32_t fmaxp_nan_lanes[4] = {};
+  std::memcpy(fmaxp_nan_lanes, cpu.context().vector[0],
+              sizeof(fmaxp_nan_lanes));
+  const bool fmaxp_nan_ok =
+      fmaxp_nan.ok && fmaxp_nan_lanes[0] == 0x7FC00033u &&
+      fmaxp_nan_lanes[1] == 0x40800000u &&
+      (cpu.context().fpsr & 0x1Fu) == 0x1u;
+  pass &= fmaxp_nan_ok;
+  if (!fmaxp_nan_ok) {
+    std::cerr << "pairwise FP NaN: lane0=0x" << std::hex
+              << fmaxp_nan_lanes[0] << " lane1=0x" << fmaxp_nan_lanes[1]
+              << " fpsr=0x" << cpu.context().fpsr << std::dec
+              << " error=" << fmaxp_nan.error << "\n";
+  }
+
+  std::memcpy(cpu.context().vector[1], pairwise_left,
+              sizeof(pairwise_left));
+  A64CallResult fmaxv = Run(cpu, memory, base,
+                            {
+                                0x6E30F820u,  // fmaxv s0, v1.4s
+                                0xD65F03C0u,
+                            });
+  A64CallResult fminv = Run(cpu, memory, base,
+                            {
+                                0x6EB0F820u,  // fminv s0, v1.4s
+                                0xD65F03C0u,
+                            });
+  uint32_t fmaxv_bits = 0;
+  uint32_t fminv_bits = 0;
+  std::memcpy(&fmaxv_bits, cpu.context().vector[0], 4);
+  std::memcpy(&fminv_bits, cpu.context().vector[0], 4);
+  // fminv overwrites v0, so re-run fmaxv to observe its result.
+  std::memset(cpu.context().vector[0], 0xA7, 16);
+  fmaxv = Run(cpu, memory, base,
+              {
+                  0x6E30F820u,  // fmaxv s0, v1.4s
+                  0xD65F03C0u,
+              });
+  std::memcpy(&fmaxv_bits, cpu.context().vector[0], 4);
+  uint32_t reduce_upper_lanes[3] = {};
+  std::memcpy(reduce_upper_lanes, cpu.context().vector[0] + 4,
+              sizeof(reduce_upper_lanes));
+  const bool reduce_upper_zero =
+      reduce_upper_lanes[0] == 0 && reduce_upper_lanes[1] == 0 &&
+      reduce_upper_lanes[2] == 0;
+  const bool fp_reduce_ok = fmaxv.ok && fminv.ok &&
+                            BitsFloat(fmaxv_bits) == 4.0f &&
+                            BitsFloat(fminv_bits) == 1.0f &&
+                            reduce_upper_zero;
+  pass &= fp_reduce_ok;
+  if (!fp_reduce_ok) {
+    std::cerr << "vector FP reduce: fmaxv=" << BitsFloat(fmaxv_bits)
+              << " fminv=" << BitsFloat(fminv_bits)
+              << " upper_zero=" << reduce_upper_zero
+              << " errors=" << fmaxv.error << " / " << fminv.error << "\n";
+  }
+  const uint32_t reduce_nan_left[4] = {
+      0x3F800000u, 0x40000000u, 0x7F800044u, 0x40800000u};
+  std::memcpy(cpu.context().vector[1], reduce_nan_left,
+              sizeof(reduce_nan_left));
+  cpu.context().fpsr = 0;
+  A64CallResult fmaxv_nan = Run(cpu, memory, base,
+                                {
+                                    0x6E30F820u,  // fmaxv s0, v1.4s
+                                    0xD65F03C0u,
+                                });
+  uint32_t fmaxv_nan_bits = 0;
+  std::memcpy(&fmaxv_nan_bits, cpu.context().vector[0],
+              sizeof(fmaxv_nan_bits));
+  const bool fp_reduce_nan_ok =
+      fmaxv_nan.ok && fmaxv_nan_bits == 0x7FC00044u &&
+      (cpu.context().fpsr & 0x1Fu) == 0x1u;
+  pass &= fp_reduce_nan_ok;
+  if (!fp_reduce_nan_ok) {
+    std::cerr << "FP reduce NaN: lane=0x" << std::hex << fmaxv_nan_bits
+              << " fpsr=0x" << cpu.context().fpsr << std::dec
+              << " error=" << fmaxv_nan.error << "\n";
+  }
+  if (!pass) {
+    std::cerr << "vector FP summary: fadd=" << fadd_result
+              << " fsub=" << fsub_result << " fabd=" << fabd_result
+              << " maxnm=" << maxnm.ok << " compare=" << compare.ok
+              << " sqrt=" << sqrt_ok << " half=" << half_add.ok
+              << " int_to_fp=" << int_to_float_ok
+              << " fp_to_int=" << float_to_int_ok
+              << " narrow=" << narrow_ok << " widen=" << widen_ok
+              << " fmla=" << fmla_ok << " fmls=" << fmls_ok
+              << " faddp=" << faddp_ok << " fmaxp=" << fmaxp_ok
+              << " reduce=" << fp_reduce_ok << "\n";
+  }
   return Check(pass,
                "vector S/D/H FP arithmetic and integer conversions are exact");
 }

@@ -55,6 +55,40 @@ if [ -n "$legacy_syscall_files" ]; then
   status=1
 fi
 
+a64_modules=(
+  "$CPP/nativevm/a64_cpu.cc"
+  "$CPP/nativevm/a64_cpu_fp.cc"
+  "$CPP/nativevm/a64_cpu_jit.cc"
+  "$CPP/nativevm/a64_cpu_memory.cc"
+  "$CPP/nativevm/a64_cpu_state.cc"
+  "$CPP/nativevm/a64_cpu_vector.cc"
+  "$CPP/nativevm/a64_cpu_internal.h"
+)
+for module in "${a64_modules[@]}"; do
+  if [ ! -f "$module" ]; then
+    echo "boundary violation: missing A64 module $module" >&2
+    status=1
+  fi
+done
+
+for moved_symbol in \
+  'A64Cpu::CompileNativeBlock' \
+  'A64Cpu::TryExecuteNativeBlock' \
+  'A64Cpu::ExecuteVectorPairwise' \
+  'A64Cpu::ExecuteAtomicMemory' \
+  'A64Cpu::ExecuteFloatingPointSimd' \
+  'A64Cpu::A64Cpu('; do
+  if rg -F -q -- "$moved_symbol" "$CPP/nativevm/a64_cpu.cc"; then
+    echo "boundary violation: $moved_symbol returned to a64_cpu.cc" >&2
+    status=1
+  fi
+done
+
+if [ "$(wc -l < "$CPP/nativevm/a64_cpu.cc")" -gt 1000 ]; then
+  echo "boundary violation: a64_cpu.cc exceeded the core dispatcher limit" >&2
+  status=1
+fi
+
 stale="$(
   rg -n 'src/main/cpp/(jni|session)/|#include "(jni|session)/(session|class_loader|jni_env|native_manager)|dexvm::session::(Session::|LoaderState\b|LoaderRegistry\b|DescriptorToDot\b|DotToDescriptor\b|ReadResource|ReadZip|LookupResource|ParseResource|ReadAsset)' \
     "$CPP" "$ROOT/tools" "$ROOT/README.md" \

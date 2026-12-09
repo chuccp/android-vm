@@ -37,13 +37,18 @@ inline constexpr uint64_t kIoctl = 29;
 inline constexpr uint64_t kDup = 23;
 inline constexpr uint64_t kDup3 = 24;
 inline constexpr uint64_t kFcntl = 25;
+inline constexpr uint64_t kMknodAt = 33;
 inline constexpr uint64_t kMkdirAt = 34;
 inline constexpr uint64_t kUnlinkAt = 35;
+inline constexpr uint64_t kSymlinkAt = 36;
+inline constexpr uint64_t kLinkAt = 37;
 inline constexpr uint64_t kRenameAt = 38;
 inline constexpr uint64_t kStatfs = 43;
 inline constexpr uint64_t kFstatfs = 44;
 inline constexpr uint64_t kFtruncate = 46;
 inline constexpr uint64_t kFaccessAt = 48;
+inline constexpr uint64_t kFchmodAt = 53;
+inline constexpr uint64_t kFchownAt = 54;
 inline constexpr uint64_t kOpenAt = 56;
 inline constexpr uint64_t kClose = 57;
 inline constexpr uint64_t kPipe2 = 59;
@@ -128,6 +133,11 @@ inline constexpr uint64_t kRenameAt2 = 276;
 inline constexpr uint64_t kPreadv2 = 286;
 inline constexpr uint64_t kPwritev2 = 287;
 inline constexpr uint64_t kStatx = 291;
+inline constexpr uint64_t kFchmodAt2 = 452;
+inline constexpr uint64_t kCloseRange = 436;
+inline constexpr uint64_t kOpenAt2 = 437;
+inline constexpr uint64_t kFaccessAt2 = 439;
+inline constexpr uint64_t kEpollPwait2 = 441;
 inline constexpr uint64_t kSync = 81;
 inline constexpr uint64_t kFsync = 82;
 inline constexpr uint64_t kFdatasync = 83;
@@ -253,6 +263,8 @@ private:
   GuestSyscallResult DispatchFutex(const Arguments &arguments, A64Cpu &cpu,
                                    GuestThread *thread);
   GuestSyscallResult OpenAt(const Arguments &arguments);
+  GuestSyscallResult OpenAt2(const Arguments &arguments);
+  GuestSyscallResult MknodAt(const Arguments &arguments);
   GuestSyscallResult Read(uint64_t fd, uint64_t address, uint64_t count);
   GuestSyscallResult Write(uint64_t fd, uint64_t address, uint64_t count);
   GuestSyscallResult Pread(uint64_t fd, uint64_t address, uint64_t count,
@@ -265,6 +277,8 @@ private:
                             uint64_t offset, bool positioned);
   GuestSyscallResult Getdents64(uint64_t fd, uint64_t output, uint64_t count);
   GuestSyscallResult Close(uint64_t fd);
+  GuestSyscallResult CloseRange(uint64_t first, uint64_t last,
+                                uint32_t flags);
   GuestSyscallResult Lseek(uint64_t fd, int64_t offset, int whence);
   GuestSyscallResult Fstat(uint64_t fd, uint64_t output);
   GuestSyscallResult StatAt(const Arguments &arguments);
@@ -303,6 +317,9 @@ private:
                               uint64_t target_fd, uint64_t event);
   GuestSyscallResult EpollWait(uint64_t epoll_fd, uint64_t events,
                                int max_events, int timeout);
+  GuestSyscallResult EpollPwait2(uint64_t epoll_fd, uint64_t events,
+                                 int max_events, uint64_t timeout,
+                                 uint64_t sigmask);
   GuestSyscallResult EventFd(uint64_t initial_value, int flags);
   GuestSyscallResult TimerFdCreate(int clock_id, int flags);
   GuestSyscallResult TimerFdSetTime(uint64_t timer_fd, int flags,
@@ -334,6 +351,10 @@ private:
   GuestSyscallResult MemfdCreate(uint64_t name_address, int flags);
   GuestSyscallResult FaccessAt(const Arguments &arguments);
   GuestSyscallResult ReadlinkAt(const Arguments &arguments);
+  GuestSyscallResult SymlinkAt(const Arguments &arguments);
+  GuestSyscallResult LinkAt(const Arguments &arguments);
+  GuestSyscallResult FchmodAt(const Arguments &arguments, bool flags_supported);
+  GuestSyscallResult FchownAt(const Arguments &arguments);
   GuestSyscallResult Statfs(const Arguments &arguments);
   GuestSyscallResult Utimensat(const Arguments &arguments);
   GuestSyscallResult RenameAt(const Arguments &arguments, bool rename_at_2);

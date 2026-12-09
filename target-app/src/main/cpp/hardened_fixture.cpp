@@ -464,7 +464,7 @@ Java_com_coke_vm_HardenedNativeFixture_nativeMathProbe(
   volatile double value = 2.0;
   volatile float value_f = 0.5f;
   if (std::fabs(std::pow(value, 10.0) - 1024.0) > 1e-12) return -1;
-  if (std::fabs(std::sin(value)) > 1e-12) return -2;
+  if (std::fabs(std::sin(value) - 0.9092974268256817) > 1e-12) return -2;
   if (std::fmax(value, -value) != 2.0) return -3;
   if (std::fabs(std::sinf(value_f) - 0.47942555f) > 1e-6f) return -4;
   if (std::fmaf(value_f, 3.0f, 1.0f) != 2.5f) return -5;

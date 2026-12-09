@@ -49,6 +49,10 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     return EpollWait(arguments[0], arguments[1],
                      static_cast<int>(arguments[2]),
                      static_cast<int>(arguments[3]));
+  case kEpollPwait2:
+    return EpollPwait2(arguments[0], arguments[1],
+                       static_cast<int>(arguments[2]), arguments[3],
+                       arguments[4]);
   case kPselect6:
     return PSelect(arguments[0], arguments[1], arguments[2], arguments[3],
                    arguments[4], true, arguments[5]);
@@ -94,6 +98,10 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     return Getdents64(arguments[0], arguments[1], arguments[2]);
   case kOpenAt:
     return OpenAt(arguments);
+  case kOpenAt2:
+    return OpenAt2(arguments);
+  case kMknodAt:
+    return MknodAt(arguments);
   case kClose:
     return Close(arguments[0]);
   case kLseek:
@@ -358,6 +366,11 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     return MemfdCreate(arguments[0], static_cast<int>(arguments[1]));
   case kFaccessAt:
     return FaccessAt(arguments);
+  case kFaccessAt2:
+    return FaccessAt(arguments);
+  case kCloseRange:
+    return CloseRange(arguments[0], arguments[1],
+                      static_cast<uint32_t>(arguments[2]));
   case kReadlinkAt:
     return ReadlinkAt(arguments);
   case kFtruncate:
@@ -399,6 +412,16 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
                ? GuestSyscallResult::Ok()
                : GuestSyscallResult::Error(errno);
   }
+  case kSymlinkAt:
+    return SymlinkAt(arguments);
+  case kLinkAt:
+    return LinkAt(arguments);
+  case kFchmodAt:
+    return FchmodAt(arguments, false);
+  case kFchmodAt2:
+    return FchmodAt(arguments, true);
+  case kFchownAt:
+    return FchownAt(arguments);
   case kRenameAt:
     return RenameAt(arguments, false);
   case kRenameAt2:

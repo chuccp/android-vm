@@ -101,6 +101,10 @@ class GuestAddressSpace {
                              uint64_t* previous);
   bool CompareExchange(uintptr_t address, size_t size, uint64_t expected,
                        uint64_t desired, uint64_t* previous);
+  bool CompareExchangePair(uintptr_t address, size_t size, uint64_t expected_a,
+                           uint64_t expected_b, uint64_t desired_a,
+                           uint64_t desired_b, uint64_t* previous_a,
+                           uint64_t* previous_b);
 
   const std::vector<GuestMapping>& mappings() const { return mappings_; }
   const std::vector<GuestRange>& ranges() const { return ranges_; }

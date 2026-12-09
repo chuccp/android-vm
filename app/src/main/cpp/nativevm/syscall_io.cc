@@ -167,6 +167,88 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
       AddGuestFd(host_fd, true, guest_path, static_cast<int>(arguments[2])));
 }
 
+GuestSyscallResult
+GuestSyscallDispatcher::OpenAt2(const Arguments &arguments) {
+  struct GuestOpenHow {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+  };
+  static_assert(sizeof(GuestOpenHow) == 24, "Guest open_how ABI changed");
+  constexpr uint64_t kResolveNoXdev = 0x01;
+  constexpr uint64_t kResolveNoMagiclinks = 0x02;
+  constexpr uint64_t kResolveNoSymlinks = 0x04;
+  constexpr uint64_t kResolveBeneath = 0x08;
+  constexpr uint64_t kResolveInRoot = 0x10;
+  constexpr uint64_t kResolveCached = 0x20;
+  constexpr uint64_t kResolveKnown =
+      kResolveNoXdev | kResolveNoMagiclinks | kResolveNoSymlinks |
+      kResolveBeneath | kResolveInRoot | kResolveCached;
+  constexpr uint64_t kGuestOTmpfile = 020000000;
+
+  const uint64_t size = arguments[3];
+  if (size < sizeof(GuestOpenHow) || size > 4096 ||
+      !address_space_.IsReadable(arguments[2], size)) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  GuestOpenHow how{};
+  if (!address_space_.Read(arguments[2], &how, sizeof(how))) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  for (uint64_t offset = sizeof(how); offset < size; ++offset) {
+    uint8_t extra = 0;
+    if (!address_space_.ReadU8(arguments[2] + offset, &extra)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    if (extra != 0) return GuestSyscallResult::Error(E2BIG);
+  }
+  if ((how.resolve & ~kResolveKnown) != 0 ||
+      (how.resolve & kResolveNoSymlinks) != 0) {
+    return GuestSyscallResult::Error(ENOTSUP);
+  }
+  if (how.flags > UINT32_MAX || how.mode > UINT32_MAX ||
+      (how.flags & kGuestOTmpfile) != 0) {
+    return GuestSyscallResult::Error(ENOTSUP);
+  }
+  const Arguments open_arguments{
+      arguments[0], arguments[1], how.flags, how.mode, UINT64_MAX, 0};
+  return OpenAt(open_arguments);
+}
+
+GuestSyscallResult
+GuestSyscallDispatcher::MknodAt(const Arguments &arguments) {
+  const mode_t mode = static_cast<mode_t>(arguments[2]);
+  const mode_t type = mode & S_IFMT;
+  if (type != 0 && type != S_IFREG && type != S_IFIFO) {
+    return GuestSyscallResult::Error(EPERM);
+  }
+  if (arguments[3] != 0) return GuestSyscallResult::Error(EINVAL);
+  const ResolvedPath resolved =
+      ResolvePath(arguments[0], ReadString(arguments[1]), false, true);
+  if (resolved.error != 0) {
+    return GuestSyscallResult::Error(resolved.error);
+  }
+  const mode_t guest_mode =
+      static_cast<mode_t>((mode & 0777) & ~process_umask_);
+  if (type == S_IFIFO) {
+    if (::mkfifo(resolved.host_path.c_str(), guest_mode) != 0) {
+      return GuestSyscallResult::Error(errno);
+    }
+  } else {
+    const int host_fd =
+        ::open(resolved.host_path.c_str(), O_WRONLY | O_CREAT | O_EXCL,
+               guest_mode);
+    if (host_fd < 0) return GuestSyscallResult::Error(errno);
+    ::close(host_fd);
+  }
+  if (::chmod(resolved.host_path.c_str(), guest_mode) != 0) {
+    const int status = errno;
+    ::unlink(resolved.host_path.c_str());
+    return GuestSyscallResult::Error(status);
+  }
+  return GuestSyscallResult::Ok();
+}
+
 GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
                                                 uint64_t count) {
   int host_fd = -1;
@@ -838,6 +920,52 @@ GuestSyscallResult GuestSyscallDispatcher::Close(uint64_t fd) {
     return GuestSyscallResult::Error(errno);
   }
   return GuestSyscallResult::Ok();
+}
+
+GuestSyscallResult GuestSyscallDispatcher::CloseRange(
+    uint64_t first, uint64_t last, uint32_t flags) {
+  constexpr uint32_t kCloseRangeCloexec = 1;
+  constexpr uint32_t kCloseRangeUnshare = 2;
+  if (first > last) return GuestSyscallResult::Error(EINVAL);
+  if ((flags & ~(kCloseRangeCloexec | kCloseRangeUnshare)) != 0) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  if ((flags & kCloseRangeUnshare) != 0) {
+    return GuestSyscallResult::Error(ENOTSUP);
+  }
+
+  std::vector<FdEntry> closing;
+  int status = 0;
+  {
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    auto entry = files_.lower_bound(first);
+    while (entry != files_.end() && entry->first <= last) {
+      if ((flags & kCloseRangeCloexec) != 0) {
+        FdEntry &fd = entry->second;
+        if (fd.host_fd >= 0 &&
+            ::fcntl(fd.host_fd, F_SETFD, FD_CLOEXEC) != 0 &&
+            status == 0) {
+          status = errno;
+        }
+        fd.close_on_exec = true;
+        fd.flags |= kLinuxOCloexec;
+        ++entry;
+      } else {
+        closing.push_back(std::move(entry->second));
+        epoll_sets_.erase(entry->first);
+        entry = files_.erase(entry);
+      }
+    }
+  }
+  for (FdEntry &entry : closing) {
+    if (entry.directory != nullptr) ::closedir(entry.directory);
+    if (entry.owned && entry.host_fd >= 0 && ::close(entry.host_fd) != 0 &&
+        status == 0) {
+      status = errno;
+    }
+  }
+  return status == 0 ? GuestSyscallResult::Ok()
+                     : GuestSyscallResult::Error(status);
 }
 
 GuestSyscallResult GuestSyscallDispatcher::Lseek(uint64_t fd, int64_t offset,

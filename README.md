@@ -35,7 +35,7 @@ ART 源码仅用于语义对照，不参与构建。
 
 ## 当前状态
 
-最近一次验证日期：2026-12-09。
+最近一次验证日期：2026-12-10。
 
 | 能力 | 状态 |
 | --- | --- |
@@ -49,6 +49,10 @@ ART 源码仅用于语义对照，不参与构建。
 | Guest DEX 解释执行 | 主链可用，Android/Java API 持续扩展 |
 | Guest arm64 ELF | 主链可用，完整 ISA/Bionic 仍在扩展 |
 | Guest x86_64 ELF | x86_64 宿主使用同 ABI Android native backend |
+| Guest native syscall / Bionic | FD、mmap、文件、事件、socket、clock/affinity 和进程身份主链可用 |
+| Guest VFS / procfs/devfs | data/external/tmp root confinement、dirfd 和 Guest 视图投影可用 |
+| Guest signal / 进程组 | thread/process signal、pending/mask/ucontext、fork/wait/kill 和 PGID 投影可用 |
+| Manifest 权限快照 | requested/custom signature 权限、Guest PID/UID 检查和进程释放撤销可用 |
 | MCP UI 自动化与截图 | 可用 |
 | AArch64 JIT | ARM64 默认启用，覆盖当前 A64/NEON/故障回归 |
 
@@ -60,6 +64,8 @@ ART 源码仅用于语义对照，不参与构建。
 - 核心 VM 测试
 - dirty-reference 与 ASAN 回归
 - Native ABI 审计和 Guest Native fixtures
+- `./tools/nativevm_tests.sh` 完整通过
+- syscall 模块拆分与 `./tools/architecture_boundaries.sh`
 - JNI full/deep/shell 测试
 - UI Bridge 协议、首帧、真实控件、点击和 render 回归
 - MuMu 上 A/B 两个 Guest App 同时运行、切回后计数保持和 Guest PID/PPID/UID 身份一致
@@ -111,7 +117,8 @@ libdexvm.so
     |     Guest ELF loader
     |     Guest JNIEnv / JavaVM
     |     pthread / TLS / futex / signal
-    |     syscall / FD / mmap
+    |     syscall/{dispatch,fd,vfs,io,event,net}
+    |     Guest FD / mmap / procfs projection
     |
     +-- Android Framework semantics
           Activity / Window / View
@@ -162,6 +169,61 @@ Android `ps`、宿主侧 `/proc/<PID>` 和宿主 `::getpid()` 看到的仍是同
 完整说明见
 [`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md)。
 
+### Guest Native 与 Bionic 现状
+
+`guest_syscall.*` 已按职责拆分，避免继续维护单个超大分发文件：
+
+| 模块 | 当前职责 |
+| --- | --- |
+| `syscall_dispatch.*` | AArch64 syscall 分发、clock/affinity、进程身份和基础系统调用 |
+| `syscall_fd.*` | Guest FD 表、dup/fcntl、刷盘、fallocate、advice 和事件对象 |
+| `syscall_vfs.*` | 路径解析、root confinement、stat/statfs、dirfd、link/chmod/chown |
+| `syscall_io.*` | read/write、向量 I/O、mmap、sendfile/copy_file_range、openat2 |
+| `syscall_event.*` | poll/ppoll、pselect、epoll、eventfd、timerfd 和 signalfd |
+| `syscall_net.*` | socket、scatter-gather、mmsg 和 SCM_RIGHTS Guest FD 转换 |
+
+AArch64 执行器也按职责拆分，`a64_cpu.cc` 只保留核心 `Step/Call` 分发：
+
+| 模块 | 当前职责 |
+| --- | --- |
+| `a64_cpu.cc` | 核心调用循环、decoded block 和标量/访存主分发 |
+| `a64_cpu_state.cc` | context、寄存器、条件码、stack 和 cancellation |
+| `a64_cpu_fp.cc` | scalar FP、SIMD/NEON 和 atomic/exclusive 解释执行 |
+| `a64_cpu_vector.cc` | pairwise/compare/narrow/long-multiply 等 SIMD helper |
+| `a64_cpu_jit.cc` | 指令可编译性、native block codegen 和 fault trampoline |
+| `a64_cpu_memory.cc` | Guest memory fault 和结构化解码访存 |
+| `a64_cpu_internal.h` | 无状态编码、FP、SIMD 和 CRC helper |
+
+当前 AArch64 扩展包括 FCSEL、RCP/SQRT estimate 与 reciprocal-step、SIMD
+FMA/FMS、FP pairwise/reduction、带 FPSR/trap 提交边界的 vector FP
+arithmetic、half normal/subnormal 分类、scalar fused FMA flags/trap、
+scalar/vector min-max NaN payload/trap、FCMP/FCMPE 与 vector FP compare
+invalid/trap、byte/halfword/pair CAS，以及更广的整数/FP NEON 原生 JIT
+白名单。JIT 在 Guest FPCR 开启异常 trap 时会让对应 vector FP 指令退回共享
+解释器，避免宿主 native trap 与半写目标寄存器语义分裂。
+
+当前已覆盖的代表性语义：
+
+- Guest VFS 先合成 Guest 绝对路径，再做词法规范化和宿主 `realpath` 检查；
+  package data、external 和 `/tmp` 必须留在配置 root 内。
+- `stat/statx/fstat/fstatfs` 和 UID/GID syscall 使用同一 Guest 身份投影，
+  不泄漏宿主 app UID/GID。
+- `/proc/self` 投影 status/stat/fd/task/maps/smaps/statm/limits/mounts/
+  mountinfo/attr/current/cgroup，不读取宿主私有 data path。
+- 文件 I/O 覆盖 `readv/writev/preadv/pwritev`、`copy_file_range`、
+  `sendfile`、`fallocate`、`posix_fallocate/fadvise`、`fsync/fdatasync` 和时间戳。
+- dirfd 入口覆盖 `openat/fstatat/faccessat2/readlinkat/mkdirat/mknodat/
+  unlinkat/renameat2/linkat/symlinkat/fchmodat2/fchownat`。
+- 事件入口覆盖 poll/ppoll、epoll/epoll_pwait2、eventfd、timerfd、signalfd
+  以及虚拟 fd readiness。
+- `close_range` 可批量关闭 Guest FD 或设置 `CLOEXEC`；不会越过 Guest FD 表。
+- `openat2` 校验 Guest `open_how`、O_TMPFILE 和 resolve flags；`mknodat`
+  只允许普通文件和 FIFO，CHR/BLK/SOCK 返回 `EPERM`。
+
+仍会显式返回边界的场景包括：`ppoll/epoll_pwait2` 的非空 sigmask、
+`close_range(CLOSE_RANGE_UNSHARE)`、`openat2(RESOLVE_NO_SYMLINKS)` 和
+未建模 syscall。Darwin 上的 `fallocate` 提供逻辑预分配，不承诺 APFS 物理块预留。
+
 ## 仓库结构
 
 | 路径 | 内容 |
@@ -177,7 +239,7 @@ Android `ps`、宿主侧 `/proc/<PID>` 和宿主 `::getpid()` 看到的仍是同
 | `app/src/main/cpp/diagnostics/` | 设备考卷与诊断入口 |
 | `app/src/main/cpp/core/builtins_api/` | Java builtins 按域拆分的内部声明 |
 | `app/src/main/cpp/core/framework_api/` | Android framework 按域拆分的内部声明 |
-| `app/src/main/cpp/nativevm/` | ELF、Guest 地址空间、AArch64、Bionic 与 syscall |
+| `app/src/main/cpp/nativevm/` | ELF、Guest 地址空间、按域拆分的 AArch64/Bionic/syscall |
 | `app/src/main/cpp/classpath/` | loader registry 与 dex 归属 |
 | `app/src/main/cpp/apk_resources/` | APK、Manifest、ARSC/AXML、zip 字节读取 |
 | `app/src/main/cpp/binder/` | Guest Binder |
@@ -417,6 +479,14 @@ JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' \
 ./tools/app_process_manager_tests.sh
 ```
 
+`nativevm_tests.sh` 会构建 Guest arm64 fixtures，并执行 AArch64/JIT、ELF、
+thread/TLS/futex/signal、syscall FD/VFS、libc facade 和模块依赖图回归。成功时
+最后输出：
+
+```text
+NATIVEVM BASELINE + P0/P1/P2 CORE TESTS ALL PASS
+```
+
 JNI 测试：
 
 ```bash
@@ -499,7 +569,10 @@ DexVmMcp
 当前仍需继续补齐的主要能力：
 
 - 完整 AArch64 ISA、浮点/原子/SIMD 边界和 AArch64 JIT
-- 完整 Bionic/VFS 权限模型
+- 完整 Bionic syscall 家族和未建模 flags；当前覆盖范围见上面的
+  [Guest Native 与 Bionic 现状](#guest-native-与-bionic-现状)
+- 真实 SELinux domain 强制、完整 mount namespace、完整 procfs/devfs
+- 跨 APK 证书链和 Android 运行时权限授予状态机
 - 完整 pthread、TLS、signal、JNI CheckJNI 与跨线程引用边界
 - 完整 `DT_NEEDED` 依赖图、平台 NDK 库和 libc++
 - Surface、TextureView、GL/SurfaceTexture bridge
@@ -509,17 +582,20 @@ DexVmMcp
 
 AArch64 JIT 默认启用表示当前已建模指令走 native fast path；未覆盖指令仍回到
 解释器或有显式边界，因此不等于完整 AArch64 JIT 或完整 ISA 已闭环。
+当前单精度/双精度 vector `FADD/FSUB/FMUL/FABD/FMAX/FMIN/FMAXNM/FMINNM/FMLA/FMLS`、
+`FCMEQ/FCMGE/FCMGT`、FP pairwise 和 reduction 在未启用 FP trap 时原生执行，
+解释器与 JIT 都会累计 invalid/inexact 等 FPSR 位；trap 模式保留目标寄存器和
+共享 fault 路径。
 
 多 App 任务共享同一个 Android 父进程。Guest PID/UID 是 VM 投影，不是 Linux PID
 namespace、独立 UID、SELinux 域或文件权限边界；Guest `/proc` 也只投影已支持的
 入口，不是完整 procfs。单 App 的 native fatal fault 仍可能影响同进程内的其他
 Guest task。
 
-Guest VFS 与 syscall 已覆盖常用 FD、mmap、socket、procfs/devfs 投影、
-向量 I/O（`readv/writev` 系列）、`copy_file_range`、`statfs/fstatfs`、
-`sendfile`、`fallocate`/fadvise、`ppoll`、clock/affinity、刷盘和时间戳 API；
-剩余边界主要是真实 SELinux 强制、完整 mount namespace、其余 procfs/devfs
-入口和更完整的 Bionic 兼容面。
+Guest VFS 与 syscall 的完整当前矩阵、负向测试和剩余项记录在
+[`docs/runtime-capability-completion.md`](docs/runtime-capability-completion.md)。
+简单规则是：已实现入口必须经过 Guest FD/路径/身份策略；尚未建模的入口或 flags
+必须返回确定 errno，不能落到宿主特权路径。
 
 这些边界的共同判断方式仍然是：先确认 Android 原生行为，再修复通用运行时语义。
 

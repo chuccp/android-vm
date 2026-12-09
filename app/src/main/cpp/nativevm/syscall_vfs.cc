@@ -695,6 +695,9 @@ GuestSyscallDispatcher::FaccessAt(const Arguments &arguments) {
   if (!cwd && HostFd(arguments[0]) < 0)
     return GuestSyscallResult::Error(EBADF);
   const int flags = static_cast<int>(arguments[3]);
+  if ((flags & ~(kLinuxAtSymlinkNofollow | kLinuxAtEaccess)) != 0) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
   const ResolvedPath resolved =
       ResolvePath(arguments[0], ReadString(arguments[1]),
                   (flags & kLinuxAtSymlinkNofollow) == 0,
@@ -772,6 +775,95 @@ GuestSyscallDispatcher::ReadlinkAt(const Arguments &arguments) {
   }
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
+}
+
+GuestSyscallResult
+GuestSyscallDispatcher::SymlinkAt(const Arguments &arguments) {
+  const std::string target = ReadString(arguments[0]);
+  if (target.empty()) return GuestSyscallResult::Error(ENOENT);
+  const ResolvedPath link_path =
+      ResolvePath(arguments[1], ReadString(arguments[2]), false, true);
+  if (link_path.error != 0) {
+    return GuestSyscallResult::Error(link_path.error);
+  }
+  return ::symlink(target.c_str(), link_path.host_path.c_str()) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult
+GuestSyscallDispatcher::LinkAt(const Arguments &arguments) {
+  const int flags = static_cast<int>(arguments[4]);
+  if ((flags & ~kLinuxAtSymlinkFollow) != 0) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  const ResolvedPath source =
+      ResolvePath(arguments[0], ReadString(arguments[1]),
+                  (flags & kLinuxAtSymlinkFollow) != 0, false);
+  if (source.error != 0) {
+    return GuestSyscallResult::Error(source.error);
+  }
+  const ResolvedPath destination =
+      ResolvePath(arguments[2], ReadString(arguments[3]), false, true);
+  if (destination.error != 0) {
+    return GuestSyscallResult::Error(destination.error);
+  }
+  return ::linkat(AT_FDCWD, source.host_path.c_str(), AT_FDCWD,
+                  destination.host_path.c_str(), 0) == 0
+             ? GuestSyscallResult::Ok()
+             : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult
+GuestSyscallDispatcher::FchmodAt(const Arguments &arguments,
+                                 bool flags_supported) {
+  const int flags =
+      flags_supported ? static_cast<int>(arguments[3]) : 0;
+  if ((flags & ~kLinuxAtSymlinkNofollow) != 0) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  const bool nofollow = (flags & kLinuxAtSymlinkNofollow) != 0;
+  const ResolvedPath resolved =
+      ResolvePath(arguments[0], ReadString(arguments[1]), !nofollow, true);
+  if (resolved.error != 0) {
+    return GuestSyscallResult::Error(resolved.error);
+  }
+#if defined(__APPLE__)
+  const int result = nofollow
+                         ? ::lchmod(resolved.host_path.c_str(),
+                                    static_cast<mode_t>(arguments[2]))
+                         : ::chmod(resolved.host_path.c_str(),
+                                   static_cast<mode_t>(arguments[2]));
+#else
+  const int result = ::fchmodat(
+      AT_FDCWD, resolved.host_path.c_str(), static_cast<mode_t>(arguments[2]),
+      nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+#endif
+  return result == 0 ? GuestSyscallResult::Ok()
+                     : GuestSyscallResult::Error(errno);
+}
+
+GuestSyscallResult
+GuestSyscallDispatcher::FchownAt(const Arguments &arguments) {
+  const int flags = static_cast<int>(arguments[4]);
+  if ((flags & ~kLinuxAtSymlinkNofollow) != 0) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  const uint32_t uid = static_cast<uint32_t>(arguments[2]);
+  const uint32_t gid = static_cast<uint32_t>(arguments[3]);
+  const uint32_t current_uid = GuestUid();
+  const uint32_t current_gid = GuestGid();
+  if ((uid != UINT32_MAX && uid != current_uid) ||
+      (gid != UINT32_MAX && gid != current_gid)) {
+    return GuestSyscallResult::Error(EPERM);
+  }
+  const bool nofollow = (flags & kLinuxAtSymlinkNofollow) != 0;
+  const ResolvedPath resolved =
+      ResolvePath(arguments[0], ReadString(arguments[1]), !nofollow, true);
+  if (resolved.error != 0) {
+    return GuestSyscallResult::Error(resolved.error);
+  }
+  return GuestSyscallResult::Ok();
 }
 
 GuestSyscallResult

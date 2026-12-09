@@ -124,11 +124,11 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | 能力 | 当前实现 | 当前缺口 | 结论 |
 | --- | --- | --- | --- |
 | AArch64 标量指令 | `nativevm/a64_cpu.cc` + decode smoke | 未证明覆盖全部用户态编码；部分未知编码显式失败 | 部分完成 |
-| FP/SIMD/加密 | 已覆盖 selected scalar/vector/NEON/atomic、整数 compare/pairwise、ABS/NEG/CLZ/RBIT/byte reverse、saturating narrow/shift-narrow、widening multiply-long、SQDMULH/SQRDMULH，以及 AES/PMULL/SHA-1/SHA-256/SHA-512/SHA-3 指令 | FP 异常、NaN/舍入、SM3/SM4/SVE 和剩余 lane shape 未闭环 | 部分完成 |
-| Memory ordering/atomics | exclusive、CAS、LDADD、SWP 等有测试 | 完整 acquire/release 序列、跨线程压力和 fault 边界未闭环 | 部分完成 |
-| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、精确白名单整数 NEON、无 flag 副作用的 FMOV/FABS/FNEG/vector ABS/NEG、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复；`TPIDR_EL0` 只更新 guest context，不写宿主 TLS | 带 FPSR/异常语义的 SIMD-FP/scalar-FP 仍走 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
+| FP/SIMD/加密 | 已覆盖 selected scalar/vector/NEON、FCSEL、FRECPE/FRSQRTE、FRECPS/FRSQRTS、scalar/SIMD FMA/FMS 的 FPSR/trap、vector FP add/sub/mul/abd 的 lane 精度分类、half normal/subnormal/overflow/inexact、scalar/vector min-max NaN payload 与 signaling-NaN invalid、FCMP/FCMPE 与 FCMEQ/FCMGE/FCMGT 的 NaN/invalid/trap、FP pairwise/reduction、整数 compare/pairwise、ABS/NEG/CLZ/RBIT/byte reverse、saturating narrow/shift-narrow、widening multiply-long、SQDMULH/SQRDMULH，以及 AES/PMULL/SHA-1/SHA-256/SHA-512/SHA-3 指令 | 其余 arithmetic NaN payload、DN/FZ、全舍入模式、SM3/SM4/SVE 和剩余 lane shape 未闭环 | 部分完成 |
+| Memory ordering/atomics | exclusive、CASB/CASH/CAS/CASAL、CASP pair CAS、LDADD、SWP 等有测试 | 完整 acquire/release 序列、跨线程压力和 fault 边界未闭环 | 部分完成 |
+| 完整 AArch64 JIT | 原生 JIT 已覆盖 GPR、扩展整数 NEON compare/lane/reduce/narrow/multiply 白名单、无 flag 副作用的 FMOV/FCSEL/FABS/FNEG/vector ABS/NEG、未启用异常 trap 时的单/双精度 vector FADD/FSUB/FMUL/FABD/FMAX/FMIN/FMAXNM/FMINNM/FMLA/FMLS、FCMEQ/FCMGE/FCMGT、FP pairwise/reduction、访存、`ADR/ADRP`、literal load、直接控制流、NZCV/TPIDR 子集、SVC/BRK/native/counter/exclusive-atomic 边界，以及包含 FPSIMD 的宿主 fault→Guest `si_addr/PC/ucontext` 恢复；`TPIDR_EL0` 只更新 guest context，不写宿主 TLS | Guest FPCR 开启异常 trap 的 vector FP 动态退回共享解释器，带 flag/舍入语义的 scalar FP 仍走 boundary；未实现 ISA families、完整异常 frames/safepoint 未闭环 | 未完成 |
 | AArch64 原生 JIT 基线 | `VmJit` 生成并执行宿主 AArch64 基本块，带 W^X code page、指令计数、epoch 失效、跨解释器 NZCV 位域转换和显式 runtime/fault 边界 | scalar-FP 原生 codegen 与完整 ISA/frames 尚未完成 | 部分完成 |
-| Bionic syscall | `syscall_dispatch/fd/vfs/io/event/net.cc` 分域覆盖 FD、mmap、socket、stat、向量 I/O、`fstatfs/statfs`、`copy_file_range/sendfile`、`fallocate`、I/O advice、刷盘、时间戳、`ppoll`、clock/affinity、inotify、`renameat/renameat2`、ashmem；VFS 统一做 Guest 路径规范化、data/external/tmp root confinement、dirfd、symlink 和 no-follow 检查，`stat/statx/fstat` 与 `getuid/getgid/getresuid/getresgid/getauxval` 投影 Guest uid/gid；libc 文件入口复用同一策略，`fchmod/isatty/fdopendir/sendfile` 映射 Guest FD，`task/maps/smaps/statm/limits/mounts/mountinfo/attr/current/cgroup` 只投影 Guest 视图；Manifest `uses-permission`/`<permission>` 驱动 Context 权限快照、自定义 protectionLevel、已知平台 signature 拒绝和进程释放撤销 | 完整 protection flags/跨版本策略、真实 SELinux 强制、完整 mount namespace 和其余 procfs/devfs 入口仍不完整 | 部分完成 |
+| Bionic syscall | `syscall_dispatch/fd/vfs/io/event/net.cc` 分域覆盖 FD、mmap、socket、stat、openat2、mknodat、向量 I/O、`fstatfs/statfs`、`copy_file_range/sendfile`、`fallocate`、I/O advice、刷盘、时间戳、`ppoll/epoll_pwait2`、`close_range`、`faccessat2`、clock/affinity、inotify、`linkat/symlinkat/fchmodat/fchownat`、`renameat/renameat2`、ashmem；VFS 统一做 Guest 路径规范化、data/external/tmp root confinement、dirfd、symlink 和 no-follow 检查，`stat/statx/fstat` 与 `getuid/getgid/getresuid/getresgid/getauxval` 投影 Guest uid/gid；libc 文件入口复用同一策略，`fchmod/isatty/fdopendir/sendfile` 映射 Guest FD，`task/maps/smaps/statm/limits/mounts/mountinfo/attr/current/cgroup` 只投影 Guest 视图；Manifest `uses-permission`/`<permission>` 驱动 Context 权限快照、自定义 protectionLevel、已知平台 signature 拒绝和进程释放撤销 | 完整 protection flags/跨版本策略、真实 SELinux 强制、完整 mount namespace 和其余 procfs/devfs 入口仍不完整 | 部分完成 |
 | pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试；运行时销毁会取消并等待所有活动 carrier，分离线程也不能越过 signal/syscall seam 析构；会话停止会同时关闭调度器并传递到解释器、JIT 和 Guest AArch64 carrier | 长时间阻塞宿主 I/O 的强制回收、完整 TSAN soak 和更多取消点仍需扩展 | 已验证主链、销毁与启动期取消边界 |
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer；pending 聚合计数让空闲指令边界跳过全局锁 | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
 | JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
@@ -270,8 +270,11 @@ contract adapters
 
 #### 现状
 
-- `nativevm/a64_cpu.cc` 已实现大量标量、分支、load/store、selected FP/SIMD、
-  exclusive/atomic 和 system register 路径。
+- AArch64 执行器已按职责拆分为 `a64_cpu.cc`（核心分发）、
+  `a64_cpu_state.cc`、`a64_cpu_fp.cc`、`a64_cpu_vector.cc`、
+  `a64_cpu_jit.cc`、`a64_cpu_memory.cc` 和共享 `a64_cpu_internal.h`；
+  已实现大量标量、分支、load/store、selected FP/SIMD、exclusive/atomic 和
+  system register 路径。架构检查禁止移动后的实现重新堆回 `a64_cpu.cc`。
 - 未知编码按显式 fault 失败，不回退宿主执行。
 - `a64_decode_smoke`、`a64_extended_smoke` 已覆盖代表性编码，但不是完整 ISA
   枚举。
@@ -292,15 +295,19 @@ contract adapters
   的 `FPSR` 累计异常位与 Guest 解释器不一致，且 trap 时目标寄存器可能已有
   微架构中间值；带 flag/异常语义的 scalar FP 保持 boundary。
 - FMOV（GPR/SIMD immediate 等）以及 scalar/vector FABS/FNEG 不写 FPSR，已恢复
-  原生执行；ABI 的 Q8-Q15 和完整 Q0-Q31 仍在 JIT 私有帧中保存/恢复。
+  原生执行；单/双精度 vector `FADD/FSUB/FMUL/FABD/FMAX/FMIN/FMAXNM/FMINNM/FMLA/FMLS`、
+  `FCMEQ/FCMGE/FCMGT`、FP pairwise 和 reduction 在 FPCR 未启用异常 trap 时也原生执行，
+  并在 JIT 帧退出时把宿主 FPSR 写回 Guest。FPCR trap 位非零时，包含这些指令的
+  已缓存 native block 在执行前动态退出到共享解释器；
+  ABI 的 Q8-Q15 和完整 Q0-Q31 仍在 JIT 私有帧中保存/恢复。
 - 通用 SIMD data/memory class 默认走共享 boundary；解释器已精确实现的整数
   ADD/SUB/MUL、logical、shift、long/reduction、CNT/UADDLV、DUP/MOVI、TBL/
   permute/EXT、pairwise min/max、integer compare/test、ABS/NEG/MVN/CLZ/RBIT/
   REV16/32/64、SQXTN/UQXTN、SQDMULH/SQRDMULH、SQSHRN/UQSHRN/
   SQSHRUN/SQRSHRN/UQRSHRN/SQRSHRUN、SMULL/UMULL/SMLAL/UMLAL/
-  SQDMULL 已补齐共享解释器语义；
-  新补齐的扩展 NEON 默认走显式 boundary，SIMD-FP
-  仍走 boundary。旧 broad class mask 会把 `0xFFFFFFFF` 等未知编码误收为可编译
+  SQDMULL 已补齐共享解释器语义；上述整数 NEON 可走 JIT 原生白名单。
+  vector FP 白名单按 FPCR 动态分流：常规模式原生执行，异常 trap 模式走
+  boundary。旧 broad class mask 会把 `0xFFFFFFFF` 等未知编码误收为可编译
   指令并触发宿主 UDf；新策略保证未知编码进入 fallback 诊断而非宿主执行。
 - ARMv8 crypto 已拆入独立 `nativevm/a64_crypto.cc`：实现 AESE/AESD/AESMC/
   AESIMC、PMULL/PMULL2 的 byte 与 64-bit polynomial form，以及 SHA-1
@@ -340,6 +347,39 @@ contract adapters
   Android `FPSIMD_MAGIC` 扩展记录和 Apple NEON state 均恢复 FPCR/FPSR/Q0-Q31，
   Q31 已通过跨 fault 端到端探针。完整异常 frames/safepoint 仍未闭环，因此不能把
   `a64.jit` 标为 PASS。
+- 新增 `FCSEL`、`FRECPE/FRSQRTE`、`FRECPS/FRSQRTS` 和单/双精度
+  `FMLA/FMLS`、`FADDP/FMAXP/FMINP` 和
+  `FMAXV/FMINV/FMAXNMV/FMINNMV`；FP invalid/divide-by-zero/overflow/underflow/
+  inexact 分类覆盖
+  inf−inf、0×inf 和 FPCR trap。完整 NaN payload、DN/FZ 和所有 FPCR 舍入组合
+  仍未闭环。
+- scalar `FMADD/FMSUB/FNMADD/FNMSUB` 现在在写目标寄存器前分类 invalid/
+  overflow/underflow/inexact，并遵循 FPCR exception enable。double 情况使用
+  error-free transformation 识别 fused result 的舍入误差；trap 时目标寄存器
+  保持调用前内容。
+- vector `FADD/FSUB/FMUL/FABD` 现在逐 lane 做 invalid/overflow/underflow/
+  inexact 分类，所有 lane 完成后才统一更新 FPSR；若命中 FPCR trap，目标向量
+  保持调用前内容并进入共享 `kFpe` fault。vector `FSQRT` 和 directed rounding
+  同步补充 inexact 分类。分类器使用显式 half/single/double normal 边界并先
+  按目标 lane 舍入；half 已覆盖最小 normal 乘法产生的 subnormal、
+  max-finite 溢出、最小 subnormal 加法 inexact 和 invalid trap。half NaN
+  payload、DN/FZ 与所有 FPCR 舍入模式仍未闭环。
+- scalar/vector `FMAX/FMIN/FMAXNM/FMINNM` 以及 pairwise/reduction 已按宿主
+  AArch64 oracle 补齐 NaN 规则：signaling NaN quiet 后保留 payload 并设置
+  invalid，优先于 quiet NaN/numeric；非 NM 形式传播 quiet NaN，NM 形式忽略
+  quiet NaN 但继续报告 signaling NaN。FP reduction 同时清零目标标量上方的
+  128-bit 尾部。其余 arithmetic NaN payload 仍未闭环。
+- `FCMP/FCMPE`、`FCCMP/FCCMPE` 与 vector `FCMEQ/FCMGE/FCMGT` 补齐 NaN 规则：
+  FCMP 仅对 signaling NaN 设置 invalid，FCMPE 对 quiet/signaling NaN 都设置；
+  vector FP compare 对任一 NaN 设置 invalid。NZCV/lane mask 在 FPCR trap
+  成功后才提交，trap 时保留原 NZCV/目标向量。修正了 FCMGE/FCMGT 在 S/D/H
+  lane 上交叉互换的 mask，并以 2/2、2/1、2/3 边界值覆盖 GE/GT 差异。
+- 整数 NEON compare、unary、saturating narrow、long multiply 和 shift-narrow
+  已加入 JIT 原生白名单；纯整数 SIMD 基本块现在可直接执行，QC 在 JIT 帧退出时
+  写回 Guest FPSR。
+- 原子 CAS 补齐 byte/halfword 和 acquire/release 变体；`CASP` 使用
+  `GuestAddressSpace::CompareExchangePair` 对连续寄存器对做一次加锁比较交换，
+  避免误把 CASP 当成单字 CAS。
 
 #### 补齐范围
 
@@ -397,6 +437,11 @@ contract adapters
 - `openat/faccessat/readlinkat/mkdirat/unlinkat/renameat/renameat2/inotify`
   使用同一路径解析入口；相对路径绑定 Guest dirfd 的 guest path，支持
   `O_NOFOLLOW` 和 `AT_SYMLINK_NOFOLLOW`。
+- `symlinkat/linkat` 分别解析目标目录和 hard-link 源/目标，拒绝越界 dirfd 和
+  未知 flags；`AT_SYMLINK_FOLLOW` 在链接前通过同一 VFS resolver 解析。
+- `fchmodat/fchmodat2/fchownat` 支持 dirfd 相对路径和
+  `AT_SYMLINK_NOFOLLOW`；chown 仍只允许保持当前 Guest UID/GID，跨身份修改
+  返回 `EPERM`，libc 与直接 syscall 使用相同策略。
 - `stat/statx/fstat` 投影 Guest uid/gid，支持 `AT_EMPTY_PATH`；FD/CLOEXEC、
   `/proc/self/fd` 和常用 `/dev` 伪文件已有正反向测试。
 - `getuid/geteuid/getgid/getegid/getresuid/getresgid/getauxval(AT_UID..AT_EGID)`
@@ -488,6 +533,18 @@ contract adapters
 - `sched_getaffinity/sched_setaffinity` 只接受当前 Guest VM PID，向 Guest 投影
   8 个 CPU 的稳定 affinity mask；其他 VM PID 返回 `ESRCH`，空 mask、越界 CPU
   和过小/不可访问 mask 返回 `EINVAL/EFAULT`。`getcpu` 投影 CPU 0、NUMA node 0。
+- `close_range` 支持批量关闭 Guest FD 和批量设置 `CLOEXEC`，同步清理 epoll
+  interest、目录句柄与宿主持久对象；`CLOSE_RANGE_UNSHARE` 当前明确返回
+  `ENOTSUP`，不会伪造 fd-table copy。
+- `faccessat2` 复用 Guest VFS resolver，并校验 `AT_EACCESS` /
+  `AT_SYMLINK_NOFOLLOW` 等 flags；未知 flags 返回 `EINVAL`。
+- `epoll_pwait2` 支持 timespec 超时并复用 Guest epoll readiness；非空 sigmask
+  当前返回 `ENOTSUP`，不静默忽略。
+- `openat2` 接收 Guest `open_how`，校验结构长度、扩展字段、O_TMPFILE 和 resolve
+  flags；`RESOLVE_IN_ROOT/BENEATH/NO_XDEV` 由现有 root confinement 满足，
+  `RESOLVE_NO_SYMLINKS` 与未知 resolve 位当前明确返回 `ENOTSUP`。
+- `mknod/mknodat` 支持普通文件与 FIFO，应用 Guest umask 和 dirfd 路径策略；
+  CHR/BLK/SOCK 设备节点返回 `EPERM`，不会落入宿主特权 `mknod`。
 - `mmap(MAP_FIXED)` 可原子替换一个完整、已登记的 Guest mapping；不存在的
   固定地址或部分范围仍返回 `ENOTSUP`，避免向宿主任意地址映射。
 - `renameat2` 支持 `RENAME_NOREPLACE` 与 `RENAME_EXCHANGE`；源/目标仍分别
@@ -899,6 +956,9 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | --- | --- | --- |
 | `A64-STRUCT-001` | `RuntimeA64Probe.scalarFamilies()` | 分支、条件、移位、位域、乘除、符号扩展结果 |
 | `A64-FP-001` | `RuntimeA64Probe.fpBoundaries()` | NaN/Inf、舍入、FPSR、转换、异常 trap |
+| `A64-FP-002` | `nativevm/a64_extended_smoke` | scalar FMADD/FMSUB/FNMADD/FNMSUB 的 exact/inexact/invalid FPSR、FPCR trap 和目标寄存器不半写 |
+| `A64-FP-003` | `nativevm/a64_extended_smoke` | scalar/vector FMAX/FMIN/FMAXNM/FMINNM 的 NaN payload、signaling-NaN invalid、NM quiet-NaN 忽略和 trap |
+| `A64-FP-004` | `nativevm/a64_extended_smoke` | FCMP/FCMPE 的 quiet/signaling NaN、invalid flag、unordered NZCV 和 trap 不写回 |
 | `A64-SIMD-001` | `RuntimeA64Probe.simdLanes()` | load/store、lane、widening、saturate、reduce |
 | `A64-ATOMIC-001` | `RuntimeA64Probe.atomicsStress()` | acquire/release、CAS、exclusive、多线程一致性 |
 | `A64-JIT-001` | `RuntimeA64Probe` 的 `a64.jit` | 当前明确记为 GAP；system/fault/完整 ISA 完成后才允许改为 PASS |
@@ -937,11 +997,24 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `A64-NJIT-032` | `nativevm/advanced_load_smoke` | 新 AArch64 GuestNativeRuntime 默认启用 decoded block cache；JIT 仍由显式开关控制 |
 | `A64-SIMD-002` | `nativevm/a64_extended_smoke` | integer compare/pairwise、ABS/NEG/CLZ/RBIT/reverse、饱和 narrow、SQDMULH/SQRDMULH 的解释器/JIT 差分与非法 shape fault |
 | `A64-SIMD-003` | `nativevm/a64_extended_smoke` | 饱和 shift-narrow、widening multiply-long、128-bit 向量上下半区、源/目标别名与 QC 饱和边界在解释器/JIT 下逐 lane 一致 |
+| `A64-SIMD-004` | `nativevm/a64_extended_smoke` | FCSEL、FRECPE/FRSQRTE、FRECPS/FRSQRTS、FMLA/FMLS、FP invalid/inexact/除零边界 |
+| `A64-SIMD-005` | `nativevm/a64_extended_smoke` | FADDP/FMAXP/FMINP、FMAXV/FMINV/FMAXNMV/FMINNMV 的 lane 合并与 NaN 处理 |
+| `A64-SIMD-006` | `nativevm/a64_extended_smoke` | vector FP arithmetic 的 FPSR invalid/inexact、FPCR trap、目标向量不半写，并在解释器/JIT 下一致 |
+| `A64-SIMD-007` | `nativevm/a64_extended_smoke` | half normal/subnormal、overflow、最小 subnormal 加法 inexact 和 invalid trap |
+| `A64-SIMD-008` | `nativevm/a64_extended_smoke` | FMAXP/FMAXV 等 pairwise/reduction 的 NaN payload、invalid flag、trap 和 reduction 高位清零 |
+| `A64-SIMD-009` | `nativevm/a64_extended_smoke` | S/H FCMGE/FCMGT 编码、GE/GT lane 差异、NaN invalid、trap 不半写 |
+| `A64-ATOMIC-002` | `nativevm/a64_decode_smoke` | CASB/CASH/CASAL/CASP、字节 mask、成对内存原子交换和旧值写回 |
+| `A64-NJIT-033` | `nativevm/a64_decode_smoke` | 整数 NEON compare/unary/narrow/multiply 不进入 runtime boundary，结果与解释器一致 |
+| `A64-NJIT-034` | `nativevm/a64_decode_smoke` | 单/双精度 vector FADD/FSUB/FMUL/FABD/FMLA/FMLS 原生执行、精确指令计数；FPCR trap 启用后动态退回共享解释器 |
+| `A64-NJIT-035` | `nativevm/a64_decode_smoke` | vector FMAX/FMIN/FMAXNM/FMINNM、FADDP/FMAXP/FMINP 与 FP reduction 原生执行，保持精确指令计数和标量高位清零 |
+| `A64-NJIT-036` | `nativevm/a64_decode_smoke` | FCMEQ/FCMGE/FCMGT 原生执行、lane mask 与精确指令计数；FPCR trap 时退回共享解释器 |
 | `A64-CRYPTO-001` | `nativevm/a64_extended_smoke` / `a64.crypto` | AESE/AESD/AESMC/AESIMC、PMULL/PMULL2、SHA-1、SHA-256、SHA-512 与 SHA-3 logical 的完整向量结果与宿主 oracle 一致 |
 | `VFS-ROOT-001` | `RuntimeVfsProbe.privateRoots()` | files/cache/databases/shared_prefs/external 路径投影 |
 | `VFS-ESCAPE-001` | `RuntimeVfsProbe.hostEscapeDenied()` / `nativevm/syscall_core_smoke` | 宿主私有目录不可见；路径穿越、只读根和 symlink 被拒绝 |
 | `VFS-FD-001` | `RuntimeVfsProbe.fdLifecycle()` | CLOEXEC、dup、readlink、rename/unlink、errno |
 | `VFS-FD-002` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | sendfile 直接 SVC/libc Guest FD 映射、offset 指针更新与当前位置复制 |
+| `VFS-FD-003` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | close_range 批量关闭、批量 CLOEXEC、UNSHARE 边界和 Guest FD 表清理 |
+| `VFS-FD-004` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | faccessat2 dirfd/flags、未知 flags 和 Guest VFS policy |
 | `VFS-ALLOC-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | fallocate KEEP_SIZE、posix_fallocate、posix_fadvise/readahead、非法 mode/advice 和 Guest FD |
 | `VFS-IOV-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | readv/writev/preadv/pwritev Guest iovec 边界、positioned offset、v2 flags 拒绝和 libc 路由 |
 | `VFS-STATFS-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | fstatfs/fstatfs64 与直接 statfs 的 Guest FD/路径映射、Android statfs ABI 和无效 fd 拒绝 |
@@ -949,6 +1022,8 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `VFS-FSYNC-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | fsync/fdatasync/sync 的 Guest FD、libc 路由和虚拟 fd EINVAL |
 | `VFS-TIMESTAMP-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | utimensat/futimens/futimes/futimesat 显式 atime/mtime、空路径、timeval 转换、flags 与 errno |
 | `VFS-SYSCALL-001` | `nativevm/syscall_core_smoke` | dirfd 相对 open/mkdir/rename、`O_NOFOLLOW`、`AT_EMPTY_PATH` 和 Guest stat uid/gid |
+| `VFS-DIRFD-002` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | linkat/symlinkat、fchmodat/fchmodat2/fchownat、dirfd confinement、flags 和身份限制 |
+| `VFS-CREATE-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | openat2 open_how/resolve 边界、mknod/mknodat 普通文件与 FIFO、设备节点 EPERM |
 | `VFS-ID-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | getgid/getegid/getresgid/getauxval 和 stat 统一返回 Guest UID/GID |
 | `VFS-ID-002` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | 同值 setuid/setgid/setres* 成功，跨 ID 提权和 setgroups 返回 EPERM |
 | `VFS-META-001` | `nativevm/guest_libc_vfs_smoke` | chmod 路径策略、lchown nofollow、fchown Guest FD 和跨身份拒绝 |
@@ -966,7 +1041,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `VFS-PROC-002` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | task 目录枚举、任务文件、statm/limits/mounts 和 Guest-only 内容 |
 | `VFS-ASHMEM-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | /dev/ashmem ioctl 状态、ASharedMemory NDK 边界和共享映射持久性 |
 | `VFS-DEV-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | /dev/full 读写/stat/isatty 和 /dev/tty ENXIO |
-| `VFS-POLL-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | poll/ppoll/pselect/epoll readiness、timespec timeout、返回计数及宿主 fd 上界映射 |
+| `VFS-POLL-001` | `nativevm/syscall_core_smoke` / `nativevm/guest_libc_vfs_smoke` | poll/ppoll/pselect/epoll/epoll_pwait2 readiness、timespec timeout、sigmask 边界及宿主 fd 上界映射 |
 | `VFS-MMAP-001` | `nativevm/syscall_core_smoke` | MAP_FIXED 覆盖完整 Guest mapping、清零语义和越界地址拒绝 |
 | `VFS-RENAME-001` | `nativevm/syscall_core_smoke` | renameat2 NOREPLACE/EXCHANGE、冲突与越界路径策略 |
 | `VFS-MEMFD-001` | `nativevm/syscall_core_smoke` | memfd 名称、CLOEXEC、fd 链接、共享映射、seal 状态和写/截断/mmap 拒绝 |
@@ -1183,7 +1258,7 @@ Service、线程、Surface 和 JNI ref 在单个用例结束时清理。
 
 | 领域 | 当前证据 |
 | --- | --- |
-| AArch64 ISA / 解码块缓存 | `nativevm/a64_cpu.cc`、`nativevm/a64_cpu.h`、`nativevm/a64_crypto.cc`、`nativevm/a64_crypto.h`、`target-app/src/main/cpp/a64_block_cache.S`、`target-app/src/main/cpp/runtime_a64_probe.cpp` |
+| AArch64 ISA / 解码块缓存 | `nativevm/a64_cpu.cc`、`a64_cpu_state.cc`、`a64_cpu_fp.cc`、`a64_cpu_vector.cc`、`a64_cpu_jit.cc`、`a64_cpu_memory.cc`、`a64_cpu_internal.h`、`nativevm/a64_cpu.h`、`nativevm/a64_crypto.cc`、`nativevm/a64_crypto.h`、`target-app/src/main/cpp/a64_block_cache.S`、`target-app/src/main/cpp/runtime_a64_probe.cpp` |
 | AArch64 测试入口 | `tools/nativevm_tests.sh` |
 | VFS/syscall | `nativevm/syscall_runtime.h`、`nativevm/syscall_{dispatch,fd,vfs,io,event,net}.cc`、`nativevm/guest_native_runtime.cc` |
 | pthread/TLS | `nativevm/guest_thread.h`、`nativevm/guest_futex.h`、`nativevm/guest_address_space.h` |

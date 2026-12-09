@@ -515,6 +515,135 @@ int main() {
                       read_host_file("exchange-a.txt") == "B" &&
                       read_host_file("exchange-b.txt") == "A",
                   "Guest renameat2 supports NOREPLACE and EXCHANGE");
+    const uint64_t hard_link_path = WriteString(memory, "hard-link.txt");
+    GuestSyscallResult hard_link = syscalls.Dispatch(
+        syscall_numbers::kLinkAt,
+        {directory_fd.value, renamed_path, directory_fd.value, hard_link_path,
+         0, 0},
+        cpu, main_thread);
+    GuestSyscallResult invalid_link_flags = syscalls.Dispatch(
+        syscall_numbers::kLinkAt,
+        {directory_fd.value, renamed_path, directory_fd.value,
+         WriteString(memory, "invalid-link.txt"), 1, 0},
+        cpu, main_thread);
+    const uint64_t symlink_target = WriteString(memory, "renamed.txt");
+    const uint64_t relative_symlink_path =
+        WriteString(memory, "relative-symlink.txt");
+    GuestSyscallResult relative_symlink = syscalls.Dispatch(
+        syscall_numbers::kSymlinkAt,
+        {symlink_target, directory_fd.value, relative_symlink_path, 0, 0, 0},
+        cpu, main_thread);
+    GuestSyscallResult chmod_at = syscalls.Dispatch(
+        syscall_numbers::kFchmodAt,
+        {directory_fd.value, renamed_path, 0640, 0, 0, 0}, cpu, main_thread);
+    GuestSyscallResult chmod_at2 = syscalls.Dispatch(
+        syscall_numbers::kFchmodAt2,
+        {directory_fd.value, exchange_a, 0600, 0, 0, 0}, cpu,
+        main_thread);
+    GuestSyscallResult chown_at = syscalls.Dispatch(
+        syscall_numbers::kFchownAt,
+        {directory_fd.value, renamed_path, 20001, 20001, 0, 0}, cpu,
+        main_thread);
+    GuestSyscallResult chown_at_root = syscalls.Dispatch(
+        syscall_numbers::kFchownAt,
+        {directory_fd.value, renamed_path, 0, 0, 0, 0}, cpu, main_thread);
+    GuestSyscallResult chown_at_nofollow = syscalls.Dispatch(
+        syscall_numbers::kFchownAt,
+        {directory_fd.value, relative_symlink_path, 20001, 20001, 0x100, 0},
+        cpu, main_thread);
+    struct stat chmod_at_stat {};
+    struct stat chmod_at2_stat {};
+    pass &= Check(hard_link.error == 0 && invalid_link_flags.error == EINVAL &&
+                      relative_symlink.error == 0 &&
+                      ::access((guest_directory + "/hard-link.txt").c_str(),
+                               F_OK) == 0 &&
+                      ::access(
+                          (guest_directory + "/relative-symlink.txt").c_str(),
+                          F_OK) == 0 &&
+                      chmod_at.error == 0 && chmod_at2.error == 0 &&
+                      ::stat((guest_directory + "/renamed.txt").c_str(),
+                             &chmod_at_stat) == 0 &&
+                      ::stat((guest_directory + "/exchange-a.txt").c_str(),
+                             &chmod_at2_stat) == 0 &&
+                      (chmod_at_stat.st_mode & 0777) == 0640 &&
+                      (chmod_at2_stat.st_mode & 0777) == 0600 &&
+                      chown_at.error == 0 &&
+                      chown_at_root.error == EPERM &&
+                      chown_at_nofollow.error == 0,
+                  "Guest linkat/symlinkat and fchmodat/fchownat stay confined");
+    const uint64_t regular_node_path = WriteString(memory, "node-regular");
+    const uint64_t fifo_node_path = WriteString(memory, "node-fifo");
+    GuestSyscallResult regular_node = syscalls.Dispatch(
+        syscall_numbers::kMknodAt,
+        {directory_fd.value, regular_node_path,
+         static_cast<uint64_t>(S_IFREG | 0640), 0, 0, 0},
+        cpu, main_thread);
+    GuestSyscallResult fifo_node = syscalls.Dispatch(
+        syscall_numbers::kMknodAt,
+        {directory_fd.value, fifo_node_path,
+         static_cast<uint64_t>(S_IFIFO | 0600), 0, 0, 0},
+        cpu, main_thread);
+    GuestSyscallResult device_node = syscalls.Dispatch(
+        syscall_numbers::kMknodAt,
+        {directory_fd.value, WriteString(memory, "node-device"),
+         static_cast<uint64_t>(S_IFCHR | 0600), 1, 0, 0},
+        cpu, main_thread);
+    const uint64_t open_how = policy_buffer + 0x2000;
+    memory.WriteU64(open_how, O_RDONLY);
+    memory.WriteU64(open_how + 8, 0);
+    memory.WriteU64(open_how + 16, 0x18);
+    GuestSyscallResult openat2 = syscalls.Dispatch(
+        syscall_numbers::kOpenAt2,
+        {directory_fd.value, renamed_path, open_how, 24, 0, 0}, cpu,
+        main_thread);
+    if (openat2.error == 0) {
+      syscalls.Dispatch(syscall_numbers::kClose,
+                        {openat2.value, 0, 0, 0, 0, 0}, cpu, main_thread);
+    }
+    memory.WriteU64(open_how + 16, 0x40);
+    GuestSyscallResult openat2_unsupported_resolve = syscalls.Dispatch(
+        syscall_numbers::kOpenAt2,
+        {directory_fd.value, renamed_path, open_how, 24, 0, 0}, cpu,
+        main_thread);
+    GuestSyscallResult openat2_short_how = syscalls.Dispatch(
+        syscall_numbers::kOpenAt2,
+        {directory_fd.value, renamed_path, open_how, 8, 0, 0}, cpu,
+        main_thread);
+    struct stat regular_node_stat {};
+    struct stat fifo_node_stat {};
+    if (regular_node.error != 0 || fifo_node.error != 0 ||
+        device_node.error != EPERM ||
+        ::stat((guest_directory + "/node-regular").c_str(),
+               &regular_node_stat) != 0 ||
+        ::stat((guest_directory + "/node-fifo").c_str(),
+               &fifo_node_stat) != 0 ||
+        openat2.error != 0 ||
+        openat2_unsupported_resolve.error != ENOTSUP ||
+        openat2_short_how.error != EINVAL) {
+      std::cerr << "mknodat/openat2 regular=" << regular_node.error
+                << " fifo=" << fifo_node.error
+                << " device=" << device_node.error
+                << " regular_mode=0" << std::oct
+                << (regular_node_stat.st_mode & 07777)
+                << " fifo_mode=0" << (fifo_node_stat.st_mode & 07777)
+                << " openat2=" << std::dec << openat2.error
+                << " resolve=" << openat2_unsupported_resolve.error
+                << " short=" << openat2_short_how.error << "\n";
+    }
+    pass &= Check(regular_node.error == 0 && fifo_node.error == 0 &&
+                      device_node.error == EPERM &&
+                      ::stat((guest_directory + "/node-regular").c_str(),
+                             &regular_node_stat) == 0 &&
+                      ::stat((guest_directory + "/node-fifo").c_str(),
+                             &fifo_node_stat) == 0 &&
+                      S_ISREG(regular_node_stat.st_mode) &&
+                      S_ISFIFO(fifo_node_stat.st_mode) &&
+                      (regular_node_stat.st_mode & 0777) == 0640 &&
+                      (fifo_node_stat.st_mode & 0777) == 0600 &&
+                      openat2.error == 0 &&
+                      openat2_unsupported_resolve.error == ENOTSUP &&
+                      openat2_short_how.error == EINVAL,
+                  "Guest mknodat and openat2 use safe VFS subsets");
     syscalls.Dispatch(syscall_numbers::kClose,
                       {directory_fd.value, 0, 0, 0, 0, 0}, cpu, main_thread);
   } else {
@@ -776,6 +905,59 @@ int main() {
                       {dup3_result.value, 0, 0, 0, 0, 0}, cpu,
                       main_thread);
   }
+  GuestSyscallResult close_range_fd_210 = syscalls.Dispatch(
+      syscall_numbers::kDup3, {opened.value, 210, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_fd_211 = syscalls.Dispatch(
+      syscall_numbers::kDup3, {opened.value, 211, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_fd_212 = syscalls.Dispatch(
+      syscall_numbers::kDup3, {opened.value, 212, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_cloexec = syscalls.Dispatch(
+      syscall_numbers::kCloseRange, {210, 212, 1, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_210_flags = syscalls.Dispatch(
+      syscall_numbers::kFcntl, {210, kFcntlGetFd, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_211_flags = syscalls.Dispatch(
+      syscall_numbers::kFcntl, {211, kFcntlGetFd, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_212_flags = syscalls.Dispatch(
+      syscall_numbers::kFcntl, {212, kFcntlGetFd, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_unshare = syscalls.Dispatch(
+      syscall_numbers::kCloseRange, {210, 212, 2, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_invalid = syscalls.Dispatch(
+      syscall_numbers::kCloseRange, {212, 210, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_closed = syscalls.Dispatch(
+      syscall_numbers::kCloseRange, {210, 212, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_210_closed = syscalls.Dispatch(
+      syscall_numbers::kFcntl, {210, kFcntlGetFd, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_211_closed = syscalls.Dispatch(
+      syscall_numbers::kFcntl, {211, kFcntlGetFd, 0, 0, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult close_range_212_closed = syscalls.Dispatch(
+      syscall_numbers::kFcntl, {212, kFcntlGetFd, 0, 0, 0, 0}, cpu,
+      main_thread);
+  pass &= Check(close_range_fd_210.error == 0 &&
+                    close_range_fd_211.error == 0 &&
+                    close_range_fd_212.error == 0 &&
+                    close_range_cloexec.error == 0 &&
+                    close_range_210_flags.value == 1 &&
+                    close_range_211_flags.value == 1 &&
+                    close_range_212_flags.value == 1 &&
+                    close_range_unshare.error == ENOTSUP &&
+                    close_range_invalid.error == EINVAL &&
+                    close_range_closed.error == 0 &&
+                    close_range_210_closed.error == EBADF &&
+                    close_range_211_closed.error == EBADF &&
+                    close_range_212_closed.error == EBADF,
+                "Guest close_range applies CLOEXEC and closes Guest FDs");
 
   const std::string task_stat_guest_path =
       "/proc/self/task/" + std::to_string(main_thread->tid()) + "/stat";
@@ -949,6 +1131,8 @@ int main() {
   GuestSyscallResult vector_fstatfs;
   GuestSyscallResult vector_fstatfs_bad_fd;
   GuestSyscallResult vector_statfs;
+  GuestSyscallResult vector_faccessat2;
+  GuestSyscallResult vector_faccessat2_bad_flags;
   GuestSyscallResult copy_file_result;
   GuestSyscallResult copy_file_invalid_flags;
   GuestSyscallResult copy_file_invalid_fd;
@@ -1029,6 +1213,12 @@ int main() {
     vector_statfs = syscalls.Dispatch(
         syscall_numbers::kStatfs,
         {vector_io_path, buffer + 0x3d80, 0, 0, 0, 0}, cpu, main_thread);
+    vector_faccessat2 = syscalls.Dispatch(
+        syscall_numbers::kFaccessAt2,
+        {kAtFdcwd, vector_io_path, F_OK, 0, 0, 0}, cpu, main_thread);
+    vector_faccessat2_bad_flags = syscalls.Dispatch(
+        syscall_numbers::kFaccessAt2,
+        {kAtFdcwd, vector_io_path, F_OK, 0x8000, 0, 0}, cpu, main_thread);
     GuestSyscallResult copy_input =
         open_guest("/data/data/com.dexvm.test/vector-io.bin", kAtFdcwd,
                    O_RDONLY);
@@ -1250,6 +1440,8 @@ int main() {
                     vector_filesystem_block_size != 0 &&
                     vector_statfs.error == 0 &&
                     vector_path_filesystem_type == 0xef53 &&
+                    vector_faccessat2.error == 0 &&
+                    vector_faccessat2_bad_flags.error == EINVAL &&
                     vector_fstatfs_bad_fd.error == EBADF &&
                     vector_bytes == "ABCDEF",
                 "Guest vector I/O and fstatfs share Guest FD policy");
@@ -1728,6 +1920,18 @@ int main() {
       {epoll.value, 1, read_fd, epoll_event, 0, 0}, cpu, main_thread);
   syscalls.Dispatch(syscall_numbers::kWrite,
                     {write_fd, buffer, 1, 0, 0, 0}, cpu, main_thread);
+  const uint64_t epoll_pwait2_timeout = buffer + 0x2e00;
+  memory.WriteU64(epoll_pwait2_timeout, 0);
+  memory.WriteU64(epoll_pwait2_timeout + 8, 100000000);
+  GuestSyscallResult epoll_pwait2 = syscalls.Dispatch(
+      syscall_numbers::kEpollPwait2,
+      {epoll.value, epoll_events, 1, epoll_pwait2_timeout, 0, 0}, cpu,
+      main_thread);
+  GuestSyscallResult epoll_pwait2_sigmask = syscalls.Dispatch(
+      syscall_numbers::kEpollPwait2,
+      {epoll.value, epoll_events, 1, epoll_pwait2_timeout,
+       buffer + 0x2e40, 0},
+      cpu, main_thread);
   GuestSyscallResult epoll_waited = syscalls.Dispatch(
       syscall_numbers::kEpollPwait,
       {epoll.value, epoll_events, 1, 100, 0, 0}, cpu, main_thread);
@@ -1933,7 +2137,10 @@ int main() {
       syscall_numbers::kEpollCtl,
       {epoll.value, 3, read_fd, 0, 0, 0}, cpu, main_thread);
   const bool epoll_ok =
-      epoll.error == 0 && epoll_add.error == 0 && epoll_waited.value == 1 &&
+      epoll.error == 0 && epoll_add.error == 0 &&
+                    epoll_pwait2.error == 0 && epoll_pwait2.value == 1 &&
+                    epoll_pwait2_sigmask.error == ENOTSUP &&
+                    epoll_waited.value == 1 &&
                     (epoll_result_events & kGuestEpollIn) != 0 &&
                     epoll_first_data == 0x1234 && epoll_mod.error == 0 &&
                     epoll_waited_mod.value == 1 &&

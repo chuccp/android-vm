@@ -48,15 +48,17 @@ int main() {
       "ASharedMemory_create", "ASharedMemory_getSize",
       "ASharedMemory_setProt", "__errno", "access", "chdir", "close",
       "copy_file_range",
-      "clock_getres", "clock_nanosleep", "getcpu", "sched_getaffinity",
-      "sched_setaffinity",
-      "closedir", "chmod", "chown", "fchmod", "fchmodat", "fchown",
+      "close_range", "clock_getres", "clock_nanosleep", "epoll_pwait2",
+      "faccessat2", "getcpu", "sched_getaffinity", "sched_setaffinity",
+      "closedir", "chmod", "chown", "fchmod", "fchmodat", "fchmodat2",
+      "fchown", "fchownat", "linkat", "symlinkat",
       "fclose", "fdopendir", "fopen", "fread", "fstatfs", "getauxval",
       "getegid", "fsync", "fdatasync", "futimens", "futimes", "futimesat",
       "fallocate", "posix_fallocate", "posix_fadvise", "readahead", "sync",
       "utimensat",
       "getgid", "getresgid", "getgroups", "isatty", "lchown", "mkdir",
-      "mmap", "munmap", "open", "opendir", "readdir", "readlink",
+      "mknod", "mknodat", "mmap", "munmap", "open", "openat2", "opendir",
+      "readdir", "readlink",
       "readv", "writev", "preadv", "pwritev", "preadv2", "pwritev2",
       "ppoll", "realpath", "remove", "rename", "sendfile", "setfsuid",
       "setgid",
@@ -471,6 +473,72 @@ int main() {
                     libc_affinity_set.value == 0 && libc_getcpu.value == 0 &&
                     libc_cpu_value == 0 && libc_node_value == 0,
                 "Guest libc clock and affinity APIs use Guest identity");
+  NativeCallResult libc_close_range =
+      call("close_range", {9000, 9002, 1});
+  NativeCallResult libc_faccessat2 =
+      call("faccessat2",
+           {static_cast<uint64_t>(-100),
+            string_address(package_root + "/fopen.txt"), F_OK, 0});
+  const uint64_t libc_epoll_timeout = output + 0x500;
+  runtime.address_space().WriteU64(libc_epoll_timeout, 0);
+  runtime.address_space().WriteU64(libc_epoll_timeout + 8, 0);
+  NativeCallResult libc_epoll_pwait2 =
+      call("epoll_pwait2",
+           {static_cast<uint64_t>(-1), output + 0x540, 1, libc_epoll_timeout,
+            0, 0});
+  const uint32_t libc_epoll_pwait2_errno = guest_errno();
+  NativeCallResult libc_epoll_pwait2_sigmask =
+      call("epoll_pwait2",
+           {static_cast<uint64_t>(-1), output + 0x540, 1, libc_epoll_timeout,
+            output + 0x580, 8});
+  const uint32_t libc_epoll_pwait2_sigmask_errno = guest_errno();
+  pass &= Check(libc_close_range.value == 0 &&
+                    libc_faccessat2.value == 0 &&
+                    libc_epoll_pwait2.value == UINT64_MAX &&
+                    libc_epoll_pwait2_errno == EINVAL &&
+                    libc_epoll_pwait2_sigmask.value == UINT64_MAX &&
+                    libc_epoll_pwait2_sigmask_errno == ENOTSUP,
+                "Guest libc close_range/faccessat2/epoll_pwait2 are wired");
+  NativeCallResult libc_mknod =
+      call("mknod", {string_address(package_root + "/node-regular"),
+                     static_cast<uint64_t>(S_IFREG | 0640), 0});
+  NativeCallResult libc_mknodat =
+      call("mknodat", {static_cast<uint64_t>(-100),
+                       string_address(package_root + "/node-fifo"),
+                       static_cast<uint64_t>(S_IFIFO | 0600), 0});
+  NativeCallResult libc_mknod_device =
+      call("mknod", {string_address(package_root + "/node-device"),
+                     static_cast<uint64_t>(S_IFCHR | 0600), 1});
+  const uint64_t libc_open_how = output + 0x600;
+  runtime.address_space().WriteU64(libc_open_how, O_RDONLY);
+  runtime.address_space().WriteU64(libc_open_how + 8, 0);
+  runtime.address_space().WriteU64(libc_open_how + 16, 0x18);
+  NativeCallResult libc_openat2 =
+      call("openat2",
+           {static_cast<uint64_t>(-100),
+            string_address(package_root + "/fopen.txt"), libc_open_how, 24});
+  if (libc_openat2.value != UINT64_MAX) {
+    call("close", {libc_openat2.value});
+  }
+  runtime.address_space().WriteU64(libc_open_how + 16, 0x40);
+  NativeCallResult libc_openat2_unsupported =
+      call("openat2",
+           {static_cast<uint64_t>(-100),
+            string_address(package_root + "/fopen.txt"), libc_open_how, 24});
+  struct stat libc_node_regular_stat {};
+  struct stat libc_node_fifo_stat {};
+  pass &= Check(libc_mknod.value == 0 && libc_mknodat.value == 0 &&
+                    libc_mknod_device.value == UINT64_MAX &&
+                    ::stat((data_root + "/node-regular").c_str(),
+                           &libc_node_regular_stat) == 0 &&
+                    ::stat((data_root + "/node-fifo").c_str(),
+                           &libc_node_fifo_stat) == 0 &&
+                    S_ISREG(libc_node_regular_stat.st_mode) &&
+                    S_ISFIFO(libc_node_fifo_stat.st_mode) &&
+                    libc_openat2.value != UINT64_MAX &&
+                    libc_openat2_unsupported.value == UINT64_MAX &&
+                    guest_errno() == ENOTSUP,
+                "Guest libc mknod/openat2 use safe VFS subsets");
 
   NativeCallResult ashmem =
       call("ASharedMemory_create",
@@ -832,6 +900,40 @@ int main() {
                     chown_root.value == UINT64_MAX && lchown_ok.value == 0 &&
                     fchown_ok.value == 0,
                 "Guest chmod/chown stay on virtual paths and identities");
+  const uint64_t link_source =
+      string_address(package_root + "/fopen.txt");
+  const uint64_t hard_link_destination =
+      string_address(package_root + "/linkat.txt");
+  NativeCallResult linkat =
+      call("linkat", {static_cast<uint64_t>(-100), link_source,
+                      static_cast<uint64_t>(-100), hard_link_destination, 0});
+  const uint64_t symlink_target = string_address("fopen.txt");
+  const uint64_t symlink_destination =
+      string_address(package_root + "/symlinkat.txt");
+  NativeCallResult symlinkat =
+      call("symlinkat", {symlink_target, static_cast<uint64_t>(-100),
+                         symlink_destination});
+  NativeCallResult fchmodat2 =
+      call("fchmodat2", {static_cast<uint64_t>(-100),
+                         hard_link_destination, 0600, 0});
+  NativeCallResult fchownat =
+      call("fchownat", {static_cast<uint64_t>(-100), hard_link_destination,
+                        20001, 20001, 0});
+  NativeCallResult fchownat_root =
+      call("fchownat", {static_cast<uint64_t>(-100), hard_link_destination, 0,
+                        0, 0});
+  struct stat hard_link_stat {};
+  pass &= Check(linkat.value == 0 && symlinkat.value == 0 &&
+                    ::access((data_root + "/linkat.txt").c_str(), F_OK) == 0 &&
+                    ::access((data_root + "/symlinkat.txt").c_str(), F_OK) ==
+                        0 &&
+                    fchmodat2.value == 0 &&
+                    ::stat((data_root + "/linkat.txt").c_str(),
+                           &hard_link_stat) == 0 &&
+                    (hard_link_stat.st_mode & 0777) == 0600 &&
+                    fchownat.value == 0 &&
+                    fchownat_root.value == UINT64_MAX,
+                "Guest linkat/symlinkat and fchmodat2/fchownat stay confined");
 
   NativeCallResult statfs =
       call("statfs", {string_address(package_root), output});

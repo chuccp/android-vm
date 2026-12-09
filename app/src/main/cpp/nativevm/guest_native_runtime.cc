@@ -2182,16 +2182,19 @@ struct GuestNativeRuntime::ExternalCallContext {
     if (fd.error != 0) return finish(set_syscall_error(fd.error));
     return finish(set_result(0));
   }
-  if (name == "fchmodat") {
-    const int flags = static_cast<int>(cpu.ReadX(3));
-    std::string host_path;
-    const int path_error =
-        ResolveHostPath(cpu.ReadX(0), read_string(cpu.ReadX(1)),
-                        (flags & 0x100) == 0, true, &host_path);
-    if (path_error != 0) return finish(set_syscall_error(path_error));
-    return finish(set_negative_result(::fchmodat(
-        AT_FDCWD, host_path.c_str(), static_cast<mode_t>(cpu.ReadX(2)),
-        flags)));
+  if (name == "fchmodat" || name == "fchmodat2") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kFchmodAt2, arguments,
+                                  true));
+  }
+  if (name == "fchownat") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    return finish(dispatch_syscall(syscall_numbers::kFchownAt, arguments,
+                                  true));
   }
   if (name == "fstatfs" || name == "fstatfs64") {
     const GuestSyscallResult result =
@@ -2267,27 +2270,30 @@ struct GuestNativeRuntime::ExternalCallContext {
                                              file->stream)));
   }
   if (name == "link") {
-    std::string source;
-    std::string destination;
-    int path_error = ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(0)),
-                                     false, false, &source);
-    if (path_error == 0) {
-      path_error = ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(1)),
-                                   false,
-                                   true, &destination);
+    GuestSyscallDispatcher::Arguments arguments{
+        kGuestAtFdcwd, cpu.ReadX(0), kGuestAtFdcwd, cpu.ReadX(1), 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kLinkAt, arguments, true));
+  }
+  if (name == "linkat") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
     }
-    if (path_error != 0) return finish(set_syscall_error(path_error));
-    return finish(set_negative_result(
-        ::link(source.c_str(), destination.c_str())));
+    return finish(dispatch_syscall(syscall_numbers::kLinkAt, arguments, true));
   }
   if (name == "symlink") {
-    std::string destination;
-    const int path_error = ResolveHostPath(kGuestAtFdcwd,
-                                           read_string(cpu.ReadX(1)),
-                                           false, true, &destination);
-    if (path_error != 0) return finish(set_syscall_error(path_error));
-    return finish(set_negative_result(
-        ::symlink(read_string(cpu.ReadX(0)).c_str(), destination.c_str())));
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), kGuestAtFdcwd, cpu.ReadX(1), 0, 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kSymlinkAt, arguments,
+                                  true));
+  }
+  if (name == "symlinkat") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    return finish(dispatch_syscall(syscall_numbers::kSymlinkAt, arguments,
+                                  true));
   }
   if (name == "rename") {
     std::string source;
@@ -2909,6 +2915,12 @@ struct GuestNativeRuntime::ExternalCallContext {
     return finish(dispatch_syscall(syscall_numbers::kOpenAt, arguments,
                                   true));
   }
+  if (name == "openat2") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kOpenAt2, arguments,
+                                  true));
+  }
   if (name == "openat" || name == "fstatat" || name == "faccessat" ||
       name == "readlinkat" || name == "mkdirat" || name == "unlinkat" ||
       name == "__getcwd_chk" || name == "__readlinkat_chk") {
@@ -2966,6 +2978,15 @@ struct GuestNativeRuntime::ExternalCallContext {
                       ? set_result(0)
                       : set_syscall_error(errno));
   }
+  if (name == "mknod" || name == "mknodat") {
+    GuestSyscallDispatcher::Arguments arguments{
+        name == "mknod" ? kGuestAtFdcwd : cpu.ReadX(0),
+        name == "mknod" ? cpu.ReadX(0) : cpu.ReadX(1),
+        name == "mknod" ? cpu.ReadX(1) : cpu.ReadX(2),
+        name == "mknod" ? cpu.ReadX(2) : cpu.ReadX(3), 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kMknodAt, arguments,
+                                  true));
+  }
   if (name == "remove") {
     std::string host_path;
     const int path_error =
@@ -3004,6 +3025,12 @@ struct GuestNativeRuntime::ExternalCallContext {
     return finish(dispatch_syscall(syscall_numbers::kFaccessAt, arguments,
                                   true));
   }
+  if (name == "faccessat2") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kFaccessAt2, arguments,
+                                  true));
+  }
   if (name == "unlink") {
     GuestSyscallDispatcher::Arguments arguments{
         static_cast<uint64_t>(-100), cpu.ReadX(0), 0, 0, 0, 0};
@@ -3016,6 +3043,12 @@ struct GuestNativeRuntime::ExternalCallContext {
       arguments[index] = cpu.ReadX(static_cast<int>(index + 1));
     }
     return finish(dispatch_syscall(cpu.ReadX(0), arguments, true));
+  }
+  if (name == "close_range") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), 0, 0, 0};
+    return finish(dispatch_syscall(syscall_numbers::kCloseRange, arguments,
+                                  true));
   }
   if (name == "pthread_create") {
     const uint64_t thread_out = cpu.ReadX(0);
@@ -3673,6 +3706,14 @@ struct GuestNativeRuntime::ExternalCallContext {
     return finish(dispatch_syscall(
         syscall_numbers::kEpollPwait, arguments, true));
   }
+  if (name == "epoll_pwait2") {
+    GuestSyscallDispatcher::Arguments arguments{};
+    for (size_t index = 0; index < arguments.size(); ++index) {
+      arguments[index] = cpu.ReadX(static_cast<int>(index));
+    }
+    return finish(dispatch_syscall(syscall_numbers::kEpollPwait2, arguments,
+                                  true));
+  }
   if (name == "send" || name == "recv" || name == "sendto" ||
       name == "recvfrom" || name == "sendmsg" || name == "recvmsg" ||
       name == "sendmmsg" || name == "recvmmsg") {
@@ -4077,6 +4118,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "open",
       "__read_chk",
       "__open_2",
+      "openat2",
       "openat",
       "close",
       "lseek",
@@ -4093,6 +4135,8 @@ GuestNativeRuntime::GuestNativeRuntime()
       "lstat64",
       "fstatat",
       "mkdir",
+      "mknod",
+      "mknodat",
       "remove",
       "ferror",
       "fseek",
@@ -4129,6 +4173,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "ftruncate",
       "access",
       "faccessat",
+      "faccessat2",
       "readlinkat",
       "mkdirat",
       "unlinkat",
@@ -4371,7 +4416,7 @@ GuestNativeRuntime::GuestNativeRuntime()
       "connect",      "dprintf",
       "epoll_create", "epoll_create1",
       "epoll_ctl",    "epoll_wait",
-      "epoll_pwait",  "eventfd",      "eventfd2",
+      "epoll_pwait",  "epoll_pwait2", "eventfd",      "eventfd2",
       "pselect",      "timerfd_create",
       "timerfd_settime", "timerfd_gettime",
       "signalfd",     "signalfd4",
@@ -4425,15 +4470,17 @@ GuestNativeRuntime::GuestNativeRuntime()
       "wmemmove",     "wmemset",
       "__cxa_thread_atexit_impl", "btowc", "chdir", "fchmod",
       "copy_file_range",
-      "fchmodat", "fdopendir", "fputwc", "fseeko", "ftello",
+      "fchmodat", "fchmodat2", "fchownat", "fdopendir", "fputwc", "fseeko",
+      "ftello",
       "fstatfs", "fstatfs64",
       "fsync", "fdatasync", "futimens", "futimes", "futimesat", "sync",
       "fallocate", "posix_fallocate", "posix_fadvise", "readahead",
+      "close_range",
       "getwc", "isatty", "iswalpha_l", "iswblank_l", "iswcntrl_l",
       "iswdigit_l", "iswprint_l", "iswpunct_l", "iswspace_l",
-      "iswupper_l", "iswxdigit_l", "link", "localeconv", "pathconf",
+      "iswupper_l", "iswxdigit_l", "link", "linkat", "localeconv", "pathconf",
       "rename", "sendfile", "setlocale", "strcoll_l", "strtoll",
-      "strtoul", "strtoull", "strxfrm_l", "symlink", "towlower_l",
+      "strtoul", "strtoull", "strxfrm_l", "symlink", "symlinkat", "towlower_l",
       "towupper_l", "truncate", "umask", "ungetwc", "utimensat", "wcscoll_l",
       "wcsxfrm_l", "wctob",
   };

@@ -480,4 +480,31 @@ bool GuestAddressSpace::CompareExchange(uintptr_t address, size_t size,
   return true;
 }
 
+bool GuestAddressSpace::CompareExchangePair(
+    uintptr_t address, size_t size, uint64_t expected_a, uint64_t expected_b,
+    uint64_t desired_a, uint64_t desired_b, uint64_t* previous_a,
+    uint64_t* previous_b) {
+  if (previous_a == nullptr || previous_b == nullptr ||
+      (size != 4 && size != 8)) {
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (!IsReadableLocked(address, size * 2) ||
+      !IsWritableLocked(address, size * 2)) {
+    return false;
+  }
+  uint64_t old_a = 0;
+  uint64_t old_b = 0;
+  std::memcpy(&old_a, reinterpret_cast<const void*>(address), size);
+  std::memcpy(&old_b, reinterpret_cast<const void*>(address + size), size);
+  *previous_a = old_a;
+  *previous_b = old_b;
+  if (old_a != expected_a || old_b != expected_b) return true;
+  ++memory_epoch_;
+  std::memcpy(reinterpret_cast<void*>(address), &desired_a, size);
+  std::memcpy(reinterpret_cast<void*>(address + size), &desired_b, size);
+  TouchCodeLocked(address, size * 2);
+  return true;
+}
+
 }  // namespace dexvm::nativevm

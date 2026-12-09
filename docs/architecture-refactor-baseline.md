@@ -134,7 +134,7 @@
 | `core/builtins_reflect.cc` | 3,904 | 反射、泛型、注解、代理、Unsafe 邻接语义 | 注解解析、代理缓存和诊断日志混在同一大文件 |
 | `core/builtins_io.cc` | 3,751 | Java IO、网络、文件、pipe、反射邻接实现 | I/O 域边界过宽 |
 | `core/framework_view.cc` | 3,646 | View/ViewGroup、监听器、焦点、输入回灌、侧表 | 大量全局 `VObject*` 容器和 UI 输入派发耦合到 VM core |
-| `nativevm/a64_cpu.cc` | 3,635 | AArch64 指令实现与内存访问邻接逻辑 | 指令族集中，现场诊断与核心执行混杂 |
+| `nativevm/a64_cpu*.cc` | 按模块拆分 | AArch64 state、解释执行、SIMD、memory、JIT 和 fault trampoline | 核心分发限制在 1,000 行内，JIT/FP/atomic 独立模块 |
 | `framework/render.cc` | 3,514 | 测量、布局、遍历、Canvas、字面渲染、诊断 dump | 通过手写前置声明穿透 `core/` 内部符号 |
 | `jni/runtime_contract.cpp` | 1,206 | JNI 注册、会话、宿主桥、TLS、字体、输入队列、测试编排 | 加上两个 `.inc` 后单编译单元约 4,990 行 |
 | `UiBridgeMaterializer.java` | 2,513 | envelope 应用、树构建、属性绑定、控件交互、overlay、媒体、patch | 典型上帝类；`applyProps` 约 515 行 |

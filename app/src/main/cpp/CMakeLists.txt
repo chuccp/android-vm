@@ -125,6 +125,10 @@ add_library(dexvm_nativevm STATIC
   nativevm/guest_address_space.cc
   nativevm/elf_image.cc
   nativevm/a64_cpu.cc
+  nativevm/a64_cpu_fp.cc
+  nativevm/a64_cpu_jit.cc
+  nativevm/a64_cpu_state.cc
+  nativevm/a64_cpu_vector.cc
   nativevm/a64_cpu_memory.cc
   nativevm/a64_crypto.cc
   nativevm/guest_futex.cc

@@ -532,6 +532,31 @@ GuestSyscallResult GuestSyscallDispatcher::EpollWait(uint64_t epoll_fd,
   return GuestSyscallResult::Ok(static_cast<uint64_t>(written));
 }
 
+GuestSyscallResult GuestSyscallDispatcher::EpollPwait2(
+    uint64_t epoll_fd, uint64_t events, int max_events, uint64_t timeout,
+    uint64_t sigmask) {
+  if (sigmask != 0) return GuestSyscallResult::Error(ENOTSUP);
+  int timeout_ms = -1;
+  if (timeout != 0) {
+    uint64_t seconds = 0;
+    uint64_t nanoseconds = 0;
+    if (!address_space_.ReadU64(timeout, &seconds) ||
+        !address_space_.ReadU64(timeout + 8, &nanoseconds) ||
+        nanoseconds >= 1000000000ULL) {
+      return GuestSyscallResult::Error(EINVAL);
+    }
+    if (seconds > static_cast<uint64_t>(INT_MAX / 1000)) {
+      timeout_ms = INT_MAX;
+    } else {
+      const uint64_t milliseconds =
+          seconds * 1000 + (nanoseconds + 999999ULL) / 1000000ULL;
+      timeout_ms =
+          static_cast<int>(std::min<uint64_t>(milliseconds, INT_MAX));
+    }
+  }
+  return EpollWait(epoll_fd, events, max_events, timeout_ms);
+}
+
 GuestSyscallResult GuestSyscallDispatcher::EventFd(uint64_t initial_value,
                                                    int flags) {
   if (initial_value > 0xfffffffffffffffeull ||
