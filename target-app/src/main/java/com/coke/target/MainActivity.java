@@ -158,7 +158,13 @@ public final class MainActivity extends FragmentActivity {
             portable.setPadding(48, 48, 48, 48);
             setContentView(portable);
         }
-        HostExternalClassProbe.run();
+        View hostOnlyProbe = HostExternalClassProbe.create(this);
+        android.view.ViewGroup hostOnlyOuter =
+                (android.view.ViewGroup) findViewById(R.id.runtime_panel_slot);
+        if (hostOnlyProbe != null && hostOnlyOuter != null) {
+            hostOnlyOuter.addView(hostOnlyProbe,
+                    new android.view.ViewGroup.LayoutParams(320, 72));
+        }
         TextureView externalSurfaceProbe = new TextureView(this);
         externalSurfaceProbe.setAlpha(0.01f);
         android.view.ViewGroup probeContainer =

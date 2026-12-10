@@ -1,10 +1,13 @@
 package com.coke.target;
 
+import android.content.Context;
 import android.util.Log;
+import android.view.View;
+import android.view.ViewGroup;
 
-import java.lang.reflect.Method;
+import java.lang.reflect.Constructor;
 
-/** Guest-side caller that never defines or links the host-only View class. */
+/** Loads a View class provided only by the host APK overlay dex. */
 public final class HostExternalClassProbe {
     private static final String HOST_VIEW_CLASS =
             "com.dexvm.host.external.HostOnlyProbeView";
@@ -12,19 +15,28 @@ public final class HostExternalClassProbe {
     private HostExternalClassProbe() {
     }
 
-    public static String run() {
+    public static View create(Context context) {
         try {
-            Class<?> bridge = Class.forName("android.view.VmHostClass");
-            Method probe = bridge.getDeclaredMethod(
-                    "probeHostViewClass", String.class);
-            String result = String.valueOf(probe.invoke(null, HOST_VIEW_CLASS));
-            Log.i("DexVmHostExternalClass", result);
-            return result;
+            Class<?> type = Class.forName(HOST_VIEW_CLASS);
+            Constructor<?> constructor = type.getDeclaredConstructor(Context.class);
+            View view = (View) constructor.newInstance(context);
+            String result = String.valueOf(type.getMethod("probeHostViewMethod").invoke(view));
+            Log.i("DexVmHostExternalClass", "linked:" + result);
+            view.setOnClickListener(clicked -> {
+                try {
+                    String click = String.valueOf(
+                            type.getMethod("probeHostViewMethod").invoke(clicked));
+                    Log.i("DexVmHostExternalClass", "click:" + click);
+                } catch (Throwable error) {
+                    Log.i("DexVmHostExternalClass", "click-error:" + error);
+                }
+            });
+            return view;
         } catch (Throwable error) {
-            String result = "guest-error:" + error.getClass().getName()
+            String result = "load-error:" + error.getClass().getName()
                     + ":" + String.valueOf(error.getMessage());
             Log.i("DexVmHostExternalClass", result);
-            return result;
+            return null;
         }
     }
 }

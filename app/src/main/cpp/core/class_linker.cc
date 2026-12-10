@@ -181,6 +181,13 @@ void ClassLinker::AddAppDexFile(dex::DexFile* dex) {
   GetOrCreateDexCache(dex);
 }
 
+void ClassLinker::AddClassOverlayDexFile(
+    dex::DexFile* dex, std::vector<std::string> descriptor_prefixes) {
+  if (dex == nullptr) return;
+  class_overlays_.push_back(ClassOverlay{dex, std::move(descriptor_prefixes)});
+  GetOrCreateDexCache(dex);
+}
+
 DexCache* ClassLinker::GetOrCreateDexCache(dex::DexFile* dex) {
   auto it = dex_caches_.find(dex);
   if (it != dex_caches_.end()) return it->second.get();
@@ -436,6 +443,26 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
     // 递归找元素类
     VClass* elem = FindClassImpl(state, loader, std::string_view(desc).substr(1));
     return elem == nullptr ? nullptr : FindArrayClass(elem);
+  }
+  // 2.5 Explicit host-app class overlay. The host APK's complete dex is never
+  // attached to the boot loader; only descriptors under approved prefixes are
+  // visible to the internal Guest app.
+  for (const ClassOverlay& overlay : class_overlays_) {
+    bool allowed = false;
+    for (const std::string& prefix : overlay.prefixes) {
+      if (desc.rfind(prefix, 0) == 0) {
+        allowed = true;
+        break;
+      }
+    }
+    if (!allowed) continue;
+    int idx = overlay.dex->FindClassDefIndexByDescriptor(desc);
+    if (idx < 0) continue;
+    if (VClass* k = DefineClassImpl(state, overlay.dex,
+                                    static_cast<uint32_t>(idx), nullptr)) {
+      return k;
+    }
+    if (state != nullptr && state->HasPendingException()) return nullptr;
   }
   // 3. 双亲委派：boot（bootstrap）优先。任意 loader（含壳 DexClassLoader）
   // 解析 java.* / 基础类时必须先查 boot 链，不能落到 guest loadClass 回落

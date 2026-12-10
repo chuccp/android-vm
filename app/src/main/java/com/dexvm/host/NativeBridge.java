@@ -10,6 +10,10 @@ public final class NativeBridge {
 
     public static native String nativeVmVersion();
 
+    /** Host APK used only as a prefix-filtered Guest class overlay. */
+    public static native void nativeSetHostClassSource(
+            String apkPath, String descriptorPrefix);
+
     // ---- 字体桥 worker 通道（guest fiber 不直接调宿主 JNI；见 FontBridge）----
     /** 阻塞取下一条字体请求（无请求休眠）；返回请求 id，0=退出。 */
     public static native long nativeFontNextRequest();
@@ -28,13 +32,6 @@ public final class NativeBridge {
 
     public static native void nativeFontComplete(long id, long handle, float width,
                                                  int[] metrics, boolean metricsOk);
-
-    // ---- Host-class worker（VM 只持有类名和结果，类/对象属于宿主 ART）----
-    public static native long nativeHostClassNextRequest();
-
-    public static native String nativeHostClassRequestName(long id);
-
-    public static native void nativeHostClassComplete(long id, String result);
 
     // ---- Skia path worker（guest Path.op/drawPath -> 宿主真 Skia）----
     public static native long nativeSkiaPathNextRequest();

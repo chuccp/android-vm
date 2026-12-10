@@ -59,7 +59,6 @@
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/gc.h"
-#include "core/host_class_bridge.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
 #include "core/notification_bridge.h"
@@ -102,6 +101,19 @@ bool TakeGuestLayoutRequest(VMState& state);
 namespace {
 
 constexpr const char* kClassName = "com/dexvm/host/NativeBridge";
+std::mutex g_host_class_mu;
+std::string g_host_class_source;
+std::string g_host_class_prefix;
+
+std::string HostClassSourceSnapshot() {
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  return g_host_class_source;
+}
+
+std::string HostClassPrefixSnapshot() {
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  return g_host_class_prefix;
+}
 
 void ProgressAppend(const std::string& line) {
   dexvm::diagnostics::AppendProgress(line);
@@ -511,6 +523,31 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
       owned_dex.push_back(std::move(dex));
     }
     if (result.rfind("FAIL", 0) == 0) break;
+
+    // Controlled class overlay: the host APK may define a small set of View
+    // classes that the Guest VM links and executes itself. No host ART object
+    // is shared; only class definitions from the host app dex are added.
+    const std::string host_class_source = HostClassSourceSnapshot();
+    if (!host_class_source.empty()) {
+      std::string host_error;
+      auto host_session = dexvm::apk::Session::Open(host_class_source, &host_error);
+      if (host_session != nullptr) {
+        int added = 0;
+        for (const auto& blob : host_session->dex_blobs()) {
+          auto dex = dexvm::dex::DexFile::Open(
+              blob.bytes.data(), blob.bytes.size(), &host_error);
+          if (dex == nullptr) continue;
+          linker.AddClassOverlayDexFile(
+              dex.get(), {HostClassPrefixSnapshot()});
+          owned_dex.push_back(std::move(dex));
+          added++;
+        }
+        sessions.push_back(std::move(host_session));
+        ProgressAppend("host class overlay dexes=" + std::to_string(added));
+      } else {
+        ProgressAppend("host class overlay skipped: " + host_error);
+      }
+    }
     // 渲染管线必须在 boot dex 装载后登记：lib 侧 widget（如 FrameLayout）此时
     // 才 Findable，onMeasure/onLayout 覆盖才能落到 lib 类上（早登记 = 覆盖缺失）。
     dexvm::framework::RegisterRenderPipeline(&linker);  // M4.2：measure/layout/draw 面
@@ -919,29 +956,6 @@ void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat widt
   dexvm::runtime::HostFontComplete(static_cast<uint64_t>(id), handle, width, out, ok);
 }
 
-// ---- 宿主外部类 worker 通道（Java->native 队列；类执行在宿主 ART）----
-jlong NativeHostClassNextRequest(JNIEnv*, jclass) {
-  return static_cast<jlong>(dexvm::runtime::HostClassNextRequest());
-}
-
-jstring NativeHostClassRequestName(JNIEnv* env, jclass, jlong id) {
-  std::string name =
-      dexvm::runtime::HostClassRequestName(static_cast<uint64_t>(id));
-  return env->functions->NewStringUTF(env, name.c_str());
-}
-
-void NativeHostClassComplete(JNIEnv* env, jclass, jlong id, jstring result) {
-  std::string value;
-  if (result != nullptr) {
-    const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
-    if (chars != nullptr) {
-      value = chars;
-      env->functions->ReleaseStringUTFChars(env, result, chars);
-    }
-  }
-  dexvm::runtime::HostClassComplete(static_cast<uint64_t>(id), value);
-}
-
 // ---- AOSP starting window（首帧前预览层）----
 // VM 侧按 activity 主题解析 windowBackground（framework ResolveStartingWindowTheme），
 // 宿主仅按协议显示：u32 bgColor / u32 gravity / u32 bitmapLen / bitmap bytes。
@@ -1169,8 +1183,34 @@ jstring NativeRunExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstring apk
   return env->functions->NewStringUTF(env, report.c_str());
 }
 
+void NativeSetHostClassSource(JNIEnv* env, jclass, jstring path,
+                              jstring descriptor_prefix) {
+  std::string value;
+  std::string prefix;
+  if (path != nullptr) {
+    const char* chars = env->functions->GetStringUTFChars(env, path, nullptr);
+    if (chars != nullptr) {
+      value = chars;
+      env->functions->ReleaseStringUTFChars(env, path, chars);
+    }
+  }
+  if (descriptor_prefix != nullptr) {
+    const char* chars = env->functions->GetStringUTFChars(
+        env, descriptor_prefix, nullptr);
+    if (chars != nullptr) {
+      prefix = chars;
+      env->functions->ReleaseStringUTFChars(env, descriptor_prefix, chars);
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  g_host_class_source = std::move(value);
+  g_host_class_prefix = std::move(prefix);
+}
+
 const JNINativeMethod kMethods[] = {
     {"nativeVmVersion", "()Ljava/lang/String;", reinterpret_cast<void*>(NativeVmVersion)},
+    {"nativeSetHostClassSource", "(Ljava/lang/String;Ljava/lang/String;)V",
+     reinterpret_cast<void*>(NativeSetHostClassSource)},
     {"nativeGetRunProgress", "()Ljava/lang/String;",
      reinterpret_cast<void*>(NativeGetRunProgress)},
     {"nativeClearRunProgress", "()V", reinterpret_cast<void*>(NativeClearRunProgress)},
@@ -1205,11 +1245,6 @@ const JNINativeMethod kMethods[] = {
     {"nativeFontString", "(J)Ljava/lang/String;", reinterpret_cast<void*>(NativeFontString)},
     {"nativeFontText", "(J)Ljava/lang/String;", reinterpret_cast<void*>(NativeFontText)},
     {"nativeFontComplete", "(JJF[IZ)V", reinterpret_cast<void*>(NativeFontComplete)},
-    {"nativeHostClassNextRequest", "()J", reinterpret_cast<void*>(NativeHostClassNextRequest)},
-    {"nativeHostClassRequestName", "(J)Ljava/lang/String;",
-     reinterpret_cast<void*>(NativeHostClassRequestName)},
-    {"nativeHostClassComplete", "(JLjava/lang/String;)V",
-     reinterpret_cast<void*>(NativeHostClassComplete)},
     {"nativeSkiaPathNextRequest", "()J",
      reinterpret_cast<void*>(NativeSkiaPathNextRequest)},
     {"nativeSkiaPathRequest", "(J)[B",

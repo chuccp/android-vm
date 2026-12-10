@@ -44,6 +44,10 @@ class ClassLinker {
   // M1 兼容入口：boot（runtime-libs + 内置类）与 app（默认 loader）DexFile
   void AddBootDexFile(dex::DexFile* dex);
   void AddAppDexFile(dex::DexFile* dex);
+  // Host-app class overlay: only descriptors matching an approved prefix are
+  // visible to Guest class lookup.
+  void AddClassOverlayDexFile(dex::DexFile* dex,
+                              std::vector<std::string> descriptor_prefixes);
 
   // 查找/定义（M2 真实 loader 面，docs 03 章 11.1 / 12 章 22.1）
   VClass* FindClass(std::string_view descriptor);  // = FindClass(nullptr, desc)：boot→app
@@ -137,6 +141,12 @@ class ClassLinker {
   // 无数据竞争。半初始化静态面不可观察（VarHandle$AccessMode 查表失败根因）。
   std::unordered_map<VClass*, void*> clinit_owners_;
   std::unordered_map<VClass*, std::vector<void*>> clinit_waiters_;
+
+  struct ClassOverlay {
+    dex::DexFile* dex = nullptr;
+    std::vector<std::string> prefixes;
+  };
+  std::vector<ClassOverlay> class_overlays_;
 };
 
 }  // namespace dexvm::runtime
