@@ -529,6 +529,7 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     // is shared; only class definitions from the host app dex are added.
     const std::string host_class_source = HostClassSourceSnapshot();
     if (!host_class_source.empty()) {
+      ProgressAppend("host class overlay source=" + host_class_source);
       std::string host_error;
       auto host_session = dexvm::apk::Session::Open(host_class_source, &host_error);
       if (host_session != nullptr) {

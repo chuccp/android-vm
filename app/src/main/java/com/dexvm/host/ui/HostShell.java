@@ -36,8 +36,6 @@ final class HostShell {
 
         void onBackRequested();
 
-        void toggleLog();
-
         boolean canResizeSurface();
 
         void onFirstFrame();
@@ -52,16 +50,12 @@ final class HostShell {
     final GridView appGrid;
     final TextView runTitleView;
     final TextView runStatusView;
-    final TextView runLogView;
-    final ScrollView runLogScroll;
     final FrameLayout guestSlot;
     final View runningHeaderView;
     final LinearLayout guestActionBar;
     final TextView guestActionTitle;
     final FrameLayout guestCardView;
     final FrameLayout.LayoutParams guestCardLayoutParams;
-    final FrameLayout logCardView;
-    final TextView logToggleView;
     final LinearLayout guestFloatingLog;
     final TextView guestFloatingLogTitle;
     final TextView guestFloatingLogToggle;
@@ -90,27 +84,31 @@ final class HostShell {
         runningView = running.view;
         runTitleView = running.title;
         runStatusView = running.status;
-        runLogView = running.log;
-        runLogScroll = running.logScroll;
         guestSlot = running.guestSlot;
         runningHeaderView = running.header;
         guestActionBar = running.actionBar;
         guestActionTitle = running.actionTitle;
         guestCardView = running.guestCard;
         guestCardLayoutParams = running.guestCardParams;
-        logCardView = running.logCard;
-        logToggleView = running.logToggle;
-        guestFloatingLog = running.floatingLog;
-        guestFloatingLogTitle = running.floatingTitle;
-        guestFloatingLogToggle = running.floatingToggle;
-        guestFloatingLogText = running.floatingText;
-        guestFloatingLogScroll = running.floatingScroll;
         activityLoadingView = running.loading;
         surfaceHost = running.surfaceHost;
+
+        FloatingLog floating = buildFloatingLog();
+        guestFloatingLog = floating.view;
+        guestFloatingLogTitle = floating.title;
+        guestFloatingLogToggle = floating.toggle;
+        guestFloatingLogText = floating.text;
+        guestFloatingLogScroll = floating.scroll;
 
         runningView.setVisibility(View.GONE);
         root.addView(desktopView);
         root.addView(runningView);
+        FrameLayout.LayoutParams floatingParams = new FrameLayout.LayoutParams(
+                HostTheme.dp(activity, 48), HostTheme.dp(activity, 48));
+        floatingParams.setMargins(0, 0, HostTheme.dp(activity, 16),
+                HostTheme.dp(activity, 16));
+        floatingParams.gravity = Gravity.BOTTOM | Gravity.END;
+        root.addView(guestFloatingLog, floatingParams);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             HostServiceSnapshot.updateWindowInsets(insets);
             view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
@@ -253,12 +251,6 @@ final class HostShell {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView status = text("", 11, HostTheme.ACCENT);
         header.addView(status);
-        TextView logToggle = text("画面", 11, HostTheme.ACCENT);
-        logToggle.setPadding(HostTheme.dp(activity, 10), HostTheme.dp(activity, 6),
-                HostTheme.dp(activity, 4), HostTheme.dp(activity, 6));
-        logToggle.setVisibility(View.GONE);
-        logToggle.setOnClickListener(view -> delegate.toggleLog());
-        header.addView(logToggle);
         column.addView(header, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -312,23 +304,6 @@ final class HostShell {
                     }
                 });
 
-        FrameLayout logCard = new FrameLayout(activity);
-        logCard.setBackground(HostTheme.card(activity, HostTheme.DIAG_BG, 18));
-        FrameLayout.LayoutParams logParams = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        logParams.setMargins(HostTheme.dp(activity, 12), 0,
-                HostTheme.dp(activity, 12), HostTheme.dp(activity, 10));
-        content.addView(logCard, logParams);
-        ScrollView logScroll = new ScrollView(activity);
-        logCard.addView(logScroll);
-        TextView log = text("", 10, HostTheme.DIAG_TEXT);
-        log.setTypeface(Typeface.MONOSPACE);
-        log.setLineSpacing(0f, 1.3f);
-        log.setPadding(HostTheme.dp(activity, 14), HostTheme.dp(activity, 12),
-                HostTheme.dp(activity, 14), HostTheme.dp(activity, 12));
-        log.setTextIsSelectable(true);
-        logScroll.addView(log);
-
         FrameLayout.LayoutParams actionParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, HostTheme.dp(activity, 75));
         actionParams.gravity = Gravity.TOP;
@@ -343,52 +318,48 @@ final class HostShell {
         loadingParams.topMargin = HostTheme.dp(activity, 75);
         content.addView(loading, loadingParams);
 
+        return new Running(column, title, status, guestSlot, header,
+                actionBar, actionTitle, guestCard, guestCardParams, loading, surface);
+    }
+
+    private FloatingLog buildFloatingLog() {
         LinearLayout floating = new LinearLayout(activity);
         floating.setOrientation(LinearLayout.VERTICAL);
         floating.setBackground(HostTheme.card(activity, 0xF2071C24, 24));
         floating.setGravity(Gravity.CENTER);
         floating.setPadding(HostTheme.dp(activity, 4), 0, HostTheme.dp(activity, 4), 0);
-        floating.setVisibility(View.GONE);
-        LinearLayout floatingHeader = new LinearLayout(activity);
-        floatingHeader.setOrientation(LinearLayout.HORIZONTAL);
-        floatingHeader.setGravity(Gravity.CENTER_VERTICAL);
-        floatingHeader.setPadding(0, HostTheme.dp(activity, 6), 0, HostTheme.dp(activity, 6));
-        TextView floatingTitle = text("VM 运行日志", 12, 0xFFB7D8D0);
-        floatingTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        floatingTitle.setGravity(Gravity.CENTER);
-        floatingHeader.addView(floatingTitle, new LinearLayout.LayoutParams(
+        floating.setVisibility(View.VISIBLE);
+
+        LinearLayout header = new LinearLayout(activity);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(0, HostTheme.dp(activity, 6), 0, HostTheme.dp(activity, 6));
+        TextView title = text("VM 运行日志", 12, 0xFFB7D8D0);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        header.addView(title, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        TextView floatingToggle = text("收起", 12, 0xFFB7D8D0);
-        floatingToggle.setPadding(HostTheme.dp(activity, 12), HostTheme.dp(activity, 4),
+        TextView toggle = text("收起", 12, 0xFFB7D8D0);
+        toggle.setPadding(HostTheme.dp(activity, 12), HostTheme.dp(activity, 4),
                 HostTheme.dp(activity, 4), HostTheme.dp(activity, 4));
-        floatingToggle.setVisibility(View.GONE);
-        floatingHeader.addView(floatingToggle);
-        floatingHeader.setOnClickListener(view -> setFloatingLogExpanded(!guestFloatingLogExpanded));
-        floating.addView(floatingHeader, new LinearLayout.LayoutParams(
+        toggle.setVisibility(View.GONE);
+        header.addView(toggle);
+        header.setOnClickListener(view -> setFloatingLogExpanded(!guestFloatingLogExpanded));
+        floating.addView(header, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
-        ScrollView floatingScroll = new ScrollView(activity);
-        floatingScroll.setFillViewport(true);
-        floatingScroll.setVisibility(View.GONE);
-        TextView floatingText = text("", 10, HostTheme.DIAG_TEXT);
-        floatingText.setTypeface(Typeface.MONOSPACE);
-        floatingText.setTextIsSelectable(true);
-        floatingText.setLineSpacing(0f, 1.2f);
-        floatingScroll.addView(floatingText);
-        floating.addView(floatingScroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-        FrameLayout.LayoutParams floatingParams = new FrameLayout.LayoutParams(
-                HostTheme.dp(activity, 48), HostTheme.dp(activity, 48));
-        floatingParams.setMargins(0, 0, HostTheme.dp(activity, 16),
-                HostTheme.dp(activity, 16));
-        floatingParams.gravity = Gravity.BOTTOM | Gravity.END;
-        floating.setLayoutParams(floatingParams);
-        content.addView(floating);
 
-        return new Running(column, title, status, log, logScroll, guestSlot, header,
-                actionBar, actionTitle, guestCard, guestCardParams, logCard, logToggle,
-                floating, floatingTitle, floatingToggle, floatingText, floatingScroll,
-                loading, surface);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setFillViewport(true);
+        scroll.setVisibility(View.GONE);
+        TextView content = text("", 10, HostTheme.DIAG_TEXT);
+        content.setTypeface(Typeface.MONOSPACE);
+        content.setTextIsSelectable(true);
+        content.setLineSpacing(0f, 1.2f);
+        scroll.addView(content);
+        floating.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        return new FloatingLog(floating, title, toggle, content, scroll);
     }
 
     private TextView text(String value, float sizeSp, int color) {
@@ -401,12 +372,12 @@ final class HostShell {
 
     private record Desktop(View view, TextView appCount, GridView grid) {}
 
-    private record Running(View view, TextView title, TextView status, TextView log,
-                           ScrollView logScroll, FrameLayout guestSlot, View header,
-                           LinearLayout actionBar, TextView actionTitle, FrameLayout guestCard,
-                           FrameLayout.LayoutParams guestCardParams, FrameLayout logCard,
-                           TextView logToggle, LinearLayout floatingLog,
-                           TextView floatingTitle, TextView floatingToggle,
-                           TextView floatingText, ScrollView floatingScroll,
-                           TextView loading, GuestSurfaceHost surfaceHost) {}
+    private record FloatingLog(LinearLayout view, TextView title, TextView toggle,
+                               TextView text, ScrollView scroll) {}
+
+    private record Running(View view, TextView title, TextView status,
+                           FrameLayout guestSlot, View header, LinearLayout actionBar,
+                           TextView actionTitle, FrameLayout guestCard,
+                           FrameLayout.LayoutParams guestCardParams, TextView loading,
+                           GuestSurfaceHost surfaceHost) {}
 }

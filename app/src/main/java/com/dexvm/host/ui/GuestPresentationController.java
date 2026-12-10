@@ -31,6 +31,7 @@ final class GuestPresentationController {
     private boolean startingWindowApplied;
     private String progressText = "";
     private String errorText = "";
+    private String resultText = "";
 
     GuestPresentationController(Activity activity, HostShell shell, GuestSurfaceHost surfaceHost,
                                 BooleanSupplier running, BooleanSupplier sessionMode) {
@@ -48,7 +49,7 @@ final class GuestPresentationController {
     void clearRunText() {
         progressText = "";
         errorText = "";
-        shell.runLogView.setText("");
+        resultText = "";
         shell.resetFloatingLog();
     }
 
@@ -58,10 +59,12 @@ final class GuestPresentationController {
         shell.runTitleView.setText(title);
         shell.runStatusView.setText(status);
         shell.guestCardView.setVisibility(View.GONE);
-        shell.logCardView.setVisibility(View.VISIBLE);
-        shell.logToggleView.setVisibility(View.GONE);
-        shell.guestFloatingLog.setVisibility(View.GONE);
+        shell.guestFloatingLog.setVisibility(View.VISIBLE);
         shell.activityLoadingView.setVisibility(View.GONE);
+    }
+
+    void showDesktop() {
+        shell.guestFloatingLog.setVisibility(View.VISIBLE);
     }
 
     void showSplash(ApkEntry entry) {
@@ -71,9 +74,7 @@ final class GuestPresentationController {
         surfaceHost.showSurface(splash);
         startingWindowApplied = false;
         shell.guestCardView.setVisibility(View.VISIBLE);
-        shell.logCardView.setVisibility(View.GONE);
-        shell.logToggleView.setVisibility(View.VISIBLE);
-        shell.logToggleView.setText("日志");
+        shell.guestFloatingLog.setVisibility(View.VISIBLE);
     }
 
     void onProgressTick() {
@@ -114,34 +115,21 @@ final class GuestPresentationController {
         if (running.getAsBoolean() && sessionMode.getAsBoolean()) hideSystemBars();
     }
 
-    void showLogContent() {
-        shell.logCardView.setVisibility(View.VISIBLE);
+    void showStandaloneLog() {
         shell.guestCardView.setVisibility(View.GONE);
-        shell.guestFloatingLog.setVisibility(View.GONE);
+        shell.guestFloatingLog.setVisibility(View.VISIBLE);
         shell.activityLoadingView.setVisibility(View.GONE);
-        shell.logToggleView.setVisibility(surfaceHost.isAvailable() ? View.VISIBLE : View.GONE);
-        shell.logToggleView.setText("画面");
+        shell.setFloatingLogExpanded(true);
     }
 
     void showGuestContent() {
         if (!surfaceHost.isAvailable()) {
-            showLogContent();
+            showStandaloneLog();
             return;
         }
-        shell.logCardView.setVisibility(View.GONE);
         shell.guestCardView.setVisibility(View.VISIBLE);
         shell.guestFloatingLog.setVisibility(View.VISIBLE);
         shell.activityLoadingView.setVisibility(View.GONE);
-        shell.logToggleView.setVisibility(View.VISIBLE);
-        shell.logToggleView.setText("日志");
-    }
-
-    void toggleLog() {
-        if (shell.logCardView.getVisibility() == View.VISIBLE) {
-            showGuestContent();
-        } else {
-            showLogContent();
-        }
     }
 
     void appendError(String message) {
@@ -150,6 +138,11 @@ final class GuestPresentationController {
         if (!errorText.contains(line)) {
             errorText = errorText.isEmpty() ? line : errorText + "\n" + line;
         }
+        updateFloatingLog();
+    }
+
+    void appendResult(String result) {
+        resultText = result == null ? "" : result.trim();
         updateFloatingLog();
     }
 
@@ -200,15 +193,6 @@ final class GuestPresentationController {
             progressText = progress == null ? "" : progress;
             updateFloatingLog();
             updateActivityLoadingState(progressText);
-            if (progressText.equals(shell.runLogView.getText().toString())) return;
-            boolean atBottom = shell.runLogScroll.getChildCount() > 0
-                    && shell.runLogScroll.getScrollY() + shell.runLogScroll.getHeight()
-                    >= shell.runLogView.getHeight() - 24;
-            shell.runLogView.setText(progressText);
-            if (atBottom) {
-                shell.runLogScroll.post(() ->
-                        shell.runLogScroll.scrollTo(0, shell.runLogView.getBottom()));
-            }
         } catch (Throwable error) {
             appendError("进度读取失败: " + error);
         }
@@ -226,6 +210,9 @@ final class GuestPresentationController {
         String combined = errorText.isEmpty()
                 ? progressText
                 : errorText + (progressText.isEmpty() ? "" : "\n\n" + progressText);
+        if (!resultText.isEmpty()) {
+            combined += (combined.isEmpty() ? "" : "\n\n") + "== 结果 ==\n" + resultText;
+        }
         if (combined.equals(shell.guestFloatingLogText.getText().toString())) return;
         shell.guestFloatingLogText.setText(combined);
         String lower = combined.toLowerCase(Locale.ROOT);

@@ -12,7 +12,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.FrameLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -79,8 +78,6 @@ public class MainActivity extends Activity {
     // 运行页
     private View runningView;
     private TextView runStatusView;
-    private TextView runLogView;
-    private ScrollView runLogScroll;
     private FrameLayout guestSlot;
     private View runningHeaderView;
     private TextView guestActionTitle;
@@ -103,6 +100,10 @@ public class MainActivity extends Activity {
     private volatile boolean destroyed = false;
     private final Map<String, GuestAppTask> guestTasks = new LinkedHashMap<>();
     volatile GuestAppTask activeTask;
+    private final Runnable catalogChangeListener = () ->
+            handler.post(() -> {
+                if (!destroyed && hostShell != null) refreshApps();
+            });
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -130,7 +131,7 @@ public class MainActivity extends Activity {
                         running = true;
                         presentation.showRunning(title, status);
                         NativeBridge.nativeClearRunProgress();
-                        runLogView.setText("");
+                        presentation.clearRunText();
                         startProgressPoll();
                     }
 
@@ -176,6 +177,7 @@ public class MainActivity extends Activity {
             }
                 });
         refreshApps();
+        apkCatalog.addChangeListener(catalogChangeListener);
         if (savedInstanceState != null) {
             activeApkPath = savedInstanceState.getString(STATE_APK_PATH);
         }
@@ -194,6 +196,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (apkCatalog != null) apkCatalog.removeChangeListener(catalogChangeListener);
         HostApplication.from(this).sessionCoordinator().detach(sessionGateway);
         stopProgressPoll();
         stopSessionPoll();
@@ -279,11 +282,6 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void toggleLog() {
-                presentation.toggleLog();
-            }
-
-            @Override
             public boolean canResizeSurface() {
                 return running && sessionMode;
             }
@@ -303,8 +301,6 @@ public class MainActivity extends Activity {
         desktopView = hostShell.desktopView;
         runningView = hostShell.runningView;
         runStatusView = hostShell.runStatusView;
-        runLogView = hostShell.runLogView;
-        runLogScroll = hostShell.runLogScroll;
         guestSlot = hostShell.guestSlot;
         guestActionTitle = hostShell.guestActionTitle;
         guestCardView = hostShell.guestCardView;
@@ -316,6 +312,7 @@ public class MainActivity extends Activity {
         presentation.exitFullscreen();
         runningView.setVisibility(View.GONE);
         desktopView.setVisibility(View.VISIBLE);
+        presentation.showDesktop();
         refreshApps();
     }
 
@@ -439,7 +436,6 @@ public class MainActivity extends Activity {
         presentation.showRunning(label,
                 task.hasLiveProcess() ? "恢复中…" : "启动中…");
         if (guestActionTitle != null) guestActionTitle.setText(label);
-        runLogView.setText("");
         presentation.clearRunText();
         startProgressPoll();
         startSessionPoll();
@@ -497,9 +493,8 @@ public class MainActivity extends Activity {
         }
         sessionMode = true;
         sessionExitRequested = false;
-        presentation.enterFullscreen();
         running = true;
-        presentation.showRunning("恢复会话", "正在恢复画面…");
+        showDesktop();
         startProgressPoll();
         attachBridgeIfAvailable();
         startSessionPoll();
@@ -575,10 +570,10 @@ public class MainActivity extends Activity {
         if (!wasSession || surfaceHost == null || !surfaceHost.isAvailable()) {
             attachBridgeIfAvailable();
         }
-        runLogView.append("\n== 结果 ==\n" + result + "\n");
         if (!result.startsWith("OK")) {
             presentation.appendError(result);
         }
+        presentation.appendResult(result);
         if (wasSession && sessionExitRequested) {
             sessionMode = false;
             showDesktop();
@@ -587,11 +582,8 @@ public class MainActivity extends Activity {
         if (surfaceHost != null && surfaceHost.isAvailable()) {
             presentation.showGuestContent();
         } else {
-            presentation.showLogContent();
+            presentation.showStandaloneLog();
         }
-        final Runnable scroll = () ->
-                runLogScroll.scrollTo(0, runLogView.getBottom());
-        handler.post(scroll);
     }
 
     // ---- 常驻会话帧拉取（full 基线 + patch 增量；点击由 materializer 回灌）----

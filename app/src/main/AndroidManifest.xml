@@ -9,6 +9,10 @@
     <!-- 宿主通知桥（guest 通知 -> 宿主 NotificationManager 真通知下发） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <queries>
+        <package android:name="com.dexvm.host.viewpack" />
+    </queries>
+
     <application
         android:name=".HostApplication"
         android:label="DexVM Host"

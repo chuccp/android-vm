@@ -112,7 +112,7 @@ final class McpAppService {
         }
         boolean active = isActive(entry);
         if (active) stop(entry.apk.getName());
-        if (!entry.apk.delete()) {
+        if (!catalog.remove(entry)) {
             throw new IllegalStateException("failed to remove " + entry.apk.getName());
         }
         return McpVmGateway.packageJson(entry, active)

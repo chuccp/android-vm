@@ -30,6 +30,7 @@ public final class ApkCatalogController {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final List<ApkEntry> entries = new ArrayList<>();
     private boolean scanning;
+    private boolean refreshPending;
 
     public ApkCatalogController(Activity activity, ApkCatalog catalog) {
         this.activity = activity;
@@ -45,7 +46,10 @@ public final class ApkCatalogController {
     }
 
     public void refresh(ScanListener listener) {
-        if (scanning) return;
+        if (scanning) {
+            refreshPending = true;
+            return;
+        }
         scanning = true;
         new Thread(() -> {
             List<ApkEntry> scanned = catalog.scan();
@@ -54,6 +58,10 @@ public final class ApkCatalogController {
                 entries.addAll(scanned);
                 scanning = false;
                 listener.onScanned();
+                if (refreshPending) {
+                    refreshPending = false;
+                    refresh(listener);
+                }
             });
         }, "dexvm-app-scan").start();
     }
@@ -93,8 +101,11 @@ public final class ApkCatalogController {
                 .setMessage(entry.label + "\n从虚拟机中移除该 APK？")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("移除", (dialog, which) -> {
-                    entry.apk.delete();
-                    listener.onScanned();
+                    if (catalog.remove(entry)) {
+                        listener.onScanned();
+                    } else {
+                        Toast.makeText(activity, "移除失败", Toast.LENGTH_SHORT).show();
+                    }
                 })
                 .show();
     }

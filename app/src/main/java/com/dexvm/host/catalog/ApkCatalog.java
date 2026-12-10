@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /** Persisted APK catalog; writes are entered by the local MCP install tool. */
 public final class ApkCatalog {
@@ -26,6 +27,8 @@ public final class ApkCatalog {
     }
 
     private final Context context;
+    private final CopyOnWriteArrayList<Runnable> changeListeners =
+            new CopyOnWriteArrayList<>();
 
     public ApkCatalog(Context context) {
         this.context = context;
@@ -35,6 +38,14 @@ public final class ApkCatalog {
         File dir = new File(context.getFilesDir(), "apps");
         if (!dir.exists()) dir.mkdirs();
         return dir;
+    }
+
+    public void addChangeListener(Runnable listener) {
+        if (listener != null) changeListeners.addIfAbsent(listener);
+    }
+
+    public void removeChangeListener(Runnable listener) {
+        if (listener != null) changeListeners.remove(listener);
     }
 
     public List<ApkEntry> scan() {
@@ -83,6 +94,7 @@ public final class ApkCatalog {
                 Files.move(temporary, target.toPath(),
                         StandardCopyOption.REPLACE_EXISTING);
             }
+            notifyChanged();
             return new ImportResult(target, "已替换 " + target.getName());
         } catch (Throwable error) {
             return new ImportResult(null, "替换失败: " + error);
@@ -111,11 +123,18 @@ public final class ApkCatalog {
             byte[] buffer = new byte[64 * 1024];
             int count;
             while ((count = in.read(buffer)) > 0) out.write(buffer, 0, count);
-            return new ImportResult(output, "已导入 " + output.getName());
         } catch (Throwable t) {
             output.delete();
             return new ImportResult(null, "导入失败: " + t);
         }
+        notifyChanged();
+        return new ImportResult(output, "已导入 " + output.getName());
+    }
+
+    public boolean remove(ApkEntry entry) {
+        if (entry == null || entry.apk == null || !entry.apk.delete()) return false;
+        notifyChanged();
+        return true;
     }
 
     public ApkEntry entry(File apk) {
@@ -164,5 +183,15 @@ public final class ApkCatalog {
                     || packageName.equals(entry.processName)) return entry;
         }
         return null;
+    }
+
+    private void notifyChanged() {
+        for (Runnable listener : changeListeners) {
+            try {
+                listener.run();
+            } catch (Throwable ignored) {
+                // A detached UI must not fail an otherwise successful catalog write.
+            }
+        }
     }
 }
