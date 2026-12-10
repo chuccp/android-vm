@@ -131,6 +131,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         child.mParent = this;
         int count = mChildren.length;
         if (index < 0 || index > count) index = count;
+        attachLayoutAnimationParameters(child, params, index, count + 1);
         View[] children = new View[count + 1];
         System.arraycopy(mChildren, 0, children, 0, index);
         children[index] = child;
@@ -260,6 +261,27 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         invalidate();
     }
 
+    public void startViewTransition(View view) {
+        if (view != null && view.getParent() == this
+                && !mDisappearingChildren.contains(view)) {
+            mDisappearingChildren.add(view);
+        }
+    }
+
+    public void endViewTransition(View view) {
+        mDisappearingChildren.remove(view);
+        invalidate();
+    }
+
+    protected void debug(int depth) {
+        android.util.Log.d("ViewGroup",
+                "depth=" + depth + " class=" + getClass().getName()
+                        + " children=" + getChildCount());
+        for (View child : mChildren) {
+            if (child instanceof ViewGroup) ((ViewGroup) child).debug(depth + 1);
+        }
+    }
+
     public void removeAllViews() {
         removeAllViewsInLayout();
     }
@@ -370,6 +392,16 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         }
     }
 
+    protected void dispatchFreezeSelfOnly(
+            android.util.SparseArray<android.os.Parcelable> container) {
+        super.dispatchSaveInstanceState(container);
+    }
+
+    protected void dispatchThawSelfOnly(
+            android.util.SparseArray<android.os.Parcelable> container) {
+        super.dispatchRestoreInstanceState(container);
+    }
+
     public void setOnHierarchyChangeListener(OnHierarchyChangeListener listener) {
         mOnHierarchyChangeListener = listener;
     }
@@ -441,6 +473,19 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         startLayoutAnimation();
     }
 
+    protected void attachLayoutAnimationParameters(View child, LayoutParams params,
+                                                  int index, int childrenCount) {
+        android.view.animation.LayoutAnimationController.AnimationParameters animationParams =
+                params.layoutAnimationParameters;
+        if (animationParams == null) {
+            animationParams =
+                    new android.view.animation.LayoutAnimationController.AnimationParameters();
+            params.layoutAnimationParameters = animationParams;
+        }
+        animationParams.count = childrenCount;
+        animationParams.index = index;
+    }
+
     public void setLayoutTransition(LayoutTransition transition) {
         mLayoutTransition = transition;
     }
@@ -455,6 +500,26 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
 
     public boolean onInterceptTouchEvent(MotionEvent ev) {
         return false;
+    }
+
+    public boolean onInterceptHoverEvent(MotionEvent event) {
+        return false;
+    }
+
+    @Override
+    public void propagateRequestedFrameRate(float frameRate, boolean propagate) {
+        super.propagateRequestedFrameRate(frameRate, propagate);
+        if (propagate) {
+            for (View child : mChildren) {
+                if (child != null) child.propagateRequestedFrameRate(frameRate, true);
+            }
+        }
+    }
+
+    @Override
+    public android.window.OnBackInvokedDispatcher findOnBackInvokedDispatcherForChild(
+            View child, View requester) {
+        return null;
     }
 
     @Override
@@ -1094,6 +1159,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
 
         public int width;
         public int height;
+        public LayoutAnimationController.AnimationParameters layoutAnimationParameters;
 
         public LayoutParams(Context c, AttributeSet attrs) {
             width = WRAP_CONTENT;

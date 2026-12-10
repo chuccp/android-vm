@@ -2236,6 +2236,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void setRequestedFrameRate(float frameRate) { mRequestedFrameRate = frameRate; }
     public float getRequestedFrameRate() { return mRequestedFrameRate; }
+    public void propagateRequestedFrameRate(float frameRate, boolean propagate) {
+        mRequestedFrameRate = frameRate;
+    }
 
     public boolean isInEditMode() { return false; }
     public boolean isHardwareAccelerated() { return true; }

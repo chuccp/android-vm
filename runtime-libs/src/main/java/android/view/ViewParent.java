@@ -32,6 +32,10 @@ public interface ViewParent {
     void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType);
     default void onDescendantInvalidated(View child, View target) {
     }
+    default android.window.OnBackInvokedDispatcher findOnBackInvokedDispatcherForChild(
+            View child, View requester) {
+        return null;
+    }
     boolean onNestedFling(View target, float velocityX, float velocityY, boolean consumed);
     boolean onNestedPreFling(View target, float velocityX, float velocityY);
     boolean onNestedPrePerformAccessibilityAction(View target, int action, Bundle args);

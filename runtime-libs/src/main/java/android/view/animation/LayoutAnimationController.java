@@ -12,6 +12,11 @@ public class LayoutAnimationController {
     public static final int ORDER_REVERSE = 1;
     public static final int ORDER_RANDOM = 2;
 
+    public static class AnimationParameters {
+        public int count;
+        public int index;
+    }
+
     private Animation mAnimation;
     private float mDelay = 0.5f;
     private int mOrder = ORDER_NORMAL;
