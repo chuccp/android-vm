@@ -36,6 +36,8 @@ Value HostServicesWindowManager(VMState& state, VObject* self,
 Value HostServicesAudioManager(VMState& state, VObject* self,
                                const Value* args, size_t n, bool* ok);
 void SyncHostViewId(VObject* view, int32_t id);
+void SyncHostViewMeasure(VObject* view, int32_t width_spec, int32_t height_spec);
+void SyncHostText(VObject* view, const std::string& text);
 Value HostViewRegistryFind(VMState& state, VObject* self,
                            const Value* args, size_t n, bool* ok);
 

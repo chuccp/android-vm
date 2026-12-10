@@ -425,6 +425,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return mLayoutParams;
     }
 
+    public ViewGroup.LayoutParams getGuestLayoutParams() {
+        return mLayoutParams;
+    }
+
     public void setLayoutParams(ViewGroup.LayoutParams params) {
         if (params == null) throw new NullPointerException("Layout parameters cannot be null");
         mLayoutParams = params;
@@ -460,6 +464,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public final void measure(int widthMeasureSpec, int heightMeasureSpec) {
         mLayoutRequested = false;
         onMeasure(widthMeasureSpec, heightMeasureSpec);
+        VmViewHost.measureHost(this, widthMeasureSpec, heightMeasureSpec);
         // AOSP PFLAG_LAYOUT_REQUIRED: a completed measure still requires the
         // matching layout pass even when this View's own bounds do not change.
         mLayoutRequired = true;

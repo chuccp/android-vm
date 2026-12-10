@@ -338,7 +338,16 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         return mChildren == null ? 0 : mChildren.length;
     }
 
+    public final int getGuestChildCount() {
+        return mChildren == null ? 0 : mChildren.length;
+    }
+
     public View getChildAt(int index) {
+        return mChildren != null && index >= 0 && index < mChildren.length
+                ? mChildren[index] : null;
+    }
+
+    public final View getGuestChildAt(int index) {
         return mChildren != null && index >= 0 && index < mChildren.length
                 ? mChildren[index] : null;
     }
@@ -972,7 +981,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
 
     public void measureChild(View child, int parentWidthMeasureSpec,
                              int parentHeightMeasureSpec) {
-        LayoutParams lp = child.getLayoutParams();
+        LayoutParams lp = child.getGuestLayoutParams();
         int childWidthMeasureSpec = getChildMeasureSpec(parentWidthMeasureSpec,
                 getPaddingLeft() + getPaddingRight(), lp.width);
         int childHeightMeasureSpec = getChildMeasureSpec(parentHeightMeasureSpec,
@@ -982,7 +991,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
 
     public void measureChildWithMargins(View child, int parentWidthMeasureSpec, int widthUsed,
                                         int parentHeightMeasureSpec, int heightUsed) {
-        MarginLayoutParams lp = (MarginLayoutParams) child.getLayoutParams();
+        MarginLayoutParams lp = (MarginLayoutParams) child.getGuestLayoutParams();
         int childWidthMeasureSpec = getChildMeasureSpec(parentWidthMeasureSpec,
                 getPaddingLeft() + getPaddingRight() + lp.leftMargin + lp.rightMargin + widthUsed,
                 lp.width);

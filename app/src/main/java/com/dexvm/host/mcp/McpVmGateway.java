@@ -318,7 +318,7 @@ final class McpVmGateway {
             for (SceneDecoder.Node child : scene.childrenOf(node.objectId())) {
                 if (included.containsKey(child.objectId())) children.put(child.objectId());
             }
-            array.put(SceneUiQuery.nodeJson(node, children));
+            array.put(SceneUiQuery.nodeJson(node, children, scene));
         }
         String activePackage = activity.mcpActivePackageName();
         JSONObject result = new JSONObject()
@@ -448,7 +448,7 @@ final class McpVmGateway {
             for (SceneDecoder.Node child : scene.childrenOf(node.objectId())) {
                 if (ids.contains(child.objectId())) children.put(child.objectId());
             }
-            results.put(SceneUiQuery.nodeJson(node, children));
+            results.put(SceneUiQuery.nodeJson(node, children, scene));
         }
         return new JSONObject()
                 .put("match_count", matches.size())

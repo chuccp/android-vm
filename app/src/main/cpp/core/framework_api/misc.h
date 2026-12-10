@@ -12,6 +12,9 @@ Value WindowSetContentView(VMState& state, VObject* self, const Value* args, siz
 // 资源布局膨胀面（core/framework_inflate.cc）：setContentView(int)/
 // findViewById(int)/addContentView(View, LayoutParams)。
 Value ActSetContentViewInt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+bool ResolveGuestStringResource(
+    VMState& state, VObject* context, int32_t resource_id,
+    std::string* out);
 // Window.setContentView(int)（Dialog/无 owner 窗口）：返回 inflate 出的内容根。
 VObject* InflateWindowContentView(VMState& state, VObject* window, uint32_t res_id, bool* ok);
 // addContentView 覆盖层登记（首帧管线 traversal 后按窗口原点重排）

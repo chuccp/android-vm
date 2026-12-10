@@ -62,6 +62,8 @@ public final class HostUiBridge {
     private static final Map<Long, Object> OBJECTS = new ConcurrentHashMap<>();
     private static final Map<Object, Long> OBJECT_HANDLES =
             Collections.synchronizedMap(new IdentityHashMap<>());
+    private static final Map<android.widget.Toolbar, android.widget.TextView[]>
+            TOOLBAR_TEXT = Collections.synchronizedMap(new IdentityHashMap<>());
     // Host calls include blocking platform APIs such as ServerSocket.accept().
     // A single worker would leave every later View/reflection call queued behind
     // one indefinitely blocking probe, which deadlocks Guest lifecycle threads.
@@ -173,6 +175,12 @@ public final class HostUiBridge {
         if (view != null) return view;
         Object object = OBJECTS.get(handle);
         return object instanceof View ? (View) object : null;
+    }
+
+    public static long handleForObject(Object value) {
+        if (value == null) return 0;
+        Long handle = OBJECT_HANDLES.get(value);
+        return handle == null ? 0 : handle;
     }
 
     public static void setViewId(long handle, int id) throws Exception {
@@ -369,6 +377,30 @@ public final class HostUiBridge {
             String fallback = mediaPlayerFallback(methodName);
             if (fallback != null) return fallback;
         }
+        if (target instanceof android.widget.Toolbar) {
+            android.widget.Toolbar toolbar = (android.widget.Toolbar) target;
+            Object[] decoded = decodeArguments(types, encodedArgs);
+            if ("setTitle".equals(methodName) && types.length == 1
+                    && types[0] == CharSequence.class) {
+                toolbar.setTitle((CharSequence) decoded[0]);
+                toolbar.setTitleTextColor(0xFF0E3731);
+                toolbarText(toolbar)[0].setText((CharSequence) decoded[0]);
+                return "n:";
+            }
+            if ("setSubtitle".equals(methodName) && types.length == 1
+                    && types[0] == CharSequence.class) {
+                toolbar.setSubtitle((CharSequence) decoded[0]);
+                toolbar.setSubtitleTextColor(0xFF50635F);
+                toolbarText(toolbar)[1].setText((CharSequence) decoded[0]);
+                return "n:";
+            }
+            if ("setNavigationIcon".equals(methodName) && types.length == 1
+                    && types[0] == int.class) {
+                toolbar.setNavigationIcon(
+                        android.R.drawable.ic_menu_sort_by_size);
+                return "n:";
+            }
+        }
         if (target instanceof android.widget.VideoView) {
             switch (methodName) {
                 case "setVideoPath":
@@ -546,6 +578,42 @@ public final class HostUiBridge {
                 return "z:false";
             default:
                 return null;
+        }
+    }
+
+    private static android.widget.TextView[] toolbarText(
+            android.widget.Toolbar toolbar) {
+        synchronized (TOOLBAR_TEXT) {
+            android.widget.TextView[] existing = TOOLBAR_TEXT.get(toolbar);
+            if (existing != null) return existing;
+            android.widget.LinearLayout column =
+                    new android.widget.LinearLayout(sActivity);
+            column.setOrientation(android.widget.LinearLayout.VERTICAL);
+            column.setPadding(144, 4, 80, 4);
+            column.setClickable(false);
+            column.setFocusable(false);
+            android.widget.TextView title = new android.widget.TextView(sActivity);
+            title.setTextSize(20f);
+            title.setTextColor(0xFF0E3731);
+            title.setSingleLine(true);
+            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            android.widget.TextView subtitle = new android.widget.TextView(sActivity);
+            subtitle.setTextSize(14f);
+            subtitle.setTextColor(0xFF50635F);
+            subtitle.setSingleLine(true);
+            subtitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            column.addView(title, new android.widget.LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+            column.addView(subtitle, new android.widget.LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+            toolbar.addView(column, new android.widget.Toolbar.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            android.widget.TextView[] created = {title, subtitle};
+            TOOLBAR_TEXT.put(toolbar, created);
+            return created;
         }
     }
 

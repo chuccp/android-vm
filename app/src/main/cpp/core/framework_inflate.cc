@@ -1225,6 +1225,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
                           reinterpret_cast<ObjHeader*>(
                               ctx.state.linker->AllocString(Utf8ToUtf16(s))));
             }
+            dexvm::runtime::SyncHostText(view, s);
           }
         } else if (name == "textSize") {
           float px = 0;
@@ -1642,6 +1643,17 @@ std::vector<VObject*> AddedContentViews(VMState& state, VObject* activity) {
 }
 
 // ---- intrinsic 落点 ----
+
+bool ResolveGuestStringResource(VMState& state, VObject* context,
+                                int32_t resource_id, std::string* out) {
+  if (out == nullptr || resource_id == 0) return false;
+  InflateContext ctx{state, context, ResolveApkPath(state.linker, context), {}};
+  if (ctx.apk_path.empty()) return false;
+  apk::XmlResAttr value;
+  value.value_type = kValueReference;
+  value.value_data = static_cast<uint32_t>(resource_id);
+  return ResolveStringValue(ctx, value, out);
+}
 
 // Activity.setContentView(int)：资源布局 -> guest View 树 -> mContentView。
 Value ActSetContentViewInt(VMState& state, VObject* self, const Value* args, size_t n,

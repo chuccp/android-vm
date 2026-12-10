@@ -37,6 +37,8 @@ public final class GuestSceneView extends FrameLayout {
     private final Map<Integer, List<SceneDecoder.Node>> children = new HashMap<>();
     private final Map<Integer, GuestSurfaceHostView> surfaceViews = new HashMap<>();
     private final Map<Integer, View> hostViewAttachments = new HashMap<>();
+    private final Map<Integer, View> hostViewRoots = new HashMap<>();
+    private final Map<View, Runnable> pendingPositions = new HashMap<>();
     private final List<SceneCanvasBand> renderBands = new ArrayList<>();
     private final List<SceneDecoder.Node> orderedNodes = new ArrayList<>();
     private final GuestAccessibilityBridge accessibility;
@@ -200,8 +202,13 @@ public final class GuestSceneView extends FrameLayout {
         nodesById.clear();
         children.clear();
         orderedNodes.clear();
-        for (View view : hostViewAttachments.values()) removeView(view);
+        for (View view : hostViewRoots.values()) removeView(view);
         hostViewAttachments.clear();
+        hostViewRoots.clear();
+        for (Map.Entry<View, Runnable> entry : pendingPositions.entrySet()) {
+            entry.getKey().removeCallbacks(entry.getValue());
+        }
+        pendingPositions.clear();
         hasFirstScene = false;
         if (editor != null) editor.setVisibility(GONE);
         closeResources();
@@ -334,7 +341,7 @@ public final class GuestSceneView extends FrameLayout {
             if ((current.flags & SceneDecoder.FLAG_VISIBLE) == 0) return 0f;
             alpha *= Math.max(0f, Math.min(1f, current.alpha));
             if (current.parentId == 0xFFFFFFFF) break;
-            current = node(current.parentId);
+            current = this.node(current.parentId);
         }
         return alpha;
     }
@@ -596,30 +603,79 @@ public final class GuestSceneView extends FrameLayout {
     private void syncHostViews() {
         if (frame == null) return;
         Map<Integer, SceneDecoder.Node> wanted = new HashMap<>();
+        Map<Integer, View> wantedViews = new HashMap<>();
         for (SceneDecoder.Node node : frame.nodes) {
             if (node.kind == SceneDecoder.NODE_HOST_VIEW && node.hostViewId != 0) {
                 wanted.put(node.objectId, node);
+                View view = HostUiBridge.hostView(node.hostViewId);
+                if (view != null) wantedViews.put(node.objectId, view);
             }
         }
         for (Integer id : new ArrayList<>(hostViewAttachments.keySet())) {
             if (wanted.containsKey(id)) continue;
             View view = hostViewAttachments.remove(id);
-            if (view != null) removeView(view);
+            hostViewRoots.remove(id);
+            if (view != null && view.getParent() == this) removeView(view);
         }
-        for (SceneDecoder.Node node : wanted.values()) {
-            View view = HostUiBridge.hostView(node.hostViewId);
+        hostViewRoots.clear();
+        for (SceneDecoder.Node node : frame.nodes) {
+            if (!wanted.containsKey(node.objectId)) continue;
+            View view = wantedViews.get(node.objectId);
             if (view == null) continue;
             View previous = hostViewAttachments.put(node.objectId, view);
-            if (previous != view && previous != null) removeView(previous);
-            if (view.getParent() instanceof ViewGroup) {
-                ((ViewGroup) view.getParent()).removeView(view);
+            if (previous != view && previous != null && previous.getParent() == this) {
+                removeView(previous);
             }
-            addView(view);
-            view.setVisibility((node.flags & SceneDecoder.FLAG_VISIBLE) != 0
+            View hostAncestor = nearestMountedHostAncestor(view, wantedViews);
+            if (hostAncestor == null) {
+                if (view.getParent() instanceof ViewGroup
+                        && view.getParent() != this) {
+                    ((ViewGroup) view.getParent()).removeView(view);
+                }
+                if (view.getParent() != this) addView(view);
+                hostViewRoots.put(node.objectId, view);
+                positionProxy(view, node);
+            }
+            view.setVisibility(effectivelyVisible(node)
                     ? VISIBLE : INVISIBLE);
             view.setAlpha(node.alpha);
-            positionProxy(view, node);
         }
+    }
+
+    private View nearestMountedHostAncestor(
+            View view, Map<Integer, View> wantedViews) {
+        android.view.ViewParent parent = view.getParent();
+        while (parent instanceof View) {
+            for (View candidate : wantedViews.values()) {
+                if (candidate == parent && isMountedInScene((View) parent)) {
+                    return (View) parent;
+                }
+            }
+            parent = ((View) parent).getParent();
+        }
+        return null;
+    }
+
+    private boolean isMountedInScene(View view) {
+        android.view.ViewParent parent = view.getParent();
+        while (parent instanceof View) {
+            if (parent == this) return true;
+            parent = ((View) parent).getParent();
+        }
+        return false;
+    }
+
+    private boolean effectivelyVisible(SceneDecoder.Node node) {
+        SceneDecoder.Node current = node;
+        for (int depth = 0; current != null && depth < 128; depth++) {
+            if ((current.flags & SceneDecoder.FLAG_VISIBLE) == 0
+                    || current.alpha <= 0f) {
+                return false;
+            }
+            if (current.parentId == 0xFFFFFFFF) break;
+            current = node(current.parentId);
+        }
+        return true;
     }
 
     private void rebuildRenderBands(Map<Integer, SceneDecoder.Node> proxyNodes) {
@@ -640,7 +696,7 @@ public final class GuestSceneView extends FrameLayout {
         List<RenderItem> items = new ArrayList<>();
         for (int index = 0; index < frame.nodes.size(); index++) {
             SceneDecoder.Node node = frame.nodes.get(index);
-            View hostView = hostViewAttachments.get(node.objectId);
+            View hostView = hostViewRoots.get(node.objectId);
             View proxy = hostView != null
                     ? hostView
                     : proxyNodes.containsKey(node.objectId) && proxyVisible(node)
@@ -751,9 +807,20 @@ public final class GuestSceneView extends FrameLayout {
         }
         float[] origin = absoluteOrigin(node);
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(width, height);
-        params.leftMargin = Math.round(origin[0]);
-        params.topMargin = Math.round(origin[1]);
+        params.leftMargin = 0;
+        params.topMargin = 0;
         view.setLayoutParams(params);
+        final float originX = origin[0];
+        final float originY = origin[1];
+        Runnable previous = pendingPositions.get(view);
+        if (previous != null) view.removeCallbacks(previous);
+        Runnable position = () -> {
+            view.setX(originX);
+            view.setY(originY);
+            pendingPositions.remove(view);
+        };
+        pendingPositions.put(view, position);
+        view.postOnAnimation(position);
         view.setPivotX(0f);
         view.setPivotY(0f);
         view.setScaleX((float) Math.hypot(node.matrix[0], node.matrix[3]));
@@ -761,24 +828,21 @@ public final class GuestSceneView extends FrameLayout {
         view.setRotation((float) Math.toDegrees(Math.atan2(node.matrix[3], node.matrix[0])));
     }
 
-    float[] absoluteOrigin(SceneDecoder.Node node) {
+    public float[] absoluteOrigin(SceneDecoder.Node node) {
         float x = 0f;
         float y = 0f;
-        List<SceneDecoder.Node> chain = new ArrayList<>();
+        Map<Integer, SceneDecoder.Node> currentNodes = new HashMap<>();
+        if (frame != null) {
+            for (SceneDecoder.Node candidate : frame.nodes) {
+                currentNodes.put(candidate.objectId, candidate);
+            }
+        }
         SceneDecoder.Node current = node;
         for (int depth = 0; current != null && depth < 128; depth++) {
-            chain.add(current);
+            x += current.bounds[0];
+            y += current.bounds[1];
             if (current.parentId == 0xFFFFFFFF) break;
-            current = node(current.parentId);
-        }
-        for (int i = chain.size() - 1; i >= 0; i--) {
-            SceneDecoder.Node part = chain.get(i);
-            float nextX = part.matrix[0] * x + part.matrix[2] * y + part.matrix[4]
-                    + part.bounds[0];
-            float nextY = part.matrix[1] * x + part.matrix[3] * y + part.matrix[5]
-                    + part.bounds[1];
-            x = nextX;
-            y = nextY;
+            current = currentNodes.get(current.parentId);
         }
         return new float[]{x, y};
     }

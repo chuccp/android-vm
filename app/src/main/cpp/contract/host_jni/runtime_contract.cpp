@@ -60,6 +60,7 @@
 #include "core/font_worker.h"
 #include "core/host_java.h"
 #include "core/class_linker.h"
+#include "core/framework_api/misc.h"
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/gc.h"
@@ -1134,11 +1135,12 @@ bool HostInvokeObject(int64_t handle, const std::string& class_name,
                       const std::string& method_descriptor,
                       const std::string& encoded_args,
                       std::string* result, std::string* error) {
-  return RunOnHostThread([&] {
+  const bool ok = RunOnHostThread([&] {
     return HostInvokeObjectOnHostThread(
         handle, class_name, method_name, method_descriptor,
         encoded_args, result, error);
   });
+  return ok;
 }
 
 bool HostInvokeStaticObjectOnHostThread(
@@ -1533,6 +1535,14 @@ bool EncodeBridgeArguments(dexvm::runtime::VMState& state,
         *encoded += "s:";
         *encoded +=
             static_cast<dexvm::runtime::VString*>(args[i].ref)->ToModifiedUtf8();
+      } else if (args[i].ref->klass != nullptr &&
+                 args[i].ref->klass->descriptor == "Ljava/lang/String;") {
+        // A Guest String remains a String when passed through a wider
+        // Object/CharSequence parameter. Project it at the host boundary
+        // instead of degrading it to an opaque Guest-object proxy.
+        *encoded += "s:";
+        *encoded +=
+            static_cast<dexvm::runtime::VString*>(args[i].ref)->ToModifiedUtf8();
       } else {
         int64_t handle = GetHostObjectHandle(
             reinterpret_cast<dexvm::runtime::VObject*>(args[i].ref));
@@ -1851,6 +1861,31 @@ dexvm::runtime::Value HostBridgeMethodDefault(
     *ok = true;
     return dexvm::runtime::Value{};
   }
+  if (metadata != nullptr &&
+      metadata->owner_descriptor == "Landroid/widget/Toolbar;" &&
+      metadata->name == "setNavigationOnClickListener") {
+    return ViewSetOnClickListener(state, self, args, n, ok);
+  }
+  if (metadata != nullptr &&
+      metadata->owner_descriptor == "Landroid/widget/TextView;" &&
+      metadata->name == "setText" && n == 1 &&
+      metadata->parameters.size() == 1 &&
+      metadata->parameters[0] == "I") {
+    std::string text;
+    const int64_t handle = GetHostObjectHandle(self);
+    if (handle != 0 &&
+        ResolveGuestStringResource(state, self, args[0].i, &text)) {
+      std::string ignored;
+      std::string error;
+      if (HostInvokeObject(
+              handle, "android.widget.TextView", "setText",
+              "(Ljava/lang/CharSequence;)V", "s:" + text,
+              &ignored, &error)) {
+        *ok = true;
+        return {};
+      }
+    }
+  }
   if (metadata != nullptr) {
     std::string encoded_args;
     std::string host_result;
@@ -2076,8 +2111,41 @@ dexvm::runtime::VClass* HostBridgeResolveClass(
   klass->object_size =
       sizeof(dexvm::runtime::ObjHeader) + next_instance_offset;
   klass->status = ClassStatus::kInitialized;
+  auto has_guest_super_method = [&](const BridgeMethodMetadata* metadata) {
+    if (metadata == nullptr || metadata->name == "<init>") return false;
+    for (VClass* cursor = superclass; cursor != nullptr;
+         cursor = cursor->super_class) {
+      for (const auto& method : cursor->direct_methods) {
+        if (method.name == metadata->name
+            && method.param_types == metadata->parameters) {
+          return true;
+        }
+      }
+      for (const auto& method : cursor->virtual_methods) {
+        if (method.name == metadata->name
+            && method.param_types == metadata->parameters) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  auto is_widget_rendering_method = [](const std::string& name) {
+    return name == "onMeasure" || name == "onLayout" ||
+           name == "onDraw" || name == "draw" ||
+           name == "dispatchDraw" || name == "onTouchEvent" ||
+           name == "onInterceptTouchEvent" ||
+           name == "onGenericMotionEvent";
+  };
   for (BridgeMethodMetadata* method_metadata : methods) {
     if (method_metadata == nullptr) continue;
+    // Host inheritance may expose View/ViewGroup methods from the Android
+    // context. Those methods already have a Guest implementation and must not
+    // shadow it. Only platform-specific rendering callbacks remain host-backed.
+    if (has_guest_super_method(method_metadata)
+            && !is_widget_rendering_method(method_metadata->name)) {
+      continue;
+    }
     bool duplicate = false;
     for (const auto& existing : klass->direct_methods) {
       if (existing.name == method_metadata->name
@@ -4078,6 +4146,64 @@ void SyncHostViewId(VObject* view, int32_t id) {
   std::string error;
   RunOnHostThread([&] {
     return HostSetViewId(handle, id, &error);
+  });
+}
+
+void SyncHostViewMeasure(VObject* view, int32_t width_spec,
+                         int32_t height_spec) {
+  if (view == nullptr || view->klass == nullptr) return;
+  const int64_t handle = GetHostObjectHandle(view);
+  if (handle == 0) return;
+  std::string encoded;
+  std::string error;
+  const std::string measure_args = "i:" + std::to_string(width_spec) + "\n" +
+                                   "i:" + std::to_string(height_spec);
+  if (!HostInvokeObject(
+          handle, "android.view.View", "measure", "(II)V",
+          measure_args, &encoded, &error)) {
+    return;
+  }
+  std::string width_result;
+  std::string height_result;
+  if (!HostInvokeObject(
+          handle, "android.view.View", "getMeasuredWidth", "()I",
+          "", &width_result, &error) ||
+      !HostInvokeObject(
+          handle, "android.view.View", "getMeasuredHeight", "()I",
+          "", &height_result, &error)) {
+    return;
+  }
+  int measured_width = 0;
+  int measured_height = 0;
+  if (std::sscanf(width_result.c_str(), "i:%d", &measured_width) != 1 ||
+      std::sscanf(height_result.c_str(), "i:%d", &measured_height) != 1) {
+    return;
+  }
+  for (VClass* cursor = view->klass; cursor != nullptr;
+       cursor = cursor->super_class) {
+    for (auto& field : cursor->instance_fields) {
+      if (field.type_descriptor != "I") continue;
+      if (field.name == "mMeasuredWidth") {
+        std::memcpy(view->field_data() + field.offset, &measured_width,
+                    sizeof(measured_width));
+      } else if (field.name == "mMeasuredHeight") {
+        std::memcpy(view->field_data() + field.offset, &measured_height,
+                    sizeof(measured_height));
+      }
+    }
+  }
+}
+
+void SyncHostText(VObject* view, const std::string& text) {
+  const int64_t handle = GetHostObjectHandle(view);
+  if (handle == 0) return;
+  std::string ignored;
+  std::string error;
+  std::string encoded = "s:" + text;
+  RunOnHostThread([&] {
+    return HostInvokeObjectOnHostThread(
+        handle, "android.widget.TextView", "setText",
+        "(Ljava/lang/CharSequence;)V", encoded, &ignored, &error);
   });
 }
 

@@ -158,14 +158,14 @@ public class LinearLayout extends ViewGroup {
     }
 
     private LayoutParams childLayoutParams(View child) {
-        ViewGroup.LayoutParams params = child.getLayoutParams();
+        ViewGroup.LayoutParams params = child.getGuestLayoutParams();
         if (params instanceof LayoutParams) return (LayoutParams) params;
         if (params == null) return generateDefaultLayoutParams();
         return generateLayoutParams(params);
     }
 
     private void measureHorizontal(int widthMeasureSpec, int heightMeasureSpec) {
-        final int count = getChildCount();
+        final int count = getGuestChildCount();
         int totalWeight = 0;
         int totalLength = getPaddingLeft() + getPaddingRight();
         int maxHeight = getPaddingTop() + getPaddingBottom();
@@ -176,7 +176,7 @@ public class LinearLayout extends ViewGroup {
                 - getPaddingLeft() - getPaddingRight();
 
         for (int i = 0; i < count; i++) {
-            View child = getChildAt(i);
+            View child = getGuestChildAt(i);
             if (child == null || child.getVisibility() == GONE) continue;
             LayoutParams lp = childLayoutParams(child);
             float weight = Math.max(0.0f, lp.weight);
@@ -209,7 +209,7 @@ public class LinearLayout extends ViewGroup {
             float remaining = Math.max(0.0f, parentWidth - totalLength);
             float weightSum = mWeightSum > 0.0f ? mWeightSum : totalWeightFloat;
             for (int i = 0; i < count; i++) {
-                View child = getChildAt(i);
+                View child = getGuestChildAt(i);
                 if (child == null || child.getVisibility() == GONE) continue;
                 LayoutParams lp = childLayoutParams(child);
                 if (lp.weight <= 0.0f) continue;
@@ -231,7 +231,7 @@ public class LinearLayout extends ViewGroup {
     }
 
     private void measureVertical(int widthMeasureSpec, int heightMeasureSpec) {
-        final int count = getChildCount();
+        final int count = getGuestChildCount();
         int totalLength = getPaddingTop() + getPaddingBottom();
         int maxWidth = getPaddingLeft() + getPaddingRight();
         int parentHeight = MeasureSpec.getSize(heightMeasureSpec)
@@ -239,7 +239,7 @@ public class LinearLayout extends ViewGroup {
         float totalWeight = 0.0f;
 
         for (int i = 0; i < count; i++) {
-            View child = getChildAt(i);
+            View child = getGuestChildAt(i);
             if (child == null || child.getVisibility() == GONE) continue;
             LayoutParams lp = childLayoutParams(child);
             totalWeight += Math.max(0.0f, lp.weight);
@@ -271,7 +271,7 @@ public class LinearLayout extends ViewGroup {
             float remaining = Math.max(0.0f, parentHeight - totalLength);
             float weightSum = mWeightSum > 0.0f ? mWeightSum : totalWeight;
             for (int i = 0; i < count; i++) {
-                View child = getChildAt(i);
+                View child = getGuestChildAt(i);
                 if (child == null || child.getVisibility() == GONE) continue;
                 LayoutParams lp = childLayoutParams(child);
                 if (lp.weight <= 0.0f) continue;
@@ -302,12 +302,12 @@ public class LinearLayout extends ViewGroup {
     }
 
     private void layoutHorizontal() {
-        final int count = getChildCount();
+        final int count = getGuestChildCount();
         final int width = getWidth();
         int childTop = getPaddingTop();
         int childLeft = getPaddingLeft();
         for (int i = 0; i < count; i++) {
-            View child = getChildAt(i);
+            View child = getGuestChildAt(i);
             if (child == null || child.getVisibility() == GONE) continue;
             LayoutParams lp = childLayoutParams(child);
             int childWidth = child.getMeasuredWidth();
@@ -323,11 +323,11 @@ public class LinearLayout extends ViewGroup {
     }
 
     private void layoutVertical() {
-        final int count = getChildCount();
+        final int count = getGuestChildCount();
         int childTop = getPaddingTop();
         int childLeft = getPaddingLeft();
         for (int i = 0; i < count; i++) {
-            View child = getChildAt(i);
+            View child = getGuestChildAt(i);
             if (child == null || child.getVisibility() == GONE) continue;
             LayoutParams lp = childLayoutParams(child);
             int childWidth = child.getMeasuredWidth();

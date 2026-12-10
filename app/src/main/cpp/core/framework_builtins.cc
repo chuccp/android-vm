@@ -2162,6 +2162,17 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
           return ViewInvalidate(state, view, args + 1, n - 1, ok);
         });
     AddIntrinsicMethod(
+        view_host, "measureHost", {"Landroid/view/View;", "I", "I"}, "V",
+        stat,
+        [](VMState&, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 3) {
+            SyncHostViewMeasure(
+                IntrinsicViewArg(args, n), args[1].i, args[2].i);
+          }
+          return Value{};
+        });
+    AddIntrinsicMethod(
         view_host, "post",
         {"Landroid/view/View;", "Ljava/lang/Runnable;", "J", "Z"}, "Z", stat,
         [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
@@ -3674,6 +3685,17 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
           VObject* view = IntrinsicViewArg(args, n);
           if (view == nullptr) return Value{};
           return ViewInvalidate(state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "measureHost", {"Landroid/view/View;", "I", "I"}, "V",
+        stat,
+        [](VMState&, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 3) {
+            SyncHostViewMeasure(
+                IntrinsicViewArg(args, n), args[1].i, args[2].i);
+          }
+          return Value{};
         });
     AddIntrinsicMethod(
         vm_view_host, "post",

@@ -15,6 +15,8 @@ public final class VmViewHost {
 
     public static native void invalidate(View view);
 
+    public static native void measureHost(View view, int widthSpec, int heightSpec);
+
     public static native boolean post(View view, Runnable action, long delayMillis,
                                       boolean animation);
 

@@ -65,8 +65,10 @@ final class SceneUiQuery {
         return result;
     }
 
-    static JSONObject nodeJson(SceneDecoder.Node node, JSONArray children)
+    static JSONObject nodeJson(
+            SceneDecoder.Node node, JSONArray children, GuestSceneView scene)
             throws Exception {
+        float[] origin = scene.absoluteOrigin(node);
         JSONObject value = new JSONObject()
                 .put("object_id", node.objectId())
                 .put("parent_id", node.parentId())
@@ -91,6 +93,14 @@ final class SceneUiQuery {
                         .put("bottom", node.bounds()[3]))
                 .put("bounds_string", "[" + node.bounds()[0] + "," + node.bounds()[1] + "]["
                         + node.bounds()[2] + "," + node.bounds()[3] + "]")
+                .put("guest_bounds", new JSONObject()
+                        .put("left", node.bounds()[0])
+                        .put("top", node.bounds()[1])
+                        .put("right", node.bounds()[2])
+                        .put("bottom", node.bounds()[3]))
+                .put("guest_text", node.text())
+                .put("scene_origin_x", origin[0])
+                .put("scene_origin_y", origin[1])
                 .put("visible", visible(node))
                 .put("clickable", flag(node, SceneDecoder.FLAG_CLICKABLE))
                 .put("long_clickable", flag(node, SceneDecoder.FLAG_LONG_CLICKABLE))
@@ -271,6 +281,10 @@ final class SceneUiQuery {
         View view = HostUiBridge.hostView(node.hostViewId());
         if (view == null) return;
         value.put("class", view.getClass().getName());
+        android.view.ViewParent parent = view.getParent();
+        value.put("host_parent_id", HostUiBridge.handleForObject(parent))
+                .put("host_parent_class", parent == null
+                        ? "" : parent.getClass().getName());
         if (view instanceof android.widget.TextView) {
             String text = valueOrEmpty(
                     ((android.widget.TextView) view).getText());
@@ -283,6 +297,10 @@ final class SceneUiQuery {
         int[] bounds = {
                 view.getLeft(), view.getTop(), view.getRight(), view.getBottom()
         };
+        value.put("host_x", view.getX())
+                .put("host_y", view.getY())
+                .put("host_translation_x", view.getTranslationX())
+                .put("host_translation_y", view.getTranslationY());
         if (bounds[2] > bounds[0] || bounds[3] > bounds[1]) {
             value.put("bounds", new JSONObject()
                     .put("left", bounds[0])
@@ -295,12 +313,19 @@ final class SceneUiQuery {
         value.put("visible", value.optBoolean("visible", false)
                         && view.getVisibility() == View.VISIBLE
                         && view.getAlpha() > 0f)
-                .put("clickable", view.isClickable())
-                .put("long_clickable", view.isLongClickable())
-                .put("focusable", view.isFocusable())
-                .put("focused", view.isFocused())
-                .put("enabled", view.isEnabled())
-                .put("selected", view.isSelected());
+                .put("clickable",
+                        value.optBoolean("clickable", false) || view.isClickable())
+                .put("long_clickable",
+                        value.optBoolean("long_clickable", false)
+                                || view.isLongClickable())
+                .put("focusable",
+                        value.optBoolean("focusable", false) || view.isFocusable())
+                .put("focused",
+                        value.optBoolean("focused", false) || view.isFocused())
+                .put("enabled",
+                        value.optBoolean("enabled", true) && view.isEnabled())
+                .put("selected",
+                        value.optBoolean("selected", false) || view.isSelected());
         if (view instanceof android.widget.Checkable) {
             android.widget.Checkable checkable = (android.widget.Checkable) view;
             value.put("checkable", true)
