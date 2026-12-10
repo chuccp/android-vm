@@ -25,6 +25,8 @@ enum class DrawOp : uint8_t {
   kDrawCircle = 12,
   kFrameBegin = 13,
   kDrawRoundRect = 14,
+  kSaveLayerAlpha = 15,
+  kClipPath = 16,
 };
 
 struct DrawCommand {
@@ -102,6 +104,30 @@ class DrawCommandRecorder final : public DrawSink {
     stream_.push_back(command);
   }
 
+  void OnClipPath(const float* commands, int32_t count,
+                  int32_t fill_type) override {
+    if (commands == nullptr || count <= 0) return;
+    DrawCommand command;
+    command.op = DrawOp::kClipPath;
+    command.i[0] = fill_type;
+    command.bits.resize(static_cast<size_t>(count));
+    std::memcpy(command.bits.data(), commands,
+                sizeof(float) * static_cast<size_t>(count));
+    stream_.push_back(std::move(command));
+  }
+
+  void OnSaveLayerAlpha(float left, float top, float right, float bottom,
+                        int32_t alpha) override {
+    DrawCommand command;
+    command.op = DrawOp::kSaveLayerAlpha;
+    command.f[0] = left;
+    command.f[1] = top;
+    command.f[2] = right;
+    command.f[3] = bottom;
+    command.i[0] = alpha;
+    stream_.push_back(command);
+  }
+
   void OnFillRect(float left, float top, float right, float bottom,
                   uint32_t argb) override {
     DrawCommand command;
@@ -116,10 +142,18 @@ class DrawCommandRecorder final : public DrawSink {
 
   void OnDrawText(const uint16_t* chars, int32_t length, int32_t x, int32_t y,
                   float text_size, uint32_t argb) override {
+    OnDrawTextStyled(chars, length, x, y, text_size, argb, 0, 0.0f);
+  }
+
+  void OnDrawTextStyled(const uint16_t* chars, int32_t length, int32_t x,
+                        int32_t y, float text_size, uint32_t argb,
+                        int32_t align, float letter_spacing) override {
     DrawCommand command;
     command.op = DrawOp::kDrawText;
     command.i[0] = x;
     command.i[1] = y;
+    command.i[2] = align;
+    command.i[3] = static_cast<int32_t>(letter_spacing * 4096.0f);
     command.f[0] = text_size;
     command.color = argb;
     if (chars != nullptr && length > 0) {

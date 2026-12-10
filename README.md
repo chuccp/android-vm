@@ -93,7 +93,15 @@ install
 
 ```text
 com.dexvm.host
-  MainActivity / Guest viewport / MCP
+  HostApplication / NativeBridge
+  ui/          MainActivity / shell / viewport / presentation
+  runtime/     app task / session gateway / frame pump / generic surface
+  scene/       Scene decoder / generic scene host / accessibility / media
+  catalog/     APK catalog / import controller / bundled assets
+  platform/    font / TLS / Skia / notification / popup / sensor / window bridge
+  mcp/         HTTP JSON-RPC service and automation gateway
+  diagnostics/ device exam and TLS self-test
+  legacy/      retained old materializer golden reference only
           |
           | JNI
           v
@@ -125,12 +133,13 @@ libdexvm.so
           Resources / LayoutInflater
           Binder / Content / Media
 
-ViewSnapshot / ViewPatch
+SceneFrame / ScenePatch
           |
           v
-UiBridgeMaterializer
-  real android.view.View tree
-  input bridge back to Guest listeners
+scene.GuestSceneView
+  generic Canvas rendering
+  few platform proxy Views (Surface / Texture / WebView / editor)
+  input and accessibility bridge back to Guest listeners
 ```
 
 ### 分层职责
@@ -326,7 +335,7 @@ JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' \
 
 ```bash
 adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.dexvm.host/.MainActivity
+adb shell am start -n com.dexvm.host/.ui.MainActivity
 ```
 
 安装后先确认 MCP 服务可用。MCP 随宿主进程启动，若 Activity 刚启动后请求失败，
@@ -623,7 +632,7 @@ stage 同时需要 CMake 3.22.1。
 ```bash
 adb devices
 adb forward tcp:18765 tcp:18765
-adb shell am start -n com.dexvm.host/.MainActivity
+adb shell am start -n com.dexvm.host/.ui.MainActivity
 curl -i http://127.0.0.1:18765/health
 adb logcat -s DexVmMcp DexVmHostApp DexVmExam
 ```

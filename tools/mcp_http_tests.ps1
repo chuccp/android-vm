@@ -74,6 +74,7 @@ foreach ($requiredTool in @(
     "device_status", "list_apps", "app_info", "install_app",
     "uninstall_app", "pull_app", "launch_app", "stop_app",
     "input_tap", "input_swipe", "input_text", "input_key",
+    "input_gamepad",
     "dump_ui", "find_ui", "tap_ui", "screenshot",
     "read_logs", "get_properties", "wait_for_ui", "bug_report"
 )) {

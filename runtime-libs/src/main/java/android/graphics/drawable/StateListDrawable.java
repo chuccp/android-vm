@@ -10,6 +10,7 @@ public class StateListDrawable extends Drawable {
 
     private final java.util.ArrayList<int[]> mStateSets = new java.util.ArrayList<int[]>();
     private final java.util.ArrayList<Drawable> mDrawables = new java.util.ArrayList<Drawable>();
+    private Drawable mCurrentDrawable;
 
     public StateListDrawable() {
     }
@@ -17,6 +18,9 @@ public class StateListDrawable extends Drawable {
     public void addState(int[] stateSet, Drawable drawable) {
         this.mStateSets.add(stateSet != null ? stateSet : StateSet.WILD_CARD);
         this.mDrawables.add(drawable);
+        if (mCurrentDrawable == null) {
+            mCurrentDrawable = drawable;
+        }
     }
 
     @Override
@@ -26,18 +30,26 @@ public class StateListDrawable extends Drawable {
 
     @Override
     public boolean setState(int[] stateSet) {
-        int idx = 0;
+        Drawable selected = null;
         for (int i = 0; i < this.mStateSets.size(); i++) {
             if (StateSet.stateMatches(this.mStateSets.get(i), stateSet)) {
-                idx = i;
+                selected = this.mDrawables.get(i);
                 break;
             }
         }
-        return super.setState(stateSet);
+        boolean changed = selected != mCurrentDrawable || super.setState(stateSet);
+        mCurrentDrawable = selected;
+        if (mCurrentDrawable != null) {
+            mCurrentDrawable.setState(stateSet);
+        }
+        if (changed) {
+            invalidateSelf();
+        }
+        return changed;
     }
 
     public Drawable getCurrent() {
-        return this.mDrawables.isEmpty() ? null : this.mDrawables.get(0);
+        return mCurrentDrawable;
     }
 
     @Override
@@ -48,10 +60,12 @@ public class StateListDrawable extends Drawable {
 
     @Override
     public void setAlpha(int alpha) {
+        if (mCurrentDrawable != null) mCurrentDrawable.setAlpha(alpha);
     }
 
     @Override
     public void setColorFilter(android.graphics.ColorFilter cf) {
+        if (mCurrentDrawable != null) mCurrentDrawable.setColorFilter(cf);
     }
 
     @Override
@@ -60,8 +74,13 @@ public class StateListDrawable extends Drawable {
     }
 
     public void setColorFilter(int color, android.graphics.PorterDuff.Mode mode) {
+        if (mCurrentDrawable != null) {
+            mCurrentDrawable.setColorFilter(color, mode);
+        }
     }
 
     public void addState(int[] stateSet, ColorStateList colorList) {
+        int color = colorList != null ? colorList.getDefaultColor() : 0;
+        addState(stateSet, new ColorDrawable(color));
     }
 }

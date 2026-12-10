@@ -8,6 +8,42 @@
 
 namespace dexvm::session {
 
+struct TouchEvent {
+  int32_t action = 0;
+  int32_t pointer_count = 0;
+  int64_t down_time = 0;
+  int64_t event_time = 0;
+  int32_t pointer_ids[16] = {};
+  float xs[16] = {};
+  float ys[16] = {};
+  int32_t meta_state = 0;
+  int32_t source = 0;
+  int32_t flags = 0;
+};
+
+struct GuestKeyEvent {
+  int32_t action = 0;
+  int32_t key_code = 0;
+  int32_t repeat_count = 0;
+  int64_t down_time = 0;
+  int64_t event_time = 0;
+  int32_t meta_state = 0;
+  int32_t device_id = -1;
+  int32_t scan_code = 0;
+  int32_t source = 0;
+  int32_t flags = 0;
+};
+
+struct GenericMotionEvent {
+  int32_t action = 0;
+  int64_t down_time = 0;
+  int64_t event_time = 0;
+  float axes[64] = {};
+  int32_t meta_state = 0;
+  int32_t source = 0;
+  int32_t flags = 0;
+};
+
 // Input and presentation state owned by one VM application process. The fields
 // retain the original single-slot overwrite semantics within that process.
 struct SessionState {
@@ -27,6 +63,11 @@ struct SessionState {
   uint32_t pending_long_object = 0;
   uint32_t pending_text_object = 0;
   std::string pending_text;
+  int32_t pending_text_selection_start = 0;
+  int32_t pending_text_selection_end = 0;
+  int32_t pending_text_kind = 0;
+  uint32_t pending_ime_action_object = 0;
+  int32_t pending_ime_action = 0;
   uint32_t pending_seek_object = 0;
   int32_t pending_seek_progress = 0;
   int32_t pending_seek_phase = 0;
@@ -45,6 +86,9 @@ struct SessionState {
   int32_t pending_popup_index = 0;
   int32_t pending_window_width = 0;
   int32_t pending_window_height = 0;
+  std::deque<TouchEvent> touch_events;
+  std::deque<GuestKeyEvent> key_events;
+  std::deque<GenericMotionEvent> generic_motion_events;
   std::deque<std::vector<uint8_t>> frames;
 };
 

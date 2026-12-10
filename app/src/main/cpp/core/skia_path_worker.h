@@ -10,6 +10,22 @@ enum class SkiaPathRequestOp : int {
   kRasterize = 2,
 };
 
+struct SkiaShaderSpec {
+  enum class Type : int32_t {
+    kNone = 0,
+    kLinear = 1,
+    kRadial = 2,
+  };
+  Type type = Type::kNone;
+  float params[4] = {};
+  std::vector<int32_t> colors;
+  std::vector<float> positions;
+  int32_t tile_mode = 0;
+  int32_t blend_mode = -1;
+  int32_t filter_color = 0;
+  int32_t filter_mode = -1;
+};
+
 bool RequestSkiaPathBoolean(const std::vector<float>& path_a, int fill_a,
                             const std::vector<float>& path_b, int fill_b,
                             int path_op, std::vector<float>* result,
@@ -19,6 +35,7 @@ bool RequestSkiaPathRaster(const std::vector<float>& path, int fill_type,
                            int left, int top, int width, int height, int color,
                            float stroke_width, int style, int cap, int join,
                            bool anti_alias, std::vector<int32_t>* pixels,
+                           const SkiaShaderSpec* shader = nullptr,
                            int timeout_ms = 5000);
 
 uint64_t HostSkiaPathNextRequest();

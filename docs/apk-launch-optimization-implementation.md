@@ -202,8 +202,8 @@ kFullSnapshot
 app/src/main/cpp/runtime_session/session_state.h
 app/src/main/cpp/contract/host_jni/runtime_contract.cpp
 app/src/main/java/com/dexvm/host/NativeBridge.java
-app/src/main/java/com/dexvm/host/GuestSessionPump.java
-app/src/main/java/com/dexvm/host/MainActivity.java
+app/src/main/java/com/dexvm/host/runtime/GuestSessionPump.java
+app/src/main/java/com/dexvm/host/ui/MainActivity.java
 ```
 
 `SessionState` 增加：

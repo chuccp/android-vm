@@ -33,6 +33,10 @@ inline EGLBoolean eglChooseConfig(EGLDisplay, const EGLint*, EGLConfig*, EGLint,
 inline EGLSurface eglCreatePbufferSurface(EGLDisplay, EGLConfig, const EGLint*) {
   return nullptr;
 }
+inline EGLSurface eglCreateWindowSurface(EGLDisplay, EGLConfig,
+                                         EGLNativeWindowType, const EGLint*) {
+  return nullptr;
+}
 inline EGLContext eglCreateContext(EGLDisplay, EGLConfig, EGLContext,
                                    const EGLint*) { return nullptr; }
 inline EGLBoolean eglMakeCurrent(EGLDisplay, EGLSurface, EGLSurface, EGLContext) {
@@ -84,6 +88,7 @@ inline void glReadPixels(int, int, int, int, GLenum, GLenum, void*) {}
 #include <vector>
 
 #include "core/class_linker.h"
+#include "bridge/ui_bridge_input.h"
 #include "core/builtins.h"
 #include "core/exception.h"
 #include "core/intrinsic.h"
@@ -98,6 +103,7 @@ inline void glReadPixels(int, int, int, int, GLenum, GLenum, void*) {}
 #include "core/framework_api/misc.h"
 #include "core/framework_dialog.h"
 #include "core/toast_bridge.h"
+#include "bridge/ui_bridge_input.h"
 #include "vm/virtual_invoke.h"
 
 namespace dexvm::runtime {
@@ -152,6 +158,7 @@ Value EglGetDisplay(VMState&, VObject*, const Value*, size_t, bool*);
 Value EglInitialize(VMState&, VObject*, const Value*, size_t, bool*);
 Value EglChooseConfig(VMState&, VObject*, const Value*, size_t, bool*);
 Value EglCreatePbufferSurface(VMState&, VObject*, const Value*, size_t, bool*);
+Value EglCreateWindowSurface(VMState&, VObject*, const Value*, size_t, bool*);
 Value EglCreateContext(VMState&, VObject*, const Value*, size_t, bool*);
 Value EglMakeCurrent(VMState&, VObject*, const Value*, size_t, bool*);
 Value EglDestroyContext(VMState&, VObject*, const Value*, size_t, bool*);
@@ -287,6 +294,178 @@ Value ViewDispatchTouchEvent(VMState& state, VObject* self, const Value* args, s
   if (!CallVirtual(state, self, "onTouchEvent", {"Landroid/view/MotionEvent;"}, "Z",
                    args, 1, &handled)) {
     state.ClearException();
+    handled.i = 0;
+  }
+  if (handled.i != 0) return handled;
+
+  Value action_value{};
+  if (!CallVirtual(state, args[0].ref ? reinterpret_cast<VObject*>(args[0].ref) : nullptr,
+                   "getActionMasked", {}, "I", nullptr, 0, &action_value)) {
+    state.ClearException();
+    return handled;
+  }
+  const int32_t action = action_value.i;
+  const bool clickable = dexvm::bridge::HasGuestClickListener(state, self);
+  const bool long_clickable = dexvm::bridge::HasGuestLongClickListener(state, self);
+  bool editable = false;
+  for (VClass* klass = self->klass; klass != nullptr; klass = klass->super_class) {
+    if (klass->descriptor == "Landroid/widget/EditText;" ||
+        klass->descriptor == "Landroid/widget/AutoCompleteTextView;") {
+      editable = true;
+      break;
+    }
+  }
+  if (action == 0) {
+    if (editable || IsViewFocusable(state, self)) {
+      Value focused{};
+      if (!CallVirtual(state, self, "requestFocus", {}, "Z", nullptr, 0, &focused)) {
+        state.ClearException();
+      }
+    }
+    state.guest.touch_pressed[self] = clickable || long_clickable;
+    RefreshViewDrawableState(state, self);
+    state.guest.layout_requested = true;
+    state.guest.touch_long_dispatched[self] = false;
+    Value time{};
+    if (clickable || long_clickable) {
+      if (CallVirtual(state, reinterpret_cast<VObject*>(args[0].ref), "getEventTime",
+                      {}, "J", nullptr, 0, &time)) {
+        state.guest.touch_down_time[self] = time.l;
+      } else {
+        state.ClearException();
+      }
+      Value x{};
+      Value y{};
+      if (CallVirtual(state, reinterpret_cast<VObject*>(args[0].ref), "getX",
+                      {}, "F", nullptr, 0, &x) &&
+          CallVirtual(state, reinterpret_cast<VObject*>(args[0].ref), "getY",
+                      {}, "F", nullptr, 0, &y)) {
+        state.guest.touch_down_x[self] = x.f;
+        state.guest.touch_down_y[self] = y.f;
+      } else {
+        state.ClearException();
+      }
+    }
+    handled.i = (clickable || long_clickable || editable) ? 1 : 0;
+    return handled;
+  }
+  auto pressed = state.guest.touch_pressed.find(self);
+  if (pressed == state.guest.touch_pressed.end() || !pressed->second) return handled;
+  if (action == 2) {
+    Value x{};
+    Value y{};
+    if (CallVirtual(state, reinterpret_cast<VObject*>(args[0].ref), "getX",
+                    {}, "F", nullptr, 0, &x) &&
+        CallVirtual(state, reinterpret_cast<VObject*>(args[0].ref), "getY",
+                    {}, "F", nullptr, 0, &y)) {
+      float dx = x.f - state.guest.touch_down_x[self];
+      float dy = y.f - state.guest.touch_down_y[self];
+      if (dx * dx + dy * dy > 16.0f * 16.0f) {
+        state.guest.touch_pressed[self] = false;
+        RefreshViewDrawableState(state, self);
+        state.guest.layout_requested = true;
+        return handled;
+      }
+    } else if (state.HasPendingException()) {
+      state.ClearException();
+    }
+    if (long_clickable && !state.guest.touch_long_dispatched[self]) {
+      Value time{};
+      if (CallVirtual(state, reinterpret_cast<VObject*>(args[0].ref), "getEventTime",
+                      {}, "J", nullptr, 0, &time) &&
+          time.l - state.guest.touch_down_time[self] >= 500) {
+        Value long_result{};
+        if (CallVirtual(state, self, "performLongClick", {}, "Z", nullptr, 0,
+                        &long_result)) {
+          state.guest.touch_long_dispatched[self] = long_result.i != 0;
+        } else {
+          state.ClearException();
+        }
+      } else if (state.HasPendingException()) {
+        state.ClearException();
+      }
+    }
+    handled.i = 1;
+    return handled;
+  }
+  if (action == 1) {
+    if (clickable && !state.guest.touch_long_dispatched[self]) {
+      Value click_result{};
+      if (!CallVirtual(state, self, "performClick", {}, "Z", nullptr, 0, &click_result)) {
+        state.ClearException();
+      }
+    }
+    state.guest.touch_pressed[self] = false;
+    RefreshViewDrawableState(state, self);
+    state.guest.layout_requested = true;
+    state.guest.touch_long_dispatched[self] = false;
+    handled.i = 1;
+    return handled;
+  }
+  if (action == 3) {
+    state.guest.touch_pressed[self] = false;
+    RefreshViewDrawableState(state, self);
+    state.guest.layout_requested = true;
+    state.guest.touch_long_dispatched[self] = false;
+    handled.i = 1;
+  }
+  return handled;
+}
+
+Value ViewDispatchKeyEvent(VMState& state, VObject* self, const Value* args,
+                           size_t n, bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 1 || args[0].ref == nullptr) return Value{};
+  VObject* event = reinterpret_cast<VObject*>(args[0].ref);
+  Value action{};
+  if (!CallVirtual(state, event, "getAction", {}, "I", nullptr, 0, &action)) {
+    state.ClearException();
+    return Value{};
+  }
+  const char* method = action.i == 0 ? "onKeyDown"
+                       : action.i == 1 ? "onKeyUp"
+                                       : "onKeyMultiple";
+  Value key_code{};
+  if (!CallVirtual(state, event, "getKeyCode", {}, "I", nullptr, 0, &key_code)) {
+    state.ClearException();
+    return Value{};
+  }
+  Value method_args[2] = {};
+  method_args[0].i = key_code.i;
+  method_args[1] = args[0];
+  Value handled{};
+  if (!CallVirtual(state, self, method, {"I", "Landroid/view/KeyEvent;"}, "Z",
+                   method_args, 2, &handled)) {
+    if (state.HasPendingException()) state.ClearException();
+    handled.i = 0;
+  }
+  // AOSP View treats ENTER, DPAD_CENTER and SPACE as activation keys for a
+  // clickable focused View. Custom onKeyDown overrides still win because this
+  // fallback only runs after the virtual dispatch returned false.
+  if (handled.i == 0 && dexvm::bridge::HasGuestClickListener(state, self) &&
+      (key_code.i == 23 /* DPAD_CENTER */ || key_code.i == 62 /* SPACE */ ||
+       key_code.i == 66 /* ENTER */)) {
+    if (action.i == 0) {
+      Value click{};
+      if (!CallVirtual(state, self, "performClick", {}, "Z", nullptr, 0, &click)) {
+        state.ClearException();
+      }
+      handled.i = 1;
+    } else if (action.i == 1) {
+      handled.i = 1;
+    }
+  }
+  return handled;
+}
+
+Value ViewDispatchGenericMotionEvent(VMState& state, VObject* self,
+                                     const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 1 || args[0].ref == nullptr) return Value{};
+  Value handled{};
+  if (!CallVirtual(state, self, "onGenericMotionEvent",
+                   {"Landroid/view/MotionEvent;"}, "Z", args, 1, &handled)) {
+    if (state.HasPendingException()) state.ClearException();
     handled.i = 0;
   }
   return handled;
@@ -1787,6 +1966,8 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
         {"EGL_OPENGL_ES2_BIT", 4},
         {"EGL_SURFACE_TYPE", 0x3033},
         {"EGL_PBUFFER_BIT", 1},
+        {"EGL_WINDOW_BIT", 4},
+        {"EGL_PIXMAP_BIT", 2},
         {"EGL_RED_SIZE", 0x3024},
         {"EGL_GREEN_SIZE", 0x3023},
         {"EGL_BLUE_SIZE", 0x3022},
@@ -1830,6 +2011,10 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLConfig;",
                         "[I", "I"},
                        "Landroid/opengl/EGLSurface;", stat, EglCreatePbufferSurface);
+    AddIntrinsicMethod(egl14, "eglCreateWindowSurface",
+                       {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLConfig;",
+                        "Ljava/lang/Object;", "[I", "I"},
+                       "Landroid/opengl/EGLSurface;", stat, EglCreateWindowSurface);
     AddIntrinsicMethod(egl14, "eglCreateContext",
                        {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLConfig;",
                         "Landroid/opengl/EGLContext;", "[I", "I"},
@@ -2264,6 +2449,37 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
                        "V", pub, ViewSetOnTouchListener);
     AddIntrinsicMethod(view, "dispatchTouchEvent", {"Landroid/view/MotionEvent;"}, "Z",
                        pub, ViewDispatchTouchEvent);
+    AddIntrinsicMethod(view, "dispatchKeyEvent", {"Landroid/view/KeyEvent;"}, "Z",
+                       pub, ViewDispatchKeyEvent);
+    AddIntrinsicMethod(view, "dispatchGenericMotionEvent",
+                       {"Landroid/view/MotionEvent;"}, "Z", pub,
+                       ViewDispatchGenericMotionEvent);
+    AddIntrinsicMethod(view, "requestPointerCapture", {}, "Z", pub,
+                       [](VMState& state, VObject* self, const Value*, size_t,
+                          bool* ok) {
+                         *ok = true;
+                         state.guest.pointer_capture_view = self;
+                         Value result{};
+                         result.i = 1;
+                         return result;
+                       });
+    AddIntrinsicMethod(view, "releasePointerCapture", {}, "V", pub,
+                       [](VMState& state, VObject* self, const Value*, size_t,
+                          bool* ok) {
+                         *ok = true;
+                         if (state.guest.pointer_capture_view == self) {
+                           state.guest.pointer_capture_view = nullptr;
+                         }
+                         return Value{};
+                       });
+    AddIntrinsicMethod(view, "hasPointerCapture", {}, "Z", pub,
+                       [](VMState& state, VObject* self, const Value*, size_t,
+                          bool* ok) {
+                         *ok = true;
+                         Value result{};
+                         result.i = state.guest.pointer_capture_view == self ? 1 : 0;
+                         return result;
+                       });
     AddIntrinsicMethod(view, "getTag", {}, "Ljava/lang/Object;", pub, ViewGetTag0);
     AddIntrinsicMethod(view, "setTag", {"Ljava/lang/Object;"}, "V", pub, ViewSetTag0);
     AddIntrinsicMethod(view, "getTag", {"I"}, "Ljava/lang/Object;", pub, ViewGetTagKeyed);
@@ -2278,6 +2494,9 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
     AddIntrinsicMethod(view, "setScrollY", {"I"}, "V", pub, ViewSetScrollY);
     AddIntrinsicMethod(view, "scrollTo", {"I", "I"}, "V", pub, ViewScrollTo);
     AddIntrinsicMethod(view, "scrollBy", {"I", "I"}, "V", pub, ViewScrollBy);
+    AddIntrinsicMethod(view, "overScrollBy",
+                       {"I", "I", "I", "I", "I", "I", "I", "I", "Z"}, "Z",
+                       prot, ViewOverScrollBy);
     // 展示态侧表（AOSP View 属性面；实例布局无槽，走会话侧表）
     AddIntrinsicMethod(view, "setSelected", {"Z"}, "V", pub, ViewSetSelected);
     AddIntrinsicMethod(view, "isSelected", {}, "Z", pub, ViewIsSelected);
@@ -2326,14 +2545,22 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
                        });
     AddIntrinsicMethod(view, "isShown", {}, "Z", pub,
                        [](VMState& st, VObject* self, const Value*, size_t, bool* ok) {
-                         (void)st;
                          *ok = true;
                          Value r{};
-                         int32_t vis = 0;
-                         if (VField* f = FindInstanceField(self->klass, "mVisibility")) {
-                           vis = GetIField(self, f->offset);
+                         for (VObject* current = self;
+                              current != nullptr; ) {
+                           if (VField* f =
+                                   FindInstanceField(current->klass, "mVisibility")) {
+                             if (GetIField(current, f->offset) != 0) return r;
+                           }
+                           VField* parent_field =
+                               FindInstanceField(current->klass, "mParent");
+                           current = parent_field == nullptr
+                                         ? nullptr
+                                         : reinterpret_cast<VObject*>(
+                                               GetRefField(current, parent_field->offset));
                          }
-                         r.i = vis == 0 ? 1 : 0;
+                         r.i = 1;
                          return r;
                        });
     AddIntrinsicMethod(view, "isInEditMode", {}, "Z", pub, ReturnZeroInt);
@@ -3118,12 +3345,15 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
     }
   }
   if (view != nullptr) {
-    VClass* text_view = MakeClass(linker, &all, "Landroid/widget/TextView;", view, 216, kAccPublic);
+    VClass* text_view = MakeClass(linker, &all, "Landroid/widget/TextView;", view, 248, kAccPublic);
     AddInstanceField(text_view, "mText", "Ljava/lang/CharSequence;", 176);
     AddInstanceField(text_view, "mTextSize", "F", 184);
     AddInstanceField(text_view, "mTextColor", "I", 192);
     AddInstanceField(text_view, "mGravity", "I", 200);
     AddInstanceField(text_view, "mTextPaint", "Landroid/text/TextPaint;", 208);
+    AddInstanceField(text_view, "mInputType", "I", 224);
+    AddInstanceField(text_view, "mMaxLines", "I", 232);
+    AddInstanceField(text_view, "mEllipsize", "Landroid/text/TextUtils$TruncateAt;", 240);
     AddIntrinsicMethod(text_view, "<init>", {"Landroid/content/Context;"}, "V", ctor, TVInit);
     AddIntrinsicMethod(text_view, "<init>",
                        {"Landroid/content/Context;", "Landroid/util/AttributeSet;"}, "V", ctor,
@@ -3147,6 +3377,116 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
     // AOSP TextView.setText(int resId)：资源串 -> mText（framework_resources_theme.cc）
     AddIntrinsicMethod(text_view, "setText", {"I"}, "V", pub, TVSetTextRes);
     AddIntrinsicMethod(text_view, "getText", {}, "Ljava/lang/CharSequence;", pub, TVGetText);
+    AddIntrinsicMethod(text_view, "setInputType", {"I"}, "V", pub,
+                       [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+                         *ok = true;
+                         if (self != nullptr && n >= 1) {
+                           VField* field = FindInstanceField(self->klass, "mInputType");
+                           if (field != nullptr) SetIField(self, field->offset, args[0].i);
+                         }
+                         return Value{};
+                       });
+    AddIntrinsicMethod(text_view, "getInputType", {}, "I", pub,
+                       [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+                         *ok = true;
+                         Value result{};
+                         VField* field = self == nullptr ? nullptr
+                             : FindInstanceField(self->klass, "mInputType");
+                         result.i = field == nullptr ? 0 : GetIField(self, field->offset);
+                         return result;
+                       });
+    AddIntrinsicMethod(text_view, "setMaxLines", {"I"}, "V", pub,
+                       [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+                         *ok = true;
+                         if (self == nullptr || n < 1) return Value{};
+                         VField* field = FindInstanceField(self->klass, "mMaxLines");
+                         if (field != nullptr) SetIField(self, field->offset, args[0].i);
+                         return Value{};
+                       });
+    AddIntrinsicMethod(text_view, "getMaxLines", {}, "I", pub,
+                       [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+                         *ok = true;
+                         Value result{};
+                         VField* field = self == nullptr ? nullptr
+                             : FindInstanceField(self->klass, "mMaxLines");
+                         result.i = field == nullptr ? 0x7fffffff : GetIField(self, field->offset);
+                         return result;
+                       });
+    AddIntrinsicMethod(text_view, "setSingleLine", {}, "V", pub,
+                       [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+                         *ok = true;
+                         if (self == nullptr) return Value{};
+                         VField* field = FindInstanceField(self->klass, "mMaxLines");
+                         if (field != nullptr) SetIField(self, field->offset, 1);
+                         return Value{};
+                       });
+    AddIntrinsicMethod(text_view, "setSingleLine", {"Z"}, "V", pub,
+                       [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+                         *ok = true;
+                         if (self == nullptr) return Value{};
+                         VField* field = FindInstanceField(self->klass, "mMaxLines");
+                         if (field != nullptr) {
+                           SetIField(self, field->offset,
+                                     n > 0 && args[0].i != 0 ? 1 : 0x7fffffff);
+                         }
+                         return Value{};
+                       });
+    AddIntrinsicMethod(text_view, "setEllipsize",
+                       {"Landroid/text/TextUtils$TruncateAt;"}, "V", pub,
+                       [](VMState&, VObject* self, const Value* args, size_t n, bool* ok) {
+                         *ok = true;
+                         if (self == nullptr || n < 1) return Value{};
+                         VField* field = FindInstanceField(self->klass, "mEllipsize");
+                         if (field != nullptr) {
+                           SetRefField(self, field->offset, args[0].ref);
+                         }
+                         return Value{};
+                       });
+    AddIntrinsicMethod(text_view, "getEllipsize", {},
+                       "Landroid/text/TextUtils$TruncateAt;", pub,
+                       [](VMState&, VObject* self, const Value*, size_t, bool* ok) {
+                         *ok = true;
+                         Value result{};
+                         VField* field = self == nullptr ? nullptr
+                             : FindInstanceField(self->klass, "mEllipsize");
+                         result.ref = field == nullptr ? nullptr
+                             : GetRefField(self, field->offset);
+                         return result;
+                       });
+    AddIntrinsicMethod(text_view, "setSelection", {"I"}, "V", pub,
+                       [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+                         *ok = true;
+                         if (self == nullptr || n < 1) return Value{};
+                         state.guest.text_selection[self] = {args[0].i, args[0].i};
+                         return Value{};
+                       });
+    AddIntrinsicMethod(text_view, "setSelection", {"I", "I"}, "V", pub,
+                       [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+                         *ok = true;
+                         if (self == nullptr || n < 2) return Value{};
+                         state.guest.text_selection[self] = {args[0].i, args[1].i};
+                         return Value{};
+                       });
+    AddIntrinsicMethod(text_view, "getSelectionStart", {}, "I", pub,
+                       [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+                         *ok = true;
+                         Value result{};
+                         if (self != nullptr) {
+                           auto found = state.guest.text_selection.find(self);
+                           if (found != state.guest.text_selection.end()) result.i = found->second.first;
+                         }
+                         return result;
+                       });
+    AddIntrinsicMethod(text_view, "getSelectionEnd", {}, "I", pub,
+                       [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+                         *ok = true;
+                         Value result{};
+                         if (self != nullptr) {
+                           auto found = state.guest.text_selection.find(self);
+                           if (found != state.guest.text_selection.end()) result.i = found->second.second;
+                         }
+                         return result;
+                       });
     AddIntrinsicMethod(text_view, "setTextSize", {"F"}, "V", pub, TVSetTextSize);
     AddIntrinsicMethod(text_view, "setTextSize", {"I", "F"}, "V", pub, TVSetTextSizeUnit);
     AddIntrinsicMethod(text_view, "getPaint", {}, "Landroid/text/TextPaint;", pub,
@@ -3170,6 +3510,11 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
           hscroll, "scrollTo", {"I", "I"}, "V", pub,
           [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
             return ViewScrollTo(state, self, args, n, ok);
+          });
+      AddIntrinsicMethod(
+          hscroll, "scrollBy", {"I", "I"}, "V", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerTo(state, self, args, n, ok, true, true);
           });
       AddIntrinsicMethod(
           hscroll, "smoothScrollTo", {"I", "I"}, "V", pub,
@@ -3340,6 +3685,11 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
           scroll_view, "scrollTo", {"I", "I"}, "V", pub,
           [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
             return ViewScrollTo(state, self, args, n, ok);
+          });
+      AddIntrinsicMethod(
+          scroll_view, "scrollBy", {"I", "I"}, "V", pub,
+          [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+            return ScrollContainerTo(state, self, args, n, ok, false, true);
           });
       AddIntrinsicMethod(
           scroll_view, "smoothScrollTo", {"I", "I"}, "V", pub,
@@ -4407,6 +4757,90 @@ Value EglCreatePbufferSurface(VMState& state, VObject*, const Value* args, size_
                        reinterpret_cast<uintptr_t>(surface));
 }
 
+Value EglCreateWindowSurface(VMState& state, VObject*, const Value* args,
+                             size_t n, bool* ok) {
+  *ok = true;
+  if (n < 5 || args[0].ref == nullptr || args[1].ref == nullptr ||
+      args[2].ref == nullptr) {
+    return Value{};
+  }
+  VObject* guest_surface = reinterpret_cast<VObject*>(args[2].ref);
+  VField* bitmap_field = FindInstanceField(guest_surface->klass, "mBitmap");
+  VObject* bitmap = bitmap_field == nullptr
+                        ? nullptr
+                        : reinterpret_cast<VObject*>(
+                              GetRefField(guest_surface, bitmap_field->offset));
+  int32_t width = 1;
+  int32_t height = 1;
+  if (bitmap != nullptr) {
+    if (VField* wf = FindInstanceField(bitmap->klass, "mWidth")) {
+      width = std::max(1, GetIField(bitmap, wf->offset));
+    }
+    if (VField* hf = FindInstanceField(bitmap->klass, "mHeight")) {
+      height = std::max(1, GetIField(bitmap, hf->offset));
+    }
+  }
+  std::vector<EGLint> attributes =
+      ReadEglAttributes(static_cast<VArray*>(args[3].ref), args[4].i);
+  EGLint requested_width = width;
+  EGLint requested_height = height;
+  for (size_t i = 0; i + 1 < attributes.size(); i += 2) {
+    if (attributes[i] == EGL_WIDTH) requested_width = std::max(1, attributes[i + 1]);
+    if (attributes[i] == EGL_HEIGHT) requested_height = std::max(1, attributes[i + 1]);
+  }
+  std::vector<EGLint> pbuffer_attributes = {
+      EGL_WIDTH, requested_width, EGL_HEIGHT, requested_height, EGL_NONE};
+  const EGLint window_attributes[] = {EGL_NONE};
+  const uint32_t guest_surface_id =
+      dexvm::bridge::GuestStableObjectId(state, guest_surface);
+  void* native_window =
+      dexvm::bridge::FindExternalNativeWindow(guest_surface_id);
+  VObject* surface_texture = nullptr;
+  if (VField* texture_field =
+          FindInstanceField(guest_surface->klass, "mSurfaceTexture")) {
+    surface_texture = reinterpret_cast<VObject*>(
+        GetRefField(guest_surface, texture_field->offset));
+  }
+  if (native_window == nullptr && surface_texture != nullptr) {
+    native_window = dexvm::bridge::FindExternalNativeWindow(
+        dexvm::bridge::GuestStableObjectId(state, surface_texture));
+  }
+  EGLSurface surface = native_window == nullptr
+                           ? eglCreatePbufferSurface(
+                                 reinterpret_cast<EGLDisplay>(EglNativeValue(
+                                     static_cast<VObject*>(args[0].ref))),
+                                 reinterpret_cast<EGLConfig>(EglNativeValue(
+                                     static_cast<VObject*>(args[1].ref))),
+                                 pbuffer_attributes.data())
+                           : eglCreateWindowSurface(
+                                 reinterpret_cast<EGLDisplay>(EglNativeValue(
+                                     static_cast<VObject*>(args[0].ref))),
+                                 reinterpret_cast<EGLConfig>(EglNativeValue(
+                                     static_cast<VObject*>(args[1].ref))),
+                                 static_cast<EGLNativeWindowType>(native_window),
+                                 window_attributes);
+  if (surface != EGL_NO_SURFACE) {
+    state.guest.egl_window_surfaces[surface] = guest_surface;
+    state.guest.egl_gpu_surfaces.insert(guest_surface);
+    if (surface_texture != nullptr) {
+      state.guest.egl_gpu_surfaces.insert(surface_texture);
+    }
+    if (native_window != nullptr) {
+      state.guest.egl_external_surfaces.insert(surface);
+      state.guest.egl_external_surface_objects.insert(guest_surface);
+      if (surface_texture != nullptr) {
+        state.guest.egl_external_surface_objects.insert(surface_texture);
+      }
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_DEBUG, "DexVmGpu",
+                          "external window active guest=%u", guest_surface_id);
+#endif
+    }
+  }
+  return WrapEglNative(state, "Landroid/opengl/EGLSurface;",
+                       reinterpret_cast<uintptr_t>(surface));
+}
+
 Value EglCreateContext(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   *ok = true;
   if (n < 5 || args[0].ref == nullptr) return Value{};
@@ -4449,23 +4883,30 @@ Value EglDestroyContext(VMState&, VObject*, const Value* args, size_t n, bool* o
   return result;
 }
 
-Value EglDestroySurface(VMState&, VObject*, const Value* args, size_t n, bool* ok) {
+Value EglDestroySurface(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value result{};
   if (n < 2) return result;
+  EGLSurface surface =
+      reinterpret_cast<EGLSurface>(EglNativeValue(static_cast<VObject*>(args[1].ref)));
+  state.guest.egl_window_surfaces.erase(surface);
+  state.guest.egl_external_surfaces.erase(surface);
   result.i = eglDestroySurface(
       reinterpret_cast<EGLDisplay>(EglNativeValue(static_cast<VObject*>(args[0].ref))),
-      reinterpret_cast<EGLSurface>(EglNativeValue(static_cast<VObject*>(args[1].ref))));
+      surface);
   SetEglNativeValue(static_cast<VObject*>(args[1].ref), 0);
   return result;
 }
 
-Value EglTerminate(VMState&, VObject*, const Value* args, size_t n, bool* ok) {
+Value EglTerminate(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value result{};
   if (n < 1 || args[0].ref == nullptr) return result;
   result.i = eglTerminate(
       reinterpret_cast<EGLDisplay>(EglNativeValue(static_cast<VObject*>(args[0].ref))));
+  state.guest.egl_window_surfaces.clear();
+  state.guest.egl_gpu_surfaces.clear();
+  state.guest.egl_external_surfaces.clear();
   SetEglNativeValue(static_cast<VObject*>(args[0].ref), 0);
   return result;
 }
@@ -4477,13 +4918,62 @@ Value EglGetError(VMState&, VObject*, const Value*, size_t, bool* ok) {
   return result;
 }
 
-Value EglSwapBuffers(VMState&, VObject*, const Value* args, size_t n, bool* ok) {
+Value EglSwapBuffers(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value result{};
   if (n < 2) return result;
+  EGLSurface surface =
+      reinterpret_cast<EGLSurface>(EglNativeValue(static_cast<VObject*>(args[1].ref)));
   result.i = eglSwapBuffers(
       reinterpret_cast<EGLDisplay>(EglNativeValue(static_cast<VObject*>(args[0].ref))),
-      reinterpret_cast<EGLSurface>(EglNativeValue(static_cast<VObject*>(args[1].ref))));
+      surface);
+  auto mapped = state.guest.egl_window_surfaces.find(surface);
+  if (mapped != state.guest.egl_window_surfaces.end() && mapped->second != nullptr) {
+    VObject* guest_surface = mapped->second;
+    if (state.guest.egl_external_surfaces.find(surface) !=
+        state.guest.egl_external_surfaces.end()) {
+      return result;
+    }
+    VField* bitmap_field = FindInstanceField(guest_surface->klass, "mBitmap");
+    VObject* bitmap = bitmap_field == nullptr
+                          ? nullptr
+                          : reinterpret_cast<VObject*>(
+                                GetRefField(guest_surface, bitmap_field->offset));
+    int32_t width = 0;
+    int32_t height = 0;
+    VArray* pixels = nullptr;
+    if (bitmap != nullptr) {
+      if (VField* wf = FindInstanceField(bitmap->klass, "mWidth")) {
+        width = GetIField(bitmap, wf->offset);
+      }
+      if (VField* hf = FindInstanceField(bitmap->klass, "mHeight")) {
+        height = GetIField(bitmap, hf->offset);
+      }
+      if (VField* bf = FindInstanceField(bitmap->klass, "mBuffer")) {
+        pixels = reinterpret_cast<VArray*>(GetRefField(bitmap, bf->offset));
+      }
+    }
+    if (width > 0 && height > 0 && width * height <= 16'777'216 &&
+        pixels != nullptr && pixels->length >= width * height) {
+      std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+      glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+      for (int32_t y = 0; y < height; ++y) {
+        for (int32_t x = 0; x < width; ++x) {
+          const size_t source =
+              (static_cast<size_t>(height - 1 - y) * width + x) * 4;
+          const int32_t argb =
+              (static_cast<int32_t>(rgba[source + 3]) << 24) |
+              (static_cast<int32_t>(rgba[source]) << 16) |
+              (static_cast<int32_t>(rgba[source + 1]) << 8) |
+              static_cast<int32_t>(rgba[source + 2]);
+          std::memcpy(pixels->data() +
+                          (static_cast<size_t>(y) * width + x) * 8,
+                      &argb, sizeof(argb));
+        }
+      }
+      state.guest.layout_requested = true;
+    }
+  }
   return result;
 }
 

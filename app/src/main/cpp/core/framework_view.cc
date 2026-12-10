@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -38,6 +39,7 @@
 #include "core/builtins_api/unsafe.h"
 #include "core/framework_dialog.h"
 #include "core/popup_bridge.h"
+#include "runtime_session/session_state.h"
 
 // 点击回灌缝契约（bridge/ui_bridge_input.h）：viewId -> guest listener 注入。
 // 实现体在本 TU 尾部（dexvm::bridge 段）；登记表随 VM 会话存活。
@@ -688,6 +690,8 @@ Value TVInit(VMState& state, VObject* self, const Value* args, size_t n, bool* o
   if (size_f != nullptr) SetFField(self, size_f->offset, 30.0f);
   VField* color_f = FindInstanceField(self->klass, "mTextColor");
   if (color_f != nullptr) SetIField(self, color_f->offset, static_cast<int32_t>(0xFF000000));
+  VField* max_lines = FindInstanceField(self->klass, "mMaxLines");
+  if (max_lines != nullptr) SetIField(self, max_lines->offset, 0x7fffffff);
   return Value{};
 }
 
@@ -714,6 +718,7 @@ Value ButtonInit(VMState& state, VObject* self, const Value* args, size_t n, boo
 Value EditTextInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   TVInit(state, self, args, n, ok);
   if (!*ok) return Value{};
+  SetViewFocusable(state, self, true);
   VField* size_f = FindInstanceField(self->klass, "mTextSize");
   if (size_f != nullptr) SetFField(self, size_f->offset, 32.0f);  // 16sp
   VField* l = FindInstanceField(self->klass, "mPaddingLeft");
@@ -820,7 +825,55 @@ void SetViewBackgroundDrawable(VMState& state, VObject* view, ObjHeader* drawabl
       state.heap->Pin(view);
       state.heap->Pin(drawable);
     }
+    RefreshViewDrawableState(state, view);
+    state.guest.layout_requested = true;
   }
+}
+
+void RefreshViewDrawableState(VMState& state, VObject* view) {
+  if (view == nullptr || state.linker == nullptr) return;
+  ObjHeader* background = GetViewBackgroundDrawable(state, view);
+  if (background == nullptr || background->klass == nullptr ||
+      background->klass->descriptor !=
+          "Landroid/graphics/drawable/StateListDrawable;") {
+    return;
+  }
+  constexpr int32_t kFocused = 16842908;
+  constexpr int32_t kWindowFocused = 16842909;
+  constexpr int32_t kEnabled = 16842910;
+  constexpr int32_t kSelected = 16842913;
+  constexpr int32_t kPressed = 16842919;
+  constexpr int32_t kActivated = 16843518;
+  std::vector<int32_t> values;
+  values.reserve(6);
+  if (IsViewEnabled(state, view)) values.push_back(kEnabled);
+  if (state.guest.window_focused) values.push_back(kWindowFocused);
+  if (IsViewFocused(state, view)) values.push_back(kFocused);
+  auto pressed = state.guest.touch_pressed.find(view);
+  if (pressed != state.guest.touch_pressed.end() && pressed->second) {
+    values.push_back(kPressed);
+  }
+  if (IsViewSelected(state, view)) values.push_back(kSelected);
+  if (IsViewActivated(state, view)) values.push_back(kActivated);
+  VClass* int_array = state.linker->FindArrayClass(state.linker->PrimitiveClass('I'));
+  VArray* args_array =
+      int_array == nullptr ? nullptr
+                           : state.linker->AllocArray(
+                                 int_array, static_cast<int32_t>(values.size()));
+  if (args_array == nullptr) return;
+  for (size_t i = 0; i < values.size(); ++i) {
+    uint64_t slot = static_cast<uint32_t>(values[i]);
+    std::memcpy(args_array->data() + i * 8, &slot, sizeof(slot));
+  }
+  if (state.heap != nullptr) state.heap->Pin(args_array);
+  Value arg{};
+  arg.ref = reinterpret_cast<ObjHeader*>(args_array);
+  Value changed{};
+  if (!CallVirtual(state, reinterpret_cast<VObject*>(background), "setState",
+                   {"[I"}, "Z", &arg, 1, &changed)) {
+    state.ClearException();
+  }
+  if (state.heap != nullptr) state.heap->Unpin(args_array);
 }
 
 ObjHeader* GetViewBackgroundDrawable(VMState& state, VObject* view) {
@@ -875,7 +928,15 @@ int32_t GetViewNextFocusId(VMState& state, VObject* view, int direction) {
 
 bool IsViewFocusable(VMState& state, VObject* view) {
   auto found = state.guest.view_focusable.find(view);
-  return found != state.guest.view_focusable.end() && found->second;
+  if (found != state.guest.view_focusable.end() && found->second) return true;
+  for (VClass* klass = view == nullptr ? nullptr : view->klass; klass != nullptr;
+       klass = klass->super_class) {
+    if (klass->descriptor == "Landroid/widget/EditText;" ||
+        klass->descriptor == "Landroid/widget/AutoCompleteTextView;") {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool IsViewFocused(VMState& state, VObject* view) {
@@ -921,12 +982,15 @@ bool RequestViewFocus(VMState& state, VObject* view) {
   }
   for (VObject* candidate : stale) {
     state.guest.view_focused[candidate] = false;
+    RefreshViewDrawableState(state, candidate);
     NotifyViewFocus(state, candidate, false);
   }
   if (state.guest.focused_view == view) return true;
   state.guest.focused_view = view;
   state.guest.view_focused[view] = true;
+  RefreshViewDrawableState(state, view);
   NotifyViewFocus(state, view, true);
+  state.guest.layout_requested = true;
   return true;
 }
 
@@ -938,8 +1002,10 @@ void ClearViewFocus(VMState& state) {
   state.guest.focused_view = nullptr;
   for (VObject* candidate : stale) {
     state.guest.view_focused[candidate] = false;
+    RefreshViewDrawableState(state, candidate);
     NotifyViewFocus(state, candidate, false);
   }
+  state.guest.layout_requested = true;
 }
 
 void SetViewScale(VMState& state, VObject* view, float x, float y) {
@@ -1009,7 +1075,11 @@ bool IsViewEnabled(VMState& state, VObject* view) {
 }
 
 void SetViewEnabled(VMState& state, VObject* view, bool enabled) {
-  if (view != nullptr) state.guest.view_enabled[view] = enabled;
+  if (view != nullptr) {
+    state.guest.view_enabled[view] = enabled;
+    RefreshViewDrawableState(state, view);
+    state.guest.layout_requested = true;
+  }
 }
 
 bool GetViewFitsSystemWindows(VMState& state, VObject* view) {
@@ -1231,9 +1301,12 @@ Value ViewGroupIndexOfChild(VMState& state, VObject* self, const Value* args, si
 }
 
 Value ViewSetSelected(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   *ok = true;
-  if (n >= 1) state.guest.view_selected[self] = args[0].i != 0 ? 1 : 0;
+  if (n >= 1) {
+    state.guest.view_selected[self] = args[0].i != 0 ? 1 : 0;
+    RefreshViewDrawableState(state, self);
+    state.guest.layout_requested = true;
+  }
   return Value{};
 }
 
@@ -1249,9 +1322,12 @@ Value ViewIsSelected(VMState& state, VObject* self, const Value* args, size_t n,
 }
 
 Value ViewSetActivated(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   *ok = true;
-  if (n >= 1) state.guest.view_activated[self] = args[0].i != 0 ? 1 : 0;
+  if (n >= 1) {
+    state.guest.view_activated[self] = args[0].i != 0 ? 1 : 0;
+    RefreshViewDrawableState(state, self);
+    state.guest.layout_requested = true;
+  }
   return Value{};
 }
 
@@ -1711,6 +1787,47 @@ Value ViewScrollBy(VMState& state, VObject* self, const Value* args, size_t n, b
   target[0].i = x + args[0].i;
   target[1].i = y + args[1].i;
   return ViewScrollTo(state, self, target, 2, ok);
+}
+
+Value ViewOverScrollBy(VMState& state, VObject* self, const Value* args, size_t n,
+                       bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 9) return Value{};
+  const int32_t raw_x = args[2].i + args[0].i;
+  const int32_t raw_y = args[3].i + args[1].i;
+  int32_t next_x = raw_x;
+  int32_t next_y = raw_y;
+  bool clamped_x = false;
+  bool clamped_y = false;
+  if (args[4].i > 0) {
+    next_x = std::clamp(raw_x, -args[6].i, args[4].i + args[6].i);
+    clamped_x = next_x != raw_x;
+  }
+  if (args[5].i > 0) {
+    next_y = std::clamp(raw_y, -args[7].i, args[5].i + args[7].i);
+    clamped_y = next_y != raw_y;
+  }
+  Value over[4] = {};
+  over[0].i = next_x;
+  over[1].i = next_y;
+  over[2].i = clamped_x ? 1 : 0;
+  over[3].i = clamped_y ? 1 : 0;
+  if (!CallVirtual(state, self, "onOverScrolled", {"I", "I", "Z", "Z"}, "V",
+                   over, 4, nullptr) &&
+      state.HasPendingException()) {
+    state.ClearException();
+  }
+  if (clamped_x || clamped_y) {
+    state.guest.view_overscroll[self] = {
+        clamped_x ? next_x : 0, clamped_y ? next_y : 0};
+  } else {
+    state.guest.view_overscroll.erase(self);
+  }
+  MarkLayoutRequestedChain(state, self);
+  RequestGuestLayout(state);
+  Value result{};
+  result.i = clamped_x || clamped_y ? 1 : 0;
+  return result;
 }
 
 Value ViewRequestLayout(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -3059,9 +3176,16 @@ using dexvm::runtime::FindClickEntry;
 using dexvm::runtime::FindClickListener;
 using dexvm::runtime::FindLongClickListener;
 using dexvm::runtime::FindInstanceField;
+using dexvm::runtime::GetArrRef;
 using dexvm::runtime::GetIField;
+using dexvm::runtime::GetRefField;
+using dexvm::runtime::GuestFlingState;
 using dexvm::runtime::ObjHeader;
+using dexvm::runtime::SetFField;
+using dexvm::runtime::SetIField;
 using dexvm::runtime::Value;
+using dexvm::runtime::VArray;
+using dexvm::runtime::VClass;
 using dexvm::runtime::VField;
 using dexvm::runtime::VMState;
 using dexvm::runtime::VObject;
@@ -3250,6 +3374,17 @@ VObject* FindLiveViewByObjectId(VMState& state, uint32_t object_id) {
 }
 
 }  // namespace
+
+uint32_t GuestObjectIdForView(VMState& state, VObject* view) {
+  for (const auto& [candidate, entry] : ClickRegistry(state)) {
+    if (candidate == view) return entry.object_id;
+  }
+  return 0;
+}
+
+VObject* FindGuestViewByObjectId(VMState& state, uint32_t object_id) {
+  return FindLiveViewByObjectId(state, object_id);
+}
 
 std::string InjectGuestObjectFocus(VMState* vm_state, uint32_t object_id, bool focused) {
   if (vm_state == nullptr) {

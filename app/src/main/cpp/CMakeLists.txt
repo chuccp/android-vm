@@ -103,6 +103,8 @@ add_library(dexvm_runtime STATIC
   core/framework_content_storage.cc
   core/framework_resources_theme.cc
   core/framework_view.cc
+  core/framework_view_touch.cc
+  core/framework_view_ime.cc
   core/framework_window_host.cc
   core/intern_table.cc
   core/gc.cc
@@ -172,6 +174,7 @@ target_link_libraries(dexvm_framework PRIVATE dexvm_model dexvm_render_contract)
 
 add_library(dexvm_bridge STATIC
   bridge/bridge.cc
+  bridge/scene_protocol.cc
   bridge/ui_bridge_protocol.cc
 )
 target_link_libraries(dexvm_bridge PRIVATE dexvm_model dexvm_render_contract)

@@ -1,0 +1,241 @@
+package com.dexvm.host.runtime;
+
+import android.app.Activity;
+import android.util.Log;
+import android.view.View;
+import android.widget.FrameLayout;
+
+import com.dexvm.host.NativeBridge;
+import com.dexvm.host.scene.GuestSceneView;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.function.BooleanSupplier;
+
+/**
+ * Owns the single generic Guest Scene surface plus viewport/window scaling.
+ * Session orchestration remains outside this class.
+ */
+public final class GuestSurfaceHost {
+    private static final String TAG = "DexVmUiBridge";
+
+    public interface Listener {
+        boolean canResize();
+
+        void onFirstFrame();
+
+        void onError(String message, Throwable error);
+    }
+
+    private final Activity activity;
+    private final FrameLayout slot;
+    private final BooleanSupplier landscape;
+    private final Listener listener;
+    private GuestSceneView sceneView;
+    private View root;
+    private String apkPath;
+    private int processId;
+    private int windowWidth = 720;
+    private int windowHeight = 1600;
+    private int lastViewportWidth;
+    private int lastViewportHeight;
+
+    public GuestSurfaceHost(Activity activity, FrameLayout slot, String apkPath,
+                            BooleanSupplier landscape, Listener listener) {
+        this.activity = activity;
+        this.slot = slot;
+        this.apkPath = apkPath;
+        this.landscape = landscape;
+        this.listener = listener;
+    }
+
+    public void setApkPath(String apkPath) {
+        this.apkPath = apkPath;
+        if (sceneView != null) sceneView.setApkPath(apkPath);
+    }
+
+    public void setProcessId(int processId) {
+        this.processId = processId;
+    }
+
+    public void setWindowSize(int width, int height) {
+        windowWidth = width;
+        windowHeight = height;
+        try {
+            if (processId > 0) {
+                NativeBridge.nativeSetAppProcessWindowSize(processId, width, height);
+            } else {
+                NativeBridge.nativeSetGuestWindowSize(width, height);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public int windowWidth() {
+        return windowWidth;
+    }
+
+    public int windowHeight() {
+        return windowHeight;
+    }
+
+    public boolean isAvailable() {
+        return root != null && sceneView != null && sceneView.hasScene();
+    }
+
+    public View root() {
+        return root;
+    }
+
+    public GuestSceneView sceneView() {
+        return sceneView;
+    }
+
+    public View findPopupAnchor(int guestId) {
+        return sceneView == null ? null : sceneView.popupAnchor(guestId);
+    }
+
+    public boolean showIme() {
+        return sceneView != null && sceneView.showIme();
+    }
+
+    public boolean hideIme() {
+        return sceneView != null && sceneView.hideIme();
+    }
+
+    public void requestFullScene() {
+        try {
+            if (processId > 0) {
+                NativeBridge.nativeRequestAppProcessSnapshot(processId);
+            } else {
+                NativeBridge.nativeRequestUiSnapshot();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void showSurface(View content) {
+        if (slot == null || content == null) return;
+        slot.removeAllViews();
+        FrameLayout box = new FrameLayout(activity);
+        box.addView(content, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+        slot.addView(box, new FrameLayout.LayoutParams(windowWidth, windowHeight));
+        box.addOnLayoutChangeListener((view, left, top, right, bottom,
+                                       oldLeft, oldTop, oldRight, oldBottom) -> {
+            View viewport = (View) view.getParent();
+            if (viewport == null) return;
+            int width = viewport.getWidth();
+            int height = viewport.getHeight();
+            if (width <= 0 || height <= 0) return;
+            boolean viewportChanged = lastViewportWidth > 0 && lastViewportHeight > 0
+                    && (width != lastViewportWidth || height != lastViewportHeight);
+            lastViewportWidth = width;
+            lastViewportHeight = height;
+            if (viewportChanged && listener.canResize()) {
+                resizeForViewport(view, width, height);
+            }
+            view.setPivotX(0f);
+            view.setPivotY(0f);
+            float scale = Math.min(width / (float) windowWidth, height / (float) windowHeight);
+            view.setScaleX(scale);
+            view.setScaleY(scale);
+            view.setTranslationX((width - windowWidth * scale) * 0.5f);
+            view.setTranslationY((height - windowHeight * scale) * 0.5f);
+        });
+    }
+
+    public void attachSnapshot() {
+        try {
+            byte[] envelope = NativeBridge.nativeGetViewSnapshot();
+            if (envelope == null) return;
+            if (envelope.length < 7 || (envelope[6] & 0xFF) != 1) {
+                requestFullScene();
+                return;
+            }
+            if (!installScene(envelope)) {
+                listener.onError("首帧 Scene 解码失败", null);
+            }
+        } catch (Throwable error) {
+            listener.onError("首帧 Scene 应用失败", error);
+        }
+    }
+
+    public void applyFrames(byte[] blob) {
+        ByteBuffer buffer = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN);
+        int count = buffer.getInt();
+        for (int index = 0; index < count; index++) {
+            if (buffer.remaining() < 4) break;
+            int length = buffer.getInt();
+            if (length <= 0 || length > buffer.remaining()) break;
+            byte[] envelope = new byte[length];
+            buffer.get(envelope);
+            try {
+                if (!installScene(envelope)) {
+                    Log.w(TAG, "scene frame rejected revision="
+                            + (envelope.length >= 16
+                            ? ByteBuffer.wrap(envelope).order(ByteOrder.LITTLE_ENDIAN).getInt(8) : -1));
+                    requestFullScene();
+                }
+            } catch (Throwable error) {
+                Log.e(TAG, "session scene apply failed", error);
+                listener.onError("Scene 帧应用失败", error);
+            }
+        }
+    }
+
+    private boolean installScene(byte[] envelope) {
+        boolean first = sceneView == null;
+        if (sceneView == null) {
+            sceneView = new GuestSceneView(activity);
+            sceneView.setApkPath(apkPath);
+        }
+        if (!sceneView.setScene(envelope)) return false;
+        if (root != sceneView) {
+            root = sceneView;
+            showSurface(sceneView);
+        }
+        if (first) listener.onFirstFrame();
+        return true;
+    }
+
+    public void clear() {
+        if (sceneView != null) {
+            sceneView.clearScene();
+            sceneView = null;
+        }
+        root = null;
+        lastViewportWidth = 0;
+        lastViewportHeight = 0;
+        if (slot != null) slot.removeAllViews();
+    }
+
+    private void resizeForViewport(View view, int width, int height) {
+        int nextWidth;
+        int nextHeight;
+        if (landscape.getAsBoolean()) {
+            nextWidth = 1920;
+            nextHeight = 1080;
+        } else {
+            float guestDensity = 2.0f;
+            float hostDensity = activity.getResources().getDisplayMetrics().density;
+            nextWidth = Math.round(width * guestDensity / hostDensity);
+            int desiredHeight = Math.round(nextWidth * (float) height / width);
+            nextHeight = Math.max(480, Math.min(desiredHeight, 2000));
+        }
+        if (nextWidth == windowWidth && nextHeight == windowHeight) return;
+        windowWidth = nextWidth;
+        windowHeight = nextHeight;
+        try {
+            if (processId > 0) {
+                NativeBridge.nativeSetAppProcessWindowSize(
+                        processId, windowWidth, windowHeight);
+            } else {
+                NativeBridge.nativeSetGuestWindowSize(windowWidth, windowHeight);
+            }
+        } catch (Throwable ignored) {
+        }
+        view.setLayoutParams(new FrameLayout.LayoutParams(windowWidth, windowHeight));
+    }
+}

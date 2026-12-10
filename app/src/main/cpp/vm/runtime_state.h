@@ -31,6 +31,13 @@ struct PopupRef {
   VObject* anchor = nullptr;
 };
 
+struct GuestFlingState {
+  VObject* view = nullptr;
+  float velocity_x = 0.0f;
+  float velocity_y = 0.0f;
+  int32_t elapsed_ms = 0;
+};
+
 struct GuestServiceBinding {
   VObject* connection = nullptr;
   VObject* binder = nullptr;
@@ -62,10 +69,37 @@ struct GuestVmState {
   std::map<VObject*, VObject*> view_overlays;
   std::map<VObject*, ObjHeader*> touch_delegates;
   std::map<VObject*, ObjHeader*> touch_listeners;
+  std::map<VObject*, bool> touch_pressed;
+  std::map<VObject*, int64_t> touch_down_time;
+  std::map<VObject*, float> touch_down_x;
+  std::map<VObject*, float> touch_down_y;
+  std::map<VObject*, bool> touch_long_dispatched;
+  std::map<VObject*, std::pair<int32_t, int32_t>> text_selection;
+  VObject* pointer_target = nullptr;
+  float pointer_down_global_x = 0.0f;
+  float pointer_down_global_y = 0.0f;
+  float pointer_target_x = 0.0f;
+  float pointer_target_y = 0.0f;
+  float pointer_last_global_x = 0.0f;
+  float pointer_last_global_y = 0.0f;
+  int64_t pointer_down_time = 0;
+  int64_t pointer_last_event_time = 0;
+  float pointer_velocity_x = 0.0f;
+  float pointer_velocity_y = 0.0f;
+  bool pointer_handled = false;
+  VObject* pointer_capture_view = nullptr;
+  std::vector<GuestFlingState> active_flings;
   std::map<VObject*, std::vector<VObject*>> component_callbacks;
   std::map<VObject*, std::vector<std::string>> intent_filter_actions;
   std::map<VObject*, std::vector<std::string>> intent_filter_categories;
   std::map<VObject*, std::pair<int32_t, int32_t>> view_min_sizes;
+  std::map<VObject*, std::pair<int32_t, int32_t>> view_overscroll;
+  int32_t overscroll_age_ms = -1;
+  bool overscroll_snapshot_seen = false;
+  std::map<void*, VObject*> egl_window_surfaces;
+  std::set<VObject*> egl_gpu_surfaces;
+  std::set<void*> egl_external_surfaces;
+  std::set<VObject*> egl_external_surface_objects;
   std::map<VObject*, VObject*> fragment_manager_by_activity;
   std::map<VObject*, VObject*> fragment_manager_host;
   std::map<VObject*, std::vector<VObject*>> fragment_lists;

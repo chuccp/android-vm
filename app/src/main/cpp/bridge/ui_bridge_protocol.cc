@@ -4,6 +4,7 @@
 // 第一类，后续 Context 服务/Window/资源复用同骨架）。
 #include "bridge/ui_bridge_protocol.h"
 
+#include "bridge/scene_protocol.h"
 #include <algorithm>
 #include <cstring>
 #include <functional>
@@ -192,6 +193,22 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
     PutI32(out, ViewI(d, "mStrokeColor"));
     PutF32(out, ViewF(d, "mDashWidth"));
     PutF32(out, ViewF(d, "mDashGap"));
+    return;
+  }
+  if (desc == "Landroid/graphics/drawable/StateListDrawable;") {
+    ObjHeader* current = ViewRef(d, "mCurrentDrawable");
+    if (current == nullptr) {
+      ObjHeader* drawables = ViewRef(d, "mDrawables");
+      VArray* data = drawables == nullptr
+                         ? nullptr
+                         : reinterpret_cast<VArray*>(
+                               ViewRef(reinterpret_cast<VObject*>(drawables),
+                                       "elementData"));
+      if (data != nullptr && data->length > 0) {
+        std::memcpy(&current, data->data(), sizeof(current));
+      }
+    }
+    EncodeDrawableSpec(current, out, depth + 1);
     return;
   }
   // FocusSkinDrawable 是四层状态皮肤。四层必须一起投影：未聚焦时也要把焦点层
@@ -612,7 +629,7 @@ void PutDrawCmd(std::vector<uint8_t>& b, const DrawCommand& c) {
   PutU32(b, c.color);
   if (c.op == DrawOp::kDrawText) {
     PutStr16(b, c.text);
-  } else if (c.op == DrawOp::kDrawBitmap) {
+  } else if (c.op == DrawOp::kDrawBitmap || c.op == DrawOp::kClipPath) {
     PutU32(b, static_cast<uint32_t>(c.bits.size()));
     for (uint32_t px : c.bits) PutU32(b, px);
   } else {
@@ -630,7 +647,7 @@ DrawCommand GetDrawCmd(Reader& r) {
   c.color = r.U32();
   if (c.op == DrawOp::kDrawText) {
     c.text = r.Str16();
-  } else if (c.op == DrawOp::kDrawBitmap) {
+  } else if (c.op == DrawOp::kDrawBitmap || c.op == DrawOp::kClipPath) {
     uint32_t bits_len = r.U32();
     if (!r.Need(static_cast<size_t>(bits_len) * 4)) {
       r.ok = false;
@@ -1133,6 +1150,11 @@ uint32_t StableViewId(dexvm::mem::Heap* heap, dexvm::runtime::VObject* view) {
 }
 }  // namespace
 
+uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
+                             dexvm::runtime::VObject* object) {
+  return object == nullptr ? 0 : StableViewId(state.heap, object);
+}
+
 ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
   ViewSnapshot snap;
   if (content_view == nullptr) return snap;
@@ -1229,6 +1251,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             PropValue::Int(dexvm::runtime::GetViewBackgroundTint(state, view)));
         add(kPropIsViewGroup, PropValue::Bool(IsViewGroupInstance(view)));
         if (ObjHeader* bg_drawable = dexvm::runtime::GetViewBackgroundDrawable(state, view)) {
+          dexvm::runtime::RefreshViewDrawableState(state, view);
           std::vector<uint8_t> encoded;
           EncodeDrawableSpec(bg_drawable, &encoded, 0);
           if (!encoded.empty()) add(kPropBackgroundDrawable, PropValue::Bytes(std::move(encoded)));
@@ -1261,6 +1284,18 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropTranslationZ,
             PropValue::Float(dexvm::runtime::GetViewTranslationZ(state, view)));
         add(kPropScroll, PropValue::Point(ViewI(view, "mScrollX"), ViewI(view, "mScrollY")));
+        auto overscroll = state.guest.view_overscroll.find(view);
+#if defined(__ANDROID__)
+        if (overscroll != state.guest.view_overscroll.end()) {
+          state.guest.overscroll_snapshot_seen = true;
+          state.guest.overscroll_age_ms = 0;
+        }
+#endif
+        add(kPropOverscroll,
+            overscroll == state.guest.view_overscroll.end()
+                ? PropValue::Point(0, 0)
+                : PropValue::Point(overscroll->second.first,
+                                   overscroll->second.second));
         add(kPropMeasured,
             PropValue::Point(ViewI(view, "mMeasuredWidth"), ViewI(view, "mMeasuredHeight")));
         add(kPropOrientation, PropValue::Int(ViewI(view, "mOrientation")));
@@ -1322,6 +1357,55 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             if (!pixels.empty()) add(kPropImagePixels, PropValue::Bytes(std::move(pixels)));
           }
         }
+        bool surface_view = FindField(view->klass, "mSurface") != nullptr;
+        for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+          if (k->descriptor == "Landroid/view/SurfaceView;" ||
+              k->descriptor == "Landroid/view/TextureView;") {
+            surface_view = true;
+            break;
+          }
+        }
+        if (surface_view) {
+          ObjHeader* surface_ref = ViewRef(view, "mSurface");
+          ObjHeader* surface_bitmap = nullptr;
+          bool external_active = false;
+          if (surface_ref != nullptr && surface_ref->klass != nullptr) {
+            VObject* guest_surface = reinterpret_cast<VObject*>(surface_ref);
+            add(kPropGuestSurfaceObjectId,
+                PropValue::Int(static_cast<int32_t>(StableViewId(
+                    state.heap, guest_surface))));
+            external_active =
+                state.guest.egl_external_surface_objects.count(guest_surface) != 0;
+            if (surface_ref->klass->descriptor == "Landroid/view/Surface;") {
+              surface_bitmap = ViewRef(reinterpret_cast<VObject*>(surface_ref),
+                                       "mBitmap");
+              if (surface_bitmap == nullptr) {
+                ObjHeader* texture =
+                    ViewRef(reinterpret_cast<VObject*>(surface_ref),
+                            "mSurfaceTexture");
+                if (texture != nullptr) {
+                  external_active =
+                      external_active ||
+                      state.guest.egl_external_surface_objects.count(
+                          reinterpret_cast<VObject*>(texture)) != 0;
+                  surface_bitmap =
+                      ViewRef(reinterpret_cast<VObject*>(texture), "mBitmap");
+                }
+              }
+            } else if (surface_ref->klass->descriptor ==
+                       "Landroid/graphics/SurfaceTexture;") {
+              surface_bitmap =
+                  ViewRef(reinterpret_cast<VObject*>(surface_ref), "mBitmap");
+            }
+          }
+          add(kPropGuestSurfaceExternalActive, PropValue::Bool(external_active));
+          if (surface_bitmap != nullptr) {
+            std::vector<uint8_t> pixels = EncodeBitmapPixels(surface_bitmap);
+            if (!pixels.empty()) {
+              add(kPropSurfacePixels, PropValue::Bytes(std::move(pixels)));
+            }
+          }
+        }
         if (FindField(view->klass, "mScaleType") != nullptr) {
           add(kPropImageScaleType,
               PropValue::Int(EnumOrdinal(ViewRef(view, "mScaleType"))));
@@ -1334,6 +1418,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           }
         }
         add(kPropProgress, PropValue::Int(ViewI(view, "mProgress")));
+        if (FindField(view->klass, "mMax") != nullptr) {
+          add(kPropProgressMax, PropValue::Int(ViewI(view, "mMax")));
+        }
         if (FindField(view->klass, "mCurrentItem") != nullptr) {
           add(kPropPagerItem, PropValue::Int(ViewI(view, "mCurrentItem")));
         }
@@ -1396,7 +1483,11 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         // CompoundButton/CheckedTextView 选中态（宿主可勾选控件状态同步）。
         if (FindField(view->klass, "mChecked") != nullptr) {
           add(kPropChecked, PropValue::Bool(ViewI(view, "mChecked") != 0));
+          add(kPropCheckable, PropValue::Bool(true));
         }
+        add(kPropViewInputType, PropValue::Int(ViewI(view, "mInputType")));
+        add(kPropMaxLines, PropValue::Int(ViewI(view, "mMaxLines")));
+        add(kPropEllipsize, PropValue::Int(EnumOrdinal(ViewRef(view, "mEllipsize"))));
         // DrawerLayout 开合态（宿主真 androidx DrawerLayout 按此状态开合；
         // 宿主手势开合经 nativeDispatchViewDrawer 反向回灌 guest）。
         if (FindField(view->klass, "mDrawerOpen") != nullptr) {
@@ -1529,12 +1620,11 @@ ViewTreeMirror& GlobalViewTreeMirror() {
 void ResetUiBridgeProtocol() {
   GlobalProtocolSink().Clear();
   GlobalViewTreeMirror().Reset();
+  ResetSceneFrameCache();
 }
 
 bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_t height,
                     dexvm::render::RenderOutput* output) {
-  (void)width;
-  (void)height;
   if (state == nullptr || content_view == nullptr || output == nullptr) return false;
   ViewSnapshot snap = BuildSnapshotFromGuest(*state, content_view);
 #if defined(__ANDROID__)
@@ -1552,8 +1642,10 @@ bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_
   }
 #endif
   if (snap.nodes.empty()) return false;
-  std::vector<uint8_t> env =
-      GlobalViewTreeMirror().Submit(snap, GlobalProtocolSink().stream());
+  // Product path: Guest traversal -> class-agnostic Scene -> full/patch.
+  // UiBridgeMaterializer remains offline golden data only.
+  dexvm::render::SceneFrame scene = BuildSceneFrame(snap, width, height);
+  std::vector<uint8_t> env = SubmitSceneFrame(scene);
   return output->PresentViewTree(std::move(env));
 }
 

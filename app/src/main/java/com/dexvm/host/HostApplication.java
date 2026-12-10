@@ -4,6 +4,13 @@ import android.app.Application;
 import android.content.Context;
 import android.util.Log;
 
+import com.dexvm.host.catalog.ApkCatalog;
+import com.dexvm.host.platform.FontBridge;
+import com.dexvm.host.platform.SkiaPathBridge;
+import com.dexvm.host.platform.TlsBridge;
+import com.dexvm.host.runtime.GuestSessionCoordinator;
+import com.dexvm.host.runtime.GuestSessionGateway;
+
 /**
  * Process-scoped host services. Activity and Service objects obtain the same
  * catalog and native session gateway from here instead of owning independent
@@ -22,7 +29,7 @@ public final class HostApplication extends Application {
         instance = this;
     }
 
-    static HostApplication from(Context context) {
+    public static HostApplication from(Context context) {
         Context appContext = context.getApplicationContext();
         if (!(appContext instanceof HostApplication)) {
             throw new IllegalStateException("HostApplication is not installed");
@@ -30,25 +37,25 @@ public final class HostApplication extends Application {
         return (HostApplication) appContext;
     }
 
-    synchronized ApkCatalog catalog() {
+    public synchronized ApkCatalog catalog() {
         if (catalog == null) catalog = new ApkCatalog(this);
         return catalog;
     }
 
-    static ApkCatalog catalog(Context context) {
+    public static ApkCatalog catalog(Context context) {
         return from(context).catalog();
     }
 
-    static GuestSessionGateway sessionGateway() {
+    public static GuestSessionGateway sessionGateway() {
         HostApplication app = instance;
         return app == null ? null : app.sessionCoordinator.current();
     }
 
-    GuestSessionCoordinator sessionCoordinator() {
+    public GuestSessionCoordinator sessionCoordinator() {
         return sessionCoordinator;
     }
 
-    synchronized void startHostWorkers() {
+    public synchronized void startHostWorkers() {
         if (hostWorkersStarted) return;
         hostWorkersStarted = true;
         startHostWorker("TLS", TlsBridge::start);

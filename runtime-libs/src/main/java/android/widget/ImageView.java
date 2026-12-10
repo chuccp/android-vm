@@ -2,6 +2,7 @@ package android.widget;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.ColorFilter;
 import android.graphics.Matrix;
 import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
@@ -35,6 +36,11 @@ public class ImageView extends View {
     // 字段名与桥接 props 契约对齐（ui_bridge_protocol 读 mImageResource）。
     private int mImageResource;
     private Uri mUri;
+    private int mImageAlpha = 255;
+    private ColorFilter mColorFilter;
+    private boolean mAdjustViewBounds;
+    private int mMaxWidth = Integer.MAX_VALUE;
+    private int mMaxHeight = Integer.MAX_VALUE;
 
     public ImageView(Context context) {
         super(context);
@@ -50,16 +56,22 @@ public class ImageView extends View {
 
     public void setImageResource(int resId) {
         this.mImageResource = resId;
+        this.mDrawable = null;
+        this.mBitmap = null;
     }
 
     public void setImageURI(Uri uri) {
         this.mUri = uri;
+        this.mImageResource = 0;
+        this.mDrawable = null;
+        this.mBitmap = null;
     }
 
     public void setImageDrawable(Drawable drawable) {
         this.mDrawable = drawable;
         this.mBitmap = drawable instanceof BitmapDrawable
                 ? ((BitmapDrawable) drawable).getBitmap() : null;
+        applyDrawableEffects();
     }
 
     /**
@@ -73,12 +85,29 @@ public class ImageView extends View {
         int w = getPaddingLeft() + getPaddingRight();
         int h = getPaddingTop() + getPaddingBottom();
         Drawable d = this.mDrawable;
+        int dw = -1;
+        int dh = -1;
         if (d != null) {
-            int dw = d.getIntrinsicWidth();
-            int dh = d.getIntrinsicHeight();
+            dw = d.getIntrinsicWidth();
+            dh = d.getIntrinsicHeight();
             if (dw > 0) w += dw;
             if (dh > 0) h += dh;
         }
+        if (d != null && mAdjustViewBounds && dw > 0 && dh > 0) {
+            int availableWidth = View.MeasureSpec.getSize(widthMeasureSpec);
+            int availableHeight = View.MeasureSpec.getSize(heightMeasureSpec);
+            if (availableWidth > 0 && availableHeight > 0) {
+                float scale = Math.min(
+                        availableWidth / (float) (dw + getPaddingLeft() + getPaddingRight()),
+                        availableHeight / (float) (dh + getPaddingTop() + getPaddingBottom()));
+                if (scale > 0f && scale < 1f) {
+                    w = Math.round(w * scale);
+                    h = Math.round(h * scale);
+                }
+            }
+        }
+        w = Math.min(w, mMaxWidth);
+        h = Math.min(h, mMaxHeight);
         setMeasuredDimension(resolveSize(w, widthMeasureSpec),
                 resolveSize(h, heightMeasureSpec));
     }
@@ -86,27 +115,37 @@ public class ImageView extends View {
     public void setImageBitmap(Bitmap bm) {
         this.mBitmap = bm;
         this.mDrawable = null;
+        applyDrawableEffects();
     }
 
     public void setImageState(int[] state, boolean merge) {
+        if (mDrawable != null) mDrawable.setState(state);
     }
 
     public void setImageLevel(int level) {
+        if (mDrawable != null) mDrawable.setLevel(level);
     }
 
     public void setBackgroundResource(int resId) {
+        super.setBackgroundResource(resId);
     }
 
     public void setBackground(Drawable background) {
+        super.setBackground(background);
     }
 
     public void setColorFilter(int color) {
+        setColorFilter(color, PorterDuff.Mode.SRC_ATOP);
     }
 
     public void setColorFilter(int color, PorterDuff.Mode mode) {
+        this.mColorFilter = new android.graphics.PorterDuffColorFilter(color, mode);
+        applyDrawableEffects();
     }
 
     public void clearColorFilter() {
+        this.mColorFilter = null;
+        applyDrawableEffects();
     }
 
     public Drawable getDrawable() {
@@ -122,16 +161,24 @@ public class ImageView extends View {
     }
 
     public void setAdjustViewBounds(boolean adjustViewBounds) {
+        this.mAdjustViewBounds = adjustViewBounds;
     }
 
     public void setMaxWidth(int maxWidth) {
+        if (maxWidth < 0) throw new IllegalArgumentException("maxWidth < 0");
+        this.mMaxWidth = maxWidth;
+        requestLayout();
     }
 
     public void setMaxHeight(int maxHeight) {
+        if (maxHeight < 0) throw new IllegalArgumentException("maxHeight < 0");
+        this.mMaxHeight = maxHeight;
+        requestLayout();
     }
 
     public void setImageMatrix(Matrix matrix) {
-        this.mMatrix = matrix;
+        if (matrix == null) throw new NullPointerException("matrix");
+        this.mMatrix = new Matrix(matrix);
     }
 
     public Matrix getImageMatrix() {
@@ -139,9 +186,15 @@ public class ImageView extends View {
     }
 
     public void setSelected(boolean selected) {
+        super.setSelected(selected);
     }
 
     public void setAlpha(int alpha) {
+        if (alpha < 0 || alpha > 255) {
+            throw new IllegalArgumentException("alpha must be in [0, 255]");
+        }
+        this.mImageAlpha = alpha;
+        applyDrawableEffects();
     }
 
     private android.content.res.ColorStateList mImageTintList;
@@ -167,5 +220,15 @@ public class ImageView extends View {
     }
 
     public void setCropToPadding(boolean cropToPadding) {
+    }
+
+    public int getImageAlpha() {
+        return mImageAlpha;
+    }
+
+    private void applyDrawableEffects() {
+        if (mDrawable == null) return;
+        mDrawable.setAlpha(mImageAlpha);
+        mDrawable.setColorFilter(mColorFilter);
     }
 }

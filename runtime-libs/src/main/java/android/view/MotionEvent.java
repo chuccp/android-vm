@@ -32,6 +32,13 @@ public final class MotionEvent extends InputEvent {
     public static final int AXIS_TOOL_MAJOR = 6;
     public static final int AXIS_TOOL_MINOR = 7;
     public static final int AXIS_ORIENTATION = 8;
+    public static final int AXIS_Z = 11;
+    public static final int AXIS_RZ = 12;
+    public static final int AXIS_HAT_X = 15;
+    public static final int AXIS_HAT_Y = 16;
+    public static final int AXIS_THROTTLE = 17;
+    public static final int AXIS_GAS = 22;
+    public static final int AXIS_BRAKE = 23;
 
     public static final int TOOL_TYPE_UNKNOWN = 0;
     public static final int TOOL_TYPE_FINGER = 1;
@@ -53,6 +60,7 @@ public final class MotionEvent extends InputEvent {
     private final float[] mRawX = new float[MAX_POINTERS];
     private final float[] mRawY = new float[MAX_POINTERS];
     private final int[] mPointerIds = new int[MAX_POINTERS];
+    private final float[] mAxes = new float[64];
     private int mPointerCount;
     private int mAction;
     private long mDownTime;
@@ -246,6 +254,7 @@ public final class MotionEvent extends InputEvent {
             e.mRawY[i] = other.mRawY[i];
             e.mPointerIds[i] = other.mPointerIds[i];
         }
+        System.arraycopy(other.mAxes, 0, e.mAxes, 0, e.mAxes.length);
         return e;
     }
 
@@ -306,6 +315,24 @@ public final class MotionEvent extends InputEvent {
 
     public final float getY(int pointerIndex) {
         return this.mY[pointerIndex];
+    }
+
+    public final float getAxisValue(int axis) {
+        if (axis < 0 || axis >= mAxes.length) return 0f;
+        if (axis == AXIS_X) return getX();
+        if (axis == AXIS_Y) return getY();
+        return mAxes[axis];
+    }
+
+    public final float getAxisValue(int axis, int pointerIndex) {
+        if (axis == AXIS_X || axis == AXIS_Y) {
+            return axis == AXIS_X ? getX(pointerIndex) : getY(pointerIndex);
+        }
+        return pointerIndex == 0 ? getAxisValue(axis) : 0f;
+    }
+
+    public final float getRawAxisValue(int axis) {
+        return getAxisValue(axis);
     }
 
     public final float getRawX() {

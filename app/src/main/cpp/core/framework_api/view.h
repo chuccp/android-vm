@@ -99,6 +99,8 @@ Value ViewRequestApplyInsets(VMState& state, VObject* self, const Value* args, s
                              bool* ok);
 Value ViewScrollTo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewScrollBy(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ViewOverScrollBy(VMState& state, VObject* self, const Value* args, size_t n,
+                       bool* ok);
 Value ViewSetTag0(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewSetTagKeyed(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewSetTranslationX(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

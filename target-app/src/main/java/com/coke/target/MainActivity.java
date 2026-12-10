@@ -43,6 +43,7 @@ import android.widget.DatePicker;
 import android.widget.EditText;
 import android.widget.ExpandableListView;
 import android.widget.FrameLayout;
+import android.view.TextureView;
 import android.widget.GridView;
 import android.widget.GridLayout;
 import android.widget.ImageButton;
@@ -157,6 +158,24 @@ public final class MainActivity extends FragmentActivity {
             portable.setPadding(48, 48, 48, 48);
             setContentView(portable);
         }
+        TextureView externalSurfaceProbe = new TextureView(this);
+        externalSurfaceProbe.setAlpha(0.01f);
+        android.view.ViewGroup probeContainer =
+                (android.view.ViewGroup) findViewById(R.id.runtime_panel_slot);
+        if (probeContainer != null) {
+            probeContainer.addView(externalSurfaceProbe,
+                    new android.view.ViewGroup.LayoutParams(48, 48));
+        } else {
+            addContentView(externalSurfaceProbe, new FrameLayout.LayoutParams(48, 48));
+        }
+        new Thread(() -> {
+            try {
+                Thread.sleep(2000);
+                RuntimeGraphicsProbe.runExternalSurface(externalSurfaceProbe);
+            } catch (Throwable ignored) {
+            }
+        }, "RuntimeExternalSurfaceProbe").start();
+        new Thread(() -> RuntimeGraphicsProbe.run(this), "RuntimeGraphicsProbe").start();
         configureWindowForGallery();
     }
 
@@ -206,9 +225,11 @@ public final class MainActivity extends FragmentActivity {
         capabilityStatus = (TextView) findViewById(R.id.runtime_capability_status);
         mediaStatus = (TextView) findViewById(R.id.runtime_media_status);
         probeView = (TextView) findViewById(R.id.runtime_compiled_label);
-        probeView.setText(
-                "Compiled Binary XML orientation=" +
-                getResources().getConfiguration().orientation);
+        if (probeView != null) {
+            probeView.setText(
+                    "Compiled Binary XML orientation=" +
+                    getResources().getConfiguration().orientation);
+        }
         String contextResult;
         try {
             contextResult =
@@ -216,12 +237,14 @@ public final class MainActivity extends FragmentActivity {
         } catch (Throwable failure) {
             contextResult = "Context=error:" + failure.getMessage();
         }
-        capabilityStatus.setText(
-                "Android specials: bundle=127 intent=15 " +
-                "orientation=" +
-                getResources().getConfiguration().orientation + " " +
-                RuntimeLibraryCompatibilityFixture.packageManagerSummary(this) +
-                " " + contextResult);
+        if (capabilityStatus != null) {
+            capabilityStatus.setText(
+                    "Android specials: bundle=127 intent=15 " +
+                    "orientation=" +
+                    getResources().getConfiguration().orientation + " " +
+                    RuntimeLibraryCompatibilityFixture.packageManagerSummary(this) +
+                    " " + contextResult);
+        }
         wireSectionDrawer();
         wireExtendedWidgets();
         wireAdvancedWidgets();

@@ -144,6 +144,15 @@ enum PropKey : uint16_t {
   kPropTextClockFormat24 = 81,
   kPropTextClockFormat12 = 82,
   kPropDisplayedChild = 83,
+  kPropViewInputType = 84,      // kInt — TextView.mInputType（IME 代理）
+  kPropCheckable = 85,          // kBool — CompoundButton/CheckedTextView
+  kPropSurfacePixels = 86,      // kBytes — SurfaceView/TextureView CPU buffer
+  kPropMaxLines = 87,           // kInt — TextView.maxLines
+  kPropEllipsize = 88,          // kInt — TextUtils.TruncateAt ordinal
+  kPropProgressMax = 89,
+  kPropOverscroll = 90,
+  kPropGuestSurfaceObjectId = 91,
+  kPropGuestSurfaceExternalActive = 92, // kBool — EGL writes the host Surface
 };
 
 struct PropValue {
@@ -183,6 +192,9 @@ struct ViewNode {
   std::vector<Prop> props;
   std::vector<uint32_t> children; // 子节点 object_id（展开序追加）
 };
+
+uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
+                             dexvm::runtime::VObject* object);
 
 struct ViewSnapshot {
   uint32_t revision = 0;

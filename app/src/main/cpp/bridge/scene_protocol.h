@@ -1,0 +1,45 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "bridge/ui_bridge_protocol.h"
+#include "render_contract/scene_graph.h"
+
+namespace dexvm::bridge {
+
+constexpr uint16_t kSceneProtocolVersion = 7;
+constexpr uint32_t kSceneMaxNodes = 200000;
+constexpr uint32_t kSceneMaxLayers = 32;
+constexpr uint32_t kSceneMaxResources = 200000;
+constexpr uint32_t kSceneMaxResourceBytes = 64u * 1024u * 1024u;
+
+// Builds the product scene model from the current Guest View traversal.
+// Host consumes only this model; View class names are diagnostics and never
+// reach the wire as rendering instructions.
+render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
+                                   int32_t viewport_width,
+                                   int32_t viewport_height);
+
+std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame);
+bool ParseSceneFrame(const uint8_t* data, size_t size,
+                     render::SceneFrame* frame, std::string* error);
+
+render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
+                                   const render::SceneFrame& next);
+std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch);
+bool ApplyScenePatch(const render::SceneFrame& base,
+                     const render::ScenePatch& patch,
+                     render::SceneFrame* frame, std::string* error);
+
+// The live session uses one Scene mirror: the first submit is full, following
+// submits are patches against the prior successful revision.
+std::vector<uint8_t> SubmitSceneFrame(const render::SceneFrame& frame);
+
+void CacheSceneFrame(const render::SceneFrame& frame);
+std::vector<uint8_t> CopyLastSceneFrame();
+void ResetSceneFrameCache();
+uint32_t LastSceneRevision();
+
+}  // namespace dexvm::bridge

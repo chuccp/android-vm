@@ -77,6 +77,8 @@ class Canvas {
   void GetMatrix6(float out[6]) const;
   void SetMatrix6(const float m[6]);
   int32_t Save();
+  int32_t SaveLayerAlpha(float left, float top, float right, float bottom,
+                         int32_t alpha);
   void Restore();
   void RestoreToCount(int32_t count);
   bool ClipRectF(float l, float t, float r, float b);
@@ -95,6 +97,9 @@ class Canvas {
   // 8x8 字体光栅化已退役（不产像素）。
   void DrawText(const uint16_t* chars, int32_t len, int32_t x, int32_t y, float text_size,
                 uint32_t argb);
+  void DrawTextStyled(const uint16_t* chars, int32_t len, int32_t x, int32_t y,
+                      float text_size, uint32_t argb, int32_t align,
+                      float letter_spacing);
   void DrawLineF(float x0, float y0, float x1, float y1, float stroke_w, uint32_t argb,
                  int32_t cap);
   void DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w, uint32_t argb,

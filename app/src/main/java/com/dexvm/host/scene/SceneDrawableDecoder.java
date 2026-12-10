@@ -1,0 +1,144 @@
+package com.dexvm.host.scene;
+
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+/** Decodes Guest Drawable specs without materializing a host widget. */
+final class SceneDrawableDecoder {
+    static Drawable decode(byte[] encoded) {
+        if (encoded == null || encoded.length == 0) return null;
+        try {
+            return decode(ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Drawable decode(ByteBuffer in) {
+        int kind = in.get() & 0xFF;
+        if (kind == 1) return new ColorDrawable(in.getInt());
+        if (kind == 2) {
+            int shape = in.getInt();
+            int orientation = in.getInt();
+            int color = in.getInt();
+            int colorCount = Math.max(0, Math.min(64, in.getInt()));
+            int[] colors = new int[colorCount];
+            for (int i = 0; i < colorCount; i++) colors[i] = in.getInt();
+            float cornerRadius = in.getFloat();
+            int radiusCount = Math.max(0, Math.min(8, in.getInt()));
+            float[] radii = new float[radiusCount];
+            for (int i = 0; i < radiusCount; i++) radii[i] = in.getFloat();
+            int strokeWidth = in.getInt();
+            int strokeColor = in.getInt();
+            in.getFloat();
+            in.getFloat();
+            GradientDrawable.Orientation[] orientations =
+                    GradientDrawable.Orientation.values();
+            GradientDrawable drawable = new GradientDrawable(
+                    orientations[Math.max(0, Math.min(orientation,
+                            orientations.length - 1))],
+                    colorCount > 0 ? colors : null);
+            drawable.setShape(shape);
+            if (colorCount == 0) drawable.setColor(color);
+            drawable.setCornerRadius(cornerRadius);
+            if (radiusCount == 8) drawable.setCornerRadii(radii);
+            if (strokeWidth > 0) drawable.setStroke(strokeWidth, strokeColor);
+            return drawable;
+        }
+        if (kind == 3) {
+            int state = in.get() & 0xFF;
+            Drawable base = decode(in);
+            Drawable focused = decode(in);
+            Drawable picked = decode(in);
+            Drawable pickedFocused = decode(in);
+            return new FocusSkin(base, focused, picked, pickedFocused, state);
+        }
+        return null;
+    }
+
+    private static final class FocusSkin extends Drawable {
+        private final Drawable base;
+        private final Drawable focused;
+        private final Drawable picked;
+        private final Drawable pickedFocused;
+        private boolean isFocused;
+        private boolean isPicked;
+
+        FocusSkin(Drawable base, Drawable focused, Drawable picked,
+                  Drawable pickedFocused, int state) {
+            this.base = base;
+            this.focused = focused;
+            this.picked = picked;
+            this.pickedFocused = pickedFocused;
+            isFocused = (state & 1) != 0;
+            isPicked = (state & 2) != 0;
+        }
+
+        private Drawable active() {
+            if (isPicked && isFocused) return pickedFocused;
+            if (isPicked) return picked;
+            if (isFocused) return focused;
+            return base;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Drawable first = base;
+            Drawable second = active();
+            if (first != null) first.draw(canvas);
+            if (second != null && second != first) second.draw(canvas);
+        }
+
+        @Override
+        protected void onBoundsChange(Rect bounds) {
+            setBounds(base, bounds);
+            setBounds(focused, bounds);
+            setBounds(picked, bounds);
+            setBounds(pickedFocused, bounds);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            setAlpha(base, alpha);
+            setAlpha(focused, alpha);
+            setAlpha(picked, alpha);
+            setAlpha(pickedFocused, alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter filter) {
+            setFilter(base, filter);
+            setFilter(focused, filter);
+            setFilter(picked, filter);
+            setFilter(pickedFocused, filter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+
+        private static void setBounds(Drawable drawable, Rect bounds) {
+            if (drawable != null) drawable.setBounds(bounds);
+        }
+
+        private static void setAlpha(Drawable drawable, int alpha) {
+            if (drawable != null) drawable.setAlpha(alpha);
+        }
+
+        private static void setFilter(Drawable drawable, ColorFilter filter) {
+            if (drawable != null) drawable.setColorFilter(filter);
+        }
+    }
+
+    private SceneDrawableDecoder() {
+    }
+}

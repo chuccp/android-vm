@@ -253,6 +253,129 @@ void NativeUiApplied(JNIEnv*, jclass, jint kind, jboolean) {
       static_cast<dexvm::runtime::HostUiRequestKind>(kind), true);
 }
 
+dexvm::session::SessionState& ActiveAppSessionState();
+
+void NativeDispatchTouch(JNIEnv* env, jclass, jint action, jint pointer_count,
+                         jlong down_time, jlong event_time, jfloatArray xs,
+                         jfloatArray ys, jintArray pointer_ids, jint meta_state,
+                         jint source, jint flags) {
+  if (pointer_count <= 0 || pointer_count > 16 || xs == nullptr || ys == nullptr ||
+      pointer_ids == nullptr) {
+    return;
+  }
+  int32_t count = pointer_count;
+  if (env->functions->GetArrayLength(env, xs) < count ||
+      env->functions->GetArrayLength(env, ys) < count ||
+      env->functions->GetArrayLength(env, pointer_ids) < count) {
+    return;
+  }
+  dexvm::session::TouchEvent event;
+  event.action = action;
+  event.pointer_count = count;
+  event.down_time = down_time;
+  event.event_time = event_time;
+  event.meta_state = meta_state;
+  event.source = source;
+  event.flags = flags;
+  env->functions->GetFloatArrayRegion(env, xs, 0, count, event.xs);
+  env->functions->GetFloatArrayRegion(env, ys, 0, count, event.ys);
+  env->functions->GetIntArrayRegion(env, pointer_ids, 0, count, event.pointer_ids);
+  dexvm::session::SessionState& session = ActiveAppSessionState();
+  std::lock_guard<std::mutex> lk(session.mu);
+  if (!session.active) return;
+  if (session.touch_events.size() >= 512) session.touch_events.pop_front();
+  session.touch_events.push_back(event);
+}
+
+jintArray NativeTakeOverscroll(JNIEnv* env, jclass) {
+  uint32_t object_id = 0;
+  int32_t x = 0;
+  int32_t y = 0;
+  if (!dexvm::bridge::TakeGuestOverscroll(&object_id, &x, &y)) return nullptr;
+  jint values[3] = {static_cast<jint>(object_id), static_cast<jint>(x),
+                    static_cast<jint>(y)};
+  jintArray result = env->functions->NewIntArray(env, 3);
+  if (result != nullptr) {
+    env->functions->SetIntArrayRegion(env, result, 0, 3, values);
+  }
+  return result;
+}
+
+void NativeDispatchKeyEvent(JNIEnv*, jclass, jint action, jint key_code,
+                            jint repeat_count, jlong down_time, jlong event_time,
+                            jint meta_state, jint device_id, jint scan_code,
+                            jint source, jint flags) {
+  dexvm::session::SessionState& session = ActiveAppSessionState();
+  std::lock_guard<std::mutex> lk(session.mu);
+  if (!session.active) return;
+  dexvm::session::GuestKeyEvent event;
+  event.action = action;
+  event.key_code = key_code;
+  event.repeat_count = repeat_count;
+  event.down_time = down_time;
+  event.event_time = event_time;
+  event.meta_state = meta_state;
+  event.device_id = device_id;
+  event.scan_code = scan_code;
+  event.source = source;
+  event.flags = flags;
+  if (session.key_events.size() >= 256) session.key_events.pop_front();
+  session.key_events.push_back(event);
+}
+
+void NativeDispatchGenericMotion(JNIEnv* env, jclass, jint action, jlong down_time,
+                                 jlong event_time, jfloatArray axes,
+                                 jint meta_state, jint source, jint flags) {
+  if (axes == nullptr || env->functions->GetArrayLength(env, axes) < 64) return;
+  dexvm::session::SessionState& session = ActiveAppSessionState();
+  std::lock_guard<std::mutex> lk(session.mu);
+  if (!session.active) return;
+  dexvm::session::GenericMotionEvent event;
+  event.action = action;
+  event.down_time = down_time;
+  event.event_time = event_time;
+  event.meta_state = meta_state;
+  event.source = source;
+  event.flags = flags;
+  env->functions->GetFloatArrayRegion(env, axes, 0, 64, event.axes);
+  if (session.generic_motion_events.size() >= 128) {
+    session.generic_motion_events.pop_front();
+  }
+  session.generic_motion_events.push_back(event);
+}
+
+void NativeDispatchImeText(JNIEnv* env, jclass, jint object_id, jstring text,
+                           jint selection_start, jint selection_end, jint event_kind) {
+  if (object_id == 0 || text == nullptr) return;
+  const char* utf = env->functions->GetStringUTFChars(env, text, nullptr);
+  if (utf == nullptr) return;
+  std::string value(utf);
+  env->functions->ReleaseStringUTFChars(env, text, utf);
+  dexvm::session::SessionState& session = ActiveAppSessionState();
+  std::lock_guard<std::mutex> lk(session.mu);
+  if (!session.active) return;
+  session.pending_text_object = static_cast<uint32_t>(object_id);
+  session.pending_text = std::move(value);
+  session.pending_text_selection_start = selection_start;
+  session.pending_text_selection_end = selection_end;
+  session.pending_text_kind = event_kind;
+}
+
+void NativeDispatchImeAction(JNIEnv*, jclass, jint object_id, jint action_id) {
+  if (object_id == 0) return;
+  dexvm::session::SessionState& session = ActiveAppSessionState();
+  std::lock_guard<std::mutex> lk(session.mu);
+  if (!session.active) return;
+  session.pending_ime_action_object = static_cast<uint32_t>(object_id);
+  session.pending_ime_action = action_id;
+}
+
+void NativeRequestUiSnapshot(JNIEnv*, jclass) {
+  dexvm::session::SessionState& session = ActiveAppSessionState();
+  std::lock_guard<std::mutex> lk(session.mu);
+  if (session.active) session.reset_ui_requested = true;
+}
+
 // 宿主弹层桥：PopupMenuBridge.java 分发线程阻塞取一条请求（200ms 超时返 null）。
 jbyteArray NativePopupTake(JNIEnv* env, jclass) {
   dexvm::runtime::HostPopupRequest req;
@@ -575,6 +698,10 @@ jstring NativeRunApkSession(JNIEnv* env, jclass, jstring runtime_dex_path, jstri
   }
   if (boot_path != nullptr) env->functions->ReleaseStringUTFChars(env, runtime_dex_path, boot_path);
   if (app_path != nullptr) env->functions->ReleaseStringUTFChars(env, apk_path, app_path);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    if (result.empty()) result = "OK stopped";
+  }
   return env->functions->NewStringUTF(env, result.c_str());
 }
 
@@ -631,6 +758,10 @@ jstring NativeRunAppProcess(JNIEnv* env, jclass, jint id, jstring runtime_dex_pa
     env->functions->ReleaseStringUTFChars(env, runtime_dex_path, boot_path);
   }
   if (app_path != nullptr) env->functions->ReleaseStringUTFChars(env, apk_path, app_path);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    if (result.empty()) result = "OK stopped";
+  }
   return env->functions->NewStringUTF(env, result.c_str());
 }
 
@@ -1073,6 +1204,20 @@ const JNINativeMethod kMethods[] = {
     {"nativeToastTake", "()[B", reinterpret_cast<void*>(NativeToastTake)},
     {"nativeUiTake", "()[B", reinterpret_cast<void*>(NativeUiTake)},
     {"nativeUiApplied", "(IZ)V", reinterpret_cast<void*>(NativeUiApplied)},
+    {"nativeDispatchTouch", "(IIJJ[F[F[IIII)V",
+     reinterpret_cast<void*>(NativeDispatchTouch)},
+    {"nativeTakeOverscroll", "()[I",
+     reinterpret_cast<void*>(NativeTakeOverscroll)},
+    {"nativeDispatchKeyEvent", "(IIIJJIIIII)V",
+     reinterpret_cast<void*>(NativeDispatchKeyEvent)},
+    {"nativeDispatchGenericMotion", "(IJJ[FIII)V",
+     reinterpret_cast<void*>(NativeDispatchGenericMotion)},
+    {"nativeDispatchImeText", "(ILjava/lang/String;III)V",
+     reinterpret_cast<void*>(NativeDispatchImeText)},
+    {"nativeDispatchImeAction", "(II)V",
+     reinterpret_cast<void*>(NativeDispatchImeAction)},
+    {"nativeRequestUiSnapshot", "()V",
+     reinterpret_cast<void*>(NativeRequestUiSnapshot)},
     {"nativePopupTake", "()[B", reinterpret_cast<void*>(NativePopupTake)},
     {"nativeRunTlsSelfTest", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeRunTlsSelfTest)},

@@ -67,6 +67,7 @@ void SetViewBackgroundResource(VMState& state, VObject* view, int32_t res_id);
 int32_t GetViewBackgroundResource(VMState& state, VObject* view);
 void SetViewBackgroundDrawable(VMState& state, VObject* view, ObjHeader* drawable);
 ObjHeader* GetViewBackgroundDrawable(VMState& state, VObject* view);
+void RefreshViewDrawableState(VMState& state, VObject* view);
 void SetViewBackgroundTint(VMState& state, VObject* view, int32_t color);
 int32_t GetViewBackgroundTint(VMState& state, VObject* view);
 void SetViewTextStyle(VMState& state, VObject* view, int32_t style);

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <utility>
 #include <vector>
@@ -598,6 +599,16 @@ class ViewDrawTeeSink final : public dexvm::render::DrawSink {
     if (outer_ != nullptr) outer_->OnClipRect(l, t, r, b);
     if (local_ != nullptr) local_->OnClipRect(l, t, r, b);
   }
+  void OnClipPath(const float* commands, int32_t count,
+                  int32_t fill_type) override {
+    if (outer_ != nullptr) outer_->OnClipPath(commands, count, fill_type);
+    if (local_ != nullptr) local_->OnClipPath(commands, count, fill_type);
+  }
+  void OnSaveLayerAlpha(float l, float t, float r, float b,
+                        int32_t alpha) override {
+    if (outer_ != nullptr) outer_->OnSaveLayerAlpha(l, t, r, b, alpha);
+    if (local_ != nullptr) local_->OnSaveLayerAlpha(l, t, r, b, alpha);
+  }
   void OnFillRect(float l, float t, float r, float b, uint32_t argb) override {
     if (outer_ != nullptr) outer_->OnFillRect(l, t, r, b, argb);
     if (local_ != nullptr) local_->OnFillRect(l, t, r, b, argb);
@@ -606,6 +617,18 @@ class ViewDrawTeeSink final : public dexvm::render::DrawSink {
                   uint32_t argb) override {
     if (outer_ != nullptr) outer_->OnDrawText(chars, len, x, y, text_size, argb);
     if (local_ != nullptr) local_->OnDrawText(chars, len, x, y, text_size, argb);
+  }
+  void OnDrawTextStyled(const uint16_t* chars, int32_t len, int32_t x,
+                        int32_t y, float text_size, uint32_t argb,
+                        int32_t align, float letter_spacing) override {
+    if (outer_ != nullptr) {
+      outer_->OnDrawTextStyled(chars, len, x, y, text_size, argb, align,
+                               letter_spacing);
+    }
+    if (local_ != nullptr) {
+      local_->OnDrawTextStyled(chars, len, x, y, text_size, argb, align,
+                               letter_spacing);
+    }
   }
   void OnDrawBitmap(int32_t sw, int32_t sh, int32_t sl, int32_t st, int32_t sr, int32_t sb,
                     float dl, float dt, float dr, float db, const int32_t* pixels) override {
@@ -1465,10 +1488,33 @@ uint32_t PaintColor(VObject* paint) {
   return f != nullptr ? static_cast<uint32_t>(GetIField(paint, f->offset)) : 0xFF000000u;
 }
 
+int32_t PaintAlpha(VObject* paint) {
+  if (paint == nullptr) return 255;
+  VField* f = FindInstanceField(paint->klass, "mAlpha");
+  return f != nullptr ? std::max(0, std::min(255, GetIField(paint, f->offset)))
+                      : 255;
+}
+
 float PaintTextSize(VObject* paint) {
   if (paint == nullptr) return 15.0f;
   VField* f = FindInstanceField(paint->klass, "mTextSize");
   return f != nullptr ? GetFField(paint, f->offset) : 15.0f;
+}
+
+int32_t PaintTextAlignOrdinal(VObject* paint) {
+  if (paint == nullptr) return 0;
+  VField* field = FindInstanceField(paint->klass, "mTextAlign");
+  if (field == nullptr) return 0;
+  VObject* value = reinterpret_cast<VObject*>(GetRefField(paint, field->offset));
+  if (value == nullptr) return 0;
+  VField* ordinal = FindInstanceField(value->klass, "ordinal");
+  return ordinal == nullptr ? 0 : GetIField(value, ordinal->offset);
+}
+
+float PaintLetterSpacing(VObject* paint) {
+  if (paint == nullptr) return 0.0f;
+  VField* field = FindInstanceField(paint->klass, "mLetterSpacing");
+  return field == nullptr ? 0.0f : GetFField(paint, field->offset);
 }
 
 float PaintStrokeWidth(VObject* paint) {
@@ -1512,10 +1558,213 @@ int PaintStrokeJoinOrdinal(VObject* paint) {
   return of != nullptr ? GetIField(join, of->offset) : 0;
 }
 
+bool ReadFloatArrayField(VObject* object, const char* name,
+                         std::vector<float>* values) {
+  if (object == nullptr || values == nullptr) return false;
+  VField* field = FindInstanceField(object->klass, name);
+  if (field == nullptr) return false;
+  VArray* array = reinterpret_cast<VArray*>(GetRefField(object, field->offset));
+  if (array == nullptr) return false;
+  values->resize(static_cast<size_t>(std::max(0, array->length)));
+  for (int32_t i = 0; i < array->length; ++i) {
+    float value = 0.0f;
+    std::memcpy(&value, array->data() + static_cast<size_t>(i) * 8,
+                sizeof(value));
+    (*values)[static_cast<size_t>(i)] = value;
+  }
+  return true;
+}
+
+bool ReadIntArrayField(VObject* object, const char* name,
+                       std::vector<int32_t>* values) {
+  if (object == nullptr || values == nullptr) return false;
+  VField* field = FindInstanceField(object->klass, name);
+  if (field == nullptr) return false;
+  VArray* array = reinterpret_cast<VArray*>(GetRefField(object, field->offset));
+  if (array == nullptr) return false;
+  values->resize(static_cast<size_t>(std::max(0, array->length)));
+  for (int32_t i = 0; i < array->length; ++i) {
+    int32_t value = 0;
+    std::memcpy(&value, array->data() + static_cast<size_t>(i) * 8,
+                sizeof(value));
+    (*values)[static_cast<size_t>(i)] = value;
+  }
+  return true;
+}
+
+bool ReadPaintShader(VObject* paint, dexvm::runtime::SkiaShaderSpec* shader) {
+  if (paint == nullptr || shader == nullptr) return false;
+  auto enum_ordinal = [](VObject* value) {
+    if (value == nullptr || value->klass == nullptr) return -1;
+    VField* field = FindInstanceField(value->klass, "ordinal");
+    return field == nullptr ? -1 : GetIField(value, field->offset);
+  };
+  auto object_field = [&](const char* name) -> VObject* {
+    VField* part = FindInstanceField(paint->klass, name);
+    return part == nullptr
+               ? nullptr
+               : reinterpret_cast<VObject*>(GetRefField(paint, part->offset));
+  };
+  VObject* xfermode = object_field("mXfermode");
+  if (xfermode != nullptr && xfermode->klass != nullptr &&
+      xfermode->klass->descriptor == "Landroid/graphics/PorterDuffXfermode;") {
+    VField* mode_field = FindInstanceField(xfermode->klass, "mode");
+    if (mode_field != nullptr) {
+      shader->blend_mode = enum_ordinal(
+          reinterpret_cast<VObject*>(GetRefField(xfermode, mode_field->offset)));
+    }
+  } else {
+    shader->blend_mode = enum_ordinal(object_field("mBlendMode"));
+  }
+  VObject* filter = object_field("mColorFilter");
+  if (filter != nullptr && filter->klass != nullptr &&
+      filter->klass->descriptor ==
+          "Landroid/graphics/PorterDuffColorFilter;") {
+    VField* color_field = FindInstanceField(filter->klass, "color");
+    VField* mode_field = FindInstanceField(filter->klass, "mode");
+    if (color_field != nullptr) {
+      shader->filter_color = GetIField(filter, color_field->offset);
+    }
+    if (mode_field != nullptr) {
+      shader->filter_mode = enum_ordinal(
+          reinterpret_cast<VObject*>(GetRefField(filter, mode_field->offset)));
+    }
+  }
+  VField* field = FindInstanceField(paint->klass, "mShader");
+  if (field == nullptr) {
+    return shader->blend_mode >= 0 || shader->filter_mode >= 0;
+  }
+  VObject* value = reinterpret_cast<VObject*>(GetRefField(paint, field->offset));
+  if (value == nullptr || value->klass == nullptr) {
+    return shader->blend_mode >= 0 || shader->filter_mode >= 0;
+  }
+  const std::string& descriptor = value->klass->descriptor;
+  std::vector<float> positions;
+  auto read_float = [&](const char* name) {
+    VField* part = FindInstanceField(value->klass, name);
+    return part == nullptr ? 0.0f : GetFField(value, part->offset);
+  };
+  if (descriptor == "Landroid/graphics/LinearGradient;") {
+    shader->type = dexvm::runtime::SkiaShaderSpec::Type::kLinear;
+    shader->params[0] = read_float("x0");
+    shader->params[1] = read_float("y0");
+    shader->params[2] = read_float("x1");
+    shader->params[3] = read_float("y1");
+    ReadIntArrayField(value, "colors", &shader->colors);
+    if (ReadFloatArrayField(value, "positions", &positions)) {
+      shader->positions = std::move(positions);
+    }
+  } else if (descriptor == "Landroid/graphics/RadialGradient;") {
+    shader->type = dexvm::runtime::SkiaShaderSpec::Type::kRadial;
+    shader->params[0] = read_float("centerX");
+    shader->params[1] = read_float("centerY");
+    shader->params[2] = read_float("radius");
+    ReadIntArrayField(value, "colors", &shader->colors);
+    if (ReadFloatArrayField(value, "stops", &positions)) {
+      shader->positions = std::move(positions);
+    }
+  } else {
+    return shader->blend_mode >= 0 || shader->filter_mode >= 0;
+  }
+  VField* tile = FindInstanceField(value->klass, "tileMode");
+  shader->tile_mode = tile == nullptr ? 0 : GetIField(value, tile->offset);
+  return !shader->colors.empty() || shader->blend_mode >= 0 ||
+         shader->filter_mode >= 0;
+}
+
 bool PaintAntiAlias(VObject* paint) {
   if (paint == nullptr) return false;
   VField* flags = FindInstanceField(paint->klass, "mFlags");
   return flags != nullptr && (GetIField(paint, flags->offset) & 1) != 0;
+}
+
+std::vector<float> RectPathCommands(float left, float top, float right,
+                                    float bottom) {
+  return {0, left, top, 1, right, top, 1, right, bottom, 1, left,
+          bottom, 4};
+}
+
+std::vector<float> RoundedRectPathCommands(float left, float top, float right,
+                                           float bottom, float rx, float ry) {
+  constexpr float kappa = 0.55228475f;
+  rx = std::max(0.0f, std::min(rx, (right - left) * 0.5f));
+  ry = std::max(0.0f, std::min(ry, (bottom - top) * 0.5f));
+  if (rx <= 0.0f || ry <= 0.0f) return RectPathCommands(left, top, right, bottom);
+  const float kx = rx * kappa;
+  const float ky = ry * kappa;
+  return {
+      0, left + rx, top,
+      1, right - rx, top,
+      3, right - rx + kx, top, right, top + ry - ky, right, top + ry,
+      1, right, bottom - ry,
+      3, right, bottom - ry + ky, right - rx + kx, bottom, right - rx, bottom,
+      1, left + rx, bottom,
+      3, left + rx - kx, bottom, left, bottom - ry + ky, left, bottom - ry,
+      1, left, top + ry,
+      3, left, top + ry - ky, left + rx - kx, top, left + rx, top,
+      4};
+}
+
+std::vector<float> CirclePathCommands(float cx, float cy, float radius) {
+  return RoundedRectPathCommands(cx - radius, cy - radius, cx + radius,
+                                 cy + radius, radius, radius);
+}
+
+bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
+                           int32_t fill_type, VObject* paint,
+                           const dexvm::runtime::SkiaShaderSpec& shader) {
+  if (canvas == nullptr || commands.empty()) return false;
+  float min_x = std::numeric_limits<float>::max();
+  float min_y = std::numeric_limits<float>::max();
+  float max_x = std::numeric_limits<float>::lowest();
+  float max_y = std::numeric_limits<float>::lowest();
+  size_t cursor = 0;
+  auto include = [&](float x, float y) {
+    min_x = std::min(min_x, x);
+    min_y = std::min(min_y, y);
+    max_x = std::max(max_x, x);
+    max_y = std::max(max_y, y);
+  };
+  while (cursor < commands.size()) {
+    int32_t verb = static_cast<int32_t>(commands[cursor++]);
+    int32_t points = verb == 0 || verb == 1 ? 1 : verb == 2 ? 2 : verb == 3 ? 3 : 0;
+    if (cursor + static_cast<size_t>(points) * 2 > commands.size()) break;
+    for (int32_t i = 0; i < points; ++i) {
+      const float x = commands[cursor++];
+      const float y = commands[cursor++];
+      include(x, y);
+    }
+  }
+  if (min_x > max_x || min_y > max_y) return false;
+  const int32_t style = PaintStyleOrdinal(paint);
+  const float stroke = std::max(0.0f, PaintStrokeWidth(paint));
+  const float padding = std::max(2.0f, stroke + 2.0f);
+  const int32_t left = static_cast<int32_t>(std::floor(min_x - padding));
+  const int32_t top = static_cast<int32_t>(std::floor(min_y - padding));
+  const int32_t width =
+      static_cast<int32_t>(std::ceil(max_x + padding)) - left;
+  const int32_t height =
+      static_cast<int32_t>(std::ceil(max_y + padding)) - top;
+  if (width <= 0 || height <= 0 ||
+      static_cast<int64_t>(width) * height > 16 * 1024 * 1024) {
+    return false;
+  }
+  std::vector<int32_t> pixels;
+  if (!dexvm::runtime::RequestSkiaPathRaster(
+          commands, fill_type, left, top, width, height, PaintColor(paint),
+          stroke, style, PaintStrokeCapOrdinal(paint),
+          PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint), &pixels,
+          &shader)) {
+    return false;
+  }
+  std::vector<int32_t> slot_pixels(pixels.size() * 2, 0);
+  for (size_t i = 0; i < pixels.size(); ++i) slot_pixels[i * 2] = pixels[i];
+  canvas->DrawBitmapBlock(slot_pixels.data(), width, height, 0, 0, width,
+                          height, static_cast<float>(left),
+                          static_cast<float>(top),
+                          static_cast<float>(left + width),
+                          static_cast<float>(top + height));
+  return true;
 }
 
 // Matrix.mValues float[9] -> 3x2（Android 平面序 {MSCALE_X,MSKEW_X,MTRANS_X,
@@ -1788,18 +2037,45 @@ Value CanvasSave(VMState& state, VObject* self, const Value* args, size_t n, boo
   return r;
 }
 
-Value CanvasSaveLayer(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args;
-  (void)n;
+Value CanvasSaveLayerPaint(VMState& state, VObject* self, const Value* args,
+                           size_t n, bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr || n < 5) {
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  r.i = cx->SaveLayerAlpha(args[0].f, args[1].f, args[2].f, args[3].f,
+                           PaintAlpha(reinterpret_cast<VObject*>(args[4].ref)));
+  return r;
+}
+
+Value CanvasSaveLayerAlpha(VMState& state, VObject* self, const Value* args,
+                           size_t n, bool* ok) {
   *ok = true;
   Canvas* cx = UnwrapCanvas(state, self);
   if (cx == nullptr) {
     *ok = false;
     return Value{};
   }
-  // 分层语义后置：save 计数等价（内容直接落像素面）。
+  float bounds[4] = {0, 0, static_cast<float>(cx->Width()),
+                     static_cast<float>(cx->Height())};
+  int32_t alpha = 255;
+  if (n == 2 || n == 3) {
+    if (args[0].ref != nullptr) {
+      RectReadF(reinterpret_cast<VObject*>(args[0].ref), bounds);
+    }
+    alpha = std::max(0, std::min(255, args[1].i));
+  } else if (n >= 5) {
+    bounds[0] = args[0].f;
+    bounds[1] = args[1].f;
+    bounds[2] = args[2].f;
+    bounds[3] = args[3].f;
+    alpha = std::max(0, std::min(255, args[4].i));
+  }
   Value r{};
-  r.i = cx->Save();
+  r.i = cx->SaveLayerAlpha(bounds[0], bounds[1], bounds[2], bounds[3], alpha);
   return r;
 }
 
@@ -1890,13 +2166,50 @@ Value CanvasClipRectOp(VMState& state, VObject* self, const Value* args, size_t 
   return CanvasClipRectObj(state, self, args, n, ok);
 }
 
+bool ReadPathCommands(VMState& state, VObject* path,
+                      std::vector<float>* commands, int32_t* fill_type) {
+  if (path == nullptr || commands == nullptr) return false;
+  Value encoded;
+  if (!CallVirtual(state, path, "getCommandData", {}, "[F", nullptr, 0,
+                   &encoded) ||
+      encoded.ref == nullptr) {
+    state.ClearException();
+    return false;
+  }
+  VArray* data = reinterpret_cast<VArray*>(encoded.ref);
+  commands->resize(static_cast<size_t>(std::max(0, data->length)));
+  for (int32_t i = 0; i < data->length; ++i) {
+    float value = 0.0f;
+    std::memcpy(&value, data->data() + static_cast<size_t>(i) * 8,
+                sizeof(value));
+    (*commands)[static_cast<size_t>(i)] = value;
+  }
+  Value fill;
+  if (CallVirtual(state, path, "getFillTypeOrdinal", {}, "I", nullptr, 0,
+                  &fill)) {
+    *fill_type = fill.i;
+  }
+  return !commands->empty();
+}
+
 Value CanvasClipPath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)self;
-  (void)args;
-  (void)n;
-  // 路径裁剪缝后置：占位 true（非空裁剪）。
   *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr || n < 1 || args[0].ref == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  std::vector<float> commands;
+  int32_t fill_type = 0;
+  if (!ReadPathCommands(state, reinterpret_cast<VObject*>(args[0].ref),
+                        &commands, &fill_type)) {
+    return Value{};
+  }
+  if (cx->draw_sink() != nullptr) {
+    cx->draw_sink()->OnClipPath(commands.data(),
+                                static_cast<int32_t>(commands.size()),
+                                fill_type);
+  }
   Value r{};
   r.i = 1;
   return r;
@@ -1912,8 +2225,11 @@ Value CanvasDrawText4(VMState& state, VObject* self, const Value* args, size_t n
   if (n < 4 || args[0].ref == nullptr) return Value{};
   VString* text = reinterpret_cast<VString*>(args[0].ref);
   VObject* paint = n >= 4 ? reinterpret_cast<VObject*>(args[3].ref) : nullptr;
-  cx->DrawText(text->chars(), text->length, static_cast<int32_t>(std::lround(args[1].f)),
-               static_cast<int32_t>(std::lround(args[2].f)), PaintTextSize(paint), PaintColor(paint));
+  cx->DrawTextStyled(text->chars(), text->length,
+                     static_cast<int32_t>(std::lround(args[1].f)),
+                     static_cast<int32_t>(std::lround(args[2].f)),
+                     PaintTextSize(paint), PaintColor(paint),
+                     PaintTextAlignOrdinal(paint), PaintLetterSpacing(paint));
   return Value{};
 }
 
@@ -1958,8 +2274,10 @@ Value CanvasDrawText6(VMState& state, VObject* self, const Value* args, size_t n
     // CharSequence 非 String（Spannable 等）：toString 缝后置——画空（缺口显式）。
     return Value{};
   }
-  cx->DrawText(chars, len, static_cast<int32_t>(std::lround(args[3].f)),
-               static_cast<int32_t>(std::lround(args[4].f)), PaintTextSize(paint), PaintColor(paint));
+  cx->DrawTextStyled(chars, len, static_cast<int32_t>(std::lround(args[3].f)),
+                     static_cast<int32_t>(std::lround(args[4].f)),
+                     PaintTextSize(paint), PaintColor(paint),
+                     PaintTextAlignOrdinal(paint), PaintLetterSpacing(paint));
   return Value{};
 }
 
@@ -2010,6 +2328,14 @@ Value CanvasDrawRectF4(VMState& state, VObject* self, const Value* args, size_t 
   }
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
+  dexvm::runtime::SkiaShaderSpec shader;
+  if (ReadPaintShader(paint, &shader) ||
+      PaintStyleOrdinal(paint) != 0 || PaintStrokeWidth(paint) > 0.0f) {
+    RasterizePathCommands(
+        cx, RectPathCommands(args[0].f, args[1].f, args[2].f, args[3].f),
+        0, paint, shader);
+    return Value{};
+  }
   cx->FillRectF(args[0].f, args[1].f, args[2].f, args[3].f, PaintColor(paint));
   return Value{};
 }
@@ -2025,10 +2351,24 @@ Value CanvasDrawRectObj(VMState& state, VObject* self, const Value* args, size_t
   VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
   int32_t ir[4];
   float fr[4];
+  dexvm::runtime::SkiaShaderSpec shader;
+  const bool complexPaint = ReadPaintShader(paint, &shader) ||
+                            PaintStyleOrdinal(paint) != 0 ||
+                            PaintStrokeWidth(paint) > 0.0f;
   if (RectReadI(reinterpret_cast<VObject*>(args[0].ref), ir)) {
-    cx->FillRect(ir[0], ir[1], ir[2], ir[3], PaintColor(paint));
+    if (complexPaint) {
+      RasterizePathCommands(cx, RectPathCommands(ir[0], ir[1], ir[2], ir[3]),
+                            0, paint, shader);
+    } else {
+      cx->FillRect(ir[0], ir[1], ir[2], ir[3], PaintColor(paint));
+    }
   } else if (RectReadF(reinterpret_cast<VObject*>(args[0].ref), fr)) {
-    cx->FillRectF(fr[0], fr[1], fr[2], fr[3], PaintColor(paint));
+    if (complexPaint) {
+      RasterizePathCommands(cx, RectPathCommands(fr[0], fr[1], fr[2], fr[3]),
+                            0, paint, shader);
+    } else {
+      cx->FillRectF(fr[0], fr[1], fr[2], fr[3], PaintColor(paint));
+    }
   }
   return Value{};
 }
@@ -2042,6 +2382,13 @@ Value CanvasDrawCircle(VMState& state, VObject* self, const Value* args, size_t 
   }
   if (n < 4) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
+  dexvm::runtime::SkiaShaderSpec shader;
+  if (ReadPaintShader(paint, &shader)) {
+    RasterizePathCommands(
+        cx, CirclePathCommands(args[0].f, args[1].f, args[2].f), 0, paint,
+        shader);
+    return Value{};
+  }
   int style = PaintStyleOrdinal(paint);
   bool fill = style != 1;  // FILL / FILL_AND_STROKE
   cx->DrawCircleF(args[0].f, args[1].f, args[2].f, fill, PaintStrokeWidth(paint),
@@ -2059,6 +2406,14 @@ Value CanvasDrawRoundRect6(VMState& state, VObject* self, const Value* args, siz
   }
   if (n < 6) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[5].ref);
+  dexvm::runtime::SkiaShaderSpec shader;
+  if (ReadPaintShader(paint, &shader)) {
+    RasterizePathCommands(
+        cx, RoundedRectPathCommands(args[0].f, args[1].f, args[2].f,
+                                    args[3].f, args[4].f, args[4].f),
+        0, paint, shader);
+    return Value{};
+  }
   int style = PaintStyleOrdinal(paint);
   cx->DrawRoundRectF(args[0].f, args[1].f, args[2].f, args[3].f, args[4].f,
                      args[4].f, style != 1, PaintStrokeWidth(paint), PaintColor(paint),
@@ -2078,6 +2433,14 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
   float rect[4];
   if (!RectReadF(reinterpret_cast<VObject*>(args[0].ref), rect)) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
+  dexvm::runtime::SkiaShaderSpec shader;
+  if (ReadPaintShader(paint, &shader)) {
+    RasterizePathCommands(
+        cx, RoundedRectPathCommands(rect[0], rect[1], rect[2], rect[3],
+                                    args[1].f, args[2].f),
+        0, paint, shader);
+    return Value{};
+  }
   int style = PaintStyleOrdinal(paint);
   cx->DrawRoundRectF(rect[0], rect[1], rect[2], rect[3], args[1].f, args[2].f,
                      style != 1, PaintStrokeWidth(paint), PaintColor(paint), style);
@@ -2169,11 +2532,13 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
   if (!command_data.empty() && raster_width > 0 && raster_height > 0 &&
       static_cast<int64_t>(raster_width) * raster_height <= 16 * 1024 * 1024) {
     std::vector<int32_t> pixels;
+    dexvm::runtime::SkiaShaderSpec shader;
+    ReadPaintShader(paint, &shader);
     if (dexvm::runtime::RequestSkiaPathRaster(
             command_data, fill_type, raster_left, raster_top,
             raster_width, raster_height, static_cast<int32_t>(color), stroke,
             style, cap, PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint),
-            &pixels)) {
+            &pixels, &shader)) {
       std::vector<int32_t> slot_pixels(pixels.size() * 2, 0);
       for (size_t i = 0; i < pixels.size(); i++) slot_pixels[i * 2] = pixels[i];
       cx->DrawBitmapBlock(slot_pixels.data(), raster_width, raster_height, 0, 0,
@@ -2447,14 +2812,15 @@ VClass* MakeCanvasClass(ClassLinker* linker) {
   AddIntrinsic(k, "setMatrix", {"Landroid/graphics/Matrix;"}, "V", kAccPublic, CanvasSetMatrix);
   AddIntrinsic(k, "save", {}, "I", kAccPublic, CanvasSave);
   AddIntrinsic(k, "saveLayer", {"F", "F", "F", "F", "Landroid/graphics/Paint;"}, "I", kAccPublic,
-               CanvasSaveLayer);
+               CanvasSaveLayerPaint);
   AddIntrinsic(k, "saveLayerAlpha", {"F", "F", "F", "F", "I", "I"}, "I", kAccPublic,
-               CanvasSaveLayer);
-  AddIntrinsic(k, "saveLayerAlpha", {"F", "F", "F", "F", "I"}, "I", kAccPublic, CanvasSaveLayer);
+               CanvasSaveLayerAlpha);
+  AddIntrinsic(k, "saveLayerAlpha", {"F", "F", "F", "F", "I"}, "I", kAccPublic,
+               CanvasSaveLayerAlpha);
   AddIntrinsic(k, "saveLayerAlpha", {"Landroid/graphics/RectF;", "I", "I"}, "I", kAccPublic,
-               CanvasSaveLayer);
+               CanvasSaveLayerAlpha);
   AddIntrinsic(k, "saveLayerAlpha", {"Landroid/graphics/RectF;", "I"}, "I", kAccPublic,
-               CanvasSaveLayer);
+               CanvasSaveLayerAlpha);
   AddIntrinsic(k, "restore", {}, "V", kAccPublic, CanvasRestore);
   AddIntrinsic(k, "restoreToCount", {"I"}, "V", kAccPublic, CanvasRestoreToCount);
   AddIntrinsic(k, "clipRect", {"F", "F", "F", "F"}, "Z", kAccPublic, CanvasClipRectF4);
@@ -2611,6 +2977,16 @@ void Canvas::DrawText(const uint16_t* chars, int32_t len, int32_t x, int32_t y, 
   }
 }
 
+void Canvas::DrawTextStyled(const uint16_t* chars, int32_t len, int32_t x,
+                            int32_t y, float text_size, uint32_t argb,
+                            int32_t align, float letter_spacing) {
+  if (chars == nullptr || len <= 0) return;
+  if (sink_ != nullptr && !record_suppress_) {
+    sink_->OnDrawTextStyled(chars, len, x, y, text_size, argb, align,
+                            letter_spacing);
+  }
+}
+
 void Canvas::TranslateF(float dx, float dy) {
   m_[4] += dx;
   m_[5] += dy;
@@ -2677,6 +3053,23 @@ void Canvas::SetMatrix6(const float m[6]) {
 
 int32_t Canvas::Save() {
   if (sink_ != nullptr && !record_suppress_) sink_->OnSave();
+  SavedState st;
+  for (int i = 0; i < 6; i++) st.m[i] = m_[i];
+  st.cl = clip_l_;
+  st.ct = clip_t_;
+  st.cr = clip_r_;
+  st.cb = clip_b_;
+  st.ox = origin_x_;
+  st.oy = origin_y_;
+  stack_.push_back(st);
+  return static_cast<int32_t>(stack_.size());
+}
+
+int32_t Canvas::SaveLayerAlpha(float left, float top, float right, float bottom,
+                               int32_t alpha) {
+  if (sink_ != nullptr && !record_suppress_) {
+    sink_->OnSaveLayerAlpha(left, top, right, bottom, alpha);
+  }
   SavedState st;
   for (int i = 0; i < 6; i++) st.m[i] = m_[i];
   st.cl = clip_l_;
@@ -2944,6 +3337,39 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "setFocusable", {"I"}, "V", kAccPublic, ViewSetFocusable);
   AddIntrinsic(view, "setFocusable", {"Z"}, "V", kAccPublic, ViewSetFocusable);
   AddIntrinsic(view, "isFocusable", {}, "Z", kAccPublic, ViewGetFocusable);
+  AddIntrinsic(view, "setPressed", {"Z"}, "V", kAccPublic,
+               [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+                 *ok = true;
+                 if (n < 1) return Value{};
+                 state.guest.touch_pressed[self] = args[0].i != 0;
+                 dexvm::runtime::RefreshViewDrawableState(state, self);
+                 state.guest.layout_requested = true;
+                 return Value{};
+               });
+  AddIntrinsic(view, "isPressed", {}, "Z", kAccPublic,
+               [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+                 *ok = true;
+                 Value result{};
+                 auto found = state.guest.touch_pressed.find(self);
+                 result.i = found != state.guest.touch_pressed.end() && found->second
+                                ? 1 : 0;
+                 return result;
+               });
+  AddIntrinsic(view, "isClickable", {}, "Z", kAccPublic,
+               [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+                 *ok = true;
+                 Value result{};
+                 result.i = dexvm::bridge::HasGuestClickListener(state, self) ? 1 : 0;
+                 return result;
+               });
+  AddIntrinsic(view, "isLongClickable", {}, "Z", kAccPublic,
+               [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+                 *ok = true;
+                 Value result{};
+                 result.i =
+                     dexvm::bridge::HasGuestLongClickListener(state, self) ? 1 : 0;
+                 return result;
+               });
   AddIntrinsic(view, "setOnFocusChangeListener",
                {"Landroid/view/View$OnFocusChangeListener;"}, "V", kAccPublic,
                ViewSetFocusListener);

@@ -1,0 +1,188 @@
+package com.dexvm.host.scene;
+
+import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.net.Uri;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.webkit.WebView;
+import android.widget.FrameLayout;
+import android.widget.VideoView;
+
+import com.dexvm.host.NativeBridge;
+
+/**
+ * Pooled platform child-surface adapter. It is used only for Scene nodes that
+ * explicitly request Surface/Texture/Video/WebView semantics.
+ */
+final class GuestSurfaceHostView extends FrameLayout {
+    private final UiBridgeMediaResolver mediaResolver;
+    private int objectId;
+    private int boundKind = -1;
+    private String boundPayload = "";
+    private int guestSurfaceId;
+    private boolean platformContent;
+    private Surface hostSurface;
+    private View content;
+
+    GuestSurfaceHostView(Context context, String apkPath) {
+        super(context);
+        mediaResolver = new UiBridgeMediaResolver(context, apkPath);
+        setClipChildren(true);
+    }
+
+    int boundObjectId() {
+        return objectId;
+    }
+
+    void bind(SceneDecoder.Node node) {
+        objectId = node.objectId;
+        String payload = node.text == null ? "" : node.text;
+        if (boundKind == node.kind && payload.equals(boundPayload)
+                && guestSurfaceId == node.guestSurfaceId && content != null) {
+            applyNode(node);
+            return;
+        }
+        releaseContent();
+        boundKind = node.kind;
+        boundPayload = payload;
+        guestSurfaceId = node.guestSurfaceId;
+        platformContent = usesPlatformContent(node);
+        if (node.kind == SceneDecoder.NODE_PLUGIN) {
+            WebView web = new WebView(getContext());
+            web.setBackgroundColor(Color.WHITE);
+            web.loadDataWithBaseURL(null, payload, "text/html", "UTF-8", null);
+            content = web;
+        } else if (isVideoPayload(payload)) {
+            VideoView video = new VideoView(getContext());
+            String resolved = mediaResolver.resolve(payload);
+            if (resolved != null) {
+                if (resolved.startsWith("content://")) {
+                    video.setVideoURI(Uri.parse(resolved));
+                } else {
+                    video.setVideoPath(resolved);
+                }
+                video.setOnPreparedListener(media -> media.start());
+            }
+            content = video;
+        } else {
+            TextureView texture = new TextureView(getContext());
+            texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+                @Override
+                public void onSurfaceTextureAvailable(
+                        android.graphics.SurfaceTexture surface, int width, int height) {
+                    registerHostSurface(texture);
+                }
+
+                @Override
+                public void onSurfaceTextureSizeChanged(
+                        android.graphics.SurfaceTexture surface, int width, int height) {
+                }
+
+                @Override
+                public boolean onSurfaceTextureDestroyed(
+                        android.graphics.SurfaceTexture surface) {
+                    releaseHostSurface();
+                    return true;
+                }
+
+                @Override
+                public void onSurfaceTextureUpdated(
+                        android.graphics.SurfaceTexture surface) {
+                }
+            });
+            content = texture;
+        }
+        addView(content, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        if (content instanceof TextureView) registerHostSurface((TextureView) content);
+        applyNode(node);
+    }
+
+    void unbind() {
+        objectId = 0;
+        boundKind = -1;
+        boundPayload = "";
+        releaseContent();
+    }
+
+    private void applyNode(SceneDecoder.Node node) {
+        boolean visible = (node.flags & SceneDecoder.FLAG_VISIBLE) != 0;
+        boolean presentationReady = node.surfaceExternalActive || platformContent;
+        boolean textureShell = content instanceof TextureView;
+        if (textureShell) {
+            // A TextureView only receives a SurfaceTexture while its host is
+            // visible. Keep the shell attached for registration, but make the
+            // texture fully transparent until Guest actually activates EGL.
+            setVisibility(VISIBLE);
+            setAlpha(visible ? Math.max(0.01f, node.alpha) : 0.01f);
+            content.setAlpha(node.surfaceExternalActive ? 1f : 0f);
+            content.setVisibility(VISIBLE);
+        } else {
+            setAlpha(node.alpha);
+            setVisibility(visible && presentationReady ? VISIBLE : INVISIBLE);
+        }
+        setRotation((float) Math.toDegrees(
+                Math.atan2(node.matrix[3], node.matrix[0])));
+        setScaleX((float) Math.hypot(node.matrix[0], node.matrix[3]));
+        setScaleY((float) Math.hypot(node.matrix[1], node.matrix[4]));
+        setTranslationX(node.matrix[2]);
+        setTranslationY(node.matrix[5]);
+        setZ(Math.max(0f, node.elevation + node.zOrder));
+        if ((node.flags & SceneDecoder.FLAG_CLIP_TO_BOUNDS) != 0) {
+            setClipBounds(new Rect(0, 0,
+                    Math.max(0, node.bounds[2] - node.bounds[0]),
+                    Math.max(0, node.bounds[3] - node.bounds[1])));
+        } else {
+            setClipBounds(null);
+        }
+    }
+
+    static boolean usesPlatformContent(SceneDecoder.Node node) {
+        return node.kind == SceneDecoder.NODE_PLUGIN || isVideoPayload(node.text);
+    }
+
+    private static boolean isVideoPayload(String payload) {
+        return payload != null
+                && (payload.endsWith(".mp4") || payload.endsWith(".webm")
+                || payload.endsWith(".mkv") || payload.startsWith("android.resource://")
+                || payload.startsWith("content://"));
+    }
+
+    private void releaseContent() {
+        releaseHostSurface();
+        if (content instanceof VideoView) {
+            ((VideoView) content).stopPlayback();
+        } else if (content instanceof WebView) {
+            ((WebView) content).stopLoading();
+            ((WebView) content).destroy();
+        }
+        removeAllViews();
+        content = null;
+    }
+
+    private void registerHostSurface(TextureView texture) {
+        if (guestSurfaceId == 0 || hostSurface != null || !texture.isAvailable()) return;
+        hostSurface = new Surface(texture.getSurfaceTexture());
+        NativeBridge.nativeRegisterExternalSurface(guestSurfaceId, hostSurface);
+    }
+
+    private void releaseHostSurface() {
+        int previousSurfaceId = guestSurfaceId;
+        if (previousSurfaceId != 0) {
+            NativeBridge.nativeUnregisterExternalSurface(previousSurfaceId);
+        }
+        if (hostSurface != null) {
+            hostSurface.release();
+            hostSurface = null;
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        releaseContent();
+        super.onDetachedFromWindow();
+    }
+}

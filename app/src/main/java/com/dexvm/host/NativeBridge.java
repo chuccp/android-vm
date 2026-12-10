@@ -107,8 +107,8 @@ public final class NativeBridge {
     public static native byte[] nativePollAppProcessFrames(int processId);
 
     /**
-     * 拉取会话帧队列：u32 count + 每帧 (u32 len + UIBridge envelope 字节)。
-     * 无帧返回 null；宿主按序 apply（full 基线 + patch 增量）。
+     * 拉取会话帧队列：u32 count + 每帧 (u32 len + SCN1 字节)。
+     * 无帧返回 null；宿主按序应用 full 基线和 ScenePatch。
      */
     public static native byte[] nativeSessionPollFrames();
 
@@ -133,10 +133,8 @@ public final class NativeBridge {
     public static native void nativeSetGuestWindowSize(int width, int height);
 
     /**
-     * UI 桥接 P1：取桥轨 View 树 envelope（ViewSnapshot/ViewPatch + draw 命令流，
-     * 小端线格式见 bridge/ui_bridge_protocol.h）。宿主物化器（UiBridgeMaterializer）
-     * 解析后物化真 android.view.View 树（HWUI 出画）。无快照返回 null。
-     * （符号按 JNI 命名约定由 bridge/ui_bridge_jni.cc 导出。）
+     * 取最近的 SCN1 Scene 帧。首帧为 full，后续通常是 patch；Host 由
+     * SceneDecoder/GuestSceneView 直接消费，不经过旧 UiBridgeMaterializer。
      */
     public static native byte[] nativeGetViewSnapshot();
 
@@ -154,6 +152,45 @@ public final class NativeBridge {
 
     /** 文本输入回灌：host EditText 键入 -> objectId+文本 -> guest setText/TextWatcher。 */
     public static native String nativeDispatchViewText(int objectId, String text);
+
+    /**
+     * Raw touch transport. Guest owns hit-testing and dispatch; the host sends
+     * the same action/pointer/time fields it received from MotionEvent.
+     */
+    public static native void nativeDispatchTouch(int action, int pointerCount,
+                                                  long downTime, long eventTime,
+                                                  float[] xs, float[] ys, int[] pointerIds,
+                                                  int metaState, int source, int flags);
+
+    /** Transient Guest-computed overscroll: [objectId, x, y], or null. */
+    public static native int[] nativeTakeOverscroll();
+
+    public static native void nativeRegisterExternalSurface(
+            int guestSurfaceId, android.view.Surface surface);
+
+    public static native void nativeUnregisterExternalSurface(int guestSurfaceId);
+
+    /** Raw key/gamepad transport; Guest focus decides the receiver. */
+    public static native void nativeDispatchKeyEvent(int action, int keyCode, int repeatCount,
+                                                     long downTime, long eventTime,
+                                                     int metaState, int deviceId,
+                                                     int scanCode, int source, int flags);
+
+    /** Generic motion axes (joystick/gamepad/mouse); Guest decides the receiver. */
+    public static native void nativeDispatchGenericMotion(int action, long downTime,
+                                                          long eventTime, float[] axes,
+                                                          int metaState, int source, int flags);
+
+    /** IME commit/composition/selection event for one editable Scene node. */
+    public static native void nativeDispatchImeText(int objectId, String text,
+                                                    int selectionStart, int selectionEnd,
+                                                    int eventKind);
+
+    /** IME editor action (IME_ACTION_NEXT/DONE/SEARCH...). */
+    public static native void nativeDispatchImeAction(int objectId, int actionId);
+
+    /** Ask the live session for a full Scene baseline after a patch-range miss. */
+    public static native void nativeRequestUiSnapshot();
 
     /** SeekBar 拖拽回灌：phase 0=progress / 1=startTracking / 2=stopTracking。 */
     public static native String nativeDispatchViewSeek(int objectId, int progress, int phase);

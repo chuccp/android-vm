@@ -2405,6 +2405,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           g_session_state.pending_long_object = 0;
           g_session_state.pending_text_object = 0;
           g_session_state.pending_text.clear();
+          g_session_state.pending_text_selection_start = 0;
+          g_session_state.pending_text_selection_end = 0;
+          g_session_state.pending_text_kind = 0;
+          g_session_state.pending_ime_action_object = 0;
+          g_session_state.pending_ime_action = 0;
           g_session_state.pending_seek_object = 0;
           g_session_state.pending_seek_progress = 0;
           g_session_state.pending_seek_phase = 0;
@@ -2418,6 +2423,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           g_session_state.pending_fields_a = 0;
           g_session_state.pending_fields_b = 0;
           g_session_state.pending_fields_c = 0;
+          g_session_state.touch_events.clear();
+          g_session_state.key_events.clear();
+          g_session_state.generic_motion_events.clear();
           g_session_state.frames.clear();
           // 首帧全量 envelope 入队（宿主从 full 基线开始物化）
           g_session_state.frames.push_back(run->ui->last_view_tree());
@@ -2432,7 +2440,14 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         dexvm::bridge::ViewSnapshot last_snap =
             dexvm::bridge::BuildSnapshotFromGuest(s, content);
         const dexvm::runtime::GuestSchedOps* sched = dexvm::runtime::GuestSched();
+        auto previous_tick = std::chrono::steady_clock::now();
         while (true) {
+          auto tick_now = std::chrono::steady_clock::now();
+          int64_t tick_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     tick_now - previous_tick)
+                                     .count();
+          previous_tick = tick_now;
+          dexvm::bridge::AdvanceGuestFlings(&s, std::max<int64_t>(1, tick_elapsed));
           uint32_t object_click = 0;
           uint32_t adapter_object = 0;
           int32_t adapter_position = -1;
@@ -2442,6 +2457,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           uint32_t long_object = 0;
           uint32_t text_object = 0;
           std::string text;
+          int32_t text_selection_start = 0;
+          int32_t text_selection_end = 0;
+          int32_t text_kind = 0;
+          uint32_t ime_action_object = 0;
+          int32_t ime_action = 0;
           uint32_t seek_object = 0;
           int32_t seek_progress = 0;
           int32_t seek_phase = 0;
@@ -2462,6 +2482,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           int32_t resize_height = 0;
           uint32_t focus_object = 0;
           int32_t focus_value = 0;
+          std::deque<dexvm::session::TouchEvent> touch_events;
+          std::deque<dexvm::session::GuestKeyEvent> key_events;
+          std::deque<dexvm::session::GenericMotionEvent> generic_motion_events;
           bool stop = false;
           bool reset_ui = false;
           {
@@ -2475,6 +2498,14 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             long_object = g_session_state.pending_long_object;
             text_object = g_session_state.pending_text_object;
             text.swap(g_session_state.pending_text);
+            text_selection_start = g_session_state.pending_text_selection_start;
+            text_selection_end = g_session_state.pending_text_selection_end;
+            text_kind = g_session_state.pending_text_kind;
+            ime_action_object = g_session_state.pending_ime_action_object;
+            ime_action = g_session_state.pending_ime_action;
+            touch_events.swap(g_session_state.touch_events);
+            key_events.swap(g_session_state.key_events);
+            generic_motion_events.swap(g_session_state.generic_motion_events);
             seek_object = g_session_state.pending_seek_object;
             seek_progress = g_session_state.pending_seek_progress;
             seek_phase = g_session_state.pending_seek_phase;
@@ -2505,6 +2536,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             g_session_state.pending_selection_position = -1;
             g_session_state.pending_long_object = 0;
             g_session_state.pending_text_object = 0;
+            g_session_state.pending_text_selection_start = 0;
+            g_session_state.pending_text_selection_end = 0;
+            g_session_state.pending_text_kind = 0;
+            g_session_state.pending_ime_action_object = 0;
+            g_session_state.pending_ime_action = 0;
             g_session_state.pending_seek_object = 0;
             g_session_state.pending_seek_progress = 0;
             g_session_state.pending_seek_phase = 0;
@@ -2599,7 +2635,35 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           if (text_object != 0) {
             std::string status = dexvm::bridge::InjectGuestObjectText(&s, text_object, text);
             ProgressAppend("session text objectId=" + std::to_string(text_object) + ": " +
-                           status);
+                           status + " kind=" + std::to_string(text_kind));
+            if (text_selection_start >= 0 && text_selection_end >= 0) {
+              dexvm::bridge::InjectGuestObjectSelection(
+                  &s, text_object, text_selection_start, text_selection_end);
+            }
+          }
+          if (ime_action_object != 0) {
+            std::string status = dexvm::bridge::InjectGuestObjectImeAction(
+                &s, ime_action_object, ime_action);
+            ProgressAppend("session ime-action objectId=" +
+                           std::to_string(ime_action_object) + ": " + status);
+          }
+          for (const dexvm::session::TouchEvent& touch : touch_events) {
+            std::string status =
+                dexvm::bridge::DispatchGuestTouchEvent(&s, content, touch);
+            if ((touch.action & 0xff) == 0 || (touch.action & 0xff) == 1 ||
+                (touch.action & 0xff) == 3) {
+              ProgressAppend("session " + status);
+            }
+          }
+          for (const dexvm::session::GuestKeyEvent& key : key_events) {
+            ProgressAppend("session " +
+                           dexvm::bridge::DispatchGuestKeyEvent(&s, content, key));
+          }
+          for (const dexvm::session::GenericMotionEvent& motion :
+               generic_motion_events) {
+            ProgressAppend("session " +
+                           dexvm::bridge::DispatchGuestGenericMotion(
+                               &s, content, motion));
           }
           if (seek_object != 0) {
             std::string status = dexvm::bridge::InjectGuestObjectSeek(

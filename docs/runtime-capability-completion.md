@@ -1285,8 +1285,8 @@ Service、线程、Surface 和 JNI ref 在单个用例结束时清理。
 | ELF 依赖与重定位 | `nativevm/elf_image.h`、`nativevm/elf_image.cc`、`native_binding/native_manager.cc`、`target-app/src/main/cpp/hardened_dependency_*` |
 | native 能力审计 | `tools/generate_native_manifests.py`、`build/native-manifests/`（生成物） |
 | Surface/GL | `runtime-libs/src/main/java/android/view/Surface.java`、`SurfaceView.java`、`TextureView.java`、`android/graphics/SurfaceTexture.java`、`core/framework_builtins.cc` 的 EGL/GLES 面 |
-| Host View 映射 | `app/src/main/java/com/dexvm/host/UiBridgeViewFactory.java` |
-| IME/系统栏 | `runtime-libs/src/main/java/android/view/WindowInsetsControllerImpl.java`、`android/view/inputmethod/`、`core/ui_host_bridge.*`、`app/src/main/java/com/dexvm/host/HostUiBridge.java` |
+| Host View 映射 | `app/src/main/java/com/dexvm/host/legacy/UiBridgeViewFactory.java` |
+| IME/系统栏 | `runtime-libs/src/main/java/android/view/WindowInsetsControllerImpl.java`、`android/view/inputmethod/`、`core/ui_host_bridge.*`、`app/src/main/java/com/dexvm/host/platform/HostUiBridge.java` |
 | 无障碍 | `runtime-libs/src/main/java/android/view/accessibility/AccessibilityManager.java`、`AccessibilityEvent.java`、`AccessibilityNodeInfo.java` |
 | Service | `app/src/main/cpp/core/framework_builtins.cc`、`runtime-libs/src/main/java/android/content/ServiceConnection.java`、`apk_resources/session.h` 的 `ServiceEntry` |
 | 第三方库 | `tools/third_party_conformance_tests.sh`、`tests/core/third_party_smoke.cc`、`tests/third_party-src/` |

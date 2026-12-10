@@ -15,8 +15,11 @@
 
 #if defined(__ANDROID__)
 
+#include <android/native_window_jni.h>
 #include <jni.h>
 
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -27,7 +30,51 @@ struct JniAnchor {
   JniAnchor() { dexvm::bridge::RegisterUiBridgeProtocol(); }
 } g_jni_anchor;
 
+std::mutex g_external_window_mu;
+std::map<uint32_t, ANativeWindow*> g_external_windows;
+
 }  // namespace
+
+namespace dexvm::bridge {
+
+void RegisterExternalNativeWindow(uint32_t guest_surface_id, void* native_window) {
+  std::lock_guard<std::mutex> lock(g_external_window_mu);
+  g_external_windows[guest_surface_id] = static_cast<ANativeWindow*>(native_window);
+}
+
+void UnregisterExternalNativeWindow(uint32_t guest_surface_id) {
+  std::lock_guard<std::mutex> lock(g_external_window_mu);
+  g_external_windows.erase(guest_surface_id);
+}
+
+void* FindExternalNativeWindow(uint32_t guest_surface_id) {
+  std::lock_guard<std::mutex> lock(g_external_window_mu);
+  auto found = g_external_windows.find(guest_surface_id);
+  return found == g_external_windows.end() ? nullptr : found->second;
+}
+
+}  // namespace dexvm::bridge
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_dexvm_host_NativeBridge_nativeRegisterExternalSurface(
+    JNIEnv* env, jclass, jint guest_surface_id, jobject surface) {
+  if (guest_surface_id <= 0 || surface == nullptr) return;
+  ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+  if (window == nullptr) return;
+  ANativeWindow* previous = static_cast<ANativeWindow*>(
+      dexvm::bridge::FindExternalNativeWindow(guest_surface_id));
+  dexvm::bridge::RegisterExternalNativeWindow(guest_surface_id, window);
+  if (previous != nullptr) ANativeWindow_release(previous);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_dexvm_host_NativeBridge_nativeUnregisterExternalSurface(
+    JNIEnv*, jclass, jint guest_surface_id) {
+  ANativeWindow* previous = static_cast<ANativeWindow*>(
+      dexvm::bridge::FindExternalNativeWindow(guest_surface_id));
+  dexvm::bridge::UnregisterExternalNativeWindow(guest_surface_id);
+  if (previous != nullptr) ANativeWindow_release(previous);
+}
 
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_dexvm_host_NativeBridge_nativeGetViewSnapshot(JNIEnv* env, jclass) {

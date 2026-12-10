@@ -31,6 +31,7 @@ struct PathRequest {
   int cap = 0;
   int join = 0;
   bool anti_alias = true;
+  SkiaShaderSpec shader;
   bool done = false;
   bool success = false;
   std::vector<float> result_path;
@@ -126,6 +127,7 @@ bool RequestSkiaPathRaster(const std::vector<float>& path, int fill_type,
                            int left, int top, int width, int height, int color,
                            float stroke_width, int style, int cap, int join,
                            bool anti_alias, std::vector<int32_t>* pixels,
+                           const SkiaShaderSpec* shader,
                            int timeout_ms) {
   if (pixels == nullptr || width <= 0 || height <= 0) return false;
   std::shared_ptr<PathRequest> request;
@@ -146,6 +148,7 @@ bool RequestSkiaPathRaster(const std::vector<float>& path, int fill_type,
     request->cap = cap;
     request->join = join;
     request->anti_alias = anti_alias;
+    if (shader != nullptr) request->shader = *shader;
     g_pending.push_back(request);
     g_inflight[request->id] = request;
   }
@@ -188,6 +191,16 @@ std::vector<uint8_t> HostSkiaPathRequestBytes(uint64_t id) {
     PutI32(&out, request.cap);
     PutI32(&out, request.join);
     PutI32(&out, request.anti_alias ? 1 : 0);
+    PutI32(&out, static_cast<int32_t>(request.shader.type));
+    for (float value : request.shader.params) PutF32(&out, value);
+    PutI32(&out, static_cast<int32_t>(request.shader.colors.size()));
+    for (int32_t color : request.shader.colors) PutI32(&out, color);
+    PutFloats(&out, request.shader.positions);
+    PutI32(&out, request.shader.tile_mode);
+    PutI32(&out, request.shader.blend_mode);
+    PutI32(&out, request.shader.filter_mode >= 0 ? 1 : 0);
+    PutI32(&out, request.shader.filter_color);
+    PutI32(&out, request.shader.filter_mode);
   }
   return out;
 }

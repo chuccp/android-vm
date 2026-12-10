@@ -15,6 +15,12 @@ struct VMState;
 struct VObject;
 }  // namespace dexvm::runtime
 
+namespace dexvm::session {
+struct TouchEvent;
+struct GuestKeyEvent;
+struct GenericMotionEvent;
+}
+
 namespace dexvm::bridge {
 
 // host 点击回灌通路：viewId -> 登记的 guest listener -> onClick(View) 派发。
@@ -57,6 +63,36 @@ std::string InjectGuestObjectLongClick(dexvm::runtime::VMState* vm_state, uint32
 //   "dispatched objectId=N text-len=M" / "no-view objectId=N" / channel-ok …
 std::string InjectGuestObjectText(dexvm::runtime::VMState* vm_state, uint32_t object_id,
                                   const std::string& text);
+std::string InjectGuestObjectSelection(dexvm::runtime::VMState* vm_state,
+                                       uint32_t object_id, int32_t start, int32_t end);
+std::string InjectGuestObjectImeAction(dexvm::runtime::VMState* vm_state,
+                                       uint32_t object_id, int32_t action_id);
+
+// Raw pointer transport. Hit-testing starts at the Guest content root, resolves
+// the deepest child in Guest layout coordinates and bubbles an unhandled event
+// through Guest parents. The stored down target receives MOVE/UP/CANCEL.
+std::string DispatchGuestTouchEvent(dexvm::runtime::VMState* vm_state,
+                                    dexvm::runtime::VObject* content,
+                                    const dexvm::session::TouchEvent& event);
+void StoreGuestOverscroll(dexvm::runtime::VMState& state,
+                          dexvm::runtime::VObject* view, int32_t x, int32_t y);
+bool TakeGuestOverscroll(uint32_t* object_id, int32_t* x, int32_t* y);
+void RegisterExternalNativeWindow(uint32_t guest_surface_id, void* native_window);
+void UnregisterExternalNativeWindow(uint32_t guest_surface_id);
+void* FindExternalNativeWindow(uint32_t guest_surface_id);
+bool AdvanceGuestFlings(dexvm::runtime::VMState* vm_state, int64_t elapsed_ms);
+std::string DispatchGuestKeyEvent(dexvm::runtime::VMState* vm_state,
+                                  dexvm::runtime::VObject* content,
+                                  const dexvm::session::GuestKeyEvent& event);
+std::string DispatchGuestGenericMotion(
+    dexvm::runtime::VMState* vm_state, dexvm::runtime::VObject* content,
+    const dexvm::session::GenericMotionEvent& event);
+uint32_t GuestObjectIdForView(dexvm::runtime::VMState& state,
+                              dexvm::runtime::VObject* view);
+uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
+                             dexvm::runtime::VObject* object);
+dexvm::runtime::VObject* FindGuestViewByObjectId(dexvm::runtime::VMState& state,
+                                                 uint32_t object_id);
 
 // SeekBar 拖动回灌（phase：0 progress / 1 startTracking / 2 stopTracking）：
 // objectId -> guest SeekBar.onHostProgressChanged/onHostStartTrackingTouch/
