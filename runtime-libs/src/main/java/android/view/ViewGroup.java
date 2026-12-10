@@ -49,6 +49,10 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     private boolean mStaticTransformationsEnabled;
     private boolean mTransitioning;
     private boolean mSplitMotionEvents;
+    private boolean mSuppressLayout;
+    private boolean mLayoutCalled;
+    private boolean mChildrenDrawnWithCache;
+    private int mNestedScrollAxes;
     private int mPersistentDrawingCache = PERSISTENT_SCROLLING_CACHE;
     private int mLayoutMode = LAYOUT_MODE_UNDEFINED;
     private int mDescendantFocusability = FOCUS_BEFORE_DESCENDANTS;
@@ -56,6 +60,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     private OnHierarchyChangeListener mOnHierarchyChangeListener;
     private LayoutAnimationController mLayoutAnimationController;
     private LayoutTransition mLayoutTransition;
+    private android.view.animation.Animation.AnimationListener mLayoutAnimationListener;
     private View mFocusedChild;
     private final ArrayList<View> mDisappearingChildren = new ArrayList<>();
 
@@ -140,6 +145,29 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         invalidate();
     }
 
+    public void addViewInLayout(View child, int index, LayoutParams params,
+                                boolean preventRequestLayout) {
+        if (child == null || child.getParent() != null) return;
+        if (params == null) params = generateDefaultLayoutParams();
+        if (!checkLayoutParams(params)) params = generateLayoutParams(params);
+        child.mLayoutParams = params;
+        child.mParent = this;
+        if (index < 0 || index > getChildCount()) index = getChildCount();
+        View[] children = new View[mChildren.length + 1];
+        System.arraycopy(mChildren, 0, children, 0, index);
+        children[index] = child;
+        System.arraycopy(mChildren, index, children, index + 1,
+                mChildren.length - index);
+        mChildren = children;
+        onViewAdded(child);
+        if (mOnHierarchyChangeListener != null) {
+            mOnHierarchyChangeListener.onChildViewAdded(this, child);
+        }
+        if (isAttachedToWindow()) child.dispatchAttachedToWindow();
+        if (!preventRequestLayout) requestLayout();
+        invalidate();
+    }
+
     @Override
     public void updateViewLayout(View view, LayoutParams params) {
         if (view == null || params == null) {
@@ -186,6 +214,50 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public void removeViews(int start, int count) {
         if (start < 0 || count <= 0) return;
         for (int i = start + count - 1; i >= start; i--) removeViewAt(i);
+    }
+
+    public void attachViewToParent(View child, int index, LayoutParams params) {
+        addViewInLayout(child, index, params, true);
+    }
+
+    public void detachViewFromParent(View child) {
+        int index = indexOfChild(child);
+        if (index < 0) return;
+        child.mParent = null;
+        removeFromArray(index, 1);
+    }
+
+    public void detachViewFromParent(int index) {
+        if (index < 0 || index >= mChildren.length) return;
+        mChildren[index].mParent = null;
+        removeFromArray(index, 1);
+    }
+
+    public void detachViewsFromParent(int start, int count) {
+        if (start < 0 || count <= 0) return;
+        int end = Math.min(mChildren.length, start + count);
+        for (int i = end - 1; i >= start; i--) detachViewFromParent(i);
+    }
+
+    public void detachAllViewsFromParent() {
+        for (View child : mChildren) {
+            if (child != null) child.mParent = null;
+        }
+        mChildren = new View[0];
+    }
+
+    public void removeDetachedView(View child, boolean animate) {
+        detachViewFromParent(child);
+        if (animate && mDisappearingChildren != null) mDisappearingChildren.add(child);
+    }
+
+    public void cleanupLayoutState(View child) {
+        child.forceLayout();
+    }
+
+    public void clearDisappearingChildren() {
+        mDisappearingChildren.clear();
+        invalidate();
     }
 
     public void removeAllViews() {
@@ -329,6 +401,27 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public void setStaticTransformationsEnabled(boolean enabled) { mStaticTransformationsEnabled = enabled; }
     public boolean isTransitioning() { return mTransitioning; }
     public void setTransitioning(boolean transitioning) { mTransitioning = transitioning; }
+    public boolean isLayoutSuppressed() { return mSuppressLayout; }
+    public void suppressLayout(boolean suppress) {
+        if (mSuppressLayout == suppress) return;
+        mSuppressLayout = suppress;
+        if (!suppress) requestLayout();
+    }
+    public boolean isChildrenDrawnWithCacheEnabled() { return mChildrenDrawnWithCache; }
+    public void setChildrenDrawnWithCacheEnabled(boolean enabled) {
+        mChildrenDrawnWithCache = enabled;
+        invalidate();
+    }
+    public int getNestedScrollAxes() { return mNestedScrollAxes; }
+
+    public void setLayoutAnimationListener(
+            android.view.animation.Animation.AnimationListener listener) {
+        mLayoutAnimationListener = listener;
+    }
+
+    public android.view.animation.Animation.AnimationListener getLayoutAnimationListener() {
+        return mLayoutAnimationListener;
+    }
 
     public void setLayoutAnimation(LayoutAnimationController controller) {
         mLayoutAnimationController = controller;
@@ -400,6 +493,35 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
         child.draw(canvas);
         return true;
+    }
+
+    protected boolean canAnimate() {
+        return mLayoutAnimationController != null && mChildren.length > 0;
+    }
+
+    protected void measureChildren(int widthMeasureSpec, int heightMeasureSpec) {
+        for (View child : mChildren) {
+            if (child != null && child.getVisibility() != GONE) {
+                measureChild(child, widthMeasureSpec, heightMeasureSpec);
+            }
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        for (View child : mChildren) {
+            if (child != null) child.dispatchAttachedToWindow();
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        for (View child : mChildren) {
+            if (child != null) child.dispatchDetachedFromWindow();
+        }
+        super.onDetachedFromWindow();
+        mDisappearingChildren.clear();
     }
 
     @Override
@@ -511,6 +633,35 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         if (mParent != null) mParent.requestChildFocus(child, focused);
     }
 
+    @Override
+    public void clearFocus() {
+        View focused = getFocusedChild();
+        if (focused != null) focused.clearFocus();
+        super.clearFocus();
+    }
+
+    @Override
+    public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
+        if (getDescendantFocusability() != FOCUS_BLOCK_DESCENDANTS) {
+            if (onRequestFocusInDescendants(direction, previouslyFocusedRect)) return true;
+        }
+        return super.requestFocus(direction, previouslyFocusedRect);
+    }
+
+    protected boolean onRequestFocusInDescendants(int direction, Rect previouslyFocusedRect) {
+        int count = getChildCount();
+        int increment = (direction & FOCUS_FORWARD) != 0 ? 1 : -1;
+        int index = increment == 1 ? 0 : count - 1;
+        for (int processed = 0; processed < count; processed++, index += increment) {
+            View child = getChildAt(index);
+            if (child != null && child.getVisibility() == VISIBLE
+                    && child.requestFocus(direction, previouslyFocusedRect)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void clearChildFocus(View child) {
         if (mFocusedChild == child) mFocusedChild = null;
         if (mParent != null) mParent.clearChildFocus(this);
@@ -543,6 +694,24 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     }
 
     @Override
+    protected void drawableStateChanged() {
+        super.drawableStateChanged();
+        for (View child : mChildren) {
+            if (child != null) child.refreshDrawableState();
+        }
+    }
+
+    @Override
+    protected int[] onCreateDrawableState(int extraSpace) {
+        if (!mAddStatesFromChildren) return super.onCreateDrawableState(extraSpace);
+        int[] base = super.onCreateDrawableState(extraSpace);
+        for (View child : mChildren) {
+            if (child != null) mergeDrawableStates(base, child.getDrawableState());
+        }
+        return base;
+    }
+
+    @Override
     public View findFocus() {
         if (isFocused()) return this;
         View focused = getFocusedChild();
@@ -568,6 +737,14 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         super.addTouchables(views);
         for (View child : mChildren) {
             if (child != null) child.addTouchables(views);
+        }
+    }
+
+    @Override
+    public void addKeyboardNavigationClusters(java.util.Collection<View> views, int direction) {
+        super.addKeyboardNavigationClusters(views, direction);
+        for (View child : mChildren) {
+            if (child != null) child.addKeyboardNavigationClusters(views, direction);
         }
     }
 
@@ -628,6 +805,10 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
 
     @Override
     public void requestLayout() {
+        if (mSuppressLayout) {
+            forceLayout();
+            return;
+        }
         super.requestLayout();
         if (mParent != null) mParent.requestLayout();
     }
@@ -853,11 +1034,13 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
 
     @Override
     public void onNestedScrollAccepted(View child, View target, int nestedScrollAxes) {
+        mNestedScrollAxes = nestedScrollAxes;
         if (mParent != null) mParent.onNestedScrollAccepted(child, target, nestedScrollAxes);
     }
 
     @Override
     public void onStopNestedScroll(View target) {
+        mNestedScrollAxes = 0;
         if (mParent != null) mParent.onStopNestedScroll(target);
     }
 
