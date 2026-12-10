@@ -566,7 +566,8 @@ DexVmMcp
 
 ## 已知边界
 
-当前仍需继续补齐的主要能力：
+“完整”在这里表示对应能力已经覆盖正常使用路径、错误路径、线程和生命周期边界，
+而不是仅让 API 可以链接或让单个样例运行成功。当前仍需继续补齐以下通用能力：
 
 - 完整 AArch64 ISA、浮点/原子/SIMD 边界和 AArch64 JIT
 - 完整 Bionic syscall 家族和未建模 flags；当前覆盖范围见上面的
@@ -598,7 +599,6 @@ Guest VFS 与 syscall 的完整当前矩阵、负向测试和剩余项记录在
 必须返回确定 errno，不能落到宿主特权路径。
 
 这些边界的共同判断方式仍然是：先确认 Android 原生行为，再修复通用运行时语义。
-
 ## 故障排查
 
 `NO-JAVA`、找不到 Java runtime，或 Gradle 使用错误 JDK：
@@ -651,6 +651,8 @@ MCP tool schema 为准。
 | --- | --- |
 | [`docs/architecture-refactor-baseline.md`](docs/architecture-refactor-baseline.md) | 架构职责、重构基线、验证记录和已知架构差异 |
 | [`docs/runtime-capability-completion.md`](docs/runtime-capability-completion.md) | AArch64、Bionic、JNI、UI、Service 和大型 APK 能力矩阵 |
+| [`docs/apk-launch-optimization-and-capability-gaps.md`](docs/apk-launch-optimization-and-capability-gaps.md) | APK 启动性能、兼容能力缺口和 AOSP 对照结论 |
+| [`docs/apk-launch-optimization-implementation.md`](docs/apk-launch-optimization-implementation.md) | 启动优化代码变更集、实施顺序、测试和性能门槛 |
 | [`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md) | 多 App task、共享父进程和 Guest PID/UID 映射 |
 | [`docs/lib-boundary-audit.md`](docs/lib-boundary-audit.md) | `runtime-libs` 与 native 的边界及剩余拆分项 |
 

@@ -79,8 +79,8 @@
 - `tools/imported_apk_tests.sh`：target-app 的 UI/native/MCP 主链通过；
 - Native manifest：由 `tools/generate_native_manifests.py` 生成；fixture 14 个
   模块、224 个 unique undefined symbols，当前 fixture 内 unresolved=0；
-- 最新静态需求扫描：`android.*` 引用类 1253 个，已覆盖 627、缺口 626，
-  类覆盖率 50.0%；引用成员 11522 个，缺口 7959，成员名覆盖率 30.9%。
+- 最新静态需求扫描：`android.*` 引用类 1253 个，已覆盖 274、缺口 979，
+  类覆盖率 21.9%；引用成员 11522 个，缺口 9478，成员名覆盖率 17.7%。
 
 这些结果证明主链可用，不代表任意大型 APK 已达到完整兼容。
 
@@ -105,7 +105,8 @@
   10 秒降到约 2.7 秒，但返回值不变，因此该阻断不是字段写入错误或执行超时。
 - 默认 JIT 受控实验能执行到 native fault fixture，但 Guest 运行期间的通用
   CrashGuard 会替换进程级同步信号 action；当前没有不侵入第三方 native 的安全
-  链式方案，因此 JIT 继续保持显式开关，显式 JIT 差分和 fault 套件仍全部通过。
+  链式方案。当前 AArch64 JIT 默认开启，仍保留 `SetA64JitEnabled(false)` 全量
+  回退开关；显式 JIT 差分和 fault 套件继续作为设备门禁。
 
 该证据要求下一轮优化落在通用 native/JNI 调用桥、A64 热点执行和加固 common
 initialization 所需的标准 JNI/reflection 行为上，不能通过业务名称分支绕过。
@@ -131,7 +132,7 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | Bionic syscall | `syscall_dispatch/fd/vfs/io/event/net.cc` 分域覆盖 FD、mmap、socket、stat、openat2、mknodat、向量 I/O、`fstatfs/statfs`、`copy_file_range/sendfile`、`fallocate`、I/O advice、刷盘、时间戳、`ppoll/epoll_pwait2`、`close_range`、`faccessat2`、clock/affinity、inotify、`linkat/symlinkat/fchmodat/fchownat`、`renameat/renameat2`、ashmem；VFS 统一做 Guest 路径规范化、data/external/tmp root confinement、dirfd、symlink 和 no-follow 检查，`stat/statx/fstat` 与 `getuid/getgid/getresuid/getresgid/getauxval` 投影 Guest uid/gid；libc 文件入口复用同一策略，`fchmod/isatty/fdopendir/sendfile` 映射 Guest FD，`task/maps/smaps/statm/limits/mounts/mountinfo/attr/current/cgroup` 只投影 Guest 视图；Manifest `uses-permission`/`<permission>` 驱动 Context 权限快照、自定义 protectionLevel、已知平台 signature 拒绝和进程释放撤销 | 完整 protection flags/跨版本策略、真实 SELinux 强制、完整 mount namespace 和其余 procfs/devfs 入口仍不完整 | 部分完成 |
 | pthread/TLS | `guest_thread.*`、`guest_futex.*`、TLS/DTV、JNI attach/detach 测试；运行时销毁会取消并等待所有活动 carrier，分离线程也不能越过 signal/syscall seam 析构；会话停止会同时关闭调度器并传递到解释器、JIT 和 Guest AArch64 carrier | 长时间阻塞宿主 I/O 的强制回收、完整 TSAN soak 和更多取消点仍需扩展 | 已验证主链、销毁与启动期取消边界 |
 | signal | `guest_signal.*`，覆盖 mask/pending/ucontext/timer；pending 聚合计数让空闲指令边界跳过全局锁 | 进程定向/线程定向完整语义、SA_RESTART 等边界未闭环 | 部分完成 |
-| JNI CheckJNI | 非法/陈旧引用抛稳定异常；Attach/Detach 有线程状态 | 尚无独立 debug CheckJNI 开关矩阵 | 已验证负向边界 |
+| JNI CheckJNI | local/global/weak handle generation 校验和非法引用负向路径已有测试；Guest Native JavaVM 按 GuestThread 记录 Attach/Detach 状态 | Guest Native 各线程仍复用主要 Guest JNIEnv 实例，host-side JNI bridge 也未建立完整独立 Env；尚无独立 CheckJNI 开关矩阵 | 部分完成 |
 | ELF 依赖 | `DT_NEEDED` 统一递归加载、循环依赖延迟 patch、`DT_SONAME` 去重、有序 namespace roots、canonical 路径/越界检查、handle 依赖闭包 dlsym、RTLD_GLOBAL/LOCAL、卸载引用检查 | isolated class-loader namespace 和 APK 动态 registry 仍需扩展 | 已验证依赖图 |
 | 平台 NDK 库 | libc/libm/libdl/liblog、jnigraphics BitmapInfo/lock/unlock，以及真实 EGL/GLES 面；`SystemProperties` 转发宿主平台属性 API | libandroid 和 jnigraphics 其余高级符号仍需扩展 | 部分完成 |
 | Android 集合工具 | `android.util.LruCache` 提供 get 刷新顺序、容量淘汰、sizeOf/entryRemoved 钩子、resize、snapshot 和 evictAll | 更大容量的并发压力仍需继续覆盖 | 已验证行为 |
@@ -141,13 +142,13 @@ FindClass/GetMethodID、调用返回和失败路径；正式构建不受影响�
 | XML 引擎 | packaged KXML、lib 侧 XmlPull/XmlResource/XmlBlock parser、`android.util.Xml` 工厂；core 仅解析 AXML 字节和装配事件数组 | DOM/SAX 高级处理器仍未扩展 | 已验证文本 XML 与 AXML 往返 |
 | Activity 状态 API | `setRequestedOrientation/getRequestedOrientation` 保存最后一次请求，`ActivityInfo` 方向常量可见，非法值抛 `IllegalArgumentException` | 尚未把方向请求转成宿主窗口旋转/重建策略 | 已验证状态语义 |
 | libc++ | packaged `libc++_shared.so`、STL allocator、异常探针 | locale/RTTI 的更大矩阵仍可继续扩展 | 已验证共享运行时 |
-| Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端；WebView data-directory 进程状态与 destroy 后拒绝继续加载 | 宿主 ViewFactory 映射为普通 View，无真实 GPU surface | 骨架 |
-| GLES/EGL | 宿主 EGL display/config/context、pbuffer、shader、readPixels | SurfaceTexture GPU 直连和 fence handoff 仍可扩展 | 已验证 host roundtrip |
-| IME | InputMethodManager/InputConnection/EditorInfo、Guest 状态、宿主 show/hide | 完整 composition/candidate 双向流仍需扩展 | 已验证基础通道 |
-| 系统栏 | Guest Controller 请求驱动宿主 `WindowInsetsController` | 更细粒度 appearance/insets 动画仍需扩展 | 已验证宿主通道 |
-| 无障碍 | 新布尔监听签名、事件发送、宿主节点属性，以及 `CollectionInfo/CollectionItemInfo` 集合元数据与节点复制语义 | 完整 provider/action/event 顺序仍需扩展 | 部分完成 |
+| Surface/TextureView | `runtime-libs` CPU Bitmap/SurfaceTexture 后端；WebView data-directory 进程状态与 destroy 后拒绝继续加载 | 宿主 ViewFactory 映射为普通 View，无真实 buffer queue、GPU surface 或 fence | 骨架 |
+| GLES/EGL | EGL display/config/context/pbuffer、shader/program/readPixels 的 Guest 子集，宿主 roundtrip 已验证 | 尚未绑定 SurfaceView/TextureView，缺 GLSurfaceView、fence、transform 和 frame lifecycle | 部分完成 |
+| IME | InputMethodManager/InputConnection/EditorInfo、Guest 状态、宿主 show/hide 与 applied 计数 | 完整 composition/candidate/selection 双向流仍需扩展 | 已验证基础通道 |
+| 系统栏 | Guest Controller 请求驱动宿主 `WindowInsetsController`，本地记录 appearance/behavior/animation 状态 | 更细粒度 appearance、behavior 和 insets 动画仍需扩展 | 部分完成 |
+| 无障碍 | 宿主物化器同步 importance/liveRegion 等少量属性 | AccessibilityManager 仍 disabled，事件发送基本 no-op，缺 provider/action/event 顺序 | 骨架 |
 | Service Runtime | start/bind/unbind/rebind/stop/stopSelf/foreground/destroy | 跨进程 Service/AMS 隔离仍不在目标内 | 已验证同进程状态机 |
-| 大型 APK | Jackson/Gson/Okio/commons/coroutines/RxJava/fastjson/fastjson2/Netty | 商业 APK 矩阵和长时 soak 仍应独立运行 | 已验证库级成功路径 |
+| 大型 APK | 可执行 conformance 当前覆盖 Jackson/Gson/commons-lang3/Okio；target-app 另有独立功能探针 | Netty/RxJava/fastjson/fastjson2/coroutines 和商业 APK 矩阵尚未进入成功集 | 部分完成 |
 
 ## 3. 不可破坏的约束
 
@@ -555,7 +556,6 @@ contract adapters
   write/pwrite/ftruncate/可写 mmap。
 - Manifest requested/permission 定义和延迟撤销已有进程内快照；仍没有真实
   SELinux domain 强制、完整 mount namespace，以及其余 procfs/devfs 入口。
-
 #### 补齐范围
 
 1. 建立 `GuestProcessIdentity`：package、appId、uid/gid、supplementary groups、
@@ -614,7 +614,11 @@ contract adapters
   返回，不再获取全局 dispatcher mutex。pending 位仍只在同一 mutex 下修改，
   快路径不改变 signal 的排队与投递语义。
 - JNI handle table 已区分 local/global/weak global，并有 local frame。
-- `AttachCurrentThread` 当前只返回已有 Env；`DetachCurrentThread` 是 no-op。
+- Guest Native JavaVM 的 `AttachCurrentThread` 会在当前 `GuestThread` 上记录
+  `jni_env`/`jni_attached`，`DetachCurrentThread` 会清除 attached 状态；
+  `GetEnv` 对未 Attach 线程返回 `JNI_EDETACHED`。
+- 所有 GuestThread 当前仍复用主要 Guest JNIEnv 对象，host-side JNI bridge
+  也仍复用主要 attached Env；尚未按线程创建完整独立 JNIEnv/局部引用 frame。
 - 尚未实现完整 CheckJNI。
 
 #### 补齐范围
@@ -731,12 +735,16 @@ contract adapters
 
 #### 现状
 
-- `runtime-libs` 有 `Surface`、`SurfaceView`、`TextureView`、`SurfaceTexture`；
-  但数据面是 CPU `Bitmap + Canvas`。
+- `runtime-libs` 有 `Surface`、`SurfaceView`、`TextureView`、`SurfaceTexture`、
+  `SurfaceHolder` 和 `SurfaceControl` 类型；普通 Surface 数据面仍是 CPU
+  `Bitmap + Canvas`，通过 frame-available/`lockCanvas` 发布。
 - Host `UiBridgeViewFactory` 目前把 `SurfaceView`/`TextureView` 映射到普通
   `View`。
-- `GLES20`、`EGL14` 在运行时类中缺失；native manifest 只列出平台库能力。
-- 没有真实 frame timestamp、transform、buffer release 或 GPU fence。
+- `framework_builtins.cc` 已注册 `EGL14` 与 `GLES20` 子集：display/config/
+  pbuffer surface/context 生命周期、clear/viewport、shader/program 和
+  `glReadPixels`；尚未绑定到宿主 SurfaceView/TextureView 的 GPU 显示链。
+- 没有真实 frame timestamp、transform、buffer release、GLSurfaceView lifecycle
+  或 GPU fence handoff。
 
 #### 补齐范围
 
@@ -779,11 +787,15 @@ contract adapters
 
 - 文本输入目前主要由 Host materializer 的真实 EditText 回灌 Guest
   `setText`。
-- `android.view.inputmethod.*` 关键类缺失：`InputMethodManager`、
-  `InputConnection`、`EditorInfo`、`BaseInputConnection` 等。
-- `WindowInsetsControllerImpl` 只记录 Guest 本地状态，不驱动宿主系统栏。
-- `AccessibilityManager` 恒返回 disabled，listener 和 service list 为空。
-- View 节点只带少量 accessibility importance/liveRegion 属性。
+- `InputMethodManager`、`InputConnection`、`EditorInfo`、`InputMethodInfo`
+  已存在；show/hide 经 `VmWindowInsets -> HostUiBridge -> 宿主
+  InputMethodManager` 请求并记录 applied 计数，但 `InputConnection` 仍是接口
+  骨架，缺少完整 editor attachment/composition 实现。
+- `WindowInsetsControllerImpl` 已通过 `VmWindowInsets` 驱动宿主
+  `WindowInsetsController` 的 show/hide/appearance；behavior、animation 和
+  Insets 回调仍主要是 Guest 本地状态。
+- `AccessibilityManager` 仍恒返回 disabled，`sendAccessibilityEvent` 基本为
+  no-op；宿主物化器只同步少量 importance/liveRegion 属性。
 
 #### 补齐范围
 
@@ -826,13 +838,17 @@ contract adapters
 
 #### 现状
 
-- Manifest 已解析 `ServiceEntry`，但 `LifecycleConfig` 没有 Service 列表。
-- `Context.startService/startForegroundService/bindService` 有同进程最小投影。
-- `unbindService`、`stopService`、`stopSelf`、`stopSelfResult`、
-  `startForeground`、`stopForeground`、`isForeground` 基本为 no-op/缺失。
-- `local_services` 只有实例 map；没有 STARTED/BOUND 引用计数、starting/
-  stopping/destroyed 状态、stop 广播或 foreground 状态。
-- `ServiceConnection` 注释仍称 bindService 为 no-op，与实际最小投影不一致。
+- Manifest 已解析 `ServiceEntry`，但 `LifecycleConfig` 尚未形成独立
+  `ServiceSpec`，foregroundServiceType、process、permission 等字段没有进入
+  同一 Service 模型。
+- `GuestVmState::service_records` 中的 `GuestServiceRecord` 已记录实例、
+  start/bind 计数、startId、bindings、rebind_pending、foreground 和
+  notification；Context/Service intrinsic 已实现 start、foreground start、
+  bind、unbind、rebind、stop、stopSelf、stopSelfResult、startForeground、
+  stopForeground 和 isForeground。
+- 仍缺少 START_STICKY/NOT_STICKY/REDELIVER_INTENT 策略、Executor/用户/权限
+  绑定、Binder death、onTaskRemoved/onTrimMemory、配置变化、异常 fail-stop
+  和真正的前台通知关联；跨 Guest 进程 Service 不在当前能力内。
 
 #### 补齐范围
 
@@ -875,7 +891,9 @@ contract adapters
 
 - `third_party_conformance_tests.sh` 只运行 Jackson tree/pretty、Gson、
   commons-lang3、okio hash。
-- Netty、RxJava、fastjson/fastjson2、kotlinx.coroutines 明确后置。
+- `target-app` 的 `RuntimeLargeAppProbe`/`RuntimeThirdPartyCoroutineFixture`
+  另覆盖 Netty、RxJava、fastjson/fastjson2 和 kotlinx.coroutines 的 sentinel
+  路径，但还没有统一的库级失败/取消/压力矩阵。
 - `demand_report` 是静态使用面排序，不等同于执行覆盖。
 - target-app 的设备测试不能代表大型商业 APK 的线程、异常和服务链。
 
