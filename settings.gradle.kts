@@ -18,5 +18,7 @@ dependencyResolutionManagement {
 rootProject.name = "android-vm"
 
 include(":app")
+include(":host-view-lib")
+include(":host-view-pack")
 include(":runtime-libs")
 include(":target-app")

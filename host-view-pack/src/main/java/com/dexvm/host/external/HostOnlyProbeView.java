@@ -6,9 +6,10 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 
 /**
- * View implementation that exists only in the host application dex.
+ * Composite View supplied only by the standalone host-view-pack APK.
  *
- * <p>Neither runtime-libs nor the guest target APK contains this class.
+ * <p>The host app's code module, runtime-libs and target-app do not define this
+ * class. The VM links and executes it from the filtered host overlay dex.
  */
 public final class HostOnlyProbeView extends LinearLayout {
     private int mProbeCalls;
@@ -40,5 +41,4 @@ public final class HostOnlyProbeView extends LinearLayout {
                 + ":view=" + View.class.isAssignableFrom(getClass())
                 + ":calls=" + mProbeCalls;
     }
-
 }

@@ -5,6 +5,7 @@ import android.content.Context;
 import android.util.Log;
 
 import com.dexvm.host.catalog.ApkCatalog;
+import com.dexvm.host.viewlib.HostClassSource;
 import com.dexvm.host.platform.FontBridge;
 import com.dexvm.host.platform.SkiaPathBridge;
 import com.dexvm.host.platform.TlsBridge;
@@ -61,8 +62,13 @@ public final class HostApplication extends Application {
         startHostWorker("TLS", TlsBridge::start);
         startHostWorker("font", FontBridge::start);
         startHostWorker("Skia path", SkiaPathBridge::start);
-        NativeBridge.nativeSetHostClassSource(
-                getPackageCodePath(), "Lcom/dexvm/host/external/");
+        try {
+            String hostClassSource = HostClassSource.prepare(this);
+            NativeBridge.nativeSetHostClassSource(
+                    hostClassSource, "Lcom/dexvm/host/external/");
+        } catch (Throwable error) {
+            Log.e(TAG, "host View overlay unavailable", error);
+        }
     }
 
     private static void startHostWorker(String name, Runnable start) {

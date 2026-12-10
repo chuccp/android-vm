@@ -46,6 +46,8 @@ android {
             //（禁止手抄 app/src/main/assets/runtime.dex——陈旧副本事故根因）
             assets.directories.add(
                 "${layout.buildDirectory.get().asFile}/generated/runtimeAssets")
+            assets.directories.add(
+                "${layout.buildDirectory.get().asFile}/generated/hostViewAssets")
         }
     }
 
@@ -59,6 +61,7 @@ android {
 dependencies {
     // 宿主物化面：guest androidx DrawerLayout -> 宿主真 DrawerLayout（原生
     // 手势/动画/遮罩），其余 androidx 类由 guest 侧 runtime.dex 提供。
+    implementation(project(":host-view-lib"))
 }
 
 // runtime.dex -> generated assets（:runtime-libs:dexRuntimeSdk 产出；恒新鲜）
@@ -69,4 +72,14 @@ val copyRuntimeDexAssets = tasks.register<Copy>("copyRuntimeDexAssets") {
     into(layout.buildDirectory.dir("generated/runtimeAssets"))
 }
 
-tasks.named("preBuild") { dependsOn(copyRuntimeDexAssets) }
+val copyHostViewPackAsset = tasks.register<Copy>("copyHostViewPackAsset") {
+    dependsOn(":host-view-pack:assembleDebug")
+    from(project(":host-view-pack").layout.buildDirectory.file(
+        "outputs/apk/debug/host-view-pack-debug.apk"))
+    into(layout.buildDirectory.dir("generated/hostViewAssets"))
+    rename { "host-view-pack.apk" }
+}
+
+tasks.named("preBuild") {
+    dependsOn(copyRuntimeDexAssets, copyHostViewPackAsset)
+}

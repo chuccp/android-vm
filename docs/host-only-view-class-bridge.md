@@ -8,7 +8,8 @@ measure、draw、触摸和点击监听器执行。
 
 | 模块 | 类 | 作用 |
 | --- | --- | --- |
-| Host app | `com.dexvm.host.external.HostOnlyProbeView` | 真正的宿主 View 实现 |
+| host-view-pack APK | `com.dexvm.host.external.HostOnlyProbeView` | 集成 Button 的 View，仅存在于独立 pack APK |
+| host-view-lib | `com.dexvm.host.viewlib.HostClassSource` | 仅负责把 pack APK 物化为 VM 可读文件 |
 | target-app | `com.coke.target.HostExternalClassProbe` | Guest 侧加载、构造并加入布局 |
 
 ## 流程
