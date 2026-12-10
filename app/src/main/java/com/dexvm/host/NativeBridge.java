@@ -29,6 +29,13 @@ public final class NativeBridge {
     public static native void nativeFontComplete(long id, long handle, float width,
                                                  int[] metrics, boolean metricsOk);
 
+    // ---- Host-class worker（VM 只持有类名和结果，类/对象属于宿主 ART）----
+    public static native long nativeHostClassNextRequest();
+
+    public static native String nativeHostClassRequestName(long id);
+
+    public static native void nativeHostClassComplete(long id, String result);
+
     // ---- Skia path worker（guest Path.op/drawPath -> 宿主真 Skia）----
     public static native long nativeSkiaPathNextRequest();
 

@@ -5,6 +5,7 @@ import android.content.Context;
 import android.util.Log;
 
 import com.dexvm.host.catalog.ApkCatalog;
+import com.dexvm.host.external.HostClassBridge;
 import com.dexvm.host.platform.FontBridge;
 import com.dexvm.host.platform.SkiaPathBridge;
 import com.dexvm.host.platform.TlsBridge;
@@ -61,6 +62,7 @@ public final class HostApplication extends Application {
         startHostWorker("TLS", TlsBridge::start);
         startHostWorker("font", FontBridge::start);
         startHostWorker("Skia path", SkiaPathBridge::start);
+        startHostWorker("host class", () -> HostClassBridge.start(this));
     }
 
     private static void startHostWorker(String name, Runnable start) {

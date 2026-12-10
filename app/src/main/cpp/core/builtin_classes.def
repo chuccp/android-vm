@@ -161,6 +161,7 @@ DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/net/ConnectivityManager$NetworkCallback;
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/net/wifi/WifiManager;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/view/VmLayoutHost;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/view/VmViewHost;")
+DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/view/VmHostClass;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/content/res/VmAssets;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Ljava/security/VmDigest;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/graphics/VmFonts;")

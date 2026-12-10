@@ -158,6 +158,7 @@ public final class MainActivity extends FragmentActivity {
             portable.setPadding(48, 48, 48, 48);
             setContentView(portable);
         }
+        HostExternalClassProbe.run();
         TextureView externalSurfaceProbe = new TextureView(this);
         externalSurfaceProbe.setAlpha(0.01f);
         android.view.ViewGroup probeContainer =

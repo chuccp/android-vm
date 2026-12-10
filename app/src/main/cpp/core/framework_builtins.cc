@@ -46,6 +46,7 @@
 #include "core/framework_api/misc.h"
 #include "core/framework_dialog.h"
 #include "core/framework_gles.h"
+#include "core/host_class_bridge.h"
 #include "core/toast_bridge.h"
 #include "bridge/ui_bridge_input.h"
 #include "vm/virtual_invoke.h"
@@ -2503,6 +2504,35 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
             return Value{};
           }
           return ViewClearAnimation(state, view, args + 1, n - 1, ok);
+        });
+  }
+  auto host_class = MakeClass(
+      linker, &all, "Landroid/view/VmHostClass;", object, 0,
+      pub | kAccFinal);
+  if (host_class != nullptr) {
+    AddIntrinsicMethod(
+        host_class, "probeHostViewClass",
+        {"Ljava/lang/String;"}, "Ljava/lang/String;", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n < 1 || args[0].ref == nullptr) {
+            state.ThrowNew("Ljava/lang/IllegalArgumentException;",
+                           "host View class name required");
+            *ok = false;
+            return Value{};
+          }
+          std::string result;
+          if (!RequestHostViewProbe(Mutf8Arg(args[0]), &result)) {
+            state.ThrowNew("Ljava/lang/IllegalStateException;",
+                           "host View bridge timed out");
+            *ok = false;
+            return Value{};
+          }
+          Value value{};
+          value.ref = reinterpret_cast<ObjHeader*>(
+              state.linker->AllocString(
+                  std::u16string(result.begin(), result.end())));
+          return value;
         });
   }
 

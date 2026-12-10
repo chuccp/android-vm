@@ -59,6 +59,7 @@
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/gc.h"
+#include "core/host_class_bridge.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
 #include "core/notification_bridge.h"
@@ -918,6 +919,29 @@ void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat widt
   dexvm::runtime::HostFontComplete(static_cast<uint64_t>(id), handle, width, out, ok);
 }
 
+// ---- 宿主外部类 worker 通道（Java->native 队列；类执行在宿主 ART）----
+jlong NativeHostClassNextRequest(JNIEnv*, jclass) {
+  return static_cast<jlong>(dexvm::runtime::HostClassNextRequest());
+}
+
+jstring NativeHostClassRequestName(JNIEnv* env, jclass, jlong id) {
+  std::string name =
+      dexvm::runtime::HostClassRequestName(static_cast<uint64_t>(id));
+  return env->functions->NewStringUTF(env, name.c_str());
+}
+
+void NativeHostClassComplete(JNIEnv* env, jclass, jlong id, jstring result) {
+  std::string value;
+  if (result != nullptr) {
+    const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+    if (chars != nullptr) {
+      value = chars;
+      env->functions->ReleaseStringUTFChars(env, result, chars);
+    }
+  }
+  dexvm::runtime::HostClassComplete(static_cast<uint64_t>(id), value);
+}
+
 // ---- AOSP starting window（首帧前预览层）----
 // VM 侧按 activity 主题解析 windowBackground（framework ResolveStartingWindowTheme），
 // 宿主仅按协议显示：u32 bgColor / u32 gravity / u32 bitmapLen / bitmap bytes。
@@ -1181,6 +1205,11 @@ const JNINativeMethod kMethods[] = {
     {"nativeFontString", "(J)Ljava/lang/String;", reinterpret_cast<void*>(NativeFontString)},
     {"nativeFontText", "(J)Ljava/lang/String;", reinterpret_cast<void*>(NativeFontText)},
     {"nativeFontComplete", "(JJF[IZ)V", reinterpret_cast<void*>(NativeFontComplete)},
+    {"nativeHostClassNextRequest", "()J", reinterpret_cast<void*>(NativeHostClassNextRequest)},
+    {"nativeHostClassRequestName", "(J)Ljava/lang/String;",
+     reinterpret_cast<void*>(NativeHostClassRequestName)},
+    {"nativeHostClassComplete", "(JLjava/lang/String;)V",
+     reinterpret_cast<void*>(NativeHostClassComplete)},
     {"nativeSkiaPathNextRequest", "()J",
      reinterpret_cast<void*>(NativeSkiaPathNextRequest)},
     {"nativeSkiaPathRequest", "(J)[B",
