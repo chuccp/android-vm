@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 namespace {
 
@@ -40,7 +40,7 @@ void MovWide(std::vector<uint32_t>* code, int reg, uint64_t value) {
 
 int main() {
   using namespace dexvm::nativevm;
-  GuestNativeRuntime runtime;
+  NativeRuntime runtime;
   std::string error;
   bool pass = Check(runtime.PrepareJniShell(&error),
                     error.empty() ? "Guest signal runtime ready" : error);
@@ -783,7 +783,7 @@ int main() {
                     handler_count == 1,
                 "setitimer posts SIGALRM at a Guest instruction boundary");
 
-  GuestNativeRuntime stop_runtime;
+  NativeRuntime stop_runtime;
   std::string stop_error;
   bool stop_ready = stop_runtime.PrepareJniShell(&stop_error);
   stop_runtime.SetProcessIdentity("com.dexvm.stop-test", "/tmp", 50001, 10000,
@@ -837,7 +837,7 @@ int main() {
                     stop_elapsed >= std::chrono::milliseconds(40),
                 "SIGSTOP pauses the Guest thread group until SIGCONT");
 
-  GuestNativeRuntime kill_runtime;
+  NativeRuntime kill_runtime;
   std::string kill_error;
   bool kill_ready =
       kill_runtime.PrepareJniShell(&kill_error);

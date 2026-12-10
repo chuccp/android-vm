@@ -72,14 +72,23 @@ add_library(dexvm_runtime STATIC
   core/lib_object_factory.cc
   core/class_linker.cc
   core/interpreter.cc
+  core/interpreter_diagnostics.cc
   core/exception.cc
   core/builtins.cc
   core/builtins_string.cc
   core/builtins_system.cc
   core/builtins_thread.cc
   core/builtins_unsafe.cc
+  core/builtins_class_metadata.cc
   core/builtins_reflect.cc
+  core/builtins_proxy.cc
   core/builtins_io.cc
+  core/builtins_io_support.cc
+  core/builtins_inflater.cc
+  core/builtins_network_interface.cc
+  core/builtins_nio_channels.cc
+  core/builtins_print_stream.cc
+  core/builtins_random_access.cc
   core/builtins_ref.cc
   core/builtins_exceptions.cc
   core/builtins_classloader.cc
@@ -87,6 +96,7 @@ add_library(dexvm_runtime STATIC
   core/framework_sensor.cc
   core/framework_notification.cc
   core/framework_builtins.cc
+  core/framework_gles.cc
   core/framework_dialog.cc
   core/framework_digest.cc
   core/framework_collections.cc
@@ -103,6 +113,9 @@ add_library(dexvm_runtime STATIC
   core/framework_content_storage.cc
   core/framework_resources_theme.cc
   core/framework_view.cc
+  core/framework_view_bridge.cc
+  core/framework_log.cc
+  core/framework_view_state.cc
   core/framework_view_touch.cc
   core/framework_view_ime.cc
   core/framework_window_host.cc
@@ -133,11 +146,20 @@ add_library(dexvm_nativevm STATIC
   nativevm/a64_cpu_vector.cc
   nativevm/a64_cpu_memory.cc
   nativevm/a64_crypto.cc
+  nativevm/external_call_io.cc
+  nativevm/external_call_memory_io.cc
+  nativevm/external_call_platform.cc
+  nativevm/external_call_process.cc
+  nativevm/external_call_pthread.cc
+  nativevm/external_call_system.cc
+  nativevm/external_call_time.cc
   nativevm/guest_futex.cc
   nativevm/guest_format.cc
   nativevm/guest_math.cc
   nativevm/guest_string.cc
-  nativevm/guest_native_runtime.cc
+  nativevm/module_loader.cc
+  nativevm/native_runtime.cc
+  nativevm/process_fs.cc
   nativevm/syscall_dispatch.cc
   nativevm/syscall_event.cc
   nativevm/syscall_fd.cc
@@ -146,6 +168,12 @@ add_library(dexvm_nativevm STATIC
   nativevm/syscall_vfs.cc
   nativevm/guest_signal.cc
   nativevm/guest_thread.cc
+  nativevm/thread_attributes.cc
+  nativevm/thread_barrier.cc
+  nativevm/thread_cancel.cc
+  nativevm/thread_condition.cc
+  nativevm/thread_mutex.cc
+  nativevm/thread_rwlock.cc
 )
 
 target_link_libraries(dexvm_jni PRIVATE dexvm_nativevm)
@@ -167,6 +195,7 @@ add_library(dexvm_binder STATIC
 
 add_library(dexvm_framework STATIC
   framework/framework.cc
+  framework/framework_canvas.cc
   framework/lifecycle_driver.cc
   framework/render.cc
 )

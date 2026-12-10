@@ -20,7 +20,7 @@
 
 #include "core/vm_types.h"
 #include "native_binding/guest_native_jni_runtime.h"
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 namespace dexvm::runtime {
 struct VMState;
@@ -82,7 +82,7 @@ class NativeManager {
                                uint32_t process_pid,
                                uint32_t parent_process_pid,
                                uint32_t process_uid,
-                               nativevm::GuestNativeRuntime::GuestChildPidAllocator
+                               nativevm::NativeRuntime::GuestChildPidAllocator
                                    child_pid_allocator,
                                void* child_pid_allocator_ctx) {
     guest_process_package_ = package_name;
@@ -95,8 +95,8 @@ class NativeManager {
     if (!data_root.empty()) {
       AddGuestNativeSearchPath(data_root + "/nativeLibDir");
     }
-    if (guest_vm_ != nullptr) {
-      guest_vm_->SetProcessIdentity(
+    if (native_runtime_ != nullptr) {
+      native_runtime_->SetProcessIdentity(
           package_name, data_root, process_pid, parent_process_pid,
           process_uid,
           child_pid_allocator, child_pid_allocator_ctx);
@@ -113,14 +113,14 @@ class NativeManager {
 
  private:
   std::vector<std::unique_ptr<SharedLibrary>> libraries_;
-  std::unique_ptr<nativevm::GuestNativeRuntime> guest_vm_;
+  std::unique_ptr<nativevm::NativeRuntime> native_runtime_;
   std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;
   std::string guest_process_package_;
   std::string guest_process_data_root_;
   uint32_t guest_process_pid_ = 0;
   uint32_t guest_process_parent_pid_ = 0;
   uint32_t guest_process_uid_ = 0;
-  nativevm::GuestNativeRuntime::GuestChildPidAllocator
+  nativevm::NativeRuntime::GuestChildPidAllocator
       guest_child_pid_allocator_ = nullptr;
   void* guest_child_pid_allocator_ctx_ = nullptr;
   std::vector<std::string> guest_native_search_paths_;

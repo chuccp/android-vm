@@ -1,9 +1,13 @@
 package android.widget;
 import android.view.ActionMode;
+import android.util.SparseBooleanArray;
 
 import android.content.Context;
 import android.util.AttributeSet;
 import android.view.View;
+
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * 抽象列表视图（AOSP android.widget.AbsListView 公开面；§31.7 C 档 lib 骨架——
@@ -22,6 +26,13 @@ public abstract class AbsListView extends AdapterView<ListAdapter> {
 
     int mTranscriptMode = TRANSCRIPT_MODE_DISABLED;
     int mChoiceMode = CHOICE_MODE_NONE;
+    private final Set<Integer> mCheckedPositions = new HashSet<>();
+    private OnScrollListener mOnScrollListener;
+    private boolean mFastScrollEnabled;
+    private boolean mFastScrollAlwaysVisible;
+    private boolean mSmoothScrollbarEnabled = true;
+    private boolean mStackFromBottom;
+    private int mCacheColorHint;
 
     public AbsListView(Context context) {
         super(context);
@@ -40,6 +51,7 @@ public abstract class AbsListView extends AdapterView<ListAdapter> {
     }
 
     public void setCacheColorHint(int color) {
+        this.mCacheColorHint = color;
     }
 
     public void setChoiceMode(int choiceMode) {
@@ -51,35 +63,84 @@ public abstract class AbsListView extends AdapterView<ListAdapter> {
     }
 
     public void setItemChecked(int position, boolean value) {
+        if (mChoiceMode == CHOICE_MODE_NONE || position < 0) return;
+        if (mChoiceMode == CHOICE_MODE_SINGLE) {
+            mCheckedPositions.clear();
+            if (value) mCheckedPositions.add(position);
+        } else if (value) {
+            mCheckedPositions.add(position);
+        } else {
+            mCheckedPositions.remove(position);
+        }
+        if (value) {
+            mSelectedPosition = position;
+            mSelectedRowId = getItemIdAtPosition(position);
+        }
+        requestLayout();
+        invalidate();
     }
 
     public boolean isItemChecked(int position) {
-        return false;
+        return mCheckedPositions.contains(position);
     }
 
     public int getCheckedItemCount() {
-        return 0;
+        return mCheckedPositions.size();
+    }
+
+    public SparseBooleanArray getCheckedItemPositions() {
+        if (mChoiceMode == CHOICE_MODE_NONE) return null;
+        SparseBooleanArray positions = new SparseBooleanArray();
+        for (Integer position : mCheckedPositions) {
+            positions.put(position, true);
+        }
+        return positions;
+    }
+
+    public long[] getCheckedItemIds() {
+        long[] ids = new long[mCheckedPositions.size()];
+        int index = 0;
+        for (Integer position : mCheckedPositions) {
+            ids[index++] = getItemIdAtPosition(position);
+        }
+        return ids;
+    }
+
+    public void clearChoices() {
+        mCheckedPositions.clear();
+        requestLayout();
+        invalidate();
     }
 
     public void setFastScrollEnabled(boolean enabled) {
+        this.mFastScrollEnabled = enabled;
     }
 
     public void setFastScrollAlwaysVisible(boolean alwaysShow) {
+        this.mFastScrollAlwaysVisible = alwaysShow;
     }
 
     public void setSmoothScrollbarEnabled(boolean enabled) {
+        this.mSmoothScrollbarEnabled = enabled;
     }
 
     public void setStackFromBottom(boolean stackFromBottom) {
+        this.mStackFromBottom = stackFromBottom;
     }
 
     public void setSelectionFromTop(int position, int y) {
+        setSelection(position);
     }
 
     public void setSelectionAfterHeaderView() {
     }
 
     public void setOnScrollListener(OnScrollListener l) {
+        this.mOnScrollListener = l;
+    }
+
+    public OnScrollListener getOnScrollListener() {
+        return this.mOnScrollListener;
     }
 
     public void setOnItemClickListener(OnItemClickListener listener) {
@@ -90,6 +151,7 @@ public abstract class AbsListView extends AdapterView<ListAdapter> {
     }
 
     public void deferNotifyDataSetChanged() {
+        requestLayout();
     }
 
     @Override
@@ -103,6 +165,7 @@ public abstract class AbsListView extends AdapterView<ListAdapter> {
 
     @Override
     public void setAdapter(ListAdapter adapter) {
+        mCheckedPositions.clear();
         super.setAdapter(adapter);
     }
 
@@ -118,11 +181,14 @@ public abstract class AbsListView extends AdapterView<ListAdapter> {
 
     @Override
     public View getSelectedView() {
-        return null;
+        return super.getSelectedView();
     }
 
     @Override
     public void setSelection(int position) {
+        super.setSelection(position);
+        requestLayout();
+        invalidate();
     }
 
     /** 滚动监听（AOSP AbsListView.OnScrollListener）。 */

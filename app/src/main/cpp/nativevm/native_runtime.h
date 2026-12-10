@@ -16,8 +16,8 @@
 #include "nativevm/guest_address_space.h"
 #include "nativevm/guest_native_types.h"
 #include "nativevm/guest_signal.h"
-#include "nativevm/syscall_runtime.h"
 #include "nativevm/guest_thread.h"
+#include "nativevm/syscall_runtime.h"
 
 namespace dexvm::nativevm {
 
@@ -40,26 +40,27 @@ struct NativeCallResult {
   A64CallTermination termination = A64CallTermination::kReturned;
 };
 
-class GuestNativeRuntime {
+class NativeRuntime {
 public:
-  using GuestChildPidAllocator = uint32_t (*)(void*);
+  using GuestChildPidAllocator = uint32_t (*)(void *);
 
-  GuestNativeRuntime();
-  GuestNativeRuntime(const GuestNativeRuntime &) = delete;
-  GuestNativeRuntime &operator=(const GuestNativeRuntime &) = delete;
-  ~GuestNativeRuntime();
+  NativeRuntime();
+  NativeRuntime(const NativeRuntime &) = delete;
+  NativeRuntime &operator=(const NativeRuntime &) = delete;
+  ~NativeRuntime();
 
   NativeLoadResult Load(const std::vector<uint8_t> &elf,
                         const std::string &guest_path,
                         bool run_initializers = true,
                         bool exported_initializers_only = false,
                         bool allow_unresolved_symbols = false);
-  using GuestLibraryResolver = std::function<bool(
-      const std::string &guest_path, std::vector<uint8_t> *elf,
-      std::string *error)>;
-  NativeLoadResult LoadWithDependencies(
-      const std::vector<uint8_t> &elf, const std::string &guest_path,
-      GuestLibraryResolver resolver, bool run_initializers = true);
+  using GuestLibraryResolver =
+      std::function<bool(const std::string &guest_path,
+                         std::vector<uint8_t> *elf, std::string *error)>;
+  NativeLoadResult LoadWithDependencies(const std::vector<uint8_t> &elf,
+                                        const std::string &guest_path,
+                                        GuestLibraryResolver resolver,
+                                        bool run_initializers = true);
   NativeCallResult CallExport(const std::string &name,
                               const std::vector<uint64_t> &arguments);
   NativeCallResult CallAddress(uint64_t address,
@@ -82,13 +83,12 @@ public:
     external_fallback_ = std::move(fallback);
   }
   GuestAddressSpace &address_space() { return address_space_; }
-  void SetProcessIdentity(
-      std::string package_name, std::string data_root,
-      uint32_t process_pid = 0,
-      uint32_t parent_process_pid = 0,
-      uint32_t process_uid = 0,
-      GuestChildPidAllocator child_pid_allocator = nullptr,
-      void* child_pid_allocator_ctx = nullptr);
+  void SetProcessIdentity(std::string package_name, std::string data_root,
+                          uint32_t process_pid = 0,
+                          uint32_t parent_process_pid = 0,
+                          uint32_t process_uid = 0,
+                          GuestChildPidAllocator child_pid_allocator = nullptr,
+                          void *child_pid_allocator_ctx = nullptr);
   uint64_t AllocateGuestMemory(size_t size, size_t alignment,
                                std::string *error) {
     return AllocateGuest(size, alignment, error);
@@ -187,7 +187,7 @@ private:
   uint32_t process_virtual_session_id_ = 0;
   uint32_t next_fork_pid_ = 20000;
   GuestChildPidAllocator child_pid_allocator_ = nullptr;
-  void* child_pid_allocator_ctx_ = nullptr;
+  void *child_pid_allocator_ctx_ = nullptr;
   std::mutex process_children_mutex_;
   std::map<uint32_t, pid_t> guest_to_host_child_pid_;
   std::map<pid_t, uint32_t> host_to_guest_child_pid_;

@@ -1,6 +1,8 @@
 package android.widget;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 
 /**
@@ -21,7 +23,12 @@ public abstract class CompoundButton extends TextView implements Checkable {
     }
 
     private boolean mChecked;
+    private boolean mBroadcasting;
     private OnCheckedChangeListener mOnCheckedChangeListener;
+    private OnCheckedChangeListener mOnCheckedChangeWidgetListener;
+    private Drawable mButtonDrawable;
+    private ColorStateList mButtonTintList;
+    private android.graphics.PorterDuff.Mode mButtonTintMode;
 
     public CompoundButton(Context context) {
         super(context);
@@ -53,12 +60,18 @@ public abstract class CompoundButton extends TextView implements Checkable {
 
     @Override
     public void setChecked(boolean checked) {
-        if (this.mChecked != checked) {
-            this.mChecked = checked;
-            if (this.mOnCheckedChangeListener != null) {
-                this.mOnCheckedChangeListener.onCheckedChanged(this, this.mChecked);
-            }
+        if (this.mChecked == checked) return;
+        this.mChecked = checked;
+        refreshDrawableState();
+        if (mBroadcasting) return;
+        mBroadcasting = true;
+        if (this.mOnCheckedChangeListener != null) {
+            this.mOnCheckedChangeListener.onCheckedChanged(this, this.mChecked);
         }
+        if (this.mOnCheckedChangeWidgetListener != null) {
+            this.mOnCheckedChangeWidgetListener.onCheckedChanged(this, this.mChecked);
+        }
+        mBroadcasting = false;
     }
 
     public void setOnCheckedChangeListener(OnCheckedChangeListener listener) {
@@ -66,5 +79,47 @@ public abstract class CompoundButton extends TextView implements Checkable {
     }
 
     public void setOnCheckedChangeWidgetListener(OnCheckedChangeListener listener) {
+        this.mOnCheckedChangeWidgetListener = listener;
+    }
+
+    public void setButtonDrawable(Drawable drawable) {
+        mButtonDrawable = drawable;
+        applyButtonTint();
+        requestLayout();
+        invalidate();
+    }
+
+    public void setButtonDrawable(int resId) {
+        setButtonDrawable(resId == 0 ? null : getContext().getDrawable(resId));
+    }
+
+    public Drawable getButtonDrawable() {
+        return mButtonDrawable;
+    }
+
+    public void setButtonTintList(ColorStateList tint) {
+        mButtonTintList = tint;
+        applyButtonTint();
+    }
+
+    public ColorStateList getButtonTintList() {
+        return mButtonTintList;
+    }
+
+    public void setButtonTintMode(android.graphics.PorterDuff.Mode tintMode) {
+        mButtonTintMode = tintMode;
+        applyButtonTint();
+    }
+
+    public android.graphics.PorterDuff.Mode getButtonTintMode() {
+        return mButtonTintMode;
+    }
+
+    private void applyButtonTint() {
+        if (mButtonDrawable == null) return;
+        mButtonDrawable.setTintList(mButtonTintList);
+        if (mButtonTintMode != null) {
+            mButtonDrawable.setTintMode(mButtonTintMode);
+        }
     }
 }

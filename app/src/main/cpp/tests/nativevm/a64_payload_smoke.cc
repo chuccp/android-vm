@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 namespace {
 
@@ -39,7 +39,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  dexvm::nativevm::GuestNativeRuntime runtime;
+  dexvm::nativevm::NativeRuntime runtime;
   dexvm::nativevm::NativeLoadResult loaded =
       runtime.Load(elf, "/data/app/lib/arm64/libhardened_payload.so");
   bool pass = true;

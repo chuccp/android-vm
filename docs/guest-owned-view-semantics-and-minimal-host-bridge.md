@@ -515,6 +515,9 @@ frame request
 
 ### 8.3.1 runtime-libs SDK 对齐落地
 
+- `TextView` 已从 C++ 内建类迁入 `runtime-libs`，文本、TextWatcher、
+  InputFilter、输入类型、尺寸、选择区和 drawable 空面由 Guest Java 持有；
+  `Button/EditText/Switch/ProgressBar` 构造器不再回调 `VmWidgets` native 初始化；
 - `StateListDrawable` 使用 Guest 当前 state 选择 child drawable 后编码，
   宿主不重建 Guest selector；pressed/selected/activated/enabled/focused
   变化会刷新 Scene 背景；
@@ -526,6 +529,107 @@ frame request
   `isShown` 会检查整条祖先可见性，而不是只读当前 View；
 - `Scene` v7 区分“已注册宿主 Surface”和“Guest 已启用外部 EGL surface”，
   外部输出结束时保留最后一次 GPU 帧的展示所有权。
+
+### 8.3.2 AOSP 源码优先级
+
+- View/Widget 语义以本机 `Android SDK sources/android-37.0` 为第一参考；
+  能在 public SDK 面编译的方法直接沿用 AOSP 控制流和字段语义。
+- 只把 hidden Editor、Autofill、IWMS、native Canvas 等 VM 不存在的依赖替换为
+  Guest 状态或 Host bridge 接缝，不重新设计公开 API 行为。
+- 当前已按该方式补齐 TextView 的文本、watcher、filter、尺寸、字体、行距和
+  字距语义，以及 CompoundButton、CheckedTextView、AdapterView、AbsListView
+  的基础选择与监听语义。
+
+#### TextView 规模与迁移口径
+
+`android.jar` 提供给应用的是 API 编译桩；AOSP framework 中的 TextView 实现
+本身很大，且随 Android 版本持续增长：
+
+| 来源 | 规模 |
+| --- | ---: |
+| Android 19 `sources/android/widget/TextView.java` | 约 9,219 行 |
+| Android 37 `sources/android-37.0/android/widget/TextView.java` | 约 16,870 行 |
+| 当前 Guest `runtime-libs/android/widget/TextView.java` | 约 332 行 |
+
+规模差异主要来自 AOSP 内部的 Editor、IME、Autofill、SpellChecker、Emoji、
+AutoSize、Marquee、Drag、Accessibility、Layout/Canvas 联动，以及大量 hidden
+状态和兼容分支，而不是公开方法数量本身。
+
+主要 View/Widget 的规模对照如下。`C++` 表示当前类主体仍由 VM 内建注册：
+
+| 类 | Android 37 AOSP | 当前 VM | 当前主体 |
+| --- | ---: | ---: | --- |
+| `View` | 35,256 | C++ | C++ builtin |
+| `ViewGroup` | 9,723 | C++ | C++ builtin |
+| `ViewTreeObserver` | 1,356 | 247 | runtime-libs |
+| `LayoutInflater` | 1,247 | 91 | runtime-libs |
+| `TextView` | 16,870 | 332 | runtime-libs |
+| `Button` | 236 | 24 | runtime-libs |
+| `EditText` | 317 | 31 | runtime-libs |
+| `CompoundButton` | 731 | 125 | runtime-libs |
+| `Switch` | 1,622 | 20 | runtime-libs |
+| `ProgressBar` | 2,456 | 121 | runtime-libs |
+| `AbsSeekBar` | 1,177 | 156 | runtime-libs |
+| `ImageView` | 1,755 | 234 | runtime-libs |
+| `AdapterView` | 1,333 | 217 | runtime-libs |
+| `AbsListView` | 8,369 | 210 | runtime-libs |
+| `ListView` | 4,253 | 213 | runtime-libs |
+| `GridView` | 2,464 | 171 | runtime-libs |
+| `LinearLayout` | 2,161 | 408 | runtime-libs |
+| `RelativeLayout` | 2,081 | 262 + 90 | runtime-libs |
+| `ScrollView` | 2,369 | 205 | runtime-libs |
+| `HorizontalScrollView` | 2,003 | 191 | runtime-libs |
+| `Toolbar` | 2,522 | 149 | runtime-libs |
+
+`Button/EditText/CheckBox/RadioButton` 等薄包装类本身很小，不能仅按行数判断
+完整度；其大量行为来自父类。真正的高优先级缺口是：
+
+1. `View/ViewGroup`：基础状态、事件分发、measure/layout/draw 契约。
+2. `AbsListView/ListView/GridView`：复用、滚动、选择、触摸和 adapter 生命周期。
+3. `ScrollView/HorizontalScrollView`：测量、滚动范围、fling/overscroll 和嵌套滚动。
+4. `TextView/Switch/ProgressBar/ImageView/Toolbar`：补充尚未迁移的公开 API、
+   状态机、drawable、监听器和回调顺序。
+5. `LayoutInflater/ViewTreeObserver`：补齐公开 API 和生命周期，布局构建仍可由
+   VM resource seam 提供。
+
+VM 的迁移要求是：
+
+- 公开 API 必须完整，不能只保留方法名后返回空值或固定值。
+- 能在 public SDK 面编译的方法，优先保留 AOSP 的参数校验、状态转换、回调
+  顺序和控制流。
+- 字段语义、默认值和监听器行为按 AOSP 对齐；无界面的计算和文本状态放在
+  Guest Java 中。
+- Editor、IWMS、Autofill、原生 Canvas、ViewRootImpl 等 VM 不具备的 hidden
+  子系统，替换为 Guest 状态、Scene 属性或 Host bridge，但不得改变公开 API
+  的可观察语义。
+- 后续补齐按 API 面逐项推进，不以“类已存在”或“方法可链接”视为完成；
+  以 AOSP 行为对照和设备回归共同验收。
+
+#### Public/protected API 与 hidden bridge 边界
+
+View/Widget 的正式分工为：
+
+| 层 | 负责内容 |
+| --- | --- |
+| `runtime-libs` public API | 公开方法、常量、继承关系、参数校验、默认值、字段状态和监听器 |
+| `runtime-libs` protected API | AppCompat/AndroidX 和自定义控件继承所需的 protected 方法、回调钩子 |
+| package-private Java | 同包内部协作、状态机、事件分发、drawable 和 adapter 生命周期 |
+| VM/Host bridge | measure/layout/draw、traversal、IME、Autofill、ViewRootImpl、IWMS、Accessibility、Canvas、窗口和资源 seam |
+| 兼容接缝 | 目标 App/AndroidX 实际依赖的 hidden API，按证据逐项支持 |
+
+执行规则：
+
+- public 和 protected API 必须完整实现，不能用空方法、固定返回值或无条件 no-op
+  充当“类已存在”。
+- 能在 Guest Java 中完成的逻辑不得下沉到 C++；bridge 只承接 Guest Java
+  无法直接访问的 Framework 内部能力。
+- bridge 必须保持 AOSP 的公开可观察行为，包括参数校验、状态变化、回调顺序、
+  listener 重入规则和异常边界。
+- hidden API 不主动扩大为通用 ABI；只有实际目标代码依赖时，才通过显式兼容
+  接缝支持，并配套行为测试。
+- `View/ViewGroup` 的 public/protected 方法、状态和事件分发迁入 lib；
+  `requestLayout`、`invalidate`、traversal、hit test、Scene 输出和宿主输入通过
+  bridge 接入 VM。
 
 ### 8.4 MCP
 
@@ -544,6 +648,8 @@ Guest
   bridge/ui_bridge_protocol.h/.cc
   bridge/ui_bridge_input.h
   core/framework_view.cc
+  core/framework_view_state.cc
+  core/framework_gles.cc
   core/framework_view_touch.cc
   core/framework_view_ime.cc
   core/framework_builtins.cc

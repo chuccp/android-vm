@@ -338,8 +338,25 @@ Key 包含：base/split digest、runtime.dex digest、ABI、SDK/config、cache s
 nativevm/a64_cpu.h/.cc
 nativevm/a64_cpu_jit.cc
 nativevm/guest_thread.h/.cc
-nativevm/guest_native_runtime.h/.cc
+nativevm/thread_attributes.cc
+nativevm/thread_cancel.cc
+nativevm/thread_mutex.cc
+nativevm/thread_condition.cc
+nativevm/thread_rwlock.cc
+nativevm/thread_barrier.cc
+nativevm/native_runtime.h/.cc
+nativevm/module_loader.cc
+nativevm/process_fs.cc
+nativevm/library_paths.h
+nativevm/external_call_system.cc
+nativevm/external_call_memory_io.cc
+nativevm/external_call_pthread.cc
+nativevm/external_call_platform.cc
+nativevm/external_call_time.cc
+nativevm/external_call_io.cc
+nativevm/external_call_process.cc
 native_binding/native_manager.cc
+core/interpreter_diagnostics.cc
 ```
 
 JIT：

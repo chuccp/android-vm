@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 union jvalue;
 
@@ -22,7 +22,7 @@ struct JNIEnvExt;
 
 class GuestNativeJniRuntime {
  public:
-  GuestNativeJniRuntime(nativevm::GuestNativeRuntime* runtime, JNIEnvExt* env);
+  GuestNativeJniRuntime(nativevm::NativeRuntime* runtime, JNIEnvExt* env);
   ~GuestNativeJniRuntime() = default;
 
   bool Initialize(std::string* error);
@@ -98,7 +98,7 @@ class GuestNativeJniRuntime {
   std::string GuestString(uint64_t address) const;
   int32_t RegisterGuestNatives(nativevm::A64Cpu& cpu, std::string* error);
 
-  nativevm::GuestNativeRuntime* runtime_ = nullptr;
+  nativevm::NativeRuntime* runtime_ = nullptr;
   JNIEnvExt* env_ = nullptr;
   uint64_t jni_function_table_ = 0;
   uint64_t java_vm_table_ = 0;

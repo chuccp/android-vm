@@ -35,7 +35,7 @@
 - `RegisterFrameworkBuiltins` 已收敛为短编排函数，Application/Content/
   Resources、View、OS/Graphics 注册分别进入独立 domain registrar；注册顺序
   与内建清单断言保持不变。
-- `GuestNativeRuntime::HandleExternal` 已收敛为符号解析和短分派器；system/
+- `NativeRuntime::HandleExternal` 已收敛为符号解析和短分派器；system/
   logging、memory/stdio、pthread、platform、time、file/thread/dl 和
   process/filesystem 分支进入显式 dispatch domain。
 - 原 `core/builtins_internal.h` 与 `core/framework_builtins_internal.h`
@@ -83,7 +83,7 @@
 当前工程的核心问题不是少数命名或格式问题，而是五个结构性失衡：
 
 1. **职责失焦**：`RegisterFrameworkBuiltins` 单函数约 3,301 行，
-   `GuestNativeRuntime::HandleExternal` 约 2,925 行，
+   `NativeRuntime::HandleExternal` 约 403 行，
    `UiBridgeMaterializer.applyProps` 约 515 行，`MainActivity` 同时承担 UI、
    会话、桥启动、视口计算、轮询和 MCP 状态读取。
 2. **模块边界不真实**：CMake 有多个静态库名，但 `core/` 同时包含 VM、Java
@@ -132,12 +132,13 @@
 
 | 文件 | 行数 | 当前职责 | 主要风险 |
 | --- | ---: | --- | --- |
-| `core/framework_builtins.cc` | 4,499 | 通用助手、framework 注册、Context/View/OS/GL 等大量类骨架 | `RegisterFrameworkBuiltins` 约 3,301 行，任何新增 API 都落在同一热点 |
-| `nativevm/guest_native_runtime.cc` | 4,431 | Guest ELF、libc、pthread、dl、文件、socket、stat、TLS/外部符号 | `HandleExternal` 约 2,925 行，边界模糊且难按 ABI 子域审查 |
-| `core/interpreter.cc` | 3,965 | 解释器、方法解析、异常路径、诊断、大量 opcode 语义 | 主执行函数与诊断分支共享文件，热点变更冲突高 |
-| `core/builtins_reflect.cc` | 3,904 | 反射、泛型、注解、代理、Unsafe 邻接语义 | 注解解析、代理缓存和诊断日志混在同一大文件 |
-| `core/builtins_io.cc` | 3,751 | Java IO、网络、文件、pipe、反射邻接实现 | I/O 域边界过宽 |
-| `core/framework_view.cc` | 3,646 | View/ViewGroup、监听器、焦点、输入回灌、侧表 | 大量全局 `VObject*` 容器和 UI 输入派发耦合到 VM core |
+| `core/framework_builtins.cc` | 4,337 | 通用助手、framework 注册、Context/View/OS/GL 等类骨架 | TextView/Widget/LinearLayout/RelativeLayout/ScrollView 内建注册已迁入 runtime-libs |
+| `nativevm/native_runtime.cc` | 1,513 | SO 生命周期、调度编排、外部符号入口 | 外部 ABI 已按 system、memory/io、pthread、platform、time、io、process 拆分 |
+| `nativevm/guest_thread.cc` | 590 | 线程创建、运行、TLS 与生命周期 | 属性、取消、同步原语已迁至独立 `thread_*.cc` |
+| `core/interpreter.cc` | 3,945 | 解释器、方法解析、异常路径、大量 opcode 语义 | 取消与 trace 状态已迁至 `interpreter_diagnostics.cc` |
+| `core/builtins_reflect.cc` | 3,680 | 反射、泛型、注解与成员镜像 | 动态代理迁至 `builtins_proxy.cc`，Class 元数据迁至 `builtins_class_metadata.cc` |
+| `core/builtins_io.cc` | 2,111 | Java IO、网络、文件、pipe 与公共 socket 辅助 | PrintStream、Inflater、RAF、NetworkInterface 和 NIO 已独立 |
+| `core/framework_view.cc` | 2,726 | View/ViewGroup 与弹层 intrinsic | 点击/焦点回灌迁至 `framework_view_bridge.cc`；TextView/Button/EditText/Switch 已归 lib |
 | `nativevm/a64_cpu*.cc` | 按模块拆分 | AArch64 state、解释执行、SIMD、memory、JIT 和 fault trampoline | 核心分发限制在 1,000 行内，JIT/FP/atomic 独立模块 |
 | `framework/render.cc` | 3,514 | 测量、布局、遍历、Canvas、字面渲染、诊断 dump | 通过手写前置声明穿透 `core/` 内部符号 |
 | `jni/runtime_contract.cpp` | 1,206 | JNI 注册、会话、宿主桥、TLS、字体、输入队列、测试编排 | 加上两个 `.inc` 后单编译单元约 4,990 行 |
@@ -176,7 +177,7 @@ native 与截图验证，最终结果见 §14。
 
 这不是“长注册表”，而是一个跨多个 Android 子系统的 3,300 行编排函数。
 
-`nativevm/guest_native_runtime.cc:1323-4247` 的 `HandleExternal` 同时实现：
+`nativevm/native_runtime.cc` 的 `HandleExternal` 负责构造分派上下文并依次进入以下 domain：
 
 - libc 内存、字符串、格式化、stdio、目录与 stat；
 - pthread、futex、TLS、signal 邻接语义；
@@ -234,7 +235,7 @@ Guest JNI 与 native machine 也没有独立边界：
 ```text
 jni/jni_env.h
   -> jni/native_manager.h
-  -> nativevm/guest_native_runtime.h
+  -> nativevm/native_runtime.h
 ```
 
 只想使用 JNIEnv 的 TU 会被迫看到 Guest CPU/ELF/native runtime。`NativeManager`

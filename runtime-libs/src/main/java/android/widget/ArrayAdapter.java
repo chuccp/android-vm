@@ -22,6 +22,7 @@ public class ArrayAdapter<T> extends BaseAdapter {
     private final List<T> mObjects = new ArrayList<T>();
     private final int mResource;
     private int mDropDownResource;
+    private boolean mNotifyOnChange = true;
 
     public ArrayAdapter(Context context, int resource) {
         this.mContext = context;
@@ -52,30 +53,48 @@ public class ArrayAdapter<T> extends BaseAdapter {
 
     public void add(T object) {
         this.mObjects.add(object);
+        if (mNotifyOnChange) notifyDataSetChanged();
     }
 
     public void addAll(T... items) {
         if (items != null) {
             this.mObjects.addAll(Arrays.asList(items));
+            if (mNotifyOnChange) notifyDataSetChanged();
         }
     }
 
     public void addAll(Collection<? extends T> collection) {
         if (collection != null) {
             this.mObjects.addAll(collection);
+            if (mNotifyOnChange) notifyDataSetChanged();
         }
     }
 
     public void insert(T object, int index) {
         this.mObjects.add(index, object);
+        if (mNotifyOnChange) notifyDataSetChanged();
     }
 
     public void remove(T object) {
-        this.mObjects.remove(object);
+        if (this.mObjects.remove(object) && mNotifyOnChange) notifyDataSetChanged();
     }
 
     public void clear() {
+        int count = mObjects.size();
         this.mObjects.clear();
+        if (count != 0 && mNotifyOnChange) notifyDataSetChanged();
+    }
+
+    public void setNotifyOnChange(boolean notifyOnChange) {
+        this.mNotifyOnChange = notifyOnChange;
+    }
+
+    public Context getContext() {
+        return mContext;
+    }
+
+    public int getPosition(T item) {
+        return mObjects.indexOf(item);
     }
 
     public void setDropDownViewResource(int resource) {

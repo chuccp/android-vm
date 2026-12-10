@@ -83,7 +83,15 @@ if ($editable.match_count -lt 1) { throw "Scene editable node was not found" }
 $editNode = $editable.nodes[0]
 $tappedEdit = Mcp "tap_ui" @{ object_id = $editNode.object_id; index = 0 }
 if (-not $tappedEdit.result) { throw "Scene editable tap was not queued" }
-Start-Sleep -Milliseconds 500
+$editFocused = $false
+for ($attempt = 0; $attempt -lt 20 -and -not $editFocused; $attempt++) {
+    Start-Sleep -Milliseconds 100
+    $focusedDump = Mcp "dump_ui" @{ format = "json"; include_invisible = $true }
+    $editFocused = @($focusedDump.nodes | Where-Object {
+        $_.object_id -eq $editNode.object_id -and $_.focused -eq $true
+    }).Count -gt 0
+}
+if (-not $editFocused) { throw "Scene editable node did not receive focus" }
 
 $text = Mcp "input_text" @{ text = "SceneIME"; clear = $true }
 if ($text.object_id -ne $editNode.object_id) { throw "text input did not use focused node" }

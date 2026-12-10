@@ -5,7 +5,7 @@
 #include <string>
 
 #include "nativevm/guest_format.h"
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 namespace {
 
@@ -69,7 +69,7 @@ int main() {
   pass &= Check(left.ok && left.text == "[guest   ]",
                 left.ok ? "negative width selects left alignment" : left.error);
 
-  GuestNativeRuntime runtime;
+  NativeRuntime runtime;
   pass &= Check(runtime.PrepareJniShell(&error),
                 error.empty() ? "Guest format runtime ready" : error);
   const uint64_t destination =

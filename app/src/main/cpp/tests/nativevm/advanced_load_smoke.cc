@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 namespace {
 
@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   using namespace dexvm::nativevm;
-  GuestNativeRuntime runtime;
+  NativeRuntime runtime;
   char process_root_template[] = "/tmp/dexvm-advanced-root-XXXXXX";
   char* process_root = ::mkdtemp(process_root_template);
   if (process_root == nullptr) return 1;
@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
   pass &= Check(finalizer_after.ok && finalizer_after.value == 2,
                 "Guest dlclose runs fini_array and __cxa_atexit destructors");
 
-  GuestNativeRuntime scope_runtime;
+  NativeRuntime scope_runtime;
   scope_runtime.SetGuestLibraryResolver(
       [&](const std::string& name, std::vector<uint8_t>* bytes,
           std::string* load_error) {
@@ -287,7 +287,7 @@ int main(int argc, char** argv) {
                     unload_seen == 1,
                 "Guest JNI_OnUnload executes before module unmap");
 
-  GuestNativeRuntime dependency_runtime;
+  NativeRuntime dependency_runtime;
   std::vector<std::string> resolved_dependencies;
   NativeLoadResult dependency_loaded = dependency_runtime.LoadWithDependencies(
       elf, "/data/app/lib/arm64/libhardened_advanced.so",
@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
                     ? "DT_NEEDED graph recursively loads the IFUNC provider"
                     : dependency_loaded.error);
 
-  GuestNativeRuntime missing_runtime;
+  NativeRuntime missing_runtime;
   NativeLoadResult missing_dependency =
       missing_runtime.LoadWithDependencies(
           elf, "/data/app/lib/arm64/libhardened_advanced.so",
@@ -342,7 +342,7 @@ int main(int argc, char** argv) {
           missing_dependency.error.find("not present") != std::string::npos,
       "missing DT_NEEDED reports the dependency and parent module");
 
-  GuestNativeRuntime soname_runtime;
+  NativeRuntime soname_runtime;
   NativeLoadResult renamed_provider = soname_runtime.Load(
       provider, "/data/local/tmp/renamed-ifunc-provider.so");
   const bool provider_soname_ok =
@@ -367,7 +367,7 @@ int main(int argc, char** argv) {
                     soname_runtime.loaded_module_count() == 2,
                 "DT_SONAME deduplicates a dependency loaded under a new path");
 
-  GuestNativeRuntime cycle_runtime;
+  NativeRuntime cycle_runtime;
   NativeLoadResult cycle_loaded = cycle_runtime.LoadWithDependencies(
       cycle_a, "libcycle_a.so",
       [&](const std::string& name, std::vector<uint8_t>* bytes,

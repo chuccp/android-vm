@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 namespace {
 
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
   }
 
   using namespace dexvm::nativevm;
-  GuestNativeRuntime runtime;
+  NativeRuntime runtime;
   std::string error;
   NativeLoadResult loaded =
       runtime.Load(elf, "/data/app/lib/arm64/libhardened_payload.so");

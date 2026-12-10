@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 namespace {
 
@@ -24,7 +24,7 @@ bool Check(bool condition, const std::string& message) {
 }  // namespace
 
 int main() {
-  using dexvm::nativevm::GuestNativeRuntime;
+  using dexvm::nativevm::NativeRuntime;
   using dexvm::nativevm::NativeCallResult;
 
   char root_template[] = "/tmp/dexvm-libc-vfs-root-XXXXXX";
@@ -35,7 +35,7 @@ int main() {
   const std::string data_root = root;
   const std::string outside_root = outside;
 
-  GuestNativeRuntime runtime;
+  NativeRuntime runtime;
   runtime.SetProcessIdentity("com.dexvm.test", data_root, 10001, 10000, 20001);
   std::string allocation_error;
   if (!runtime.PrepareJniShell(&allocation_error)) {

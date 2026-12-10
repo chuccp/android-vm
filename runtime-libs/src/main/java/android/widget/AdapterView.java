@@ -37,7 +37,9 @@ public abstract class AdapterView<T extends Adapter> extends ViewGroup {
     long mSelectedRowId = -1;
     T mAdapter;
     private OnItemClickListener mOnItemClickListener;
+    private OnItemLongClickListener mOnItemLongClickListener;
     private OnItemSelectedListener mOnItemSelectedListener;
+    private View mEmptyView;
 
     public AdapterView(Context context) {
         super(context);
@@ -53,6 +55,11 @@ public abstract class AdapterView<T extends Adapter> extends ViewGroup {
 
     public void setAdapter(T adapter) {
         this.mAdapter = adapter;
+        this.mFirstPosition = 0;
+        this.mSelectedPosition = -1;
+        this.mSelectedRowId = -1;
+        this.mNextSelectedPosition = -1;
+        this.mNextSelectedRowId = -1;
     }
 
     // AOSP 语义：adapter 视图的子项由 adapter 驱动，addView 直接抛异常。VM 下
@@ -80,7 +87,10 @@ public abstract class AdapterView<T extends Adapter> extends ViewGroup {
     }
 
     public View getSelectedView() {
-        return null;
+        if (mSelectedPosition < mFirstPosition) return null;
+        int childIndex = mSelectedPosition - mFirstPosition;
+        return childIndex >= 0 && childIndex < getChildCount()
+                ? getChildAt(childIndex) : null;
     }
 
     public Object getSelectedItem() {
@@ -109,21 +119,45 @@ public abstract class AdapterView<T extends Adapter> extends ViewGroup {
     }
 
     public int getLastVisiblePosition() {
-        return this.mFirstPosition;
+        int count = getChildCount();
+        return count == 0 ? this.mFirstPosition - 1 : this.mFirstPosition + count - 1;
     }
 
     public int getPositionForView(View view) {
+        if (view == null) return -1;
+        for (int i = 0; i < getChildCount(); i++) {
+            if (getChildAt(i) == view) return mFirstPosition + i;
+        }
         return -1;
     }
 
     public void setSelection(int position) {
+        int count = getCount();
+        if (count == 0) {
+            position = -1;
+        } else {
+            position = Math.max(0, Math.min(position, count - 1));
+        }
+        mSelectedPosition = position;
+        mNextSelectedPosition = position;
+        mSelectedRowId = getItemIdAtPosition(position);
+        mNextSelectedRowId = mSelectedRowId;
+        if (mOnItemSelectedListener != null) {
+            if (position >= 0) {
+                mOnItemSelectedListener.onItemSelected(
+                        this, getSelectedView(), position, mSelectedRowId);
+            } else {
+                mOnItemSelectedListener.onNothingSelected(this);
+            }
+        }
     }
 
     public void setEmptyView(View emptyView) {
+        this.mEmptyView = emptyView;
     }
 
     public View getEmptyView() {
-        return null;
+        return this.mEmptyView;
     }
 
     public void setOnItemClickListener(OnItemClickListener listener) {
@@ -135,6 +169,11 @@ public abstract class AdapterView<T extends Adapter> extends ViewGroup {
     }
 
     public void setOnItemLongClickListener(OnItemLongClickListener listener) {
+        this.mOnItemLongClickListener = listener;
+    }
+
+    public final OnItemLongClickListener getOnItemLongClickListener() {
+        return this.mOnItemLongClickListener;
     }
 
     public void setOnItemSelectedListener(OnItemSelectedListener listener) {
@@ -167,5 +206,12 @@ public abstract class AdapterView<T extends Adapter> extends ViewGroup {
         View view = position >= 0 && position < getChildCount() ? getChildAt(position) : null;
         this.mOnItemClickListener.onItemClick(this, view, position, id);
         return true;
+    }
+
+    public boolean onHostItemLongClick(int position, long id) {
+        if (mOnItemLongClickListener == null) return false;
+        View view = position >= mFirstPosition
+                ? getChildAt(position - mFirstPosition) : null;
+        return mOnItemLongClickListener.onItemLongClick(this, view, position, id);
     }
 }

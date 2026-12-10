@@ -2045,39 +2045,6 @@ Value ResGetColor(VMState& state, VObject* self, const Value* args, size_t n, bo
   return r;
 }
 
-// TextView.setText(int resId)：AOSP TextView.setText(int) =
-// getContext().getResources().getText(id)。Context 资源单例未装 =
-// IllegalStateException（同 getString 语义）；查无 = Resources.NotFoundException。
-Value TVSetTextRes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  *ok = true;
-  if (n < 1) return Value{};
-  VObject* res = g_context_resources;
-  if (res == nullptr) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;", "no Resources installed");
-    *ok = false;
-    return Value{};
-  }
-  std::string apk = ResObjStringField(res, "mApkPath");
-  const ResourceSeam* seam = GetResourceSeam();
-  std::string text;
-  std::string err;
-  bool got = seam != nullptr && seam->lookup_string != nullptr &&
-             seam->lookup_string(apk, static_cast<uint32_t>(args[0].i), &text, &err);
-  if (!got) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "setText: resource 0x%08x not found", args[0].i);
-    state.ThrowNew("Landroid/content/res/Resources$NotFoundException;", buf);
-    *ok = false;
-    return Value{};
-  }
-  VField* f = FindInstanceField(self->klass, "mText");
-  if (f != nullptr) {
-    SetRefField(self, f->offset,
-                reinterpret_cast<ObjHeader*>(state.linker->AllocString(ResToU16(text))));
-  }
-  return Value{};
-}
-
 Value CtxGetString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   (void)n;

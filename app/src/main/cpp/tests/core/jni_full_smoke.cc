@@ -899,7 +899,7 @@ int main(int argc, char** argv) {
   std::printf("---- Guest JNI ABI table ----\n");
   {
     using namespace dexvm::nativevm;
-    GuestNativeRuntime guest;
+    NativeRuntime guest;
     dexvm::jni::GuestNativeJniRuntime guest_jni(&guest, &env);
     std::string guest_error;
     CHECK(guest_jni.Initialize(&guest_error),

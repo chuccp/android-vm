@@ -199,6 +199,8 @@ public class ListView extends AbsListView {
     }
 
     public void setItemChecked(int position, boolean value) {
+        super.setItemChecked(position, value);
+        if (value) setSelection(position);
     }
 
     public void setItemsCanFocus(boolean itemsCanFocus) {

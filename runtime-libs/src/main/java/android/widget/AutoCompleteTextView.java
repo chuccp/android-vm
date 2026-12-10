@@ -1,6 +1,7 @@
 package android.widget;
 
 import android.content.Context;
+import android.database.DataSetObserver;
 import android.util.AttributeSet;
 
 /**
@@ -18,6 +19,16 @@ public class AutoCompleteTextView extends EditText {
     /** 建议项标题镜像（每次 setAdapter 重建；快照侧按字段名读取）。 */
     private String[] mSuggestions = new String[0];
     private AdapterView.OnItemClickListener mOnItemClickListener;
+    private CharSequence mCompletionHint;
+    private final DataSetObserver mDataSetObserver = new DataSetObserver() {
+        @Override public void onChanged() {
+            rebuildSuggestions();
+        }
+
+        @Override public void onInvalidated() {
+            rebuildSuggestions();
+        }
+    };
 
     public AutoCompleteTextView(Context context) {
         super(context);
@@ -32,7 +43,18 @@ public class AutoCompleteTextView extends EditText {
     }
 
     public void setAdapter(ListAdapter adapter) {
+        if (this.mAdapter != null) {
+            this.mAdapter.unregisterDataSetObserver(mDataSetObserver);
+        }
         this.mAdapter = adapter;
+        if (adapter != null) {
+            adapter.registerDataSetObserver(mDataSetObserver);
+        }
+        rebuildSuggestions();
+    }
+
+    private void rebuildSuggestions() {
+        ListAdapter adapter = this.mAdapter;
         if (adapter != null) {
             int count = adapter.getCount();
             String[] suggestions = new String[count];
@@ -83,15 +105,53 @@ public class AutoCompleteTextView extends EditText {
     }
 
     public void setCompletionHint(CharSequence hint) {
+        this.mCompletionHint = hint;
     }
 
     public CharSequence getCompletionHint() {
-        return null;
+        return this.mCompletionHint;
     }
 
     public void performCompletion() {
+        ListAdapter adapter = getAdapter();
+        if (adapter == null || adapter.getCount() == 0) return;
+        CharSequence current = getText();
+        String prefix = current == null ? "" : current.toString().trim();
+        int start = 0;
+        if (prefix.length() > 0) {
+            String[] suggestions = mSuggestions;
+            for (int i = 0; i < suggestions.length; i++) {
+                if (suggestions[i] != null
+                        && suggestions[i].toLowerCase().startsWith(prefix.toLowerCase())) {
+                    start = i;
+                    break;
+                }
+            }
+        }
+        Object item = adapter.getItem(start);
+        if (item != null) {
+            setText(item.toString());
+            setSelection(length());
+            dismissDropDown();
+        }
     }
 
     public void performValidation() {
+    }
+
+    public boolean onHostItemSelected(int position) {
+        ListAdapter adapter = getAdapter();
+        if (adapter == null || position < 0 || position >= adapter.getCount()) return false;
+        Object item = adapter.getItem(position);
+        if (item != null) {
+            setText(item.toString());
+            setSelection(length());
+        }
+        dismissDropDown();
+        if (mOnItemClickListener != null) {
+            long id = adapter.getItemId(position);
+            mOnItemClickListener.onItemClick(null, this, position, id);
+        }
+        return true;
     }
 }

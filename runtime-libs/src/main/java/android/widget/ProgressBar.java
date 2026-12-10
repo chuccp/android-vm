@@ -1,19 +1,22 @@
 package android.widget;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
+import android.graphics.PorterDuff;
+import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.View;
 
 /** Guest progress state; host View materialization renders the indicator. */
 public class ProgressBar extends View {
     private int mProgress;
+    private int mSecondaryProgress;
     private int mMax = 100;
     private int mMin;
     private boolean mIndeterminate;
 
     public ProgressBar(Context context) {
         super(context);
-        VmWidgets.initProgressBar(this);
     }
 
     public ProgressBar(Context context, AttributeSet attrs) {
@@ -30,7 +33,14 @@ public class ProgressBar extends View {
     }
 
     public synchronized void setProgress(int progress) {
-        mProgress = Math.max(0, Math.min(progress, mMax));
+        setProgress(progress, false);
+    }
+
+    public synchronized void setProgress(int progress, boolean animate) {
+        int clamped = Math.max(mMin, Math.min(progress, mMax));
+        if (mProgress == clamped) return;
+        mProgress = clamped;
+        invalidate();
     }
 
     public synchronized int getProgress() {
@@ -41,6 +51,7 @@ public class ProgressBar extends View {
         if (max < 0) max = 0;
         mMax = max;
         if (mProgress > max) mProgress = max;
+        if (mSecondaryProgress > max) mSecondaryProgress = max;
     }
 
     public synchronized int getMax() {
@@ -57,11 +68,54 @@ public class ProgressBar extends View {
         return mMin;
     }
 
+    public synchronized void setSecondaryProgress(int secondaryProgress) {
+        mSecondaryProgress = Math.max(mMin, Math.min(secondaryProgress, mMax));
+        invalidate();
+    }
+
+    public synchronized int getSecondaryProgress() {
+        return mSecondaryProgress;
+    }
+
+    public synchronized void incrementProgressBy(int diff) {
+        setProgress(mProgress + diff);
+    }
+
+    public synchronized void incrementSecondaryProgressBy(int diff) {
+        setSecondaryProgress(mSecondaryProgress + diff);
+    }
+
     public void setIndeterminate(boolean indeterminate) {
         mIndeterminate = indeterminate;
     }
 
     public boolean isIndeterminate() {
         return mIndeterminate;
+    }
+
+    public void setProgressDrawable(Drawable d) {
+    }
+
+    public Drawable getProgressDrawable() {
+        return null;
+    }
+
+    public void setIndeterminateDrawable(Drawable d) {
+    }
+
+    public Drawable getIndeterminateDrawable() {
+        return null;
+    }
+
+    public void setProgressTintList(ColorStateList tint) {
+    }
+
+    public void setProgressTintMode(PorterDuff.Mode tintMode) {
+    }
+
+    public void setProgressBackgroundTintList(ColorStateList tint) {
+    }
+
+    public void setProgressBackgroundTintMode(PorterDuff.Mode tintMode) {
     }
 }

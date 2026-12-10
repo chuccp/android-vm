@@ -1,0 +1,326 @@
+#include "core/builtins.h"
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/io.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/builtins_io_internal.h"
+#include "core/interpreter.h"
+#include "core/lib_object_factory.h"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace dexvm::runtime {
+using namespace object_access;
+
+// ---- java.io.RandomAccessFile native 面（sun-compat：path 键静态直通——
+// vendored RandomAccessFile 无 fd 持有语义，逐调用
+// open/pread/pwrite/close）---- 语义（java.io.RandomAccessFile
+// 公开口径）：nativePrepare 按模式校验/建文件 （writable="rw*" 缺则建；"r"
+// 须存在）；nativeReadAt EOF 返回 -1（vendored read()/readFully/EOFException
+// 契约）；nativeSetLength = ftruncate。
+
+Value RafNativePrepare(VMState &state, VObject *self, const Value *args,
+                       size_t n, bool *ok) {
+  (void)self;
+  Value r{};
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "nativePrepare path");
+    *ok = false;
+    return r;
+  }
+  std::string path = Mutf8Arg(args[0]);
+  bool writable = args[1].i != 0;
+  int flags = writable ? (O_RDWR | O_CREAT) : O_RDONLY;
+  int fd = ::open(path.c_str(), flags, 0666);
+  r.i = fd >= 0 ? 1 : 0;
+  if (fd >= 0)
+    ::close(fd);
+  *ok = true;
+  return r;
+}
+
+Value RafNativeSize(VMState &state, VObject *self, const Value *args, size_t n,
+                    bool *ok) {
+  (void)self;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "nativeSize path");
+    *ok = false;
+    return r;
+  }
+  std::string path = Mutf8Arg(args[0]);
+  struct stat st;
+  r.l = ::stat(path.c_str(), &st) == 0 ? static_cast<int64_t>(st.st_size) : 0;
+  *ok = true;
+  return r;
+}
+
+Value RafNativeReadAt(VMState &state, VObject *self, const Value *args,
+                      size_t n, bool *ok) {
+  (void)self;
+  Value r{};
+  if (n < 5 || args[0].ref == nullptr || args[2].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "nativeReadAt args");
+    *ok = false;
+    return r;
+  }
+  std::string path = Mutf8Arg(args[0]);
+  int64_t pos = args[1].l;
+  VArray *target = reinterpret_cast<VArray *>(args[2].ref);
+  int32_t off = args[3].i;
+  int32_t len = args[4].i;
+  if (off < 0 || len < 0 || off > target->length ||
+      len > target->length - off) {
+    state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;",
+                   "nativeReadAt range");
+    *ok = false;
+    return r;
+  }
+  if (len == 0) {
+    r.i = 0;
+    *ok = true;
+    return r;
+  }
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    r.i = -1; // 读不到 = EOF 口径（vendored read() 契约）
+    *ok = true;
+    return r;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(len));
+  ssize_t got = ::pread(fd, buf.data(), static_cast<size_t>(len),
+                        static_cast<off_t>(pos));
+  ::close(fd);
+  if (got <= 0) {
+    r.i = -1;
+    *ok = true;
+    return r;
+  }
+  ArrSetBytes(target, off, static_cast<int32_t>(got), buf.data());
+  r.i = static_cast<int32_t>(got);
+  *ok = true;
+  return r;
+}
+
+Value RafNativeWriteAt(VMState &state, VObject *self, const Value *args,
+                       size_t n, bool *ok) {
+  (void)self;
+  Value r{};
+  if (n < 5 || args[0].ref == nullptr || args[2].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "nativeWriteAt args");
+    *ok = false;
+    return r;
+  }
+  std::string path = Mutf8Arg(args[0]);
+  int64_t pos = args[1].l;
+  VArray *source = reinterpret_cast<VArray *>(args[2].ref);
+  int32_t off = args[3].i;
+  int32_t len = args[4].i;
+  if (off < 0 || len < 0 || off > source->length ||
+      len > source->length - off) {
+    state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;",
+                   "nativeWriteAt range");
+    *ok = false;
+    return r;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(len));
+  for (int32_t i = 0; i < len; i++) {
+    uint64_t slot = 0;
+    std::memcpy(&slot, source->data() + static_cast<size_t>(off + i) * 8,
+                sizeof(slot));
+    buf[static_cast<size_t>(i)] = static_cast<uint8_t>(slot & 0xffu);
+  }
+  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT, 0666);
+  if (fd < 0) {
+    state.ThrowNew("Ljava/io/IOException;",
+                   "nativeWriteAt " + path + ": " + std::strerror(errno));
+    *ok = false;
+    return r;
+  }
+  ssize_t wrote = ::pwrite(fd, buf.data(), buf.size(), static_cast<off_t>(pos));
+  ::close(fd);
+  r.i = wrote < 0 ? 0 : static_cast<int32_t>(wrote);
+  *ok = true;
+  return r;
+}
+
+// RandomAccessFile.nativeGetFD：lib getFD 惰性建 fd。返回绑定宿主 fd 的
+// FileDescriptor，供 FileOutputStream(FileDescriptor) 承接写入
+// （FileDownloader 写盘链/分段下载）。
+Value RafNativeGetFD(VMState &state, VObject *self, const Value *args, size_t n,
+                     bool *ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "nativeGetFD path");
+    *ok = false;
+    return r;
+  }
+  std::string path = Mutf8Arg(args[0]);
+  bool writable = args[1].i != 0;
+  int hostfd =
+      ::open(path.c_str(), writable ? (O_RDWR | O_CREAT) : O_RDONLY, 0666);
+  if (hostfd < 0) {
+    state.ThrowNew("Ljava/io/IOException;",
+                   path + " (" + std::strerror(errno) + ")");
+    *ok = false;
+    return r;
+  }
+  VClass *fdc = state.linker != nullptr
+                    ? state.linker->FindClass("Ljava/io/FileDescriptor;")
+                    : nullptr;
+  VObject *fdobj = fdc != nullptr ? state.linker->AllocObject(fdc) : nullptr;
+  if (fdobj == nullptr) {
+    ::close(hostfd);
+    state.ThrowNew("Ljava/io/IOException;", "FileDescriptor alloc failed");
+    *ok = false;
+    return r;
+  }
+  FDSetHostFd(fdobj, hostfd);
+  r.ref = fdobj;
+  return r;
+}
+
+// RandomAccessFile.nativeSeekFd：lseek 共享 fd（AOSP RAF.seek 语义）。
+// FOS(fd).write 走 ::write，写入偏移随本调用移动。
+Value RafNativeSeekFd(VMState &state, VObject *self, const Value *args,
+                      size_t n, bool *ok) {
+  (void)self;
+  *ok = true;
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "nativeSeekFd fd");
+    *ok = false;
+    return Value{};
+  }
+  VObject *fdobj = static_cast<VObject *>(args[0].ref);
+  int32_t hostfd = FDHostFd(fdobj);
+  if (hostfd < 0) {
+    state.ThrowNew("Ljava/io/IOException;", "Stream Closed");
+    *ok = false;
+    return Value{};
+  }
+  if (::lseek(hostfd, static_cast<off_t>(args[1].l), SEEK_SET) < 0) {
+    state.ThrowNew("Ljava/io/IOException;", std::strerror(errno));
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value RafNativeSetLength(VMState &state, VObject *self, const Value *args,
+                         size_t n, bool *ok) {
+  (void)self;
+  Value r{};
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "nativeSetLength path");
+    *ok = false;
+    return r;
+  }
+  std::string path = Mutf8Arg(args[0]);
+  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT, 0666);
+  if (fd < 0) {
+    state.ThrowNew("Ljava/io/IOException;",
+                   "nativeSetLength " + path + ": " + std::strerror(errno));
+    *ok = false;
+    return r;
+  }
+  ::ftruncate(fd, static_cast<off_t>(args[1].l));
+  ::close(fd);
+  *ok = true;
+  return r;
+}
+
+// ---- java.nio.channels.FileChannel nativeMap（mmap 面：POSIX mmap 直通）----
+// §31.7 Q2：类定义走 lib（java.nio.channels.FileChannel），VM 语义（文件映射）
+// 以 native 面补进 lib 类（file 面先例）。语义（java.nio FileChannel.map
+// 口径）： 按 path 打开文件，offset 页对齐 mmap（可写 = MAP_SHARED 写穿文件 /
+// 只读 = MAP_PRIVATE），映射后关闭 fd（映射随进程存活）；返回 lib
+// java.nio.DirectByteBuffer （address = 映射地址 + 页内偏移，cap = size；数据面
+// = lib 地址形字节访问）。
+Value FCNativeMap(VMState &state, VObject *self, const Value *args, size_t n,
+                  bool *ok) {
+  (void)self;
+  Value r{};
+  if (n < 4 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "nativeMap path");
+    *ok = false;
+    return r;
+  }
+  std::string path = Mutf8Arg(args[0]);
+  bool writable = args[1].i != 0;
+  int64_t pos = args[2].l;
+  int64_t size = args[3].l;
+  if (pos < 0 || size < 0 || size > 0x7fffffffLL) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "nativeMap range");
+    *ok = false;
+    return r;
+  }
+  long page = ::sysconf(_SC_PAGESIZE);
+  if (page <= 0)
+    page = 4096;
+  int64_t map_off = pos & ~(static_cast<int64_t>(page) - 1);
+  int64_t delta = pos - map_off;
+  int64_t map_len = size + delta;
+  if (map_len == 0)
+    map_len = page; // 空映射占位（cap=0；数据区不可达）
+  int fd = ::open(path.c_str(), writable ? O_RDWR : O_RDONLY);
+  if (fd < 0) {
+    state.ThrowNew("Ljava/io/IOException;",
+                   "nativeMap open " + path + ": " + std::strerror(errno));
+    *ok = false;
+    return r;
+  }
+  void *mapped = ::mmap(nullptr, static_cast<size_t>(map_len),
+                        PROT_READ | (writable ? PROT_WRITE : 0),
+                        writable ? MAP_SHARED : MAP_PRIVATE, fd,
+                        static_cast<off_t>(map_off));
+  ::close(fd);
+  if (mapped == MAP_FAILED) {
+    state.ThrowNew("Ljava/io/IOException;",
+                   "nativeMap mmap " + path + ": " + std::strerror(errno));
+    *ok = false;
+    return r;
+  }
+  int64_t user_addr =
+      static_cast<int64_t>(reinterpret_cast<uintptr_t>(mapped)) + delta;
+
+  // lib java.nio.DirectByteBuffer(long addr, int cap, Object ob) 例化（数据面
+  // 在 lib：Buffer.address 绝对地址 + Unsafe 地址形字节缝）
+  r.ref = NewDirectByteBufferObject(state, user_addr,
+                                    static_cast<int32_t>(size), ok);
+  return r;
+}
+
+// ByteBuffer.allocateDirect(int)：匿名 mmap + lib java.nio.DirectByteBuffer
+// （数据面同一地址形 Unsafe 缝；释放面后置——进程/考卷生命周期内持有）。
+Value ByteBufferAllocateDirect(VMState &state, VObject *self, const Value *args,
+                               size_t n, bool *ok) {
+  (void)self;
+  int32_t cap = n > 0 ? args[0].i : 0;
+  if (cap < 0) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "capacity < 0");
+    *ok = false;
+    return Value{};
+  }
+  size_t len = cap > 0 ? static_cast<size_t>(cap) : 1;
+  void *mem = ::mmap(nullptr, len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mem == MAP_FAILED) {
+    ThrowOOM(state, "allocateDirect");
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  r.ref = NewDirectByteBufferObject(
+      state, static_cast<int64_t>(reinterpret_cast<uintptr_t>(mem)), cap, ok);
+  return r;
+}
+
+} // namespace dexvm::runtime

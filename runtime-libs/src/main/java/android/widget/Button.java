@@ -10,7 +10,8 @@ public class Button extends TextView {
 
     public Button(Context context) {
         super(context);
-        VmWidgets.initButton(this);
+        setTextSize(14.0f);
+        setPadding(16, 12, 16, 12);
     }
 
     public Button(Context context, AttributeSet attrs) {

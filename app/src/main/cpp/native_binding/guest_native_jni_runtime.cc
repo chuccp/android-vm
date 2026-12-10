@@ -79,7 +79,7 @@ static_assert(sizeof(GuestAndroidBitmapInfo) == 20);
 }  // namespace
 
 GuestNativeJniRuntime::GuestNativeJniRuntime(
-    nativevm::GuestNativeRuntime* runtime, JNIEnvExt* env)
+    nativevm::NativeRuntime* runtime, JNIEnvExt* env)
     : runtime_(runtime), env_(env) {}
 
 namespace {

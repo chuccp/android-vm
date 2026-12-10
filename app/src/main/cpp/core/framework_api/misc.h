@@ -106,9 +106,6 @@ void SetContextExternalRoot(const std::string& root);
 void SetContextPackageManager(VObject* pm);
 void SetContextResources(VObject* resources);
 void SetResourceSeam(const ResourceSeam& seam);
-Value ButtonInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value EditTextInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value SwitchInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 // 主线程 peer 单例（builtins_thread.cc）：确定性主线程身份（framework 侧
 // Looper 主绑定/身份判定用；不改 theCurrentThread 槽）。
 VObject* MainThreadPeer(VMState& state);
@@ -151,13 +148,6 @@ Value VideoViewSeekTo(VMState& state, VObject* self, const Value* args, size_t n
 Value VideoViewStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VideoViewStop(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VideoViewIsPlaying(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-// 资源布局面 widget（Switch/ProgressBar/ImageView）：字段缝 intrinsic。
-Value SwitchSetChecked(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value SwitchIsChecked(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value ProgressBarSetProgress(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value ProgressBarGetProgress(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value ImageViewSetImageResource(VMState& state, VObject* self, const Value* args, size_t n,
-                                bool* ok);
 // ---- Uri$Builder（内建内嵌类；实现在 core/framework_uri.cc）----
 Value UBInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UBScheme(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -205,10 +195,6 @@ void RequestGuestLayout(VMState& state);
 bool TakeGuestLayoutRequest(VMState& state);
 bool DispatchWindowFocusChanged(VMState& state, VObject* view, bool focused);
 void ClearGuestLayoutRequested(VMState& state, VObject* v);
-Value TextViewAddTextWatcher(VMState& state, VObject* self, const Value* args, size_t n,
-                             bool* ok);
-Value TextViewRemoveTextWatcher(VMState& state, VObject* self, const Value* args, size_t n,
-                                bool* ok);
 extern thread_local VObject* g_context_app_info;
 extern thread_local VObject* g_context_pm;
 extern thread_local VObject* g_context_resources;

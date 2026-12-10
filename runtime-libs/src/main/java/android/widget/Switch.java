@@ -7,7 +7,7 @@ import android.util.AttributeSet;
 public class Switch extends CompoundButton {
     public Switch(Context context) {
         super(context);
-        VmWidgets.initSwitch(this);
+        setTextSize(14.0f);
     }
 
     public Switch(Context context, AttributeSet attrs) {

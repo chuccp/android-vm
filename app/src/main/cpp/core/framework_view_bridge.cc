@@ -1,0 +1,584 @@
+#include "bridge/ui_bridge_input.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/framework_builtins.h"
+#include "core/framework_dialog.h"
+#include "core/framework_view_internal.h"
+#include "core/interpreter.h"
+#include "core/popup_bridge.h"
+#include "vm/runtime_state.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace dexvm::bridge {
+
+using dexvm::runtime::CallVirtual;
+using dexvm::runtime::ClickEntry;
+using dexvm::runtime::ClickRegistry;
+using dexvm::runtime::FindClickEntry;
+using dexvm::runtime::FindClickListener;
+using dexvm::runtime::FindLongClickListener;
+using dexvm::runtime::GuestFlingState;
+using dexvm::runtime::ObjHeader;
+using dexvm::runtime::Value;
+using dexvm::runtime::VArray;
+using dexvm::runtime::VClass;
+using dexvm::runtime::VField;
+using dexvm::runtime::VMState;
+using dexvm::runtime::VObject;
+using dexvm::runtime::VString;
+using dexvm::runtime::object_access::FindInstanceField;
+using dexvm::runtime::object_access::GetArrRef;
+using dexvm::runtime::object_access::GetIField;
+using dexvm::runtime::object_access::GetRefField;
+using dexvm::runtime::object_access::SetFField;
+using dexvm::runtime::object_access::SetIField;
+
+void NoteGuestView(VMState &state, VObject *view, uint32_t object_id) {
+  if (view == nullptr)
+    return;
+  auto &reg = ClickRegistry(state);
+  auto it = reg.find(view);
+  if (it == reg.end()) {
+    ClickEntry entry;
+    entry.view = view;
+    it = reg.emplace(view, entry).first;
+  }
+  it->second.object_id = object_id; // 快照复算同一指针身份，刷新 handle id
+  it->second.seen_gen = dexvm::runtime::ClickGen(state);
+}
+
+// 快照 walk 边界：walk 内 NoteGuestView 刷新 seen_gen；walk 结束后只保留
+// 最近 kKeepGens 个代号内见过的条目（RecyclerView 复用视图在回收/再绑定期
+// 间不会丢 listener；彻底离树的旧视图随条目删除一起解除 GC 根）。
+void BeginGuestSnapshotWalk(VMState &state) {
+  ++dexvm::runtime::ClickGen(state);
+}
+
+void EndGuestSnapshotWalk(VMState &state) {
+  constexpr uint64_t kKeepGens = 600;
+  auto &reg = ClickRegistry(state);
+  const uint64_t gen = dexvm::runtime::ClickGen(state);
+  for (auto it = reg.begin(); it != reg.end();) {
+    if (gen > it->second.seen_gen && gen - it->second.seen_gen > kKeepGens) {
+      it = reg.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+bool HasGuestClickListener(VMState &state, VObject *view) {
+  if (view == nullptr)
+    return false;
+  if (FindClickListener(state, view) != nullptr)
+    return true;
+  // CompoundButton 族（CheckBox/RadioButton/ToggleButton 等）：点击语义由
+  // performClick 覆写承载（toggle + OnCheckedChangeListener），没有
+  // OnClickListener 也必须是宿主可点击节点（AOSP isClickable 语义投影）。
+  // 仅限真正带 checked 状态的复合按钮（RadioGroup 也有同名 listener 字段，
+  // 但它是容器不是可勾选控件）。
+  if (FindInstanceField(view->klass, "mChecked") != nullptr) {
+    if (VField *f =
+            FindInstanceField(view->klass, "mOnCheckedChangeListener")) {
+      return GetRefField(view, f->offset) != nullptr;
+    }
+  }
+  return false;
+}
+
+size_t GuestClickListenerCount(VMState &state) {
+  size_t count = 0;
+  for (const auto &kv : ClickRegistry(state)) {
+    if (kv.second.listener != nullptr)
+      count++;
+  }
+  return count;
+}
+
+void ClearGuestClickListeners(VMState &state) { ClickRegistry(state).clear(); }
+
+namespace {
+// 只派发当前快照树内的活视图（见 ClickEntry::seen_gen 注释）。
+bool IsLiveClickEntry(VMState &state, const ClickEntry &e) {
+  return e.view != nullptr && e.seen_gen == dexvm::runtime::ClickGen(state);
+}
+} // namespace
+
+namespace {
+
+// 可派发点击语义 = 点击监听器 或 工具栏导航监听器（Toolbar.performClick 覆写
+// 会把导航点击派发到 setNavigationOnClickListener 的 listener）。
+bool HasGuestDispatchListener(VMState &state, VObject *view) {
+  if (HasGuestClickListener(state, view))
+    return true;
+  VField *nav = FindInstanceField(view->klass, "mNavigationClickListener");
+  return nav != nullptr && GetRefField(view, nav->offset) != nullptr;
+}
+
+// 命中 guest view 后按 AOSP 触摸语义派发：落到不可点击子 View 的触摸会被
+// 父链上可点击的祖先消费（子 View 不消费 DOWN）。宿主快照节点可能只是行内
+// 文本（如“重新加载”），监听器挂在容器行上；命中节点无监听时沿 mParent
+// 上溯到最近的可点击祖先，onClick 收到该祖先（performClick(this)）。
+std::string DispatchGuestClick(VMState *vm_state, VObject *target,
+                               const std::string &key) {
+  VObject *click_target = target;
+  for (int depth = 0; click_target != nullptr && depth < 64 &&
+                      !HasGuestDispatchListener(*vm_state, click_target);
+       depth++) {
+    VField *pf = FindInstanceField(click_target->klass, "mParent");
+    click_target =
+        pf != nullptr
+            ? reinterpret_cast<VObject *>(GetRefField(click_target, pf->offset))
+            : nullptr;
+  }
+  if (click_target == nullptr ||
+      !HasGuestDispatchListener(*vm_state, click_target)) {
+    return "dispatched " + key + " listener=0";
+  }
+  // AOSP 触摸口径：performClick()——CompoundButton 族在覆写里 toggle 并通知
+  // OnCheckedChangeListener，普通 View 的 View.performClick 再派发
+  // setOnClickListener 登记的 guest listener。直接调 listener.onClick 会跳过
+  // CheckBox/RadioButton 的选中态语义。
+  if (!CallVirtual(*vm_state, click_target, "performClick", {}, "Z", nullptr, 0,
+                   nullptr)) {
+    std::string diag = "dispatch-error " + key;
+    if (vm_state->HasPendingException() &&
+        vm_state->pending_exception != nullptr) {
+      dexvm::runtime::ObjHeader *ex = vm_state->pending_exception;
+      if (ex->klass != nullptr) {
+        diag += " " + ex->klass->descriptor;
+        for (dexvm::runtime::VClass *k = ex->klass; k != nullptr;
+             k = k->super_class) {
+          bool found = false;
+          for (auto &f : k->instance_fields) {
+            if (f.name != "detailMessage")
+              continue;
+            dexvm::runtime::ObjHeader *msg = nullptr;
+            std::memcpy(
+                &msg,
+                reinterpret_cast<dexvm::runtime::VObject *>(ex)->field_data() +
+                    f.offset,
+                sizeof(msg));
+            if (msg != nullptr) {
+              diag +=
+                  ": " +
+                  static_cast<dexvm::runtime::VString *>(msg)->ToModifiedUtf8();
+            }
+            found = true;
+            break;
+          }
+          if (found)
+            break;
+        }
+      }
+      vm_state->ClearException();
+    }
+    return diag;
+  }
+  return "dispatched " + key + " listener=1";
+}
+
+} // namespace
+
+std::string InjectGuestClick(VMState *vm_state, int32_t view_id) {
+  // 会话外（设备侧宿主点击时 guest VM 通常已收场）：只回通路状态，不触 guest
+  // 堆。
+  if (vm_state == nullptr) {
+    return "channel-ok viewId=" + std::to_string(view_id) +
+           " guest-session=absent";
+  }
+  // viewId -> 登记的 guest view（mId 实时匹配；只认当前快照树内活视图）
+  VObject *target = nullptr;
+  for (auto &kv : ClickRegistry(*vm_state)) {
+    const ClickEntry &e = kv.second;
+    if (!IsLiveClickEntry(*vm_state, e))
+      continue;
+    VField *f = FindInstanceField(e.view->klass, "mId");
+    if (f != nullptr && GetIField(e.view, f->offset) == view_id) {
+      target = e.view;
+      break;
+    }
+  }
+  if (target == nullptr) {
+    return "no-view viewId=" + std::to_string(view_id);
+  }
+  return DispatchGuestClick(vm_state, target,
+                            "viewId=" + std::to_string(view_id));
+}
+
+std::string InjectGuestObjectClick(VMState *vm_state, uint32_t object_id) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  // object_id 是快照 handle 的 guest View 身份（mId 为 0 的视图无法按 id 寻址：
+  // 多个无 id View 都会命中同一条 mId==0 记录，派发到已被回收的监听器）。
+  VObject *target = nullptr;
+  for (auto &kv : ClickRegistry(*vm_state)) {
+    const ClickEntry &e = kv.second;
+    if (IsLiveClickEntry(*vm_state, e) && e.object_id == object_id) {
+      target = e.view;
+      break;
+    }
+  }
+  if (target == nullptr) {
+    return "no-view objectId=" + std::to_string(object_id);
+  }
+  return DispatchGuestClick(vm_state, target,
+                            "objectId=" + std::to_string(object_id));
+}
+
+namespace {
+
+VObject *FindLiveViewByObjectId(VMState &state, uint32_t object_id) {
+  for (auto &kv : ClickRegistry(state)) {
+    const ClickEntry &e = kv.second;
+    if (IsLiveClickEntry(state, e) && e.object_id == object_id)
+      return e.view;
+  }
+  return nullptr;
+}
+
+} // namespace
+
+uint32_t GuestObjectIdForView(VMState &state, VObject *view) {
+  for (const auto &[candidate, entry] : ClickRegistry(state)) {
+    if (candidate == view)
+      return entry.object_id;
+  }
+  return 0;
+}
+
+VObject *FindGuestViewByObjectId(VMState &state, uint32_t object_id) {
+  return FindLiveViewByObjectId(state, object_id);
+}
+
+std::string InjectGuestObjectFocus(VMState *vm_state, uint32_t object_id,
+                                   bool focused) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr) {
+    return "no-view objectId=" + std::to_string(object_id);
+  }
+  if (focused) {
+    bool ok = RequestViewFocus(*vm_state, target);
+    return std::string("dispatched objectId=") + std::to_string(object_id) +
+           " focus=1 accepted=" + (ok ? "1" : "0");
+  }
+  ClearViewFocus(*vm_state);
+  return "dispatched objectId=" + std::to_string(object_id) + " focus=0";
+}
+
+namespace {
+
+std::u16string Utf8ToUtf16Local(const std::string &s) {
+  std::u16string out;
+  out.reserve(s.size());
+  size_t i = 0;
+  while (i < s.size()) {
+    uint32_t cp = static_cast<unsigned char>(s[i]);
+    if (cp < 0x80) {
+      out.push_back(static_cast<char16_t>(cp));
+      i += 1;
+    } else if ((cp & 0xE0) == 0xC0 && i + 1 < s.size()) {
+      cp = ((cp & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+      out.push_back(static_cast<char16_t>(cp));
+      i += 2;
+    } else if ((cp & 0xF0) == 0xE0 && i + 2 < s.size()) {
+      cp = ((cp & 0x0F) << 12) |
+           ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+      out.push_back(static_cast<char16_t>(cp));
+      i += 3;
+    } else if ((cp & 0xF8) == 0xF0 && i + 3 < s.size()) {
+      cp = ((cp & 0x07) << 18) |
+           ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+           ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(s[i + 3]) & 0x3F);
+      cp -= 0x10000;
+      out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+      out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+      i += 4;
+    } else {
+      i += 1; // 非法字节跳过（宿主输入为合法 UTF-8）
+    }
+  }
+  return out;
+}
+
+} // namespace
+
+std::string InjectGuestObjectAdapterClick(VMState *vm_state, uint32_t object_id,
+                                          int32_t position, int64_t row_id) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " adapter-position=" + std::to_string(position) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr) {
+    return "no-view objectId=" + std::to_string(object_id);
+  }
+  Value args[2] = {};
+  args[0].i = position;
+  args[1].l = row_id;
+  Value handled{};
+  if (CallVirtual(*vm_state, target, "onHostItemClick", {"I", "J"}, "Z", args,
+                  2, &handled) &&
+      handled.i != 0) {
+    return "dispatched objectId=" + std::to_string(object_id) +
+           " item-position=" + std::to_string(position);
+  }
+  if (vm_state->HasPendingException())
+    vm_state->ClearException();
+  return DispatchGuestClick(
+      vm_state, target,
+      "objectId=" + std::to_string(object_id) +
+          " adapter-position=" + std::to_string(position));
+}
+
+std::string InjectGuestObjectAdapterSelection(VMState *vm_state,
+                                              uint32_t object_id,
+                                              int32_t position) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " selection-position=" + std::to_string(position) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr)
+    return "no-view objectId=" + std::to_string(object_id);
+  Value arg{};
+  arg.i = position;
+  Value handled{};
+  if (!CallVirtual(*vm_state, target, "onHostItemSelected", {"I"}, "Z", &arg, 1,
+                   &handled)) {
+    if (vm_state->HasPendingException())
+      vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " item-selected=" + std::to_string(position) +
+         " handled=" + (handled.i != 0 ? "1" : "0");
+}
+
+std::string InjectGuestObjectLongClick(VMState *vm_state, uint32_t object_id) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr)
+    return "no-view objectId=" + std::to_string(object_id);
+  Value r{};
+  if (!CallVirtual(*vm_state, target, "performLongClick", {}, "Z", nullptr, 0,
+                   &r)) {
+    if (vm_state->HasPendingException())
+      vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " long=" + (r.i != 0 ? "1" : "0");
+}
+
+std::string InjectGuestObjectText(VMState *vm_state, uint32_t object_id,
+                                  const std::string &text) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr)
+    return "no-view objectId=" + std::to_string(object_id);
+  VString *s = vm_state->linker->AllocString(Utf8ToUtf16Local(text));
+  if (s == nullptr)
+    return "alloc-error objectId=" + std::to_string(object_id);
+  Value arg{};
+  arg.ref = reinterpret_cast<ObjHeader *>(s);
+  // setText 内建 intrinsic 会同步通知 TextWatcher（before/on/after 三回调）。
+  if (!CallVirtual(*vm_state, target, "setText", {"Ljava/lang/CharSequence;"},
+                   "V", &arg, 1, nullptr)) {
+    if (vm_state->HasPendingException())
+      vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " text-len=" + std::to_string(text.size());
+}
+
+std::string InjectGuestObjectSeek(VMState *vm_state, uint32_t object_id,
+                                  int32_t progress, int32_t phase) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr)
+    return "no-view objectId=" + std::to_string(object_id);
+  bool ok = false;
+  if (phase == 1) {
+    ok = CallVirtual(*vm_state, target, "onHostStartTrackingTouch", {}, "V",
+                     nullptr, 0, nullptr);
+  } else if (phase == 2) {
+    ok = CallVirtual(*vm_state, target, "onHostStopTrackingTouch", {}, "V",
+                     nullptr, 0, nullptr);
+  } else {
+    Value arg{};
+    arg.i = progress;
+    ok = CallVirtual(*vm_state, target, "onHostProgressChanged", {"I"}, "V",
+                     &arg, 1, nullptr);
+    if (!ok) {
+      if (vm_state->HasPendingException())
+        vm_state->ClearException();
+      // 非 SeekBar 目标（无 lib 回灌方法）退化为程序化 setProgress。
+      ok = CallVirtual(*vm_state, target, "setProgress", {"I"}, "V", &arg, 1,
+                       nullptr);
+    }
+  }
+  if (!ok) {
+    if (vm_state->HasPendingException())
+      vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id) +
+           " phase=" + std::to_string(phase);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " seek-phase=" + std::to_string(phase) +
+         " value=" + std::to_string(progress);
+}
+
+bool HasGuestLongClickListener(VMState &state, VObject *view) {
+  if (view == nullptr)
+    return false;
+  return FindLongClickListener(state, view) != nullptr;
+}
+
+std::string InjectGuestObjectRating(VMState *vm_state, uint32_t object_id,
+                                    int32_t milli_rating) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr)
+    return "no-view objectId=" + std::to_string(object_id);
+  Value arg{};
+  arg.f = static_cast<float>(milli_rating) / 1000.0f;
+  if (!CallVirtual(*vm_state, target, "onHostRatingChanged", {"F"}, "V", &arg,
+                   1, nullptr)) {
+    if (vm_state->HasPendingException())
+      vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " rating-milli=" + std::to_string(milli_rating);
+}
+
+std::string InjectGuestObjectDrawer(VMState *vm_state, uint32_t object_id,
+                                    bool open) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr)
+    return "no-view objectId=" + std::to_string(object_id);
+  Value arg{};
+  arg.i = open ? 1 : 0;
+  if (!CallVirtual(*vm_state, target, "onHostDrawerStateChanged", {"Z"}, "V",
+                   &arg, 1, nullptr)) {
+    if (vm_state->HasPendingException())
+      vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " drawer-open=" + (open ? "1" : "0");
+}
+
+std::string InjectGuestObjectMenuClick(VMState *vm_state, uint32_t object_id,
+                                       int32_t index) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr)
+    return "no-view objectId=" + std::to_string(object_id);
+  Value arg{};
+  arg.i = index;
+  if (!CallVirtual(*vm_state, target, "onHostMenuItemClick", {"I"}, "V", &arg,
+                   1, nullptr)) {
+    if (vm_state->HasPendingException())
+      vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id) +
+           " index=" + std::to_string(index);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " menu-index=" + std::to_string(index);
+}
+
+std::string InjectGuestObjectFields(VMState *vm_state, uint32_t object_id,
+                                    int32_t a, int32_t b, int32_t c) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr)
+    return "no-view objectId=" + std::to_string(object_id);
+  Value args[3] = {};
+  args[0].i = a;
+  args[1].i = b;
+  args[2].i = c;
+  if (!CallVirtual(*vm_state, target, "onHostFieldsChanged", {"I", "I", "I"},
+                   "V", args, 3, nullptr)) {
+    if (vm_state->HasPendingException())
+      vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " fields=" + std::to_string(a) + "," + std::to_string(b) + "," +
+         std::to_string(c);
+}
+
+std::string InjectGuestObjectPopup(VMState *vm_state, uint32_t token,
+                                   int32_t kind, int32_t index) {
+  if (vm_state == nullptr) {
+    return "channel-ok token=" + std::to_string(token) +
+           " guest-session=absent";
+  }
+  VObject *target = dexvm::runtime::FindPopupByToken(*vm_state, token);
+  if (target == nullptr)
+    return "no-popup token=" + std::to_string(token);
+  if (kind == 0) {
+    Value arg{};
+    arg.i = index;
+    if (!CallVirtual(*vm_state, target, "onHostMenuItemClick", {"I"}, "V", &arg,
+                     1, nullptr)) {
+      if (vm_state->HasPendingException())
+        vm_state->ClearException();
+      return "dispatch-error token=" + std::to_string(token) +
+             " index=" + std::to_string(index);
+    }
+    return "dispatched token=" + std::to_string(token) +
+           " menu-index=" + std::to_string(index);
+  }
+  // kind=1：宿主外点关闭 —— 通知 guest（OnDismissListener）并摘掉叠加窗口。
+  if (!CallVirtual(*vm_state, target, "onHostDismissed", {}, "V", nullptr, 0,
+                   nullptr)) {
+    if (vm_state->HasPendingException())
+      vm_state->ClearException();
+  }
+  dexvm::runtime::DismissPopupWindow(*vm_state, target);
+  dexvm::runtime::UnregisterPopup(*vm_state, target);
+  return "dispatched token=" + std::to_string(token) + " dismissed";
+}
+
+} // namespace dexvm::bridge

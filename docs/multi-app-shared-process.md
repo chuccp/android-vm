@@ -327,7 +327,10 @@ Guest task 本身不使用 Android Service。
 | `app_process_manager.*` | VM App ID、SessionState、flow、Guest parent/child PID 计数 |
 | `device_exam.cc` | Guest PID/UID、VM parent PID 和 child PID 投影 |
 | `framework_os.cc` | Java `Process` / `Os` 的 VM PID/UID 身份 |
-| `guest_native_runtime.*` | SO PID/UID/PGID、`fork/waitpid/kill` 和 `/proc` 身份映射 |
+| `native_runtime.*` | SO 生命周期、PID/UID/PGID、`fork/waitpid/kill` |
+| `module_loader.cc` | Guest SO 的 `dlopen/dlsym/dlclose/dl_iterate_phdr` 与卸载 |
+| `process_fs.cc` | `/proc` 身份和地址空间文档投影 |
+| `external_call_*.cc` | libc、pthread、平台、时间、IO 和进程 ABI 分派 |
 
 ## 8. 测试 APK
 

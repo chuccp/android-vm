@@ -8,13 +8,6 @@ Value LLSetOrientation(VMState& state, VObject* self, const Value* args, size_t 
 Value LLGetOrientation(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value LLSetGravity(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value LLGetGravity(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value TVGetText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value TVInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value TVSetTextRes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value TVSetText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value TVSetTextSize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value TVSetTextSizeUnit(VMState& state, VObject* self, const Value* args, size_t n,
-                        bool* ok);
 Value VGAddView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VGAddView2(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VGRemoveViewAt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -27,7 +20,6 @@ Value VGRemoveAllViews(VMState& state, VObject* self, const Value* args, size_t 
 Value VGGenerateLayoutParams(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok);
 Value VGCheckLayoutParams(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value TVGetFilters(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewGetWindowInsetsController(VMState& state, VObject* self, const Value* args, size_t n,
                                     bool* ok);
 Value VGGetChildMeasureSpec(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

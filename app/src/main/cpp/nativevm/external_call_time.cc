@@ -1,0 +1,193 @@
+// External ABI dispatch: DispatchTimeRuntime.
+#include "nativevm/external_call.h"
+
+namespace dexvm::nativevm {
+
+bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
+  *handled = false;
+  auto finish = [&](bool value) {
+    *handled = true;
+    return value;
+  };
+  if (name == "sleep") {
+    return finish(set_result(::sleep(static_cast<unsigned int>(cpu.ReadX(0)))));
+  }
+  if (name == "srandom") {
+    ::srandom(static_cast<unsigned int>(cpu.ReadX(0)));
+    return finish(set_result(0));
+  }
+  if (name == "random") {
+    return finish(set_result(static_cast<uint32_t>(::random())));
+  }
+  if (name == "rand") {
+    return finish(set_result(static_cast<uint32_t>(::rand())));
+  }
+  if (name == "arc4random") {
+    std::random_device entropy;
+    return finish(set_result(static_cast<uint32_t>(entropy())));
+  }
+  if (name == "arc4random_uniform") {
+    const uint32_t upper = static_cast<uint32_t>(cpu.ReadX(0));
+    if (upper < 2)
+      return finish(set_result(0));
+    const uint32_t threshold = -upper % upper;
+    std::random_device entropy;
+    uint32_t value = 0;
+    do {
+      value = static_cast<uint32_t>(entropy());
+    } while (value < threshold);
+    return finish(set_result(value % upper));
+  }
+  if (name == "arc4random_buf") {
+    const uint64_t buffer = cpu.ReadX(0);
+    const uint64_t size = cpu.ReadX(1);
+    if (size > (1u << 20) || !address_space_.IsWritable(buffer, size)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    std::random_device entropy;
+    for (size_t offset = 0; offset < bytes.size(); offset += sizeof(uint32_t)) {
+      const uint32_t value = static_cast<uint32_t>(entropy());
+      std::memcpy(bytes.data() + offset, &value,
+                  std::min(sizeof(value), bytes.size() - offset));
+    }
+    if (!bytes.empty())
+      address_space_.Write(buffer, bytes.data(), bytes.size());
+    return finish(set_result(0));
+  }
+  if (name == "time") {
+    const time_t value = ::time(nullptr);
+    if (cpu.ReadX(0) != 0) {
+      address_space_.WriteU64(cpu.ReadX(0), static_cast<uint64_t>(value));
+    }
+    return finish(set_result(static_cast<uint64_t>(value)));
+  }
+  if (name == "gettid") {
+    return finish(
+        set_result(current_thread != nullptr ? current_thread->tid() : 0));
+  }
+  if (name == "usleep") {
+    const uint64_t microseconds = cpu.ReadX(0);
+    if (microseconds > 3600ull * 1000ull * 1000ull) {
+      return finish(set_syscall_error(EINVAL));
+    }
+    const struct timespec delay {
+      static_cast<time_t>(microseconds / 1000000ull),
+          static_cast<long>((microseconds % 1000000ull) * 1000ull)
+    };
+    if (::nanosleep(&delay, nullptr) != 0) {
+      return finish(set_syscall_error(errno));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "sincos" || name == "sincosf") {
+    const uint64_t sine_out = cpu.ReadX(0);
+    const uint64_t cosine_out = cpu.ReadX(1);
+    if (!address_space_.IsWritable(sine_out, sizeof(double)) ||
+        !address_space_.IsWritable(cosine_out, sizeof(double))) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    if (name == "sincos") {
+      const double value = cpu.ReadDouble(0);
+      const double sine = std::sin(value);
+      address_space_.Write(sine_out, &sine, sizeof(sine));
+      const double cosine = std::cos(value);
+      address_space_.Write(cosine_out, &cosine, sizeof(cosine));
+    } else {
+      const float value = cpu.ReadFloat(0);
+      const float sine = std::sin(value);
+      address_space_.Write(sine_out, &sine, sizeof(sine));
+      const float cosine = std::cos(value);
+      address_space_.Write(cosine_out, &cosine, sizeof(cosine));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "localtime") {
+    const time_t value = static_cast<time_t>(cpu.ReadX(0));
+    struct tm host {};
+    if (::localtime_r(&value, &host) == nullptr)
+      return finish(set_result(0));
+    const uint64_t output = AllocateGuest(56, 8, error);
+    if (output == 0)
+      return finish(false);
+    address_space_.WriteU32(output, static_cast<uint32_t>(host.tm_sec));
+    address_space_.WriteU32(output + 4, static_cast<uint32_t>(host.tm_min));
+    address_space_.WriteU32(output + 8, static_cast<uint32_t>(host.tm_hour));
+    address_space_.WriteU32(output + 12, static_cast<uint32_t>(host.tm_mday));
+    address_space_.WriteU32(output + 16, static_cast<uint32_t>(host.tm_mon));
+    address_space_.WriteU32(output + 20, static_cast<uint32_t>(host.tm_year));
+    address_space_.WriteU32(output + 24, static_cast<uint32_t>(host.tm_wday));
+    address_space_.WriteU32(output + 28, static_cast<uint32_t>(host.tm_yday));
+    address_space_.WriteU32(output + 32, static_cast<uint32_t>(host.tm_isdst));
+    address_space_.WriteU64(output + 40, 0);
+    address_space_.WriteU64(output + 48, 0);
+    return finish(set_result(output));
+  }
+  if (name == "strftime") {
+    const uint64_t output = cpu.ReadX(0);
+    const size_t capacity = static_cast<size_t>(cpu.ReadX(1));
+    const std::string format = read_string(cpu.ReadX(2));
+    struct tm guest_tm {};
+    uint32_t field = 0;
+    address_space_.ReadU32(cpu.ReadX(3), &field);
+    guest_tm.tm_sec = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 4, &field);
+    guest_tm.tm_min = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 8, &field);
+    guest_tm.tm_hour = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 12, &field);
+    guest_tm.tm_mday = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 16, &field);
+    guest_tm.tm_mon = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 20, &field);
+    guest_tm.tm_year = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 24, &field);
+    guest_tm.tm_wday = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 28, &field);
+    guest_tm.tm_yday = static_cast<int>(field);
+    address_space_.ReadU32(cpu.ReadX(3) + 32, &field);
+    guest_tm.tm_isdst = static_cast<int>(field);
+    std::vector<char> buffer(capacity + 1, '\0');
+    const size_t result =
+        capacity == 0
+            ? 0
+            : std::strftime(buffer.data(), capacity, format.c_str(), &guest_tm);
+    if (result != 0 &&
+        !address_space_.Write(output, buffer.data(), result + 1)) {
+      return finish(set_result(0));
+    }
+    return finish(set_result(result));
+  }
+  if (name == "setjmp") {
+    return finish(set_result(0));
+  }
+  if (name == "sysconf") {
+    constexpr uint64_t kScProcessorsConf = 96;
+    constexpr uint64_t kScProcessorsOnline = 97;
+    constexpr uint64_t kScPageSize = 39;
+    constexpr uint64_t kScPhysicalPages = 98;
+    constexpr uint64_t kScAvailablePages = 99;
+    const uint64_t key = cpu.ReadX(0);
+    if (key == kScPageSize)
+      return finish(set_result(syscalls_->guest_page_size()));
+    if (key == kScProcessorsConf || key == kScProcessorsOnline) {
+      return finish(
+          set_result(std::max(1u, std::thread::hardware_concurrency())));
+    }
+    if (key == kScPhysicalPages || key == kScAvailablePages) {
+#if defined(_SC_AVPHYS_PAGES)
+      const long pages = ::sysconf(key == kScPhysicalPages ? _SC_PHYS_PAGES
+                                                           : _SC_AVPHYS_PAGES);
+#else
+      const long pages =
+          key == kScPhysicalPages ? ::sysconf(_SC_PHYS_PAGES) : -1;
+#endif
+      return finish(pages < 0 ? set_syscall_error(errno) : set_result(pages));
+    }
+    return finish(set_syscall_error(EINVAL));
+  }
+
+  return true;
+}
+
+} // namespace dexvm::nativevm

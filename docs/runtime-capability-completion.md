@@ -669,7 +669,7 @@ contract adapters
 
 #### 现状
 
-- `ElfImage` 解析 `DT_NEEDED`；`GuestNativeRuntime::LoadWithDependencies`
+- `ElfImage` 解析 `DT_NEEDED`；`NativeRuntime::LoadWithDependencies`
   可按依赖优先顺序递归加载子库，可 dump 依赖名，并把当前已有平台 provider
   与 Guest 自带库区分开。
 - `dlopen` 可配置 `GuestLibraryResolver`，由同一依赖图加载入口及其 `DT_NEEDED`；
@@ -1013,7 +1013,7 @@ SUMMARY pass=<n> fail=<n> skip=<n>
 | `A64-NJIT-029` | `nativevm/a64_decode_smoke` | 600 个独立入口触发 512 块上限、FIFO 淘汰与销毁回收 |
 | `A64-NJIT-030` | `nativevm/a64_decode_smoke` | 扩展 NEON fixture 经 JIT 显式 boundary 执行，不增加 unknown-opcode fallback |
 | `A64-NJIT-031` | `nativevm/a64_decode_smoke` / `a64.native_jit_crypto` | AES crypto fixture 经 JIT 显式 boundary 执行，结果正确且 fallback 不增长 |
-| `A64-NJIT-032` | `nativevm/advanced_load_smoke` | 新 AArch64 GuestNativeRuntime 默认启用 decoded block cache；JIT 仍由显式开关控制 |
+| `A64-NJIT-032` | `nativevm/advanced_load_smoke` | 新 AArch64 NativeRuntime 默认启用 decoded block cache；JIT 仍由显式开关控制 |
 | `A64-SIMD-002` | `nativevm/a64_extended_smoke` | integer compare/pairwise、ABS/NEG/CLZ/RBIT/reverse、饱和 narrow、SQDMULH/SQRDMULH 的解释器/JIT 差分与非法 shape fault |
 | `A64-SIMD-003` | `nativevm/a64_extended_smoke` | 饱和 shift-narrow、widening multiply-long、128-bit 向量上下半区、源/目标别名与 QC 饱和边界在解释器/JIT 下逐 lane 一致 |
 | `A64-SIMD-004` | `nativevm/a64_extended_smoke` | FCSEL、FRECPE/FRSQRTE、FRECPS/FRSQRTS、FMLA/FMLS、FP invalid/inexact/除零边界 |
@@ -1279,7 +1279,7 @@ Service、线程、Surface 和 JNI ref 在单个用例结束时清理。
 | --- | --- |
 | AArch64 ISA / 解码块缓存 | `nativevm/a64_cpu.cc`、`a64_cpu_state.cc`、`a64_cpu_fp.cc`、`a64_cpu_vector.cc`、`a64_cpu_jit.cc`、`a64_cpu_memory.cc`、`a64_cpu_internal.h`、`nativevm/a64_cpu.h`、`nativevm/a64_crypto.cc`、`nativevm/a64_crypto.h`、`target-app/src/main/cpp/a64_block_cache.S`、`target-app/src/main/cpp/runtime_a64_probe.cpp` |
 | AArch64 测试入口 | `tools/nativevm_tests.sh` |
-| VFS/syscall | `nativevm/syscall_runtime.h`、`nativevm/syscall_{dispatch,fd,vfs,io,event,net}.cc`、`nativevm/guest_native_runtime.cc` |
+| VFS/syscall | `nativevm/syscall_runtime.h`、`nativevm/syscall_{dispatch,fd,vfs,io,event,net}.cc`、`nativevm/native_runtime.cc`、`nativevm/process_fs.cc` |
 | pthread/TLS | `nativevm/guest_thread.h`、`nativevm/guest_futex.h`、`nativevm/guest_address_space.h` |
 | signal | `nativevm/guest_signal.h`、`nativevm/guest_signal.cc` |
 | JNI 线程与引用 | `guest_jni/jni_env.cc`、`guest_jni/handle_table.h`、`native_binding/guest_native_jni_runtime.cc` |

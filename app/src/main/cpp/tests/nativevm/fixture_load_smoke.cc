@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <unistd.h>
 
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 namespace {
 
@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  dexvm::nativevm::GuestNativeRuntime runtime;
+  dexvm::nativevm::NativeRuntime runtime;
   char process_root_template[] = "/tmp/dexvm-fixture-root-XXXXXX";
   char* process_root = ::mkdtemp(process_root_template);
   if (process_root == nullptr) return 1;
@@ -304,7 +304,7 @@ int main(int argc, char** argv) {
                      static_cast<uint32_t>(identity.value) == (expected_identity ^ 1u)),
                 "fixture c() executes dladdr/getpid identity path");
 
-  dexvm::nativevm::GuestNativeRuntime second_session;
+  dexvm::nativevm::NativeRuntime second_session;
   dexvm::nativevm::NativeLoadResult second_payload =
       second_session.Load(payload_elf, "/data/app/lib/arm64/libhardened_payload.so");
   pass &= Check(second_payload.ok && second_session.image() != nullptr &&

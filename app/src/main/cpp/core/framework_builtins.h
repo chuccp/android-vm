@@ -118,6 +118,10 @@ void SetViewClipChildren(VMState& state, VObject* view, bool clip);
 bool GetViewClipChildren(VMState& state, VObject* view);
 void SetViewClipToPadding(VMState& state, VObject* view, bool clip);
 bool GetViewClipToPadding(VMState& state, VObject* view);
+Value ViewSetOnClickListener(VMState& state, VObject* self, const Value* args,
+                             size_t n, bool* ok);
+Value ViewSetOnLongClickListener(VMState& state, VObject* self, const Value* args,
+                                 size_t n, bool* ok);
 
 // 外部存储根（AOSP Environment.getExternalStorageDirectory 语义源）：
 // getExternalFilesDir(s)/getExternalCacheDir(s)/getExternalMediaDirs 的路径

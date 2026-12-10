@@ -1,0 +1,777 @@
+#include "nativevm/native_runtime.h"
+
+#if defined(__ANDROID__)
+#include <ctype.h>
+#endif
+
+#include <algorithm>
+#include <cerrno>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "nativevm/library_paths.h"
+
+namespace dexvm::nativevm {
+
+bool IsPlatformLibraryDependency(const std::string &name) {
+  static const std::set<std::string> kPlatformLibraries = {
+      "libandroid.so",      "libc.so",      "libdl.so",
+      "libEGL.so",          "libGLESv2.so", "libGLESv3.so",
+      "libjnigraphics.so",  "liblog.so",    "libm.so",
+      "libnativehelper.so", "libstdc++.so", "libz.so",
+      "ld-android.so",
+  };
+  return kPlatformLibraries.find(name) != kPlatformLibraries.end();
+}
+
+bool PathMatchesLibrary(const std::string &candidate, const std::string &name) {
+  if (candidate == name)
+    return true;
+  if (candidate.size() <= name.size() ||
+      candidate.compare(candidate.size() - name.size(), name.size(), name) !=
+          0) {
+    return false;
+  }
+  return candidate[candidate.size() - name.size() - 1] == '/';
+}
+
+std::vector<uint64_t>
+NativeRuntime::DlopenModuleScope(uint64_t root_base) const {
+  std::vector<uint64_t> scope;
+  std::set<uint64_t> visited;
+  std::deque<uint64_t> pending;
+  if (root_base != 0)
+    pending.push_back(root_base);
+  while (!pending.empty()) {
+    const uint64_t base = pending.front();
+    pending.pop_front();
+    if (!visited.insert(base).second)
+      continue;
+    const auto module = std::find_if(
+        modules_.begin(), modules_.end(),
+        [&](const auto &candidate) { return candidate->base() == base; });
+    if (module == modules_.end())
+      continue;
+    scope.push_back(base);
+    for (const std::string &needed : (*module)->needed()) {
+      if (IsPlatformLibraryDependency(needed))
+        continue;
+      const auto dependency = std::find_if(
+          modules_.begin(), modules_.end(), [&](const auto &candidate) {
+            return candidate->soname() == needed ||
+                   PathMatchesLibrary(candidate->guest_path(), needed);
+          });
+      if (dependency != modules_.end()) {
+        pending.push_back((*dependency)->base());
+      }
+    }
+  }
+  return scope;
+}
+
+uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
+  constexpr int kRtldGlobal = 0x100;
+  dl_error_ = 0;
+  const std::string path = path_address == 0 ? std::string() : [&] {
+    const uint64_t length = GuestCStringLength(path_address);
+    std::string value(length, '\0');
+    if (length != 0) {
+      address_space_.Read(path_address, value.data(), length);
+    }
+    return value;
+  }();
+  if (path.empty())
+    return 1;
+  auto existing_handle = dl_handles_.find(path);
+  if (existing_handle != dl_handles_.end()) {
+    dl_handle_refs_[existing_handle->second]++;
+    if ((flags & kRtldGlobal) != 0) {
+      auto module = dl_handle_modules_.find(existing_handle->second);
+      if (module != dl_handle_modules_.end()) {
+        for (uint64_t base : DlopenModuleScope(module->second)) {
+          dl_global_modules_.insert(base);
+        }
+      }
+    }
+    return existing_handle->second;
+  }
+  if (IsPlatformLibraryDependency(path)) {
+    const uint64_t handle = next_dl_handle_++;
+    dl_handles_[path] = handle;
+    dl_handle_refs_[handle] = 1;
+    dl_platform_handles_.insert(handle);
+    return handle;
+  }
+  std::set<uint64_t> bases_before_load;
+  for (const auto &module : modules_)
+    bases_before_load.insert(module->base());
+  bool loaded_by_dlopen = false;
+  auto loaded =
+      std::find_if(modules_.begin(), modules_.end(), [&](const auto &module) {
+        const std::string &candidate = module->guest_path();
+        return module->soname() == path || candidate == path ||
+               (candidate.size() > path.size() &&
+                candidate.compare(candidate.size() - path.size(), path.size(),
+                                  path) == 0 &&
+                candidate[candidate.size() - path.size() - 1] == '/');
+      });
+  if (loaded == modules_.end()) {
+    if (guest_library_resolver_) {
+      std::vector<uint8_t> elf;
+      std::string resolver_error;
+      if (!guest_library_resolver_(path, &elf, &resolver_error) ||
+          elf.empty()) {
+        dl_error_ = AllocateGuestString(
+            "nativevm: Guest library is not loaded: " + path +
+                (resolver_error.empty() ? std::string()
+                                        : ": " + resolver_error),
+            nullptr);
+        return 0;
+      }
+      NativeLoadResult result =
+          LoadWithDependencies(elf, path, guest_library_resolver_, true);
+      if (!result.ok) {
+        dl_error_ = AllocateGuestString(result.error.empty()
+                                            ? "nativevm: Guest dlopen failed"
+                                            : result.error,
+                                        nullptr);
+        return 0;
+      }
+      loaded_by_dlopen = true;
+    } else if (!guest_library_loader_) {
+      dl_error_ = AllocateGuestString(
+          "nativevm: Guest library is not loaded: " + path, nullptr);
+      return 0;
+    } else {
+      NativeLoadResult result = guest_library_loader_(path);
+      if (!result.ok) {
+        dl_error_ = AllocateGuestString(result.error.empty()
+                                            ? "nativevm: Guest dlopen failed"
+                                            : result.error,
+                                        nullptr);
+        return 0;
+      }
+      loaded_by_dlopen = true;
+    }
+    loaded =
+        std::find_if(modules_.begin(), modules_.end(), [&](const auto &module) {
+          const std::string &candidate = module->guest_path();
+          return module->soname() == path || candidate == path ||
+                 (candidate.size() > path.size() &&
+                  candidate.compare(candidate.size() - path.size(), path.size(),
+                                    path) == 0 &&
+                  candidate[candidate.size() - path.size() - 1] == '/');
+        });
+  }
+  if (loaded == modules_.end()) {
+    dl_error_ = AllocateGuestString(
+        "nativevm: Guest dlopen did not register a module: " + path, nullptr);
+    return 0;
+  }
+  uint64_t handle = next_dl_handle_++;
+  dl_handles_[path] = handle;
+  dl_handle_modules_[handle] = (*loaded)->base();
+  dl_handle_refs_[handle] = 1;
+  const std::vector<uint64_t> scope = DlopenModuleScope((*loaded)->base());
+  for (uint64_t base : scope) {
+    if ((flags & kRtldGlobal) != 0) {
+      dl_global_modules_.insert(base);
+    } else if (bases_before_load.find(base) == bases_before_load.end()) {
+      dl_global_modules_.erase(base);
+    }
+  }
+  if (loaded_by_dlopen)
+    dl_owned_modules_.insert((*loaded)->base());
+  return handle;
+}
+
+uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
+  dl_error_ = 0;
+  if (name_address == 0) {
+    dl_error_ = AllocateGuestString("nativevm: dlsym null symbol", nullptr);
+    return 0;
+  }
+  const uint64_t length = GuestCStringLength(name_address);
+  std::string name(length, '\0');
+  if (length != 0)
+    address_space_.Read(name_address, name.data(), length);
+  if (handle != 0 && handle != 1) {
+    if (dl_platform_handles_.find(handle) != dl_platform_handles_.end()) {
+      uint64_t external = 0;
+      if (FindExternalSymbol(name, &external))
+        return external;
+      dl_error_ = AllocateGuestString(
+          "nativevm: Guest symbol not found: " + name, nullptr);
+      return 0;
+    }
+    auto module_entry = dl_handle_modules_.find(handle);
+    const uint64_t module_base =
+        module_entry == dl_handle_modules_.end() ? 0 : module_entry->second;
+    if (module_base == 0) {
+      dl_error_ =
+          AllocateGuestString("nativevm: invalid Guest dlopen handle", nullptr);
+      return 0;
+    }
+    for (uint64_t base : DlopenModuleScope(module_base)) {
+      for (const auto &module : modules_) {
+        if (module->base() != base)
+          continue;
+        GuestSymbol symbol = module->FindSymbol(name);
+        if (symbol.address != 0)
+          return symbol.address;
+        break;
+      }
+    }
+  } else {
+    for (const auto &module : modules_) {
+      if (dl_global_modules_.find(module->base()) == dl_global_modules_.end()) {
+        continue;
+      }
+      GuestSymbol symbol = module->FindSymbol(name);
+      if (symbol.address != 0)
+        return symbol.address;
+    }
+  }
+  uint64_t external = 0;
+  if (FindExternalSymbol(name, &external))
+    return external;
+  dl_error_ =
+      AllocateGuestString("nativevm: Guest symbol not found: " + name, nullptr);
+  return 0;
+}
+
+int NativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu &cpu,
+                                  std::string *error) {
+  dl_error_ = 0;
+  if (handle == 0 || handle == 1)
+    return 0;
+  auto reference = dl_handle_refs_.find(handle);
+  if (dl_platform_handles_.find(handle) != dl_platform_handles_.end()) {
+    if (reference == dl_handle_refs_.end())
+      return 0;
+    if (--reference->second != 0)
+      return 0;
+    dl_handle_refs_.erase(reference);
+    dl_platform_handles_.erase(handle);
+    for (auto it = dl_handles_.begin(); it != dl_handles_.end();) {
+      it = it->second == handle ? dl_handles_.erase(it) : std::next(it);
+    }
+    return 0;
+  }
+  auto module = dl_handle_modules_.find(handle);
+  if (reference == dl_handle_refs_.end() ||
+      module == dl_handle_modules_.end()) {
+    if (error != nullptr)
+      *error = "nativevm: invalid Guest dlopen handle";
+    return 0;
+  }
+  if (--reference->second != 0)
+    return 0;
+  const uint64_t module_base = module->second;
+  const bool owned = dl_owned_modules_.erase(module_base) != 0;
+  dl_global_modules_.erase(module_base);
+  dl_handle_modules_.erase(module);
+  dl_handle_refs_.erase(reference);
+  for (auto it = dl_handles_.begin(); it != dl_handles_.end();) {
+    if (it->second == handle) {
+      it = dl_handles_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (!owned)
+    return 0;
+  auto module_image = std::find_if(
+      modules_.begin(), modules_.end(),
+      [&](const auto &candidate) { return candidate->base() == module_base; });
+  if (module_image == modules_.end())
+    return EBUSY;
+  for (uint64_t finalizer : (*module_image)->finalizers()) {
+    A64CallResult result = cpu.CallNested(finalizer, {});
+    if (!result.ok) {
+      if (error != nullptr) {
+        *error = "nativevm: Guest module finalizer failed: " + result.error;
+      }
+      return EBUSY;
+    }
+  }
+  const uint32_t generation = (*module_image)->generation();
+  if (!UnloadGuestLibrary(module_base, error))
+    return EBUSY;
+  threads_->UnregisterTlsModule(generation);
+  for (auto entry = tlsdesc_entries_.begin();
+       entry != tlsdesc_entries_.end();) {
+    if (entry->second.module_id == generation) {
+      entry = tlsdesc_entries_.erase(entry);
+    } else {
+      ++entry;
+    }
+  }
+  return 0;
+}
+
+bool NativeRuntime::UnloadGuestLibrary(uint64_t module_base,
+                                       std::string *error) {
+  auto module = std::find_if(
+      modules_.begin(), modules_.end(),
+      [&](const auto &candidate) { return candidate->base() == module_base; });
+  if (module == modules_.end()) {
+    if (error != nullptr)
+      *error = "nativevm: unload module not found";
+    return false;
+  }
+  GuestSymbol on_unload = (*module)->FindSymbol("JNI_OnUnload");
+  if (on_unload.address != 0) {
+    NativeCallResult callback =
+        CallInternal(on_unload.address, {guest_java_vm_, 0});
+    if (!callback.ok) {
+      if (error != nullptr) {
+        *error = "nativevm: JNI_OnUnload failed: " + callback.error;
+      }
+      return false;
+    }
+  }
+  const std::string &path = (*module)->guest_path();
+  const std::string &soname = (*module)->soname();
+  for (const auto &candidate : modules_) {
+    if (candidate.get() == module->get())
+      continue;
+    for (const std::string &needed : candidate->needed()) {
+      if (needed == path || (!soname.empty() && needed == soname) ||
+          PathMatchesLibrary(path, needed)) {
+        if (error != nullptr) {
+          *error = "nativevm: Guest module is still referenced by " +
+                   candidate->guest_path();
+        }
+        return false;
+      }
+    }
+  }
+  const uint32_t generation = (*module)->generation();
+  const size_t mapped_size = (*module)->mapped_size();
+  if (!address_space_.Unmap(module_base, mapped_size, error))
+    return false;
+  for (auto it = exports_.begin(); it != exports_.end();) {
+    if (it->second.module.value == generation) {
+      it = exports_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  path_strings_.erase(module_base);
+  dl_phdr_infos_.erase(module_base);
+  modules_.erase(module);
+  return true;
+}
+
+int64_t NativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
+                                        A64Cpu &cpu, std::string *error) {
+  if (callback == 0) {
+    if (error != nullptr)
+      *error = "nativevm: dl_iterate_phdr null callback";
+    return -1;
+  }
+  for (const auto &module : modules_) {
+    uint64_t info_address = dl_phdr_infos_[module->base()];
+    if (info_address == 0) {
+      const uint64_t phdr_size =
+          module->program_headers().size() * sizeof(GuestProgramHeader);
+      info_address = AllocateGuest(64 + phdr_size, 8, error);
+      if (info_address == 0)
+        return -1;
+      const uint64_t phdr_address = info_address + 64;
+      for (size_t index = 0; index < module->program_headers().size();
+           ++index) {
+        const GuestProgramHeader &source = module->program_headers()[index];
+        const uint64_t target =
+            phdr_address + index * sizeof(GuestProgramHeader);
+        if (!address_space_.WriteU32(target, source.type) ||
+            !address_space_.WriteU32(target + 4, source.flags) ||
+            !address_space_.WriteU64(target + 8, source.offset) ||
+            !address_space_.WriteU64(target + 16, source.vaddr) ||
+            !address_space_.WriteU64(target + 24, source.paddr) ||
+            !address_space_.WriteU64(target + 32, source.filesz) ||
+            !address_space_.WriteU64(target + 40, source.memsz) ||
+            !address_space_.WriteU64(target + 48, source.align)) {
+          if (error != nullptr) {
+            *error = "nativevm: dl_iterate_phdr program-header fault";
+          }
+          return -1;
+        }
+      }
+      uint64_t path = path_strings_[module->base()];
+      if (path == 0) {
+        path = AllocateGuestString(module->guest_path(), error);
+        if (path == 0)
+          return -1;
+        path_strings_[module->base()] = path;
+      }
+      if (!address_space_.WriteU64(info_address, module->base()) ||
+          !address_space_.WriteU64(info_address + 8, path) ||
+          !address_space_.WriteU64(info_address + 16, phdr_address) ||
+          !address_space_.WriteU16(
+              info_address + 24,
+              static_cast<uint16_t>(module->program_headers().size())) ||
+          !address_space_.WriteU64(info_address + 32, modules_.size()) ||
+          !address_space_.WriteU64(info_address + 40, 0) ||
+          !address_space_.WriteU64(info_address + 48, 0) ||
+          !address_space_.WriteU64(info_address + 56, 0)) {
+        if (error != nullptr) {
+          *error = "nativevm: dl_iterate_phdr info fault";
+        }
+        return -1;
+      }
+      dl_phdr_infos_[module->base()] = info_address;
+    }
+    A64CallResult called = cpu.CallNested(callback, {info_address, 64, data});
+    if (!called.ok) {
+      if (error != nullptr)
+        *error = called.error;
+      return -1;
+    }
+    if (called.value != 0) {
+      return static_cast<int64_t>(called.value);
+    }
+  }
+  return static_cast<int64_t>(modules_.size());
+}
+
+NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
+                                     const std::string &guest_path,
+                                     bool run_initializers,
+                                     bool exported_initializers_only,
+                                     bool allow_unresolved_symbols) {
+  NativeLoadResult result;
+  std::string error;
+  if (next_module_generation_ == 0) {
+    result.error = "nativevm: module generation exhausted";
+    return result;
+  }
+  const uint32_t generation = next_module_generation_;
+#if defined(__ANDROID__)
+  if (external_symbols_.find("_ctype_") == external_symbols_.end()) {
+    constexpr size_t kCTypeTableSize = 384;
+    const uint64_t table = AllocateGuest(kCTypeTableSize + 8, 8, &error);
+    if (table == 0 ||
+        !address_space_.Write(table, _ctype_ - 128, kCTypeTableSize)) {
+      if (table != 0)
+        ReleaseGuestAllocation(table);
+      result.error = "nativevm: cannot initialize Guest _ctype_";
+      return result;
+    }
+    const uint64_t pointer = table + kCTypeTableSize;
+    if (!address_space_.WriteU64(pointer, table + 128)) {
+      ReleaseGuestAllocation(table);
+      result.error = "nativevm: cannot publish Guest _ctype_";
+      return result;
+    }
+    external_symbols_["_ctype_"] = pointer;
+  }
+#endif
+  if (external_symbols_.find("__stack_chk_guard") == external_symbols_.end()) {
+    const uint64_t guard_address = AllocateGuest(8, 8, &error);
+    if (guard_address == 0) {
+      result.error = "nativevm: cannot allocate __stack_chk_guard: " + error;
+      return result;
+    }
+    std::random_device entropy;
+    const uint64_t guard = (static_cast<uint64_t>(entropy()) << 32) ^ entropy();
+    if (guard == 0 || !address_space_.WriteU64(guard_address, guard)) {
+      ReleaseGuestAllocation(guard_address);
+      result.error = "nativevm: cannot initialize __stack_chk_guard";
+      return result;
+    }
+    external_symbols_["__stack_chk_guard"] = guard_address;
+  }
+  std::map<std::string, uint64_t> external = external_symbols_;
+  std::set<std::string> external_ifuncs;
+  for (const auto &entry : exports_) {
+    external[entry.first] = entry.second.address;
+    if (entry.second.is_ifunc)
+      external_ifuncs.insert(entry.first);
+  }
+  std::unique_ptr<ElfImage> image = ElfImage::Load(
+      address_space_, elf, guest_path, external, generation, &error,
+      external_ifuncs,
+      [this](uint64_t size, uint64_t alignment) {
+        return threads_->ReserveTlsOffset(size, alignment);
+      },
+      allow_unresolved_symbols);
+  if (image == nullptr) {
+    result.error = std::move(error);
+    return result;
+  }
+  if (!EnsureMainThread(&error)) {
+    result.error = std::move(error);
+    return result;
+  }
+  if (image->tls_segment().memsz != 0 &&
+      !threads_->RegisterTlsModule(
+          image->generation(), image->tls_offset(),
+          image->load_bias() + image->tls_segment().vaddr,
+          image->tls_segment().filesz, image->tls_segment().memsz, &error)) {
+    result.error = std::move(error);
+    return result;
+  }
+  if (!ResolveIfuncs(*image, &error)) {
+    result.error = std::move(error);
+    return result;
+  }
+  if (!ResolveTlsdesc(*image, &error)) {
+    result.error = std::move(error);
+    return result;
+  }
+  result.module_base = image->base();
+  result.module_generation = image->generation();
+  if (run_initializers) {
+    std::vector<uint64_t> exported_addresses;
+    if (exported_initializers_only) {
+      for (const auto &symbol : image->symbols()) {
+        exported_addresses.push_back(symbol.second.address);
+      }
+    }
+    for (uint64_t initializer : image->initializers()) {
+      if (exported_initializers_only &&
+          std::find(exported_addresses.begin(), exported_addresses.end(),
+                    initializer) == exported_addresses.end()) {
+        continue;
+      }
+      NativeCallResult init = CallInternal(initializer, {});
+      result.initializer_steps += init.steps;
+      if (!init.ok) {
+        result.error = "nativevm: initializer failed: " + init.error;
+        return result;
+      }
+    }
+  }
+  for (const auto &symbol : image->symbols()) {
+    exports_[symbol.first] = symbol.second;
+  }
+  dl_global_modules_.insert(image->base());
+  modules_.push_back(std::move(image));
+  next_module_generation_ =
+      generation == std::numeric_limits<uint32_t>::max() ? 0 : generation + 1;
+  result.ok = true;
+  return result;
+}
+
+NativeLoadResult NativeRuntime::LoadWithDependencies(
+    const std::vector<uint8_t> &elf, const std::string &guest_path,
+    GuestLibraryResolver resolver, bool run_initializers) {
+  NativeLoadResult result;
+  if (!resolver) {
+    result.error = "nativevm: null Guest dependency resolver";
+    return result;
+  }
+  std::map<std::string, int> discovery_states;
+  std::map<std::string, std::vector<uint8_t>> graph;
+  std::vector<std::string> load_order;
+  std::set<std::string> dependencies;
+  std::vector<std::string> chain;
+  auto find_loaded = [&](const std::string &name) {
+    return std::find_if(
+        modules_.begin(), modules_.end(), [&](const auto &module) {
+          return PathMatchesLibrary(module->guest_path(), name) ||
+                 module->soname() == name;
+        });
+  };
+  std::function<bool(const std::string &, const std::vector<uint8_t> &,
+                     std::string *)>
+      discover_node;
+  discover_node = [&](const std::string &path,
+                      const std::vector<uint8_t> &bytes, std::string *error) {
+    if (chain.size() >= 64) {
+      *error = "nativevm: Guest dependency depth exceeds 64 at " + path;
+      return false;
+    }
+    const auto state = discovery_states.find(path);
+    if (state != discovery_states.end() && state->second >= 1)
+      return true;
+    discovery_states[path] = 1;
+    chain.push_back(path);
+    std::vector<std::string> needed;
+    std::string dependency_error;
+    if (!ElfImage::ReadDependencies(bytes, &needed, &dependency_error)) {
+      chain.pop_back();
+      *error = "nativevm: cannot inspect dependencies for " + path + ": " +
+               dependency_error;
+      return false;
+    }
+    for (const std::string &dependency : needed) {
+      dependencies.insert(dependency);
+      if (IsPlatformLibraryDependency(dependency) ||
+          find_loaded(dependency) != modules_.end()) {
+        continue;
+      }
+      const auto dependency_state = discovery_states.find(dependency);
+      if (dependency_state != discovery_states.end() &&
+          dependency_state->second >= 1) {
+        continue;
+      }
+      std::vector<uint8_t> dependency_bytes;
+      if (!resolver(dependency, &dependency_bytes, &dependency_error) ||
+          dependency_bytes.empty()) {
+        chain.pop_back();
+        *error = "nativevm: missing DT_NEEDED " + dependency + " required by " +
+                 path +
+                 (dependency_error.empty() ? std::string()
+                                           : ": " + dependency_error);
+        return false;
+      }
+      if (!discover_node(dependency, dependency_bytes, error)) {
+        chain.pop_back();
+        *error = "nativevm: dependency chain " + path + " -> " + dependency +
+                 ": " + *error;
+        return false;
+      }
+    }
+    chain.pop_back();
+    discovery_states[path] = 2;
+    if (graph.find(path) == graph.end()) {
+      graph.emplace(path, bytes);
+      load_order.push_back(path);
+    }
+    return true;
+  };
+  std::string graph_error;
+  if (!discover_node(guest_path, elf, &graph_error)) {
+    result.error = std::move(graph_error);
+    return result;
+  }
+
+  std::vector<ElfImage *> loaded_images;
+  for (const std::string &path : load_order) {
+    const auto existing = find_loaded(path);
+    if (existing != modules_.end()) {
+      loaded_images.push_back(existing->get());
+      continue;
+    }
+    NativeLoadResult image_result = Load(graph[path], path, false, false, true);
+    if (!image_result.ok) {
+      result.error =
+          "nativevm: load of " + path + " failed: " + image_result.error;
+      return result;
+    }
+    const auto loaded = find_loaded(path);
+    if (loaded == modules_.end()) {
+      result.error =
+          "nativevm: loaded image missing from module graph: " + path;
+      return result;
+    }
+    loaded_images.push_back(loaded->get());
+  }
+
+  std::map<std::string, uint64_t> relocation_symbols = external_symbols_;
+  for (const auto &entry : exports_) {
+    relocation_symbols[entry.first] = entry.second.address;
+  }
+  for (ElfImage *image : loaded_images) {
+    std::string relocation_error;
+    if (!image->ResolvePendingRelocations(address_space_, relocation_symbols,
+                                          &relocation_error)) {
+      result.error = "nativevm: cyclic relocation failed for " +
+                     image->guest_path() + ": " + relocation_error;
+      return result;
+    }
+  }
+
+  if (run_initializers) {
+    for (ElfImage *image : loaded_images) {
+      for (uint64_t initializer : image->initializers()) {
+        NativeCallResult init = CallInternal(initializer, {});
+        result.initializer_steps += init.steps;
+        if (!init.ok) {
+          result.error = "nativevm: initializer failed in " +
+                         image->guest_path() + ": " + init.error;
+          return result;
+        }
+      }
+    }
+  }
+
+  const auto root = find_loaded(guest_path);
+  if (root == modules_.end()) {
+    result.error =
+        "nativevm: root module missing after dependency load: " + guest_path;
+    return result;
+  }
+  result.module_base = (*root)->base();
+  result.module_generation = (*root)->generation();
+  result.dependencies.assign(dependencies.begin(), dependencies.end());
+  result.ok = true;
+  return result;
+}
+
+bool NativeRuntime::EnsureMainThread(std::string *error) {
+  if (main_thread_ != nullptr)
+    return true;
+  main_thread_ = threads_->CreateMain(error);
+  return main_thread_ != nullptr;
+}
+
+NativeCallResult
+NativeRuntime::CallInternal(uint64_t address,
+                            const std::vector<uint64_t> &arguments) {
+  GuestThread *current = threads_->Current();
+  if (current == nullptr)
+    return CallAddress(address, arguments);
+  A64CallResult run = current->cpu().CallNested(address, arguments);
+  NativeCallResult result;
+  result.ok = run.ok;
+  result.value = run.value;
+  result.steps = run.steps;
+  result.first_pc = run.first_pc;
+  result.last_pc = run.last_pc;
+  result.error = std::move(run.error);
+  result.termination = run.termination;
+  return result;
+}
+
+bool NativeRuntime::ResolveTlsdesc(ElfImage &image, std::string *error) {
+  if (image.tlsdesc_relocations().empty())
+    return true;
+  auto resolver = external_symbols_.find("__tlsdesc_resolve");
+  if (resolver == external_symbols_.end()) {
+    if (error != nullptr)
+      *error = "nativevm: TLSDESC resolver unavailable";
+    return false;
+  }
+  for (const GuestTlsdescRelocation &relocation : image.tlsdesc_relocations()) {
+    if (!address_space_.WriteU64(relocation.target, resolver->second) ||
+        !address_space_.WriteU64(relocation.target + 8, 0)) {
+      if (error != nullptr)
+        *error = "nativevm: invalid TLSDESC target";
+      return false;
+    }
+    tlsdesc_entries_[relocation.target] = relocation;
+  }
+  return true;
+}
+
+bool NativeRuntime::ResolveIfuncs(ElfImage &image, std::string *error) {
+  for (const GuestIfuncRelocation &relocation : image.ifunc_relocations()) {
+    NativeCallResult resolver = CallInternal(relocation.resolver, {});
+    if (!resolver.ok) {
+      if (error != nullptr) {
+        *error = "nativevm: IFUNC resolver failed: " + resolver.error;
+      }
+      return false;
+    }
+    if (!address_space_.WriteU64(relocation.target, resolver.value)) {
+      if (error != nullptr) {
+        *error = "nativevm: IFUNC target outside image";
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace dexvm::nativevm

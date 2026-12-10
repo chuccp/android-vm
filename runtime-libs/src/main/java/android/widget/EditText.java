@@ -9,7 +9,9 @@ import android.text.SpannableStringBuilder;
 public class EditText extends TextView {
     public EditText(Context context) {
         super(context);
-        VmWidgets.initEditText(this);
+        setFocusable(true);
+        setTextSize(16.0f);
+        setPadding(8, 8, 8, 8);
     }
 
     public EditText(Context context, AttributeSet attrs) {

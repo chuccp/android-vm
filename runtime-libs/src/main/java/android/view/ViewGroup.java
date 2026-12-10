@@ -1,0 +1,872 @@
+package android.view;
+
+import android.animation.LayoutTransition;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Rect;
+import android.os.Bundle;
+import android.util.AttributeSet;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.animation.LayoutAnimationController;
+import android.view.animation.Transformation;
+
+import java.util.ArrayList;
+
+/**
+ * Guest-owned implementation of Android's ViewGroup.
+ *
+ * <p>The child array and parent links retain the names consumed by the VM
+ * snapshot and touch walkers. Child callbacks, layout-parameter coercion,
+ * measurement helpers and traversal happen in guest Java.
+ */
+public abstract class ViewGroup extends View implements ViewParent, ViewManager {
+    public static final int FOCUS_BEFORE_DESCENDANTS = 0x00020000;
+    public static final int FOCUS_AFTER_DESCENDANTS = 0x00040000;
+    public static final int FOCUS_BLOCK_DESCENDANTS = 0x00060000;
+
+    public static final int LAYOUT_MODE_UNDEFINED = 0;
+    public static final int LAYOUT_MODE_CLIP_BOUNDS = 1;
+    public static final int LAYOUT_MODE_OPTICAL_BOUNDS = 2;
+
+    public static final int PERSISTENT_NO_CACHE = 0x00000000;
+    public static final int PERSISTENT_ANIMATION_CACHE = 0x00000001;
+    public static final int PERSISTENT_SCROLLING_CACHE = 0x00000002;
+    public static final int PERSISTENT_ALL_CACHES = 0x00000003;
+
+    public static final int CLIP_TO_PADDING_MASK = 0;
+
+    protected View[] mChildren = new View[0];
+
+    private int mGroupFlags;
+    private boolean mClipChildren = true;
+    private boolean mClipToPadding = true;
+    private boolean mAddStatesFromChildren;
+    private boolean mChildrenDrawingOrderEnabled;
+    private boolean mAlwaysDrawnWithCacheEnabled = true;
+    private boolean mAnimationCacheEnabled = true;
+    private boolean mTransitionGroup;
+    private boolean mKeyboardNavigationCluster;
+    private boolean mTouchscreenBlocksFocus;
+    private boolean mStaticTransformationsEnabled;
+    private boolean mTransitioning;
+    private boolean mSplitMotionEvents;
+    private int mPersistentDrawingCache = PERSISTENT_SCROLLING_CACHE;
+    private int mLayoutMode = LAYOUT_MODE_UNDEFINED;
+    private int mDescendantFocusability = FOCUS_BEFORE_DESCENDANTS;
+    private int mGroupFlagsTextDirection = TEXT_DIRECTION_INHERIT;
+    private OnHierarchyChangeListener mOnHierarchyChangeListener;
+    private LayoutAnimationController mLayoutAnimationController;
+    private LayoutTransition mLayoutTransition;
+    private View mFocusedChild;
+    private final ArrayList<View> mDisappearingChildren = new ArrayList<>();
+
+    public ViewGroup(Context context) {
+        super(context);
+        mClipChildren = true;
+        mClipToPadding = true;
+    }
+
+    public ViewGroup(Context context, AttributeSet attrs) {
+        this(context);
+    }
+
+    public ViewGroup(Context context, AttributeSet attrs, int defStyleAttr) {
+        this(context);
+    }
+
+    public ViewGroup(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+        this(context);
+    }
+
+    public void addView(View child) {
+        addView(child, -1);
+    }
+
+    public void addView(View child, int index) {
+        if (child == null) throw new IllegalArgumentException("Cannot add a null child view");
+        LayoutParams params = child.getLayoutParams();
+        if (params == null) {
+            params = generateDefaultLayoutParams();
+            if (params == null) {
+                throw new IllegalArgumentException(
+                        "generateDefaultLayoutParams() cannot return null");
+            }
+        }
+        addView(child, index, params);
+    }
+
+    public void addView(View child, int width, int height) {
+        LayoutParams params = new LayoutParams(width, height);
+        addView(child, -1, params);
+    }
+
+    @Override
+    public void addView(View child, LayoutParams params) {
+        addView(child, -1, params);
+    }
+
+    public void addView(View child, int index, LayoutParams params) {
+        if (child == null) throw new IllegalArgumentException("Cannot add a null child view");
+        if (params == null) {
+            params = child.getLayoutParams() != null
+                    ? child.getLayoutParams() : generateDefaultLayoutParams();
+        }
+        addViewInner(child, index, params);
+    }
+
+    private void addViewInner(View child, int index, LayoutParams params) {
+        if (child.getParent() != null) {
+            if (child.getParent() == this) {
+                throw new IllegalStateException("The specified child already has a parent. "
+                        + "You must call removeView() on the child's parent first.");
+            }
+            throw new IllegalStateException("The specified child already has a parent.");
+        }
+        if (!checkLayoutParams(params)) params = generateLayoutParams(params);
+        child.mLayoutParams = params;
+        child.mParent = this;
+        int count = mChildren.length;
+        if (index < 0 || index > count) index = count;
+        View[] children = new View[count + 1];
+        System.arraycopy(mChildren, 0, children, 0, index);
+        children[index] = child;
+        System.arraycopy(mChildren, index, children, index + 1, count - index);
+        mChildren = children;
+        onViewAdded(child);
+        if (mOnHierarchyChangeListener != null) {
+            mOnHierarchyChangeListener.onChildViewAdded(this, child);
+        }
+        if (isAttachedToWindow()) child.dispatchAttachedToWindow();
+        requestLayout();
+        invalidate();
+    }
+
+    @Override
+    public void updateViewLayout(View view, LayoutParams params) {
+        if (view == null || params == null) {
+            throw new IllegalArgumentException("view and params must not be null");
+        }
+        if (view.getParent() != this) {
+            throw new IllegalArgumentException("Given view is not a child of this ViewGroup");
+        }
+        if (!checkLayoutParams(params)) params = generateLayoutParams(params);
+        view.mLayoutParams = params;
+        requestLayout();
+        invalidate();
+    }
+
+    @Override
+    public void removeView(View view) {
+        int index = indexOfChild(view);
+        if (index >= 0) removeViewAt(index);
+    }
+
+    public void removeViewInLayout(View view) {
+        removeView(view);
+    }
+
+    public void removeViewsInLayout(int start, int count) {
+        removeViews(start, count);
+    }
+
+    public void removeViewAt(int index) {
+        if (index < 0 || index >= mChildren.length) return;
+        View child = mChildren[index];
+        removeFromArray(index, 1);
+        child.mParent = null;
+        child.dispatchDetachedFromWindow();
+        if (mFocusedChild == child) mFocusedChild = null;
+        onViewRemoved(child);
+        if (mOnHierarchyChangeListener != null) {
+            mOnHierarchyChangeListener.onChildViewRemoved(this, child);
+        }
+        requestLayout();
+        invalidate();
+    }
+
+    public void removeViews(int start, int count) {
+        if (start < 0 || count <= 0) return;
+        for (int i = start + count - 1; i >= start; i--) removeViewAt(i);
+    }
+
+    public void removeAllViews() {
+        removeAllViewsInLayout();
+    }
+
+    public void removeAllViewsInLayout() {
+        for (int i = mChildren.length - 1; i >= 0; i--) removeViewAt(i);
+        mChildren = new View[0];
+        mFocusedChild = null;
+    }
+
+    private void removeFromArray(int start, int count) {
+        View[] children = new View[mChildren.length - count];
+        System.arraycopy(mChildren, 0, children, 0, start);
+        System.arraycopy(mChildren, start + count, children, start,
+                mChildren.length - start - count);
+        mChildren = children;
+    }
+
+    public void bringChildToFront(View child) {
+        int index = indexOfChild(child);
+        if (index < 0 || index == mChildren.length - 1) return;
+        removeFromArray(index, 1);
+        View[] children = new View[mChildren.length + 1];
+        System.arraycopy(mChildren, 0, children, 0, mChildren.length);
+        children[children.length - 1] = child;
+        mChildren = children;
+        invalidate();
+    }
+
+    public int getChildCount() {
+        return mChildren.length;
+    }
+
+    public View getChildAt(int index) {
+        return index >= 0 && index < mChildren.length ? mChildren[index] : null;
+    }
+
+    public int indexOfChild(View child) {
+        for (int i = 0; i < mChildren.length; i++) {
+            if (mChildren[i] == child) return i;
+        }
+        return -1;
+    }
+
+    public void onViewAdded(View child) {
+    }
+
+    public void onViewRemoved(View child) {
+    }
+
+    @Override
+    public View findViewById(int id) {
+        if (id == NO_ID) return null;
+        if (getId() == id) return this;
+        for (View child : mChildren) {
+            View found = child.findViewById(id);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    @Override
+    public <T extends View> T findViewWithTag(Object tag) {
+        if (getTag() == tag) return (T) this;
+        for (View child : mChildren) {
+            T found = child.findViewWithTag(tag);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    public void setOnHierarchyChangeListener(OnHierarchyChangeListener listener) {
+        mOnHierarchyChangeListener = listener;
+    }
+
+    public boolean getClipChildren() { return mClipChildren; }
+    public void setClipChildren(boolean clipChildren) { mClipChildren = clipChildren; invalidate(); }
+    public boolean getClipToPadding() { return mClipToPadding; }
+    public void setClipToPadding(boolean clipToPadding) { mClipToPadding = clipToPadding; invalidate(); }
+    public boolean addStatesFromChildren() { return mAddStatesFromChildren; }
+    public void setAddStatesFromChildren(boolean addsStates) { mAddStatesFromChildren = addsStates; }
+    public boolean isChildrenDrawingOrderEnabled() { return mChildrenDrawingOrderEnabled; }
+    public void setChildrenDrawingOrderEnabled(boolean enabled) { mChildrenDrawingOrderEnabled = enabled; }
+    public boolean isAlwaysDrawnWithCacheEnabled() { return mAlwaysDrawnWithCacheEnabled; }
+    public void setAlwaysDrawnWithCacheEnabled(boolean always) { mAlwaysDrawnWithCacheEnabled = always; }
+    public boolean isAnimationCacheEnabled() { return mAnimationCacheEnabled; }
+    public void setAnimationCacheEnabled(boolean enabled) { mAnimationCacheEnabled = enabled; }
+    public int getPersistentDrawingCache() { return mPersistentDrawingCache; }
+    public void setPersistentDrawingCache(int drawingCacheToKeep) { mPersistentDrawingCache = drawingCacheToKeep; }
+    public int getLayoutMode() { return mLayoutMode; }
+    public void setLayoutMode(int layoutMode) { mLayoutMode = layoutMode; requestLayout(); }
+    public boolean isTransitionGroup() { return mTransitionGroup; }
+    public void setTransitionGroup(boolean isTransitionGroup) { mTransitionGroup = isTransitionGroup; }
+    public boolean isKeyboardNavigationCluster() { return mKeyboardNavigationCluster; }
+    public void setKeyboardNavigationCluster(boolean cluster) { mKeyboardNavigationCluster = cluster; }
+    public boolean getTouchscreenBlocksFocus() { return mTouchscreenBlocksFocus; }
+    public void setTouchscreenBlocksFocus(boolean touchscreenBlocksFocus) { mTouchscreenBlocksFocus = touchscreenBlocksFocus; }
+    public boolean isMotionEventSplittingEnabled() { return mSplitMotionEvents; }
+    @Override
+    public void setMotionEventSplittingEnabled(boolean split) { mSplitMotionEvents = split; }
+    public boolean isStaticTransformationsEnabled() { return mStaticTransformationsEnabled; }
+    public void setStaticTransformationsEnabled(boolean enabled) { mStaticTransformationsEnabled = enabled; }
+    public boolean isTransitioning() { return mTransitioning; }
+    public void setTransitioning(boolean transitioning) { mTransitioning = transitioning; }
+
+    public void setLayoutAnimation(LayoutAnimationController controller) {
+        mLayoutAnimationController = controller;
+    }
+
+    public LayoutAnimationController getLayoutAnimation() {
+        return mLayoutAnimationController;
+    }
+
+    public void startLayoutAnimation() {
+        if (mLayoutAnimationController != null) {
+            mLayoutAnimationController.start(this);
+        }
+    }
+
+    public void scheduleLayoutAnimation() {
+        startLayoutAnimation();
+    }
+
+    public void setLayoutTransition(LayoutTransition transition) {
+        mLayoutTransition = transition;
+    }
+
+    public LayoutTransition getLayoutTransition() {
+        return mLayoutTransition;
+    }
+
+    public boolean shouldDelayChildPressedState() {
+        return true;
+    }
+
+    public boolean onInterceptTouchEvent(MotionEvent ev) {
+        return false;
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (!isEnabled()) return false;
+        boolean intercepted = onInterceptTouchEvent(ev);
+        if (!intercepted) {
+            int action = ev.getActionMasked();
+            int index = ev.getActionIndex();
+            float x = ev.getX(index);
+            float y = ev.getY(index);
+            for (int i = mChildren.length - 1; i >= 0; i--) {
+                View child = mChildren[i];
+                if (child == null || child.getVisibility() != VISIBLE) continue;
+                if (x >= child.getLeft() && x < child.getRight()
+                        && y >= child.getTop() && y < child.getBottom()) {
+                    if (child.dispatchTouchEvent(ev)) return true;
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    protected void dispatchDraw(Canvas canvas) {
+        for (int i = 0; i < mChildren.length; i++) {
+            View child = mChildren[i];
+            if (child == null || child.getVisibility() != VISIBLE) continue;
+            int save = canvas.save();
+            canvas.translate(child.getLeft(), child.getTop());
+            drawChild(canvas, child, getDrawingTime());
+            canvas.restoreToCount(save);
+        }
+    }
+
+    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
+        child.draw(canvas);
+        return true;
+    }
+
+    public long getDrawingTime() {
+        return mDrawingTime;
+    }
+
+    protected int getChildDrawingOrder(int childCount, int drawingPosition) {
+        return drawingPosition;
+    }
+
+    public final int getChildDrawingOrder(int drawingPosition) {
+        return getChildDrawingOrder(getChildCount(), drawingPosition);
+    }
+
+    public void setChildrenDrawingCacheEnabled(boolean enabled) {
+    }
+
+    protected void dispatchSetPressed(boolean pressed) {
+        for (View child : mChildren) {
+            if (child != null) child.setPressed(pressed);
+        }
+    }
+
+    @Override
+    public void setSelected(boolean selected) {
+        super.setSelected(selected);
+        for (View child : mChildren) {
+            if (child != null) child.setSelected(selected);
+        }
+    }
+
+    @Override
+    public void setActivated(boolean activated) {
+        super.setActivated(activated);
+        for (View child : mChildren) {
+            if (child != null) child.setActivated(activated);
+        }
+    }
+
+    public void requestDisallowInterceptTouchEvent(boolean disallowIntercept) {
+        if (mParent != null) mParent.requestDisallowInterceptTouchEvent(disallowIntercept);
+    }
+
+    public void requestChildFocus(View child, View focused) {
+        mFocusedChild = focused;
+        if (mParent != null) mParent.requestChildFocus(child, focused);
+    }
+
+    public void clearChildFocus(View child) {
+        if (mFocusedChild == child) mFocusedChild = null;
+        if (mParent != null) mParent.clearChildFocus(this);
+    }
+
+    public View getFocusedChild() {
+        return mFocusedChild;
+    }
+
+    @Override
+    public boolean hasFocus() {
+        return mFocusedChild != null || super.hasFocus();
+    }
+
+    public boolean hasFocusable() {
+        if (getVisibility() != VISIBLE || !isEnabled()) return false;
+        if (isFocusable()) return true;
+        int count = getChildCount();
+        for (int i = 0; i < count; i++) {
+            if (getChildAt(i).hasFocusable()) return true;
+        }
+        return false;
+    }
+
+    public void setDescendantFocusability(int focusability) {
+        if (focusability != FOCUS_BEFORE_DESCENDANTS
+                && focusability != FOCUS_AFTER_DESCENDANTS
+                && focusability != FOCUS_BLOCK_DESCENDANTS) {
+            throw new IllegalArgumentException("Invalid descendant focusability");
+        }
+        mDescendantFocusability = focusability;
+    }
+
+    public int getDescendantFocusability() {
+        return mDescendantFocusability;
+    }
+
+    public void focusableViewAvailable(View v) {
+        if (mParent != null) mParent.focusableViewAvailable(v);
+    }
+
+    @Override
+    public void requestTransparentRegion(View child) {
+        if (mParent != null) mParent.requestTransparentRegion(child);
+    }
+
+    @Override
+    public void invalidateChild(View child, Rect dirty) {
+        invalidate();
+        if (mParent != null) mParent.invalidateChild(child, dirty);
+    }
+
+    @Override
+    public ViewParent invalidateChildInParent(int[] location, Rect dirty) {
+        invalidate();
+        return mParent;
+    }
+
+    @Override
+    public void requestLayout() {
+        super.requestLayout();
+        if (mParent != null) mParent.requestLayout();
+    }
+
+    @Override
+    public void recomputeViewAttributes(View child) {
+        if (mParent != null) mParent.recomputeViewAttributes(this);
+    }
+
+    @Override
+    public boolean showContextMenuForChild(View originalView) {
+        return mParent != null && mParent.showContextMenuForChild(originalView);
+    }
+
+    @Override
+    public void createContextMenu(ContextMenu menu) {
+    }
+
+    @Override
+    public void childDrawableStateChanged(View child) {
+        if (mParent != null) mParent.childDrawableStateChanged(child);
+    }
+
+    public boolean onRequestSendAccessibilityEvent(View child, AccessibilityEvent event) {
+        if (getAccessibilityDelegate() != null) {
+            return getAccessibilityDelegate().onRequestSendAccessibilityEvent(this, child, event);
+        }
+        return true;
+    }
+
+    public int getDescendantFocusabilityCompat() {
+        return mDescendantFocusability;
+    }
+
+    public static int getChildMeasureSpec(int spec, int padding, int childDimension) {
+        int specMode = MeasureSpec.getMode(spec);
+        int specSize = MeasureSpec.getSize(spec);
+        int size = Math.max(0, specSize - padding);
+        int resultSize = 0;
+        int resultMode;
+        if (childDimension >= 0) {
+            resultSize = childDimension;
+            resultMode = MeasureSpec.EXACTLY;
+        } else if (childDimension == LayoutParams.MATCH_PARENT) {
+            if (specMode == MeasureSpec.EXACTLY || specMode == MeasureSpec.AT_MOST) {
+                resultSize = size;
+                resultMode = MeasureSpec.EXACTLY;
+            } else {
+                resultSize = 0;
+                resultMode = MeasureSpec.UNSPECIFIED;
+            }
+        } else if (childDimension == LayoutParams.WRAP_CONTENT) {
+            if (specMode == MeasureSpec.AT_MOST) {
+                resultSize = size;
+                resultMode = MeasureSpec.AT_MOST;
+            } else if (specMode == MeasureSpec.EXACTLY) {
+                resultSize = size;
+                resultMode = MeasureSpec.AT_MOST;
+            } else {
+                resultSize = 0;
+                resultMode = MeasureSpec.UNSPECIFIED;
+            }
+        } else {
+            resultSize = 0;
+            resultMode = MeasureSpec.UNSPECIFIED;
+        }
+        return MeasureSpec.makeMeasureSpec(resultSize, resultMode);
+    }
+
+    public void measureChild(View child, int parentWidthMeasureSpec,
+                             int parentHeightMeasureSpec) {
+        LayoutParams lp = child.getLayoutParams();
+        int childWidthMeasureSpec = getChildMeasureSpec(parentWidthMeasureSpec,
+                getPaddingLeft() + getPaddingRight(), lp.width);
+        int childHeightMeasureSpec = getChildMeasureSpec(parentHeightMeasureSpec,
+                getPaddingTop() + getPaddingBottom(), lp.height);
+        child.measure(childWidthMeasureSpec, childHeightMeasureSpec);
+    }
+
+    public void measureChildWithMargins(View child, int parentWidthMeasureSpec, int widthUsed,
+                                        int parentHeightMeasureSpec, int heightUsed) {
+        MarginLayoutParams lp = (MarginLayoutParams) child.getLayoutParams();
+        int childWidthMeasureSpec = getChildMeasureSpec(parentWidthMeasureSpec,
+                getPaddingLeft() + getPaddingRight() + lp.leftMargin + lp.rightMargin + widthUsed,
+                lp.width);
+        int childHeightMeasureSpec = getChildMeasureSpec(parentHeightMeasureSpec,
+                getPaddingTop() + getPaddingBottom() + lp.topMargin + lp.bottomMargin + heightUsed,
+                lp.height);
+        child.measure(childWidthMeasureSpec, childHeightMeasureSpec);
+    }
+
+    public LayoutParams generateLayoutParams(AttributeSet attrs) {
+        return new LayoutParams(getContext(), attrs);
+    }
+
+    protected LayoutParams generateLayoutParams(LayoutParams p) {
+        return p;
+    }
+
+    protected LayoutParams generateDefaultLayoutParams() {
+        return new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+    }
+
+    protected boolean checkLayoutParams(LayoutParams p) {
+        return p != null;
+    }
+
+    public boolean getChildVisibleRect(View child, Rect r, android.graphics.Point offset) {
+        if (r == null) return false;
+        r.offset(child.getLeft() - getScrollX(), child.getTop() - getScrollY());
+        return r.intersect(0, 0, getWidth(), getHeight());
+    }
+
+    public void setStaticTransformationsEnabledForChild(View child, boolean enabled) {
+    }
+
+    protected boolean getChildStaticTransformation(View child, Transformation t) {
+        return false;
+    }
+
+    void onChildVisibilityChanged(View child, int visibility) {
+        requestLayout();
+        invalidate();
+    }
+
+    public void offsetDescendantRectToMyCoords(View descendant, Rect rect) {
+        if (descendant == null || rect == null) return;
+        offsetRectBetweenParentAndChild(descendant, rect, true, false);
+    }
+
+    public void offsetRectIntoDescendantCoords(View descendant, Rect rect) {
+        if (descendant == null || rect == null) return;
+        offsetRectBetweenParentAndChild(descendant, rect, false, false);
+    }
+
+    private void offsetRectBetweenParentAndChild(View descendant, Rect rect,
+                                                 boolean offsetFromChildToParent,
+                                                 boolean clipToBounds) {
+        View current = descendant;
+        while (current != null && current != this) {
+            if (offsetFromChildToParent) {
+                rect.offset(current.getLeft() - current.getScrollX(),
+                        current.getTop() - current.getScrollY());
+            } else {
+                rect.offset(current.getScrollX() - current.getLeft(),
+                        current.getScrollY() - current.getTop());
+            }
+            current = current.getParent() instanceof View ? (View) current.getParent() : null;
+        }
+    }
+
+    @Override
+    public boolean showContextMenuForChild(View originalView, float x, float y) {
+        return mParent != null && mParent.showContextMenuForChild(originalView, x, y);
+    }
+
+    @Override
+    public ActionMode startActionModeForChild(View child, ActionMode.Callback callback) {
+        return mParent == null ? null : mParent.startActionModeForChild(child, callback);
+    }
+
+    @Override
+    public ActionMode startActionModeForChild(View child, ActionMode.Callback callback,
+                                              int type) {
+        return mParent == null ? null
+                : mParent.startActionModeForChild(child, callback, type);
+    }
+
+    @Override
+    public View focusSearch(View focused, int direction) {
+        return mParent == null ? null : mParent.focusSearch(focused, direction);
+    }
+
+    @Override
+    public View keyboardNavigationClusterSearch(View currentCluster, int direction) {
+        return mParent == null ? null
+                : mParent.keyboardNavigationClusterSearch(currentCluster, direction);
+    }
+
+    @Override
+    public void childHasTransientStateChanged(View child, boolean childHasTransientState) {
+        if (mParent != null) {
+            mParent.childHasTransientStateChanged(child, childHasTransientState);
+        }
+    }
+
+    @Override
+    public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
+        if (mParent != null) {
+            mParent.notifySubtreeAccessibilityStateChanged(child, source, changeType);
+        }
+    }
+
+    @Override
+    public boolean requestSendAccessibilityEvent(View child, AccessibilityEvent event) {
+        return mParent != null && mParent.requestSendAccessibilityEvent(child, event);
+    }
+
+    @Override
+    public boolean requestChildRectangleOnScreen(View child, Rect rectangle,
+                                                 boolean immediate) {
+        return mParent != null
+                && mParent.requestChildRectangleOnScreen(child, rectangle, immediate);
+    }
+
+    @Override
+    public boolean requestChildRectangleOnScreen(View child, Rect rectangle,
+                                                 boolean immediate, int persistent) {
+        return mParent != null
+                && mParent.requestChildRectangleOnScreen(child, rectangle, immediate, persistent);
+    }
+
+    @Override
+    public void requestFitSystemWindows() {
+        if (mParent != null) mParent.requestFitSystemWindows();
+    }
+
+    @Override
+    public boolean onStartNestedScroll(View child, View target, int nestedScrollAxes) {
+        return mParent != null
+                && mParent.onStartNestedScroll(child, target, nestedScrollAxes);
+    }
+
+    @Override
+    public void onNestedScrollAccepted(View child, View target, int nestedScrollAxes) {
+        if (mParent != null) mParent.onNestedScrollAccepted(child, target, nestedScrollAxes);
+    }
+
+    @Override
+    public void onStopNestedScroll(View target) {
+        if (mParent != null) mParent.onStopNestedScroll(target);
+    }
+
+    @Override
+    public void onNestedScroll(View target, int dxConsumed, int dyConsumed,
+                               int dxUnconsumed, int dyUnconsumed) {
+        if (mParent != null) {
+            mParent.onNestedScroll(target, dxConsumed, dyConsumed,
+                    dxUnconsumed, dyUnconsumed);
+        }
+    }
+
+    @Override
+    public void onNestedPreScroll(View target, int dx, int dy, int[] consumed) {
+        if (mParent != null) mParent.onNestedPreScroll(target, dx, dy, consumed);
+    }
+
+    @Override
+    public boolean onNestedFling(View target, float velocityX, float velocityY,
+                                 boolean consumed) {
+        return mParent != null
+                && mParent.onNestedFling(target, velocityX, velocityY, consumed);
+    }
+
+    @Override
+    public boolean onNestedPreFling(View target, float velocityX, float velocityY) {
+        return mParent != null && mParent.onNestedPreFling(target, velocityX, velocityY);
+    }
+
+    @Override
+    public boolean onNestedPrePerformAccessibilityAction(View target, int action, Bundle args) {
+        return mParent != null
+                && mParent.onNestedPrePerformAccessibilityAction(target, action, args);
+    }
+
+    @Override
+    public void onDescendantInvalidated(View child, View target) {
+        invalidate();
+        if (mParent != null) mParent.onDescendantInvalidated(child, target);
+    }
+
+    @Override
+    public CharSequence getAccessibilityClassName() {
+        return ViewGroup.class.getName();
+    }
+
+    public static class LayoutParams {
+        @Deprecated public static final int FILL_PARENT = -1;
+        public static final int MATCH_PARENT = -1;
+        public static final int WRAP_CONTENT = -2;
+
+        public int width;
+        public int height;
+
+        public LayoutParams(Context c, AttributeSet attrs) {
+            width = WRAP_CONTENT;
+            height = WRAP_CONTENT;
+        }
+
+        public LayoutParams(int width, int height) {
+            this.width = width;
+            this.height = height;
+        }
+
+        public LayoutParams(LayoutParams source) {
+            if (source != null) {
+                width = source.width;
+                height = source.height;
+            }
+        }
+
+        public void setBaseAttributes(android.content.res.TypedArray a,
+                                      int widthAttr, int heightAttr) {
+            width = a.getLayoutDimension(widthAttr, "layout_width");
+            height = a.getLayoutDimension(heightAttr, "layout_height");
+        }
+
+        public void resolveLayoutDirection(int layoutDirection) {
+        }
+    }
+
+    public static class MarginLayoutParams extends LayoutParams {
+        public static final int DEFAULT_MARGIN_RELATIVE = Integer.MIN_VALUE;
+        public int leftMargin;
+        public int topMargin;
+        public int rightMargin;
+        public int bottomMargin;
+        public int startMargin = DEFAULT_MARGIN_RELATIVE;
+        public int endMargin = DEFAULT_MARGIN_RELATIVE;
+        private int mMarginFlags;
+
+        public MarginLayoutParams(Context c, AttributeSet attrs) {
+            super(c, attrs);
+        }
+
+        public MarginLayoutParams(int width, int height) {
+            super(width, height);
+        }
+
+        public MarginLayoutParams(MarginLayoutParams source) {
+            super(source);
+            copyMarginsFrom(source);
+        }
+
+        public MarginLayoutParams(LayoutParams source) {
+            super(source);
+        }
+
+        public void setMargins(int left, int top, int right, int bottom) {
+            leftMargin = left;
+            topMargin = top;
+            rightMargin = right;
+            bottomMargin = bottom;
+            startMargin = DEFAULT_MARGIN_RELATIVE;
+            endMargin = DEFAULT_MARGIN_RELATIVE;
+        }
+
+        public void setMarginStart(int start) {
+            startMargin = start;
+            leftMargin = start;
+        }
+
+        public void setMarginEnd(int end) {
+            endMargin = end;
+            rightMargin = end;
+        }
+
+        public int getMarginStart() {
+            return startMargin != DEFAULT_MARGIN_RELATIVE ? startMargin : leftMargin;
+        }
+
+        public int getMarginEnd() {
+            return endMargin != DEFAULT_MARGIN_RELATIVE ? endMargin : rightMargin;
+        }
+
+        public boolean isMarginRelative() {
+            return startMargin != DEFAULT_MARGIN_RELATIVE
+                    || endMargin != DEFAULT_MARGIN_RELATIVE;
+        }
+
+        public void resolveLayoutDirection(int layoutDirection) {
+            if (!isMarginRelative()) return;
+            if (layoutDirection == LAYOUT_DIRECTION_RTL) {
+                leftMargin = getMarginEnd();
+                rightMargin = getMarginStart();
+            } else {
+                leftMargin = getMarginStart();
+                rightMargin = getMarginEnd();
+            }
+        }
+
+        public void copyMarginsFrom(MarginLayoutParams source) {
+            if (source == null) return;
+            leftMargin = source.leftMargin;
+            topMargin = source.topMargin;
+            rightMargin = source.rightMargin;
+            bottomMargin = source.bottomMargin;
+            startMargin = source.startMargin;
+            endMargin = source.endMargin;
+            mMarginFlags = source.mMarginFlags;
+        }
+    }
+
+    public interface OnHierarchyChangeListener {
+        void onChildViewAdded(View parent, View child);
+        void onChildViewRemoved(View parent, View child);
+    }
+}

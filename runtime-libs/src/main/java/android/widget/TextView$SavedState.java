@@ -3,9 +3,9 @@ package android.widget;
 import android.os.Parcel;
 import android.os.Parcelable;
 import android.text.TextUtils;
-import android.view.View$BaseSavedState;
+import android.view.View.BaseSavedState;
 
-public class TextView$SavedState extends View$BaseSavedState {
+public class TextView$SavedState extends BaseSavedState {
     CharSequence text;
     int selectionStart;
     int selectionEnd;

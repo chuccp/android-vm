@@ -1,0 +1,121 @@
+#include "core/framework_builtins.h"
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
+#include <cstdio>
+#include <string>
+
+#include "core/builtins_api/builtins.h"
+#include "core/builtins_api/unsafe.h"
+#include "core/framework_api/common.h"
+#include "core/framework_api/misc.h"
+#include "core/framework_api/view.h"
+#include "core/interpreter.h"
+#include "core/lib_object_factory.h"
+
+namespace dexvm::runtime {
+
+// ---- android.util.Log ----
+
+// View.postOnAnimation：主线程帧回调（AOSP Choreographer 面）。VM 单协程泵下
+// 等价 post 到主 Looper（view.post 语义；帧边界由泵点推进）。
+Value ViewPostOnAnimation(VMState &state, VObject *self, const Value *args,
+                          size_t n, bool *ok) {
+  return ViewPost(state, self, args, n, ok);
+}
+
+namespace {
+Value LogPrint(VMState &state, VObject *self, const Value *args, size_t n,
+               bool *ok, char level) {
+  (void)state;
+  (void)self;
+  *ok = true;
+  std::string tag = n >= 1 ? Mutf8Arg(args[0]) : "";
+  std::string msg = n >= 2 ? Mutf8Arg(args[1]) : "";
+  std::fprintf(stderr, "%c/%s: %s\n", level, tag.c_str(), msg.c_str());
+  std::fflush(stderr);
+#if defined(__ANDROID__)
+  // 设备诊断面：guest Log.* 同步落 logcat（stderr 在 Android app 进程被丢弃，
+  // 缺口归因需要 guest 侧日志可见）。
+  int prio = level == 'V'   ? ANDROID_LOG_VERBOSE
+             : level == 'D' ? ANDROID_LOG_DEBUG
+             : level == 'I' ? ANDROID_LOG_INFO
+             : level == 'W' ? ANDROID_LOG_WARN
+                            : ANDROID_LOG_ERROR;
+  __android_log_print(prio, tag.c_str(), "%s", msg.c_str());
+#endif
+  Value r{};
+  r.i = 0;
+  return r;
+}
+
+} // namespace
+Value LogD(VMState &s, VObject *o, const Value *a, size_t n, bool *ok) {
+  return LogPrint(s, o, a, n, ok, 'D');
+}
+Value LogI(VMState &s, VObject *o, const Value *a, size_t n, bool *ok) {
+  return LogPrint(s, o, a, n, ok, 'I');
+}
+Value LogW(VMState &s, VObject *o, const Value *a, size_t n, bool *ok) {
+  return LogPrint(s, o, a, n, ok, 'W');
+}
+Value LogE(VMState &s, VObject *o, const Value *a, size_t n, bool *ok) {
+  return LogPrint(s, o, a, n, ok, 'E');
+}
+Value LogV(VMState &s, VObject *o, const Value *a, size_t n, bool *ok) {
+  return LogPrint(s, o, a, n, ok, 'V');
+}
+
+// AOSP Log.getStackTraceString(Throwable)：printStackTrace 输出收集为字符串
+// （StringWriter + PrintWriter lib 缝，AOSP 实现形状）；null -> ""。
+Value LogGetStackTraceString(VMState &state, VObject *self, const Value *args,
+                             size_t n, bool *ok) {
+  (void)self;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    r.ref = state.linker->AllocString(u"");
+    *ok = true;
+    return r;
+  }
+  VObject *tr = reinterpret_cast<VObject *>(args[0].ref);
+  bool tok = true;
+  Value cap{};
+  cap.i = 256;
+  VObject *sw =
+      NewLibObject(state, "Ljava/io/StringWriter;", {"I"}, &cap, 1, &tok);
+  if (!tok || sw == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  Value w_arg{};
+  w_arg.ref = sw;
+  VObject *pw = NewLibObject(state, "Ljava/io/PrintWriter;",
+                             {"Ljava/io/Writer;"}, &w_arg, 1, &tok);
+  if (!tok || pw == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  Value pw_arg{};
+  pw_arg.ref = pw;
+  if (!CallVirtual(state, tr, "printStackTrace", {"Ljava/io/PrintWriter;"}, "V",
+                   &pw_arg, 1, nullptr)) {
+    *ok = false;
+    return Value{};
+  }
+  if (!CallVirtual(state, pw, "flush", {}, "V", nullptr, 0, nullptr)) {
+    *ok = false;
+    return Value{};
+  }
+  Value out{};
+  if (!CallVirtual(state, sw, "toString", {}, "Ljava/lang/String;", nullptr, 0,
+                   &out)) {
+    *ok = false;
+    return Value{};
+  }
+  *ok = true;
+  return out;
+}
+
+} // namespace dexvm::runtime

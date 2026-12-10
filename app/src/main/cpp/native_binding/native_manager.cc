@@ -33,7 +33,7 @@
 #include "native_binding/guest_native_search.h"
 #include "guest_jni/jni_env.h"
 #include "nativevm/elf_image.h"
-#include "nativevm/guest_native_runtime.h"
+#include "nativevm/native_runtime.h"
 
 #ifndef DEXVM_CALL_DIAGNOSTICS
 #define DEXVM_CALL_DIAGNOSTICS 0
@@ -909,20 +909,20 @@ bool NativeManager::LoadGuestNativeLibrary(
     }
     return library->on_load_ok;
   }
-  if (guest_vm_ == nullptr) {
+  if (native_runtime_ == nullptr) {
     nativevm::SetGuestExecutionCancellationCheck(
         &dexvm::runtime::GuestExecutionCancelled);
-    guest_vm_ = std::make_unique<nativevm::GuestNativeRuntime>();
-    guest_vm_->SetProcessIdentity(
+    native_runtime_ = std::make_unique<nativevm::NativeRuntime>();
+    native_runtime_->SetProcessIdentity(
         guest_process_package_, guest_process_data_root_, guest_process_pid_,
         guest_process_parent_pid_, guest_process_uid_,
         guest_child_pid_allocator_,
         guest_child_pid_allocator_ctx_);
     guest_runtime_ =
-        std::make_unique<GuestNativeJniRuntime>(guest_vm_.get(), env);
+        std::make_unique<GuestNativeJniRuntime>(native_runtime_.get(), env);
     if (!guest_runtime_->Initialize(error_msg)) {
       guest_runtime_.reset();
-      guest_vm_.reset();
+      native_runtime_.reset();
       return false;
     }
   }
@@ -1229,14 +1229,14 @@ bool NativeManager::UnloadNativeLibrary(JNIEnvExt* env, const std::string& path,
     if (library->path != path) continue;
 
     if (library->guest_native) {
-      if (guest_vm_ == nullptr) {
+      if (native_runtime_ == nullptr) {
         *error_msg = "nativevm: guest backend unavailable";
         return false;
       }
       VObject* old_override = env->class_loader;
       env->class_loader = library->class_loader;
       bool unloaded =
-          guest_vm_->UnloadGuestModule(library->guest_module_base, error_msg);
+          native_runtime_->UnloadGuestModule(library->guest_module_base, error_msg);
       env->class_loader = old_override;
       if (!unloaded) return false;
     } else if (library->handle != nullptr) {
