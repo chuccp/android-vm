@@ -54,7 +54,15 @@ function NavigateTo([string]$Label, [object]$Dump) {
     } catch {
     }
     try {
-        Mcp "input_tap" @{ x = 44; y = 132; duration_ms = 50 } | Out-Null
+        $toolbar = Mcp "find_ui" @{
+            text = "DexVM Gallery"
+            contains = $true
+            limit = 1
+        }
+        if ($toolbar.match_count -lt 1) {
+            throw "Scene toolbar was not found"
+        }
+        Mcp "tap_ui" @{ object_id = $toolbar.nodes[0].object_id } | Out-Null
         Start-Sleep -Milliseconds 400
     } catch {
     }

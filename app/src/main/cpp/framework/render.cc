@@ -3172,19 +3172,6 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   // android.graphics.Canvas（幂等：FindClass 命中即已建）
   if (linker->FindClass("Landroid/graphics/Canvas;") == nullptr) MakeCanvasClass(linker);
 
-  // 桥接缝覆写：setOnClickListener（framework_builtins 登记为 NoOp）->
-  // 监听器登记（点击回灌：viewId -> guest listener）。每 VM 引导调用一次；
-  // 重复调用清登记表（防跨会话悬挂，见 bridge/ui_bridge_input.h）。
-  auto override_listener = [&](std::vector<runtime::VMethod>& methods) {
-    for (auto& m : methods) {
-      if (m.name == "setOnClickListener" && m.param_types.size() == 1 &&
-          m.param_types[0] == "Landroid/view/View$OnClickListener;") {
-        m.native_fn = runtime::ToIntrinsicSlot(runtime::ViewSetOnClickListener);
-      }
-    }
-  };
-  override_listener(view->direct_methods);
-  override_listener(view->virtual_methods);
 }
 
 VObject* WrapCanvas(VMState& state, Canvas* native) {

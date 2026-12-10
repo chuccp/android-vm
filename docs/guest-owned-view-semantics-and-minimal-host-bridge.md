@@ -555,12 +555,15 @@ frame request
 AutoSize、Marquee、Drag、Accessibility、Layout/Canvas 联动，以及大量 hidden
 状态和兼容分支，而不是公开方法数量本身。
 
-主要 View/Widget 的规模对照如下。`C++` 表示当前类主体仍由 VM 内建注册：
+主要 View/Widget 的规模对照如下。`View/ViewGroup/ViewParent` 已归入
+runtime-libs，C++ 只保留窄操作桥接：
 
 | 类 | Android 37 AOSP | 当前 VM | 当前主体 |
 | --- | ---: | ---: | --- |
-| `View` | 35,256 | C++ | C++ builtin |
-| `ViewGroup` | 9,723 | C++ | C++ builtin |
+| `View` | 35,256 | 1,471 | runtime-libs |
+| `ViewGroup` | 9,723 | 872 | runtime-libs |
+| `ViewParent` | 约 150 | 60 | runtime-libs |
+| `VmViewHost` | VM seam | 97 | runtime-libs + intrinsic |
 | `ViewTreeObserver` | 1,356 | 247 | runtime-libs |
 | `LayoutInflater` | 1,247 | 91 | runtime-libs |
 | `TextView` | 16,870 | 332 | runtime-libs |
@@ -584,7 +587,8 @@ AutoSize、Marquee、Drag、Accessibility、Layout/Canvas 联动，以及大量 
 `Button/EditText/CheckBox/RadioButton` 等薄包装类本身很小，不能仅按行数判断
 完整度；其大量行为来自父类。真正的高优先级缺口是：
 
-1. `View/ViewGroup`：基础状态、事件分发、measure/layout/draw 契约。
+1. `View/ViewGroup`：基础状态和事件分发已完成迁移；继续补齐 AOSP public/protected 方法、
+   measure/layout/draw 边界和焦点/触摸回调细节。
 2. `AbsListView/ListView/GridView`：复用、滚动、选择、触摸和 adapter 生命周期。
 3. `ScrollView/HorizontalScrollView`：测量、滚动范围、fling/overscroll 和嵌套滚动。
 4. `TextView/Switch/ProgressBar/ImageView/Toolbar`：补充尚未迁移的公开 API、
@@ -627,9 +631,9 @@ View/Widget 的正式分工为：
   listener 重入规则和异常边界。
 - hidden API 不主动扩大为通用 ABI；只有实际目标代码依赖时，才通过显式兼容
   接缝支持，并配套行为测试。
-- `View/ViewGroup` 的 public/protected 方法、状态和事件分发迁入 lib；
-  `requestLayout`、`invalidate`、traversal、hit test、Scene 输出和宿主输入通过
-  bridge 接入 VM。
+- `View/ViewGroup/ViewParent` 的 public/protected 方法、状态和事件分发已迁入 lib；
+  `VmViewHost` 只承接 `requestLayout`、`invalidate`、post、焦点、点击登记、
+  insets、动画状态和宿主输入；traversal、hit test 与 Scene 输出直接消费 Guest 状态。
 
 ### 8.4 MCP
 

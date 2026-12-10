@@ -37,7 +37,7 @@
 | 模块 | 当前落位 | 主要问题 | 目标边界 | 优先级 |
 | --- | --- | --- | --- | --- |
 | XML / XmlPull | 已迁移到 lib | KXML parser/serializer、`XmlPullParser`、`XmlResourceParser`、`XmlBlock$Parser` 均由 runtime.dex 提供；core 仅解析 AXML 字节并写事件数组 | 保持当前结构 | 已完成 |
-| View / ViewGroup / Widget | Button/Switch/EditText/ProgressBar/Toast/VideoView 已迁 lib；View/ViewGroup/Container 仍 builtin | 常用 widget 层级和状态已由 runtime.dex 提供；measure/layout/focus/listener 等大面仍在 C++ | 继续迁 View/ViewGroup；core 只保留 layout/presentation seam 和协议快照 | P0 |
+| View / ViewGroup / Widget | View/ViewGroup/ViewParent 和常用 Container 已迁 lib；仅 `VmViewHost` 等窄 seam 为 builtin | 层级、状态、listener、measure/layout/draw 由 runtime.dex 提供；C++ 消费命名方法/快照，render 不覆盖 guest 方法体 | 继续补 AOSP public/protected 长尾和 hidden bridge，Core 只保留 traversal/presentation seam | 部分完成 |
 | Handler / Looper / MessageQueue | 已迁移到 lib | Message/MessageQueue/Looper/Handler/HandlerThread 的字段、池、排序、remove/has、dispatch、quit 均由 runtime.dex 实现；`framework_os.cc` 只保留线程绑定、时钟和泵步进 | 保持当前结构 | 已完成基础 |
 | Activity / Application | 已迁移到 lib | 公开 Activity/Application/ActivityThread 状态、生命周期默认实现、标题、监听器和窗口单例由 runtime.dex 提供；`VmActivity` 只承接 Window/资源布局/启动请求 | 保持当前结构 | 已完成基础 |
 | Fragment / FragmentManager / Transaction | 已迁移到 lib | 三个公开类、列表、查询、transaction 和 commit 顺序均由 runtime.dex 实现；C++ 只保留 Activity 级 manager 单例 | 保持当前结构 | 已完成基础 |
@@ -182,8 +182,8 @@ app/src/main/cpp/core/
 已完成：纯接口影子、Handler 子系统、Fragment 三件套、Activity/Application。
 剩余迁移顺序：
 
-1. View/Widget：Button/Switch 已完成；继续迁 View/ViewGroup 字段、listener 和 measure/layout；
-   UI bridge 继续消费只读快照。
+1. View/Widget：View/ViewGroup/ViewParent、Button/Switch、常用容器已完成基础迁移；
+   继续补 AOSP public/protected 长尾、焦点/触摸细节和 UI bridge 回归。
 2. Resources/Theme/TypedArray：先定义 resource 表查询 seam，再迁公开 API 和状态。
 3. Service：公开类已完成；继续把 GuestServiceRuntime 记录与绑定图拆为独立 core seam。
 4. Network DTO：已完成；后续只扩展宿主快照字段，不把网络 I/O 搬入 Java DTO。

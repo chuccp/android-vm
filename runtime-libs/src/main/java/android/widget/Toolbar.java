@@ -7,6 +7,7 @@ import android.view.Menu;
 import android.view.MenuBuilder;
 import android.view.MenuItem;
 import android.view.View;
+import android.view.VmViewHost;
 
 /**
  * 工具栏（AOSP android.widget.Toolbar 公开面；§31.7 C 档 lib——宿主物化层把
@@ -72,6 +73,7 @@ public class Toolbar extends FrameLayout {
 
     public void setNavigationOnClickListener(View.OnClickListener listener) {
         this.mNavigationClickListener = listener;
+        VmViewHost.setClickableListener(this, listener);
     }
 
     public void setNavigationIcon(int resId) {

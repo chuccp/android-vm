@@ -34,6 +34,7 @@
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
 #include "core/vm_types.h"
+#include "vm/virtual_invoke.h"
 
 namespace dexvm::runtime {
 using namespace object_access;
@@ -948,11 +949,21 @@ VObject* TryCreateViaFactory(InflateContext& ctx, VObject* parent_view, const st
 bool AddChild(InflateContext& ctx, VObject* parent, VObject* child) {
   if (parent == nullptr || child == nullptr) return false;
   if (!IsViewGroupClass(parent->klass)) return false;
-  Value args[1] = {};
+  Value args[2] = {};
   args[0].ref = child;
-  bool ok = true;
-  VGAddView(ctx.state, parent, args, 1, &ok);
-  return ok;
+  size_t count = 1;
+  if (VField* params = FindFieldInChain(child->klass, "mLayoutParams")) {
+    args[1].ref = GetRefField(child, params->offset);
+    if (args[1].ref != nullptr) count = 2;
+  }
+  Value ignored{};
+  return InvokeVirtualByName(
+      ctx.state, parent, "addView",
+      count == 2
+          ? std::vector<std::string>{"Landroid/view/View;",
+                                     "Landroid/view/ViewGroup$LayoutParams;"}
+          : std::vector<std::string>{"Landroid/view/View;"},
+      "V", args, count, &ignored);
 }
 
 // parent = attach 父容器（nullptr = 不挂载）；lp_root = 根 View 的

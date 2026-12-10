@@ -132,13 +132,13 @@
 
 | 文件 | 行数 | 当前职责 | 主要风险 |
 | --- | ---: | --- | --- |
-| `core/framework_builtins.cc` | 4,337 | 通用助手、framework 注册、Context/View/OS/GL 等类骨架 | TextView/Widget/LinearLayout/RelativeLayout/ScrollView 内建注册已迁入 runtime-libs |
+| `core/framework_builtins.cc` | 约 3,600 | 通用助手、framework 注册、Context/OS/GL 和窄 VM seam | View/ViewGroup/ViewParent、TextView/Widget/LinearLayout/RelativeLayout/ScrollView 主体已迁入 runtime-libs |
 | `nativevm/native_runtime.cc` | 1,513 | SO 生命周期、调度编排、外部符号入口 | 外部 ABI 已按 system、memory/io、pthread、platform、time、io、process 拆分 |
 | `nativevm/guest_thread.cc` | 590 | 线程创建、运行、TLS 与生命周期 | 属性、取消、同步原语已迁至独立 `thread_*.cc` |
 | `core/interpreter.cc` | 3,945 | 解释器、方法解析、异常路径、大量 opcode 语义 | 取消与 trace 状态已迁至 `interpreter_diagnostics.cc` |
 | `core/builtins_reflect.cc` | 3,680 | 反射、泛型、注解与成员镜像 | 动态代理迁至 `builtins_proxy.cc`，Class 元数据迁至 `builtins_class_metadata.cc` |
 | `core/builtins_io.cc` | 2,111 | Java IO、网络、文件、pipe 与公共 socket 辅助 | PrintStream、Inflater、RAF、NetworkInterface 和 NIO 已独立 |
-| `core/framework_view.cc` | 2,726 | View/ViewGroup 与弹层 intrinsic | 点击/焦点回灌迁至 `framework_view_bridge.cc`；TextView/Button/EditText/Switch 已归 lib |
+| `core/framework_view.cc` | 2,726 | View 宿主状态辅助与弹层 intrinsic | View/ViewGroup 公开语义已归 lib；点击/焦点回灌在 `framework_view_bridge.cc`，render 不再覆盖 guest 方法体 |
 | `nativevm/a64_cpu*.cc` | 按模块拆分 | AArch64 state、解释执行、SIMD、memory、JIT 和 fault trampoline | 核心分发限制在 1,000 行内，JIT/FP/atomic 独立模块 |
 | `framework/render.cc` | 3,514 | 测量、布局、遍历、Canvas、字面渲染、诊断 dump | 通过手写前置声明穿透 `core/` 内部符号 |
 | `jni/runtime_contract.cpp` | 1,206 | JNI 注册、会话、宿主桥、TLS、字体、输入队列、测试编排 | 加上两个 `.inc` 后单编译单元约 4,990 行 |
@@ -169,7 +169,7 @@ native 与截图验证，最终结果见 §14。
 
 - 会话状态手工复位；
 - Context、Application、Provider、ContentResolver、Resources、Theme；
-- View、ViewGroup、Widget、Toolbar、Toast；
+- View/ViewGroup 窄桥接、Widget 宿主 seam、Toolbar 点击回灌、Toast；
 - Message、Looper、Handler、Process、SystemClock、Os；
 - EGL/GLES 常量；
 - Fragment 和 Network 注册分派；

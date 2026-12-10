@@ -29,7 +29,8 @@ public class DrawerLayout extends FrameLayout {
     public static final int STATE_SETTLING = 2;
 
     // 快照 prop 读取字段（名固定）。
-    private boolean mDrawerOpen;
+    private boolean mDrawerOpen = true;
+    private boolean mDrawerStateInitialized;
     private int mLockMode = LOCK_MODE_UNLOCKED;
     private int mScrimColor = 0x99000000;
     private float mDrawerElevation;
@@ -153,20 +154,43 @@ public class DrawerLayout extends FrameLayout {
     }
 
     private void setOpenState(boolean open) {
-        if (this.mDrawerOpen == open) {
-            return;
-        }
+        boolean changed = this.mDrawerOpen != open;
         this.mDrawerOpen = open;
-        List<DrawerListener> copy = new ArrayList<>(mListeners);
-        for (DrawerListener listener : copy) {
-            if (open) {
-                listener.onDrawerOpened(this);
-            } else {
-                listener.onDrawerClosed(this);
+        applyDrawerVisibility();
+        if (changed) {
+            List<DrawerListener> copy = new ArrayList<>(mListeners);
+            for (DrawerListener listener : copy) {
+                if (open) {
+                    listener.onDrawerOpened(this);
+                } else {
+                    listener.onDrawerClosed(this);
+                }
+                listener.onDrawerStateChanged(STATE_IDLE);
             }
-            listener.onDrawerStateChanged(STATE_IDLE);
         }
         requestLayout();
+    }
+
+    private void applyDrawerVisibility() {
+        if (!mDrawerStateInitialized) {
+            mDrawerOpen = true;
+            mDrawerStateInitialized = true;
+        }
+        int count = getChildCount();
+        if (count < 2) {
+            return;
+        }
+        View drawer = getChildAt(count - 1);
+        int visibility = mDrawerOpen ? View.VISIBLE : View.GONE;
+        if (drawer.getVisibility() != visibility) {
+            drawer.setVisibility(visibility);
+        }
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        applyDrawerVisibility();
+        super.onLayout(changed, left, top, right, bottom);
     }
 
     public interface DrawerListener {
