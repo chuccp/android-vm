@@ -45,7 +45,6 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     private boolean mAlwaysDrawnWithCacheEnabled = true;
     private boolean mAnimationCacheEnabled = true;
     private boolean mTransitionGroup;
-    private boolean mKeyboardNavigationCluster;
     private boolean mTouchscreenBlocksFocus;
     private boolean mStaticTransformationsEnabled;
     private boolean mTransitioning;
@@ -260,6 +259,45 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         return null;
     }
 
+    @Override
+    public void findViewsWithText(ArrayList<View> outViews, CharSequence searched,
+                                  int flags) {
+        super.findViewsWithText(outViews, searched, flags);
+        for (View child : mChildren) {
+            if (child != null) child.findViewsWithText(outViews, searched, flags);
+        }
+    }
+
+    @Override
+    public void addChildrenForAccessibility(ArrayList<View> outChildren) {
+        for (View child : mChildren) {
+            if (child != null && child.getVisibility() == VISIBLE) {
+                if (child.getAccessibilityDelegate() != null) {
+                    outChildren.add(child);
+                } else {
+                    child.addChildrenForAccessibility(outChildren);
+                    if (child.isImportantForAccessibility()) outChildren.add(child);
+                }
+            }
+        }
+    }
+
+    @Override
+    public void saveHierarchyState(android.util.SparseArray<android.os.Parcelable> container) {
+        super.saveHierarchyState(container);
+        for (View child : mChildren) {
+            if (child != null) child.saveHierarchyState(container);
+        }
+    }
+
+    @Override
+    public void restoreHierarchyState(android.util.SparseArray<android.os.Parcelable> container) {
+        super.restoreHierarchyState(container);
+        for (View child : mChildren) {
+            if (child != null) child.restoreHierarchyState(container);
+        }
+    }
+
     public void setOnHierarchyChangeListener(OnHierarchyChangeListener listener) {
         mOnHierarchyChangeListener = listener;
     }
@@ -282,8 +320,6 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public void setLayoutMode(int layoutMode) { mLayoutMode = layoutMode; requestLayout(); }
     public boolean isTransitionGroup() { return mTransitionGroup; }
     public void setTransitionGroup(boolean isTransitionGroup) { mTransitionGroup = isTransitionGroup; }
-    public boolean isKeyboardNavigationCluster() { return mKeyboardNavigationCluster; }
-    public void setKeyboardNavigationCluster(boolean cluster) { mKeyboardNavigationCluster = cluster; }
     public boolean getTouchscreenBlocksFocus() { return mTouchscreenBlocksFocus; }
     public void setTouchscreenBlocksFocus(boolean touchscreenBlocksFocus) { mTouchscreenBlocksFocus = touchscreenBlocksFocus; }
     public boolean isMotionEventSplittingEnabled() { return mSplitMotionEvents; }
@@ -366,6 +402,30 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         return true;
     }
 
+    @Override
+    public void dispatchWindowVisibilityChanged(int visibility) {
+        super.dispatchWindowVisibilityChanged(visibility);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchWindowVisibilityChanged(visibility);
+        }
+    }
+
+    @Override
+    public void dispatchConfigurationChanged(android.content.res.Configuration config) {
+        super.dispatchConfigurationChanged(config);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchConfigurationChanged(config);
+        }
+    }
+
+    @Override
+    protected void dispatchVisibilityChanged(View changedView, int visibility) {
+        super.dispatchVisibilityChanged(changedView, visibility);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchVisibilityChanged(changedView, visibility);
+        }
+    }
+
     public long getDrawingTime() {
         return mDrawingTime;
     }
@@ -388,16 +448,14 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     }
 
     @Override
-    public void setSelected(boolean selected) {
-        super.setSelected(selected);
+    protected void dispatchSetSelected(boolean selected) {
         for (View child : mChildren) {
             if (child != null) child.setSelected(selected);
         }
     }
 
     @Override
-    public void setActivated(boolean activated) {
-        super.setActivated(activated);
+    protected void dispatchSetActivated(boolean activated) {
         for (View child : mChildren) {
             if (child != null) child.setActivated(activated);
         }
@@ -419,6 +477,63 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
 
     public View getFocusedChild() {
         return mFocusedChild;
+    }
+
+    @Override
+    public void getFocusedRect(Rect r) {
+        View focused = getFocusedChild();
+        if (focused == null) {
+            super.getFocusedRect(r);
+        } else {
+            focused.getDrawingRect(r);
+            offsetDescendantRectToMyCoords(focused, r);
+        }
+    }
+
+    @Override
+    public void dispatchDrawableHotspotChanged(float x, float y) {
+        super.dispatchDrawableHotspotChanged(x, y);
+        for (View child : mChildren) {
+            if (child == null) continue;
+            child.dispatchDrawableHotspotChanged(
+                    x - child.getLeft() + child.getScrollX(),
+                    y - child.getTop() + child.getScrollY());
+        }
+    }
+
+    @Override
+    public View findFocus() {
+        if (isFocused()) return this;
+        View focused = getFocusedChild();
+        return focused != null ? focused.findFocus() : null;
+    }
+
+    @Override
+    public void addFocusables(ArrayList<View> views, int direction, int focusableMode) {
+        if (views == null) return;
+        int focusability = getDescendantFocusability();
+        if (focusability != FOCUS_BLOCK_DESCENDANTS) {
+            for (View child : mChildren) {
+                if (child != null) child.addFocusables(views, direction, focusableMode);
+            }
+        }
+        if (focusability != FOCUS_AFTER_DESCENDANTS || views.isEmpty()) {
+            super.addFocusables(views, direction, focusableMode);
+        }
+    }
+
+    @Override
+    public void addTouchables(ArrayList<View> views) {
+        super.addTouchables(views);
+        for (View child : mChildren) {
+            if (child != null) child.addTouchables(views);
+        }
+    }
+
+    @Override
+    public boolean restoreDefaultFocus() {
+        if (mFocusedChild != null) return mFocusedChild.restoreDefaultFocus();
+        return super.restoreDefaultFocus();
     }
 
     @Override

@@ -29,6 +29,7 @@ public class AccessibilityEvent extends AccessibilityRecord {
     public static final int TYPE_TOUCH_INTERACTION_END = 0x00800000;
     public static final int TYPE_WINDOWS_CHANGED = 0x01000000;
     public static final int TYPE_ANNOUNCEMENT = 0x02000000;
+    public static final int TYPE_VIEW_CONTEXT_CLICKED = 0x01000000;
 
     public static final int CONTENT_CHANGE_TYPE_UNDEFINED = 0x00000000;
     public static final int CONTENT_CHANGE_TYPE_SUBTREE = 0x00000001;

@@ -560,10 +560,15 @@ runtime-libs，C++ 只保留窄操作桥接：
 
 | 类 | Android 37 AOSP | 当前 VM | 当前主体 |
 | --- | ---: | ---: | --- |
-| `View` | 35,256 | 1,471 | runtime-libs |
-| `ViewGroup` | 9,723 | 872 | runtime-libs |
+| `View` | 35,256 | 2,594 | runtime-libs |
+| `ViewGroup` | 9,723 | 987 | runtime-libs |
 | `ViewParent` | 约 150 | 60 | runtime-libs |
 | `VmViewHost` | VM seam | 97 | runtime-libs + intrinsic |
+
+当前 `View` 已覆盖 Android 37 的 665 个 public/protected 方法名中的 613 个。
+剩余 52 个集中在 ViewTranslation、ContentCapture、Credential、DisplayHash、拖拽
+和 WindowInsetsAnimation 等 hidden/平台子系统，应通过窄桥接补齐，不复制
+Framework 内部实现。
 | `ViewTreeObserver` | 1,356 | 247 | runtime-libs |
 | `LayoutInflater` | 1,247 | 91 | runtime-libs |
 | `TextView` | 16,870 | 332 | runtime-libs |

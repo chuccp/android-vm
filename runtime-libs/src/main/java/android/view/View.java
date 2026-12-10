@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.graphics.Canvas;
+import android.graphics.Bitmap;
 import android.graphics.Matrix;
 import android.graphics.Outline;
 import android.graphics.Paint;
@@ -18,11 +19,13 @@ import android.os.Parcel;
 import android.os.Parcelable;
 import android.util.AttributeSet;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.animation.Animation;
 import android.view.autofill.AutofillValue;
+import android.view.inputmethod.InputConnection;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -103,6 +106,50 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public static final int DRAWING_CACHE_QUALITY_HIGH = 2;
     public static final int KEEP_SCREEN_ON = 26;
     public static final int SCROLL_CAPTURE_HINT_AUTO = 0;
+    public static final int SCROLL_CAPTURE_HINT_INCLUDE = 1;
+    public static final int SCROLL_CAPTURE_HINT_EXCLUDE = 2;
+    public static final int SCROLL_CAPTURE_HINT_EXCLUDE_DESCENDANTS = 4;
+    public static final int LAYER_TYPE_NONE = 0;
+    public static final int LAYER_TYPE_SOFTWARE = 1;
+    public static final int LAYER_TYPE_HARDWARE = 2;
+    public static final int NOT_FOCUSABLE = 0;
+    public static final int FOCUSABLE = 1;
+    public static final int FOCUSABLE_AUTO = 0x10;
+    public static final int FOCUSABLES_ALL = 0;
+    public static final int FOCUSABLES_TOUCH_MODE = 1;
+    public static final int MEASURED_SIZE_MASK = 0x00ffffff;
+    public static final int MEASURED_STATE_MASK = 0xff000000;
+    public static final int MEASURED_HEIGHT_STATE_SHIFT = 16;
+    public static final int MEASURED_STATE_TOO_SMALL = 0x01000000;
+    public static final int SCROLL_INDICATOR_TOP = 0x01;
+    public static final int SCROLL_INDICATOR_BOTTOM = 0x02;
+    public static final int SCROLL_INDICATOR_LEFT = 0x04;
+    public static final int SCROLL_INDICATOR_RIGHT = 0x08;
+    public static final int SCROLL_INDICATOR_START = 0x10;
+    public static final int SCROLL_INDICATOR_END = 0x20;
+    public static final int AUTOFILL_TYPE_NONE = 0;
+    public static final int AUTOFILL_TYPE_TEXT = 1;
+    public static final int AUTOFILL_TYPE_TOGGLE = 2;
+    public static final int AUTOFILL_TYPE_LIST = 3;
+    public static final int AUTOFILL_TYPE_DATE = 4;
+    public static final int IMPORTANT_FOR_AUTOFILL_AUTO = 0x0;
+    public static final int IMPORTANT_FOR_AUTOFILL_YES = 0x1;
+    public static final int IMPORTANT_FOR_AUTOFILL_NO = 0x2;
+    public static final int IMPORTANT_FOR_AUTOFILL_YES_EXCLUDE_DESCENDANTS = 0x4;
+    public static final int IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS = 0x8;
+    public static final int IMPORTANT_FOR_CONTENT_CAPTURE_AUTO = 0;
+    public static final int IMPORTANT_FOR_CONTENT_CAPTURE_YES = 1;
+    public static final int IMPORTANT_FOR_CONTENT_CAPTURE_NO = 2;
+    public static final int IMPORTANT_FOR_CONTENT_CAPTURE_YES_EXCLUDE_DESCENDANTS = 4;
+    public static final int IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS = 8;
+    public static final int ACCESSIBILITY_DATA_SENSITIVE_AUTO = 0;
+    public static final int ACCESSIBILITY_DATA_SENSITIVE_YES = 1;
+    public static final int ACCESSIBILITY_DATA_SENSITIVE_NO = 2;
+    public static final int CONTENT_SENSITIVITY_AUTO = 0;
+    public static final int CONTENT_SENSITIVITY_SENSITIVE = 1;
+    public static final int CONTENT_SENSITIVITY_NOT_SENSITIVE = 2;
+    public static final int FIND_VIEWS_WITH_TEXT = 0x00000001;
+    public static final int FIND_VIEWS_WITH_CONTENT_DESCRIPTION = 0x00000002;
 
     private static final int[] EMPTY_STATE = new int[0];
     public static final int[] EMPTY_STATE_SET = EMPTY_STATE;
@@ -156,9 +203,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected int mSystemUiVisibility;
     protected int mLayoutDirection = LAYOUT_DIRECTION_LTR;
     protected int mTextDirection = TEXT_DIRECTION_INHERIT;
+    protected int mTextAlignment = TEXT_ALIGNMENT_GRAVITY;
     protected boolean mEnabled = true;
     protected boolean mFocusable;
     protected boolean mFocusableInTouchMode;
+    protected boolean mKeyboardNavigationCluster;
     protected boolean mClickable;
     protected boolean mLongClickable;
     protected boolean mPressed;
@@ -171,15 +220,83 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected boolean mFitsSystemWindows;
     protected boolean mAttachedToWindow;
     protected boolean mLayoutRequested;
+    protected boolean mPrivateDirty;
     protected boolean mLaidOut;
     protected boolean mWillNotDraw;
     protected long mDrawingTime;
+    protected boolean mAllowClickWhenDisabled;
+    protected boolean mContextClickable;
+    protected boolean mHasTransientState;
+    protected boolean mScrollContainer;
+    protected boolean mHorizontalFadingEdgeEnabled;
+    protected boolean mVerticalFadingEdgeEnabled;
+    protected boolean mTransitionVisibility;
+    protected int mOverScrollMode = OVER_SCROLL_ALWAYS;
+    protected int mFadingEdgeLength;
+    protected int mScrollBarSize;
+    protected int mScrollBarFadeDuration;
+    protected int mScrollBarDefaultDelayBeforeFade;
+    protected int mVerticalScrollbarPosition;
+    protected int mScrollIndicators;
+    protected int mScrollCaptureHint;
+    protected int mLayerType = LAYER_TYPE_NONE;
+    protected int mDrawingCacheBackgroundColor;
+    protected int mWindowVisibility = VISIBLE;
+    protected int mSourceLayoutResId;
+    protected float mTransitionAlpha = 1f;
+    protected int mForegroundGravity = Gravity.FILL;
+    protected int mOutlineAmbientShadowColor;
+    protected int mOutlineSpotShadowColor;
+    protected ColorStateList mForegroundTintList;
+    protected ColorStateList mBackgroundTintList;
+    protected android.graphics.PorterDuff.Mode mForegroundTintMode;
+    protected android.graphics.PorterDuff.Mode mBackgroundTintMode;
+    protected android.graphics.BlendMode mForegroundTintBlendMode;
+    protected android.graphics.BlendMode mBackgroundTintBlendMode;
+    protected android.graphics.drawable.Drawable mForeground;
+    protected boolean mNestedScrollingParent;
+    protected boolean mPivotExplicitX;
+    protected boolean mPivotExplicitY;
+    protected boolean mFocusedByDefault;
+    protected boolean mRevealOnFocusHint = true;
+    protected boolean mForceDarkAllowed = true;
+    protected boolean mDefaultFocusHighlightEnabled = true;
+    protected boolean mOverlappingRendering = true;
+    protected int mContentSensitivity;
+    protected int mAccessibilityDataSensitive;
+    protected boolean mAutoHandwritingEnabled;
+    protected int mImportantForContentCapture;
+    protected int mExplicitStyle;
+    protected boolean mPreferKeepClear;
+    protected boolean mUnbufferedDispatchRequested;
+    protected boolean mDragActive;
+    protected float mFrameContentVelocity;
+    protected float mHandwritingOffsetLeft;
+    protected float mHandwritingOffsetTop;
+    protected float mHandwritingOffsetRight;
+    protected float mHandwritingOffsetBottom;
 
     private Drawable mBackground;
     private Object mAnimation;
     private ViewOverlay mOverlay;
     private ViewTreeObserver mViewTreeObserver;
     private ViewOutlineProvider mOutlineProvider;
+    private android.animation.StateListAnimator mStateListAnimator;
+    private PointerIcon mPointerIcon;
+    private Rect mClipBounds;
+    private Bitmap mDrawingCache;
+    private Paint mLayerPaint;
+    private java.util.Map<Integer, Integer> mAttributeSourceResourceMap = new java.util.HashMap<>();
+    private SparseIntArray mAttributeResolutionStack = new SparseIntArray();
+    private OnReceiveContentListener mOnReceiveContentListener;
+    private java.util.List<Rect> mSystemGestureExclusionRects = new ArrayList<>();
+    private float mRequestedFrameRate = 0f;
+    private Drawable mHorizontalScrollbarThumbDrawable;
+    private Drawable mHorizontalScrollbarTrackDrawable;
+    private Drawable mVerticalScrollbarThumbDrawable;
+    private Drawable mVerticalScrollbarTrackDrawable;
+    private ScrollCaptureCallback mScrollCaptureCallback;
+    private CalledFromWrongThreadListener mCalledFromWrongThreadListener;
     private OnClickListener mOnClickListener;
     private OnLongClickListener mOnLongClickListener;
     private OnTouchListener mOnTouchListener;
@@ -193,17 +310,29 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     private OnDragListener mOnDragListener;
     private OnUnhandledKeyEventListener mOnUnhandledKeyEventListener;
     private OnCreateContextMenuListener mOnCreateContextMenuListener;
+    private OnSystemUiVisibilityChangeListener mOnSystemUiVisibilityChangeListener;
     private AccessibilityDelegate mAccessibilityDelegate;
     private TouchDelegate mTouchDelegate;
     private CharSequence mContentDescription;
+    private CharSequence mAccessibilityPaneTitle;
+    private CharSequence mStateDescription;
+    private CharSequence mSupplementalDescription;
     private CharSequence mTooltipText;
     private String[] mAutofillHints;
     private int mImportantForAutofill = 0;
+    private android.view.autofill.AutofillId mAutofillId;
     private int mLabelFor = NO_ID;
+    private int mAccessibilityTraversalBefore = NO_ID;
+    private int mAccessibilityTraversalAfter = NO_ID;
+    private boolean mAccessibilityHeading;
+    private boolean mScreenReaderFocusable;
+    private boolean mAccessibilityFocused;
     private int mNextFocusUpId = NO_ID;
     private int mNextFocusDownId = NO_ID;
     private int mNextFocusLeftId = NO_ID;
     private int mNextFocusRightId = NO_ID;
+    private int mNextFocusForwardId = NO_ID;
+    private int mNextClusterForwardId = NO_ID;
     private SparseArray<Object> mKeyedTags;
     private final List<OnLayoutChangeListener> mOnLayoutChangeListeners = new ArrayList<>();
     private final List<OnAttachStateChangeListener> mOnAttachStateChangeListeners =
@@ -310,6 +439,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public int getMeasuredWidth() { return mMeasuredWidth & 0x00ffffff; }
     public int getMeasuredHeight() { return mMeasuredHeight & 0x00ffffff; }
+    public int getBaseline() { return -1; }
+    public long getDrawingTime() { return mDrawingTime; }
     public int getMeasuredState() { return (mMeasuredWidth & 0xff000000)
             | ((mMeasuredHeight >> 16) & 0x00ff0000); }
     public int getMeasuredWidthAndState() { return mMeasuredWidth; }
@@ -373,6 +504,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         mRight = r;
         mBottom = b;
         if (changed) {
+            mPrivateDirty = true;
             if (mBackground != null) mBackground.setBounds(0, 0, r - l, b - t);
             onLayout(changed, l, t, r, b);
             mLaidOut = true;
@@ -383,6 +515,65 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
     }
 
+    public void setLeft(int left) {
+        if (mLeft == left) return;
+        int oldWidth = getWidth();
+        mLeft = left;
+        if (oldWidth != getWidth()) requestLayout();
+        invalidate();
+    }
+
+    public void setTop(int top) {
+        if (mTop == top) return;
+        int oldHeight = getHeight();
+        mTop = top;
+        if (oldHeight != getHeight()) requestLayout();
+        invalidate();
+    }
+
+    public void setRight(int right) {
+        if (mRight == right) return;
+        int oldWidth = getWidth();
+        mRight = right;
+        if (oldWidth != getWidth()) requestLayout();
+        invalidate();
+    }
+
+    public void setBottom(int bottom) {
+        if (mBottom == bottom) return;
+        int oldHeight = getHeight();
+        mBottom = bottom;
+        if (oldHeight != getHeight()) requestLayout();
+        invalidate();
+    }
+
+    public void setLeftTopRightBottom(int left, int top, int right, int bottom) {
+        if (mLeft != left || mTop != top || mRight != right || mBottom != bottom) {
+            mLeft = left;
+            mTop = top;
+            mRight = right;
+            mBottom = bottom;
+            requestLayout();
+            invalidate();
+        }
+    }
+
+    public void offsetLeftAndRight(int offset) {
+        if (offset != 0) {
+            mLeft += offset;
+            mRight += offset;
+            invalidate();
+        }
+    }
+
+    public void offsetTopAndBottom(int offset) {
+        if (offset != 0) {
+            mTop += offset;
+            mBottom += offset;
+            invalidate();
+        }
+    }
+
     public void draw(Canvas canvas) {
         if (mVisibility != VISIBLE) return;
         int saveCount = canvas.save();
@@ -390,6 +581,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         drawBackground(canvas);
         onDraw(canvas);
         dispatchDraw(canvas);
+        onDrawForeground(canvas);
         if (mOverlay != null) mOverlay.draw(canvas);
         canvas.restoreToCount(saveCount);
     }
@@ -414,7 +606,28 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected void onDraw(Canvas canvas) {
     }
 
+    public void onDrawForeground(Canvas canvas) {
+        if (mForeground == null) return;
+        int width = getWidth();
+        int height = getHeight();
+        int fw = mForeground.getIntrinsicWidth();
+        int fh = mForeground.getIntrinsicHeight();
+        if (fw < 0) fw = width;
+        if (fh < 0) fh = height;
+        int left = 0;
+        int top = 0;
+        int horizontal = mForegroundGravity & Gravity.HORIZONTAL_GRAVITY_MASK;
+        int vertical = mForegroundGravity & Gravity.VERTICAL_GRAVITY_MASK;
+        if (horizontal == Gravity.CENTER_HORIZONTAL) left = (width - fw) / 2;
+        else if (horizontal == Gravity.RIGHT) left = width - fw;
+        if (vertical == Gravity.CENTER_VERTICAL) top = (height - fh) / 2;
+        else if (vertical == Gravity.BOTTOM) top = height - fh;
+        mForeground.setBounds(left, top, left + fw, top + fh);
+        mForeground.draw(canvas);
+    }
+
     public void invalidate() {
+        mPrivateDirty = true;
         VmViewHost.invalidate(this);
     }
 
@@ -438,6 +651,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         }, delayMilliseconds);
     }
 
+    public void postInvalidateOnAnimation() {
+        postOnAnimation(new Runnable() {
+            @Override public void run() { invalidate(); }
+        });
+    }
+
+    public void postInvalidateOnAnimation(int left, int top, int right, int bottom) {
+        postOnAnimation(new Runnable() {
+            @Override public void run() { invalidate(left, top, right, bottom); }
+        });
+    }
+
     public void requestLayout() {
         if (!mLayoutRequested) {
             mLayoutRequested = true;
@@ -447,6 +672,33 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public boolean isLayoutRequested() {
         return mLayoutRequested;
+    }
+
+    public void forceLayout() {
+        mLayoutRequested = true;
+    }
+
+    public boolean isInLayout() { return false; }
+    public boolean isDirty() { return mPrivateDirty || mLayoutRequested; }
+
+    public void saveHierarchyState(SparseArray<Parcelable> container) {
+        if (container == null || mId == NO_ID) return;
+        Parcelable state = onSaveInstanceState();
+        if (state != null) container.put(mId, state);
+    }
+
+    public void restoreHierarchyState(SparseArray<Parcelable> container) {
+        if (container == null || mId == NO_ID) return;
+        Parcelable state = container.get(mId);
+        if (state != null) onRestoreInstanceState(state);
+    }
+
+    protected void dispatchSaveInstanceState(SparseArray<Parcelable> container) {
+        saveHierarchyState(container);
+    }
+
+    protected void dispatchRestoreInstanceState(SparseArray<Parcelable> container) {
+        restoreHierarchyState(container);
     }
 
     public boolean isLayoutDirectionResolved() { return true; }
@@ -459,7 +711,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public int getRawLayoutDirection() { return mLayoutDirection; }
     public int getTextDirection() { return mTextDirection; }
     public int getRawTextDirection() { return mTextDirection; }
-    public int getTextAlignment() { return TEXT_ALIGNMENT_GRAVITY; }
+    public int getTextAlignment() { return mTextAlignment; }
+    public void setTextAlignment(int textAlignment) {
+        mTextAlignment = textAlignment;
+        requestLayout();
+        invalidate();
+    }
 
     public void setLayoutDirection(int layoutDirection) {
         if (layoutDirection < LAYOUT_DIRECTION_LTR || layoutDirection > LAYOUT_DIRECTION_LOCALE) {
@@ -467,6 +724,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         }
         if (mLayoutDirection != layoutDirection) {
             mLayoutDirection = layoutDirection;
+            onRtlPropertiesChanged(layoutDirection);
             requestLayout();
             invalidate();
         }
@@ -477,6 +735,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         requestLayout();
         invalidate();
     }
+
+    public void onRtlPropertiesChanged(int layoutDirection) { }
+
+    public void dispatchScreenStateChanged(int screenState) {
+        onScreenStateChanged(screenState);
+    }
+
+    public void onScreenStateChanged(int screenState) { }
 
     public int getVisibility() {
         return mVisibility;
@@ -494,6 +760,33 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     protected void onVisibilityChanged(View changedView, int visibility) {
+    }
+
+    protected void dispatchVisibilityChanged(View changedView, int visibility) {
+        onVisibilityChanged(changedView, visibility);
+    }
+
+    public void dispatchWindowVisibilityChanged(int visibility) {
+        mWindowVisibility = visibility;
+        onWindowVisibilityChanged(visibility);
+    }
+
+    public int getWindowVisibility() {
+        return mWindowVisibility;
+    }
+
+    public void dispatchDisplayHint(int hint) {
+        onDisplayHint(hint);
+    }
+
+    protected void onDisplayHint(int hint) {
+    }
+
+    public void dispatchConfigurationChanged(android.content.res.Configuration config) {
+        onConfigurationChanged(config);
+    }
+
+    protected void onConfigurationChanged(android.content.res.Configuration config) {
     }
 
     public boolean isShown() {
@@ -515,6 +808,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public float getAlpha() { return mAlpha; }
+    public void setTransitionAlpha(float alpha) {
+        mTransitionAlpha = Math.max(0f, Math.min(1f, alpha));
+        invalidate();
+    }
+    public float getTransitionAlpha() { return mTransitionAlpha; }
+    public void setTransitionVisibility(int visibility) { setVisibility(visibility); }
     public void setTranslationX(float value) { if (mTranslationX != value) { mTranslationX = value; invalidate(); } }
     public void setTranslationY(float value) { if (mTranslationY != value) { mTranslationY = value; invalidate(); } }
     public void setTranslationZ(float value) { if (mTranslationZ != value) { mTranslationZ = value; invalidate(); } }
@@ -531,10 +830,16 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setRotationY(float value) { mRotationY = value; invalidate(); }
     public float getRotationX() { return mRotationX; }
     public float getRotationY() { return mRotationY; }
-    public void setPivotX(float value) { mPivotX = value; invalidate(); }
-    public void setPivotY(float value) { mPivotY = value; invalidate(); }
-    public float getPivotX() { return mPivotX == 0f ? getWidth() / 2f : mPivotX; }
-    public float getPivotY() { return mPivotY == 0f ? getHeight() / 2f : mPivotY; }
+    public void setPivotX(float value) { mPivotX = value; mPivotExplicitX = true; invalidate(); }
+    public void setPivotY(float value) { mPivotY = value; mPivotExplicitY = true; invalidate(); }
+    public float getPivotX() { return mPivotExplicitX ? mPivotX : getWidth() / 2f; }
+    public float getPivotY() { return mPivotExplicitY ? mPivotY : getHeight() / 2f; }
+    public boolean isPivotSet() { return mPivotExplicitX || mPivotExplicitY; }
+    public void resetPivot() {
+        mPivotExplicitX = false;
+        mPivotExplicitY = false;
+        invalidate();
+    }
     public void setCameraDistance(float distance) { mCameraDistance = distance; invalidate(); }
     public float getCameraDistance() { return mCameraDistance; }
     public void setElevation(float elevation) { setTranslationZ(elevation); }
@@ -553,6 +858,25 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         Matrix translated = new Matrix();
         translated.setTranslate(mTranslationX, mTranslationY);
         matrix.setConcat(translated, transform);
+    }
+
+    public Matrix getMatrix() {
+        Matrix matrix = new Matrix();
+        getMatrix(matrix);
+        return matrix;
+    }
+
+    public Matrix getAnimationMatrix() { return null; }
+    public void setAnimationMatrix(Matrix matrix) { invalidate(); }
+
+    public void transformMatrixToGlobal(Matrix matrix) {
+        if (matrix == null) return;
+        matrix.preTranslate(mLeft - mScrollX, mTop - mScrollY);
+    }
+
+    public void transformMatrixToLocal(Matrix matrix) {
+        if (matrix == null) return;
+        matrix.postTranslate(mScrollX - mLeft, mScrollY - mTop);
     }
 
     public int getScrollX() { return mScrollX; }
@@ -613,8 +937,107 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mViewTreeObserver != null) mViewTreeObserver.dispatchOnScrollChanged();
     }
 
-    public boolean awakenScrollBars() {
-        return true;
+    protected boolean awakenScrollBars() { return awakenScrollBars(0, true); }
+    protected boolean awakenScrollBars(int startDelay) { return awakenScrollBars(startDelay, true); }
+    protected boolean awakenScrollBars(int startDelay, boolean invalidate) {
+        if (invalidate) invalidate();
+        return isScrollContainer();
+    }
+
+    protected int computeHorizontalScrollExtent() { return getWidth(); }
+    protected int computeHorizontalScrollOffset() { return mScrollX; }
+    protected int computeHorizontalScrollRange() { return getWidth(); }
+    protected int computeVerticalScrollExtent() { return getHeight(); }
+    protected int computeVerticalScrollOffset() { return mScrollY; }
+    protected int computeVerticalScrollRange() { return getHeight(); }
+    public void computeScroll() { }
+
+    public boolean isScrollContainer() { return mScrollContainer; }
+    public void setScrollContainer(boolean isScrollContainer) { mScrollContainer = isScrollContainer; }
+    public int getOverScrollMode() { return mOverScrollMode; }
+    public void setOverScrollMode(int overScrollMode) {
+        if (overScrollMode != OVER_SCROLL_ALWAYS
+                && overScrollMode != OVER_SCROLL_IF_CONTENT_SCROLLS
+                && overScrollMode != OVER_SCROLL_NEVER) {
+            throw new IllegalArgumentException("Invalid overscroll mode");
+        }
+        mOverScrollMode = overScrollMode;
+        invalidate();
+    }
+    public void setFadingEdgeLength(int length) { mFadingEdgeLength = Math.max(0, length); }
+    public int getHorizontalFadingEdgeLength() { return mFadingEdgeLength; }
+    public int getVerticalFadingEdgeLength() { return mFadingEdgeLength; }
+    public void setHorizontalFadingEdgeEnabled(boolean enabled) { mHorizontalFadingEdgeEnabled = enabled; }
+    public boolean isHorizontalFadingEdgeEnabled() { return mHorizontalFadingEdgeEnabled; }
+    public void setVerticalFadingEdgeEnabled(boolean enabled) { mVerticalFadingEdgeEnabled = enabled; }
+    public boolean isVerticalFadingEdgeEnabled() { return mVerticalFadingEdgeEnabled; }
+    protected float getLeftFadingEdgeStrength() { return 0f; }
+    protected float getRightFadingEdgeStrength() { return 0f; }
+    protected float getTopFadingEdgeStrength() { return 0f; }
+    protected float getBottomFadingEdgeStrength() { return 0f; }
+    protected int getLeftPaddingOffset() { return 0; }
+    protected int getRightPaddingOffset() { return 0; }
+    protected int getTopPaddingOffset() { return 0; }
+    protected int getBottomPaddingOffset() { return 0; }
+    protected boolean isPaddingOffsetRequired() { return false; }
+    public int getScrollBarSize() { return mScrollBarSize; }
+    public void setScrollBarSize(int size) { mScrollBarSize = Math.max(0, size); }
+    public int getScrollBarFadeDuration() { return mScrollBarFadeDuration; }
+    public void setScrollBarFadeDuration(int duration) { mScrollBarFadeDuration = Math.max(0, duration); }
+    public int getScrollBarDefaultDelayBeforeFade() { return mScrollBarDefaultDelayBeforeFade; }
+    public void setScrollBarDefaultDelayBeforeFade(int delay) { mScrollBarDefaultDelayBeforeFade = Math.max(0, delay); }
+    public int getVerticalScrollbarPosition() { return mVerticalScrollbarPosition; }
+    public void setVerticalScrollbarPosition(int position) { mVerticalScrollbarPosition = position; }
+    public int getScrollIndicators() { return mScrollIndicators; }
+    public void setScrollIndicators(int indicators) { mScrollIndicators = indicators; }
+    public int getScrollCaptureHint() { return mScrollCaptureHint; }
+    public void setScrollCaptureHint(int hint) { mScrollCaptureHint = hint; }
+    public void setHorizontalScrollbarThumbDrawable(Drawable drawable) {
+        mHorizontalScrollbarThumbDrawable = drawable;
+    }
+    public Drawable getHorizontalScrollbarThumbDrawable() {
+        return mHorizontalScrollbarThumbDrawable;
+    }
+    public void setHorizontalScrollbarTrackDrawable(Drawable drawable) {
+        mHorizontalScrollbarTrackDrawable = drawable;
+    }
+    public Drawable getHorizontalScrollbarTrackDrawable() {
+        return mHorizontalScrollbarTrackDrawable;
+    }
+    public void setVerticalScrollbarThumbDrawable(Drawable drawable) {
+        mVerticalScrollbarThumbDrawable = drawable;
+    }
+    public Drawable getVerticalScrollbarThumbDrawable() {
+        return mVerticalScrollbarThumbDrawable;
+    }
+    public void setVerticalScrollbarTrackDrawable(Drawable drawable) {
+        mVerticalScrollbarTrackDrawable = drawable;
+    }
+    public Drawable getVerticalScrollbarTrackDrawable() {
+        return mVerticalScrollbarTrackDrawable;
+    }
+    public int getHorizontalScrollbarHeight() { return mScrollBarSize; }
+    public int getVerticalScrollbarWidth() { return mScrollBarSize; }
+    public void setScrollCaptureCallback(ScrollCaptureCallback callback) {
+        mScrollCaptureCallback = callback;
+    }
+    public void onScrollCaptureSearch(Rect localVisibleRect, android.graphics.Point windowOffset,
+                                      java.util.function.Consumer<ScrollCaptureTarget> targets) {
+        if (mScrollCaptureCallback != null && localVisibleRect != null && targets != null) {
+            Rect bounds = new Rect();
+            if (getGlobalVisibleRect(bounds)) {
+                targets.accept(new ScrollCaptureTarget(this, localVisibleRect,
+                        windowOffset, mScrollCaptureCallback));
+            }
+        }
+    }
+    public int getLayerType() { return mLayerType; }
+    public void setLayerType(int layerType, Paint paint) {
+        if (layerType < LAYER_TYPE_NONE || layerType > LAYER_TYPE_HARDWARE) {
+            throw new IllegalArgumentException("Invalid layer type");
+        }
+        mLayerType = layerType;
+        invalidate();
     }
 
     public void setOnClickListener(OnClickListener listener) {
@@ -627,6 +1050,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return mOnClickListener != null;
     }
 
+    public boolean hasOnLongClickListeners() {
+        return mOnLongClickListener != null;
+    }
+
     public void setOnLongClickListener(OnLongClickListener listener) {
         if (!mLongClickable) mLongClickable = true;
         mOnLongClickListener = listener;
@@ -634,9 +1061,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean performClick() {
-        if (!mEnabled) return false;
+        if (!mEnabled && !mAllowClickWhenDisabled) return false;
         sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
         if (mOnClickListener != null) mOnClickListener.onClick(this);
+        return true;
+    }
+
+    public boolean callOnClick() {
+        if (mOnClickListener == null) return false;
+        mOnClickListener.onClick(this);
         return true;
     }
 
@@ -656,6 +1089,36 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return false;
     }
 
+    public boolean performContextClick() {
+        if (!mContextClickable || mOnContextClickListener == null) return false;
+        sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CONTEXT_CLICKED);
+        return mOnContextClickListener.onContextClick(this);
+    }
+
+    public void setContextClickable(boolean contextClickable) {
+        mContextClickable = contextClickable;
+    }
+
+    public boolean isContextClickable() {
+        return mContextClickable;
+    }
+
+    public void setAllowClickWhenDisabled(boolean clickableWhenDisabled) {
+        mAllowClickWhenDisabled = clickableWhenDisabled;
+    }
+
+    public void cancelLongPress() {
+        setPressed(false);
+    }
+
+    public void cancelPendingInputEvents() {
+        onCancelPendingInputEvents();
+    }
+
+    public void onCancelPendingInputEvents() {
+        cancelLongPress();
+    }
+
     public void setOnTouchListener(OnTouchListener listener) { mOnTouchListener = listener; }
     public OnTouchListener getOnTouchListener() { return mOnTouchListener; }
     public void setOnKeyListener(OnKeyListener listener) { mOnKeyListener = listener; }
@@ -670,12 +1133,36 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public OnCapturedPointerListener getOnCapturedPointerListener() { return mOnCapturedPointerListener; }
     public void setOnDragListener(OnDragListener listener) { mOnDragListener = listener; }
     public OnDragListener getOnDragListener() { return mOnDragListener; }
+    public boolean dispatchDragEvent(DragEvent event) {
+        if (event != null) {
+            if (event.getAction() == DragEvent.ACTION_DRAG_STARTED) mDragActive = true;
+            else if (event.getAction() == DragEvent.ACTION_DRAG_ENDED) mDragActive = false;
+        }
+        if (mOnDragListener != null && mOnDragListener.onDrag(this, event)) return true;
+        return onDragEvent(event);
+    }
+    public boolean onDragEvent(DragEvent event) { return false; }
+    public void cancelDragAndDrop() {
+        mDragActive = false;
+    }
     public void setOnCreateContextMenuListener(OnCreateContextMenuListener listener) { mOnCreateContextMenuListener = listener; }
     public OnCreateContextMenuListener getOnCreateContextMenuListener() { return mOnCreateContextMenuListener; }
     public void setOnScrollChangeListener(OnScrollChangeListener listener) { mOnScrollChangeListener = listener; }
     public OnScrollChangeListener getOnScrollChangeListener() { return mOnScrollChangeListener; }
+    public void setOnReceiveContentListener(String[] mimeTypes, OnReceiveContentListener listener) {
+        mOnReceiveContentListener = listener;
+    }
+    public String[] getReceiveContentMimeTypes() { return null; }
+    public ContentInfo performReceiveContent(ContentInfo payload) {
+        return mOnReceiveContentListener == null
+                ? payload : mOnReceiveContentListener.onReceiveContent(this, payload);
+    }
+    public void setOnSystemUiVisibilityChangeListener(OnSystemUiVisibilityChangeListener listener) {
+        mOnSystemUiVisibilityChangeListener = listener;
+    }
 
     public boolean dispatchTouchEvent(MotionEvent event) {
+        mUnbufferedDispatchRequested = false;
         if (!mEnabled) return false;
         if (mOnTouchListener != null && mOnTouchListener.onTouch(this, event)) return true;
         int action = event.getActionMasked();
@@ -703,22 +1190,155 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mOnKeyListener != null && mOnKeyListener.onKey(this, event.getKeyCode(), event)) {
             return true;
         }
-        return event.dispatch(this);
+        if (event.dispatch(this)) return true;
+        for (OnUnhandledKeyEventListener listener
+                : new ArrayList<>(mUnhandledKeyListeners)) {
+            if (listener.onUnhandledKeyEvent(this, event)) return true;
+        }
+        return false;
     }
 
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        return mOnGenericMotionListener != null
-                && mOnGenericMotionListener.onGenericMotion(this, event);
+        if (mOnGenericMotionListener != null
+                && mOnGenericMotionListener.onGenericMotion(this, event)) {
+            return true;
+        }
+        return onGenericMotionEvent(event);
+    }
+
+    public boolean startNestedScroll(int axes) {
+        if (mParent == null) return false;
+        boolean accepted = mParent.onStartNestedScroll(this, this, axes);
+        if (accepted) mNestedScrollingParent = true;
+        return accepted;
+    }
+
+    public void stopNestedScroll() {
+        if (mNestedScrollingParent && mParent != null) {
+            mParent.onStopNestedScroll(this);
+        }
+        mNestedScrollingParent = false;
+    }
+
+    public boolean hasNestedScrollingParent() { return mNestedScrollingParent; }
+
+    public boolean dispatchNestedScroll(int dxConsumed, int dyConsumed,
+                                        int dxUnconsumed, int dyUnconsumed,
+                                        int[] offsetInWindow) {
+        if (!mNestedScrollingParent || mParent == null) return false;
+        mParent.onNestedScroll(this, dxConsumed, dyConsumed, dxUnconsumed, dyUnconsumed);
+        return true;
+    }
+
+    public boolean dispatchNestedPreScroll(int dx, int dy, int[] consumed,
+                                           int[] offsetInWindow) {
+        if (!mNestedScrollingParent || mParent == null) return false;
+        mParent.onNestedPreScroll(this, dx, dy, consumed);
+        return consumed != null && (consumed[0] != 0 || consumed[1] != 0);
+    }
+
+    public boolean dispatchNestedFling(float velocityX, float velocityY, boolean consumed) {
+        return mNestedScrollingParent && mParent != null
+                && mParent.onNestedFling(this, velocityX, velocityY, consumed);
+    }
+
+    public boolean dispatchNestedPreFling(float velocityX, float velocityY) {
+        return mNestedScrollingParent && mParent != null
+                && mParent.onNestedPreFling(this, velocityX, velocityY);
+    }
+
+    public boolean dispatchNestedPrePerformAccessibilityAction(int action, Bundle arguments) {
+        return mNestedScrollingParent && mParent != null
+                && mParent.onNestedPrePerformAccessibilityAction(this, action, arguments);
+    }
+
+    public boolean onGenericMotionEvent(MotionEvent event) { return false; }
+
+    protected boolean dispatchHoverEvent(MotionEvent event) {
+        if (mOnHoverListener != null && mOnHoverListener.onHover(this, event)) return true;
+        return onHoverEvent(event);
+    }
+
+    protected boolean onHoverEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_HOVER_ENTER) setHovered(true);
+        else if (action == MotionEvent.ACTION_HOVER_EXIT) setHovered(false);
+        return false;
+    }
+
+    protected void onHoverChanged(boolean hovered) {
+        refreshDrawableState();
+    }
+
+    protected boolean dispatchGenericPointerEvent(MotionEvent event) {
+        return false;
+    }
+
+    protected boolean dispatchGenericFocusedEvent(MotionEvent event) {
+        return false;
+    }
+
+    public boolean dispatchTrackballEvent(MotionEvent event) {
+        return onTrackballEvent(event);
+    }
+
+    public boolean onTrackballEvent(MotionEvent event) { return false; }
+
+    public boolean dispatchCapturedPointerEvent(MotionEvent event) {
+        return mOnCapturedPointerListener != null
+                && mOnCapturedPointerListener.onCapturedPointer(this, event);
+    }
+
+    public boolean onCapturedPointerEvent(MotionEvent event) { return false; }
+
+    public void dispatchPointerCaptureChanged(boolean hasCapture) {
+        onPointerCaptureChange(hasCapture);
+    }
+
+    public void onPointerCaptureChange(boolean hasCapture) {
+    }
+
+    public boolean dispatchKeyShortcutEvent(KeyEvent event) { return onKeyShortcut(event.getKeyCode(), event); }
+    public boolean onKeyShortcut(int keyCode, KeyEvent event) { return false; }
+    public boolean dispatchKeyEventPreIme(KeyEvent event) { return onKeyPreIme(event.getKeyCode(), event); }
+    public boolean onKeyPreIme(int keyCode, KeyEvent event) { return false; }
+
+    protected boolean onFilterTouchEventForSecurity(MotionEvent event) {
+        return (event.getFlags() & MotionEvent.FLAG_WINDOW_IS_OBSCURED) == 0
+                || !getFilterTouchesWhenObscured();
     }
 
     public boolean onKeyDown(int keyCode, KeyEvent event) { return false; }
     public boolean onKeyLongPress(int keyCode, KeyEvent event) { return false; }
     public boolean onKeyUp(int keyCode, KeyEvent event) { return false; }
     public boolean onKeyMultiple(int keyCode, int repeatCount, KeyEvent event) { return false; }
+    public boolean onCheckIsTextEditor() { return false; }
+    public InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
+        return null;
+    }
+
+    public void addOnUnhandledKeyEventListener(OnUnhandledKeyEventListener listener) {
+        if (listener != null && !mUnhandledKeyListeners.contains(listener)) {
+            mUnhandledKeyListeners.add(listener);
+        }
+    }
+
+    public void removeOnUnhandledKeyEventListener(OnUnhandledKeyEventListener listener) {
+        mUnhandledKeyListeners.remove(listener);
+    }
+
+    public void registerCalledFromWrongThreadListener(CalledFromWrongThreadListener listener) {
+        mCalledFromWrongThreadListener = listener;
+    }
+
+    public void unregisterCalledFromWrongThreadListener(CalledFromWrongThreadListener listener) {
+        if (mCalledFromWrongThreadListener == listener) mCalledFromWrongThreadListener = null;
+    }
 
     public void setFocusable(boolean focusable) { mFocusable = focusable; }
     public void setFocusable(int focusable) { mFocusable = focusable != 0; }
     public boolean isFocusable() { return mFocusable; }
+    public int getFocusable() { return mFocusable ? FOCUSABLE : FOCUSABLE_AUTO; }
     public void setFocusableInTouchMode(boolean focusable) { mFocusableInTouchMode = focusable; }
     public boolean isFocusableInTouchMode() { return mFocusableInTouchMode; }
     public boolean isFocused() { return VmViewHost.isFocused(this); }
@@ -726,6 +1346,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean hasFocusable() {
         return mVisibility == VISIBLE && mEnabled && mFocusable;
     }
+    public boolean hasExplicitFocusable() { return hasFocusable(); }
     public final boolean requestFocus() { return requestFocus(FOCUS_DOWN); }
     public final boolean requestFocus(int direction) { return requestFocus(direction, null); }
     public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
@@ -738,6 +1359,67 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             VmViewHost.clearFocus(this);
             onFocusChanged(false, FOCUS_DOWN, null);
         }
+    }
+
+    public boolean requestFocusFromTouch() {
+        return requestFocus(FOCUS_DOWN);
+    }
+
+    public boolean restoreDefaultFocus() {
+        return requestFocus(FOCUS_DOWN);
+    }
+
+    public View findFocus() {
+        return isFocused() ? this : null;
+    }
+
+    public View focusSearch(int direction) {
+        return mParent == null ? null : mParent.focusSearch(this, direction);
+    }
+
+    public void addFocusables(ArrayList<View> views, int direction) {
+        addFocusables(views, direction, FOCUSABLES_ALL);
+    }
+
+    public void addFocusables(ArrayList<View> views, int direction, int focusableMode) {
+        if (views == null || mVisibility != VISIBLE || !mEnabled || !isFocusable()) return;
+        if (mFocusableInTouchMode != (focusableMode == FOCUSABLES_TOUCH_MODE)
+                && focusableMode == FOCUSABLES_TOUCH_MODE) {
+            return;
+        }
+        if (!views.contains(this)) views.add(this);
+    }
+
+    public ArrayList<View> getFocusables(int direction) {
+        ArrayList<View> result = new ArrayList<>();
+        addFocusables(result, direction);
+        return result;
+    }
+
+    public void addTouchables(ArrayList<View> views) {
+        if (views != null && mVisibility == VISIBLE && mEnabled
+                && (isClickable() || isLongClickable() || isContextClickable())) {
+            views.add(this);
+        }
+    }
+
+    public ArrayList<View> getTouchables() {
+        ArrayList<View> result = new ArrayList<>();
+        addTouchables(result);
+        return result;
+    }
+
+    public void addKeyboardNavigationClusters(java.util.Collection<View> views, int direction) {
+        if (views != null && isKeyboardNavigationCluster() && mVisibility == VISIBLE) {
+            views.add(this);
+        }
+    }
+
+    public boolean isKeyboardNavigationCluster() { return mKeyboardNavigationCluster; }
+    public void setKeyboardNavigationCluster(boolean cluster) { mKeyboardNavigationCluster = cluster; }
+
+    public View keyboardNavigationClusterSearch(View currentCluster, int direction) {
+        return focusSearch(direction);
     }
 
     protected void onFocusChanged(boolean gainFocus, int direction,
@@ -764,10 +1446,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setNextFocusDownId(int id) { mNextFocusDownId = id; }
     public void setNextFocusLeftId(int id) { mNextFocusLeftId = id; }
     public void setNextFocusRightId(int id) { mNextFocusRightId = id; }
+    public void setNextFocusForwardId(int id) { mNextFocusForwardId = id; }
+    public void setNextClusterForwardId(int id) { mNextClusterForwardId = id; }
     public int getNextFocusUpId() { return mNextFocusUpId; }
     public int getNextFocusDownId() { return mNextFocusDownId; }
     public int getNextFocusLeftId() { return mNextFocusLeftId; }
     public int getNextFocusRightId() { return mNextFocusRightId; }
+    public int getNextFocusForwardId() { return mNextFocusForwardId; }
+    public int getNextClusterForwardId() { return mNextClusterForwardId; }
 
     public void setEnabled(boolean enabled) {
         if (mEnabled != enabled) {
@@ -786,6 +1472,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setPressed(boolean pressed) {
         if (mPressed != pressed) {
             mPressed = pressed;
+            dispatchSetPressed(pressed);
             refreshDrawableState();
             invalidate();
         }
@@ -793,15 +1480,26 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean isPressed() { return mPressed; }
     public void setSelected(boolean selected) {
         VmViewHost.setSelected(this, selected);
+        dispatchSetSelected(selected);
         refreshDrawableState();
     }
     public boolean isSelected() { return VmViewHost.isSelected(this); }
     public void setActivated(boolean activated) {
         VmViewHost.setActivated(this, activated);
+        dispatchSetActivated(activated);
         refreshDrawableState();
     }
     public boolean isActivated() { return VmViewHost.isActivated(this); }
-    public void setHovered(boolean hovered) { mHovered = hovered; }
+
+    protected void dispatchSetPressed(boolean pressed) { }
+    protected void dispatchSetSelected(boolean selected) { }
+    protected void dispatchSetActivated(boolean activated) { }
+    public void setHovered(boolean hovered) {
+        if (mHovered != hovered) {
+            mHovered = hovered;
+            onHoverChanged(hovered);
+        }
+    }
     public boolean isHovered() { return mHovered; }
     public void setSoundEffectsEnabled(boolean enabled) { }
     public boolean isSoundEffectsEnabled() { return true; }
@@ -817,6 +1515,20 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean getKeepScreenOn() { return mKeepScreenOn; }
     public void setDrawingCacheEnabled(boolean enabled) { mDrawingCacheEnabled = enabled; }
     public boolean isDrawingCacheEnabled() { return mDrawingCacheEnabled; }
+    public void buildDrawingCache() { buildDrawingCache(false); }
+    public void buildDrawingCache(boolean autoScale) {
+        if (!mDrawingCacheEnabled || getWidth() <= 0 || getHeight() <= 0) return;
+        if (mDrawingCache == null) {
+            mDrawingCache = Bitmap.createBitmap(getWidth(), getHeight(), Bitmap.Config.ARGB_8888);
+        }
+        draw(new Canvas(mDrawingCache));
+    }
+    public Bitmap getDrawingCache() { return getDrawingCache(false); }
+    public Bitmap getDrawingCache(boolean autoScale) {
+        if (!mDrawingCacheEnabled) return null;
+        buildDrawingCache(autoScale);
+        return mDrawingCache;
+    }
     public void setClipToOutline(boolean clipToOutline) { mClipToOutline = clipToOutline; invalidate(); }
     public boolean getClipToOutline() { return mClipToOutline; }
     public void setFilterTouchesWhenObscured(boolean enabled) { }
@@ -883,19 +1595,70 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void setBackgroundTintList(ColorStateList tint) {
+        mBackgroundTintList = tint;
         if (mBackground != null) mBackground.setTintList(tint);
     }
 
-    public ColorStateList getBackgroundTintList() { return null; }
+    public ColorStateList getBackgroundTintList() { return mBackgroundTintList; }
     public void setBackgroundTintMode(android.graphics.PorterDuff.Mode tintMode) {
+        mBackgroundTintMode = tintMode;
         if (mBackground != null) mBackground.setTintMode(tintMode);
     }
-    public android.graphics.PorterDuff.Mode getBackgroundTintMode() { return null; }
+    public android.graphics.PorterDuff.Mode getBackgroundTintMode() { return mBackgroundTintMode; }
+
+    public void setBackgroundTintBlendMode(android.graphics.BlendMode blendMode) {
+        mBackgroundTintBlendMode = blendMode;
+        if (mBackground != null) mBackground.setTintBlendMode(blendMode);
+    }
+
+    public android.graphics.BlendMode getBackgroundTintBlendMode() {
+        return mBackgroundTintBlendMode;
+    }
+
+    public void setForeground(Drawable foreground) {
+        if (mForeground == foreground) return;
+        if (mForeground != null) mForeground.setCallback(null);
+        mForeground = foreground;
+        if (foreground != null) {
+            foreground.setCallback(mDrawableCallback);
+            if (foreground.isStateful()) foreground.setState(getDrawableState());
+        }
+        requestLayout();
+        invalidate();
+    }
+
+    public Drawable getForeground() { return mForeground; }
+    public void setForegroundGravity(int gravity) { mForegroundGravity = gravity; }
+    public int getForegroundGravity() { return mForegroundGravity; }
+    public void setForegroundTintList(ColorStateList tint) {
+        mForegroundTintList = tint;
+        if (mForeground != null) mForeground.setTintList(tint);
+    }
+    public ColorStateList getForegroundTintList() { return mForegroundTintList; }
+    public void setForegroundTintMode(android.graphics.PorterDuff.Mode mode) {
+        mForegroundTintMode = mode;
+        if (mForeground != null) mForeground.setTintMode(mode);
+    }
+    public android.graphics.PorterDuff.Mode getForegroundTintMode() { return mForegroundTintMode; }
+    public void setForegroundTintBlendMode(android.graphics.BlendMode mode) {
+        mForegroundTintBlendMode = mode;
+        if (mForeground != null) mForeground.setTintBlendMode(mode);
+    }
+    public android.graphics.BlendMode getForegroundTintBlendMode() {
+        return mForegroundTintBlendMode;
+    }
+    public int getSolidColor() { return mBackgroundColor; }
+    public void setDrawingCacheBackgroundColor(int color) { mDrawingCacheBackgroundColor = color; }
+    public int getDrawingCacheBackgroundColor() { return mDrawingCacheBackgroundColor; }
 
     public void refreshDrawableState() {
         if (mBackground != null && mBackground.isStateful()) {
             mBackground.setState(getDrawableState());
         }
+        if (mForeground != null && mForeground.isStateful()) {
+            mForeground.setState(getDrawableState());
+        }
+        drawableStateChanged();
     }
 
     public final int[] getDrawableState() {
@@ -916,6 +1679,41 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mPressed) states[index++] = 16842919;
         if (mHovered) states[index++] = 16843623;
         return states;
+    }
+
+    protected void drawableStateChanged() {
+    }
+
+    public void drawableHotspotChanged(float x, float y) {
+    }
+
+    public void dispatchDrawableHotspotChanged(float x, float y) {
+        drawableHotspotChanged(x, y);
+    }
+
+    protected int[] onCreateDrawableState(int extraSpace) {
+        int[] states = getDrawableState();
+        int[] result = new int[states.length + extraSpace];
+        System.arraycopy(states, 0, result, 0, states.length);
+        return result;
+    }
+
+    protected static int[] mergeDrawableStates(int[] baseState, int[] additionalState) {
+        int i = baseState.length - 1;
+        while (i >= 0 && baseState[i] == 0) i--;
+        for (int state : additionalState) {
+            if (state != 0) baseState[++i] = state;
+        }
+        return baseState;
+    }
+
+    public void jumpDrawablesToCurrentState() {
+        if (mBackground != null) mBackground.jumpToCurrentState();
+        if (mForeground != null) mForeground.jumpToCurrentState();
+    }
+
+    protected boolean verifyDrawable(Drawable who) {
+        return who == mBackground || who == mForeground;
     }
 
     public ViewOverlay getOverlay() {
@@ -978,6 +1776,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean isAttachedToWindow() { return mAttachedToWindow; }
+    public boolean isTemporarilyDetached() { return false; }
+    public void setHasTransientState(boolean hasTransientState) {
+        if (mHasTransientState != hasTransientState) {
+            mHasTransientState = hasTransientState;
+            if (mParent != null) mParent.childHasTransientStateChanged(this, hasTransientState);
+        }
+    }
+    public boolean hasTransientState() { return mHasTransientState; }
     public boolean isLaidOut() { return mLaidOut; }
     protected void onAttachedToWindow() { }
     protected void onDetachedFromWindow() { }
@@ -999,6 +1805,17 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public IBinder getWindowToken() { return null; }
     public IBinder getApplicationWindowToken() { return null; }
+    public int getWindowAttachCount() { return mAttachedToWindow ? 1 : 0; }
+    public long getUniqueDrawingId() { return System.identityHashCode(this); }
+    public android.view.WindowId getWindowId() { return null; }
+    public void getWindowVisibleDisplayFrame(Rect outRect) {
+        if (outRect == null) return;
+        outRect.set(0, 0, getWidth(), getHeight());
+    }
+    public android.view.Display getDisplay() {
+        return mContext == null ? null : mContext.getDisplay();
+    }
+    public android.os.Handler getHandler() { return null; }
     public void onFinishTemporaryDetach() { }
     public void onStartTemporaryDetach() { }
 
@@ -1044,8 +1861,28 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return VmViewHost.removeCallbacks(this, action);
     }
 
-    public View findViewById(int id) {
-        return id == NO_ID || mId != id ? null : this;
+    public <T extends View> T findViewById(int id) {
+        return id == NO_ID || mId != id ? null : (T) this;
+    }
+
+    public final <T extends View> T requireViewById(int id) {
+        T view = this.<T>findViewById(id);
+        if (view == null) throw new IllegalArgumentException("ID does not reference a View");
+        return view;
+    }
+
+    public static View inflate(Context context, int resource, ViewGroup root) {
+        return LayoutInflater.from(context).inflate(resource, root);
+    }
+
+    public void findViewsWithText(ArrayList<View> outViews, CharSequence searched, int flags) {
+        if (outViews == null || searched == null) return;
+        if ((flags & FIND_VIEWS_WITH_CONTENT_DESCRIPTION) != 0
+                && getContentDescription() != null
+                && getContentDescription().toString().toLowerCase().contains(
+                        searched.toString().toLowerCase())) {
+            outViews.add(this);
+        }
     }
 
     public <T extends View> T findViewWithTag(Object tag) {
@@ -1069,6 +1906,19 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public String[] getAutofillHints() { return mAutofillHints == null ? null : mAutofillHints.clone(); }
     public void setImportantForAutofill(int mode) { mImportantForAutofill = mode; }
     public int getImportantForAutofill() { return mImportantForAutofill; }
+    public boolean isImportantForAutofill() {
+        return mImportantForAutofill != IMPORTANT_FOR_AUTOFILL_NO
+                && mImportantForAutofill != IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS;
+    }
+    public final android.view.autofill.AutofillId getAutofillId() {
+        if (mAutofillId == null) {
+            mAutofillId = android.view.autofill.AutofillId.create(this, -1);
+        }
+        return mAutofillId;
+    }
+    public void setAutofillId(android.view.autofill.AutofillId autofillId) {
+        mAutofillId = autofillId;
+    }
     public void setLabelFor(int id) { mLabelFor = id; }
     public int getLabelFor() { return mLabelFor; }
 
@@ -1078,6 +1928,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public int getImportantForAccessibility() {
         return VmViewHost.getImportantForAccessibility(this);
+    }
+
+    public boolean isImportantForAccessibility() {
+        int importance = getImportantForAccessibility();
+        return importance == IMPORTANT_FOR_ACCESSIBILITY_YES
+                || (importance == IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                    && (isClickable() || isFocusable() || mContentDescription != null));
     }
 
     public void setAccessibilityLiveRegion(int mode) {
@@ -1113,7 +1970,55 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void setAccessibilityPaneTitle(CharSequence accessibilityPaneTitle) {
-        setContentDescription(accessibilityPaneTitle);
+        mAccessibilityPaneTitle = accessibilityPaneTitle;
+        if (mViewTreeObserver != null) mViewTreeObserver.dispatchOnGlobalLayout();
+    }
+
+    public CharSequence getAccessibilityPaneTitle() { return mAccessibilityPaneTitle; }
+    public void setStateDescription(CharSequence stateDescription) { mStateDescription = stateDescription; }
+    public CharSequence getStateDescription() { return mStateDescription; }
+    public void setSupplementalDescription(CharSequence description) {
+        mSupplementalDescription = description;
+    }
+    public CharSequence getSupplementalDescription() { return mSupplementalDescription; }
+    public void setAccessibilityHeading(boolean isHeading) { mAccessibilityHeading = isHeading; }
+    public boolean isAccessibilityHeading() { return mAccessibilityHeading; }
+    public boolean isAccessibilityFocused() { return mAccessibilityFocused; }
+    public boolean performAccessibilityAction(int action, Bundle arguments) {
+        if (mAccessibilityDelegate != null) {
+            return mAccessibilityDelegate.performAccessibilityAction(this, action, arguments);
+        }
+        return false;
+    }
+    public AccessibilityNodeProvider getAccessibilityNodeProvider() {
+        return mAccessibilityDelegate == null ? null
+                : mAccessibilityDelegate.getAccessibilityNodeProvider(this);
+    }
+    public void setScreenReaderFocusable(boolean screenReaderFocusable) {
+        mScreenReaderFocusable = screenReaderFocusable;
+    }
+    public boolean isScreenReaderFocusable() { return mScreenReaderFocusable; }
+    public void setAccessibilityDataSensitive(int mode) { mAccessibilityDataSensitive = mode; }
+    public boolean isAccessibilityDataSensitive() { return mAccessibilityDataSensitive == 1; }
+    public void setContentSensitivity(int mode) { mContentSensitivity = mode; }
+    public boolean isContentSensitive() { return mContentSensitivity == 1; }
+    public void setImportantForContentCapture(int mode) { mImportantForContentCapture = mode; }
+    public int getImportantForContentCapture() { return mImportantForContentCapture; }
+    public boolean isImportantForContentCapture() {
+        return mImportantForContentCapture == 1 || mImportantForContentCapture == 0;
+    }
+    public void setAutoHandwritingEnabled(boolean enabled) { mAutoHandwritingEnabled = enabled; }
+    public boolean isAutoHandwritingEnabled() { return mAutoHandwritingEnabled; }
+    public void setAccessibilityTraversalBefore(int beforeId) { mAccessibilityTraversalBefore = beforeId; }
+    public int getAccessibilityTraversalBefore() { return mAccessibilityTraversalBefore; }
+    public void setAccessibilityTraversalAfter(int afterId) { mAccessibilityTraversalAfter = afterId; }
+    public int getAccessibilityTraversalAfter() { return mAccessibilityTraversalAfter; }
+
+    public void addChildrenForAccessibility(ArrayList<View> outChildren) {
+    }
+
+    public void addExtraDataToAccessibilityNodeInfo(AccessibilityNodeInfo info, String extraDataKey,
+                                                    Bundle arguments) {
     }
 
     public AccessibilityNodeInfo createAccessibilityNodeInfo() {
@@ -1151,11 +2056,24 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void releasePointerCapture() { }
     public boolean hasPointerCapture() { return false; }
 
-    public void setSystemUiVisibility(int visibility) { mSystemUiVisibility = visibility; }
+    public void setSystemUiVisibility(int visibility) {
+        if (mSystemUiVisibility != visibility) {
+            mSystemUiVisibility = visibility;
+            if (mOnSystemUiVisibilityChangeListener != null) {
+                mOnSystemUiVisibilityChangeListener.onSystemUiVisibilityChange(visibility);
+            }
+        }
+    }
     public int getSystemUiVisibility() { return mSystemUiVisibility; }
+    public int getWindowSystemUiVisibility() { return mSystemUiVisibility; }
+    public int getSourceLayoutResId() { return mSourceLayoutResId; }
+    public void setSourceLayoutResId(int sourceLayoutResId) {
+        mSourceLayoutResId = sourceLayoutResId;
+    }
     public WindowInsetsController getWindowInsetsController() { return new WindowInsetsControllerImpl(); }
     public WindowInsets getRootWindowInsets() { return VmViewHost.getRootWindowInsets(this); }
     public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {
+        mApplyWindowInsetsListener = listener;
         VmViewHost.setOnApplyWindowInsetsListener(this, listener);
     }
     public void requestApplyInsets() { VmViewHost.requestApplyInsets(this); }
@@ -1163,6 +2081,30 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mParent != null) mParent.requestFitSystemWindows();
     }
     public WindowInsets onApplyWindowInsets(WindowInsets insets) { return insets; }
+    private OnApplyWindowInsetsListener mApplyWindowInsetsListener;
+
+    public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
+        WindowInsets result = mApplyWindowInsetsListener == null
+                ? onApplyWindowInsets(insets)
+                : mApplyWindowInsetsListener.onApplyWindowInsets(this, insets);
+        if (result == null) result = insets;
+        if (!result.isConsumed()) result = result.consumeSystemWindowInsets();
+        return result;
+    }
+
+    public WindowInsets computeSystemWindowInsets(WindowInsets in, Rect outLocalInsets) {
+        if (outLocalInsets == null) return in;
+        outLocalInsets.set(in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(),
+                in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom());
+        return in.inset(outLocalInsets);
+    }
+
+    protected boolean fitSystemWindows(Rect insets) {
+        if (!mFitsSystemWindows || insets == null) return false;
+        setPadding(mPaddingLeft + insets.left, mPaddingTop + insets.top,
+                mPaddingRight + insets.right, mPaddingBottom + insets.bottom);
+        return true;
+    }
     public void setFitsSystemWindows(boolean fitSystemWindows) {
         mFitsSystemWindows = fitSystemWindows;
         VmViewHost.setFitsSystemWindows(this, fitSystemWindows);
@@ -1182,6 +2124,70 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void invalidateOutline() { invalidate(); }
     public void getOutline(Outline outline) { }
+    public void setOutlineAmbientShadowColor(int color) {
+        mOutlineAmbientShadowColor = color;
+        invalidate();
+    }
+    public int getOutlineAmbientShadowColor() { return mOutlineAmbientShadowColor; }
+    public void setOutlineSpotShadowColor(int color) {
+        mOutlineSpotShadowColor = color;
+        invalidate();
+    }
+    public int getOutlineSpotShadowColor() { return mOutlineSpotShadowColor; }
+
+    public void setStateListAnimator(android.animation.StateListAnimator animator) {
+        if (mStateListAnimator == animator) return;
+        if (mStateListAnimator != null) mStateListAnimator.setTarget(null);
+        mStateListAnimator = animator;
+        if (animator != null) animator.setTarget(this);
+    }
+
+    public android.animation.StateListAnimator getStateListAnimator() {
+        return mStateListAnimator;
+    }
+
+    public void setPointerIcon(PointerIcon pointerIcon) { mPointerIcon = pointerIcon; }
+    public PointerIcon getPointerIcon() { return mPointerIcon; }
+    public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
+        return mPointerIcon;
+    }
+
+    public void setFocusedByDefault(boolean focusedByDefault) {
+        mFocusedByDefault = focusedByDefault;
+        if (focusedByDefault) mFocusable = true;
+    }
+    public boolean isFocusedByDefault() { return mFocusedByDefault; }
+    public void setRevealOnFocusHint(boolean revealOnFocus) { mRevealOnFocusHint = revealOnFocus; }
+    public boolean getRevealOnFocusHint() { return mRevealOnFocusHint; }
+    public void setForceDarkAllowed(boolean allow) { mForceDarkAllowed = allow; }
+    public boolean isForceDarkAllowed() { return mForceDarkAllowed; }
+    public void setDefaultFocusHighlightEnabled(boolean enabled) {
+        mDefaultFocusHighlightEnabled = enabled;
+        invalidate();
+    }
+    public boolean getDefaultFocusHighlightEnabled() { return mDefaultFocusHighlightEnabled; }
+
+    public void setClipBounds(Rect clipBounds) {
+        mClipBounds = clipBounds == null ? null : new Rect(clipBounds);
+        invalidate();
+    }
+    public Rect getClipBounds() { return mClipBounds == null ? null : new Rect(mClipBounds); }
+    public boolean getClipBounds(Rect outRect) {
+        if (mClipBounds == null || outRect == null) return false;
+        outRect.set(mClipBounds);
+        return true;
+    }
+
+    public void setSystemGestureExclusionRects(java.util.List<Rect> rects) {
+        mSystemGestureExclusionRects = rects == null
+                ? new ArrayList<Rect>() : new ArrayList<>(rects);
+    }
+    public java.util.List<Rect> getSystemGestureExclusionRects() {
+        return new ArrayList<>(mSystemGestureExclusionRects);
+    }
+
+    public void setRequestedFrameRate(float frameRate) { mRequestedFrameRate = frameRate; }
+    public float getRequestedFrameRate() { return mRequestedFrameRate; }
 
     public boolean isInEditMode() { return false; }
     public boolean isHardwareAccelerated() { return true; }
@@ -1195,6 +2201,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (outRect != null) outRect.set(mLeft, mTop, mRight, mBottom);
     }
 
+    public void getFocusedRect(Rect r) {
+        getDrawingRect(r);
+    }
+
     public boolean getLocalVisibleRect(Rect r) {
         if (r == null) return false;
         r.set(0, 0, getWidth(), getHeight());
@@ -1202,13 +2212,35 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean getGlobalVisibleRect(Rect r) {
-        if (r == null) return false;
-        r.set(0, 0, getWidth(), getHeight());
-        return getWidth() > 0 && getHeight() > 0;
+        return getGlobalVisibleRect(r, null);
+    }
+
+    public boolean getGlobalVisibleRect(Rect r, android.graphics.Point globalOffset) {
+        if (r == null || !isShown() || getWidth() <= 0 || getHeight() <= 0) return false;
+        int[] location = new int[2];
+        getLocationOnScreen(location);
+        r.set(location[0], location[1],
+                location[0] + getWidth(), location[1] + getHeight());
+        if (globalOffset != null) globalOffset.set(location[0], location[1]);
+        return true;
     }
 
     public void getLocationOnScreen(int[] outLocation) {
         getLocationInWindow(outLocation);
+    }
+
+    public void getLocationInSurface(int[] outLocation) {
+        getLocationInWindow(outLocation);
+    }
+
+    public boolean gatherTransparentRegion(android.graphics.Region region) {
+        if (region == null || mVisibility != VISIBLE) return false;
+        int[] location = new int[2];
+        getLocationInWindow(location);
+        Rect bounds = new Rect(location[0], location[1],
+                location[0] + getWidth(), location[1] + getHeight());
+        region.op(bounds, android.graphics.Region.Op.DIFFERENCE);
+        return true;
     }
 
     public void getLocationInWindow(int[] outLocation) {
@@ -1226,6 +2258,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean isOpaque() { return false; }
+    public boolean onSetAlpha(int alpha) { return false; }
+    protected void onAnimationStart() { }
+    protected void onAnimationEnd() { }
+    public boolean hasOverlappingRendering() { return mOverlappingRendering; }
+    public final boolean getHasOverlappingRendering() { return hasOverlappingRendering(); }
+    public void forceHasOverlappingRendering(boolean hasOverlappingRendering) {
+        mOverlappingRendering = hasOverlappingRendering;
+    }
     public boolean canScrollHorizontally(int direction) { return false; }
     public boolean canScrollVertically(int direction) { return false; }
     public int getAutofillType() { return 0; }
@@ -1233,9 +2273,68 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void autofill(AutofillValue value) { }
     public int getDrawingCacheQuality() { return DRAWING_CACHE_QUALITY_AUTO; }
     public void setDrawingCacheQuality(int quality) { }
-    public void destroyDrawingCache() { }
+    public void destroyDrawingCache() {
+        if (mDrawingCache != null) {
+            mDrawingCache.recycle();
+            mDrawingCache = null;
+        }
+    }
     public boolean isInTouchMode() { return true; }
     public Object getViewRootImpl() { return null; }
+    public int getContentSensitivity() { return mContentSensitivity; }
+    public int getExplicitStyle() { return mExplicitStyle; }
+    public int[] getAttributeResolutionStack(int attribute) {
+        return new int[0];
+    }
+    public java.util.Map<Integer, Integer> getAttributeSourceResourceMap() {
+        return new java.util.HashMap<>(mAttributeSourceResourceMap);
+    }
+    public KeyEvent.DispatcherState getKeyDispatcherState() { return null; }
+    public void dispatchStartTemporaryDetach() { onStartTemporaryDetach(); }
+    public void dispatchFinishTemporaryDetach() { onFinishTemporaryDetach(); }
+    public boolean dispatchUnhandledMove(View focused, int direction) {
+        return mParent != null && mParent.focusSearch(focused, direction) != null;
+    }
+    public void requestUnbufferedDispatch(MotionEvent event) {
+        mUnbufferedDispatchRequested = true;
+    }
+    public void dispatchSystemUiVisibilityChanged(int visibility) {
+        onWindowSystemUiVisibilityChanged(visibility);
+        if (mOnSystemUiVisibilityChangeListener != null) {
+            mOnSystemUiVisibilityChangeListener.onSystemUiVisibilityChange(visibility);
+        }
+    }
+    public void dispatchWindowSystemUiVisiblityChanged(int visibility) {
+        onWindowSystemUiVisibilityChanged(visibility);
+    }
+    public void onWindowSystemUiVisibilityChanged(int visible) { }
+    public void setLayerPaint(Paint paint) {
+        mLayerPaint = paint;
+        invalidate();
+    }
+    public void setPreferKeepClear(boolean preferKeepClear) { mPreferKeepClear = preferKeepClear; }
+    public boolean isPreferKeepClear() { return mPreferKeepClear; }
+    public void setPreferKeepClearRects(java.util.List<Rect> rects) {
+        setSystemGestureExclusionRects(rects);
+    }
+    public java.util.List<Rect> getPreferKeepClearRects() {
+        return getSystemGestureExclusionRects();
+    }
+    public void setFrameContentVelocity(float pixelsPerSecond) {
+        mFrameContentVelocity = Math.max(0f, pixelsPerSecond);
+    }
+    public float getFrameContentVelocity() { return mFrameContentVelocity; }
+    public void setHandwritingBoundsOffsets(float left, float top, float right, float bottom) {
+        mHandwritingOffsetLeft = left;
+        mHandwritingOffsetTop = top;
+        mHandwritingOffsetRight = right;
+        mHandwritingOffsetBottom = bottom;
+    }
+    public float getHandwritingBoundsOffsetLeft() { return mHandwritingOffsetLeft; }
+    public float getHandwritingBoundsOffsetTop() { return mHandwritingOffsetTop; }
+    public float getHandwritingBoundsOffsetRight() { return mHandwritingOffsetRight; }
+    public float getHandwritingBoundsOffsetBottom() { return mHandwritingOffsetBottom; }
+    public boolean isVisibleToUserForAutofill(int virtualId) { return isShown(); }
 
     public void setTransitionName(String transitionName) { }
     public String getTransitionName() { return null; }
@@ -1295,7 +2394,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     @Override
     public void invalidateDrawable(Drawable who) {
-        if (who == mBackground) invalidate();
+        if (who == mBackground || who == mForeground) invalidate();
     }
 
     @Override
@@ -1314,6 +2413,30 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public boolean showContextMenu(float x, float y) {
         return mParent != null && mParent.showContextMenuForChild(this, x, y);
+    }
+
+    public void createContextMenu(ContextMenu menu) {
+        if (mOnCreateContextMenuListener != null) {
+            mOnCreateContextMenuListener.onCreateContextMenu(menu, this, getContextMenuInfo());
+        }
+    }
+
+    protected ContextMenu.ContextMenuInfo getContextMenuInfo() { return null; }
+
+    public ActionMode startActionMode(ActionMode.Callback callback) {
+        return mParent == null ? null : mParent.startActionModeForChild(this, callback);
+    }
+
+    public ActionMode startActionMode(ActionMode.Callback callback, int type) {
+        return mParent == null ? null : mParent.startActionModeForChild(this, callback, type);
+    }
+
+    public boolean requestRectangleOnScreen(Rect rectangle) {
+        return requestRectangleOnScreen(rectangle, false);
+    }
+
+    public boolean requestRectangleOnScreen(Rect rectangle, boolean immediate) {
+        return mParent != null && mParent.requestChildRectangleOnScreen(this, rectangle, immediate);
     }
 
     public void bringToFront() {

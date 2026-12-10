@@ -39,6 +39,7 @@ public abstract class Drawable {
     private int mLevel;
     private int mChangingConfigurations;
     private ColorFilter mColorFilter;
+    private android.graphics.BlendMode mTintBlendMode;
 
     public Drawable() {
     }
@@ -263,6 +264,15 @@ public abstract class Drawable {
     }
 
     public void setTintMode(PorterDuff.Mode tintMode) {
+    }
+
+    public void setTintBlendMode(android.graphics.BlendMode blendMode) {
+        mTintBlendMode = blendMode;
+        invalidateSelf();
+    }
+
+    public android.graphics.BlendMode getTintBlendMode() {
+        return mTintBlendMode;
     }
 
     @Override
