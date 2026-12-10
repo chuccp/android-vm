@@ -275,6 +275,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected float mHandwritingOffsetTop;
     protected float mHandwritingOffsetRight;
     protected float mHandwritingOffsetBottom;
+    protected boolean mHandwritingDelegate;
+    protected boolean mCredential;
+    protected int mHandwritingDelegateFlags;
 
     private Drawable mBackground;
     private Object mAnimation;
@@ -289,6 +292,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     private java.util.Map<Integer, Integer> mAttributeSourceResourceMap = new java.util.HashMap<>();
     private SparseIntArray mAttributeResolutionStack = new SparseIntArray();
     private OnReceiveContentListener mOnReceiveContentListener;
+    private String mAllowedHandwritingDelegatePackage;
+    private String mAllowedHandwritingDelegatorPackage;
+    private Runnable mHandwritingDelegatorCallback;
+    private android.credentials.GetCredentialRequest mPendingCredentialRequest;
+    private android.os.OutcomeReceiver<android.credentials.GetCredentialResponse,
+            android.credentials.GetCredentialException> mPendingCredentialCallback;
     private java.util.List<Rect> mSystemGestureExclusionRects = new ArrayList<>();
     private float mRequestedFrameRate = 0f;
     private Drawable mHorizontalScrollbarThumbDrawable;
@@ -296,6 +305,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     private Drawable mVerticalScrollbarThumbDrawable;
     private Drawable mVerticalScrollbarTrackDrawable;
     private ScrollCaptureCallback mScrollCaptureCallback;
+    private WindowInsetsAnimation.Callback mWindowInsetsAnimationCallback;
     private CalledFromWrongThreadListener mCalledFromWrongThreadListener;
     private OnClickListener mOnClickListener;
     private OnLongClickListener mOnLongClickListener;
@@ -585,6 +595,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mOverlay != null) mOverlay.draw(canvas);
         canvas.restoreToCount(saveCount);
     }
+
+    protected void onDrawScrollBars(Canvas canvas) { }
+    public void buildLayer() {
+        if (mLayerType == LAYER_TYPE_NONE) mLayerType = LAYER_TYPE_HARDWARE;
+        invalidate();
+    }
+    public boolean checkInputConnectionProxy(View view) { return false; }
+    public boolean isShowingLayoutBounds() { return false; }
 
     protected void drawBackground(Canvas canvas) {
         if (mBackground != null) {
@@ -2077,6 +2095,36 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         VmViewHost.setOnApplyWindowInsetsListener(this, listener);
     }
     public void requestApplyInsets() { VmViewHost.requestApplyInsets(this); }
+    public void setWindowInsetsAnimationCallback(WindowInsetsAnimation.Callback callback) {
+        if (mWindowInsetsAnimationCallback == callback) return;
+        if (mWindowInsetsAnimationCallback != null) {
+            dispatchWindowInsetsAnimationEnd(new WindowInsetsAnimation(0, null, 0));
+        }
+        mWindowInsetsAnimationCallback = callback;
+    }
+    public WindowInsetsAnimation.Callback getWindowInsetsAnimationCallback() {
+        return mWindowInsetsAnimationCallback;
+    }
+    public void dispatchWindowInsetsAnimationPrepare(WindowInsetsAnimation animation) {
+        if (mWindowInsetsAnimationCallback != null) {
+            mWindowInsetsAnimationCallback.onPrepare(animation);
+        }
+    }
+    public WindowInsetsAnimation.Bounds dispatchWindowInsetsAnimationStart(
+            WindowInsetsAnimation animation, WindowInsetsAnimation.Bounds bounds) {
+        return mWindowInsetsAnimationCallback == null
+                ? bounds : mWindowInsetsAnimationCallback.onStart(animation, bounds);
+    }
+    public WindowInsets dispatchWindowInsetsAnimationProgress(
+            WindowInsets insets, java.util.List<WindowInsetsAnimation> runningAnimations) {
+        return mWindowInsetsAnimationCallback == null
+                ? insets : mWindowInsetsAnimationCallback.onProgress(insets, runningAnimations);
+    }
+    public void dispatchWindowInsetsAnimationEnd(WindowInsetsAnimation animation) {
+        if (mWindowInsetsAnimationCallback != null) {
+            mWindowInsetsAnimationCallback.onEnd(animation);
+        }
+    }
     public void requestFitSystemWindows() {
         if (mParent != null) mParent.requestFitSystemWindows();
     }
@@ -2334,7 +2382,71 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public float getHandwritingBoundsOffsetTop() { return mHandwritingOffsetTop; }
     public float getHandwritingBoundsOffsetRight() { return mHandwritingOffsetRight; }
     public float getHandwritingBoundsOffsetBottom() { return mHandwritingOffsetBottom; }
+    public void setIsHandwritingDelegate(boolean isHandwritingDelegate) {
+        mHandwritingDelegate = isHandwritingDelegate;
+    }
+    public boolean isHandwritingDelegate() { return mHandwritingDelegate; }
+    public void setHandwritingDelegateFlags(int flags) { mHandwritingDelegateFlags = flags; }
+    public int getHandwritingDelegateFlags() { return mHandwritingDelegateFlags; }
+    public void setAllowedHandwritingDelegatePackage(String allowedPackageName) {
+        mAllowedHandwritingDelegatePackage = allowedPackageName;
+    }
+    public String getAllowedHandwritingDelegatePackageName() {
+        return mAllowedHandwritingDelegatePackage;
+    }
+    public void setAllowedHandwritingDelegatorPackage(String allowedPackageName) {
+        mAllowedHandwritingDelegatorPackage = allowedPackageName;
+    }
+    public String getAllowedHandwritingDelegatorPackageName() {
+        return mAllowedHandwritingDelegatorPackage;
+    }
+    public void setHandwritingDelegatorCallback(Runnable callback) {
+        mHandwritingDelegatorCallback = callback;
+    }
+    public Runnable getHandwritingDelegatorCallback() {
+        return mHandwritingDelegatorCallback;
+    }
+    public void setIsCredential(boolean isCredential) { mCredential = isCredential; }
+    public boolean isCredential() { return mCredential; }
+    public void setPendingCredentialRequest(
+            android.credentials.GetCredentialRequest request,
+            android.os.OutcomeReceiver<android.credentials.GetCredentialResponse,
+                    android.credentials.GetCredentialException> callback) {
+        mPendingCredentialRequest = request;
+        mPendingCredentialCallback = callback;
+    }
+    public android.credentials.GetCredentialRequest getPendingCredentialRequest() {
+        return mPendingCredentialRequest;
+    }
+    public android.os.OutcomeReceiver<android.credentials.GetCredentialResponse,
+            android.credentials.GetCredentialException> getPendingCredentialCallback() {
+        return mPendingCredentialCallback;
+    }
+    public void clearPendingCredentialRequest() {
+        mPendingCredentialRequest = null;
+        mPendingCredentialCallback = null;
+    }
     public boolean isVisibleToUserForAutofill(int virtualId) { return isShown(); }
+
+    public void dispatchProvideStructure(ViewStructure structure) {
+        if (structure != null) onProvideStructure(structure);
+    }
+
+    public void dispatchProvideAutofillStructure(ViewStructure structure, int flags) {
+        if (structure != null) onProvideAutofillStructure(structure, flags);
+    }
+
+    public void onProvideStructure(ViewStructure structure) { }
+    public void onProvideAutofillStructure(ViewStructure structure, int autofillFlags) { }
+    public void onProvideContentCaptureStructure(ViewStructure structure, int flags) { }
+    public void onProvideVirtualStructure(ViewStructure structure) { }
+    public void onProvideAutofillVirtualStructure(ViewStructure structure, int flags) { }
+
+    public void dispatchScrollCaptureSearch(
+            Rect localVisibleRect, android.graphics.Point windowOffset,
+            java.util.function.Consumer<ScrollCaptureTarget> targets) {
+        onScrollCaptureSearch(localVisibleRect, windowOffset, targets);
+    }
 
     public void setTransitionName(String transitionName) { }
     public String getTransitionName() { return null; }

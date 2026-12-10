@@ -15,8 +15,9 @@ public final class WindowInsetsAnimation {
             this.dispatchMode = dispatchMode;
         }
         public final int getDispatchMode() { return dispatchMode; }
-        public WindowInsetsAnimation onStart(WindowInsetsAnimation animation,
-                                             Bounds bounds) { return animation; }
+        public Bounds onStart(WindowInsetsAnimation animation, Bounds bounds) {
+            return bounds;
+        }
         public abstract WindowInsets onProgress(WindowInsets insets,
                 java.util.List<WindowInsetsAnimation> runningAnimations);
         public void onEnd(WindowInsetsAnimation animation) { }

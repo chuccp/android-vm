@@ -426,6 +426,47 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         }
     }
 
+    @Override
+    public void dispatchWindowInsetsAnimationPrepare(WindowInsetsAnimation animation) {
+        super.dispatchWindowInsetsAnimationPrepare(animation);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchWindowInsetsAnimationPrepare(animation);
+        }
+    }
+
+    @Override
+    public WindowInsetsAnimation.Bounds dispatchWindowInsetsAnimationStart(
+            WindowInsetsAnimation animation, WindowInsetsAnimation.Bounds bounds) {
+        WindowInsetsAnimation.Bounds result =
+                super.dispatchWindowInsetsAnimationStart(animation, bounds);
+        for (View child : mChildren) {
+            if (child != null) {
+                result = child.dispatchWindowInsetsAnimationStart(animation, result);
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public WindowInsets dispatchWindowInsetsAnimationProgress(
+            WindowInsets insets, java.util.List<WindowInsetsAnimation> runningAnimations) {
+        WindowInsets result = super.dispatchWindowInsetsAnimationProgress(insets, runningAnimations);
+        for (View child : mChildren) {
+            if (child != null) {
+                result = child.dispatchWindowInsetsAnimationProgress(result, runningAnimations);
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public void dispatchWindowInsetsAnimationEnd(WindowInsetsAnimation animation) {
+        super.dispatchWindowInsetsAnimationEnd(animation);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchWindowInsetsAnimationEnd(animation);
+        }
+    }
+
     public long getDrawingTime() {
         return mDrawingTime;
     }
