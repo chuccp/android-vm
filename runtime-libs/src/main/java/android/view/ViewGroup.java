@@ -42,6 +42,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     private boolean mClipToPadding = true;
     private boolean mAddStatesFromChildren;
     private boolean mChildrenDrawingOrderEnabled;
+    private ViewGroupOverlay mViewGroupOverlay;
     private boolean mAlwaysDrawnWithCacheEnabled = true;
     private boolean mAnimationCacheEnabled = true;
     private boolean mTransitionGroup;
@@ -1150,6 +1151,313 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     @Override
     public CharSequence getAccessibilityClassName() {
         return ViewGroup.class.getName();
+    }
+
+    private View findChildUnder(MotionEvent event, int pointerIndex) {
+        if (event == null) return null;
+        float x = event.getX(pointerIndex) - getScrollX();
+        float y = event.getY(pointerIndex) - getScrollY();
+        for (int i = mChildren.length - 1; i >= 0; i--) {
+            View child = mChildren[i];
+            if (child == null || child.getVisibility() != VISIBLE) continue;
+            if (x >= child.getLeft() && x < child.getRight()
+                    && y >= child.getTop() && y < child.getBottom()) {
+                return child;
+            }
+        }
+        return null;
+    }
+
+    private MotionEvent eventForChild(MotionEvent event, View child) {
+        MotionEvent local = MotionEvent.obtain(event);
+        local.offsetLocation(child.getScrollX() - child.getLeft(),
+                child.getScrollY() - child.getTop());
+        return local;
+    }
+
+    private boolean dispatchPointerToChild(View child, MotionEvent event,
+                                           int dispatchKind) {
+        if (child == null) return false;
+        MotionEvent local = eventForChild(event, child);
+        try {
+            switch (dispatchKind) {
+                case 0:
+                    return child.dispatchHoverEvent(local);
+                case 1:
+                    return child.dispatchGenericPointerEvent(local);
+                default:
+                    return child.dispatchGenericMotionEvent(local);
+            }
+        } finally {
+            local.recycle();
+        }
+    }
+
+    @Override
+    public boolean dispatchUnhandledMove(View focused, int direction) {
+        View child = getFocusedChild();
+        return (child != null && child.dispatchUnhandledMove(focused, direction))
+                || super.dispatchUnhandledMove(focused, direction);
+    }
+
+    @Override
+    public void dispatchWindowFocusChanged(boolean hasFocus) {
+        super.dispatchWindowFocusChanged(hasFocus);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchWindowFocusChanged(hasFocus);
+        }
+    }
+
+    @Override
+    public void dispatchDisplayHint(int hint) {
+        super.dispatchDisplayHint(hint);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchDisplayHint(hint);
+        }
+    }
+
+    @Override
+    public boolean dispatchDragEvent(DragEvent event) {
+        View target = event != null ? findChildUnder(event.getX(), event.getY()) : null;
+        if (target != null && target.dispatchDragEvent(event)) return true;
+        return super.dispatchDragEvent(event);
+    }
+
+    private View findChildUnder(float x, float y) {
+        float localX = x - getScrollX();
+        float localY = y - getScrollY();
+        for (int i = mChildren.length - 1; i >= 0; i--) {
+            View child = mChildren[i];
+            if (child == null || child.getVisibility() != VISIBLE) continue;
+            if (localX >= child.getLeft() && localX < child.getRight()
+                    && localY >= child.getTop() && localY < child.getBottom()) {
+                return child;
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public void dispatchWindowSystemUiVisiblityChanged(int visibility) {
+        super.dispatchWindowSystemUiVisiblityChanged(visibility);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchWindowSystemUiVisiblityChanged(visibility);
+        }
+    }
+
+    @Override
+    public void dispatchSystemUiVisibilityChanged(int visibility) {
+        super.dispatchSystemUiVisibilityChanged(visibility);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchSystemUiVisibilityChanged(visibility);
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEventPreIme(KeyEvent event) {
+        View focused = getFocusedChild();
+        return (focused != null && focused.dispatchKeyEventPreIme(event))
+                || super.dispatchKeyEventPreIme(event);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        View focused = getFocusedChild();
+        return (focused != null && focused.dispatchKeyEvent(event))
+                || super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchKeyShortcutEvent(KeyEvent event) {
+        View focused = getFocusedChild();
+        return (focused != null && focused.dispatchKeyShortcutEvent(event))
+                || super.dispatchKeyShortcutEvent(event);
+    }
+
+    @Override
+    public boolean dispatchTrackballEvent(MotionEvent event) {
+        View focused = getFocusedChild();
+        return (focused != null && focused.dispatchTrackballEvent(event))
+                || super.dispatchTrackballEvent(event);
+    }
+
+    @Override
+    public boolean dispatchCapturedPointerEvent(MotionEvent event) {
+        View focused = getFocusedChild();
+        return (focused != null && focused.dispatchCapturedPointerEvent(event))
+                || super.dispatchCapturedPointerEvent(event);
+    }
+
+    @Override
+    public void dispatchPointerCaptureChanged(boolean hasCapture) {
+        super.dispatchPointerCaptureChanged(hasCapture);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchPointerCaptureChanged(hasCapture);
+        }
+    }
+
+    @Override
+    public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
+        View child = findChildUnder(event, pointerIndex);
+        if (child != null) {
+            MotionEvent local = eventForChild(event, child);
+            try {
+                PointerIcon icon = child.onResolvePointerIcon(local, pointerIndex);
+                if (icon != null) return icon;
+            } finally {
+                local.recycle();
+            }
+        }
+        return super.onResolvePointerIcon(event, pointerIndex);
+    }
+
+    @Override
+    protected boolean dispatchHoverEvent(MotionEvent event) {
+        View child = findChildUnder(event, event.getActionIndex());
+        return dispatchPointerToChild(child, event, 0) || super.dispatchHoverEvent(event);
+    }
+
+    @Override
+    protected boolean dispatchGenericPointerEvent(MotionEvent event) {
+        View child = findChildUnder(event, event.getActionIndex());
+        return dispatchPointerToChild(child, event, 1)
+                || super.dispatchGenericPointerEvent(event);
+    }
+
+    @Override
+    protected boolean dispatchGenericFocusedEvent(MotionEvent event) {
+        View focused = getFocusedChild();
+        return (focused != null && focused.dispatchGenericFocusedEvent(event))
+                || super.dispatchGenericFocusedEvent(event);
+    }
+
+    @Override
+    public void dispatchStartTemporaryDetach() {
+        super.dispatchStartTemporaryDetach();
+        for (View child : mChildren) {
+            if (child != null) child.dispatchStartTemporaryDetach();
+        }
+    }
+
+    @Override
+    public void dispatchFinishTemporaryDetach() {
+        super.dispatchFinishTemporaryDetach();
+        for (View child : mChildren) {
+            if (child != null) child.dispatchFinishTemporaryDetach();
+        }
+    }
+
+    @Override
+    public void dispatchProvideStructure(ViewStructure structure) {
+        super.dispatchProvideStructure(structure);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchProvideStructure(structure);
+        }
+    }
+
+    @Override
+    public void dispatchProvideAutofillStructure(ViewStructure structure, int flags) {
+        super.dispatchProvideAutofillStructure(structure, flags);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchProvideAutofillStructure(structure, flags);
+        }
+    }
+
+    @Override
+    public void addExtraDataToAccessibilityNodeInfo(
+            android.view.accessibility.AccessibilityNodeInfo info,
+            String extraDataKey, Bundle arguments) {
+        super.addExtraDataToAccessibilityNodeInfo(info, extraDataKey, arguments);
+        for (View child : mChildren) {
+            if (child != null) {
+                child.addExtraDataToAccessibilityNodeInfo(info, extraDataKey, arguments);
+            }
+        }
+    }
+
+    @Override
+    protected void dispatchSaveInstanceState(
+            android.util.SparseArray<android.os.Parcelable> container) {
+        super.dispatchSaveInstanceState(container);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchSaveInstanceState(container);
+        }
+    }
+
+    @Override
+    protected void dispatchRestoreInstanceState(
+            android.util.SparseArray<android.os.Parcelable> container) {
+        super.dispatchRestoreInstanceState(container);
+        for (View child : mChildren) {
+            if (child != null) child.dispatchRestoreInstanceState(container);
+        }
+    }
+
+    @Override
+    public boolean hasTransientState() {
+        if (super.hasTransientState()) return true;
+        for (View child : mChildren) {
+            if (child != null && child.hasTransientState()) return true;
+        }
+        return false;
+    }
+
+    @Override
+    public void jumpDrawablesToCurrentState() {
+        super.jumpDrawablesToCurrentState();
+        for (View child : mChildren) {
+            if (child != null) child.jumpDrawablesToCurrentState();
+        }
+    }
+
+    @Override
+    public boolean gatherTransparentRegion(android.graphics.Region region) {
+        boolean opaque = super.gatherTransparentRegion(region);
+        for (View child : mChildren) {
+            if (child != null && child.getVisibility() == VISIBLE) {
+                opaque &= child.gatherTransparentRegion(region);
+            }
+        }
+        return opaque;
+    }
+
+    @Override
+    public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
+        WindowInsets result = super.dispatchApplyWindowInsets(insets);
+        for (View child : mChildren) {
+            if (child != null && child.getVisibility() != GONE) {
+                child.dispatchApplyWindowInsets(result);
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public void setWindowInsetsAnimationCallback(WindowInsetsAnimation.Callback callback) {
+        super.setWindowInsetsAnimationCallback(callback);
+    }
+
+    @Override
+    public ViewGroupOverlay getOverlay() {
+        if (mViewGroupOverlay == null) mViewGroupOverlay = new ViewGroupOverlay();
+        return mViewGroupOverlay;
+    }
+
+    @Override
+    public void dispatchScrollCaptureSearch(
+            Rect localVisibleRect, android.graphics.Point windowOffset,
+            java.util.function.Consumer<ScrollCaptureTarget> targets) {
+        super.dispatchScrollCaptureSearch(localVisibleRect, windowOffset, targets);
+        for (View child : mChildren) {
+            if (child != null && child.isShown()) {
+                child.dispatchScrollCaptureSearch(localVisibleRect, windowOffset, targets);
+            }
+        }
+    }
+
+    @Override
+    public final void layout(int l, int t, int r, int b) {
+        super.layout(l, t, r, b);
     }
 
     public static class LayoutParams {
