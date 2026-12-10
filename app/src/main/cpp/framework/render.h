@@ -159,6 +159,7 @@ int32_t TextMeasureHeight(const uint16_t* chars, int32_t len, float text_size);
 // setMeasuredDimension/getXxx/setBackgroundColor/setTextColor + Canvas 类）
 // 到 RegisterFrameworkBuiltins 建好的 View 类上（幂等：重复调用无副作用）。
 void RegisterRenderPipeline(dexvm::runtime::ClassLinker* linker);
+void RegisterRenderCanvasBootstrap(dexvm::runtime::ClassLinker* linker);
 
 // 包一层 guest android.graphics.Canvas（mNativePtr 指向原生 Canvas）。
 dexvm::runtime::VObject* WrapCanvas(dexvm::runtime::VMState& state, Canvas* native);

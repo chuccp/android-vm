@@ -5,6 +5,7 @@ import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 
+import com.dexvm.host.platform.HostUiBridge;
 import com.dexvm.host.scene.GuestSceneView;
 import com.dexvm.host.scene.SceneDecoder;
 
@@ -66,13 +67,14 @@ final class SceneUiQuery {
 
     static JSONObject nodeJson(SceneDecoder.Node node, JSONArray children)
             throws Exception {
-        return new JSONObject()
+        JSONObject value = new JSONObject()
                 .put("object_id", node.objectId())
                 .put("parent_id", node.parentId())
                 .put("layer_id", node.layerId())
                 .put("view_id", node.guestViewId())
                 .put("guest_surface_id", node.guestSurfaceId())
                 .put("surface_external_active", node.surfaceExternalActive())
+                .put("host_view_id", node.hostViewId())
                 .put("class", nodeKind(node.kind()))
                 .put("node_kind", node.kind())
                 .put("node_generation", node.generation())
@@ -105,6 +107,8 @@ final class SceneUiQuery {
                 .put("collection", collectionJson(node))
                 .put("overscroll", overscrollJson(node))
                 .put("children", children);
+        applyHostViewSemantics(node, value);
+        return value;
     }
 
     static List<SceneDecoder.Node> matchingNodes(
@@ -259,6 +263,53 @@ final class SceneUiQuery {
                             (node.accessibilityCollectionFlags() & 2) != 0);
         }
         return value;
+    }
+
+    private static void applyHostViewSemantics(
+            SceneDecoder.Node node, JSONObject value) throws Exception {
+        if (node.kind() != SceneDecoder.NODE_HOST_VIEW) return;
+        View view = HostUiBridge.hostView(node.hostViewId());
+        if (view == null) return;
+        value.put("class", view.getClass().getName());
+        if (view instanceof android.widget.TextView) {
+            String text = valueOrEmpty(
+                    ((android.widget.TextView) view).getText());
+            if (!text.isEmpty()) value.put("text", text);
+        }
+        String description = valueOrEmpty(view.getContentDescription());
+        if (!description.isEmpty()) {
+            value.put("content_description", description);
+        }
+        int[] bounds = {
+                view.getLeft(), view.getTop(), view.getRight(), view.getBottom()
+        };
+        if (bounds[2] > bounds[0] || bounds[3] > bounds[1]) {
+            value.put("bounds", new JSONObject()
+                    .put("left", bounds[0])
+                    .put("top", bounds[1])
+                    .put("right", bounds[2])
+                    .put("bottom", bounds[3]))
+                    .put("bounds_string", "[" + bounds[0] + "," + bounds[1]
+                            + "][" + bounds[2] + "," + bounds[3] + "]");
+        }
+        value.put("visible", value.optBoolean("visible", false)
+                        && view.getVisibility() == View.VISIBLE
+                        && view.getAlpha() > 0f)
+                .put("clickable", view.isClickable())
+                .put("long_clickable", view.isLongClickable())
+                .put("focusable", view.isFocusable())
+                .put("focused", view.isFocused())
+                .put("enabled", view.isEnabled())
+                .put("selected", view.isSelected());
+        if (view instanceof android.widget.Checkable) {
+            android.widget.Checkable checkable = (android.widget.Checkable) view;
+            value.put("checkable", true)
+                    .put("checked", checkable.isChecked());
+        }
+    }
+
+    private static String valueOrEmpty(Object value) {
+        return value == null ? "" : String.valueOf(value);
     }
 
     private static String nodeKind(int kind) {

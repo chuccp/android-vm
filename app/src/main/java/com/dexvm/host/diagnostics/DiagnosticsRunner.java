@@ -4,8 +4,8 @@ import android.content.Context;
 import android.util.Log;
 
 import com.dexvm.host.NativeBridge;
-import com.dexvm.host.catalog.AssetInstaller;
 import com.dexvm.host.platform.TlsBridge;
+import com.dexvm.host.runtime.BridgeBoot;
 import com.dexvm.host.runtime.HostServiceSnapshot;
 
 /** Blocking device diagnostic entry points; callers own threading and UI updates. */
@@ -13,7 +13,7 @@ public final class DiagnosticsRunner {
     public static String runZhihu(Context context, String apkPath) {
         try {
             HostServiceSnapshot.push(context);
-            String runtime = AssetInstaller.install(context, "runtime.dex");
+            String runtime = BridgeBoot.resolve(context);
             return NativeBridge.nativeRunExam(runtime, apkPath);
         } catch (Throwable t) {
             return "error: " + t;
@@ -23,7 +23,7 @@ public final class DiagnosticsRunner {
     public static String runTls(Context context, String host) {
         try {
             TlsBridge.start();
-            String runtime = AssetInstaller.install(context, "runtime.dex");
+            String runtime = BridgeBoot.resolve(context);
             return NativeBridge.nativeRunTlsSelfTest(runtime, host);
         } catch (Throwable t) {
             return "FAIL " + t;

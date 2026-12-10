@@ -479,6 +479,17 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
     if (st != nullptr) {
       if (VClass* k = FindClassInLoaderChain(st, desc)) return k;
     }
+  }
+  // Bridge-only classes are the final fallback after runtime-lib (boot) and
+  // the target APK loader have had a chance to define the class.
+  if (bridge_class_resolver_ != nullptr) {
+    if (VClass* bridged =
+            bridge_class_resolver_(this, state, desc)) {
+      return bridged;
+    }
+    if (state != nullptr && state->HasPendingException()) return nullptr;
+  }
+  if (loader != nullptr) {
     // 4. Java loadClass 回落（docs 12 章 22.1）
     if (VClass* k = FindClassViaJavaLoadClass(state, loader, desc)) return k;
     if (state != nullptr && state->HasPendingException()) return nullptr;

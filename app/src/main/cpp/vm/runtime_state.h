@@ -118,6 +118,7 @@ struct GuestVmState {
   int32_t message_pool_size = 0;
   std::vector<ObjHeader*> shutdown_hooks;
   std::string current_process_name;
+  VObject* initial_application = nullptr;
   size_t idle_handler_runs = 0;
   std::map<std::string, VObject*> provider_instances;
   VObject* content_resolver = nullptr;

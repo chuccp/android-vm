@@ -445,13 +445,13 @@ void BindWellKnownNatives(VClass* klass) {
     IntrinsicFn fn;
   };
   static const Known kKnown[] = {
-      {"Landroid/view/VmWindowInsets;", "show", {"I"}, "V", WindowInsetsHostShow},
-      {"Landroid/view/VmWindowInsets;", "hide", {"I"}, "V", WindowInsetsHostHide},
-      {"Landroid/view/VmWindowInsets;", "appearance", {"I", "I"}, "V",
+      {"Landroid/view/VmHostWindowInsets;", "show", {"I"}, "V", WindowInsetsHostShow},
+      {"Landroid/view/VmHostWindowInsets;", "hide", {"I"}, "V", WindowInsetsHostHide},
+      {"Landroid/view/VmHostWindowInsets;", "appearance", {"I", "I"}, "V",
        WindowInsetsHostAppearance},
-      {"Landroid/view/VmWindowInsets;", "showIme", {}, "Z", WindowInsetsHostShowIme},
-      {"Landroid/view/VmWindowInsets;", "hideIme", {}, "Z", WindowInsetsHostHideIme},
-      {"Landroid/view/VmWindowInsets;", "appliedCount", {"I"}, "I",
+      {"Landroid/view/VmHostWindowInsets;", "showIme", {}, "Z", WindowInsetsHostShowIme},
+      {"Landroid/view/VmHostWindowInsets;", "hideIme", {}, "Z", WindowInsetsHostHideIme},
+      {"Landroid/view/VmHostWindowInsets;", "appliedCount", {"I"}, "I",
        WindowInsetsHostApplied},
       {"Ljava/lang/Float;", "floatToRawIntBits", {"F"}, "I", FloatFloatToRawIntBits},
       {"Ljava/lang/Float;", "intBitsToFloat", {"I"}, "F", FloatIntBitsToFloat},

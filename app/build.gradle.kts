@@ -42,10 +42,6 @@ android {
 
     sourceSets {
         getByName("main") {
-            // boot classpath（runtime.dex）：runtime-libs dex 任务产出自动落位
-            //（禁止手抄 app/src/main/assets/runtime.dex——陈旧副本事故根因）
-            assets.directories.add(
-                "${layout.buildDirectory.get().asFile}/generated/runtimeAssets")
             assets.directories.add(
                 "${layout.buildDirectory.get().asFile}/generated/hostViewAssets")
         }
@@ -60,16 +56,9 @@ android {
 
 dependencies {
     // 宿主物化面：guest androidx DrawerLayout -> 宿主真 DrawerLayout（原生
-    // 手势/动画/遮罩），其余 androidx 类由 guest 侧 runtime.dex 提供。
+    // 手势/动画/遮罩）。Guest 基础类来自 android-base.apk，其余缺失类按需
+    // 通过宿主反射窄桥加载；app 不再依赖 runtime.dex。
     implementation(project(":host-view-lib"))
-}
-
-// runtime.dex -> generated assets（:runtime-libs:dexRuntimeSdk 产出；恒新鲜）
-val copyRuntimeDexAssets = tasks.register<Copy>("copyRuntimeDexAssets") {
-    dependsOn(":runtime-libs:dexRuntimeSdk")
-    from(project(":runtime-libs").layout.buildDirectory.dir("runtime-dex"))
-    include("runtime*.dex")
-    into(layout.buildDirectory.dir("generated/runtimeAssets"))
 }
 
 val copyHostViewPackAsset = tasks.register<Copy>("copyHostViewPackAsset") {
@@ -80,6 +69,14 @@ val copyHostViewPackAsset = tasks.register<Copy>("copyHostViewPackAsset") {
     rename { "host-view-pack.apk" }
 }
 
+val copyAndroidBaseAsset = tasks.register<Copy>("copyAndroidBaseAsset") {
+    dependsOn(":runtime-lib:assembleDebug")
+    from(project(":runtime-lib").layout.buildDirectory.file(
+        "outputs/apk/debug/runtime-lib-debug.apk"))
+    into(layout.buildDirectory.dir("generated/hostViewAssets"))
+    rename { "android-base.apk" }
+}
+
 tasks.named("preBuild") {
-    dependsOn(copyRuntimeDexAssets, copyHostViewPackAsset)
+    dependsOn(copyHostViewPackAsset, copyAndroidBaseAsset)
 }

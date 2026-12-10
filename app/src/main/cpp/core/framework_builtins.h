@@ -26,6 +26,19 @@ struct VObject;
 // 须在 RegisterBuiltins 之后调用（依赖 Object/String/异常类）。
 void RegisterFrameworkBuiltins(ClassLinker* linker);
 
+// Registers only VM scheduler/process seams needed when Android base classes
+// are loaded from runtime-lib instead of the full framework builtin registrar.
+void RegisterBridgeOnlySeams(ClassLinker* linker);
+Value HostIdentityPackageName(VMState& state, VObject* self,
+                              const Value* args, size_t n, bool* ok);
+Value HostServicesWindowManager(VMState& state, VObject* self,
+                                const Value* args, size_t n, bool* ok);
+Value HostServicesAudioManager(VMState& state, VObject* self,
+                               const Value* args, size_t n, bool* ok);
+void SyncHostViewId(VObject* view, int32_t id);
+Value HostViewRegistryFind(VMState& state, VObject* self,
+                           const Value* args, size_t n, bool* ok);
+
 // Projects a guest Adapter's visible item labels and selected position for the
 // host Spinner bridge. Supports any adapter implementing getCount/getItem.
 std::vector<std::string> ProjectGuestSpinnerItems(VMState& state, VObject* view,

@@ -13,6 +13,7 @@ namespace dexvm::runtime {
 struct VClass;
 struct VMethod;
 struct VField;
+struct VMState;
 
 // ART 兼容对象头：managed object 只包含 8 字节 klass 指针。
 // monitor/identity 元数据不得占用实例字段区，否则 native 代码按 ART 的
@@ -82,6 +83,11 @@ struct VField {
   dex::DexFile* dex_file = nullptr;
   uint32_t field_idx = 0;
   bool is_static = false;
+  // Host-reflection field access. Guest fields leave this null and use their
+  // normal object/static slot.
+  bool (*bridge_fn)(VMState& state, VObject* receiver, VField* field,
+                    bool is_get, Value* value, bool* ok) = nullptr;
+  void* bridge_context = nullptr;
 };
 
 struct VMethod {
@@ -96,6 +102,8 @@ struct VMethod {
   uint32_t method_idx = 0;
   void* native_fn = nullptr;  // Intrinsic（core/intrinsic.h）或未派发前为空
   void* jni_native_fn = nullptr;  // RegisterNatives 原始 JNI 函数（经 trampoline 派发）
+  void* bridge_fn = nullptr;  // Host reflection bridge dispatcher
+  void* bridge_context = nullptr;  // Stable host bridge method metadata
   uint64_t guest_native_pc = 0;  // Guest Native VM 入口（0 = 未绑定）
   uint32_t guest_native_generation = 0;
 
@@ -106,7 +114,7 @@ struct VMethod {
   // 运行期抛 AbstractMethodError。
   bool HasImplementation() const {
     return code != nullptr || native_fn != nullptr || jni_native_fn != nullptr ||
-           guest_native_pc != 0;
+           bridge_fn != nullptr || guest_native_pc != 0;
   }
   bool IsStatic() const;
   bool IsDirect() const;  // static/private/constructor

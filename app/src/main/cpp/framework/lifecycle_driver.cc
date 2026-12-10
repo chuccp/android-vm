@@ -626,6 +626,7 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
           *reason = error_;
           return false;
         }
+        state_.guest.initial_application = application_;
         VField* app_f = FindInstanceField(activity_thread_->klass, "mInitialApplication");
         if (app_f != nullptr) SetRefField(activity_thread_, app_f->offset, application_);
         return true;

@@ -9,7 +9,7 @@
 
 namespace dexvm::bridge {
 
-constexpr uint16_t kSceneProtocolVersion = 7;
+constexpr uint16_t kSceneProtocolVersion = 8;
 constexpr uint32_t kSceneMaxNodes = 200000;
 constexpr uint32_t kSceneMaxLayers = 32;
 constexpr uint32_t kSceneMaxResources = 200000;

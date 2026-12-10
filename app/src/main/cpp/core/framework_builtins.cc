@@ -2506,7 +2506,7 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
         });
   }
   VClass* vm_toast =
-      MakeClass(linker, &all, "Landroid/widget/VmToast;", object, 0, pub | kAccFinal);
+      MakeClass(linker, &all, "Landroid/widget/VmHostToast;", object, 0, pub | kAccFinal);
   if (vm_toast != nullptr) {
     AddIntrinsicMethod(vm_toast, "show", {"Landroid/widget/Toast;"}, "V", stat,
                        [](VMState& s, VObject*, const Value* a, size_t n, bool* ok) {
@@ -2887,7 +2887,8 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
   }
 
   VClass* skia_path =
-      MakeClass(linker, &all, "Lcom/dexvm/runtime/SkiaPath;", object, 0, pub | kAccFinal);
+      MakeClass(linker, &all, "Landroid/graphics/VmHostSkiaPath;",
+                object, 0, pub | kAccFinal);
   if (skia_path != nullptr) {
     AddIntrinsicMethod(
         skia_path, "op", {"[F", "I", "[F", "I", "I"}, "[F", stat,
@@ -2980,9 +2981,10 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
 
   // java.util.VmLinkedList：lib LinkedList 节点遍历原生桥（启动期 app 模块
   // 追踪按 index 反复取节点，解释器下是 O(n²) 调用开销热点）。
-  // android.graphics.VmFonts：lib Typeface/FontFamily/Paint 的宿主字体桥
+  // android.graphics.VmHostFonts：runtime-lib 字体基础类的宿主字体桥
   // （真 Typeface 创建 + 文本度量；AOSP：字体解析与 shaping 在平台 native）。
-  VClass* vm_fonts = MakeClass(linker, &all, "Landroid/graphics/VmFonts;", object, 0, pub);
+  VClass* vm_fonts =
+      MakeClass(linker, &all, "Landroid/graphics/VmHostFonts;", object, 0, pub);
   if (vm_fonts != nullptr) {
     AddIntrinsicMethod(vm_fonts, "available", {}, "Z", stat, VmFontsAvailable);
     AddIntrinsicMethod(vm_fonts, "createFromFamily", {"Ljava/lang/String;", "I"}, "J", stat,
@@ -3009,19 +3011,19 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
                        VmLinkedListNode);
   }
 
-  // android.hardware.VmSensors：lib SensorManager 的宿主传感器桥钩子
+  // android.hardware.VmHostSensors：runtime-lib SensorManager 的宿主桥
   // （list() 描述表、pollEvent([F[J)I 事件轮询；宿主 SensorBridge.java 推送）。
   VClass* vm_sensors =
-      MakeClass(linker, &all, "Landroid/hardware/VmSensors;", object, 0, pub);
+      MakeClass(linker, &all, "Landroid/hardware/VmHostSensors;", object, 0, pub);
   if (vm_sensors != nullptr) {
     AddIntrinsicMethod(vm_sensors, "list", {}, "Ljava/lang/String;", stat, VmSensorsList);
     AddIntrinsicMethod(vm_sensors, "pollEvent", {"[F", "[J"}, "I", stat, VmSensorsPoll);
   }
 
-  // android.app.VmNotifications：lib NotificationManager 的宿主通知桥钩子
+  // android.app.VmHostNotifications：runtime-lib NotificationManager 的宿主桥
   // （请求入队列 -> 宿主 NotificationBridge.java 真通知下发）。
   VClass* vm_notifications =
-      MakeClass(linker, &all, "Landroid/app/VmNotifications;", object, 0, pub);
+      MakeClass(linker, &all, "Landroid/app/VmHostNotifications;", object, 0, pub);
   if (vm_notifications != nullptr) {
     AddIntrinsicMethod(vm_notifications, "post",
                        {"I", "Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;",
@@ -3450,7 +3452,8 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
   }
 
   VClass* vm_activity =
-      MakeClass(linker, &all, "Landroid/app/VmActivity;", object, 0, pub | kAccFinal);
+      MakeClass(linker, &all, "Landroid/app/VmHostActivity;",
+                object, 0, pub | kAccFinal);
   if (vm_activity != nullptr) {
     AddIntrinsicMethod(vm_activity, "getWindow", {"Landroid/app/Activity;"},
                        "Landroid/view/Window;", stat, VmActivityGetWindow);
@@ -3523,6 +3526,437 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   AssertBuiltinRegistration(all, FrameworkBuiltinClassManifest(),
                             "RegisterFrameworkBuiltins");
   ApplyApiStubs(linker, /*dex_classes_only=*/false);
+}
+
+void RegisterBridgeOnlySeams(ClassLinker* linker) {
+  VClass* object = linker->FindClass("Ljava/lang/Object;");
+  VClass* class_class = linker->FindClass("Ljava/lang/Class;");
+  if (object == nullptr || class_class == nullptr) return;
+  std::vector<VClass*> all;
+  const uint32_t pub = kAccPublic;
+  const uint32_t stat = kAccPublic | kAccStatic;
+  const uint32_t pub_final = pub | kAccFinal;
+
+  VClass* vm_looper =
+      MakeClass(linker, &all, "Landroid/os/VmLooper;", object, 0, pub_final);
+  if (vm_looper != nullptr) {
+    AddIntrinsicMethod(vm_looper, "prepare", {"Z"}, "V", stat, VmLooperPrepare);
+    AddIntrinsicMethod(vm_looper, "myLooper", {}, "Landroid/os/Looper;", stat,
+                       VmLooperMyLooper);
+    AddIntrinsicMethod(vm_looper, "getMainLooper", {}, "Landroid/os/Looper;", stat,
+                       VmLooperGetMainLooper);
+    AddIntrinsicMethod(vm_looper, "prepareForThread",
+                       {"Ljava/lang/Thread;"}, "Landroid/os/Looper;", stat,
+                       VmLooperPrepareForThread);
+    AddIntrinsicMethod(vm_looper, "uptimeMillis", {}, "J", stat,
+                       VmLooperUptimeMillis);
+    AddIntrinsicMethod(vm_looper, "noteIdleRun", {}, "V", stat,
+                       VmLooperNoteIdleRun);
+  }
+
+  VClass* vm_clock =
+      MakeClass(linker, &all, "Landroid/os/VmClock;", object, 0, pub_final);
+  if (vm_clock != nullptr) {
+    AddIntrinsicMethod(vm_clock, "uptimeMillis", {}, "J", stat, SCUptimeMillis);
+    AddIntrinsicMethod(vm_clock, "elapsedRealtime", {}, "J", stat,
+                       SCElapsedRealtime);
+    AddIntrinsicMethod(vm_clock, "elapsedRealtimeNanos", {}, "J", stat,
+                       SCElapsedRealtimeNanos);
+    AddIntrinsicMethod(vm_clock, "sleep", {"J"}, "V", stat, SCSleep);
+  }
+
+  VClass* vm_process =
+      MakeClass(linker, &all, "Landroid/os/VmProcess;", object, 0, pub_final);
+  if (vm_process != nullptr) {
+    AddIntrinsicMethod(vm_process, "myPid", {}, "I", stat, ProcessMyPid);
+    AddIntrinsicMethod(vm_process, "myTid", {}, "I", stat, ProcessMyTid);
+    AddIntrinsicMethod(vm_process, "myUid", {}, "I", stat, ProcessMyUid);
+    AddIntrinsicMethod(vm_process, "myProcessName", {}, "Ljava/lang/String;", stat,
+                       AppGetProcessName);
+    AddIntrinsicMethod(vm_process, "currentProcessName", {},
+                       "Ljava/lang/String;", stat,
+                       [](VMState& state, VObject*, const Value*, size_t, bool* ok) {
+                         *ok = true;
+                         Value result{};
+                         const std::string& name = state.guest.current_process_name;
+                         if (!name.empty()) {
+                           result.ref = reinterpret_cast<ObjHeader*>(
+                               state.linker->AllocString(std::u16string(
+                                   name.begin(), name.end())));
+                         }
+                         return result;
+                       });
+    AddIntrinsicMethod(vm_process, "myUserHandle", {}, "Landroid/os/UserHandle;",
+                       stat, ProcessMyUserHandle);
+  }
+
+  VClass* vm_identity = MakeClass(
+      linker, &all, "Landroid/content/VmHostIdentity;", object, 0, pub_final);
+  if (vm_identity != nullptr) {
+    AddIntrinsicMethod(vm_identity, "packageName", {},
+                       "Ljava/lang/String;", stat, HostIdentityPackageName);
+  }
+
+  VClass* vm_services = MakeClass(
+      linker, &all, "Landroid/content/VmHostServices;", object, 0, pub_final);
+  if (vm_services != nullptr) {
+    AddIntrinsicMethod(vm_services, "getWindowManager", {},
+                       "Landroid/view/WindowManager;", stat,
+                       HostServicesWindowManager);
+    AddIntrinsicMethod(vm_services, "getAudioManager", {},
+                       "Landroid/media/AudioManager;", stat,
+                       HostServicesAudioManager);
+  }
+
+  VClass* host_activity = MakeClass(
+      linker, &all, "Landroid/app/VmHostActivity;", object, 0, pub_final);
+  if (host_activity != nullptr) {
+    AddIntrinsicMethod(host_activity, "getWindow",
+                       {"Landroid/app/Activity;"}, "Landroid/view/Window;",
+                       stat, VmActivityGetWindow);
+    AddIntrinsicMethod(host_activity, "getApplication",
+                       {"Landroid/app/Activity;"}, "Landroid/app/Application;",
+                       stat, VmActivityGetApplication);
+    AddIntrinsicMethod(host_activity, "setContentView",
+                       {"Landroid/app/Activity;", "I"}, "V", stat,
+                       VmActivitySetContentView);
+    AddIntrinsicMethod(host_activity, "startActivity",
+                       {"Landroid/app/Activity;", "Landroid/content/Intent;"},
+                       "V", stat, VmActivityStartActivity);
+    AddIntrinsicMethod(host_activity, "getProcessName", {},
+                       "Ljava/lang/String;", stat, VmActivityGetProcessName);
+  }
+
+  VClass* vm_fragment =
+      MakeClass(linker, &all, "Landroid/app/VmFragment;", object, 0, pub_final);
+  if (vm_fragment != nullptr) {
+    AddIntrinsicMethod(vm_fragment, "managerFor",
+                       {"Landroid/app/Activity;"},
+                       "Landroid/app/FragmentManager;", stat,
+                       VmFragmentManagerForActivity);
+  }
+
+  VClass* vm_fonts =
+      MakeClass(linker, &all, "Landroid/graphics/VmHostFonts;", object, 0, pub);
+  if (vm_fonts != nullptr) {
+    AddIntrinsicMethod(vm_fonts, "available", {}, "Z", stat, VmFontsAvailable);
+    AddIntrinsicMethod(vm_fonts, "createFromFamily",
+                       {"Ljava/lang/String;", "I"}, "J", stat,
+                       VmFontsCreateFromFamily);
+    AddIntrinsicMethod(vm_fonts, "createFromFile",
+                       {"Ljava/lang/String;", "I"}, "J", stat,
+                       VmFontsCreateFromFile);
+    AddIntrinsicMethod(vm_fonts, "restyle", {"J", "I"}, "J", stat,
+                       VmFontsRestyle);
+    AddIntrinsicMethod(vm_fonts, "createFromResource", {"I", "I"}, "J", stat,
+                       VmFontsCreateFromResource);
+    AddIntrinsicMethod(vm_fonts, "measureText",
+                       {"J", "Ljava/lang/String;", "F"}, "F", stat,
+                       VmFontsMeasureText);
+    AddIntrinsicMethod(vm_fonts, "fontMetrics", {"J", "F", "[I"}, "Z", stat,
+                       VmFontsFontMetrics);
+  }
+
+  VClass* vm_view_host =
+      MakeClass(linker, &all, "Landroid/view/VmViewHost;", object, 0,
+                pub_final);
+  if (vm_view_host != nullptr) {
+    AddIntrinsicMethod(
+        vm_view_host, "requestLayout", {"Landroid/view/View;"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) return Value{};
+          return ViewRequestLayout(state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "invalidate", {"Landroid/view/View;"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) return Value{};
+          return ViewInvalidate(state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "post",
+        {"Landroid/view/View;", "Ljava/lang/Runnable;", "J", "Z"}, "Z", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          Value call[2] = {args[1], args[2]};
+          return ViewPost(state, view, call, 2, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "removeCallbacks",
+        {"Landroid/view/View;", "Ljava/lang/Runnable;"}, "Z", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          return ViewRemoveCallbacks(state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "isFocused", {"Landroid/view/View;"}, "Z", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          Value result{};
+          result.i = IsViewFocused(state, IntrinsicViewArg(args, n)) ? 1 : 0;
+          return result;
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "hasWindowFocus", {"Landroid/view/View;"}, "Z", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          return ViewHasWindowFocus(state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setEnabled", {"Landroid/view/View;", "Z"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 2) {
+            SetViewEnabled(state, IntrinsicViewArg(args, n), args[1].i != 0);
+          }
+          return Value{};
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setClickableListener",
+        {"Landroid/view/View;", "Landroid/view/View$OnClickListener;"}, "V",
+        stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          return ViewSetOnClickListener(
+              state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setLongClickableListener",
+        {"Landroid/view/View;", "Landroid/view/View$OnLongClickListener;"}, "V",
+        stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          return ViewSetOnLongClickListener(
+              state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setSelected", {"Landroid/view/View;", "Z"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 2) {
+            Value value = args[1];
+            ViewSetSelected(
+                state, IntrinsicViewArg(args, n), &value, 1, ok);
+          }
+          return Value{};
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "isSelected", {"Landroid/view/View;"}, "Z", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          Value result{};
+          result.i =
+              IsViewSelected(state, IntrinsicViewArg(args, n)) ? 1 : 0;
+          return result;
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setActivated", {"Landroid/view/View;", "Z"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 2) {
+            Value value = args[1];
+            ViewSetActivated(
+                state, IntrinsicViewArg(args, n), &value, 1, ok);
+          }
+          return Value{};
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "isActivated", {"Landroid/view/View;"}, "Z", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          Value result{};
+          result.i =
+              IsViewActivated(state, IntrinsicViewArg(args, n)) ? 1 : 0;
+          return result;
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setContentDescription",
+        {"Landroid/view/View;", "Ljava/lang/CharSequence;"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          return ViewSetContentDescription(
+              state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setBackground",
+        {"Landroid/view/View;", "Landroid/graphics/drawable/Drawable;"}, "V",
+        stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 2) {
+            SetViewBackgroundDrawable(
+                state, IntrinsicViewArg(args, n), args[1].ref);
+          }
+          return Value{};
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "getBackground", {"Landroid/view/View;"},
+        "Landroid/graphics/drawable/Drawable;", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          Value result{};
+          result.ref =
+              GetViewBackgroundDrawable(state, IntrinsicViewArg(args, n));
+          return result;
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setBackgroundResource",
+        {"Landroid/view/View;", "I"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 2) {
+            SetViewBackgroundResource(
+                state, IntrinsicViewArg(args, n), args[1].i);
+          }
+          return Value{};
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setImportantForAccessibility",
+        {"Landroid/view/View;", "I"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 2) {
+            SetViewImportantForAccessibility(
+                state, IntrinsicViewArg(args, n), args[1].i);
+          }
+          return Value{};
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "getImportantForAccessibility",
+        {"Landroid/view/View;"}, "I", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          Value result{};
+          result.i = GetViewImportantForAccessibility(
+              state, IntrinsicViewArg(args, n));
+          return result;
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setAccessibilityLiveRegion",
+        {"Landroid/view/View;", "I"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 2) {
+            SetViewAccessibilityLiveRegion(
+                state, IntrinsicViewArg(args, n), args[1].i);
+          }
+          return Value{};
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "getAccessibilityLiveRegion",
+        {"Landroid/view/View;"}, "I", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          Value result{};
+          result.i = GetViewAccessibilityLiveRegion(
+              state, IntrinsicViewArg(args, n));
+          return result;
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setFitsSystemWindows",
+        {"Landroid/view/View;", "Z"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          if (n >= 2) {
+            SetViewFitsSystemWindows(
+                state, IntrinsicViewArg(args, n), args[1].i != 0);
+          }
+          return Value{};
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "getFitsSystemWindows",
+        {"Landroid/view/View;"}, "Z", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          *ok = true;
+          Value result{};
+          result.i = GetViewFitsSystemWindows(
+              state, IntrinsicViewArg(args, n)) ? 1 : 0;
+          return result;
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "setOnApplyWindowInsetsListener",
+        {"Landroid/view/View;", "Landroid/view/View$OnApplyWindowInsetsListener;"},
+        "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          return ViewSetOnApplyWindowInsetsListener(
+              state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "requestApplyInsets", {"Landroid/view/View;"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          return ViewRequestApplyInsets(state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "getRootWindowInsets", {"Landroid/view/View;"},
+        "Landroid/view/WindowInsets;", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          return ViewGetRootWindowInsets(state, view, args + 1, n - 1, ok);
+        });
+    AddIntrinsicMethod(
+        vm_view_host, "clearAnimation", {"Landroid/view/View;"}, "V", stat,
+        [](VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+          VObject* view = IntrinsicViewArg(args, n);
+          if (view == nullptr) {
+            *ok = true;
+            return Value{};
+          }
+          return ViewClearAnimation(state, view, args + 1, n - 1, ok);
+        });
+  }
+
+  VClass* vm_view_registry = MakeClass(
+      linker, &all, "Landroid/view/VmHostViewRegistry;", object, 0,
+      pub_final);
+  if (vm_view_registry != nullptr) {
+    AddIntrinsicMethod(vm_view_registry, "findView", {"I"},
+                       "Landroid/view/View;", stat, HostViewRegistryFind);
+  }
+
+  for (VClass* klass : all) {
+    klass->klass = class_class;
+    linker->RegisterBuiltinClass(klass);
+  }
 }
 
 namespace {

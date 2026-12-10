@@ -17,6 +17,7 @@ enum class SceneNodeKind : uint8_t {
   kSurface = 5,
   kEditable = 6,
   kPlugin = 7,
+  kHostView = 8,
 };
 
 enum class SceneLayerKind : uint8_t {
@@ -99,6 +100,7 @@ struct SceneNode {
   int32_t guest_view_id = -1;
   int32_t guest_surface_id = 0;
   bool surface_external_active = false;
+  uint32_t host_view_id = 0;
   SceneNodeKind kind = SceneNodeKind::kDraw;
 
   int32_t bounds[4] = {0, 0, 0, 0};

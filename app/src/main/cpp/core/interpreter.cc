@@ -2343,6 +2343,29 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
 #endif
   }
   // JNI native 派发：RegisterNatives 的方法走当前 VMState 绑定的 JNI 派发器。
+  if (method->bridge_fn != nullptr) {
+    auto fn = reinterpret_cast<BridgeMethodFn>(method->bridge_fn);
+    VObject* bridge_self = nullptr;
+    const Value* bridge_args = args;
+    size_t bridge_arg_count = arg_count;
+    if (!method->IsStatic()) {
+      if (arg_count == 0 || args[0].ref == nullptr) {
+        ThrowNullPointerException(state, "bridge receiver == null");
+        return false;
+      }
+      bridge_self = reinterpret_cast<VObject*>(args[0].ref);
+      bridge_args = args + 1;
+      bridge_arg_count = arg_count - 1;
+    }
+    bool bridge_ok = true;
+    Value bridge_result =
+        fn(state, method, bridge_self, bridge_args, bridge_arg_count,
+           &bridge_ok);
+    if (!bridge_ok) return false;
+    if (result != nullptr) *result = bridge_result;
+    return true;
+  }
+
   if (method->jni_native_fn != nullptr) {
     NativeMethodDispatch dispatch = state.native_method_dispatch;
     if (dispatch == nullptr) {
@@ -3359,6 +3382,31 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
           case 6: n = Narrow::kShort; break;
           default: break;
         }
+        if (f->bridge_fn != nullptr) {
+          Value bridged{};
+          if (!is_get) bridged.l = GetP(frame, a4);
+          bool bridge_ok = true;
+          if (!f->bridge_fn(
+                  state, reinterpret_cast<VObject*>(obj), f, is_get,
+                  &bridged, &bridge_ok)) {
+            continue;
+          }
+          if (!bridge_ok) {
+            state.ThrowNew(
+                "Ljava/lang/IllegalStateException;",
+                "host field access failed: " + f->name);
+            continue;
+          }
+          if (is_get) {
+            if (n == Narrow::kRef
+                && !CheckRef(
+                    state, frame, bridged.ref, a4, "host iget-object")) {
+              continue;
+            }
+            SetP(frame, a4, bridged.l);
+          }
+          break;
+        }
         if (is_get) {
           uint64_t bits = NarrowRead(n, LoadSlot(slot_ptr));
           if (n == Narrow::kRef) {
@@ -3495,6 +3543,30 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
           case 5: n = Narrow::kChar; break;
           case 6: n = Narrow::kShort; break;
           default: break;
+        }
+        if (f->bridge_fn != nullptr) {
+          Value bridged{};
+          if (!is_get) bridged = slot;
+          bool bridge_ok = true;
+          if (!f->bridge_fn(
+                  state, nullptr, f, is_get, &bridged, &bridge_ok)) {
+            continue;
+          }
+          if (!bridge_ok) {
+            state.ThrowNew(
+                "Ljava/lang/IllegalStateException;",
+                "host static field access failed: " + f->name);
+            continue;
+          }
+          if (is_get) {
+            if (n == Narrow::kRef
+                && !CheckRef(
+                    state, frame, bridged.ref, aa, "host sget-object")) {
+              continue;
+            }
+            SetP(frame, aa, bridged.l);
+          }
+          break;
         }
         if (is_get) {
           uint64_t bits = NarrowRead(n, static_cast<uint64_t>(slot.l));

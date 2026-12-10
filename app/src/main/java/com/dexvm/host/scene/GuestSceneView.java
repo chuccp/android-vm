@@ -8,6 +8,7 @@ import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewConfiguration;
 import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.accessibility.AccessibilityEvent;
@@ -17,6 +18,7 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import com.dexvm.host.NativeBridge;
+import com.dexvm.host.platform.HostUiBridge;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -34,6 +36,7 @@ public final class GuestSceneView extends FrameLayout {
     private final Map<Integer, SceneDecoder.Node> nodesById = new HashMap<>();
     private final Map<Integer, List<SceneDecoder.Node>> children = new HashMap<>();
     private final Map<Integer, GuestSurfaceHostView> surfaceViews = new HashMap<>();
+    private final Map<Integer, View> hostViewAttachments = new HashMap<>();
     private final List<SceneCanvasBand> renderBands = new ArrayList<>();
     private final List<SceneDecoder.Node> orderedNodes = new ArrayList<>();
     private final GuestAccessibilityBridge accessibility;
@@ -144,6 +147,7 @@ public final class GuestSceneView extends FrameLayout {
         accessibility.refresh();
         anchorAccessibility.refresh();
         syncEditor();
+        syncHostViews();
         rebuildSurfaceViews();
         if (patch != null && !patch.damageRects.isEmpty()) {
             for (int[] damage : patch.damageRects) {
@@ -196,6 +200,8 @@ public final class GuestSceneView extends FrameLayout {
         nodesById.clear();
         children.clear();
         orderedNodes.clear();
+        for (View view : hostViewAttachments.values()) removeView(view);
+        hostViewAttachments.clear();
         hasFirstScene = false;
         if (editor != null) editor.setVisibility(GONE);
         closeResources();
@@ -587,6 +593,35 @@ public final class GuestSceneView extends FrameLayout {
         accessibilityAnchor.bringToFront();
     }
 
+    private void syncHostViews() {
+        if (frame == null) return;
+        Map<Integer, SceneDecoder.Node> wanted = new HashMap<>();
+        for (SceneDecoder.Node node : frame.nodes) {
+            if (node.kind == SceneDecoder.NODE_HOST_VIEW && node.hostViewId != 0) {
+                wanted.put(node.objectId, node);
+            }
+        }
+        for (Integer id : new ArrayList<>(hostViewAttachments.keySet())) {
+            if (wanted.containsKey(id)) continue;
+            View view = hostViewAttachments.remove(id);
+            if (view != null) removeView(view);
+        }
+        for (SceneDecoder.Node node : wanted.values()) {
+            View view = HostUiBridge.hostView(node.hostViewId);
+            if (view == null) continue;
+            View previous = hostViewAttachments.put(node.objectId, view);
+            if (previous != view && previous != null) removeView(previous);
+            if (view.getParent() instanceof ViewGroup) {
+                ((ViewGroup) view.getParent()).removeView(view);
+            }
+            addView(view);
+            view.setVisibility((node.flags & SceneDecoder.FLAG_VISIBLE) != 0
+                    ? VISIBLE : INVISIBLE);
+            view.setAlpha(node.alpha);
+            positionProxy(view, node);
+        }
+    }
+
     private void rebuildRenderBands(Map<Integer, SceneDecoder.Node> proxyNodes) {
         final class RenderItem {
             final int nodeId;
@@ -605,7 +640,10 @@ public final class GuestSceneView extends FrameLayout {
         List<RenderItem> items = new ArrayList<>();
         for (int index = 0; index < frame.nodes.size(); index++) {
             SceneDecoder.Node node = frame.nodes.get(index);
-            View proxy = proxyNodes.containsKey(node.objectId) && proxyVisible(node)
+            View hostView = hostViewAttachments.get(node.objectId);
+            View proxy = hostView != null
+                    ? hostView
+                    : proxyNodes.containsKey(node.objectId) && proxyVisible(node)
                     ? surfaceViews.get(node.objectId) : null;
             items.add(new RenderItem(node.objectId, proxy, effectiveZ(node), index));
         }
@@ -707,6 +745,10 @@ public final class GuestSceneView extends FrameLayout {
     private void positionProxy(View view, SceneDecoder.Node node) {
         int width = Math.max(1, node.bounds[2] - node.bounds[0]);
         int height = Math.max(1, node.bounds[3] - node.bounds[1]);
+        if (node.parentId == 0xFFFFFFFF && width <= 1 && height <= 1 && frame != null) {
+            width = Math.max(1, frame.viewportWidth);
+            height = Math.max(1, frame.viewportHeight);
+        }
         float[] origin = absoluteOrigin(node);
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(width, height);
         params.leftMargin = Math.round(origin[0]);

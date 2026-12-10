@@ -153,6 +153,7 @@ enum PropKey : uint16_t {
   kPropOverscroll = 90,
   kPropGuestSurfaceObjectId = 91,
   kPropGuestSurfaceExternalActive = 92, // kBool — EGL writes the host Surface
+  kPropHostViewHandle = 93,     // kInt — real host View registry handle
 };
 
 struct PropValue {

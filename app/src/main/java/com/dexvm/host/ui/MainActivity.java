@@ -20,7 +20,7 @@ import com.dexvm.host.NativeBridge;
 import com.dexvm.host.catalog.ApkCatalog;
 import com.dexvm.host.catalog.ApkCatalogController;
 import com.dexvm.host.catalog.ApkEntry;
-import com.dexvm.host.catalog.AssetInstaller;
+import com.dexvm.host.runtime.BridgeBoot;
 import com.dexvm.host.diagnostics.DiagnosticsRunner;
 import com.dexvm.host.diagnostics.HostDiagnosticsController;
 import com.dexvm.host.mcp.McpServerService;
@@ -140,6 +140,7 @@ public class MainActivity extends Activity {
                         MainActivity.this.finishRun(label, report);
                     }
                 });
+        HostUiBridge.install(this);
         HostApplication.from(this).startHostWorkers();
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         buildUi();
@@ -507,13 +508,20 @@ public class MainActivity extends Activity {
         task.state = "starting";
         final String apkPath = task.apkPath();
         final String label = task.entry.label;
-        new Thread(() -> {
+        new Thread(null, () -> {
             String report;
             int processId = 0;
             try {
                 TlsBridge.start();  // 幂等（桥接线程异常退出时兜底重启）
+                com.dexvm.host.platform.HostUiBridge.warmUp();
                 HostServiceSnapshot.push(this);
-                String runtimeDex = AssetInstaller.install(this, "runtime.dex");
+                String runtimeDex = BridgeBoot.resolve(this);
+                Log.i(TAG_OPEN, "boot dex=" + runtimeDex);
+                if ((getApplicationInfo().flags
+                        & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    Log.i(TAG_OPEN,
+                            NativeBridge.nativeInspectBridgeDemand(apkPath, runtimeDex));
+                }
                 processId = NativeBridge.nativeCreateAppProcess(runtimeDex, apkPath);
                 if (processId <= 0) throw new IllegalStateException("无法创建 VM 应用进程");
                 task.processId = processId;
@@ -540,7 +548,7 @@ public class MainActivity extends Activity {
             final int completedId = processId;
             DiagnosticsRunner.log(TAG_OPEN, result, "RUN DONE");
             handler.post(() -> finishGuestTask(task, completedId, result));
-        }, "dexvm-app-" + label).start();
+        }, "dexvm-app-" + label, 32L * 1024 * 1024).start();
     }
 
     private void finishGuestTask(GuestAppTask task, int processId, String result) {

@@ -11,7 +11,7 @@ import java.util.Map;
 /** Decodes the versioned, class-agnostic Guest scene protocol. */
 public final class SceneDecoder {
     public static final int MAGIC = 0x314e4353; // "SCN1", little endian
-    public static final int VERSION = 7;
+    public static final int VERSION = 8;
     static final int MAX_LAYERS = 32;
     static final int MAX_NODES = 200_000;
     static final int MAX_RESOURCES = 200_000;
@@ -25,6 +25,7 @@ public final class SceneDecoder {
     public static final int NODE_SURFACE = 5;
     public static final int NODE_EDITABLE = 6;
     public static final int NODE_PLUGIN = 7;
+    public static final int NODE_HOST_VIEW = 8;
 
     public static final int FLAG_VISIBLE = 1;
     public static final int FLAG_CLICKABLE = 1 << 1;
@@ -80,6 +81,7 @@ public final class SceneDecoder {
         int guestViewId;
         int guestSurfaceId;
         boolean surfaceExternalActive;
+        int hostViewId;
         int kind;
         final int[] bounds = new int[4];
         final float[] matrix = new float[6];
@@ -158,6 +160,10 @@ public final class SceneDecoder {
 
         public boolean surfaceExternalActive() {
             return surfaceExternalActive;
+        }
+
+        public int hostViewId() {
+            return hostViewId;
         }
 
         public int kind() {
@@ -413,7 +419,7 @@ public final class SceneDecoder {
         node.guestSurfaceId = in.getInt();
         node.kind = in.get() & 0xFF;
         node.surfaceExternalActive = in.get() != 0;
-        in.getShort();
+        node.hostViewId = in.getInt();
         for (int j = 0; j < node.bounds.length; j++) node.bounds[j] = in.getInt();
         for (int j = 0; j < node.matrix.length; j++) node.matrix[j] = in.getFloat();
         for (int j = 0; j < node.clip.length; j++) node.clip[j] = in.getInt();

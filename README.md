@@ -260,7 +260,7 @@ invalid/trap、byte/halfword/pair CAS，以及更广的整数/FP NEON 原生 JIT
 | `app/src/main/cpp/render_contract/` | draw command、RenderOutput 和渲染端口 |
 | `app/src/main/cpp/vm/` | 当前 VM state 和会话所有者 |
 | `app/src/main/java/com/dexvm/host/` | Activity、MCP、View 物化和平台 bridge |
-| `runtime-libs/` | Guest boot classpath Java 源码，构建为 `runtime.dex` |
+| `runtime-lib/` | Guest 基础类 APK，安装为 `android-base.apk` |
 | `target-app/` | 独立语义与 UI 测试 APK |
 | `tools/` | 主机侧和设备侧测试入口 |
 | `reference/` | 本地 ART 对照源码快照，不参与构建 |
@@ -307,8 +307,9 @@ app/build/outputs/apk/debug/app-debug.apk
 target-app/build/outputs/apk/debug/target-app-debug.apk
 ```
 
-`runtime-libs` 的 `runtime.dex` 由 Gradle 生成并自动放入宿主 assets；不要在
-`app/src/main/assets/` 手工维护副本。首次构建会下载 Gradle、AGP 和依赖。
+`:runtime-lib:assembleDebug` 生成 `android-base.apk` 并自动放入宿主 assets。
+`:app` 不再生成或依赖 `runtime.dex`；目标 APK 未定义的类通过宿主反射窄桥按需
+加载。首次构建会下载 Gradle、AGP 和依赖。
 
 运行 Android Lint：
 

@@ -17,6 +17,8 @@ struct VMState;
 // state.pending_exception。-fno-exceptions：错误一律走 ok/pending_exception。
 using IntrinsicFn = Value (*)(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
+using BridgeMethodFn = Value (*)(VMState& state, VMethod* method, VObject* self,
+                                 const Value* args, size_t n, bool* ok);
 
 // VMethod::native_fn 槽位（void*）与 IntrinsicFn 互转
 inline IntrinsicFn AsIntrinsic(void* slot) { return reinterpret_cast<IntrinsicFn>(slot); }

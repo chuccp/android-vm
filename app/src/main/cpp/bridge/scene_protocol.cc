@@ -255,6 +255,7 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
          a.child_index == b.child_index && a.guest_view_id == b.guest_view_id &&
          a.guest_surface_id == b.guest_surface_id &&
          a.surface_external_active == b.surface_external_active &&
+         a.host_view_id == b.host_view_id &&
          a.kind == b.kind &&
          std::equal(std::begin(a.bounds), std::end(a.bounds), std::begin(b.bounds)) &&
          std::equal(std::begin(a.matrix), std::end(a.matrix), std::begin(b.matrix)) &&
@@ -465,7 +466,10 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     const bool editable = IsEditableView(view);
     const bool plugin = IsPluginView(view);
     const bool surface = IsSurfaceView(view);
-    node.kind = editable ? SceneNodeKind::kEditable
+    node.host_view_id =
+        static_cast<uint32_t>(IntProp(view, kPropHostViewHandle, 0));
+    node.kind = node.host_view_id != 0 ? SceneNodeKind::kHostView
+                : editable ? SceneNodeKind::kEditable
                 : plugin ? SceneNodeKind::kPlugin
                 : node.surface_external_active ? SceneNodeKind::kSurface
                 : surface && surface_pixels != nullptr ? SceneNodeKind::kImage
@@ -634,7 +638,7 @@ std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
     PutI32(&payload, node.guest_surface_id);
     PutU8(&payload, static_cast<uint8_t>(node.kind));
     PutU8(&payload, node.surface_external_active ? 1 : 0);
-    PutU16(&payload, 0);
+    PutU32(&payload, node.host_view_id);
     for (int32_t value : node.bounds) PutI32(&payload, value);
     for (float value : node.matrix) PutF32(&payload, value);
     for (int32_t value : node.clip) PutI32(&payload, value);
@@ -774,7 +778,7 @@ bool ParseSceneFrame(const uint8_t* data, size_t size,
         !in.U32(&node.child_index) || !in.I32(&node.guest_view_id) ||
         !in.I32(&node.guest_surface_id) ||
         !in.U8(&node_kind) || !in.U8(&surface_external_active) ||
-        !in.U16(&version)) {
+        !in.U32(&node.host_view_id)) {
       return fail("short scene node");
     }
     node.kind = static_cast<render::SceneNodeKind>(node_kind);
@@ -1037,7 +1041,7 @@ std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
     PutI32(&payload, node.guest_surface_id);
     PutU8(&payload, static_cast<uint8_t>(node.kind));
     PutU8(&payload, node.surface_external_active ? 1 : 0);
-    PutU16(&payload, 0);
+    PutU32(&payload, node.host_view_id);
     for (int32_t value : node.bounds) PutI32(&payload, value);
     for (float value : node.matrix) PutF32(&payload, value);
     for (int32_t value : node.clip) PutI32(&payload, value);

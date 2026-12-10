@@ -2,6 +2,7 @@ package com.dexvm.host;
 
 import android.app.Application;
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
 import android.util.Log;
 
 import com.dexvm.host.catalog.ApkCatalog;
@@ -62,10 +63,20 @@ public final class HostApplication extends Application {
         startHostWorker("TLS", TlsBridge::start);
         startHostWorker("font", FontBridge::start);
         startHostWorker("Skia path", SkiaPathBridge::start);
+        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            new Thread(() -> {
+                try {
+                    Log.i("DexVmHostViewBridge",
+                            NativeBridge.nativeRunHostViewBridgeProbe());
+                } catch (Throwable error) {
+                    Log.e("DexVmHostViewBridge", "narrow bridge probe failed", error);
+                }
+            }, "dexvm-host-view-probe").start();
+        }
         try {
             String hostClassSource = HostClassSource.prepare(this);
             NativeBridge.nativeSetHostClassSource(
-                    hostClassSource, "Lcom/dexvm/host/external/");
+                    hostClassSource, "Lcom/dexvm/host/bridge/");
         } catch (Throwable error) {
             Log.e(TAG, "host View overlay unavailable", error);
         }

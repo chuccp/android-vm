@@ -1215,6 +1215,8 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           // android:id 的 typed data 即 id 资源 id（TYPE_REFERENCE），不解析链
           // （id 资源无值语义；AOSP View.mID 存资源 id）。
           SetIntFieldByName(view, "mId", static_cast<int32_t>(attr.value_data));
+          dexvm::runtime::SyncHostViewId(
+              view, static_cast<int32_t>(attr.value_data));
         } else if (name == "text") {
           std::string s;
           if (ResolveStringValue(ctx, attr, &s)) {

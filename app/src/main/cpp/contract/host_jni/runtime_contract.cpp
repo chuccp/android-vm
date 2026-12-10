@@ -6,6 +6,7 @@
 // 指针位型对接（tools/jni_full_tests.sh 槽位校验），故宿主 contract 面与
 // guest JNI 面可在同一 TU 共存；C 调用风格 env->functions->X(env, ...)。
 #include <dlfcn.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -13,6 +14,7 @@
 #include <sys/ucontext.h>  // ucontext_t/寄存器位型（<ucontext.h> 在 macOS 需 _XOPEN_SOURCE）
 #include <unistd.h>        // access/unlink（设备验证探针 marker）
 
+#include <algorithm>
 #include <cstdarg>
 #include <cctype>
 #include <cstdio>
@@ -24,6 +26,8 @@
 #include <mutex>
 #include <memory>
 #include <string>
+#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -104,6 +108,42 @@ constexpr const char* kClassName = "com/dexvm/host/NativeBridge";
 std::mutex g_host_class_mu;
 std::string g_host_class_source;
 std::string g_host_class_prefix;
+std::string g_host_view_class_map;
+std::string g_current_guest_package;
+
+struct BridgeClassMetadata {
+  std::string super_descriptor;
+  std::vector<std::string> interfaces;
+  uint32_t access_flags = 0;
+};
+
+struct BridgeMethodMetadata {
+  std::string owner_descriptor;
+  std::string name;
+  std::vector<std::string> parameters;
+  std::string return_type;
+  uint32_t modifiers = 0;
+};
+
+struct BridgeFieldMetadata {
+  std::string owner_descriptor;
+  std::string name;
+  std::string type_descriptor;
+  uint32_t modifiers = 0;
+};
+
+std::unordered_map<std::string, BridgeClassMetadata> g_bridge_classes;
+std::unordered_map<std::string, std::vector<BridgeMethodMetadata*>>
+    g_bridge_methods;
+std::vector<std::unique_ptr<BridgeMethodMetadata>> g_bridge_method_storage;
+std::unordered_map<std::string, std::vector<BridgeFieldMetadata*>>
+    g_bridge_fields;
+std::vector<std::unique_ptr<BridgeFieldMetadata>> g_bridge_field_storage;
+std::unordered_map<uint64_t, dexvm::runtime::VObject*> g_guest_object_proxies;
+std::unordered_map<dexvm::runtime::VObject*, int64_t> g_guest_host_views;
+std::unordered_map<int64_t, dexvm::runtime::VObject*> g_host_handle_guest_objects;
+std::mutex g_guest_host_views_mu;
+jclass g_host_bridge_class = nullptr;
 
 std::string HostClassSourceSnapshot() {
   std::lock_guard<std::mutex> lock(g_host_class_mu);
@@ -113,6 +153,2443 @@ std::string HostClassSourceSnapshot() {
 std::string HostClassPrefixSnapshot() {
   std::lock_guard<std::mutex> lock(g_host_class_mu);
   return g_host_class_prefix;
+}
+
+std::string HostViewClassMapSnapshot() {
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  return g_host_view_class_map;
+}
+
+struct HostJavaEnv {
+  JavaVM* vm = nullptr;
+  JNIEnv* env = nullptr;
+  bool attached = false;
+
+  bool Open() {
+    vm = reinterpret_cast<JavaVM*>(dexvm::runtime::HostJavaVM());
+    if (vm == nullptr) return false;
+    JNIEnv* current = nullptr;
+    if (vm->functions->GetEnv(
+            vm, reinterpret_cast<void**>(&current), JNI_VERSION_1_6) == JNI_OK) {
+      env = current;
+      return env != nullptr;
+    }
+    if (vm->functions->AttachCurrentThread(vm, &env, nullptr) != JNI_OK) {
+      env = nullptr;
+      return false;
+    }
+    attached = true;
+    return env != nullptr;
+  }
+
+  ~HostJavaEnv() {
+    if (attached && vm != nullptr) vm->functions->DetachCurrentThread(vm);
+  }
+};
+
+bool HostBridgeClass(JNIEnv* env, jclass* out) {
+  if (g_host_bridge_class != nullptr) {
+    jclass cached = static_cast<jclass>(
+        env->functions->NewLocalRef(env, g_host_bridge_class));
+    if (cached != nullptr) {
+      *out = cached;
+      return true;
+    }
+  }
+  jclass klass = env->functions->FindClass(
+      env, "com/dexvm/host/platform/HostUiBridge");
+  if (klass == nullptr) {
+    env->functions->ExceptionClear(env);
+    return false;
+  }
+  *out = klass;
+  return true;
+}
+
+bool HostCreateView(const std::string& guest_name, int64_t* handle,
+                    std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostViewBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "createView", "(Ljava/lang/String;)J");
+  jstring name = env->functions->NewStringUTF(env, guest_name.c_str());
+  if (method == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    if (name != nullptr) env->functions->DeleteLocalRef(env, name);
+    *error = "HostUiBridge.createView not found";
+    return false;
+  }
+  if (name == nullptr) {
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.createView class name unavailable";
+    return false;
+  }
+  jlong value = env->functions->CallStaticLongMethod(env, klass, method, name);
+  env->functions->DeleteLocalRef(env, name);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.createView threw";
+    return false;
+  }
+  if (value == 0) {
+    *error = "HostViewBridge.createView returned null handle";
+    return false;
+  }
+  *handle = static_cast<int64_t>(value);
+  return true;
+}
+
+bool HostBindActivity(const std::string& guest_name, int64_t* handle,
+                      std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostViewBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "bindActivity", "()J");
+  if (method == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.bindActivity not found";
+    return false;
+  }
+  jlong value = env->functions->CallStaticLongMethod(env, klass, method);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.bindActivity threw";
+    return false;
+  }
+  if (value == 0) {
+    *error = "HostViewBridge.bindActivity returned null handle";
+    return false;
+  }
+  *handle = static_cast<int64_t>(value);
+  return true;
+}
+
+bool HostInvokeActivity(int64_t handle, const std::string& method_name,
+                        std::string* value, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostViewBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "activityClassName", "(J)Ljava/lang/String;");
+  if (method == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.activityClassName not found";
+    return false;
+  }
+  jstring result = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(env, klass, method, handle));
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.activityClassName threw";
+    return false;
+  }
+  if (result == nullptr) {
+    *error = "HostViewBridge.invokeActivity returned null";
+    return false;
+  }
+  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+  if (chars == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, result);
+    *error = "HostViewBridge.invokeActivity result unreadable";
+    return false;
+  }
+  *value = chars;
+  env->functions->ReleaseStringUTFChars(env, result, chars);
+  env->functions->DeleteLocalRef(env, result);
+  return true;
+}
+
+void HostReleaseActivity(int64_t handle) {
+  HostJavaEnv host;
+  if (!host.Open()) return;
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) return;
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "releaseActivity", "(J)V");
+  if (method != nullptr) {
+    env->functions->CallStaticVoidMethod(env, klass, method, handle);
+  }
+  env->functions->ExceptionClear(env);
+  env->functions->DeleteLocalRef(env, klass);
+}
+
+bool HostResolveScannedClasses(const std::string& class_names,
+                               std::string* report, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = env->functions->FindClass(
+      env, "com/dexvm/host/bridge/HostClassResolver");
+  if (klass == nullptr) {
+    env->functions->ExceptionClear(env);
+    *error = "HostClassResolver class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "resolveScannedClasses",
+      "(Ljava/lang/String;)Ljava/lang/String;");
+  jstring input = env->functions->NewStringUTF(env, class_names.c_str());
+  if (method == nullptr || input == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostClassResolver.resolveScannedClasses not found";
+    return false;
+  }
+  jstring result = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(env, klass, method, input));
+  env->functions->DeleteLocalRef(env, input);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostClassResolver.resolveScannedClasses threw";
+    return false;
+  }
+  if (result == nullptr) {
+    *error = "HostClassResolver.resolveScannedClasses returned null";
+    return false;
+  }
+  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+  if (chars == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, result);
+    *error = "HostClassResolver result unreadable";
+    return false;
+  }
+  *report = chars;
+  env->functions->ReleaseStringUTFChars(env, result, chars);
+  env->functions->DeleteLocalRef(env, result);
+  return true;
+}
+
+bool HostDescribeScannedClasses(const std::string& class_names,
+                                std::string* report, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = env->functions->FindClass(
+      env, "com/dexvm/host/bridge/HostClassResolver");
+  if (klass == nullptr) {
+    env->functions->ExceptionClear(env);
+    *error = "HostClassResolver class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "describeScannedClasses",
+      "(Ljava/lang/String;)Ljava/lang/String;");
+  jstring input = env->functions->NewStringUTF(env, class_names.c_str());
+  if (method == nullptr || input == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostClassResolver.describeScannedClasses not found";
+    return false;
+  }
+  jstring result = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(env, klass, method, input));
+  env->functions->DeleteLocalRef(env, input);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostClassResolver.describeScannedClasses threw";
+    return false;
+  }
+  if (result == nullptr) {
+    *error = "HostClassResolver.describeScannedClasses returned null";
+    return false;
+  }
+  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+  if (chars == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, result);
+    *error = "HostClassResolver metadata unreadable";
+    return false;
+  }
+  *report = chars;
+  env->functions->ReleaseStringUTFChars(env, result, chars);
+  env->functions->DeleteLocalRef(env, result);
+  return true;
+}
+
+bool HostDescribeScannedMethods(const std::string& references,
+                                std::string* report, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = env->functions->FindClass(
+      env, "com/dexvm/host/bridge/HostClassResolver");
+  if (klass == nullptr) {
+    env->functions->ExceptionClear(env);
+    *error = "HostClassResolver class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "describeScannedMethods",
+      "(Ljava/lang/String;)Ljava/lang/String;");
+  jstring input = env->functions->NewStringUTF(env, references.c_str());
+  if (method == nullptr || input == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostClassResolver.describeScannedMethods not found";
+    return false;
+  }
+  jstring result = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(env, klass, method, input));
+  env->functions->DeleteLocalRef(env, input);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostClassResolver.describeScannedMethods threw";
+    return false;
+  }
+  if (result == nullptr) {
+    *error = "HostClassResolver.describeScannedMethods returned null";
+    return false;
+  }
+  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+  if (chars == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, result);
+    *error = "HostClassResolver method metadata unreadable";
+    return false;
+  }
+  *report = chars;
+  env->functions->ReleaseStringUTFChars(env, result, chars);
+  env->functions->DeleteLocalRef(env, result);
+  return true;
+}
+
+bool HostDescribeScannedFields(const std::string& references,
+                               std::string* report, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = env->functions->FindClass(
+      env, "com/dexvm/host/bridge/HostClassResolver");
+  if (klass == nullptr) {
+    env->functions->ExceptionClear(env);
+    *error = "HostClassResolver class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "describeScannedFields",
+      "(Ljava/lang/String;)Ljava/lang/String;");
+  jstring input = env->functions->NewStringUTF(env, references.c_str());
+  if (method == nullptr || input == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostClassResolver.describeScannedFields not found";
+    return false;
+  }
+  jstring result = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(env, klass, method, input));
+  env->functions->DeleteLocalRef(env, input);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostClassResolver.describeScannedFields threw";
+    return false;
+  }
+  if (result == nullptr) {
+    *error = "HostClassResolver.describeScannedFields returned null";
+    return false;
+  }
+  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+  if (chars == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, result);
+    *error = "HostClassResolver field metadata unreadable";
+    return false;
+  }
+  *report = chars;
+  env->functions->ReleaseStringUTFChars(env, result, chars);
+  env->functions->DeleteLocalRef(env, result);
+  return true;
+}
+
+struct BridgeDemand {
+  std::vector<std::string> classes;
+  std::vector<std::string> method_references;
+  std::vector<std::string> field_references;
+  size_t methods = 0;
+  size_t fields = 0;
+};
+
+std::string MethodReference(const dexvm::dex::DexFile& dex,
+                            uint32_t method_idx) {
+  const dexvm::dex::MethodId& method = dex.GetMethodId(method_idx);
+  std::string out(dex.GetTypeDescriptor(method.class_idx));
+  out.push_back('.');
+  out += dex.GetString(method.name_idx);
+  out.push_back('(');
+  uint32_t count = dex.GetProtoParamCount(method.proto_idx);
+  for (uint32_t i = 0; i < count; ++i) {
+    out += dex.GetTypeDescriptor(
+        dex.GetProtoParamTypeIdx(method.proto_idx, i));
+  }
+  out.push_back(')');
+  const dexvm::dex::ProtoId& proto = dex.GetProto(method.proto_idx);
+  out += dex.GetTypeDescriptor(proto.return_type_idx);
+  return out;
+}
+
+std::string FieldReference(const dexvm::dex::DexFile& dex,
+                           uint32_t field_idx) {
+  const dexvm::dex::FieldId& field = dex.GetFieldId(field_idx);
+  std::string out(dex.GetTypeDescriptor(field.class_idx));
+  out.push_back('.');
+  out += dex.GetString(field.name_idx);
+  out.push_back(':');
+  out += dex.GetTypeDescriptor(field.type_idx);
+  return out;
+}
+
+bool IsBridgeTypeCandidate(std::string_view descriptor) {
+  return descriptor.rfind("Landroid/", 0) == 0
+      || descriptor.rfind("Ljava/", 0) == 0
+      || descriptor.rfind("Ljavax/", 0) == 0
+      || descriptor.rfind("Ljdk/", 0) == 0
+      || descriptor.rfind("Lsun/", 0) == 0
+      || descriptor.rfind("Ldalvik/", 0) == 0;
+}
+
+void CollectDefinedClasses(const char* apk_path,
+                           std::unordered_set<std::string>* defined) {
+  std::string local_error;
+  auto session = dexvm::apk::Session::Open(apk_path, &local_error);
+  if (session == nullptr) return;
+  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned;
+  for (const auto& blob : session->dex_blobs()) {
+    auto dex = dexvm::dex::DexFile::Open(
+        blob.bytes.data(), blob.bytes.size(), &local_error);
+    if (dex == nullptr) continue;
+    for (uint32_t i = 0; i < dex->NumClassDefs(); ++i) {
+      defined->insert(std::string(
+          dex->GetTypeDescriptor(dex->GetClassDef(i).class_idx)));
+    }
+    owned.push_back(std::move(dex));
+  }
+}
+
+bool ScanBridgeDemand(const char* apk_path, const char* base_path,
+                      BridgeDemand* demand, std::string* error) {
+  std::string local_error;
+  auto session = dexvm::apk::Session::Open(apk_path, &local_error);
+  if (session == nullptr) {
+    *error = "open target APK: " + local_error;
+    return false;
+  }
+  std::unordered_set<std::string> classes;
+  std::unordered_set<std::string> methods;
+  std::unordered_set<std::string> fields;
+  std::unordered_set<std::string> defined;
+  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned;
+  for (const auto& blob : session->dex_blobs()) {
+    auto dex = dexvm::dex::DexFile::Open(
+        blob.bytes.data(), blob.bytes.size(), &local_error);
+    if (dex == nullptr) continue;
+    for (uint32_t i = 0; i < dex->NumClassDefs(); ++i) {
+      defined.insert(std::string(
+          dex->GetTypeDescriptor(dex->GetClassDef(i).class_idx)));
+    }
+    owned.push_back(std::move(dex));
+  }
+  if (base_path != nullptr && base_path[0] != '\0') {
+    CollectDefinedClasses(base_path, &defined);
+  }
+  for (auto& dex : owned) {
+    for (uint32_t i = 0; i < dex->NumTypeIds(); ++i) {
+      std::string descriptor(dex->GetTypeDescriptor(i));
+      if (IsBridgeTypeCandidate(descriptor)
+          && defined.find(descriptor) == defined.end()
+          && descriptor.size() > 2
+          && descriptor.back() == ';') {
+        classes.insert(descriptor.substr(1, descriptor.size() - 2));
+      }
+    }
+    for (uint32_t i = 0; i < dex->NumMethodIds(); ++i) {
+      const dexvm::dex::MethodId& method = dex->GetMethodId(i);
+      std::string_view owner = dex->GetTypeDescriptor(method.class_idx);
+      if (IsBridgeTypeCandidate(owner)
+          && defined.find(std::string(owner)) == defined.end()) {
+        methods.insert(MethodReference(*dex, i));
+      }
+    }
+    for (uint32_t i = 0; i < dex->NumFieldIds(); ++i) {
+      const dexvm::dex::FieldId& field = dex->GetFieldId(i);
+      std::string_view owner = dex->GetTypeDescriptor(field.class_idx);
+      if (IsBridgeTypeCandidate(owner)
+          && defined.find(std::string(owner)) == defined.end()) {
+        fields.insert(FieldReference(*dex, i));
+      }
+    }
+  }
+  const char* required[] = {
+      "android/app/ActivityThread",
+      "android/app/Instrumentation",
+      "android/content/ContextWrapper",
+  };
+  for (const char* name : required) {
+    std::string descriptor = std::string("L") + name + ";";
+    if (defined.find(descriptor) == defined.end()) classes.insert(name);
+  }
+  demand->classes.assign(classes.begin(), classes.end());
+  for (auto& name : demand->classes) {
+    std::replace(name.begin(), name.end(), '/', '.');
+  }
+  std::sort(demand->classes.begin(), demand->classes.end());
+  demand->methods = methods.size();
+  demand->fields = fields.size();
+  demand->method_references.assign(methods.begin(), methods.end());
+  demand->field_references.assign(fields.begin(), fields.end());
+  std::sort(demand->method_references.begin(),
+            demand->method_references.end());
+  std::sort(demand->field_references.begin(),
+            demand->field_references.end());
+  return true;
+}
+
+void ParseBridgeClassMetadata(const std::string& encoded) {
+  std::unordered_map<std::string, BridgeClassMetadata> parsed;
+  size_t line_start = 0;
+  while (line_start < encoded.size()) {
+    size_t line_end = encoded.find('\n', line_start);
+    if (line_end == std::string::npos) line_end = encoded.size();
+    std::string line = encoded.substr(line_start, line_end - line_start);
+    line_start = line_end + 1;
+    size_t p1 = line.find('|');
+    if (p1 == std::string::npos) continue;
+    size_t p2 = line.find('|', p1 + 1);
+    if (p2 == std::string::npos) continue;
+    size_t p3 = line.find('|', p2 + 1);
+    if (p3 == std::string::npos) continue;
+    std::string descriptor = line.substr(0, p1);
+    BridgeClassMetadata metadata;
+    metadata.super_descriptor = line.substr(p1 + 1, p2 - p1 - 1);
+    std::string interfaces = line.substr(p2 + 1, p3 - p2 - 1);
+    size_t start = 0;
+    while (!interfaces.empty() && start < interfaces.size()) {
+      size_t comma = interfaces.find(',', start);
+      if (comma == std::string::npos) comma = interfaces.size();
+      metadata.interfaces.push_back(interfaces.substr(start, comma - start));
+      start = comma + 1;
+    }
+    const std::string flags = line.substr(p3 + 1);
+    char* flags_end = nullptr;
+    unsigned long parsed_flags =
+        std::strtoul(flags.c_str(), &flags_end, 10);
+    metadata.access_flags =
+        flags_end != flags.c_str() ? static_cast<uint32_t>(parsed_flags) : 1u;
+    if (!descriptor.empty()) parsed[descriptor] = std::move(metadata);
+  }
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  g_bridge_classes = std::move(parsed);
+}
+
+std::vector<std::string> ParseParameterDescriptors(const std::string& encoded) {
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < encoded.size()) {
+    size_t start = i;
+    while (i < encoded.size() && encoded[i] == '[') ++i;
+    if (i >= encoded.size()) break;
+    if (encoded[i] == 'L') {
+      size_t end = encoded.find(';', i);
+      if (end == std::string::npos) break;
+      i = end + 1;
+    } else {
+      ++i;
+    }
+    out.push_back(encoded.substr(start, i - start));
+  }
+  return out;
+}
+
+void ParseBridgeMethodMetadata(const std::string& encoded) {
+  auto storage = std::make_unique<
+      std::vector<std::unique_ptr<BridgeMethodMetadata>>>();
+  std::unordered_map<std::string, std::vector<BridgeMethodMetadata*>> parsed;
+  size_t line_start = 0;
+  while (line_start < encoded.size()) {
+    size_t line_end = encoded.find('\n', line_start);
+    if (line_end == std::string::npos) line_end = encoded.size();
+    std::string line = encoded.substr(line_start, line_end - line_start);
+    line_start = line_end + 1;
+    size_t p1 = line.find('|');
+    size_t p2 = p1 == std::string::npos ? p1 : line.find('|', p1 + 1);
+    size_t p3 = p2 == std::string::npos ? p2 : line.find('|', p2 + 1);
+    size_t p4 = p3 == std::string::npos ? p3 : line.find('|', p3 + 1);
+    if (p4 == std::string::npos) continue;
+    auto metadata = std::make_unique<BridgeMethodMetadata>();
+    metadata->owner_descriptor = line.substr(0, p1);
+    metadata->name = line.substr(p1 + 1, p2 - p1 - 1);
+    metadata->parameters =
+        ParseParameterDescriptors(line.substr(p2 + 1, p3 - p2 - 1));
+    metadata->return_type = line.substr(p3 + 1, p4 - p3 - 1);
+    const std::string flags = line.substr(p4 + 1);
+    char* flags_end = nullptr;
+    unsigned long parsed_flags =
+        std::strtoul(flags.c_str(), &flags_end, 10);
+    metadata->modifiers =
+        flags_end != flags.c_str() ? static_cast<uint32_t>(parsed_flags) : 1u;
+    BridgeMethodMetadata* raw = metadata.get();
+    storage->push_back(std::move(metadata));
+    parsed[raw->owner_descriptor].push_back(raw);
+  }
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  g_bridge_methods = std::move(parsed);
+  g_bridge_method_storage = std::move(*storage);
+}
+
+void ParseBridgeFieldMetadata(const std::string& encoded) {
+  auto storage = std::make_unique<
+      std::vector<std::unique_ptr<BridgeFieldMetadata>>>();
+  std::unordered_map<std::string, std::vector<BridgeFieldMetadata*>> parsed;
+  size_t line_start = 0;
+  while (line_start < encoded.size()) {
+    size_t line_end = encoded.find('\n', line_start);
+    if (line_end == std::string::npos) line_end = encoded.size();
+    std::string line = encoded.substr(line_start, line_end - line_start);
+    line_start = line_end + 1;
+    size_t p1 = line.find('|');
+    size_t p2 = p1 == std::string::npos ? p1 : line.find('|', p1 + 1);
+    size_t p3 = p2 == std::string::npos ? p2 : line.find('|', p2 + 1);
+    if (p3 == std::string::npos) continue;
+    auto metadata = std::make_unique<BridgeFieldMetadata>();
+    metadata->owner_descriptor = line.substr(0, p1);
+    metadata->name = line.substr(p1 + 1, p2 - p1 - 1);
+    metadata->type_descriptor = line.substr(p2 + 1, p3 - p2 - 1);
+    const std::string flags = line.substr(p3 + 1);
+    char* flags_end = nullptr;
+    const unsigned long parsed_flags =
+        std::strtoul(flags.c_str(), &flags_end, 10);
+    metadata->modifiers = flags_end != flags.c_str()
+                              ? static_cast<uint32_t>(parsed_flags)
+                              : 1u;
+    BridgeFieldMetadata* raw = metadata.get();
+    storage->push_back(std::move(metadata));
+    auto& fields = parsed[raw->owner_descriptor];
+    bool duplicate = false;
+    for (const auto* existing : fields) {
+      if (existing->name == raw->name
+          && existing->type_descriptor == raw->type_descriptor) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) fields.push_back(raw);
+  }
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  g_bridge_fields = std::move(parsed);
+  g_bridge_field_storage = std::move(*storage);
+}
+
+bool HostBridgeStringResult(JNIEnv* env, jstring result, std::string* out,
+                            const char* error) {
+  if (result == nullptr) {
+    if (env->functions->ExceptionCheck(env)) env->functions->ExceptionClear(env);
+    if (error != nullptr) *out = error;
+    return false;
+  }
+  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+  if (chars == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, result);
+    if (error != nullptr) *out = error;
+    return false;
+  }
+  *out = chars;
+  env->functions->ReleaseStringUTFChars(env, result, chars);
+  env->functions->DeleteLocalRef(env, result);
+  return true;
+}
+
+std::string HostPendingException(JNIEnv* env, const char* context) {
+  jthrowable throwable = env->functions->ExceptionOccurred(env);
+  env->functions->ExceptionClear(env);
+  std::string text = context == nullptr ? "host exception" : context;
+  if (throwable == nullptr) return text;
+  jclass throwable_class =
+      env->functions->GetObjectClass(env, throwable);
+  if (throwable_class != nullptr) {
+    jclass class_class =
+        env->functions->GetObjectClass(env, throwable_class);
+    jmethodID get_name =
+        class_class == nullptr
+            ? nullptr
+            : env->functions->GetMethodID(
+                  env, class_class, "getName",
+                  "()Ljava/lang/String;");
+    jstring class_name = nullptr;
+    if (get_name != nullptr) {
+      class_name = static_cast<jstring>(
+          env->functions->CallObjectMethod(
+              env, throwable_class, get_name));
+    }
+    if (env->functions->ExceptionCheck(env)) {
+      env->functions->ExceptionClear(env);
+      class_name = nullptr;
+    }
+    if (class_name != nullptr) {
+      const char* chars =
+          env->functions->GetStringUTFChars(env, class_name, nullptr);
+      if (chars != nullptr) {
+        text += " [";
+        text += chars;
+        text += "]";
+        env->functions->ReleaseStringUTFChars(env, class_name, chars);
+      }
+      env->functions->DeleteLocalRef(env, class_name);
+    }
+    if (class_class != nullptr) {
+      env->functions->DeleteLocalRef(env, class_class);
+    }
+  }
+  jmethodID to_string =
+      throwable_class == nullptr
+          ? nullptr
+          : env->functions->GetMethodID(
+                env, throwable_class, "toString",
+                "()Ljava/lang/String;");
+  jstring rendered = nullptr;
+  if (to_string != nullptr) {
+    rendered = static_cast<jstring>(
+        env->functions->CallObjectMethod(
+            env, throwable, to_string));
+  }
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    rendered = nullptr;
+  }
+  if (rendered != nullptr) {
+    const char* chars =
+        env->functions->GetStringUTFChars(env, rendered, nullptr);
+    if (chars != nullptr) {
+      text += ": ";
+      text += chars;
+      env->functions->ReleaseStringUTFChars(env, rendered, chars);
+    }
+    env->functions->DeleteLocalRef(env, rendered);
+  }
+  if (throwable_class != nullptr) {
+    env->functions->DeleteLocalRef(env, throwable_class);
+  }
+  env->functions->DeleteLocalRef(env, throwable);
+  return text;
+}
+
+struct HostThreadTask {
+  std::function<bool()> fn;
+  bool result = false;
+};
+
+void* HostThreadEntry(void* raw) {
+  auto* task = static_cast<HostThreadTask*>(raw);
+  task->result = task->fn();
+  return nullptr;
+}
+
+bool RunOnHostThread(std::function<bool()> fn) {
+  HostThreadTask task{std::move(fn), false};
+  pthread_attr_t attributes;
+  if (pthread_attr_init(&attributes) != 0) return false;
+  pthread_attr_setstacksize(&attributes, 16u * 1024u * 1024u);
+  pthread_t thread;
+  const int created =
+      pthread_create(&thread, &attributes, HostThreadEntry, &task);
+  pthread_attr_destroy(&attributes);
+  if (created != 0) return false;
+  pthread_join(thread, nullptr);
+  return task.result;
+}
+
+bool HostCreateObjectOnHostThread(const std::string& class_name,
+                                  const std::string& constructor_descriptor,
+                                  const std::string& encoded_args,
+                                  int64_t* handle, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostViewBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "createObject",
+      "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
+  jstring name = env->functions->NewStringUTF(env, class_name.c_str());
+  jstring descriptor = env->functions->NewStringUTF(
+      env, constructor_descriptor.c_str());
+  jstring args = env->functions->NewStringUTF(env, encoded_args.c_str());
+  if (method == nullptr || name == nullptr || descriptor == nullptr
+      || args == nullptr) {
+    env->functions->ExceptionClear(env);
+    if (name != nullptr) env->functions->DeleteLocalRef(env, name);
+    if (descriptor != nullptr) env->functions->DeleteLocalRef(env, descriptor);
+    if (args != nullptr) env->functions->DeleteLocalRef(env, args);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostViewBridge.createObject unavailable";
+    return false;
+  }
+  const jboolean pending_before = env->functions->ExceptionCheck(env);
+  if (pending_before) {
+    *error = HostPendingException(
+        env, "pending exception before createObject");
+    env->functions->DeleteLocalRef(env, name);
+    env->functions->DeleteLocalRef(env, descriptor);
+    env->functions->DeleteLocalRef(env, args);
+    env->functions->DeleteLocalRef(env, klass);
+    return false;
+  }
+  jlong value = env->functions->CallStaticLongMethod(
+      env, klass, method, name, descriptor, args);
+  const jboolean pending_after =
+      env->functions->ExceptionCheck(env);
+  if (pending_after) {
+    *error = HostPendingException(
+        env, "HostUiBridge.createObject threw");
+    env->functions->DeleteLocalRef(env, name);
+    env->functions->DeleteLocalRef(env, descriptor);
+    env->functions->DeleteLocalRef(env, args);
+    env->functions->DeleteLocalRef(env, klass);
+    return false;
+  }
+  env->functions->DeleteLocalRef(env, name);
+  env->functions->DeleteLocalRef(env, descriptor);
+  env->functions->DeleteLocalRef(env, args);
+  env->functions->DeleteLocalRef(env, klass);
+  *handle = static_cast<int64_t>(value);
+  return value != 0;
+}
+
+bool HostCreateObject(const std::string& class_name,
+                      const std::string& constructor_descriptor,
+                      const std::string& encoded_args, int64_t* handle,
+                      std::string* error) {
+  return RunOnHostThread([&] {
+    return HostCreateObjectOnHostThread(
+        class_name, constructor_descriptor, encoded_args, handle, error);
+  });
+}
+
+bool HostSetViewId(int64_t handle, int32_t id, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostUiBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "setViewId", "(JI)V");
+  if (method == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.setViewId unavailable";
+    return false;
+  }
+  env->functions->CallStaticVoidMethod(
+      env, klass, method, static_cast<jlong>(handle),
+      static_cast<jint>(id));
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.setViewId threw";
+    return false;
+  }
+  return true;
+}
+
+int64_t HostFindViewHandle(int32_t id) {
+  HostJavaEnv host;
+  if (!host.Open()) return 0;
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) return 0;
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "findViewId", "(I)J");
+  if (method == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    return 0;
+  }
+  jlong value = env->functions->CallStaticLongMethod(
+      env, klass, method, static_cast<jint>(id));
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    return 0;
+  }
+  return static_cast<int64_t>(value);
+}
+
+bool HostInvokeObjectOnHostThread(
+    int64_t handle, const std::string& class_name,
+    const std::string& method_name,
+    const std::string& method_descriptor,
+    const std::string& encoded_args,
+    std::string* result, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostViewBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "invokeObject",
+      "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)"
+      "Ljava/lang/String;");
+  jstring name = env->functions->NewStringUTF(env, class_name.c_str());
+  jstring target = env->functions->NewStringUTF(env, method_name.c_str());
+  jstring descriptor = env->functions->NewStringUTF(
+      env, method_descriptor.c_str());
+  jstring args = env->functions->NewStringUTF(env, encoded_args.c_str());
+  if (method == nullptr || name == nullptr || target == nullptr
+      || descriptor == nullptr || args == nullptr) {
+    env->functions->ExceptionClear(env);
+    if (name != nullptr) env->functions->DeleteLocalRef(env, name);
+    if (target != nullptr) env->functions->DeleteLocalRef(env, target);
+    if (descriptor != nullptr) env->functions->DeleteLocalRef(env, descriptor);
+    if (args != nullptr) env->functions->DeleteLocalRef(env, args);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostViewBridge.invokeObject unavailable";
+    return false;
+  }
+  jstring value = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(
+          env, klass, method, handle, name, target, descriptor, args));
+  env->functions->DeleteLocalRef(env, name);
+  env->functions->DeleteLocalRef(env, target);
+  env->functions->DeleteLocalRef(env, descriptor);
+  env->functions->DeleteLocalRef(env, args);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostViewBridge.invokeObject threw";
+    return false;
+  }
+  return HostBridgeStringResult(
+      env, value, result, "HostViewBridge.invokeObject returned null");
+}
+
+bool HostInvokeObject(int64_t handle, const std::string& class_name,
+                      const std::string& method_name,
+                      const std::string& method_descriptor,
+                      const std::string& encoded_args,
+                      std::string* result, std::string* error) {
+  return RunOnHostThread([&] {
+    return HostInvokeObjectOnHostThread(
+        handle, class_name, method_name, method_descriptor,
+        encoded_args, result, error);
+  });
+}
+
+bool HostInvokeStaticObjectOnHostThread(
+    const std::string& class_name,
+    const std::string& method_name,
+    const std::string& method_descriptor,
+    const std::string& encoded_args,
+    std::string* result, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostViewBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "invokeStatic",
+      "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)"
+      "Ljava/lang/String;");
+  jstring name = env->functions->NewStringUTF(env, class_name.c_str());
+  jstring target = env->functions->NewStringUTF(env, method_name.c_str());
+  jstring descriptor = env->functions->NewStringUTF(
+      env, method_descriptor.c_str());
+  jstring args = env->functions->NewStringUTF(env, encoded_args.c_str());
+  if (method == nullptr || name == nullptr || target == nullptr
+      || descriptor == nullptr || args == nullptr) {
+    env->functions->ExceptionClear(env);
+    if (name != nullptr) env->functions->DeleteLocalRef(env, name);
+    if (target != nullptr) env->functions->DeleteLocalRef(env, target);
+    if (descriptor != nullptr) env->functions->DeleteLocalRef(env, descriptor);
+    if (args != nullptr) env->functions->DeleteLocalRef(env, args);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostViewBridge.invokeStatic unavailable";
+    return false;
+  }
+  jstring value = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(
+          env, klass, method, name, target, descriptor, args));
+  env->functions->DeleteLocalRef(env, name);
+  env->functions->DeleteLocalRef(env, target);
+  env->functions->DeleteLocalRef(env, descriptor);
+  env->functions->DeleteLocalRef(env, args);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostViewBridge.invokeStatic threw";
+    return false;
+  }
+  return HostBridgeStringResult(
+      env, value, result, "HostViewBridge.invokeStatic returned null");
+}
+
+bool HostInvokeStaticObject(const std::string& class_name,
+                            const std::string& method_name,
+                            const std::string& method_descriptor,
+                            const std::string& encoded_args,
+                            std::string* result, std::string* error) {
+  return RunOnHostThread([&] {
+    return HostInvokeStaticObjectOnHostThread(
+        class_name, method_name, method_descriptor,
+        encoded_args, result, error);
+  });
+}
+
+bool HostGetStaticFieldOnHostThread(
+    const std::string& class_name,
+    const std::string& field_name,
+    const std::string& field_descriptor,
+    std::string* result, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostUiBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "getStaticField",
+      "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)"
+      "Ljava/lang/String;");
+  jstring name = env->functions->NewStringUTF(env, class_name.c_str());
+  jstring field = env->functions->NewStringUTF(env, field_name.c_str());
+  jstring descriptor =
+      env->functions->NewStringUTF(env, field_descriptor.c_str());
+  if (method == nullptr || name == nullptr || field == nullptr
+      || descriptor == nullptr) {
+    env->functions->ExceptionClear(env);
+    if (name != nullptr) env->functions->DeleteLocalRef(env, name);
+    if (field != nullptr) env->functions->DeleteLocalRef(env, field);
+    if (descriptor != nullptr) {
+      env->functions->DeleteLocalRef(env, descriptor);
+    }
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.getStaticField unavailable";
+    return false;
+  }
+  jstring value = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(
+          env, klass, method, name, field, descriptor));
+  env->functions->DeleteLocalRef(env, name);
+  env->functions->DeleteLocalRef(env, field);
+  env->functions->DeleteLocalRef(env, descriptor);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.getStaticField threw";
+    return false;
+  }
+  return HostBridgeStringResult(
+      env, value, result, "HostUiBridge.getStaticField returned null");
+}
+
+bool HostSetStaticFieldOnHostThread(
+    const std::string& class_name,
+    const std::string& field_name,
+    const std::string& field_descriptor,
+    const std::string& encoded_value,
+    std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostUiBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "setStaticField",
+      "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+      "Ljava/lang/String;)V");
+  jstring name = env->functions->NewStringUTF(env, class_name.c_str());
+  jstring field = env->functions->NewStringUTF(env, field_name.c_str());
+  jstring descriptor =
+      env->functions->NewStringUTF(env, field_descriptor.c_str());
+  jstring value = env->functions->NewStringUTF(env, encoded_value.c_str());
+  if (method == nullptr || name == nullptr || field == nullptr
+      || descriptor == nullptr || value == nullptr) {
+    env->functions->ExceptionClear(env);
+    if (name != nullptr) env->functions->DeleteLocalRef(env, name);
+    if (field != nullptr) env->functions->DeleteLocalRef(env, field);
+    if (descriptor != nullptr) {
+      env->functions->DeleteLocalRef(env, descriptor);
+    }
+    if (value != nullptr) env->functions->DeleteLocalRef(env, value);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.setStaticField unavailable";
+    return false;
+  }
+  env->functions->CallStaticVoidMethod(
+      env, klass, method, name, field, descriptor, value);
+  env->functions->DeleteLocalRef(env, name);
+  env->functions->DeleteLocalRef(env, field);
+  env->functions->DeleteLocalRef(env, descriptor);
+  env->functions->DeleteLocalRef(env, value);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.setStaticField threw";
+    return false;
+  }
+  return true;
+}
+
+bool HostGetObjectFieldOnHostThread(
+    int64_t handle, const std::string& class_name,
+    const std::string& field_name,
+    const std::string& field_descriptor,
+    std::string* result, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostUiBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "getObjectField",
+      "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)"
+      "Ljava/lang/String;");
+  jstring name = env->functions->NewStringUTF(env, class_name.c_str());
+  jstring field = env->functions->NewStringUTF(env, field_name.c_str());
+  jstring descriptor =
+      env->functions->NewStringUTF(env, field_descriptor.c_str());
+  if (method == nullptr || name == nullptr || field == nullptr
+      || descriptor == nullptr) {
+    env->functions->ExceptionClear(env);
+    if (name != nullptr) env->functions->DeleteLocalRef(env, name);
+    if (field != nullptr) env->functions->DeleteLocalRef(env, field);
+    if (descriptor != nullptr) {
+      env->functions->DeleteLocalRef(env, descriptor);
+    }
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.getObjectField unavailable";
+    return false;
+  }
+  jstring value = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(
+          env, klass, method, static_cast<jlong>(handle),
+          name, field, descriptor));
+  env->functions->DeleteLocalRef(env, name);
+  env->functions->DeleteLocalRef(env, field);
+  env->functions->DeleteLocalRef(env, descriptor);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.getObjectField threw";
+    return false;
+  }
+  return HostBridgeStringResult(
+      env, value, result, "HostUiBridge.getObjectField returned null");
+}
+
+bool HostSetObjectFieldOnHostThread(
+    int64_t handle, const std::string& class_name,
+    const std::string& field_name,
+    const std::string& field_descriptor,
+    const std::string& encoded_value,
+    std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostUiBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "setObjectField",
+      "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+      "Ljava/lang/String;)V");
+  jstring name = env->functions->NewStringUTF(env, class_name.c_str());
+  jstring field = env->functions->NewStringUTF(env, field_name.c_str());
+  jstring descriptor =
+      env->functions->NewStringUTF(env, field_descriptor.c_str());
+  jstring value = env->functions->NewStringUTF(env, encoded_value.c_str());
+  if (method == nullptr || name == nullptr || field == nullptr
+      || descriptor == nullptr || value == nullptr) {
+    env->functions->ExceptionClear(env);
+    if (name != nullptr) env->functions->DeleteLocalRef(env, name);
+    if (field != nullptr) env->functions->DeleteLocalRef(env, field);
+    if (descriptor != nullptr) {
+      env->functions->DeleteLocalRef(env, descriptor);
+    }
+    if (value != nullptr) env->functions->DeleteLocalRef(env, value);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.setObjectField unavailable";
+    return false;
+  }
+  env->functions->CallStaticVoidMethod(
+      env, klass, method, static_cast<jlong>(handle),
+      name, field, descriptor, value);
+  env->functions->DeleteLocalRef(env, name);
+  env->functions->DeleteLocalRef(env, field);
+  env->functions->DeleteLocalRef(env, descriptor);
+  env->functions->DeleteLocalRef(env, value);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.setObjectField threw";
+    return false;
+  }
+  return true;
+}
+
+bool HostGetStaticField(const std::string& class_name,
+                        const std::string& field_name,
+                        const std::string& field_descriptor,
+                        std::string* result, std::string* error) {
+  return RunOnHostThread([&] {
+    return HostGetStaticFieldOnHostThread(
+        class_name, field_name, field_descriptor, result, error);
+  });
+}
+
+bool HostSetStaticField(const std::string& class_name,
+                        const std::string& field_name,
+                        const std::string& field_descriptor,
+                        const std::string& encoded_value,
+                        std::string* error) {
+  return RunOnHostThread([&] {
+    return HostSetStaticFieldOnHostThread(
+        class_name, field_name, field_descriptor, encoded_value, error);
+  });
+}
+
+bool HostGetObjectField(int64_t handle, const std::string& class_name,
+                        const std::string& field_name,
+                        const std::string& field_descriptor,
+                        std::string* result, std::string* error) {
+  return RunOnHostThread([&] {
+    return HostGetObjectFieldOnHostThread(
+        handle, class_name, field_name, field_descriptor, result, error);
+  });
+}
+
+bool HostSetObjectField(int64_t handle, const std::string& class_name,
+                        const std::string& field_name,
+                        const std::string& field_descriptor,
+                        const std::string& encoded_value,
+                        std::string* error) {
+  return RunOnHostThread([&] {
+    return HostSetObjectFieldOnHostThread(
+        handle, class_name, field_name, field_descriptor,
+        encoded_value, error);
+  });
+}
+
+dexvm::runtime::VField* FindHostObjectHandleField(
+    dexvm::runtime::VClass* klass) {
+  for (auto* cursor = klass; cursor != nullptr; cursor = cursor->super_class) {
+    for (auto& field : cursor->instance_fields) {
+      if (field.name == "__hostHandle" && field.type_descriptor == "J") {
+        return &field;
+      }
+    }
+  }
+  return nullptr;
+}
+
+int64_t GetHostObjectHandle(dexvm::runtime::VObject* object) {
+  if (object == nullptr || object->klass == nullptr) return 0;
+  dexvm::runtime::VField* field =
+      FindHostObjectHandleField(object->klass);
+  if (field == nullptr) return 0;
+  int64_t value = 0;
+  std::memcpy(&value, object->field_data() + field->offset, sizeof(value));
+  return value;
+}
+
+void SetHostObjectHandle(dexvm::runtime::VObject* object, int64_t handle) {
+  if (object == nullptr || object->klass == nullptr) return;
+  dexvm::runtime::VField* field =
+      FindHostObjectHandleField(object->klass);
+  if (field == nullptr) return;
+  std::memcpy(object->field_data() + field->offset, &handle, sizeof(handle));
+}
+
+uint64_t GuestObjectProxyId(dexvm::runtime::VObject* object) {
+  const uint64_t id = static_cast<uint64_t>(
+      reinterpret_cast<uintptr_t>(object));
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  g_guest_object_proxies[id] = object;
+  return id;
+}
+
+dexvm::runtime::VObject* LookupGuestObjectProxy(uint64_t id) {
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  auto found = g_guest_object_proxies.find(id);
+  return found == g_guest_object_proxies.end() ? nullptr : found->second;
+}
+
+bool EncodeBridgeArguments(dexvm::runtime::VMState& state,
+                           dexvm::runtime::VMethod* method,
+                           const dexvm::runtime::Value* args, size_t n,
+                           std::string* encoded) {
+  if (n != method->param_types.size()) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmBridgeMethod",
+                        "encode arity mismatch %s got=%zu want=%zu",
+                        method->name.c_str(), n, method->param_types.size());
+#endif
+    return false;
+  }
+  encoded->clear();
+  for (size_t i = 0; i < n; ++i) {
+    const std::string& type = method->param_types[i];
+    if (i > 0) encoded->push_back('\n');
+    if (type.empty()) return false;
+    char prefix = type[0];
+    if (prefix == 'L' || prefix == '[') {
+      if (args[i].ref == nullptr) {
+        *encoded += "n:";
+      } else if (type == "Ljava/lang/String;") {
+        *encoded += "s:";
+        *encoded +=
+            static_cast<dexvm::runtime::VString*>(args[i].ref)->ToModifiedUtf8();
+      } else {
+        int64_t handle = GetHostObjectHandle(
+            reinterpret_cast<dexvm::runtime::VObject*>(args[i].ref));
+        if (handle == 0) {
+          if (type == "Ljava/lang/Object;") {
+            uint64_t id = GuestObjectProxyId(
+                reinterpret_cast<dexvm::runtime::VObject*>(args[i].ref));
+            *encoded += "o:" + std::to_string(id);
+            continue;
+          }
+#if defined(__ANDROID__)
+          __android_log_print(
+              ANDROID_LOG_INFO, "DexVmBridgeMethod",
+              "encode guest object %s arg=%zu type=%s class=%s",
+              method->name.c_str(), i, type.c_str(),
+              args[i].ref->klass == nullptr
+                  ? "<null-class>"
+                  : args[i].ref->klass->descriptor.c_str());
+#endif
+          *encoded += "g:" + type;
+          continue;
+        }
+        *encoded += "h:" + std::to_string(handle);
+      }
+      continue;
+    }
+    switch (prefix) {
+      case 'Z':
+        *encoded += args[i].i != 0 ? "z:true" : "z:false";
+        break;
+      case 'B':
+        *encoded += "b:" + std::to_string(args[i].i & 0xff);
+        break;
+      case 'C':
+        *encoded += "c:" + std::to_string(args[i].i & 0xffff);
+        break;
+      case 'S':
+        *encoded += "q:" + std::to_string(args[i].i & 0xffff);
+        break;
+      case 'I':
+        *encoded += "i:" + std::to_string(args[i].i);
+        break;
+      case 'J':
+        *encoded += "j:" + std::to_string(args[i].l);
+        break;
+      case 'F':
+        *encoded += "f:" + std::to_string(args[i].f);
+        break;
+      case 'D':
+        *encoded += "d:" + std::to_string(args[i].d);
+        break;
+      default:
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "DexVmBridgeMethod",
+                            "encode unsupported %s arg=%zu type=%s",
+                            method->name.c_str(), i, type.c_str());
+#endif
+        return false;
+    }
+  }
+  return true;
+}
+
+bool DecodeBridgeResult(dexvm::runtime::VMState& state,
+                        const std::string& return_type,
+                        const std::string& encoded,
+                        dexvm::runtime::Value* result) {
+  dexvm::runtime::Value value;
+  if (encoded == "n:" || encoded == "v:") {
+    *result = value;
+    return true;
+  }
+  if (encoded.size() < 2 || encoded[1] != ':') return false;
+  const std::string payload = encoded.substr(2);
+  switch (encoded[0]) {
+    case 's': {
+      std::u16string chars(payload.begin(), payload.end());
+      value.ref = state.linker->AllocString(chars);
+      break;
+    }
+    case 'h': {
+      if (return_type.empty() ||
+          (return_type[0] != 'L' && return_type[0] != '[')) {
+        return false;
+      }
+      const int64_t handle =
+          std::strtoll(payload.c_str(), nullptr, 10);
+      {
+        std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
+        auto found = g_host_handle_guest_objects.find(handle);
+        if (found != g_host_handle_guest_objects.end()) {
+          value.ref =
+              reinterpret_cast<dexvm::runtime::ObjHeader*>(found->second);
+          break;
+        }
+      }
+      dexvm::runtime::VClass* klass =
+          state.linker->FindClass(return_type);
+      value.ref = klass == nullptr ? nullptr
+                                   : state.linker->AllocObject(klass);
+      if (value.ref == nullptr) return false;
+      auto* object = reinterpret_cast<dexvm::runtime::VObject*>(value.ref);
+      SetHostObjectHandle(object, handle);
+      {
+        std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
+        g_host_handle_guest_objects[handle] = object;
+      }
+      break;
+    }
+    case 'o': {
+      value.ref = LookupGuestObjectProxy(
+          static_cast<uint64_t>(std::strtoull(payload.c_str(), nullptr, 10)));
+      if (value.ref == nullptr) return false;
+      break;
+    }
+    case 'z':
+      value.i = payload == "true" ? 1 : 0;
+      break;
+    case 'b':
+    case 'q':
+    case 'i':
+      value.i = static_cast<int32_t>(std::strtol(payload.c_str(), nullptr, 10));
+      break;
+    case 'c':
+      value.i = static_cast<int32_t>(std::strtol(payload.c_str(), nullptr, 10));
+      break;
+    case 'j':
+      value.l = std::strtoll(payload.c_str(), nullptr, 10);
+      break;
+    case 'f':
+      value.f = std::strtof(payload.c_str(), nullptr);
+      break;
+    case 'd':
+      value.d = std::strtod(payload.c_str(), nullptr);
+      break;
+    default:
+      return false;
+  }
+  *result = value;
+  return true;
+}
+
+std::string BridgeClassName(const std::string& descriptor);
+
+bool HostBridgeFieldAccess(
+    dexvm::runtime::VMState& state, dexvm::runtime::VObject* receiver,
+    dexvm::runtime::VField* field, bool is_get,
+    dexvm::runtime::Value* value, bool* ok) {
+  *ok = false;
+  if (field == nullptr || field->bridge_context == nullptr || value == nullptr) {
+    return false;
+  }
+  auto* metadata =
+      static_cast<BridgeFieldMetadata*>(field->bridge_context);
+  const std::string class_name =
+      BridgeClassName(metadata->owner_descriptor);
+  std::string host_result;
+  std::string error;
+  bool host_ok = false;
+  if ((metadata->modifiers & 0x0008u) != 0) {
+    if (is_get) {
+      host_ok = HostGetStaticField(
+          class_name, metadata->name, metadata->type_descriptor,
+          &host_result, &error);
+    } else {
+      dexvm::runtime::VMethod probe;
+      probe.name = metadata->name;
+      probe.param_types = {metadata->type_descriptor};
+      std::string encoded;
+      if (!EncodeBridgeArguments(state, &probe, value, 1, &encoded)) {
+        error = "cannot encode field value " + metadata->name;
+        host_ok = false;
+      } else {
+        host_ok = HostSetStaticField(
+            class_name, metadata->name, metadata->type_descriptor,
+            encoded, &error);
+      }
+    }
+  } else {
+    int64_t handle = GetHostObjectHandle(receiver);
+    if (handle == 0) {
+      error = "no host object handle for field " + metadata->name;
+    } else if (is_get) {
+      host_ok = HostGetObjectField(
+          handle, class_name, metadata->name, metadata->type_descriptor,
+          &host_result, &error);
+    } else {
+      dexvm::runtime::VMethod probe;
+      probe.name = metadata->name;
+      probe.param_types = {metadata->type_descriptor};
+      std::string encoded;
+      if (!EncodeBridgeArguments(state, &probe, value, 1, &encoded)) {
+        error = "cannot encode field value " + metadata->name;
+      } else {
+        host_ok = HostSetObjectField(
+            handle, class_name, metadata->name, metadata->type_descriptor,
+            encoded, &error);
+      }
+    }
+  }
+  if (!host_ok) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    return false;
+  }
+  if (is_get && !DecodeBridgeResult(
+                    state, metadata->type_descriptor, host_result, value)) {
+    state.ThrowNew(
+        "Ljava/lang/IllegalStateException;",
+        "cannot decode host field " + metadata->name);
+    return false;
+  }
+  *ok = true;
+  return true;
+}
+
+bool IsHostJavaBridgeClass(const std::string& descriptor) {
+  return descriptor.rfind("Ljava/", 0) == 0
+      || descriptor.rfind("Ljavax/", 0) == 0
+      || descriptor.rfind("Ljdk/", 0) == 0
+      || descriptor.rfind("Lsun/", 0) == 0;
+}
+
+std::string BridgeClassName(const std::string& descriptor) {
+  if (descriptor.size() < 3 || descriptor.front() != 'L'
+      || descriptor.back() != ';') {
+    return "";
+  }
+  std::string name = descriptor.substr(1, descriptor.size() - 2);
+  std::replace(name.begin(), name.end(), '/', '.');
+  return name;
+}
+
+std::string BridgeMethodDescriptor(const BridgeMethodMetadata& metadata) {
+  std::string descriptor = "(";
+  for (const auto& parameter : metadata.parameters) descriptor += parameter;
+  descriptor.push_back(')');
+  descriptor += metadata.return_type;
+  return descriptor;
+}
+
+dexvm::runtime::Value HostBridgeMethodDefault(
+    dexvm::runtime::VMState& state, dexvm::runtime::VMethod* method,
+    dexvm::runtime::VObject* self, const dexvm::runtime::Value* args, size_t n,
+    bool* ok) {
+  static std::mutex logged_mu;
+  static std::unordered_set<std::string> logged;
+  auto* metadata =
+      static_cast<BridgeMethodMetadata*>(method->bridge_context);
+  {
+    const std::string owner =
+        metadata != nullptr
+            ? metadata->owner_descriptor
+            : (method->declaring != nullptr
+                   ? method->declaring->descriptor
+                   : std::string("<unknown>"));
+    const std::string method_name = metadata != nullptr ? metadata->name : method->name;
+    const std::string key = owner + "." + method_name;
+    bool first = false;
+    {
+      std::lock_guard<std::mutex> lock(logged_mu);
+      first = logged.insert(key).second;
+    }
+#if defined(__ANDROID__)
+    if (first) {
+      __android_log_print(
+          ANDROID_LOG_INFO, "DexVmBridgeMethod",
+          "default %s args=%zu ret=%s", key.c_str(),
+          method->param_types.size(), method->return_type.c_str());
+    }
+#endif
+  }
+  if (metadata != nullptr
+      && metadata->owner_descriptor == "Landroid/os/Looper;") {
+    if (metadata->name == "getMainLooper"
+        || metadata->name == "myLooper") {
+      dexvm::runtime::VClass* looper =
+          state.linker->FindClass("Landroid/os/Looper;");
+      dexvm::runtime::Value value;
+      value.ref = looper == nullptr ? nullptr : state.linker->AllocObject(looper);
+      *ok = value.ref != nullptr;
+      return value;
+    }
+    if (metadata->name == "getThread" && self != nullptr) {
+      dexvm::runtime::VClass* thread =
+          state.linker->FindClass("Ljava/lang/Thread;");
+      if (thread != nullptr) {
+        for (auto& candidate : thread->direct_methods) {
+          if (candidate.name == "currentThread" && candidate.IsStatic()
+              && candidate.param_types.empty()
+              && candidate.return_type == "Ljava/lang/Thread;") {
+            dexvm::runtime::Value value;
+            if (dexvm::runtime::InvokeMethod(
+                    state, &candidate, nullptr, 0, &value)
+                && value.ref != nullptr) {
+              *ok = true;
+              return value;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (metadata != nullptr
+      && metadata->owner_descriptor == "Landroid/app/Activity;"
+      && (metadata->name == "getApplication"
+          || metadata->name == "getApplicationContext")) {
+    dexvm::runtime::Value value;
+    value.ref = state.guest.initial_application;
+    *ok = value.ref != nullptr;
+    return value;
+  }
+  if (method->declaring != nullptr
+      && method->declaring->descriptor == "Landroid/app/Activity;"
+      && (method->name == "getLastNonConfigurationInstance"
+          || method->name == "getLastCustomNonConfigurationInstance")) {
+    *ok = true;
+    return dexvm::runtime::Value{};
+  }
+  if (metadata != nullptr) {
+    std::string encoded_args;
+    std::string host_result;
+    std::string error;
+    const std::string class_name =
+        BridgeClassName(metadata->owner_descriptor);
+    const std::string descriptor = BridgeMethodDescriptor(*metadata);
+    if (!EncodeBridgeArguments(state, method, args, n, &encoded_args)) {
+      state.ThrowNew("Ljava/lang/IllegalStateException;",
+                     "cannot encode bridge args for " + method->name);
+      *ok = false;
+      return {};
+    }
+    bool host_ok = false;
+    if (metadata->name == "<init>") {
+      int64_t handle = 0;
+      host_ok = HostCreateObject(
+          class_name, descriptor, encoded_args, &handle, &error);
+      if (host_ok) {
+        SetHostObjectHandle(self, handle);
+        {
+          std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
+          g_host_handle_guest_objects[handle] = self;
+        }
+        // A reflected platform widget may inherit a guest View/ViewGroup.
+        // Run that guest superclass constructor on the proxy object so its
+        // field initializers (notably ViewGroup.mChildren) are present.
+        dexvm::runtime::VClass* parent =
+            method->declaring == nullptr ? nullptr
+                                         : method->declaring->super_class;
+        dexvm::runtime::VMethod* parent_ctor = nullptr;
+        if (parent != nullptr) {
+          for (auto& candidate : parent->direct_methods) {
+            if (candidate.name == "<init>"
+                && candidate.param_types == method->param_types) {
+              parent_ctor = &candidate;
+              break;
+            }
+          }
+        }
+        if (parent_ctor != nullptr && parent_ctor->code != nullptr) {
+          std::vector<dexvm::runtime::Value> ctor_args;
+          ctor_args.reserve(n + 1);
+          dexvm::runtime::Value receiver{};
+          receiver.ref = self;
+          ctor_args.push_back(receiver);
+          for (size_t i = 0; i < n; ++i) ctor_args.push_back(args[i]);
+          dexvm::runtime::Value ignored{};
+          if (!dexvm::runtime::InvokeMethod(
+                  state, parent_ctor, ctor_args.data(), ctor_args.size(),
+                  &ignored)) {
+            *ok = false;
+            return {};
+          }
+        }
+      }
+      host_result = "v:";
+    } else if ((metadata->modifiers & 0x0008u) != 0) {
+      host_ok = HostInvokeStaticObject(
+          class_name, metadata->name, descriptor, encoded_args,
+          &host_result, &error);
+    } else {
+      int64_t handle = GetHostObjectHandle(self);
+      if (handle != 0) {
+        host_ok = HostInvokeObject(
+            handle, class_name, metadata->name, descriptor, encoded_args,
+            &host_result, &error);
+      } else {
+        error = "no host object handle for " + class_name + "." + metadata->name;
+      }
+    }
+    if (!host_ok) {
+      state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+      *ok = false;
+      return {};
+    }
+    dexvm::runtime::Value bridged;
+    if (!DecodeBridgeResult(
+            state, metadata->return_type, host_result, &bridged)) {
+      state.ThrowNew("Ljava/lang/IllegalStateException;",
+                     "cannot decode bridge result for " + metadata->name);
+      *ok = false;
+      return {};
+    }
+    *ok = true;
+    return bridged;
+  }
+  *ok = true;
+  dexvm::runtime::Value value;
+  const std::string& ret =
+      metadata == nullptr ? method->return_type : metadata->return_type;
+  if (!ret.empty() && ret[0] != 'V' && ret[0] != 'L' && ret[0] != '[') {
+    value.l = 0;
+  }
+  return value;
+}
+
+dexvm::runtime::VClass* HostBridgeResolveClass(
+    dexvm::runtime::ClassLinker* linker, dexvm::runtime::VMState*,
+    const std::string& descriptor) {
+  using dexvm::runtime::ClassStatus;
+  using dexvm::runtime::VClass;
+  using dexvm::runtime::VField;
+  BridgeClassMetadata metadata;
+  std::vector<BridgeMethodMetadata*> methods;
+  std::vector<BridgeFieldMetadata*> fields;
+  {
+    std::lock_guard<std::mutex> lock(g_host_class_mu);
+    auto found = g_bridge_classes.find(descriptor);
+    if (found == g_bridge_classes.end()) return nullptr;
+    metadata = found->second;
+    auto found_methods = g_bridge_methods.find(descriptor);
+    if (found_methods != g_bridge_methods.end()) {
+      methods = found_methods->second;
+    }
+    if ((metadata.access_flags & 0x0200u) == 0) {
+      const std::vector<std::vector<std::string>> ctor_signatures = {
+          {},
+          {"Landroid/content/Context;", "Landroid/util/AttributeSet;"},
+          {"Landroid/content/Context;", "Landroid/util/AttributeSet;", "I"},
+          {"Landroid/content/Context;"},
+          {"Landroid/content/Context;", "Landroid/util/AttributeSet;", "I", "I"},
+      };
+      for (const auto& signature : ctor_signatures) {
+        bool exists = false;
+        for (const auto* method : methods) {
+          if (method != nullptr && method->name == "<init>"
+              && method->parameters == signature) {
+            exists = true;
+            break;
+          }
+        }
+        if (exists) continue;
+        auto synthetic = std::make_unique<BridgeMethodMetadata>();
+        synthetic->owner_descriptor = descriptor;
+        synthetic->name = "<init>";
+        synthetic->parameters = signature;
+        synthetic->return_type = "V";
+        synthetic->modifiers = 0x0001u | 0x10000u;
+        BridgeMethodMetadata* raw = synthetic.get();
+        g_bridge_method_storage.push_back(std::move(synthetic));
+        g_bridge_methods[descriptor].push_back(raw);
+        methods.push_back(raw);
+      }
+    }
+    auto found_fields = g_bridge_fields.find(descriptor);
+    if (found_fields != g_bridge_fields.end()) {
+      fields = found_fields->second;
+    }
+#if defined(__ANDROID__)
+    if (descriptor == "Landroid/app/ActivityThread;") {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmBridgeClass",
+                          "resolve ActivityThread super=%s flags=%u",
+                          metadata.super_descriptor.c_str(),
+                          metadata.access_flags);
+    }
+#endif
+  }
+
+  VClass* superclass = nullptr;
+  if (!metadata.super_descriptor.empty()) {
+    superclass = linker->FindClass(metadata.super_descriptor);
+  }
+  if (superclass == nullptr && (metadata.access_flags & 0x0200u) != 0) {
+    superclass = linker->FindClass("Ljava/lang/Object;");
+  }
+  if (superclass == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmBridgeClass",
+                        "missing superclass=%s for %s",
+                        metadata.super_descriptor.c_str(), descriptor.c_str());
+#endif
+    return nullptr;
+  }
+
+  std::vector<VClass*> interfaces;
+  for (const auto& interface_descriptor : metadata.interfaces) {
+    VClass* interface_class = linker->FindClass(interface_descriptor);
+    if (interface_class == nullptr) return nullptr;
+    interfaces.push_back(interface_class);
+  }
+
+  void* memory = linker->heap()->Alloc(sizeof(VClass));
+  if (memory == nullptr) return nullptr;
+  VClass* klass = new (memory) VClass();
+  klass->descriptor = descriptor;
+  klass->access_flags = metadata.access_flags;
+  klass->super_class = superclass;
+  klass->interfaces = std::move(interfaces);
+  klass->klass = linker->FindClass("Ljava/lang/Class;");
+  VField handle;
+  handle.declaring = klass;
+  handle.name = "__hostHandle";
+  handle.type_descriptor = "J";
+  handle.access_flags = 0x0002u;
+  handle.offset = superclass->object_size - sizeof(dexvm::runtime::ObjHeader);
+  handle.is_static = false;
+  klass->instance_fields.push_back(std::move(handle));
+  uint32_t next_instance_offset =
+      superclass->object_size - sizeof(dexvm::runtime::ObjHeader)
+      + sizeof(int64_t);
+  for (BridgeFieldMetadata* field_metadata : fields) {
+    if (field_metadata == nullptr) continue;
+    VField bridged;
+    bridged.declaring = klass;
+    bridged.name = field_metadata->name;
+    bridged.type_descriptor = field_metadata->type_descriptor;
+    bridged.access_flags = field_metadata->modifiers;
+    bridged.is_static = (field_metadata->modifiers & 0x0008u) != 0;
+    bridged.bridge_fn = &HostBridgeFieldAccess;
+    bridged.bridge_context = field_metadata;
+    if (bridged.is_static) {
+      bridged.offset =
+          static_cast<uint32_t>(klass->static_storage.size());
+      klass->static_fields.push_back(std::move(bridged));
+      klass->static_storage.emplace_back();
+    } else {
+      bridged.offset = next_instance_offset;
+      next_instance_offset += sizeof(int64_t);
+      klass->instance_fields.push_back(std::move(bridged));
+    }
+  }
+  klass->object_size =
+      sizeof(dexvm::runtime::ObjHeader) + next_instance_offset;
+  klass->status = ClassStatus::kInitialized;
+  for (BridgeMethodMetadata* method_metadata : methods) {
+    if (method_metadata == nullptr) continue;
+    bool duplicate = false;
+    for (const auto& existing : klass->direct_methods) {
+      if (existing.name == method_metadata->name
+          && existing.param_types == method_metadata->parameters) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+    dexvm::runtime::VMethod method;
+    method.declaring = klass;
+    method.name = method_metadata->name;
+    method.param_types = method_metadata->parameters;
+    method.return_type = method_metadata->return_type;
+    method.shorty.push_back(
+        method.return_type.empty() ||
+                (method.return_type[0] != 'L' && method.return_type[0] != '[')
+            ? (method.return_type.empty() ? 'V' : method.return_type[0])
+            : 'L');
+    for (const auto& parameter : method.param_types) {
+      method.shorty.push_back(
+          parameter.empty() ||
+                  (parameter[0] != 'L' && parameter[0] != '[')
+              ? (parameter.empty() ? 'V' : parameter[0])
+              : 'L');
+    }
+    method.access_flags = method_metadata->modifiers;
+    method.bridge_fn =
+        reinterpret_cast<void*>(&HostBridgeMethodDefault);
+    method.bridge_context = method_metadata;
+    const bool direct = method.name == "<init>"
+        || (method.access_flags & 0x0008u) != 0
+        || (method.access_flags & 0x0002u) != 0;
+    if (direct) {
+      klass->direct_methods.push_back(std::move(method));
+    } else {
+      klass->virtual_methods.push_back(std::move(method));
+    }
+  }
+  auto add_default_method =
+      [&](const char* name, std::vector<std::string> params,
+          const char* return_type) {
+        for (const auto& existing : klass->virtual_methods) {
+          if (existing.name == name && existing.param_types == params
+              && existing.return_type == return_type) {
+            return;
+          }
+        }
+        for (const auto& existing : klass->direct_methods) {
+          if (existing.name == name && existing.param_types == params
+              && existing.return_type == return_type) {
+            return;
+          }
+        }
+        dexvm::runtime::VMethod method;
+        method.declaring = klass;
+        method.name = name;
+        method.param_types = std::move(params);
+        method.return_type = return_type;
+        method.shorty.push_back(
+            method.return_type[0] == 'L' || method.return_type[0] == '['
+                ? 'L'
+                : method.return_type[0]);
+        for (const auto& parameter : method.param_types) {
+          method.shorty.push_back(
+              parameter[0] == 'L' || parameter[0] == '['
+                  ? 'L'
+                  : parameter[0]);
+        }
+        method.access_flags = 0x0001u;
+        method.bridge_fn =
+            reinterpret_cast<void*>(&HostBridgeMethodDefault);
+        klass->virtual_methods.push_back(std::move(method));
+      };
+  if (descriptor == "Landroid/app/Activity;") {
+    add_default_method(
+        "attach",
+        {"Landroid/content/Context;", "Landroid/app/ActivityThread;",
+         "Landroid/app/Instrumentation;", "Landroid/content/Intent;"},
+        "V");
+    add_default_method("onCreate", {"Landroid/os/Bundle;"}, "V");
+    add_default_method("onStart", {}, "V");
+    add_default_method("onPostCreate", {"Landroid/os/Bundle;"}, "V");
+    add_default_method("onResume", {}, "V");
+    add_default_method("onPostResume", {}, "V");
+    add_default_method("onPause", {}, "V");
+    add_default_method("onStop", {}, "V");
+    add_default_method("onDestroy", {}, "V");
+    add_default_method("getLastNonConfigurationInstance", {},
+                       "Ljava/lang/Object;");
+    add_default_method("getLastCustomNonConfigurationInstance", {},
+                       "Ljava/lang/Object;");
+  }
+  klass->vtable = superclass->vtable;
+  for (auto& method : klass->virtual_methods) {
+    klass->vtable.push_back(&method);
+  }
+  linker->RegisterBuiltinClass(klass);
+  return klass;
+}
+
+bool HostInvokeText(int64_t handle, const std::string& text,
+                    std::string* value, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostViewBridge class not found";
+    return false;
+  }
+  jmethodID set_method = env->functions->GetStaticMethodID(
+      env, klass, "setText", "(JLjava/lang/String;)V");
+  jmethodID get_method = env->functions->GetStaticMethodID(
+      env, klass, "getText", "(J)Ljava/lang/String;");
+  jstring input = env->functions->NewStringUTF(env, text.c_str());
+  if (set_method == nullptr || get_method == nullptr || input == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge text methods not found";
+    return false;
+  }
+  env->functions->CallStaticVoidMethod(env, klass, set_method, handle, input);
+  env->functions->DeleteLocalRef(env, input);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.setText threw";
+    return false;
+  }
+  jstring result = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(env, klass, get_method, handle));
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.getText threw";
+    return false;
+  }
+  if (result == nullptr) {
+    *error = "HostUiBridge.getText returned null";
+    return false;
+  }
+  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+  if (chars == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, result);
+    *error = "HostUiBridge.getText result unreadable";
+    return false;
+  }
+  *value = chars;
+  env->functions->ReleaseStringUTFChars(env, result, chars);
+  env->functions->DeleteLocalRef(env, result);
+  return true;
+}
+
+void HostReleaseView(int64_t handle) {
+  HostJavaEnv host;
+  if (!host.Open()) return;
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) return;
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "releaseButton", "(J)V");
+  if (method != nullptr) {
+    env->functions->CallStaticVoidMethod(env, klass, method, handle);
+  }
+  env->functions->ExceptionClear(env);
+  env->functions->DeleteLocalRef(env, klass);
+}
+
+dexvm::runtime::Value HostViewBridgeCreate(
+    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  *ok = false;
+  if (n < 1 || args[0].ref == nullptr) return {};
+  std::string name = static_cast<dexvm::runtime::VString*>(args[0].ref)
+                         ->ToModifiedUtf8();
+  int64_t handle = 0;
+  std::string error;
+  if (!HostCreateView(name, &handle, &error)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    return {};
+  }
+  *ok = true;
+  dexvm::runtime::Value result;
+  result.l = handle;
+  return result;
+}
+
+dexvm::runtime::Value HostViewBridgeSetText(
+    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  *ok = false;
+  if (n < 2 || args[1].ref == nullptr) return {};
+  std::string text = static_cast<dexvm::runtime::VString*>(args[1].ref)
+                         ->ToModifiedUtf8();
+  std::string result;
+  std::string error;
+  if (!HostInvokeText(args[0].l, text, &result, &error)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    return {};
+  }
+  std::u16string utf16(result.begin(), result.end());
+  dexvm::runtime::Value value;
+  value.ref = state.linker->AllocString(utf16);
+  *ok = value.ref != nullptr;
+  return value;
+}
+
+dexvm::runtime::Value HostViewBridgeRelease(
+    dexvm::runtime::VMState&, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  if (n >= 1) HostReleaseView(args[0].l);
+  *ok = true;
+  return {};
+}
+
+dexvm::runtime::Value VmHostViewBindButton(
+    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  *ok = false;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Button == null");
+    return {};
+  }
+  std::string class_name(args[0].ref->klass->descriptor);
+  if (class_name.size() > 2 && class_name.front() == 'L'
+      && class_name.back() == ';') {
+    class_name = class_name.substr(1, class_name.size() - 2);
+    std::replace(class_name.begin(), class_name.end(), '/', '.');
+  }
+  int64_t handle = 0;
+  std::string error;
+  if (!HostCreateView(class_name, &handle, &error)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    return {};
+  }
+  auto* view = reinterpret_cast<dexvm::runtime::VObject*>(args[0].ref);
+  {
+    std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
+    g_guest_host_views[view] = handle;
+  }
+  *ok = true;
+  return {};
+}
+
+dexvm::runtime::Value VmHostViewSetText(
+    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  *ok = false;
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "TextView == null");
+    return {};
+  }
+  int64_t handle = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
+    auto found = g_guest_host_views.find(
+        reinterpret_cast<dexvm::runtime::VObject*>(args[0].ref));
+    if (found != g_guest_host_views.end()) handle = found->second;
+  }
+  if (handle == 0) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "unbound host View");
+    return {};
+  }
+  std::string text =
+      args[1].ref == nullptr
+          ? ""
+          : static_cast<dexvm::runtime::VString*>(args[1].ref)
+                ->ToModifiedUtf8();
+  std::string observed;
+  std::string error;
+  if (!HostInvokeText(handle, text, &observed, &error)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    return {};
+  }
+  *ok = true;
+  return {};
+}
+
+dexvm::runtime::Value VmHostViewGetText(
+    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  *ok = false;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "TextView == null");
+    return {};
+  }
+  int64_t handle = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
+    auto found = g_guest_host_views.find(
+        reinterpret_cast<dexvm::runtime::VObject*>(args[0].ref));
+    if (found != g_guest_host_views.end()) handle = found->second;
+  }
+  if (handle == 0) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "unbound host View");
+    return {};
+  }
+  std::string text;
+  HostJavaEnv host;
+  if (!host.Open()) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "host JavaVM unavailable");
+    return {};
+  }
+  jclass klass = nullptr;
+  if (!HostBridgeClass(host.env, &klass)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "HostUiBridge unavailable");
+    return {};
+  }
+  jmethodID method = host.env->functions->GetStaticMethodID(
+      host.env, klass, "getText", "(J)Ljava/lang/String;");
+  if (method == nullptr) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "HostUiBridge.getText missing");
+    return {};
+  }
+  jstring result = static_cast<jstring>(
+      host.env->functions->CallStaticObjectMethod(host.env, klass, method, handle));
+  if (host.env->functions->ExceptionCheck(host.env)) {
+    host.env->functions->ExceptionClear(host.env);
+    host.env->functions->DeleteLocalRef(host.env, klass);
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "HostUiBridge.getText failed");
+    return {};
+  }
+  const char* chars = result == nullptr
+      ? nullptr
+      : host.env->functions->GetStringUTFChars(host.env, result, nullptr);
+  if (chars == nullptr) {
+    if (result != nullptr) host.env->functions->DeleteLocalRef(host.env, result);
+    host.env->functions->DeleteLocalRef(host.env, klass);
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "HostUiBridge.getText unreadable");
+    return {};
+  }
+  text = chars;
+  host.env->functions->ReleaseStringUTFChars(host.env, result, chars);
+  host.env->functions->DeleteLocalRef(host.env, result);
+  host.env->functions->DeleteLocalRef(host.env, klass);
+  std::u16string utf16(text.begin(), text.end());
+  dexvm::runtime::Value value;
+  value.ref = state.linker->AllocString(utf16);
+  *ok = value.ref != nullptr;
+  return value;
+}
+
+dexvm::runtime::Value VmHostViewRelease(
+    dexvm::runtime::VMState&, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  if (n >= 1 && args[0].ref != nullptr) {
+    int64_t handle = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
+      auto found = g_guest_host_views.find(
+          reinterpret_cast<dexvm::runtime::VObject*>(args[0].ref));
+      if (found != g_guest_host_views.end()) {
+        handle = found->second;
+        g_guest_host_views.erase(found);
+      }
+      if (handle != 0) g_host_handle_guest_objects.erase(handle);
+    }
+    if (handle != 0) HostReleaseView(handle);
+  }
+  *ok = true;
+  return {};
+}
+
+dexvm::runtime::Value HostActivityBridgeBind(
+    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  *ok = false;
+  if (n < 1 || args[0].ref == nullptr) return {};
+  std::string name = static_cast<dexvm::runtime::VString*>(args[0].ref)
+                         ->ToModifiedUtf8();
+  int64_t handle = 0;
+  std::string error;
+  if (!HostBindActivity(name, &handle, &error)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    return {};
+  }
+  *ok = true;
+  dexvm::runtime::Value result;
+  result.l = handle;
+  return result;
+}
+
+dexvm::runtime::Value HostActivityBridgeInvoke(
+    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  *ok = false;
+  if (n < 2 || args[1].ref == nullptr) return {};
+  std::string method = static_cast<dexvm::runtime::VString*>(args[1].ref)
+                           ->ToModifiedUtf8();
+  std::string result;
+  std::string error;
+  if (!HostInvokeActivity(args[0].l, method, &result, &error)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    return {};
+  }
+  std::u16string utf16(result.begin(), result.end());
+  dexvm::runtime::Value value;
+  value.ref = state.linker->AllocString(utf16);
+  *ok = value.ref != nullptr;
+  return value;
+}
+
+dexvm::runtime::Value HostActivityBridgeRelease(
+    dexvm::runtime::VMState&, dexvm::runtime::VObject*,
+    const dexvm::runtime::Value* args, size_t n, bool* ok) {
+  if (n >= 1) HostReleaseActivity(args[0].l);
+  *ok = true;
+  return {};
+}
+
+void AddHostBridgeMethod(dexvm::runtime::VClass* klass, const char* name,
+                         std::vector<std::string> params, const char* ret,
+                         dexvm::runtime::IntrinsicFn fn) {
+  dexvm::runtime::VMethod method;
+  method.declaring = klass;
+  method.name = name;
+  method.param_types = std::move(params);
+  method.return_type = ret;
+  method.shorty.push_back(ret[0] == 'L' || ret[0] == '[' ? 'L' : ret[0]);
+  for (const auto& param : method.param_types) {
+    method.shorty.push_back(param[0] == 'L' || param[0] == '[' ? 'L' : param[0]);
+  }
+  method.access_flags = 0x0001u | 0x0008u;
+  method.native_fn = dexvm::runtime::ToIntrinsicSlot(fn);
+  klass->direct_methods.push_back(std::move(method));
+}
+
+dexvm::runtime::VClass* RegisterHostViewBridgeClass(
+    dexvm::runtime::ClassLinker* linker) {
+  using namespace dexvm::runtime;
+  VClass* object = linker->FindClass("Ljava/lang/Object;");
+  VClass* class_class = linker->FindClass("Ljava/lang/Class;");
+  if (object == nullptr || class_class == nullptr) return nullptr;
+  void* memory = linker->heap()->Alloc(sizeof(VClass));
+  if (memory == nullptr) return nullptr;
+  VClass* klass = new (memory) VClass();
+  klass->descriptor = "Landroid/view/VmHostViewReflect;";
+  klass->super_class = object;
+  klass->klass = class_class;
+  klass->status = ClassStatus::kInitialized;
+  klass->object_size = sizeof(ObjHeader);
+  AddHostBridgeMethod(klass, "create", {"Ljava/lang/String;"}, "J",
+                      HostViewBridgeCreate);
+  AddHostBridgeMethod(klass, "setText", {"J", "Ljava/lang/String;"},
+                      "Ljava/lang/String;", HostViewBridgeSetText);
+  AddHostBridgeMethod(klass, "release", {"J"}, "V", HostViewBridgeRelease);
+  linker->RegisterBuiltinClass(klass);
+  return klass;
+}
+
+dexvm::runtime::VClass* RegisterVmHostViewNarrowClass(
+    dexvm::runtime::ClassLinker* linker) {
+  using namespace dexvm::runtime;
+  VClass* object = linker->FindClass("Ljava/lang/Object;");
+  VClass* class_class = linker->FindClass("Ljava/lang/Class;");
+  if (object == nullptr || class_class == nullptr) return nullptr;
+  void* memory = linker->heap()->Alloc(sizeof(VClass));
+  if (memory == nullptr) return nullptr;
+  VClass* klass = new (memory) VClass();
+  klass->descriptor = "Landroid/view/VmHostView;";
+  klass->super_class = object;
+  klass->klass = class_class;
+  klass->status = ClassStatus::kInitialized;
+  klass->object_size = sizeof(ObjHeader);
+  AddHostBridgeMethod(klass, "bind", {"Landroid/view/View;"}, "V",
+                      VmHostViewBindButton);
+  AddHostBridgeMethod(klass, "setText",
+                      {"Landroid/view/View;", "Ljava/lang/CharSequence;"},
+                      "V", VmHostViewSetText);
+  AddHostBridgeMethod(klass, "getText", {"Landroid/view/View;"},
+                      "Ljava/lang/CharSequence;", VmHostViewGetText);
+  AddHostBridgeMethod(klass, "release", {"Landroid/view/View;"}, "V",
+                      VmHostViewRelease);
+  linker->RegisterBuiltinClass(klass);
+  return klass;
+}
+
+dexvm::runtime::VClass* RegisterHostActivityBridgeClass(
+    dexvm::runtime::ClassLinker* linker) {
+  using namespace dexvm::runtime;
+  VClass* object = linker->FindClass("Ljava/lang/Object;");
+  VClass* class_class = linker->FindClass("Ljava/lang/Class;");
+  if (object == nullptr || class_class == nullptr) return nullptr;
+  void* memory = linker->heap()->Alloc(sizeof(VClass));
+  if (memory == nullptr) return nullptr;
+  VClass* klass = new (memory) VClass();
+  klass->descriptor = "Landroid/view/VmHostActivityReflect;";
+  klass->super_class = object;
+  klass->klass = class_class;
+  klass->status = ClassStatus::kInitialized;
+  klass->object_size = sizeof(ObjHeader);
+  AddHostBridgeMethod(klass, "bind", {"Ljava/lang/String;"}, "J",
+                      HostActivityBridgeBind);
+  AddHostBridgeMethod(klass, "invoke", {"J", "Ljava/lang/String;"},
+                      "Ljava/lang/String;", HostActivityBridgeInvoke);
+  AddHostBridgeMethod(klass, "release", {"J"}, "V",
+                      HostActivityBridgeRelease);
+  linker->RegisterBuiltinClass(klass);
+  return klass;
+}
+
+dexvm::runtime::VMethod* FindHostBridgeMethod(
+    dexvm::runtime::VClass* klass, const char* name, size_t arity) {
+  for (auto& method : klass->direct_methods) {
+    if (method.name == name && method.param_types.size() == arity) return &method;
+  }
+  return nullptr;
 }
 
 void ProgressAppend(const std::string& line) {
@@ -473,7 +2950,16 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     dexvm::runtime::InternTable& intern = runtime.intern;
     dexvm::runtime::ClassLinker& linker = runtime.linker;
     dexvm::runtime::RegisterBuiltins(&linker);
-    dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+    const bool bridge_only =
+        std::string(boot_path).find("bridge-boot.dex") != std::string::npos ||
+        std::string(boot_path).find("android-base.apk") != std::string::npos;
+    if (bridge_only) {
+      dexvm::runtime::RegisterBridgeOnlySeams(&linker);
+      dexvm::framework::RegisterRenderCanvasBootstrap(&linker);
+      linker.SetBridgeClassResolver(&HostBridgeResolveClass);
+    } else {
+      dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+    }
     dexvm::runtime::VMState state;
     auto app_process = dexvm::session::CurrentAppProcess();
     if (app_process != nullptr) {
@@ -549,6 +3035,15 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
         ProgressAppend("host class overlay skipped: " + host_error);
       }
     }
+    const std::string host_view_class_map = HostViewClassMapSnapshot();
+    if (!host_view_class_map.empty()) {
+      int mappings = 1;
+      for (char ch : host_view_class_map) {
+        if (ch == '\n') mappings++;
+      }
+      ProgressAppend("host view class map bindings=" +
+                     std::to_string(mappings));
+    }
     // 渲染管线必须在 boot dex 装载后登记：lib 侧 widget（如 FrameLayout）此时
     // 才 Findable，onMeasure/onLayout 覆盖才能落到 lib 类上（早登记 = 覆盖缺失）。
     dexvm::framework::RegisterRenderPipeline(&linker);  // M4.2：measure/layout/draw 面
@@ -593,6 +3088,7 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     // Manifest -> 生命周期配置 -> 驱动全链（S5 失败即停）
     dexvm::framework::LifecycleConfig cfg =
         dexvm::framework::ConfigFromManifest(sessions.back()->manifest());
+    g_current_guest_package = cfg.package_name;
     dexvm::framework::LifecycleDriver driver(state, app_loader);
     AttachProgressObserver(driver);
     // M4.2：首帧管线钩子（onPostResume 后 addView→traversal→submit→present→mark）
@@ -1184,6 +3680,209 @@ jstring NativeRunExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstring apk
   return env->functions->NewStringUTF(env, report.c_str());
 }
 
+jstring NativeRunHostViewBridgeProbe(JNIEnv* env, jclass) {
+  using dexvm::runtime::InvokeMethod;
+  using dexvm::runtime::VClass;
+  using dexvm::runtime::VMState;
+  using dexvm::runtime::Value;
+  using dexvm::runtime::VString;
+  JavaVM* host_vm = nullptr;
+  env->functions->GetJavaVM(env, &host_vm);
+  dexvm::runtime::SetHostJavaVM(reinterpret_cast<void*>(host_vm));
+
+  dexvm::mem::Heap heap;
+  dexvm::runtime::InternTable intern;
+  dexvm::runtime::ClassLinker linker(&heap, &intern);
+  dexvm::runtime::RegisterBuiltins(&linker);
+  VClass* bridge = RegisterVmHostViewNarrowClass(&linker);
+  if (bridge == nullptr) {
+    return env->functions->NewStringUTF(
+        env, "FAIL register Landroid/view/VmHostView;");
+  }
+
+  VMState state;
+  state.heap = &heap;
+  state.intern = &intern;
+  state.linker = &linker;
+
+  auto* bind_button = FindHostBridgeMethod(bridge, "bind", 1);
+  auto* set_text = FindHostBridgeMethod(bridge, "setText", 2);
+  auto* get_text = FindHostBridgeMethod(bridge, "getText", 1);
+  auto* release = FindHostBridgeMethod(bridge, "release", 1);
+  if (bind_button == nullptr || set_text == nullptr || get_text == nullptr
+      || release == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL VmHostView methods");
+  }
+
+  VClass* object = linker.FindClass("Ljava/lang/Object;");
+  VClass* class_class = linker.FindClass("Ljava/lang/Class;");
+  void* button_memory = heap.Alloc(sizeof(VClass));
+  if (object == nullptr || class_class == nullptr || button_memory == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL allocate guest Button");
+  }
+  VClass* button_class = new (button_memory) VClass();
+  button_class->descriptor = "Landroid/widget/Button;";
+  button_class->super_class = object;
+  button_class->klass = class_class;
+  button_class->status = dexvm::runtime::ClassStatus::kInitialized;
+  button_class->object_size = sizeof(dexvm::runtime::ObjHeader);
+  linker.RegisterBuiltinClass(button_class);
+  dexvm::runtime::VObject* button = linker.AllocObject(button_class);
+  if (button == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL create guest Button");
+  }
+  Value view_bind_args[1];
+  view_bind_args[0].ref = button;
+  Value ignored;
+  if (!InvokeMethod(state, bind_button, view_bind_args, 1, &ignored)) {
+    return env->functions->NewStringUTF(env, "FAIL VmHostView.bindButton");
+  }
+
+  VString* text = linker.AllocString(u"Bridge Button");
+  if (text == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL allocate button text");
+  }
+  Value set_args[2];
+  set_args[0].ref = button;
+  set_args[1].ref = text;
+  const bool invoked = InvokeMethod(state, set_text, set_args, 2, &ignored);
+  Value observed;
+  const bool observed_ok =
+      InvokeMethod(state, get_text, view_bind_args, 1, &observed);
+  Value release_args[1];
+  release_args[0].ref = button;
+  InvokeMethod(state, release, release_args, 1, &ignored);
+  if (!invoked || !observed_ok || observed.ref == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL VmHostView text");
+  }
+
+  VClass* activity_bridge = RegisterHostActivityBridgeClass(&linker);
+  if (activity_bridge == nullptr) {
+    return env->functions->NewStringUTF(
+        env, "FAIL register Landroid/view/VmHostActivityReflect;");
+  }
+  auto* bind_activity = FindHostBridgeMethod(activity_bridge, "bind", 1);
+  auto* invoke_activity = FindHostBridgeMethod(activity_bridge, "invoke", 2);
+  auto* release_activity = FindHostBridgeMethod(activity_bridge, "release", 1);
+  if (bind_activity == nullptr || invoke_activity == nullptr
+      || release_activity == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL host Activity bridge methods");
+  }
+  VString* activity_name = linker.AllocString(u"android.app.Activity");
+  if (activity_name == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL allocate Activity class name");
+  }
+  Value bind_args[1];
+  bind_args[0].ref = activity_name;
+  Value activity_handle;
+  if (!InvokeMethod(
+          state, bind_activity, bind_args, 1, &activity_handle)) {
+    return env->functions->NewStringUTF(env, "FAIL bridge bindActivity");
+  }
+  VString* method_name = linker.AllocString(u"getLocalClassName");
+  if (method_name == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL allocate Activity method name");
+  }
+  Value invoke_args[2];
+  invoke_args[0] = activity_handle;
+  invoke_args[1].ref = method_name;
+  Value activity_result;
+  const bool activity_invoked = InvokeMethod(
+      state, invoke_activity, invoke_args, 2, &activity_result);
+  Value release_activity_args[1];
+  release_activity_args[0] = activity_handle;
+  InvokeMethod(state, release_activity,
+               release_activity_args, 1, &ignored);
+  if (!activity_invoked || activity_result.ref == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL bridge invokeActivity");
+  }
+
+  std::string report =
+      "OK host-view host=android.widget.Button guest=" +
+      std::string("Landroid/view/VmHostView;") + " text=" +
+      static_cast<VString*>(observed.ref)->ToModifiedUtf8() +
+      " activity=" + static_cast<VString*>(activity_result.ref)->ToModifiedUtf8();
+  return env->functions->NewStringUTF(env, report.c_str());
+}
+
+jstring NativeInspectBridgeDemand(JNIEnv* env, jclass, jstring apk_path,
+                                  jstring base_path) {
+  if (apk_path == nullptr || base_path == nullptr) {
+    return env->functions->NewStringUTF(env, "FAIL null APK path");
+  }
+  const char* path = env->functions->GetStringUTFChars(env, apk_path, nullptr);
+  const char* base = env->functions->GetStringUTFChars(env, base_path, nullptr);
+  if (path == nullptr || base == nullptr) {
+    if (path != nullptr) env->functions->ReleaseStringUTFChars(env, apk_path, path);
+    if (base != nullptr) env->functions->ReleaseStringUTFChars(env, base_path, base);
+    return env->functions->NewStringUTF(env, "FAIL unreadable APK path");
+  }
+  BridgeDemand demand;
+  std::string error;
+  const bool scanned = ScanBridgeDemand(path, base, &demand, &error);
+  env->functions->ReleaseStringUTFChars(env, apk_path, path);
+  env->functions->ReleaseStringUTFChars(env, base_path, base);
+  if (!scanned) {
+    std::string report = "FAIL bridge-demand " + error;
+    ProgressAppend(report);
+    return env->functions->NewStringUTF(env, report.c_str());
+  }
+
+  std::string class_names;
+  for (const auto& name : demand.classes) {
+    if (!class_names.empty()) class_names.push_back('\n');
+    class_names += name;
+  }
+  std::string host_report;
+  if (!HostResolveScannedClasses(class_names, &host_report, &error)) {
+    host_report = "host-resolution-failed=" + error;
+  }
+  std::string metadata;
+  if (HostDescribeScannedClasses(class_names, &metadata, &error)) {
+    ParseBridgeClassMetadata(metadata);
+  } else {
+    host_report += " metadata-failed=" + error;
+  }
+  std::string method_references;
+  for (const auto& reference : demand.method_references) {
+    if (!method_references.empty()) method_references.push_back('\n');
+    method_references += reference;
+  }
+  std::string method_metadata;
+  if (HostDescribeScannedMethods(
+          method_references, &method_metadata, &error)) {
+    ParseBridgeMethodMetadata(method_metadata);
+  } else {
+    host_report += " method-metadata-failed=" + error;
+  }
+  std::string field_references;
+  for (const auto& reference : demand.field_references) {
+    if (!field_references.empty()) field_references.push_back('\n');
+    field_references += reference;
+  }
+  std::string field_metadata;
+  if (HostDescribeScannedFields(
+          field_references, &field_metadata, &error)) {
+    ParseBridgeFieldMetadata(field_metadata);
+  } else {
+    host_report += " field-metadata-failed=" + error;
+  }
+  std::string report =
+      "OK bridge-demand classes=" + std::to_string(demand.classes.size()) +
+      " methods=" + std::to_string(demand.methods) +
+      " fields=" + std::to_string(demand.fields) +
+      " metadata=" + std::to_string(g_bridge_classes.size()) +
+      " methodMetadata=" + std::to_string(g_bridge_method_storage.size()) +
+      " fieldMetadata=" + std::to_string(g_bridge_field_storage.size()) +
+      " " + host_report;
+  ProgressAppend(report);
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmBridgeDemand", "%s",
+                      report.c_str());
+#endif
+  return env->functions->NewStringUTF(env, report.c_str());
+}
+
 void NativeSetHostClassSource(JNIEnv* env, jclass, jstring path,
                               jstring descriptor_prefix) {
   std::string value;
@@ -1208,10 +3907,28 @@ void NativeSetHostClassSource(JNIEnv* env, jclass, jstring path,
   g_host_class_prefix = std::move(prefix);
 }
 
+void NativeSetHostViewClassMap(JNIEnv* env, jclass, jstring encoded) {
+  std::string value;
+  if (encoded != nullptr) {
+    const char* chars = env->functions->GetStringUTFChars(env, encoded, nullptr);
+    if (chars != nullptr) {
+      value = chars;
+      env->functions->ReleaseStringUTFChars(env, encoded, chars);
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  g_host_view_class_map = std::move(value);
+}
+
 const JNINativeMethod kMethods[] = {
     {"nativeVmVersion", "()Ljava/lang/String;", reinterpret_cast<void*>(NativeVmVersion)},
     {"nativeSetHostClassSource", "(Ljava/lang/String;Ljava/lang/String;)V",
      reinterpret_cast<void*>(NativeSetHostClassSource)},
+    {"nativeRunHostViewBridgeProbe", "()Ljava/lang/String;",
+     reinterpret_cast<void*>(NativeRunHostViewBridgeProbe)},
+    {"nativeInspectBridgeDemand",
+     "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+     reinterpret_cast<void*>(NativeInspectBridgeDemand)},
     {"nativeGetRunProgress", "()Ljava/lang/String;",
      reinterpret_cast<void*>(NativeGetRunProgress)},
     {"nativeClearRunProgress", "()V", reinterpret_cast<void*>(NativeClearRunProgress)},
@@ -1291,6 +4008,105 @@ const JNINativeMethod kMethods[] = {
 };
 
 }  // namespace
+
+namespace dexvm::runtime {
+
+Value HostIdentityPackageName(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  std::string name = state.guest.current_process_name;
+  if (name.empty()) name = g_current_guest_package;
+  Value result{};
+  result.ref = reinterpret_cast<ObjHeader*>(
+      state.linker->AllocString(std::u16string(name.begin(), name.end())));
+  *ok = result.ref != nullptr;
+  return result;
+}
+
+Value HostServicesWindowManager(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  std::string encoded;
+  std::string error;
+  if (!HostInvokeStaticObject(
+          "com.dexvm.host.platform.HostUiBridge",
+          "getHostWindowManager",
+          "()Landroid/view/WindowManager;", "", &encoded, &error)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    *ok = false;
+    return {};
+  }
+  Value result{};
+  if (!DecodeBridgeResult(
+          state, "Landroid/view/WindowManager;", encoded, &result)) {
+    state.ThrowNew(
+        "Ljava/lang/IllegalStateException;",
+        "cannot decode host WindowManager");
+    *ok = false;
+    return {};
+  }
+  *ok = true;
+  return result;
+}
+
+Value HostServicesAudioManager(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  std::string encoded;
+  std::string error;
+  if (!HostInvokeStaticObject(
+          "com.dexvm.host.platform.HostUiBridge",
+          "getHostAudioManager",
+          "()Landroid/media/AudioManager;", "", &encoded, &error)) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    *ok = false;
+    return {};
+  }
+  Value result{};
+  if (!DecodeBridgeResult(
+          state, "Landroid/media/AudioManager;", encoded, &result)) {
+    state.ThrowNew(
+        "Ljava/lang/IllegalStateException;",
+        "cannot decode host AudioManager");
+    *ok = false;
+    return {};
+  }
+  *ok = true;
+  return result;
+}
+
+void SyncHostViewId(VObject* view, int32_t id) {
+  const int64_t handle = GetHostObjectHandle(view);
+  if (handle == 0) return;
+  std::string error;
+  RunOnHostThread([&] {
+    return HostSetViewId(handle, id, &error);
+  });
+}
+
+Value HostViewRegistryFind(
+    VMState&, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = false;
+  if (n < 1) return {};
+  int64_t handle = 0;
+  RunOnHostThread([&] {
+    handle = HostFindViewHandle(args[0].i);
+    return true;
+  });
+  if (handle == 0) {
+    *ok = true;
+    return {};
+  }
+  std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
+  auto found = g_host_handle_guest_objects.find(handle);
+  if (found == g_host_handle_guest_objects.end()) {
+    *ok = true;
+    return {};
+  }
+  Value result{};
+  result.ref = reinterpret_cast<ObjHeader*>(found->second);
+  *ok = true;
+  return result;
+}
+
+}  // namespace dexvm::runtime
 
 // 按快照 handle.object_id 入队的点击（ui_bridge_jni.cc 调用）。object_id
 // 是 guest View 身份，mId==0 的视图也能精确寻址。
@@ -1437,6 +4253,17 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   }
   jclass clazz = env->functions->FindClass(env, kClassName);
   if (clazz == nullptr) {
+    return JNI_ERR;
+  }
+  jclass bridge = env->functions->FindClass(
+      env, "com/dexvm/host/platform/HostUiBridge");
+  if (bridge == nullptr) {
+    return JNI_ERR;
+  }
+  g_host_bridge_class = static_cast<jclass>(
+      env->functions->NewGlobalRef(env, bridge));
+  env->functions->DeleteLocalRef(env, bridge);
+  if (g_host_bridge_class == nullptr) {
     return JNI_ERR;
   }
   if (env->functions->RegisterNatives(env, clazz, kMethods, std::size(kMethods)) != 0) {

@@ -2795,6 +2795,13 @@ int32_t GetSpecMode(int32_t spec) { return spec & ~0x3fffffff; }
 
 // ---- 登记 ----
 
+void RegisterRenderCanvasBootstrap(ClassLinker* linker) {
+  if (linker == nullptr) return;
+  if (linker->FindClass("Landroid/graphics/Canvas;") == nullptr) {
+    MakeCanvasClass(linker);
+  }
+}
+
 void RegisterRenderPipeline(ClassLinker* linker) {
   if (linker == nullptr) return;
   dexvm::runtime::ResetGuestDrawableResources();

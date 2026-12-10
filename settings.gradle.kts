@@ -7,7 +7,7 @@ pluginManagement {
 }
 
 dependencyResolutionManagement {
-    // runtime-libs（旧版资产）可能自带仓库声明，这里以 settings 仓库优先
+    // Keep repository selection in one place for all included modules.
     repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
     repositories {
         google()
@@ -18,7 +18,7 @@ dependencyResolutionManagement {
 rootProject.name = "android-vm"
 
 include(":app")
+include(":runtime-lib")
 include(":host-view-lib")
 include(":host-view-pack")
-include(":runtime-libs")
 include(":target-app")

@@ -14,6 +14,13 @@ public final class NativeBridge {
     public static native void nativeSetHostClassSource(
             String apkPath, String descriptorPrefix);
 
+    /** Exercises a Guest intrinsic -> host reflection View bridge without runtime.dex. */
+    public static native String nativeRunHostViewBridgeProbe();
+
+    /** Scans target demand after subtracting Guest android-base and target definitions. */
+    public static native String nativeInspectBridgeDemand(
+            String apkPath, String baseApkPath);
+
     // ---- 字体桥 worker 通道（guest fiber 不直接调宿主 JNI；见 FontBridge）----
     /** 阻塞取下一条字体请求（无请求休眠）；返回请求 id，0=退出。 */
     public static native long nativeFontNextRequest();

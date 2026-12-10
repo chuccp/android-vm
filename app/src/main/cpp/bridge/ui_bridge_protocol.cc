@@ -1237,6 +1237,16 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         NoteGuestView(state, view, object_id);  // object_id -> view 映射（点击回灌查路）
         add(kPropVisibility, PropValue::Int(ViewI(view, "mVisibility")));
+        if (dexvm::runtime::VField* host_handle =
+                FindInstanceField(view->klass, "__hostHandle")) {
+          int64_t handle = 0;
+          std::memcpy(&handle, view->field_data() + host_handle->offset,
+                      sizeof(handle));
+          if (handle != 0) {
+            add(kPropHostViewHandle,
+                PropValue::Int(static_cast<int32_t>(handle)));
+          }
+        }
         add(kPropBounds, PropValue::Rect(ViewI(view, "mLeft"), ViewI(view, "mTop"),
                                          ViewI(view, "mRight"), ViewI(view, "mBottom")));
         add(kPropPadding,
