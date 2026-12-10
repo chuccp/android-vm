@@ -738,11 +738,12 @@ contract adapters
 - `runtime-libs` 有 `Surface`、`SurfaceView`、`TextureView`、`SurfaceTexture`、
   `SurfaceHolder` 和 `SurfaceControl` 类型；普通 Surface 数据面仍是 CPU
   `Bitmap + Canvas`，通过 frame-available/`lockCanvas` 发布。
-- Host `UiBridgeViewFactory` 目前把 `SurfaceView`/`TextureView` 映射到普通
-  `View`。
+- Host 通过 `GuestSurfaceHostView` 承载 Scene 显式声明的 Surface/Plugin
+  节点；旧 `UiBridgeViewFactory` 和专用宿主控件已删除。
 - `framework_builtins.cc` 已注册 `EGL14` 与 `GLES20` 子集：display/config/
   pbuffer surface/context 生命周期、clear/viewport、shader/program 和
-  `glReadPixels`；尚未绑定到宿主 SurfaceView/TextureView 的 GPU 显示链。
+  `glReadPixels`；外部 EGL window surface 可直接写入宿主 `TextureView`，
+  未注册宿主 Surface 时回退 pbuffer/readPixels。
 - 没有真实 frame timestamp、transform、buffer release、GLSurfaceView lifecycle
   或 GPU fence handoff。
 
@@ -1285,7 +1286,7 @@ Service、线程、Surface 和 JNI ref 在单个用例结束时清理。
 | ELF 依赖与重定位 | `nativevm/elf_image.h`、`nativevm/elf_image.cc`、`native_binding/native_manager.cc`、`target-app/src/main/cpp/hardened_dependency_*` |
 | native 能力审计 | `tools/generate_native_manifests.py`、`build/native-manifests/`（生成物） |
 | Surface/GL | `runtime-libs/src/main/java/android/view/Surface.java`、`SurfaceView.java`、`TextureView.java`、`android/graphics/SurfaceTexture.java`、`core/framework_builtins.cc` 的 EGL/GLES 面 |
-| Host View 映射 | `app/src/main/java/com/dexvm/host/legacy/UiBridgeViewFactory.java` |
+| Host View 映射 | `app/src/main/java/com/dexvm/host/scene/GuestSceneView.java`、`GuestSurfaceHostView.java`、`SceneCanvasRenderer.java` |
 | IME/系统栏 | `runtime-libs/src/main/java/android/view/WindowInsetsControllerImpl.java`、`android/view/inputmethod/`、`core/ui_host_bridge.*`、`app/src/main/java/com/dexvm/host/platform/HostUiBridge.java` |
 | 无障碍 | `runtime-libs/src/main/java/android/view/accessibility/AccessibilityManager.java`、`AccessibilityEvent.java`、`AccessibilityNodeInfo.java` |
 | Service | `app/src/main/cpp/core/framework_builtins.cc`、`runtime-libs/src/main/java/android/content/ServiceConnection.java`、`apk_resources/session.h` 的 `ServiceEntry` |

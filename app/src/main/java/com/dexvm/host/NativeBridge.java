@@ -134,7 +134,7 @@ public final class NativeBridge {
 
     /**
      * 取最近的 SCN1 Scene 帧。首帧为 full，后续通常是 patch；Host 由
-     * SceneDecoder/GuestSceneView 直接消费，不经过旧 UiBridgeMaterializer。
+     * SceneDecoder/GuestSceneView 直接消费；旧物化器已删除。
      */
     public static native byte[] nativeGetViewSnapshot();
 

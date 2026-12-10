@@ -18,7 +18,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Replays a guest View's own Canvas draw commands in their local coordinates. */
-public final class HostGuestCanvasDrawable extends Drawable {
+public final class SceneDrawCommandDrawable extends Drawable {
     private static final int OP_SAVE = 1;
     private static final int OP_RESTORE = 2;
     private static final int OP_RESTORE_TO_COUNT = 3;
@@ -40,12 +40,12 @@ public final class HostGuestCanvasDrawable extends Drawable {
     private int alpha = 255;
     private ColorFilter colorFilter;
 
-    private HostGuestCanvasDrawable(List<Command> commands) {
+    private SceneDrawCommandDrawable(List<Command> commands) {
         this.commands = commands;
         paint.setFilterBitmap(true);
     }
 
-    public static HostGuestCanvasDrawable decode(byte[] encoded) {
+    public static SceneDrawCommandDrawable decode(byte[] encoded) {
         if (encoded == null || encoded.length < 4) return null;
         try {
             ByteBuffer in = ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN);
@@ -96,7 +96,7 @@ public final class HostGuestCanvasDrawable extends Drawable {
                 commands.add(command);
             }
             if (in.hasRemaining() || commands.isEmpty()) return null;
-            return new HostGuestCanvasDrawable(commands);
+            return new SceneDrawCommandDrawable(commands);
         } catch (Throwable ignored) {
             return null;
         }

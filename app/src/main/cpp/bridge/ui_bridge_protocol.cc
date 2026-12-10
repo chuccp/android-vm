@@ -1643,7 +1643,6 @@ bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_
 #endif
   if (snap.nodes.empty()) return false;
   // Product path: Guest traversal -> class-agnostic Scene -> full/patch.
-  // UiBridgeMaterializer remains offline golden data only.
   dexvm::render::SceneFrame scene = BuildSceneFrame(snap, width, height);
   std::vector<uint8_t> env = SubmitSceneFrame(scene);
   return output->PresentViewTree(std::move(env));

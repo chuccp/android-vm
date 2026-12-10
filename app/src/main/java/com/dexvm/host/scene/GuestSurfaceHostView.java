@@ -18,7 +18,7 @@ import com.dexvm.host.NativeBridge;
  * explicitly request Surface/Texture/Video/WebView semantics.
  */
 final class GuestSurfaceHostView extends FrameLayout {
-    private final UiBridgeMediaResolver mediaResolver;
+    private final SceneMediaResolver mediaResolver;
     private int objectId;
     private int boundKind = -1;
     private String boundPayload = "";
@@ -29,7 +29,7 @@ final class GuestSurfaceHostView extends FrameLayout {
 
     GuestSurfaceHostView(Context context, String apkPath) {
         super(context);
-        mediaResolver = new UiBridgeMediaResolver(context, apkPath);
+        mediaResolver = new SceneMediaResolver(context, apkPath);
         setClipChildren(true);
     }
 

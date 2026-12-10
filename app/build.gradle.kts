@@ -59,9 +59,6 @@ android {
 dependencies {
     // 宿主物化面：guest androidx DrawerLayout -> 宿主真 DrawerLayout（原生
     // 手势/动画/遮罩），其余 androidx 类由 guest 侧 runtime.dex 提供。
-    implementation("androidx.drawerlayout:drawerlayout:1.2.0")
-    implementation("androidx.recyclerview:recyclerview:1.3.2")
-    implementation("androidx.viewpager2:viewpager2:1.0.0")
 }
 
 // runtime.dex -> generated assets（:runtime-libs:dexRuntimeSdk 产出；恒新鲜）

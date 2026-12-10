@@ -17,9 +17,9 @@
 - `McpVmGateway`、`PopupMenuBridge`：自动化与锚点直接消费 Scene 语义；
 - `tools/scene_protocol_tests.sh`：全量帧、patch、资源和节点语义回归。
 
-`GuestSurfaceHost` 已不再实例化 `UiBridgeMaterializer`。首帧、增量帧、
-`nativeGetViewSnapshot`、MCP、截图和 Popup 锚点均走 Scene。旧
-`UiBridgeMaterializer` 仅保留为离线 golden 参考，不参与产品运行路径。
+`GuestSurfaceHost` 不实例化旧物化器。首帧、增量帧、`nativeGetViewSnapshot`、
+MCP、截图和 Popup 锚点均走 Scene。旧的 `UiBridgeMaterializer`、view factory、
+host layout 和专用宿主控件已从代码库删除，不再保留兼容副本。
 
 UI Bridge 不废除，但职责收窄：
 
@@ -52,7 +52,7 @@ Guest View 语义树
 
 `GuestEditorView`、`GuestSurfaceHostView` 只在 Guest 场景显式请求时创建并池化复用。同一节点同一时刻只绑定一个代理；普通 SceneNode 不创建宿主 View。
 
-以下宿主类不再出现在最终渲染路径：
+以下旧宿主类和适配层已删除：
 
 ```text
 HostListView
@@ -65,6 +65,9 @@ HostRadioGroup
 HostGridLayout
 UiBridgeViewFactory
 ```
+
+当前绘制职责拆分为 `SceneCanvasRenderer`、`SceneCanvasBand` 和
+`GuestSceneView`；MCP 的 Scene 查询/序列化拆分为 `SceneUiQuery`。
 
 ## 3. Guest View 语义范围
 
@@ -250,7 +253,8 @@ final class GuestSceneView extends FrameLayout {
 
 普通 Guest 节点不在宿主动态创建子 View。`GuestSceneView` 使用 Canvas/RenderNode 绘制。
 
-现有 `HostGuestCanvasDrawable` 可复用为 draw stream 解码/局部绘制器，但不能继续作为“每个 Guest 控件一个 Drawable/View”的物化入口。
+现有 `SceneDrawCommandDrawable` 只负责 draw stream 解码/局部绘制，不作为
+“每个 Guest 控件一个 Drawable/View”的物化入口。
 
 ### 5.2 DrawCommand 能力门槛
 

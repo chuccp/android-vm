@@ -11,13 +11,13 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /** Resolves guest android.resource video URIs to playable host files. */
-public final class UiBridgeMediaResolver {
-    private static final String TAG = "DexVmUiBridge";
+public final class SceneMediaResolver {
+    private static final String TAG = "DexVmSceneMedia";
 
     private final Context context;
     private final String apkPath;
 
-    public UiBridgeMediaResolver(Context context, String apkPath) {
+    public SceneMediaResolver(Context context, String apkPath) {
         this.context = context;
         this.apkPath = apkPath;
     }
