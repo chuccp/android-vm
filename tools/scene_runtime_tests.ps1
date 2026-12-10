@@ -65,10 +65,23 @@ if (-not $key.handled) { throw "raw key event was not dispatched" }
 $gamepad = Mcp "input_gamepad" @{ axis_x = 0.5; axis_y = -0.25; hat_x = 1 }
 if (-not $gamepad.dispatched) { throw "gamepad axes were not dispatched" }
 
+$toolbar = Mcp "find_ui" @{
+    text = "DexVM Gallery"
+    contains = $true
+    limit = 1
+}
+if ($toolbar.match_count -lt 1) { throw "Scene toolbar was not found" }
+Mcp "tap_ui" @{ object_id = $toolbar.nodes[0].object_id } | Out-Null
+Start-Sleep -Milliseconds 600
+
 $componentLab = Mcp "find_ui" @{
     text = "Component lab"
     contains = $true
     limit = 5
+}
+if ($componentLab.match_count -lt 1) {
+    Mcp "input_tap" @{ x = 650; y = 500; duration_ms = 60 } | Out-Null
+    Start-Sleep -Milliseconds 400
 }
 if ($componentLab.match_count -gt 0) {
     Mcp "tap_ui" @{ object_id = $componentLab.nodes[0].object_id } | Out-Null

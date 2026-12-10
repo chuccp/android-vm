@@ -220,6 +220,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected boolean mFitsSystemWindows;
     protected boolean mAttachedToWindow;
     protected boolean mLayoutRequested;
+    protected boolean mLayoutRequired;
     protected boolean mPrivateDirty;
     protected boolean mLaidOut;
     protected boolean mWillNotDraw;
@@ -459,6 +460,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public final void measure(int widthMeasureSpec, int heightMeasureSpec) {
         mLayoutRequested = false;
         onMeasure(widthMeasureSpec, heightMeasureSpec);
+        // AOSP PFLAG_LAYOUT_REQUIRED: a completed measure still requires the
+        // matching layout pass even when this View's own bounds do not change.
+        mLayoutRequired = true;
     }
 
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
@@ -509,16 +513,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void layout(int l, int t, int r, int b) {
         boolean changed = l != mLeft || t != mTop || r != mRight || b != mBottom;
+        boolean layoutRequired = mLayoutRequired;
+        mLayoutRequired = false;
         mLeft = l;
         mTop = t;
         mRight = r;
         mBottom = b;
-        if (changed) {
+        if (changed || layoutRequired) {
             mPrivateDirty = true;
             if (mBackground != null) mBackground.setBounds(0, 0, r - l, b - t);
             onLayout(changed, l, t, r, b);
             mLaidOut = true;
-            dispatchOnLayoutChange();
+            if (changed) dispatchOnLayoutChange();
         }
     }
 
@@ -682,10 +688,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void requestLayout() {
-        if (!mLayoutRequested) {
-            mLayoutRequested = true;
-            VmViewHost.requestLayout(this);
-        }
+        // A GONE subtree may retain a stale per-view layout flag because it was
+        // skipped by the previous traversal. Host traversal scheduling must
+        // still observe a later visibility/measure request from that subtree.
+        mLayoutRequested = true;
+        VmViewHost.requestLayout(this);
     }
 
     public boolean isLayoutRequested() {

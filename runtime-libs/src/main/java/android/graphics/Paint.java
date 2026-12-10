@@ -217,6 +217,26 @@ public class Paint {
         return this.mFakeBoldText;
     }
 
+    public void setUnderlineText(boolean underlineText) {
+        mFlags = underlineText
+                ? (mFlags | UNDERLINE_TEXT_FLAG)
+                : (mFlags & ~UNDERLINE_TEXT_FLAG);
+    }
+
+    public boolean isUnderlineText() {
+        return (mFlags & UNDERLINE_TEXT_FLAG) != 0;
+    }
+
+    public void setStrikeThruText(boolean strikeThruText) {
+        mFlags = strikeThruText
+                ? (mFlags | STRIKE_THRU_TEXT_FLAG)
+                : (mFlags & ~STRIKE_THRU_TEXT_FLAG);
+    }
+
+    public boolean isStrikeThruText() {
+        return (mFlags & STRIKE_THRU_TEXT_FLAG) != 0;
+    }
+
     public void setHinting(int mode) {
         this.mHinting = mode;
     }

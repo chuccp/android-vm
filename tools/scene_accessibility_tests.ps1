@@ -41,19 +41,6 @@ function DumpUi {
 
 function NavigateTo([string]$Label, [object]$Dump) {
     try {
-        $direct = Mcp "find_ui" @{
-            text = $Label
-            contains = $true
-            limit = 20
-        }
-        if ($direct.match_count -gt 0) {
-            Mcp "tap_ui" @{ object_id = $direct.nodes[0].object_id } | Out-Null
-            Start-Sleep -Milliseconds 800
-            return DumpUi
-        }
-    } catch {
-    }
-    try {
         $toolbar = Mcp "find_ui" @{
             text = "DexVM Gallery"
             contains = $true
@@ -63,7 +50,7 @@ function NavigateTo([string]$Label, [object]$Dump) {
             throw "Scene toolbar was not found"
         }
         Mcp "tap_ui" @{ object_id = $toolbar.nodes[0].object_id } | Out-Null
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 600
     } catch {
     }
     try {

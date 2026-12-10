@@ -522,6 +522,9 @@ frame request
 - `TextView.onMeasure/onDraw` 的 C++ 重复实现已删除；Button/EditText 的
   48dp 最小高度改由 Guest 构造器设置，CompoundButton 恢复
   `Button -> CompoundButton` 的 AOSP 继承关系；
+- `View.measure/layout` 补齐 AOSP `LAYOUT_REQUIRED` 生命周期：即使父容器自身
+  bounds 未变化，measure 后的 `onLayout` 仍会执行；GONE 页面切到 VISIBLE 时
+  不再停留在 `0x0`；
 - `StateListDrawable` 使用 Guest 当前 state 选择 child drawable 后编码，
   宿主不重建 Guest selector；pressed/selected/activated/enabled/focused
   变化会刷新 Scene 背景；
@@ -553,7 +556,7 @@ frame request
 | --- | ---: |
 | Android 19 `sources/android/widget/TextView.java` | 约 9,219 行 |
 | Android 37 `sources/android-37.0/android/widget/TextView.java` | 约 16,870 行 |
-| 当前 Guest `runtime-libs/android/widget/TextView.java` | 590 行 |
+| 当前 Guest `runtime-libs/android/widget/TextView.java` | 2,008 行 |
 
 规模差异主要来自 AOSP 内部的 Editor、IME、Autofill、SpellChecker、Emoji、
 AutoSize、Marquee、Drag、Accessibility、Layout/Canvas 联动，以及大量 hidden
@@ -564,8 +567,8 @@ runtime-libs，C++ 只保留窄操作桥接：
 
 | 类 | Android 37 AOSP | 当前 VM | 当前主体 |
 | --- | ---: | ---: | --- |
-| `View` | 35,256 | 2,706 | runtime-libs |
-| `ViewGroup` | 9,723 | 1,028 | runtime-libs |
+| `View` | 35,256 | 2,716 | runtime-libs |
+| `ViewGroup` | 9,723 | 1,277 | runtime-libs |
 | `ViewParent` | 约 150 | 60 | runtime-libs |
 | `VmViewHost` | VM seam | 97 | runtime-libs + intrinsic |
 
@@ -573,9 +576,19 @@ runtime-libs，C++ 只保留窄操作桥接：
 剩余 19 个集中在 ViewTranslation、ContentCapture、DisplayHash、拖拽
 和 WindowInsetsAnimation 等 hidden/平台子系统，应通过窄桥接补齐，不复制
 Framework 内部实现。
+
+`TextView` 已覆盖 Android 35 `android.jar` 的 312 个 public/protected
+方法名和签名。AutoSize、Locale、行距/字距、颜色状态、尺寸、选择区、
+compound drawable、IME/Editor 状态、ExtractedText、Highlights、
+PrecomputedText.Params 和 KeyListener/MovementMethod 均已有 Guest 状态；
+Editor、Autofill、TextClassifier、Translation 等平台能力仍按证据走窄桥接，
+不能只以“方法可链接”视为行为完成。
+
+| 类 | Android 37 AOSP | 当前 VM | 当前主体 |
+| --- | ---: | ---: | --- |
 | `ViewTreeObserver` | 1,356 | 247 | runtime-libs |
 | `LayoutInflater` | 1,247 | 91 | runtime-libs |
-| `TextView` | 16,870 | 590 | runtime-libs |
+| `TextView` | 16,870 | 2,008 | runtime-libs |
 | `Button` | 236 | 26 | runtime-libs |
 | `EditText` | 317 | 33 | runtime-libs |
 | `CompoundButton` | 731 | 123 | runtime-libs |
