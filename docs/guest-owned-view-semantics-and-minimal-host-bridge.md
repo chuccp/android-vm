@@ -516,8 +516,12 @@ frame request
 ### 8.3.1 runtime-libs SDK 对齐落地
 
 - `TextView` 已从 C++ 内建类迁入 `runtime-libs`，文本、TextWatcher、
-  InputFilter、输入类型、尺寸、选择区和 drawable 空面由 Guest Java 持有；
+  InputFilter、输入类型、尺寸、选择区、换行测量、绘制、compound drawable
+  和 padding 由 Guest Java 持有；`Canvas.drawText` 只经窄 intrinsic 输出绘制命令；
   `Button/EditText/Switch/ProgressBar` 构造器不再回调 `VmWidgets` native 初始化；
+- `TextView.onMeasure/onDraw` 的 C++ 重复实现已删除；Button/EditText 的
+  48dp 最小高度改由 Guest 构造器设置，CompoundButton 恢复
+  `Button -> CompoundButton` 的 AOSP 继承关系；
 - `StateListDrawable` 使用 Guest 当前 state 选择 child drawable 后编码，
   宿主不重建 Guest selector；pressed/selected/activated/enabled/focused
   变化会刷新 Scene 背景；
@@ -536,9 +540,9 @@ frame request
   能在 public SDK 面编译的方法直接沿用 AOSP 控制流和字段语义。
 - 只把 hidden Editor、Autofill、IWMS、native Canvas 等 VM 不存在的依赖替换为
   Guest 状态或 Host bridge 接缝，不重新设计公开 API 行为。
-- 当前已按该方式补齐 TextView 的文本、watcher、filter、尺寸、字体、行距和
-  字距语义，以及 CompoundButton、CheckedTextView、AdapterView、AbsListView
-  的基础选择与监听语义。
+- 当前已按该方式补齐 TextView 的文本、watcher、filter、尺寸、字体、行距、
+  字距和基础 measure/draw 语义，以及 CompoundButton、CheckedTextView、
+  AdapterView、AbsListView 的基础选择与监听语义。
 
 #### TextView 规模与迁移口径
 
@@ -549,7 +553,7 @@ frame request
 | --- | ---: |
 | Android 19 `sources/android/widget/TextView.java` | 约 9,219 行 |
 | Android 37 `sources/android-37.0/android/widget/TextView.java` | 约 16,870 行 |
-| 当前 Guest `runtime-libs/android/widget/TextView.java` | 约 332 行 |
+| 当前 Guest `runtime-libs/android/widget/TextView.java` | 590 行 |
 
 规模差异主要来自 AOSP 内部的 Editor、IME、Autofill、SpellChecker、Emoji、
 AutoSize、Marquee、Drag、Accessibility、Layout/Canvas 联动，以及大量 hidden
@@ -571,10 +575,10 @@ runtime-libs，C++ 只保留窄操作桥接：
 Framework 内部实现。
 | `ViewTreeObserver` | 1,356 | 247 | runtime-libs |
 | `LayoutInflater` | 1,247 | 91 | runtime-libs |
-| `TextView` | 16,870 | 332 | runtime-libs |
-| `Button` | 236 | 24 | runtime-libs |
-| `EditText` | 317 | 31 | runtime-libs |
-| `CompoundButton` | 731 | 125 | runtime-libs |
+| `TextView` | 16,870 | 590 | runtime-libs |
+| `Button` | 236 | 26 | runtime-libs |
+| `EditText` | 317 | 33 | runtime-libs |
+| `CompoundButton` | 731 | 123 | runtime-libs |
 | `Switch` | 1,622 | 20 | runtime-libs |
 | `ProgressBar` | 2,456 | 121 | runtime-libs |
 | `AbsSeekBar` | 1,177 | 156 | runtime-libs |
@@ -596,8 +600,9 @@ Framework 内部实现。
    measure/layout/draw 边界和焦点/触摸回调细节。
 2. `AbsListView/ListView/GridView`：复用、滚动、选择、触摸和 adapter 生命周期。
 3. `ScrollView/HorizontalScrollView`：测量、滚动范围、fling/overscroll 和嵌套滚动。
-4. `TextView/Switch/ProgressBar/ImageView/Toolbar`：补充尚未迁移的公开 API、
-   状态机、drawable、监听器和回调顺序。
+4. `TextView/Switch/ProgressBar/ImageView/Toolbar`：TextView 基础 layout/draw
+   已迁 Guest，继续补 AutoSize、Marquee、Span/Selection、Editor/IME 和剩余
+   public/protected API；其余类继续补状态机、drawable、监听器和回调顺序。
 5. `LayoutInflater/ViewTreeObserver`：补齐公开 API 和生命周期，布局构建仍可由
    VM resource seam 提供。
 

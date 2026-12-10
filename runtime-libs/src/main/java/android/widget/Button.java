@@ -12,6 +12,8 @@ public class Button extends TextView {
         super(context);
         setTextSize(14.0f);
         setPadding(16, 12, 16, 12);
+        setMinimumHeight(Math.round(48.0f
+                * getResources().getDisplayMetrics().density));
     }
 
     public Button(Context context, AttributeSet attrs) {

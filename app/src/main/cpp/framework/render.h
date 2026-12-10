@@ -150,6 +150,8 @@ class Canvas {
 // ---- 文字度量（8s 网格口径；textSize<=0 按 15sp 默认语义折算）----
 // 字符格 8s x 8s（s = max(1, lround(textSize/8))），行高 10s。
 int32_t TextScale(float text_size);
+// Fallback-metrics reference used by host text/paint tests. Runtime TextView
+// measurement is owned by runtime-libs and must not call these helpers.
 int32_t TextMeasureWidth(const uint16_t* chars, int32_t len, float text_size);
 int32_t TextMeasureHeight(const uint16_t* chars, int32_t len, float text_size);
 

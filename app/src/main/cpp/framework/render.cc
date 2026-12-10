@@ -1,12 +1,9 @@
 // guest 渲染管线实现（M4.2，docs 10 章 19.4/19.6；自绘渲染轨已退役）：
 //   measure -> layout -> draw -> 缝A draw 命令流（bridge::DrawSink 协议记录，
 //   display list 的收敛形态；不再产出像素 FrameBuffer，8x8 字体光栅化下线）。
-// 文字度量：8s 网格口径（s = round(textSize/8)），行高 10s；'\n' 换行。
-// guest 方法面：View.measure/layout/draw/onMeasure/onLayout/onDraw/
-// setMeasuredDimension/getXxx + TextView.onMeasure/onDraw/setTextColor +
-// ViewGroup.onDraw（递归子 View）+ LinearLayout.onMeasure/onLayout（纵向）
-// + android.graphics.Canvas（mNativePtr）。全部挂 intrinsic（可覆写、super
-// 可调），登记见 RegisterRenderPipeline（须在 RegisterFrameworkBuiltins 后）。
+// View/TextView/ViewGroup/LinearLayout 的公开语义主体在 runtime-libs；这里给
+// Canvas、Paint 宿主字体和少量尚缺的容器测量面提供 intrinsic。已有 guest code
+// 的同签名方法不会被 intrinsic 覆盖，登记见 RegisterRenderPipeline。
 #include "framework/render.h"
 
 #include <algorithm>
@@ -39,10 +36,6 @@ void ClearGuestLayoutRequested(VMState& state, VObject* v);
 void ResetGuestDrawableResources();
 Value ViewSetOnClickListener
 (VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-// 宿主真字体度量桥（core/framework_font.cc；false=不可用回落网格）
-bool HostMeasureTextUtf16(const uint16_t* chars, int32_t len, float text_size,
-                          float* out_width);
-bool HostFontMetricsInt(float text_size, int32_t out[5]);
 ObjHeader* GetViewOverlayObject(VMState& state, VObject* view);
 // Activity.addContentView 覆盖层登记（core/framework_inflate.cc 实现体）
 std::vector<VObject*> AddedContentViews(VMState& state, VObject* activity);
@@ -128,22 +121,6 @@ void SetMeasured(VMState& state, VObject* v, int32_t w, int32_t h) {
 VString* ViewText(VObject* v) {
   ObjHeader* s = ViewRef(v, "mText");
   return reinterpret_cast<VString*>(s);
-}
-
-VString* ResolveViewText(VMState& state, VObject* v) {
-  VString* direct = ViewText(v);
-  if (direct == nullptr || v == nullptr) return direct;
-  if (direct->klass != nullptr &&
-      direct->klass->descriptor == "Ljava/lang/String;") {
-    return direct;
-  }
-  Value converted{};
-  if (!CallVirtual(state, reinterpret_cast<VObject*>(direct), "toString", {},
-                   "Ljava/lang/String;", nullptr, 0, &converted)) {
-    state.ClearException();
-    return nullptr;
-  }
-  return reinterpret_cast<VString*>(converted.ref);
 }
 
 VArray* ViewChildren(VObject* v) {
@@ -735,103 +712,6 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
   return Value{};
 }
 
-// AOSP Button 样式 minHeight=48dp（guest DisplayMetrics.density=2 -> 96px）。
-bool IsButtonFamily(const VObject* view) {
-  if (view == nullptr || view->klass == nullptr) return false;
-  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Landroid/widget/Button;") return true;
-  }
-  return false;
-}
-
-// AOSP EditText 默认样式 minHeight=48dp（同上，裸文本高度不可触碰）。
-bool IsEditTextFamily(const VObject* view) {
-  if (view == nullptr || view->klass == nullptr) return false;
-  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Landroid/widget/EditText;") return true;
-  }
-  return false;
-}
-
-bool IsSwitchFamily(const VObject* view) {
-  if (view == nullptr || view->klass == nullptr) return false;
-  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Landroid/widget/Switch;") return true;
-  }
-  return false;
-}
-
-bool IsToggleButtonFamily(const VObject* view) {
-  if (view == nullptr || view->klass == nullptr) return false;
-  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Landroid/widget/ToggleButton;") return true;
-  }
-  return false;
-}
-
-
-Value TVOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  if (n < 2) {
-    *ok = false;
-    return Value{};
-  }
-  VString* text = ResolveViewText(state, self);
-  const uint16_t* chars = text != nullptr ? text->chars() : nullptr;
-  int32_t len = text != nullptr ? text->length : 0;
-  float size = ViewF(self, "mTextSize");
-  const int32_t pad_w = ViewI(self, "mPaddingLeft") + ViewI(self, "mPaddingRight");
-  const int32_t pad_h = ViewI(self, "mPaddingTop") + ViewI(self, "mPaddingBottom");
-  int32_t desired_w = 0;
-  int32_t desired_h = 0;
-  bool bridged = false;
-  // 宿主真字体度量优先（AOSP：文本 shaping/measure 在平台 native）；逐行
-  // 取最大行宽 + FontMetricsInt 行高。桥不可用（桌面单测）回落网格口径。
-  if (chars != nullptr && len > 0) {
-    int32_t lines = 1;
-    int32_t max_line_w = 0;
-    int32_t start = 0;
-    bool ok = true;
-    for (int32_t i = 0; i <= len; i++) {
-      if (i != len && chars[i] != u'\n') continue;
-      float w = 0.0f;
-      if (!dexvm::runtime::HostMeasureTextUtf16(chars + start, i - start, size, &w)) {
-        ok = false;
-        break;
-      }
-      max_line_w = std::max(max_line_w, static_cast<int32_t>(std::ceil(w)));
-      if (i != len) lines++;
-      start = i + 1;
-    }
-    int32_t fm[5] = {0, 0, 0, 0, 0};
-    if (ok && dexvm::runtime::HostFontMetricsInt(size, fm)) {
-      desired_w = max_line_w + pad_w;
-      desired_h = lines * std::max(fm[3] - fm[0], 1) + pad_h;
-      bridged = true;
-    }
-  }
-  if (!bridged) {
-    desired_w = TextMeasureWidth(chars, len, size) + pad_w;
-    desired_h = TextMeasureHeight(chars, len, size) + pad_h;
-  }
-  if (IsSwitchFamily(self)) {
-    // Switch 主题样式自带右侧 thumb/track，文本仍是单行；它不是 Button 的
-    // 48dp 最小高度口径。
-    desired_w += 64;
-    desired_h = std::max(desired_h, 55);
-  }
-  // AOSP Button / EditText 默认样式 minHeight=48dp（guest DisplayMetrics
-  // .density=2 -> 96px）。
-  if (((IsButtonFamily(self) && !IsSwitchFamily(self)) || IsEditTextFamily(self))
-          && desired_h < 96) {
-    desired_h = 96;
-  }
-  if (IsToggleButtonFamily(self) && desired_h < 96) desired_h = 96;
-  SetMeasured(state, self, ResolveSize(desired_w, args[0].i), ResolveSize(desired_h, args[1].i));
-  return Value{};
-}
-
 // ProgressBar.onMeasure：横向进度条固有高度 16dp（AOSP 主题样式近似面；
 // 宿主物化 ProgressBar 用真实控件自绘）。
 Value PBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -859,26 +739,6 @@ Value SBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   int32_t w = GetSpecMode(args[0].i) == kUnspecified ? 0 : GetSpecSize(args[0].i);
   int32_t h = ResolveSize(96, args[1].i);
   SetMeasured(state, self, w, h);
-  return Value{};
-}
-
-// TextView.onDraw：背景外的文字 drawText 命令（起点 padding 左上）。
-Value TVOnDraw(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  *ok = true;
-  if (n < 1) {
-    *ok = false;
-    return Value{};
-  }
-  Canvas* cx = UnwrapCanvas(state, args[0].ref);
-  if (cx == nullptr) {
-    *ok = false;
-    return Value{};
-  }
-  VString* text = ResolveViewText(state, self);
-  if (text == nullptr || text->length <= 0) return Value{};
-  uint32_t color = static_cast<uint32_t>(ViewI(self, "mTextColor"));
-  cx->DrawText(text->chars(), text->length, ViewI(self, "mPaddingLeft"), ViewI(self, "mPaddingTop"),
-               ViewF(self, "mTextSize"), color);
   return Value{};
 }
 
@@ -2902,6 +2762,8 @@ int32_t TextScale(float text_size) {
   return s < 1 ? 1 : s;
 }
 
+// Host smoke-test reference for the Paint fallback metrics. Production
+// TextView measurement goes through guest Paint/VmFonts and does not call these.
 int32_t TextMeasureWidth(const uint16_t* chars, int32_t len, float text_size) {
   if (chars == nullptr || len <= 0) return 0;
   int32_t max_len = 0;
@@ -3092,9 +2954,8 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "getScaleX", {}, "F", kAccPublic, ViewGetScaleX);
   AddIntrinsic(view, "getScaleY", {}, "F", kAccPublic, ViewGetScaleY);
 
-  // TextView：文字度量 + drawText 命令记录
-  AddIntrinsic(text_view, "onMeasure", {"I", "I"}, "V", kAccPublic, TVOnMeasure);
-  AddIntrinsic(text_view, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, TVOnDraw);
+  // TextView：公开状态、measure/layout/draw 均由 runtime-libs 实现；这里只补
+  // Canvas/Paint 消费的窄 intrinsic 面。
   AddIntrinsic(text_view, "setTextColor", {"I"}, "V", kAccPublic, SetTextColor);
   AddIntrinsic(text_view, "setTypeface", {"Landroid/graphics/Typeface;"}, "V", kAccPublic,
                TextViewSetTypeface);
@@ -3108,19 +2969,6 @@ void RegisterRenderPipeline(ClassLinker* linker) {
                TextViewSetLetterSpacing);
   AddIntrinsic(text_view, "getLetterSpacing", {}, "F", kAccPublic,
                TextViewGetLetterSpacing);
-  // Switch 由 framework builtins 单独注册（super=Button），显式挂同一个测量面，
-  // 避免其父类链在内建注册阶段未传播 onMeasure。
-  if (VClass* switch_view = linker->FindClass("Landroid/widget/Switch;")) {
-    AddIntrinsic(switch_view, "onMeasure", {"I", "I"}, "V", kAccPublic, TVOnMeasure);
-  }
-  for (const char* descriptor : {"Landroid/widget/CheckBox;",
-                                 "Landroid/widget/RadioButton;",
-                                 "Landroid/widget/ToggleButton;"}) {
-    if (VClass* compound = linker->FindClass(descriptor)) {
-      AddIntrinsic(compound, "onMeasure", {"I", "I"}, "V", kAccPublic, TVOnMeasure);
-    }
-  }
-
   // ViewGroup：递归 draw 子 View
   AddIntrinsic(view_group, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, VGOnDraw);
   AddIntrinsic(view_group, "setClipChildren", {"Z"}, "V", kAccPublic,

@@ -12,6 +12,8 @@ public class EditText extends TextView {
         setFocusable(true);
         setTextSize(16.0f);
         setPadding(8, 8, 8, 8);
+        setMinimumHeight(Math.round(48.0f
+                * getResources().getDisplayMetrics().density));
     }
 
     public EditText(Context context, AttributeSet attrs) {

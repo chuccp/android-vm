@@ -17,6 +17,8 @@ package android.widget;
  */
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.text.Editable;
@@ -27,9 +29,12 @@ import android.text.TextUtils$TruncateAt;
 import android.text.TextWatcher;
 import android.util.AttributeSet;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * Guest-side TextView semantics.
@@ -45,6 +50,7 @@ public class TextView extends View {
     protected TextPaint mTextPaint = new TextPaint();
     protected int mInputType;
     protected int mMaxLines = Integer.MAX_VALUE;
+    protected int mMinLines = 0;
     protected TextUtils$TruncateAt mEllipsize;
     private float mTextScaleX = 1.0f;
     private float mLineSpacingExtra;
@@ -58,9 +64,17 @@ public class TextView extends View {
     private int mSelectionStart;
     private int mSelectionEnd;
     private CharSequence mHint;
+    private Drawable mDrawableLeft;
+    private Drawable mDrawableTop;
+    private Drawable mDrawableRight;
+    private Drawable mDrawableBottom;
+    private int mCompoundDrawablePadding;
+    private final ArrayList<String> mLines = new ArrayList<>();
 
     public TextView(Context context) {
         super(context);
+        mTextPaint.setTextSize(mTextSize);
+        mTextPaint.setColor(mTextColor);
     }
 
     public TextView(Context context, AttributeSet attrs) {
@@ -69,6 +83,166 @@ public class TextView extends View {
 
     public TextView(Context context, AttributeSet attrs, int defStyleAttr) {
         this(context);
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+        int widthSize = MeasureSpec.getSize(widthMeasureSpec);
+        int heightMode = MeasureSpec.getMode(heightMeasureSpec);
+        int heightSize = MeasureSpec.getSize(heightMeasureSpec);
+        int horizontalPadding = getCompoundPaddingLeft() + getCompoundPaddingRight();
+        int verticalPadding = getCompoundPaddingTop() + getCompoundPaddingBottom();
+        int availableWidth = widthMode == MeasureSpec.UNSPECIFIED
+                ? 0 : Math.max(0, widthSize - horizontalPadding);
+        buildLines(availableWidth);
+
+        int lineHeight = getLineHeight();
+        int textHeight = mLines.isEmpty() ? 0 : mLines.size() * lineHeight;
+        int textWidth = 0;
+        for (String line : mLines) {
+            textWidth = Math.max(textWidth, (int) Math.ceil(mTextPaint.measureText(line)));
+        }
+        int desiredWidth = Math.max(textWidth + horizontalPadding,
+                getSuggestedMinimumWidth());
+        int desiredHeight = Math.max(textHeight + verticalPadding,
+                getSuggestedMinimumHeight());
+        if (heightMode == MeasureSpec.EXACTLY) desiredHeight = heightSize;
+        setMeasuredDimension(
+                resolveSizeAndState(desiredWidth, widthMeasureSpec, 0),
+                resolveSizeAndState(desiredHeight, heightMeasureSpec, 0));
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        drawCompoundDrawables(canvas);
+        if (mLines.isEmpty()) return;
+        Paint.FontMetricsInt metrics = mTextPaint.getFontMetricsInt();
+        int lineHeight = getLineHeight();
+        int contentHeight = mLines.size() * lineHeight;
+        int top = getCompoundPaddingTop();
+        int availableHeight = getHeight() - getCompoundPaddingTop() - getCompoundPaddingBottom();
+        int verticalGravity = mGravity & Gravity.VERTICAL_GRAVITY_MASK;
+        if (verticalGravity == Gravity.CENTER_VERTICAL
+                || (mGravity & Gravity.CENTER) == Gravity.CENTER) {
+            top += Math.max(0, (availableHeight - contentHeight) / 2);
+        } else if (verticalGravity == Gravity.BOTTOM) {
+            top += Math.max(0, availableHeight - contentHeight);
+        }
+        int baseline = top - metrics.ascent;
+        for (int i = 0; i < mLines.size(); i++) {
+            String line = mLines.get(i);
+            float lineWidth = mTextPaint.measureText(line);
+            int left = getCompoundPaddingLeft();
+            int availableWidth = getWidth() - getCompoundPaddingLeft()
+                    - getCompoundPaddingRight();
+            int horizontalGravity = mGravity & Gravity.HORIZONTAL_GRAVITY_MASK;
+            if (horizontalGravity == Gravity.CENTER_HORIZONTAL
+                    || (mGravity & Gravity.CENTER) == Gravity.CENTER) {
+                left += Math.max(0, (availableWidth - lineWidth) / 2f);
+            } else if (horizontalGravity == Gravity.RIGHT) {
+                left += Math.max(0, availableWidth - lineWidth);
+            }
+            canvas.drawText(line, left, baseline + i * lineHeight, mTextPaint);
+        }
+    }
+
+    private void drawCompoundDrawables(Canvas canvas) {
+        int left = getPaddingLeft();
+        int top = getPaddingTop();
+        int right = getWidth() - getPaddingRight();
+        int bottom = getHeight() - getPaddingBottom();
+        if (mDrawableLeft != null) {
+            int width = mDrawableLeft.getIntrinsicWidth();
+            int height = mDrawableLeft.getIntrinsicHeight();
+            int drawTop = top + Math.max(0, (bottom - top - height) / 2);
+            mDrawableLeft.setBounds(left, drawTop, left + width, drawTop + height);
+            mDrawableLeft.draw(canvas);
+        }
+        if (mDrawableRight != null) {
+            int width = mDrawableRight.getIntrinsicWidth();
+            int height = mDrawableRight.getIntrinsicHeight();
+            int drawTop = top + Math.max(0, (bottom - top - height) / 2);
+            mDrawableRight.setBounds(right - width, drawTop, right, drawTop + height);
+            mDrawableRight.draw(canvas);
+        }
+        if (mDrawableTop != null) {
+            int width = mDrawableTop.getIntrinsicWidth();
+            int height = mDrawableTop.getIntrinsicHeight();
+            int drawLeft = left + Math.max(0, (right - left - width) / 2);
+            mDrawableTop.setBounds(drawLeft, top, drawLeft + width, top + height);
+            mDrawableTop.draw(canvas);
+        }
+        if (mDrawableBottom != null) {
+            int width = mDrawableBottom.getIntrinsicWidth();
+            int height = mDrawableBottom.getIntrinsicHeight();
+            int drawLeft = left + Math.max(0, (right - left - width) / 2);
+            mDrawableBottom.setBounds(drawLeft, bottom - height,
+                    drawLeft + width, bottom);
+            mDrawableBottom.draw(canvas);
+        }
+    }
+
+    private void buildLines(int maxWidth) {
+        mLines.clear();
+        CharSequence source = mText == null || mText.length() == 0 ? mHint : mText;
+        if (source == null) return;
+        String text = source.toString().replace("\r\n", "\n").replace('\r', '\n');
+        if (mAllCaps) text = text.toUpperCase(Locale.getDefault());
+        String[] paragraphs = text.split("\n", -1);
+        for (String paragraph : paragraphs) {
+            if (paragraph.length() == 0) {
+                mLines.add("");
+                continue;
+            }
+            if (maxWidth <= 0) {
+                mLines.add(paragraph);
+                continue;
+            }
+            int start = 0;
+            while (start < paragraph.length()) {
+                float[] measured = new float[1];
+                int count = mTextPaint.breakText(paragraph, start, paragraph.length(),
+                        true, maxWidth, measured);
+                if (count <= 0) count = 1;
+                mLines.add(paragraph.substring(start, start + count));
+                start += count;
+            }
+        }
+        if (mMaxLines > 0 && mLines.size() > mMaxLines) {
+            mLines.subList(mMaxLines, mLines.size()).clear();
+            if (mEllipsize != null && !mLines.isEmpty() && maxWidth > 0) {
+                int last = mLines.size() - 1;
+                String line = mLines.get(last);
+                while (!line.isEmpty()
+                        && mTextPaint.measureText(line + "…") > maxWidth) {
+                    line = line.substring(0, line.length() - 1);
+                }
+                mLines.set(last, line + "…");
+            }
+        }
+        while (mLines.size() < Math.max(1, mMinLines)) mLines.add("");
+    }
+
+    public int getLineCount() {
+        return mLines.size();
+    }
+
+    public int getLineHeight() {
+        Paint.FontMetricsInt metrics = mTextPaint.getFontMetricsInt();
+        float base = mIncludeFontPadding ? metrics.bottom - metrics.top
+                : metrics.descent - metrics.ascent;
+        return Math.max(1, Math.round(base * mLineSpacingMultiplier + mLineSpacingExtra));
+    }
+
+    public int getBaseline() {
+        Paint.FontMetricsInt metrics = mTextPaint.getFontMetricsInt();
+        return getCompoundPaddingTop() - metrics.ascent;
+    }
+
+    public float getTextWidths(String text, float[] widths) {
+        return getPaint().measureText(text);
     }
 
     public CharSequence getText() {
@@ -117,6 +291,8 @@ public class TextView extends View {
         }
         mSelectionStart = 0;
         mSelectionEnd = text.length();
+        requestLayout();
+        invalidate();
     }
 
     public void setText(int resid) {
@@ -155,6 +331,8 @@ public class TextView extends View {
 
     public void setGravity(int gravity) {
         mGravity = gravity;
+        requestLayout();
+        invalidate();
     }
 
     public int getGravity() {
@@ -193,21 +371,28 @@ public class TextView extends View {
 
     public void setMaxLines(int maxLines) {
         mMaxLines = maxLines;
+        requestLayout();
     }
 
     public void setLines(int lines) {
         mMaxLines = lines;
+        mMinLines = lines;
+        requestLayout();
     }
 
     public void setMinLines(int minLines) {
+        mMinLines = Math.max(0, minLines);
+        requestLayout();
     }
 
     public void setSingleLine() {
         mMaxLines = 1;
+        requestLayout();
     }
 
     public void setSingleLine(boolean singleLine) {
         mMaxLines = singleLine ? 1 : Integer.MAX_VALUE;
+        requestLayout();
     }
 
     public TextUtils$TruncateAt getEllipsize() {
@@ -216,6 +401,7 @@ public class TextView extends View {
 
     public void setEllipsize(TextUtils$TruncateAt where) {
         mEllipsize = where;
+        requestLayout();
     }
 
     public CharSequence getHint() {
@@ -224,10 +410,12 @@ public class TextView extends View {
 
     public void setHint(CharSequence hint) {
         mHint = hint;
+        requestLayout();
+        invalidate();
     }
 
     public void setHint(int resid) {
-        mHint = getContext().getResources().getText(resid);
+        setHint(getContext().getResources().getText(resid));
     }
 
     public TextPaint getPaint() {
@@ -293,6 +481,7 @@ public class TextView extends View {
 
     public void setAllCaps(boolean allCaps) {
         mAllCaps = allCaps;
+        requestLayout();
         invalidate();
     }
 
@@ -324,9 +513,78 @@ public class TextView extends View {
 
     public void setCompoundDrawables(Drawable left, Drawable top, Drawable right,
                                      Drawable bottom) {
+        mDrawableLeft = left;
+        mDrawableTop = top;
+        mDrawableRight = right;
+        mDrawableBottom = bottom;
+        requestLayout();
+        invalidate();
     }
 
     public void setCompoundDrawablesWithIntrinsicBounds(
             int left, int top, int right, int bottom) {
+        setCompoundDrawables(
+                left == 0 ? null : getContext().getDrawable(left),
+                top == 0 ? null : getContext().getDrawable(top),
+                right == 0 ? null : getContext().getDrawable(right),
+                bottom == 0 ? null : getContext().getDrawable(bottom));
+    }
+
+    public Drawable[] getCompoundDrawables() {
+        return new Drawable[]{mDrawableLeft, mDrawableTop, mDrawableRight, mDrawableBottom};
+    }
+
+    public void setCompoundDrawablePadding(int pad) {
+        mCompoundDrawablePadding = Math.max(0, pad);
+        requestLayout();
+    }
+
+    public int getCompoundDrawablePadding() { return mCompoundDrawablePadding; }
+
+    public int getCompoundPaddingLeft() {
+        int result = getPaddingLeft();
+        if (mDrawableLeft != null) {
+            result += mDrawableLeft.getIntrinsicWidth() + mCompoundDrawablePadding;
+        }
+        return result;
+    }
+
+    public int getCompoundPaddingRight() {
+        int result = getPaddingRight();
+        if (mDrawableRight != null) {
+            result += mDrawableRight.getIntrinsicWidth() + mCompoundDrawablePadding;
+        }
+        return result;
+    }
+
+    public int getCompoundPaddingTop() {
+        int result = getPaddingTop();
+        if (mDrawableTop != null) {
+            result += mDrawableTop.getIntrinsicHeight() + mCompoundDrawablePadding;
+        }
+        return result;
+    }
+
+    public int getCompoundPaddingBottom() {
+        int result = getPaddingBottom();
+        if (mDrawableBottom != null) {
+            result += mDrawableBottom.getIntrinsicHeight() + mCompoundDrawablePadding;
+        }
+        return result;
+    }
+
+    public int getExtendedPaddingTop() { return getCompoundPaddingTop(); }
+    public int getExtendedPaddingBottom() { return getCompoundPaddingBottom(); }
+    public int getTotalPaddingLeft() { return getCompoundPaddingLeft(); }
+    public int getTotalPaddingRight() { return getCompoundPaddingRight(); }
+    public int getTotalPaddingTop() { return getCompoundPaddingTop(); }
+    public int getTotalPaddingBottom() { return getCompoundPaddingBottom(); }
+
+    public void setTextKeepState(CharSequence text) {
+        setText(text);
+    }
+
+    public void setTextKeepState(CharSequence text, TextView$BufferType type) {
+        setText(text, type);
     }
 }

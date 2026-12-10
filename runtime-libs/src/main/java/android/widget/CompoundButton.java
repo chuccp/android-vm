@@ -8,15 +8,13 @@ import android.util.AttributeSet;
 /**
  * 复合按钮（AOSP android.widget.CompoundButton 公开面；§31.7 C 档 lib——选中态）。
  *
- * 层级按 AOSP 语义：CheckBox/RadioButton/ToggleButton 的公共基类承载 checked
- * 状态与 OnCheckedChangeListener。AOSP 上 CompoundButton extends Button
- * （TextView 族）；这里直接 extends TextView，保证文本测量/绘制（TextView
- * 内建 intrinsic）与 setText/getText 可用（旧骨架 extends View 无文字面）。
+ * 层级按 AOSP 语义：CompoundButton extends Button，
+ * CheckBox/RadioButton/ToggleButton 复用 Button 的文本、尺寸和点击行为。
  *
  * 点击语义：宿主点击回灌经 performClick()（AOSP 触摸口径）——先 toggle 再
  * 走 View.performClick 派发 OnClickListener 与 OnCheckedChangeListener。
  */
-public abstract class CompoundButton extends TextView implements Checkable {
+public abstract class CompoundButton extends Button implements Checkable {
 
     public interface OnCheckedChangeListener {
         void onCheckedChanged(CompoundButton buttonView, boolean isChecked);
