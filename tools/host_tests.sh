@@ -34,26 +34,30 @@ echo "==== gc tests ===="
 echo "==== jni tests ===="
 "$ROOT/tools/jni_tests.sh"
 
-# 5. 协程冒烟
+# 5. Native runtime primitives
+echo "==== runtime primitives tests ===="
+bash "$ROOT/tools/runtime_primitives_tests.sh"
+
+# 6. 协程冒烟
 echo "==== coroutine tests ===="
 "$ROOT/tools/coroutine_tests.sh"
 
-# 6. ClassLoader/DexFile（M2）
+# 7. ClassLoader/DexFile（M2）
 echo "==== classloader tests ===="
 "$ROOT/tools/classloader_tests.sh"
 
-# 7. JNI 全面（M2）
+# 8. JNI 全面（M2）
 echo "==== jni full tests ===="
 "$ROOT/tools/jni_full_tests.sh"
 
-# 8. 真 APK 全链执行（M3 阶段 1）
+# 9. 真 APK 全链执行（M3 阶段 1）
 echo "==== apk run tests ===="
 "$ROOT/tools/apk_run_tests.sh"
 
-# 9. Framework 生命周期链（M4 阶段 1）
+# 10. Framework 生命周期链（M4 阶段 1）
 echo "==== lifecycle tests ===="
 "$ROOT/tools/lifecycle_tests.sh"
 
-# 10. UI 渲染/首帧链（M4 阶段 2）
+# 11. UI 渲染/首帧链（M4 阶段 2）
 echo "==== render tests ===="
 exec "$ROOT/tools/render_tests.sh"

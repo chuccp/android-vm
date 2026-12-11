@@ -54,21 +54,6 @@ android {
     }
 }
 
-dependencies {
-    // 宿主物化面：guest androidx DrawerLayout -> 宿主真 DrawerLayout（原生
-    // 手势/动画/遮罩）。Guest 基础类来自 android-base.apk，其余缺失类按需
-    // 通过宿主反射窄桥加载；app 不再依赖 runtime.dex。
-    implementation(project(":host-view-lib"))
-}
-
-val copyHostViewPackAsset = tasks.register<Copy>("copyHostViewPackAsset") {
-    dependsOn(":host-view-pack:assembleDebug")
-    from(project(":host-view-pack").layout.buildDirectory.file(
-        "outputs/apk/debug/host-view-pack-debug.apk"))
-    into(layout.buildDirectory.dir("generated/hostViewAssets"))
-    rename { "host-view-pack.apk" }
-}
-
 val copyAndroidBaseAsset = tasks.register<Copy>("copyAndroidBaseAsset") {
     dependsOn(":runtime-lib:assembleDebug")
     from(project(":runtime-lib").layout.buildDirectory.file(
@@ -78,5 +63,5 @@ val copyAndroidBaseAsset = tasks.register<Copy>("copyAndroidBaseAsset") {
 }
 
 tasks.named("preBuild") {
-    dependsOn(copyHostViewPackAsset, copyAndroidBaseAsset)
+    dependsOn(copyAndroidBaseAsset)
 }

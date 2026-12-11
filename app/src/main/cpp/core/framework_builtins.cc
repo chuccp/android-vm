@@ -395,6 +395,21 @@ Value ViewDispatchGenericMotionEvent(VMState& state, VObject* self,
 }
 }  // namespace
 
+Value VmViewHostDispatchTouchEvent(VMState& state, VObject* self,
+                                   const Value* args, size_t n, bool* ok) {
+  return ViewDispatchTouchEvent(state, self, args, n, ok);
+}
+
+Value VmViewHostDispatchKeyEvent(VMState& state, VObject* self,
+                                 const Value* args, size_t n, bool* ok) {
+  return ViewDispatchKeyEvent(state, self, args, n, ok);
+}
+
+Value VmViewHostDispatchGenericMotionEvent(VMState& state, VObject* self,
+                                           const Value* args, size_t n, bool* ok) {
+  return ViewDispatchGenericMotionEvent(state, self, args, n, ok);
+}
+
 Value DispatchGuestViewTouch(VMState& state, VObject* self,
                              const Value* args, size_t n, bool* ok) {
   return ViewDispatchTouchEvent(state, self, args, n, ok);
@@ -1799,21 +1814,6 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        SystemPropertiesSet);
   }
 
-  // Handler/Looper/Message/MessageQueue are runtime-libs classes. Only the
-  // scheduler seam remains native.
-  VClass* vm_looper =
-      MakeClass(linker, &all, "Landroid/os/VmLooper;", object, 0, pub | kAccFinal);
-  if (vm_looper != nullptr) {
-    AddIntrinsicMethod(vm_looper, "prepare", {"Z"}, "V", stat, VmLooperPrepare);
-    AddIntrinsicMethod(vm_looper, "myLooper", {}, "Landroid/os/Looper;", stat, VmLooperMyLooper);
-    AddIntrinsicMethod(vm_looper, "getMainLooper", {}, "Landroid/os/Looper;", stat,
-                       VmLooperGetMainLooper);
-    AddIntrinsicMethod(vm_looper, "prepareForThread", {"Ljava/lang/Thread;"}, "Landroid/os/Looper;",
-                       stat, VmLooperPrepareForThread);
-    AddIntrinsicMethod(vm_looper, "uptimeMillis", {}, "J", stat, VmLooperUptimeMillis);
-    AddIntrinsicMethod(vm_looper, "noteIdleRun", {}, "V", stat, VmLooperNoteIdleRun);
-  }
-
   VClass* process = MakeClass(linker, &all, "Landroid/os/VmProcess;", object, 0,
                               pub | kAccFinal);
   if (process != nullptr) {
@@ -1989,15 +1989,6 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        {"I", "I", "I", "I", "I", "I", "Ljava/nio/Buffer;"}, "V", stat,
                        GlesReadPixels);
   }
-  VClass* sys_clock = MakeClass(linker, &all, "Landroid/os/VmClock;", object, 0,
-                                pub | kAccFinal);
-  if (sys_clock != nullptr) {
-    AddIntrinsicMethod(sys_clock, "uptimeMillis", {}, "J", stat, SCUptimeMillis);
-    AddIntrinsicMethod(sys_clock, "elapsedRealtime", {}, "J", stat, SCElapsedRealtime);
-    AddIntrinsicMethod(sys_clock, "elapsedRealtimeNanos", {}, "J", stat, SCElapsedRealtimeNanos);
-    AddIntrinsicMethod(sys_clock, "sleep", {"J"}, "V", stat, SCSleep);
-  }
-
   // android.system.StructStat / Os / ErrnoException（真实 syscall 投影面）。
   VClass* struct_stat =
       MakeClass(linker, &all, "Landroid/system/StructStat;", object, 112,
@@ -2155,8 +2146,9 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
       }
     }
   }
-  auto view_host = MakeClass(linker, &all, "Landroid/view/VmViewHost;", object, 0,
-                             pub | kAccFinal);
+  // VmViewHost is owned by runtime-lib Java and bound by
+  // BindVmViewHostMethods after LinkClass. C++ must not create this class.
+  VClass* view_host = nullptr;
   if (view_host != nullptr) {
     AddIntrinsicMethod(
         view_host, "requestLayout", {"Landroid/view/View;"}, "V", stat,
@@ -3700,34 +3692,6 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
                        VmHostClassLoaderGet);
   }
 
-  VClass* vm_looper =
-      MakeClass(linker, &all, "Landroid/os/VmLooper;", object, 0, pub_final);
-  if (vm_looper != nullptr) {
-    AddIntrinsicMethod(vm_looper, "prepare", {"Z"}, "V", stat, VmLooperPrepare);
-    AddIntrinsicMethod(vm_looper, "myLooper", {}, "Landroid/os/Looper;", stat,
-                       VmLooperMyLooper);
-    AddIntrinsicMethod(vm_looper, "getMainLooper", {}, "Landroid/os/Looper;", stat,
-                       VmLooperGetMainLooper);
-    AddIntrinsicMethod(vm_looper, "prepareForThread",
-                       {"Ljava/lang/Thread;"}, "Landroid/os/Looper;", stat,
-                       VmLooperPrepareForThread);
-    AddIntrinsicMethod(vm_looper, "uptimeMillis", {}, "J", stat,
-                       VmLooperUptimeMillis);
-    AddIntrinsicMethod(vm_looper, "noteIdleRun", {}, "V", stat,
-                       VmLooperNoteIdleRun);
-  }
-
-  VClass* vm_clock =
-      MakeClass(linker, &all, "Landroid/os/VmClock;", object, 0, pub_final);
-  if (vm_clock != nullptr) {
-    AddIntrinsicMethod(vm_clock, "uptimeMillis", {}, "J", stat, SCUptimeMillis);
-    AddIntrinsicMethod(vm_clock, "elapsedRealtime", {}, "J", stat,
-                       SCElapsedRealtime);
-    AddIntrinsicMethod(vm_clock, "elapsedRealtimeNanos", {}, "J", stat,
-                       SCElapsedRealtimeNanos);
-    AddIntrinsicMethod(vm_clock, "sleep", {"J"}, "V", stat, SCSleep);
-  }
-
   VClass* vm_process =
       MakeClass(linker, &all, "Landroid/os/VmProcess;", object, 0, pub_final);
   if (vm_process != nullptr) {
@@ -3820,9 +3784,8 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
                        VmFontsFontMetrics);
   }
 
-  VClass* vm_view_host =
-      MakeClass(linker, &all, "Landroid/view/VmViewHost;", object, 0,
-                pub_final);
+  // VmViewHost is not registered in the bridge-only C++ class path.
+  VClass* vm_view_host = nullptr;
   if (vm_view_host != nullptr) {
     AddIntrinsicMethod(
         vm_view_host, "requestLayout", {"Landroid/view/View;"}, "V", stat,

@@ -1,10 +1,11 @@
 // M4.3 android.os 消息循环子系统冒烟（docs 04 章 14.10 / 10 章 19.1）：
-// boot classpath = runtime.dex；Looper/Handler/MessageQueue/Message/
-// HandlerThread/Process/SystemClock 语义面 + 消息泵（虚拟时间推进）：
+// boot classpath = runtime-lib-debug.apk；Looper/Handler/MessageQueue/Message/
+// Process/SystemClock 语义面 + 消息泵（虚拟时间推进）：
 //   消息 FIFO / 延迟出队（when 排序）/ dispatchMessage 顺序（callback ->
 //   mCallback.handleMessage -> handleMessage）/ removeCallbacks(-AndMessages) /
-//   quit vs quitSafely 语义 / HandlerThread 面 / Process·SystemClock 面 /
-//   Message.obtain 全家桶 / enqueueMessage 拒绝无 target / loop() 泵出。
+//   Process·SystemClock 面 / Message.obtain 全家桶 /
+//   enqueueMessage 拒绝无 target。HandlerThread 阻塞循环由
+//   thread_wait/HandlerThreadProbe 覆盖。
 // 独立 TU（tools/looper_tests.sh 选择性编译，不动既有十套）。
 #include <cstdio>
 #include <cstring>
@@ -333,7 +334,7 @@ void Pump(const char* what) {
 int main(int argc, char** argv) {
   std::printf("== looper smoke (M4.3 android.os 消息循环子系统) ==\n");
   const std::string runtime_dex =
-      argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
+      argc > 1 ? argv[1] : "runtime-lib/build/outputs/apk/debug/runtime-lib-debug.apk";
 
   dexvm::mem::Heap heap;
   InternTable intern;
@@ -603,107 +604,8 @@ int main(int argc, char** argv) {
     CHECK(EventsEq({"handle:6"}), "removeMessages(what)：只余 handle:6");
   }
 
-  // ---- 6. quit vs quitSafely ----
-  std::printf("\n-- 6. quit semantics --\n");
-  {
-    // quit()：清空全部（即时+延迟均不出队）
-    VClass* ht_cls = linker.FindClass("Landroid/os/HandlerThread;");
-    VObject* ht = ht_cls != nullptr ? Alloc(ht_cls) : nullptr;
-    Value narg{};
-    narg.ref = linker.AllocString(u"ht1");
-    CHECK(ht != nullptr && CallVirtualOn(ht, "<init>", {"Ljava/lang/String;"}, "V", &narg, 1),
-          "new HandlerThread(ht1)");
-    CHECK(CallVirtualOn(ht, "start", {}, "V", nullptr, 0), "ht1.start()");
-    Value lop{};
-    CHECK(CallVirtualOn(ht, "getLooper", {}, "Landroid/os/Looper;", nullptr, 0, &lop) &&
-              lop.ref != nullptr,
-          "ht1.getLooper() != null");
-    VObject* hh = MakeHandler(reinterpret_cast<VObject*>(lop.ref));
-    g_events.clear();
-    Value a1{};
-    a1.ref = MakeRunnable(u"q1");
-    CallVirtualOn(hh, "post", {"Ljava/lang/Runnable;"}, "Z", &a1, 1);
-    CHECK(CallVirtualOn(reinterpret_cast<VObject*>(lop.ref), "quit", {}, "V", nullptr, 0),
-          "looper.quit()");
-    Pump("quit");
-    CHECK(g_events.empty(), "quit()：消息清空不出队");
-    Value n3{};
-    CHECK(CallVirtualOn(reinterpret_cast<VObject*>(lop.ref), "getQueue", {},
-                        "Landroid/os/MessageQueue;", nullptr, 0, &n3) &&
-              CallVirtualOn(reinterpret_cast<VObject*>(n3.ref), "next", {}, "Landroid/os/Message;",
-                            nullptr, 0, &n3) &&
-              n3.ref == nullptr,
-          "quit 后 next() 返回 null（loop 退出语义）");
-  }
-  {
-    // quitSafely()：保留已到期、移除未来
-    VClass* ht_cls = linker.FindClass("Landroid/os/HandlerThread;");
-    VObject* ht = ht_cls != nullptr ? Alloc(ht_cls) : nullptr;
-    Value narg{};
-    narg.ref = linker.AllocString(u"ht2");
-    CallVirtualOn(ht, "<init>", {"Ljava/lang/String;"}, "V", &narg, 1);
-    CallVirtualOn(ht, "start", {}, "V", nullptr, 0);
-    Value lop{};
-    CallVirtualOn(ht, "getLooper", {}, "Landroid/os/Looper;", nullptr, 0, &lop);
-    VObject* hh = MakeHandler(reinterpret_cast<VObject*>(lop.ref));
-    g_events.clear();
-    Value a1{};
-    a1.ref = MakeRunnable(u"due");
-    CallVirtualOn(hh, "post", {"Ljava/lang/Runnable;"}, "Z", &a1, 1);
-    Value args2[2] = {};
-    args2[0].ref = MakeRunnable(u"future");
-    args2[1].l = 3600000;  // 1h 后：quitSafely 应移除
-    CallVirtualOn(hh, "postDelayed", {"Ljava/lang/Runnable;", "J"}, "Z", args2, 2);
-    Value qret{};
-    CHECK(CallVirtualOn(ht, "quitSafely", {}, "Z", nullptr, 0, &qret) && qret.i == 1,
-          "ht2.quitSafely() == true");
-    Pump("quitSafely");
-    CHECK(EventsEq({"run:due"}), "quitSafely()：到期执行、未来移除");
-  }
-
-  // ---- 7. HandlerThread 面 ----
-  std::printf("\n-- 7. HandlerThread face --\n");
-  {
-    VClass* ht_cls = linker.FindClass("Landroid/os/HandlerThread;");
-    VObject* ht = ht_cls != nullptr ? Alloc(ht_cls) : nullptr;
-    Value narg{};
-    narg.ref = linker.AllocString(u"worker");
-    CHECK(ht != nullptr && CallVirtualOn(ht, "<init>", {"Ljava/lang/String;"}, "V", &narg, 1),
-          "new HandlerThread(worker)");
-    CHECK(CallVirtualOn(ht, "start", {}, "V", nullptr, 0), "worker.start()");
-    Value lop{};
-    CHECK(CallVirtualOn(ht, "getLooper", {}, "Landroid/os/Looper;", nullptr, 0, &lop) &&
-              lop.ref != nullptr,
-          "worker.getLooper() != null");
-    Value lthread{};
-    CHECK(CallVirtualOn(reinterpret_cast<VObject*>(lop.ref), "getThread", {}, "Ljava/lang/Thread;",
-                        nullptr, 0, &lthread) &&
-              lthread.ref == ht,
-          "looper.getThread() == HandlerThread 实例");
-    CHECK(my.ref != lop.ref, "myLooper() != worker looper（一线程一 Looper）");
-    // Handler() 默认绑定创建线程（主线程）的 Looper——身份查找路径（动态线程留门）
-    {
-      VClass* hk = linker.FindClass("Ltest/RecHandler;");
-      VObject* h_def = hk != nullptr ? Alloc(hk) : nullptr;
-      CHECK(h_def != nullptr && CallVirtualOn(h_def, "<init>", {}, "V", nullptr, 0),
-            "new Handler()（无参）");
-      Value lop_def{};
-      CHECK(CallVirtualOn(h_def, "getLooper", {}, "Landroid/os/Looper;", nullptr, 0, &lop_def) &&
-                lop_def.ref == my.ref,
-            "Handler() 默认绑定 = 创建线程 myLooper()（身份键）");
-    }
-    VObject* hh = MakeHandler(reinterpret_cast<VObject*>(lop.ref));
-    g_events.clear();
-    Value a1{};
-    a1.ref = MakeRunnable(u"w");
-    CHECK(CallVirtualOn(hh, "post", {"Ljava/lang/Runnable;"}, "Z", &a1, 1),
-          "post 到 worker handler");
-    Pump("worker");
-    CHECK(EventsEq({"run:w"}), "HandlerThread 队列由消息泵执行");
-  }
-
-  // ---- 8. Message 面 ----
-  std::printf("\n-- 8. Message face --\n");
+  // ---- 6. Message 面 ----
+  std::printf("\n-- 6. Message face --\n");
   {
     Value msg{};
     CHECK(CallStatic("Landroid/os/Message;", "obtain", {}, "Landroid/os/Message;", nullptr, 0,
@@ -754,8 +656,8 @@ int main(int argc, char** argv) {
           "recycle()：字段清零");
   }
 
-  // ---- 9. MessageQueue 面 ----
-  std::printf("\n-- 9. MessageQueue face --\n");
+  // ---- 7. MessageQueue 面 ----
+  std::printf("\n-- 7. MessageQueue face --\n");
   {
     VClass* mq_cls = linker.FindClass("Landroid/os/MessageQueue;");
     bool queue_ok = true;
@@ -802,24 +704,12 @@ int main(int argc, char** argv) {
           "next()：空队列返回 null（单线程投影）");
   }
 
-  // ---- 10. prepare 一线程一 Looper / loop() 泵出 ----
-  std::printf("\n-- 10. prepare / loop --\n");
+  // ---- 8. prepare 一线程一 Looper ----
+  std::printf("\n-- 8. prepare --\n");
   {
     // 当前线程已有（自动准备的）主 Looper：prepare 应抛 RuntimeException
     CHECK(!CallStatic("Landroid/os/Looper;", "prepare", {}, "V", nullptr, 0, nullptr),
           "Looper.prepare() 重复：抛 RuntimeException");
-    // loop()：泵出已投递消息后退出（空队列即出，单线程投影）
-    g_events.clear();
-    Value a1{};
-    a1.ref = MakeRunnable(u"L1");
-    CallVirtualOn(h, "post", {"Ljava/lang/Runnable;"}, "Z", &a1, 1);
-    CHECK(CallStatic("Landroid/os/Looper;", "loop", {}, "V", nullptr, 0, nullptr),
-          "Looper.loop()");
-    CHECK(EventsEq({"run:L1"}), "loop()：出队 dispatch 后退出");
-    g_events.clear();
-    CHECK(CallStatic("Landroid/os/Looper;", "loop", {}, "V", nullptr, 0, nullptr),
-          "Looper.loop() 空转");
-    CHECK(g_events.empty(), "loop() 空队列无 dispatch");
   }
 
   std::printf("\n== looper smoke: %s (%d failures) ==\n", g_failures == 0 ? "PASS" : "FAIL",

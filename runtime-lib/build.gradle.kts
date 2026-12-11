@@ -18,31 +18,46 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
 }
 
-val javaBasePatchRoot = projectDir.resolve("src/main/java-base")
-val javaBaseClasses = layout.buildDirectory.dir("java-base-classes")
-val compileJavaBase = tasks.register<JavaCompile>("compileJavaBase") {
-    source(fileTree(javaBasePatchRoot))
+// All Guest Java lives under one source root. java.* is compiled separately
+// only because the JDK module system forbids patching java.base through the
+// normal AGP JavaCompile task.
+val guestJavaRoot = projectDir.resolve("src/main/java")
+val guestJavaCoreRoot = guestJavaRoot.resolve("java")
+val guestJavaCoreClasses = layout.buildDirectory.dir("guest-java-core-classes")
+val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
+    source(fileTree(guestJavaRoot) { include("java/**") })
     classpath = files()
-    destinationDirectory.set(javaBaseClasses)
+    destinationDirectory.set(guestJavaCoreClasses)
     options.encoding = "UTF-8"
     options.release.set(11)
     options.compilerArgs.addAll(
         listOf(
             "--patch-module",
-            "java.base=${javaBasePatchRoot.absolutePath}",
+            "java.base=${guestJavaRoot.absolutePath}",
         ),
     )
 }
 
-val javaBaseJar = tasks.register<Jar>("javaBaseJar") {
-    dependsOn(compileJavaBase)
-    archiveFileName.set("android-java-base.jar")
-    destinationDirectory.set(layout.buildDirectory.dir("java-base"))
-    from(javaBaseClasses)
+val guestJavaCoreJar = tasks.register<Jar>("guestJavaCoreJar") {
+    dependsOn(compileGuestJavaCore)
+    archiveFileName.set("guest-java-core.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("guest-java-core"))
+    from(guestJavaCoreClasses)
 }
 
 dependencies {
-    implementation(files(javaBaseJar))
+    implementation(files(guestJavaCoreJar))
+}
+
+afterEvaluate {
+    tasks.withType<JavaCompile>().configureEach {
+        // Keep java/** out of AGP's normal pass; compileGuestJavaCore owns it.
+        if (name != "compileGuestJavaCore") {
+            val coreRoot = guestJavaCoreRoot.toPath()
+            setSource(source.filter { !it.toPath().startsWith(coreRoot) })
+        }
+    }
 }

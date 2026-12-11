@@ -47,6 +47,12 @@ void SyncHostPadding(VObject* view, int32_t left, int32_t top, int32_t right,
 std::string ResolveHostXmlViewTag(const std::string& tag);
 Value HostViewRegistryFind(VMState& state, VObject* self,
                            const Value* args, size_t n, bool* ok);
+Value VmViewHostDispatchTouchEvent(VMState& state, VObject* self,
+                                   const Value* args, size_t n, bool* ok);
+Value VmViewHostDispatchKeyEvent(VMState& state, VObject* self,
+                                 const Value* args, size_t n, bool* ok);
+Value VmViewHostDispatchGenericMotionEvent(VMState& state, VObject* self,
+                                           const Value* args, size_t n, bool* ok);
 
 // Projects a guest Adapter's visible item labels and selected position for the
 // host Spinner bridge. Supports any adapter implementing getCount/getItem.
@@ -245,15 +251,11 @@ bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
 // GC 钉住（PMS 自身即根的等价语义）。重复键覆写。
 void RegisterProviderInfo(VMState& state, const std::string& authority, VObject* info);
 
-// M4.3 消息循环子系统（docs 04 章 14.10 / 10 章 19.1）：Looper/Handler/
-// MessageQueue/Message/HandlerThread/Process/SystemClock 内建面随
-// RegisterFrameworkBuiltins 一并登记。线程模型：执行=单线程+协程（泵驱动），
-// Looper 按线程身份 key 化（Thread*->Looper* 查找；Handler 默认绑创建线程的
-// Looper；HandlerThread=新 GuestTask+自己的 Looper）——动态线程（GuestTask
-// 1:1）就绪，无全局单例队列。消息泵（虚拟时间推进）：按 when 升序出队全部
-// 已入队消息并 dispatchMessage（延迟消息在 pump 时出队，不阻塞不占 OS 线程
-// ——coroutine wait/wake 接线后置）。返回 false = 消息 dispatch 抛出 guest
-// 异常（error 为 "descriptor: message" 诊断，pending exception 已取走）。
+// Looper/Handler/MessageQueue/Message/HandlerThread 的公开状态和生命周期由
+// runtime DEX Java 持有。C++ 只保留 VmLooper 线程身份绑定、时钟和会话泵步进；
+// HandlerThread.run() 通过 Looper.loop() 在自身 GuestTask 上阻塞并派发消息。
+// 返回 false = 消息 dispatch 抛出 guest 异常（error 为
+// "descriptor: message" 诊断，pending exception 已取走）。
 bool PumpLooperQueues(VMState& state, std::string* error);
 // 同上并回传本轮 dispatch 条数（会话 tick 诊断用）
 bool PumpLooperQueuesCount(VMState& state, std::string* error, size_t* dispatched);

@@ -19,6 +19,4 @@ rootProject.name = "android-vm"
 
 include(":app")
 include(":runtime-lib")
-include(":host-view-lib")
-include(":host-view-pack")
 include(":target-app")

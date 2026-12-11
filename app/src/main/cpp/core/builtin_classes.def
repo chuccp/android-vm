@@ -11,7 +11,7 @@
 //      派生集」一致性断言，均从本文件读取。
 //
 // 口径（docs 14 章 §31.4/§31.7）：本清单 = 当前 RegisterBuiltinClass 注册集
-// （core/builtins.cc 76 + core/framework_builtins.cc 119 = 195 类）；清单内类
+// （core/builtins.cc 71 + core/framework_builtins.cc 71 = 142 类）；清单内类
 // 不入 runtime.dex（内建独占，builtin 全类遮蔽 dex 同名类），其 vendored 源
 // 仍参与编译（source override），编译产物不打包。
 // 新增/扩充内建面按 §31.7 三档判定 + §31.6 checklist 过审，同提交原子改本清单。
@@ -19,7 +19,7 @@
 // 宏形：DEXVM_CORE_BUILTIN_CLASS("描述符") —— core/builtins.cc 注册；
 //       DEXVM_FRAMEWORK_BUILTIN_CLASS("描述符") —— core/framework_builtins.cc 注册。
 
-// ---- core/builtins.cc（76 类）----
+// ---- core/builtins.cc（71 类）----
 DEXVM_CORE_BUILTIN_CLASS("Ldalvik/system/BaseDexClassLoader;")
 DEXVM_CORE_BUILTIN_CLASS("Ldalvik/system/DexClassLoader;")
 DEXVM_CORE_BUILTIN_CLASS("Ldalvik/system/DexFile;")
@@ -75,11 +75,6 @@ DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/String;")
 DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/StringBuilder;")
 DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/StringIndexOutOfBoundsException;")
 DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/System;")
-DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/Thread;")
-DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/Thread$State;")
-DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/Thread$UncaughtExceptionHandler;")
-DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/ThreadDeath;")
-DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/ThreadGroup;")
 DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/Throwable;")
 DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/UnknownError;")
 DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/UnsatisfiedLinkError;")
@@ -97,7 +92,7 @@ DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/reflect/Member;")
 DEXVM_CORE_BUILTIN_CLASS("Ljava/lang/reflect/Method;")
 DEXVM_CORE_BUILTIN_CLASS("Ljdk/internal/misc/Unsafe;")
 
-// ---- core/framework_builtins.cc（119 类）----
+// ---- core/framework_builtins.cc（71 类）----
 // （SharedPreferences 面已按 §31.7 B 档归位 lib：android.content.SharedPreferences*
 //  纯 Java 源随 runtime.dex 打包；VM 侧仅 Context.getSharedPreferences 薄钩子。
 //  android.os.Bundle 亦已归位 lib（POJO→lib，内存 HashMap 数据载体）；
@@ -129,9 +124,7 @@ DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/os/Build;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/os/VmSystemProperties;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/os/ext/VmSdkExtensions;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/os/VmDebug;")
-DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/os/VmLooper;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/os/VmProcess;")
-DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/os/VmClock;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/system/ErrnoException;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/system/StructStat;")
 DEXVM_FRAMEWORK_BUILTIN_CLASS("Landroid/system/StructStatVfs;")

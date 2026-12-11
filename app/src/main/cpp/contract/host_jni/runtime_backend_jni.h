@@ -1,0 +1,25 @@
+#pragma once
+
+#include "guest_jni/jni_env.h"
+
+namespace dexvm::contract {
+
+jlong NativeSkiaPathNextRequest(JNIEnv* env, jclass);
+jbyteArray NativeSkiaPathRequest(JNIEnv* env, jclass, jlong id);
+void NativeSkiaPathComplete(JNIEnv* env, jclass, jlong id, jbyteArray response);
+
+jlong NativeFontNextRequest(JNIEnv* env, jclass);
+jint NativeFontOp(JNIEnv* env, jclass, jlong id);
+jint NativeFontStyle(JNIEnv* env, jclass, jlong id);
+jfloat NativeFontSize(JNIEnv* env, jclass, jlong id);
+jlong NativeFontBase(JNIEnv* env, jclass, jlong id);
+jstring NativeFontString(JNIEnv* env, jclass, jlong id);
+jstring NativeFontText(JNIEnv* env, jclass, jlong id);
+void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat width,
+                        jintArray metrics, jboolean metrics_ok);
+
+jbyteArray NativeTlsTake(JNIEnv* env, jclass);
+void NativeTlsReply(JNIEnv* env, jclass, jlong id, jint status, jlong handle,
+                    jbyteArray data);
+
+}  // namespace dexvm::contract

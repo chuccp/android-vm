@@ -1,5 +1,6 @@
-// Thread/ThreadGroup/UEH/Object monitor wait/park 面 + Guest 线程运行时接缝。
-// 纯移动自 core/builtins.cc（零行为变更；注册/绑定仍在 registrar）。
+// GuestTask、monitor owner/wait、park/wake 和线程终止 seam。
+// 公开 Thread/ThreadGroup/UEH/LockSupport/ThreadLocal 由 runtime-lib Java
+// 持有；本文件不再注册同名内建类，只向 Vm*Host facade 提供执行机能力。
 
 #include "core/builtins.h"
 
@@ -37,6 +38,7 @@
 #include <arpa/inet.h>
 
 #include "core/exception.h"
+#include "core/host_java.h"
 
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
@@ -86,7 +88,6 @@ struct GuestThreadCtx {
   int wait_state = 0;
   bool wait_notified = false;  // Object.wait 被 notify 唤醒标记
   int64_t tid = 0;
-  VObject* ueh = nullptr;
   std::vector<void*> joiners;  // Thread.join 等待者 task 句柄
 };
 
@@ -103,15 +104,12 @@ struct MonitorRec {
 thread_local bool g_in_guest_main = false;
 thread_local bool g_main_done = false;
 thread_local GuestThreadCtx* g_main_ctx = nullptr;
-// 主线程 Thread peer 单例（tid=1）。Thread.theCurrentThread 静态槽只是"当前
-// 执行流"镜像——worker 执行后槽会指向 worker，RunGuestMain 引导不得从槽取
-// 身份（否则下一轮 main 误用 worker ctx，继承其 interrupt/生命周期状态）。
+// 主线程 Thread peer 单例（tid=1）。公开 Thread 字段由 Guest Java 持有；
+// 执行机只用 ctx_by_thread/ctx_by_task 保存当前 GuestTask 身份。
 thread_local std::unordered_map<void*, GuestThreadCtx*> g_ctx_by_task;
 thread_local std::unordered_map<VObject*, GuestThreadCtx*> g_ctx_by_thread;
 thread_local std::unordered_map<ObjHeader*, MonitorRec> g_monitors;
-thread_local VObject* g_default_ueh = nullptr;
 thread_local int64_t g_tid_counter = 1;  // 1 = 主线程
-thread_local int g_thread_name_counter = 0;
 // 设备考 guest 全程预算（默认 60s 救死锁；设备按需 SetGuestRunBudgetMs 放大——
 // 预算中止归 GuestRunFailureReason，非信号失败不报 "unknown signal"）
 thread_local long long g_guest_run_budget_ms = 60000;
@@ -144,77 +142,50 @@ GuestThreadCtx* EnsureCtx(VMState& state, VObject* thread) {
   return ctx;
 }
 
-// Thread.allThreads 静态数组（GC 根：挂起 task 的 Thread peer 保活；
-// gc.cc MarkClass 扫静态引用字段）。
-void AppendThreadRegistry(VMState& state, VClass* thread_cls, VObject* thread) {
-  if (thread_cls == nullptr || thread_cls->static_storage.size() < 3) return;
-  VArray* arr = reinterpret_cast<VArray*>(thread_cls->static_storage[2].ref);
-  int32_t len = arr != nullptr ? arr->length : 0;
-  VClass* arr_cls = state.linker->FindArrayClass(thread_cls);
-  if (arr_cls == nullptr) return;
-  VArray* grown = state.linker->AllocArray(arr_cls, len + 1);
-  if (grown == nullptr) return;
-  for (int32_t i = 0; i < len; i++) {
-    ObjHeader* e = nullptr;
-    std::memcpy(&e, arr->data() + i * sizeof(ObjHeader*), sizeof(e));
-    std::memcpy(grown->data() + i * sizeof(ObjHeader*), &e, sizeof(e));
+// 当前线程身份按 GuestTask 查询；主流程使用 main peer 单例。Looper 的
+// GuestVmState.thread_looper 身份键与同一 Thread peer 对应。
+VMethod* FindStaticDirectMethod(VClass* klass, const char* name, const char* return_type) {
+  if (klass == nullptr) return nullptr;
+  for (VMethod& method : klass->direct_methods) {
+    if (method.IsStatic() && method.name == name && method.param_types.empty() &&
+        method.return_type == return_type) {
+      return &method;
+    }
   }
-  ObjHeader* t = reinterpret_cast<ObjHeader*>(thread);
-  std::memcpy(grown->data() + len * sizeof(ObjHeader*), &t, sizeof(t));
-  thread_cls->static_storage[2].ref = grown;
+  return nullptr;
 }
 
-// 当前线程身份（theCurrentThread 单例机制扩展为 per-GuestTask 身份：
-// task 上下文取各自 Thread peer，主流程 = main 单例；Looper 的
-// GuestVmState.thread_looper 身份键模型随之按新身份 key 化）。
-// 主线程 peer 单例（确定性身份；不做 theCurrentThread 槽同步——framework 侧
-// 线程身份判定用，避免在工作线程上调用时污染"当前执行流"镜像）。
+// Main Thread identity is created by Guest Java. C++ never writes Thread fields.
 VObject* MainThreadPeerImpl(VMState& state) {
   VClass* k = state.linker != nullptr ? state.linker->FindClass("Ljava/lang/Thread;") : nullptr;
-  if (k == nullptr || k->static_storage.empty()) return nullptr;
+  if (k == nullptr) return nullptr;
+  if (k->status != ClassStatus::kInitialized &&
+      !state.linker->InitializeClass(k, &state)) {
+    return nullptr;
+  }
   if (state.guest.main_thread == nullptr) {
-    VObject* t = state.linker->AllocObject(k);
-    if (t == nullptr) return nullptr;
-    state.guest.main_thread = t;
-    VField* nf = FindInstField(k, "name");
-    if (nf != nullptr) {
-      VString* s = state.linker->AllocString(u"main");
-      ObjHeader** slot = reinterpret_cast<ObjHeader**>(t->field_data() + nf->offset);
-      *slot = reinterpret_cast<ObjHeader*>(s);
+    VMethod* factory =
+        FindStaticDirectMethod(k, "vmCreateMainThread", "Ljava/lang/Thread;");
+    if (factory == nullptr) {
+      state.ThrowNew("Ljava/lang/InternalError;", "Thread main factory missing");
+      return nullptr;
     }
-    VField* pf = FindInstField(k, "priority");
-    if (pf != nullptr) {
-      uint64_t slot = 5;  // 8 字节槽全宽写
-      std::memcpy(t->field_data() + pf->offset, &slot, sizeof(slot));
+    Value result{};
+    if (!InvokeMethod(state, factory, nullptr, 0, &result) || result.ref == nullptr) {
+      return nullptr;
     }
-    VField* tf = FindInstField(k, "tid");
-    if (tf != nullptr) {
-      int64_t tid = 1;
-      std::memcpy(t->field_data() + tf->offset, &tid, sizeof(tid));
-    }
-    GuestThreadCtx* ctx = EnsureCtx(state, t);
-    ctx->tid = 1;  // 主线程恒为 1
-    AppendThreadRegistry(state, k, t);
+    state.guest.main_thread = static_cast<VObject*>(result.ref);
   }
   return state.guest.main_thread;
 }
 
-// 主线程 peer + theCurrentThread 槽同步（当前执行流 = 主线程时的恢复面）。
 VObject* EnsureMainThreadObj(VMState& state) {
-  VObject* t = MainThreadPeerImpl(state);
-  VClass* k = state.linker != nullptr ? state.linker->FindClass("Ljava/lang/Thread;") : nullptr;
-  if (k != nullptr && !k->static_storage.empty() && t != nullptr) {
-    k->static_storage[0].ref = t;
-  }
-  return t;
+  return MainThreadPeerImpl(state);
 }
 
 VObject* CurrentThreadObj(VMState& state) {
-  VClass* k = state.linker != nullptr ? state.linker->FindClass("Ljava/lang/Thread;") : nullptr;
-  if (k == nullptr || k->static_storage.empty()) return nullptr;
   GuestThreadCtx* me = CurrentCtx();
   if (me != nullptr && me->thread != nullptr) {
-    k->static_storage[0].ref = me->thread;
     return me->thread;
   }
   return EnsureMainThreadObj(state);
@@ -272,48 +243,54 @@ namespace {
 
 // ---- task 生命周期 ----
 
+std::string CallStringMethod(VMState& state, VObject* receiver, const char* method_name,
+                             const char* fallback) {
+  if (receiver == nullptr || receiver->klass == nullptr) return fallback;
+  VMethod probe;
+  probe.name = method_name;
+  probe.param_types = {};
+  probe.return_type = "Ljava/lang/String;";
+  VMethod* method = receiver->klass->FindInterfaceImpl(&probe);
+  if (method == nullptr) return fallback;
+  Value receiver_value{};
+  receiver_value.ref = reinterpret_cast<ObjHeader*>(receiver);
+  Value result{};
+  if (!InvokeMethod(state, method, &receiver_value, 1, &result) ||
+      result.ref == nullptr) {
+    if (state.HasPendingException()) state.ClearException();
+    return fallback;
+  }
+  return static_cast<VString*>(result.ref)->ToModifiedUtf8();
+}
+
 void ReportUncaught(VMState& state, GuestThreadCtx* ctx, ObjHeader* ex) {
-  VObject* handler = ctx->ueh != nullptr ? ctx->ueh : g_default_ueh;
-  if (handler != nullptr && handler->klass != nullptr) {
+  if (ctx != nullptr && ctx->thread != nullptr && ctx->thread->klass != nullptr) {
     VMethod probe;
-    probe.name = "uncaughtException";
-    probe.param_types = {"Ljava/lang/Thread;", "Ljava/lang/Throwable;"};
+    probe.name = "dispatchUncaughtException";
+    probe.param_types = {"Ljava/lang/Throwable;"};
     probe.return_type = "V";
-    VMethod* m = handler->klass->FindInterfaceImpl(&probe);
-    if (m != nullptr) {
-      Value a[3] = {};
-      a[0].ref = reinterpret_cast<ObjHeader*>(handler);
-      a[1].ref = reinterpret_cast<ObjHeader*>(ctx->thread);
-      a[2].ref = ex;
+    VMethod* method = ctx->thread->klass->FindInterfaceImpl(&probe);
+    if (method != nullptr) {
+      Value arguments[2] = {};
+      arguments[0].ref = reinterpret_cast<ObjHeader*>(ctx->thread);
+      arguments[1].ref = ex;
       Value rv{};
-      if (InvokeMethod(state, m, a, 3, &rv) && !state.HasPendingException()) return;
+      if (InvokeMethod(state, method, arguments, 2, &rv) &&
+          !state.HasPendingException()) {
+        return;
+      }
       state.ClearException();
     }
   }
-  // 默认 UEH 最小面：stderr 摘要（Java 默认处理器语义投影）
+  // Last-resort diagnostics only. Normal UEH/ThreadGroup composition runs in
+  // Guest Java through Thread.dispatchUncaughtException.
   std::string desc = ex != nullptr && ex->klass != nullptr ? ex->klass->descriptor
                                                            : "Ljava/lang/Throwable;";
-  std::string msg;
-  if (ex != nullptr && ex->klass != nullptr) {
-    VObject* eo = reinterpret_cast<VObject*>(ex);
-    for (VClass* kk = eo->klass; kk != nullptr && msg.empty(); kk = kk->super_class) {
-      for (const auto& f : kk->instance_fields) {
-        if (f.name == "detailMessage") {
-          ObjHeader* s = nullptr;
-          std::memcpy(&s, eo->field_data() + f.offset, sizeof(s));
-          if (s != nullptr) msg = static_cast<VString*>(s)->ToModifiedUtf8();
-          break;
-        }
-      }
-    }
-  }
-  std::string name = "Thread";
-  VField* nf = ctx->thread != nullptr ? FindInstField(ctx->thread->klass, "name") : nullptr;
-  if (nf != nullptr) {
-    ObjHeader* s = nullptr;
-    std::memcpy(&s, ctx->thread->field_data() + nf->offset, sizeof(s));
-    if (s != nullptr) name = static_cast<VString*>(s)->ToModifiedUtf8();
-  }
+  std::string msg =
+      ex != nullptr ? CallStringMethod(state, reinterpret_cast<VObject*>(ex), "getMessage", "")
+                    : "";
+  std::string name = CallStringMethod(state, ctx != nullptr ? ctx->thread : nullptr,
+                                      "getName", "Thread");
   std::fprintf(stderr, "Exception in thread \"%s\" %s: %s\n", name.c_str(), desc.c_str(),
                msg.c_str());
 #if defined(__ANDROID__)
@@ -326,6 +303,8 @@ void ReportUncaught(VMState& state, GuestThreadCtx* ctx, ObjHeader* ex) {
   }
 #endif
 }
+
+void DispatchThreadTerminated(VMState& state, GuestThreadCtx* ctx);
 
 // Java 进程退出策略：主流程结束且无存活非 daemon 线程 -> 结束调度循环。
 void MaybeRequestExit(GuestThreadCtx* self) {
@@ -340,6 +319,7 @@ void MaybeRequestExit(GuestThreadCtx* self) {
 
 void CompleteThread(GuestThreadCtx* ctx) {
   ctx->completed = true;
+  ctx->interrupted = false;
   if (g_guest_sched_ops != nullptr) {
     for (void* j : ctx->joiners) g_guest_sched_ops->wake(j, kGuestWaitJoin);
     ctx->joiners.clear();
@@ -370,18 +350,12 @@ void RunThreadEntry(void* task_handle, void* arg) {
     ReportUncaught(state, ctx, ex);
   }
 #if defined(__ANDROID__)
-  std::string tname = "Thread";
-  if (ctx->thread != nullptr) {
-    if (VField* nf = FindInstField(ctx->thread->klass, "name")) {
-      ObjHeader* s = nullptr;
-      std::memcpy(&s, ctx->thread->field_data() + nf->offset, sizeof(s));
-      if (s != nullptr) tname = static_cast<VString*>(s)->ToModifiedUtf8();
-    }
-  }
+  std::string tname = CallStringMethod(state, ctx->thread, "getName", "Thread");
   __android_log_print(ANDROID_LOG_INFO, "DexVmThread", "exit \"%s\" ok=%d", tname.c_str(),
                       ok ? 1 : 0);
 #endif
   CompleteThread(ctx);
+  DispatchThreadTerminated(state, ctx);
 }
 
 struct MainPayload {
@@ -401,6 +375,7 @@ void RunMainEntry(void* task_handle, void* arg) {
   p->state->ClearException();
   g_main_done = true;
   CompleteThread(g_main_ctx);
+  DispatchThreadTerminated(*p->state, g_main_ctx);
 }
 
 // ---- 阻塞原语谓词 ----
@@ -450,67 +425,6 @@ void RestoreMonitorAfterWait(VMState& state, ObjHeader* obj, GuestThreadCtx* me,
 
 }  // namespace
 
-// ---- java.lang.Thread / ThreadGroup ----
-Value ThreadInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)ok;
-  // name @0、priority @8、group @16、target @24、tid @32、daemon @40。
-  // AOSP 8 个 <init> 形（()/(String)/(Runnable)/(Runnable,String)/(Group,String)/
-  // (Group,Runnable)/(Group,Runnable,String)/(Group,Runnable,String,J)）统一按
-  // 形参类型归位：String->name、ThreadGroup->group、其余引用->target；宽值槽
-  // （J stackSize）按堆指针判别剔除（stackSize 位型恒非堆址）。
-  VField* pf = FindInstField(self->klass, "priority");
-  if (pf != nullptr) {
-    // 8 字节槽全宽写（半槽写留脏高 32 位，见 EnumInit 注释）
-    uint64_t slot = 5;
-    std::memcpy(self->field_data() + pf->offset, &slot, sizeof(slot));
-  }
-  std::string name;
-  ObjHeader* group = nullptr;
-  ObjHeader* target = nullptr;
-  for (size_t i = 0; i < n; i++) {
-    ObjHeader* a = args[i].ref;
-    if (a == nullptr || state.heap == nullptr || !state.heap->IsHeapStart(a)) continue;
-    if (a->klass != nullptr && a->klass->descriptor == "Ljava/lang/String;") {
-      name = static_cast<VString*>(a)->ToModifiedUtf8();
-    } else if (a->klass != nullptr && a->klass->descriptor == "Ljava/lang/ThreadGroup;") {
-      group = a;
-    } else {
-      target = a;
-    }
-  }
-  if (name.empty()) name = "Thread-" + std::to_string(++g_thread_name_counter);
-  VField* nf = FindInstField(self->klass, "name");
-  if (nf != nullptr) {
-    VString* s = state.linker->AllocString(std::u16string(name.begin(), name.end()));
-    ObjHeader** slot = reinterpret_cast<ObjHeader**>(self->field_data() + nf->offset);
-    *slot = reinterpret_cast<ObjHeader*>(s);
-  }
-  // group 参数（ThreadGroup）归位（getThreadGroup 语义面）
-  if (group != nullptr) {
-    VField* gf = FindInstField(self->klass, "group");
-    if (gf != nullptr) {
-      ObjHeader** slot = reinterpret_cast<ObjHeader**>(self->field_data() + gf->offset);
-      *slot = group;
-    }
-  }
-  // target 参数（Runnable）归位
-  if (target != nullptr) {
-    VField* tf = FindInstField(self->klass, "target");
-    if (tf != nullptr) {
-      ObjHeader** slot = reinterpret_cast<ObjHeader**>(self->field_data() + tf->offset);
-      *slot = target;
-    }
-  }
-  // M4.4：构造即建身份（tid + GuestThreadCtx 簿记 + allThreads 注册）
-  GuestThreadCtx* ctx = EnsureCtx(state, self);
-  VField* tf = FindInstField(self->klass, "tid");
-  if (tf != nullptr) {
-    int64_t tid = ctx->tid;
-    std::memcpy(self->field_data() + tf->offset, &tid, sizeof(tid));
-  }
-  AppendThreadRegistry(state, state.linker->FindClass("Ljava/lang/Thread;"), self);
-  return Value{};
-}
 Value ThreadCurrentThread(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self; (void)args; (void)n;
   // M4.4：per-GuestTask 身份（task 上下文取各自 Thread peer；主流程 = main 单例）
@@ -524,31 +438,6 @@ Value ThreadCurrentThread(VMState& state, VObject* self, const Value* args, size
   r.ref = reinterpret_cast<ObjHeader*>(t);
   return r;
 }
-// 线程上下文 ClassLoader（lib ServiceLoader.load(Class) 语义面；单线程 VM 静态槽）
-Value ThreadGetContextClassLoader(VMState& state, VObject* self, const Value* args, size_t n,
-                                  bool* ok) {
-  (void)self;
-  (void)args;
-  (void)n;
-  VClass* k = state.linker->FindClass("Ljava/lang/Thread;");
-  Value r{};
-  if (k != nullptr && k->static_storage.size() > 1) r.ref = k->static_storage[1].ref;
-  *ok = true;
-  return r;
-}
-Value ThreadSetContextClassLoader(VMState& state, VObject* self, const Value* args, size_t n,
-                                  bool* ok) {
-  (void)self;
-  VClass* k = state.linker->FindClass("Ljava/lang/Thread;");
-  if (k == nullptr || k->static_storage.size() <= 1) {
-    state.ThrowNew("Ljava/lang/InternalError;", "Thread contextClassLoader slot missing");
-    *ok = false;
-    return Value{};
-  }
-  k->static_storage[1].ref = (n >= 1) ? args[0].ref : nullptr;
-  *ok = true;
-  return Value{};
-}
 Value ThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   int64_t ms = (n > 0) ? args[0].l : 0;
@@ -556,6 +445,10 @@ Value ThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, bo
   if (ms < 0 || ns < 0 || ns >= 1000000) {
     state.ThrowNew("Ljava/lang/IllegalArgumentException;", "sleep: invalid argument");
     *ok = false;
+    return Value{};
+  }
+  GuestThreadCtx* me = CurrentCtx();
+  if (me != nullptr && me->task != nullptr && ThrowIfInterrupted(state, me, ok)) {
     return Value{};
   }
   // M4.3 泵点（builtins.h MessagePump）：sleep 即虚拟时间推进泵出已投递
@@ -570,7 +463,6 @@ Value ThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, bo
     }
   }
   if (ms > 0 || ns > 0) {
-    GuestThreadCtx* me = CurrentCtx();
     if (g_guest_sched_ops != nullptr && me != nullptr && me->task != nullptr) {
       // M4.4：guest task 上协程 deadline 等待（中断传播 InterruptedException）
       long long total_ms = ms + (ns + 999999) / 1000000;
@@ -588,34 +480,11 @@ Value ThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
   return Value{};
 }
-Value ThreadGetName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)args; (void)n; (void)ok;
-  Value r{};
-  VField* nf = FindInstField(self->klass, "name");
-  if (nf != nullptr) std::memcpy(&r.ref, self->field_data() + nf->offset, sizeof(r.ref));
-  return r;
-}
-Value ThreadSetName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)ok;
-  VField* nf = FindInstField(self->klass, "name");
-  if (nf != nullptr && n > 0) {
-    ObjHeader** slot = reinterpret_cast<ObjHeader**>(self->field_data() + nf->offset);
-    *slot = args[0].ref;
-  }
-  return Value{};
-}
-Value ThreadGetId(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)args; (void)n; (void)ok;
-  Value r{};
-  VField* tf = FindInstField(self->klass, "tid");
-  if (tf != nullptr) std::memcpy(&r.l, self->field_data() + tf->offset, sizeof(r.l));
-  return r;
-}
 Value ThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)args; (void)n; (void)ok;
   Value r{};
   // 当前执行流身份恒活；其余按 GuestTask 生命周期：started && 未 completed
-  // && task 存续。theCurrentThread 静态槽不作判据（槽内可能残留已让出身份）。
+  // && task 存续。
   GuestThreadCtx* me = CurrentCtx();
   if (me != nullptr && me->thread == self && !me->completed) {
     r.i = 1;
@@ -624,40 +493,11 @@ Value ThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n, 
   GuestThreadCtx* ctx = CtxOfThread(self);
   if (ctx != nullptr) {
     bool live = ctx->started && !ctx->completed && ctx->task != nullptr;
-    if (!live && me == nullptr && ctx->tid == 1) live = true;  // 旧单流主线程恒活
     r.i = live ? 1 : 0;
     return r;
   }
-  VClass* k = state.linker->FindClass("Ljava/lang/Thread;");
-  r.i = (k != nullptr && !k->static_storage.empty() && k->static_storage[0].ref == self) ? 1 : 0;
-  return r;
-}
-// Thread.getState()：GuestTask 生命周期 -> Thread.State 常量（Android 语义）。
-// NEW=0 RUNNABLE=1 BLOCKED=2 WAITING=3 TIMED_WAITING=4 TERMINATED=5
-// （常量实例由 builtins.cc 注册 Thread$State 时静态槽预置）。
-Value ThreadGetState(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args;
-  (void)n;
-  (void)ok;
-  int idx = 1;  // RUNNABLE
-  GuestThreadCtx* ctx = CtxOfThread(self);
-  if (ctx == nullptr || !ctx->started) {
-    idx = 0;  // NEW
-  } else if (ctx->completed) {
-    idx = 5;  // TERMINATED
-  } else if (ctx->wait_state == 1) {
-    idx = 2;  // BLOCKED
-  } else if (ctx->wait_state == 2) {
-    idx = 3;  // WAITING
-  } else if (ctx->wait_state == 3) {
-    idx = 4;  // TIMED_WAITING
-  }
-  Value r{};
-  VClass* tk =
-      state.linker != nullptr ? state.linker->FindClass("Ljava/lang/Thread$State;") : nullptr;
-  if (tk != nullptr && static_cast<size_t>(idx) < tk->static_storage.size()) {
-    r.ref = tk->static_storage[idx].ref;
-  }
+  (void)state;
+  r.i = 0;
   return r;
 }
 Value ThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -669,185 +509,11 @@ Value ThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
-  r.i = GetMonitor(o).count > 0 ? 1 : 0;
+  MonitorRec& rec = GetMonitor(o);
+  r.i = rec.count > 0 && rec.owner == CurrentCtx() ? 1 : 0;
   (void)state;
   return r;
 }
-Value ThreadIsDaemon(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)args; (void)n; (void)ok;
-  Value r{};
-  VField* df = FindInstField(self->klass, "daemon");
-  int32_t v = 0;
-  if (df != nullptr) std::memcpy(&v, self->field_data() + df->offset, sizeof(v));
-  r.i = v;
-  return r;
-}
-Value ThreadSetDaemon(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)ok;
-  VField* df = FindInstField(self->klass, "daemon");
-  if (df != nullptr && n > 0) {
-    // 8 字节槽全宽写（kWord 零扩展）：daemon=false 写 0 时半槽写会留脏高 32 位
-    uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(args[0].i));
-    std::memcpy(self->field_data() + df->offset, &slot, sizeof(slot));
-  }
-  return Value{};
-}
-Value ThreadGetPriority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)args; (void)n; (void)ok;
-  Value r{};
-  r.i = 5;
-  VField* pf = FindInstField(self->klass, "priority");
-  if (pf != nullptr) std::memcpy(&r.i, self->field_data() + pf->offset, sizeof(r.i));
-  return r;
-}
-Value ThreadSetPriority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)ok;
-  if (n > 0 && (args[0].i < 1 || args[0].i > 10)) {
-    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "priority out of range");
-    *ok = false;
-    return Value{};
-  }
-  VField* pf = FindInstField(self->klass, "priority");
-  if (pf != nullptr && n > 0) {
-    // 8 字节槽全宽写（kWord 零扩展）
-    uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(args[0].i));
-    std::memcpy(self->field_data() + pf->offset, &slot, sizeof(slot));
-  }
-  return Value{};
-}
-Value ThreadGroupInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)ok;
-  // name @0、parent @16?
-  VField* nf = FindInstField(self->klass, "name");
-  std::string name = "main";
-  if (n > 0 && args[0].ref != nullptr && args[0].ref->klass != nullptr &&
-      args[0].ref->klass->descriptor == "Ljava/lang/String;") {
-    name = static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
-  } else if (n > 1 && args[1].ref != nullptr && args[1].ref->klass != nullptr &&
-             args[1].ref->klass->descriptor == "Ljava/lang/String;") {
-    name = static_cast<VString*>(args[1].ref)->ToModifiedUtf8();
-  }
-  if (nf != nullptr) {
-    VString* s = state.linker->AllocString(std::u16string(name.begin(), name.end()));
-    ObjHeader** slot = reinterpret_cast<ObjHeader**>(self->field_data() + nf->offset);
-    *slot = reinterpret_cast<ObjHeader*>(s);
-  }
-  if (n > 0 && args[0].ref != nullptr && args[0].ref->klass != nullptr &&
-      args[0].ref->klass->descriptor == "Ljava/lang/ThreadGroup;") {
-    VField* pf = FindInstField(self->klass, "parent");
-    if (pf != nullptr) {
-      ObjHeader** slot = reinterpret_cast<ObjHeader**>(self->field_data() + pf->offset);
-      *slot = args[0].ref;
-    }
-  }
-  return Value{};
-}
-Value ThreadGroupGetName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)args; (void)n; (void)ok;
-  Value r{};
-  VField* nf = FindInstField(self->klass, "name");
-  if (nf != nullptr) std::memcpy(&r.ref, self->field_data() + nf->offset, sizeof(r.ref));
-  return r;
-}
-// ThreadGroup.getParent/parentOf/activeCount（Android java.lang 语义；对照
-// vendored java.lang.ThreadGroup.java 同名面——内建遮蔽下由本缝承接）。
-namespace {
-// group 是否位于 ancestor 子树（含自身；沿 parent 链走）。
-bool GroupInSubtree(VObject* group, VObject* ancestor) {
-  for (VObject* g = group; g != nullptr;) {
-    if (g == ancestor) return true;
-    VField* pf = FindInstField(g->klass, "parent");
-    ObjHeader* p = nullptr;
-    if (pf != nullptr) std::memcpy(&p, g->field_data() + pf->offset, sizeof(p));
-    g = static_cast<VObject*>(p);
-  }
-  return false;
-}
-}  // namespace
-Value ThreadGroupGetParent(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)args; (void)n; (void)ok;
-  Value r{};
-  VField* pf = FindInstField(self->klass, "parent");
-  if (pf != nullptr) std::memcpy(&r.ref, self->field_data() + pf->offset, sizeof(r.ref));
-  return r;
-}
-Value ThreadGroupParentOf(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)n; (void)ok;
-  Value r{};
-  // OpenJDK：沿 g 的 parent 链找 this；g == null -> false。
-  VObject* g = (n > 0) ? static_cast<VObject*>(args[0].ref) : nullptr;
-  r.i = (g != nullptr && GroupInSubtree(g, self)) ? 1 : 0;
-  return r;
-}
-Value ThreadGroupActiveCount(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args; (void)n;
-  // OpenJDK：本组 + 递归子组的活动线程估计数。VM 口径：Thread.allThreads
-  // 注册表里存活且组归属落在 self 子树（含自身）的线程计数。
-  Value r{};
-  VClass* thread_cls =
-      state.linker != nullptr ? state.linker->FindClass("Ljava/lang/Thread;") : nullptr;
-  int32_t count = 0;
-  if (thread_cls != nullptr && thread_cls->static_storage.size() >= 3) {
-    VArray* arr = reinterpret_cast<VArray*>(thread_cls->static_storage[2].ref);
-    if (arr != nullptr) {
-      for (int32_t i = 0; i < arr->length; i++) {
-        ObjHeader* e = nullptr;
-        std::memcpy(&e, arr->data() + i * sizeof(ObjHeader*), sizeof(e));
-        VObject* t = static_cast<VObject*>(e);
-        if (t == nullptr) continue;
-        VField* gf = FindInstField(t->klass, "group");
-        ObjHeader* g = nullptr;
-        if (gf != nullptr) std::memcpy(&g, t->field_data() + gf->offset, sizeof(g));
-        if (!GroupInSubtree(static_cast<VObject*>(g), self)) continue;
-        bool lok = true;
-        Value alive = ThreadIsAlive(state, t, nullptr, 0, &lok);
-        if (lok && alive.i != 0) count++;
-      }
-    }
-  }
-  r.i = count;
-  return r;
-}
-// Thread.group 取值 + 惰性默认组（Java：Thread 构造期归入
-// currentThread().getThreadGroup()；VM 默认 main 组）。getGroup/
-// getUncaughtExceptionHandler 同源。
-namespace {
-VObject* EnsureThreadGroup(VMState& state, VObject* thread) {
-  VField* gf = FindInstField(thread->klass, "group");
-  ObjHeader* g = nullptr;
-  if (gf != nullptr) std::memcpy(&g, thread->field_data() + gf->offset, sizeof(g));
-  if (g != nullptr) return static_cast<VObject*>(g);
-  VClass* tg = state.linker->FindClass("Ljava/lang/ThreadGroup;");
-  if (tg == nullptr) {
-    state.ClearException();
-    return nullptr;
-  }
-  VObject* obj = state.linker->AllocObject(tg);
-  if (obj == nullptr) {
-    state.ClearException();
-    return nullptr;
-  }
-  VField* nf = FindInstField(tg, "name");
-  if (nf != nullptr) {
-    VString* s = state.linker->AllocString(u"main");
-    ObjHeader** slot = reinterpret_cast<ObjHeader**>(obj->field_data() + nf->offset);
-    *slot = reinterpret_cast<ObjHeader*>(s);
-  }
-  if (gf != nullptr) {
-    ObjHeader** slot = reinterpret_cast<ObjHeader**>(thread->field_data() + gf->offset);
-    *slot = obj;
-  }
-  return obj;
-}
-
-}  // namespace
-Value ThreadGetGroup(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args; (void)n; (void)ok;
-  Value r{};
-  r.ref = EnsureThreadGroup(state, self);
-  return r;
-}
-
 // ---- M4.4 Thread 线程语义面（GuestTask 接线；docs 04 章 14.2）----
 
 // start()：创建 GuestTask（跑该 Thread 实例的 run() 虚方法）；重复 start 抛
@@ -866,10 +532,6 @@ Value ThreadStart(VMState& state, VObject* self, const Value* args, size_t n, bo
     *ok = false;
     return Value{};
   }
-  VField* df = FindInstField(self->klass, "daemon");
-  int32_t daemon = 0;
-  if (df != nullptr) std::memcpy(&daemon, self->field_data() + df->offset, sizeof(daemon));
-  ctx->daemon = daemon != 0;
   ctx->state = &state;
   ctx->started = true;
   void* handle = g_guest_sched_ops->spawn(&RunThreadEntry, ctx, kGuestStackBytes);
@@ -884,48 +546,25 @@ Value ThreadStart(VMState& state, VObject* self, const Value* args, size_t n, bo
 #if defined(__ANDROID__)
   // 线程生命周期诊断（低量）：确认 app 的线程池/网络调度是否真的启动。
   std::string tname = "Thread";
-  if (VField* nf = FindInstField(self->klass, "name")) {
-    ObjHeader* s = nullptr;
-    std::memcpy(&s, self->field_data() + nf->offset, sizeof(s));
-    if (s != nullptr) tname = static_cast<VString*>(s)->ToModifiedUtf8();
+  VMethod probe;
+  probe.name = "getName";
+  probe.param_types = {};
+  probe.return_type = "Ljava/lang/String;";
+  VMethod* get_name = self->klass->FindInterfaceImpl(&probe);
+  if (get_name != nullptr) {
+    Value receiver{};
+    receiver.ref = reinterpret_cast<ObjHeader*>(self);
+    Value name{};
+    if (InvokeMethod(state, get_name, &receiver, 1, &name) && name.ref != nullptr) {
+      tname = static_cast<VString*>(name.ref)->ToModifiedUtf8();
+    } else if (state.HasPendingException()) {
+      state.ClearException();
+    }
   }
-  ObjHeader* tgt = nullptr;
-  if (VField* tf = FindInstField(self->klass, "target")) {
-    std::memcpy(&tgt, self->field_data() + tf->offset, sizeof(tgt));
-  }
-  __android_log_print(ANDROID_LOG_INFO, "DexVmThread", "start \"%s\" target=%s",
-                      tname.c_str(),
-                      tgt != nullptr && tgt->klass != nullptr ? tgt->klass->descriptor.c_str()
-                                                              : "-");
+  __android_log_print(ANDROID_LOG_INFO, "DexVmThread", "start \"%s\"", tname.c_str());
 #endif
   return Value{};
 }
-Value ThreadRun(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args; (void)n;
-  VField* tf = FindInstField(self->klass, "target");
-  ObjHeader* target = nullptr;
-  if (tf != nullptr) std::memcpy(&target, self->field_data() + tf->offset, sizeof(target));
-  if (target == nullptr) return Value{};
-  VMethod probe;
-  probe.name = "run";
-  probe.param_types = {};
-  probe.return_type = "V";
-  VMethod* m = target->klass != nullptr ? target->klass->FindInterfaceImpl(&probe) : nullptr;
-  if (m == nullptr) {
-    state.ThrowNew("Ljava/lang/NoSuchMethodError;", "Runnable.run");
-    *ok = false;
-    return Value{};
-  }
-  Value recv{};
-  recv.ref = target;
-  Value rv{};
-  if (!InvokeMethod(state, m, &recv, 1, &rv)) {
-    *ok = false;
-    return Value{};
-  }
-  return Value{};
-}
-
 // join()/join(long)/join(long,int)：协程 wait 到 task 完成（deadline 语义；
 // deadline 到期仍存活则静默返回）。未启动/已完成线程直返（Java 语义）。
 Value ThreadJoin(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -974,24 +613,6 @@ Value ThreadInterrupt(VMState& state, VObject* self, const Value* args, size_t n
   }
   return Value{};
 }
-Value ThreadIsInterrupted(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)args; (void)n; (void)ok;
-  Value r{};
-  GuestThreadCtx* ctx = CtxOfThread(self);
-  r.i = (ctx != nullptr && ctx->interrupted) ? 1 : 0;
-  return r;
-}
-Value ThreadInterrupted(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self; (void)args; (void)n; (void)ok;
-  Value r{};
-  GuestThreadCtx* ctx = CurrentCtx();
-  if (ctx != nullptr) {
-    r.i = ctx->interrupted ? 1 : 0;
-    ctx->interrupted = false;  // static interrupted() 清标志
-  }
-  return r;
-}
-
 // Thread.yield()：让出协程执行权（多 GuestTask 并发推进）。
 Value ThreadYield(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)self; (void)args; (void)n; (void)ok;
@@ -1004,44 +625,6 @@ Value ThreadYield(VMState& state, VObject* self, const Value* args, size_t n, bo
 // yield 形落点（协程让出保证自旋配对任务可推进，语义超集 no-op）。
 Value ThreadOnSpinWait(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   return ThreadYield(state, self, args, n, ok);
-}
-
-// ---- UEH 最小骨架（get/set/Default；uncaughtException 派发见 ReportUncaught）----
-Value ThreadGetUEH(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args; (void)n; (void)ok;
-  Value r{};
-  GuestThreadCtx* ctx = CtxOfThread(self);
-  if (ctx != nullptr && ctx->ueh != nullptr) {
-    r.ref = reinterpret_cast<ObjHeader*>(ctx->ueh);
-    return r;
-  }
-  // Java：无显式 UEH 回落 thread group（组本身即 handler，uncaughtException
-  // 沿父组递归到默认 UEH/stderr——RxJavaPlugins.uncaught 链依赖非空 handler）。
-  r.ref = EnsureThreadGroup(state, self);
-  if (r.ref != nullptr) return r;
-  r.ref = reinterpret_cast<ObjHeader*>(g_default_ueh);
-  return r;
-}
-Value ThreadSetUEH(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)ok;
-  GuestThreadCtx* ctx = EnsureCtx(state, self);
-  ctx->ueh = (n > 0) ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  // 侧表簿记持有（GuestThreadCtx 为 C++ 堆对象，GC 不可见）：钉住根保活
-  if (ctx->ueh != nullptr && state.heap != nullptr) state.heap->Pin(ctx->ueh);
-  return Value{};
-}
-Value ThreadGetDefaultUEH(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)self; (void)args; (void)n; (void)ok;
-  Value r{};
-  r.ref = reinterpret_cast<ObjHeader*>(g_default_ueh);
-  return r;
-}
-Value ThreadSetDefaultUEH(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self; (void)ok;
-  g_default_ueh = (n > 0) ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  // 侧表簿记持有（C++ 全局；静态根扫描兜底 + 钉住根显式保活）
-  if (g_default_ueh != nullptr && state.heap != nullptr) state.heap->Pin(g_default_ueh);
-  return Value{};
 }
 
 // ---- M4.4 Object monitor wait 面（docs 04 章 14.8：monitor waiter list）----
@@ -1189,12 +772,18 @@ Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size
     return Value{};
   }
   VObject* cur = CurrentThreadObj(state);
+  GuestThreadCtx* target_ctx = CtxOfThread(self);
+  void* target_task = target_ctx != nullptr ? target_ctx->task : nullptr;
+  auto belongs_to_target = [&](const Frame* frame) {
+    if (frame == nullptr || frame->method == nullptr) return false;
+    if (self == nullptr || self == cur) return frame->owner == target_task ||
+                                                  frame->owner == nullptr;
+    return target_task != nullptr && frame->owner == target_task;
+  };
   size_t count = 0;
-  if (self == nullptr || self == cur) {
-    for (const Frame* f : state.frame_stack) {
-      if (f != nullptr && f->method != nullptr) count++;
-      if (count >= 32) break;
-    }
+  for (const Frame* f : state.frame_stack) {
+    if (belongs_to_target(f)) count++;
+    if (count >= 32) break;
   }
   VArray* arr = state.linker->AllocArray(arr_k, static_cast<int32_t>(count));
   if (arr == nullptr) {
@@ -1207,7 +796,7 @@ Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size
     for (auto it = state.frame_stack.rbegin(); it != state.frame_stack.rend(); ++it) {
       if (i >= static_cast<int32_t>(count)) break;
       const Frame* f = *it;
-      if (f == nullptr || f->method == nullptr) continue;
+      if (!belongs_to_target(f)) continue;
       const VMethod* m = f->method;
       std::string cls = m->declaring != nullptr ? ClassName(m->declaring) : "?";
       bool sok = true;
@@ -1227,133 +816,6 @@ Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size
   return r;
 }
 
-// Thread.getAllStackTraces：注册表 allThreads → Map<Thread, StackTraceElement[]>。
-// VM 单执行流+协程，非当前线程无 live 栈面 → 空数组（与 getStackTrace 同口径，
-// 不伪造）。ANR/监控日志链只消费 map 形状。
-Value ThreadGetAllStackTraces(VMState& state, VObject* self, const Value* args, size_t n,
-                              bool* ok) {
-  (void)self;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  ClassLinker* linker = state.linker;
-  VClass* thr_cls = linker != nullptr ? linker->FindClass("Ljava/lang/Thread;") : nullptr;
-  VClass* map_cls = linker != nullptr ? linker->FindClass("Ljava/util/HashMap;") : nullptr;
-  if (thr_cls == nullptr || map_cls == nullptr || thr_cls->static_storage.size() < 3) {
-    ThrowOOM(state, "Thread.getAllStackTraces");
-    *ok = false;
-    return r;
-  }
-  if (!linker->InitializeClass(map_cls, &state)) {
-    state.ClearException();
-  }
-  VObject* map = linker->AllocObject(map_cls);
-  if (map == nullptr) {
-    ThrowOOM(state, "Thread.getAllStackTraces map");
-    *ok = false;
-    return r;
-  }
-  Value tmp{};
-  VMethod* ctor = LookupDeclaredMethod(map_cls, "<init>", {}, false);
-  if (ctor != nullptr) {
-    Value a[1] = {};
-    a[0].ref = map;
-    if (!InvokeMethod(state, ctor, a, 1, &tmp)) state.ClearException();
-  }
-  VMethod* put = LookupDeclaredMethod(
-      map_cls, "put", {"Ljava/lang/Object;", "Ljava/lang/Object;"}, false);
-  VArray* threads = reinterpret_cast<VArray*>(thr_cls->static_storage[2].ref);
-  if (threads != nullptr && put != nullptr) {
-    for (int32_t i = 0; i < threads->length; i++) {
-      ObjHeader* ref = nullptr;
-      std::memcpy(&ref, threads->data() + static_cast<size_t>(i) * 8, sizeof(ref));
-      if (ref == nullptr) continue;
-      bool sok = true;
-      Value trace = ThreadGetStackTrace(state, reinterpret_cast<VObject*>(ref), nullptr, 0, &sok);
-      if (!sok) {
-        state.ClearException();
-        continue;
-      }
-      Value a[3] = {};
-      a[0].ref = map;
-      a[1].ref = ref;
-      a[2].ref = trace.ref;
-      if (!InvokeMethod(state, put, a, 3, &tmp)) {
-        state.ClearException();
-        break;
-      }
-    }
-  }
-  r.ref = map;
-  return r;
-}
-
-namespace {
-bool ThreadGroupDispatchUEH(VMState& state, VObject* handler, VObject* thread, VObject* ex,
-                            bool* ok) {
-  if (handler == nullptr || handler->klass == nullptr) return true;
-  VMethod* m = LookupDeclaredMethod(handler->klass, "uncaughtException",
-                                    {"Ljava/lang/Thread;", "Ljava/lang/Throwable;"}, true);
-  if (m == nullptr) return true;
-  Value a[3];
-  a[0].ref = handler;
-  a[1].ref = thread;
-  a[2].ref = ex;
-  Value r{};
-  return InvokeMethod(state, m, a, 3, &r);
-}
-
-}  // namespace
-Value ThreadGroupUncaughtException(VMState& state, VObject* self, const Value* args, size_t n,
-                                   bool* ok) {
-  VObject* thread = (n > 0) ? static_cast<VObject*>(args[0].ref) : nullptr;
-  VObject* ex = (n > 1) ? static_cast<VObject*>(args[1].ref) : nullptr;
-  VField* pf = FindInstField(self->klass, "parent");
-  VObject* parent = nullptr;
-  if (pf != nullptr) std::memcpy(&parent, self->field_data() + pf->offset, sizeof(parent));
-  if (parent != nullptr) {
-    ThreadGroupDispatchUEH(state, parent, thread, ex, ok);
-    return Value{};
-  }
-  if (g_default_ueh != nullptr) {
-    ThreadGroupDispatchUEH(state, g_default_ueh, thread, ex, ok);
-    return Value{};
-  }
-  // 默认处理器语义（OpenJDK ThreadGroup）：非 ThreadDeath 打印 stderr
-  bool is_thread_death = false;
-  for (VClass* k = ex != nullptr ? ex->klass : nullptr; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Ljava/lang/ThreadDeath;") {
-      is_thread_death = true;
-      break;
-    }
-  }
-  if (!is_thread_death && ex != nullptr) {
-    VObject* err = SystemErrStream(state);
-    if (err != nullptr) {
-      VMethod* print = LookupDeclaredMethod(err->klass, "print", {"Ljava/lang/String;"}, true);
-      std::string head = "Exception in thread \"";
-      if (thread != nullptr) {
-        ObjHeader* nm = GetRefSlot(thread, thread->klass, "name");
-        head += nm != nullptr ? AsString(nm)->ToModifiedUtf8() : "?";
-      } else {
-        head += "?";
-      }
-      head += "\" ";
-      if (print != nullptr) {
-        Value a[2];
-        a[0].ref = err;
-        std::u16string tmp;
-        AppendUtf16(&tmp, head.c_str());
-        a[1] = MakeStr(state, tmp, ok);
-        Value r{};
-        if (*ok) InvokeMethod(state, print, a, 2, &r);
-      }
-      if (*ok) ThrowablePrintTo(state, ex, err, ok);
-    }
-  }
-  return Value{};
-}
 // ---- M4.4 guest 线程运行时 seam（core/builtins.h 面；实现依托上方簿记）----
 
 namespace {
@@ -1456,8 +918,7 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
     SetCurrentVMStateForExecution(nullptr);
     return ok;
   }
-  // 主线程身份取单例（不走 theCurrentThread 槽——worker 执行后槽指向 worker，
-  // 误取会让下一轮 main 继承 worker 的 ctx：interrupted/completed 等状态污染）。
+  // 主线程身份固定取 main peer，避免复用 worker 的 interrupt/completed 状态。
   VObject* main_thread = EnsureMainThreadObj(state);
   GuestThreadCtx* main_ctx = EnsureCtx(state, main_thread);
   MainPayload payload{&state, fn, arg, false};
@@ -1525,6 +986,19 @@ void GuestRuntimeReset(VMState* state) {
     state->frame_stack.clear();
     state->last_throw_backtrace.clear();
     state->ClearException();
+    VClass* thread_class =
+        state->linker != nullptr ? state->linker->FindClass("Ljava/lang/Thread;") : nullptr;
+    if (thread_class != nullptr && thread_class->status == ClassStatus::kInitialized) {
+      VMethod* reset =
+          FindStaticDirectMethod(thread_class, "vmResetThreads", "V");
+      if (reset != nullptr) {
+        Value result{};
+        if (!InvokeMethod(*state, reset, nullptr, 0, &result) &&
+            state->HasPendingException()) {
+          state->ClearException();
+        }
+      }
+    }
   }
   g_monitors.clear();
   g_main_ctx = nullptr;
@@ -1538,6 +1012,295 @@ void GuestYieldPoint() {
   const GuestSchedOps* ops = g_guest_sched_ops;
   if (ops == nullptr || !ops->has_ready()) return;
   ops->yield_now();
+}
+
+// ---- Guest Java VmThreadHost / VmMonitorHost / VmParkHost seams ----
+namespace {
+
+VObject* ThreadArg(const Value* args, size_t n, size_t index) {
+  if (args == nullptr || index >= n) return nullptr;
+  return static_cast<VObject*>(args[index].ref);
+}
+
+void DispatchThreadTerminated(VMState& state, GuestThreadCtx* ctx) {
+  if (ctx == nullptr || ctx->thread == nullptr) return;
+  VMethod probe;
+  probe.name = "vmTerminated";
+  probe.param_types = {};
+  probe.return_type = "V";
+  VMethod* method = ctx->thread->klass != nullptr
+                        ? ctx->thread->klass->FindInterfaceImpl(&probe)
+                        : nullptr;
+  if (method == nullptr) return;
+  Value self{};
+  self.ref = reinterpret_cast<ObjHeader*>(ctx->thread);
+  Value result{};
+  if (!InvokeMethod(state, method, &self, 1, &result) && state.HasPendingException()) {
+    state.ClearException();
+  }
+}
+
+}  // namespace
+
+bool VmTakeCurrentInterrupted() {
+  GuestThreadCtx* current = CurrentCtx();
+  if (current == nullptr || !current->interrupted) return false;
+  current->interrupted = false;
+  return true;
+}
+
+Value VmThreadInitialize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  VObject* thread = ThreadArg(args, n, 0);
+  if (thread == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "thread");
+    *ok = false;
+    return Value{};
+  }
+  GuestThreadCtx* ctx = EnsureCtx(state, thread);
+  ctx->state = &state;
+  ctx->daemon = n > 1 && args[1].i != 0;
+  Value result{};
+  result.l = ctx->tid;
+  return result;
+}
+
+Value VmThreadInitializeMain(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)self;
+  *ok = true;
+  VObject* thread = ThreadArg(args, n, 0);
+  if (thread == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "thread");
+    *ok = false;
+    return Value{};
+  }
+  GuestThreadCtx* ctx = EnsureCtx(state, thread);
+  ctx->state = &state;
+  ctx->tid = 1;
+  ctx->daemon = false;
+  Value result{};
+  result.l = 1;
+  return result;
+}
+
+Value VmThreadCurrent(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return ThreadCurrentThread(state, self, args, n, ok);
+}
+
+Value VmThreadStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  if (thread == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "thread");
+    *ok = false;
+    return Value{};
+  }
+  ThreadStart(state, thread, nullptr, 0, ok);
+  Value result{};
+  result.i = *ok ? 1 : 0;
+  return result;
+}
+
+Value VmThreadJoin(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  if (thread == nullptr || n < 3) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "invalid Thread.join arguments");
+    *ok = false;
+    return Value{};
+  }
+  return ThreadJoin(state, thread, args + 1, 2, ok);
+}
+
+Value VmThreadInterrupt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  if (thread == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "thread");
+    *ok = false;
+    return Value{};
+  }
+  return ThreadInterrupt(state, thread, nullptr, 0, ok);
+}
+
+Value VmThreadIsInterrupted(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  GuestThreadCtx* ctx = CtxOfThread(thread);
+  bool clear = n > 1 && args[1].i != 0;
+  Value result{};
+  if (ctx != nullptr) {
+    result.i = ctx->interrupted ? 1 : 0;
+    if (clear) ctx->interrupted = false;
+  }
+  *ok = true;
+  return result;
+}
+
+Value VmThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  return ThreadSleep(state, nullptr, args, n, ok);
+}
+
+Value VmThreadYield(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return ThreadYield(state, self, args, n, ok);
+}
+
+Value VmThreadOnSpinWait(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return ThreadOnSpinWait(state, self, args, n, ok);
+}
+
+Value VmThreadSetDaemon(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  if (thread == nullptr || n < 2) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "thread");
+    *ok = false;
+    return Value{};
+  }
+  GuestThreadCtx* ctx = EnsureCtx(state, thread);
+  ctx->daemon = args[1].i != 0;
+  *ok = true;
+  return Value{};
+}
+
+Value VmThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  if (thread == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "thread");
+    *ok = false;
+    return Value{};
+  }
+  return ThreadIsAlive(state, thread, nullptr, 0, ok);
+}
+
+Value VmThreadGetState(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  GuestThreadCtx* ctx = CtxOfThread(thread);
+  int32_t state_value = 1;
+  if (ctx == nullptr) {
+    state_value = n > 1 && args[1].i != 0 ? 5 : 0;
+  } else if (!ctx->started) {
+    state_value = 0;
+  } else if (ctx->completed) {
+    state_value = 5;
+  } else if (ctx->wait_state == 1) {
+    state_value = 2;
+  } else if (ctx->wait_state == 2) {
+    state_value = 3;
+  } else if (ctx->wait_state == 3) {
+    state_value = 4;
+  }
+  Value result{};
+  result.i = state_value;
+  *ok = true;
+  return result;
+}
+
+Value VmThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  return ThreadHoldsLock(state, nullptr, args, n, ok);
+}
+
+Value VmThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  if (thread == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "thread");
+    *ok = false;
+    return Value{};
+  }
+  return ThreadGetStackTrace(state, thread, nullptr, 0, ok);
+}
+
+Value VmThreadRelease(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  GuestThreadCtx* ctx = CtxOfThread(thread);
+  if (thread != nullptr && (ctx == nullptr || ctx->tid != 1)) {
+    g_ctx_by_thread.erase(thread);
+  }
+  *ok = true;
+  return Value{};
+}
+
+Value VmMonitorEnter(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* object = ThreadArg(args, n, 0);
+  if (object == nullptr) {
+    ThrowNullPointerException(state, "monitor object");
+    *ok = false;
+    return Value{};
+  }
+  MonitorEnterImpl(state, reinterpret_cast<ObjHeader*>(object));
+  return Value{};
+}
+
+Value VmMonitorExit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* object = ThreadArg(args, n, 0);
+  if (object == nullptr) {
+    ThrowNullPointerException(state, "monitor object");
+    *ok = false;
+    return Value{};
+  }
+  MonitorExitImpl(state, reinterpret_cast<ObjHeader*>(object));
+  return Value{};
+}
+
+Value VmMonitorWait(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* object = ThreadArg(args, n, 0);
+  if (object == nullptr || n < 3) {
+    ThrowNullPointerException(state, "monitor object");
+    *ok = false;
+    return Value{};
+  }
+  return ObjWait(state, object, args + 1, 2, ok);
+}
+
+Value VmMonitorNotify(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* object = ThreadArg(args, n, 0);
+  if (object == nullptr) {
+    ThrowNullPointerException(state, "monitor object");
+    *ok = false;
+    return Value{};
+  }
+  return ObjNotify(state, object, nullptr, 0, ok);
+}
+
+Value VmMonitorNotifyAll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* object = ThreadArg(args, n, 0);
+  if (object == nullptr) {
+    ThrowNullPointerException(state, "monitor object");
+    *ok = false;
+    return Value{};
+  }
+  return ObjNotifyAll(state, object, nullptr, 0, ok);
+}
+
+Value VmMonitorHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  return ThreadHoldsLock(state, nullptr, args, n, ok);
+}
+
+Value VmPark(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  return UnsafePark(state, nullptr, args, n, ok);
+}
+
+Value VmUnpark(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  return UnsafeUnpark(state, nullptr, args, n, ok);
 }
 
 }  // namespace dexvm::runtime

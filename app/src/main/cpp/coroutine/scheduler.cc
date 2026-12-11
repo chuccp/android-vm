@@ -37,7 +37,7 @@ Scheduler::~Scheduler() {
 
 GuestTask* Scheduler::Spawn(Entry entry, void* arg, Priority priority,
                             size_t stack_bytes) {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   uint64_t id = ++next_task_id_;
   auto task = std::make_unique<GuestTask>(this, id, entry, arg, priority);
   if (!task->InitFiber(stack_bytes)) return nullptr;
@@ -52,7 +52,7 @@ GuestTask* Scheduler::Spawn(Entry entry, void* arg, Priority priority,
 
 void Scheduler::RequestStop() {
   {
-    std::lock_guard<std::mutex> lock(mu_);
+    runtime_lib::VmLockGuard lock(mu_);
     runtime_running_ = false;
   }
   cv_.notify_all();
@@ -63,29 +63,29 @@ GuestTask* Scheduler::CurrentTask() { return tls_current_task_; }
 TimePoint Scheduler::Now() { return std::chrono::steady_clock::now(); }
 
 size_t Scheduler::ReadyCount() const {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   size_t n = 0;
   for (const auto& q : ready_) n += q.size();
   return n;
 }
 
 size_t Scheduler::LiveFiberStacks() const {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   return live_fiber_stacks_;
 }
 
 size_t Scheduler::completed_count() const {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   return completed_count_;
 }
 
 uint64_t Scheduler::switch_count() const {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   return switch_count_;
 }
 
 uint64_t Scheduler::release_count() const {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   return release_count_;
 }
 
@@ -96,12 +96,12 @@ bool Scheduler::Run(std::chrono::milliseconds timeout) {
       timeout >= std::chrono::milliseconds::max() ? TimePoint::max()
                                                   : Now() + timeout;
   {
-    std::lock_guard<std::mutex> lock(mu_);
+    runtime_lib::VmLockGuard lock(mu_);
     runtime_running_ = true;
     carrier_.state = CarrierState::kReady;
   }
 
-  std::unique_lock<std::mutex> lock(mu_);
+  runtime_lib::VmUniqueLock lock(mu_);
   while (runtime_running_) {
     CheckTimersLocked(Now());
     if (AllWorkDoneLocked()) break;
@@ -196,7 +196,7 @@ void Scheduler::ReleaseCarrier(Carrier* carrier) {
 void Scheduler::SwapFromTask(GuestTask* task, SwitchReason reason) {
   CHECK(task == tls_current_task_);
   {
-    std::lock_guard<std::mutex> lock(mu_);
+    runtime_lib::VmLockGuard lock(mu_);
     task->pending_reason_ = reason;
     if (reason != SwitchReason::kPin) {
       // pin 让出（kPin）保持 carrier 绑定（14.7/14.9）；其余让出离开 carrier
@@ -271,7 +271,7 @@ void Scheduler::RegisterTimerLocked(GuestTask* task, TimePoint deadline) {
   CHECK(!task->in_timer_);
   task->in_timer_ = true;
   task->wait_epoch_++;
-  timers_.emplace(deadline, TimerEntry{task, task->wait_epoch_});
+  timers_.Schedule(task->task_id_, deadline, task);
 }
 
 void Scheduler::RemoveWaiterLocked(GuestTask* task) {
@@ -289,7 +289,8 @@ void Scheduler::RemoveWaiterLocked(GuestTask* task) {
     task->in_wait_bucket_ = false;
   }
   if (task->in_timer_) {
-    task->wait_epoch_++;  // 使 timer 堆中残留项失效（惰性删除）
+    timers_.CancelKey(task->task_id_);
+    task->wait_epoch_++;
     task->in_timer_ = false;
   }
 }
@@ -308,14 +309,14 @@ bool Scheduler::WakeLocked(GuestTask* waiter, WaitState expected) {
 }
 
 bool Scheduler::Wake(GuestTask* waiter, WaitState expected) {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   bool woke = WakeLocked(waiter, expected);
   if (woke) cv_.notify_all();
   return woke;
 }
 
 bool Scheduler::WakeAny(GuestTask* waiter) {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   if (waiter->lifecycle_state_ != LifecycleState::kRunnable) return false;
   if (!waiter->in_wait_bucket_ && !waiter->in_timer_) return false;
   // 14.8 wake 流程（不校验 kind）：同一锁内摘除 + 置状态 + ReadyQueue.Push
@@ -328,7 +329,7 @@ bool Scheduler::WakeAny(GuestTask* waiter) {
 }
 
 void Scheduler::WaitUntil(TimePoint deadline) {
-  std::unique_lock<std::mutex> lock(mu_);
+  runtime_lib::VmUniqueLock lock(mu_);
   GuestTask* task = CurrentTaskLocked();
   CHECK(task->native_state_ == NativeState::kNone);  // pin 期间不得睡眠
   while (Now() < deadline) {
@@ -346,16 +347,10 @@ void Scheduler::WaitUntil(TimePoint deadline) {
 }
 
 void Scheduler::CheckTimersLocked(TimePoint now) {
-  while (!timers_.empty() && timers_.begin()->first <= now) {
-    TimerEntry entry = timers_.begin()->second;
-    timers_.erase(timers_.begin());
-    GuestTask* t = entry.task;
-    // 陈旧判定只看 in_timer_ + epoch（RemoveWaiter/RegisterWaiter 均换代）：
-    // 复合等待（WaitGen：kMonitor/kMutex/kJoin + timer）同样按 deadline 唤醒，
-    // 唤醒后由等待方谓词复查区分 notify / timeout / interrupt。
-    if (!t->in_timer_ || t->wait_epoch_ != entry.epoch) {
-      continue;  // 惰性删除的陈旧项
-    }
+  runtime_lib::VmExpiredTimer expired;
+  while (timers_.PopExpired(now, &expired)) {
+    GuestTask* t = static_cast<GuestTask*>(expired.payload);
+    if (t == nullptr || !t->in_timer_) continue;
     // 14.8 wake 流程（deadline 到期）
     RemoveWaiterLocked(t);
     t->wait_state_ = WaitState::kNone;
@@ -385,7 +380,7 @@ void Scheduler::ParkSuspendedLocked(GuestTask* task) {
 // ---- GC safepoint（14.12，M1 协作式）----
 
 void Scheduler::RequestCheckpoint(GuestTask* task) {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   if (task->lifecycle_state_ != LifecycleState::kRunnable) return;
   if (task->gc_state_ != GcState::kRunnable) return;
   // 管理态 RUNNABLE -> 请求停顿；WAITING 任务直接扫 root（14.12），
@@ -394,7 +389,7 @@ void Scheduler::RequestCheckpoint(GuestTask* task) {
 }
 
 void Scheduler::ResumeFromSafepoint(GuestTask* task) {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   CHECK(task->gc_state_ == GcState::kSuspended);
   task->gc_state_ = GcState::kRunnable;
   for (auto it = suspended_.begin(); it != suspended_.end(); ++it) {
@@ -411,7 +406,7 @@ void Scheduler::ResumeFromSafepoint(GuestTask* task) {
 // 任务执行期间 mu_ 不持有（Run 换入前 unlock）——GC 触发点（分配失败的
 // allocator 入口）在任务上下文，本方法可安全加锁。
 void Scheduler::VisitRootRanges(void (*add)(void* base, size_t bytes, void* arg), void* arg) {
-  std::lock_guard<std::mutex> lock(mu_);
+  runtime_lib::VmLockGuard lock(mu_);
   // 调度器换出点寄存器保存区（Run 主循环帧的 callee-saved）
   add(sched_uc_.bytes, sizeof(sched_uc_.bytes), arg);
   for (auto& tp : tasks_) {
@@ -444,7 +439,7 @@ bool Scheduler::AllWorkDoneLocked() const {
   for (const auto& q : ready_) {
     if (!q.empty()) return false;
   }
-  if (!timers_.empty()) return false;
+  if (timers_.Size() != 0) return false;
   if (!suspended_.empty()) return false;
   for (const auto& [kind, v] : waiters_) {
     (void)kind;
@@ -453,12 +448,13 @@ bool Scheduler::AllWorkDoneLocked() const {
   return true;
 }
 
-bool Scheduler::WaitForEventLocked(std::unique_lock<std::mutex>& lock,
+bool Scheduler::WaitForEventLocked(runtime_lib::VmUniqueLock& lock,
                                    TimePoint run_deadline) {
   // 14.7 wait_for_event_or_idle_timeout：空闲时等 wake / timer / 超时
   TimePoint wake_at = run_deadline;
-  if (!timers_.empty() && timers_.begin()->first < wake_at) {
-    wake_at = timers_.begin()->first;
+  TimePoint next_timer;
+  if (timers_.PeekNextDeadline(&next_timer) && next_timer < wake_at) {
+    wake_at = next_timer;
   }
   if (wake_at == TimePoint::max()) {
     cv_.wait(lock);

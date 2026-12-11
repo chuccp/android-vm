@@ -1,5 +1,5 @@
 // VM 内置类工厂（java.lang.Object/String/Class/Throwable 骨架 + 常用异常类
-// + M3 jre-excluded 内建面：System/Runtime/Enum/Thread/ThreadGroup、
+// + M3 jre-excluded 内建面：System/Runtime/Enum、
 // java.lang.reflect 全套、dalvik.system.VMRuntime hidden API 面）
 #pragma once
 

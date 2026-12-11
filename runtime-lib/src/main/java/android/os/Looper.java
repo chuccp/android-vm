@@ -48,7 +48,7 @@ public final class Looper {
         }
         MessageQueue queue = looper.mQueue;
         while (true) {
-            Message message = queue.next();
+            Message message = queue.nextBlocking();
             if (message == null) return;
             Handler target = message.target;
             if (target == null) continue;

@@ -657,16 +657,9 @@ Value CPGetContext(VMState& state, VObject* self, const Value* args, size_t n, b
 
 // =====================================================================
 // M4.3 android.os 消息循环子系统（docs 04 章 14.10 Guest main Looper、
-// 10 章 19.1 Process State；AOSP Looper/Handler/MessageQueue/Message/HandlerThread
-// 公开语义）。消息队列 = 对象字段链（MessageQueue.mMessages -> Message.next，
-// 按 when 升序稳定排序）；消息泵 = 单线程 VM 虚拟时间推进（延迟消息在 pump
-// 时按虚拟时钟出队，不占 OS 线程——coroutine wait/wake 接线后置）。
-//
-// 线程模型（用户确认）：① 执行按单线程 + 协程（当前验收路径）；② Looper 一律
-// 按线程身份 key 化——myLooper/prepare/Handler 默认绑定走 Thread*->Looper*
-// 身份查找（GuestVmState.thread_looper），每个 Looper 独立 MessageQueue（无全局单例队列）；
-// HandlerThread = 新 GuestTask + 自己的 Looper（执行暂由单线程泵驱动）。
-// 动态线程（GuestTask 1:1、Carrier 池扩容）就绪：新线程=新身份键，语义不变。
+// 10 章 19.1 Process State；AOSP Looper/Handler/MessageQueue/Message/
+// HandlerThread 公开语义由 runtime-lib Java 持有）。C++ 只保留线程身份绑定、
+// 时钟和会话泵步进；HandlerThread 的 Looper 建立、阻塞派发和终止均在 Java。
 // =====================================================================
 
 // ---- android.content.Context 设备保护存储面 ----

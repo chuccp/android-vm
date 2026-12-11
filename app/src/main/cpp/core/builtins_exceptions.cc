@@ -640,8 +640,4 @@ Value ThrowablePrintStackTraceWriter(VMState& state, VObject* self, const Value*
   return ThrowablePrintStackTraceStream(state, self, args, n, ok);
 }
 
-// ---- ThreadGroup.uncaughtException（OpenJDK 语义）----
-// 父组递归 → 默认 UEH →（非 ThreadDeath）stderr "Exception in thread \"name\" "
-// + printStackTrace(System.err)（Java 8 形：print 头 + printStackTrace 续行）。
-
 }  // namespace dexvm::runtime

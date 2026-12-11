@@ -24,6 +24,7 @@ add_compile_options($<$<CONFIG:Debug>:-O2>)
 add_compile_definitions(DEXVM_SESSION_IO)
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+find_package(Threads REQUIRED)
 
 add_library(dexvm_model INTERFACE)
 target_include_directories(dexvm_model INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -53,11 +54,17 @@ add_library(dexvm_memory STATIC
   memory/handle_table.cc
 )
 
+add_library(dexvm_runtime_primitives STATIC
+  runtime_lib/timer_queue.cc
+)
+target_link_libraries(dexvm_runtime_primitives PUBLIC Threads::Threads)
+
 add_library(dexvm_coroutine STATIC
   coroutine/scheduler.cc
   coroutine/guest_task.cc
   coroutine/fiber_switch.S
 )
+target_link_libraries(dexvm_coroutine PUBLIC dexvm_runtime_primitives)
 
 add_library(dexvm_hostbridge STATIC
   core/notification_bridge.cc
@@ -78,6 +85,8 @@ add_library(dexvm_runtime STATIC
   core/builtins_string.cc
   core/builtins_system.cc
   core/builtins_thread.cc
+  core/builtins_runtime_primitives.cc
+  core/builtins_vm_view_host.cc
   core/builtins_unsafe.cc
   core/builtins_class_metadata.cc
   core/builtins_reflect.cc
@@ -125,6 +134,7 @@ add_library(dexvm_runtime STATIC
 
 target_link_libraries(dexvm_runtime PRIVATE dexvm_hostbridge)
 target_link_libraries(dexvm_runtime PRIVATE dexvm_model)
+target_link_libraries(dexvm_runtime PRIVATE dexvm_runtime_primitives)
 
 add_library(dexvm_jni STATIC
   native_binding/guest_native_jni_runtime.cc
@@ -227,6 +237,9 @@ target_link_libraries(dexvm_diagnostics
 
 add_library(dexvm SHARED
   contract/host_jni/runtime_contract.cpp
+  contract/host_jni/runtime_backend_jni.cc
+  contract/host_jni/runtime_control_jni.cc
+  contract/host_jni/host_event_bridge_jni.cc
   contract/host_jni/ui_bridge_jni.cc
 )
 
@@ -256,3 +269,38 @@ target_link_libraries(dexvm
 
 # 对 App 只导出 JNI contract symbol（JNIEXPORT 已带 default visibility）
 target_link_options(dexvm PRIVATE -Wl,--exclude-libs,ALL)
+
+option(DEXVM_BUILD_DEVICE_TESTS "Build adb-pushable VM conformance executables" OFF)
+if(DEXVM_BUILD_DEVICE_TESTS)
+  add_executable(dexvm_thread_wait_smoke
+    tests/core/thread_wait_smoke.cc
+    contract/host_jni/runtime_contract.cpp
+    contract/host_jni/runtime_backend_jni.cc
+    contract/host_jni/runtime_control_jni.cc
+    contract/host_jni/host_event_bridge_jni.cc
+    contract/host_jni/ui_bridge_jni.cc
+  )
+  target_link_libraries(dexvm_thread_wait_smoke
+    PRIVATE
+      dexvm_runtime
+      dexvm_runtime_session
+      dexvm_diagnostics
+      dexvm_framework
+      dexvm_bridge
+      dexvm_hostbridge
+      dexvm_jni
+      dexvm_nativevm
+      dexvm_binder
+      dexvm_apk_resources
+      dexvm_classpath
+      dexvm_coroutine
+      dexvm_memory
+      dexvm_dex
+      z
+      EGL
+      GLESv2
+      android
+      log
+      m
+  )
+endif()

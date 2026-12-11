@@ -1,6 +1,6 @@
-// android.os 消息循环面（Looper/Handler/Message/MessageQueue/HandlerThread）
-// + Process/UserHandle + android.system.Os + SystemClock。纯移动自
-// core/framework_builtins.cc（零行为变更；注册仍在 registrar）。
+// android.os 消息循环 VM 后端（VmLooper 身份/时钟/泵步进）+
+// Process/UserHandle + android.system.Os + SystemClock。Looper/Handler/
+// Message/MessageQueue/HandlerThread 的公开状态由 runtime-lib Java 持有。
 
 #include "core/framework_builtins.h"
 
@@ -138,9 +138,6 @@ constexpr uint32_t kLooperThread = 8;
 constexpr uint32_t kHandlerLooper = 0;
 constexpr uint32_t kHandlerQueue = 8;
 constexpr uint32_t kHandlerCallback = 16;
-constexpr uint32_t kHtLooper = 104;  // Thread 实例区 104 字节之后（M4.4 Thread
-                                     // 扩 parkBlocker/ThreadLocalRandom/ACC 槽位）
-constexpr uint32_t kUhHandle = 0;
 
 VObject* MsgNext(VObject* m) {
   return reinterpret_cast<VObject*>(GetRefField(m, kMsgNext));
@@ -1864,120 +1861,6 @@ Value HandlerHasCallbacks(VMState& state, VObject* self, const Value* args, size
     }
   }
   return r;
-}
-
-// ---- android.os.HandlerThread ----
-
-// <init>(String[, priority])：Thread 语义（name/priority 字段），Looper 于 start 就绪。
-Value HTInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  *ok = true;
-  if (n >= 1 && args[0].ref != nullptr) {
-    VField* nf = FindInstanceField(self->klass, "name");
-    if (nf != nullptr) SetRefField(self, nf->offset, args[0].ref);
-  }
-  if (n >= 2) {
-    VField* pf = FindInstanceField(self->klass, "priority");
-    if (pf != nullptr) SetIField(self, pf->offset, args[1].i);
-  } else {
-    VField* pf = FindInstanceField(self->klass, "priority");
-    if (pf != nullptr) SetIField(self, pf->offset, 5);
-  }
-  return Value{};
-}
-
-// start()：HandlerThread = 新 GuestTask + 自己的 Looper（线程身份 = 本
-// HandlerThread 实例；独立 MessageQueue，非全局队列）。动态线程（GuestTask
-// 1:1）就绪；当前单线程模型下执行由消息泵统一驱动（14.10：不占 OS 线程）。
-Value HTStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args;
-  (void)n;
-  *ok = true;
-  VObject* existing = reinterpret_cast<VObject*>(GetRefField(self, kHtLooper));
-  if (existing != nullptr) return Value{};  // 幂等
-  VObject* looper = AllocLooper(state, self);
-  if (looper == nullptr) {
-    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "HandlerThread.start alloc failed");
-    *ok = false;
-    return Value{};
-  }
-  SetRefField(self, kHtLooper, reinterpret_cast<ObjHeader*>(looper));
-  return Value{};
-}
-
-Value HTGetLooper(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  r.ref = GetRefField(self, kHtLooper);
-  return r;
-}
-
-Value HTQuit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  r.i = 0;
-  VObject* looper = reinterpret_cast<VObject*>(GetRefField(self, kHtLooper));
-  if (looper != nullptr) {
-    VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
-    if (q != nullptr) {
-      QueueQuit(state, q, /*safe=*/false);
-      r.i = 1;
-    }
-  }
-  return r;
-}
-
-Value HTQuitSafely(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  r.i = 0;
-  VObject* looper = reinterpret_cast<VObject*>(GetRefField(self, kHtLooper));
-  if (looper != nullptr) {
-    VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
-    if (q != nullptr) {
-      QueueQuit(state, q, /*safe=*/true);
-      r.i = 1;
-    }
-  }
-  return r;
-}
-
-// run()：Looper.prepare + loop（AOSP HandlerThread.run；单线程 VM 下显式调用才执行）
-Value HTRun(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args;
-  (void)n;
-  *ok = true;
-  if (GetRefField(self, kHtLooper) == nullptr) {
-    VObject* looper = AllocLooper(state, self);
-    if (looper == nullptr) {
-      state.ThrowNew("Ljava/lang/OutOfMemoryError;", "HandlerThread.run alloc failed");
-      *ok = false;
-      return Value{};
-    }
-    SetRefField(self, kHtLooper, reinterpret_cast<ObjHeader*>(looper));
-  }
-  VObject* looper = reinterpret_cast<VObject*>(GetRefField(self, kHtLooper));
-  VObject* q = reinterpret_cast<VObject*>(GetRefField(looper, kLooperQueue));
-  while (true) {
-    VObject* msg = QueueNext(state, q, ok);
-    if (!*ok) return Value{};
-    if (msg == nullptr) break;
-    VObject* target = reinterpret_cast<VObject*>(GetRefField(msg, kMsgTarget));
-    if (target == nullptr) continue;
-    if (!DispatchMessage(state, target, msg)) {
-      *ok = false;
-      return Value{};
-    }
-  }
-  return Value{};
 }
 
 // ---- android.os.Process / UserHandle ----

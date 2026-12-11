@@ -15,6 +15,8 @@
 #include <unistd.h>        // access/unlink（设备验证探针 marker）
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cctype>
 #include <cstdio>
@@ -27,6 +29,7 @@
 #include <mutex>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <unordered_map>
 #include <utility>
@@ -35,14 +38,9 @@
 #include <zlib.h>
 #if defined(__ANDROID__)
 #include <android/log.h>
-
-#include <atomic>
-#include <chrono>
-#include <thread>
 #endif
 
 #include "bridge/bridge.h"
-#include "bridge/ui_bridge_input.h"
 #include "bridge/ui_bridge_protocol.h"
 #include "core/boot_network.h"
 #include "core/builtins.h"
@@ -58,13 +56,16 @@
 #include "core/builtins_api/thread.h"
 #include "core/builtins_api/tls_bridge.h"
 #include "core/builtins_api/unsafe.h"
-#include "core/font_worker.h"
 #include "core/host_java.h"
 #include "core/class_linker.h"
 #include "core/framework_api/misc.h"
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/gc.h"
+#include "core/host_view_seams.h"
+#include "contract/host_jni/host_event_bridge_jni.h"
+#include "contract/host_jni/runtime_backend_jni.h"
+#include "contract/host_jni/runtime_control_jni.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
 #include "core/notification_bridge.h"
@@ -72,15 +73,12 @@
 #include "core/ui_host_bridge.h"
 #include "core/popup_bridge.h"
 #include "core/sensor_bridge.h"
-#include "core/skia_path_worker.h"
-#include "core/tls_bridge.h"
 #include "dex/dex_file.h"
 #include "diagnostics/device_exam/device_exam_api.h"
 #include "diagnostics/progress_log.h"
 #include "framework/lifecycle_driver.h"
 #include "framework/render.h"
 #include "guest_jni/jni_env.h"
-#include "hostbridge/host_values.h"
 #include "native_binding/native_manager.h"
 #include "memory/heap.h"
 #include "classpath/loader_registry.h"
@@ -88,7 +86,6 @@
 #include "runtime_session/guest_window.h"
 #include "runtime_session/guest_session.h"
 #include "runtime_session/app_process_manager.h"
-#include "runtime_session/presentation_state.h"
 #include "runtime_session/runtime_context.h"
 #include "runtime_session/session_state.h"
 
@@ -146,6 +143,7 @@ std::unordered_map<dexvm::runtime::VObject*, int64_t> g_guest_host_views;
 std::unordered_map<int64_t, dexvm::runtime::VObject*> g_host_handle_guest_objects;
 std::mutex g_guest_host_views_mu;
 jclass g_host_bridge_class = nullptr;
+jclass g_host_object_bridge_class = nullptr;
 
 std::string HostClassSourceSnapshot() {
   std::lock_guard<std::mutex> lock(g_host_class_mu);
@@ -207,6 +205,26 @@ bool HostBridgeClass(JNIEnv* env, jclass* out) {
   *out = klass;
   return true;
 }
+
+bool HostObjectBridgeClass(JNIEnv* env, jclass* out) {
+  if (g_host_object_bridge_class != nullptr) {
+    jclass cached = static_cast<jclass>(
+        env->functions->NewLocalRef(env, g_host_object_bridge_class));
+    if (cached != nullptr) {
+      *out = cached;
+      return true;
+    }
+  }
+  jclass klass = env->functions->FindClass(
+      env, "com/dexvm/host/platform/HostObjectBridge");
+  if (klass == nullptr) {
+    env->functions->ExceptionClear(env);
+    return false;
+  }
+  *out = klass;
+  return true;
+}
+
 
 bool HostCreateView(const std::string& guest_name, int64_t* handle,
                     std::string* error) {
@@ -358,7 +376,7 @@ bool HostResolveScannedClasses(const std::string& class_names,
   }
   JNIEnv* env = host.env;
   jclass klass = env->functions->FindClass(
-      env, "com/dexvm/host/bridge/HostClassResolver");
+      env, "com/dexvm/host/platform/HostClassResolver");
   if (klass == nullptr) {
     env->functions->ExceptionClear(env);
     *error = "HostClassResolver class not found";
@@ -409,7 +427,7 @@ bool HostDescribeScannedClasses(const std::string& class_names,
   }
   JNIEnv* env = host.env;
   jclass klass = env->functions->FindClass(
-      env, "com/dexvm/host/bridge/HostClassResolver");
+      env, "com/dexvm/host/platform/HostClassResolver");
   if (klass == nullptr) {
     env->functions->ExceptionClear(env);
     *error = "HostClassResolver class not found";
@@ -461,7 +479,7 @@ bool HostClassResolverStringCall(const char* method_name,
   }
   JNIEnv* env = host.env;
   jclass klass = env->functions->FindClass(
-      env, "com/dexvm/host/bridge/HostClassResolver");
+      env, "com/dexvm/host/platform/HostClassResolver");
   if (klass == nullptr) {
     env->functions->ExceptionClear(env);
     *error = "HostClassResolver class not found";
@@ -531,7 +549,7 @@ bool HostDescribeScannedMethods(const std::string& references,
   }
   JNIEnv* env = host.env;
   jclass klass = env->functions->FindClass(
-      env, "com/dexvm/host/bridge/HostClassResolver");
+      env, "com/dexvm/host/platform/HostClassResolver");
   if (klass == nullptr) {
     env->functions->ExceptionClear(env);
     *error = "HostClassResolver class not found";
@@ -582,7 +600,7 @@ bool HostDescribeScannedFields(const std::string& references,
   }
   JNIEnv* env = host.env;
   jclass klass = env->functions->FindClass(
-      env, "com/dexvm/host/bridge/HostClassResolver");
+      env, "com/dexvm/host/platform/HostClassResolver");
   if (klass == nullptr) {
     env->functions->ExceptionClear(env);
     *error = "HostClassResolver class not found";
@@ -1053,8 +1071,8 @@ bool HostCreateObjectOnHostThread(const std::string& class_name,
   }
   JNIEnv* env = host.env;
   jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostViewBridge class not found";
+  if (!HostObjectBridgeClass(env, &klass)) {
+    *error = "HostObjectBridge class not found";
     return false;
   }
   jmethodID method = env->functions->GetStaticMethodID(
@@ -1183,8 +1201,8 @@ bool HostInvokeObjectOnHostThread(
   }
   JNIEnv* env = host.env;
   jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostViewBridge class not found";
+  if (!HostObjectBridgeClass(env, &klass)) {
+    *error = "HostObjectBridge class not found";
     return false;
   }
   jmethodID method = env->functions->GetStaticMethodID(
@@ -1250,8 +1268,8 @@ bool HostInvokeStaticObjectOnHostThread(
   }
   JNIEnv* env = host.env;
   jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostViewBridge class not found";
+  if (!HostObjectBridgeClass(env, &klass)) {
+    *error = "HostObjectBridge class not found";
     return false;
   }
   jmethodID method = env->functions->GetStaticMethodID(
@@ -1315,8 +1333,8 @@ bool HostGetStaticFieldOnHostThread(
   }
   JNIEnv* env = host.env;
   jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostUiBridge class not found";
+  if (!HostObjectBridgeClass(env, &klass)) {
+    *error = "HostObjectBridge class not found";
     return false;
   }
   jmethodID method = env->functions->GetStaticMethodID(
@@ -1368,8 +1386,8 @@ bool HostSetStaticFieldOnHostThread(
   }
   JNIEnv* env = host.env;
   jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostUiBridge class not found";
+  if (!HostObjectBridgeClass(env, &klass)) {
+    *error = "HostObjectBridge class not found";
     return false;
   }
   jmethodID method = env->functions->GetStaticMethodID(
@@ -1421,8 +1439,8 @@ bool HostGetObjectFieldOnHostThread(
   }
   JNIEnv* env = host.env;
   jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostUiBridge class not found";
+  if (!HostObjectBridgeClass(env, &klass)) {
+    *error = "HostObjectBridge class not found";
     return false;
   }
   jmethodID method = env->functions->GetStaticMethodID(
@@ -1475,8 +1493,8 @@ bool HostSetObjectFieldOnHostThread(
   }
   JNIEnv* env = host.env;
   jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostUiBridge class not found";
+  if (!HostObjectBridgeClass(env, &klass)) {
+    *error = "HostObjectBridge class not found";
     return false;
   }
   jmethodID method = env->functions->GetStaticMethodID(
@@ -1965,6 +1983,28 @@ bool DecodeBridgeResult(dexvm::runtime::VMState& state,
 
 std::string BridgeClassName(const std::string& descriptor);
 
+void ThrowBridgeCallError(dexvm::runtime::VMState& state,
+                          const std::string& error) {
+  const size_t separator = error.find(':');
+  const std::string class_name =
+      separator == std::string::npos ? "" : error.substr(0, separator);
+  const std::string message =
+      separator == std::string::npos ? error : error.substr(separator + 1);
+  if (class_name.rfind("java.", 0) == 0) {
+    if (class_name == "java.lang.InterruptedException") {
+      (void)dexvm::runtime::VmTakeCurrentInterrupted();
+    }
+    std::string descriptor = "L" + class_name + ";";
+    std::replace(descriptor.begin() + 1, descriptor.end() - 1, '.', '/');
+    if (state.linker != nullptr &&
+        state.linker->FindClass(descriptor) != nullptr) {
+      state.ThrowNew(descriptor, message);
+      return;
+    }
+  }
+  state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+}
+
 bool HostBridgeFieldAccess(
     dexvm::runtime::VMState& state, dexvm::runtime::VObject* receiver,
     dexvm::runtime::VField* field, bool is_get,
@@ -2022,7 +2062,7 @@ bool HostBridgeFieldAccess(
     }
   }
   if (!host_ok) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+    ThrowBridgeCallError(state, error);
     return false;
   }
   if (is_get && !DecodeBridgeResult(
@@ -2298,7 +2338,7 @@ dexvm::runtime::Value HostBridgeMethodDefault(
       }
     }
     if (!host_ok) {
-      state.ThrowNew("Ljava/lang/IllegalStateException;", error);
+      ThrowBridgeCallError(state, error);
       *ok = false;
       return {};
     }
@@ -2329,6 +2369,11 @@ dexvm::runtime::VClass* HostBridgeResolveClass(
   using dexvm::runtime::ClassStatus;
   using dexvm::runtime::VClass;
   using dexvm::runtime::VField;
+  // Concurrency semantics are VM-owned. Native OS primitives are exposed via
+  // Vm* seams; java.util.concurrent classes must never execute on host ART.
+  if (descriptor.rfind("Ljava/util/concurrent/", 0) == 0) {
+    return nullptr;
+  }
   {
     bool known = false;
     {
@@ -2673,53 +2718,6 @@ void HostReleaseView(int64_t handle) {
   env->functions->DeleteLocalRef(env, klass);
 }
 
-dexvm::runtime::Value HostViewBridgeCreate(
-    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
-    const dexvm::runtime::Value* args, size_t n, bool* ok) {
-  *ok = false;
-  if (n < 1 || args[0].ref == nullptr) return {};
-  std::string name = static_cast<dexvm::runtime::VString*>(args[0].ref)
-                         ->ToModifiedUtf8();
-  int64_t handle = 0;
-  std::string error;
-  if (!HostCreateView(name, &handle, &error)) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
-    return {};
-  }
-  *ok = true;
-  dexvm::runtime::Value result;
-  result.l = handle;
-  return result;
-}
-
-dexvm::runtime::Value HostViewBridgeSetText(
-    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
-    const dexvm::runtime::Value* args, size_t n, bool* ok) {
-  *ok = false;
-  if (n < 2 || args[1].ref == nullptr) return {};
-  std::string text = static_cast<dexvm::runtime::VString*>(args[1].ref)
-                         ->ToModifiedUtf8();
-  std::string result;
-  std::string error;
-  if (!HostInvokeText(args[0].l, text, &result, &error)) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
-    return {};
-  }
-  std::u16string utf16(result.begin(), result.end());
-  dexvm::runtime::Value value;
-  value.ref = state.linker->AllocString(utf16);
-  *ok = value.ref != nullptr;
-  return value;
-}
-
-dexvm::runtime::Value HostViewBridgeRelease(
-    dexvm::runtime::VMState&, dexvm::runtime::VObject*,
-    const dexvm::runtime::Value* args, size_t n, bool* ok) {
-  if (n >= 1) HostReleaseView(args[0].l);
-  *ok = true;
-  return {};
-}
-
 dexvm::runtime::Value VmHostViewBindButton(
     dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
     const dexvm::runtime::Value* args, size_t n, bool* ok) {
@@ -2932,56 +2930,6 @@ void AddHostBridgeMethod(dexvm::runtime::VClass* klass, const char* name,
   klass->direct_methods.push_back(std::move(method));
 }
 
-dexvm::runtime::VClass* RegisterHostViewBridgeClass(
-    dexvm::runtime::ClassLinker* linker) {
-  using namespace dexvm::runtime;
-  VClass* object = linker->FindClass("Ljava/lang/Object;");
-  VClass* class_class = linker->FindClass("Ljava/lang/Class;");
-  if (object == nullptr || class_class == nullptr) return nullptr;
-  void* memory = linker->heap()->Alloc(sizeof(VClass));
-  if (memory == nullptr) return nullptr;
-  VClass* klass = new (memory) VClass();
-  klass->descriptor = "Landroid/view/VmHostViewReflect;";
-  klass->super_class = object;
-  klass->klass = class_class;
-  klass->status = ClassStatus::kInitialized;
-  klass->object_size = sizeof(ObjHeader);
-  AddHostBridgeMethod(klass, "create", {"Ljava/lang/String;"}, "J",
-                      HostViewBridgeCreate);
-  AddHostBridgeMethod(klass, "setText", {"J", "Ljava/lang/String;"},
-                      "Ljava/lang/String;", HostViewBridgeSetText);
-  AddHostBridgeMethod(klass, "release", {"J"}, "V", HostViewBridgeRelease);
-  linker->RegisterBuiltinClass(klass);
-  return klass;
-}
-
-dexvm::runtime::VClass* RegisterVmHostViewNarrowClass(
-    dexvm::runtime::ClassLinker* linker) {
-  using namespace dexvm::runtime;
-  VClass* object = linker->FindClass("Ljava/lang/Object;");
-  VClass* class_class = linker->FindClass("Ljava/lang/Class;");
-  if (object == nullptr || class_class == nullptr) return nullptr;
-  void* memory = linker->heap()->Alloc(sizeof(VClass));
-  if (memory == nullptr) return nullptr;
-  VClass* klass = new (memory) VClass();
-  klass->descriptor = "Landroid/view/VmHostView;";
-  klass->super_class = object;
-  klass->klass = class_class;
-  klass->status = ClassStatus::kInitialized;
-  klass->object_size = sizeof(ObjHeader);
-  AddHostBridgeMethod(klass, "bind", {"Landroid/view/View;"}, "V",
-                      VmHostViewBindButton);
-  AddHostBridgeMethod(klass, "setText",
-                      {"Landroid/view/View;", "Ljava/lang/CharSequence;"},
-                      "V", VmHostViewSetText);
-  AddHostBridgeMethod(klass, "getText", {"Landroid/view/View;"},
-                      "Ljava/lang/CharSequence;", VmHostViewGetText);
-  AddHostBridgeMethod(klass, "release", {"Landroid/view/View;"}, "V",
-                      VmHostViewRelease);
-  linker->RegisterBuiltinClass(klass);
-  return klass;
-}
-
 dexvm::runtime::VClass* RegisterHostActivityBridgeClass(
     dexvm::runtime::ClassLinker* linker) {
   using namespace dexvm::runtime;
@@ -3039,288 +2987,7 @@ void AttachProgressObserver(dexvm::framework::LifecycleDriver& driver) {
   });
 }
 
-jstring NativeVmVersion(JNIEnv* env, jclass) {
-  return env->functions->NewStringUTF(env, "dexvm-m1");
-}
-
-jlong NativeSkiaPathNextRequest(JNIEnv*, jclass) {
-  return static_cast<jlong>(dexvm::runtime::HostSkiaPathNextRequest());
-}
-
-jbyteArray NativeSkiaPathRequest(JNIEnv* env, jclass, jlong id) {
-  std::vector<uint8_t> request =
-      dexvm::runtime::HostSkiaPathRequestBytes(static_cast<uint64_t>(id));
-  if (request.empty()) return nullptr;
-  jbyteArray array = env->functions->NewByteArray(env, static_cast<jsize>(request.size()));
-  if (array == nullptr) return nullptr;
-  env->functions->SetByteArrayRegion(
-      env, array, 0, static_cast<jsize>(request.size()),
-      reinterpret_cast<const jbyte*>(request.data()));
-  return array;
-}
-
-void NativeSkiaPathComplete(JNIEnv* env, jclass, jlong id, jbyteArray response) {
-  std::vector<uint8_t> bytes;
-  if (response != nullptr) {
-    const jsize length = env->functions->GetArrayLength(env, response);
-    if (length > 0) {
-      bytes.resize(static_cast<size_t>(length));
-      env->functions->GetByteArrayRegion(env, response, 0, length,
-                                         reinterpret_cast<jbyte*>(bytes.data()));
-    }
-  }
-  dexvm::runtime::HostSkiaPathComplete(static_cast<uint64_t>(id), bytes);
-}
-
-// 运行中进度日志快照（UI 轮询；guest/考卷线程写入，互斥保护）
-// 宿主桥接值面：宿主 Java 推入系统服务真值（k=v 行编码）-> Host.get 读取
-void NativeSetHostValues(JNIEnv* env, jclass, jstring encoded) {
-  if (encoded == nullptr) return;
-  const char* text = env->functions->GetStringUTFChars(env, encoded, nullptr);
-  if (text == nullptr) return;
-  dexvm::hostbridge::ClearHostValues();
-  std::string all(text);
-  size_t start = 0;
-  while (start <= all.size()) {
-    size_t nl = all.find('\n', start);
-    std::string line = all.substr(start, nl == std::string::npos ? std::string::npos
-                                                                 : nl - start);
-    size_t eq = line.find('=');
-    if (eq != std::string::npos) {
-      dexvm::hostbridge::SetHostValue(line.substr(0, eq), line.substr(eq + 1));
-    }
-    if (nl == std::string::npos) break;
-    start = nl + 1;
-  }
-  env->functions->ReleaseStringUTFChars(env, encoded, text);
-}
-
-// 宿主传感器桥：SensorBridge.java 推入传感器描述表与实时事件。
-// 仅入 VM 侧互斥队列（不触 guest 堆——宿主回调线程安全）。
-void NativeSensorSetList(JNIEnv* env, jclass, jstring encoded) {
-  if (encoded == nullptr) return;
-  const char* text = env->functions->GetStringUTFChars(env, encoded, nullptr);
-  if (text == nullptr) return;
-  dexvm::runtime::SetHostSensorList(std::string(text));
-  env->functions->ReleaseStringUTFChars(env, encoded, text);
-}
-
-void NativeSensorPush(JNIEnv* env, jclass, jint type, jfloatArray values, jlong timestamp) {
-  float buf[16] = {};
-  jsize len = 0;
-  if (values != nullptr) {
-    len = env->functions->GetArrayLength(env, values);
-    if (len > static_cast<jsize>(sizeof(buf) / sizeof(buf[0]))) {
-      len = static_cast<jsize>(sizeof(buf) / sizeof(buf[0]));
-    }
-    if (len > 0) {
-      env->functions->GetFloatArrayRegion(env, values, 0, len, buf);
-    }
-  }
-  dexvm::runtime::PushHostSensorEvent(static_cast<int32_t>(type), buf,
-                                      static_cast<int32_t>(len),
-                                      static_cast<int64_t>(timestamp));
-}
-
-// 宿主通知桥：NotificationBridge.java 分发线程阻塞取一条请求（200ms 超时返 null）。
-jbyteArray NativeNotificationTake(JNIEnv* env, jclass) {
-  dexvm::runtime::HostNotificationRequest req;
-  if (!dexvm::runtime::TakeHostNotificationRequest(&req, 200)) return nullptr;
-  std::string bytes = dexvm::runtime::EncodeHostNotificationRequest(req);
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(bytes.size()));
-  if (arr != nullptr) {
-    env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(bytes.size()),
-                                       reinterpret_cast<const jbyte*>(bytes.data()));
-  }
-  return arr;
-}
-
-// 宿主 Toast 桥：ToastBridge.java 分发线程阻塞取一条请求（200ms 超时返 null）。
-jbyteArray NativeToastTake(JNIEnv* env, jclass) {
-  dexvm::runtime::HostToastRequest req;
-  if (!dexvm::runtime::TakeHostToastRequest(&req, 200)) return nullptr;
-  std::string bytes = dexvm::runtime::EncodeHostToastRequest(req);
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(bytes.size()));
-  if (arr != nullptr) {
-    env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(bytes.size()),
-                                       reinterpret_cast<const jbyte*>(bytes.data()));
-  }
-  return arr;
-}
-
-jbyteArray NativeUiTake(JNIEnv* env, jclass) {
-  dexvm::runtime::HostUiRequest req;
-  if (!dexvm::runtime::TakeHostUiRequest(&req, 200)) return nullptr;
-  std::string bytes = dexvm::runtime::EncodeHostUiRequest(req);
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(bytes.size()));
-  if (arr != nullptr) {
-    env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(bytes.size()),
-                                       reinterpret_cast<const jbyte*>(bytes.data()));
-  }
-  return arr;
-}
-
-void NativeUiApplied(JNIEnv*, jclass, jint kind, jboolean) {
-  dexvm::runtime::NoteHostUiApplied(
-      static_cast<dexvm::runtime::HostUiRequestKind>(kind), true);
-}
-
 dexvm::session::SessionState& ActiveAppSessionState();
-
-void NativeDispatchTouch(JNIEnv* env, jclass, jint action, jint pointer_count,
-                         jlong down_time, jlong event_time, jfloatArray xs,
-                         jfloatArray ys, jintArray pointer_ids, jint meta_state,
-                         jint source, jint flags) {
-  if (pointer_count <= 0 || pointer_count > 16 || xs == nullptr || ys == nullptr ||
-      pointer_ids == nullptr) {
-    return;
-  }
-  int32_t count = pointer_count;
-  if (env->functions->GetArrayLength(env, xs) < count ||
-      env->functions->GetArrayLength(env, ys) < count ||
-      env->functions->GetArrayLength(env, pointer_ids) < count) {
-    return;
-  }
-  dexvm::session::TouchEvent event;
-  event.action = action;
-  event.pointer_count = count;
-  event.down_time = down_time;
-  event.event_time = event_time;
-  event.meta_state = meta_state;
-  event.source = source;
-  event.flags = flags;
-  env->functions->GetFloatArrayRegion(env, xs, 0, count, event.xs);
-  env->functions->GetFloatArrayRegion(env, ys, 0, count, event.ys);
-  env->functions->GetIntArrayRegion(env, pointer_ids, 0, count, event.pointer_ids);
-  dexvm::session::SessionState& session = ActiveAppSessionState();
-  void* waiter = nullptr;
-  {
-    std::lock_guard<std::mutex> lk(session.mu);
-    if (!session.active) return;
-    if (session.touch_events.size() >= 512) session.touch_events.pop_front();
-    session.touch_events.push_back(event);
-    waiter = session.waiting_task;
-  }
-  if (waiter != nullptr) {
-    if (const dexvm::runtime::GuestSchedOps* sched =
-            dexvm::runtime::GuestSched();
-        sched != nullptr && sched->wake != nullptr) {
-      sched->wake(waiter, 0);
-    }
-  }
-}
-
-jintArray NativeTakeOverscroll(JNIEnv* env, jclass) {
-  uint32_t object_id = 0;
-  int32_t x = 0;
-  int32_t y = 0;
-  if (!dexvm::bridge::TakeGuestOverscroll(&object_id, &x, &y)) return nullptr;
-  jint values[3] = {static_cast<jint>(object_id), static_cast<jint>(x),
-                    static_cast<jint>(y)};
-  jintArray result = env->functions->NewIntArray(env, 3);
-  if (result != nullptr) {
-    env->functions->SetIntArrayRegion(env, result, 0, 3, values);
-  }
-  return result;
-}
-
-void NativeDispatchKeyEvent(JNIEnv*, jclass, jint action, jint key_code,
-                            jint repeat_count, jlong down_time, jlong event_time,
-                            jint meta_state, jint device_id, jint scan_code,
-                            jint source, jint flags) {
-  dexvm::session::SessionState& session = ActiveAppSessionState();
-  std::lock_guard<std::mutex> lk(session.mu);
-  if (!session.active) return;
-  dexvm::session::GuestKeyEvent event;
-  event.action = action;
-  event.key_code = key_code;
-  event.repeat_count = repeat_count;
-  event.down_time = down_time;
-  event.event_time = event_time;
-  event.meta_state = meta_state;
-  event.device_id = device_id;
-  event.scan_code = scan_code;
-  event.source = source;
-  event.flags = flags;
-  if (session.key_events.size() >= 256) session.key_events.pop_front();
-  session.key_events.push_back(event);
-}
-
-void NativeDispatchGenericMotion(JNIEnv* env, jclass, jint action, jlong down_time,
-                                 jlong event_time, jfloatArray axes,
-                                 jint meta_state, jint source, jint flags) {
-  if (axes == nullptr || env->functions->GetArrayLength(env, axes) < 64) return;
-  dexvm::session::SessionState& session = ActiveAppSessionState();
-  std::lock_guard<std::mutex> lk(session.mu);
-  if (!session.active) return;
-  dexvm::session::GenericMotionEvent event;
-  event.action = action;
-  event.down_time = down_time;
-  event.event_time = event_time;
-  event.meta_state = meta_state;
-  event.source = source;
-  event.flags = flags;
-  env->functions->GetFloatArrayRegion(env, axes, 0, 64, event.axes);
-  if (session.generic_motion_events.size() >= 128) {
-    session.generic_motion_events.pop_front();
-  }
-  session.generic_motion_events.push_back(event);
-}
-
-void NativeDispatchImeText(JNIEnv* env, jclass, jint object_id, jstring text,
-                           jint selection_start, jint selection_end, jint event_kind) {
-  if (object_id == 0 || text == nullptr) return;
-  const char* utf = env->functions->GetStringUTFChars(env, text, nullptr);
-  if (utf == nullptr) return;
-  std::string value(utf);
-  env->functions->ReleaseStringUTFChars(env, text, utf);
-  dexvm::session::SessionState& session = ActiveAppSessionState();
-  std::lock_guard<std::mutex> lk(session.mu);
-  if (!session.active) return;
-  session.pending_text_object = static_cast<uint32_t>(object_id);
-  session.pending_text = std::move(value);
-  session.pending_text_selection_start = selection_start;
-  session.pending_text_selection_end = selection_end;
-  session.pending_text_kind = event_kind;
-}
-
-void NativeDispatchImeAction(JNIEnv*, jclass, jint object_id, jint action_id) {
-  if (object_id == 0) return;
-  dexvm::session::SessionState& session = ActiveAppSessionState();
-  std::lock_guard<std::mutex> lk(session.mu);
-  if (!session.active) return;
-  session.pending_ime_action_object = static_cast<uint32_t>(object_id);
-  session.pending_ime_action = action_id;
-}
-
-void NativeRequestUiSnapshot(JNIEnv*, jclass) {
-  dexvm::session::SessionState& session = ActiveAppSessionState();
-  std::lock_guard<std::mutex> lk(session.mu);
-  if (session.active) session.reset_ui_requested = true;
-}
-
-// 宿主弹层桥：PopupMenuBridge.java 分发线程阻塞取一条请求（200ms 超时返 null）。
-jbyteArray NativePopupTake(JNIEnv* env, jclass) {
-  dexvm::runtime::HostPopupRequest req;
-  if (!dexvm::runtime::TakeHostPopupRequest(&req, 200)) return nullptr;
-  std::string bytes = dexvm::runtime::EncodeHostPopupRequest(req);
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(bytes.size()));
-  if (arr != nullptr) {
-    env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(bytes.size()),
-                                       reinterpret_cast<const jbyte*>(bytes.data()));
-  }
-  return arr;
-}
-
-jstring NativeGetRunProgress(JNIEnv* env, jclass) {
-  std::string snapshot = ProgressSnapshot();
-  return env->functions->NewStringUTF(env, snapshot.c_str());
-}
-
-void NativeClearRunProgress(JNIEnv* env, jclass) {
-  (void)env;
-  ProgressClear();
-}
 
 using ApkSessionState = dexvm::session::SessionState;
 ApkSessionState& g_fallback_session_state = dexvm::session::CurrentSessionState();
@@ -3389,10 +3056,13 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     if (bridge_only) {
       dexvm::runtime::RegisterBridgeOnlySeams(&linker);
       dexvm::framework::RegisterRenderCanvasBootstrap(&linker);
-      linker.SetBridgeClassResolver(&HostBridgeResolveClass);
     } else {
       dexvm::runtime::RegisterFrameworkBuiltins(&linker);
     }
+    // Host reflection is a general fallback in both bridge and normal runtime
+    // modes. Guest-specific Thread/Looper owners are already found in boot DEX
+    // before this fallback, while ordinary JDK/SDK classes resolve to host.
+    linker.SetBridgeClassResolver(&HostBridgeResolveClass);
     dexvm::runtime::VMState state;
     auto app_process = dexvm::session::CurrentAppProcess();
     if (app_process != nullptr) {
@@ -3777,179 +3447,6 @@ void NativeSetAppProcessWindowSize(JNIEnv*, jclass, jint id, jint width, jint he
   }
 }
 
-jbyteArray NativePollAppProcessFrames(JNIEnv* env, jclass, jint id) {
-  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
-  if (process == nullptr) return nullptr;
-  std::deque<std::vector<uint8_t>> frames;
-  {
-    std::lock_guard<std::mutex> lk(process->session.mu);
-    if (process->session.frames.empty()) return nullptr;
-    frames.swap(process->session.frames);
-  }
-  size_t total = 4;
-  for (const auto& f : frames) total += 4 + f.size();
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(total));
-  if (arr == nullptr) return nullptr;
-  std::vector<uint8_t> blob(total);
-  size_t off = 0;
-  auto put_u32 = [&](uint32_t v) {
-    blob[off++] = static_cast<uint8_t>(v);
-    blob[off++] = static_cast<uint8_t>(v >> 8);
-    blob[off++] = static_cast<uint8_t>(v >> 16);
-    blob[off++] = static_cast<uint8_t>(v >> 24);
-  };
-  put_u32(static_cast<uint32_t>(frames.size()));
-  for (const auto& f : frames) {
-    put_u32(static_cast<uint32_t>(f.size()));
-    std::memcpy(blob.data() + off, f.data(), f.size());
-    off += f.size();
-  }
-  env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(blob.size()),
-                                     reinterpret_cast<const jbyte*>(blob.data()));
-  return arr;
-}
-
-// ---- 常驻会话 JNI 通道（宿主轮询拉帧/点击/停止）----
-jbyteArray NativeSessionPollFrames(JNIEnv* env, jclass) {
-  std::deque<std::vector<uint8_t>> frames;
-  {
-    std::lock_guard<std::mutex> lk(g_session_state.mu);
-    if (g_session_state.frames.empty()) return nullptr;
-    frames.swap(g_session_state.frames);
-  }
-  size_t total = 4;
-  for (const auto& f : frames) total += 4 + f.size();
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(total));
-  if (arr == nullptr) return nullptr;
-  std::vector<uint8_t> blob(total);
-  size_t off = 0;
-  auto put_u32 = [&](uint32_t v) {
-    blob[off++] = static_cast<uint8_t>(v);
-    blob[off++] = static_cast<uint8_t>(v >> 8);
-    blob[off++] = static_cast<uint8_t>(v >> 16);
-    blob[off++] = static_cast<uint8_t>(v >> 24);
-  };
-  put_u32(static_cast<uint32_t>(frames.size()));
-  for (const auto& f : frames) {
-    put_u32(static_cast<uint32_t>(f.size()));
-    std::memcpy(blob.data() + off, f.data(), f.size());
-    off += f.size();
-  }
-  env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(blob.size()),
-                                     reinterpret_cast<const jbyte*>(blob.data()));
-  return arr;
-}
-
-// ---- 宿主字体 worker 通道（com.dexvm.host.FontBridge；Java->native 方向）----
-jlong NativeFontNextRequest(JNIEnv*, jclass) {
-  return static_cast<jlong>(dexvm::runtime::HostFontNextRequest());
-}
-
-jint NativeFontOp(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontOp(static_cast<uint64_t>(id));
-}
-
-jint NativeFontStyle(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontStyle(static_cast<uint64_t>(id));
-}
-
-jfloat NativeFontSize(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontSize(static_cast<uint64_t>(id));
-}
-
-jlong NativeFontBase(JNIEnv*, jclass, jlong id) {
-  return static_cast<jlong>(dexvm::runtime::HostFontBase(static_cast<uint64_t>(id)));
-}
-
-jstring NativeFontString(JNIEnv* env, jclass, jlong id) {
-  std::string s = dexvm::runtime::HostFontString(static_cast<uint64_t>(id));
-  return env->functions->NewStringUTF(env, s.c_str());
-}
-
-jstring NativeFontText(JNIEnv* env, jclass, jlong id) {
-  std::u16string s = dexvm::runtime::HostFontText(static_cast<uint64_t>(id));
-  return env->functions->NewString(env, reinterpret_cast<const jchar*>(s.data()),
-                                   static_cast<jsize>(s.size()));
-}
-
-void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat width,
-                        jintArray metrics, jboolean metrics_ok) {
-  int32_t out[5] = {0, 0, 0, 0, 0};
-  bool ok = metrics_ok == JNI_TRUE && metrics != nullptr;
-  if (ok && env->functions->GetArrayLength(env, metrics) >= 5) {
-    jint vals[5] = {0, 0, 0, 0, 0};
-    env->functions->GetIntArrayRegion(env, metrics, 0, 5, vals);
-    for (int i = 0; i < 5; i++) out[i] = vals[i];
-  } else {
-    ok = false;
-  }
-  dexvm::runtime::HostFontComplete(static_cast<uint64_t>(id), handle, width, out, ok);
-}
-
-// ---- AOSP starting window（首帧前预览层）----
-// VM 侧按 activity 主题解析 windowBackground（framework ResolveStartingWindowTheme），
-// 宿主仅按协议显示：u32 bgColor / u32 gravity / u32 bitmapLen / bitmap bytes。
-jbyteArray NativeGetStartingWindow(JNIEnv* env, jclass) {
-  dexvm::session::StartingWindowState info = dexvm::session::SnapshotStartingWindow();
-  if (!info.valid) return nullptr;
-  size_t total = 12 + info.bitmap.size();
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(total));
-  if (arr == nullptr) return nullptr;
-  std::vector<uint8_t> blob(total);
-  auto put_u32 = [&](size_t off, uint32_t v) {
-    blob[off] = static_cast<uint8_t>(v);
-    blob[off + 1] = static_cast<uint8_t>(v >> 8);
-    blob[off + 2] = static_cast<uint8_t>(v >> 16);
-    blob[off + 3] = static_cast<uint8_t>(v >> 24);
-  };
-  put_u32(0, info.color);
-  put_u32(4, static_cast<uint32_t>(info.gravity));
-  put_u32(8, static_cast<uint32_t>(info.bitmap.size()));
-  if (!info.bitmap.empty()) {
-    std::memcpy(blob.data() + 12, info.bitmap.data(), info.bitmap.size());
-  }
-  env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(blob.size()),
-                                     reinterpret_cast<const jbyte*>(blob.data()));
-  return arr;
-}
-
-void NativeSessionStop(JNIEnv*, jclass) {
-  dexvm::runtime::RequestGuestExecutionCancel();
-  std::lock_guard<std::mutex> lk(g_session_state.mu);
-  g_session_state.stop_requested = true;
-}
-
-jboolean NativeSessionIsRunning(JNIEnv*, jclass) {
-  std::lock_guard<std::mutex> lk(g_session_state.mu);
-  return g_session_state.running ? JNI_TRUE : JNI_FALSE;
-}
-
-// 会话窗口逻辑尺寸（宿主按内容区宽高比设定；首帧前/会话启动前调用）。
-// 不改变 guest 密度（2.0），只调整窗口高度，使宿主物化画面等比缩放。
-void NativeSetGuestWindowSize(JNIEnv*, jclass, jint width, jint height) {
-  int32_t w = width < 320 ? 320 : (width > 2048 ? 2048 : width);
-  int32_t h = height < 480 ? 480 : (height > 4096 ? 4096 : height);
-  dexvm::session::SetGuestWindowSize(w, h);
-  std::lock_guard<std::mutex> lk(g_session_state.mu);
-  if (g_session_state.active) {
-    g_session_state.pending_window_width = w;
-    g_session_state.pending_window_height = h;
-  }
-}
-
-// 调试面：guest 方法入口 trace（逗号分隔类 descriptor 子串；空 = 关闭）。
-void NativeSetGuestTrace(JNIEnv* env, jclass, jstring patterns) {
-  std::string csv;
-  if (patterns != nullptr) {
-    const char* p = env->functions->GetStringUTFChars(env, patterns, nullptr);
-    if (p != nullptr) {
-      csv = p;
-      env->functions->ReleaseStringUTFChars(env, patterns, p);
-    }
-  }
-  dexvm::runtime::SetGuestMethodTrace(std::move(csv));
-}
-
 // 设备 TLS 桥接自检：引导 runtime.dex 后调用 guest TlsSelfTest.run(host,port)。
 // 覆盖 OkHttp 同款链路（TrustManagerFactory -> SSLContext -> createSocket(wrap)
 // -> 宿主 TlsBridge.java -> 真实 TLS）。返回 "OK ..."/"FAIL ..." 诊断串。
@@ -4060,59 +3557,6 @@ jstring NativeRunTlsSelfTest(JNIEnv* env, jclass, jstring runtime_dex_path, jstr
   return env->functions->NewStringUTF(env, result.c_str());
 }
 
-// ---- guest TLS 桥接通道（TlsBridge.java 专用线程消费；core/tls_bridge.h）----
-// nativeTlsTake 阻塞在请求队列上（宿主 Java 线程，不是 guest 线程）；guest 侧
-// 的等待在 core/tls_bridge.cc 内经 GuestSched 协作切片 + 跨线程 wake 完成。
-jbyteArray NativeTlsTake(JNIEnv* env, jclass) {
-  // 宿主桥接线程已就绪：guest BridgedTls.open 的 availability 判据。
-  dexvm::runtime::TlsSetBridgeAvailable(true);
-  dexvm::runtime::TlsRequest request;
-  if (!dexvm::runtime::TlsTakeRequest(&request)) return nullptr;  // shutdown
-  std::string op = dexvm::runtime::TlsEncodeRequest(request);
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(op.size()));
-  if (arr == nullptr) return nullptr;
-  env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(op.size()),
-                                     reinterpret_cast<const jbyte*>(op.data()));
-  return arr;
-}
-
-void NativeTlsReply(JNIEnv* env, jclass, jlong id, jint status, jlong handle,
-                    jbyteArray data) {
-  std::string bytes;
-  if (data != nullptr) {
-    const jsize len = env->functions->GetArrayLength(env, data);
-    if (len > 0) {
-      bytes.resize(static_cast<size_t>(len));
-      env->functions->GetByteArrayRegion(env, data, 0, len,
-                                         reinterpret_cast<jbyte*>(bytes.data()));
-    }
-  }
-  dexvm::runtime::TlsDeliverReply(static_cast<int64_t>(id), static_cast<int32_t>(status),
-                                  static_cast<int64_t>(handle), bytes);
-}
-
-jstring NativeRunExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstring apk_path) {
-  if (runtime_dex_path == nullptr || apk_path == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL null path argument");
-  }
-  const char* runtime_dex =
-      env->functions->GetStringUTFChars(env, runtime_dex_path, nullptr);
-  const char* apk = env->functions->GetStringUTFChars(env, apk_path, nullptr);
-  if (runtime_dex == nullptr || apk == nullptr) {
-    if (runtime_dex != nullptr) {
-      env->functions->ReleaseStringUTFChars(env, runtime_dex_path, runtime_dex);
-    }
-    if (apk != nullptr) {
-      env->functions->ReleaseStringUTFChars(env, apk_path, apk);
-    }
-    return env->functions->NewStringUTF(env, "FAIL null path argument");
-  }
-  std::string report = dexvm::diagnostics::RunDeviceExam(runtime_dex, apk);
-  env->functions->ReleaseStringUTFChars(env, runtime_dex_path, runtime_dex);
-  env->functions->ReleaseStringUTFChars(env, apk_path, apk);
-  return env->functions->NewStringUTF(env, report.c_str());
-}
-
 jstring NativeRunHostViewBridgeProbe(JNIEnv* env, jclass) {
   using dexvm::runtime::InvokeMethod;
   using dexvm::runtime::VClass;
@@ -4127,67 +3571,12 @@ jstring NativeRunHostViewBridgeProbe(JNIEnv* env, jclass) {
   dexvm::runtime::InternTable intern;
   dexvm::runtime::ClassLinker linker(&heap, &intern);
   dexvm::runtime::RegisterBuiltins(&linker);
-  VClass* bridge = RegisterVmHostViewNarrowClass(&linker);
-  if (bridge == nullptr) {
-    return env->functions->NewStringUTF(
-        env, "FAIL register Landroid/view/VmHostView;");
-  }
 
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
-
-  auto* bind_button = FindHostBridgeMethod(bridge, "bind", 1);
-  auto* set_text = FindHostBridgeMethod(bridge, "setText", 2);
-  auto* get_text = FindHostBridgeMethod(bridge, "getText", 1);
-  auto* release = FindHostBridgeMethod(bridge, "release", 1);
-  if (bind_button == nullptr || set_text == nullptr || get_text == nullptr
-      || release == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL VmHostView methods");
-  }
-
-  VClass* object = linker.FindClass("Ljava/lang/Object;");
-  VClass* class_class = linker.FindClass("Ljava/lang/Class;");
-  void* button_memory = heap.Alloc(sizeof(VClass));
-  if (object == nullptr || class_class == nullptr || button_memory == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL allocate guest Button");
-  }
-  VClass* button_class = new (button_memory) VClass();
-  button_class->descriptor = "Landroid/widget/Button;";
-  button_class->super_class = object;
-  button_class->klass = class_class;
-  button_class->status = dexvm::runtime::ClassStatus::kInitialized;
-  button_class->object_size = sizeof(dexvm::runtime::ObjHeader);
-  linker.RegisterBuiltinClass(button_class);
-  dexvm::runtime::VObject* button = linker.AllocObject(button_class);
-  if (button == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL create guest Button");
-  }
-  Value view_bind_args[1];
-  view_bind_args[0].ref = button;
   Value ignored;
-  if (!InvokeMethod(state, bind_button, view_bind_args, 1, &ignored)) {
-    return env->functions->NewStringUTF(env, "FAIL VmHostView.bindButton");
-  }
-
-  VString* text = linker.AllocString(u"Bridge Button");
-  if (text == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL allocate button text");
-  }
-  Value set_args[2];
-  set_args[0].ref = button;
-  set_args[1].ref = text;
-  const bool invoked = InvokeMethod(state, set_text, set_args, 2, &ignored);
-  Value observed;
-  const bool observed_ok =
-      InvokeMethod(state, get_text, view_bind_args, 1, &observed);
-  Value release_args[1];
-  release_args[0].ref = button;
-  InvokeMethod(state, release, release_args, 1, &ignored);
-  if (!invoked || !observed_ok || observed.ref == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL VmHostView text");
-  }
 
   VClass* activity_bridge = RegisterHostActivityBridgeClass(&linker);
   if (activity_bridge == nullptr) {
@@ -4231,10 +3620,9 @@ jstring NativeRunHostViewBridgeProbe(JNIEnv* env, jclass) {
   }
 
   std::string report =
-      "OK host-view host=android.widget.Button guest=" +
-      std::string("Landroid/view/VmHostView;") + " text=" +
-      static_cast<VString*>(observed.ref)->ToModifiedUtf8() +
-      " activity=" + static_cast<VString*>(activity_result.ref)->ToModifiedUtf8();
+      "OK host-activity activity=" +
+      static_cast<VString*>(activity_result.ref)->ToModifiedUtf8() +
+      "; VmHostView owner=runtime-lib binding=BindWellKnownNatives";
   return env->functions->NewStringUTF(env, report.c_str());
 }
 
@@ -4354,7 +3742,8 @@ void NativeSetHostViewClassMap(JNIEnv* env, jclass, jstring encoded) {
 }
 
 const JNINativeMethod kMethods[] = {
-    {"nativeVmVersion", "()Ljava/lang/String;", reinterpret_cast<void*>(NativeVmVersion)},
+    {"nativeVmVersion", "()Ljava/lang/String;",
+     reinterpret_cast<void*>(dexvm::contract::NativeVmVersion)},
     {"nativeSetHostClassSource", "(Ljava/lang/String;Ljava/lang/String;)V",
      reinterpret_cast<void*>(NativeSetHostClassSource)},
     {"nativeRunHostViewBridgeProbe", "()Ljava/lang/String;",
@@ -4363,10 +3752,11 @@ const JNINativeMethod kMethods[] = {
      "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeInspectBridgeDemand)},
     {"nativeGetRunProgress", "()Ljava/lang/String;",
-     reinterpret_cast<void*>(NativeGetRunProgress)},
-    {"nativeClearRunProgress", "()V", reinterpret_cast<void*>(NativeClearRunProgress)},
+     reinterpret_cast<void*>(dexvm::contract::NativeGetRunProgress)},
+    {"nativeClearRunProgress", "()V",
+     reinterpret_cast<void*>(dexvm::contract::NativeClearRunProgress)},
     {"nativeSetHostValues", "(Ljava/lang/String;)V",
-     reinterpret_cast<void*>(NativeSetHostValues)},
+     reinterpret_cast<void*>(dexvm::contract::NativeSetHostValues)},
     {"nativeRunApkSession", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeRunApkSession)},
     {"nativeCreateAppProcess", "(Ljava/lang/String;Ljava/lang/String;)I",
@@ -4386,58 +3776,77 @@ const JNINativeMethod kMethods[] = {
     {"nativeSetAppProcessWindowSize", "(III)V",
      reinterpret_cast<void*>(NativeSetAppProcessWindowSize)},
     {"nativePollAppProcessFrames", "(I)[B",
-     reinterpret_cast<void*>(NativePollAppProcessFrames)},
-    {"nativeSessionPollFrames", "()[B", reinterpret_cast<void*>(NativeSessionPollFrames)},
-    {"nativeFontNextRequest", "()J", reinterpret_cast<void*>(NativeFontNextRequest)},
-    {"nativeFontOp", "(J)I", reinterpret_cast<void*>(NativeFontOp)},
-    {"nativeFontStyle", "(J)I", reinterpret_cast<void*>(NativeFontStyle)},
-    {"nativeFontSize", "(J)F", reinterpret_cast<void*>(NativeFontSize)},
-    {"nativeFontBase", "(J)J", reinterpret_cast<void*>(NativeFontBase)},
-    {"nativeFontString", "(J)Ljava/lang/String;", reinterpret_cast<void*>(NativeFontString)},
-    {"nativeFontText", "(J)Ljava/lang/String;", reinterpret_cast<void*>(NativeFontText)},
-    {"nativeFontComplete", "(JJF[IZ)V", reinterpret_cast<void*>(NativeFontComplete)},
+     reinterpret_cast<void*>(dexvm::contract::NativePollAppProcessFrames)},
+    {"nativeSessionPollFrames", "()[B",
+     reinterpret_cast<void*>(dexvm::contract::NativeSessionPollFrames)},
+    {"nativeFontNextRequest", "()J",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontNextRequest)},
+    {"nativeFontOp", "(J)I",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontOp)},
+    {"nativeFontStyle", "(J)I",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontStyle)},
+    {"nativeFontSize", "(J)F",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontSize)},
+    {"nativeFontBase", "(J)J",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontBase)},
+    {"nativeFontString", "(J)Ljava/lang/String;",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontString)},
+    {"nativeFontText", "(J)Ljava/lang/String;",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontText)},
+    {"nativeFontComplete", "(JJF[IZ)V",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontComplete)},
     {"nativeSkiaPathNextRequest", "()J",
-     reinterpret_cast<void*>(NativeSkiaPathNextRequest)},
+     reinterpret_cast<void*>(dexvm::contract::NativeSkiaPathNextRequest)},
     {"nativeSkiaPathRequest", "(J)[B",
-     reinterpret_cast<void*>(NativeSkiaPathRequest)},
+     reinterpret_cast<void*>(dexvm::contract::NativeSkiaPathRequest)},
     {"nativeSkiaPathComplete", "(J[B)V",
-     reinterpret_cast<void*>(NativeSkiaPathComplete)},
+     reinterpret_cast<void*>(dexvm::contract::NativeSkiaPathComplete)},
     {"nativeGetStartingWindow", "()[B",
-     reinterpret_cast<void*>(NativeGetStartingWindow)},
-    {"nativeSessionStop", "()V", reinterpret_cast<void*>(NativeSessionStop)},
-    {"nativeSessionIsRunning", "()Z", reinterpret_cast<void*>(NativeSessionIsRunning)},
+     reinterpret_cast<void*>(dexvm::contract::NativeGetStartingWindow)},
+    {"nativeSessionStop", "()V",
+     reinterpret_cast<void*>(dexvm::contract::NativeSessionStop)},
+    {"nativeSessionIsRunning", "()Z",
+     reinterpret_cast<void*>(dexvm::contract::NativeSessionIsRunning)},
     {"nativeSetGuestTrace", "(Ljava/lang/String;)V",
-     reinterpret_cast<void*>(NativeSetGuestTrace)},
+     reinterpret_cast<void*>(dexvm::contract::NativeSetGuestTrace)},
     {"nativeSetGuestWindowSize", "(II)V",
-     reinterpret_cast<void*>(NativeSetGuestWindowSize)},
-    {"nativeTlsTake", "()[B", reinterpret_cast<void*>(NativeTlsTake)},
-    {"nativeTlsReply", "(JIJ[B)V", reinterpret_cast<void*>(NativeTlsReply)},
+     reinterpret_cast<void*>(dexvm::contract::NativeSetGuestWindowSize)},
+    {"nativeTlsTake", "()[B",
+     reinterpret_cast<void*>(dexvm::contract::NativeTlsTake)},
+    {"nativeTlsReply", "(JIJ[B)V",
+     reinterpret_cast<void*>(dexvm::contract::NativeTlsReply)},
     {"nativeSensorSetList", "(Ljava/lang/String;)V",
-     reinterpret_cast<void*>(NativeSensorSetList)},
-    {"nativeSensorPush", "(I[FJ)V", reinterpret_cast<void*>(NativeSensorPush)},
-    {"nativeNotificationTake", "()[B", reinterpret_cast<void*>(NativeNotificationTake)},
-    {"nativeToastTake", "()[B", reinterpret_cast<void*>(NativeToastTake)},
-    {"nativeUiTake", "()[B", reinterpret_cast<void*>(NativeUiTake)},
-    {"nativeUiApplied", "(IZ)V", reinterpret_cast<void*>(NativeUiApplied)},
+     reinterpret_cast<void*>(dexvm::contract::NativeSensorSetList)},
+    {"nativeSensorPush", "(I[FJ)V",
+     reinterpret_cast<void*>(dexvm::contract::NativeSensorPush)},
+    {"nativeNotificationTake", "()[B",
+     reinterpret_cast<void*>(dexvm::contract::NativeNotificationTake)},
+    {"nativeToastTake", "()[B",
+     reinterpret_cast<void*>(dexvm::contract::NativeToastTake)},
+    {"nativeUiTake", "()[B",
+     reinterpret_cast<void*>(dexvm::contract::NativeUiTake)},
+    {"nativeUiApplied", "(IZ)V",
+     reinterpret_cast<void*>(dexvm::contract::NativeUiApplied)},
     {"nativeDispatchTouch", "(IIJJ[F[F[IIII)V",
-     reinterpret_cast<void*>(NativeDispatchTouch)},
+     reinterpret_cast<void*>(dexvm::contract::NativeDispatchTouch)},
     {"nativeTakeOverscroll", "()[I",
-     reinterpret_cast<void*>(NativeTakeOverscroll)},
+     reinterpret_cast<void*>(dexvm::contract::NativeTakeOverscroll)},
     {"nativeDispatchKeyEvent", "(IIIJJIIIII)V",
-     reinterpret_cast<void*>(NativeDispatchKeyEvent)},
+     reinterpret_cast<void*>(dexvm::contract::NativeDispatchKeyEvent)},
     {"nativeDispatchGenericMotion", "(IJJ[FIII)V",
-     reinterpret_cast<void*>(NativeDispatchGenericMotion)},
+     reinterpret_cast<void*>(dexvm::contract::NativeDispatchGenericMotion)},
     {"nativeDispatchImeText", "(ILjava/lang/String;III)V",
-     reinterpret_cast<void*>(NativeDispatchImeText)},
+     reinterpret_cast<void*>(dexvm::contract::NativeDispatchImeText)},
     {"nativeDispatchImeAction", "(II)V",
-     reinterpret_cast<void*>(NativeDispatchImeAction)},
+     reinterpret_cast<void*>(dexvm::contract::NativeDispatchImeAction)},
     {"nativeRequestUiSnapshot", "()V",
-     reinterpret_cast<void*>(NativeRequestUiSnapshot)},
-    {"nativePopupTake", "()[B", reinterpret_cast<void*>(NativePopupTake)},
+     reinterpret_cast<void*>(dexvm::contract::NativeRequestUiSnapshot)},
+    {"nativePopupTake", "()[B",
+     reinterpret_cast<void*>(dexvm::contract::NativePopupTake)},
     {"nativeRunTlsSelfTest", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeRunTlsSelfTest)},
     {"nativeRunExam", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-     reinterpret_cast<void*>(NativeRunExam)},
+     reinterpret_cast<void*>(dexvm::contract::NativeRunExam)},
 };
 
 }  // namespace
@@ -4662,6 +4071,14 @@ Value HostViewRegistryFind(
   return result;
 }
 
+void HostReleaseGuestAgent(void* task) {
+  (void)task;
+}
+
+void HostInterruptGuestAgent(void* task) {
+  (void)task;
+}
+
 }  // namespace dexvm::runtime
 
 // 按快照 handle.object_id 入队的点击（ui_bridge_jni.cc 调用）。object_id
@@ -4803,6 +4220,8 @@ extern "C" __attribute__((visibility("default"))) bool DexVmSessionEnqueuePopupE
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   dexvm::diagnostics::InstallDeviceExamServices();
+  dexvm::runtime::SetVmHostViewOps(
+      {VmHostViewBindButton, VmHostViewSetText, VmHostViewGetText, VmHostViewRelease});
   JNIEnv* env = nullptr;
   if (vm->functions->GetEnv(vm, reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
     return JNI_ERR;
@@ -4822,6 +4241,13 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   if (g_host_bridge_class == nullptr) {
     return JNI_ERR;
   }
+  jclass object_bridge = env->functions->FindClass(
+      env, "com/dexvm/host/platform/HostObjectBridge");
+  if (object_bridge == nullptr) return JNI_ERR;
+  g_host_object_bridge_class = static_cast<jclass>(
+      env->functions->NewGlobalRef(env, object_bridge));
+  env->functions->DeleteLocalRef(env, object_bridge);
+  if (g_host_object_bridge_class == nullptr) return JNI_ERR;
   if (env->functions->RegisterNatives(env, clazz, kMethods, std::size(kMethods)) != 0) {
     return JNI_ERR;
   }

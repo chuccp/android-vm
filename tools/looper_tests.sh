@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# M4.3：android.os 消息循环子系统宿主测试（独立脚本，不动既有 tools/*.sh）。
-# 纯内建引导（无需 runtime.dex/fixture APK）：Looper/Handler/MessageQueue/Message/
-# HandlerThread/Process/SystemClock 语义面 + 消息泵（docs 04 章 14.10）。
+# android.os 消息循环宿主测试：Looper/Handler/MessageQueue/Message/
+# Process/SystemClock 公开语义由 runtime-lib APK 提供。
+# HandlerThread 的阻塞 Looper 生命周期由 thread_wait/HandlerThreadProbe 覆盖。
 # 用法: tools/looper_tests.sh
 set -euo pipefail
 
@@ -24,6 +24,6 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lz \
   -o "$OUT/looper_smoke"
 
-# 执行
+# 执行（默认 boot classpath = runtime-lib-debug.apk）
 echo "==== run looper_smoke ===="
 exec "$OUT/looper_smoke"

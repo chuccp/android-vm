@@ -58,11 +58,16 @@
 #include "core/builtins_api/unsafe.h"
 #include "core/builtins_api/classloader.h"
 #include "core/builtins_api/thread.h"
+#include "core/builtins_api/runtime_primitives.h"
 #include "core/builtins_api/io.h"
 #include "core/builtins_api/exceptions.h"
 #include "core/builtins_api/ref.h"
 #include "core/builtins_api/tls_bridge.h"
+#include "core/framework_api/os.h"
+#include "core/framework_api/misc.h"
 #include "core/builtins_api/activity_window.h"
+#include "core/framework_builtins.h"
+#include "core/host_view_seams.h"
 
 namespace dexvm::runtime {
 using namespace object_access;
@@ -530,33 +535,33 @@ void BindWellKnownNatives(VClass* klass) {
       // 返回 lib java.nio.DirectByteBuffer 数据面）
       {"Ljava/nio/channels/FileChannel;", "nativeMap",
        {"Ljava/lang/String;", "Z", "J", "J"}, "Ljava/nio/MappedByteBuffer;", FCNativeMap},
-      // java.io.File native 面（AOSP 形态；nativeToURI/nativeDeleteOnExit 后置）
-      {"Ljava/io/File;", "resolvePath", {"Ljava/lang/String;", "Ljava/lang/String;"},
+      // java.io.File -> VmFileHost narrow seam.
+      {"Ljava/io/VmFileHost;", "resolvePath", {"Ljava/lang/String;", "Ljava/lang/String;"},
        "Ljava/lang/String;", FileResolvePath},
-      {"Ljava/io/File;", "nativeExists", {"Ljava/lang/String;"}, "Z", FileNativeExists},
-      {"Ljava/io/File;", "nativeIsFile", {"Ljava/lang/String;"}, "Z", FileNativeIsFile},
-      {"Ljava/io/File;", "nativeIsDirectory", {"Ljava/lang/String;"}, "Z", FileNativeIsDirectory},
-      {"Ljava/io/File;", "nativeLength", {"Ljava/lang/String;"}, "J", FileNativeLength},
-      {"Ljava/io/File;", "nativeCanRead", {"Ljava/lang/String;"}, "Z", FileNativeCanRead},
-      {"Ljava/io/File;", "nativeCanWrite", {"Ljava/lang/String;"}, "Z", FileNativeCanWrite},
-      {"Ljava/io/File;", "nativeCanExecute", {"Ljava/lang/String;"}, "Z", FileNativeCanExecute},
-      {"Ljava/io/File;", "nativeSetReadable", {"Ljava/lang/String;", "Z", "Z"}, "Z",
+      {"Ljava/io/VmFileHost;", "exists", {"Ljava/lang/String;"}, "Z", FileNativeExists},
+      {"Ljava/io/VmFileHost;", "isFile", {"Ljava/lang/String;"}, "Z", FileNativeIsFile},
+      {"Ljava/io/VmFileHost;", "isDirectory", {"Ljava/lang/String;"}, "Z", FileNativeIsDirectory},
+      {"Ljava/io/VmFileHost;", "length", {"Ljava/lang/String;"}, "J", FileNativeLength},
+      {"Ljava/io/VmFileHost;", "canRead", {"Ljava/lang/String;"}, "Z", FileNativeCanRead},
+      {"Ljava/io/VmFileHost;", "canWrite", {"Ljava/lang/String;"}, "Z", FileNativeCanWrite},
+      {"Ljava/io/VmFileHost;", "canExecute", {"Ljava/lang/String;"}, "Z", FileNativeCanExecute},
+      {"Ljava/io/VmFileHost;", "setReadable", {"Ljava/lang/String;", "Z", "Z"}, "Z",
        FileNativeSetReadable},
-      {"Ljava/io/File;", "nativeSetWritable", {"Ljava/lang/String;", "Z", "Z"}, "Z",
+      {"Ljava/io/VmFileHost;", "setWritable", {"Ljava/lang/String;", "Z", "Z"}, "Z",
        FileNativeSetWritable},
-      {"Ljava/io/File;", "nativeSetExecutable", {"Ljava/lang/String;", "Z", "Z"}, "Z",
+      {"Ljava/io/VmFileHost;", "setExecutable", {"Ljava/lang/String;", "Z", "Z"}, "Z",
        FileNativeSetExecutable},
-      {"Ljava/io/File;", "nativeLastModified", {"Ljava/lang/String;"}, "J",
+      {"Ljava/io/VmFileHost;", "lastModified", {"Ljava/lang/String;"}, "J",
        FileNativeLastModified},
-      {"Ljava/io/File;", "nativeSetLastModified", {"Ljava/lang/String;", "J"}, "Z",
+      {"Ljava/io/VmFileHost;", "setLastModified", {"Ljava/lang/String;", "J"}, "Z",
        FileNativeSetLastModified},
-      {"Ljava/io/File;", "nativeSpace", {"Ljava/lang/String;", "I"}, "J", FileNativeSpace},
-      {"Ljava/io/File;", "nativeMkdir", {"Ljava/lang/String;", "Z"}, "Z", FileNativeMkdir},
-      {"Ljava/io/File;", "nativeCreate", {"Ljava/lang/String;"}, "Z", FileNativeCreate},
-      {"Ljava/io/File;", "nativeDelete", {"Ljava/lang/String;"}, "Z", FileNativeDelete},
-      {"Ljava/io/File;", "nativeRename", {"Ljava/lang/String;", "Ljava/lang/String;"}, "Z",
+      {"Ljava/io/VmFileHost;", "space", {"Ljava/lang/String;", "I"}, "J", FileNativeSpace},
+      {"Ljava/io/VmFileHost;", "mkdir", {"Ljava/lang/String;", "Z"}, "Z", FileNativeMkdir},
+      {"Ljava/io/VmFileHost;", "create", {"Ljava/lang/String;"}, "Z", FileNativeCreate},
+      {"Ljava/io/VmFileHost;", "delete", {"Ljava/lang/String;"}, "Z", FileNativeDelete},
+      {"Ljava/io/VmFileHost;", "rename", {"Ljava/lang/String;", "Ljava/lang/String;"}, "Z",
        FileNativeRename},
-      {"Ljava/io/File;", "nativeList", {"Ljava/lang/String;"}, "[Ljava/lang/String;",
+      {"Ljava/io/VmFileHost;", "list", {"Ljava/lang/String;"}, "[Ljava/lang/String;",
        FileNativeList},
       // java.io.FileOutputStream native 面（java.io 文件面补全；POSIX 直通。
       // SocketOutputStream extends FOS：<clinit> initIDs 依赖）
@@ -816,6 +821,123 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljavax/net/ssl/BridgedTls;", "write", {"J", "[B", "I", "I"}, "V", TlsNativeWrite},
       {"Ljavax/net/ssl/BridgedTls;", "read", {"J", "I", "I"}, "[B", TlsNativeRead},
       {"Ljavax/net/ssl/BridgedTls;", "close", {"J"}, "V", TlsNativeClose},
+      // Guest Java primitive facades. Public lifecycle and validation stay in
+      // runtime-lib/src/main/java/java/lang; C++ owns only the native handle and backend.
+      {"Ljava/lang/VmAtomic;", "nativeCreate", {"Ljava/lang/Object;"}, "J", VmAtomicCreate},
+      {"Ljava/lang/VmAtomic;", "nativeGet", {"J"}, "Ljava/lang/Object;", VmAtomicGet},
+      {"Ljava/lang/VmAtomic;", "nativeSet", {"J", "Ljava/lang/Object;"}, "V", VmAtomicSet},
+      {"Ljava/lang/VmAtomic;", "nativeGetAndSet", {"J", "Ljava/lang/Object;"},
+       "Ljava/lang/Object;", VmAtomicGetAndSet},
+      {"Ljava/lang/VmAtomic;", "nativeCompareAndSet",
+       {"J", "Ljava/lang/Object;", "Ljava/lang/Object;"}, "Z", VmAtomicCompareAndSet},
+      {"Ljava/lang/VmAtomic;", "nativeWeakCompareAndSet",
+       {"J", "Ljava/lang/Object;", "Ljava/lang/Object;"}, "Z",
+       VmAtomicWeakCompareAndSet},
+      {"Ljava/lang/VmAtomic;", "nativeClose", {"J"}, "V", VmAtomicClose},
+      {"Ljava/lang/VmFence;", "acquire", {}, "V", VmFenceAcquire},
+      {"Ljava/lang/VmFence;", "release", {}, "V", VmFenceRelease},
+      {"Ljava/lang/VmFence;", "acqRel", {}, "V", VmFenceAcqRel},
+      {"Ljava/lang/VmFence;", "seqCst", {}, "V", VmFenceSeqCst},
+      {"Ljava/lang/VmFence;", "signal", {}, "V", VmFenceSignal},
+      {"Ljava/lang/VmMutex;", "nativeCreate", {}, "J", VmMutexCreate},
+      {"Ljava/lang/VmMutex;", "nativeLock", {"J"}, "V", VmMutexLock},
+      {"Ljava/lang/VmMutex;", "nativeTryLock", {"J"}, "Z", VmMutexTryLock},
+      {"Ljava/lang/VmMutex;", "nativeUnlock", {"J"}, "V", VmMutexUnlock},
+      {"Ljava/lang/VmMutex;", "nativeClose", {"J"}, "V", VmMutexClose},
+      {"Ljava/lang/VmCondVar;", "nativeCreate", {}, "J", VmCondVarCreate},
+      {"Ljava/lang/VmCondVar;", "nativeAwait", {"J", "J"}, "V", VmCondVarAwait},
+      {"Ljava/lang/VmCondVar;", "nativeAwaitTimeout",
+       {"J", "J", "J"}, "Z", VmCondVarAwaitTimeout},
+      {"Ljava/lang/VmCondVar;", "nativeSignal", {"J"}, "V", VmCondVarSignal},
+      {"Ljava/lang/VmCondVar;", "nativeSignalAll", {"J"}, "V", VmCondVarSignalAll},
+      {"Ljava/lang/VmCondVar;", "nativeClose", {"J"}, "V", VmCondVarClose},
+      {"Ljava/lang/VmSharedMutex;", "nativeCreate", {}, "J", VmSharedMutexCreate},
+      {"Ljava/lang/VmSharedMutex;", "nativeLock", {"J"}, "V", VmSharedMutexLock},
+      {"Ljava/lang/VmSharedMutex;", "nativeTryLock", {"J"}, "Z", VmSharedMutexTryLock},
+      {"Ljava/lang/VmSharedMutex;", "nativeUnlock", {"J"}, "V", VmSharedMutexUnlock},
+      {"Ljava/lang/VmSharedMutex;", "nativeLockShared", {"J"}, "V",
+       VmSharedMutexLockShared},
+      {"Ljava/lang/VmSharedMutex;", "nativeTryLockShared", {"J"}, "Z",
+       VmSharedMutexTryLockShared},
+      {"Ljava/lang/VmSharedMutex;", "nativeUnlockShared", {"J"}, "V",
+       VmSharedMutexUnlockShared},
+      {"Ljava/lang/VmSharedMutex;", "nativeClose", {"J"}, "V", VmSharedMutexClose},
+      {"Ljava/lang/VmTimerQueue;", "nativeCreate", {}, "J", VmTimerQueueCreate},
+      {"Ljava/lang/VmTimerQueue;", "nativeSchedule", {"J", "J", "J", "J"}, "Z",
+       VmTimerQueueSchedule},
+      {"Ljava/lang/VmTimerQueue;", "nativeCancel", {"J", "J"}, "Z", VmTimerQueueCancel},
+      {"Ljava/lang/VmTimerQueue;", "nativePollExpired", {"J", "J", "[J"}, "Z",
+       VmTimerQueuePollExpired},
+      {"Ljava/lang/VmTimerQueue;", "nativeNextDeadlineNanos", {"J"}, "J",
+       VmTimerQueueNextDeadline},
+      {"Ljava/lang/VmTimerQueue;", "nativeSize", {"J"}, "I", VmTimerQueueSize},
+      {"Ljava/lang/VmTimerQueue;", "nativeClear", {"J"}, "V", VmTimerQueueClear},
+      {"Ljava/lang/VmTimerQueue;", "nativeClose", {"J"}, "V", VmTimerQueueClose},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeCreate", {}, "J", CarrierHandleCreate},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeStart",
+       {"J", "Ljava/lang/Runnable;"}, "Z", CarrierHandleStart},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeJoin", {"J"}, "Z", CarrierHandleJoin},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeDetach", {"J"}, "Z", CarrierHandleDetach},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeIsJoinable", {"J"}, "Z",
+       CarrierHandleIsJoinable},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeIsExternal", {"J"}, "Z",
+       CarrierHandleIsExternal},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeThreadId", {"J"}, "J",
+       CarrierHandleThreadId},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeCurrentThreadId", {}, "J",
+       CarrierHandleCurrentThreadId},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeHardwareConcurrency", {}, "I",
+       CarrierHandleHardwareConcurrency},
+      {"Ljava/lang/CarrierThreadHandle;", "nativeClose", {"J"}, "V", CarrierHandleClose},
+      // Guest Java thread classes: only scheduler/storage seams cross into C++.
+      {"Ljava/lang/VmThreadHost;", "initialize", {"Ljava/lang/Thread;", "Z"}, "J",
+       VmThreadInitialize},
+      {"Ljava/lang/VmThreadHost;", "initializeMain", {"Ljava/lang/Thread;"}, "J",
+       VmThreadInitializeMain},
+      {"Ljava/lang/VmThreadHost;", "currentThread", {}, "Ljava/lang/Thread;", VmThreadCurrent},
+      {"Ljava/lang/VmThreadHost;", "start", {"Ljava/lang/Thread;"}, "Z", VmThreadStart},
+      {"Ljava/lang/VmThreadHost;", "join", {"Ljava/lang/Thread;", "J", "I"}, "V", VmThreadJoin},
+      {"Ljava/lang/VmThreadHost;", "interrupt", {"Ljava/lang/Thread;"}, "V", VmThreadInterrupt},
+      {"Ljava/lang/VmThreadHost;", "isInterrupted", {"Ljava/lang/Thread;", "Z"}, "Z",
+       VmThreadIsInterrupted},
+      {"Ljava/lang/VmThreadHost;", "sleep", {"J", "I"}, "V", VmThreadSleep},
+      {"Ljava/lang/VmThreadHost;", "yield", {}, "V", VmThreadYield},
+      {"Ljava/lang/VmThreadHost;", "onSpinWait", {}, "V", VmThreadOnSpinWait},
+      {"Ljava/lang/VmThreadHost;", "setDaemon", {"Ljava/lang/Thread;", "Z"}, "V",
+       VmThreadSetDaemon},
+      {"Ljava/lang/VmThreadHost;", "isAlive", {"Ljava/lang/Thread;"}, "Z", VmThreadIsAlive},
+      {"Ljava/lang/VmThreadHost;", "holdsLock", {"Ljava/lang/Object;"}, "Z",
+       VmThreadHoldsLock},
+      {"Ljava/lang/VmThreadHost;", "getState", {"Ljava/lang/Thread;", "Z"}, "I",
+       VmThreadGetState},
+      {"Ljava/lang/VmThreadHost;", "getStackTrace", {"Ljava/lang/Thread;"},
+       "[Ljava/lang/StackTraceElement;", VmThreadGetStackTrace},
+      {"Ljava/lang/VmThreadHost;", "release", {"Ljava/lang/Thread;"}, "V", VmThreadRelease},
+      {"Ljava/lang/VmMonitorHost;", "enter", {"Ljava/lang/Object;"}, "V", VmMonitorEnter},
+      {"Ljava/lang/VmMonitorHost;", "exit", {"Ljava/lang/Object;"}, "V", VmMonitorExit},
+      {"Ljava/lang/VmMonitorHost;", "wait", {"Ljava/lang/Object;", "J", "I"}, "V",
+       VmMonitorWait},
+      {"Ljava/lang/VmMonitorHost;", "notify", {"Ljava/lang/Object;"}, "V", VmMonitorNotify},
+      {"Ljava/lang/VmMonitorHost;", "notifyAll", {"Ljava/lang/Object;"}, "V",
+       VmMonitorNotifyAll},
+      {"Ljava/lang/VmMonitorHost;", "holdsLock", {"Ljava/lang/Object;"}, "Z",
+       VmMonitorHoldsLock},
+      {"Ljava/util/concurrent/locks/VmParkHost;", "park", {"Z", "J"}, "V", VmPark},
+      {"Ljava/util/concurrent/locks/VmParkHost;", "unpark", {"Ljava/lang/Thread;"}, "V",
+       VmUnpark},
+      {"Landroid/os/VmLooper;", "prepare", {"Z"}, "V", VmLooperPrepare},
+      {"Landroid/os/VmLooper;", "myLooper", {}, "Landroid/os/Looper;", VmLooperMyLooper},
+      {"Landroid/os/VmLooper;", "getMainLooper", {}, "Landroid/os/Looper;",
+       VmLooperGetMainLooper},
+      {"Landroid/os/VmLooper;", "prepareForThread", {"Ljava/lang/Thread;"},
+       "Landroid/os/Looper;", VmLooperPrepareForThread},
+      {"Landroid/os/VmLooper;", "uptimeMillis", {}, "J", VmLooperUptimeMillis},
+      {"Landroid/os/VmLooper;", "noteIdleRun", {}, "V", VmLooperNoteIdleRun},
+      {"Landroid/os/VmClock;", "uptimeMillis", {}, "J", SCUptimeMillis},
+      {"Landroid/os/VmClock;", "elapsedRealtime", {}, "J", SCElapsedRealtime},
+      {"Landroid/os/VmClock;", "elapsedRealtimeNanos", {}, "J",
+       SCElapsedRealtimeNanos},
+      {"Landroid/os/VmClock;", "sleep", {"J"}, "V", SCSleep},
   };
   auto bind = [&](VMethod& m) {
     if (m.code != nullptr || m.native_fn != nullptr || m.jni_native_fn != nullptr) return;
@@ -829,6 +951,11 @@ void BindWellKnownNatives(VClass* klass) {
   };
   for (VMethod& m : klass->direct_methods) bind(m);
   for (VMethod& m : klass->virtual_methods) bind(m);
+  if (klass->descriptor == "Landroid/view/VmViewHost;") {
+    BindVmViewHostMethods(klass);
+  } else if (klass->descriptor == "Landroid/view/VmHostView;") {
+    BindVmHostViewMethods(klass);
+  }
 
   // ---- P0 翻转覆写面（lib 方法体 → VM native 面；native_fn 优先于字节码派发）----
   // ① VarHandle 形态原子类：java.lang.invoke 后置 → CAS/内存序方法整体覆写到
@@ -1210,7 +1337,6 @@ void RegisterBuiltins(ClassLinker* linker) {
         {"Ljava/lang/InternalError;", vm_error},
         {"Ljava/lang/StackOverflowError;", vm_error},
         {"Ljava/lang/UnknownError;", vm_error},
-        {"Ljava/lang/ThreadDeath;", error},
         {"Ljava/lang/ExceptionInInitializerError;", linkage},
         {"Ljava/lang/NoClassDefFoundError;", linkage},
         {"Ljava/lang/NoSuchMethodError;", linkage},
@@ -2212,208 +2338,6 @@ void RegisterBuiltins(ClassLinker* linker) {
                          kAccProtected | kAccFinal, EnumClone);
       AddIntrinsicMethod(enm, "valueOf", {"Ljava/lang/Class;", "Ljava/lang/String;"},
                          "Ljava/lang/Enum;", stat, EnumValueOf);
-    }
-
-    // -- java.lang.Thread / ThreadGroup（jre-excluded）--
-    VClass* tg = reg(MakeClass(linker, &all, "Ljava/lang/ThreadGroup;", object, 16, pub));
-    if (tg != nullptr) {
-      VField nf;
-      nf.declaring = tg;
-      nf.name = "name";
-      nf.type_descriptor = "Ljava/lang/String;";
-      nf.access_flags = pub;
-      nf.offset = 0;
-      nf.is_static = false;
-      tg->instance_fields.push_back(std::move(nf));
-      VField pf;
-      pf.declaring = tg;
-      pf.name = "parent";
-      pf.type_descriptor = "Ljava/lang/ThreadGroup;";
-      pf.access_flags = pub;
-      pf.offset = 8;
-      pf.is_static = false;
-      tg->instance_fields.push_back(std::move(pf));
-      AddIntrinsicMethod(tg, "<init>", {}, "V", ctor, ThreadGroupInit);
-      AddIntrinsicMethod(tg, "<init>", {"Ljava/lang/String;"}, "V", ctor, ThreadGroupInit);
-      AddIntrinsicMethod(tg, "<init>", {"Ljava/lang/ThreadGroup;", "Ljava/lang/String;"}, "V",
-                         ctor, ThreadGroupInit);
-      AddIntrinsicMethod(tg, "getName", {}, "Ljava/lang/String;", pub, ThreadGroupGetName);
-      AddIntrinsicMethod(tg, "getParent", {}, "Ljava/lang/ThreadGroup;", pub, ThreadGroupGetParent);
-      AddIntrinsicMethod(tg, "parentOf", {"Ljava/lang/ThreadGroup;"}, "Z", pub, ThreadGroupParentOf);
-      AddIntrinsicMethod(tg, "activeCount", {}, "I", pub, ThreadGroupActiveCount);
-      AddIntrinsicMethod(tg, "uncaughtException", {"Ljava/lang/Thread;", "Ljava/lang/Throwable;"},
-                         "V", pub, ThreadGroupUncaughtException);
-    }
-    // -- java.lang.Thread$UncaughtExceptionHandler（UEH 骨架接口）--
-    VClass* ueh_iface = reg(MakeClass(linker, &all, "Ljava/lang/Thread$UncaughtExceptionHandler;",
-                                      object, 0, pub | kAccIface | kAccAbstract));
-    if (ueh_iface != nullptr) {
-      AddMethodSkeleton(ueh_iface, "uncaughtException",
-                        {"Ljava/lang/Thread;", "Ljava/lang/Throwable;"}, "V", pub);
-    }
-    VClass* thr = reg(MakeClass(linker, &all, "Ljava/lang/Thread;", object, 104, pub));
-    if (thr != nullptr) {
-      struct {
-        const char* name;
-        const char* type;
-        uint32_t off;
-      } kThreadFields[] = {
-          {"name", "Ljava/lang/String;", 0},
-          {"priority", "I", 8},
-          {"group", "Ljava/lang/ThreadGroup;", 16},
-          {"target", "Ljava/lang/Runnable;", 24},
-          {"tid", "J", 32},
-          {"daemon", "I", 40},
-          // ThreadLocal 链（runtime.dex java.lang.ThreadLocal get/set 语义面）
-          {"threadLocals", "Ljava/lang/ThreadLocal$ThreadLocalMap;", 48},
-          {"inheritableThreadLocals", "Ljava/lang/ThreadLocal$ThreadLocalMap;", 56},
-          // M4.4：LockSupport 链（parkBlocker）+ ThreadLocalRandom 链
-          //（objectFieldOffset 契约字段；ART thread.cc 同款槽位语义）
-          {"parkBlocker", "Ljava/lang/Object;", 64},
-          {"threadLocalRandomSecondarySeed", "I", 72},
-          {"threadLocalRandomSeed", "J", 80},
-          {"threadLocalRandomProbe", "I", 88},
-          {"inheritedAccessControlContext", "Ljava/lang/Object;", 96},
-      };
-      for (const auto& tf : kThreadFields) {
-        VField f;
-        f.declaring = thr;
-        f.name = tf.name;
-        f.type_descriptor = tf.type;
-        f.access_flags = pub;
-        f.offset = tf.off;
-        f.is_static = false;
-        thr->instance_fields.push_back(std::move(f));
-      }
-      VField cur_t;
-      cur_t.declaring = thr;
-      cur_t.name = "theCurrentThread";
-      cur_t.type_descriptor = "Ljava/lang/Thread;";
-      cur_t.access_flags = stat;
-      cur_t.offset = 0;
-      cur_t.is_static = true;
-      thr->static_fields.push_back(std::move(cur_t));
-      // 线程上下文 ClassLoader（lib ServiceLoader.load(Class) 语义面；单线程 VM
-      // 静态槽承载，gc.cc 扫描 static_storage 保活）
-      VField ctx_l;
-      ctx_l.declaring = thr;
-      ctx_l.name = "contextClassLoader";
-      ctx_l.type_descriptor = "Ljava/lang/ClassLoader;";
-      ctx_l.access_flags = stat;
-      ctx_l.offset = 1;
-      ctx_l.is_static = true;
-      thr->static_fields.push_back(std::move(ctx_l));
-      // M4.4：allThreads 注册表（GC 根——挂起 GuestTask 的 Thread peer 保活）
-      VField all_t;
-      all_t.declaring = thr;
-      all_t.name = "allThreads";
-      all_t.type_descriptor = "[Ljava/lang/Thread;";
-      all_t.access_flags = stat;
-      all_t.offset = 2;
-      all_t.is_static = true;
-      thr->static_fields.push_back(std::move(all_t));
-      thr->static_storage.assign(3, ZeroValue());
-      // AOSP Thread <init> 8 形全集（ThreadPoolExecutor addWorker 等直指
-      // (ThreadGroup,Runnable,String,J) 形；group-first 形参数按类型归位）
-      AddIntrinsicMethod(thr, "<init>", {}, "V", ctor, ThreadInit);
-      AddIntrinsicMethod(thr, "<init>", {"Ljava/lang/String;"}, "V", ctor, ThreadInit);
-      AddIntrinsicMethod(thr, "<init>", {"Ljava/lang/Runnable;"}, "V", ctor, ThreadInit);
-      AddIntrinsicMethod(thr, "<init>", {"Ljava/lang/Runnable;", "Ljava/lang/String;"}, "V", ctor,
-                         ThreadInit);
-      AddIntrinsicMethod(thr, "<init>", {"Ljava/lang/ThreadGroup;", "Ljava/lang/String;"}, "V",
-                         ctor, ThreadInit);
-      AddIntrinsicMethod(thr, "<init>", {"Ljava/lang/ThreadGroup;", "Ljava/lang/Runnable;"}, "V",
-                         ctor, ThreadInit);
-      AddIntrinsicMethod(thr, "<init>", {"Ljava/lang/ThreadGroup;", "Ljava/lang/Runnable;",
-                                         "Ljava/lang/String;"},
-                         "V", ctor, ThreadInit);
-      AddIntrinsicMethod(thr, "<init>", {"Ljava/lang/ThreadGroup;", "Ljava/lang/Runnable;",
-                                         "Ljava/lang/String;", "J"},
-                         "V", ctor, ThreadInit);
-      AddIntrinsicMethod(thr, "currentThread", {}, "Ljava/lang/Thread;", stat, ThreadCurrentThread);
-      // 上下文 ClassLoader（lib ServiceLoader.load(Class) 等的调用面）
-      AddIntrinsicMethod(thr, "getContextClassLoader", {}, "Ljava/lang/ClassLoader;", pub,
-                         ThreadGetContextClassLoader);
-      AddIntrinsicMethod(thr, "setContextClassLoader", {"Ljava/lang/ClassLoader;"}, "V", pub,
-                         ThreadSetContextClassLoader);
-      AddIntrinsicMethod(thr, "sleep", {"J"}, "V", stat, ThreadSleep);
-      AddIntrinsicMethod(thr, "sleep", {"J", "I"}, "V", stat, ThreadSleep);
-      AddIntrinsicMethod(thr, "yield", {}, "V", stat, ThreadYield);
-      AddIntrinsicMethod(thr, "onSpinWait", {}, "V", stat, ThreadOnSpinWait);
-      AddIntrinsicMethod(thr, "getName", {}, "Ljava/lang/String;", pub, ThreadGetName);
-      AddIntrinsicMethod(thr, "setName", {"Ljava/lang/String;"}, "V", pub, ThreadSetName);
-      AddIntrinsicMethod(thr, "getId", {}, "J", pub, ThreadGetId);
-      AddIntrinsicMethod(thr, "getStackTrace", {}, "[Ljava/lang/StackTraceElement;", pub,
-                         ThreadGetStackTrace);
-      AddIntrinsicMethod(thr, "getAllStackTraces", {},
-                         "Ljava/util/Map;", stat, ThreadGetAllStackTraces);
-      AddIntrinsicMethod(thr, "getPriority", {}, "I", pub, ThreadGetPriority);
-      AddIntrinsicMethod(thr, "setPriority", {"I"}, "V", pub, ThreadSetPriority);
-      AddIntrinsicMethod(thr, "isAlive", {}, "Z", pub, ThreadIsAlive);
-      AddIntrinsicMethod(thr, "isDaemon", {}, "Z", pub, ThreadIsDaemon);
-      AddIntrinsicMethod(thr, "setDaemon", {"Z"}, "V", pub, ThreadSetDaemon);
-      AddIntrinsicMethod(thr, "holdsLock", {"Ljava/lang/Object;"}, "Z", stat, ThreadHoldsLock);
-      AddIntrinsicMethod(thr, "getThreadGroup", {}, "Ljava/lang/ThreadGroup;", pub,
-                         ThreadGetGroup);
-      // M4.4 线程语义面（GuestTask 1:1；docs 04 章 14.2）：start/join/interrupt
-      AddIntrinsicMethod(thr, "start", {}, "V", pub, ThreadStart);
-      AddIntrinsicMethod(thr, "run", {}, "V", pub, ThreadRun);
-      AddIntrinsicMethod(thr, "join", {}, "V", pub | kAccFinal, ThreadJoin);
-      AddIntrinsicMethod(thr, "join", {"J"}, "V", pub | kAccFinal, ThreadJoin);
-      AddIntrinsicMethod(thr, "join", {"J", "I"}, "V", pub | kAccFinal, ThreadJoin);
-      AddIntrinsicMethod(thr, "interrupt", {}, "V", pub, ThreadInterrupt);
-      AddIntrinsicMethod(thr, "isInterrupted", {}, "Z", pub, ThreadIsInterrupted);
-      AddIntrinsicMethod(thr, "interrupted", {}, "Z", stat, ThreadInterrupted);
-      // UEH 最小骨架（Java 面 start/join/UEH 目标态归 lib，本轮随内建面先行）
-      AddIntrinsicMethod(thr, "getUncaughtExceptionHandler", {},
-                         "Ljava/lang/Thread$UncaughtExceptionHandler;", pub, ThreadGetUEH);
-      AddIntrinsicMethod(thr, "setUncaughtExceptionHandler",
-                         {"Ljava/lang/Thread$UncaughtExceptionHandler;"}, "V", pub, ThreadSetUEH);
-      AddIntrinsicMethod(thr, "setDefaultUncaughtExceptionHandler",
-                         {"Ljava/lang/Thread$UncaughtExceptionHandler;"}, "V", stat,
-                         ThreadSetDefaultUEH);
-      AddIntrinsicMethod(thr, "getDefaultUncaughtExceptionHandler", {},
-                         "Ljava/lang/Thread$UncaughtExceptionHandler;", stat,
-                         ThreadGetDefaultUEH);
-      AddIntrinsicMethod(thr, "getState", {}, "Ljava/lang/Thread$State;", pub, ThreadGetState);
-    }
-
-    // -- java.lang.Thread$State（Thread.getState 枚举面；Enum 子类）--
-    // 常量实例静态槽预置（NEW=0 … TERMINATED=5；名/序同 javac 枚举产物），
-    // GC 经静态根扫描保活（gc.cc 扫 static_storage）。
-    if (enm != nullptr) {
-      VClass* tstate = reg(
-          MakeClass(linker, &all, "Ljava/lang/Thread$State;", enm, 16, pub | kAccFinal));
-      if (tstate != nullptr) {
-        static const char* kStateNames[] = {"NEW",      "RUNNABLE",       "BLOCKED",
-                                            "WAITING",  "TIMED_WAITING",  "TERMINATED"};
-        tstate->static_storage.assign(6, ZeroValue());
-        for (int i = 0; i < 6; i++) {
-          VField f;
-          f.declaring = tstate;
-          f.name = kStateNames[i];
-          f.type_descriptor = "Ljava/lang/Thread$State;";
-          f.access_flags = pub | stat | kAccFinal | 0x4000u;  // ACC_ENUM
-          f.offset = static_cast<uint32_t>(i);
-          f.is_static = true;
-          tstate->static_fields.push_back(std::move(f));
-          VObject* inst = linker->AllocObject(tstate);
-          if (inst == nullptr) continue;
-          std::u16string nm;
-          for (const char* c = kStateNames[i]; *c != '\0'; ++c) {
-            nm.push_back(static_cast<char16_t>(*c));
-          }
-          VString* ns = linker->AllocString(nm);
-          if (ns != nullptr) {
-            ObjHeader** slot = reinterpret_cast<ObjHeader**>(inst->field_data() + 0);
-            *slot = ns;  // Enum.name @0
-          }
-          // Enum.ordinal @8：8 字节槽全宽写（EnumInit 同口径，防半槽脏高 32 位）
-          uint64_t ord = static_cast<uint64_t>(static_cast<uint32_t>(i));
-          std::memcpy(inst->field_data() + 8, &ord, sizeof(ord));
-          tstate->static_storage[i].ref = inst;
-        }
-      }
     }
 
     // -- dalvik.system.VMRuntime hidden API 面（docs 29.2③：不设真实限制）--

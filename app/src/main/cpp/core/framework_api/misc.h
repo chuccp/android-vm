@@ -52,12 +52,6 @@ Value ErrnoExceptionInit(VMState& state, VObject* self, const Value* args, size_
 VObject* GetContextApplicationInfo();
 std::string GetContextDataDir();
 std::string GetContextExternalRoot();
-Value HTGetLooper(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value HTInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value HTQuit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value HTQuitSafely(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value HTRun(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value HTStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value InstrCallActivityOnCreate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value InstrCallApplicationOnCreate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value InstrNewApplication(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

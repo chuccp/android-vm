@@ -6,17 +6,17 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include "coroutine/guest_task.h"
+#include "runtime_lib/condition_variable.h"
+#include "runtime_lib/mutex.h"
+#include "runtime_lib/timer_queue.h"
 
 namespace dexvm::coroutine {
 
@@ -76,7 +76,7 @@ class Scheduler {
   // pred 在锁内调用，不得再调用调度器接口。
   template <typename Pred>
   void WaitWhile(WaitState kind, Pred&& pred) {
-    std::unique_lock<std::mutex> lock(mu_);
+    runtime_lib::VmUniqueLock lock(mu_);
     GuestTask* task = CurrentTaskLocked();
     while (!pred()) {
       RegisterWaiterLocked(task, kind);
@@ -93,7 +93,7 @@ class Scheduler {
   // pred 在锁内调用，不得再调用调度器接口。
   template <typename Pred>
   bool WaitGen(WaitState kind, TimePoint deadline, Pred&& pred) {
-    std::unique_lock<std::mutex> lock(mu_);
+    runtime_lib::VmUniqueLock lock(mu_);
     GuestTask* task = CurrentTaskLocked();
     for (;;) {
       if (pred()) return true;
@@ -127,7 +127,7 @@ class Scheduler {
   // 锁内变更谓词状态并 wake（14.8：wake 与谓词变更同锁）。
   template <typename Mutate>
   bool UpdateAndWake(GuestTask* waiter, WaitState expected, Mutate&& mutate) {
-    std::lock_guard<std::mutex> lock(mu_);
+    runtime_lib::VmLockGuard lock(mu_);
     mutate();
     bool woke = WakeLocked(waiter, expected);
     if (woke) cv_.notify_all();
@@ -183,19 +183,15 @@ class Scheduler {
   void ParkSuspendedLocked(GuestTask* task);   // kSafepoint 停顿
   void CompleteTaskLocked(GuestTask* task);
   bool AllWorkDoneLocked() const;
-  bool WaitForEventLocked(std::unique_lock<std::mutex>& lock, TimePoint run_deadline);
+  bool WaitForEventLocked(runtime_lib::VmUniqueLock& lock,
+                          TimePoint run_deadline);
   uint32_t EffectivePriorityLocked(const GuestTask* task) const;
-
-  struct TimerEntry {
-    GuestTask* task;
-    uint64_t epoch;
-  };
 
   static constexpr size_t kPriorityLevels = 4;
   static constexpr uint64_t kAgingInterval = 8;  // 每 8 个 pop 提升一级（防饿死）
 
-  mutable std::mutex mu_;
-  std::condition_variable cv_;
+  mutable runtime_lib::VmMutex mu_;
+  runtime_lib::VmCondVar cv_;
 
   Carrier carrier_;
   UContextStorage sched_uc_{};  // 调度器上下文（fiber swap 对端）
@@ -203,7 +199,7 @@ class Scheduler {
   std::vector<std::unique_ptr<GuestTask>> tasks_;  // 所有权（对象保留至析构）
   std::deque<GuestTask*> ready_[kPriorityLevels];  // 14.7 ReadyQueue：priority+FIFO
   std::unordered_map<WaitState, std::vector<GuestTask*>> waiters_;  // 14.8 WaitQueue
-  std::multimap<TimePoint, TimerEntry> timers_;                     // 14.8 TimerHeap
+  runtime_lib::VmTimerQueue timers_;                                // 14.8 TimerHeap
   std::vector<GuestTask*> suspended_;                               // 14.12 停顿
 
   uint64_t next_task_id_ = 0;

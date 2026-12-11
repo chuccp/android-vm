@@ -26,8 +26,13 @@ ART 源码仅用于语义对照，不参与构建。
 [`docs/runtime-capability-completion.md`](docs/runtime-capability-completion.md)。
 共享父进程的多 App task、Guest VM PID/UID 身份和状态隔离见
 [`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md)。
-`runtime-libs` 与 native 的职责边界及剩余拆分项见
+`runtime-lib` 与 native 的职责边界及剩余拆分项见
 [`docs/lib-boundary-audit.md`](docs/lib-boundary-audit.md)。
+VM DEX 与宿主能力的锁定分层、facade、handle、HostView 和验收门禁见
+[`docs/vm-host-seam-architecture.md`](docs/vm-host-seam-architecture.md)。
+Go 风格 GMP 多 Carrier 协程、work stealing、Safepoint 和 fiber 栈策略的
+最终方案见
+[`docs/multi-carrier-coroutine-implementation.md`](docs/multi-carrier-coroutine-implementation.md)。
 
 快速导航：[当前状态](#当前状态) · [构建](#构建) · [运行](#运行) ·
 [MCP 自动化](#mcp-自动化) · [测试](#测试) · [故障排查](#故障排查) ·
@@ -35,13 +40,14 @@ ART 源码仅用于语义对照，不参与构建。
 
 ## 当前状态
 
-最近一次验证日期：2026-12-10。
+最近一次验证日期：2026-12-11。
 
 | 能力 | 状态 |
 | --- | --- |
 | APK 上传、安装、替换、卸载 | 可用 |
 | 普通 Guest APK 会话 | 可用 |
 | 多 Guest App 任务切换 | 可用；共享 Android 父进程，Guest PID/PPID/UID 使用 VM 身份 |
+| Java Thread 家族 | `Thread`/`ThreadGroup`/UEH/ThreadLocal/LockSupport/ThreadLocalRandom 由 runtime-lib 持有；native 只保留 GuestTask、monitor、park/wake seam |
 | Application / Provider / Activity 生命周期 | 可用 |
 | Guest 首帧、增量 ViewPatch | 可用 |
 | 宿主真实 View 控件物化 | 可用 |
@@ -564,7 +570,7 @@ DexVmMcp
 ## 设计约束
 
 1. Android/AOSP 可观察语义是唯一验收标准。
-2. 能用 `runtime-libs` Java 源码表达的能力不放进 native。
+2. 能用 `runtime-lib` Java 源码表达的能力不放进 native。
 3. VM 只负责必须由运行时管理的能力。
 4. 宿主真实能力通过显式 bridge 暴露，不使用静默假实现。
 5. View 一旦物化为宿主控件，measure/layout 由宿主 Android 负责。
@@ -664,6 +670,6 @@ MCP tool schema 为准。
 | [`docs/apk-launch-optimization-and-capability-gaps.md`](docs/apk-launch-optimization-and-capability-gaps.md) | APK 启动性能、兼容能力缺口和 AOSP 对照结论 |
 | [`docs/apk-launch-optimization-implementation.md`](docs/apk-launch-optimization-implementation.md) | 启动优化代码变更集、实施顺序、测试和性能门槛 |
 | [`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md) | 多 App task、共享父进程和 Guest PID/UID 映射 |
-| [`docs/lib-boundary-audit.md`](docs/lib-boundary-audit.md) | `runtime-libs` 与 native 的边界及剩余拆分项 |
+| [`docs/lib-boundary-audit.md`](docs/lib-boundary-audit.md) | `runtime-lib` 与 native 的边界及剩余拆分项 |
 
 第三方 ART 参考快照和 OpenJDK 法律声明保留各自原始说明，不属于项目文档。

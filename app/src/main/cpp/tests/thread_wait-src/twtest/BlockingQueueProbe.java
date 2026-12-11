@@ -1,6 +1,8 @@
 package twtest;
 
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -80,6 +82,63 @@ public class BlockingQueueProbe {
             sb.append(check(q3.poll() == null, "lbq-poll-empty"));
         } catch (Throwable e) {
             sb.append("lbq-offer-poll: FAIL ").append(e).append('\n');
+        }
+
+        try {
+            ArrayBlockingQueue<String> array =
+                    new ArrayBlockingQueue<String>(2, true);
+            boolean offered = array.offer("a") && array.offer("b")
+                    && !array.offer("c");
+            boolean ordered = "a".equals(array.take())
+                    && "b".equals(array.take());
+            sb.append(check(offered && ordered, "abq-offer-order"));
+        } catch (Throwable e) {
+            sb.append("abq: FAIL ").append(e).append('\n');
+        }
+
+        try {
+            final SynchronousQueue<String> sync =
+                    new SynchronousQueue<String>(true);
+            final String[] delivered = new String[1];
+            Thread consumer = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        delivered[0] = sync.take();
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }, "sync-consumer");
+            consumer.start();
+            Thread.sleep(10L);
+            boolean offered = sync.offer("rendezvous");
+            consumer.join(3000L);
+            sb.append(check(offered && "rendezvous".equals(delivered[0]),
+                    "synchronous-offer-take"));
+        } catch (Throwable e) {
+            sb.append("synchronous-offer-take: FAIL ").append(e).append('\n');
+        }
+
+        try {
+            final SynchronousQueue<String> sync =
+                    new SynchronousQueue<String>();
+            Thread producer = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        sync.put("exchange");
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }, "sync-producer");
+            producer.start();
+            Thread.sleep(10L);
+            String value = sync.poll(300L, TimeUnit.MILLISECONDS);
+            producer.join(3000L);
+            sb.append(check("exchange".equals(value),
+                    "synchronous-put-poll"));
+        } catch (Throwable e) {
+            sb.append("synchronous-put-poll: FAIL ").append(e).append('\n');
         }
         return sb.toString();
     }

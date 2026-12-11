@@ -3,11 +3,11 @@
 // 每探针经 RunGuestMain 以 main GuestTask 进调度器执行（GuestTask 1:1 线程模型，
 // docs 04 章 14.2/14.8），逐探针调用 static String run()，按行判定
 // "name: OK"/"name: FAIL ..."。
-// 覆盖缺口：Thread.start/join/interrupt、Object.wait/notify/notifyAll、
-// LinkedBlockingQueue.take/put 端到端、Unsafe.park/unpark、UEH 骨架、
-// 多 GuestTask 并发推进（8 线程）。
+// 覆盖：Thread.start/join/interrupt、Object.wait/notify/notifyAll、
+// Unsafe.park/unpark、UEH、Thread Java owner、HandlerThread 和 VM primitive
+// facade。普通 JDK/JUC 类由宿主反射加载，只能由 Android host integration
+// 验证；本 hostless harness 不注册这些探针。
 #include <cstdio>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
   std::printf("== thread/wait smoke ==\n");
 
   const std::string runtime_dex =
-      argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
+      argc > 1 ? argv[1] : "runtime-lib/build/outputs/apk/debug/runtime-lib-debug.apk";
   const std::string fixture_dex =
       argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/thread_wait.dex";
 
@@ -169,9 +169,11 @@ int main(int argc, char** argv) {
       {"interrupt", "Ltwtest/InterruptProbe;"},
       {"wait-notify", "Ltwtest/WaitNotifyProbe;"},
       {"concurrent", "Ltwtest/ConcurrentProbe;"},
-      {"blocking-queue", "Ltwtest/BlockingQueueProbe;"},
       {"park", "Ltwtest/ParkProbe;"},
       {"ueh", "Ltwtest/UehProbe;"},
+      {"primitive-facades", "Ltwtest/PrimitiveFacadeProbe;"},
+      {"thread-java-state", "Ltwtest/ThreadJavaStateProbe;"},
+      {"handler-thread", "Ltwtest/HandlerThreadProbe;"},
   };
 
   bool all_ok = true;

@@ -1,0 +1,122 @@
+#include "contract/host_jni/runtime_backend_jni.h"
+
+#include <string>
+#include <vector>
+
+#include "core/font_worker.h"
+#include "core/skia_path_worker.h"
+#include "core/tls_bridge.h"
+
+namespace dexvm::contract {
+
+jlong NativeSkiaPathNextRequest(JNIEnv*, jclass) {
+  return static_cast<jlong>(dexvm::runtime::HostSkiaPathNextRequest());
+}
+
+jbyteArray NativeSkiaPathRequest(JNIEnv* env, jclass, jlong id) {
+  std::vector<uint8_t> request =
+      dexvm::runtime::HostSkiaPathRequestBytes(static_cast<uint64_t>(id));
+  if (request.empty()) return nullptr;
+  jbyteArray array =
+      env->functions->NewByteArray(env, static_cast<jsize>(request.size()));
+  if (array == nullptr) return nullptr;
+  env->functions->SetByteArrayRegion(
+      env, array, 0, static_cast<jsize>(request.size()),
+      reinterpret_cast<const jbyte*>(request.data()));
+  return array;
+}
+
+void NativeSkiaPathComplete(JNIEnv* env, jclass, jlong id, jbyteArray response) {
+  std::vector<uint8_t> bytes;
+  if (response != nullptr) {
+    const jsize length = env->functions->GetArrayLength(env, response);
+    if (length > 0) {
+      bytes.resize(static_cast<size_t>(length));
+      env->functions->GetByteArrayRegion(
+          env, response, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
+    }
+  }
+  dexvm::runtime::HostSkiaPathComplete(static_cast<uint64_t>(id), bytes);
+}
+
+jlong NativeFontNextRequest(JNIEnv*, jclass) {
+  return static_cast<jlong>(dexvm::runtime::HostFontNextRequest());
+}
+
+jint NativeFontOp(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontOp(static_cast<uint64_t>(id));
+}
+
+jint NativeFontStyle(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontStyle(static_cast<uint64_t>(id));
+}
+
+jfloat NativeFontSize(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontSize(static_cast<uint64_t>(id));
+}
+
+jlong NativeFontBase(JNIEnv*, jclass, jlong id) {
+  return static_cast<jlong>(
+      dexvm::runtime::HostFontBase(static_cast<uint64_t>(id)));
+}
+
+jstring NativeFontString(JNIEnv* env, jclass, jlong id) {
+  std::string value =
+      dexvm::runtime::HostFontString(static_cast<uint64_t>(id));
+  return env->functions->NewStringUTF(env, value.c_str());
+}
+
+jstring NativeFontText(JNIEnv* env, jclass, jlong id) {
+  std::u16string value =
+      dexvm::runtime::HostFontText(static_cast<uint64_t>(id));
+  return env->functions->NewString(
+      env, reinterpret_cast<const jchar*>(value.data()),
+      static_cast<jsize>(value.size()));
+}
+
+void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat width,
+                        jintArray metrics, jboolean metrics_ok) {
+  int32_t out[5] = {0, 0, 0, 0, 0};
+  bool ok = metrics_ok == JNI_TRUE && metrics != nullptr;
+  if (ok && env->functions->GetArrayLength(env, metrics) >= 5) {
+    jint values[5] = {0, 0, 0, 0, 0};
+    env->functions->GetIntArrayRegion(env, metrics, 0, 5, values);
+    for (int i = 0; i < 5; ++i) out[i] = values[i];
+  } else {
+    ok = false;
+  }
+  dexvm::runtime::HostFontComplete(
+      static_cast<uint64_t>(id), handle, width, out, ok);
+}
+
+jbyteArray NativeTlsTake(JNIEnv* env, jclass) {
+  dexvm::runtime::TlsSetBridgeAvailable(true);
+  dexvm::runtime::TlsRequest request;
+  if (!dexvm::runtime::TlsTakeRequest(&request)) return nullptr;
+  std::string operation = dexvm::runtime::TlsEncodeRequest(request);
+  jbyteArray array =
+      env->functions->NewByteArray(env, static_cast<jsize>(operation.size()));
+  if (array == nullptr) return nullptr;
+  env->functions->SetByteArrayRegion(
+      env, array, 0, static_cast<jsize>(operation.size()),
+      reinterpret_cast<const jbyte*>(operation.data()));
+  return array;
+}
+
+void NativeTlsReply(JNIEnv* env, jclass, jlong id, jint status, jlong handle,
+                    jbyteArray data) {
+  std::string bytes;
+  if (data != nullptr) {
+    const jsize length = env->functions->GetArrayLength(env, data);
+    if (length > 0) {
+      bytes.resize(static_cast<size_t>(length));
+      env->functions->GetByteArrayRegion(
+          env, data, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
+    }
+  }
+  dexvm::runtime::TlsDeliverReply(
+      static_cast<int64_t>(id), static_cast<int32_t>(status),
+      static_cast<int64_t>(handle), bytes);
+}
+
+}  // namespace dexvm::contract
