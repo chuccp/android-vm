@@ -1737,6 +1737,14 @@ Value ViewPerformClick(VMState &state, VObject *self, const Value *args,
   (void)n;
   *ok = true;
   VObject *listener = FindClickListener(state, self);
+  if (listener == nullptr) {
+    VField *navigation =
+        FindInstanceField(self->klass, "mNavigationClickListener");
+    if (navigation != nullptr) {
+      listener =
+          reinterpret_cast<VObject *>(GetRefField(self, navigation->offset));
+    }
+  }
   if (listener != nullptr) {
     Value av{};
     av.ref = self;

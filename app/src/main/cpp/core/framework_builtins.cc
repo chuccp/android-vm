@@ -213,7 +213,6 @@ Value ViewDispatchTouchEvent(VMState& state, VObject* self, const Value* args, s
     state.ClearException();
     handled.i = 0;
   }
-  if (handled.i != 0) return handled;
 
   Value action_value{};
   if (!CallVirtual(state, args[0].ref ? reinterpret_cast<VObject*>(args[0].ref) : nullptr,
@@ -267,7 +266,9 @@ Value ViewDispatchTouchEvent(VMState& state, VObject* self, const Value* args, s
     return handled;
   }
   auto pressed = state.guest.touch_pressed.find(self);
-  if (pressed == state.guest.touch_pressed.end() || !pressed->second) return handled;
+  const bool is_pressed =
+      pressed != state.guest.touch_pressed.end() && pressed->second;
+  if (!is_pressed) return handled;
   if (action == 2) {
     Value x{};
     Value y{};
@@ -306,7 +307,12 @@ Value ViewDispatchTouchEvent(VMState& state, VObject* self, const Value* args, s
     return handled;
   }
   if (action == 1) {
-    if (clickable && !state.guest.touch_long_dispatched[self]) {
+    // Some host-backed widgets (notably Toolbar) consume ACTION_DOWN in
+    // onTouchEvent but do not consume ACTION_UP. Their guest listener still
+    // needs AOSP performClick semantics. If onTouchEvent already consumed UP it
+    // has already performed the click, so only fill the missing path here.
+    if (clickable && handled.i == 0 &&
+        !state.guest.touch_long_dispatched[self]) {
       Value click_result{};
       if (!CallVirtual(state, self, "performClick", {}, "Z", nullptr, 0, &click_result)) {
         state.ClearException();
@@ -388,6 +394,11 @@ Value ViewDispatchGenericMotionEvent(VMState& state, VObject* self,
   return handled;
 }
 }  // namespace
+
+Value DispatchGuestViewTouch(VMState& state, VObject* self,
+                             const Value* args, size_t n, bool* ok) {
+  return ViewDispatchTouchEvent(state, self, args, n, ok);
+}
 
 ObjHeader* GetViewOverlayObject(VMState& state, VObject* view) {
   auto existing = state.guest.view_overlays.find(view);
@@ -3489,6 +3500,68 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
   return nullptr;
 }
 
+namespace {
+
+Value VmHostResGetString(VMState& state, VObject*, const Value* args,
+                         size_t n, bool* ok) {
+  VObject* resources =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  return ResGetString(state, resources, n > 1 ? args + 1 : args,
+                      n > 1 ? n - 1 : 0, ok);
+}
+
+Value VmHostResGetColor(VMState& state, VObject*, const Value* args,
+                        size_t n, bool* ok) {
+  VObject* resources =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  return ResGetColor(state, resources, n > 1 ? args + 1 : args,
+                     n > 1 ? n - 1 : 0, ok);
+}
+
+Value VmHostResGetDimension(VMState& state, VObject*, const Value* args,
+                            size_t n, bool* ok) {
+  VObject* resources =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  return ResGetDimension(state, resources, n > 1 ? args + 1 : args,
+                         n > 1 ? n - 1 : 0, ok);
+}
+
+Value VmHostResGetDimensionPx(VMState& state, VObject*, const Value* args,
+                              size_t n, bool* ok) {
+  VObject* resources =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  return ResGetDimensionPx(state, resources, n > 1 ? args + 1 : args,
+                           n > 1 ? n - 1 : 0, ok);
+}
+
+Value VmHostResGetInteger(VMState& state, VObject*, const Value* args,
+                          size_t n, bool* ok) {
+  VObject* resources =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  return ResGetInteger(state, resources, n > 1 ? args + 1 : args,
+                       n > 1 ? n - 1 : 0, ok);
+}
+
+Value VmHostResGetBoolean(VMState& state, VObject*, const Value* args,
+                          size_t n, bool* ok) {
+  VObject* resources =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  return ResGetBoolean(state, resources, n > 1 ? args + 1 : args,
+                       n > 1 ? n - 1 : 0, ok);
+}
+
+Value VmHostClassLoaderGet(VMState& state, VObject*, const Value*, size_t,
+                           bool* ok) {
+  Value result{};
+  auto* loader = state.linker->loaders().default_app();
+  result.ref = loader == nullptr
+      ? nullptr : reinterpret_cast<ObjHeader*>(loader->loader_object);
+  *ok = result.ref != nullptr;
+  return result;
+}
+
+}  // namespace
+
 void RegisterFrameworkBuiltins(ClassLinker* linker) {
   if (linker == nullptr) return;
   // 幂等：framework 内建已登记
@@ -3522,6 +3595,46 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
 
   (void)RegisterApplicationBuiltins(linker, all, object, ctor, prot, pub, stat);
   RegisterContentResourcesBuiltins(linker, all, object, ctor, pub, stat);
+  {
+    VClass* vm_resources = MakeClass(
+        linker, &all, "Landroid/content/res/VmHostResources;", object, 0,
+        pub | kAccFinal);
+    if (vm_resources != nullptr) {
+      AddIntrinsicMethod(vm_resources, "getString",
+                         {"Landroid/content/res/Resources;", "I"},
+                         "Ljava/lang/String;", stat,
+                         VmHostResGetString);
+      AddIntrinsicMethod(vm_resources, "getColor",
+                         {"Landroid/content/res/Resources;", "I"}, "I", stat,
+                         VmHostResGetColor);
+      AddIntrinsicMethod(vm_resources, "getDimension",
+                         {"Landroid/content/res/Resources;", "I"}, "F", stat,
+                         VmHostResGetDimension);
+      AddIntrinsicMethod(vm_resources, "getDimensionPixelOffset",
+                         {"Landroid/content/res/Resources;", "I"}, "I", stat,
+                         VmHostResGetDimensionPx);
+      AddIntrinsicMethod(vm_resources, "getDimensionPixelSize",
+                         {"Landroid/content/res/Resources;", "I"}, "I", stat,
+                         VmHostResGetDimensionPx);
+      AddIntrinsicMethod(vm_resources, "getInteger",
+                         {"Landroid/content/res/Resources;", "I"}, "I", stat,
+                         VmHostResGetInteger);
+      AddIntrinsicMethod(vm_resources, "getBoolean",
+                         {"Landroid/content/res/Resources;", "I"}, "Z", stat,
+                         VmHostResGetBoolean);
+      AddIntrinsicMethod(
+          vm_resources, "getAppResources", {"Landroid/content/Context;"},
+          "Landroid/content/res/Resources;", stat, CtxGetResources);
+    }
+    VClass* vm_class_loader =
+        MakeClass(linker, &all, "Landroid/content/VmHostClassLoader;",
+                  object, 0, pub_final);
+    if (vm_class_loader != nullptr) {
+      AddIntrinsicMethod(vm_class_loader, "get", {},
+                         "Ljava/lang/ClassLoader;", stat,
+                         VmHostClassLoaderGet);
+    }
+  }
   VClass* view_group = RegisterViewDomainBuiltins(
       linker, all, object, ctor, prot, pub, stat);
   RegisterOsPlatformBuiltins(linker, all, object, ctor, pub, stat, pub_final,
@@ -3547,6 +3660,45 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
   const uint32_t pub = kAccPublic;
   const uint32_t stat = kAccPublic | kAccStatic;
   const uint32_t pub_final = pub | kAccFinal;
+
+  VClass* vm_resources = MakeClass(
+      linker, &all, "Landroid/content/res/VmHostResources;", object, 0,
+      pub_final);
+  if (vm_resources != nullptr) {
+    AddIntrinsicMethod(vm_resources, "getString",
+                       {"Landroid/content/res/Resources;", "I"},
+                       "Ljava/lang/String;", stat,
+                       VmHostResGetString);
+    AddIntrinsicMethod(vm_resources, "getColor",
+                       {"Landroid/content/res/Resources;", "I"}, "I", stat,
+                       VmHostResGetColor);
+    AddIntrinsicMethod(vm_resources, "getDimension",
+                       {"Landroid/content/res/Resources;", "I"}, "F", stat,
+                       VmHostResGetDimension);
+    AddIntrinsicMethod(vm_resources, "getDimensionPixelOffset",
+                       {"Landroid/content/res/Resources;", "I"}, "I", stat,
+                       VmHostResGetDimensionPx);
+    AddIntrinsicMethod(vm_resources, "getDimensionPixelSize",
+                       {"Landroid/content/res/Resources;", "I"}, "I", stat,
+                       VmHostResGetDimensionPx);
+    AddIntrinsicMethod(vm_resources, "getInteger",
+                       {"Landroid/content/res/Resources;", "I"}, "I", stat,
+                       VmHostResGetInteger);
+    AddIntrinsicMethod(vm_resources, "getBoolean",
+                       {"Landroid/content/res/Resources;", "I"}, "Z", stat,
+                       VmHostResGetBoolean);
+    AddIntrinsicMethod(
+        vm_resources, "getAppResources", {"Landroid/content/Context;"},
+        "Landroid/content/res/Resources;", stat, CtxGetResources);
+  }
+  VClass* vm_class_loader =
+      MakeClass(linker, &all, "Landroid/content/VmHostClassLoader;", object,
+                0, pub_final);
+  if (vm_class_loader != nullptr) {
+    AddIntrinsicMethod(vm_class_loader, "get", {},
+                       "Ljava/lang/ClassLoader;", stat,
+                       VmHostClassLoaderGet);
+  }
 
   VClass* vm_looper =
       MakeClass(linker, &all, "Landroid/os/VmLooper;", object, 0, pub_final);

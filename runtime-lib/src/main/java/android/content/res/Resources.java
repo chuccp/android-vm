@@ -4,6 +4,10 @@ import android.util.DisplayMetrics;
 
 /** Guest resource surface with host-independent defaults. */
 public class Resources {
+    // Field offsets 0/8 are populated by the native resource seam with the
+    // active APK path and package name. Keep these first in the object layout.
+    private String mApkPath;
+    private String mPackageName;
     private final DisplayMetrics mDisplayMetrics = new DisplayMetrics();
 
     public Resources() {
@@ -14,39 +18,54 @@ public class Resources {
     }
 
     public Configuration getConfiguration() {
-        return new Configuration();
+        Configuration configuration = new Configuration();
+        configuration.density = mDisplayMetrics.density > 0
+                ? mDisplayMetrics.density : 2.0f;
+        configuration.densityDpi = mDisplayMetrics.densityDpi > 0
+                ? mDisplayMetrics.densityDpi : 320;
+        configuration.screenWidthDp =
+                (int) (mDisplayMetrics.widthPixels / configuration.density);
+        configuration.screenHeightDp =
+                (int) (mDisplayMetrics.heightPixels / configuration.density);
+        configuration.smallestScreenWidthDp = Math.min(
+                configuration.screenWidthDp, configuration.screenHeightDp);
+        configuration.orientation = mDisplayMetrics.widthPixels
+                > mDisplayMetrics.heightPixels
+                ? Configuration.ORIENTATION_LANDSCAPE
+                : Configuration.ORIENTATION_PORTRAIT;
+        return configuration;
     }
 
     public float getDimension(int id) {
-        return 0f;
+        return VmHostResources.getDimension(this, id);
     }
 
     public int getDimensionPixelOffset(int id) {
-        return 0;
+        return VmHostResources.getDimensionPixelOffset(this, id);
     }
 
     public int getDimensionPixelSize(int id) {
-        return 0;
+        return VmHostResources.getDimensionPixelSize(this, id);
     }
 
     public int getColor(int id) {
-        return 0;
+        return VmHostResources.getColor(this, id);
     }
 
     public int getInteger(int id) {
-        return 0;
+        return VmHostResources.getInteger(this, id);
     }
 
     public boolean getBoolean(int id) {
-        return false;
+        return VmHostResources.getBoolean(this, id);
     }
 
     public CharSequence getText(int id) {
-        return "";
+        return getString(id);
     }
 
     public String getString(int id) {
-        return "";
+        return VmHostResources.getString(this, id);
     }
 
     public CharSequence[] getTextArray(int id) {

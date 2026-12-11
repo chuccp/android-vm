@@ -1999,6 +1999,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         }
     }
 
+    // AccessibilityDelegate dispatches here, matching AOSP's internal event
+    // path. Calling the public methods from the delegate would loop forever:
+    // public -> delegate -> public.
+    void sendAccessibilityEventInternal(int eventType) {
+    }
+
+    void sendAccessibilityEventUncheckedInternal(AccessibilityEvent event) {
+    }
+
     public void setAccessibilityPaneTitle(CharSequence accessibilityPaneTitle) {
         mAccessibilityPaneTitle = accessibilityPaneTitle;
         if (mViewTreeObserver != null) mViewTreeObserver.dispatchOnGlobalLayout();
@@ -2702,8 +2711,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public static class AccessibilityDelegate {
-        public void sendAccessibilityEvent(View host, int eventType) { host.sendAccessibilityEvent(eventType); }
-        public void sendAccessibilityEventUnchecked(View host, AccessibilityEvent event) { host.sendAccessibilityEventUnchecked(event); }
+        public void sendAccessibilityEvent(View host, int eventType) {
+            host.sendAccessibilityEventInternal(eventType);
+        }
+        public void sendAccessibilityEventUnchecked(View host, AccessibilityEvent event) {
+            host.sendAccessibilityEventUncheckedInternal(event);
+        }
         public boolean dispatchPopulateAccessibilityEvent(View host, AccessibilityEvent event) { return false; }
         public void onPopulateAccessibilityEvent(View host, AccessibilityEvent event) { }
         public void onInitializeAccessibilityEvent(View host, AccessibilityEvent event) { }

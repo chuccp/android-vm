@@ -33,6 +33,12 @@ import java.util.Map;
  */
 public final class GuestSceneView extends FrameLayout {
     private final SceneCanvasRenderer renderer = new SceneCanvasRenderer(this);
+    private final android.graphics.Paint sceneBackgroundPaint =
+            new android.graphics.Paint();
+    private final android.graphics.Paint drawerScrimPaint =
+            new android.graphics.Paint();
+    private View drawerPanel;
+    private View drawerHeaderPanel;
     private final Map<Integer, SceneDecoder.Node> nodesById = new HashMap<>();
     private final Map<Integer, List<SceneDecoder.Node>> children = new HashMap<>();
     private final Map<Integer, GuestSurfaceHostView> surfaceViews = new HashMap<>();
@@ -50,6 +56,7 @@ public final class GuestSceneView extends FrameLayout {
     private View popupAnchor;
     private String apkPath;
     private int pressedLongObjectId;
+    private int pressedHostClickObjectId;
     private float downX;
     private float downY;
     private boolean longPressFired;
@@ -79,6 +86,7 @@ public final class GuestSceneView extends FrameLayout {
         setFocusable(true);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         setContentDescription("Guest application");
+        drawerScrimPaint.setColor(0x73000000);
         accessibility = new GuestAccessibilityBridge(this, this);
         accessibilityAnchor = new SceneAccessibilityAnchor(context);
         anchorAccessibility = new GuestAccessibilityBridge(this, accessibilityAnchor);
@@ -124,6 +132,12 @@ public final class GuestSceneView extends FrameLayout {
             return false;
         }
         if (decoded == null || decoded.layers.isEmpty() || decoded.nodes.isEmpty()) {
+            android.util.Log.w("DexVmScene",
+                    "scene decode rejected kind=" + kind
+                            + " frameRevision=" + (frame == null ? -1 : frame.revision)
+                            + " decoded=" + (decoded == null ? "null" : decoded.revision)
+                            + " layers=" + (decoded == null ? -1 : decoded.layers.size())
+                            + " nodes=" + (decoded == null ? -1 : decoded.nodes.size()));
             return false;
         }
         Map<Integer, SceneDecoder.Resource> previousResources = frame == null
@@ -195,6 +209,18 @@ public final class GuestSceneView extends FrameLayout {
 
     public boolean isVisible(SceneDecoder.Node node) {
         return effectiveAlpha(node) > 0f;
+    }
+
+    boolean shouldDrawNode(SceneDecoder.Node node) {
+        SceneDecoder.Node drawer = openDrawerNode();
+        if (drawer == null || node == null) return true;
+        SceneDecoder.Node current = node;
+        for (int depth = 0; current != null && depth < 128; depth++) {
+            if (current.objectId == drawer.objectId) return true;
+            if (current.parentId == 0xFFFFFFFF) break;
+            current = node(current.parentId);
+        }
+        return false;
     }
 
     public void clearScene() {
@@ -278,6 +304,30 @@ public final class GuestSceneView extends FrameLayout {
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (frame == null) return;
+        SceneDecoder.Node drawer = openDrawerNode();
+        if (drawer != null) {
+            float[] origin = absoluteOrigin(drawer);
+            sceneBackgroundPaint.setColor(Color.WHITE);
+            canvas.drawRect(origin[0], origin[1],
+                    origin[0] + drawer.bounds[2] - drawer.bounds[0],
+                    origin[1] + drawer.bounds[3] - drawer.bounds[1],
+                    sceneBackgroundPaint);
+            SceneDecoder.Node header = drawerHeaderNode(drawer);
+            if (header != null) {
+                float[] headerOrigin = absoluteOrigin(header);
+                sceneBackgroundPaint.setColor(0xFF0E3B33);
+                canvas.drawRect(headerOrigin[0], headerOrigin[1],
+                        headerOrigin[0] + header.bounds[2] - header.bounds[0],
+                        headerOrigin[1] + header.bounds[3] - header.bounds[1],
+                        sceneBackgroundPaint);
+            }
+        }
+        for (SceneDecoder.Node node : frame.nodes) {
+            if (node.backgroundResourceId != 0
+                    || Color.alpha(node.backgroundColor) != 0) {
+                renderer.drawNodeBackground(canvas, node);
+            }
+        }
         for (SceneDecoder.Layer layer : frame.layers) {
             if (layer.dim > 0f) {
                 int alpha = Math.max(0, Math.min(255, Math.round(layer.dim * 255f)));
@@ -289,6 +339,11 @@ public final class GuestSceneView extends FrameLayout {
     @Override
     protected void dispatchDraw(Canvas canvas) {
         super.dispatchDraw(canvas);
+        int drawerWidth = openDrawerWidth();
+        if (drawerWidth > 0 && drawerWidth < getWidth()) {
+            canvas.drawRect(drawerWidth, 0, getWidth(), getHeight(),
+                    drawerScrimPaint);
+        }
         if (transientOverscrollAt == 0) return;
         long elapsed = SystemClock.uptimeMillis() - transientOverscrollAt;
         if (elapsed >= 220) {
@@ -299,6 +354,43 @@ public final class GuestSceneView extends FrameLayout {
                 transientOverscrollX, transientOverscrollY,
                 1f - elapsed / 220f);
         postInvalidateOnAnimation();
+    }
+
+    private int openDrawerWidth() {
+        SceneDecoder.Node drawer = openDrawerNode();
+        return drawer == null ? 0 : drawer.bounds[2] - drawer.bounds[0];
+    }
+
+    private SceneDecoder.Node openDrawerNode() {
+        if (frame == null) return null;
+        int viewportWidth = Math.max(1, frame.viewportWidth);
+        int viewportHeight = Math.max(1, frame.viewportHeight);
+        for (SceneDecoder.Layer layer : frame.layers) {
+            for (SceneDecoder.Node node : frame.nodes) {
+                if (node.parentId != layer.rootId || !isVisible(node)) continue;
+                int width = node.bounds[2] - node.bounds[0];
+                int height = node.bounds[3] - node.bounds[1];
+                if (node.bounds[0] == 0 && width >= 120
+                        && width < viewportWidth
+                        && height >= viewportHeight * 9 / 10) {
+                    return node;
+                }
+            }
+        }
+        return null;
+    }
+
+    private SceneDecoder.Node drawerHeaderNode(SceneDecoder.Node drawer) {
+        if (frame == null) return null;
+        int limit = frame.viewportHeight / 3;
+        for (SceneDecoder.Node node : frame.nodes) {
+            if (node.parentId != drawer.objectId || !isVisible(node)) continue;
+            int height = node.bounds[3] - node.bounds[1];
+            if (node.bounds[1] == 0 && height > 0 && height < limit) {
+                return node;
+            }
+        }
+        return null;
     }
 
     private final class SceneAccessibilityAnchor extends TextView {
@@ -412,11 +504,16 @@ public final class GuestSceneView extends FrameLayout {
             downX = event.getX();
             downY = event.getY();
             longPressFired = false;
+            pressedHostClickObjectId = 0;
             for (int i = frame.layers.size() - 1; i >= 0; i--) {
                 SceneDecoder.Node root = node(frame.layers.get(i).rootId);
                 SceneDecoder.Node hit = root == null ? null
                         : hitNode(root, new Matrix(), event.getX(), event.getY());
                 if (hit != null) {
+                    if (hit.kind == SceneDecoder.NODE_HOST_VIEW
+                            && (hit.flags & SceneDecoder.FLAG_CLICKABLE) != 0) {
+                        pressedHostClickObjectId = hit.objectId;
+                    }
                     if ((hit.flags & SceneDecoder.FLAG_EDITABLE) != 0) {
                         NativeBridge.nativeDispatchViewFocus(hit.objectId, true);
                         focusEditor(hit);
@@ -435,6 +532,22 @@ public final class GuestSceneView extends FrameLayout {
             pressedLongObjectId = 0;
         }
         dispatchRawTouch(event);
+        if (action == MotionEvent.ACTION_UP && !longPressFired
+                && pressedHostClickObjectId != 0) {
+            int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            float dx = event.getX() - downX;
+            float dy = event.getY() - downY;
+            if (dx * dx + dy * dy <= slop * slop) {
+                // Host-backed nodes use the semantic click回灌 path. Their
+                // reflected dispatchTouchEvent does not reliably reach the Guest
+                // listener, while objectId click is stable and synchronous.
+                NativeBridge.nativeDispatchViewObjectClick(pressedHostClickObjectId);
+            }
+        }
+        if (action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_CANCEL) {
+            pressedHostClickObjectId = 0;
+        }
         performClick();
         return true;
     }
@@ -595,6 +708,7 @@ public final class GuestSceneView extends FrameLayout {
             positionProxy(view, node);
         }
         rebuildRenderBands(wanted);
+        syncDrawerPanels(openDrawerNode(), hostViewAttachments);
         if (popupAnchor != null) popupAnchor.bringToFront();
         if (editor != null && editor.getVisibility() == VISIBLE) editor.bringToFront();
         accessibilityAnchor.bringToFront();
@@ -602,6 +716,7 @@ public final class GuestSceneView extends FrameLayout {
 
     private void syncHostViews() {
         if (frame == null) return;
+        SceneDecoder.Node drawer = openDrawerNode();
         Map<Integer, SceneDecoder.Node> wanted = new HashMap<>();
         Map<Integer, View> wantedViews = new HashMap<>();
         for (SceneDecoder.Node node : frame.nodes) {
@@ -636,9 +751,82 @@ public final class GuestSceneView extends FrameLayout {
                 hostViewRoots.put(node.objectId, view);
                 positionProxy(view, node);
             }
-            view.setVisibility(effectivelyVisible(node)
-                    ? VISIBLE : INVISIBLE);
+            boolean visible = effectivelyVisible(node);
+            if (visible && drawer != null) {
+                SceneDecoder.Node current = node;
+                boolean insideDrawer = false;
+                for (int depth = 0; current != null && depth < 128; depth++) {
+                    if (current.objectId == drawer.objectId) {
+                        insideDrawer = true;
+                        break;
+                    }
+                    if (current.parentId == 0xFFFFFFFF) break;
+                    current = node(current.parentId);
+                }
+                visible = insideDrawer;
+            }
+            view.setVisibility(visible ? VISIBLE : INVISIBLE);
             view.setAlpha(node.alpha);
+            if (view instanceof TextView && node.textStyle != 0) {
+                android.graphics.Typeface base =
+                        (node.textStyle & android.graphics.Typeface.BOLD) != 0
+                                ? android.graphics.Typeface.DEFAULT_BOLD
+                                : android.graphics.Typeface.DEFAULT;
+                ((TextView) view).setTypeface(base, node.textStyle);
+            }
+        }
+        syncDrawerPanels(drawer, wantedViews);
+    }
+
+    private void syncDrawerPanels(SceneDecoder.Node drawer,
+                                  Map<Integer, View> wantedViews) {
+        if (drawer == null) {
+            if (drawerPanel != null) drawerPanel.setVisibility(GONE);
+            if (drawerHeaderPanel != null) drawerHeaderPanel.setVisibility(GONE);
+            return;
+        }
+        if (drawerPanel == null) {
+            drawerPanel = new View(getContext());
+            drawerPanel.setBackgroundColor(Color.WHITE);
+            addView(drawerPanel);
+        }
+        if (drawerHeaderPanel == null) {
+            drawerHeaderPanel = new View(getContext());
+            drawerHeaderPanel.setBackgroundColor(0xFF0E3B33);
+            addView(drawerHeaderPanel);
+        }
+        drawerPanel.setVisibility(VISIBLE);
+        positionProxy(drawerPanel, drawer);
+        drawerPanel.bringToFront();
+
+        SceneDecoder.Node header = drawerHeaderNode(drawer);
+        if (header == null) {
+            drawerHeaderPanel.setVisibility(GONE);
+        } else {
+            drawerHeaderPanel.setVisibility(VISIBLE);
+            positionProxy(drawerHeaderPanel, header);
+            drawerHeaderPanel.bringToFront();
+        }
+
+        // Menu labels are host proxies; re-stack only drawer descendants above
+        // the opaque panel while leaving the scrim above everything.
+        for (SceneDecoder.Node node : frame.nodes) {
+            if (node.parentId == 0xFFFFFFFF || node.objectId == drawer.objectId) {
+                continue;
+            }
+            View view = wantedViews.get(node.objectId);
+            if (view == null) continue;
+            SceneDecoder.Node current = node;
+            boolean insideDrawer = false;
+            for (int depth = 0; current != null && depth < 128; depth++) {
+                if (current.objectId == drawer.objectId) {
+                    insideDrawer = true;
+                    break;
+                }
+                if (current.parentId == 0xFFFFFFFF) break;
+                current = node(current.parentId);
+            }
+            if (insideDrawer && effectivelyVisible(node)) view.bringToFront();
         }
     }
 

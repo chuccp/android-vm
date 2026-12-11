@@ -38,6 +38,13 @@ Value HostServicesAudioManager(VMState& state, VObject* self,
 void SyncHostViewId(VObject* view, int32_t id);
 void SyncHostViewMeasure(VObject* view, int32_t width_spec, int32_t height_spec);
 void SyncHostText(VObject* view, const std::string& text);
+void SyncHostTextColor(VObject* view, int32_t color);
+void SyncHostTextSize(VObject* view, float size);
+void SyncHostTextStyle(VObject* view, int32_t style);
+void SyncHostGravity(VObject* view, int32_t gravity);
+void SyncHostPadding(VObject* view, int32_t left, int32_t top, int32_t right,
+                     int32_t bottom);
+std::string ResolveHostXmlViewTag(const std::string& tag);
 Value HostViewRegistryFind(VMState& state, VObject* self,
                            const Value* args, size_t n, bool* ok);
 
@@ -137,6 +144,8 @@ Value ViewSetOnClickListener(VMState& state, VObject* self, const Value* args,
                              size_t n, bool* ok);
 Value ViewSetOnLongClickListener(VMState& state, VObject* self, const Value* args,
                                  size_t n, bool* ok);
+Value DispatchGuestViewTouch(VMState& state, VObject* self, const Value* args,
+                             size_t n, bool* ok);
 
 // 外部存储根（AOSP Environment.getExternalStorageDirectory 语义源）：
 // getExternalFilesDir(s)/getExternalCacheDir(s)/getExternalMediaDirs 的路径

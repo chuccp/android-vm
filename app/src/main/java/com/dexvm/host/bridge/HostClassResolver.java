@@ -21,6 +21,31 @@ public final class HostClassResolver {
     private HostClassResolver() {
     }
 
+    /** Resolves an XML tag without maintaining a per-widget allowlist. */
+    public static String resolveViewTag(String tag) {
+        if (tag == null || tag.isEmpty()) return "";
+        ArrayList<String> candidates = new ArrayList<>();
+        if (tag.indexOf('.') > 0) {
+            candidates.add(tag);
+        } else {
+            candidates.add("android.widget." + tag);
+            candidates.add("android.view." + tag);
+            candidates.add("android.webkit." + tag);
+            candidates.add("android.app." + tag);
+        }
+        for (String candidate : candidates) {
+            try {
+                Class<?> type = Class.forName(
+                        candidate, false, HostClassResolver.class.getClassLoader());
+                if (View.class.isAssignableFrom(type)) return descriptor(type);
+            } catch (ClassNotFoundException ignored) {
+            } catch (Throwable error) {
+                Log.w(TAG, "resolveViewTag candidate failed: " + candidate, error);
+            }
+        }
+        return "";
+    }
+
     public static String resolveScannedClasses(String encodedNames) {
         int total = 0;
         int resolved = 0;
@@ -53,38 +78,43 @@ public final class HostClassResolver {
     }
 
     public static String describeScannedClasses(String encodedNames) {
-        StringBuilder out = new StringBuilder();
-        if (encodedNames == null) return "";
-        Deque<Class<?>> pending = new ArrayDeque<>();
-        for (String line : encodedNames.split("\n")) {
-            String name = line.trim();
-            if (name.isEmpty()) continue;
-            try {
-                pending.addLast(Class.forName(
-                        name, false, HostClassResolver.class.getClassLoader()));
-            } catch (Throwable ignored) {
+        try {
+            StringBuilder out = new StringBuilder();
+            if (encodedNames == null) return "";
+            Deque<Class<?>> pending = new ArrayDeque<>();
+            for (String line : encodedNames.split("\n")) {
+                String name = line.trim();
+                if (name.isEmpty()) continue;
+                try {
+                    pending.addLast(Class.forName(
+                            name, false, HostClassResolver.class.getClassLoader()));
+                } catch (Throwable ignored) {
+                }
             }
-        }
-        Set<String> visited = new HashSet<>();
-        while (!pending.isEmpty()) {
-            Class<?> type = pending.removeFirst();
-            if (!visited.add(type.getName())) continue;
-            if (out.length() > 0) out.append('\n');
-            out.append(descriptor(type))
-                    .append('|')
-                    .append(descriptor(type.getSuperclass()))
-                    .append('|');
-            Class<?>[] interfaces = type.getInterfaces();
-            for (int i = 0; i < interfaces.length; i++) {
-                if (i > 0) out.append(',');
-                out.append(descriptor(interfaces[i]));
-                pending.addLast(interfaces[i]);
+            Set<String> visited = new HashSet<>();
+            while (!pending.isEmpty()) {
+                Class<?> type = pending.removeFirst();
+                if (!visited.add(type.getName())) continue;
+                if (out.length() > 0) out.append('\n');
+                out.append(descriptor(type))
+                        .append('|')
+                        .append(descriptor(type.getSuperclass()))
+                        .append('|');
+                Class<?>[] interfaces = type.getInterfaces();
+                for (int i = 0; i < interfaces.length; i++) {
+                    if (i > 0) out.append(',');
+                    out.append(descriptor(interfaces[i]));
+                    pending.addLast(interfaces[i]);
+                }
+                out.append('|').append(type.getModifiers());
+                Class<?> parent = type.getSuperclass();
+                if (parent != null) pending.addLast(parent);
             }
-            out.append('|').append(type.getModifiers());
-            Class<?> parent = type.getSuperclass();
-            if (parent != null) pending.addLast(parent);
+            return out.toString();
+        } catch (Throwable error) {
+            Log.e(TAG, "describeScannedClasses failed input=" + encodedNames, error);
+            return "";
         }
-        return out.toString();
     }
 
     public static String describeScannedMethods(String encodedReferences) {
@@ -161,6 +191,62 @@ public final class HostClassResolver {
             }
         }
         return out.toString();
+    }
+
+    public static String describeClassMethods(String ownerName) {
+        try {
+            Class<?> owner = Class.forName(
+                    ownerName, false, HostClassResolver.class.getClassLoader());
+            String ownerDescriptor = descriptor(owner);
+            StringBuilder out = new StringBuilder();
+            for (Constructor<?> constructor : owner.getDeclaredConstructors()) {
+                appendMethod(out, ownerDescriptor, "<init>",
+                        parameters(constructor.getParameterTypes()), "V",
+                        constructor.getModifiers());
+            }
+            for (Method method : owner.getDeclaredMethods()) {
+                if (method.isSynthetic() || method.isBridge()) continue;
+                appendMethod(out, ownerDescriptor, method.getName(),
+                        parameters(method.getParameterTypes()),
+                        descriptor(method.getReturnType()), method.getModifiers());
+            }
+            return out.toString();
+        } catch (Throwable error) {
+            Log.w(TAG, "dynamic method reflection failed: " + ownerName, error);
+            return "";
+        }
+    }
+
+    public static String describeClassFields(String ownerName) {
+        try {
+            Class<?> owner = Class.forName(
+                    ownerName, false, HostClassResolver.class.getClassLoader());
+            String ownerDescriptor = descriptor(owner);
+            StringBuilder out = new StringBuilder();
+            for (Field field : owner.getDeclaredFields()) {
+                if (field.isSynthetic()) continue;
+                if (out.length() > 0) out.append('\n');
+                out.append(ownerDescriptor).append('|')
+                        .append(field.getName()).append('|')
+                        .append(descriptor(field.getType())).append('|')
+                        .append(field.getModifiers());
+            }
+            return out.toString();
+        } catch (Throwable error) {
+            Log.w(TAG, "dynamic field reflection failed: " + ownerName, error);
+            return "";
+        }
+    }
+
+    private static void appendMethod(StringBuilder out, String owner,
+                                     String name, String parameters,
+                                     String returnDescriptor, int modifiers) {
+        if (out.length() > 0) out.append('\n');
+        out.append(owner).append('|')
+                .append(name).append('|')
+                .append(parameters).append('|')
+                .append(returnDescriptor).append('|')
+                .append(modifiers);
     }
 
     private static Constructor<?> findConstructor(Class<?> type, String parameters) {

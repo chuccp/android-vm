@@ -89,11 +89,41 @@ final class SceneCanvasRenderer {
         int layer = alpha < 255
                 ? canvas.saveLayerAlpha(0, 0, width, height, alpha)
                 : canvas.save();
+        if (isDrawerSurface(node, width, height)) {
+            paint.setColor(Color.WHITE);
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawRect(0, 0, width, height, paint);
+        }
         drawBackground(canvas, node, width, height);
         drawContent(canvas, node, width, height);
         drawOverscrollGlow(canvas, width, height,
                 node.overscroll[0], node.overscroll[1], 1f);
         canvas.restoreToCount(layer);
+        canvas.restoreToCount(save);
+    }
+
+    private boolean isDrawerSurface(SceneDecoder.Node node, int width, int height) {
+        return node.parentId != 0xFFFFFFFF
+                && node.bounds[0] == 0
+                && width >= 120
+                && width < scene.getWidth()
+                && height >= scene.getHeight() * 9 / 10;
+    }
+
+    void drawNodeBackground(Canvas canvas, SceneDecoder.Node node) {
+        int width = Math.max(0, node.bounds[2] - node.bounds[0]);
+        int height = Math.max(0, node.bounds[3] - node.bounds[1]);
+        if (width == 0 || height == 0) return;
+        int save = canvas.save();
+        float[] origin = scene.absoluteOrigin(node);
+        canvas.translate(origin[0], origin[1]);
+        float scaleX = (float) Math.hypot(node.matrix[0], node.matrix[1]);
+        float scaleY = (float) Math.hypot(node.matrix[3], node.matrix[4]);
+        float rotation =
+                (float) Math.toDegrees(Math.atan2(node.matrix[1], node.matrix[0]));
+        if (rotation != 0f) canvas.rotate(rotation);
+        if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
+        drawBackground(canvas, node, width, height);
         canvas.restoreToCount(save);
     }
 

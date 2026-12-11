@@ -90,6 +90,9 @@ struct SessionState {
   std::deque<GuestKeyEvent> key_events;
   std::deque<GenericMotionEvent> generic_motion_events;
   std::deque<std::vector<uint8_t>> frames;
+  // Guest task currently parked in the 50ms session wait. Native input wakes it
+  // immediately instead of waiting for the next timer tick.
+  void* waiting_task = nullptr;
 };
 
 SessionState& CurrentSessionState();

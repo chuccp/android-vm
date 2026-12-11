@@ -77,6 +77,11 @@ bool HasGuestClickListener(VMState &state, VObject *view) {
     return false;
   if (FindClickListener(state, view) != nullptr)
     return true;
+  // Toolbar owns a separate navigation click slot. It is still a real
+  // activation listener and participates in the same touch state machine.
+  VField *navigation = FindInstanceField(view->klass, "mNavigationClickListener");
+  if (navigation != nullptr && GetRefField(view, navigation->offset) != nullptr)
+    return true;
   // CompoundButton 族（CheckBox/RadioButton/ToggleButton 等）：点击语义由
   // performClick 覆写承载（toggle + OnCheckedChangeListener），没有
   // OnClickListener 也必须是宿主可点击节点（AOSP isClickable 语义投影）。
@@ -114,10 +119,7 @@ namespace {
 // 可派发点击语义 = 点击监听器 或 工具栏导航监听器（Toolbar.performClick 覆写
 // 会把导航点击派发到 setNavigationOnClickListener 的 listener）。
 bool HasGuestDispatchListener(VMState &state, VObject *view) {
-  if (HasGuestClickListener(state, view))
-    return true;
-  VField *nav = FindInstanceField(view->klass, "mNavigationClickListener");
-  return nav != nullptr && GetRefField(view, nav->offset) != nullptr;
+  return HasGuestClickListener(state, view);
 }
 
 // 命中 guest view 后按 AOSP 触摸语义派发：落到不可点击子 View 的触摸会被
@@ -126,6 +128,57 @@ bool HasGuestDispatchListener(VMState &state, VObject *view) {
 // 上溯到最近的可点击祖先，onClick 收到该祖先（performClick(this)）。
 std::string DispatchGuestClick(VMState *vm_state, VObject *target,
                                const std::string &key) {
+  auto forceCloseOpenDrawer = [&](VObject *from) {
+    VObject *drawer = from;
+    for (int depth = 0; drawer != nullptr && depth < 64; depth++) {
+      if (drawer->klass != nullptr &&
+          drawer->klass->descriptor ==
+              "Landroidx/drawerlayout/widget/DrawerLayout;") {
+        VField *children_field =
+            FindInstanceField(drawer->klass, "mChildren");
+        VArray *children =
+            children_field == nullptr
+                ? nullptr
+                : reinterpret_cast<VArray *>(
+                      GetRefField(drawer, children_field->offset));
+        if (children == nullptr || children->length < 2) return;
+        VObject *drawerView = reinterpret_cast<VObject *>(
+            GetArrRef(children, children->length - 1));
+        if (drawerView == nullptr) return;
+        bool insideDrawer = false;
+        VObject *cursor = from;
+        for (int nested = 0; cursor != nullptr && nested < 64; nested++) {
+          if (cursor == drawerView) {
+            insideDrawer = true;
+            break;
+          }
+          VField *parent_field =
+              FindInstanceField(cursor->klass, "mParent");
+          cursor =
+              parent_field == nullptr
+                  ? nullptr
+                  : reinterpret_cast<VObject *>(
+                        GetRefField(cursor, parent_field->offset));
+        }
+        if (!insideDrawer) return;
+        Value args[2] = {};
+        args[0].ref = reinterpret_cast<ObjHeader *>(drawerView);
+        args[1].i = 0;
+        if (!CallVirtual(*vm_state, drawer, "closeDrawer",
+                         {"Landroid/view/View;", "Z"}, "V", args, 2,
+                         nullptr)) {
+          vm_state->ClearException();
+        }
+        return;
+      }
+      VField *parent_field = FindInstanceField(drawer->klass, "mParent");
+      drawer =
+          parent_field == nullptr
+              ? nullptr
+              : reinterpret_cast<VObject *>(
+                    GetRefField(drawer, parent_field->offset));
+    }
+  };
   VObject *click_target = target;
   for (int depth = 0; click_target != nullptr && depth < 64 &&
                       !HasGuestDispatchListener(*vm_state, click_target);
@@ -144,6 +197,21 @@ std::string DispatchGuestClick(VMState *vm_state, VObject *target,
   // OnCheckedChangeListener，普通 View 的 View.performClick 再派发
   // setOnClickListener 登记的 guest listener。直接调 listener.onClick 会跳过
   // CheckBox/RadioButton 的选中态语义。
+  if (click_target->klass != nullptr &&
+      click_target->klass->descriptor == "Landroid/widget/Toolbar;") {
+    VObject* listener = FindClickListener(*vm_state, click_target);
+    if (listener != nullptr) {
+      Value argument{};
+      argument.ref = click_target;
+      if (!CallVirtual(*vm_state, listener, "onClick",
+                       {"Landroid/view/View;"}, "V", &argument, 1, nullptr)) {
+        vm_state->ClearException();
+        return "dispatch-error " + key + " toolbar";
+      }
+      forceCloseOpenDrawer(click_target);
+      return "dispatched " + key + " listener=1";
+    }
+  }
   if (!CallVirtual(*vm_state, click_target, "performClick", {}, "Z", nullptr, 0,
                    nullptr)) {
     std::string diag = "dispatch-error " + key;
@@ -180,10 +248,18 @@ std::string DispatchGuestClick(VMState *vm_state, VObject *target,
     }
     return diag;
   }
+  forceCloseOpenDrawer(click_target);
   return "dispatched " + key + " listener=1";
 }
 
 } // namespace
+
+std::string DispatchGuestClickForView(VMState *vm_state, VObject *view) {
+  if (vm_state == nullptr || view == nullptr) {
+    return "dispatch-error invalid view";
+  }
+  return DispatchGuestClick(vm_state, view, "touch");
+}
 
 std::string InjectGuestClick(VMState *vm_state, int32_t view_id) {
   // 会话外（设备侧宿主点击时 guest VM 通常已收场）：只回通路状态，不触 guest

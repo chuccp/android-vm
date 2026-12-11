@@ -37,6 +37,12 @@ std::string InjectGuestClick(dexvm::runtime::VMState* vm_state, int32_t view_id)
 //   "dispatched objectId=N listener=1/0" / "no-view objectId=N" / channel-ok …
 std::string InjectGuestObjectClick(dexvm::runtime::VMState* vm_state, uint32_t object_id);
 
+// Dispatches the guest activation semantics for a concrete View. Used by the
+// session touch path when a host-backed widget consumes DOWN but its reflected
+// dispatchTouchEvent does not consume UP.
+std::string DispatchGuestClickForView(dexvm::runtime::VMState* vm_state,
+                                      dexvm::runtime::VObject* view);
+
 // 宿主原生焦点变化 -> guest View.requestFocus()/clearFocus()。方向键由宿主
 // 真 View 焦点系统完成空间导航，guest 必须同步焦点身份才能更新自定义焦点皮肤、
 // onFocusChange 与 Activity.currentFocus。

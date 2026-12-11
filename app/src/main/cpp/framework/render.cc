@@ -1121,6 +1121,9 @@ Value ContainerOnMeasure(VMState& state, VObject* self, const Value* args, size_
   int32_t hspec = args[1].i;
   int32_t max_w = 0;
   int32_t max_h = 0;
+  const bool relative_layout =
+      self->klass != nullptr &&
+      self->klass->descriptor == "Landroid/widget/RelativeLayout;";
   VArray* children = ViewChildren(self);
   if (children != nullptr) {
     for (int32_t i = 0; i < children->length; i++) {
@@ -1143,7 +1146,15 @@ Value ContainerOnMeasure(VMState& state, VObject* self, const Value* args, size_
         return Value{};
       }
       max_w = std::max(max_w, ViewI(child, "mMeasuredWidth") + lp.ml + lp.mr);
-      max_h = std::max(max_h, ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb);
+      const int32_t child_h = ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb;
+      if (relative_layout) {
+        // Relative rules are not yet represented in Guest LayoutParams.
+        // Preserve declaration order rather than collapsing every child onto
+        // the same origin.
+        max_h += child_h;
+      } else {
+        max_h = std::max(max_h, child_h);
+      }
     }
   }
   int32_t measured_w =
@@ -1266,6 +1277,10 @@ Value ContainerOnLayout(VMState& state, VObject* self, const Value* args, size_t
   int32_t pad_b = ViewI(self, "mPaddingBottom");
   int32_t customer_w = std::max(self_w - pad_l - pad_r, 0);
   int32_t customer_h = std::max(self_h - pad_t - pad_b, 0);
+  const bool relative_layout =
+      self->klass != nullptr &&
+      self->klass->descriptor == "Landroid/widget/RelativeLayout;";
+  int32_t stack_y = pad_t;
   VArray* children = ViewChildren(self);
   if (children == nullptr) return Value{};
   for (int32_t i = 0; i < children->length; i++) {
@@ -1284,6 +1299,7 @@ Value ContainerOnLayout(VMState& state, VObject* self, const Value* args, size_t
     // onLayout 内的 l/t 本身不参与子项累加（父位置在 draw/location 时叠加）。
     int32_t x = pad_l + lp.ml;
     int32_t cy = pad_t + lp.mt;
+    if (relative_layout) cy = stack_y + lp.mt;
     // Gravity 是位域组合：必须先按轴掩码再比较（BOTTOM=0x50 含 0x10 位，
     // RIGHT=0x05 含 0x01 位；直接测位会把 BOTTOM|RIGHT 误判成 CENTER）。
     const int32_t hgrav = gravity & 0x07;   // Gravity.HORIZONTAL_GRAVITY_MASK
@@ -1321,8 +1337,35 @@ Value ContainerOnLayout(VMState& state, VObject* self, const Value* args, size_t
       state.ClearException();
       continue;
     }
+    if (relative_layout) stack_y = cy + ch + lp.mb;
   }
   return Value{};
+}
+
+// AOSP View.draw 会在每帧绘制前调用 computeScroll()。Guest 的
+// DrawerLayout/ViewDragHelper 等滚动动画依赖该回调推进；只遍历根节点
+// 不够，必须覆盖整棵 View 树。
+void DispatchViewComputeScrollInternal(VMState& state, VObject* root) {
+  std::vector<VObject*> stack;
+  stack.push_back(root);
+  while (!stack.empty()) {
+    VObject* view = stack.back();
+    stack.pop_back();
+    if (view == nullptr) continue;
+    if (!CallVirtual(
+            state, view, "computeScroll", {}, "V", nullptr, 0, nullptr)) {
+      // A missing or failing optional scroll hook must not abort the frame.
+      state.ClearException();
+    }
+    VArray* children = ViewChildren(view);
+    if (children == nullptr) continue;
+    for (int32_t i = children->length - 1; i >= 0; --i) {
+      ObjHeader* child = GetArrRef(children, i);
+      if (child != nullptr) {
+        stack.push_back(reinterpret_cast<VObject*>(child));
+      }
+    }
+  }
 }
 
 // android.graphics.Canvas.translate(float, float)：原点平移（取整累积）。
@@ -2754,6 +2797,10 @@ VClass* MakeCanvasClass(ClassLinker* linker) {
 
 }  // namespace
 
+void DispatchViewComputeScroll(VMState& state, VObject* root) {
+  DispatchViewComputeScrollInternal(state, root);
+}
+
 // ---- Canvas ----
 
 int32_t TextScale(float text_size) {
@@ -3193,6 +3240,7 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     state.ClearException();
     return false;
   }
+  DispatchViewComputeScroll(state, content_view);
   state.guest.view_draws.clear();
   Canvas canvas(width, height);
   canvas.BeginFrame();  // 缝A：帧起点（命令流清零）

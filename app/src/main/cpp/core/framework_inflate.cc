@@ -427,6 +427,13 @@ void SetFloatFieldByName(VObject* view, const char* name, float value) {
   if (VField* f = FindFieldInChain(view->klass, name)) SetFField(view, f->offset, value);
 }
 
+int32_t IntFieldByName(VObject* view, const char* name) {
+  if (VField* f = FindFieldInChain(view->klass, name)) {
+    return GetIField(view, f->offset);
+  }
+  return 0;
+}
+
 bool IsViewGroupClass(VClass* klass) {
   VClass* vg = klass;  // descriptor chain 判断不做字符串比较，走字段存在性即可
   (void)vg;
@@ -470,8 +477,6 @@ std::string WidgetDescriptorForTag(std::string_view tag, bool* constraint_approx
   if (tag == "Spinner") return "Landroid/widget/Spinner;";
   if (tag == "RatingBar") return "Landroid/widget/RatingBar;";
   if (tag == "CheckedTextView") return "Landroid/widget/CheckedTextView;";
-  if (tag == "TableLayout") return "Landroid/widget/TableLayout;";
-  if (tag == "TableRow") return "Landroid/widget/TableRow;";
   if (tag == "Toolbar") return "Landroid/widget/Toolbar;";
   if (tag == "AutoCompleteTextView") return "Landroid/widget/AutoCompleteTextView;";
   if (tag == "MultiAutoCompleteTextView")
@@ -508,7 +513,16 @@ std::string WidgetDescriptorForTag(std::string_view tag, bool* constraint_approx
   if (tag == "ViewGroup") return "Landroid/view/ViewGroup;";
   if (tag == "SurfaceView") return "Landroid/view/SurfaceView;";
   if (tag == "TextureView") return "Landroid/view/TextureView;";
-  return {};
+  std::string resolved =
+      dexvm::runtime::ResolveHostXmlViewTag(std::string(tag));
+  if (!resolved.empty()) return resolved;
+  std::string descriptor = "L";
+  if (tag.find('.') == std::string_view::npos) {
+    descriptor += "android/widget/";
+  }
+  for (char c : tag) descriptor.push_back(c == '.' ? '/' : c);
+  descriptor.push_back(';');
+  return descriptor;
 }
 
 VClass* FindGuestClass(VMState& state, VObject* activity, const std::string& tag) {
@@ -1229,13 +1243,27 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           }
         } else if (name == "textSize") {
           float px = 0;
-          if (ResolveDimensionPx(ctx, attr, &px)) SetFloatFieldByName(view, "mTextSize", px);
+          if (ResolveDimensionPx(ctx, attr, &px)) {
+            SetFloatFieldByName(view, "mTextSize", px);
+            dexvm::runtime::SyncHostTextSize(view, px);
+          }
         } else if (name == "textColor") {
           int32_t color = 0;
-          if (ResolveColorValue(ctx, attr, &color)) SetIntFieldByName(view, "mTextColor", color);
+          if (ResolveColorValue(ctx, attr, &color)) {
+            SetIntFieldByName(view, "mTextColor", color);
+            dexvm::runtime::SyncHostTextColor(view, color);
+          }
         } else if (name == "textStyle") {
-          int32_t style = ResolveIntValue(ctx, attr, 0);
-          if (style != 0) SetViewTextStyle(ctx.state, view, style);
+          int32_t style = static_cast<int32_t>(attr.value_data);
+          if (style == 0) style = ResolveIntValue(ctx, attr, 0);
+          if (style == 0 && !attr.value.empty()) {
+            if (attr.value.find("bold") != std::string::npos) style |= 1;
+            if (attr.value.find("italic") != std::string::npos) style |= 2;
+          }
+          if (style != 0) {
+            SetViewTextStyle(ctx.state, view, style);
+            dexvm::runtime::SyncHostTextStyle(view, style);
+          }
         } else if (name == "fontFamily") {
           std::string family;
           if (ResolveStringValue(ctx, attr, &family)) SetViewFontFamily(ctx.state, view, family);
@@ -1266,31 +1294,57 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             SetIntFieldByName(view, "mPaddingTop", p);
             SetIntFieldByName(view, "mPaddingRight", p);
             SetIntFieldByName(view, "mPaddingBottom", p);
+            dexvm::runtime::SyncHostPadding(view, p, p, p, p);
           }
         } else if (name == "paddingLeft" || name == "paddingStart") {
           float px = 0;
           if (ResolveDimensionPx(ctx, attr, &px)) {
-            SetIntFieldByName(view, "mPaddingLeft", static_cast<int32_t>(std::lround(px)));
+            SetIntFieldByName(view, "mPaddingLeft",
+                              static_cast<int32_t>(std::lround(px)));
+            dexvm::runtime::SyncHostPadding(
+                view, IntFieldByName(view, "mPaddingLeft"),
+                IntFieldByName(view, "mPaddingTop"),
+                IntFieldByName(view, "mPaddingRight"),
+                IntFieldByName(view, "mPaddingBottom"));
           }
         } else if (name == "paddingTop") {
           float px = 0;
           if (ResolveDimensionPx(ctx, attr, &px)) {
-            SetIntFieldByName(view, "mPaddingTop", static_cast<int32_t>(std::lround(px)));
+            SetIntFieldByName(view, "mPaddingTop",
+                              static_cast<int32_t>(std::lround(px)));
+            dexvm::runtime::SyncHostPadding(
+                view, IntFieldByName(view, "mPaddingLeft"),
+                IntFieldByName(view, "mPaddingTop"),
+                IntFieldByName(view, "mPaddingRight"),
+                IntFieldByName(view, "mPaddingBottom"));
           }
         } else if (name == "paddingRight" || name == "paddingEnd") {
           float px = 0;
           if (ResolveDimensionPx(ctx, attr, &px)) {
-            SetIntFieldByName(view, "mPaddingRight", static_cast<int32_t>(std::lround(px)));
+            SetIntFieldByName(view, "mPaddingRight",
+                              static_cast<int32_t>(std::lround(px)));
+            dexvm::runtime::SyncHostPadding(
+                view, IntFieldByName(view, "mPaddingLeft"),
+                IntFieldByName(view, "mPaddingTop"),
+                IntFieldByName(view, "mPaddingRight"),
+                IntFieldByName(view, "mPaddingBottom"));
           }
         } else if (name == "paddingBottom") {
           float px = 0;
           if (ResolveDimensionPx(ctx, attr, &px)) {
-            SetIntFieldByName(view, "mPaddingBottom", static_cast<int32_t>(std::lround(px)));
+            SetIntFieldByName(view, "mPaddingBottom",
+                              static_cast<int32_t>(std::lround(px)));
+            dexvm::runtime::SyncHostPadding(
+                view, IntFieldByName(view, "mPaddingLeft"),
+                IntFieldByName(view, "mPaddingTop"),
+                IntFieldByName(view, "mPaddingRight"),
+                IntFieldByName(view, "mPaddingBottom"));
           }
         } else if (name == "gravity") {
           int32_t g = ResolveIntValue(ctx, attr, 0);
           if (g == 0 && !attr.value.empty()) g = ParseGravityString(attr.value);
           SetIntFieldByName(view, "mGravity", g);
+          dexvm::runtime::SyncHostGravity(view, g);
         } else if (name == "orientation") {
           int32_t orent = ResolveIntValue(ctx, attr, 1);
           SetIntFieldByName(view, "mOrientation", orent);

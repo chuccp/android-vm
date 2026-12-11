@@ -2348,7 +2348,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   ExamDeviceContext* prev_exam = g_exam;
   g_exam = &ctx;
   dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
-  dexvm::runtime::SetGuestRunBudgetMs(30ll * 60 * 1000);
+  // Interactive sessions are long-lived. Keep a multi-day safety budget
+  // instead of the one-shot exam budget, otherwise an untouched VM exits
+  // mid-flight after 30 minutes and all subsequent input is rejected.
+  dexvm::runtime::SetGuestRunBudgetMs(7ll * 24 * 60 * 60 * 1000);
   bool ok = dexvm::runtime::RunGuestMain(*run->state, [&](dexvm::runtime::VMState& s) -> bool {
     std::vector<std::string> sem_added;
     // 会话数据根：guest Context 文件面 / SharedPreferences 落盘 = 虚拟应用数据
@@ -2441,6 +2444,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             dexvm::bridge::BuildSnapshotFromGuest(s, content);
         const dexvm::runtime::GuestSchedOps* sched = dexvm::runtime::GuestSched();
         auto previous_tick = std::chrono::steady_clock::now();
+        auto last_idle_probe = previous_tick - std::chrono::milliseconds(1000);
+        auto fast_frames_until = previous_tick;
         while (true) {
           auto tick_now = std::chrono::steady_clock::now();
           int64_t tick_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2780,53 +2785,112 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           // 或视图树变化 → 本帧 traversal（measure/layout/draw + observer
           // 派发）。异步 UI（ViewPager/RecyclerView adapter 绑定、延迟
           // addView）全靠这个循环产生子视图。
+          // Scrolling containers advance before the dirty check so scroller
+          // listeners can publish a new visual state on every frame.
+          dexvm::framework::DispatchViewComputeScroll(s, content);
           bool layout_dirty = dexvm::runtime::TakeGuestLayoutRequest(s);
-          dexvm::bridge::ViewSnapshot probe =
-              dexvm::bridge::BuildSnapshotFromGuest(s, content);
-          bool tree_changed = !dexvm::bridge::DiffSnapshots(last_snap, probe).ops.empty();
-          if (layout_dirty || tree_changed) {
-            dexvm::framework::PerformTraversals(s, content, run->width, run->height);
-            dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
-            dexvm::runtime::DispatchViewTreePreDraw(s, content);
-            dexvm::framework::PerformTraversals(s, content, run->width, run->height);
+          // Input handlers run inside this tick. Guarantee one traversal after
+          // any injected interaction so listeners that mutate view state before
+          // scheduling their own invalidation still produce a visible frame.
+          const bool had_input =
+              object_click != 0 || adapter_object != 0 || selection_object != 0
+              || long_object != 0 || text_object != 0 || seek_object != 0
+              || rating_object != 0 || drawer_object != 0 || menu_object != 0
+              || fields_object != 0 || popup_token != 0 || !touch_events.empty()
+              || !key_events.empty() || !generic_motion_events.empty();
+          if (had_input) {
+            layout_dirty = true;
+            fast_frames_until = tick_now + std::chrono::milliseconds(1500);
           }
-          // 视图树变化 -> present（mirror 出 patch）并入队
-          dexvm::bridge::ViewSnapshot snap =
-              dexvm::bridge::BuildSnapshotFromGuest(s, content);
-          dexvm::bridge::ViewPatch patch = dexvm::bridge::DiffSnapshots(last_snap, snap);
-          if (!patch.ops.empty()) {
-            if (dexvm::bridge::ViewTreeExporterFn exporter =
-                    dexvm::bridge::GetViewTreeExporter()) {
-              exporter(&s, content, run->width, run->height, run->ui);
-              last_snap = std::move(snap);
-              bool overflow = false;
-              {
-                std::lock_guard<std::mutex> lk(g_session_state.mu);
-                overflow = g_session_state.frames.size() > 256;
-                if (overflow) g_session_state.frames.clear();
-              }
-              if (overflow) {
-                // 队列防线：宿主滞后太多 -> 重置 mirror 并出全量快照重基
-                dexvm::bridge::ResetUiBridgeProtocol();
-                if (dexvm::bridge::ViewTreeExporterFn exp2 =
-                        dexvm::bridge::GetViewTreeExporter()) {
-                  exp2(&s, content, run->width, run->height, run->ui);
-                  last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
-                }
-              }
-              std::vector<uint8_t> env = run->ui->last_view_tree();
-              session_presented++;
-              if (auto process = dexvm::session::CurrentAppProcess()) {
-                std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
-                process->last_view_tree = env;
-              }
-              std::lock_guard<std::mutex> lk(g_session_state.mu);
-              g_session_state.frames.push_back(std::move(env));
+          // Raw touch already carries a host-side visual update for many
+          // reflected views (DrawerLayout, Toolbar, etc.). Do not block the
+          // input frame on a full recursive measure/layout pass; the next idle
+          // pass reconciles any placement changes.
+          const bool defer_traversal =
+              !touch_events.empty() || tick_now < fast_frames_until;
+          if (defer_traversal) layout_dirty = false;
+          const bool probe_due = layout_dirty || had_input ||
+              tick_now < fast_frames_until ||
+              tick_now - last_idle_probe >= std::chrono::milliseconds(1000);
+          if (probe_due) {
+            // Keep the idle path to one snapshot. A forced input traversal
+            // already knows it needs a new snapshot, so avoid the expensive
+            // pre-traversal probe in that case.
+            dexvm::bridge::ViewSnapshot probe;
+            bool tree_changed = false;
+            if (!layout_dirty || defer_traversal) {
+              probe = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+              tree_changed =
+                  !dexvm::bridge::DiffSnapshots(last_snap, probe).ops.empty();
             }
+            if (!defer_traversal && (layout_dirty || tree_changed)) {
+              dexvm::framework::PerformTraversals(s, content, run->width, run->height);
+              dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
+              dexvm::runtime::DispatchViewTreePreDraw(s, content);
+              // Global-layout/pre-draw listeners may dirty the tree. Only pay
+              // for the second measure/layout pass when they actually did so.
+              if (dexvm::runtime::TakeGuestLayoutRequest(s) && !had_input) {
+                dexvm::framework::PerformTraversals(s, content, run->width, run->height);
+              }
+            }
+            // 视图树变化 -> present（mirror 出 patch）并入队
+            dexvm::bridge::ViewSnapshot snap =
+                (!defer_traversal && (layout_dirty || tree_changed))
+                    ? dexvm::bridge::BuildSnapshotFromGuest(s, content)
+                    : std::move(probe);
+            dexvm::bridge::ViewPatch patch =
+                dexvm::bridge::DiffSnapshots(last_snap, snap);
+            if (!patch.ops.empty()) {
+              if (dexvm::bridge::ViewTreeExporterFn exporter =
+                      dexvm::bridge::GetViewTreeExporter()) {
+                exporter(&s, content, run->width, run->height, run->ui);
+                last_snap = std::move(snap);
+                bool overflow = false;
+                {
+                  std::lock_guard<std::mutex> lk(g_session_state.mu);
+                  // A full Scene frame can replace every queued patch. Keep the
+                  // queue short so a briefly busy host cannot replay stale
+                  // animation frames and feel input as delayed.
+                  overflow = g_session_state.frames.size() > 8;
+                  if (overflow) g_session_state.frames.clear();
+                }
+                if (overflow) {
+                  // 队列防线：宿主滞后太多 -> 重置 mirror 并出全量快照重基
+                  dexvm::bridge::ResetUiBridgeProtocol();
+                  if (dexvm::bridge::ViewTreeExporterFn exp2 =
+                          dexvm::bridge::GetViewTreeExporter()) {
+                    exp2(&s, content, run->width, run->height, run->ui);
+                    last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+                  }
+                }
+                std::vector<uint8_t> env = run->ui->last_view_tree();
+                session_presented++;
+                if (auto process = dexvm::session::CurrentAppProcess()) {
+                  std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
+                  process->last_view_tree = env;
+                }
+                std::lock_guard<std::mutex> lk(g_session_state.mu);
+                g_session_state.frames.push_back(std::move(env));
+              }
+            }
+            last_idle_probe = tick_now;
           }
-          // 50ms 协作等待（stop/点击可提前唤醒；等待点让出给 guest 线程）
+          // Input and animation frames run at ~60 Hz; idle polling backs off.
+          const auto wait_now = std::chrono::steady_clock::now();
+          const int64_t wait_ms =
+              (layout_dirty || wait_now < fast_frames_until) ? 16 : 50;
           if (sched != nullptr && sched->wait != nullptr && sched->now_ms != nullptr) {
-            sched->wait(0, sched->now_ms() + 50, SessionWakePred, &g_session_state);
+            {
+              std::lock_guard<std::mutex> lk(g_session_state.mu);
+              g_session_state.waiting_task = sched->current_task == nullptr
+                  ? nullptr : sched->current_task();
+            }
+            sched->wait(0, sched->now_ms() + wait_ms, SessionWakePred,
+                        &g_session_state);
+            {
+              std::lock_guard<std::mutex> lk(g_session_state.mu);
+              g_session_state.waiting_task = nullptr;
+            }
           } else {
             ::usleep(50 * 1000);
           }

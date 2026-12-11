@@ -59,6 +59,15 @@ float TouchViewFloat(VObject* view, const char* name, float fallback = 0.0f) {
   return value;
 }
 
+bool IsHostBackedView(VObject* view) {
+  VField* field = view == nullptr || view->klass == nullptr
+      ? nullptr : FindInstanceField(view->klass, "__hostHandle");
+  if (field == nullptr) return false;
+  int64_t handle = 0;
+  std::memcpy(&handle, view->field_data() + field->offset, sizeof(handle));
+  return handle != 0;
+}
+
 struct TouchHit {
   VObject* view = nullptr;
   float local_x = 0.0f;
@@ -133,7 +142,12 @@ void SetMotionFloats(VObject* event, const char* name, const float* values, int 
   if (field == nullptr) return;
   VArray* array = reinterpret_cast<VArray*>(GetRefField(event, field->offset));
   if (array == nullptr || array->length < count) return;
-  std::memcpy(array->data(), values, sizeof(float) * static_cast<size_t>(count));
+  // VM arrays store each element in an eight-byte value slot, not as a packed
+  // native primitive array.
+  for (int i = 0; i < count; ++i) {
+    std::memcpy(array->data() + static_cast<size_t>(i) * 8,
+                values + i, sizeof(float));
+  }
 }
 
 void SetMotionInts(VObject* event, const char* name, const int32_t* values, int count) {
@@ -141,7 +155,10 @@ void SetMotionInts(VObject* event, const char* name, const int32_t* values, int 
   if (field == nullptr) return;
   VArray* array = reinterpret_cast<VArray*>(GetRefField(event, field->offset));
   if (array == nullptr || array->length < count) return;
-  std::memcpy(array->data(), values, sizeof(int32_t) * static_cast<size_t>(count));
+  for (int i = 0; i < count; ++i) {
+    std::memcpy(array->data() + static_cast<size_t>(i) * 8,
+                values + i, sizeof(int32_t));
+  }
 }
 
 std::string DispatchTouchTo(VMState& state, VObject* view, const session::TouchEvent& source,
@@ -181,6 +198,28 @@ std::string DispatchTouchTo(VMState& state, VObject* view, const session::TouchE
   bool ok = CallVirtual(state, view, "dispatchTouchEvent",
                         {"Landroid/view/MotionEvent;"}, "Z", &event_arg, 1, &handled);
   if (!ok) {
+#if defined(__ANDROID__)
+    if (state.pending_exception != nullptr &&
+        state.pending_exception->klass != nullptr) {
+      std::string message = state.pending_exception->klass->descriptor;
+      VObject* exception =
+          reinterpret_cast<VObject*>(state.pending_exception);
+      for (VClass* cursor = exception->klass; cursor != nullptr;
+           cursor = cursor->super_class) {
+        for (const auto& field : cursor->instance_fields) {
+          if (field.name != "detailMessage") continue;
+          ObjHeader* value = GetRefField(exception, field.offset);
+          if (value != nullptr) {
+            message += ": " +
+                static_cast<dexvm::runtime::VString*>(value)->ToModifiedUtf8();
+          }
+          break;
+        }
+      }
+      __android_log_print(ANDROID_LOG_INFO, "DexVmTouch",
+                          "dispatch failed: %s", message.c_str());
+    }
+#endif
     if (state.HasPendingException()) state.ClearException();
     return "touch-dispatch-error";
   }
@@ -340,6 +379,7 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
   }
   VMState& state = *vm_state;
   const int32_t action = event.action & 0xff;
+  VObject* gesture_target = state.guest.pointer_target;
   VObject* target = state.guest.pointer_target;
   float local_x = state.guest.pointer_target_x;
   float local_y = state.guest.pointer_target_y;
@@ -370,6 +410,8 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
     state.guest.pointer_velocity_x = 0.0f;
     state.guest.pointer_velocity_y = 0.0f;
     state.guest.pointer_last_event_time = event.event_time;
+    state.guest.pointer_down_global_x = event.xs[0];
+    state.guest.pointer_down_global_y = event.ys[0];
   } else if (action == 2 && event.event_time > state.guest.pointer_last_event_time) {
     const int64_t dt = event.event_time - state.guest.pointer_last_event_time;
     const float inst_x =
@@ -423,8 +465,10 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
 
   VObject* dispatch_target = target;
   std::string status;
+  std::string first_status;
   for (int depth = 0; dispatch_target != nullptr && depth < 64; ++depth) {
     status = DispatchTouchTo(state, dispatch_target, event, local_x, local_y);
+    if (depth == 0) first_status = status;
     if (status == "handled") {
       target = dispatch_target;
       break;
@@ -441,6 +485,29 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
     if (TouchOrigin(content, dispatch_target, &origin_x, &origin_y)) {
       local_x = event.xs[0] - origin_x;
       local_y = event.ys[0] - origin_y;
+    }
+  }
+  VObject* activation_target = gesture_target;
+  if (action == 1 && activation_target == nullptr) {
+    TouchHit activation_hit;
+    if (HitGuestView(state, content, 0.0f, 0.0f, event.xs[0], event.ys[0],
+                     &activation_hit)) {
+      activation_target = activation_hit.view;
+    }
+  }
+  if (action == 1 && activation_target != nullptr &&
+      (first_status != "handled" || IsHostBackedView(activation_target)) &&
+      std::hypot(event.xs[0] - state.guest.pointer_down_global_x,
+                 event.ys[0] - state.guest.pointer_down_global_y) <= 16.0f &&
+      dexvm::bridge::HasGuestClickListener(state, activation_target)) {
+    // Host-backed widgets can consume DOWN in their reflected onTouchEvent but
+    // leave UP to the scene root. Complete the guest activation explicitly.
+    const uint32_t activation_id =
+        GuestObjectIdForView(state, activation_target);
+    if (activation_id != 0) {
+      InjectGuestObjectClick(&state, activation_id);
+    } else {
+      DispatchGuestClickForView(&state, activation_target);
     }
   }
 

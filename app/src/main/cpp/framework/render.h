@@ -168,6 +168,8 @@ dexvm::runtime::VObject* WrapCanvas(dexvm::runtime::VMState& state, Canvas* nati
 // content_view == nullptr（setContentView 未调用）：不产出绘制面，返回 false。
 bool PerformTraversals(dexvm::runtime::VMState& state, dexvm::runtime::VObject* content_view,
                        int32_t width, int32_t height);
+void DispatchViewComputeScroll(dexvm::runtime::VMState& state,
+                               dexvm::runtime::VObject* root);
 
 // docs 19.6 首帧管线：addView→traversal→submit→present→mark first frame。
 // activity = RESUMED launcher Activity（run() 经 FirstFramePresenter 在

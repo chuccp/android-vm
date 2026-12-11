@@ -1074,6 +1074,23 @@ std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
     PutF32(&payload, node.text_size);
     PutU32(&payload, node.text_color);
     PutString(&payload, node.content_description);
+    PutU8(&payload, static_cast<uint8_t>(node.accessibility_role));
+    PutU8(&payload, node.accessibility_importance);
+    PutU8(&payload, node.accessibility_live_region);
+    PutU8(&payload, static_cast<uint8_t>(node.accessibility_range_type));
+    PutU8(&payload, static_cast<uint8_t>(node.accessibility_collection_kind));
+    PutU8(&payload, node.accessibility_collection_selection_mode);
+    PutU8(&payload, node.accessibility_collection_flags);
+    PutU8(&payload, 0);
+    PutF32(&payload, node.accessibility_range_min);
+    PutF32(&payload, node.accessibility_range_max);
+    PutF32(&payload, node.accessibility_range_current);
+    PutI32(&payload, node.accessibility_collection_rows);
+    PutI32(&payload, node.accessibility_collection_columns);
+    PutI32(&payload, node.accessibility_collection_row);
+    PutI32(&payload, node.accessibility_collection_column);
+    PutI32(&payload, node.accessibility_collection_row_span);
+    PutI32(&payload, node.accessibility_collection_column_span);
   }
   PutU32(&payload, static_cast<uint32_t>(patch.removed_object_ids.size()));
   for (uint32_t id : patch.removed_object_ids) PutU32(&payload, id);

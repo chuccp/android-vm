@@ -464,7 +464,9 @@ public abstract class Context {
         return ensureDir(new File(getDataDir(), "cache"));
     }
 
-    public native ClassLoader getClassLoader();
+    public ClassLoader getClassLoader() {
+        return VmHostClassLoader.get();
+    }
 
     public File getCodeCacheDir() {
         return ensureDir(new File(getDataDir(), "code_cache"));

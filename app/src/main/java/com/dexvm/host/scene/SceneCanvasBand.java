@@ -34,7 +34,9 @@ final class SceneCanvasBand extends View {
         super.onDraw(canvas);
         for (Integer id : nodeIds) {
             SceneDecoder.Node node = scene.node(id);
-            if (node != null) renderer.draw(canvas, node);
+            if (node != null && scene.shouldDrawNode(node)) {
+                renderer.draw(canvas, node);
+            }
         }
     }
 }

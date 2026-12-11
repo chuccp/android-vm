@@ -22,6 +22,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -56,14 +57,66 @@ public final class HostUiBridge {
         }
     }
 
+    private static final class HamburgerDrawable extends android.graphics.drawable.Drawable {
+        private final android.graphics.Paint paint = new android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private int alpha = 255;
+
+        HamburgerDrawable() {
+            paint.setColor(0xFF0E3731);
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas) {
+            android.graphics.Rect bounds = getBounds();
+            float unit = Math.min(bounds.width(), bounds.height()) / 72f;
+            float width = 36f * unit;
+            float height = 4f * unit;
+            float left = bounds.exactCenterX() - width / 2f;
+            float top = bounds.exactCenterY() - 14f * unit;
+            paint.setAlpha(alpha);
+            for (int i = 0; i < 3; i++) {
+                float y = top + i * 10f * unit;
+                canvas.drawRect(left, y, left + width, y + height, paint);
+            }
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            this.alpha = Math.max(0, Math.min(255, alpha));
+            invalidateSelf();
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+            invalidateSelf();
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return 72;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return 72;
+        }
+    }
+
     private static final String TAG = "DexVmHostUi";
+    private static final HamburgerDrawable HAMBURGER = new HamburgerDrawable();
     private static final AtomicLong NEXT_VIEW_HANDLE = new AtomicLong(1);
     private static final Map<Long, View> HOST_VIEWS = new ConcurrentHashMap<>();
     private static final Map<Long, Object> OBJECTS = new ConcurrentHashMap<>();
     private static final Map<Object, Long> OBJECT_HANDLES =
             Collections.synchronizedMap(new IdentityHashMap<>());
-    private static final Map<android.widget.Toolbar, android.widget.TextView[]>
-            TOOLBAR_TEXT = Collections.synchronizedMap(new IdentityHashMap<>());
     // Host calls include blocking platform APIs such as ServerSocket.accept().
     // A single worker would leave every later View/reflection call queued behind
     // one indefinitely blocking probe, which deadlocks Guest lifecycle threads.
@@ -162,6 +215,20 @@ public final class HostUiBridge {
         });
     }
 
+    public static void setTextStyle(long handle, int style) throws Exception {
+        runOnMain(() -> {
+            View view = requireView(handle);
+            if (view instanceof android.widget.TextView) {
+                android.graphics.Typeface base =
+                        (style & android.graphics.Typeface.BOLD) != 0
+                                ? android.graphics.Typeface.DEFAULT_BOLD
+                                : android.graphics.Typeface.DEFAULT;
+                ((android.widget.TextView) view).setTypeface(base, style);
+            }
+            return null;
+        });
+    }
+
     public static void releaseButton(long handle) throws Exception {
         runOnMain(() -> {
             HOST_VIEWS.remove(handle);
@@ -224,17 +291,44 @@ public final class HostUiBridge {
             Class<?>[] types = parseParameterTypes(constructorDescriptor, loader);
             Object[] args = decodeArguments(types, encodedArgs);
             // The bridge cannot project a Guest collection graph into the host
-            // adapter yet. A null group/child source is valid only as an empty
-            // adapter; passing it through crashes the host LayoutInflater on
-            // the first layout pass.
+            // adapter yet. Keep the host adapter structurally valid even when
+            // the Guest collection or its string resource maps are opaque.
+            // SimpleExpandableListAdapter indexes groupFrom by groupTo.length,
+            // so passing an empty from array with a non-empty to array crashes
+            // during the first host layout traversal.
             if (owner == android.widget.SimpleExpandableListAdapter.class
                     && args.length == 9) {
-                if (args[1] == null) args[1] = java.util.Collections.emptyList();
-                if (!(args[3] instanceof String[])) args[3] = new String[0];
-                if (!(args[4] instanceof int[])) args[4] = new int[0];
-                if (args[5] == null) args[5] = java.util.Collections.emptyList();
-                if (!(args[7] instanceof String[])) args[7] = new String[0];
-                if (!(args[8] instanceof int[])) args[8] = new int[0];
+                boolean valid =
+                        args[1] instanceof java.util.List
+                                && !((java.util.List<?>) args[1]).isEmpty()
+                                && args[3] instanceof String[]
+                                && ((String[]) args[3]).length > 0
+                                && args[4] instanceof int[]
+                                && ((int[]) args[4]).length > 0
+                                && args[5] instanceof java.util.List
+                                && !((java.util.List<?>) args[5]).isEmpty()
+                                && args[7] instanceof String[]
+                                && ((String[]) args[7]).length > 0
+                                && args[8] instanceof int[]
+                                && ((int[]) args[8]).length > 0;
+                if (!valid) {
+                    ArrayList<Map<String, Object>> groups = new ArrayList<>();
+                    Map<String, Object> group = new java.util.HashMap<>();
+                    group.put("group", "");
+                    groups.add(group);
+                    ArrayList<List<Map<String, Object>>> children = new ArrayList<>();
+                    ArrayList<Map<String, Object>> groupChildren = new ArrayList<>();
+                    Map<String, Object> child = new java.util.HashMap<>();
+                    child.put("child", "");
+                    groupChildren.add(child);
+                    children.add(groupChildren);
+                    args[1] = groups;
+                    args[3] = new String[] {"group"};
+                    args[4] = new int[] {android.R.id.text1};
+                    args[5] = children;
+                    args[7] = new String[] {"child"};
+                    args[8] = new int[] {android.R.id.text1};
+                }
             }
             Constructor<?> constructor = null;
             for (Constructor<?> candidate : owner.getDeclaredConstructors()) {
@@ -367,6 +461,21 @@ public final class HostUiBridge {
         ClassLoader loader = HostUiBridge.class.getClassLoader();
         Class<?> owner = Class.forName(className, false, loader);
         Class<?>[] types = parseParameterTypes(descriptor, loader);
+        if (target != null
+                && "androidx.drawerlayout.widget.DrawerLayout".equals(
+                        target.getClass().getName())) {
+            // DrawerLayout's default animation is driven by guest frame ticks.
+            // A host materialized drawer should open/close at input speed.
+            if (("openDrawer".equals(methodName) || "closeDrawer".equals(methodName))
+                    && types.length == 1 && types[0] == int.class) {
+                int gravity = ((Number) decodeArguments(types, encodedArgs)[0]).intValue();
+                Method fast = target.getClass().getMethod(
+                        methodName, int.class, boolean.class);
+                fast.setAccessible(true);
+                fast.invoke(target, gravity, false);
+                return "n:";
+            }
+        }
         Method method = findMethod(owner, methodName, types);
         if (method == null) throw new NoSuchMethodException(
                 className + "." + methodName + descriptor);
@@ -384,20 +493,18 @@ public final class HostUiBridge {
                     && types[0] == CharSequence.class) {
                 toolbar.setTitle((CharSequence) decoded[0]);
                 toolbar.setTitleTextColor(0xFF0E3731);
-                toolbarText(toolbar)[0].setText((CharSequence) decoded[0]);
                 return "n:";
             }
             if ("setSubtitle".equals(methodName) && types.length == 1
                     && types[0] == CharSequence.class) {
                 toolbar.setSubtitle((CharSequence) decoded[0]);
                 toolbar.setSubtitleTextColor(0xFF50635F);
-                toolbarText(toolbar)[1].setText((CharSequence) decoded[0]);
                 return "n:";
             }
             if ("setNavigationIcon".equals(methodName) && types.length == 1
                     && types[0] == int.class) {
-                toolbar.setNavigationIcon(
-                        android.R.drawable.ic_menu_sort_by_size);
+                int resource = ((Number) decoded[0]).intValue();
+                toolbar.setNavigationIcon(resource == 0 ? null : HAMBURGER);
                 return "n:";
             }
         }
@@ -467,7 +574,10 @@ public final class HostUiBridge {
                 if ("setLogo".equals(methodName)) {
                     ((android.widget.Toolbar) target).setLogo(null);
                 } else {
-                    ((android.widget.Toolbar) target).setNavigationIcon(null);
+                    int resource = ((Number) decodeArguments(
+                            types, encodedArgs)[0]).intValue();
+                    ((android.widget.Toolbar) target).setNavigationIcon(
+                            resource == 0 ? null : HAMBURGER);
                 }
                 return "n:";
             }
@@ -496,6 +606,13 @@ public final class HostUiBridge {
             String value = values.get(i);
             if ("n:".equals(value)) out[i] = null;
             else if (value.startsWith("s:")) out[i] = value.substring(2);
+            else if (value.startsWith("a:") && types[i].isArray()) {
+                out[i] = decodeArrayValue(value.substring(2), types[i]);
+            }
+            else if (value.startsWith("m:")
+                    && android.view.MotionEvent.class.isAssignableFrom(types[i])) {
+                out[i] = decodeMotionEvent(value.substring(2));
+            }
             else if (value.startsWith("h:")) out[i] = OBJECTS.get(
                     Long.parseLong(value.substring(2)));
             else if (value.startsWith("g:")) {
@@ -521,12 +638,96 @@ public final class HostUiBridge {
         return out;
     }
 
+    private static Object decodeArrayValue(String payload, Class<?> arrayType) {
+        int cursor = payload.indexOf(':');
+        if (cursor < 0) throw new IllegalArgumentException("bad array");
+        int length = Integer.parseInt(payload.substring(0, cursor));
+        cursor++;
+        Class<?> component = arrayType.getComponentType();
+        Object array = Array.newInstance(component, length);
+        for (int i = 0; i < length; i++) {
+            int separator = payload.indexOf(':', cursor);
+            if (separator < 0) throw new IllegalArgumentException("bad array item");
+            int size = Integer.parseInt(payload.substring(cursor, separator));
+            cursor = separator + 1;
+            String element = payload.substring(cursor, cursor + size);
+            cursor += size;
+            Array.set(array, i, decodeScalar(element, component));
+        }
+        return array;
+    }
+
+    private static Object decodeScalar(String value, Class<?> type) {
+        if ("n:".equals(value)) return null;
+        if (value.startsWith("s:")) return value.substring(2);
+        if (value.startsWith("z:")) return Boolean.parseBoolean(value.substring(2));
+        if (value.startsWith("b:")) return Byte.parseByte(value.substring(2));
+        if (value.startsWith("c:")) return (char) Integer.parseInt(value.substring(2));
+        if (value.startsWith("q:")) return Short.parseShort(value.substring(2));
+        if (value.startsWith("i:")) return Integer.parseInt(value.substring(2));
+        if (value.startsWith("j:")) return Long.parseLong(value.substring(2));
+        if (value.startsWith("f:")) return Float.parseFloat(value.substring(2));
+        if (value.startsWith("d:")) return Double.parseDouble(value.substring(2));
+        if (value.startsWith("h:")) {
+            return OBJECTS.get(Long.parseLong(value.substring(2)));
+        }
+        throw new IllegalArgumentException("bad array element: " + value);
+    }
+
+    private static android.view.MotionEvent decodeMotionEvent(String payload) {
+        String[] sections = payload.split(";");
+        String[] header = sections[0].split(",");
+        int action = Integer.parseInt(header[0]);
+        long downTime = Long.parseLong(header[1]);
+        long eventTime = Long.parseLong(header[2]);
+        int metaState = Integer.parseInt(header[3]);
+        int source = Integer.parseInt(header[4]);
+        int flags = Integer.parseInt(header[5]);
+        int deviceId = Integer.parseInt(header[6]);
+        int edgeFlags = Integer.parseInt(header[7]);
+        int pointerCount = Math.max(1, Integer.parseInt(header[8]));
+        android.view.MotionEvent.PointerProperties[] properties =
+                new android.view.MotionEvent.PointerProperties[pointerCount];
+        android.view.MotionEvent.PointerCoords[] coords =
+                new android.view.MotionEvent.PointerCoords[pointerCount];
+        for (int i = 0; i < pointerCount; i++) {
+            String[] pointer = sections[i + 1].split(",");
+            properties[i] = new android.view.MotionEvent.PointerProperties();
+            properties[i].id = Integer.parseInt(pointer[0]);
+            properties[i].toolType = android.view.MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new android.view.MotionEvent.PointerCoords();
+            coords[i].x = Float.parseFloat(pointer[1]);
+            coords[i].y = Float.parseFloat(pointer[2]);
+            coords[i].pressure = 1f;
+            coords[i].size = 1f;
+            coords[i].touchMajor = 1f;
+            coords[i].touchMinor = 1f;
+        }
+        return android.view.MotionEvent.obtain(
+                downTime, eventTime, action, pointerCount, properties, coords,
+                metaState, 0, 1f, 1f, deviceId, edgeFlags, source, flags);
+    }
+
     private static String encodeValue(Object value, Class<?> declaredType) {
         if (value == null) return "n:";
         if (value instanceof GuestObjectProxy) {
             return "o:" + ((GuestObjectProxy) value).id;
         }
         if (value instanceof String) return "s:" + value;
+        if (declaredType.isArray() && value.getClass().isArray()) {
+            Class<?> componentType = declaredType.getComponentType();
+            if (!componentType.isPrimitive()) {
+                int length = Array.getLength(value);
+                StringBuilder encoded = new StringBuilder("a:")
+                        .append(length).append(':');
+                for (int i = 0; i < length; i++) {
+                    String element = encodeValue(
+                            Array.get(value, i), componentType);
+                    encoded.append(element.length()).append(':').append(element);
+                }
+                return encoded.toString();
+            }
+        }
         if (!declaredType.isPrimitive()) {
             return "h:" + storeObject(value);
         }
@@ -578,42 +779,6 @@ public final class HostUiBridge {
                 return "z:false";
             default:
                 return null;
-        }
-    }
-
-    private static android.widget.TextView[] toolbarText(
-            android.widget.Toolbar toolbar) {
-        synchronized (TOOLBAR_TEXT) {
-            android.widget.TextView[] existing = TOOLBAR_TEXT.get(toolbar);
-            if (existing != null) return existing;
-            android.widget.LinearLayout column =
-                    new android.widget.LinearLayout(sActivity);
-            column.setOrientation(android.widget.LinearLayout.VERTICAL);
-            column.setPadding(144, 4, 80, 4);
-            column.setClickable(false);
-            column.setFocusable(false);
-            android.widget.TextView title = new android.widget.TextView(sActivity);
-            title.setTextSize(20f);
-            title.setTextColor(0xFF0E3731);
-            title.setSingleLine(true);
-            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            android.widget.TextView subtitle = new android.widget.TextView(sActivity);
-            subtitle.setTextSize(14f);
-            subtitle.setTextColor(0xFF50635F);
-            subtitle.setSingleLine(true);
-            subtitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            column.addView(title, new android.widget.LinearLayout.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-            column.addView(subtitle, new android.widget.LinearLayout.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-            toolbar.addView(column, new android.widget.Toolbar.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-            android.widget.TextView[] created = {title, subtitle};
-            TOOLBAR_TEXT.put(toolbar, created);
-            return created;
         }
     }
 

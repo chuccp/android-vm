@@ -12,7 +12,9 @@ public final class VmHostContext {
     }
 
     public static Resources getResources(Context context) {
-        return RESOURCES;
+        Resources resources =
+                android.content.res.VmHostResources.getAppResources(context);
+        return resources == null ? RESOURCES : resources;
     }
 
     public static java.io.File dataDir(Context context) {

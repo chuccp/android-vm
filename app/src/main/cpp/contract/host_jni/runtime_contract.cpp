@@ -22,6 +22,7 @@
 #include <deque>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <memory>
@@ -450,6 +451,77 @@ bool HostDescribeScannedClasses(const std::string& class_names,
   return true;
 }
 
+bool HostClassResolverStringCall(const char* method_name,
+                                 const std::string& input,
+                                 std::string* out, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = env->functions->FindClass(
+      env, "com/dexvm/host/bridge/HostClassResolver");
+  if (klass == nullptr) {
+    env->functions->ExceptionClear(env);
+    *error = "HostClassResolver class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, method_name, "(Ljava/lang/String;)Ljava/lang/String;");
+  jstring argument = env->functions->NewStringUTF(env, input.c_str());
+  if (method == nullptr || argument == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    if (argument != nullptr) env->functions->DeleteLocalRef(env, argument);
+    *error = std::string("HostClassResolver.") + method_name + " not found";
+    return false;
+  }
+  jstring result = static_cast<jstring>(
+      env->functions->CallStaticObjectMethod(env, klass, method, argument));
+  env->functions->DeleteLocalRef(env, argument);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = std::string("HostClassResolver.") + method_name + " threw";
+    return false;
+  }
+  if (result == nullptr) {
+    *error = std::string("HostClassResolver.") + method_name + " returned null";
+    return false;
+  }
+  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+  if (chars == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, result);
+    *error = std::string("HostClassResolver.") + method_name + " unreadable";
+    return false;
+  }
+  *out = chars;
+  env->functions->ReleaseStringUTFChars(env, result, chars);
+  env->functions->DeleteLocalRef(env, result);
+  return true;
+}
+
+bool HostResolveViewTagDescriptor(const std::string& tag,
+                                  std::string* descriptor,
+                                  std::string* error) {
+  return HostClassResolverStringCall(
+      "resolveViewTag", tag, descriptor, error);
+}
+
+bool HostDescribeClassMethods(const std::string& owner_name,
+                              std::string* report, std::string* error) {
+  return HostClassResolverStringCall(
+      "describeClassMethods", owner_name, report, error);
+}
+
+bool HostDescribeClassFields(const std::string& owner_name,
+                             std::string* report, std::string* error) {
+  return HostClassResolverStringCall(
+      "describeClassFields", owner_name, report, error);
+}
+
 bool HostDescribeScannedMethods(const std::string& references,
                                 std::string* report, std::string* error) {
   HostJavaEnv host;
@@ -694,7 +766,7 @@ bool ScanBridgeDemand(const char* apk_path, const char* base_path,
   return true;
 }
 
-void ParseBridgeClassMetadata(const std::string& encoded) {
+void ParseBridgeClassMetadata(const std::string& encoded, bool replace = true) {
   std::unordered_map<std::string, BridgeClassMetadata> parsed;
   size_t line_start = 0;
   while (line_start < encoded.size()) {
@@ -728,7 +800,13 @@ void ParseBridgeClassMetadata(const std::string& encoded) {
     if (!descriptor.empty()) parsed[descriptor] = std::move(metadata);
   }
   std::lock_guard<std::mutex> lock(g_host_class_mu);
-  g_bridge_classes = std::move(parsed);
+  if (replace) {
+    g_bridge_classes = std::move(parsed);
+  } else {
+    for (auto& [descriptor, metadata] : parsed) {
+      g_bridge_classes[descriptor] = std::move(metadata);
+    }
+  }
 }
 
 std::vector<std::string> ParseParameterDescriptors(const std::string& encoded) {
@@ -750,7 +828,7 @@ std::vector<std::string> ParseParameterDescriptors(const std::string& encoded) {
   return out;
 }
 
-void ParseBridgeMethodMetadata(const std::string& encoded) {
+void ParseBridgeMethodMetadata(const std::string& encoded, bool replace = true) {
   auto storage = std::make_unique<
       std::vector<std::unique_ptr<BridgeMethodMetadata>>>();
   std::unordered_map<std::string, std::vector<BridgeMethodMetadata*>> parsed;
@@ -782,11 +860,19 @@ void ParseBridgeMethodMetadata(const std::string& encoded) {
     parsed[raw->owner_descriptor].push_back(raw);
   }
   std::lock_guard<std::mutex> lock(g_host_class_mu);
-  g_bridge_methods = std::move(parsed);
-  g_bridge_method_storage = std::move(*storage);
+  if (replace) {
+    g_bridge_methods = std::move(parsed);
+    g_bridge_method_storage = std::move(*storage);
+  } else {
+    for (auto& metadata : *storage) {
+      BridgeMethodMetadata* raw = metadata.get();
+      g_bridge_methods[raw->owner_descriptor].push_back(raw);
+      g_bridge_method_storage.push_back(std::move(metadata));
+    }
+  }
 }
 
-void ParseBridgeFieldMetadata(const std::string& encoded) {
+void ParseBridgeFieldMetadata(const std::string& encoded, bool replace = true) {
   auto storage = std::make_unique<
       std::vector<std::unique_ptr<BridgeFieldMetadata>>>();
   std::unordered_map<std::string, std::vector<BridgeFieldMetadata*>> parsed;
@@ -825,8 +911,16 @@ void ParseBridgeFieldMetadata(const std::string& encoded) {
     if (!duplicate) fields.push_back(raw);
   }
   std::lock_guard<std::mutex> lock(g_host_class_mu);
-  g_bridge_fields = std::move(parsed);
-  g_bridge_field_storage = std::move(*storage);
+  if (replace) {
+    g_bridge_fields = std::move(parsed);
+    g_bridge_field_storage = std::move(*storage);
+  } else {
+    for (auto& metadata : *storage) {
+      BridgeFieldMetadata* raw = metadata.get();
+      g_bridge_fields[raw->owner_descriptor].push_back(raw);
+      g_bridge_field_storage.push_back(std::move(metadata));
+    }
+  }
 }
 
 bool HostBridgeStringResult(JNIEnv* env, jstring result, std::string* out,
@@ -1531,6 +1625,143 @@ bool EncodeBridgeArguments(dexvm::runtime::VMState& state,
     if (prefix == 'L' || prefix == '[') {
       if (args[i].ref == nullptr) {
         *encoded += "n:";
+      } else if (args[i].ref->klass != nullptr &&
+                 args[i].ref->klass->descriptor ==
+                     "Landroid/view/MotionEvent;") {
+        auto int_field = [&](const char* name) -> int32_t {
+          auto* field = dexvm::runtime::object_access::FindInstanceField(
+              args[i].ref->klass, name);
+          return field == nullptr
+              ? 0
+              : dexvm::runtime::object_access::GetIField(
+                    reinterpret_cast<dexvm::runtime::VObject*>(args[i].ref),
+                    field->offset);
+        };
+        auto long_field = [&](const char* name) -> int64_t {
+          auto* field = dexvm::runtime::object_access::FindInstanceField(
+              args[i].ref->klass, name);
+          return field == nullptr
+              ? 0
+              : dexvm::runtime::object_access::GetLField(
+                    reinterpret_cast<dexvm::runtime::VObject*>(args[i].ref),
+                    field->offset);
+        };
+        auto array_field = [&](const char* name) -> dexvm::runtime::VArray* {
+          auto* field = dexvm::runtime::object_access::FindInstanceField(
+              args[i].ref->klass, name);
+          return field == nullptr
+              ? nullptr
+              : reinterpret_cast<dexvm::runtime::VArray*>(
+                    dexvm::runtime::object_access::GetRefField(
+                        reinterpret_cast<dexvm::runtime::VObject*>(
+                            args[i].ref),
+                        field->offset));
+        };
+        auto int_slot = [](dexvm::runtime::VArray* array, int32_t index) {
+          int32_t value = 0;
+          if (array != nullptr && index >= 0 && index < array->length) {
+            std::memcpy(&value,
+                        array->data() + static_cast<size_t>(index) * 8,
+                        sizeof(value));
+          }
+          return value;
+        };
+        auto float_slot = [](dexvm::runtime::VArray* array, int32_t index) {
+          float value = 0.0f;
+          if (array != nullptr && index >= 0 && index < array->length) {
+            std::memcpy(&value,
+                        array->data() + static_cast<size_t>(index) * 8,
+                        sizeof(value));
+          }
+          return value;
+        };
+        int32_t pointer_count = std::max(0, std::min(16, int_field("mPointerCount")));
+        if (pointer_count == 0) pointer_count = 1;
+        dexvm::runtime::VArray* xs = array_field("mX");
+        dexvm::runtime::VArray* ys = array_field("mY");
+        dexvm::runtime::VArray* raw_xs = array_field("mRawX");
+        dexvm::runtime::VArray* raw_ys = array_field("mRawY");
+        dexvm::runtime::VArray* ids = array_field("mPointerIds");
+        *encoded += "m:";
+        *encoded += std::to_string(int_field("mAction")) + "," +
+                    std::to_string(long_field("mDownTime")) + "," +
+                    std::to_string(long_field("mEventTime")) + "," +
+                    std::to_string(int_field("mMetaState")) + "," +
+                    std::to_string(int_field("mSource")) + "," +
+                    std::to_string(int_field("mFlags")) + "," +
+                    std::to_string(int_field("mDeviceId")) + "," +
+                    std::to_string(int_field("mEdgeFlags")) + "," +
+                    std::to_string(pointer_count);
+        for (int32_t p = 0; p < pointer_count; ++p) {
+          *encoded += ";" + std::to_string(int_slot(ids, p)) + "," +
+                      std::to_string(float_slot(xs, p)) + "," +
+                      std::to_string(float_slot(ys, p)) + "," +
+                      std::to_string(float_slot(raw_xs, p)) + "," +
+                      std::to_string(float_slot(raw_ys, p));
+        }
+      } else if (type.size() == 2 && type[0] == '[' &&
+                 std::strchr("ZBCSIJFD", type[1]) != nullptr) {
+        auto* array =
+            reinterpret_cast<dexvm::runtime::VArray*>(args[i].ref);
+        *encoded += "a:" + std::to_string(array->length) + ":";
+        for (int32_t index = 0; index < array->length; ++index) {
+          std::string element;
+          const uint8_t* slot =
+              array->data() + static_cast<size_t>(index) * 8;
+          switch (type[1]) {
+            case 'Z': {
+              bool value = false;
+              std::memcpy(&value, slot, sizeof(value));
+              element = value ? "z:true" : "z:false";
+              break;
+            }
+            case 'B': {
+              int8_t value = 0;
+              std::memcpy(&value, slot, sizeof(value));
+              element = "b:" + std::to_string(value);
+              break;
+            }
+            case 'C': {
+              uint16_t value = 0;
+              std::memcpy(&value, slot, sizeof(value));
+              element = "c:" + std::to_string(value);
+              break;
+            }
+            case 'S': {
+              int16_t value = 0;
+              std::memcpy(&value, slot, sizeof(value));
+              element = "q:" + std::to_string(value);
+              break;
+            }
+            case 'I': {
+              int32_t value = 0;
+              std::memcpy(&value, slot, sizeof(value));
+              element = "i:" + std::to_string(value);
+              break;
+            }
+            case 'J': {
+              int64_t value = 0;
+              std::memcpy(&value, slot, sizeof(value));
+              element = "j:" + std::to_string(value);
+              break;
+            }
+            case 'F': {
+              float value = 0.0f;
+              std::memcpy(&value, slot, sizeof(value));
+              element = "f:" + std::to_string(value);
+              break;
+            }
+            case 'D': {
+              double value = 0.0;
+              std::memcpy(&value, slot, sizeof(value));
+              element = "d:" + std::to_string(value);
+              break;
+            }
+            default:
+              break;
+          }
+          *encoded += std::to_string(element.size()) + ":" + element;
+        }
       } else if (type == "Ljava/lang/String;") {
         *encoded += "s:";
         *encoded +=
@@ -1617,6 +1848,53 @@ bool DecodeBridgeResult(dexvm::runtime::VMState& state,
   }
   if (encoded.size() < 2 || encoded[1] != ':') return false;
   const std::string payload = encoded.substr(2);
+  if (!return_type.empty() && return_type[0] == '[' && encoded[0] == 'a') {
+    size_t cursor = 0;
+    auto parse_number = [&](size_t* parsed) -> bool {
+      const size_t colon = payload.find(':', cursor);
+      if (colon == std::string::npos) return false;
+      const std::string text = payload.substr(cursor, colon - cursor);
+      if (text.empty()) return false;
+      char* end = nullptr;
+      const long long number = std::strtoll(text.c_str(), &end, 10);
+      if (end == nullptr || *end != '\0' || number < 0 ||
+          number > std::numeric_limits<int32_t>::max()) {
+        return false;
+      }
+      *parsed = static_cast<size_t>(number);
+      cursor = colon + 1;
+      return true;
+    };
+    size_t length = 0;
+    if (!parse_number(&length)) return false;
+    dexvm::runtime::VClass* array_class =
+        state.linker->FindClass(return_type);
+    if (array_class == nullptr) return false;
+    dexvm::runtime::VArray* array =
+        state.linker->AllocArray(array_class, static_cast<int32_t>(length));
+    if (array == nullptr) return false;
+    const std::string element_type = return_type.substr(1);
+    for (size_t i = 0; i < length; ++i) {
+      size_t element_length = 0;
+      if (!parse_number(&element_length) ||
+          cursor + element_length > payload.size()) {
+        return false;
+      }
+      dexvm::runtime::Value element;
+      if (!DecodeBridgeResult(
+              state, element_type,
+              payload.substr(cursor, element_length), &element)) {
+        return false;
+      }
+      dexvm::runtime::object_access::SetArrRef(
+          array, static_cast<int32_t>(i), element.ref);
+      cursor += element_length;
+    }
+    if (cursor != payload.size()) return false;
+    value.ref = reinterpret_cast<dexvm::runtime::ObjHeader*>(array);
+    *result = value;
+    return true;
+  }
   switch (encoded[0]) {
     case 's': {
       std::u16string chars(payload.begin(), payload.end());
@@ -1783,6 +2061,43 @@ std::string BridgeMethodDescriptor(const BridgeMethodMetadata& metadata) {
   return descriptor;
 }
 
+bool LoadBridgeMetadataForDescriptor(const std::string& descriptor) {
+  {
+    std::lock_guard<std::mutex> lock(g_host_class_mu);
+    if (g_bridge_classes.find(descriptor) != g_bridge_classes.end()) {
+      return true;
+    }
+  }
+  const std::string class_name = BridgeClassName(descriptor);
+  if (class_name.empty()) return false;
+  std::string class_metadata;
+  std::string method_metadata;
+  std::string field_metadata;
+  std::string error;
+  if (!HostDescribeScannedClasses(
+          class_name, &class_metadata, &error)) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmBridgeClass",
+                        "dynamic metadata failed %s: %s",
+                        class_name.c_str(), error.c_str());
+#endif
+    return false;
+  }
+  ParseBridgeClassMetadata(class_metadata, /*replace=*/false);
+  if (HostDescribeClassMethods(
+          class_name, &method_metadata, &error) &&
+      !method_metadata.empty()) {
+    ParseBridgeMethodMetadata(method_metadata, /*replace=*/false);
+  }
+  if (HostDescribeClassFields(
+          class_name, &field_metadata, &error) &&
+      !field_metadata.empty()) {
+    ParseBridgeFieldMetadata(field_metadata, /*replace=*/false);
+  }
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  return g_bridge_classes.find(descriptor) != g_bridge_classes.end();
+}
+
 dexvm::runtime::Value HostBridgeMethodDefault(
     dexvm::runtime::VMState& state, dexvm::runtime::VMethod* method,
     dexvm::runtime::VObject* self, const dexvm::runtime::Value* args, size_t n,
@@ -1866,6 +2181,15 @@ dexvm::runtime::Value HostBridgeMethodDefault(
       metadata->name == "setNavigationOnClickListener") {
     return ViewSetOnClickListener(state, self, args, n, ok);
   }
+  if (metadata != nullptr && self != nullptr &&
+      metadata->name == "dispatchTouchEvent" &&
+      metadata->parameters.size() == 1 &&
+      metadata->parameters[0] == "Landroid/view/MotionEvent;") {
+    // Reflected host widgets own their dispatchTouchEvent method. Route that
+    // call back through the VM View touch state machine so guest click
+    // listeners receive the same DOWN/UP sequence as lib-backed Views.
+    return dexvm::runtime::DispatchGuestViewTouch(state, self, args, n, ok);
+  }
   if (metadata != nullptr &&
       metadata->owner_descriptor == "Landroid/widget/TextView;" &&
       metadata->name == "setText" && n == 1 &&
@@ -1941,6 +2265,22 @@ dexvm::runtime::Value HostBridgeMethodDefault(
             return {};
           }
         }
+        if (dexvm::runtime::VField* orientation_field =
+                dexvm::runtime::object_access::FindInstanceField(
+                    self->klass, "mOrientation")) {
+          std::string host_orientation;
+          std::string orientation_error;
+          if (HostInvokeObject(
+                  handle, class_name, "getOrientation", "()I", "",
+                  &host_orientation, &orientation_error)) {
+            int32_t orientation = 0;
+            if (std::sscanf(
+                    host_orientation.c_str(), "i:%d", &orientation) == 1) {
+              dexvm::runtime::object_access::SetIField(
+                  self, orientation_field->offset, orientation);
+            }
+          }
+        }
       }
       host_result = "v:";
     } else if ((metadata->modifiers & 0x0008u) != 0) {
@@ -1989,6 +2329,16 @@ dexvm::runtime::VClass* HostBridgeResolveClass(
   using dexvm::runtime::ClassStatus;
   using dexvm::runtime::VClass;
   using dexvm::runtime::VField;
+  {
+    bool known = false;
+    {
+      std::lock_guard<std::mutex> lock(g_host_class_mu);
+      known = g_bridge_classes.find(descriptor) != g_bridge_classes.end();
+    }
+    if (!known && !LoadBridgeMetadataForDescriptor(descriptor)) {
+      return nullptr;
+    }
+  }
   BridgeClassMetadata metadata;
   std::vector<BridgeMethodMetadata*> methods;
   std::vector<BridgeFieldMetadata*> fields;
@@ -2137,13 +2487,17 @@ dexvm::runtime::VClass* HostBridgeResolveClass(
            name == "onInterceptTouchEvent" ||
            name == "onGenericMotionEvent";
   };
+  const bool guest_linear_layout_superclass =
+      superclass != nullptr &&
+      superclass->descriptor == "Landroid/widget/LinearLayout;";
   for (BridgeMethodMetadata* method_metadata : methods) {
     if (method_metadata == nullptr) continue;
     // Host inheritance may expose View/ViewGroup methods from the Android
     // context. Those methods already have a Guest implementation and must not
     // shadow it. Only platform-specific rendering callbacks remain host-backed.
-    if (has_guest_super_method(method_metadata)
-            && !is_widget_rendering_method(method_metadata->name)) {
+    if (has_guest_super_method(method_metadata) &&
+        (!is_widget_rendering_method(method_metadata->name) ||
+         guest_linear_layout_superclass)) {
       continue;
     }
     bool duplicate = false;
@@ -2839,10 +3193,21 @@ void NativeDispatchTouch(JNIEnv* env, jclass, jint action, jint pointer_count,
   env->functions->GetFloatArrayRegion(env, ys, 0, count, event.ys);
   env->functions->GetIntArrayRegion(env, pointer_ids, 0, count, event.pointer_ids);
   dexvm::session::SessionState& session = ActiveAppSessionState();
-  std::lock_guard<std::mutex> lk(session.mu);
-  if (!session.active) return;
-  if (session.touch_events.size() >= 512) session.touch_events.pop_front();
-  session.touch_events.push_back(event);
+  void* waiter = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(session.mu);
+    if (!session.active) return;
+    if (session.touch_events.size() >= 512) session.touch_events.pop_front();
+    session.touch_events.push_back(event);
+    waiter = session.waiting_task;
+  }
+  if (waiter != nullptr) {
+    if (const dexvm::runtime::GuestSchedOps* sched =
+            dexvm::runtime::GuestSched();
+        sched != nullptr && sched->wake != nullptr) {
+      sched->wake(waiter, 0);
+    }
+  }
 }
 
 jintArray NativeTakeOverscroll(JNIEnv* env, jclass) {
@@ -4149,6 +4514,20 @@ void SyncHostViewId(VObject* view, int32_t id) {
   });
 }
 
+std::string ResolveHostXmlViewTag(const std::string& tag) {
+  std::string descriptor;
+  std::string error;
+  if (!HostResolveViewTagDescriptor(tag, &descriptor, &error)) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmInflate",
+                        "host xml tag resolve failed %s: %s",
+                        tag.c_str(), error.c_str());
+#endif
+    return "";
+  }
+  return descriptor;
+}
+
 void SyncHostViewMeasure(VObject* view, int32_t width_spec,
                          int32_t height_spec) {
   if (view == nullptr || view->klass == nullptr) return;
@@ -4205,6 +4584,57 @@ void SyncHostText(VObject* view, const std::string& text) {
         handle, "android.widget.TextView", "setText",
         "(Ljava/lang/CharSequence;)V", encoded, &ignored, &error);
   });
+}
+
+void SyncHostViewStyle(VObject* view, const char* owner, const char* method,
+                       const char* descriptor, const std::string& encoded) {
+  const int64_t handle = GetHostObjectHandle(view);
+  if (handle == 0) return;
+  std::string ignored;
+  std::string error;
+  RunOnHostThread([&] {
+    return HostInvokeObjectOnHostThread(
+        handle, owner, method, descriptor, encoded, &ignored, &error);
+  });
+}
+
+void SyncHostTextColor(VObject* view, int32_t color) {
+  SyncHostViewStyle(view, "android.widget.TextView", "setTextColor", "(I)V",
+                    "i:" + std::to_string(color));
+}
+
+void SyncHostTextSize(VObject* view, float size) {
+  // Guest inflater stores dimensions as pixels. The single-float host API
+  // interprets its argument as sp, so pass COMPLEX_UNIT_PX explicitly.
+  SyncHostViewStyle(view, "android.widget.TextView", "setTextSize", "(IF)V",
+                    "i:0\nf:" + std::to_string(size));
+}
+
+void SyncHostTextStyle(VObject* view, int32_t style) {
+  const int64_t handle = GetHostObjectHandle(view);
+  if (handle == 0) return;
+  std::string ignored;
+  std::string error;
+  const std::string encoded =
+      "j:" + std::to_string(handle) + "\ni:" + std::to_string(style);
+  RunOnHostThread([&] {
+    return HostInvokeStaticObjectOnHostThread(
+        "com.dexvm.host.platform.HostUiBridge", "setTextStyle", "(JI)V",
+        encoded, &ignored, &error);
+  });
+}
+
+void SyncHostGravity(VObject* view, int32_t gravity) {
+  SyncHostViewStyle(view, "android.widget.TextView", "setGravity", "(I)V",
+                    "i:" + std::to_string(gravity));
+}
+
+void SyncHostPadding(VObject* view, int32_t left, int32_t top, int32_t right,
+                     int32_t bottom) {
+  SyncHostViewStyle(
+      view, "android.view.View", "setPadding", "(IIII)V",
+      "i:" + std::to_string(left) + "\ni:" + std::to_string(top) +
+          "\ni:" + std::to_string(right) + "\ni:" + std::to_string(bottom));
 }
 
 Value HostViewRegistryFind(
