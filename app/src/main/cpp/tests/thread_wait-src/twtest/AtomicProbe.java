@@ -4,6 +4,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 public class AtomicProbe {
     private static String check(boolean condition, String name) {
@@ -62,6 +63,17 @@ public class AtomicProbe {
                 "atomic-reference-cas"));
         out.append(check(reference.get() == second,
                 "atomic-reference-value"));
+
+        AtomicReferenceArray<String> array = new AtomicReferenceArray<String>(2);
+        array.set(0, "first");
+        out.append(check(array.length() == 2 && "first".equals(array.get(0)),
+                "atomic-reference-array-set"));
+        out.append(check("first".equals(array.getAndSet(0, "second"))
+                        && "second".equals(array.get(0)),
+                "atomic-reference-array-exchange"));
+        out.append(check(array.compareAndSet(0, "second", "third")
+                        && "third".equals(array.get(0)),
+                "atomic-reference-array-cas"));
         return out.toString();
     }
 }

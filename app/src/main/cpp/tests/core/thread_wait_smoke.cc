@@ -171,6 +171,7 @@ int main(int argc, char** argv) {
       {"concurrent", "Ltwtest/ConcurrentProbe;"},
       {"park", "Ltwtest/ParkProbe;"},
       {"ueh", "Ltwtest/UehProbe;"},
+      {"atomic", "Ltwtest/AtomicProbe;"},
       {"primitive-facades", "Ltwtest/PrimitiveFacadeProbe;"},
       {"thread-java-state", "Ltwtest/ThreadJavaStateProbe;"},
       {"handler-thread", "Ltwtest/HandlerThreadProbe;"},

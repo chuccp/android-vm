@@ -1033,6 +1033,34 @@ void BindWellKnownNatives(VClass* klass) {
       } else if (m.name.rfind("compareAndExchange", 0) == 0) {
         fn = AtomicBoolCompareAndExchange;
       }
+    } else if (d == "Ljava/util/concurrent/atomic/AtomicInteger;") {
+      if (m.name == "get" || m.name == "getPlain" || m.name == "getOpaque" ||
+          m.name == "getAcquire") {
+        fn = AtomicIntGet;
+      } else if (m.name == "set" || m.name == "setPlain" || m.name == "setOpaque" ||
+                 m.name == "setRelease" || m.name == "lazySet") {
+        fn = AtomicIntSet;
+      } else if (m.name == "getAndSet") {
+        fn = AtomicIntGetAndSet;
+      } else if (m.name == "compareAndSet" || m.name.rfind("weakCompareAndSet", 0) == 0) {
+        fn = AtomicIntCompareAndSet;
+      } else if (m.name.rfind("compareAndExchange", 0) == 0) {
+        fn = AtomicIntCompareAndExchange;
+      }
+    } else if (d == "Ljava/util/concurrent/atomic/AtomicLong;") {
+      if (m.name == "get" || m.name == "getPlain" || m.name == "getOpaque" ||
+          m.name == "getAcquire") {
+        fn = AtomicLongGet;
+      } else if (m.name == "set" || m.name == "setPlain" || m.name == "setOpaque" ||
+                 m.name == "setRelease" || m.name == "lazySet") {
+        fn = AtomicLongSet;
+      } else if (m.name == "getAndSet") {
+        fn = AtomicLongGetAndSet;
+      } else if (m.name == "compareAndSet" || m.name.rfind("weakCompareAndSet", 0) == 0) {
+        fn = AtomicLongCompareAndSet;
+      } else if (m.name.rfind("compareAndExchange", 0) == 0) {
+        fn = AtomicLongCompareAndExchange;
+      }
     } else if (d == "Ljava/util/concurrent/atomic/AtomicReference;") {
       if (m.name == "<clinit>") {
         fn = NoopClinit;

@@ -85,7 +85,8 @@ if [ ${#CLASS_FILES[@]} -eq 0 ]; then
 fi
 JAVA_HOME="$JAVA_HOME_DIR" \
   "$D8" --release --lib "$ANDROID_JAR" \
-  --classpath "$RUNTIME_LIB_CLASSES:$RUNTIME_JAVA_CORE" \
+  --lib "$RUNTIME_JAVA_CORE" \
+  --classpath "$RUNTIME_LIB_CLASSES" \
   --output "$D8_DIR" "${CLASS_FILES[@]}"
 if [ ! -f "$D8_DIR/classes.dex" ]; then
   echo "thread_wait_tests: d8 did not produce classes.dex" >&2

@@ -1189,11 +1189,9 @@ Value UnsafeThrowException(VMState& state, VObject* self, const Value* args, siz
   return Value{};
 }
 // ---- java.util.concurrent.atomic 原子面（P0 翻转后为 lib 类的 native 面）----
-// OpenJDK 参考实现 <clinit> 走 java.lang.invoke.VarHandle（findVarHandle）——
-// VM 未落 MethodHandles 机器（java.lang.invoke 后置）：VarHandle 形态类
-// （AtomicBoolean/AtomicReference/AtomicReferenceArray）的 CAS/内存序方法经
-// BindWellKnownNatives 覆写到本面（value@0 槽）；AtomicLong 走 Unsafe long 槽
-// （lib 本体直跑）。单线程 VM 下 CAS = 比较后交换（无并发争用面）。
+// VM 的原子类由 runtime-lib Java 定义，核心 load/store/CAS 方法经
+// BindWellKnownNatives 覆写到本面。字段仍位于 Guest 对象槽中，但访问采用
+// 进程级 C++ 原子操作，供多个 Carrier 并发执行，不再按单线程比较后交换。
 
 // 虚分发一次（泛函面 UnaryOperator/BinaryOperator.apply 再入解释器）
 bool CallVirtual(VMState& state, VObject* obj, const char* name, std::vector<std::string> params,
@@ -1202,17 +1200,40 @@ bool CallVirtual(VMState& state, VObject* obj, const char* name, std::vector<std
 }
 
 namespace {
-ObjHeader* AtomicGet(VObject* self) {
-  ObjHeader* v = nullptr;
-  std::memcpy(&v, self->field_data(), sizeof(v));
-  return v;
+template <typename T>
+T AtomicLoadAcquire(T* slot) {
+  return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 }
 
-void AtomicSet(VObject* self, ObjHeader* v) {
-  std::memcpy(self->field_data(), &v, sizeof(v));
+template <typename T>
+void AtomicStoreRelease(T* slot, T value) {
+  __atomic_store_n(slot, value, __ATOMIC_RELEASE);
 }
 
-// 窄/宽字段槽（8 字节槽；I/Z 低 4 字节，J 全 8 字节）
+template <typename T>
+T AtomicExchange(T* slot, T value) {
+  return __atomic_exchange_n(slot, value, __ATOMIC_SEQ_CST);
+}
+
+template <typename T>
+bool AtomicCompareExchange(T* slot, T expected, T update, T* observed) {
+  *observed = expected;
+  return __atomic_compare_exchange_n(
+      slot, observed, update, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+template <typename T>
+T* AtomicFieldSlot(VObject* self) {
+  return reinterpret_cast<T*>(self->field_data());
+}
+
+uint64_t AtomicRefBits(ObjHeader* value) {
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(value));
+}
+
+ObjHeader* AtomicRefObject(uint64_t value) {
+  return reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(value));
+}
 }  // namespace
 
 Value AtomicRefGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -1221,14 +1242,17 @@ Value AtomicRefGet(VMState& state, VObject* self, const Value* args, size_t n, b
   (void)n;
   *ok = true;
   Value r{};
-  r.ref = AtomicGet(self);
+  r.ref = AtomicRefObject(
+      AtomicLoadAcquire(AtomicFieldSlot<uint64_t>(self)));
   return r;
 }
 
 Value AtomicRefSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  AtomicSet(self, n >= 1 ? args[0].ref : nullptr);
+  AtomicStoreRelease(
+      AtomicFieldSlot<uint64_t>(self),
+      AtomicRefBits(n >= 1 ? args[0].ref : nullptr));
   return Value{};
 }
 
@@ -1236,8 +1260,9 @@ Value AtomicRefGetAndSet(VMState& state, VObject* self, const Value* args, size_
   (void)state;
   *ok = true;
   Value r{};
-  r.ref = AtomicGet(self);
-  AtomicSet(self, n >= 1 ? args[0].ref : nullptr);
+  r.ref = AtomicRefObject(AtomicExchange(
+      AtomicFieldSlot<uint64_t>(self),
+      AtomicRefBits(n >= 1 ? args[0].ref : nullptr)));
   return r;
 }
 
@@ -1246,13 +1271,11 @@ Value AtomicRefCompareAndSet(VMState& state, VObject* self, const Value* args, s
   (void)state;
   *ok = true;
   Value r{};
-  ObjHeader* expect = n >= 1 ? args[0].ref : nullptr;
-  ObjHeader* update = n >= 2 ? args[1].ref : nullptr;
-  r.i = 0;
-  if (AtomicGet(self) == expect) {
-    AtomicSet(self, update);
-    r.i = 1;
-  }
+  const uint64_t expected = AtomicRefBits(n >= 1 ? args[0].ref : nullptr);
+  const uint64_t update = AtomicRefBits(n >= 2 ? args[1].ref : nullptr);
+  uint64_t observed = expected;
+  r.i = AtomicCompareExchange(
+      AtomicFieldSlot<uint64_t>(self), expected, update, &observed) ? 1 : 0;
   return r;
 }
 
@@ -1261,11 +1284,12 @@ Value AtomicRefCompareAndExchange(VMState& state, VObject* self, const Value* ar
   (void)state;
   *ok = true;
   Value r{};
-  ObjHeader* old = AtomicGet(self);
-  ObjHeader* expect = n >= 1 ? args[0].ref : nullptr;
-  ObjHeader* update = n >= 2 ? args[1].ref : nullptr;
-  if (old == expect) AtomicSet(self, update);
-  r.ref = old;
+  const uint64_t expected = AtomicRefBits(n >= 1 ? args[0].ref : nullptr);
+  const uint64_t update = AtomicRefBits(n >= 2 ? args[1].ref : nullptr);
+  uint64_t observed = expected;
+  AtomicCompareExchange(
+      AtomicFieldSlot<uint64_t>(self), expected, update, &observed);
+  r.ref = AtomicRefObject(observed);
   return r;
 }
 
@@ -1275,14 +1299,16 @@ Value AtomicBoolGet(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)n;
   *ok = true;
   Value r{};
-  r.i = GetIField(self, 0) != 0 ? 1 : 0;
+  r.i = AtomicLoadAcquire(AtomicFieldSlot<uint32_t>(self)) != 0 ? 1 : 0;
   return r;
 }
 
 Value AtomicBoolSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  SetIField(self, 0, (n >= 1 && args[0].i != 0) ? 1 : 0);
+  AtomicStoreRelease(
+      AtomicFieldSlot<uint32_t>(self),
+      (n >= 1 && args[0].i != 0) ? 1u : 0u);
   return Value{};
 }
 
@@ -1290,8 +1316,9 @@ Value AtomicBoolGetAndSet(VMState& state, VObject* self, const Value* args, size
   (void)state;
   *ok = true;
   Value r{};
-  r.i = GetIField(self, 0) != 0 ? 1 : 0;
-  SetIField(self, 0, (n >= 1 && args[0].i != 0) ? 1 : 0);
+  r.i = AtomicExchange(
+      AtomicFieldSlot<uint32_t>(self),
+      (n >= 1 && args[0].i != 0) ? 1u : 0u) != 0 ? 1 : 0;
   return r;
 }
 
@@ -1300,13 +1327,11 @@ Value AtomicBoolCompareAndSet(VMState& state, VObject* self, const Value* args, 
   (void)state;
   *ok = true;
   Value r{};
-  int32_t expect = (n >= 1 && args[0].i != 0) ? 1 : 0;
-  int32_t update = (n >= 2 && args[1].i != 0) ? 1 : 0;
-  r.i = 0;
-  if (GetIField(self, 0) == expect) {
-    SetIField(self, 0, update);
-    r.i = 1;
-  }
+  const uint32_t expected = (n >= 1 && args[0].i != 0) ? 1 : 0;
+  const uint32_t update = (n >= 2 && args[1].i != 0) ? 1 : 0;
+  uint32_t observed = expected;
+  r.i = AtomicCompareExchange(
+      AtomicFieldSlot<uint32_t>(self), expected, update, &observed) ? 1 : 0;
   return r;
 }
 
@@ -1315,11 +1340,128 @@ Value AtomicBoolCompareAndExchange(VMState& state, VObject* self, const Value* a
   (void)state;
   *ok = true;
   Value r{};
-  int32_t old = GetIField(self, 0) != 0 ? 1 : 0;
-  int32_t expect = (n >= 1 && args[0].i != 0) ? 1 : 0;
-  int32_t update = (n >= 2 && args[1].i != 0) ? 1 : 0;
-  if (old == expect) SetIField(self, 0, update);
-  r.i = old;
+  const uint32_t expected = (n >= 1 && args[0].i != 0) ? 1 : 0;
+  const uint32_t update = (n >= 2 && args[1].i != 0) ? 1 : 0;
+  uint32_t observed = expected;
+  AtomicCompareExchange(
+      AtomicFieldSlot<uint32_t>(self), expected, update, &observed);
+  r.i = observed != 0 ? 1 : 0;
+  return r;
+}
+
+Value AtomicIntGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  Value r{};
+  r.i = static_cast<int32_t>(
+      AtomicLoadAcquire(AtomicFieldSlot<uint32_t>(self)));
+  *ok = true;
+  return r;
+}
+
+Value AtomicIntSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  AtomicStoreRelease(
+      AtomicFieldSlot<uint32_t>(self),
+      n >= 1 ? static_cast<uint32_t>(args[0].i) : 0u);
+  *ok = true;
+  return Value{};
+}
+
+Value AtomicIntGetAndSet(
+    VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  Value r{};
+  r.i = static_cast<int32_t>(AtomicExchange(
+      AtomicFieldSlot<uint32_t>(self),
+      n >= 1 ? static_cast<uint32_t>(args[0].i) : 0u));
+  *ok = true;
+  return r;
+}
+
+Value AtomicIntCompareAndSet(
+    VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  const uint32_t expected = n >= 1 ? static_cast<uint32_t>(args[0].i) : 0;
+  const uint32_t update = n >= 2 ? static_cast<uint32_t>(args[1].i) : 0;
+  uint32_t observed = expected;
+  Value r{};
+  r.i = AtomicCompareExchange(
+      AtomicFieldSlot<uint32_t>(self), expected, update, &observed) ? 1 : 0;
+  *ok = true;
+  return r;
+}
+
+Value AtomicIntCompareAndExchange(
+    VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  const uint32_t expected = n >= 1 ? static_cast<uint32_t>(args[0].i) : 0;
+  const uint32_t update = n >= 2 ? static_cast<uint32_t>(args[1].i) : 0;
+  uint32_t observed = expected;
+  AtomicCompareExchange(
+      AtomicFieldSlot<uint32_t>(self), expected, update, &observed);
+  Value r{};
+  r.i = static_cast<int32_t>(observed);
+  *ok = true;
+  return r;
+}
+
+Value AtomicLongGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  Value r{};
+  r.l = static_cast<int64_t>(
+      AtomicLoadAcquire(AtomicFieldSlot<uint64_t>(self)));
+  *ok = true;
+  return r;
+}
+
+Value AtomicLongSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  AtomicStoreRelease(
+      AtomicFieldSlot<uint64_t>(self),
+      n >= 1 ? static_cast<uint64_t>(args[0].l) : 0u);
+  *ok = true;
+  return Value{};
+}
+
+Value AtomicLongGetAndSet(
+    VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  Value r{};
+  r.l = static_cast<int64_t>(AtomicExchange(
+      AtomicFieldSlot<uint64_t>(self),
+      n >= 1 ? static_cast<uint64_t>(args[0].l) : 0u));
+  *ok = true;
+  return r;
+}
+
+Value AtomicLongCompareAndSet(
+    VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  const uint64_t expected = n >= 1 ? static_cast<uint64_t>(args[0].l) : 0;
+  const uint64_t update = n >= 2 ? static_cast<uint64_t>(args[1].l) : 0;
+  uint64_t observed = expected;
+  Value r{};
+  r.i = AtomicCompareExchange(
+      AtomicFieldSlot<uint64_t>(self), expected, update, &observed) ? 1 : 0;
+  *ok = true;
+  return r;
+}
+
+Value AtomicLongCompareAndExchange(
+    VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  const uint64_t expected = n >= 1 ? static_cast<uint64_t>(args[0].l) : 0;
+  const uint64_t update = n >= 2 ? static_cast<uint64_t>(args[1].l) : 0;
+  uint64_t observed = expected;
+  AtomicCompareExchange(
+      AtomicFieldSlot<uint64_t>(self), expected, update, &observed);
+  Value r{};
+  r.l = static_cast<int64_t>(observed);
+  *ok = true;
   return r;
 }
 
@@ -1331,76 +1473,91 @@ VArray* AtomicArrData(VObject* self) {
   return a;
 }
 
-ObjHeader* AtomicArrLoad(VArray* a, int32_t i) {
-  ObjHeader* v = nullptr;
-  if (a != nullptr && i >= 0 && i < a->length) {
-    std::memcpy(&v, a->data() + static_cast<size_t>(i) * 8, sizeof(v));
+int32_t AtomicArrIndex(
+    VMState& state, VArray* array, const Value* args, size_t n, bool* ok) {
+  if (array == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "atomic array");
+    *ok = false;
+    return -1;
   }
-  return v;
+  const int32_t index = n >= 1 ? args[0].i : 0;
+  if (index < 0 || index >= array->length) {
+    state.ThrowNew(
+        "Ljava/lang/ArrayIndexOutOfBoundsException;", std::to_string(index));
+    *ok = false;
+    return -1;
+  }
+  return index;
 }
 
-void AtomicArrStore(VArray* a, int32_t i, ObjHeader* v) {
-  if (a != nullptr && i >= 0 && i < a->length) {
-    std::memcpy(a->data() + static_cast<size_t>(i) * 8, &v, sizeof(v));
-  }
+uint64_t* AtomicArrSlot(VArray* array, int32_t index) {
+  return reinterpret_cast<uint64_t*>(
+      array->data() + static_cast<size_t>(index) * sizeof(uint64_t));
 }
 
 }  // namespace
 Value AtomicArrGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
+  VArray* array = AtomicArrData(self);
+  const int32_t index = AtomicArrIndex(state, array, args, n, ok);
+  if (index < 0) return Value{};
   *ok = true;
   Value r{};
-  r.ref = AtomicArrLoad(AtomicArrData(self), n >= 1 ? args[0].i : 0);
+  r.ref = AtomicRefObject(
+      AtomicLoadAcquire(AtomicArrSlot(array, index)));
   return r;
 }
 
 Value AtomicArrSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
+  VArray* array = AtomicArrData(self);
+  const int32_t index = AtomicArrIndex(state, array, args, n, ok);
+  if (index < 0) return Value{};
+  AtomicStoreRelease(
+      AtomicArrSlot(array, index),
+      AtomicRefBits(n >= 2 ? args[1].ref : nullptr));
   *ok = true;
-  AtomicArrStore(AtomicArrData(self), n >= 1 ? args[0].i : 0, n >= 2 ? args[1].ref : nullptr);
   return Value{};
 }
 
 Value AtomicArrGetAndSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
+  VArray* array = AtomicArrData(self);
+  const int32_t index = AtomicArrIndex(state, array, args, n, ok);
+  if (index < 0) return Value{};
   *ok = true;
   Value r{};
-  VArray* a = AtomicArrData(self);
-  int32_t i = n >= 1 ? args[0].i : 0;
-  r.ref = AtomicArrLoad(a, i);
-  AtomicArrStore(a, i, n >= 2 ? args[1].ref : nullptr);
+  r.ref = AtomicRefObject(AtomicExchange(
+      AtomicArrSlot(array, index),
+      AtomicRefBits(n >= 2 ? args[1].ref : nullptr)));
   return r;
 }
 
 Value AtomicArrCompareAndSet(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok) {
-  (void)state;
+  VArray* array = AtomicArrData(self);
+  const int32_t index = AtomicArrIndex(state, array, args, n, ok);
+  if (index < 0) return Value{};
+  const uint64_t expected = AtomicRefBits(n >= 2 ? args[1].ref : nullptr);
+  const uint64_t update = AtomicRefBits(n >= 3 ? args[2].ref : nullptr);
+  uint64_t observed = expected;
   *ok = true;
   Value r{};
-  r.i = 0;
-  VArray* a = AtomicArrData(self);
-  int32_t i = n >= 1 ? args[0].i : 0;
-  ObjHeader* expect = n >= 2 ? args[1].ref : nullptr;
-  ObjHeader* update = n >= 3 ? args[2].ref : nullptr;
-  if (AtomicArrLoad(a, i) == expect) {
-    AtomicArrStore(a, i, update);
-    r.i = 1;
-  }
+  r.i = AtomicCompareExchange(
+      AtomicArrSlot(array, index), expected, update, &observed) ? 1 : 0;
   return r;
 }
 
 Value AtomicArrCompareAndExchange(VMState& state, VObject* self, const Value* args, size_t n,
                                   bool* ok) {
-  (void)state;
+  VArray* array = AtomicArrData(self);
+  const int32_t index = AtomicArrIndex(state, array, args, n, ok);
+  if (index < 0) return Value{};
+  const uint64_t expected = AtomicRefBits(n >= 2 ? args[1].ref : nullptr);
+  const uint64_t update = AtomicRefBits(n >= 3 ? args[2].ref : nullptr);
+  uint64_t observed = expected;
+  AtomicCompareExchange(
+      AtomicArrSlot(array, index), expected, update, &observed);
   *ok = true;
   Value r{};
-  VArray* a = AtomicArrData(self);
-  int32_t i = n >= 1 ? args[0].i : 0;
-  ObjHeader* expect = n >= 2 ? args[1].ref : nullptr;
-  ObjHeader* update = n >= 3 ? args[2].ref : nullptr;
-  ObjHeader* old = AtomicArrLoad(a, i);
-  if (old == expect) AtomicArrStore(a, i, update);
-  r.ref = old;
+  r.ref = AtomicRefObject(observed);
   return r;
 }
 

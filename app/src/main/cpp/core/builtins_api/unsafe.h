@@ -14,6 +14,19 @@ Value AtomicBoolCompareAndSet(VMState& state, VObject* self, const Value* args, 
 Value AtomicBoolGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AtomicBoolGetAndSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AtomicBoolSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AtomicIntCompareAndExchange(VMState& state, VObject* self, const Value* args, size_t n,
+                                  bool* ok);
+Value AtomicIntCompareAndSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AtomicIntGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AtomicIntGetAndSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AtomicIntSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AtomicLongCompareAndExchange(VMState& state, VObject* self, const Value* args, size_t n,
+                                   bool* ok);
+Value AtomicLongCompareAndSet(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok);
+Value AtomicLongGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AtomicLongGetAndSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AtomicLongSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AtomicRefCompareAndExchange(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AtomicRefCompareAndSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AtomicRefGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
