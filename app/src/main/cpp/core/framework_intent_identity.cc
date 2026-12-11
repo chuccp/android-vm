@@ -2,6 +2,12 @@
 
 #include "core/framework_app_common.h"
 
+// 【GMP 多 Carrier】待启动 Activity 请求（pkg/class/intent）已由 thread_local
+// 改为进程级共享：假定同一进程同一时刻只有一个活跃 VM 会话（AppProcessManager
+// 只有单个 active_id_），各 Carrier 线程共用同一份待启动请求。读写由
+// g_ctx_state_mutex 保护（声明见 core/framework_api/misc.h）；锁内不调用 GC。
+
+
 namespace dexvm::runtime {
 using namespace object_access;
 
@@ -217,24 +223,30 @@ Value ActStartActivityImpl(VMState& state, VObject* self, const Value* args, siz
 
 // ---- 待启动 Activity 请求（startActivity -> 驱动排空；AOSP AMS 调度等价面）----
 namespace {
-thread_local std::string g_pending_pkg;
-thread_local std::string g_pending_class;
-thread_local ObjHeader* g_pending_intent = nullptr;
+// 待启动 Activity 请求（进程级共享；锁 = g_ctx_state_mutex）。
+std::string g_pending_pkg;
+std::string g_pending_class;
+ObjHeader* g_pending_intent = nullptr;
 }  // namespace
 
 void SetPendingActivityLaunch(const std::string& pkg, const std::string& cls, VMState& state,
                               VObject* intent) {
-  g_pending_pkg = pkg;
-  g_pending_class = cls;
-  g_pending_intent = reinterpret_cast<ObjHeader*>(intent);
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    g_pending_pkg = pkg;
+    g_pending_class = cls;
+    g_pending_intent = reinterpret_cast<ObjHeader*>(intent);
+  }
   if (state.heap != nullptr && intent != nullptr) state.heap->Pin(intent);  // 请求期 GC 根
 }
 
 bool HasPendingActivityLaunch() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   return !g_pending_class.empty();
 }
 
 bool TakePendingActivityLaunch(std::string* pkg, std::string* cls, ObjHeader** intent) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   if (g_pending_class.empty()) return false;
   if (pkg != nullptr) *pkg = g_pending_pkg;
   if (cls != nullptr) *cls = g_pending_class;
@@ -246,6 +258,7 @@ bool TakePendingActivityLaunch(std::string* pkg, std::string* cls, ObjHeader** i
 }
 
 void ClearPendingActivityLaunch() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_pending_pkg.clear();
   g_pending_class.clear();
   g_pending_intent = nullptr;

@@ -20,6 +20,7 @@
 
 #include <pthread.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "core/class_linker.h"
+#include "core/execution_context.h"
 #include "core/interpreter.h"
 #include "core/vm_types.h"
 #include "memory/heap.h"
@@ -65,6 +67,8 @@ using runtime::VMState;
 
 namespace {
 
+// 标记器只在 CollectGarbage 内使用，全程持有 Heap 独占锁（GcExclusiveLock）：
+// 一律走 *Locked 接口，不得调用取锁的公共接口（§8.1）。
 struct Marker {
   mem::Heap* heap;
   std::unordered_set<void*> class_set;  // VClass 对象集合（判别类对象）
@@ -72,7 +76,7 @@ struct Marker {
   std::vector<ObjHeader*> worklist;
 
   void Mark(ObjHeader* obj) {
-    if (obj == nullptr || marked.count(obj) || !heap->IsHeapStart(obj)) return;
+    if (obj == nullptr || marked.count(obj) || !heap->IsHeapStartLocked(obj)) return;
     marked.insert(obj);
     worklist.push_back(obj);
   }
@@ -137,9 +141,10 @@ struct Marker {
 
 // 外部根提供者（桥接层登记表；见 gc.h）。Marker 定义之后才能做 thunk。
 // 多提供者互不覆盖（点击登记表 / Dialog 窗口登记表各自注册）。
-thread_local std::mutex g_external_root_mu;
-thread_local std::vector<std::pair<ExternalRootVisitorFn, void*>>
-    g_external_root_visitors;
+// VM 级注册表（§7.3）：不再是 thread_local —— GC owner 必须枚举全部 Carrier
+// 安装的外部根访问器；只看本线程那一份会漏标其他 M 持有的桥接引用。
+std::mutex g_external_root_mu;
+std::vector<std::pair<ExternalRootVisitorFn, void*>> g_external_root_visitors;
 
 void MarkExternalRoot(void* mark_ctx, void* obj) {
   static_cast<Marker*>(mark_ctx)->Mark(reinterpret_cast<ObjHeader*>(obj));
@@ -283,7 +288,14 @@ void VisitAsRange(void* base, size_t bytes, void* arg) {
 
 // 重入护栏：GC 过程中的分配失败不再触发新一轮（22.10「等待在跑 GC」的
 // 单流同步落法——无并发收集者，防递归）。
-thread_local bool g_in_gc = false;
+// VM 级（§7.3）：标志挂在 VMState.gc_in_progress —— 多 Carrier 下「已有 GC
+// owner」必须让后来者立刻返回，不能各线程各看各的 thread_local。Safepoint/
+// epoch 与 owner 选举落地后（§9.4）由选举接管，本标志是其最小前身。
+struct GcInProgressGuard {
+  std::atomic<bool>& flag;
+  explicit GcInProgressGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
+  ~GcInProgressGuard() { flag.store(false); }
+};
 
 void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
   auto* guest = static_cast<runtime::GuestVmState*>(ctx);
@@ -330,6 +342,18 @@ void GcAttach(VMState& state) {
       &state);
 }
 
+namespace {
+std::mutex g_stw_mu;
+bool (*g_begin_stw)() = nullptr;
+void (*g_end_stw)() = nullptr;
+}  // namespace
+
+void SetGcStwHooks(bool (*begin)(), void (*end)()) {
+  std::lock_guard<std::mutex> lk(g_stw_mu);
+  g_begin_stw = begin;
+  g_end_stw = end;
+}
+
 void SetExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
   std::lock_guard<std::mutex> lk(g_external_root_mu);
   g_external_root_visitors.clear();
@@ -350,12 +374,43 @@ void AddExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
   g_external_root_visitors.emplace_back(fn, ctx);
 }
 
+void RemoveExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
+  std::lock_guard<std::mutex> lk(g_external_root_mu);
+  g_external_root_visitors.erase(
+      std::remove_if(g_external_root_visitors.begin(), g_external_root_visitors.end(),
+                     [&](const std::pair<ExternalRootVisitorFn, void*>& e) {
+                       return e.first == fn && e.second == ctx;
+                     }),
+      g_external_root_visitors.end());
+}
+
 size_t CollectGarbage(VMState& state) {
   mem::Heap* heap = state.heap;
   if (heap == nullptr || state.linker == nullptr) return 0;
-  if (g_in_gc) return 0;
-  g_in_gc = true;
-  size_t used_before = heap->bytes_allocated();
+  // 已有 GC owner 在跑：并发请求不启动第二个 owner（§14.3），直接返回 0。
+  bool expected = false;
+  if (!state.gc_in_progress.compare_exchange_strong(expected, true)) return 0;
+  GcInProgressGuard gc_guard(state.gc_in_progress);  // 早退路径也复位
+  // 全局 STW 屏障（§9.4）：多 Carrier 下先让全部 P 到达同一 epoch 并选举 owner。
+  bool (*begin_stw)() = nullptr;
+  void (*end_stw)() = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_stw_mu);
+    begin_stw = g_begin_stw;
+    end_stw = g_end_stw;
+  }
+  if (begin_stw != nullptr && !begin_stw()) return 0;  // 已有 owner：按 epoch 合并
+  struct StwEndGuard {
+    void (*fn)();
+    ~StwEndGuard() {
+      if (fn != nullptr) fn();
+    }
+  } stw_end{end_stw};
+  // GC owner 持 Heap 独占锁全程（§8.1）：标记与清扫期只走 *Locked 接口。
+  // 分配路径触发 GC 前已释放 mu_；本线程持锁期间再进公共 API 会被 DEBUG 断言
+  // 识别为自锁，嵌套分配直接返回 nullptr。
+  mem::Heap::GcExclusiveLock gc_lock(*heap);
+  size_t used_before = heap->bytes_allocated_locked();
 
   Marker m{heap, {}, {}, {}};
 
@@ -370,11 +425,12 @@ size_t CollectGarbage(VMState& state) {
     m.Mark(reinterpret_cast<ObjHeader*>(str));
   }
 
-  // 根：pending exception
+  // 根：pending exception（当前上下文 + 宿主后备槽；其余任务上下文见下方枚举）
   m.Mark(state.pending_exception);
+  m.Mark(state.pending_exception.Fallback());
 
   // 根：钉住根（预分配 OOM 单例等；传递闭包含其 klass/detailMessage）
-  for (void* p : heap->pinned()) m.Mark(reinterpret_cast<ObjHeader*>(p));
+  for (void* p : heap->PinnedLocked()) m.Mark(reinterpret_cast<ObjHeader*>(p));
 
   // 根：外部登记表（桥接层 View 点击 listener 等；非 guest 堆内引用）
   {
@@ -384,16 +440,35 @@ size_t CollectGarbage(VMState& state) {
     }
   }
 
-  // 根：解释器帧（保守扫描 64 位槽对；frame_stack = 多 GuestTask 共享活跃帧集，
-  // fiber 换出的挂起 task 帧同样在内）
-  for (runtime::Frame* f : state.frame_stack) {
-    for (size_t i = 0; i + 1 < f->regs.size(); i += 2) {
-      uintptr_t v = static_cast<uintptr_t>(f->regs[i]) |
-                    (static_cast<uintptr_t>(f->regs[i + 1]) << 32);
-      if (heap->IsHeapStart(reinterpret_cast<void*>(v))) {
-        m.Mark(reinterpret_cast<ObjHeader*>(v));
+  // 根：解释器帧（保守扫描 64 位槽对）。多 Carrier 下帧集按 GuestTask 分槽
+  // （docs §7.1/§7.2）：必须枚举 VM 级注册表的全部存活任务上下文 + 宿主后备槽，
+  // 只看当前上下文会漏掉 safepoint 上挂起 task 的整条帧链（fiber 冻结）。
+  {
+    struct FrameScan {
+      Marker* m;
+      mem::Heap* heap;
+      void Scan(const std::vector<runtime::Frame*>& stack) const {
+        for (runtime::Frame* f : stack) {
+          if (f == nullptr) continue;
+          for (size_t i = 0; i + 1 < f->regs.size(); i += 2) {
+            uintptr_t v = static_cast<uintptr_t>(f->regs[i]) |
+                          (static_cast<uintptr_t>(f->regs[i + 1]) << 32);
+            if (heap->IsHeapStartLocked(reinterpret_cast<void*>(v))) {
+              m->Mark(reinterpret_cast<ObjHeader*>(v));
+            }
+          }
+        }
       }
-    }
+    } fs{&m, heap};
+    fs.Scan(state.frame_stack.get());
+    fs.Scan(state.frame_stack.Fallback());
+    runtime::ForEachExecutionContext(
+        [](runtime::ExecutionContext* ctx, void* arg) {
+          const FrameScan* scan = static_cast<const FrameScan*>(arg);
+          scan->Scan(ctx->frame_stack);
+          scan->m->Mark(ctx->pending_exception);
+        },
+        &fs);
   }
 
 #if !DEXVM_GC_ASAN
@@ -450,7 +525,7 @@ size_t CollectGarbage(VMState& state) {
         Marker* m;
         VClass* klass;
       } ls{&m, looper_cls};
-      heap->ForEachAllocated(
+      heap->ForEachAllocatedLocked(
           [](void* obj, void* arg) {
             auto* s = static_cast<LooperScan*>(arg);
             ObjHeader* o = reinterpret_cast<ObjHeader*>(obj);
@@ -471,11 +546,13 @@ size_t CollectGarbage(VMState& state) {
   std::vector<void*> live;
   live.reserve(m.marked.size());
   for (void* p : m.marked) live.push_back(p);
-  heap->Sweep(live);
+  heap->SweepLocked(live);
 
-  size_t freed = used_before - heap->bytes_allocated();
-  heap->NoteGcRun(freed);
-  g_in_gc = false;
+  // 持独占锁期间 used_ 只减不增（嵌套分配直接失败、其他线程阻塞在 mu_），
+  // 差额即本轮回收字节；仍加下溢护栏，避免观测值被污染。
+  size_t used_after = heap->bytes_allocated_locked();
+  size_t freed = used_before > used_after ? used_before - used_after : 0;
+  heap->NoteGcRunLocked(freed);
   return freed;
 }
 

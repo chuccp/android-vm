@@ -1,5 +1,10 @@
 // jdk.internal.misc.Unsafe 全族 + java.util.concurrent.atomic 原子面。
 // 纯移动自 core/builtins.cc（零行为变更；注册/绑定仍在 registrar）。
+//
+// 【GMP 多 Carrier】本文件内的运行期注册表已由 thread_local 改为进程级共享：
+// 假定同一进程同一时刻只有一个活跃 VM 会话（AppProcessManager 只有单个
+// active_id_），各 Carrier 线程共用同一份注册表。读写由文件内自有锁保护；
+// 锁内不调用会回调 VM/调度器的函数，需要时先取快照再解锁。
 
 #include "core/builtins.h"
 
@@ -1409,10 +1414,15 @@ struct FieldUpdaterRec {
   VClass* klass = nullptr;  // updater 实例类（地址复用校验）
   uint32_t offset = 0;      // 目标字段槽偏移（field_data() 基准）
 };
-thread_local std::unordered_map<VObject*, FieldUpdaterRec> g_field_updaters;
+// updater 侧表（进程级共享；锁 = g_field_updaters_mu）：多 Carrier 下各线程
+// 共用同一份登记。只增不删（无 erase）——unordered_map rehash 不失效元素
+// 引用，故解锁后返回的记录指针仍有效。
+std::mutex g_field_updaters_mu;
+std::unordered_map<VObject*, FieldUpdaterRec> g_field_updaters;
 
 FieldUpdaterRec* FindFieldUpdater(VObject* self) {
   if (self == nullptr) return nullptr;
+  std::lock_guard<std::mutex> lk(g_field_updaters_mu);
   auto it = g_field_updaters.find(self);
   if (it == g_field_updaters.end() || it->second.klass != self->klass) return nullptr;
   return &it->second;
@@ -1473,7 +1483,10 @@ VObject* NewFieldUpdater(VMState& state, const char* updater_desc, VClass* tclas
   FieldUpdaterRec rec;
   rec.klass = uk;
   rec.offset = f->offset;
-  g_field_updaters[u] = rec;
+  {
+    std::lock_guard<std::mutex> lk(g_field_updaters_mu);
+    g_field_updaters[u] = rec;
+  }
   *ok = true;
   return u;
 }

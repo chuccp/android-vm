@@ -9,10 +9,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_ui_bridge_tests"
 DEVICE_SERIAL="${UI_BRIDGE_DEVICE:-emulator-5554}"
-ADB="$HOME/Library/Android/sdk/platform-tools/adb"
+ADB="$ANDROID_SDK_ROOT/platform-tools/adb"
 
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 TARGET_APK="$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk"
@@ -44,7 +45,7 @@ echo "==== build click probe dex ===="
 # 1. 编译 + 执行宿主冒烟（协议 TU + 渲染管线 + UI Bridge + 桥接缝）
 echo "==== compile ui_bridge_smoke ===="
 mkdir -p "$OUT"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -DDEXVM_SESSION_IO \
   -I "$CPP" \
   "$CPP"/core/*.cc \

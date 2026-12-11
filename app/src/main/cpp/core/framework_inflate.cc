@@ -577,7 +577,7 @@ VObject* NewView(InflateContext& ctx, VClass* klass) {
               if (f.name != "detailMessage") continue;
               ObjHeader* msg = nullptr;
               std::memcpy(&msg,
-                          reinterpret_cast<VObject*>(ctx.state.pending_exception)->field_data() +
+                          reinterpret_cast<VObject*>(ctx.state.pending_exception.get())->field_data() +
                               f.offset,
                           sizeof(msg));
               if (msg != nullptr) ex_msg = static_cast<VString*>(msg)->ToModifiedUtf8();
@@ -590,7 +590,7 @@ VObject* NewView(InflateContext& ctx, VClass* klass) {
         __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "ctor %s failed: %s: %s",
                             klass->descriptor.c_str(), ex_desc.c_str(), ex_msg.c_str());
         // 抛点 guest 栈（innermost 先）：定位构造器内部失败指令所在方法。
-        const auto& bt = ctx.state.last_throw_backtrace;
+        const auto& bt = ctx.state.last_throw_backtrace.get();
         for (size_t i = 0; i < bt.size() && i < 16; i++) {
           __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "  at %s", bt[i].c_str());
         }
@@ -795,7 +795,7 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
               if (f.name != "detailMessage") continue;
               ObjHeader* msg = nullptr;
               std::memcpy(&msg,
-                          reinterpret_cast<VObject*>(ctx.state.pending_exception)->field_data() +
+                          reinterpret_cast<VObject*>(ctx.state.pending_exception.get())->field_data() +
                               f.offset,
                           sizeof(msg));
               if (msg != nullptr) ex_desc += ": " + static_cast<VString*>(msg)->ToModifiedUtf8();
@@ -815,7 +815,7 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
             impl->declaring != nullptr ? impl->declaring->descriptor.c_str() : "?",
             ex_desc.empty() ? "" : " ex=", ex_desc.c_str());
         if (!ex_desc.empty()) {
-          const auto& bt = ctx.state.last_throw_backtrace;
+          const auto& bt = ctx.state.last_throw_backtrace.get();
           for (size_t i = 0; i < bt.size() && i < 6; i++) {
             __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "  LPex at %s", bt[i].c_str());
           }
@@ -951,7 +951,7 @@ VObject* TryCreateViaFactory(InflateContext& ctx, VObject* parent_view, const st
                             ? factory->klass->descriptor.c_str()
                             : "-",
                         ex.c_str());
-    const auto& bt = ctx.state.last_throw_backtrace;
+    const auto& bt = ctx.state.last_throw_backtrace.get();
     for (size_t i = 0; i < bt.size() && i < 6; i++) {
       __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "  F2ex at %s", bt[i].c_str());
     }

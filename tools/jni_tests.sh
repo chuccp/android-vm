@@ -5,6 +5,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_jni_tests"
 
@@ -13,7 +14,7 @@ if [ ! -f "$CPP/tests/out/fixture.dex" ]; then
   "$ROOT/tools/make_fixture.sh"
 fi
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "$CPP/guest_jni/handle_table.cc" \

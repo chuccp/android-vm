@@ -7,11 +7,12 @@
 # 用法: tools/gc_auto_tests.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_gc_auto_tests"
 
 mkdir -p "$OUT"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "$CPP"/core/*.cc \

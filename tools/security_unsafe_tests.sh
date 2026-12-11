@@ -14,14 +14,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_security_unsafe_tests"
 FIXTURE_OUT="$CPP/tests/out"
 
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-JAVA_HOME_DIR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
 
 if [[ ! -x "$JAVAC" ]]; then
   echo "security_unsafe_tests: javac not found: $JAVAC" >&2
@@ -93,7 +90,7 @@ echo "wrote $FIXTURE_OUT/security_unsafe.dex"
 # 2. 编译 harness（core VM 全量 + session）
 echo "==== compile security_unsafe_smoke ===="
 mkdir -p "$OUT"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \

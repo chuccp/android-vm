@@ -8,16 +8,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_clinit_stress"
 GEN="$OUT/gen-src"
 OUT_DEX_DIR="$CPP/tests/out"
 DEX="$OUT_DEX_DIR/clinit_stress.dex"
 
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-JAVA_HOME_DIR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
 
 if [[ ! -x "$JAVAC" || ! -x "$D8" ]]; then
   echo "clinit_stress_tests: javac/d8 not found" >&2
@@ -204,7 +201,7 @@ echo "wrote $DEX ($(wc -c < "$DEX" | tr -d ' ') bytes)"
 
 echo "==== compile clinit_stress_smoke (ASAN/UBSAN) ===="
 mkdir -p "$OUT/bin"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I "$CPP" \
   "$CPP"/core/*.cc \

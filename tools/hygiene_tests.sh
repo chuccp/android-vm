@@ -13,14 +13,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_hygiene_tests"
 FIXTURE_OUT="$CPP/tests/out"
 
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-JAVA_HOME_DIR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
 
 if [[ ! -x "$JAVAC" ]]; then
   echo "hygiene_tests: javac not found: $JAVAC" >&2
@@ -103,7 +100,7 @@ SOURCES=(
   "$CPP/tests/core/hygiene_smoke.cc"
 )
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "${SOURCES[@]}" \
@@ -116,7 +113,7 @@ echo "==== run hygiene_smoke (regular) ===="
 
 # 4. ASAN 双过（精确根口径下同断言）
 echo "==== compile hygiene_smoke (ASAN) ===="
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -fsanitize=address \
   -I "$CPP" \

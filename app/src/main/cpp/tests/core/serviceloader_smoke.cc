@@ -491,7 +491,7 @@ int main(int argc, char** argv) {
     Call(state, it2.ref->klass, "next", {}, "Ljava/lang/Object;", {it2}, &ok);
     Call(state, it2.ref->klass, "next", {}, "Ljava/lang/Object;", {it2}, &ok);  // 耗尽
     CHECK(!ok && state.HasPendingException() &&
-              reinterpret_cast<VObject*>(state.pending_exception)->klass->descriptor ==
+              reinterpret_cast<VObject*>(state.pending_exception.get())->klass->descriptor ==
                   "Ljava/util/NoSuchElementException;",
           "exhausted next() -> NoSuchElementException");
     state.ClearException();
@@ -539,7 +539,7 @@ int main(int argc, char** argv) {
     Value it = Call(state, sl.ref->klass, "iterator", {}, "Ljava/util/Iterator;", {sl}, &ok);
     Call(state, it.ref->klass, "next", {}, "Ljava/lang/Object;", {it}, &ok);
     CHECK(!ok && state.HasPendingException(), "missing class -> pending SCE");
-    VObject* ex = reinterpret_cast<VObject*>(state.pending_exception);
+    VObject* ex = reinterpret_cast<VObject*>(state.pending_exception.get());
     CHECK(ex != nullptr && ex->klass != nullptr &&
               ex->klass->descriptor == "Ljava/util/ServiceConfigurationError;",
           "missing class -> ServiceConfigurationError");
@@ -560,7 +560,7 @@ int main(int argc, char** argv) {
                     "Ljava/util/ServiceLoader;", {RefVal(svc), RefVal(cl)}, &ok);
     Value it = Call(state, sl.ref->klass, "iterator", {}, "Ljava/util/Iterator;", {sl}, &ok);
     Call(state, it.ref->klass, "next", {}, "Ljava/lang/Object;", {it}, &ok);
-    VObject* ex = reinterpret_cast<VObject*>(state.pending_exception);
+    VObject* ex = reinterpret_cast<VObject*>(state.pending_exception.get());
     CHECK(!ok && ex != nullptr && ex->klass != nullptr &&
               ex->klass->descriptor == "Ljava/util/ServiceConfigurationError;",
           "not a subtype -> ServiceConfigurationError");
@@ -581,7 +581,7 @@ int main(int argc, char** argv) {
                     "Ljava/util/ServiceLoader;", {RefVal(svc), RefVal(cl)}, &ok);
     Value it = Call(state, sl.ref->klass, "iterator", {}, "Ljava/util/Iterator;", {sl}, &ok);
     Call(state, it.ref->klass, "next", {}, "Ljava/lang/Object;", {it}, &ok);
-    VObject* ex = reinterpret_cast<VObject*>(state.pending_exception);
+    VObject* ex = reinterpret_cast<VObject*>(state.pending_exception.get());
     CHECK(!ok && ex != nullptr && ex->klass != nullptr &&
               ex->klass->descriptor == "Ljava/util/ServiceConfigurationError;",
           "no public no-arg ctor -> ServiceConfigurationError");

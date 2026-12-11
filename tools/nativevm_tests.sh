@@ -5,6 +5,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 TARGET_APK="$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk"
 OUT="${TMPDIR:-/tmp}/dexvm_nativevm_tests"
@@ -21,7 +22,6 @@ CYCLE_A="$OUT/libcycle_a.so"
 CYCLE_B="$OUT/libcycle_b.so"
 CYCLE_STUBS="$OUT/cycle-stubs"
 
-ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}"
 NDK_CLANG="$(find "$ANDROID_SDK_ROOT/ndk" \
   -path '*/toolchains/llvm/prebuilt/*/bin/clang++' |
   sort -V | tail -1)"
@@ -86,7 +86,7 @@ echo "==== native ABI manifests ===="
 "$ROOT/tools/native_abi_audit.sh"
 
 echo "==== compile nativevm payload smoke ===="
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -131,7 +131,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/a64_decode_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -176,7 +176,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/a64_extended_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -I "$CPP" \
   "$CPP/nativevm/guest_address_space.cc" \
@@ -184,7 +184,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/tests/nativevm/sectionless_elf_smoke.cc" \
   -o "$OUT/sectionless_elf_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -229,7 +229,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/a64_payload_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -274,7 +274,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/fixture_load_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -298,7 +298,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/guest_thread_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -343,7 +343,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/runtime_pthread_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -388,7 +388,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/advanced_load_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -396,7 +396,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   "$CPP/tests/nativevm/guest_native_search_smoke.cc" \
   -o "$OUT/guest_native_search_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -441,7 +441,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/android_packed_load_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -486,7 +486,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/tls_load_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -531,7 +531,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/smc_load_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -576,7 +576,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/signal_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -621,7 +621,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/signal_load_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -666,7 +666,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/guest_format_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -690,7 +690,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/pthread_sync_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -714,7 +714,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/futex_queue_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -738,7 +738,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/thread_identity_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -769,7 +769,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/syscall_core_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -814,7 +814,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/guest_libc_vfs_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
@@ -838,7 +838,7 @@ xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -lm \
   -o "$OUT/carrier_stress_smoke"
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \

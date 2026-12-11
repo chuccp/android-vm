@@ -2,10 +2,15 @@
 
 #include <utility>
 
+// 【GMP 多 Carrier】当前进程绑定（g_current_process）已由 thread_local 改为
+// 进程级共享：假定同一进程同一时刻只有一个活跃 VM 会话（AppProcessManager
+// 只有单个 active_id_），各 Carrier 线程看到同一份绑定。读写由
+// g_current_process_mu 保护。
 namespace dexvm::session {
 namespace {
 
-thread_local std::shared_ptr<AppProcess> g_current_process;
+std::mutex g_current_process_mu;
+std::shared_ptr<AppProcess> g_current_process;
 
 }  // namespace
 
@@ -73,10 +78,12 @@ void AppProcessManager::SetWindowSize(int32_t id, int32_t width, int32_t height)
 }
 
 void BindCurrentAppProcess(std::shared_ptr<AppProcess> process) {
+  std::lock_guard<std::mutex> lock(g_current_process_mu);
   g_current_process = std::move(process);
 }
 
 std::shared_ptr<AppProcess> CurrentAppProcess() {
+  std::lock_guard<std::mutex> lock(g_current_process_mu);
   return g_current_process;
 }
 

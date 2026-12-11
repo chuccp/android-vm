@@ -5,6 +5,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 DEVICE_SERIAL="${IMPORTED_APK_DEVICE:-emulator-5554}"
 APK="${IMPORTED_APK:-${1:-$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk}}"
 HOST_PACKAGE="com.dexvm.host"
@@ -20,7 +21,7 @@ find_adb() {
     "${ANDROID_HOME:-}/platform-tools/adb" \
     "${ANDROID_SDK_ROOT:-}/platform-tools/adb" \
     "$HOME/AppData/Local/Android/Sdk/platform-tools/adb" \
-    "$HOME/Library/Android/sdk/platform-tools/adb" \
+    "$ANDROID_SDK_ROOT/platform-tools/adb" \
     "$HOME/Android/Sdk/platform-tools/adb"; do
     if [ -n "$candidate" ] && [ -x "$candidate" ]; then
       printf '%s\n' "$candidate"

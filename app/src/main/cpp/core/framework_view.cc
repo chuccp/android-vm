@@ -2517,7 +2517,7 @@ Value ViewRequestApplyInsets(VMState &state, VObject *self, const Value *args,
           if (field.name != "detailMessage")
             continue;
           VString *message = reinterpret_cast<VString *>(
-              GetRefField(reinterpret_cast<VObject *>(state.pending_exception),
+              GetRefField(reinterpret_cast<VObject *>(state.pending_exception.get()),
                           field.offset));
           if (message != nullptr) {
             exception += ": ";

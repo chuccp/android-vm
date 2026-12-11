@@ -34,5 +34,13 @@ void ResetExternalRootVisitors();
 // 追加一个外部根提供者（互不覆盖：点击登记表 + Dialog 窗口登记表等）。
 // 相同 (fn, ctx) 幂等；GC 标记期持有同一互斥锁。
 void AddExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx);
+// 移除一个外部根提供者（Carrier 退出 / 会话结束时的对称收口）。
+void RemoveExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx);
+
+// 全局 STW 屏障接缝（docs/multi-carrier-coroutine-implementation.md §9.4）：
+// 多 Carrier 下 CollectGarbage 在 Mark/Sweep 前调用 begin（阻塞至全部 P 到达
+// 同一 epoch；返回 false = 已有 owner，本线程不得 Mark/Sweep），结束后调用 end。
+// 未安装（nullptr）= 单流同步 GC，行为与旧语义一致。
+void SetGcStwHooks(bool (*begin)(), void (*end)());
 
 }  // namespace dexvm::gc

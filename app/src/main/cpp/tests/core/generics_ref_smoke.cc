@@ -166,7 +166,7 @@ int main(int argc, char** argv) {
             if (f.name == "detailMessage") {
               ObjHeader* msg = nullptr;
               std::memcpy(&msg,
-                          reinterpret_cast<VObject*>(state.pending_exception)->field_data() +
+                          reinterpret_cast<VObject*>(state.pending_exception.get())->field_data() +
                               f.offset,
                           sizeof(msg));
               if (msg != nullptr) {

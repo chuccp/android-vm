@@ -8,6 +8,10 @@
 > 目标：把单 Guest App 内“1 个 OS 线程 + M 个 fiber”的托管 Java
 > 调度模型升级为参考 Go Runtime GMP 设计的“N 个 OS 线程 +
 > M 个 fiber”的 M:N 调度模型。
+>
+> 依据：[`vm-host-seam-architecture.md`](vm-host-seam-architecture.md)（LOCKED v1.5）。
+> 本文与该文冲突时以该文为准；涉及分层、owner、facade、handle 和验收门禁的判断
+> 不得自行改写。
 
 ## 1. 结论
 
@@ -187,8 +191,9 @@ GuestTask，因此普通 Guest 并发 API 必须继续使用 `Object.wait`、
 - Guest APK 实际包含 Java owner 和 facade 类；
 - 每个 native 方法都有 intrinsic 绑定，不允许运行期才暴露
   `UnsatisfiedLinkError`；
-- D8 重排字段后仍按字段名解析 `theCurrentThread`、`allThreads`、
-  `nativeHandle` 等槽位，不依赖 DEX 字段下标；
+- C++ 不按字段名或字段偏移读取 `theCurrentThread`、`allThreads`、
+  `nativeHandle` 等普通公开 Java 类；Java 状态通过 seam 参数或 getter/setter
+  传递，D8 重排字段不影响 native 行为；
 - guest thread 终止时唤醒 joiner、移出 registry、清理 ThreadLocal；
 - arm64-v8a、x86_64 构建通过，设备 harness 覆盖 Thread、monitor、park、
   ThreadLocal、ThreadLocalRandom、原子、mutex、timer 和 carrier guard。
@@ -200,8 +205,9 @@ GuestTask，因此普通 Guest 并发 API 必须继续使用 `Object.wait`、
 - DEX native 方法数量与 `BindWellKnownNatives` 绑定表逐类一致；
 - arm64-v8a、x86_64 完整 `libdexvm.so` 链接通过；
 - x86_64 `dexvm_thread_wait_smoke` 设备 harness 构建通过；
-- 当前环境没有可用设备/完整 Android 35 system image，运行时探针尚未执行，
-  不能把设备执行结果标记为通过。
+- 设备侧执行结果以 README「当前状态」和对应测试脚本输出为准，本文不单独声明
+  设备探针结论；多 Carrier 切换后必须重新执行 Thread、monitor、park、GC 和
+  Kotlin 协程设备回归。
 
 #### 2.3.3 与 View 分层模式的对应关系
 
@@ -217,7 +223,9 @@ framework_view/render             C++ traversal、物化、输入和绘制
 这套模式不适用于 `VmAtomic/VmMutex/VmTimerQueue`：
 
 - 它们是 VM 内部执行原语，没有 Guest Java 公共 API；
-- 把它们放进 `runtime-lib/src/main/java` 会形成错误的 Guest 可见层；
+- 按锁定架构 §3.1，VM internal facade 类固定放在
+  `runtime-lib/src/main/java/java/lang/`，不得放入 `android.os`，也不得在 lib
+  复制公开状态机；
 - 状态和机器实现放在 native runtime-lib
   `app/src/main/cpp/runtime_lib/`；
 - VM internal facade 放在
@@ -358,6 +366,13 @@ enum class CarrierState {
   kStopping,
   kStopped,
 };
+```
+
+该枚举替换 `coroutine/scheduler.h` 现有的 `CarrierState`
+（`kIdle/kReady/kRunningTask/kPinnedToTask/kStopping`）；实现时必须一次性替换，
+不能并存两套同名枚举。
+
+```cpp
 
 enum class NativeState {
   kNone,
@@ -1453,7 +1468,7 @@ wait 挂起，入队与 quit 通过 notify/wake 放行。`HandlerThread.run()` �
 ```text
 processor_count = N
 base_carrier_count = N
-调用 Run() 的宿主线程复用为 M0，另外创建 N-1 个常驻 M
+调用 RunGuestMain() 的宿主线程复用为 M0，另外创建 N-1 个常驻 M
 ```
 
 `max_carrier_count` 控制 native 阻塞时允许的额外 M 上限。额外 M 只用于

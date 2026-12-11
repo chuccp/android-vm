@@ -10,9 +10,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_jni_full_tests"
-NDK_INCLUDE="/Users/cao/Library/Android/sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"
 
 mkdir -p "$OUT"
 
@@ -76,8 +76,8 @@ EOF
 gen_offsets '#include <jni.h>' "$OUT/offsets_sys.cc"
 gen_offsets '#include "guest_jni/jni_env.h"' "$OUT/offsets_ours.cc"
 
-xcrun clang++ -std=c++20 -I "$JNI_STAGE" "$OUT/offsets_sys.cc" -o "$OUT/offsets_sys"
-xcrun clang++ -std=c++20 -I "$CPP" "$OUT/offsets_ours.cc" -o "$OUT/offsets_ours"
+"$DEXVM_CXX" -std=c++20 -I "$JNI_STAGE" "$OUT/offsets_sys.cc" -o "$OUT/offsets_sys"
+"$DEXVM_CXX" -std=c++20 -I "$CPP" "$OUT/offsets_ours.cc" -o "$OUT/offsets_ours"
 "$OUT/offsets_sys" > "$OUT/offsets_sys.txt"
 "$OUT/offsets_ours" > "$OUT/offsets_ours.txt"
 if ! diff -u "$OUT/offsets_sys.txt" "$OUT/offsets_ours.txt"; then
@@ -88,7 +88,7 @@ echo "PASS: JNINativeInterface slots match NDK jni.h ($(wc -l < "$OUT/offsets_sy
 
 # ---------- 2. 测试 .so（真实 <jni.h> C ABI）----------
 echo "==== fixture native .so ===="
-xcrun clang -shared -fPIC -Wl,-undefined,dynamic_lookup \
+"$DEXVM_CC" -shared -fPIC "$DEXVM_SO_LINK_FLAGS" \
   -I "$JNI_STAGE" \
   "$CPP/tests/fixture-src/fixture_native.c" \
   -o "$OUT/libfixture_native.so"
@@ -96,7 +96,7 @@ echo "built $OUT/libfixture_native.so"
 
 # ---------- 3. jni_full_smoke ----------
 echo "==== jni full smoke ===="
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "$CPP/guest_jni/handle_table.cc" \

@@ -8,6 +8,11 @@
 //
 // 这里按 AOSP “集合核心由运行时高效实现” 的口径，把 node/get 的遍历下沉到
 // C++：语义（双向就近遍历、越界异常）与 lib 源码一致，lib 侧仅保留签名。
+//
+// 【GMP 多 Carrier】LinkedList 字段布局缓存（g_ll）与其锁（g_ll_mu）已由
+// thread_local 改为进程级共享：假定同一进程同一时刻只有一个活跃 VM 会话
+// （AppProcessManager 只有单个 active_id_），各 Carrier 线程共用同一份布局
+// （按 ClassLinker 实例身份归属）。取用一律先取快照再放锁。
 #include "core/builtins_api/common.h"
 #include "core/framework_builtins.h"
 #include "core/framework_api/os.h"
@@ -36,14 +41,22 @@ struct LinkedListLayout {
   uint32_t prev_off = 0;
 };
 
-thread_local LinkedListLayout g_ll;
-thread_local std::mutex g_ll_mu;
+// 进程级共享布局缓存 + 进程级锁（此前 thread_local 锁在多 Carrier 下形同虚设）。
+LinkedListLayout g_ll;
+std::mutex g_ll_mu;
+
+// 布局快照：放锁后使用，避免持锁遍历 guest 对象。
+LinkedListLayout SnapshotLayout() {
+  std::lock_guard<std::mutex> lk(g_ll_mu);
+  return g_ll;
+}
 
 bool EnsureLinkedListLayout(VMState& state) {
   const uint64_t linker_id = state.linker->InstanceId();
-  if (g_ll.linker_id == linker_id) return g_ll.node_cls != nullptr;
-  std::lock_guard<std::mutex> lk(g_ll_mu);
-  if (g_ll.linker_id == linker_id) return g_ll.node_cls != nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_ll_mu);
+    if (g_ll.linker_id == linker_id) return g_ll.node_cls != nullptr;
+  }
   LinkedListLayout layout;
   layout.linker_id = linker_id;
   VClass* list_cls = state.linker->FindClass("Ljava/util/LinkedList;");
@@ -65,6 +78,9 @@ bool EnsureLinkedListLayout(VMState& state) {
   layout.item_off = item_f->offset;
   layout.next_off = next_f->offset;
   layout.prev_off = prev_f->offset;
+  // 发布：并发装配时以先发布者为准（单线程行为不变）。
+  std::lock_guard<std::mutex> lk(g_ll_mu);
+  if (g_ll.linker_id == linker_id) return g_ll.node_cls != nullptr;
   g_ll = layout;
   return true;
 }
@@ -83,7 +99,8 @@ inline ObjHeader* ReadRefField(VObject* o, uint32_t off) {
 
 // AOSP lib LinkedList.node：index < size/2 从头走，否则从尾走。
 ObjHeader* NodeAt(VMState& state, VObject* list, int32_t index, bool* ok) {
-  int32_t size = ReadIntField(list, g_ll.size_off);
+  const LinkedListLayout layout = SnapshotLayout();
+  int32_t size = ReadIntField(list, layout.size_off);
   if (index < 0 || index >= size) {
     state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;",
                    "Index: " + std::to_string(index) + ", Size: " + std::to_string(size));
@@ -91,17 +108,17 @@ ObjHeader* NodeAt(VMState& state, VObject* list, int32_t index, bool* ok) {
     return nullptr;
   }
   if (index < (size >> 1)) {
-    ObjHeader* n = ReadRefField(list, g_ll.first_off);
+    ObjHeader* n = ReadRefField(list, layout.first_off);
     for (int32_t i = 0; i < index; i++) {
       if (n == nullptr) break;
-      n = ReadRefField(reinterpret_cast<VObject*>(n), g_ll.next_off);
+      n = ReadRefField(reinterpret_cast<VObject*>(n), layout.next_off);
     }
     return n;
   }
-  ObjHeader* n = ReadRefField(list, g_ll.last_off);
+  ObjHeader* n = ReadRefField(list, layout.last_off);
   for (int32_t i = size - 1; i > index; i--) {
     if (n == nullptr) break;
-    n = ReadRefField(reinterpret_cast<VObject*>(n), g_ll.prev_off);
+    n = ReadRefField(reinterpret_cast<VObject*>(n), layout.prev_off);
   }
   return n;
 }
@@ -126,7 +143,8 @@ Value VmLinkedListGet(VMState& state, VObject* self, const Value* args, size_t n
   VObject* list = reinterpret_cast<VObject*>(args[0].ref);
   ObjHeader* node = NodeAt(state, list, args[1].i, ok);
   if (!*ok) return r;
-  if (node != nullptr) r.ref = ReadRefField(reinterpret_cast<VObject*>(node), g_ll.item_off);
+  const LinkedListLayout layout = SnapshotLayout();
+  if (node != nullptr) r.ref = ReadRefField(reinterpret_cast<VObject*>(node), layout.item_off);
   return r;
 }
 

@@ -1,6 +1,11 @@
 // android.os 消息循环 VM 后端（VmLooper 身份/时钟/泵步进）+
 // Process/UserHandle + android.system.Os + SystemClock。Looper/Handler/
 // Message/MessageQueue/HandlerThread 的公开状态由 runtime-lib Java 持有。
+//
+// 【GMP 多 Carrier】本文件内的 uptime 基准（g_uptime_anchor_us）已由
+// thread_local 改为进程级共享：假定同一进程同一时刻只有一个活跃 VM 会话
+// （AppProcessManager 只有单个 active_id_），各 Carrier 线程读到同一基准。
+// 读写由 g_ctx_state_mutex 保护（声明见 core/framework_api/misc.h）。
 
 #include "core/framework_builtins.h"
 
@@ -80,7 +85,7 @@ std::string ProjectGuestPath(const std::string& path) {
 
 // SystemClock.uptimeMillis 基准（真实时钟，自首次取用；注册时复位）
 }  // namespace
-thread_local uint64_t g_uptime_anchor_us = 0;
+uint64_t g_uptime_anchor_us = 0;  // 进程级共享；锁 = g_ctx_state_mutex
 
 namespace {
 int64_t UptimeNowMs() {
@@ -88,8 +93,13 @@ int64_t UptimeNowMs() {
       std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now().time_since_epoch())
           .count());
-  if (g_uptime_anchor_us == 0 || us < g_uptime_anchor_us) g_uptime_anchor_us = us;
-  return static_cast<int64_t>((us - g_uptime_anchor_us) / 1000);
+  uint64_t anchor = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    if (g_uptime_anchor_us == 0 || us < g_uptime_anchor_us) g_uptime_anchor_us = us;
+    anchor = g_uptime_anchor_us;
+  }
+  return static_cast<int64_t>((us - anchor) / 1000);
 }
 
 // ---- 消息循环 VM 侧状态（RegisterFrameworkBuiltins 复位；非移动 GC 下裸指针安全） ----

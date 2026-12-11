@@ -1,11 +1,16 @@
 // Guest Heap（docs 02 章）：非移动 arena + 空闲链复用 + mark-sweep
 // + 分配失败 GC 重试链（docs 12 章 22.10 AllocateInternalWithGc）
+// + 批次 1：元数据并发保护与 GC locked accessor
+//   （docs/multi-carrier-coroutine-implementation.md §8.1）
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
+
+#include "runtime_lib/atomic.h"
+#include "runtime_lib/shared_mutex.h"
 
 namespace dexvm::runtime {
 struct ObjHeader;
@@ -20,7 +25,17 @@ namespace dexvm::mem {
 // coroutine/ 的二进制不注册 = 仅扫本线程 C++ 栈。
 using StackRangeAddFn = void (*)(void* base, size_t bytes, void* arg);
 using StackRangeVisitorFn = void (*)(void* ctx, StackRangeAddFn add, void* arg);
+
+// VM 级栈区提供者注册表（docs/multi-carrier-coroutine-implementation.md
+// §7.3 / §9.5）：多 Carrier 下每个 Carrier/Scheduler 各注册一份，GC owner 必须
+// 枚举全部提供者的栈区，不能只看到自己线程安装的那一份（原先是 thread_local，
+// 跨 Carrier 漏扫挂起 fiber 栈）。读取高频路径可用线程局部缓存，但缓存失效必须
+// 回到本注册表。
+void AddGlobalStackProvider(StackRangeVisitorFn fn, void* ctx);
+void RemoveGlobalStackProvider(StackRangeVisitorFn fn, void* ctx);
+// 替换为单提供者（fn=nullptr 清空）；既有单调度器调用点保持原语义。
 void SetGlobalStackProvider(StackRangeVisitorFn fn, void* ctx);
+// 枚举全部已注册提供者（快照后锁外回调：提供者回调里再注册/注销不得自锁）。
 void VisitGlobalStackRanges(StackRangeAddFn add, void* arg);
 
 class Heap {
@@ -32,28 +47,33 @@ class Heap {
   explicit Heap(size_t capacity = 256 * 1024 * 1024);
   ~Heap();
 
+  Heap(const Heap&) = delete;
+  Heap& operator=(const Heap&) = delete;
+
   // 分配 size 字节并清零；先查空闲链；失败进入 22.10 AllocateInternalWithGc
   // 重试链（gc_trigger_ 回收后重试，至 kMaxGcAttempts）；仍失败返回 nullptr
   //（调用方抛 OutOfMemoryError）。未装 GC 触发器时行为同旧语义（直接 nullptr）。
+  // 分配路径在触发 GC 前必须已释放 Heap 锁（§8.1）：GC 自行取独占锁。
   void* Alloc(size_t size);
 
   // 分配失败 GC 接线：trigger(ctx) = 一轮 mark-sweep（core/gc.cc CollectGarbage）。
   // 单流同步模型下无「在跑 GC」可等待——重试链即刻触发即刻完成；
-  // 重入（GC 过程中的分配失败）直接返回 nullptr 防递归。
+  // GC 持独占锁期间的嵌套分配直接返回 nullptr（防自锁）。
   using GcTriggerFn = void (*)(void* ctx);
   void SetGcTrigger(GcTriggerFn fn, void* ctx);
 
   // GC 钉住根（ART pre-allocated OOM 等）：Sweep 恒保留；gc.cc 标记传递闭包入口。
   void Pin(void* obj);
   void Unpin(void* obj);
-  const std::vector<void*>& pinned() const { return pinned_; }
+  // 返回钉住根快照（持共享锁拷贝；不返回内部容器引用，避免锁外悬空）。
+  std::vector<void*> pinned() const;
 
   // GC 观测（runtime_contract 堆水位行扩展）：轮数/累计回收字节/
   // 重试链救回（分配失败→GC→重试成功）次数。
   void NoteGcRun(size_t freed_bytes);
-  size_t gc_runs() const { return gc_runs_; }
-  size_t gc_freed_bytes() const { return gc_freed_bytes_; }
-  size_t alloc_recovered() const { return alloc_recovered_; }
+  size_t gc_runs() const;
+  size_t gc_freed_bytes() const;
+  size_t alloc_recovered() const;
 
   // 是否为在堆对象起始地址（存活对象）
   bool IsHeapStart(const void* p) const;
@@ -81,9 +101,40 @@ class Heap {
   // 清扫：保留 live 中的块（+ pinned 钉住根），其余按块回收进空闲链复用
   void Sweep(const std::vector<void*>& live);
 
-  size_t bytes_allocated() const { return used_; }
+  size_t bytes_allocated() const;
   size_t capacity() const { return capacity_; }
-  size_t live_count() const { return allocations_.size(); }
+  // 堆实例代号（进程内单调递增，永不复用）。供「按堆缓存的外部单例」校验归属：
+  // 堆销毁后其地址可能被新堆复用，只比指针不足以识别陈旧缓存。
+  uint64_t id() const { return id_; }
+  size_t live_count() const;
+
+  // ---- GC 独占锁与 locked accessor（§8.1）----
+  //
+  // GC owner 用 GcExclusiveLock 取得 Heap 独占锁；持锁期间只能调用 *Locked
+  // 接口。公共接口在 DEBUG 构建下断言「本线程未持 GC 独占锁」，用于识别「GC
+  // 持锁后再次进入公共 Heap API」的自锁（§8.1 要求）。判定按线程作用域：
+  // 其他线程在 GC 期间调用公共接口属正常排队（阻塞在 mu_），不触发断言。
+  class GcExclusiveLock {
+   public:
+    explicit GcExclusiveLock(Heap& heap);
+    ~GcExclusiveLock();
+    GcExclusiveLock(const GcExclusiveLock&) = delete;
+    GcExclusiveLock& operator=(const GcExclusiveLock&) = delete;
+
+   private:
+    Heap* heap_;
+    const Heap* prev_owner_ = nullptr;  // 支持嵌套（同线程重入）恢复
+  };
+
+  // 以下接口要求调用方已持有 GcExclusiveLock；内部不再取锁。
+  bool IsHeapStartLocked(const void* p) const;
+  uint32_t ObjectIdentityLocked(const void* p) const;
+  PtrShape ClassifyPtrLocked(const void* p, const void** owner, size_t* owner_off) const;
+  void ForEachAllocatedLocked(void (*fn)(void* obj, void* arg), void* arg) const;
+  void SweepLocked(const std::vector<void*>& live);
+  std::vector<void*> PinnedLocked() const;
+  size_t bytes_allocated_locked() const;
+  void NoteGcRunLocked(size_t freed_bytes);
 
  private:
   struct Region {
@@ -95,11 +146,19 @@ class Heap {
     size_t size;
     uint32_t identity;
   };
-  // 纯分配（空闲链复用 + arena bump + 扩区）；失败返回 nullptr，无 GC。
-  void* AllocRaw(size_t size);
 
-  // p..p+size 是否完全落在某个 region 内（空闲链坏块诊断用）。
-  bool InAnyRegion(const void* p, size_t size) const;
+  // 纯分配（空闲链复用 + arena bump + 扩区）；失败返回 nullptr，无 GC。
+  // 调用方必须持有 mu_ 独占锁。
+  void* AllocRawLocked(size_t size);
+
+  // p..p+size 是否完全落在某个 region 内（空闲链坏块诊断用）。调用方持锁。
+  bool InAnyRegionLocked(const void* p, size_t size) const;
+
+  // DEBUG：公共 API 在 GC 持独占锁期间被调用即 abort（自锁识别）。
+  void AssertNoGcLock(const char* api) const;
+
+  mutable runtime_lib::VmSharedMutex mu_;  // 保护以下全部元数据
+  const uint64_t id_;                       // 堆实例代号（构造时取号，先于其余成员）
 
   std::vector<Region> regions_;
   std::unordered_map<void*, AllocationInfo> allocations_;
@@ -109,7 +168,6 @@ class Heap {
 
   GcTriggerFn gc_trigger_ = nullptr;
   void* gc_ctx_ = nullptr;
-  bool in_alloc_retry_ = false;  // 重试链重入护栏
   size_t bad_free_blocks_ = 0;   // 空闲链坏块丢弃计数（堆元数据被踩诊断）
   std::vector<void*> pinned_;    // 钉住根（Sweep 恒保留）
   size_t gc_runs_ = 0;

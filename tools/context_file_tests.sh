@@ -12,15 +12,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_context_file_tests"
 FIXTURE_OUT="$CPP/tests/out"
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-JAVA_HOME_DIR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
 
 if [[ ! -x "$JAVAC" ]]; then
   echo "context_file_tests: javac not found: $JAVAC" >&2
@@ -94,7 +91,7 @@ SOURCES=(
 
 echo "==== compile context_file_smoke ===="
 mkdir -p "$OUT"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -DDEXVM_SESSION_IO \
   -I "$CPP" \
   "${SOURCES[@]}" \
@@ -111,7 +108,7 @@ echo "==== run context_file_smoke (regular) ===="
 
 # 4. ASAN 双过
 echo "==== compile context_file_smoke (ASAN) ===="
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -fsanitize=address \
   -DDEXVM_SESSION_IO \
   -I "$CPP" \

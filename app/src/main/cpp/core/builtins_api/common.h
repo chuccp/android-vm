@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -25,8 +26,16 @@ constexpr uint32_t kAccFinal = 0x10;
 constexpr uint32_t kAccStatic = 0x8;
 constexpr uint32_t kAccAbstract = 0x400;
 constexpr uint32_t kAccConstructor = 0x10000;
-extern thread_local LibraryLoader g_library_loader;
-extern thread_local MessagePump g_message_pump;
+// =====================================================================
+// 进程级共享全局量（GMP 多 Carrier 改造）
+// ---------------------------------------------------------------------
+// LibraryLoader / MessagePump 钩子已由 thread_local 改为进程级共享：假定
+// 同一进程同一时刻只有一个活跃 VM 会话（AppProcessManager 只有单个
+// active_id_），各 Carrier 线程读到同一份钩子。写入点（SetLibraryLoader /
+// SetMessagePump）在本 TU 内加锁；跨 TU 读取点见各消费文件。
+// =====================================================================
+extern LibraryLoader g_library_loader;
+extern MessagePump g_message_pump;
 Value FieldGetTypedImpl(VMState& state, VObject* self, const Value* args,
                         size_t n, bool* ok, char want);
 Value FieldSetTypedImpl(VMState& state, VObject* self, const Value* args,

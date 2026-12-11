@@ -8,6 +8,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_apk_run_tests"
 
@@ -43,7 +44,7 @@ fi
 #    coroutine：RunGuestMain main GuestTask 上下文——挂起式 clinit 探针需要）
 echo "==== compile apk_run_smoke ===="
 mkdir -p "$OUT"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -DDEXVM_SESSION_IO \
   -pthread \
   -I "$CPP" \

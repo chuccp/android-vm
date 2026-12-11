@@ -78,6 +78,78 @@ struct Frame {
 
 struct VMState;
 
+// ---- 任务私有槽代理（§7.1 / §7.2）----
+// 调用点语法保持不变（= / -> / 隐式转换 / 容器方法），但读写落到「当前执行
+// 上下文」；无上下文（宿主单流、调度器主循环）时落到槽自带的后备存储。
+// 这样 175+ 处 state.pending_exception / state.frame_stack 调用点零改动，
+// 而多 Carrier 下每个 GuestTask 拥有自己的异常与帧。
+class ExceptionSlot {
+ public:
+  ExceptionSlot& operator=(ObjHeader* value) {
+    Ref() = value;
+    return *this;
+  }
+  operator ObjHeader*() const { return Ref(); }
+  ObjHeader* operator->() const { return Ref(); }
+  ObjHeader* get() const { return Ref(); }
+  explicit operator bool() const { return Ref() != nullptr; }
+  // 宿主线程（无 GuestTask 上下文）后备槽——GC 全量根扫描须显式覆盖。
+  ObjHeader*& Fallback() const { return fallback_; }
+
+ private:
+  ObjHeader*& Ref() const;
+  mutable ObjHeader* fallback_ = nullptr;
+};
+
+class FrameStackSlot {
+ public:
+  std::vector<Frame*>& get() const;
+  operator std::vector<Frame*>&() const { return get(); }
+  void push_back(Frame* f) { get().push_back(f); }
+  void pop_back() { get().pop_back(); }
+  void clear() { get().clear(); }
+  bool empty() const { return get().empty(); }
+  size_t size() const { return get().size(); }
+  Frame* back() const { return get().back(); }
+  Frame* front() const { return get().front(); }
+  Frame*& operator[](size_t i) { return get()[i]; }
+  std::vector<Frame*>::iterator begin() { return get().begin(); }
+  std::vector<Frame*>::iterator end() { return get().end(); }
+  std::vector<Frame*>::const_iterator begin() const { return get().begin(); }
+  std::vector<Frame*>::const_iterator end() const { return get().end(); }
+  std::vector<Frame*>::reverse_iterator rbegin() { return get().rbegin(); }
+  std::vector<Frame*>::reverse_iterator rend() { return get().rend(); }
+  std::vector<Frame*>::const_reverse_iterator rbegin() const { return get().rbegin(); }
+  std::vector<Frame*>::const_reverse_iterator rend() const { return get().rend(); }
+  // 宿主线程（无 GuestTask 上下文）后备槽——GC 全量根扫描须显式覆盖。
+  std::vector<Frame*>& Fallback() const { return fallback_; }
+
+ private:
+  mutable std::vector<Frame*> fallback_;
+};
+
+class BacktraceSlot {
+ public:
+  std::vector<std::string>& get() const;
+  operator std::vector<std::string>&() const { return get(); }
+  void clear() { get().clear(); }
+  void push_back(std::string s) { get().push_back(std::move(s)); }
+  bool empty() const { return get().empty(); }
+  size_t size() const { return get().size(); }
+  const std::string& operator[](size_t i) const { return get()[i]; }
+  const std::string& front() const { return get().front(); }
+  const std::string& back() const { return get().back(); }
+  std::vector<std::string>::const_reverse_iterator rbegin() const { return get().rbegin(); }
+  std::vector<std::string>::const_reverse_iterator rend() const { return get().rend(); }
+  std::vector<std::string>::const_iterator begin() const { return get().begin(); }
+  std::vector<std::string>::const_iterator end() const { return get().end(); }
+  // 宿主线程（无 GuestTask 上下文）后备槽。
+  std::vector<std::string>& Fallback() const { return fallback_; }
+
+ private:
+  mutable std::vector<std::string> fallback_;
+};
+
 // core 解释器到 JNI native ABI 的会话内派发入口。由 JNIEnv 初始化时绑定，
 // 不依赖宿主 ART、符号拦截或进程级 Hook。
 using NativeMethodDispatch = bool (*)(VMState*, VMethod*, const Value*, size_t, Value*);
@@ -88,12 +160,17 @@ struct VMState {
   InternTable* intern = nullptr;
   ClassLinker* linker = nullptr;
   NativeMethodDispatch native_method_dispatch = nullptr;
-  ObjHeader* pending_exception = nullptr;
+  // 任务私有槽（§7.1/§7.2）：解析到当前 GuestTask 的 ExecutionContext。
+  ExceptionSlot pending_exception;
   std::atomic<bool> execution_cancel_requested{false};
-  std::vector<Frame*> frame_stack;
+  // GC 重入护栏（docs/multi-carrier-coroutine-implementation.md §7.3，VM 级）：
+  // 多 Carrier 下「已有 GC owner」必须让后来者立刻返回；Safepoint/epoch 与
+  // owner 选举落地后由选举接管。
+  std::atomic<bool> gc_in_progress{false};
+  FrameStackSlot frame_stack;
   // 最近一次 Throw/ThrowNew 的 guest 栈快照（innermost 先；fillInStackTrace
   // 语义的诊断面）。ClearException 不清（供失败诊断读取）；Throw 时整体覆盖。
-  std::vector<std::string> last_throw_backtrace;
+  BacktraceSlot last_throw_backtrace;
   GuestVmState guest;
 
   void ThrowNew(std::string_view descriptor, std::string_view msg);

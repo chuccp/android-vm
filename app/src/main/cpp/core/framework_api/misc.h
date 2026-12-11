@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include "core/framework_api/common.h"
 
 namespace dexvm::runtime {
@@ -192,14 +194,25 @@ void RequestGuestLayout(VMState& state);
 bool TakeGuestLayoutRequest(VMState& state);
 bool DispatchWindowFocusChanged(VMState& state, VObject* view, bool focused);
 void ClearGuestLayoutRequested(VMState& state, VObject* v);
-extern thread_local VObject* g_context_app_info;
-extern thread_local VObject* g_context_pm;
-extern thread_local VObject* g_context_resources;
-extern thread_local std::string g_ctx_data_dir;
-extern thread_local std::string g_ctx_external_root;
-extern thread_local std::map<std::string, VObject*> g_provider_registry;
-extern thread_local ResourceSeam g_resource_seam;
-extern thread_local std::map<std::string, VObject*> g_resources_by_apk;
-extern thread_local uint64_t g_uptime_anchor_us;
+// =====================================================================
+// 进程级共享全局量（GMP 多 Carrier 改造）
+// ---------------------------------------------------------------------
+// 本组会话/应用上下文全局量已由 thread_local 改为进程级共享：假定同一进程
+// 同一时刻只有一个活跃 VM 会话（AppProcessManager 只有单个 active_id_），
+// 因此各 Carrier 线程读到的是同一份会话态（app context / 权限 / PMS 注册表）。
+// 运行期会被并发读写的容器由 g_ctx_state_mutex 保护；锁内不得调用会回调
+// VM/调度器的函数，需要时先取快照再解锁。
+// =====================================================================
+extern std::mutex g_ctx_state_mutex;
+
+extern VObject* g_context_app_info;
+extern VObject* g_context_pm;
+extern VObject* g_context_resources;
+extern std::string g_ctx_data_dir;
+extern std::string g_ctx_external_root;
+extern std::map<std::string, VObject*> g_provider_registry;
+extern ResourceSeam g_resource_seam;
+extern std::map<std::string, VObject*> g_resources_by_apk;
+extern uint64_t g_uptime_anchor_us;
 
 }  // namespace dexvm::runtime

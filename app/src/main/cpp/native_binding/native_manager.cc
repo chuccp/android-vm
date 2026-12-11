@@ -328,12 +328,20 @@ Ret CallGrid(void* fn, JNIEnv* env, void* self, const int64_t* g, int ng, const 
 }
 
 // ---- VMState -> JNIEnvExt 登记（解释器派发面）----
+// 多 Carrier 下 native 派发可能发生在任意 Carrier 线程：注册表必须进程级共享，
+// 不能再 thread_local（否则另一个 Carrier 上的 native 派发查不到 Env）。
+std::mutex& EnvRegistryMu() {
+  static std::mutex mu;
+  return mu;
+}
+
 std::map<VMState*, JNIEnvExt*>& EnvRegistry() {
-  static thread_local std::map<VMState*, JNIEnvExt*> registry;
+  static std::map<VMState*, JNIEnvExt*> registry;
   return registry;
 }
 
 JNIEnvExt* FindEnvForState(VMState* state) {
+  std::lock_guard<std::mutex> lock(EnvRegistryMu());
   auto it = EnvRegistry().find(state);
   return it == EnvRegistry().end() ? nullptr : it->second;
 }
@@ -817,7 +825,9 @@ bool InvokeNativeTrampoline(VMState* state, VMethod* method, const Value* args, 
 }
 
 void RegisterEnvForState(VMState* state, JNIEnvExt* env) {
-  if (state != nullptr) EnvRegistry()[state] = env;
+  if (state == nullptr) return;
+  std::lock_guard<std::mutex> lock(EnvRegistryMu());
+  EnvRegistry()[state] = env;
 }
 
 // =====================================================================

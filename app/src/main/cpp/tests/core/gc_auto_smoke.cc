@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "coroutine/guest_task.h"
@@ -215,7 +216,8 @@ void TestMultiTaskAlloc() {
   std::atomic<int> errors{0};
 
   // fiber 栈枚举接缝自装（gc.cc 经 memory/heap.cc 栈区枚举口消费）
-  coroutine::Scheduler sched;
+  // 单 P + 扁平队列：本用例验 Heap/GC 语义，不经调度层 STW 屏障接线。
+  coroutine::Scheduler sched(coroutine::SchedulerConfig::Flat());
   mem::SetGlobalStackProvider(
       [](void* ctx, void (*add)(void*, size_t, void*), void* arg) {
         static_cast<coroutine::Scheduler*>(ctx)->VisitRootRanges(add, arg);
@@ -241,12 +243,82 @@ void TestMultiTaskAlloc() {
   CHECK(rig.heap->gc_runs() > 0, "multi-task churn triggered GC");
 }
 
+// ---- 5. VM 级根注册表（docs §7.3）：跨线程安装，GC owner 必须枚举得到 ----
+struct CountedProvider {
+  std::atomic<int> calls{0};
+};
+
+void CountedProviderFn(void* ctx, void (*add)(void*, size_t, void*), void* arg) {
+  static_cast<CountedProvider*>(ctx)->calls.fetch_add(1);
+  (void)add;
+  (void)arg;
+}
+
+struct CountedVisitor {
+  std::atomic<int> calls{0};
+  runtime::ObjHeader* obj = nullptr;
+};
+
+void CountedVisitorFn(void* ctx, gc::ExternalMarkFn mark, void* mark_ctx) {
+  auto* v = static_cast<CountedVisitor*>(ctx);
+  v->calls.fetch_add(1);
+  if (v->obj != nullptr) mark(mark_ctx, v->obj);
+}
+
+// 分配压力逼出一轮 GC（gc_runs 增长即返回）
+void ForceGcRound(Rig& rig) {
+  size_t gc0 = rig.heap->gc_runs();
+  char16_t buf[64];
+  for (int i = 0; i < 40000; i++) {
+    int len = 8 + (i * 7) % 48;
+    for (int j = 0; j < len; j++) buf[j] = static_cast<char16_t>(u'a' + (j + i) % 26);
+    if (rig.linker->AllocString(std::u16string_view(buf, len)) == nullptr) break;
+    if (rig.heap->gc_runs() > gc0) break;
+  }
+}
+
+void TestVmLevelRegistries() {
+  std::printf("-- VM-level root registries (installed from another thread) --\n");
+  Rig rig(1 * 1024 * 1024);
+  auto* provider = new CountedProvider();
+  auto* visitor = new CountedVisitor();
+
+  // 注册发生在【另一个线程】：迁移前是 thread_local，本线程的 GC owner 枚举不到。
+  std::thread installer([&] {
+    mem::AddGlobalStackProvider(&CountedProviderFn, provider);
+    gc::AddExternalRootVisitor(&CountedVisitorFn, visitor);
+  });
+  installer.join();
+  CHECK(true, "registries installed from another thread");
+
+  ForceGcRound(rig);
+  CHECK(rig.heap->gc_runs() > 0, "GC ran under pressure");
+  CHECK(provider->calls.load() > 0,
+        "stack provider installed on another thread was enumerated");
+  CHECK(visitor->calls.load() > 0,
+        "external root visitor installed on another thread was enumerated");
+
+  // 注销后不再被枚举（证明枚举走注册表，而不是残留快照）
+  mem::RemoveGlobalStackProvider(&CountedProviderFn, provider);
+  gc::RemoveExternalRootVisitor(&CountedVisitorFn, visitor);
+  int p_before = provider->calls.load();
+  int v_before = visitor->calls.load();
+  ForceGcRound(rig);
+  CHECK(provider->calls.load() == p_before, "removed stack provider is no longer enumerated");
+  CHECK(visitor->calls.load() == v_before,
+        "removed external root visitor is no longer enumerated");
+
+  delete provider;
+  delete visitor;
+}
+
 }  // namespace
 
 int main() {
   TestAllocPressure();
   TestOomSemantics();
   TestMultiTaskAlloc();
+  TestVmLevelRegistries();
   if (g_fail == 0) std::printf("ALL PASS\n");
   return g_fail == 0 ? 0 : 1;
 }

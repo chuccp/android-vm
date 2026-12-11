@@ -1,4 +1,5 @@
-// GuestTask / FiberContext 实现（docs 04 章 14.2 / 14.3 / 14.9）
+// GuestTask / FiberContext 实现（docs 04 章 14.2 / 14.3 / 14.9；
+// GMP 归属见 docs/multi-carrier-coroutine-implementation.md §5.4 / §5.6）
 //
 // fiber 切换用自研最小原语（coroutine/fiber_switch.S，被调用者保存寄存器）：
 // bionic 已移除 ucontext 函数，macOS ucontext_t 有 ODR 陷阱，故两者皆不用。
@@ -126,13 +127,15 @@ GuestTask::~GuestTask() {
 }
 
 bool GuestTask::InitFiber(size_t stack_bytes) {
-  return fiber_.Init(&FiberEntryTrampoline, &scheduler_->sched_uc_,
+  // fallback_link 置空：fiber 只经调度器 swap 换出（kDone 不恢复该 fiber），
+  // 不再绑定某一个调度器上下文——任务可在任意 Carrier 上恢复（§6.2）。
+  return fiber_.Init(&FiberEntryTrampoline, nullptr,
                      stack_bytes != 0 ? stack_bytes : kDefaultStackSize);
 }
 
 void GuestTask::ReclaimFiber() {
   fiber_.TearDown();
-  scheduler_->live_fiber_stacks_--;
+  scheduler_->NoteFiberReclaimed();
 }
 
 void GuestTask::RunEntry() {
@@ -148,8 +151,8 @@ void GuestTask::FinishFromEntry() {
 }
 
 bool GuestTask::Yield() {
-  // 14.9：pin 期间不发生 carrier switch
-  if (native_state_ == NativeState::kPinnedNative) return false;
+  // 14.9 / §9.6：native 期间不发生 carrier switch
+  if (native_state_ != NativeState::kNone) return false;
   CHECK(this == Scheduler::CurrentTask());
   CHECK(lifecycle_state_ == LifecycleState::kRunnable);
   scheduler_->SwapFromTask(this, SwitchReason::kYield);
@@ -158,45 +161,62 @@ bool GuestTask::Yield() {
 
 bool GuestTask::PollSafepoint() {
   CHECK(this == Scheduler::CurrentTask());
-  if (gc_state_ != GcState::kSafepointRequested) return false;
-  if (native_state_ == NativeState::kPinnedNative) {
-    // 14.12：PINNED_NATIVE 不停顿，返回 managed 时再观察挂起请求
+  if (native_state_ != NativeState::kNone) {
+    // 14.12：native 中不停顿，返回 managed 时再观察挂起请求
     return false;
   }
-  // 响应 checkpoint：保存上下文（swap 即保存）-> SUSPENDED -> 让出（14.12）
+  // 响应点（§9.3）：per-task checkpoint 或全局 GC epoch。
+  if (gc_state_ != GcState::kSafepointRequested &&
+      !scheduler_->GcRequested()) {
+    return false;
+  }
+  // 保存上下文（swap 即保存）-> SUSPENDED -> 让出（14.12）
   gc_state_ = GcState::kSuspended;
   scheduler_->SwapFromTask(this, SwitchReason::kSafepoint);
-  // 恢复后由 ResumeFromSafepoint 置回 RUNNABLE
+  // 恢复后由 ResumeFromSafepoint / EndGcStw 置回 RUNNABLE
   CHECK(gc_state_ == GcState::kRunnable);
   return true;
 }
 
-void GuestTask::EnterNative() {
-  // 14.9：EnterNative -> PINNED_NATIVE + pin_count++（M1 单级 pin）
+void GuestTask::EnterNative(NativeState kind) {
   CHECK(this == Scheduler::CurrentTask());
-  CHECK(native_state_ == NativeState::kNone);
+  CHECK(kind != NativeState::kNone);
   CHECK(execution_state_ == ExecutionState::kRunningOnCarrier);
   Carrier* c = current_carrier_;
   CHECK(c != nullptr && c->current_task == this);
-  native_state_ = NativeState::kPinnedNative;
+  if (native_state_ == NativeState::kNone) {
+    // 最外层进入：记录分类，callback 记原 M 亲和（§9.6）
+    native_state_ = kind;
+    c->native_state.Store(kind);
+    if (kind == NativeState::kNativeCallback) native_affinity_ = c;
+    if (kind == NativeState::kBlocking) {
+      // §5.6：阻塞 native 释放 P，由空闲/备用 M 接管该 P 的本地 RunQueue
+      scheduler_->HandoffProcessorForBlockingNative(c);
+    }
+  }
   c->native_pin_count++;
-  c->state = CarrierState::kPinnedToTask;
-  // current_carrier 保持（14.9：pin 期间 carrier 绑定稳定）
 }
 
 void GuestTask::LeaveNative(NativeExit mode) {
   // 14.9（修订语义）：pop JNI local frame -> pin_count-- -> 置 NONE，
   // 再区分「返回继续执行」与「让出/结束」两条路径。
   CHECK(this == Scheduler::CurrentTask());
-  CHECK(native_state_ == NativeState::kPinnedNative);
+  CHECK(native_state_ != NativeState::kNone);
   Carrier* c = current_carrier_;
   CHECK(c != nullptr && c->current_task == this);
-  // pop JNI local frame（M1：JNI local frame 随 jni_core 后置，no-op）
   CHECK(c->native_pin_count > 0);
   c->native_pin_count--;
-  native_state_ = NativeState::kNone;
-  if (c->native_pin_count == 0 && c->state == CarrierState::kPinnedToTask) {
-    c->state = CarrierState::kRunningTask;
+  if (c->native_pin_count == 0) {
+    const NativeState kind = native_state_;
+    native_state_ = NativeState::kNone;
+    c->native_state.Store(NativeState::kNone);
+    if (kind == NativeState::kBlocking) {
+      // §5.6：native 返回后从空闲 P 池重新取得 P（stopping 时可放弃并退出）
+      scheduler_->ReacquireProcessorAfterBlockingNative(c);
+    }
+    if (kind == NativeState::kNativeCallback) {
+      native_affinity_ = nullptr;  // native frame 完全退出，亲和解除
+    }
   }
 
   switch (mode) {
@@ -204,7 +224,6 @@ void GuestTask::LeaveNative(NativeExit mode) {
       // 路径 1：普通 native 方法返回，task 继续在当前 carrier 上执行
       CHECK(execution_state_ == ExecutionState::kRunningOnCarrier);
       CHECK(current_carrier_ == c);
-      // notify scheduler 可回收多余 carrier（M1 单 carrier：no-op）
       break;
     case NativeExit::kYield:
     case NativeExit::kFinish:
@@ -219,13 +238,13 @@ void GuestTask::LeaveNative(NativeExit mode) {
 }
 
 void GuestTask::EndQuantumWhilePinned() {
-  // 14.7 reason=PIN：quantum/抢占边界命中 pin。换出后调度器不释放 carrier、
+  // 14.7 reason=PIN：quantum/抢占边界命中 native。换出后调度器不释放 carrier、
   // 不切换 task（跳过该 carrier 的 ReadyQueue），立即换回继续 native frame。
   CHECK(this == Scheduler::CurrentTask());
-  CHECK(native_state_ == NativeState::kPinnedNative);
+  CHECK(native_state_ != NativeState::kNone);
   scheduler_->SwapFromTask(this, SwitchReason::kPin);
   // 恢复后仍在同一 carrier 的 native frame 中
-  CHECK(native_state_ == NativeState::kPinnedNative);
+  CHECK(native_state_ != NativeState::kNone);
   CHECK(execution_state_ == ExecutionState::kRunningOnCarrier);
 }
 

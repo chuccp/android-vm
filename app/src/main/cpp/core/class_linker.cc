@@ -5,6 +5,8 @@
 #include <mutex>
 #include <set>
 
+#include "core/execution_context.h"
+
 namespace {
 // FindMiss 降噪：同一描述符只打一次（IpModel 等 5s 轮询曾刷满 logcat），
 // 上限 2000 条。
@@ -36,15 +38,21 @@ bool FirstFindMiss(const std::string& desc) {
 namespace {
 // 启动期类加载耗时采样：只计 FindClass 顶层调用（定义级联/Java 回落递归
 // 归并到触发类），超过阈值打一行——定位 onCreate 中“类加载雪崩”的具体类。
-thread_local int g_find_class_depth = 0;
+// 深度按 GuestTask 归属：多 Carrier 下任务可跨 OS 线程迁移，thread_local 计数
+// 会让递增/递减落在不同线程而漂移（顶层判定错乱）。
+int& FindClassDepth() {
+  static thread_local int fallback = 0;
+  dexvm::runtime::ExecutionContext* ctx = dexvm::runtime::CurrentExecutionContext();
+  return ctx != nullptr ? ctx->find_class_depth : fallback;
+}
 struct FindClassTimer {
   const char* desc;
   std::chrono::steady_clock::time_point t0;
   bool top;
   explicit FindClassTimer(const char* d)
-      : desc(d), t0(std::chrono::steady_clock::now()), top(g_find_class_depth++ == 0) {}
+      : desc(d), t0(std::chrono::steady_clock::now()), top(FindClassDepth()++ == 0) {}
   ~FindClassTimer() {
-    --g_find_class_depth;
+    --FindClassDepth();
     if (!top) return;
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::steady_clock::now() - t0)
@@ -597,7 +605,7 @@ VClass* ClassLinker::FindClassViaJavaLoadClass(VMState* state, VObject* loader,
           if (f.name != "detailMessage") continue;
           ObjHeader* msg = nullptr;
           std::memcpy(&msg,
-                      reinterpret_cast<VObject*>(st->pending_exception)->field_data() +
+                      reinterpret_cast<VObject*>(st->pending_exception.get())->field_data() +
                           f.offset,
                       sizeof(msg));
           if (msg != nullptr && msg->klass != nullptr) {

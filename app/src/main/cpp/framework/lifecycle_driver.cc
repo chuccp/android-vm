@@ -229,7 +229,7 @@ std::string LifecycleDriver::TakeExceptionDiagnosis() {
   // 抛点栈（诊断归因：缺口在哪个 guest 方法）
   std::string trace;
   for (size_t i = 0; i < state_.last_throw_backtrace.size() && i < 8; i++) {
-    trace += " @ " + state_.last_throw_backtrace[i];
+    trace += " @ " + state_.last_throw_backtrace.get()[i];
   }
   state_.ClearException();
   return desc + ": " + msg + trace;

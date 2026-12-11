@@ -13,8 +13,11 @@ namespace {
 
 std::vector<std::string> g_guest_trace_patterns;
 std::atomic<bool> g_guest_trace_on{false};
-thread_local std::atomic<bool> g_guest_execution_cancelled{false};
-thread_local VMState *g_current_vm_state = nullptr;
+// 多 Carrier 下 guest 代码跑在任意 Carrier 线程：取消标志与当前会话 VMState
+// 必须进程级可见（同一进程同一时刻只有一个活跃 VM 会话），否则宿主的停止
+// 请求只能被发起线程上的 guest 观察到。
+std::atomic<bool> g_guest_execution_cancelled{false};
+std::atomic<VMState *> g_current_vm_state{nullptr};
 
 } // namespace
 
@@ -48,9 +51,8 @@ void SetGuestMethodTrace(std::string patterns) {
 }
 
 void RequestGuestExecutionCancel() {
-  if (g_current_vm_state != nullptr) {
-    g_current_vm_state->execution_cancel_requested.store(
-        true, std::memory_order_release);
+  if (VMState *s = g_current_vm_state.load(std::memory_order_acquire); s != nullptr) {
+    s->execution_cancel_requested.store(true, std::memory_order_release);
     return;
   }
   g_guest_execution_cancelled.store(true, std::memory_order_release);
@@ -67,22 +69,20 @@ void RequestGuestExecutionCancelForState(void *state) {
 }
 
 void SetCurrentVMStateForExecution(VMState *state) {
-  g_current_vm_state = state;
+  g_current_vm_state.store(state, std::memory_order_release);
 }
 
 void ResetGuestExecutionCancel() {
-  if (g_current_vm_state != nullptr) {
-    g_current_vm_state->execution_cancel_requested.store(
-        false, std::memory_order_release);
+  if (VMState *s = g_current_vm_state.load(std::memory_order_acquire); s != nullptr) {
+    s->execution_cancel_requested.store(false, std::memory_order_release);
     return;
   }
   g_guest_execution_cancelled.store(false, std::memory_order_release);
 }
 
 bool GuestExecutionCancelled() {
-  if (g_current_vm_state != nullptr) {
-    return g_current_vm_state->execution_cancel_requested.load(
-        std::memory_order_relaxed);
+  if (VMState *s = g_current_vm_state.load(std::memory_order_acquire); s != nullptr) {
+    return s->execution_cancel_requested.load(std::memory_order_relaxed);
   }
   return g_guest_execution_cancelled.load(std::memory_order_relaxed);
 }

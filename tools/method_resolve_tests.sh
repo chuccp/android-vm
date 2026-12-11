@@ -7,6 +7,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_method_resolve_tests"
 TESTS_OUT="$CPP/tests/out"
@@ -19,10 +20,6 @@ if [ ! -f "$RUNTIME_DEX" ]; then
 fi
 
 # ---- 0. 生成 MathCaller.dex（javac + d8）：方法体 invoke-static Ljava/lang/Math;.max(II)I ----
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-JAVA_HOME_DIR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
 CALLER_DEX="$TESTS_OUT/mathcaller.dex"
 if [ ! -x "$JAVAC" ] || [ ! -x "$D8" ]; then
   echo "method_resolve_tests: javac/d8 not found；跳过解释器 invoke-static 段（仅跑解析+clinit）" >&2
@@ -50,7 +47,7 @@ fi
 
 echo "==== compile method_resolve_smoke ===="
 mkdir -p "$OUT"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \

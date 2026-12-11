@@ -203,7 +203,7 @@ std::string DispatchTouchTo(VMState& state, VObject* view, const session::TouchE
         state.pending_exception->klass != nullptr) {
       std::string message = state.pending_exception->klass->descriptor;
       VObject* exception =
-          reinterpret_cast<VObject*>(state.pending_exception);
+          reinterpret_cast<VObject*>(state.pending_exception.get());
       for (VClass* cursor = exception->klass; cursor != nullptr;
            cursor = cursor->super_class) {
         for (const auto& field : cursor->instance_fields) {

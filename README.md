@@ -20,19 +20,13 @@ APK
 GC、JNIEnv/JavaVM、AArch64 指令执行、线程/TLS 与常用 syscall 均由项目自身实现。
 ART 源码仅用于语义对照，不参与构建。
 
-架构边界、一次性重构范围、验证记录和已知基线差异见
-[`docs/architecture-refactor-baseline.md`](docs/architecture-refactor-baseline.md)。
-运行时能力补齐范围、依赖顺序和验收矩阵见
-[`docs/runtime-capability-completion.md`](docs/runtime-capability-completion.md)。
-共享父进程的多 App task、Guest VM PID/UID 身份和状态隔离见
-[`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md)。
-`runtime-lib` 与 native 的职责边界及剩余拆分项见
-[`docs/lib-boundary-audit.md`](docs/lib-boundary-audit.md)。
 VM DEX 与宿主能力的锁定分层、facade、handle、HostView 和验收门禁见
 [`docs/vm-host-seam-architecture.md`](docs/vm-host-seam-architecture.md)。
 Go 风格 GMP 多 Carrier 协程、work stealing、Safepoint 和 fiber 栈策略的
 最终方案见
 [`docs/multi-carrier-coroutine-implementation.md`](docs/multi-carrier-coroutine-implementation.md)。
+按该锁定架构核对出的实现侧整改项见
+[`docs/vm-host-seam-compliance-remediation.md`](docs/vm-host-seam-compliance-remediation.md)。
 
 快速导航：[当前状态](#当前状态) · [构建](#构建) · [运行](#运行) ·
 [MCP 自动化](#mcp-自动化) · [测试](#测试) · [故障排查](#故障排查) ·
@@ -181,8 +175,6 @@ IntentFilter、Fragment/Window/Inflater 和 draw 命令 side table 由
 宿主机或其他 Guest App。A/B 的父 PID 都是 VM init `10000`，UID 分别分配。
 Android `ps`、宿主侧 `/proc/<PID>` 和宿主 `::getpid()` 看到的仍是同一个真实
 父进程。VM PID/UID/PGID 不暴露宿主身份，也不代表独立 OS 进程或文件权限隔离。
-完整说明见
-[`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md)。
 
 ### Guest Native 与 Bionic 现状
 
@@ -609,10 +601,8 @@ namespace、独立 UID、SELinux 域或文件权限边界；Guest `/proc` 也只
 入口，不是完整 procfs。单 App 的 native fatal fault 仍可能影响同进程内的其他
 Guest task。
 
-Guest VFS 与 syscall 的完整当前矩阵、负向测试和剩余项记录在
-[`docs/runtime-capability-completion.md`](docs/runtime-capability-completion.md)。
-简单规则是：已实现入口必须经过 Guest FD/路径/身份策略；尚未建模的入口或 flags
-必须返回确定 errno，不能落到宿主特权路径。
+Guest VFS 与 syscall 的简单规则是：已实现入口必须经过 Guest FD/路径/身份策略；
+尚未建模的入口或 flags 必须返回确定 errno，不能落到宿主特权路径。
 
 这些边界的共同判断方式仍然是：先确认 Android 原生行为，再修复通用运行时语义。
 ## 故障排查
@@ -665,11 +655,8 @@ MCP tool schema 为准。
 
 | 文档 | 内容 |
 | --- | --- |
-| [`docs/architecture-refactor-baseline.md`](docs/architecture-refactor-baseline.md) | 架构职责、重构基线、验证记录和已知架构差异 |
-| [`docs/runtime-capability-completion.md`](docs/runtime-capability-completion.md) | AArch64、Bionic、JNI、UI、Service 和大型 APK 能力矩阵 |
-| [`docs/apk-launch-optimization-and-capability-gaps.md`](docs/apk-launch-optimization-and-capability-gaps.md) | APK 启动性能、兼容能力缺口和 AOSP 对照结论 |
-| [`docs/apk-launch-optimization-implementation.md`](docs/apk-launch-optimization-implementation.md) | 启动优化代码变更集、实施顺序、测试和性能门槛 |
-| [`docs/multi-app-shared-process.md`](docs/multi-app-shared-process.md) | 多 App task、共享父进程和 Guest PID/UID 映射 |
-| [`docs/lib-boundary-audit.md`](docs/lib-boundary-audit.md) | `runtime-lib` 与 native 的边界及剩余拆分项 |
+| [`docs/vm-host-seam-architecture.md`](docs/vm-host-seam-architecture.md) | VM DEX 与宿主能力的锁定分层、facade、handle、HostView 和验收门禁 |
+| [`docs/multi-carrier-coroutine-implementation.md`](docs/multi-carrier-coroutine-implementation.md) | Go 风格 GMP 多 Carrier 协程、work stealing、Safepoint 和 fiber 栈策略 |
+| [`docs/vm-host-seam-compliance-remediation.md`](docs/vm-host-seam-compliance-remediation.md) | 按锁定架构核对出的实现侧整改项、批次和验收门禁 |
 
 第三方 ART 参考快照和 OpenJDK 法律声明保留各自原始说明，不属于项目文档。

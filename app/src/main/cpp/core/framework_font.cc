@@ -7,6 +7,11 @@
 //     执行真 Typeface/Paint（Java->native 方向，ART 安全）。
 // 为什么不能直接调：解释器跑在自研 fiber 栈，ART 用 Java 线程栈边界做 JNI
 // 栈溢出判定，从 fiber 直接 JNI 会 pending StackOverflowError 后 abort。
+//
+// 【GMP 多 Carrier】本文件读会话上下文（Resources 单例、数据根）——这些
+// 全局量已由 thread_local 改为进程级共享：假定同一进程同一时刻只有一个活跃
+// VM 会话（AppProcessManager 只有单个 active_id_），各 Carrier 线程读到同一份
+// 会话态。读点经 g_ctx_state_mutex 取快照（声明见 core/framework_api/misc.h）。
 #include "core/builtins_api/common.h"
 #include "core/font_worker.h"
 #include "core/framework_builtins.h"
@@ -64,17 +69,27 @@ uint64_t g_font_next_id = 1;
 bool g_font_worker_alive = false;
 
 std::string ContextApkPath() {
-  if (g_context_resources == nullptr) return "";
-  VField* f = FindInstanceField(g_context_resources->klass, "mApkPath");
+  VObject* res = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    res = g_context_resources;
+  }
+  if (res == nullptr) return "";
+  VField* f = FindInstanceField(res->klass, "mApkPath");
   if (f == nullptr) return "";
-  ObjHeader* s = GetRefField(g_context_resources, f->offset);
+  ObjHeader* s = GetRefField(res, f->offset);
   return s != nullptr ? static_cast<VString*>(s)->ToModifiedUtf8() : std::string();
 }
 
 bool WriteFontFile(const std::string& name, const std::vector<uint8_t>& bytes,
                    std::string* out_path) {
-  if (g_ctx_data_dir.empty()) return false;
-  const std::string dir = g_ctx_data_dir + "/fonts";
+  std::string data_dir;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    data_dir = g_ctx_data_dir;
+  }
+  if (data_dir.empty()) return false;
+  const std::string dir = data_dir + "/fonts";
   ::mkdir(dir.c_str(), 0700);
   const std::string path = dir + "/" + name;
   FILE* fp = std::fopen(path.c_str(), "wb");

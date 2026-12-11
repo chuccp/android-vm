@@ -72,6 +72,8 @@ LibraryLoader GetLibraryLoader();
 // loadLibrary 钩子同约定）。----
 using MessagePump = bool (*)(VMState& state, std::string* error);
 void SetMessagePump(MessagePump pump);
+// 跨 TU 读取一律走带锁访问器（多 Carrier 下钩子为进程级共享）。
+MessagePump GetMessagePump();
 
 // guest 全程预算（RunGuestMain 的调度器 deadline；默认 60s 救死锁）。
 // 设备考业务链可深跑数分钟：按需放大（runtime_contract 设 30min），预算中止

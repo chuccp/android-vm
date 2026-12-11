@@ -958,7 +958,8 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
 namespace {
 // 启动期慢方法采样：DoCall 入口记录当前 guest 方法（仅 profile 开启时做
 // 原子交换）；宿主侧采样线程周期性读取，定位 MainActivity.onCreate 内的热点。
-thread_local std::atomic<bool> g_method_profile_on{false};
+// 采样开关进程级（多 Carrier 下宿主开启后各 Carrier 线程都要看到）。
+std::atomic<bool> g_method_profile_on{false};
 std::atomic<VMethod*> g_current_method{nullptr};
 // 采样读者闸门：采样线程在共享锁内读取 g_current_method 并拷出描述串；
 // 关闭采样（随后调用方会销毁 linker）取独占锁——保证返回后不再有读者
@@ -2701,7 +2702,7 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
         }
       }
     }
-  } guard{&state.frame_stack, &frame};
+  } guard{&state.frame_stack.get(), &frame};
 
   for (;;) {
     if ((++cancellation_poll & 0xffu) == 0 && GuestExecutionCancelled()) {

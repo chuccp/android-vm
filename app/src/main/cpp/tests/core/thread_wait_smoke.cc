@@ -84,7 +84,7 @@ bool ProbeMain(VMState& state, void* raw) {
           if (f.name == "detailMessage") {
             ObjHeader* msg = nullptr;
             std::memcpy(&msg,
-                        reinterpret_cast<VObject*>(state.pending_exception)->field_data() + f.offset,
+                        reinterpret_cast<VObject*>(state.pending_exception.get())->field_data() + f.offset,
                         sizeof(msg));
             if (msg != nullptr) diag += ": " + reinterpret_cast<VString*>(msg)->ToModifiedUtf8();
             break;

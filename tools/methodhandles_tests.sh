@@ -10,6 +10,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_methodhandles_tests"
 FIXTURE_OUT="$CPP/tests/out"
@@ -18,11 +19,6 @@ RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 RUNTIME_CLASSES="$ROOT/runtime-libs/build/runtime-classes"
 FIXTURE_SRC="$CPP/tests/mh-fixture-src"
 
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-JAVA_HOME_DIR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-37.0/android.jar"
-[ -f "$ANDROID_JAR" ] || ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
 
 # gradle 9.6.0（wrapper dist）
 GRADLE="$(ls "$HOME"/.gradle/wrapper/dists/gradle-9.6.0-bin/*/gradle-9.6.0/bin/gradle 2>/dev/null | head -1 || true)"
@@ -66,7 +62,7 @@ echo "wrote $FIXTURE_OUT/mh-fixture.dex"
 
 # 2. 编译 methodhandles_smoke（core 源集，同 core_tests.sh 口径）
 echo "==== compile methodhandles_smoke ===="
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \

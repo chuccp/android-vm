@@ -2,6 +2,12 @@
 
 #include "core/framework_app_common.h"
 
+// 【GMP 多 Carrier】本文件内的会话上下文全局量（PackageManager/ApplicationInfo
+// 单例、数据根、外部存储根）已由 thread_local 改为进程级共享：假定同一进程
+// 同一时刻只有一个活跃 VM 会话（AppProcessManager 只有单个 active_id_），各
+// Carrier 线程读到同一份会话态。读写由 g_ctx_state_mutex 保护（声明见
+// core/framework_api/misc.h）；锁内不调用会回调 VM 的函数。
+
 namespace dexvm::runtime {
 using namespace object_access;
 
@@ -719,20 +725,26 @@ Value CtxMoveDatabaseFrom(VMState& state, VObject* self, const Value* args, size
 // AOSP：所有 Context 的 getPackageManager() 返回同一系统 PM；getApplicationInfo()
 // 返回本 app 身份。VM 口径 = 全局单例（设备考 semface 装配后落点；宿主测试
 // 自设）。ContextImpl 等子类可另有更具体实现（虚分发优先）。
-thread_local VObject* g_context_pm = nullptr;
-thread_local VObject* g_context_app_info = nullptr;
+// 会话上下文单例（进程级共享；锁 = g_ctx_state_mutex）。
+VObject* g_context_pm = nullptr;
+VObject* g_context_app_info = nullptr;
 
 Value CtxGetPackageManager(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   (void)args;
   (void)n;
-  if (g_context_pm == nullptr) {
+  VObject* pm = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    pm = g_context_pm;
+  }
+  if (pm == nullptr) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", "no PackageManager installed");
     *ok = false;
     return Value{};
   }
   Value r{};
-  r.ref = g_context_pm;
+  r.ref = pm;
   *ok = true;
   return r;
 }
@@ -742,13 +754,18 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
   (void)self;
   (void)args;
   (void)n;
-  if (g_context_app_info == nullptr) {
+  VObject* app_info = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    app_info = g_context_app_info;
+  }
+  if (app_info == nullptr) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", "no ApplicationInfo installed");
     *ok = false;
     return Value{};
   }
   Value r{};
-  r.ref = g_context_app_info;
+  r.ref = app_info;
   *ok = true;
   return r;
 }
@@ -768,21 +785,25 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
 // File 产出 = java.io.File 构造经 lib（<init>(String)，失败回落直写 path 字段，
 // 同 runtime_contract semface 先例）。
 
-thread_local std::string g_ctx_data_dir;  // 每个 VM app 进程独立
+std::string g_ctx_data_dir;  // 每个 VM app 进程独立（进程级共享；锁 = g_ctx_state_mutex）
 
 const std::string& CtxDataRoot() {
-  if (g_ctx_data_dir.empty()) {
-    const char* env = std::getenv("DEXVM_DATA_DIR");
-    std::string base = (env != nullptr && env[0] != '\0') ? env : "";
-    if (base.empty()) {
-      const char* tmp = std::getenv("TMPDIR");
-      base = (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp";
-      if (!base.empty() && base.back() == '/') base.pop_back();
-      base += "/dexvm-ctx-data";
-    }
-    if (!base.empty() && base.back() == '/' && base.size() > 1) base.pop_back();
-    g_ctx_data_dir = base;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    if (!g_ctx_data_dir.empty()) return g_ctx_data_dir;
   }
+  const char* env = std::getenv("DEXVM_DATA_DIR");
+  std::string base = (env != nullptr && env[0] != '\0') ? env : "";
+  if (base.empty()) {
+    const char* tmp = std::getenv("TMPDIR");
+    base = (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp";
+    if (!base.empty() && base.back() == '/') base.pop_back();
+    base += "/dexvm-ctx-data";
+  }
+  if (!base.empty() && base.back() == '/' && base.size() > 1) base.pop_back();
+  // 多 Carrier：先到者写入，其余读到同一值（单线程行为不变）。
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  if (g_ctx_data_dir.empty()) g_ctx_data_dir = base;
   return g_ctx_data_dir;
 }
 
@@ -974,9 +995,10 @@ Value CtxDirFace(VMState& state, const std::string& rel, bool create, bool* ok) 
 // best-effort（AOSP ensurePrivateExternalDirsExist：失败仅记日志不抛——
 // FileProvider paths 装配只取路径不写入）。----
 }  // namespace
-thread_local std::string g_ctx_external_root;  // 空 = /storage/emulated/0
+std::string g_ctx_external_root;  // 空 = /storage/emulated/0（进程级共享）
 
 std::string CtxExternalRoot() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   if (g_ctx_external_root.empty()) return "/storage/emulated/0";
   return g_ctx_external_root;
 }

@@ -11,15 +11,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_net_tests"
 FIXTURE_OUT="$CPP/tests/out"
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-JAVA_HOME_DIR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
 
 if [[ ! -x "$JAVAC" ]]; then
   echo "net_tests: javac not found: $JAVAC" >&2
@@ -93,7 +90,7 @@ SOURCES=(
   "$CPP/tests/core/net_smoke.cc"
 )
 
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "${SOURCES[@]}" \
   -lz \
@@ -104,7 +101,7 @@ echo "==== run net_smoke (regular) ===="
 
 # 3. ASAN 双过
 echo "==== compile net_smoke (ASAN) ===="
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -fsanitize=address \
   -I "$CPP" \
   "${SOURCES[@]}" \

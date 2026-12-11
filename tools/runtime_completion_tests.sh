@@ -6,17 +6,25 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 DEVICE_SERIAL="${COMPLETION_DEVICE:-emulator-5554}"
-ADB="${ADB:-$HOME/Library/Android/sdk/platform-tools/adb}"
+ADB="${ADB:-$ANDROID_SDK_ROOT/platform-tools/adb}"
 HOST_APK="$ROOT/app/build/outputs/apk/debug/app-debug.apk"
 TARGET_APK="$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk"
 MCP_BASE="http://127.0.0.1:18765"
 REPORT_DIR="$ROOT/build/reports/runtime-completion"
 REPORT="$REPORT_DIR/latest.log"
 
-env JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}" \
+# JAVA_HOME 优先用环境变量，其次 host_env.sh 由 javac 反推的 JDK 根；
+# 两者都没有时不传空值，交给 gradlew 自行探测。
+_GRADLE_JAVA_HOME="${JAVA_HOME:-$JAVA_HOME_DIR}"
+if [ -n "$_GRADLE_JAVA_HOME" ]; then
+  JAVA_HOME="$_GRADLE_JAVA_HOME" "$ROOT/gradlew" -p "$ROOT" :app:assembleDebug :target-app:assembleDebug \
+    --console=plain
+else
   "$ROOT/gradlew" -p "$ROOT" :app:assembleDebug :target-app:assembleDebug \
-  --console=plain
+    --console=plain
+fi
 
 if ! "$ADB" devices | grep -Eq "^${DEVICE_SERIAL}[[:space:]]+device$"; then
   echo "runtime_completion_tests: device $DEVICE_SERIAL is not ready" >&2

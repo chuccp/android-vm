@@ -2,6 +2,13 @@
 // 注册聚合 + Context/Resources seam 公开面 + 消息泵入口。各语义面实现按 A 档分组
 // 拆分到 framework_os/view/activity/content/resources 等职责编译单元（纯移动重构，
 // 行为不变）。跨 TU 共享面声明见 core/framework_api/common.h。
+//
+// 【GMP 多 Carrier】本文件内的会话/应用上下文全局量（权限集合、包名/签名、
+// PMS/ApplicationInfo/Resources 单例、PMS 注册表、uptime 基准）已由 thread_local
+// 改为进程级共享：假定同一进程同一时刻只有一个活跃 VM 会话（AppProcessManager
+// 只有单个 active_id_），各 Carrier 线程读到的是同一份会话态。运行期会被并发
+// 读写的容器由 g_ctx_state_mutex 保护（定义在本 TU，声明见 core/framework_api/
+// misc.h）；锁内不调用会回调 VM/调度器的函数，需要时先取快照再解锁。
 
 #include "core/framework_builtins.h"
 
@@ -53,11 +60,13 @@
 namespace dexvm::runtime {
 using namespace object_access;
 
-thread_local std::set<std::string> g_ctx_granted_permissions;
-thread_local std::set<std::string> g_ctx_pending_permission_revocations;
-thread_local std::map<std::string, uint32_t> g_ctx_permission_max_sdk;
-thread_local std::string g_ctx_package_name;
-thread_local std::string g_ctx_signing_certificate;
+// 会话/应用上下文全局量（进程级共享；锁 = g_ctx_state_mutex，跨 TU 共享）。
+std::mutex g_ctx_state_mutex;
+std::set<std::string> g_ctx_granted_permissions;
+std::set<std::string> g_ctx_pending_permission_revocations;
+std::map<std::string, uint32_t> g_ctx_permission_max_sdk;
+std::string g_ctx_package_name;
+std::string g_ctx_signing_certificate;
 struct ContextPermissionDefinition {
   std::string owner_package;
   std::string protection_level;
@@ -66,8 +75,8 @@ struct ContextPermissionDefinition {
 std::mutex g_ctx_permission_definitions_mutex;
 std::map<std::string, ContextPermissionDefinition>
     g_ctx_permission_definitions;
-thread_local uint32_t g_ctx_process_pid = 0;
-thread_local uint32_t g_ctx_process_uid = 0;
+uint32_t g_ctx_process_pid = 0;
+uint32_t g_ctx_process_uid = 0;
 
 namespace {
 
@@ -714,14 +723,19 @@ Value CtxCreateConfigurationContext(VMState& state, VObject* self, const Value* 
   if (obj == nullptr) return r;
   std::memset(obj->field_data(), 0, 8);
   VObject* res = nullptr;
-  if (g_context_resources != nullptr && g_context_resources->klass != nullptr) {
-    VClass* res_cls = g_context_resources->klass;
+  VObject* ctx_res = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    ctx_res = g_context_resources;
+  }
+  if (ctx_res != nullptr && ctx_res->klass != nullptr) {
+    VClass* res_cls = ctx_res->klass;
     res = state.linker->AllocObject(res_cls);
     if (res != nullptr) {
       uint32_t bytes = res_cls->object_size > sizeof(ObjHeader)
                            ? res_cls->object_size - sizeof(ObjHeader)
                            : 0;
-      std::memcpy(res->field_data(), g_context_resources->field_data(), bytes);
+      std::memcpy(res->field_data(), ctx_res->field_data(), bytes);
       // Resources.mConfiguration @16 <- 入参 Configuration 副本（浅拷贝）
       if (n >= 1 && args[0].ref != nullptr && bytes >= 24) {
         VClass* cfg_cls = args[0].ref->klass;
@@ -755,7 +769,10 @@ Value VmConfigCtxGetResources(VMState& state, VObject* self, const Value* args, 
   *ok = true;
   Value r{};
   if (self != nullptr) std::memcpy(&r.ref, self->field_data(), sizeof(r.ref));
-  if (r.ref == nullptr) r.ref = reinterpret_cast<ObjHeader*>(g_context_resources);
+  if (r.ref == nullptr) {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    r.ref = reinterpret_cast<ObjHeader*>(g_context_resources);
+  }
   return r;
 }
 
@@ -1457,10 +1474,14 @@ Value VmServiceIsForeground(VMState& state, VObject*, const Value* args, size_t 
 
 // 数据根读写（framework_builtins.h 公开面；内部态在匿名域）
 }  // namespace
-void SetContextDataDir(const std::string& dir) { g_ctx_data_dir = dir; }
+void SetContextDataDir(const std::string& dir) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_ctx_data_dir = dir;
+}
 std::string GetContextDataDir() { return CtxDataRoot(); }
 void SetContextGrantedPermissions(
     const std::vector<std::string>& permissions) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_ctx_granted_permissions.clear();
   g_ctx_pending_permission_revocations.clear();
   g_ctx_permission_max_sdk.clear();
@@ -1469,20 +1490,30 @@ void SetContextGrantedPermissions(
 void SetContextPermissionMaxSdk(const std::string& permission,
                                 uint32_t max_sdk) {
   if (max_sdk != 0) {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
     g_ctx_permission_max_sdk[permission] = max_sdk;
   }
 }
 bool ContextHasPermission(const std::string& permission) {
-  if (permission.empty() ||
-      IsPlatformSignaturePermission(permission) ||
-      g_ctx_granted_permissions.find(permission) ==
-          g_ctx_granted_permissions.end()) {
+  if (permission.empty() || IsPlatformSignaturePermission(permission)) {
     return false;
   }
-  auto max_sdk = g_ctx_permission_max_sdk.find(permission);
-  if (max_sdk != g_ctx_permission_max_sdk.end() &&
-      max_sdk->second < 37) {
-    return false;
+  // 会话态快照（放锁后再查定义表：两把锁不嵌套，避免跨 TU 锁序死锁）。
+  std::string package_name;
+  std::string signing_certificate;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    if (g_ctx_granted_permissions.find(permission) ==
+        g_ctx_granted_permissions.end()) {
+      return false;
+    }
+    auto max_sdk = g_ctx_permission_max_sdk.find(permission);
+    if (max_sdk != g_ctx_permission_max_sdk.end() &&
+        max_sdk->second < 37) {
+      return false;
+    }
+    package_name = g_ctx_package_name;
+    signing_certificate = g_ctx_signing_certificate;
   }
   {
     std::lock_guard<std::mutex> lock(g_ctx_permission_definitions_mutex);
@@ -1490,11 +1521,11 @@ bool ContextHasPermission(const std::string& permission) {
     if (definition != g_ctx_permission_definitions.end()) {
       const std::string& level = definition->second.protection_level;
       if ((level == "signature" || level == "signatureOrSystem") &&
-          definition->second.owner_package != g_ctx_package_name &&
+          definition->second.owner_package != package_name &&
           (definition->second.owner_certificate.empty() ||
-           g_ctx_signing_certificate.empty() ||
+           signing_certificate.empty() ||
            definition->second.owner_certificate !=
-               g_ctx_signing_certificate)) {
+               signing_certificate)) {
         return false;
       }
     }
@@ -1502,9 +1533,11 @@ bool ContextHasPermission(const std::string& permission) {
   return true;
 }
 void SetContextPackageName(const std::string& package_name) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_ctx_package_name = package_name;
 }
 void SetContextSigningCertificate(std::string certificate) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_ctx_signing_certificate = std::move(certificate);
 }
 void RegisterContextPermissionDefinition(const std::string& owner_package,
@@ -1518,47 +1551,80 @@ void RegisterContextPermissionDefinition(const std::string& owner_package,
                                   std::move(owner_certificate)};
 }
 void SetContextProcessIdentity(uint32_t pid, uint32_t uid) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_ctx_process_pid = pid;
   g_ctx_process_uid = uid;
 }
 bool ContextPermissionAllows(const std::string& permission, uint32_t pid,
                              uint32_t uid) {
-  if (g_ctx_process_pid != 0 && pid != 0 && pid != g_ctx_process_pid) {
+  uint32_t cur_pid = 0;
+  uint32_t cur_uid = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    cur_pid = g_ctx_process_pid;
+    cur_uid = g_ctx_process_uid;
+  }
+  if (cur_pid != 0 && pid != 0 && pid != cur_pid) {
     return false;
   }
-  if (g_ctx_process_uid != 0 && uid != 0 && uid != g_ctx_process_uid) {
+  if (cur_uid != 0 && uid != 0 && uid != cur_uid) {
     return false;
   }
   return ContextHasPermission(permission);
 }
 void ScheduleContextPermissionRevocation(const std::string& permission) {
   if (ContextHasPermission(permission)) {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
     g_ctx_pending_permission_revocations.insert(permission);
   }
 }
 void ApplyPendingContextPermissionRevocations() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   for (const std::string& permission : g_ctx_pending_permission_revocations) {
     g_ctx_granted_permissions.erase(permission);
   }
   g_ctx_pending_permission_revocations.clear();
 }
-void SetContextExternalRoot(const std::string& root) { g_ctx_external_root = root; }
+void SetContextExternalRoot(const std::string& root) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_ctx_external_root = root;
+}
 std::string GetContextExternalRoot() { return CtxExternalRoot(); }
-void SetContextPackageManager(VObject* pm) { g_context_pm = pm; }
-void SetContextApplicationInfo(VObject* app_info) { g_context_app_info = app_info; }
-VObject* GetContextApplicationInfo() { return g_context_app_info; }
+void SetContextPackageManager(VObject* pm) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_context_pm = pm;
+}
+void SetContextApplicationInfo(VObject* app_info) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_context_app_info = app_info;
+}
+VObject* GetContextApplicationInfo() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_context_app_info;
+}
 
 // Resources 面公开落点（实现态在匿名域）
-void SetResourceSeam(const ResourceSeam& seam) { g_resource_seam = seam; }
+// 资源缝 = 会话初始化期一次性装配的函数指针表（写入加锁；读取点拿到的是
+// 稳定地址 &g_resource_seam，跨 TU 读取面见各消费文件）。
+void SetResourceSeam(const ResourceSeam& seam) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_resource_seam = seam;
+}
 const ResourceSeam* GetResourceSeam() { return &g_resource_seam; }
-void SetContextResources(VObject* resources) { g_context_resources = resources; }
+void SetContextResources(VObject* resources) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_context_resources = resources;
+}
 VObject* AllocResources(VMState& state, const std::string& apk_path,
                         const std::string& package_name) {
   return MakeResourcesObject(state, apk_path, package_name);
 }
 void RegisterProviderInfo(VMState& state, const std::string& authority, VObject* info) {
   if (authority.empty() || info == nullptr) return;
-  g_provider_registry[authority] = info;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    g_provider_registry[authority] = info;
+  }
   if (state.heap != nullptr) state.heap->Pin(info);  // 注册表根（PMS 自身即根等价）
 }
 
@@ -3331,7 +3397,11 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                          (void)self;
                          *ok = true;
                          Value r{};
-                         VObject* res = g_context_resources;
+                         VObject* res = nullptr;
+                         {
+                           std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+                           res = g_context_resources;
+                         }
                          if (res != nullptr) return ResGetDrawable(s, res, a, n, ok);
                          return r;
                        });
@@ -3560,12 +3630,15 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   if (linker->FindClass("Landroid/app/ActivityThread;") != nullptr) return;
 
   // 新 VM 引导：消息循环 VM 侧状态复位（跨考试/测试运行不残留）
-  g_uptime_anchor_us = 0;
   // PMS 注册表/资源表缓存同口径复位（根因修复：注册表值 = GC 钉住对象，
   // 跨 VM 残留 = 旧堆销毁后悬挂指针——PMGetProviderInfo/resolveContentProvider
   // 解引用 SEGV。新 VM 引导全量重建，不残留）
-  g_provider_registry.clear();
-  g_resources_by_apk.clear();
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    g_uptime_anchor_us = 0;
+    g_provider_registry.clear();
+    g_resources_by_apk.clear();
+  }
   // Context 服务桥单例（PM/ApplicationInfo/Resources）同口径复位：新 VM 由
   // semface/测试装配重新落点，避免悬挂旧堆指针
   SetContextResources(nullptr);
@@ -4151,7 +4224,7 @@ bool PumpLooperQueuesRealtime(VMState& state, std::string* error, size_t* dispat
     __android_log_print(ANDROID_LOG_INFO, "DexVmPump", "%s", diag.c_str());
     for (size_t i = 0; i < state.last_throw_backtrace.size() && i < 12; i++) {
       __android_log_print(ANDROID_LOG_INFO, "DexVmPump", "  at %s",
-                          state.last_throw_backtrace[i].c_str());
+                          state.last_throw_backtrace.get()[i].c_str());
     }
 #endif
   }

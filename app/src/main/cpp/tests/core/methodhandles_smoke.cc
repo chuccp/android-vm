@@ -59,7 +59,7 @@ VMethod* FindStaticNoArgString(VClass* klass, const char* name) {
 
 void DumpThrow(VMState& state) {
   if (state.pending_exception != nullptr) {
-    auto* obj = reinterpret_cast<dexvm::runtime::VObject*>(state.pending_exception);
+    auto* obj = reinterpret_cast<dexvm::runtime::VObject*>(state.pending_exception.get());
     std::string desc = obj->klass != nullptr ? obj->klass->descriptor : "null";
     std::string msg;
     for (auto* k = obj->klass; k != nullptr; k = k->super_class) {

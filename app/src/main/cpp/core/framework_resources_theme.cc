@@ -3,6 +3,14 @@
 #include "core/framework_app_common.h"
 #include "core/framework_dialog.h"
 
+// 【GMP 多 Carrier】本文件内的会话上下文与运行期注册表（Resources/Assets 单例、
+// 资源缝函数表、按 APK 的资源表缓存、PMS provider 注册表、主题 resId、drawable
+// 侧表）已由 thread_local 改为进程级共享：假定同一进程同一时刻只有一个活跃
+// VM 会话（AppProcessManager 只有单个 active_id_），各 Carrier 线程读到同一份
+// 注册表。读写由 g_ctx_state_mutex 保护（声明见 core/framework_api/misc.h），
+// drawable 侧表用自有锁 g_drawable_res_mu；锁内不调用会回调 VM/GC 的函数，
+// 需要时先取快照再解锁。
+
 namespace dexvm::runtime {
 using namespace object_access;
 
@@ -14,10 +22,23 @@ using namespace object_access;
 // pm.getResourcesForApplication(ai).getXml(resId) -> XmlResourceParser
 // next/getName/getAttributeValue(null, "name"/"path")。
 
-thread_local ResourceSeam g_resource_seam = {};
-thread_local VObject* g_context_resources = nullptr;
-thread_local std::map<std::string, VObject*> g_resources_by_apk;
-thread_local std::map<std::string, VObject*> g_provider_registry;
+// 会话上下文/运行期注册表（进程级共享；锁 = g_ctx_state_mutex）。
+ResourceSeam g_resource_seam = {};
+VObject* g_context_resources = nullptr;
+std::map<std::string, VObject*> g_resources_by_apk;
+std::map<std::string, VObject*> g_provider_registry;
+
+// 取值助手：快照后立刻放锁（锁内不得回调 VM/GC）。
+namespace {
+VObject* CtxResourcesSnapshot() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_context_resources;
+}
+VObject* CtxAppInfoSnapshot() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_context_app_info;
+}
+}  // namespace
 
 // UTF-8 -> UTF-16（AXML 字符串面保真；非法序列 U+FFFD，同 lifecycle_driver 口径）
 namespace {
@@ -159,8 +180,11 @@ VObject* MakeXmlParserObject(VMState& state, const std::vector<apk::XmlResEvent>
 }  // namespace
 VObject* MakeResourcesObject(VMState& state, const std::string& apk_path,
                              const std::string& package_name) {
-  auto it = g_resources_by_apk.find(apk_path);
-  if (it != g_resources_by_apk.end()) return it->second;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    auto it = g_resources_by_apk.find(apk_path);
+    if (it != g_resources_by_apk.end()) return it->second;
+  }
   ClassLinker* linker = state.linker;
   VClass* klass = linker->FindClass("Landroid/content/res/Resources;");
   if (klass == nullptr) return nullptr;
@@ -170,7 +194,13 @@ VObject* MakeResourcesObject(VMState& state, const std::string& apk_path,
   if (!package_name.empty()) {
     SetRefField(obj, 8, reinterpret_cast<ObjHeader*>(ResAllocStr(state, package_name)));
   }
-  g_resources_by_apk[apk_path] = obj;
+  {
+    // 并发登记：他人已登记同 APK 资源表时以其为准（单线程行为不变）。
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    auto it = g_resources_by_apk.find(apk_path);
+    if (it != g_resources_by_apk.end()) return it->second;
+    g_resources_by_apk[apk_path] = obj;
+  }
   if (state.heap != nullptr) state.heap->Pin(obj);  // 缓存根（同 Looper 单例口径）
   return obj;
 }
@@ -203,11 +233,12 @@ Value ResGetIdentifier(VMState& state, VObject* self, const Value* args, size_t 
   (void)n;
   *ok = true;
   Value r{};
-  if (g_resource_seam.lookup_resource_id == nullptr) return r;
+  const auto lookup_resource_id = g_resource_seam.lookup_resource_id;
+  if (lookup_resource_id == nullptr) return r;
   std::string pkg = Mutf8Arg(args[2]);
   if (pkg.empty()) pkg = ResObjPackageName(self);
-  r.i = g_resource_seam.lookup_resource_id(ResObjApkPath(self), pkg, Mutf8Arg(args[1]),
-                                           Mutf8Arg(args[0]));
+  r.i = lookup_resource_id(ResObjApkPath(self), pkg, Mutf8Arg(args[1]),
+                            Mutf8Arg(args[0]));
   return r;
 }
 
@@ -233,8 +264,9 @@ Value ResOpenXmlParser(VMState& state, VObject* self, const Value* args, size_t 
   Value r{};
   int32_t res_id = static_cast<int32_t>(args[0].l);
   std::string apk = ResObjApkPath(self);
-  if (g_resource_seam.open_resource_file == nullptr ||
-      g_resource_seam.parse_xml_events == nullptr) {
+  const auto open_resource_file = g_resource_seam.open_resource_file;
+  const auto parse_xml_events = g_resource_seam.parse_xml_events;
+  if (open_resource_file == nullptr || parse_xml_events == nullptr) {
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
                    "resource seam not installed (resId)");
     *ok = false;
@@ -243,15 +275,14 @@ Value ResOpenXmlParser(VMState& state, VObject* self, const Value* args, size_t 
   std::string entry;
   std::vector<uint8_t> bytes;
   std::string err;
-  if (!g_resource_seam.open_resource_file(apk, static_cast<uint32_t>(res_id), &entry, &bytes,
-                                          &err)) {
+  if (!open_resource_file(apk, static_cast<uint32_t>(res_id), &entry, &bytes, &err)) {
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
                    err.empty() ? "resource not found" : err);
     *ok = false;
     return r;
   }
   std::vector<apk::XmlResEvent> events;
-  if (!g_resource_seam.parse_xml_events(bytes, &events, &err)) {
+  if (!parse_xml_events(bytes, &events, &err)) {
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
                    err.empty() ? "bad resource xml" : err);
     *ok = false;
@@ -275,7 +306,8 @@ Value ResGetString(VMState& state, VObject* self, const Value* args, size_t n, b
   Value r{};
   int32_t res_id = static_cast<int32_t>(args[0].l);
   std::string apk = ResObjApkPath(self);
-  if (g_resource_seam.lookup_string == nullptr) {
+  const auto lookup_string = g_resource_seam.lookup_string;
+  if (lookup_string == nullptr) {
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
                    "resource seam not installed (string)");
     *ok = false;
@@ -283,7 +315,7 @@ Value ResGetString(VMState& state, VObject* self, const Value* args, size_t n, b
   }
   std::string out;
   std::string err;
-  if (!g_resource_seam.lookup_string(apk, static_cast<uint32_t>(res_id), &out, &err)) {
+  if (!lookup_string(apk, static_cast<uint32_t>(res_id), &out, &err)) {
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
                    err.empty() ? "String resource ID not found" : err);
     *ok = false;
@@ -300,7 +332,8 @@ Value ResGetStringArray(VMState& state, VObject* self, const Value* args, size_t
   Value r{};
   int32_t res_id = static_cast<int32_t>(args[0].l);
   std::string apk = ResObjApkPath(self);
-  if (g_resource_seam.lookup_string_array == nullptr) {
+  const auto lookup_string_array = g_resource_seam.lookup_string_array;
+  if (lookup_string_array == nullptr) {
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
                    "resource seam not installed (string-array)");
     *ok = false;
@@ -308,7 +341,7 @@ Value ResGetStringArray(VMState& state, VObject* self, const Value* args, size_t
   }
   std::vector<std::string> out;
   std::string err;
-  if (!g_resource_seam.lookup_string_array(apk, static_cast<uint32_t>(res_id), &out, &err)) {
+  if (!lookup_string_array(apk, static_cast<uint32_t>(res_id), &out, &err)) {
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
                    err.empty() ? "Array resource ID not found" : err);
     *ok = false;
@@ -397,8 +430,11 @@ Value PMResolveContentProvider(VMState& state, VObject* self, const Value* args,
   (void)n;
   *ok = true;
   Value r{};
-  auto it = g_provider_registry.find(Mutf8Arg(args[0]));
-  if (it != g_provider_registry.end()) r.ref = it->second;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    auto it = g_provider_registry.find(Mutf8Arg(args[0]));
+    if (it != g_provider_registry.end()) r.ref = it->second;
+  }
   return r;
 }
 
@@ -419,7 +455,12 @@ Value PMGetProviderInfo(VMState& state, VObject* self, const Value* args, size_t
   VObject* comp = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
   std::string pkg = ResObjStringField(comp, "mPackage");
   std::string cls = ResObjStringField(comp, "mClass");
-  for (const auto& kv : g_provider_registry) {
+  std::map<std::string, VObject*> registry_snapshot;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    registry_snapshot = g_provider_registry;
+  }
+  for (const auto& kv : registry_snapshot) {
     VObject* info = kv.second;
     std::string name = ResObjStringField(info, "name");
     std::string ipkg = ResObjStringField(info, "packageName");
@@ -476,13 +517,14 @@ Value ResGetSystem(VMState& state, VObject* self, const Value* args, size_t n, b
   (void)self;
   (void)args;
   (void)n;
-  if (g_context_resources == nullptr) {
+  VObject* res = CtxResourcesSnapshot();
+  if (res == nullptr) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", "no Resources installed");
     *ok = false;
     return Value{};
   }
   Value r{};
-  r.ref = g_context_resources;
+  r.ref = res;
   *ok = true;
   return r;
 }
@@ -492,21 +534,28 @@ Value ResGetSystem(VMState& state, VObject* self, const Value* args, size_t n, b
 // lib open() 抛 IOException —— OkHttp PublicSuffixDatabase.readTheListUninterruptibly
 // 捕获并降级（"Failed to read public suffix list"），但不接受 null 接收者。
 namespace {
-thread_local VObject* g_context_assets = nullptr;
+VObject* g_context_assets = nullptr;  // 进程级共享；锁 = g_ctx_state_mutex
 }  // namespace
 
 Value ResGetAssets(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   (void)args;
   (void)n;
-  if (g_context_assets == nullptr) {
+  VObject* assets = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    assets = g_context_assets;
+  }
+  if (assets == nullptr) {
     VObject* am =
         NewLibObject(state, "Landroid/content/res/AssetManager;", {}, nullptr, 0, ok);
     if (am == nullptr) return Value{};
-    g_context_assets = am;
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    if (g_context_assets == nullptr) g_context_assets = am;
+    assets = g_context_assets;
   }
   Value r{};
-  r.ref = g_context_assets;
+  r.ref = assets;
   *ok = true;
   return r;
 }
@@ -516,13 +565,14 @@ Value CtxGetResources(VMState& state, VObject* self, const Value* args, size_t n
   (void)self;
   (void)args;
   (void)n;
-  if (g_context_resources == nullptr) {
+  VObject* res = CtxResourcesSnapshot();
+  if (res == nullptr) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", "no Resources installed");
     *ok = false;
     return Value{};
   }
   Value r{};
-  r.ref = g_context_resources;
+  r.ref = res;
   *ok = true;
   return r;
 }
@@ -531,14 +581,18 @@ Value CtxGetResources(VMState& state, VObject* self, const Value* args, size_t n
 // 装配——AOSP ContextImpl.mResources 同构，semface/宿主测试装配优先）。
 namespace {
 VObject* CtxResolveResources(VMState& state, bool* ok) {
-  if (g_context_resources != nullptr) return g_context_resources;
-  if (g_context_app_info != nullptr) {
-    std::string apk = ResObjStringField(g_context_app_info, "sourceDir");
-    std::string pkg = ResObjStringField(g_context_app_info, "packageName");
+  VObject* cur = CtxResourcesSnapshot();
+  if (cur != nullptr) return cur;
+  VObject* app_info = CtxAppInfoSnapshot();
+  if (app_info != nullptr) {
+    std::string apk = ResObjStringField(app_info, "sourceDir");
+    std::string pkg = ResObjStringField(app_info, "packageName");
     if (!apk.empty()) {
       VObject* res = MakeResourcesObject(state, apk, pkg);
       if (res != nullptr) {
-        g_context_resources = res;
+        std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+        if (g_context_resources == nullptr) g_context_resources = res;
+        else res = g_context_resources;
         return res;
       }
     }
@@ -573,7 +627,7 @@ Value CtxGetStringArgs(VMState& state, VObject* self, const Value* args, size_t 
   (void)self;
   *ok = true;
   Value r{};
-  VObject* res = g_context_resources;
+  VObject* res = CtxResourcesSnapshot();
   if (res == nullptr || n < 2) return r;
   return ResGetStringArgs(state, res, args, n, ok);
 }
@@ -678,7 +732,10 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
   }
   Value cargs[5] = {};
   cargs[0].ref = ta;
-  cargs[1].ref = reinterpret_cast<ObjHeader*>(g_context_resources);
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    cargs[1].ref = reinterpret_cast<ObjHeader*>(g_context_resources);
+  }
   cargs[2].ref = reinterpret_cast<ObjHeader*>(rsrcs);
   cargs[3].ref = reinterpret_cast<ObjHeader*>(data);
   cargs[4].i = length;
@@ -719,7 +776,7 @@ Value CtxObtainStyledAttrsRes(VMState& state, VObject* self, const Value* args, 
 // 产物 = lib TypedArray（mRsrcs/mData/mStrings 布局，getter 走真实值面）。
 
 namespace {
-thread_local int32_t g_app_theme_res_id = 0;
+int32_t g_app_theme_res_id = 0;  // 进程级共享；锁 = g_ctx_state_mutex
 
 std::string ThemeApkPath(VObject* theme) {
   VObject* res = reinterpret_cast<VObject*>(GetRefField(theme, 0));
@@ -903,8 +960,14 @@ std::vector<uint32_t> ThemeChain(int32_t theme_res_id) {
 
 }  // namespace
 
-void SetAppThemeResId(int32_t res_id) { g_app_theme_res_id = res_id; }
-int32_t GetAppThemeResId() { return g_app_theme_res_id; }
+void SetAppThemeResId(int32_t res_id) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_app_theme_res_id = res_id;
+}
+int32_t GetAppThemeResId() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_app_theme_res_id;
+}
 
 // AOSP starting window 语义：Activity 主题的 android:windowBackground
 // （WindowManager 在首帧前画的预览层）。主题选择 = activity theme 优先、
@@ -1034,6 +1097,7 @@ int32_t ContextOwnThemeResId(VObject* self) {
       if (id != 0) return id;
     }
   }
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   return g_app_theme_res_id;
 }
 
@@ -1090,7 +1154,7 @@ Value CtxGetTheme(VMState& state, VObject* self, const Value* args, size_t n, bo
     r.ref = reinterpret_cast<ObjHeader*>(theme);
     return r;
   }
-  VObject* res = g_context_resources;
+  VObject* res = CtxResourcesSnapshot();
   theme = MakeThemeFor(state, res, ContextOwnThemeResId(self));
   if (theme == nullptr) {
     *ok = false;
@@ -1110,7 +1174,9 @@ Value ActSetTheme(VMState& state, VObject* self, const Value* args, size_t n, bo
   (void)state;
   *ok = true;
   if (n >= 1) {
-    g_app_theme_res_id = args[0].i;  // 简化：单主题面（per-activity 后置）
+    // 简化：单主题面（per-activity 后置）
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    g_app_theme_res_id = args[0].i;
   }
   (void)self;
   return Value{};
@@ -1367,8 +1433,9 @@ Value ResGetDisplayMetrics(VMState& state, VObject* self, const Value* args, siz
 }
 
 VObject* UpdateGuestWindowConfiguration(VMState& state, int32_t width, int32_t height) {
-  if (g_context_resources == nullptr || width <= 0 || height <= 0) return nullptr;
-  if (VObject* dm = ResDisplayMetrics(state, g_context_resources)) {
+  VObject* res = CtxResourcesSnapshot();
+  if (res == nullptr || width <= 0 || height <= 0) return nullptr;
+  if (VObject* dm = ResDisplayMetrics(state, res)) {
     if (VField* f = FindInstanceField(dm->klass, "widthPixels")) {
       SetIField(dm, f->offset, width);
     }
@@ -1377,7 +1444,7 @@ VObject* UpdateGuestWindowConfiguration(VMState& state, int32_t width, int32_t h
     }
   }
   bool cfg_ok = true;
-  Value cfg_value = ResGetConfiguration(state, g_context_resources, nullptr, 0, &cfg_ok);
+  Value cfg_value = ResGetConfiguration(state, res, nullptr, 0, &cfg_ok);
   if (!cfg_ok || cfg_value.ref == nullptr) {
     state.ClearException();
     return nullptr;
@@ -1605,7 +1672,7 @@ Value VmAssetsOpen(VMState& state, VObject* self, const Value* args, size_t n, b
   Value r{};
   if (n < 1 || args[0].ref == nullptr) return r;
   const ResourceSeam* seam = GetResourceSeam();
-  std::string apk = ResApkPath(g_context_resources);
+  std::string apk = ResApkPath(CtxResourcesSnapshot());
   if (seam == nullptr || seam->open_asset_file == nullptr || apk.empty()) return r;
   std::string name = Mutf8Arg(args[0]);
   std::vector<uint8_t> bytes;
@@ -1788,8 +1855,9 @@ Value VectorDrawableMutateSelf(VMState& state, VObject* self, const Value* args,
 
 // ---- Drawable 资源登记（桥接快照按 ImageView.mDrawable 反查 resId）----
 namespace {
-thread_local std::mutex g_drawable_res_mu;
-thread_local std::map<ObjHeader*, uint32_t> g_drawable_res;
+// 进程级共享侧表 + 进程级锁（此前 thread_local 锁在多 Carrier 下形同虚设）。
+std::mutex g_drawable_res_mu;
+std::map<ObjHeader*, uint32_t> g_drawable_res;
 
 void RegisterDrawableOne(VMState& state, ObjHeader* o, uint32_t res_id) {
   if (o == nullptr) return;
@@ -2001,7 +2069,7 @@ Value CtxGetColor(VMState& state, VObject* self, const Value* args, size_t n, bo
     *ok = false;
     return r;
   }
-  VObject* res = g_context_resources;
+  VObject* res = CtxResourcesSnapshot();
   std::string apk;
   if (res != nullptr) {
     VField* f = FindInstanceField(res->klass, "mApkPath");

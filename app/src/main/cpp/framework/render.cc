@@ -1,3 +1,7 @@
+// 【GMP 多 Carrier】本文件的会话/运行期全局量已随 framework 族一并改为进程级
+// 共享（假定同一进程同一时刻只有一个活跃 VM 会话，AppProcessManager 只有单个
+// active_id_）；但本文件内的 tl_buf 仍保留 thread_local——它是纯粹的每线程
+// 暂存缓冲（字符展开用），不承载会话态，改为共享反而引入不必要的争用。
 // guest 渲染管线实现（M4.2，docs 10 章 19.4/19.6；自绘渲染轨已退役）：
 //   measure -> layout -> draw -> 缝A draw 命令流（bridge::DrawSink 协议记录，
 //   display list 的收敛形态；不再产出像素 FrameBuffer，8x8 字体光栅化下线）。
@@ -2164,6 +2168,7 @@ Value CanvasDrawText6(VMState& state, VObject* self, const Value* args, size_t n
     if (end > arr->length) end = arr->length;
     if (end < start) end = start;
     // M1 统一 8 字节/元素：char[] 每元素 8 字节槽（低 2 字节载值）——展开为紧密缓冲。
+    // 每线程暂存缓冲（非会话态）：保留 thread_local。
     static thread_local std::vector<uint16_t> tl_buf;
     tl_buf.clear();
     for (int32_t i = start; i < end; i++) {
@@ -3208,7 +3213,7 @@ void LogTraversalFailure(VMState& state, const char* stage) {
   }
   __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "traversal %s failed: %s: %s", stage,
                       desc.c_str(), msg.c_str());
-  const auto& bt = state.last_throw_backtrace;
+  const auto& bt = state.last_throw_backtrace.get();
   for (size_t i = 0; i < bt.size() && i < 16; i++) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "  at %s", bt[i].c_str());
   }

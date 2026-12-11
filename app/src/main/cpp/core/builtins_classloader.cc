@@ -1,10 +1,16 @@
 // ClassLoader/DexFile 双亲委派面 + ClassLoader 资源面（ServiceLoader/URL）。
 // 纯移动自 core/builtins.cc（零行为变更；注册/绑定仍在 registrar）。
+//
+// 【GMP 多 Carrier】内存 dex 的位置名计数器（g_mem_loc / g_dexfile_loc）已由
+// thread_local 改为进程级共享 + 原子自增：假定同一进程同一时刻只有一个活跃
+// VM 会话（AppProcessManager 只有单个 active_id_），多 Carrier 下位置名不重名
+// （原先各线程各自从 1 开始会撞名）；单线程下计数与原实现完全一致。
 
 #include "core/builtins.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -246,6 +252,12 @@ void DumpDexBytes(const std::vector<std::vector<uint8_t>>& bytes, const char* ta
 }
 }  // namespace
 
+namespace {
+// 内存 dex 位置名计数器（进程级共享 + 原子自增；单线程下与原计数一致）。
+std::atomic<uint64_t> g_mem_loc = 0;
+std::atomic<uint64_t> g_dexfile_loc = 0;
+}  // namespace
+
 // InMemoryDexClassLoader 构造（ByteBuffer/byte[]/byte[][] → dex 字节）
 Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   ClassLinker* linker = state.linker;
@@ -261,7 +273,6 @@ Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
   classpath::LoaderState* parent =
       parent_obj != nullptr ? reg.LookupOrCreate(parent_obj, reg.boot()) : reg.boot();
   classpath::LoaderState* st = reg.CreateLoader(parent, "");
-  static thread_local uint64_t g_mem_loc = 0;
   std::string loc = "<memory:" + std::to_string(++g_mem_loc) + ">";
   DumpDexBytes(bytes, "imcl");
   uint64_t cookie = reg.OpenDexSet(loc, std::move(bytes), &err);
@@ -315,8 +326,7 @@ Value DexOpenNativeBytes(VMState& state, VObject* self, const Value* args, size_
     *ok = false;
     return Value{};
   }
-  static thread_local uint64_t g_mem_loc = 0;
-  return OpenDexCommon(state, std::move(bytes), "<dexfile:" + std::to_string(++g_mem_loc) + ">", ok);
+  return OpenDexCommon(state, std::move(bytes), "<dexfile:" + std::to_string(++g_dexfile_loc) + ">", ok);
 }
 
 // dalvik/system/DexFile.defineClassNative(name, loader, cookie, dexFile)（28.2）

@@ -5,6 +5,12 @@
 //   builtins_reflect.cc / builtins_io.cc / builtins_ref.cc / builtins_exceptions.cc
 //   builtins_classloader.cc
 // 跨 TU 共享面（助手/内建 intrinsic）声明见 core/builtins_api/common.h。
+//
+// 【GMP 多 Carrier】本文件内的运行时全局量（LibraryLoader / MessagePump 钩子、
+// OOM 预留侧表）已由 thread_local 改为进程级共享：假定同一进程同一时刻只有
+// 一个活跃 VM 会话（AppProcessManager 只有单个 active_id_），各 Carrier 线程
+// 共用同一份钩子与预留表。写点加锁；读点（builtins_system.cc 读 loader、
+// builtins_thread.cc 读 pump）不在本次改造范围内，钩子只在会话初始化期装配。
 
 #include "core/builtins.h"
 
@@ -335,10 +341,13 @@ std::vector<std::string> SplitPathList(const std::string& s) {
 // 零壳适配：按 Android 语义建面（不识别壳、不特判、不伪造返回值）。
 
 // ---- LibraryLoader（builtins.h；System.loadLibrary 语义落点，docs 07 章 16.2）----
-thread_local LibraryLoader g_library_loader = nullptr;
+LibraryLoader g_library_loader = nullptr;
 
 // ---- MessagePump（builtins.h；M4.3 Thread.sleep 泵点，docs 14.10 投影）----
-thread_local MessagePump g_message_pump = nullptr;
+MessagePump g_message_pump = nullptr;
+
+// 钩子写入锁（写入只在会话初始化期发生；跨 TU 读取点见各消费文件）。
+std::mutex g_builtins_hooks_mu;
 
 // 8 字节全零 Value（注意：`Value{}` 花括号聚合初始化只清首成员 i，
 // 高 4 字节不确定——static 存储等全宽清零必须用本辅助，JLS 默认值语义）。
@@ -350,9 +359,22 @@ Value ZeroValue() {
 }
 
 }  // namespace
-void SetLibraryLoader(LibraryLoader loader) { g_library_loader = loader; }
-LibraryLoader GetLibraryLoader() { return g_library_loader; }
-void SetMessagePump(MessagePump pump) { g_message_pump = pump; }
+void SetLibraryLoader(LibraryLoader loader) {
+  std::lock_guard<std::mutex> lock(g_builtins_hooks_mu);
+  g_library_loader = loader;
+}
+LibraryLoader GetLibraryLoader() {
+  std::lock_guard<std::mutex> lock(g_builtins_hooks_mu);
+  return g_library_loader;
+}
+void SetMessagePump(MessagePump pump) {
+  std::lock_guard<std::mutex> lock(g_builtins_hooks_mu);
+  g_message_pump = pump;
+}
+MessagePump GetMessagePump() {
+  std::lock_guard<std::mutex> lock(g_builtins_hooks_mu);
+  return g_message_pump;
+}
 
 // ---- 分配失败终点 OOM 类语义（docs 12 章 22.10 AllocateInternalWithGc）----
 // 重试链（Heap::Alloc 失败→GC→重试，kMaxGcAttempts=5）耗尽后抛真
@@ -361,7 +383,16 @@ void SetMessagePump(MessagePump pump) { g_message_pump = pump; }
 // 堆未满时预建 + Heap::Pin 钉住根，gc.cc 标记恒保活）。
 namespace {
 
-thread_local std::unordered_map<VMState*, ObjHeader*> g_oom_reserves;
+// 缓存按 VMState* 索引（进程级共享；锁 = g_oom_reserves_mu），但 VMState 常在
+// 栈上重建（runtime_contract 每次调用、测试装置逐个创建）：旧实例销毁后新实例
+// 会落在同一地址，只比指针会把上一个（已销毁）堆的预留单例当成有效值——抛出去
+// 就是悬垂指针。带上堆实例代号校验归属：代号永不复用，堆换了即重建。
+struct OomReserve {
+  uint64_t heap_id = 0;
+  ObjHeader* ex = nullptr;
+};
+std::mutex g_oom_reserves_mu;
+std::unordered_map<VMState*, OomReserve> g_oom_reserves;
 
 // detailMessage 沿继承链字段写（同 exception.cc SetDetailMessage 语义；
 // 堆耗尽时字符串建不了——保留旧文案）。
@@ -390,14 +421,23 @@ void SetOomDetail(VMState& state, ObjHeader* ex, std::string_view msg) {
 }  // namespace
 
 ObjHeader* EnsureOomReserve(VMState& state) {
-  auto it = g_oom_reserves.find(&state);
-  if (it != g_oom_reserves.end() && it->second != nullptr) return it->second;
+  {
+    std::lock_guard<std::mutex> lk(g_oom_reserves_mu);
+    auto it = g_oom_reserves.find(&state);
+    if (it != g_oom_reserves.end() && it->second.ex != nullptr) {
+      if (state.heap != nullptr && it->second.heap_id == state.heap->id()) return it->second.ex;
+      g_oom_reserves.erase(it);  // 陈旧：堆已销毁 / VMState 地址复用——重建
+    }
+  }
   if (state.linker == nullptr || state.heap == nullptr) return nullptr;
   VClass* k = state.linker->FindClass("Ljava/lang/OutOfMemoryError;");
   if (k == nullptr) return nullptr;
   ObjHeader* ex = reinterpret_cast<ObjHeader*>(state.linker->AllocObject(k));
   if (ex == nullptr) return nullptr;
-  g_oom_reserves[&state] = ex;
+  {
+    std::lock_guard<std::mutex> lk(g_oom_reserves_mu);
+    g_oom_reserves[&state] = OomReserve{state.heap->id(), ex};
+  }
   state.heap->Pin(ex);  // 钉住根（Sweep 恒保留 + gc.cc 传递闭包标记）
   return ex;
 }

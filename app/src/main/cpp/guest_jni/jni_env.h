@@ -536,6 +536,9 @@ struct JNIEnvExt : _JNIEnv {
   // 共用一张 frame 栈时跨 task 的 Push/Pop 会交错（A 的 native 返回时弹掉 B
   // 的帧 → B 已建句柄成陈旧引用；加固 native 跨 JNI 回调缓存 jobject 的面会
   // 命中）。ART 中 local ref 本就是线程私有，这里按 task 拆分。
+  // 多 Carrier 下各 task 的表由不同 OS 线程并发建/删：映射本身加锁；
+  // 表内容仍只有所属 task 读写（task 同一时刻只在一个 Carrier 上跑）。
+  std::mutex task_locals_mu;
   std::map<void*, std::unique_ptr<LocalRefTable>> task_locals;
   // 当前上下文应使用的 local 表（guest task 上下文取其表，否则 base 表）。
   LocalRefTable& Locals();

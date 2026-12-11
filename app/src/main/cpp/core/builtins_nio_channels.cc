@@ -1,3 +1,7 @@
+// 【GMP 多 Carrier】本文件内的 select 唤醒登记（g_wake_read_by_write /
+// g_wait_task_by_read）已由 thread_local 改为进程级共享：假定同一进程同一时刻
+// 只有一个活跃 VM 会话（AppProcessManager 只有单个 active_id_），各 Carrier
+// 线程共用同一张表。读写由 g_select_mu 保护；wake 会进调度器，故在锁外调用。
 #include "core/builtins.h"
 #include "core/builtins_api/builtins.h"
 #include "core/builtins_api/classloader.h"
@@ -577,8 +581,11 @@ namespace {
 // select 协程化：等待中的 guest task 登记（read fd -> task），wakeup 直醒；
 // 常规就绪变化由切片超时（≤kSelectSliceMs）兜底，避免单 carrier 被 poll 独占。
 constexpr int kSelectSliceMs = 20;
-thread_local std::unordered_map<int, int> g_wake_read_by_write;
-thread_local std::unordered_map<int, void *> g_wait_task_by_read;
+// select 唤醒登记（进程级共享；锁 = g_select_mu）：多 Carrier 下写端与读端
+// 必须看到同一张表（原先按线程分片 = 跨 Carrier 唤醒失效）。
+std::mutex g_select_mu;
+std::unordered_map<int, int> g_wake_read_by_write;
+std::unordered_map<int, void *> g_wait_task_by_read;
 } // namespace
 
 Value ChannelNewWakeupPipe(VMState &state, VObject *self, const Value *args,
@@ -594,7 +601,10 @@ Value ChannelNewWakeupPipe(VMState &state, VObject *self, const Value *args,
   }
   ChannelSetNonBlocking(fds[0], true);
   ChannelSetNonBlocking(fds[1], true);
-  g_wake_read_by_write[fds[1]] = fds[0];
+  {
+    std::lock_guard<std::mutex> lk(g_select_mu);
+    g_wake_read_by_write[fds[1]] = fds[0];
+  }
   VArray *arr = state.linker->AllocArray(state.linker->FindClass("[I"), 2);
   if (arr == nullptr) {
     state.ThrowNew("Ljava/lang/OutOfMemoryError;", "wakeup pipe array");
@@ -620,15 +630,21 @@ Value ChannelWakeupSignal(VMState &state, VObject *self, const Value *args,
     const char b = 1;
     ssize_t rc = ::write(fd, &b, 1);
     (void)rc;
-    // 等待中的 select 直接唤醒（不必等切片超时）
-    auto it = g_wake_read_by_write.find(fd);
-    if (it != g_wake_read_by_write.end()) {
-      auto w = g_wait_task_by_read.find(it->second);
-      const GuestSchedOps *ops = GuestSched();
-      if (w != g_wait_task_by_read.end() && w->second != nullptr &&
-          ops != nullptr) {
-        ops->wake(w->second, kGuestWaitJoin);
+    // 等待中的 select 直接唤醒（不必等切片超时）：表项快照后放锁，
+    // wake 会进调度器——不得持锁调用。
+    void *wait_task = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(g_select_mu);
+      auto it = g_wake_read_by_write.find(fd);
+      if (it != g_wake_read_by_write.end()) {
+        auto w = g_wait_task_by_read.find(it->second);
+        if (w != g_wait_task_by_read.end())
+          wait_task = w->second;
       }
+    }
+    const GuestSchedOps *ops = GuestSched();
+    if (wait_task != nullptr && ops != nullptr) {
+      ops->wake(wait_task, kGuestWaitJoin);
     }
   }
   *ok = true;
@@ -707,13 +723,17 @@ Value ChannelSelect(VMState &state, VObject *self, const Value *args, size_t n,
     const GuestSchedOps *ops = GuestSched();
     if (ops != nullptr) {
       void *me = ops->current_task();
-      if (me != nullptr && wake_fd >= 0)
+      if (me != nullptr && wake_fd >= 0) {
+        std::lock_guard<std::mutex> lk(g_select_mu);
         g_wait_task_by_read[wake_fd] = me;
+      }
       ops->wait(
           kGuestWaitJoin, ops->now_ms() + kSelectSliceMs,
           [](void *) -> bool { return false; }, nullptr);
-      if (me != nullptr && wake_fd >= 0)
+      if (me != nullptr && wake_fd >= 0) {
+        std::lock_guard<std::mutex> lk(g_select_mu);
         g_wait_task_by_read.erase(wake_fd);
+      }
     } else {
       struct timespec ts {};
       ts.tv_sec = 0;

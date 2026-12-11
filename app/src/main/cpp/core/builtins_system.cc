@@ -423,7 +423,7 @@ Value LoadLibraryCommon(VMState& state, const std::string& name, bool* ok) {
   if (IsVmBuiltinNativeFaceLib(name)) {
     return Value{};  // VM 内建面：native 槽已由 BindWellKnownNatives 登记
   }
-  LibraryLoader loader = g_library_loader;
+  LibraryLoader loader = GetLibraryLoader();  // 带锁读（进程级共享钩子）
   std::string error;
   bool loaded = loader != nullptr && loader(name, &error);
 #if defined(__ANDROID__)

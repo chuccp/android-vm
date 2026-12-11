@@ -3,11 +3,19 @@
 // 与 AOSP 的差异（单窗口 VM 口径）：Dialog 不是 WindowManager 真实子窗口，
 // 而是「以会话内容根为逻辑屏幕」的叠加窗口根；布局由 VM 直接执行
 // measure/layout，快照携带 kPropWindowDim 表达 dim，宿主 UI 桥负责物化叠加层。
+//
+// 【GMP 多 Carrier】窗口登记表（Registry）与宿主视图尺寸（g_host_*）、探针
+// 弹层（g_probe_dialog）已由 thread_local 改为进程级共享：假定同一进程同一
+// 时刻只有一个活跃 VM 会话（AppProcessManager 只有单个 active_id_），各
+// Carrier 线程共用同一份弹层登记。登记表用 g_dialog_mu 保护，宿主视图态用
+// g_ctx_state_mutex 保护（声明见 core/framework_api/misc.h）；锁内不调用会
+// 回调 guest/GC 的函数——布局与 GC 标记都在快照上做。
 #include "core/framework_dialog.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -59,14 +67,18 @@ struct DialogEntry {
   uint32_t token = 0;
 };
 
+// 窗口登记表（进程级共享；锁 = g_dialog_mu）。
+std::mutex g_dialog_mu;
+
 std::vector<DialogEntry>& Registry() {
-  static thread_local std::vector<DialogEntry> registry;
+  static std::vector<DialogEntry> registry;
   return registry;
 }
 
-thread_local VObject* g_host_content = nullptr;
-thread_local int32_t g_host_width = 720;
-thread_local int32_t g_host_height = 1280;
+// 宿主视图态（进程级共享；锁 = g_ctx_state_mutex）。
+VObject* g_host_content = nullptr;
+int32_t g_host_width = 720;
+int32_t g_host_height = 1280;
 
 int32_t FieldI(VObject* o, const char* name, int32_t fallback) {
   if (o == nullptr || o->klass == nullptr) return fallback;
@@ -80,19 +92,33 @@ int32_t MakeSpec(int32_t size, int32_t mode) {
 }
 
 int32_t DialogHostWidth() {
-  if (g_host_content != nullptr && g_host_content->klass != nullptr) {
-    int32_t w = FieldI(g_host_content, "mRight", 0) - FieldI(g_host_content, "mLeft", 0);
+  VObject* content = nullptr;
+  int32_t width = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    content = g_host_content;
+    width = g_host_width;
+  }
+  if (content != nullptr && content->klass != nullptr) {
+    int32_t w = FieldI(content, "mRight", 0) - FieldI(content, "mLeft", 0);
     if (w > 0) return w;
   }
-  return g_host_width > 0 ? g_host_width : 720;
+  return width > 0 ? width : 720;
 }
 
 int32_t DialogHostHeight() {
-  if (g_host_content != nullptr && g_host_content->klass != nullptr) {
-    int32_t h = FieldI(g_host_content, "mBottom", 0) - FieldI(g_host_content, "mTop", 0);
+  VObject* content = nullptr;
+  int32_t height = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    content = g_host_content;
+    height = g_host_height;
+  }
+  if (content != nullptr && content->klass != nullptr) {
+    int32_t h = FieldI(content, "mBottom", 0) - FieldI(content, "mTop", 0);
     if (h > 0) return h;
   }
-  return g_host_height > 0 ? g_host_height : 1280;
+  return height > 0 ? height : 1280;
 }
 
 void Diag(const char* what, const std::string& detail) {
@@ -108,18 +134,23 @@ void Diag(const char* what, const std::string& detail) {
 // WindowManager 持有；本 VM 由该表持有），不登记会被 GC 回收。
 void MarkDialogRoots(void* ctx, dexvm::gc::ExternalMarkFn mark, void* mark_ctx) {
   (void)ctx;
-  for (auto& e : Registry()) {
+  // 快照后标记：锁内不得调用 GC 回调（避免与登记路径互锁）。
+  std::vector<DialogEntry> snapshot;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    snapshot = Registry();
+  }
+  for (auto& e : snapshot) {
     if (e.dialog != nullptr) mark(mark_ctx, e.dialog);
     if (e.content != nullptr) mark(mark_ctx, e.content);
   }
 }
 
 void EnsureDialogRootsRegistered() {
-  static thread_local bool registered = false;
-  if (!registered) {
-    registered = true;
+  static std::once_flag once;
+  std::call_once(once, []() {
     dexvm::gc::AddExternalRootVisitor(&MarkDialogRoots, nullptr);
-  }
+  });
 }
 
 // 单个窗口的 measure/layout（Window 宽高意图 -> spec；默认居中）。
@@ -211,6 +242,7 @@ void LayoutOne(VMState& state, DialogEntry& e) {
 }  // namespace
 
 void SetDialogHostView(VObject* content, int32_t width, int32_t height) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_host_content = content;
   if (width > 0) g_host_width = width;
   if (height > 0) g_host_height = height;
@@ -238,18 +270,27 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
   if (entry.dim < 0.0f) entry.dim = 0.0f;
   if (entry.dim > 0.9f) entry.dim = 0.9f;
 
-  auto& reg = Registry();
-  bool replaced = false;
-  for (auto& e : reg) {
-    if (e.dialog == dialog || e.content == content) {
-      e = entry;
-      replaced = true;
-      break;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    auto& reg = Registry();
+    bool replaced = false;
+    for (auto& e : reg) {
+      if (e.dialog == dialog || e.content == content) {
+        e = entry;
+        replaced = true;
+        break;
+      }
     }
+    if (!replaced) reg.push_back(entry);
   }
-  if (!replaced) reg.push_back(entry);
   EnsureDialogRootsRegistered();
-  for (auto& e : reg) {
+  // 布局在锁外做（LayoutOne 会回调 guest 代码）。
+  std::vector<DialogEntry> snapshot;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    snapshot = Registry();
+  }
+  for (auto& e : snapshot) {
     if (e.dialog == dialog) {
       LayoutOne(state, e);
       break;
@@ -266,21 +307,30 @@ Value VmDialogDismiss(VMState& state, VObject* self, const Value* args, size_t n
   *ok = true;
   if (n < 1 || args[0].ref == nullptr) return Value{};
   VObject* dialog = reinterpret_cast<VObject*>(args[0].ref);
-  auto& reg = Registry();
-  for (auto it = reg.begin(); it != reg.end(); ++it) {
-    if (it->dialog == dialog) {
-      reg.erase(it);
-      RequestGuestLayout(state);
-      break;
+  bool removed = false;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    auto& reg = Registry();
+    for (auto it = reg.begin(); it != reg.end(); ++it) {
+      if (it->dialog == dialog) {
+        reg.erase(it);
+        removed = true;
+        break;
+      }
     }
   }
+  if (removed) RequestGuestLayout(state);
   return Value{};
 }
 
 size_t LayoutDialogWindows(VMState& state) {
-  auto& reg = Registry();
-  for (auto& e : reg) LayoutOne(state, e);
-  return reg.size();
+  std::vector<DialogEntry> snapshot;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    snapshot = Registry();
+  }
+  for (auto& e : snapshot) LayoutOne(state, e);
+  return snapshot.size();
 }
 
 void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x, int32_t y,
@@ -301,19 +351,27 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
   entry.y = y;
   entry.token = token;
 
-  auto& reg = Registry();
-  bool replaced = false;
-  for (auto& e : reg) {
-    if (e.dialog == popup || e.content == content) {
-      e = entry;
-      replaced = true;
-      break;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    auto& reg = Registry();
+    bool replaced = false;
+    for (auto& e : reg) {
+      if (e.dialog == popup || e.content == content) {
+        e = entry;
+        replaced = true;
+        break;
+      }
     }
+    if (!replaced) reg.push_back(entry);
   }
-  if (!replaced) reg.push_back(entry);
   EnsureDialogRootsRegistered();
-  // 用登记后的条目布局（替换位置可能不在表尾）。
-  for (auto& e : reg) {
+  // 用登记后的条目布局（替换位置可能不在表尾）；锁外做（回调 guest 代码）。
+  std::vector<DialogEntry> snapshot;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    snapshot = Registry();
+  }
+  for (auto& e : snapshot) {
     if (e.dialog == popup) {
       LayoutOne(state, e);
       break;
@@ -325,22 +383,33 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
 void DismissPopupWindow(VMState& state, VObject* popup) {
   (void)state;
   if (popup == nullptr) return;
-  auto& reg = Registry();
-  for (auto it = reg.begin(); it != reg.end(); ++it) {
-    if (it->dialog == popup) {
-      reg.erase(it);
-      Diag("dismiss popup", "content=" + std::to_string(reinterpret_cast<uintptr_t>(popup)));
-      RequestGuestLayout(state);
-      break;
+  bool removed = false;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    auto& reg = Registry();
+    for (auto it = reg.begin(); it != reg.end(); ++it) {
+      if (it->dialog == popup) {
+        reg.erase(it);
+        removed = true;
+        break;
+      }
     }
+  }
+  if (removed) {
+    Diag("dismiss popup", "content=" + std::to_string(reinterpret_cast<uintptr_t>(popup)));
+    RequestGuestLayout(state);
   }
 }
 
 size_t CollectDialogWindows(DialogWindowInfo* out, size_t max) {
   if (out == nullptr || max == 0) return 0;
-  auto& reg = Registry();
+  std::vector<DialogEntry> snapshot;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    snapshot = Registry();
+  }
   size_t count = 0;
-  for (auto& e : reg) {
+  for (auto& e : snapshot) {
     if (count >= max) break;
     out[count].content = e.content;
     out[count].dim = e.dim;
@@ -359,7 +428,7 @@ size_t CollectDialogWindows(DialogWindowInfo* out, size_t max) {
 // 两端与 dim 遮罩，避免只能等 app 恰好走到某个弹框路径。
 namespace {
 
-thread_local VObject* g_probe_dialog = nullptr;
+VObject* g_probe_dialog = nullptr;  // 进程级共享；锁 = g_ctx_state_mutex
 
 void ProbeClearException(VMState& state) {
   if (state.HasPendingException()) state.ClearException();
@@ -396,7 +465,11 @@ VObject* MakeProbeView(VMState& state, const char* desc, VObject* activity, bool
 }  // namespace
 
 bool DebugDialogProbeShow(VMState& state, VObject* activity) {
-  if (activity == nullptr || state.linker == nullptr || g_probe_dialog != nullptr) return false;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    if (g_probe_dialog != nullptr) return false;
+  }
+  if (activity == nullptr || state.linker == nullptr) return false;
   VObject* dialog = MakeProbeView(state, "Landroid/app/Dialog;", activity, false);
   if (dialog == nullptr) {
     ProbeClearException(state);
@@ -471,7 +544,10 @@ bool DebugDialogProbeShow(VMState& state, VObject* activity) {
     Diag("probe: show failed", state.linker->last_error());
     return false;
   }
-  g_probe_dialog = dialog;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    g_probe_dialog = dialog;
+  }
   Diag("probe: shown", "content=" + std::to_string(reinterpret_cast<uintptr_t>(linear)));
   return true;
 }
@@ -480,7 +556,11 @@ bool DebugDialogProbeShow(VMState& state, VObject* activity) {
 // androidx.appcompat.app.h 家族；该路径经 AppCompatDelegate/AlertController
 // installContent（Window.setContentView(int)）落内容树，最贴近 app 行为。
 bool DebugDialogProbeShowAppCompat(VMState& state, VObject* activity) {
-  if (activity == nullptr || state.linker == nullptr || g_probe_dialog != nullptr) return false;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    if (g_probe_dialog != nullptr) return false;
+  }
+  if (activity == nullptr || state.linker == nullptr) return false;
   VObject* dialog = MakeProbeView(state, "Landroidx/appcompat/app/d;", activity, false);
   if (dialog == nullptr) {
     ProbeClearException(state);
@@ -499,16 +579,27 @@ bool DebugDialogProbeShowAppCompat(VMState& state, VObject* activity) {
     Diag("probe appcompat: show failed", state.linker->last_error());
     return false;
   }
-  g_probe_dialog = dialog;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    g_probe_dialog = dialog;
+  }
   Diag("probe appcompat: shown", "");
   return true;
 }
 
 void DebugDialogProbeDismiss(VMState& state) {
-  if (g_probe_dialog == nullptr) return;
-  ProbeCall(state, g_probe_dialog, "dismiss", {}, "V", nullptr, 0);
+  VObject* dialog = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    dialog = g_probe_dialog;
+  }
+  if (dialog == nullptr) return;
+  ProbeCall(state, dialog, "dismiss", {}, "V", nullptr, 0);
   ProbeClearException(state);
-  g_probe_dialog = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    g_probe_dialog = nullptr;
+  }
   Diag("probe: dismissed", "");
 }
 

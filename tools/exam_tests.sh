@@ -8,6 +8,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_exam_tests"
 
@@ -40,7 +41,7 @@ fi
 echo "==== compile exam_smoke ===="
 mkdir -p "$OUT"
 mkdir -p "$CPP/tests/out"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -DDEXVM_SESSION_IO \
   -I "$CPP" \
   "$CPP"/core/*.cc \

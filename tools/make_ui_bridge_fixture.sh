@@ -8,15 +8,13 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$REPO_ROOT/tools/host_env.sh"
 SRC_DIR="$REPO_ROOT/tests/ui-bridge-src"
 OUT_DIR="$REPO_ROOT/app/src/main/cpp/tests/out"
 CLASSES_DIR="$OUT_DIR/ui-bridge-classes"
 D8_DIR="$OUT_DIR/ui-bridge-d8-tmp"
 DEX_OUT="$OUT_DIR/ui_bridge_fixture.dex"
 
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
 
 if [[ ! -x "$JAVAC" ]]; then
   echo "make_ui_bridge_fixture: javac not found: $JAVAC" >&2

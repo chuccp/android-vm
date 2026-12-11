@@ -10,16 +10,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_jni_shell_tests"
 FIXTURE_OUT="$CPP/tests/out"
 REAL_SO="${1:-}"
 
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-JAVA_HOME_DIR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
-NDK_INCLUDE="/Users/cao/Library/Android/sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"
 
 if [[ ! -x "$JAVAC" ]]; then
   echo "jni_shell_tests: javac not found: $JAVAC" >&2
@@ -91,12 +87,12 @@ echo "wrote $FIXTURE_OUT/jni_shell.dex"
 
 # 3. 测试 .so ×2（payload 跨库依赖 + fixture 壳形态）
 echo "==== build shell native .so ===="
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -shared -fPIC \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -shared -fPIC \
   -install_name @loader_path/libshell_payload.so \
   -I "$JNI_STAGE" \
   "$CPP/tests/jni_shell-src/shell_payload.cpp" \
   -o "$OUT/libshell_payload.so"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -shared -fPIC \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -shared -fPIC \
   -I "$JNI_STAGE" \
   "$CPP/tests/jni_shell-src/shell_fixture.cpp" \
   "$OUT/libshell_payload.so" \
@@ -106,7 +102,7 @@ echo "built $OUT/libshell_fixture.so (+ libshell_payload.so)"
 
 # 4. 编译 harness（core VM + jni + session）
 echo "==== compile jni_shell_smoke ===="
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "$CPP"/core/*.cc \

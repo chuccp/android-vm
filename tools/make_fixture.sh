@@ -7,16 +7,13 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$REPO_ROOT/tools/host_env.sh"
 CPP_ROOT="$REPO_ROOT/app/src/main/cpp"
 SRC_DIR="$CPP_ROOT/tests/fixture-src"
 OUT_DIR="$CPP_ROOT/tests/out"
 CLASSES_DIR="$OUT_DIR/classes"
 D8_DIR="$OUT_DIR/d8-tmp"
 
-JAVAC="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-JAVA_HOME_DIR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-D8="/Users/cao/Library/Android/sdk/build-tools/36.0.0/d8"
-ANDROID_JAR="/Users/cao/Library/Android/sdk/platforms/android-35/android.jar"
 
 if [[ ! -x "$JAVAC" ]]; then
   echo "make_fixture: javac not found: $JAVAC" >&2

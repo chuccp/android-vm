@@ -2518,9 +2518,9 @@ void JavaVMExt::Detach(JNIEnvExt* env) {
 void InitJavaVMExt(JavaVMExt* vm) { vm->functions = &kVmTable; }
 
 namespace {
-// 会话线程上的 Env（guest task 结束钩子回收其 per-task local 表用；carrier
-// 与任务运行在同一 OS 线程）。
-thread_local JNIEnvExt* g_tls_env = nullptr;
+// 会话 Env（guest task 结束钩子回收其 per-task local 表用）。多 Carrier 下任务
+// 可能在任意 Carrier 线程上结束，故不能再 thread_local。
+std::atomic<JNIEnvExt*> g_session_env{nullptr};
 }  // namespace
 
 void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, VMState* state) {
@@ -2528,7 +2528,7 @@ void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, VMState* state) {
   env->vmstate = state;
   env->vm = vm;
   if (vm != nullptr) vm->Attach(env);
-  g_tls_env = env;
+  g_session_env.store(env, std::memory_order_release);
   runtime::SetGuestTaskCompletion(&ReleaseTaskLocalRefs);
   RegisterEnvForState(state, env);  // 解释器 VMState -> JNIEnvExt 映射
   if (state != nullptr) {
@@ -2541,6 +2541,7 @@ LocalRefTable& JNIEnvExt::Locals() {
   const dexvm::runtime::GuestSchedOps* ops = dexvm::runtime::GuestSched();
   void* task = (ops != nullptr && ops->current_task != nullptr) ? ops->current_task() : nullptr;
   if (task == nullptr) return locals;
+  std::lock_guard<std::mutex> lock(task_locals_mu);
   auto it = task_locals.find(task);
   if (it == task_locals.end()) {
     it = task_locals.emplace(task, std::make_unique<LocalRefTable>()).first;
@@ -2549,7 +2550,10 @@ LocalRefTable& JNIEnvExt::Locals() {
 }
 
 void ReleaseTaskLocalRefs(void* task) {
-  if (g_tls_env != nullptr) g_tls_env->task_locals.erase(task);
+  JNIEnvExt* env = g_session_env.load(std::memory_order_acquire);
+  if (env == nullptr) return;
+  std::lock_guard<std::mutex> lock(env->task_locals_mu);
+  env->task_locals.erase(task);
 }
 
 jobject EncodeJObject(JNIEnvExt* env, ObjHeader* obj) { return EncodeObj(env, obj); }

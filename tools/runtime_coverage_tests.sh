@@ -10,6 +10,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 MANIFEST="$CPP/core/builtin_classes.def"
@@ -27,7 +28,7 @@ fi
 # ---- 1. 内建注册集 == 派生集（builtin_classes.def）----
 echo "==== builtin manifest consistency (registered == derived) ===="
 mkdir -p "$OUT"
-xcrun clang++ -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/memory/heap.cc" \

@@ -1,3 +1,7 @@
+// 【GMP 多 Carrier】本文件内的代理分发表（g_proxy_dispatch / g_proxy_defined）
+// 已由 thread_local 改为进程级共享：假定同一进程同一时刻只有一个活跃 VM 会话
+// （AppProcessManager 只有单个 active_id_），各 Carrier 线程共用同一份合成
+// 代理类登记。读写由 g_proxy_mu 保护；锁内不调用会回调 VM 的函数。
 #include "core/builtins.h"
 #include "core/builtins_api/builtins.h"
 #include "core/builtins_api/common.h"
@@ -45,13 +49,17 @@ struct ProxyDispatchTarget {
   VMethod *iface_method = nullptr;
 };
 namespace {
-thread_local std::vector<ProxyDispatchTarget>
+// 代理分发表（进程级共享；锁 = g_proxy_mu）：多 Carrier 下各线程共用同一份
+// 合成代理类登记（原先按线程分片 = 非主 Carrier 查不到已定义代理类）。
+std::mutex g_proxy_mu;
+std::vector<ProxyDispatchTarget>
     g_proxy_dispatch[kProxyDispatchSlots];
-thread_local std::vector<std::pair<std::string, VClass *>> g_proxy_defined;
+std::vector<std::pair<std::string, VClass *>> g_proxy_defined;
 
 VMethod *ProxyTargetFor(VClass *klass, size_t slot) {
   if (klass == nullptr || slot >= kProxyDispatchSlots)
     return nullptr;
+  std::lock_guard<std::mutex> lk(g_proxy_mu);
   for (const auto &t : g_proxy_dispatch[slot]) {
     if (t.proxy_klass == klass)
       return t.iface_method;
@@ -241,7 +249,12 @@ Value ProxyDefine0(VMState &state, VObject *self, const Value *args, size_t n,
     direct.push_back(ic);
     key += ic->descriptor + ";";
   }
-  for (const auto &e : g_proxy_defined) {
+  std::vector<std::pair<std::string, VClass *>> defined_snapshot;
+  {
+    std::lock_guard<std::mutex> lk(g_proxy_mu);
+    defined_snapshot = g_proxy_defined;
+  }
+  for (const auto &e : defined_snapshot) {
     if (e.first == key) {
       r.ref = e.second;
       *ok = true;
@@ -354,7 +367,10 @@ Value ProxyDefine0(VMState &state, VObject *self, const Value *args, size_t n,
     m.jni_native_fn = nullptr;
     m.native_fn = ToIntrinsicSlot(kProxyTrampolines[i]);
     k->virtual_methods.push_back(m);
-    g_proxy_dispatch[i].push_back({k, methods[i]});
+    {
+      std::lock_guard<std::mutex> lk(g_proxy_mu);
+      g_proxy_dispatch[i].push_back({k, methods[i]});
+    }
   }
   {
     VMethod init;
@@ -368,7 +384,10 @@ Value ProxyDefine0(VMState &state, VObject *self, const Value *args, size_t n,
     k->direct_methods.push_back(init);
   }
   state.linker->RegisterBuiltinClass(k);
-  g_proxy_defined.push_back({key, k});
+  {
+    std::lock_guard<std::mutex> lk(g_proxy_mu);
+    g_proxy_defined.push_back({key, k});
+  }
   r.ref = k;
   *ok = true;
   return r;
@@ -383,7 +402,12 @@ Value ProxyIsProxy0(VMState &state, VObject *self, const Value *args, size_t n,
                   ? reinterpret_cast<VClass *>(args[0].ref)
                   : nullptr;
   Value r{};
-  for (const auto &e : g_proxy_defined) {
+  std::vector<std::pair<std::string, VClass *>> defined_snapshot;
+  {
+    std::lock_guard<std::mutex> lk(g_proxy_mu);
+    defined_snapshot = g_proxy_defined;
+  }
+  for (const auto &e : defined_snapshot) {
     if (e.second == k) {
       r.i = 1;
       *ok = true;
