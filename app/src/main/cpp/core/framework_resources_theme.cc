@@ -2,6 +2,7 @@
 
 #include "core/framework_app_common.h"
 #include "core/framework_dialog.h"
+#include "core/guest_metrics.h"
 
 // 【GMP 多 Carrier】本文件内的会话上下文与运行期注册表（Resources/Assets 单例、
 // 资源缝函数表、按 APK 的资源表缓存、PMS provider 注册表、主题 resId、drawable
@@ -1323,15 +1324,18 @@ bool LookupDimPx(const std::string& apk, uint32_t res_id, float* out, std::strin
   switch (t) {
     case 0x05: {  // TYPE_DIMENSION
       const int unit = static_cast<int>(d & 0xF);
-      float v = complex_to_float(d);
-      // 与 ResDisplayMetrics（density/scaledDensity=2、dpi=320）同口径。
+      const float v = complex_to_float(d);
+      // 与 ResDisplayMetrics 同源（guest 密度跟随宿主 display.*）。
+      const float density = GuestDensity();
+      const float scaled_density = GuestScaledDensity();
+      const float dpi = static_cast<float>(GuestDensityDpi());
       switch (unit) {
-        case 1: *out = v * 2.0f; break;          // dp
-        case 2: *out = v * 2.0f; break;          // sp
-        case 3: *out = v * 320.0f / 72.0f; break;
-        case 4: *out = v * 320.0f; break;
-        case 5: *out = v * 320.0f / 25.4f; break;
-        default: *out = v; break;                // px
+        case 1: *out = v * density; break;         // dp
+        case 2: *out = v * scaled_density; break;  // sp
+        case 3: *out = v * dpi / 72.0f; break;     // pt
+        case 4: *out = v * dpi; break;             // in
+        case 5: *out = v * dpi / 25.4f; break;     // mm
+        default: *out = v; break;                  // px
       }
       return true;
     }
@@ -1392,7 +1396,7 @@ std::string ResApkPath(VObject* res) {
   return s != nullptr ? static_cast<VString*>(s)->ToModifiedUtf8() : "";
 }
 
-// DisplayMetrics 单例（guest 窗口 540x960 / density 2.0：与桥接口径一致）
+// DisplayMetrics 单例（guest 窗口与宿主视口 1:1；密度跟随宿主 display.*）
 VObject* ResDisplayMetrics(VMState& state, VObject* res) {
   VField* f = FindInstanceField(res->klass, "mDisplayMetrics");
   if (f != nullptr) {
@@ -1412,11 +1416,11 @@ VObject* ResDisplayMetrics(VMState& state, VObject* res) {
   };
   seti("widthPixels", GuestWindowWidth());
   seti("heightPixels", GuestWindowHeight());
-  setf("density", 2.0f);
-  seti("densityDpi", 320);
-  setf("scaledDensity", 2.0f);
-  setf("xdpi", 320.0f);
-  setf("ydpi", 320.0f);
+  setf("density", GuestDensity());
+  seti("densityDpi", GuestDensityDpi());
+  setf("scaledDensity", GuestScaledDensity());
+  setf("xdpi", GuestXdpi());
+  setf("ydpi", GuestYdpi());
   if (f != nullptr) SetRefField(res, f->offset, reinterpret_cast<ObjHeader*>(dm));
   return dm;
 }
@@ -1457,11 +1461,14 @@ VObject* UpdateGuestWindowConfiguration(VMState& state, int32_t width, int32_t h
     if (VField* f = FindInstanceField(cfg->klass, name)) SetFField(cfg, f->offset, value);
   };
   set_i("orientation", width >= height ? 2 : 1);
-  set_i("screenWidthDp", width / 2);
-  set_i("screenHeightDp", height / 2);
-  set_i("smallestScreenWidthDp", (width < height ? width : height) / 2);
-  set_i("densityDpi", 320);
-  set_f("density", 2.0f);
+  const float density = GuestDensity();
+  const int32_t dp_width = static_cast<int32_t>(width / density);
+  const int32_t dp_height = static_cast<int32_t>(height / density);
+  set_i("screenWidthDp", dp_width);
+  set_i("screenHeightDp", dp_height);
+  set_i("smallestScreenWidthDp", dp_width < dp_height ? dp_width : dp_height);
+  set_i("densityDpi", GuestDensityDpi());
+  set_f("density", density);
   int32_t seq = 0;
   if (VField* f = FindInstanceField(cfg->klass, "seq")) seq = GetIField(cfg, f->offset);
   set_i("seq", seq + 1);

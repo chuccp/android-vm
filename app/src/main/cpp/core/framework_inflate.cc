@@ -28,6 +28,7 @@
 #include "core/builtins_api/common.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
+#include "core/guest_metrics.h"
 #include "core/framework_api/app.h"
 #include "core/framework_api/view.h"
 #include "core/framework_api/misc.h"
@@ -146,18 +147,22 @@ float ComplexToFloat(uint32_t data) {
 float DimensionToPx(uint32_t data) {
   const int unit = static_cast<int>(data & 0xF);
   const float v = ComplexToFloat(data);
-  // guest DisplayMetrics：density/scaledDensity=2.0、densityDpi=320
-  // （framework_app ResDisplayMetrics 同源），dp/sp 必须折算成 px。
+  // guest DisplayMetrics 密度跟随宿主 display.*（core/guest_metrics.h 单一来源；
+  // framework_app ResDisplayMetrics 同源），dp/sp 必须折算成 px。
+  const float density = GuestDensity();
+  const float scaled_density = GuestScaledDensity();
+  const float dpi = static_cast<float>(GuestDensityDpi());
   switch (unit) {
     case 1:  // dp
+      return v * density;
     case 2:  // sp
-      return v * 2.0f;
+      return v * scaled_density;
     case 3:  // pt
-      return v * 320.0f / 72.0f;
+      return v * dpi / 72.0f;
     case 4:  // in
-      return v * 320.0f;
+      return v * dpi;
     case 5:  // mm
-      return v * 320.0f / 25.4f;
+      return v * dpi / 25.4f;
     default:  // px
       return v;
   }

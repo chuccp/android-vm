@@ -32,8 +32,22 @@ public final class HostServiceSnapshot {
         appendUiMode(context, values);
         appendWindowInsets(values);
         appendLocale(values);
+        appendDisplay(context, values);
         try {
             NativeBridge.nativeSetHostValues(values.toString());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // guest 逻辑密度跟随宿主（core/guest_metrics.h 读 display.*；缺省回退 2.0/320）。
+    private static void appendDisplay(Context context, StringBuilder values) {
+        try {
+            android.util.DisplayMetrics metrics = context.getResources().getDisplayMetrics();
+            values.append("display.density=").append(metrics.density).append('\n');
+            values.append("display.densityDpi=").append(metrics.densityDpi).append('\n');
+            values.append("display.scaledDensity=").append(metrics.scaledDensity).append('\n');
+            values.append("display.xdpi=").append(metrics.xdpi).append('\n');
+            values.append("display.ydpi=").append(metrics.ydpi).append('\n');
         } catch (Throwable ignored) {
         }
     }

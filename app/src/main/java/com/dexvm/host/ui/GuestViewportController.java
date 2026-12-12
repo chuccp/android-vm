@@ -103,16 +103,15 @@ final class GuestViewportController {
 
     private void startAtViewport(ApkEntry entry, String apkPath, String label,
                                  int viewportWidth, int viewportHeight) {
-        if (landscape) {
-            surfaceHost.setWindowSize(1920, 1080);
-        } else {
-            float guestDensity = 2.0f;
-            float hostDensity = activity.getResources().getDisplayMetrics().density;
-            int width = Math.round(viewportWidth * guestDensity / hostDensity);
-            int desiredHeight = Math.round(width * (float) viewportHeight / viewportWidth);
-            int height = Math.max(480, Math.min(desiredHeight, 2000));
-            surfaceHost.setWindowSize(width, height);
-        }
+        // guest 窗口与宿主视口 1:1：guest 密度跟随宿主（HostServiceSnapshot 推 display.*），
+        // 宿主不再对 guest 像素面做二次缩放。视口在 applyOrientation 之后测量，已含朝向。
+        surfaceHost.setWindowSize(GuestSurfaceHost.clampGuestWidth(viewportWidth),
+                GuestSurfaceHost.clampGuestHeight(viewportHeight));
+        android.util.Log.i("DexVmViewDiag", "viewport " + viewportWidth + "x" + viewportHeight
+                + " hostDensity=" + activity.getResources().getDisplayMetrics().density
+                + " hostDpi=" + activity.getResources().getDisplayMetrics().densityDpi
+                + " guestWindow=" + surfaceHost.windowWidth() + "x" + surfaceHost.windowHeight()
+                + " landscape=" + landscape);
         listener.showSplash(entry);
         listener.startSession(apkPath, label);
     }

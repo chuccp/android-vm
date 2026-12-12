@@ -466,9 +466,13 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     const bool editable = IsEditableView(view);
     const bool plugin = IsPluginView(view);
     const bool surface = IsSurfaceView(view);
+    // 宿主真 View 只保留输入（IME）与视频/表面节点；其余节点不再导出为宿主 View 节点
+    // （宿主不挂载、不由宿主控件绘制），改由宿主画布按节点属性自绘。句柄仍随节点下发，
+    // 仅作为宿主侧反射读取文本状态（text/size/color）的来源。
+    const bool keep_host_view = editable || surface || node.surface_external_active;
     node.host_view_id =
         static_cast<uint32_t>(IntProp(view, kPropHostViewHandle, 0));
-    node.kind = node.host_view_id != 0 ? SceneNodeKind::kHostView
+    node.kind = keep_host_view && node.host_view_id != 0 ? SceneNodeKind::kHostView
                 : editable ? SceneNodeKind::kEditable
                 : plugin ? SceneNodeKind::kPlugin
                 : node.surface_external_active ? SceneNodeKind::kSurface

@@ -11,6 +11,7 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
+import android.util.Log;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -34,6 +35,10 @@ public final class SceneDrawCommandDrawable extends Drawable {
     private static final int OP_DRAW_ROUND_RECT = 14;
     private static final int OP_SAVE_LAYER_ALPHA = 15;
     private static final int OP_CLIP_PATH = 16;
+
+    private static final int[] OP_COUNTS = new int[32];
+    private static int opTotal;
+    private static int textSamples;
 
     private final List<Command> commands;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -109,6 +114,14 @@ public final class SceneDrawCommandDrawable extends Drawable {
         State state = new State();
         List<State> stack = new ArrayList<>();
         for (Command command : commands) {
+            if (command.op >= 0 && command.op < OP_COUNTS.length) OP_COUNTS[command.op]++;
+            if (++opTotal % 2000 == 0) {
+                StringBuilder summary = new StringBuilder("op-summary total=" + opTotal);
+                for (int op = 0; op < OP_COUNTS.length; op++) {
+                    if (OP_COUNTS[op] != 0) summary.append(' ').append(op).append('=').append(OP_COUNTS[op]);
+                }
+                Log.i("DexVmViewDiag", summary.toString());
+            }
             switch (command.op) {
                 case OP_SAVE:
                 case OP_SAVE_LAYER_ALPHA:
@@ -162,6 +175,9 @@ public final class SceneDrawCommandDrawable extends Drawable {
                     drawRoundRect(canvas, state, command);
                     break;
                 default:
+                    if (OP_COUNTS[Math.min(command.op, 31)] < 3) {
+                        Log.w("DexVmViewDiag", "op IGNORED op=" + command.op);
+                    }
                     break;
             }
         }
@@ -214,6 +230,12 @@ public final class SceneDrawCommandDrawable extends Drawable {
                 Math.min(command.i[2], aligns.length - 1))]);
         paint.setLetterSpacing(command.i[3] / 4096f);
         applyColor(command.color);
+        if (textSamples++ < 40) {
+            Log.i("DexVmViewDiag", "drawText len=" + command.text.length()
+                    + " size=" + command.f[0]
+                    + " hostWidth=" + paint.measureText(command.text)
+                    + " typeface=default");
+        }
         canvas.drawText(command.text, command.i[0], command.i[1], paint);
         canvas.restore();
     }

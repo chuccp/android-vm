@@ -143,6 +143,7 @@ public final class GuestSceneView extends FrameLayout {
         Map<Integer, SceneDecoder.Resource> previousResources = frame == null
                 ? Collections.emptyMap() : frame.resources;
         frame = decoded;
+        enrichHostBackedText();
         renderer.syncResources(previousResources, decoded.resources);
         nodesById.clear();
         children.clear();
@@ -712,6 +713,48 @@ public final class GuestSceneView extends FrameLayout {
         if (popupAnchor != null) popupAnchor.bringToFront();
         if (editor != null && editor.getVisibility() == VISIBLE) editor.bringToFront();
         accessibilityAnchor.bringToFront();
+    }
+
+    // 宿主反射类节点不再挂载宿主 View（scene_protocol keep_host_view）：文本状态经反射
+    // 从宿主对象读取，交给宿主画布自绘（SceneCanvasRenderer）。
+    private void enrichHostBackedText() {
+        if (frame == null) return;
+        for (SceneDecoder.Node node : frame.nodes) {
+            if (node.hostViewId == 0 || node.kind == SceneDecoder.NODE_HOST_VIEW) continue;
+            if (!node.text.isEmpty()) continue;
+            View view = HostUiBridge.hostView(node.hostViewId);
+            if (view == null) continue;
+            if (view instanceof TextView) {
+                TextView text = (TextView) view;
+                CharSequence value = text.getText();
+                if (value == null || value.length() == 0) continue;
+                node.text = value.toString();
+                node.textSize = text.getTextSize();
+                node.textColor = text.getCurrentTextColor();
+                node.textGravity = text.getGravity();
+                node.textStyle = text.getTypeface() != null ? text.getTypeface().getStyle() : 0;
+            } else if (view instanceof android.widget.Toolbar) {
+                CharSequence title = ((android.widget.Toolbar) view).getTitle();
+                if (title == null || title.length() == 0) continue;
+                node.text = title.toString();
+                TextView titleView = firstTextViewChild(view);
+                if (titleView != null) {
+                    node.textSize = titleView.getTextSize();
+                    node.textColor = titleView.getCurrentTextColor();
+                    node.textGravity = titleView.getGravity();
+                }
+            }
+        }
+    }
+
+    private TextView firstTextViewChild(View view) {
+        if (!(view instanceof ViewGroup)) return null;
+        ViewGroup group = (ViewGroup) view;
+        for (int index = 0; index < group.getChildCount(); index++) {
+            View child = group.getChildAt(index);
+            if (child instanceof TextView) return (TextView) child;
+        }
+        return null;
     }
 
     private void syncHostViews() {

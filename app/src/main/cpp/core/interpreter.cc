@@ -41,6 +41,7 @@
 #include "core/exception.h"
 #include "core/interpreter_diagnostics.h"
 #include "core/intrinsic.h"
+#include "core/view_diag.h"
 #include "dex/dex_file.h"
 #include "dex/opcodes.h"
 
@@ -2397,6 +2398,20 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
   // self 语义：实例方法 = args[0].ref（receiver），static = nullptr；args/n 不含 self。
   if (method->native_fn != nullptr) {
     IntrinsicFn fn = AsIntrinsic(method->native_fn);
+#if DEXVM_VIEW_DIAG
+    // 取证：默认返回族（补桩 / 显式空实现）命中统计。首命中逐条记录，
+    // 之后只按阈值打汇总，避免日志淹没。
+    if (IsDefaultReturnIntrinsic(fn)) {
+      const std::string key =
+          (method->declaring != nullptr ? method->declaring->descriptor : std::string("?")) +
+          "#" + method->name + "->" + method->return_type;
+      const uint32_t hits = ViewDiagBump("stub:" + key);
+      if (hits == 1) DEXVM_VIEW_LOG("stub-hit %s", key.c_str());
+      if (hits == 500 || hits % 20000 == 0) {
+        DEXVM_VIEW_LOG("stub-summary distinct=%zu hits=%u", ViewDiagDistinct(), hits);
+      }
+    }
+#endif
     VObject* self = nullptr;
     const Value* params = args;
     size_t n = arg_count;

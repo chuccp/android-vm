@@ -269,7 +269,9 @@ final class SceneCanvasRenderer {
             }
         }
         if (!node.text.isEmpty() && (node.kind == SceneDecoder.NODE_TEXT
-                || node.kind == SceneDecoder.NODE_EDITABLE)) {
+                || node.kind == SceneDecoder.NODE_EDITABLE
+                || node.kind == SceneDecoder.NODE_GROUP
+                || node.kind == SceneDecoder.NODE_DRAW)) {
             if (scene.isEditorBound(node.objectId)) return;
             paint.setStyle(Paint.Style.FILL);
             drawSceneText(canvas, node, width, height);

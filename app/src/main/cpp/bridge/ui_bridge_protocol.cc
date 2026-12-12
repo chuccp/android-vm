@@ -19,8 +19,10 @@
 #include "core/builtins_api/system.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/framework_builtins.h"
+#include "core/guest_view_text.h"
 #include "core/framework_dialog.h"
 #include "core/interpreter.h"
+#include "core/view_diag.h"
 #include "memory/heap.h"
 #include "model/object_access.h"
 #include "classpath/loader_registry.h"
@@ -1198,6 +1200,36 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           pr.value = std::move(v);
           nd.props.push_back(std::move(pr));
         };
+        // 停建宿主 View 的反射 widget：文本状态来自 guest 影子表（先于 guest 字段加入，
+        // scene 侧 FindProp 取首个命中，故影子状态优先）。
+        dexvm::runtime::GuestViewTextSnapshot shadow_text;
+        if (dexvm::runtime::GetGuestViewTextState(view, &shadow_text)) {
+          const bool has_text = shadow_text.has_text || shadow_text.has_title;
+          if (shadow_text.has_text) {
+            add(kPropText, PropValue::String(shadow_text.text));
+          } else if (shadow_text.has_title) {
+            add(kPropText, PropValue::String(shadow_text.title));
+          }
+          if (shadow_text.has_subtitle) {
+            add(kPropSubtitle, PropValue::String(shadow_text.subtitle));
+          }
+          if (has_text) {
+            add(kPropTextSize,
+                PropValue::Float(shadow_text.has_text_size
+                                     ? shadow_text.text_size
+                                     : dexvm::runtime::GuestViewDefaultTextSizePx()));
+            add(kPropTextColor,
+                PropValue::Int(shadow_text.has_text_color ? shadow_text.text_color
+                                                          : 0xFF000000));
+          } else {
+            if (shadow_text.has_text_size) {
+              add(kPropTextSize, PropValue::Float(shadow_text.text_size));
+            }
+            if (shadow_text.has_text_color) {
+              add(kPropTextColor, PropValue::Int(shadow_text.text_color));
+            }
+          }
+        }
         ObjHeader* text_ref = ViewRef(view, "mText");
         if (text_ref != nullptr) {
           add(kPropText, PropValue::String(TextToString(state, text_ref)));
@@ -1636,6 +1668,11 @@ void ResetUiBridgeProtocol() {
 bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_t height,
                     dexvm::render::RenderOutput* output) {
   if (state == nullptr || content_view == nullptr || output == nullptr) return false;
+#if DEXVM_VIEW_DIAG
+  if (dexvm::runtime::ViewDiagBump("export-view-tree") <= 10) {
+    DEXVM_VIEW_LOG("exportViewTree tid=%d w=%d h=%d", static_cast<int>(gettid()), width, height);
+  }
+#endif
   ViewSnapshot snap = BuildSnapshotFromGuest(*state, content_view);
 #if defined(__ANDROID__)
   if (ViewTreeLoggingEnabled()) {

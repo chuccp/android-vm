@@ -62,6 +62,8 @@
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/gc.h"
+#include "core/guest_metrics.h"
+#include "core/guest_view_text.h"
 #include "core/host_view_seams.h"
 #include "contract/host_jni/host_event_bridge_jni.h"
 #include "contract/host_jni/runtime_backend_jni.h"
@@ -2005,6 +2007,694 @@ void ThrowBridgeCallError(dexvm::runtime::VMState& state,
   state.ThrowNew("Ljava/lang/IllegalStateException;", error);
 }
 
+bool ClassNameEndsWith(const std::string& name, const char* suffix) {
+  const size_t suffix_len = std::strlen(suffix);
+  return name.size() >= suffix_len &&
+         name.compare(name.size() - suffix_len, suffix_len, suffix) == 0;
+}
+
+// 只有输入（IME）与视频/表面节点允许创建宿主真 View；其余 View 节点不再创建。
+bool IsHostViewCreationAllowed(const std::string& class_name) {
+  return ClassNameEndsWith(class_name, "EditText") ||
+         ClassNameEndsWith(class_name, "TextInputEditText") ||
+         ClassNameEndsWith(class_name, "AutoCompleteTextView") ||
+         ClassNameEndsWith(class_name, "SurfaceView") ||
+         ClassNameEndsWith(class_name, "TextureView") ||
+         ClassNameEndsWith(class_name, "VideoView");
+}
+
+bool IsGuestViewObject(dexvm::runtime::VObject* object) {
+  if (object == nullptr) return false;
+  for (dexvm::runtime::VClass* cursor = object->klass; cursor != nullptr;
+       cursor = cursor->super_class) {
+    if (cursor->descriptor == "Landroid/view/View;") return true;
+  }
+  return false;
+}
+
+// 反射仍是通用原生类加载设施：非 View 类照旧创建宿主对象。
+bool ShouldCreateHostObject(dexvm::runtime::VObject* self,
+                            const std::string& class_name) {
+  if (!IsGuestViewObject(self)) return true;
+  return IsHostViewCreationAllowed(class_name);
+}
+
+// 无宿主对象时，桥接字段回落 guest 侧槽位，避免抛异常并保留 guest 可见状态。
+bool GuestFieldAccessFallback(dexvm::runtime::VObject* receiver,
+                              dexvm::runtime::VField* field, bool is_get,
+                              dexvm::runtime::Value* value) {
+  if (receiver == nullptr || field == nullptr || value == nullptr) return false;
+  const std::string& type = field->type_descriptor;
+  if (type.empty()) return false;
+  const uint32_t offset = field->offset;
+  const char prefix = type[0];
+  if (is_get) {
+    switch (prefix) {
+      case 'Z':
+      case 'B':
+      case 'C':
+      case 'S':
+      case 'I':
+        value->l = static_cast<int64_t>(
+            dexvm::runtime::object_access::GetIField(receiver, offset));
+        return true;
+      case 'J':
+        value->l = dexvm::runtime::object_access::GetLField(receiver, offset);
+        return true;
+      case 'F':
+        value->l = 0;
+        value->f = dexvm::runtime::object_access::GetFField(receiver, offset);
+        return true;
+      case 'D': {
+        double stored = 0.0;
+        std::memcpy(&stored, receiver->field_data() + offset, sizeof(stored));
+        value->d = stored;
+        return true;
+      }
+      case 'L':
+      case '[':
+        value->ref =
+            dexvm::runtime::object_access::GetRefField(receiver, offset);
+        return true;
+      default:
+        return false;
+    }
+  }
+  switch (prefix) {
+    case 'Z':
+    case 'B':
+    case 'C':
+    case 'S':
+    case 'I':
+      dexvm::runtime::object_access::SetIField(receiver, offset, value->i);
+      return true;
+    case 'J':
+      dexvm::runtime::object_access::SetLField(receiver, offset, value->l);
+      return true;
+    case 'F':
+      dexvm::runtime::object_access::SetFField(receiver, offset, value->f);
+      return true;
+    case 'D':
+      std::memcpy(receiver->field_data() + offset, &value->d, sizeof(double));
+      return true;
+    case 'L':
+    case '[':
+      dexvm::runtime::object_access::SetRefField(receiver, offset, value->ref);
+      return true;
+    default:
+      return false;
+  }
+}
+
+// ---- guest 侧影子文本状态（停建宿主 View 后的文本来源）----
+struct GuestViewTextState {
+  std::u16string text;
+  bool has_text = false;
+  float text_size = 0.0f;
+  bool has_text_size = false;
+  int32_t text_color = 0;
+  bool has_text_color = false;
+  std::u16string title;
+  bool has_title = false;
+  std::u16string subtitle;
+  bool has_subtitle = false;
+};
+
+std::unordered_map<dexvm::runtime::VObject*, GuestViewTextState> g_guest_view_text;
+std::mutex g_guest_view_text_mu;
+
+GuestViewTextState LoadGuestViewText(dexvm::runtime::VObject* view) {
+  GuestViewTextState state;
+  if (view == nullptr) return state;
+  std::lock_guard<std::mutex> lock(g_guest_view_text_mu);
+  auto found = g_guest_view_text.find(view);
+  if (found != g_guest_view_text.end()) state = found->second;
+  return state;
+}
+
+template <typename Mutate>
+void MutateGuestViewText(dexvm::runtime::VObject* view, Mutate&& mutate) {
+  if (view == nullptr) return;
+  std::lock_guard<std::mutex> lock(g_guest_view_text_mu);
+  mutate(g_guest_view_text[view]);
+}
+
+std::string GuestUtf16ToUtf8(const std::u16string& text) {
+  std::string out;
+  out.reserve(text.size());
+  for (size_t i = 0; i < text.size(); ++i) {
+    uint32_t code = text[i];
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.size()) {
+      const uint32_t low = text[i + 1];
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+        ++i;
+      }
+    }
+    if (code < 0x80) {
+      out.push_back(static_cast<char>(code));
+    } else if (code < 0x800) {
+      out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+      out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    } else if (code < 0x10000) {
+      out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+      out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    } else {
+      out.push_back(static_cast<char>(0xF0 | (code >> 18)));
+      out.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    }
+  }
+  return out;
+}
+
+std::u16string GuestCharSequenceToUtf16(dexvm::runtime::VMState& state,
+                                        dexvm::runtime::ObjHeader* ref) {
+  if (ref == nullptr) return {};
+  if (ref->klass != nullptr && ref->klass->descriptor == "Ljava/lang/String;") {
+    auto* text = static_cast<dexvm::runtime::VString*>(ref);
+    return std::u16string(reinterpret_cast<const char16_t*>(text->chars()), static_cast<size_t>(text->length));
+  }
+  // 非 String 的 CharSequence：调 guest toString()，失败按空串处理且不外抛。
+  for (dexvm::runtime::VClass* cursor = ref->klass; cursor != nullptr;
+       cursor = cursor->super_class) {
+    for (auto& candidate : cursor->direct_methods) {
+      if (candidate.name != "toString" || !candidate.param_types.empty() ||
+          candidate.code == nullptr || candidate.IsStatic()) {
+        continue;
+      }
+      dexvm::runtime::ObjHeader* saved = state.pending_exception;
+      state.pending_exception = nullptr;
+      dexvm::runtime::Value receiver{};
+      receiver.ref = ref;
+      dexvm::runtime::Value result{};
+      const bool invoked = dexvm::runtime::InvokeMethod(
+          state, &candidate, &receiver, 1, &result);
+      state.pending_exception = saved;
+      if (invoked && result.ref != nullptr && result.ref->klass != nullptr &&
+          result.ref->klass->descriptor == "Ljava/lang/String;") {
+        auto* text = static_cast<dexvm::runtime::VString*>(result.ref);
+        return std::u16string(reinterpret_cast<const char16_t*>(text->chars()), static_cast<size_t>(text->length));
+      }
+      return {};
+    }
+  }
+  return {};
+}
+
+int32_t GuestViewPadding(dexvm::runtime::VObject* view, const char* name) {
+  if (view == nullptr) return 0;
+  dexvm::runtime::VField* field =
+      dexvm::runtime::object_access::FindInstanceField(view->klass, name);
+  return field == nullptr
+             ? 0
+             : dexvm::runtime::object_access::GetIField(view, field->offset);
+}
+
+void GuestSetMeasuredDimension(dexvm::runtime::VObject* view, int32_t width,
+                               int32_t height) {
+  if (view == nullptr) return;
+  if (dexvm::runtime::VField* field =
+          dexvm::runtime::object_access::FindInstanceField(view->klass,
+                                                           "mMeasuredWidth")) {
+    dexvm::runtime::object_access::SetIField(view, field->offset, width);
+  }
+  if (dexvm::runtime::VField* field =
+          dexvm::runtime::object_access::FindInstanceField(view->klass,
+                                                           "mMeasuredHeight")) {
+    dexvm::runtime::object_access::SetIField(view, field->offset, height);
+  }
+}
+
+int32_t GuestResolveMeasureSpec(int32_t desired, int32_t spec) {
+  constexpr int32_t kExactly = static_cast<int32_t>(0x40000000u);
+  constexpr int32_t kAtMost = static_cast<int32_t>(0x80000000u);
+  const int32_t mode = spec & static_cast<int32_t>(0xc0000000u);
+  const int32_t size = spec & 0x3fffffff;
+  // 停建宿主 View 后，上游容器常给出 EXACTLY/AT_MOST 0；照搬 0 会让整条文本链塌成
+  // 0 高度。约束尺寸为 0 时按自然尺寸处理。
+  if (size <= 0) return desired;
+  if (mode == kExactly) return size;                    // EXACTLY
+  if (mode == kAtMost) return std::min(desired, size);  // AT_MOST
+  return desired;                                         // UNSPECIFIED
+}
+
+// 反射文本 widget 的 guest 侧 onMeasure：宿主真字体度量 + guest padding + MeasureSpec。
+void GuestMeasureText(dexvm::runtime::VObject* view, const std::u16string& text,
+                      float text_size, int32_t width_spec, int32_t height_spec) {
+  if (view == nullptr) return;
+  const float size = text_size > 0.0f
+                         ? text_size
+                         : dexvm::runtime::GuestViewDefaultTextSizePx();
+  float max_width = 0.0f;
+  int32_t lines = 0;
+  size_t begin = 0;
+  while (begin <= text.size()) {
+    size_t end = text.find(u'\n', begin);
+    if (end == std::u16string::npos) end = text.size();
+    const size_t length = end - begin;
+    float width = 0.0f;
+    if (length > 0) {
+      if (!dexvm::runtime::HostMeasureTextUtf16(
+              reinterpret_cast<const uint16_t*>(text.data() + begin),
+              static_cast<int32_t>(length), size, &width)) {
+        width = static_cast<float>(length) * size * 0.5f;  // 桥不可用：网格近似
+      }
+    }
+    max_width = std::max(max_width, width);
+    ++lines;
+    if (end == text.size()) break;
+    begin = end + 1;
+  }
+  if (lines == 0) lines = 1;
+  int32_t metrics[5] = {0, 0, 0, 0, 0};
+  int32_t line_height = static_cast<int32_t>(size * 1.2f + 0.5f);
+  if (dexvm::runtime::HostFontMetricsInt(size, metrics)) {
+    const int32_t span = metrics[3] - metrics[0] + metrics[4];  // bottom-top+leading
+    if (span > 0) line_height = span;
+  }
+  const int32_t desired_width = static_cast<int32_t>(max_width + 0.5f) +
+                                GuestViewPadding(view, "mPaddingLeft") +
+                                GuestViewPadding(view, "mPaddingRight");
+  const int32_t desired_height = lines * line_height +
+                                 GuestViewPadding(view, "mPaddingTop") +
+                                 GuestViewPadding(view, "mPaddingBottom");
+  GuestSetMeasuredDimension(
+      view, GuestResolveMeasureSpec(desired_width, width_spec),
+      GuestResolveMeasureSpec(desired_height, height_spec));
+}
+
+// 无宿主对象时的默认返回值：基本类型 0 / void；字符串与 CharSequence 给空串；
+// 其余引用型给一个可用的空 guest 对象（无宿主句柄），避免 guest 调用方 NPE 中断 UI 搭建。
+dexvm::runtime::Value GuestDefaultBridgeResult(dexvm::runtime::VMState& state,
+                                              const std::string& return_type) {
+  dexvm::runtime::Value value{};
+  if (return_type.empty()) return value;
+  const char prefix = return_type[0];
+  if (prefix == 'L') {
+    if (return_type == "Ljava/lang/String;" ||
+        return_type == "Ljava/lang/CharSequence;") {
+      value.ref = state.linker->AllocString(std::u16string());
+      return value;
+    }
+    dexvm::runtime::VClass* klass = state.linker->FindClass(return_type);
+    if (klass != nullptr) value.ref = state.linker->AllocObject(klass);
+    return value;
+  }
+  if (prefix == '[') {
+    dexvm::runtime::VClass* array_class = state.linker->FindClass(return_type);
+    if (array_class != nullptr) {
+      value.ref = reinterpret_cast<dexvm::runtime::ObjHeader*>(
+          state.linker->AllocArray(array_class, 0));
+    }
+    return value;
+  }
+  return value;
+}
+
+// 任一维度为 0 即视为「未测出尺寸」，需要子视图兜底。
+bool GuestMeasuredDimensionMissing(dexvm::runtime::VObject* view) {
+  if (view == nullptr) return true;
+  int32_t width = 0;
+  int32_t height = 0;
+  if (dexvm::runtime::VField* field =
+          dexvm::runtime::object_access::FindInstanceField(view->klass,
+                                                           "mMeasuredWidth")) {
+    width = dexvm::runtime::object_access::GetIField(view, field->offset);
+  }
+  if (dexvm::runtime::VField* field =
+          dexvm::runtime::object_access::FindInstanceField(view->klass,
+                                                           "mMeasuredHeight")) {
+    height = dexvm::runtime::object_access::GetIField(view, field->offset);
+  }
+  return width <= 0 || height <= 0;
+}
+
+int32_t GuestChildMeasureSpec(int32_t parent_spec, int32_t padding) {
+  const int32_t mode = parent_spec & 0xc0000000;
+  if (mode == 0) return 0;  // UNSPECIFIED
+  const int32_t available = (parent_spec & 0x3fffffff) - padding;
+  // 父约束为 0 时按子视图自然尺寸测量，否则整条链会塌成 0。
+  if (available <= 0) return 0;
+  return 0x80000000 | available;  // AT_MOST
+}
+
+// 调用 guest 自身实现的无参实例方法（bridge_fn 为空才算 guest 实现）；失败不外抛。
+void GuestInvokeVoidNoArgs(dexvm::runtime::VMState& state,
+                           dexvm::runtime::VObject* self, const char* name) {
+  if (self == nullptr || name == nullptr) return;
+  for (dexvm::runtime::VClass* cursor = self->klass; cursor != nullptr;
+       cursor = cursor->super_class) {
+    for (int pass = 0; pass < 2; ++pass) {
+      auto& methods = pass == 0 ? cursor->direct_methods : cursor->virtual_methods;
+      for (auto& candidate : methods) {
+        if (candidate.name != name || !candidate.param_types.empty() ||
+            candidate.bridge_fn != nullptr || candidate.code == nullptr) {
+          continue;
+        }
+        dexvm::runtime::ObjHeader* saved = state.pending_exception;
+        state.pending_exception = nullptr;
+        dexvm::runtime::Value receiver{};
+        receiver.ref = self;
+        dexvm::runtime::Value ignored{};
+        dexvm::runtime::InvokeMethod(state, &candidate, &receiver, 1, &ignored);
+        state.pending_exception = saved;
+        return;
+      }
+    }
+  }
+}
+
+// 容器兜底 onMeasure：测量子视图并按方向（mOrientation）合成尺寸。
+bool GuestMeasureChildren(dexvm::runtime::VMState& state,
+                          dexvm::runtime::VObject* self, int32_t width_spec,
+                          int32_t height_spec) {
+  if (self == nullptr) return false;
+  dexvm::runtime::VField* children_field =
+      dexvm::runtime::object_access::FindInstanceField(self->klass, "mChildren");
+  if (children_field == nullptr) return false;
+  auto* array = reinterpret_cast<dexvm::runtime::VArray*>(
+      dexvm::runtime::object_access::GetRefField(self, children_field->offset));
+  if (array == nullptr || array->length <= 0) return false;
+
+  const int32_t pad_left = GuestViewPadding(self, "mPaddingLeft");
+  const int32_t pad_right = GuestViewPadding(self, "mPaddingRight");
+  const int32_t pad_top = GuestViewPadding(self, "mPaddingTop");
+  const int32_t pad_bottom = GuestViewPadding(self, "mPaddingBottom");
+  const int32_t child_width_spec =
+      GuestChildMeasureSpec(width_spec, pad_left + pad_right);
+  const int32_t child_height_spec =
+      GuestChildMeasureSpec(height_spec, pad_top + pad_bottom);
+
+  int32_t orientation = -1;
+  if (dexvm::runtime::VField* field =
+          dexvm::runtime::object_access::FindInstanceField(self->klass,
+                                                           "mOrientation")) {
+    orientation = dexvm::runtime::object_access::GetIField(self, field->offset);
+  }
+
+  int32_t max_width = 0;
+  int32_t max_height = 0;
+  int32_t sum_width = 0;
+  int32_t sum_height = 0;
+  for (int32_t i = 0; i < array->length; ++i) {
+    auto* child = reinterpret_cast<dexvm::runtime::VObject*>(
+        dexvm::runtime::object_access::GetArrRef(array, i));
+    if (child == nullptr) continue;
+    dexvm::runtime::VMethod* measure = nullptr;
+    for (dexvm::runtime::VClass* cursor = child->klass;
+         cursor != nullptr && measure == nullptr; cursor = cursor->super_class) {
+      for (int pass = 0; pass < 2 && measure == nullptr; ++pass) {
+        auto& methods = pass == 0 ? cursor->direct_methods : cursor->virtual_methods;
+        for (auto& candidate : methods) {
+          if (candidate.name == "measure" && candidate.param_types.size() == 2 &&
+              candidate.param_types[0] == "I" && candidate.param_types[1] == "I" &&
+              candidate.bridge_fn == nullptr && candidate.code != nullptr) {
+            measure = &candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (measure == nullptr) continue;
+    dexvm::runtime::Value call_args[3];
+    call_args[0].ref = child;
+    call_args[1].i = child_width_spec;
+    call_args[2].i = child_height_spec;
+    dexvm::runtime::ObjHeader* saved = state.pending_exception;
+    state.pending_exception = nullptr;
+    dexvm::runtime::Value ignored{};
+    dexvm::runtime::InvokeMethod(state, measure, call_args, 3, &ignored);
+    state.pending_exception = saved;
+    int32_t child_width = 0;
+    int32_t child_height = 0;
+    if (dexvm::runtime::VField* field =
+            dexvm::runtime::object_access::FindInstanceField(child->klass,
+                                                             "mMeasuredWidth")) {
+      child_width = dexvm::runtime::object_access::GetIField(child, field->offset);
+    }
+    if (dexvm::runtime::VField* field =
+            dexvm::runtime::object_access::FindInstanceField(child->klass,
+                                                             "mMeasuredHeight")) {
+      child_height = dexvm::runtime::object_access::GetIField(child, field->offset);
+    }
+    max_width = std::max(max_width, child_width);
+    max_height = std::max(max_height, child_height);
+    sum_width += child_width;
+    sum_height += child_height;
+  }
+
+  int32_t desired_width = max_width;
+  int32_t desired_height = max_height;
+  if (orientation == 0) {          // HORIZONTAL
+    desired_width = sum_width;
+  } else if (orientation == 1) {   // VERTICAL
+    desired_height = sum_height;
+  }
+  desired_width += pad_left + pad_right;
+  desired_height += pad_top + pad_bottom;
+  GuestSetMeasuredDimension(
+      self, GuestResolveMeasureSpec(desired_width, width_spec),
+      GuestResolveMeasureSpec(desired_height, height_spec));
+  return true;
+}
+
+void GuestLogMeasure(dexvm::runtime::VObject* view, int32_t width_spec,
+                      int32_t height_spec, const char* path) {
+#if defined(__ANDROID__)
+  static std::atomic<int> logs{0};
+  if (view == nullptr || logs.fetch_add(1, std::memory_order_relaxed) >= 120) {
+    return;
+  }
+  int32_t width = 0;
+  int32_t height = 0;
+  if (dexvm::runtime::VField* field =
+          dexvm::runtime::object_access::FindInstanceField(view->klass,
+                                                           "mMeasuredWidth")) {
+    width = dexvm::runtime::object_access::GetIField(view, field->offset);
+  }
+  if (dexvm::runtime::VField* field =
+          dexvm::runtime::object_access::FindInstanceField(view->klass,
+                                                           "mMeasuredHeight")) {
+    height = dexvm::runtime::object_access::GetIField(view, field->offset);
+  }
+  __android_log_print(
+      ANDROID_LOG_INFO, "DexVmGuestMeasure", "%s spec=%d,%d path=%s -> %dx%d",
+      view->klass != nullptr ? view->klass->descriptor.c_str() : "?", width_spec,
+      height_spec, path, width, height);
+#else
+  (void)view;
+  (void)width_spec;
+  (void)height_spec;
+  (void)path;
+#endif
+}
+
+bool IsWidgetRenderingMethodName(const std::string& name) {
+  return name == "onMeasure" || name == "onLayout" || name == "onDraw" ||
+         name == "draw" || name == "dispatchDraw" || name == "onTouchEvent" ||
+         name == "onInterceptTouchEvent" || name == "onGenericMotionEvent";
+}
+
+// 只回落 guest 自身实现（dex code / intrinsic），不回落另一个宿主桥接方法。
+bool FindGuestSuperMethod(dexvm::runtime::VMethod* method,
+                          dexvm::runtime::VMethod** out) {
+  if (method == nullptr || method->declaring == nullptr || out == nullptr) {
+    return false;
+  }
+  for (dexvm::runtime::VClass* cursor = method->declaring->super_class;
+       cursor != nullptr; cursor = cursor->super_class) {
+    for (auto& candidate : cursor->direct_methods) {
+      if (candidate.name == method->name &&
+          candidate.param_types == method->param_types &&
+          candidate.bridge_fn == nullptr &&
+          (candidate.code != nullptr || candidate.native_fn != nullptr)) {
+        *out = &candidate;
+        return true;
+      }
+    }
+    for (auto& candidate : cursor->virtual_methods) {
+      if (candidate.name == method->name &&
+          candidate.param_types == method->param_types &&
+          candidate.bridge_fn == nullptr &&
+          (candidate.code != nullptr || candidate.native_fn != nullptr)) {
+        *out = &candidate;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+dexvm::runtime::Value InvokeGuestSuperMethod(
+    dexvm::runtime::VMState& state, dexvm::runtime::VMethod* target,
+    dexvm::runtime::VObject* self, const dexvm::runtime::Value* args, size_t n,
+    bool* ok) {
+  static thread_local std::vector<std::pair<const void*, const void*>> active;
+  const std::pair<const void*, const void*> key{self, target};
+  for (const auto& entry : active) {
+    if (entry == key) {
+      // 同一 (对象, 方法) 重入：按空操作收敛，避免自递归打爆原生栈。
+      *ok = true;
+      return {};
+    }
+  }
+  std::vector<dexvm::runtime::Value> call_args;
+  call_args.reserve(n + 1);
+  dexvm::runtime::Value receiver{};
+  receiver.ref = self;
+  call_args.push_back(receiver);
+  for (size_t i = 0; i < n; ++i) call_args.push_back(args[i]);
+  active.push_back(key);
+  dexvm::runtime::Value result{};
+  const bool invoked = dexvm::runtime::InvokeMethod(
+      state, target, call_args.data(), call_args.size(), &result);
+  active.pop_back();
+  *ok = invoked;
+  return invoked ? result : dexvm::runtime::Value{};
+}
+
+// 无宿主对象时的实例方法：文本状态落 guest 影子表，渲染回调回落 guest 父类实现，
+// 其余一律空操作并返回默认值（基本类型 0、引用 null），不再抛异常。
+dexvm::runtime::Value GuestBridgeMethodFallback(
+    dexvm::runtime::VMState& state, dexvm::runtime::VMethod* method,
+    dexvm::runtime::VObject* self, const dexvm::runtime::Value* args, size_t n,
+    bool* ok) {
+  if (method == nullptr || self == nullptr) {
+    *ok = true;
+    return {};
+  }
+  const std::string& name = method->name;
+  const std::vector<std::string>& params = method->param_types;
+
+  if (name == "setText" || name == "setTitle" || name == "setSubtitle" ||
+      name == "setHint") {
+    std::u16string text;
+    if (params.size() == 1 && params[0] == "I" && n >= 1) {
+      std::string resolved;
+      if (dexvm::runtime::ResolveGuestStringResource(state, self, args[0].i,
+                                                     &resolved)) {
+        text = std::u16string(resolved.begin(), resolved.end());
+      }
+    } else if (!params.empty() && n >= 1 &&
+               (params[0] == "Ljava/lang/CharSequence;" ||
+                params[0] == "Ljava/lang/String;")) {
+      text = GuestCharSequenceToUtf16(state, args[0].ref);
+    } else {
+      *ok = true;
+      return {};
+    }
+    MutateGuestViewText(self, [&](GuestViewTextState& stored) {
+      if (name == "setTitle") {
+        stored.title = text;
+        stored.has_title = true;
+      } else if (name == "setSubtitle") {
+        stored.subtitle = text;
+        stored.has_subtitle = true;
+      } else if (name == "setText") {
+        stored.text = text;
+        stored.has_text = true;
+      }
+      // setHint 不进渲染协议：仅吸收调用，不产生状态。
+    });
+    // 文本变更后必须重新测量，否则后设文本的节点保持 0 高度。
+    GuestInvokeVoidNoArgs(state, self, "requestLayout");
+    GuestInvokeVoidNoArgs(state, self, "invalidate");
+    *ok = true;
+    return {};
+  }
+
+  if ((name == "getText" || name == "getTitle" || name == "getSubtitle") &&
+      params.empty()) {
+    const GuestViewTextState stored = LoadGuestViewText(self);
+    const std::u16string& value = name == "getTitle"     ? stored.title
+                                  : name == "getSubtitle" ? stored.subtitle
+                                                          : stored.text;
+    dexvm::runtime::Value result{};
+    result.ref = state.linker->AllocString(value);
+    *ok = result.ref != nullptr;
+    return result;
+  }
+
+  if (name == "setTextSize") {
+    float px = 0.0f;
+    if (params.size() == 1 && params[0] == "F" && n >= 1) {
+      px = args[0].f * dexvm::runtime::GuestScaledDensity();  // 单参 = SP
+    } else if (params.size() == 2 && params[0] == "I" && params[1] == "F" &&
+               n >= 2) {
+      const int32_t unit = args[0].i;
+      const float size = args[1].f;
+      px = unit == 0 ? size
+           : unit == 1 ? size * dexvm::runtime::GuestDensity()
+                       : size * dexvm::runtime::GuestScaledDensity();
+    } else {
+      *ok = true;
+      return {};
+    }
+    MutateGuestViewText(self, [&](GuestViewTextState& stored) {
+      stored.text_size = px;
+      stored.has_text_size = true;
+    });
+    GuestInvokeVoidNoArgs(state, self, "requestLayout");
+    GuestInvokeVoidNoArgs(state, self, "invalidate");
+    *ok = true;
+    return {};
+  }
+
+  if (name == "setTextColor" && params.size() == 1 && params[0] == "I" &&
+      n >= 1) {
+    MutateGuestViewText(self, [&](GuestViewTextState& stored) {
+      stored.text_color = args[0].i;
+      stored.has_text_color = true;
+    });
+    GuestInvokeVoidNoArgs(state, self, "invalidate");
+    *ok = true;
+    return {};
+  }
+
+  if (name == "onMeasure" && params.size() == 2 && params[0] == "I" &&
+      params[1] == "I" && n >= 2) {
+    const GuestViewTextState stored = LoadGuestViewText(self);
+    if (stored.has_text || stored.has_title) {
+      const std::u16string& measured =
+          stored.has_text ? stored.text : stored.title;
+      GuestMeasureText(self, measured, stored.text_size, args[0].i, args[1].i);
+      GuestLogMeasure(self, args[0].i, args[1].i, "text");
+      *ok = true;
+      return {};
+    }
+    dexvm::runtime::VMethod* super_measure = nullptr;
+    if (FindGuestSuperMethod(method, &super_measure)) {
+      dexvm::runtime::Value delegated =
+          InvokeGuestSuperMethod(state, super_measure, self, args, n, ok);
+      const char* path = "super";
+      if (*ok && GuestMeasuredDimensionMissing(self)) {
+        path = GuestMeasureChildren(state, self, args[0].i, args[1].i)
+                   ? "super+children"
+                   : "super+nochildren";
+      }
+      GuestLogMeasure(self, args[0].i, args[1].i, path);
+      return delegated;
+    }
+    const bool handled = GuestMeasureChildren(state, self, args[0].i, args[1].i);
+    GuestLogMeasure(self, args[0].i, args[1].i, handled ? "children" : "none");
+    *ok = true;
+    return {};
+  }
+
+  if (IsWidgetRenderingMethodName(name)) {
+    dexvm::runtime::VMethod* super_method = nullptr;
+    if (FindGuestSuperMethod(method, &super_method)) {
+      return InvokeGuestSuperMethod(state, super_method, self, args, n, ok);
+    }
+  }
+
+  *ok = true;
+  return GuestDefaultBridgeResult(state, method->return_type);
+}
+
 bool HostBridgeFieldAccess(
     dexvm::runtime::VMState& state, dexvm::runtime::VObject* receiver,
     dexvm::runtime::VField* field, bool is_get,
@@ -2042,8 +2732,15 @@ bool HostBridgeFieldAccess(
   } else {
     int64_t handle = GetHostObjectHandle(receiver);
     if (handle == 0) {
-      error = "no host object handle for field " + metadata->name;
-    } else if (is_get) {
+      // 非输入/视频节点不再创建宿主对象：字段回落 guest 侧槽位。
+      if (!GuestFieldAccessFallback(receiver, field, is_get, value)) {
+        ThrowBridgeCallError(state, "no host object handle for field " + metadata->name);
+        return false;
+      }
+      *ok = true;
+      return true;
+    }
+    if (is_get) {
       host_ok = HostGetObjectField(
           handle, class_name, metadata->name, metadata->type_descriptor,
           &host_result, &error);
@@ -2257,6 +2954,11 @@ dexvm::runtime::Value HostBridgeMethodDefault(
     const std::string class_name =
         BridgeClassName(metadata->owner_descriptor);
     const std::string descriptor = BridgeMethodDescriptor(*metadata);
+    if (metadata->name != "<init>" && (metadata->modifiers & 0x0008u) == 0 &&
+        GetHostObjectHandle(self) == 0) {
+      // 该对象没有宿主真 View：文本状态落 guest 影子表，渲染回调回落 guest 父类实现。
+      return GuestBridgeMethodFallback(state, method, self, args, n, ok);
+    }
     if (!EncodeBridgeArguments(state, method, args, n, &encoded_args)) {
       state.ThrowNew("Ljava/lang/IllegalStateException;",
                      "cannot encode bridge args for " + method->name);
@@ -2266,14 +2968,33 @@ dexvm::runtime::Value HostBridgeMethodDefault(
     bool host_ok = false;
     if (metadata->name == "<init>") {
       int64_t handle = 0;
-      host_ok = HostCreateObject(
-          class_name, descriptor, encoded_args, &handle, &error);
-      if (host_ok) {
+      // 非输入/视频的 View 节点不再创建宿主真 View；非 View 反射类照旧创建。
+      const bool allow_host_object = ShouldCreateHostObject(self, class_name);
+      const bool created =
+          allow_host_object && HostCreateObject(class_name, descriptor,
+                                                encoded_args, &handle, &error);
+      if (allow_host_object && !created) {
+        ThrowBridgeCallError(state, error);
+        *ok = false;
+        return {};
+      }
+#if defined(__ANDROID__)
+      if (!allow_host_object) {
+        static std::atomic<int> skip_logs{0};
+        if (skip_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+          __android_log_print(ANDROID_LOG_INFO, "DexVmHostView",
+                              "skip host object for %s", class_name.c_str());
+        }
+      }
+#endif
+      if (created) {
         SetHostObjectHandle(self, handle);
         {
           std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
           g_host_handle_guest_objects[handle] = self;
         }
+      }
+      {
         // A reflected platform widget may inherit a guest View/ViewGroup.
         // Run that guest superclass constructor on the proxy object so its
         // field initializers (notably ViewGroup.mChildren) are present.
@@ -2310,7 +3031,7 @@ dexvm::runtime::Value HostBridgeMethodDefault(
                     self->klass, "mOrientation")) {
           std::string host_orientation;
           std::string orientation_error;
-          if (HostInvokeObject(
+          if (created && HostInvokeObject(
                   handle, class_name, "getOrientation", "()I", "",
                   &host_orientation, &orientation_error)) {
             int32_t orientation = 0;
@@ -2323,6 +3044,7 @@ dexvm::runtime::Value HostBridgeMethodDefault(
         }
       }
       host_result = "v:";
+      host_ok = true;
     } else if ((metadata->modifiers & 0x0008u) != 0) {
       host_ok = HostInvokeStaticObject(
           class_name, metadata->name, descriptor, encoded_args,
@@ -2732,13 +3454,18 @@ dexvm::runtime::Value VmHostViewBindButton(
     class_name = class_name.substr(1, class_name.size() - 2);
     std::replace(class_name.begin(), class_name.end(), '/', '.');
   }
+  auto* view = reinterpret_cast<dexvm::runtime::VObject*>(args[0].ref);
+  if (!ShouldCreateHostObject(view, class_name)) {
+    // 非输入/视频节点不再创建宿主真 View：bind 退化为空操作。
+    *ok = true;
+    return {};
+  }
   int64_t handle = 0;
   std::string error;
   if (!HostCreateView(class_name, &handle, &error)) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", error);
     return {};
   }
-  auto* view = reinterpret_cast<dexvm::runtime::VObject*>(args[0].ref);
   {
     std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
     g_guest_host_views[view] = handle;
@@ -2763,7 +3490,8 @@ dexvm::runtime::Value VmHostViewSetText(
     if (found != g_guest_host_views.end()) handle = found->second;
   }
   if (handle == 0) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;", "unbound host View");
+    // 文本操作改空操作：未绑定宿主 View 时不再抛异常。
+    *ok = true;
     return {};
   }
   std::string text =
@@ -2797,8 +3525,11 @@ dexvm::runtime::Value VmHostViewGetText(
     if (found != g_guest_host_views.end()) handle = found->second;
   }
   if (handle == 0) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;", "unbound host View");
-    return {};
+    // 文本操作改空操作：未绑定宿主 View 时返回空串。
+    dexvm::runtime::Value empty;
+    empty.ref = state.linker->AllocString(std::u16string());
+    *ok = empty.ref != nullptr;
+    return empty;
   }
   std::string text;
   HostJavaEnv host;
@@ -3980,6 +4711,30 @@ void SyncHostViewMeasure(VObject* view, int32_t width_spec,
       }
     }
   }
+}
+
+bool GetGuestViewTextState(VObject* view, GuestViewTextSnapshot* out) {
+  if (view == nullptr || out == nullptr) return false;
+  const GuestViewTextState stored = LoadGuestViewText(view);
+  if (!stored.has_text && !stored.has_title && !stored.has_subtitle &&
+      !stored.has_text_size && !stored.has_text_color) {
+    return false;
+  }
+  out->has_text = stored.has_text;
+  out->text = GuestUtf16ToUtf8(stored.text);
+  out->has_text_size = stored.has_text_size;
+  out->text_size = stored.text_size;
+  out->has_text_color = stored.has_text_color;
+  out->text_color = stored.text_color;
+  out->has_title = stored.has_title;
+  out->title = GuestUtf16ToUtf8(stored.title);
+  out->has_subtitle = stored.has_subtitle;
+  out->subtitle = GuestUtf16ToUtf8(stored.subtitle);
+  return true;
+}
+
+float GuestViewDefaultTextSizePx() {
+  return 14.0f * GuestScaledDensity();
 }
 
 void SyncHostText(VObject* view, const std::string& text) {

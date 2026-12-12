@@ -10,6 +10,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-rtti -fno-exceptions
                     -fvisibility=hidden)
 
+option(DEXVM_VIEW_DIAG "Enable bounded view seam diagnostics" OFF)
+if(DEXVM_VIEW_DIAG)
+  add_compile_definitions(DEXVM_VIEW_DIAG=1)
+endif()
+
 option(DEXVM_CALL_DIAGNOSTICS "Enable bounded guest JNI call diagnostics" OFF)
 if(DEXVM_CALL_DIAGNOSTICS)
   add_compile_definitions(DEXVM_CALL_DIAGNOSTICS=1)

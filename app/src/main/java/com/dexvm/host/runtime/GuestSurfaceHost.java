@@ -19,6 +19,20 @@ import java.util.function.BooleanSupplier;
 public final class GuestSurfaceHost {
     private static final String TAG = "DexVmUiBridge";
 
+    // 与 NativeSetGuestWindowSize / NativeSetAppProcessWindowSize 的钳制口径一致。
+    public static final int MIN_GUEST_WIDTH = 320;
+    public static final int MAX_GUEST_WIDTH = 2048;
+    public static final int MIN_GUEST_HEIGHT = 480;
+    public static final int MAX_GUEST_HEIGHT = 4096;
+
+    public static int clampGuestWidth(int value) {
+        return Math.max(MIN_GUEST_WIDTH, Math.min(value, MAX_GUEST_WIDTH));
+    }
+
+    public static int clampGuestHeight(int value) {
+        return Math.max(MIN_GUEST_HEIGHT, Math.min(value, MAX_GUEST_HEIGHT));
+    }
+
     public interface Listener {
         boolean canResize();
 
@@ -139,6 +153,10 @@ public final class GuestSurfaceHost {
             view.setPivotX(0f);
             view.setPivotY(0f);
             float scale = Math.min(width / (float) windowWidth, height / (float) windowHeight);
+            Log.i("DexVmViewDiag", "surface viewport=" + width + "x" + height
+                    + " guestWindow=" + windowWidth + "x" + windowHeight
+                    + " scale=" + scale
+                    + " hostDensity=" + activity.getResources().getDisplayMetrics().density);
             view.setScaleX(scale);
             view.setScaleY(scale);
             view.setTranslationX((width - windowWidth * scale) * 0.5f);
@@ -212,19 +230,13 @@ public final class GuestSurfaceHost {
     }
 
     private void resizeForViewport(View view, int width, int height) {
-        int nextWidth;
-        int nextHeight;
-        if (landscape.getAsBoolean()) {
-            nextWidth = 1920;
-            nextHeight = 1080;
-        } else {
-            float guestDensity = 2.0f;
-            float hostDensity = activity.getResources().getDisplayMetrics().density;
-            nextWidth = Math.round(width * guestDensity / hostDensity);
-            int desiredHeight = Math.round(nextWidth * (float) height / width);
-            nextHeight = Math.max(480, Math.min(desiredHeight, 2000));
-        }
+        // guest 窗口与宿主视口 1:1（guest 密度已跟随宿主，缩放面不再需要）。
+        int nextWidth = clampGuestWidth(width);
+        int nextHeight = clampGuestHeight(height);
         if (nextWidth == windowWidth && nextHeight == windowHeight) return;
+        Log.i("DexVmViewDiag", "resize viewport=" + width + "x" + height
+                + " guestWindow " + windowWidth + "x" + windowHeight
+                + " -> " + nextWidth + "x" + nextHeight);
         windowWidth = nextWidth;
         windowHeight = nextHeight;
         try {

@@ -26,7 +26,9 @@
 #include "bridge/ui_bridge_input.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
+#include "core/guest_metrics.h"
 #include "core/intrinsic.h"
+#include "core/view_diag.h"
 #include "core/skia_path_worker.h"
 #include "model/object_access.h"
 #include "render_contract/draw_model.h"
@@ -672,6 +674,13 @@ bool GuestViewOwnsCanvasDraw(VObject* view) {
 // 约定：draw 被调时 Canvas 原点对齐该 View 左上角。
 Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
+#if DEXVM_VIEW_DIAG
+  if (dexvm::runtime::ViewDiagBump("viewdraw") <= 10) {
+    DEXVM_VIEW_LOG("viewDraw tid=%d self=%s", static_cast<int>(gettid()),
+                   (self != nullptr && self->klass != nullptr) ? self->klass->descriptor.c_str()
+                                                              : "?");
+  }
+#endif
   if (n < 1 || args[0].ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "draw canvas == null");
     *ok = false;
@@ -726,13 +735,14 @@ Value PBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
     return Value{};
   }
   int32_t w = GetSpecMode(args[0].i) == kUnspecified ? 0 : GetSpecSize(args[0].i);
-  int32_t h = ResolveSize(32, args[1].i);
+  int32_t h = ResolveSize(
+      static_cast<int32_t>(std::lround(16.0f * dexvm::runtime::GuestDensity())), args[1].i);
   SetMeasured(state, self, w, h);
   return Value{};
 }
 
-// SeekBar.onMeasure：AOSP AbsSeekBar 视觉高度（48dp @ DisplayMetrics.density=2
-// = 96px）；轨道/thumb 由宿主真 SeekBar 物化绘制。
+// SeekBar.onMeasure：AOSP AbsSeekBar 视觉高度 48dp（按 guest 密度折算 px）；
+// 轨道/thumb 由宿主真 SeekBar 物化绘制。
 Value SBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
@@ -741,7 +751,8 @@ Value SBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
     return Value{};
   }
   int32_t w = GetSpecMode(args[0].i) == kUnspecified ? 0 : GetSpecSize(args[0].i);
-  int32_t h = ResolveSize(96, args[1].i);
+  int32_t h = ResolveSize(
+      static_cast<int32_t>(std::lround(48.0f * dexvm::runtime::GuestDensity())), args[1].i);
   SetMeasured(state, self, w, h);
   return Value{};
 }
@@ -2455,9 +2466,21 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
                           static_cast<float>(raster_top),
                           static_cast<float>(raster_left + raster_width),
                           static_cast<float>(raster_top + raster_height));
+#if DEXVM_VIEW_DIAG
+      if (dexvm::runtime::ViewDiagBump("drawpath:skia-bitmap") <= 20) {
+        DEXVM_VIEW_LOG("drawPath SKIA-BITMAP w=%d h=%d style=%d stroke=%.2f", raster_width,
+                       raster_height, style, stroke);
+      }
+#endif
       return Value{};
     }
   }
+#if DEXVM_VIEW_DIAG
+  if (dexvm::runtime::ViewDiagBump("drawpath:scanline") <= 20) {
+    DEXVM_VIEW_LOG("drawPath SCANLINE-FALLBACK contours=%zu style=%d stroke=%.2f",
+                   contours.size(), style, stroke);
+  }
+#endif
   if (style != 1) {
     float top = min_y;
     float bottom = max_y;

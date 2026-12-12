@@ -18,6 +18,9 @@ android {
         }
         externalNativeBuild {
             cmake {
+                arguments += "-DDEXVM_VIEW_DIAG=" +
+                        (providers.gradleProperty("dexvmViewDiag")
+                            .orNull?.toBoolean() == true).toString().uppercase()
                 arguments += "-DDEXVM_CALL_DIAGNOSTICS=" +
                         (providers.gradleProperty("dexvmCallDiagnostics")
                             .orNull?.toBoolean() == true).toString().uppercase()

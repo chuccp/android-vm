@@ -11,6 +11,7 @@
 // misc.h）；锁内不调用会回调 VM/调度器的函数，需要时先取快照再解锁。
 
 #include "core/framework_builtins.h"
+#include "core/view_diag.h"
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -4243,5 +4244,14 @@ bool PumpAllLooperQueues(VMState& state, std::string* error) {
   if (error != nullptr) *error = diag;
   return false;
 }
+
+#if DEXVM_VIEW_DIAG
+// 取证用：判定某个 intrinsic 是否为「默认返回」族（no-op / 0 / null），
+// 即 api_stubs.inc 补桩与显式空实现共用的落点。
+bool IsDefaultReturnIntrinsic(IntrinsicFn fn) {
+  return fn == NoOp || fn == ReturnZeroInt || fn == ReturnNull ||
+         fn == ReturnZeroFloat || fn == ReturnZeroLong || fn == ReturnZeroDouble;
+}
+#endif
 
 }  // namespace dexvm::runtime

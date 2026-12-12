@@ -1,6 +1,8 @@
 // APK Session：zip 解析（stored/deflate via zlib）+ binary xml Manifest 最小解析
 #include "apk_resources/session.h"
 #include "hostbridge/host_values.h"
+#include "core/guest_metrics.h"
+#include "core/view_diag.h"
 
 #include <zlib.h>
 
@@ -1131,9 +1133,10 @@ int ResChunkScore(const ResTypeChunk& chunk) {
     uint16_t density =
         static_cast<uint16_t>(chunk.config[14] | (chunk.config[15] << 8));
     if (density != 0) {
-      constexpr int kTargetDensity = 480;  // xxhdpi
-      int diff = density > kTargetDensity ? density - kTargetDensity
-                                          : kTargetDensity - density;
+      // 资源密度桶跟随 guest densityDpi（宿主 display.densityDpi；缺省 320）。
+      const int target_density = dexvm::runtime::GuestDensityDpi();
+      int diff = density > target_density ? density - target_density
+                                          : target_density - density;
       score += diff / 40;
     }
   }
@@ -1158,6 +1161,7 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
   // config 限定符匹配：按设备 config 打分取最优（默认 config 最优；非夜间
   // 优先；density 最近）
   const ResSimpleEntry* hit = nullptr;
+  const ResTypeChunk* hit_chunk = nullptr;
   int hit_score = 1 << 30;
   for (const auto& chunk : pkg->chunks) {
     if (chunk.type_id != type_id || entry_idx >= chunk.entries.size()) continue;
@@ -1167,6 +1171,7 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
     if (score < hit_score) {
       hit_score = score;
       hit = &e;
+      hit_chunk = &chunk;
     }
   }
   if (hit == nullptr || !hit->is_string || hit->str_idx >= table->global_strings.size()) {
@@ -1175,6 +1180,18 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
   }
   std::string path = table->global_strings[hit->str_idx];
   if (entry_path != nullptr) *entry_path = path;
+#if DEXVM_VIEW_DIAG
+  if (dexvm::runtime::ViewDiagBump("res:file") <= 40) {
+    int density = 0;
+    if (hit_chunk != nullptr && hit_chunk->config.size() > 15) {
+      density = static_cast<int>(hit_chunk->config[14] |
+                                 (hit_chunk->config[15] << 8));
+    }
+    DEXVM_VIEW_LOG("res resId=0x%x density=%d score=%d default=%d path=%s", res_id,
+                   density, hit_score,
+                   (hit_chunk != nullptr && hit_chunk->default_config) ? 1 : 0, path.c_str());
+  }
+#endif
   std::vector<ResourceHit> hits;
   std::string err;
   if (!ReadZipResources(apk_path, path, &hits, &err) || hits.empty()) {

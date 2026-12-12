@@ -19,6 +19,7 @@
 #include "core/framework_api/misc.h"
 #include "core/host_java.h"
 #include "core/intrinsic.h"
+#include "core/view_diag.h"
 #include "core/vm_types.h"
 
 #include <sys/stat.h>
@@ -229,6 +230,11 @@ bool HostMeasureTextUtf16(const uint16_t* chars, int32_t len, float text_size,
   }
   if (w < 0.0f) return false;
   *out_width = w;
+#if DEXVM_VIEW_DIAG
+  if (ViewDiagBump("measure:host-utf16") <= 30) {
+    DEXVM_VIEW_LOG("measure host-utf16 len=%d size=%.2f base=0 width=%.2f", len, text_size, w);
+  }
+#endif
   return true;
 }
 
@@ -348,7 +354,21 @@ Value VmFontsMeasureText(VMState& state, VObject* self, const Value* args, size_
   if (RequestHostFont(kFontOpMeasureText, 0, args[2].f, args[0].l, std::string(), text,
                       nullptr, &width, nullptr, nullptr)) {
     r.f = width;
+#if DEXVM_VIEW_DIAG
+    if (ViewDiagBump("measure:vmfonts") <= 30) {
+      DEXVM_VIEW_LOG("measure vmfonts len=%d size=%.2f base=%lld width=%.2f",
+                     static_cast<int32_t>(s->length), args[2].f,
+                     static_cast<long long>(args[0].l), width);
+    }
+#endif
   }
+#if DEXVM_VIEW_DIAG
+  else if (ViewDiagBump("measure:vmfonts-fallback") <= 10) {
+    DEXVM_VIEW_LOG("measure vmfonts FALLBACK len=%d size=%.2f base=%lld",
+                   static_cast<int32_t>(s->length), args[2].f,
+                   static_cast<long long>(args[0].l));
+  }
+#endif
   return r;
 }
 
