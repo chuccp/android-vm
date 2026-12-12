@@ -2,7 +2,7 @@
 
 > 状态：**LOCKED**
 >
-> 版本：1.12
+> 版本：1.13
 >
 > 日期：2026-12-11
 >
@@ -61,6 +61,12 @@
 > 1.12 修订（**推翻 D2 / §9.1**）：`View` 树的 owner 从 runtime DEX 交还宿主反射——
 > 删除 `android/view/View.java`、`ViewGroup.java` 与 `android/widget/LinearLayout`、
 > `FrameLayout`（§9.1、§16.1 REV-1.12）。
+>
+> 1.13 修订：锁定**类供给口径**——lib 是类 owner 的全量目标（理论形态 = 全量
+> `android.jar`），体积不可接受的部分经反射借用宿主实现；只有 lib 自身的类加载/
+> 链接报错时才需要动 lib，其余一律反射补充；`android.view|widget|androidx` 等
+> 参与 View 继承链的前缀禁止回落；VM 所有流程一律按 AOSP 语义执行（§3、§16.1
+> REV-1.13）。
 >
 > 适用范围：`runtime-lib`、DEX VM、`runtime_lib` native primitives、
 > Host JNI contract、宿主 Android Java bridge。
@@ -272,6 +278,18 @@ app/src/main/java/com/dexvm/host/
   `runtime-lib`。
 - 普通 JDK/Android SDK 类 **MUST** 通过宿主反射加载；即使某个 lib owner
   引用了它，也以 host-backed class/handle 接入，不能在 lib 新增同名副本。
+- **类供给口径（REV-1.13）**：lib 是类 owner 的目标形态——理论上应放全量
+  `android.jar`；但整包体积不可接受，因此除上面两类闭包外，JDK/Android SDK 类
+  默认经反射借用宿主实现（host-backed class/handle）。借的是**实现**，不是语义。
+- **只有 lib 自身报错才动 lib**：类缺失/链接失败的默认处置是反射补充；当且仅当
+  报错指向 lib 内的类（`NoClassDefFoundError`、链接错误），才新增或修正
+  `runtime-lib` 实现。不得用反射掩盖 lib 缺类。
+- **UI/框架前缀禁止回落**：`android.view/**`、`android.widget/**`、
+  `androidx/**` 等参与 View 继承链的类不得按类替换为宿主实现（跨世界继承会在
+  `super.<init>` 处抛 `InstantiationException`），必须由 lib 或 C++ 内建显式供给。
+- **流程一律 AOSP**：无论类由 lib、C++ 内建还是反射供给，生命周期、inflate、
+  资源/主题解析、ContentProvider 安装等流程的顺序与语义 **MUST** 与 AOSP 一致；
+  "借用实现"不构成改写流程的理由。
 - `runtime_lib` C++ **MUST** 只实现执行机原语。
 - `core/builtins*.cc` **MUST** 只做注册、精确绑定和窄 intrinsic 实现。
 - `contract/host_jni` **MUST** 只做 JNI、handle 和宿主命令路由。
@@ -1011,6 +1029,38 @@ Host -> Guest callback 必须：
 没有上述记录时，实现 **MUST** 回到本文定义的形式。
 
 ### 16.1 修订记录
+
+#### REV-1.13 — 类供给口径：lib 是全量目标，反射是体积补充（2026-12-12）
+
+- 要改变的 LOCKED 决策：§3「职责约束」里「普通 JDK/Android SDK 类 MUST 通过宿主
+  反射加载」的绝对口径，改为分层口径（lib 目标 owner + 反射体积补充 + lib 报错才动
+  lib）；§1.3 的反射桥语义保留。
+- 无法维持"全量 lib"的证据：曾把类解析的宿主回落整条删除后，设备在
+  `frameworkState` 即失败，缺 `android.app.Instrumentation`、
+  `java.lang.Comparable`、`java.util.ArrayList` 等；补齐这批后又在
+  `application.attachBaseContext` 缺 `android.util.Log`。逐个补进 lib 后相位推进到
+  `provider[0].attachInfo`/application.onCreate，证明"全量 android.jar 入 lib"在
+  体积上不可达，只能按需收纳 + 反射补足。
+- 新 owner 口径：
+  1. lib 是类 owner 的目标形态；只有 §3 允许的最小闭包入 lib。
+  2. 其余 JDK/Android SDK 类默认经 `BridgeClassResolver` 反射借用宿主实现
+     （host-backed class/handle），不新增同名 lib 副本（§1 第 7 条）。
+  3. 仅当 lib 自身的类加载/链接报错时才动 lib（新增或修正实现）；不得用反射
+     掩盖 lib 缺类。
+  4. `android.view|widget|androidx` 等参与 View 继承链的前缀禁止回落宿主；
+     类解析的例外当前收窄为 `Ljava/`、`Ljavax/`（`core/class_linker.cc`）。
+  5. VM 所有流程一律按 AOSP 语义执行；类由谁供给不改变流程顺序与语义。
+- handle / GC / JNI / 线程 / 异常影响：借用类仍是 host object handle，JNI 面、
+  carrier attach 语义、异常传播不变；lib 内的平台能力仍走窄缝
+  （`android.util.VmHostLog.println` → `__android_log_print`）。
+- 迁移与回滚：`core/class_linker.cc` 的回落点从前缀收紧；`android.util.Log` 改为
+  lib + `VmHostLog` 窄缝并从 `builtin_classes.def` 移除；回滚按 git 反向操作，
+  恢复前缀判断与对应 C++ 建类块。
+- 验收：`:app:assembleDebug` 通过（arm64-v8a + x86_64）；设备相位
+  `frameworkState` / `application.create` / `application.attachBaseContext` /
+  `provider[0].create|attachInfo|onCreate` / `application.onCreate` 全部 ok；
+  `activity.create` 现停在 `androidx.fragment.app.FragmentLayoutInflaterFactory`
+  （该类在 guest `classes.dex` 有 class_def，属类供给链问题，不是缺包）。
 
 #### REV-1.6 — facade 命名按能力来源（2026-12-12）
 

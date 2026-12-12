@@ -492,14 +492,61 @@ bool HostResolveScannedClasses(const std::string& class_names,
   return true;
 }
 
-bool HostDescribeScannedClasses(const std::string& class_names,
-                                std::string* report, std::string* error) {
+// 前向声明：包装版本定义在 RunOnHostThread 之后（解析统一走独立线程）。
+bool HostClassResolverStringCall(const char* method_name,
+                                 const std::string& input,
+                                 std::string* out, std::string* error);
+
+// 借用锚点：把 hostContext.getClassLoader() 交给 HostClassResolver，让类元数据
+// 解析走宿主真实 loader（借用能力），而不是解析器自己固定的 loader。
+void HostInstallBorrowClassLoader(JNIEnv* env, jobject host_context) {
+  if (env == nullptr || host_context == nullptr) return;
+  HostLocalFrameScope frame(env, 8);
+  jclass context_class = env->functions->GetObjectClass(env, host_context);
+  if (context_class == nullptr) return;
+  jmethodID get_loader = env->functions->GetMethodID(
+      env, context_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
+  if (get_loader == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, context_class);
+    return;
+  }
+  jobject loader =
+      env->functions->CallObjectMethod(env, host_context, get_loader);
+  env->functions->DeleteLocalRef(env, context_class);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    if (loader != nullptr) env->functions->DeleteLocalRef(env, loader);
+    return;
+  }
+  if (loader == nullptr) return;
+  jclass resolver = nullptr;
+  if (HostClassResolverClass(env, &resolver) && resolver != nullptr) {
+    jmethodID use = env->functions->GetStaticMethodID(
+        env, resolver, "useClassLoader", "(Ljava/lang/ClassLoader;)V");
+    if (use != nullptr) {
+      env->functions->CallStaticVoidMethod(env, resolver, use, loader);
+      if (env->functions->ExceptionCheck(env)) env->functions->ExceptionClear(env);
+    } else {
+      env->functions->ExceptionClear(env);
+    }
+    env->functions->DeleteLocalRef(env, resolver);
+  }
+  env->functions->DeleteLocalRef(env, loader);
+}
+
+bool HostDescribeScannedClassesOnHostThread(const std::string& class_names,
+                                           std::string* report, std::string* error) {
   HostJavaEnv host;
   if (!host.Open()) {
     *error = "host JavaVM unavailable";
     return false;
   }
   JNIEnv* env = host.env;
+  // 类名 jstring 必须在 ART 认可的本地帧里：宿主 classloader 解析类时
+  // （ClassLoader.loadClass -> VMClassLoader.findLoadedClass）CheckJNI 会
+  // 用当前 transition frame 校验这个引用，缺帧即 abort。
+  HostLocalFrameScope frame(env, 16);
   jclass klass = nullptr;
   if (!HostClassResolverClass(env, &klass)) {
     *error = "HostClassResolver class not found";
@@ -542,9 +589,9 @@ bool HostDescribeScannedClasses(const std::string& class_names,
 }
 
 
-bool HostClassResolverStringCall(const char* method_name,
-                                 const std::string& input,
-                                 std::string* out, std::string* error) {
+bool HostClassResolverStringCallOnHostThread(const char* method_name,
+                                            const std::string& input,
+                                            std::string* out, std::string* error) {
   HostJavaEnv host;
   if (!host.Open()) {
     *error = "host JavaVM unavailable";
@@ -1128,6 +1175,25 @@ bool RunOnHostThread(std::function<bool()> fn) {
   return task.result;
 }
 
+// 类解析统一走独立 attach 线程：guest carrier 线程正处在 guest JNI transition
+// frame 里，直接在该线程上让 ART 加载类，CheckJNI 会拿失效的 transition frame
+// 引用报 “jstring is an invalid JNI transition frame reference”
+// （VMClassLoader.findLoadedClass -> GetStringUTFChars）。
+bool HostDescribeScannedClasses(const std::string& class_names,
+                                std::string* report, std::string* error) {
+  return RunOnHostThread([&] {
+    return HostDescribeScannedClassesOnHostThread(class_names, report, error);
+  });
+}
+
+bool HostClassResolverStringCall(const char* method_name,
+                                 const std::string& input,
+                                 std::string* out, std::string* error) {
+  return RunOnHostThread([&] {
+    return HostClassResolverStringCallOnHostThread(method_name, input, out, error);
+  });
+}
+
 bool HostCreateObjectOnHostThread(const std::string& class_name,
                                   const std::string& constructor_descriptor,
                                   const std::string& encoded_args,
@@ -1688,6 +1754,20 @@ dexvm::runtime::VObject* LookupGuestObjectProxy(uint64_t id) {
   std::lock_guard<std::mutex> lock(g_host_class_mu);
   auto found = g_guest_object_proxies.find(id);
   return found == g_guest_object_proxies.end() ? nullptr : found->second;
+}
+
+// guest 侧「UI Context」：宿主借用的 View 没有自己的 guest Context，语义上的
+// Context 是承载当前窗口的 Activity（Activity 是 lib Context 的宿主面）；无
+// Activity 时退回 Application（同为 lib Context）。
+dexvm::runtime::VObject* GuestUiContextObject(dexvm::runtime::VMState& state) {
+  for (auto& entry : state.guest.window_callback) {
+    auto* callback = reinterpret_cast<dexvm::runtime::VObject*>(entry.second);
+    if (callback == nullptr || callback->klass == nullptr) continue;
+    for (auto* k = callback->klass; k != nullptr; k = k->super_class) {
+      if (k->descriptor == "Landroid/app/Activity;") return callback;
+    }
+  }
+  return state.guest.initial_application;
 }
 
 bool EncodeBridgeArguments(dexvm::runtime::VMState& state,
@@ -2276,6 +2356,26 @@ dexvm::runtime::Value HostBridgeMethodDefault(
     value.ref = state.guest.initial_application;
     *ok = value.ref != nullptr;
     return value;
+  }
+  // View.getContext() 语义面：View 借宿主反射实现后，宿主 View 的 mContext 是
+  // 宿主 Activity。若把它当 Context 交回 guest，随后 getTheme/getResources/
+  // obtainStyledAttributes 全部读宿主资源表（宿主主题里没有 layout_width 等
+  // guest 属性）。Context 语义留在 lib：这里回 guest 自己的 Context 对象。
+  if (metadata != nullptr && self != nullptr &&
+      metadata->name == "getContext" && metadata->parameters.empty() &&
+      metadata->return_type == "Landroid/content/Context;") {
+    bool is_view = false;
+    for (auto* k = self->klass; k != nullptr; k = k->super_class) {
+      if (k->descriptor == "Landroid/view/View;") { is_view = true; break; }
+    }
+    if (is_view) {
+      dexvm::runtime::Value value;
+      value.ref = GuestUiContextObject(state);
+      if (value.ref != nullptr) {
+        *ok = true;
+        return value;
+      }
+    }
   }
   if (method->declaring != nullptr
       && method->declaring->descriptor == "Landroid/app/Activity;"
@@ -2975,6 +3075,12 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     dexvm::runtime::InternTable& intern = runtime.intern;
     dexvm::runtime::ClassLinker& linker = runtime.linker;
     dexvm::runtime::RegisterBuiltins(&linker);
+    // 注意（待修）：这段判定把 android-base.apk 也当成 bridge-only，于是正常 app
+    // 会话从不注册 framework 内建（ProviderInfo/Binder/android.widget.*/
+    // LayoutInflater$Factory2…）。删掉宿主类回落之后这一批全部现形。
+    // 直接把 android-base.apk 移出判定会打开 RegisterFrameworkBuiltins，但当前
+    // builtin_classes.def 与实际注册面不一致，AssertBuiltinRegistration 会 abort；
+    // 需先对齐清单再切换，故此处暂时保留原判定（回退到可运行的基线）。
     const bool bridge_only =
         std::string(boot_path).find("bridge-boot.dex") != std::string::npos ||
         std::string(boot_path).find("android-base.apk") != std::string::npos;
@@ -3268,8 +3374,26 @@ jstring NativeRunApkSession(JNIEnv* env, jclass, jstring runtime_dex_path, jstri
   return env->functions->NewStringUTF(env, result.c_str());
 }
 
-jint NativeCreateAppProcess(JNIEnv* env, jclass, jstring runtime_dex_path,
-                            jstring apk_path) {
+// 宿主借用 Context（nativeCreateAppProcess 传入）——只存不用：宿主对象/宿主 API
+// 需要真 android.content.Context 时有个锚点可借，但它绝不参与 guest 语义。guest 的
+// Context 永远是 lib 的 ContextImpl/VmContext（见 lifecycle_driver 的 base context）。
+jobject g_app_process_host_context = nullptr;
+
+jint NativeCreateAppProcess(JNIEnv* env, jclass, jobject host_context,
+                            jstring runtime_dex_path, jstring apk_path) {
+  // 借用锚点：仅保管 global ref，不替换/不注入 guest 的任何 Context 语义。
+  if (host_context != nullptr) {
+    jobject global = static_cast<jobject>(
+        env->functions->NewGlobalRef(env, host_context));
+    if (global != nullptr) {
+      if (g_app_process_host_context != nullptr) {
+        env->functions->DeleteGlobalRef(env, g_app_process_host_context);
+      }
+      g_app_process_host_context = global;
+    }
+    // 借用能力接线：类元数据解析用这个 Context 的 ClassLoader。
+    HostInstallBorrowClassLoader(env, host_context);
+  }
   if (runtime_dex_path == nullptr || apk_path == nullptr) return 0;
   const char* runtime = env->functions->GetStringUTFChars(env, runtime_dex_path, nullptr);
   const char* apk = env->functions->GetStringUTFChars(env, apk_path, nullptr);
@@ -3347,9 +3471,14 @@ void NativeStopAppProcess(JNIEnv*, jclass, jint id) {
   process->session.stop_requested = true;
 }
 
-void NativeReleaseAppProcess(JNIEnv*, jclass, jint id) {
+void NativeReleaseAppProcess(JNIEnv* env, jclass, jint id) {
   dexvm::runtime::ApplyPendingContextPermissionRevocations();
   dexvm::session::AppProcessManager::Instance().Release(id);
+  // 借用锚点随进程释放（global ref 不留给已销毁的宿主 Activity）。
+  if (g_app_process_host_context != nullptr) {
+    env->functions->DeleteGlobalRef(env, g_app_process_host_context);
+    g_app_process_host_context = nullptr;
+  }
 }
 
 void NativeRequestAppProcessSnapshot(JNIEnv*, jclass, jint id) {
@@ -3684,7 +3813,8 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(dexvm::contract::NativeSetHostValues)},
     {"nativeRunApkSession", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeRunApkSession)},
-    {"nativeCreateAppProcess", "(Ljava/lang/String;Ljava/lang/String;)I",
+    {"nativeCreateAppProcess",
+     "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)I",
      reinterpret_cast<void*>(NativeCreateAppProcess)},
     {"nativeRunAppProcess",
      "(ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;",

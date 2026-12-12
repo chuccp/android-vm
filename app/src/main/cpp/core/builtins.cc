@@ -929,6 +929,9 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/lang/CarrierThreadHandle;", "nativeHardwareConcurrency", {}, "I",
        CarrierHandleHardwareConcurrency},
       {"Ljava/lang/CarrierThreadHandle;", "nativeClose", {"J"}, "V", CarrierHandleClose},
+      // android.util.Log 的宿主输出缝（guest 的 Log 在 lib）。
+      {"Landroid/util/VmHostLog;", "println", {"I", "Ljava/lang/String;", "Ljava/lang/String;"},
+       "I", VmHostLogPrintln},
       // Guest Java thread classes: only scheduler/storage seams cross into C++.
       {"Ljava/lang/VmThread;", "initialize", {"Ljava/lang/Thread;", "Z"}, "J",
        VmThreadInitialize},

@@ -11,6 +11,10 @@
 
 #include <unistd.h>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -399,6 +403,39 @@ VObject* EnsureMainLooper(VMState& state) {
 }
 
 }  // namespace
+
+// android.util.Log 的宿主输出缝：guest 侧 Log 全在 lib，这里只做"写 logcat"。
+Value VmHostLogPrintln(VMState& state, VObject* self, const Value* args, size_t n,
+                       bool* ok) {
+  (void)state;
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 3) return r;
+  const int32_t priority = args[0].i;
+  std::string tag = args[1].ref != nullptr
+                        ? static_cast<VString*>(args[1].ref)->ToModifiedUtf8()
+                        : std::string("GuestLog");
+  std::string message =
+      args[2].ref != nullptr
+          ? static_cast<VString*>(args[2].ref)->ToModifiedUtf8()
+          : std::string();
+  int level = ANDROID_LOG_INFO;
+  switch (priority) {
+    case 2: level = ANDROID_LOG_VERBOSE; break;
+    case 3: level = ANDROID_LOG_DEBUG; break;
+    case 5: level = ANDROID_LOG_WARN; break;
+    case 6: level = ANDROID_LOG_ERROR; break;
+    case 7: level = ANDROID_LOG_FATAL; break;
+    default: break;
+  }
+#if defined(__ANDROID__)
+  __android_log_print(level, tag.empty() ? "GuestLog" : tag.c_str(), "%s",
+                      message.c_str());
+#endif
+  r.i = static_cast<int32_t>(message.size());
+  return r;
+}
 
 Value VmLooperPrepare(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   *ok = true;

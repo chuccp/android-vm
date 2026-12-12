@@ -488,11 +488,21 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
       if (VClass* k = FindClassInLoaderChain(st, desc)) return k;
     }
   }
-  // Bridge-only classes are the final fallback after runtime-lib (boot) and
-  // the target APK loader have had a chance to define the class.
-  if (bridge_class_resolver_ != nullptr) {
-    if (VClass* bridged =
-            bridge_class_resolver_(this, state, desc)) {
+  // 类供给的边界（Android 语义 + 体积折中）：
+  //   - lib 的目标是"全量 android.jar"，但体积太大放不下，因此 java.* / javax.*
+  //     允许经反射借用宿主实现——借的是实现，不改流程语义（VM 流程仍按 AOSP）；
+  //   - 其余（android.view/widget/androidx 等）禁止按类回落：Android 里类供给由
+  //     单一 ClassLoader 链完成，父类缺失即 NoClassDefFoundError。偷偷换成宿主
+  //     实现会造出跨世界继承链（androidx.DrawerLayout(guest) extends
+  //     android.view.ViewGroup(host)），在 super.<init> 处炸成 InstantiationException。
+  //     这些类由 lib/builtin 显式供给，缺类必须显式失败。
+  // 实现借用：lib 不整包搬 android.jar/JDK，放不下的类借宿主实现。
+  // 覆盖 java.* / javax.* / android.*（含 android.view.*，这是 REV-1.12 的形态：
+  // View 树 owner = 宿主反射）。借的是实现，流程语义仍按 AOSP。
+  if (bridge_class_resolver_ != nullptr &&
+      (desc.rfind("Ljava/", 0) == 0 || desc.rfind("Ljavax/", 0) == 0 ||
+       desc.rfind("Landroid/", 0) == 0)) {
+    if (VClass* bridged = bridge_class_resolver_(this, state, desc)) {
       return bridged;
     }
     if (state != nullptr && state->HasPendingException()) return nullptr;

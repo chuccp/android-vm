@@ -1641,8 +1641,12 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     added->push_back("method PackageManager.{getPackageInfo,getApplicationInfo}(String,int)");
   }
   // android.app.ContextImpl（AOSP：ContextImpl extends Context）
-  VClass* ci = make("Landroid/app/ContextImpl;", context, 16);
-  if (ci != nullptr) {
+  // runtime-lib 已提供同名 dex 类（VM 自造 base Context）时不再注册内建副本，
+  // 否则同名类双重登记；此时方法面由 lib Context -> VmContext 承接。
+  VClass* ci = linker->FindClass("Landroid/app/ContextImpl;");
+  const bool ci_from_dex = ci != nullptr;
+  if (ci == nullptr) ci = make("Landroid/app/ContextImpl;", context, 16);
+  if (ci != nullptr && !ci_from_dex) {
     AddIntrinsic(ci, "getPackageManager", {}, "Landroid/content/pm/PackageManager;", kPublic,
                  I_GetPackageManager);
     AddIntrinsic(ci, "getPackageName", {}, "Ljava/lang/String;", kPublic, I_GetPackageName);

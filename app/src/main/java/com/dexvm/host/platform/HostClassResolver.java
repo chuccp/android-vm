@@ -21,6 +21,21 @@ public final class HostClassResolver {
     private HostClassResolver() {
     }
 
+    // 借用锚点：nativeCreateAppProcess 传入的 hostContext.getClassLoader()。
+    // 类元数据解析走宿主真实 loader（借用），而不是本类固定的 loader；未设置时回落。
+    private static volatile ClassLoader sBorrowLoader;
+    private static final ClassLoader SELF_LOADER =
+            HostClassResolver.class.getClassLoader();
+
+    public static void useClassLoader(ClassLoader loader) {
+        sBorrowLoader = loader;
+    }
+
+    private static ClassLoader resolveLoader() {
+        ClassLoader loader = sBorrowLoader;
+        return loader != null ? loader : SELF_LOADER;
+    }
+
     /** Resolves an XML tag without maintaining a per-widget allowlist. */
     public static String resolveViewTag(String tag) {
         if (tag == null || tag.isEmpty()) return "";
@@ -36,7 +51,7 @@ public final class HostClassResolver {
         for (String candidate : candidates) {
             try {
                 Class<?> type = Class.forName(
-                        candidate, false, HostClassResolver.class.getClassLoader());
+                        candidate, false, resolveLoader());
                 if (View.class.isAssignableFrom(type)) return descriptor(type);
             } catch (ClassNotFoundException ignored) {
             } catch (Throwable error) {
@@ -59,7 +74,7 @@ public final class HostClassResolver {
                 total++;
                 try {
                     Class<?> type = Class.forName(
-                            name, false, HostClassResolver.class.getClassLoader());
+                            name, false, resolveLoader());
                     resolved++;
                     if (View.class.isAssignableFrom(type)) views++;
                     if (Activity.class.isAssignableFrom(type)) activities++;
@@ -87,7 +102,7 @@ public final class HostClassResolver {
                 if (name.isEmpty()) continue;
                 try {
                     pending.addLast(Class.forName(
-                            name, false, HostClassResolver.class.getClassLoader()));
+                            name, false, resolveLoader()));
                 } catch (Throwable ignored) {
                 }
             }
@@ -136,7 +151,7 @@ public final class HostClassResolver {
             String returnDescriptor = line.substring(close + 1);
             try {
                 Class<?> owner = Class.forName(
-                        ownerName, false, HostClassResolver.class.getClassLoader());
+                        ownerName, false, resolveLoader());
                 int modifiers;
                 if ("<init>".equals(methodName)) {
                     Constructor<?> constructor = findConstructor(owner, parameterText);
@@ -178,7 +193,7 @@ public final class HostClassResolver {
             String fieldDescriptor = line.substring(colon + 1);
             try {
                 Class<?> owner = Class.forName(
-                        ownerName, false, HostClassResolver.class.getClassLoader());
+                        ownerName, false, resolveLoader());
                 Field field = findField(owner, fieldName, fieldDescriptor);
                 if (field == null) continue;
                 if (out.length() > 0) out.append('\n');
@@ -196,7 +211,7 @@ public final class HostClassResolver {
     public static String describeClassMethods(String ownerName) {
         try {
             Class<?> owner = Class.forName(
-                    ownerName, false, HostClassResolver.class.getClassLoader());
+                    ownerName, false, resolveLoader());
             String ownerDescriptor = descriptor(owner);
             StringBuilder out = new StringBuilder();
             for (Constructor<?> constructor : owner.getDeclaredConstructors()) {
@@ -220,7 +235,7 @@ public final class HostClassResolver {
     public static String describeClassFields(String ownerName) {
         try {
             Class<?> owner = Class.forName(
-                    ownerName, false, HostClassResolver.class.getClassLoader());
+                    ownerName, false, resolveLoader());
             String ownerDescriptor = descriptor(owner);
             StringBuilder out = new StringBuilder();
             for (Field field : owner.getDeclaredFields()) {

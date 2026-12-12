@@ -773,12 +773,96 @@ void ApplyCoordinatorBehavior(InflateContext& ctx, VObject* lp, const std::strin
   if (!InvokeMethod(ctx.state, set, av, 2, &rv)) ctx.state.ClearException();
 }
 
+// 桥接类（宿主借用面）在类链上带 __hostHandle 槽（runtime_contract 的
+// FindHostObjectHandleField 同口径）。
+bool IsHostBorrowedClass(VClass* klass) {
+  for (VClass* k = klass; k != nullptr; k = k->super_class) {
+    for (auto& f : k->instance_fields) {
+      if (f.name == "__hostHandle" && f.type_descriptor == "J") return true;
+    }
+  }
+  return false;
+}
+
+// 宿主借用的容器：generateLayoutParams(AttributeSet) 是宿主代码。属性集传 null
+// 时宿主 LayoutParams(Context, attrs) 只能走主题链——而且那个 Context 是宿主
+// Activity（宿主主题没有 layout_width 等 guest 属性），必抛「You must supply a
+// layout_width attribute」。这里不再让宿主解析属性：先问容器要一个默认 LP 探出
+// 宿主 LP 类，再以引擎已解析的数值构造（(II)[F] 无 Context/AttributeSet 入参），
+// 边距用宿主 setMargins 落位。
+VObject* MakeNumericLayoutParams(InflateContext& ctx, VObject* parent,
+                                 const LayoutOverrides& ov) {
+  if (parent == nullptr || parent->klass == nullptr) return nullptr;
+  Value tmpl{};
+  if (!InvokeVirtualByName(ctx.state, parent, "generateDefaultLayoutParams", {},
+                           "Landroid/view/ViewGroup$LayoutParams;", nullptr, 0, &tmpl,
+                           {false, VirtualCallFailure::kReturnFalse})) {
+    ctx.state.ClearException();
+    return nullptr;
+  }
+  VObject* probe = reinterpret_cast<VObject*>(tmpl.ref);
+  if (probe == nullptr || probe->klass == nullptr) return nullptr;
+  VClass* lp_cls = probe->klass;
+  bool with_weight = ov.weight != 0.0f;
+  VMethod* ctor = nullptr;
+  if (with_weight) {
+    for (auto& m : lp_cls->direct_methods) {
+      if (m.name == "<init>" && m.param_types.size() == 3 &&
+          m.param_types[0] == "I" && m.param_types[1] == "I" &&
+          m.param_types[2] == "F") {
+        ctor = &m;
+        break;
+      }
+    }
+  }
+  if (ctor == nullptr) {
+    with_weight = false;
+    for (auto& m : lp_cls->direct_methods) {
+      if (m.name == "<init>" && m.param_types.size() == 2 &&
+          m.param_types[0] == "I" && m.param_types[1] == "I") {
+        ctor = &m;
+        break;
+      }
+    }
+  }
+  if (ctor == nullptr) return nullptr;
+  VObject* lp = ctx.state.linker->AllocObject(lp_cls);
+  if (lp == nullptr) return nullptr;
+  Value cargs[4] = {};
+  cargs[0].ref = reinterpret_cast<ObjHeader*>(lp);
+  cargs[1].i = ov.width;
+  cargs[2].i = ov.height;
+  cargs[3].f = ov.weight;
+  Value rv{};
+  if (!InvokeMethod(ctx.state, ctor, cargs, with_weight ? 4 : 3, &rv)) {
+    ctx.state.ClearException();
+    return nullptr;
+  }
+  if (ov.margin_left != 0 || ov.margin_top != 0 || ov.margin_right != 0 ||
+      ov.margin_bottom != 0) {
+    Value margs[4] = {};
+    margs[0].i = ov.margin_left;
+    margs[1].i = ov.margin_top;
+    margs[2].i = ov.margin_right;
+    margs[3].i = ov.margin_bottom;
+    Value ignored{};
+    if (!InvokeVirtualByName(ctx.state, lp, "setMargins", {"I", "I", "I", "I"}, "V",
+                             margs, 4, &ignored,
+                             {false, VirtualCallFailure::kReturnFalse})) {
+      ctx.state.ClearException();
+    }
+  }
+  return lp;
+}
+
 void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
                           const LayoutOverrides& ov) {
   // AOSP：子 View 的 LayoutParams 由父容器 generateLayoutParams(AttributeSet) 产
   // 生（各 ViewGroup 自有 LP 类型——DrawerLayout/RelativeLayout 等强转依赖）。
   VObject* lp = nullptr;
-  if (parent != nullptr) {
+  // 宿主借用的容器（类上有 __hostHandle 槽）不能用宿主 generateLayoutParams：
+  // 属性集为 null 时宿主侧必抛（见 MakeNumericLayoutParams 注记）。
+  if (parent != nullptr && !IsHostBorrowedClass(parent->klass)) {
     VMethod* impl = FindCovariantMethod(
         parent->klass, "generateLayoutParams", {"Landroid/util/AttributeSet;"});
     if (impl != nullptr) {
@@ -829,6 +913,7 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
 #endif
     }
   }
+  if (lp == nullptr) lp = MakeNumericLayoutParams(ctx, parent, ov);
   if (lp == nullptr) {
     VClass* lp_cls = ctx.state.linker->FindClass("Landroid/widget/LinearLayout$LayoutParams;");
     if (lp_cls == nullptr) return;

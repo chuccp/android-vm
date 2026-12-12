@@ -139,26 +139,42 @@ LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest) {
 }
 
 dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
-                                           const std::vector<apk::MetaEntry>& metas) {
+                                           const std::vector<apk::MetaEntry>& metas,
+                                           std::string* error) {
   if (metas.empty()) return nullptr;  // AOSP：无 <meta-data> = metaData null
   VClass* b = state.linker->FindClass("Landroid/os/Bundle;");
-  if (b == nullptr) return nullptr;
+  if (b == nullptr) {
+    if (error != nullptr) *error = "metaData: Landroid/os/Bundle; class missing";
+    return nullptr;
+  }
   VObject* bundle = state.linker->AllocObject(b);
-  if (bundle == nullptr) return nullptr;
+  if (bundle == nullptr) {
+    if (error != nullptr) *error = "metaData: Bundle alloc failed (OOM)";
+    return nullptr;
+  }
   if (!CallGuest(state, bundle, "<init>", {}, "V", nullptr, 0)) {
+    if (error != nullptr) *error = "metaData: Bundle.<init> failed";
     state.ClearException();
     return nullptr;
   }
   for (const auto& m : metas) {
     Value args[2] = {};
     VString* key = AllocUtf8String(state, m.name);
-    if (key == nullptr) return nullptr;
+    if (key == nullptr) {
+      if (error != nullptr) *error = "metaData: key string alloc failed: " + m.name;
+      return nullptr;
+    }
     args[0].ref = reinterpret_cast<ObjHeader*>(key);
     bool ok = false;
+    const char* type_name = "unknown";
     switch (m.type) {
       case apk::MetaEntry::Type::kString: {
+        type_name = "String";
         VString* v = AllocUtf8String(state, m.str);
-        if (v == nullptr) return nullptr;
+        if (v == nullptr) {
+          if (error != nullptr) *error = "metaData: value string alloc failed: " + m.name;
+          return nullptr;
+        }
         args[1].ref = reinterpret_cast<ObjHeader*>(v);
         ok = CallGuest(state, bundle, "putString", {"Ljava/lang/String;", "Ljava/lang/String;"},
                        "V", args, 2);
@@ -166,14 +182,17 @@ dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
       }
       case apk::MetaEntry::Type::kInt:
       case apk::MetaEntry::Type::kResource:  // AOSP parseMetaData：resource -> putInt(resId)
+        type_name = m.type == apk::MetaEntry::Type::kInt ? "Int" : "Resource";
         args[1].l = m.num;
         ok = CallGuest(state, bundle, "putInt", {"Ljava/lang/String;", "I"}, "V", args, 2);
         break;
       case apk::MetaEntry::Type::kBool:
+        type_name = "Boolean";
         args[1].l = m.num != 0 ? 1 : 0;
         ok = CallGuest(state, bundle, "putBoolean", {"Ljava/lang/String;", "Z"}, "V", args, 2);
         break;
       case apk::MetaEntry::Type::kFloat: {
+        type_name = "Float";
         uint32_t bits = 0;
         std::memcpy(&bits, &m.f, sizeof(bits));
         args[1].l = bits;
@@ -182,6 +201,10 @@ dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
       }
     }
     if (!ok) {
+      if (error != nullptr) {
+        *error = std::string("metaData: put") + type_name + " failed: " + m.name;
+        if (state.HasPendingException()) *error += " (" + m.name + ")";
+      }
       state.ClearException();
       return nullptr;
     }
@@ -380,11 +403,18 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
 dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
                                               const std::string& package_name,
                                               const apk::ProviderEntry& entry,
-                                              dexvm::runtime::VObject** out) {
+                                              dexvm::runtime::VObject** out,
+                                              std::string* error) {
   VClass* klass = state.linker->FindClass("Landroid/content/pm/ProviderInfo;");
-  if (klass == nullptr) return nullptr;
+  if (klass == nullptr) {
+    if (error != nullptr) *error = "ProviderInfo: Landroid/content/pm/ProviderInfo; class missing";
+    return nullptr;
+  }
   VObject* info = state.linker->AllocObject(klass);
-  if (info == nullptr) return nullptr;
+  if (info == nullptr) {
+    if (error != nullptr) *error = "ProviderInfo: instance alloc failed (OOM)";
+    return nullptr;
+  }
   const apk::ProviderEntry& e = entry;
   auto set_str = [&](const char* field, const std::string& v) {
     if (v.empty()) return;  // AOSP：未声明属性保持 null
@@ -433,9 +463,14 @@ dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
   }
   // metaData：<meta-data> 投影（AOSP：无 <meta-data> = null）
   if (!e.meta_data.empty()) {
-    VObject* bundle = AssembleMetaBundle(state, e.meta_data);
+    std::string bundle_error;
+    VObject* bundle = AssembleMetaBundle(state, e.meta_data, &bundle_error);
     if (bundle == nullptr) {
-      return nullptr;  // 装配失败（Bundle 不可得/put 抛）；调用方诊断
+      if (error != nullptr) {
+        *error = bundle_error.empty() ? std::string("metaData: Bundle assembly failed")
+                                      : bundle_error;
+      }
+      return nullptr;
     }
     VField* md_f = FindInstanceField(klass, "metaData");
     if (md_f != nullptr) SetRefField(info, md_f->offset, bundle);
@@ -483,11 +518,14 @@ static void RegisterProviderAuthorities(VMState& state, const std::string& autho
 // attachInfo 链装配入口（诊断收口；实例 = AssembleProviderInfo 同型）
 bool LifecycleDriver::BuildProviderInfo(const LifecycleConfig& config, const ProviderSpec& spec,
                                         VObject** out) {
-  VObject* info = AssembleProviderInfo(state_, config.package_name, spec.entry, out);
+  std::string reason;
+  VObject* info =
+      AssembleProviderInfo(state_, config.package_name, spec.entry, out, &reason);
   if (info == nullptr) {
-    RecordProviderRegistration("attach-reg " + spec.class_name + " FAILED (assembly)");
-    return Fail(state_.HasPendingException() ? "ProviderInfo assembly: " + TakeExceptionDiagnosis()
-                                            : "ProviderInfo assembly failed (OOM or metaData put)");
+    RecordProviderRegistration("attach-reg " + spec.class_name + " FAILED: " + reason);
+    return Fail(state_.HasPendingException()
+                    ? "ProviderInfo assembly: " + TakeExceptionDiagnosis()
+                    : "ProviderInfo assembly failed: " + reason);
   }
   // 兜底注册（预装配若有遗漏，本次 attach 前自注册 -> 自身 resolveContentProvider
   // 命中；FileProvider.getPathStrategy 消费面；AOSP 语义 PMS 先于 attach 全知）。
@@ -514,9 +552,10 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
   provider_registration_.clear();
   for (const ProviderSpec& p : config.providers) {
     VObject* info = nullptr;
-    if (AssembleProviderInfo(state_, config.package_name, p.entry, &info) == nullptr) {
+    std::string reason;
+    if (AssembleProviderInfo(state_, config.package_name, p.entry, &info, &reason) == nullptr) {
       state_.ClearException();
-      RecordProviderRegistration("pre-reg " + p.class_name + " FAILED (assembly)");
+      RecordProviderRegistration("pre-reg " + p.class_name + " FAILED: " + reason);
       continue;
     }
     RegisterProviderAuthorities(state_, p.entry.authorities, info);
@@ -597,7 +636,10 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
           *reason = error_;
           return false;
         }
-        if (!Instantiate("android.content.ContextWrapper", &base_context_)) {
+        // base Context 由 VM 自己构造（AOSP ContextImpl）：叶子 Context 承接
+        // 包名/资源/主题/服务（全走 VmContext）。不能传 mBase=null 的
+        // ContextWrapper——那会让 getBaseContext/getPackageName/getAssets 全 null。
+        if (!Instantiate("android.app.ContextImpl", &base_context_)) {
           *reason = error_;
           return false;
         }

@@ -37,8 +37,10 @@ LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest);
 // <meta-data> 投影 -> android.os.Bundle（typed value 分型 put：string/int/bool/
 // float/resource->int；AOSP parseMetaData 同口径）。空清单 / 无 Bundle 类 /
 // 构造失败 -> nullptr（AOSP：无 <meta-data> = metaData null）。
+// error（可选）给出可归因的失败原因（类缺失 / 分配失败 / 某个 key 的 put 失败）。
 dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
-                                           const std::vector<apk::MetaEntry>& metas);
+                                           const std::vector<apk::MetaEntry>& metas,
+                                           std::string* error = nullptr);
 
 // PackageInfo.versionCode/versionName = manifest 真值（字段按名定位；
 // semface（contract/host_jni/runtime_contract.cpp）与宿主测试共用同一投影）。
@@ -52,7 +54,8 @@ void ProjectPackageInfo(dexvm::runtime::VMState& state, dexvm::runtime::VObject*
 dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
                                               const std::string& package_name,
                                               const apk::ProviderEntry& entry,
-                                              dexvm::runtime::VObject** out);
+                                              dexvm::runtime::VObject** out,
+                                              std::string* error = nullptr);
 
 // Resources 面字节缝挂载（session arsc/zip/AXML -> framework_builtins 钩子；
 // 幂等；LifecycleDriver::Run 入口自挂，设备/宿主测试零额外接线）。

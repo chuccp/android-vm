@@ -32,6 +32,24 @@ public class PackageManager {
         return info;
     }
 
+    /**
+     * AOSP PackageManager.getText(packageName, resid, appInfo)：资源面尚未在 VM 接线，
+     * 查无即 null（不伪造文案）。
+     */
+    public CharSequence getText(String packageName, int resid,
+                                ApplicationInfo appInfo) {
+        return null;
+    }
+
+    /**
+     * AOSP PackageManager.getXml(packageName, resid, appInfo)：AXML 解析面尚未接线，
+     * 查无即 null（PackageItemInfo.loadXmlMetaData 会据此返回 null）。
+     */
+    public android.content.res.XmlResourceParser getXml(String packageName, int resid,
+                                                        ApplicationInfo appInfo) {
+        return null;
+    }
+
     public boolean hasSystemFeature(String feature) {
         return false;
     }

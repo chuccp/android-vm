@@ -522,7 +522,8 @@ public class MainActivity extends Activity {
                     Log.i(TAG_OPEN,
                             NativeBridge.nativeInspectBridgeDemand(apkPath, runtimeDex));
                 }
-                processId = NativeBridge.nativeCreateAppProcess(runtimeDex, apkPath);
+                processId = NativeBridge.nativeCreateAppProcess(
+                        MainActivity.this, runtimeDex, apkPath);
                 if (processId <= 0) throw new IllegalStateException("无法创建 VM 应用进程");
                 task.processId = processId;
                 NativeBridge.nativeSetAppProcessWindowSize(

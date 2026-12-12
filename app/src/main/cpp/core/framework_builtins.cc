@@ -2700,40 +2700,10 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
   //   超链双命中。值装配 = 生命周期驱动侧
   // framework/lifecycle_driver.cc AssembleProviderInfo，manifest 值投影源 =
   // apk::ProviderEntry。
-  VClass* package_item_info =
-      MakeClass(linker, &all, "Landroid/content/pm/PackageItemInfo;", object, 64, kAccPublic);
-  if (package_item_info != nullptr) {
-    AddInstanceField(package_item_info, "name", "Ljava/lang/String;", 0);
-    AddInstanceField(package_item_info, "packageName", "Ljava/lang/String;", 8);
-    AddInstanceField(package_item_info, "metaData", "Landroid/os/Bundle;", 56);
-    // AOSP PackageItemInfo.loadXmlMetaData：meta-data 资源 id -> pm.
-    // getResourcesForApplication(this.applicationInfo).getXml(resId)（FileProvider
-    // FILE_PROVIDER_PATHS 消费面；无 meta-data/id = null）。AOSP 声明类即本类。
-    AddIntrinsicMethod(package_item_info, "loadXmlMetaData",
-                       {"Landroid/content/pm/PackageManager;", "Ljava/lang/String;"},
-                       "Landroid/content/res/XmlResourceParser;", pub, PILoadXmlMetaData);
-  }
-  VClass* component_info =
-      MakeClass(linker, &all, "Landroid/content/pm/ComponentInfo;", package_item_info, 80,
-                kAccPublic);
-  if (component_info != nullptr) {
-    AddInstanceField(component_info, "processName", "Ljava/lang/String;", 16);
-    AddInstanceField(component_info, "applicationInfo", "Landroid/content/pm/ApplicationInfo;", 48);
-    AddInstanceField(component_info, "exported", "Z", 64);
-    AddInstanceField(component_info, "enabled", "Z", 72);
-  }
-  VClass* provider_info =
-      MakeClass(linker, &all, "Landroid/content/pm/ProviderInfo;", component_info, 112,
-                kAccPublic);
-  if (provider_info != nullptr) {
-    AddInstanceField(provider_info, "authority", "Ljava/lang/String;", 24);
-    AddInstanceField(provider_info, "readPermission", "Ljava/lang/String;", 32);
-    AddInstanceField(provider_info, "writePermission", "Ljava/lang/String;", 40);
-    AddInstanceField(provider_info, "multiprocess", "Z", 80);
-    AddInstanceField(provider_info, "initOrder", "I", 88);
-    AddInstanceField(provider_info, "pathPermissions", "[Landroid/content/pm/PathPermission;", 96);
-    AddInstanceField(provider_info, "grantUriPermissions", "Z", 104);
-  }
+  // PackageItemInfo / ComponentInfo / ProviderInfo 已按 AOSP 形态归 runtime-lib
+  // （纯 Java 数据类，零 native）：C++ 不再造类，避免同 descriptor 双 owner。
+  // 值装配仍由 framework/lifecycle_driver.cc AssembleProviderInfo 负责，
+  // 字段按名定位（name/packageName/authority/readPermission/...）。
   // pm 信息族续（ServiceInfo/ActivityInfo/ApplicationInfo/PackageInfo）按既有
   // 分工归 semface（contract/host_jni/runtime_contract.cpp Complete：同 ApplicationInfo 形态
   // 值投影；framework_builtins 不重复登记防双 VClass 换布局红线）。
@@ -2888,48 +2858,9 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(pm_cls, "setApplicationEnabledSetting",
                        {"Ljava/lang/String;", "I", "I"}, "V", pub, NoOp);
   }
-  // ActivityInfo（AOSP 类链 PackageItemInfo <- ComponentInfo <- ActivityInfo；
-  // PM.getActivityInfo 返回面——ActivityInfo.name/packageName/applicationInfo/
-  // metaData/theme/launchMode/configChanges 等字段在父链上）
-  VClass* activity_info =
-      MakeClass(linker, &all, "Landroid/content/pm/ActivityInfo;", component_info, 104,
-                kAccPublic);
-  if (activity_info != nullptr) {
-    const struct {
-      const char* name;
-      int32_t value;
-    } orientation_fields[] = {
-        {"SCREEN_ORIENTATION_UNSET", -2},
-        {"SCREEN_ORIENTATION_UNSPECIFIED", -1},
-        {"SCREEN_ORIENTATION_LANDSCAPE", 0},
-        {"SCREEN_ORIENTATION_PORTRAIT", 1},
-        {"SCREEN_ORIENTATION_USER", 2},
-        {"SCREEN_ORIENTATION_BEHIND", 3},
-        {"SCREEN_ORIENTATION_SENSOR", 4},
-        {"SCREEN_ORIENTATION_NOSENSOR", 5},
-        {"SCREEN_ORIENTATION_SENSOR_LANDSCAPE", 6},
-        {"SCREEN_ORIENTATION_SENSOR_PORTRAIT", 7},
-        {"SCREEN_ORIENTATION_REVERSE_LANDSCAPE", 8},
-        {"SCREEN_ORIENTATION_REVERSE_PORTRAIT", 9},
-        {"SCREEN_ORIENTATION_FULL_SENSOR", 10},
-        {"SCREEN_ORIENTATION_USER_LANDSCAPE", 11},
-        {"SCREEN_ORIENTATION_USER_PORTRAIT", 12},
-        {"SCREEN_ORIENTATION_FULL_USER", 13},
-        {"SCREEN_ORIENTATION_LOCKED", 14},
-    };
-    for (const auto& field : orientation_fields) {
-      AddStaticField(activity_info, field.name, "I");
-      activity_info->static_fields.back().access_flags =
-          kAccPublic | kAccStatic | kAccFinal;
-      activity_info->static_storage.back().i = field.value;
-    }
-    AddInstanceField(activity_info, "theme", "I", 80);
-    AddInstanceField(activity_info, "launchMode", "I", 88);
-    AddInstanceField(activity_info, "configChanges", "I", 92);
-    // androidx NavUtils.getParentActivityName 直接读 parentActivityName 字段；
-    // 缺字段会让 Activity.onCreate 抛 NoSuchFieldError（LauncherActivity 实锤）。
-    AddInstanceField(activity_info, "parentActivityName", "Ljava/lang/String;", 96);
-  }
+  // ActivityInfo 同样按 AOSP 形态归 runtime-lib（纯 Java 数据类）：字段与
+  // SCREEN_ORIENTATION_* 常量都在 lib 声明，C++ 不再造类（防同 descriptor 双 owner
+  // 以及父类布局冲突——它的父类 ComponentInfo 已归 lib）。
 
   // com.dexvm.runtime.Host：宿主桥接值面（telephony.* 等系统服务真值快照；
   // 宿主 Java 经 nativeSetHostValues 推入）。lib 同名源仅为 Java 可见入口。
@@ -3008,6 +2939,28 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
           result.ref = reinterpret_cast<ObjHeader*>(array);
           return result;
         });
+  }
+
+  // android.view.LayoutInflater$Factory / $Factory2（AOSP 接口面）：androidx 的
+  // FragmentLayoutInflaterFactory 等实现类需要 implements 它们。android.view.*
+  // 不回落宿主（REV-1.13），因此必须由内建显式供给，否则链接期报
+  // "interface not found"（实测：activity.create 卡死点）。
+  VClass* lf_factory = MakeClass(linker, &all, "Landroid/view/LayoutInflater$Factory;",
+                                 object, 0, kAccPublic | kAccInterface | kAccAbstract);
+  if (lf_factory != nullptr) {
+    AddMethodSkeleton(lf_factory, "onCreateView",
+                      {"Ljava/lang/String;", "Landroid/content/Context;",
+                       "Landroid/util/AttributeSet;"},
+                      "Landroid/view/View;", pub);
+  }
+  VClass* lf_factory2 = MakeClass(linker, &all, "Landroid/view/LayoutInflater$Factory2;",
+                                  lf_factory != nullptr ? lf_factory : object, 0,
+                                  kAccPublic | kAccInterface | kAccAbstract);
+  if (lf_factory2 != nullptr) {
+    AddMethodSkeleton(lf_factory2, "onCreateView",
+                      {"Landroid/view/View;", "Ljava/lang/String;", "Landroid/content/Context;",
+                       "Landroid/util/AttributeSet;"},
+                      "Landroid/view/View;", pub);
   }
 
   // android.view.VmLayoutHost：lib VmLayoutInflater 的平台钩子（资源布局引擎

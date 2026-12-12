@@ -1,0 +1,446 @@
+package java.util;
+
+/**
+ * Guest-side java.util.Collections（lib 实现，零宿主依赖）。
+ *
+ * <p>为什么必须在 lib：lib 版集合（ArrayList/HashMap/HashSet）是 guest 对象、没有
+ * 宿主句柄。一旦把它们作为参数交给宿主桥（例如宿主版 Collections.synchronizedMap），
+ * 参数编码只能降级成 null，宿主编排即 NPE。集合工具与集合本体必须同侧。
+ */
+public final class Collections {
+    private Collections() {
+    }
+
+    public static <T> List<T> emptyList() {
+        return new ArrayList<T>();
+    }
+
+    public static <T> Set<T> emptySet() {
+        return new HashSet<T>();
+    }
+
+    public static <K, V> Map<K, V> emptyMap() {
+        return new HashMap<K, V>();
+    }
+
+    public static <T> List<T> singletonList(T o) {
+        List<T> list = new ArrayList<T>(1);
+        list.add(o);
+        return list;
+    }
+
+    public static <T> Set<T> singleton(T o) {
+        Set<T> set = new HashSet<T>();
+        set.add(o);
+        return set;
+    }
+
+    public static <K, V> Map<K, V> singletonMap(K key, V value) {
+        Map<K, V> map = new HashMap<K, V>();
+        map.put(key, value);
+        return map;
+    }
+
+    @SafeVarargs
+    public static <T> boolean addAll(Collection<? super T> c, T... elements) {
+        boolean changed = false;
+        for (int i = 0; i < elements.length; i++) changed |= c.add(elements[i]);
+        return changed;
+    }
+
+    public static void reverse(List<?> list) {
+        int size = list.size();
+        for (int i = 0, j = size - 1; i < j; i++, j--) {
+            swap(list, i, j);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> void swap(List<T> list, int i, int j) {
+        T a = list.get(i);
+        list.set(i, list.get(j));
+        list.set(j, a);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <T extends Comparable<? super T>> void sort(List<T> list) {
+        Comparator<T> natural = new Comparator<T>() {
+            @Override
+            public int compare(T o1, T o2) {
+                return o1 == null ? (o2 == null ? 0 : -1) : o1.compareTo(o2);
+            }
+        };
+        sort(list, natural);
+    }
+
+    /** 归并排序（稳定，O(n log n)）；不改动了 Iterator 的语义，仅重排元素槽。 */
+    public static <T> void sort(List<T> list, Comparator<? super T> c) {
+        if (list == null || list.size() < 2) return;
+        Object[] data = list.toArray();
+        mergeSort(data, 0, data.length, c);
+        for (int i = 0; i < data.length; i++) {
+            @SuppressWarnings("unchecked")
+            T value = (T) data[i];
+            list.set(i, value);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> void mergeSort(Object[] data, int from, int to, Comparator<? super T> c) {
+        if (to - from < 2) return;
+        int mid = (from + to) >>> 1;
+        mergeSort(data, from, mid, c);
+        mergeSort(data, mid, to, c);
+        Object[] merged = new Object[to - from];
+        int l = from;
+        int r = mid;
+        int at = 0;
+        while (l < mid && r < to) {
+            if (c.compare((T) data[r], (T) data[l]) < 0) {
+                merged[at++] = data[r++];
+            } else {
+                merged[at++] = data[l++];
+            }
+        }
+        while (l < mid) merged[at++] = data[l++];
+        while (r < to) merged[at++] = data[r++];
+        for (int i = 0; i < merged.length; i++) data[from + i] = merged[i];
+    }
+
+    public static <K, V> Map<K, V> synchronizedMap(Map<K, V> m) {
+        return new SynchronizedMap<K, V>(m);
+    }
+
+    public static <T> List<T> synchronizedList(List<T> list) {
+        return new SynchronizedList<T>(list);
+    }
+
+    public static <T> Set<T> synchronizedSet(Set<T> s) {
+        return new SynchronizedSet<T>(s);
+    }
+
+    private static final class SynchronizedMap<K, V> implements Map<K, V> {
+        private final Map<K, V> m;
+        private final Object mutex = new Object();
+
+        SynchronizedMap(Map<K, V> delegate) {
+            m = delegate;
+        }
+
+        @Override
+        public int size() {
+            synchronized (mutex) {
+                return m.size();
+            }
+        }
+
+        @Override
+        public boolean isEmpty() {
+            synchronized (mutex) {
+                return m.isEmpty();
+            }
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            synchronized (mutex) {
+                return m.containsKey(key);
+            }
+        }
+
+        @Override
+        public boolean containsValue(Object value) {
+            synchronized (mutex) {
+                return m.containsValue(value);
+            }
+        }
+
+        @Override
+        public V get(Object key) {
+            synchronized (mutex) {
+                return m.get(key);
+            }
+        }
+
+        @Override
+        public V put(K key, V value) {
+            synchronized (mutex) {
+                return m.put(key, value);
+            }
+        }
+
+        @Override
+        public V remove(Object key) {
+            synchronized (mutex) {
+                return m.remove(key);
+            }
+        }
+
+        @Override
+        public void clear() {
+            synchronized (mutex) {
+                m.clear();
+            }
+        }
+
+        @Override
+        public Set<K> keySet() {
+            return m.keySet();
+        }
+
+        @Override
+        public Collection<V> values() {
+            return m.values();
+        }
+
+        @Override
+        public Set<Entry<K, V>> entrySet() {
+            return m.entrySet();
+        }
+    }
+
+    private static final class SynchronizedList<T> implements List<T> {
+        private final List<T> l;
+        private final Object mutex = new Object();
+
+        SynchronizedList(List<T> delegate) {
+            l = delegate;
+        }
+
+        @Override
+        public int size() {
+            synchronized (mutex) {
+                return l.size();
+            }
+        }
+
+        @Override
+        public boolean isEmpty() {
+            synchronized (mutex) {
+                return l.isEmpty();
+            }
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            synchronized (mutex) {
+                return l.contains(o);
+            }
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return l.iterator();
+        }
+
+        @Override
+        public Object[] toArray() {
+            synchronized (mutex) {
+                return l.toArray();
+            }
+        }
+
+        @Override
+        public <S> S[] toArray(S[] a) {
+            synchronized (mutex) {
+                return l.toArray(a);
+            }
+        }
+
+        @Override
+        public boolean add(T e) {
+            synchronized (mutex) {
+                return l.add(e);
+            }
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            synchronized (mutex) {
+                return l.remove(o);
+            }
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> c) {
+            synchronized (mutex) {
+                return l.containsAll(c);
+            }
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends T> c) {
+            synchronized (mutex) {
+                return l.addAll(c);
+            }
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            synchronized (mutex) {
+                return l.removeAll(c);
+            }
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            synchronized (mutex) {
+                return l.retainAll(c);
+            }
+        }
+
+        @Override
+        public void clear() {
+            synchronized (mutex) {
+                l.clear();
+            }
+        }
+
+        @Override
+        public T get(int index) {
+            synchronized (mutex) {
+                return l.get(index);
+            }
+        }
+
+        @Override
+        public T set(int index, T element) {
+            synchronized (mutex) {
+                return l.set(index, element);
+            }
+        }
+
+        @Override
+        public void add(int index, T element) {
+            synchronized (mutex) {
+                l.add(index, element);
+            }
+        }
+
+        @Override
+        public T remove(int index) {
+            synchronized (mutex) {
+                return l.remove(index);
+            }
+        }
+
+        @Override
+        public int indexOf(Object o) {
+            synchronized (mutex) {
+                return l.indexOf(o);
+            }
+        }
+
+        @Override
+        public int lastIndexOf(Object o) {
+            synchronized (mutex) {
+                return l.lastIndexOf(o);
+            }
+        }
+
+        @Override
+        public boolean addAll(int index, Collection<? extends T> c) {
+            synchronized (mutex) {
+                return l.addAll(index, c);
+            }
+        }
+    }
+
+    private static final class SynchronizedSet<T> implements Set<T> {
+        private final Set<T> s;
+        private final Object mutex = new Object();
+
+        SynchronizedSet(Set<T> delegate) {
+            s = delegate;
+        }
+
+        @Override
+        public int size() {
+            synchronized (mutex) {
+                return s.size();
+            }
+        }
+
+        @Override
+        public boolean isEmpty() {
+            synchronized (mutex) {
+                return s.isEmpty();
+            }
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            synchronized (mutex) {
+                return s.contains(o);
+            }
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return s.iterator();
+        }
+
+        @Override
+        public Object[] toArray() {
+            synchronized (mutex) {
+                return s.toArray();
+            }
+        }
+
+        @Override
+        public <S> S[] toArray(S[] a) {
+            synchronized (mutex) {
+                return s.toArray(a);
+            }
+        }
+
+        @Override
+        public boolean add(T e) {
+            synchronized (mutex) {
+                return s.add(e);
+            }
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            synchronized (mutex) {
+                return s.remove(o);
+            }
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> c) {
+            synchronized (mutex) {
+                return s.containsAll(c);
+            }
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends T> c) {
+            synchronized (mutex) {
+                return s.addAll(c);
+            }
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            synchronized (mutex) {
+                return s.removeAll(c);
+            }
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            synchronized (mutex) {
+                return s.retainAll(c);
+            }
+        }
+
+        @Override
+        public void clear() {
+            synchronized (mutex) {
+                s.clear();
+            }
+        }
+    }
+}

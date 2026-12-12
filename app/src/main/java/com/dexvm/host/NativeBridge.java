@@ -94,8 +94,15 @@ public final class NativeBridge {
      */
     public static native String nativeRunApkSession(String runtimeDexPath, String apkPath);
 
-    /** Creates an independent VM-owned application process. */
-    public static native int nativeCreateAppProcess(String runtimeDexPath, String apkPath);
+    /**
+     * Creates an independent VM-owned application process.
+     *
+     * <p>hostContext 只作"借用能力"的锚点：宿主对象/宿主 API 需要真 Context 时
+     * 才有得用。它不参与 guest 语义——guest 拿到的 Context 一律是 lib 的
+     * ContextImpl/VmContext，绝不把宿主 Context 当 guest 的 Context。
+     */
+    public static native int nativeCreateAppProcess(
+            android.content.Context hostContext, String runtimeDexPath, String apkPath);
 
     /** Runs one VM application process on the calling worker thread. */
     public static native String nativeRunAppProcess(

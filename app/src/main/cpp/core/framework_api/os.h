@@ -17,6 +17,9 @@ Value VmLinkedListGet(VMState& state, VObject* self, const Value* args, size_t n
 Value VmLinkedListNode(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
 // android.graphics.VmHostFonts：字体/文本度量桥（framework_font.cc）。
+// android.util.Log 的宿主输出窄缝（guest 的 Log 在 lib，只借 logcat 写入）。
+Value VmHostLogPrintln(VMState& state, VObject* self, const Value* args, size_t n,
+                       bool* ok);
 Value VmHostFontsAvailable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmHostFontsCreateFromFamily(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
