@@ -68,6 +68,11 @@
 > 参与 View 继承链的前缀禁止回落；VM 所有流程一律按 AOSP 语义执行（§3、§16.1
 > REV-1.13）。
 >
+> 1.14 修订（**推翻 1.13 的反射补充条款**）：桥接只留给**能力**——网络、蓝牙、
+> canvas 等经传入的 Context 交给 VM 上下文的能力面，经 lib 窄 facade 的 `native`
+> 声明 + C++ 调宿主实现，勉强算桥接；其它类（值类型、异常、集合、框架/UI 类）一律
+> 由 lib 供给，不得以宿主反射类 / host-backed handle 接入（§3、§16.1 REV-1.14）。
+>
 > 适用范围：`runtime-lib`、DEX VM、`runtime_lib` native primitives、
 > Host JNI contract、宿主 Android Java bridge。
 
@@ -276,14 +281,16 @@ app/src/main/java/com/dexvm/host/
 - 支撑类型 **MUST** 由窄 facade 的实现需求证明其存在。仅因“普通 Java 程序
   也可能用到”“便于复制 JDK/SDK 实现”或“减少一次宿主调用”不能进入
   `runtime-lib`。
-- 普通 JDK/Android SDK 类 **MUST** 通过宿主反射加载；即使某个 lib owner
-  引用了它，也以 host-backed class/handle 接入，不能在 lib 新增同名副本。
-- **类供给口径（REV-1.13）**：lib 是类 owner 的目标形态——理论上应放全量
-  `android.jar`；但整包体积不可接受，因此除上面两类闭包外，JDK/Android SDK 类
-  默认经反射借用宿主实现（host-backed class/handle）。借的是**实现**，不是语义。
-- **只有 lib 自身报错才动 lib**：类缺失/链接失败的默认处置是反射补充；当且仅当
-  报错指向 lib 内的类（`NoClassDefFoundError`、链接错误），才新增或修正
-  `runtime-lib` 实现。不得用反射掩盖 lib 缺类。
+- **类供给口径（REV-1.14，取代 REV-1.13 的「反射体积补充」）**：普通 JDK/Android
+  SDK 类的 owner **MUST** 是 lib（guest 字节码），不得以宿主反射类 / host-backed
+  class/handle 的形态接进 VM。类缺失、链接失败、`AbstractMethodError` 的处置一律是
+  **补 lib**，不得用宿主桥接掩盖。
+- **桥接只留给能力**：唯一允许的桥接形态是「能力经传入的 Context 进入 VM 上下文」
+  ——网络、蓝牙、canvas 这类由宿主提供实现的能力面，经 lib 窄 facade 的 `native`
+  声明 + C++ 侧调宿主完成。能力清单之外的一切（值类型、异常、集合、框架/UI 类）
+  一律走 lib：不新增桥接类、不为普通对象建宿主 handle、不合成宿主对象。
+- 每个新增能力 facade **MUST** 在 §16.1 的记录里点名它属于哪一项能力；说不出能力
+  归属的实现属于普通类，按上一条补 lib。
 - **UI/框架前缀禁止回落**：`android.view/**`、`android.widget/**`、
   `androidx/**` 等参与 View 继承链的类不得按类替换为宿主实现（跨世界继承会在
   `super.<init>` 处抛 `InstantiationException`），必须由 lib 或 C++ 内建显式供给。
@@ -799,9 +806,12 @@ android.content.res.VmResources（native）
 
 Canvas 归属（对应 C11）：
 
-- 现状违规：`android/graphics/Canvas` 由 C++ `MakeCanvasClass`
-  （`framework/render.cc:2655`，注册于 `:2818` / `:3030` / `:3037`）创建，含约 47
-  条 intrinsic，对象只有一个 `long mNativePtr` 字段——公开类归 C++，违反 §1 第 1 条。
+- 已执行（2026-12-12，C11 落地）：`android/graphics/Canvas` 归 runtime-lib
+  （`mNativePtr` + 47 个 `public native`；`<init>` 是真实字节码，只把
+  `nativeInitEmpty`/`nativeInitBitmap` 绑到既有 Canvas* 实现）；C++ `MakeCanvasClass`
+  已删除，注册点只剩 `BindCanvasClass(VClass*)`（`framework/render.cc` 的
+  `RegisterRenderCanvasBootstrap` / `RegisterRenderPipeline`）；卡点见 §9.6 的
+  「设备相位」注记。
 - 目标 owner：runtime-lib `android.graphics.Canvas`（持有 matrix 栈、clip、
   saveCount、宽高、目标 Bitmap）+ 窄 facade `android.graphics.VmCanvas`
   （static native，仅 HOST 后端使用，命名按 §1.1 的「VM 提供 / 混合」档）。
@@ -1008,8 +1018,8 @@ Host -> Guest callback 必须：
 - 一批公开类仍走 `MakeClass`（C7/C8 债务），与命名口径无关；
 - 渲染 seam 仍导出 View 语义状态（`kPropEnabled`/`kPropSelected`/
   `kPropRotation`/`kPropFitsSystemWindows`/`kPropImportantForAccessibility`/
-  `kPropAccessibilityLiveRegion`），且 `android.graphics.Canvas` 仍由 C++
-  `MakeCanvasClass` 持有（§9.6，C11 待执行）；
+  `kPropAccessibilityLiveRegion`）；`android.graphics.Canvas` 已归 runtime-lib
+  （§9.6，C11 已执行 2026-12-12）；
 - `bridge/ui_bridge_protocol.cc` 仍按字段名读 `mAlpha`/`mBackgroundColor`
   （C3/C4 债务）。
 
@@ -1029,6 +1039,36 @@ Host -> Guest callback 必须：
 没有上述记录时，实现 **MUST** 回到本文定义的形式。
 
 ### 16.1 修订记录
+
+#### REV-1.14 — 桥接只留给能力面，类一律 lib（2026-12-12）
+
+- 要改变的 LOCKED 决策：§3「类供给口径（REV-1.13）」里的「反射借用宿主实现是体积
+  补充」与「只有 lib 自身报错才动 lib」两条，改为：桥接只允许用于**能力面**（网络、
+  蓝牙、canvas 等经传入 Context 进入 VM 上下文的能力），其它类一律 lib。
+- 无法维持当前口径的证据：`core/class_linker.cc:501-507` 的宿主回落分支按
+  `Ljava/`/`Ljavax/`/`Landroid/` 前缀放行任意类名，等于把「桥接」当成通用类供给。
+  实测 `java.lang.Integer` 因此成为桥接类，`((Number) x).intValue()` 落到 lib
+  `java.lang.Number` 的抽象声明并抛
+  `Ljava/lang/AbstractMethodError;: Ljava/lang/Number;.intValue()I`（12-12 17:51:56
+  设备日志，`String.format` 链路）；把 `Integer`/`Long` 落进 lib 后同一路径通过
+  （`activity.create`/`activity.attach` ok）。同批 `java.util.Formatter` 也只能借到
+  宿主类，guest 实例无 handle 而失败（`no host object handle for
+  java.util.Formatter.format`），补 lib 实现后通过。
+- 新口径：
+  - 类 owner 只有 lib（`runtime-lib/src/main/java/**` 的 guest 字节码）。
+  - 允许的桥接 = 能力通道，能力清单是网络、蓝牙、canvas（含由其派生的宿主绘制/提交
+    面）；实现形态是 lib 窄 facade 声明 `native` + C++ 侧调宿主，不得为承载这些能力
+    而合成 guest 类。
+  - 能力清单之外不得新增桥接类、不得为普通对象建宿主 handle、不得合成宿主对象（与
+    此前否决的「宿主 Context 冒名 guest Context」「凭空合成构造器」同类）。
+- handle / GC / JNI / 线程 / 异常影响：普通对象不再持有宿主 handle，GC 只见 guest
+  堆；能力调用的宿主侧句柄仍是 opaque `long`，不得暴露 jobject；能力调用异常仍在
+  guest 侧显式抛，不静默吞。
+- 迁移与回滚：新 lib 类为新增文件，回滚即删除；被删的桥接合成分支按 git 反向；能力
+  facade 不回滚。
+- 验收：`:app:assembleDebug` 输出 `BUILD SUCCESSFUL`（arm64-v8a + x86_64）；
+  `git grep` 确认普通类不再经 `HostBridgeResolveClass` 的类合成分支；值类型/异常/集合
+  在 lib 有同名实现（`Integer`/`Long`/`NumberFormatException`/`Formatter` 已在 lib）。
 
 #### REV-1.13 — 类供给口径：lib 是全量目标，反射是体积补充（2026-12-12）
 

@@ -14,9 +14,6 @@ public final class NativeBridge {
     public static native void nativeSetHostClassSource(
             String apkPath, String descriptorPrefix);
 
-    /** Exercises a Guest intrinsic -> host reflection View bridge without runtime.dex. */
-    public static native String nativeRunHostViewBridgeProbe();
-
     /** Scans target demand after subtracting Guest android-base and target definitions. */
     public static native String nativeInspectBridgeDemand(
             String apkPath, String baseApkPath);

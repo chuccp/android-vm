@@ -1,0 +1,122 @@
+package android.graphics;
+
+/**
+ * Guest 侧 android.graphics.Canvas（lib owner，C11）。
+ *
+ * <p>语义与状态归 VM：每个实例持有一个 VM 侧原生画布句柄（{@code mNativePtr}），
+ * 公开方法声明为 {@code native}，由 C++ 侧把既有实现绑上来（HOST 后端执行光栅/
+ * GPU 提交）。宿主不再创建 {@code Canvas} 类（原 {@code MakeCanvasClass} 已删除），
+ * 也不再存在同 descriptor 双 owner。
+ *
+ * <p>反射出来的宿主 View 仍然照常工作；guest 代码（androidx、应用 onDraw）拿到的
+ * Canvas 是本类实例，绘制指令经 {@code VmCanvas} 落到宿主 Canvas。
+ */
+public class Canvas {
+    /** VM 侧原生画布句柄（C++ Canvas*）。 */
+    private long mNativePtr;
+
+    public Canvas() {
+        nativeInitEmpty();
+    }
+
+    public Canvas(Bitmap bitmap) {
+        nativeInitBitmap(bitmap);
+    }
+
+    private native void nativeInitEmpty();
+
+    private native void nativeInitBitmap(Bitmap bitmap);
+
+    public native void translate(float dx, float dy);
+
+    public native void rotate(float degrees);
+
+    public native void rotate(float degrees, float px, float py);
+
+    public native void scale(float sx, float sy);
+
+    public native void scale(float sx, float sy, float px, float py);
+
+    public native void skew(float sx, float sy);
+
+    public native void concat(Matrix matrix);
+
+    public native void getMatrix(Matrix matrix);
+
+    public native void setMatrix(Matrix matrix);
+
+    public native int save();
+
+    public native int saveLayer(float left, float top, float right, float bottom, Paint paint);
+
+    public native int saveLayerAlpha(float left, float top, float right, float bottom, int alpha,
+                                     int flags);
+
+    public native int saveLayerAlpha(float left, float top, float right, float bottom, int alpha);
+
+    public native int saveLayerAlpha(RectF bounds, int alpha, int flags);
+
+    public native int saveLayerAlpha(RectF bounds, int alpha);
+
+    public native void restore();
+
+    public native void restoreToCount(int saveCount);
+
+    public native boolean clipRect(float left, float top, float right, float bottom);
+
+    public native boolean clipRect(int left, int top, int right, int bottom);
+
+    public native boolean clipRect(Rect rect);
+
+    public native boolean clipRect(RectF rect);
+
+    public native boolean clipRect(Rect rect, Region.Op op);
+
+    public native boolean clipPath(Path path);
+
+    public native void drawText(String text, float x, float y, Paint paint);
+
+    public native void drawText(String text, int start, int end, float x, float y, Paint paint);
+
+    public native void drawText(char[] text, int index, int count, float x, float y, Paint paint);
+
+    public native void drawText(CharSequence text, int start, int end, float x, float y,
+                                Paint paint);
+
+    public native void drawLine(float startX, float startY, float stopX, float stopY, Paint paint);
+
+    public native void drawLines(float[] pts, Paint paint);
+
+    public native void drawRect(float left, float top, float right, float bottom, Paint paint);
+
+    public native void drawRect(Rect rect, Paint paint);
+
+    public native void drawRect(RectF rect, Paint paint);
+
+    public native void drawCircle(float cx, float cy, float radius, Paint paint);
+
+    public native void drawRoundRect(float left, float top, float right, float bottom,
+                                     float rx, float ry, Paint paint);
+
+    public native void drawRoundRect(RectF rect, float rx, float ry, Paint paint);
+
+    public native void drawPath(Path path, Paint paint);
+
+    public native void drawBitmap(Bitmap bitmap, float left, float top, Paint paint);
+
+    public native void drawBitmap(Bitmap bitmap, Matrix matrix, Paint paint);
+
+    public native void drawBitmap(Bitmap bitmap, Rect src, Rect dst, Paint paint);
+
+    public native void drawBitmap(Bitmap bitmap, Rect src, RectF dst, Paint paint);
+
+    public native void drawRGB(int r, int g, int b);
+
+    public native int getWidth();
+
+    public native int getHeight();
+
+    public native boolean getClipBounds(Rect bounds);
+
+    public native void setBitmap(Bitmap bitmap);
+}

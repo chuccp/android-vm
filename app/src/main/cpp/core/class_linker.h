@@ -55,6 +55,21 @@ class ClassLinker {
     bridge_class_resolver_ = resolver;
   }
 
+  // 桥接类方法补全：方法解析沿 super 链未命中时，按引用把登记在桥接元数据里
+  // 的方法补进类表再重试（借用类的方法表可能被首次装载时机或去重规则裁掉）。
+  using BridgeMethodRefresher =
+      VMethod* (*)(ClassLinker*, VClass*, const VMethod&);
+  void SetBridgeMethodRefresher(BridgeMethodRefresher refresher) {
+    bridge_method_refresher_ = refresher;
+  }
+
+  // 供解释器直接调用：按方法引用补一条借用类方法（含默认实现兜底）。
+  VMethod* EnsureBridgeMethod(VClass* klass, const VMethod& target) {
+    return bridge_method_refresher_ != nullptr
+               ? bridge_method_refresher_(this, klass, target)
+               : nullptr;
+  }
+
   // 查找/定义（M2 真实 loader 面，docs 03 章 11.1 / 12 章 22.1）
   VClass* FindClass(std::string_view descriptor);  // = FindClass(nullptr, desc)：boot→app
   VClass* FindClass(VObject* loader, std::string_view descriptor);
@@ -154,6 +169,7 @@ class ClassLinker {
   };
   std::vector<ClassOverlay> class_overlays_;
   BridgeClassResolver bridge_class_resolver_ = nullptr;
+  BridgeMethodRefresher bridge_method_refresher_ = nullptr;
 };
 
 }  // namespace dexvm::runtime

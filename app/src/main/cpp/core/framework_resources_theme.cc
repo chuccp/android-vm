@@ -561,14 +561,23 @@ Value ResGetAssets(VMState& state, VObject* self, const Value* args, size_t n, b
   return r;
 }
 
+namespace {
+// 定义于本文件后段：未装快照时按 ApplicationInfo.sourceDir 装配 app Resources
+// （AOSP ContextImpl.getResources 同构）。
+VObject* CtxResolveResources(VMState& state, bool* ok);
+}  // namespace
+
 // Context.getResources()：app Resources 单例（AOSP ContextImpl.getResources 委派）
 Value CtxGetResources(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   (void)args;
   (void)n;
-  VObject* res = CtxResourcesSnapshot();
-  if (res == nullptr) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;", "no Resources installed");
+  bool resolved = false;
+  VObject* res = CtxResolveResources(state, &resolved);
+  if (!resolved || res == nullptr) {
+    if (!state.HasPendingException()) {
+      state.ThrowNew("Ljava/lang/IllegalStateException;", "no Resources installed");
+    }
     *ok = false;
     return Value{};
   }

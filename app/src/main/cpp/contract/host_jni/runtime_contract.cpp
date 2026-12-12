@@ -181,15 +181,24 @@ bool OnGuestTaskStack() {
 // carrier OS 线程在本线程 pthread 栈上一次性 attach（由 CarrierMain 回调）。
 thread_local bool g_carrier_attached_by_vm = false;
 
+// 重入护栏：ART 的 AttachCurrentThread 内部会再触发 carrier 启动回调，若不加
+// 这个标志就会 AttachHostCarrierThread -> AttachCurrentThread -> 回调 -> ...
+// 无限递归直到栈溢出（crash buffer 里同一 pc 连续数百帧即是此形态）。
+thread_local bool g_carrier_attach_in_progress = false;
+
 void AttachHostCarrierThread() {
+  if (g_carrier_attached_by_vm || g_carrier_attach_in_progress) return;
   JavaVM* vm = reinterpret_cast<JavaVM*>(dexvm::runtime::HostJavaVM());
-  if (vm == nullptr || g_carrier_attached_by_vm) return;
+  if (vm == nullptr) return;
   JNIEnv* env = nullptr;
   if (vm->functions->GetEnv(vm, reinterpret_cast<void**>(&env), JNI_VERSION_1_6) ==
       JNI_OK) {
     return;  // 已是宿主 Java 线程（主 carrier 复用调用线程时）
   }
-  if (vm->functions->AttachCurrentThread(vm, &env, nullptr) != JNI_OK) return;
+  g_carrier_attach_in_progress = true;
+  const jint attached = vm->functions->AttachCurrentThread(vm, &env, nullptr);
+  g_carrier_attach_in_progress = false;
+  if (attached != JNI_OK) return;
   g_carrier_attached_by_vm = true;
 }
 
@@ -286,147 +295,6 @@ bool HostObjectBridgeClass(JNIEnv* env, jclass* out) {
   return false;
 }
 
-
-bool HostCreateView(const std::string& guest_name, int64_t* handle,
-                    std::string* error) {
-  HostJavaEnv host;
-  if (!host.Open()) {
-    *error = "host JavaVM unavailable";
-    return false;
-  }
-  JNIEnv* env = host.env;
-  jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostViewBridge class not found";
-    return false;
-  }
-  jmethodID method = env->functions->GetStaticMethodID(
-      env, klass, "createView", "(Ljava/lang/String;)J");
-  jstring name = env->functions->NewStringUTF(env, guest_name.c_str());
-  if (method == nullptr) {
-    env->functions->ExceptionClear(env);
-    env->functions->DeleteLocalRef(env, klass);
-    if (name != nullptr) env->functions->DeleteLocalRef(env, name);
-    *error = "HostUiBridge.createView not found";
-    return false;
-  }
-  if (name == nullptr) {
-    env->functions->DeleteLocalRef(env, klass);
-    *error = "HostUiBridge.createView class name unavailable";
-    return false;
-  }
-  jlong value = env->functions->CallStaticLongMethod(env, klass, method, name);
-  env->functions->DeleteLocalRef(env, name);
-  env->functions->DeleteLocalRef(env, klass);
-  if (env->functions->ExceptionCheck(env)) {
-    env->functions->ExceptionClear(env);
-    *error = "HostUiBridge.createView threw";
-    return false;
-  }
-  if (value == 0) {
-    *error = "HostViewBridge.createView returned null handle";
-    return false;
-  }
-  *handle = static_cast<int64_t>(value);
-  return true;
-}
-
-bool HostBindActivity(const std::string& guest_name, int64_t* handle,
-                      std::string* error) {
-  HostJavaEnv host;
-  if (!host.Open()) {
-    *error = "host JavaVM unavailable";
-    return false;
-  }
-  JNIEnv* env = host.env;
-  jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostViewBridge class not found";
-    return false;
-  }
-  jmethodID method = env->functions->GetStaticMethodID(
-      env, klass, "bindActivity", "()J");
-  if (method == nullptr) {
-    env->functions->ExceptionClear(env);
-    env->functions->DeleteLocalRef(env, klass);
-    *error = "HostUiBridge.bindActivity not found";
-    return false;
-  }
-  jlong value = env->functions->CallStaticLongMethod(env, klass, method);
-  env->functions->DeleteLocalRef(env, klass);
-  if (env->functions->ExceptionCheck(env)) {
-    env->functions->ExceptionClear(env);
-    *error = "HostUiBridge.bindActivity threw";
-    return false;
-  }
-  if (value == 0) {
-    *error = "HostViewBridge.bindActivity returned null handle";
-    return false;
-  }
-  *handle = static_cast<int64_t>(value);
-  return true;
-}
-
-bool HostInvokeActivity(int64_t handle, const std::string& method_name,
-                        std::string* value, std::string* error) {
-  HostJavaEnv host;
-  if (!host.Open()) {
-    *error = "host JavaVM unavailable";
-    return false;
-  }
-  JNIEnv* env = host.env;
-  jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) {
-    *error = "HostViewBridge class not found";
-    return false;
-  }
-  jmethodID method = env->functions->GetStaticMethodID(
-      env, klass, "activityClassName", "(J)Ljava/lang/String;");
-  if (method == nullptr) {
-    env->functions->ExceptionClear(env);
-    env->functions->DeleteLocalRef(env, klass);
-    *error = "HostUiBridge.activityClassName not found";
-    return false;
-  }
-  jstring result = static_cast<jstring>(
-      env->functions->CallStaticObjectMethod(env, klass, method, handle));
-  env->functions->DeleteLocalRef(env, klass);
-  if (env->functions->ExceptionCheck(env)) {
-    env->functions->ExceptionClear(env);
-    *error = "HostUiBridge.activityClassName threw";
-    return false;
-  }
-  if (result == nullptr) {
-    *error = "HostViewBridge.invokeActivity returned null";
-    return false;
-  }
-  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
-  if (chars == nullptr) {
-    env->functions->ExceptionClear(env);
-    env->functions->DeleteLocalRef(env, result);
-    *error = "HostViewBridge.invokeActivity result unreadable";
-    return false;
-  }
-  *value = chars;
-  env->functions->ReleaseStringUTFChars(env, result, chars);
-  env->functions->DeleteLocalRef(env, result);
-  return true;
-}
-
-void HostReleaseActivity(int64_t handle) {
-  HostJavaEnv host;
-  if (!host.Open()) return;
-  JNIEnv* env = host.env;
-  jclass klass = nullptr;
-  if (!HostBridgeClass(env, &klass)) return;
-  jmethodID method = env->functions->GetStaticMethodID(
-      env, klass, "releaseActivity", "(J)V");
-  if (method != nullptr) {
-    env->functions->CallStaticVoidMethod(env, klass, method, handle);
-  }
-  env->functions->ExceptionClear(env);
-  env->functions->DeleteLocalRef(env, klass);
-}
 
 // 取 HostClassResolver 的类引用：优先用 JNI_OnLoad 缓存的 global ref，
 // 缓存缺失（桌面单测/无宿主）时才回落到 FindClass。
@@ -2438,6 +2306,25 @@ dexvm::runtime::Value HostBridgeMethodDefault(
     }
     bool host_ok = false;
     if (metadata->name == "<init>") {
+      // 借用类的 <init> 只有在声明类可实例化时才有宿主同级对象。guest 子类
+      // （androidx 的 View/ViewGroup 子类）走 super.<init> 时，声明类是借用的
+      // 抽象基类：宿主本来就实例化不了抽象类（AOSP 里也不允许 new），VM 里更
+      // 没有该对象对应的宿主实例。此时把 VM 侧的构造走完即可，不建宿主对象。
+      bool declaring_abstract = false;
+      bool declaring_known = false;
+      {
+        std::lock_guard<std::mutex> lock(g_host_class_mu);
+        auto found = g_bridge_classes.find(metadata->owner_descriptor);
+        if (found != g_bridge_classes.end()) {
+          declaring_known = true;
+          declaring_abstract = (found->second.access_flags & 0x0400u) != 0;
+        }
+      }
+      if (!declaring_known || declaring_abstract) {
+        host_result = "v:";
+        *ok = true;
+        return {};
+      }
       int64_t handle = 0;
       host_ok = HostCreateObject(
           class_name, descriptor, encoded_args, &handle, &error);
@@ -2507,7 +2394,9 @@ dexvm::runtime::Value HostBridgeMethodDefault(
             handle, class_name, metadata->name, descriptor, encoded_args,
             &host_result, &error);
       } else {
-        error = "no host object handle for " + class_name + "." + metadata->name;
+        // 借用类只借壳，实现归 VM：对象没有宿主 handle 时不得调用宿主，也不得抛错。
+        // 与已登记的桥接方法同一套默认语义（HostBridgeMethodDefault：按返回类型给默认值）。
+        return HostBridgeMethodDefault(state, method, self, args, n, ok);
       }
     }
     if (!host_ok) {
@@ -2534,6 +2423,135 @@ dexvm::runtime::Value HostBridgeMethodDefault(
     value.l = 0;
   }
   return value;
+}
+
+// 借用类（host-backed）的方法表可能不全：类创建时机、has_guest_super_method 的
+// 去重规则都会把宿主真实存在的方法裁掉。方法解析沿 super 链未命中时走到这里，
+// 按方法引用（name + 参数 + 返回值）在桥接元数据里补一条桥接方法并返回，语义与
+// 类创建时登记的桥接方法一致（有宿主 handle 时派发宿主实现）。
+dexvm::runtime::VMethod* HostEnsureBridgeMethod(
+    dexvm::runtime::ClassLinker* linker, dexvm::runtime::VClass* klass,
+    const dexvm::runtime::VMethod& target) {
+  using dexvm::runtime::VClass;
+  using dexvm::runtime::VMethod;
+  (void)linker;
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+#if defined(__ANDROID__)
+  auto bridge_log = [](const char* fmt, const char* a, const char* b, int c, int d) {
+    static std::atomic<int> budget{60};
+    if (budget.fetch_add(1, std::memory_order_relaxed) >= 60) return;
+    __android_log_print(ANDROID_LOG_INFO, "DexVmBridgeEnsure", fmt, a, b, c, d);
+  };
+#else
+  auto bridge_log = [](const char*, const char*, const char*, int, int) {};
+#endif
+  for (VClass* cursor = klass; cursor != nullptr; cursor = cursor->super_class) {
+    if (cursor->descriptor.empty()) continue;
+    if (g_bridge_classes.find(cursor->descriptor) == g_bridge_classes.end()) {
+      bridge_log("not-bridge %s target=%s", cursor->descriptor.c_str(),
+                 target.name.c_str(), 0, 0);
+      continue;
+    }
+    auto found = g_bridge_methods.find(cursor->descriptor);
+    if (found == g_bridge_methods.end()) {
+      bridge_log("bridge-no-metadata %s target=%s", cursor->descriptor.c_str(),
+                 target.name.c_str(), 0, 0);
+      continue;
+    }
+    bridge_log("bridge %s target=%s count=%d", cursor->descriptor.c_str(),
+               target.name.c_str(), static_cast<int>(found->second.size()), 0);
+    for (BridgeMethodMetadata* metadata : found->second) {
+      if (metadata == nullptr) continue;
+      if (metadata->name != target.name) continue;
+      if (metadata->parameters != target.param_types) continue;
+      if (metadata->return_type != target.return_type) continue;
+      auto present = [&](const std::vector<VMethod>& list) {
+        for (const auto& existing : list) {
+          if (existing.name == metadata->name &&
+              existing.param_types == metadata->parameters) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (present(cursor->direct_methods) || present(cursor->virtual_methods)) {
+        return nullptr;  // 表里已有：交给上层重新解析
+      }
+      VMethod method;
+      method.declaring = cursor;
+      method.name = metadata->name;
+      method.param_types = metadata->parameters;
+      method.return_type = metadata->return_type;
+      method.shorty.push_back(
+          method.return_type.empty() ||
+                  (method.return_type[0] != 'L' && method.return_type[0] != '[')
+              ? (method.return_type.empty() ? 'V' : method.return_type[0])
+              : 'L');
+      for (const auto& parameter : method.param_types) {
+        method.shorty.push_back(
+            parameter.empty() ||
+                    (parameter[0] != 'L' && parameter[0] != '[')
+                ? (parameter.empty() ? 'V' : parameter[0])
+                : 'L');
+      }
+      method.access_flags = metadata->modifiers;
+      method.bridge_fn = reinterpret_cast<void*>(&HostBridgeMethodDefault);
+      method.bridge_context = metadata;
+      const bool direct = method.name == "<init>" ||
+                          (method.access_flags & 0x0008u) != 0 ||
+                          (method.access_flags & 0x0002u) != 0;
+      if (direct) {
+        cursor->direct_methods.push_back(std::move(method));
+        return &cursor->direct_methods.back();
+      }
+      cursor->virtual_methods.push_back(std::move(method));
+      return &cursor->virtual_methods.back();
+    }
+  }
+  // 元数据里没有这一条（借用类面上的方法未被登记）：按默认实现补一条。语义与已登记
+  // 的桥接方法一致——有宿主 handle 就派发宿主实现，没有则返回默认值
+  // （HostBridgeMethodDefault 已判空 bridge_context）。
+  for (VClass* cursor = klass; cursor != nullptr; cursor = cursor->super_class) {
+    if (cursor->descriptor.empty()) continue;
+    if (g_bridge_classes.find(cursor->descriptor) == g_bridge_classes.end()) {
+      continue;
+    }
+    auto present = [&](const std::vector<VMethod>& list) {
+      for (const auto& existing : list) {
+        if (existing.name == target.name &&
+            existing.param_types == target.param_types) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (present(cursor->direct_methods) || present(cursor->virtual_methods)) {
+      return nullptr;
+    }
+    VMethod method;
+    method.declaring = cursor;
+    method.name = target.name;
+    method.param_types = target.param_types;
+    method.return_type = target.return_type;
+    method.shorty.push_back(
+        method.return_type.empty() ||
+                (method.return_type[0] != 'L' && method.return_type[0] != '[')
+            ? (method.return_type.empty() ? 'V' : method.return_type[0])
+            : 'L');
+    for (const auto& parameter : method.param_types) {
+      method.shorty.push_back(
+          parameter.empty() ||
+                  (parameter[0] != 'L' && parameter[0] != '[')
+              ? (parameter.empty() ? 'V' : parameter[0])
+              : 'L');
+    }
+    method.access_flags = 0x0001u;
+    method.bridge_fn = reinterpret_cast<void*>(&HostBridgeMethodDefault);
+    method.bridge_context = nullptr;
+    cursor->virtual_methods.push_back(std::move(method));
+    return &cursor->virtual_methods.back();
+  }
+  return nullptr;
 }
 
 dexvm::runtime::VClass* HostBridgeResolveClass(
@@ -2569,36 +2587,11 @@ dexvm::runtime::VClass* HostBridgeResolveClass(
     if (found_methods != g_bridge_methods.end()) {
       methods = found_methods->second;
     }
-    if ((metadata.access_flags & 0x0200u) == 0) {
-      const std::vector<std::vector<std::string>> ctor_signatures = {
-          {},
-          {"Landroid/content/Context;", "Landroid/util/AttributeSet;"},
-          {"Landroid/content/Context;", "Landroid/util/AttributeSet;", "I"},
-          {"Landroid/content/Context;"},
-          {"Landroid/content/Context;", "Landroid/util/AttributeSet;", "I", "I"},
-      };
-      for (const auto& signature : ctor_signatures) {
-        bool exists = false;
-        for (const auto* method : methods) {
-          if (method != nullptr && method->name == "<init>"
-              && method->parameters == signature) {
-            exists = true;
-            break;
-          }
-        }
-        if (exists) continue;
-        auto synthetic = std::make_unique<BridgeMethodMetadata>();
-        synthetic->owner_descriptor = descriptor;
-        synthetic->name = "<init>";
-        synthetic->parameters = signature;
-        synthetic->return_type = "V";
-        synthetic->modifiers = 0x0001u | 0x10000u;
-        BridgeMethodMetadata* raw = synthetic.get();
-        g_bridge_method_storage.push_back(std::move(synthetic));
-        g_bridge_methods[descriptor].push_back(raw);
-        methods.push_back(raw);
-      }
-    }
+    // 不再合成宿主类不存在的构造器（AOSP 里构造器就是类上真实存在的那些）。
+    // 曾对非接口类无条件补 5 个签名（含 (Context, AttributeSet, int, int)），
+    // 于是 ViewPager2 这类只有 (Context)/(Context,AttributeSet)/(...,int) 的类
+    // 被 inflate 按不存在的 4 参签名去建，宿主 Constructor.newInstance 抛异常，
+    // 表现成 "HostUiBridge.createObject threw / host UI bridge failure"。
     auto found_fields = g_bridge_fields.find(descriptor);
     if (found_fields != g_bridge_fields.end()) {
       fields = found_fields->second;
@@ -2708,6 +2701,10 @@ dexvm::runtime::VClass* HostBridgeResolveClass(
   const bool guest_linear_layout_superclass =
       superclass != nullptr &&
       superclass->descriptor == "Landroid/widget/LinearLayout;";
+  // 容量预留：补方法路径（HostEnsureBridgeMethod）会向同一向量追加，若此时扩容
+  // 会让 DexCache 里已缓存的 VMethod* 悬空。
+  klass->direct_methods.reserve(klass->direct_methods.size() + 256);
+  klass->virtual_methods.reserve(klass->virtual_methods.size() + 1024);
   for (BridgeMethodMetadata* method_metadata : methods) {
     if (method_metadata == nullptr) continue;
     // Host inheritance may expose View/ViewGroup methods from the Android
@@ -2891,94 +2888,6 @@ void HostReleaseView(int64_t handle) {
   env->functions->DeleteLocalRef(env, klass);
 }
 
-dexvm::runtime::Value HostActivityBridgeBind(
-    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
-    const dexvm::runtime::Value* args, size_t n, bool* ok) {
-  *ok = false;
-  if (n < 1 || args[0].ref == nullptr) return {};
-  std::string name = static_cast<dexvm::runtime::VString*>(args[0].ref)
-                         ->ToModifiedUtf8();
-  int64_t handle = 0;
-  std::string error;
-  if (!HostBindActivity(name, &handle, &error)) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
-    return {};
-  }
-  *ok = true;
-  dexvm::runtime::Value result;
-  result.l = handle;
-  return result;
-}
-
-dexvm::runtime::Value HostActivityBridgeInvoke(
-    dexvm::runtime::VMState& state, dexvm::runtime::VObject*,
-    const dexvm::runtime::Value* args, size_t n, bool* ok) {
-  *ok = false;
-  if (n < 2 || args[1].ref == nullptr) return {};
-  std::string method = static_cast<dexvm::runtime::VString*>(args[1].ref)
-                           ->ToModifiedUtf8();
-  std::string result;
-  std::string error;
-  if (!HostInvokeActivity(args[0].l, method, &result, &error)) {
-    state.ThrowNew("Ljava/lang/IllegalStateException;", error);
-    return {};
-  }
-  std::u16string utf16(result.begin(), result.end());
-  dexvm::runtime::Value value;
-  value.ref = state.linker->AllocString(utf16);
-  *ok = value.ref != nullptr;
-  return value;
-}
-
-dexvm::runtime::Value HostActivityBridgeRelease(
-    dexvm::runtime::VMState&, dexvm::runtime::VObject*,
-    const dexvm::runtime::Value* args, size_t n, bool* ok) {
-  if (n >= 1) HostReleaseActivity(args[0].l);
-  *ok = true;
-  return {};
-}
-
-void AddHostBridgeMethod(dexvm::runtime::VClass* klass, const char* name,
-                         std::vector<std::string> params, const char* ret,
-                         dexvm::runtime::IntrinsicFn fn) {
-  dexvm::runtime::VMethod method;
-  method.declaring = klass;
-  method.name = name;
-  method.param_types = std::move(params);
-  method.return_type = ret;
-  method.shorty.push_back(ret[0] == 'L' || ret[0] == '[' ? 'L' : ret[0]);
-  for (const auto& param : method.param_types) {
-    method.shorty.push_back(param[0] == 'L' || param[0] == '[' ? 'L' : param[0]);
-  }
-  method.access_flags = 0x0001u | 0x0008u;
-  method.native_fn = dexvm::runtime::ToIntrinsicSlot(fn);
-  klass->direct_methods.push_back(std::move(method));
-}
-
-dexvm::runtime::VClass* RegisterHostActivityBridgeClass(
-    dexvm::runtime::ClassLinker* linker) {
-  using namespace dexvm::runtime;
-  VClass* object = linker->FindClass("Ljava/lang/Object;");
-  VClass* class_class = linker->FindClass("Ljava/lang/Class;");
-  if (object == nullptr || class_class == nullptr) return nullptr;
-  void* memory = linker->heap()->Alloc(sizeof(VClass));
-  if (memory == nullptr) return nullptr;
-  VClass* klass = new (memory) VClass();
-  klass->descriptor = "Landroid/view/VmHostActivityReflect;";
-  klass->super_class = object;
-  klass->klass = class_class;
-  klass->status = ClassStatus::kInitialized;
-  klass->object_size = sizeof(ObjHeader);
-  AddHostBridgeMethod(klass, "bind", {"Ljava/lang/String;"}, "J",
-                      HostActivityBridgeBind);
-  AddHostBridgeMethod(klass, "invoke", {"J", "Ljava/lang/String;"},
-                      "Ljava/lang/String;", HostActivityBridgeInvoke);
-  AddHostBridgeMethod(klass, "release", {"J"}, "V",
-                      HostActivityBridgeRelease);
-  linker->RegisterBuiltinClass(klass);
-  return klass;
-}
-
 dexvm::runtime::VMethod* FindHostBridgeMethod(
     dexvm::runtime::VClass* klass, const char* name, size_t arity) {
   for (auto& method : klass->direct_methods) {
@@ -3094,6 +3003,7 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     // modes. Guest-specific Thread/Looper owners are already found in boot DEX
     // before this fallback, while ordinary JDK/SDK classes resolve to host.
     linker.SetBridgeClassResolver(&HostBridgeResolveClass);
+    linker.SetBridgeMethodRefresher(&HostEnsureBridgeMethod);
     dexvm::runtime::VMState state;
     auto app_process = dexvm::session::CurrentAppProcess();
     if (app_process != nullptr) {
@@ -3611,75 +3521,6 @@ jstring NativeRunTlsSelfTest(JNIEnv* env, jclass, jstring runtime_dex_path, jstr
   return env->functions->NewStringUTF(env, result.c_str());
 }
 
-jstring NativeRunHostViewBridgeProbe(JNIEnv* env, jclass) {
-  using dexvm::runtime::InvokeMethod;
-  using dexvm::runtime::VClass;
-  using dexvm::runtime::VMState;
-  using dexvm::runtime::Value;
-  using dexvm::runtime::VString;
-  JavaVM* host_vm = nullptr;
-  env->functions->GetJavaVM(env, &host_vm);
-  dexvm::runtime::SetHostJavaVM(reinterpret_cast<void*>(host_vm));
-
-  dexvm::mem::Heap heap;
-  dexvm::runtime::InternTable intern;
-  dexvm::runtime::ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-
-  VMState state;
-  state.heap = &heap;
-  state.intern = &intern;
-  state.linker = &linker;
-  Value ignored;
-
-  VClass* activity_bridge = RegisterHostActivityBridgeClass(&linker);
-  if (activity_bridge == nullptr) {
-    return env->functions->NewStringUTF(
-        env, "FAIL register Landroid/view/VmHostActivityReflect;");
-  }
-  auto* bind_activity = FindHostBridgeMethod(activity_bridge, "bind", 1);
-  auto* invoke_activity = FindHostBridgeMethod(activity_bridge, "invoke", 2);
-  auto* release_activity = FindHostBridgeMethod(activity_bridge, "release", 1);
-  if (bind_activity == nullptr || invoke_activity == nullptr
-      || release_activity == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL host Activity bridge methods");
-  }
-  VString* activity_name = linker.AllocString(u"android.app.Activity");
-  if (activity_name == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL allocate Activity class name");
-  }
-  Value bind_args[1];
-  bind_args[0].ref = activity_name;
-  Value activity_handle;
-  if (!InvokeMethod(
-          state, bind_activity, bind_args, 1, &activity_handle)) {
-    return env->functions->NewStringUTF(env, "FAIL bridge bindActivity");
-  }
-  VString* method_name = linker.AllocString(u"getLocalClassName");
-  if (method_name == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL allocate Activity method name");
-  }
-  Value invoke_args[2];
-  invoke_args[0] = activity_handle;
-  invoke_args[1].ref = method_name;
-  Value activity_result;
-  const bool activity_invoked = InvokeMethod(
-      state, invoke_activity, invoke_args, 2, &activity_result);
-  Value release_activity_args[1];
-  release_activity_args[0] = activity_handle;
-  InvokeMethod(state, release_activity,
-               release_activity_args, 1, &ignored);
-  if (!activity_invoked || activity_result.ref == nullptr) {
-    return env->functions->NewStringUTF(env, "FAIL bridge invokeActivity");
-  }
-
-  std::string report =
-      "OK host-activity activity=" +
-      static_cast<VString*>(activity_result.ref)->ToModifiedUtf8() +
-      "; view facade removed (guest self-draw)";
-  return env->functions->NewStringUTF(env, report.c_str());
-}
-
 jstring NativeInspectBridgeDemand(JNIEnv* env, jclass, jstring apk_path,
                                   jstring base_path) {
   if (apk_path == nullptr || base_path == nullptr) {
@@ -3800,8 +3641,6 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(dexvm::contract::NativeVmVersion)},
     {"nativeSetHostClassSource", "(Ljava/lang/String;Ljava/lang/String;)V",
      reinterpret_cast<void*>(NativeSetHostClassSource)},
-    {"nativeRunHostViewBridgeProbe", "()Ljava/lang/String;",
-     reinterpret_cast<void*>(NativeRunHostViewBridgeProbe)},
     {"nativeInspectBridgeDemand",
      "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeInspectBridgeDemand)},

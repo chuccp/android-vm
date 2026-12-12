@@ -965,6 +965,26 @@ VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx) {
   // super 链未命中：接口闭包回落（JLS 方法解析含超接口，见
   // FindInInterfaceClosure 注释）
   if (found == nullptr) found = FindInInterfaceClosure(klass, target);
+  // 借用类（host-backed）的方法表可能不全：按引用补一条桥接方法再重试，
+  // 否则这里会以 NoSuchMethodError 结束，而宿主其实有该方法。
+  if (found == nullptr && bridge_method_refresher_ != nullptr) {
+    found = bridge_method_refresher_(this, klass, target);
+  }
+#if defined(__ANDROID__)
+  if (target.name == "setDescendantFocusability" ||
+      target.name == "setScrollContainer") {
+    static std::atomic<int> probe{40};
+    if (probe.fetch_add(1, std::memory_order_relaxed) < 40) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmResolveProbe",
+                          "name=%s ref_class=%s found=%d refresher=%d np=%zu",
+                          target.name.c_str(),
+                          klass != nullptr ? klass->descriptor.c_str() : "?",
+                          found != nullptr ? 1 : 0,
+                          bridge_method_refresher_ != nullptr ? 1 : 0,
+                          target.param_types.size());
+    }
+  }
+#endif
   if (found != nullptr) cache->methods[method_idx] = found;
   else last_error_ = "method not found: " + target.name;
   return found;

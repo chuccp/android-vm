@@ -107,6 +107,26 @@ public final class Collections {
         for (int i = 0; i < merged.length; i++) data[from + i] = merged[i];
     }
 
+    public static <T> Collection<T> unmodifiableCollection(Collection<T> c) {
+        return new UnmodifiableCollection<T>(c);
+    }
+
+    public static <T> List<T> unmodifiableList(List<T> list) {
+        return new UnmodifiableList<T>(list);
+    }
+
+    public static <T> Set<T> unmodifiableSet(Set<T> s) {
+        return new UnmodifiableSet<T>(s);
+    }
+
+    public static <K, V> Map<K, V> unmodifiableMap(Map<K, V> m) {
+        return new UnmodifiableMap<K, V>(m);
+    }
+
+    public static <T> Collection<T> synchronizedCollection(Collection<T> c) {
+        return new SynchronizedCollection<T>(c);
+    }
+
     public static <K, V> Map<K, V> synchronizedMap(Map<K, V> m) {
         return new SynchronizedMap<K, V>(m);
     }
@@ -117,6 +137,421 @@ public final class Collections {
 
     public static <T> Set<T> synchronizedSet(Set<T> s) {
         return new SynchronizedSet<T>(s);
+    }
+
+    private static final class UnmodifiableCollection<T> implements Collection<T> {
+        private final Collection<T> c;
+
+        UnmodifiableCollection(Collection<T> delegate) {
+            c = delegate;
+        }
+
+        @Override
+        public int size() {
+            return c.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return c.isEmpty();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return c.contains(o);
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return c.iterator();
+        }
+
+        @Override
+        public Object[] toArray() {
+            return c.toArray();
+        }
+
+        @Override
+        public <S> S[] toArray(S[] a) {
+            return c.toArray(a);
+        }
+
+        @Override
+        public boolean add(T e) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> other) {
+            return c.containsAll(other);
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends T> other) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> other) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> other) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void clear() {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class UnmodifiableList<T> implements List<T> {
+        private final List<T> l;
+
+        UnmodifiableList(List<T> delegate) {
+            l = delegate;
+        }
+
+        @Override
+        public int size() {
+            return l.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return l.isEmpty();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return l.contains(o);
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return l.iterator();
+        }
+
+        @Override
+        public Object[] toArray() {
+            return l.toArray();
+        }
+
+        @Override
+        public <S> S[] toArray(S[] a) {
+            return l.toArray(a);
+        }
+
+        @Override
+        public boolean add(T e) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> other) {
+            return l.containsAll(other);
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends T> other) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> other) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> other) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void clear() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public T get(int index) {
+            return l.get(index);
+        }
+
+        @Override
+        public T set(int index, T element) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void add(int index, T element) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public T remove(int index) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int indexOf(Object o) {
+            return l.indexOf(o);
+        }
+
+        @Override
+        public int lastIndexOf(Object o) {
+            return l.lastIndexOf(o);
+        }
+
+        @Override
+        public boolean addAll(int index, Collection<? extends T> other) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class UnmodifiableSet<T> implements Set<T> {
+        private final Set<T> s;
+
+        UnmodifiableSet(Set<T> delegate) {
+            s = delegate;
+        }
+
+        @Override
+        public int size() {
+            return s.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return s.isEmpty();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return s.contains(o);
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return s.iterator();
+        }
+
+        @Override
+        public Object[] toArray() {
+            return s.toArray();
+        }
+
+        @Override
+        public <S> S[] toArray(S[] a) {
+            return s.toArray(a);
+        }
+
+        @Override
+        public boolean add(T e) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> other) {
+            return s.containsAll(other);
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends T> other) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> other) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> other) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void clear() {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class UnmodifiableMap<K, V> implements Map<K, V> {
+        private final Map<K, V> m;
+
+        UnmodifiableMap(Map<K, V> delegate) {
+            m = delegate;
+        }
+
+        @Override
+        public int size() {
+            return m.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return m.isEmpty();
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return m.containsKey(key);
+        }
+
+        @Override
+        public boolean containsValue(Object value) {
+            return m.containsValue(value);
+        }
+
+        @Override
+        public V get(Object key) {
+            return m.get(key);
+        }
+
+        @Override
+        public V put(K key, V value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public V remove(Object key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void clear() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Set<K> keySet() {
+            return m.keySet();
+        }
+
+        @Override
+        public Collection<V> values() {
+            return m.values();
+        }
+
+        @Override
+        public Set<Entry<K, V>> entrySet() {
+            return m.entrySet();
+        }
+    }
+
+    private static final class SynchronizedCollection<T> implements Collection<T> {
+        private final Collection<T> c;
+        private final Object mutex = new Object();
+
+        SynchronizedCollection(Collection<T> delegate) {
+            c = delegate;
+        }
+
+        @Override
+        public int size() {
+            synchronized (mutex) {
+                return c.size();
+            }
+        }
+
+        @Override
+        public boolean isEmpty() {
+            synchronized (mutex) {
+                return c.isEmpty();
+            }
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            synchronized (mutex) {
+                return c.contains(o);
+            }
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return c.iterator();
+        }
+
+        @Override
+        public Object[] toArray() {
+            synchronized (mutex) {
+                return c.toArray();
+            }
+        }
+
+        @Override
+        public <S> S[] toArray(S[] a) {
+            synchronized (mutex) {
+                return c.toArray(a);
+            }
+        }
+
+        @Override
+        public boolean add(T e) {
+            synchronized (mutex) {
+                return c.add(e);
+            }
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            synchronized (mutex) {
+                return c.remove(o);
+            }
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> other) {
+            synchronized (mutex) {
+                return c.containsAll(other);
+            }
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends T> other) {
+            synchronized (mutex) {
+                return c.addAll(other);
+            }
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> other) {
+            synchronized (mutex) {
+                return c.removeAll(other);
+            }
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> other) {
+            synchronized (mutex) {
+                return c.retainAll(other);
+            }
+        }
+
+        @Override
+        public void clear() {
+            synchronized (mutex) {
+                c.clear();
+            }
+        }
     }
 
     private static final class SynchronizedMap<K, V> implements Map<K, V> {

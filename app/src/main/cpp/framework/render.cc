@@ -2651,31 +2651,17 @@ void AddIntrinsic(VClass* klass, const char* name, std::vector<std::string> para
   klass->direct_methods.push_back(std::move(m));
 }
 
-// android.graphics.Canvas（mNativePtr + translate）。
-VClass* MakeCanvasClass(ClassLinker* linker) {
-  VClass* object = linker->FindClass("Ljava/lang/Object;");
-  VClass* class_class = linker->FindClass("Ljava/lang/Class;");
-  if (object == nullptr || class_class == nullptr) return nullptr;
-  void* mem = linker->heap()->Alloc(sizeof(VClass));
-  if (mem == nullptr) return nullptr;
-  VClass* k = new (mem) VClass();
-  k->status = dexvm::runtime::ClassStatus::kInitialized;
-  k->descriptor = "Landroid/graphics/Canvas;";
-  k->super_class = object;
-  k->access_flags = kAccPublic;
-  k->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + 8;
-  k->klass = class_class;
-  VField f;
-  f.declaring = k;
-  f.name = "mNativePtr";
-  f.type_descriptor = "J";
-  f.access_flags = kAccPrivate;
-  f.offset = 0;
-  f.is_static = false;
-  k->instance_fields.push_back(std::move(f));
-  constexpr uint32_t kCtor = 0x10000 | kAccPublic;
-  AddIntrinsic(k, "<init>", {}, "V", kCtor, CanvasCtor);
-  AddIntrinsic(k, "<init>", {"Landroid/graphics/Bitmap;"}, "V", kCtor, CanvasCtorBitmap);
+// android.graphics.Canvas（lib owner，C11）：类、实例字段 mNativePtr 与两条 <init>
+// 字节码都由 runtime-lib 提供，这里只把 lib 声明的 native 方法绑到既有 Canvas* 实现
+// （AddIntrinsic 对已存在同签名且无码的方法就是设置 native_fn）。宿主不再建类，
+// 同 descriptor 也不再有第二个 owner。
+void BindCanvasClass(VClass* k) {
+  if (k == nullptr) return;
+  // lib 的 <init> 是真实字节码，只绑它 invoke-direct 的两个私有 native 初始化桩。
+  constexpr uint32_t kInitAccess = 0x0102u;  // ACC_PRIVATE | ACC_NATIVE
+  AddIntrinsic(k, "nativeInitEmpty", {}, "V", kInitAccess, CanvasCtor);
+  AddIntrinsic(k, "nativeInitBitmap", {"Landroid/graphics/Bitmap;"}, "V", kInitAccess,
+               CanvasCtorBitmap);
   AddIntrinsic(k, "translate", {"F", "F"}, "V", kAccPublic, CanvasTranslate);
   AddIntrinsic(k, "rotate", {"F"}, "V", kAccPublic, CanvasRotate1);
   AddIntrinsic(k, "rotate", {"F", "F", "F"}, "V", kAccPublic, CanvasRotate3);
@@ -2761,8 +2747,6 @@ VClass* MakeCanvasClass(ClassLinker* linker) {
   AddIntrinsic(k, "getClipBounds", {"Landroid/graphics/Rect;"}, "Z", kAccPublic,
                CanvasGetClipBounds);
   AddIntrinsic(k, "setBitmap", {"Landroid/graphics/Bitmap;"}, "V", kAccPublic, CanvasSetBitmap);
-  linker->RegisterBuiltinClass(k);
-  return k;
 }
 
 }  // namespace
@@ -2814,9 +2798,9 @@ int32_t GetSpecMode(int32_t spec) { return spec & ~0x3fffffff; }
 
 void RegisterRenderCanvasBootstrap(ClassLinker* linker) {
   if (linker == nullptr) return;
-  if (linker->FindClass("Landroid/graphics/Canvas;") == nullptr) {
-    MakeCanvasClass(linker);
-  }
+  // 类归 lib：只补 native 绑定。类缺失时静默返回，由首次真实 Canvas 调用暴露
+  // UnsatisfiedLinkError（诊断保真），不再在这里合成类。
+  BindCanvasClass(linker->FindClass("Landroid/graphics/Canvas;"));
 }
 
 void RegisterRenderPipeline(ClassLinker* linker) {
@@ -3026,19 +3010,21 @@ void RegisterRenderPipeline(ClassLinker* linker) {
     AddIntrinsic(rating_bar, "onMeasure", {"I", "I"}, "V", kAccPublic, SBOnMeasure);
   }
 
-  // android.graphics.Canvas（幂等：FindClass 命中即已建）
-  if (linker->FindClass("Landroid/graphics/Canvas;") == nullptr) MakeCanvasClass(linker);
+  // android.graphics.Canvas（lib owner，C11）：只补 native 绑定（幂等）
+  BindCanvasClass(linker->FindClass("Landroid/graphics/Canvas;"));
 
 }
 
 VObject* WrapCanvas(VMState& state, Canvas* native) {
   if (native == nullptr) return nullptr;
   VClass* k = state.linker->FindClass("Landroid/graphics/Canvas;");
-  if (k == nullptr) k = MakeCanvasClass(state.linker);
   if (k == nullptr) return nullptr;
+  // 字段偏移以 lib 类布局为准（不再假定 mNativePtr 落在 offset 0）。
+  VField* slot = FindInstanceField(k, "mNativePtr");
+  if (slot == nullptr) return nullptr;
   VObject* o = state.linker->AllocObject(k);
   if (o == nullptr) return nullptr;
-  SetLField(o, 0, reinterpret_cast<int64_t>(native));
+  SetLField(o, slot->offset, reinterpret_cast<int64_t>(native));
   return o;
 }
 

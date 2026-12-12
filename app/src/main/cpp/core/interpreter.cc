@@ -1045,6 +1045,15 @@ bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
         if (target == nullptr) {
           target = rk->FindInterfaceImpl(resolved);
           if (target == nullptr) {
+#if defined(__ANDROID__)
+            __android_log_print(ANDROID_LOG_INFO, "DexVmNoSuchMethod",
+                                "dispatch-miss recv=%s resolved.declaring=%s name=%s np=%zu",
+                                rk->descriptor.c_str(),
+                                resolved->declaring != nullptr
+                                    ? resolved->declaring->descriptor.c_str()
+                                    : "?",
+                                resolved->name.c_str(), resolved->param_types.size());
+#endif
             state.ThrowNew("Ljava/lang/NoSuchMethodError;",
                            "No virtual method " + MethodSigStr(resolved) + " in " +
                                rk->descriptor);
@@ -1063,6 +1072,16 @@ bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
     }
   }
   if (target == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmNoSuchMethod",
+                        "target-null resolved.declaring=%s name=%s np=%zu code=%d bridge=%d",
+                        resolved->declaring != nullptr
+                            ? resolved->declaring->descriptor.c_str()
+                            : "?",
+                        resolved->name.c_str(), resolved->param_types.size(),
+                        resolved->code != nullptr ? 1 : 0,
+                        resolved->bridge_fn != nullptr ? 1 : 0);
+#endif
     state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodSigStr(resolved));
     return false;
   }
@@ -1467,6 +1486,22 @@ bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_
     std::string mdesc = GuestStringUtf8(GuestFieldRef(mno, "descriptor"));
     int ref_kind = GuestFieldInt(mno, "refKind");
     VMethod* resolved = ResolveBySig(decl_cls, mname, mdesc);
+    if (resolved == nullptr && decl_cls != nullptr && state.linker != nullptr) {
+      // 借用父类（host-backed）上的方法可能不在类表里：按方法引用补一条再重试，
+      // 否则这里会以 NoSuchMethodError 结束，而宿主其实有该方法。
+      std::vector<std::string> probe_params;
+      std::string probe_ret;
+      if (SplitMethodDescriptor(mdesc, &probe_params, &probe_ret)) {
+        VMethod probe;
+        probe.declaring = decl_cls;
+        probe.name = mname;
+        probe.param_types = probe_params;
+        probe.return_type = probe_ret;
+        if (state.linker->EnsureBridgeMethod(decl_cls, probe) != nullptr) {
+          resolved = ResolveBySig(decl_cls, mname, mdesc);
+        }
+      }
+    }
     if (resolved == nullptr) {
       state.ThrowNew("Ljava/lang/NoSuchMethodError;",
                      (decl_cls != nullptr ? decl_cls->descriptor : "?") + "." + mname + mdesc);
@@ -3676,6 +3711,11 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
                              MethodRefStr(method->dex_file, cs.idx));
             }
           } else {
+#if defined(__ANDROID__)
+            __android_log_print(ANDROID_LOG_INFO, "DexVmResolveProbe",
+                                "throw-site-3698 ref=%s",
+                                MethodRefStr(method->dex_file, cs.idx).c_str());
+#endif
             state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodRefStr(method->dex_file, cs.idx));
           }
           continue;

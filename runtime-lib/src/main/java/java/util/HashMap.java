@@ -261,7 +261,16 @@ public class HashMap<K, V> implements Map<K, V> {
 
         @Override
         public boolean retainAll(Collection<?> c) {
-            throw new UnsupportedOperationException();
+            // AOSP：keySet() 是可移除视图，retainAll 按保留集过滤。
+            boolean changed = false;
+            Object[] keys = toArray();
+            for (int i = 0; i < keys.length; i++) {
+                if (!c.contains(keys[i])) {
+                    HashMap.this.remove(keys[i]);
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         @Override
@@ -330,7 +339,18 @@ public class HashMap<K, V> implements Map<K, V> {
 
         @Override
         public boolean remove(Object o) {
-            throw new UnsupportedOperationException();
+            // AOSP：values() 是 map 的可见视图，支持按值移除（首个匹配）。
+            Object[] nodes = allNodes();
+            for (int i = 0; i < nodes.length; i++) {
+                @SuppressWarnings("unchecked")
+                Node<K, V> node = (Node<K, V>) nodes[i];
+                if (node == null) continue;
+                if (Objects.equals(o, node.value)) {
+                    HashMap.this.remove(node.key);
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override
@@ -348,12 +368,34 @@ public class HashMap<K, V> implements Map<K, V> {
 
         @Override
         public boolean removeAll(Collection<?> c) {
-            throw new UnsupportedOperationException();
+            boolean changed = false;
+            Object[] nodes = allNodes();
+            for (int i = 0; i < nodes.length; i++) {
+                @SuppressWarnings("unchecked")
+                Node<K, V> node = (Node<K, V>) nodes[i];
+                if (node == null) continue;
+                if (c.contains(node.value)) {
+                    HashMap.this.remove(node.key);
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         @Override
         public boolean retainAll(Collection<?> c) {
-            throw new UnsupportedOperationException();
+            boolean changed = false;
+            Object[] nodes = allNodes();
+            for (int i = 0; i < nodes.length; i++) {
+                @SuppressWarnings("unchecked")
+                Node<K, V> node = (Node<K, V>) nodes[i];
+                if (node == null) continue;
+                if (!c.contains(node.value)) {
+                    HashMap.this.remove(node.key);
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         @Override
@@ -467,7 +509,18 @@ public class HashMap<K, V> implements Map<K, V> {
 
         @Override
         public boolean retainAll(Collection<?> c) {
-            throw new UnsupportedOperationException();
+            // AOSP：entrySet() 是可移除视图，retainAll 按保留集过滤。
+            boolean changed = false;
+            Object[] entries = toArray();
+            for (int i = 0; i < entries.length; i++) {
+                if (!c.contains(entries[i])) {
+                    @SuppressWarnings("unchecked")
+                    Map.Entry<K, V> entry = (Map.Entry<K, V>) entries[i];
+                    HashMap.this.remove(entry.getKey());
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         @Override
@@ -498,7 +551,9 @@ public class HashMap<K, V> implements Map<K, V> {
     }
 
     private Node<K, V>[] allNodes() {
-        Node<K, V>[] all = newNodeArray(mSize == 0 ? 1 : mSize);
+        // 注意：空 map 必须返回 0 长数组。曾经用 "mSize==0 ? 1 : mSize" 留了一个
+        // null 槽，视图的 removeAll/retainAll 遍历时踩空（iget on null Node）。
+        Node<K, V>[] all = newNodeArray(mSize);
         int at = 0;
         for (int i = 0; i < mBuckets.length; i++) {
             for (Node<K, V> node = mBuckets[i]; node != null && at < all.length; node = node.next) {

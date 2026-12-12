@@ -62,16 +62,6 @@ public final class HostApplication extends Application {
         startHostWorker("TLS", TlsBridge::start);
         startHostWorker("font", FontBridge::start);
         startHostWorker("Skia path", SkiaPathBridge::start);
-        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-            new Thread(() -> {
-                try {
-                    Log.i("DexVmHostViewBridge",
-                            NativeBridge.nativeRunHostViewBridgeProbe());
-                } catch (Throwable error) {
-                    Log.e("DexVmHostViewBridge", "narrow bridge probe failed", error);
-                }
-            }, "dexvm-host-view-probe").start();
-        }
     }
 
     private static void startHostWorker(String name, Runnable start) {
