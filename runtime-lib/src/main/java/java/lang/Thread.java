@@ -79,7 +79,7 @@ public class Thread implements Runnable {
 
     public Thread(ThreadGroup group, Runnable target, String name, long stackSize,
                   boolean inheritThreadLocals) {
-        Thread parent = VmThreadHost.currentThread();
+        Thread parent = VmThread.currentThread();
         this.group = group != null
                 ? group
                 : (parent != null ? parent.getThreadGroup() : ThreadGroup.getSystemGroup());
@@ -98,7 +98,7 @@ public class Thread implements Runnable {
         this.group.addUnstarted(this);
         try {
             registerThread(this);
-            this.tid = VmThreadHost.initialize(this, this.daemon != 0);
+            this.tid = VmThread.initialize(this, this.daemon != 0);
         } catch (Throwable failure) {
             unregisterThread(this);
             this.group.remove(this);
@@ -111,7 +111,7 @@ public class Thread implements Runnable {
         this.name = "main";
         this.daemon = 0;
         this.started = mainThread;
-        this.tid = VmThreadHost.initializeMain(this);
+        this.tid = VmThread.initializeMain(this);
         this.contextClassLoader = ClassLoader.getSystemClassLoader();
         registerThread(this);
     }
@@ -168,14 +168,14 @@ public class Thread implements Runnable {
     }
 
     public static Thread currentThread() {
-        return VmThreadHost.currentThread();
+        return VmThread.currentThread();
     }
 
     public synchronized void start() {
         if (started) throw new IllegalThreadStateException("already started");
         started = true;
         try {
-            if (VmThreadHost.start(this)) return;
+            if (VmThread.start(this)) return;
         } catch (Throwable failure) {
             started = false;
             throw failure;
@@ -191,7 +191,7 @@ public class Thread implements Runnable {
     }
 
     public final void join() throws InterruptedException {
-        VmThreadHost.join(this, 0, 0);
+        VmThread.join(this, 0, 0);
     }
 
     public final void join(long millis) throws InterruptedException {
@@ -203,7 +203,7 @@ public class Thread implements Runnable {
         if (millis < 0 || nanos < 0 || nanos > 999999) {
             throw new IllegalArgumentException("invalid join timeout");
         }
-        VmThreadHost.join(this, millis, nanos);
+        VmThread.join(this, millis, nanos);
     }
 
     public final boolean join(Duration duration) throws InterruptedException {
@@ -222,16 +222,16 @@ public class Thread implements Runnable {
 
     public void interrupt() {
         if (!started) return;
-        VmThreadHost.interrupt(this);
+        VmThread.interrupt(this);
     }
 
     public boolean isInterrupted() {
-        return VmThreadHost.isInterrupted(this, false);
+        return VmThread.isInterrupted(this, false);
     }
 
     public static boolean interrupted() {
         Thread current = currentThread();
-        return current != null && VmThreadHost.isInterrupted(current, true);
+        return current != null && VmThread.isInterrupted(current, true);
     }
 
     public static void sleep(long millis) throws InterruptedException {
@@ -242,7 +242,7 @@ public class Thread implements Runnable {
         if (millis < 0 || nanos < 0 || nanos > 999999) {
             throw new IllegalArgumentException("invalid sleep timeout");
         }
-        VmThreadHost.sleep(millis, nanos);
+        VmThread.sleep(millis, nanos);
     }
 
     public static void sleep(Duration duration) throws InterruptedException {
@@ -252,11 +252,11 @@ public class Thread implements Runnable {
     }
 
     public static void yield() {
-        VmThreadHost.yield();
+        VmThread.yield();
     }
 
     public static void onSpinWait() {
-        VmThreadHost.onSpinWait();
+        VmThread.onSpinWait();
     }
 
     public final String getName() {
@@ -308,16 +308,16 @@ public class Thread implements Runnable {
 
     public final void setDaemon(boolean on) {
         if (started) throw new IllegalThreadStateException("already started");
-        VmThreadHost.setDaemon(this, on);
+        VmThread.setDaemon(this, on);
         daemon = on ? 1 : 0;
     }
 
     public final boolean isAlive() {
-        return VmThreadHost.isAlive(this);
+        return VmThread.isAlive(this);
     }
 
     public State getState() {
-        switch (VmThreadHost.getState(this, started)) {
+        switch (VmThread.getState(this, started)) {
             case 0: return State.NEW;
             case 2: return State.BLOCKED;
             case 3: return State.WAITING;
@@ -337,7 +337,7 @@ public class Thread implements Runnable {
     }
 
     public StackTraceElement[] getStackTrace() {
-        return VmThreadHost.getStackTrace(this);
+        return VmThread.getStackTrace(this);
     }
 
     public static Map<Thread, StackTraceElement[]> getAllStackTraces() {
@@ -357,7 +357,7 @@ public class Thread implements Runnable {
 
     public static boolean holdsLock(Object object) {
         if (object == null) throw new NullPointerException("object");
-        return VmThreadHost.holdsLock(object);
+        return VmThread.holdsLock(object);
     }
 
     public static void dumpStack() {
@@ -429,7 +429,7 @@ public class Thread implements Runnable {
         threadLocals = null;
         inheritableThreadLocals = null;
         parkBlocker = null;
-        VmThreadHost.release(this);
+        VmThread.release(this);
     }
 
     public final long vmGetRandomSeed() {

@@ -88,7 +88,7 @@ public class Activity extends ContextThemeWrapper {
     public View findViewById(int id) {
         View found = findById(mContentView, id);
         return found != null ? found
-                : android.view.VmHostViewRegistry.findView(id);
+                : android.view.VmViewRegistry.findView(id);
     }
 
     private static View findById(View root, int id) {
@@ -96,8 +96,8 @@ public class Activity extends ContextThemeWrapper {
         if (root.getId() == id) return root;
         if (!(root instanceof ViewGroup)) return null;
         ViewGroup group = (ViewGroup) root;
-        for (int i = 0; i < group.getGuestChildCount(); i++) {
-            View found = findById(group.getGuestChildAt(i), id);
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View found = findById(group.getChildAt(i), id);
             if (found != null) return found;
         }
         return null;

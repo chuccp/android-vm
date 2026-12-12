@@ -11,7 +11,7 @@ import java.io.FileDescriptor;
 /**
  * 字体（AOSP android.graphics.Typeface 公开面；§31.7 C 档 lib）。
  *
- * <p>字体解析/回退链由宿主真 Android 字体栈承接（VmFonts 桥 -> 宿主
+ * <p>字体解析/回退链由宿主真 Android 字体栈承接（VmHostFonts 桥 -> 宿主
  * FontBridge/Typeface）；本类保留 AOSP API 形状与风格态，句柄 0 = 平台默认
  * 字体。桥不可用（桌面单测）时句柄保持 0，Paint 侧回落网格度量。
  */

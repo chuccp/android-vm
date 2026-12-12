@@ -7,8 +7,8 @@ package java.lang;
  * composition. The VM owns the actual monitor owner/waiter table and scheduler
  * wake-up.
  */
-final class VmMonitorHost {
-    private VmMonitorHost() {
+final class VmMonitor {
+    private VmMonitor() {
     }
 
     static native void enter(Object object);

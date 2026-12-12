@@ -8,41 +8,41 @@ public class LockSupport {
     }
 
     public static void unpark(Thread thread) {
-        if (thread != null) VmParkHost.unpark(thread);
+        if (thread != null) VmPark.unpark(thread);
     }
 
     public static void park() {
-        VmParkHost.park(false, 0L);
+        VmPark.park(false, 0L);
     }
 
     public static void park(Object blocker) {
         Thread thread = Thread.currentThread();
         setBlocker(thread, blocker);
-        VmParkHost.park(false, 0L);
+        VmPark.park(false, 0L);
         if (thread.vmGetParkBlocker() == blocker) setBlocker(thread, null);
     }
 
     public static void parkNanos(long nanos) {
-        if (nanos > 0L) VmParkHost.park(false, nanos);
+        if (nanos > 0L) VmPark.park(false, nanos);
     }
 
     public static void parkNanos(Object blocker, long nanos) {
         if (nanos > 0L) {
             Thread thread = Thread.currentThread();
             setBlocker(thread, blocker);
-            VmParkHost.park(false, nanos);
+            VmPark.park(false, nanos);
             if (thread.vmGetParkBlocker() == blocker) setBlocker(thread, null);
         }
     }
 
     public static void parkUntil(long deadline) {
-        VmParkHost.park(true, deadline);
+        VmPark.park(true, deadline);
     }
 
     public static void parkUntil(Object blocker, long deadline) {
         Thread thread = Thread.currentThread();
         setBlocker(thread, blocker);
-        VmParkHost.park(true, deadline);
+        VmPark.park(true, deadline);
         if (thread.vmGetParkBlocker() == blocker) setBlocker(thread, null);
     }
 

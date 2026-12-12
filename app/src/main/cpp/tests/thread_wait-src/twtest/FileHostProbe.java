@@ -2,7 +2,7 @@ package twtest;
 
 import java.io.File;
 
-/** Verifies java.io.File public logic over the VmFileHost narrow seam. */
+/** Verifies java.io.File public logic over the VmFile narrow seam. */
 public final class FileHostProbe {
     private static String check(boolean condition, String name) {
         return name + (condition ? ": OK\n" : ": FAIL\n");

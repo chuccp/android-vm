@@ -55,7 +55,7 @@ public final class NativeBridge {
 
     /**
      * 宿主传感器桥：传感器描述表（每行 "type|name|vendor|version|maxRange|resolution|power|minDelay"）。
-     * guest lib android.hardware.SensorManager 经 VmSensors.list() 读取。
+     * guest lib android.hardware.SensorManager 经 VmHostSensors.list() 读取。
      */
     public static native void nativeSensorSetList(String encoded);
 

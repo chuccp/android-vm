@@ -1,6 +1,6 @@
 // Host 传感器桥：宿主 SensorBridge.java 注册真 SensorManager 监听并把
 // 传感器描述/事件推入 VM（nativeSensorSetList / nativeSensorPush）；guest
-// lib android.hardware.SensorManager 经 android.hardware.VmSensors 轮询派发
+// lib android.hardware.SensorManager 经 android.hardware.VmHostSensors 轮询派发
 // （AOSP SensorEventListener 语义面：onSensorChanged/onAccuracyChanged）。
 //
 // 线程模型：宿主任意线程推入（当前为宿主主线程 Looper），guest 会话线程轮询；

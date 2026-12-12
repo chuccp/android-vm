@@ -46,6 +46,18 @@ struct GuestTaskContextHooks {
 void SetGuestTaskContextHooks(const GuestTaskContextHooks* hooks);
 const GuestTaskContextHooks* GuestTaskContextHooksCurrent();
 
+// Carrier OS 线程生命周期（宿主 JNI attach 的时机）：CarrierMain 在线程自己的
+// pthread 栈上回调 on_start（此刻尚未切到任何 fiber 栈），退出前回调 on_stop。
+// fiber 栈是 VM 自己 mmap 的，ART 的 Thread::Init 会用 pthread 栈界校验当前 SP，
+// 在 fiber 栈上 AttachCurrentThread 会触发 CHECK 并 abort，故 attach 只能在这里做。
+// coroutine/ 不依赖宿主 JNI，经本接缝回调。
+struct CarrierThreadHooks {
+  void (*on_start)();
+  void (*on_stop)();
+};
+void SetCarrierThreadHooks(const CarrierThreadHooks* hooks);
+const CarrierThreadHooks* CarrierThreadHooksCurrent();
+
 inline constexpr unsigned kGuestStackBytes = 4u * 1024 * 1024;
 
 const GuestSchedOps* VmSchedBackendOps();

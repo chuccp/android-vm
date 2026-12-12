@@ -406,6 +406,11 @@ bool Scheduler::Run(std::chrono::milliseconds timeout) {
 // ====================================================================
 
 void Scheduler::CarrierMain(Carrier* carrier) {
+  // 宿主 JNI attach 必须在本线程自己的 pthread 栈上完成（此处尚未切到 fiber 栈）。
+  if (const runtime::CarrierThreadHooks* hooks = runtime::CarrierThreadHooksCurrent();
+      hooks != nullptr && hooks->on_start != nullptr) {
+    hooks->on_start();
+  }
   tls_current_carrier_ = carrier;
   tls_current_task_ = nullptr;
   UContextGet(&carrier->scheduler_context);
@@ -451,6 +456,11 @@ void Scheduler::CarrierMain(Carrier* carrier) {
     }
     ReleaseCarrier(carrier, processor, task);
     HandleSwitchReason(carrier, processor, task, reason);
+  }
+
+  if (const runtime::CarrierThreadHooks* hooks = runtime::CarrierThreadHooksCurrent();
+      hooks != nullptr && hooks->on_stop != nullptr) {
+    hooks->on_stop();
   }
 
   Processor* processor = carrier->processor;
@@ -1415,6 +1425,7 @@ namespace dexvm::runtime {
 namespace {
 
 runtime_lib::VmAtomic<const GuestTaskContextHooks*> g_task_ctx_hooks{nullptr};
+runtime_lib::VmAtomic<const CarrierThreadHooks*> g_carrier_hooks{nullptr};
 
 }  // namespace
 
@@ -1424,6 +1435,14 @@ void SetGuestTaskContextHooks(const GuestTaskContextHooks* hooks) {
 
 const GuestTaskContextHooks* GuestTaskContextHooksCurrent() {
   return g_task_ctx_hooks.Load(runtime_lib::VmMemoryOrder::kAcquire);
+}
+
+void SetCarrierThreadHooks(const CarrierThreadHooks* hooks) {
+  g_carrier_hooks.Store(hooks, runtime_lib::VmMemoryOrder::kRelease);
+}
+
+const CarrierThreadHooks* CarrierThreadHooksCurrent() {
+  return g_carrier_hooks.Load(runtime_lib::VmMemoryOrder::kAcquire);
 }
 
 const GuestSchedOps* VmSchedBackendOps() {

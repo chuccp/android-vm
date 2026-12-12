@@ -1223,7 +1223,7 @@ void GuestYieldPoint() {
   ops->yield_now();
 }
 
-// ---- Guest Java VmThreadHost / VmMonitorHost / VmParkHost seams ----
+// ---- Guest Java VmThread / VmMonitor / VmPark seams ----
 namespace {
 
 VObject* ThreadArg(const Value* args, size_t n, size_t index) {

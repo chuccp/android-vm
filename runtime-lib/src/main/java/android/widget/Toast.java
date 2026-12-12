@@ -2,7 +2,7 @@ package android.widget;
 
 import android.content.Context;
 
-/** Guest toast state; VmToast materializes the host overlay. */
+/** Guest toast state; VmHostToast materializes the host overlay. */
 public class Toast {
     public static final int LENGTH_SHORT = 0;
     public static final int LENGTH_LONG = 1;

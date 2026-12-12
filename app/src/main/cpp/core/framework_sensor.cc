@@ -1,7 +1,7 @@
 // android.hardware 传感器桥接面：
 //   - Context.getSystemService("sensor"/SensorManager.class) = SensorManager
 //     单例（lib 类 android/hardware/SensorManager.java；AOSP 服务缓存同形）。
-//   - android.hardware.VmSensors：guest lib 的桥接钩子——list() 取宿主
+//   - android.hardware.VmHostSensors：guest lib 的桥接钩子——list() 取宿主
 //     SensorManager.getSensorList(TYPE_ALL) 描述表（"\n" 分隔，行内 "|" 分
 //     列），pollEvent([F[J)I 取一条宿主事件（返回 sensor type，无事件 -1）。
 // 事件来源：宿主 SensorBridge.java 注册真监听 -> nativeSensorPush ->
@@ -76,8 +76,8 @@ VObject* AllocSensorManager(VMState& state) {
   return obj;
 }
 
-// android.hardware.VmSensors.list()Ljava/lang/String;
-Value VmSensorsList(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+// android.hardware.VmHostSensors.list()Ljava/lang/String;
+Value VmHostSensorsList(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Value r{};
   r.ref = reinterpret_cast<ObjHeader*>(
@@ -85,11 +85,11 @@ Value VmSensorsList(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   return r;
 }
 
-// android.hardware.VmSensors.pollEvent([F[J)I
+// android.hardware.VmHostSensors.pollEvent([F[J)I
 // values 为 float[]（8 字节槽：低 32 位 float 位型）；timestamp 为 long[2]：
 // [0] = 事件时间戳（ns），[1] = 本次有效值个数（guest 据此裁剪 values 长度）。
 // 返回 sensor type；无事件返回 -1（guest 泵据此停止本轮轮询）。
-Value VmSensorsPoll(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+Value VmHostSensorsPoll(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
   r.i = -1;

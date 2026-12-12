@@ -6,8 +6,8 @@ package java.util.concurrent.locks;
  * <p>Permit and blocker state live on Thread. This seam only bridges the
  * scheduler wait/wake and interrupt mechanics.
  */
-final class VmParkHost {
-    private VmParkHost() {
+final class VmPark {
+    private VmPark() {
     }
 
     static native void park(boolean isAbsolute, long time);

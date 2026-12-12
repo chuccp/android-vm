@@ -119,6 +119,7 @@ add_library(dexvm_runtime STATIC
   core/skia_path_worker.cc
   core/framework_fragment.cc
   core/framework_inflate.cc
+  core/framework_resource_args.cc
   core/framework_media.cc
   core/framework_net.cc
   core/framework_os.cc

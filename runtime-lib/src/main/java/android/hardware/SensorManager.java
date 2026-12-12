@@ -10,7 +10,7 @@ import java.util.List;
  * 传感器服务（AOSP android.hardware.SensorManager 公开面）。
  *
  * <p>宿主桥接：宿主 {@code SensorBridge} 注册真实 SensorManager 监听，把传感器
- * 描述表与实时事件推入 VM；本类经 {@link VmSensors} 轮询事件，在 guest 主
+ * 描述表与实时事件推入 VM；本类经 {@link VmHostSensors} 轮询事件，在 guest 主
  * 会话线程回调 {@link SensorEventListener}（真数据/真时间戳，不伪造设备）。
  *
  * <p>线程语义：AOSP 在下发注册线程的 Looper 回调；本实现统一在 guest 主

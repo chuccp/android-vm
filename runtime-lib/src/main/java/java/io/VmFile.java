@@ -8,8 +8,8 @@ import java.net.URI;
  * <p>File owns the public path value and Java result shape. This class only
  * declares native operations; it has no file state or duplicate validation.
  */
-final class VmFileHost {
-    private VmFileHost() {
+final class VmFile {
+    private VmFile() {
     }
 
     static native String resolvePath(String parent, String child);

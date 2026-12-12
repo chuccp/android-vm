@@ -351,14 +351,6 @@ Value SetBackgroundColor(VMState& state, VObject* self, const Value* args, size_
   return Value{};
 }
 
-Value SetTextColor(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  VField* f = FindInstanceField(self->klass, "mTextColor");
-  if (f != nullptr && n >= 1) SetIField(self, f->offset, args[0].i);
-  return Value{};
-}
-
 Value ViewSetFocusable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
@@ -459,56 +451,6 @@ Value ViewGetScaleY(VMState& state, VObject* self, const Value* args, size_t n, 
   *ok = true;
   Value r{};
   r.f = dexvm::runtime::GetViewScaleY(state, self);
-  return r;
-}
-
-Value TextViewSetTypeface(VMState& state, VObject* self, const Value* args, size_t n,
-                          bool* ok) {
-  (void)state;
-  *ok = true;
-  int32_t style = 0;
-  if (n >= 1 && args[0].ref != nullptr) {
-    VObject* typeface = reinterpret_cast<VObject*>(args[0].ref);
-    VField* field = FindInstanceField(typeface->klass, "mStyle");
-    if (field != nullptr) style = GetIField(typeface, field->offset);
-  }
-  if (n >= 2) style = args[1].i;
-  dexvm::runtime::SetViewTextStyle(state, self, style);
-  return Value{};
-}
-
-Value TextViewSetIncludeFontPadding(VMState& state, VObject* self, const Value* args,
-                                    size_t n, bool* ok) {
-  (void)state;
-  *ok = true;
-  if (n >= 1) dexvm::runtime::SetViewIncludeFontPadding(state, self, args[0].i != 0);
-  return Value{};
-}
-
-Value TextViewSetLineSpacing(VMState& state, VObject* self, const Value* args, size_t n,
-                             bool* ok) {
-  (void)state;
-  *ok = true;
-  if (n >= 2) dexvm::runtime::SetViewLineSpacing(state, self, args[0].f, args[1].f);
-  return Value{};
-}
-
-Value TextViewSetLetterSpacing(VMState& state, VObject* self, const Value* args, size_t n,
-                               bool* ok) {
-  (void)state;
-  *ok = true;
-  if (n >= 1) dexvm::runtime::SetViewLetterSpacing(state, self, args[0].f);
-  return Value{};
-}
-
-Value TextViewGetLetterSpacing(VMState& state, VObject* self, const Value* args, size_t n,
-                               bool* ok) {
-  (void)state;
-  (void)args;
-  (void)n;
-  *ok = true;
-  Value r{};
-  r.f = dexvm::runtime::GetViewLetterSpacing(state, self);
   return r;
 }
 
@@ -2838,7 +2780,7 @@ int32_t TextScale(float text_size) {
 }
 
 // Host smoke-test reference for the Paint fallback metrics. Production
-// TextView measurement goes through guest Paint/VmFonts and does not call these.
+// TextView measurement goes through guest Paint/VmHostFonts and does not call these.
 int32_t TextMeasureWidth(const uint16_t* chars, int32_t len, float text_size) {
   if (chars == nullptr || len <= 0) return 0;
   int32_t max_len = 0;
@@ -2882,10 +2824,8 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   dexvm::runtime::ResetGuestDrawableResources();
   VClass* view = linker->FindClass("Landroid/view/View;");
   VClass* view_group = linker->FindClass("Landroid/view/ViewGroup;");
-  VClass* text_view = linker->FindClass("Landroid/widget/TextView;");
   VClass* linear_layout = linker->FindClass("Landroid/widget/LinearLayout;");
-  if (view == nullptr || view_group == nullptr || text_view == nullptr ||
-      linear_layout == nullptr) {
+  if (view == nullptr || view_group == nullptr || linear_layout == nullptr) {
     return;  // RegisterFrameworkBuiltins 未跑
   }
 
@@ -3036,21 +2976,8 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "getScaleX", {}, "F", kAccPublic, ViewGetScaleX);
   AddIntrinsic(view, "getScaleY", {}, "F", kAccPublic, ViewGetScaleY);
 
-  // TextView：公开状态、measure/layout/draw 均由 runtime-libs 实现；这里只补
-  // Canvas/Paint 消费的窄 intrinsic 面。
-  AddIntrinsic(text_view, "setTextColor", {"I"}, "V", kAccPublic, SetTextColor);
-  AddIntrinsic(text_view, "setTypeface", {"Landroid/graphics/Typeface;"}, "V", kAccPublic,
-               TextViewSetTypeface);
-  AddIntrinsic(text_view, "setTypeface",
-               {"Landroid/graphics/Typeface;", "I"}, "V", kAccPublic, TextViewSetTypeface);
-  AddIntrinsic(text_view, "setIncludeFontPadding", {"Z"}, "V", kAccPublic,
-               TextViewSetIncludeFontPadding);
-  AddIntrinsic(text_view, "setLineSpacing", {"F", "F"}, "V", kAccPublic,
-               TextViewSetLineSpacing);
-  AddIntrinsic(text_view, "setLetterSpacing", {"F"}, "V", kAccPublic,
-               TextViewSetLetterSpacing);
-  AddIntrinsic(text_view, "getLetterSpacing", {}, "F", kAccPublic,
-               TextViewGetLetterSpacing);
+  // TextView 不在这里注册：它是反射面（HostBridgeResolveClass）的宿主类，
+  // 语义归宿主 Java，C++ 不复制它的公开方法面。
   // ViewGroup：递归 draw 子 View
   AddIntrinsic(view_group, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, VGOnDraw);
   AddIntrinsic(view_group, "setClipChildren", {"Z"}, "V", kAccPublic,

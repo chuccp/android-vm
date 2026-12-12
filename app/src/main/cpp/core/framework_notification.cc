@@ -1,4 +1,4 @@
-// android.app.VmNotifications：guest lib NotificationManager 的宿主通知桥钩子。
+// android.app.VmHostNotifications：guest lib NotificationManager 的宿主通知桥钩子。
 // 请求经 core/notification_bridge.cc 队列 -> 宿主 NotificationBridge.java 线程
 // 用真 NotificationManager 下发（真系统通知，不伪造）。
 #include <string>
@@ -35,7 +35,7 @@ VObject* AllocNotificationManager(VMState& state) {
 
 // post(int id, String tag, String channel, String title, String text,
 //      int flags, int priority)
-Value VmNotificationsPost(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+Value VmHostNotificationsPost(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
   if (n < 7) return Value{};
@@ -53,7 +53,7 @@ Value VmNotificationsPost(VMState& state, VObject*, const Value* args, size_t n,
 }
 
 // cancel(int id, String tag)
-Value VmNotificationsCancel(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+Value VmHostNotificationsCancel(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
   if (n < 2) return Value{};
@@ -66,7 +66,7 @@ Value VmNotificationsCancel(VMState& state, VObject*, const Value* args, size_t 
 }
 
 // cancelAll()
-Value VmNotificationsCancelAll(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+Value VmHostNotificationsCancelAll(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   (void)state;
   *ok = true;
   HostNotificationRequest req;
@@ -76,7 +76,7 @@ Value VmNotificationsCancelAll(VMState& state, VObject*, const Value*, size_t, b
 }
 
 // createChannel(String id, String name, int importance)
-Value VmNotificationsCreateChannel(VMState& state, VObject*, const Value* args, size_t n,
+Value VmHostNotificationsCreateChannel(VMState& state, VObject*, const Value* args, size_t n,
                                    bool* ok) {
   (void)state;
   *ok = true;
@@ -91,7 +91,7 @@ Value VmNotificationsCreateChannel(VMState& state, VObject*, const Value* args, 
 }
 
 // deleteChannel(String id)
-Value VmNotificationsDeleteChannel(VMState& state, VObject*, const Value* args, size_t n,
+Value VmHostNotificationsDeleteChannel(VMState& state, VObject*, const Value* args, size_t n,
                                    bool* ok) {
   (void)state;
   *ok = true;

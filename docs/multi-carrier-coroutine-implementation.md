@@ -139,9 +139,9 @@ Thread 家族已经采用同一模式完成切换：
   `LockSupport` 均由 runtime-lib Guest Java 提供；
 - name/priority/group/daemon/target/context loader、started 状态、join 和
   UEH 派发由 Java 持有；
-- `VmThreadHost` 只暴露 current task、start/spawn、join wait、interrupt、
+- `VmThread` 只暴露 current task、start/spawn、join wait、interrupt、
   state/stack/thread snapshot 和 per-Thread 随机种子槽；
-- `VmMonitorHost` 暴露 owner/waiter/reentrant wait 机制，`VmParkHost`
+- `VmMonitor` 暴露 owner/waiter/reentrant wait 机制，`VmPark`
   暴露 permit wait/wake 与 blocker 存储；
 - C++ 只保留 GuestTask、Carrier、scheduler、monitor 侧表、park/wake、
   native cleanup、JNI 和 GC 等执行机器内部机制；
@@ -157,15 +157,15 @@ native。不能用“Java 能写”作为把 GC 或 Scheduler 搬进 Guest Java 
 
 | Guest 可观察面 | Java owner | Native seam | 当前状态 |
 | --- | --- | --- | --- |
-| `Thread` | 构造、name/priority/group/daemon/context loader、started、join、UEH | `VmThreadHost` | 已完成 |
-| `Thread.State` | Java enum；native 只返回状态码 | `VmThreadHost.getState` | 已完成 |
+| `Thread` | 构造、name/priority/group/daemon/context loader、started、join、UEH | `VmThread` | 已完成 |
+| `Thread.State` | Java enum；native 只返回状态码 | `VmThread.getState` | 已完成 |
 | `ThreadGroup` | 父子关系、成员、active/enumerate、UEH 委派 | active thread snapshot | 已完成 |
 | `ThreadDeath` | Java `Error` 类型 | termination diagnostics | 已完成 |
-| `LockSupport` | permit/blocker/超时和中断组合 | `VmParkHost` | 已完成 |
+| `LockSupport` | permit/blocker/超时和中断组合 | `VmPark` | 已完成 |
 | `ThreadLocal` / `InheritableThreadLocal` | weak-key map、childValue、remove | Thread 生命周期清理 | 已完成 |
 | `ThreadLocalRandom` | 种子、probe、mix/LCG 算法 | per-Thread seed/probe 槽 | 已完成 |
 | `HandlerThread` | Looper 建立、阻塞派发、quit/quitSafely、tid 生命周期 | `Thread.start` + `Looper` + monitor wait/wake | 已完成 |
-| `Object.wait/notify/notifyAll` | `Object` bootstrap 调用面保留 intrinsic | `VmMonitorHost`/monitor owner 表 | 已接线 |
+| `Object.wait/notify/notifyAll` | `Object` bootstrap 调用面保留 intrinsic | `VmMonitor`/monitor owner 表 | 已接线 |
 | `Unsafe.park/unpark` | Unsafe 低层 native 面 | GuestTask park permit/wake | 已完成 |
 | `VmAtomic<T>` | Java 句柄和关闭状态 | `VmAtomic<void*>` + Heap pin | 已完成 |
 | `VmFence` | 静态方法签名 | acquire/release/acq_rel/seq_cst | 已完成 |
@@ -231,9 +231,9 @@ framework_view/render             C++ traversal、物化、输入和绘制
 - VM internal facade 放在
   `runtime-lib/src/main/java/java/lang/`，方法由 intrinsic 转发；
 - Thread 的 Guest Java seam 位于
-  `runtime-lib/src/main/java/java/lang/VmThreadHost.java`；
-- monitor/park seam 位于 `java/lang/VmMonitorHost.java` 和
-  `java/util/concurrent/locks/VmParkHost.java`；
+  `runtime-lib/src/main/java/java/lang/VmThread.java`；
+- monitor/park seam 位于 `java/lang/VmMonitor.java` 和
+  `java/util/concurrent/locks/VmPark.java`；
 - Scheduler、Heap、monitor、JNI 和 coroutine 直接消费 C++ wrapper；
 - 若将来某个 Android Java API 确实需要专用能力，再新增类似
   `VmViewHost` 的窄 Guest Java facade，由 intrinsic 注册，不导出 C++ 类型。
@@ -1549,9 +1549,9 @@ Stop 流程不选举 GC owner，也不执行 Mark/Sweep。`ScheduleLoop` 必须�
 | `runtime_lib/*` | `VmAtomic`、`VmFence`、`VmMutex`、`VmCondVar`、`VmSharedMutex`、`VmTimerQueue`、`CarrierThreadHandle` |
 | `runtime-lib/.../src/main/java/java/lang/Vm*.java` | 对应 VM internal Java facade 和 intrinsic 声明 |
 | `core/builtins_runtime_primitives.cc` | facade 句柄、Atomic GC pin/unpin、timer 输出和 carrier guard |
-| `src/main/java/java/lang/VmThreadHost.java` | Guest Java Thread owner 的 scheduler/storage seam |
-| `src/main/java/java/lang/VmMonitorHost.java` | Object wait/notify/monitor seam |
-| `src/main/java/java/util/concurrent/locks/VmParkHost.java` | LockSupport park/unpark seam |
+| `src/main/java/java/lang/VmThread.java` | Guest Java Thread owner 的 scheduler/storage seam |
+| `src/main/java/java/lang/VmMonitor.java` | Object wait/notify/monitor seam |
+| `src/main/java/java/util/concurrent/locks/VmPark.java` | LockSupport park/unpark seam |
 | `coroutine/scheduler.*` | GMP 状态、Processor、Carrier、本地/全局 RunQueue、steal、Safepoint |
 | `coroutine/guest_task.*` | task 单所有权、执行上下文、P/M 迁移接口 |
 | `coroutine/fiber_switch.S` | 保持 callee-saved 寄存器/SP 切换，并为特殊 callback frame 增加验证 |

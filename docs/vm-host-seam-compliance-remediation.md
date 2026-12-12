@@ -37,9 +37,9 @@
 
 | def 行 | 描述符 | 实际注册位置 |
 | --- | --- | --- |
-| 103 | `Landroid/content/VmHostIdentity;` | 仅 `RegisterBridgeOnlySeams`（`framework_builtins.cc:3720-3721`） |
-| 104 | `Landroid/content/VmHostServices;` | 仅 `RegisterBridgeOnlySeams`（`framework_builtins.cc:3727-3728`） |
-| 105 | `Landroid/view/VmHostViewRegistry;` | 仅 `RegisterBridgeOnlySeams`（`framework_builtins.cc:4085-4086`） |
+| 103 | `Landroid/content/VmIdentity;` | 仅 `RegisterBridgeOnlySeams`（`framework_builtins.cc:3720-3721`） |
+| 104 | `Landroid/content/VmServices;` | 仅 `RegisterBridgeOnlySeams`（`framework_builtins.cc:3727-3728`） |
+| 105 | `Landroid/view/VmViewRegistry;` | 仅 `RegisterBridgeOnlySeams`（`framework_builtins.cc:4085-4086`） |
 | 159 | `Landroid/view/VmViewHost;` | 无。`framework_builtins.cc:2149-2150` 与 `3787-3789` 显式置 `nullptr` 并注明 C++ 不得创建该类 |
 
 `RegisterBridgeOnlySeams` 从 `framework_builtins.cc:3647` 开始，不在
@@ -246,7 +246,7 @@ com.dexvm.runtime     3
   `core/builtins.cc:954` → `BindVmViewHostMethods`。
 - §10.3 `CarrierThreadHandle.start` 在 GMP handoff 前抛 `UnsupportedOperationException`
   （`core/builtins_runtime_primitives.cc:648-656`）。
-- `java.io.File` 已收敛到 `java.io.VmFileHost`，File 本身不声明私有 native。
+- `java.io.File` 已收敛到 `java.io.VmFile`，File 本身不声明私有 native。
 
 ## 7. 需要架构决策的点
 

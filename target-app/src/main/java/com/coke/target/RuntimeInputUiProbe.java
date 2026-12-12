@@ -151,7 +151,7 @@ final class RuntimeInputUiProbe {
 
     private static int hostAppliedCount(int kind) {
         try {
-            return (Integer) Class.forName("android.view.VmWindowInsets")
+            return (Integer) Class.forName("android.view.VmHostWindowInsets")
                     .getMethod("appliedCount", int.class)
                     .invoke(null, kind);
         } catch (ReflectiveOperationException error) {

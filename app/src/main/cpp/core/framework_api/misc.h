@@ -17,6 +17,11 @@ Value ActSetContentViewInt(VMState& state, VObject* self, const Value* args, siz
 bool ResolveGuestStringResource(
     VMState& state, VObject* context, int32_t resource_id,
     std::string* out);
+// C14：Context/Resources 窄 facade 的两个解析面（guest 资源表，不经宿主）。
+bool ResolveGuestDimensionResource(
+    VMState& state, VObject* context, int32_t resource_id, float* out);
+bool ResolveGuestThemeColorAttribute(
+    VMState& state, VObject* context, uint32_t attr_id, int32_t* out);
 // Window.setContentView(int)（Dialog/无 owner 窗口）：返回 inflate 出的内容根。
 VObject* InflateWindowContentView(VMState& state, VObject* window, uint32_t res_id, bool* ok);
 // addContentView 覆盖层登记（首帧管线 traversal 后按窗口原点重排）
@@ -115,19 +120,19 @@ Value VmFragmentManagerForActivity(VMState& state, VObject* self, const Value* a
 // android.media 最小面（core/framework_media.cc）
 Value HostGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 // android.hardware 传感器桥（core/framework_sensor.cc）：
-// Context.getSystemService("sensor") 落点 + android.hardware.VmSensors 钩子。
+// Context.getSystemService("sensor") 落点 + android.hardware.VmHostSensors 钩子。
 VObject* AllocSensorManager(VMState& state);
-Value VmSensorsList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value VmSensorsPoll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostSensorsList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostSensorsPoll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 // 宿主通知桥（core/framework_notification.cc + core/notification_bridge.cc）：
-// android.app.VmNotifications 钩子（宿主 NotificationBridge.java 下发真通知）。
-Value VmNotificationsPost(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value VmNotificationsCancel(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value VmNotificationsCancelAll(VMState& state, VObject* self, const Value* args, size_t n,
+// android.app.VmHostNotifications 钩子（宿主 NotificationBridge.java 下发真通知）。
+Value VmHostNotificationsPost(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostNotificationsCancel(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostNotificationsCancelAll(VMState& state, VObject* self, const Value* args, size_t n,
                                bool* ok);
-Value VmNotificationsCreateChannel(VMState& state, VObject* self, const Value* args, size_t n,
+Value VmHostNotificationsCreateChannel(VMState& state, VObject* self, const Value* args, size_t n,
                                    bool* ok);
-Value VmNotificationsDeleteChannel(VMState& state, VObject* self, const Value* args, size_t n,
+Value VmHostNotificationsDeleteChannel(VMState& state, VObject* self, const Value* args, size_t n,
                                    bool* ok);
 VObject* AllocNotificationManager(VMState& state);
 // lib SharedPreferencesImpl 落盘钩子（framework_content_storage.cc）：

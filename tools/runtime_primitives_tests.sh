@@ -76,9 +76,9 @@ if [[ -n "${JAVAC:-}" ]]; then
     runtime-lib/src/main/java/java/lang/VmSharedMutex.java \
     runtime-lib/src/main/java/java/lang/VmTimerQueue.java \
     runtime-lib/src/main/java/java/lang/CarrierThreadHandle.java \
-    runtime-lib/src/main/java/java/lang/VmThreadHost.java \
-    runtime-lib/src/main/java/java/lang/VmMonitorHost.java \
-    runtime-lib/src/main/java/java/util/concurrent/locks/VmParkHost.java
+    runtime-lib/src/main/java/java/lang/VmThread.java \
+    runtime-lib/src/main/java/java/lang/VmMonitor.java \
+    runtime-lib/src/main/java/java/util/concurrent/locks/VmPark.java
   echo "[PASS] Guest Java primitive facades compile"
 else
   echo "[SKIP] Guest Java primitive facades: javac not found"

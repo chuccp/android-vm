@@ -16,7 +16,7 @@ import java.util.List;
  * 把传感器描述表与实时事件推入 VM（core/sensor_bridge.cc 队列）。
  *
  * <p>guest 侧 {@code android.hardware.SensorManager}（lib Java）经
- * {@code android.hardware.VmSensors} 轮询事件并在 guest 主会话线程回调
+ * {@code android.hardware.VmHostSensors} 轮询事件并在 guest 主会话线程回调
  * {@link SensorEventListener}——真数据、真时间戳，不伪造传感器身份。
  *
  * <p>线程模型：register 必须发生在有 Looper 的线程（宿主主线程）；

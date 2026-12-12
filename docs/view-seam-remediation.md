@@ -1,6 +1,6 @@
 # view 渲染与宿主缝整改方案
 
-- 状态：草案 v0.3（已实施密度/缩放 1:1，见附录 D；宿主 View 渲染收口，见附录 E；创建侧停止创建 + 文本空操作，见附录 F；guest 侧渲染回调与文本状态回落，见附录 G）
+- 状态：草案 v0.5（已实施密度/缩放 1:1，见附录 D；宿主 View 渲染收口，见附录 E；附录 F / G 与 LOCKED v1.5 冲突且无 §16 修订记录，已按 §16 回退，见附录 H；`TextView` 的 C++ 注册已删除，见附录 H；拉起期栈检查 abort 已定位并修复，见附录 I）
 - 判定基准：`docs/vm-host-seam-architecture.md`（LOCKED v1.5）
 - 范围：guest View 渲染链路（View / ViewGroup / TextView / Canvas → scene 协议 → 宿主 GuestSceneView）
 
@@ -8,7 +8,7 @@
 
 MuMu 上「界面与直接运行差很多」，静态证据指向三层口径不一致叠加，而不是单一缺陷：
 
-1. **文本度量与绘制不同源（P0）**。guest 侧度量有两条路径：无 VmFonts 桥接时回退到 8s 格 / 10s 行高的网格口径（`framework/render.cc:2811-2842`；`tests/core/text_paint_smoke.cc:189-212` 断言 `measureText(abc,16)=48`），生产路径经 `VmFonts.measureText` 走宿主真字体栈（`core/framework_font.cc`、`core/framework_builtins.cc:3077,3853`）。而绘制协议 `OnDrawTextStyled` 只携带 chars/x/y/text_size/argb/align/letter_spacing（`render_contract/render_output.h:44-53`、`render_contract/draw_model.h:148-164`），宿主 `SceneDrawCommandDrawable.drawText` 也只设 textSize/align/letterSpacing/color（`:207-219`）。字体族、字重、斜体完全不进协议 → 排版按 guest 选定的字体算、绘制按宿主默认字体画。
+1. **文本度量与绘制不同源（P0）**。guest 侧度量有两条路径：无 VmHostFonts 桥接时回退到 8s 格 / 10s 行高的网格口径（`framework/render.cc:2811-2842`；`tests/core/text_paint_smoke.cc:189-212` 断言 `measureText(abc,16)=48`），生产路径经 `VmHostFonts.measureText` 走宿主真字体栈（`core/framework_font.cc`、`core/framework_builtins.cc:3077,3853`）。而绘制协议 `OnDrawTextStyled` 只携带 chars/x/y/text_size/argb/align/letter_spacing（`render_contract/render_output.h:44-53`、`render_contract/draw_model.h:148-164`），宿主 `SceneDrawCommandDrawable.drawText` 也只设 textSize/align/letterSpacing/color（`:207-219`）。字体族、字重、斜体完全不进协议 → 排版按 guest 选定的字体算、绘制按宿主默认字体画。
 2. **整棵场景被非 1.0 缩放（P0）**。guest DisplayMetrics 固定 density=2.0 / densityDpi=320 / xdpi=ydpi=320（`core/framework_resources_theme.cc:1395-1419,1463-1464`；`core/framework_inflate.cc:130,149`）；宿主按 `viewport * 2.0 / hostDensity` 反推 guest 窗口（`ui/GuestViewportController.java:104-118`），再对整棵 guest 根视图 `setScaleX/Y` 等比缩放并居中（`runtime/GuestSurfaceHost.java:117-147`）。hostDensity ≠ 2.0 时 scale ≠ 1.0；资源密度选择又固定 `kTargetDensity = 480`（`apk_resources/session.cc:1131-1136`），与 guest 320dpi 口径不一致。
 3. **绘制能力面窄 + 未支持能力静默失效（P0/P1）**。`DrawOp` 只有 16 个算子（`render_contract/draw_model.h:13-30`），没有 drawPath 算子（`framework/render.cc:2358-2491` 走 Skia 栅格化位图块，或 1–2px 步进扫描线回退）；没有 drawColor / drawPaint / drawArc / drawOval / drawPoints / drawVertices，也没有渐变混合、ColorFilter、PorterDuff 绘制面；`android/view|widget|graphics` 下有 1291 条 `DEXVM_STUB` 静默返回默认值（`core/framework_builtins.cc:664,1688-1691`、`core/api_stubs.inc`）。
 
@@ -52,7 +52,7 @@ guest View 树（runtime-lib View.java / ViewGroup.java）
 ### P0-1 文本度量与绘制不同源
 
 - 现象：文字换行位置、省略号、居中/右对齐、按钮宽度与直接运行不一致；粗体/衬线/等宽字体不生效。
-- 机制：度量与绘制走两套字体信息。guest 度量可经 `VmFonts` 用宿主真字体栈，但绘制协议不携带 typeface，宿主用默认字体渲染；无 VmFonts 桥接时度量还会回退到 8s 格 / 10s 行高的等宽网格。
+- 机制：度量与绘制走两套字体信息。guest 度量可经 `VmHostFonts` 用宿主真字体栈，但绘制协议不携带 typeface，宿主用默认字体渲染；无 VmHostFonts 桥接时度量还会回退到 8s 格 / 10s 行高的等宽网格。
 - 证据：`render_contract/render_output.h:44-53`、`render_contract/draw_model.h:148-164`、`app/src/main/java/com/dexvm/host/scene/SceneDrawCommandDrawable.java:207-219`、`framework/render.cc:2811-2842`、`core/framework_font.cc`、`core/framework_builtins.cc:3077,3853`、`tests/core/text_paint_smoke.cc:189-212`。
 - 违反条款：§12 第 10 条（为失败能力伪造成功状态，字体族丢失后仍按默认字体出画）。
 - 另注：`drawText` 传入非 String 的 CharSequence（Spannable 等）直接画空（`framework/render.cc:2182-2183`，显式缺口）。
@@ -85,7 +85,7 @@ guest View 树（runtime-lib View.java / ViewGroup.java）
   - C++ 按字段名读写 View 状态：`core/framework_view.cc` 195 处 `FindInstanceField|GetIField|SetIField|GetFField|SetFField|GetRefField|SetRefField`；例 `ViewInit` 的 `mAlpha`、`ViewGetLeft`、`ViewSetVisibility`、`VGGenerateLayoutParams` 解析 `width/height/leftMargin` 等字段名。违反 §6.3、§12 第 3 条、§13.3。
   - C++ 登记 View/ViewGroup 的 draw 面 intrinsic（`framework/render.cc:2874-2875`、`:3032`、`:749-771`），但 `AddIntrinsic` 对**已有 guest 字节码**的方法直接跳过（`:2662-2671` 的 `if (m.code != nullptr) return;`），因此 `runtime-lib/.../android/view/View.java:598,635` 的 guest 实现优先——实测 `ViewDraw` 一次都没命中。真正的风险是 **guest 类缺字节码时由 C++ 顶替**（`Canvas` 即如此），以及补桩与真实实现同签名共存。按 §12 第 1 条 / §13.1 计。
   - `Canvas` 由 C++ 注册为公开类：`framework/render.cc:2690-2801`（`MakeCanvasClass`，含 `mNativePtr` 字段与约 47 个 intrinsic 方法），`runtime-lib` 的 `android/graphics` 下没有 `Canvas.java`。违反 §12 第 1 条、§13.1。
-  - 待对账：`core/builtin_classes.def:105,159,168,169` 仍列 `VmHostViewRegistry` / `VmViewHost` / `VmHostToast` / `VmVideoView`，与 §9.2「C++ 不再 `MakeClass(VmViewHost)`」、§15「C++ `VmViewHost` 注册已删除」需逐条确认是残留条目还是仍在实例化。
+  - 待对账：`core/builtin_classes.def:105,159,168,169` 仍列 `VmViewRegistry` / `VmViewHost` / `VmHostToast` / `VmVideoView`，与 §9.2「C++ 不再 `MakeClass(VmViewHost)`」、§15「C++ `VmViewHost` 注册已删除」需逐条确认是残留条目还是仍在实例化。
   - `TextView` 由 `linker->FindClass` 在运行期取得（`framework/render.cc:2862`），既不在 `runtime-lib/src/main/java/android/widget`（只有 Toast / LinearLayout / FrameLayout / VmHostToast），也不在 builtin manifest，其行为面由 C++ intrinsic（`:3018-3030`）与 api_stubs 共同决定。
 
 ## 5. 修改方案
@@ -173,7 +173,7 @@ guest View 树（runtime-lib View.java / ViewGroup.java）
 | drawRect / drawCircle / drawRoundRect 降级 | `app/src/main/cpp/framework/render.cc:2230-2356` |
 | clipRect 忽略 Region.Op | `app/src/main/cpp/framework/render.cc:2072-2074` |
 | 网格文本度量 | `app/src/main/cpp/framework/render.cc:2811-2842` |
-| 生产度量走 VmFonts | `app/src/main/cpp/core/framework_font.cc`、`core/framework_builtins.cc:3077,3853` |
+| 生产度量走 VmHostFonts | `app/src/main/cpp/core/framework_font.cc`、`core/framework_builtins.cc:3077,3853` |
 | 1291 条 API 补桩 | `app/src/main/cpp/core/framework_builtins.cc:664,1688-1691`、`core/api_stubs.inc` |
 | guest DisplayMetrics 固定 2.0 / 320 | `app/src/main/cpp/core/framework_resources_theme.cc:1395-1419,1463-1464` |
 | 资源密度固定 480 | `app/src/main/cpp/apk_resources/session.cc:1098-1099,1131-1136` |
@@ -222,7 +222,7 @@ guest View 树（runtime-lib View.java / ViewGroup.java）
 
 ### C.5 未取到的项（步骤 2 / 3 / 5）
 
-- **度量比对（步骤 3）**：`VmFonts.measureText` 与 `HostMeasureTextUtf16` 两条插桩路径一次都没命中，尽管界面有大量文本。guest `Paint.measureText` 在 runtime-lib 中走 `VmHostFonts.measureText`（`runtime-lib/src/main/java/android/graphics/Paint.java:506-513`），说明这些页面的文本宽度并非经该桥得到 → 必须先定位实际度量路径，再做 guest/宿主比对。
+- **度量比对（步骤 3）**：`VmHostFonts.measureText` 与 `HostMeasureTextUtf16` 两条插桩路径一次都没命中，尽管界面有大量文本。guest `Paint.measureText` 在 runtime-lib 中走 `VmHostFonts.measureText`（`runtime-lib/src/main/java/android/graphics/Paint.java:506-513`），说明这些页面的文本宽度并非经该桥得到 → 必须先定位实际度量路径，再做 guest/宿主比对。
 - **自绘命令流（步骤 5）**：宿主 `SceneDrawCommandDrawable` 没有任何 op 统计输出（无 `op-summary` / `drawText` / `drawPath`），说明这些页面没走 customDraw 通道；`ViewDraw` intrinsic 也未命中（guest `View.java` 有字节码）。
 - **直接运行对比（步骤 2）**：未做。需先停止 VM 会话，再原生启动同一 APK 截图比对。
 
@@ -386,3 +386,80 @@ guest View 树（runtime-lib View.java / ViewGroup.java）
 - 文本状态是 guest 影子表而非 guest Java 字段，与 §9.1「公开状态归 Guest Java」的方向仍有差距，属停建后的过渡实现。
 - 既有异常未处理（与本轮无关）：`NoSuchMethodError: Ljava/nio/DirectByteBuffer;.<init>`、`NoClassDefFoundError: java.util.concurrent.LinkedBlockingQueue` / `java.util.concurrent.locks.ReentrantLock`、`NullPointerException: receiver == null at Landroid/graphics/Rect;.set(IIII)V from Landroid/graphics/drawable/Drawable;.setBounds`、`IllegalStateException: HostUiBridge.createObject threw`。
 - 拉起仍不稳定：`thread.cc:1433 Check failed: FindStackTop > GetStackEnd`（`dexvm-app-Minim` 线程原生栈耗尽，早于首帧）；F.4 的 A/B 已证明与停建改动无关，本轮实测需多次重试才成功。
+
+## 附录 H 架构合规回退（按 vm-host-seam-architecture §16）
+
+- 依据：`docs/vm-host-seam-architecture.md` §0「实现与本文冲突时，以本文为准」；§16「没有上述记录时，实现 **MUST** 回到本文定义的形式」。附录 F / G 与 LOCKED v1.5 冲突且没有 §16 修订记录，故回退。
+
+### H.1 违规条目（附录 F / G）
+
+| 实现 | 违反条款 |
+| --- | --- |
+| 读 `mText` / `mMeasuredWidth` / `mMeasuredHeight` / `mPaddingLeft|Right|Top|Bottom` / `mChildren` / `mOrientation` | §1.5、§6.3（明确点名 View）、§12 第 3 条、§13.3 |
+| C++ 复刻 measure 组合逻辑（`GuestMeasureText` / `GuestMeasureChildren` / `GuestResolveMeasureSpec` / `GuestChildMeasureSpec`） | §1.4、§9.1（measure/layout 的 Java 组合逻辑）、§12 第 1 条 |
+| 影子文本表 `g_guest_view_text` 在 C++ 保存公开 View 文本状态 | §6.1（visibility / layout params 归 Guest Java）、§9.2（facade 不得保存公开 View 状态）、§12 第 1 条 |
+| `handle == 0` 一律空操作；`GuestDefaultBridgeResult` 给空串 / 空对象 / 空数组 | §1.10（未实现语义 MUST 显式失败）、§12 第 9、10 条 |
+| 停建宿主 View（`ShouldCreateHostObject` 白名单） | §9.4（需要真实宿主能力的 proxy 节点统一路由 `VmHostView`）、§15 尚未符合项 |
+
+### H.2 回退内容
+
+- `app/src/main/cpp/contract/host_jni/runtime_contract.cpp`、`app/src/main/cpp/bridge/ui_bridge_protocol.cc` 回到 `76a79bd^`（附录 F / G 引入前的形式）：宿主 View 创建、`handle == 0` 语义、文本属性导出均恢复为锁定形式。
+- 删除 `app/src/main/cpp/core/guest_view_text.h`（只被回退代码引用，删除后全仓无引用）。
+- 附录 F / G 的正文保留为历史记录，不再代表当前实现。
+
+### H.3 保留的合规改动：删除 `TextView` 的 C++ 注册
+
+- `core/api_stubs.inc`：删除 302 条 `DEXVM_STUB("Landroid/widget/TextView;", …)`。
+- `framework/render.cc`：删除 `text_view` 的 `FindClass` 与其门控；删除 7 条 intrinsic（`setTextColor` / `setTypeface`×2 / `setIncludeFontPadding` / `setLineSpacing` / `setLetterSpacing` / `getLetterSpacing`）；删除只服务这些 intrinsic 的 5 个实现与 `SetTextColor`。
+- 依据：§1.7（同一公开 descriptor MUST NOT 同时由 C++ builtin 与 runtime DEX 持有）、§12 第 1 条、§13.1。`TextView` 由反射路径 `HostBridgeResolveClass` 提供，真实 SDK 对象只在宿主 Java 创建（§4.4 / §1.8）。
+
+### H.4 验证
+
+- NDK 语法校验：`runtime_contract.cpp`、`ui_bridge_protocol.cc`、`render.cc` 均 `EXIT=0`。
+- `:app:assembleDebug`：`BUILD SUCCESSFUL`。
+- 设备回归：未取到。3 次拉起均崩在既有 `thread.cc:1433 Check failed: FindStackTop > GetStackEnd`（`dexvm-app-Minim` 原生栈耗尽，早于首帧，与附录 F.4 的 A/B 结论一致）；`dump_ui` 因此不可达。
+
+### H.5 剩余债务
+
+- `core/builtin_classes.def:135` 仍登记 `Landroid/widget/TextView$OnEditorActionListener;`（`framework_builtins.cc:2174` 提供其签名）；按 §13.1 口径需一并核对。
+- `View.java` 的 proxy 路由覆盖（§15 尚未符合项）未处理。
+- 若确需恢复附录 F / G 的形态，必须按 §16 提交独立修订记录：要改变的 LOCKED 决策、无法在当前架构下实现的证据、新 owner、handle/GC/JNI/线程/异常影响、迁移与回滚策略、双 ABI 与 DEX binding 验收。
+
+## 附录 I 拉起期栈检查 abort 的根因与修复
+
+- 现象：拉起 guest 时进程 abort，`thread.cc:1433 Check failed: FindStackTop<stack_type>() > reinterpret_cast<void*>(GetStackEnd<stack_type>())`，崩溃线程名为 `dexvm-app-Minim…`；多次重试中偶发成功。附录 F.4 / H.4 曾把它归因为「原生栈耗尽」，**该归因是错的**：崩溃点不在 VM 的栈，而在宿主 ART。
+
+### I.1 根因
+
+- tombstone 栈：`art::Thread::Init` ← `art::Thread::Attach` ← `art::Runtime::AttachCurrentThread` ← `JII::AttachCurrentThreadInternal` ←（`libdexvm.so`）。即 VM 在调 `AttachCurrentThread`。
+- 调用点：`contract/host_jni/runtime_contract.cpp` 的 `HostJavaEnv::Open()`——`GetEnv` 失败就对当前线程 `AttachCurrentThread`。
+- 关键前提：guest 代码跑在 VM 自己 `mmap` 的 fiber 栈上（`coroutine/guest_task.cc` 的 `FiberContext::Init`），与承载它的 pthread 栈是两个不同映射区。
+- ART 的 `Thread::Init` 用 `pthread_getattr_np` 取 pthread 栈界，再与当前 SP（`FindStackTop()`）比较。SP 在 fiber 映射区，一旦该映射区落在 pthread 栈基址下方，比较即失败并 abort。`mmap` 地址随机 → 偶发。
+
+### I.2 改动
+
+- `coroutine/scheduler_ops.h`：新增 `CarrierThreadHooks { on_start, on_stop }` 与 `SetCarrierThreadHooks` / `CarrierThreadHooksCurrent`（沿用 `GuestTaskContextHooks` 的接缝形式，`coroutine/` 不依赖宿主 JNI）。
+- `coroutine/scheduler.cc`：钩子存储与访问器；`Scheduler::CarrierMain` 在切到任何 fiber 栈之前回调 `on_start`（此处仍在 carrier 自己的 pthread 栈上），退出前回调 `on_stop`。
+- `contract/host_jni/runtime_contract.cpp`：`AttachHostCarrierThread` 在 carrier 线程自己的栈上一次性 `AttachCurrentThread`（已是宿主 Java 线程则跳过），`DetachHostCarrierThread` 只在 VM 自己 attach 过时 detach；`HostJavaEnv::Open()` 增加保护——当前在 guest task 栈上（`GuestSchedOps::current_stack_bounds` 为真）时不再 lazy attach，按失败返回并打点 `DexVmHostJava: skip AttachCurrentThread on guest fiber stack`；钩子在 `JNI_OnLoad` 安装。
+
+### I.3 验证（MuMu `127.0.0.1:16384`）
+
+- NDK 语法校验：`coroutine/scheduler.cc`、`contract/host_jni/runtime_contract.cpp` 均 `EXIT=0`；`:app:assembleDebug` 为 `BUILD SUCCESSFUL`。
+- 冷启动 5 轮：`Check failed: FindStackTop > GetStackEnd` **0 次**（修复前连续 3/3）。
+- 长等待 1 轮：`launch_app` 成功，`dump_ui` 为 `node_count=32`、带文本节点 19 个。
+- 证据：`build/stackfix-cycle1..5.txt`、`build/stackfix-long1.txt`。
+
+### I.4 未解决（与栈检查无因果）
+
+- ~~部分轮次仍 abort，但已是另一条：`jstring is an invalid JNI transition frame reference ... VMClassLoader.findLoadedClass`。~~ 已在本轮修复，见附录 J。
+- `wait_for_ui=false` 且只等 14s 时 `dump_ui` 报 `guest UI is not ready`；这是等待时长问题，不是崩溃。
+- 附录 F.4 / H.4 中「原生栈耗尽」的表述据此更正为「fiber 栈上 attach 触发 ART 栈界校验」。
+
+## 附录 J 宿主反射入口的 JNI abort 修复
+
+- 现象：拉起期偶发 `JNI DETECTED ERROR IN APPLICATION: jstring is an invalid JNI transition frame reference ... in call to GetStringUTFChars from java.lang.Class java.lang.VMClassLoader.findLoadedClass`，崩溃线程为 carrier（`Thread-3`）。
+- 栈：`CheckJNI::GetStringCharsInternal` ← `VMClassLoader_findLoadedClass` ← `ClassLoader.loadClass` ← `ClassLinker::FindClass` ← `JNI<true>::FindClass` ← `libdexvm.so`（符号化对应 `HostClassResolverStringCall` 的 `FindClass`）。
+- 根因：carrier 线程是 attach 出来的原生线程，C++ 在业务路径上每次都现查宿主类；`FindClass` 会走 ART 的 `ClassLinker::FindClass → ClassLoader.loadClass → VMClassLoader.findLoadedClass`，这条路上的类加载与 JNI 引用检查不受我们控制。
+- 改动：`contract/host_jni/runtime_contract.cpp` 在 `JNI_OnLoad`（宿主调用线程、类加载器上下文正确）里解析 `com.dexvm.host.platform.HostClassResolver` 并保存 global ref；新增 `HostClassResolverClass()`，5 处调用点改为“优先缓存、缺失才回落 `FindClass`”。
+- 验证：NDK 语法校验 `EXIT=0`；`:app:assembleDebug` 为 `BUILD SUCCESSFUL`；冷启动 6 轮日志（`build/jnifix-1..4.txt`、`build/stackfix-*`）中**未再出现**该 abort，也未见 `Check failed: FindStackTop`；其中 2 轮取到 `node_count=32`、带文本节点 19 个，其余为 `guest UI is not ready` 的等待时序（不是崩溃）。
+- 结构债务：该入口仍是 C++ 直调宿主 Java 助手，未走窄 facade（§1.2 / §1.3 / §13.2）；收敛计划见 `docs/host-seam-refactor-plan.md` 的 M1。

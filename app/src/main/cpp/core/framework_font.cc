@@ -251,7 +251,7 @@ bool HostFontMetricsInt(float text_size, int32_t out[5]) {
   return true;
 }
 
-Value VmFontsAvailable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+Value VmHostFontsAvailable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   (void)self;
   (void)args;
@@ -262,7 +262,7 @@ Value VmFontsAvailable(VMState& state, VObject* self, const Value* args, size_t 
   return r;
 }
 
-Value VmFontsCreateFromFamily(VMState& state, VObject* self, const Value* args, size_t n,
+Value VmHostFontsCreateFromFamily(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok) {
   (void)state;
   (void)self;
@@ -280,7 +280,7 @@ Value VmFontsCreateFromFamily(VMState& state, VObject* self, const Value* args, 
   return r;
 }
 
-Value VmFontsCreateFromFile(VMState& state, VObject* self, const Value* args, size_t n,
+Value VmHostFontsCreateFromFile(VMState& state, VObject* self, const Value* args, size_t n,
                             bool* ok) {
   (void)state;
   (void)self;
@@ -295,7 +295,7 @@ Value VmFontsCreateFromFile(VMState& state, VObject* self, const Value* args, si
   return r;
 }
 
-Value VmFontsRestyle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+Value VmHostFontsRestyle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   (void)self;
   *ok = true;
@@ -308,7 +308,7 @@ Value VmFontsRestyle(VMState& state, VObject* self, const Value* args, size_t n,
   return r;
 }
 
-Value VmFontsCreateFromResource(VMState& state, VObject* self, const Value* args, size_t n,
+Value VmHostFontsCreateFromResource(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok) {
   (void)self;
   *ok = true;
@@ -337,7 +337,7 @@ Value VmFontsCreateFromResource(VMState& state, VObject* self, const Value* args
   return r;
 }
 
-Value VmFontsMeasureText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+Value VmHostFontsMeasureText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   (void)self;
   *ok = true;
@@ -372,7 +372,7 @@ Value VmFontsMeasureText(VMState& state, VObject* self, const Value* args, size_
   return r;
 }
 
-Value VmFontsFontMetrics(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+Value VmHostFontsFontMetrics(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   (void)self;
   *ok = true;

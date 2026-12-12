@@ -1,5 +1,6 @@
 package android.content.res;
 
+import android.content.VmContext;
 import android.util.DisplayMetrics;
 
 /** Guest resource surface with host-independent defaults. */
@@ -14,6 +15,12 @@ public class Resources {
     }
 
     public DisplayMetrics getDisplayMetrics() {
+        // 密度是宿主提供的值，经 VmContext 取（此前由 native seam 写字段）。
+        if (mDisplayMetrics.density <= 0f) {
+            mDisplayMetrics.density = VmContext.density();
+            mDisplayMetrics.scaledDensity = VmContext.scaledDensity();
+            mDisplayMetrics.densityDpi = VmContext.densityDpi();
+        }
         return mDisplayMetrics;
     }
 
@@ -37,27 +44,27 @@ public class Resources {
     }
 
     public float getDimension(int id) {
-        return VmHostResources.getDimension(this, id);
+        return VmResources.getDimension(this, id);
     }
 
     public int getDimensionPixelOffset(int id) {
-        return VmHostResources.getDimensionPixelOffset(this, id);
+        return VmResources.getDimensionPixelOffset(this, id);
     }
 
     public int getDimensionPixelSize(int id) {
-        return VmHostResources.getDimensionPixelSize(this, id);
+        return VmResources.getDimensionPixelSize(this, id);
     }
 
     public int getColor(int id) {
-        return VmHostResources.getColor(this, id);
+        return VmResources.getColor(this, id);
     }
 
     public int getInteger(int id) {
-        return VmHostResources.getInteger(this, id);
+        return VmResources.getInteger(this, id);
     }
 
     public boolean getBoolean(int id) {
-        return VmHostResources.getBoolean(this, id);
+        return VmResources.getBoolean(this, id);
     }
 
     public CharSequence getText(int id) {
@@ -65,7 +72,7 @@ public class Resources {
     }
 
     public String getString(int id) {
-        return VmHostResources.getString(this, id);
+        return VmResources.getString(this, id);
     }
 
     public CharSequence[] getTextArray(int id) {

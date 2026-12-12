@@ -2171,8 +2171,6 @@ VClass* RegisterViewDomainBuiltins(ClassLinker* linker, std::vector<VClass*>& al
       std::vector<std::string> params;
     };
     static const IfaceSig kInterfaces[] = {
-        {"Landroid/widget/TextView$OnEditorActionListener;", "onEditorAction", "Z",
-         {"Landroid/widget/TextView;", "I", "Landroid/view/KeyEvent;"}},
         {"Landroid/view/Choreographer$FrameCallback;", "doFrame", "V", {"J"}},
         {"Landroid/text/InputFilter;", "filter", "Ljava/lang/CharSequence;",
          {"Ljava/lang/CharSequence;", "I", "I", "Landroid/text/Spanned;", "I", "I"}},
@@ -3067,18 +3065,18 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
   VClass* vm_fonts =
       MakeClass(linker, &all, "Landroid/graphics/VmHostFonts;", object, 0, pub);
   if (vm_fonts != nullptr) {
-    AddIntrinsicMethod(vm_fonts, "available", {}, "Z", stat, VmFontsAvailable);
+    AddIntrinsicMethod(vm_fonts, "available", {}, "Z", stat, VmHostFontsAvailable);
     AddIntrinsicMethod(vm_fonts, "createFromFamily", {"Ljava/lang/String;", "I"}, "J", stat,
-                       VmFontsCreateFromFamily);
+                       VmHostFontsCreateFromFamily);
     AddIntrinsicMethod(vm_fonts, "createFromFile", {"Ljava/lang/String;", "I"}, "J", stat,
-                       VmFontsCreateFromFile);
-    AddIntrinsicMethod(vm_fonts, "restyle", {"J", "I"}, "J", stat, VmFontsRestyle);
+                       VmHostFontsCreateFromFile);
+    AddIntrinsicMethod(vm_fonts, "restyle", {"J", "I"}, "J", stat, VmHostFontsRestyle);
     AddIntrinsicMethod(vm_fonts, "createFromResource", {"I", "I"}, "J", stat,
-                       VmFontsCreateFromResource);
+                       VmHostFontsCreateFromResource);
     AddIntrinsicMethod(vm_fonts, "measureText", {"J", "Ljava/lang/String;", "F"}, "F", stat,
-                       VmFontsMeasureText);
+                       VmHostFontsMeasureText);
     AddIntrinsicMethod(vm_fonts, "fontMetrics", {"J", "F", "[I"}, "Z", stat,
-                       VmFontsFontMetrics);
+                       VmHostFontsFontMetrics);
   }
 
   VClass* vm_linked_list =
@@ -3097,8 +3095,8 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
   VClass* vm_sensors =
       MakeClass(linker, &all, "Landroid/hardware/VmHostSensors;", object, 0, pub);
   if (vm_sensors != nullptr) {
-    AddIntrinsicMethod(vm_sensors, "list", {}, "Ljava/lang/String;", stat, VmSensorsList);
-    AddIntrinsicMethod(vm_sensors, "pollEvent", {"[F", "[J"}, "I", stat, VmSensorsPoll);
+    AddIntrinsicMethod(vm_sensors, "list", {}, "Ljava/lang/String;", stat, VmHostSensorsList);
+    AddIntrinsicMethod(vm_sensors, "pollEvent", {"[F", "[J"}, "I", stat, VmHostSensorsPoll);
   }
 
   // android.app.VmHostNotifications：runtime-lib NotificationManager 的宿主桥
@@ -3109,15 +3107,15 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(vm_notifications, "post",
                        {"I", "Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;",
                         "Ljava/lang/String;", "I", "I"},
-                       "V", stat, VmNotificationsPost);
+                       "V", stat, VmHostNotificationsPost);
     AddIntrinsicMethod(vm_notifications, "cancel", {"I", "Ljava/lang/String;"}, "V", stat,
-                       VmNotificationsCancel);
-    AddIntrinsicMethod(vm_notifications, "cancelAll", {}, "V", stat, VmNotificationsCancelAll);
+                       VmHostNotificationsCancel);
+    AddIntrinsicMethod(vm_notifications, "cancelAll", {}, "V", stat, VmHostNotificationsCancelAll);
     AddIntrinsicMethod(vm_notifications, "createChannel",
                        {"Ljava/lang/String;", "Ljava/lang/String;", "I"}, "V", stat,
-                       VmNotificationsCreateChannel);
+                       VmHostNotificationsCreateChannel);
     AddIntrinsicMethod(vm_notifications, "deleteChannel", {"Ljava/lang/String;"}, "V", stat,
-                       VmNotificationsDeleteChannel);
+                       VmHostNotificationsDeleteChannel);
   }
   // PackageManager.NameNotFoundException（AOSP：getProviderInfo 无主抛面；
   // extends AndroidException——VM 侧归 Exception 族）
@@ -3541,16 +3539,16 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                 object, 0, pub | kAccFinal);
   if (vm_activity != nullptr) {
     AddIntrinsicMethod(vm_activity, "getWindow", {"Landroid/app/Activity;"},
-                       "Landroid/view/Window;", stat, VmActivityGetWindow);
+                       "Landroid/view/Window;", stat, VmHostActivityGetWindow);
     AddIntrinsicMethod(vm_activity, "getApplication", {"Landroid/app/Activity;"},
-                       "Landroid/app/Application;", stat, VmActivityGetApplication);
+                       "Landroid/app/Application;", stat, VmHostActivityGetApplication);
     AddIntrinsicMethod(vm_activity, "setContentView", {"Landroid/app/Activity;", "I"}, "V", stat,
-                       VmActivitySetContentView);
+                       VmHostActivitySetContentView);
     AddIntrinsicMethod(vm_activity, "startActivity",
                        {"Landroid/app/Activity;", "Landroid/content/Intent;"}, "V", stat,
-                       VmActivityStartActivity);
+                       VmHostActivityStartActivity);
     AddIntrinsicMethod(vm_activity, "getProcessName", {}, "Ljava/lang/String;", stat,
-                       VmActivityGetProcessName);
+                       VmHostActivityGetProcessName);
   }
 
   VClass* vm_fragment =
@@ -3565,7 +3563,7 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
 
 namespace {
 
-Value VmHostResGetString(VMState& state, VObject*, const Value* args,
+Value VmResGetString(VMState& state, VObject*, const Value* args,
                          size_t n, bool* ok) {
   VObject* resources =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
@@ -3573,7 +3571,7 @@ Value VmHostResGetString(VMState& state, VObject*, const Value* args,
                       n > 1 ? n - 1 : 0, ok);
 }
 
-Value VmHostResGetColor(VMState& state, VObject*, const Value* args,
+Value VmResGetColor(VMState& state, VObject*, const Value* args,
                         size_t n, bool* ok) {
   VObject* resources =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
@@ -3581,7 +3579,7 @@ Value VmHostResGetColor(VMState& state, VObject*, const Value* args,
                      n > 1 ? n - 1 : 0, ok);
 }
 
-Value VmHostResGetDimension(VMState& state, VObject*, const Value* args,
+Value VmResGetDimension(VMState& state, VObject*, const Value* args,
                             size_t n, bool* ok) {
   VObject* resources =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
@@ -3589,7 +3587,7 @@ Value VmHostResGetDimension(VMState& state, VObject*, const Value* args,
                          n > 1 ? n - 1 : 0, ok);
 }
 
-Value VmHostResGetDimensionPx(VMState& state, VObject*, const Value* args,
+Value VmResGetDimensionPx(VMState& state, VObject*, const Value* args,
                               size_t n, bool* ok) {
   VObject* resources =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
@@ -3597,7 +3595,7 @@ Value VmHostResGetDimensionPx(VMState& state, VObject*, const Value* args,
                            n > 1 ? n - 1 : 0, ok);
 }
 
-Value VmHostResGetInteger(VMState& state, VObject*, const Value* args,
+Value VmResGetInteger(VMState& state, VObject*, const Value* args,
                           size_t n, bool* ok) {
   VObject* resources =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
@@ -3605,7 +3603,7 @@ Value VmHostResGetInteger(VMState& state, VObject*, const Value* args,
                        n > 1 ? n - 1 : 0, ok);
 }
 
-Value VmHostResGetBoolean(VMState& state, VObject*, const Value* args,
+Value VmResGetBoolean(VMState& state, VObject*, const Value* args,
                           size_t n, bool* ok) {
   VObject* resources =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
@@ -3613,7 +3611,7 @@ Value VmHostResGetBoolean(VMState& state, VObject*, const Value* args,
                        n > 1 ? n - 1 : 0, ok);
 }
 
-Value VmHostClassLoaderGet(VMState& state, VObject*, const Value*, size_t,
+Value VmClassLoaderGet(VMState& state, VObject*, const Value*, size_t,
                            bool* ok) {
   Value result{};
   auto* loader = state.linker->loaders().default_app();
@@ -3663,42 +3661,42 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
   RegisterContentResourcesBuiltins(linker, all, object, ctor, pub, stat);
   {
     VClass* vm_resources = MakeClass(
-        linker, &all, "Landroid/content/res/VmHostResources;", object, 0,
+        linker, &all, "Landroid/content/res/VmResources;", object, 0,
         pub | kAccFinal);
     if (vm_resources != nullptr) {
       AddIntrinsicMethod(vm_resources, "getString",
                          {"Landroid/content/res/Resources;", "I"},
                          "Ljava/lang/String;", stat,
-                         VmHostResGetString);
+                         VmResGetString);
       AddIntrinsicMethod(vm_resources, "getColor",
                          {"Landroid/content/res/Resources;", "I"}, "I", stat,
-                         VmHostResGetColor);
+                         VmResGetColor);
       AddIntrinsicMethod(vm_resources, "getDimension",
                          {"Landroid/content/res/Resources;", "I"}, "F", stat,
-                         VmHostResGetDimension);
+                         VmResGetDimension);
       AddIntrinsicMethod(vm_resources, "getDimensionPixelOffset",
                          {"Landroid/content/res/Resources;", "I"}, "I", stat,
-                         VmHostResGetDimensionPx);
+                         VmResGetDimensionPx);
       AddIntrinsicMethod(vm_resources, "getDimensionPixelSize",
                          {"Landroid/content/res/Resources;", "I"}, "I", stat,
-                         VmHostResGetDimensionPx);
+                         VmResGetDimensionPx);
       AddIntrinsicMethod(vm_resources, "getInteger",
                          {"Landroid/content/res/Resources;", "I"}, "I", stat,
-                         VmHostResGetInteger);
+                         VmResGetInteger);
       AddIntrinsicMethod(vm_resources, "getBoolean",
                          {"Landroid/content/res/Resources;", "I"}, "Z", stat,
-                         VmHostResGetBoolean);
+                         VmResGetBoolean);
       AddIntrinsicMethod(
           vm_resources, "getAppResources", {"Landroid/content/Context;"},
           "Landroid/content/res/Resources;", stat, CtxGetResources);
     }
     VClass* vm_class_loader =
-        MakeClass(linker, &all, "Landroid/content/VmHostClassLoader;",
+        MakeClass(linker, &all, "Landroid/content/VmClassLoader;",
                   object, 0, pub_final);
     if (vm_class_loader != nullptr) {
       AddIntrinsicMethod(vm_class_loader, "get", {},
                          "Ljava/lang/ClassLoader;", stat,
-                         VmHostClassLoaderGet);
+                         VmClassLoaderGet);
     }
   }
   VClass* view_group = RegisterViewDomainBuiltins(
@@ -3728,42 +3726,42 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
   const uint32_t pub_final = pub | kAccFinal;
 
   VClass* vm_resources = MakeClass(
-      linker, &all, "Landroid/content/res/VmHostResources;", object, 0,
+      linker, &all, "Landroid/content/res/VmResources;", object, 0,
       pub_final);
   if (vm_resources != nullptr) {
     AddIntrinsicMethod(vm_resources, "getString",
                        {"Landroid/content/res/Resources;", "I"},
                        "Ljava/lang/String;", stat,
-                       VmHostResGetString);
+                       VmResGetString);
     AddIntrinsicMethod(vm_resources, "getColor",
                        {"Landroid/content/res/Resources;", "I"}, "I", stat,
-                       VmHostResGetColor);
+                       VmResGetColor);
     AddIntrinsicMethod(vm_resources, "getDimension",
                        {"Landroid/content/res/Resources;", "I"}, "F", stat,
-                       VmHostResGetDimension);
+                       VmResGetDimension);
     AddIntrinsicMethod(vm_resources, "getDimensionPixelOffset",
                        {"Landroid/content/res/Resources;", "I"}, "I", stat,
-                       VmHostResGetDimensionPx);
+                       VmResGetDimensionPx);
     AddIntrinsicMethod(vm_resources, "getDimensionPixelSize",
                        {"Landroid/content/res/Resources;", "I"}, "I", stat,
-                       VmHostResGetDimensionPx);
+                       VmResGetDimensionPx);
     AddIntrinsicMethod(vm_resources, "getInteger",
                        {"Landroid/content/res/Resources;", "I"}, "I", stat,
-                       VmHostResGetInteger);
+                       VmResGetInteger);
     AddIntrinsicMethod(vm_resources, "getBoolean",
                        {"Landroid/content/res/Resources;", "I"}, "Z", stat,
-                       VmHostResGetBoolean);
+                       VmResGetBoolean);
     AddIntrinsicMethod(
         vm_resources, "getAppResources", {"Landroid/content/Context;"},
         "Landroid/content/res/Resources;", stat, CtxGetResources);
   }
   VClass* vm_class_loader =
-      MakeClass(linker, &all, "Landroid/content/VmHostClassLoader;", object,
+      MakeClass(linker, &all, "Landroid/content/VmClassLoader;", object,
                 0, pub_final);
   if (vm_class_loader != nullptr) {
     AddIntrinsicMethod(vm_class_loader, "get", {},
                        "Ljava/lang/ClassLoader;", stat,
-                       VmHostClassLoaderGet);
+                       VmClassLoaderGet);
   }
 
   VClass* vm_process =
@@ -3792,14 +3790,14 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
   }
 
   VClass* vm_identity = MakeClass(
-      linker, &all, "Landroid/content/VmHostIdentity;", object, 0, pub_final);
+      linker, &all, "Landroid/content/VmIdentity;", object, 0, pub_final);
   if (vm_identity != nullptr) {
     AddIntrinsicMethod(vm_identity, "packageName", {},
                        "Ljava/lang/String;", stat, HostIdentityPackageName);
   }
 
   VClass* vm_services = MakeClass(
-      linker, &all, "Landroid/content/VmHostServices;", object, 0, pub_final);
+      linker, &all, "Landroid/content/VmServices;", object, 0, pub_final);
   if (vm_services != nullptr) {
     AddIntrinsicMethod(vm_services, "getWindowManager", {},
                        "Landroid/view/WindowManager;", stat,
@@ -3814,18 +3812,18 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
   if (host_activity != nullptr) {
     AddIntrinsicMethod(host_activity, "getWindow",
                        {"Landroid/app/Activity;"}, "Landroid/view/Window;",
-                       stat, VmActivityGetWindow);
+                       stat, VmHostActivityGetWindow);
     AddIntrinsicMethod(host_activity, "getApplication",
                        {"Landroid/app/Activity;"}, "Landroid/app/Application;",
-                       stat, VmActivityGetApplication);
+                       stat, VmHostActivityGetApplication);
     AddIntrinsicMethod(host_activity, "setContentView",
                        {"Landroid/app/Activity;", "I"}, "V", stat,
-                       VmActivitySetContentView);
+                       VmHostActivitySetContentView);
     AddIntrinsicMethod(host_activity, "startActivity",
                        {"Landroid/app/Activity;", "Landroid/content/Intent;"},
-                       "V", stat, VmActivityStartActivity);
+                       "V", stat, VmHostActivityStartActivity);
     AddIntrinsicMethod(host_activity, "getProcessName", {},
-                       "Ljava/lang/String;", stat, VmActivityGetProcessName);
+                       "Ljava/lang/String;", stat, VmHostActivityGetProcessName);
   }
 
   VClass* vm_fragment =
@@ -3840,22 +3838,22 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
   VClass* vm_fonts =
       MakeClass(linker, &all, "Landroid/graphics/VmHostFonts;", object, 0, pub);
   if (vm_fonts != nullptr) {
-    AddIntrinsicMethod(vm_fonts, "available", {}, "Z", stat, VmFontsAvailable);
+    AddIntrinsicMethod(vm_fonts, "available", {}, "Z", stat, VmHostFontsAvailable);
     AddIntrinsicMethod(vm_fonts, "createFromFamily",
                        {"Ljava/lang/String;", "I"}, "J", stat,
-                       VmFontsCreateFromFamily);
+                       VmHostFontsCreateFromFamily);
     AddIntrinsicMethod(vm_fonts, "createFromFile",
                        {"Ljava/lang/String;", "I"}, "J", stat,
-                       VmFontsCreateFromFile);
+                       VmHostFontsCreateFromFile);
     AddIntrinsicMethod(vm_fonts, "restyle", {"J", "I"}, "J", stat,
-                       VmFontsRestyle);
+                       VmHostFontsRestyle);
     AddIntrinsicMethod(vm_fonts, "createFromResource", {"I", "I"}, "J", stat,
-                       VmFontsCreateFromResource);
+                       VmHostFontsCreateFromResource);
     AddIntrinsicMethod(vm_fonts, "measureText",
                        {"J", "Ljava/lang/String;", "F"}, "F", stat,
-                       VmFontsMeasureText);
+                       VmHostFontsMeasureText);
     AddIntrinsicMethod(vm_fonts, "fontMetrics", {"J", "F", "[I"}, "Z", stat,
-                       VmFontsFontMetrics);
+                       VmHostFontsFontMetrics);
   }
 
   // VmViewHost is not registered in the bridge-only C++ class path.
@@ -4157,7 +4155,7 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
   }
 
   VClass* vm_view_registry = MakeClass(
-      linker, &all, "Landroid/view/VmHostViewRegistry;", object, 0,
+      linker, &all, "Landroid/view/VmViewRegistry;", object, 0,
       pub_final);
   if (vm_view_registry != nullptr) {
     AddIntrinsicMethod(vm_view_registry, "findView", {"I"},

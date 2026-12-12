@@ -1239,24 +1239,46 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
         } else if (name == "text") {
           std::string s;
           if (ResolveStringValue(ctx, attr, &s)) {
-            if (VField* f = FindFieldInChain(view->klass, "mText")) {
-              SetRefField(view, f->offset,
-                          reinterpret_cast<ObjHeader*>(
-                              ctx.state.linker->AllocString(Utf8ToUtf16(s))));
+            // C5：不写 mText 字段，走 guest/桥接的 setText(CharSequence)。
+            VString* text = ctx.state.linker->AllocString(Utf8ToUtf16(s));
+            if (text != nullptr) {
+              Value arg{};
+              arg.ref = reinterpret_cast<ObjHeader*>(text);
+              dexvm::runtime::VirtualCallPolicy policy;
+              policy.throw_on_null = false;
+              policy.missing_method =
+                  dexvm::runtime::VirtualCallFailure::kReturnFalse;
+              dexvm::runtime::InvokeVirtualByName(
+                  ctx.state, view, "setText", {"Ljava/lang/CharSequence;"},
+                  "V", &arg, 1, nullptr, policy);
             }
-            dexvm::runtime::SyncHostText(view, s);
           }
         } else if (name == "textSize") {
           float px = 0;
           if (ResolveDimensionPx(ctx, attr, &px)) {
-            SetFloatFieldByName(view, "mTextSize", px);
-            dexvm::runtime::SyncHostTextSize(view, px);
+            Value args[2];
+            args[0].i = 0;  // TypedValue.COMPLEX_UNIT_PX
+            args[1].f = px;
+            dexvm::runtime::VirtualCallPolicy policy;
+            policy.throw_on_null = false;
+            policy.missing_method =
+                dexvm::runtime::VirtualCallFailure::kReturnFalse;
+            dexvm::runtime::InvokeVirtualByName(
+                ctx.state, view, "setTextSize", {"I", "F"}, "V", args, 2,
+                nullptr, policy);
           }
         } else if (name == "textColor") {
           int32_t color = 0;
           if (ResolveColorValue(ctx, attr, &color)) {
-            SetIntFieldByName(view, "mTextColor", color);
-            dexvm::runtime::SyncHostTextColor(view, color);
+            Value args[1];
+            args[0].i = color;
+            dexvm::runtime::VirtualCallPolicy policy;
+            policy.throw_on_null = false;
+            policy.missing_method =
+                dexvm::runtime::VirtualCallFailure::kReturnFalse;
+            dexvm::runtime::InvokeVirtualByName(
+                ctx.state, view, "setTextColor", {"I"}, "V", args, 1, nullptr,
+                policy);
           }
         } else if (name == "textStyle") {
           int32_t style = static_cast<int32_t>(attr.value_data);
@@ -1712,6 +1734,31 @@ bool ResolveGuestStringResource(VMState& state, VObject* context,
   value.value_type = kValueReference;
   value.value_data = static_cast<uint32_t>(resource_id);
   return ResolveStringValue(ctx, value, out);
+}
+
+// C14：Context/Resources 窄 facade 的尺寸与主题属性解析（同一 guest 资源表）。
+bool ResolveGuestDimensionResource(VMState& state, VObject* context,
+                                   int32_t resource_id, float* out) {
+  if (out == nullptr || resource_id == 0) return false;
+  InflateContext ctx{state, context, ResolveApkPath(state.linker, context), {}};
+  if (ctx.apk_path.empty()) return false;
+  apk::XmlResAttr value;
+  value.value_type = kValueReference;
+  value.value_data = static_cast<uint32_t>(resource_id);
+  return ResolveDimensionPx(ctx, value, out);
+}
+
+bool ResolveGuestThemeColorAttribute(VMState& state, VObject* context,
+                                     uint32_t attr_id, int32_t* out) {
+  if (out == nullptr || attr_id == 0) return false;
+  InflateContext ctx{state, context, ResolveApkPath(state.linker, context), {}};
+  if (ctx.apk_path.empty()) return false;
+  uint32_t color = 0;
+  if (!ResolveThemeColorAttr(ctx.apk_path, GetAppThemeResId(), attr_id, &color)) {
+    return false;
+  }
+  *out = static_cast<int32_t>(color);
+  return true;
 }
 
 // Activity.setContentView(int)：资源布局 -> guest View 树 -> mContentView。

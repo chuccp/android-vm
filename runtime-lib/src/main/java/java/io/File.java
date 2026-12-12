@@ -13,12 +13,12 @@ public final class File implements Serializable, Comparable<File> {
 
     public File(String path) {
         if (path == null) throw new NullPointerException("path");
-        this.path = VmFileHost.resolvePath(null, path);
+        this.path = VmFile.resolvePath(null, path);
     }
 
     public File(String parent, String child) {
         if (child == null) throw new NullPointerException("child");
-        this.path = VmFileHost.resolvePath(parent, child);
+        this.path = VmFile.resolvePath(parent, child);
     }
 
     public File(File parent, String child) {
@@ -66,7 +66,7 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public URI toURI() {
-        return VmFileHost.toURI(getAbsolutePath());
+        return VmFile.toURI(getAbsolutePath());
     }
 
     public boolean isAbsolute() {
@@ -74,35 +74,35 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public boolean exists() {
-        return VmFileHost.exists(path);
+        return VmFile.exists(path);
     }
 
     public boolean isFile() {
-        return VmFileHost.isFile(path);
+        return VmFile.isFile(path);
     }
 
     public boolean isDirectory() {
-        return VmFileHost.isDirectory(path);
+        return VmFile.isDirectory(path);
     }
 
     public long length() {
-        return VmFileHost.length(path);
+        return VmFile.length(path);
     }
 
     public boolean canRead() {
-        return VmFileHost.canRead(path);
+        return VmFile.canRead(path);
     }
 
     public boolean canWrite() {
-        return VmFileHost.canWrite(path);
+        return VmFile.canWrite(path);
     }
 
     public boolean canExecute() {
-        return VmFileHost.canExecute(path);
+        return VmFile.canExecute(path);
     }
 
     public boolean setReadable(boolean readable, boolean ownerOnly) {
-        return VmFileHost.setReadable(path, readable, ownerOnly);
+        return VmFile.setReadable(path, readable, ownerOnly);
     }
 
     public boolean setReadable(boolean readable) {
@@ -110,7 +110,7 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public boolean setWritable(boolean writable, boolean ownerOnly) {
-        return VmFileHost.setWritable(path, writable, ownerOnly);
+        return VmFile.setWritable(path, writable, ownerOnly);
     }
 
     public boolean setWritable(boolean writable) {
@@ -118,7 +118,7 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public boolean setExecutable(boolean executable, boolean ownerOnly) {
-        return VmFileHost.setExecutable(path, executable, ownerOnly);
+        return VmFile.setExecutable(path, executable, ownerOnly);
     }
 
     public boolean setExecutable(boolean executable) {
@@ -132,23 +132,23 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public long lastModified() {
-        return VmFileHost.lastModified(path);
+        return VmFile.lastModified(path);
     }
 
     public boolean setLastModified(long time) {
-        return time >= 0 && VmFileHost.setLastModified(path, time);
+        return time >= 0 && VmFile.setLastModified(path, time);
     }
 
     public long getFreeSpace() {
-        return VmFileHost.space(path, 0);
+        return VmFile.space(path, 0);
     }
 
     public long getUsableSpace() {
-        return VmFileHost.space(path, 1);
+        return VmFile.space(path, 1);
     }
 
     public long getTotalSpace() {
-        return VmFileHost.space(path, 2);
+        return VmFile.space(path, 2);
     }
 
     public static File createTempFile(String prefix, String suffix)
@@ -190,32 +190,32 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public void deleteOnExit() {
-        VmFileHost.deleteOnExit(path);
+        VmFile.deleteOnExit(path);
     }
 
     public boolean mkdir() {
-        return VmFileHost.mkdir(path, false);
+        return VmFile.mkdir(path, false);
     }
 
     public boolean mkdirs() {
-        return VmFileHost.mkdir(path, true);
+        return VmFile.mkdir(path, true);
     }
 
     public boolean createNewFile() throws IOException {
-        return VmFileHost.create(path);
+        return VmFile.create(path);
     }
 
     public boolean delete() {
-        return VmFileHost.delete(path);
+        return VmFile.delete(path);
     }
 
     public boolean renameTo(File destination) {
         if (destination == null) throw new NullPointerException("destination");
-        return VmFileHost.rename(path, destination.getPath());
+        return VmFile.rename(path, destination.getPath());
     }
 
     public String[] list() {
-        String[] paths = VmFileHost.list(path);
+        String[] paths = VmFile.list(path);
         if (paths == null) return null;
         String[] names = new String[paths.length];
         for (int index = 0; index < paths.length; index++) {
@@ -228,7 +228,7 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public File[] listFiles() {
-        String[] paths = VmFileHost.list(path);
+        String[] paths = VmFile.list(path);
         if (paths == null) return null;
         File[] files = new File[paths.length];
         for (int index = 0; index < paths.length; index++) {

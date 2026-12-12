@@ -806,7 +806,7 @@ Value InstrCallActivityOnCreate(VMState& state, VObject* self, const Value* args
   return Value{};
 }
 
-Value VmActivityGetWindow(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+Value VmHostActivityGetWindow(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   if (n < 1 || args[0].ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "activity == null");
     *ok = false;
@@ -815,7 +815,7 @@ Value VmActivityGetWindow(VMState& state, VObject*, const Value* args, size_t n,
   return ActGetWindow(state, reinterpret_cast<VObject*>(args[0].ref), nullptr, 0, ok);
 }
 
-Value VmActivityGetApplication(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+Value VmHostActivityGetApplication(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   if (n < 1 || args[0].ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "activity == null");
     *ok = false;
@@ -824,7 +824,7 @@ Value VmActivityGetApplication(VMState& state, VObject*, const Value* args, size
   return ActGetApplication(state, reinterpret_cast<VObject*>(args[0].ref), nullptr, 0, ok);
 }
 
-Value VmActivitySetContentView(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+Value VmHostActivitySetContentView(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   if (n < 2 || args[0].ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "activity == null");
     *ok = false;
@@ -835,7 +835,7 @@ Value VmActivitySetContentView(VMState& state, VObject*, const Value* args, size
   return ActSetContentViewInt(state, reinterpret_cast<VObject*>(args[0].ref), &layout, 1, ok);
 }
 
-Value VmActivityStartActivity(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+Value VmHostActivityStartActivity(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "activity/intent == null");
     *ok = false;
@@ -846,7 +846,7 @@ Value VmActivityStartActivity(VMState& state, VObject*, const Value* args, size_
   return ActStartActivityImpl(state, reinterpret_cast<VObject*>(args[0].ref), &intent, 1, ok);
 }
 
-Value VmActivityGetProcessName(VMState& state, VObject* self, const Value* args, size_t n,
+Value VmHostActivityGetProcessName(VMState& state, VObject* self, const Value* args, size_t n,
                                bool* ok) {
   return AppGetProcessName(state, self, args, n, ok);
 }

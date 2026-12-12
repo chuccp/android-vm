@@ -16,17 +16,17 @@ Value VmDigestClose(VMState& state, VObject* self, const Value* args, size_t n, 
 Value VmLinkedListGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmLinkedListNode(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
-// android.graphics.VmFonts：字体/文本度量桥（framework_font.cc）。
-Value VmFontsAvailable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value VmFontsCreateFromFamily(VMState& state, VObject* self, const Value* args, size_t n,
+// android.graphics.VmHostFonts：字体/文本度量桥（framework_font.cc）。
+Value VmHostFontsAvailable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostFontsCreateFromFamily(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
-Value VmFontsCreateFromFile(VMState& state, VObject* self, const Value* args, size_t n,
+Value VmHostFontsCreateFromFile(VMState& state, VObject* self, const Value* args, size_t n,
                             bool* ok);
-Value VmFontsRestyle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value VmFontsCreateFromResource(VMState& state, VObject* self, const Value* args, size_t n,
+Value VmHostFontsRestyle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostFontsCreateFromResource(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok);
-Value VmFontsMeasureText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value VmFontsFontMetrics(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostFontsMeasureText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostFontsFontMetrics(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmLooperPrepare(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmLooperMyLooper(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmLooperGetMainLooper(VMState& state, VObject* self, const Value* args, size_t n,

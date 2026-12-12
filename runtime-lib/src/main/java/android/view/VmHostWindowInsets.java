@@ -1,9 +1,8 @@
 package android.view;
 
-/** Narrow host seam for system bar and IME visibility. */
+/** VM bridge for host window insets and IME requests. */
 public final class VmHostWindowInsets {
-    private VmHostWindowInsets() {
-    }
+    private VmHostWindowInsets() {}
 
     public static native void show(int types);
 

@@ -67,6 +67,7 @@ public abstract class Context {
     public static final String EUICC_SERVICE = "euicc";
     public static final String FILE_INTEGRITY_SERVICE = "file_integrity";
     public static final String FILE_SERVICE = "file";
+    public static final String FINGERPRINT_SERVICE = "fingerprint";
     public static final String GAME_SERVICE = "game";
     public static final String GRAMMATICAL_INFLECTION_SERVICE =
             "grammatical_inflection";
@@ -191,7 +192,9 @@ public abstract class Context {
             this.value = value;
         }
 
-        public static native BindServiceFlags of(long flags);
+        public static BindServiceFlags of(long flags) {
+            return VmContext.bindServiceFlagsOf(flags);
+        }
     }
 
     public static final class UpdateBindingParams {
@@ -229,10 +232,9 @@ public abstract class Context {
     public Context() {
     }
 
-    public native boolean bindService(
-            Intent intent,
-            ServiceConnection connection,
-            int flags);
+    public boolean bindService(Intent intent, ServiceConnection connection, int flags) {
+        return VmContext.bindService(this, intent, connection, flags);
+    }
 
     public boolean bindService(
             Intent intent,
@@ -291,9 +293,13 @@ public abstract class Context {
         return bindService(intent, connection, 0);
     }
 
-    public native int checkCallingOrSelfPermission(String permission);
+    public int checkCallingOrSelfPermission(String permission) {
+        return VmContext.checkCallingOrSelfPermission(this, permission);
+    }
 
-    public native int checkCallingOrSelfUriPermission(Uri uri, int modeFlags);
+    public int checkCallingOrSelfUriPermission(Uri uri, int modeFlags) {
+        return VmContext.checkCallingOrSelfUriPermission(this, uri, modeFlags);
+    }
 
     public int[] checkCallingOrSelfUriPermissions(
             List<Uri> uris,
@@ -307,9 +313,13 @@ public abstract class Context {
         return result;
     }
 
-    public native int checkCallingPermission(String permission);
+    public int checkCallingPermission(String permission) {
+        return VmContext.checkCallingPermission(this, permission);
+    }
 
-    public native int checkCallingUriPermission(Uri uri, int modeFlags);
+    public int checkCallingUriPermission(Uri uri, int modeFlags) {
+        return VmContext.checkCallingUriPermission(this, uri, modeFlags);
+    }
 
     public int[] checkCallingUriPermissions(
             List<Uri> uris,
@@ -323,29 +333,25 @@ public abstract class Context {
         return result;
     }
 
-    public native int checkPermission(String permission, int pid, int uid);
+    public int checkPermission(String permission, int pid, int uid) {
+        return VmContext.checkPermission(this, permission, pid, uid);
+    }
 
-    public native int checkSelfPermission(String permission);
+    public int checkSelfPermission(String permission) {
+        return VmContext.checkSelfPermission(this, permission);
+    }
 
-    public native int checkUriPermission(
-            Uri uri,
-            int pid,
-            int uid,
-            int modeFlags);
+    public int checkUriPermission(Uri uri, int pid, int uid, int modeFlags) {
+        return VmContext.checkUriPermission(this, uri, pid, uid, modeFlags);
+    }
 
-    public native int checkUriPermission(
-            Uri uri,
-            String readPermission,
-            String writePermission,
-            int pid,
-            int uid,
-            int modeFlags);
+    public int checkUriPermission(Uri uri, String readPermission, String writePermission, int pid, int uid, int modeFlags) {
+        return VmContext.checkUriPermission(this, uri, readPermission, writePermission, pid, uid, modeFlags);
+    }
 
-    public native int checkContentUriPermissionFull(
-            Uri uri,
-            int pid,
-            int uid,
-            int modeFlags);
+    public int checkContentUriPermissionFull(Uri uri, int pid, int uid, int modeFlags) {
+        return VmContext.checkContentUriPermissionFull(this, uri, pid, uid, modeFlags);
+    }
 
     public int[] checkUriPermissions(
             List<Uri> uris,
@@ -363,119 +369,133 @@ public abstract class Context {
         return result;
     }
 
-    public native void clearWallpaper() throws IOException;
+    public void clearWallpaper() throws IOException {
+        VmContext.clearWallpaper(this);
+    }
 
     public Context createAttributionContext(String attributionTag) {
         return nativeCreateContext("attribution", attributionTag);
     }
 
-    public native Context createConfigurationContext(
-            Configuration overrideConfiguration);
+    public Context createConfigurationContext(Configuration overrideConfiguration) {
+        return VmContext.createConfigurationContext(this, overrideConfiguration);
+    }
 
-    public native Context createDeviceProtectedStorageContext();
+    public Context createDeviceProtectedStorageContext() {
+        return VmContext.createDeviceProtectedStorageContext(this);
+    }
 
-    public native Context createDisplayContext(Display display);
+    public Context createDisplayContext(Display display) {
+        return VmContext.createDisplayContext(this, display);
+    }
 
-    public native Context createContext(ContextParams params);
+    public Context createContext(ContextParams params) {
+        return VmContext.createContext(this, params);
+    }
 
-    public native Context createContextForSplit(String splitName)
-            throws PackageManager.NameNotFoundException;
+    public Context createContextForSplit(String splitName) throws PackageManager.NameNotFoundException {
+        return VmContext.createContextForSplit(this, splitName);
+    }
 
     public Context createDeviceContext(int deviceId) {
         return nativeCreateContext("device", Integer.toString(deviceId));
     }
 
-    public native Context createWindowContext(
-            Display display,
-            int type,
-            Bundle options);
+    public Context createWindowContext(Display display, int type, Bundle options) {
+        return VmContext.createWindowContext(this, display, type, options);
+    }
 
-    public native Context createWindowContext(int type, Bundle options);
+    public Context createWindowContext(int type, Bundle options) {
+        return VmContext.createWindowContext(this, type, options);
+    }
 
-    protected native Context nativeCreateContext(
-            String kind,
-            String value);
+    protected Context nativeCreateContext(String kind, String value) {
+        return VmContext.nativeCreateContext(this, kind, value);
+    }
 
-    public native Context createPackageContext(String packageName, int flags)
-            throws PackageManager.NameNotFoundException;
+    public Context createPackageContext(String packageName, int flags) throws PackageManager.NameNotFoundException {
+        return VmContext.createPackageContext(this, packageName, flags);
+    }
 
-    public native String[] databaseList();
+    public String[] databaseList() {
+        return VmContext.databaseList(this);
+    }
 
-    public native boolean deleteDatabase(String name);
+    public boolean deleteDatabase(String name) {
+        return VmContext.deleteDatabase(this, name);
+    }
 
     public boolean deleteFile(String name) {
         File file = getFileStreamPath(name);
         return file.exists() && file.delete();
     }
 
-    public native boolean deleteSharedPreferences(String name);
+    public boolean deleteSharedPreferences(String name) {
+        return VmContext.deleteSharedPreferences(this, name);
+    }
 
-    public native void enforceCallingOrSelfPermission(
-            String permission,
-            String message);
+    public void enforceCallingOrSelfPermission(String permission, String message) {
+        VmContext.enforceCallingOrSelfPermission(this, permission, message);
+    }
 
-    public native void enforceCallingOrSelfUriPermission(
-            Uri uri,
-            int modeFlags,
-            String message);
+    public void enforceCallingOrSelfUriPermission(Uri uri, int modeFlags, String message) {
+        VmContext.enforceCallingOrSelfUriPermission(this, uri, modeFlags, message);
+    }
 
-    public native void enforceCallingPermission(
-            String permission,
-            String message);
+    public void enforceCallingPermission(String permission, String message) {
+        VmContext.enforceCallingPermission(this, permission, message);
+    }
 
-    public native void enforceCallingUriPermission(
-            Uri uri,
-            int modeFlags,
-            String message);
+    public void enforceCallingUriPermission(Uri uri, int modeFlags, String message) {
+        VmContext.enforceCallingUriPermission(this, uri, modeFlags, message);
+    }
 
-    public native void enforcePermission(
-            String permission,
-            int pid,
-            int uid,
-            String message);
+    public void enforcePermission(String permission, int pid, int uid, String message) {
+        VmContext.enforcePermission(this, permission, pid, uid, message);
+    }
 
-    public native void enforceUriPermission(
-            Uri uri,
-            int pid,
-            int uid,
-            int modeFlags,
-            String message);
+    public void enforceUriPermission(Uri uri, int pid, int uid, int modeFlags, String message) {
+        VmContext.enforceUriPermission(this, uri, pid, uid, modeFlags, message);
+    }
 
-    public native void enforceUriPermission(
-            Uri uri,
-            String readPermission,
-            String writePermission,
-            int pid,
-            int uid,
-            int modeFlags,
-            String message);
+    public void enforceUriPermission(Uri uri, String readPermission, String writePermission, int pid, int uid, int modeFlags, String message) {
+        VmContext.enforceUriPermission(this, uri, readPermission, writePermission, pid, uid, modeFlags, message);
+    }
 
     public String[] fileList() {
         return getFilesDir().list();
     }
 
-    public native Context getApplicationContext();
+    public Context getApplicationContext() {
+        return VmContext.getApplicationContext(this);
+    }
 
-    public native ApplicationInfo getApplicationInfo();
+    public ApplicationInfo getApplicationInfo() {
+        return VmContext.getApplicationInfo(this);
+    }
 
-    public native AssetManager getAssets();
+    public AssetManager getAssets() {
+        return VmContext.getAssets(this);
+    }
 
     public File getCacheDir() {
         return ensureDir(new File(getDataDir(), "cache"));
     }
 
     public ClassLoader getClassLoader() {
-        return VmHostClassLoader.get();
+        return VmClassLoader.get();
     }
 
     public File getCodeCacheDir() {
         return ensureDir(new File(getDataDir(), "code_cache"));
     }
 
-    public native ContentResolver getContentResolver();
+    public ContentResolver getContentResolver() {
+        return VmContext.getContentResolver(this);
+    }
 
     public File getDataDir() {
-        return VmHostContext.dataDir(this);
+        return VmContext.dataDir(this);
     }
 
     public File getDatabasePath(String name) {
@@ -486,7 +506,9 @@ public abstract class Context {
         return ensureDir(new File(getDataDir(), "app_" + name));
     }
 
-    public native Display getDisplay();
+    public Display getDisplay() {
+        return VmContext.getDisplay(this);
+    }
 
     public File getExternalCacheDir() {
         return ensureDir(new File(getDataDir(), "external/cache"));
@@ -517,7 +539,9 @@ public abstract class Context {
         return ensureDir(new File(getDataDir(), "files"));
     }
 
-    public native Looper getMainLooper();
+    public Looper getMainLooper() {
+        return VmContext.getMainLooper(this);
+    }
 
     public File getNoBackupFilesDir() {
         return ensureDir(new File(getDataDir(), "no_backup"));
@@ -541,24 +565,32 @@ public abstract class Context {
     }
 
     public String getPackageName() {
-        return VmHostIdentity.packageName();
+        return VmIdentity.packageName();
     }
 
     public String getPackageResourcePath() {
         return getPackageCodePath();
     }
 
-    public native ContextParams getParams();
-
-    public Resources getResources() {
-        return VmHostContext.getResources(this);
+    public ContextParams getParams() {
+        return VmContext.getParams(this);
     }
 
-    public native String getAttributionTag();
+    public Resources getResources() {
+        return VmContext.getResources(this);
+    }
 
-    public native AttributionSource getAttributionSource();
+    public String getAttributionTag() {
+        return VmContext.getAttributionTag(this);
+    }
 
-    public native int getDeviceId();
+    public AttributionSource getAttributionSource() {
+        return VmContext.getAttributionSource(this);
+    }
+
+    public int getDeviceId() {
+        return VmContext.getDeviceId(this);
+    }
 
     public Executor getMainExecutor() {
         return command -> new Handler(getMainLooper()).post(command);
@@ -568,11 +600,13 @@ public abstract class Context {
         return getPackageName();
     }
 
-    public native BindServiceFlags getUpdateableFlags();
+    public BindServiceFlags getUpdateableFlags() {
+        return VmContext.getUpdateableFlags(this);
+    }
 
-    public native SharedPreferences getSharedPreferences(
-            String name,
-            int mode);
+    public SharedPreferences getSharedPreferences(String name, int mode) {
+        return VmContext.getSharedPreferences(this, name, mode);
+    }
 
     public String getString(int resId) {
         return getResources().getString(resId);
@@ -589,10 +623,10 @@ public abstract class Context {
             return android.view.accessibility.AccessibilityManager.getInstance(this);
         }
         if (WINDOW_SERVICE.equals(name)) {
-            return VmHostServices.getWindowManager();
+            return VmServices.getWindowManager();
         }
         if (AUDIO_SERVICE.equals(name)) {
-            return VmHostServices.getAudioManager();
+            return VmServices.getAudioManager();
         }
         return null;
     }
@@ -611,121 +645,142 @@ public abstract class Context {
     }
 
     public CharSequence getText(int resId) {
-        return getResources().getText(resId);
+        // 资源文本是宿主提供的能力，经 VmContext 解析；失败回落 guest Resources。
+        CharSequence text = VmContext.resolveString(this, resId);
+        return text != null ? text : getResources().getText(resId);
     }
 
-    public native Resources.Theme getTheme();
+    public Resources.Theme getTheme() {
+        return VmContext.getTheme(this);
+    }
 
-    public native Drawable getWallpaper();
+    public Drawable getWallpaper() {
+        return VmContext.getWallpaper(this);
+    }
 
-    public native int getWallpaperDesiredMinimumHeight();
+    public int getWallpaperDesiredMinimumHeight() {
+        return VmContext.getWallpaperDesiredMinimumHeight(this);
+    }
 
-    public native int getWallpaperDesiredMinimumWidth();
+    public int getWallpaperDesiredMinimumWidth() {
+        return VmContext.getWallpaperDesiredMinimumWidth(this);
+    }
 
-    public native void grantUriPermission(
-            String toPackage,
-            Uri uri,
-            int modeFlags);
+    public void grantUriPermission(String toPackage, Uri uri, int modeFlags) {
+        VmContext.grantUriPermission(this, toPackage, uri, modeFlags);
+    }
 
-    public native boolean isDeviceProtectedStorage();
+    public boolean isDeviceProtectedStorage() {
+        return VmContext.isDeviceProtectedStorage(this);
+    }
 
-    public native boolean isRestricted();
+    public boolean isRestricted() {
+        return VmContext.isRestricted(this);
+    }
 
-    public native boolean isUiContext();
+    public boolean isUiContext() {
+        return VmContext.isUiContext(this);
+    }
 
-    public native boolean moveDatabaseFrom(Context sourceContext, String name);
+    public boolean moveDatabaseFrom(Context sourceContext, String name) {
+        return VmContext.moveDatabaseFrom(this, sourceContext, name);
+    }
 
-    public native boolean moveSharedPreferencesFrom(
-            Context sourceContext,
-            String name);
+    public boolean moveSharedPreferencesFrom(Context sourceContext, String name) {
+        return VmContext.moveSharedPreferencesFrom(this, sourceContext, name);
+    }
 
-    public native FileInputStream openFileInput(String name)
-            throws FileNotFoundException;
+    public FileInputStream openFileInput(String name) throws FileNotFoundException {
+        return VmContext.openFileInput(this, name);
+    }
 
-    public native FileOutputStream openFileOutput(String name, int mode)
-            throws FileNotFoundException;
+    public FileOutputStream openFileOutput(String name, int mode) throws FileNotFoundException {
+        return VmContext.openFileOutput(this, name, mode);
+    }
 
-    public native android.database.sqlite.SQLiteDatabase openOrCreateDatabase(
-            String name,
-            int mode,
-            android.database.sqlite.SQLiteDatabase.CursorFactory factory);
+    public android.database.sqlite.SQLiteDatabase openOrCreateDatabase(String name, int mode, android.database.sqlite.SQLiteDatabase.CursorFactory factory) {
+        return VmContext.openOrCreateDatabase(this, name, mode, factory);
+    }
 
-    public native android.database.sqlite.SQLiteDatabase openOrCreateDatabase(
-            String name,
-            int mode,
-            android.database.sqlite.SQLiteDatabase.CursorFactory factory,
-            android.database.DatabaseErrorHandler errorHandler);
+    public android.database.sqlite.SQLiteDatabase openOrCreateDatabase(String name, int mode, android.database.sqlite.SQLiteDatabase.CursorFactory factory, android.database.DatabaseErrorHandler errorHandler) {
+        return VmContext.openOrCreateDatabase(this, name, mode, factory, errorHandler);
+    }
 
-    public native Drawable peekWallpaper();
+    public Drawable peekWallpaper() {
+        return VmContext.peekWallpaper(this);
+    }
 
-    public native void registerComponentCallbacks(
-            ComponentCallbacks callbacks);
+    public void registerComponentCallbacks(ComponentCallbacks callbacks) {
+        VmContext.registerComponentCallbacks(this, callbacks);
+    }
 
-    public native Intent registerReceiver(
-            BroadcastReceiver receiver,
-            IntentFilter filter);
+    public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) {
+        return VmContext.registerReceiver(this, receiver, filter);
+    }
 
-    public native Intent registerReceiver(
-            BroadcastReceiver receiver,
-            IntentFilter filter,
-            int flags);
+    public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, int flags) {
+        return VmContext.registerReceiver(this, receiver, filter, flags);
+    }
 
-    public native Intent registerReceiver(
-            BroadcastReceiver receiver,
-            IntentFilter filter,
-            String broadcastPermission,
-            Handler scheduler);
+    public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, String broadcastPermission, Handler scheduler) {
+        return VmContext.registerReceiver(this, receiver, filter, broadcastPermission, scheduler);
+    }
 
-    public native Intent registerReceiver(
-            BroadcastReceiver receiver,
-            IntentFilter filter,
-            String broadcastPermission,
-            Handler scheduler,
-            int flags);
+    public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, String broadcastPermission, Handler scheduler, int flags) {
+        return VmContext.registerReceiver(this, receiver, filter, broadcastPermission, scheduler, flags);
+    }
 
-    public native void registerDeviceIdChangeListener(
-            Executor executor,
-            IntConsumer listener);
+    public void registerDeviceIdChangeListener(Executor executor, IntConsumer listener) {
+        VmContext.registerDeviceIdChangeListener(this, executor, listener);
+    }
 
-    public native void rebindService(
-            ServiceConnection connection,
-            BindServiceFlags flags);
+    public void rebindService(ServiceConnection connection, BindServiceFlags flags) {
+        VmContext.rebindService(this, connection, flags);
+    }
 
-    public native void removeStickyBroadcast(Intent intent);
+    public void removeStickyBroadcast(Intent intent) {
+        VmContext.removeStickyBroadcast(this, intent);
+    }
 
-    public native void removeStickyBroadcastAsUser(
-            Intent intent,
-            UserHandle user);
+    public void removeStickyBroadcastAsUser(Intent intent, UserHandle user) {
+        VmContext.removeStickyBroadcastAsUser(this, intent, user);
+    }
 
-    public native void revokeUriPermission(Uri uri, int modeFlags);
+    public void revokeUriPermission(Uri uri, int modeFlags) {
+        VmContext.revokeUriPermission(this, uri, modeFlags);
+    }
 
-    public native void revokeUriPermission(
-            String targetPackage,
-            Uri uri,
-            int modeFlags);
+    public void revokeUriPermission(String targetPackage, Uri uri, int modeFlags) {
+        VmContext.revokeUriPermission(this, targetPackage, uri, modeFlags);
+    }
 
-    public native void revokeSelfPermissionOnKill(String permission);
+    public void revokeSelfPermissionOnKill(String permission) {
+        VmContext.revokeSelfPermissionOnKill(this, permission);
+    }
 
-    public native void revokeSelfPermissionsOnKill(
-            Collection<String> permissions);
+    public void revokeSelfPermissionsOnKill(Collection<String> permissions) {
+        VmContext.revokeSelfPermissionsOnKill(this, permissions);
+    }
 
-    public native void sendBroadcast(Intent intent);
+    public void sendBroadcast(Intent intent) {
+        VmContext.sendBroadcast(this, intent);
+    }
 
-    public native void sendBroadcast(Intent intent, String receiverPermission);
+    public void sendBroadcast(Intent intent, String receiverPermission) {
+        VmContext.sendBroadcast(this, intent, receiverPermission);
+    }
 
-    public native void sendBroadcast(
-            Intent intent,
-            String receiverPermission,
-            Bundle options);
+    public void sendBroadcast(Intent intent, String receiverPermission, Bundle options) {
+        VmContext.sendBroadcast(this, intent, receiverPermission, options);
+    }
 
-    public native void sendBroadcastAsUser(
-            Intent intent,
-            UserHandle user);
+    public void sendBroadcastAsUser(Intent intent, UserHandle user) {
+        VmContext.sendBroadcastAsUser(this, intent, user);
+    }
 
-    public native void sendBroadcastAsUser(
-            Intent intent,
-            UserHandle user,
-            String receiverPermission);
+    public void sendBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission) {
+        VmContext.sendBroadcastAsUser(this, intent, user, receiverPermission);
+    }
 
     public void sendBroadcastWithMultiplePermissions(
             Intent intent,
@@ -733,134 +788,156 @@ public abstract class Context {
         sendBroadcast(intent);
     }
 
-    public native void sendOrderedBroadcast(
-            Intent intent,
-            String receiverPermission);
+    public void sendOrderedBroadcast(Intent intent, String receiverPermission) {
+        VmContext.sendOrderedBroadcast(this, intent, receiverPermission);
+    }
 
-    public native void sendOrderedBroadcast(
-            Intent intent,
-            String receiverPermission,
-            Bundle options);
+    public void sendOrderedBroadcast(Intent intent, String receiverPermission, Bundle options) {
+        VmContext.sendOrderedBroadcast(this, intent, receiverPermission, options);
+    }
 
-    public native void sendOrderedBroadcastAsUser(
-            Intent intent,
-            UserHandle user,
-            String receiverPermission,
-            BroadcastReceiver resultReceiver,
-            Handler scheduler,
-            int initialCode,
-            String initialData,
-            Bundle initialExtras);
+    public void sendOrderedBroadcast(Intent intent, String receiverPermission, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {
+        VmContext.sendOrderedBroadcast(this, intent, receiverPermission, resultReceiver, scheduler, initialCode, initialData, initialExtras);
+    }
 
-    public native void sendStickyBroadcast(Intent intent);
+    public void sendOrderedBroadcast(Intent intent, String receiverPermission, Bundle options, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {
+        VmContext.sendOrderedBroadcast(this, intent, receiverPermission, options, resultReceiver, scheduler, initialCode, initialData, initialExtras);
+    }
 
-    public native void sendStickyBroadcast(Intent intent, Bundle options);
+    public void sendOrderedBroadcast(Intent intent, String receiverPermission, String receiverAppOp, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {
+        VmContext.sendOrderedBroadcast(this, intent, receiverPermission, receiverAppOp, resultReceiver, scheduler, initialCode, initialData, initialExtras);
+    }
 
-    public native void sendStickyBroadcastAsUser(
-            Intent intent,
-            UserHandle user);
+    public void sendOrderedBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {
+        VmContext.sendOrderedBroadcastAsUser(this, intent, user, receiverPermission, resultReceiver, scheduler, initialCode, initialData, initialExtras);
+    }
 
-    public native void sendStickyOrderedBroadcast(
-            Intent intent,
-            BroadcastReceiver resultReceiver,
-            Handler scheduler,
-            int initialCode,
-            String initialData,
-            Bundle initialExtras);
+    public void sendStickyBroadcast(Intent intent) {
+        VmContext.sendStickyBroadcast(this, intent);
+    }
 
-    public native void sendStickyOrderedBroadcastAsUser(
-            Intent intent,
-            UserHandle user,
-            BroadcastReceiver resultReceiver,
-            Handler scheduler,
-            int initialCode,
-            String initialData,
-            Bundle initialExtras);
+    public void sendStickyBroadcast(Intent intent, Bundle options) {
+        VmContext.sendStickyBroadcast(this, intent, options);
+    }
 
-    public native void setTheme(int resId);
+    public void sendStickyBroadcastAsUser(Intent intent, UserHandle user) {
+        VmContext.sendStickyBroadcastAsUser(this, intent, user);
+    }
 
-    public native void setWallpaper(Bitmap bitmap) throws IOException;
+    public void sendStickyOrderedBroadcast(Intent intent, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {
+        VmContext.sendStickyOrderedBroadcast(this, intent, resultReceiver, scheduler, initialCode, initialData, initialExtras);
+    }
 
-    public native void setWallpaper(InputStream data) throws IOException;
+    public void sendStickyOrderedBroadcastAsUser(Intent intent, UserHandle user, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {
+        VmContext.sendStickyOrderedBroadcastAsUser(this, intent, user, resultReceiver, scheduler, initialCode, initialData, initialExtras);
+    }
 
-    public native void startActivities(Intent[] intents);
+    public void setTheme(int resId) {
+        VmContext.setTheme(this, resId);
+    }
 
-    public native void startActivities(Intent[] intents, Bundle options);
+    public void setWallpaper(Bitmap bitmap) throws IOException {
+        VmContext.setWallpaper(this, bitmap);
+    }
 
-    public native void startActivity(Intent intent);
+    public void setWallpaper(InputStream data) throws IOException {
+        VmContext.setWallpaper(this, data);
+    }
 
-    public native void startActivity(Intent intent, Bundle options);
+    public void startActivities(Intent[] intents) {
+        VmContext.startActivities(this, intents);
+    }
 
-    public native boolean startInstrumentation(
-            ComponentName className,
-            String profileFile,
-            Bundle arguments);
+    public void startActivities(Intent[] intents, Bundle options) {
+        VmContext.startActivities(this, intents, options);
+    }
 
-    public native ComponentName startForegroundService(Intent service);
+    public void startActivity(Intent intent) {
+        VmContext.startActivity(this, intent);
+    }
 
-    public native void startIntentSender(
-            android.content.IntentSender intent,
-            Intent fillInIntent,
-            int flagsMask,
-            int flagsValues,
-            int extraFlags)
-            throws android.content.IntentSender.SendIntentException;
+    public void startActivity(Intent intent, Bundle options) {
+        VmContext.startActivity(this, intent, options);
+    }
 
-    public native void startIntentSender(
-            android.content.IntentSender intent,
-            Intent fillInIntent,
-            int flagsMask,
-            int flagsValues,
-            int extraFlags,
-            Bundle options)
-            throws android.content.IntentSender.SendIntentException;
+    public boolean startInstrumentation(ComponentName className, String profileFile, Bundle arguments) {
+        return VmContext.startInstrumentation(this, className, profileFile, arguments);
+    }
+
+    public ComponentName startForegroundService(Intent service) {
+        return VmContext.startForegroundService(this, service);
+    }
+
+    public void startIntentSender(android.content.IntentSender intent, Intent fillInIntent, int flagsMask, int flagsValues, int extraFlags) throws android.content.IntentSender.SendIntentException {
+        VmContext.startIntentSender(this, intent, fillInIntent, flagsMask, flagsValues, extraFlags);
+    }
+
+    public void startIntentSender(android.content.IntentSender intent, Intent fillInIntent, int flagsMask, int flagsValues, int extraFlags, Bundle options) throws android.content.IntentSender.SendIntentException {
+        VmContext.startIntentSender(this, intent, fillInIntent, flagsMask, flagsValues, extraFlags, options);
+    }
 
     public ComponentName startService(Intent service) {
         return service == null ? null : service.getComponent();
     }
 
-    public native boolean stopService(Intent service);
+    public boolean stopService(Intent service) {
+        return VmContext.stopService(this, service);
+    }
 
-    public native void unbindService(ServiceConnection connection);
+    public void unbindService(ServiceConnection connection) {
+        VmContext.unbindService(this, connection);
+    }
 
-    public native void unregisterComponentCallbacks(
-            ComponentCallbacks callbacks);
+    public void unregisterComponentCallbacks(ComponentCallbacks callbacks) {
+        VmContext.unregisterComponentCallbacks(this, callbacks);
+    }
 
-    public native void unregisterDeviceIdChangeListener(
-            IntConsumer listener);
+    public void unregisterDeviceIdChangeListener(IntConsumer listener) {
+        VmContext.unregisterDeviceIdChangeListener(this, listener);
+    }
 
-    public native void unregisterReceiver(BroadcastReceiver receiver);
+    public void unregisterReceiver(BroadcastReceiver receiver) {
+        VmContext.unregisterReceiver(this, receiver);
+    }
 
-    public native void updateServiceBindings(
-            Collection<UpdateBindingParams> params);
+    public void updateServiceBindings(Collection<UpdateBindingParams> params) {
+        VmContext.updateServiceBindings(this, params);
+    }
 
-    public native void updateServiceGroup(
-            ServiceConnection connection,
-            int group,
-            int importance);
+    public void updateServiceGroup(ServiceConnection connection, int group, int importance) {
+        VmContext.updateServiceGroup(this, connection, group, importance);
+    }
 
-    public native int getColor(int resId);
+    public int getColor(int resId) {
+        return VmContext.getColor(this, resId);
+    }
 
-    public native android.content.res.ColorStateList getColorStateList(
-            int resId);
+    public android.content.res.ColorStateList getColorStateList(int resId) {
+        return VmContext.getColorStateList(this, resId);
+    }
 
-    public native Drawable getDrawable(int resId);
+    public Drawable getDrawable(int resId) {
+        return VmContext.getDrawable(this, resId);
+    }
+
+    private static final String ANDROID_NS =
+            "http://schemas.android.com/apk/res/android";
 
     public android.content.res.TypedArray obtainStyledAttributes(
             int[] attrs) {
-        return emptyStyledAttributes();
+        return buildStyledAttributes(null, attrs);
     }
 
     public android.content.res.TypedArray obtainStyledAttributes(
             int resId,
             int[] attrs) {
-        return emptyStyledAttributes();
+        return buildStyledAttributes(null, attrs);
     }
 
     public android.content.res.TypedArray obtainStyledAttributes(
             android.util.AttributeSet set,
             int[] attrs) {
-        return emptyStyledAttributes();
+        return buildStyledAttributes(set, attrs);
     }
 
     public android.content.res.TypedArray obtainStyledAttributes(
@@ -868,7 +945,37 @@ public abstract class Context {
             int[] attrs,
             int defStyleAttr,
             int defStyleRes) {
-        return emptyStyledAttributes();
+        return buildStyledAttributes(set, attrs);
+    }
+
+    /**
+     * 从 guest AttributeSet 装配 TypedArray。数据布局与资源缝一致：
+     * 每属性 6 槽 [type, data, ...]；layout_width/height 固定在前两位
+     * （ViewGroup_Layout 与 ViewGroup_MarginLayout 都如此），其余属性后续补。
+     */
+    private android.content.res.TypedArray buildStyledAttributes(
+            android.util.AttributeSet set,
+            int[] attrs) {
+        int count = attrs == null ? 0 : attrs.length;
+        int[] rsrcs = new int[count];
+        int[] data = new int[count * 6];
+        if (count > 0) System.arraycopy(attrs, 0, rsrcs, 0, count);
+        if (set != null && count >= 2) {
+            putStyledInt(data, 0, set, "layout_width", -1);
+            putStyledInt(data, 1, set, "layout_height", -2);
+        }
+        return new android.content.res.TypedArray(null, rsrcs, data, count);
+    }
+
+    private static void putStyledInt(int[] data, int index,
+                                     android.util.AttributeSet set,
+                                     String name, int defValue) {
+        int sentinel = Integer.MIN_VALUE;
+        int value = set.getAttributeIntValue(ANDROID_NS, name, sentinel);
+        if (value == sentinel) value = set.getAttributeIntValue(null, name, defValue);
+        int base = index * 6;
+        data[base] = android.util.TypedValue.TYPE_INT_DEC;
+        data[base + 1] = value;
     }
 
     private android.content.res.TypedArray emptyStyledAttributes() {

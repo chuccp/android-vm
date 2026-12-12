@@ -7,8 +7,8 @@ package java.lang;
  * only exposes operations that need GuestTask, monitor, safepoint or native
  * thread integration.
  */
-public final class VmThreadHost {
-    private VmThreadHost() {
+public final class VmThread {
+    private VmThread() {
     }
 
     static native long initialize(Thread thread, boolean daemon);

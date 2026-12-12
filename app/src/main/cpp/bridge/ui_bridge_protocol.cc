@@ -19,14 +19,61 @@
 #include "core/builtins_api/system.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/framework_builtins.h"
-#include "core/guest_view_text.h"
 #include "core/framework_dialog.h"
 #include "core/interpreter.h"
-#include "core/view_diag.h"
 #include "memory/heap.h"
 #include "model/object_access.h"
 #include "classpath/loader_registry.h"
 #include "vm/virtual_invoke.h"
+
+namespace {
+
+// 导出侧读 guest View 状态：状态归 guest Java（§9.6），C++ 不再持有副本。
+const dexvm::runtime::VirtualCallPolicy kGuestRead = {
+    false, dexvm::runtime::VirtualCallFailure::kReturnFalse};
+
+bool GuestViewBool(dexvm::runtime::VMState& state, dexvm::runtime::VObject* view,
+                   const char* name, bool fallback) {
+  dexvm::runtime::Value out{};
+  if (!dexvm::runtime::InvokeVirtualByName(state, view, name, {}, "Z", nullptr,
+                                          0, &out, kGuestRead)) {
+    return fallback;
+  }
+  return out.i != 0;
+}
+
+int GuestViewInt(dexvm::runtime::VMState& state, dexvm::runtime::VObject* view,
+                 const char* name, int fallback) {
+  dexvm::runtime::Value out{};
+  if (!dexvm::runtime::InvokeVirtualByName(state, view, name, {}, "I", nullptr,
+                                          0, &out, kGuestRead)) {
+    return fallback;
+  }
+  return out.i;
+}
+
+float GuestViewFloat(dexvm::runtime::VMState& state, dexvm::runtime::VObject* view,
+                     const char* name, float fallback) {
+  dexvm::runtime::Value out{};
+  if (!dexvm::runtime::InvokeVirtualByName(state, view, name, {}, "F", nullptr,
+                                          0, &out, kGuestRead)) {
+    return fallback;
+  }
+  return out.f;
+}
+
+dexvm::runtime::ObjHeader* GuestViewRef(dexvm::runtime::VMState& state,
+                        dexvm::runtime::VObject* view, const char* name,
+                        const char* ret) {
+  dexvm::runtime::Value out{};
+  if (!dexvm::runtime::InvokeVirtualByName(state, view, name, {}, ret, nullptr, 0,
+                                          &out, kGuestRead)) {
+    return nullptr;
+  }
+  return out.ref;
+}
+
+}  // namespace
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -1200,36 +1247,6 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           pr.value = std::move(v);
           nd.props.push_back(std::move(pr));
         };
-        // 停建宿主 View 的反射 widget：文本状态来自 guest 影子表（先于 guest 字段加入，
-        // scene 侧 FindProp 取首个命中，故影子状态优先）。
-        dexvm::runtime::GuestViewTextSnapshot shadow_text;
-        if (dexvm::runtime::GetGuestViewTextState(view, &shadow_text)) {
-          const bool has_text = shadow_text.has_text || shadow_text.has_title;
-          if (shadow_text.has_text) {
-            add(kPropText, PropValue::String(shadow_text.text));
-          } else if (shadow_text.has_title) {
-            add(kPropText, PropValue::String(shadow_text.title));
-          }
-          if (shadow_text.has_subtitle) {
-            add(kPropSubtitle, PropValue::String(shadow_text.subtitle));
-          }
-          if (has_text) {
-            add(kPropTextSize,
-                PropValue::Float(shadow_text.has_text_size
-                                     ? shadow_text.text_size
-                                     : dexvm::runtime::GuestViewDefaultTextSizePx()));
-            add(kPropTextColor,
-                PropValue::Int(shadow_text.has_text_color ? shadow_text.text_color
-                                                          : 0xFF000000));
-          } else {
-            if (shadow_text.has_text_size) {
-              add(kPropTextSize, PropValue::Float(shadow_text.text_size));
-            }
-            if (shadow_text.has_text_color) {
-              add(kPropTextColor, PropValue::Int(shadow_text.text_color));
-            }
-          }
-        }
         ObjHeader* text_ref = ViewRef(view, "mText");
         if (text_ref != nullptr) {
           add(kPropText, PropValue::String(TextToString(state, text_ref)));
@@ -1292,7 +1309,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropBackgroundTint,
             PropValue::Int(dexvm::runtime::GetViewBackgroundTint(state, view)));
         add(kPropIsViewGroup, PropValue::Bool(IsViewGroupInstance(view)));
-        if (ObjHeader* bg_drawable = dexvm::runtime::GetViewBackgroundDrawable(state, view)) {
+        if (ObjHeader* bg_drawable = GuestViewRef(state, view, "getBackground", "Landroid/graphics/drawable/Drawable;")) {
           dexvm::runtime::RefreshViewDrawableState(state, view);
           std::vector<uint8_t> encoded;
           EncodeDrawableSpec(bg_drawable, &encoded, 0);
@@ -1321,7 +1338,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
               PropValue::Float(dexvm::runtime::GetViewLetterSpacing(state, view)));
         }
         add(kPropAlpha, PropValue::Float(ViewF(view, "mAlpha")));
-        add(kPropRotation, PropValue::Float(dexvm::runtime::GetViewRotation(state, view)));
+        add(kPropRotation, PropValue::Float(GuestViewFloat(state, view, "getRotation", 0.0f)));
         add(kPropElevation, PropValue::Float(dexvm::runtime::GetViewElevation(state, view)));
         add(kPropTranslationZ,
             PropValue::Float(dexvm::runtime::GetViewTranslationZ(state, view)));
@@ -1582,20 +1599,20 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         bool focused = dexvm::runtime::IsViewFocused(state, view);
         add(kPropFocused, PropValue::Bool(focused));
         add(kPropFocusable, PropValue::Bool(dexvm::runtime::IsViewFocusable(state, view)));
-        add(kPropEnabled, PropValue::Bool(dexvm::runtime::IsViewEnabled(state, view)));
-        add(kPropSelected, PropValue::Bool(dexvm::runtime::IsViewSelected(state, view)));
-        add(kPropActivated, PropValue::Bool(dexvm::runtime::IsViewActivated(state, view)));
+        add(kPropEnabled, PropValue::Bool(GuestViewBool(state, view, "isEnabled", true)));
+        add(kPropSelected, PropValue::Bool(GuestViewBool(state, view, "isSelected", false)));
+        add(kPropActivated, PropValue::Bool(GuestViewBool(state, view, "isActivated", false)));
         std::string content_description =
             dexvm::runtime::GetViewContentDescriptionText(state, view);
         if (!content_description.empty()) {
           add(kPropContentDescription, PropValue::String(content_description));
         }
         add(kPropAccessibilityImportance,
-            PropValue::Int(dexvm::runtime::GetViewImportantForAccessibility(state, view)));
+            PropValue::Int(GuestViewInt(state, view, "getImportantForAccessibility", 0)));
         add(kPropAccessibilityLiveRegion,
-            PropValue::Int(dexvm::runtime::GetViewAccessibilityLiveRegion(state, view)));
+            PropValue::Int(GuestViewInt(state, view, "getAccessibilityLiveRegion", 0)));
         add(kPropFitsSystemWindows,
-            PropValue::Bool(dexvm::runtime::GetViewFitsSystemWindows(state, view)));
+            PropValue::Bool(GuestViewBool(state, view, "getFitsSystemWindows", false)));
         add(kPropNextFocusUp, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 0)));
         add(kPropNextFocusDown, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 1)));
         add(kPropNextFocusLeft, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 2)));
@@ -1668,11 +1685,6 @@ void ResetUiBridgeProtocol() {
 bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_t height,
                     dexvm::render::RenderOutput* output) {
   if (state == nullptr || content_view == nullptr || output == nullptr) return false;
-#if DEXVM_VIEW_DIAG
-  if (dexvm::runtime::ViewDiagBump("export-view-tree") <= 10) {
-    DEXVM_VIEW_LOG("exportViewTree tid=%d w=%d h=%d", static_cast<int>(gettid()), width, height);
-  }
-#endif
   ViewSnapshot snap = BuildSnapshotFromGuest(*state, content_view);
 #if defined(__ANDROID__)
   if (ViewTreeLoggingEnabled()) {
