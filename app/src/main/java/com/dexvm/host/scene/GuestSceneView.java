@@ -18,7 +18,6 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import com.dexvm.host.NativeBridge;
-import com.dexvm.host.platform.HostUiBridge;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -722,7 +721,7 @@ public final class GuestSceneView extends FrameLayout {
         for (SceneDecoder.Node node : frame.nodes) {
             if (node.hostViewId == 0 || node.kind == SceneDecoder.NODE_HOST_VIEW) continue;
             if (!node.text.isEmpty()) continue;
-            View view = HostUiBridge.hostView(node.hostViewId);
+            View view = null;
             if (view == null) continue;
             if (view instanceof TextView) {
                 TextView text = (TextView) view;
@@ -765,7 +764,7 @@ public final class GuestSceneView extends FrameLayout {
         for (SceneDecoder.Node node : frame.nodes) {
             if (node.kind == SceneDecoder.NODE_HOST_VIEW && node.hostViewId != 0) {
                 wanted.put(node.objectId, node);
-                View view = HostUiBridge.hostView(node.hostViewId);
+                View view = null;
                 if (view != null) wantedViews.put(node.objectId, view);
             }
         }

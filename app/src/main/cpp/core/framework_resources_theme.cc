@@ -511,15 +511,21 @@ Value PMGetResourcesForApplication(VMState& state, VObject* self, const Value* a
 }
 
 // Resources.getSystem()：AOSP 系统资源单例。本 VM 不承载独立系统资源包，
-// 以已装配的 app Resources 承担（display metrics/configuration 语义同源）；
-// 未装配时抛 IllegalStateException（不能返回 null——Morph Dimensions.<clinit>
-// 依赖 getDisplayMetrics，null 会连带 clinit 失败）。
+// 以 app Resources 承担（display metrics/configuration 语义同源）。取用走
+// Context.getResources 同一解析路径（快照缺失时按 ApplicationInfo.sourceDir
+// 装配），未装配才抛 IllegalStateException（不能返回 null——DrawerLayout/
+// Morph Dimensions 的构造期都直接 getDisplayMetrics）。
+namespace {
+VObject* CtxResolveResources(VMState& state, bool* ok);
+}  // namespace
+
 Value ResGetSystem(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   (void)args;
   (void)n;
-  VObject* res = CtxResourcesSnapshot();
-  if (res == nullptr) {
+  bool resolved = false;
+  VObject* res = CtxResolveResources(state, &resolved);
+  if (res == nullptr || !resolved) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", "no Resources installed");
     *ok = false;
     return Value{};
@@ -591,8 +597,13 @@ Value CtxGetResources(VMState& state, VObject* self, const Value* args, size_t n
 // 装配——AOSP ContextImpl.mResources 同构，semface/宿主测试装配优先）。
 namespace {
 VObject* CtxResolveResources(VMState& state, bool* ok) {
+  // 成功路径必须把 ok 置真：调用方以 ok=false 判定"未装配"并抛
+  // IllegalStateException（曾出现已装配仍报 no Resources installed）。
   VObject* cur = CtxResourcesSnapshot();
-  if (cur != nullptr) return cur;
+  if (cur != nullptr) {
+    if (ok != nullptr) *ok = true;
+    return cur;
+  }
   VObject* app_info = CtxAppInfoSnapshot();
   if (app_info != nullptr) {
     std::string apk = ResObjStringField(app_info, "sourceDir");
@@ -603,6 +614,7 @@ VObject* CtxResolveResources(VMState& state, bool* ok) {
         std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
         if (g_context_resources == nullptr) g_context_resources = res;
         else res = g_context_resources;
+        if (ok != nullptr) *ok = true;
         return res;
       }
     }

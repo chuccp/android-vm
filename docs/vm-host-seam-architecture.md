@@ -2,76 +2,9 @@
 
 > 状态：**LOCKED**
 >
-> 版本：1.13
+> 版本：1.15
 >
-> 日期：2026-12-11
->
-> 1.1 修订：将 `VmAtomic/VmFence/VmMutex/VmCondVar/VmSharedMutex/
-> VmTimerQueue/CarrierThreadHandle` 锁定到 `java.lang`，明确禁止
-> 继续作为 `android.os` API 暴露。
->
-> 1.2 修订：上述 facade 已迁移到 `java.lang`；`VmViewHost` 和
-> `VmHostView` 已切换为 runtime DEX Java owner + intrinsic binding，C++ 不再
-> 创建同名 facade 类。
->
-> 1.3 修订：锁定宿主反射类边界。JDK/Android SDK 中不需要 Guest 调度身份的
-> 类不得在 `runtime-lib` 复制实现；由 `BridgeClassResolver` 反射宿主类元数据，
-> 调用转发到宿主真实对象。
->
-> 1.4 修订：取消 `java-base` 源码根和独立层。全部 Guest Java 统一位于
-> `runtime-lib/src/main/java`；其中 `java/**` 由专用
-> `compileGuestJavaCore` 任务执行 `--patch-module java.base`，普通 Android
-> Java 源继续由 AGP 编译。
->
-> 1.5 修订：撤销 JUC 宿主执行。Java Thread、monitor、AQS、锁、同步器、
-> 阻塞队列、原子类和内存序语义必须由 Guest DEX owner 在 VM 中解释执行；
-> 宿主只提供 OS/CPU 机器后端。
->
-> 1.6 修订：facade 命名改为按能力来源（§1.1）。VM 侧能力的门面统一为
-> `Vm*`：`VmHostContext`→`VmContext`、`VmHostResources`→`VmResources`，
-> 另有 11 个 `VmHost*` 类去 Host；真实宿主对象代理 `VmViewHost` /
-> `VmHostView` 保留 Host，并列入 C13 删除。同时合并重复 facade
-> `VmHostWindowInsets`/`VmWindowInsets`，补 §9.5 能力面与 §16.1 修订记录。
->
-> 1.7 修订：① 执行机门面去 Host：`VmThreadHost`→`VmThread`、
-> `VmMonitorHost`→`VmMonitor`、`VmParkHost`→`VmPark`、`VmFileHost`→`VmFile`；
-> ② 命名口径细分：纯宿主提供的能力 **MAY** 用 `VmHost*`，VM 提供与混合
-> 能力 **MUST** 用 `Vm*`（§1.1）。见 §16.1 REV-1.7。
->
-> 1.8 修订：纯宿主提供的能力定为 **MUST** 用 `VmHost*`，7 个纯宿主门面改回
-> `VmHost*`：`VmHostFonts`、`VmHostSkiaPath`、`VmHostSensors`、
-> `VmHostNotifications`、`VmHostToast`、`VmHostActivity`、
-> `VmHostWindowInsets`；VM 侧与混合能力仍用 `Vm*`。见 §16.1 REV-1.8。
->
-> 1.9 修订：新增 §9.6 渲染后端与 Canvas 归属——`android.graphics.Canvas`
-> owner 归 runtime DEX，HOST 后端经窄 facade `VmCanvas`，另设 HEADLESS
-> 虚拟画布；`MakeCanvasClass`（约 47 条 intrinsic）必须与 guest `Canvas.java`
-> 同一次改动删除。渲染 seam 只传绘制输入，不传 View 语义状态。
->
-> 1.10 修订：删除宿主 View proxy `android.view.VmHostView`（`bind`/`setText`/
-> `getText`/`release`，0 生产调用点）及其 C++ 绑定链（§9.3、REV-1.10）；启动
-> 探针改为 `view facade removed (guest self-draw)`。
->
-> 1.11 修订：`View.java` 的 37 处 `VmViewHost.` 调用全部迁出——25 个状态方法回
-> guest Java 字段（`mSelected`/`mActivated`/`mRotation`/`mImportantForAccessibility`/
-> `mAccessibilityLiveRegion` 新增），11 个窗口/遍历/调度能力进 `VmContext`；场景
-> 导出改调 guest getter（`InvokeVirtualByName`）；`VmViewHost` 已无调用点（§9.2、
-> REV-1.11）。
->
-> 1.12 修订（**推翻 D2 / §9.1**）：`View` 树的 owner 从 runtime DEX 交还宿主反射——
-> 删除 `android/view/View.java`、`ViewGroup.java` 与 `android/widget/LinearLayout`、
-> `FrameLayout`（§9.1、§16.1 REV-1.12）。
->
-> 1.13 修订：锁定**类供给口径**——lib 是类 owner 的全量目标（理论形态 = 全量
-> `android.jar`），体积不可接受的部分经反射借用宿主实现；只有 lib 自身的类加载/
-> 链接报错时才需要动 lib，其余一律反射补充；`android.view|widget|androidx` 等
-> 参与 View 继承链的前缀禁止回落；VM 所有流程一律按 AOSP 语义执行（§3、§16.1
-> REV-1.13）。
->
-> 1.14 修订（**推翻 1.13 的反射补充条款**）：桥接只留给**能力**——网络、蓝牙、
-> canvas 等经传入的 Context 交给 VM 上下文的能力面，经 lib 窄 facade 的 `native`
-> 声明 + C++ 调宿主实现，勉强算桥接；其它类（值类型、异常、集合、框架/UI 类）一律
-> 由 lib 供给，不得以宿主反射类 / host-backed handle 接入（§3、§16.1 REV-1.14）。
+> 日期：2026-12-12
 >
 > 适用范围：`runtime-lib`、DEX VM、`runtime_lib` native primitives、
 > Host JNI contract、宿主 Android Java bridge。
@@ -87,8 +20,8 @@
 - **MAY**：只有在本架构明确允许的边界内才能出现。
 - **BOOTSTRAP EXCEPTION**：仅限 VM 启动前必须存在的根类型，不允许扩大解释。
 
-修改本文中的锁项，必须同时提交明确的架构修订记录并升级版本；普通功能开发
-不能自行改变分层。
+修改本文中的锁定项必须升级版本，并在同一次改动里同步实现；普通功能开发不能
+自行改变分层。
 
 ## 1. 锁定结论
 
@@ -124,11 +57,11 @@ Guest Java 公共类
 - **纯宿主提供的能力**（数据与操作全在宿主：字体栈、通知、传感器、Toast、
   Skia path、Activity 操作、系统栏/IME）**MUST** 用 `VmHost*`：
   `VmHostFonts`、`VmHostSkiaPath`、`VmHostSensors`、`VmHostNotifications`、
-  `VmHostToast`、`VmHostActivity`、`VmHostWindowInsets`。
+  `VmHostToast`、`VmHostWindowInsets`。
 - **混合能力**（一部分由 VM 解析、一部分向宿主取值，如 `VmContext`）**MUST**
   用 `Vm*`，并在 javadoc 内按来源分组标注。
 - 例外：真实宿主 View 操作面 `VmViewHost` 保留 `Host`，并在 C13 中整体删除
-  （§9.4、§16.1）；`VmHostView`（宿主 View 句柄面）已删除（REV-1.10、§9.3）。
+  （§9.4）。
 
 已按此口径落地的门面：
 
@@ -139,13 +72,11 @@ android.content.res.VmResources    VM 解析 APK 资源表后的取值面
 android.content.VmIdentity         VM 侧包名/进程身份
 android.content.VmServices         VM 侧系统服务装配
 android.content.VmClassLoader      VM 侧类加载器
-android.view.VmViewRegistry        VM 侧 View id 注册表
 android.view.VmHostWindowInsets    宿主系统栏/IME 请求
 android.graphics.VmHostFonts       宿主字体栈（VM 侧调用）
 android.graphics.VmHostSkiaPath    宿主 Skia path 运算
 android.hardware.VmHostSensors     宿主传感器
 android.app.VmHostNotifications    宿主通知
-android.app.VmHostActivity         宿主 Activity 操作
 android.widget.VmHostToast         宿主 overlay
 java.lang.VmThread                 VM 执行机：线程创建/join/interrupt/状态
 java.lang.VmMonitor                VM 执行机：monitor enter/exit/wait/notify
@@ -229,7 +160,6 @@ runtime-lib/src/main/java/
   java/lang/CarrierThreadHandle.java
   android/view/View.java
   android/view/VmViewHost.java
-  android/view/VmViewRegistry.java
   android/view/VmHostWindowInsets.java
   android/content/Context.java
   android/content/VmContext.java
@@ -241,7 +171,6 @@ runtime-lib/src/main/java/
   android/graphics/VmHostSkiaPath.java
   android/hardware/VmHostSensors.java
   android/app/VmHostNotifications.java
-  android/app/VmHostActivity.java
   android/widget/VmHostToast.java
 
 app/src/main/cpp/core/
@@ -281,7 +210,7 @@ app/src/main/java/com/dexvm/host/
 - 支撑类型 **MUST** 由窄 facade 的实现需求证明其存在。仅因“普通 Java 程序
   也可能用到”“便于复制 JDK/SDK 实现”或“减少一次宿主调用”不能进入
   `runtime-lib`。
-- **类供给口径（REV-1.14，取代 REV-1.13 的「反射体积补充」）**：普通 JDK/Android
+- **类供给口径**：普通 JDK/Android
   SDK 类的 owner **MUST** 是 lib（guest 字节码），不得以宿主反射类 / host-backed
   class/handle 的形态接进 VM。类缺失、链接失败、`AbstractMethodError` 的处置一律是
   **补 lib**，不得用宿主桥接掩盖。
@@ -289,7 +218,7 @@ app/src/main/java/com/dexvm/host/
   ——网络、蓝牙、canvas 这类由宿主提供实现的能力面，经 lib 窄 facade 的 `native`
   声明 + C++ 侧调宿主完成。能力清单之外的一切（值类型、异常、集合、框架/UI 类）
   一律走 lib：不新增桥接类、不为普通对象建宿主 handle、不合成宿主对象。
-- 每个新增能力 facade **MUST** 在 §16.1 的记录里点名它属于哪一项能力；说不出能力
+- 每个新增能力 facade **MUST** 在 的记录里点名它属于哪一项能力；说不出能力
   归属的实现属于普通类，按上一条补 lib。
 - **UI/框架前缀禁止回落**：`android.view/**`、`android.widget/**`、
   `androidx/**` 等参与 View 继承链的类不得按类替换为宿主实现（跨世界继承会在
@@ -367,7 +296,6 @@ Android-facing seam 继续留在 `runtime-lib/src/main/java/android/...`：
 
 ```text
 android.view.VmViewHost
-android.view.VmHostView
 android.content.VmContext
 android.content.res.VmResources
 ```
@@ -497,8 +425,8 @@ Guest View（自绘）
     -> 宿主 Canvas / Skia
 ```
 
-原 `VmHostView.bind(View)` → `HostUiBridge.createView(className)` 的宿主 View
-代理路径已随 REV-1.10 删除。需要真实表面时只走既有 surface 通道
+原“按节点建宿主 View 对象”的代理路径已删除（`createView` 无调用点）。需要真实
+表面时只走既有 surface 通道
 （`SurfaceView` / `TextureView` / `VideoView`），不再创建宿主 View 对象。
 
 Host seam 锁定规则：
@@ -675,24 +603,18 @@ native side table 持有 Guest 对象引用时，必须满足以下之一：
     -> GuestSceneView
     -> generic Canvas rendering
 
-需要真实平台能力的 proxy node
-    -> VmHostView
-    -> opaque host handle
-    -> HostUiBridge
-    -> real Android View
+需要真实平台能力的 proxy node：该路径已删除（不再创建宿主 View 对象），
+真实表面只走 SurfaceView / TextureView / VideoView 通道
 ```
 
-> 命名说明：`VmViewHost` / `VmHostView` 是 §1.1 的显式例外——两者都是真实
-> 宿主 View / 窗口对象的代理，并已列入 C13 删除范围，不参与 `Vm*` 去 Host
-> 改名。
+> 命名说明：`VmViewHost` 是 §1.1 的显式例外——真实宿主 View / 窗口对象的代理，
+> 已列入 C13 删除范围，不参与 `Vm*` 去 Host 改名。
 
-### 9.1 `View.java`（REV-1.12：owner 交还宿主反射）
+### 9.1 `View.java`
 
 原锁定内容（保留为历史口径）：`View.java` 持有 visibility/enabled/selected/activated、
 layout/measure 状态与 params、listener 分发、背景与无障碍属性、measure/layout/
-invalidate 的 Java 组合逻辑。
-
-REV-1.12 起改为：
+invalidate 的 Java 组合逻辑。 起改为：
 
 - `android.view.View` / `ViewGroup` / `android.widget.LinearLayout` / `FrameLayout`
   **不再由 runtime DEX 持有**，按 §4.4 走宿主反射（`BridgeClassResolver`），
@@ -704,7 +626,7 @@ REV-1.12 起改为：
 
 ### 9.2 `VmViewHost`（已无调用点）
 
-`View.java` 的 37 处调用已全部迁出（REV-1.11），该 facade 只剩类定义与 C++ 绑定，
+`View.java` 的 37 处调用已全部迁出，该 facade 只剩类定义与 C++ 绑定，
 进入待删除状态。能力去向：
 
 ```text
@@ -724,13 +646,10 @@ REV-1.12 起改为：
 - **MUST NOT** 在 facade 或 C++ 中解析 View 的 Java 字段；
 - 场景导出 **MUST** 调 guest getter（§9.6 的渲染 seam 白名单）。
 
-### 9.3 `VmHostView`（已删除）
+### 9.3 宿主 View 代理面（已取消）
 
-真实宿主 View proxy seam 已删除（REV-1.10）：`android.view.VmHostView` 的
-`bind` / `setText` / `getText` / `release` 四个 native 在生产路径**从未被调用**，
-ops 槽只作为绑定表地址存在。删除后自绘场景不再创建宿主 View 对象。
-
-防复活约束：
+宿主 View 代理 seam 已整体取消：自绘场景不再创建宿主 View 对象，也不再存在
+"按节点建宿主 View" 的路径。防复活约束：
 
 - **MUST NOT** 在 VM 中把反射的 `android.view.View` 当作 View 树根节点；
 - **MUST NOT** 在 C++ 中保存或解析 SDK 对象字段；
@@ -745,15 +664,13 @@ ops 槽只作为绑定表地址存在。删除后自绘场景不再创建宿主 
 - `VmViewHost` 由 runtime DEX Java owner 提供，native 方法由
   `BindVmViewHostMethods` 在 LinkClass 后绑定；
 - C++ 不再 `MakeClass("Landroid/view/VmViewHost;")`；
-- `VmHostView` 由 runtime DEX Java owner 提供，native 方法由
-  `BindVmHostViewMethods` 绑定；
 - Context/Resources 能力落到 `VmContext` / `VmResources`（§9.5）；
 - host 操作只在 `JNI_OnLoad` 安装 `HostUiBridge` backend 后可用；
-- host-view 诊断不再注册测试专用同名 facade。
+- 不再为测试单独注册同名 facade。
 
 已定方向（D2，C13 执行）：两个 View facade 整体删除——测量/绘制/触摸/视图
 状态/背景/无障碍回 Guest Java 自绘，窗口类能力进 `VmContext`；
-`g_guest_host_views` 及 4 处引用一并删除。执行时按 §16.1 的 HOST-1 记录落地。
+`g_guest_host_views` 及 4 处引用一并删除。执行时按 的 HOST-1 记录落地。
 
 目标状态：
 
@@ -957,12 +874,12 @@ Host -> Guest callback 必须：
 | VMH-007 | 禁止 Java/C++ 双 owner | LOCKED |
 | VMH-008 | bootstrap 根类型是唯一 `MakeClass` 例外 | LOCKED |
 | VMH-009 | 未支持能力显式失败 | LOCKED |
-| VMH-010 | HostView 生产与诊断共用同一 facade | LOCKED |
+| VMH-010 | HostView 生产与测试共用同一 facade | LOCKED |
 | VMH-011 | VM internal facade 与 Android Guest Java 统一位于 `src/main/java` | LOCKED |
 | VMH-012 | 非并发普通 JDK/SDK 数据类可按需由宿主反射加载 | LOCKED |
 | VMH-013 | `java/**` 仅由 `compileGuestJavaCore + --patch-module` 编译，不建立 java-base 源码层 | LOCKED |
 | VMH-014 | JUC/AQS/锁/同步器/队列/原子类由 VM 解释执行，禁止宿主方法承接 | LOCKED |
-| VMH-015 | facade 命名按能力来源：VM 提供与混合能力用 `Vm*`，纯宿主能力用 `VmHost*`；`VmViewHost`/`VmHostView` 为待删例外 | LOCKED |
+| VMH-015 | facade 命名按能力来源：VM 提供与混合能力用 `Vm*`，纯宿主能力用 `VmHost*`；`VmViewHost` 为待删例外 | LOCKED |
 | VMH-016 | 视图 facade 收敛到 guest 自绘 + `VmContext`，两个 View facade 删除（D2，C13 执行） | LOCKED（待执行） |
 | VMH-017 | `android.graphics.Canvas` owner 归 runtime DEX，HOST 后端经窄 facade `VmCanvas`，另设 HEADLESS 虚拟画布；`MakeCanvasClass` 原子删除 | LOCKED（待执行） |
 | VMH-018 | 渲染 seam 只传绘制输入（几何/外观/内容/脏区），不传 View 语义状态；宿主只画不判断 | LOCKED |
@@ -998,12 +915,12 @@ Host -> Guest callback 必须：
   源码目录、`android-java-base.jar` 或第二套 Java owner；
 - `java.io.File` 不再声明私有 native；公开路径/过滤/结果形态留在 File，
   文件系统 seam 统一收敛到 `java.io.VmFile`；
-- `View.java` 的 37 处 `VmViewHost.` 调用已全部迁出（REV-1.11）：状态回 guest
+- `View.java` 的 37 处 `VmViewHost.` 调用已全部迁出：状态回 guest
   字段、窗口/遍历/调度进 `VmContext`、场景导出改调 guest getter；`VmViewHost`
-  已无调用点，待删；宿主 View proxy `VmHostView` 已于 REV-1.10 删除；
+  已无调用点，待删；
 - C++ `VmViewHost`/测试专用窄类注册已删除；
 - facade 命名已按 §1.1 去 Host：`VmContext`、`VmResources`、`VmIdentity`、
-  `VmServices`、`VmClassLoader`、`VmViewRegistry`、`VmWindowInsets`、
+  `VmServices`、`VmClassLoader`、`VmWindowInsets`、
   `VmFonts`、`VmSkiaPath`、`VmSensors`、`VmNotifications`、`VmActivity`、
   `VmToast`，以及执行机门面 `VmThread`、`VmMonitor`、`VmPark`、`VmFile`；
   对应 C++ 描述符、intrinsic 名与 manifest 同步；
@@ -1024,192 +941,3 @@ Host -> Guest callback 必须：
   （C3/C4 债务）。
 
 未完成项是待修复债务，不改变本文锁定方向。
-
-## 16. 修订规则
-
-任何架构变更必须以独立修订记录提交，至少包含：
-
-- 要改变的 LOCKED 决策；
-- 无法在当前架构下实现的证据；
-- Java/VM/Host 新 owner；
-- handle、GC、JNI、线程和异常影响；
-- 迁移与回滚策略；
-- 双 ABI 和 DEX binding 验收结果。
-
-没有上述记录时，实现 **MUST** 回到本文定义的形式。
-
-### 16.1 修订记录
-
-#### REV-1.14 — 桥接只留给能力面，类一律 lib（2026-12-12）
-
-- 要改变的 LOCKED 决策：§3「类供给口径（REV-1.13）」里的「反射借用宿主实现是体积
-  补充」与「只有 lib 自身报错才动 lib」两条，改为：桥接只允许用于**能力面**（网络、
-  蓝牙、canvas 等经传入 Context 进入 VM 上下文的能力），其它类一律 lib。
-- 无法维持当前口径的证据：`core/class_linker.cc:501-507` 的宿主回落分支按
-  `Ljava/`/`Ljavax/`/`Landroid/` 前缀放行任意类名，等于把「桥接」当成通用类供给。
-  实测 `java.lang.Integer` 因此成为桥接类，`((Number) x).intValue()` 落到 lib
-  `java.lang.Number` 的抽象声明并抛
-  `Ljava/lang/AbstractMethodError;: Ljava/lang/Number;.intValue()I`（12-12 17:51:56
-  设备日志，`String.format` 链路）；把 `Integer`/`Long` 落进 lib 后同一路径通过
-  （`activity.create`/`activity.attach` ok）。同批 `java.util.Formatter` 也只能借到
-  宿主类，guest 实例无 handle 而失败（`no host object handle for
-  java.util.Formatter.format`），补 lib 实现后通过。
-- 新口径：
-  - 类 owner 只有 lib（`runtime-lib/src/main/java/**` 的 guest 字节码）。
-  - 允许的桥接 = 能力通道，能力清单是网络、蓝牙、canvas（含由其派生的宿主绘制/提交
-    面）；实现形态是 lib 窄 facade 声明 `native` + C++ 侧调宿主，不得为承载这些能力
-    而合成 guest 类。
-  - 能力清单之外不得新增桥接类、不得为普通对象建宿主 handle、不得合成宿主对象（与
-    此前否决的「宿主 Context 冒名 guest Context」「凭空合成构造器」同类）。
-- handle / GC / JNI / 线程 / 异常影响：普通对象不再持有宿主 handle，GC 只见 guest
-  堆；能力调用的宿主侧句柄仍是 opaque `long`，不得暴露 jobject；能力调用异常仍在
-  guest 侧显式抛，不静默吞。
-- 迁移与回滚：新 lib 类为新增文件，回滚即删除；被删的桥接合成分支按 git 反向；能力
-  facade 不回滚。
-- 验收：`:app:assembleDebug` 输出 `BUILD SUCCESSFUL`（arm64-v8a + x86_64）；
-  `git grep` 确认普通类不再经 `HostBridgeResolveClass` 的类合成分支；值类型/异常/集合
-  在 lib 有同名实现（`Integer`/`Long`/`NumberFormatException`/`Formatter` 已在 lib）。
-
-#### REV-1.13 — 类供给口径：lib 是全量目标，反射是体积补充（2026-12-12）
-
-- 要改变的 LOCKED 决策：§3「职责约束」里「普通 JDK/Android SDK 类 MUST 通过宿主
-  反射加载」的绝对口径，改为分层口径（lib 目标 owner + 反射体积补充 + lib 报错才动
-  lib）；§1.3 的反射桥语义保留。
-- 无法维持"全量 lib"的证据：曾把类解析的宿主回落整条删除后，设备在
-  `frameworkState` 即失败，缺 `android.app.Instrumentation`、
-  `java.lang.Comparable`、`java.util.ArrayList` 等；补齐这批后又在
-  `application.attachBaseContext` 缺 `android.util.Log`。逐个补进 lib 后相位推进到
-  `provider[0].attachInfo`/application.onCreate，证明"全量 android.jar 入 lib"在
-  体积上不可达，只能按需收纳 + 反射补足。
-- 新 owner 口径：
-  1. lib 是类 owner 的目标形态；只有 §3 允许的最小闭包入 lib。
-  2. 其余 JDK/Android SDK 类默认经 `BridgeClassResolver` 反射借用宿主实现
-     （host-backed class/handle），不新增同名 lib 副本（§1 第 7 条）。
-  3. 仅当 lib 自身的类加载/链接报错时才动 lib（新增或修正实现）；不得用反射
-     掩盖 lib 缺类。
-  4. `android.view|widget|androidx` 等参与 View 继承链的前缀禁止回落宿主；
-     类解析的例外当前收窄为 `Ljava/`、`Ljavax/`（`core/class_linker.cc`）。
-  5. VM 所有流程一律按 AOSP 语义执行；类由谁供给不改变流程顺序与语义。
-- handle / GC / JNI / 线程 / 异常影响：借用类仍是 host object handle，JNI 面、
-  carrier attach 语义、异常传播不变；lib 内的平台能力仍走窄缝
-  （`android.util.VmHostLog.println` → `__android_log_print`）。
-- 迁移与回滚：`core/class_linker.cc` 的回落点从前缀收紧；`android.util.Log` 改为
-  lib + `VmHostLog` 窄缝并从 `builtin_classes.def` 移除；回滚按 git 反向操作，
-  恢复前缀判断与对应 C++ 建类块。
-- 验收：`:app:assembleDebug` 通过（arm64-v8a + x86_64）；设备相位
-  `frameworkState` / `application.create` / `application.attachBaseContext` /
-  `provider[0].create|attachInfo|onCreate` / `application.onCreate` 全部 ok；
-  `activity.create` 现停在 `androidx.fragment.app.FragmentLayoutInflaterFactory`
-  （该类在 guest `classes.dex` 有 class_def，属类供给链问题，不是缺包）。
-
-#### REV-1.6 — facade 命名按能力来源（2026-12-12）
-
-- 要改变的 LOCKED 决策：§1 第 2 条（`Vm*Host` 命名）、§2 分层图门面行、
-  §3 代码落位、§9 两个 View facade 的定位（新增强制例外说明）、§14 新增
-  VMH-015 / VMH-016。
-- 无法维持的证据：
-  - 13 个门面的能力实际来自 VM（APK 由 VM 解析、身份/服务/类加载器由 VM
-    装配），类名里的 `Host` 与实现相反；
-  - C++ 注释早已用新名（`core/framework_api/os.h:19` 写
-    `android.graphics.VmFonts`、`core/framework_sensor.cc:4` 写
-    `android.hardware.VmSensors`、`core/framework_api/misc.h:128` 写
-    `android.app.VmNotifications`），命名已漂移；
-  - `VmHostWindowInsets` 与 `VmWindowInsets` 六个 native 完全相同，只有旧名
-    被 `builtins.cc:493-499` 绑定，`target-app` 探针用新名——同一能力两个
-    owner，违反 §1 第 7 条。
-- 新 owner：§1.1 所列 13 个 `Vm*` 门面。`VmViewHost` / `VmHostView` 保留原
-  名，C13 删除。
-- handle / GC / JNI / 线程 / 异常影响：只改名——handle 与 opaque 契约不变，
-  JNI 调用面不变，carrier attach 语义不变（附录 I），未实现语义仍显式抛
-  （§1 第 10 条）。
-- 迁移与回滚：`git mv` 保留历史；描述符 / intrinsic / `builtin_classes.def`
-  在同一次改动内改完，避免中途出现同 descriptor 双 owner。
-  `VmHostWindowInsets` 的绑定迁到 `VmWindowInsets` 后删除旧类。回滚按 git
-  反向操作，两步互不影响。
-- 验收：`:app:assembleDebug` 通过（arm64-v8a + x86_64）；`git grep VmHost`
-  只剩两个 View facade 与宿主日志 tag；DEX native 数与绑定表数一致；设备
-  冷启动复验待 inflate 的 `HostClassResolver` abort 修复后进行。
-
-#### REV-1.7 — 执行机门面去 Host，宿主命名细分（2026-12-12）
-
-- 要改变的 LOCKED 决策：§3 门面落位（`java/lang`）、§10.1–§10.3 的门面名、
-  §1.1 命名口径（新增「纯宿主 MAY 用 `VmHost*`」与「混合能力按来源分组」）、
-  §15 快照。
-- 无法维持的证据：`VmThread`/`VmMonitor`/`VmPark` 的语义全部由 VM 执行机
-  承担（GuestTask、Carrier、monitor owner、park/wake），类名里的 `Host` 与
-  实现相反；`VmFile` 只是 VM 侧文件操作面（路径/过滤/结果形态在 `File.java`），
-  数据落宿主 VFS，不属于「纯宿主」这一档；线程 seam 计数仍是 `VmThread=16`、
-  `VmMonitor=6`、`VmPark=2`，改名不动绑定数。
-- 新 owner：`java.lang.VmThread`、`java.lang.VmMonitor`、
-  `java.util.concurrent.locks.VmPark`、`java.io.VmFile`；描述符分别为
-  `Ljava/lang/VmThread;`、`Ljava/lang/VmMonitor;`、
-  `Ljava/util/concurrent/locks/VmPark;`、`Ljava/io/VmFile;`。
-- handle / GC / JNI / 线程 / 异常影响：只改名——opaque handle 契约不变，
-  JNI 调用面不变，carrier attach 语义不变（附录 I），异常仍显式抛（§1 第 10 条）。
-- 迁移与回滚：`git mv` 保留历史；`builtins.cc` 的 kKnown 描述符、
-  `builtin_classes.def`、`tools/runtime_primitives_tests.sh`、
-  `tests/thread_wait-src/twtest/FileHostProbe.java` 同一次改完。回滚按 git 反向。
-- 验收：`:app:assembleDebug` 通过（arm64-v8a + x86_64）；`git grep` 四个旧名
-  残留为 0；DEX native 数与绑定表数一致。
-
-#### REV-1.9 — 渲染后端与 Canvas 归属（2026-12-12）
-
-- 要改变的 LOCKED 决策：§1 第 1 条在 `android.graphics.Canvas` 上的落地、§2 分层
-  图的渲染后端行、新增 §9.6、§14 新增 VMH-017 / VMH-018、§15 快照。
-- 无法维持的证据：`android/graphics/Canvas` 由 C++ `MakeCanvasClass`
-  （`framework/render.cc:2655`，注册于 `:2818`/`:3030`/`:3037`）创建，含约 47 条
-  intrinsic，对象只有 `long mNativePtr` 一个字段——公开 API 的 owner 在 C++，
-  违反 §1 第 1 条；guest 侧另有 20 处 Canvas 调用（`View` 9、`ViewGroup` 3、
-  `Drawable` 2、`ColorDrawable` 2、`Path` 2、`ViewOverlay` 2、`Bitmap`/`Region`/
-  `Paint` 各 1），全部落在 C++ 壳上；渲染导出把 View 语义状态递给宿主
-  （`ui_bridge_protocol.cc:1553-1566` 的 `kPropEnabled`/`kPropSelected`/
-  `kPropActivated`/`kPropFitsSystemWindows` 等，`:1292` 的 `kPropRotation`），
-  让宿主代替 VM 判断画什么，违反 §9.6 的「只画不判断」。
-- 新 owner：runtime-lib `android.graphics.Canvas`（matrix 栈、clip、saveCount、
-  宽高、目标 Bitmap）与窄 facade `android.graphics.VmCanvas`（HOST 后端 native）。
-  HEADLESS 为 VM 内虚拟画布，零 JNI。
-- handle / GC / JNI / 线程 / 异常影响：HOST 后端的宿主 Canvas 句柄仍是 opaque
-  `long`，不得暴露 jobject；HEADLESS 路径不建立任何 JNI 引用；异常在 guest 侧
-  显式抛（§1 第 10 条）；carrier attach 语义不变（附录 I）。
-- 迁移与回滚：新增 guest `Canvas.java` 与删除 `MakeCanvasClass` 及其注册点必须
-  在同一次改动内完成，不留同 descriptor 双 owner 的中间态；回滚按 git 反向操作。
-  无头后端语义定案前不落地 `HEADLESS` 实现。
-- 验收：`:app:assembleDebug` 通过（arm64-v8a + x86_64）；`Landroid/graphics/
-  Canvas;` 只由 runtime DEX 持有、C++ 无同名 `MakeClass`；HOST 路径设备跑到
-  `first frame ready`；HEADLESS 语义定案并实现后再补该项验收。
-
-#### REV-1.10 — 删除宿主 View proxy `VmHostView`（2026-12-12）
-
-- 要改变的 LOCKED 决策：§9.3（`VmHostView` 定位）、§1.1 例外清单、§4.5 host
-  seam 路径、§3 代码落位、§15 快照。
-- 无法维持的证据：`android.view.VmHostView` 的 `bind`/`setText`/`getText`/
-  `release` 四个 native 在 guest 侧**零调用点**（`VmHostView.` 只出现在文档）；
-  `g_vm_host_view_ops` 的四个槽仅作为 `BindVmHostViewMethods` 的绑定表地址，
-  全仓没有任何调用点，宿主 View proxy 已是纯死代码。
-- 新 owner：无。能力回归自绘管线；宿主 View 对象不再创建，需要真实表面时只走
-  `SurfaceView`/`TextureView`/`VideoView` 既有 surface 通道。
-- handle / GC / JNI / 线程 / 异常影响：删除 `VmHostViewRelease` 后，View 条目
-  不再经此路径写入 `g_guest_host_views`/`g_host_handle_guest_objects`；JNI 面
-  缩小（少 4 个 intrinsic + 1 个安装点）；carrier attach 语义不变（附录 I）。
-- 迁移与回滚：一次改动删除 Java 类、`builtins.cc` 绑定分支、
-  `host_view_seams.h` 的 ops 结构与声明、`BindVmHostViewMethods`、4 个实现、
-  `JNI_OnLoad` 的安装点与探针字样；回滚按 git 反向。
-- 验收：`:app:assembleDebug` 通过（arm64-v8a + x86_64）；代码中 `VmHostView`
-  引用为 0；设备启动探针输出 `view facade removed (guest self-draw)`，会话跑到
-  `session: live (first frame ready)`，无 abort。
-
-#### REV-1.12 — View 树 owner 交还宿主反射（2026-12-12）
-
-- 要改变的 LOCKED 决策：§9.1（`View.java` 持有状态）、§9.6 的 L1 前提、§14 VMH-016
-  （D2 guest 自绘）；用户明确选择推翻。
-- 无法维持的证据：本轮实测表明 `View` 是 2735 行的状态机与控件树根
-  （`ViewGroup extends View`、`LinearLayout`/`FrameLayout extends ViewGroup`），
-  与「宿主反射」路线不可并存；选择反射即必须让出 owner。
-- 新 owner：宿主 ART 的 `android.view.View` 等类（§4.4 反射路径，host object
-  handle）。runtime DEX 不再提供这四个类。
-- handle / GC / JNI / 线程 / 异常影响：节点变为 host object handle；场景导出由
-  「读 guest getter」改为「经 `HostObjectBridge` 读宿主对象」，JNI 面扩大；
-  carrier attach 语义不变（附录 I）；异常按 §8.1 映射。
-- 迁移与回滚：删除四个类源码（git 保留历史）；回滚即恢复源码。
-- 验收：`:app:assembleDebug` 通过；设备 `launch_app` 行为按实测记录归档；
-  若 UI 退化，本记录即为回滚依据。

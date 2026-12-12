@@ -39,9 +39,6 @@ struct DexCache {
 
 class ClassLinker {
  public:
-  using BridgeClassResolver =
-      VClass* (*)(ClassLinker*, VMState*, const std::string&);
-
   ClassLinker(mem::Heap* heap, InternTable* intern);
 
   // M1 兼容入口：boot（runtime-libs + 内置类）与 app（默认 loader）DexFile
@@ -51,6 +48,9 @@ class ClassLinker {
   // visible to Guest class lookup.
   void AddClassOverlayDexFile(dex::DexFile* dex,
                               std::vector<std::string> descriptor_prefixes);
+  // 借用类构造入口：从已 dump 的元数据表构造 VClass（不再执行期调宿主）。
+  using BridgeClassResolver =
+      VClass* (*)(ClassLinker*, VMState*, const std::string&);
   void SetBridgeClassResolver(BridgeClassResolver resolver) {
     bridge_class_resolver_ = resolver;
   }

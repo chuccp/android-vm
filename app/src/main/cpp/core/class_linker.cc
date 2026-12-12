@@ -479,13 +479,39 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   if (loaders_.boot() != nullptr) {
     if (VClass* k = FindClassInLoaderChain(loaders_.boot(), desc)) return k;
   }
-  if (loader == nullptr) {
-    // M1 兼容：null loader = boot→app 两级（FindClass(desc) 等价 boot loader 查询）
-    if (VClass* k = FindClassInLoaderChain(loaders_.default_app(), desc)) return k;
-  } else {
-    classpath::LoaderState* st = loaders_.Lookup(loader);
-    if (st != nullptr) {
-      if (VClass* k = FindClassInLoaderChain(st, desc)) return k;
+  // 3.5 借用类：只从启动期 dump 的元数据表构造（不执行期调宿主 JNI）。
+  if (bridge_class_resolver_ != nullptr &&
+      (desc.rfind("Ljava/", 0) == 0 || desc.rfind("Ljavax/", 0) == 0 ||
+       desc.rfind("Landroid/", 0) == 0)) {
+    if (VClass* bridged = bridge_class_resolver_(this, state, desc)) {
+      return bridged;
+    }
+    if (state != nullptr && state->HasPendingException()) return nullptr;
+  }
+  // 顺序：boot -> Java loadClass 回落 -> app dex（调用方指定次序）。
+  // 回落失败（ClassNotFoundException 等）不终止查找：清掉挂起异常后继续查
+  // app dex —— guest 自己的类只存在于 app 的 6 个 dex 里，若在回落处直接返回
+  // 失败，com.* / androidx.* 将永远解析不到。
+  if (loader != nullptr) {
+    // 4a. Java loadClass 回落（docs 12 章 22.1）
+    if (VClass* k = FindClassViaJavaLoadClass(state, loader, desc)) return k;
+    if (state != nullptr && state->HasPendingException()) state->ClearException();
+  }
+  // 4b. app dex：最后一级，且只查该 loader 自身列表。
+  // 这里不能再走 FindClassInLoaderChain —— 它内部 FindInChain 会先递归
+  // parent(boot) 再查自身，等于 boot 被查第二遍、app 被夹在中间。app 的定位
+  // 是"回落之后的最后一级"，必须是一条干净的尾段。
+  classpath::LoaderState* app_state =
+      loader == nullptr ? loaders_.default_app() : loaders_.Lookup(loader);
+  if (app_state != nullptr) {
+    dex::DexFile* app_dex = nullptr;
+    const int app_idx = loaders_.FindClassDef(app_state, desc, &app_dex);
+    if (app_idx >= 0 && app_dex != nullptr) {
+      if (VClass* k = DefineClassImpl(state, app_dex, static_cast<uint32_t>(app_idx),
+                                      app_state->loader_object)) {
+        return k;
+      }
+      if (state != nullptr && state->HasPendingException()) return nullptr;
     }
   }
   // 类供给的边界（Android 语义 + 体积折中）：
@@ -499,14 +525,14 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   // 实现借用：lib 不整包搬 android.jar/JDK，放不下的类借宿主实现。
   // 覆盖 java.* / javax.* / android.*（含 android.view.*，这是 REV-1.12 的形态：
   // View 树 owner = 宿主反射）。借的是实现，流程语义仍按 AOSP。
-  if (bridge_class_resolver_ != nullptr &&
-      (desc.rfind("Ljava/", 0) == 0 || desc.rfind("Ljavax/", 0) == 0 ||
-       desc.rfind("Landroid/", 0) == 0)) {
-    if (VClass* bridged = bridge_class_resolver_(this, state, desc)) {
-      return bridged;
-    }
-    if (state != nullptr && state->HasPendingException()) return nullptr;
-  }
+  // 按类回落借用宿主实现已移除：类供给只来自 lib / 内建 / boot+app dex 链 /
+  // 显式 class overlay。Android 里类供给由单一 ClassLoader 链完成，父类缺失即
+  // NoClassDefFoundError；按名换成宿主实现会造出跨世界继承链
+  // （androidx.DrawerLayout(guest) extends android.view.ViewGroup(host)），在
+  // super.<init> 处炸成 InstantiationException，且宿主 JNI 在 guest fiber 栈上
+  // 不可用（借用一律 host JavaVM unavailable）。
+  // 能力面（网络/蓝牙/画布等）如需宿主实现，由该能力自己的 seam 显式调用
+  // HostBridgeResolveClass（SetBridgeClassResolver 注册的入口），不经过 FindClass。
   if (loader != nullptr) {
     // 4. Java loadClass 回落（docs 12 章 22.1）
     if (VClass* k = FindClassViaJavaLoadClass(state, loader, desc)) return k;

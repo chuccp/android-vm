@@ -24,7 +24,7 @@ import com.dexvm.host.runtime.BridgeBoot;
 import com.dexvm.host.diagnostics.DiagnosticsRunner;
 import com.dexvm.host.diagnostics.HostDiagnosticsController;
 import com.dexvm.host.mcp.McpServerService;
-import com.dexvm.host.platform.HostUiBridge;
+import com.dexvm.host.platform.HostObjectBridge;
 import com.dexvm.host.platform.NotificationBridge;
 import com.dexvm.host.platform.PopupMenuBridge;
 import com.dexvm.host.platform.SensorBridge;
@@ -140,7 +140,7 @@ public class MainActivity extends Activity {
                         MainActivity.this.finishRun(label, report);
                     }
                 });
-        HostUiBridge.install(this);
+        HostObjectBridge.install(this);
         HostApplication.from(this).startHostWorkers();
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         buildUi();
@@ -456,10 +456,6 @@ public class MainActivity extends Activity {
             ToastBridge.start(this);
         } catch (Throwable ignored) {
         }
-        try {
-            HostUiBridge.start();
-        } catch (Throwable ignored) {
-        }
         // 宿主弹层桥：guest PopupMenu.show() -> 宿主真 PopupMenu（锚点按
         // guest mId 解析到物化视图；点击/关闭经 nativeDispatchPopupEvent 回灌）。
         try {
@@ -513,15 +509,10 @@ public class MainActivity extends Activity {
             int processId = 0;
             try {
                 TlsBridge.start();  // 幂等（桥接线程异常退出时兜底重启）
-                com.dexvm.host.platform.HostUiBridge.warmUp();
+                com.dexvm.host.platform.HostObjectBridge.warmUp();
                 HostServiceSnapshot.push(this);
                 String runtimeDex = BridgeBoot.resolve(this);
                 Log.i(TAG_OPEN, "boot dex=" + runtimeDex);
-                if ((getApplicationInfo().flags
-                        & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-                    Log.i(TAG_OPEN,
-                            NativeBridge.nativeInspectBridgeDemand(apkPath, runtimeDex));
-                }
                 processId = NativeBridge.nativeCreateAppProcess(
                         MainActivity.this, runtimeDex, apkPath);
                 if (processId <= 0) throw new IllegalStateException("无法创建 VM 应用进程");

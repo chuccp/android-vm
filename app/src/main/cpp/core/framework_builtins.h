@@ -45,8 +45,6 @@ void SyncHostGravity(VObject* view, int32_t gravity);
 void SyncHostPadding(VObject* view, int32_t left, int32_t top, int32_t right,
                      int32_t bottom);
 std::string ResolveHostXmlViewTag(const std::string& tag);
-Value HostViewRegistryFind(VMState& state, VObject* self,
-                           const Value* args, size_t n, bool* ok);
 Value VmViewHostDispatchTouchEvent(VMState& state, VObject* self,
                                    const Value* args, size_t n, bool* ok);
 Value VmViewHostDispatchKeyEvent(VMState& state, VObject* self,

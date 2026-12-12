@@ -86,9 +86,7 @@ public class Activity extends ContextThemeWrapper {
     }
 
     public View findViewById(int id) {
-        View found = findById(mContentView, id);
-        return found != null ? found
-                : android.view.VmViewRegistry.findView(id);
+        return findById(mContentView, id);
     }
 
     private static View findById(View root, int id) {

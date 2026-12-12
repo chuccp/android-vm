@@ -4107,14 +4107,6 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
         });
   }
 
-  VClass* vm_view_registry = MakeClass(
-      linker, &all, "Landroid/view/VmViewRegistry;", object, 0,
-      pub_final);
-  if (vm_view_registry != nullptr) {
-    AddIntrinsicMethod(vm_view_registry, "findView", {"I"},
-                       "Landroid/view/View;", stat, HostViewRegistryFind);
-  }
-
   for (VClass* klass : all) {
     klass->klass = class_class;
     linker->RegisterBuiltinClass(klass);

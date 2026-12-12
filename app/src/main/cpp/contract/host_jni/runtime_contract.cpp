@@ -61,6 +61,7 @@
 #include "core/class_linker.h"
 #include "core/framework_api/misc.h"
 #include "core/framework_api/resource_args.h"
+#include "core/framework_api/resources.h"
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/gc.h"
@@ -245,7 +246,12 @@ struct HostJavaEnv {
   }
 
   ~HostJavaEnv() {
-    if (attached && vm != nullptr) vm->functions->DetachCurrentThread(vm);
+    // 不 Detach：AOSP 语义里线程 attach 后随线程生命周期存在，不会按调用栈弹出。
+    // 这里曾按作用域 detach，ART 随即释放该线程的 logger/TLS；之后同一线程再打
+    // 日志就崩在 __android_log_logd_logger（tombstone: liblog -> libbase
+    // SplitByLogdChunks -> art::InitLogging::LogdLoggerLocked）。线程是 VM carrier，
+    // 由会话生命周期回收，保持 attach 即可。
+    (void)attached;
   }
 };
 
@@ -253,6 +259,29 @@ struct HostJavaEnv {
 // （例如 Looper 泵点回调 -> 类解析），宿主 Java 下行调用时 CheckJNI 会拿
 // 当前 transition frame 校验我们造的 jstring。显式 PushLocalFrame 给这些
 // 引用一个 ART 认可的帧，避免 "invalid JNI transition frame reference"。
+// 宿主类解析重入护栏（进程级单飞）：宿主 describeScannedClasses/describeClassMethods
+// 解析类时会经 VMClassLoader 回调我们的 FindClass，再进桥接解析元数据，形成
+// describe -> loadClass -> FindClass -> describe 的无限递归（crash 里同址数百帧）。
+// 关键是这个调用会被 RunOnHostThread 投递到宿主线程执行，thread_local 标志在嵌套
+// 上下文里各自独立、拦不住，所以必须用进程级 in-flight 标志：同一时刻只放一个
+// describe 进来，其余直接按“宿主不可用”失败返回，调用方回落 VM 侧默认语义。
+std::atomic<int> g_host_class_describe_in_flight{0};
+
+struct ScopedHostClassDescribe {
+  bool entered = false;
+  ScopedHostClassDescribe() {
+    int expected = 0;
+    if (g_host_class_describe_in_flight.compare_exchange_strong(expected, 1)) {
+      entered = true;
+    }
+  }
+  ~ScopedHostClassDescribe() {
+    if (entered) g_host_class_describe_in_flight.store(0);
+  }
+  ScopedHostClassDescribe(const ScopedHostClassDescribe&) = delete;
+  ScopedHostClassDescribe& operator=(const ScopedHostClassDescribe&) = delete;
+};
+
 struct HostLocalFrameScope {
   JNIEnv* env = nullptr;
   bool pushed = false;
@@ -405,6 +434,11 @@ void HostInstallBorrowClassLoader(JNIEnv* env, jobject host_context) {
 
 bool HostDescribeScannedClassesOnHostThread(const std::string& class_names,
                                            std::string* report, std::string* error) {
+  ScopedHostClassDescribe describe_scope;
+  if (!describe_scope.entered) {
+    *error = "reentrant host class describe skipped";
+    return false;
+  }
   HostJavaEnv host;
   if (!host.Open()) {
     *error = "host JavaVM unavailable";
@@ -460,6 +494,11 @@ bool HostDescribeScannedClassesOnHostThread(const std::string& class_names,
 bool HostClassResolverStringCallOnHostThread(const char* method_name,
                                             const std::string& input,
                                             std::string* out, std::string* error) {
+  ScopedHostClassDescribe describe_scope;
+  if (!describe_scope.entered) {
+    *error = "reentrant host class describe skipped";
+    return false;
+  }
   HostJavaEnv host;
   if (!host.Open()) {
     *error = "host JavaVM unavailable";
@@ -1029,19 +1068,13 @@ void* HostThreadEntry(void* raw) {
   return nullptr;
 }
 
-bool RunOnHostThread(std::function<bool()> fn) {
-  HostThreadTask task{std::move(fn), false};
-  pthread_attr_t attributes;
-  if (pthread_attr_init(&attributes) != 0) return false;
-  pthread_attr_setstacksize(&attributes, 16u * 1024u * 1024u);
-  pthread_t thread;
-  const int created =
-      pthread_create(&thread, &attributes, HostThreadEntry, &task);
-  pthread_attr_destroy(&attributes);
-  if (created != 0) return false;
-  pthread_join(thread, nullptr);
-  return task.result;
-}
+// AOSP 语义：类解析/反射发生在调用线程上，不另开线程投递。
+// 曾用 pthread 另起 16MB 栈线程执行宿主 JNI（绕 CheckJNI 的 transition frame
+// 校验），结果是：describe → 宿主流加载类 → 回调 VMClassLoader → 再次 describe，
+// 且每次投递都在新线程上下文里，线程局部护栏失效，最终同址数百帧栈溢出。
+// 现在统一在当前线程执行；当前线程是 guest fiber 栈时由 HostJavaEnv::Open()
+// 的 stack-bounds 护栏判定失败并回落 VM 默认语义。
+bool RunOnHostThread(std::function<bool()> fn) { return fn(); }
 
 // 类解析统一走独立 attach 线程：guest carrier 线程正处在 guest JNI transition
 // frame 里，直接在该线程上让 ART 加载类，CheckJNI 会拿失效的 transition frame
@@ -2158,6 +2191,20 @@ dexvm::runtime::Value HostBridgeMethodDefault(
     dexvm::runtime::VMState& state, dexvm::runtime::VMethod* method,
     dexvm::runtime::VObject* self, const dexvm::runtime::Value* args, size_t n,
     bool* ok) {
+  // 递归护栏：宿主默认派发会经 EncodeBridgeArguments 触达 guest 对象，若参数里
+  // 又含需要默认派发的对象就会回到本函数。设备实测出现过 504 层自递归把 4MB
+  // fiber 栈打爆（tombstone: "stack pointer is not in a rw map"）。深度超限时
+  // 直接按默认语义返回，不再继续下沉。
+  static thread_local int default_depth = 0;
+  struct DefaultDepthGuard {
+    explicit DefaultDepthGuard(int& depth) : d(depth) { ++d; }
+    ~DefaultDepthGuard() { --d; }
+    int& d;
+  } depth_guard(default_depth);
+  if (default_depth > 2) {
+    *ok = true;
+    return {};
+  }
   static std::mutex logged_mu;
   static std::unordered_set<std::string> logged;
   auto* metadata =
@@ -2245,6 +2292,17 @@ dexvm::runtime::Value HostBridgeMethodDefault(
       }
     }
   }
+  // View.getResources() 语义面：View 借宿主实现后宿主侧返回的是宿主资源表。
+  // guest 里 Resources 的 owner 是 VM（APK 资源表），这里回 guest app Resources。
+  if (metadata != nullptr && self != nullptr &&
+      metadata->name == "getResources" && metadata->parameters.empty() &&
+      metadata->return_type == "Landroid/content/res/Resources;") {
+    for (auto* k = self->klass; k != nullptr; k = k->super_class) {
+      if (k->descriptor == "Landroid/view/View;") {
+        return dexvm::runtime::CtxGetResources(state, self, args, n, ok);
+      }
+    }
+  }
   if (method->declaring != nullptr
       && method->declaring->descriptor == "Landroid/app/Activity;"
       && (method->name == "getLastNonConfigurationInstance"
@@ -2299,6 +2357,12 @@ dexvm::runtime::Value HostBridgeMethodDefault(
         BridgeClassName(metadata->owner_descriptor);
     const std::string descriptor = BridgeMethodDescriptor(*metadata);
     if (!EncodeBridgeArguments(state, method, args, n, &encoded_args)) {
+      if (metadata->name == "<init>") {
+        // 构造器不需要把参数交给宿主：借用类只借壳，实例状态由 VM 自己初始化。
+        // 宿主不可用（fiber 栈 / 未 attach）不构成错误，按 AOSP 语义完成构造即可。
+        *ok = true;
+        return {};
+      }
       state.ThrowNew("Ljava/lang/IllegalStateException;",
                      "cannot encode bridge args for " + method->name);
       *ok = false;
@@ -2400,6 +2464,12 @@ dexvm::runtime::Value HostBridgeMethodDefault(
       }
     }
     if (!host_ok) {
+      if (metadata->name == "<init>") {
+        // 宿主建对象失败同样按 VM 侧构造处理：UI 由 VM 实现，不把宿主可用性
+        // 变成 guest 的构造失败面（曾表现为 "host JavaVM unavailable"）。
+        *ok = true;
+        return {};
+      }
       ThrowBridgeCallError(state, error);
       *ok = false;
       return {};
@@ -2436,15 +2506,7 @@ dexvm::runtime::VMethod* HostEnsureBridgeMethod(
   using dexvm::runtime::VMethod;
   (void)linker;
   std::lock_guard<std::mutex> lock(g_host_class_mu);
-#if defined(__ANDROID__)
-  auto bridge_log = [](const char* fmt, const char* a, const char* b, int c, int d) {
-    static std::atomic<int> budget{60};
-    if (budget.fetch_add(1, std::memory_order_relaxed) >= 60) return;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmBridgeEnsure", fmt, a, b, c, d);
-  };
-#else
   auto bridge_log = [](const char*, const char*, const char*, int, int) {};
-#endif
   for (VClass* cursor = klass; cursor != nullptr; cursor = cursor->super_class) {
     if (cursor->descriptor.empty()) continue;
     if (g_bridge_classes.find(cursor->descriptor) == g_bridge_classes.end()) {
@@ -2959,21 +3021,10 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     }
     ProgressClear();
     ProgressAppend("target: " + std::string(app_path));
-#if defined(__ANDROID__)
-    // 启动慢方法采样线程（每 200ms 记录当前 guest 方法；仅 profile 开启时输出）。
-    static std::atomic<bool> g_profiler_started{false};
-    if (!g_profiler_started.exchange(true, std::memory_order_relaxed)) {
-      std::thread([] {
-        for (;;) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(200));
-          // 锁内拷出方法名：采样线程不得在会话拆栈后解引用 VMethod*。
-          std::string method;
-          if (!dexvm::runtime::FormatCurrentGuestMethod(&method)) continue;
-          __android_log_print(ANDROID_LOG_INFO, "DexVmProfile", "%s", method.c_str());
-        }
-      }).detach();
-    }
-#endif
+    // 慢方法采样线程已移除：它未 attach 到 ART，却在 std::thread 里直接
+    // __android_log_print，会进 ART 的 logger 适配器并崩在
+    // __android_log_logd_logger（tombstone #00-#05 全在日志链）。
+    // 需要采样时再以 attach 过的线程 + 显式开关重建，不再无条件启动。
     // 桥轨 mirror 复位：同进程多次打开 app 时，上一会话的 baseline 会让本次
     // 首帧 present 变成 patch（宿主新物化器无基线 -> 拉不到全量树）。
     dexvm::bridge::ResetUiBridgeProtocol();
@@ -2984,15 +3035,11 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     dexvm::runtime::InternTable& intern = runtime.intern;
     dexvm::runtime::ClassLinker& linker = runtime.linker;
     dexvm::runtime::RegisterBuiltins(&linker);
-    // 注意（待修）：这段判定把 android-base.apk 也当成 bridge-only，于是正常 app
-    // 会话从不注册 framework 内建（ProviderInfo/Binder/android.widget.*/
-    // LayoutInflater$Factory2…）。删掉宿主类回落之后这一批全部现形。
-    // 直接把 android-base.apk 移出判定会打开 RegisterFrameworkBuiltins，但当前
-    // builtin_classes.def 与实际注册面不一致，AssertBuiltinRegistration 会 abort；
-    // 需先对齐清单再切换，故此处暂时保留原判定（回退到可运行的基线）。
+    // 对齐 builtin_classes.def 与 RegisterFrameworkBuiltins 的注册面期间，暂时
+    // 打开 framework 内建注册：让 AssertBuiltinRegistration 打印完整差异清单。
+    // 清单对齐并复验通过后再定稿这条判据。
     const bool bridge_only =
-        std::string(boot_path).find("bridge-boot.dex") != std::string::npos ||
-        std::string(boot_path).find("android-base.apk") != std::string::npos;
+        std::string(boot_path).find("bridge-boot.dex") != std::string::npos;
     if (bridge_only) {
       dexvm::runtime::RegisterBridgeOnlySeams(&linker);
       dexvm::framework::RegisterRenderCanvasBootstrap(&linker);
@@ -3133,6 +3180,45 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     dexvm::framework::LifecycleConfig cfg =
         dexvm::framework::ConfigFromManifest(sessions.back()->manifest());
     g_current_guest_package = cfg.package_name;
+    // AOSP ContextImpl 装配：app ApplicationInfo（sourceDir/packageName）与 app
+    // Resources 在生命周期之前就位。缺失时 Context.getResources() 直接抛
+    // "no Resources installed"，guest 侧 getResources().getDisplayMetrics()
+    // 就是 receiver == null 的 NPE。
+    if (dexvm::runtime::VClass* ai_cls =
+            linker.FindClass("Landroid/content/pm/ApplicationInfo;")) {
+      if (dexvm::runtime::VObject* app_info = linker.AllocObject(ai_cls)) {
+        auto set_str = [&](const char* name, const std::string& value) {
+          if (value.empty()) return;
+          dexvm::runtime::VField* field =
+              dexvm::runtime::object_access::FindInstanceField(ai_cls, name);
+          if (field == nullptr) return;
+          dexvm::runtime::VString* text = linker.AllocString(
+              std::u16string(value.begin(), value.end()));
+          if (text != nullptr) {
+            dexvm::runtime::object_access::SetRefField(
+                app_info, field->offset,
+                reinterpret_cast<dexvm::runtime::ObjHeader*>(text));
+          }
+        };
+        set_str("sourceDir", app_path);
+        set_str("publicSourceDir", app_path);
+        set_str("packageName", cfg.package_name);
+        dexvm::runtime::SetContextApplicationInfo(app_info);
+        dexvm::runtime::VObject* installed_resources =
+            dexvm::runtime::AllocResources(state, app_path, cfg.package_name);
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "DexVmContextInstall",
+                            "appInfo=%p resources=%p apk=%s pkg=%s",
+                            static_cast<void*>(app_info),
+                            static_cast<void*>(installed_resources), app_path,
+                            cfg.package_name.c_str());
+#endif
+        if (dexvm::runtime::VObject* app_resources = installed_resources) {
+          dexvm::runtime::SetContextResources(app_resources);
+          if (state.heap != nullptr) state.heap->Pin(app_resources);
+        }
+      }
+    }
     dexvm::framework::LifecycleDriver driver(state, app_loader);
     AttachProgressObserver(driver);
     // M4.2：首帧管线钩子（onPostResume 后 addView→traversal→submit→present→mark）
@@ -3940,31 +4026,6 @@ void SyncHostPadding(VObject* view, int32_t left, int32_t top, int32_t right,
           "\ni:" + std::to_string(right) + "\ni:" + std::to_string(bottom));
 }
 
-Value HostViewRegistryFind(
-    VMState&, VObject*, const Value* args, size_t n, bool* ok) {
-  *ok = false;
-  if (n < 1) return {};
-  int64_t handle = 0;
-  RunOnHostThread([&] {
-    handle = HostFindViewHandle(args[0].i);
-    return true;
-  });
-  if (handle == 0) {
-    *ok = true;
-    return {};
-  }
-  std::lock_guard<std::mutex> lock(g_guest_host_views_mu);
-  auto found = g_host_handle_guest_objects.find(handle);
-  if (found == g_host_handle_guest_objects.end()) {
-    *ok = true;
-    return {};
-  }
-  Value result{};
-  result.ref = reinterpret_cast<ObjHeader*>(found->second);
-  *ok = true;
-  return result;
-}
-
 void HostReleaseGuestAgent(void* task) {
   (void)task;
 }
@@ -4115,11 +4176,12 @@ extern "C" __attribute__((visibility("default"))) bool DexVmSessionEnqueuePopupE
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   dexvm::diagnostics::InstallDeviceExamServices();
 
-  // carrier 线程在自己 pthread 栈上 attach 宿主 JNI（避免 fiber 栈上的
-  // AttachCurrentThread 触发 ART 的 FindStackTop > GetStackEnd 校验）。
-  static const dexvm::runtime::CarrierThreadHooks kCarrierThreadHooks = {
-      AttachHostCarrierThread, DetachHostCarrierThread};
-  dexvm::runtime::SetCarrierThreadHooks(&kCarrierThreadHooks);
+  // 不安装 carrier 启动/退出钩子。guest 任务在 VM 自建的 fiber 栈上执行，
+  // 该栈与 pthread 栈界无关：attach 后的宿主 Java 调用会经 ART 的 transition
+  // 帧校验，实测在 fiber 栈上做 resolveViewTag -> Class.forName 直接
+  // CheckJNI abort（jstring is an invalid JNI transition frame reference）。
+  // 因此 guest 执行期不借宿主类壳，类供给由 lib/builtin 完成；
+  // 宿主 JNI 只在确实位于 pthread 栈的宿主回调路径上使用。
   JNIEnv* env = nullptr;
   if (vm->functions->GetEnv(vm, reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
     return JNI_ERR;

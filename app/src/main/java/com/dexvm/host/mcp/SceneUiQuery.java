@@ -5,7 +5,6 @@ import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 
-import com.dexvm.host.platform.HostUiBridge;
 import com.dexvm.host.scene.GuestSceneView;
 import com.dexvm.host.scene.SceneDecoder;
 
@@ -278,11 +277,11 @@ final class SceneUiQuery {
     private static void applyHostViewSemantics(
             SceneDecoder.Node node, JSONObject value) throws Exception {
         if (node.kind() != SceneDecoder.NODE_HOST_VIEW) return;
-        View view = HostUiBridge.hostView(node.hostViewId());
+        View view = null;
         if (view == null) return;
         value.put("class", view.getClass().getName());
         android.view.ViewParent parent = view.getParent();
-        value.put("host_parent_id", HostUiBridge.handleForObject(parent))
+        value.put("host_parent_id", 0L)
                 .put("host_parent_class", parent == null
                         ? "" : parent.getClass().getName());
         if (view instanceof android.widget.TextView) {

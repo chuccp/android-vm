@@ -14,6 +14,10 @@
 
 #include "core/builtins.h"
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -1213,6 +1217,25 @@ void AssertBuiltinRegistration(const std::vector<VClass*>& all,
                  "builtin manifest mismatch (%s): registered set != builtin_classes.def\n%s",
                  registrar, error.c_str());
     std::fflush(stderr);
+#if defined(__ANDROID__)
+    // 应用进程的 stderr 取不到，逐行转进 logcat 以便对齐清单。
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmBuiltinManifest",
+                        "mismatch in %s: registered=%zu manifest=%zu",
+                        registrar, registered.size(), manifest.size());
+    int logged = 0;
+    size_t line_start = 0;
+    while (line_start < error.size() && logged < 400) {
+      size_t line_end = error.find('\n', line_start);
+      if (line_end == std::string::npos) line_end = error.size();
+      const std::string line = error.substr(line_start, line_end - line_start);
+      if (!line.empty()) {
+        __android_log_print(ANDROID_LOG_ERROR, "DexVmBuiltinManifest", "%s",
+                            line.c_str());
+        logged++;
+      }
+      line_start = line_end + 1;
+    }
+#endif
     std::abort();
   }
 }
