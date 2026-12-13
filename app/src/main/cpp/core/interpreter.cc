@@ -2923,6 +2923,11 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
           ThrowTypeResolveError(state, method->dex_file, ins[1]);
           continue;
         }
+        // 基元 Class 字面量（如 Integer.TYPE = int.class）：PrimitiveClass 建出来时
+        // 没有类镜像槽，引用检查会把它当脏引用清成 null。补挂 java.lang.Class。
+        if (k->klass == nullptr && state.linker != nullptr) {
+          k->klass = state.linker->FindClass("Ljava/lang/Class;");
+        }
         SetRef(frame, aa, reinterpret_cast<ObjHeader*>(k));
         break;
       }

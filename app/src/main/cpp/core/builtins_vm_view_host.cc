@@ -6,9 +6,14 @@
 #include <string>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 #include "core/framework_api/misc.h"
 #include "core/framework_api/view.h"
 #include "core/framework_builtins.h"
+#include "core/framework_dialog.h"
 #include "core/guest_metrics.h"
 #include "core/host_view_seams.h"
 
@@ -266,6 +271,28 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     value.i = GuestDensityDpi();
     return value;
   }
+  if (name == "xdpi") {
+    Value value{};
+    value.f = GuestXdpi();
+    return value;
+  }
+  if (name == "ydpi") {
+    Value value{};
+    value.f = GuestYdpi();
+    return value;
+  }
+  // 画布尺寸同属 Context 度量面（内容根逻辑窗口；AOSP 就是
+  // DisplayMetrics.widthPixels/heightPixels 的来源）。
+  if (name == "widthPixels") {
+    Value value{};
+    value.i = GuestWindowWidth();
+    return value;
+  }
+  if (name == "heightPixels") {
+    Value value{};
+    value.i = GuestWindowHeight();
+    return value;
+  }
   // ②b 窗口 / 遍历能力（自 View.java 迁入）：首参是 View。
   if (!method->param_types.empty() &&
       method->param_types[0] == "Landroid/view/View;") {
@@ -434,6 +461,90 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
 }
 
 }  // namespace
+
+// VmHostView：lib View -> 宿主真 View（bind/setText/getText/release）。
+// 句柄存在 state.guest.host_view_handles（guest View 实例 -> HostUiBridge 句柄），
+// 由 ui_bridge_protocol 导出成节点的 kPropHostViewHandle。
+Value VmHostViewDispatch(VMState& state, VMethod* method, VObject*,
+                         const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  const std::string& name = method->name;
+  VObject* view = ViewArg(name.c_str(), args, n, ok);
+  if (view == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (name == "bind") {
+    if (state.guest.host_view_handles.find(view) !=
+        state.guest.host_view_handles.end()) {
+      return Value{};
+    }
+    const std::string& descriptor = view->klass->descriptor;
+    if (descriptor.size() < 3 || descriptor.front() != 'L' ||
+        descriptor.back() != ';') {
+      return Value{};  // 数组/基元没有宿主控件形态
+    }
+    std::string class_name = descriptor.substr(1, descriptor.size() - 2);
+    for (char& ch : class_name) {
+      if (ch == '/') ch = '.';
+    }
+    int64_t handle = 0;
+    std::string error;
+    const bool created = HostBridgeCreateView(class_name, &handle, &error);
+#if defined(__ANDROID__)
+    static int s_bind_logs = 0;
+    if (s_bind_logs < 24) {
+      s_bind_logs++;
+      __android_log_print(ANDROID_LOG_INFO, "DexVmHostView",
+                          "bind %s created=%d handle=%lld error=%s",
+                          class_name.c_str(), created ? 1 : 0,
+                          static_cast<long long>(handle), error.c_str());
+    }
+#endif
+    if (created && handle != 0) {
+      state.guest.host_view_handles[view] = handle;
+    }
+    return Value{};
+  }
+  auto it = state.guest.host_view_handles.find(view);
+  if (it == state.guest.host_view_handles.end()) return Value{};
+  if (name == "setText") {
+    std::string text;
+    if (n >= 2 && args[1].ref != nullptr) {
+      text = reinterpret_cast<VString*>(const_cast<ObjHeader*>(args[1].ref))
+                 ->ToModifiedUtf8();
+    }
+    std::string error;
+    HostBridgeSetText(it->second, text, &error);
+    return Value{};
+  }
+  if (name == "getText") {
+    std::string value;
+    std::string error;
+    if (!HostBridgeGetText(it->second, &value, &error)) return Value{};
+    std::u16string wide(value.begin(), value.end());
+    Value result{};
+    result.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(wide));
+    return result;
+  }
+  if (name == "release") {
+    HostBridgeReleaseView(it->second);
+    state.guest.host_view_handles.erase(it);
+    return Value{};
+  }
+  *ok = false;
+  return Value{};
+}
+
+void BindVmHostViewMethods(VClass* klass) {
+  if (klass == nullptr) return;
+  auto bind = [&](VMethod& method) {
+    if (!method.IsStatic() || (method.access_flags & 0x100u) == 0) return;
+    method.bridge_fn = reinterpret_cast<void*>(VmHostViewDispatch);
+  };
+  for (VMethod& method : klass->direct_methods) bind(method);
+  for (VMethod& method : klass->virtual_methods) bind(method);
+}
 
 void BindVmViewHostMethods(VClass* klass) {
   if (klass == nullptr) return;

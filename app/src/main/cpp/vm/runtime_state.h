@@ -93,6 +93,8 @@ struct GuestVmState {
   std::map<VObject*, std::vector<std::string>> intent_filter_actions;
   std::map<VObject*, std::vector<std::string>> intent_filter_categories;
   std::map<VObject*, std::pair<int32_t, int32_t>> view_min_sizes;
+  // VmHostView 绑定出来的宿主真 View 句柄（guest View 实例 -> HostUiBridge 句柄）。
+  std::map<VObject*, int64_t> host_view_handles;
   std::map<VObject*, std::pair<int32_t, int32_t>> view_overscroll;
   int32_t overscroll_age_ms = -1;
   bool overscroll_snapshot_seen = false;

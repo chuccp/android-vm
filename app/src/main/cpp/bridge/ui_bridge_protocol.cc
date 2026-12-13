@@ -1286,6 +1286,13 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         NoteGuestView(state, view, object_id);  // object_id -> view 映射（点击回灌查路）
         add(kPropVisibility, PropValue::Int(ViewI(view, "mVisibility")));
+        // VmHostView 绑定出的宿主真 View 句柄优先（guest View 实例 -> 句柄）。
+        auto host_handle_it = state.guest.host_view_handles.find(view);
+        if (host_handle_it != state.guest.host_view_handles.end() &&
+            host_handle_it->second != 0) {
+          add(kPropHostViewHandle,
+              PropValue::Int(static_cast<int32_t>(host_handle_it->second)));
+        }
         if (dexvm::runtime::VField* host_handle =
                 FindInstanceField(view->klass, "__hostHandle")) {
           int64_t handle = 0;

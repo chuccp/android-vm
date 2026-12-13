@@ -279,6 +279,9 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
          a.line_spacing_extra == b.line_spacing_extra &&
          a.line_spacing_multiplier == b.line_spacing_multiplier &&
          a.include_font_padding == b.include_font_padding &&
+         a.has_nav_icon == b.has_nav_icon && a.has_menu == b.has_menu &&
+         a.padding[0] == b.padding[0] && a.padding[1] == b.padding[1] &&
+         a.padding[2] == b.padding[2] && a.padding[3] == b.padding[3] &&
          a.text_span_resource_id == b.text_span_resource_id && a.text == b.text &&
          a.text_size == b.text_size && a.text_color == b.text_color &&
          a.content_description == b.content_description &&
@@ -385,6 +388,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     if (frame.nodes.size() >= kSceneMaxNodes) break;
     SceneNode node;
     node.object_id = view.handle.object_id;
+    node.class_name = view.class_name;
     // object_id is stable for the lifetime of a Guest bridge object. A new
     // generation is assigned by the bridge when an identity is recycled.
     node.node_generation = 1;
@@ -421,6 +425,13 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
     node.include_font_padding =
         IntProp(view, kPropIncludeFontPadding, 1) != 0;
+    node.has_nav_icon = IntProp(view, kPropNavIcon, 0) != 0;
+    if (const PropValue* menu_prop = FindProp(view, kPropMenuItems)) {
+      node.has_menu = !menu_prop->s.empty();
+    }
+    if (const PropValue* pad_prop = FindProp(view, kPropPadding)) {
+      for (int i = 0; i < 4; ++i) node.padding[i] = pad_prop->rect[i];
+    }
     node.guest_background_resource = IntProp(view, kPropBackgroundResource, 0);
     node.guest_image_resource = IntProp(view, kPropImageResource, 0);
     node.image_scale_type = IntProp(view, kPropImageScaleType, 0);
@@ -469,9 +480,20 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     // 宿主真 View 只保留输入（IME）与视频/表面节点；其余节点不再导出为宿主 View 节点
     // （宿主不挂载、不由宿主控件绘制），改由宿主画布按节点属性自绘。句柄仍随节点下发，
     // 仅作为宿主侧反射读取文本状态（text/size/color）的来源。
-    const bool keep_host_view = editable || surface || node.surface_external_active;
+    // TextView 也走 UI 桥：lib 侧只保留文本状态，宿主侧由 createView 物化真实
+    // 控件并把文本推过去（否则 guest 的 TextView 只在画布上自绘，桥接不参与）。
+    const bool bridged_text = ClassNameEndsWith(view, "TextView");
+    const bool keep_host_view =
+        editable || surface || node.surface_external_active || bridged_text;
     node.host_view_id =
         static_cast<uint32_t>(IntProp(view, kPropHostViewHandle, 0));
+    // VM 侧物化：需要宿主视图（可编辑 / 表面）但还没有宿主句柄时，给一个
+    // 合成句柄（0x40000000 | object_id）。宿主侧拿到 kHostView 节点后按类名
+    // 走 HostUiBridge.createView 真正物化，并把真实句柄写回节点。
+    // 句柄由 object_id 派生，跨帧稳定；真实句柄是小整数，不会与合成段冲突。
+    if (keep_host_view && node.host_view_id == 0) {
+      node.host_view_id = 0x40000000u | (node.object_id & 0x3FFFFFFFu);
+    }
     node.kind = keep_host_view && node.host_view_id != 0 ? SceneNodeKind::kHostView
                 : editable ? SceneNodeKind::kEditable
                 : plugin ? SceneNodeKind::kPlugin
@@ -668,13 +690,18 @@ std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
     PutF32(&payload, node.line_spacing_extra);
     PutF32(&payload, node.line_spacing_multiplier);
     PutU8(&payload, node.include_font_padding ? 1 : 0);
-    PutU8(&payload, 0);
-    PutU16(&payload, 0);
+    // 原 reserved 字节：承载 Toolbar 导航图标标记（帧长不变）。
+    PutU8(&payload, node.has_nav_icon ? 1 : 0);
+    for (int i = 0; i < 4; ++i) PutI32(&payload, node.padding[i]);
+    // 原 version 占位：低字节承载「Toolbar 有菜单项」标记。
+    PutU16(&payload, node.has_menu ? 1 : 0);
     PutU32(&payload, node.text_span_resource_id);
     PutString(&payload, node.text);
     PutF32(&payload, node.text_size);
     PutU32(&payload, node.text_color);
     PutString(&payload, node.content_description);
+    // 节点类名：宿主按它物化真实控件（TextView/Switch/…），而不是一律建容器。
+    PutString(&payload, node.class_name);
     PutU8(&payload, static_cast<uint8_t>(node.accessibility_role));
     PutU8(&payload, node.accessibility_importance);
     PutU8(&payload, node.accessibility_live_region);
@@ -774,6 +801,7 @@ bool ParseSceneFrame(const uint8_t* data, size_t size,
     uint8_t node_kind = 0;
     uint8_t surface_external_active = 0;
     uint8_t include_font_padding = 0;
+    uint8_t has_nav_icon = 0;
     uint8_t accessibility_role = 0;
     uint8_t accessibility_range_type = 0;
     uint8_t accessibility_collection_kind = 0;
@@ -812,7 +840,9 @@ bool ParseSceneFrame(const uint8_t* data, size_t size,
         !in.I32(&node.text_style) || !in.F32(&node.letter_spacing) ||
         !in.F32(&node.line_spacing_extra) ||
         !in.F32(&node.line_spacing_multiplier) ||
-        !in.U8(&include_font_padding) || !in.U8(&reserved) ||
+        !in.U8(&include_font_padding) || !in.U8(&has_nav_icon) ||
+        !in.I32(&node.padding[0]) || !in.I32(&node.padding[1]) ||
+        !in.I32(&node.padding[2]) || !in.I32(&node.padding[3]) ||
         !in.U16(&version) ||
         !in.U32(&node.text_span_resource_id) ||
         !in.String(&node.text) || !in.F32(&node.text_size) ||
@@ -836,6 +866,8 @@ bool ParseSceneFrame(const uint8_t* data, size_t size,
       return fail("short scene node payload");
     }
     node.include_font_padding = include_font_padding != 0;
+    node.has_nav_icon = has_nav_icon != 0;
+    node.has_menu = (version & 0x1u) != 0;
     node.accessibility_role =
         static_cast<render::SceneAccessibilityRole>(accessibility_role);
     node.accessibility_range_type =
@@ -1071,13 +1103,18 @@ std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
     PutF32(&payload, node.line_spacing_extra);
     PutF32(&payload, node.line_spacing_multiplier);
     PutU8(&payload, node.include_font_padding ? 1 : 0);
-    PutU8(&payload, 0);
-    PutU16(&payload, 0);
+    // 原 reserved 字节：承载 Toolbar 导航图标标记（帧长不变）。
+    PutU8(&payload, node.has_nav_icon ? 1 : 0);
+    for (int i = 0; i < 4; ++i) PutI32(&payload, node.padding[i]);
+    // 原 version 占位：低字节承载「Toolbar 有菜单项」标记。
+    PutU16(&payload, node.has_menu ? 1 : 0);
     PutU32(&payload, node.text_span_resource_id);
     PutString(&payload, node.text);
     PutF32(&payload, node.text_size);
     PutU32(&payload, node.text_color);
     PutString(&payload, node.content_description);
+    // 节点类名：宿主按它物化真实控件（TextView/Switch/…），而不是一律建容器。
+    PutString(&payload, node.class_name);
     PutU8(&payload, static_cast<uint8_t>(node.accessibility_role));
     PutU8(&payload, node.accessibility_importance);
     PutU8(&payload, node.accessibility_live_region);

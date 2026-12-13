@@ -1192,9 +1192,111 @@ Value I_ResolveService(
   return result;
 }
 
+// ---- app 模式身份单例（无 exam 上下文时按当前 guest 进程名构造）----
+//
+// 实证：直跑线在 RuntimeLibraryCompatibilityFixture.packageManagerSummary 里取
+// PackageManager.getPackageInfo 时命中 NPE "getPackageInfo: no info"，整条
+// runDeviceDirectLine 因此中断并回落到兜底首帧树——界面与直装不一致的直接原因。
+// exam 态的 g_exam 只在考卷生命周期内有效，app 直跑时为空，需要在 app 态按
+// guest 进程名现造一份身份单例（按 linker 与包名缓存，进程切换时自动重建）。
+
+VObject* AppModePackageName(VMState& state) {
+  if (state.linker == nullptr) return nullptr;
+  static std::string cached_name;
+  static VObject* cached = nullptr;
+  static void* cached_linker = nullptr;
+  const std::string name = state.guest.current_process_name;
+  if (cached != nullptr && cached_linker == state.linker && cached_name == name) {
+    return cached;
+  }
+  VObject* value = AllocStr(state.linker, name);
+  if (value == nullptr) return nullptr;
+  cached = value;
+  cached_name = name;
+  cached_linker = state.linker;
+  return value;
+}
+
+VObject* AppModeApplicationInfo(VMState& state);
+
+VObject* AppModePackageInfo(VMState& state) {
+  if (state.linker == nullptr) return nullptr;
+  const std::string name = state.guest.current_process_name;
+  static std::string cached_name;
+  static VObject* cached = nullptr;
+  static void* cached_linker = nullptr;
+  if (cached != nullptr && cached_linker == state.linker && cached_name == name) {
+    return cached;
+  }
+  VClass* klass = state.linker->FindClass("Landroid/content/pm/PackageInfo;");
+  if (klass == nullptr) return nullptr;
+  VObject* info = state.linker->AllocObject(klass);
+  if (info == nullptr) return nullptr;
+  if (klass->object_size > sizeof(ObjHeader)) {
+    std::memset(info->field_data(), 0, klass->object_size - sizeof(ObjHeader));
+  }
+  for (const dexvm::runtime::VField& f : klass->instance_fields) {
+    if (f.name == "packageName") {
+      SetRef(info, f.offset,
+             reinterpret_cast<ObjHeader*>(AllocStr(state.linker, name)));
+    } else if (f.name == "versionName") {
+      SetRef(info, f.offset,
+             reinterpret_cast<ObjHeader*>(AllocStr(state.linker, "1.0")));
+    } else if (f.name == "versionCode") {
+      int32_t code = 1;
+      std::memcpy(info->field_data() + f.offset, &code, sizeof(code));
+    } else if (f.name == "applicationInfo") {
+      // ComponentInfo.applicationInfo 恒非空（AOSP 语义）：直跑线会从这里读
+      // targetSdkVersion，留 null 会以 "iget on null" 中断整条线。
+      SetRef(info, f.offset, reinterpret_cast<ObjHeader*>(AppModeApplicationInfo(state)));
+    }
+  }
+  cached = info;
+  cached_name = name;
+  cached_linker = state.linker;
+  return info;
+}
+
+VObject* AppModeApplicationInfo(VMState& state) {
+  if (state.linker == nullptr) return nullptr;
+  const std::string name = state.guest.current_process_name;
+  static std::string cached_name;
+  static VObject* cached = nullptr;
+  static void* cached_linker = nullptr;
+  if (cached != nullptr && cached_linker == state.linker && cached_name == name) {
+    return cached;
+  }
+  VClass* klass = state.linker->FindClass("Landroid/content/pm/ApplicationInfo;");
+  if (klass == nullptr) return nullptr;
+  VObject* info = state.linker->AllocObject(klass);
+  if (info == nullptr) return nullptr;
+  if (klass->object_size > sizeof(ObjHeader)) {
+    std::memset(info->field_data(), 0, klass->object_size - sizeof(ObjHeader));
+  }
+  for (const dexvm::runtime::VField& f : klass->instance_fields) {
+    if (f.name == "packageName") {
+      SetRef(info, f.offset,
+             reinterpret_cast<ObjHeader*>(AllocStr(state.linker, name)));
+    } else if (f.name == "dataDir" || f.name == "sourceDir") {
+      SetRef(info, f.offset,
+             reinterpret_cast<ObjHeader*>(AllocStr(state.linker, "/data/local/tmp")));
+    } else if (f.name == "targetSdkVersion") {
+      int32_t sdk = 35;
+      std::memcpy(info->field_data() + f.offset, &sdk, sizeof(sdk));
+    } else if (f.name == "minSdkVersion") {
+      int32_t sdk = 31;
+      std::memcpy(info->field_data() + f.offset, &sdk, sizeof(sdk));
+    }
+  }
+  cached = info;
+  cached_name = name;
+  cached_linker = state.linker;
+  return info;
+}
+
 Value I_GetPackageInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  r.ref = g_exam != nullptr ? g_exam->package_info : nullptr;
+  r.ref = g_exam != nullptr ? g_exam->package_info : AppModePackageInfo(state);
   if (r.ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "getPackageInfo: no info");
     *ok = false;
@@ -1203,7 +1305,7 @@ Value I_GetPackageInfo(VMState& state, VObject*, const Value*, size_t, bool* ok)
 }
 Value I_GetPackageName(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  r.ref = g_exam != nullptr ? g_exam->package_name_str : nullptr;
+  r.ref = g_exam != nullptr ? g_exam->package_name_str : AppModePackageName(state);
   if (r.ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "getPackageName: no name");
     *ok = false;
@@ -1212,7 +1314,7 @@ Value I_GetPackageName(VMState& state, VObject*, const Value*, size_t, bool* ok)
 }
 Value I_GetApplicationInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  r.ref = g_exam != nullptr ? g_exam->application_info : nullptr;
+  r.ref = g_exam != nullptr ? g_exam->application_info : AppModeApplicationInfo(state);
   if (r.ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "getApplicationInfo: no info");
     *ok = false;
@@ -2662,6 +2764,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             if ((touch.action & 0xff) == 0 || (touch.action & 0xff) == 1 ||
                 (touch.action & 0xff) == 3) {
               ProgressAppend("session " + status);
+            } else if ((touch.action & 0xff) == 2) {
+              // TEMP DIAG（抽屉拖不动归因；定位后移除）：MOVE 也要看到目标与状态。
+              static int move_logs = 0;
+              if (move_logs < 24) {
+                move_logs++;
+                ProgressAppend("session move " + status);
+              }
             }
           }
           for (const dexvm::session::GuestKeyEvent& key : key_events) {

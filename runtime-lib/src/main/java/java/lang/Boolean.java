@@ -12,7 +12,7 @@ public final class Boolean implements Comparable<Boolean> {
 
     public static final Boolean FALSE = new Boolean(false);
 
-    public static final Class<Boolean> TYPE = boolean.class;
+    public static final Class<Boolean> TYPE = (Class<Boolean>) VmPrimitiveTypes.type('Z');
 
     private final boolean value;
 

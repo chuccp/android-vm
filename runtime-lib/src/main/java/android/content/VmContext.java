@@ -107,6 +107,14 @@ public final class VmContext {
     /** 宿主 display densityDpi。 */
     public static native int densityDpi();
 
+    /** 宿主 display xdpi / ydpi。 */
+    public static native float xdpi();
+    public static native float ydpi();
+
+    /** guest 画布（内容根逻辑窗口）尺寸：DisplayMetrics 的像素宽高来源。 */
+    public static native int widthPixels();
+    public static native int heightPixels();
+
     // ===== ③ 窗口 / 遍历能力（自 View.java 迁入；self 是 View，不是 Context）=====
 
     public static native void requestLayout(View view);

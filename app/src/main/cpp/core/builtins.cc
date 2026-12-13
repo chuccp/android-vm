@@ -706,6 +706,13 @@ void BindWellKnownNatives(VClass* klass) {
       // java.nio.ByteBuffer.allocateDirect（netty 直接缓冲区面；mmap + DirectByteBuffer）
       {"Ljava/nio/ByteBuffer;", "allocateDirect", {"I"}, "Ljava/nio/ByteBuffer;",
        ByteBufferAllocateDirect},
+      // java.nio.DirectByteBuffer：地址形字节缝（glReadPixels / 直连缓冲读写）
+      // java.lang.VmPrimitiveTypes：基元 Class 入口（lib 侧 Integer.TYPE 等用它，
+      // 避免 javac 的自引用降级把 TYPE 写成 null）
+      {"Ljava/lang/VmPrimitiveTypes;", "type", {"C"}, "Ljava/lang/Class;",
+       VmPrimitiveTypeOf},
+      {"Ljava/nio/DirectByteBuffer;", "nativeGet", {"I"}, "B", DirectByteBufferNativeGet},
+      {"Ljava/nio/DirectByteBuffer;", "nativeSet", {"IB"}, "V", DirectByteBufferNativeSet},
       // java.net.NetworkInterface native 面（ifaddrs 枚举；netty NetUtil 探测）
       {"Ljava/net/NetworkInterface;", "init", {}, "V", NetIfInit},
       {"Ljava/net/NetworkInterface;", "getAll", {}, "[Ljava/net/NetworkInterface;",
@@ -1000,6 +1007,8 @@ void BindWellKnownNatives(VClass* klass) {
   for (VMethod& m : klass->virtual_methods) bind(m);
   if (klass->descriptor == "Landroid/view/VmViewHost;") {
     BindVmViewHostMethods(klass);
+  } else if (klass->descriptor == "Landroid/view/VmHostView;") {
+    BindVmHostViewMethods(klass);
   } else if (klass->descriptor == "Landroid/content/VmContext;") {
     BindVmContextMethods(klass);
   }

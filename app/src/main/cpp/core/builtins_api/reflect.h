@@ -20,6 +20,9 @@ Value ClassGetName(VMState& state, VObject* self, const Value* args, size_t n, b
 Value ClassGetProtectionDomain(VMState& state, VObject* self, const Value* args, size_t n,
                                bool* ok);
 Value ClassGetPrimitiveClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+// java.lang.VmPrimitiveTypes.type(char)：基元 Class 入口（避开 javac 把
+// int.class 降级成 sget-object Integer.TYPE 造成的自引用）。
+Value VmPrimitiveTypeOf(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClassIsAnnotationPresent(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClassToString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsCast(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

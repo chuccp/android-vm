@@ -1,0 +1,266 @@
+package android.widget;
+
+import android.content.Context;
+import android.util.AttributeSet;
+import android.view.View;
+import android.view.ViewGroup;
+
+/**
+ * Guest 侧 android.widget.LinearLayout（lib owner）。
+ *
+ * <p>只提供“按方向线性摆放”的容器语义与子视图登记：measure/layout 先按
+ * AOSP 的默认行为做最简单的累积，具体像素细节由渲染管线后续对齐。
+ * 存在这个类的意义在于让 guest 的 addView 真正写入 VM 的 mChildren，
+ * 从而让场景导出能看到完整视图树。
+ */
+public class LinearLayout extends ViewGroup {
+
+    public static final int HORIZONTAL = 0;
+    public static final int VERTICAL = 1;
+
+    private int mOrientation = HORIZONTAL;
+
+    public LinearLayout(Context context) {
+        super(context);
+    }
+
+    public LinearLayout(Context context, AttributeSet attrs) {
+        super(context, attrs);
+    }
+
+    public LinearLayout(Context context, AttributeSet attrs, int defStyleAttr) {
+        super(context, attrs, defStyleAttr);
+    }
+
+    public LinearLayout(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+        super(context, attrs, defStyleAttr, defStyleRes);
+    }
+
+    private int mGravity = -1;
+
+    /** AOSP 同形：子项对齐（自定义容器常直接调用）。 */
+    public void setGravity(int gravity) {
+        mGravity = gravity;
+    }
+
+    public int getGravity() {
+        return mGravity;
+    }
+
+    public void setHorizontalGravity(int horizontalGravity) {
+    }
+
+    public void setVerticalGravity(int verticalGravity) {
+    }
+
+    public void setWeightSum(float weightSum) {
+    }
+
+    public void setShowDividers(int showDividers) {
+    }
+
+    public void setDividerDrawable(android.graphics.drawable.Drawable divider) {
+    }
+
+    public void setBaselineAligned(boolean baselineAligned) {
+    }
+
+    public void setOrientation(int orientation) {
+        mOrientation = orientation;
+    }
+
+    public int getOrientation() {
+        return mOrientation;
+    }
+
+    /**
+     * AOSP LinearLayout 测量口径：逐子按 getChildMeasureSpec 下发，主轴累加、交叉轴
+     * 取最大值，最后用 resolveSize 收敛自身尺寸；0dp + weight 子项在第二遍分剩余空间。
+     *
+     * <p>此前实现直接拿 `MeasureSpec.getSize(parentSpec)` 当子项规格：父规格为
+     * UNSPECIFIED（ScrollView 给内容的正常口径）时 getSize 就是 0，于是子层收到
+     * AT_MOST(0)，所有文本/控件高度测成 0（场景节点 bounds=0,0,w,0，整屏空白）。
+     */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        final boolean vertical = mOrientation == VERTICAL;
+        final int padH = getPaddingLeft() + getPaddingRight();
+        final int padV = getPaddingTop() + getPaddingBottom();
+
+        int mainUsed = 0;
+        int maxWidth = 0;
+        int maxHeight = 0;
+        float totalWeight = 0f;
+
+        // 第一遍：非“0dp + weight”子项常规测量。
+        for (int i = 0; i < getChildCount(); i++) {
+            View child = getChildAt(i);
+            if (child == null || child.getVisibility() == GONE) continue;
+            ViewGroup.LayoutParams lp = child.getLayoutParams();
+            final int cw = lp != null ? lp.width : ViewGroup.LayoutParams.WRAP_CONTENT;
+            final int ch = lp != null ? lp.height : ViewGroup.LayoutParams.WRAP_CONTENT;
+            final float weight = lp instanceof LayoutParams ? ((LayoutParams) lp).weight : 0f;
+            if (weight > 0f && (vertical ? ch : cw) == 0) {
+                totalWeight += weight;  // 主轴占位子项：第二遍分配剩余空间
+                continue;
+            }
+            // AOSP：主轴要扣掉前面子项已占的空间（横向容器不扣会让同一行
+            // 的第二个 match_parent 子项也拿满宽，物化后与第一个重叠）。
+            final int childWidthSpec = ViewGroup.getChildMeasureSpec(
+                    widthMeasureSpec, padH + (vertical ? 0 : mainUsed), cw);
+            final int childHeightSpec = ViewGroup.getChildMeasureSpec(
+                    heightMeasureSpec, padV + (vertical ? mainUsed : 0), ch);
+            child.measure(childWidthSpec, childHeightSpec);
+            maxWidth = Math.max(maxWidth, child.getMeasuredWidth());
+            maxHeight = Math.max(maxHeight, child.getMeasuredHeight());
+            mainUsed += vertical ? child.getMeasuredHeight() : child.getMeasuredWidth();
+            if (weight > 0f) totalWeight += weight;
+        }
+
+        int measuredWidth = View.resolveSize(Math.max(maxWidth + padH, getSuggestedMinimumWidth()),
+                widthMeasureSpec);
+        int measuredHeight = View.resolveSize(Math.max(maxHeight + padV, getSuggestedMinimumHeight()),
+                heightMeasureSpec);
+
+        // 第二遍：weight 子项按主轴剩余空间精确下发（AOSP：剩余 = 自身主轴 - 已用）。
+        if (totalWeight > 0f) {
+            final int mainSize = vertical
+                    ? measuredHeight - padV : measuredWidth - padH;
+            int remaining = Math.max(mainSize - mainUsed, 0);
+            int consumed = 0;
+            float weightLeft = totalWeight;
+            for (int i = 0; i < getChildCount(); i++) {
+                View child = getChildAt(i);
+                if (child == null || child.getVisibility() == GONE) continue;
+                ViewGroup.LayoutParams lp = child.getLayoutParams();
+                final float weight = lp instanceof LayoutParams ? ((LayoutParams) lp).weight : 0f;
+                if (weight <= 0f) continue;
+                final int cw = lp.width;
+                final int ch = lp.height;
+                if ((vertical ? ch : cw) != 0) continue;  // 第一遍已按固有尺寸测过
+                final int share = weightLeft <= 0f ? 0
+                        : (int) (remaining * (weight / totalWeight));
+                weightLeft -= weight;
+                consumed += share;
+                final int childWidthSpec = vertical
+                        ? ViewGroup.getChildMeasureSpec(widthMeasureSpec, padH, cw)
+                        : MeasureSpec.makeMeasureSpec(share, MeasureSpec.EXACTLY);
+                final int childHeightSpec = vertical
+                        ? MeasureSpec.makeMeasureSpec(share, MeasureSpec.EXACTLY)
+                        : ViewGroup.getChildMeasureSpec(heightMeasureSpec, padV, ch);
+                child.measure(childWidthSpec, childHeightSpec);
+            }
+            if (vertical) {
+                measuredHeight = View.resolveSize(Math.max(measuredHeight, padV + mainUsed + consumed),
+                        heightMeasureSpec);
+            } else {
+                measuredWidth = View.resolveSize(Math.max(measuredWidth, padH + mainUsed + consumed),
+                        widthMeasureSpec);
+            }
+        }
+
+        setMeasuredDimension(measuredWidth, measuredHeight);
+    }
+
+    /** AOSP 同形：LinearLayout 子项布局参数（weight + gravity）。 */
+    public static class LayoutParams extends ViewGroup.MarginLayoutParams {
+
+        /** AOSP 同形：未指定 gravity。 */
+        public static final int UNSPECIFIED_GRAVITY = -1;
+
+        public float weight;
+        public int gravity = UNSPECIFIED_GRAVITY;
+
+        public LayoutParams(Context context, AttributeSet attrs) {
+            super(context, attrs);
+        }
+
+        public LayoutParams(int width, int height) {
+            super(width, height);
+        }
+
+        public LayoutParams(int width, int height, float weight) {
+            super(width, height);
+            this.weight = weight;
+        }
+
+        public LayoutParams(ViewGroup.LayoutParams source) {
+            super(source);
+        }
+
+        public LayoutParams(ViewGroup.MarginLayoutParams source) {
+            super(source);
+        }
+
+        public LayoutParams(LayoutParams source) {
+            super(source);
+            if (source != null) {
+                this.weight = source.weight;
+                this.gravity = source.gravity;
+            }
+        }
+    }
+
+    @Override
+    protected ViewGroup.LayoutParams generateDefaultLayoutParams() {
+        return new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+    }
+
+    @Override
+    protected ViewGroup.LayoutParams generateLayoutParams(ViewGroup.LayoutParams source) {
+        if (source instanceof MarginLayoutParams) {
+            return new LayoutParams((MarginLayoutParams) source);
+        }
+        return new LayoutParams(source);
+    }
+
+    @Override
+    public ViewGroup.LayoutParams generateLayoutParams(AttributeSet attrs) {
+        return new LayoutParams(getContext(), attrs);
+    }
+
+    @Override
+    protected boolean checkLayoutParams(ViewGroup.LayoutParams params) {
+        return params instanceof LayoutParams;
+    }
+
+    /**
+     * AOSP LinearLayout 摆放口径：起点取 padding，逐子叠加 margin；不再忽略
+     * padding/margin —— 忽略时所有文本块紧贴、整页没有段间距（实证：截图里
+     * 每行文字互相顶住）。
+     */
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        final boolean vertical = mOrientation == VERTICAL;
+        final int padLeft = getPaddingLeft();
+        final int padTop = getPaddingTop();
+        int cursorX = padLeft;
+        int cursorY = padTop;
+        for (int i = 0; i < getChildCount(); i++) {
+            View child = getChildAt(i);
+            if (child == null || child.getVisibility() == GONE) continue;
+            final int childWidth = child.getMeasuredWidth();
+            final int childHeight = child.getMeasuredHeight();
+            int ml = 0, mt = 0, mr = 0, mb = 0;
+            ViewGroup.LayoutParams raw = child.getLayoutParams();
+            if (raw instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) raw;
+                ml = mlp.leftMargin;
+                mt = mlp.topMargin;
+                mr = mlp.rightMargin;
+                mb = mlp.bottomMargin;
+            }
+            if (vertical) {
+                final int childLeft = cursorX + ml;
+                final int childTop = cursorY + mt;
+                child.layout(childLeft, childTop, childLeft + childWidth, childTop + childHeight);
+                cursorY = childTop + childHeight + mb;
+            } else {
+                final int childLeft = cursorX + ml;
+                final int childTop = cursorY + mt;
+                child.layout(childLeft, childTop, childLeft + childWidth, childTop + childHeight);
+                cursorX = childLeft + childWidth + mr;
+            }
+        }
+    }
+}

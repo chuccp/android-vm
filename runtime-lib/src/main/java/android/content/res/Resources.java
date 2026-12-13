@@ -20,6 +20,16 @@ public class Resources {
             mDisplayMetrics.density = VmContext.density();
             mDisplayMetrics.scaledDensity = VmContext.scaledDensity();
             mDisplayMetrics.densityDpi = VmContext.densityDpi();
+            mDisplayMetrics.xdpi = VmContext.xdpi();
+            mDisplayMetrics.ydpi = VmContext.ydpi();
+        }
+        // 画布尺寸随会话/旋转变化，每次取值都对当前内容根同步（AOSP 里由
+        // ContextImpl 的 ResourcesManager 更新；这里由 Context 面自己给）。
+        if (mDisplayMetrics.widthPixels <= 0) {
+            mDisplayMetrics.widthPixels = VmContext.widthPixels();
+        }
+        if (mDisplayMetrics.heightPixels <= 0) {
+            mDisplayMetrics.heightPixels = VmContext.heightPixels();
         }
         return mDisplayMetrics;
     }

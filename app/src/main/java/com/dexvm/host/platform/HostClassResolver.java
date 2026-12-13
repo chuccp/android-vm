@@ -201,6 +201,12 @@ public final class HostClassResolver {
                         .append(fieldName).append('|')
                         .append(fieldDescriptor).append('|')
                         .append(field.getModifiers());
+                // 静态字段的常量值：反射 dump 只给结构，值在这里一并快照，
+                // 借用壳的静态读才有真实常量（否则恒为 0/null）。
+                String encodedValue = encodeStaticValue(field);
+                if (!encodedValue.isEmpty()) {
+                    out.append('|').append(encodedValue);
+                }
             } catch (Throwable error) {
                 Log.w(TAG, "field reflection failed: " + ownerName + "." + fieldName);
             }
@@ -251,6 +257,56 @@ public final class HostClassResolver {
             Log.w(TAG, "dynamic field reflection failed: " + ownerName, error);
             return "";
         }
+    }
+
+    /** 静态字段常量值编码：i:/j:/f:/d:/s: 前缀，空串表示不采集。 */
+    private static String encodeStaticValue(Field field) {
+        if ((field.getModifiers() & java.lang.reflect.Modifier.STATIC) == 0) {
+            return "";
+        }
+        try {
+            field.setAccessible(true);
+            Class<?> type = field.getType();
+            if (type == boolean.class) {
+                return "i:" + (field.getBoolean(null) ? 1 : 0);
+            }
+            if (type == byte.class || type == short.class || type == char.class
+                    || type == int.class) {
+                return "i:" + field.getInt(null);
+            }
+            if (type == long.class) {
+                return "j:" + field.getLong(null);
+            }
+            if (type == float.class) {
+                return "f:" + Integer.toHexString(
+                        Float.floatToRawIntBits(field.getFloat(null)));
+            }
+            if (type == double.class) {
+                return "d:" + Long.toHexString(
+                        Double.doubleToRawLongBits(field.getDouble(null)));
+            }
+            if (type == String.class) {
+                Object value = field.get(null);
+                return value == null ? "" : "s:" + escapeValue(String.valueOf(value));
+            }
+        } catch (Throwable ignored) {
+            // 不可读/不可达的常量按“未采集”处理，不阻塞其余元数据。
+        }
+        return "";
+    }
+
+    /** 值与行内分隔符冲突时的转义（%25/%7C/%0A/%0D）。 */
+    private static String escapeValue(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '%') out.append("%25");
+            else if (c == '|') out.append("%7C");
+            else if (c == '\n') out.append("%0A");
+            else if (c == '\r') out.append("%0D");
+            else out.append(c);
+        }
+        return out.toString();
     }
 
     private static void appendMethod(StringBuilder out, String owner,

@@ -323,4 +323,54 @@ Value ByteBufferAllocateDirect(VMState &state, VObject *self, const Value *args,
   return r;
 }
 
+// DirectByteBuffer 的 address 字段（名字/类型是 C++ 契约：沿类链找 "address"/"J"）。
+int64_t DirectByteBufferAddress(VObject* buffer) {
+  if (buffer == nullptr || buffer->klass == nullptr) return 0;
+  for (VClass* klass = buffer->klass; klass != nullptr; klass = klass->super_class) {
+    for (const VField& field : klass->instance_fields) {
+      if (field.name == "address" && field.type_descriptor == "J") {
+        return GetLField(buffer, field.offset);
+      }
+    }
+  }
+  return 0;
+}
+
+Value DirectByteBufferNativeGet(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok) {
+  *ok = true;
+  (void)state;
+  Value result{};
+  if (self == nullptr || n < 1) {
+    *ok = false;
+    return result;
+  }
+  const int64_t address = DirectByteBufferAddress(self);
+  if (address == 0) {
+    *ok = false;
+    return result;
+  }
+  const auto* bytes = reinterpret_cast<const int8_t*>(static_cast<uintptr_t>(address));
+  result.i = static_cast<int32_t>(bytes[static_cast<intptr_t>(args[0].i)]);
+  return result;
+}
+
+Value DirectByteBufferNativeSet(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok) {
+  *ok = true;
+  (void)state;
+  if (self == nullptr || n < 2) {
+    *ok = false;
+    return Value{};
+  }
+  const int64_t address = DirectByteBufferAddress(self);
+  if (address == 0) {
+    *ok = false;
+    return Value{};
+  }
+  auto* bytes = reinterpret_cast<int8_t*>(static_cast<uintptr_t>(address));
+  bytes[static_cast<intptr_t>(args[0].i)] = static_cast<int8_t>(args[1].i);
+  return Value{};
+}
+
 } // namespace dexvm::runtime

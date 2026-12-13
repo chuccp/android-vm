@@ -878,4 +878,122 @@ public final class Collections {
             }
         }
     }
+
+    /**
+     * AOSP/JDK 同形：按给定 Map 的键集派生一个 Set 视图。
+     *
+     * <p>键集语义：add 写入 map (key -> TRUE)，contains/remove 走 map。
+     * 直跑线的兼容夹具会用它构造弱一致集合，缺失会以 NoSuchMethodError 中断。
+     */
+    public static <E> Set<E> newSetFromMap(Map<E, Boolean> map) {
+        return new SetFromMap<>(map);
+    }
+
+    private static final class SetFromMap<E> implements Set<E> {
+        private final Map<E, Boolean> mMap;
+
+        SetFromMap(Map<E, Boolean> map) {
+            mMap = map;
+        }
+
+        @Override
+        public int size() {
+            return mMap.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return mMap.isEmpty();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return mMap.containsKey(o);
+        }
+
+        @Override
+        public Object[] toArray() {
+            return mMap.keySet().toArray();
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T[] toArray(T[] a) {
+            Object[] keys = toArray();
+            if (a == null || a.length < keys.length) {
+                return (T[]) keys;
+            }
+            for (int i = 0; i < keys.length; i++) a[i] = (T) keys[i];
+            return a;
+        }
+
+        @Override
+        public boolean add(E e) {
+            return mMap.put(e, Boolean.TRUE) == null;
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            return mMap.remove(o) != null;
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> c) {
+            if (c == null) return true;
+            Iterator<?> it = c.iterator();
+            while (it.hasNext()) {
+                if (!contains(it.next())) return false;
+            }
+            return true;
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends E> c) {
+            if (c == null) return false;
+            boolean changed = false;
+            Iterator<? extends E> it = c.iterator();
+            while (it.hasNext()) {
+                if (add(it.next())) changed = true;
+            }
+            return changed;
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            if (c == null) return false;
+            boolean changed = false;
+            Object[] keys = toArray();
+            for (Object key : keys) {
+                if (c.contains((E) key) != (keys == null)) { }
+            }
+            Iterator<?> it = c.iterator();
+            while (it.hasNext()) {
+                if (remove(it.next())) changed = true;
+            }
+            return changed;
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            if (c == null) return false;
+            boolean changed = false;
+            Object[] keys = toArray();
+            for (Object key : keys) {
+                if (c.contains(key)) continue;
+                if (remove(key)) changed = true;
+            }
+            return changed;
+        }
+
+        @Override
+        public void clear() {
+            mMap.clear();
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public Iterator<E> iterator() {
+            return (Iterator<E>) mMap.keySet().iterator();
+        }
+    }
 }

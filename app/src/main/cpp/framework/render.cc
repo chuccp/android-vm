@@ -954,6 +954,37 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   int32_t desired_w = (horizontal ? sum_child_w : max_child_w) + pad_l + pad_r;
   int32_t desired_h = (horizontal ? max_child_h : sum_child_h) + pad_t + pad_b;
   SetMeasured(state, self, ResolveSize(desired_w, wspec), ResolveSize(desired_h, hspec));
+#if defined(__ANDROID__)
+  // TEMP DIAG（LL 测量链归因；定位后移除）：把收到的规格、权重汇总与每个
+  // 子项的实际测量值打出来，判定"有 spec 但测不出"还是"spec 本身就是 0"。
+  {
+    static std::atomic<int> ll_diag{0};
+    if (ll_diag.fetch_add(1, std::memory_order_relaxed) < 3) {
+      __android_log_print(
+          ANDROID_LOG_INFO, "DexVmLL",
+          "onMeasure %s orient=%d wspec=%d/%d hspec=%d/%d content=%dx%d weightSum=%.1f "
+          "children=%d meas=%dx%d",
+          self->klass != nullptr ? self->klass->descriptor.c_str() : "?", orientation,
+          GetSpecMode(wspec), GetSpecSize(wspec), GetSpecMode(hspec), GetSpecSize(hspec),
+          content_w, content_h, static_cast<double>(total_weight),
+          children != nullptr ? children->length : -1, ViewI(self, "mMeasuredWidth"),
+          ViewI(self, "mMeasuredHeight"));
+      if (children != nullptr) {
+        for (int32_t i = 0; i < children->length && i < 8; i++) {
+          VObject* child = reinterpret_cast<VObject*>(GetArrRef(children, i));
+          if (child == nullptr) continue;
+          ChildLp clp = ReadChildLp(child);
+          __android_log_print(
+              ANDROID_LOG_INFO, "DexVmLL", "  kid[%d] %s vis=%d lp=%dx%d w=%.1f meas=%dx%d",
+              i, child->klass != nullptr ? child->klass->descriptor.c_str() : "?",
+              ViewI(child, "mVisibility"), clp.width, clp.height,
+              static_cast<double>(clp.weight), ViewI(child, "mMeasuredWidth"),
+              ViewI(child, "mMeasuredHeight"));
+        }
+      }
+    }
+  }
+#endif
   return Value{};
 }
 
@@ -1309,10 +1340,17 @@ void DispatchViewComputeScrollInternal(VMState& state, VObject* root) {
     VObject* view = stack.back();
     stack.pop_back();
     if (view == nullptr) continue;
-    if (!CallVirtual(
-            state, view, "computeScroll", {}, "V", nullptr, 0, nullptr)) {
-      // A missing or failing optional scroll hook must not abort the frame.
-      state.ClearException();
+    // 可选滚动钩子：借用类 View 上可能没有 computeScroll，缺失即跳过，
+    // 不抛 NoSuchMethodError（AOSP 里它是 View 的空默认实现）。
+    VMethod scroll_probe;
+    scroll_probe.name = "computeScroll";
+    scroll_probe.return_type = "V";
+    if (view->klass != nullptr &&
+        view->klass->FindInterfaceImpl(&scroll_probe) != nullptr) {
+      if (!CallVirtual(
+              state, view, "computeScroll", {}, "V", nullptr, 0, nullptr)) {
+        state.ClearException();
+      }
     }
     VArray* children = ViewChildren(view);
     if (children == nullptr) continue;

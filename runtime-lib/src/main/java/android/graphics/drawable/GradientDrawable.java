@@ -1,0 +1,148 @@
+package android.graphics.drawable;
+
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.PixelFormat;
+
+/**
+ * Guest 侧 android.graphics.drawable.GradientDrawable（lib owner）。
+ *
+ * <p>形状/圆角/描边/渐变的状态面；像素由宿主渲染面按节点属性绘制。
+ * 自定义控件（LoadingIndicatorView 等）构造时创建它，缺类会让直跑线
+ * 以 NoClassDefFoundError 中断。
+ */
+public class GradientDrawable extends Drawable {
+
+    public static final int RECTANGLE = 0;
+    public static final int OVAL = 1;
+    public static final int LINE = 2;
+    public static final int RING = 3;
+
+    public enum Orientation {
+        TOP_BOTTOM,
+        TR_BL,
+        RIGHT_LEFT,
+        BR_TL,
+        BOTTOM_TOP,
+        BL_TR,
+        LEFT_RIGHT,
+        TL_BR
+    }
+
+    private int mShape = RECTANGLE;
+    private int mColor;
+    private float mCornerRadius;
+    private float[] mCornerRadii;
+    private int mStrokeWidth;
+    private int mStrokeColor;
+    private int mGradientType;
+    private int mAlpha = 255;
+
+    public GradientDrawable() {
+    }
+
+    public GradientDrawable(Orientation orientation, int[] colors) {
+        if (colors != null && colors.length > 0) mColor = colors[0];
+    }
+
+    /** AOSP 同形：纯色填充。 */
+    public void setColor(int argb) {
+        mColor = argb;
+    }
+
+    public void setColor(android.content.res.ColorStateList colorStateList) {
+    }
+
+    public int getColor() {
+        return mColor;
+    }
+
+    public void setShape(int shape) {
+        mShape = shape;
+    }
+
+    public int getShape() {
+        return mShape;
+    }
+
+    public void setCornerRadius(float radius) {
+        mCornerRadius = radius;
+    }
+
+    public float getCornerRadius() {
+        return mCornerRadius;
+    }
+
+    public void setCornerRadii(float[] radii) {
+        mCornerRadii = radii;
+    }
+
+    public void setStroke(int width, int color) {
+        mStrokeWidth = width;
+        mStrokeColor = color;
+    }
+
+    public void setStroke(int width, int color, float dashWidth, float dashGap) {
+        mStrokeWidth = width;
+        mStrokeColor = color;
+    }
+
+    public void setGradientType(int gradient) {
+        mGradientType = gradient;
+    }
+
+    public int getGradientType() {
+        return mGradientType;
+    }
+
+    public void setGradientCenter(float x, float y) {
+    }
+
+    public void setGradientRadius(float gradientRadius) {
+    }
+
+    public void setUseLevel(boolean useLevel) {
+    }
+
+    public void setSize(int width, int height) {
+    }
+
+    public void setBounds(int left, int top, int right, int bottom) {
+        super.setBounds(left, top, right, bottom);
+    }
+
+    @Override
+    public void draw(Canvas canvas) {
+    }
+
+    @Override
+    public void setAlpha(int alpha) {
+        mAlpha = alpha;
+        super.setAlpha(alpha);
+    }
+
+    public int getAlpha() {
+        return mAlpha;
+    }
+
+    @Override
+    public void setColorFilter(ColorFilter colorFilter) {
+        super.setColorFilter(colorFilter);
+    }
+
+    @Override
+    public int getOpacity() {
+        return mAlpha < 255 ? PixelFormat.TRANSLUCENT : PixelFormat.OPAQUE;
+    }
+
+    /** 形状/圆角/描边可随状态变化（AOSP 语义）。 */
+    @Override
+    public boolean isStateful() {
+        return false;
+    }
+
+    @Override
+    public ConstantState getConstantState() {
+        return null;
+    }
+}

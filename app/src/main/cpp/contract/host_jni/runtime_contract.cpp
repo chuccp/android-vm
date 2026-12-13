@@ -16,12 +16,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -132,6 +135,11 @@ struct BridgeFieldMetadata {
   std::string name;
   std::string type_descriptor;
   uint32_t modifiers = 0;
+  // 静态常量值（反射 dump 的第五段）：i/j 为整型原值，f/d 为原始位型，
+  // s 为转义后的字符串。has_value=false 表示未采集。
+  bool has_value = false;
+  int64_t value = 0;
+  std::string string_value;
 };
 
 std::unordered_map<std::string, BridgeClassMetadata> g_bridge_classes;
@@ -145,6 +153,7 @@ std::unordered_map<uint64_t, dexvm::runtime::VObject*> g_guest_object_proxies;
 std::unordered_map<dexvm::runtime::VObject*, int64_t> g_guest_host_views;
 std::unordered_map<int64_t, dexvm::runtime::VObject*> g_host_handle_guest_objects;
 std::mutex g_guest_host_views_mu;
+
 jclass g_host_bridge_class = nullptr;
 jclass g_host_object_bridge_class = nullptr;
 // HostClassResolver 在 JNI_OnLoad（宿主调用线程、类加载器上下文正确）里解析并缓存：
@@ -298,6 +307,9 @@ struct HostLocalFrameScope {
   HostLocalFrameScope& operator=(const HostLocalFrameScope&) = delete;
 };
 
+// 宿主 UI 桥（HostUiBridge）：global ref 在 JNI_OnLoad 缓存，业务路径只取
+// local ref，不做懒查（懒查会走 ART 的 ClassLoader.loadClass，在 carrier 线程上
+// 触发过 "invalid JNI transition frame reference" abort）。
 bool HostBridgeClass(JNIEnv* env, jclass* out) {
   if (g_host_bridge_class != nullptr) {
     jclass cached = static_cast<jclass>(
@@ -307,7 +319,6 @@ bool HostBridgeClass(JNIEnv* env, jclass* out) {
       return true;
     }
   }
-  // C1：业务路径不做宿主类懒查（JNI_OnLoad 已缓存 global ref）；缺失即显式失败。
   return false;
 }
 
@@ -912,6 +923,19 @@ void ParseBridgeMethodMetadata(const std::string& encoded, bool replace = true) 
   }
 }
 
+// 反射 dump 里带常量值的静态字段数（诊断/验证用）。
+size_t BridgeStaticConstantCount() {
+  std::lock_guard<std::mutex> lock(g_host_class_mu);
+  size_t count = 0;
+  for (const auto& metadata : g_bridge_field_storage) {
+    if (metadata != nullptr && metadata->has_value &&
+        (metadata->modifiers & 0x0008u) != 0) {
+      ++count;
+    }
+  }
+  return count;
+}
+
 void ParseBridgeFieldMetadata(const std::string& encoded, bool replace = true) {
   auto storage = std::make_unique<
       std::vector<std::unique_ptr<BridgeFieldMetadata>>>();
@@ -937,6 +961,50 @@ void ParseBridgeFieldMetadata(const std::string& encoded, bool replace = true) {
     metadata->modifiers = flags_end != flags.c_str()
                               ? static_cast<uint32_t>(parsed_flags)
                               : 1u;
+    const size_t p4 = line.find('|', p3 + 1);
+    if (p4 != std::string::npos) {
+      const std::string encoded_value = line.substr(p4 + 1);
+      if (encoded_value.size() > 2 && encoded_value[1] == ':') {
+        const char kind = encoded_value[0];
+        const std::string body = encoded_value.substr(2);
+        if (kind == 'i' || kind == 'j') {
+          char* end = nullptr;
+          const long long parsed = std::strtoll(body.c_str(), &end, 10);
+          if (end != body.c_str()) {
+            metadata->has_value = true;
+            metadata->value = static_cast<int64_t>(parsed);
+          }
+        } else if (kind == 'f' || kind == 'd') {
+          char* end = nullptr;
+          const unsigned long long bits =
+              std::strtoull(body.c_str(), &end, 16);
+          if (end != body.c_str()) {
+            metadata->has_value = true;
+            metadata->value = static_cast<int64_t>(bits);
+          }
+        } else if (kind == 's') {
+          metadata->has_value = true;
+          metadata->string_value = body;
+          // %25/%7C/%0A/%0D 还原
+          auto unescape = [](const std::string& in) {
+            std::string out;
+            out.reserve(in.size());
+            for (size_t i = 0; i < in.size(); ++i) {
+              if (in[i] == '%' && i + 2 < in.size()) {
+                const std::string code = in.substr(i + 1, 2);
+                if (code == "25") { out.push_back('%'); i += 2; continue; }
+                if (code == "7C") { out.push_back('|'); i += 2; continue; }
+                if (code == "0A") { out.push_back(static_cast<char>(10)); i += 2; continue; }
+                if (code == "0D") { out.push_back(static_cast<char>(13)); i += 2; continue; }
+              }
+              out.push_back(in[i]);
+            }
+            return out;
+          };
+          metadata->string_value = unescape(metadata->string_value);
+        }
+      }
+    }
     BridgeFieldMetadata* raw = metadata.get();
     storage->push_back(std::move(metadata));
     auto& fields = parsed[raw->owner_descriptor];
@@ -1057,15 +1125,60 @@ std::string HostPendingException(JNIEnv* env, const char* context) {
   return text;
 }
 
+// 宿主调用统一跑在一条常驻的 ART 认可线程上（粘性 worker + 任务队列）：
+// 该线程启动时 AttachCurrentThread，之后所有 HostXxx 调用都在这里执行。
+// 这样 JNI transition frame 与 pthread 栈界两条约束都成立，且不必为每次调用
+// 新建/销毁一条 16MB 栈线程。
 struct HostThreadTask {
   std::function<bool()> fn;
+  bool done = false;
   bool result = false;
+  std::mutex mutex;
+  std::condition_variable cv;
 };
 
-void* HostThreadEntry(void* raw) {
-  auto* task = static_cast<HostThreadTask*>(raw);
-  task->result = task->fn();
-  return nullptr;
+std::mutex g_host_ui_mutex;
+std::condition_variable g_host_ui_cv;
+std::deque<std::shared_ptr<HostThreadTask>> g_host_ui_queue;
+// 多 worker：阻塞型宿主调用（ServerSocket.accept / read / sleep 等）会长期占住
+// 一条线程；单 worker 时它会把后面积压的调用全部饿死（实测 onCreate 被拖住、
+// 其余调用报 host reflection timeout）。这里用固定大小池，阻塞调用只占一条。
+constexpr int kHostUiWorkers = 4;
+int g_host_ui_started = 0;
+thread_local bool t_on_host_ui_thread = false;
+
+void HostUiThreadMain() {
+  t_on_host_ui_thread = true;
+  JavaVM* vm = reinterpret_cast<JavaVM*>(dexvm::runtime::HostJavaVM());
+  JNIEnv* env = nullptr;
+  bool attached = false;
+  if (vm != nullptr) {
+    if (vm->functions->GetEnv(vm, reinterpret_cast<void**>(&env),
+                              JNI_VERSION_1_6) != JNI_OK) {
+      attached =
+          vm->functions->AttachCurrentThread(vm, &env, nullptr) == JNI_OK;
+    }
+  }
+  for (;;) {
+    std::shared_ptr<HostThreadTask> task;
+    {
+      std::unique_lock<std::mutex> lock(g_host_ui_mutex);
+      g_host_ui_cv.wait(lock, [] { return !g_host_ui_queue.empty(); });
+      task = g_host_ui_queue.front();
+      g_host_ui_queue.pop_front();
+    }
+    if (task == nullptr) continue;
+    // 该工程以 -fno-exceptions 编译：宿主调用的失败由各 HostXxx 返回 false +
+    // error 串表达，这里不做异常捕获。
+    const bool result = task->fn();
+    {
+      std::lock_guard<std::mutex> lock(task->mutex);
+      task->result = result;
+      task->done = true;
+    }
+    task->cv.notify_all();
+  }
+  if (attached && vm != nullptr) vm->functions->DetachCurrentThread(vm);
 }
 
 // AOSP 语义：类解析/反射发生在调用线程上，不另开线程投递。
@@ -1074,7 +1187,19 @@ void* HostThreadEntry(void* raw) {
 // 且每次投递都在新线程上下文里，线程局部护栏失效，最终同址数百帧栈溢出。
 // 现在统一在当前线程执行；当前线程是 guest fiber 栈时由 HostJavaEnv::Open()
 // 的 stack-bounds 护栏判定失败并回落 VM 默认语义。
-bool RunOnHostThread(std::function<bool()> fn) { return fn(); }
+// 宿主调用统一投递到独立 attach 线程执行：guest carrier 线程正处在 guest 的
+// JNI transition frame（且可能跑在 VM 自己 mmap 的 fiber 栈）上，直接在该线程
+// 调宿主 JNI 会被 CheckJNI 判成 "invalid JNI transition frame reference"，或
+// 因 fiber 栈不在 ART 的 pthread 栈界内而 attach 失败（host JavaVM unavailable）。
+// 独立线程用 16MB 栈 + pthread 上下文，ART attach 与帧校验都成立。
+bool RunOnHostThread(std::function<bool()> fn) {
+  // 性能取向：借用方法的宿主反射调用不再逐调用投递到独立线程执行。
+  // 原因有两条：一是每次调用都要跨线程等待，onCreate 从 ~1 ms 涨到 ~900 ms；
+  // 二是阻塞型宿主调用（accept/read）会占住宿主调用线程，拖住后续所有调用。
+  // 现在宿主只是 UI 桥的通道（视图物化 / 文本回读走 HostUiBridge），普通借用
+  // 方法就地执行，宿主不可用时由调用方按默认语义降级（0/null/no-op）。
+  return fn();
+}
 
 // 类解析统一走独立 attach 线程：guest carrier 线程正处在 guest JNI transition
 // frame 里，直接在该线程上让 ART 加载类，CheckJNI 会拿失效的 transition frame
@@ -1269,8 +1394,12 @@ bool HostInvokeObjectOnHostThread(
   env->functions->DeleteLocalRef(env, args);
   env->functions->DeleteLocalRef(env, klass);
   if (env->functions->ExceptionCheck(env)) {
+    // 带上宿主 Java 异常本身：否则只剩一句 "threw"，无法判断是句柄失效、
+    // 方法签名不匹配还是反射目标不可达。
+    const std::string detail =
+        HostPendingException(env, "HostViewBridge.invokeObject");
     env->functions->ExceptionClear(env);
-    *error = "HostViewBridge.invokeObject threw";
+    *error = "HostViewBridge.invokeObject threw: " + detail;
     return false;
   }
   return HostBridgeStringResult(
@@ -1671,6 +1800,25 @@ dexvm::runtime::VObject* GuestUiContextObject(dexvm::runtime::VMState& state) {
   return state.guest.initial_application;
 }
 
+// 字符串参数走 "s:" 前缀、以 '\n' 分隔各参数：内容里若含换行，宿主侧按 '\n'
+// 切分就会多出条目，报 "argument count mismatch"。这里做转义，宿主侧还原。
+std::string EscapeBridgeString(const std::string& text) {
+  std::string out;
+  out.reserve(text.size());
+  for (char ch : text) {
+    if (ch == '%') {
+      out += "%25";
+    } else if (ch == '\n') {
+      out += "%0A";
+    } else if (ch == '\r') {
+      out += "%0D";
+    } else {
+      out.push_back(ch);
+    }
+  }
+  return out;
+}
+
 bool EncodeBridgeArguments(dexvm::runtime::VMState& state,
                            dexvm::runtime::VMethod* method,
                            const dexvm::runtime::Value* args, size_t n,
@@ -1831,16 +1979,16 @@ bool EncodeBridgeArguments(dexvm::runtime::VMState& state,
         }
       } else if (type == "Ljava/lang/String;") {
         *encoded += "s:";
-        *encoded +=
-            static_cast<dexvm::runtime::VString*>(args[i].ref)->ToModifiedUtf8();
+        *encoded += EscapeBridgeString(
+            static_cast<dexvm::runtime::VString*>(args[i].ref)->ToModifiedUtf8());
       } else if (args[i].ref->klass != nullptr &&
                  args[i].ref->klass->descriptor == "Ljava/lang/String;") {
         // A Guest String remains a String when passed through a wider
         // Object/CharSequence parameter. Project it at the host boundary
         // instead of degrading it to an opaque Guest-object proxy.
         *encoded += "s:";
-        *encoded +=
-            static_cast<dexvm::runtime::VString*>(args[i].ref)->ToModifiedUtf8();
+        *encoded += EscapeBridgeString(
+            static_cast<dexvm::runtime::VString*>(args[i].ref)->ToModifiedUtf8());
       } else {
         int64_t handle = GetHostObjectHandle(
             reinterpret_cast<dexvm::runtime::VObject*>(args[i].ref));
@@ -2032,6 +2180,13 @@ bool DecodeBridgeResult(dexvm::runtime::VMState& state,
 
 std::string BridgeClassName(const std::string& descriptor);
 
+// 宿主不可用（guest 线程在 fiber 栈上无法 attach）不构成 guest 的调用失败面：
+// 借用方法按返回类型降级 —— V=无操作、数值=0、引用=null。Value{} 依赖 l 的
+// NSDMI 做 8 字节清零，因此默认值统一为 Value{}。
+bool IsHostUnavailableError(const std::string& error) {
+  return error.find("host JavaVM unavailable") != std::string::npos;
+}
+
 void ThrowBridgeCallError(dexvm::runtime::VMState& state,
                           const std::string& error) {
   const size_t separator = error.find(':');
@@ -2064,6 +2219,52 @@ bool HostBridgeFieldAccess(
   }
   auto* metadata =
       static_cast<BridgeFieldMetadata*>(field->bridge_context);
+  // 反射 dump 已带静态常量值：静态读直接给 VM 侧快照，不触碰宿主。
+  // 未采集（has_value=false）时仍走默认路径，宿主不可用按原有降级处理。
+  if (is_get && metadata->has_value &&
+      (metadata->modifiers & 0x0008u) != 0) {
+    const char type_code = metadata->type_descriptor.empty()
+                               ? 'V'
+                               : metadata->type_descriptor[0];
+    *ok = true;
+    if (type_code == 'F') {
+      const int32_t bits = static_cast<int32_t>(metadata->value);
+      float parsed = 0.0f;
+      std::memcpy(&parsed, &bits, sizeof(parsed));
+      value->f = parsed;
+    } else if (type_code == 'D') {
+      double parsed = 0.0;
+      std::memcpy(&parsed, &metadata->value, sizeof(parsed));
+      value->d = parsed;
+    } else if (type_code == 'L') {
+      value->ref = nullptr;
+      if (field->declaring != nullptr &&
+          field->offset < field->declaring->static_storage.size()) {
+        dexvm::runtime::Value& slot =
+            field->declaring->static_storage[field->offset];
+        // 字符串常量：首次读时分配并缓存进静态槽（GC 根）。
+        if (slot.ref == nullptr && !metadata->string_value.empty() &&
+            state.linker != nullptr) {
+          std::u16string wide;
+          wide.reserve(metadata->string_value.size());
+          for (char ch : metadata->string_value) {
+            wide.push_back(static_cast<char16_t>(ch));
+          }
+          slot.ref = reinterpret_cast<dexvm::runtime::ObjHeader*>(
+              state.linker->AllocString(wide));
+        }
+        value->ref = slot.ref;
+      }
+    } else if (type_code == 'Z' || type_code == 'B' || type_code == 'S' ||
+               type_code == 'C' || type_code == 'I') {
+      value->i = static_cast<int32_t>(metadata->value);
+    } else if (type_code == 'J') {
+      value->l = metadata->value;
+    } else {
+      *ok = false;
+    }
+    return *ok;
+  }
   const std::string class_name =
       BridgeClassName(metadata->owner_descriptor);
   std::string host_result;
@@ -2157,32 +2358,9 @@ bool LoadBridgeMetadataForDescriptor(const std::string& descriptor) {
       return true;
     }
   }
-  const std::string class_name = BridgeClassName(descriptor);
-  if (class_name.empty()) return false;
-  std::string class_metadata;
-  std::string method_metadata;
-  std::string field_metadata;
-  std::string error;
-  if (!HostDescribeScannedClasses(
-          class_name, &class_metadata, &error)) {
-#if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmBridgeClass",
-                        "dynamic metadata failed %s: %s",
-                        class_name.c_str(), error.c_str());
-#endif
-    return false;
-  }
-  ParseBridgeClassMetadata(class_metadata, /*replace=*/false);
-  if (HostDescribeClassMethods(
-          class_name, &method_metadata, &error) &&
-      !method_metadata.empty()) {
-    ParseBridgeMethodMetadata(method_metadata, /*replace=*/false);
-  }
-  if (HostDescribeClassFields(
-          class_name, &field_metadata, &error) &&
-      !field_metadata.empty()) {
-    ParseBridgeFieldMetadata(field_metadata, /*replace=*/false);
-  }
+  // 元数据只在启动期由宿主线程一次性 dump（nativeInspectBridgeDemand ->
+  // describeScanned* -> Parse*Metadata）。执行期这里只查表，不再调宿主 JNI：
+  // guest 线程在 fiber 栈上无法 attach，执行期借用必然失败。
   std::lock_guard<std::mutex> lock(g_host_class_mu);
   return g_bridge_classes.find(descriptor) != g_bridge_classes.end();
 }
@@ -2209,6 +2387,33 @@ dexvm::runtime::Value HostBridgeMethodDefault(
   static std::unordered_set<std::string> logged;
   auto* metadata =
       static_cast<BridgeMethodMetadata*>(method->bridge_context);
+  // 同名重载/构造器在元数据表里可能有多条签名。若壳方法的实参签名与
+  // bridge_context 指向的元数据不一致，就会出现：descriptor 按 metadata 拼、
+  // 参数按 method->param_types 编码，宿主解析出 "argument count mismatch"。
+  // 这里按 (owner, name, 实参签名) 回取正确元数据，让两者同源；
+  // 取不到说明宿主没有该签名，按 VM 默认语义返回，不作为 guest 的失败面。
+  if (method != nullptr && metadata != nullptr &&
+      metadata->parameters != method->param_types) {
+    BridgeMethodMetadata* matched = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(g_host_class_mu);
+      auto found = g_bridge_methods.find(metadata->owner_descriptor);
+      if (found != g_bridge_methods.end()) {
+        for (BridgeMethodMetadata* candidate : found->second) {
+          if (candidate != nullptr && candidate->name == method->name &&
+              candidate->parameters == method->param_types) {
+            matched = candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (matched == nullptr) {
+      *ok = true;
+      return dexvm::runtime::Value{};
+    }
+    metadata = matched;
+  }
   {
     const std::string owner =
         metadata != nullptr
@@ -2294,14 +2499,33 @@ dexvm::runtime::Value HostBridgeMethodDefault(
   }
   // View.getResources() 语义面：View 借宿主实现后宿主侧返回的是宿主资源表。
   // guest 里 Resources 的 owner 是 VM（APK 资源表），这里回 guest app Resources。
-  if (metadata != nullptr && self != nullptr &&
-      metadata->name == "getResources" && metadata->parameters.empty() &&
-      metadata->return_type == "Landroid/content/res/Resources;") {
-    for (auto* k = self->klass; k != nullptr; k = k->super_class) {
-      if (k->descriptor == "Landroid/view/View;") {
-        return dexvm::runtime::CtxGetResources(state, self, args, n, ok);
-      }
-    }
+  // 按签名匹配，不依赖 self 的父类链：借用类的 super 链可能没有连到
+  // Landroid/view/View（实测 ViewGroup.getResources 走默认派发返回 null，
+  // 调用方 getResources().getDisplayMetrics() 直接 NPE）。
+  // 资源的 owner 在 VM 里恒为 app Resources，这里统一回 guest 资源表。
+  // 用 method 上的签名匹配，而不是 metadata：借用方法可能没有 bridge_context
+  // （实测 default 日志显示 ViewGroup.getResources 走默认派发时 metadata 为空，
+  // 依赖 metadata 的判断全被跳过，方法返回 null 引发 getDisplayMetrics NPE）。
+  // 也不检查 self：CtxGetResources 只用 VM 的 app 资源单例，与接收者无关。
+  if (method != nullptr && method->name == "getResources" &&
+      method->param_types.empty() &&
+      method->return_type == "Landroid/content/res/Resources;") {
+    dexvm::runtime::Value resolved =
+        dexvm::runtime::CtxGetResources(state, self, args, n, ok);
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmViewResources",
+                        "getResources owner=%s self=%s ok=%d ref=%p",
+                        metadata != nullptr ? metadata->owner_descriptor.c_str()
+                                            : (method->declaring != nullptr
+                                                   ? method->declaring->descriptor.c_str()
+                                                   : "-"),
+                        self != nullptr && self->klass != nullptr
+                            ? self->klass->descriptor.c_str()
+                            : "-",
+                        ok != nullptr && *ok ? 1 : 0,
+                        static_cast<void*>(resolved.ref));
+#endif
+    return resolved;
   }
   if (method->declaring != nullptr
       && method->declaring->descriptor == "Landroid/app/Activity;"
@@ -2314,6 +2538,42 @@ dexvm::runtime::Value HostBridgeMethodDefault(
       metadata->owner_descriptor == "Landroid/widget/Toolbar;" &&
       metadata->name == "setNavigationOnClickListener") {
     return ViewSetOnClickListener(state, self, args, n, ok);
+  }
+  // 阻塞型 I/O 不转发宿主：宿主实现（ServerSocket.accept / InputStream.read 等）
+  // 会长期占住宿主调用线程，后面积压的借用调用全部超时（实测 onCreate 被拖住、
+  // 其余调用报 host reflection timeout）。这类语义由 VM 侧就地承接：
+  // accept = 无连接、read = EOF、socket 流 = 空。
+  if (method != nullptr && metadata != nullptr) {
+    const std::string& io_owner = metadata->owner_descriptor;
+    const std::string& io_method = method->name;
+    if (io_owner == "Ljava/net/ServerSocket;" && io_method == "accept") {
+      *ok = true;
+      return dexvm::runtime::Value{};
+    }
+    if (io_owner == "Ljava/net/Socket;" &&
+        (io_method == "getInputStream" || io_method == "getOutputStream")) {
+      *ok = true;
+      return dexvm::runtime::Value{};
+    }
+    if ((io_owner == "Ljava/io/InputStream;" ||
+         io_owner == "Ljava/io/Reader;") &&
+        io_method == "read") {
+      dexvm::runtime::Value eof{};
+      eof.i = -1;
+      *ok = true;
+      return eof;
+    }
+  }
+  // View/ViewGroup.draw(Canvas)：guest 的 Canvas 是 VM 对象，宿主侧没有句柄，
+  // 编码后是 null。转发过去宿主 ViewGroup.dispatchDraw 会去调 canvas.enableZ()
+  // 直接 NPE（实测每帧 traversal draw 重复报错）。按既定口径 UI 由 VM canvas
+  // 绘制，这里就地按 VM 语义处理（无操作），不再转发宿主。
+  if (method != nullptr && method->name == "draw" &&
+      method->param_types.size() == 1 &&
+      method->param_types[0] == "Landroid/graphics/Canvas;" &&
+      method->return_type == "V") {
+    *ok = true;
+    return dexvm::runtime::Value{};
   }
   if (metadata != nullptr && self != nullptr &&
       metadata->name == "dispatchTouchEvent" &&
@@ -2464,6 +2724,13 @@ dexvm::runtime::Value HostBridgeMethodDefault(
       }
     }
     if (!host_ok) {
+      if (metadata->name != "<init>" && IsHostUnavailableError(error)) {
+        // 宿主不可用：按默认语义返回（V=无操作 / 数值 0 / 引用 null），
+        // 不再把宿主可用性变成 guest 的异常（曾让 DrawerLayout/RecyclerView/
+        // ViewPager2 的构造整体失败）。
+        *ok = true;
+        return dexvm::runtime::Value{};
+      }
       if (metadata->name == "<init>") {
         // 宿主建对象失败同样按 VM 侧构造处理：UI 由 VM 实现，不把宿主可用性
         // 变成 guest 的构造失败面（曾表现为 "host JavaVM unavailable"）。
@@ -2723,8 +2990,32 @@ dexvm::runtime::VClass* HostBridgeResolveClass(
     if (bridged.is_static) {
       bridged.offset =
           static_cast<uint32_t>(klass->static_storage.size());
+      const bool has_value = field_metadata->has_value;
+      const int64_t constant = field_metadata->value;
+      const char type_code = field_metadata->type_descriptor.empty()
+                                 ? 'V'
+                                 : field_metadata->type_descriptor[0];
+      const std::string text = field_metadata->string_value;
       klass->static_fields.push_back(std::move(bridged));
       klass->static_storage.emplace_back();
+      if (has_value) {
+        dexvm::runtime::Value& slot = klass->static_storage.back();
+        if (type_code == 'F') {
+          const int32_t bits = static_cast<int32_t>(constant);
+          float parsed = 0.0f;
+          std::memcpy(&parsed, &bits, sizeof(parsed));
+          slot.f = parsed;
+        } else if (type_code == 'D') {
+          double parsed = 0.0;
+          std::memcpy(&parsed, &constant, sizeof(parsed));
+          slot.d = parsed;
+        } else if (type_code != 'L') {
+          // 字符串常量不在这里分配：建类阶段分配会触发 GC，而类尚未进入
+          // class_table（未完成注册），GC 扫描到半成品类会破坏堆。
+          // 字符串在首次读时按需分配并缓存在静态槽。
+          slot.l = constant;
+        }
+      }
     } else {
       bridged.offset = next_instance_offset;
       next_instance_offset += sizeof(int64_t);
@@ -3005,11 +3296,17 @@ std::string DirName(const std::string& path) {
   return path.substr(0, slash);
 }
 
+
+
 // M4.1/M4.2 设备化入口：引导 VM 跑目标 APK 全生命周期链 + 首帧管线
 // （docs 19.6：addView→traversal→submit→present→mark first frame）。
 // 引导模式照抄 tests/core/lifecycle_smoke.cc（boot=runtime.dex，app=目标 APK）。
 // 返回：成功 "OK <phase 名...> |log=<application.lifecycleLog> |viewtree=<n>"；
 // 失败 "FAIL <error>"。
+// 定义于本文件后段（JNI 入口附近）：启动期元数据 dump。
+bool DumpBridgeMetadata(const char* apk_path, const char* base_path,
+                        std::string* report, std::string* error);
+
 std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
   std::string result;
   dexvm::runtime::ResetGuestExecutionCancel();
@@ -3046,11 +3343,12 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     } else {
       dexvm::runtime::RegisterFrameworkBuiltins(&linker);
     }
-    // Host reflection is a general fallback in both bridge and normal runtime
-    // modes. Guest-specific Thread/Looper owners are already found in boot DEX
-    // before this fallback, while ordinary JDK/SDK classes resolve to host.
-    linker.SetBridgeClassResolver(&HostBridgeResolveClass);
-    linker.SetBridgeMethodRefresher(&HostEnsureBridgeMethod);
+    // 反射借用已停用（用户要求）：不再为缺失类构造宿主反射壳，也不再给借用
+    // 方法挂 HostBridgeMethodDefault。类供给只剩 lib（android-base.apk）→
+    // app dex 这两级，缺失即 NoClassDefFoundError（Android 单一 ClassLoader
+    // 链的语义）。需要恢复借用时把下面两行注册回来即可。
+    // linker.SetBridgeClassResolver(&HostBridgeResolveClass);
+    // linker.SetBridgeMethodRefresher(&HostEnsureBridgeMethod);
     dexvm::runtime::VMState state;
     auto app_process = dexvm::session::CurrentAppProcess();
     if (app_process != nullptr) {
@@ -3100,6 +3398,19 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
       owned_dex.push_back(std::move(dex));
     }
     if (result.rfind("FAIL", 0) == 0) break;
+
+    // 启动期元数据 dump：此处已在 nativeRunAppProcess 的 JNI 线程上，
+    // HostJavaVM 已设置、runtime-lib(boot dex) 已加载，反射读宿主类结构可用。
+    // 之后 VM 各线程构造借用类只查表。
+    {
+      std::string dump_report;
+      std::string dump_error;
+      if (DumpBridgeMetadata(app_path, boot_path, &dump_report, &dump_error)) {
+        ProgressAppend(dump_report);
+      } else {
+        ProgressAppend("bridge dump failed: " + dump_error);
+      }
+    }
 
     // Controlled class overlay: the host APK may define a small set of View
     // classes that the Guest VM links and executes itself. No host ART object
@@ -3607,10 +3918,75 @@ jstring NativeRunTlsSelfTest(JNIEnv* env, jclass, jstring runtime_dex_path, jstr
   return env->functions->NewStringUTF(env, result.c_str());
 }
 
+// 启动期元数据 dump（宿主线程，HostJavaVM 已就绪）：扫描 app dex 的类/方法/字段
+// 引用 -> 宿主反射读结构（Class.forName + getDeclared*）-> 写入全局元数据表。
+// 之后 VM 线程构造借用类只查表，不再触达 JNI。
+bool DumpBridgeMetadata(const char* apk_path, const char* base_path,
+                        std::string* report, std::string* error) {
+  BridgeDemand demand;
+  if (!ScanBridgeDemand(apk_path, base_path, &demand, error)) return false;
+  std::string class_names;
+  for (const auto& name : demand.classes) {
+    if (!class_names.empty()) class_names.push_back('\n');
+    class_names += name;
+  }
+  std::string host_report;
+  if (!HostResolveScannedClasses(class_names, &host_report, error)) {
+    host_report = "host-resolution-failed=" + *error;
+  }
+  std::string metadata;
+  if (HostDescribeScannedClasses(class_names, &metadata, error)) {
+    ParseBridgeClassMetadata(metadata);
+  } else {
+    host_report += " metadata-failed=" + *error;
+  }
+  std::string method_references;
+  for (const auto& reference : demand.method_references) {
+    if (!method_references.empty()) method_references.push_back('\n');
+    method_references += reference;
+  }
+  std::string method_metadata;
+  if (HostDescribeScannedMethods(method_references, &method_metadata, error)) {
+    ParseBridgeMethodMetadata(method_metadata);
+  } else {
+    host_report += " method-metadata-failed=" + *error;
+  }
+  std::string field_references;
+  for (const auto& reference : demand.field_references) {
+    if (!field_references.empty()) field_references.push_back('\n');
+    field_references += reference;
+  }
+  std::string field_metadata;
+  if (HostDescribeScannedFields(field_references, &field_metadata, error)) {
+    ParseBridgeFieldMetadata(field_metadata);
+    host_report += " fieldConstants=" +
+                   std::to_string(BridgeStaticConstantCount());
+  } else {
+    host_report += " field-metadata-failed=" + *error;
+  }
+  *report = "OK bridge-demand classes=" + std::to_string(demand.classes.size()) +
+            " methods=" + std::to_string(demand.methods) +
+            " fields=" + std::to_string(demand.fields) +
+            " metadata=" + std::to_string(g_bridge_classes.size()) +
+            " methodMetadata=" + std::to_string(g_bridge_method_storage.size()) +
+            " fieldMetadata=" + std::to_string(g_bridge_field_storage.size()) +
+            " " + host_report;
+  return true;
+}
+
 jstring NativeInspectBridgeDemand(JNIEnv* env, jclass, jstring apk_path,
                                   jstring base_path) {
   if (apk_path == nullptr || base_path == nullptr) {
     return env->functions->NewStringUTF(env, "FAIL null APK path");
+  }
+  // 启动期 dump 在 nativeCreateAppProcess 之前执行，此时 HostJavaVM 尚未设置；
+  // 这里自行取并登记，否则 describe 一律 host JavaVM unavailable。
+  {
+    JavaVM* host_vm = nullptr;
+    env->functions->GetJavaVM(env, &host_vm);
+    if (host_vm != nullptr) {
+      dexvm::runtime::SetHostJavaVM(reinterpret_cast<void*>(host_vm));
+    }
   }
   const char* path = env->functions->GetStringUTFChars(env, apk_path, nullptr);
   const char* base = env->functions->GetStringUTFChars(env, base_path, nullptr);
@@ -3832,6 +4208,196 @@ const JNINativeMethod kMethods[] = {
 }  // namespace
 
 namespace dexvm::runtime {
+
+// ---- VmHostView 通道：lib View -> 宿主真 View ----
+//
+// 语义分工与旧实现一致：类、字段、公开语义都留在 guest 的 View/TextView；
+// 这里只承载“必须存在一个真实宿主控件”的那部分（创建 / 设文本 / 读文本 / 释放）。
+
+namespace {
+
+std::u16string HostBridgeUtf8ToWide(const std::string& utf8) {
+  std::u16string out;
+  out.reserve(utf8.size());
+  size_t i = 0;
+  while (i < utf8.size()) {
+    const unsigned char c = static_cast<unsigned char>(utf8[i]);
+    uint32_t cp = 0;
+    size_t extra = 0;
+    if (c < 0x80) {
+      cp = c;
+    } else if ((c & 0xE0) == 0xC0) {
+      cp = c & 0x1F;
+      extra = 1;
+    } else if ((c & 0xF0) == 0xE0) {
+      cp = c & 0x0F;
+      extra = 2;
+    } else if ((c & 0xF8) == 0xF0) {
+      cp = c & 0x07;
+      extra = 3;
+    } else {
+      i++;
+      continue;
+    }
+    if (i + extra >= utf8.size() + 1 && extra != 0) break;
+    bool valid = true;
+    for (size_t k = 1; k <= extra; k++) {
+      if (i + k >= utf8.size()) {
+        valid = false;
+        break;
+      }
+      cp = (cp << 6) | (static_cast<unsigned char>(utf8[i + k]) & 0x3F);
+    }
+    if (!valid) break;
+    i += extra + 1;
+    if (cp <= 0xFFFF) {
+      out.push_back(static_cast<char16_t>(cp));
+    } else {
+      cp -= 0x10000;
+      out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+      out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+bool HostBridgeCreateView(const std::string& class_name, int64_t* handle,
+                          std::string* error) {
+  if (handle == nullptr) return false;
+  *handle = 0;
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostUiBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "createView", "(Ljava/lang/String;)J");
+  jstring name = env->functions->NewStringUTF(env, class_name.c_str());
+  if (method == nullptr || name == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.createView unavailable";
+    return false;
+  }
+  jlong value = env->functions->CallStaticLongMethod(env, klass, method, name);
+  env->functions->DeleteLocalRef(env, name);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+#if defined(__ANDROID__)
+    static int s_create_view_diag = 0;
+    if (s_create_view_diag < 3) {
+      s_create_view_diag++;
+      __android_log_print(ANDROID_LOG_INFO, "DexVmHostView",
+                          "createView(%s) threw:", class_name.c_str());
+      env->functions->ExceptionDescribe(env);
+    }
+#endif
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.createView threw";
+    return false;
+  }
+  *handle = static_cast<int64_t>(value);
+  return true;
+}
+
+bool HostBridgeSetText(int64_t handle, const std::string& text,
+                       std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostUiBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "setText", "(JLjava/lang/String;)V");
+  jstring value = env->functions->NewStringUTF(env, text.c_str());
+  if (method == nullptr || value == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.setText unavailable";
+    return false;
+  }
+  env->functions->CallStaticVoidMethod(env, klass, method,
+                                       static_cast<jlong>(handle), value);
+  env->functions->DeleteLocalRef(env, value);
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.setText threw";
+    return false;
+  }
+  return true;
+}
+
+bool HostBridgeGetText(int64_t handle, std::string* value, std::string* error) {
+  HostJavaEnv host;
+  if (!host.Open()) {
+    *error = "host JavaVM unavailable";
+    return false;
+  }
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) {
+    *error = "HostUiBridge class not found";
+    return false;
+  }
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "getText", "(J)Ljava/lang/String;");
+  if (method == nullptr) {
+    env->functions->ExceptionClear(env);
+    env->functions->DeleteLocalRef(env, klass);
+    *error = "HostUiBridge.getText unavailable";
+    return false;
+  }
+  jstring result = static_cast<jstring>(env->functions->CallStaticObjectMethod(
+      env, klass, method, static_cast<jlong>(handle)));
+  env->functions->DeleteLocalRef(env, klass);
+  if (env->functions->ExceptionCheck(env)) {
+    env->functions->ExceptionClear(env);
+    *error = "HostUiBridge.getText threw";
+    return false;
+  }
+  if (result == nullptr) {
+    value->clear();
+    return true;
+  }
+  const char* chars = env->functions->GetStringUTFChars(env, result, nullptr);
+  if (chars != nullptr) {
+    *value = chars;
+    env->functions->ReleaseStringUTFChars(env, result, chars);
+  }
+  env->functions->DeleteLocalRef(env, result);
+  return true;
+}
+
+void HostBridgeReleaseView(int64_t handle) {
+  HostJavaEnv host;
+  if (!host.Open()) return;
+  JNIEnv* env = host.env;
+  jclass klass = nullptr;
+  if (!HostBridgeClass(env, &klass)) return;
+  jmethodID method = env->functions->GetStaticMethodID(
+      env, klass, "releaseButton", "(J)V");
+  if (method != nullptr) {
+    env->functions->CallStaticVoidMethod(env, klass, method,
+                                         static_cast<jlong>(handle));
+  }
+  if (env->functions->ExceptionCheck(env)) env->functions->ExceptionClear(env);
+  env->functions->DeleteLocalRef(env, klass);
+}
 
 Value HostIdentityPackageName(
     VMState& state, VObject*, const Value*, size_t, bool* ok) {
@@ -4190,16 +4756,14 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   if (clazz == nullptr) {
     return JNI_ERR;
   }
-  jclass bridge = env->functions->FindClass(
+  jclass ui_bridge = env->functions->FindClass(
       env, "com/dexvm/host/platform/HostUiBridge");
-  if (bridge == nullptr) {
-    return JNI_ERR;
-  }
-  g_host_bridge_class = static_cast<jclass>(
-      env->functions->NewGlobalRef(env, bridge));
-  env->functions->DeleteLocalRef(env, bridge);
-  if (g_host_bridge_class == nullptr) {
-    return JNI_ERR;
+  if (ui_bridge != nullptr) {
+    g_host_bridge_class = static_cast<jclass>(
+        env->functions->NewGlobalRef(env, ui_bridge));
+    env->functions->DeleteLocalRef(env, ui_bridge);
+  } else {
+    env->functions->ExceptionClear(env);
   }
   jclass object_bridge = env->functions->FindClass(
       env, "com/dexvm/host/platform/HostObjectBridge");

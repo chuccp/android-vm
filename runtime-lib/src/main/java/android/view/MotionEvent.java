@@ -231,6 +231,16 @@ public final class MotionEvent extends InputEvent {
         return new MotionEvent(downTime, eventTime, action, x, y);
     }
 
+    /**
+     * AOSP 同形：DrawerLayout$ViewDragCallback.peekDrawer 用这个重载构造
+     * "假装按下" 的事件。缺它会让抽屉开合直接抛 NoSuchMethodError，
+     * 侧滑菜单因此永远打不开（header 也不显示）。
+     */
+    public static MotionEvent obtain(long downTime, long eventTime, int action,
+                                     float x, float y, int metaState) {
+        return new MotionEvent(downTime, eventTime, action, x, y);
+    }
+
     public static MotionEvent obtain(long downTime, long eventTime, int action,
                                      int pointerCount, PointerCoords[] pointerCoords,
                                      int metaState, int buttonState, float xPrecision,

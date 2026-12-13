@@ -108,11 +108,16 @@ public final class SceneDecoder {
         float lineSpacingExtra;
         float lineSpacingMultiplier = 1f;
         boolean includeFontPadding = true;
+        boolean navIcon;
+        boolean hasMenu;
+        final int[] padding = new int[4];
         int textSpanResourceId;
         String text = "";
         float textSize;
         int textColor;
         String contentDescription = "";
+        // 节点类名（scene_protocol 下发）：宿主据此物化真实控件类。
+        String className = "";
         int accessibilityRole;
         int accessibilityImportance;
         int accessibilityLiveRegion;
@@ -196,6 +201,10 @@ public final class SceneDecoder {
 
         public String contentDescription() {
             return contentDescription;
+        }
+
+        public String className() {
+            return className;
         }
 
         public int accessibilityRole() {
@@ -445,13 +454,17 @@ public final class SceneDecoder {
         node.lineSpacingExtra = in.getFloat();
         node.lineSpacingMultiplier = in.getFloat();
         node.includeFontPadding = in.get() != 0;
-        in.get();
-        in.getShort();
+        // 原 reserved 字节，现承载 Toolbar 导航（汉堡）图标标记。
+        node.navIcon = in.get() != 0;
+        for (int i = 0; i < 4; i++) node.padding[i] = in.getInt();
+        // 原 version 占位：低字节 = Toolbar 是否有菜单项（溢出 ⋮）。
+        node.hasMenu = in.getShort() != 0;
         node.textSpanResourceId = in.getInt();
         node.text = readString(in);
         node.textSize = in.getFloat();
         node.textColor = in.getInt();
         node.contentDescription = readString(in);
+        node.className = readString(in);
         node.accessibilityRole = in.get() & 0xFF;
         node.accessibilityImportance = in.get() & 0xFF;
         node.accessibilityLiveRegion = in.get() & 0xFF;

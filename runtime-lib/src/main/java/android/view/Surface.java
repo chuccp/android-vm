@@ -1,5 +1,6 @@
 package android.view;
 
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
@@ -18,10 +19,31 @@ public class Surface {
     private boolean valid = true;
     private int width;
     private int height;
+    // 生产端缓冲：锁画布时给出，解锁时作为一帧提交给 SurfaceTexture。
+    private Bitmap pendingBitmap;
+    // GPU 回灌目标：名字是 C++ 契约（framework_gles 的 EglSwapBuffers 按
+    // "mBitmap"/"mWidth"/"mHeight"/"mBuffer" 把 swap 后的像素写进这块位图）。
+    private Bitmap mBitmap;
 
     /** AOSP 同形：由 SurfaceTexture 生产端构造。 */
     public Surface(SurfaceTexture surfaceTexture) {
         this.surfaceTexture = surfaceTexture;
+        ensureFrameBitmap();
+    }
+
+    /** 按生产端缓冲尺寸建立回灌位图，并交给 SurfaceTexture 作为当前帧。 */
+    private void ensureFrameBitmap() {
+        int bufferWidth = width > 0 ? width
+                : (surfaceTexture != null ? surfaceTexture.getBufferWidth() : 0);
+        int bufferHeight = height > 0 ? height
+                : (surfaceTexture != null ? surfaceTexture.getBufferHeight() : 0);
+        if (bufferWidth <= 0 || bufferHeight <= 0) return;
+        if (mBitmap != null && mBitmap.getWidth() == bufferWidth
+                && mBitmap.getHeight() == bufferHeight) {
+            return;
+        }
+        mBitmap = Bitmap.createBitmap(bufferWidth, bufferHeight, Bitmap.Config.ARGB_8888);
+        if (surfaceTexture != null) surfaceTexture.attachBitmap(mBitmap);
     }
 
     public boolean isValid() {
@@ -47,19 +69,36 @@ public class Surface {
         if (surfaceTexture != null) {
             surfaceTexture.setDefaultBufferSize(width, height);
         }
+        ensureFrameBitmap();
     }
 
-    /** VM 无生产端：锁定面返回 null（AOSP 语义的"当前不可绘制"）。 */
+    /**
+     * AOSP 同形：锁定生产端缓冲。缓冲尺寸取 setDefaultBufferSize 的值，未设置时
+     * 回落到 SurfaceTexture 的缓冲尺寸；返回的 Canvas 画在这块 Bitmap 上。
+     */
     public Canvas lockCanvas(Rect dirty) {
-        return null;
+        if (!valid) return null;
+        int bufferWidth = width > 0 ? width
+                : (surfaceTexture != null ? surfaceTexture.getBufferWidth() : 0);
+        int bufferHeight = height > 0 ? height
+                : (surfaceTexture != null ? surfaceTexture.getBufferHeight() : 0);
+        if (bufferWidth <= 0) bufferWidth = 1;
+        if (bufferHeight <= 0) bufferHeight = 1;
+        if (pendingBitmap == null || pendingBitmap.getWidth() != bufferWidth
+                || pendingBitmap.getHeight() != bufferHeight) {
+            pendingBitmap = Bitmap.createBitmap(bufferWidth, bufferHeight, Bitmap.Config.ARGB_8888);
+        }
+        return new Canvas(pendingBitmap);
     }
 
     public Canvas lockHardwareCanvas() {
-        return null;
+        return lockCanvas(null);
     }
 
+    /** AOSP 同形：把锁定的画布内容作为一帧提交，并通知帧可用。 */
     public void unlockCanvasAndPost(Canvas canvas) {
-        // 无真实缓冲：解锁即空操作，保持状态一致。
+        if (!valid || pendingBitmap == null) return;
+        if (surfaceTexture != null) surfaceTexture.postBitmap(pendingBitmap);
     }
 
     @Override

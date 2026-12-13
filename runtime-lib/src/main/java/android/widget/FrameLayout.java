@@ -71,6 +71,17 @@ public class FrameLayout extends ViewGroup {
         super(context, attrs, defStyleAttr, defStyleRes);
     }
 
+    private int mGravity = UNSPECIFIED_GRAVITY;
+
+    /** 子项对齐（自定义控件常按 LinearLayout 习惯调用 setGravity）。 */
+    public void setGravity(int gravity) {
+        mGravity = gravity;
+    }
+
+    public int getGravity() {
+        return mGravity;
+    }
+
     /** 渲染管线绑定：AOSP FrameLayout.onMeasure 语义。 */
     @Override
     protected native void onMeasure(int widthMeasureSpec, int heightMeasureSpec);

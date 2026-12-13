@@ -124,6 +124,19 @@ void SetGuestViewAttached(VMState &state, bool attached) {
 
 bool GuestViewAttached(VMState &state) { return state.guest.view_attached; }
 
+// 回调存在性检查：借用类 View 上可能没有这些可选回调，直接调用会抛
+// NoSuchMethodError（虽被 ClearException 吞掉，但日志与语义都脏）。缺失即跳过。
+static bool HasViewCallback(VObject *view, const char *name,
+                            std::vector<std::string> params) {
+  if (view == nullptr || view->klass == nullptr)
+    return false;
+  VMethod probe;
+  probe.name = name;
+  probe.param_types = std::move(params);
+  probe.return_type = "V";
+  return view->klass->FindInterfaceImpl(&probe) != nullptr;
+}
+
 // AOSP View.dispatchAttachedToWindow/onWindowVisibilityChanged 近似面：
 // 父先子后，递归整树；缺省实现（内建 View NoOp）失败不中断。
 bool DispatchViewAttached(VMState &state, VObject *view, bool attached) {
@@ -137,7 +150,8 @@ bool DispatchViewAttached(VMState &state, VObject *view, bool attached) {
   }
   Value vis[1] = {};
   vis[0].i = attached ? 0 : 8; // VISIBLE / GONE（窗口不可见）
-  if (!CallVirtual(state, view, "onWindowVisibilityChanged", {"I"}, "V", vis, 1,
+  if (HasViewCallback(view, "onWindowVisibilityChanged", {"I"}) &&
+      !CallVirtual(state, view, "onWindowVisibilityChanged", {"I"}, "V", vis, 1,
                    &out)) {
     state.ClearException();
   }
@@ -190,7 +204,8 @@ bool DispatchWindowFocusChanged(VMState &state, VObject *view, bool focused) {
   Value args[1] = {};
   args[0].i = focused ? 1 : 0;
   Value out{};
-  if (!CallVirtual(state, view, "onWindowFocusChanged", {"Z"}, "V", args, 1,
+  if (HasViewCallback(view, "onWindowFocusChanged", {"Z"}) &&
+      !CallVirtual(state, view, "onWindowFocusChanged", {"Z"}, "V", args, 1,
                    &out)) {
     // 基类缺省实现 = 空转；单个 View 失败不中断整树分发。
     state.ClearException();

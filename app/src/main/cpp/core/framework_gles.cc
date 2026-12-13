@@ -454,7 +454,8 @@ Value EglSwapBuffers(VMState &state, VObject *, const Value *args, size_t n,
                                (static_cast<int32_t>(rgba[source]) << 16) |
                                (static_cast<int32_t>(rgba[source + 1]) << 8) |
                                static_cast<int32_t>(rgba[source + 2]);
-          std::memcpy(pixels->data() + (static_cast<size_t>(y) * width + x) * 8,
+          // Bitmap.mBuffer 是 int[]（ARGB_8888，元素 4 字节），步长必须按 4 走。
+          std::memcpy(pixels->data() + (static_cast<size_t>(y) * width + x) * 4,
                       &argb, sizeof(argb));
         }
       }

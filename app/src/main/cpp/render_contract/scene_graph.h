@@ -130,10 +130,18 @@ struct SceneNode {
   float line_spacing_extra = 0.0f;
   float line_spacing_multiplier = 1.0f;
   bool include_font_padding = true;
+  // Toolbar 显式设置过导航（汉堡）图标：宿主据此在工具栏左侧画三横。
+  bool has_nav_icon = false;
+  // Toolbar 有菜单项：宿主在右侧画溢出（⋮）图标。
+  bool has_menu = false;
+  // 视图内距（left/top/right/bottom）：宿主张贴到控件 padding，缺了文字会贴边。
+  int32_t padding[4] = {0, 0, 0, 0};
   std::string text;
   float text_size = 0.0f;
   uint32_t text_color = 0;
   std::string content_description;
+  // 节点类名（ViewNode.class_name 的快照）：宿主侧按它物化真实控件类。
+  std::string class_name;
 
   SceneAccessibilityRole accessibility_role = SceneAccessibilityRole::kNone;
   uint8_t accessibility_importance = 0;

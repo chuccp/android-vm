@@ -252,6 +252,10 @@ final class SceneCanvasRenderer {
             }
             return;
         }
+        // 宿主 TextView 已自行绘制背景与文本：再回放 guest 录制的绘制命令流，
+        // 同一文本会被画两次且字距口径不同而横向错位（"GUEST 线程" 显示成
+        // "GUIEST"）。宿主可绘文本时整段命令流跳过。
+        if (scene.hostViewDrawsText(node.objectId)) return;
         SceneDecoder.Resource draw = scene.resource(node.drawResourceId);
         if (draw != null) {
             long cacheKey = resourceCacheKey(node.drawResourceId, node.generation);
@@ -273,6 +277,9 @@ final class SceneCanvasRenderer {
                 || node.kind == SceneDecoder.NODE_GROUP
                 || node.kind == SceneDecoder.NODE_DRAW)) {
             if (scene.isEditorBound(node.objectId)) return;
+            // 已由宿主 TextView 自己绘制同一段文本：再画一次会与宿主字距不一致
+            // 而横向错位叠字（实证："GUEST 线程" 显示成 "GUIEST"）。
+            if (scene.hostViewDrawsText(node.objectId)) return;
             paint.setStyle(Paint.Style.FILL);
             drawSceneText(canvas, node, width, height);
         }
@@ -293,8 +300,12 @@ final class SceneCanvasRenderer {
             layout = cached.layout;
         } else {
             TextPaint textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+            // 无 textSize 的节点（Toolbar/ViewFlipper 这类容器承载标题）此前按
+            // height*0.7 兜底：168px 高的 Toolbar 会得到 117px 标题，与直装的
+            // ~20sp（约 55px）差一倍。改用约 0.33 比例并加 64px 上限。
             textPaint.setTextSize(node.textSize > 0f
-                    ? node.textSize : Math.max(12f, height * 0.7f));
+                    ? node.textSize
+                    : Math.max(12f, Math.min(height * 0.33f, 64f)));
             textPaint.setColor(node.textColor != 0 ? node.textColor : 0xFF000000);
             textPaint.setLetterSpacing(node.letterSpacing);
             if (node.textStyle != 0) {
@@ -331,6 +342,11 @@ final class SceneCanvasRenderer {
     }
 
     private static Layout.Alignment textAlignment(SceneDecoder.Node node) {
+        // Toolbar 标题在直装里是水平居中（Material Theme 的 titleTextAppearance），
+        // 而 guest 导出的 textGravity 带着 END 位，照搬会渲染成右对齐。
+        if (node.className != null && node.className.contains("Toolbar")) {
+            return Layout.Alignment.ALIGN_CENTER;
+        }
         int horizontal = node.textGravity & 0x7;
         return horizontal == 1
                 ? Layout.Alignment.ALIGN_CENTER

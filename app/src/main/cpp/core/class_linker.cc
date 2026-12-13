@@ -392,6 +392,12 @@ VClass* ClassLinker::PrimitiveClass(char type) {
   k->primitive_type = type;
   k->object_size = sizeof(ObjHeader);
   k->status = ClassStatus::kInitialized;
+  // 类镜像面：与 FindArrayClass 同口径，基元 Class 也是 java.lang.Class 实例。
+  // 缺这个槽时对象引用会被引用检查当脏引用清成 null——实证：int.class 出现在
+  // 反射参数数组里变成 null，getMethod("getPixel", int.class, int.class) 抛
+  // NullPointerException: parameter type is null。
+  auto cls_it = class_table_.find("Ljava/lang/Class;");
+  if (cls_it != class_table_.end()) k->klass = cls_it->second;
   primitive_classes_[type] = k;
   all_classes_.push_back(k);
   return k;

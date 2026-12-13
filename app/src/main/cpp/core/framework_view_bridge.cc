@@ -568,10 +568,26 @@ std::string InjectGuestObjectDrawer(VMState *vm_state, uint32_t object_id,
     return "no-view objectId=" + std::to_string(object_id);
   Value arg{};
   arg.i = open ? 1 : 0;
-  if (!CallVirtual(*vm_state, target, "onHostDrawerStateChanged", {"Z"}, "V",
-                   &arg, 1, nullptr)) {
-    if (vm_state->HasPendingException())
-      vm_state->ClearException();
+  bool dispatched = CallVirtual(*vm_state, target, "onHostDrawerStateChanged",
+                                {"Z"}, "V", &arg, 1, nullptr);
+  if (!dispatched) {
+    if (vm_state->HasPendingException()) vm_state->ClearException();
+    // 回落到真实 androidx DrawerLayout API：guest 用的是 app 自带实现，
+    // 并没有 lib 版那套 onHostDrawerStateChanged 钩子（实测 dispatch-error）。
+    // Gravity.START=0x00800003，再试 Gravity.LEFT=3 覆盖绝对左抽屉。
+    const int32_t gravities[] = {0x00800003, 3};
+    const char *method = open ? "openDrawer" : "closeDrawer";
+    for (int32_t gravity : gravities) {
+      Value gargs[1] = {};
+      gargs[0].i = gravity;
+      if (CallVirtual(*vm_state, target, method, {"I"}, "V", gargs, 1, nullptr)) {
+        dispatched = true;
+        break;
+      }
+      if (vm_state->HasPendingException()) vm_state->ClearException();
+    }
+  }
+  if (!dispatched) {
     return "dispatch-error objectId=" + std::to_string(object_id);
   }
   return "dispatched objectId=" + std::to_string(object_id) +

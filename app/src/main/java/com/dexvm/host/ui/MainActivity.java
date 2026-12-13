@@ -140,7 +140,9 @@ public class MainActivity extends Activity {
                         MainActivity.this.finishRun(label, report);
                     }
                 });
-        HostObjectBridge.install(this);
+        // UI 桥接恢复：HostUiBridge.install 会同时装好 HostObjectBridge，并缓存
+        // 宿主 Activity/main Handler（宿主 UI 操作与 main-thread 投递的落点）。
+        com.dexvm.host.platform.HostUiBridge.install(this);
         HostApplication.from(this).startHostWorkers();
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         buildUi();

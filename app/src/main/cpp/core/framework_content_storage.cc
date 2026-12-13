@@ -738,6 +738,20 @@ Value CtxGetPackageManager(VMState& state, VObject* self, const Value* args, siz
     std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
     pm = g_context_pm;
   }
+  if (pm == nullptr && state.linker != nullptr) {
+    // app 态（无 exam 装配）：按 lib 的 concrete PackageManager 懒建进程级单例。
+    // 实证：直跑线在 Context.getPackageManager() 处抛 IllegalStateException
+    // "no PackageManager installed"，整条线与直装不一致地中断。
+    VClass* pm_class = state.linker->FindClass("Landroid/content/pm/PackageManager;");
+    if (pm_class != nullptr) {
+      VObject* created = state.linker->AllocObject(pm_class);
+      if (created != nullptr) {
+        std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+        if (g_context_pm == nullptr) g_context_pm = created;
+        pm = g_context_pm;
+      }
+    }
+  }
   if (pm == nullptr) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", "no PackageManager installed");
     *ok = false;
@@ -758,6 +772,30 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
   {
     std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
     app_info = g_context_app_info;
+  }
+  if (app_info == nullptr && state.linker != nullptr) {
+    // app 态：同样懒建 ApplicationInfo（packageName 取当前 guest 进程名）。
+    VClass* info_class = state.linker->FindClass("Landroid/content/pm/ApplicationInfo;");
+    if (info_class != nullptr) {
+      VObject* created = state.linker->AllocObject(info_class);
+      if (created != nullptr) {
+        const std::string name = state.guest.current_process_name;
+        for (const VField& field : info_class->instance_fields) {
+          if (field.name != "packageName" || field.type_descriptor != "Ljava/lang/String;") {
+            continue;
+          }
+          VString* text = state.linker->AllocString(
+              std::u16string(name.begin(), name.end()));
+          if (text != nullptr) {
+            std::memcpy(created->field_data() + field.offset, &text, sizeof(text));
+          }
+          break;
+        }
+        std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+        if (g_context_app_info == nullptr) g_context_app_info = created;
+        app_info = g_context_app_info;
+      }
+    }
   }
   if (app_info == nullptr) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", "no ApplicationInfo installed");

@@ -1,0 +1,93 @@
+package android.media;
+
+/**
+ * Guest 侧 android.media.AudioManager（lib owner，最小面）。
+ *
+ * <p>流类型常量与音量/铃声状态面；真实音频输出由宿主音频通道承接。
+ * VideoView 等控件与直跑线夹具会取它，缺类会让整条线中断。
+ */
+public class AudioManager {
+
+    public static final int STREAM_VOICE_CALL = 0;
+    public static final int STREAM_SYSTEM = 1;
+    public static final int STREAM_RING = 2;
+    public static final int STREAM_MUSIC = 3;
+    public static final int STREAM_ALARM = 4;
+    public static final int STREAM_NOTIFICATION = 5;
+
+    public static final int ADJUST_RAISE = 1;
+    public static final int ADJUST_LOWER = -1;
+    public static final int ADJUST_SAME = 0;
+
+    public static final int RINGER_MODE_SILENT = 0;
+    public static final int RINGER_MODE_VIBRATE = 1;
+    public static final int RINGER_MODE_NORMAL = 2;
+
+    public static final String ACTION_AUDIO_BECOMING_NOISY = "android.media.AUDIO_BECOMING_NOISY";
+
+    private int mMusicVolume = 8;
+    private int mRingerMode = RINGER_MODE_NORMAL;
+
+    public int getStreamVolume(int streamType) {
+        return streamType == STREAM_MUSIC ? mMusicVolume : 0;
+    }
+
+    public int getStreamMaxVolume(int streamType) {
+        return 15;
+    }
+
+    public void setStreamVolume(int streamType, int index, int flags) {
+        if (streamType == STREAM_MUSIC) mMusicVolume = index;
+    }
+
+    public void adjustStreamVolume(int streamType, int direction, int flags) {
+        if (streamType != STREAM_MUSIC) return;
+        mMusicVolume += direction == ADJUST_RAISE ? 1 : (direction == ADJUST_LOWER ? -1 : 0);
+        if (mMusicVolume < 0) mMusicVolume = 0;
+        if (mMusicVolume > 15) mMusicVolume = 15;
+    }
+
+    public boolean isMusicActive() {
+        return false;
+    }
+
+    public boolean isWiredHeadsetOn() {
+        return false;
+    }
+
+    public boolean isSpeakerphoneOn() {
+        return false;
+    }
+
+    public void setSpeakerphoneOn(boolean on) {
+    }
+
+    public int getRingerMode() {
+        return mRingerMode;
+    }
+
+    public void setRingerMode(int ringerMode) {
+        mRingerMode = ringerMode;
+    }
+
+    public int getMode() {
+        return 0;
+    }
+
+    public void setMode(int mode) {
+    }
+
+    /** AOSP 同形：按方向枚举音频设备（VM 无真实音频后端时返回已登记的内建设备）。 */
+    public AudioDeviceInfo[] getDevices(int flags) {
+        return new AudioDeviceInfo[] {
+            new AudioDeviceInfo(1, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, false, true, "speaker"),
+            new AudioDeviceInfo(2, AudioDeviceInfo.TYPE_BUILTIN_MIC, true, false, "mic")
+        };
+    }
+
+    public void requestAudioFocus(Object listener, int streamType, int durationHint) {
+    }
+
+    public void abandonAudioFocus(Object listener) {
+    }
+}

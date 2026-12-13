@@ -108,6 +108,11 @@ Value RafNativeSize(VMState& state, VObject* self, const Value* args, size_t n, 
 Value RafNativeWriteAt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ByteBufferAllocateDirect(VMState& state, VObject* self, const Value* args, size_t n,
                                bool* ok);
+// DirectByteBuffer 的地址形字节缝（lib 只留状态，读写落本机地址）。
+Value DirectByteBufferNativeGet(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok);
+Value DirectByteBufferNativeSet(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok);
 // java.net.NetworkInterface（builtins_io.cc；ifaddrs 枚举）
 Value NetIfInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value NetIfGetAll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

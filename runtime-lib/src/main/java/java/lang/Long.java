@@ -12,7 +12,7 @@ public final class Long extends Number implements Comparable<Long> {
     public static final int SIZE = 64;
     public static final int BYTES = 8;
 
-    public static final Class<Long> TYPE = long.class;
+    public static final Class<Long> TYPE = (Class<Long>) VmPrimitiveTypes.type('J');
 
     private final long value;
 
@@ -188,5 +188,78 @@ public final class Long extends Number implements Comparable<Long> {
 
     public static int signum(long i) {
         return i < 0L ? -1 : (i == 0L ? 0 : 1);
+    }
+
+    // ---- 位运算面（AOSP Long 同口径；缺 bitCount 会让 RecyclerView 的
+    // StableIdKeyProvider/DiffUtil 路径抛 NoSuchMethodError 打断整窗 measure） ----
+
+    public static int bitCount(long i) {
+        long v = i;
+        int n = 0;
+        while (v != 0L) {
+            n += (int) (v & 1L);
+            v = v >>> 1;
+        }
+        return n;
+    }
+
+    public static int numberOfLeadingZeros(long i) {
+        if (i == 0L) return 64;
+        int n = 0;
+        long v = i;
+        while ((v & 0x8000000000000000L) == 0L) {
+            n++;
+            v = v << 1;
+        }
+        return n;
+    }
+
+    public static int numberOfTrailingZeros(long i) {
+        if (i == 0L) return 64;
+        int n = 0;
+        long v = i;
+        while ((v & 1L) == 0L) {
+            n++;
+            v = v >>> 1;
+        }
+        return n;
+    }
+
+    public static long highestOneBit(long i) {
+        return i == 0L ? 0L : (1L << (63 - numberOfLeadingZeros(i)));
+    }
+
+    public static long lowestOneBit(long i) {
+        return i == 0L ? 0L : (i & -i);
+    }
+
+    public static long reverse(long i) {
+        long v = i;
+        long r = 0L;
+        for (int n = 0; n < 64; n++) {
+            r = (r << 1) | (v & 1L);
+            v = v >>> 1;
+        }
+        return r;
+    }
+
+    public static long reverseBytes(long i) {
+        long v = i;
+        long r = 0L;
+        for (int n = 0; n < 8; n++) {
+            r = (r << 8) | (v & 0xFFL);
+            v = v >>> 8;
+        }
+        return r;
+    }
+
+    public static long rotateLeft(long i, int distance) {
+        int d = distance & 63;
+        return d == 0 ? i : ((i << d) | (i >>> (64 - d)));
+    }
+
+    public static long rotateRight(long i, int distance) {
+        int d = distance & 63;
+        return d == 0 ? i : ((i >>> d) | (i << (64 - d)));
     }
 }

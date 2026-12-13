@@ -2784,6 +2784,30 @@ Value ClsNewInstance(VMState &state, VObject *self, const Value *args, size_t n,
   return out;
 }
 
+Value VmPrimitiveTypeOf(VMState &state, VObject *self, const Value *args,
+                         size_t n, bool *ok) {
+  (void)self;
+  *ok = true;
+  Value result{};
+  if (n < 1) {
+    *ok = false;
+    return result;
+  }
+  const char code = static_cast<char>(args[0].i);
+  VClass *k = state.linker != nullptr ? state.linker->PrimitiveClass(code) : nullptr;
+  if (k == nullptr) {
+    ThrowOOM(state, "VmPrimitiveTypes.type");
+    *ok = false;
+    return result;
+  }
+  if (k->klass == nullptr) {
+    VClass *class_class = state.linker->FindClass("Ljava/lang/Class;");
+    if (class_class != nullptr) k->klass = class_class;
+  }
+  result.ref = reinterpret_cast<ObjHeader *>(k);
+  return result;
+}
+
 Value ClassGetPrimitiveClass(VMState &state, VObject *self, const Value *args,
                              size_t n, bool *ok) {
   (void)self;

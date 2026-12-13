@@ -363,8 +363,14 @@ public final class HostObjectBridge {
     public static String invokeObject(long handle, String className, String methodName,
                                       String descriptor, String encodedArgs)
             throws Exception {
-        Object target = OBJECTS.get(handle);
-        if (target == null) throw new IllegalStateException("unknown host object: " + handle);
+        // 句柄可能来自 createView（登记在 HOST_VIEWS）或 createObject（OBJECTS）：
+        // 两张表都要查，否则宿主视图的调用会以 "unknown host object" 抛出。
+        Object resolved = OBJECTS.get(handle);
+        if (resolved == null) resolved = HOST_VIEWS.get(handle);
+        if (resolved == null) {
+            throw new IllegalStateException("unknown host object: " + handle);
+        }
+        final Object target = resolved;
         if (target instanceof View) {
             return runOnMain(() -> invokeReflective(
                     target, className, methodName, descriptor, encodedArgs, false));
@@ -581,7 +587,20 @@ public final class HostObjectBridge {
                 }
                 return "n:";
             }
-            throw error;
+            // 反射调用内部抛错：把 cause 的类型/消息/前几帧栈一起带出去，
+            // 否则宿主侧只剩一句 InvocationTargetException，定位不到失败点。
+            Throwable cause = error.getCause() != null ? error.getCause() : error;
+            StringBuilder detail = new StringBuilder();
+            detail.append(cause.getClass().getName()).append(": ")
+                    .append(cause.getMessage());
+            StackTraceElement[] frames = cause.getStackTrace();
+            int limit = Math.min(frames.length, 6);
+            for (int i = 0; i < limit; i++) {
+                detail.append(" | ").append(frames[i].toString());
+            }
+            throw new IllegalStateException(
+                    "invoke " + className + "." + methodName + descriptor
+                            + " -> " + detail, cause);
         }
         return encodeValue(result, method.getReturnType());
     }
@@ -605,7 +624,7 @@ public final class HostObjectBridge {
         for (int i = 0; i < types.length; i++) {
             String value = values.get(i);
             if ("n:".equals(value)) out[i] = null;
-            else if (value.startsWith("s:")) out[i] = value.substring(2);
+            else if (value.startsWith("s:")) out[i] = unescapeArg(value.substring(2));
             else if (value.startsWith("a:") && types[i].isArray()) {
                 out[i] = decodeArrayValue(value.substring(2), types[i]);
             }
@@ -655,6 +674,23 @@ public final class HostObjectBridge {
             Array.set(array, i, decodeScalar(element, component));
         }
         return array;
+    }
+
+    /** 还原 C++ 侧 EscapeBridgeString 的转义（%25/%0A/%0D）。 */
+    private static String unescapeArg(String text) {
+        if (text.indexOf('%') < 0) return text;
+        StringBuilder out = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch == '%' && i + 2 < text.length()) {
+                String code = text.substring(i + 1, i + 3);
+                if ("25".equals(code)) { out.append('%'); i += 2; continue; }
+                if ("0A".equals(code)) { out.append('\n'); i += 2; continue; }
+                if ("0D".equals(code)) { out.append('\r'); i += 2; continue; }
+            }
+            out.append(ch);
+        }
+        return out.toString();
     }
 
     private static Object decodeScalar(String value, Class<?> type) {
@@ -945,7 +981,11 @@ public final class HostObjectBridge {
             throw new IllegalStateException("host UI bridge timeout");
         }
         if (failure.get() != null) {
-            throw new IllegalStateException("host UI bridge failure", failure.get());
+            // 把真实原因并进消息：只抛包装异常时，VM 侧日志只能看到
+            // "host UI bridge failure"，无法判断是签名不匹配、目标不可达还是
+            // 反射调用本身抛错。
+            throw new IllegalStateException(
+                    "host UI bridge failure: " + failure.get(), failure.get());
         }
         return value.get();
     }

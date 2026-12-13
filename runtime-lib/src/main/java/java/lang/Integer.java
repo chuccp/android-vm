@@ -18,7 +18,7 @@ public final class Integer extends Number implements Comparable<Integer> {
 
     // primitive 类镜像：dex 侧是 const-class I，VM 的 FindClass 对单字符描述符
     // 走 PrimitiveClass，与 AOSP 的 Integer.TYPE == int.class 同义。
-    public static final Class<Integer> TYPE = int.class;
+    public static final Class<Integer> TYPE = (Class<Integer>) VmPrimitiveTypes.type('I');
 
     private final int value;
 

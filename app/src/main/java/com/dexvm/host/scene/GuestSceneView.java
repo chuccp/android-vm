@@ -18,13 +18,17 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import com.dexvm.host.NativeBridge;
+import com.dexvm.host.platform.HostUiBridge;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Generic renderer for Guest-owned View semantics. Ordinary Guest nodes are
@@ -45,6 +49,7 @@ public final class GuestSceneView extends FrameLayout {
     private final Map<Integer, View> hostViewRoots = new HashMap<>();
     private final Map<View, Runnable> pendingPositions = new HashMap<>();
     private final List<SceneCanvasBand> renderBands = new ArrayList<>();
+    private int bandDiagLogs = 0;  // TEMP DIAG 计数器（定位后移除）
     private final List<SceneDecoder.Node> orderedNodes = new ArrayList<>();
     private final GuestAccessibilityBridge accessibility;
     private final SceneAccessibilityAnchor accessibilityAnchor;
@@ -141,6 +146,11 @@ public final class GuestSceneView extends FrameLayout {
         }
         Map<Integer, SceneDecoder.Resource> previousResources = frame == null
                 ? Collections.emptyMap() : frame.resources;
+        maybeRunHostReadbackProbe();
+        probeHandleNodes = 0;
+        probeAttached = 0;
+        probeMaterialized = 0;
+        probeTextFilled = 0;
         frame = decoded;
         enrichHostBackedText();
         renderer.syncResources(previousResources, decoded.resources);
@@ -165,6 +175,210 @@ public final class GuestSceneView extends FrameLayout {
         syncEditor();
         syncHostViews();
         rebuildSurfaceViews();
+        if (sceneProbeEnabled()) {
+            android.util.Log.i("DexVmScene",
+                    "scene probe revision=" + decoded.revision
+                            + " nodes=" + frame.nodes.size()
+                            + " handleNodes=" + probeHandleNodes
+                            + " attached=" + probeAttached
+                            + " materialized=" + probeMaterialized
+                            + " textRead=" + probeTextFilled);
+            // 逐节点：宿主视图节点到底带了什么类名/文本，宿主侧实际物化成了什么类型。
+            int logged = 0;
+            for (SceneDecoder.Node node : frame.nodes) {
+                if (node.kind != SceneDecoder.NODE_HOST_VIEW) continue;
+                if (logged >= 8) break;
+                logged++;
+                View hostView = node.hostViewId == 0
+                        ? null : HostUiBridge.hostView(node.hostViewId);
+                android.util.Log.i("DexVmScene",
+                        "host node id=" + node.objectId
+                                + " class=" + node.className
+                                + " textLen=" + (node.text == null ? -1 : node.text.length())
+                                + " hostHandle=" + node.hostViewId
+                                + " hostView=" + (hostView == null
+                                        ? "null" : hostView.getClass().getSimpleName())
+                                + " hostText=" + (hostView instanceof TextView
+                                        ? String.valueOf(((TextView) hostView).getText()) : "-"));
+            }
+            // 聚合统计：正面积 / 可见 / 带文本 / 宿主视图可见性。
+            int areaOk = 0;
+            int visibleNodes = 0;
+            int textNodes = 0;
+            int hostNodes = 0;
+            int hostVisible = 0;
+            for (SceneDecoder.Node node : frame.nodes) {
+                int w = node.bounds[2] - node.bounds[0];
+                int h = node.bounds[3] - node.bounds[1];
+                if (w > 0 && h > 0) areaOk++;
+                if ((node.flags & SceneDecoder.FLAG_VISIBLE) != 0) visibleNodes++;
+                if (node.text != null && node.text.length() > 0) textNodes++;
+                if (node.kind == SceneDecoder.NODE_HOST_VIEW) {
+                    hostNodes++;
+                    View hostView = node.hostViewId == 0
+                            ? null : HostUiBridge.hostView(node.hostViewId);
+                    if (hostView != null && hostView.getVisibility() == VISIBLE) hostVisible++;
+                }
+            }
+            // 有面积的文本节点坐标（定位同行叠字：两个节点是否同坐标）。
+            // TEMP DIAG（Toolbar 图标缺失归因；定位后移除）：打印 Toolbar 子树。
+            {
+                java.util.Map<Integer, SceneDecoder.Node> byId = new java.util.HashMap<>();
+                for (SceneDecoder.Node n : frame.nodes) byId.put(n.objectId, n);
+                int toolbarLogged = 0;
+                for (SceneDecoder.Node n : frame.nodes) {
+                    SceneDecoder.Node cur = n;
+                    boolean inToolbar = false;
+                    for (int d = 0; cur != null && d < 16; d++) {
+                        if (cur.className != null && cur.className.contains("Toolbar")) {
+                            inToolbar = true;
+                            break;
+                        }
+                        if (cur.parentId == 0xFFFFFFFF) break;
+                        cur = byId.get(cur.parentId);
+                    }
+                    if (!inToolbar || toolbarLogged >= 14) continue;
+                    toolbarLogged++;
+                    android.util.Log.i("DexVmScene",
+                            "tb id=" + n.objectId + " cls=" + n.className
+                                    + " kind=" + n.kind
+                                    + " bounds=" + n.bounds[0] + "," + n.bounds[1] + ","
+                                    + n.bounds[2] + "," + n.bounds[3]
+                                    + " vis=" + (n.flags & SceneDecoder.FLAG_VISIBLE)
+                                    + " img=" + n.imageResourceId
+                                    + " bgRes=" + n.backgroundResourceId
+                                    + " draw=" + n.drawResourceId
+                                    + " navIcon=" + n.navIcon
+                                    + " textLen=" + (n.text == null ? -1 : n.text.length()));
+                }
+            }
+            // TEMP DIAG（抽屉行背景/选中态归因；定位后移除）
+            {
+                java.util.Map<Integer, SceneDecoder.Node> byId = new java.util.HashMap<>();
+                for (SceneDecoder.Node n : frame.nodes) byId.put(n.objectId, n);
+                int dl = 0;
+                for (SceneDecoder.Node n : frame.nodes) {
+                    SceneDecoder.Node cur = n;
+                    boolean inDrawer = false;
+                    for (int d = 0; cur != null && d < 16; d++) {
+                        if (cur.className != null && cur.className.contains("DrawerLayout")) { inDrawer = true; break; }
+                        if (cur.parentId == 0xFFFFFFFF) break;
+                        cur = byId.get(cur.parentId);
+                    }
+                    if (!inDrawer || n.text == null || n.text.length() == 0 || dl >= 12) continue;
+                    dl++;
+                    android.util.Log.i("DexVmScene",
+                            "drow id=" + n.objectId + " cls=" + n.className
+                                    + " text=" + n.text
+                                    + " bgColor=" + Integer.toHexString(n.backgroundColor)
+                                    + " bgRes=" + n.backgroundResourceId
+                                    + " flags=" + n.flags);
+                }
+            }
+            // TEMP DIAG（抽屉 header 子项归因）：header 容器两个子项的几何/可见性。
+            if (frame != null) {
+                SceneDecoder.Node dr = openDrawerNode();
+                if (dr != null) {
+                    for (SceneDecoder.Node n : frame.nodes) {
+                        if (n.parentId != dr.objectId) continue;
+                        for (SceneDecoder.Node kid : childrenOf(n.objectId)) {
+                            android.util.Log.i("DexVmScene",
+                                    "dhkid parent=" + n.objectId + " id=" + kid.objectId
+                                            + " cls=" + kid.className
+                                            + " bounds=" + kid.bounds[0] + "," + kid.bounds[1]
+                                            + "," + kid.bounds[2] + "," + kid.bounds[3]
+                                            + " vis=" + (kid.flags & SceneDecoder.FLAG_VISIBLE)
+                                            + " text=" + kid.text);
+                        }
+                    }
+                }
+            }
+            // TEMP DIAG（抽屉 header 高度归因）：打 header 容器及其子项几何。
+            if (frame != null) {
+                SceneDecoder.Node dr = openDrawerNode();
+                if (dr != null) {
+                    for (SceneDecoder.Node n : frame.nodes) {
+                        if (n.parentId != dr.objectId) continue;
+                        int h = n.bounds[3] - n.bounds[1];
+                        android.util.Log.i("DexVmScene",
+                                "dhead id=" + n.objectId + " cls=" + n.className
+                                        + " bounds=" + n.bounds[0] + "," + n.bounds[1] + ","
+                                        + n.bounds[2] + "," + n.bounds[3]
+                                        + " h=" + h
+                                        + " pad=" + n.padding[0] + "," + n.padding[1] + ","
+                                        + n.padding[2] + "," + n.padding[3]
+                                        + " kids=" + childrenOf(n.objectId).size());
+                    }
+                }
+            }
+            int boxLogged = 0;
+            for (SceneDecoder.Node node : frame.nodes) {
+                if (boxLogged >= 26) break;
+                int tw = node.bounds[2] - node.bounds[0];
+                int th = node.bounds[3] - node.bounds[1];
+                if (tw <= 0 || th <= 0) continue;
+                boxLogged++;
+                View hv = node.hostViewId == 0 ? null : HostUiBridge.hostView(node.hostViewId);
+                float ax = -1f;
+                float ay = -1f;
+                if (hv != null) {
+                    ax = hv.getX();
+                    ay = hv.getY();
+                }
+                android.util.Log.i("DexVmScene",
+                        "box id=" + node.objectId + " parent=" + node.parentId
+                                + " cls=" + node.className
+                                + " bounds=" + node.bounds[0] + "," + node.bounds[1]
+                                + "," + node.bounds[2] + "," + node.bounds[3]
+                                + " host=" + (hv == null ? "null" : hv.getClass().getSimpleName())
+                                + " xy=" + ax + "," + ay
+                                + " hText=" + (hv instanceof TextView
+                                        ? String.valueOf(((TextView) hv).getText()) : "-"));
+            }
+            // 直接子视图全量：宿主物化视图 + 画布带，看是否有游离视图叠在同一处。
+            android.util.Log.i("DexVmScene", "children count=" + getChildCount());
+            for (int ci = 0; ci < getChildCount(); ci++) {
+                View child = getChildAt(ci);
+                if (child == null) continue;
+                String ct = child instanceof TextView
+                        ? String.valueOf(((TextView) child).getText()) : "-";
+                android.util.Log.i("DexVmScene",
+                        "child[" + ci + "] " + child.getClass().getSimpleName()
+                                + " xy=" + child.getX() + "," + child.getY()
+                                + " size=" + child.getWidth() + "x" + child.getHeight()
+                                + " vis=" + child.getVisibility()
+                                + " text=" + ct);
+            }
+            android.util.Log.i("DexVmScene",
+                    "scene stats nodes=" + frame.nodes.size()
+                            + " areaOk=" + areaOk
+                            + " visible=" + visibleNodes
+                            + " text=" + textNodes
+                            + " hostNodes=" + hostNodes
+                            + " hostVisible=" + hostVisible
+                            + " selfVis=" + getVisibility()
+                            + " selfSize=" + getWidth() + "x" + getHeight()
+                            + " childCount=" + getChildCount());
+            // 全量节点几何：确认“没画出来”是边界为零、不可见，还是被裁掉。
+            int geomLogged = 0;
+            for (SceneDecoder.Node node : frame.nodes) {
+                if (geomLogged >= 40) break;
+                int gw = node.bounds[2] - node.bounds[0];
+                int gh = node.bounds[3] - node.bounds[1];
+                // 只看“有宽度但高度塌缩”和“完全为零”的节点，噪声最小。
+                if (gw > 0 && gh > 0) continue;
+                geomLogged++;
+                android.util.Log.i("DexVmScene",
+                        "geom id=" + node.objectId
+                                + " cls=" + node.className
+                                + " kind=" + node.kind
+                                + " parent=" + node.parentId
+                                + " bounds=" + node.bounds[0] + "," + node.bounds[1]
+                                + "," + node.bounds[2] + "," + node.bounds[3]
+                                + " vis=" + (node.flags & SceneDecoder.FLAG_VISIBLE)
+                                + " textLen=" + (node.text == null ? -1 : node.text.length()));
+            }
+        }
         if (patch != null && !patch.damageRects.isEmpty()) {
             for (int[] damage : patch.damageRects) {
                 if (damage[2] > damage[0] && damage[3] > damage[1]) {
@@ -328,6 +542,29 @@ public final class GuestSceneView extends FrameLayout {
                 renderer.drawNodeBackground(canvas, node);
             }
         }
+        // 抽屉选中行底色（必须在节点背景循环之后画，否则被抽屉容器的白底盖掉）：
+        // guest 侧是 selector 状态图，导出的 bgColor/bgRes 都是 0，宿主拿不到行背景。
+        if (frame != null) {
+            SceneDecoder.Node openDrawer = openDrawerNode();
+            if (openDrawer != null) {
+                final int drawerWidth = openDrawer.bounds[2] - openDrawer.bounds[0];
+                final float drawerLeft = absoluteOrigin(openDrawer)[0];
+                if (drawerWidth > 0) {
+                    for (SceneDecoder.Node node : frame.nodes) {
+                        if (node.text == null || node.text.length() == 0) continue;
+                        if (Color.alpha(node.textColor) == 0) continue;
+                        if (node.textColor == 0xFF000000 || node.textColor == 0xFF333333) continue;
+                        float[] textOrigin = absoluteOrigin(node);
+                        float top = textOrigin[1] - Math.max(node.padding[1], 18);
+                        float bottom = textOrigin[1] + (node.bounds[3] - node.bounds[1])
+                                + Math.max(node.padding[3], 18);
+                        sceneBackgroundPaint.setColor((node.textColor & 0x00FFFFFF) | 0x14000000);
+                        canvas.drawRect(drawerLeft, top, drawerLeft + drawerWidth, bottom,
+                                sceneBackgroundPaint);
+                    }
+                }
+            }
+        }
         for (SceneDecoder.Layer layer : frame.layers) {
             if (layer.dim > 0f) {
                 int alpha = Math.max(0, Math.min(255, Math.round(layer.dim * 255f)));
@@ -339,6 +576,45 @@ public final class GuestSceneView extends FrameLayout {
     @Override
     protected void dispatchDraw(Canvas canvas) {
         super.dispatchDraw(canvas);
+        // Toolbar 导航（汉堡）图标：必须在子视图之后画，否则会被画布带的不透明
+        // 背景覆盖（实测放在 onDraw 里完全不显示）。guest 只维护"已设置"状态。
+        if (frame != null) {
+            for (SceneDecoder.Node node : frame.nodes) {
+                if (!node.navIcon) continue;
+                final int nw = node.bounds[2] - node.bounds[0];
+                final int nh = node.bounds[3] - node.bounds[1];
+                if (nw <= 0 || nh <= 0) continue;
+                float[] origin = absoluteOrigin(node);
+                final float half = Math.min(nw, nh) * 0.105f;
+                final float centerX = origin[0] + Math.max(half + 12f, nw * 0.085f);
+                final float centerY = origin[1] + nh * 0.5f;
+                final float stroke = Math.max(2f, nh * 0.035f);
+                sceneBackgroundPaint.setColor(node.textColor != 0 ? node.textColor : 0xFF0E3B33);
+                for (int bar = -1; bar <= 1; bar++) {
+                    float y = centerY + bar * half * 0.66f;
+                    canvas.drawRect(centerX - half, y - stroke / 2f,
+                            centerX + half, y + stroke / 2f, sceneBackgroundPaint);
+                }
+            }
+        }
+        // Toolbar 溢出菜单（⋮）：guest 只导出"有菜单项"，三个点由宿主画。
+        if (frame != null) {
+            for (SceneDecoder.Node node : frame.nodes) {
+                if (!node.hasMenu) continue;
+                final int nw = node.bounds[2] - node.bounds[0];
+                final int nh = node.bounds[3] - node.bounds[1];
+                if (nw <= 0 || nh <= 0) continue;
+                float[] origin = absoluteOrigin(node);
+                final float radius = Math.max(2.5f, nh * 0.028f);
+                final float cx = origin[0] + nw - radius * 3.4f;
+                final float cy = origin[1] + nh * 0.5f;
+                sceneBackgroundPaint.setColor(node.textColor != 0 ? node.textColor : 0xFF0E3B33);
+                for (int dot = -1; dot <= 1; dot++) {
+                    float y = cy + dot * radius * 2.1f;
+                    canvas.drawCircle(cx, y, radius, sceneBackgroundPaint);
+                }
+            }
+        }
         int drawerWidth = openDrawerWidth();
         if (drawerWidth > 0 && drawerWidth < getWidth()) {
             canvas.drawRect(drawerWidth, 0, getWidth(), getHeight(),
@@ -378,6 +654,17 @@ public final class GuestSceneView extends FrameLayout {
             }
         }
         return null;
+    }
+
+    /** 场景里 DrawerLayout 节点的 objectId（手势开合回灌用）。 */
+    private int drawerObjectId() {
+        if (frame == null) return 0;
+        for (SceneDecoder.Node node : frame.nodes) {
+            if (node.className != null && node.className.contains("DrawerLayout")) {
+                return node.objectId;
+            }
+        }
+        return 0;
     }
 
     private SceneDecoder.Node drawerHeaderNode(SceneDecoder.Node drawer) {
@@ -532,6 +819,21 @@ public final class GuestSceneView extends FrameLayout {
             pressedLongObjectId = 0;
         }
         dispatchRawTouch(event);
+        // 抽屉开合：guest 侧 ViewDragHelper 的拖动位移会被反复重置（实测抽屉
+        // 只在小范围内抖动、每帧回弹），因此按边缘滑动意图走既有 drawer 回灌
+        // 通道下发开合，确保侧滑菜单（含 header）能真正出现。
+        if (action == MotionEvent.ACTION_UP) {
+            final float dx = event.getX() - downX;
+            final float dy = event.getY() - downY;
+            final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            final int threshold = Math.max(slop * 4, 60);
+            if (Math.abs(dx) > threshold && Math.abs(dx) > Math.abs(dy)) {
+                final int drawerId = drawerObjectId();
+                if (drawerId != 0) {
+                    NativeBridge.nativeDispatchViewDrawer(drawerId, dx > 0);
+                }
+            }
+        }
         if (action == MotionEvent.ACTION_UP && !longPressFired
                 && pressedHostClickObjectId != 0) {
             int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
@@ -679,6 +981,25 @@ public final class GuestSceneView extends FrameLayout {
         return editor != null && editor.boundObjectId() == objectId;
     }
 
+    /**
+     * 该节点是否已由宿主 TextView 自行绘制文本。
+     *
+     * <p>宿主 TextView 会画自己的文字；画布带若再用 StaticLayout 画同一段文本，
+     * 两份字距口径不同就会横向错位叠字（实证："GUEST 线程" 显示成 "GUIEST"）。
+     * 只在宿主视图确实是能画文本的类型（TextView 系）时才抑制画布文本。
+     */
+    boolean hostViewDrawsText(int objectId) {
+        // 两条物化路径都要覆盖：hostViewRoots（本地物化表）与 hostViewId（宿主句柄）。
+        View root = hostViewRoots.get(objectId);
+        if (root == null) {
+            SceneDecoder.Node node = node(objectId);
+            if (node != null && node.hostViewId != 0) {
+                root = HostUiBridge.hostView(node.hostViewId);
+            }
+        }
+        return root instanceof TextView;
+    }
+
     private void rebuildSurfaceViews() {
         if (frame == null) return;
         Map<Integer, SceneDecoder.Node> wanted = new HashMap<>();
@@ -714,20 +1035,92 @@ public final class GuestSceneView extends FrameLayout {
         accessibilityAnchor.bringToFront();
     }
 
+    // 真实场景统计（marker 文件 host_scene_probe 触发，仅诊断面）：
+    // 记录本帧里“带宿主句柄的节点”数量、挂载/物化数量与回读成功数量，
+    // 用来确认真机真实场景下 createView 物化与 enrichHostBackedText 都生效。
+    private static boolean sSceneProbeChecked;
+    private static boolean sSceneProbeEnabled;
+    private int probeHandleNodes;
+    private int probeAttached;
+    private int probeMaterialized;
+    private int probeTextFilled;
+
+    // 合成句柄 -> 已物化的宿主 View。Guest 每帧下发的是由 object_id 派生的合成
+    // 句柄（scene_protocol 的 0x40000000 段），而 createView 每次返回新的真实
+    // 句柄；不按合成句柄缓存就会每帧重建宿主控件（文本每次重推、旧控件泄漏）。
+    private final Map<Integer, View> syntheticHostViews = new HashMap<>();
+
+    private boolean sceneProbeEnabled() {
+        if (!sSceneProbeChecked) {
+            sSceneProbeChecked = true;
+            sSceneProbeEnabled = new java.io.File(
+                    getContext().getFilesDir(), "host_scene_probe").exists();
+        }
+        return sSceneProbeEnabled;
+    }
+
+    // 设备诊断探针（marker 文件触发）：用真实宿主 TextView 构造一帧合成场景，
+    // 跑一次 enrichHostBackedText，确认回读链路真的从宿主对象取到文本与属性。
+    private static boolean sHostReadbackProbed;
+
+    private void maybeRunHostReadbackProbe() {
+        if (sHostReadbackProbed) return;
+        java.io.File marker = new java.io.File(
+                getContext().getFilesDir(), "host_readback_probe");
+        if (!marker.exists()) return;
+        sHostReadbackProbed = true;
+        try {
+            long handle = HostUiBridge.createView("android.widget.TextView");
+            if (handle == 0) {
+                android.util.Log.w("DexVmScene", "readback probe: createView returned 0");
+                return;
+            }
+            HostUiBridge.setText(handle, "回读验证-HOST");
+            View hostView = HostUiBridge.hostView(handle);
+            if (!(hostView instanceof TextView)) {
+                android.util.Log.w("DexVmScene", "readback probe: host view not a TextView");
+                return;
+            }
+            SceneDecoder.Frame probe = new SceneDecoder.Frame();
+            probe.revision = -1;
+            SceneDecoder.Node node = new SceneDecoder.Node();
+            node.objectId = 0x7F000001;
+            node.hostViewId = (int) handle;
+            node.kind = SceneDecoder.NODE_TEXT;
+            node.text = "";
+            probe.nodes.add(node);
+            SceneDecoder.Frame saved = frame;
+            frame = probe;
+            enrichHostBackedText();
+            frame = saved;
+            android.util.Log.i("DexVmScene",
+                    "readback probe handle=" + handle
+                            + " text=" + node.text
+                            + " size=" + node.textSize
+                            + " color=" + Integer.toHexString(node.textColor)
+                            + " gravity=" + node.textGravity
+                            + " style=" + node.textStyle);
+        } catch (Throwable error) {
+            android.util.Log.w("DexVmScene", "readback probe failed", error);
+        }
+    }
+
     // 宿主反射类节点不再挂载宿主 View（scene_protocol keep_host_view）：文本状态经反射
     // 从宿主对象读取，交给宿主画布自绘（SceneCanvasRenderer）。
     private void enrichHostBackedText() {
         if (frame == null) return;
         for (SceneDecoder.Node node : frame.nodes) {
             if (node.hostViewId == 0 || node.kind == SceneDecoder.NODE_HOST_VIEW) continue;
+            probeHandleNodes++;
             if (!node.text.isEmpty()) continue;
-            View view = null;
+            View view = HostUiBridge.hostView(node.hostViewId);
             if (view == null) continue;
             if (view instanceof TextView) {
                 TextView text = (TextView) view;
                 CharSequence value = text.getText();
                 if (value == null || value.length() == 0) continue;
                 node.text = value.toString();
+                probeTextFilled++;
                 node.textSize = text.getTextSize();
                 node.textColor = text.getCurrentTextColor();
                 node.textGravity = text.getGravity();
@@ -756,17 +1149,131 @@ public final class GuestSceneView extends FrameLayout {
         return null;
     }
 
+    // 宿主视图物化：句柄存在但宿主侧没有活 View 时，经 HostUiBridge.createView
+    // 建一个并登记新句柄（宿主侧 HOST_VIEWS 表），返回可挂载的 View。
+    // 类名按节点种类取：可编辑节点 = EditText，其余宿主节点 = FrameLayout 容器。
+    // 宿主可安全物化的控件类：节点类名命中即按真实类建（TextView 才有 setText），
+    // 未命中回落容器/输入框，避免把任意 guest 类名交给宿主 Class.forName。
+    private static final Set<String> HOST_MATERIALIZABLE = new HashSet<>(Arrays.asList(
+            "android.widget.TextView",
+            "android.widget.EditText",
+            "android.widget.Button",
+            "android.widget.Switch",
+            "android.widget.ImageView",
+            "android.widget.ProgressBar",
+            "android.widget.FrameLayout",
+            "android.widget.LinearLayout"));
+
+    private static String hostClassFor(SceneDecoder.Node node) {
+        // scene_protocol 下发的是简单类名（ClassNameEndsWith 口径，如 "TextView"）；
+        // 这里补成 android.widget.* 全限定名再比对白名单。
+        String name = node.className;
+        if (name != null && name.length() > 0) {
+            if (name.indexOf('.') < 0) name = "android.widget." + name;
+            if (HOST_MATERIALIZABLE.contains(name)) return name;
+        }
+        return node.kind == SceneDecoder.NODE_EDITABLE
+                ? "android.widget.EditText"
+                : "android.widget.FrameLayout";
+    }
+
+    private View materializeHostView(SceneDecoder.Node node) {
+        final String className = hostClassFor(node);
+        // 合成句柄是跨帧稳定的身份；真实句柄只在本帧有效，故按合成句柄登记。
+        final int syntheticHandle = node.hostViewId;
+        try {
+            long handle = HostUiBridge.createView(className);
+            if (handle == 0) return null;
+            View view = HostUiBridge.hostView(handle);
+            if (view != null) {
+                if (syntheticHandle != 0) {
+                    syntheticHostViews.put(syntheticHandle, view);
+                }
+                node.hostViewId = (int) handle;
+                // guest→宿主方向：lib TextView 只维护文本状态，这里把内容推给
+                // 刚物化的宿主 TextView，桥接两侧才一致。
+                if (view instanceof TextView && node.text != null
+                        && node.text.length() > 0) {
+                    ((TextView) view).setText(node.text);
+                }
+            }
+            return view;
+        } catch (Throwable error) {
+            android.util.Log.w("DexVmScene",
+                    "materialize host view failed: " + className, error);
+            return null;
+        }
+    }
+
+    /**
+     * 把场景里的文本样式应用到宿主 TextView。
+     *
+     * <p>此前只在物化/同步时推文本，从不推 textSize/textColor，宿主 TextView
+     * 全按默认 15sp + 默认色渲染：与直装对比表现为「字更小、全部发灰」。
+     * textSize 是 guest 侧像素值，按 PX 单位写入才对得上。
+     */
+    private void applyTextViewStyle(View view, SceneDecoder.Node node) {
+        if (!(view instanceof TextView)) return;
+        TextView text = (TextView) view;
+        if (node.textSize > 0f) {
+            float currentSize = text.getTextSize();
+            if (Math.abs(currentSize - node.textSize) > 0.5f) {
+                text.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, node.textSize);
+            }
+        }
+        if (node.textColor != 0 && text.getCurrentTextColor() != node.textColor) {
+            text.setTextColor(node.textColor);
+        }
+        // 内距：场景帧此前完全不携带 padding，宿主控件只能贴在节点左上角，
+        // 实测抽屉菜单项文字内距直装 64px、桥接 0px。这里按场景值设置。
+        if (node.padding[0] != text.getPaddingLeft()
+                || node.padding[1] != text.getPaddingTop()
+                || node.padding[2] != text.getPaddingRight()
+                || node.padding[3] != text.getPaddingBottom()) {
+            text.setPadding(node.padding[0], node.padding[1],
+                    node.padding[2], node.padding[3]);
+        }
+    }
+
+    /** guest -> 宿主：只在本帧文本与宿主当前文本不一致时推一次。 */
+    private void syncHostViewText(View view, SceneDecoder.Node node) {
+        applyTextViewStyle(view, node);
+        if (!(view instanceof TextView) || node.text == null || node.text.length() == 0) {
+            return;
+        }
+        TextView text = (TextView) view;
+        CharSequence current = text.getText();
+        if (current != null && node.text.contentEquals(current)) return;
+        text.setText(node.text);
+    }
+
     private void syncHostViews() {
         if (frame == null) return;
         SceneDecoder.Node drawer = openDrawerNode();
         Map<Integer, SceneDecoder.Node> wanted = new HashMap<>();
         Map<Integer, View> wantedViews = new HashMap<>();
+        Set<Integer> liveSyntheticHandles = new HashSet<>();
         for (SceneDecoder.Node node : frame.nodes) {
             if (node.kind == SceneDecoder.NODE_HOST_VIEW && node.hostViewId != 0) {
                 wanted.put(node.objectId, node);
-                View view = null;
+                final int issuedHandle = node.hostViewId;
+                liveSyntheticHandles.add(issuedHandle);
+                View view = HostUiBridge.hostView(issuedHandle);
+                if (view == null) view = syntheticHostViews.get(issuedHandle);
+                if (view == null) {
+                    view = materializeHostView(node);
+                    if (view != null) probeMaterialized++;
+                } else {
+                    probeAttached++;
+                    // 复用已有宿主控件时保持 guest 文本与宿主一致（先前只在物化
+                    // 那一次推文本，后续帧的 setText 不会到宿主）。
+                    syncHostViewText(view, node);
+                }
                 if (view != null) wantedViews.put(node.objectId, view);
             }
+        }
+        if (!syntheticHostViews.isEmpty()) {
+            syntheticHostViews.keySet().retainAll(liveSyntheticHandles);
         }
         for (Integer id : new ArrayList<>(hostViewAttachments.keySet())) {
             if (wanted.containsKey(id)) continue;
@@ -837,11 +1344,28 @@ public final class GuestSceneView extends FrameLayout {
             drawerHeaderPanel.setBackgroundColor(0xFF0E3B33);
             addView(drawerHeaderPanel);
         }
-        drawerPanel.setVisibility(VISIBLE);
-        positionProxy(drawerPanel, drawer);
-        drawerPanel.bringToFront();
-
+        // 白色面板与 header 底不再用子视图合成：onDraw 已按抽屉/hheader 边界画，
+        // 而子视图会盖住 onDraw 里画的「选中项行背景」（实测选中行浅绿底丢失）。
+        if (drawerPanel != null) drawerPanel.setVisibility(GONE);
+        if (drawerHeaderPanel != null) drawerHeaderPanel.setVisibility(GONE);
         SceneDecoder.Node header = drawerHeaderNode(drawer);
+        // 白色面板只铺 header 以下：先前整块铺满抽屉会把 header 副标题的下半截
+        // 盖掉（实证 "DEX VM UI showcase" 只剩上半截字形）。
+        {
+            float[] drawerOrigin = absoluteOrigin(drawer);
+            final int drawerWidth = Math.max(1, drawer.bounds[2] - drawer.bounds[0]);
+            final int drawerHeight = Math.max(1, drawer.bounds[3] - drawer.bounds[1]);
+            int topOffset = 0;
+            if (header != null) {
+                topOffset = Math.max(0, header.bounds[3] - drawer.bounds[1]);
+            }
+            FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
+                    drawerWidth, Math.max(1, drawerHeight - topOffset));
+            drawerPanel.setLayoutParams(panelParams);
+            drawerPanel.setX(drawerOrigin[0]);
+            drawerPanel.setY(drawerOrigin[1] + topOffset);
+        }
+        drawerPanel.bringToFront();
         if (header == null) {
             drawerHeaderPanel.setVisibility(GONE);
         } else {
@@ -931,6 +1455,13 @@ public final class GuestSceneView extends FrameLayout {
                     ? hostView
                     : proxyNodes.containsKey(node.objectId) && proxyVisible(node)
                     ? surfaceViews.get(node.objectId) : null;
+            if (proxy == null && node.hostViewId != 0
+                    && HostUiBridge.hostView(node.hostViewId) != null) {
+                // 该节点已物化成宿主视图（hostViewId 路径），由宿主视图自己绘制；
+                // 若仍进画布带就会与宿主视图重复绘制，横向度量差异造成叠字
+                // （"GUEST 线程" 显示成 "GUIEST 线程"）。
+                continue;
+            }
             items.add(new RenderItem(node.objectId, proxy, effectiveZ(node), index));
         }
         items.sort((left, right) -> {
@@ -941,12 +1472,19 @@ public final class GuestSceneView extends FrameLayout {
         List<Object> sequence = new ArrayList<>();
         List<Integer> current = new ArrayList<>();
         for (RenderItem item : items) {
-            current.add(item.nodeId);
-            if (item.proxy != null) {
+            if (item.proxy == null) {
+                current.add(item.nodeId);
+                continue;
+            }
+            // 已物化成宿主视图的节点交给宿主视图绘制：此前的顺序是“先把节点
+            // 加进画布带、再发出代理”，同一文本会被画两遍（TextView 一次 +
+            // 画布一次），横向度量差异造成字形错位叠字（"GUEST 线程" 显示成
+            // "GUIEST 线程"）。
+            if (!current.isEmpty()) {
                 sequence.add(new ArrayList<>(current));
                 current.clear();
-                sequence.add(item.proxy);
             }
+            sequence.add(item.proxy);
         }
         if (!current.isEmpty()) sequence.add(current);
 
@@ -985,7 +1523,24 @@ public final class GuestSceneView extends FrameLayout {
             if (item instanceof List) {
                 @SuppressWarnings("unchecked")
                 List<Integer> nodes = (List<Integer>) item;
-                renderBands.get(bandIndex++).setNodes(nodes);
+                {
+                    SceneCanvasBand target = renderBands.get(bandIndex++);
+                    target.setNodes(nodes);
+                    // TEMP DIAG：画布带实际承担的节点（判断是否重复绘制宿主文本）。
+                    if (bandDiagLogs < 3) {
+                        StringBuilder sb = new StringBuilder();
+                        for (Integer nid : nodes) {
+                            SceneDecoder.Node bn = node(nid);
+                            if (bn == null) continue;
+                            if (bn.text != null && bn.text.length() > 0) {
+                                sb.append(nid).append(':').append(bn.text).append('|');
+                            }
+                        }
+                        bandDiagLogs++;
+                        android.util.Log.i("DexVmScene",
+                                "band nodes=" + nodes.size() + " texts=" + sb);
+                    }
+                }
             }
         }
 
@@ -1031,6 +1586,16 @@ public final class GuestSceneView extends FrameLayout {
     private void positionProxy(View view, SceneDecoder.Node node) {
         int width = Math.max(1, node.bounds[2] - node.bounds[0]);
         int height = Math.max(1, node.bounds[3] - node.bounds[1]);
+        // 文本节点高度兜底：guest 侧量出的高度可能小于宿主实际行高（实证
+        // 抽屉 header 副标题 42px 字号只分到 47px 高，"DEX VM UI showcase"
+        // 被自身边界切掉下半截）。按宿主字体度量补足，避免裁字。
+        if (view instanceof TextView && node.text != null && node.text.length() > 0
+                && node.textSize > 0f) {
+            // 用场景里的 textSize 估算行高：物化时宿主的画笔/字号可能还没同步，
+            // 读 Paint 度量会得到偏小值而不生效（实证 header 副标题仍被切）。
+            int needed = (int) Math.ceil(node.textSize * 1.3f) + 2;
+            if (needed > height) height = needed;
+        }
         if (node.parentId == 0xFFFFFFFF && width <= 1 && height <= 1 && frame != null) {
             width = Math.max(1, frame.viewportWidth);
             height = Math.max(1, frame.viewportHeight);

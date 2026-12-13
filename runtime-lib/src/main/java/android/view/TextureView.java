@@ -52,6 +52,12 @@ public class TextureView extends View {
 
     public void setSurfaceTextureListener(SurfaceTextureListener listener) {
         this.listener = listener;
+        // AOSP 同形：监听器就位即建立可用的 SurfaceTexture 并回调 available。
+        if (listener != null && surfaceTexture == null) {
+            surfaceTexture = new SurfaceTexture(0);
+            available = true;
+            listener.onSurfaceTextureAvailable(surfaceTexture, getWidth(), getHeight());
+        }
     }
 
     public SurfaceTextureListener getSurfaceTextureListener() {
@@ -80,11 +86,11 @@ public class TextureView extends View {
     }
 
     public Bitmap getBitmap() {
-        return null;
+        return surfaceTexture != null ? surfaceTexture.getBitmap() : null;
     }
 
     public Bitmap getBitmap(int width, int height) {
-        return null;
+        return getBitmap();
     }
 
     public Canvas lockCanvas() {
