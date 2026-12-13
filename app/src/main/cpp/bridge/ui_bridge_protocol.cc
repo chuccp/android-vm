@@ -1742,6 +1742,13 @@ bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_
   }
   }
 #endif
+  return ExportViewTreeFromSnapshot(state, content_view, width, height, output, snap);
+}
+
+bool ExportViewTreeFromSnapshot(VMState* state, VObject* content_view, int32_t width,
+                               int32_t height, dexvm::render::RenderOutput* output,
+                               const ViewSnapshot& snap) {
+  if (state == nullptr || content_view == nullptr || output == nullptr) return false;
   if (snap.nodes.empty()) return false;
   // Product path: Guest traversal -> class-agnostic Scene -> full/patch.
   dexvm::render::SceneFrame scene = BuildSceneFrame(snap, width, height);

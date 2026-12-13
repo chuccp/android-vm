@@ -32,6 +32,16 @@ public class Scroller {
                     boolean flywheel) {
     }
 
+    // 减速插值：此前这里是纯线性（匀速），与直装差异很大。
+    // 直装逐帧实测归一化位置 p(0.25)=0.65、p(0.5)=0.91、p(0.75)=0.99，
+    // 对应"起步快、收尾缓"的减速曲线（线性会是 0.25/0.5/0.75）。
+    // 指数取 3：p(0.25)=0.58、p(0.5)=0.88，与实测误差 ~0.05。
+    private static float interpolate(float t) {
+        if (t <= 0f) return 0f;
+        if (t >= 1f) return 1f;
+        final float inv = 1f - t;
+        return 1f - inv * inv * inv;
+    }
     public final void setFriction(float friction) {
         mFriction = friction;
     }
@@ -114,9 +124,9 @@ public class Scroller {
             mFinished = true;
             return true;
         }
-        float t = (float) elapsed / (float) mDuration;
-        mCurrX = mStartX + (int) ((mFinalX - mStartX) * t);
-        mCurrY = mStartY + (int) ((mFinalY - mStartY) * t);
+        final float p = interpolate((float) elapsed / (float) mDuration);
+        mCurrX = mStartX + Math.round((mFinalX - mStartX) * p);
+        mCurrY = mStartY + Math.round((mFinalY - mStartY) * p);
         return true;
     }
 

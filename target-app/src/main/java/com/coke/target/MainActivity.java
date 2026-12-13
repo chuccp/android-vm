@@ -156,29 +156,8 @@ public final class MainActivity extends FragmentActivity {
             portable.setText("target ok\n" + RuntimeLifecycleApp.lifecycleLog);
             portable.setTextSize(16f);
             portable.setPadding(48, 48, 48, 48);
-            // 兜底内容树里放一个真实可编辑节点：scene_protocol 的
-            // IsEditableView 只认 EditText/AutoCompleteTextView 类名，
-            // 这类节点会拿到合成句柄并由宿主 createView 物化。
-            EditText editableProbe = new EditText(this);
-            editableProbe.setText("回读验证-EDIT");
-            editableProbe.setHint("host readback probe");
-            LinearLayout column = new LinearLayout(this);
-            column.setOrientation(LinearLayout.VERTICAL);
-            column.addView(portable, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT));
-            column.addView(editableProbe, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, 160));
-            setContentView(column);
+            setContentView(portable);
         }
-        // 宿主物化验证节点：真实 EditText（scene_protocol 的 IsEditableView 只认
-        // 类名后缀 EditText/AutoCompleteTextView），用于验证 VM 侧合成句柄 →
-        // HostUiBridge.createView 物化的全链。
-        EditText hostReadbackInput = new EditText(this);
-        hostReadbackInput.setText("回读验证-EDIT");
-        hostReadbackInput.setHint("host readback probe");
-        addContentView(hostReadbackInput, new FrameLayout.LayoutParams(720, 160));
-
         TextureView externalSurfaceProbe = new TextureView(this);
         externalSurfaceProbe.setAlpha(0.01f);
         android.view.ViewGroup probeContainer =

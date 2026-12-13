@@ -126,6 +126,8 @@ public final class SceneDecoder {
         String contentDescription = "";
         // 节点类名（scene_protocol 下发）：宿主据此物化真实控件类。
         String className = "";
+        // Toolbar 副标题（直装标题下方的灰色小字，即当前 section 名）。
+        String subtitle = "";
         int accessibilityRole;
         int accessibilityImportance;
         int accessibilityLiveRegion;
@@ -473,6 +475,7 @@ public final class SceneDecoder {
         node.textColor = in.getInt();
         node.contentDescription = readString(in);
         node.className = readString(in);
+        node.subtitle = readString(in);
         node.accessibilityRole = in.get() & 0xFF;
         node.accessibilityImportance = in.get() & 0xFF;
         node.accessibilityLiveRegion = in.get() & 0xFF;

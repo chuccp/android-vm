@@ -277,6 +277,13 @@ final class SceneCanvasRenderer {
                 || node.kind == SceneDecoder.NODE_GROUP
                 || node.kind == SceneDecoder.NODE_DRAW)) {
             if (scene.isEditorBound(node.objectId)) return;
+            // Toolbar：标题 + 副标题两行，左对齐在 72dp 处（直装用
+            // Toolbar 默认内容内距 16dp + 导航图标 56dp）。
+            if (node.className != null && node.className.contains("Toolbar")
+                    && !node.subtitle.isEmpty()) {
+                drawToolbarTwoLines(canvas, node, width, height);
+                return;
+            }
             // 已由宿主 TextView 自己绘制同一段文本：再画一次会与宿主字距不一致
             // 而横向错位叠字（实证："GUEST 线程" 显示成 "GUIEST"）。
             if (scene.hostViewDrawsText(node.objectId)) return;
@@ -338,6 +345,47 @@ final class SceneCanvasRenderer {
         canvas.clipRect(0, 0, width, height);
         canvas.translate(0, top);
         layout.draw(canvas);
+        canvas.restoreToCount(save);
+    }
+
+    /**
+     * Toolbar 两行：标题 + 副标题。
+     *
+     * <p>直装用平台 Toolbar 的默认内容内距：导航图标 56dp 之后从 72dp 起排，
+     * 标题在上、副标题（当前 section 名）在下一行、灰色。桥接版此前只有一个
+     * 居中的标题，副标题整行缺失。
+     */
+    private void drawToolbarTwoLines(Canvas canvas, SceneDecoder.Node node,
+                                     int width, int height) {
+        final float density = scene.getResources() == null ? 3.0f
+                : scene.getResources().getDisplayMetrics().density;
+        final float inset = 72f * density;
+        final float titleSize = node.textSize > 0f ? node.textSize : 20f * density;
+        final float subtitleSize = Math.max(12f, titleSize * 0.65f);
+        TextPaint titlePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+        titlePaint.setTextSize(titleSize);
+        titlePaint.setColor(node.textColor != 0 ? node.textColor : 0xFF0E3731);
+        TextPaint subtitlePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+        subtitlePaint.setTextSize(subtitleSize);
+        subtitlePaint.setColor(0xFF666666);
+        final boolean hasSubtitle = !node.subtitle.isEmpty();
+        // 两行整体垂直居中：有副标题时标题略上移。
+        final float titleMetrics = titlePaint.getFontMetrics().descent
+                - titlePaint.getFontMetrics().ascent;
+        final float subtitleMetrics = subtitlePaint.getFontMetrics().descent
+                - subtitlePaint.getFontMetrics().ascent;
+        final float total = hasSubtitle
+                ? titleMetrics + subtitleMetrics * 0.55f : titleMetrics;
+        final float top = Math.max(0f, (height - total) * 0.5f);
+        int save = canvas.save();
+        canvas.clipRect(0, 0, width, height);
+        canvas.drawText(node.text, inset,
+                top - titlePaint.getFontMetrics().ascent, titlePaint);
+        if (hasSubtitle) {
+            canvas.drawText(node.subtitle, inset,
+                    top + titleMetrics * 0.92f - subtitlePaint.getFontMetrics().ascent,
+                    subtitlePaint);
+        }
         canvas.restoreToCount(save);
     }
 

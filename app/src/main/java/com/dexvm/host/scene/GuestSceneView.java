@@ -46,9 +46,19 @@ public final class GuestSceneView extends FrameLayout {
     private final Map<Integer, List<SceneDecoder.Node>> children = new HashMap<>();
     private final Map<Integer, GuestSurfaceHostView> surfaceViews = new HashMap<>();
     private final Map<Integer, View> hostViewAttachments = new HashMap<>();
+    /**
+     * 每个宿主控件上一帧已应用过的 Node 实例。
+     *
+     * <p>增量帧里未变化的节点是同一个 Node 实例（applyPatch 直接复用基线
+     * 对象），此时文本/样式/控件状态必然与上一帧一致，可以整段跳过。此前
+     * 每帧对 163 个控件无条件重推，打开抽屉那一帧因此要 40-60ms。
+     */
+    private final Map<Integer, SceneDecoder.Node> appliedNodeInstances = new HashMap<>();
     private final Map<Integer, View> hostViewRoots = new HashMap<>();
     private final Map<View, Runnable> pendingPositions = new HashMap<>();
     private final List<SceneCanvasBand> renderBands = new ArrayList<>();
+    /** 上一帧实际下发过的子视图顺序（用于跳过无变化的 bringToFront 重排）。 */
+    private final List<View> lastOrderedChildren = new ArrayList<>();
     private final List<SceneDecoder.Node> orderedNodes = new ArrayList<>();
     private final GuestAccessibilityBridge accessibility;
     private final SceneAccessibilityAnchor accessibilityAnchor;
@@ -64,6 +74,16 @@ public final class GuestSceneView extends FrameLayout {
     private int pressedNavObjectId;
     /** 最近一次下发「关闭抽屉」的时间（用于关闭动画期间恢复内容可见）。 */
     private long drawerClosedAtMs;
+
+
+    /**
+     * 抽屉滑入的逐帧驱动。
+     *
+     * <p>关键点：动画期间必须自己重排抽屉内的宿主控件。菜单文字是宿主
+     * TextView 代理，位置只在 syncHostViews 里算一次——如果只推进画布进度，
+     * 文字会停在旧坐标（实测动画结束后菜单文字整体消失）。这里每帧同时
+     * 推进进度、重排抽屉子树、重绘画布与面板。
+     */
     /** 内容 ScrollView 的纵向滚动偏移（场景帧不携带滚动量，由宿主维护）。 */
     private int sceneScrollY;
     /** 上一次 MOVE 的 y（逐帧增量滚动用）。 */
@@ -128,7 +148,10 @@ public final class GuestSceneView extends FrameLayout {
         setFocusable(true);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         setContentDescription("Guest application");
-        drawerScrimPaint.setColor(0x73000000);
+        // 直装（AndroidX DrawerLayout）默认 scrim 是 0x99000000；此前用
+        // 0x73000000 偏淡一档。实测遮挡层稳定后：直装该区域亮度 99/252，
+        // 桥接 140/253 —— 反推 alpha 0.607 vs 0.447，正是 0x99 与 0x73。
+        drawerScrimPaint.setColor(0x99000000);
         accessibility = new GuestAccessibilityBridge(this, this);
         accessibilityAnchor = new SceneAccessibilityAnchor(context);
         anchorAccessibility = new GuestAccessibilityBridge(this, accessibilityAnchor);
@@ -190,6 +213,10 @@ public final class GuestSceneView extends FrameLayout {
         probeMaterialized = 0;
         probeTextFilled = 0;
         frame = decoded;
+        cachedDrawerFrame = null;
+        cachedScrollFrame = null;
+        cachedOverlayFrame = null;
+        cachedOverlayComputed = false;
         enrichHostBackedText();
         renderer.syncResources(previousResources, decoded.resources);
         nodesById.clear();
@@ -334,10 +361,35 @@ public final class GuestSceneView extends FrameLayout {
         return effectiveAlpha(node) > 0f;
     }
 
+    /**
+     * 节点是否需要画。
+     *
+     * <p>此前抽屉打开时把「不在抽屉里」的节点整片判为不画，于是拉开抽屉后
+     * 右侧内容直接消失（直装里内容在遮罩下依然可见）。现在一律参与绘制，
+     * 被抽屉盖住的部分由画布带按抽屉右边缘裁剪。
+     */
     boolean shouldDrawNode(SceneDecoder.Node node) {
+        return node != null;
+    }
+
+    /**
+     * 抽屉右边缘的当前像素位置；0 = 无抽屉。
+     *
+     * <p>必须取面板自身的右边界（{@code bounds[2]}），不能取"面板宽度"：
+     * 滑入过程中面板左边是负的，右边界随动画从 0 推进到 600，遮罩与内容裁剪
+     * 都要跟着这条边走 —— 直装里遮挡层就是随着抽屉一起淡入推进的。
+     */
+    int drawerEdgePx() {
         SceneDecoder.Node drawer = openDrawerNode();
-        if (drawer == null || node == null) return true;
-        SceneDecoder.Node current = node;
+        if (drawer == null) return 0;
+        return Math.max(0, drawer.bounds[2]);
+    }
+
+    /** 节点是否属于抽屉子树（含抽屉自身）。 */
+    boolean isInsideDrawer(SceneDecoder.Node target) {
+        SceneDecoder.Node drawer = openDrawerNode();
+        if (drawer == null || target == null) return false;
+        SceneDecoder.Node current = target;
         for (int depth = 0; current != null && depth < 128; depth++) {
             if (current.objectId == drawer.objectId) return true;
             if (current.parentId == 0xFFFFFFFF) break;
@@ -348,6 +400,8 @@ public final class GuestSceneView extends FrameLayout {
 
     public void clearScene() {
         frame = null;
+        cachedDrawerFrame = null;
+        cachedDrawerNode = null;
         nodesById.clear();
         children.clear();
         orderedNodes.clear();
@@ -514,9 +568,20 @@ public final class GuestSceneView extends FrameLayout {
                 }
             }
         }
-        int drawerWidth = openDrawerWidth();
-        if (drawerWidth > 0 && drawerWidth < getWidth()) {
-            canvas.drawRect(drawerWidth, 0, getWidth(), getHeight(),
+        // 遮罩跟随抽屉右边缘推进，滑入过程中才不会有白洞或提前压暗。
+        // 透明度按展开比例线性增长（直装 DrawerLayout 的 scrim 就是随滑动淡入）。
+        int drawerEdge = drawerEdgePx();
+        if (drawerEdge > 0 && drawerEdge < getWidth()) {
+            SceneDecoder.Node drawerNode = openDrawerNode();
+            final int panelWidth = drawerNode == null ? 0
+                    : Math.max(1, drawerNode.bounds[2] - drawerNode.bounds[0]);
+            // 0x99 = 153：与直装 scrim 封顶不透明度一致。必须写成 153f，
+            // 0x73f 这类写法在 Java 里是整数，会提前顶到满值。
+            final int scrimAlpha = panelWidth == 0 ? 0x99
+                    : Math.max(0, Math.min(0x99,
+                            Math.round(153f * Math.min(1f, drawerEdge / (float) panelWidth))));
+            drawerScrimPaint.setColor(scrimAlpha << 24);
+            canvas.drawRect(drawerEdge, 0, getWidth(), getHeight(),
                     drawerScrimPaint);
         }
         drawDialogLayers(canvas);
@@ -574,14 +639,26 @@ public final class GuestSceneView extends FrameLayout {
      * 卡片底板，直接平铺在页面内容上。这里按层类型取最上层叠加窗口，卡片与
      * 挖洞逻辑对二者统一生效。
      */
+    private SceneDecoder.Layer cachedOverlayLayer;
+    private SceneDecoder.Frame cachedOverlayFrame;
+    private boolean cachedOverlayComputed;
+
     private SceneDecoder.Layer activeDialogLayer() {
         if (frame == null) return null;
+        // 按帧缓存：这个函数在逐节点循环里被反复调用（含 coveredByDialog），
+        // 每次重扫层表会把打开抽屉那一帧拖到几十毫秒。
+        if (cachedOverlayFrame == frame && cachedOverlayComputed) {
+            return cachedOverlayLayer;
+        }
         SceneDecoder.Layer top = null;
         for (SceneDecoder.Layer layer : frame.layers) {
             if (layer.kind != 2 && layer.kind != 3) continue;
             if (layer.rootId == 0) continue;
             if (top == null || layer.zOrder >= top.zOrder) top = layer;
         }
+        cachedOverlayLayer = top;
+        cachedOverlayFrame = frame;
+        cachedOverlayComputed = true;
         return top;
     }
 
@@ -637,8 +714,26 @@ public final class GuestSceneView extends FrameLayout {
         return drawer == null ? 0 : drawer.bounds[2] - drawer.bounds[0];
     }
 
+    /**
+     * 当前帧的抽屉节点缓存：openDrawerNode 是三层全树扫描，逐节点调用会明显卡顿。
+     *
+     * <p>缓存按 frame 实例校验，不能用布尔标志：enrichHostBackedText 期间会
+     * 临时把 frame 换成探针快照再还原，布尔标志会在那段窗口里把「没有抽屉」
+     * 缓存下来，之后整帧都判定抽屉不存在（实测 drawerId=-1、内容不裁剪、
+     * 抽屉面板只露一条边）。
+     */
+    private SceneDecoder.Node cachedDrawerNode;
+    private SceneDecoder.Frame cachedDrawerFrame;
+
     private SceneDecoder.Node openDrawerNode() {
         if (frame == null) return null;
+        if (cachedDrawerFrame == frame) return cachedDrawerNode;
+        cachedDrawerNode = findOpenDrawerNode();
+        cachedDrawerFrame = frame;
+        return cachedDrawerNode;
+    }
+
+    private SceneDecoder.Node findOpenDrawerNode() {
         int viewportWidth = Math.max(1, frame.viewportWidth);
         int viewportHeight = Math.max(1, frame.viewportHeight);
         // 只看 DrawerLayout 的子节点：此前按「x=0 + 接近满高的窄面板」在全树里
@@ -653,7 +748,11 @@ public final class GuestSceneView extends FrameLayout {
                     if (node.parentId != parent.objectId || !isVisible(node)) continue;
                     int width = node.bounds[2] - node.bounds[0];
                     int height = node.bounds[3] - node.bounds[1];
-                    if (node.bounds[0] == 0 && width >= 120
+                    // 滑入期间面板左边界是负的（还未到位），但右边界已经进屏：
+                    // 要求 bounds[0]==0 会让宿主在整段滑动里"看不见"抽屉，
+                    // 遮挡层与裁剪只能等完全打开才生效（直装是即刻生效）。
+                    // 完全收起时 bounds[2]==0，仍不会误判。
+                    if (node.bounds[0] <= 0 && node.bounds[2] > 0 && width >= 120
                             && width < viewportWidth
                             && height >= viewportHeight * 9 / 10) {
                         return node;
@@ -820,6 +919,12 @@ public final class GuestSceneView extends FrameLayout {
                     modalGesture = true;
                     modalLayerId = overlay.layerId;
                 }
+                android.util.Log.i("DexVmModal", "DxM DOWN card="
+                        + (card == null ? "null" : (int) card[0] + "," + (int) card[1]
+                                + "," + (int) card[2] + "," + (int) card[3])
+                        + " xy=" + (int) event.getX() + "," + (int) event.getY()
+                        + " overlayLayer=" + (overlay == null ? -1 : overlay.layerId)
+                        + " modal=" + modalGesture);
             }
             // 手势粘滞：DOWN 落在叠加层卡片内后，整段手势都由本视图处理。
             // 否则弹窗在 UP 之前被 dismiss 掉时，卡片矩形消失，同一次手势的
@@ -904,6 +1009,10 @@ public final class GuestSceneView extends FrameLayout {
                                     && ((hit.flags & SceneDecoder.FLAG_CLICKABLE) != 0
                                             || (overlayLayer != null
                                                     && hit.layerId == overlayLayer.layerId));
+                    android.util.Log.i("DexVmModal", "DxM hit id=" + hit.objectId
+                            + " cls=" + hit.className + " layer=" + hit.layerId
+                            + " modalLayer=" + modalLayerId + " clickableNode=" + clickableNode
+                            + " overlayLayer=" + (overlayLayer == null ? -1 : overlayLayer.layerId));
                     if (clickableNode && hit.layerId == modalLayerId) {
                         pressedHostClickObjectId = hit.objectId;
                     }
@@ -1010,7 +1119,9 @@ public final class GuestSceneView extends FrameLayout {
                 // Host-backed nodes use the semantic click回灌 path. Their
                 // reflected dispatchTouchEvent does not reliably reach the Guest
                 // listener, while objectId click is stable and synchronous.
-                NativeBridge.nativeDispatchViewObjectClick(pressedHostClickObjectId);
+                android.util.Log.i("DexVmModal", "DxM UP click id="
+                        + pressedHostClickObjectId + " -> "
+                        + NativeBridge.nativeDispatchViewObjectClick(pressedHostClickObjectId));
                 // 点中抽屉项后按 AOSP 语义关闭抽屉：guest 的 closeDrawer 在 VM 里
                 // 不产状态，抽屉节点会一直被判定为打开，内容区随之被整体隐藏。
                 if (openDrawerNode() != null) {
@@ -1450,18 +1561,42 @@ public final class GuestSceneView extends FrameLayout {
             text.setPadding(node.padding[0], node.padding[1],
                     node.padding[2], node.padding[3]);
         }
-        // guest 这个节点是单行（高度只够一行），宿主控件宽度被父容器拉成
-        // match_parent、恰好等于文本推进宽度，StaticLayout 在边界处仍会把最后
-        // 一个词折到第二行，而高度只够一行，第二行永远不可见（实测行内副标题
-        // 只显示到 "... · click"，getLineCount()=2）。按 guest 的单行语义关闭折行。
+        // 单行语义按"文本是否真的放得下一行"判断，而不是按节点高度。
+        // 旧判据（高度只够一行就强制单行）在半宽卡片上错得离谱：guest 已经
+        // 折成两行并被卡片高度裁掉，宿主却把第二行整行丢掉、在第一行中间横向
+        // 切断（实测 "Guest thread completed" 显示成 "Guest thread comp"，而
+        // 直装是按词折行后显示 "Guest thread"）。
         if (node.text != null && node.text.length() > 0 && node.textSize > 0f
                 && !(view instanceof android.widget.EditText)) {
-            final int nodeHeight = node.bounds[3] - node.bounds[1];
-            final boolean singleLine = nodeHeight > 0
-                    && nodeHeight <= (int) Math.ceil(node.textSize * 1.75f) + 4;
+            final int nodeWidth = node.bounds[2] - node.bounds[0];
+            final int avail = nodeWidth - node.padding[0] - node.padding[2];
+            boolean singleLine;
+            if (avail > 0) {
+                android.text.TextPaint probe = new android.text.TextPaint();
+                probe.setTextSize(node.textSize);
+                if (node.textStyle != 0) {
+                    // 与下方 applyHostWidgetState 写进控件的字形保持同一口径，
+                    // 否则粗体文本会被量窄、误判成"放得下一行"。
+                    probe.setTypeface((node.textStyle & android.graphics.Typeface.BOLD) != 0
+                            ? android.graphics.Typeface.DEFAULT_BOLD
+                            : android.graphics.Typeface.DEFAULT);
+                }
+                singleLine = node.text.indexOf('\n') < 0
+                        && probe.measureText(node.text) <= avail + 0.5f;
+            } else {
+                // 宽度未知时退回旧的高度判据，避免把本该单行的节点放开折行。
+                final int nodeHeight = node.bounds[3] - node.bounds[1];
+                singleLine = nodeHeight > 0
+                        && nodeHeight <= (int) Math.ceil(node.textSize * 1.75f) + 4;
+            }
+            // 这些 setter 内部会走 setInputType/requestLayout：每帧对上百个
+            // TextView 无条件调用，就是打开抽屉那一下卡顿的来源。只在状态
+            // 确实不同时才写。
             if (singleLine) {
-                text.setSingleLine(true);
-                text.setEllipsize(null);
+                if (text.getMaxLines() != 1) text.setSingleLine(true);
+                if (text.getEllipsize() != null) text.setEllipsize(null);
+            } else if (text.getMaxLines() == 1) {
+                text.setSingleLine(false);
             }
         }
     }
@@ -1526,9 +1661,12 @@ public final class GuestSceneView extends FrameLayout {
                 } else {
                     probeAttached++;
                     // 复用已有宿主控件时保持 guest 文本与宿主一致（先前只在物化
-                    // 那一次推文本，后续帧的 setText 不会到宿主）。
-                    syncHostViewText(view, node);
-                    applyHostBackground(view, node);
+                    // 那一次推文本，后续帧的 setText 不会到宿主）。节点实例与
+                    // 上一帧相同说明这一帧没变，跳过重复下发。
+                    if (appliedNodeInstances.get(node.objectId) != node) {
+                        syncHostViewText(view, node);
+                        applyHostBackground(view, node);
+                    }
                 }
                 if (view != null) wantedViews.put(node.objectId, view);
             }
@@ -1563,7 +1701,8 @@ public final class GuestSceneView extends FrameLayout {
             } else {
                 positionNestedHostView(view, node, hostAncestor, wantedViews);
             }
-            applyHostWidgetState(view, node);
+            final boolean sameInstance = appliedNodeInstances.get(node.objectId) == node;
+            if (!sameInstance) applyHostWidgetState(view, node);
             // 叠加层的控件必须提到最前：页面按钮与弹窗按钮都是宿主物化控件，
             // 触摸由子 View 自己接收，顺序不对就会出现"点弹窗按钮却点开页面
             // 按钮"（实测点 DISMISS 触发了 SHOW POPUPMENU）。
@@ -1596,21 +1735,27 @@ public final class GuestSceneView extends FrameLayout {
                     if (nodeBottom <= clip.top) visible = false;
                 }
             }
-            // 关闭动画期间（刚下发 close 的 400ms 内）不再按「抽屉打开」隐藏内容。
-            final boolean drawerHidesContent = drawer != null
-                    && android.os.SystemClock.uptimeMillis() - drawerClosedAtMs > 400;
-            if (visible && drawerHidesContent) {
-                SceneDecoder.Node current = node;
-                boolean insideDrawer = false;
-                for (int depth = 0; current != null && depth < 128; depth++) {
-                    if (current.objectId == drawer.objectId) {
-                        insideDrawer = true;
-                        break;
-                    }
-                    if (current.parentId == 0xFFFFFFFF) break;
-                    current = node(current.parentId);
+            // 抽屉打开时不再整体隐藏内容：直装里内容在遮罩下依然可见，只是被
+            // 抽屉面板盖住。这里改为按抽屉右边缘裁剪宿主控件——落在抽屉里的
+            // 那部分不画，右侧保留（此前设 INVISIBLE 会让整片内容消失）。
+            final int drawerEdge = drawerEdgePx();
+            if (visible && drawerEdge > 0 && !isInsideDrawer(node)) {
+                float[] nodeOrigin = absoluteOrigin(node);
+                final int viewWidth = view.getWidth() > 0
+                        ? view.getWidth()
+                        : Math.max(1, node.bounds[2] - node.bounds[0]);
+                final int localLeft = Math.round(drawerEdge - nodeOrigin[0]);
+                if (localLeft >= viewWidth) {
+                    visible = false;
+                } else if (localLeft > 0) {
+                    android.graphics.Rect clip = new android.graphics.Rect(
+                            localLeft, 0, viewWidth, Math.max(1, view.getHeight()));
+                    if (!clip.equals(view.getClipBounds())) view.setClipBounds(clip);
+                } else if (view.getClipBounds() != null) {
+                    view.setClipBounds(null);
                 }
-                visible = insideDrawer;
+            } else if (view.getClipBounds() != null) {
+                view.setClipBounds(null);
             }
             view.setVisibility(visible ? VISIBLE : INVISIBLE);
             view.setAlpha(node.alpha);
@@ -1619,8 +1764,12 @@ public final class GuestSceneView extends FrameLayout {
                         (node.textStyle & android.graphics.Typeface.BOLD) != 0
                                 ? android.graphics.Typeface.DEFAULT_BOLD
                                 : android.graphics.Typeface.DEFAULT;
-                ((TextView) view).setTypeface(base, node.textStyle);
+                android.graphics.Typeface current = ((TextView) view).getTypeface();
+                if (current == null || current.getStyle() != node.textStyle) {
+                    ((TextView) view).setTypeface(base, node.textStyle);
+                }
             }
+            appliedNodeInstances.put(node.objectId, node);
         }
         syncDrawerPanels(drawer, wantedViews);
     }
@@ -1990,7 +2139,18 @@ public final class GuestSceneView extends FrameLayout {
             orderedChildren.add(item instanceof List
                     ? renderBands.get(bandIndex++) : (View) item);
         }
-        for (View child : orderedChildren) child.bringToFront();
+        // 只在顺序确实变化时才重排。bringToFront 内部是 removeView + addView，
+        // 每帧对 163 个子视图调用一次就是整屏重排（实测这一段的耗时 100ms+）。
+        // 这里和上一帧实际下发过的顺序比对视图实例：不能用 getChildCount()
+        // 比对——根容器上还挂着 accessibilityAnchor / drawerPanel / editor 等
+        // 常驻子视图，数量永远对不上，判定会一直为假。
+        final boolean orderChanged = !orderedChildren.equals(lastOrderedChildren);
+        if (orderChanged) {
+            for (View child : orderedChildren) child.bringToFront();
+            lastOrderedChildren.clear();
+            lastOrderedChildren.addAll(orderedChildren);
+        }
+        final long b4 = android.os.SystemClock.uptimeMillis();
     }
 
     private boolean proxyVisible(SceneDecoder.Node node) {
@@ -2041,21 +2201,26 @@ public final class GuestSceneView extends FrameLayout {
             height = Math.max(1, frame.viewportHeight);
         }
         float[] origin = absoluteOrigin(node);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(width, height);
-        params.leftMargin = 0;
-        params.topMargin = 0;
-        view.setLayoutParams(params);
+        // 尺寸不变时不要重设 LayoutParams：setLayoutParams 会让该控件（及其父）
+        // 再走一次 requestLayout，163 个子控件每帧各来一次就是一次全屏重排，
+        // 实测打开抽屉那一帧的 syncHostViews 因此要 54ms（画面明显卡一下）。
+        android.view.ViewGroup.LayoutParams existing = view.getLayoutParams();
+        if (!(existing instanceof FrameLayout.LayoutParams)
+                || existing.width != width || existing.height != height) {
+            FrameLayout.LayoutParams params =
+                    new FrameLayout.LayoutParams(width, height);
+            params.leftMargin = 0;
+            params.topMargin = 0;
+            view.setLayoutParams(params);
+        }
+        // 坐标直接写：setX/setY 只改平移量，不触发布局；先前的 postOnAnimation
+        // 让每帧都排 163 个 Runnable 到下一帧执行，同样在拖慢开合。
         final float originX = origin[0];
         final float originY = origin[1];
-        Runnable previous = pendingPositions.get(view);
+        Runnable previous = pendingPositions.remove(view);
         if (previous != null) view.removeCallbacks(previous);
-        Runnable position = () -> {
-            view.setX(originX);
-            view.setY(originY);
-            pendingPositions.remove(view);
-        };
-        pendingPositions.put(view, position);
-        view.postOnAnimation(position);
+        if (view.getX() != originX) view.setX(originX);
+        if (view.getY() != originY) view.setY(originY);
         view.setPivotX(0f);
         view.setPivotY(0f);
         view.setScaleX((float) Math.hypot(node.matrix[0], node.matrix[3]));
@@ -2099,13 +2264,23 @@ public final class GuestSceneView extends FrameLayout {
                 (int) y + (host.bounds[3] - host.bounds[1]));
     }
 
+    private SceneDecoder.Node cachedScrollNode;
+    private SceneDecoder.Frame cachedScrollFrame;
+
+    /** 内容 ScrollView：按帧缓存，此前每个节点每次几何计算都要全表扫一遍。 */
     private SceneDecoder.Node contentScrollNode() {
         if (frame == null) return null;
+        if (cachedScrollFrame == frame) return cachedScrollNode;
+        cachedScrollNode = null;
         for (SceneDecoder.Node node : frame.nodes) {
             if (node.className == null || !node.className.contains("ScrollView")) continue;
-            if (node.bounds[2] - node.bounds[0] >= frame.viewportWidth - 2) return node;
+            if (node.bounds[2] - node.bounds[0] >= frame.viewportWidth - 2) {
+                cachedScrollNode = node;
+                break;
+            }
         }
-        return null;
+        cachedScrollFrame = frame;
+        return cachedScrollNode;
     }
 
     private boolean insideContentScroll(SceneDecoder.Node node, SceneDecoder.Node host) {
@@ -2121,18 +2296,15 @@ public final class GuestSceneView extends FrameLayout {
     public float[] absoluteOrigin(SceneDecoder.Node node) {
         float x = 0f;
         float y = 0f;
-        Map<Integer, SceneDecoder.Node> currentNodes = new HashMap<>();
-        if (frame != null) {
-            for (SceneDecoder.Node candidate : frame.nodes) {
-                currentNodes.put(candidate.objectId, candidate);
-            }
-        }
+        // 直接用已维护好的 nodesById：此前这里每次都新建 HashMap 并把整帧节点
+        // 全量 put 一遍，而它每帧要为每个节点调用——232 节点 × 每帧多次调用，
+        // 打开抽屉时整屏几何重算会明显卡一下（与动画无关）。
         SceneDecoder.Node current = node;
         for (int depth = 0; current != null && depth < 128; depth++) {
             x += current.bounds[0];
             y += current.bounds[1];
             if (current.parentId == 0xFFFFFFFF) break;
-            current = currentNodes.get(current.parentId);
+            current = nodesById.get(current.parentId);
         }
         SceneDecoder.Node scrollHost = contentScrollNode();
         if (scrollHost != null && sceneScrollY != 0 && insideContentScroll(node, scrollHost)) {
@@ -2140,6 +2312,7 @@ public final class GuestSceneView extends FrameLayout {
         }
         return new float[]{x, y};
     }
+
 
     @Override
     protected void onDetachedFromWindow() {

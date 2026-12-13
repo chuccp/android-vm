@@ -2552,6 +2552,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         auto previous_tick = std::chrono::steady_clock::now();
         auto last_idle_probe = previous_tick - std::chrono::milliseconds(1000);
         auto fast_frames_until = previous_tick;
+        // 与 fast_frames_until 分开：那个变量同时被用作「本帧是否允许
+        // traversal」的门闩，抽屉/菜单注入会把它压到 tick_now，于是快速
+        // 轮询窗口一起被清掉 —— 抽屉内容要等 1s 空闲探测才落到最终布局
+        // （实测 sinceTap=1065ms 才出第二版布局）。轮询节奏单独记这里。
+        auto fast_poll_until = previous_tick;
+        // 自适应窗口的硬上限：避免"树一直有一处在变"时无限期停在 60fps。
+        auto poll_deadline = previous_tick;
         // 抽屉开合回灌注入后，强制在下一个「非触摸帧」补一次 measure/layout。
         // 不能当帧强跑：抽屉开合本身伴随触摸事件，同帧 traversal 会重入并 abort。
         bool drawer_traversal_pending = false;
@@ -2924,6 +2931,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           if (had_input) {
             layout_dirty = true;
             fast_frames_until = tick_now + std::chrono::milliseconds(1500);
+            // 交互后 300ms 保持 16ms 轮询，让抽屉/菜单这类多级容器尺寸
+            // 变更在动画时间内收敛，而不是退回 50ms 轮询 + 1s 空闲探测。
+            fast_poll_until = tick_now + std::chrono::milliseconds(300);
+            poll_deadline = tick_now + std::chrono::milliseconds(1200);
           }
           // Raw touch already carries a host-side visual update for many
           // reflected views (DrawerLayout, Toolbar, etc.). Do not block the
@@ -2947,8 +2958,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           if (menu_object != 0 || drawer_object != 0) {
             fast_frames_until = tick_now;
           }
+          // 抽屉/菜单语义注入不延后 traversal：它不是拖拽中的原始触摸，本帧
+          // 就是"抽屉状态变了、必须当帧布局并出图"的那一帧。此前一律按
+          // defer 处理，等于白丢一整帧（实测多等 33ms 才把抽屉画出来）。
+          const bool semantic_layout_input = drawer_object != 0 || menu_object != 0;
           const bool defer_traversal =
-              !touch_events.empty() || tick_now < fast_frames_until;
+              (!semantic_layout_input && !touch_events.empty()) ||
+              tick_now < fast_frames_until;
           if (defer_traversal) {
             if (layout_dirty) layout_traversal_pending = true;
             layout_dirty = false;
@@ -2956,20 +2972,28 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           const bool forced_traversal =
               (drawer_traversal_pending || layout_traversal_pending) && !defer_traversal;
           const bool probe_due = layout_dirty || had_input || forced_traversal ||
-              tick_now < fast_frames_until ||
+              tick_now < fast_frames_until || tick_now < fast_poll_until ||
               tick_now - last_idle_probe >= std::chrono::milliseconds(1000);
           if (probe_due) {
             // Keep the idle path to one snapshot. A forced input traversal
             // already knows it needs a new snapshot, so avoid the expensive
             // pre-traversal probe in that case.
+            // 交互后的动画窗口里视图树每帧都在变：探针这次 4ms 的 walk 只会
+            // 得到「确实变了」，随后还要再 walk 一次出帧 —— 直接走 traversal
+            // 省掉一次全量快照（实测抽屉滑动期每帧 15ms 里 4ms 是白花）。
+            const bool animating = tick_now < fast_poll_until;
             dexvm::bridge::ViewSnapshot probe;
             bool tree_changed = false;
-            if (!layout_dirty || defer_traversal) {
+            // 只有「本帧确定要 traversal、绝不需要用探针出帧」时才跳过；
+            // defer 帧没有 traversal，跳过后 snap 会是空快照，Diff 会算出
+            // 整树删除的假操作。
+            if (defer_traversal || (!animating && !layout_dirty)) {
               probe = dexvm::bridge::BuildSnapshotFromGuest(s, content);
               tree_changed =
                   !dexvm::bridge::DiffSnapshots(last_snap, probe).ops.empty();
             }
-            if (!defer_traversal && (layout_dirty || tree_changed || forced_traversal)) {
+            if (!defer_traversal &&
+                (layout_dirty || tree_changed || forced_traversal || animating)) {
               drawer_traversal_pending = false;
               layout_traversal_pending = false;
               dexvm::framework::PerformTraversals(s, content, run->width, run->height);
@@ -2983,15 +3007,22 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             }
             // 视图树变化 -> present（mirror 出 patch）并入队
             dexvm::bridge::ViewSnapshot snap =
-                (!defer_traversal && (layout_dirty || tree_changed))
+                (!defer_traversal && (layout_dirty || tree_changed || animating))
                     ? dexvm::bridge::BuildSnapshotFromGuest(s, content)
                     : std::move(probe);
             dexvm::bridge::ViewPatch patch =
                 dexvm::bridge::DiffSnapshots(last_snap, snap);
             if (!patch.ops.empty()) {
-              if (dexvm::bridge::ViewTreeExporterFn exporter =
-                      dexvm::bridge::GetViewTreeExporter()) {
-                exporter(&s, content, run->width, run->height, run->ui);
+              // 只要树还在变就续期：抽屉滑动的真实时长由 guest 动画决定
+              // （实测 >300ms），固定窗口会让后半段退回 1s 空闲探测 ——
+              // 画面就"滑到一半停住、一秒后再弹到位"。上限 poll_deadline
+              // 防止常变节点把循环永久钉在 60fps。
+              {
+                const auto extend = tick_now + std::chrono::milliseconds(300);
+                fast_poll_until = extend < poll_deadline ? extend : poll_deadline;
+              }
+              if (dexvm::bridge::ExportViewTreeFromSnapshot(
+                      &s, content, run->width, run->height, run->ui, snap)) {
                 last_snap = std::move(snap);
                 bool overflow = false;
                 {
@@ -3025,8 +3056,30 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           }
           // Input and animation frames run at ~60 Hz; idle polling backs off.
           const auto wait_now = std::chrono::steady_clock::now();
+          // 有待补 traversal 时不能按空闲节奏睡 50ms：抽屉注入帧会把
+          // fast_frames_until 就地压到 tick_now（为的就是马上补测），若等待
+          // 判定仍只看 fast_frames_until，就会掉进 50ms 空闲分支 —— 实测
+          // 点开抽屉到出图中间白等 65ms，全部来自这一次睡眠。有待补工作
+          // 就立刻回环（本帧仍带触摸时退让一帧，避免拖拽期忙转）。
+          const bool traversal_pending =
+              drawer_traversal_pending || layout_traversal_pending;
+          // 帧率要跟着刷新率走，而不是"再睡 16ms"：本帧实测已花 10~15ms，
+          // 再固定睡 16ms 就掉到 ~30fps；而睡 0 又会让 guest 以 ~100fps 狂发
+          // 帧，宿主队列溢出（>8 帧清空 + mirror 重置出全量帧）—— 表现正是
+          // "动一下、停住、再跳一段"。这里按 16ms 周期补足差额。
+          const auto tick_used_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(wait_now - tick_now)
+                  .count();
+          const int64_t paced_ms = (16 - tick_used_ms) > 0 ? (16 - tick_used_ms) : 0;
+          // 不能对"有待补 traversal"特判成 0ms：收起抽屉期间每帧都会重新置上
+          // pending（输入窗口内 defer_traversal 恒真），0ms 会变成自激忙循环 ——
+          // 实测 guest 跑到 4~6ms 一帧（~200fps），每帧还做一次全量快照，宿主
+          // 被补丁灌爆，画面表现为主界面闪动。统一按 16ms 周期补差额。
           const int64_t wait_ms =
-              (layout_dirty || wait_now < fast_frames_until) ? 16 : 50;
+              (layout_dirty || traversal_pending || wait_now < fast_frames_until ||
+                  wait_now < fast_poll_until)
+                  ? paced_ms
+                  : 50;
           if (sched != nullptr && sched->wait != nullptr && sched->now_ms != nullptr) {
             {
               std::lock_guard<std::mutex> lk(g_session_state.mu);

@@ -295,6 +295,15 @@ bool ExportViewTree(dexvm::runtime::VMState* state,
                     dexvm::runtime::VObject* content_view, int32_t width,
                     int32_t height, dexvm::render::RenderOutput* output);
 
+// 同一导出路径，但复用调用方已经建好的快照 —— 帧循环里 DiffSnapshots 与
+// exporter 各建一次全量快照（每次都要逐节点回读 guest 字段），是本帧最大的
+// 单点开销。调用方已有 snap 时走这里，Guest 只 walk 一次。
+bool ExportViewTreeFromSnapshot(dexvm::runtime::VMState* state,
+                               dexvm::runtime::VObject* content_view,
+                               int32_t width, int32_t height,
+                               dexvm::render::RenderOutput* output,
+                               const ViewSnapshot& snap);
+
 // 模块加载自注册（SetViewTreeExporter + SetGlobalDrawSink；幂等）。
 void RegisterUiBridgeProtocol();
 

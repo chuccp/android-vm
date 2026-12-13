@@ -60,17 +60,61 @@ public class TextView extends View {
         final Paint paint = new Paint();
         paint.setTextSize(mTextSize);
 
-        int lines = 1;
+        // 可用宽度：EXACTLY/AT_MOST 下按约束折行；UNSPECIFIED 保持旧行为（不折行）。
+        // 此前只按显式 \n 数行，任何长文本都只算一行高 —— 宿主看到"一行高"就强制
+        // 单行且不加省略号，超出部分直接被裁掉（实测状态卡片显示成
+        // "NATIVE ABI FAILED · java.lang.E"、"Guest thread comp"）。直装里这些卡片是
+        // match_parent + wrap_content，长文本会折行、卡片随之变高。
+        final int available = (widthMode == MeasureSpec.UNSPECIFIED)
+                ? Integer.MAX_VALUE
+                : Math.max(0, widthSize - getPaddingLeft() - getPaddingRight());
+
+        int lines = 0;
         int longestLine = 0;
-        int lineStart = 0;
+        int paraStart = 0;
         for (int i = 0; i <= text.length(); i++) {
-            if (i == text.length() || text.charAt(i) == '\n') {
-                int lineWidth = (int) Math.ceil(paint.measureText(text, lineStart, i));
-                if (lineWidth > longestLine) longestLine = lineWidth;
-                if (i < text.length()) lines++;
-                lineStart = i + 1;
+            if (i != text.length() && text.charAt(i) != '\n') continue;
+            final int paraEnd = i;
+            if (paraEnd == paraStart) {
+                lines++; // 空段仍占一行
+            } else {
+                final int whole = (int) Math.ceil(
+                        paint.measureText(text, paraStart, paraEnd));
+                if (whole <= available) {
+                    // 常见路径：整段放得下，只量一次（与旧实现开销相同）。
+                    lines++;
+                    if (whole > longestLine) longestLine = whole;
+                } else {
+                    int start = paraStart;
+                    while (start < paraEnd) {
+                        int end = fitEnd(paint, text, start, paraEnd, available);
+                        if (end <= start) end = start + 1;
+                        if (end < paraEnd) {
+                            // AOSP 简单断行（BreakStrategy.SIMPLE）：先在放得下的
+                            // 最后一个空格后断，整词放不下才按字符断。直装实测
+                            // "Guest thread completed" 断成 "Guest thread" /
+                            // "completed"；按字符断会得到 "Guest thread complete"，
+                            // 行数与宿主 StaticLayout 对不上，wrap_content 卡片的
+                            // 高度就会算错（ANDROID API 卡片因此少算一行）。
+                            final int space = text.lastIndexOf(' ', end - 1);
+                            if (space > start) end = space + 1;
+                        }
+                        // 行尾空格不计入行宽（AOSP 折行判断同样不计尾随空白）。
+                        int widthEnd = end;
+                        while (widthEnd > start && text.charAt(widthEnd - 1) == ' ') {
+                            widthEnd--;
+                        }
+                        final int w = (int) Math.ceil(paint.measureText(text, start, widthEnd));
+                        if (w > longestLine) longestLine = w;
+                        lines++;
+                        start = end;
+                    }
+                }
             }
+            paraStart = i + 1;
         }
+        if (lines == 0) lines = 1;
+        if (lines > mMaxLines) lines = mMaxLines;
         // 行高按真实字体度量（ascent/descent）计算：固定 1.2 倍在 42px 字号下
         // 只有 51px，而宿主实际行高更大，物化后的 TextView 会互相挤压/裁字。
         final Paint.FontMetricsInt fmi = paint.getFontMetricsInt();
@@ -110,6 +154,24 @@ public class TextView extends View {
         width = Math.max(width, getSuggestedMinimumWidth());
         height = Math.max(height, getSuggestedMinimumHeight());
         setMeasuredDimension(Math.max(width, 0), Math.max(height, 0));
+    }
+
+    /** 二分查找 [start,end) 内能放进 available 的最长前缀，避免逐字符量测。 */
+    private static int fitEnd(Paint paint, String text, int start, int end, int available) {
+        int lo = start + 1;
+        int hi = end;
+        int best = start + 1;
+        while (lo <= hi) {
+            final int mid = (lo + hi) >>> 1;
+            final int w = (int) Math.ceil(paint.measureText(text, start, mid));
+            if (w <= available) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return Math.min(best, end);
     }
 
     private java.util.ArrayList<android.text.TextWatcher> mTextWatchers;

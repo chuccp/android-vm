@@ -39,9 +39,16 @@ final class SceneCanvasBand extends View {
                 // 弹窗打开时，下层节点在卡片范围内要被挖掉：卡片底板画在 onDraw
                 // （子视图之下），不挖洞页面内容就会从弹窗卡片里透出来。
                 android.graphics.RectF hole = scene.dialogHoleFor(node);
-                if (clip != null || hole != null) {
+                // 抽屉打开时，非抽屉内容只画在抽屉右边缘之外：白底面板画在
+                // onDraw（子视图之下），不裁的话页面内容会盖住抽屉。
+                final int drawerEdge = scene.drawerEdgePx();
+                final boolean drawerClips = drawerEdge > 0 && !scene.isInsideDrawer(node);
+                if (clip != null || hole != null || drawerClips) {
                     int save = canvas.save();
                     if (clip != null) canvas.clipRect(clip);
+                    if (drawerClips) {
+                        canvas.clipRect(drawerEdge, 0, getWidth(), getHeight());
+                    }
                     if (hole != null) canvas.clipOutRect(hole);
                     renderer.draw(canvas, node);
                     canvas.restoreToCount(save);

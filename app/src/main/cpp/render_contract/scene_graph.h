@@ -142,6 +142,9 @@ struct SceneNode {
   std::string content_description;
   // 节点类名（ViewNode.class_name 的快照）：宿主侧按它物化真实控件类。
   std::string class_name;
+  // Toolbar 副标题（guest mSubtitle）：宿主 Toolbar 有第二行小字，此前从不
+  // 下发，桥接版只有标题、副标题整行缺失。
+  std::string subtitle;
 
   SceneAccessibilityRole accessibility_role = SceneAccessibilityRole::kNone;
   uint8_t accessibility_importance = 0;

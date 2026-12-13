@@ -306,7 +306,8 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
              b.accessibility_collection_column_span &&
          a.checked == b.checked && a.num_stars == b.num_stars &&
          a.progress == b.progress && a.progress_max == b.progress_max &&
-         a.rating == b.rating && a.accent_color == b.accent_color;
+         a.rating == b.rating && a.accent_color == b.accent_color &&
+         a.subtitle == b.subtitle;
 }
 
 bool ResourceEqual(const render::SceneResource& a,
@@ -428,6 +429,10 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   node.progress_max = IntProp(view, kPropProgressMax, 0);
   node.rating = FloatProp(view, kPropRating, 0.0f);
   node.num_stars = IntProp(view, kPropNumStars, 0);
+  // Toolbar 副标题：直装标题下方还有一行小字（当前 section 名），此前整行缺失。
+  if (const PropValue* subtitle = FindProp(view, kPropSubtitle)) {
+    node.subtitle = subtitle->s;
+  }
   node.accent_color = static_cast<uint32_t>(IntProp(view, kPropAccentColor, 0));
     const PropValue* spacing = FindProp(view, kPropLineSpacing);
     if (spacing != nullptr && spacing->bytes.size() >= sizeof(float) * 2) {
@@ -741,6 +746,7 @@ std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
     PutString(&payload, node.content_description);
     // 节点类名：宿主按它物化真实控件（TextView/Switch/…），而不是一律建容器。
     PutString(&payload, node.class_name);
+    PutString(&payload, node.subtitle);
     PutU8(&payload, static_cast<uint8_t>(node.accessibility_role));
     PutU8(&payload, node.accessibility_importance);
     PutU8(&payload, node.accessibility_live_region);
@@ -1165,6 +1171,7 @@ std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
     PutString(&payload, node.content_description);
     // 节点类名：宿主按它物化真实控件（TextView/Switch/…），而不是一律建容器。
     PutString(&payload, node.class_name);
+    PutString(&payload, node.subtitle);
     PutU8(&payload, static_cast<uint8_t>(node.accessibility_role));
     PutU8(&payload, node.accessibility_importance);
     PutU8(&payload, node.accessibility_live_region);
