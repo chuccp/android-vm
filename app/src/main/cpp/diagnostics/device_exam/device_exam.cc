@@ -2552,6 +2552,16 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         auto previous_tick = std::chrono::steady_clock::now();
         auto last_idle_probe = previous_tick - std::chrono::milliseconds(1000);
         auto fast_frames_until = previous_tick;
+        // 抽屉开合回灌注入后，强制在下一个「非触摸帧」补一次 measure/layout。
+        // 不能当帧强跑：抽屉开合本身伴随触摸事件，同帧 traversal 会重入并 abort。
+        bool drawer_traversal_pending = false;
+        // 输入期间（touch_events 非空或 fast_frames_until 未到期）本帧不跑
+        // measure/layout，但布局请求不能就此丢弃：GONE→VISIBLE 的新 section
+        // 需要一次真实测量才能拿到非零边界。丢弃后窗口结束时的空闲探测拿到的
+        // 快照与已呈现的空白帧完全一致，tree_changed=false，于是永远不再补
+        // traversal —— 实测表现为「抽屉选段后内容区整棵树 bounds 全 0，退出
+        // 重进才恢复」。这里只记账，窗口结束后立刻补一次。
+        bool layout_traversal_pending = false;
         while (true) {
           auto tick_now = std::chrono::steady_clock::now();
           int64_t tick_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2919,10 +2929,33 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           // reflected views (DrawerLayout, Toolbar, etc.). Do not block the
           // input frame on a full recursive measure/layout pass; the next idle
           // pass reconciles any placement changes.
+          // 语义性抽屉开合（回灌通道注入）必须当帧走一次 measure/layout：
+          // 开抽屉总伴随触摸事件，此前被 defer_traversal 清脏，抽屉内容在离屏
+          // 状态下测量一次后再也没有重新测量 —— 实测 header 容器恒为 192
+          // （= padding 120 + 标题 72，副标题 47 从未进入父容器测量），
+          // 而直装是 265。
+          // 语义性抽屉开合（回灌通道注入）：记一次待补 traversal。开抽屉总伴随
+          // 触摸事件，此前该帧被 defer_traversal 清脏，抽屉内容在离屏状态下测量
+          // 一次后再没重新测量 —— 实测 header 容器恒为 192（= padding 120 +
+          // 标题 72，副标题 47 从未进入父容器测量），直装是 265。
+          if (drawer_object != 0) drawer_traversal_pending = true;
+          // 段切换（抽屉菜单项点击）是语义性布局变更：新 section 从 GONE 变
+          // VISIBLE，必须马上测一次，否则要等 fast_frames_until（点击时按
+          // had_input 设成 +1500ms）到期才补 traversal —— 实测表现就是
+          // "点菜单进去先整块空白，过 1~2 秒画面才出来"。这里把输入窗口就地
+          // 收短，让下一个非触摸帧立刻补测（当帧仍带触摸事件，不重入）。
+          if (menu_object != 0 || drawer_object != 0) {
+            fast_frames_until = tick_now;
+          }
           const bool defer_traversal =
               !touch_events.empty() || tick_now < fast_frames_until;
-          if (defer_traversal) layout_dirty = false;
-          const bool probe_due = layout_dirty || had_input ||
+          if (defer_traversal) {
+            if (layout_dirty) layout_traversal_pending = true;
+            layout_dirty = false;
+          }
+          const bool forced_traversal =
+              (drawer_traversal_pending || layout_traversal_pending) && !defer_traversal;
+          const bool probe_due = layout_dirty || had_input || forced_traversal ||
               tick_now < fast_frames_until ||
               tick_now - last_idle_probe >= std::chrono::milliseconds(1000);
           if (probe_due) {
@@ -2936,7 +2969,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               tree_changed =
                   !dexvm::bridge::DiffSnapshots(last_snap, probe).ops.empty();
             }
-            if (!defer_traversal && (layout_dirty || tree_changed)) {
+            if (!defer_traversal && (layout_dirty || tree_changed || forced_traversal)) {
+              drawer_traversal_pending = false;
+              layout_traversal_pending = false;
               dexvm::framework::PerformTraversals(s, content, run->width, run->height);
               dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
               dexvm::runtime::DispatchViewTreePreDraw(s, content);

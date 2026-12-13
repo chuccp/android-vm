@@ -41,14 +41,32 @@ public class SearchView extends LinearLayout {
         mOnQueryTextListener = listener;
     }
 
+    private CharSequence mQuery = "";
+    private CharSequence mQueryHint = "";
+
+    /**
+     * AOSP 同形：提示词与查询串是真实状态。
+     *
+     * <p>此前两个 setter 都是空方法、getQuery 恒返回空串，任何设置都读不回来，
+     * 宿主 SearchView 也就永远没有提示词（高级控件段只剩放大镜与分隔线）。
+     */
     public void setQueryHint(CharSequence hint) {
+        mQueryHint = hint == null ? "" : hint;
+    }
+
+    public CharSequence getQueryHint() {
+        return mQueryHint;
     }
 
     public void setQuery(CharSequence query, boolean submit) {
+        mQuery = query == null ? "" : query;
+        if (submit && mOnQueryTextListener != null) {
+            mOnQueryTextListener.onQueryTextSubmit(mQuery.toString());
+        }
     }
 
     public CharSequence getQuery() {
-        return "";
+        return mQuery;
     }
 
     public void clearFocus() {

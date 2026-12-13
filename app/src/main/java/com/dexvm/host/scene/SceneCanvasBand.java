@@ -35,7 +35,19 @@ final class SceneCanvasBand extends View {
         for (Integer id : nodeIds) {
             SceneDecoder.Node node = scene.node(id);
             if (node != null && scene.shouldDrawNode(node)) {
-                renderer.draw(canvas, node);
+                android.graphics.Rect clip = scene.contentScrollClipFor(node);
+                // 弹窗打开时，下层节点在卡片范围内要被挖掉：卡片底板画在 onDraw
+                // （子视图之下），不挖洞页面内容就会从弹窗卡片里透出来。
+                android.graphics.RectF hole = scene.dialogHoleFor(node);
+                if (clip != null || hole != null) {
+                    int save = canvas.save();
+                    if (clip != null) canvas.clipRect(clip);
+                    if (hole != null) canvas.clipOutRect(hole);
+                    renderer.draw(canvas, node);
+                    canvas.restoreToCount(save);
+                } else {
+                    renderer.draw(canvas, node);
+                }
             }
         }
     }

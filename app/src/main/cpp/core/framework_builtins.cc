@@ -405,20 +405,8 @@ Value ViewDispatchGenericMotionEvent(VMState& state, VObject* self,
 }
 }  // namespace
 
-Value VmViewHostDispatchTouchEvent(VMState& state, VObject* self,
-                                   const Value* args, size_t n, bool* ok) {
-  return ViewDispatchTouchEvent(state, self, args, n, ok);
-}
-
-Value VmViewHostDispatchKeyEvent(VMState& state, VObject* self,
-                                 const Value* args, size_t n, bool* ok) {
-  return ViewDispatchKeyEvent(state, self, args, n, ok);
-}
-
-Value VmViewHostDispatchGenericMotionEvent(VMState& state, VObject* self,
-                                           const Value* args, size_t n, bool* ok) {
-  return ViewDispatchGenericMotionEvent(state, self, args, n, ok);
-}
+// VmViewHost 的三个派发包装已删除：类与绑定入口下线后不再有调用点。
+// 真正的事件派发仍走 DispatchGuestViewTouch / framework_view_touch.cc。
 
 Value DispatchGuestViewTouch(VMState& state, VObject* self,
                              const Value* args, size_t n, bool* ok) {

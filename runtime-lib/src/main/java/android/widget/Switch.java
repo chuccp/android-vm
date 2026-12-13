@@ -55,6 +55,30 @@ public class Switch extends CompoundButton {
         return mShowText;
     }
 
+    /**
+     * AOSP 的 Switch 宽度里含滑块+轨道（mSwitchWidth 来自 thumb/track drawable），
+     * 文本只占剩余部分。lib 此前直接沿用 TextView 的"文本宽"测量，导出的节点
+     * 宽度只有字宽，宿主真 Switch 在同样宽度里再扣掉滑块，标签被挤成三行
+     * （实测 "Switch enabled" 折成 "Switch / enable / d"）。这里补一份滑块预留。
+     */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        final int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+        if (widthMode == MeasureSpec.EXACTLY) return;
+        float density = 1f;
+        if (getContext() != null && getContext().getResources() != null) {
+            density = getContext().getResources().getDisplayMetrics().density;
+        }
+        if (density <= 0f) density = 1f;
+        // 滑块+轨道+间距的近似（Material 开关本体约 52dp 宽，留 8dp 间距）。
+        final int switchAllowance = Math.round(60f * density);
+        final int width = getMeasuredWidth() + switchAllowance;
+        final int limit = widthMode == MeasureSpec.AT_MOST
+                ? Math.min(width, MeasureSpec.getSize(widthMeasureSpec)) : width;
+        setMeasuredDimension(limit, getMeasuredHeight());
+    }
+
     public void setThumbTintList(Object tint) {
     }
 

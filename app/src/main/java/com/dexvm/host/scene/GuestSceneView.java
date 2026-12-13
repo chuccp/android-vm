@@ -49,7 +49,6 @@ public final class GuestSceneView extends FrameLayout {
     private final Map<Integer, View> hostViewRoots = new HashMap<>();
     private final Map<View, Runnable> pendingPositions = new HashMap<>();
     private final List<SceneCanvasBand> renderBands = new ArrayList<>();
-    private int bandDiagLogs = 0;  // TEMP DIAG 计数器（定位后移除）
     private final List<SceneDecoder.Node> orderedNodes = new ArrayList<>();
     private final GuestAccessibilityBridge accessibility;
     private final SceneAccessibilityAnchor accessibilityAnchor;
@@ -61,6 +60,45 @@ public final class GuestSceneView extends FrameLayout {
     private String apkPath;
     private int pressedLongObjectId;
     private int pressedHostClickObjectId;
+    /** 按下点落在汉堡导航热区内的节点（0 = 无）。 */
+    private int pressedNavObjectId;
+    /** 最近一次下发「关闭抽屉」的时间（用于关闭动画期间恢复内容可见）。 */
+    private long drawerClosedAtMs;
+    /** 内容 ScrollView 的纵向滚动偏移（场景帧不携带滚动量，由宿主维护）。 */
+    private int sceneScrollY;
+    /** 上一次 MOVE 的 y（逐帧增量滚动用）。 */
+    private float lastMoveY;
+    /** 松手惯性（px/s）；0 表示没有正在进行的 fling。 */
+    private float flingVelocity;
+    private android.view.VelocityTracker velocityTracker;
+
+    /** 逐帧衰减的惯性滚动：与直装的 fling 手感对齐。 */
+    private final Runnable flingStep = new Runnable() {
+        @Override
+        public void run() {
+            if (Math.abs(flingVelocity) < 40f) {
+                flingVelocity = 0f;
+                return;
+            }
+            final int maxScroll = scrollContainerMax();
+            if (maxScroll <= 0) {
+                flingVelocity = 0f;
+                return;
+            }
+            int delta = (int) (flingVelocity * 0.016f);
+            int next = Math.max(0, Math.min(maxScroll, sceneScrollY - delta));
+            if (next == sceneScrollY) {
+                flingVelocity = 0f;
+                return;
+            }
+            sceneScrollY = next;
+            flingVelocity *= 0.92f;
+            invalidateBands(new android.graphics.Rect(0, 0, getWidth(), getHeight()));
+            postOnAnimation(this);
+        }
+    };
+
+
     private float downX;
     private float downY;
     private boolean longPressFired;
@@ -219,135 +257,6 @@ public final class GuestSceneView extends FrameLayout {
                             ? null : HostUiBridge.hostView(node.hostViewId);
                     if (hostView != null && hostView.getVisibility() == VISIBLE) hostVisible++;
                 }
-            }
-            // 有面积的文本节点坐标（定位同行叠字：两个节点是否同坐标）。
-            // TEMP DIAG（Toolbar 图标缺失归因；定位后移除）：打印 Toolbar 子树。
-            {
-                java.util.Map<Integer, SceneDecoder.Node> byId = new java.util.HashMap<>();
-                for (SceneDecoder.Node n : frame.nodes) byId.put(n.objectId, n);
-                int toolbarLogged = 0;
-                for (SceneDecoder.Node n : frame.nodes) {
-                    SceneDecoder.Node cur = n;
-                    boolean inToolbar = false;
-                    for (int d = 0; cur != null && d < 16; d++) {
-                        if (cur.className != null && cur.className.contains("Toolbar")) {
-                            inToolbar = true;
-                            break;
-                        }
-                        if (cur.parentId == 0xFFFFFFFF) break;
-                        cur = byId.get(cur.parentId);
-                    }
-                    if (!inToolbar || toolbarLogged >= 14) continue;
-                    toolbarLogged++;
-                    android.util.Log.i("DexVmScene",
-                            "tb id=" + n.objectId + " cls=" + n.className
-                                    + " kind=" + n.kind
-                                    + " bounds=" + n.bounds[0] + "," + n.bounds[1] + ","
-                                    + n.bounds[2] + "," + n.bounds[3]
-                                    + " vis=" + (n.flags & SceneDecoder.FLAG_VISIBLE)
-                                    + " img=" + n.imageResourceId
-                                    + " bgRes=" + n.backgroundResourceId
-                                    + " draw=" + n.drawResourceId
-                                    + " navIcon=" + n.navIcon
-                                    + " textLen=" + (n.text == null ? -1 : n.text.length()));
-                }
-            }
-            // TEMP DIAG（抽屉行背景/选中态归因；定位后移除）
-            {
-                java.util.Map<Integer, SceneDecoder.Node> byId = new java.util.HashMap<>();
-                for (SceneDecoder.Node n : frame.nodes) byId.put(n.objectId, n);
-                int dl = 0;
-                for (SceneDecoder.Node n : frame.nodes) {
-                    SceneDecoder.Node cur = n;
-                    boolean inDrawer = false;
-                    for (int d = 0; cur != null && d < 16; d++) {
-                        if (cur.className != null && cur.className.contains("DrawerLayout")) { inDrawer = true; break; }
-                        if (cur.parentId == 0xFFFFFFFF) break;
-                        cur = byId.get(cur.parentId);
-                    }
-                    if (!inDrawer || n.text == null || n.text.length() == 0 || dl >= 12) continue;
-                    dl++;
-                    android.util.Log.i("DexVmScene",
-                            "drow id=" + n.objectId + " cls=" + n.className
-                                    + " text=" + n.text
-                                    + " bgColor=" + Integer.toHexString(n.backgroundColor)
-                                    + " bgRes=" + n.backgroundResourceId
-                                    + " flags=" + n.flags);
-                }
-            }
-            // TEMP DIAG（抽屉 header 子项归因）：header 容器两个子项的几何/可见性。
-            if (frame != null) {
-                SceneDecoder.Node dr = openDrawerNode();
-                if (dr != null) {
-                    for (SceneDecoder.Node n : frame.nodes) {
-                        if (n.parentId != dr.objectId) continue;
-                        for (SceneDecoder.Node kid : childrenOf(n.objectId)) {
-                            android.util.Log.i("DexVmScene",
-                                    "dhkid parent=" + n.objectId + " id=" + kid.objectId
-                                            + " cls=" + kid.className
-                                            + " bounds=" + kid.bounds[0] + "," + kid.bounds[1]
-                                            + "," + kid.bounds[2] + "," + kid.bounds[3]
-                                            + " vis=" + (kid.flags & SceneDecoder.FLAG_VISIBLE)
-                                            + " text=" + kid.text);
-                        }
-                    }
-                }
-            }
-            // TEMP DIAG（抽屉 header 高度归因）：打 header 容器及其子项几何。
-            if (frame != null) {
-                SceneDecoder.Node dr = openDrawerNode();
-                if (dr != null) {
-                    for (SceneDecoder.Node n : frame.nodes) {
-                        if (n.parentId != dr.objectId) continue;
-                        int h = n.bounds[3] - n.bounds[1];
-                        android.util.Log.i("DexVmScene",
-                                "dhead id=" + n.objectId + " cls=" + n.className
-                                        + " bounds=" + n.bounds[0] + "," + n.bounds[1] + ","
-                                        + n.bounds[2] + "," + n.bounds[3]
-                                        + " h=" + h
-                                        + " pad=" + n.padding[0] + "," + n.padding[1] + ","
-                                        + n.padding[2] + "," + n.padding[3]
-                                        + " kids=" + childrenOf(n.objectId).size());
-                    }
-                }
-            }
-            int boxLogged = 0;
-            for (SceneDecoder.Node node : frame.nodes) {
-                if (boxLogged >= 26) break;
-                int tw = node.bounds[2] - node.bounds[0];
-                int th = node.bounds[3] - node.bounds[1];
-                if (tw <= 0 || th <= 0) continue;
-                boxLogged++;
-                View hv = node.hostViewId == 0 ? null : HostUiBridge.hostView(node.hostViewId);
-                float ax = -1f;
-                float ay = -1f;
-                if (hv != null) {
-                    ax = hv.getX();
-                    ay = hv.getY();
-                }
-                android.util.Log.i("DexVmScene",
-                        "box id=" + node.objectId + " parent=" + node.parentId
-                                + " cls=" + node.className
-                                + " bounds=" + node.bounds[0] + "," + node.bounds[1]
-                                + "," + node.bounds[2] + "," + node.bounds[3]
-                                + " host=" + (hv == null ? "null" : hv.getClass().getSimpleName())
-                                + " xy=" + ax + "," + ay
-                                + " hText=" + (hv instanceof TextView
-                                        ? String.valueOf(((TextView) hv).getText()) : "-"));
-            }
-            // 直接子视图全量：宿主物化视图 + 画布带，看是否有游离视图叠在同一处。
-            android.util.Log.i("DexVmScene", "children count=" + getChildCount());
-            for (int ci = 0; ci < getChildCount(); ci++) {
-                View child = getChildAt(ci);
-                if (child == null) continue;
-                String ct = child instanceof TextView
-                        ? String.valueOf(((TextView) child).getText()) : "-";
-                android.util.Log.i("DexVmScene",
-                        "child[" + ci + "] " + child.getClass().getSimpleName()
-                                + " xy=" + child.getX() + "," + child.getY()
-                                + " size=" + child.getWidth() + "x" + child.getHeight()
-                                + " vis=" + child.getVisibility()
-                                + " text=" + ct);
             }
             android.util.Log.i("DexVmScene",
                     "scene stats nodes=" + frame.nodes.size()
@@ -536,33 +445,22 @@ public final class GuestSceneView extends FrameLayout {
                         sceneBackgroundPaint);
             }
         }
+        // 叠加层卡片底板画在 onDraw（画布带是子视图，叠加内容会盖在底板上）；
+        // Dialog 的遮罩在 dispatchDraw 里绕开这块矩形铺，浮层则只靠挖洞。
+        SceneDecoder.Layer overlay = activeDialogLayer();
+        if (overlay != null) {
+            float[] card = dialogCardRect(node(overlay.rootId));
+            if (card != null) {
+                sceneBackgroundPaint.setStyle(android.graphics.Paint.Style.FILL);
+                sceneBackgroundPaint.setColor(Color.WHITE);
+                canvas.drawRoundRect(card[0], card[1], card[2], card[3], 28f, 28f,
+                        sceneBackgroundPaint);
+            }
+        }
         for (SceneDecoder.Node node : frame.nodes) {
             if (node.backgroundResourceId != 0
                     || Color.alpha(node.backgroundColor) != 0) {
                 renderer.drawNodeBackground(canvas, node);
-            }
-        }
-        // 抽屉选中行底色（必须在节点背景循环之后画，否则被抽屉容器的白底盖掉）：
-        // guest 侧是 selector 状态图，导出的 bgColor/bgRes 都是 0，宿主拿不到行背景。
-        if (frame != null) {
-            SceneDecoder.Node openDrawer = openDrawerNode();
-            if (openDrawer != null) {
-                final int drawerWidth = openDrawer.bounds[2] - openDrawer.bounds[0];
-                final float drawerLeft = absoluteOrigin(openDrawer)[0];
-                if (drawerWidth > 0) {
-                    for (SceneDecoder.Node node : frame.nodes) {
-                        if (node.text == null || node.text.length() == 0) continue;
-                        if (Color.alpha(node.textColor) == 0) continue;
-                        if (node.textColor == 0xFF000000 || node.textColor == 0xFF333333) continue;
-                        float[] textOrigin = absoluteOrigin(node);
-                        float top = textOrigin[1] - Math.max(node.padding[1], 18);
-                        float bottom = textOrigin[1] + (node.bounds[3] - node.bounds[1])
-                                + Math.max(node.padding[3], 18);
-                        sceneBackgroundPaint.setColor((node.textColor & 0x00FFFFFF) | 0x14000000);
-                        canvas.drawRect(drawerLeft, top, drawerLeft + drawerWidth, bottom,
-                                sceneBackgroundPaint);
-                    }
-                }
             }
         }
         for (SceneDecoder.Layer layer : frame.layers) {
@@ -576,6 +474,7 @@ public final class GuestSceneView extends FrameLayout {
     @Override
     protected void dispatchDraw(Canvas canvas) {
         super.dispatchDraw(canvas);
+
         // Toolbar 导航（汉堡）图标：必须在子视图之后画，否则会被画布带的不透明
         // 背景覆盖（实测放在 onDraw 里完全不显示）。guest 只维护"已设置"状态。
         if (frame != null) {
@@ -620,6 +519,7 @@ public final class GuestSceneView extends FrameLayout {
             canvas.drawRect(drawerWidth, 0, getWidth(), getHeight(),
                     drawerScrimPaint);
         }
+        drawDialogLayers(canvas);
         if (transientOverscrollAt == 0) return;
         long elapsed = SystemClock.uptimeMillis() - transientOverscrollAt;
         if (elapsed >= 220) {
@@ -632,6 +532,106 @@ public final class GuestSceneView extends FrameLayout {
         postInvalidateOnAnimation();
     }
 
+    /**
+     * Dialog / Popup 叠加层：遮罩 → 卡片底板 → 该层节点重绘。
+     *
+     * <p>此前遮罩画在 {@link #onDraw} 末尾，而页面内容由画布带（子视图）在
+     * {@link #dispatchDraw} 里绘制，子视图永远在上，遮罩被整层盖掉 —— 实测弹窗
+     * 出来了但页面亮度毫无变化、也没有卡片底板。这里改成在子视图之后按层序号
+     * 叠加：先铺遮罩，再给窗口根节点补一块白色圆角底板，最后把该层节点重绘一遍，
+     * 保证弹窗内容在遮罩之上。
+     */
+    private void drawDialogLayers(Canvas canvas) {
+        if (frame == null || frame.layers.isEmpty()) return;
+        sceneBackgroundPaint.setStyle(android.graphics.Paint.Style.FILL);
+        for (SceneDecoder.Layer layer : frame.layers) {
+            if (layer.dim <= 0f) continue;
+            final int alpha = Math.max(0, Math.min(255, Math.round(layer.dim * 255f)));
+            sceneBackgroundPaint.setColor(Color.argb(alpha, 0, 0, 0));
+            SceneDecoder.Node root = node(layer.rootId);
+            float left = 0f, top = 0f, right = getWidth(), bottom = getHeight();
+            float[] card = dialogCardRect(root);
+            if (card == null) {
+                canvas.drawRect(left, top, right, bottom, sceneBackgroundPaint);
+                continue;
+            }
+            // 绕着卡片画四块遮罩：只用一个 canvas 变换，不依赖 clipRegion（硬件
+            // 加速下不可靠），也不重绘该层节点（画布带里的坐标是带内局部系）。
+            canvas.drawRect(0f, 0f, getWidth(), card[1], sceneBackgroundPaint);
+            canvas.drawRect(0f, card[3], getWidth(), getHeight(), sceneBackgroundPaint);
+            canvas.drawRect(0f, card[1], card[0], card[3], sceneBackgroundPaint);
+            canvas.drawRect(card[2], card[1], getWidth(), card[3], sceneBackgroundPaint);
+            // 注意：弹窗内容（TextView/Button）是宿主物化视图，属于子视图，绘制
+            // 发生在 super.dispatchDraw 里；这里只能补遮罩，不能再用不透明卡片
+            // 盖住它们（否则弹窗内容消失）。卡片底板因此留在 onDraw。
+        }
+    }
+
+    /**
+     * 当前最上层的叠加层（Dialog kind=3 / PopupWindow·PopupMenu kind=2）。
+     *
+     * <p>此前只认 {@code dim>0} 的 Dialog，浮层（PopupMenu / PopupWindow）没有
+     * 卡片底板，直接平铺在页面内容上。这里按层类型取最上层叠加窗口，卡片与
+     * 挖洞逻辑对二者统一生效。
+     */
+    private SceneDecoder.Layer activeDialogLayer() {
+        if (frame == null) return null;
+        SceneDecoder.Layer top = null;
+        for (SceneDecoder.Layer layer : frame.layers) {
+            if (layer.kind != 2 && layer.kind != 3) continue;
+            if (layer.rootId == 0) continue;
+            if (top == null || layer.zOrder >= top.zOrder) top = layer;
+        }
+        return top;
+    }
+
+    /**
+     * 弹窗卡片"挖洞"矩形：下层节点落在卡片范围内时要把这块裁掉。
+     *
+     * <p>卡片底板画在 {@link #onDraw}、页面内容由画布带（子视图）绘制，两者无法
+     * 靠绘制顺序分开，只能在画下层节点时把卡片区域裁掉，否则页面按钮会从卡片
+     * 里透出来（实测 SHOW POPUPMENU / SHOW POPUPWINDOW 透在弹窗上）。
+     */
+    android.graphics.RectF dialogHoleFor(SceneDecoder.Node node) {
+        SceneDecoder.Layer layer = activeDialogLayer();
+        if (layer == null || node == null || node.layerId == layer.layerId) return null;
+        float[] card = dialogCardRect(node(layer.rootId));
+        if (card == null) return null;
+        float[] origin = absoluteOrigin(node);
+        final float left = origin[0];
+        final float top = origin[1];
+        final float right = left + (node.bounds[2] - node.bounds[0]);
+        final float bottom = top + (node.bounds[3] - node.bounds[1]);
+        if (right <= card[0] || left >= card[2] || bottom <= card[1] || top >= card[3]) {
+            return null;
+        }
+        return new android.graphics.RectF(card[0], card[1], card[2], card[3]);
+    }
+
+    /** 宿主物化控件是否被弹窗卡片覆盖（覆盖则隐藏，它不受画布裁剪约束）。 */
+    private boolean coveredByDialog(SceneDecoder.Node node) {
+        SceneDecoder.Layer layer = activeDialogLayer();
+        if (layer == null || node == null || node.layerId == layer.layerId) return false;
+        float[] card = dialogCardRect(node(layer.rootId));
+        if (card == null) return false;
+        float[] origin = absoluteOrigin(node);
+        final float left = origin[0];
+        final float top = origin[1];
+        final float right = left + (node.bounds[2] - node.bounds[0]);
+        final float bottom = top + (node.bounds[3] - node.bounds[1]);
+        return right > card[0] && left < card[2] && bottom > card[1] && top < card[3];
+    }
+
+    /** 弹窗卡片矩形（绝对坐标，含 2px 外扩）；无窗口根时返回 null。 */
+    private float[] dialogCardRect(SceneDecoder.Node root) {
+        if (root == null) return null;
+        final float w = root.bounds[2] - root.bounds[0];
+        final float h = root.bounds[3] - root.bounds[1];
+        if (w <= 0f || h <= 0f) return null;
+        float[] origin = absoluteOrigin(root);
+        return new float[] {origin[0] - 2f, origin[1] - 2f, origin[0] + w + 2f, origin[1] + h + 2f};
+    }
+
     private int openDrawerWidth() {
         SceneDecoder.Node drawer = openDrawerNode();
         return drawer == null ? 0 : drawer.bounds[2] - drawer.bounds[0];
@@ -641,7 +641,26 @@ public final class GuestSceneView extends FrameLayout {
         if (frame == null) return null;
         int viewportWidth = Math.max(1, frame.viewportWidth);
         int viewportHeight = Math.max(1, frame.viewportHeight);
+        // 只看 DrawerLayout 的子节点：此前按「x=0 + 接近满高的窄面板」在全树里
+        // 匹配，内容区的纵向容器也会命中，于是内容宿主控件被误判为「被抽屉覆盖」
+        // 而整体隐藏（实测 hostVisible 掉到 0~6、切段后整屏空白、Selection 段
+        // 控件不可见）。抽屉一定是 DrawerLayout 的直接子节点。
         for (SceneDecoder.Layer layer : frame.layers) {
+            for (SceneDecoder.Node parent : frame.nodes) {
+                if (parent.className == null
+                        || !parent.className.contains("DrawerLayout")) continue;
+                for (SceneDecoder.Node node : frame.nodes) {
+                    if (node.parentId != parent.objectId || !isVisible(node)) continue;
+                    int width = node.bounds[2] - node.bounds[0];
+                    int height = node.bounds[3] - node.bounds[1];
+                    if (node.bounds[0] == 0 && width >= 120
+                            && width < viewportWidth
+                            && height >= viewportHeight * 9 / 10) {
+                        return node;
+                    }
+                }
+            }
+            // 兼容无 DrawerLayout 的场景：保持原有根层匹配作为兜底。
             for (SceneDecoder.Node node : frame.nodes) {
                 if (node.parentId != layer.rootId || !isVisible(node)) continue;
                 int width = node.bounds[2] - node.bounds[0];
@@ -774,6 +793,51 @@ public final class GuestSceneView extends FrameLayout {
         return true;
     }
 
+    /**
+     * 模态拦截：叠加层（Dialog/Popup）打开且触摸落在其卡片内时，跳过子 View
+     * 分发直接走本视图的命中与语义回灌。
+     *
+     * <p>页面按钮与弹窗按钮都是宿主物化控件（真子 View），默认由子 View 自己
+     * 消费触摸，结果是点弹窗的 DISMISS 却触发了页面上的 SHOW POPUPMENU
+     * （实测日志：DOWN 命中 overlay=9823/k3 的 Button，随后仍弹出菜单）。
+     */
+    /** 本次手势是否被叠加层捕获（DOWN 时决定，整段手势粘滞）。 */
+    private boolean modalGesture;
+    /** 该手势锁定的叠加层 id（DOWN 时记录，整段手势以它为准）。 */
+    private int modalLayerId;
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (frame != null && event != null) {
+            final int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                modalGesture = false;
+                SceneDecoder.Layer overlay = activeDialogLayer();
+                SceneDecoder.Node root = overlay == null ? null : node(overlay.rootId);
+                float[] card = root == null ? null : dialogCardRect(root);
+                if (card != null && event.getX() >= card[0] && event.getX() <= card[2]
+                        && event.getY() >= card[1] && event.getY() <= card[3]) {
+                    modalGesture = true;
+                    modalLayerId = overlay.layerId;
+                }
+            }
+            // 手势粘滞：DOWN 落在叠加层卡片内后，整段手势都由本视图处理。
+            // 否则弹窗在 UP 之前被 dismiss 掉时，卡片矩形消失，同一次手势的
+            // UP 会落到下层页面控件上（实测点了 DISMISS 之后又弹出页面菜单）。
+            if (modalGesture) {
+                // 模态手势内只允许派发到被锁定的那一层：拦截条件成立但命中的
+                // 若是别层节点（id 位移后可能撞上登记表旧条目），就只吞掉、
+                // 不派发——实测未加此限制时点弹窗会触发页面上的 PopupMenu。
+                boolean handled = onTouchEvent(event);
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    modalGesture = false;
+                }
+                return handled;
+            }
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (frame == null) return false;
@@ -782,24 +846,100 @@ public final class GuestSceneView extends FrameLayout {
             float dx = event.getX() - downX;
             float dy = event.getY() - downY;
             int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            // 纵向拖动滚动内容。内容由各 band 子视图自行绘制，必须让 band 失效
+            // 才会重绘（只 invalidate 本视图不会更新画面）。
+            if (openDrawerNode() == null && Math.abs(dy) > Math.abs(dx)
+                    && Math.abs(dy) > slop) {
+                final int maxScroll = scrollContainerMax();
+                if (maxScroll > 0) {
+                    int next = sceneScrollY + (int) (lastMoveY - event.getY());
+                    next = Math.max(0, Math.min(maxScroll, next));
+                    if (next != sceneScrollY) {
+                        sceneScrollY = next;
+                        pressedHostClickObjectId = 0;
+                        invalidateBands(new android.graphics.Rect(0, 0, getWidth(), getHeight()));
+                    }
+                }
+            }
+            lastMoveY = event.getY();
+            if (velocityTracker != null) velocityTracker.addMovement(event);
             if (dx * dx + dy * dy > slop * slop) {
                 removeCallbacks(longPress);
                 pressedLongObjectId = 0;
             }
+
         }
         if (action == MotionEvent.ACTION_DOWN) {
             downX = event.getX();
             downY = event.getY();
+            lastMoveY = downY;
+            flingVelocity = 0f;
+            removeCallbacks(flingStep);
+            if (velocityTracker == null) {
+                velocityTracker = android.view.VelocityTracker.obtain();
+            } else {
+                velocityTracker.clear();
+            }
+            velocityTracker.addMovement(event);
             longPressFired = false;
             pressedHostClickObjectId = 0;
+            pressedNavObjectId = 0;
+            // 存在叠加层（Dialog / PopupWindow / PopupMenu）时只在该层内命中：
+            // 此前逐层往下试探，弹窗内部点不中就会落到下层页面，实测点弹窗的
+            // DISMISS 反而把页面上的 SHOW POPUPMENU 点开了。
+            SceneDecoder.Layer overlayLayer = activeDialogLayer();
             for (int i = frame.layers.size() - 1; i >= 0; i--) {
-                SceneDecoder.Node root = node(frame.layers.get(i).rootId);
+                SceneDecoder.Layer layer = frame.layers.get(i);
+                if (overlayLayer != null && layer.layerId != overlayLayer.layerId) continue;
+                SceneDecoder.Node root = node(layer.rootId);
                 SceneDecoder.Node hit = root == null ? null
                         : hitNode(root, new Matrix(), event.getX(), event.getY());
                 if (hit != null) {
-                    if (hit.kind == SceneDecoder.NODE_HOST_VIEW
-                            && (hit.flags & SceneDecoder.FLAG_CLICKABLE) != 0) {
+                    // 叠加层内的宿主节点即便没带 CLICKABLE 标志也要可派发：弹窗
+                    // 里的 Button 命中正确，却因为 flags 缺位而让
+                    // pressedHostClickObjectId 保持 0，点击最终没到 guest
+                    // （实测点 DISMISS 无 DexVmClick 记录）。
+                    final boolean clickableNode =
+                            hit.kind == SceneDecoder.NODE_HOST_VIEW
+                                    && ((hit.flags & SceneDecoder.FLAG_CLICKABLE) != 0
+                                            || (overlayLayer != null
+                                                    && hit.layerId == overlayLayer.layerId));
+                    if (clickableNode && hit.layerId == modalLayerId) {
                         pressedHostClickObjectId = hit.objectId;
+                    }
+                    // 抽屉内点击：菜单行是文本节点，没带 CLICKABLE 位，按上面的
+                    // 判定会被丢弃 —— guest 侧 OnClickListener 永不触发，抽屉也
+                    // 不会关闭，内容区宿主控件于是长期不可见（实测切段后空白、
+                    // hostVisible 掉到 0~16）。抽屉打开时把命中节点按对象点击回灌。
+                    if (pressedHostClickObjectId == 0 && hit.objectId != 0) {
+                        SceneDecoder.Node drawerNode = openDrawerNode();
+                        if (drawerNode != null) {
+                            SceneDecoder.Node cursor = hit;
+                            for (int depth = 0; cursor != null && depth < 128; depth++) {
+                                if (cursor.objectId == drawerNode.objectId) {
+                                    pressedHostClickObjectId = hit.objectId;
+                                    break;
+                                }
+                                if (cursor.parentId == 0xFFFFFFFF) break;
+                                cursor = node(cursor.parentId);
+                            }
+                        }
+                    }
+                    // 汉堡导航图标：图标由宿主 dispatchDraw 画，guest 侧没有对应的
+                    // 子 View，命中判定只能在这里做。AOSP 里导航按钮是一个约等于
+                    // Toolbar 高度的方形热区，落在热区内按下时改走抽屉语义通道，
+                    // 并且不再触发 Toolbar 自身的点击（否则会同时冒泡成对象点击）。
+                    if (hit.navIcon) {
+                        final int navHeight = hit.bounds[3] - hit.bounds[1];
+                        float[] navOrigin = absoluteOrigin(hit);
+                        if (navHeight > 0
+                                && event.getX() >= navOrigin[0]
+                                && event.getX() <= navOrigin[0] + navHeight
+                                && event.getY() >= navOrigin[1]
+                                && event.getY() <= navOrigin[1] + navHeight) {
+                            pressedNavObjectId = hit.objectId;
+                            pressedHostClickObjectId = 0;
+                        }
                     }
                     if ((hit.flags & SceneDecoder.FLAG_EDITABLE) != 0) {
                         NativeBridge.nativeDispatchViewFocus(hit.objectId, true);
@@ -817,7 +957,34 @@ public final class GuestSceneView extends FrameLayout {
                 || action == MotionEvent.ACTION_CANCEL) {
             removeCallbacks(longPress);
             pressedLongObjectId = 0;
+            // 抬手时按速度启动惯性滚动（跟手滚动 → fling 衰减）。
+            if (velocityTracker != null) {
+                velocityTracker.addMovement(event);
+                velocityTracker.computeCurrentVelocity(1000);
+                final float vy = velocityTracker.getYVelocity();
+                velocityTracker.recycle();
+                velocityTracker = null;
+                if (action == MotionEvent.ACTION_UP
+                        && Math.abs(vy) > 200f && openDrawerNode() == null) {
+                    flingVelocity = vy;
+                    postOnAnimation(flingStep);
+                }
+            }
         }
+        // 汉堡点击：抬指在容差内就按「打开抽屉」下发（与侧滑同一条语义通道）。
+        if (action == MotionEvent.ACTION_UP && pressedNavObjectId != 0) {
+            final float navDx = event.getX() - downX;
+            final float navDy = event.getY() - downY;
+            final int navSlop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            if (navDx * navDx + navDy * navDy <= navSlop * navSlop) {
+                final int drawerId = drawerObjectId();
+                if (drawerId != 0) {
+                    NativeBridge.nativeDispatchViewDrawer(drawerId, true);
+                }
+            }
+            pressedNavObjectId = 0;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) pressedNavObjectId = 0;
         dispatchRawTouch(event);
         // 抽屉开合：guest 侧 ViewDragHelper 的拖动位移会被反复重置（实测抽屉
         // 只在小范围内抖动、每帧回弹），因此按边缘滑动意图走既有 drawer 回灌
@@ -844,6 +1011,15 @@ public final class GuestSceneView extends FrameLayout {
                 // reflected dispatchTouchEvent does not reliably reach the Guest
                 // listener, while objectId click is stable and synchronous.
                 NativeBridge.nativeDispatchViewObjectClick(pressedHostClickObjectId);
+                // 点中抽屉项后按 AOSP 语义关闭抽屉：guest 的 closeDrawer 在 VM 里
+                // 不产状态，抽屉节点会一直被判定为打开，内容区随之被整体隐藏。
+                if (openDrawerNode() != null) {
+                    final int openDrawerId = drawerObjectId();
+                    if (openDrawerId != 0) {
+                        NativeBridge.nativeDispatchViewDrawer(openDrawerId, false);
+                        drawerClosedAtMs = android.os.SystemClock.uptimeMillis();
+                    }
+                }
             }
         }
         if (action == MotionEvent.ACTION_UP
@@ -1027,8 +1203,18 @@ public final class GuestSceneView extends FrameLayout {
             }
             view.bind(node);
             positionProxy(view, node);
+            // surface/plugin 是真 View，不受画布 clip 约束，只按节点自身
+            // FLAG_VISIBLE 判可见。所属 section 变 GONE 后它们仍会画在原处：
+            // 实测切到 Selection/组件实验室/动画三页，底部都还露着 Basics 段
+            // 的 "Offline WebView"。这里按祖先链的有效可见性一并隐藏。
+            if (!effectivelyVisible(node)) view.setVisibility(INVISIBLE);
         }
         rebuildRenderBands(wanted);
+        // 画布带重建后会把 surface/plugin 视图压到后面：WebView 因而只看到
+        // 白色背景（实测载荷已送达、控件已创建，画面却全空）。重新提到最前。
+        for (GuestSurfaceHostView surface : surfaceViews.values()) {
+            if (surface.getParent() == this) surface.bringToFront();
+        }
         syncDrawerPanels(openDrawerNode(), hostViewAttachments);
         if (popupAnchor != null) popupAnchor.bringToFront();
         if (editor != null && editor.getVisibility() == VISIBLE) editor.bringToFront();
@@ -1162,7 +1348,21 @@ public final class GuestSceneView extends FrameLayout {
             "android.widget.ImageView",
             "android.widget.ProgressBar",
             "android.widget.FrameLayout",
-            "android.widget.LinearLayout"));
+            "android.widget.LinearLayout",
+            // 选择类叶子控件：此前不在白名单，全部降级成 FrameLayout 容器，
+            // 结果是 Selection 段只剩文字标签、方框/圆点/开关/轨道/星级全无。
+            "android.widget.CheckBox",
+            "android.widget.RadioButton",
+            "android.widget.ToggleButton",
+            "android.widget.CheckedTextView",
+            "android.widget.SeekBar",
+            "android.widget.RatingBar",
+            "android.widget.ImageButton",
+            "android.widget.DatePicker",
+            // 高级控件段：guest 侧只有状态面，绘制全靠宿主平台控件。
+            "android.widget.NumberPicker",
+            "android.widget.CalendarView",
+            "android.widget.SearchView"));
 
     private static String hostClassFor(SceneDecoder.Node node) {
         // scene_protocol 下发的是简单类名（ClassNameEndsWith 口径，如 "TextView"）；
@@ -1171,6 +1371,12 @@ public final class GuestSceneView extends FrameLayout {
         if (name != null && name.length() > 0) {
             if (name.indexOf('.') < 0) name = "android.widget." + name;
             if (HOST_MATERIALIZABLE.contains(name)) return name;
+            // 主题化的按钮变体（MaterialButton/AppCompatButton）不在白名单里，
+            // 但语义就是平台 Button：按其基类物化，让 Material 背景/圆角由平台画。
+            if (name.endsWith("MaterialButton") || name.endsWith("AppCompatButton")
+                    || name.endsWith("Button")) {
+                return "android.widget.Button";
+            }
         }
         return node.kind == SceneDecoder.NODE_EDITABLE
                 ? "android.widget.EditText"
@@ -1182,6 +1388,16 @@ public final class GuestSceneView extends FrameLayout {
         // 合成句柄是跨帧稳定的身份；真实句柄只在本帧有效，故按合成句柄登记。
         final int syntheticHandle = node.hostViewId;
         try {
+            // ProgressBar 必须按横向样式构造：createView 走的是无 style 的默认
+            // 构造器，物化出来是圆形转圈（实测直装是主题绿横向条、桥接版是蓝色
+            // 小圆圈）。这里直接建横向实例并登记到合成句柄表。
+            if ("android.widget.ProgressBar".equals(className)) {
+                android.widget.ProgressBar bar = new android.widget.ProgressBar(
+                        getContext(), null, android.R.attr.progressBarStyleHorizontal);
+                bar.setMax(100);
+                if (syntheticHandle != 0) syntheticHostViews.put(syntheticHandle, bar);
+                return bar;
+            }
             long handle = HostUiBridge.createView(className);
             if (handle == 0) return null;
             View view = HostUiBridge.hostView(handle);
@@ -1196,6 +1412,7 @@ public final class GuestSceneView extends FrameLayout {
                         && node.text.length() > 0) {
                     ((TextView) view).setText(node.text);
                 }
+                applyHostBackground(view, node);
             }
             return view;
         } catch (Throwable error) {
@@ -1233,6 +1450,41 @@ public final class GuestSceneView extends FrameLayout {
             text.setPadding(node.padding[0], node.padding[1],
                     node.padding[2], node.padding[3]);
         }
+        // guest 这个节点是单行（高度只够一行），宿主控件宽度被父容器拉成
+        // match_parent、恰好等于文本推进宽度，StaticLayout 在边界处仍会把最后
+        // 一个词折到第二行，而高度只够一行，第二行永远不可见（实测行内副标题
+        // 只显示到 "... · click"，getLineCount()=2）。按 guest 的单行语义关闭折行。
+        if (node.text != null && node.text.length() > 0 && node.textSize > 0f
+                && !(view instanceof android.widget.EditText)) {
+            final int nodeHeight = node.bounds[3] - node.bounds[1];
+            final boolean singleLine = nodeHeight > 0
+                    && nodeHeight <= (int) Math.ceil(node.textSize * 1.75f) + 4;
+            if (singleLine) {
+                text.setSingleLine(true);
+                text.setEllipsize(null);
+            }
+        }
+    }
+
+    /**
+     * 把场景节点的背景实心色贴到宿主控件（不限于 TextView）。
+     *
+     * <p>guest 侧背景只有两个来源会落到场景帧：{@code setBackgroundColor(...)}
+     * 与 XML 内联 {@code android:background="#AARRGGBB"}，两者最终都是
+     * node.backgroundColor。此前背景只在 TextView 分支贴过，容器型控件
+     * （组件实验室页两张 0dp+weight 卡片）物化成 FrameLayout 后没有底色。
+     * alpha 为 0 表示 guest 没设背景，交给画布带绘制，这里不覆盖。
+     */
+    private void applyHostBackground(View view, SceneDecoder.Node node) {
+        if (view == null) return;
+        final int bgColor = node.backgroundColor;
+        if (bgColor == 0) return;
+        android.graphics.drawable.Drawable background = view.getBackground();
+        final int currentBg = background instanceof android.graphics.drawable.ColorDrawable
+                ? ((android.graphics.drawable.ColorDrawable) background).getColor() : 0;
+        if (currentBg != bgColor) {
+            view.setBackgroundColor(bgColor);
+        }
     }
 
     /** guest -> 宿主：只在本帧文本与宿主当前文本不一致时推一次。 */
@@ -1249,6 +1501,7 @@ public final class GuestSceneView extends FrameLayout {
 
     private void syncHostViews() {
         if (frame == null) return;
+
         SceneDecoder.Node drawer = openDrawerNode();
         Map<Integer, SceneDecoder.Node> wanted = new HashMap<>();
         Map<Integer, View> wantedViews = new HashMap<>();
@@ -1262,12 +1515,20 @@ public final class GuestSceneView extends FrameLayout {
                 if (view == null) view = syntheticHostViews.get(issuedHandle);
                 if (view == null) {
                     view = materializeHostView(node);
-                    if (view != null) probeMaterialized++;
+                    if (view != null) {
+                        probeMaterialized++;
+                        // 新物化的控件同样要下发样式/背景：此前只有复用分支调用
+                        // applyTextViewStyle，导致首帧创建的宿主 TextView 停留在
+                        // 默认字号/默认折行设置（实测行内文本被折成两行后裁掉）。
+                        syncHostViewText(view, node);
+                        applyHostBackground(view, node);
+                    }
                 } else {
                     probeAttached++;
                     // 复用已有宿主控件时保持 guest 文本与宿主一致（先前只在物化
                     // 那一次推文本，后续帧的 setText 不会到宿主）。
                     syncHostViewText(view, node);
+                    applyHostBackground(view, node);
                 }
                 if (view != null) wantedViews.put(node.objectId, view);
             }
@@ -1299,9 +1560,46 @@ public final class GuestSceneView extends FrameLayout {
                 if (view.getParent() != this) addView(view);
                 hostViewRoots.put(node.objectId, view);
                 positionProxy(view, node);
+            } else {
+                positionNestedHostView(view, node, hostAncestor, wantedViews);
+            }
+            applyHostWidgetState(view, node);
+            // 叠加层的控件必须提到最前：页面按钮与弹窗按钮都是宿主物化控件，
+            // 触摸由子 View 自己接收，顺序不对就会出现"点弹窗按钮却点开页面
+            // 按钮"（实测点 DISMISS 触发了 SHOW POPUPMENU）。
+            SceneDecoder.Layer overlayLayer = activeDialogLayer();
+            if (overlayLayer != null && node.layerId == overlayLayer.layerId
+                    && view.getParent() == this) {
+                view.bringToFront();
+            }
+            // 模态期间下层宿主控件必须不可点击：它们是真 View，会在子 View 分发
+            // 阶段先吃掉触摸（实测点弹窗的 DISMISS，触摸被页面上的
+            // SHOW POPUPMENU 按钮接收并弹出菜单）。
+            final boolean covered = overlayLayer != null
+                    && node.layerId != overlayLayer.layerId;
+            final boolean clickable = (node.flags & SceneDecoder.FLAG_CLICKABLE) != 0;
+            if (view.isClickable() != (clickable && !covered)) {
+                view.setClickable(clickable && !covered);
             }
             boolean visible = effectivelyVisible(node);
-            if (visible && drawer != null) {
+            // 被弹窗卡片覆盖的下层宿主控件要隐藏：它是真 View，画在卡片之上
+            // （卡片在 onDraw），不隐藏就会从弹窗里透出来。
+            if (visible && coveredByDialog(node)) visible = false;
+            // 滚动后已完全移出内容可视区的宿主控件要隐藏：真实 View 只做平移，
+            // 不会被 band 的 clipRect 裁掉，留着会画到工具栏之上。
+            if (visible && sceneScrollY > 0) {
+                android.graphics.Rect clip = contentScrollClipFor(node);
+                if (clip != null) {
+                    float[] nodeOrigin = absoluteOrigin(node);
+                    int nodeBottom = (int) nodeOrigin[1]
+                            + (node.bounds[3] - node.bounds[1]);
+                    if (nodeBottom <= clip.top) visible = false;
+                }
+            }
+            // 关闭动画期间（刚下发 close 的 400ms 内）不再按「抽屉打开」隐藏内容。
+            final boolean drawerHidesContent = drawer != null
+                    && android.os.SystemClock.uptimeMillis() - drawerClosedAtMs > 400;
+            if (visible && drawerHidesContent) {
                 SceneDecoder.Node current = node;
                 boolean insideDrawer = false;
                 for (int depth = 0; current != null && depth < 128; depth++) {
@@ -1394,6 +1692,165 @@ public final class GuestSceneView extends FrameLayout {
             }
             if (insideDrawer && effectivelyVisible(node)) view.bringToFront();
         }
+    }
+
+    /**
+     * 嵌套宿主子控件定位。
+     *
+     * <p>此前嵌套分支只设置可见性/透明度，从不写尺寸与坐标，子控件停在
+     * FrameLayout 默认的 0 尺寸、0 原点——实测 Selection 段的勾选框、单选圆点、
+     * 开关轨道、进度条、星级全都不显示（不是被隐藏，而是根本没有布局）。
+     * 这里按节点的绝对原点相对宿主祖先定位，并下发场景尺寸。
+     */
+    /**
+     * 控件状态回灌：把场景里的勾选/进度/星级推到宿主真实控件。
+     *
+     * <p>此前只物化了控件本体，状态从未下发，于是 CheckBox 一直是空框、
+     * SeekBar 停在 0、RatingBar 总是默认 5 颗空星。
+     */
+    private void applyHostWidgetState(View view, SceneDecoder.Node node) {
+        if (view == null || node == null) return;
+        if (node.accentColor != 0) applyHostAccentColor(view, node.accentColor);
+        if (view instanceof android.widget.CheckedTextView) {
+            android.widget.CheckedTextView checked = (android.widget.CheckedTextView) view;
+            if (checked.isChecked() != node.checked) checked.setChecked(node.checked);
+            // 勾选标记来自宿主主题的 checkMark；若主题缺失则显式补一个，
+            // 否则 setChecked 只改状态、画面上仍然没有对勾。
+            if (node.checked && checked.getCheckMarkDrawable() == null) {
+                checked.setCheckMarkDrawable(
+                        getContext().getDrawable(android.R.drawable.checkbox_on_background));
+            }
+            return;
+        }
+        if (view instanceof android.widget.CompoundButton) {
+            boolean checked = node.checked;
+            if (((android.widget.CompoundButton) view).isChecked() != checked) {
+                ((android.widget.CompoundButton) view).setChecked(checked);
+            }
+            return;
+        }
+        if (view instanceof android.widget.RatingBar) {
+            android.widget.RatingBar bar = (android.widget.RatingBar) view;
+            int stars = node.numStars > 0 ? node.numStars : 5;
+            if (bar.getNumStars() != stars) bar.setNumStars(stars);
+            if (Math.abs(bar.getRating() - node.rating) > 0.01f) bar.setRating(node.rating);
+            return;
+        }
+        if (view instanceof android.widget.NumberPicker) {
+            // guest 侧 setMinValue(1)/setMaxValue(9)/setValue(5) 之前完全丢失，
+            // 物化出来的平台滚轮停在默认的 0。
+            android.widget.NumberPicker picker = (android.widget.NumberPicker) view;
+            // 最小值借 num_stars 槽下发（NumberPicker 不用星级）。
+            if (node.numStars > 0 && picker.getMinValue() != node.numStars) {
+                picker.setMinValue(node.numStars);
+            }
+            if (node.progressMax > 0 && picker.getMaxValue() != node.progressMax) {
+                picker.setMaxValue(node.progressMax);
+            }
+            if (picker.getValue() != node.progress
+                    && node.progress >= picker.getMinValue()
+                    && node.progress <= picker.getMaxValue()) {
+                picker.setValue(node.progress);
+            }
+            return;
+        }
+        if (view instanceof android.widget.SearchView) {
+            // 提示词经 kPropText 下发（见 ui_bridge_protocol 的 mQueryHint 导出）。
+            if (node.text != null && node.text.length() > 0) {
+                android.widget.SearchView search = (android.widget.SearchView) view;
+                CharSequence current = search.getQueryHint();
+                if (current == null || !node.text.contentEquals(current)) {
+                    search.setQueryHint(node.text);
+                }
+            }
+            return;
+        }
+        if (view instanceof android.widget.CalendarView) {
+            // 日期经协议按"天"下发（int32 槽），这里乘回毫秒。
+            android.widget.CalendarView calendar = (android.widget.CalendarView) view;
+            final long date = (long) node.progress * 86400000L;
+            if (date > 0L && calendar.getDate() != date) calendar.setDate(date);
+            return;
+        }
+        if (view instanceof android.widget.ProgressBar) {
+            android.widget.ProgressBar bar = (android.widget.ProgressBar) view;
+            int max = node.progressMax > 0 ? node.progressMax : 100;
+            if (bar.getMax() != max) bar.setMax(max);
+            if (bar.getProgress() != node.progress) bar.setProgress(node.progress);
+        }
+    }
+
+    /**
+     * 主题强调色回灌。
+     *
+     * <p>Switch 轨道/滑块、ProgressBar 进度、SeekBar 进度与滑块都由宿主平台控件
+     * 自己绘制，取的是宿主 App 主题的 colorAccent（系统蓝）。guest 主题是绿色，
+     * 不回灌就整段颜色不对：直装上这些控件一律是绿色。
+     */
+    private void applyHostAccentColor(View view, int accent) {
+        if (android.os.Build.VERSION.SDK_INT < 21) return;
+        int track = blendOnWhite(accent, 0.45f);
+        if (view instanceof android.widget.Switch) {
+            android.widget.Switch toggle = (android.widget.Switch) view;
+            toggle.setThumbTintList(android.content.res.ColorStateList.valueOf(accent));
+            toggle.setTrackTintList(android.content.res.ColorStateList.valueOf(track));
+            return;
+        }
+        if (view instanceof android.widget.ProgressBar) {
+            android.widget.ProgressBar bar = (android.widget.ProgressBar) view;
+            bar.setProgressTintList(android.content.res.ColorStateList.valueOf(accent));
+            bar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(accent));
+            bar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(track));
+            return;
+        }
+        if (view instanceof android.widget.SeekBar) {
+            android.widget.SeekBar seek = (android.widget.SeekBar) view;
+            seek.setProgressTintList(android.content.res.ColorStateList.valueOf(accent));
+            seek.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(track));
+            seek.setThumbTintList(android.content.res.ColorStateList.valueOf(accent));
+        }
+    }
+
+    /** 把强调色按比例压到白底上，得到 AOSP 轨道用的浅色。 */
+    private static int blendOnWhite(int color, float ratio) {
+        int alpha = (color >>> 24) & 0xFF;
+        int r = (color >>> 16) & 0xFF;
+        int g = (color >>> 8) & 0xFF;
+        int b = color & 0xFF;
+        int outR = Math.round(r * ratio + 255 * (1f - ratio));
+        int outG = Math.round(g * ratio + 255 * (1f - ratio));
+        int outB = Math.round(b * ratio + 255 * (1f - ratio));
+        int outA = alpha == 0 ? 255 : alpha;
+        return (outA << 24) | (outR << 16) | (outG << 8) | outB;
+    }
+
+    private void positionNestedHostView(View view, SceneDecoder.Node node, View ancestor,
+                                        Map<Integer, View> wantedViews) {
+        if (view == null || ancestor == null) return;
+        int width = Math.max(1, node.bounds[2] - node.bounds[0]);
+        int height = Math.max(1, node.bounds[3] - node.bounds[1]);
+        if (view instanceof TextView && node.text != null && node.text.length() > 0
+                && node.textSize > 0f) {
+            int needed = (int) Math.ceil(node.textSize * 1.3f) + 2;
+            if (needed > height) height = needed;
+        }
+        android.view.ViewGroup.LayoutParams lp = view.getLayoutParams();
+        if (!(lp instanceof FrameLayout.LayoutParams)
+                || lp.width != width || lp.height != height) {
+            view.setLayoutParams(new FrameLayout.LayoutParams(width, height));
+        }
+        SceneDecoder.Node ancestorNode = null;
+        for (Map.Entry<Integer, View> entry : wantedViews.entrySet()) {
+            if (entry.getValue() == ancestor) {
+                ancestorNode = node(entry.getKey());
+                break;
+            }
+        }
+        float[] origin = absoluteOrigin(node);
+        float[] ancestorOrigin = ancestorNode == null
+                ? new float[]{0f, 0f} : absoluteOrigin(ancestorNode);
+        view.setX(origin[0] - ancestorOrigin[0]);
+        view.setY(origin[1] - ancestorOrigin[1]);
     }
 
     private View nearestMountedHostAncestor(
@@ -1523,24 +1980,7 @@ public final class GuestSceneView extends FrameLayout {
             if (item instanceof List) {
                 @SuppressWarnings("unchecked")
                 List<Integer> nodes = (List<Integer>) item;
-                {
-                    SceneCanvasBand target = renderBands.get(bandIndex++);
-                    target.setNodes(nodes);
-                    // TEMP DIAG：画布带实际承担的节点（判断是否重复绘制宿主文本）。
-                    if (bandDiagLogs < 3) {
-                        StringBuilder sb = new StringBuilder();
-                        for (Integer nid : nodes) {
-                            SceneDecoder.Node bn = node(nid);
-                            if (bn == null) continue;
-                            if (bn.text != null && bn.text.length() > 0) {
-                                sb.append(nid).append(':').append(bn.text).append('|');
-                            }
-                        }
-                        bandDiagLogs++;
-                        android.util.Log.i("DexVmScene",
-                                "band nodes=" + nodes.size() + " texts=" + sb);
-                    }
-                }
+                renderBands.get(bandIndex++).setNodes(nodes);
             }
         }
 
@@ -1623,6 +2063,61 @@ public final class GuestSceneView extends FrameLayout {
         view.setRotation((float) Math.toDegrees(Math.atan2(node.matrix[3], node.matrix[0])));
     }
 
+    /** 内容 ScrollView 的最大滚动量（子内容高度 - 可视高度）。 */
+    private int scrollContainerMax() {
+        SceneDecoder.Node host = contentScrollNode();
+        if (host == null) return 0;
+        int contentHeight = 0;
+        for (SceneDecoder.Node child : frame.nodes) {
+            if (child.parentId != host.objectId) continue;
+            contentHeight = Math.max(contentHeight, child.bounds[3] - child.bounds[1]);
+        }
+        return Math.max(0, contentHeight - (host.bounds[3] - host.bounds[1]));
+    }
+
+    /**
+     * 内容 ScrollView 的可视裁剪区（视图坐标）；节点不在其子树内时返回 null。
+     *
+     * <p>滚动只做平移，若不裁剪，上滑的内容会画到工具栏区域之上。
+     */
+    public android.graphics.Rect contentScrollClipFor(SceneDecoder.Node node) {
+        if (node == null) return null;
+        SceneDecoder.Node host = contentScrollNode();
+        if (host == null || !insideContentScroll(node, host)) return null;
+        float x = 0f;
+        float y = 0f;
+        SceneDecoder.Node parent = host.parentId == 0xFFFFFFFF ? null : node(host.parentId);
+        if (parent != null) {
+            float[] origin = absoluteOrigin(parent);
+            x = origin[0];
+            y = origin[1];
+        }
+        x += host.bounds[0];
+        y += host.bounds[1];
+        return new android.graphics.Rect((int) x, (int) y,
+                (int) x + (host.bounds[2] - host.bounds[0]),
+                (int) y + (host.bounds[3] - host.bounds[1]));
+    }
+
+    private SceneDecoder.Node contentScrollNode() {
+        if (frame == null) return null;
+        for (SceneDecoder.Node node : frame.nodes) {
+            if (node.className == null || !node.className.contains("ScrollView")) continue;
+            if (node.bounds[2] - node.bounds[0] >= frame.viewportWidth - 2) return node;
+        }
+        return null;
+    }
+
+    private boolean insideContentScroll(SceneDecoder.Node node, SceneDecoder.Node host) {
+        SceneDecoder.Node current = node;
+        for (int depth = 0; current != null && depth < 128; depth++) {
+            if (current.objectId == host.objectId) return true;
+            if (current.parentId == 0xFFFFFFFF) return false;
+            current = node(current.parentId);
+        }
+        return false;
+    }
+
     public float[] absoluteOrigin(SceneDecoder.Node node) {
         float x = 0f;
         float y = 0f;
@@ -1638,6 +2133,10 @@ public final class GuestSceneView extends FrameLayout {
             y += current.bounds[1];
             if (current.parentId == 0xFFFFFFFF) break;
             current = currentNodes.get(current.parentId);
+        }
+        SceneDecoder.Node scrollHost = contentScrollNode();
+        if (scrollHost != null && sceneScrollY != 0 && insideContentScroll(node, scrollHost)) {
+            y -= sceneScrollY;
         }
         return new float[]{x, y};
     }

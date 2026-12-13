@@ -303,7 +303,10 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
          a.accessibility_collection_row_span ==
              b.accessibility_collection_row_span &&
          a.accessibility_collection_column_span ==
-             b.accessibility_collection_column_span;
+             b.accessibility_collection_column_span &&
+         a.checked == b.checked && a.num_stars == b.num_stars &&
+         a.progress == b.progress && a.progress_max == b.progress_max &&
+         a.rating == b.rating && a.accent_color == b.accent_color;
 }
 
 bool ResourceEqual(const render::SceneResource& a,
@@ -417,6 +420,15 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.text_ellipsize = ellipsize == nullptr ? -1 : ellipsize->i;
     node.text_style = IntProp(view, kPropTextStyle, 0);
     node.letter_spacing = FloatProp(view, kPropLetterSpacing, 0.0f);
+  {
+    const PropValue* checked_prop = FindProp(view, kPropChecked);
+    node.checked = (checked_prop != nullptr && checked_prop->i != 0) ? 1 : 0;
+  }
+  node.progress = IntProp(view, kPropProgress, 0);
+  node.progress_max = IntProp(view, kPropProgressMax, 0);
+  node.rating = FloatProp(view, kPropRating, 0.0f);
+  node.num_stars = IntProp(view, kPropNumStars, 0);
+  node.accent_color = static_cast<uint32_t>(IntProp(view, kPropAccentColor, 0));
     const PropValue* spacing = FindProp(view, kPropLineSpacing);
     if (spacing != nullptr && spacing->bytes.size() >= sizeof(float) * 2) {
       std::memcpy(&node.line_spacing_extra, spacing->bytes.data(), sizeof(float));
@@ -483,8 +495,35 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     // TextView 也走 UI 桥：lib 侧只保留文本状态，宿主侧由 createView 物化真实
     // 控件并把文本推过去（否则 guest 的 TextView 只在画布上自绘，桥接不参与）。
     const bool bridged_text = ClassNameEndsWith(view, "TextView");
-    const bool keep_host_view =
-        editable || surface || node.surface_external_active || bridged_text;
+    // 选择类叶子控件（勾选框/单选/开关/进度条/星级）没有文字就不带 TextView
+    // 后缀，此前拿不到宿主句柄、kind 也不是 kHostView，宿主侧物化循环永远
+    // 不处理它们 —— 实测 Selection 段只剩文字标签，控件本体完全不画。
+    const bool bridged_leaf =
+        ClassNameEndsWith(view, "CheckBox") ||
+        ClassNameEndsWith(view, "RadioButton") ||
+        ClassNameEndsWith(view, "ToggleButton") ||
+        ClassNameEndsWith(view, "Switch") ||
+        ClassNameEndsWith(view, "SeekBar") ||
+        ClassNameEndsWith(view, "RatingBar") ||
+        ClassNameEndsWith(view, "CheckedTextView") ||
+        ClassNameEndsWith(view, "DatePicker") ||
+        // 这三个在 guest 侧是纯状态垫片（无子视图、无自绘）：不给宿主句柄就只能
+        // 占着 144/360/660px 的空白高度什么都不画。物化成宿主真控件由平台负责
+        // 绘制（NumberPicker 的滚轮、CalendarView 的日历、SearchView 的搜索框）。
+        ClassNameEndsWith(view, "NumberPicker") ||
+        ClassNameEndsWith(view, "CalendarView") ||
+        ClassNameEndsWith(view, "SearchView") ||
+        // ProgressBar：直装 Basics 段 Switch 下方有一条主题绿进度条，桥接版此前
+        // 是空白——它没进 bridged_leaf，既不是宿主视图、画布上也没有可画内容。
+        ClassNameEndsWith(view, "ProgressBar");
+    // Button 类：lib 的 android.widget.Button 以 TextView 结尾吗？不 —— 类名是
+    // "android.widget.Button"，不以 "TextView" 结尾，所以 bridged_text 不命中，
+    // 此前 Button 只被画布当普通文字画：没有 Material 底色/圆角、文字也不居中
+    // （实测 Network 段 "Fetch Baidu HTML (OkHttp)" 与 Dialog 段按钮全是裸文字）。
+    // 后缀判断同时覆盖 RadioButton/ToggleButton/ImageButton。
+    const bool bridged_button = ClassNameEndsWith(view, "Button");
+    const bool keep_host_view = editable || surface || node.surface_external_active ||
+                                bridged_text || bridged_leaf || bridged_button;
     node.host_view_id =
         static_cast<uint32_t>(IntProp(view, kPropHostViewHandle, 0));
     // VM 侧物化：需要宿主视图（可编辑 / 表面）但还没有宿主句柄时，给一个
@@ -719,6 +758,12 @@ std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
     PutI32(&payload, node.accessibility_collection_column);
     PutI32(&payload, node.accessibility_collection_row_span);
     PutI32(&payload, node.accessibility_collection_column_span);
+    PutU8(&payload, node.checked);
+    PutU8(&payload, node.num_stars);
+    PutI32(&payload, node.progress);
+    PutI32(&payload, node.progress_max);
+    PutF32(&payload, node.rating);
+    PutU32(&payload, node.accent_color);
   }
   PutU32(&payload, static_cast<uint32_t>(frame.resources.size()));
   for (const render::SceneResource& resource : frame.resources) {
@@ -864,6 +909,11 @@ bool ParseSceneFrame(const uint8_t* data, size_t size,
         !in.I32(&node.accessibility_collection_row_span) ||
         !in.I32(&node.accessibility_collection_column_span)) {
       return fail("short scene node payload");
+    }
+    if (!in.U8(&node.checked) || !in.U8(&node.num_stars) ||
+        !in.I32(&node.progress) || !in.I32(&node.progress_max) ||
+        !in.F32(&node.rating) || !in.U32(&node.accent_color)) {
+      return fail("short scene widget state");
     }
     node.include_font_padding = include_font_padding != 0;
     node.has_nav_icon = has_nav_icon != 0;
@@ -1132,6 +1182,12 @@ std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
     PutI32(&payload, node.accessibility_collection_column);
     PutI32(&payload, node.accessibility_collection_row_span);
     PutI32(&payload, node.accessibility_collection_column_span);
+    PutU8(&payload, node.checked);
+    PutU8(&payload, node.num_stars);
+    PutI32(&payload, node.progress);
+    PutI32(&payload, node.progress_max);
+    PutF32(&payload, node.rating);
+    PutU32(&payload, node.accent_color);
   }
   PutU32(&payload, static_cast<uint32_t>(patch.removed_object_ids.size()));
   for (uint32_t id : patch.removed_object_ids) PutU32(&payload, id);

@@ -2375,8 +2375,13 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
   if (GuestTraceEnabled() && method->declaring != nullptr &&
       GuestTraceMatches(method->declaring->descriptor)) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmTrace", "%s.%s",
-                        method->declaring->descriptor.c_str(), method->name.c_str());
+    __android_log_print(ANDROID_LOG_INFO, "DexVmTrace",
+                        "%s.%s argc=%zu a0=%d a1=%d a2=%d",
+                        method->declaring->descriptor.c_str(), method->name.c_str(),
+                        arg_count,
+                        arg_count > 0 ? static_cast<int>(args[0].i) : -999999,
+                        arg_count > 1 ? static_cast<int>(args[1].i) : -999999,
+                        arg_count > 2 ? static_cast<int>(args[2].i) : -999999);
 #endif
   }
   // JNI native 派发：RegisterNatives 的方法走当前 VMState 绑定的 JNI 派发器。

@@ -53,6 +53,16 @@ final class GuestSurfaceHostView extends FrameLayout {
         if (node.kind == SceneDecoder.NODE_PLUGIN) {
             WebView web = new WebView(getContext());
             web.setBackgroundColor(Color.WHITE);
+            // 无 viewport 的 loadData 载荷会被 WebView 当成"窄布局的桌面页"处理：
+            // 启用 wide viewport + 文本自动放大（font boosting），16px CSS 被放大
+            // 十余倍，整块只剩"Offline W"几个巨字且溢出边界。固定布局宽度、
+            // 关闭总览缩放与字号缩放，让 CSS px 与设备 px 一一对应。
+            android.webkit.WebSettings settings = web.getSettings();
+            settings.setUseWideViewPort(false);
+            settings.setLoadWithOverviewMode(false);
+            settings.setTextZoom(100);
+            settings.setJavaScriptEnabled(false);
+            web.setInitialScale(100);
             web.loadDataWithBaseURL(null, payload, "text/html", "UTF-8", null);
             content = web;
         } else if (isVideoPayload(payload)) {

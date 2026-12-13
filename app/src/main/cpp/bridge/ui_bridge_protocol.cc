@@ -1247,8 +1247,28 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           pr.value = std::move(v);
           nd.props.push_back(std::move(pr));
         };
+        // WebView：lib 侧 loadData/loadUrl 把 HTML 存在 mUrl 里，宿主
+        // GuestSurfaceHostView 正是拿 node.text 当 payload 去 loadData 的。
+        // 此前 mUrl 从未导出，WebView 因此永远是空白。
+        if (VString* web = AsGuestString(ViewRef(view, "mUrl"))) {
+          add(kPropText, PropValue::String(Utf16ToUtf8(web->chars(), web->length)));
+        }
+        // SearchView 的提示词：guest 侧 mQueryHint 是真实状态后才有内容，借
+        // kPropText 下发（SearchView 不是 TextView，不会和 mText 冲突），宿主
+        // 侧再调 setQueryHint 显示。
+        if (FindField(view->klass, "mQueryHint") != nullptr) {
+          if (VString* hint = AsGuestString(ViewRef(view, "mQueryHint"))) {
+            if (hint->length > 0) {
+              add(kPropText, PropValue::String(Utf16ToUtf8(hint->chars(), hint->length)));
+            }
+          }
+        }
         ObjHeader* text_ref = ViewRef(view, "mText");
         if (text_ref != nullptr) {
+          // 注意：target-app 的 strings.xml 里 xml_toggle="ToggleButton"、
+          // xml_checkedtext="CheckedTextView" —— 文本与类名相同是应用自己的
+          // 取值，不能当"类名误当文本"过滤掉（过滤会让 CheckedTextView 那行
+          // 只剩勾选标记、标签消失）。
           add(kPropText, PropValue::String(TextToString(state, text_ref)));
           std::vector<uint8_t> spans = EncodeTextSpans(text_ref);
           if (!spans.empty()) add(kPropTextSpans, PropValue::Bytes(std::move(spans)));
@@ -1483,9 +1503,24 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             add(kPropImageRadii, PropValue::Bytes(std::move(encoded)));
           }
         }
-        add(kPropProgress, PropValue::Int(ViewI(view, "mProgress")));
-        if (FindField(view->klass, "mMax") != nullptr) {
-          add(kPropProgressMax, PropValue::Int(ViewI(view, "mMax")));
+        // 复用 progress/progress_max 两个既有槽回灌 NumberPicker（值/上限）与
+        // CalendarView（日期按天折算），避免为一个控件新增字段、动 full/patch
+        // 两条编码路径。
+        if (FindField(view->klass, "mValue") != nullptr &&
+            FindField(view->klass, "mMaxValue") != nullptr) {
+          add(kPropProgress, PropValue::Int(ViewI(view, "mValue")));
+          add(kPropProgressMax, PropValue::Int(ViewI(view, "mMaxValue")));
+          // NumberPicker 不消费 num_stars 槽，借它回灌最小可选值（guest 常设 1）。
+          if (FindField(view->klass, "mMinValue") != nullptr) {
+            add(kPropNumStars, PropValue::Int(ViewI(view, "mMinValue")));
+          }
+        } else if (FindField(view->klass, "mDateDays") != nullptr) {
+          add(kPropProgress, PropValue::Int(ViewI(view, "mDateDays")));
+        } else {
+          add(kPropProgress, PropValue::Int(ViewI(view, "mProgress")));
+          if (FindField(view->klass, "mMax") != nullptr) {
+            add(kPropProgressMax, PropValue::Int(ViewI(view, "mMax")));
+          }
         }
         if (FindField(view->klass, "mCurrentItem") != nullptr) {
           add(kPropPagerItem, PropValue::Int(ViewI(view, "mCurrentItem")));

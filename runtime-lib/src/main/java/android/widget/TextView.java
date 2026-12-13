@@ -20,6 +20,8 @@ public class TextView extends View {
     private int mGravity = 0;
     private int mMaxLines = Integer.MAX_VALUE;
     private Object mTypeface;
+    /** AOSP 默认 true：行高在 ascent/descent 之外再算 top/bottom 的额外行距。 */
+    private boolean mIncludeFontPadding = true;
 
     // 构造期不做宿主绑定：guest fiber 栈上拿不到宿主 JavaVM（HostJavaEnv::Open
     // 拒绝 attach），宿主控件只能由宿主线程侧按场景导出物化（scene 的
@@ -72,8 +74,15 @@ public class TextView extends View {
         // 行高按真实字体度量（ascent/descent）计算：固定 1.2 倍在 42px 字号下
         // 只有 51px，而宿主实际行高更大，物化后的 TextView 会互相挤压/裁字。
         final Paint.FontMetricsInt fmi = paint.getFontMetricsInt();
+        // AOSP 口径：includeFontPadding=true（默认）时行高取 bottom - top，
+        // 否则取 descent - ascent。宿主字体度量桥返回真实 Android FontMetricsInt，
+        // 只按 descent - ascent 算会让每行矮掉一份行距（20sp 标题 72 而非 82），
+        // 抽屉 header 因此比直装矮 14px、副标题底部被裁。
+        final int fontMetricsHeight = mIncludeFontPadding
+                ? fmi.bottom - fmi.top
+                : fmi.descent - fmi.ascent;
         final int lineHeight = Math.max((int) Math.ceil(mTextSize * 1.2f),
-                fmi.descent - fmi.ascent);
+                fontMetricsHeight);
         final int desiredWidth = longestLine + getPaddingLeft() + getPaddingRight();
         final int desiredHeight = lines * lineHeight + getPaddingTop() + getPaddingBottom();
 
@@ -94,6 +103,12 @@ public class TextView extends View {
         } else {
             height = desiredHeight;
         }
+        // AOSP TextView.onMeasure 末尾会与 suggested minimum 取大：Button 的
+        // 48dp 最小高/88dp 最小宽就来自这条路径。此前直接 setMeasuredDimension，
+        // 物化成宿主真 Button 后边界只有字高（实测 Network 段按钮被压成一条
+        // 细灰条、文字溢出），与直装的 48dp 高按钮完全不同。
+        width = Math.max(width, getSuggestedMinimumWidth());
+        height = Math.max(height, getSuggestedMinimumHeight());
         setMeasuredDimension(Math.max(width, 0), Math.max(height, 0));
     }
 
@@ -142,22 +157,64 @@ public class TextView extends View {
         invalidate();
     }
 
+    /**
+     * AOSP 同形：按资源 id 设文本。
+     *
+     * <p>此前这里只写空串、把 resId 丢掉，凡是 {@code setText(R.string.x)} 的
+     * 调用点都拿不到文本（控件显示为空）。资源解析走 lib 已有的
+     * {@code Resources.getString(int)} → VM 资源缝；解析不到时回退空串。
+     */
     public void setText(int resId) {
-        mText = "";
+        CharSequence resolved = "";
+        final android.content.Context context = getContext();
+        if (context != null && context.getResources() != null) {
+            try {
+                String value = context.getResources().getString(resId);
+                if (value != null) resolved = value;
+            } catch (RuntimeException ignored) {
+                // 资源缺失/越界时保持空串，不影响布局。
+            }
+        }
+        setText(resolved);
     }
 
     public CharSequence getText() {
         return mText;
     }
 
+    /** AOSP 同形：单参重载按 SP 解释（代码里 setTextSize(15) 即 15sp）。 */
     public void setTextSize(float size) {
-        mTextSize = size;
+        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, size);
+    }
+
+    /**
+     * AOSP 同形：按 unit 折算成像素后存储。
+     *
+     * <p>此前两个重载都直接把入参当像素写进 mTextSize。XML inflate 传的是已折算
+     * 好的 PX，所以界面文字正常；而代码里按 SP 语义调用（RecyclerView 适配器
+     * {@code setTextSize(15)} / {@code setTextSize(11)}）就被当成 15px、11px，
+     * 实测列表行只剩碎片笔画。这里按 TypedValue.applyDimension 折算。
+     */
+    public void setTextSize(int unit, float size) {
+        android.util.DisplayMetrics metrics = getContext() == null
+                ? null : getContext().getResources().getDisplayMetrics();
+        mTextSize = metrics == null ? size
+                : android.util.TypedValue.applyDimension(unit, size, metrics);
         requestLayout();
         invalidate();
     }
 
-    public void setTextSize(int unit, float size) {
-        mTextSize = size;
+    /** AOSP 同形：是否把字体上下额外留白算进行高。 */
+    public void setIncludeFontPadding(boolean includepad) {
+        if (mIncludeFontPadding != includepad) {
+            mIncludeFontPadding = includepad;
+            requestLayout();
+            invalidate();
+        }
+    }
+
+    public boolean getIncludeFontPadding() {
+        return mIncludeFontPadding;
     }
 
     public float getTextSize() {

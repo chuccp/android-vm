@@ -54,6 +54,7 @@
 #include "core/exception.h"
 
 #include "core/class_linker.h"
+#include "core/framework_dialog.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "classpath/loader_registry.h"
@@ -494,6 +495,24 @@ void BindWellKnownNatives(VClass* klass) {
     IntrinsicFn fn;
   };
   static const Known kKnown[] = {
+      // android.app.Dialog 的窗口缝（guest 的 Dialog 在 lib，窗口登记在 VM）：
+      // 内容树作为独立窗口根进入 UI 桥快照，宿主按 kPropWindowDim 加遮罩叠加。
+      {"Landroid/app/VmHostDialog;", "show",
+       {"Ljava/lang/Object;", "Landroid/view/View;", "I", "I", "I", "F", "Z"}, "V",
+       VmDialogShow},
+      {"Landroid/app/VmHostDialog;", "dismiss", {"Ljava/lang/Object;"}, "V", VmDialogDismiss},
+      // android.widget.PopupMenu 的弹层缝（guest 的 PopupMenu 在 lib，弹层在宿主）。
+      {"Landroid/widget/VmHostPopupMenu;", "showMenu",
+       {"Ljava/lang/Object;", "Landroid/view/View;", "[Ljava/lang/String;"}, "V",
+       VmPopupShowMenu},
+      {"Landroid/widget/VmHostPopupMenu;", "dismissMenu", {"Ljava/lang/Object;"}, "V",
+       VmPopupDismissMenu},
+      // android.widget.PopupWindow 的浮层缝（内容树与位置/尺寸交给宿主物化）。
+      {"Landroid/widget/VmHostPopupWindow;", "showWindow",
+       {"Ljava/lang/Object;", "Landroid/view/View;", "I", "I", "I", "I"}, "V",
+       VmPopupShowWindow},
+      {"Landroid/widget/VmHostPopupWindow;", "dismissWindow", {"Ljava/lang/Object;"}, "V",
+       VmPopupDismissWindow},
       {"Landroid/view/VmHostWindowInsets;", "show", {"I"}, "V", WindowInsetsHostShow},
       {"Landroid/view/VmHostWindowInsets;", "hide", {"I"}, "V", WindowInsetsHostHide},
       {"Landroid/view/VmHostWindowInsets;", "appearance", {"I", "I"}, "V",
@@ -1005,9 +1024,7 @@ void BindWellKnownNatives(VClass* klass) {
   };
   for (VMethod& m : klass->direct_methods) bind(m);
   for (VMethod& m : klass->virtual_methods) bind(m);
-  if (klass->descriptor == "Landroid/view/VmViewHost;") {
-    BindVmViewHostMethods(klass);
-  } else if (klass->descriptor == "Landroid/view/VmHostView;") {
+  if (klass->descriptor == "Landroid/view/VmHostView;") {
     BindVmHostViewMethods(klass);
   } else if (klass->descriptor == "Landroid/content/VmContext;") {
     BindVmContextMethods(klass);

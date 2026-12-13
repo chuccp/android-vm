@@ -25,6 +25,7 @@
 
 #include "bridge/ui_bridge_input.h"
 #include "core/class_linker.h"
+#include "core/framework_api/misc.h"
 #include "core/framework_builtins.h"
 #include "core/guest_metrics.h"
 #include "core/intrinsic.h"
@@ -2803,8 +2804,18 @@ int32_t TextScale(float text_size) {
 
 // Host smoke-test reference for the Paint fallback metrics. Production
 // TextView measurement goes through guest Paint/VmHostFonts and does not call these.
+// 推进宽度必须与 guest Paint.measureText 同源：guest 侧优先走 VmHostFonts
+// （宿主真字体），这里此前只有 8s 字符格，同一字符串同一 textSize 会给出两个
+// 不同的宽度（实测 35 字符 @33px：网格 1120px vs 真字体 498px），任何
+// wrap_content 文本框都会因此被裁。桥不可用时仍回落网格，保持无宿主环境
+// （单测/引导）的口径不变。
 int32_t TextMeasureWidth(const uint16_t* chars, int32_t len, float text_size) {
   if (chars == nullptr || len <= 0) return 0;
+  float host_width = -1.0f;
+  if (dexvm::runtime::HostMeasureTextUtf16(chars, len, text_size, &host_width)
+      && host_width >= 0.0f) {
+    return static_cast<int32_t>(std::lround(host_width));
+  }
   int32_t max_len = 0;
   int32_t cur = 0;
   for (int32_t i = 0; i < len; i++) {

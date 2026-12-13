@@ -100,26 +100,57 @@ public class LinearLayout extends ViewGroup {
             final int cw = lp != null ? lp.width : ViewGroup.LayoutParams.WRAP_CONTENT;
             final int ch = lp != null ? lp.height : ViewGroup.LayoutParams.WRAP_CONTENT;
             final float weight = lp instanceof LayoutParams ? ((LayoutParams) lp).weight : 0f;
+            // AOSP measureChildWithMargins：子项规格要扣掉自身 margin，主轴累加
+            // 也必须带上 margin（onLayout 按 margin 定位，测量漏算会让内容溢出父容器）。
+            int ml = 0, mt = 0, mr = 0, mb = 0;
+            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                ml = mlp.leftMargin;
+                mt = mlp.topMargin;
+                mr = mlp.rightMargin;
+                mb = mlp.bottomMargin;
+            }
             if (weight > 0f && (vertical ? ch : cw) == 0) {
-                totalWeight += weight;  // 主轴占位子项：第二遍分配剩余空间
+                // AOSP：0dp+weight 子项第一遍按主轴 UNSPECIFIED(0) 先量一次，只取
+                // 交叉轴尺寸（横向容器的卡片高度 / 纵向容器的卡片宽度），主轴空间
+                // 留到第二遍分配。此前整段 continue 跳过，交叉轴永远是 0：
+                // 组件实验室页两张并列卡片被压成 0 高，下一段标题直接叠上来。
+                totalWeight += weight;
+                final int probeWidthSpec = vertical
+                        ? ViewGroup.getChildMeasureSpec(widthMeasureSpec, padH + ml + mr, cw)
+                        : MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+                final int probeHeightSpec = vertical
+                        ? MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                        : ViewGroup.getChildMeasureSpec(heightMeasureSpec, padV + mt + mb, ch);
+                child.measure(probeWidthSpec, probeHeightSpec);
+                maxWidth = Math.max(maxWidth, child.getMeasuredWidth() + ml + mr);
+                maxHeight = Math.max(maxHeight, child.getMeasuredHeight() + mt + mb);
                 continue;
             }
             // AOSP：主轴要扣掉前面子项已占的空间（横向容器不扣会让同一行
             // 的第二个 match_parent 子项也拿满宽，物化后与第一个重叠）。
             final int childWidthSpec = ViewGroup.getChildMeasureSpec(
-                    widthMeasureSpec, padH + (vertical ? 0 : mainUsed), cw);
+                    widthMeasureSpec, padH + ml + mr + (vertical ? 0 : mainUsed), cw);
             final int childHeightSpec = ViewGroup.getChildMeasureSpec(
-                    heightMeasureSpec, padV + (vertical ? mainUsed : 0), ch);
+                    heightMeasureSpec, padV + mt + mb + (vertical ? mainUsed : 0), ch);
             child.measure(childWidthSpec, childHeightSpec);
-            maxWidth = Math.max(maxWidth, child.getMeasuredWidth());
-            maxHeight = Math.max(maxHeight, child.getMeasuredHeight());
-            mainUsed += vertical ? child.getMeasuredHeight() : child.getMeasuredWidth();
+            maxWidth = Math.max(maxWidth, child.getMeasuredWidth() + ml + mr);
+            maxHeight = Math.max(maxHeight, child.getMeasuredHeight() + mt + mb);
+            mainUsed += vertical
+                    ? child.getMeasuredHeight() + mt + mb
+                    : child.getMeasuredWidth() + ml + mr;
             if (weight > 0f) totalWeight += weight;
         }
 
-        int measuredWidth = View.resolveSize(Math.max(maxWidth + padH, getSuggestedMinimumWidth()),
+        // AOSP：主轴（vertical=高，horizontal=宽）取子项累加值，交叉轴取子项最大值。
+        // 早前主轴误用 maxHeight，竖向容器里多子项的高度被压成「最高的那一个」，
+        // 抽屉 header 因此只算出 padding+标题（192px），副标题被挤出可视高度。
+        final int mainTotal = mainUsed + (vertical ? padV : padH);
+        int measuredWidth = View.resolveSize(
+                Math.max(vertical ? maxWidth + padH : mainTotal, getSuggestedMinimumWidth()),
                 widthMeasureSpec);
-        int measuredHeight = View.resolveSize(Math.max(maxHeight + padV, getSuggestedMinimumHeight()),
+        int measuredHeight = View.resolveSize(
+                Math.max(vertical ? mainTotal : maxHeight + padV, getSuggestedMinimumHeight()),
                 heightMeasureSpec);
 
         // 第二遍：weight 子项按主轴剩余空间精确下发（AOSP：剩余 = 自身主轴 - 已用）。

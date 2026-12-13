@@ -159,6 +159,17 @@ struct SceneNode {
   int32_t accessibility_collection_column = 0;
   int32_t accessibility_collection_row_span = 0;
   int32_t accessibility_collection_column_span = 0;
+  // 控件状态（选择类叶子控件回灌）：宿主物化 CheckBox/RadioButton/SeekBar/
+  // RatingBar 时用它恢复勾选、进度与星级，否则控件只有默认外观。
+  uint8_t checked = 0;
+  uint8_t num_stars = 0;
+  int32_t progress = 0;
+  int32_t progress_max = 0;
+  float rating = 0.0f;
+  // guest 主题的 colorAccent（ARGB）：ProgressBar/Switch/SeekBar 的轨道与滑块
+  // 由宿主平台控件绘制，默认取宿主自己的强调色（系统蓝）。回灌主题绿才能
+  // 和直装一致。0 表示 guest 侧没有可用强调色，宿主保持默认。
+  uint32_t accent_color = 0;
 };
 
 struct SceneLayer {

@@ -45,12 +45,7 @@ void SyncHostGravity(VObject* view, int32_t gravity);
 void SyncHostPadding(VObject* view, int32_t left, int32_t top, int32_t right,
                      int32_t bottom);
 std::string ResolveHostXmlViewTag(const std::string& tag);
-Value VmViewHostDispatchTouchEvent(VMState& state, VObject* self,
-                                   const Value* args, size_t n, bool* ok);
-Value VmViewHostDispatchKeyEvent(VMState& state, VObject* self,
-                                 const Value* args, size_t n, bool* ok);
-Value VmViewHostDispatchGenericMotionEvent(VMState& state, VObject* self,
-                                           const Value* args, size_t n, bool* ok);
+// VmViewHost 派发包装声明已下线（类与绑定入口已删除，无调用点）。
 
 // Projects a guest Adapter's visible item labels and selected position for the
 // host Spinner bridge. Supports any adapter implementing getCount/getItem.

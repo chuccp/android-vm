@@ -10,6 +10,27 @@ import android.util.AttributeSet;
  */
 public class CheckedTextView extends TextView {
 
+    /** AOSP 同形：勾选状态。缺这个字段时 inflate 的 android:checked 写不进来，
+     *  场景导出端也就取不到值，宿主侧永远显示未勾选。 */
+    protected boolean mChecked;
+
+    public void setChecked(boolean checked) {
+        if (mChecked != checked) {
+            mChecked = checked;
+            refreshDrawableState();
+            invalidate();
+            requestLayout();
+        }
+    }
+
+    public boolean isChecked() {
+        return mChecked;
+    }
+
+    public void toggle() {
+        setChecked(!mChecked);
+    }
+
     public CheckedTextView(Context context) {
         super(context);
     }

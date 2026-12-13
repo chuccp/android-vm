@@ -110,6 +110,14 @@ public final class SceneDecoder {
         boolean includeFontPadding = true;
         boolean navIcon;
         boolean hasMenu;
+        // 控件状态（选择类叶子控件回灌）
+        boolean checked;
+        int numStars;
+        int progress;
+        int progressMax;
+        float rating;
+        // guest 主题 colorAccent（0 表示未知，宿主保持默认强调色）。
+        int accentColor;
         final int[] padding = new int[4];
         int textSpanResourceId;
         String text = "";
@@ -482,6 +490,12 @@ public final class SceneDecoder {
         node.accessibilityCollectionColumn = in.getInt();
         node.accessibilityCollectionRowSpan = in.getInt();
         node.accessibilityCollectionColumnSpan = in.getInt();
+        node.checked = in.get() != 0;
+        node.numStars = in.get() & 0xFF;
+        node.progress = in.getInt();
+        node.progressMax = in.getInt();
+        node.rating = in.getFloat();
+        node.accentColor = in.getInt();
         return node;
     }
 

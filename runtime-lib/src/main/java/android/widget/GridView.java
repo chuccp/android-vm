@@ -31,7 +31,70 @@ public class GridView extends AdapterView<ListAdapter> {
     /** AOSP 同形：数据适配器。 */
     public <T extends android.widget.ListAdapter> void setAdapter(T adapter) {
         mAdapter = adapter;
+        rebuildItemViews();
     }
+
+    /** AOSP 同形：适配器就位后逐条生成子视图并按列数排布（否则网格区恒空白）。 */
+    private void rebuildItemViews() {
+        removeAllViews();
+        if (mAdapter == null) return;
+        final int count = mAdapter.getCount();
+        for (int i = 0; i < count; i++) {
+            android.view.View child = mAdapter.getView(i, null, this);
+            if (child != null) addView(child);
+        }
+        requestLayout();
+        invalidate();
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        final int widthSize = MeasureSpec.getSize(widthMeasureSpec);
+        final int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+        final int columns = Math.max(1, mNumColumns);
+        final int available = widthMode == MeasureSpec.UNSPECIFIED ? 0 : widthSize;
+        final int cellWidth = columns == 0 ? available : available / columns;
+        int rows = 0;
+        for (int i = 0; i < getChildCount(); i++) {
+            android.view.View child = getChildAt(i);
+            if (child == null || child.getVisibility() == GONE) continue;
+            child.measure(MeasureSpec.makeMeasureSpec(cellWidth, MeasureSpec.AT_MOST),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            if (i % columns == 0) rows++;
+        }
+        int height = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED
+                ? rows * Math.max(1, getChildHeight(0)) : MeasureSpec.getSize(heightMeasureSpec);
+        setMeasuredDimension(widthSize, height);
+    }
+
+    private int getChildHeight(int index) {
+        android.view.View child = getChildAt(index);
+        return child == null ? 0 : child.getMeasuredHeight();
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        final int columns = Math.max(1, mNumColumns);
+        final int width = r - l;
+        final int cellWidth = columns == 0 ? width : width / columns;
+        int rowHeight = 0;
+        int column = 0;
+        int y = 0;
+        for (int i = 0; i < getChildCount(); i++) {
+            android.view.View child = getChildAt(i);
+            if (child == null || child.getVisibility() == GONE) continue;
+            if (column == 0) rowHeight = child.getMeasuredHeight();
+            int left = column * cellWidth;
+            child.layout(left, y, left + cellWidth, y + child.getMeasuredHeight());
+            rowHeight = Math.max(rowHeight, child.getMeasuredHeight());
+            column++;
+            if (column >= columns) {
+                column = 0;
+                y += rowHeight;
+            }
+        }
+    }
+    
 
     public android.widget.ListAdapter getAdapter() {
         return mAdapter;

@@ -92,7 +92,7 @@ add_library(dexvm_runtime STATIC
   core/builtins_system.cc
   core/builtins_thread.cc
   core/builtins_runtime_primitives.cc
-  core/builtins_vm_view_host.cc
+  core/builtins_view_seams.cc
   core/builtins_unsafe.cc
   core/builtins_class_metadata.cc
   core/builtins_reflect.cc

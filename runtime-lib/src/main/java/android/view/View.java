@@ -218,6 +218,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected boolean mDrawingCacheEnabled;
     protected boolean mClipToOutline;
     protected boolean mFitsSystemWindows;
+    // ---- UI 全桥接后的 VM 内 UI 状态（不再向宿主 ART 线程查询/回调）----
+    private float mRotation;
+    private boolean mFocused;
+    private boolean mSelected;
+    private boolean mActivated;
+    private boolean mHasWindowFocus = true;
+    private int mImportantForAccessibility;   // 默认 AUTO = 0
+    private int mAccessibilityLiveRegion;     // 默认 NONE = 0
     protected boolean mAttachedToWindow;
     protected boolean mLayoutRequested;
     protected boolean mLayoutRequired;
@@ -464,7 +472,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public final void measure(int widthMeasureSpec, int heightMeasureSpec) {
         mLayoutRequested = false;
         onMeasure(widthMeasureSpec, heightMeasureSpec);
-        VmViewHost.measureHost(this, widthMeasureSpec, heightMeasureSpec);
+        // UI 已全量桥接：测量只在 VM 内完成，不再回调宿主 ART 线程
+        // （原 VmViewHost.measureHost 会把 VM 的 UI 操作送到宿主侧）。
         // AOSP PFLAG_LAYOUT_REQUIRED: a completed measure still requires the
         // matching layout pass even when this View's own bounds do not change.
         mLayoutRequired = true;
@@ -656,8 +665,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void invalidate() {
+        // 只置脏：宿主按场景帧重绘，不再把 invalidate 送回 ART 线程。
         mPrivateDirty = true;
-        VmViewHost.invalidate(this);
     }
 
     public void invalidate(int l, int t, int r, int b) {
@@ -696,8 +705,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         // A GONE subtree may retain a stale per-view layout flag because it was
         // skipped by the previous traversal. Host traversal scheduling must
         // still observe a later visibility/measure request from that subtree.
+        // 只置位：宿主 traversal 由场景帧驱动，不再回调 ART 线程。
         mLayoutRequested = true;
-        VmViewHost.requestLayout(this);
     }
 
     public boolean isLayoutRequested() {
@@ -854,8 +863,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setScaleY(float value) { if (mScaleY != value) { mScaleY = value; invalidate(); } }
     public float getScaleX() { return mScaleX; }
     public float getScaleY() { return mScaleY; }
-    public void setRotation(float value) { if (getRotation() != value) { VmViewHost.setRotation(this, value); invalidate(); } }
-    public float getRotation() { return VmViewHost.getRotation(this); }
+    public void setRotation(float value) { if (mRotation != value) { mRotation = value; invalidate(); } }
+    public float getRotation() { return mRotation; }
     public void setRotationX(float value) { mRotationX = value; invalidate(); }
     public void setRotationY(float value) { mRotationY = value; invalidate(); }
     public float getRotationX() { return mRotationX; }
@@ -1073,7 +1082,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setOnClickListener(OnClickListener listener) {
         if (!mClickable) mClickable = true;
         mOnClickListener = listener;
-        VmViewHost.setClickableListener(this, listener);
     }
 
     public boolean hasOnClickListeners() {
@@ -1087,7 +1095,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setOnLongClickListener(OnLongClickListener listener) {
         if (!mLongClickable) mLongClickable = true;
         mOnLongClickListener = listener;
-        VmViewHost.setLongClickableListener(this, listener);
     }
 
     public boolean performClick() {
@@ -1371,7 +1378,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public int getFocusable() { return mFocusable ? FOCUSABLE : FOCUSABLE_AUTO; }
     public void setFocusableInTouchMode(boolean focusable) { mFocusableInTouchMode = focusable; }
     public boolean isFocusableInTouchMode() { return mFocusableInTouchMode; }
-    public boolean isFocused() { return VmViewHost.isFocused(this); }
+    public boolean isFocused() { return mFocused || mFocusedByDefault; }
     public boolean hasFocus() { return isFocused(); }
     public boolean hasFocusable() {
         return mVisibility == VISIBLE && mEnabled && mFocusable;
@@ -1380,14 +1387,21 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public final boolean requestFocus() { return requestFocus(FOCUS_DOWN); }
     public final boolean requestFocus(int direction) { return requestFocus(direction, null); }
     public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
-        return mEnabled && mFocusable && VmViewHost.requestFocus(this, direction,
-                previouslyFocusedRect);
+        // 焦点完全由 VM 维护：不再向宿主请求。
+        if (!mEnabled || !mFocusable) return false;
+        if (!mFocused) {
+            mFocused = true;
+            onFocusChanged(true, direction, previouslyFocusedRect);
+            refreshDrawableState();
+        }
+        return true;
     }
 
     public void clearFocus() {
-        if (isFocused()) {
-            VmViewHost.clearFocus(this);
+        if (mFocused) {
+            mFocused = false;
             onFocusChanged(false, FOCUS_DOWN, null);
+            refreshDrawableState();
         }
     }
 
@@ -1488,7 +1502,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setEnabled(boolean enabled) {
         if (mEnabled != enabled) {
             mEnabled = enabled;
-            VmViewHost.setEnabled(this, enabled);
             refreshDrawableState();
             invalidate();
         }
@@ -1509,17 +1522,19 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
     public boolean isPressed() { return mPressed; }
     public void setSelected(boolean selected) {
-        VmViewHost.setSelected(this, selected);
+        if (mSelected == selected) return;
+        mSelected = selected;
         dispatchSetSelected(selected);
         refreshDrawableState();
     }
-    public boolean isSelected() { return VmViewHost.isSelected(this); }
+    public boolean isSelected() { return mSelected; }
     public void setActivated(boolean activated) {
-        VmViewHost.setActivated(this, activated);
+        if (mActivated == activated) return;
+        mActivated = activated;
         dispatchSetActivated(activated);
         refreshDrawableState();
     }
-    public boolean isActivated() { return VmViewHost.isActivated(this); }
+    public boolean isActivated() { return mActivated; }
 
     protected void dispatchSetPressed(boolean pressed) { }
     protected void dispatchSetSelected(boolean selected) { }
@@ -1600,7 +1615,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             if (background.isStateful()) background.setState(getDrawableState());
         }
         syncBackgroundColorFromDrawable();
-        VmViewHost.setBackground(this, background);
+        // 背景只作为 VM 状态导出（kPropBackgroundColor/Drawable），
+        // 不再把 drawable 绑到宿主控件上。
         requestLayout();
         invalidate();
     }
@@ -1610,8 +1626,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public Drawable getBackground() {
-        Drawable host = VmViewHost.getBackground(this);
-        return host != null ? host : mBackground;
+        return mBackground;
     }
 
     public void setBackgroundColor(int color) {
@@ -1620,7 +1635,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void setBackgroundResource(int resid) {
-        VmViewHost.setBackgroundResource(this, resid);
         Drawable drawable = resid == 0 || mContext == null ? null : mContext.getDrawable(resid);
         setBackground(drawable);
     }
@@ -1845,7 +1859,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected void onRestoreInstanceState(Parcelable state) { }
     public void onWindowFocusChanged(boolean hasWindowFocus) { }
     public void onWindowVisibilityChanged(int visibility) { }
-    public boolean hasWindowFocus() { return VmViewHost.hasWindowFocus(this); }
+    public boolean hasWindowFocus() { return mHasWindowFocus; }
 
     public void dispatchWindowFocusChanged(boolean hasFocus) {
         onWindowFocusChanged(hasFocus);
@@ -1876,7 +1890,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void setAnimation(Animation animation) {
         mAnimation = animation;
-        VmViewHost.startAnimation(this, animation);
     }
 
     public Animation getAnimation() {
@@ -1889,27 +1902,63 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void clearAnimation() {
         mAnimation = null;
-        VmViewHost.clearAnimation(this);
+    }
+
+    // 投递完全走 VM 内的 Handler（主 Looper 队列），不再回调宿主 ART 线程。
+    private static android.os.Handler sPostHandler;
+
+    private static android.os.Handler vmPostHandler() {
+        if (sPostHandler == null) {
+            try {
+                android.os.Looper looper = android.os.Looper.getMainLooper();
+                if (looper != null) sPostHandler = new android.os.Handler(looper);
+            } catch (Throwable ignored) {
+                sPostHandler = null;
+            }
+        }
+        return sPostHandler;
     }
 
     public boolean post(Runnable action) {
-        return VmViewHost.post(this, action, 0L, false);
+        android.os.Handler handler = vmPostHandler();
+        if (handler == null) {
+            action.run();
+            return true;
+        }
+        return handler.post(action);
     }
 
     public boolean postDelayed(Runnable action, long delayMillis) {
-        return VmViewHost.post(this, action, delayMillis, false);
+        android.os.Handler handler = vmPostHandler();
+        if (handler == null) {
+            action.run();
+            return true;
+        }
+        return handler.postDelayed(action, delayMillis);
     }
 
     public void postOnAnimation(Runnable action) {
-        VmViewHost.post(this, action, 0L, true);
+        android.os.Handler handler = vmPostHandler();
+        if (handler == null) {
+            action.run();
+        } else {
+            handler.post(action);
+        }
     }
 
     public void postOnAnimationDelayed(Runnable action, long delayMillis) {
-        VmViewHost.post(this, action, delayMillis, true);
+        android.os.Handler handler = vmPostHandler();
+        if (handler == null) {
+            action.run();
+        } else {
+            handler.postDelayed(action, delayMillis);
+        }
     }
 
     public boolean removeCallbacks(Runnable action) {
-        return VmViewHost.removeCallbacks(this, action);
+        android.os.Handler handler = vmPostHandler();
+        if (handler != null) handler.removeCallbacks(action);
+        return true;
     }
 
     public <T extends View> T findViewById(int id) {
@@ -1942,13 +1991,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void setContentDescription(CharSequence description) {
         mContentDescription = description;
-        VmViewHost.setContentDescription(this, description);
         if (mViewTreeObserver != null) mViewTreeObserver.dispatchOnGlobalLayout();
     }
 
     public CharSequence getContentDescription() {
-        CharSequence host = VmViewHost.getContentDescription(this);
-        return host != null ? host : mContentDescription;
+        return mContentDescription;
     }
 
     public void setTooltipText(CharSequence tooltipText) { mTooltipText = tooltipText; }
@@ -1974,11 +2021,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public int getLabelFor() { return mLabelFor; }
 
     public void setImportantForAccessibility(int mode) {
-        VmViewHost.setImportantForAccessibility(this, mode);
+        mImportantForAccessibility = mode;
     }
 
     public int getImportantForAccessibility() {
-        return VmViewHost.getImportantForAccessibility(this);
+        return mImportantForAccessibility;
     }
 
     public boolean isImportantForAccessibility() {
@@ -1989,11 +2036,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void setAccessibilityLiveRegion(int mode) {
-        VmViewHost.setAccessibilityLiveRegion(this, mode);
+        mAccessibilityLiveRegion = mode;
     }
 
     public int getAccessibilityLiveRegion() {
-        return VmViewHost.getAccessibilityLiveRegion(this);
+        return mAccessibilityLiveRegion;
     }
 
     public void setAccessibilityDelegate(AccessibilityDelegate delegate) {
@@ -2131,12 +2178,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         mSourceLayoutResId = sourceLayoutResId;
     }
     public WindowInsetsController getWindowInsetsController() { return new WindowInsetsControllerImpl(); }
-    public WindowInsets getRootWindowInsets() { return VmViewHost.getRootWindowInsets(this); }
+    public WindowInsets getRootWindowInsets() { return null; }
     public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {
         mApplyWindowInsetsListener = listener;
-        VmViewHost.setOnApplyWindowInsetsListener(this, listener);
     }
-    public void requestApplyInsets() { VmViewHost.requestApplyInsets(this); }
+    public void requestApplyInsets() { }
     public void setWindowInsetsAnimationCallback(WindowInsetsAnimation.Callback callback) {
         if (mWindowInsetsAnimationCallback == callback) return;
         if (mWindowInsetsAnimationCallback != null) {
@@ -2197,10 +2243,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
     public void setFitsSystemWindows(boolean fitSystemWindows) {
         mFitsSystemWindows = fitSystemWindows;
-        VmViewHost.setFitsSystemWindows(this, fitSystemWindows);
+        mFitsSystemWindows = fitSystemWindows;
     }
     public boolean getFitsSystemWindows() {
-        return mFitsSystemWindows || VmViewHost.getFitsSystemWindows(this);
+        return mFitsSystemWindows;
     }
 
     public void setOutlineProvider(ViewOutlineProvider provider) {

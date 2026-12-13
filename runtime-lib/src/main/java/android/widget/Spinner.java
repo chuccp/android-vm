@@ -30,6 +30,14 @@ public class Spinner extends AdapterView<SpinnerAdapter> {
 
     public <T extends android.widget.SpinnerAdapter> void setAdapter(T adapter) {
         mAdapter = adapter;
+        // AOSP 同形：Spinner 只显示当前选中项，没有条目视图就只剩空白。
+        removeAllViews();
+        if (adapter != null && adapter.getCount() > 0) {
+            android.view.View child = adapter.getView(0, null, this);
+            if (child != null) addView(child);
+        }
+        requestLayout();
+        invalidate();
     }
 
     public android.widget.SpinnerAdapter getAdapter() {

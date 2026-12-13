@@ -68,14 +68,28 @@ public abstract class ViewGroup extends View implements ViewParent {
         mChildrenCount++;
         // AOSP 同形：登记父指针，View.isShown()/requestLayout() 都要沿它上溯。
         child.mParent = this;
+        // AOSP ViewGroup.addView(View, int)：没有布局参数时取本容器的默认参数。
+        // 此前这里不补参数，程序化创建的视图（适配器 item、代码 new 出来的
+        // 行容器）全都保持 null，测量侧只能按 WRAP_CONTENT 兜底 —— androidx
+        // LinearLayoutManager 下发的 MATCH_PARENT 列表项宽度因此丢失，实测
+        // RecyclerView 行只有半宽、副标题被截断。
+        if (child.getLayoutParams() == null) {
+            child.setLayoutParams(generateDefaultLayoutParams());
+        }
     }
 
     public void addView(View child, LayoutParams params) {
+        if (child == null) return;
+        if (params != null) child.setLayoutParams(params);
         addView(child, -1);
     }
 
     public void addView(View child, int width, int height) {
-        addView(child, -1);
+        if (child == null) return;
+        LayoutParams params = generateDefaultLayoutParams();
+        params.width = width;
+        params.height = height;
+        addView(child, params);
     }
 
     public void removeView(View child) {
@@ -448,6 +462,12 @@ public abstract class ViewGroup extends View implements ViewParent {
         public int width;
         public int height;
 
+        /** AOSP 同形：无参构造（默认 WRAP_CONTENT）。androidx 子类的 super() 会落到这里。 */
+        public LayoutParams() {
+            this.width = WRAP_CONTENT;
+            this.height = WRAP_CONTENT;
+        }
+
         public LayoutParams(int width, int height) {
             this.width = width;
             this.height = height;
@@ -460,7 +480,26 @@ public abstract class ViewGroup extends View implements ViewParent {
             }
         }
 
+        /** 与 AOSP R.styleable.ViewGroup_Layout 同序：0=layout_width，1=layout_height。 */
+        private static final int[] LAYOUT_ATTRIBUTES = new int[] { 0, 0 };
+
+        /**
+         * AOSP 同形：从 XML 读 layout_width / layout_height。
+         *
+         * <p>此前这里是空构造，两个字段保持 int 默认值 0 —— 凡经 XML inflate 的
+         * 子项都拿到 0x0 的布局参数，getChildMeasureSpec 直接下发 EXACTLY 0，
+         * 测量结果恒为 0（实测 SearchView/NumberPicker/CalendarView 三个节点
+         * bounds 一直 0,0,0,0，"高级控件"段整块空白）。
+         */
         public LayoutParams(Context context, AttributeSet attrs) {
+            this.width = WRAP_CONTENT;
+            this.height = WRAP_CONTENT;
+            if (context == null || attrs == null) return;
+            android.content.res.TypedArray a =
+                    context.obtainStyledAttributes(attrs, LAYOUT_ATTRIBUTES);
+            this.width = a.getLayoutDimension(0, WRAP_CONTENT);
+            this.height = a.getLayoutDimension(1, WRAP_CONTENT);
+            a.recycle();
         }
     }
 
@@ -488,6 +527,11 @@ public abstract class ViewGroup extends View implements ViewParent {
         public int topMargin;
         public int rightMargin;
         public int bottomMargin;
+
+        /** AOSP 同形：无参构造。 */
+        public MarginLayoutParams() {
+            super();
+        }
 
         public MarginLayoutParams(int width, int height) {
             super(width, height);

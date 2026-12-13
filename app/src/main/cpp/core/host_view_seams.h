@@ -6,7 +6,7 @@ namespace dexvm::runtime {
 
 struct VClass;
 
-void BindVmViewHostMethods(VClass* klass);
+// BindVmViewHostMethods 已下线（lib 无 android/view/VmViewHost 类）。
 // VmHostView：lib View -> 宿主真 View 的窄 facade（bind/setText/getText/release）。
 // 类归 lib，宿主句柄由 runtime_contract 的 HostUiBridge 通道承接。
 void BindVmHostViewMethods(VClass* klass);

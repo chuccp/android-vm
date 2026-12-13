@@ -1,0 +1,149 @@
+package android.widget;
+
+import android.content.Context;
+import android.graphics.drawable.Drawable;
+import android.view.View;
+import android.view.ViewGroup;
+
+/**
+ * Guest 侧 android.widget.PopupWindow（lib owner）。
+ *
+ * <p>此前 lib 里没有这个类：guest 调 {@code new PopupWindow(view)} 直接抛
+ * {@code NoClassDefFoundError: Landroid/widget/PopupWindow;}（实测日志
+ * {@code DexVmTouch: dispatch failed … ClassNotFoundException: android.widget.PopupWindow}），
+ * Dialogs 段的 SHOW POPUPWINDOW 点了没有任何反应。
+ *
+ * <p>浮层本体归宿主：这里只保存内容树与位置/尺寸意图，{@link #showAtLocation}
+ * 经 {@link VmHostPopupWindow} 让 VM 登记浮层窗口根，宿主负责物化与关闭回灌。
+ */
+public class PopupWindow {
+
+    private View mContentView;
+    private int mWidth = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private int mHeight = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private boolean mShowing;
+    private boolean mFocusable;
+    private boolean mOutsideTouchable;
+    private Drawable mBackground;
+    private OnDismissListener mOnDismissListener;
+
+    /** AOSP 同形：浮层关闭回调。 */
+    public interface OnDismissListener {
+        void onDismiss();
+    }
+
+    public PopupWindow() {
+    }
+
+    public PopupWindow(View contentView) {
+        mContentView = contentView;
+    }
+
+    public PopupWindow(int width, int height) {
+        mWidth = width;
+        mHeight = height;
+    }
+
+    public PopupWindow(View contentView, int width, int height) {
+        mContentView = contentView;
+        mWidth = width;
+        mHeight = height;
+    }
+
+    public PopupWindow(View contentView, int width, int height, boolean focusable) {
+        mContentView = contentView;
+        mWidth = width;
+        mHeight = height;
+        mFocusable = focusable;
+    }
+
+    public void setContentView(View contentView) {
+        mContentView = contentView;
+    }
+
+    public View getContentView() {
+        return mContentView;
+    }
+
+    public void setWidth(int width) {
+        mWidth = width;
+    }
+
+    public int getWidth() {
+        return mWidth;
+    }
+
+    public void setHeight(int height) {
+        mHeight = height;
+    }
+
+    public int getHeight() {
+        return mHeight;
+    }
+
+    public void setFocusable(boolean focusable) {
+        mFocusable = focusable;
+    }
+
+    public boolean isFocusable() {
+        return mFocusable;
+    }
+
+    public void setOutsideTouchable(boolean touchable) {
+        mOutsideTouchable = touchable;
+    }
+
+    public boolean isOutsideTouchable() {
+        return mOutsideTouchable;
+    }
+
+    public void setBackgroundDrawable(Drawable background) {
+        mBackground = background;
+    }
+
+    public Drawable getBackground() {
+        return mBackground;
+    }
+
+    public void setOnDismissListener(OnDismissListener listener) {
+        mOnDismissListener = listener;
+    }
+
+    public boolean isShowing() {
+        return mShowing;
+    }
+
+    public void showAtLocation(View parent, int gravity, int x, int y) {
+        if (mContentView == null || mShowing) return;
+        VmHostPopupWindow.showWindow(this, mContentView, x, y, mWidth, mHeight);
+        mShowing = true;
+    }
+
+    public void showAsDropDown(View anchor) {
+        showAtLocation(anchor, 0, 0, 0);
+    }
+
+    public void showAsDropDown(View anchor, int xoff, int yoff) {
+        showAtLocation(anchor, 0, xoff, yoff);
+    }
+
+    public void dismiss() {
+        if (!mShowing) return;
+        VmHostPopupWindow.dismissWindow(this);
+        mShowing = false;
+        if (mOnDismissListener != null) mOnDismissListener.onDismiss();
+    }
+
+    /**
+     * 宿主回灌入口：宿主侧关闭了浮层（外点关闭，VM 侧
+     * InjectGuestObjectPopup kind=1 调用）。
+     *
+     * <p>缺这个入口时宿主的关闭事件派发不到 guest，浮层被关掉但 guest 仍认为
+     * {@link #isShowing()} 为 true。
+     */
+    public void onHostDismissed() {
+        if (!mShowing) return;
+        mShowing = false;
+        if (mOnDismissListener != null) mOnDismissListener.onDismiss();
+    }
+}
