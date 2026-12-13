@@ -120,11 +120,27 @@ public class PopupWindow {
     }
 
     public void showAsDropDown(View anchor) {
-        showAtLocation(anchor, 0, 0, 0);
+        showAsDropDown(anchor, 0, 0);
     }
 
+    /**
+     * AOSP 同形的下拉定位：浮层贴在锚点下方、左缘对齐锚点，再叠加 xoff/yoff。
+     *
+     * <p>此前这里直接把 xoff/yoff 当绝对坐标交给宿主（{@code showAtLocation(anchor,
+     * 0, xoff, yoff)}），锚点位置完全丢失：实测 {@code showAsDropDown(anchor, 0, 8)}
+     * 的浮层落在屏幕左上角 (0,8)，压住工具栏，而不是贴在按钮下方。这里按锚点的
+     * 绝对坐标换算成浮层落点。
+     */
     public void showAsDropDown(View anchor, int xoff, int yoff) {
-        showAtLocation(anchor, 0, xoff, yoff);
+        if (anchor == null) {
+            showAtLocation(null, 0, xoff, yoff);
+            return;
+        }
+        if (mContentView == null || mShowing) return;
+        final int[] location = new int[2];
+        anchor.getLocationOnScreen(location);
+        showAtLocation(anchor, 0, location[0] + xoff,
+                location[1] + anchor.getHeight() + yoff);
     }
 
     public void dismiss() {

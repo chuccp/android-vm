@@ -1517,14 +1517,28 @@ ClickEntry *FindClickEntry(VMState &state, VObject *view) {
   return it != reg.end() ? &it->second : nullptr;
 }
 
+// guest lib View.setOnClickListener 只把监听器写进 Java 字段
+// mOnClickListener，从不登记 C++ 登记表。此前这里只查登记表，于是凡是代码里
+// setOnClickListener 的控件，宿主语义派发一律判成"无监听器"：实测点弹窗的
+// Dismiss 得到 "dispatched objectId=... listener=0"，onClick 从不执行、弹窗
+// 永不关闭。字段回落与 AOSP 语义一致（View.performClick 读的就是这个字段）。
+static VObject *ListenerFieldOf(VObject *view, const char *name) {
+  if (view == nullptr || view->klass == nullptr) return nullptr;
+  VField *f = FindInstanceField(view->klass, name);
+  return f != nullptr ? reinterpret_cast<VObject *>(GetRefField(view, f->offset))
+                      : nullptr;
+}
+
 VObject *FindClickListener(VMState &state, VObject *view) {
   ClickEntry *e = FindClickEntry(state, view);
-  return e != nullptr ? e->listener : nullptr;
+  if (e != nullptr && e->listener != nullptr) return e->listener;
+  return ListenerFieldOf(view, "mOnClickListener");
 }
 
 VObject *FindLongClickListener(VMState &state, VObject *view) {
   ClickEntry *e = FindClickEntry(state, view);
-  return e != nullptr ? e->long_listener : nullptr;
+  if (e != nullptr && e->long_listener != nullptr) return e->long_listener;
+  return ListenerFieldOf(view, "mOnLongClickListener");
 }
 
 // ---- 窗口类弹层（PopupMenu / PopupWindow）----

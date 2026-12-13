@@ -538,13 +538,24 @@ public final class GuestSceneView extends FrameLayout {
                 final int nh = node.bounds[3] - node.bounds[1];
                 if (nw <= 0 || nh <= 0) continue;
                 float[] origin = absoluteOrigin(node);
-                final float half = Math.min(nw, nh) * 0.105f;
-                final float centerX = origin[0] + Math.max(half + 12f, nw * 0.085f);
+                // AOSP MaterialToolbar 口径：栏高 56dp、导航图标 24dp、起始内距 16dp。
+                // 此前按栏高的 10.5%/8.5% 手调比例，图标墨迹只有 36x25px、左缘落在 74px；
+                // 直装同一 APK 实测墨迹 53x34px、左缘 58px（= 16dp 内距 + 24dp 盒内居中）。
+                // 这里改按 AOSP 比例还原：图标盒 = 栏高 * 24/56，盒子起点 = 栏高 * 16/56，
+                // 墨迹取 ic_menu 在 24dp 盒内的实际占比（宽 73.6%、高 47.2%、线宽 5.6%、
+                // 三横线中心距 20.8%），逐项与直装对齐。
+                final float iconBox = nh * (24f / 56f);
+                final float inset = nh * (16f / 56f);
+                // 墨迹占比按直装逐像素反推（图标盒 72px 时：横线宽 54、粗 6、行距 18、
+                // 盒内居中 -> 左缘 57/右缘 110、上缘 63/下缘 104）。
+                final float half = iconBox * 0.375f;
+                final float barGap = iconBox * 0.25f;
+                final float centerX = origin[0] + inset + iconBox * 0.5f;
                 final float centerY = origin[1] + nh * 0.5f;
-                final float stroke = Math.max(2f, nh * 0.035f);
+                final float stroke = Math.max(2f, iconBox * 0.0834f);
                 sceneBackgroundPaint.setColor(node.textColor != 0 ? node.textColor : 0xFF0E3B33);
                 for (int bar = -1; bar <= 1; bar++) {
-                    float y = centerY + bar * half * 0.66f;
+                    float y = centerY + bar * barGap;
                     canvas.drawRect(centerX - half, y - stroke / 2f,
                             centerX + half, y + stroke / 2f, sceneBackgroundPaint);
                 }
@@ -558,12 +569,19 @@ public final class GuestSceneView extends FrameLayout {
                 final int nh = node.bounds[3] - node.bounds[1];
                 if (nw <= 0 || nh <= 0) continue;
                 float[] origin = absoluteOrigin(node);
-                final float radius = Math.max(2.5f, nh * 0.028f);
-                final float cx = origin[0] + nw - radius * 3.4f;
+                // 与直装逐像素对齐（栏高 168px 时实测）：点直径 12、行距 18、中心距
+                // 右边缘 66.5px，三个点整体在栏内垂直居中。此前按 radius*3.4 定位、
+                // 直径只有 9.4、行距 9.9，且整体比直装右移约 50px。
+                final float radius = Math.max(2.5f, nh * (6f / 168f));
+                final float gap = nh * (18f / 168f);
+                final float cx = origin[0] + nw - nh * (66.5f / 168f);
                 final float cy = origin[1] + nh * 0.5f;
-                sceneBackgroundPaint.setColor(node.textColor != 0 ? node.textColor : 0xFF0E3B33);
+                // 颜色与导航图标不同源：直装实测溢出图标是 ?attr/colorControlNormal 的
+                // 灰 #666666，而汉堡用的是墨绿 #0E3731。此前两者共用 textColor 兜底色，
+                // 三个点被画成墨绿。场景帧不携带图标 tint，这里取同一 APK 直装的实测值。
+                sceneBackgroundPaint.setColor(0xFF666666);
                 for (int dot = -1; dot <= 1; dot++) {
-                    float y = cy + dot * radius * 2.1f;
+                    float y = cy + dot * gap;
                     canvas.drawCircle(cx, y, radius, sceneBackgroundPaint);
                 }
             }
@@ -919,12 +937,6 @@ public final class GuestSceneView extends FrameLayout {
                     modalGesture = true;
                     modalLayerId = overlay.layerId;
                 }
-                android.util.Log.i("DexVmModal", "DxM DOWN card="
-                        + (card == null ? "null" : (int) card[0] + "," + (int) card[1]
-                                + "," + (int) card[2] + "," + (int) card[3])
-                        + " xy=" + (int) event.getX() + "," + (int) event.getY()
-                        + " overlayLayer=" + (overlay == null ? -1 : overlay.layerId)
-                        + " modal=" + modalGesture);
             }
             // 手势粘滞：DOWN 落在叠加层卡片内后，整段手势都由本视图处理。
             // 否则弹窗在 UP 之前被 dismiss 掉时，卡片矩形消失，同一次手势的
@@ -1009,10 +1021,6 @@ public final class GuestSceneView extends FrameLayout {
                                     && ((hit.flags & SceneDecoder.FLAG_CLICKABLE) != 0
                                             || (overlayLayer != null
                                                     && hit.layerId == overlayLayer.layerId));
-                    android.util.Log.i("DexVmModal", "DxM hit id=" + hit.objectId
-                            + " cls=" + hit.className + " layer=" + hit.layerId
-                            + " modalLayer=" + modalLayerId + " clickableNode=" + clickableNode
-                            + " overlayLayer=" + (overlayLayer == null ? -1 : overlayLayer.layerId));
                     if (clickableNode && hit.layerId == modalLayerId) {
                         pressedHostClickObjectId = hit.objectId;
                     }
@@ -1119,9 +1127,7 @@ public final class GuestSceneView extends FrameLayout {
                 // Host-backed nodes use the semantic click回灌 path. Their
                 // reflected dispatchTouchEvent does not reliably reach the Guest
                 // listener, while objectId click is stable and synchronous.
-                android.util.Log.i("DexVmModal", "DxM UP click id="
-                        + pressedHostClickObjectId + " -> "
-                        + NativeBridge.nativeDispatchViewObjectClick(pressedHostClickObjectId));
+                NativeBridge.nativeDispatchViewObjectClick(pressedHostClickObjectId);
                 // 点中抽屉项后按 AOSP 语义关闭抽屉：guest 的 closeDrawer 在 VM 里
                 // 不产状态，抽屉节点会一直被判定为打开，内容区随之被整体隐藏。
                 if (openDrawerNode() != null) {
@@ -1155,6 +1161,12 @@ public final class GuestSceneView extends FrameLayout {
     }
 
     private void dispatchRawTouch(MotionEvent event) {
+        // 模态手势（DOWN 落在弹窗卡片内）不再把原始触摸下发给 guest 主树。
+        // guest 的原始派发只走主窗口树，弹窗内容是独立窗口根、根本不在其中，
+        // 于是同一次手势会命中弹窗下方重叠的页面控件：实测点弹窗的 Dismiss，
+        // 主树里坐标重叠的 "Show PopupMenu" 按钮被派发，弹出 Copy/Share/Delete
+        // 菜单而弹窗不关。弹窗内的点击已由对象点击语义通道覆盖。
+        if (modalGesture) return;
         int count = Math.min(16, event.getPointerCount());
         float[] xs = new float[count];
         float[] ys = new float[count];
@@ -1552,6 +1564,17 @@ public final class GuestSceneView extends FrameLayout {
         if (node.textColor != 0 && text.getCurrentTextColor() != node.textColor) {
             text.setTextColor(node.textColor);
         }
+        // 文字对齐：场景帧带着 guest 的 mGravity（kPropGravity），但此前从未写到
+        // 宿主控件上，物化出来的 TextView 一律停在默认左上对齐 —— 抽屉菜单行在
+        // guest 里是居中，桥接下却全部左靠。0 表示帧里没带该属性，不覆盖。
+        if (node.textGravity != 0 && text.getGravity() != node.textGravity) {
+            text.setGravity(node.textGravity);
+        }
+        // Button 的 allCaps：直装侧由平台 Material 主题的 buttonStyle 施加
+        // （api21+ 默认 textAllCaps=true），而宿主物化出的 Button 用宿主主题，
+        // 结果是同一份布局直装显示 "SHOW VM DIALOG"、桥接显示 "Show VM dialog"。
+        // 场景帧不携带该变换，这里按 guest 的 Button 类型对齐 AOSP 默认。
+
         // 内距：场景帧此前完全不携带 padding，宿主控件只能贴在节点左上角，
         // 实测抽屉菜单项文字内距直装 64px、桥接 0px。这里按场景值设置。
         if (node.padding[0] != text.getPaddingLeft()

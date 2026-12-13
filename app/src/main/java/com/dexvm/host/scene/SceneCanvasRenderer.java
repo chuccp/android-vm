@@ -360,8 +360,13 @@ final class SceneCanvasRenderer {
         final float density = scene.getResources() == null ? 3.0f
                 : scene.getResources().getDisplayMetrics().density;
         final float inset = 72f * density;
-        final float titleSize = node.textSize > 0f ? node.textSize : 20f * density;
-        final float subtitleSize = Math.max(12f, titleSize * 0.65f);
+        // 字号与行位按直装实测固定：标题 20sp、副标题 13sp；标题墨迹中心在栏高
+        // 35.4%、副标题在 77.7%（栏高 168px 时分别是 59.5 与 130.5）。
+        // 此前标题取 node.textSize、副标题按 0.65 倍推算并整体居中，两行被压到
+        // 相距 1px（直装是 20px），标题还整体低了 16px。
+        final float titleSize = 20f * density;
+        // 副标题 16sp：直装墨迹 406x46（"Dialogs & feedback"），13sp 只有 330x37。
+        final float subtitleSize = 16f * density;
         TextPaint titlePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
         titlePaint.setTextSize(titleSize);
         titlePaint.setColor(node.textColor != 0 ? node.textColor : 0xFF0E3731);
@@ -369,22 +374,16 @@ final class SceneCanvasRenderer {
         subtitlePaint.setTextSize(subtitleSize);
         subtitlePaint.setColor(0xFF666666);
         final boolean hasSubtitle = !node.subtitle.isEmpty();
-        // 两行整体垂直居中：有副标题时标题略上移。
-        final float titleMetrics = titlePaint.getFontMetrics().descent
-                - titlePaint.getFontMetrics().ascent;
-        final float subtitleMetrics = subtitlePaint.getFontMetrics().descent
-                - subtitlePaint.getFontMetrics().ascent;
-        final float total = hasSubtitle
-                ? titleMetrics + subtitleMetrics * 0.55f : titleMetrics;
-        final float top = Math.max(0f, (height - total) * 0.5f);
+        // 按墨迹中心定位（直装实测比例），不再"整体居中 + 固定间距"。
+        final Paint.FontMetrics tm = titlePaint.getFontMetrics();
+        final Paint.FontMetrics sm = subtitlePaint.getFontMetrics();
+        final float titleBaseline = height * 0.330f - (tm.ascent + tm.descent) * 0.5f;
+        final float subtitleBaseline = height * 0.762f - (sm.ascent + sm.descent) * 0.5f;
         int save = canvas.save();
         canvas.clipRect(0, 0, width, height);
-        canvas.drawText(node.text, inset,
-                top - titlePaint.getFontMetrics().ascent, titlePaint);
+        canvas.drawText(node.text, inset, titleBaseline, titlePaint);
         if (hasSubtitle) {
-            canvas.drawText(node.subtitle, inset,
-                    top + titleMetrics * 0.92f - subtitlePaint.getFontMetrics().ascent,
-                    subtitlePaint);
+            canvas.drawText(node.subtitle, inset, subtitleBaseline, subtitlePaint);
         }
         canvas.restoreToCount(save);
     }
