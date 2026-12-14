@@ -170,16 +170,13 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
         SceneNode node = nodeForVirtualId(virtualViewId);
         if (node == null) return false;
         if (action == AccessibilityNodeInfo.ACTION_CLICK) {
-            sceneView.semanticClick(node.objectId);
-            return true;
+            return accepted(sceneView.semanticClick(node.objectId));
         }
         if (action == AccessibilityNodeInfo.ACTION_LONG_CLICK) {
-            sceneView.semanticLongClick(node.objectId);
-            return true;
+            return accepted(sceneView.semanticLongClick(node.objectId));
         }
         if (action == AccessibilityNodeInfo.ACTION_FOCUS) {
-            sceneView.semanticFocus(node.objectId, true);
-            return true;
+            return accepted(sceneView.semanticFocus(node.objectId, true));
         }
         if (action == AccessibilityNodeInfo.ACTION_CLEAR_FOCUS) {
             sceneView.semanticFocus(node.objectId, false);
@@ -214,22 +211,25 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
             value = Math.max(node.accessibilityRangeMin,
                     Math.min(node.accessibilityRangeMax, value));
             if (node.accessibilityRole == SceneSemantics.ROLE_RATING_BAR) {
-                sceneView.semanticRating(
-                        node.objectId, Math.round(value * 1000.0f));
+                return accepted(sceneView.semanticRating(
+                        node.objectId, Math.round(value * 1000.0f)));
             } else {
-                sceneView.semanticSeek(
-                        node.objectId, Math.round(value), 0);
+                return accepted(sceneView.semanticSeek(
+                        node.objectId, Math.round(value), 0));
             }
-            return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_SET_TEXT && arguments != null) {
             CharSequence value = arguments.getCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
             if (value == null) return false;
-            sceneView.semanticText(node.objectId, value.toString());
-            return true;
+            return accepted(sceneView.semanticText(node.objectId, value.toString()));
         }
         return false;
+    }
+
+    /** Focus-scope rejection is reported as a failed accessibility action. */
+    private static boolean accepted(String status) {
+        return status == null || !status.startsWith("blocked ");
     }
 
     private static String accessibilityClassName(SceneNode node) {

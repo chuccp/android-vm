@@ -259,6 +259,28 @@ int main() {
     Check(layer_applied.layers.size() == parsed.layers.size(),
           "patch keeps untouched layers");
   }
+  {
+    render::SceneFrame removed = parsed;
+    removed.revision = 10;
+    removed.nodes.erase(removed.nodes.begin() + 1);
+    removed.resources.erase(removed.resources.begin());
+    render::ScenePatch removal_patch =
+        bridge::BuildScenePatch(parsed, removed);
+    Check(removal_patch.removed_object_ids.size() == 1 &&
+              removal_patch.removed_object_ids[0] == 102,
+          "patch records removed node ids");
+    Check(removal_patch.released_resource_ids.size() == 1 &&
+              removal_patch.released_resource_ids[0] == 201,
+          "patch records released resource ids");
+    render::SceneFrame removal_applied;
+    Check(bridge::ApplyScenePatch(parsed, removal_patch, &removal_applied,
+                                  &error),
+          error.c_str());
+    Check(removal_applied.nodes.size() == 1,
+          "removal patch drops the removed node");
+    Check(removal_applied.resources.empty(),
+          "removal patch drops the released resource");
+  }
 
   // ---- Protocol validation ----
   {
@@ -315,6 +337,40 @@ int main() {
     Check(!bridge::ParseSceneFrame(bad_type_bytes.data(),
                                    bad_type_bytes.size(), &ignored, &error),
           "known property type mismatch rejected");
+  }
+  {
+    render::SceneFrame popup_token = frame;
+    render::SceneProperty property;
+    property.key =
+        static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken);
+    property.type = render::ScenePropertyType::kU32;
+    property.payload = {0x34, 0x12, 0x00, 0x00};
+    popup_token.nodes[0].properties.push_back(property);
+    std::vector<uint8_t> popup_bytes =
+        bridge::SerializeSceneFrame(popup_token);
+    render::SceneFrame parsed_popup;
+    Check(bridge::ParseSceneFrame(popup_bytes.data(), popup_bytes.size(),
+                                  &parsed_popup, &error),
+          error.c_str());
+    Check(PropertyU32(parsed_popup.nodes[0],
+                      static_cast<uint16_t>(
+                          render::ScenePropertyKey::kOverlayToken)) == 0x1234u,
+          "popup token property round-trips");
+  }
+  {
+    render::SceneFrame bad_popup_type = frame;
+    render::SceneProperty property;
+    property.key =
+        static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken);
+    property.type = render::ScenePropertyType::kI32;
+    property.payload = {1, 0, 0, 0};
+    bad_popup_type.nodes[0].properties.push_back(property);
+    std::vector<uint8_t> bad_popup_bytes =
+        bridge::SerializeSceneFrame(bad_popup_type);
+    render::SceneFrame ignored;
+    Check(!bridge::ParseSceneFrame(bad_popup_bytes.data(),
+                                   bad_popup_bytes.size(), &ignored, &error),
+          "popup token type mismatch rejected");
   }
   {
     render::SceneFrame bad_ref = frame;

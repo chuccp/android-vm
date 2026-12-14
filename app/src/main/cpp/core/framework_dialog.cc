@@ -13,6 +13,7 @@
 #include "core/framework_dialog.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -73,6 +74,20 @@ std::mutex g_dialog_mu;
 std::vector<DialogEntry>& Registry() {
   static std::vector<DialogEntry> registry;
   return registry;
+}
+
+// Dialog 宿主事件 token：与 guest PopupWindow 的 next_popup_token 低值区间
+// 分开，避免 nativeDispatchPopupEvent(token,1,0) 误命中另一类弹层。
+std::atomic<uint32_t> g_next_dialog_token{1};
+
+uint32_t NextDialogToken() {
+  uint32_t token = 0;
+  do {
+    token = 0x80000000u |
+            (g_next_dialog_token.fetch_add(1, std::memory_order_relaxed) &
+             0x7FFFFFFFu);
+  } while (token == 0u || token == 0xFFFFFFFFu);
+  return token;
 }
 
 // 宿主视图态（进程级共享；锁 = g_ctx_state_mutex）。
@@ -267,6 +282,7 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
   entry.height = n >= 4 ? static_cast<int32_t>(args[3].i) : kWrapContent;
   entry.gravity = n >= 5 ? static_cast<int32_t>(args[4].i) : -1;
   entry.dim = n >= 6 ? args[5].f : 0.32f;
+  entry.token = NextDialogToken();
   if (entry.dim < 0.0f) entry.dim = 0.0f;
   if (entry.dim > 0.9f) entry.dim = 0.9f;
 
@@ -415,9 +431,52 @@ size_t CollectDialogWindows(DialogWindowInfo* out, size_t max) {
     out[count].dim = e.dim;
     out[count].kind = e.kind;
     out[count].token = e.token;
+    bool outside_touchable = e.kind == 1;
+    if (e.kind == 0 && e.dialog != nullptr) {
+      const bool cancelable = FieldI(e.dialog, "mCancelable", 1) != 0;
+      const bool canceled_on_touch =
+          FieldI(e.dialog, "mCanceledOnTouchOutside", 1) != 0;
+      outside_touchable = cancelable && canceled_on_touch;
+    }
+    out[count].outside_touchable = outside_touchable;
     count++;
   }
   return count;
+}
+
+bool CancelDialogByToken(VMState& state, uint32_t token) {
+  if (token == 0) return false;
+  VObject* dialog = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    for (const auto& e : Registry()) {
+      if (e.kind == 0 && e.token == token && e.dialog != nullptr) {
+        dialog = e.dialog;
+        break;
+      }
+    }
+  }
+  if (dialog == nullptr) return false;
+  // 走 guest Dialog.cancel()：OnCancelListener -> dismiss() -> OnDismiss 与
+  // 窗口摘除都在 guest 语义里完成，宿主只负责把外点转成这个语义事件。
+  if (!CallVirtual(state, dialog, "cancel", {}, "V", nullptr, 0, nullptr)) {
+    if (state.HasPendingException()) state.ClearException();
+  }
+  // cancel() 抛异常时也要摘掉已登记窗口，避免宿主被一个不可关闭的层卡住。
+  bool removed = false;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    auto& reg = Registry();
+    for (auto it = reg.begin(); it != reg.end(); ++it) {
+      if (it->dialog == dialog) {
+        reg.erase(it);
+        removed = true;
+        break;
+      }
+    }
+  }
+  if (removed) RequestGuestLayout(state);
+  return true;
 }
 
 // ---- 设备验证探针（marker 文件触发；仅设备诊断，不参与 app 正常路径）----

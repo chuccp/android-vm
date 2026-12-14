@@ -39,9 +39,15 @@ struct DialogWindowInfo {
   VObject* content = nullptr;
   float dim = 0.0f;
   int32_t kind = 0;      // 0 = dialog / 1 = popup
-  uint32_t token = 0;    // popup：宿主弹层桥身份
+  uint32_t token = 0;    // 宿主弹层桥身份（PopupWindow / Dialog）
+  bool outside_touchable = false;  // 默认外点取消（Dialog）或外点关闭（Popup）
 };
 size_t CollectDialogWindows(DialogWindowInfo* out, size_t max);
+
+// 宿主外点关闭 Dialog：token -> guest Dialog.cancel()（触发 OnCancel/
+// OnDismiss 并摘除登记）。找不到 token 返回 false；cancel 抛异常时仍强制
+// 摘除登记并返回 true，避免宿主被不可关闭的层卡住。
+bool CancelDialogByToken(VMState& state, uint32_t token);
 
 // 设备验证探针（marker 文件触发，仅诊断面）：用真实 lib Dialog/Window +
 // 程序化内容树走 show/dismiss 全链路，验证快照叠加根与宿主物化。

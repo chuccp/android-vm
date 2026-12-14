@@ -916,7 +916,11 @@ bool Scheduler::WakeLocked(GuestTask* waiter, WaitState expected) {
   // 14.8 wake 流程：同一锁内摘除 + 置状态 + ReadyQueue.Push
   RemoveWaiterLocked(waiter);
   waiter->wait_state_ = WaitState::kNone;
-  waiter->execution_state_ = ExecutionState::kNotRunning;
+  // 不能在这里提前把 execution_state_ 改成 NotRunning：等待注册与
+  // SwapFromTask 之间有一小段窗口，任务仍在 CPU 上。若此时被唤醒，
+  // QueueWokenLocked 必须仍能看到 running_on_/switching_out_ 并把唤醒
+  // 记为 deferred；否则会把正在运行的 fiber 投进 Ready，造成双 carrier
+  // 跑同一任务（SwitchCarrierToTask 的 running_on CHECK）。
   QueueWokenLocked(waiter);  // 外部 wake 默认进全局 RunQueue
   return true;
 }
@@ -950,7 +954,6 @@ bool Scheduler::WakeAny(GuestTask* waiter) {
   // 14.8 wake 流程（不校验 kind）：同一锁内摘除 + 置状态 + ReadyQueue.Push
   RemoveWaiterLocked(waiter);
   waiter->wait_state_ = WaitState::kNone;
-  waiter->execution_state_ = ExecutionState::kNotRunning;
   QueueWokenLocked(waiter);
   return true;
 }
@@ -985,7 +988,6 @@ void Scheduler::CheckDueTimers() {
     // 14.8 wake 流程（deadline 到期）
     RemoveWaiterLocked(task);
     task->wait_state_ = WaitState::kNone;
-    task->execution_state_ = ExecutionState::kNotRunning;
     QueueWokenLocked(task);
   }
 }

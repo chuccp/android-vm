@@ -10,6 +10,14 @@ CPP="$ROOT/app/src/main/cpp"
 OUT="${TMPDIR:-/tmp}/dexvm_coroutine_tests"
 
 mkdir -p "$OUT"
+cat > "$OUT/host_stubs.cc" <<'EOF'
+// Host scheduler smoke does not link the JNI/Thread runtime. The task-end hook
+// only releases JNI local references, so a no-op keeps the scheduler test
+// self-contained while production still links builtins_thread.cc.
+namespace dexvm::runtime {
+void NotifyGuestTaskEnd(void*) {}
+}
+EOF
 "$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wno-deprecated-declarations \
   -pthread \
@@ -17,6 +25,8 @@ mkdir -p "$OUT"
   "$CPP/coroutine/guest_task.cc" \
   "$CPP/coroutine/fiber_switch.S" \
   "$CPP/coroutine/scheduler.cc" \
+  "$CPP/runtime_lib/timer_queue.cc" \
+  "$OUT/host_stubs.cc" \
   "$ROOT/app/src/main/cpp/tests/core/coroutine_smoke.cc" \
   -o "$OUT/coroutine_tests"
 

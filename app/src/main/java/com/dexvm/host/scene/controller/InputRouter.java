@@ -55,6 +55,7 @@ public final class InputRouter {
     private VelocityTracker velocityTracker;
     private SceneNode scrollTarget;
     private boolean modalGesture;
+    private boolean overlayOutsideGesture;
     private int gestureHitObjectId;
     private boolean rawTouchCancelled;
     private boolean rawTouchSuppressed;
@@ -118,6 +119,7 @@ public final class InputRouter {
         rawTouchSuppressed = false;
         rawGuestGesture = false;
         drawerScrimTap = false;
+        overlayOutsideGesture = false;
         hostRangeObjectId = 0;
         hostRangeIsRating = false;
         hostRangeLastProgress = Integer.MIN_VALUE;
@@ -127,6 +129,9 @@ public final class InputRouter {
     }
 
     public String semanticClick(int objectId) {
+        if (blockedByFocusScope(objectId)) {
+            return "blocked objectId=" + objectId + " focus-scope";
+        }
         long start = System.nanoTime();
         String status = NativeBridge.nativeDispatchViewObjectClick(objectId);
         hostViews.dispatchInput(objectId, new SceneRoutedEvent(
@@ -136,6 +141,9 @@ public final class InputRouter {
     }
 
     public String semanticLongClick(int objectId) {
+        if (blockedByFocusScope(objectId)) {
+            return "blocked objectId=" + objectId + " focus-scope";
+        }
         long start = System.nanoTime();
         String status = NativeBridge.nativeDispatchViewLongClick(objectId);
         hostViews.dispatchInput(objectId, new SceneRoutedEvent(
@@ -145,6 +153,9 @@ public final class InputRouter {
     }
 
     public String semanticFocus(int objectId, boolean focused) {
+        if (focused && blockedByFocusScope(objectId)) {
+            return "blocked objectId=" + objectId + " focus-scope";
+        }
         long start = System.nanoTime();
         String status = NativeBridge.nativeDispatchViewFocus(objectId, focused);
         hostViews.dispatchInput(objectId, new SceneRoutedEvent(
@@ -155,6 +166,9 @@ public final class InputRouter {
     }
 
     public String semanticText(int objectId, String text) {
+        if (blockedByFocusScope(objectId)) {
+            return "blocked objectId=" + objectId + " focus-scope";
+        }
         long start = System.nanoTime();
         String status = NativeBridge.nativeDispatchViewText(objectId, text);
         hostViews.dispatchInput(objectId, new SceneRoutedEvent(
@@ -164,6 +178,9 @@ public final class InputRouter {
     }
 
     public String semanticSeek(int objectId, int progress, int phase) {
+        if (blockedByFocusScope(objectId)) {
+            return "blocked objectId=" + objectId + " focus-scope";
+        }
         long start = System.nanoTime();
         String status = NativeBridge.nativeDispatchViewSeek(objectId, progress, phase);
         hostViews.dispatchInput(objectId, new SceneRoutedEvent(
@@ -173,6 +190,9 @@ public final class InputRouter {
     }
 
     public String semanticRating(int objectId, int milliRating) {
+        if (blockedByFocusScope(objectId)) {
+            return "blocked objectId=" + objectId + " focus-scope";
+        }
         long start = System.nanoTime();
         String status = NativeBridge.nativeDispatchViewRating(objectId, milliRating);
         hostViews.dispatchInput(objectId, new SceneRoutedEvent(
@@ -228,13 +248,54 @@ public final class InputRouter {
         }
         if (action == MotionEvent.ACTION_DOWN) {
             modalGesture = false;
+            overlayOutsideGesture = false;
             SceneLayer overlayLayer = overlay.activeOverlayLayer();
             float[] card = overlay.dialogCardRectForLayer(overlayLayer);
-            if (card != null
+            boolean insideCard = card != null
                     && event.getX() >= card[0] && event.getX() <= card[2]
-                    && event.getY() >= card[1] && event.getY() <= card[3]) {
+                    && event.getY() >= card[1] && event.getY() <= card[3];
+            if (overlayLayer != null && !insideCard
+                    && overlayLayer.outsideTapPolicy
+                    != SceneSemantics.TAP_POLICY_PASS_THROUGH) {
+                // 弹层外点属于弹层本身，不再向下层节点派发。DISMISS 策略
+                // 经 overlay token 回灌（PopupWindow 关闭 / 可取消 Dialog 的
+                // cancel）；NONE 策略只吞掉触摸，阻止穿透。
+                overlayOutsideGesture = true;
+                gestureHitObjectId = 0;
+                pressedHostClickObjectId = 0;
+                pressedLongObjectId = 0;
+                pressedNavObjectId = 0;
+                scrollTarget = null;
+                rawTouchCancelled = false;
+                rawTouchSuppressed = false;
+                rawGuestGesture = false;
+                drawerScrimTap = false;
+                host.removeCallbacks(longPress);
+                if (overlayLayer.outsideTapPolicy
+                        == SceneSemantics.TAP_POLICY_DISMISS) {
+                    SceneNode root = store.node(overlayLayer.rootId);
+                    int token = root == null ? 0 : root.overlayToken();
+                    if (token != 0) {
+                        long start = System.nanoTime();
+                        NativeBridge.nativeDispatchPopupEvent(token, 1, 0);
+                        diagnostics.recordInputToGuest(System.nanoTime() - start);
+                    } else {
+                        diagnostics.recordProtocolError(
+                                "popup outside tap without token");
+                    }
+                }
+                return true;
+            }
+            if (insideCard) {
                 modalGesture = true;
             }
+        }
+        if (overlayOutsideGesture) {
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                overlayOutsideGesture = false;
+            }
+            return true;
         }
         if (modalGesture) {
             boolean handled = onTouchEvent(event);
@@ -422,6 +483,9 @@ public final class InputRouter {
                 || action == MotionEvent.ACTION_CANCEL) {
             host.removeCallbacks(longPress);
             pressedLongObjectId = 0;
+            final int finishedScrollNode =
+                    scrollGestureConsumed && scrollTarget != null
+                            ? scrollTarget.objectId : 0;
             if (velocityTracker != null) {
                 velocityTracker.addMovement(event);
                 velocityTracker.computeCurrentVelocity(1000);
@@ -439,6 +503,14 @@ public final class InputRouter {
             }
             if (hostRangeObjectId != 0) {
                 finishHostRangeGesture();
+            }
+            // Fling 结束时由 ViewportController.flingStep/stopFling 回灌最终
+            // offset；没有 fling 的拖拽在抬手/取消时立即回灌，保证 guest 的
+            // scrollOffset 与宿主本地插值在下一帧对齐。
+            if (finishedScrollNode != 0
+                    && (action != MotionEvent.ACTION_UP
+                    || viewport.flingNodeId() == 0)) {
+                viewport.syncOwner(finishedScrollNode);
             }
         }
         if (action == MotionEvent.ACTION_UP && pressedNavObjectId != 0) {
@@ -554,6 +626,7 @@ public final class InputRouter {
 
     public void onImeText(int objectId, String text, int selectionStart,
                           int selectionEnd, int eventKind) {
+        if (blockedByFocusScope(objectId)) return;
         long start = System.nanoTime();
         NativeBridge.nativeDispatchImeText(objectId, text, selectionStart,
                 selectionEnd, eventKind);
@@ -564,6 +637,7 @@ public final class InputRouter {
     }
 
     public void onImeAction(int objectId, int actionId) {
+        if (blockedByFocusScope(objectId)) return;
         long start = System.nanoTime();
         NativeBridge.nativeDispatchImeAction(objectId, actionId);
         hostViews.dispatchInput(objectId, new SceneRoutedEvent(
@@ -575,6 +649,18 @@ public final class InputRouter {
     private boolean isHostEditable(SceneNode node) {
         return node != null && node.isHostViewPath() && node.isEditable()
                 && (node.flags & SceneSemantics.FLAG_ENABLED) != 0;
+    }
+
+    /** A modal/popup focus scope restricts semantic input to its own layer. */
+    private boolean blockedByFocusScope(int objectId) {
+        // 与触摸路径保持同一口径：取当前最上层 overlay 的 focus scope。
+        // 这允许 Dialog 内再弹出的 PopupWindow 接收输入；没有 overlay 时
+        // Drawer/后台 App 的语义动作不受限制（由触摸 hit-chain 控制）。
+        SceneLayer scope = overlay.activeOverlayLayer();
+        if (scope == null) return false;
+        SceneNode target = store.node(objectId);
+        return target != null
+                && target.layerId != overlay.focusLayerId(scope);
     }
 
     private boolean isHostSeekOrRating(SceneNode node) {

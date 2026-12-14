@@ -2524,6 +2524,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           g_session_state.pending_seek_phase = 0;
           g_session_state.pending_rating_object = 0;
           g_session_state.pending_rating_milli = 0;
+          g_session_state.pending_scroll_object = 0;
+          g_session_state.pending_scroll_x = 0;
+          g_session_state.pending_scroll_y = 0;
           g_session_state.pending_drawer_object = 0;
           g_session_state.pending_drawer_open = 0;
           g_session_state.pending_menu_object = 0;
@@ -2595,6 +2598,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           int32_t seek_phase = 0;
           uint32_t rating_object = 0;
           int32_t rating_milli = 0;
+          uint32_t scroll_object = 0;
+          int32_t scroll_x = 0;
+          int32_t scroll_y = 0;
           uint32_t drawer_object = 0;
           int32_t drawer_open = 0;
           uint32_t menu_object = 0;
@@ -2639,6 +2645,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             seek_phase = g_session_state.pending_seek_phase;
             rating_object = g_session_state.pending_rating_object;
             rating_milli = g_session_state.pending_rating_milli;
+            scroll_object = g_session_state.pending_scroll_object;
+            scroll_x = g_session_state.pending_scroll_x;
+            scroll_y = g_session_state.pending_scroll_y;
             drawer_object = g_session_state.pending_drawer_object;
             drawer_open = g_session_state.pending_drawer_open;
             menu_object = g_session_state.pending_menu_object;
@@ -2674,6 +2683,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             g_session_state.pending_seek_phase = 0;
             g_session_state.pending_rating_object = 0;
             g_session_state.pending_rating_milli = 0;
+            g_session_state.pending_scroll_object = 0;
+            g_session_state.pending_scroll_x = 0;
+            g_session_state.pending_scroll_y = 0;
             g_session_state.pending_drawer_object = 0;
             g_session_state.pending_drawer_open = 0;
             g_session_state.pending_menu_object = 0;
@@ -2812,6 +2824,12 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             ProgressAppend("session rating objectId=" + std::to_string(rating_object) + ": " +
                            status);
           }
+          if (scroll_object != 0) {
+            std::string status =
+                dexvm::bridge::InjectGuestObjectScroll(&s, scroll_object, scroll_x, scroll_y);
+            ProgressAppend("session scroll objectId=" + std::to_string(scroll_object) + ": " +
+                           status);
+          }
           if (drawer_object != 0) {
             std::string status = dexvm::bridge::InjectGuestObjectDrawer(
                 &s, drawer_object, drawer_open != 0);
@@ -2925,7 +2943,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           const bool had_input =
               object_click != 0 || adapter_object != 0 || selection_object != 0
               || long_object != 0 || text_object != 0 || seek_object != 0
-              || rating_object != 0 || drawer_object != 0 || menu_object != 0
+              || rating_object != 0 || scroll_object != 0
+              || drawer_object != 0 || menu_object != 0
               || fields_object != 0 || popup_token != 0 || !touch_events.empty()
               || !key_events.empty() || !generic_motion_events.empty();
           if (had_input) {

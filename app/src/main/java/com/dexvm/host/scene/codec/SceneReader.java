@@ -341,7 +341,8 @@ final class SceneReader {
                     pendingResourceRefs.add(id);
                 }
             }
-            if (key == SceneSemantics.PROPERTY_KEY_PLATFORM_WIDGET) {
+            if (key == SceneSemantics.PROPERTY_KEY_PLATFORM_WIDGET
+                    || key == SceneSemantics.PROPERTY_KEY_OVERLAY_TOKEN) {
                 if (type != SceneSemantics.PROPERTY_TYPE_U32) {
                     throw new IllegalArgumentException("scene property type mismatch");
                 }

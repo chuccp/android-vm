@@ -77,6 +77,10 @@ public final class SceneRuntimeSelfTest {
         root.typedProperties.put(SceneSemantics.PROPERTY_KEY_PLATFORM_WIDGET,
                 new SceneTypedProperty(SceneSemantics.PROPERTY_KEY_PLATFORM_WIDGET,
                         SceneSemantics.PROPERTY_TYPE_U32, new byte[] {5, 0, 0, 0}));
+        root.typedProperties.put(SceneSemantics.PROPERTY_KEY_OVERLAY_TOKEN,
+                new SceneTypedProperty(SceneSemantics.PROPERTY_KEY_OVERLAY_TOKEN,
+                        SceneSemantics.PROPERTY_TYPE_U32,
+                        new byte[] {0x34, 0x12, 0x00, 0x00}));
         frame.nodes.add(root);
 
         SceneNode label = new SceneNode();
@@ -125,6 +129,7 @@ public final class SceneRuntimeSelfTest {
         check(layer.transitionProgress == 0.75f, "layer transition");
         check(parsed.nodes.size() == 2, "node count");
         SceneNode root = parsed.nodes.get(0);
+        check(root.overlayToken() == 0x1234, "overlay token property");
         check(root.semanticRole == SceneSemantics.SCENE_ROLE_DIALOG_ROOT,
                 "semantic role");
         check(root.scrollRange[1] == 1120, "scroll range");
@@ -153,6 +158,7 @@ public final class SceneRuntimeSelfTest {
         SceneNode changed = parsed.nodes.get(1);
         SceneNode patched = buildFrame().nodes.get(1);
         patched.text = "scene-patch";
+        patched.generation = 2;
         patch.nodes.add(patched);
         patch.removedObjectIds.add(999);
         patch.releasedResourceIds.add(998);
@@ -223,6 +229,8 @@ public final class SceneRuntimeSelfTest {
                 && patchedEvent.damageRects.size() >= 1, "patch commit");
         check(store.node(102) != null && "scene-patch".equals(store.node(102).text),
                 "patch applied");
+        check(store.node(102).generation == 2,
+                "node generation update applied");
         check(store.revision() == 8, "revision advanced");
         ScenePatch stale = SceneCodec.decodePatch(patchBytes);
         check(store.commitPatch(stale) == null, "stale base revision rejected");

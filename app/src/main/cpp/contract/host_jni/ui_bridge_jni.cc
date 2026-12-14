@@ -165,6 +165,7 @@ extern "C" bool DexVmSessionEnqueueLongClick(uint32_t object_id);
 extern "C" bool DexVmSessionEnqueueText(uint32_t object_id, const char* text, size_t len);
 extern "C" bool DexVmSessionEnqueueSeek(uint32_t object_id, int32_t progress, int32_t phase);
 extern "C" bool DexVmSessionEnqueueRating(uint32_t object_id, int32_t milli_rating);
+extern "C" bool DexVmSessionEnqueueScroll(uint32_t object_id, int32_t x, int32_t y);
 extern "C" bool DexVmSessionEnqueueDrawer(uint32_t object_id, int32_t open);
 extern "C" bool DexVmSessionEnqueueMenuClick(uint32_t object_id, int32_t index);
 extern "C" bool DexVmSessionEnqueueFields(uint32_t object_id, int32_t a, int32_t b, int32_t c);
@@ -232,6 +233,21 @@ Java_com_dexvm_host_NativeBridge_nativeDispatchViewRating(JNIEnv* env, jclass, j
              std::to_string(milli_rating);
   } else {
     status = dexvm::bridge::InjectGuestObjectRating(nullptr, id, milli_rating);
+  }
+  return env->functions->NewStringUTF(env, status.c_str());
+}
+
+// Scrollable 回灌：host 本地 viewport -> objectId + 最终 scrollTo(x,y)。
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_dexvm_host_NativeBridge_nativeDispatchViewScroll(JNIEnv* env, jclass, jint object_id,
+                                                          jint x, jint y) {
+  uint32_t id = static_cast<uint32_t>(object_id);
+  std::string status;
+  if (DexVmSessionEnqueueScroll(id, x, y)) {
+    status = "queued objectId=" + std::to_string(id) + " scroll=" +
+             std::to_string(x) + "," + std::to_string(y);
+  } else {
+    status = dexvm::bridge::InjectGuestObjectScroll(nullptr, id, x, y);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }

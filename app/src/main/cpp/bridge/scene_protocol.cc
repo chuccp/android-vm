@@ -352,19 +352,24 @@ render::ScenePlatformWidget PlatformWidgetForView(const ViewNode& node) {
   return Widget::kNone;
 }
 
-void AddPlatformWidgetProperty(render::SceneNode* node,
-                               render::ScenePlatformWidget widget) {
-  if (widget == render::ScenePlatformWidget::kNone) return;
+void AddU32Property(render::SceneNode* node, render::ScenePropertyKey key,
+                    uint32_t value) {
   render::SceneProperty property;
-  property.key = static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget);
+  property.key = static_cast<uint16_t>(key);
   property.type = render::ScenePropertyType::kU32;
-  const uint32_t value = static_cast<uint32_t>(widget);
   property.payload.resize(4);
   property.payload[0] = static_cast<uint8_t>(value);
   property.payload[1] = static_cast<uint8_t>(value >> 8);
   property.payload[2] = static_cast<uint8_t>(value >> 16);
   property.payload[3] = static_cast<uint8_t>(value >> 24);
   node->properties.push_back(std::move(property));
+}
+
+void AddPlatformWidgetProperty(render::SceneNode* node,
+                               render::ScenePlatformWidget widget) {
+  if (widget == render::ScenePlatformWidget::kNone) return;
+  AddU32Property(node, render::ScenePropertyKey::kPlatformWidget,
+                 static_cast<uint32_t>(widget));
 }
 
 render::SceneAccessibilityRole AccessibilityRoleForView(const ViewNode& node) {
@@ -585,8 +590,10 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
                   layer.kind == SceneLayerKind::kSystemOverlay;
     layer.dim_color = 0xFF000000u;
     layer.focus_scope = layer.layer_id;
-    layer.outside_tap_policy = popup ? SceneOutsideTapPolicy::kDismiss
-                                     : SceneOutsideTapPolicy::kNone;
+    const bool outside_tap =
+        popup || IntProp(node, kPropWindowOutsideTap, 0) != 0;
+    layer.outside_tap_policy = outside_tap ? SceneOutsideTapPolicy::kDismiss
+                                           : SceneOutsideTapPolicy::kNone;
     layer.visible = true;
     layer.transition_progress = layer.dim_alpha;
     layer.flags = FindProp(node, kPropHasClickListener) != nullptr ? 1u : 0u;
@@ -715,6 +722,16 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.render_path = RenderPathFor(node.semantic_role, view);
     const bool host_path = node.render_path == SceneRenderPath::kHostView;
     AddPlatformWidgetProperty(&node, PlatformWidgetForView(view));
+    const int32_t overlay_token = IntProp(view, kPropWindowOverlayToken, 0);
+    const int32_t overlay_token_fallback =
+        overlay_token != 0 ? overlay_token
+                           : IntProp(view, kPropWindowPopupToken, 0);
+    if (overlay_token_fallback != 0) {
+      // 弹层窗口根（PopupWindow/Dialog）带宿主 overlay token；Scene 层把它固化为
+      // typed property，宿主 InputRouter 外点关闭时可直接回灌。
+      AddU32Property(&node, render::ScenePropertyKey::kOverlayToken,
+                     static_cast<uint32_t>(overlay_token_fallback));
+    }
     node.host_view_id =
         static_cast<uint32_t>(IntProp(view, kPropHostViewHandle, 0));
     // Stable synthetic host handle for Host View nodes without a real handle.
@@ -1030,7 +1047,8 @@ uint32_t ReadU32(const std::vector<uint8_t>& bytes) {
 }
 
 bool IsKnownPropertyKey(uint16_t key) {
-  return key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget);
+  return key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken);
 }
 
 void WriteProperties(std::vector<uint8_t>* out,
@@ -1094,8 +1112,9 @@ bool ReadProperties(Reader& in, render::SceneNode* node, PendingRefs* pending,
       if (pending != nullptr) pending->resource_refs.push_back(ReadU32(payload));
     }
     if (known) {
-      if (key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget) &&
-          type != render::ScenePropertyType::kU32) {
+      if ((key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget)
+           || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken))
+          && type != render::ScenePropertyType::kU32) {
         return fail("scene property type mismatch");
       }
       render::SceneProperty property;
@@ -1564,9 +1583,11 @@ bool ValidateSceneFrame(const render::SceneFrame& frame, std::string* error) {
       if (fixed_length != 0 && property.payload.size() != fixed_length) {
         return fail("bad scene property length");
       }
-      if (property.key ==
-              static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget) &&
-          property.type != render::ScenePropertyType::kU32) {
+      if ((property.key ==
+               static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget)
+           || property.key ==
+               static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken))
+          && property.type != render::ScenePropertyType::kU32) {
         return fail("scene property type mismatch");
       }
       if (property.type == render::ScenePropertyType::kNodeRef) {

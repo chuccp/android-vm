@@ -73,6 +73,9 @@ struct SessionState {
   int32_t pending_seek_phase = 0;
   uint32_t pending_rating_object = 0;
   int32_t pending_rating_milli = 0;
+  uint32_t pending_scroll_object = 0;
+  int32_t pending_scroll_x = 0;
+  int32_t pending_scroll_y = 0;
   uint32_t pending_drawer_object = 0;
   int32_t pending_drawer_open = 0;
   uint32_t pending_menu_object = 0;

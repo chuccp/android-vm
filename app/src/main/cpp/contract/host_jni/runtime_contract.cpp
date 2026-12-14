@@ -4692,6 +4692,19 @@ extern "C" __attribute__((visibility("default"))) bool DexVmSessionEnqueueRating
   return true;
 }
 
+// Scrollable 语义回灌入队：宿主本地 viewport 手势/fling 结束后，把最终
+// scrollTo(x,y) 写回 guest View（view.scrollOffset 的语义 owner）。
+extern "C" __attribute__((visibility("default"))) bool DexVmSessionEnqueueScroll(
+    uint32_t object_id, int32_t x, int32_t y) {
+  if (object_id == 0) return false;
+  std::lock_guard<std::mutex> lk(g_session_state.mu);
+  if (!g_session_state.active) return false;
+  g_session_state.pending_scroll_object = object_id;
+  g_session_state.pending_scroll_x = x;
+  g_session_state.pending_scroll_y = y;
+  return true;
+}
+
 // DrawerLayout 开合回灌入队（open：1 开 / 0 合）。
 extern "C" __attribute__((visibility("default"))) bool DexVmSessionEnqueueDrawer(
     uint32_t object_id, int32_t open) {

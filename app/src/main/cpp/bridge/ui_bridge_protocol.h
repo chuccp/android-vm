@@ -158,6 +158,8 @@ enum PropKey : uint16_t {
   kPropGuestSurfaceObjectId = 91,
   kPropGuestSurfaceExternalActive = 92, // kBool — EGL writes the host Surface
   kPropHostViewHandle = 93,     // kInt — real host View registry handle
+  kPropWindowOverlayToken = 95, // kInt — 宿主弹层桥 token（PopupWindow/Dialog）
+  kPropWindowOutsideTap = 96,   // kBool — 弹层外点关闭语义（Dialog 取消态）
 };
 
 struct PropValue {

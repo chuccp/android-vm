@@ -2,7 +2,10 @@ package com.dexvm.host.mcp;
 
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.view.PixelCopy;
+import android.graphics.Rect;
 import android.os.Build;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Base64;
@@ -10,6 +13,7 @@ import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.Window;
 import com.dexvm.host.HostApplication;
 import com.dexvm.host.NativeBridge;
 import com.dexvm.host.catalog.ApkCatalog;
@@ -37,6 +41,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** ADB-like operations implemented against the live VM session. */
@@ -83,7 +88,33 @@ final class McpVmGateway {
     }
 
     static JSONObject screenshot(float scale) throws Exception {
-        return call(activity -> screenshotOnMain(activity, scale));
+        if (Thread.currentThread() == Looper.getMainLooper().getThread()) {
+            return call(activity -> screenshotOnMain(activity, scale));
+        }
+        try {
+            ScreenshotPlan plan = call(activity -> prepareScreenshot(activity, scale));
+            Bitmap captured = captureWindow(plan);
+            Bitmap output = Bitmap.createScaledBitmap(
+                    captured, plan.outputWidth, plan.outputHeight, true);
+            if (output != captured) captured.recycle();
+            ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+            if (!output.compress(Bitmap.CompressFormat.PNG, 100, encoded)) {
+                output.recycle();
+                throw new IllegalStateException("PNG encoding failed");
+            }
+            output.recycle();
+            return new JSONObject()
+                    .put("guest", plan.guest)
+                    .put("source_width", plan.width)
+                    .put("source_height", plan.height)
+                    .put("width", plan.outputWidth)
+                    .put("height", plan.outputHeight)
+                    .put("png_base64",
+                            Base64.encodeToString(encoded.toByteArray(), Base64.NO_WRAP));
+        } catch (Exception pixelCopyError) {
+            // PixelCopy 不可用（例如安全窗口/无合成器）时保留原软件绘制兜底。
+            return call(activity -> screenshotOnMain(activity, scale));
+        }
     }
 
     static JSONObject uiDump(String format, boolean includeInvisible) throws Exception {
@@ -248,6 +279,105 @@ final class McpVmGateway {
                         .put("width", activity.mcpGuestWidth())
                         .put("height", activity.mcpGuestHeight())
                         .put("progress", progress));
+    }
+
+    private static final class ScreenshotPlan {
+        Window window;
+        Rect src;
+        int width;
+        int height;
+        int outputWidth;
+        int outputHeight;
+        boolean guest;
+    }
+
+    /**
+     * 截图改为抓取真实窗口合成结果并裁到 Guest root 的可视矩形，避免
+     * root.draw(software Canvas) 漏掉硬件绘制的 Host View/Surface。这里只
+     * 收集主线程上的窗口与几何信息，PixelCopy 在 MCP worker 上等待回调。
+     */
+    private static ScreenshotPlan prepareScreenshot(GuestSessionGateway activity, float scale)
+            throws Exception {
+        View root = activity.mcpGuestRoot();
+        Window window = activity.getWindow();
+        int width;
+        int height;
+        boolean guest;
+        Rect src = new Rect();
+        if (root != null && window != null) {
+            width = Math.max(1, activity.mcpGuestWidth());
+            height = Math.max(1, activity.mcpGuestHeight());
+            guest = true;
+            int[] location = new int[2];
+            root.getLocationInWindow(location);
+            int left = Math.round(location[0]);
+            int top = Math.round(location[1]);
+            int right = Math.round(location[0] + root.getWidth() * root.getScaleX());
+            int bottom = Math.round(location[1] + root.getHeight() * root.getScaleY());
+            src.set(left, top, right, bottom);
+        } else {
+            if (window == null) throw new IllegalStateException("VM display is not ready");
+            root = window.getDecorView();
+            if (root == null) throw new IllegalStateException("VM display is not ready");
+            width = Math.max(1, root.getWidth());
+            height = Math.max(1, root.getHeight());
+            guest = false;
+            src.set(0, 0, width, height);
+        }
+        if (window == null) {
+            throw new IllegalStateException("VM display is not ready");
+        }
+        View decor = window.getDecorView();
+        int windowWidth = decor == null ? 0 : decor.getWidth();
+        int windowHeight = decor == null ? 0 : decor.getHeight();
+        if (windowWidth > 0 && windowHeight > 0) {
+            if (!src.intersect(0, 0, windowWidth, windowHeight)) {
+                src.set(0, 0, windowWidth, windowHeight);
+            }
+        }
+        if (src.width() <= 0 || src.height() <= 0) {
+            throw new IllegalStateException("VM display is not ready");
+        }
+        int outputWidth = Math.max(1, Math.round(width * scale));
+        int outputHeight = Math.max(1, Math.round(height * scale));
+        if ((long) outputWidth * outputHeight > MAX_SCREENSHOT_PIXELS) {
+            throw new IllegalArgumentException(
+                    "screenshot would exceed 16 megapixels; use a smaller scale");
+        }
+        ScreenshotPlan plan = new ScreenshotPlan();
+        plan.window = window;
+        plan.src = src;
+        plan.width = width;
+        plan.height = height;
+        plan.outputWidth = outputWidth;
+        plan.outputHeight = outputHeight;
+        plan.guest = guest;
+        return plan;
+    }
+
+    private static Bitmap captureWindow(ScreenshotPlan plan) throws Exception {
+        if (plan == null || plan.window == null || plan.src == null) {
+            throw new IllegalStateException("screenshot plan unavailable");
+        }
+        Bitmap captured = Bitmap.createBitmap(
+                plan.src.width(), plan.src.height(), Bitmap.Config.ARGB_8888);
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicInteger result = new AtomicInteger(-1);
+        PixelCopy.OnPixelCopyFinishedListener listener = code -> {
+            result.set(code);
+            done.countDown();
+        };
+        PixelCopy.request(plan.window, plan.src, captured, listener,
+                new Handler(Looper.getMainLooper()));
+        if (!done.await(5, TimeUnit.SECONDS)) {
+            captured.recycle();
+            throw new IllegalStateException("screenshot timed out");
+        }
+        if (result.get() != PixelCopy.SUCCESS) {
+            captured.recycle();
+            throw new IllegalStateException("PixelCopy failed: " + result.get());
+        }
+        return captured;
     }
 
     private static JSONObject screenshotOnMain(GuestSessionGateway activity, float scale)

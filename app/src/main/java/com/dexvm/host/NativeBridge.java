@@ -213,6 +213,9 @@ public final class NativeBridge {
     /** RatingBar 拖星回灌：milliRating = rating * 1000。 */
     public static native String nativeDispatchViewRating(int objectId, int milliRating);
 
+    /** Scrollable 回灌：宿主本地 viewport 手势/fling 结束 -> guest scrollTo(x,y)。 */
+    public static native String nativeDispatchViewScroll(int objectId, int x, int y);
+
     /** DrawerLayout 开合回灌：host 手势开合 -> objectId+open -> guest DrawerListener。 */
     public static native String nativeDispatchViewDrawer(int objectId, boolean open);
 
@@ -224,7 +227,8 @@ public final class NativeBridge {
 
     /**
      * 窗口类弹层回灌：token + kind（0 菜单项点击 / 1 外点关闭）+ index。
-     * 由 PopupMenuBridge / 物化层浮层消费者调用（见 core/popup_bridge.h）。
+     * token 可指向 PopupWindow 或 Dialog（后者外点走 CancelDialogByToken）。
+     * 由 PopupMenuBridge / InputRouter 物化层消费者调用。
      */
     public static native String nativeDispatchPopupEvent(int token, int kind, int index);
 

@@ -1698,10 +1698,22 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
       dim.value = PropValue::Float(dialogs[i].dim);
       snap.nodes[before].props.push_back(std::move(dim));
       if (dialogs[i].kind == 1) {
-        Prop token;
-        token.key = kPropWindowPopupToken;
-        token.value = PropValue::Int(static_cast<int32_t>(dialogs[i].token));
-        snap.nodes[before].props.push_back(std::move(token));
+        Prop popup_token;
+        popup_token.key = kPropWindowPopupToken;
+        popup_token.value = PropValue::Int(static_cast<int32_t>(dialogs[i].token));
+        snap.nodes[before].props.push_back(std::move(popup_token));
+      }
+      if (dialogs[i].token != 0) {
+        Prop overlay_token;
+        overlay_token.key = kPropWindowOverlayToken;
+        overlay_token.value = PropValue::Int(static_cast<int32_t>(dialogs[i].token));
+        snap.nodes[before].props.push_back(std::move(overlay_token));
+      }
+      if (dialogs[i].outside_touchable) {
+        Prop outside_tap;
+        outside_tap.key = kPropWindowOutsideTap;
+        outside_tap.value = PropValue::Bool(true);
+        snap.nodes[before].props.push_back(std::move(outside_tap));
       }
     }
   }

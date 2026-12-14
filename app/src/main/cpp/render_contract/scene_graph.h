@@ -140,6 +140,7 @@ enum class ScenePropertyType : uint8_t {
 
 enum class ScenePropertyKey : uint16_t {
   kPlatformWidget = 1,  // kU32 — 平台控件样式提示（role 决定行为，本属性只选变体）
+  kOverlayToken = 2,    // kU32 — 宿主弹层桥身份（PopupWindow/Dialog 外点关闭回灌）
 };
 
 struct SceneProperty {

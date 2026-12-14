@@ -2,6 +2,7 @@ package com.dexvm.host.scene.controller;
 
 import android.os.SystemClock;
 
+import com.dexvm.host.NativeBridge;
 import com.dexvm.host.scene.model.SceneNode;
 import com.dexvm.host.scene.model.SceneSemantics;
 import com.dexvm.host.scene.model.SceneStore;
@@ -14,7 +15,8 @@ import java.util.Set;
 /**
  * Owns SCROLLABLE viewport offsets, fling interpolation and clamping.
  * Guest View / plugin video is the semantic range source; the host only
- * renders and converts input into viewport changes.
+ * renders, interpolates during the gesture, and feeds the settled scroll
+ * offset back to the viewport owner once the gesture/fling ends.
  */
 public final class ViewportController {
     public interface Listener {
@@ -26,6 +28,7 @@ public final class ViewportController {
     private final Listener listener;
     private final Map<Integer, int[]> offsets = new HashMap<>();
     private final Map<Integer, int[]> guestOffsets = new HashMap<>();
+    private final Map<Integer, int[]> pendingSync = new HashMap<>();
     private int version;
     private int flingNodeId;
     private float flingVelocity;
@@ -37,12 +40,14 @@ public final class ViewportController {
         @Override
         public void run() {
             if (Math.abs(flingVelocity) < 40f) {
+                syncOwner(flingNodeId);
                 flingVelocity = 0f;
                 flingNodeId = 0;
                 return;
             }
             SceneNode node = store.node(flingNodeId);
             if (node == null || node.scrollRange[1] <= 0) {
+                syncOwner(flingNodeId);
                 flingVelocity = 0f;
                 flingNodeId = 0;
                 return;
@@ -51,6 +56,7 @@ public final class ViewportController {
             int before = offsetY(flingNodeId);
             scrollBy(flingNodeId, 0, -delta);
             if (offsetY(flingNodeId) == before) {
+                syncOwner(flingNodeId);
                 flingVelocity = 0f;
                 flingNodeId = 0;
                 return;
@@ -88,10 +94,18 @@ public final class ViewportController {
             int[] offset = offsets.get(node.objectId);
             int[] guest = {node.scrollOffset[0], node.scrollOffset[1]};
             int[] lastGuest = guestOffsets.get(node.objectId);
+            int[] pending = pendingSync.get(node.objectId);
             if (offset == null) {
                 offset = new int[] {guest[0], guest[1]};
                 offsets.put(node.objectId, offset);
                 changed = true;
+            } else if (pending != null) {
+                // 本地 viewport 已把最终 scrollTo 回灌给 guest。等它的 scene
+                // 回声到达前，不能用 guest 的旧/滞后 offset 覆盖正在滑动的
+                // 本地插值；匹配即消费回声。
+                if (guest[0] == pending[0] && guest[1] == pending[1]) {
+                    pendingSync.remove(node.objectId);
+                }
             } else if (lastGuest == null
                     || lastGuest[0] != guest[0]
                     || lastGuest[1] != guest[1]) {
@@ -115,6 +129,7 @@ public final class ViewportController {
             guestOffsets.keySet().retainAll(live);
             changed = true;
         }
+        pendingSync.keySet().retainAll(live);
         if (flingNodeId != 0 && !live.contains(flingNodeId)) {
             stopFling();
         }
@@ -156,6 +171,7 @@ public final class ViewportController {
     }
 
     public void stopFling() {
+        syncOwner(flingNodeId);
         flingVelocity = 0f;
         flingNodeId = 0;
     }
@@ -187,6 +203,29 @@ public final class ViewportController {
         transientOverscrollAt = 0;
         transientOverscrollX = 0;
         transientOverscrollY = 0;
+    }
+
+    /**
+     * 本地 viewport 手势/fling 结束后，把 clamp 后的最终 offset 回灌给
+     * Guest View（offset/range 的语义 owner）。HOST_PLUGIN 的滚动状态由
+     * 插件自身维护，不经过这条通道。
+     */
+    public void syncOwner(int nodeId) {
+        if (nodeId == 0) return;
+        SceneNode node = store.node(nodeId);
+        if (node == null
+                || node.semanticRole != SceneSemantics.SCENE_ROLE_SCROLLABLE
+                || node.viewportOwner != SceneSemantics.VIEWPORT_OWNER_GUEST_VIEW) {
+            return;
+        }
+        int[] offset = offsets.get(nodeId);
+        if (offset == null) return;
+        if (offset[0] == node.scrollOffset[0]
+                && offset[1] == node.scrollOffset[1]) {
+            return;
+        }
+        pendingSync.put(nodeId, new int[] {offset[0], offset[1]});
+        NativeBridge.nativeDispatchViewScroll(nodeId, offset[0], offset[1]);
     }
 
     private static int clamp(int value, int min, int max) {

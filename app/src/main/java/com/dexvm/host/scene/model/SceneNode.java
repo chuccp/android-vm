@@ -157,6 +157,13 @@ public final class SceneNode {
                 : property.uint32Value();
     }
 
+    /** Host overlay bridge token for a PopupWindow/Dialog root; 0 for other nodes. */
+    public int overlayToken() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_OVERLAY_TOKEN);
+        return property == null ? 0 : property.uint32Value();
+    }
+
     public boolean isVisible() {
         return (flags & SceneSemantics.FLAG_VISIBLE) != 0;
     }

@@ -539,7 +539,7 @@ bool HasGuestLongClickListener(VMState &state, VObject *view) {
 }
 
 std::string InjectGuestObjectRating(VMState *vm_state, uint32_t object_id,
-                                    int32_t milli_rating) {
+                                   int32_t milli_rating) {
   if (vm_state == nullptr) {
     return "channel-ok objectId=" + std::to_string(object_id) +
            " guest-session=absent";
@@ -557,6 +557,37 @@ std::string InjectGuestObjectRating(VMState *vm_state, uint32_t object_id,
   }
   return "dispatched objectId=" + std::to_string(object_id) +
          " rating-milli=" + std::to_string(milli_rating);
+}
+
+std::string InjectGuestObjectScroll(VMState *vm_state, uint32_t object_id,
+                                    int32_t x, int32_t y) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr) {
+    return "no-view objectId=" + std::to_string(object_id);
+  }
+  Value args[2] = {};
+  args[0].i = x;
+  args[1].i = y;
+  if (!CallVirtual(*vm_state, target, "scrollTo", {"I", "I"}, "V", args, 2,
+                   nullptr)) {
+    std::string diag = "dispatch-error objectId=" + std::to_string(object_id) +
+                       " scroll";
+    if (vm_state->HasPendingException() &&
+        vm_state->pending_exception != nullptr) {
+      dexvm::runtime::ObjHeader *ex = vm_state->pending_exception;
+      if (ex->klass != nullptr) {
+        diag += " " + ex->klass->descriptor;
+      }
+      vm_state->ClearException();
+    }
+    return diag;
+  }
+  return "dispatched objectId=" + std::to_string(object_id) + " scroll=" +
+         std::to_string(x) + "," + std::to_string(y);
 }
 
 std::string InjectGuestObjectDrawer(VMState *vm_state, uint32_t object_id,
@@ -649,8 +680,12 @@ std::string InjectGuestObjectPopup(VMState *vm_state, uint32_t token,
            " guest-session=absent";
   }
   VObject *target = dexvm::runtime::FindPopupByToken(*vm_state, token);
-  if (target == nullptr)
+  if (target == nullptr) {
+    if (kind == 1 && dexvm::runtime::CancelDialogByToken(*vm_state, token)) {
+      return "dispatched token=" + std::to_string(token) + " dialog-cancelled";
+    }
     return "no-popup token=" + std::to_string(token);
+  }
   if (kind == 0) {
     Value arg{};
     arg.i = index;

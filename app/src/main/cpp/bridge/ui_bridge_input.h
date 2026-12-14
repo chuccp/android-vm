@@ -113,6 +113,11 @@ std::string InjectGuestObjectSeek(dexvm::runtime::VMState* vm_state, uint32_t ob
 std::string InjectGuestObjectRating(dexvm::runtime::VMState* vm_state, uint32_t object_id,
                                     int32_t milli_rating);
 
+// Scrollable 宿主本地 viewport -> guest View.scrollTo(x,y) 回灌。
+// 状态串："dispatched objectId=N scroll=X,Y" / "no-view …" / channel-ok …
+std::string InjectGuestObjectScroll(dexvm::runtime::VMState* vm_state, uint32_t object_id,
+                                    int32_t x, int32_t y);
+
 // DrawerLayout 开合回灌：objectId + open -> guest onHostDrawerStateChanged
 // （lib DrawerLayout 按新状态通知 DrawerListener）。状态串：
 //   "dispatched objectId=N drawer-open=1/0" / "no-view …" / channel-ok …
@@ -131,10 +136,12 @@ std::string InjectGuestObjectMenuClick(dexvm::runtime::VMState* vm_state, uint32
 std::string InjectGuestObjectFields(dexvm::runtime::VMState* vm_state, uint32_t object_id,
                                     int32_t a, int32_t b, int32_t c);
 
-// 窗口类弹层回灌：token + kind -> guest 弹层对象（PopupMenu/PopupWindow）。
+// 窗口类弹层回灌：token + kind -> guest 弹层对象（PopupWindow/Dialog；
+//   PopupMenu 使用独立宿主弹出通道）。
 //   kind=0 菜单项点击：onHostMenuItemClick(index)（lib PopupMenu 派发
 //          OnMenuItemClickListener 并关闭）；
-//   kind=1 宿主外点关闭：onHostDismissed() + 摘除 PopupWindow 叠加根。
+//   kind=1 宿主外点关闭：PopupWindow 走 onHostDismissed()+摘除叠加根；
+//          Dialog 走 guest Dialog.cancel()（OnCancel/OnDismiss + 摘除窗口）。
 // 状态串："dispatched token=N menu-index=I" / "dispatched token=N dismissed" /
 //         "no-popup token=N" / channel-ok …
 std::string InjectGuestObjectPopup(dexvm::runtime::VMState* vm_state, uint32_t token,
