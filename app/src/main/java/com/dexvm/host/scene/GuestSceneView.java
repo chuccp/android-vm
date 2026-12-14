@@ -2286,17 +2286,17 @@ public final class GuestSceneView extends FrameLayout {
             if (view.getClipBounds() != null) view.setClipBounds(null);
             return;
         }
-        android.graphics.Rect clipped = new android.graphics.Rect(viewport);
-        // 与每帧固定的祖先裁剪基准求交：基准来自 ancestorClipFor（绝对坐标），
-        // 不能拿 view.getClipBounds() 当基准，否则反复滚动会把裁剪单调收窄到空。
-        if (baseClip != null && !baseClip.isEmpty() && !clipped.intersect(baseClip)) {
-            clipped.setEmpty();
-        }
+        // 全部换算到**视图本地坐标**后再求交：视口矩形是绝对坐标，祖先裁剪基准
+        // 是本地坐标，混用会让交集恒为空 —— 反复滚动几次后所有宿主文本被裁掉，
+        // 界面上只剩画布带画的底色块（实证三轮上下滚动后文字全部消失）。
         android.graphics.Rect local = new android.graphics.Rect(
-                Math.round(clipped.left - view.getX()),
-                Math.round(clipped.top - view.getY()),
-                Math.round(clipped.right - view.getX()),
-                Math.round(clipped.bottom - view.getY()));
+                Math.round(viewport.left - view.getX()),
+                Math.round(viewport.top - view.getY()),
+                Math.round(viewport.right - view.getX()),
+                Math.round(viewport.bottom - view.getY()));
+        if (baseClip != null && !baseClip.isEmpty() && !local.intersect(baseClip)) {
+            local.setEmpty();
+        }
         if (!local.equals(view.getClipBounds())) view.setClipBounds(local);
     }
 
@@ -2397,16 +2397,11 @@ public final class GuestSceneView extends FrameLayout {
         if (node == null) return null;
         SceneDecoder.Node host = contentScrollNode();
         if (host == null || !insideContentScroll(node, host)) return null;
-        float x = 0f;
-        float y = 0f;
-        SceneDecoder.Node parent = host.parentId == 0xFFFFFFFF ? null : node(host.parentId);
-        if (parent != null) {
-            float[] origin = absoluteOrigin(parent);
-            x = origin[0];
-            y = origin[1];
-        }
-        x += host.bounds[0];
-        y += host.bounds[1];
+        // 视口矩形固定在屏幕上：直接用宿主的绝对原点（它不再被减去滚动量），
+        // 而不是"父原点 + bounds"，否则会随滚动一起上移。
+        float[] hostOrigin = absoluteOrigin(host);
+        float x = hostOrigin[0];
+        float y = hostOrigin[1];
         return new android.graphics.Rect((int) x, (int) y,
                 (int) x + (host.bounds[2] - host.bounds[0]),
                 (int) y + (host.bounds[3] - host.bounds[1]));
@@ -2494,7 +2489,11 @@ public final class GuestSceneView extends FrameLayout {
             current = nodesById.get(current.parentId);
         }
         SceneDecoder.Node scrollHost = contentScrollNode();
-        if (scrollHost != null && sceneScrollY != 0 && insideContentScroll(node, scrollHost)) {
+        // 滚动宿主自己是视口，不随内容滚动：把它也算进"子树内"会让视口连同裁剪
+        // 一起上移，裁剪顶压进视口里，落在裁剪顶之上的文本被整片切掉
+        // （实证反复滚动后上半屏文字全部消失、只剩底色块）。
+        if (scrollHost != null && sceneScrollY != 0 && node != scrollHost
+                && insideContentScroll(node, scrollHost)) {
             y -= sceneScrollY;
         }
         return new float[]{x, y};
