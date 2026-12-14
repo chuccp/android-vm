@@ -47,6 +47,7 @@ function Tombstones {
 $initialPid = HostPid
 if ($initialPid -eq "") { throw "Host process is not running" }
 $initialTombstones = Tombstones
+& $adb -s $Serial logcat -c | Out-Null
 for ($session = 1; $session -le $Sessions; $session++) {
     try {
         Mcp "stop_app" @{ package = $Package } | Out-Null
@@ -87,5 +88,13 @@ $newTombstones = @($finalTombstones | Where-Object {
 if ($newTombstones.Count -gt 0) {
     throw ("New tombstones appeared: {0}" -f ($newTombstones -join ", "))
 }
-Write-Output ("SCENE STABILITY TESTS PASS sessions={0} tombstones_before={1} tombstones_after={2}" -f
+$identityErrors = @(& $adb -s $Serial logcat -d -v brief |
+    Where-Object {
+        $_ -match 'getPackageInfo: no info|getApplicationInfo: no info|AppModePackageInfo .* failed|AppModeApplicationInfo .* failed'
+    })
+if ($identityErrors.Count -gt 0) {
+    throw ("App-mode PackageManager identity failure in logcat: {0}" -f
+        ($identityErrors[-1]))
+}
+Write-Output ("SCENE STABILITY TESTS PASS sessions={0} tombstones_before={1} tombstones_after={2} identity_failures=0" -f
     $Sessions, $initialTombstones.Count, $finalTombstones.Count)

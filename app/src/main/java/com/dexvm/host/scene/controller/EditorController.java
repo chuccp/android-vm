@@ -21,12 +21,19 @@ public final class EditorController {
         void onEditorAction(int objectId, int actionId);
     }
 
+    public interface FocusInvalidator {
+        void clearFocus(int objectId);
+    }
+
     private final Context context;
     private final FrameLayout host;
     private final SceneStore store;
     private final SceneGeometry geometry;
     private GuestEditorView editor;
     private ImeListener imeListener;
+    private FocusInvalidator focusInvalidator;
+    private int lastFocusedObjectId;
+    private int hiddenFocusedObjectId;
 
     public EditorController(Context context, FrameLayout host,
                             SceneStore store, SceneGeometry geometry) {
@@ -40,6 +47,10 @@ public final class EditorController {
         imeListener = listener;
     }
 
+    public void setFocusInvalidator(FocusInvalidator invalidator) {
+        focusInvalidator = invalidator;
+    }
+
     public void sync() {
         SceneNode target = null;
         for (SceneNode node : store.index().nodesWithRole(
@@ -50,17 +61,42 @@ public final class EditorController {
             }
         }
         if (target == null) {
-            if (editor != null) {
-                editor.setVisibility(View.GONE);
-                editor.clearBinding();
-            }
+            hideEditor();
+            lastFocusedObjectId = 0;
+            hiddenFocusedObjectId = 0;
             return;
         }
-        focus(target);
+        if (!geometry.isEffectivelyVisible(target)) {
+            int id = target.objectId;
+            if (hiddenFocusedObjectId != id) {
+                hiddenFocusedObjectId = id;
+                if (focusInvalidator != null) focusInvalidator.clearFocus(id);
+            }
+            hideEditor();
+            // Do not auto-show the IME if this section becomes visible again
+            // while the stale guest focus flag is still present.
+            lastFocusedObjectId = id;
+            return;
+        }
+        hiddenFocusedObjectId = 0;
+        boolean newFocus = target.objectId != lastFocusedObjectId;
+        bindEditor(target, newFocus, newFocus);
+        lastFocusedObjectId = target.objectId;
     }
 
     public void focus(SceneNode node) {
         if (node == null) return;
+        if (!geometry.isEffectivelyVisible(node)) {
+            hideEditor();
+            return;
+        }
+        boolean focused = (node.flags & SceneSemantics.FLAG_FOCUSED) != 0;
+        bindEditor(node, focused, focused);
+        if (focused) lastFocusedObjectId = node.objectId;
+        hiddenFocusedObjectId = 0;
+    }
+
+    private void bindEditor(SceneNode node, boolean requestFocus, boolean showIme) {
         if (editor == null) {
             editor = new GuestEditorView(context, new GuestEditorView.Listener() {
                 @Override
@@ -82,12 +118,20 @@ public final class EditorController {
             });
             host.addView(editor, new FrameLayout.LayoutParams(1, 1));
         }
-        boolean focused = (node.flags & SceneSemantics.FLAG_FOCUSED) != 0;
-        editor.bind(node.objectId, node.text, node.inputType, focused);
+        editor.bind(node.objectId, node.text, node.inputType, requestFocus);
         editor.setVisibility(View.VISIBLE);
         position(node);
         editor.bringToFront();
-        if (focused) showIme();
+        if (showIme) showIme();
+    }
+
+    private void hideEditor() {
+        if (editor == null) return;
+        if (editor.getVisibility() == View.VISIBLE) {
+            hideIme();
+            editor.setVisibility(View.GONE);
+        }
+        editor.clearBinding();
     }
 
     public boolean isBound(int objectId) {

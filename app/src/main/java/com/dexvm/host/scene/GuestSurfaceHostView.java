@@ -6,6 +6,7 @@ import android.graphics.Rect;
 import android.net.Uri;
 import android.view.Surface;
 import android.view.TextureView;
+import android.view.MotionEvent;
 import android.view.View;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
@@ -28,6 +29,8 @@ public final class GuestSurfaceHostView extends FrameLayout {
     private boolean platformContent;
     private Surface hostSurface;
     private View content;
+    private int touchDownCount;
+    private int touchUpCount;
 
     public GuestSurfaceHostView(Context context, String apkPath) {
         super(context);
@@ -37,6 +40,34 @@ public final class GuestSurfaceHostView extends FrameLayout {
 
     public int boundObjectId() {
         return objectId;
+    }
+
+    public int touchDownCount() {
+        return touchDownCount;
+    }
+
+    public int touchUpCount() {
+        return touchUpCount;
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event != null) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) touchDownCount++;
+            else if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) touchUpCount++;
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        // A bare surface shell (TextureView) has no clickable child to keep
+        // the touch target alive. Consume the gesture at the plugin boundary
+        // so Android keeps delivering MOVE/UP/CANCEL here instead of falling
+        // back to the Scene view and accidentally sending guest raw touches.
+        return true;
     }
 
     public void bind(SceneNode node) {

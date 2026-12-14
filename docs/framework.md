@@ -717,8 +717,9 @@ python tools/api_stub_gen.py /tmp/vm_api.txt
 - `core_tests.sh`、`interpreter_smoke`、`gc_tests.sh`
 - `jni_full_tests.sh`、`jni_deep_tests.sh`、`jni_shell_tests.sh`
 - `nativevm_tests.sh`、`thread_wait_tests.sh`、`coroutine_tests.sh`
-- `lifecycle_tests.sh`、`resource_tests.sh`、`render_tests.sh`
-- `scene_protocol_tests.sh`、`ui_bridge_tests.sh`
+- `lifecycle_tests.sh`、`resource_tests.sh`
+- `scene_protocol_tests.sh`、`scene_runtime_tests.sh`
+- `render_tests.sh` 是当前 Scene host 验收的兼容入口；`ui_bridge_tests.sh` 已退役（旧 `runtime-libs`/桥接物化链已移除）
 - `app_process_manager_tests.sh`、`device_tests.ps1`
 - `runtime_completion_tests.sh`、`coverage_matrix_tests.sh`
 

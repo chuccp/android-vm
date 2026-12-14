@@ -805,6 +805,7 @@ std::atomic<uint64_t> g_app_mode_session_epoch{1};
 std::recursive_mutex g_app_mode_cache_mutex;
 
 void ResetAppModeDeviceContext() {
+  std::lock_guard<std::recursive_mutex> cache_lock(g_app_mode_cache_mutex);
   g_app_mode_session_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -1247,17 +1248,33 @@ VObject* AppModePackageInfo(VMState& state) {
     return cached;
   }
   VClass* klass = nullptr;
-  for (int attempt = 0; attempt < 3 && klass == nullptr; ++attempt) {
+  for (int attempt = 0; attempt < 8 && klass == nullptr; ++attempt) {
     klass = state.linker->FindClass("Landroid/content/pm/PackageInfo;");
     if (klass == nullptr) std::this_thread::yield();
   }
-  if (klass == nullptr) return nullptr;
+  if (klass == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmPm",
+                        "AppModePackageInfo class lookup failed pkg=%s epoch=%llu",
+                        name.c_str(),
+                        static_cast<unsigned long long>(epoch));
+#endif
+    return nullptr;
+  }
   VObject* info = nullptr;
-  for (int attempt = 0; attempt < 2 && info == nullptr; ++attempt) {
+  for (int attempt = 0; attempt < 4 && info == nullptr; ++attempt) {
     info = state.linker->AllocObject(klass);
     if (info == nullptr) std::this_thread::yield();
   }
-  if (info == nullptr) return nullptr;
+  if (info == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmPm",
+                        "AppModePackageInfo alloc failed pkg=%s epoch=%llu",
+                        name.c_str(),
+                        static_cast<unsigned long long>(epoch));
+#endif
+    return nullptr;
+  }
   if (klass->object_size > sizeof(ObjHeader)) {
     std::memset(info->field_data(), 0, klass->object_size - sizeof(ObjHeader));
   }
@@ -1298,17 +1315,33 @@ VObject* AppModeApplicationInfo(VMState& state) {
     return cached;
   }
   VClass* klass = nullptr;
-  for (int attempt = 0; attempt < 3 && klass == nullptr; ++attempt) {
+  for (int attempt = 0; attempt < 8 && klass == nullptr; ++attempt) {
     klass = state.linker->FindClass("Landroid/content/pm/ApplicationInfo;");
     if (klass == nullptr) std::this_thread::yield();
   }
-  if (klass == nullptr) return nullptr;
+  if (klass == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmPm",
+                        "AppModeApplicationInfo class lookup failed pkg=%s epoch=%llu",
+                        name.c_str(),
+                        static_cast<unsigned long long>(epoch));
+#endif
+    return nullptr;
+  }
   VObject* info = nullptr;
-  for (int attempt = 0; attempt < 2 && info == nullptr; ++attempt) {
+  for (int attempt = 0; attempt < 4 && info == nullptr; ++attempt) {
     info = state.linker->AllocObject(klass);
     if (info == nullptr) std::this_thread::yield();
   }
-  if (info == nullptr) return nullptr;
+  if (info == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmPm",
+                        "AppModeApplicationInfo alloc failed pkg=%s epoch=%llu",
+                        name.c_str(),
+                        static_cast<unsigned long long>(epoch));
+#endif
+    return nullptr;
+  }
   if (klass->object_size > sizeof(ObjHeader)) {
     std::memset(info->field_data(), 0, klass->object_size - sizeof(ObjHeader));
   }

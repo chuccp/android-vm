@@ -6,6 +6,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 
 import com.dexvm.host.scene.GuestSceneView;
+import com.dexvm.host.scene.GuestSurfaceHostView;
 import com.dexvm.host.scene.model.SceneFrame;
 import com.dexvm.host.scene.model.SceneNode;
 import com.dexvm.host.scene.model.SceneSemantics;
@@ -144,6 +145,12 @@ final class SceneUiQuery {
                     .put("visibility", hostView.getVisibility())
                     .put("window_x", location[0])
                     .put("window_y", location[1]));
+            if (hostView instanceof GuestSurfaceHostView) {
+                GuestSurfaceHostView surface = (GuestSurfaceHostView) hostView;
+                value.getJSONObject("host_view")
+                        .put("surface_touch_down", surface.touchDownCount())
+                        .put("surface_touch_up", surface.touchUpCount());
+            }
         }
         applyHostViewSemantics(node, value);
         return value;

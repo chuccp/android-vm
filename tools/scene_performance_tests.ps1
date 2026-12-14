@@ -172,10 +172,14 @@ try {
     })
     if ($overBudget.Count -gt 0) {
         $first = $overBudget[0]
+        $detail = ($overBudget | Select-Object -First 5 | ForEach-Object {
+            "rev={0} dec={1} store={2} upd={3}" -f
+                $_.revision, $_.decodeUs, $_.storeUs, $_.updateUs
+        }) -join "; "
         throw ("Steady frame over budget: revision={0} totalUs={1} budgetUs={2}" -f
             $first.revision,
             ($first.decodeUs + $first.storeUs + $first.updateUs),
-            $FrameBudgetUs)
+            $FrameBudgetUs) + " [$detail]"
     }
     $maxSteadyUs = ($steady | ForEach-Object {
         $_.decodeUs + $_.storeUs + $_.updateUs

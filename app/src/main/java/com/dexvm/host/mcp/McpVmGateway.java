@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.view.PixelCopy;
 import android.graphics.Rect;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -14,6 +15,8 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
 import com.dexvm.host.HostApplication;
 import com.dexvm.host.NativeBridge;
 import com.dexvm.host.catalog.ApkCatalog;
@@ -154,6 +157,10 @@ final class McpVmGateway {
 
     static JSONObject findUi(JSONObject args) throws Exception {
         return call(activity -> findUiOnMain(activity, args));
+    }
+
+    static JSONObject accessibilityAction(JSONObject args) throws Exception {
+        return call(activity -> accessibilityActionOnMain(activity, args));
     }
 
     static JSONObject launch(String packageOrName) throws Exception {
@@ -586,6 +593,78 @@ final class McpVmGateway {
                 .put("match_count", matches.size())
                 .put("returned_count", results.length())
                 .put("nodes", results);
+    }
+
+    private static JSONObject accessibilityActionOnMain(
+            GuestSessionGateway activity, JSONObject args) throws Exception {
+        GuestSceneView scene = activity.mcpSceneView();
+        if (scene == null || !scene.hasScene()) {
+            throw new IllegalStateException("guest UI is not ready");
+        }
+        List<SceneNode> nodes = scene.snapshotNodes();
+        List<SceneNode> matches = SceneUiQuery.matchingNodes(nodes, args, scene);
+        int index = Math.max(0, args.optInt("index", 0));
+        if (index >= matches.size()) {
+            throw new IllegalArgumentException(
+                    "UI node not found (matches=" + matches.size() + ")");
+        }
+        SceneNode target = matches.get(index);
+        String actionName = args.optString("action", "click");
+        int actionId;
+        Bundle arguments = new Bundle();
+        switch (actionName) {
+            case "click":
+                actionId = AccessibilityNodeInfo.ACTION_CLICK;
+                break;
+            case "long_click":
+                actionId = AccessibilityNodeInfo.ACTION_LONG_CLICK;
+                break;
+            case "focus":
+                actionId = AccessibilityNodeInfo.ACTION_FOCUS;
+                break;
+            case "clear_focus":
+                actionId = AccessibilityNodeInfo.ACTION_CLEAR_FOCUS;
+                break;
+            case "accessibility_focus":
+                actionId = AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS;
+                break;
+            case "clear_accessibility_focus":
+                actionId = AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS;
+                break;
+            case "set_progress": {
+                actionId = AccessibilityNodeInfo.AccessibilityAction
+                        .ACTION_SET_PROGRESS.getId();
+                double value = args.optDouble("value", Double.NaN);
+                if (Double.isNaN(value)) {
+                    throw new IllegalArgumentException(
+                            "set_progress requires a numeric value");
+                }
+                arguments.putFloat(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE,
+                        (float) value);
+                break;
+            }
+            case "set_text":
+                actionId = AccessibilityNodeInfo.ACTION_SET_TEXT;
+                arguments.putCharSequence(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        args.optString("input_text", ""));
+                break;
+            default:
+                throw new IllegalArgumentException(
+                        "unsupported accessibility action: " + actionName);
+        }
+        AccessibilityNodeProvider provider = scene.getAccessibilityNodeProvider();
+        int virtualId = scene.accessibilityVirtualId(target.objectId());
+        boolean accepted = provider != null && virtualId != View.NO_ID
+                && provider.performAction(virtualId, actionId, arguments);
+        return new JSONObject()
+                .put("object_id", target.objectId())
+                .put("text", target.text())
+                .put("content_description", target.contentDescription())
+                .put("virtual_id", virtualId)
+                .put("action", actionName)
+                .put("accepted", accepted);
     }
 
     private static void dispatchTap(GuestSessionGateway activity, int x, int y, long duration,

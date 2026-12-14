@@ -124,6 +124,23 @@ final class McpToolCatalog {
                         .put("contains", booleanProperty("Use substring matching"))
                         .put("index", integerProperty("Match index", 0, Integer.MAX_VALUE)),
                 new JSONArray()));
+        tools.put(tool("accessibility_action",
+                "Invoke a Scene AccessibilityNodeProvider action on a guest node.",
+                new JSONObject()
+                        .put("object_id", integerProperty("Guest object id", 0, Integer.MAX_VALUE))
+                        .put("text", stringProperty("Visible text"))
+                        .put("content_description", stringProperty("Content description"))
+                        .put("contains", booleanProperty("Use substring matching"))
+                        .put("index", integerProperty("Match index", 0, Integer.MAX_VALUE))
+                        .put("action", new JSONObject().put("type", "string")
+                                .put("enum", new JSONArray()
+                                        .put("click").put("long_click").put("focus")
+                                        .put("clear_focus").put("accessibility_focus")
+                                        .put("clear_accessibility_focus")
+                                        .put("set_progress").put("set_text")))
+                        .put("value", new JSONObject().put("type", "number"))
+                        .put("input_text", stringProperty("Text for set_text")),
+                new JSONArray()));
         tools.put(tool("screenshot",
                 "Capture the guest display as a PNG MCP image.",
                 new JSONObject().put("scale", new JSONObject().put("type", "number")

@@ -100,6 +100,7 @@ public class MainActivity extends Activity {
     private volatile boolean destroyed = false;
     private final Map<String, GuestAppTask> guestTasks = new LinkedHashMap<>();
     volatile GuestAppTask activeTask;
+    private GuestAppTask pendingTask;
     private final Runnable catalogChangeListener = () ->
             handler.post(() -> {
                 if (!destroyed && hostShell != null) refreshApps();
@@ -408,6 +409,20 @@ public class MainActivity extends Activity {
             task = new GuestAppTask(app);
             guestTasks.put(key, task);
         }
+        if (activeTask != null && activeTask != task
+                && (running || activeTask.hasLiveProcess()
+                    || "starting".equals(activeTask.state)
+                    || "stopping".equals(activeTask.state))) {
+            // The guest runtime has one main session. A second open request
+            // while a session is starting/running must stop the old process
+            // and activate the new app only after the old guest main has
+            // unwound (otherwise RunGuestMain is re-entered without a task
+            // and the scheduler's wait path aborts).
+            pendingTask = task;
+            activeTask.state = "stopping";
+            requestSessionExit();
+            return;
+        }
         activateGuestTask(task);
     }
 
@@ -548,7 +563,10 @@ public class MainActivity extends Activity {
     private void finishGuestTask(GuestAppTask task, int processId, String result) {
         task.state = result != null && result.startsWith("OK") ? "stopped" : "failed";
         task.report = result == null ? "" : result;
-        if (!destroyed && activeTask == task) finishRun(task.entry.label, result);
+        boolean wasActive = activeTask == task;
+        GuestAppTask next = wasActive ? pendingTask : null;
+        if (wasActive) pendingTask = null;
+        if (!destroyed && wasActive) finishRun(task.entry.label, result);
         if (processId > 0) {
             try {
                 NativeBridge.nativeReleaseAppProcess(processId);
@@ -558,6 +576,10 @@ public class MainActivity extends Activity {
         task.processId = 0;
         guestTasks.remove(task.apkPath(), task);
         if (!destroyed) refreshApps();
+        if (!destroyed && wasActive && next != null) {
+            activeTask = null;
+            activateGuestTask(next);
+        }
     }
 
     private void finishRun(String label, String result) {

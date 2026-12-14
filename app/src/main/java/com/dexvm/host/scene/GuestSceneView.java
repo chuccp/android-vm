@@ -124,6 +124,12 @@ public final class GuestSceneView extends FrameLayout {
                 overlay, viewport, hostViews, surfaces, editor, diagnostics);
         inputRouter = new InputRouter(this, store, geometry, hitTester, overlay,
                 viewport, editor, surfaces, hostViews, diagnostics);
+        editor.setFocusInvalidator(new EditorController.FocusInvalidator() {
+            @Override
+            public void clearFocus(int objectId) {
+                inputRouter.semanticFocus(objectId, false);
+            }
+        });
         editor.setImeListener(new EditorController.ImeListener() {
             @Override
             public void onTextChanged(int objectId, String text,
@@ -361,6 +367,10 @@ public final class GuestSceneView extends FrameLayout {
 
     public int accessibilityQueryCount() {
         return accessibility.queryCount() + anchorAccessibility.queryCount();
+    }
+
+    public int accessibilityVirtualId(int objectId) {
+        return accessibility.virtualIdForObject(objectId);
     }
 
     public int renderBandCount() {

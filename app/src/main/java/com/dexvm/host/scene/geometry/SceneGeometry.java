@@ -61,8 +61,12 @@ public final class SceneGeometry {
         ensureCache();
         float[] cached = originCache.get(node.objectId);
         if (cached != null) return new float[] {cached[0], cached[1]};
-        float x = node.bounds[0];
-        float y = node.bounds[1];
+        // Node bounds describe the laid-out box; matrix[2]/[5] carry the
+        // guest's View.translationX/Y. The host must include that translation
+        // in placement so animated/moved nodes (and their children) land where
+        // the direct-line Android View would be.
+        float x = node.bounds[0] + node.matrix[2];
+        float y = node.bounds[1] + node.matrix[5];
         SceneNode parent = node.parentId == -1 ? null : store.node(node.parentId);
         if (parent != null) {
             float[] parentOrigin = absoluteOrigin(parent);

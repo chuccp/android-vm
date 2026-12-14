@@ -14,6 +14,11 @@ if (-not (Test-Path -LiteralPath $adb)) {
 $url = "http://127.0.0.1:$Port/mcp"
 $nextId = 1
 
+function ImeShown {
+    $ime = & $adb -s $Serial shell dumpsys input_method 2>$null
+    return [bool]($ime -match "mInputShown=true")
+}
+
 function Mcp([string]$Name, [hashtable]$Arguments = @{}) {
     $request = @{
         jsonrpc = "2.0"
@@ -141,5 +146,24 @@ $motionLogs = Mcp "read_logs" @{ lines = 500; filter = "session generic-motion" 
 if ($motionLogs.text -notmatch "session generic-motion") {
     throw "generic motion did not reach Guest"
 }
+
+# A stale focused editable must not make the IME pop up on navigation. The
+# user can dismiss the IME, open the drawer/menu, and switch sections without
+# the keyboard returning; switching away also clears the guest focus.
+& $adb -s $Serial shell input keyevent 4 | Out-Null
+Start-Sleep -Milliseconds 500
+if (ImeShown) { throw "IME did not hide after BACK" }
+OpenDrawer
+if (ImeShown) { throw "IME re-appeared after opening the navigation drawer" }
+NavigateTo "Basics"
+Start-Sleep -Milliseconds 400
+$finalDump = Mcp "dump_ui" @{ format = "json"; include_invisible = $true }
+$stillFocused = @($finalDump.nodes | Where-Object {
+    $_.semantic_role -eq "TEXT_EDITABLE" -and $_.focused -eq $true
+})
+if ($stillFocused.Count -gt 0) {
+    throw "Hidden editable kept guest focus after section change"
+}
+if (ImeShown) { throw "IME re-appeared after section change" }
 
 Write-Output "SCENE RUNTIME TESTS PASS"

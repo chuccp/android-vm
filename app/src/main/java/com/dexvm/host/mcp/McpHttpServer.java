@@ -351,6 +351,9 @@ final class McpHttpServer {
         }
         if ("find_ui".equals(name)) return jsonTool(McpVmGateway.findUi(args));
         if ("tap_ui".equals(name)) return jsonTool(McpVmGateway.tapUi(args));
+        if ("accessibility_action".equals(name)) {
+            return jsonTool(McpVmGateway.accessibilityAction(args));
+        }
         if ("screenshot".equals(name)) return screenshot(args);
         if ("read_logs".equals(name)) return jsonTool(logcat(args));
         if ("get_properties".equals(name)) return jsonTool(getProps(args));

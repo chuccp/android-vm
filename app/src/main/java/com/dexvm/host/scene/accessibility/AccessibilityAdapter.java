@@ -136,6 +136,13 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
         return queryCount;
     }
 
+    /** Stable virtual node id for the current Scene object, if any. */
+    public int virtualIdForObject(int objectId) {
+        SceneNode node = sceneView.node(objectId);
+        if (node == null) return View.NO_ID;
+        return virtualId(node.objectId, node.generation);
+    }
+
     @Override
     public AccessibilityNodeInfo findFocus(int focus) {
         SceneFrame frame = sceneView.sceneFrame();
