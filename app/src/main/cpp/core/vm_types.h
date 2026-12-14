@@ -156,7 +156,8 @@ struct VClass : ObjHeader {
   VMethod* FindInterfaceImpl(VMethod* interface_method) const;
   // 虚调用派发缓存（ART vtable/IMT 等价最小面）：resolved method -> 实现。
   // 首次调用走 FindInterfaceImpl 线性签名查找，之后 O(1)/小表线性命中；
-  // 单载体协作调度下无锁（与 DexCache 同口径）。上限 64 项，满则清空重建。
+  // 多 Carrier 并发访问，interpreter.cc 按类地址条带加锁。上限 64 项，
+  // 满则清空重建。
   std::vector<std::pair<const VMethod*, VMethod*>> dispatch_cache;
   bool IsAssignableFrom(VClass* other) const;  // this <- other 可赋值
 };

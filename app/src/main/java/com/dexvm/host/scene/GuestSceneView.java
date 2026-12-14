@@ -307,6 +307,13 @@ public final class GuestSceneView extends FrameLayout {
         return store.nodes();
     }
 
+    /** Actual bound host view for a Host View or Surface/Media/WebView node. */
+    public View hostViewForNode(int objectId) {
+        View view = hostViews.viewFor(objectId);
+        if (view != null) return view;
+        return surfaces.viewFor(objectId);
+    }
+
     public boolean isVisible(SceneNode node) {
         return geometry.isEffectivelyVisible(node);
     }

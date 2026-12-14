@@ -146,8 +146,11 @@ public final class GuestSurfaceHostView extends FrameLayout {
         float scaleY = (float) Math.hypot(node.matrix[1], node.matrix[4]);
         if (getScaleX() != scaleX) setScaleX(scaleX);
         if (getScaleY() != scaleY) setScaleY(scaleY);
-        if (getTranslationX() != node.matrix[2]) setTranslationX(node.matrix[2]);
-        if (getTranslationY() != node.matrix[5]) setTranslationY(node.matrix[5]);
+        // Position/placement is owned by SurfaceController.setX/Y from Scene
+        // geometry. Do not overwrite translation from node.matrix here: that
+        // overwrote the resolved origin with the node-local matrix translation
+        // (usually zero), pinning VideoView/WebView/Surface at the window's
+        // top-left after drawer navigation and scroll.
         float z = Math.max(0f, node.elevation + node.zOrder);
         if (getZ() != z) setZ(z);
         if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {

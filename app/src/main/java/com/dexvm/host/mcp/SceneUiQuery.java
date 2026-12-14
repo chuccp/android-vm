@@ -129,6 +129,22 @@ final class SceneUiQuery {
                 .put("scroll", scrollJson(node))
                 .put("drawer", drawerJson(node))
                 .put("children", children);
+        View hostView = scene.hostViewForNode(node.objectId());
+        if (hostView != null) {
+            int[] location = new int[2];
+            hostView.getLocationInWindow(location);
+            value.put("host_view", new JSONObject()
+                    .put("class", hostView.getClass().getName())
+                    .put("x", hostView.getX())
+                    .put("y", hostView.getY())
+                    .put("width", hostView.getWidth())
+                    .put("height", hostView.getHeight())
+                    .put("translation_x", hostView.getTranslationX())
+                    .put("translation_y", hostView.getTranslationY())
+                    .put("visibility", hostView.getVisibility())
+                    .put("window_x", location[0])
+                    .put("window_y", location[1]));
+        }
         applyHostViewSemantics(node, value);
         return value;
     }

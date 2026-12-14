@@ -19,7 +19,9 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -967,6 +969,20 @@ std::atomic<VMethod*> g_current_method{nullptr};
 // 解引用 VMethod*（修复会话失败拆栈时采样线程踩释放内存的 SIGSEGV）。
 std::shared_mutex g_profile_gate;
 
+// Virtual/interface dispatch cache is per receiver VClass. The original
+// "single-carrier cooperative" assumption no longer holds: the GMP scheduler
+// can run different guest threads on multiple Carriers concurrently. A plain
+// std::vector mutated/read by several carriers is a data race that corrupts
+// the native heap (Scudo chunk-header aborts during target startup). Stripe
+// the lock by class address so unrelated receiver classes rarely contend.
+constexpr size_t kDispatchCacheStripes = 64;
+std::mutex g_dispatch_cache_locks[kDispatchCacheStripes];
+
+std::mutex& DispatchCacheLock(const VClass* klass) {
+  uintptr_t bits = reinterpret_cast<uintptr_t>(klass);
+  return g_dispatch_cache_locks[(bits >> 4) % kDispatchCacheStripes];
+}
+
 struct MethodProfileGuard {
   VMethod* prev = nullptr;
   bool active = false;
@@ -1036,10 +1052,13 @@ bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
       {
         VClass* rk = receiver->klass;
         target = nullptr;  // 缓存未命中必须走 FindInterfaceImpl（不能回落 resolved）
-        for (const auto& kv : rk->dispatch_cache) {
-          if (kv.first == resolved) {
-            target = kv.second;
-            break;
+        {
+          std::lock_guard<std::mutex> guard(DispatchCacheLock(rk));
+          for (const auto& kv : rk->dispatch_cache) {
+            if (kv.first == resolved) {
+              target = kv.second;
+              break;
+            }
           }
         }
         if (target == nullptr) {
@@ -1064,8 +1083,21 @@ bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
             // 如 List <- Collection.isEmpty；见 FindImplDeep 注释）
             if (VMethod* impl = FindImplDeep(rk, *resolved)) target = impl;
           }
-          if (rk->dispatch_cache.size() >= 64) rk->dispatch_cache.clear();
-          rk->dispatch_cache.emplace_back(resolved, target);
+          {
+            std::lock_guard<std::mutex> guard(DispatchCacheLock(rk));
+            bool cached = false;
+            for (const auto& kv : rk->dispatch_cache) {
+              if (kv.first == resolved) {
+                target = kv.second;
+                cached = true;
+                break;
+              }
+            }
+            if (!cached) {
+              if (rk->dispatch_cache.size() >= 64) rk->dispatch_cache.clear();
+              rk->dispatch_cache.emplace_back(resolved, target);
+            }
+          }
         }
       }
       break;
