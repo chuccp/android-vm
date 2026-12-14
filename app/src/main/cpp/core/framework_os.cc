@@ -13,6 +13,15 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#else
+// Host-side fallback for android.util.Log priority constants used by the
+// app-mode guest runtime. __android_log_print itself is already guarded out.
+constexpr int ANDROID_LOG_VERBOSE = 2;
+constexpr int ANDROID_LOG_DEBUG = 3;
+constexpr int ANDROID_LOG_INFO = 4;
+constexpr int ANDROID_LOG_WARN = 5;
+constexpr int ANDROID_LOG_ERROR = 6;
+constexpr int ANDROID_LOG_FATAL = 7;
 #endif
 
 #include <dirent.h>

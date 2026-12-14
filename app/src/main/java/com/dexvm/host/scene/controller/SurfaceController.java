@@ -185,18 +185,23 @@ public final class SurfaceController {
         float[] origin = geometry.absoluteOrigin(node);
         if (view.getX() != origin[0]) view.setX(origin[0]);
         if (view.getY() != origin[1]) view.setY(origin[1]);
-        view.setPivotX(0f);
-        view.setPivotY(0f);
-        view.setScaleX(geometry.scaleX(node));
-        view.setScaleY(geometry.scaleY(node));
-        view.setRotation(geometry.rotationDegrees(node));
+        if (view.getPivotX() != 0f) view.setPivotX(0f);
+        if (view.getPivotY() != 0f) view.setPivotY(0f);
+        final float scaleX = geometry.scaleX(node);
+        final float scaleY = geometry.scaleY(node);
+        final float rotation = geometry.rotationDegrees(node);
+        if (view.getScaleX() != scaleX) view.setScaleX(scaleX);
+        if (view.getScaleY() != scaleY) view.setScaleY(scaleY);
+        if (view.getRotation() != rotation) view.setRotation(rotation);
         if (view instanceof GuestSurfaceHostView) {
             ((GuestSurfaceHostView) view).applyNode(node);
             ((GuestSurfaceHostView) view).applyEffectiveAlpha(
                     node, geometry.effectiveAlpha(node));
         }
         if (!geometry.isEffectivelyVisible(node)) {
-            view.setVisibility(View.INVISIBLE);
+            if (view.getVisibility() != View.INVISIBLE) {
+                view.setVisibility(View.INVISIBLE);
+            }
         }
         Rect clip = clips.combinedClip(node);
         if (clip != null) {
@@ -208,9 +213,14 @@ public final class SurfaceController {
             if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
                 local.intersect(0, 0, width, height);
             }
-            view.setClipBounds(local);
+            if (!local.equals(view.getClipBounds())) {
+                view.setClipBounds(local);
+            }
         } else if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
-            view.setClipBounds(new Rect(0, 0, width, height));
+            Rect local = new Rect(0, 0, width, height);
+            if (!local.equals(view.getClipBounds())) {
+                view.setClipBounds(local);
+            }
         } else if (view.getClipBounds() != null) {
             view.setClipBounds(null);
         }

@@ -210,6 +210,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 - `coroutine_tests.sh`、`thread_wait_tests.sh`：调度与并发。
 - `lifecycle_tests.sh`、`render_tests.sh`、`scene_protocol_tests.sh`：生命周期与 UI。
 - `scene_runtime_tests.sh`：SCN1 v10 Java 编解码、模型与 SceneStore 自测。
+- `scene_runtime_tests.ps1`、`scene_accessibility_tests.ps1`、`scene_overscroll_test.ps1`、`scene_picker_tests.ps1`、`scene_performance_tests.ps1`：Scene 设备端运行态、无障碍、滚动权威、选择器输入与性能验收（需要 PowerShell）。
 - `mcp_http_tests.ps1`：MCP 安装、启动、UI 查询与截图链路。
 - `architecture_boundaries.sh`：模块 include 边界检查，运行环境需要 `rg`。
 

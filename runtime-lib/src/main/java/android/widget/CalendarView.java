@@ -55,4 +55,27 @@ public class CalendarView extends FrameLayout {
         mDate = date;
         mDateDays = (int) (date / 86400000L);
     }
+
+    /** Host calendar field feedback: year, zero-based month, day of month. */
+    public void onHostFieldsChanged(int year, int monthOfYear, int dayOfMonth) {
+        mDateDays = daysFromCivil(year, monthOfYear, dayOfMonth);
+        mDate = (long) mDateDays * 86400000L;
+        if (mOnDateChangeListener != null) {
+            mOnDateChangeListener.onSelectedDayChange(
+                    this, year, monthOfYear, dayOfMonth);
+        }
+        invalidate();
+    }
+
+    /** Gregorian days since 1970-01-01, matching mDateDays' UTC convention. */
+    private static int daysFromCivil(int year, int monthIndex, int day) {
+        int y = year;
+        int m = monthIndex + 1;
+        y -= m <= 2 ? 1 : 0;
+        final int era = (y >= 0 ? y : y - 399) / 400;
+        final int yoe = y - era * 400;
+        final int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+        final int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe - 719468;
+    }
 }

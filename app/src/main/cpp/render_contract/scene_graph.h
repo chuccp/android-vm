@@ -122,6 +122,7 @@ enum class ScenePlatformWidget : uint32_t {
   kVideoView = 21,
   kTextureView = 22,
   kSurfaceView = 23,
+  kTimePicker = 24,
 };
 
 enum class ScenePropertyType : uint8_t {

@@ -148,6 +148,7 @@ public final class SceneSemantics {
     public static final int PLATFORM_WIDGET_VIDEO_VIEW = 21;
     public static final int PLATFORM_WIDGET_TEXTURE_VIEW = 22;
     public static final int PLATFORM_WIDGET_SURFACE_VIEW = 23;
+    public static final int PLATFORM_WIDGET_TIME_PICKER = 24;
 
     public static final int MAX_LAYERS = 32;
     public static final int MAX_NODES = 200_000;

@@ -47,11 +47,23 @@ function OpenDrawer {
     Start-Sleep -Milliseconds 550
 }
 
-function NavigateTo([string]$Label) {
-    OpenDrawer
+function FindMenuRow([string]$Label) {
     $found = Mcp "find_ui" @{ text = $Label; contains = $true; limit = 20 }
-    $row = @($found.nodes | Where-Object { $_.clickable -eq $true }) |
+    return @($found.nodes | Where-Object { $_.clickable -eq $true }) |
         Select-Object -First 1
+}
+
+function NavigateTo([string]$Label) {
+    $row = FindMenuRow $Label
+    if ($null -eq $row) {
+        for ($attempt = 0; $attempt -lt 2 -and $null -eq $row; $attempt++) {
+            OpenDrawer
+            for ($wait = 0; $wait -lt 15 -and $null -eq $row; $wait++) {
+                $row = FindMenuRow $Label
+                if ($null -eq $row) { Start-Sleep -Milliseconds 100 }
+            }
+        }
+    }
     if ($null -eq $row) { throw "Scene drawer row was not found: $Label" }
     Mcp "tap_ui" @{ object_id = $row.object_id; index = 0 } | Out-Null
     Start-Sleep -Milliseconds 800

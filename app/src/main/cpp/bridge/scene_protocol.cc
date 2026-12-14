@@ -340,6 +340,7 @@ render::ScenePlatformWidget PlatformWidgetForView(const ViewNode& node) {
   if (ClassNameEndsWith(node, "RatingBar")) return Widget::kRatingBar;
   if (ClassNameEndsWith(node, "DatePicker")) return Widget::kDatePicker;
   if (ClassNameEndsWith(node, "CalendarView")) return Widget::kCalendarView;
+  if (ClassNameEndsWith(node, "TimePicker")) return Widget::kTimePicker;
   if (ClassNameEndsWith(node, "NumberPicker")) return Widget::kNumberPicker;
   if (ClassNameEndsWith(node, "Toolbar")) return Widget::kToolbar;
   if (ClassNameEndsWith(node, "ImageView")) return Widget::kImageView;
@@ -652,6 +653,18 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   node.progress_max = IntProp(view, kPropProgressMax, 0);
   node.rating = FloatProp(view, kPropRating, 0.0f);
   node.num_stars = IntProp(view, kPropNumStars, 0);
+  // SCN1 v10 has no dedicated date/time node fields. The generic control-state
+  // slot carries picker values for the host RangeAdapter:
+  //   DatePicker -> yyyymmdd (month is the 0-based DatePicker month)
+  //   TimePicker -> minutes since midnight + 1 (0 means "not provided")
+  if (const PropValue* date = FindProp(view, kPropDate);
+      date != nullptr && date->type == PropType::kRect) {
+    node.progress = date->rect[0] * 10000 + date->rect[1] * 100 + date->rect[2];
+  }
+  if (const PropValue* time = FindProp(view, kPropTime);
+      time != nullptr && time->type == PropType::kPoint) {
+    node.progress = time->rect[0] * 60 + time->rect[1] + 1;
+  }
   // Toolbar 副标题：直装标题下方还有一行小字（当前 section 名），此前整行缺失。
   if (const PropValue* subtitle = FindProp(view, kPropSubtitle)) {
     node.subtitle = subtitle->s;
@@ -962,7 +975,11 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       const bool horizontal = ClassNameContains(*view, "Horizontal");
       node.scroll_axis = horizontal ? SceneScrollAxis::kHorizontal
                                     : SceneScrollAxis::kVertical;
-      node.viewport_owner = SceneViewportOwner::kGuestView;
+      // Plugin-backed content owns its internal scrolling and reports its
+      // state through Scene; guest ScrollViews use the host viewport path.
+      node.viewport_owner = node.render_path == SceneRenderPath::kPlugin
+          ? SceneViewportOwner::kHostPlugin
+          : SceneViewportOwner::kGuestView;
       node.scroll_state = SceneScrollState::kIdle;
       node.scroll_viewport[0] = std::max(0, node.bounds[2] - node.bounds[0]);
       node.scroll_viewport[1] = std::max(0, node.bounds[3] - node.bounds[1]);

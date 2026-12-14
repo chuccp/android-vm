@@ -128,38 +128,48 @@ public final class GuestSurfaceHostView extends FrameLayout {
             // A TextureView only receives a SurfaceTexture while its host is
             // visible. Keep the shell attached for registration, but make the
             // texture fully transparent until Guest actually activates EGL.
-            setVisibility(VISIBLE);
-            setAlpha(visible ? Math.max(0.01f, node.alpha) : 0.01f);
-            content.setAlpha(node.surfaceExternalActive ? 1f : 0f);
-            content.setVisibility(VISIBLE);
+            if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
+            float shellAlpha = visible ? Math.max(0.01f, node.alpha) : 0.01f;
+            if (getAlpha() != shellAlpha) setAlpha(shellAlpha);
+            float contentAlpha = node.surfaceExternalActive ? 1f : 0f;
+            if (content.getAlpha() != contentAlpha) content.setAlpha(contentAlpha);
+            if (content.getVisibility() != VISIBLE) content.setVisibility(VISIBLE);
         } else {
-            setAlpha(node.alpha);
-            setVisibility(visible && presentationReady ? VISIBLE : INVISIBLE);
+            if (getAlpha() != node.alpha) setAlpha(node.alpha);
+            int visibility = visible && presentationReady ? VISIBLE : INVISIBLE;
+            if (getVisibility() != visibility) setVisibility(visibility);
         }
-        setRotation((float) Math.toDegrees(
-                Math.atan2(node.matrix[3], node.matrix[0])));
-        setScaleX((float) Math.hypot(node.matrix[0], node.matrix[3]));
-        setScaleY((float) Math.hypot(node.matrix[1], node.matrix[4]));
-        setTranslationX(node.matrix[2]);
-        setTranslationY(node.matrix[5]);
-        setZ(Math.max(0f, node.elevation + node.zOrder));
+        float rotation = (float) Math.toDegrees(
+                Math.atan2(node.matrix[3], node.matrix[0]));
+        if (getRotation() != rotation) setRotation(rotation);
+        float scaleX = (float) Math.hypot(node.matrix[0], node.matrix[3]);
+        float scaleY = (float) Math.hypot(node.matrix[1], node.matrix[4]);
+        if (getScaleX() != scaleX) setScaleX(scaleX);
+        if (getScaleY() != scaleY) setScaleY(scaleY);
+        if (getTranslationX() != node.matrix[2]) setTranslationX(node.matrix[2]);
+        if (getTranslationY() != node.matrix[5]) setTranslationY(node.matrix[5]);
+        float z = Math.max(0f, node.elevation + node.zOrder);
+        if (getZ() != z) setZ(z);
         if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
-            setClipBounds(new Rect(0, 0,
+            Rect local = new Rect(0, 0,
                     Math.max(0, node.bounds[2] - node.bounds[0]),
-                    Math.max(0, node.bounds[3] - node.bounds[1])));
-        } else {
+                    Math.max(0, node.bounds[3] - node.bounds[1]));
+            if (!local.equals(getClipBounds())) setClipBounds(local);
+        } else if (getClipBounds() != null) {
             setClipBounds(null);
         }
     }
 
     /** Applies ancestor-aware alpha to plugin content after applyNode. */
     public void applyEffectiveAlpha(SceneNode node, float effectiveAlpha) {
+        float alpha;
         if (content instanceof TextureView) {
-            setAlpha(node.surfaceExternalActive
-                    ? Math.max(0.01f, effectiveAlpha) : 0.01f);
+            alpha = node.surfaceExternalActive
+                    ? Math.max(0.01f, effectiveAlpha) : 0.01f;
         } else {
-            setAlpha(effectiveAlpha);
+            alpha = effectiveAlpha;
         }
+        if (getAlpha() != alpha) setAlpha(alpha);
     }
 
     public static boolean usesPlatformContent(SceneNode node) {

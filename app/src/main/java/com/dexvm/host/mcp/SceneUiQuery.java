@@ -87,6 +87,8 @@ final class SceneUiQuery {
                 .put("visual_traits", node.visualTraits())
                 .put("platform_widget", node.platformWidget())
                 .put("node_generation", node.generation())
+                .put("progress", node.progress)
+                .put("progress_max", node.progressMax)
                 .put("alpha", node.alpha())
                 .put("matrix", new JSONArray()
                         .put(node.matrix()[0]).put(node.matrix()[1]).put(node.matrix()[2])

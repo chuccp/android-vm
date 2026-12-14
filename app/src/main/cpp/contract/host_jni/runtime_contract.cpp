@@ -4489,6 +4489,17 @@ void SyncHostViewId(VObject* view, int32_t id) {
 }
 
 std::string ResolveHostXmlViewTag(const std::string& tag) {
+  // XML inflation resolves the same custom View tags repeatedly (for every
+  // section and every app launch). Host class loading must stay off the guest
+  // carrier thread, so cache successful descriptors to avoid repeated worker
+  // round trips and Class.forName scans.
+  static std::mutex cache_mutex;
+  static std::unordered_map<std::string, std::string> cache;
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto cached = cache.find(tag);
+    if (cached != cache.end()) return cached->second;
+  }
   std::string descriptor;
   std::string error;
   if (!HostResolveViewTagDescriptor(tag, &descriptor, &error)) {
@@ -4498,6 +4509,10 @@ std::string ResolveHostXmlViewTag(const std::string& tag) {
                         tag.c_str(), error.c_str());
 #endif
     return "";
+  }
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cache.emplace(tag, descriptor);
   }
   return descriptor;
 }

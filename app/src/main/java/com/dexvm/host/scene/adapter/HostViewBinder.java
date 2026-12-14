@@ -261,11 +261,14 @@ public final class HostViewBinder {
         }
         if (view.getX() != positionX) view.setX(positionX);
         if (view.getY() != positionY) view.setY(positionY);
-        view.setPivotX(0f);
-        view.setPivotY(0f);
-        view.setScaleX(geometry.scaleX(node));
-        view.setScaleY(geometry.scaleY(node));
-        view.setRotation(geometry.rotationDegrees(node));
+        if (view.getPivotX() != 0f) view.setPivotX(0f);
+        if (view.getPivotY() != 0f) view.setPivotY(0f);
+        final float scaleX = geometry.scaleX(node);
+        final float scaleY = geometry.scaleY(node);
+        final float rotation = geometry.rotationDegrees(node);
+        if (view.getScaleX() != scaleX) view.setScaleX(scaleX);
+        if (view.getScaleY() != scaleY) view.setScaleY(scaleY);
+        if (view.getRotation() != rotation) view.setRotation(rotation);
 
         Rect clip = clipResolver.combinedClip(node);
         int drawerEdge = clipResolver.drawerClipEdge(node);

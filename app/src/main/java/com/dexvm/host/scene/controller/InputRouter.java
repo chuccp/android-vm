@@ -2,6 +2,7 @@ package com.dexvm.host.scene.controller;
 
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Matrix;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
@@ -65,6 +66,7 @@ public final class InputRouter {
     private boolean hostRangeIsRating;
     private int hostRangeLastProgress = Integer.MIN_VALUE;
     private int hostRangeLastMilliRating = Integer.MIN_VALUE;
+    private int hostPickerObjectId;
     private int gestureId;
     private int sequenceId;
     private long downTime;
@@ -124,6 +126,7 @@ public final class InputRouter {
         hostRangeIsRating = false;
         hostRangeLastProgress = Integer.MIN_VALUE;
         hostRangeLastMilliRating = Integer.MIN_VALUE;
+        hostPickerObjectId = 0;
         activeOwner = OWNER_NONE;
         candidateOwner = OWNER_NONE;
     }
@@ -311,6 +314,19 @@ public final class InputRouter {
     public boolean onTouchEvent(MotionEvent event) {
         if (store.frame() == null || event == null) return false;
         int action = event.getActionMasked();
+        if (hostPickerObjectId != 0) {
+            dispatchHostPickerTouch(event);
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                hostPickerObjectId = 0;
+                activeOwner = OWNER_NONE;
+                candidateOwner = OWNER_NONE;
+                rawTouchSuppressed = false;
+                scrollTarget = null;
+                gestureHitObjectId = 0;
+            }
+            return true;
+        }
         if (action == MotionEvent.ACTION_MOVE) {
             float dx = event.getX() - downX;
             float dy = event.getY() - downY;
@@ -386,6 +402,7 @@ public final class InputRouter {
             hostRangeIsRating = false;
             hostRangeLastProgress = Integer.MIN_VALUE;
             hostRangeLastMilliRating = Integer.MIN_VALUE;
+            hostPickerObjectId = 0;
             SceneLayer overlayLayer = overlay.activeDialogLayer();
             int focusLayerId = overlay.focusLayerId(overlayLayer);
             SceneNode openDrawer = overlay.openDrawerNode();
@@ -417,6 +434,7 @@ public final class InputRouter {
                     final boolean hostEditable = isHostEditable(hit);
                     final boolean hostClick = isHostSemanticClick(hit);
                     final boolean hostRange = isHostSeekOrRating(hit);
+                    final boolean hostPicker = isHostPicker(hit);
                     final boolean modalClickable = hit.isClickable()
                             && (hit.flags & SceneSemantics.FLAG_ENABLED) != 0
                             && modalGesture && hit.layerId == focusLayerId;
@@ -425,7 +443,8 @@ public final class InputRouter {
                     if (hostClick || modalClickable || drawerClickable) {
                         pressedHostClickObjectId = hit.objectId;
                     }
-                    if (insideDrawer || hostClick || hostEditable || hostRange) {
+                    if (insideDrawer || hostClick || hostEditable || hostRange
+                            || hostPicker) {
                         rawTouchSuppressed = true;
                     }
                     if (hit.navIcon) {
@@ -448,16 +467,21 @@ public final class InputRouter {
                     if (hostRange) {
                         beginHostRangeGesture(hit, event);
                     }
+                    if (hostPicker) {
+                        hostPickerObjectId = hit.objectId;
+                    }
                     if (hostClick && hit.isFocusable()) {
                         semanticFocus(hit.objectId, true);
                     }
-                    if (!editable && hit.isLongClickable()
+                    if (!editable && !hostPicker && hit.isLongClickable()
                             && (modalGesture || insideDrawer || hostClick)) {
                         pressedLongObjectId = hit.objectId;
                         host.postDelayed(longPress,
                                 ViewConfiguration.getLongPressTimeout());
                     }
-                    if (modalGesture) {
+                    if (hostPicker) {
+                        candidateOwner = OWNER_HOST_WIDGET;
+                    } else if (modalGesture) {
                         candidateOwner = OWNER_MODAL;
                     } else if (pressedNavObjectId != 0) {
                         candidateOwner = OWNER_VIEWPORT;
@@ -474,8 +498,24 @@ public final class InputRouter {
                     }
                     activeOwner = candidateOwner;
                     scrollTarget = geometry.nearestScrollableAncestor(hit, true);
+                    if (scrollTarget != null
+                            && scrollTarget.viewportOwner
+                            == SceneSemantics.VIEWPORT_OWNER_HOST_PLUGIN) {
+                        // Surface/WebView plugin content keeps its own scroll
+                        // state and receives the gesture through its own view.
+                        scrollTarget = null;
+                    }
                     break;
                 }
+            }
+            if (hostPickerObjectId != 0) {
+                host.removeCallbacks(longPress);
+                dispatchHostPickerTouch(event);
+                if (velocityTracker != null) {
+                    velocityTracker.recycle();
+                    velocityTracker = null;
+                }
+                return true;
             }
             rawGuestGesture =
                     !rawTouchSuppressed && !modalGesture && !drawerScrimTap;
@@ -672,6 +712,52 @@ public final class InputRouter {
         int widget = node.platformWidget();
         return widget == SceneSemantics.PLATFORM_WIDGET_SEEK_BAR
                 || widget == SceneSemantics.PLATFORM_WIDGET_RATING_BAR;
+    }
+
+    private boolean isHostPicker(SceneNode node) {
+        if (node == null || !node.isHostViewPath()
+                || node.semanticRole != SceneSemantics.SCENE_ROLE_RANGE
+                || (node.flags & SceneSemantics.FLAG_ENABLED) == 0) {
+            return false;
+        }
+        int widget = node.platformWidget();
+        if (widget != SceneSemantics.PLATFORM_WIDGET_DATE_PICKER
+                && widget != SceneSemantics.PLATFORM_WIDGET_TIME_PICKER
+                && widget != SceneSemantics.PLATFORM_WIDGET_CALENDAR_VIEW) {
+            return false;
+        }
+        return hostViews.viewFor(node.objectId) != null;
+    }
+
+    /**
+     * DatePicker/TimePicker have no coordinate-to-value semantic; their real
+     * Android views own the calendar/clock hit testing. Forward the gesture to
+     * that host view and let its date/time listener feed values back through the
+     * Scene field channel. Coordinates are converted to the host wrapper's local
+     * space so scaled/rotated nodes keep the same hit geometry as Scene.
+     */
+    private void dispatchHostPickerTouch(MotionEvent event) {
+        View picker = hostViews.viewFor(hostPickerObjectId);
+        SceneNode node = store.node(hostPickerObjectId);
+        if (picker == null || node == null) return;
+        // HostViewBinder sets the picker's X/Y from the Scene origin, and picker
+        // nodes are direct children of the host frame, so its full matrix maps
+        // scene-local touch coordinates straight into picker-local coordinates.
+        // Do not subtract the origin here as well: the matrix translation already
+        // carries it and would otherwise be applied twice.
+        float x = event.getX();
+        float y = event.getY();
+        Matrix inverse = new Matrix();
+        if (picker.getMatrix().invert(inverse)) {
+            float[] point = {x, y};
+            inverse.mapPoints(point);
+            x = point[0];
+            y = point[1];
+        }
+        MotionEvent local = MotionEvent.obtain(event);
+        local.setLocation(x, y);
+        picker.dispatchTouchEvent(local);
+        local.recycle();
     }
 
     private boolean isHostSemanticClick(SceneNode node) {

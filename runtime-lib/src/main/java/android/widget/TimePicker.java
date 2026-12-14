@@ -55,4 +55,14 @@ public class TimePicker extends FrameLayout {
 
     public void setIs24HourView(Boolean is24HourView) {
     }
+
+    /** Host picker field feedback: hour of day and minute. */
+    public void onHostFieldsChanged(int hourOfDay, int minute, int ignored) {
+        mHour = hourOfDay;
+        mMinute = minute;
+        if (mOnTimeChangedListener != null) {
+            mOnTimeChangedListener.onTimeChanged(this, mHour, mMinute);
+        }
+        invalidate();
+    }
 }

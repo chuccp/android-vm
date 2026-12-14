@@ -802,6 +802,7 @@ bool ExtractApkSigningCert(const std::string& apk_path, std::vector<uint8_t>* ce
 // （docs 29.2① 虚拟身份）。规范落点为 core/framework_builtins（M3 文件约束下在
 // 设备考卷引导面注册，报告如实记录补全项）。
 std::atomic<uint64_t> g_app_mode_session_epoch{1};
+std::recursive_mutex g_app_mode_cache_mutex;
 
 void ResetAppModeDeviceContext() {
   g_app_mode_session_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -1210,6 +1211,7 @@ Value I_ResolveService(
 
 VObject* AppModePackageName(VMState& state) {
   if (state.linker == nullptr) return nullptr;
+  std::lock_guard<std::recursive_mutex> cache_lock(g_app_mode_cache_mutex);
   static std::string cached_name;
   static VObject* cached = nullptr;
   static void* cached_linker = nullptr;
@@ -1233,6 +1235,7 @@ VObject* AppModeApplicationInfo(VMState& state);
 
 VObject* AppModePackageInfo(VMState& state) {
   if (state.linker == nullptr) return nullptr;
+  std::lock_guard<std::recursive_mutex> cache_lock(g_app_mode_cache_mutex);
   const std::string name = state.guest.current_process_name;
   static std::string cached_name;
   static VObject* cached = nullptr;
@@ -1243,9 +1246,17 @@ VObject* AppModePackageInfo(VMState& state) {
       && cached_name == name && cached_epoch == epoch) {
     return cached;
   }
-  VClass* klass = state.linker->FindClass("Landroid/content/pm/PackageInfo;");
+  VClass* klass = nullptr;
+  for (int attempt = 0; attempt < 3 && klass == nullptr; ++attempt) {
+    klass = state.linker->FindClass("Landroid/content/pm/PackageInfo;");
+    if (klass == nullptr) std::this_thread::yield();
+  }
   if (klass == nullptr) return nullptr;
-  VObject* info = state.linker->AllocObject(klass);
+  VObject* info = nullptr;
+  for (int attempt = 0; attempt < 2 && info == nullptr; ++attempt) {
+    info = state.linker->AllocObject(klass);
+    if (info == nullptr) std::this_thread::yield();
+  }
   if (info == nullptr) return nullptr;
   if (klass->object_size > sizeof(ObjHeader)) {
     std::memset(info->field_data(), 0, klass->object_size - sizeof(ObjHeader));
@@ -1275,6 +1286,7 @@ VObject* AppModePackageInfo(VMState& state) {
 
 VObject* AppModeApplicationInfo(VMState& state) {
   if (state.linker == nullptr) return nullptr;
+  std::lock_guard<std::recursive_mutex> cache_lock(g_app_mode_cache_mutex);
   const std::string name = state.guest.current_process_name;
   static std::string cached_name;
   static VObject* cached = nullptr;
@@ -1285,9 +1297,17 @@ VObject* AppModeApplicationInfo(VMState& state) {
       && cached_name == name && cached_epoch == epoch) {
     return cached;
   }
-  VClass* klass = state.linker->FindClass("Landroid/content/pm/ApplicationInfo;");
+  VClass* klass = nullptr;
+  for (int attempt = 0; attempt < 3 && klass == nullptr; ++attempt) {
+    klass = state.linker->FindClass("Landroid/content/pm/ApplicationInfo;");
+    if (klass == nullptr) std::this_thread::yield();
+  }
   if (klass == nullptr) return nullptr;
-  VObject* info = state.linker->AllocObject(klass);
+  VObject* info = nullptr;
+  for (int attempt = 0; attempt < 2 && info == nullptr; ++attempt) {
+    info = state.linker->AllocObject(klass);
+    if (info == nullptr) std::this_thread::yield();
+  }
   if (info == nullptr) return nullptr;
   if (klass->object_size > sizeof(ObjHeader)) {
     std::memset(info->field_data(), 0, klass->object_size - sizeof(ObjHeader));
@@ -1316,7 +1336,9 @@ VObject* AppModeApplicationInfo(VMState& state) {
 
 Value I_GetPackageInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  r.ref = g_exam != nullptr ? g_exam->package_info : AppModePackageInfo(state);
+  VObject* info = g_exam != nullptr ? g_exam->package_info : nullptr;
+  if (info == nullptr) info = AppModePackageInfo(state);
+  r.ref = info;
   if (r.ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "getPackageInfo: no info");
     *ok = false;
@@ -1325,7 +1347,9 @@ Value I_GetPackageInfo(VMState& state, VObject*, const Value*, size_t, bool* ok)
 }
 Value I_GetPackageName(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  r.ref = g_exam != nullptr ? g_exam->package_name_str : AppModePackageName(state);
+  VObject* name = g_exam != nullptr ? g_exam->package_name_str : nullptr;
+  if (name == nullptr) name = AppModePackageName(state);
+  r.ref = name;
   if (r.ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "getPackageName: no name");
     *ok = false;
@@ -1334,7 +1358,9 @@ Value I_GetPackageName(VMState& state, VObject*, const Value*, size_t, bool* ok)
 }
 Value I_GetApplicationInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  r.ref = g_exam != nullptr ? g_exam->application_info : AppModeApplicationInfo(state);
+  VObject* info = g_exam != nullptr ? g_exam->application_info : nullptr;
+  if (info == nullptr) info = AppModeApplicationInfo(state);
+  r.ref = info;
   if (r.ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "getApplicationInfo: no info");
     *ok = false;

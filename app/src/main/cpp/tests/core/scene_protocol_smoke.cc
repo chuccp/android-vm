@@ -30,6 +30,27 @@ dexvm::bridge::Prop MakeStringProp(uint16_t key, std::string value) {
   return prop;
 }
 
+dexvm::bridge::Prop MakeRectProp(uint16_t key, int32_t left, int32_t top,
+                                 int32_t right, int32_t bottom) {
+  dexvm::bridge::Prop prop;
+  prop.key = key;
+  prop.value.type = dexvm::bridge::PropType::kRect;
+  prop.value.rect[0] = left;
+  prop.value.rect[1] = top;
+  prop.value.rect[2] = right;
+  prop.value.rect[3] = bottom;
+  return prop;
+}
+
+dexvm::bridge::Prop MakePointProp(uint16_t key, int32_t x, int32_t y) {
+  dexvm::bridge::Prop prop;
+  prop.key = key;
+  prop.value.type = dexvm::bridge::PropType::kPoint;
+  prop.value.rect[0] = x;
+  prop.value.rect[1] = y;
+  return prop;
+}
+
 dexvm::bridge::Prop MakeBytesProp(uint16_t key, std::vector<uint8_t> value) {
   dexvm::bridge::Prop prop;
   prop.key = key;
@@ -656,6 +677,60 @@ int main() {
     Check(widget_frame.nodes[4].kind == render::SceneNodeKind::kImage &&
               widget_frame.nodes[4].image_resource_id != 0,
           "cpu-only surface exports an image resource");
+  }
+
+  {
+    bridge::ViewSnapshot pickers;
+    pickers.revision = 10;
+    bridge::ViewNode root;
+    root.handle.object_id = 701;
+    root.parent_id = bridge::kNoObject;
+    root.class_name = "LinearLayout";
+    root.props.push_back(MakeIntProp(bridge::kPropIsViewGroup, 1));
+    root.props.push_back(MakeRectProp(bridge::kPropBounds, 0, 0, 720, 1280));
+    pickers.nodes.push_back(root);
+
+    bridge::ViewNode date;
+    date.handle.object_id = 702;
+    date.parent_id = 701;
+    date.child_index = 0;
+    date.class_name = "DatePicker";
+    date.props.push_back(MakeRectProp(bridge::kPropBounds, 0, 0, 720, 900));
+    date.props.push_back(
+        MakeRectProp(bridge::kPropDate, 2026, 10, 20, 0));
+    pickers.nodes.push_back(date);
+
+    bridge::ViewNode time;
+    time.handle.object_id = 703;
+    time.parent_id = 701;
+    time.child_index = 1;
+    time.class_name = "TimePicker";
+    time.props.push_back(MakeRectProp(bridge::kPropBounds, 0, 900, 720, 1280));
+    time.props.push_back(MakePointProp(bridge::kPropTime, 9, 30));
+    pickers.nodes.push_back(time);
+
+    render::SceneFrame picker_frame =
+        bridge::BuildSceneFrame(pickers, 720, 1280);
+    Check(picker_frame.nodes.size() == 3, "picker snapshot exports all nodes");
+    Check(picker_frame.nodes[1].semantic_role ==
+              render::SceneSemanticRole::kRange,
+          "date picker keeps range role");
+    Check(PropertyU32(picker_frame.nodes[1], 1) == static_cast<uint32_t>(
+              render::ScenePlatformWidget::kDatePicker),
+          "date picker keeps platform widget");
+    Check(picker_frame.nodes[1].progress == 20261020,
+          "date picker encodes year/month/day in control state");
+    Check(picker_frame.nodes[2].semantic_role ==
+              render::SceneSemanticRole::kRange,
+          "time picker keeps range role");
+    Check(picker_frame.nodes[2].render_path ==
+              render::SceneRenderPath::kHostView,
+          "time picker keeps host view path");
+    Check(PropertyU32(picker_frame.nodes[2], 1) == static_cast<uint32_t>(
+              render::ScenePlatformWidget::kTimePicker),
+          "time picker gets its platform widget");
+    Check(picker_frame.nodes[2].progress == 571,
+          "time picker encodes minutes since midnight plus one");
   }
 
   bridge::ResetSceneFrameCache();

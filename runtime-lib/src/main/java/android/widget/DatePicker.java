@@ -59,4 +59,15 @@ public class DatePicker extends FrameLayout {
     public int getDayOfMonth() {
         return mDay;
     }
+
+    /** Host picker field feedback: year, zero-based month, day of month. */
+    public void onHostFieldsChanged(int year, int monthOfYear, int dayOfMonth) {
+        mYear = year;
+        mMonth = monthOfYear;
+        mDay = dayOfMonth;
+        if (mOnDateChangedListener != null) {
+            mOnDateChangedListener.onDateChanged(this, mYear, mMonth, mDay);
+        }
+        invalidate();
+    }
 }

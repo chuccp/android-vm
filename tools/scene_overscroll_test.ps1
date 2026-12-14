@@ -33,7 +33,13 @@ function Mcp([string]$Name, [hashtable]$Arguments = @{}) {
     return $response.result.content[0].text | ConvertFrom-Json
 }
 
-function NavigateTo([string]$Label) {
+function FindMenuRow([string]$Label) {
+    $menu = Mcp "find_ui" @{ text = $Label; contains = $true; limit = 20 }
+    return @($menu.nodes | Where-Object { $_.clickable -eq $true }) |
+        Select-Object -First 1
+}
+
+function OpenDrawer {
     $toolbar = Mcp "find_ui" @{
         text = "DexVM Gallery"
         contains = $true
@@ -46,10 +52,19 @@ function NavigateTo([string]$Label) {
     $y = [int]$bounds.top + [int]($height / 2)
     Mcp "input_tap" @{ x = $x; y = $y; duration_ms = 50 } | Out-Null
     Start-Sleep -Milliseconds 600
+}
 
-    $menu = Mcp "find_ui" @{ text = $Label; contains = $true; limit = 20 }
-    $row = @($menu.nodes | Where-Object { $_.clickable -eq $true }) |
-        Select-Object -First 1
+function NavigateTo([string]$Label) {
+    $row = FindMenuRow $Label
+    if ($null -eq $row) {
+        for ($attempt = 0; $attempt -lt 2 -and $null -eq $row; $attempt++) {
+            OpenDrawer
+            for ($wait = 0; $wait -lt 15 -and $null -eq $row; $wait++) {
+                $row = FindMenuRow $Label
+                if ($null -eq $row) { Start-Sleep -Milliseconds 100 }
+            }
+        }
+    }
     if ($null -eq $row) { throw "Scene drawer row was not found: $Label" }
     Mcp "tap_ui" @{ object_id = $row.object_id; index = 0 } | Out-Null
     Start-Sleep -Milliseconds 900

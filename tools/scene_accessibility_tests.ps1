@@ -39,7 +39,17 @@ function DumpUi {
     return Mcp "dump_ui" @{ format = "json"; include_invisible = $false }
 }
 
-function NavigateTo([string]$Label, [object]$Dump) {
+function FindMenuRow([string]$Label) {
+    $menu = Mcp "find_ui" @{
+        text = $Label
+        contains = $true
+        limit = 20
+    }
+    return @($menu.nodes | Where-Object { $_.clickable -eq $true }) |
+        Select-Object -First 1
+}
+
+function OpenDrawer {
     try {
         $toolbar = Mcp "find_ui" @{
             text = "DexVM Gallery"
@@ -57,23 +67,26 @@ function NavigateTo([string]$Label, [object]$Dump) {
         Start-Sleep -Milliseconds 550
     } catch {
     }
-    try {
-        $menu = Mcp "find_ui" @{
-            text = $Label
-            contains = $true
-            limit = 20
-        }
-        if ($menu.match_count -gt 0) {
-            $row = @($menu.nodes | Where-Object { $_.clickable -eq $true }) |
-                Select-Object -First 1
-            if ($null -eq $row) {
-                throw "Scene drawer row was not clickable: $Label"
+}
+
+function NavigateTo([string]$Label, [object]$Dump) {
+    $row = FindMenuRow $Label
+    if ($null -eq $row) {
+        for ($attempt = 0; $attempt -lt 2 -and $null -eq $row; $attempt++) {
+            OpenDrawer
+            for ($wait = 0; $wait -lt 15 -and $null -eq $row; $wait++) {
+                $row = FindMenuRow $Label
+                if ($null -eq $row) { Start-Sleep -Milliseconds 100 }
             }
-            Mcp "tap_ui" @{ object_id = $row.object_id; index = 0 } | Out-Null
-            Start-Sleep -Milliseconds 800
-            return DumpUi
         }
-    } catch {
+    }
+    if ($null -ne $row) {
+        Mcp "tap_ui" @{ object_id = $row.object_id; index = 0 } | Out-Null
+        Start-Sleep -Milliseconds 800
+        return DumpUi
+    }
+    if ($null -eq $row) {
+        Write-Warning "Scene drawer row was not found: $Label"
     }
     return $Dump
 }
