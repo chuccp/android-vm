@@ -2318,6 +2318,7 @@ public final class GuestSceneView extends FrameLayout {
     }
 
 
+
     private void positionProxy(View view, SceneDecoder.Node node) {
         int width = Math.max(1, node.bounds[2] - node.bounds[0]);
         int height = Math.max(1, node.bounds[3] - node.bounds[1]);
