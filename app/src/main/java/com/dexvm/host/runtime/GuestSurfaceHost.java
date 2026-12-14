@@ -192,8 +192,8 @@ public final class GuestSurfaceHost {
             try {
                 if (!installScene(envelope)) {
                     Log.w(TAG, "scene frame rejected revision="
-                            + (envelope.length >= 16
-                            ? ByteBuffer.wrap(envelope).order(ByteOrder.LITTLE_ENDIAN).getInt(8) : -1));
+                            + (envelope.length >= 19
+                            ? ByteBuffer.wrap(envelope).order(ByteOrder.LITTLE_ENDIAN).getInt(11) : -1));
                     requestFullScene();
                 }
             } catch (Throwable error) {

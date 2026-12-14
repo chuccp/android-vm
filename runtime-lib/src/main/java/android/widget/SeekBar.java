@@ -44,4 +44,26 @@ public class SeekBar extends ProgressBar {
 
     public void setProgressTintList(Object tint) {
     }
+
+    /** 宿主 SeekBar 语义回灌入口。 */
+    public void onHostStartTrackingTouch() {
+        if (mOnSeekBarChangeListener != null) {
+            mOnSeekBarChangeListener.onStartTrackingTouch(this);
+        }
+    }
+
+    /** 宿主 SeekBar 语义回灌入口。 */
+    public void onHostProgressChanged(int progress) {
+        setProgress(progress);
+        if (mOnSeekBarChangeListener != null) {
+            mOnSeekBarChangeListener.onProgressChanged(this, progress, true);
+        }
+    }
+
+    /** 宿主 SeekBar 语义回灌入口。 */
+    public void onHostStopTrackingTouch() {
+        if (mOnSeekBarChangeListener != null) {
+            mOnSeekBarChangeListener.onStopTrackingTouch(this);
+        }
+    }
 }

@@ -20,11 +20,132 @@ enum class SceneNodeKind : uint8_t {
   kHostView = 8,
 };
 
+enum class SceneRenderPath : uint8_t {
+  kCanvas = 1,
+  kHostView = 2,
+  kPlugin = 3,
+};
+
+enum class SceneSemanticRole : uint8_t {
+  kNone = 0,
+  kContainer = 1,
+  kTextDisplay = 2,
+  kTextEditable = 3,
+  kActionClick = 4,
+  kToggle = 5,
+  kChoice = 6,
+  kRange = 7,
+  kCollection = 8,
+  kScrollable = 9,
+  kDrawer = 10,
+  kImage = 11,
+  kMedia = 12,
+  kSurface = 13,
+  kWebContent = 14,
+  kToolbar = 15,
+  kDialogRoot = 16,
+  kPopupRoot = 17,
+};
+
+enum SceneVisualTraitFlags : uint32_t {
+  kSceneTraitClickable = 1u << 0,
+  kSceneTraitLongClickable = 1u << 1,
+  kSceneTraitCheckable = 1u << 2,
+  kSceneTraitSelectable = 1u << 3,
+  kSceneTraitFocusable = 1u << 4,
+  kSceneTraitHorizontalScroll = 1u << 5,
+  kSceneTraitVerticalScroll = 1u << 6,
+  kSceneTraitHasText = 1u << 7,
+  kSceneTraitHasImage = 1u << 8,
+  kSceneTraitHasMenu = 1u << 9,
+  kSceneTraitHasNavigation = 1u << 10,
+};
+
 enum class SceneLayerKind : uint8_t {
   kApp = 1,
   kPopup = 2,
   kDialog = 3,
   kSystemOverlay = 4,
+};
+
+enum class SceneOutsideTapPolicy : uint8_t {
+  kNone = 0,
+  kDismiss = 1,
+  kPassThrough = 2,
+};
+
+enum class SceneScrollAxis : uint8_t {
+  kNone = 0,
+  kHorizontal = 1,
+  kVertical = 2,
+};
+
+enum class SceneScrollState : uint8_t {
+  kIdle = 0,
+  kDragging = 1,
+  kSettling = 2,
+  kOverscrolled = 3,
+};
+
+enum class SceneViewportOwner : uint8_t {
+  kGuestView = 1,
+  kHostPlugin = 2,
+};
+
+enum class SceneDrawerSide : uint8_t {
+  kStart = 1,
+  kEnd = 2,
+};
+
+enum class ScenePlatformWidget : uint32_t {
+  kNone = 0,
+  kTextView = 1,
+  kButton = 2,
+  kImageButton = 3,
+  kEditText = 4,
+  kAutoCompleteTextView = 5,
+  kCheckBox = 6,
+  kRadioButton = 7,
+  kSwitch = 8,
+  kToggleButton = 9,
+  kCheckedTextView = 10,
+  kSeekBar = 11,
+  kProgressBar = 12,
+  kRatingBar = 13,
+  kDatePicker = 14,
+  kCalendarView = 15,
+  kNumberPicker = 16,
+  kSearchView = 17,
+  kToolbar = 18,
+  kImageView = 19,
+  kWebView = 20,
+  kVideoView = 21,
+  kTextureView = 22,
+  kSurfaceView = 23,
+};
+
+enum class ScenePropertyType : uint8_t {
+  kBool = 1,
+  kI32 = 2,
+  kU32 = 3,
+  kF32 = 4,
+  kStringUtf8 = 5,
+  kRectI32 = 6,
+  kPointI32 = 7,
+  kColorArgb = 8,
+  kBytes = 9,
+  kNodeRef = 10,
+  kResourceRef = 11,
+};
+
+enum class ScenePropertyKey : uint16_t {
+  kPlatformWidget = 1,  // kU32 — 平台控件样式提示（role 决定行为，本属性只选变体）
+};
+
+struct SceneProperty {
+  uint16_t key = 0;
+  ScenePropertyType type = ScenePropertyType::kU32;
+  std::vector<uint8_t> payload;
 };
 
 enum class SceneResourceKind : uint8_t {
@@ -82,6 +203,7 @@ enum SceneNodeFlags : uint32_t {
   kSceneNodeLongClickable = 1u << 8,
   kSceneNodeCheckable = 1u << 9,
   kSceneNodeChecked = 1u << 10,
+  kSceneNodeSelectable = 1u << 11,
 };
 
 struct SceneResource {
@@ -102,6 +224,9 @@ struct SceneNode {
   bool surface_external_active = false;
   uint32_t host_view_id = 0;
   SceneNodeKind kind = SceneNodeKind::kDraw;
+  SceneRenderPath render_path = SceneRenderPath::kCanvas;
+  SceneSemanticRole semantic_role = SceneSemanticRole::kNone;
+  uint32_t visual_traits = 0;
 
   int32_t bounds[4] = {0, 0, 0, 0};
   float matrix[6] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
@@ -176,6 +301,25 @@ struct SceneNode {
   // 由宿主平台控件绘制，默认取宿主自己的强调色（系统蓝）。回灌主题绿才能
   // 和直装一致。0 表示 guest 侧没有可用强调色，宿主保持默认。
   uint32_t accent_color = 0;
+
+  // Scroll viewport semantics (SCN1 v10). Guest View or platform Plugin owns the
+  // semantic range; the host only renders and converts input.
+  SceneScrollAxis scroll_axis = SceneScrollAxis::kNone;
+  SceneScrollState scroll_state = SceneScrollState::kIdle;
+  SceneViewportOwner viewport_owner = SceneViewportOwner::kGuestView;
+  int32_t scroll_viewport[2] = {0, 0};
+  int32_t scroll_content[2] = {0, 0};
+  int32_t scroll_offset[2] = {0, 0};
+  int32_t scroll_range[2] = {0, 0};
+
+  // Drawer semantics (SCN1 v10).
+  SceneDrawerSide drawer_side = SceneDrawerSide::kStart;
+  bool drawer_open = false;
+  float drawer_progress = 0.0f;
+  uint32_t drawer_scrim_color = 0x99000000u;
+  float drawer_scrim_alpha = 0.6f;
+
+  std::vector<SceneProperty> properties;
 };
 
 struct SceneLayer {
@@ -183,7 +327,14 @@ struct SceneLayer {
   uint32_t root_id = kSceneNoId;
   SceneLayerKind kind = SceneLayerKind::kApp;
   int32_t z_order = 0;
-  float dim = 0.0f;
+  bool modal = false;
+  uint32_t dim_color = 0xFF000000u;
+  float dim_alpha = 0.0f;
+  uint32_t focus_scope = 0;
+  SceneOutsideTapPolicy outside_tap_policy = SceneOutsideTapPolicy::kNone;
+  int32_t root_card_bounds[4] = {0, 0, 0, 0};
+  bool visible = true;
+  float transition_progress = 0.0f;
   uint32_t flags = 0;
 };
 

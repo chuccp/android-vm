@@ -71,6 +71,33 @@ public class Arrays {
         }
     }
 
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static <T> void sort(T[] a, Comparator<? super T> comparator) {
+        if (a == null) return;
+        sort(a, 0, a.length, comparator);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static <T> void sort(T[] a, int fromIndex, int toIndex,
+                                Comparator<? super T> comparator) {
+        if (a == null) return;
+        int from = Math.max(fromIndex, 0);
+        int to = Math.min(toIndex, a.length);
+        if (comparator == null) {
+            sort(a, from, to);
+            return;
+        }
+        for (int i = from + 1; i < to; i++) {
+            T key = a[i];
+            int j = i - 1;
+            while (j >= from && comparator.compare(a[j], key) > 0) {
+                a[j + 1] = a[j];
+                j--;
+            }
+            a[j + 1] = key;
+        }
+    }
+
     public static <T> T[] copyOf(T[] original, int newLength) {
         if (original == null) return null;
         Object[] copy = new Object[newLength];

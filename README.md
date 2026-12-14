@@ -209,6 +209,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 - `nativevm_tests.sh`：ELF、A64、线程、syscall 和 signal。
 - `coroutine_tests.sh`、`thread_wait_tests.sh`：调度与并发。
 - `lifecycle_tests.sh`、`render_tests.sh`、`scene_protocol_tests.sh`：生命周期与 UI。
+- `scene_runtime_tests.sh`：SCN1 v10 Java 编解码、模型与 SceneStore 自测。
 - `mcp_http_tests.ps1`：MCP 安装、启动、UI 查询与截图链路。
 - `architecture_boundaries.sh`：模块 include 边界检查，运行环境需要 `rg`。
 
@@ -230,7 +231,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 ## 进一步阅读
 
 - [当前框架说明](docs/framework.md)
-- [UI 架构规范（最终版，目标实现）](docs/ui-architecture.md)
+- [UI 架构规范（最终版）](docs/ui-architecture.md)
 - [Native 接口](app/src/main/java/com/dexvm/host/NativeBridge.java)
 - [宿主入口](app/src/main/java/com/dexvm/host/ui/MainActivity.java)
 - [VM 初始化与生命周期](app/src/main/cpp/contract/host_jni/runtime_contract.cpp)

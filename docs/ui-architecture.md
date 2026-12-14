@@ -1,7 +1,7 @@
 # DexVM UI 架构规范（最终版）
 
-> 文档状态：最终架构规范（目标实现）  
-> 实现状态：当前代码尚未完成向本规范的替换  
+> 文档状态：最终架构规范  
+> 实现状态：核心架构已按本规范替换（SCN1 v10、宿主 Scene Runtime 模块化）  
 > 基线日期：2026-12-14  
 > 适用范围：Guest View、Scene 协议、宿主 Scene Runtime、输入回灌和平台控件适配  
 > 文档效力：新增 UI 能力、协议字段和宿主组件时，以本规范为准
@@ -357,6 +357,9 @@ ScenePatch
   damage
 ```
 
+`upsertLayers` 只携带新增或变更的层。层集合发生删除（例如 Dialog/Popup 关闭）
+时，Exporter 重新发送全量 Scene 建立基线，避免补丁携带无法表达的删除语义。
+
 ### 5.3 SceneNode
 
 ```text
@@ -472,6 +475,10 @@ RESOURCE_REF
 - 重复 key 直接拒绝。
 - 字符串、bytes 和资源均有独立上限。
 - 节点和资源引用必须合法。
+
+宿主内置 key `1 = PLATFORM_WIDGET (U32)`，仅在同一 semantic role 内选择平台
+控件变体（例如 `TOGGLE` 下的 CheckBox/Switch、`RANGE` 下的 SeekBar/ProgressBar），
+不替代 role/trait/renderPath 选择，也不携带或匹配 Guest 类名。
 
 ### 5.6 Scroll 语义
 
@@ -941,6 +948,10 @@ geometry、Adapter update 和 invalidation。
 ```text
 app/src/main/java/com/dexvm/host/scene/
   GuestSceneView.java
+  GuestEditorView.java
+  GuestSurfaceHostView.java
+  ApkDrawableLoader.java
+  SceneMediaResolver.java
   codec/
     SceneCodec.java
     SceneReader.java
@@ -950,6 +961,12 @@ app/src/main/java/com/dexvm/host/scene/
     SceneIndex.java
     SceneCommittedEvent.java
     SceneSemantics.java
+    SceneFrame.java
+    SceneNode.java
+    SceneLayer.java
+    ScenePatch.java
+    SceneResource.java
+    SceneTypedProperty.java
   geometry/
     SceneGeometry.java
     SceneClipResolver.java
@@ -957,9 +974,17 @@ app/src/main/java/com/dexvm/host/scene/
   paint/
     SceneCanvasBand.java
     SceneCanvasRenderer.java
+    ScenePainter.java
+    SceneDrawableDecoder.java
+    SceneDrawCommandDrawable.java
   adapter/
     HostWidgetAdapterRegistry.java
     HostWidgetAdapter.java
+    ViewBinding.java
+    SceneAdapterEnvironment.java
+    HostViewBinder.java
+    HostViewSupport.java
+    NodeImageSupport.java
     TextAdapter.java
     EditableAdapter.java
     ActionAdapter.java
@@ -978,6 +1003,7 @@ app/src/main/java/com/dexvm/host/scene/
     OverlayController.java
     EditorController.java
     SurfaceController.java
+    SceneRoutedEvent.java
   accessibility/
     AccessibilityAdapter.java
   diagnostics/

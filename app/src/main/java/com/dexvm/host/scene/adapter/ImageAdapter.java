@@ -1,0 +1,117 @@
+package com.dexvm.host.scene.adapter;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.widget.ImageView;
+
+import com.dexvm.host.scene.controller.SceneRoutedEvent;
+import com.dexvm.host.scene.model.SceneNode;
+import com.dexvm.host.scene.model.SceneResource;
+import com.dexvm.host.scene.model.SceneSemantics;
+
+/** ImageView adapter for HOST_VIEW images. CANVAS images stay in ScenePainter. */
+public final class ImageAdapter implements HostWidgetAdapter {
+    private static final class State {
+        String cacheKey;
+        Bitmap bitmap;
+    }
+
+    private final SceneAdapterEnvironment environment;
+
+    public ImageAdapter(SceneAdapterEnvironment environment) {
+        this.environment = environment;
+    }
+
+    @Override
+    public boolean supports(SceneNode node) {
+        return node.renderPath == SceneSemantics.RENDER_PATH_HOST_VIEW
+                && node.semanticRole == SceneSemantics.SCENE_ROLE_IMAGE;
+    }
+
+    @Override
+    public ViewBinding create(Context context, SceneNode node) {
+        ImageView view = new ImageView(context);
+        ViewBinding binding = new ViewBinding(view, node);
+        binding.adapterState = new State();
+        update(binding, node);
+        return binding;
+    }
+
+    @Override
+    public void update(ViewBinding binding, SceneNode node) {
+        if (!(binding.view instanceof ImageView)) return;
+        ImageView view = (ImageView) binding.view;
+        State state = binding.adapterState instanceof State
+                ? (State) binding.adapterState : null;
+        if (state == null) {
+            state = new State();
+            binding.adapterState = state;
+        }
+        String key = cacheKey(node);
+        if (!key.equals(state.cacheKey)) {
+            Bitmap bitmap = NodeImageSupport.load(environment,
+                    view.getContext(), node);
+            if (bitmap == null && (node.imageResourceId != 0
+                    || node.guestImageResource != 0)) {
+                node.adapterError = "image decode failed";
+                view.setImageDrawable(null);
+            } else {
+                view.setImageBitmap(bitmap);
+            }
+            state.cacheKey = key;
+            state.bitmap = bitmap;
+        }
+        view.setScaleType(scaleType(node.imageScaleType));
+        if (node.backgroundTint != 0) {
+            view.setColorFilter(node.backgroundTint);
+        } else {
+            view.clearColorFilter();
+        }
+        HostViewSupport.describeAccessibility(view, node);
+        binding.node = node;
+    }
+
+    @Override
+    public void onInput(ViewBinding binding, SceneRoutedEvent event) {
+    }
+
+    @Override
+    public void describeAccessibility(ViewBinding binding, SceneNode node) {
+        HostViewSupport.describeAccessibility(binding.view, node);
+    }
+
+    @Override
+    public void release(ViewBinding binding) {
+        if (binding.view instanceof ImageView) {
+            ((ImageView) binding.view).setImageDrawable(null);
+        }
+        binding.adapterState = null;
+    }
+
+    private String cacheKey(SceneNode node) {
+        if (node.imageResourceId != 0) {
+            SceneResource resource = environment.resource(node.imageResourceId);
+            if (resource == null) return "missing:" + node.imageResourceId;
+            return "resource:" + node.imageResourceId + ":" + resource.generation
+                    + ":" + java.util.Arrays.hashCode(resource.bytes);
+        }
+        if (node.guestImageResource != 0) {
+            return "guest:" + node.guestImageResource + ":" + node.generation;
+        }
+        return "none:" + node.generation;
+    }
+
+    private static ImageView.ScaleType scaleType(int ordinal) {
+        switch (ordinal) {
+            case 0: return ImageView.ScaleType.MATRIX;
+            case 1: return ImageView.ScaleType.FIT_XY;
+            case 2: return ImageView.ScaleType.FIT_START;
+            case 3: return ImageView.ScaleType.FIT_CENTER;
+            case 4: return ImageView.ScaleType.FIT_END;
+            case 5: return ImageView.ScaleType.CENTER;
+            case 6: return ImageView.ScaleType.CENTER_CROP;
+            case 7: return ImageView.ScaleType.CENTER_INSIDE;
+            default: return ImageView.ScaleType.FIT_CENTER;
+        }
+    }
+}

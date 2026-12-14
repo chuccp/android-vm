@@ -469,15 +469,27 @@ Manifest 生成配置，实例化 Application、Provider 和 launcher Activity�
 当前 Scene 模型包含：
 
 - 多层窗口：App、Popup、Dialog、System Overlay。
-- 节点类型：Group、Draw、Text、Image、Surface、Editable、Plugin、HostView。
+- 语义 role：Container、TextDisplay、TextEditable、ActionClick、Toggle、
+  Choice、Range、Collection、Scrollable、Drawer、Image、Media、Surface、
+  WebContent、Toolbar、DialogRoot、PopupRoot，以及辅助 visual trait。
+- 显式 renderPath：Canvas、HostView、Plugin；每个节点只走一条主渲染路径。
+- 节点类型：Group、Draw、Text、Image、Surface、Editable、Plugin、HostView
+  （仅用于诊断与视觉内容分类，不参与控件选择）。
 - 几何、矩阵、裁剪、alpha、elevation、z-order 和滚动反馈。
+- Scroll 语义：axis、viewport、content、offset、range、scrollState、
+  viewportOwner。
+- Drawer 语义：side、open、progress、scrimColor、scrimAlpha。
+- Layer 语义：kind、zOrder、modal、dimColor、dimAlpha、focusScope、
+  outsideTapPolicy、rootCardBounds、visibility、transitionProgress。
 - 文本、颜色、字体、图片、Drawable、Spans、圆角和资源引用。
 - CheckBox、RadioButton、SeekBar、ProgressBar、RatingBar 等控件状态。
 - Toolbar、列表、网格、无障碍范围、集合信息等语义属性。
+- 有长度与类型约束的 typed property 表；未知 key 安全跳过。
 
-`SCN1` 当前版本为 9。首帧发送全量 `SceneFrame`，后续通常发送
-`ScenePatch`；宿主收到 revision 不匹配或 patch 应用失败时，请求重新发送全量
-snapshot。
+`SCN1` 当前版本为 10（`SCN1 v10`）。首帧发送全量 `SceneFrame`，后续通常发送
+`ScenePatch`；宿主收到 revision 不匹配、revision 校验失败或 patch 应用失败时，
+请求重新发送全量 snapshot。Host 侧的 `SceneReader`/`SceneStore` 对 magic、
+version、kind、长度、重复 property、类型、引用和资源上限做严格校验。
 
 ### 11.2 宿主显示
 
@@ -486,16 +498,28 @@ snapshot。
 ```text
 NativeBridge.nativePollAppProcessFrames()
   -> GuestSurfaceHost.applyFrames()
-  -> SceneDecoder.decode / applyPatch
-  -> GuestSceneView.setScene()
-  -> SceneCanvasRenderer / SceneCanvasBand
-  -> Android Canvas 与必要的宿主代理 View
+  -> SceneCodec.decodeFrame / decodePatch（内部 SceneReader）
+  -> SceneStore 事务提交与索引
+  -> GuestSceneView.setScene()（只做组件编排）
+  -> SceneGeometry / ScenePainter / SceneStore
+  -> HostWidgetAdapterRegistry / HostViewBinder / SurfaceController
+  -> Android Canvas、宿主代理 View 与 Plugin
 ```
 
 [GuestSceneView.java](../app/src/main/java/com/dexvm/host/scene/GuestSceneView.java)
-是通用场景承载器。普通节点不按 Guest 类名逐个生成 Android widget，而是由
-Scene renderer 统一绘制；Surface、可编辑区、WebView、插件和确实需要平台行为
-的控件可以使用宿主代理 View。
+是组合根，不再持有节点索引、Scene 字段解码、Widget 属性同步、Drawer 扫描、
+Overlay 推断、滚动算法或点击识别。对应职责位于：
+
+- `model/SceneStore`、`model/SceneIndex`：唯一 revision/index 所有者与事务提交。
+- `geometry/SceneGeometry`、`SceneClipResolver`、`SceneHitTester`：统一坐标、
+  裁剪、z-order 与命中。
+- `paint/ScenePainter`、`SceneCanvasRenderer`、`SceneCanvasBand`：Canvas 层。
+- `adapter/`：按 semantic role + traits + renderPath 选择 Host/Plugin Adapter；
+  Canvas、Host View、Plugin 三条路径互斥。
+- `controller/`：InputRouter、ViewportController、OverlayController、
+  EditorController、SurfaceController。
+- `codec/`：SceneCodec、SceneReader、SceneWriter。
+- `accessibility/AccessibilityAdapter` 与 `diagnostics/SceneDiagnostics`。
 
 [GuestSurfaceHost.java](../app/src/main/java/com/dexvm/host/runtime/GuestSurfaceHost.java)
 负责：
@@ -508,17 +532,21 @@ Scene renderer 统一绘制；Surface、可编辑区、WebView、插件和确实
 
 ### 11.3 输入回灌
 
-一般触摸最终由 Guest View 完成语义分发。宿主把未接管的 action、pointer、时间
-和坐标送入 `NativeBridge.nativeDispatchTouch()`，VM 写入当前 AppProcess 的
+触摸、按键、滚轮、手势、IME 与语义控件事件统一由
+[InputRouter.java](../app/src/main/java/com/dexvm/host/scene/controller/InputRouter.java)
+进入。宿主把未接管的 action、pointer、时间和坐标送入
+`NativeBridge.nativeDispatchTouch()`，VM 写入当前 AppProcess 的
 `SessionState.touch_events`，并唤醒正在等待的 GuestTask。
 
-但当前 `GuestSceneView` 也会在输入入口做一层场景协调：
+InputRouter 同时协调以下场景语义：
 
 - 内容区纵向拖动可能由宿主本地接管，并向 Guest 补发一次 `ACTION_CANCEL`；
-- 松手后由宿主维护短暂 fling 和滚动偏移；
+- 松手后由 `ViewportController` 维护短暂 fling、clamp 与滚动偏移；
 - Drawer 边缘拖动、汉堡按钮和抽屉内点击会走语义化 drawer/object click 通道；
 - Dialog/Popup 模态手势会限制在对应叠加层，避免穿透到下层页面；
 - 可编辑节点、长按和宿主代理 View 点击会优先走 object id 通道。
+- 输入目标被 Scene 删除时向 Guest 补发 CANCEL；
+- IME text/composition/editorAction 与硬件按键也经过 InputRouter。
 
 因此更准确地说，输入架构是“Scene 宿主预判与局部接管 + Guest 主语义分发”，
 而不是所有 MotionEvent 都无条件原样送入 Guest。
@@ -535,43 +563,27 @@ Scene renderer 统一绘制；Surface、可编辑区、WebView、插件和确实
 object id 来自场景节点，不等同于 Android `mId`，因此无资源 id 的 View 也能稳定
 寻址。
 
-### 11.4 TextView 当前实现路径
+### 11.4 TextView/图像与 Host/Plugin 路径
 
-当前 TextView 采用“Guest 状态 + Scene 导出 + 宿主真实 TextView”的路径：
+节点呈现路径由 Scene 语义和 renderPath 决定，不读 Guest 类名：
 
-```text
-runtime-lib TextView
-  -> mText / mTextSize / mTextColor / gravity / lines
-  -> BuildSceneFrame
-  -> SceneNode(HOST_VIEW, synthetic hostViewId)
-  -> SceneDecoder
-  -> GuestSceneView.syncHostViews
-  -> HostUiBridge.createView("android.widget.TextView")
-  -> 宿主 TextView
-```
+- 静态文本：`semanticRole=TEXT_DISPLAY`、`renderPath=CANVAS`，由
+  `SceneCanvasRenderer` 使用 StaticLayout 绘制，不创建宿主 TextView。
+- 平台文本控件：`TEXT_DISPLAY + HOST_VIEW` 时由 `TextAdapter` 创建宿主
+  TextView；`TEXT_EDITABLE + HOST_VIEW` 由 `EditableAdapter` 承接，
+  `EditorController` 管理 IME 覆盖层、selection 与 editorAction。
+- 图像：`IMAGE + CANVAS` 由 ScenePainter 解码并绘制；`IMAGE + HOST_VIEW`
+  由 `ImageAdapter` 创建 ImageView，缓存 key 包含图片源身份与 generation。
+- 表面/Web/媒体：`SURFACE`、`WEB_CONTENT`、`MEDIA` 走 `PLUGIN`，由
+  `SurfaceController` 绑定原生 Surface、WebView 或 VideoView。
+- 选择/范围/按钮：`TOGGLE`、`CHOICE`、`RANGE`、`ACTION_CLICK` 走
+  `HOST_VIEW`，由对应 Adapter 创建并同步平台控件。
 
-具体规则：
+Layout 发布后的宿主 View 只做视觉代理，点击、长按、焦点、滚动等语义输入仍由
+InputRouter 通过 object id/语义事件回灌 Guest；同一节点不会同时由 Canvas 与
+宿主控件绘制。
 
-1. [TextView.java](../runtime-lib/src/main/java/android/widget/TextView.java) 保存
-   文本、字号、颜色、gravity、maxLines、allCaps、TextWatcher 等 Guest 状态，
-   并在 `onMeasure()` 中处理换行和文本尺寸。
-2. [scene_protocol.cc](../app/src/main/cpp/bridge/scene_protocol.cc) 将 TextView
-   识别为 `HOST_VIEW`，生成稳定的合成 `hostViewId`，同时导出文本样式属性。
-3. [GuestSceneView.java](../app/src/main/java/com/dexvm/host/scene/GuestSceneView.java)
-   创建或复用宿主 `TextView`，同步文本、字号、颜色、gravity、padding、typeface、
-   maxLines、lineSpacing、背景和可见性。
-4. [SceneCanvasRenderer.java](../app/src/main/java/com/dexvm/host/scene/SceneCanvasRenderer.java)
-   检测宿主 View 已经绘制文本时，跳过 Canvas 文本重放，避免双重绘制和字距错位。
-5. Guest `setText()` 通过 ViewSnapshot diff 产生 ScenePatch；宿主只更新已有
-   TextView，不重建整棵 View 树。
-
-EditText 是特殊分支：宿主输入控件负责平台输入能力，`GuestEditorView` 负责
-当前编辑覆盖层和 IME 文本回灌；覆盖层激活时对应宿主输入控件隐藏。
-
-> 上述是当前实现。最终架构中的 TextView 路径由 role 和 renderPath 决定，
-> 不再使用 Guest 类名选择宿主 TextView。
-
-UI 的最终目标组件边界、`SCN1 v10` 协议和输入状态机见
+组件边界、`SCN1 v10` 协议、输入状态机和验收定义见
 [`ui-architecture.md`](ui-architecture.md)。
 
 ## 12. 宿主平台桥与控制面
@@ -653,10 +665,13 @@ Guest/native enqueue
 1. `render_contract/scene_graph.h` 增加模型字段。
 2. `bridge/ui_bridge_protocol.h` 增加属性 key，并确保 id 唯一。
 3. `bridge/scene_protocol.cc` 完成属性投影、全量和 patch 编解码。
-4. 如格式变化，同步提升 C++ `kSceneProtocolVersion` 与 Java `VERSION`。
-5. `SceneDecoder.java` 增加解析字段。
-6. `GuestSceneView` / `SceneCanvasRenderer` 消费新字段。
-7. 添加 `scene_protocol_smoke`、render 或设备视觉回归。
+4. 如格式变化，同步提升 C++ `kSceneProtocolVersion` 与
+   `model/SceneSemantics.VERSION`。
+5. `codec/SceneReader.java` 与 `codec/SceneWriter.java` 增加编解码字段。
+6. `model/SceneNode.java` / `SceneLayer.java` 公开模型字段，`SceneStore` 校验
+   引用与上限。
+7. 按职责让 `SceneGeometry`、`ScenePainter`、Adapter 或 Controller 消费新字段。
+8. 添加 `scene_protocol_smoke`、`scene_runtime_tests.sh`、render 或设备视觉回归。
 
 ### 14.4 新增 Guest syscall 或 pthread 能力
 
@@ -749,7 +764,8 @@ python tools/api_stub_gen.py /tmp/vm_api.txt
 10. [NativeRuntime](../app/src/main/cpp/nativevm/native_runtime.h)
 11. [Scene Protocol](../app/src/main/cpp/bridge/scene_protocol.h)
 12. [GuestSceneView.java](../app/src/main/java/com/dexvm/host/scene/GuestSceneView.java)
-13. [SceneDecoder.java](../app/src/main/java/com/dexvm/host/scene/SceneDecoder.java)
+13. [SceneCodec.java](../app/src/main/java/com/dexvm/host/scene/codec/SceneCodec.java)
+    / [SceneStore.java](../app/src/main/java/com/dexvm/host/scene/model/SceneStore.java)
 14. [McpVmGateway.java](../app/src/main/java/com/dexvm/host/mcp/McpVmGateway.java)
 
 掌握这十四处即可沿“安装 -> 启动 -> 执行 -> 出帧 -> 输入 -> 自动化”完整追踪

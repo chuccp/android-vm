@@ -1,0 +1,189 @@
+package com.dexvm.host.scene.controller;
+
+import android.content.Context;
+import android.graphics.Rect;
+import android.view.View;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.FrameLayout;
+
+import com.dexvm.host.scene.GuestEditorView;
+import com.dexvm.host.scene.geometry.SceneGeometry;
+import com.dexvm.host.scene.model.SceneNode;
+import com.dexvm.host.scene.model.SceneSemantics;
+import com.dexvm.host.scene.model.SceneStore;
+
+/** Host IME proxy lifecycle for TEXT_EDITABLE nodes. */
+public final class EditorController {
+    public interface ImeListener {
+        void onTextChanged(int objectId, String text, int selectionStart,
+                           int selectionEnd, int eventKind);
+
+        void onEditorAction(int objectId, int actionId);
+    }
+
+    private final Context context;
+    private final FrameLayout host;
+    private final SceneStore store;
+    private final SceneGeometry geometry;
+    private GuestEditorView editor;
+    private ImeListener imeListener;
+
+    public EditorController(Context context, FrameLayout host,
+                            SceneStore store, SceneGeometry geometry) {
+        this.context = context;
+        this.host = host;
+        this.store = store;
+        this.geometry = geometry;
+    }
+
+    public void setImeListener(ImeListener listener) {
+        imeListener = listener;
+    }
+
+    public void sync() {
+        SceneNode target = null;
+        for (SceneNode node : store.index().nodesWithRole(
+                SceneSemantics.SCENE_ROLE_TEXT_EDITABLE)) {
+            if ((node.flags & SceneSemantics.FLAG_FOCUSED) != 0) {
+                target = node;
+                break;
+            }
+        }
+        if (target == null) {
+            if (editor != null) {
+                editor.setVisibility(View.GONE);
+                editor.clearBinding();
+            }
+            return;
+        }
+        focus(target);
+    }
+
+    public void focus(SceneNode node) {
+        if (node == null) return;
+        if (editor == null) {
+            editor = new GuestEditorView(context, new GuestEditorView.Listener() {
+                @Override
+                public void onTextChanged(int objectId, String text,
+                                          int selectionStart, int selectionEnd,
+                                          int eventKind) {
+                    if (imeListener != null) {
+                        imeListener.onTextChanged(objectId, text,
+                                selectionStart, selectionEnd, eventKind);
+                    }
+                }
+
+                @Override
+                public void onEditorAction(int objectId, int actionId) {
+                    if (imeListener != null) {
+                        imeListener.onEditorAction(objectId, actionId);
+                    }
+                }
+            });
+            host.addView(editor, new FrameLayout.LayoutParams(1, 1));
+        }
+        boolean focused = (node.flags & SceneSemantics.FLAG_FOCUSED) != 0;
+        editor.bind(node.objectId, node.text, node.inputType, focused);
+        editor.setVisibility(View.VISIBLE);
+        position(node);
+        editor.bringToFront();
+        if (focused) showIme();
+    }
+
+    public boolean isBound(int objectId) {
+        return editor != null && editor.boundObjectId() == objectId;
+    }
+
+    public boolean isVisibleAt(float x, float y) {
+        if (editor == null || editor.getVisibility() != View.VISIBLE) return false;
+        float left = editor.getLeft() + editor.getTranslationX();
+        float top = editor.getTop() + editor.getTranslationY();
+        return x >= left && y >= top
+                && x < left + editor.getWidth()
+                && y < top + editor.getHeight();
+    }
+
+    public boolean isVisible() {
+        return editor != null && editor.getVisibility() == View.VISIBLE;
+    }
+
+    public void bringToFront() {
+        if (editor != null && editor.getVisibility() == View.VISIBLE) {
+            editor.bringToFront();
+        }
+    }
+
+    public boolean showIme() {
+        if (editor == null || editor.boundObjectId() == 0) return false;
+        InputMethodManager manager =
+                context.getSystemService(InputMethodManager.class);
+        return manager != null
+                && manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    public boolean hideIme() {
+        if (editor == null) return false;
+        InputMethodManager manager =
+                context.getSystemService(InputMethodManager.class);
+        return manager != null
+                && manager.hideSoftInputFromWindow(editor.getWindowToken(), 0);
+    }
+
+    public void position(SceneNode node) {
+        if (editor == null || node == null) return;
+        int width = Math.max(1, node.bounds[2] - node.bounds[0]);
+        int height = Math.max(1, node.bounds[3] - node.bounds[1]);
+        android.view.ViewGroup.LayoutParams params = editor.getLayoutParams();
+        if (!(params instanceof FrameLayout.LayoutParams)
+                || params.width != width || params.height != height) {
+            FrameLayout.LayoutParams next =
+                    new FrameLayout.LayoutParams(width, height);
+            next.leftMargin = 0;
+            next.topMargin = 0;
+            editor.setLayoutParams(next);
+        }
+        float[] origin = geometry.absoluteOrigin(node);
+        editor.setPivotX(0f);
+        editor.setPivotY(0f);
+        editor.setX(origin[0]);
+        editor.setY(origin[1]);
+        editor.setScaleX((float) Math.hypot(node.matrix[0], node.matrix[3]));
+        editor.setScaleY((float) Math.hypot(node.matrix[1], node.matrix[4]));
+        editor.setRotation((float) Math.toDegrees(
+                Math.atan2(node.matrix[3], node.matrix[0])));
+        Rect clip = geometry.ancestorClip(node);
+        Rect viewport = geometry.scrollViewportClip(node);
+        if (viewport != null) {
+            if (clip == null) clip = new Rect(viewport);
+            else if (!clip.intersect(viewport)) clip.setEmpty();
+        }
+        if (clip != null) {
+            Rect local = new Rect(
+                    Math.round(clip.left - origin[0]),
+                    Math.round(clip.top - origin[1]),
+                    Math.round(clip.right - origin[0]),
+                    Math.round(clip.bottom - origin[1]));
+            editor.setClipBounds(local);
+        } else {
+            editor.setClipBounds(null);
+        }
+    }
+
+    public GuestEditorView view() {
+        return editor;
+    }
+
+    public void reposition() {
+        if (editor == null || editor.getVisibility() != View.VISIBLE) return;
+        SceneNode node = store.node(editor.boundObjectId());
+        if (node != null) position(node);
+    }
+
+    public void release() {
+        if (editor != null) {
+            host.removeView(editor);
+            editor.clearBinding();
+            editor = null;
+        }
+    }
+}

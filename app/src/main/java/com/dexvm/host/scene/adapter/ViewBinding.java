@@ -1,0 +1,29 @@
+package com.dexvm.host.scene.adapter;
+
+import android.view.View;
+
+import com.dexvm.host.scene.model.SceneNode;
+
+/** Binding keyed by processId/objectId/generation. */
+public final class ViewBinding {
+    public final View view;
+    public final int objectId;
+    public final int generation;
+    public int semanticRole;
+    public SceneNode node;
+    public Object adapterState;
+    public String pluginId;
+
+    public ViewBinding(View view, SceneNode node) {
+        this.view = view;
+        this.objectId = node.objectId;
+        this.generation = node.generation;
+        this.semanticRole = node.semanticRole;
+        this.node = node;
+    }
+
+    public boolean matches(SceneNode candidate) {
+        return candidate != null && objectId == candidate.objectId
+                && generation == candidate.generation;
+    }
+}

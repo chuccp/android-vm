@@ -1,4 +1,4 @@
-package com.dexvm.host.scene;
+package com.dexvm.host.scene.paint;
 
 import android.graphics.Bitmap;
 import android.graphics.Canvas;

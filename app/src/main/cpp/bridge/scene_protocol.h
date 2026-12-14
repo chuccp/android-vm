@@ -9,11 +9,13 @@
 
 namespace dexvm::bridge {
 
-constexpr uint16_t kSceneProtocolVersion = 9;
+constexpr uint16_t kSceneProtocolVersion = 10;
 constexpr uint32_t kSceneMaxNodes = 200000;
 constexpr uint32_t kSceneMaxLayers = 32;
 constexpr uint32_t kSceneMaxResources = 200000;
 constexpr uint32_t kSceneMaxResourceBytes = 64u * 1024u * 1024u;
+constexpr uint32_t kSceneMaxPropertiesPerNode = 4096;
+constexpr uint32_t kSceneMaxPropertyBytes = 1024u * 1024u;
 
 // Builds the product scene model from the current Guest View traversal.
 // Host consumes only this model; View class names are diagnostics and never
@@ -25,6 +27,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
 std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame);
 bool ParseSceneFrame(const uint8_t* data, size_t size,
                      render::SceneFrame* frame, std::string* error);
+bool ParseScenePatch(const uint8_t* data, size_t size,
+                     render::ScenePatch* patch, std::string* error);
+bool ValidateSceneFrame(const render::SceneFrame& frame, std::string* error);
 
 render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
                                    const render::SceneFrame& next);

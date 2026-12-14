@@ -12,45 +12,47 @@ import android.widget.FrameLayout;
 import android.widget.VideoView;
 
 import com.dexvm.host.NativeBridge;
+import com.dexvm.host.scene.model.SceneNode;
+import com.dexvm.host.scene.model.SceneSemantics;
 
 /**
  * Pooled platform child-surface adapter. It is used only for Scene nodes that
  * explicitly request Surface/Texture/Video/WebView semantics.
  */
-final class GuestSurfaceHostView extends FrameLayout {
+public final class GuestSurfaceHostView extends FrameLayout {
     private final SceneMediaResolver mediaResolver;
     private int objectId;
-    private int boundKind = -1;
+    private int boundRole = -1;
     private String boundPayload = "";
     private int guestSurfaceId;
     private boolean platformContent;
     private Surface hostSurface;
     private View content;
 
-    GuestSurfaceHostView(Context context, String apkPath) {
+    public GuestSurfaceHostView(Context context, String apkPath) {
         super(context);
         mediaResolver = new SceneMediaResolver(context, apkPath);
         setClipChildren(true);
     }
 
-    int boundObjectId() {
+    public int boundObjectId() {
         return objectId;
     }
 
-    void bind(SceneDecoder.Node node) {
+    public void bind(SceneNode node) {
         objectId = node.objectId;
         String payload = node.text == null ? "" : node.text;
-        if (boundKind == node.kind && payload.equals(boundPayload)
+        if (boundRole == node.semanticRole && payload.equals(boundPayload)
                 && guestSurfaceId == node.guestSurfaceId && content != null) {
             applyNode(node);
             return;
         }
         releaseContent();
-        boundKind = node.kind;
+        boundRole = node.semanticRole;
         boundPayload = payload;
         guestSurfaceId = node.guestSurfaceId;
         platformContent = usesPlatformContent(node);
-        if (node.kind == SceneDecoder.NODE_PLUGIN) {
+        if (node.semanticRole == SceneSemantics.SCENE_ROLE_WEB_CONTENT) {
             WebView web = new WebView(getContext());
             web.setBackgroundColor(Color.WHITE);
             // 无 viewport 的 loadData 载荷会被 WebView 当成"窄布局的桌面页"处理：
@@ -111,15 +113,15 @@ final class GuestSurfaceHostView extends FrameLayout {
         applyNode(node);
     }
 
-    void unbind() {
+    public void unbind() {
         objectId = 0;
-        boundKind = -1;
+        boundRole = -1;
         boundPayload = "";
         releaseContent();
     }
 
-    private void applyNode(SceneDecoder.Node node) {
-        boolean visible = (node.flags & SceneDecoder.FLAG_VISIBLE) != 0;
+    public void applyNode(SceneNode node) {
+        boolean visible = (node.flags & SceneSemantics.FLAG_VISIBLE) != 0;
         boolean presentationReady = node.surfaceExternalActive || platformContent;
         boolean textureShell = content instanceof TextureView;
         if (textureShell) {
@@ -141,7 +143,7 @@ final class GuestSurfaceHostView extends FrameLayout {
         setTranslationX(node.matrix[2]);
         setTranslationY(node.matrix[5]);
         setZ(Math.max(0f, node.elevation + node.zOrder));
-        if ((node.flags & SceneDecoder.FLAG_CLIP_TO_BOUNDS) != 0) {
+        if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
             setClipBounds(new Rect(0, 0,
                     Math.max(0, node.bounds[2] - node.bounds[0]),
                     Math.max(0, node.bounds[3] - node.bounds[1])));
@@ -150,8 +152,19 @@ final class GuestSurfaceHostView extends FrameLayout {
         }
     }
 
-    static boolean usesPlatformContent(SceneDecoder.Node node) {
-        return node.kind == SceneDecoder.NODE_PLUGIN || isVideoPayload(node.text);
+    /** Applies ancestor-aware alpha to plugin content after applyNode. */
+    public void applyEffectiveAlpha(SceneNode node, float effectiveAlpha) {
+        if (content instanceof TextureView) {
+            setAlpha(node.surfaceExternalActive
+                    ? Math.max(0.01f, effectiveAlpha) : 0.01f);
+        } else {
+            setAlpha(effectiveAlpha);
+        }
+    }
+
+    public static boolean usesPlatformContent(SceneNode node) {
+        return node.semanticRole == SceneSemantics.SCENE_ROLE_WEB_CONTENT
+                || isVideoPayload(node.text);
     }
 
     private static boolean isVideoPayload(String payload) {

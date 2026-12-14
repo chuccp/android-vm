@@ -7,13 +7,14 @@
 #include <limits>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace dexvm::bridge {
 namespace {
 
 constexpr uint8_t kSceneFrameKindFull = 1;
 constexpr uint8_t kSceneFrameKindPatch = 2;
-constexpr size_t kSceneHeaderBytes = 16;
+constexpr size_t kSceneHeaderBytes = 19;
 std::mutex g_scene_cache_mu;
 std::vector<uint8_t> g_last_scene_frame;
 render::SceneFrame g_last_scene_model;
@@ -114,6 +115,19 @@ class Reader {
     return true;
   }
 
+  bool Skip(size_t count) {
+    if (!Need(count)) return false;
+    offset_ += count;
+    return true;
+  }
+
+  bool Take(uint32_t count, std::vector<uint8_t>* out) {
+    if (count > kSceneMaxPropertyBytes || !Need(count)) return false;
+    out->assign(data_ + offset_, data_ + offset_ + count);
+    offset_ += count;
+    return true;
+  }
+
   size_t remaining() const { return size_ - offset_; }
   size_t offset() const { return offset_; }
 
@@ -209,6 +223,148 @@ bool IsSurfaceView(const ViewNode& node) {
   return ClassNameEndsWith(node, "SurfaceView") ||
          ClassNameEndsWith(node, "TextureView") ||
          ClassNameEndsWith(node, "VideoView");
+}
+
+bool ClassNameContains(const ViewNode& node, const char* needle) {
+  return node.class_name.find(needle) != std::string::npos;
+}
+
+bool IsCollectionView(const ViewNode& node) {
+  return ClassNameEndsWith(node, "RecyclerView") ||
+         ClassNameEndsWith(node, "ListView") ||
+         ClassNameEndsWith(node, "GridView") ||
+         ClassNameEndsWith(node, "ExpandableListView") ||
+         ClassNameEndsWith(node, "ViewPager") ||
+         ClassNameEndsWith(node, "ViewPager2") ||
+         ClassNameEndsWith(node, "Spinner") ||
+         ClassNameEndsWith(node, "StackView");
+}
+
+bool IsScrollableView(const ViewNode& node) {
+  return ClassNameContains(node, "ScrollView");
+}
+
+bool IsButtonView(const ViewNode& node) {
+  return ClassNameEndsWith(node, "Button");
+}
+
+render::SceneSemanticRole SemanticRoleForView(const ViewNode& node) {
+  using Role = render::SceneSemanticRole;
+  if (IsEditableView(node) || ClassNameEndsWith(node, "SearchView")) {
+    return Role::kTextEditable;
+  }
+  if (IsPluginView(node)) return Role::kWebContent;
+  if (ClassNameEndsWith(node, "VideoView")) return Role::kMedia;
+  if (ClassNameEndsWith(node, "SurfaceView") ||
+      ClassNameEndsWith(node, "TextureView")) {
+    return Role::kSurface;
+  }
+  if (ClassNameEndsWith(node, "Toolbar")) return Role::kToolbar;
+  if (ClassNameEndsWith(node, "RadioButton")) return Role::kChoice;
+  if (ClassNameEndsWith(node, "CheckBox") ||
+      ClassNameEndsWith(node, "Switch") ||
+      ClassNameEndsWith(node, "SwitchCompat") ||
+      ClassNameEndsWith(node, "ToggleButton") ||
+      ClassNameEndsWith(node, "CheckedTextView")) {
+    return Role::kToggle;
+  }
+  if (ClassNameEndsWith(node, "SeekBar") ||
+      ClassNameEndsWith(node, "ProgressBar") ||
+      ClassNameEndsWith(node, "RatingBar") ||
+      ClassNameEndsWith(node, "NumberPicker") ||
+      ClassNameEndsWith(node, "DatePicker") ||
+      ClassNameEndsWith(node, "CalendarView") ||
+      ClassNameEndsWith(node, "TimePicker")) {
+    return Role::kRange;
+  }
+  if (IsButtonView(node)) return Role::kActionClick;
+  if (IsCollectionView(node)) return Role::kCollection;
+  if (IsScrollableView(node)) return Role::kScrollable;
+  if (ClassNameEndsWith(node, "ImageView")) return Role::kImage;
+  if (ClassNameEndsWith(node, "TextView")) return Role::kTextDisplay;
+  if (IntProp(node, kPropImageResource, 0) != 0) return Role::kImage;
+  if (FindProp(node, kPropIsViewGroup) != nullptr &&
+      IntProp(node, kPropIsViewGroup, 0) != 0) {
+    return Role::kContainer;
+  }
+  if (FindProp(node, kPropImagePixels) != nullptr ||
+      FindProp(node, kPropImageBytes) != nullptr ||
+      FindProp(node, kPropSurfacePixels) != nullptr) {
+    return Role::kImage;
+  }
+  if (FindProp(node, kPropText) != nullptr) return Role::kTextDisplay;
+  if (FindProp(node, kPropHasClickListener) != nullptr ||
+      FindProp(node, kPropHasLongClickListener) != nullptr) {
+    return Role::kActionClick;
+  }
+  return Role::kContainer;
+}
+
+render::SceneRenderPath RenderPathFor(render::SceneSemanticRole role,
+                                      const ViewNode& node) {
+  using Role = render::SceneSemanticRole;
+  using Path = render::SceneRenderPath;
+  switch (role) {
+    case Role::kTextEditable:
+    case Role::kToggle:
+    case Role::kChoice:
+    case Role::kRange:
+      return Path::kHostView;
+    case Role::kActionClick:
+      return IsButtonView(node) ? Path::kHostView : Path::kCanvas;
+    case Role::kSurface:
+    case Role::kMedia:
+    case Role::kWebContent:
+      return Path::kPlugin;
+    default:
+      return Path::kCanvas;
+  }
+}
+
+render::ScenePlatformWidget PlatformWidgetForView(const ViewNode& node) {
+  using Widget = render::ScenePlatformWidget;
+  if (ClassNameEndsWith(node, "SearchView")) return Widget::kSearchView;
+  if (ClassNameEndsWith(node, "AutoCompleteTextView")) {
+    return Widget::kAutoCompleteTextView;
+  }
+  if (ClassNameEndsWith(node, "EditText")) return Widget::kEditText;
+  if (ClassNameEndsWith(node, "ImageButton")) return Widget::kImageButton;
+  if (ClassNameEndsWith(node, "CheckBox")) return Widget::kCheckBox;
+  if (ClassNameEndsWith(node, "RadioButton")) return Widget::kRadioButton;
+  if (ClassNameEndsWith(node, "Switch")) return Widget::kSwitch;
+  if (ClassNameEndsWith(node, "SwitchCompat")) return Widget::kSwitch;
+  if (ClassNameEndsWith(node, "ToggleButton")) return Widget::kToggleButton;
+  if (ClassNameEndsWith(node, "CheckedTextView")) return Widget::kCheckedTextView;
+  if (ClassNameEndsWith(node, "SeekBar")) return Widget::kSeekBar;
+  if (ClassNameEndsWith(node, "ProgressBar")) return Widget::kProgressBar;
+  if (ClassNameEndsWith(node, "RatingBar")) return Widget::kRatingBar;
+  if (ClassNameEndsWith(node, "DatePicker")) return Widget::kDatePicker;
+  if (ClassNameEndsWith(node, "CalendarView")) return Widget::kCalendarView;
+  if (ClassNameEndsWith(node, "NumberPicker")) return Widget::kNumberPicker;
+  if (ClassNameEndsWith(node, "Toolbar")) return Widget::kToolbar;
+  if (ClassNameEndsWith(node, "ImageView")) return Widget::kImageView;
+  if (ClassNameEndsWith(node, "WebView")) return Widget::kWebView;
+  if (ClassNameEndsWith(node, "VideoView")) return Widget::kVideoView;
+  if (ClassNameEndsWith(node, "TextureView")) return Widget::kTextureView;
+  if (ClassNameEndsWith(node, "SurfaceView")) return Widget::kSurfaceView;
+  if (ClassNameEndsWith(node, "Button")) return Widget::kButton;
+  if (ClassNameEndsWith(node, "TextView")) return Widget::kTextView;
+  return Widget::kNone;
+}
+
+void AddPlatformWidgetProperty(render::SceneNode* node,
+                               render::ScenePlatformWidget widget) {
+  if (widget == render::ScenePlatformWidget::kNone) return;
+  render::SceneProperty property;
+  property.key = static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget);
+  property.type = render::ScenePropertyType::kU32;
+  const uint32_t value = static_cast<uint32_t>(widget);
+  property.payload.resize(4);
+  property.payload[0] = static_cast<uint8_t>(value);
+  property.payload[1] = static_cast<uint8_t>(value >> 8);
+  property.payload[2] = static_cast<uint8_t>(value >> 16);
+  property.payload[3] = static_cast<uint8_t>(value >> 24);
+  node->properties.push_back(std::move(property));
 }
 
 render::SceneAccessibilityRole AccessibilityRoleForView(const ViewNode& node) {
@@ -308,13 +464,54 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
          a.checked == b.checked && a.num_stars == b.num_stars &&
          a.progress == b.progress && a.progress_max == b.progress_max &&
          a.rating == b.rating && a.accent_color == b.accent_color &&
-         a.subtitle == b.subtitle;
+         a.subtitle == b.subtitle &&
+         a.render_path == b.render_path &&
+         a.semantic_role == b.semantic_role &&
+         a.visual_traits == b.visual_traits &&
+         a.scroll_axis == b.scroll_axis &&
+         a.scroll_state == b.scroll_state &&
+         a.viewport_owner == b.viewport_owner &&
+         std::equal(std::begin(a.scroll_viewport), std::end(a.scroll_viewport),
+                    std::begin(b.scroll_viewport)) &&
+         std::equal(std::begin(a.scroll_content), std::end(a.scroll_content),
+                    std::begin(b.scroll_content)) &&
+         std::equal(std::begin(a.scroll_offset), std::end(a.scroll_offset),
+                    std::begin(b.scroll_offset)) &&
+         std::equal(std::begin(a.scroll_range), std::end(a.scroll_range),
+                    std::begin(b.scroll_range)) &&
+         a.drawer_side == b.drawer_side && a.drawer_open == b.drawer_open &&
+         a.drawer_progress == b.drawer_progress &&
+         a.drawer_scrim_color == b.drawer_scrim_color &&
+         a.drawer_scrim_alpha == b.drawer_scrim_alpha &&
+         a.properties.size() == b.properties.size() &&
+         std::equal(a.properties.begin(), a.properties.end(),
+                    b.properties.begin(),
+                    [](const render::SceneProperty& left,
+                       const render::SceneProperty& right) {
+                      return left.key == right.key &&
+                             left.type == right.type &&
+                             left.payload == right.payload;
+                    });
 }
 
 bool ResourceEqual(const render::SceneResource& a,
                    const render::SceneResource& b) {
   return a.resource_id == b.resource_id && a.generation == b.generation &&
          a.kind == b.kind && a.bytes == b.bytes;
+}
+
+bool LayerEqual(const render::SceneLayer& a, const render::SceneLayer& b) {
+  return a.layer_id == b.layer_id && a.root_id == b.root_id &&
+         a.kind == b.kind && a.z_order == b.z_order && a.modal == b.modal &&
+         a.dim_color == b.dim_color && a.dim_alpha == b.dim_alpha &&
+         a.focus_scope == b.focus_scope &&
+         a.outside_tap_policy == b.outside_tap_policy &&
+         std::equal(std::begin(a.root_card_bounds),
+                    std::end(a.root_card_bounds),
+                    std::begin(b.root_card_bounds)) &&
+         a.visible == b.visible &&
+         a.transition_progress == b.transition_progress &&
+         a.flags == b.flags;
 }
 
 uint32_t FindLayerRoot(
@@ -340,12 +537,20 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   using render::SceneFrame;
   using render::SceneLayer;
   using render::SceneLayerKind;
+  using render::SceneDrawerSide;
+  using render::SceneRenderPath;
+  using render::SceneScrollAxis;
+  using render::SceneScrollState;
+  using render::SceneSemanticRole;
+  using render::SceneViewportOwner;
+  using render::SceneVisualTraitFlags;
   using render::SceneAccessibilityCollectionFlags;
   using render::SceneAccessibilityRole;
   using render::SceneCollectionKind;
   using render::SceneNode;
   using render::SceneNodeFlags;
   using render::SceneNodeKind;
+  using render::SceneOutsideTapPolicy;
   using render::SceneRangeType;
   using render::SceneResource;
   using render::SceneResourceKind;
@@ -375,7 +580,15 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     layer.kind = popup ? SceneLayerKind::kPopup
                        : dialog ? SceneLayerKind::kDialog
                                 : SceneLayerKind::kApp;
-    layer.dim = FloatProp(node, kPropWindowDim, 0.0f);
+    layer.dim_alpha = FloatProp(node, kPropWindowDim, 0.0f);
+    layer.modal = layer.kind == SceneLayerKind::kDialog ||
+                  layer.kind == SceneLayerKind::kSystemOverlay;
+    layer.dim_color = 0xFF000000u;
+    layer.focus_scope = layer.layer_id;
+    layer.outside_tap_policy = popup ? SceneOutsideTapPolicy::kDismiss
+                                     : SceneOutsideTapPolicy::kNone;
+    layer.visible = true;
+    layer.transition_progress = layer.dim_alpha;
     layer.flags = FindProp(node, kPropHasClickListener) != nullptr ? 1u : 0u;
     layer_by_root[node.handle.object_id] = layer.layer_id;
     frame.layers.push_back(layer);
@@ -496,61 +709,37 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     const bool editable = IsEditableView(view);
     const bool plugin = IsPluginView(view);
     const bool surface = IsSurfaceView(view);
-    // 宿主真 View 只保留输入（IME）与视频/表面节点；其余节点不再导出为宿主 View 节点
-    // （宿主不挂载、不由宿主控件绘制），改由宿主画布按节点属性自绘。句柄仍随节点下发，
-    // 仅作为宿主侧反射读取文本状态（text/size/color）的来源。
-    // TextView 也走 UI 桥：lib 侧只保留文本状态，宿主侧由 createView 物化真实
-    // 控件并把文本推过去（否则 guest 的 TextView 只在画布上自绘，桥接不参与）。
-    const bool bridged_text = ClassNameEndsWith(view, "TextView");
-    // 选择类叶子控件（勾选框/单选/开关/进度条/星级）没有文字就不带 TextView
-    // 后缀，此前拿不到宿主句柄、kind 也不是 kHostView，宿主侧物化循环永远
-    // 不处理它们 —— 实测 Selection 段只剩文字标签，控件本体完全不画。
-    const bool bridged_leaf =
-        ClassNameEndsWith(view, "CheckBox") ||
-        ClassNameEndsWith(view, "RadioButton") ||
-        ClassNameEndsWith(view, "ToggleButton") ||
-        ClassNameEndsWith(view, "Switch") ||
-        ClassNameEndsWith(view, "SeekBar") ||
-        ClassNameEndsWith(view, "RatingBar") ||
-        ClassNameEndsWith(view, "CheckedTextView") ||
-        ClassNameEndsWith(view, "DatePicker") ||
-        // 这三个在 guest 侧是纯状态垫片（无子视图、无自绘）：不给宿主句柄就只能
-        // 占着 144/360/660px 的空白高度什么都不画。物化成宿主真控件由平台负责
-        // 绘制（NumberPicker 的滚轮、CalendarView 的日历、SearchView 的搜索框）。
-        ClassNameEndsWith(view, "NumberPicker") ||
-        ClassNameEndsWith(view, "CalendarView") ||
-        ClassNameEndsWith(view, "SearchView") ||
-        // ProgressBar：直装 Basics 段 Switch 下方有一条主题绿进度条，桥接版此前
-        // 是空白——它没进 bridged_leaf，既不是宿主视图、画布上也没有可画内容。
-        ClassNameEndsWith(view, "ProgressBar");
-    // Button 类：lib 的 android.widget.Button 以 TextView 结尾吗？不 —— 类名是
-    // "android.widget.Button"，不以 "TextView" 结尾，所以 bridged_text 不命中，
-    // 此前 Button 只被画布当普通文字画：没有 Material 底色/圆角、文字也不居中
-    // （实测 Network 段 "Fetch Baidu HTML (OkHttp)" 与 Dialog 段按钮全是裸文字）。
-    // 后缀判断同时覆盖 RadioButton/ToggleButton/ImageButton。
-    const bool bridged_button = ClassNameEndsWith(view, "Button");
-    const bool keep_host_view = editable || surface || node.surface_external_active ||
-                                bridged_text || bridged_leaf || bridged_button;
+    // SCN1 v10: presentation is chosen by semantic role (not by host class
+    // names). One node selects exactly one primary render path.
+    node.semantic_role = SemanticRoleForView(view);
+    node.render_path = RenderPathFor(node.semantic_role, view);
+    const bool host_path = node.render_path == SceneRenderPath::kHostView;
+    AddPlatformWidgetProperty(&node, PlatformWidgetForView(view));
     node.host_view_id =
         static_cast<uint32_t>(IntProp(view, kPropHostViewHandle, 0));
-    // VM 侧物化：需要宿主视图（可编辑 / 表面）但还没有宿主句柄时，给一个
-    // 合成句柄（0x40000000 | object_id）。宿主侧拿到 kHostView 节点后按类名
-    // 走 HostUiBridge.createView 真正物化，并把真实句柄写回节点。
-    // 句柄由 object_id 派生，跨帧稳定；真实句柄是小整数，不会与合成段冲突。
-    if (keep_host_view && node.host_view_id == 0) {
+    // Stable synthetic host handle for Host View nodes without a real handle.
+    // The host adapter binding is keyed by objectId + generation.
+    if (host_path && node.host_view_id == 0) {
       node.host_view_id = 0x40000000u | (node.object_id & 0x3FFFFFFFu);
     }
-    node.kind = keep_host_view && node.host_view_id != 0 ? SceneNodeKind::kHostView
-                : editable ? SceneNodeKind::kEditable
-                : plugin ? SceneNodeKind::kPlugin
-                : node.surface_external_active ? SceneNodeKind::kSurface
-                : surface && surface_pixels != nullptr ? SceneNodeKind::kImage
-                : surface ? SceneNodeKind::kSurface
-                : IsViewGroup(view) ? SceneNodeKind::kGroup
-                : text != nullptr ? SceneNodeKind::kText
-                : image != nullptr || encoded != nullptr || surface_pixels != nullptr
-                      ? SceneNodeKind::kImage
-                                                          : SceneNodeKind::kDraw;
+    if (node.render_path == SceneRenderPath::kHostView) {
+      node.kind = node.semantic_role == SceneSemanticRole::kTextEditable
+                      ? SceneNodeKind::kEditable
+                      : SceneNodeKind::kHostView;
+    } else if (node.render_path == SceneRenderPath::kPlugin) {
+      node.kind = node.semantic_role == SceneSemanticRole::kWebContent
+                      ? SceneNodeKind::kPlugin
+                      : SceneNodeKind::kSurface;
+    } else if (node.semantic_role == SceneSemanticRole::kImage) {
+      node.kind = SceneNodeKind::kImage;
+    } else {
+      node.kind = IsViewGroup(view) ? SceneNodeKind::kGroup
+                  : text != nullptr ? SceneNodeKind::kText
+                  : image != nullptr || encoded != nullptr || surface_pixels != nullptr ||
+                            node.guest_image_resource != 0
+                        ? SceneNodeKind::kImage
+                        : SceneNodeKind::kDraw;
+    }
     if (editable) node.flags |= SceneNodeFlags::kSceneNodeEditable;
     if (text != nullptr) {
       node.text = text->s;
@@ -659,6 +848,16 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       node.image_resource_id = resource.resource_id;
       frame.resources.push_back(std::move(resource));
     }
+    // A SurfaceView/TextureView whose guest side only produced a CPU bitmap
+    // (no live external Surface) has no plugin window to own the picture.
+    // Export it as a Canvas image instead of an empty PLUGIN shell.
+    if ((node.semantic_role == SceneSemanticRole::kSurface ||
+         node.semantic_role == SceneSemanticRole::kMedia) &&
+        node.image_resource_id != 0 && node.text.empty() &&
+        !node.surface_external_active) {
+      node.render_path = SceneRenderPath::kCanvas;
+      node.kind = SceneNodeKind::kImage;
+    }
     frame.nodes.push_back(std::move(node));
   }
   std::unordered_map<uint32_t, SceneNode*> by_id;
@@ -681,7 +880,585 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.accessibility_collection_row_span = 1;
     node.accessibility_collection_column_span = 1;
   }
+
+  std::unordered_map<uint32_t, std::pair<int32_t, int32_t>> child_extent;
+  std::unordered_map<uint32_t, const ViewNode*> views_by_id;
+  for (const ViewNode& view : snapshot.nodes) {
+    views_by_id[view.handle.object_id] = &view;
+    if (view.parent_id == kNoObject) continue;
+    int32_t bounds[4] = {0, 0, 0, 0};
+    ReadBounds(view, bounds);
+    auto& extent = child_extent[view.parent_id];
+    extent.first = std::max(extent.first, std::max(bounds[2], bounds[2] - bounds[0]));
+    extent.second = std::max(extent.second, std::max(bounds[3], bounds[3] - bounds[1]));
+  }
+
+  // Post-pass: layer roots, drawers, scroll semantics and visual traits.
+  for (SceneLayer& layer : frame.layers) {
+    auto root = by_id.find(layer.root_id);
+    if (root == by_id.end()) continue;
+    for (int i = 0; i < 4; ++i) layer.root_card_bounds[i] = root->second->bounds[i];
+    if (layer.kind == SceneLayerKind::kDialog) {
+      root->second->semantic_role = SceneSemanticRole::kDialogRoot;
+      root->second->render_path = SceneRenderPath::kCanvas;
+    } else if (layer.kind == SceneLayerKind::kPopup) {
+      root->second->semantic_role = SceneSemanticRole::kPopupRoot;
+      root->second->render_path = SceneRenderPath::kCanvas;
+    }
+  }
+
+  for (SceneNode& node : frame.nodes) {
+    const ViewNode* view = nullptr;
+    auto view_at = views_by_id.find(node.object_id);
+    if (view_at != views_by_id.end()) view = view_at->second;
+    const ViewNode* parent_view = nullptr;
+    auto parent_view_at = views_by_id.find(node.parent_id);
+    if (parent_view_at != views_by_id.end()) parent_view = parent_view_at->second;
+
+    if (parent_view != nullptr &&
+        ClassNameContains(*parent_view, "DrawerLayout")) {
+      const int32_t width = node.bounds[2] - node.bounds[0];
+      const int32_t height = node.bounds[3] - node.bounds[1];
+      if (width >= 120 && width < frame.viewport_width &&
+          height >= frame.viewport_height * 9 / 10) {
+        node.semantic_role = SceneSemanticRole::kDrawer;
+        node.render_path = SceneRenderPath::kCanvas;
+        node.kind = SceneNodeKind::kGroup;
+        node.drawer_side = node.bounds[0] <= 0 ? SceneDrawerSide::kStart
+                                               : SceneDrawerSide::kEnd;
+        node.drawer_open = IntProp(*parent_view, kPropDrawerOpen, 0) != 0;
+        node.drawer_scrim_color = 0xFF000000u;
+        node.drawer_scrim_alpha = 0.6f;
+        if (width > 0) {
+          const float progress = node.drawer_side == SceneDrawerSide::kStart
+              ? static_cast<float>(node.bounds[2]) / static_cast<float>(width)
+              : static_cast<float>(frame.viewport_width - node.bounds[0]) /
+                    static_cast<float>(width);
+          node.drawer_progress =
+              std::max(0.0f, std::min(1.0f, progress));
+        }
+      }
+    }
+
+    if (node.semantic_role == SceneSemanticRole::kScrollable && view != nullptr) {
+      const bool horizontal = ClassNameContains(*view, "Horizontal");
+      node.scroll_axis = horizontal ? SceneScrollAxis::kHorizontal
+                                    : SceneScrollAxis::kVertical;
+      node.viewport_owner = SceneViewportOwner::kGuestView;
+      node.scroll_state = SceneScrollState::kIdle;
+      node.scroll_viewport[0] = std::max(0, node.bounds[2] - node.bounds[0]);
+      node.scroll_viewport[1] = std::max(0, node.bounds[3] - node.bounds[1]);
+      auto extent = child_extent.find(node.object_id);
+      const int32_t content_width = extent == child_extent.end() ? 0 : extent->second.first;
+      const int32_t content_height = extent == child_extent.end() ? 0 : extent->second.second;
+      node.scroll_content[0] = std::max(node.scroll_viewport[0], content_width);
+      node.scroll_content[1] = std::max(node.scroll_viewport[1], content_height);
+      const PropValue* scroll = FindProp(*view, kPropScroll);
+      if (scroll != nullptr) {
+        node.scroll_offset[0] = scroll->rect[0];
+        node.scroll_offset[1] = scroll->rect[1];
+      }
+      node.scroll_range[0] =
+          std::max(0, node.scroll_content[0] - node.scroll_viewport[0]);
+      node.scroll_range[1] =
+          std::max(0, node.scroll_content[1] - node.scroll_viewport[1]);
+    }
+
+    uint32_t traits = 0;
+    if ((node.flags & SceneNodeFlags::kSceneNodeClickable) != 0) {
+      traits |= SceneVisualTraitFlags::kSceneTraitClickable;
+    }
+    if ((node.flags & SceneNodeFlags::kSceneNodeLongClickable) != 0) {
+      traits |= SceneVisualTraitFlags::kSceneTraitLongClickable;
+    }
+    if ((node.flags & SceneNodeFlags::kSceneNodeCheckable) != 0) {
+      traits |= SceneVisualTraitFlags::kSceneTraitCheckable;
+    }
+    if ((node.flags & SceneNodeFlags::kSceneNodeSelectable) != 0) {
+      traits |= SceneVisualTraitFlags::kSceneTraitSelectable;
+    }
+    if ((node.flags & SceneNodeFlags::kSceneNodeFocusable) != 0) {
+      traits |= SceneVisualTraitFlags::kSceneTraitFocusable;
+    }
+    if (node.scroll_axis == SceneScrollAxis::kHorizontal) {
+      traits |= SceneVisualTraitFlags::kSceneTraitHorizontalScroll;
+    } else if (node.scroll_axis == SceneScrollAxis::kVertical) {
+      traits |= SceneVisualTraitFlags::kSceneTraitVerticalScroll;
+    }
+    if (!node.text.empty()) traits |= SceneVisualTraitFlags::kSceneTraitHasText;
+    if (node.image_resource_id != 0 || node.guest_image_resource != 0) {
+      traits |= SceneVisualTraitFlags::kSceneTraitHasImage;
+    }
+    if (node.has_menu) traits |= SceneVisualTraitFlags::kSceneTraitHasMenu;
+    if (node.has_nav_icon) {
+      traits |= SceneVisualTraitFlags::kSceneTraitHasNavigation;
+    }
+    node.visual_traits = traits;
+  }
   return frame;
+}
+
+struct PendingRefs {
+  std::vector<uint32_t> node_refs;
+  std::vector<uint32_t> resource_refs;
+};
+
+bool FixedPropertyLength(render::ScenePropertyType type, uint32_t* length) {
+  using Type = render::ScenePropertyType;
+  switch (type) {
+    case Type::kBool: *length = 1; return true;
+    case Type::kI32:
+    case Type::kU32:
+    case Type::kF32:
+    case Type::kColorArgb:
+    case Type::kNodeRef:
+    case Type::kResourceRef: *length = 4; return true;
+    case Type::kRectI32: *length = 16; return true;
+    case Type::kPointI32: *length = 8; return true;
+    case Type::kStringUtf8:
+    case Type::kBytes: *length = 0; return true;
+  }
+  return false;
+}
+
+uint32_t ReadU32(const std::vector<uint8_t>& bytes) {
+  if (bytes.size() < 4) return 0;
+  return static_cast<uint32_t>(bytes[0]) |
+         (static_cast<uint32_t>(bytes[1]) << 8) |
+         (static_cast<uint32_t>(bytes[2]) << 16) |
+         (static_cast<uint32_t>(bytes[3]) << 24);
+}
+
+bool IsKnownPropertyKey(uint16_t key) {
+  return key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget);
+}
+
+void WriteProperties(std::vector<uint8_t>* out,
+                     const std::vector<render::SceneProperty>& properties) {
+  PutU32(out, static_cast<uint32_t>(properties.size()));
+  for (const render::SceneProperty& property : properties) {
+    PutU16(out, property.key);
+    PutU8(out, static_cast<uint8_t>(property.type));
+    PutU32(out, static_cast<uint32_t>(property.payload.size()));
+    out->insert(out->end(), property.payload.begin(), property.payload.end());
+  }
+}
+
+bool ReadProperties(Reader& in, render::SceneNode* node, PendingRefs* pending,
+                    std::string* error) {
+  auto fail = [&](const char* message) {
+    if (error != nullptr) *error = message;
+    return false;
+  };
+  uint32_t count = 0;
+  if (!in.U32(&count) || count > kSceneMaxPropertiesPerNode) {
+    return fail("bad scene property count");
+  }
+  std::unordered_set<uint16_t> seen;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint16_t key = 0;
+    uint8_t type_value = 0;
+    uint32_t length = 0;
+    if (!in.U16(&key) || !in.U8(&type_value) || !in.U32(&length)) {
+      return fail("short scene property");
+    }
+    if (type_value < 1 || type_value > 11) {
+      return fail("bad scene property type");
+    }
+    const auto type = static_cast<render::ScenePropertyType>(type_value);
+    uint32_t fixed_length = 0;
+    if (!FixedPropertyLength(type, &fixed_length)) {
+      return fail("bad scene property type");
+    }
+    if (fixed_length != 0 && length != fixed_length) {
+      return fail("bad scene property length");
+    }
+    if (length > kSceneMaxPropertyBytes) {
+      return fail("scene property overflow");
+    }
+    if (!seen.insert(key).second) {
+      return fail("duplicate scene property key");
+    }
+    const bool known = IsKnownPropertyKey(key);
+    const bool is_ref = type == render::ScenePropertyType::kNodeRef ||
+                        type == render::ScenePropertyType::kResourceRef;
+    if (!known && !is_ref) {
+      if (!in.Skip(length)) return fail("short scene property payload");
+      continue;
+    }
+    std::vector<uint8_t> payload;
+    if (!in.Take(length, &payload)) return fail("short scene property payload");
+    if (type == render::ScenePropertyType::kNodeRef) {
+      if (pending != nullptr) pending->node_refs.push_back(ReadU32(payload));
+    } else if (type == render::ScenePropertyType::kResourceRef) {
+      if (pending != nullptr) pending->resource_refs.push_back(ReadU32(payload));
+    }
+    if (known) {
+      if (key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget) &&
+          type != render::ScenePropertyType::kU32) {
+        return fail("scene property type mismatch");
+      }
+      render::SceneProperty property;
+      property.key = key;
+      property.type = type;
+      property.payload = std::move(payload);
+      node->properties.push_back(std::move(property));
+    }
+  }
+  return true;
+}
+
+void WriteLayer(std::vector<uint8_t>* out, const render::SceneLayer& layer) {
+  PutU32(out, layer.layer_id);
+  PutU32(out, layer.root_id);
+  PutU8(out, static_cast<uint8_t>(layer.kind));
+  PutU8(out, layer.modal ? 1 : 0);
+  PutU8(out, static_cast<uint8_t>(layer.outside_tap_policy));
+  PutU8(out, layer.visible ? 1 : 0);
+  PutI32(out, layer.z_order);
+  PutU32(out, layer.dim_color);
+  PutF32(out, layer.dim_alpha);
+  PutU32(out, layer.focus_scope);
+  for (int32_t value : layer.root_card_bounds) PutI32(out, value);
+  PutF32(out, layer.transition_progress);
+  PutU32(out, layer.flags);
+}
+
+bool ReadLayer(Reader& in, render::SceneLayer* layer, std::string* error) {
+  auto fail = [&](const char* message) {
+    if (error != nullptr) *error = message;
+    return false;
+  };
+  uint8_t kind = 0;
+  uint8_t modal = 0;
+  uint8_t outside_tap = 0;
+  uint8_t visible = 0;
+  if (!in.U32(&layer->layer_id) || !in.U32(&layer->root_id) ||
+      !in.U8(&kind) || !in.U8(&modal) || !in.U8(&outside_tap) ||
+      !in.U8(&visible) || !in.I32(&layer->z_order) ||
+      !in.U32(&layer->dim_color) || !in.F32(&layer->dim_alpha) ||
+      !in.U32(&layer->focus_scope)) {
+    return fail("short scene layer");
+  }
+  for (int32_t& value : layer->root_card_bounds) {
+    if (!in.I32(&value)) return fail("short scene layer");
+  }
+  if (!in.F32(&layer->transition_progress) || !in.U32(&layer->flags)) {
+    return fail("short scene layer");
+  }
+  if (kind < 1 || kind > 4) return fail("bad scene layer kind");
+  if (outside_tap > 2) return fail("bad scene layer tap policy");
+  layer->kind = static_cast<render::SceneLayerKind>(kind);
+  layer->modal = modal != 0;
+  layer->outside_tap_policy =
+      static_cast<render::SceneOutsideTapPolicy>(outside_tap);
+  layer->visible = visible != 0;
+  return true;
+}
+
+void WriteNode(std::vector<uint8_t>* out, const render::SceneNode& node) {
+  PutU32(out, node.object_id);
+  PutU32(out, node.node_generation);
+  PutU32(out, node.layer_id);
+  PutU32(out, node.parent_id);
+  PutU32(out, node.child_index);
+  PutU8(out, static_cast<uint8_t>(node.render_path));
+  PutU8(out, static_cast<uint8_t>(node.semantic_role));
+  PutU8(out, static_cast<uint8_t>(node.kind));
+  PutU8(out, node.surface_external_active ? 1 : 0);
+  PutU32(out, node.visual_traits);
+  PutU32(out, node.host_view_id);
+  PutI32(out, node.guest_view_id);
+  PutI32(out, node.guest_surface_id);
+  for (int32_t value : node.bounds) PutI32(out, value);
+  for (float value : node.matrix) PutF32(out, value);
+  for (int32_t value : node.clip) PutI32(out, value);
+  PutF32(out, node.z_order);
+  for (int32_t value : node.overscroll) PutI32(out, value);
+  PutF32(out, node.alpha);
+  PutF32(out, node.elevation);
+  PutU32(out, node.flags);
+  PutU32(out, node.background_color);
+  PutU32(out, node.background_tint);
+  PutU32(out, node.draw_resource_id);
+  PutU32(out, node.image_resource_id);
+  PutU32(out, node.text_span_resource_id);
+  PutU32(out, node.background_resource_id);
+  PutI32(out, node.guest_image_resource);
+  PutI32(out, node.guest_background_resource);
+  PutI32(out, node.image_scale_type);
+  PutI32(out, node.input_type);
+  PutString(out, node.text);
+  PutF32(out, node.text_size);
+  PutU32(out, node.text_color);
+  PutI32(out, node.text_gravity);
+  PutI32(out, node.text_max_lines);
+  PutI32(out, node.text_ellipsize);
+  PutI32(out, node.text_style);
+  PutF32(out, node.letter_spacing);
+  PutF32(out, node.line_spacing_extra);
+  PutF32(out, node.line_spacing_multiplier);
+  PutU8(out, node.include_font_padding ? 1 : 0);
+  PutU8(out, node.has_nav_icon ? 1 : 0);
+  PutU8(out, node.has_menu ? 1 : 0);
+  for (int i = 0; i < 4; ++i) PutI32(out, node.padding[i]);
+  PutString(out, node.content_description);
+  PutString(out, node.subtitle);
+  PutString(out, node.class_name);
+  PutU8(out, static_cast<uint8_t>(node.accessibility_role));
+  PutU8(out, node.accessibility_importance);
+  PutU8(out, node.accessibility_live_region);
+  PutU8(out, static_cast<uint8_t>(node.accessibility_range_type));
+  PutU8(out, static_cast<uint8_t>(node.accessibility_collection_kind));
+  PutU8(out, node.accessibility_collection_selection_mode);
+  PutU8(out, node.accessibility_collection_flags);
+  PutU8(out, 0);
+  PutF32(out, node.accessibility_range_min);
+  PutF32(out, node.accessibility_range_max);
+  PutF32(out, node.accessibility_range_current);
+  PutI32(out, node.accessibility_collection_rows);
+  PutI32(out, node.accessibility_collection_columns);
+  PutI32(out, node.accessibility_collection_row);
+  PutI32(out, node.accessibility_collection_column);
+  PutI32(out, node.accessibility_collection_row_span);
+  PutI32(out, node.accessibility_collection_column_span);
+  PutU8(out, node.checked);
+  PutU8(out, node.num_stars);
+  PutI32(out, node.progress);
+  PutI32(out, node.progress_max);
+  PutF32(out, node.rating);
+  PutU32(out, node.accent_color);
+  PutU32(out, node.icon_tint);
+  PutU8(out, static_cast<uint8_t>(node.scroll_axis));
+  PutU8(out, static_cast<uint8_t>(node.scroll_state));
+  PutU8(out, static_cast<uint8_t>(node.viewport_owner));
+  PutU8(out, static_cast<uint8_t>(node.drawer_side));
+  PutU8(out, node.drawer_open ? 1 : 0);
+  PutU8(out, 0);
+  PutF32(out, node.drawer_progress);
+  PutF32(out, node.drawer_scrim_alpha);
+  PutU32(out, node.drawer_scrim_color);
+  for (int32_t value : node.scroll_viewport) PutI32(out, value);
+  for (int32_t value : node.scroll_content) PutI32(out, value);
+  for (int32_t value : node.scroll_offset) PutI32(out, value);
+  for (int32_t value : node.scroll_range) PutI32(out, value);
+  WriteProperties(out, node.properties);
+}
+
+bool ReadNode(Reader& in, render::SceneNode* node, PendingRefs* pending,
+              std::string* error) {
+  auto fail = [&](const char* message) {
+    if (error != nullptr) *error = message;
+    return false;
+  };
+  uint8_t render_path = 0;
+  uint8_t semantic_role = 0;
+  uint8_t kind = 0;
+  uint8_t surface_external_active = 0;
+  uint8_t include_font_padding = 0;
+  uint8_t has_nav_icon = 0;
+  uint8_t has_menu = 0;
+  uint8_t accessibility_role = 0;
+  uint8_t accessibility_range_type = 0;
+  uint8_t accessibility_collection_kind = 0;
+  uint8_t scroll_axis = 0;
+  uint8_t scroll_state = 0;
+  uint8_t viewport_owner = 0;
+  uint8_t drawer_side = 0;
+  uint8_t drawer_open = 0;
+  if (!in.U32(&node->object_id) || !in.U32(&node->node_generation) ||
+      !in.U32(&node->layer_id) || !in.U32(&node->parent_id) ||
+      !in.U32(&node->child_index) || !in.U8(&render_path) ||
+      !in.U8(&semantic_role) || !in.U8(&kind) ||
+      !in.U8(&surface_external_active) || !in.U32(&node->visual_traits) ||
+      !in.U32(&node->host_view_id) || !in.I32(&node->guest_view_id) ||
+      !in.I32(&node->guest_surface_id)) {
+    return fail("short scene node");
+  }
+  if (render_path < 1 || render_path > 3) return fail("bad scene render path");
+  if (semantic_role > 17) return fail("bad scene semantic role");
+  if (kind < 1 || kind > 8) return fail("bad scene node kind");
+  node->render_path = static_cast<render::SceneRenderPath>(render_path);
+  node->semantic_role = static_cast<render::SceneSemanticRole>(semantic_role);
+  node->kind = static_cast<render::SceneNodeKind>(kind);
+  node->surface_external_active = surface_external_active != 0;
+  for (int32_t& value : node->bounds) {
+    if (!in.I32(&value)) return fail("short scene bounds");
+  }
+  for (float& value : node->matrix) {
+    if (!in.F32(&value)) return fail("short scene matrix");
+  }
+  for (int32_t& value : node->clip) {
+    if (!in.I32(&value)) return fail("short scene clip");
+  }
+  if (!in.F32(&node->z_order)) return fail("short scene node");
+  for (int32_t& value : node->overscroll) {
+    if (!in.I32(&value)) return fail("short scene overscroll");
+  }
+  if (!in.F32(&node->alpha) || !in.F32(&node->elevation) ||
+      !in.U32(&node->flags) || !in.U32(&node->background_color) ||
+      !in.U32(&node->background_tint) || !in.U32(&node->draw_resource_id) ||
+      !in.U32(&node->image_resource_id) ||
+      !in.U32(&node->text_span_resource_id) ||
+      !in.U32(&node->background_resource_id) ||
+      !in.I32(&node->guest_image_resource) ||
+      !in.I32(&node->guest_background_resource) ||
+      !in.I32(&node->image_scale_type) || !in.I32(&node->input_type) ||
+      !in.String(&node->text) || !in.F32(&node->text_size) ||
+      !in.U32(&node->text_color) || !in.I32(&node->text_gravity) ||
+      !in.I32(&node->text_max_lines) || !in.I32(&node->text_ellipsize) ||
+      !in.I32(&node->text_style) || !in.F32(&node->letter_spacing) ||
+      !in.F32(&node->line_spacing_extra) ||
+      !in.F32(&node->line_spacing_multiplier) ||
+      !in.U8(&include_font_padding) || !in.U8(&has_nav_icon) ||
+      !in.U8(&has_menu) || !in.I32(&node->padding[0]) ||
+      !in.I32(&node->padding[1]) || !in.I32(&node->padding[2]) ||
+      !in.I32(&node->padding[3]) || !in.String(&node->content_description) ||
+      !in.String(&node->subtitle) || !in.String(&node->class_name) ||
+      !in.U8(&accessibility_role) || !in.U8(&node->accessibility_importance) ||
+      !in.U8(&node->accessibility_live_region) ||
+      !in.U8(&accessibility_range_type) ||
+      !in.U8(&accessibility_collection_kind) ||
+      !in.U8(&node->accessibility_collection_selection_mode) ||
+      !in.U8(&node->accessibility_collection_flags) || !in.Skip(1) ||
+      !in.F32(&node->accessibility_range_min) ||
+      !in.F32(&node->accessibility_range_max) ||
+      !in.F32(&node->accessibility_range_current) ||
+      !in.I32(&node->accessibility_collection_rows) ||
+      !in.I32(&node->accessibility_collection_columns) ||
+      !in.I32(&node->accessibility_collection_row) ||
+      !in.I32(&node->accessibility_collection_column) ||
+      !in.I32(&node->accessibility_collection_row_span) ||
+      !in.I32(&node->accessibility_collection_column_span) ||
+      !in.U8(&node->checked) || !in.U8(&node->num_stars) ||
+      !in.I32(&node->progress) || !in.I32(&node->progress_max) ||
+      !in.F32(&node->rating) || !in.U32(&node->accent_color) ||
+      !in.U32(&node->icon_tint) || !in.U8(&scroll_axis) ||
+      !in.U8(&scroll_state) || !in.U8(&viewport_owner) ||
+      !in.U8(&drawer_side) || !in.U8(&drawer_open) || !in.Skip(1) ||
+      !in.F32(&node->drawer_progress) ||
+      !in.F32(&node->drawer_scrim_alpha) ||
+      !in.U32(&node->drawer_scrim_color)) {
+    return fail("short scene node payload");
+  }
+  if (accessibility_role > 13) return fail("bad accessibility role");
+  if (accessibility_range_type > 3) return fail("bad accessibility range");
+  if (accessibility_collection_kind > 2) {
+    return fail("bad accessibility collection");
+  }
+  if (scroll_axis > 2) return fail("bad scroll axis");
+  if (scroll_state > 3) return fail("bad scroll state");
+  if (viewport_owner < 1 || viewport_owner > 2) {
+    return fail("bad viewport owner");
+  }
+  if (drawer_side < 1 || drawer_side > 2) return fail("bad drawer side");
+  for (int32_t& value : node->scroll_viewport) {
+    if (!in.I32(&value)) return fail("short scene scroll");
+  }
+  for (int32_t& value : node->scroll_content) {
+    if (!in.I32(&value)) return fail("short scene scroll");
+  }
+  for (int32_t& value : node->scroll_offset) {
+    if (!in.I32(&value)) return fail("short scene scroll");
+  }
+  for (int32_t& value : node->scroll_range) {
+    if (!in.I32(&value)) return fail("short scene scroll");
+  }
+  node->include_font_padding = include_font_padding != 0;
+  node->has_nav_icon = has_nav_icon != 0;
+  node->has_menu = has_menu != 0;
+  node->accessibility_role =
+      static_cast<render::SceneAccessibilityRole>(accessibility_role);
+  node->accessibility_range_type =
+      static_cast<render::SceneRangeType>(accessibility_range_type);
+  node->accessibility_collection_kind =
+      static_cast<render::SceneCollectionKind>(accessibility_collection_kind);
+  node->scroll_axis = static_cast<render::SceneScrollAxis>(scroll_axis);
+  node->scroll_state = static_cast<render::SceneScrollState>(scroll_state);
+  node->viewport_owner = static_cast<render::SceneViewportOwner>(viewport_owner);
+  node->drawer_side = static_cast<render::SceneDrawerSide>(drawer_side);
+  node->drawer_open = drawer_open != 0;
+  if (!ReadProperties(in, node, pending, error)) return false;
+  return true;
+}
+
+void WriteResource(std::vector<uint8_t>* out,
+                   const render::SceneResource& resource) {
+  PutU32(out, resource.resource_id);
+  PutU32(out, resource.generation);
+  PutU8(out, static_cast<uint8_t>(resource.kind));
+  PutU8(out, 0);
+  PutU16(out, 0);
+  PutBytes(out, resource.bytes);
+}
+
+bool ReadResource(Reader& in, render::SceneResource* resource,
+                  std::string* error) {
+  auto fail = [&](const char* message) {
+    if (error != nullptr) *error = message;
+    return false;
+  };
+  uint8_t kind = 0;
+  if (!in.U32(&resource->resource_id) || !in.U32(&resource->generation) ||
+      !in.U8(&kind) || !in.Skip(3)) {
+    return fail("short scene resource");
+  }
+  if (kind < 1 || kind > 5) return fail("bad scene resource kind");
+  if (!in.Bytes(&resource->bytes, kSceneMaxResourceBytes)) {
+    return fail("short scene resource");
+  }
+  resource->kind = static_cast<render::SceneResourceKind>(kind);
+  return true;
+}
+
+std::vector<uint8_t> WrapSceneEnvelope(uint8_t kind, uint32_t revision,
+                                       uint32_t flags,
+                                       const std::vector<uint8_t>& payload) {
+  std::vector<uint8_t> out;
+  out.reserve(kSceneHeaderBytes + payload.size());
+  out.push_back('S');
+  out.push_back('C');
+  out.push_back('N');
+  out.push_back('1');
+  PutU16(&out, kSceneProtocolVersion);
+  PutU8(&out, kind);
+  PutU32(&out, flags);
+  PutU32(&out, revision);
+  PutU32(&out, static_cast<uint32_t>(payload.size()));
+  out.insert(out.end(), payload.begin(), payload.end());
+  return out;
+}
+
+struct EnvelopeHeader {
+  uint32_t flags = 0;
+  uint32_t revision = 0;
+  uint32_t payload_size = 0;
+};
+
+bool ReadEnvelopeHeader(const uint8_t* data, size_t size, uint8_t expected_kind,
+                        EnvelopeHeader* header, std::string* error) {
+  auto fail = [&](const char* message) {
+    if (error != nullptr) *error = message;
+    return false;
+  };
+  if (data == nullptr || header == nullptr) return fail("null scene input");
+  if (size < kSceneHeaderBytes || std::memcmp(data, "SCN1", 4) != 0) {
+    return fail("bad scene magic");
+  }
+  Reader in(data, size);
+  if (!in.Skip(4)) return fail("short scene header");
+  uint16_t version = 0;
+  uint8_t kind = 0;
+  if (!in.U16(&version) || !in.U8(&kind) || !in.U32(&header->flags) ||
+      !in.U32(&header->revision) || !in.U32(&header->payload_size)) {
+    return fail("short scene header");
+  }
+  if (version != kSceneProtocolVersion) return fail("unsupported scene version");
+  if (kind != expected_kind) return fail("unexpected scene kind");
+  if (header->payload_size != size - kSceneHeaderBytes) {
+    return fail("scene payload length mismatch");
+  }
+  return true;
 }
 
 std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
@@ -690,113 +1467,144 @@ std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
   PutI32(&payload, frame.viewport_height);
   PutU32(&payload, static_cast<uint32_t>(frame.layers.size()));
   for (const render::SceneLayer& layer : frame.layers) {
-    PutU32(&payload, layer.layer_id);
-    PutU32(&payload, layer.root_id);
-    PutU8(&payload, static_cast<uint8_t>(layer.kind));
-    PutU8(&payload, 0);
-    PutU16(&payload, 0);
-    PutI32(&payload, layer.z_order);
-    PutF32(&payload, layer.dim);
-    PutU32(&payload, layer.flags);
+    WriteLayer(&payload, layer);
   }
   PutU32(&payload, static_cast<uint32_t>(frame.nodes.size()));
   for (const render::SceneNode& node : frame.nodes) {
-    PutU32(&payload, node.object_id);
-    PutU32(&payload, node.node_generation);
-    PutU32(&payload, node.layer_id);
-    PutU32(&payload, node.parent_id);
-    PutU32(&payload, node.child_index);
-    PutI32(&payload, node.guest_view_id);
-    PutI32(&payload, node.guest_surface_id);
-    PutU8(&payload, static_cast<uint8_t>(node.kind));
-    PutU8(&payload, node.surface_external_active ? 1 : 0);
-    PutU32(&payload, node.host_view_id);
-    for (int32_t value : node.bounds) PutI32(&payload, value);
-    for (float value : node.matrix) PutF32(&payload, value);
-    for (int32_t value : node.clip) PutI32(&payload, value);
-    for (int32_t value : node.overscroll) PutI32(&payload, value);
-    PutF32(&payload, node.alpha);
-    PutF32(&payload, node.elevation);
-    PutF32(&payload, node.z_order);
-    PutU32(&payload, node.background_color);
-    PutU32(&payload, node.flags);
-    PutU32(&payload, node.draw_resource_id);
-    PutU32(&payload, node.image_resource_id);
-    PutU32(&payload, node.background_resource_id);
-    PutI32(&payload, node.guest_image_resource);
-    PutI32(&payload, node.guest_background_resource);
-    PutI32(&payload, node.image_scale_type);
-    PutI32(&payload, node.input_type);
-    PutU32(&payload, node.background_tint);
-    PutI32(&payload, node.text_gravity);
-    PutI32(&payload, node.text_max_lines);
-    PutI32(&payload, node.text_ellipsize);
-    PutI32(&payload, node.text_style);
-    PutF32(&payload, node.letter_spacing);
-    PutF32(&payload, node.line_spacing_extra);
-    PutF32(&payload, node.line_spacing_multiplier);
-    PutU8(&payload, node.include_font_padding ? 1 : 0);
-    // 原 reserved 字节：承载 Toolbar 导航图标标记（帧长不变）。
-    PutU8(&payload, node.has_nav_icon ? 1 : 0);
-    for (int i = 0; i < 4; ++i) PutI32(&payload, node.padding[i]);
-    // 原 version 占位：低字节承载「Toolbar 有菜单项」标记。
-    PutU16(&payload, node.has_menu ? 1 : 0);
-    PutU32(&payload, node.text_span_resource_id);
-    PutString(&payload, node.text);
-    PutF32(&payload, node.text_size);
-    PutU32(&payload, node.text_color);
-    PutString(&payload, node.content_description);
-    // 节点类名：宿主按它物化真实控件（TextView/Switch/…），而不是一律建容器。
-    PutString(&payload, node.class_name);
-    PutString(&payload, node.subtitle);
-    PutU8(&payload, static_cast<uint8_t>(node.accessibility_role));
-    PutU8(&payload, node.accessibility_importance);
-    PutU8(&payload, node.accessibility_live_region);
-    PutU8(&payload, static_cast<uint8_t>(node.accessibility_range_type));
-    PutU8(&payload, static_cast<uint8_t>(node.accessibility_collection_kind));
-    PutU8(&payload, node.accessibility_collection_selection_mode);
-    PutU8(&payload, node.accessibility_collection_flags);
-    PutU8(&payload, 0);
-    PutF32(&payload, node.accessibility_range_min);
-    PutF32(&payload, node.accessibility_range_max);
-    PutF32(&payload, node.accessibility_range_current);
-    PutI32(&payload, node.accessibility_collection_rows);
-    PutI32(&payload, node.accessibility_collection_columns);
-    PutI32(&payload, node.accessibility_collection_row);
-    PutI32(&payload, node.accessibility_collection_column);
-    PutI32(&payload, node.accessibility_collection_row_span);
-    PutI32(&payload, node.accessibility_collection_column_span);
-    PutU8(&payload, node.checked);
-    PutU8(&payload, node.num_stars);
-    PutI32(&payload, node.progress);
-    PutI32(&payload, node.progress_max);
-    PutF32(&payload, node.rating);
-    PutU32(&payload, node.accent_color);
-    PutU32(&payload, node.icon_tint);
+    WriteNode(&payload, node);
   }
   PutU32(&payload, static_cast<uint32_t>(frame.resources.size()));
   for (const render::SceneResource& resource : frame.resources) {
-    PutU32(&payload, resource.resource_id);
-    PutU32(&payload, resource.generation);
-    PutU8(&payload, static_cast<uint8_t>(resource.kind));
-    PutU8(&payload, 0);
-    PutU16(&payload, 0);
-    PutBytes(&payload, resource.bytes);
+    WriteResource(&payload, resource);
   }
+  return WrapSceneEnvelope(kSceneFrameKindFull, frame.revision, 0, payload);
+}
 
-  std::vector<uint8_t> out;
-  out.reserve(kSceneHeaderBytes + payload.size());
-  out.push_back('S');
-  out.push_back('C');
-  out.push_back('N');
-  out.push_back('1');
-  PutU16(&out, kSceneProtocolVersion);
-  PutU8(&out, kSceneFrameKindFull);
-  PutU8(&out, 0);
-  PutU32(&out, frame.revision);
-  PutU32(&out, static_cast<uint32_t>(payload.size()));
-  out.insert(out.end(), payload.begin(), payload.end());
-  return out;
+bool ValidateSceneFrame(const render::SceneFrame& frame, std::string* error) {
+  auto fail = [&](const char* message) {
+    if (error != nullptr) *error = message;
+    return false;
+  };
+  if (frame.layers.size() > kSceneMaxLayers) return fail("too many scene layers");
+  if (frame.nodes.size() > kSceneMaxNodes) return fail("too many scene nodes");
+  if (frame.resources.size() > kSceneMaxResources) {
+    return fail("too many scene resources");
+  }
+  std::unordered_map<uint32_t, const render::SceneLayer*> layers;
+  for (const render::SceneLayer& layer : frame.layers) {
+    if (!layers.emplace(layer.layer_id, &layer).second) {
+      return fail("duplicate scene layer id");
+    }
+  }
+  std::unordered_map<uint32_t, const render::SceneNode*> nodes;
+  nodes.reserve(frame.nodes.size());
+  for (const render::SceneNode& node : frame.nodes) {
+    if (!nodes.emplace(node.object_id, &node).second) {
+      return fail("duplicate scene node id");
+    }
+  }
+  std::unordered_map<uint32_t, const render::SceneResource*> resources;
+  resources.reserve(frame.resources.size());
+  size_t total_resource_bytes = 0;
+  for (const render::SceneResource& resource : frame.resources) {
+    if (!resources.emplace(resource.resource_id, &resource).second) {
+      return fail("duplicate scene resource id");
+    }
+    total_resource_bytes += resource.bytes.size();
+    if (total_resource_bytes > kSceneMaxResourceBytes) {
+      return fail("scene resources overflow");
+    }
+  }
+  for (const render::SceneLayer& layer : frame.layers) {
+    auto root = nodes.find(layer.root_id);
+    if (root == nodes.end()) return fail("scene layer root missing");
+    if (root->second->layer_id != layer.layer_id) {
+      return fail("scene layer root mismatch");
+    }
+    if (layer.focus_scope != 0 && layers.find(layer.focus_scope) == layers.end()) {
+      return fail("scene focus scope missing");
+    }
+  }
+  for (const render::SceneNode& node : frame.nodes) {
+    if (layers.find(node.layer_id) == layers.end()) {
+      return fail("scene node layer missing");
+    }
+    if (node.parent_id != kNoObject && nodes.find(node.parent_id) == nodes.end()) {
+      return fail("scene node parent missing");
+    }
+    if (node.parent_id == node.object_id) return fail("scene node parent cycle");
+    if (node.draw_resource_id != 0 &&
+        resources.find(node.draw_resource_id) == resources.end()) {
+      return fail("scene node draw resource missing");
+    }
+    if (node.image_resource_id != 0 &&
+        resources.find(node.image_resource_id) == resources.end()) {
+      return fail("scene node image resource missing");
+    }
+    if (node.text_span_resource_id != 0 &&
+        resources.find(node.text_span_resource_id) == resources.end()) {
+      return fail("scene node text resource missing");
+    }
+    if (node.background_resource_id != 0 &&
+        resources.find(node.background_resource_id) == resources.end()) {
+      return fail("scene node background resource missing");
+    }
+    std::unordered_set<uint16_t> seen_keys;
+    for (const render::SceneProperty& property : node.properties) {
+      if (!seen_keys.insert(property.key).second) {
+        return fail("duplicate scene property key");
+      }
+      uint32_t fixed_length = 0;
+      if (!FixedPropertyLength(property.type, &fixed_length)) {
+        return fail("bad scene property type");
+      }
+      if (property.payload.size() > kSceneMaxPropertyBytes) {
+        return fail("scene property overflow");
+      }
+      if (fixed_length != 0 && property.payload.size() != fixed_length) {
+        return fail("bad scene property length");
+      }
+      if (property.key ==
+              static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget) &&
+          property.type != render::ScenePropertyType::kU32) {
+        return fail("scene property type mismatch");
+      }
+      if (property.type == render::ScenePropertyType::kNodeRef) {
+        if (nodes.find(ReadU32(property.payload)) == nodes.end()) {
+          return fail("scene node reference missing");
+        }
+      } else if (property.type == render::ScenePropertyType::kResourceRef) {
+        if (resources.find(ReadU32(property.payload)) == resources.end()) {
+          return fail("scene resource reference missing");
+        }
+      }
+    }
+  }
+  // Detect cycles in the parent chain in linear time.
+  std::unordered_map<uint32_t, uint8_t> state;
+  for (const render::SceneNode& node : frame.nodes) {
+    uint32_t current = node.object_id;
+    std::vector<uint32_t> stack;
+    while (current != kNoObject) {
+      auto known = state.find(current);
+      if (known != state.end()) {
+        if (known->second == 1) return fail("scene node parent cycle");
+        break;
+      }
+      state[current] = 1;
+      stack.push_back(current);
+      auto parent = nodes.find(current)->second->parent_id;
+      if (parent == kNoObject) {
+        current = kNoObject;
+        break;
+      }
+      auto parent_node = nodes.find(parent);
+      if (parent_node == nodes.end()) return fail("scene node parent missing");
+      current = parent;
+    }
+    for (uint32_t id : stack) state[id] = 2;
+  }
+  return true;
 }
 
 bool ParseSceneFrame(const uint8_t* data, size_t size,
@@ -805,156 +1613,145 @@ bool ParseSceneFrame(const uint8_t* data, size_t size,
     if (error != nullptr) *error = message;
     return false;
   };
-  if (data == nullptr || frame == nullptr) return fail("null scene input");
-  if (size < kSceneHeaderBytes ||
-      std::memcmp(data, "SCN1", 4) != 0) {
-    return fail("bad scene magic");
+  if (frame == nullptr) return fail("null scene input");
+  EnvelopeHeader header;
+  if (!ReadEnvelopeHeader(data, size, kSceneFrameKindFull, &header, error)) {
+    return false;
   }
-  Reader header(data, size);
-  uint8_t magic[4] = {};
-  for (uint8_t& byte : magic) {
-    if (!header.U8(&byte)) return fail("short scene header");
-  }
-  uint16_t version = 0;
-  uint8_t kind = 0;
-  uint8_t reserved = 0;
-  uint32_t revision = 0;
-  uint32_t payload_size = 0;
-  if (!header.U16(&version) || !header.U8(&kind) || !header.U8(&reserved) ||
-      !header.U32(&revision) || !header.U32(&payload_size)) {
-    return fail("short scene header");
-  }
-  if (version != kSceneProtocolVersion || kind != kSceneFrameKindFull) {
-    return fail("unsupported scene version");
-  }
-  if (payload_size > size - kSceneHeaderBytes) return fail("scene payload overflow");
-  Reader in(data + kSceneHeaderBytes, payload_size);
-
+  Reader in(data + kSceneHeaderBytes, header.payload_size);
   render::SceneFrame parsed;
-  parsed.revision = revision;
+  parsed.revision = header.revision;
   if (!in.I32(&parsed.viewport_width) || !in.I32(&parsed.viewport_height)) {
     return fail("short scene viewport");
   }
   uint32_t count = 0;
-  if (!in.U32(&count) || count > kSceneMaxLayers) return fail("bad scene layer count");
+  if (!in.U32(&count) || count > kSceneMaxLayers) {
+    return fail("bad scene layer count");
+  }
   for (uint32_t i = 0; i < count; ++i) {
     render::SceneLayer layer;
-    uint8_t layer_kind = 0;
-    if (!in.U32(&layer.layer_id) || !in.U32(&layer.root_id) ||
-        !in.U8(&layer_kind) || !in.U8(&reserved) || !in.U16(&version) ||
-        !in.I32(&layer.z_order) || !in.F32(&layer.dim) ||
-        !in.U32(&layer.flags)) {
-      return fail("short scene layer");
-    }
-    layer.kind = static_cast<render::SceneLayerKind>(layer_kind);
+    if (!ReadLayer(in, &layer, error)) return false;
     parsed.layers.push_back(layer);
   }
-  if (!in.U32(&count) || count > kSceneMaxNodes) return fail("bad scene node count");
+  if (!in.U32(&count) || count > kSceneMaxNodes) {
+    return fail("bad scene node count");
+  }
+  PendingRefs pending;
   for (uint32_t i = 0; i < count; ++i) {
     render::SceneNode node;
-    uint8_t node_kind = 0;
-    uint8_t surface_external_active = 0;
-    uint8_t include_font_padding = 0;
-    uint8_t has_nav_icon = 0;
-    uint8_t accessibility_role = 0;
-    uint8_t accessibility_range_type = 0;
-    uint8_t accessibility_collection_kind = 0;
-    if (!in.U32(&node.object_id) || !in.U32(&node.node_generation) ||
-        !in.U32(&node.layer_id) || !in.U32(&node.parent_id) ||
-        !in.U32(&node.child_index) || !in.I32(&node.guest_view_id) ||
-        !in.I32(&node.guest_surface_id) ||
-        !in.U8(&node_kind) || !in.U8(&surface_external_active) ||
-        !in.U32(&node.host_view_id)) {
-      return fail("short scene node");
-    }
-    node.kind = static_cast<render::SceneNodeKind>(node_kind);
-    node.surface_external_active = surface_external_active != 0;
-    for (int32_t& value : node.bounds) {
-      if (!in.I32(&value)) return fail("short scene bounds");
-    }
-    for (float& value : node.matrix) {
-      if (!in.F32(&value)) return fail("short scene matrix");
-    }
-    for (int32_t& value : node.clip) {
-      if (!in.I32(&value)) return fail("short scene clip");
-    }
-    for (int32_t& value : node.overscroll) {
-      if (!in.I32(&value)) return fail("short scene overscroll");
-    }
-    if (!in.F32(&node.alpha) || !in.F32(&node.elevation) ||
-        !in.F32(&node.z_order) || !in.U32(&node.background_color) ||
-        !in.U32(&node.flags) || !in.U32(&node.draw_resource_id) ||
-        !in.U32(&node.image_resource_id) ||
-        !in.U32(&node.background_resource_id) ||
-        !in.I32(&node.guest_image_resource) ||
-        !in.I32(&node.guest_background_resource) ||
-        !in.I32(&node.image_scale_type) || !in.I32(&node.input_type) ||
-        !in.U32(&node.background_tint) || !in.I32(&node.text_gravity) ||
-        !in.I32(&node.text_max_lines) || !in.I32(&node.text_ellipsize) ||
-        !in.I32(&node.text_style) || !in.F32(&node.letter_spacing) ||
-        !in.F32(&node.line_spacing_extra) ||
-        !in.F32(&node.line_spacing_multiplier) ||
-        !in.U8(&include_font_padding) || !in.U8(&has_nav_icon) ||
-        !in.I32(&node.padding[0]) || !in.I32(&node.padding[1]) ||
-        !in.I32(&node.padding[2]) || !in.I32(&node.padding[3]) ||
-        !in.U16(&version) ||
-        !in.U32(&node.text_span_resource_id) ||
-        !in.String(&node.text) || !in.F32(&node.text_size) ||
-        !in.U32(&node.text_color) || !in.String(&node.content_description) ||
-        !in.U8(&accessibility_role) || !in.U8(&node.accessibility_importance) ||
-        !in.U8(&node.accessibility_live_region) ||
-        !in.U8(&accessibility_range_type) ||
-        !in.U8(&accessibility_collection_kind) ||
-        !in.U8(&node.accessibility_collection_selection_mode) ||
-        !in.U8(&node.accessibility_collection_flags) ||
-        !in.U8(&reserved) ||
-        !in.F32(&node.accessibility_range_min) ||
-        !in.F32(&node.accessibility_range_max) ||
-        !in.F32(&node.accessibility_range_current) ||
-        !in.I32(&node.accessibility_collection_rows) ||
-        !in.I32(&node.accessibility_collection_columns) ||
-        !in.I32(&node.accessibility_collection_row) ||
-        !in.I32(&node.accessibility_collection_column) ||
-        !in.I32(&node.accessibility_collection_row_span) ||
-        !in.I32(&node.accessibility_collection_column_span)) {
-      return fail("short scene node payload");
-    }
-    if (!in.U8(&node.checked) || !in.U8(&node.num_stars) ||
-        !in.I32(&node.progress) || !in.I32(&node.progress_max) ||
-        !in.F32(&node.rating) || !in.U32(&node.accent_color) ||
-        !in.U32(&node.icon_tint)) {
-      return fail("short scene widget state");
-    }
-    node.include_font_padding = include_font_padding != 0;
-    node.has_nav_icon = has_nav_icon != 0;
-    node.has_menu = (version & 0x1u) != 0;
-    node.accessibility_role =
-        static_cast<render::SceneAccessibilityRole>(accessibility_role);
-    node.accessibility_range_type =
-        static_cast<render::SceneRangeType>(accessibility_range_type);
-    node.accessibility_collection_kind =
-        static_cast<render::SceneCollectionKind>(accessibility_collection_kind);
+    if (!ReadNode(in, &node, &pending, error)) return false;
     parsed.nodes.push_back(std::move(node));
   }
   if (!in.U32(&count) || count > kSceneMaxResources) {
     return fail("bad scene resource count");
   }
-  size_t total_bytes = 0;
   for (uint32_t i = 0; i < count; ++i) {
     render::SceneResource resource;
-    uint8_t resource_kind = 0;
-    if (!in.U32(&resource.resource_id) || !in.U32(&resource.generation) ||
-        !in.U8(&resource_kind) || !in.U8(&reserved) || !in.U16(&version) ||
-        !in.Bytes(&resource.bytes, kSceneMaxResourceBytes)) {
-      return fail("short scene resource");
-    }
-    total_bytes += resource.bytes.size();
-    if (total_bytes > kSceneMaxResourceBytes) return fail("scene resources overflow");
-    resource.kind = static_cast<render::SceneResourceKind>(resource_kind);
+    if (!ReadResource(in, &resource, error)) return false;
     parsed.resources.push_back(std::move(resource));
   }
   if (in.remaining() != 0) return fail("trailing scene payload");
+  for (uint32_t id : pending.node_refs) {
+    bool found = false;
+    for (const render::SceneNode& node : parsed.nodes) {
+      if (node.object_id == id) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return fail("scene node reference missing");
+  }
+  for (uint32_t id : pending.resource_refs) {
+    bool found = false;
+    for (const render::SceneResource& resource : parsed.resources) {
+      if (resource.resource_id == id) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return fail("scene resource reference missing");
+  }
+  if (!ValidateSceneFrame(parsed, error)) return false;
   *frame = std::move(parsed);
+  return true;
+}
+
+bool ParseScenePatch(const uint8_t* data, size_t size,
+                     render::ScenePatch* patch, std::string* error) {
+  auto fail = [&](const char* message) {
+    if (error != nullptr) *error = message;
+    return false;
+  };
+  if (patch == nullptr) return fail("null scene patch input");
+  EnvelopeHeader header;
+  if (!ReadEnvelopeHeader(data, size, kSceneFrameKindPatch, &header, error)) {
+    return false;
+  }
+  Reader in(data + kSceneHeaderBytes, header.payload_size);
+  render::ScenePatch parsed;
+  parsed.revision = header.revision;
+  if (!in.U32(&parsed.base_revision) || !in.I32(&parsed.viewport_width) ||
+      !in.I32(&parsed.viewport_height)) {
+    return fail("short scene patch viewport");
+  }
+  for (int32_t& value : parsed.damage) {
+    if (!in.I32(&value)) return fail("short scene damage");
+  }
+  uint32_t count = 0;
+  if (!in.U32(&count) || count > kSceneMaxLayers) {
+    return fail("bad scene damage count");
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    std::array<int32_t, 4> rect{};
+    for (int32_t& value : rect) {
+      if (!in.I32(&value)) return fail("short scene damage");
+    }
+    parsed.damage_rects.push_back(rect);
+  }
+  if (!in.U32(&count) || count > kSceneMaxLayers) {
+    return fail("bad scene layer count");
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    render::SceneLayer layer;
+    if (!ReadLayer(in, &layer, error)) return false;
+    parsed.layers.push_back(layer);
+  }
+  if (!in.U32(&count) || count > kSceneMaxNodes) {
+    return fail("bad scene node count");
+  }
+  PendingRefs pending;
+  for (uint32_t i = 0; i < count; ++i) {
+    render::SceneNode node;
+    if (!ReadNode(in, &node, &pending, error)) return false;
+    parsed.nodes.push_back(std::move(node));
+  }
+  if (!in.U32(&count) || count > kSceneMaxNodes) {
+    return fail("bad scene remove count");
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t id = 0;
+    if (!in.U32(&id)) return fail("short scene remove list");
+    parsed.removed_object_ids.push_back(id);
+  }
+  uint32_t resource_count = 0;
+  if (!in.U32(&resource_count) || resource_count > kSceneMaxResources) {
+    return fail("bad scene resource count");
+  }
+  for (uint32_t i = 0; i < resource_count; ++i) {
+    render::SceneResource resource;
+    if (!ReadResource(in, &resource, error)) return false;
+    parsed.resources.push_back(std::move(resource));
+  }
+  if (!in.U32(&count) || count > kSceneMaxResources) {
+    return fail("bad scene release count");
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t id = 0;
+    if (!in.U32(&id)) return fail("short scene release list");
+    parsed.released_resource_ids.push_back(id);
+  }
+  if (in.remaining() != 0) return fail("trailing scene payload");
+  *patch = std::move(parsed);
   return true;
 }
 
@@ -965,7 +1762,6 @@ render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
   patch.revision = next.revision;
   patch.viewport_width = next.viewport_width;
   patch.viewport_height = next.viewport_height;
-  patch.layers = next.layers;
 
   std::unordered_map<uint32_t, const render::SceneNode*> previous;
   previous.reserve(base.nodes.size());
@@ -1048,18 +1844,22 @@ render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
       full_damage = true;
     }
   }
-  if (base.layers.size() != next.layers.size()) {
-    full_damage = true;
-  } else {
-    for (size_t i = 0; i < base.layers.size(); ++i) {
-      const auto& a = base.layers[i];
-      const auto& b = next.layers[i];
-      if (a.layer_id != b.layer_id || a.root_id != b.root_id ||
-          a.kind != b.kind || a.z_order != b.z_order ||
-          a.dim != b.dim || a.flags != b.flags) {
-        full_damage = true;
-        break;
-      }
+  std::unordered_map<uint32_t, const render::SceneLayer*> old_layers;
+  for (const render::SceneLayer& layer : base.layers) {
+    old_layers[layer.layer_id] = &layer;
+  }
+  std::unordered_map<uint32_t, const render::SceneLayer*> new_layers;
+  for (const render::SceneLayer& layer : next.layers) {
+    new_layers[layer.layer_id] = &layer;
+    auto old = old_layers.find(layer.layer_id);
+    if (old == old_layers.end() || !LayerEqual(*old->second, layer)) {
+      patch.layers.push_back(layer);
+      full_damage = true;
+    }
+  }
+  for (const render::SceneLayer& layer : base.layers) {
+    if (new_layers.find(layer.layer_id) == new_layers.end()) {
+      full_damage = true;
     }
   }
   if (full_damage) {
@@ -1113,122 +1913,23 @@ std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
   for (const auto& rect : patch.damage_rects) {
     for (int32_t value : rect) PutI32(&payload, value);
   }
-
   PutU32(&payload, static_cast<uint32_t>(patch.layers.size()));
   for (const render::SceneLayer& layer : patch.layers) {
-    PutU32(&payload, layer.layer_id);
-    PutU32(&payload, layer.root_id);
-    PutU8(&payload, static_cast<uint8_t>(layer.kind));
-    PutU8(&payload, 0);
-    PutU16(&payload, 0);
-    PutI32(&payload, layer.z_order);
-    PutF32(&payload, layer.dim);
-    PutU32(&payload, layer.flags);
+    WriteLayer(&payload, layer);
   }
-
   PutU32(&payload, static_cast<uint32_t>(patch.nodes.size()));
   for (const render::SceneNode& node : patch.nodes) {
-    PutU32(&payload, node.object_id);
-    PutU32(&payload, node.node_generation);
-    PutU32(&payload, node.layer_id);
-    PutU32(&payload, node.parent_id);
-    PutU32(&payload, node.child_index);
-    PutI32(&payload, node.guest_view_id);
-    PutI32(&payload, node.guest_surface_id);
-    PutU8(&payload, static_cast<uint8_t>(node.kind));
-    PutU8(&payload, node.surface_external_active ? 1 : 0);
-    PutU32(&payload, node.host_view_id);
-    for (int32_t value : node.bounds) PutI32(&payload, value);
-    for (float value : node.matrix) PutF32(&payload, value);
-    for (int32_t value : node.clip) PutI32(&payload, value);
-    for (int32_t value : node.overscroll) PutI32(&payload, value);
-    PutF32(&payload, node.alpha);
-    PutF32(&payload, node.elevation);
-    PutF32(&payload, node.z_order);
-    PutU32(&payload, node.background_color);
-    PutU32(&payload, node.flags);
-    PutU32(&payload, node.draw_resource_id);
-    PutU32(&payload, node.image_resource_id);
-    PutU32(&payload, node.background_resource_id);
-    PutI32(&payload, node.guest_image_resource);
-    PutI32(&payload, node.guest_background_resource);
-    PutI32(&payload, node.image_scale_type);
-    PutI32(&payload, node.input_type);
-    PutU32(&payload, node.background_tint);
-    PutI32(&payload, node.text_gravity);
-    PutI32(&payload, node.text_max_lines);
-    PutI32(&payload, node.text_ellipsize);
-    PutI32(&payload, node.text_style);
-    PutF32(&payload, node.letter_spacing);
-    PutF32(&payload, node.line_spacing_extra);
-    PutF32(&payload, node.line_spacing_multiplier);
-    PutU8(&payload, node.include_font_padding ? 1 : 0);
-    // 原 reserved 字节：承载 Toolbar 导航图标标记（帧长不变）。
-    PutU8(&payload, node.has_nav_icon ? 1 : 0);
-    for (int i = 0; i < 4; ++i) PutI32(&payload, node.padding[i]);
-    // 原 version 占位：低字节承载「Toolbar 有菜单项」标记。
-    PutU16(&payload, node.has_menu ? 1 : 0);
-    PutU32(&payload, node.text_span_resource_id);
-    PutString(&payload, node.text);
-    PutF32(&payload, node.text_size);
-    PutU32(&payload, node.text_color);
-    PutString(&payload, node.content_description);
-    // 节点类名：宿主按它物化真实控件（TextView/Switch/…），而不是一律建容器。
-    PutString(&payload, node.class_name);
-    PutString(&payload, node.subtitle);
-    PutU8(&payload, static_cast<uint8_t>(node.accessibility_role));
-    PutU8(&payload, node.accessibility_importance);
-    PutU8(&payload, node.accessibility_live_region);
-    PutU8(&payload, static_cast<uint8_t>(node.accessibility_range_type));
-    PutU8(&payload, static_cast<uint8_t>(node.accessibility_collection_kind));
-    PutU8(&payload, node.accessibility_collection_selection_mode);
-    PutU8(&payload, node.accessibility_collection_flags);
-    PutU8(&payload, 0);
-    PutF32(&payload, node.accessibility_range_min);
-    PutF32(&payload, node.accessibility_range_max);
-    PutF32(&payload, node.accessibility_range_current);
-    PutI32(&payload, node.accessibility_collection_rows);
-    PutI32(&payload, node.accessibility_collection_columns);
-    PutI32(&payload, node.accessibility_collection_row);
-    PutI32(&payload, node.accessibility_collection_column);
-    PutI32(&payload, node.accessibility_collection_row_span);
-    PutI32(&payload, node.accessibility_collection_column_span);
-    PutU8(&payload, node.checked);
-    PutU8(&payload, node.num_stars);
-    PutI32(&payload, node.progress);
-    PutI32(&payload, node.progress_max);
-    PutF32(&payload, node.rating);
-    PutU32(&payload, node.accent_color);
-    PutU32(&payload, node.icon_tint);
+    WriteNode(&payload, node);
   }
   PutU32(&payload, static_cast<uint32_t>(patch.removed_object_ids.size()));
   for (uint32_t id : patch.removed_object_ids) PutU32(&payload, id);
-
   PutU32(&payload, static_cast<uint32_t>(patch.resources.size()));
   for (const render::SceneResource& resource : patch.resources) {
-    PutU32(&payload, resource.resource_id);
-    PutU32(&payload, resource.generation);
-    PutU8(&payload, static_cast<uint8_t>(resource.kind));
-    PutU8(&payload, 0);
-    PutU16(&payload, 0);
-    PutBytes(&payload, resource.bytes);
+    WriteResource(&payload, resource);
   }
   PutU32(&payload, static_cast<uint32_t>(patch.released_resource_ids.size()));
   for (uint32_t id : patch.released_resource_ids) PutU32(&payload, id);
-
-  std::vector<uint8_t> out;
-  out.reserve(kSceneHeaderBytes + payload.size());
-  out.push_back('S');
-  out.push_back('C');
-  out.push_back('N');
-  out.push_back('1');
-  PutU16(&out, kSceneProtocolVersion);
-  PutU8(&out, kSceneFrameKindPatch);
-  PutU8(&out, 0);
-  PutU32(&out, patch.revision);
-  PutU32(&out, static_cast<uint32_t>(payload.size()));
-  out.insert(out.end(), payload.begin(), payload.end());
-  return out;
+  return WrapSceneEnvelope(kSceneFrameKindPatch, patch.revision, 0, payload);
 }
 
 bool ApplyScenePatch(const render::SceneFrame& base,
@@ -1239,12 +1940,34 @@ bool ApplyScenePatch(const render::SceneFrame& base,
     return false;
   };
   if (frame == nullptr) return fail("null patch output");
-  if (patch.base_revision != base.revision) return fail("scene patch revision mismatch");
+  if (patch.base_revision != base.revision) {
+    return fail("scene patch revision mismatch");
+  }
+  {
+    std::unordered_set<uint32_t> ids;
+    for (const render::SceneNode& node : patch.nodes) {
+      if (!ids.insert(node.object_id).second) {
+        return fail("duplicate scene patch node id");
+      }
+    }
+    ids.clear();
+    for (const render::SceneLayer& layer : patch.layers) {
+      if (!ids.insert(layer.layer_id).second) {
+        return fail("duplicate scene patch layer id");
+      }
+    }
+    ids.clear();
+    for (const render::SceneResource& resource : patch.resources) {
+      if (!ids.insert(resource.resource_id).second) {
+        return fail("duplicate scene patch resource id");
+      }
+    }
+  }
   render::SceneFrame next;
   next.revision = patch.revision;
   next.viewport_width = patch.viewport_width;
   next.viewport_height = patch.viewport_height;
-  next.layers = patch.layers;
+  next.layers = base.layers;
   next.nodes = base.nodes;
   next.resources = base.resources;
 
@@ -1258,7 +1981,9 @@ bool ApplyScenePatch(const render::SceneFrame& base,
                      next.nodes.end());
   }
   std::unordered_map<uint32_t, size_t> node_index;
-  for (size_t i = 0; i < next.nodes.size(); ++i) node_index[next.nodes[i].object_id] = i;
+  for (size_t i = 0; i < next.nodes.size(); ++i) {
+    node_index[next.nodes[i].object_id] = i;
+  }
   for (const render::SceneNode& node : patch.nodes) {
     auto at = node_index.find(node.object_id);
     if (at == node_index.end()) {
@@ -1266,6 +1991,21 @@ bool ApplyScenePatch(const render::SceneFrame& base,
       next.nodes.push_back(node);
     } else {
       next.nodes[at->second] = node;
+    }
+  }
+  {
+    std::unordered_map<uint32_t, size_t> layer_index;
+    for (size_t i = 0; i < next.layers.size(); ++i) {
+      layer_index[next.layers[i].layer_id] = i;
+    }
+    for (const render::SceneLayer& layer : patch.layers) {
+      auto at = layer_index.find(layer.layer_id);
+      if (at == layer_index.end()) {
+        layer_index[layer.layer_id] = next.layers.size();
+        next.layers.push_back(layer);
+      } else {
+        next.layers[at->second] = layer;
+      }
     }
   }
 
@@ -1292,6 +2032,7 @@ bool ApplyScenePatch(const render::SceneFrame& base,
       next.resources[at->second] = resource;
     }
   }
+  if (!ValidateSceneFrame(next, error)) return false;
   *frame = std::move(next);
   return true;
 }
@@ -1301,7 +2042,20 @@ std::vector<uint8_t> SubmitSceneFrame(const render::SceneFrame& input) {
   render::SceneFrame next = input;
   next.revision = g_has_scene_baseline ? g_last_scene_revision + 1 : 1;
   std::vector<uint8_t> bytes;
-  if (!g_has_scene_baseline) {
+  bool layers_removed = false;
+  if (g_has_scene_baseline) {
+    std::unordered_set<uint32_t> next_layers;
+    for (const render::SceneLayer& layer : next.layers) {
+      next_layers.insert(layer.layer_id);
+    }
+    for (const render::SceneLayer& layer : g_last_scene_model.layers) {
+      if (next_layers.find(layer.layer_id) == next_layers.end()) {
+        layers_removed = true;
+        break;
+      }
+    }
+  }
+  if (!g_has_scene_baseline || layers_removed) {
     bytes = SerializeSceneFrame(next);
   } else {
     bytes = SerializeScenePatch(BuildScenePatch(g_last_scene_model, next));

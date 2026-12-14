@@ -2958,6 +2958,16 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           if (menu_object != 0 || drawer_object != 0) {
             fast_frames_until = tick_now;
           }
+          // MCP `tap_ui`、无障碍动作以及宿主 Host View 的语义 click 都是
+          // 纯语义事件（没有 raw touch/key），不需要等待触摸窗口结束。
+          // 此前只对 menu/drawer 注入做豁免，抽屉菜单项如果是 object click
+          // 就会被 1500ms 的触摸窗口延后布局，表现为切段后先空 1~2 秒。
+          const bool semantic_only_input =
+              had_input && touch_events.empty() && key_events.empty()
+              && generic_motion_events.empty();
+          if (semantic_only_input) {
+            fast_frames_until = tick_now;
+          }
           // 抽屉/菜单语义注入不延后 traversal：它不是拖拽中的原始触摸，本帧
           // 就是"抽屉状态变了、必须当帧布局并出图"的那一帧。此前一律按
           // defer 处理，等于白丢一整帧（实测多等 33ms 才把抽屉画出来）。

@@ -1,0 +1,718 @@
+package com.dexvm.host.scene.controller;
+
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.view.MotionEvent;
+import android.view.VelocityTracker;
+import android.view.View;
+import android.view.ViewConfiguration;
+
+import com.dexvm.host.NativeBridge;
+import com.dexvm.host.scene.adapter.HostViewBinder;
+import com.dexvm.host.scene.diagnostics.SceneDiagnostics;
+import com.dexvm.host.scene.geometry.SceneGeometry;
+import com.dexvm.host.scene.geometry.SceneHitTester;
+import com.dexvm.host.scene.model.SceneLayer;
+import com.dexvm.host.scene.model.SceneNode;
+import com.dexvm.host.scene.model.SceneSemantics;
+import com.dexvm.host.scene.model.SceneStore;
+
+import java.util.List;
+
+/**
+ * The single input entry for touch, gestures, buttons, wheel and semantic
+ * widget events. No adapter, overlay or host view owns a bypass state machine.
+ */
+public final class InputRouter {
+    public static final int OWNER_NONE = 0;
+    public static final int OWNER_MODAL = 1;
+    public static final int OWNER_PLUGIN = 2;
+    public static final int OWNER_EDITOR = 3;
+    public static final int OWNER_HOST_WIDGET = 4;
+    public static final int OWNER_VIEWPORT = 5;
+    public static final int OWNER_GUEST = 6;
+
+    private final View host;
+    private final SceneStore store;
+    private final SceneGeometry geometry;
+    private final SceneHitTester hitTester;
+    private final OverlayController overlay;
+    private final ViewportController viewport;
+    private final EditorController editor;
+    private final SurfaceController surfaces;
+    private final HostViewBinder hostViews;
+    private final SceneDiagnostics diagnostics;
+
+    private View activePlugin;
+    private int pressedLongObjectId;
+    private int pressedHostClickObjectId;
+    private int pressedNavObjectId;
+    private float downX;
+    private float downY;
+    private float lastMoveY;
+    private boolean longPressFired;
+    private boolean scrollGestureConsumed;
+    private VelocityTracker velocityTracker;
+    private SceneNode scrollTarget;
+    private boolean modalGesture;
+    private int gestureHitObjectId;
+    private boolean rawTouchCancelled;
+    private boolean rawTouchSuppressed;
+    private boolean rawGuestGesture;
+    private boolean drawerScrimTap;
+    private int hostRangeObjectId;
+    private boolean hostRangeIsRating;
+    private int hostRangeLastProgress = Integer.MIN_VALUE;
+    private int hostRangeLastMilliRating = Integer.MIN_VALUE;
+    private int gestureId;
+    private int sequenceId;
+    private long downTime;
+    private int candidateOwner = OWNER_NONE;
+    private int activeOwner = OWNER_NONE;
+
+    private final Runnable longPress;
+
+    public InputRouter(View host, SceneStore store, SceneGeometry geometry,
+                       SceneHitTester hitTester, OverlayController overlay,
+                       ViewportController viewport, EditorController editor,
+                       SurfaceController surfaces, HostViewBinder hostViews,
+                       SceneDiagnostics diagnostics) {
+        this.host = host;
+        this.store = store;
+        this.geometry = geometry;
+        this.hitTester = hitTester;
+        this.overlay = overlay;
+        this.viewport = viewport;
+        this.editor = editor;
+        this.surfaces = surfaces;
+        this.hostViews = hostViews;
+        this.diagnostics = diagnostics;
+        this.longPress = () -> {
+            if (pressedLongObjectId != 0 && !longPressFired) {
+                longPressFired = true;
+                semanticLongClick(pressedLongObjectId);
+            }
+        };
+    }
+
+    public int candidateOwner() {
+        return candidateOwner;
+    }
+
+    public int activeOwner() {
+        return activeOwner;
+    }
+
+    public void release() {
+        host.removeCallbacks(longPress);
+        pressedLongObjectId = 0;
+        pressedHostClickObjectId = 0;
+        pressedNavObjectId = 0;
+        activePlugin = null;
+        if (velocityTracker != null) {
+            velocityTracker.recycle();
+            velocityTracker = null;
+        }
+        scrollTarget = null;
+        rawTouchCancelled = false;
+        rawTouchSuppressed = false;
+        rawGuestGesture = false;
+        drawerScrimTap = false;
+        hostRangeObjectId = 0;
+        hostRangeIsRating = false;
+        hostRangeLastProgress = Integer.MIN_VALUE;
+        hostRangeLastMilliRating = Integer.MIN_VALUE;
+        activeOwner = OWNER_NONE;
+        candidateOwner = OWNER_NONE;
+    }
+
+    public String semanticClick(int objectId) {
+        long start = System.nanoTime();
+        String status = NativeBridge.nativeDispatchViewObjectClick(objectId);
+        hostViews.dispatchInput(objectId, new SceneRoutedEvent(
+                SceneRoutedEvent.TYPE_CLICK, objectId, 0f, 0f, 0, ""));
+        diagnostics.recordInputToGuest(System.nanoTime() - start);
+        return status;
+    }
+
+    public String semanticLongClick(int objectId) {
+        long start = System.nanoTime();
+        String status = NativeBridge.nativeDispatchViewLongClick(objectId);
+        hostViews.dispatchInput(objectId, new SceneRoutedEvent(
+                SceneRoutedEvent.TYPE_LONG_CLICK, objectId, 0f, 0f, 0, ""));
+        diagnostics.recordInputToGuest(System.nanoTime() - start);
+        return status;
+    }
+
+    public String semanticFocus(int objectId, boolean focused) {
+        long start = System.nanoTime();
+        String status = NativeBridge.nativeDispatchViewFocus(objectId, focused);
+        hostViews.dispatchInput(objectId, new SceneRoutedEvent(
+                SceneRoutedEvent.TYPE_FOCUS, objectId, 0f, 0f,
+                focused ? 1 : 0, ""));
+        diagnostics.recordInputToGuest(System.nanoTime() - start);
+        return status;
+    }
+
+    public String semanticText(int objectId, String text) {
+        long start = System.nanoTime();
+        String status = NativeBridge.nativeDispatchViewText(objectId, text);
+        hostViews.dispatchInput(objectId, new SceneRoutedEvent(
+                SceneRoutedEvent.TYPE_TEXT, objectId, 0f, 0f, 0, text));
+        diagnostics.recordInputToGuest(System.nanoTime() - start);
+        return status;
+    }
+
+    public String semanticSeek(int objectId, int progress, int phase) {
+        long start = System.nanoTime();
+        String status = NativeBridge.nativeDispatchViewSeek(objectId, progress, phase);
+        hostViews.dispatchInput(objectId, new SceneRoutedEvent(
+                SceneRoutedEvent.TYPE_RANGE, objectId, 0f, 0f, progress, ""));
+        diagnostics.recordInputToGuest(System.nanoTime() - start);
+        return status;
+    }
+
+    public String semanticRating(int objectId, int milliRating) {
+        long start = System.nanoTime();
+        String status = NativeBridge.nativeDispatchViewRating(objectId, milliRating);
+        hostViews.dispatchInput(objectId, new SceneRoutedEvent(
+                SceneRoutedEvent.TYPE_RANGE, objectId, 0f, 0f, milliRating, ""));
+        diagnostics.recordInputToGuest(System.nanoTime() - start);
+        return status;
+    }
+
+    public boolean onInterceptTouchEvent(MotionEvent event) {
+        if (event == null) return true;
+        int action = event.getActionMasked();
+        if (activePlugin != null) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                activePlugin = null;
+            }
+            return false;
+        }
+        if (action == MotionEvent.ACTION_DOWN) {
+            SceneNode hit = hitTester.hitTest(event.getX(), event.getY());
+            if (hit != null && hit.isPluginPath()) {
+                View plugin = surfaces.viewFor(hit.objectId);
+                if (plugin != null) {
+                    activePlugin = plugin;
+                    return false;
+                }
+            }
+        }
+        if (editor.isVisibleAt(event.getX(), event.getY())) return false;
+        return true;
+    }
+
+    /**
+     * @return true when the gesture was handled by the modal input state
+     * machine; false tells GuestSceneView to continue with super.dispatch.
+     */
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (store.frame() == null || event == null) return false;
+        int action = event.getActionMasked();
+        if (action != MotionEvent.ACTION_DOWN
+                && gestureHitObjectId != 0 && !rawTouchCancelled
+                && store.node(gestureHitObjectId) == null) {
+            rawTouchCancelled = true;
+            pressedHostClickObjectId = 0;
+            pressedLongObjectId = 0;
+            scrollTarget = null;
+            host.removeCallbacks(longPress);
+            if (hostRangeObjectId != 0) {
+                finishHostRangeGesture();
+            }
+            if (rawGuestGesture) {
+                dispatchRawTouchCancel(event);
+            }
+        }
+        if (action == MotionEvent.ACTION_DOWN) {
+            modalGesture = false;
+            SceneLayer overlayLayer = overlay.activeOverlayLayer();
+            float[] card = overlay.dialogCardRectForLayer(overlayLayer);
+            if (card != null
+                    && event.getX() >= card[0] && event.getX() <= card[2]
+                    && event.getY() >= card[1] && event.getY() <= card[3]) {
+                modalGesture = true;
+            }
+        }
+        if (modalGesture) {
+            boolean handled = onTouchEvent(event);
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                modalGesture = false;
+            }
+            return handled;
+        }
+        return false;
+    }
+
+    public boolean onTouchEvent(MotionEvent event) {
+        if (store.frame() == null || event == null) return false;
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_MOVE) {
+            float dx = event.getX() - downX;
+            float dy = event.getY() - downY;
+            int slop = ViewConfiguration.get(host.getContext()).getScaledTouchSlop();
+            boolean scrollAllowed = overlay.openDrawerNode() == null
+                    || (scrollTarget != null
+                    && overlay.isInsideDrawer(scrollTarget));
+            if (scrollAllowed
+                    && Math.abs(dy) > Math.abs(dx)
+                    && Math.abs(dy) > slop
+                    && scrollTarget != null) {
+                SceneNode target = store.node(scrollTarget.objectId);
+                int delta = (int) (lastMoveY - event.getY());
+                if (target != null && delta != 0
+                        && viewport.scrollBy(target.objectId, 0, delta)) {
+                    pressedHostClickObjectId = 0;
+                    activeOwner = OWNER_VIEWPORT;
+                    if (!scrollGestureConsumed) {
+                        scrollGestureConsumed = true;
+                        if (hostRangeObjectId != 0) {
+                            finishHostRangeGesture();
+                        }
+                        if (rawGuestGesture) {
+                            dispatchRawTouchCancel(event);
+                        }
+                    }
+                }
+            }
+            if (hostRangeObjectId != 0 && !scrollGestureConsumed) {
+                SceneNode rangeNode = store.node(hostRangeObjectId);
+                if (rangeNode == null) {
+                    finishHostRangeGesture();
+                } else {
+                    updateHostRangeGesture(rangeNode, event.getX());
+                }
+            }
+            lastMoveY = event.getY();
+            if (velocityTracker != null) velocityTracker.addMovement(event);
+            if (dx * dx + dy * dy > slop * slop) {
+                host.removeCallbacks(longPress);
+                pressedLongObjectId = 0;
+            }
+        }
+        if (action == MotionEvent.ACTION_DOWN) {
+            downX = event.getX();
+            downY = event.getY();
+            lastMoveY = downY;
+            gestureId++;
+            sequenceId++;
+            downTime = event.getDownTime();
+            candidateOwner = OWNER_NONE;
+            activeOwner = OWNER_NONE;
+            scrollGestureConsumed = false;
+            scrollTarget = null;
+            gestureHitObjectId = 0;
+            rawTouchCancelled = false;
+            viewport.stopFling();
+            host.removeCallbacks(longPress);
+            if (velocityTracker == null) {
+                velocityTracker = VelocityTracker.obtain();
+            } else {
+                velocityTracker.clear();
+            }
+            velocityTracker.addMovement(event);
+            longPressFired = false;
+            pressedLongObjectId = 0;
+            pressedHostClickObjectId = 0;
+            pressedNavObjectId = 0;
+            rawTouchSuppressed = false;
+            rawGuestGesture = false;
+            drawerScrimTap = false;
+            hostRangeObjectId = 0;
+            hostRangeIsRating = false;
+            hostRangeLastProgress = Integer.MIN_VALUE;
+            hostRangeLastMilliRating = Integer.MIN_VALUE;
+            SceneLayer overlayLayer = overlay.activeDialogLayer();
+            int focusLayerId = overlay.focusLayerId(overlayLayer);
+            SceneNode openDrawer = overlay.openDrawerNode();
+            if (openDrawer != null && overlayLayer == null) {
+                SceneNode topHit = hitTester.hitTest(event.getX(), event.getY());
+                if (topHit == null || !geometry.isInside(topHit, openDrawer)) {
+                    drawerScrimTap = true;
+                    rawTouchSuppressed = true;
+                    candidateOwner = OWNER_MODAL;
+                    activeOwner = candidateOwner;
+                }
+            }
+            List<SceneLayer> layers = store.index().layers();
+            if (!drawerScrimTap) {
+                for (int i = layers.size() - 1; i >= 0; i--) {
+                    SceneLayer layer = layers.get(i);
+                    if (overlayLayer != null && layer.layerId != focusLayerId) {
+                        continue;
+                    }
+                    SceneNode hit = hitTester.hitTestInLayer(layer,
+                            event.getX(), event.getY());
+                    if (hit == null) continue;
+                    gestureHitObjectId = hit.objectId;
+                    final boolean insideDrawer = openDrawer != null
+                            && overlayLayer == null
+                            && geometry.isInside(hit, openDrawer);
+                    final boolean editable = hit.isEditable()
+                            && (hit.flags & SceneSemantics.FLAG_ENABLED) != 0;
+                    final boolean hostEditable = isHostEditable(hit);
+                    final boolean hostClick = isHostSemanticClick(hit);
+                    final boolean hostRange = isHostSeekOrRating(hit);
+                    final boolean modalClickable = hit.isClickable()
+                            && (hit.flags & SceneSemantics.FLAG_ENABLED) != 0
+                            && modalGesture && hit.layerId == focusLayerId;
+                    final boolean drawerClickable = insideDrawer && hit.isClickable()
+                            && (hit.flags & SceneSemantics.FLAG_ENABLED) != 0;
+                    if (hostClick || modalClickable || drawerClickable) {
+                        pressedHostClickObjectId = hit.objectId;
+                    }
+                    if (insideDrawer || hostClick || hostEditable || hostRange) {
+                        rawTouchSuppressed = true;
+                    }
+                    if (hit.navIcon) {
+                        final int navHeight = hit.bounds[3] - hit.bounds[1];
+                        float[] navOrigin = geometry.absoluteOrigin(hit);
+                        if (navHeight > 0
+                                && event.getX() >= navOrigin[0]
+                                && event.getX() <= navOrigin[0] + navHeight
+                                && event.getY() >= navOrigin[1]
+                                && event.getY() <= navOrigin[1] + navHeight) {
+                            pressedNavObjectId = hit.objectId;
+                            pressedHostClickObjectId = 0;
+                            rawTouchSuppressed = true;
+                        }
+                    }
+                    if (editable) {
+                        semanticFocus(hit.objectId, true);
+                        editor.focus(hit);
+                    }
+                    if (hostRange) {
+                        beginHostRangeGesture(hit, event);
+                    }
+                    if (hostClick && hit.isFocusable()) {
+                        semanticFocus(hit.objectId, true);
+                    }
+                    if (!editable && hit.isLongClickable()
+                            && (modalGesture || insideDrawer || hostClick)) {
+                        pressedLongObjectId = hit.objectId;
+                        host.postDelayed(longPress,
+                                ViewConfiguration.getLongPressTimeout());
+                    }
+                    if (modalGesture) {
+                        candidateOwner = OWNER_MODAL;
+                    } else if (pressedNavObjectId != 0) {
+                        candidateOwner = OWNER_VIEWPORT;
+                    } else if (editable) {
+                        candidateOwner = OWNER_EDITOR;
+                    } else if (insideDrawer) {
+                        candidateOwner = OWNER_VIEWPORT;
+                    } else if (hostClick || hostRange) {
+                        candidateOwner = OWNER_HOST_WIDGET;
+                    } else if (hit.isPluginPath()) {
+                        candidateOwner = OWNER_PLUGIN;
+                    } else {
+                        candidateOwner = OWNER_GUEST;
+                    }
+                    activeOwner = candidateOwner;
+                    scrollTarget = geometry.nearestScrollableAncestor(hit, true);
+                    break;
+                }
+            }
+            rawGuestGesture =
+                    !rawTouchSuppressed && !modalGesture && !drawerScrimTap;
+        } else if (action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_CANCEL) {
+            host.removeCallbacks(longPress);
+            pressedLongObjectId = 0;
+            if (velocityTracker != null) {
+                velocityTracker.addMovement(event);
+                velocityTracker.computeCurrentVelocity(1000);
+                final float vy = velocityTracker.getYVelocity();
+                velocityTracker.recycle();
+                velocityTracker = null;
+                if (action == MotionEvent.ACTION_UP
+                        && Math.abs(vy) > 200f
+                        && (overlay.openDrawerNode() == null
+                        || (scrollTarget != null
+                        && overlay.isInsideDrawer(scrollTarget)))
+                        && scrollTarget != null) {
+                    viewport.startFling(scrollTarget.objectId, vy);
+                }
+            }
+            if (hostRangeObjectId != 0) {
+                finishHostRangeGesture();
+            }
+        }
+        if (action == MotionEvent.ACTION_UP && pressedNavObjectId != 0) {
+            final float navDx = event.getX() - downX;
+            final float navDy = event.getY() - downY;
+            final int navSlop = ViewConfiguration.get(host.getContext())
+                    .getScaledTouchSlop();
+            if (navDx * navDx + navDy * navDy <= navSlop * navSlop) {
+                final int drawerId = overlay.drawerObjectId();
+                if (drawerId != 0) {
+                    NativeBridge.nativeDispatchViewDrawer(drawerId, true);
+                }
+            }
+            pressedNavObjectId = 0;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) pressedNavObjectId = 0;
+        if (!scrollGestureConsumed && !rawTouchCancelled
+                && !rawTouchSuppressed) {
+            dispatchRawTouch(event);
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            final float dx = event.getX() - downX;
+            final float dy = event.getY() - downY;
+            final int slop = ViewConfiguration.get(host.getContext())
+                    .getScaledTouchSlop();
+            final int threshold = Math.max(slop * 4, 60);
+            if (!drawerScrimTap && Math.abs(dx) > threshold
+                    && Math.abs(dx) > Math.abs(dy)) {
+                final int drawerId = overlay.drawerObjectId();
+                if (drawerId != 0) {
+                    NativeBridge.nativeDispatchViewDrawer(drawerId, dx > 0);
+                }
+            }
+        }
+        if (action == MotionEvent.ACTION_UP && drawerScrimTap) {
+            int slop = ViewConfiguration.get(host.getContext()).getScaledTouchSlop();
+            float dx = event.getX() - downX;
+            float dy = event.getY() - downY;
+            if (dx * dx + dy * dy <= slop * slop) {
+                final int drawerId = overlay.drawerObjectId();
+                if (drawerId != 0) {
+                    NativeBridge.nativeDispatchViewDrawer(drawerId, false);
+                }
+            }
+        }
+        if (action == MotionEvent.ACTION_UP && !longPressFired
+                && pressedHostClickObjectId != 0) {
+            int slop = ViewConfiguration.get(host.getContext()).getScaledTouchSlop();
+            float dx = event.getX() - downX;
+            float dy = event.getY() - downY;
+            if (dx * dx + dy * dy <= slop * slop) {
+                semanticClick(pressedHostClickObjectId);
+                if (overlay.openDrawerNode() != null) {
+                    final int openDrawerId = overlay.drawerObjectId();
+                    if (openDrawerId != 0) {
+                        NativeBridge.nativeDispatchViewDrawer(openDrawerId, false);
+                    }
+                }
+            }
+        }
+        if (action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_CANCEL) {
+            pressedHostClickObjectId = 0;
+            activeOwner = OWNER_NONE;
+            candidateOwner = OWNER_NONE;
+            scrollTarget = null;
+            rawTouchSuppressed = false;
+            rawGuestGesture = false;
+            drawerScrimTap = false;
+        }
+        host.performClick();
+        return true;
+    }
+
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (store.frame() == null || event == null) return false;
+        float[] axes = new float[64];
+        for (int axis = 0; axis < axes.length; axis++) {
+            axes[axis] = event.getAxisValue(axis);
+        }
+        NativeBridge.nativeDispatchGenericMotion(
+                event.getAction(), event.getDownTime(), event.getEventTime(),
+                axes, event.getMetaState(), event.getSource(), event.getFlags());
+        return true;
+    }
+
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (event == null) return false;
+        switch (event.getKeyCode()) {
+            case android.view.KeyEvent.KEYCODE_BACK:
+            case android.view.KeyEvent.KEYCODE_HOME:
+            case android.view.KeyEvent.KEYCODE_APP_SWITCH:
+            case android.view.KeyEvent.KEYCODE_VOLUME_UP:
+            case android.view.KeyEvent.KEYCODE_VOLUME_DOWN:
+            case android.view.KeyEvent.KEYCODE_VOLUME_MUTE:
+            case android.view.KeyEvent.KEYCODE_POWER:
+                return false;
+            default:
+                break;
+        }
+        if (editor.isVisible() && editor.view() != null
+                && editor.view().isFocused()) {
+            // Hardware/IME keys belong to the host editor proxy while it is
+            // active; InputRouter still saw the event first.
+            return false;
+        }
+        NativeBridge.nativeDispatchKeyEvent(event.getAction(), event.getKeyCode(),
+                event.getRepeatCount(), event.getDownTime(), event.getEventTime(),
+                event.getMetaState(), event.getDeviceId(), event.getScanCode(),
+                event.getSource(), event.getFlags());
+        return true;
+    }
+
+    public void onImeText(int objectId, String text, int selectionStart,
+                          int selectionEnd, int eventKind) {
+        long start = System.nanoTime();
+        NativeBridge.nativeDispatchImeText(objectId, text, selectionStart,
+                selectionEnd, eventKind);
+        hostViews.dispatchInput(objectId, new SceneRoutedEvent(
+                SceneRoutedEvent.TYPE_TEXT, objectId, selectionStart,
+                selectionEnd, eventKind, text));
+        diagnostics.recordInputToGuest(System.nanoTime() - start);
+    }
+
+    public void onImeAction(int objectId, int actionId) {
+        long start = System.nanoTime();
+        NativeBridge.nativeDispatchImeAction(objectId, actionId);
+        hostViews.dispatchInput(objectId, new SceneRoutedEvent(
+                SceneRoutedEvent.TYPE_EDITOR_ACTION, objectId, 0f, 0f,
+                actionId, ""));
+        diagnostics.recordInputToGuest(System.nanoTime() - start);
+    }
+
+    private boolean isHostEditable(SceneNode node) {
+        return node != null && node.isHostViewPath() && node.isEditable()
+                && (node.flags & SceneSemantics.FLAG_ENABLED) != 0;
+    }
+
+    private boolean isHostSeekOrRating(SceneNode node) {
+        if (node == null || !node.isHostViewPath()
+                || node.semanticRole != SceneSemantics.SCENE_ROLE_RANGE
+                || (node.flags & SceneSemantics.FLAG_ENABLED) == 0) {
+            return false;
+        }
+        int widget = node.platformWidget();
+        return widget == SceneSemantics.PLATFORM_WIDGET_SEEK_BAR
+                || widget == SceneSemantics.PLATFORM_WIDGET_RATING_BAR;
+    }
+
+    private boolean isHostSemanticClick(SceneNode node) {
+        return node != null && node.isHostViewPath() && node.isClickable()
+                && (node.flags & SceneSemantics.FLAG_ENABLED) != 0
+                && !node.isEditable() && !isHostSeekOrRating(node);
+    }
+
+    private void beginHostRangeGesture(SceneNode node, MotionEvent event) {
+        hostRangeObjectId = node.objectId;
+        hostRangeIsRating =
+                node.platformWidget() == SceneSemantics.PLATFORM_WIDGET_RATING_BAR;
+        hostRangeLastProgress = Integer.MIN_VALUE;
+        hostRangeLastMilliRating = Integer.MIN_VALUE;
+        if (!hostRangeIsRating) {
+            semanticSeek(node.objectId, hostRangeProgress(node, event.getX()), 1);
+        }
+        updateHostRangeGesture(node, event.getX());
+    }
+
+    private void updateHostRangeGesture(SceneNode node, float x) {
+        if (node == null || hostRangeObjectId == 0) return;
+        if (hostRangeIsRating) {
+            int rating = hostRangeMilliRating(node, x);
+            if (rating != hostRangeLastMilliRating) {
+                hostRangeLastMilliRating = rating;
+                semanticRating(node.objectId, rating);
+            }
+        } else {
+            int progress = hostRangeProgress(node, x);
+            if (progress != hostRangeLastProgress) {
+                hostRangeLastProgress = progress;
+                semanticSeek(node.objectId, progress, 0);
+            }
+        }
+    }
+
+    private void finishHostRangeGesture() {
+        if (hostRangeObjectId == 0) return;
+        final int objectId = hostRangeObjectId;
+        SceneNode node = store.node(objectId);
+        if (!hostRangeIsRating) {
+            int progress = hostRangeLastProgress != Integer.MIN_VALUE
+                    ? hostRangeLastProgress
+                    : (node != null ? Math.max(0, node.progress) : 0);
+            semanticSeek(objectId, progress, 2);
+        }
+        hostRangeObjectId = 0;
+        hostRangeIsRating = false;
+        hostRangeLastProgress = Integer.MIN_VALUE;
+        hostRangeLastMilliRating = Integer.MIN_VALUE;
+    }
+
+    private int hostRangeProgress(SceneNode node, float x) {
+        float min = hostRangeMin(node);
+        float max = hostRangeMax(node);
+        float value = min + (max - min) * hostRangeFraction(node, x);
+        return Math.round(value);
+    }
+
+    private int hostRangeMilliRating(SceneNode node, float x) {
+        float min = hostRangeMin(node);
+        float max = hostRangeMax(node);
+        float value = min + (max - min) * hostRangeFraction(node, x);
+        return Math.round(value * 1000f);
+    }
+
+    private float hostRangeMin(SceneNode node) {
+        return node.accessibilityRangeType != SceneSemantics.RANGE_NONE
+                ? node.accessibilityRangeMin : 0f;
+    }
+
+    private float hostRangeMax(SceneNode node) {
+        float min = hostRangeMin(node);
+        if (node.accessibilityRangeType != SceneSemantics.RANGE_NONE
+                && node.accessibilityRangeMax > min) {
+            return node.accessibilityRangeMax;
+        }
+        if (node.platformWidget() == SceneSemantics.PLATFORM_WIDGET_RATING_BAR) {
+            return node.numStars > 0 ? node.numStars : 5f;
+        }
+        return node.progressMax > 0 ? node.progressMax : 100f;
+    }
+
+    private float hostRangeFraction(SceneNode node, float x) {
+        int width = node.bounds[2] - node.bounds[0];
+        if (width <= 0) return 0f;
+        float[] origin = geometry.absoluteOrigin(node);
+        float fraction = (x - origin[0]) / width;
+        return Math.max(0f, Math.min(1f, fraction));
+    }
+
+    private void dispatchRawTouch(MotionEvent event) {
+        if (modalGesture || event == null) return;
+        int count = Math.min(16, event.getPointerCount());
+        float[] xs = new float[count];
+        float[] ys = new float[count];
+        int[] ids = new int[count];
+        for (int i = 0; i < count; i++) {
+            xs[i] = event.getX(i);
+            ys[i] = event.getY(i);
+            ids[i] = event.getPointerId(i);
+        }
+        long start = System.nanoTime();
+        NativeBridge.nativeDispatchTouch(event.getAction(), count,
+                event.getDownTime(), event.getEventTime(), xs, ys, ids,
+                event.getMetaState(), event.getSource(), event.getFlags());
+        diagnostics.recordInputToGuest(System.nanoTime() - start);
+        host.postDelayed(this::captureTransientOverscroll, 8);
+        host.postDelayed(this::captureTransientOverscroll, 32);
+    }
+
+    private void dispatchRawTouchCancel(MotionEvent source) {
+        if (modalGesture || source == null) return;
+        MotionEvent cancel = MotionEvent.obtain(source);
+        try {
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            dispatchRawTouch(cancel);
+        } finally {
+            cancel.recycle();
+        }
+    }
+
+    private void captureTransientOverscroll() {
+        int[] overscroll = NativeBridge.nativeTakeOverscroll();
+        if (overscroll == null || overscroll.length < 3) return;
+        viewport.updateTransientOverscroll(overscroll[1], overscroll[2]);
+        host.invalidate();
+    }
+}

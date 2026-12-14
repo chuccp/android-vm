@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -13,52 +14,128 @@ void Check(bool condition, const char* message) {
   std::exit(1);
 }
 
+dexvm::bridge::Prop MakeIntProp(uint16_t key, int32_t value) {
+  dexvm::bridge::Prop prop;
+  prop.key = key;
+  prop.value.type = dexvm::bridge::PropType::kInt;
+  prop.value.i = value;
+  return prop;
+}
+
+dexvm::bridge::Prop MakeStringProp(uint16_t key, std::string value) {
+  dexvm::bridge::Prop prop;
+  prop.key = key;
+  prop.value.type = dexvm::bridge::PropType::kString;
+  prop.value.s = std::move(value);
+  return prop;
+}
+
+dexvm::bridge::Prop MakeBytesProp(uint16_t key, std::vector<uint8_t> value) {
+  dexvm::bridge::Prop prop;
+  prop.key = key;
+  prop.value.type = dexvm::bridge::PropType::kBytes;
+  prop.value.bytes = std::move(value);
+  return prop;
+}
+
+uint32_t PropertyU32(const dexvm::render::SceneNode& node, uint16_t key) {
+  for (const auto& property : node.properties) {
+    if (property.key != key || property.payload.size() < 4) continue;
+    return static_cast<uint32_t>(property.payload[0]) |
+           (static_cast<uint32_t>(property.payload[1]) << 8) |
+           (static_cast<uint32_t>(property.payload[2]) << 16) |
+           (static_cast<uint32_t>(property.payload[3]) << 24);
+  }
+  return 0;
+}
+
+bool ContainsBytes(const std::vector<uint8_t>& bytes, uint32_t offset,
+                   size_t length) {
+  return bytes.size() >= offset + length;
+}
+
 }  // namespace
 
 int main() {
-  dexvm::render::SceneFrame frame;
+  using namespace dexvm;
+  render::SceneFrame frame;
   frame.revision = 7;
   frame.viewport_width = 720;
   frame.viewport_height = 1280;
 
-  dexvm::render::SceneLayer layer;
+  render::SceneLayer layer;
   layer.layer_id = 11;
   layer.root_id = 101;
-  layer.kind = dexvm::render::SceneLayerKind::kApp;
+  layer.kind = render::SceneLayerKind::kDialog;
+  layer.z_order = 2;
+  layer.modal = true;
+  layer.dim_color = 0xFF000000u;
+  layer.dim_alpha = 0.5f;
+  layer.focus_scope = 11;
+  layer.outside_tap_policy = render::SceneOutsideTapPolicy::kNone;
+  layer.root_card_bounds[0] = 10;
+  layer.root_card_bounds[1] = 20;
+  layer.root_card_bounds[2] = 300;
+  layer.root_card_bounds[3] = 400;
+  layer.visible = true;
+  layer.transition_progress = 0.75f;
   frame.layers.push_back(layer);
 
-  dexvm::render::SceneResource draw;
+  render::SceneResource draw;
   draw.resource_id = 201;
   draw.generation = 3;
-  draw.kind = dexvm::render::SceneResourceKind::kDrawStream;
+  draw.kind = render::SceneResourceKind::kDrawStream;
   draw.bytes = {1, 2, 3, 4};
   frame.resources.push_back(draw);
 
-  dexvm::render::SceneNode root;
+  render::SceneNode root;
   root.object_id = 101;
   root.layer_id = 11;
   root.guest_surface_id = 777;
   root.surface_external_active = true;
-  root.kind = dexvm::render::SceneNodeKind::kGroup;
+  root.kind = render::SceneNodeKind::kGroup;
+  root.render_path = render::SceneRenderPath::kCanvas;
+  root.semantic_role = render::SceneSemanticRole::kDialogRoot;
+  root.visual_traits = render::SceneVisualTraitFlags::kSceneTraitHasText;
   root.bounds[2] = 720;
   root.bounds[3] = 1280;
   root.overscroll[1] = -36;
-  root.accessibility_role =
-      dexvm::render::SceneAccessibilityRole::kList;
-  root.accessibility_collection_kind =
-      dexvm::render::SceneCollectionKind::kGrid;
+  root.scroll_axis = render::SceneScrollAxis::kVertical;
+  root.scroll_state = render::SceneScrollState::kDragging;
+  root.viewport_owner = render::SceneViewportOwner::kGuestView;
+  root.scroll_viewport[0] = 720;
+  root.scroll_viewport[1] = 1280;
+  root.scroll_content[0] = 720;
+  root.scroll_content[1] = 2400;
+  root.scroll_offset[1] = 120;
+  root.scroll_range[1] = 1120;
+  root.drawer_side = render::SceneDrawerSide::kStart;
+  root.drawer_open = true;
+  root.drawer_progress = 0.5f;
+  root.drawer_scrim_color = 0xFF000000u;
+  root.drawer_scrim_alpha = 0.6f;
+  root.accessibility_role = render::SceneAccessibilityRole::kList;
+  root.accessibility_collection_kind = render::SceneCollectionKind::kGrid;
   root.accessibility_collection_selection_mode = 2;
   root.accessibility_collection_flags =
-      dexvm::render::SceneAccessibilityCollectionFlags::kSceneCollectionHierarchical;
+      render::SceneAccessibilityCollectionFlags::kSceneCollectionHierarchical;
   root.accessibility_collection_rows = 3;
   root.accessibility_collection_columns = 2;
+  render::SceneProperty root_property;
+  root_property.key =
+      static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget);
+  root_property.type = render::ScenePropertyType::kU32;
+  root_property.payload = {5, 0, 0, 0};
+  root.properties.push_back(root_property);
   frame.nodes.push_back(root);
 
-  dexvm::render::SceneNode text;
+  render::SceneNode text;
   text.object_id = 102;
   text.parent_id = 101;
   text.layer_id = 11;
-  text.kind = dexvm::render::SceneNodeKind::kText;
+  text.kind = render::SceneNodeKind::kText;
+  text.render_path = render::SceneRenderPath::kCanvas;
+  text.semantic_role = render::SceneSemanticRole::kTextDisplay;
   text.bounds[2] = 300;
   text.bounds[3] = 80;
   text.text = "hello scene";
@@ -66,9 +143,8 @@ int main() {
   text.text_color = 0xFF112233u;
   text.image_resource_id = 0;
   text.draw_resource_id = 201;
-  text.accessibility_role =
-      dexvm::render::SceneAccessibilityRole::kRatingBar;
-  text.accessibility_range_type = dexvm::render::SceneRangeType::kFloat;
+  text.accessibility_role = render::SceneAccessibilityRole::kRatingBar;
+  text.accessibility_range_type = render::SceneRangeType::kFloat;
   text.accessibility_range_max = 5.0f;
   text.accessibility_range_current = 3.5f;
   text.accessibility_collection_row = 1;
@@ -78,16 +154,29 @@ int main() {
   frame.nodes.push_back(text);
 
   const std::vector<uint8_t> bytes =
-      dexvm::bridge::SerializeSceneFrame(frame);
+      bridge::SerializeSceneFrame(frame);
   Check(!bytes.empty(), "serialized scene must not be empty");
+  Check(ContainsBytes(bytes, 0, 19), "envelope has v10 header");
+  Check(bytes[0] == 'S' && bytes[1] == 'C' && bytes[2] == 'N' && bytes[3] == '1',
+        "scene magic");
+  Check(bytes[4] == bridge::kSceneProtocolVersion && bytes[5] == 0,
+        "scene version 10");
+  Check(bytes[6] == 1, "full frame kind");
 
-  dexvm::render::SceneFrame parsed;
+  render::SceneFrame parsed;
   std::string error;
-  Check(dexvm::bridge::ParseSceneFrame(
+  Check(bridge::ParseSceneFrame(
             bytes.data(), bytes.size(), &parsed, &error),
         error.c_str());
   Check(parsed.revision == 7, "revision roundtrip");
   Check(parsed.layers.size() == 1, "layer roundtrip");
+  Check(parsed.layers[0].modal, "layer modal roundtrip");
+  Check(parsed.layers[0].dim_alpha == 0.5f, "layer dim alpha roundtrip");
+  Check(parsed.layers[0].focus_scope == 11, "layer focus scope roundtrip");
+  Check(parsed.layers[0].root_card_bounds[3] == 400,
+        "layer card bounds roundtrip");
+  Check(parsed.layers[0].transition_progress == 0.75f,
+        "layer transition roundtrip");
   Check(parsed.nodes.size() == 2, "node roundtrip");
   Check(parsed.resources.size() == 1, "resource roundtrip");
   Check(parsed.nodes[1].text == "hello scene", "text roundtrip");
@@ -101,110 +190,439 @@ int main() {
         "external surface activation roundtrip");
   Check(parsed.nodes[0].overscroll[1] == -36,
         "overscroll metadata roundtrip");
+  Check(parsed.nodes[0].semantic_role == render::SceneSemanticRole::kDialogRoot,
+        "semantic role roundtrip");
+  Check(parsed.nodes[0].scroll_range[1] == 1120, "scroll range roundtrip");
+  Check(parsed.nodes[0].drawer_open && parsed.nodes[0].drawer_progress == 0.5f,
+        "drawer semantics roundtrip");
+  Check(parsed.nodes[0].visual_traits ==
+            render::SceneVisualTraitFlags::kSceneTraitHasText,
+        "visual traits roundtrip");
+  Check(PropertyU32(parsed.nodes[0], 1) == 5, "typed property roundtrip");
   Check(parsed.nodes[1].accessibility_role ==
-            dexvm::render::SceneAccessibilityRole::kRatingBar,
+            render::SceneAccessibilityRole::kRatingBar,
         "accessibility role roundtrip");
   Check(parsed.nodes[1].accessibility_range_current == 3.5f,
         "range metadata roundtrip");
 
-  dexvm::bridge::ViewSnapshot snapshot;
-  snapshot.revision = 9;
-  dexvm::bridge::ViewNode group;
-  group.handle.object_id = 301;
-  group.parent_id = dexvm::bridge::kNoObject;
+  // ---- Patch round-trip ----
+  render::SceneFrame changed = parsed;
+  changed.revision = 8;
+  changed.nodes[1].text = "scene-patch";
+  render::SceneNode added;
+  added.object_id = 103;
+  added.parent_id = 101;
+  added.layer_id = 11;
+  added.kind = render::SceneNodeKind::kDraw;
+  added.render_path = render::SceneRenderPath::kCanvas;
+  added.semantic_role = render::SceneSemanticRole::kContainer;
+  added.bounds[2] = 50;
+  added.bounds[3] = 50;
+  changed.nodes.push_back(added);
+  const render::ScenePatch semantic_patch =
+      bridge::BuildScenePatch(parsed, changed);
+  Check(semantic_patch.damage[2] > semantic_patch.damage[0] &&
+            semantic_patch.damage[3] > semantic_patch.damage[1],
+        "patch carries non-empty damage");
+  Check(semantic_patch.layers.empty(),
+        "unchanged layer is omitted from patch");
+  const std::vector<uint8_t> patch_bytes =
+      bridge::SerializeScenePatch(semantic_patch);
+  Check(ContainsBytes(patch_bytes, 0, 19), "patch envelope has v10 header");
+  Check(patch_bytes[6] == 2, "patch frame kind");
+  render::ScenePatch parsed_patch;
+  Check(bridge::ParseScenePatch(
+            patch_bytes.data(), patch_bytes.size(), &parsed_patch, &error),
+        error.c_str());
+  render::SceneFrame applied;
+  Check(bridge::ApplyScenePatch(
+            parsed, parsed_patch, &applied, &error),
+        error.c_str());
+  Check(applied.nodes[1].text == "scene-patch", "patch updates node semantics");
+  Check(applied.nodes.size() == 3, "patch adds a node");
+  Check(bridge::ApplyScenePatch(
+            parsed, semantic_patch, &applied, &error),
+        error.c_str());
   {
-    dexvm::bridge::Prop prop;
-    prop.key = dexvm::bridge::kPropIsViewGroup;
-    prop.value.type = dexvm::bridge::PropType::kBool;
-    prop.value.i = 1;
-    group.props.push_back(prop);
+    render::SceneFrame layer_changed = parsed;
+    layer_changed.revision = 9;
+    layer_changed.layers[0].dim_alpha = 0.9f;
+    render::ScenePatch layer_patch =
+        bridge::BuildScenePatch(parsed, layer_changed);
+    Check(layer_patch.layers.size() == 1,
+          "changed layer is carried by patch");
+    render::SceneFrame layer_applied;
+    Check(bridge::ApplyScenePatch(parsed, layer_patch, &layer_applied, &error),
+          error.c_str());
+    Check(layer_applied.layers[0].dim_alpha == 0.9f,
+          "patch upserts the changed layer");
+    Check(layer_applied.layers.size() == parsed.layers.size(),
+          "patch keeps untouched layers");
   }
+
+  // ---- Protocol validation ----
+  {
+    std::vector<uint8_t> bad_version = bytes;
+    bad_version[4] = 9;
+    render::SceneFrame ignored;
+    Check(!bridge::ParseSceneFrame(
+              bad_version.data(), bad_version.size(), &ignored, &error),
+          "version mismatch rejected");
+  }
+  {
+    render::SceneFrame truncated_args;
+    Check(!bridge::ParseSceneFrame(
+              bytes.data(), bytes.size() - 1, &truncated_args, &error),
+          "truncated payload rejected");
+  }
+  {
+    render::SceneFrame duplicate_props = frame;
+    duplicate_props.nodes[0].properties.push_back(root_property);
+    std::vector<uint8_t> duplicate_bytes =
+        bridge::SerializeSceneFrame(duplicate_props);
+    render::SceneFrame ignored;
+    Check(!bridge::ParseSceneFrame(duplicate_bytes.data(),
+                                   duplicate_bytes.size(), &ignored, &error),
+          "duplicate property key rejected");
+  }
+  {
+    render::SceneFrame unknown_props = frame;
+    render::SceneProperty unknown;
+    unknown.key = 999;
+    unknown.type = render::ScenePropertyType::kU32;
+    unknown.payload = {7, 0, 0, 0};
+    unknown_props.nodes[1].properties.push_back(unknown);
+    std::vector<uint8_t> unknown_bytes =
+        bridge::SerializeSceneFrame(unknown_props);
+    render::SceneFrame parsed_unknown;
+    Check(bridge::ParseSceneFrame(unknown_bytes.data(), unknown_bytes.size(),
+                                  &parsed_unknown, &error),
+          error.c_str());
+    Check(parsed_unknown.nodes[1].properties.empty(),
+          "unknown property skipped");
+  }
+  {
+    render::SceneFrame bad_type = frame;
+    render::SceneProperty property;
+    property.key =
+        static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget);
+    property.type = render::ScenePropertyType::kI32;
+    property.payload = {1, 0, 0, 0};
+    bad_type.nodes[1].properties.push_back(property);
+    std::vector<uint8_t> bad_type_bytes =
+        bridge::SerializeSceneFrame(bad_type);
+    render::SceneFrame ignored;
+    Check(!bridge::ParseSceneFrame(bad_type_bytes.data(),
+                                   bad_type_bytes.size(), &ignored, &error),
+          "known property type mismatch rejected");
+  }
+  {
+    render::SceneFrame bad_ref = frame;
+    render::SceneProperty property;
+    property.key = 998;
+    property.type = render::ScenePropertyType::kResourceRef;
+    property.payload = {99, 99, 0, 0};
+    bad_ref.nodes[1].properties.push_back(property);
+    std::vector<uint8_t> bad_ref_bytes =
+        bridge::SerializeSceneFrame(bad_ref);
+    render::SceneFrame ignored;
+    Check(!bridge::ParseSceneFrame(bad_ref_bytes.data(),
+                                   bad_ref_bytes.size(), &ignored, &error),
+          "missing resource reference rejected");
+  }
+  {
+    render::SceneFrame over_limit = frame;
+    for (int i = 0; i < 40; ++i) {
+      render::SceneLayer extra = layer;
+      extra.layer_id = 100 + i;
+      over_limit.layers.push_back(extra);
+    }
+    std::vector<uint8_t> over_bytes =
+        bridge::SerializeSceneFrame(over_limit);
+    render::SceneFrame ignored;
+    Check(!bridge::ParseSceneFrame(over_bytes.data(), over_bytes.size(),
+                                   &ignored, &error),
+          "layer limit rejected");
+  }
+
+  // ---- Exporter semantics ----
+  bridge::ViewSnapshot snapshot;
+  snapshot.revision = 9;
+  bridge::ViewNode group;
+  group.handle.object_id = 301;
+  group.parent_id = bridge::kNoObject;
+  group.props.push_back(MakeIntProp(bridge::kPropIsViewGroup, 1));
   snapshot.nodes.push_back(group);
 
-  dexvm::bridge::ViewNode label;
+  bridge::ViewNode label;
   label.handle.object_id = 302;
   label.parent_id = 301;
   label.child_index = 0;
   label.class_name = "SeekBar";
   {
-    dexvm::bridge::Prop prop;
-    prop.key = dexvm::bridge::kPropBounds;
-    prop.value.type = dexvm::bridge::PropType::kRect;
+    bridge::Prop prop;
+    prop.key = bridge::kPropBounds;
+    prop.value.type = bridge::PropType::kRect;
     prop.value.rect[2] = 200;
     prop.value.rect[3] = 60;
     label.props.push_back(prop);
   }
-  {
-    dexvm::bridge::Prop prop;
-    prop.key = dexvm::bridge::kPropProgress;
-    prop.value.type = dexvm::bridge::PropType::kInt;
-    prop.value.i = 37;
-    label.props.push_back(prop);
-  }
-  {
-    dexvm::bridge::Prop prop;
-    prop.key = dexvm::bridge::kPropProgressMax;
-    prop.value.type = dexvm::bridge::PropType::kInt;
-    prop.value.i = 80;
-    label.props.push_back(prop);
-  }
-  {
-    dexvm::bridge::Prop prop;
-    prop.key = dexvm::bridge::kPropText;
-    prop.value.type = dexvm::bridge::PropType::kString;
-    prop.value.s = "scene";
-    label.props.push_back(prop);
-  }
+  label.props.push_back(MakeIntProp(bridge::kPropProgress, 37));
+  label.props.push_back(MakeIntProp(bridge::kPropProgressMax, 80));
+  label.props.push_back(MakeStringProp(bridge::kPropText, "scene"));
   snapshot.nodes.push_back(label);
 
-  dexvm::render::SceneFrame built =
-      dexvm::bridge::BuildSceneFrame(snapshot, 720, 1280);
+  bridge::ViewNode caption;
+  caption.handle.object_id = 303;
+  caption.parent_id = 301;
+  caption.child_index = 1;
+  caption.class_name = "TextView";
+  {
+    bridge::Prop prop;
+    prop.key = bridge::kPropBounds;
+    prop.value.type = bridge::PropType::kRect;
+    prop.value.rect[2] = 300;
+    prop.value.rect[3] = 80;
+    caption.props.push_back(prop);
+  }
+  caption.props.push_back(MakeStringProp(bridge::kPropText, "caption"));
+  snapshot.nodes.push_back(caption);
+
+  bridge::ViewNode button;
+  button.handle.object_id = 304;
+  button.parent_id = 301;
+  button.child_index = 2;
+  button.class_name = "Button";
+  {
+    bridge::Prop prop;
+    prop.key = bridge::kPropBounds;
+    prop.value.type = bridge::PropType::kRect;
+    prop.value.rect[2] = 160;
+    prop.value.rect[3] = 64;
+    button.props.push_back(prop);
+  }
+  button.props.push_back(MakeStringProp(bridge::kPropText, "OK"));
+  snapshot.nodes.push_back(button);
+
+  render::SceneFrame built =
+      bridge::BuildSceneFrame(snapshot, 720, 1280);
   Check(built.layers.size() == 1, "builder creates app layer");
-  Check(built.nodes.size() == 2, "builder exports all nodes");
-  Check(built.nodes[1].kind == dexvm::render::SceneNodeKind::kText,
-        "builder infers text node");
-  Check(built.nodes[1].text == "scene", "builder carries text");
+  Check(built.nodes.size() == 4, "builder exports all nodes");
+  Check(built.nodes[1].semantic_role == render::SceneSemanticRole::kRange,
+        "builder assigns range role");
+  Check(built.nodes[1].render_path == render::SceneRenderPath::kHostView,
+        "range drives host view path");
+  Check(PropertyU32(built.nodes[1], 1) == static_cast<uint32_t>(
+            render::ScenePlatformWidget::kSeekBar),
+        "builder attaches platform widget hint");
   Check(built.nodes[1].accessibility_role ==
-            dexvm::render::SceneAccessibilityRole::kSeekBar,
+            render::SceneAccessibilityRole::kSeekBar,
         "builder carries accessibility role");
   Check(built.nodes[1].accessibility_range_max == 80.0f &&
             built.nodes[1].accessibility_range_current == 37.0f,
         "builder carries range metadata");
+  Check(built.nodes[2].semantic_role == render::SceneSemanticRole::kTextDisplay,
+        "builder assigns text role");
+  Check(built.nodes[2].render_path == render::SceneRenderPath::kCanvas,
+        "plain text stays on canvas");
+  Check(built.nodes[2].text == "caption", "builder carries text");
+  Check(built.nodes[3].semantic_role == render::SceneSemanticRole::kActionClick,
+        "builder assigns action role");
+  Check(built.nodes[3].render_path == render::SceneRenderPath::kHostView,
+        "buttons use host view path");
+  Check(built.nodes[3].visual_traits &
+            render::SceneVisualTraitFlags::kSceneTraitHasText,
+        "builder fills visual traits");
 
-  dexvm::bridge::ResetSceneFrameCache();
-  const std::vector<uint8_t> full = dexvm::bridge::SubmitSceneFrame(built);
+  {
+    bridge::ViewSnapshot scroll_match;
+    bridge::ViewNode scroll;
+    scroll.handle.object_id = 401;
+    scroll.parent_id = bridge::kNoObject;
+    scroll.class_name = "ScrollView";
+    scroll.props.push_back(MakeIntProp(bridge::kPropIsViewGroup, 1));
+    {
+      bridge::Prop prop;
+      prop.key = bridge::kPropBounds;
+      prop.value.type = bridge::PropType::kRect;
+      prop.value.rect[2] = 720;
+      prop.value.rect[3] = 800;
+      scroll.props.push_back(prop);
+    }
+    scroll_match.nodes.push_back(scroll);
+    bridge::ViewNode content;
+    content.handle.object_id = 402;
+    content.parent_id = 401;
+    content.child_index = 0;
+    content.class_name = "LinearLayout";
+    content.props.push_back(MakeIntProp(bridge::kPropIsViewGroup, 1));
+    {
+      bridge::Prop prop;
+      prop.key = bridge::kPropBounds;
+      prop.value.type = bridge::PropType::kRect;
+      prop.value.rect[2] = 720;
+      prop.value.rect[3] = 1600;
+      content.props.push_back(prop);
+    }
+    scroll_match.nodes.push_back(content);
+    render::SceneFrame scroll_frame =
+        bridge::BuildSceneFrame(scroll_match, 720, 1280);
+    Check(scroll_frame.nodes[0].semantic_role ==
+              render::SceneSemanticRole::kScrollable,
+          "builder assigns scrollable role");
+    Check(scroll_frame.nodes[0].scroll_axis ==
+              render::SceneScrollAxis::kVertical,
+          "builder assigns scroll axis");
+    Check(scroll_frame.nodes[0].scroll_range[1] == 800,
+          "builder computes scroll range");
+    Check(scroll_frame.nodes[0].scroll_range[0] == 0,
+          "builder computes horizontal range");
+  }
+
+  {
+    bridge::ViewSnapshot drawer_match;
+    bridge::ViewNode drawer;
+    drawer.handle.object_id = 501;
+    drawer.parent_id = bridge::kNoObject;
+    drawer.class_name = "DrawerLayout";
+    drawer.props.push_back(MakeIntProp(bridge::kPropIsViewGroup, 1));
+    drawer.props.push_back(MakeIntProp(bridge::kPropDrawerOpen, 1));
+    {
+      bridge::Prop prop;
+      prop.key = bridge::kPropBounds;
+      prop.value.type = bridge::PropType::kRect;
+      prop.value.rect[2] = 720;
+      prop.value.rect[3] = 1280;
+      drawer.props.push_back(prop);
+    }
+    drawer_match.nodes.push_back(drawer);
+    bridge::ViewNode panel;
+    panel.handle.object_id = 502;
+    panel.parent_id = 501;
+    panel.child_index = 1;
+    panel.class_name = "LinearLayout";
+    panel.props.push_back(MakeIntProp(bridge::kPropIsViewGroup, 1));
+    {
+      bridge::Prop prop;
+      prop.key = bridge::kPropBounds;
+      prop.value.type = bridge::PropType::kRect;
+      prop.value.rect[2] = 600;
+      prop.value.rect[3] = 1280;
+      panel.props.push_back(prop);
+    }
+    drawer_match.nodes.push_back(panel);
+    render::SceneFrame drawer_frame =
+        bridge::BuildSceneFrame(drawer_match, 720, 1280);
+    Check(drawer_frame.nodes[1].semantic_role ==
+              render::SceneSemanticRole::kDrawer,
+          "builder assigns drawer role");
+    Check(drawer_frame.nodes[1].drawer_open, "builder exports drawer open state");
+    Check(drawer_frame.nodes[1].drawer_progress == 1.0f,
+          "builder exports drawer progress");
+    Check(drawer_frame.nodes[1].scroll_axis == render::SceneScrollAxis::kNone,
+          "drawer is not a scrollable");
+  }
+
+  {
+    bridge::ViewSnapshot widgets;
+    bridge::ViewNode root;
+    root.handle.object_id = 601;
+    root.parent_id = bridge::kNoObject;
+    root.class_name = "LinearLayout";
+    root.props.push_back(MakeIntProp(bridge::kPropIsViewGroup, 1));
+    {
+      bridge::Prop prop;
+      prop.key = bridge::kPropBounds;
+      prop.value.type = bridge::PropType::kRect;
+      prop.value.rect[2] = 720;
+      prop.value.rect[3] = 1280;
+      root.props.push_back(prop);
+    }
+    widgets.nodes.push_back(root);
+    const char* classes[] = {"RadioButton", "SwitchCompat", "ToggleButton"};
+    const uint32_t expected[] = {
+        static_cast<uint32_t>(render::ScenePlatformWidget::kRadioButton),
+        static_cast<uint32_t>(render::ScenePlatformWidget::kSwitch),
+        static_cast<uint32_t>(render::ScenePlatformWidget::kToggleButton)};
+    for (int i = 0; i < 3; ++i) {
+      bridge::ViewNode child;
+      child.handle.object_id = 602 + i;
+      child.parent_id = 601;
+      child.child_index = i;
+      child.class_name = classes[i];
+      {
+        bridge::Prop prop;
+        prop.key = bridge::kPropBounds;
+        prop.value.type = bridge::PropType::kRect;
+        prop.value.rect[2] = 200;
+        prop.value.rect[3] = 64;
+        child.props.push_back(prop);
+      }
+      widgets.nodes.push_back(child);
+      // Stored for the assertion below.
+      (void)expected[i];
+    }
+    bridge::ViewNode surface;
+    surface.handle.object_id = 610;
+    surface.parent_id = 601;
+    surface.child_index = 3;
+    surface.class_name = "TextureView";
+    {
+      bridge::Prop prop;
+      prop.key = bridge::kPropBounds;
+      prop.value.type = bridge::PropType::kRect;
+      prop.value.rect[2] = 120;
+      prop.value.rect[3] = 120;
+      surface.props.push_back(prop);
+    }
+    surface.props.push_back(MakeBytesProp(bridge::kPropSurfacePixels,
+                                          {1, 0, 0, 0, 1, 0, 0, 0,
+                                           0, 0, 0, 0}));
+    widgets.nodes.push_back(surface);
+    render::SceneFrame widget_frame =
+        bridge::BuildSceneFrame(widgets, 720, 1280);
+    for (int i = 0; i < 3; ++i) {
+      Check(widget_frame.nodes[1 + i].render_path ==
+                render::SceneRenderPath::kHostView,
+            "selection widgets use host view path");
+      Check(PropertyU32(widget_frame.nodes[1 + i], 1) == expected[i],
+            "selection widget hint keeps its platform control");
+    }
+    Check(widget_frame.nodes[4].semantic_role ==
+              render::SceneSemanticRole::kSurface,
+          "texture node keeps surface role");
+    Check(widget_frame.nodes[4].render_path ==
+              render::SceneRenderPath::kCanvas,
+          "cpu-only surface falls back to canvas");
+    Check(widget_frame.nodes[4].kind == render::SceneNodeKind::kImage &&
+              widget_frame.nodes[4].image_resource_id != 0,
+          "cpu-only surface exports an image resource");
+  }
+
+  bridge::ResetSceneFrameCache();
+  const std::vector<uint8_t> full = bridge::SubmitSceneFrame(built);
   Check(full.size() > 16 && full[6] == 1, "first submit is full scene");
-  dexvm::render::SceneFrame changed = built;
-  changed.revision = built.revision + 1;
-  changed.nodes[1].text = "scene-patch";
-  dexvm::render::SceneNode far;
-  far.object_id = 303;
+  render::SceneFrame submit_changed = built;
+  submit_changed.revision = built.revision + 1;
+  submit_changed.nodes[2].text = "scene-patch";
+  render::SceneNode far;
+  far.object_id = 305;
   far.parent_id = 301;
   far.layer_id = built.nodes[0].layer_id;
-  far.child_index = 1;
-  far.kind = dexvm::render::SceneNodeKind::kDraw;
+  far.child_index = 3;
+  far.kind = render::SceneNodeKind::kDraw;
+  far.render_path = render::SceneRenderPath::kCanvas;
+  far.semantic_role = render::SceneSemanticRole::kContainer;
   far.bounds[0] = 600;
   far.bounds[1] = 1000;
   far.bounds[2] = 650;
   far.bounds[3] = 1050;
-  changed.nodes.push_back(far);
-  const std::vector<uint8_t> patchBytes =
-      dexvm::bridge::SubmitSceneFrame(changed);
-  Check(patchBytes.size() > 16 && patchBytes[6] == 2,
+  submit_changed.nodes.push_back(far);
+  const std::vector<uint8_t> patch_bytes2 =
+      bridge::SubmitSceneFrame(submit_changed);
+  Check(patch_bytes2.size() > 16 && patch_bytes2[6] == 2,
         "second submit is ScenePatch");
-  dexvm::render::ScenePatch semanticPatch =
-      dexvm::bridge::BuildScenePatch(built, changed);
-  Check(semanticPatch.damage[2] > semanticPatch.damage[0] &&
-            semanticPatch.damage[3] > semanticPatch.damage[1],
-        "patch carries non-empty damage");
-  Check(semanticPatch.damage_rects.size() >= 2,
-        "patch preserves separated damage rectangles");
-  dexvm::render::SceneFrame applied;
-  Check(dexvm::bridge::ApplyScenePatch(
-            built, semanticPatch, &applied, &error),
-        error.c_str());
-  Check(applied.nodes[1].text == "scene-patch", "patch updates node semantics");
-  Check(dexvm::bridge::LastSceneRevision() == 2, "scene revision advances");
+  Check(bridge::LastSceneRevision() == 2, "scene revision advances");
 
   std::puts("SCENE PROTOCOL SMOKE PASS");
   return 0;

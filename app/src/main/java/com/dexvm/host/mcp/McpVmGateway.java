@@ -16,7 +16,9 @@ import com.dexvm.host.catalog.ApkCatalog;
 import com.dexvm.host.catalog.ApkEntry;
 import com.dexvm.host.runtime.GuestSessionGateway;
 import com.dexvm.host.scene.GuestSceneView;
-import com.dexvm.host.scene.SceneDecoder;
+import com.dexvm.host.scene.model.SceneFrame;
+import com.dexvm.host.scene.model.SceneNode;
+import com.dexvm.host.scene.model.SceneSemantics;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -299,23 +301,23 @@ final class McpVmGateway {
         if (scene == null || !scene.hasScene()) {
             throw new IllegalStateException("guest UI is not ready");
         }
-        List<SceneDecoder.Node> nodes = scene.snapshotNodes();
-        Map<Integer, SceneDecoder.Node> included = new HashMap<>();
-        for (SceneDecoder.Node node : nodes) {
+        List<SceneNode> nodes = scene.snapshotNodes();
+        Map<Integer, SceneNode> included = new HashMap<>();
+        for (SceneNode node : nodes) {
             if (includeInvisible || scene.isVisible(node)) included.put(node.objectId(), node);
         }
         List<Integer> roots = new ArrayList<>();
-        for (SceneDecoder.Node node : nodes) {
+        for (SceneNode node : nodes) {
             if (included.containsKey(node.objectId())
                     && !included.containsKey(node.parentId())) {
                 roots.add(node.objectId());
             }
         }
         JSONArray array = new JSONArray();
-        for (SceneDecoder.Node node : nodes) {
+        for (SceneNode node : nodes) {
             if (!included.containsKey(node.objectId())) continue;
             JSONArray children = new JSONArray();
-            for (SceneDecoder.Node child : scene.childrenOf(node.objectId())) {
+            for (SceneNode child : scene.childrenOf(node.objectId())) {
                 if (included.containsKey(child.objectId())) children.put(child.objectId());
             }
             array.put(SceneUiQuery.nodeJson(node, children, scene));
@@ -406,19 +408,19 @@ final class McpVmGateway {
         if (scene == null || !scene.hasScene()) {
             throw new IllegalStateException("guest UI is not ready");
         }
-        List<SceneDecoder.Node> nodes = scene.snapshotNodes();
-        List<SceneDecoder.Node> matches =
+        List<SceneNode> nodes = scene.snapshotNodes();
+        List<SceneNode> matches =
                 SceneUiQuery.matchingNodes(nodes, args, scene);
         int index = Math.max(0, args.optInt("index", 0));
         if (index >= matches.size()) {
             throw new IllegalArgumentException("UI node not found (matches=" + matches.size() + ")");
         }
-        SceneDecoder.Node target =
+        SceneNode target =
                 SceneUiQuery.nearestClickable(matches.get(index), nodes);
-        if (SceneUiQuery.flag(target, SceneDecoder.FLAG_EDITABLE)) {
-            NativeBridge.nativeDispatchViewFocus(target.objectId(), true);
+        if (SceneUiQuery.flag(target, SceneSemantics.FLAG_EDITABLE)) {
+            scene.semanticFocus(target.objectId(), true);
         }
-        String status = NativeBridge.nativeDispatchViewObjectClick(target.objectId());
+        String status = scene.semanticClick(target.objectId());
         return new JSONObject()
                 .put("object_id", target.objectId())
                 .put("text", target.text())
@@ -435,17 +437,17 @@ final class McpVmGateway {
         if (scene == null || !scene.hasScene()) {
             throw new IllegalStateException("guest UI is not ready");
         }
-        List<SceneDecoder.Node> nodes = scene.snapshotNodes();
+        List<SceneNode> nodes = scene.snapshotNodes();
         Set<Integer> ids = new HashSet<>();
-        for (SceneDecoder.Node node : nodes) ids.add(node.objectId());
-        List<SceneDecoder.Node> matches =
+        for (SceneNode node : nodes) ids.add(node.objectId());
+        List<SceneNode> matches =
                 SceneUiQuery.matchingNodes(nodes, args, scene);
         int limit = Math.max(1, Math.min(1_000, args.optInt("limit", 100)));
         JSONArray results = new JSONArray();
         for (int i = 0; i < matches.size() && i < limit; i++) {
-            SceneDecoder.Node node = matches.get(i);
+            SceneNode node = matches.get(i);
             JSONArray children = new JSONArray();
-            for (SceneDecoder.Node child : scene.childrenOf(node.objectId())) {
+            for (SceneNode child : scene.childrenOf(node.objectId())) {
                 if (ids.contains(child.objectId())) children.put(child.objectId());
             }
             results.put(SceneUiQuery.nodeJson(node, children, scene));
@@ -536,14 +538,14 @@ final class McpVmGateway {
         if (scene == null || !scene.hasScene()) {
             throw new IllegalStateException("guest UI is not ready");
         }
-        SceneDecoder.Node target = null;
-        for (SceneDecoder.Node node : scene.snapshotNodes()) {
+        SceneNode target = null;
+        for (SceneNode node : scene.snapshotNodes()) {
             if (objectId != 0 && node.objectId() == objectId) {
                 target = node;
                 break;
             }
             if (objectId == 0
-                    && SceneUiQuery.flag(node, SceneDecoder.FLAG_FOCUSED)) {
+                    && SceneUiQuery.flag(node, SceneSemantics.FLAG_FOCUSED)) {
                 target = node;
             }
         }
@@ -553,7 +555,7 @@ final class McpVmGateway {
         }
         String next = clear ? text : (target.text() == null ? "" : target.text()) + text;
         return new TextDispatch(target.objectId(),
-                NativeBridge.nativeDispatchViewText(target.objectId(), next));
+                scene.semanticText(target.objectId(), next));
     }
 
     private static final class TextDispatch {

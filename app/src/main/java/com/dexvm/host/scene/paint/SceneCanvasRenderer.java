@@ -1,4 +1,4 @@
-package com.dexvm.host.scene;
+package com.dexvm.host.scene.paint;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -22,6 +22,15 @@ import android.text.style.StrikethroughSpan;
 import android.text.style.StyleSpan;
 import android.text.style.TypefaceSpan;
 
+import com.dexvm.host.scene.ApkDrawableLoader;
+import com.dexvm.host.scene.diagnostics.SceneDiagnostics;
+import com.dexvm.host.scene.diagnostics.SceneDiagnostics;
+import com.dexvm.host.scene.geometry.SceneGeometry;
+import com.dexvm.host.scene.model.SceneNode;
+import com.dexvm.host.scene.model.SceneResource;
+import com.dexvm.host.scene.model.SceneSemantics;
+import com.dexvm.host.scene.model.SceneStore;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -38,7 +47,10 @@ final class SceneCanvasRenderer {
     private static final int MAX_DRAW_STREAM_CACHE = 96;
     private static final int MAX_TEXT_LAYOUT_CACHE = 256;
 
-    private final GuestSceneView scene;
+    private final android.content.Context context;
+    private final SceneStore store;
+    private final SceneGeometry geometry;
+    private final SceneDiagnostics diagnostics;
     private final Paint paint =
             new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final LinkedHashMap<Long, Bitmap> bitmapCache =
@@ -53,40 +65,45 @@ final class SceneCanvasRenderer {
             new LinkedHashMap<>(64, 0.75f, true);
     private ApkDrawableLoader drawableLoader;
 
-    SceneCanvasRenderer(GuestSceneView scene) {
-        this.scene = scene;
+    SceneCanvasRenderer(android.content.Context context, SceneStore store,
+                        SceneGeometry geometry, SceneDiagnostics diagnostics) {
+        this.context = context;
+        this.store = store;
+        this.geometry = geometry;
+        this.diagnostics = diagnostics;
+    }
+
+    private void markError(SceneNode node, String message) {
+        if (node == null || node.adapterError != null) return;
+        node.adapterError = message;
+        if (diagnostics != null) diagnostics.recordNodeError(node, message);
     }
 
     void setApkPath(String apkPath) {
         if (drawableLoader != null) drawableLoader.close();
         drawableLoader = apkPath == null
-                ? null : new ApkDrawableLoader(scene.getContext(), apkPath);
+                ? null : new com.dexvm.host.scene.ApkDrawableLoader(context, apkPath);
         drawableCache.clear();
         drawStreamCache.clear();
         guestBitmapCache.clear();
         textLayoutCache.clear();
     }
 
-    void draw(Canvas canvas, SceneDecoder.Node node) {
-        float effectiveAlpha = scene.effectiveAlpha(node);
+    void draw(Canvas canvas, SceneNode node) {
+        float effectiveAlpha = geometry.effectiveAlpha(node);
         if (effectiveAlpha <= 0f) return;
         final int width = Math.max(0, node.bounds[2] - node.bounds[0]);
         final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return;
         int save = canvas.save();
-        float[] origin = scene.absoluteOrigin(node);
+        float[] origin = geometry.absoluteOrigin(node);
         canvas.translate(origin[0], origin[1]);
-        float scaleX = (float) Math.hypot(node.matrix[0], node.matrix[1]);
-        float scaleY = (float) Math.hypot(node.matrix[3], node.matrix[4]);
-        // 旋转角取 atan2(skewY, scaleX)：场景矩阵按 Android Matrix 的
-        // [scaleX, skewX, transX, skewY, scaleY, transY] 排列，旋转 θ 时
-        // skewX = -sin、skewY = sin。此前用 atan2(skewX, scaleX) 得到的是 -θ，
-        // 旋转节点（ExpandableListView 的组指示器）会被镜像成反方向。
-        float rotation =
-                (float) Math.toDegrees(Math.atan2(node.matrix[3], node.matrix[0]));
+        float scaleX = geometry.scaleX(node);
+        float scaleY = geometry.scaleY(node);
+        float rotation = geometry.rotationDegrees(node);
         if (rotation != 0f) canvas.rotate(rotation);
         if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
-        if ((node.flags & SceneDecoder.FLAG_CLIP_TO_BOUNDS) != 0) {
+        if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
             canvas.clipRect(0, 0, width, height);
         }
         int alpha = Math.max(0, Math.min(255, Math.round(effectiveAlpha * 255f)));
@@ -106,25 +123,20 @@ final class SceneCanvasRenderer {
         canvas.restoreToCount(save);
     }
 
-    private boolean isDrawerSurface(SceneDecoder.Node node, int width, int height) {
-        return node.parentId != 0xFFFFFFFF
-                && node.bounds[0] == 0
-                && width >= 120
-                && width < scene.getWidth()
-                && height >= scene.getHeight() * 9 / 10;
+    private boolean isDrawerSurface(SceneNode node, int width, int height) {
+        return node.semanticRole == SceneSemantics.SCENE_ROLE_DRAWER;
     }
 
-    void drawNodeBackground(Canvas canvas, SceneDecoder.Node node) {
+    void drawNodeBackground(Canvas canvas, SceneNode node) {
         int width = Math.max(0, node.bounds[2] - node.bounds[0]);
         int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return;
         int save = canvas.save();
-        float[] origin = scene.absoluteOrigin(node);
+        float[] origin = geometry.absoluteOrigin(node);
         canvas.translate(origin[0], origin[1]);
-        float scaleX = (float) Math.hypot(node.matrix[0], node.matrix[1]);
-        float scaleY = (float) Math.hypot(node.matrix[3], node.matrix[4]);
-        float rotation =
-                (float) Math.toDegrees(Math.atan2(node.matrix[3], node.matrix[0]));
+        float scaleX = geometry.scaleX(node);
+        float scaleY = geometry.scaleY(node);
+        float rotation = geometry.rotationDegrees(node);
         if (rotation != 0f) canvas.rotate(rotation);
         if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
         drawBackground(canvas, node, width, height);
@@ -167,15 +179,15 @@ final class SceneCanvasRenderer {
         }
     }
 
-    void syncResources(Map<Integer, SceneDecoder.Resource> previous,
-                       Map<Integer, SceneDecoder.Resource> current) {
+    void syncResources(Map<Integer, SceneResource> previous,
+                       Map<Integer, SceneResource> current) {
         Set<Long> liveKeys = new java.util.HashSet<>();
         boolean changed = previous.size() != current.size();
-        for (SceneDecoder.Resource resource : current.values()) {
+        for (SceneResource resource : current.values()) {
             liveKeys.add(resourceCacheKey(resource.resourceId, resource.generation));
         }
-        for (SceneDecoder.Resource old : previous.values()) {
-            SceneDecoder.Resource next = current.get(old.resourceId);
+        for (SceneResource old : previous.values()) {
+            SceneResource next = current.get(old.resourceId);
             if (next != null && old.generation == next.generation
                     && Arrays.equals(old.bytes, next.bytes)) {
                 continue;
@@ -190,6 +202,10 @@ final class SceneCanvasRenderer {
         drawableCache.keySet().removeIf(key -> !liveKeys.contains(key));
         drawStreamCache.keySet().removeIf(key -> !liveKeys.contains(key));
         if (changed) textLayoutCache.clear();
+    }
+
+    SceneResource resource(int resourceId) {
+        return store.index().resource(resourceId);
     }
 
     void close() {
@@ -214,7 +230,7 @@ final class SceneCanvasRenderer {
         drawStreamCache.remove(key);
     }
 
-    private void drawBackground(Canvas canvas, SceneDecoder.Node node,
+    private void drawBackground(Canvas canvas, SceneNode node,
                                 int width, int height) {
         Drawable background = null;
         if (node.backgroundResourceId != 0) {
@@ -222,9 +238,12 @@ final class SceneCanvasRenderer {
                     resourceCacheKey(node.backgroundResourceId, node.generation);
             background = drawableCache.get(cacheKey);
             if (background == null) {
-                SceneDecoder.Resource encoded = scene.resource(node.backgroundResourceId);
+                SceneResource encoded = resource(node.backgroundResourceId);
                 background = encoded == null ? null
                         : SceneDrawableDecoder.decode(encoded.bytes);
+                if (encoded == null || background == null) {
+                    markError(node, "canvas background resource failed");
+                }
                 if (background != null) {
                     drawableCache.put(cacheKey, background);
                     trimMap(drawableCache, MAX_DRAWABLE_CACHE);
@@ -234,6 +253,9 @@ final class SceneCanvasRenderer {
         if (background == null && node.guestBackgroundResource != 0
                 && drawableLoader != null) {
             background = drawableLoader.load(node.guestBackgroundResource);
+            if (background == null) {
+                markError(node, "guest background resource failed");
+            }
         }
         if (background != null) {
             if (node.backgroundTint != 0) background.setTint(node.backgroundTint);
@@ -246,26 +268,29 @@ final class SceneCanvasRenderer {
         }
     }
 
-    private void drawContent(Canvas canvas, SceneDecoder.Node node,
+    private void drawContent(Canvas canvas, SceneNode node,
                              int width, int height) {
-        if (node.kind == SceneDecoder.NODE_SURFACE
-                || node.kind == SceneDecoder.NODE_PLUGIN) {
+        if (node.semanticRole == SceneSemantics.SCENE_ROLE_SURFACE
+                || node.semanticRole == SceneSemantics.SCENE_ROLE_WEB_CONTENT
+                || node.semanticRole == SceneSemantics.SCENE_ROLE_MEDIA) {
             if (node.imageResourceId != 0) {
                 Bitmap bitmap = imageBitmap(node);
                 if (bitmap != null) drawBitmap(canvas, bitmap, node, width, height);
             }
             return;
         }
-        // 宿主 TextView 已自行绘制背景与文本：再回放 guest 录制的绘制命令流，
-        // 同一文本会被画两次且字距口径不同而横向错位（"GUEST 线程" 显示成
-        // "GUIEST"）。宿主可绘文本时整段命令流跳过。
-        if (scene.hostViewDrawsText(node.objectId)) return;
-        SceneDecoder.Resource draw = scene.resource(node.drawResourceId);
+        // Only CANVAS nodes belong in Canvas bands. A node on the HOST_VIEW
+        // path is drawn by its single host adapter, never by the painter.
+        if (!node.isCanvasPath()) return;
+        SceneResource draw = resource(node.drawResourceId);
         if (draw != null) {
             long cacheKey = resourceCacheKey(node.drawResourceId, node.generation);
             Drawable drawable = drawStreamCache.get(cacheKey);
             if (drawable == null) {
                 drawable = SceneDrawCommandDrawable.decode(draw.bytes);
+                if (drawable == null) {
+                    markError(node, "canvas draw command decode failed");
+                }
                 if (drawable != null) {
                     drawStreamCache.put(cacheKey, drawable);
                     trimMap(drawStreamCache, MAX_DRAW_STREAM_CACHE);
@@ -276,34 +301,69 @@ final class SceneCanvasRenderer {
                 drawable.draw(canvas);
             }
         }
-        if (!node.text.isEmpty() && (node.kind == SceneDecoder.NODE_TEXT
-                || node.kind == SceneDecoder.NODE_EDITABLE
-                || node.kind == SceneDecoder.NODE_GROUP
-                || node.kind == SceneDecoder.NODE_DRAW)) {
-            if (scene.isEditorBound(node.objectId)) return;
-            // Toolbar：标题 + 副标题两行，左对齐在 72dp 处（直装用
-            // Toolbar 默认内容内距 16dp + 导航图标 56dp）。
-            if (node.className != null && node.className.contains("Toolbar")
+        if (!node.text.isEmpty()
+                && (node.kind == SceneSemantics.NODE_TEXT
+                || node.kind == SceneSemantics.NODE_EDITABLE
+                || node.kind == SceneSemantics.NODE_GROUP
+                || node.kind == SceneSemantics.NODE_DRAW
+                || node.semanticRole == SceneSemantics.SCENE_ROLE_TEXT_DISPLAY
+                || node.semanticRole == SceneSemantics.SCENE_ROLE_TOOLBAR)) {
+            if (node.semanticRole == SceneSemantics.SCENE_ROLE_TOOLBAR
                     && !node.subtitle.isEmpty()) {
                 drawToolbarTwoLines(canvas, node, width, height);
-                return;
+            } else {
+                paint.setStyle(Paint.Style.FILL);
+                drawSceneText(canvas, node, width, height);
             }
-            // 已由宿主 TextView 自己绘制同一段文本：再画一次会与宿主字距不一致
-            // 而横向错位叠字（实证："GUEST 线程" 显示成 "GUIEST"）。
-            if (scene.hostViewDrawsText(node.objectId)) return;
-            paint.setStyle(Paint.Style.FILL);
-            drawSceneText(canvas, node, width, height);
         }
-        if (node.kind == SceneDecoder.NODE_IMAGE || node.imageResourceId != 0) {
+        if (node.kind == SceneSemantics.NODE_IMAGE || node.imageResourceId != 0) {
             Bitmap bitmap = imageBitmap(node);
             if (bitmap != null) drawBitmap(canvas, bitmap, node, width, height);
         }
+        drawToolbarChrome(canvas, node, width, height);
     }
 
-    private void drawSceneText(Canvas canvas, SceneDecoder.Node node,
+    /** Toolbar navigation/overflow icons are node presentation, not a global overlay. */
+    private void drawToolbarChrome(Canvas canvas, SceneNode node,
+                                   int width, int height) {
+        if (!node.navIcon && !node.hasMenu) return;
+        paint.setStyle(Paint.Style.FILL);
+        if (node.navIcon) {
+            final float iconBox = height * (24f / 56f);
+            final float inset = height * (16f / 56f);
+            final float half = iconBox * 0.375f;
+            final float barGap = iconBox * 0.25f;
+            final float centerX = inset + iconBox * 0.5f;
+            final float centerY = height * 0.5f;
+            final float stroke = Math.max(2f, iconBox * 0.0834f);
+            paint.setColor(node.textColor != 0 ? node.textColor : 0xFF0E3B33);
+            for (int bar = -1; bar <= 1; bar++) {
+                float y = centerY + bar * barGap;
+                canvas.drawRect(centerX - half, y - stroke / 2f,
+                        centerX + half, y + stroke / 2f, paint);
+            }
+        }
+        if (node.hasMenu) {
+            final float radius = Math.max(2.5f, height * (6f / 168f));
+            final float gap = height * (18f / 168f);
+            final float cx = width - height * (66.5f / 168f);
+            final float cy = height * 0.5f;
+            paint.setColor(node.iconTint != 0 ? node.iconTint : 0xFF666666);
+            for (int dot = -1; dot <= 1; dot++) {
+                canvas.drawCircle(cx, cy + dot * gap, radius, paint);
+            }
+        }
+    }
+
+    private void drawSceneText(Canvas canvas, SceneNode node,
                                int width, int height) {
-        final int textWidth = Math.max(1, width);
-        final int signature = textLayoutSignature(node, textWidth, height);
+        final int padLeft = Math.max(0, Math.min(node.padding[0], width - 1));
+        final int padRight = Math.max(0, Math.min(node.padding[2], width - 1));
+        final int padTop = Math.max(0, Math.min(node.padding[1], height - 1));
+        final int padBottom = Math.max(0, Math.min(node.padding[3], height - 1));
+        final int textWidth = Math.max(1, width - padLeft - padRight);
+        final int textHeight = Math.max(1, height - padTop - padBottom);
+        final int signature = textLayoutSignature(node, textWidth, textHeight);
         final long cacheKey = resourceCacheKey(node.objectId, node.generation);
         TextLayoutCacheEntry cached = textLayoutCache.get(cacheKey);
         StaticLayout layout;
@@ -343,11 +403,11 @@ final class SceneCanvasRenderer {
             trimMap(textLayoutCache, MAX_TEXT_LAYOUT_CACHE);
         }
         int vertical = (node.textGravity >> 4) & 0x7;
-        float top = vertical == 1 ? (height - layout.getHeight()) * 0.5f
-                : vertical == 5 ? height - layout.getHeight() : 0f;
+        float top = vertical == 1 ? (textHeight - layout.getHeight()) * 0.5f
+                : vertical == 5 ? textHeight - layout.getHeight() : 0f;
         int save = canvas.save();
-        canvas.clipRect(0, 0, width, height);
-        canvas.translate(0, top);
+        canvas.clipRect(padLeft, padTop, padLeft + textWidth, padTop + textHeight);
+        canvas.translate(padLeft, padTop + top);
         layout.draw(canvas);
         canvas.restoreToCount(save);
     }
@@ -359,10 +419,10 @@ final class SceneCanvasRenderer {
      * 标题在上、副标题（当前 section 名）在下一行、灰色。桥接版此前只有一个
      * 居中的标题，副标题整行缺失。
      */
-    private void drawToolbarTwoLines(Canvas canvas, SceneDecoder.Node node,
+    private void drawToolbarTwoLines(Canvas canvas, SceneNode node,
                                      int width, int height) {
-        final float density = scene.getResources() == null ? 3.0f
-                : scene.getResources().getDisplayMetrics().density;
+        final float density = context.getResources() == null ? 3.0f
+                : context.getResources().getDisplayMetrics().density;
         final float inset = 72f * density;
         // 字号与行位按直装实测固定：标题 20sp、副标题 13sp；标题墨迹中心在栏高
         // 35.4%、副标题在 77.7%（栏高 168px 时分别是 59.5 与 130.5）。
@@ -392,10 +452,8 @@ final class SceneCanvasRenderer {
         canvas.restoreToCount(save);
     }
 
-    private static Layout.Alignment textAlignment(SceneDecoder.Node node) {
-        // Toolbar 标题在直装里是水平居中（Material Theme 的 titleTextAppearance），
-        // 而 guest 导出的 textGravity 带着 END 位，照搬会渲染成右对齐。
-        if (node.className != null && node.className.contains("Toolbar")) {
+    private static Layout.Alignment textAlignment(SceneNode node) {
+        if (node.semanticRole == SceneSemantics.SCENE_ROLE_TOOLBAR) {
             return Layout.Alignment.ALIGN_CENTER;
         }
         int horizontal = node.textGravity & 0x7;
@@ -407,7 +465,7 @@ final class SceneCanvasRenderer {
     }
 
     private static int textLayoutSignature(
-            SceneDecoder.Node node, int width, int height) {
+            SceneNode node, int width, int height) {
         int result = width;
         result = 31 * result + height;
         result = 31 * result + node.text.hashCode();
@@ -425,9 +483,9 @@ final class SceneCanvasRenderer {
         return result;
     }
 
-    private CharSequence spannedText(SceneDecoder.Node node) {
+    private CharSequence spannedText(SceneNode node) {
         if (node.textSpanResourceId == 0) return node.text;
-        SceneDecoder.Resource resource = scene.resource(node.textSpanResourceId);
+        SceneResource resource = resource(node.textSpanResourceId);
         if (resource == null || resource.bytes == null || resource.bytes.length < 4) {
             return node.text;
         }
@@ -454,12 +512,13 @@ final class SceneCanvasRenderer {
         return styled;
     }
 
-    private Bitmap imageBitmap(SceneDecoder.Node node) {
+    private Bitmap imageBitmap(SceneNode node) {
         long cacheKey = resourceCacheKey(node.imageResourceId, node.generation);
         Bitmap bitmap = bitmapCache.get(cacheKey);
         if (bitmap != null) return bitmap;
         if (node.imageResourceId != 0) {
-            bitmap = decodeBitmap(scene.resource(node.imageResourceId));
+            bitmap = decodeBitmap(resource(node.imageResourceId));
+            if (bitmap == null) markError(node, "canvas image decode failed");
             if (bitmap != null) {
                 bitmapCache.put(cacheKey, bitmap);
                 trimBitmapCache();
@@ -470,6 +529,7 @@ final class SceneCanvasRenderer {
             bitmap = guestBitmapCache.get(node.guestImageResource);
             if (bitmap != null) return bitmap;
             Drawable drawable = drawableLoader.load(node.guestImageResource);
+            if (drawable == null) markError(node, "guest image resource failed");
             if (drawable != null) {
                 int width = Math.max(1, drawable.getIntrinsicWidth());
                 int height = Math.max(1, drawable.getIntrinsicHeight());
@@ -485,7 +545,7 @@ final class SceneCanvasRenderer {
         return bitmap;
     }
 
-    private void drawBitmap(Canvas canvas, Bitmap bitmap, SceneDecoder.Node node,
+    private void drawBitmap(Canvas canvas, Bitmap bitmap, SceneNode node,
                             int width, int height) {
         float sx = width / (float) Math.max(1, bitmap.getWidth());
         float sy = height / (float) Math.max(1, bitmap.getHeight());
@@ -534,7 +594,7 @@ final class SceneCanvasRenderer {
         }
     }
 
-    private static Bitmap decodeBitmap(SceneDecoder.Resource resource) {
+    private static Bitmap decodeBitmap(SceneResource resource) {
         if (resource == null || resource.bytes == null) return null;
         if (resource.kind == 3) {
             return BitmapFactory.decodeByteArray(

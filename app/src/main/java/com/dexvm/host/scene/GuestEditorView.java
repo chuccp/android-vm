@@ -14,8 +14,8 @@ import android.widget.EditText;
  * The single host IME proxy for Guest editable nodes. It is created only for
  * SceneNodeKind.EDITABLE and never represents ordinary Guest widgets.
  */
-final class GuestEditorView extends EditText {
-    interface Listener {
+public final class GuestEditorView extends EditText {
+    public interface Listener {
         void onTextChanged(int objectId, String text, int selectionStart,
                            int selectionEnd, int eventKind);
 
@@ -26,7 +26,7 @@ final class GuestEditorView extends EditText {
     private int objectId;
     private boolean syncing;
 
-    GuestEditorView(Context context, Listener listener) {
+    public GuestEditorView(Context context, Listener listener) {
         super(context);
         this.listener = listener;
         setSingleLine(false);
@@ -49,7 +49,7 @@ final class GuestEditorView extends EditText {
         });
     }
 
-    void bind(int objectId, String text, int inputType, boolean focused) {
+    public void bind(int objectId, String text, int inputType, boolean focused) {
         boolean sameNode = this.objectId == objectId;
         this.objectId = objectId;
         syncing = true;
@@ -70,11 +70,11 @@ final class GuestEditorView extends EditText {
         if (focused) requestFocus();
     }
 
-    void clearBinding() {
+    public void clearBinding() {
         objectId = 0;
     }
 
-    int boundObjectId() {
+    public int boundObjectId() {
         return objectId;
     }
 

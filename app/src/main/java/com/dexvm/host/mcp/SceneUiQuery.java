@@ -6,7 +6,9 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 
 import com.dexvm.host.scene.GuestSceneView;
-import com.dexvm.host.scene.SceneDecoder;
+import com.dexvm.host.scene.model.SceneFrame;
+import com.dexvm.host.scene.model.SceneNode;
+import com.dexvm.host.scene.model.SceneSemantics;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -65,7 +67,7 @@ final class SceneUiQuery {
     }
 
     static JSONObject nodeJson(
-            SceneDecoder.Node node, JSONArray children, GuestSceneView scene)
+            SceneNode node, JSONArray children, GuestSceneView scene)
             throws Exception {
         float[] origin = scene.absoluteOrigin(node);
         JSONObject value = new JSONObject()
@@ -78,6 +80,12 @@ final class SceneUiQuery {
                 .put("host_view_id", node.hostViewId())
                 .put("class", nodeKind(node.kind()))
                 .put("node_kind", node.kind())
+                .put("render_path",
+                        SceneSemantics.renderPathName(node.renderPath()))
+                .put("semantic_role",
+                        SceneSemantics.semanticRoleName(node.semanticRole()))
+                .put("visual_traits", node.visualTraits())
+                .put("platform_widget", node.platformWidget())
                 .put("node_generation", node.generation())
                 .put("alpha", node.alpha())
                 .put("matrix", new JSONArray()
@@ -101,35 +109,38 @@ final class SceneUiQuery {
                 .put("scene_origin_x", origin[0])
                 .put("scene_origin_y", origin[1])
                 .put("visible", visible(node))
-                .put("clickable", flag(node, SceneDecoder.FLAG_CLICKABLE))
-                .put("long_clickable", flag(node, SceneDecoder.FLAG_LONG_CLICKABLE))
-                .put("focusable", flag(node, SceneDecoder.FLAG_FOCUSABLE))
-                .put("focused", flag(node, SceneDecoder.FLAG_FOCUSED))
-                .put("enabled", flag(node, SceneDecoder.FLAG_ENABLED))
-                .put("checkable", flag(node, SceneDecoder.FLAG_CHECKABLE))
-                .put("checked", flag(node, SceneDecoder.FLAG_CHECKED))
-                .put("selected", flag(node, SceneDecoder.FLAG_SELECTED))
+                .put("clickable", flag(node, SceneSemantics.FLAG_CLICKABLE))
+                .put("long_clickable", flag(node, SceneSemantics.FLAG_LONG_CLICKABLE))
+                .put("focusable", flag(node, SceneSemantics.FLAG_FOCUSABLE))
+                .put("focused", flag(node, SceneSemantics.FLAG_FOCUSED))
+                .put("enabled", flag(node, SceneSemantics.FLAG_ENABLED))
+                .put("checkable", flag(node, SceneSemantics.FLAG_CHECKABLE))
+                .put("checked", flag(node, SceneSemantics.FLAG_CHECKED))
+                .put("selected", flag(node, SceneSemantics.FLAG_SELECTED))
+                .put("selectable", flag(node, SceneSemantics.FLAG_SELECTABLE))
                 .put("accessibility_role", accessibilityRole(node.accessibilityRole()))
                 .put("accessibility_importance", node.accessibilityImportance())
                 .put("accessibility_live_region", node.accessibilityLiveRegion())
                 .put("range", rangeJson(node))
                 .put("collection", collectionJson(node))
                 .put("overscroll", overscrollJson(node))
+                .put("scroll", scrollJson(node))
+                .put("drawer", drawerJson(node))
                 .put("children", children);
         applyHostViewSemantics(node, value);
         return value;
     }
 
-    static List<SceneDecoder.Node> matchingNodes(
-            List<SceneDecoder.Node> nodes, JSONObject args, GuestSceneView scene) {
+    static List<SceneNode> matchingNodes(
+            List<SceneNode> nodes, JSONObject args, GuestSceneView scene) {
         int objectId = args.optInt("object_id", 0);
         String text = args.optString("text", "");
         String description = args.optString("content_description", "");
         String expectedRole = args.optString("role", "");
         boolean contains = args.optBoolean("contains", false);
-        List<SceneDecoder.Node> matches = new ArrayList<>();
+        List<SceneNode> matches = new ArrayList<>();
         if (objectId != 0) {
-            for (SceneDecoder.Node node : nodes) {
+            for (SceneNode node : nodes) {
                 if (node.objectId() == objectId) matches.add(node);
             }
             return matches;
@@ -138,8 +149,8 @@ final class SceneUiQuery {
             throw new IllegalArgumentException(
                     "object_id, text, content_description, or role is required");
         }
-        for (SceneDecoder.Node node : nodes) {
-            if (!scene.isVisible(node) || !flag(node, SceneDecoder.FLAG_ENABLED)) continue;
+        for (SceneNode node : nodes) {
+            if (!scene.isVisible(node) || !flag(node, SceneSemantics.FLAG_ENABLED)) continue;
             if (!expectedRole.isEmpty()
                     && !expectedRole.equals(
                             accessibilityRole(node.accessibilityRole()))) {
@@ -153,17 +164,17 @@ final class SceneUiQuery {
         return matches;
     }
 
-    static SceneDecoder.Node nearestClickable(
-            SceneDecoder.Node target, List<SceneDecoder.Node> nodes) {
-        if (flag(target, SceneDecoder.FLAG_CLICKABLE)) return target;
-        Map<Integer, SceneDecoder.Node> byId = new HashMap<>();
-        for (SceneDecoder.Node node : nodes) byId.put(node.objectId(), node);
+    static SceneNode nearestClickable(
+            SceneNode target, List<SceneNode> nodes) {
+        if (flag(target, SceneSemantics.FLAG_CLICKABLE)) return target;
+        Map<Integer, SceneNode> byId = new HashMap<>();
+        for (SceneNode node : nodes) byId.put(node.objectId(), node);
         int parent = target.parentId();
         Set<Integer> seen = new HashSet<>();
-        while (parent != 0 && seen.add(parent)) {
-            SceneDecoder.Node node = byId.get(parent);
+        while (parent != -1 && seen.add(parent)) {
+            SceneNode node = byId.get(parent);
             if (node == null) break;
-            if (flag(node, SceneDecoder.FLAG_CLICKABLE)) return node;
+            if (flag(node, SceneSemantics.FLAG_CLICKABLE)) return node;
             parent = node.parentId();
         }
         return target;
@@ -194,48 +205,82 @@ final class SceneUiQuery {
         return out.toString();
     }
 
-    static boolean visible(SceneDecoder.Node node) {
-        return (node.flags() & SceneDecoder.FLAG_VISIBLE) != 0;
+    static boolean visible(SceneNode node) {
+        return (node.flags() & SceneSemantics.FLAG_VISIBLE) != 0;
     }
 
-    static boolean flag(SceneDecoder.Node node, int flag) {
+    static boolean flag(SceneNode node, int flag) {
         return (node.flags() & flag) != 0;
     }
 
     static String accessibilityRole(int role) {
         switch (role) {
-            case SceneDecoder.ROLE_BUTTON: return "button";
-            case SceneDecoder.ROLE_CHECK_BOX: return "check_box";
-            case SceneDecoder.ROLE_RADIO_BUTTON: return "radio_button";
-            case SceneDecoder.ROLE_SWITCH: return "switch";
-            case SceneDecoder.ROLE_SEEK_BAR: return "seek_bar";
-            case SceneDecoder.ROLE_RATING_BAR: return "rating_bar";
-            case SceneDecoder.ROLE_PROGRESS_BAR: return "progress_bar";
-            case SceneDecoder.ROLE_LIST: return "list";
-            case SceneDecoder.ROLE_GRID: return "grid";
-            case SceneDecoder.ROLE_IMAGE: return "image";
-            case SceneDecoder.ROLE_EDIT_TEXT: return "edit_text";
-            case SceneDecoder.ROLE_TOOLBAR: return "toolbar";
-            case SceneDecoder.ROLE_TAB: return "tab";
+            case SceneSemantics.ROLE_BUTTON: return "button";
+            case SceneSemantics.ROLE_CHECK_BOX: return "check_box";
+            case SceneSemantics.ROLE_RADIO_BUTTON: return "radio_button";
+            case SceneSemantics.ROLE_SWITCH: return "switch";
+            case SceneSemantics.ROLE_SEEK_BAR: return "seek_bar";
+            case SceneSemantics.ROLE_RATING_BAR: return "rating_bar";
+            case SceneSemantics.ROLE_PROGRESS_BAR: return "progress_bar";
+            case SceneSemantics.ROLE_LIST: return "list";
+            case SceneSemantics.ROLE_GRID: return "grid";
+            case SceneSemantics.ROLE_IMAGE: return "image";
+            case SceneSemantics.ROLE_EDIT_TEXT: return "edit_text";
+            case SceneSemantics.ROLE_TOOLBAR: return "toolbar";
+            case SceneSemantics.ROLE_TAB: return "tab";
             default: return "none";
         }
     }
 
-    private static Object overscrollJson(SceneDecoder.Node node) throws Exception {
+    private static Object overscrollJson(SceneNode node) throws Exception {
         int[] overscroll = node.overscroll();
         if (overscroll[0] == 0 && overscroll[1] == 0) return JSONObject.NULL;
         return new JSONObject().put("x", overscroll[0]).put("y", overscroll[1]);
     }
 
-    private static Object rangeJson(SceneDecoder.Node node) throws Exception {
-        if (node.accessibilityRangeType() == SceneDecoder.RANGE_NONE) {
+    private static Object scrollJson(SceneNode node) throws Exception {
+        if (node.scrollAxis() == SceneSemantics.SCROLL_AXIS_NONE) {
+            return JSONObject.NULL;
+        }
+        return new JSONObject()
+                .put("axis", node.scrollAxis() == SceneSemantics.SCROLL_AXIS_HORIZONTAL
+                        ? "horizontal" : "vertical")
+                .put("viewport", new JSONArray()
+                        .put(node.scrollViewport[0]).put(node.scrollViewport[1]))
+                .put("content", new JSONArray()
+                        .put(node.scrollContent[0]).put(node.scrollContent[1]))
+                .put("offset", new JSONArray()
+                        .put(node.scrollOffset[0]).put(node.scrollOffset[1]))
+                .put("range", new JSONArray()
+                        .put(node.scrollRange[0]).put(node.scrollRange[1]))
+                .put("state", node.scrollState)
+                .put("viewport_owner", node.viewportOwner() ==
+                        SceneSemantics.VIEWPORT_OWNER_HOST_PLUGIN
+                        ? "host_plugin" : "guest_view");
+    }
+
+    private static Object drawerJson(SceneNode node) throws Exception {
+        if (node.semanticRole() != SceneSemantics.SCENE_ROLE_DRAWER) {
+            return JSONObject.NULL;
+        }
+        return new JSONObject()
+                .put("side", node.drawerSide() == SceneSemantics.DRAWER_SIDE_END
+                        ? "end" : "start")
+                .put("open", node.drawerOpen())
+                .put("progress", node.drawerProgress())
+                .put("scrim_color", node.drawerScrimColor)
+                .put("scrim_alpha", node.drawerScrimAlpha);
+    }
+
+    private static Object rangeJson(SceneNode node) throws Exception {
+        if (node.accessibilityRangeType() == SceneSemantics.RANGE_NONE) {
             return JSONObject.NULL;
         }
         String type;
         switch (node.accessibilityRangeType()) {
-            case SceneDecoder.RANGE_INT: type = "int"; break;
-            case SceneDecoder.RANGE_FLOAT: type = "float"; break;
-            case SceneDecoder.RANGE_PERCENT: type = "percent"; break;
+            case SceneSemantics.RANGE_INT: type = "int"; break;
+            case SceneSemantics.RANGE_FLOAT: type = "float"; break;
+            case SceneSemantics.RANGE_PERCENT: type = "percent"; break;
             default: type = "none";
         }
         return new JSONObject()
@@ -245,16 +290,16 @@ final class SceneUiQuery {
                 .put("current", node.accessibilityRangeCurrent());
     }
 
-    private static Object collectionJson(SceneDecoder.Node node) throws Exception {
+    private static Object collectionJson(SceneNode node) throws Exception {
         boolean collection =
-                node.accessibilityCollectionKind() != SceneDecoder.COLLECTION_NONE
+                node.accessibilityCollectionKind() != SceneSemantics.COLLECTION_NONE
                 || node.accessibilityCollectionRowSpan() > 0;
         if (!collection) return JSONObject.NULL;
         JSONObject value = new JSONObject()
                 .put("kind", node.accessibilityCollectionKind()
-                        == SceneDecoder.COLLECTION_GRID ? "grid"
+                        == SceneSemantics.COLLECTION_GRID ? "grid"
                         : node.accessibilityCollectionKind()
-                                == SceneDecoder.COLLECTION_LIST ? "list" : "none")
+                                == SceneSemantics.COLLECTION_LIST ? "list" : "none")
                 .put("selection_mode", node.accessibilityCollectionSelectionMode());
         if (node.accessibilityCollectionRows() > 0) {
             value.put("rows", node.accessibilityCollectionRows())
@@ -275,8 +320,8 @@ final class SceneUiQuery {
     }
 
     private static void applyHostViewSemantics(
-            SceneDecoder.Node node, JSONObject value) throws Exception {
-        if (node.kind() != SceneDecoder.NODE_HOST_VIEW) return;
+            SceneNode node, JSONObject value) throws Exception {
+        if (node.kind() != SceneSemantics.NODE_HOST_VIEW) return;
         View view = null;
         if (view == null) return;
         value.put("class", view.getClass().getName());
@@ -338,13 +383,14 @@ final class SceneUiQuery {
 
     private static String nodeKind(int kind) {
         switch (kind) {
-            case SceneDecoder.NODE_GROUP: return "SceneGroup";
-            case SceneDecoder.NODE_DRAW: return "SceneDraw";
-            case SceneDecoder.NODE_TEXT: return "SceneText";
-            case SceneDecoder.NODE_IMAGE: return "SceneImage";
-            case SceneDecoder.NODE_SURFACE: return "SceneSurface";
-            case SceneDecoder.NODE_EDITABLE: return "SceneEditable";
-            case SceneDecoder.NODE_PLUGIN: return "ScenePlugin";
+            case SceneSemantics.NODE_GROUP: return "SceneGroup";
+            case SceneSemantics.NODE_DRAW: return "SceneDraw";
+            case SceneSemantics.NODE_TEXT: return "SceneText";
+            case SceneSemantics.NODE_IMAGE: return "SceneImage";
+            case SceneSemantics.NODE_SURFACE: return "SceneSurface";
+            case SceneSemantics.NODE_EDITABLE: return "SceneEditable";
+            case SceneSemantics.NODE_PLUGIN: return "ScenePlugin";
+            case SceneSemantics.NODE_HOST_VIEW: return "SceneHostView";
             default: return "SceneNode";
         }
     }

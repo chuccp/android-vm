@@ -70,6 +70,18 @@ public abstract class CompoundButton extends Button {
         setChecked(!mChecked);
     }
 
+    /**
+     * AOSP 语义：CompoundButton 的点击本身承载 toggle，再交给 View 派发
+     * OnClickListener。宿主语义点击最终也走这里，不能只依赖 OnClickListener
+     * （CheckBox/Switch 常只挂 OnCheckedChangeListener）。
+     */
+    @Override
+    public boolean performClick() {
+        if (!isEnabled()) return false;
+        toggle();
+        return super.performClick();
+    }
+
     public void setOnCheckedChangeListener(OnCheckedChangeListener listener) {
         mOnCheckedChangeListener = listener;
     }

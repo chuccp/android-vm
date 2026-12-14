@@ -1,4 +1,4 @@
-package com.dexvm.host.scene;
+package com.dexvm.host.scene.accessibility;
 
 import android.graphics.Rect;
 import android.os.Bundle;
@@ -7,7 +7,11 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.accessibility.AccessibilityEvent;
 
-import com.dexvm.host.NativeBridge;
+import com.dexvm.host.scene.GuestSceneView;
+import com.dexvm.host.scene.model.SceneFrame;
+import com.dexvm.host.scene.model.SceneLayer;
+import com.dexvm.host.scene.model.SceneNode;
+import com.dexvm.host.scene.model.SceneSemantics;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -21,7 +25,7 @@ import java.util.Set;
  * Exposes the Scene semantic tree as virtual accessibility nodes. MCP and
  * accessibility read the same SceneNode fields.
  */
-final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
+public final class AccessibilityAdapter extends AccessibilityNodeProvider {
     private static final int HOST_VIEW_ID = View.NO_ID;
     private final GuestSceneView sceneView;
     private final View hostView;
@@ -32,14 +36,14 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
     private int accessibilityFocusedVirtualId = HOST_VIEW_ID;
     private int queryCount;
 
-    GuestAccessibilityBridge(GuestSceneView sceneView, View hostView) {
+    public AccessibilityAdapter(GuestSceneView sceneView, View hostView) {
         this.sceneView = sceneView;
         this.hostView = hostView;
     }
 
-    void refresh() {
+    public void refresh() {
         parents.clear();
-        SceneDecoder.Frame frame = sceneView.sceneFrame();
+        SceneFrame frame = sceneView.sceneFrame();
         if (frame == null) {
             virtualIds.clear();
             keys.clear();
@@ -47,11 +51,11 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
             return;
         }
         Set<Long> liveKeys = new HashSet<>();
-        for (SceneDecoder.Node node : frame.nodes) {
+        for (SceneNode node : frame.nodes) {
             liveKeys.add(compoundKey(node.objectId, node.generation));
             int id = virtualId(node.objectId, node.generation);
             if (node.parentId != 0xFFFFFFFF) {
-                SceneDecoder.Node parent = sceneView.node(node.parentId);
+                SceneNode parent = sceneView.node(node.parentId);
                 if (parent != null) parents.put(id, virtualId(parent.objectId, parent.generation));
             }
         }
@@ -66,7 +70,7 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
     public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
         queryCount++;
         if (virtualViewId == HOST_VIEW_ID) return hostNode();
-        SceneDecoder.Node node = nodeForVirtualId(virtualViewId);
+        SceneNode node = nodeForVirtualId(virtualViewId);
         if (node == null) return null;
         AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(hostView, virtualViewId);
         info.setPackageName(sceneView.getContext().getPackageName());
@@ -74,37 +78,38 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
         String text = !node.text.isEmpty() ? node.text : node.contentDescription;
         info.setText(text);
         info.setContentDescription(node.contentDescription);
-        info.setEnabled((node.flags & SceneDecoder.FLAG_ENABLED) != 0);
+        info.setEnabled((node.flags & SceneSemantics.FLAG_ENABLED) != 0);
         info.setVisibleToUser(sceneView.isVisible(node));
         info.setImportantForAccessibility(true);
         info.setScreenReaderFocusable(true);
-        info.setClickable((node.flags & SceneDecoder.FLAG_CLICKABLE) != 0);
-        info.setLongClickable((node.flags & SceneDecoder.FLAG_LONG_CLICKABLE) != 0);
-        info.setFocusable((node.flags & SceneDecoder.FLAG_FOCUSABLE) != 0);
-        info.setFocused((node.flags & SceneDecoder.FLAG_FOCUSED) != 0);
-        info.setSelected((node.flags & SceneDecoder.FLAG_SELECTED) != 0);
-        info.setEditable((node.flags & SceneDecoder.FLAG_EDITABLE) != 0);
-        info.setCheckable((node.flags & SceneDecoder.FLAG_CHECKABLE) != 0);
-        info.setChecked((node.flags & SceneDecoder.FLAG_CHECKED) != 0);
+        info.setClickable((node.flags & SceneSemantics.FLAG_CLICKABLE) != 0);
+        info.setLongClickable((node.flags & SceneSemantics.FLAG_LONG_CLICKABLE) != 0);
+        info.setFocusable((node.flags & SceneSemantics.FLAG_FOCUSABLE) != 0);
+        info.setFocused((node.flags & SceneSemantics.FLAG_FOCUSED) != 0);
+        info.setSelected((node.flags & SceneSemantics.FLAG_SELECTED) != 0);
+        info.setEditable((node.flags & SceneSemantics.FLAG_EDITABLE) != 0);
+        info.setCheckable((node.flags & SceneSemantics.FLAG_CHECKABLE) != 0);
+        info.setChecked((node.flags & SceneSemantics.FLAG_CHECKED) != 0);
         info.setHeading((node.accessibilityCollectionFlags & 2) != 0);
-        info.setScrollable(node.accessibilityCollectionKind != SceneDecoder.COLLECTION_NONE);
+        info.setScrollable(node.accessibilityCollectionKind != SceneSemantics.COLLECTION_NONE
+                || node.semanticRole == SceneSemantics.SCENE_ROLE_SCROLLABLE);
         info.setLiveRegion(node.accessibilityLiveRegion);
         info.setAccessibilityFocused(virtualViewId == accessibilityFocusedVirtualId);
         applyRangeInfo(info, node);
         applyCollectionInfo(info, node);
-        if ((node.flags & SceneDecoder.FLAG_CLICKABLE) != 0) {
+        if ((node.flags & SceneSemantics.FLAG_CLICKABLE) != 0) {
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
         }
-        if ((node.flags & SceneDecoder.FLAG_LONG_CLICKABLE) != 0) {
+        if ((node.flags & SceneSemantics.FLAG_LONG_CLICKABLE) != 0) {
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_LONG_CLICK);
         }
-        if ((node.flags & SceneDecoder.FLAG_FOCUSABLE) != 0) {
+        if ((node.flags & SceneSemantics.FLAG_FOCUSABLE) != 0) {
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS);
         }
-        if (node.accessibilityRangeType != SceneDecoder.RANGE_NONE) {
+        if (node.accessibilityRangeType != SceneSemantics.RANGE_NONE) {
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS);
         }
-        if ((node.flags & SceneDecoder.FLAG_EDITABLE) != 0) {
+        if ((node.flags & SceneSemantics.FLAG_EDITABLE) != 0) {
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT);
         }
         Rect bounds = screenBounds(node);
@@ -113,27 +118,27 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
         info.setBoundsInScreen(bounds);
         int parent = parents.getOrDefault(virtualViewId, HOST_VIEW_ID);
         info.setParent(hostView, parent);
-        for (SceneDecoder.Node child : sceneView.childrenOf(node.objectId)) {
+        for (SceneNode child : sceneView.childrenOf(node.objectId)) {
             info.addChild(hostView, virtualId(child.objectId, child.generation));
         }
         info.setSource(hostView, virtualViewId);
         return info;
     }
 
-    int queryCount() {
+    public int queryCount() {
         return queryCount;
     }
 
     @Override
     public AccessibilityNodeInfo findFocus(int focus) {
-        SceneDecoder.Frame frame = sceneView.sceneFrame();
+        SceneFrame frame = sceneView.sceneFrame();
         if (frame == null) return null;
         if (focus == AccessibilityNodeInfo.FOCUS_ACCESSIBILITY &&
                 accessibilityFocusedVirtualId != HOST_VIEW_ID) {
             return createAccessibilityNodeInfo(accessibilityFocusedVirtualId);
         }
-        for (SceneDecoder.Node node : frame.nodes) {
-            if ((node.flags & SceneDecoder.FLAG_FOCUSED) != 0) {
+        for (SceneNode node : frame.nodes) {
+            if ((node.flags & SceneSemantics.FLAG_FOCUSED) != 0) {
                 return createAccessibilityNodeInfo(virtualId(node.objectId, node.generation));
             }
         }
@@ -145,10 +150,10 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
             String text, int virtualViewId) {
         if (text == null || text.isEmpty()) return Collections.emptyList();
         String query = text.toLowerCase(java.util.Locale.ROOT);
-        SceneDecoder.Frame frame = sceneView.sceneFrame();
+        SceneFrame frame = sceneView.sceneFrame();
         if (frame == null) return Collections.emptyList();
         List<AccessibilityNodeInfo> result = new ArrayList<>();
-        for (SceneDecoder.Node node : frame.nodes) {
+        for (SceneNode node : frame.nodes) {
             String value = (node.text + " " + node.contentDescription)
                     .toLowerCase(java.util.Locale.ROOT);
             if (value.contains(query)) {
@@ -162,22 +167,22 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
 
     @Override
     public boolean performAction(int virtualViewId, int action, Bundle arguments) {
-        SceneDecoder.Node node = nodeForVirtualId(virtualViewId);
+        SceneNode node = nodeForVirtualId(virtualViewId);
         if (node == null) return false;
         if (action == AccessibilityNodeInfo.ACTION_CLICK) {
-            NativeBridge.nativeDispatchViewObjectClick(node.objectId);
+            sceneView.semanticClick(node.objectId);
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_LONG_CLICK) {
-            NativeBridge.nativeDispatchViewLongClick(node.objectId);
+            sceneView.semanticLongClick(node.objectId);
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_FOCUS) {
-            NativeBridge.nativeDispatchViewFocus(node.objectId, true);
+            sceneView.semanticFocus(node.objectId, true);
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_CLEAR_FOCUS) {
-            NativeBridge.nativeDispatchViewFocus(node.objectId, false);
+            sceneView.semanticFocus(node.objectId, false);
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS) {
@@ -208,11 +213,11 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
             if (Float.isNaN(value)) return false;
             value = Math.max(node.accessibilityRangeMin,
                     Math.min(node.accessibilityRangeMax, value));
-            if (node.accessibilityRole == SceneDecoder.ROLE_RATING_BAR) {
-                NativeBridge.nativeDispatchViewRating(
+            if (node.accessibilityRole == SceneSemantics.ROLE_RATING_BAR) {
+                sceneView.semanticRating(
                         node.objectId, Math.round(value * 1000.0f));
             } else {
-                NativeBridge.nativeDispatchViewSeek(
+                sceneView.semanticSeek(
                         node.objectId, Math.round(value), 0);
             }
             return true;
@@ -221,39 +226,59 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
             CharSequence value = arguments.getCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
             if (value == null) return false;
-            NativeBridge.nativeDispatchViewText(node.objectId, value.toString());
+            sceneView.semanticText(node.objectId, value.toString());
             return true;
         }
         return false;
     }
 
-    private static String accessibilityClassName(SceneDecoder.Node node) {
+    private static String accessibilityClassName(SceneNode node) {
         switch (node.accessibilityRole) {
-            case SceneDecoder.ROLE_BUTTON: return "android.widget.Button";
-            case SceneDecoder.ROLE_CHECK_BOX: return "android.widget.CheckBox";
-            case SceneDecoder.ROLE_RADIO_BUTTON: return "android.widget.RadioButton";
-            case SceneDecoder.ROLE_SWITCH: return "android.widget.Switch";
-            case SceneDecoder.ROLE_SEEK_BAR: return "android.widget.SeekBar";
-            case SceneDecoder.ROLE_RATING_BAR: return "android.widget.RatingBar";
-            case SceneDecoder.ROLE_PROGRESS_BAR: return "android.widget.ProgressBar";
-            case SceneDecoder.ROLE_LIST: return "android.widget.ListView";
-            case SceneDecoder.ROLE_GRID: return "android.widget.GridView";
-            case SceneDecoder.ROLE_IMAGE: return "android.widget.ImageView";
-            case SceneDecoder.ROLE_EDIT_TEXT: return "android.widget.EditText";
-            case SceneDecoder.ROLE_TOOLBAR: return "android.widget.Toolbar";
-            case SceneDecoder.ROLE_TAB: return "android.widget.TabWidget";
+            case SceneSemantics.ROLE_BUTTON: return "android.widget.Button";
+            case SceneSemantics.ROLE_CHECK_BOX: return "android.widget.CheckBox";
+            case SceneSemantics.ROLE_RADIO_BUTTON: return "android.widget.RadioButton";
+            case SceneSemantics.ROLE_SWITCH: return "android.widget.Switch";
+            case SceneSemantics.ROLE_SEEK_BAR: return "android.widget.SeekBar";
+            case SceneSemantics.ROLE_RATING_BAR: return "android.widget.RatingBar";
+            case SceneSemantics.ROLE_PROGRESS_BAR: return "android.widget.ProgressBar";
+            case SceneSemantics.ROLE_LIST: return "android.widget.ListView";
+            case SceneSemantics.ROLE_GRID: return "android.widget.GridView";
+            case SceneSemantics.ROLE_IMAGE: return "android.widget.ImageView";
+            case SceneSemantics.ROLE_EDIT_TEXT: return "android.widget.EditText";
+            case SceneSemantics.ROLE_TOOLBAR: return "android.widget.Toolbar";
+            case SceneSemantics.ROLE_TAB: return "android.widget.TabWidget";
             default:
-                return node.kind == SceneDecoder.NODE_EDITABLE
-                        ? "android.widget.EditText" : "android.view.View";
+                switch (node.semanticRole) {
+                    case SceneSemantics.SCENE_ROLE_TEXT_DISPLAY:
+                        return "android.widget.TextView";
+                    case SceneSemantics.SCENE_ROLE_TEXT_EDITABLE:
+                        return "android.widget.EditText";
+                    case SceneSemantics.SCENE_ROLE_ACTION_CLICK:
+                        return "android.widget.Button";
+                    case SceneSemantics.SCENE_ROLE_TOGGLE:
+                        return "android.widget.CheckBox";
+                    case SceneSemantics.SCENE_ROLE_CHOICE:
+                        return "android.widget.RadioButton";
+                    case SceneSemantics.SCENE_ROLE_RANGE:
+                        return "android.widget.SeekBar";
+                    case SceneSemantics.SCENE_ROLE_COLLECTION:
+                        return "android.widget.ListView";
+                    case SceneSemantics.SCENE_ROLE_IMAGE:
+                        return "android.widget.ImageView";
+                    case SceneSemantics.SCENE_ROLE_TOOLBAR:
+                        return "android.widget.Toolbar";
+                    default:
+                        return "android.view.View";
+                }
         }
     }
 
-    private static void applyRangeInfo(AccessibilityNodeInfo info, SceneDecoder.Node node) {
+    private static void applyRangeInfo(AccessibilityNodeInfo info, SceneNode node) {
         int rangeType;
         switch (node.accessibilityRangeType) {
-            case SceneDecoder.RANGE_INT: rangeType = AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT; break;
-            case SceneDecoder.RANGE_FLOAT: rangeType = AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT; break;
-            case SceneDecoder.RANGE_PERCENT: rangeType = AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_PERCENT; break;
+            case SceneSemantics.RANGE_INT: rangeType = AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT; break;
+            case SceneSemantics.RANGE_FLOAT: rangeType = AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT; break;
+            case SceneSemantics.RANGE_PERCENT: rangeType = AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_PERCENT; break;
             default: return;
         }
         if (node.accessibilityRangeMax < node.accessibilityRangeMin) return;
@@ -264,8 +289,8 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
                 node.accessibilityRangeCurrent));
     }
 
-    private static void applyCollectionInfo(AccessibilityNodeInfo info, SceneDecoder.Node node) {
-        if (node.accessibilityCollectionKind != SceneDecoder.COLLECTION_NONE &&
+    private static void applyCollectionInfo(AccessibilityNodeInfo info, SceneNode node) {
+        if (node.accessibilityCollectionKind != SceneSemantics.COLLECTION_NONE &&
                 node.accessibilityCollectionRows > 0 &&
                 node.accessibilityCollectionColumns > 0) {
             info.setCollectionInfo(AccessibilityNodeInfo.CollectionInfo.obtain(
@@ -282,7 +307,7 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
                     node.accessibilityCollectionColumn,
                     node.accessibilityCollectionColumnSpan,
                     (node.accessibilityCollectionFlags & 2) != 0,
-                    (node.flags & SceneDecoder.FLAG_SELECTED) != 0));
+                    (node.flags & SceneSemantics.FLAG_SELECTED) != 0));
         }
     }
 
@@ -291,17 +316,32 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
         info.setPackageName(sceneView.getContext().getPackageName());
         info.setClassName("android.view.ViewGroup");
         info.setSource(hostView);
+        info.setContentDescription(hostView.getContentDescription());
+        info.setEnabled(hostView.isEnabled());
+        info.setVisibleToUser(hostView.isShown());
+        info.setFocusable(hostView.isFocusable());
+        info.setClickable(hostView.isClickable());
+        info.setScreenReaderFocusable(true);
         info.setImportantForAccessibility(true);
         info.setPaneTitle("Guest application");
+        int[] location = new int[2];
+        hostView.getLocationOnScreen(location);
+        Rect bounds = new Rect(location[0], location[1],
+                location[0] + hostView.getWidth(),
+                location[1] + hostView.getHeight());
+        info.setBoundsInScreen(bounds);
+        info.setBoundsInParent(new Rect(0, 0,
+                Math.max(0, hostView.getWidth()),
+                Math.max(0, hostView.getHeight())));
         addRootChildren(info);
         return info;
     }
 
-    void addRootChildren(AccessibilityNodeInfo info) {
-        SceneDecoder.Frame frame = sceneView.sceneFrame();
+    public void addRootChildren(AccessibilityNodeInfo info) {
+        SceneFrame frame = sceneView.sceneFrame();
         if (frame != null) {
-            for (SceneDecoder.Layer layer : frame.layers) {
-                SceneDecoder.Node root = sceneView.node(layer.rootId);
+            for (SceneLayer layer : frame.layers) {
+                SceneNode root = sceneView.node(layer.rootId);
                 if (root != null) {
                     info.addChild(hostView, virtualId(root.objectId, root.generation));
                 }
@@ -309,10 +349,10 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
         }
     }
 
-    private SceneDecoder.Node nodeForVirtualId(int virtualId) {
+    private SceneNode nodeForVirtualId(int virtualId) {
         Long key = keys.get(virtualId);
         if (key == null) return null;
-        SceneDecoder.Node node = sceneView.node((int) (key & 0xFFFFFFFFL));
+        SceneNode node = sceneView.node((int) (key & 0xFFFFFFFFL));
         if (node == null || node.generation != (int) (key >>> 32)) return null;
         return node;
     }
@@ -332,7 +372,7 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
     }
 
     private void sendAccessibilityEvent(int virtualViewId, int eventType) {
-        SceneDecoder.Node node = nodeForVirtualId(virtualViewId);
+        SceneNode node = nodeForVirtualId(virtualViewId);
         if (node == null) return;
         AccessibilityEvent event = AccessibilityEvent.obtain(eventType);
         event.setPackageName(sceneView.getContext().getPackageName());
@@ -343,16 +383,10 @@ final class GuestAccessibilityBridge extends AccessibilityNodeProvider {
         }
     }
 
-    private Rect screenBounds(SceneDecoder.Node node) {
-        int offsetX = 0;
-        int offsetY = 0;
-        SceneDecoder.Node current = node;
-        for (int depth = 0; current != null && depth < 128; depth++) {
-            offsetX += current.bounds[0];
-            offsetY += current.bounds[1];
-            if (current.parentId == 0xFFFFFFFF) break;
-            current = sceneView.node(current.parentId);
-        }
+    private Rect screenBounds(SceneNode node) {
+        float[] absolute = sceneView.absoluteOrigin(node);
+        int offsetX = Math.round(absolute[0]);
+        int offsetY = Math.round(absolute[1]);
         Rect visible = new Rect();
         if (!sceneView.getGlobalVisibleRect(visible) || visible.isEmpty()) {
             int[] location = new int[2];

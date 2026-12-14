@@ -72,6 +72,14 @@ void EndGuestSnapshotWalk(VMState &state) {
   }
 }
 
+static bool IsCompoundButtonView(VObject *view) {
+  for (VClass *klass = view == nullptr ? nullptr : view->klass;
+       klass != nullptr; klass = klass->super_class) {
+    if (klass->descriptor == "Landroid/widget/CompoundButton;") return true;
+  }
+  return false;
+}
+
 bool HasGuestClickListener(VMState &state, VObject *view) {
   if (view == nullptr)
     return false;
@@ -82,17 +90,11 @@ bool HasGuestClickListener(VMState &state, VObject *view) {
   VField *navigation = FindInstanceField(view->klass, "mNavigationClickListener");
   if (navigation != nullptr && GetRefField(view, navigation->offset) != nullptr)
     return true;
-  // CompoundButton 族（CheckBox/RadioButton/ToggleButton 等）：点击语义由
-  // performClick 覆写承载（toggle + OnCheckedChangeListener），没有
-  // OnClickListener 也必须是宿主可点击节点（AOSP isClickable 语义投影）。
-  // 仅限真正带 checked 状态的复合按钮（RadioGroup 也有同名 listener 字段，
-  // 但它是容器不是可勾选控件）。
-  if (FindInstanceField(view->klass, "mChecked") != nullptr) {
-    if (VField *f =
-            FindInstanceField(view->klass, "mOnCheckedChangeListener")) {
-      return GetRefField(view, f->offset) != nullptr;
-    }
-  }
+  // CompoundButton 族（CheckBox/RadioButton/Switch/ToggleButton 等）：
+  // AOSP isClickable 语义由 performClick 承载（toggle + 监听器），即使没有
+  // OnClickListener 也必须是可点击/可语义派发的节点。RadioGroup 与
+  // CheckedTextView 不是 CompoundButton，不适用这条。
+  if (IsCompoundButtonView(view)) return true;
   return false;
 }
 

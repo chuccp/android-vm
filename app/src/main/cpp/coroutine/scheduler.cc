@@ -96,6 +96,7 @@ GuestTask* LocalRunQueue::PopHighestPriorityLocked() noexcept {
 bool LocalRunQueue::PushTail(GuestTask* task) {
   VmLockGuard lock(mu_);
   CHECK(!task->in_ready_);  // 单所有权：同一任务不得重复入队（§5.4）
+  CHECK(task->running_on() == nullptr);  // 运行中的任务不得再入 Ready
   Ring& ring = rings_[PriorityIndex(task->priority_)];
   if (ring.count == kLocalRunQueueCapacity) return false;  // 溢出到全局队列
   ring.slots[ring.tail] = task;
@@ -113,6 +114,7 @@ GuestTask* LocalRunQueue::PopHighestPriority() {
 void LocalRunQueue::PushRunNext(GuestTask* task, GuestTask** displaced) {
   VmLockGuard lock(mu_);
   CHECK(!task->in_ready_);
+  CHECK(task->running_on() == nullptr);  // 运行中的任务不得再入 Ready
   if (displaced != nullptr) *displaced = runnext_;
   if (runnext_ != nullptr) {
     // 被替换者交还调用方重新入队：先解除本槽位所有权，否则下一次
@@ -180,6 +182,7 @@ size_t LocalRunQueue::StealFromHead(size_t max_n, GuestTask** out) noexcept {
 void GlobalRunQueue::Push(GuestTask* task) {
   VmLockGuard lock(mu_);
   CHECK(!task->in_ready_);
+  CHECK(task->running_on() == nullptr);  // 运行中的任务不得再入 Ready
   task->ready_seq_ = clock_->enq_seq.FetchAdd(1, VmMemoryOrder::kRelaxed) + 1;
   task->ready_enq_tick_ = clock_->pop_tick.Load(VmMemoryOrder::kRelaxed);
   task->in_ready_ = true;
@@ -781,6 +784,8 @@ void Scheduler::PushAffinity(Carrier* carrier, GuestTask* task) {
     NotifyWork();
     return;
   }
+  CHECK(!task->in_ready_);                 // 亲和队列也必须保持单所有权
+  CHECK(task->running_on() == nullptr);    // 运行中的任务不得再入 Ready
   {
     VmLockGuard lock(carrier->affinity_mu);
     task->ready_seq_ = clock_.enq_seq.FetchAdd(1, VmMemoryOrder::kRelaxed) + 1;

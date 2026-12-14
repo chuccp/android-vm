@@ -64,4 +64,12 @@ public class RatingBar extends ProgressBar {
 
     public void setStepSize(float stepSize) {
     }
+
+    /** 宿主 RatingBar 语义回灌入口。 */
+    public void onHostRatingChanged(float rating) {
+        mRating = rating;
+        if (mOnRatingBarChangeListener != null) {
+            mOnRatingBarChangeListener.onRatingChanged(this, rating, true);
+        }
+    }
 }

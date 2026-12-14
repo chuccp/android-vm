@@ -1,4 +1,4 @@
-package com.dexvm.host.scene;
+package com.dexvm.host.scene.paint;
 
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
