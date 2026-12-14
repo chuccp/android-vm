@@ -535,6 +535,45 @@ Scene renderer 统一绘制；Surface、可编辑区、WebView、插件和确实
 object id 来自场景节点，不等同于 Android `mId`，因此无资源 id 的 View 也能稳定
 寻址。
 
+### 11.4 TextView 当前实现路径
+
+当前 TextView 采用“Guest 状态 + Scene 导出 + 宿主真实 TextView”的路径：
+
+```text
+runtime-lib TextView
+  -> mText / mTextSize / mTextColor / gravity / lines
+  -> BuildSceneFrame
+  -> SceneNode(HOST_VIEW, synthetic hostViewId)
+  -> SceneDecoder
+  -> GuestSceneView.syncHostViews
+  -> HostUiBridge.createView("android.widget.TextView")
+  -> 宿主 TextView
+```
+
+具体规则：
+
+1. [TextView.java](../runtime-lib/src/main/java/android/widget/TextView.java) 保存
+   文本、字号、颜色、gravity、maxLines、allCaps、TextWatcher 等 Guest 状态，
+   并在 `onMeasure()` 中处理换行和文本尺寸。
+2. [scene_protocol.cc](../app/src/main/cpp/bridge/scene_protocol.cc) 将 TextView
+   识别为 `HOST_VIEW`，生成稳定的合成 `hostViewId`，同时导出文本样式属性。
+3. [GuestSceneView.java](../app/src/main/java/com/dexvm/host/scene/GuestSceneView.java)
+   创建或复用宿主 `TextView`，同步文本、字号、颜色、gravity、padding、typeface、
+   maxLines、lineSpacing、背景和可见性。
+4. [SceneCanvasRenderer.java](../app/src/main/java/com/dexvm/host/scene/SceneCanvasRenderer.java)
+   检测宿主 View 已经绘制文本时，跳过 Canvas 文本重放，避免双重绘制和字距错位。
+5. Guest `setText()` 通过 ViewSnapshot diff 产生 ScenePatch；宿主只更新已有
+   TextView，不重建整棵 View 树。
+
+EditText 是特殊分支：宿主输入控件负责平台输入能力，`GuestEditorView` 负责
+当前编辑覆盖层和 IME 文本回灌；覆盖层激活时对应宿主输入控件隐藏。
+
+> 上述是当前实现。最终架构中的 TextView 路径由 role 和 renderPath 决定，
+> 不再使用 Guest 类名选择宿主 TextView。
+
+UI 的最终目标组件边界、`SCN1 v10` 协议和输入状态机见
+[`ui-architecture.md`](ui-architecture.md)。
+
 ## 12. 宿主平台桥与控制面
 
 ### 12.1 异步平台桥
@@ -651,11 +690,12 @@ Guest/native enqueue
 ```powershell
 bash tools/architecture_boundaries.sh
 python tools/api_stub_gen.py /tmp/vm_api.txt
-python tools/builtin_lib_audit.py
 ```
 
 其中 `api_stub_gen.py` 会按输入 API dump 生成或更新 `api_stubs.inc`，属于生成
-工具而非只读检查。运行生成工具前应先确认其输入路径和预期差异。
+工具而非只读检查。`builtin_lib_audit.py` 当前仍引用旧 `runtime-libs` 路径和
+`/tmp/vm_api.txt`，使用前需要先更新路径。运行这两类 Python 工具前都应确认
+输入路径和预期差异。
 
 测试脚本按领域分布在 `tools/`，代表性类别包括：
 

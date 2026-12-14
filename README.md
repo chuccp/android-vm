@@ -91,7 +91,7 @@ libdexvm.so
 ## 环境要求
 
 - Android Studio 或可用的 Android Gradle Plugin 9.3.0 工具链。
-- Android SDK 35。
+- Android SDK Platform 35（宿主模块）和 SDK Platform 37（`target-app`）。
 - Android NDK 和 CMake 3.22.1。
 - JDK 17 或更高版本，具体下限以当前 Android Gradle Plugin 要求为准。
 - 运行设备最低为 Android 12（API 31）。
@@ -230,6 +230,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 ## 进一步阅读
 
 - [当前框架说明](docs/framework.md)
+- [UI 架构规范（最终版，目标实现）](docs/ui-architecture.md)
 - [Native 接口](app/src/main/java/com/dexvm/host/NativeBridge.java)
 - [宿主入口](app/src/main/java/com/dexvm/host/ui/MainActivity.java)
 - [VM 初始化与生命周期](app/src/main/cpp/contract/host_jni/runtime_contract.cpp)
