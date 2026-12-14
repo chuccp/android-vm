@@ -16,24 +16,37 @@ public class Button extends TextView {
         super(context);
         applyDefaultButtonMetrics();
         applyDefaultButtonAllCaps();
+        applyDefaultButtonTextColor();
     }
 
     public Button(Context context, AttributeSet attrs) {
         super(context, attrs);
         applyDefaultButtonMetrics();
         applyDefaultButtonAllCaps();
+        applyDefaultButtonTextColor();
     }
 
     public Button(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
         applyDefaultButtonMetrics();
         applyDefaultButtonAllCaps();
+        applyDefaultButtonTextColor();
     }
 
     public Button(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
         applyDefaultButtonMetrics();
         applyDefaultButtonAllCaps();
+        applyDefaultButtonTextColor();
+    }
+
+    /**
+     * Material 按钮的默认文本色（直装实测 #1C1C1C）。
+     *
+     * <p>XML 显式写 android:textColor 时 inflate 会在构造之后覆盖这里。
+     */
+    private void applyDefaultButtonTextColor() {
+        setTextColor(0xFF1C1C1C);
     }
 
     /**

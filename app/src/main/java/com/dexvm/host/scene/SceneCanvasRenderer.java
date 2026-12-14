@@ -78,8 +78,12 @@ final class SceneCanvasRenderer {
         canvas.translate(origin[0], origin[1]);
         float scaleX = (float) Math.hypot(node.matrix[0], node.matrix[1]);
         float scaleY = (float) Math.hypot(node.matrix[3], node.matrix[4]);
+        // 旋转角取 atan2(skewY, scaleX)：场景矩阵按 Android Matrix 的
+        // [scaleX, skewX, transX, skewY, scaleY, transY] 排列，旋转 θ 时
+        // skewX = -sin、skewY = sin。此前用 atan2(skewX, scaleX) 得到的是 -θ，
+        // 旋转节点（ExpandableListView 的组指示器）会被镜像成反方向。
         float rotation =
-                (float) Math.toDegrees(Math.atan2(node.matrix[1], node.matrix[0]));
+                (float) Math.toDegrees(Math.atan2(node.matrix[3], node.matrix[0]));
         if (rotation != 0f) canvas.rotate(rotation);
         if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
         if ((node.flags & SceneDecoder.FLAG_CLIP_TO_BOUNDS) != 0) {
@@ -120,7 +124,7 @@ final class SceneCanvasRenderer {
         float scaleX = (float) Math.hypot(node.matrix[0], node.matrix[1]);
         float scaleY = (float) Math.hypot(node.matrix[3], node.matrix[4]);
         float rotation =
-                (float) Math.toDegrees(Math.atan2(node.matrix[1], node.matrix[0]));
+                (float) Math.toDegrees(Math.atan2(node.matrix[3], node.matrix[0]));
         if (rotation != 0f) canvas.rotate(rotation);
         if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
         drawBackground(canvas, node, width, height);

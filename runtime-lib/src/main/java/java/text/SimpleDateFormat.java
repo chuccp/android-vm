@@ -67,7 +67,7 @@ public class SimpleDateFormat extends DateFormat {
     @Override
     public String format(Date date) {
         final long millis = date == null ? System.currentTimeMillis() : date.getTime();
-        final int offset = TimeZone.getDefault().getRawOffset();
+        final int offset = getTimeZone().getRawOffset();
         final long local = millis + offset;
         final int millisOfSecond = (int) (local % 1000);
         final long seconds = local / 1000;
@@ -222,7 +222,7 @@ public class SimpleDateFormat extends DateFormat {
         final long days = daysFromCivil(year, month, day);
         final long localMillis = days * 86400000L + hour * 3600000L + minute * 60000L
                 + second * 1000L + millis;
-        return new Date(localMillis - TimeZone.getDefault().getRawOffset());
+        return new Date(localMillis - getTimeZone().getRawOffset());
     }
 
     private Date lenientFallback(String source) {

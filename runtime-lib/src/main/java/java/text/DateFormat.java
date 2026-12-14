@@ -30,11 +30,22 @@ public abstract class DateFormat {
 
     public abstract void applyPattern(String pattern);
 
+    /** 显式设置的时区；未设置时回落 TimeZone.getDefault()。 */
+    private TimeZone mTimeZone;
+
     public TimeZone getTimeZone() {
-        return TimeZone.getDefault();
+        return mTimeZone != null ? mTimeZone : TimeZone.getDefault();
     }
 
+    /**
+     * AOSP 同形：绑定格式化用的时区。
+     *
+     * <p>此前是空实现，SimpleDateFormat 永远按 TimeZone.getDefault()（guest 侧
+     * 恒为 GMT）换算：TextClock 显式 setTimeZone("Asia/Shanghai") 也按 GMT 出
+     * 文本，与直装差 8 小时。
+     */
     public void setTimeZone(TimeZone zone) {
+        mTimeZone = zone;
     }
 
     public boolean isLenient() {

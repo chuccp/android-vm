@@ -20,18 +20,27 @@ public class EditText extends TextView {
 
     public EditText(Context context) {
         super(context);
+        applyDefaultTextColor();
     }
 
     public EditText(Context context, AttributeSet attrs) {
         super(context, attrs);
+        applyDefaultTextColor();
     }
 
     public EditText(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        applyDefaultTextColor();
     }
 
     public EditText(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        applyDefaultTextColor();
+    }
+
+    /** 输入框的主题默认文本色（直装实测 #202020，区别于普通 TextView 的 #717272）。 */
+    private void applyDefaultTextColor() {
+        setTextColor(0xFF202020);
     }
 
     /**
@@ -42,10 +51,16 @@ public class EditText extends TextView {
      * 一行字高算，于是同一个字段直装 142px、桥接只有 57px：下划线紧贴文字，
      * 整块输入框看起来"被压扁"。这里按 48dp 兜住下限（1080×1920/3.0 下即
      * 144px，直装实测 142px）。
+     *
+     * <p>但 XML 显式写了内距时直装并不套这个下限：组件实验室的
+     * MultiAutoCompleteTextView（padding 6dp + 14sp）直装 98px = 36 + 62，
+     * 套 48dp 下限会变成 144px，整段布局比直装高 46px。因此只有"无显式内距"
+     * 时才补下限。
      */
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        if (getPaddingTop() + getPaddingBottom() > 0) return;
         if (mMinHeightPx < 0) {
             android.content.res.Resources resources = getResources();
             float density = resources == null

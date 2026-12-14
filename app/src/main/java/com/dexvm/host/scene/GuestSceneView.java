@@ -86,6 +86,11 @@ public final class GuestSceneView extends FrameLayout {
      */
     /** 内容 ScrollView 的纵向滚动偏移（场景帧不携带滚动量，由宿主维护）。 */
     private int sceneScrollY;
+    /**
+     * 本次手势已被宿主的内容滚动接管（对应直装的嵌套滚动：外层 ScrollView
+     * 能滚时内层 RecyclerView 不动）。接管后不再向 guest 下发原始触摸。
+     */
+    private boolean scrollGestureConsumed;
     /** 上一次 MOVE 的 y（逐帧增量滚动用）。 */
     private float lastMoveY;
     /** 松手惯性（px/s）；0 表示没有正在进行的 fling。 */
@@ -239,6 +244,7 @@ public final class GuestSceneView extends FrameLayout {
         hasFirstScene = true;
         accessibility.refresh();
         anchorAccessibility.refresh();
+        clampSceneScroll();
         syncEditor();
         syncHostViews();
         rebuildSurfaceViews();
@@ -981,6 +987,15 @@ public final class GuestSceneView extends FrameLayout {
                         pressedHostClickObjectId = 0;
                         shiftScrollBoundHostViews(scrollDelta);
                         invalidateBands(new android.graphics.Rect(0, 0, getWidth(), getHeight()));
+                        // 直装里这段拖动由外层 ScrollView 吃掉（嵌套滚动：父容器
+                        // 能滚时子容器不动）。宿主的滚动是纯本地的，若继续把原始
+                        // 触摸下发给 guest，guest 侧的 RecyclerView 会自己再滚一次
+                        // （实测行内容整体上移 75px、首行标题被裁）。因此一旦宿主
+                        // 真的滚动了，就给 guest 发一次 CANCEL 并停止后续下发。
+                        if (!scrollGestureConsumed) {
+                            scrollGestureConsumed = true;
+                            dispatchRawTouchCancel(event);
+                        }
                     }
                 }
             }
@@ -997,6 +1012,7 @@ public final class GuestSceneView extends FrameLayout {
             downY = event.getY();
             lastMoveY = downY;
             flingVelocity = 0f;
+            scrollGestureConsumed = false;
             removeCallbacks(flingStep);
             if (velocityTracker == null) {
                 velocityTracker = android.view.VelocityTracker.obtain();
@@ -1108,7 +1124,7 @@ public final class GuestSceneView extends FrameLayout {
             pressedNavObjectId = 0;
         }
         if (action == MotionEvent.ACTION_CANCEL) pressedNavObjectId = 0;
-        dispatchRawTouch(event);
+        if (!scrollGestureConsumed) dispatchRawTouch(event);
         // 抽屉开合：guest 侧 ViewDragHelper 的拖动位移会被反复重置（实测抽屉
         // 只在小范围内抖动、每帧回弹），因此按边缘滑动意图走既有 drawer 回灌
         // 通道下发开合，确保侧滑菜单（含 header）能真正出现。
@@ -1187,6 +1203,21 @@ public final class GuestSceneView extends FrameLayout {
                 event.getMetaState(), event.getSource(), event.getFlags());
         postDelayed(this::captureTransientOverscroll, 8);
         postDelayed(this::captureTransientOverscroll, 32);
+    }
+
+    /**
+     * 宿主接管滚动时给 guest 发一次 ACTION_CANCEL，让 guest 侧已经进入拖动态的
+     * 控件（RecyclerView / 内部 ScrollView）干净地收尾，之后不再下发本次手势。
+     */
+    private void dispatchRawTouchCancel(MotionEvent source) {
+        if (modalGesture || source == null) return;
+        MotionEvent cancel = MotionEvent.obtain(source);
+        try {
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            dispatchRawTouch(cancel);
+        } finally {
+            cancel.recycle();
+        }
     }
 
     private void captureTransientOverscroll() {
@@ -1507,6 +1538,15 @@ public final class GuestSceneView extends FrameLayout {
                     || name.endsWith("Button")) {
                 return "android.widget.Button";
             }
+            // 输入类变体（AutoCompleteTextView / MultiAutoCompleteTextView /
+            // TextInputEditText）此前不在白名单，全部降级成 FrameLayout 容器：
+            // 节点既没有宿主文本、画布也不为 kHostView 画文本，组件实验室的
+            // "主线, 支线" 整行空白（直装是带下划线的输入框）。按平台输入类物化。
+            if (name.endsWith("AutoCompleteTextView")) {
+                return "android.widget.AutoCompleteTextView";
+            }
+            if (name.endsWith("EditText")) return "android.widget.EditText";
+            if (name.endsWith("TextView")) return "android.widget.TextView";
         }
         return node.kind == SceneDecoder.NODE_EDITABLE
                 ? "android.widget.EditText"
@@ -1751,6 +1791,9 @@ public final class GuestSceneView extends FrameLayout {
                 view.setClickable(clickable && !covered);
             }
             boolean visible = effectivelyVisible(node);
+            // 输入焦点在 guest 的编辑覆盖层（GuestEditorView）上时，宿主物化的
+            // 输入控件必须隐藏：两者会同时画同一段文本（直装只有一个输入框）。
+            if (visible && isEditorBound(node.objectId)) visible = false;
             // 被弹窗卡片覆盖的下层宿主控件要隐藏：它是真 View，画在卡片之上
             // （卡片在 onDraw），不隐藏就会从弹窗里透出来。
             if (visible && coveredByDialog(node)) visible = false;
@@ -1770,24 +1813,31 @@ public final class GuestSceneView extends FrameLayout {
             // 抽屉面板盖住。这里改为按抽屉右边缘裁剪宿主控件——落在抽屉里的
             // 那部分不画，右侧保留（此前设 INVISIBLE 会让整片内容消失）。
             final int drawerEdge = drawerEdgePx();
-            if (visible && drawerEdge > 0 && !isInsideDrawer(node)) {
-                float[] nodeOrigin = absoluteOrigin(node);
-                final int viewWidth = view.getWidth() > 0
-                        ? view.getWidth()
-                        : Math.max(1, node.bounds[2] - node.bounds[0]);
-                final int localLeft = Math.round(drawerEdge - nodeOrigin[0]);
-                if (localLeft >= viewWidth) {
-                    visible = false;
-                } else if (localLeft > 0) {
-                    android.graphics.Rect clip = new android.graphics.Rect(
-                            localLeft, 0, viewWidth, Math.max(1, view.getHeight()));
-                    if (!clip.equals(view.getClipBounds())) view.setClipBounds(clip);
-                } else if (view.getClipBounds() != null) {
-                    view.setClipBounds(null);
+            if (drawerEdge > 0 && !isInsideDrawer(node)) {
+                if (visible) {
+                    float[] nodeOrigin = absoluteOrigin(node);
+                    final int viewWidth = view.getWidth() > 0
+                            ? view.getWidth()
+                            : Math.max(1, node.bounds[2] - node.bounds[0]);
+                    final int localLeft = Math.round(drawerEdge - nodeOrigin[0]);
+                    if (localLeft >= viewWidth) {
+                        visible = false;
+                    } else if (localLeft > 0) {
+                        android.graphics.Rect clip = new android.graphics.Rect(
+                                localLeft, 0, viewWidth, Math.max(1, view.getHeight()));
+                        if (!clip.equals(view.getClipBounds())) view.setClipBounds(clip);
+                    }
                 }
-            } else if (view.getClipBounds() != null) {
+            } else if (view.getParent() != this && view.getClipBounds() != null) {
+                // 嵌套在其它宿主控件里的视图由 positionNestedHostView 定位、不下发
+                // 裁剪：必须清掉它此前作为根挂载时留下的 clipBounds，否则滚动几轮
+                // 后会带着过期裁剪整块被裁空（实测全部文字消失）。
                 view.setClipBounds(null);
             }
+            // 根挂载视图（view.getParent() == this）在抽屉关闭时绝不能清空 clipBounds：
+            // positionProxy 刚按祖先边界下发的裁剪必须保留，否则子项会越出父容器——
+            // 实测 RecyclerView 末行的副标题画到下一段标题上（直装被 RecyclerView
+            // 底边裁掉）。
             view.setVisibility(visible ? VISIBLE : INVISIBLE);
             view.setAlpha(node.alpha);
             if (view instanceof TextView && node.textStyle != 0) {
@@ -2389,6 +2439,21 @@ public final class GuestSceneView extends FrameLayout {
     }
 
     /**
+     * 新帧到来时把滚动量夹到当前内容的上限。
+     *
+     * <p>切段后可见 section 变短（例如从组件实验室切到 Basics / Lists），宿主仍
+     * 记着上一段的滚动量，整页内容被滚出视口、只剩空白（直装里 ScrollView 会按
+     * 新内容高度自动夹紧）。必须在 syncHostViews 之前夹：之后的定位与裁剪都按
+     * 新的 sceneScrollY 重算。
+     */
+    private void clampSceneScroll() {
+        if (frame == null) return;
+        final int maxScroll = scrollContainerMax();
+        if (sceneScrollY <= maxScroll) return;
+        sceneScrollY = maxScroll;
+    }
+
+    /**
      * 内容 ScrollView 的可视裁剪区（视图坐标）；节点不在其子树内时返回 null。
      *
      * <p>滚动只做平移，若不裁剪，上滑的内容会画到工具栏区域之上。
@@ -2415,9 +2480,16 @@ public final class GuestSceneView extends FrameLayout {
      */
     public android.graphics.Rect ancestorClipFor(SceneDecoder.Node node) {
         if (node == null || node.parentId == 0xFFFFFFFF) return null;
+        SceneDecoder.Node scrollHost = contentScrollNode();
         SceneDecoder.Node current = node(parentIdOf(node));
         android.graphics.Rect result = null;
         for (int depth = 0; current != null && depth < 128; depth++) {
+            // 内容 ScrollView 自身及其以上的祖先不参与：视口是固定在屏幕上的，
+            // 它与"随内容滚动的子项"之间的相对位置随滚动量变化，把它的矩形算进
+            // 祖先裁剪会让基准随滚动漂移——滚动几轮后基准与视口错开，宿主文本被
+            // 整片裁掉（实测滚到底再滚回顶部，卡片文字与段标题消失/只剩半截）。
+            // 视口裁剪由 contentScrollClipFor 单独负责。
+            if (current == scrollHost) break;
             final int w = current.bounds[2] - current.bounds[0];
             final int h = current.bounds[3] - current.bounds[1];
             if (w > 0 && h > 0) {

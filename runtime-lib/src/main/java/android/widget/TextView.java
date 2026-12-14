@@ -27,7 +27,15 @@ public class TextView extends View {
     /** AOSP TextView 的 textAllCaps 标志（api21+ Material 按钮默认 true）。 */
     private boolean mAllCaps;
     private float mTextSize = 42.0f;
-    private int mTextColor = 0xFF000000;
+    /**
+     * 主题默认文本色。
+     *
+     * <p>直装里没有显式 textColor 的 TextView 取主题默认色，实测（组件实验室
+     * SDK 卡片的网格单元格、ViewFlipper/TextSwitcher 子项）是 #717272；此前
+     * guest 默认纯黑，这些文本在桥接侧明显比直装深。Button / EditText / 列表行
+     * 在各自子类里覆盖成各自的主题色。
+     */
+    private int mTextColor = 0xFF717272;
     private int mGravity = 0;
     private int mMaxLines = Integer.MAX_VALUE;
     private Object mTypeface;

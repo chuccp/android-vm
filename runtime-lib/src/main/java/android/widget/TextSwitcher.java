@@ -2,11 +2,13 @@ package android.widget;
 
 import android.content.Context;
 import android.util.AttributeSet;
+import android.view.View;
 /**
  * Guest 侧 android.widget.TextSwitcher（lib owner）。
  *
- * <p>只为让真实布局 inflate 出与直装一致的视图树：测量/布局复用
- * {@link FrameLayout} 的既有语义，绘制仍由宿主按场景节点完成。
+ * <p>与 {@link ViewFlipper} 同源：ViewAnimator 的 showOnly 语义此前缺失，
+ * "TextSwitcher · 视图 1/2" 两个子项叠在同一位置一起画（直装只显示当前视图）。
+ * measure/layout 同样自己实现（native 容器在有 GONE 兄弟时量不到可见子项）。
  */
 public class TextSwitcher extends FrameLayout {
 
@@ -66,6 +68,8 @@ public class TextSwitcher extends FrameLayout {
 
     public void setDisplayedChild(int whichChild) {
         mDisplayedChild = whichChild;
+        showOnly();
+        requestTraversal();
     }
 
     public int getDisplayedChild() {
@@ -74,10 +78,85 @@ public class TextSwitcher extends FrameLayout {
 
     public void showNext() {
         if (getChildCount() > 0) mDisplayedChild = (mDisplayedChild + 1) % getChildCount();
+        showOnly();
+        requestTraversal();
     }
 
     public void showPrevious() {
         int count = getChildCount();
         if (count > 0) mDisplayedChild = (mDisplayedChild - 1 + count) % count;
+        showOnly();
+        requestTraversal();
+    }
+
+    /** AOSP ViewAnimator.showOnly：只有 displayed child 可见，其余 GONE。 */
+    private void showOnly() {
+        final int count = getChildCount();
+        if (count == 0) return;
+        int index = mDisplayedChild;
+        if (index < 0 || index >= count) index = 0;
+        for (int i = 0; i < count; i++) {
+            View child = getChildAt(i);
+            if (child == null) continue;
+            final int visibility = i == index ? VISIBLE : GONE;
+            if (child.getVisibility() != visibility) child.setVisibility(visibility);
+        }
+    }
+
+    private View displayedView() {
+        final int count = getChildCount();
+        if (count == 0) return null;
+        int index = mDisplayedChild;
+        if (index < 0 || index >= count) index = 0;
+        return getChildAt(index);
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        showOnly();
+        final int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+        final int heightMode = MeasureSpec.getMode(heightMeasureSpec);
+        final int widthSize = widthMode == MeasureSpec.UNSPECIFIED
+                ? 0 : MeasureSpec.getSize(widthMeasureSpec);
+        final int heightSize = heightMode == MeasureSpec.UNSPECIFIED
+                ? 0 : MeasureSpec.getSize(heightMeasureSpec);
+
+        View child = displayedView();
+        int childWidth = 0;
+        int childHeight = 0;
+        if (child != null) {
+            child.measure(
+                    MeasureSpec.makeMeasureSpec(widthSize, widthMode == MeasureSpec.EXACTLY
+                            ? MeasureSpec.EXACTLY : MeasureSpec.AT_MOST),
+                    MeasureSpec.makeMeasureSpec(heightSize, heightMode == MeasureSpec.EXACTLY
+                            ? MeasureSpec.EXACTLY : MeasureSpec.AT_MOST));
+            childWidth = child.getMeasuredWidth();
+            childHeight = child.getMeasuredHeight();
+        }
+
+        final int padH = getPaddingLeft() + getPaddingRight();
+        final int padV = getPaddingTop() + getPaddingBottom();
+        setMeasuredDimension(
+                widthMode == MeasureSpec.EXACTLY ? widthSize : childWidth + padH,
+                heightMode == MeasureSpec.EXACTLY ? heightSize : childHeight + padV);
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        View child = displayedView();
+        if (child == null) return;
+        final int childLeft = getPaddingLeft();
+        final int childTop = getPaddingTop();
+        child.layout(childLeft, childTop,
+                childLeft + child.getMeasuredWidth(),
+                childTop + child.getMeasuredHeight());
+    }
+
+    /**
+     * 触达宿主 traversal：guest 的 {@code View.requestLayout()} 不会通知 C++ 的
+     * traversal 调度，子项可见性变化后必须显式请求一次。
+     */
+    private void requestTraversal() {
+        android.content.VmContext.requestLayout(this);
     }
 }
