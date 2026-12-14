@@ -55,7 +55,7 @@ $swipeRequest = @{
         }
     }
 } | ConvertTo-Json -Depth 12 -Compress
-$job = Start-Job -ScriptBlock {
+$job = Start-ThreadJob -ScriptBlock {
     param($Target, $Body)
     Invoke-RestMethod -Method Post -Uri $Target -ContentType "application/json" `
         -Body $Body

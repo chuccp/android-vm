@@ -85,6 +85,7 @@ public final class SceneRuntimeSelfTest {
 
         SceneNode label = new SceneNode();
         label.objectId = 102;
+        label.guestViewId = 77;
         label.generation = 1;
         label.layerId = 11;
         label.parentId = 101;
@@ -277,6 +278,121 @@ public final class SceneRuntimeSelfTest {
         check(layerStore.layers().size() == 2, "untouched layer survives upsert");
         check(Math.abs(layerStore.index().layer(11).dimAlpha - 0.9f) < 0.001f,
                 "changed layer upserted");
+
+        // Property-only patch fast path: only the changed node is validated
+        // and the existing indexes are updated in place.
+        SceneStore fastStore = new SceneStore();
+        check(fastStore.commitFrame(SceneCodec.decodeFrame(full)) != null,
+                "fast store base commit");
+        ScenePatch fastPatch = new ScenePatch();
+        fastPatch.baseRevision = 7;
+        fastPatch.revision = 8;
+        fastPatch.viewportWidth = 720;
+        fastPatch.viewportHeight = 1280;
+        SceneNode fastNode = buildFrame().nodes.get(1);
+        fastNode.text = "fast-patch";
+        fastPatch.nodes.add(fastNode);
+        ScenePatch fastDecoded =
+                SceneCodec.decodePatch(SceneWriter.serializePatch(fastPatch));
+        check(fastDecoded != null, "decode fast patch");
+        SceneCommittedEvent fastEvent = fastStore.commitPatch(fastDecoded);
+        check(fastEvent != null && !fastEvent.full && fastEvent.revision == 8,
+                "fast patch commit");
+        check(fastEvent.renderOrderStable,
+                "property-only patch keeps render order stable");
+        check(fastEvent.identityStable,
+                "property-only patch keeps accessibility ids stable");
+        check("fast-patch".equals(fastStore.node(102).text),
+                "fast patch updates node");
+        check(fastStore.children(101).size() == 1
+                        && "fast-patch".equals(fastStore.children(101).get(0).text),
+                "fast patch updates parent child index");
+        check(fastStore.nodeByGuestViewId(77) == fastStore.node(102),
+                "fast patch updates guest view id index");
+        boolean roleUpdated = false;
+        for (SceneNode node
+                : fastStore.index().nodesWithRole(SceneSemantics.SCENE_ROLE_TEXT_DISPLAY)) {
+            if ("fast-patch".equals(node.text)) roleUpdated = true;
+        }
+        check(roleUpdated, "fast patch updates role index");
+        boolean pathUpdated = false;
+        for (SceneNode node
+                : fastStore.index().nodesWithRenderPath(SceneSemantics.RENDER_PATH_CANVAS)) {
+            if ("fast-patch".equals(node.text)) pathUpdated = true;
+        }
+        check(pathUpdated, "fast patch updates render-path index");
+        check("hello scene".equals(fastEvent.previous.nodes.get(1).text),
+                "fast patch keeps previous frame immutable");
+
+        ScenePatch invalidFast = new ScenePatch();
+        invalidFast.baseRevision = 8;
+        invalidFast.revision = 9;
+        invalidFast.viewportWidth = 720;
+        invalidFast.viewportHeight = 1280;
+        SceneNode invalidNode = buildFrame().nodes.get(1);
+        invalidNode.drawResourceId = 999;
+        invalidNode.text = "must-fail";
+        invalidFast.nodes.add(invalidNode);
+        ScenePatch invalidDecoded =
+                SceneCodec.decodePatch(SceneWriter.serializePatch(invalidFast));
+        check(invalidDecoded != null, "invalid fast patch decodes");
+        check(fastStore.commitPatch(invalidDecoded) == null,
+                "invalid fast patch rejected");
+        check("fast-patch".equals(fastStore.node(102).text)
+                        && fastStore.revision() == 8,
+                "rejected fast patch keeps previous scene");
+
+        ScenePatch invalidStructure = new ScenePatch();
+        invalidStructure.baseRevision = 8;
+        invalidStructure.revision = 9;
+        invalidStructure.viewportWidth = 720;
+        invalidStructure.viewportHeight = 1280;
+        SceneNode movedNode = buildFrame().nodes.get(1);
+        movedNode.parentId = 777;
+        invalidStructure.nodes.add(movedNode);
+        ScenePatch invalidStructureDecoded =
+                SceneCodec.decodePatch(SceneWriter.serializePatch(invalidStructure));
+        check(invalidStructureDecoded != null, "invalid structural patch decodes");
+        check(fastStore.commitPatch(invalidStructureDecoded) == null,
+                "invalid structural patch falls back to full validation");
+        check("fast-patch".equals(fastStore.node(102).text)
+                        && fastStore.revision() == 8,
+                "invalid structural patch keeps previous scene");
+
+        SceneStore orderStore = new SceneStore();
+        check(orderStore.commitFrame(SceneCodec.decodeFrame(full)) != null,
+                "render-order store base commit");
+        ScenePatch orderPatch = new ScenePatch();
+        orderPatch.baseRevision = 7;
+        orderPatch.revision = 8;
+        orderPatch.viewportWidth = 720;
+        orderPatch.viewportHeight = 1280;
+        SceneNode elevated = buildFrame().nodes.get(0);
+        elevated.elevation = 4f;
+        orderPatch.nodes.add(elevated);
+        ScenePatch orderDecoded =
+                SceneCodec.decodePatch(SceneWriter.serializePatch(orderPatch));
+        check(orderDecoded != null, "elevation patch decodes");
+        SceneCommittedEvent orderEvent = orderStore.commitPatch(orderDecoded);
+        check(orderEvent != null && !orderEvent.renderOrderStable,
+                "elevation change invalidates cached render order");
+
+        ScenePatch generationPatch = new ScenePatch();
+        generationPatch.baseRevision = 8;
+        generationPatch.revision = 9;
+        generationPatch.viewportWidth = 720;
+        generationPatch.viewportHeight = 1280;
+        SceneNode regenerated = buildFrame().nodes.get(1);
+        regenerated.generation = 2;
+        generationPatch.nodes.add(regenerated);
+        ScenePatch generationDecoded =
+                SceneCodec.decodePatch(SceneWriter.serializePatch(generationPatch));
+        check(generationDecoded != null, "generation patch decodes");
+        SceneCommittedEvent generationEvent =
+                orderStore.commitPatch(generationDecoded);
+        check(generationEvent != null && !generationEvent.identityStable
+                        && generationEvent.renderOrderStable,
+                "generation change refreshes accessibility but keeps render order");
         store.clear();
         check(store.frame() == null && store.nodes().isEmpty(), "store clear");
         System.out.println("SCENE RUNTIME SELF TEST PASS");

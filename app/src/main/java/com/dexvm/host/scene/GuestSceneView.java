@@ -41,6 +41,7 @@ import com.dexvm.host.scene.geometry.SceneGeometry;
 import com.dexvm.host.scene.geometry.SceneHitTester;
 import com.dexvm.host.scene.model.SceneCommittedEvent;
 import com.dexvm.host.scene.model.SceneFrame;
+import com.dexvm.host.scene.model.SceneLayer;
 import com.dexvm.host.scene.model.SceneNode;
 import com.dexvm.host.scene.model.ScenePatch;
 import com.dexvm.host.scene.model.SceneResource;
@@ -240,12 +241,20 @@ public final class GuestSceneView extends FrameLayout {
         geometry.invalidate();
         viewport.onSceneCommitted();
         editor.sync();
+        int adapterMutations = diagnostics.adapterLifetimeMutations();
         hostViews.sync();
         surfaces.sync();
-        painter.rebuild();
+        if (!event.renderOrderStable
+                || diagnostics.adapterLifetimeMutations() != adapterMutations) {
+            painter.rebuild();
+        } else {
+            diagnostics.recordRenderOrderReuse();
+        }
         bringOverlaysToFront();
-        accessibility.refresh();
-        anchorAccessibility.refresh();
+        if (!event.identityStable) {
+            accessibility.refresh();
+            anchorAccessibility.refresh();
+        }
         boolean first = !hasFirstScene;
         hasFirstScene = true;
         if (event.full) {
@@ -278,6 +287,12 @@ public final class GuestSceneView extends FrameLayout {
 
     public SceneFrame sceneFrame() {
         return store.frame();
+    }
+
+    /** Active overlay/modal focus scoped layer id, or 0 when unrestricted. */
+    public int accessibilityFocusLayerId() {
+        SceneLayer scope = overlay.activeOverlayLayer();
+        return scope == null ? 0 : overlay.focusLayerId(scope);
     }
 
     public SceneNode node(int objectId) {

@@ -23,6 +23,7 @@ public final class SceneDiagnostics {
         public int adapterCreates;
         public int adapterUpdates;
         public int adapterReleases;
+        public int renderReuses;
         public long decodeNanos;
         public long storeNanos;
         public long updateNanos;
@@ -42,6 +43,7 @@ public final class SceneDiagnostics {
                     + " adapterCreate=" + adapterCreates
                     + " adapterUpdate=" + adapterUpdates
                     + " adapterRelease=" + adapterReleases
+                    + " renderReuse=" + renderReuses
                     + " decodeUs=" + decodeNanos / 1000
                     + " storeUs=" + storeNanos / 1000
                     + " updateUs=" + updateNanos / 1000
@@ -63,6 +65,7 @@ public final class SceneDiagnostics {
     private int adapterCreates;
     private int adapterUpdates;
     private int adapterReleases;
+    private int renderReuses;
     private long decodeNanos;
     private long storeNanos;
     private long updateNanos;
@@ -119,6 +122,12 @@ public final class SceneDiagnostics {
     public void adapterCreated() { adapterCreates++; }
     public void adapterUpdated() { adapterUpdates++; }
     public void adapterReleased() { adapterReleases++; }
+    public void recordRenderOrderReuse() { renderReuses++; }
+
+    /** Total proxy create/release events; changes when host Views are replaced. */
+    public int adapterLifetimeMutations() {
+        return adapterCreates + adapterReleases;
+    }
 
     public void recordInputToGuest(long nanos) {
         lastInputToGuestNanos = nanos;
@@ -160,6 +169,7 @@ public final class SceneDiagnostics {
         snapshot.adapterCreates = adapterCreates;
         snapshot.adapterUpdates = adapterUpdates;
         snapshot.adapterReleases = adapterReleases;
+        snapshot.renderReuses = renderReuses;
         snapshot.decodeNanos = decodeNanos;
         snapshot.storeNanos = storeNanos;
         snapshot.updateNanos = updateNanos;

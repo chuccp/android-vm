@@ -32,6 +32,31 @@ function Mcp([string]$Name, [hashtable]$Arguments = @{}) {
     return $response.result.content[0].text | ConvertFrom-Json
 }
 
+function OpenDrawer {
+    $toolbar = Mcp "find_ui" @{
+        text = "DexVM Gallery"
+        contains = $true
+        limit = 1
+    }
+    if ($toolbar.match_count -lt 1) { throw "Scene toolbar was not found" }
+    $bounds = $toolbar.nodes[0].bounds
+    $height = [Math]::Max(1, [int]$bounds.bottom - [int]$bounds.top)
+    $x = [int]$bounds.left + [int]($height / 2)
+    $y = [int]$bounds.top + [int]($height / 2)
+    Mcp "input_tap" @{ x = $x; y = $y; duration_ms = 50 } | Out-Null
+    Start-Sleep -Milliseconds 550
+}
+
+function NavigateTo([string]$Label) {
+    OpenDrawer
+    $found = Mcp "find_ui" @{ text = $Label; contains = $true; limit = 20 }
+    $row = @($found.nodes | Where-Object { $_.clickable -eq $true }) |
+        Select-Object -First 1
+    if ($null -eq $row) { throw "Scene drawer row was not found: $Label" }
+    Mcp "tap_ui" @{ object_id = $row.object_id; index = 0 } | Out-Null
+    Start-Sleep -Milliseconds 800
+}
+
 try {
     Mcp "stop_app" @{ package = $Package } | Out-Null
     Start-Sleep -Milliseconds 500
@@ -49,10 +74,7 @@ if ($dump.node_count -lt 1) { throw "Scene dump is empty" }
 $sceneNodes = @($dump.nodes | Where-Object { $_.class -like "Scene*" })
 if ($sceneNodes.Count -eq 0) { throw "dump_ui did not return Scene nodes" }
 
-$found = Mcp "find_ui" @{ text = "Basics"; contains = $true; limit = 5 }
-if ($found.match_count -lt 1) { throw "Scene find_ui did not find Basics" }
-Mcp "tap_ui" @{ object_id = $found.nodes[0].object_id } | Out-Null
-Start-Sleep -Milliseconds 500
+NavigateTo "Basics"
 
 $tap = Mcp "input_tap" @{ x = 200; y = 220; duration_ms = 60 }
 if (-not $tap.completed) { throw "raw Scene tap did not complete" }
@@ -65,28 +87,7 @@ if (-not $key.handled) { throw "raw key event was not dispatched" }
 $gamepad = Mcp "input_gamepad" @{ axis_x = 0.5; axis_y = -0.25; hat_x = 1 }
 if (-not $gamepad.dispatched) { throw "gamepad axes were not dispatched" }
 
-$toolbar = Mcp "find_ui" @{
-    text = "DexVM Gallery"
-    contains = $true
-    limit = 1
-}
-if ($toolbar.match_count -lt 1) { throw "Scene toolbar was not found" }
-Mcp "tap_ui" @{ object_id = $toolbar.nodes[0].object_id } | Out-Null
-Start-Sleep -Milliseconds 600
-
-$componentLab = Mcp "find_ui" @{
-    text = "Component lab"
-    contains = $true
-    limit = 5
-}
-if ($componentLab.match_count -lt 1) {
-    Mcp "input_tap" @{ x = 650; y = 500; duration_ms = 60 } | Out-Null
-    Start-Sleep -Milliseconds 400
-}
-if ($componentLab.match_count -gt 0) {
-    Mcp "tap_ui" @{ object_id = $componentLab.nodes[0].object_id } | Out-Null
-    Start-Sleep -Milliseconds 600
-}
+NavigateTo "Component lab"
 
 $editable = Mcp "find_ui" @{
     role = "edit_text"

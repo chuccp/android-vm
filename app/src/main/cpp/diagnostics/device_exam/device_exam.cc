@@ -801,6 +801,12 @@ bool ExtractApkSigningCert(const std::string& apk_path, std::vector<uint8_t>* ce
 // sourceDir=考卷 APK 路径、dataDir/nativeLibDir=宿主 files 布局、包名=manifest 身份
 // （docs 29.2① 虚拟身份）。规范落点为 core/framework_builtins（M3 文件约束下在
 // 设备考卷引导面注册，报告如实记录补全项）。
+std::atomic<uint64_t> g_app_mode_session_epoch{1};
+
+void ResetAppModeDeviceContext() {
+  g_app_mode_session_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
 namespace semface {
 
 using dexvm::runtime::ObjHeader;
@@ -1205,8 +1211,11 @@ VObject* AppModePackageName(VMState& state) {
   static std::string cached_name;
   static VObject* cached = nullptr;
   static void* cached_linker = nullptr;
+  static uint64_t cached_epoch = 0;
   const std::string name = state.guest.current_process_name;
-  if (cached != nullptr && cached_linker == state.linker && cached_name == name) {
+  const uint64_t epoch = g_app_mode_session_epoch.load(std::memory_order_acquire);
+  if (cached != nullptr && cached_linker == state.linker
+      && cached_name == name && cached_epoch == epoch) {
     return cached;
   }
   VObject* value = AllocStr(state.linker, name);
@@ -1214,6 +1223,7 @@ VObject* AppModePackageName(VMState& state) {
   cached = value;
   cached_name = name;
   cached_linker = state.linker;
+  cached_epoch = epoch;
   return value;
 }
 
@@ -1225,7 +1235,10 @@ VObject* AppModePackageInfo(VMState& state) {
   static std::string cached_name;
   static VObject* cached = nullptr;
   static void* cached_linker = nullptr;
-  if (cached != nullptr && cached_linker == state.linker && cached_name == name) {
+  static uint64_t cached_epoch = 0;
+  const uint64_t epoch = g_app_mode_session_epoch.load(std::memory_order_acquire);
+  if (cached != nullptr && cached_linker == state.linker
+      && cached_name == name && cached_epoch == epoch) {
     return cached;
   }
   VClass* klass = state.linker->FindClass("Landroid/content/pm/PackageInfo;");
@@ -1254,6 +1267,7 @@ VObject* AppModePackageInfo(VMState& state) {
   cached = info;
   cached_name = name;
   cached_linker = state.linker;
+  cached_epoch = epoch;
   return info;
 }
 
@@ -1263,7 +1277,10 @@ VObject* AppModeApplicationInfo(VMState& state) {
   static std::string cached_name;
   static VObject* cached = nullptr;
   static void* cached_linker = nullptr;
-  if (cached != nullptr && cached_linker == state.linker && cached_name == name) {
+  static uint64_t cached_epoch = 0;
+  const uint64_t epoch = g_app_mode_session_epoch.load(std::memory_order_acquire);
+  if (cached != nullptr && cached_linker == state.linker
+      && cached_name == name && cached_epoch == epoch) {
     return cached;
   }
   VClass* klass = state.linker->FindClass("Landroid/content/pm/ApplicationInfo;");
@@ -1291,6 +1308,7 @@ VObject* AppModeApplicationInfo(VMState& state) {
   cached = info;
   cached_name = name;
   cached_linker = state.linker;
+  cached_epoch = epoch;
   return info;
 }
 

@@ -4,6 +4,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -133,5 +135,52 @@ public final class SceneIndex {
 
     public SceneLayer modalFocusScope(int focusScope) {
         return modalFocusScopes.get(focusScope);
+    }
+
+    /**
+     * Replace property-updated nodes in place while keeping all structural
+     * indexes intact. Caller guarantees parentId/childIndex, semanticRole,
+     * renderPath, guestViewId and layerId are unchanged.
+     */
+    void replaceNodes(List<SceneNode> oldNodes, List<SceneNode> newNodes) {
+        if (oldNodes == null || newNodes == null || oldNodes.size() != newNodes.size()) {
+            return;
+        }
+        IdentityHashMap<SceneNode, SceneNode> replacements = new IdentityHashMap<>();
+        for (int i = 0; i < oldNodes.size(); i++) {
+            replacements.put(oldNodes.get(i), newNodes.get(i));
+        }
+        if (replacements.isEmpty()) return;
+        HashSet<Integer> roles = new HashSet<>();
+        HashSet<Integer> paths = new HashSet<>();
+        HashSet<Integer> parents = new HashSet<>();
+        for (SceneNode node : newNodes) {
+            roles.add(node.semanticRole);
+            paths.add(node.renderPath);
+            if (node.parentId != -1) parents.add(node.parentId);
+        }
+        for (int role : roles) replaceList(nodesByRole.get(role), replacements);
+        for (int path : paths) replaceList(nodesByPath.get(path), replacements);
+        for (int parent : parents) {
+            replaceList(childrenByParent.get(parent), replacements);
+        }
+        for (int i = 0; i < newNodes.size(); i++) {
+            SceneNode oldNode = oldNodes.get(i);
+            SceneNode newNode = newNodes.get(i);
+            nodesById.put(newNode.objectId, newNode);
+            if (newNode.guestViewId != -1
+                    && nodesByGuestViewId.get(newNode.guestViewId) == oldNode) {
+                nodesByGuestViewId.put(newNode.guestViewId, newNode);
+            }
+        }
+    }
+
+    private static void replaceList(List<SceneNode> list,
+                                    IdentityHashMap<SceneNode, SceneNode> replacements) {
+        if (list == null) return;
+        for (int i = 0; i < list.size(); i++) {
+            SceneNode replacement = replacements.get(list.get(i));
+            if (replacement != null) list.set(i, replacement);
+        }
     }
 }

@@ -49,8 +49,12 @@ function NavigateTo([string]$Label, [object]$Dump) {
         if ($toolbar.match_count -lt 1) {
             throw "Scene toolbar was not found"
         }
-        Mcp "tap_ui" @{ object_id = $toolbar.nodes[0].object_id } | Out-Null
-        Start-Sleep -Milliseconds 600
+        $bounds = $toolbar.nodes[0].bounds
+        $height = [Math]::Max(1, [int]$bounds.bottom - [int]$bounds.top)
+        $x = [int]$bounds.left + [int]($height / 2)
+        $y = [int]$bounds.top + [int]($height / 2)
+        Mcp "input_tap" @{ x = $x; y = $y; duration_ms = 50 } | Out-Null
+        Start-Sleep -Milliseconds 550
     } catch {
     }
     try {
@@ -60,7 +64,12 @@ function NavigateTo([string]$Label, [object]$Dump) {
             limit = 20
         }
         if ($menu.match_count -gt 0) {
-            Mcp "tap_ui" @{ object_id = $menu.nodes[0].object_id } | Out-Null
+            $row = @($menu.nodes | Where-Object { $_.clickable -eq $true }) |
+                Select-Object -First 1
+            if ($null -eq $row) {
+                throw "Scene drawer row was not clickable: $Label"
+            }
+            Mcp "tap_ui" @{ object_id = $row.object_id; index = 0 } | Out-Null
             Start-Sleep -Milliseconds 800
             return DumpUi
         }

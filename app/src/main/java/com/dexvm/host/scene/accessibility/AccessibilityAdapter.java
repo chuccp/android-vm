@@ -64,6 +64,12 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
         if (!keys.containsKey(accessibilityFocusedVirtualId)) {
             accessibilityFocusedVirtualId = HOST_VIEW_ID;
         }
+        if (accessibilityFocusedVirtualId != HOST_VIEW_ID) {
+            SceneNode focused = nodeForVirtualId(accessibilityFocusedVirtualId);
+            if (focused == null || !inFocusScope(focused)) {
+                accessibilityFocusedVirtualId = HOST_VIEW_ID;
+            }
+        }
     }
 
     @Override
@@ -71,7 +77,7 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
         queryCount++;
         if (virtualViewId == HOST_VIEW_ID) return hostNode();
         SceneNode node = nodeForVirtualId(virtualViewId);
-        if (node == null) return null;
+        if (node == null || !inFocusScope(node)) return null;
         AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(hostView, virtualViewId);
         info.setPackageName(sceneView.getContext().getPackageName());
         info.setClassName(accessibilityClassName(node));
@@ -119,6 +125,7 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
         int parent = parents.getOrDefault(virtualViewId, HOST_VIEW_ID);
         info.setParent(hostView, parent);
         for (SceneNode child : sceneView.childrenOf(node.objectId)) {
+            if (!inFocusScope(child)) continue;
             info.addChild(hostView, virtualId(child.objectId, child.generation));
         }
         info.setSource(hostView, virtualViewId);
@@ -135,10 +142,14 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
         if (frame == null) return null;
         if (focus == AccessibilityNodeInfo.FOCUS_ACCESSIBILITY &&
                 accessibilityFocusedVirtualId != HOST_VIEW_ID) {
-            return createAccessibilityNodeInfo(accessibilityFocusedVirtualId);
+            SceneNode focused = nodeForVirtualId(accessibilityFocusedVirtualId);
+            return focused != null && inFocusScope(focused)
+                    ? createAccessibilityNodeInfo(accessibilityFocusedVirtualId)
+                    : null;
         }
         for (SceneNode node : frame.nodes) {
-            if ((node.flags & SceneSemantics.FLAG_FOCUSED) != 0) {
+            if ((node.flags & SceneSemantics.FLAG_FOCUSED) != 0
+                    && inFocusScope(node)) {
                 return createAccessibilityNodeInfo(virtualId(node.objectId, node.generation));
             }
         }
@@ -154,6 +165,7 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
         if (frame == null) return Collections.emptyList();
         List<AccessibilityNodeInfo> result = new ArrayList<>();
         for (SceneNode node : frame.nodes) {
+            if (!inFocusScope(node)) continue;
             String value = (node.text + " " + node.contentDescription)
                     .toLowerCase(java.util.Locale.ROOT);
             if (value.contains(query)) {
@@ -169,6 +181,7 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
     public boolean performAction(int virtualViewId, int action, Bundle arguments) {
         SceneNode node = nodeForVirtualId(virtualViewId);
         if (node == null) return false;
+        if (!inFocusScope(node)) return false;
         if (action == AccessibilityNodeInfo.ACTION_CLICK) {
             return accepted(sceneView.semanticClick(node.objectId));
         }
@@ -340,13 +353,21 @@ public final class AccessibilityAdapter extends AccessibilityNodeProvider {
     public void addRootChildren(AccessibilityNodeInfo info) {
         SceneFrame frame = sceneView.sceneFrame();
         if (frame != null) {
+            int focusLayer = sceneView.accessibilityFocusLayerId();
             for (SceneLayer layer : frame.layers) {
+                if (focusLayer != 0 && layer.layerId != focusLayer) continue;
                 SceneNode root = sceneView.node(layer.rootId);
                 if (root != null) {
                     info.addChild(hostView, virtualId(root.objectId, root.generation));
                 }
             }
         }
+    }
+
+    private boolean inFocusScope(SceneNode node) {
+        if (node == null) return false;
+        int focusLayer = sceneView.accessibilityFocusLayerId();
+        return focusLayer == 0 || node.layerId == focusLayer;
     }
 
     private SceneNode nodeForVirtualId(int virtualId) {

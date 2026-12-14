@@ -42,7 +42,7 @@ public final class SceneStore {
                 Math.max(0, candidate.viewportWidth),
                 Math.max(0, candidate.viewportHeight)});
         return new SceneCommittedEvent(revision, generation, true, frame,
-                previous, damage);
+                previous, damage, false, false);
     }
 
     public SceneCommittedEvent commitPatch(ScenePatch patch) {
@@ -57,6 +57,44 @@ public final class SceneStore {
         if (patch.baseRevision != frame.revision) {
             lastError = "scene patch revision mismatch";
             return null;
+        }
+        // Property-only patches are the common case (text/bounds/checked/scroll
+        // updates). They cannot change node identity, parent/child structure,
+        // layers or resource references, so validate just the changed nodes and
+        // update the existing SceneIndex in place instead of re-scanning and
+        // rebuilding the whole tree.
+        boolean fast = patch.removedObjectIds.isEmpty()
+                && patch.layers.isEmpty()
+                && patch.resources.isEmpty()
+                && patch.releasedResourceIds.isEmpty();
+        List<SceneNode> fastOldNodes = new ArrayList<>();
+        boolean stable = true;
+        boolean identityStable = true;
+        if (fast && !patch.nodes.isEmpty()) {
+            Set<Integer> seen = new HashSet<>();
+            for (SceneNode node : patch.nodes) {
+                SceneNode old = index.node(node.objectId);
+                if (old == null || !seen.add(node.objectId)
+                        || !sameIndexStructure(old, node)) {
+                    fast = false;
+                    break;
+                }
+                String fastError = validateChangedNode(node, index);
+                if (fastError != null) {
+                    lastError = fastError;
+                    return null;
+                }
+                if (old.renderPath != SceneSemantics.RENDER_PATH_CANVAS
+                        && old.generation != node.generation) {
+                    stable = false;
+                }
+                if (old.zOrder != node.zOrder || old.elevation != node.elevation) {
+                    stable = false;
+                }
+                if (old.generation != node.generation) identityStable = false;
+                fastOldNodes.add(old);
+            }
+            if (!fast) fastOldNodes.clear();
         }
         SceneFrame next = new SceneFrame();
         next.revision = patch.revision;
@@ -99,15 +137,19 @@ public final class SceneStore {
         for (SceneResource resource : patch.resources) {
             next.resources.put(resource.resourceId, resource);
         }
-        String error = validate(next);
+        String error = fast ? null : validate(next);
         if (error != null) {
             lastError = error;
             return null;
         }
         next.layers.sort(Comparator.comparingInt(layer -> layer.zOrder));
         SceneFrame previous = frame;
+        if (fast) {
+            index.replaceNodes(fastOldNodes, patch.nodes);
+        } else {
+            index = new SceneIndex(next);
+        }
         frame = next;
-        index = new SceneIndex(next);
         revision = patch.revision;
         generation++;
         lastError = "";
@@ -118,7 +160,70 @@ public final class SceneStore {
                     patch.damage[2], patch.damage[3]});
         }
         return new SceneCommittedEvent(revision, generation, false, frame,
-                previous, damage);
+                previous, damage, fast && stable, fast && identityStable);
+    }
+
+    private static boolean sameIndexStructure(SceneNode old, SceneNode node) {
+        return old != null && node != null
+                && old.objectId == node.objectId
+                && old.parentId == node.parentId
+                && old.childIndex == node.childIndex
+                && old.semanticRole == node.semanticRole
+                && old.renderPath == node.renderPath
+                && old.guestViewId == node.guestViewId
+                && old.layerId == node.layerId;
+    }
+
+    private static String validateChangedNode(SceneNode node, SceneIndex index) {
+        if (index.layer(node.layerId) == null) return "scene node layer missing";
+        if (node.parentId != -1 && index.node(node.parentId) == null) {
+            return "scene node parent missing";
+        }
+        if (node.parentId == node.objectId) return "scene node parent cycle";
+        if (node.drawResourceId != 0 && index.resource(node.drawResourceId) == null) {
+            return "scene node draw resource missing";
+        }
+        if (node.imageResourceId != 0 && index.resource(node.imageResourceId) == null) {
+            return "scene node image resource missing";
+        }
+        if (node.textSpanResourceId != 0
+                && index.resource(node.textSpanResourceId) == null) {
+            return "scene node text resource missing";
+        }
+        if (node.backgroundResourceId != 0
+                && index.resource(node.backgroundResourceId) == null) {
+            return "scene node background resource missing";
+        }
+        Set<Integer> propertyKeys = new HashSet<>();
+        for (SceneTypedProperty property : node.typedProperties.values()) {
+            if (!propertyKeys.add(property.key)) {
+                return "duplicate scene property key";
+            }
+            int fixedLength = fixedPropertyLength(property.type);
+            if (fixedLength < 0) return "bad scene property type";
+            if (property.payload.length > SceneSemantics.MAX_PROPERTY_BYTES) {
+                return "scene property overflow";
+            }
+            if (fixedLength > 0 && property.payload.length != fixedLength) {
+                return "bad scene property length";
+            }
+            if ((property.key == SceneSemantics.PROPERTY_KEY_PLATFORM_WIDGET
+                    || property.key == SceneSemantics.PROPERTY_KEY_OVERLAY_TOKEN)
+                    && property.type != SceneSemantics.PROPERTY_TYPE_U32) {
+                return "scene property type mismatch";
+            }
+            if (property.type == SceneSemantics.PROPERTY_TYPE_NODE_REF) {
+                if (index.node(property.uint32Value()) == null) {
+                    return "scene node reference missing";
+                }
+            } else if (property.type
+                    == SceneSemantics.PROPERTY_TYPE_RESOURCE_REF) {
+                if (index.resource(property.uint32Value()) == null) {
+                    return "scene resource reference missing";
+                }
+            }
+        }
+        return null;
     }
 
     public void clear() {

@@ -1201,13 +1201,39 @@ bool RunOnHostThread(std::function<bool()> fn) {
   return fn();
 }
 
+// Class loading must run on a real ART-attached pthread, never on a guest
+// carrier/fiber that currently sits inside a guest JNI transition frame.
+// CheckJNI otherwise aborts with "jstring is an invalid JNI transition frame
+// reference" while the host class loader calls VMClassLoader.findLoadedClass.
+// Ordinary host bridge calls stay inline (RunOnHostThread above); only class
+// resolution is dispatched to the already-defined worker pool.
+bool RunOnHostClassThread(std::function<bool()> fn) {
+  if (t_on_host_ui_thread) return fn();
+  static std::once_flag workers_once;
+  std::call_once(workers_once, [] {
+    for (int i = 0; i < kHostUiWorkers; ++i) {
+      std::thread(HostUiThreadMain).detach();
+    }
+  });
+  auto task = std::make_shared<HostThreadTask>();
+  task->fn = std::move(fn);
+  {
+    std::lock_guard<std::mutex> lock(g_host_ui_mutex);
+    g_host_ui_queue.push_back(task);
+  }
+  g_host_ui_cv.notify_one();
+  std::unique_lock<std::mutex> lock(task->mutex);
+  task->cv.wait(lock, [&] { return task->done; });
+  return task->result;
+}
+
 // 类解析统一走独立 attach 线程：guest carrier 线程正处在 guest JNI transition
 // frame 里，直接在该线程上让 ART 加载类，CheckJNI 会拿失效的 transition frame
 // 引用报 “jstring is an invalid JNI transition frame reference”
 // （VMClassLoader.findLoadedClass -> GetStringUTFChars）。
 bool HostDescribeScannedClasses(const std::string& class_names,
                                 std::string* report, std::string* error) {
-  return RunOnHostThread([&] {
+  return RunOnHostClassThread([&] {
     return HostDescribeScannedClassesOnHostThread(class_names, report, error);
   });
 }
@@ -1215,7 +1241,7 @@ bool HostDescribeScannedClasses(const std::string& class_names,
 bool HostClassResolverStringCall(const char* method_name,
                                  const std::string& input,
                                  std::string* out, std::string* error) {
-  return RunOnHostThread([&] {
+  return RunOnHostClassThread([&] {
     return HostClassResolverStringCallOnHostThread(method_name, input, out, error);
   });
 }
@@ -3325,6 +3351,10 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     // 桥轨 mirror 复位：同进程多次打开 app 时，上一会话的 baseline 会让本次
     // 首帧 present 变成 patch（宿主新物化器无基线 -> 拉不到全量树）。
     dexvm::bridge::ResetUiBridgeProtocol();
+    // App-mode PackageManager identity objects are cached as raw VObject* by
+    // diagnostics; they belong to the previous Heap and must not leak into
+    // this launch (the same linker/heap stack address can be reused).
+    dexvm::diagnostics::ResetAppModeDeviceContext();
 
     // 引导 VM（docs 03 章 §7；lifecycle_smoke 同款）
     dexvm::session::RuntimeContext runtime;
