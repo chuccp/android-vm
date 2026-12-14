@@ -315,6 +315,21 @@ public class Toolbar extends FrameLayout {
     private CharSequence mNavigationContentDescription;
     private android.graphics.drawable.Drawable mOverflowIcon;
 
+    /**
+     * 溢出（⋮）图标着色。AOSP 由主题 {@code ?attr/colorControlNormal} 决定，
+     * lib 侧尚无主题属性解析，这里以 api21+ Material 浅色主题的等价值
+     * （#666666）为默认，并开放 setter 供 guest 覆盖。
+     */
+    private int mOverflowIconTint = 0xFF666666;
+
+    public void setOverflowIconTint(int color) {
+        mOverflowIconTint = color;
+    }
+
+    public int getOverflowIconTint() {
+        return mOverflowIconTint;
+    }
+
     public void setNavigationOnClickListener(android.view.View.OnClickListener listener) {
         mNavigationClickListener = listener;
     }

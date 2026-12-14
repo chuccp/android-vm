@@ -111,8 +111,10 @@ public final class GuestSceneView extends FrameLayout {
                 flingVelocity = 0f;
                 return;
             }
+            int scrollDelta = next - sceneScrollY;
             sceneScrollY = next;
             flingVelocity *= 0.92f;
+            shiftScrollBoundHostViews(scrollDelta);
             invalidateBands(new android.graphics.Rect(0, 0, getWidth(), getHeight()));
             postOnAnimation(this);
         }
@@ -579,7 +581,9 @@ public final class GuestSceneView extends FrameLayout {
                 // 颜色与导航图标不同源：直装实测溢出图标是 ?attr/colorControlNormal 的
                 // 灰 #666666，而汉堡用的是墨绿 #0E3731。此前两者共用 textColor 兜底色，
                 // 三个点被画成墨绿。场景帧不携带图标 tint，这里取同一 APK 直装的实测值。
-                sceneBackgroundPaint.setColor(0xFF666666);
+                // 着色由场景帧携带（kPropIconTint ← guest Toolbar.mOverflowIconTint）；
+                // 帧里没带（旧帧或非 Toolbar 节点）时才回落 Material 浅色主题的等价值。
+                sceneBackgroundPaint.setColor(node.iconTint != 0 ? node.iconTint : 0xFF666666);
                 for (int dot = -1; dot <= 1; dot++) {
                     float y = cy + dot * gap;
                     canvas.drawCircle(cx, y, radius, sceneBackgroundPaint);
@@ -972,8 +976,10 @@ public final class GuestSceneView extends FrameLayout {
                     int next = sceneScrollY + (int) (lastMoveY - event.getY());
                     next = Math.max(0, Math.min(maxScroll, next));
                     if (next != sceneScrollY) {
+                        int scrollDelta = next - sceneScrollY;
                         sceneScrollY = next;
                         pressedHostClickObjectId = 0;
+                        shiftScrollBoundHostViews(scrollDelta);
                         invalidateBands(new android.graphics.Rect(0, 0, getWidth(), getHeight()));
                     }
                 }
@@ -1338,6 +1344,7 @@ public final class GuestSceneView extends FrameLayout {
         for (GuestSurfaceHostView surface : surfaceViews.values()) {
             if (surface.getParent() == this) surface.bringToFront();
         }
+        refreshScrollBoundHostViews();
         syncDrawerPanels(openDrawerNode(), hostViewAttachments);
         if (popupAnchor != null) popupAnchor.bringToFront();
         if (editor != null && editor.getVisibility() == VISIBLE) editor.bringToFront();
@@ -1756,6 +1763,7 @@ public final class GuestSceneView extends FrameLayout {
                     int nodeBottom = (int) nodeOrigin[1]
                             + (node.bounds[3] - node.bounds[1]);
                     if (nodeBottom <= clip.top) visible = false;
+
                 }
             }
             // 抽屉打开时不再整体隐藏内容：直装里内容在遮罩下依然可见，只是被
@@ -2176,6 +2184,7 @@ public final class GuestSceneView extends FrameLayout {
         final long b4 = android.os.SystemClock.uptimeMillis();
     }
 
+
     private boolean proxyVisible(SceneDecoder.Node node) {
         return node != null
                 && (node.surfaceExternalActive || GuestSurfaceHostView.usesPlatformContent(node));
@@ -2205,6 +2214,109 @@ public final class GuestSceneView extends FrameLayout {
         }
         return z;
     }
+
+    /** 坐标需随内容滚动一起平移的宿主视图（内容滚动子树的直接子视图）。 */
+    private final List<View> scrollBoundHostViews = new ArrayList<>();
+    private final List<Integer> scrollBoundHostNodeIds = new ArrayList<>();
+    /**
+     * 每个随滚动视图的祖先裁剪基准（绝对坐标，每帧由 syncHostViews 重算）。
+     *
+     * <p>不能拿 view.getClipBounds() 当基准再求交：那是上一轮已经收窄过的结果，
+     * 反复滚动会单调收缩直到把内容整片裁掉（实测滚动几次后组件实验室内容消失）。
+     */
+    private final List<android.graphics.Rect> scrollBoundBaseClips = new ArrayList<>();
+
+    private void refreshScrollBoundHostViews() {
+        scrollBoundHostViews.clear();
+        scrollBoundHostNodeIds.clear();
+        scrollBoundBaseClips.clear();
+        SceneDecoder.Node host = contentScrollNode();
+        if (host == null) return;
+        for (Map.Entry<Integer, View> entry : hostViewRoots.entrySet()) {
+            View view = entry.getValue();
+            SceneDecoder.Node node = node(entry.getKey());
+            if (view == null || node == null || view.getParent() != this) continue;
+            if (!insideContentScroll(node, host)) continue;
+            scrollBoundHostViews.add(view);
+            scrollBoundHostNodeIds.add(entry.getKey());
+            scrollBoundBaseClips.add(localBaseClipOf(view));
+        }
+        for (Map.Entry<Integer, GuestSurfaceHostView> entry : surfaceViews.entrySet()) {
+            GuestSurfaceHostView view = entry.getValue();
+            SceneDecoder.Node node = node(entry.getKey());
+            if (view == null || node == null || view.getParent() != this) continue;
+            if (!insideContentScroll(node, host)) continue;
+            scrollBoundHostViews.add(view);
+            scrollBoundHostNodeIds.add(entry.getKey());
+            scrollBoundBaseClips.add(localBaseClipOf(view));
+        }
+        for (int i = 0; i < scrollBoundHostViews.size(); i++) {
+            applyContentScrollClip(scrollBoundHostViews.get(i),
+                    scrollBoundHostNodeIds.get(i), scrollBoundBaseClips.get(i));
+        }
+    }
+
+    /**
+     * 按内容视口裁剪宿主视图（真实 View 只做平移，不会被父容器自动裁掉）。
+     *
+     * <p>此前宿主控件只按祖先边界裁剪，越出内容视口上沿的行仍整块绘制：滚动后
+     * 行标题、副标题直接画到工具栏与副标题区之上。画布带一侧早已用
+     * {@link #contentScrollClipFor} 裁过，这里把同一矩形换算成本地 clipBounds 下发。
+     */
+    /**
+     * 视图的祖先裁剪基准（**本地坐标**，随滚动不变）。
+     *
+     * <p>必须存本地坐标：祖先随内容一起滚动，若存绝对坐标，滚动量一大基准就与
+     * 视口错开，求交后整片被裁空（实测快速滑动后内容整块消失）。
+     */
+    private static android.graphics.Rect localBaseClipOf(View view) {
+        android.graphics.Rect clip = view == null ? null : view.getClipBounds();
+        return clip == null || clip.isEmpty() ? null : new android.graphics.Rect(clip);
+    }
+
+    private void applyContentScrollClip(View view, int nodeId,
+                                      android.graphics.Rect baseClip) {
+        if (view == null) return;
+        // 抽屉打开态由 syncHostViews 按抽屉右边缘裁剪，避免两处互相覆盖。
+        if (drawerEdgePx() > 0) return;
+        SceneDecoder.Node node = node(nodeId);
+        if (node == null) return;
+        android.graphics.Rect viewport = contentScrollClipFor(node);
+        if (viewport == null) {
+            if (view.getClipBounds() != null) view.setClipBounds(null);
+            return;
+        }
+        android.graphics.Rect clipped = new android.graphics.Rect(viewport);
+        // 与每帧固定的祖先裁剪基准求交：基准来自 ancestorClipFor（绝对坐标），
+        // 不能拿 view.getClipBounds() 当基准，否则反复滚动会把裁剪单调收窄到空。
+        if (baseClip != null && !baseClip.isEmpty() && !clipped.intersect(baseClip)) {
+            clipped.setEmpty();
+        }
+        android.graphics.Rect local = new android.graphics.Rect(
+                Math.round(clipped.left - view.getX()),
+                Math.round(clipped.top - view.getY()),
+                Math.round(clipped.right - view.getX()),
+                Math.round(clipped.bottom - view.getY()));
+        if (!local.equals(view.getClipBounds())) view.setClipBounds(local);
+    }
+
+    /**
+     * 滚动量变化时把随内容滚动的宿主视图按差值平移。
+     *
+     * <p>宿主滚动是纯本地的：guest 界面没变就不会再来帧，而宿主控件坐标只在收到
+     * 新帧的 syncHostViews 里写。此前滚动只失效画布带，于是画布带按新滚动量重绘、
+     * 宿主文本停在上一帧坐标，两者纵坐标差一个滚动增量（实证同一屏里行标题盒比
+     * 它所属行容器高出约 55px，相邻行的不透明底色因此压住标题）。
+     */
+    private void shiftScrollBoundHostViews(int delta) {
+        for (int i = 0; i < scrollBoundHostViews.size(); i++) {
+            View view = scrollBoundHostViews.get(i);
+            if (delta != 0) view.setY(view.getY() - delta);
+            applyContentScrollClip(view, scrollBoundHostNodeIds.get(i),
+                    scrollBoundBaseClips.get(i));
+        }
+    }
+
 
     private void positionProxy(View view, SceneDecoder.Node node) {
         int width = Math.max(1, node.bounds[2] - node.bounds[0]);
@@ -2244,6 +2356,18 @@ public final class GuestSceneView extends FrameLayout {
         if (previous != null) view.removeCallbacks(previous);
         if (view.getX() != originX) view.setX(originX);
         if (view.getY() != originY) view.setY(originY);
+        // 宿主控件同样按祖先边界裁剪：真实 View 只做平移，不会被父容器自动裁掉。
+        android.graphics.Rect ancestorClip = ancestorClipFor(node);
+        if (ancestorClip != null) {
+            android.graphics.Rect local = new android.graphics.Rect(
+                    Math.round(ancestorClip.left - originX),
+                    Math.round(ancestorClip.top - originY),
+                    Math.round(ancestorClip.right - originX),
+                    Math.round(ancestorClip.bottom - originY));
+            if (!local.equals(view.getClipBounds())) view.setClipBounds(local);
+        } else if (view.getClipBounds() != null && drawerEdgePx() <= 0) {
+            view.setClipBounds(null);
+        }
         view.setPivotX(0f);
         view.setPivotY(0f);
         view.setScaleX((float) Math.hypot(node.matrix[0], node.matrix[3]));
@@ -2287,6 +2411,40 @@ public final class GuestSceneView extends FrameLayout {
                 (int) y + (host.bounds[3] - host.bounds[1]));
     }
 
+    /**
+     * 祖先裁剪区（视图坐标）：AOSP ViewGroup 默认 clipChildren=true，子视图超出父边界
+     * 的部分不画。此前宿主只按"内容 ScrollView 视口"裁剪，子项仍可越出父容器：
+     * 实测组件实验室滚动后 RecyclerView（y=-463..197）的子行画到 y=792，直接压在
+     * 下方的 ViewPager2（y=314..854）上，整页错乱。
+     */
+    public android.graphics.Rect ancestorClipFor(SceneDecoder.Node node) {
+        if (node == null || node.parentId == 0xFFFFFFFF) return null;
+        SceneDecoder.Node current = node(parentIdOf(node));
+        android.graphics.Rect result = null;
+        for (int depth = 0; current != null && depth < 128; depth++) {
+            final int w = current.bounds[2] - current.bounds[0];
+            final int h = current.bounds[3] - current.bounds[1];
+            if (w > 0 && h > 0) {
+                float[] origin = absoluteOrigin(current);
+                android.graphics.Rect r = new android.graphics.Rect(
+                        (int) origin[0], (int) origin[1],
+                        (int) origin[0] + w, (int) origin[1] + h);
+                if (result == null) {
+                    result = r;
+                } else if (!result.intersect(r)) {
+                    result.setEmpty();
+                }
+            }
+            if (current.parentId == 0xFFFFFFFF) break;
+            current = node(current.parentId);
+        }
+        return result;
+    }
+
+    private static int parentIdOf(SceneDecoder.Node node) {
+        return node.parentId;
+    }
+
     private SceneDecoder.Node cachedScrollNode;
     private SceneDecoder.Frame cachedScrollFrame;
 
@@ -2297,6 +2455,11 @@ public final class GuestSceneView extends FrameLayout {
         cachedScrollNode = null;
         for (SceneDecoder.Node node : frame.nodes) {
             if (node.className == null || !node.className.contains("ScrollView")) continue;
+            // 排除横向滚动容器：组件实验室的芯片行是 HorizontalScrollView，同样
+            // match_parent 全宽，此前会被当成"内容滚动宿主"先命中，真正的纵向
+            // ScrollView 于是拿不到裁剪区 —— 滚动后内容直接画到工具栏上、行文本
+            // 被裁掉只剩空白块（实测仅该页复现，其它页没有横向滚动容器）。
+            if (node.className.contains("Horizontal")) continue;
             if (node.bounds[2] - node.bounds[0] >= frame.viewportWidth - 2) {
                 cachedScrollNode = node;
                 break;

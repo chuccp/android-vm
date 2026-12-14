@@ -1,6 +1,6 @@
 # view 渲染与宿主缝整改方案
 
-- 状态：草案 v0.5（已实施密度/缩放 1:1，见附录 D；宿主 View 渲染收口，见附录 E；附录 F / G 与 LOCKED v1.5 冲突且无 §16 修订记录，已按 §16 回退，见附录 H；`TextView` 的 C++ 注册已删除，见附录 H；拉起期栈检查 abort 已定位并修复，见附录 I）
+- 状态：草案 v0.5（已实施密度/缩放 1:1，见附录 D；宿主 View 渲染收口，见附录 E；附录 F / G 与 LOCKED v1.5 冲突且无 §16 修订记录，已按 §16 回退，见附录 H；`TextView` 的 C++ 注册已删除，见附录 H；拉起期栈检查 abort 已定位并修复，见附录 I；宿主反射入口 JNI abort 见附录 J；宿主渲染与直装的逐像素对齐见附录 K）
 - 判定基准：`docs/vm-host-seam-architecture.md`（LOCKED v1.5）
 - 范围：guest View 渲染链路（View / ViewGroup / TextView / Canvas → scene 协议 → 宿主 GuestSceneView）
 
@@ -463,3 +463,117 @@ guest View 树（runtime-lib View.java / ViewGroup.java）
 - 改动：`contract/host_jni/runtime_contract.cpp` 在 `JNI_OnLoad`（宿主调用线程、类加载器上下文正确）里解析 `com.dexvm.host.platform.HostClassResolver` 并保存 global ref；新增 `HostClassResolverClass()`，5 处调用点改为“优先缓存、缺失才回落 `FindClass`”。
 - 验证：NDK 语法校验 `EXIT=0`；`:app:assembleDebug` 为 `BUILD SUCCESSFUL`；冷启动 6 轮日志（`build/jnifix-1..4.txt`、`build/stackfix-*`）中**未再出现**该 abort，也未见 `Check failed: FindStackTop`；其中 2 轮取到 `node_count=32`、带文本节点 19 个，其余为 `guest UI is not ready` 的等待时序（不是崩溃）。
 - 结构债务：该入口仍是 C++ 直调宿主 Java 助手，未走窄 facade（§1.2 / §1.3 / §13.2）；收敛计划见 `docs/host-seam-refactor-plan.md` 的 M1。
+
+## 附录 K 宿主渲染与直装的逐像素对齐（MuMu 实测）
+
+- 口径：同一份 target-app APK，一边直装运行、一边在 VM 内运行，同页同分辨率（1080×1920，density 3.0）截图；用 `blend=all_mode=difference` 生成 54×96 差异网格定位不一致区域，再用暗像素包围盒逐项量化。
+- 判定：以直装同页截图为唯一基准；桥接侧任何与基准不符的几何/字号/颜色都视为缺陷，修复后必须重新测量复核。
+
+### K.1 文本折行（guest `TextView`）
+
+- 现象：状态卡片文本被横向切断——整行卡片显示 `NATIVE ABI FAILED · java.lang.E`，半宽卡片显示 `Guest thread comp` / `Guest pipe IO pend`；直装同页是按词折行后纵向裁掉第二行。
+- 根因：`onMeasure` 只按显式 `\n` 数行，不按可用宽度折行，宿主因此按"一行高"把节点当单行处理。
+- 改动：`runtime-lib/src/main/java/android/widget/TextView.java:53` 按可用宽度折行（整段放得下只量一次；超宽用 `:160` 的 `fitEnd` 二分找断点），并遵循 AOSP 简单断行——先在放得下的最后一个空格后断、整词放不下才按字符断，行尾空格不计入行宽。
+- 验证：NATIVE / ABI 卡片恢复完整两行；半宽卡片显示 `Guest thread` / `Guest pipe IO`、底部无残影，与直装同口径。
+
+### K.2 点击语义：监听器字段回落 + 模态手势隔离
+
+- 现象：点弹窗的 `Dismiss` 不关闭弹窗，反而弹出页面上坐标重叠的 `Show PopupMenu` 菜单。
+- 根因一（语义通道为空）：guest 的 `View.setOnClickListener` 只把监听器写进 Java 字段 `mOnClickListener`，而宿主 `FindClickListener` 只查 C++ `click_entries` 登记表，于是所有代码设置的监听器都被判成"无监听器"，实测 `session click objectId=…: listener=0`。
+- 根因二（原始触摸泄漏）：`dispatchRawTouch` 无条件下发整段手势；弹窗内容是独立窗口根、不在主树里，同一次手势因此命中弹窗下方重叠的页面控件。
+- 改动：`app/src/main/cpp/core/framework_view.cc:1525-1541` 在登记表为空时回落读 `mOnClickListener` / `mOnLongClickListener`（与 AOSP `View.performClick` 读同一字段）；`app/src/main/java/com/dexvm/host/scene/GuestSceneView.java:1169` 在模态手势内不再下发原始触摸（弹窗内点击由对象点击语义通道覆盖）。
+- 验证：`listener=0` → `listener=1`；`Show VM dialog` 的 Dismiss 与 `Show AlertDialog` 的 Cancel 均正常关闭，页面菜单不再被误触发；非模态页面按钮未出现重复触发。
+
+### K.3 `PopupWindow` 落点
+
+- 现象：`showAsDropDown(anchor, 0, 8)` 的浮层落在屏幕左上角 `(0,8)`，压住工具栏。
+- 根因：`showAsDropDown` 把 `xoff/yoff` 直接当绝对坐标传给 `showAtLocation`，锚点位置与 `gravity` 全部丢失。
+- 改动：`runtime-lib/src/main/java/android/widget/PopupWindow.java:134` 用锚点的 `getLocationOnScreen` 结果换算落点（锚点左缘 + xoff、锚点下缘 + yoff）。
+- 验证：落点从 `0,8` 变为 `84,1197`，与直装同页一致。附带结论：该浮层外点不关闭与直装一致（未设 `focusable`/`outsideTouchable` 时 AOSP 本就不关闭），不属于缺陷。
+
+### K.4 抽屉菜单文字居中
+
+- 现象：抽屉 10 个菜单行文字左对齐，直装为居中。
+- 改动：`target-app/src/main/res/layout/runtime_primary.xml` 抽屉内 10 个菜单行由 `center_vertical` 改为 `center`；`app/src/main/java/com/dexvm/host/scene/GuestSceneView.java:1571` 把场景帧的 `textGravity` 真正写到宿主物化的 `TextView` 上（`kPropGravity` 一直随帧下发，宿主此前从未使用）。顶部标题与副标题保持左对齐，不在本次范围内。
+- 验证：桥接下 10 行全部水平居中；直装同一份 APK 表现一致。
+
+### K.5 工具栏标题与副标题
+
+- 现象：桥接标题比直装低 16px、墨迹矮 5px，副标题小一号（330×37 vs 406×46），两行间距只有 1px（直装 20px）。
+- 根因：`drawToolbarTwoLines` 的标题字号取 `node.textSize`、副标题按 `titleSize * 0.65` 推成 13sp（直装实际 16sp），两行按"整体居中 + 固定间距"排布。
+- 改动：`app/src/main/java/com/dexvm/host/scene/SceneCanvasRenderer.java:358` 起，标题 20sp、副标题 16sp，按墨迹中心定位（标题 `0.330 × 栏高`、副标题 `0.762 × 栏高`，`:380-381`）。
+- 验证：标题 `(221,31)-(605,88)` 对直装 `(220,31)-(608,88)`，副标题 `(220,108)-(625,153)` 与直装完全重合。
+
+### K.6 导航（汉堡）与溢出（⋮）图标
+
+- 两者都由宿主 `dispatchDraw` 自绘，此前按手调比例出图，与直装差距明显。
+- 汉堡：改为 AOSP `MaterialToolbar` 口径（栏高 56dp、图标 24dp、起始内距 16dp）叠加直装实测墨迹占比 → 墨迹由 36×25 / 左缘 74px 修正为 **54×42 / 左缘 57px**，与直装逐像素一致（`GuestSceneView.java:536`）。
+- 溢出：点直径 9.4→**12**、行距 9.9→**18**、中心距右缘 16→**66.5px**、颜色墨绿→**#666666**（直装实测主题 `colorControlNormal` 灰），墨迹盒 `(1008,60)-(1018,107)` 对直装 `(1008,60)-(1019,107)`（`GuestSceneView.java:567`）。
+- 已知限制：场景帧不携带图标 tint，溢出图标的灰色取同一 APK 直装实测常量；更换应用（主题 `colorControlNormal` 不同）需把 tint 一并进帧。
+
+### K.7 未解决
+
+- ~~**Button 的 allCaps**~~ **已修复（2026-12-14）**：曾在 `SceneCanvasRenderer.drawNode` 对 `Button` 节点加探针无任何输出，据此定位到字形来自 guest 录制的绘制命令流。修复落在 guest 侧：`runtime-lib` 的 `TextView` 新增 allCaps 变换（`mText` 存变换后文本，测量/导出/录制同源，`getText()` 仍返回原文）、`Button` 构造默认 `true`、inflate 支持 `android:textAllCaps`。验证：桥接按钮文字包围盒 `(367,431)-(713,460)` 对直装 `(366,431)-(712,460)`，弹窗 `DISMISS` 两侧一致。细节见合规清单 §10.3。
+- ~~**宿主动画掉帧**~~ **已核实为采集侧现象（2026-12-14）**：录屏里抽屉动画的显示帧间隔约 33ms，但宿主侧埋点显示帧生产并未掉帧——`GuestSceneView.setScene` 平均 6–7ms（解码 ~0ms、`syncHostViews`+`rebuildSurfaceViews` 6–7ms），`dispatchDraw` 相邻调用间隔最小 **16ms**（即 60Hz），整个交互窗口内没有出现过 >12ms 的慢帧。结合 guest 帧循环节拍 16–17ms，可以判定 33ms 的观感来自 `screenrecord` 采集/合帧节奏，不是宿主帧生产缺陷。埋点验证后已全部删除。
+- 文本度量仍有 1–2px 级的字宽差（如弹窗正文比直装早断一个汉字），属 guest `Paint.measureText` 与宿主 `StaticLayout` 的亚像素口径差，未找到可靠修正口径。
+
+### K.8 证据文件（`build/`）
+
+- 同页对比：`cmpB.png` / `cmpB2..5.png`（桥接）、`cmpD.png`（直装）、`final-bridge.png`。
+- 图标：`hamb-direct.png`、`hamb-bridge3.png`、`dots-bridge3-zoom.png`、`dots-direct-zoom.png`。
+- 动画帧测量：`bm2.csv`（桥接）、`dm.csv`（直装）。
+
+## 附录 L 实施记录：内容滚动后宿主视图与画布带错位（已修复）
+
+### L.1 现象
+
+组件实验室页下滑后：交替行的标题被相邻行的不透明底色压住、区块标题缺失；同时越出内容视口的行整块画到工具栏与副标题区之上。未滚动时完全正常。
+
+### L.2 根因
+
+- 宿主的滚动是**纯本地**的：拖动与惯性只改 `sceneScrollY` 并 `invalidateBands`，不向 guest 要新帧；guest 侧界面没变也就不会再送帧。
+- 宿主物化控件（`hostViewRoots` / `surfaceViews`）的坐标只在收到新帧的 `syncHostViews` 里写入，于是滚动后**画布带按新的 `sceneScrollY` 重绘、宿主文本仍停在上一帧坐标**，两者纵坐标相差一个滚动增量。双标记实测（画布带洋红线框 + 行标题红底盒）显示同一屏内行标题盒比它所属行容器高出约 55px，邻行的行底色因此盖住标题。
+- 同源第二个缺陷：宿主控件此前只按祖先边界裁剪，从不按内容视口裁剪，越出视口上沿的行仍整块绘制，直接压在工具栏上。
+
+### L.3 改动（`GuestSceneView.java`）
+
+- 新增 `refreshScrollBoundHostViews()`：在 `syncHostViews` 末尾登记内容 ScrollView 子树内、且直接挂在场景根上的宿主视图与表面代理（记录视图与节点 id）。
+- 新增 `shiftScrollBoundHostViews(delta)`：拖动与惯性两条滚动路径在更新 `sceneScrollY` 后按差值平移这些视图的 Y，并重新下发裁剪；嵌套在宿主控件内的子视图随父级一起移动。
+- 新增 `applyContentScrollClip(view, nodeId)`：用 `contentScrollClipFor(node)` 换算成本地 `clipBounds` 下发，并与 `positionProxy` 已下发的本地祖先裁剪取交集；抽屉打开态直接返回，仍由 `syncHostViews` 按抽屉右边缘裁剪，两处不互相覆盖。
+
+### L.4 实测（MuMu 127.0.0.1:16384）
+
+- 滚动约 770px：行 4/5 的标题、副标题与行底色逐行对齐；ViewPager2 标题、`Fragment 页面一`、`由 FragmentStateAdapter 创建`、`Page 1 of 3`、上下页按钮、进度条、芯片行全部正常；工具栏区域不再有任何内容叠压（`build/c2.png`）。
+- 滚回顶部：5 行完整、无回归（`build/t1.png`）。
+- Lists & grids（`build/p_lists.png`）、Dialogs & feedback（`build/p_dlg.png`）、抽屉打开态（`build/t2.png`）均无回归；运行期无 `AndroidRuntime`。
+
+### L.5 已否证并撤回的做法
+
+- **滚动时调 `positionProxy` 全量重定位**：实测滚动量异常变大、ViewPager2 以下内容整片空白（`build/fix1.png`），已整段撤回并删除该方法。
+- **在绝对坐标里把视口裁剪与 `ancestorClipFor` 求交**：把 ViewPager2 内的页面文字裁没（`build/c1.png`），改为与视图已有的本地 `clipBounds` 求交后恢复。
+
+### L.6 CJK 行高：行底色与文字残留的 5px/行累积偏差（已修复）
+
+- 实测对比（同一页、未滚动）：直装行距 **146px**（15sp 中文标题行 66px + 11sp 副标题行 44px + 上下内距 18×2），桥接侧 **141px**；行内标题墨迹距行顶直装 +35、桥接 +35，副标题直装 +101、桥接 +96。
+- 根因：`runtime-lib` 的 `TextView.onMeasure` 用 `lineHeight = max(ceil(size*1.2), fmi.bottom - fmi.top)`，而 `fmi` 来自宿主字体度量桥，只给主字体（拉丁，约 1.333em）的度量。直装里中文行走 Noto Sans CJK fallback 行框（约 1.4667em），于是每个中文行少 5px@15sp，两行即累积 10px（即残留的 6–11px）。
+- 改动：`TextView.onMeasure` 增加 `containsCjk(text)` 判定，中文行按 `CJK_LINE_HEIGHT_EM = 1.4667f` 参与 `lineHeight` 取大。
+- 实测（修正后）：行距 **146px**、标题墨迹 +35、副标题 +102，与直装 146 / +35 / +101 一致（副标题 1px 属亚像素取整）。
+
+### L.7 视口裁剪基准必须是本地坐标（两次回归的修正）
+
+- 第一次回归：裁剪用 `view.getClipBounds()` 当基准再求交，那是上一轮的收窄结果，**反复滚动单调收缩到空**——滚动几次后组件实验室内容整块消失。改为每帧重算的固定基准。
+- 第二次回归：基准存的是**绝对坐标**，而祖先随内容一起滚动，滚动量大时基准与视口不再相交，**快速滑动后内容整块消失**。改为存**视图本地坐标**（`localBaseClipOf`）：祖先与视图同步滚动，本地裁剪在滚动过程中恒定。
+- 实测：连续 4 次常规滚动（`build/k1..k4.png`）、3 次快速惯性滑动（`build/f1..f3.png`）内容均正常，无空白；滚回顶部行距仍为 146px（`build/top2.png`）。
+
+### L.8 快滑到底"内容消失"：适配器容器未物化（已修复）
+
+- 现象：快速滑到底（`sceneScrollY` 达到上限 3250）后，SDK 控件段以下整块空白；直装同位置仍有 Stack A/B/C、Group 1、Child 1.1/1.2、Group 2 等内容（`build/direct-bottom.png`）。
+- 根因：`runtime-lib` 的 `android.widget.StackView`、`android.widget.ExpandableListView` 只是空壳 `FrameLayout`，`setAdapter` 只存字段、从不物化适配器行。两控件在布局里分别是 64dp / 260dp 固定高，于是页尾留下两块空卡片，滚到该处就表现为"内容没了"。
+- 改动（对齐 `ListView` 的既有口径）：`StackView.setAdapter` 逐条 `getView` 生成子视图并叠放，`setDisplayedChild` 把选中项 `bringToFront`；`ExpandableListView.setAdapter` 生成组行 + 已展开组的子行，`expandGroup`/`collapseGroup` 维护展开集合并重建行，`onMeasure`/`onLayout` 按 `ListView` 的同款口径纵向堆叠。
+- 实测：快滑 5 次到底显示 ViewFlipper、TextSwitcher、Stack 子项、Group 1 / Child 1.1 / Child 1.2 / Group 2（`build/bottom-final.png`），不再空白；滚回顶部无回归（`build/top-final.png`）；无 `FATAL EXCEPTION`。
+- 未对齐项：直装里 Stack 三个子项呈并排三行文字（AOSP 叠放位移），桥接侧目前只显示最上层一项（`Stack B`）；ExpandableListView 行的缩进与分隔线与直装仍有差异。这两处属外观保真，未在本轮修正。
+
+
+
+
+

@@ -36,6 +36,8 @@ final class SceneCanvasBand extends View {
             SceneDecoder.Node node = scene.node(id);
             if (node != null && scene.shouldDrawNode(node)) {
                 android.graphics.Rect clip = scene.contentScrollClipFor(node);
+                // 祖先裁剪（AOSP clipChildren 默认 true）：子项超出父容器不画。
+                android.graphics.Rect ancestorClip = scene.ancestorClipFor(node);
                 // 弹窗打开时，下层节点在卡片范围内要被挖掉：卡片底板画在 onDraw
                 // （子视图之下），不挖洞页面内容就会从弹窗卡片里透出来。
                 android.graphics.RectF hole = scene.dialogHoleFor(node);
@@ -43,9 +45,12 @@ final class SceneCanvasBand extends View {
                 // onDraw（子视图之下），不裁的话页面内容会盖住抽屉。
                 final int drawerEdge = scene.drawerEdgePx();
                 final boolean drawerClips = drawerEdge > 0 && !scene.isInsideDrawer(node);
-                if (clip != null || hole != null || drawerClips) {
+                if (clip != null || hole != null || drawerClips || ancestorClip != null) {
                     int save = canvas.save();
                     if (clip != null) canvas.clipRect(clip);
+                    if (ancestorClip != null && !ancestorClip.isEmpty()) {
+                        canvas.clipRect(ancestorClip);
+                    }
                     if (drawerClips) {
                         canvas.clipRect(drawerEdge, 0, getWidth(), getHeight());
                     }

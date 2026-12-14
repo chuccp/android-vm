@@ -15,21 +15,36 @@ public class Button extends TextView {
     public Button(Context context) {
         super(context);
         applyDefaultButtonMetrics();
+        applyDefaultButtonAllCaps();
     }
 
     public Button(Context context, AttributeSet attrs) {
         super(context, attrs);
         applyDefaultButtonMetrics();
+        applyDefaultButtonAllCaps();
     }
 
     public Button(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
         applyDefaultButtonMetrics();
+        applyDefaultButtonAllCaps();
     }
 
     public Button(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
         applyDefaultButtonMetrics();
+        applyDefaultButtonAllCaps();
+    }
+
+    /**
+     * AOSP api21+ 的 Material buttonStyle 默认 {@code textAllCaps=true}。
+     *
+     * <p>XML 里没有写 android:textAllCaps，直装靠主题默认值把按钮文字显示成
+     * "SHOW VM DIALOG"；lib 侧此前没有这个默认值，桥接下按钮停在 "Show VM dialog"。
+     * XML 显式写 android:textAllCaps="false" 时，inflate 会在构造之后覆盖这里。
+     */
+    private void applyDefaultButtonAllCaps() {
+        setAllCaps(true);
     }
 
     /** AOSP Widget.Material.Button 的最小尺寸口径（88dp x 48dp）。 */

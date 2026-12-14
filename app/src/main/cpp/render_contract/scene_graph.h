@@ -134,6 +134,9 @@ struct SceneNode {
   bool has_nav_icon = false;
   // Toolbar 有菜单项：宿主在右侧画溢出（⋮）图标。
   bool has_menu = false;
+  // 溢出图标着色 ARGB（kPropIconTint ← guest Toolbar.mOverflowIconTint）。
+  // 0 表示帧里没带，宿主按 Material 浅色主题的等价值兜底。
+  uint32_t icon_tint = 0;
   // 视图内距（left/top/right/bottom）：宿主张贴到控件 padding，缺了文字会贴边。
   int32_t padding[4] = {0, 0, 0, 0};
   std::string text;

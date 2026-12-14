@@ -1376,6 +1376,19 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             SetViewTextStyle(ctx.state, view, style);
             dexvm::runtime::SyncHostTextStyle(view, style);
           }
+        } else if (name == "textAllCaps") {
+          // android:textAllCaps：由反射的 setAllCaps(boolean) 施加到 guest 视图上
+          // （放置期在 Text 之后，故会覆盖 Button 的默认 true）。
+          int32_t allCaps = ResolveIntValue(ctx, attr, 0) != 0 ? 1 : 0;
+          Value args[1];
+          args[0].i = allCaps;
+          dexvm::runtime::VirtualCallPolicy policy;
+          policy.throw_on_null = false;
+          policy.missing_method =
+              dexvm::runtime::VirtualCallFailure::kReturnFalse;
+          dexvm::runtime::InvokeVirtualByName(
+              ctx.state, view, "setAllCaps", {"Z"}, "V", args, 1, nullptr,
+              policy);
         } else if (name == "fontFamily") {
           std::string family;
           if (ResolveStringValue(ctx, attr, &family)) SetViewFontFamily(ctx.state, view, family);

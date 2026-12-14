@@ -143,6 +143,10 @@ enum PropKey : uint16_t {
   kPropTextClockTimeZone = 80,
   kPropTextClockFormat24 = 81,
   kPropTextClockFormat12 = 82,
+  // 注意：属性 id 必须与同枚举内其它项唯一。此前误用 84，与 kPropViewInputType
+  // 撞号，FindProp 读到的是 inputType（Toolbar 上恒为 0），tint 因此从未生效。
+  kPropIconTint = 94,          // kInt     — Toolbar 溢出图标着色 ARGB（guest 侧
+                               //            解析出的 ?attr/colorControlNormal 等价色）
   kPropDisplayedChild = 83,
   kPropViewInputType = 84,      // kInt — TextView.mInputType（IME 代理）
   kPropCheckable = 85,          // kBool — CompoundButton/CheckedTextView

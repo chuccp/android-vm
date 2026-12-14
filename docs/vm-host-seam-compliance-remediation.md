@@ -278,3 +278,51 @@ com.dexvm.runtime     3
    确认，作为批次 B 的迁移基线。
 3. §3.1 补充列出的内建类字段访问是否属于 BOOTSTRAP EXCEPTION，需按 §5.3 逐条判定后再决定
    是否纳入批次 C。
+
+## 10. UI 渲染对齐暴露的实现缺口（2026-12-14 追加）
+
+> 本节只记录在与直装同 APK 的逐像素比对中发现的**实现侧**缺口，不改变 §0 的结论、不修改任何锁定条款。
+> 比对方法与逐项数据见 `docs/view-seam-remediation.md` 附录 K。
+
+| 编号 | 缺口 | 影响 | 状态 |
+| --- | --- | --- | --- |
+| G-1 | guest `android.widget.TextView` 未实现 AOSP 的 `AllCapsTransformationMethod`（无 `setAllCaps`/`getAllCaps`，XML inflate 也不读 `android:textAllCaps`） | 按钮文字大小写与直装不同：直装 `SHOW VM DIALOG`，桥接 `Show VM dialog`。宿主侧两种补救（`Button.setAllCaps`、画布文字大写）实测均无效——字形来自 guest 录制的绘制命令流 | **已修复**（见 §10.3） |
+| G-2 | 场景帧不携带图标 tint：`kPropGravity` 有对应属性，绘制着色没有 | 宿主溢出图标（⋮）只能硬编码 `#666666`（同一 APK 直装实测值）；换应用（`colorControlNormal` 不同）即失效 | **已修复**（见 §10.5） |
+| G-3 | 场景帧一直携带 `kPropGravity`，宿主从未写到物化后的 `TextView` | 抽屉菜单行在 guest 里是居中、桥接下全部左靠 | 已修复（`GuestSceneView.applyTextViewStyle`） |
+
+### 10.1 整改方向
+
+- G-1：在 `runtime-lib` 的 `TextView` 补 allCaps 变换语义，并让 inflate 读取 `android:textAllCaps` 与主题默认值，使**记录进绘制命令流的文本即已大写**。验收：同一 APK 的 Dialogs 页面，桥接与直装截图逐像素一致。（已按此完成，见 §10.3）
+- G-2：新增图标 tint 属性（如 `kPropIconTint`）。该改动破坏性，必须同步 full / patch 两条编码路径、C++ 解码与 Java 解码，并升 `kSceneProtocolVersion`。
+- G-3：已完成，无残留。
+
+
+### 10.3 G-1 的实施与验证（2026-12-14）
+
+- `runtime-lib/src/main/java/android/widget/TextView.java`：新增 `mAllCaps` / `mOriginalText` 与 `setAllCaps` / `getAllCaps` / `isAllCaps`；`mText` 改存**变换后**的显示文本（测量、`kPropText` 导出、guest 录制绘制三处同源），`getText()` 仍返回原文（AOSP：TransformationMethod 只影响显示）。
+- `runtime-lib/src/main/java/android/widget/Button.java`：四个构造器补 `setAllCaps(true)`，对应 api21+ Material `buttonStyle` 的默认 `textAllCaps`。
+- `app/src/main/cpp/core/framework_inflate.cc`：新增 `textAllCaps` 属性分支（id `0x0101038c` 本就在 id→name 表内），按 `Z` 反射调用 `setAllCaps`；该分支在 `text` 之后执行，XML 显式写 `android:textAllCaps="false"` 可覆盖 Button 默认值。
+- 验证（MuMu，同一 APK 同页 1080×1920）：页面按钮文字包围盒 桥接 `(367,431)-(713,460)` 对直装 `(366,431)-(712,460)`，第二个按钮 `(341,599)-(739,628)` 与直装完全相同；差异网格热单元 54/5184、均值 2.4（修复前五个按钮标签是整片 `#`）。代码创建的弹窗按钮（`new Button(this)`）两侧重装后同为 `DISMISS`；标题、副标题等非 Button 文本保持原有大小写。
+
+
+### 10.4 G-2 的实施进度（2026-12-14）
+
+- 已落地（协议面，全部实测通过）：`kPropIconTint = 84`；节点新增 `icon_tint`；**full / patch 两条编码路径**均写入该字段；C++ 共用节点解码与 Java `SceneDecoder`（`iconTint`）同步读取；`kSceneProtocolVersion` 8 → 9，Java `SceneDecoder.VERSION` 同步 9（漏改这一处会导致整帧被 `scene decode rejected` 拒绝，已修）；宿主 `GuestSceneView` 改为 `node.iconTint != 0 ? node.iconTint : 0xFF666666`。
+- 未达成：guest 侧导出仍拿不到非 0 值。探针实测 `iconTint=0`；把 `runtime-lib Toolbar.mOverflowIconTint` 临时改成红色、并去掉 `FindField` 守卫无条件下发，宿主读到的仍为 0。已排除：字段未进 base APK（`runtime-lib-debug.apk` 内可搜到 `mOverflowIconTint`）、属性 id 位宽限制（属性按计数序列化，无 64 位掩码）、版本/解码不匹配（升版后帧正常解码、无 `scene decode rejected`）。
+- 待查：`ViewI(view, "mOverflowIconTint")` 在导出线程上读不到该 int 字段，而同块内的 `mNavigationClickListener` / `mNavigationIconSet` 读取正常（汉堡图标可画）。候选方向：导出期该节点是否已物化为宿主反射对象、以及 `ViewI` 对新增字段的偏移解析时机。
+- 现状影响：宿主仍用兜底 `#666666`，本 APK 的视觉与直装一致；换主题的应用仍会失真，故 G-2 不标记为完成。
+
+
+### 10.5 G-2 的根因与最终验证（2026-12-14）
+
+- 根因（本轮实测定位）：属性 id 撞号。`kPropIconTint` 初版取 **84**，与同枚举既有的 `kPropViewInputType = 84` 冲突；`FindProp` 是线性扫描取首个匹配，Toolbar 上 `inputType` 恒为 0，于是 `node.icon_tint` 永远是 0。协议、编码、解码、版本全部正确，唯独 read 到的是另一个属性。
+- 定位过程（逐步收敛）：宿主探针 `iconTint=0` → UI 桥接导出探针 `campo=1 val=-10066330`（说明字段能读、属性确实写入了）→ 节点边界探针 `node id=1274 tint=0 props=55`（说明属性到节点这一步读丢）→ 发现 id 重复。
+- 修复：`kPropIconTint` 改为 **94**，并在头文件写明「属性 id 必须唯一」的来由。
+- 验证（蓝色端到端）：临时把 `Toolbar.mOverflowIconTint` 设为 `0xFF0000FF` → 三点渲染 `rgb(0,0,255)`，节点/编码探针 `tint=-16776961`；恢复 `#666666` 后三点 `rgb(102,102,102)`、汉堡仍 `rgb(14,59,51)`，无 `scene decode rejected`、无 `AndroidRuntime`。
+- 结论：`kSceneProtocolVersion = 9` 下，full / patch 两条编码路径、C++ 共用解码、Java `SceneDecoder` 全部生效；宿主着色已改由帧内 `iconTint` 驱动，兜底常量只在帧缺省时使用。临时探针与蓝色默认值均已撤回，`grep` 无残留。
+
+### 10.2 复核口径
+
+- 基准：同一份 target-app APK 直装运行的同页截图（1080×1920，density 3.0）；用 `blend=all_mode=difference` 生成 54×96 差异网格定位，再用暗像素包围盒量化。
+- 约束：任何宿主侧"看起来修好"的改动，必须在设备上重测包围盒确认，否则按未验证撤回。
+

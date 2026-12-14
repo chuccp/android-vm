@@ -280,6 +280,7 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
          a.line_spacing_multiplier == b.line_spacing_multiplier &&
          a.include_font_padding == b.include_font_padding &&
          a.has_nav_icon == b.has_nav_icon && a.has_menu == b.has_menu &&
+         a.icon_tint == b.icon_tint &&
          a.padding[0] == b.padding[0] && a.padding[1] == b.padding[1] &&
          a.padding[2] == b.padding[2] && a.padding[3] == b.padding[3] &&
          a.text_span_resource_id == b.text_span_resource_id && a.text == b.text &&
@@ -415,6 +416,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.background_color = ColorProp(view, kPropBackgroundColor);
     node.background_tint = ColorProp(view, kPropBackgroundTint);
     node.text_gravity = IntProp(view, kPropGravity, 0);
+    node.icon_tint = static_cast<uint32_t>(IntProp(view, kPropIconTint, 0));
     const int32_t max_lines = IntProp(view, kPropMaxLines, 0x7fffffff);
     node.text_max_lines = max_lines > 0 && max_lines != 0x7fffffff ? max_lines : 0;
     const PropValue* ellipsize = FindProp(view, kPropEllipsize);
@@ -770,6 +772,7 @@ std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
     PutI32(&payload, node.progress_max);
     PutF32(&payload, node.rating);
     PutU32(&payload, node.accent_color);
+    PutU32(&payload, node.icon_tint);
   }
   PutU32(&payload, static_cast<uint32_t>(frame.resources.size()));
   for (const render::SceneResource& resource : frame.resources) {
@@ -918,7 +921,8 @@ bool ParseSceneFrame(const uint8_t* data, size_t size,
     }
     if (!in.U8(&node.checked) || !in.U8(&node.num_stars) ||
         !in.I32(&node.progress) || !in.I32(&node.progress_max) ||
-        !in.F32(&node.rating) || !in.U32(&node.accent_color)) {
+        !in.F32(&node.rating) || !in.U32(&node.accent_color) ||
+        !in.U32(&node.icon_tint)) {
       return fail("short scene widget state");
     }
     node.include_font_padding = include_font_padding != 0;
@@ -1195,6 +1199,7 @@ std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
     PutI32(&payload, node.progress_max);
     PutF32(&payload, node.rating);
     PutU32(&payload, node.accent_color);
+    PutU32(&payload, node.icon_tint);
   }
   PutU32(&payload, static_cast<uint32_t>(patch.removed_object_ids.size()));
   for (uint32_t id : patch.removed_object_ids) PutU32(&payload, id);

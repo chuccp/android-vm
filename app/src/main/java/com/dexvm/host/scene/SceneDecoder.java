@@ -11,7 +11,7 @@ import java.util.Map;
 /** Decodes the versioned, class-agnostic Guest scene protocol. */
 public final class SceneDecoder {
     public static final int MAGIC = 0x314e4353; // "SCN1", little endian
-    public static final int VERSION = 8;
+    public static final int VERSION = 9;
     static final int MAX_LAYERS = 32;
     static final int MAX_NODES = 200_000;
     static final int MAX_RESOURCES = 200_000;
@@ -118,6 +118,8 @@ public final class SceneDecoder {
         float rating;
         // guest 主题 colorAccent（0 表示未知，宿主保持默认强调色）。
         int accentColor;
+        /** Toolbar 溢出图标着色 ARGB（0 = 未下发，宿主用兜底色）。 */
+        int iconTint;
         final int[] padding = new int[4];
         int textSpanResourceId;
         String text = "";
@@ -499,6 +501,7 @@ public final class SceneDecoder {
         node.progressMax = in.getInt();
         node.rating = in.getFloat();
         node.accentColor = in.getInt();
+        node.iconTint = in.getInt();
         return node;
     }
 

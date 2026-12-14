@@ -4,7 +4,7 @@
 - 效力：改 LOCKED 项必须先有 §16 修订记录；没有记录时实现 MUST 回到基准形式（§16 末句）。
 - 做法：不分期，一次清完；每项都可复算（§5）。
 - 取证环境：MuMu `127.0.0.1:16384`（Android 15 / x86_64），宿主 `com.dexvm.host`，guest `com.coke.target`。
-- 状态：已落地 R1–R9；C3/C4/C6–C9/C11/C13 待清除；D1–D3 已定；§7 有 1 项待你定。**改动未提交 git。**
+- 状态：已落地 R1–R9；C3/C4/C6–C9/C11/C13 待清除；D1–D3 已定；§7 有 1 项待你定；2026-12-14 渲染对齐引出的 N1–N3 见 §9。**改动未提交 git。**
 
 ## 1. 目标形态
 
@@ -93,6 +93,15 @@ C++ VM backend  句柄表 + JNI；无公开类注册、无字段解析
 ~~~
 
 完成定义：上列数字达标 + §13.1–§13.5 门禁通过 + 设备冷启动 5 轮无 abort + `dump_ui` 与基线一致。
+
+
+## 9. 渲染对齐引出的新增项（2026-12-14）
+
+- 已完成（纯宿主侧实现，未触及锁定项）：把 `kPropGravity` 写到物化 `TextView`、工具栏两行改为 20sp/16sp 并按墨迹中心定位、导航与溢出图标按 AOSP `MaterialToolbar` 口径 + 直装实测墨迹占比重绘、模态手势不再下发原始触摸、`PopupWindow` 按锚点落位。逐项数据见 `docs/view-seam-remediation.md` 附录 K。
+- ~~N1（`runtime-lib`）：`TextView` 补 AOSP allCaps 变换语义~~ **已完成（2026-12-14）**：`TextView` 新增 `setAllCaps/getAllCaps` 与显示文本变换，`Button` 构造默认 `true`，inflate 支持 `android:textAllCaps`；同页截图按钮文字包围盒与直装一致。实施与数据见合规清单 §10.3。
+- ~~N2（协议）：图标 tint 进场景帧~~ **已完成（2026-12-14）**：`kPropIconTint`（id 94，注意与 `kPropViewInputType` 的 84 撞号事故）+ 节点 `icon_tint`，full/patch 两条编码、C++ 与 Java 解码同步，`kSceneProtocolVersion` 8→9、Java `VERSION` 同步；宿主改由帧内值驱动。数据见合规清单 §10.5。
+- ~~N3（宿主呈现）：抽屉开合掉帧~~ **已核实为非缺陷（2026-12-14）**：宿主埋点实测 `setScene` 平均 6–7ms（解码 ~0、同步 6–7），`dispatchDraw` 间隔最小 16ms（60Hz），无 >12ms 慢帧；guest 帧循环 16–17ms。录屏中的 33ms 间隔属采集侧节奏，宿主帧生产正常。
+
 
 ## 6. 已定决策
 

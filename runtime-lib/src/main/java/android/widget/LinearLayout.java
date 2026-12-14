@@ -265,8 +265,35 @@ public class LinearLayout extends ViewGroup {
         final boolean vertical = mOrientation == VERTICAL;
         final int padLeft = getPaddingLeft();
         final int padTop = getPaddingTop();
+        final int contentW = Math.max(0, (right - left) - padLeft - getPaddingRight());
+        final int contentH = Math.max(0, (bottom - top) - padTop - getPaddingBottom());
+        // 容器 gravity：主轴整体偏移，交叉轴逐子对齐（AOSP LinearLayout 口径）。
+        // 此前只存 mGravity 从不使用，gravity="center" 的卡片里子项仍从 padding
+        // 左上角排：实测组件实验室两张 88dp 卡片标题比直装偏上 45px 且左对齐。
+        final int hGrav = mGravity < 0 ? 0 : (mGravity & 0x07);
+        final int vGrav = mGravity < 0 ? 0 : ((mGravity >> 4) & 0x07);
+        int usedMain = 0;
+        for (int i = 0; i < getChildCount(); i++) {
+            View child = getChildAt(i);
+            if (child == null || child.getVisibility() == GONE) continue;
+            int ml = 0, mt = 0, mr = 0, mb = 0;
+            ViewGroup.LayoutParams raw = child.getLayoutParams();
+            if (raw instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) raw;
+                ml = mlp.leftMargin; mt = mlp.topMargin;
+                mr = mlp.rightMargin; mb = mlp.bottomMargin;
+            }
+            usedMain += vertical
+                    ? child.getMeasuredHeight() + mt + mb
+                    : child.getMeasuredWidth() + ml + mr;
+        }
+        final int mainSlack = Math.max(0,
+                (vertical ? contentH : contentW) - usedMain);
+        final int mainOffset = Math.round(mainSlack * gravityFactor(vertical ? vGrav : hGrav));
+        final int crossGrav = vertical ? hGrav : vGrav;
         int cursorX = padLeft;
         int cursorY = padTop;
+        if (vertical) cursorY += mainOffset; else cursorX += mainOffset;
         for (int i = 0; i < getChildCount(); i++) {
             View child = getChildAt(i);
             if (child == null || child.getVisibility() == GONE) continue;
@@ -282,16 +309,27 @@ public class LinearLayout extends ViewGroup {
                 mb = mlp.bottomMargin;
             }
             if (vertical) {
-                final int childLeft = cursorX + ml;
+                final int crossSlack = Math.max(0, contentW - (childWidth + ml + mr));
+                final int childLeft = cursorX + ml
+                        + Math.round(crossSlack * gravityFactor(crossGrav));
                 final int childTop = cursorY + mt;
                 child.layout(childLeft, childTop, childLeft + childWidth, childTop + childHeight);
                 cursorY = childTop + childHeight + mb;
             } else {
+                final int crossSlack = Math.max(0, contentH - (childHeight + mt + mb));
                 final int childLeft = cursorX + ml;
-                final int childTop = cursorY + mt;
+                final int childTop = cursorY + mt
+                        + Math.round(crossSlack * gravityFactor(crossGrav));
                 child.layout(childLeft, childTop, childLeft + childWidth, childTop + childHeight);
                 cursorX = childLeft + childWidth + mr;
             }
         }
+    }
+
+    /** gravity 换算成 0..1 的偏移比例（center=0.5、right/bottom=1）。 */
+    private static float gravityFactor(int gravity) {
+        if (gravity == 1) return 0.5f;   // CENTER_HORIZONTAL / CENTER_VERTICAL
+        if (gravity == 5) return 1f;     // RIGHT / BOTTOM
+        return 0f;
     }
 }

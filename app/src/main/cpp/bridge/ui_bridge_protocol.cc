@@ -1606,6 +1606,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           add(kPropNavClick,
               PropValue::Bool(ViewRef(view, "mNavigationClickListener") != nullptr));
           add(kPropNavIcon, PropValue::Bool(ViewI(view, "mNavigationIconSet") != 0));
+          // 溢出图标着色：此前宿主把 #666666 写死在绘制代码里，换主题即失效。
+          if (FindField(view->klass, "mOverflowIconTint") != nullptr) {
+            add(kPropIconTint, PropValue::Int(ViewI(view, "mOverflowIconTint")));
+          }
         }
         if (VObject* menu = reinterpret_cast<VObject*>(ViewRef(view, "mMenu"))) {
           VArray* titles = reinterpret_cast<VArray*>(ViewRef(menu, "mTitleArray"));

@@ -14,7 +14,18 @@ import android.view.View;
  */
 public class TextView extends View {
 
+    /**
+     * 绘制/测量/导出用的文本（已应用 allCaps 变换）。
+     *
+     * <p>场景帧的 kPropText 与 guest 录制的绘制命令流都读这一份，所以变换必须
+     * 落在 mText 上才生效；{@link #getText()} 仍返回调用方传入的原文（AOSP 语义：
+     * TransformationMethod 只影响显示，不改 getText 结果）。
+     */
     private CharSequence mText = "";
+    /** 调用方传入的原文（未经 allCaps 变换）。 */
+    private CharSequence mOriginalText = "";
+    /** AOSP TextView 的 textAllCaps 标志（api21+ Material 按钮默认 true）。 */
+    private boolean mAllCaps;
     private float mTextSize = 42.0f;
     private int mTextColor = 0xFF000000;
     private int mGravity = 0;
@@ -49,6 +60,30 @@ public class TextView extends View {
      * 而父容器给的是剩余空间，wrap_content 文本就塌成 0 高（实证：场景节点
      * bounds=0,0,1080,0，整屏空白）。
      */
+    /** 中文/日韩 fallback 字体的行框高度（em）：Noto Sans CJK 直装实测 66px@45px。 */
+    private static final float CJK_LINE_HEIGHT_EM = 1.4667f;
+
+    /**
+     * 文本是否含 CJK 字符。
+     *
+     * <p>这些字符在直装里由 fallback 字体渲染，行框比拉丁字体高，直接影响
+     * wrap_content 文本的高度与整段布局。
+     */
+    private static boolean containsCjk(String text) {
+        if (text == null) return false;
+        for (int i = 0; i < text.length(); i++) {
+            final char c = text.charAt(i);
+            if (c < 0x2E80) continue;
+            if (c <= 0x9FFF
+                    || (c >= 0xAC00 && c <= 0xD7AF)
+                    || (c >= 0xF900 && c <= 0xFAFF)
+                    || (c >= 0xFF00 && c <= 0xFFEF)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         final int widthMode = MeasureSpec.getMode(widthMeasureSpec);
@@ -125,8 +160,16 @@ public class TextView extends View {
         final int fontMetricsHeight = mIncludeFontPadding
                 ? fmi.bottom - fmi.top
                 : fmi.descent - fmi.ascent;
-        final int lineHeight = Math.max((int) Math.ceil(mTextSize * 1.2f),
-                fontMetricsHeight);
+        // Minikin 行框按行内实际用到的字体取：中文走 Noto Sans CJK fallback，
+        // 行框约 1.4667 em，比拉丁字体(约 1.333 em)高约 10%。宿主字体度量桥只
+        // 给主字体（拉丁）的 fmi，于是中文行每行少 5px@15sp：直装行高 66、
+        // 桥接 61，行距 146 vs 141，两行即累积 10px（组件实验室行底色与文字
+        // 相对直装逐行错开 6–11px）。
+        final int fallbackMetricsHeight = containsCjk(text)
+                ? (int) Math.ceil(mTextSize * CJK_LINE_HEIGHT_EM) : 0;
+        final int lineHeight = Math.max(
+                Math.max((int) Math.ceil(mTextSize * 1.2f), fontMetricsHeight),
+                fallbackMetricsHeight);
         final int desiredWidth = longestLine + getPaddingLeft() + getPaddingRight();
         final int desiredHeight = lines * lineHeight + getPaddingTop() + getPaddingBottom();
 
@@ -212,11 +255,41 @@ public class TextView extends View {
      * header 比直装矮 74px、副标题被切。任何"测量后才设文本"的组件都受影响。
      */
     public void setText(CharSequence text) {
-        final CharSequence previous = mText;
-        mText = text == null ? "" : text;
-        dispatchTextChanged(previous, mText);
+        final CharSequence previous = mOriginalText;
+        mOriginalText = text == null ? "" : text;
+        mText = transformed(mOriginalText);
+        dispatchTextChanged(previous, mOriginalText);
         requestLayout();
         invalidate();
+    }
+
+    /**
+     * AOSP 同形：设置是否把文本显示为大写（textAllCaps）。
+     *
+     * <p>此前 lib 完全没有这个能力：同一份布局直装显示 "SHOW VM DIALOG"、
+     * 桥接显示 "Show VM dialog"。变换作用在 {@link #mText} 上，测量宽度、
+     * kPropText 导出与 guest 录制的绘制命令流因此一起变化。
+     */
+    public void setAllCaps(boolean allCaps) {
+        if (mAllCaps == allCaps) return;
+        mAllCaps = allCaps;
+        mText = transformed(mOriginalText);
+        requestLayout();
+        invalidate();
+    }
+
+    public boolean getAllCaps() {
+        return mAllCaps;
+    }
+
+    public boolean isAllCaps() {
+        return mAllCaps;
+    }
+
+    private CharSequence transformed(CharSequence source) {
+        if (source == null) return "";
+        if (!mAllCaps) return source;
+        return source.toString().toUpperCase(java.util.Locale.getDefault());
     }
 
     /**
@@ -240,8 +313,9 @@ public class TextView extends View {
         setText(resolved);
     }
 
+    /** AOSP 同形：返回调用方设置的原文，不受 allCaps 变换影响。 */
     public CharSequence getText() {
-        return mText;
+        return mOriginalText;
     }
 
     /** AOSP 同形：单参重载按 SP 解释（代码里 setTextSize(15) 即 15sp）。 */
