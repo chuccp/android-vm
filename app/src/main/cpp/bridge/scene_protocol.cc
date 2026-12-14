@@ -614,9 +614,10 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     SceneNode node;
     node.object_id = view.handle.object_id;
     node.class_name = view.class_name;
-    // object_id is stable for the lifetime of a Guest bridge object. A new
-    // generation is assigned by the bridge when an identity is recycled.
-    node.node_generation = 1;
+    // StableViewId normally never recycles IDs; the snapshot walker still
+    // bumps the generation if an address-hash/collision path reuses an id for
+    // a different view, so (object_id, generation) remains a unique binding key.
+    node.node_generation = view.node_generation;
     node.parent_id = view.parent_id;
     node.child_index = view.child_index;
     node.guest_view_id = view.guest_view_id;

@@ -1204,7 +1204,9 @@ Value I_ResolveService(
 // PackageManager.getPackageInfo 时命中 NPE "getPackageInfo: no info"，整条
 // runDeviceDirectLine 因此中断并回落到兜底首帧树——界面与直装不一致的直接原因。
 // exam 态的 g_exam 只在考卷生命周期内有效，app 直跑时为空，需要在 app 态按
-// guest 进程名现造一份身份单例（按 linker 与包名缓存，进程切换时自动重建）。
+// guest 进程名现造一份身份单例。缓存对象属于当前 Heap：宿主每次打开 App 前
+// 调用 ResetAppModeDeviceContext 推进 epoch，避免同址 Heap 复用后留下悬挂
+// VObject*（曾导致 getPackageInfo 返回 outside-heap，直跑线回落到兜底页）。
 
 VObject* AppModePackageName(VMState& state) {
   if (state.linker == nullptr) return nullptr;

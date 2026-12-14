@@ -192,6 +192,10 @@ constexpr uint32_t kNoObject = 0xFFFFFFFFu;
 
 struct ViewNode {
   HostHandle handle;
+  // Host binding generation. Normally 1 because StableViewId uses monotonic
+  // Heap identities; the snapshot walker bumps it if an object_id is reused
+  // for a different view (address-hash/collision fallback).
+  uint32_t node_generation = 1;
   int32_t guest_view_id = -1; // guest mId（-1 = NO_ID）
   std::string class_name;     // "TextView" / "LinearLayout" / "ViewGroup" / "ImageView" / "View"
   uint32_t parent_id = kNoObject; // kNoObject = 根

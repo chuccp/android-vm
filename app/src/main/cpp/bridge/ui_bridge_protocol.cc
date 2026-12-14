@@ -1197,6 +1197,22 @@ uint32_t StableViewId(dexvm::mem::Heap* heap, dexvm::runtime::VObject* view) {
   if (id == 0u || id == 0xFFFFFFFFu) id ^= 0xa5a5a5a5u;
   return id;
 }
+
+uint32_t NextGuestNodeGeneration(dexvm::runtime::VMState& state,
+                                 uint32_t object_id,
+                                 dexvm::runtime::VObject* view) {
+  auto& table = state.guest.object_generations;
+  auto existing = table.find(object_id);
+  if (existing == table.end()) {
+    table.emplace(object_id, std::make_pair(view, 1u));
+    return 1u;
+  }
+  if (existing->second.first == view) return existing->second.second;
+  uint32_t next = existing->second.second + 1u;
+  if (next == 0u) next = 2u;
+  existing->second = std::make_pair(view, next);
+  return next;
+}
 }  // namespace
 
 uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
@@ -1229,6 +1245,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         used_ids.emplace(object_id, view);
         nd.handle.object_id = object_id;
+        nd.node_generation = NextGuestNodeGeneration(state, object_id, view);
         nd.parent_id = parent_id;
         nd.child_index = child_index;
         nd.guest_view_id = ViewI(view, "mId");

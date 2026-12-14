@@ -1125,10 +1125,10 @@ std::string HostPendingException(JNIEnv* env, const char* context) {
   return text;
 }
 
-// 宿主调用统一跑在一条常驻的 ART 认可线程上（粘性 worker + 任务队列）：
-// 该线程启动时 AttachCurrentThread，之后所有 HostXxx 调用都在这里执行。
-// 这样 JNI transition frame 与 pthread 栈界两条约束都成立，且不必为每次调用
-// 新建/销毁一条 16MB 栈线程。
+// 宿主类解析使用的常驻 ART worker 池（粘性 worker + 任务队列）：worker 启动时
+// AttachCurrentThread，类加载的 JNI transition frame 与 pthread 栈界约束成立，
+// 不必为每次调用新建/销毁一条 16MB 栈线程。当前只有类解析进入此队列；普通宿主
+// 桥接调用在调用线程就地执行（RunOnHostThread）。
 struct HostThreadTask {
   std::function<bool()> fn;
   bool done = false;
@@ -1140,11 +1140,9 @@ struct HostThreadTask {
 std::mutex g_host_ui_mutex;
 std::condition_variable g_host_ui_cv;
 std::deque<std::shared_ptr<HostThreadTask>> g_host_ui_queue;
-// 多 worker：阻塞型宿主调用（ServerSocket.accept / read / sleep 等）会长期占住
-// 一条线程；单 worker 时它会把后面积压的调用全部饿死（实测 onCreate 被拖住、
-// 其余调用报 host reflection timeout）。这里用固定大小池，阻塞调用只占一条。
+// 固定大小池；当前类解析调用由进程级护栏串行化。保留多个 worker 以便后续把
+// 阻塞型宿主调用移入队列时，单个阻塞调用不会饿死其他调用。
 constexpr int kHostUiWorkers = 4;
-int g_host_ui_started = 0;
 thread_local bool t_on_host_ui_thread = false;
 
 void HostUiThreadMain() {
@@ -1181,23 +1179,14 @@ void HostUiThreadMain() {
   if (attached && vm != nullptr) vm->functions->DetachCurrentThread(vm);
 }
 
-// AOSP 语义：类解析/反射发生在调用线程上，不另开线程投递。
-// 曾用 pthread 另起 16MB 栈线程执行宿主 JNI（绕 CheckJNI 的 transition frame
-// 校验），结果是：describe → 宿主流加载类 → 回调 VMClassLoader → 再次 describe，
-// 且每次投递都在新线程上下文里，线程局部护栏失效，最终同址数百帧栈溢出。
-// 现在统一在当前线程执行；当前线程是 guest fiber 栈时由 HostJavaEnv::Open()
-// 的 stack-bounds 护栏判定失败并回落 VM 默认语义。
-// 宿主调用统一投递到独立 attach 线程执行：guest carrier 线程正处在 guest 的
-// JNI transition frame（且可能跑在 VM 自己 mmap 的 fiber 栈）上，直接在该线程
-// 调宿主 JNI 会被 CheckJNI 判成 "invalid JNI transition frame reference"，或
-// 因 fiber 栈不在 ART 的 pthread 栈界内而 attach 失败（host JavaVM unavailable）。
-// 独立线程用 16MB 栈 + pthread 上下文，ART attach 与帧校验都成立。
+// 普通宿主桥接/反射调用仍在当前线程执行（性能取向）：逐调用跨线程等待会显著
+// 拖慢 onCreate，阻塞型宿主调用也容易占住 worker。类加载是例外，见下方
+// RunOnHostClassThread：guest carrier/fiber 正处在 guest JNI transition frame 内，
+// 直接在该线程让 ART 加载类会被 CheckJNI 判成 "invalid JNI transition frame
+// reference"，或因 fiber 栈不在 ART 的 pthread 栈界内而 attach 失败。
 bool RunOnHostThread(std::function<bool()> fn) {
-  // 性能取向：借用方法的宿主反射调用不再逐调用投递到独立线程执行。
-  // 原因有两条：一是每次调用都要跨线程等待，onCreate 从 ~1 ms 涨到 ~900 ms；
-  // 二是阻塞型宿主调用（accept/read）会占住宿主调用线程，拖住后续所有调用。
-  // 现在宿主只是 UI 桥的通道（视图物化 / 文本回读走 HostUiBridge），普通借用
-  // 方法就地执行，宿主不可用时由调用方按默认语义降级（0/null/no-op）。
+  // 每次调用都跨线程等待曾把 onCreate 从 ~1 ms 拉到 ~900 ms；普通借用方法
+  // 就地执行，宿主不可用时由调用方按默认语义降级（0/null/no-op）。
   return fn();
 }
 

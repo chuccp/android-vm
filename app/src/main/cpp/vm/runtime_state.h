@@ -65,6 +65,8 @@ struct GuestServiceRecord {
 // heap that produced its VObject pointers.
 struct GuestVmState {
   std::map<std::string, GuestServiceRecord> service_records;
+  // object_id -> (view identity, generation) used by the UI snapshot walker.
+  std::unordered_map<uint32_t, std::pair<VObject*, uint32_t>> object_generations;
   std::map<VObject*, VObject*> context_themes;
   std::map<VObject*, VObject*> view_overlays;
   std::map<VObject*, ObjHeader*> touch_delegates;

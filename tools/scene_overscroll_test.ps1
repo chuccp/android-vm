@@ -4,6 +4,10 @@ param(
     [string]$Package = "com.coke.target"
 )
 
+# Historically this script waited for guest-owned ScrollView overscroll.
+# Host viewport take-over now sends raw CANCEL to the guest and syncs the final
+# offset back through the scroll semantic channel, so verify that current
+# owner/CANCEL/feedback path instead of the obsolete guest overscroll field.
 $ErrorActionPreference = "Stop"
 $adb = Join-Path $HOME "AppData\Local\Android\Sdk\platform-tools\adb.exe"
 if (-not (Test-Path -LiteralPath $adb)) {
@@ -29,8 +33,42 @@ function Mcp([string]$Name, [hashtable]$Arguments = @{}) {
     return $response.result.content[0].text | ConvertFrom-Json
 }
 
+function NavigateTo([string]$Label) {
+    $toolbar = Mcp "find_ui" @{
+        text = "DexVM Gallery"
+        contains = $true
+        limit = 1
+    }
+    if ($toolbar.match_count -lt 1) { throw "Scene toolbar was not found" }
+    $bounds = $toolbar.nodes[0].bounds
+    $height = [Math]::Max(1, [int]$bounds.bottom - [int]$bounds.top)
+    $x = [int]$bounds.left + [int]($height / 2)
+    $y = [int]$bounds.top + [int]($height / 2)
+    Mcp "input_tap" @{ x = $x; y = $y; duration_ms = 50 } | Out-Null
+    Start-Sleep -Milliseconds 600
+
+    $menu = Mcp "find_ui" @{ text = $Label; contains = $true; limit = 20 }
+    $row = @($menu.nodes | Where-Object { $_.clickable -eq $true }) |
+        Select-Object -First 1
+    if ($null -eq $row) { throw "Scene drawer row was not found: $Label" }
+    Mcp "tap_ui" @{ object_id = $row.object_id; index = 0 } | Out-Null
+    Start-Sleep -Milliseconds 900
+}
+
+function MainScrollable($Dump) {
+    $candidates = @($Dump.nodes | Where-Object {
+        $null -ne $_.scroll -and
+        $_.scroll.range[1] -gt 0
+    })
+    if ($candidates.Count -eq 0) { return $null }
+    return $candidates |
+        Sort-Object { $_.scroll.range[1] } -Descending |
+        Select-Object -First 1
+}
+
 try {
     Mcp "stop_app" @{ package = $Package } | Out-Null
+    Start-Sleep -Milliseconds 400
 } catch {
 }
 $launched = Mcp "launch_app" @{
@@ -40,54 +78,48 @@ $launched = Mcp "launch_app" @{
 }
 if (-not $launched.wait.ready) { throw "Scene first frame was not presented" }
 
-$swipeRequest = @{
-    jsonrpc = "2.0"
-    id = 9001
-    method = "tools/call"
-    params = @{
-        name = "input_swipe"
-        arguments = @{
-            x1 = 500
-            y1 = 620
-            x2 = 500
-            y2 = 1180
-            duration_ms = 1400
-        }
-    }
-} | ConvertTo-Json -Depth 12 -Compress
-$job = Start-ThreadJob -ScriptBlock {
-    param($Target, $Body)
-    Invoke-RestMethod -Method Post -Uri $Target -ContentType "application/json" `
-        -Body $Body
-} -ArgumentList $url, $swipeRequest
+NavigateTo "Selection"
+Start-Sleep -Milliseconds 1200
+$dump = Mcp "dump_ui" @{ format = "json"; include_invisible = $false }
+$scrollable = MainScrollable $dump
+if ($null -eq $scrollable) {
+    throw "Scene did not expose a scrollable viewport on the Selection page"
+}
+if ($scrollable.scroll.offset[1] -ne 0) {
+    throw "Selection viewport did not start at its top edge"
+}
+$before = [int]$scrollable.scroll.offset[1]
+$scrollableId = [int]$scrollable.object_id
 
-$over = $null
-for ($attempt = 0; $attempt -lt 20 -and $null -eq $over; $attempt++) {
-    Start-Sleep -Milliseconds 90
+# Start on Canvas content so the guest sees the raw down/moves before the
+# host viewport takes over and sends CANCEL.
+$swipe = Mcp "input_swipe" @{
+    x1 = 200; y1 = 220; x2 = 200; y2 = 60; duration_ms = 600
+}
+if (-not $swipe.completed) { throw "Scene swipe did not complete" }
+
+$after = $before
+for ($attempt = 0; $attempt -lt 30 -and $after -le $before; $attempt++) {
+    Start-Sleep -Milliseconds 100
     $dump = Mcp "dump_ui" @{ format = "json"; include_invisible = $false }
-    $over = @($dump.nodes | Where-Object { $null -ne $_.overscroll }) |
-        Select-Object -First 1
-}
-Wait-Job $job | Out-Null
-$swipeResponse = Receive-Job $job
-Remove-Job $job
-if ($swipeResponse.result.isError) {
-    throw "Overscroll swipe failed"
-}
-if ($null -eq $over) {
-    $logs = Mcp "read_logs" @{
-        lines = 300
-        filter = "DexVmOverscroll"
+    $scrollable = MainScrollable $dump
+    if ($null -ne $scrollable -and
+            [int]$scrollable.object_id -eq $scrollableId) {
+        $after = [int]$scrollable.scroll.offset[1]
     }
-    $nativeLogs = & $adb -s $Serial logcat -d -v brief |
-        Select-String -Pattern "DexVmOverscroll"
-    if ($logs.text -notmatch "DexVmOverscroll" -and
-            @($nativeLogs).Count -eq 0) {
-        throw "Overscroll dispatch was not observable during edge swipe"
-    }
-    Write-Output "SCENE OVERSCROLL TEST PASS source=native"
-    exit 0
+}
+if ($after -le $before) {
+    throw "Host viewport scroll did not reach the guest scroll offset"
 }
 
-Write-Output ("SCENE OVERSCROLL TEST PASS object={0} x={1} y={2}" -f
-    $over.object_id, $over.overscroll.x, $over.overscroll.y)
+$scrollLogs = Mcp "read_logs" @{ lines = 1000; filter = "session scroll" }
+if ($scrollLogs.text -notmatch ("session scroll objectId=" + $scrollableId)) {
+    throw "Viewport owner did not sync the final offset back to the guest"
+}
+$cancelLogs = Mcp "read_logs" @{ lines = 1000; filter = "session touch action=3" }
+if ($cancelLogs.text -notmatch "session touch action=3") {
+    throw "Viewport take-over did not send raw CANCEL to the guest"
+}
+
+Write-Output ("SCENE SCROLL OWNER TEST PASS object={0} before={1} after={2}" -f
+    $scrollableId, $before, $after)

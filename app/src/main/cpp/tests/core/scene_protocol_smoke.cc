@@ -583,6 +583,7 @@ int main() {
     bridge::ViewSnapshot widgets;
     bridge::ViewNode root;
     root.handle.object_id = 601;
+    root.node_generation = 7;
     root.parent_id = bridge::kNoObject;
     root.class_name = "LinearLayout";
     root.props.push_back(MakeIntProp(bridge::kPropIsViewGroup, 1));
@@ -637,6 +638,8 @@ int main() {
     widgets.nodes.push_back(surface);
     render::SceneFrame widget_frame =
         bridge::BuildSceneFrame(widgets, 720, 1280);
+    Check(widget_frame.nodes[0].node_generation == 7,
+          "builder preserves bridge node generation");
     for (int i = 0; i < 3; ++i) {
       Check(widget_frame.nodes[1 + i].render_path ==
                 render::SceneRenderPath::kHostView,
