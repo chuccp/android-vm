@@ -4,6 +4,10 @@ DexVM 是一个运行在 Android 应用进程内的 Guest APK 运行时。它不
 交给宿主 ART 直接执行，而是自行提供 DEX 解释执行、对象与 GC、JNI、Guest
 Native、Android Framework 语义和 UI 场景桥接。
 
+项目的最终兼容目标是运行未经修改的 Android APK。不得依赖修改 APK、包名特判、
+类名特判或提前注入应用专用补丁来获得运行能力；未覆盖的 API、syscall、Native
+ABI 和 UI 行为统一作为兼容性缺口持续补齐。
+
 ```text
 Guest APK
   -> DEX / Manifest / Resources 解析
@@ -27,12 +31,14 @@ Guest APK
 - GuestTask、多 Carrier、work stealing、阻塞 native handoff 和 GC safepoint。
 - Guest View 遍历、measure/layout/draw、Scene 全量帧和增量 patch。
 - 点击、长按、文本、IME、滚动、抽屉、选择器、Surface 和平台控件回灌。
-- 字体、TLS、Skia path、Toast、通知、Popup、传感器等宿主能力桥。
+- TCP/UDP/DNS/TLS、NetworkInterface、Connectivity 和 Wi-Fi 状态投影。
+- 宿主蓝牙 adapter 与 bonded device 快照，以及真实传感器事件桥。
+- 字体、Skia path、Toast、通知、Popup 等宿主能力桥。
 - 设备内 MCP HTTP 服务，用于安装、启动、输入、UI 查询、截图和日志读取。
 - `arm64-v8a` 与 `x86_64` 构建目标。
 
-能力以当前已建模 API、fixture 和设备测试覆盖为准，并不代表任意 APK 均可稳定
-运行。
+当前能力由已建模 API、兼容性矩阵、fixture 和设备回归共同衡量。未通过项属于
+待补齐的实现缺口，不作为项目范围外的 APK 被排除。
 
 ## 架构概览
 
@@ -84,6 +90,8 @@ libdexvm.so
 | `app/src/main/cpp/runtime_session/` | App 进程、窗口、会话和展示状态 |
 | `tools/` | 构建、边界检查、设备测试和诊断脚本 |
 | `docs/framework.md` | 当前实现的详细框架说明 |
+| `docs/ui-architecture.md` | UI 当前实现架构、组件边界和验收规范 |
+| `docs/platform-capabilities.md` | 网络、蓝牙、传感器、GPS 和系统能力规范 |
 
 顶层 `multi-app-a/`、`multi-app-b/` 当前没有加入根
 `settings.gradle.kts`，不属于默认 Gradle 构建图。
@@ -221,7 +229,8 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 
 ## 当前边界
 
-- 这是 VM 兼容性实现，不是“任意 APK 自动兼容”的保证。
+- 项目目标是直接运行未经修改的 APK；当前测试通过率表示阶段性覆盖，未通过项
+  必须进入兼容性缺口清单并补齐。
 - Guest App 不是独立 OS 进程；PID、UID、父子进程和 PGID 主要属于 VM 语义投影。
 - 多个 Guest App 可以保留任务，但宿主当前只有一个前台显示槽；要增强真正的并行
   推进，还需要继续收紧进程绑定与共享状态。
@@ -235,6 +244,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 
 - [当前框架说明](docs/framework.md)
 - [UI 架构规范（最终版）](docs/ui-architecture.md)
+- [平台能力框架](docs/platform-capabilities.md)
 - [Native 接口](app/src/main/java/com/dexvm/host/NativeBridge.java)
 - [宿主入口](app/src/main/java/com/dexvm/host/ui/MainActivity.java)
 - [VM 初始化与生命周期](app/src/main/cpp/contract/host_jni/runtime_contract.cpp)

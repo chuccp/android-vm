@@ -1,8 +1,9 @@
 # DexVM UI 架构规范（最终版）
 
-> 文档状态：最终架构规范  
-> 实现状态：核心架构已按本规范替换（SCN1 v10、宿主 Scene Runtime 模块化）  
+> 文档状态：当前实现架构规范  
+> 实现状态：与当前代码一致（SCN1 v10、宿主 Scene Runtime 模块化）  
 > 基线日期：2026-12-14  
+> 兼容目标：直接运行未经修改的 Android APK，不排除应用或 API 类别  
 > 适用范围：Guest View、Scene 协议、宿主 Scene Runtime、输入回灌和平台控件适配  
 > 文档效力：新增 UI 能力、协议字段和宿主组件时，以本规范为准
 
@@ -15,7 +16,7 @@ Guest Java
   View / ViewGroup / Widget
   measure / layout / draw / input / lifecycle
           |
-          | immutable ViewSnapshot
+          | ViewSnapshot
           v
 VM Scene Exporter
   normalize / resolve resources / assign semantic roles
@@ -48,7 +49,7 @@ Android display
 
 - Guest View/Widget 拥有 Guest 语义状态；声明为 `HOST_PLUGIN` 的独立内容由插件
   拥有其内部内容状态。宿主 Scene Runtime 不拥有这两类业务状态。
-- VM Scene Exporter 只派生不可变 Scene 数据。
+- VM Scene Exporter 只派生 Scene 数据。
 - 宿主 Scene Runtime 保存显示缓存和会话索引，不回写 Guest 业务状态。
 - 宿主 Android View 是呈现对象，不是 Guest Widget 状态副本。
 
@@ -60,7 +61,12 @@ Scene 表达节点能力，而不是 Guest 类名：
 - 有范围、可滚动。
 - 是模态层、Drawer 或 Surface。
 
-类名只用于诊断，不参与控件选择、布局、事件或绘制决策。
+VM 框架层可以根据 Guest Framework 类型派生 semantic role；Scene 生成后，宿主
+只按 semantic role、visual trait、renderPath 和 typed property 决策，不根据类名
+选择控件、布局、事件或绘制。
+
+蓝牙、网络、传感器和 GPS 不属于 UI semantic Role。它们由独立的平台 Capability
+框架管理，详见 [`platform-capabilities.md`](platform-capabilities.md)。
 
 ### 2.3 Guest 行为、宿主呈现
 
@@ -97,6 +103,15 @@ Scene revision 覆盖。
 所有触摸、按键、滚轮、手势、IME 和语义控件事件都进入 `InputRouter`。禁止在
 Adapter、Overlay 或某个宿主控件中建立旁路输入状态机。
 
+### 2.7 未经修改的 APK
+
+- APK 安装包、DEX、Manifest 和资源不得为运行而改写。
+- 不添加包名、签名、进程名或应用名称特判。
+- UI 行为和能力选择不依赖应用专用类名分支。
+- Java、Kotlin、AndroidX、Compose、自定义 View 和三方 Native 都进入兼容范围。
+- 未支持能力必须表现为可定位的实现缺口，并进入兼容性矩阵，不得从产品范围中
+  排除对应 APK。
+
 ## 3. 分层职责
 
 ### 3.1 Guest UI Runtime
@@ -131,7 +146,7 @@ app/src/main/cpp/framework/**
 
 职责：
 
-- 遍历 immutable ViewSnapshot。
+- 遍历 ViewSnapshot。
 - 解析 APK 资源、DrawCommand、图片和 Drawable。
 - 归一化为 SceneNode。
 - 计算对象身份、layer、semantic role、visual trait 和 render path。
@@ -178,7 +193,7 @@ GuestSceneView
 - 校验 magic、version、kind、长度和 revision。
 - 解码 Frame、Patch、Layer、Node、Resource 和 typed property。
 - 校验重复 key、类型错误、截断 payload 和资源上限。
-- 生成不可变协议对象。
+- 生成协议对象。
 
 全量帧失败时保留旧 Scene；patch 失败时请求新的全量 Scene。超大输入必须在
 大块分配前拒绝。
@@ -681,7 +696,7 @@ SceneGeometry 生成最终 clip。Painter 和 Adapter 只消费结果。
 Binding key：
 
 ```text
-processId / objectId / generation
+objectId / generation
 ```
 
 生命周期：

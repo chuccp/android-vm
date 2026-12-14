@@ -447,6 +447,8 @@ Guest Framework 的主链位于 `core/framework_*`、`framework/*` 与
 | Fragment/Dialog | `framework_fragment.cc`、`framework_dialog.cc` |
 | Content/Binder/Intent | `framework_content_storage.cc`、`binder/*`、`framework_intent_identity.cc` |
 | Media/Network | `framework_media.cc`、`framework_net.cc` |
+| Sensors | `framework_sensor.cc`、`sensor_bridge.*`、`SensorBridge.java` |
+| Bluetooth snapshot | `HostServiceSnapshot.java` 中的 adapter/device 投影 |
 
 生命周期由
 [LifecycleDriver](../app/src/main/cpp/framework/lifecycle_driver.h) 驱动。它从
@@ -604,7 +606,23 @@ Guest/native enqueue
 
 `native*Take()` 通常采用短超时，worker 线程可周期性检查退出条件。
 
-### 12.2 MCP
+蓝牙、网络、传感器、GPS 和其他系统能力的最终统一边界见
+[`platform-capabilities.md`](platform-capabilities.md)。
+
+### 12.2 当前平台能力边界
+
+| 能力 | 当前实现 |
+| --- | --- |
+| Network/Connectivity | Guest socket/DNS/TLS、NetworkInterface、ConnectivityManager/WifiManager 投影 |
+| Sensors | 宿主 SensorManager -> `nativeSensorPush` -> Guest SensorManager 回调 |
+| Bluetooth | 宿主 adapter、enabled、name、address 和 bonded device 快照 |
+| GPS/Location | 属于目标能力框架，当前代码尚未形成完整 LocationManager Runtime |
+| Telephony/Audio/Camera | 已有部分 Guest API 或平台桥，完整设备语义按平台能力框架持续补齐 |
+
+网络、传感器和蓝牙都不能通过伪造设备身份模拟成功。Guest 执行语义与 Host
+设备 I/O 通过 Capability request/event 边界连接。
+
+### 12.3 MCP
 
 [McpServerService.java](../app/src/main/java/com/dexvm/host/mcp/McpServerService.java)
 在宿主进程内提供本地 HTTP JSON-RPC 控制面。
@@ -728,8 +746,8 @@ python tools/api_stub_gen.py /tmp/vm_api.txt
 
 ## 16. 当前边界与注意事项
 
-1. **不是任意 APK 自动兼容承诺。** 能力以已建模 API、fixture 和设备回归覆盖
-   范围为准，不能把“类存在”当成“语义完整”。
+1. **全量 APK 兼容是项目目标。** 不允许通过修改 APK、包名特判或应用专用补丁
+   扩大覆盖；未建模 API、syscall、Native ABI 和 UI 行为都是需要补齐的缺口。
 2. **不是独立 OS 进程隔离。** 多个 `AppProcess` 共享同一个 Android 宿主进程
    和 UID 权限基础；Guest PID/PGID/UID 主要是 VM 语义投影。
 3. **宿主 UI 只有一个前台槽。** 多 App 可以存活，但当前显示、截图、输入和 MCP
