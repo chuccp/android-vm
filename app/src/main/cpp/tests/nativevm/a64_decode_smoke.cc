@@ -1068,6 +1068,43 @@ int main() {
                     jit_fault_pc == native_write_fault_base,
                 "JIT write faults use Guest SEGV_ACCERR address and PC");
 
+  const uint32_t x28_gpr_instructions[] = {
+      0x9100049Cu, 0x91000783u, 0x8B05009Cu, 0x8B050383u, 0x8B1C0083u,
+      0x9A05009Cu, 0xFA440380u, 0xFA5C0060u, 0x9A85009Cu, 0x9A850383u,
+      0x9A9C0083u, 0x9B05189Cu, 0x9B051B83u, 0x9B1C1883u, 0x9B057083u,
+      0x9B25189Cu, 0x9B257083u, 0x9B457C9Cu, 0x9B457F83u, 0x9B5C7C83u,
+      0x9AC50C9Cu, 0x9AC50F83u, 0x9ADC0C83u, 0x9AC5209Cu, 0x9AC52383u,
+      0x9ADC2083u, 0x93C50C9Cu, 0x93C50F83u, 0x93DC0C83u, 0xAA05009Cu,
+      0xAA050383u, 0xAA1C0083u, 0x92401C9Cu, 0x92401F83u, 0xD280003Cu,
+      0xB37F1C9Cu, 0xB37F1F83u, 0xDAC0109Cu, 0xDAC01383u, 0x93407C9Cu,
+      0x93407F83u, 0x9AC54C9Cu, 0x9AC54F83u, 0x9ADC4C83u, 0xA94010BCu,
+      0xA94070A3u, 0xA9401383u, 0xF940009Cu, 0xF9400383u, 0xF840109Cu,
+      0xF8401383u, 0xF865689Cu, 0xF8656B83u, 0xF87C6883u, 0x4C407B80u};
+  bool x28_gpr_classification_ok = true;
+  for (uint32_t instruction : x28_gpr_instructions) {
+    if (cpu.IsNativeCompilableInstruction(instruction)) {
+      std::cerr << "unexpectedly compilable x28 GPR instruction: 0x"
+                << std::hex << instruction << std::dec << "\n";
+      x28_gpr_classification_ok = false;
+    }
+  }
+  pass &= Check(x28_gpr_classification_ok,
+                "JIT rejects Guest x28 GPR operands");
+
+  const uint32_t x28_non_gpr_instructions[] = {
+      0xAD4010BCu, 0x3DC0009Cu, 0x3CC1009Cu, 0x3CE5689Cu,
+      0x4C40789Cu, 0x91007083u, 0x331C1C20u, 0xD503201Fu};
+  bool x28_non_gpr_classification_ok = true;
+  for (uint32_t instruction : x28_non_gpr_instructions) {
+    if (!cpu.IsNativeCompilableInstruction(instruction)) {
+      std::cerr << "unexpectedly rejected non-GPR x28 field: 0x"
+                << std::hex << instruction << std::dec << "\n";
+      x28_non_gpr_classification_ok = false;
+    }
+  }
+  pass &= Check(x28_non_gpr_classification_ok,
+                "JIT ignores non-GPR fields whose raw bits equal 28");
+
   void *jit_extra_code = memory.Reserve(
       0x2000, PROT_READ | PROT_WRITE, "jit-extra-code", &error);
   void *jit_extra_data = memory.Reserve(
@@ -1411,6 +1448,53 @@ int main() {
                               structure_post_instructions_before ==
                           3,
                   "JIT executes SIMD structure post-index accesses natively");
+
+    pass &= Check(WriteProgram(&memory, extra_code + 0x180,
+                               {
+                                   0x91007083u,  // add x3, x4, #28
+                                   0xD65F03C0u,
+                               }),
+                  "native immediate-field-28 fixture written");
+    const uint64_t field28_boundaries_before = A64JitBoundaryCount();
+    const uint64_t field28_instructions_before = A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_field28 =
+        cpu.Call(extra_code + 0x180, {0, 0, 0, 0, 100});
+    SetA64JitEnabled(false);
+    pass &= Check(native_field28.ok && cpu.context().x[3] == 128 &&
+                      A64JitBoundaryCount() == field28_boundaries_before &&
+                      A64JitInstructionCount() -
+                              field28_instructions_before ==
+                          2,
+                  "JIT executes an immediate field of 28 natively");
+
+    pass &= Check(WriteProgram(&memory, extra_code + 0x1C0,
+                               {
+                                   0x8B01001Cu,  // add x28, x0, x1
+                                   0x8B020380u,  // add x0, x28, x2
+                                   0xD65F03C0u,
+                               }),
+                  "native x28 fallback fixture written");
+    const uint64_t x28_fallbacks_before = A64JitFallbackCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_x28 =
+        cpu.Call(extra_code + 0x1C0, {7, 5, 3});
+    SetA64JitEnabled(false);
+    const bool native_x28_ok =
+        native_x28.ok && cpu.context().x[0] == 15 &&
+        A64JitFallbackCount() > x28_fallbacks_before;
+    if (!native_x28_ok) {
+      std::cerr << "x28 fallback: ok=" << native_x28.ok
+                << " x0=0x" << std::hex << cpu.context().x[0]
+                << " x28=0x" << cpu.context().x[28]
+                << " fallbacks=" << std::dec
+                << (A64JitFallbackCount() - x28_fallbacks_before)
+                << " last=0x" << std::hex
+                << A64JitLastUnsupportedInstruction()
+                << " error=" << native_x28.error << "\n";
+    }
+    pass &= Check(native_x28_ok,
+                  "JIT falls back for real Guest x28 operands");
   }
 #endif
 

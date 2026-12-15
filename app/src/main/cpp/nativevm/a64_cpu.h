@@ -186,6 +186,7 @@ public:
   A64FaultKind LastFault() const { return fault_kind_; }
   uint64_t FaultAddress() const { return fault_address_; }
   A64ThreadContext &context() { return context_; }
+  bool IsNativeCompilableInstruction(uint32_t instruction) const;
 
 private:
   enum class BlockRunResult {
@@ -214,7 +215,6 @@ private:
   BlockRunResult TryExecuteNativeBlock(size_t *executed, std::string *error);
   bool CompileNativeBlock(uint64_t guest_pc, size_t max_instructions,
                           std::string *error);
-  bool IsNativeCompilableInstruction(uint32_t instruction) const;
   void PurgeNativeBlocks();
   bool HandleExternal(uint64_t token, std::string *error);
   bool PollCancellation();

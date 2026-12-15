@@ -815,7 +815,6 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
   const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
   const int ra = static_cast<int>((instruction >> 10) & 0x1Fu);
-  if (rd == 28 || rn == 28 || rm == 28 || ra == 28) return false;
 
   const bool add_sub_immediate =
       (instruction & 0x1F000000u) == 0x11000000u;
@@ -888,6 +887,61 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   // memory-only forms (no FP status/trap side effects), so they can be
   // emitted directly on the host.
   const bool vector_memory = (instruction & 0x0E000000u) == 0x0C000000u;
+
+  // x28 is reserved as the JIT frame pointer. Only reject instructions that
+  // actually name GPR x28; immediate/vector fields whose raw bits happen to
+  // be 28 are not register references.
+  const bool rd_is_28 = rd == 28;
+  const bool rn_is_28 = rn == 28;
+  const bool rm_is_28 = rm == 28;
+  const bool ra_is_28 = ra == 28;
+  bool uses_reserved_x28 = false;
+  if (add_sub_immediate) {
+    uses_reserved_x28 |= rd_is_28 || rn_is_28;
+  }
+  if (add_sub_shifted || add_sub_carry || logical_shifted) {
+    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28;
+  }
+  if (conditional_compare) {
+    uses_reserved_x28 |= rn_is_28 || rm_is_28;
+  }
+  if (conditional_select) {
+    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28;
+  }
+  if (multiply_add || long_multiply) {
+    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28 || ra_is_28;
+  }
+  if (high_multiply || divide || variable_shift || extract || crc) {
+    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28;
+  }
+  if (logical_immediate || bitfield || one_source || sign_extend_word) {
+    uses_reserved_x28 |= rd_is_28 || rn_is_28;
+  }
+  if (move_wide) {
+    uses_reserved_x28 |= rd_is_28;
+  }
+  const bool vector_data = (instruction & 0x04000000u) != 0;
+  if (scalar_pair) {
+    uses_reserved_x28 |= rn_is_28;
+    if (!vector_data) uses_reserved_x28 |= rd_is_28 || ra_is_28;
+  }
+  if (scalar_unsigned || scalar_unscaled) {
+    uses_reserved_x28 |= rn_is_28;
+    if (!vector_data) uses_reserved_x28 |= rd_is_28;
+  }
+  if (scalar_register) {
+    uses_reserved_x28 |= rn_is_28 || rm_is_28;
+    if (!vector_data) uses_reserved_x28 |= rd_is_28;
+  }
+  if (vector_memory) {
+    uses_reserved_x28 |= rn_is_28;
+  }
+  if (scalar_fp || integer_vector || safe_vector_fp || crypto) {
+    // These categories still contain GPR-bearing subforms; keep the
+    // conservative aggregate check until those subforms are split out.
+    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28 || ra_is_28;
+  }
+  if (uses_reserved_x28) return false;
 
   return add_sub_immediate || add_sub_shifted || add_sub_carry ||
          conditional_compare || conditional_select || multiply_add ||

@@ -85,6 +85,8 @@ System.loadLibrary / dlopen
   比较与归约族）、SIMD/FP load/store（含单寄存器、成对与 LD1/LD2 结构访问）、
   BFM/EXTR/寄存器移位，以及白名单内的标量/向量 FP 运算（FPCR trap 时回退
   解释器）；AES/PMULL/SHA-1/2/512/SHA-3 在宿主暴露对应特性时原生执行。
+- JIT 保留 x28 作为帧指针；只有实际以 x28 作为 GPR 操作数的指令才回退，
+  立即数或向量字段的原始位值等于 28 时不再误判。
 - 设备 probe 覆盖：FP、atomic、SIMD、crypto、JNI graphics、pthread、math、
   format、libc、system、environment、block cache 和 native JIT。
 
@@ -187,7 +189,8 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
   stdio 互操作；`guest_libc_vfs_smoke` 覆盖 qsort/bsearch/stdio/getcwd/socket/
   perror/getaddrinfo/time 路径；`a64_decode_smoke`/`a64_extended_smoke` 验证宿主
   支持时 AES/PMULL/SHA-1/2/512/SHA-3、扩展整数 NEON、SIMD load/store 与
-  LD1/LD2 结构访问、BFM/EXTR/寄存器移位的 JIT 原生执行与差分语义），四套 JNI 主机
+  LD1/LD2 结构访问、BFM/EXTR/寄存器移位的 JIT 原生执行、x28 真/假操作数分类
+  与差分语义），四套 JNI 主机
   测试通过；
   `:runtime-lib:assembleDebug`、`:app:assembleDebug` 在默认 OFF 与
   `-PdexvmAllowHostAbiGuest=true` 两种配置下通过，
@@ -240,9 +243,10 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
   白名单标量/向量 FP（FPCR trap 时回退）、BFM/EXTR/寄存器移位、控制流、
   PC 相对访问、状态寄存器、异常恢复和运行时边界；AES/PMULL/SHA-1/2/512/
   SHA-3 在宿主暴露对应 HWCAP/Apple FEAT 时进入原生 JIT，否则回退。
-- 仍缺：x28 作为 JIT 上下文寄存器导致的冲突回退、部分系统寄存器/FP 解码族、
-  完整异常帧重建，以及保留在共享运行时边界的原子/独占操作。解释器解码器也有
-  显式 unsupported 出口（部分 MRS/MSR、SIMD load/store opc 等）。
+- 仍缺：实际以 Guest x28 作为 GPR 操作数的指令会因保留寄存器冲突而回退（非
+  寄存器字段的 28 位误解已排除）、部分系统寄存器/FP 解码族、完整异常帧重建，
+  以及保留在共享运行时边界的原子/独占操作。解释器解码器也有显式 unsupported
+  出口（部分 MRS/MSR、SIMD load/store opc 等）。
 - 需要以 target/真实 APK 的指令 census 建立“解释器覆盖 / JIT 覆盖 / 回退”
   三列矩阵，而不是只看总 mnemonic 数。
 
