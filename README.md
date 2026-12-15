@@ -220,6 +220,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 - `render_tests.sh` 保留为兼容入口，转调 Scene host 验收；`ui_bridge_tests.sh` 已明确退役（旧 `runtime-libs`/`runtime.dex` 与真实 View 物化假设已移除）。
 - `scene_runtime_tests.sh`：SCN1 v10 Java 编解码、模型与 SceneStore 自测。
 - `scene_runtime_tests.ps1`、`scene_accessibility_tests.ps1`、`scene_overscroll_test.ps1`、`scene_plugin_tests.ps1`、`scene_picker_tests.ps1`、`scene_performance_tests.ps1`、`scene_stability_tests.ps1`：Scene 设备端运行态、无障碍、滚动权威、插件定位、选择器输入、性能与会话稳定性验收（需要 PowerShell）。
+- `choreographer_tests.ps1`：Guest Choreographer 帧回调、取消、延迟和 `View.postOnAnimation` 设备验收（需要 PowerShell）。
 - `scene_multiapp_tests.ps1`：多 App 切换后的 Scene 清空、Surface 插件输入与 AccessibilityNodeProvider action 回灌验收；会自动调用 `build_minimal_second_app.sh` 构建临时第二 App（需要 PowerShell、bash 与 Android SDK）。
 - `mcp_http_tests.ps1`：MCP 安装、启动、UI 查询与截图链路。
 - `architecture_boundaries.sh`：模块 include 边界检查，运行环境需要 `rg`。
