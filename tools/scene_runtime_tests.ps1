@@ -58,13 +58,27 @@ function FindMenuRow([string]$Label) {
         Select-Object -First 1
 }
 
-function NavigateTo([string]$Label) {
+function FindMenuRowDump([string]$Label) {
+    $dump = Mcp "dump_ui" @{ format = "json"; include_invisible = $true }
+    foreach ($node in @($dump.nodes)) {
+        if ($node.clickable -eq $true -and $node.text -eq $Label) {
+            return $node
+        }
+    }
+    return $null
+}
+
+function NavigateTo([string]$Label, [string]$Alternate = "") {
     $row = FindMenuRow $Label
+    if ($null -eq $row -and $Alternate) { $row = FindMenuRowDump $Alternate }
     if ($null -eq $row) {
         for ($attempt = 0; $attempt -lt 2 -and $null -eq $row; $attempt++) {
             OpenDrawer
             for ($wait = 0; $wait -lt 15 -and $null -eq $row; $wait++) {
                 $row = FindMenuRow $Label
+                if ($null -eq $row -and $Alternate) {
+                    $row = FindMenuRowDump $Alternate
+                }
                 if ($null -eq $row) { Start-Sleep -Milliseconds 100 }
             }
         }
@@ -104,7 +118,8 @@ if (-not $key.handled) { throw "raw key event was not dispatched" }
 $gamepad = Mcp "input_gamepad" @{ axis_x = 0.5; axis_y = -0.25; hat_x = 1 }
 if (-not $gamepad.dispatched) { throw "gamepad axes were not dispatched" }
 
-NavigateTo "Component lab"
+$zhComponents = -join ([char[]](0x7EC4,0x4EF6,0x5B9E,0x9A8C,0x5BA4))
+NavigateTo "Component lab" $zhComponents
 
 $editable = Mcp "find_ui" @{
     role = "edit_text"
