@@ -1,8 +1,8 @@
 package com.dexvm.host.scene.model;
 
-/** SCN1 v10 semantic constants shared by the codec and the host runtime. */
+/** SCN1 v11 semantic constants shared by the codec and the host runtime. */
 public final class SceneSemantics {
-    public static final int VERSION = 10;
+    public static final int VERSION = 11;
 
     public static final int FLAG_VISIBLE = 1;
     public static final int FLAG_CLICKABLE = 1 << 1;
@@ -25,6 +25,13 @@ public final class SceneSemantics {
     public static final int NODE_EDITABLE = 6;
     public static final int NODE_PLUGIN = 7;
     public static final int NODE_HOST_VIEW = 8;
+
+    public static final int CONTENT_GROUP = 1;
+    public static final int CONTENT_DRAW = 2;
+    public static final int CONTENT_TEXT = 3;
+    public static final int CONTENT_IMAGE = 4;
+    public static final int CONTENT_SURFACE = 5;
+    public static final int CONTENT_CUSTOM = 6;
 
     public static final int ROLE_NONE = 0;
     public static final int ROLE_BUTTON = 1;

@@ -37,6 +37,12 @@ void PutU32(std::vector<uint8_t>* out, uint32_t value) {
   out->push_back(static_cast<uint8_t>(value >> 24));
 }
 
+void PutU64(std::vector<uint8_t>* out, uint64_t value) {
+  for (int shift = 0; shift < 64; shift += 8) {
+    out->push_back(static_cast<uint8_t>(value >> shift));
+  }
+}
+
 void PutI32(std::vector<uint8_t>* out, int32_t value) {
   PutU32(out, static_cast<uint32_t>(value));
 }
@@ -82,6 +88,16 @@ class Reader {
            (static_cast<uint32_t>(data_[offset_ + 2]) << 16) |
            (static_cast<uint32_t>(data_[offset_ + 3]) << 24);
     offset_ += 4;
+    return true;
+  }
+
+  bool U64(uint64_t* out) {
+    if (!Need(8)) return false;
+    uint64_t value = 0;
+    for (int shift = 0; shift < 64; shift += 8) {
+      value |= static_cast<uint64_t>(data_[offset_++]) << shift;
+    }
+    *out = value;
     return true;
   }
 
@@ -412,13 +428,14 @@ int32_t CollectionItemCount(const ViewNode& view) {
 }
 
 bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
-  return a.object_id == b.object_id && a.node_generation == b.node_generation &&
+  return a.process_id == b.process_id && a.window_id == b.window_id &&
+         a.object_id == b.object_id && a.node_generation == b.node_generation &&
          a.layer_id == b.layer_id && a.parent_id == b.parent_id &&
          a.child_index == b.child_index && a.guest_view_id == b.guest_view_id &&
          a.guest_surface_id == b.guest_surface_id &&
          a.surface_external_active == b.surface_external_active &&
          a.host_view_id == b.host_view_id &&
-         a.kind == b.kind &&
+         a.kind == b.kind && a.content_kind == b.content_kind &&
          std::equal(std::begin(a.bounds), std::end(a.bounds), std::begin(b.bounds)) &&
          std::equal(std::begin(a.matrix), std::end(a.matrix), std::begin(b.matrix)) &&
          std::equal(std::begin(a.clip), std::end(a.clip), std::begin(b.clip)) &&
@@ -502,8 +519,59 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
 
 bool ResourceEqual(const render::SceneResource& a,
                    const render::SceneResource& b) {
-  return a.resource_id == b.resource_id && a.generation == b.generation &&
-         a.kind == b.kind && a.bytes == b.bytes;
+  return a.process_id == b.process_id && a.resource_id == b.resource_id &&
+         a.generation == b.generation && a.content_hash == b.content_hash &&
+         a.kind == b.kind &&
+         a.dimensions[0] == b.dimensions[0] &&
+         a.dimensions[1] == b.dimensions[1] &&
+         a.density == b.density && a.color_space == b.color_space &&
+         a.bytes == b.bytes;
+}
+
+uint64_t HashResourceBytes(const std::vector<uint8_t>& bytes) {
+  uint64_t hash = 1469598103934665603ull;
+  for (uint8_t byte : bytes) {
+    hash ^= byte;
+    hash *= 1099511628211ull;
+  }
+  return hash;
+}
+
+uint32_t ReadLe32(const std::vector<uint8_t>& bytes, size_t offset) {
+  if (offset + 4 > bytes.size()) return 0;
+  return static_cast<uint32_t>(bytes[offset]) |
+         (static_cast<uint32_t>(bytes[offset + 1]) << 8) |
+         (static_cast<uint32_t>(bytes[offset + 2]) << 16) |
+         (static_cast<uint32_t>(bytes[offset + 3]) << 24);
+}
+
+void FinalizeResource(render::SceneResource* resource, uint32_t process_id) {
+  resource->process_id = process_id;
+  resource->content_hash = HashResourceBytes(resource->bytes);
+  if (resource->kind == render::SceneResourceKind::kImagePixels &&
+      resource->bytes.size() >= 8) {
+    resource->dimensions[0] =
+        static_cast<int32_t>(ReadLe32(resource->bytes, 0));
+    resource->dimensions[1] =
+        static_cast<int32_t>(ReadLe32(resource->bytes, 4));
+  }
+}
+
+render::SceneContentKind ContentKindFor(render::SceneNodeKind kind) {
+  using render::SceneContentKind;
+  using render::SceneNodeKind;
+  switch (kind) {
+    case SceneNodeKind::kGroup: return SceneContentKind::kGroup;
+    case SceneNodeKind::kDraw: return SceneContentKind::kDraw;
+    case SceneNodeKind::kText: return SceneContentKind::kText;
+    case SceneNodeKind::kImage: return SceneContentKind::kImage;
+    case SceneNodeKind::kSurface: return SceneContentKind::kSurface;
+    case SceneNodeKind::kEditable:
+    case SceneNodeKind::kPlugin:
+    case SceneNodeKind::kHostView:
+      return SceneContentKind::kCustomContent;
+  }
+  return SceneContentKind::kCustomContent;
 }
 
 bool LayerEqual(const render::SceneLayer& a, const render::SceneLayer& b) {
@@ -563,6 +631,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   using render::SceneResourceKind;
 
   SceneFrame frame;
+  frame.process_id = snapshot.process_id;
+  frame.snapshot_id = snapshot.snapshot_id;
+  frame.frame_token = snapshot.frame_token;
   frame.revision = snapshot.revision;
   frame.viewport_width = std::max(0, viewport_width);
   frame.viewport_height = std::max(0, viewport_height);
@@ -625,10 +696,17 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     frame.layers.push_back(layer);
   }
 
+  std::unordered_map<uint32_t, uint32_t> window_id_by_layer;
+  window_id_by_layer.reserve(frame.layers.size());
+  for (const SceneLayer& layer : frame.layers) {
+    window_id_by_layer[layer.layer_id] = layer.window_id;
+  }
+
   uint32_t next_resource_id = 1;
   for (const ViewNode& view : snapshot.nodes) {
     if (frame.nodes.size() >= kSceneMaxNodes) break;
     SceneNode node;
+    node.process_id = frame.process_id;
     node.object_id = view.handle.object_id;
     node.class_name = view.class_name;
     // StableViewId normally never recycles IDs; the snapshot walker still
@@ -642,6 +720,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.surface_external_active =
         IntProp(view, kPropGuestSurfaceExternalActive, 0) != 0;
     node.layer_id = FindLayerRoot(node.object_id, parents, layer_by_root);
+    auto window_at = window_id_by_layer.find(node.layer_id);
+    node.window_id =
+        window_at == window_id_by_layer.end() ? 0 : window_at->second;
     ReadBounds(view, node.bounds);
     BuildMatrix(view, node.matrix);
     const PropValue* overscroll = FindProp(view, kPropOverscroll);
@@ -669,7 +750,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   node.progress_max = IntProp(view, kPropProgressMax, 0);
   node.rating = FloatProp(view, kPropRating, 0.0f);
   node.num_stars = IntProp(view, kPropNumStars, 0);
-  // SCN1 v10 has no dedicated date/time node fields. The generic control-state
+  // SCN1 v11 has no dedicated date/time node fields. The generic control-state
   // slot carries picker values for the host RangeAdapter:
   //   DatePicker -> yyyymmdd (month is the 0-based DatePicker month)
   //   TimePicker -> minutes since midnight + 1 (0 means "not provided")
@@ -746,7 +827,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     const bool editable = IsEditableView(view);
     const bool plugin = IsPluginView(view);
     const bool surface = IsSurfaceView(view);
-    // SCN1 v10: presentation is chosen by semantic role (not by host class
+    // SCN1 v11: presentation is chosen by semantic role (not by host class
     // names). One node selects exactly one primary render path.
     node.semantic_role = SemanticRoleForView(view);
     node.render_path = RenderPathFor(node.semantic_role, view);
@@ -853,6 +934,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kDrawStream;
       resource.bytes = draw->bytes;
+      FinalizeResource(&resource, frame.process_id);
       node.draw_resource_id = resource.resource_id;
       frame.resources.push_back(std::move(resource));
     }
@@ -864,6 +946,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kDrawableSpec;
       resource.bytes = background->bytes;
+      FinalizeResource(&resource, frame.process_id);
       node.background_resource_id = resource.resource_id;
       frame.resources.push_back(std::move(resource));
     }
@@ -875,6 +958,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kTextSpans;
       resource.bytes = spans->bytes;
+      FinalizeResource(&resource, frame.process_id);
       node.text_span_resource_id = resource.resource_id;
       frame.resources.push_back(std::move(resource));
     }
@@ -892,6 +976,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
                           ? SceneResourceKind::kImagePixels
                           : SceneResourceKind::kEncodedImage;
       resource.bytes = image_bytes->bytes;
+      FinalizeResource(&resource, frame.process_id);
       node.image_resource_id = resource.resource_id;
       frame.resources.push_back(std::move(resource));
     }
@@ -1046,6 +1131,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
     node.visual_traits = traits;
   }
+  for (SceneNode& node : frame.nodes) {
+    node.content_kind = ContentKindFor(node.kind);
+  }
   return frame;
 }
 
@@ -1163,6 +1251,7 @@ bool ReadProperties(Reader& in, render::SceneNode* node, PendingRefs* pending,
 
 void WriteLayer(std::vector<uint8_t>* out, const render::SceneLayer& layer) {
   PutU32(out, layer.layer_id);
+  PutU32(out, layer.window_id);
   PutU32(out, layer.root_id);
   PutU8(out, static_cast<uint8_t>(layer.kind));
   PutU8(out, layer.modal ? 1 : 0);
@@ -1186,7 +1275,8 @@ bool ReadLayer(Reader& in, render::SceneLayer* layer, std::string* error) {
   uint8_t modal = 0;
   uint8_t outside_tap = 0;
   uint8_t visible = 0;
-  if (!in.U32(&layer->layer_id) || !in.U32(&layer->root_id) ||
+  if (!in.U32(&layer->layer_id) || !in.U32(&layer->window_id) ||
+      !in.U32(&layer->root_id) ||
       !in.U8(&kind) || !in.U8(&modal) || !in.U8(&outside_tap) ||
       !in.U8(&visible) || !in.I32(&layer->z_order) ||
       !in.U32(&layer->dim_color) || !in.F32(&layer->dim_alpha) ||
@@ -1210,6 +1300,8 @@ bool ReadLayer(Reader& in, render::SceneLayer* layer, std::string* error) {
 }
 
 void WriteNode(std::vector<uint8_t>* out, const render::SceneNode& node) {
+  PutU32(out, node.process_id);
+  PutU32(out, node.window_id);
   PutU32(out, node.object_id);
   PutU32(out, node.node_generation);
   PutU32(out, node.layer_id);
@@ -1218,6 +1310,7 @@ void WriteNode(std::vector<uint8_t>* out, const render::SceneNode& node) {
   PutU8(out, static_cast<uint8_t>(node.render_path));
   PutU8(out, static_cast<uint8_t>(node.semantic_role));
   PutU8(out, static_cast<uint8_t>(node.kind));
+  PutU8(out, static_cast<uint8_t>(node.content_kind));
   PutU8(out, node.surface_external_active ? 1 : 0);
   PutU32(out, node.visual_traits);
   PutU32(out, node.host_view_id);
@@ -1307,6 +1400,7 @@ bool ReadNode(Reader& in, render::SceneNode* node, PendingRefs* pending,
   uint8_t render_path = 0;
   uint8_t semantic_role = 0;
   uint8_t kind = 0;
+  uint8_t content_kind = 0;
   uint8_t surface_external_active = 0;
   uint8_t include_font_padding = 0;
   uint8_t has_nav_icon = 0;
@@ -1319,10 +1413,12 @@ bool ReadNode(Reader& in, render::SceneNode* node, PendingRefs* pending,
   uint8_t viewport_owner = 0;
   uint8_t drawer_side = 0;
   uint8_t drawer_open = 0;
-  if (!in.U32(&node->object_id) || !in.U32(&node->node_generation) ||
+  if (!in.U32(&node->process_id) || !in.U32(&node->window_id) ||
+      !in.U32(&node->object_id) || !in.U32(&node->node_generation) ||
       !in.U32(&node->layer_id) || !in.U32(&node->parent_id) ||
       !in.U32(&node->child_index) || !in.U8(&render_path) ||
       !in.U8(&semantic_role) || !in.U8(&kind) ||
+      !in.U8(&content_kind) ||
       !in.U8(&surface_external_active) || !in.U32(&node->visual_traits) ||
       !in.U32(&node->host_view_id) || !in.I32(&node->guest_view_id) ||
       !in.I32(&node->guest_surface_id)) {
@@ -1331,9 +1427,13 @@ bool ReadNode(Reader& in, render::SceneNode* node, PendingRefs* pending,
   if (render_path < 1 || render_path > 3) return fail("bad scene render path");
   if (semantic_role > 17) return fail("bad scene semantic role");
   if (kind < 1 || kind > 8) return fail("bad scene node kind");
+  if (content_kind < 1 || content_kind > 6) {
+    return fail("bad scene content kind");
+  }
   node->render_path = static_cast<render::SceneRenderPath>(render_path);
   node->semantic_role = static_cast<render::SceneSemanticRole>(semantic_role);
   node->kind = static_cast<render::SceneNodeKind>(kind);
+  node->content_kind = static_cast<render::SceneContentKind>(content_kind);
   node->surface_external_active = surface_external_active != 0;
   for (int32_t& value : node->bounds) {
     if (!in.I32(&value)) return fail("short scene bounds");
@@ -1437,11 +1537,17 @@ bool ReadNode(Reader& in, render::SceneNode* node, PendingRefs* pending,
 
 void WriteResource(std::vector<uint8_t>* out,
                    const render::SceneResource& resource) {
+  PutU32(out, resource.process_id);
   PutU32(out, resource.resource_id);
   PutU32(out, resource.generation);
+  PutU64(out, resource.content_hash);
   PutU8(out, static_cast<uint8_t>(resource.kind));
   PutU8(out, 0);
   PutU16(out, 0);
+  PutI32(out, resource.dimensions[0]);
+  PutI32(out, resource.dimensions[1]);
+  PutF32(out, resource.density);
+  PutU32(out, resource.color_space);
   PutBytes(out, resource.bytes);
 }
 
@@ -1452,8 +1558,11 @@ bool ReadResource(Reader& in, render::SceneResource* resource,
     return false;
   };
   uint8_t kind = 0;
-  if (!in.U32(&resource->resource_id) || !in.U32(&resource->generation) ||
-      !in.U8(&kind) || !in.Skip(3)) {
+  if (!in.U32(&resource->process_id) || !in.U32(&resource->resource_id) ||
+      !in.U32(&resource->generation) || !in.U64(&resource->content_hash) ||
+      !in.U8(&kind) || !in.Skip(3) || !in.I32(&resource->dimensions[0]) ||
+      !in.I32(&resource->dimensions[1]) || !in.F32(&resource->density) ||
+      !in.U32(&resource->color_space)) {
     return fail("short scene resource");
   }
   if (kind < 1 || kind > 5) return fail("bad scene resource kind");
@@ -1516,6 +1625,9 @@ bool ReadEnvelopeHeader(const uint8_t* data, size_t size, uint8_t expected_kind,
 
 std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
   std::vector<uint8_t> payload;
+  PutU32(&payload, frame.process_id);
+  PutU64(&payload, frame.snapshot_id);
+  PutU64(&payload, frame.frame_token);
   PutI32(&payload, frame.viewport_width);
   PutI32(&payload, frame.viewport_height);
   PutU32(&payload, static_cast<uint32_t>(frame.layers.size()));
@@ -1548,6 +1660,9 @@ bool ValidateSceneFrame(const render::SceneFrame& frame, std::string* error) {
     if (!layers.emplace(layer.layer_id, &layer).second) {
       return fail("duplicate scene layer id");
     }
+    if (frame.process_id != 0 && layer.window_id == 0) {
+      return fail("scene layer window missing");
+    }
   }
   std::unordered_map<uint32_t, const render::SceneNode*> nodes;
   nodes.reserve(frame.nodes.size());
@@ -1562,6 +1677,9 @@ bool ValidateSceneFrame(const render::SceneFrame& frame, std::string* error) {
   for (const render::SceneResource& resource : frame.resources) {
     if (!resources.emplace(resource.resource_id, &resource).second) {
       return fail("duplicate scene resource id");
+    }
+    if (frame.process_id != 0 && resource.process_id != frame.process_id) {
+      return fail("scene resource process mismatch");
     }
     total_resource_bytes += resource.bytes.size();
     if (total_resource_bytes > kSceneMaxResourceBytes) {
@@ -1579,11 +1697,27 @@ bool ValidateSceneFrame(const render::SceneFrame& frame, std::string* error) {
     }
   }
   for (const render::SceneNode& node : frame.nodes) {
-    if (layers.find(node.layer_id) == layers.end()) {
+    auto layer_at = layers.find(node.layer_id);
+    if (layer_at == layers.end()) {
       return fail("scene node layer missing");
+    }
+    if (frame.process_id != 0) {
+      if (node.process_id != frame.process_id) {
+        return fail("scene node process mismatch");
+      }
+      if (node.window_id != layer_at->second->window_id) {
+        return fail("scene node window mismatch");
+      }
     }
     if (node.parent_id != kNoObject && nodes.find(node.parent_id) == nodes.end()) {
       return fail("scene node parent missing");
+    }
+    if (node.parent_id != kNoObject) {
+      const render::SceneNode* parent = nodes.find(node.parent_id)->second;
+      if (node.window_id != 0 && parent->window_id != 0 &&
+          node.window_id != parent->window_id) {
+        return fail("scene node parent window mismatch");
+      }
     }
     if (node.parent_id == node.object_id) return fail("scene node parent cycle");
     if (node.draw_resource_id != 0 &&
@@ -1676,7 +1810,9 @@ bool ParseSceneFrame(const uint8_t* data, size_t size,
   Reader in(data + kSceneHeaderBytes, header.payload_size);
   render::SceneFrame parsed;
   parsed.revision = header.revision;
-  if (!in.I32(&parsed.viewport_width) || !in.I32(&parsed.viewport_height)) {
+  if (!in.U32(&parsed.process_id) || !in.U64(&parsed.snapshot_id) ||
+      !in.U64(&parsed.frame_token) || !in.I32(&parsed.viewport_width) ||
+      !in.I32(&parsed.viewport_height)) {
     return fail("short scene viewport");
   }
   uint32_t count = 0;
@@ -1745,8 +1881,9 @@ bool ParseScenePatch(const uint8_t* data, size_t size,
   Reader in(data + kSceneHeaderBytes, header.payload_size);
   render::ScenePatch parsed;
   parsed.revision = header.revision;
-  if (!in.U32(&parsed.base_revision) || !in.I32(&parsed.viewport_width) ||
-      !in.I32(&parsed.viewport_height)) {
+  if (!in.U32(&parsed.process_id) || !in.U32(&parsed.base_revision) ||
+      !in.U64(&parsed.snapshot_id) || !in.U64(&parsed.frame_token) ||
+      !in.I32(&parsed.viewport_width) || !in.I32(&parsed.viewport_height)) {
     return fail("short scene patch viewport");
   }
   for (int32_t& value : parsed.damage) {
@@ -1813,6 +1950,9 @@ bool ParseScenePatch(const uint8_t* data, size_t size,
 render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
                                    const render::SceneFrame& next) {
   render::ScenePatch patch;
+  patch.process_id = next.process_id;
+  patch.snapshot_id = next.snapshot_id;
+  patch.frame_token = next.frame_token;
   patch.base_revision = base.revision;
   patch.revision = next.revision;
   patch.viewport_width = next.viewport_width;
@@ -1960,7 +2100,10 @@ render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
 
 std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
   std::vector<uint8_t> payload;
+  PutU32(&payload, patch.process_id);
   PutU32(&payload, patch.base_revision);
+  PutU64(&payload, patch.snapshot_id);
+  PutU64(&payload, patch.frame_token);
   PutI32(&payload, patch.viewport_width);
   PutI32(&payload, patch.viewport_height);
   for (int32_t value : patch.damage) PutI32(&payload, value);
@@ -1998,6 +2141,10 @@ bool ApplyScenePatch(const render::SceneFrame& base,
   if (patch.base_revision != base.revision) {
     return fail("scene patch revision mismatch");
   }
+  if (patch.process_id != 0 && base.process_id != 0 &&
+      patch.process_id != base.process_id) {
+    return fail("scene patch process mismatch");
+  }
   {
     std::unordered_set<uint32_t> ids;
     for (const render::SceneNode& node : patch.nodes) {
@@ -2020,6 +2167,9 @@ bool ApplyScenePatch(const render::SceneFrame& base,
   }
   render::SceneFrame next;
   next.revision = patch.revision;
+  next.process_id = patch.process_id != 0 ? patch.process_id : base.process_id;
+  next.snapshot_id = patch.snapshot_id != 0 ? patch.snapshot_id : base.snapshot_id;
+  next.frame_token = patch.frame_token != 0 ? patch.frame_token : base.frame_token;
   next.viewport_width = patch.viewport_width;
   next.viewport_height = patch.viewport_height;
   next.layers = base.layers;

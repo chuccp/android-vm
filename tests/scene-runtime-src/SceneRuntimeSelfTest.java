@@ -23,12 +23,16 @@ public final class SceneRuntimeSelfTest {
 
     private static SceneFrame buildFrame() {
         SceneFrame frame = new SceneFrame();
+        frame.processId = 7;
+        frame.snapshotId = 77L;
+        frame.frameToken = 777L;
         frame.revision = 7;
         frame.viewportWidth = 720;
         frame.viewportHeight = 1280;
 
         SceneLayer layer = new SceneLayer();
         layer.layerId = 11;
+        layer.windowId = 11;
         layer.rootId = 101;
         layer.kind = SceneSemantics.LAYER_DIALOG;
         layer.zOrder = 2;
@@ -44,17 +48,26 @@ public final class SceneRuntimeSelfTest {
         frame.layers.add(layer);
 
         SceneResource resource = new SceneResource();
+        resource.processId = 7;
         resource.resourceId = 201;
         resource.generation = 3;
+        resource.contentHash = 0x1122334455667788L;
+        resource.dimensions[0] = 10;
+        resource.dimensions[1] = 20;
+        resource.density = 2.5f;
+        resource.colorSpace = 3;
         resource.kind = 1;
         resource.bytes = new byte[] {1, 2, 3, 4};
         frame.resources.put(resource.resourceId, resource);
 
         SceneNode root = new SceneNode();
+        root.processId = 7;
+        root.windowId = 11;
         root.objectId = 101;
         root.generation = 1;
         root.layerId = 11;
         root.kind = SceneSemantics.NODE_GROUP;
+        root.contentKind = SceneSemantics.CONTENT_GROUP;
         root.bounds[2] = 720;
         root.bounds[3] = 1280;
         root.renderPath = SceneSemantics.RENDER_PATH_CANVAS;
@@ -85,6 +98,8 @@ public final class SceneRuntimeSelfTest {
         frame.nodes.add(root);
 
         SceneNode label = new SceneNode();
+        label.processId = 7;
+        label.windowId = 11;
         label.objectId = 102;
         label.guestViewId = 77;
         label.generation = 1;
@@ -92,6 +107,7 @@ public final class SceneRuntimeSelfTest {
         label.parentId = 101;
         label.childIndex = 0;
         label.kind = SceneSemantics.NODE_TEXT;
+        label.contentKind = SceneSemantics.CONTENT_TEXT;
         label.bounds[2] = 300;
         label.bounds[3] = 80;
         label.text = "hello scene";
@@ -117,20 +133,26 @@ public final class SceneRuntimeSelfTest {
         check(full[0] == 'S' && full[1] == 'C' && full[2] == 'N' && full[3] == '1',
                 "scene magic");
         check((full[4] & 0xFF) == SceneSemantics.VERSION && full[5] == 0,
-                "scene version 10");
+                "scene version 11");
         check((full[6] & 0xFF) == 1, "full frame kind");
 
         SceneFrame parsed = SceneCodec.decodeFrame(full);
         check(parsed != null, "decode full frame: " + SceneCodec.lastError());
         check(parsed.revision == 7, "revision");
+        check(parsed.processId == 7 && parsed.snapshotId == 77L
+                && parsed.frameToken == 777L, "frame identity");
         check(parsed.layers.size() == 1, "layer count");
         SceneLayer layer = parsed.layers.get(0);
+        check(layer.windowId == 11, "layer window identity");
         check(layer.modal, "layer modal");
         check(layer.dimAlpha == 0.5f, "layer dim alpha");
         check(layer.rootCardBounds[3] == 400, "layer card bounds");
         check(layer.transitionProgress == 0.75f, "layer transition");
         check(parsed.nodes.size() == 2, "node count");
         SceneNode root = parsed.nodes.get(0);
+        check(root.processId == 7 && root.windowId == 11
+                && root.contentKind == SceneSemantics.CONTENT_GROUP,
+                "node identity");
         check(root.overlayToken() == 0x1234, "overlay token property");
         check(root.semanticRole == SceneSemantics.SCENE_ROLE_DIALOG_ROOT,
                 "semantic role");
@@ -143,10 +165,21 @@ public final class SceneRuntimeSelfTest {
         check("hello scene".equals(label.text), "text");
         check(label.accessibilityRangeCurrent == 3.5f, "range");
         check(label.drawResourceId == 201, "resource ref");
-        check(parsed.resources.get(201).bytes.length == 4, "resource bytes");
+        SceneResource parsedResource = parsed.resources.get(201);
+        check(parsedResource.bytes.length == 4, "resource bytes");
+        check(parsedResource.processId == 7
+                && parsedResource.contentHash == 0x1122334455667788L
+                && parsedResource.dimensions[0] == 10
+                && parsedResource.dimensions[1] == 20
+                && parsedResource.density == 2.5f
+                && parsedResource.colorSpace == 3,
+                "resource identity");
 
         // Patch round-trip.
         ScenePatch patch = new ScenePatch();
+        patch.processId = 7;
+        patch.snapshotId = 88L;
+        patch.frameToken = 888L;
         patch.baseRevision = 7;
         patch.revision = 8;
         patch.viewportWidth = 720;
@@ -165,6 +198,7 @@ public final class SceneRuntimeSelfTest {
         patch.removedObjectIds.add(999);
         patch.releasedResourceIds.add(998);
         SceneResource newResource = new SceneResource();
+        newResource.processId = 7;
         newResource.resourceId = 202;
         newResource.generation = 1;
         newResource.kind = 1;
@@ -176,6 +210,8 @@ public final class SceneRuntimeSelfTest {
         check(decodedPatch != null, "decode patch: " + SceneCodec.lastError());
         check(decodedPatch.baseRevision == 7 && decodedPatch.revision == 8,
                 "patch revision");
+        check(decodedPatch.processId == 7 && decodedPatch.snapshotId == 88L
+                && decodedPatch.frameToken == 888L, "patch identity");
         check(decodedPatch.nodes.size() == 1
                 && "scene-patch".equals(decodedPatch.nodes.get(0).text),
                 "patch node");
@@ -246,15 +282,19 @@ public final class SceneRuntimeSelfTest {
         SceneFrame twoLayers = buildFrame();
         SceneLayer popup = new SceneLayer();
         popup.layerId = 22;
+        popup.windowId = 22;
         popup.rootId = 103;
         popup.kind = SceneSemantics.LAYER_POPUP;
         popup.zOrder = 3;
         popup.visible = true;
         twoLayers.layers.add(popup);
         SceneNode popupRoot = new SceneNode();
+        popupRoot.processId = 7;
+        popupRoot.windowId = 22;
         popupRoot.objectId = 103;
         popupRoot.layerId = 22;
         popupRoot.kind = SceneSemantics.NODE_GROUP;
+        popupRoot.contentKind = SceneSemantics.CONTENT_GROUP;
         popupRoot.renderPath = SceneSemantics.RENDER_PATH_CANVAS;
         popupRoot.semanticRole = SceneSemantics.SCENE_ROLE_POPUP_ROOT;
         popupRoot.bounds[2] = 100;
@@ -289,15 +329,19 @@ public final class SceneRuntimeSelfTest {
         SceneFrame orderFrame = buildFrame();
         SceneLayer orderPopup = new SceneLayer();
         orderPopup.layerId = 22;
+        orderPopup.windowId = 22;
         orderPopup.rootId = 103;
         orderPopup.kind = SceneSemantics.LAYER_POPUP;
         orderPopup.zOrder = 3;
         orderPopup.visible = true;
         orderFrame.layers.add(orderPopup);
         SceneNode orderPopupRoot = new SceneNode();
+        orderPopupRoot.processId = 7;
+        orderPopupRoot.windowId = 22;
         orderPopupRoot.objectId = 103;
         orderPopupRoot.layerId = 22;
         orderPopupRoot.kind = SceneSemantics.NODE_GROUP;
+        orderPopupRoot.contentKind = SceneSemantics.CONTENT_GROUP;
         orderPopupRoot.renderPath = SceneSemantics.RENDER_PATH_CANVAS;
         orderPopupRoot.semanticRole = SceneSemantics.SCENE_ROLE_POPUP_ROOT;
         orderPopupRoot.bounds[2] = 100;

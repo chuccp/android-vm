@@ -73,6 +73,8 @@ final class SceneUiQuery {
         float[] origin = scene.absoluteOrigin(node);
         JSONObject value = new JSONObject()
                 .put("object_id", node.objectId())
+                .put("process_id", node.processId())
+                .put("window_id", node.windowId())
                 .put("parent_id", node.parentId())
                 .put("layer_id", node.layerId())
                 .put("view_id", node.guestViewId())
@@ -81,6 +83,7 @@ final class SceneUiQuery {
                 .put("host_view_id", node.hostViewId())
                 .put("class", nodeKind(node.kind()))
                 .put("node_kind", node.kind())
+                .put("content_kind", node.contentKind())
                 .put("render_path",
                         SceneSemantics.renderPathName(node.renderPath()))
                 .put("semantic_role",

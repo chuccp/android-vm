@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Bounds-checked SCN1 v10 reader. Every malformed input throws; the public
+ * Bounds-checked SCN1 v11 reader. Every malformed input throws; the public
  * SceneCodec turns that into a rejected frame while keeping the prior Scene.
  */
 final class SceneReader {
@@ -32,6 +32,9 @@ final class SceneReader {
         ByteBuffer in = open(bytes, 1);
         SceneFrame frame = new SceneFrame();
         frame.revision = headerRevision;
+        frame.processId = in.getInt();
+        frame.snapshotId = in.getLong();
+        frame.frameToken = in.getLong();
         frame.viewportWidth = in.getInt();
         frame.viewportHeight = in.getInt();
         int layerCount = checkedCount(in.getInt(), SceneSemantics.MAX_LAYERS);
@@ -74,7 +77,10 @@ final class SceneReader {
         ByteBuffer in = open(bytes, 2);
         ScenePatch patch = new ScenePatch();
         patch.revision = headerRevision;
+        patch.processId = in.getInt();
         patch.baseRevision = in.getInt();
+        patch.snapshotId = in.getLong();
+        patch.frameToken = in.getLong();
         patch.viewportWidth = in.getInt();
         patch.viewportHeight = in.getInt();
         for (int i = 0; i < patch.damage.length; i++) patch.damage[i] = in.getInt();
@@ -154,6 +160,7 @@ final class SceneReader {
     private SceneLayer readLayer(ByteBuffer in) {
         SceneLayer layer = new SceneLayer();
         layer.layerId = in.getInt();
+        layer.windowId = in.getInt();
         layer.rootId = in.getInt();
         layer.kind = in.get() & 0xFF;
         boolean modal = in.get() != 0;
@@ -182,6 +189,8 @@ final class SceneReader {
 
     private SceneNode readNode(ByteBuffer in) {
         SceneNode node = new SceneNode();
+        node.processId = in.getInt();
+        node.windowId = in.getInt();
         node.objectId = in.getInt();
         node.generation = in.getInt();
         node.layerId = in.getInt();
@@ -190,6 +199,7 @@ final class SceneReader {
         node.renderPath = in.get() & 0xFF;
         node.semanticRole = in.get() & 0xFF;
         node.kind = in.get() & 0xFF;
+        node.contentKind = in.get() & 0xFF;
         node.surfaceExternalActive = in.get() != 0;
         node.visualTraits = in.getInt();
         node.hostViewId = in.getInt();
@@ -203,6 +213,9 @@ final class SceneReader {
         }
         if (node.kind < 1 || node.kind > 8) {
             throw new IllegalArgumentException("bad scene node kind");
+        }
+        if (node.contentKind < 1 || node.contentKind > 6) {
+            throw new IllegalArgumentException("bad scene content kind");
         }
         for (int i = 0; i < node.bounds.length; i++) node.bounds[i] = in.getInt();
         for (int i = 0; i < node.matrix.length; i++) node.matrix[i] = in.getFloat();
@@ -358,11 +371,17 @@ final class SceneReader {
         long totalBytes = 0;
         for (int i = 0; i < count; i++) {
             SceneResource resource = new SceneResource();
+            resource.processId = in.getInt();
             resource.resourceId = in.getInt();
             resource.generation = in.getInt();
+            resource.contentHash = in.getLong();
             resource.kind = in.get() & 0xFF;
             in.get();
             in.getShort();
+            resource.dimensions[0] = in.getInt();
+            resource.dimensions[1] = in.getInt();
+            resource.density = in.getFloat();
+            resource.colorSpace = in.getInt();
             if (resource.kind < 1 || resource.kind > 5) {
                 throw new IllegalArgumentException("bad scene resource kind");
             }

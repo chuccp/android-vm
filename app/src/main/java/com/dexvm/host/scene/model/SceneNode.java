@@ -3,8 +3,10 @@ package com.dexvm.host.scene.model;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** One immutable semantic Scene node (SCN1 v10). */
+/** One immutable semantic Scene node (SCN1 v11). */
 public final class SceneNode {
+    public int processId;
+    public int windowId;
     public int objectId;
     public int generation = 1;
     public int layerId;
@@ -15,6 +17,7 @@ public final class SceneNode {
     public int visualTraits;
 
     public int kind;
+    public int contentKind = 1;
     public int guestViewId;
     public int guestSurfaceId;
     public boolean surfaceExternalActive;
@@ -102,6 +105,8 @@ public final class SceneNode {
     public String adapterError;
 
     public int objectId() { return objectId; }
+    public int processId() { return processId; }
+    public int windowId() { return windowId; }
     public int generation() { return generation; }
     public int layerId() { return layerId; }
     public int parentId() { return parentId; }
@@ -111,6 +116,7 @@ public final class SceneNode {
     public boolean surfaceExternalActive() { return surfaceExternalActive; }
     public int hostViewId() { return hostViewId; }
     public int kind() { return kind; }
+    public int contentKind() { return contentKind; }
     public int renderPath() { return renderPath; }
     public int semanticRole() { return semanticRole; }
     public int visualTraits() { return visualTraits; }

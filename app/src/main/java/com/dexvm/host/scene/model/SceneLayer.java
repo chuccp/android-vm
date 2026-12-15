@@ -3,6 +3,7 @@ package com.dexvm.host.scene.model;
 /** One Scene layer (window/overlay group). */
 public final class SceneLayer {
     public int layerId;
+    public int windowId;
     public int rootId;
     public int kind;
     public int zOrder;

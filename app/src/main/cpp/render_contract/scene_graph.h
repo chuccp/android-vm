@@ -20,6 +20,16 @@ enum class SceneNodeKind : uint8_t {
   kHostView = 8,
 };
 
+// Content classification independent of the host presentation path.
+enum class SceneContentKind : uint8_t {
+  kGroup = 1,
+  kDraw = 2,
+  kText = 3,
+  kImage = 4,
+  kSurface = 5,
+  kCustomContent = 6,
+};
+
 enum class SceneRenderPath : uint8_t {
   kCanvas = 1,
   kHostView = 2,
@@ -209,13 +219,20 @@ enum SceneNodeFlags : uint32_t {
 };
 
 struct SceneResource {
+  uint32_t process_id = 0;
   uint32_t resource_id = 0;
   uint32_t generation = 1;
+  uint64_t content_hash = 0;
   SceneResourceKind kind = SceneResourceKind::kDrawStream;
+  int32_t dimensions[2] = {0, 0};
+  float density = 0.0f;
+  uint32_t color_space = 0;
   std::vector<uint8_t> bytes;
 };
 
 struct SceneNode {
+  uint32_t process_id = 0;
+  uint32_t window_id = 0;
   uint32_t object_id = kSceneNoId;
   uint32_t node_generation = 1;
   uint32_t layer_id = 0;
@@ -226,6 +243,7 @@ struct SceneNode {
   bool surface_external_active = false;
   uint32_t host_view_id = 0;
   SceneNodeKind kind = SceneNodeKind::kDraw;
+  SceneContentKind content_kind = SceneContentKind::kDraw;
   SceneRenderPath render_path = SceneRenderPath::kCanvas;
   SceneSemanticRole semantic_role = SceneSemanticRole::kNone;
   uint32_t visual_traits = 0;
@@ -304,7 +322,7 @@ struct SceneNode {
   // 和直装一致。0 表示 guest 侧没有可用强调色，宿主保持默认。
   uint32_t accent_color = 0;
 
-  // Scroll viewport semantics (SCN1 v10). Guest View or platform Plugin owns the
+  // Scroll viewport semantics (SCN1 v11). Guest View or platform Plugin owns the
   // semantic range; the host only renders and converts input.
   SceneScrollAxis scroll_axis = SceneScrollAxis::kNone;
   SceneScrollState scroll_state = SceneScrollState::kIdle;
@@ -314,7 +332,7 @@ struct SceneNode {
   int32_t scroll_offset[2] = {0, 0};
   int32_t scroll_range[2] = {0, 0};
 
-  // Drawer semantics (SCN1 v10).
+  // Drawer semantics (SCN1 v11).
   SceneDrawerSide drawer_side = SceneDrawerSide::kStart;
   bool drawer_open = false;
   float drawer_progress = 0.0f;
@@ -342,6 +360,9 @@ struct SceneLayer {
 };
 
 struct SceneFrame {
+  uint32_t process_id = 0;
+  uint64_t snapshot_id = 0;
+  uint64_t frame_token = 0;
   uint32_t revision = 0;
   int32_t viewport_width = 0;
   int32_t viewport_height = 0;
@@ -354,6 +375,9 @@ struct SceneFrame {
 // removes the explicitly listed identities. Unchanged resources stay live on
 // the host; a revision mismatch forces a new full frame.
 struct ScenePatch {
+  uint32_t process_id = 0;
+  uint64_t snapshot_id = 0;
+  uint64_t frame_token = 0;
   uint32_t base_revision = 0;
   uint32_t revision = 0;
   int32_t viewport_width = 0;

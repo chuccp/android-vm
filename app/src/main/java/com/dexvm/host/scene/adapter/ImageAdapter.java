@@ -92,13 +92,19 @@ public final class ImageAdapter implements HostWidgetAdapter {
         if (node.imageResourceId != 0) {
             SceneResource resource = environment.resource(node.imageResourceId);
             if (resource == null) return "missing:" + node.imageResourceId;
-            return "resource:" + node.imageResourceId + ":" + resource.generation
-                    + ":" + java.util.Arrays.hashCode(resource.bytes);
+            long hash = resource.contentHash != 0
+                    ? resource.contentHash
+                    : java.util.Arrays.hashCode(resource.bytes);
+            return "resource:" + node.processId + ":" + node.windowId + ":"
+                    + resource.processId + ":" + node.imageResourceId + ":"
+                    + resource.generation + ":" + hash;
         }
         if (node.guestImageResource != 0) {
-            return "guest:" + node.guestImageResource + ":" + node.generation;
+            return "guest:" + node.processId + ":" + node.windowId + ":"
+                    + node.guestImageResource + ":" + node.generation;
         }
-        return "none:" + node.generation;
+        return "none:" + node.processId + ":" + node.windowId + ":"
+                + node.generation;
     }
 
     private static ImageView.ScaleType scaleType(int ordinal) {

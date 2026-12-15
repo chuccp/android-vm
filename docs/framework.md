@@ -488,7 +488,7 @@ Manifest 生成配置，实例化 Application、Provider 和 launcher Activity�
 - Toolbar、列表、网格、无障碍范围、集合信息等语义属性。
 - 有长度与类型约束的 typed property 表；未知 key 安全跳过。
 
-`SCN1` 当前版本为 10（`SCN1 v10`）。首帧发送全量 `SceneFrame`，后续通常发送
+`SCN1` 当前版本为 11（`SCN1 v11`）。首帧发送全量 `SceneFrame`，后续通常发送
 `ScenePatch`；宿主收到 revision 不匹配、revision 校验失败或 patch 应用失败时，
 请求重新发送全量 snapshot。Host 侧的 `SceneReader`/`SceneStore` 对 magic、
 version、kind、长度、重复 property、类型、引用和资源上限做严格校验。
@@ -585,7 +585,7 @@ Layout 发布后的宿主 View 只做视觉代理，点击、长按、焦点、�
 InputRouter 通过 object id/语义事件回灌 Guest；同一节点不会同时由 Canvas 与
 宿主控件绘制。
 
-组件边界、`SCN1 v10` 协议、输入状态机和验收定义见
+组件边界、`SCN1 v11` 协议、输入状态机和验收定义见
 [`ui-architecture.md`](ui-architecture.md)。
 
 ## 12. 宿主平台桥与控制面

@@ -148,7 +148,7 @@ public final class NativeBridge {
     public static native void nativeSetGuestWindowSize(int width, int height);
 
     /**
-     * 取最近的 SCN1 v10 Scene 帧。首帧为 full，后续通常是 patch；Host 由
+     * 取最近的 SCN1 v11 Scene 帧。首帧为 full，后续通常是 patch；Host 由
      * SceneCodec/SceneStore/GuestSceneView 消费。
      */
     public static native byte[] nativeGetViewSnapshot();

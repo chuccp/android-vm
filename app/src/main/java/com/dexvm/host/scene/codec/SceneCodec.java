@@ -4,7 +4,7 @@ import com.dexvm.host.scene.model.SceneFrame;
 import com.dexvm.host.scene.model.ScenePatch;
 import com.dexvm.host.scene.model.SceneSemantics;
 
-/** SCN1 v10 entry point for the host. Any decode failure returns null. */
+/** SCN1 v11 entry point for the host. Any decode failure returns null. */
 public final class SceneCodec {
     public static final int MAGIC = 0x314E4353; // "SCN1", little endian
     public static final int VERSION = SceneSemantics.VERSION;

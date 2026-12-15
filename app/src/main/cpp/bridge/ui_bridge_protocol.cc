@@ -6,6 +6,7 @@
 
 #include "bridge/scene_protocol.h"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -1224,6 +1225,13 @@ uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
 ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
   ViewSnapshot snap;
   if (content_view == nullptr) return snap;
+  snap.process_id = static_cast<uint32_t>(state.guest.vm_process_id);
+  snap.snapshot_id = state.guest.next_snapshot_id++;
+  snap.frame_token = state.guest.frame_token;
+  snap.captured_at_nanos =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
   uint32_t accent_color = 0;
   const std::string apk_path = GuestApkPath(state.linker);
   if (!apk_path.empty()) {
@@ -1754,6 +1762,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
     }
   }
   RebuildChildren(snap);  // children 向量（由 parent_id 重建）
+  snap.windows = dexvm::framework::WindowManagerFor(state).Snapshot();
   EndGuestSnapshotWalk(state);
   return snap;
 }

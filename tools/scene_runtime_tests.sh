@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Java SCN1 v10 codec/model/store self-test (no Android device required).
+# Java SCN1 v11 codec/model/store self-test (no Android device required).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

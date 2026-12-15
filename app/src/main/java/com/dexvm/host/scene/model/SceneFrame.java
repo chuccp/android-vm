@@ -7,6 +7,9 @@ import java.util.Map;
 
 /** Immutable full scene baseline. The store owns the current instance. */
 public final class SceneFrame {
+    public int processId;
+    public long snapshotId;
+    public long frameToken;
     public int revision;
     public int viewportWidth;
     public int viewportHeight;

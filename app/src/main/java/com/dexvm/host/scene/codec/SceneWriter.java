@@ -12,7 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Symmetric SCN1 v10 writer. The host normally only decodes; this exists for
+ * Symmetric SCN1 v11 writer. The host normally only decodes; this exists for
  * protocol tests and diagnostics round-trips.
  */
 public final class SceneWriter {
@@ -25,6 +25,11 @@ public final class SceneWriter {
         }
         void u32(int value) {
             u8(value); u8(value >> 8); u8(value >> 16); u8(value >> 24);
+        }
+        void u64(long value) {
+            for (int shift = 0; shift < 64; shift += 8) {
+                u8((int) (value >>> shift));
+            }
         }
         void i32(int value) { u32(value); }
         void f32(float value) { u32(Float.floatToIntBits(value)); }
@@ -48,6 +53,9 @@ public final class SceneWriter {
 
     public static byte[] serializeFrame(SceneFrame frame) {
         Sink payload = new Sink();
+        payload.u32(frame.processId);
+        payload.u64(frame.snapshotId);
+        payload.u64(frame.frameToken);
         payload.i32(frame.viewportWidth);
         payload.i32(frame.viewportHeight);
         payload.u32(frame.layers.size());
@@ -63,7 +71,10 @@ public final class SceneWriter {
 
     public static byte[] serializePatch(ScenePatch patch) {
         Sink payload = new Sink();
+        payload.u32(patch.processId);
         payload.u32(patch.baseRevision);
+        payload.u64(patch.snapshotId);
+        payload.u64(patch.frameToken);
         payload.i32(patch.viewportWidth);
         payload.i32(patch.viewportHeight);
         payload.array(patch.damage);
@@ -98,6 +109,7 @@ public final class SceneWriter {
 
     private static void writeLayer(Sink out, SceneLayer layer) {
         out.u32(layer.layerId);
+        out.u32(layer.windowId);
         out.u32(layer.rootId);
         out.u8(layer.kind);
         out.u8(layer.modal ? 1 : 0);
@@ -113,6 +125,8 @@ public final class SceneWriter {
     }
 
     private static void writeNode(Sink out, SceneNode node) {
+        out.u32(node.processId);
+        out.u32(node.windowId);
         out.u32(node.objectId);
         out.u32(node.generation);
         out.u32(node.layerId);
@@ -121,6 +135,7 @@ public final class SceneWriter {
         out.u8(node.renderPath);
         out.u8(node.semanticRole);
         out.u8(node.kind);
+        out.u8(node.contentKind);
         out.u8(node.surfaceExternalActive ? 1 : 0);
         out.u32(node.visualTraits);
         out.u32(node.hostViewId);
@@ -208,11 +223,17 @@ public final class SceneWriter {
     }
 
     private static void writeResource(Sink out, SceneResource resource) {
+        out.u32(resource.processId);
         out.u32(resource.resourceId);
         out.u32(resource.generation);
+        out.u64(resource.contentHash);
         out.u8(resource.kind);
         out.u8(0);
         out.u16(0);
+        out.i32(resource.dimensions[0]);
+        out.i32(resource.dimensions[1]);
+        out.f32(resource.density);
+        out.u32(resource.colorSpace);
         out.bytes(resource.bytes == null ? new byte[0] : resource.bytes);
     }
 

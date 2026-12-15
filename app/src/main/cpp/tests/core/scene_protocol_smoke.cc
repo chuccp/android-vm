@@ -80,12 +80,16 @@ bool ContainsBytes(const std::vector<uint8_t>& bytes, uint32_t offset,
 int main() {
   using namespace dexvm;
   render::SceneFrame frame;
+  frame.process_id = 9;
+  frame.snapshot_id = 77;
+  frame.frame_token = 88;
   frame.revision = 7;
   frame.viewport_width = 720;
   frame.viewport_height = 1280;
 
   render::SceneLayer layer;
   layer.layer_id = 11;
+  layer.window_id = 11;
   layer.root_id = 101;
   layer.kind = render::SceneLayerKind::kDialog;
   layer.z_order = 2;
@@ -103,18 +107,27 @@ int main() {
   frame.layers.push_back(layer);
 
   render::SceneResource draw;
+  draw.process_id = 9;
   draw.resource_id = 201;
   draw.generation = 3;
+  draw.content_hash = 0x1122334455667788ull;
   draw.kind = render::SceneResourceKind::kDrawStream;
+  draw.dimensions[0] = 10;
+  draw.dimensions[1] = 20;
+  draw.density = 2.5f;
+  draw.color_space = 3;
   draw.bytes = {1, 2, 3, 4};
   frame.resources.push_back(draw);
 
   render::SceneNode root;
+  root.process_id = 9;
+  root.window_id = 11;
   root.object_id = 101;
   root.layer_id = 11;
   root.guest_surface_id = 777;
   root.surface_external_active = true;
   root.kind = render::SceneNodeKind::kGroup;
+  root.content_kind = render::SceneContentKind::kGroup;
   root.render_path = render::SceneRenderPath::kCanvas;
   root.semantic_role = render::SceneSemanticRole::kDialogRoot;
   root.visual_traits = render::SceneVisualTraitFlags::kSceneTraitHasText;
@@ -151,10 +164,13 @@ int main() {
   frame.nodes.push_back(root);
 
   render::SceneNode text;
+  text.process_id = 9;
+  text.window_id = 11;
   text.object_id = 102;
   text.parent_id = 101;
   text.layer_id = 11;
   text.kind = render::SceneNodeKind::kText;
+  text.content_kind = render::SceneContentKind::kText;
   text.render_path = render::SceneRenderPath::kCanvas;
   text.semantic_role = render::SceneSemanticRole::kTextDisplay;
   text.bounds[2] = 300;
@@ -177,11 +193,11 @@ int main() {
   const std::vector<uint8_t> bytes =
       bridge::SerializeSceneFrame(frame);
   Check(!bytes.empty(), "serialized scene must not be empty");
-  Check(ContainsBytes(bytes, 0, 19), "envelope has v10 header");
+  Check(ContainsBytes(bytes, 0, 19), "envelope has v11 header");
   Check(bytes[0] == 'S' && bytes[1] == 'C' && bytes[2] == 'N' && bytes[3] == '1',
         "scene magic");
   Check(bytes[4] == bridge::kSceneProtocolVersion && bytes[5] == 0,
-        "scene version 10");
+        "scene version 11");
   Check(bytes[6] == 1, "full frame kind");
 
   render::SceneFrame parsed;
@@ -190,7 +206,11 @@ int main() {
             bytes.data(), bytes.size(), &parsed, &error),
         error.c_str());
   Check(parsed.revision == 7, "revision roundtrip");
+  Check(parsed.process_id == 9 && parsed.snapshot_id == 77 &&
+            parsed.frame_token == 88,
+        "frame identity roundtrip");
   Check(parsed.layers.size() == 1, "layer roundtrip");
+  Check(parsed.layers[0].window_id == 11, "layer window identity");
   Check(parsed.layers[0].modal, "layer modal roundtrip");
   Check(parsed.layers[0].dim_alpha == 0.5f, "layer dim alpha roundtrip");
   Check(parsed.layers[0].focus_scope == 11, "layer focus scope roundtrip");
@@ -200,6 +220,16 @@ int main() {
         "layer transition roundtrip");
   Check(parsed.nodes.size() == 2, "node roundtrip");
   Check(parsed.resources.size() == 1, "resource roundtrip");
+  Check(parsed.nodes[0].process_id == 9 && parsed.nodes[0].window_id == 11 &&
+            parsed.nodes[0].content_kind == render::SceneContentKind::kGroup,
+        "node identity roundtrip");
+  Check(parsed.resources[0].process_id == 9 &&
+            parsed.resources[0].content_hash == 0x1122334455667788ull &&
+            parsed.resources[0].dimensions[0] == 10 &&
+            parsed.resources[0].dimensions[1] == 20 &&
+            parsed.resources[0].density == 2.5f &&
+            parsed.resources[0].color_space == 3,
+        "resource identity roundtrip");
   Check(parsed.nodes[1].text == "hello scene", "text roundtrip");
   Check(parsed.nodes[1].draw_resource_id == 201, "draw resource reference");
   Check(parsed.resources[0].bytes == draw.bytes, "resource bytes roundtrip");
@@ -231,10 +261,13 @@ int main() {
   changed.revision = 8;
   changed.nodes[1].text = "scene-patch";
   render::SceneNode added;
+  added.process_id = 9;
+  added.window_id = 11;
   added.object_id = 103;
   added.parent_id = 101;
   added.layer_id = 11;
   added.kind = render::SceneNodeKind::kDraw;
+  added.content_kind = render::SceneContentKind::kDraw;
   added.render_path = render::SceneRenderPath::kCanvas;
   added.semantic_role = render::SceneSemanticRole::kContainer;
   added.bounds[2] = 50;
@@ -249,7 +282,7 @@ int main() {
         "unchanged layer is omitted from patch");
   const std::vector<uint8_t> patch_bytes =
       bridge::SerializeScenePatch(semantic_patch);
-  Check(ContainsBytes(patch_bytes, 0, 19), "patch envelope has v10 header");
+  Check(ContainsBytes(patch_bytes, 0, 19), "patch envelope has v11 header");
   Check(patch_bytes[6] == 2, "patch frame kind");
   render::ScenePatch parsed_patch;
   Check(bridge::ParseScenePatch(

@@ -5,8 +5,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Immutable SCN1 v10 incremental scene patch. */
+/** Immutable SCN1 v11 incremental scene patch. */
 public final class ScenePatch {
+    public int processId;
+    public long snapshotId;
+    public long frameToken;
     public int baseRevision;
     public int revision;
     public int viewportWidth;

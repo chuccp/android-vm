@@ -52,6 +52,17 @@ public final class SceneStore {
                 previous, damage, false, false);
     }
 
+    private SceneFrame newNextFrame(ScenePatch patch) {
+        SceneFrame next = new SceneFrame();
+        next.processId = patch.processId != 0 ? patch.processId : frame.processId;
+        next.snapshotId = patch.snapshotId != 0 ? patch.snapshotId : frame.snapshotId;
+        next.frameToken = patch.frameToken != 0 ? patch.frameToken : frame.frameToken;
+        next.revision = patch.revision;
+        next.viewportWidth = patch.viewportWidth;
+        next.viewportHeight = patch.viewportHeight;
+        return next;
+    }
+
     public SceneCommittedEvent commitPatch(ScenePatch patch) {
         if (patch == null) {
             lastError = "null scene patch";
@@ -63,6 +74,11 @@ public final class SceneStore {
         }
         if (patch.baseRevision != frame.revision) {
             lastError = "scene patch revision mismatch";
+            return null;
+        }
+        if (patch.processId != 0 && frame.processId != 0
+                && patch.processId != frame.processId) {
+            lastError = "scene patch process mismatch";
             return null;
         }
         if (!patch.layers.isEmpty() && patch.nodes.isEmpty()
@@ -147,10 +163,7 @@ public final class SceneStore {
             }
             if (!fast) fastOldNodes.clear();
         }
-        SceneFrame next = new SceneFrame();
-        next.revision = patch.revision;
-        next.viewportWidth = patch.viewportWidth;
-        next.viewportHeight = patch.viewportHeight;
+        SceneFrame next = newNextFrame(patch);
         next.layers.addAll(frame.layers);
         next.nodes.addAll(frame.nodes);
         next.resources.putAll(frame.resources);
@@ -249,11 +262,23 @@ public final class SceneStore {
     private static String validateChangedNode(SceneNode node, SceneIndex index,
                                               Set<Integer> extraNodeIds,
                                               Set<Integer> removedNodeIds) {
-        if (index.layer(node.layerId) == null) return "scene node layer missing";
+        SceneLayer layer = index.layer(node.layerId);
+        if (layer == null) return "scene node layer missing";
+        if (node.windowId != 0 && layer.windowId != 0
+                && node.windowId != layer.windowId) {
+            return "scene node window mismatch";
+        }
         if (node.parentId != -1 && index.node(node.parentId) == null
                 && !extraNodeIds.contains(node.parentId)
                 && !removedNodeIds.contains(node.parentId)) {
             return "scene node parent missing";
+        }
+        if (node.parentId != -1) {
+            SceneNode parent = index.node(node.parentId);
+            if (parent != null && node.windowId != 0 && parent.windowId != 0
+                    && node.windowId != parent.windowId) {
+                return "scene node parent window mismatch";
+            }
         }
         if (node.parentId != -1 && removedNodeIds.contains(node.parentId)) {
             return "scene node parent missing";
@@ -419,10 +444,7 @@ public final class SceneStore {
                 return new IncrementalAttempt(IncrementalAttempt.NOT_APPLICABLE, null);
             }
         }
-        SceneFrame next = new SceneFrame();
-        next.revision = patch.revision;
-        next.viewportWidth = patch.viewportWidth;
-        next.viewportHeight = patch.viewportHeight;
+        SceneFrame next = newNextFrame(patch);
         next.layers.addAll(frame.layers);
         next.nodes.addAll(frame.nodes);
         next.resources.putAll(frame.resources);
@@ -523,10 +545,7 @@ public final class SceneStore {
                 return new IncrementalAttempt(IncrementalAttempt.REJECTED, null);
             }
         }
-        SceneFrame next = new SceneFrame();
-        next.revision = patch.revision;
-        next.viewportWidth = patch.viewportWidth;
-        next.viewportHeight = patch.viewportHeight;
+        SceneFrame next = newNextFrame(patch);
         next.layers.addAll(frame.layers);
         next.resources.putAll(frame.resources);
         for (SceneNode old : frame.nodes) {
@@ -640,10 +659,7 @@ public final class SceneStore {
                 return new IncrementalAttempt(IncrementalAttempt.NOT_APPLICABLE, null);
             }
         }
-        SceneFrame next = new SceneFrame();
-        next.revision = patch.revision;
-        next.viewportWidth = patch.viewportWidth;
-        next.viewportHeight = patch.viewportHeight;
+        SceneFrame next = newNextFrame(patch);
         next.layers.addAll(frame.layers);
         next.nodes.addAll(frame.nodes);
         next.resources.putAll(frame.resources);
@@ -803,10 +819,7 @@ public final class SceneStore {
                 return new IncrementalAttempt(IncrementalAttempt.REJECTED, null);
             }
         }
-        SceneFrame next = new SceneFrame();
-        next.revision = patch.revision;
-        next.viewportWidth = patch.viewportWidth;
-        next.viewportHeight = patch.viewportHeight;
+        SceneFrame next = newNextFrame(patch);
         next.layers.addAll(frame.layers);
         next.resources.putAll(frame.resources);
         for (SceneNode old : frame.nodes) {
@@ -888,10 +901,7 @@ public final class SceneStore {
                 return new IncrementalAttempt(IncrementalAttempt.REJECTED, null);
             }
         }
-        SceneFrame next = new SceneFrame();
-        next.revision = patch.revision;
-        next.viewportWidth = patch.viewportWidth;
-        next.viewportHeight = patch.viewportHeight;
+        SceneFrame next = newNextFrame(patch);
         next.nodes.addAll(frame.nodes);
         next.resources.putAll(frame.resources);
         List<SceneLayer> layers = new ArrayList<>(frame.layers.size());
@@ -958,10 +968,7 @@ public final class SceneStore {
             lastError = "scene resources overflow";
             return new IncrementalAttempt(IncrementalAttempt.REJECTED, null);
         }
-        SceneFrame next = new SceneFrame();
-        next.revision = patch.revision;
-        next.viewportWidth = patch.viewportWidth;
-        next.viewportHeight = patch.viewportHeight;
+        SceneFrame next = newNextFrame(patch);
         next.nodes.addAll(frame.nodes);
         next.layers.addAll(frame.layers);
         next.resources.putAll(resources);
@@ -1071,6 +1078,9 @@ public final class SceneStore {
             if (layers.put(layer.layerId, layer) != null) {
                 return "duplicate scene layer id";
             }
+            if (candidate.processId != 0 && layer.windowId == 0) {
+                return "scene layer window missing";
+            }
         }
         Map<Integer, SceneNode> nodes = new HashMap<>();
         for (SceneNode node : candidate.nodes) {
@@ -1081,6 +1091,10 @@ public final class SceneStore {
         long totalResourceBytes = 0;
         for (SceneResource resource : candidate.resources.values()) {
             if (resource.bytes != null) totalResourceBytes += resource.bytes.length;
+            if (candidate.processId != 0 && resource.processId != 0
+                    && resource.processId != candidate.processId) {
+                return "scene resource process mismatch";
+            }
         }
         if (totalResourceBytes > SceneSemantics.MAX_RESOURCE_BYTES) {
             return "scene resources overflow";
@@ -1094,11 +1108,27 @@ public final class SceneStore {
             }
         }
         for (SceneNode node : candidate.nodes) {
-            if (!layers.containsKey(node.layerId)) {
+            SceneLayer layer = layers.get(node.layerId);
+            if (layer == null) {
                 return "scene node layer missing";
+            }
+            if (candidate.processId != 0) {
+                if (node.processId != candidate.processId) {
+                    return "scene node process mismatch";
+                }
+                if (node.windowId != layer.windowId) {
+                    return "scene node window mismatch";
+                }
             }
             if (node.parentId != -1 && !nodes.containsKey(node.parentId)) {
                 return "scene node parent missing";
+            }
+            if (node.parentId != -1) {
+                SceneNode parent = nodes.get(node.parentId);
+                if (parent != null && node.windowId != 0 && parent.windowId != 0
+                        && node.windowId != parent.windowId) {
+                    return "scene node parent window mismatch";
+                }
             }
             if (node.parentId == node.objectId) {
                 return "scene node parent cycle";

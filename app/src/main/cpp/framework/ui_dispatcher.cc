@@ -1,6 +1,8 @@
 #include "framework/ui_dispatcher.h"
 
 #include "core/framework_builtins.h"
+#include "core/interpreter.h"
+#include "vm/runtime_state.h"
 
 namespace dexvm::framework {
 
@@ -24,6 +26,7 @@ void GuestUiDispatcher::EnterUiTask() { serial_gate_.Enter(); }
 void GuestUiDispatcher::ExitUiTask() { serial_gate_.Exit(); }
 
 bool GuestUiDispatcher::BeginFrame(int64_t frame_time_nanos) {
+  state_.guest.frame_token++;
   bool pending = false;
   dexvm::runtime::DispatchGuestChoreographerFrame(
       state_, frame_time_nanos, &pending);

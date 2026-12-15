@@ -168,6 +168,8 @@ struct GuestVmState {
   std::map<VObject*, VObject*> view_layout_transition;
   std::unordered_map<VObject*, ClickEntry> click_entries;
   uint64_t click_generation = 0;
+  uint64_t next_snapshot_id = 1;
+  uint64_t frame_token = 1;
   std::vector<PopupRef> popup_refs;
   uint32_t next_popup_token = 1;
   VObject* focused_view = nullptr;

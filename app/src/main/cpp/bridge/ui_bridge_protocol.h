@@ -14,6 +14,7 @@
 // Host presenter 声明依赖 VM 对象类型；宿主物化器（Java）按同一线格式解析。
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -21,6 +22,7 @@
 
 #include "bridge/bridge.h"
 #include "render_contract/draw_model.h"
+#include "runtime_session/guest_window.h"
 
 namespace dexvm::bridge {
 
@@ -210,8 +212,17 @@ uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
                              dexvm::runtime::VObject* object);
 
 struct ViewSnapshot {
+  // Identity and frame metadata captured at the consistency point. The
+  // snapshot is a value object: after BuildSnapshotFromGuest returns, no field
+  // may reference mutable Guest Java state or a raw VObject*.
+  uint32_t process_id = 0;
+  uint64_t snapshot_id = 0;
+  uint64_t frame_token = 0;
+  uint64_t captured_at_nanos = 0;
   uint32_t revision = 0;
   std::vector<ViewNode> nodes; // 先根展开序（父在子前）
+  std::vector<session::GuestWindow> windows;
+  std::vector<std::array<int32_t, 4>> damage;
 };
 
 // ---- 增量 patch ----
