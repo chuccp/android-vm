@@ -51,10 +51,10 @@ public final class ToggleAdapter implements HostWidgetAdapter {
 
     @Override
     public void update(ViewBinding binding, SceneNode node) {
+        HostViewSupport.applyWidgetState(binding.view, node);
         if (binding.view instanceof TextView) {
             HostViewSupport.syncText((TextView) binding.view, node);
         }
-        HostViewSupport.applyWidgetState(binding.view, node);
         HostViewSupport.applyBackground(binding.view, node);
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;

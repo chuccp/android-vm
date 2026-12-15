@@ -40,7 +40,7 @@ sleep 5
 
 for _ in $(seq 1 12); do
   "$ADB" -s "$DEVICE_SERIAL" shell am start \
-    -n com.dexvm.host/.MainActivity >/dev/null 2>&1 || true
+    -n com.dexvm.host/.ui.MainActivity >/dev/null 2>&1 || true
   for _ in $(seq 1 5); do
     if curl -fsS "$MCP_BASE/health" 2>/dev/null | grep -q '"ok":true'; then
       break 2

@@ -1,95 +1,180 @@
 package java.util;
 
-/**
- * Minimal StringTokenizer. androidx.multidex uses it to parse the VM version,
- * so the constructor and token iteration must match the JDK contract.
- */
-public class StringTokenizer implements Enumeration<Object> {
-    private String mValue;
-    private int mPosition;
-    private int mMaxPosition;
-    private String mDelimiters;
-    private boolean mReturnDelims;
+import java.lang.*;
 
-    public StringTokenizer(String value, String delimiters, boolean returnDelims) {
-        mValue = value == null ? "" : value;
-        mDelimiters = delimiters == null ? "" : delimiters;
-        mReturnDelims = returnDelims;
-        mPosition = 0;
-        mMaxPosition = mValue.length();
+public
+class StringTokenizer implements Enumeration<Object> {
+    private int currentPosition;
+    private int newPosition;
+    private int maxPosition;
+    private String str;
+    private String delimiters;
+    private boolean retDelims;
+    private boolean delimsChanged;
+
+    private int maxDelimCodePoint;
+
+    private boolean hasSurrogates = false;
+
+    private int[] delimiterCodePoints;
+
+    private void setMaxDelimCodePoint() {
+        if (delimiters == null) {
+            maxDelimCodePoint = 0;
+            return;
+        }
+
+        int m = 0;
+        int c;
+        int count = 0;
+        for (int i = 0; i < delimiters.length(); i += Character.charCount(c)) {
+            c = delimiters.charAt(i);
+            if (c >= Character.MIN_HIGH_SURROGATE && c <= Character.MAX_LOW_SURROGATE) {
+                c = delimiters.codePointAt(i);
+                hasSurrogates = true;
+            }
+            if (m < c)
+                m = c;
+            count++;
+        }
+        maxDelimCodePoint = m;
+
+        if (hasSurrogates) {
+            delimiterCodePoints = new int[count];
+            for (int i = 0, j = 0; i < count; i++, j += Character.charCount(c)) {
+                c = delimiters.codePointAt(j);
+                delimiterCodePoints[i] = c;
+            }
+        }
     }
 
-    public StringTokenizer(String value, String delimiters) {
-        this(value, delimiters, false);
+    public StringTokenizer(String str, String delim, boolean returnDelims) {
+        currentPosition = 0;
+        newPosition = -1;
+        delimsChanged = false;
+        this.str = str;
+        maxPosition = str.length();
+        delimiters = delim;
+        retDelims = returnDelims;
+        setMaxDelimCodePoint();
     }
 
-    public StringTokenizer(String value) {
-        this(value, " \t\n\r\f", false);
+    public StringTokenizer(String str, String delim) {
+        this(str, delim, false);
     }
 
-    private boolean isDelimiter(char c) {
-        return mDelimiters.indexOf(c) >= 0;
+    public StringTokenizer(String str) {
+        this(str, " \t\n\r\f", false);
     }
 
-    public boolean hasMoreTokens() {
-        return scanTokenStart() < mMaxPosition;
-    }
+    private int skipDelimiters(int startPos) {
+        if (delimiters == null)
+            throw new NullPointerException();
 
-    private int scanTokenStart() {
-        int position = mPosition;
-        while (position < mMaxPosition) {
-            char c = mValue.charAt(position);
-            if (!isDelimiter(c)) break;
-            if (mReturnDelims) return position;
-            position++;
+        int position = startPos;
+        while (!retDelims && position < maxPosition) {
+            if (!hasSurrogates) {
+                char c = str.charAt(position);
+                if ((c > maxDelimCodePoint) || (delimiters.indexOf(c) < 0))
+                    break;
+                position++;
+            } else {
+                int c = str.codePointAt(position);
+                if ((c > maxDelimCodePoint) || !isDelimiter(c)) {
+                    break;
+                }
+                position += Character.charCount(c);
+            }
         }
         return position;
     }
 
-    public String nextToken() {
-        int start = scanTokenStart();
-        if (start >= mMaxPosition) throw new NoSuchElementException();
-        char first = mValue.charAt(start);
-        if (mReturnDelims && isDelimiter(first)) {
-            mPosition = start + 1;
-            return mValue.substring(start, start + 1);
+    private int scanToken(int startPos) {
+        int position = startPos;
+        while (position < maxPosition) {
+            if (!hasSurrogates) {
+                char c = str.charAt(position);
+                if ((c <= maxDelimCodePoint) && (delimiters.indexOf(c) >= 0))
+                    break;
+                position++;
+            } else {
+                int c = str.codePointAt(position);
+                if ((c <= maxDelimCodePoint) && isDelimiter(c))
+                    break;
+                position += Character.charCount(c);
+            }
         }
-        int end = start;
-        while (end < mMaxPosition && !isDelimiter(mValue.charAt(end))) end++;
-        mPosition = end;
-        return mValue.substring(start, end);
+        if (retDelims && (startPos == position)) {
+            if (!hasSurrogates) {
+                char c = str.charAt(position);
+                if ((c <= maxDelimCodePoint) && (delimiters.indexOf(c) >= 0))
+                    position++;
+            } else {
+                int c = str.codePointAt(position);
+                if ((c <= maxDelimCodePoint) && isDelimiter(c))
+                    position += Character.charCount(c);
+            }
+        }
+        return position;
     }
 
-    public String nextToken(String delimiters) {
-        mDelimiters = delimiters == null ? "" : delimiters;
+    private boolean isDelimiter(int codePoint) {
+        for (int delimiterCodePoint : delimiterCodePoints) {
+            if (delimiterCodePoint == codePoint) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean hasMoreTokens() {
+
+        newPosition = skipDelimiters(currentPosition);
+        return (newPosition < maxPosition);
+    }
+
+    public String nextToken() {
+
+        currentPosition = (newPosition >= 0 && !delimsChanged) ?
+            newPosition : skipDelimiters(currentPosition);
+
+        delimsChanged = false;
+        newPosition = -1;
+
+        if (currentPosition >= maxPosition)
+            throw new NoSuchElementException();
+        int start = currentPosition;
+        currentPosition = scanToken(currentPosition);
+        return str.substring(start, currentPosition);
+    }
+
+    public String nextToken(String delim) {
+        delimiters = delim;
+
+        delimsChanged = true;
+
+        setMaxDelimCodePoint();
+        return nextToken();
+    }
+
+    public boolean hasMoreElements() {
+        return hasMoreTokens();
+    }
+
+    public Object nextElement() {
         return nextToken();
     }
 
     public int countTokens() {
         int count = 0;
-        int position = mPosition;
-        while (position < mMaxPosition) {
-            char c = mValue.charAt(position);
-            if (isDelimiter(c)) {
-                if (mReturnDelims) count++;
-                position++;
-                continue;
-            }
-            while (position < mMaxPosition && !isDelimiter(mValue.charAt(position))) {
-                position++;
-            }
+        int currpos = currentPosition;
+        while (currpos < maxPosition) {
+            currpos = skipDelimiters(currpos);
+            if (currpos >= maxPosition)
+                break;
+            currpos = scanToken(currpos);
             count++;
         }
         return count;
-    }
-
-    @Override
-    public boolean hasMoreElements() {
-        return hasMoreTokens();
-    }
-
-    @Override
-    public Object nextElement() {
-        return nextToken();
     }
 }

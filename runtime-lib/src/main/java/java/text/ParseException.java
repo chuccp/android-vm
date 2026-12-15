@@ -1,11 +1,18 @@
 package java.text;
 
-/** Guest 侧 java.text.ParseException（lib owner）。 */
-public class ParseException extends Exception {
+public
+class ParseException extends Exception {
 
     private static final long serialVersionUID = 2703218443322787634L;
 
-    public ParseException(String message, int errorOffset) {
-        super(message);
+    public ParseException(String s, int errorOffset) {
+        super(s);
+        this.errorOffset = errorOffset;
     }
+
+    public int getErrorOffset () {
+        return errorOffset;
+    }
+
+    private int errorOffset;
 }

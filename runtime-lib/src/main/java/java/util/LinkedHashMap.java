@@ -21,7 +21,9 @@ public class LinkedHashMap<K, V> extends HashMap<K, V> {
         super(source);
     }
 
+    // ---- overlay：removeEldestEntry 钩子（OpenJDK 保护面）----
     protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
         return false;
     }
+
 }

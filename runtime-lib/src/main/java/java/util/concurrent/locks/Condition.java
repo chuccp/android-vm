@@ -1,8 +1,19 @@
 package java.util.concurrent.locks;
 
-/** Minimal Condition surface; backed by the owning lock's monitor. */
+import java.util.Date;
+import java.util.concurrent.TimeUnit;
+
 public interface Condition {
-    void await();
+
+    void await() throws InterruptedException;
+
+    void awaitUninterruptibly();
+
+    long awaitNanos(long nanosTimeout) throws InterruptedException;
+
+    boolean await(long time, TimeUnit unit) throws InterruptedException;
+
+    boolean awaitUntil(Date deadline) throws InterruptedException;
 
     void signal();
 

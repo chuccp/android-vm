@@ -43,6 +43,8 @@ public final class InputRouter {
     private final SurfaceController surfaces;
     private final HostViewBinder hostViews;
     private final SceneDiagnostics diagnostics;
+    private final PressFeedbackHost pressFeedback;
+    private int pressedMaterialHostObjectId;
 
     private View activePlugin;
     private int pressedLongObjectId;
@@ -90,6 +92,8 @@ public final class InputRouter {
         this.surfaces = surfaces;
         this.hostViews = hostViews;
         this.diagnostics = diagnostics;
+        this.pressFeedback = host instanceof PressFeedbackHost
+                ? (PressFeedbackHost) host : null;
         this.longPress = () -> {
             if (pressedLongObjectId != 0 && !longPressFired) {
                 longPressFired = true;
@@ -248,10 +252,13 @@ public final class InputRouter {
             if (rawGuestGesture) {
                 dispatchRawTouchCancel(event);
             }
+            if (pressFeedback != null) pressFeedback.endPressRipple();
+            clearHostPressed();
         }
         if (action == MotionEvent.ACTION_DOWN) {
             modalGesture = false;
             overlayOutsideGesture = false;
+            clearHostPressed();
             SceneLayer overlayLayer = overlay.activeOverlayLayer();
             float[] card = overlay.dialogCardRectForLayer(overlayLayer);
             boolean insideCard = card != null
@@ -311,9 +318,41 @@ public final class InputRouter {
         return false;
     }
 
+    private void pressHostView(SceneNode hit) {
+        clearHostPressed();
+        if (hit == null
+                || hit.renderPath != SceneSemantics.RENDER_PATH_HOST_VIEW
+                || !hit.isClickable()
+                || (hit.flags & SceneSemantics.FLAG_ENABLED) == 0) {
+            return;
+        }
+        View view = hostViews.viewFor(hit.objectId);
+        if (view == null || !view.isClickable() || !view.isEnabled()) return;
+        view.setPressed(true);
+        pressedMaterialHostObjectId = hit.objectId;
+    }
+
+    private void clearHostPressed() {
+        if (pressedMaterialHostObjectId == 0) return;
+        View view = hostViews.viewFor(pressedMaterialHostObjectId);
+        if (view != null) view.setPressed(false);
+        pressedMaterialHostObjectId = 0;
+    }
+
     public boolean onTouchEvent(MotionEvent event) {
         if (store.frame() == null || event == null) return false;
         int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            clearHostPressed();
+        }
+        if ((action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_CANCEL) && pressFeedback != null) {
+            pressFeedback.endPressRipple();
+        }
+        if (action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_CANCEL) {
+            clearHostPressed();
+        }
         if (hostPickerObjectId != 0) {
             dispatchHostPickerTouch(event);
             if (action == MotionEvent.ACTION_UP
@@ -352,6 +391,10 @@ public final class InputRouter {
                         if (rawGuestGesture) {
                             dispatchRawTouchCancel(event);
                         }
+                        if (pressFeedback != null) {
+                            pressFeedback.endPressRipple();
+                        }
+                        clearHostPressed();
                     }
                 }
             }
@@ -425,6 +468,11 @@ public final class InputRouter {
                     SceneNode hit = hitTester.hitTestInLayer(layer,
                             event.getX(), event.getY());
                     if (hit == null) continue;
+                    if (pressFeedback != null) {
+                        pressFeedback.startPressRipple(
+                                hit, event.getX(), event.getY());
+                    }
+                    pressHostView(hit);
                     gestureHitObjectId = hit.objectId;
                     final boolean insideDrawer = openDrawer != null
                             && overlayLayer == null

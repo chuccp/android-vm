@@ -1755,7 +1755,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
      */
     private void syncBackgroundColorFromDrawable() {
         Drawable background = mBackground;
-        if (background == null) return;
+        if (background == null) {
+            mBackgroundColor = 0;
+            return;
+        }
         if (background instanceof ColorDrawable) {
             mBackgroundColor = ((ColorDrawable) background).getColor();
         } else if (background instanceof android.graphics.drawable.GradientDrawable) {

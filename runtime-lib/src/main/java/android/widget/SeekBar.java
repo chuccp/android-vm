@@ -25,6 +25,22 @@ public class SeekBar extends ProgressBar {
         super(context, attrs, defStyleAttr, defStyleRes);
     }
 
+    /** Material SeekBar 的 wrap_content 高度来自轨道/滑块，不是 48dp 控件行。 */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        float density = 1f;
+        if (getContext() != null && getContext().getResources() != null) {
+            density = getContext().getResources().getDisplayMetrics().density;
+        }
+        if (density <= 0f) density = 1f;
+        int desiredWidth = Math.round(200f * density)
+                + getPaddingLeft() + getPaddingRight();
+        int desiredHeight = Math.round(18f * density)
+                + getPaddingTop() + getPaddingBottom();
+        setMeasuredDimension(resolveSize(desiredWidth, widthMeasureSpec),
+                resolveSize(desiredHeight, heightMeasureSpec));
+    }
+
     public interface OnSeekBarChangeListener {
         void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser);
 

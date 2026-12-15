@@ -4,281 +4,389 @@ import java.util.Date;
 import java.util.Locale;
 import java.util.TimeZone;
 
-/**
- * Guest 侧 java.text.SimpleDateFormat（lib owner）。
- *
- * <p>支持常用模式 token 的格式化与解析：yyyy/yy、MM/M、dd/d、HH/H、hh/h、mm/m、
- * ss/s、SSS、a、EEE，以及单引号字面包裹。时区取 TimeZone.getDefault 的原始偏移。
- * TextClock、日期显示与直跑线夹具都会直接构造它。
- */
 public class SimpleDateFormat extends DateFormat {
-
-    private static final String DEFAULT_PATTERN = "yyyy-MM-dd HH:mm:ss";
-
-    private String mPattern;
-    private boolean mLenient = true;
+    private String pattern;
+    private boolean lenient = true;
 
     public SimpleDateFormat() {
-        mPattern = DEFAULT_PATTERN;
+        this("M/d/yy, h:mm a", Locale.getDefault());
     }
 
     public SimpleDateFormat(String pattern) {
-        mPattern = pattern == null || pattern.length() == 0 ? DEFAULT_PATTERN : pattern;
+        this(pattern, Locale.getDefault());
     }
 
     public SimpleDateFormat(String pattern, Locale locale) {
-        this(pattern);
+        if (pattern == null) throw new NullPointerException("pattern");
+        this.pattern = pattern;
+        this.locale = locale == null ? Locale.getDefault() : locale;
     }
 
-    public SimpleDateFormat(String pattern, java.text.DateFormatSymbols symbols) {
-        this(pattern);
-    }
-
-    @Override
-    public String toPattern() {
-        return mPattern;
-    }
-
-    @Override
     public void applyPattern(String pattern) {
-        if (pattern != null && pattern.length() > 0) mPattern = pattern;
+        if (pattern == null) throw new NullPointerException("pattern");
+        this.pattern = pattern;
     }
 
-    public void applyLocalizedPattern(String pattern) {
-        applyPattern(pattern);
+    public String toPattern() {
+        return pattern;
     }
 
-    @Override
-    public boolean isLenient() {
-        return mLenient;
+    public String toLocalizedPattern() {
+        return pattern;
     }
 
-    @Override
     public void setLenient(boolean lenient) {
-        mLenient = lenient;
+        this.lenient = lenient;
     }
 
-    public StringBuffer format(Object obj, StringBuffer toAppendTo, Object pos) {
-        Date date = obj instanceof Date ? (Date) obj : new Date();
-        toAppendTo.append(format(date));
-        return toAppendTo;
+    public boolean isLenient() {
+        return lenient;
+    }
+
+    public void setTimeZone(TimeZone timeZone) {
+        this.timeZone = timeZone;
+    }
+
+    public TimeZone getTimeZone() {
+        return timeZone;
+    }
+
+    public final String format(Date date) {
+        return format(date, new StringBuffer(), new FieldPosition(0)).toString();
+    }
+
+    public StringBuffer format(Object value, StringBuffer target,
+            FieldPosition position) {
+        if (value instanceof Date) {
+            return format((Date) value, target, position);
+        }
+        if (value instanceof Number) {
+            return format(
+                    new Date(((Number) value).longValue()),
+                    target,
+                    position);
+        }
+        throw new IllegalArgumentException("Cannot format given Object");
     }
 
     @Override
-    public String format(Date date) {
-        final long millis = date == null ? System.currentTimeMillis() : date.getTime();
-        final int offset = getTimeZone().getRawOffset();
-        final long local = millis + offset;
-        final int millisOfSecond = (int) (local % 1000);
-        final long seconds = local / 1000;
-        final int second = (int) (seconds % 60);
-        final long minutes = seconds / 60;
-        final int minute = (int) (minutes % 60);
-        final long hours = minutes / 60;
-        final int hour = (int) (hours % 24);
-        final long days = hours / 24;
-
-        final int[] ymd = civilFromDays(days);
-        final int year = ymd[0];
-        final int month = ymd[1];
-        final int day = ymd[2];
-
-        final StringBuilder out = new StringBuilder();
-        int i = 0;
-        while (i < mPattern.length()) {
-            final char c = mPattern.charAt(i);
-            if (c == '\'') {
-                int end = mPattern.indexOf('\'', i + 1);
-                if (end < 0) end = mPattern.length();
-                out.append(mPattern, i + 1, end);
-                i = end + 1;
-                continue;
-            }
-            int run = 1;
-            while (i + run < mPattern.length() && mPattern.charAt(i + run) == c) run++;
-            switch (c) {
-                case 'y':
-                    out.append(run >= 4 ? pad(year, 4) : pad(year % 100, 2));
-                    break;
-                case 'M':
-                    out.append(run >= 2 ? pad(month + 1, 2) : String.valueOf(month + 1));
-                    break;
-                case 'd':
-                    out.append(run >= 2 ? pad(day, 2) : String.valueOf(day));
-                    break;
-                case 'H':
-                    out.append(run >= 2 ? pad(hour, 2) : String.valueOf(hour));
-                    break;
-                case 'h':
-                    int hour12 = hour % 12 == 0 ? 12 : hour % 12;
-                    out.append(run >= 2 ? pad(hour12, 2) : String.valueOf(hour12));
-                    break;
-                case 'm':
-                    out.append(run >= 2 ? pad(minute, 2) : String.valueOf(minute));
-                    break;
-                case 's':
-                    out.append(run >= 2 ? pad(second, 2) : String.valueOf(second));
-                    break;
-                case 'S':
-                    out.append(pad(millisOfSecond, run >= 3 ? 3 : run));
-                    break;
-                case 'a':
-                    out.append(hour < 12 ? "AM" : "PM");
-                    break;
-                case 'E':
-                    out.append(weekDayName(days));
-                    break;
-                default:
-                    out.append(c);
-                    break;
-            }
-            i += run;
-        }
-        return out.toString();
+    public StringBuffer format(Date date, StringBuffer target,
+            FieldPosition position) {
+        target.append(formatPattern(date.getTime()));
+        return target;
     }
 
     @Override
     public Date parse(String source) throws ParseException {
-        if (source == null) throw new ParseException("null source", 0);
+        return new Date(parsePattern(source));
+    }
+
+    @Override
+    public Object clone() {
+        SimpleDateFormat copy = new SimpleDateFormat(pattern, locale);
+        copy.timeZone = timeZone;
+        copy.lenient = lenient;
+        return copy;
+    }
+
+    private String formatPattern(long millis) {
+        long localMillis = millis + timeZone.getOffset(millis);
+        long epochDay = floorDiv(localMillis, 86_400_000L);
+        int[] date = dateFromEpochDay(epochDay);
+        int millisOfDay = (int) floorMod(localMillis, 86_400_000L);
+        int hour = millisOfDay / 3_600_000;
+        int minute = millisOfDay / 60_000 % 60;
+        int second = millisOfDay / 1000 % 60;
+        int millisecond = millisOfDay % 1000;
+        int weekday = (int) floorMod(epochDay + 4, 7);
+
+        StringBuilder output = new StringBuilder(pattern.length() + 16);
+        for (int index = 0; index < pattern.length();) {
+            char token = pattern.charAt(index);
+            if (token == '\'') {
+                index++;
+                while (index < pattern.length() &&
+                        pattern.charAt(index) != '\'') {
+                    output.append(pattern.charAt(index++));
+                }
+                if (index < pattern.length()) index++;
+                continue;
+            }
+            if (!isPatternLetter(token)) {
+                output.append(token);
+                index++;
+                continue;
+            }
+            int end = index + 1;
+            while (end < pattern.length() &&
+                    pattern.charAt(end) == token) {
+                end++;
+            }
+            int count = end - index;
+            switch (token) {
+                case 'y':
+                    int year = count == 2 ? date[0] % 100 : date[0];
+                    appendNumber(output, year, count == 1 ? 1 : count);
+                    break;
+                case 'M':
+                    if (count >= 4) {
+                        output.append(LONG_MONTHS[date[1] - 1]);
+                    } else if (count == 3) {
+                        output.append(MONTHS[date[1] - 1]);
+                    } else {
+                        appendNumber(output, date[1], count);
+                    }
+                    break;
+                case 'd':
+                    appendNumber(output, date[2], count);
+                    break;
+                case 'H':
+                    appendNumber(output, hour, count);
+                    break;
+                case 'h':
+                    appendNumber(output, hour % 12 == 0 ? 12 : hour % 12, count);
+                    break;
+                case 'm':
+                    appendNumber(output, minute, count);
+                    break;
+                case 's':
+                    appendNumber(output, second, count);
+                    break;
+                case 'S':
+                    appendNumber(output, millisecond, Math.max(3, count));
+                    break;
+                case 'a':
+                    output.append(hour < 12 ? "AM" : "PM");
+                    break;
+                case 'E':
+                    output.append(WEEKDAYS[weekday]);
+                    break;
+                case 'z':
+                    output.append(timeZone.getID());
+                    break;
+                case 'Z':
+                    appendZone(output, timeZone.getRawOffset());
+                    break;
+                default:
+                    for (int repeat = 0; repeat < count; repeat++) {
+                        output.append(token);
+                    }
+                    break;
+            }
+            index = end;
+        }
+        return output.toString();
+    }
+
+    private long parsePattern(String source) throws ParseException {
         int year = 1970;
-        int month = 0;
+        int month = 1;
         int day = 1;
         int hour = 0;
         int minute = 0;
         int second = 0;
-        int millis = 0;
+        int millisecond = 0;
+        boolean twelveHour = false;
+        boolean afternoon = false;
+        int cursor = 0;
 
-        int si = 0;
-        int pi = 0;
-        while (pi < mPattern.length()) {
-            final char c = mPattern.charAt(pi);
-            if (c == '\'') {
-                int end = mPattern.indexOf('\'', pi + 1);
-                if (end < 0) end = mPattern.length();
-                si += (end - pi - 1);
-                pi = end + 1;
+        for (int index = 0; index < pattern.length();) {
+            char token = pattern.charAt(index);
+            if (token == '\'') {
+                index++;
+                while (index < pattern.length() &&
+                        pattern.charAt(index) != '\'') {
+                    if (cursor >= source.length() ||
+                            source.charAt(cursor++) != pattern.charAt(index++)) {
+                        throw new ParseException("Unparseable date", cursor);
+                    }
+                }
+                if (index < pattern.length()) index++;
                 continue;
             }
-            int run = 1;
-            while (pi + run < mPattern.length() && mPattern.charAt(pi + run) == c) run++;
-            switch (c) {
-                case 'y': {
-                    int[] read = readNumber(source, si, run >= 4 ? 4 : 2);
-                    if (read == null) return lenientFallback(source);
-                    year = run >= 4 ? read[0] : 2000 + read[0];
-                    si = read[1];
-                    break;
+            if (!isPatternLetter(token)) {
+                if (cursor >= source.length() ||
+                        source.charAt(cursor++) != token) {
+                    throw new ParseException("Unparseable date", cursor);
                 }
-                case 'M': {
-                    int[] read = readNumber(source, si, run >= 2 ? 2 : 1);
-                    if (read == null) return lenientFallback(source);
-                    month = read[0] - 1;
-                    si = read[1];
-                    break;
+                index++;
+                continue;
+            }
+            int end = index + 1;
+            while (end < pattern.length() &&
+                    pattern.charAt(end) == token) {
+                end++;
+            }
+            int count = end - index;
+            int value = 0;
+            if (isDigitToken(token)) {
+                int width = token == 'M' && count >= 3 ? 0 :
+                    (count == 1 ? 1 : count);
+                if (width > 0) {
+                    if (cursor + width > source.length()) {
+                        throw new ParseException("Unparseable date", cursor);
+                    }
+                    for (int digit = 0; digit < width; digit++) {
+                        char character = source.charAt(cursor++);
+                        if (character < '0' || character > '9') {
+                            throw new ParseException("Unparseable date", cursor);
+                        }
+                        value = value * 10 + character - '0';
+                    }
                 }
-                case 'd': {
-                    int[] read = readNumber(source, si, run >= 2 ? 2 : 1);
-                    if (read == null) return lenientFallback(source);
-                    day = read[0];
-                    si = read[1];
+            }
+            switch (token) {
+                case 'y': year = value < 100 ? 2000 + value : value; break;
+                case 'M': month = value; break;
+                case 'd': day = value; break;
+                case 'H': hour = value; break;
+                case 'h': hour = value; twelveHour = true; break;
+                case 'm': minute = value; break;
+                case 's': second = value; break;
+                case 'S':
+                    millisecond = value;
+                    for (int digits = count; digits < 3; digits++) {
+                        millisecond *= 10;
+                    }
                     break;
-                }
-                case 'H':
-                case 'h': {
-                    int[] read = readNumber(source, si, run >= 2 ? 2 : 1);
-                    if (read == null) return lenientFallback(source);
-                    hour = read[0];
-                    si = read[1];
+                case 'a':
+                    if (cursor + 2 <= source.length()) {
+                        String marker = source.substring(cursor, cursor + 2);
+                        if ("PM".equalsIgnoreCase(marker)) afternoon = true;
+                        else if (!"AM".equalsIgnoreCase(marker)) {
+                            throw new ParseException("Unparseable date", cursor);
+                        }
+                        cursor += 2;
+                    }
                     break;
-                }
-                case 'm': {
-                    int[] read = readNumber(source, si, run >= 2 ? 2 : 1);
-                    if (read == null) return lenientFallback(source);
-                    minute = read[0];
-                    si = read[1];
-                    break;
-                }
-                case 's': {
-                    int[] read = readNumber(source, si, run >= 2 ? 2 : 1);
-                    if (read == null) return lenientFallback(source);
-                    second = read[0];
-                    si = read[1];
-                    break;
-                }
-                case 'S': {
-                    int[] read = readNumber(source, si, run);
-                    if (read == null) return lenientFallback(source);
-                    millis = read[0];
-                    si = read[1];
-                    break;
-                }
                 default:
-                    si++;
+                    cursor += count;
                     break;
             }
-            pi += run;
+            index = end;
         }
-
-        final long days = daysFromCivil(year, month, day);
-        final long localMillis = days * 86400000L + hour * 3600000L + minute * 60000L
-                + second * 1000L + millis;
-        return new Date(localMillis - getTimeZone().getRawOffset());
-    }
-
-    private Date lenientFallback(String source) {
-        if (!mLenient) return new Date(0L);
-        return new Date(0L);
-    }
-
-    private static int[] readNumber(String source, int from, int maxDigits) {
-        int i = from;
-        while (i < source.length() && !Character.isDigit(source.charAt(i))) i++;
-        if (i >= source.length()) return null;
-        final int start = i;
-        while (i < source.length() && Character.isDigit(source.charAt(i))
-                && i - start < Math.max(maxDigits, 1)) {
-            i++;
+        if (cursor != source.length()) {
+            throw new ParseException("Unparseable date", cursor);
         }
-        if (i == start) return null;
-        return new int[] {Integer.parseInt(source.substring(start, i)), i};
+        if (twelveHour) {
+            hour %= 12;
+            if (afternoon) hour += 12;
+        }
+        if (month < 1 || month > 12 || day < 1 ||
+                day > lengthOfMonth(year, month) ||
+                hour > 23 || minute > 59 || second > 60) {
+            throw new ParseException("Unparseable date", 0);
+        }
+        long epochDay = toEpochDay(year, month, day);
+        long localMillis = epochDay * 86_400_000L +
+            hour * 3_600_000L + minute * 60_000L +
+            second * 1000L + millisecond;
+        return localMillis - timeZone.getOffset(
+            localMillis - timeZone.getRawOffset());
     }
 
-    private static String pad(int value, int width) {
-        String text = String.valueOf(Math.abs(value));
-        StringBuilder sb = new StringBuilder();
-        for (int i = text.length(); i < width; i++) sb.append('0');
-        if (value < 0) sb.append('-');
-        return sb.append(text).toString();
+    private static boolean isPatternLetter(char value) {
+        return value >= 'a' && value <= 'z' ||
+            value >= 'A' && value <= 'Z';
     }
 
-    /** 公历日 -> 年月日（Howard Hinnant 的 civil_from_days 算法）。 */
-    private static int[] civilFromDays(long days) {
-        long z = days + 719468;
-        long era = (z >= 0 ? z : z - 146096) / 146097;
-        long doe = z - era * 146097;
-        long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        long y = yoe + era * 400;
-        long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        long mp = (5 * doy + 2) / 153;
-        long d = doy - (153 * mp + 2) / 5 + 1;
-        long m = mp + (mp < 10 ? 3 : -9);
-        int year = (int) (y + (m <= 2 ? 1 : 0));
-        return new int[] {year, (int) (m - 1), (int) d};
+    private static boolean isDigitToken(char value) {
+        return value == 'y' || value == 'M' || value == 'd' ||
+            value == 'H' || value == 'h' || value == 'm' ||
+            value == 's' || value == 'S';
     }
 
-    private static long daysFromCivil(int year, int month, int day) {
-        long y = year - (month <= 1 ? 1 : 0);
-        long era = (y >= 0 ? y : y - 399) / 400;
-        long yoe = y - era * 400;
-        long doy = (153 * (month + (month > 1 ? -2 : 10)) + 2) / 5 + day - 1;
-        long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        return era * 146097 + doe - 719468;
+    private static void appendNumber(StringBuilder output, int value, int width) {
+        String text = Integer.toString(value);
+        for (int index = text.length(); index < width; index++) {
+            output.append('0');
+        }
+        output.append(text);
     }
 
-    private static String weekDayName(long days) {
-        int index = (int) ((days + 4) % 7);
-        if (index < 0) index += 7;
-        String[] names = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-        return names[index];
+    private static void appendZone(StringBuilder output, int offset) {
+        int minutes = offset / 60_000;
+        output.append(minutes < 0 ? '-' : '+');
+        minutes = minutes < 0 ? -minutes : minutes;
+        appendNumber(output, minutes / 60, 2);
+        appendNumber(output, minutes % 60, 2);
     }
+
+    private static int[] dateFromEpochDay(long epochDay) {
+        int low = -999_999_999;
+        int high = 999_999_999;
+        while (low < high) {
+            int middle = low + (high - low + 1) / 2;
+            if (toEpochDay(middle, 1, 1) <= epochDay) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        int dayOfYear = (int) (epochDay - toEpochDay(low, 1, 1)) + 1;
+        int month = 1;
+        while (dayOfYear > lengthOfMonth(low, month)) {
+            dayOfYear -= lengthOfMonth(low, month++);
+        }
+        return new int[] {low, month, dayOfYear};
+    }
+
+    private static int lengthOfMonth(int year, int month) {
+        if (month == 2) return isLeapYear(year) ? 29 : 28;
+        return DAYS_PER_MONTH[month - 1];
+    }
+
+    private static boolean isLeapYear(int year) {
+        return (year & 3) == 0 &&
+            (year % 100 != 0 || year % 400 == 0);
+    }
+
+    private static long toEpochDay(int year, int month, int day) {
+        long y = year;
+        long m = month;
+        long total = 365L * y;
+        if (y >= 0) {
+            total += (y + 3) / 4 - (y + 99) / 100 + (y + 399) / 400;
+        } else {
+            total -= y / -4 - y / -100 + y / -400;
+        }
+        total += (367L * m - 362L) / 12L + day - 1;
+        if (m > 2) total -= isLeapYear(year) ? 1 : 2;
+        return total - 719_528L;
+    }
+
+    private static long floorDiv(long value, long divisor) {
+        long result = value / divisor;
+        if ((value ^ divisor) < 0 && result * divisor != value) result--;
+        return result;
+    }
+
+    private static long floorMod(long value, long divisor) {
+        return value - floorDiv(value, divisor) * divisor;
+    }
+
+    private static final int[] DAYS_PER_MONTH =
+        {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    private static final String[] MONTHS =
+        {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    private static final String[] LONG_MONTHS =
+        {"January", "February", "March", "April", "May", "June",
+         "July", "August", "September", "October", "November", "December"};
+    private static final String[] WEEKDAYS =
+        {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+    // ---- overlay：Format 面 API 补全 ----
+    @Override
+    public Object parseObject(String source, java.text.ParsePosition pos) {
+        try {
+            return parse(source);
+        } catch (java.text.ParseException e) {
+            return null;
+        }
+    }
+
+    public void set2DigitYearStart(Date startDate) {
+    }
+
 }

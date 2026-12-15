@@ -30,15 +30,19 @@ val guestJavaRoot = projectDir.resolve("src/main/java")
 val guestJavaCoreRoot = guestJavaRoot.resolve("java")
 val guestJavaExtendedRoot = guestJavaRoot.resolve("javax")
 val guestJavaJdkRoot = guestJavaRoot.resolve("jdk")
+val guestJavaSunRoot = guestJavaRoot.resolve("sun")
 val guestJavaCoreClasses = layout.buildDirectory.dir("guest-java-core-classes")
 val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
     source(fileTree(guestJavaRoot) {
         include("java/**")
         include("javax/**")
         include("jdk/**")
+        include("sun/**")
     })
     classpath = guestJavaBootLibraries
     destinationDirectory.set(guestJavaCoreClasses)
+    sourceCompatibility = JavaVersion.VERSION_17.toString()
+    targetCompatibility = JavaVersion.VERSION_17.toString()
     options.encoding = "UTF-8"
     options.compilerArgs.addAll(
         listOf(
@@ -54,7 +58,20 @@ val guestJavaCoreJar = tasks.register<Jar>("guestJavaCoreJar") {
     dependsOn(compileGuestJavaCore)
     archiveFileName.set("guest-java-core.jar")
     destinationDirectory.set(layout.buildDirectory.dir("guest-java-core"))
-    from(guestJavaCoreClasses)
+    val builtinClassPatterns = rootProject.file(
+        "app/src/main/cpp/core/builtin_classes.def",
+    ).readLines().mapNotNull { line ->
+        Regex("""DEXVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("L([^;]+);"\)""")
+            .find(line)?.groupValues?.get(1)
+    }.flatMap { descriptor ->
+        // The VM builtin is authoritative. Its nested classes are compiled
+        // only to satisfy the restored JDK sources' compile-time API; they
+        // cannot be dexed without their nest host (the excluded builtin).
+        listOf("$descriptor.class", "$descriptor\$*.class")
+    }
+    from(guestJavaCoreClasses) {
+        exclude(builtinClassPatterns)
+    }
 }
 
 dependencies {
@@ -70,11 +87,13 @@ afterEvaluate {
             val coreRoot = guestJavaCoreRoot.toPath()
             val extendedRoot = guestJavaExtendedRoot.toPath()
             val jdkRoot = guestJavaJdkRoot.toPath()
+            val sunRoot = guestJavaSunRoot.toPath()
             setSource(source.filter {
                 val path = it.toPath()
                 !path.startsWith(coreRoot)
                         && !path.startsWith(extendedRoot)
                         && !path.startsWith(jdkRoot)
+                        && !path.startsWith(sunRoot)
             })
         }
     }

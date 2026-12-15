@@ -272,6 +272,12 @@ public final class MainActivity extends FragmentActivity {
             nettyButton.setOnClickListener(view ->
                     startNettyHttpServer());
         }
+        Button secondActivityButton =
+                (Button) findViewById(R.id.runtime_second_activity_action);
+        if (secondActivityButton != null) {
+            secondActivityButton.setOnClickListener(view ->
+                    startActivity(new Intent(MainActivity.this, SecondActivity.class)));
+        }
         runtimePanel = new RuntimePanel(this);
         initializeMedia();
         runtimePanel.updateUiCycle(
@@ -993,6 +999,37 @@ public final class MainActivity extends FragmentActivity {
                             new int[] {android.R.id.text1});
             expandable.setAdapter(adapter);
             expandable.expandGroup(0);
+            final TextView treeStatus =
+                    (TextView) findViewById(R.id.runtime_sdk_expandable_status);
+            expandable.setOnGroupClickListener(
+                    new ExpandableListView.OnGroupClickListener() {
+                        @Override
+                        public boolean onGroupClick(ExpandableListView parent,
+                                                    View view, int groupPosition,
+                                                    long id) {
+                            if (treeStatus != null) {
+                                treeStatus.setText(
+                                        getString(R.string.sdk_tree_group_clicked)
+                                                + (groupPosition + 1));
+                            }
+                            return false;
+                        }
+                    });
+            expandable.setOnChildClickListener(
+                    new ExpandableListView.OnChildClickListener() {
+                        @Override
+                        public boolean onChildClick(ExpandableListView parent,
+                                                    View view, int groupPosition,
+                                                    int childPosition, long id) {
+                            if (treeStatus != null) {
+                                treeStatus.setText(
+                                        getString(R.string.sdk_tree_child_clicked)
+                                                + (groupPosition + 1) + "."
+                                                + (childPosition + 1));
+                            }
+                            return true;
+                        }
+                    });
         }
     }
 

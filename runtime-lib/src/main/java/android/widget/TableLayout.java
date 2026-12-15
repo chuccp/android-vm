@@ -12,17 +12,21 @@ public class TableLayout extends LinearLayout {
 
     public TableLayout(Context context) {
         super(context);
+        setOrientation(VERTICAL);
     }
 
     public TableLayout(Context context, AttributeSet attrs) {
         super(context, attrs);
+        setOrientation(VERTICAL);
     }
 
     public TableLayout(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        setOrientation(VERTICAL);
     }
 
     public TableLayout(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        setOrientation(VERTICAL);
     }
 }

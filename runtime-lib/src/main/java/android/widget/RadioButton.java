@@ -13,18 +13,31 @@ public class RadioButton extends CompoundButton {
 
     public RadioButton(Context context) {
         super(context);
+        setAllCaps(false);
+        clearButtonMetrics();
     }
 
     public RadioButton(Context context, AttributeSet attrs) {
         super(context, attrs);
+        setAllCaps(false);
+        clearButtonMetrics();
     }
 
     public RadioButton(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        setAllCaps(false);
+        clearButtonMetrics();
     }
 
     public RadioButton(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        setAllCaps(false);
+        clearButtonMetrics();
+    }
+
+    private void clearButtonMetrics() {
+        setMinimumWidth(0);
+        setMinimumHeight(0);
     }
 
     /** AOSP 语义：已选中的 RadioButton 再次点击不会取消选中。 */

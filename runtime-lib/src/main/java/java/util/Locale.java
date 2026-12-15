@@ -1,47 +1,84 @@
 package java.util;
 
-/**
- * Guest 侧 java.util.Locale（lib owner）。
- *
- * <p>按 AOSP 公开面提供语言/国家/变体三元组、常用常量与 equals/hashCode/toString；
- * 默认 Locale 固定为 ROOT（VM 没有系统语言状态可查，不伪造宿主 Locale）。
- */
 public final class Locale {
-
     public static final Locale ROOT = new Locale("", "", "");
-
+    public static final Locale US = new Locale("en", "US", "");
+    public static final Locale CHINA = new Locale("zh", "CN", "");
     public static final Locale ENGLISH = new Locale("en", "", "");
 
-    public static final Locale US = new Locale("en", "US", "");
-
-    public static final Locale CHINA = new Locale("zh", "CN", "");
-
-    public static final Locale CHINESE = new Locale("zh", "", "");
+    private static Locale defaultLocale = US;
 
     private final String language;
     private final String country;
     private final String variant;
 
-    public Locale(String language) {
-        this(language, "", "");
+    public Locale(String language, String country, String variant) {
+        this.language = normalizeLanguage(language);
+        this.country = normalizeCountry(country);
+        this.variant = variant == null ? "" : variant;
     }
 
     public Locale(String language, String country) {
         this(language, country, "");
     }
 
-    public Locale(String language, String country, String variant) {
-        this.language = language == null ? "" : language;
-        this.country = country == null ? "" : country;
-        this.variant = variant == null ? "" : variant;
+    public Locale(String language) {
+        this(language, "", "");
+    }
+
+    public static Locale getDefault(Category category) {
+        return getDefault();
+    }
+
+    public static void setDefault(Category category, Locale locale) {
+        setDefault(locale);
+    }
+
+    public String getDisplayName(Locale locale) {
+        return getDisplayName();
+    }
+
+    public String getDisplayLanguage(Locale locale) {
+        return getDisplayLanguage();
+    }
+
+    public String getDisplayCountry(Locale locale) {
+        return getDisplayCountry();
     }
 
     public static Locale getDefault() {
-        return ROOT;
+        return defaultLocale;
     }
 
     public static void setDefault(Locale locale) {
-        // VM 侧没有系统语言状态；保留接口形态，不改全局默认。
+        if (locale == null) throw new NullPointerException("locale");
+        defaultLocale = locale;
+    }
+
+    public static Locale forLanguageTag(String tag) {
+        if (tag == null) throw new NullPointerException("languageTag");
+        String normalized = tag.replace('_', '-');
+        String[] parts = normalized.split("-", -1);
+        String language = parts.length > 0 ? parts[0] : "";
+        String country = "";
+        String variant = "";
+        if (parts.length > 1) {
+            if (parts[1].length() == 2 ||
+                    parts[1].length() == 3) {
+                country = parts[1];
+            } else {
+                variant = parts[1];
+            }
+        }
+        if (parts.length > 2) {
+            StringBuilder remaining = new StringBuilder();
+            for (int index = 2; index < parts.length; index++) {
+                if (remaining.length() > 0) remaining.append('_');
+                remaining.append(parts[index]);
+            }
+            variant = remaining.toString();
+        }
+        return new Locale(language, country, variant);
     }
 
     public String getLanguage() {
@@ -56,62 +93,113 @@ public final class Locale {
         return variant;
     }
 
-    public String getISO3Language() {
+    public String toLanguageTag() {
+        if (language.isEmpty()) return "und";
+        return country.isEmpty() ? language : language + "-" + country;
+    }
+
+    public String getDisplayName() {
+        return toString();
+    }
+
+    public String getDisplayLanguage() {
         return language;
     }
 
-    public String getISO3Country() {
+    public String getDisplayCountry() {
         return country;
-    }
-
-    public boolean isOpaque() {
-        return true;
-    }
-
-    public String toLanguageTag() {
-        StringBuilder out = new StringBuilder(language);
-        if (country.length() > 0) {
-            out.append('-').append(country);
-        }
-        return out.toString();
-    }
-
-    public static Locale forLanguageTag(String tag) {
-        if (tag == null || tag.length() == 0) return ROOT;
-        int dash = -1;
-        for (int i = 0; i < tag.length(); i++) {
-            if (tag.charAt(i) == '-') {
-                dash = i;
-                break;
-            }
-        }
-        if (dash < 0) return new Locale(tag);
-        return new Locale(tag.substring(0, dash), tag.substring(dash + 1));
     }
 
     @Override
     public String toString() {
-        if (language.length() == 0 && country.length() == 0 && variant.length() == 0) {
-            return "und";
-        }
-        StringBuilder out = new StringBuilder(language);
-        if (country.length() > 0) out.append('_').append(country);
-        if (variant.length() > 0) out.append('_').append(variant);
-        return out.toString();
+        StringBuilder result = new StringBuilder(language);
+        if (!country.isEmpty()) result.append('_').append(country);
+        if (!variant.isEmpty()) result.append('_').append(variant);
+        return result.length() == 0 ? "" : result.toString();
     }
 
     @Override
-    public boolean equals(Object obj) {
-        if (this == obj) return true;
-        if (!(obj instanceof Locale)) return false;
-        Locale other = (Locale) obj;
-        return language.equals(other.language)
-                && country.equals(other.country)
-                && variant.equals(other.variant);
+    public boolean equals(Object other) {
+        if (this == other) return true;
+        if (!(other instanceof Locale)) return false;
+        Locale locale = (Locale) other;
+        return language.equals(locale.language) &&
+            country.equals(locale.country) &&
+            variant.equals(locale.variant);
     }
 
     @Override
     public int hashCode() {
-        return language.hashCode() ^ country.hashCode() ^ variant.hashCode();
+        return javaHash(language) ^ javaHash(country) ^ javaHash(variant);
     }
+
+    private static int javaHash(String value) {
+        int result = 0;
+        for (int index = 0; index < value.length(); index++) {
+            result = 31 * result + value.charAt(index);
+        }
+        return result;
+    }
+
+    private static String normalizeLanguage(String value) {
+        return normalize(value, false);
+    }
+
+    private static String normalizeCountry(String value) {
+        return normalize(value, true);
+    }
+
+    private static String normalize(String value, boolean upper) {
+        if (value == null) return "";
+        StringBuilder output = new StringBuilder(value.length());
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (upper && character >= 'a' && character <= 'z') {
+                character = (char) (character - ('a' - 'A'));
+            } else if (!upper && character >= 'A' && character <= 'Z') {
+                character = (char) (character + ('a' - 'A'));
+            }
+            output.append(character);
+        }
+        return output.toString();
+    }
+
+    // ---- overlay：Category/getInstance/getScript/getBaseLocale/stripExtensions
+    // API 补全（供 ResourceBundle/DateFormatSymbols/Scanner 等全量源编译）----
+    public enum Category {
+        DISPLAY(""),
+        FORMAT("");
+
+        private final String key;
+
+        Category(String key) {
+            this.key = key;
+        }
+    }
+
+    public String getScript() {
+        return "";
+    }
+
+    public String getUnicodeLocaleType(String key) {
+        return null;
+    }
+
+    public Locale stripExtensions() {
+        return this;
+    }
+
+    public sun.util.locale.BaseLocale getBaseLocale() {
+        return sun.util.locale.BaseLocale.getInstance(language, "", country, variant);
+    }
+
+    public static Locale getInstance(String language, String country, String variant) {
+        return new Locale(language, country, variant);
+    }
+
+    public static Locale getInstance(String language, String script, String country,
+                                     String variant, java.util.Set<String> extensions) {
+        return new Locale(language, country, variant);
+    }
+
 }

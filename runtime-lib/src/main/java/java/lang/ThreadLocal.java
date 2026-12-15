@@ -1,27 +1,22 @@
 package java.lang;
+import jdk.internal.misc.TerminatingThreadLocal;
 
-import java.lang.ref.WeakReference;
+import java.lang.ref.*;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-/**
- * Guest Java ThreadLocal state backed by a per-Thread map.
- *
- * <p>The VM supplies Thread identity and GC semantics; this class owns the
- * weak-key map and its remove/cleanup behavior.
- */
 public class ThreadLocal<T> {
+
+    private final int threadLocalHashCode = nextHashCode();
+
+    private static AtomicInteger nextHashCode =
+        new AtomicInteger();
+
     private static final int HASH_INCREMENT = 0x61c88647;
-    private static int nextHashCode;
 
-    private final int threadLocalHashCode = nextThreadLocalHashCode();
-
-    public ThreadLocal() {
-    }
-
-    private static synchronized int nextThreadLocalHashCode() {
-        int result = nextHashCode;
-        nextHashCode += HASH_INCREMENT;
-        return result;
+    private static int nextHashCode() {
+        return nextHashCode.getAndAdd(HASH_INCREMENT);
     }
 
     protected T initialValue() {
@@ -29,71 +24,86 @@ public class ThreadLocal<T> {
     }
 
     public static <S> ThreadLocal<S> withInitial(Supplier<? extends S> supplier) {
-        if (supplier == null) throw new NullPointerException("supplier");
-        return new SuppliedThreadLocal<S>(supplier);
+        return new SuppliedThreadLocal<>(supplier);
+    }
+
+    public ThreadLocal() {
     }
 
     public T get() {
-        Thread thread = Thread.currentThread();
-        ThreadLocalMap map = getMap(thread);
+        Thread t = Thread.currentThread();
+        ThreadLocalMap map = getMap(t);
         if (map != null) {
-            ThreadLocalMap.Entry entry = map.getEntry(this);
-            if (entry != null) {
+            ThreadLocalMap.Entry e = map.getEntry(this);
+            if (e != null) {
                 @SuppressWarnings("unchecked")
-                T value = (T) entry.value;
-                return value;
+                T result = (T)e.value;
+                return result;
             }
         }
-        return setInitialValue(thread);
+        return setInitialValue();
     }
 
-    public void set(T value) {
-        Thread thread = Thread.currentThread();
-        ThreadLocalMap map = getMap(thread);
-        if (map != null) {
-            map.set(this, value);
-        } else {
-            createMap(thread, value);
-        }
+    boolean isPresent() {
+        Thread t = Thread.currentThread();
+        ThreadLocalMap map = getMap(t);
+        return map != null && map.getEntry(this) != null;
     }
 
-    public void remove() {
-        ThreadLocalMap map = getMap(Thread.currentThread());
-        if (map != null) map.remove(this);
-    }
-
-    protected T childValue(T parentValue) {
-        return parentValue;
-    }
-
-    ThreadLocalMap getMap(Thread thread) {
-        return thread.threadLocals;
-    }
-
-    void createMap(Thread thread, T firstValue) {
-        thread.threadLocals = new ThreadLocalMap(this, firstValue);
-    }
-
-    private T setInitialValue(Thread thread) {
+    private T setInitialValue() {
         T value = initialValue();
-        ThreadLocalMap map = getMap(thread);
+        Thread t = Thread.currentThread();
+        ThreadLocalMap map = getMap(t);
         if (map != null) {
             map.set(this, value);
         } else {
-            createMap(thread, value);
+            createMap(t, value);
+        }
+        if (this instanceof TerminatingThreadLocal) {
+            TerminatingThreadLocal.register((TerminatingThreadLocal<?>) this);
         }
         return value;
     }
 
-    static ThreadLocalMap createInheritedMap(ThreadLocalMap parentMap) {
-        return parentMap == null ? null : new ThreadLocalMap(parentMap);
+    public void set(T value) {
+        Thread t = Thread.currentThread();
+        ThreadLocalMap map = getMap(t);
+        if (map != null) {
+            map.set(this, value);
+        } else {
+            createMap(t, value);
+        }
     }
 
-    private static final class SuppliedThreadLocal<T> extends ThreadLocal<T> {
+     public void remove() {
+         ThreadLocalMap m = getMap(Thread.currentThread());
+         if (m != null) {
+             m.remove(this);
+         }
+     }
+
+    ThreadLocalMap getMap(Thread t) {
+        return t.threadLocals;
+    }
+
+    void createMap(Thread t, T firstValue) {
+        t.threadLocals = new ThreadLocalMap(this, firstValue);
+    }
+
+    static ThreadLocalMap createInheritedMap(ThreadLocalMap parentMap) {
+        return new ThreadLocalMap(parentMap);
+    }
+
+    T childValue(T parentValue) {
+        throw new UnsupportedOperationException();
+    }
+
+    static final class SuppliedThreadLocal<T> extends ThreadLocal<T> {
+
         private final Supplier<? extends T> supplier;
 
         SuppliedThreadLocal(Supplier<? extends T> supplier) {
-            this.supplier = supplier;
+            this.supplier = Objects.requireNonNull(supplier);
         }
 
         @Override
@@ -103,172 +113,268 @@ public class ThreadLocal<T> {
     }
 
     static class ThreadLocalMap {
+
         static class Entry extends WeakReference<ThreadLocal<?>> {
+
             Object value;
 
-            Entry(ThreadLocal<?> key, Object value) {
-                super(key);
-                this.value = value;
+            Entry(ThreadLocal<?> k, Object v) {
+                super(k);
+                value = v;
             }
         }
 
         private static final int INITIAL_CAPACITY = 16;
+
         private Entry[] table;
-        private int size;
+
+        private int size = 0;
+
         private int threshold;
+
+        private void setThreshold(int len) {
+            threshold = len * 2 / 3;
+        }
+
+        private static int nextIndex(int i, int len) {
+            return ((i + 1 < len) ? i + 1 : 0);
+        }
+
+        private static int prevIndex(int i, int len) {
+            return ((i - 1 >= 0) ? i - 1 : len - 1);
+        }
 
         ThreadLocalMap(ThreadLocal<?> firstKey, Object firstValue) {
             table = new Entry[INITIAL_CAPACITY];
-            int index = firstKey.threadLocalHashCode & (INITIAL_CAPACITY - 1);
-            table[index] = new Entry(firstKey, firstValue);
+            int i = firstKey.threadLocalHashCode & (INITIAL_CAPACITY - 1);
+            table[i] = new Entry(firstKey, firstValue);
             size = 1;
-            threshold = (INITIAL_CAPACITY * 2) / 3;
+            setThreshold(INITIAL_CAPACITY);
         }
 
         private ThreadLocalMap(ThreadLocalMap parentMap) {
             Entry[] parentTable = parentMap.table;
-            if (parentTable == null) return;
-            table = new Entry[parentTable.length];
-            for (Entry entry : parentTable) {
-                if (entry == null) continue;
-                ThreadLocal<Object> key =
-                        (ThreadLocal<Object>) entry.get();
-                if (key != null) {
-                    Entry copy = new Entry(key, key.childValue(entry.value));
-                    int index = key.threadLocalHashCode & (table.length - 1);
-                    while (table[index] != null) {
-                        index = nextIndex(index, table.length);
+            int len = parentTable.length;
+            setThreshold(len);
+            table = new Entry[len];
+
+            for (Entry e : parentTable) {
+                if (e != null) {
+                    @SuppressWarnings("unchecked")
+                    ThreadLocal<Object> key = (ThreadLocal<Object>) e.get();
+                    if (key != null) {
+                        Object value = key.childValue(e.value);
+                        Entry c = new Entry(key, value);
+                        int h = key.threadLocalHashCode & (len - 1);
+                        while (table[h] != null)
+                            h = nextIndex(h, len);
+                        table[h] = c;
+                        size++;
                     }
-                    table[index] = copy;
-                    size++;
                 }
             }
-            threshold = (table.length * 2) / 3;
         }
 
-        Entry getEntry(ThreadLocal<?> key) {
-            int index = key.threadLocalHashCode & (table.length - 1);
-            Entry entry = table[index];
-            if (entry != null && entry.get() == key) return entry;
-            return getEntryAfterMiss(key, index);
+        private Entry getEntry(ThreadLocal<?> key) {
+            int i = key.threadLocalHashCode & (table.length - 1);
+            Entry e = table[i];
+            if (e != null && e.get() == key)
+                return e;
+            else
+                return getEntryAfterMiss(key, i, e);
         }
 
-        private Entry getEntryAfterMiss(ThreadLocal<?> key, int index) {
-            for (int checked = 0; checked < table.length; checked++) {
-                Entry entry = table[index];
-                if (entry == null) return null;
-                ThreadLocal<?> candidate = entry.get();
-                if (candidate == key) return entry;
-                if (candidate == null) expungeStaleEntry(index);
-                index = nextIndex(index, table.length);
+        private Entry getEntryAfterMiss(ThreadLocal<?> key, int i, Entry e) {
+            Entry[] tab = table;
+            int len = tab.length;
+
+            while (e != null) {
+                ThreadLocal<?> k = e.get();
+                if (k == key)
+                    return e;
+                if (k == null)
+                    expungeStaleEntry(i);
+                else
+                    i = nextIndex(i, len);
+                e = tab[i];
             }
             return null;
         }
 
-        void set(ThreadLocal<?> key, Object value) {
-            int index = key.threadLocalHashCode & (table.length - 1);
-            for (int checked = 0; checked < table.length; checked++) {
-                Entry entry = table[index];
-                if (entry == null) {
-                    table[index] = new Entry(key, value);
-                    if (++size >= threshold) rehash();
+        private void set(ThreadLocal<?> key, Object value) {
+
+            Entry[] tab = table;
+            int len = tab.length;
+            int i = key.threadLocalHashCode & (len-1);
+
+            for (Entry e = tab[i];
+                 e != null;
+                 e = tab[i = nextIndex(i, len)]) {
+                ThreadLocal<?> k = e.get();
+
+                if (k == key) {
+                    e.value = value;
                     return;
                 }
-                ThreadLocal<?> candidate = entry.get();
-                if (candidate == key) {
-                    entry.value = value;
+
+                if (k == null) {
+                    replaceStaleEntry(key, value, i);
                     return;
                 }
-                if (candidate == null) {
-                    expungeStaleEntry(index);
-                }
-                index = nextIndex(index, table.length);
             }
-            rehash();
-            set(key, value);
+
+            tab[i] = new Entry(key, value);
+            int sz = ++size;
+            if (!cleanSomeSlots(i, sz) && sz >= threshold)
+                rehash();
         }
 
-        void remove(ThreadLocal<?> key) {
-            int index = key.threadLocalHashCode & (table.length - 1);
-            for (int checked = 0; checked < table.length; checked++) {
-                Entry entry = table[index];
-                if (entry == null) return;
-                if (entry.get() == key) {
-                    entry.clear();
-                    entry.value = null;
-                    expungeStaleEntry(index);
+        private void remove(ThreadLocal<?> key) {
+            Entry[] tab = table;
+            int len = tab.length;
+            int i = key.threadLocalHashCode & (len-1);
+            for (Entry e = tab[i];
+                 e != null;
+                 e = tab[i = nextIndex(i, len)]) {
+                if (e.get() == key) {
+                    e.clear();
+                    expungeStaleEntry(i);
                     return;
                 }
-                index = nextIndex(index, table.length);
             }
         }
 
-        private void expungeStaleEntry(int staleSlot) {
-            table[staleSlot].value = null;
-            table[staleSlot] = null;
+        private void replaceStaleEntry(ThreadLocal<?> key, Object value,
+                                       int staleSlot) {
+            Entry[] tab = table;
+            int len = tab.length;
+            Entry e;
+
+            int slotToExpunge = staleSlot;
+            for (int i = prevIndex(staleSlot, len);
+                 (e = tab[i]) != null;
+                 i = prevIndex(i, len))
+                if (e.get() == null)
+                    slotToExpunge = i;
+
+            for (int i = nextIndex(staleSlot, len);
+                 (e = tab[i]) != null;
+                 i = nextIndex(i, len)) {
+                ThreadLocal<?> k = e.get();
+
+                if (k == key) {
+                    e.value = value;
+
+                    tab[i] = tab[staleSlot];
+                    tab[staleSlot] = e;
+
+                    if (slotToExpunge == staleSlot)
+                        slotToExpunge = i;
+                    cleanSomeSlots(expungeStaleEntry(slotToExpunge), len);
+                    return;
+                }
+
+                if (k == null && slotToExpunge == staleSlot)
+                    slotToExpunge = i;
+            }
+
+            tab[staleSlot].value = null;
+            tab[staleSlot] = new Entry(key, value);
+
+            if (slotToExpunge != staleSlot)
+                cleanSomeSlots(expungeStaleEntry(slotToExpunge), len);
+        }
+
+        private int expungeStaleEntry(int staleSlot) {
+            Entry[] tab = table;
+            int len = tab.length;
+
+            tab[staleSlot].value = null;
+            tab[staleSlot] = null;
             size--;
-            int index = nextIndex(staleSlot, table.length);
-            for (int checked = 0; checked < table.length; checked++) {
-                Entry entry = table[index];
-                if (entry == null) return;
-                ThreadLocal<?> key = entry.get();
-                if (key == null) {
-                    entry.value = null;
-                    table[index] = null;
+
+            Entry e;
+            int i;
+            for (i = nextIndex(staleSlot, len);
+                 (e = tab[i]) != null;
+                 i = nextIndex(i, len)) {
+                ThreadLocal<?> k = e.get();
+                if (k == null) {
+                    e.value = null;
+                    tab[i] = null;
                     size--;
                 } else {
-                    int target = key.threadLocalHashCode & (table.length - 1);
-                    if (target != index) {
-                        table[index] = null;
-                        while (table[target] != null) {
-                            target = nextIndex(target, table.length);
-                        }
-                        table[target] = entry;
+                    int h = k.threadLocalHashCode & (len - 1);
+                    if (h != i) {
+                        tab[i] = null;
+
+                        while (tab[h] != null)
+                            h = nextIndex(h, len);
+                        tab[h] = e;
                     }
                 }
-                index = nextIndex(index, table.length);
             }
+            return i;
+        }
+
+        private boolean cleanSomeSlots(int i, int n) {
+            boolean removed = false;
+            Entry[] tab = table;
+            int len = tab.length;
+            do {
+                i = nextIndex(i, len);
+                Entry e = tab[i];
+                if (e != null && e.get() == null) {
+                    n = len;
+                    removed = true;
+                    i = expungeStaleEntry(i);
+                }
+            } while ( (n >>>= 1) != 0);
+            return removed;
         }
 
         private void rehash() {
-            expungeAllStale();
-            if (size >= threshold / 2) {
-                resize(table.length * 2);
-            }
+            expungeStaleEntries();
+
+            if (size >= threshold - threshold / 4)
+                resize();
         }
 
-        private void expungeAllStale() {
-            for (int i = 0; i < table.length; i++) {
-                Entry entry = table[i];
-                if (entry != null && entry.get() == null) {
-                    expungeStaleEntry(i);
-                    i--;
+        private void resize() {
+            Entry[] oldTab = table;
+            int oldLen = oldTab.length;
+            int newLen = oldLen * 2;
+            Entry[] newTab = new Entry[newLen];
+            int count = 0;
+
+            for (Entry e : oldTab) {
+                if (e != null) {
+                    ThreadLocal<?> k = e.get();
+                    if (k == null) {
+                        e.value = null;
+                    } else {
+                        int h = k.threadLocalHashCode & (newLen - 1);
+                        while (newTab[h] != null)
+                            h = nextIndex(h, newLen);
+                        newTab[h] = e;
+                        count++;
+                    }
                 }
             }
+
+            setThreshold(newLen);
+            size = count;
+            table = newTab;
         }
 
-        private void resize(int newCapacity) {
-            Entry[] old = table;
-            Entry[] next = new Entry[newCapacity];
-            for (Entry entry : old) {
-                if (entry == null) continue;
-                ThreadLocal<?> key = entry.get();
-                if (key == null) {
-                    entry.value = null;
-                    continue;
-                }
-                int index = key.threadLocalHashCode & (newCapacity - 1);
-                while (next[index] != null) {
-                    index = nextIndex(index, newCapacity);
-                }
-                next[index] = entry;
+        private void expungeStaleEntries() {
+            Entry[] tab = table;
+            int len = tab.length;
+            for (int j = 0; j < len; j++) {
+                Entry e = tab[j];
+                if (e != null && e.get() == null)
+                    expungeStaleEntry(j);
             }
-            table = next;
-            threshold = (newCapacity * 2) / 3;
-        }
-
-        private static int nextIndex(int index, int length) {
-            return (index + 1 < length) ? index + 1 : 0;
         }
     }
 }

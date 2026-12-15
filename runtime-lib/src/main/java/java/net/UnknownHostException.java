@@ -1,12 +1,15 @@
 package java.net;
 
-public class UnknownHostException extends java.io.IOException {
-    private static final long serialVersionUID = 1L;
+import java.io.IOException;
 
-    public UnknownHostException() {
-    }
+public
+class UnknownHostException extends IOException {
+    private static final long serialVersionUID = -4639126076052875403L;
 
     public UnknownHostException(String message) {
         super(message);
+    }
+
+    public UnknownHostException() {
     }
 }

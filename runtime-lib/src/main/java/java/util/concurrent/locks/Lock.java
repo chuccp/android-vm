@@ -1,12 +1,18 @@
 package java.util.concurrent.locks;
 
-/** Minimal guest-side Lock API used by AndroidX and Kotlin helpers. */
+import java.util.concurrent.TimeUnit;
+
 public interface Lock {
+
     void lock();
 
-    void unlock();
+    void lockInterruptibly() throws InterruptedException;
 
     boolean tryLock();
+
+    boolean tryLock(long time, TimeUnit unit) throws InterruptedException;
+
+    void unlock();
 
     Condition newCondition();
 }

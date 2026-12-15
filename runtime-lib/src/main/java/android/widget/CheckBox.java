@@ -12,17 +12,31 @@ public class CheckBox extends CompoundButton {
 
     public CheckBox(Context context) {
         super(context);
+        setAllCaps(false);
+        clearButtonMetrics();
     }
 
     public CheckBox(Context context, AttributeSet attrs) {
         super(context, attrs);
+        setAllCaps(false);
+        clearButtonMetrics();
     }
 
     public CheckBox(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        setAllCaps(false);
+        clearButtonMetrics();
     }
 
     public CheckBox(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        setAllCaps(false);
+        clearButtonMetrics();
+    }
+
+    /** 平台 CheckBox 的 Widget.Material.CompoundButton 没有 Button 的 88/48dp 下限。 */
+    private void clearButtonMetrics() {
+        setMinimumWidth(0);
+        setMinimumHeight(0);
     }
 }

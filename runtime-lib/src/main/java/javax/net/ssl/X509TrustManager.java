@@ -1,13 +1,14 @@
 package javax.net.ssl;
 
-import java.security.cert.X509Certificate;
+import java.security.cert.*;
 
 public interface X509TrustManager extends TrustManager {
-    void checkClientTrusted(X509Certificate[] chain, String authType)
-            throws java.security.cert.CertificateException;
 
-    void checkServerTrusted(X509Certificate[] chain, String authType)
-            throws java.security.cert.CertificateException;
+    public void checkClientTrusted(X509Certificate[] chain, String authType)
+        throws CertificateException;
 
-    X509Certificate[] getAcceptedIssuers();
+    public void checkServerTrusted(X509Certificate[] chain, String authType)
+        throws CertificateException;
+
+    public X509Certificate[] getAcceptedIssuers();
 }

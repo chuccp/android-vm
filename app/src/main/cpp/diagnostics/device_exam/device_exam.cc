@@ -3082,7 +3082,18 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           const bool semantic_only_input =
               had_input && touch_events.empty() && key_events.empty()
               && generic_motion_events.empty();
-          if (semantic_only_input) {
+          bool raw_touch_completed = false;
+          for (const auto& touch : touch_events) {
+            if ((touch.action & 0xff) == 1) {
+              raw_touch_completed = true;
+              break;
+            }
+          }
+          // A raw click/tap has now ended. Do not leave its pending layout
+          // behind the 1.5s high-frequency input window: that made a clicked
+          // ExpandableListView only reflow after the window expired, while a
+          // directly installed Android app laid out on the next vsync.
+          if (semantic_only_input || raw_touch_completed) {
             fast_frames_until = tick_now;
           }
           // 抽屉/菜单语义注入不延后 traversal：它不是拖拽中的原始触摸，本帧

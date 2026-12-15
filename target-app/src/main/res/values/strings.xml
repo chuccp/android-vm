@@ -120,6 +120,7 @@
     <string name="xml_action">Tap the virtual layout</string>
     <string name="xml_hls">Play HLS stream</string>
     <string name="xml_netty_action">Start Netty HTTP server</string>
+    <string name="xml_second_activity">Open second activity</string>
     <string name="netty_pending">Netty HTTP pending</string>
     <string name="xml_compiled">Compiled Binary XML</string>
     <string name="xml_relative">RelativeLayout resource rules</string>
@@ -156,4 +157,9 @@
     <string name="status_stopped">STOPPED</string>
     <string name="status_touched">TOUCHED</string>
     <string name="status_destroyed">DESTROYED</string>
+    <string name="second_activity_title">SECOND ACTIVITY READY</string>
+    <string name="second_activity_detail">Opened by startActivity from MainActivity.</string>
+    <string name="sdk_tree_status_initial">Tap Group 1 / Child 1.1</string>
+    <string name="sdk_tree_group_clicked">Group clicked: </string>
+    <string name="sdk_tree_child_clicked">Child clicked: </string>
 </resources>

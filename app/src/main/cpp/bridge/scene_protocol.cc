@@ -1988,11 +1988,25 @@ render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
     int32_t top = 0;
     const render::SceneNode* current_node = &node;
     for (int depth = 0; current_node != nullptr && depth < 512; ++depth) {
-      left += current_node->bounds[0];
-      top += current_node->bounds[1];
+      left += current_node->bounds[0]
+              + static_cast<int32_t>(std::lround(current_node->matrix[2]));
+      top += current_node->bounds[1]
+             + static_cast<int32_t>(std::lround(current_node->matrix[5]));
       if (current_node->parent_id == kNoObject) break;
       auto parent = lookup.find(current_node->parent_id);
-      current_node = parent == lookup.end() ? nullptr : parent->second;
+      if (parent == lookup.end()) {
+        current_node = nullptr;
+        break;
+      }
+      current_node = parent->second;
+      // Scene bounds are parent-relative layout boxes. Their screen position
+      // also subtracts each scrolling ancestor's current offset; without this
+      // a scrolled row's damage lands at its unscrolled content coordinate and
+      // the host never repaints the visible region.
+      if (current_node->semantic_role == render::SceneSemanticRole::kScrollable) {
+        left -= current_node->scroll_offset[0];
+        top -= current_node->scroll_offset[1];
+      }
     }
     const int32_t width = std::max(0, node.bounds[2] - node.bounds[0]);
     const int32_t height = std::max(0, node.bounds[3] - node.bounds[1]);

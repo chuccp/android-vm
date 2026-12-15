@@ -17,18 +17,22 @@ public class Switch extends CompoundButton {
 
     public Switch(Context context) {
         super(context);
+        setAllCaps(false);
     }
 
     public Switch(Context context, AttributeSet attrs) {
         super(context, attrs);
+        setAllCaps(false);
     }
 
     public Switch(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        setAllCaps(false);
     }
 
     public Switch(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        setAllCaps(false);
     }
 
     public void setTextOn(CharSequence textOn) {

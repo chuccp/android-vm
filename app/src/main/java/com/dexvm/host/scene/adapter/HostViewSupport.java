@@ -99,10 +99,6 @@ final class HostViewSupport {
         if (view instanceof CheckedTextView) {
             CheckedTextView checked = (CheckedTextView) view;
             if (checked.isChecked() != node.checked) checked.setChecked(node.checked);
-            if (node.checked && checked.getCheckMarkDrawable() == null) {
-                checked.setCheckMarkDrawable(view.getContext().getDrawable(
-                        android.R.drawable.checkbox_on_background));
-            }
             return;
         }
         if (view instanceof CompoundButton) {
@@ -169,14 +165,10 @@ final class HostViewSupport {
                     android.content.res.ColorStateList.valueOf(track));
             return;
         }
-        if (view instanceof ProgressBar) {
-            ProgressBar bar = (ProgressBar) view;
+        if (view instanceof RatingBar) {
+            RatingBar bar = (RatingBar) view;
             bar.setProgressTintList(
                     android.content.res.ColorStateList.valueOf(accent));
-            bar.setIndeterminateTintList(
-                    android.content.res.ColorStateList.valueOf(accent));
-            bar.setProgressBackgroundTintList(
-                    android.content.res.ColorStateList.valueOf(track));
             return;
         }
         if (view instanceof SeekBar) {
@@ -187,6 +179,17 @@ final class HostViewSupport {
                     android.content.res.ColorStateList.valueOf(track));
             seek.setThumbTintList(
                     android.content.res.ColorStateList.valueOf(accent));
+            return;
+        }
+        if (view instanceof ProgressBar) {
+            ProgressBar bar = (ProgressBar) view;
+            bar.setProgressTintList(
+                    android.content.res.ColorStateList.valueOf(accent));
+            bar.setIndeterminateTintList(
+                    android.content.res.ColorStateList.valueOf(accent));
+            bar.setProgressBackgroundTintList(
+                    android.content.res.ColorStateList.valueOf(track));
+            return;
         }
     }
 

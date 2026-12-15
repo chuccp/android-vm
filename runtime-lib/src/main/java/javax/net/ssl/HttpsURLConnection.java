@@ -1,25 +1,124 @@
 package javax.net.ssl;
 
-public abstract class HttpsURLConnection {
-    private static SSLSocketFactory defaultSocketFactory;
-    private static HostnameVerifier defaultHostnameVerifier;
+import java.net.URL;
+import java.net.HttpURLConnection;
+import java.security.Principal;
+import java.security.cert.X509Certificate;
 
-    protected HttpsURLConnection() {
+public abstract
+class HttpsURLConnection extends HttpURLConnection
+{
+
+    protected HttpsURLConnection(URL url) {
+        super(url);
     }
 
-    public static void setDefaultSSLSocketFactory(SSLSocketFactory factory) {
-        defaultSocketFactory = factory;
+    public abstract String getCipherSuite();
+
+    public abstract java.security.cert.Certificate [] getLocalCertificates();
+
+    public abstract java.security.cert.Certificate [] getServerCertificates()
+            throws SSLPeerUnverifiedException;
+
+    public Principal getPeerPrincipal()
+            throws SSLPeerUnverifiedException {
+
+        java.security.cert.Certificate[] certs = getServerCertificates();
+        return ((X509Certificate)certs[0]).getSubjectX500Principal();
     }
 
-    public static SSLSocketFactory getDefaultSSLSocketFactory() {
-        return defaultSocketFactory;
+    public Principal getLocalPrincipal() {
+
+        java.security.cert.Certificate[] certs = getLocalCertificates();
+        if (certs != null) {
+            return ((X509Certificate)certs[0]).getSubjectX500Principal();
+        } else {
+            return null;
+        }
     }
 
-    public static void setDefaultHostnameVerifier(HostnameVerifier verifier) {
-        defaultHostnameVerifier = verifier;
+    private static HostnameVerifier defaultHostnameVerifier =
+                                        new DefaultHostnameVerifier();
+
+    private static class DefaultHostnameVerifier
+            implements HostnameVerifier {
+        @Override
+        public boolean verify(String hostname, SSLSession session) {
+            return false;
+        }
+    }
+
+    protected HostnameVerifier hostnameVerifier = defaultHostnameVerifier;
+
+    public static void setDefaultHostnameVerifier(HostnameVerifier v) {
+        if (v == null) {
+            throw new IllegalArgumentException(
+                "no default HostnameVerifier specified");
+        }
+
+        SecurityManager sm = System.getSecurityManager();
+        if (sm != null) {
+            sm.checkPermission(new SSLPermission("setHostnameVerifier"));
+        }
+        defaultHostnameVerifier = v;
     }
 
     public static HostnameVerifier getDefaultHostnameVerifier() {
         return defaultHostnameVerifier;
+    }
+
+    public void setHostnameVerifier(HostnameVerifier v) {
+        if (v == null) {
+            throw new IllegalArgumentException(
+                "no HostnameVerifier specified");
+        }
+
+        hostnameVerifier = v;
+    }
+
+    public HostnameVerifier getHostnameVerifier() {
+        return hostnameVerifier;
+    }
+
+    private static SSLSocketFactory defaultSSLSocketFactory = null;
+
+    private SSLSocketFactory sslSocketFactory = getDefaultSSLSocketFactory();
+
+    public static void setDefaultSSLSocketFactory(SSLSocketFactory sf) {
+        if (sf == null) {
+            throw new IllegalArgumentException(
+                "no default SSLSocketFactory specified");
+        }
+
+        SecurityManager sm = System.getSecurityManager();
+        if (sm != null) {
+            sm.checkSetFactory();
+        }
+        defaultSSLSocketFactory = sf;
+    }
+
+    public static SSLSocketFactory getDefaultSSLSocketFactory() {
+        if (defaultSSLSocketFactory == null) {
+            defaultSSLSocketFactory =
+                (SSLSocketFactory)SSLSocketFactory.getDefault();
+        }
+        return defaultSSLSocketFactory;
+    }
+
+    public void setSSLSocketFactory(SSLSocketFactory sf) {
+        if (sf == null) {
+            throw new IllegalArgumentException(
+                "no SSLSocketFactory specified");
+        }
+
+        SecurityManager sm = System.getSecurityManager();
+        if (sm != null) {
+            sm.checkSetFactory();
+        }
+        sslSocketFactory = sf;
+    }
+
+    public SSLSocketFactory getSSLSocketFactory() {
+        return sslSocketFactory;
     }
 }

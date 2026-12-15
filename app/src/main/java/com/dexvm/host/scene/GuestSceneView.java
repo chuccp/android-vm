@@ -1,10 +1,14 @@
 package com.dexvm.host.scene;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.SystemClock;
 import android.util.AttributeSet;
+import android.view.ContextThemeWrapper;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.accessibility.AccessibilityEvent;
@@ -33,6 +37,7 @@ import com.dexvm.host.scene.codec.SceneCodec;
 import com.dexvm.host.scene.controller.EditorController;
 import com.dexvm.host.scene.controller.InputRouter;
 import com.dexvm.host.scene.controller.OverlayController;
+import com.dexvm.host.scene.controller.PressFeedbackHost;
 import com.dexvm.host.scene.controller.SurfaceController;
 import com.dexvm.host.scene.controller.ViewportController;
 import com.dexvm.host.scene.diagnostics.SceneDiagnostics;
@@ -48,6 +53,7 @@ import com.dexvm.host.scene.model.SceneResource;
 import com.dexvm.host.scene.model.SceneSemantics;
 import com.dexvm.host.scene.model.SceneStore;
 import com.dexvm.host.scene.paint.ScenePainter;
+import com.dexvm.host.R;
 
 import java.io.File;
 import java.util.Collections;
@@ -60,7 +66,11 @@ import java.util.Map;
  * gesture recognition: those live in the codec/model/geometry/painter/adapter/
  * controller components and are only wired together here.
  */
-public final class GuestSceneView extends FrameLayout {
+public final class GuestSceneView extends FrameLayout implements PressFeedbackHost {
+    private static final int[] PRESSED_STATE = {
+            android.R.attr.state_enabled, android.R.attr.state_pressed};
+    private static final int[] ENABLED_STATE = {android.R.attr.state_enabled};
+    private static final int PRESS_RIPPLE_COLOR = 0x33000000;
     private final SceneStore store = new SceneStore();
     private final SceneDiagnostics diagnostics = new SceneDiagnostics();
     private final HostWidgetAdapterRegistry registry = new HostWidgetAdapterRegistry();
@@ -82,6 +92,23 @@ public final class GuestSceneView extends FrameLayout {
     private View popupAnchor;
     private String apkPath;
     private boolean hasFirstScene;
+    private RippleDrawable pressRipple;
+    private final Drawable.Callback pressRippleCallback = new Drawable.Callback() {
+        @Override
+        public void invalidateDrawable(Drawable who) {
+            invalidate();
+        }
+
+        @Override
+        public void scheduleDrawable(Drawable who, Runnable what, long when) {
+            postDelayed(what, Math.max(0L, when - SystemClock.uptimeMillis()));
+        }
+
+        @Override
+        public void unscheduleDrawable(Drawable who, Runnable what) {
+            removeCallbacks(what);
+        }
+    };
 
     public GuestSceneView(Context context) {
         this(context, null);
@@ -115,7 +142,9 @@ public final class GuestSceneView extends FrameLayout {
         adapterEnvironment = new SceneAdapterEnvironment(store, () -> apkPath);
         registerAdapters();
         editor = new EditorController(context, this, store, geometry);
-        hostViews = new HostViewBinder(this, store, geometry, clips, overlay,
+        Context widgetContext = new ContextThemeWrapper(
+                context, R.style.GuestUiTheme);
+        hostViews = new HostViewBinder(this, widgetContext, store, geometry, clips, overlay,
                 editor, registry, diagnostics);
         surfaces = new SurfaceController(this, store, geometry, clips,
                 registry, diagnostics);
@@ -480,6 +509,103 @@ public final class GuestSceneView extends FrameLayout {
     protected void dispatchDraw(Canvas canvas) {
         super.dispatchDraw(canvas);
         painter.drawOverlay(canvas);
+        if (pressRipple != null) {
+            Rect bounds = pressRipple.getBounds();
+            if (!bounds.isEmpty()) {
+                int save = canvas.save();
+                canvas.clipRect(bounds);
+                pressRipple.draw(canvas);
+                canvas.restoreToCount(save);
+            }
+        }
+    }
+
+    @Override
+    public void startPressRipple(SceneNode node, float x, float y) {
+        SceneNode target = pressRippleTarget(node, x, y);
+        if (target == null) return;
+        float[] origin = geometry.absoluteOrigin(target);
+        final int left = Math.round(origin[0]);
+        final int top = Math.round(origin[1]);
+        final int width = target.bounds[2] - target.bounds[0];
+        final int height = target.bounds[3] - target.bounds[1];
+        if (width <= 0 || height <= 0) return;
+        if (pressRipple != null) {
+            pressRipple.setCallback(null);
+            pressRipple.setVisible(false, false);
+        }
+        pressRipple = new RippleDrawable(
+                ColorStateList.valueOf(PRESS_RIPPLE_COLOR), null,
+                new android.graphics.drawable.ColorDrawable(0xFFFFFFFF));
+        pressRipple.setCallback(pressRippleCallback);
+        pressRipple.setVisible(true, false);
+        pressRipple.setBounds(left, top, left + width, top + height);
+        pressRipple.setHotspot(x - left, y - top);
+        pressRipple.setState(PRESSED_STATE);
+        invalidate();
+    }
+
+    @Override
+    public void endPressRipple() {
+        if (pressRipple == null) return;
+        pressRipple.setState(ENABLED_STATE);
+        invalidate();
+    }
+
+    /**
+     * List rows are drawn on the Canvas by ExpandableListView; emulate the
+     * native ListView selector by drawing a platform RippleDrawable over the
+     * pressed item. Only clickable Canvas children of a collection participate.
+     */
+    private SceneNode pressRippleTarget(SceneNode node, float x, float y) {
+        if (node == null || !node.isCanvasPath() || !node.isClickable()
+                || (node.flags & SceneSemantics.FLAG_ENABLED) == 0
+                || !geometry.isEffectivelyVisible(node)) {
+            return null;
+        }
+        SceneNode collection = null;
+        SceneNode current = store.node(node.parentId());
+        for (int depth = 0; current != null && depth < 128; depth++) {
+            if (current.semanticRole == SceneSemantics.SCENE_ROLE_COLLECTION) {
+                collection = current;
+                break;
+            }
+            if (current.parentId() == -1) break;
+            current = store.node(current.parentId());
+        }
+        if (collection == null) return null;
+        if (!isListSelectorCollection(collection)) return null;
+        SceneNode best = null;
+        float bestArea = -1f;
+        for (SceneNode child : store.children(collection.objectId())) {
+            if (child == null || !child.isCanvasPath() || !child.isClickable()
+                    || (child.flags & SceneSemantics.FLAG_ENABLED) == 0
+                    || !geometry.isEffectivelyVisible(child)) {
+                continue;
+            }
+            float[] origin = geometry.absoluteOrigin(child);
+            int width = child.bounds[2] - child.bounds[0];
+            int height = child.bounds[3] - child.bounds[1];
+            if (width <= 0 || height <= 0) continue;
+            if (x < origin[0] || y < origin[1]
+                    || x >= origin[0] + width || y >= origin[1] + height) {
+                continue;
+            }
+            float area = (float) width * height;
+            if (area > bestArea) {
+                bestArea = area;
+                best = child;
+            }
+        }
+        return best;
+    }
+
+    private static boolean isListSelectorCollection(SceneNode collection) {
+        if (collection == null || collection.className == null) return false;
+        String name = collection.className;
+        int dot = name.lastIndexOf('.');
+        String simple = dot >= 0 ? name.substring(dot + 1) : name;
+        return simple.endsWith("ListView") || simple.endsWith("GridView");
     }
 
     @Override

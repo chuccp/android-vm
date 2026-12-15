@@ -1,14 +1,13 @@
 package java.lang;
 
-/**
- * Thread lifecycle exception required by Thread and ThreadGroup semantics.
- */
-public class IllegalThreadStateException extends RuntimeException {
+public class IllegalThreadStateException extends IllegalArgumentException {
+    private static final long serialVersionUID = -7626246362397460174L;
+
     public IllegalThreadStateException() {
         super();
     }
 
-    public IllegalThreadStateException(String message) {
-        super(message);
+    public IllegalThreadStateException(String s) {
+        super(s);
     }
 }

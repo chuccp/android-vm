@@ -1,11 +1,12 @@
 package java.nio.channels;
 
-import java.io.Closeable;
 import java.io.IOException;
+import java.io.Closeable;
 
 public interface Channel extends Closeable {
-    boolean isOpen();
 
-    @Override
-    void close() throws IOException;
+    public boolean isOpen();
+
+    public void close() throws IOException;
+
 }

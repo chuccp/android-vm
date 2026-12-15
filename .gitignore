@@ -24,3 +24,4 @@ captures/
 /multi-app-b
 StartupProfileData-NonInteractive
 ModuleAnalysisCache-1AD60AE1
+*.log

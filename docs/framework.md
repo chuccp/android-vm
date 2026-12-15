@@ -142,8 +142,10 @@ flowchart TB
 ### 3.2 构建关系
 
 1. `runtime-lib` 作为 Android application 编译 Guest Java。
-2. `runtime-lib` 中的 `java/**` 由独立 `JavaCompile` 通过
-   `--patch-module java.base=...` 编译，避免与 JDK 模块系统冲突。
+2. `runtime-lib` 中的 JDK 源根（`java/**`、`javax/**`、`jdk/**`、`sun/**`）由独立
+   `JavaCompile` 通过 `--patch-module java.base=...` 编译为 Java 17 字节码，避免与
+   JDK 模块系统冲突；`guest-java-core.jar` 会排除 `builtin_classes.def` 登记的
+   VM 内建类及其嵌套类，避免与 C++ 内建根类重复持有同一 descriptor。
 3. `app:copyAndroidBaseAsset` 依赖 `runtime-lib:assembleDebug`，把调试 APK
    复制为宿主 asset `android-base.apk`。
 4. `app` 启动 Guest 前，`BridgeBoot.resolve()` 将 asset 安装到宿主 files
@@ -307,7 +309,8 @@ class data、static value 与 bytecode。
 
 当前 API 主要来自三处：
 
-1. `runtime-lib/src/main/java/java/**`：Guest Java 核心类及 VM 窄 facade。
+1. `runtime-lib/src/main/java/{java,javax,jdk,sun}/**`：Guest Java 核心类、恢复的 JDK
+   实现及 VM 窄 facade。
 2. `runtime-lib/src/main/java/android/**`：Guest Android/AndroidX-compatible
    API 形态。
 3. `core/builtins*.cc` 与 `core/framework*.cc`：native intrinsic、宿主反射桥、

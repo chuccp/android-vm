@@ -1,261 +1,522 @@
 package java.util.concurrent.locks;
 
-/**
- * Reentrant read/write lock using the VM monitor. Read locks may be shared and
- * are reentrant per thread; a writer has exclusive ownership and is reentrant.
- */
-public class ReentrantReadWriteLock implements ReadWriteLock {
-    private final Object monitor = new Object();
-    private final ReadLock readerLock = new ReadLock(this);
-    private final WriteLock writerLock = new WriteLock(this);
-    private final ThreadLocal<int[]> readHoldCount = new ThreadLocal<int[]>() {
-        @Override
-        protected int[] initialValue() {
-            return new int[1];
-        }
-    };
+import java.util.Collection;
+import java.util.concurrent.TimeUnit;
+import jdk.internal.vm.annotation.ReservedStackAccess;
 
-    private int readCount;
-    private int writeCount;
-    private Thread writeOwner;
+public class ReentrantReadWriteLock
+        implements ReadWriteLock, java.io.Serializable {
+    private static final long serialVersionUID = -6992448646407690164L;
+
+    private final ReentrantReadWriteLock.ReadLock readerLock;
+
+    private final ReentrantReadWriteLock.WriteLock writerLock;
+
+    final Sync sync;
 
     public ReentrantReadWriteLock() {
+        this(false);
     }
 
     public ReentrantReadWriteLock(boolean fair) {
+        sync = fair ? new FairSync() : new NonfairSync();
+        readerLock = new ReadLock(this);
+        writerLock = new WriteLock(this);
     }
 
-    @Override
-    public ReadLock readLock() {
-        return readerLock;
-    }
+    public ReentrantReadWriteLock.WriteLock writeLock() { return writerLock; }
+    public ReentrantReadWriteLock.ReadLock  readLock()  { return readerLock; }
 
-    @Override
-    public WriteLock writeLock() {
-        return writerLock;
-    }
+    abstract static class Sync extends AbstractQueuedSynchronizer {
+        private static final long serialVersionUID = 6317671515068378041L;
 
-    public final int getReadLockCount() {
-        synchronized (monitor) {
-            return readCount;
+        static final int SHARED_SHIFT   = 16;
+        static final int SHARED_UNIT    = (1 << SHARED_SHIFT);
+        static final int MAX_COUNT      = (1 << SHARED_SHIFT) - 1;
+        static final int EXCLUSIVE_MASK = (1 << SHARED_SHIFT) - 1;
+
+        static int sharedCount(int c)    { return c >>> SHARED_SHIFT; }
+
+        static int exclusiveCount(int c) { return c & EXCLUSIVE_MASK; }
+
+        static final class HoldCounter {
+            int count;
+
+            final long tid = LockSupport.getThreadId(Thread.currentThread());
         }
-    }
 
-    public final int getReadHoldCount() {
-        return readHoldCount.get()[0];
-    }
-
-    public final boolean isWriteLocked() {
-        synchronized (monitor) {
-            return writeCount > 0;
-        }
-    }
-
-    public final Thread getWriteLockOwner() {
-        synchronized (monitor) {
-            return writeOwner;
-        }
-    }
-
-    public final int getWriteHoldCount() {
-        synchronized (monitor) {
-            return writeOwner == Thread.currentThread() ? writeCount : 0;
-        }
-    }
-
-    public final boolean isWriteLockedByCurrentThread() {
-        return getWriteHoldCount() > 0;
-    }
-
-    private void acquireRead() {
-        synchronized (monitor) {
-            Thread current = Thread.currentThread();
-            while (writeCount > 0 && writeOwner != current) {
-                try {
-                    monitor.wait();
-                } catch (InterruptedException interrupted) {
-                    current.interrupt();
-                }
-            }
-            readCount++;
-            int[] holds = readHoldCount.get();
-            holds[0]++;
-        }
-    }
-
-    private void releaseRead() {
-        synchronized (monitor) {
-            int[] holds = readHoldCount.get();
-            if (holds[0] <= 0) throw new IllegalMonitorStateException();
-            holds[0]--;
-            readCount--;
-            if (readCount == 0) monitor.notifyAll();
-        }
-    }
-
-    private boolean tryAcquireRead() {
-        synchronized (monitor) {
-            if (writeCount > 0 && writeOwner != Thread.currentThread()) return false;
-            readCount++;
-            readHoldCount.get()[0]++;
-            return true;
-        }
-    }
-
-    private void acquireWrite() {
-        synchronized (monitor) {
-            Thread current = Thread.currentThread();
-            while ((writeCount > 0 && writeOwner != current)
-                    || (writeCount == 0 && readCount > 0)) {
-                try {
-                    monitor.wait();
-                } catch (InterruptedException interrupted) {
-                    current.interrupt();
-                }
-            }
-            if (writeOwner == current) {
-                writeCount++;
-            } else {
-                writeOwner = current;
-                writeCount = 1;
+        static final class ThreadLocalHoldCounter
+            extends ThreadLocal<HoldCounter> {
+            public HoldCounter initialValue() {
+                return new HoldCounter();
             }
         }
-    }
 
-    private void releaseWrite() {
-        synchronized (monitor) {
-            if (writeOwner != Thread.currentThread() || writeCount <= 0) {
+        private transient ThreadLocalHoldCounter readHolds;
+
+        private transient HoldCounter cachedHoldCounter;
+
+        private transient Thread firstReader;
+        private transient int firstReaderHoldCount;
+
+        Sync() {
+            readHolds = new ThreadLocalHoldCounter();
+            setState(getState());
+        }
+
+        abstract boolean readerShouldBlock();
+
+        abstract boolean writerShouldBlock();
+
+        @ReservedStackAccess
+        protected final boolean tryRelease(int releases) {
+            if (!isHeldExclusively())
                 throw new IllegalMonitorStateException();
-            }
-            writeCount--;
-            if (writeCount == 0) {
-                writeOwner = null;
-                monitor.notifyAll();
-            }
+            int nextc = getState() - releases;
+            boolean free = exclusiveCount(nextc) == 0;
+            if (free)
+                setExclusiveOwnerThread(null);
+            setState(nextc);
+            return free;
         }
-    }
 
-    private boolean tryAcquireWrite() {
-        synchronized (monitor) {
+        @ReservedStackAccess
+        protected final boolean tryAcquire(int acquires) {
+
             Thread current = Thread.currentThread();
-            if (writeCount > 0 && writeOwner != current) return false;
-            if (writeCount == 0 && readCount > 0) return false;
-            if (writeOwner == current) {
-                writeCount++;
-            } else {
-                writeOwner = current;
-                writeCount = 1;
+            int c = getState();
+            int w = exclusiveCount(c);
+            if (c != 0) {
+
+                if (w == 0 || current != getExclusiveOwnerThread())
+                    return false;
+                if (w + exclusiveCount(acquires) > MAX_COUNT)
+                    throw new Error("Maximum lock count exceeded");
+
+                setState(c + acquires);
+                return true;
             }
+            if (writerShouldBlock() ||
+                !compareAndSetState(c, c + acquires))
+                return false;
+            setExclusiveOwnerThread(current);
             return true;
         }
-    }
 
-    public static final class ReadLock implements Lock {
-        private final ReentrantReadWriteLock owner;
+        @ReservedStackAccess
+        protected final boolean tryReleaseShared(int unused) {
+            Thread current = Thread.currentThread();
+            if (firstReader == current) {
 
-        ReadLock(ReentrantReadWriteLock owner) {
-            this.owner = owner;
+                if (firstReaderHoldCount == 1)
+                    firstReader = null;
+                else
+                    firstReaderHoldCount--;
+            } else {
+                HoldCounter rh = cachedHoldCounter;
+                if (rh == null ||
+                    rh.tid != LockSupport.getThreadId(current))
+                    rh = readHolds.get();
+                int count = rh.count;
+                if (count <= 1) {
+                    readHolds.remove();
+                    if (count <= 0)
+                        throw unmatchedUnlockException();
+                }
+                --rh.count;
+            }
+            for (;;) {
+                int c = getState();
+                int nextc = c - SHARED_UNIT;
+                if (compareAndSetState(c, nextc))
+
+                    return nextc == 0;
+            }
         }
 
-        @Override
+        private static IllegalMonitorStateException unmatchedUnlockException() {
+            return new IllegalMonitorStateException(
+                "attempt to unlock read lock, not locked by current thread");
+        }
+
+        @ReservedStackAccess
+        protected final int tryAcquireShared(int unused) {
+
+            Thread current = Thread.currentThread();
+            int c = getState();
+            if (exclusiveCount(c) != 0 &&
+                getExclusiveOwnerThread() != current)
+                return -1;
+            int r = sharedCount(c);
+            if (!readerShouldBlock() &&
+                r < MAX_COUNT &&
+                compareAndSetState(c, c + SHARED_UNIT)) {
+                if (r == 0) {
+                    firstReader = current;
+                    firstReaderHoldCount = 1;
+                } else if (firstReader == current) {
+                    firstReaderHoldCount++;
+                } else {
+                    HoldCounter rh = cachedHoldCounter;
+                    if (rh == null ||
+                        rh.tid != LockSupport.getThreadId(current))
+                        cachedHoldCounter = rh = readHolds.get();
+                    else if (rh.count == 0)
+                        readHolds.set(rh);
+                    rh.count++;
+                }
+                return 1;
+            }
+            return fullTryAcquireShared(current);
+        }
+
+        final int fullTryAcquireShared(Thread current) {
+
+            HoldCounter rh = null;
+            for (;;) {
+                int c = getState();
+                if (exclusiveCount(c) != 0) {
+                    if (getExclusiveOwnerThread() != current)
+                        return -1;
+
+                } else if (readerShouldBlock()) {
+
+                    if (firstReader == current) {
+
+                    } else {
+                        if (rh == null) {
+                            rh = cachedHoldCounter;
+                            if (rh == null ||
+                                rh.tid != LockSupport.getThreadId(current)) {
+                                rh = readHolds.get();
+                                if (rh.count == 0)
+                                    readHolds.remove();
+                            }
+                        }
+                        if (rh.count == 0)
+                            return -1;
+                    }
+                }
+                if (sharedCount(c) == MAX_COUNT)
+                    throw new Error("Maximum lock count exceeded");
+                if (compareAndSetState(c, c + SHARED_UNIT)) {
+                    if (sharedCount(c) == 0) {
+                        firstReader = current;
+                        firstReaderHoldCount = 1;
+                    } else if (firstReader == current) {
+                        firstReaderHoldCount++;
+                    } else {
+                        if (rh == null)
+                            rh = cachedHoldCounter;
+                        if (rh == null ||
+                            rh.tid != LockSupport.getThreadId(current))
+                            rh = readHolds.get();
+                        else if (rh.count == 0)
+                            readHolds.set(rh);
+                        rh.count++;
+                        cachedHoldCounter = rh;
+                    }
+                    return 1;
+                }
+            }
+        }
+
+        @ReservedStackAccess
+        final boolean tryWriteLock() {
+            Thread current = Thread.currentThread();
+            int c = getState();
+            if (c != 0) {
+                int w = exclusiveCount(c);
+                if (w == 0 || current != getExclusiveOwnerThread())
+                    return false;
+                if (w == MAX_COUNT)
+                    throw new Error("Maximum lock count exceeded");
+            }
+            if (!compareAndSetState(c, c + 1))
+                return false;
+            setExclusiveOwnerThread(current);
+            return true;
+        }
+
+        @ReservedStackAccess
+        final boolean tryReadLock() {
+            Thread current = Thread.currentThread();
+            for (;;) {
+                int c = getState();
+                if (exclusiveCount(c) != 0 &&
+                    getExclusiveOwnerThread() != current)
+                    return false;
+                int r = sharedCount(c);
+                if (r == MAX_COUNT)
+                    throw new Error("Maximum lock count exceeded");
+                if (compareAndSetState(c, c + SHARED_UNIT)) {
+                    if (r == 0) {
+                        firstReader = current;
+                        firstReaderHoldCount = 1;
+                    } else if (firstReader == current) {
+                        firstReaderHoldCount++;
+                    } else {
+                        HoldCounter rh = cachedHoldCounter;
+                        if (rh == null ||
+                            rh.tid != LockSupport.getThreadId(current))
+                            cachedHoldCounter = rh = readHolds.get();
+                        else if (rh.count == 0)
+                            readHolds.set(rh);
+                        rh.count++;
+                    }
+                    return true;
+                }
+            }
+        }
+
+        protected final boolean isHeldExclusively() {
+
+            return getExclusiveOwnerThread() == Thread.currentThread();
+        }
+
+        final ConditionObject newCondition() {
+            return new ConditionObject();
+        }
+
+        final Thread getOwner() {
+
+            return ((exclusiveCount(getState()) == 0) ?
+                    null :
+                    getExclusiveOwnerThread());
+        }
+
+        final int getReadLockCount() {
+            return sharedCount(getState());
+        }
+
+        final boolean isWriteLocked() {
+            return exclusiveCount(getState()) != 0;
+        }
+
+        final int getWriteHoldCount() {
+            return isHeldExclusively() ? exclusiveCount(getState()) : 0;
+        }
+
+        final int getReadHoldCount() {
+            if (getReadLockCount() == 0)
+                return 0;
+
+            Thread current = Thread.currentThread();
+            if (firstReader == current)
+                return firstReaderHoldCount;
+
+            HoldCounter rh = cachedHoldCounter;
+            if (rh != null && rh.tid == LockSupport.getThreadId(current))
+                return rh.count;
+
+            int count = readHolds.get().count;
+            if (count == 0) readHolds.remove();
+            return count;
+        }
+
+        private void readObject(java.io.ObjectInputStream s)
+            throws java.io.IOException, ClassNotFoundException {
+            s.defaultReadObject();
+            readHolds = new ThreadLocalHoldCounter();
+            setState(0);
+        }
+
+        final int getCount() { return getState(); }
+    }
+
+    static final class NonfairSync extends Sync {
+        private static final long serialVersionUID = -8159625535654395037L;
+        final boolean writerShouldBlock() {
+            return false;
+        }
+        final boolean readerShouldBlock() {
+
+            return apparentlyFirstQueuedIsExclusive();
+        }
+    }
+
+    static final class FairSync extends Sync {
+        private static final long serialVersionUID = -2274990926593161451L;
+        final boolean writerShouldBlock() {
+            return hasQueuedPredecessors();
+        }
+        final boolean readerShouldBlock() {
+            return hasQueuedPredecessors();
+        }
+    }
+
+    public static class ReadLock implements Lock, java.io.Serializable {
+        private static final long serialVersionUID = -5992448646407690164L;
+        private final Sync sync;
+
+        protected ReadLock(ReentrantReadWriteLock lock) {
+            sync = lock.sync;
+        }
+
         public void lock() {
-            owner.acquireRead();
+            sync.acquireShared(1);
         }
 
-        @Override
-        public void unlock() {
-            owner.releaseRead();
+        public void lockInterruptibly() throws InterruptedException {
+            sync.acquireSharedInterruptibly(1);
         }
 
-        @Override
         public boolean tryLock() {
-            return owner.tryAcquireRead();
+            return sync.tryReadLock();
         }
 
-        @Override
+        public boolean tryLock(long timeout, TimeUnit unit)
+                throws InterruptedException {
+            return sync.tryAcquireSharedNanos(1, unit.toNanos(timeout));
+        }
+
+        public void unlock() {
+            sync.releaseShared(1);
+        }
+
         public Condition newCondition() {
-            throw new UnsupportedOperationException("Read locks do not support conditions");
+            throw new UnsupportedOperationException();
+        }
+
+        public String toString() {
+            int r = sync.getReadLockCount();
+            return super.toString() +
+                "[Read locks = " + r + "]";
         }
     }
 
-    public static final class WriteLock implements Lock {
-        private final ReentrantReadWriteLock owner;
+    public static class WriteLock implements Lock, java.io.Serializable {
+        private static final long serialVersionUID = -4992448646407690164L;
+        private final Sync sync;
 
-        WriteLock(ReentrantReadWriteLock owner) {
-            this.owner = owner;
+        protected WriteLock(ReentrantReadWriteLock lock) {
+            sync = lock.sync;
         }
 
-        @Override
         public void lock() {
-            owner.acquireWrite();
+            sync.acquire(1);
         }
 
-        @Override
-        public void unlock() {
-            owner.releaseWrite();
+        public void lockInterruptibly() throws InterruptedException {
+            sync.acquireInterruptibly(1);
         }
 
-        @Override
         public boolean tryLock() {
-            return owner.tryAcquireWrite();
+            return sync.tryWriteLock();
         }
 
-        @Override
+        public boolean tryLock(long timeout, TimeUnit unit)
+                throws InterruptedException {
+            return sync.tryAcquireNanos(1, unit.toNanos(timeout));
+        }
+
+        public void unlock() {
+            sync.release(1);
+        }
+
         public Condition newCondition() {
-            return new WriteCondition(owner);
+            return sync.newCondition();
+        }
+
+        public String toString() {
+            Thread o = sync.getOwner();
+            return super.toString() + ((o == null) ?
+                                       "[Unlocked]" :
+                                       "[Locked by thread " + o.getName() + "]");
+        }
+
+        public boolean isHeldByCurrentThread() {
+            return sync.isHeldExclusively();
+        }
+
+        public int getHoldCount() {
+            return sync.getWriteHoldCount();
         }
     }
 
-    /**
-     * Conditions on this lock share the write-lock monitor. This is enough for
-     * the AndroidX emoji initialization paths and for simple producer/consumer
-     * helpers; timed waits are not modeled until a caller actually needs them.
-     */
-    private static final class WriteCondition implements Condition {
-        private final ReentrantReadWriteLock owner;
-
-        WriteCondition(ReentrantReadWriteLock owner) {
-            this.owner = owner;
-        }
-
-        @Override
-        public void await() {
-            synchronized (owner.monitor) {
-                boolean held = owner.writeOwner == Thread.currentThread();
-                if (!held) throw new IllegalMonitorStateException();
-                int holdCount = owner.writeCount;
-                owner.writeCount = 0;
-                owner.writeOwner = null;
-                owner.monitor.notifyAll();
-                try {
-                    owner.monitor.wait();
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                } finally {
-                    owner.acquireWrite();
-                    for (int i = 1; i < holdCount; i++) owner.acquireWrite();
-                }
-            }
-        }
-
-        @Override
-        public void signal() {
-            synchronized (owner.monitor) {
-                if (owner.writeOwner != Thread.currentThread()) {
-                    throw new IllegalMonitorStateException();
-                }
-                owner.monitor.notify();
-            }
-        }
-
-        @Override
-        public void signalAll() {
-            synchronized (owner.monitor) {
-                if (owner.writeOwner != Thread.currentThread()) {
-                    throw new IllegalMonitorStateException();
-                }
-                owner.monitor.notifyAll();
-            }
-        }
+    public final boolean isFair() {
+        return sync instanceof FairSync;
     }
+
+    protected Thread getOwner() {
+        return sync.getOwner();
+    }
+
+    public int getReadLockCount() {
+        return sync.getReadLockCount();
+    }
+
+    public boolean isWriteLocked() {
+        return sync.isWriteLocked();
+    }
+
+    public boolean isWriteLockedByCurrentThread() {
+        return sync.isHeldExclusively();
+    }
+
+    public int getWriteHoldCount() {
+        return sync.getWriteHoldCount();
+    }
+
+    public int getReadHoldCount() {
+        return sync.getReadHoldCount();
+    }
+
+    protected Collection<Thread> getQueuedWriterThreads() {
+        return sync.getExclusiveQueuedThreads();
+    }
+
+    protected Collection<Thread> getQueuedReaderThreads() {
+        return sync.getSharedQueuedThreads();
+    }
+
+    public final boolean hasQueuedThreads() {
+        return sync.hasQueuedThreads();
+    }
+
+    public final boolean hasQueuedThread(Thread thread) {
+        return sync.isQueued(thread);
+    }
+
+    public final int getQueueLength() {
+        return sync.getQueueLength();
+    }
+
+    protected Collection<Thread> getQueuedThreads() {
+        return sync.getQueuedThreads();
+    }
+
+    public boolean hasWaiters(Condition condition) {
+        if (condition == null)
+            throw new NullPointerException();
+        if (!(condition instanceof AbstractQueuedSynchronizer.ConditionObject))
+            throw new IllegalArgumentException("not owner");
+        return sync.hasWaiters((AbstractQueuedSynchronizer.ConditionObject)condition);
+    }
+
+    public int getWaitQueueLength(Condition condition) {
+        if (condition == null)
+            throw new NullPointerException();
+        if (!(condition instanceof AbstractQueuedSynchronizer.ConditionObject))
+            throw new IllegalArgumentException("not owner");
+        return sync.getWaitQueueLength((AbstractQueuedSynchronizer.ConditionObject)condition);
+    }
+
+    protected Collection<Thread> getWaitingThreads(Condition condition) {
+        if (condition == null)
+            throw new NullPointerException();
+        if (!(condition instanceof AbstractQueuedSynchronizer.ConditionObject))
+            throw new IllegalArgumentException("not owner");
+        return sync.getWaitingThreads((AbstractQueuedSynchronizer.ConditionObject)condition);
+    }
+
+    public String toString() {
+        int c = sync.getCount();
+        int w = Sync.exclusiveCount(c);
+        int r = Sync.sharedCount(c);
+
+        return super.toString() +
+            "[Write locks = " + w + ", Read locks = " + r + "]";
+    }
+
 }

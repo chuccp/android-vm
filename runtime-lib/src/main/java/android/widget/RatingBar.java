@@ -34,6 +34,25 @@ public class RatingBar extends ProgressBar {
     private int mNumStars = 5;
     private boolean mIsIndicator;
 
+    /** 对应 Widget.Material.RatingBar 的 wrap_content 星条尺寸。 */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        float density = 1f;
+        if (getContext() != null && getContext().getResources() != null) {
+            density = getContext().getResources().getDisplayMetrics().density;
+        }
+        if (density <= 0f) density = 1f;
+        int stars = mNumStars > 0 ? mNumStars : 5;
+        int desiredWidth = Math.round(stars * 48f * density)
+                + getPaddingLeft() + getPaddingRight();
+        int desiredHeight = Math.round(57f * density)
+                + getPaddingTop() + getPaddingBottom();
+        int width = resolveSize(desiredWidth, widthMeasureSpec);
+        int height = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY
+                ? MeasureSpec.getSize(heightMeasureSpec) : desiredHeight;
+        setMeasuredDimension(width, height);
+    }
+
     public void setOnRatingBarChangeListener(OnRatingBarChangeListener listener) {
         mOnRatingBarChangeListener = listener;
     }
@@ -47,7 +66,10 @@ public class RatingBar extends ProgressBar {
     }
 
     public void setNumStars(int numStars) {
-        mNumStars = numStars;
+        if (mNumStars != numStars) {
+            mNumStars = numStars;
+            requestLayout();
+        }
     }
 
     public int getNumStars() {

@@ -4,5 +4,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 
 public interface ReadableByteChannel extends Channel {
-    int read(ByteBuffer dst) throws IOException;
+
+    public int read(ByteBuffer dst) throws IOException;
+
 }

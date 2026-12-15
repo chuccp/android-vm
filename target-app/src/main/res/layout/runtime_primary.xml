@@ -84,6 +84,14 @@
                         android:gravity="center"
                         android:text="@string/xml_netty_action" />
 
+                    <Button
+                        android:id="@+id/runtime_second_activity_action"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/runtime_gap"
+                        android:gravity="center"
+                        android:text="@string/xml_second_activity" />
+
                     <TextView
                         android:id="@+id/runtime_netty_status"
                         android:layout_width="wrap_content"
@@ -1474,6 +1482,15 @@
                             android:layout_width="match_parent"
                             android:layout_height="260dp"
                             android:layout_marginTop="6dp" />
+
+                        <TextView
+                            android:id="@+id/runtime_sdk_expandable_status"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="@string/sdk_tree_status_initial"
+                            android:textColor="@color/runtime_body"
+                            android:textSize="12sp" />
                     </LinearLayout>
 
                     <LinearLayout

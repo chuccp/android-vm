@@ -1,165 +1,115 @@
 package java.lang;
 
-/**
- * Guest java.lang.Double. Float.parseFloat and reflection-based numeric XML
- * parsing depend on Double.parseDouble; the VM ships no built-in Double.
- */
-public final class Double extends Number implements Comparable<Double> {
-    private static final long serialVersionUID = -9172774392245257468L;
+import jdk.internal.math.FloatingDecimal;
+import jdk.internal.math.DoubleConsts;
+import jdk.internal.HotSpotIntrinsicCandidate;
 
-    public static final double POSITIVE_INFINITY = 1.0d / 0.0d;
-    public static final double NEGATIVE_INFINITY = -1.0d / 0.0d;
-    public static final double NaN = 0.0d / 0.0d;
-    public static final double MAX_VALUE = 1.7976931348623157E308d;
-    public static final double MIN_VALUE = 4.9E-324d;
+public final class Double extends Number implements Comparable<Double> {
+
+    public static final double POSITIVE_INFINITY = 1.0 / 0.0;
+
+    public static final double NEGATIVE_INFINITY = -1.0 / 0.0;
+
+    public static final double NaN = 0.0d / 0.0;
+
+    public static final double MAX_VALUE = 0x1.fffffffffffffP+1023;
+
+    public static final double MIN_NORMAL = 0x1.0p-1022;
+
+    public static final double MIN_VALUE = 0x0.0000000000001P-1022;
+
+    public static final int MAX_EXPONENT = 1023;
+
+    public static final int MIN_EXPONENT = -1022;
+
     public static final int SIZE = 64;
-    public static final int BYTES = 8;
+
+    public static final int BYTES = SIZE / Byte.SIZE;
 
     @SuppressWarnings("unchecked")
-    public static final Class<Double> TYPE =
-            (Class<Double>) VmPrimitiveTypes.type('D');
+    public static final Class<Double>   TYPE = (Class) Class.getPrimitiveClass("double");
 
-    private final double value;
-
-    public Double(double value) {
-        this.value = value;
+    public static String toString(double d) {
+        return FloatingDecimal.toJavaFormatString(d);
     }
 
-    public Double(String s) {
-        this.value = parseDouble(s);
+    public static String toHexString(double d) {
+
+        if (!isFinite(d) )
+
+            return Double.toString(d);
+        else {
+
+            StringBuilder answer = new StringBuilder(24);
+
+            if (Math.copySign(1.0, d) == -1.0)
+                answer.append("-");
+
+            answer.append("0x");
+
+            d = Math.abs(d);
+
+            if(d == 0.0) {
+                answer.append("0.0p0");
+            } else {
+                boolean subnormal = (d < Double.MIN_NORMAL);
+
+                long signifBits = (Double.doubleToLongBits(d)
+                                   & DoubleConsts.SIGNIF_BIT_MASK) |
+                    0x1000000000000000L;
+
+                answer.append(subnormal ? "0." : "1.");
+
+                String signif = Long.toHexString(signifBits).substring(3,16);
+                answer.append(signif.equals("0000000000000") ?
+                              "0":
+                              signif.replaceFirst("0{1,12}$", ""));
+
+                answer.append('p');
+
+                answer.append(subnormal ?
+                              Double.MIN_EXPONENT:
+                              Math.getExponent(d));
+            }
+            return answer.toString();
+        }
     }
 
+    public static Double valueOf(String s) throws NumberFormatException {
+        return new Double(parseDouble(s));
+    }
+
+    @HotSpotIntrinsicCandidate
     public static Double valueOf(double d) {
         return new Double(d);
     }
 
-    public static Double valueOf(String s) {
-        return new Double(parseDouble(s));
-    }
-
-    private static boolean isSpace(char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
-    }
-
-    private static boolean startsWithAt(String s, int offset, String token) {
-        if (s.length() - offset < token.length()) return false;
-        for (int i = 0; i < token.length(); i++) {
-            if (s.charAt(offset + i) != token.charAt(i)) return false;
-        }
-        return true;
-    }
-
-    public static double parseDouble(String s) {
-        if (s == null) throw new NumberFormatException("null");
-        int length = s.length();
-        int start = 0;
-        int end = length;
-        while (start < end && isSpace(s.charAt(start))) start++;
-        while (end > start && isSpace(s.charAt(end - 1))) end--;
-        if (start >= end) throw new NumberFormatException("empty String");
-        int index = start;
-        boolean negative = false;
-        char first = s.charAt(index);
-        if (first == '+' || first == '-') {
-            negative = first == '-';
-            index++;
-        }
-        if (startsWithAt(s, index, "NaN")) return NaN;
-        if (startsWithAt(s, index, "Infinity")) {
-            return negative ? NEGATIVE_INFINITY : POSITIVE_INFINITY;
-        }
-        boolean any = false;
-        double value = 0.0d;
-        while (index < end) {
-            char c = s.charAt(index);
-            if (c < '0' || c > '9') break;
-            value = value * 10.0d + (c - '0');
-            index++;
-            any = true;
-        }
-        if (index < end && s.charAt(index) == '.') {
-            index++;
-            double factor = 0.1d;
-            while (index < end) {
-                char c = s.charAt(index);
-                if (c < '0' || c > '9') break;
-                value += (c - '0') * factor;
-                factor *= 0.1d;
-                index++;
-                any = true;
-            }
-        }
-        if (!any) throw new NumberFormatException("Invalid double: " + s);
-        int exponent = 0;
-        boolean exponentNegative = false;
-        if (index < end && (s.charAt(index) == 'e' || s.charAt(index) == 'E')) {
-            index++;
-            if (index < end && (s.charAt(index) == '+' || s.charAt(index) == '-')) {
-                exponentNegative = s.charAt(index) == '-';
-                index++;
-            }
-            int digits = 0;
-            while (index < end) {
-                char c = s.charAt(index);
-                if (c < '0' || c > '9') break;
-                exponent = exponent * 10 + (c - '0');
-                index++;
-                digits++;
-            }
-            if (digits == 0) throw new NumberFormatException("Invalid double: " + s);
-        }
-        if (index != end) throw new NumberFormatException("Invalid double: " + s);
-        if (exponentNegative) exponent = -exponent;
-        if (exponent != 0) value *= Math.pow(10.0d, exponent);
-        return negative ? -value : value;
+    public static double parseDouble(String s) throws NumberFormatException {
+        return FloatingDecimal.parseDouble(s);
     }
 
     public static boolean isNaN(double v) {
-        return v != v;
+        return (v != v);
     }
 
     public static boolean isInfinite(double v) {
-        return v == POSITIVE_INFINITY || v == NEGATIVE_INFINITY;
+        return (v == POSITIVE_INFINITY) || (v == NEGATIVE_INFINITY);
     }
 
     public static boolean isFinite(double d) {
-        return !isNaN(d) && !isInfinite(d);
+        return Math.abs(d) <= Double.MAX_VALUE;
     }
 
-    public static int compare(double a, double b) {
-        if (a < b) return -1;
-        if (a > b) return 1;
-        long aBits = doubleToRawLongBits(a);
-        long bBits = doubleToRawLongBits(b);
-        return aBits == bBits ? 0 : (aBits < bBits ? -1 : 1);
+    private final double value;
+
+    @Deprecated(since="9")
+    public Double(double value) {
+        this.value = value;
     }
 
-    public static native long doubleToRawLongBits(double value);
-
-    public static native double longBitsToDouble(long bits);
-
-    public static String toString(double d) {
-        return new StringBuilder().append(d).toString();
-    }
-
-    @Override
-    public int intValue() {
-        return (int) value;
-    }
-
-    @Override
-    public long longValue() {
-        return (long) value;
-    }
-
-    @Override
-    public float floatValue() {
-        return (float) value;
-    }
-
-    @Override
-    public double doubleValue() {
-        return value;
+    @Deprecated(since="9")
+    public Double(String s) throws NumberFormatException {
+        value = parseDouble(s);
     }
 
     public boolean isNaN() {
@@ -170,26 +120,94 @@ public final class Double extends Number implements Comparable<Double> {
         return isInfinite(value);
     }
 
-    @Override
-    public int compareTo(Double another) {
-        return compare(value, another.value);
+    public String toString() {
+        return toString(value);
     }
 
-    @Override
-    public boolean equals(Object obj) {
-        return (obj instanceof Double)
-                && doubleToRawLongBits(((Double) obj).value)
-                        == doubleToRawLongBits(value);
+    public byte byteValue() {
+        return (byte)value;
+    }
+
+    public short shortValue() {
+        return (short)value;
+    }
+
+    public int intValue() {
+        return (int)value;
+    }
+
+    public long longValue() {
+        return (long)value;
+    }
+
+    public float floatValue() {
+        return (float)value;
+    }
+
+    @HotSpotIntrinsicCandidate
+    public double doubleValue() {
+        return value;
     }
 
     @Override
     public int hashCode() {
-        long bits = doubleToRawLongBits(value);
-        return (int) (bits ^ (bits >>> 32));
+        return Double.hashCode(value);
     }
 
-    @Override
-    public String toString() {
-        return toString(value);
+    public static int hashCode(double value) {
+        long bits = doubleToLongBits(value);
+        return (int)(bits ^ (bits >>> 32));
     }
+
+    public boolean equals(Object obj) {
+        return (obj instanceof Double)
+               && (doubleToLongBits(((Double)obj).value) ==
+                      doubleToLongBits(value));
+    }
+
+    @HotSpotIntrinsicCandidate
+    public static long doubleToLongBits(double value) {
+        if (!isNaN(value)) {
+            return doubleToRawLongBits(value);
+        }
+        return 0x7ff8000000000000L;
+    }
+
+    @HotSpotIntrinsicCandidate
+    public static native long doubleToRawLongBits(double value);
+
+    @HotSpotIntrinsicCandidate
+    public static native double longBitsToDouble(long bits);
+
+    public int compareTo(Double anotherDouble) {
+        return Double.compare(value, anotherDouble.value);
+    }
+
+    public static int compare(double d1, double d2) {
+        if (d1 < d2)
+            return -1;
+        if (d1 > d2)
+            return 1;
+
+        long thisBits    = Double.doubleToLongBits(d1);
+        long anotherBits = Double.doubleToLongBits(d2);
+
+        return (thisBits == anotherBits ?  0 :
+                (thisBits < anotherBits ? -1 :
+                 1));
+    }
+
+    public static double sum(double a, double b) {
+        return a + b;
+    }
+
+    public static double max(double a, double b) {
+        return Math.max(a, b);
+    }
+
+    public static double min(double a, double b) {
+        return Math.min(a, b);
+    }
+
+    private static final long serialVersionUID = -9172774392245257468L;
 }

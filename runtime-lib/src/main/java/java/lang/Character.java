@@ -6218,28 +6218,4 @@ class Character implements java.io.Serializable, Comparable<Character> {
         } catch (Exception x) {}
         throw new IllegalArgumentException("Unrecognized character name :" + name);
     }
-
-    public static boolean isEmoji(int codePoint) {
-        return false;
-    }
-
-    public static boolean isEmojiPresentation(int codePoint) {
-        return false;
-    }
-
-    public static boolean isEmojiModifier(int codePoint) {
-        return false;
-    }
-
-    public static boolean isEmojiModifierBase(int codePoint) {
-        return false;
-    }
-
-    public static boolean isEmojiComponent(int codePoint) {
-        return false;
-    }
-
-    public static boolean isExtendedPictographic(int codePoint) {
-        return false;
-    }
 }

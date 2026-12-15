@@ -1,25 +1,48 @@
 package java.nio;
 
-/**
- * Guest 侧 java.nio.Buffer（lib owner）。
- *
- * <p>只保留位置/界限状态与直连地址。{@code address} 是直连缓冲区的本机地址，
- * 名字与类型（J）是 C++ 侧契约：GLES 的 glReadPixels 与 JNI 的
- * NewDirectByteBuffer 都按 "address"/"J" 在这个类链上取地址。
- */
+import jdk.internal.HotSpotIntrinsicCandidate;
+import jdk.internal.misc.JavaNioAccess;
+import jdk.internal.misc.SharedSecrets;
+import jdk.internal.misc.Unsafe;
+
+import java.util.Spliterator;
+
 public abstract class Buffer {
 
-    /** 本机地址（0 表示非直连）。 */
+    static final Unsafe UNSAFE = Unsafe.getUnsafe();
+
+    static final int SPLITERATOR_CHARACTERISTICS =
+        Spliterator.SIZED | Spliterator.SUBSIZED | Spliterator.ORDERED;
+
+    private int mark = -1;
+    private int position = 0;
+    private int limit;
+    private int capacity;
+
     long address;
 
-    int capacity;
-    int position;
-    int limit;
-    int mark = -1;
+    Buffer(int mark, int pos, int lim, int cap) {
+        if (cap < 0)
+            throw createCapacityException(cap);
+        this.capacity = cap;
+        limit(lim);
+        position(pos);
+        if (mark >= 0) {
+            if (mark > pos)
+                throw new IllegalArgumentException("mark > position: ("
+                                                   + mark + " > " + pos + ")");
+            this.mark = mark;
+        }
+    }
 
-    Buffer(int capacity) {
-        this.capacity = capacity;
-        this.limit = capacity;
+    static IllegalArgumentException createSameBufferException() {
+        return new IllegalArgumentException("The source buffer is this buffer");
+    }
+
+    static IllegalArgumentException createCapacityException(int capacity) {
+        assert capacity < 0 : "capacity expected to be negative";
+        return new IllegalArgumentException("capacity < 0: ("
+            + capacity + " < 0)");
     }
 
     public final int capacity() {
@@ -30,85 +53,193 @@ public abstract class Buffer {
         return position;
     }
 
-    public final Buffer position(int newPosition) {
-        if (newPosition < 0 || newPosition > limit) {
-            throw new IllegalArgumentException("position out of range");
-        }
+    public Buffer position(int newPosition) {
+        if (newPosition > limit | newPosition < 0)
+            throw createPositionException(newPosition);
+        if (mark > newPosition) mark = -1;
         position = newPosition;
-        if (mark > position) mark = -1;
         return this;
+    }
+
+    private IllegalArgumentException createPositionException(int newPosition) {
+        String msg = null;
+
+        if (newPosition > limit) {
+            msg = "newPosition > limit: (" + newPosition + " > " + limit + ")";
+        } else {
+            assert newPosition < 0 : "newPosition expected to be negative";
+            msg = "newPosition < 0: (" + newPosition + " < 0)";
+        }
+
+        return new IllegalArgumentException(msg);
     }
 
     public final int limit() {
         return limit;
     }
 
-    public final Buffer limit(int newLimit) {
-        if (newLimit < 0 || newLimit > capacity) {
-            throw new IllegalArgumentException("limit out of range");
-        }
+    public Buffer limit(int newLimit) {
+        if (newLimit > capacity | newLimit < 0)
+            throw createLimitException(newLimit);
         limit = newLimit;
-        if (position > limit) position = limit;
-        if (mark > limit) mark = -1;
+        if (position > newLimit) position = newLimit;
+        if (mark > newLimit) mark = -1;
         return this;
     }
 
-    public final int remaining() {
-        return limit - position;
+    private IllegalArgumentException createLimitException(int newLimit) {
+        String msg = null;
+
+        if (newLimit > capacity) {
+            msg = "newLimit > capacity: (" + newLimit + " > " + capacity + ")";
+        } else {
+            assert newLimit < 0 : "newLimit expected to be negative";
+            msg = "newLimit < 0: (" + newLimit + " < 0)";
+        }
+
+        return new IllegalArgumentException(msg);
     }
 
-    public final boolean hasRemaining() {
-        return position < limit;
+    public Buffer mark() {
+        mark = position;
+        return this;
     }
 
-    public final Buffer clear() {
+    public Buffer reset() {
+        int m = mark;
+        if (m < 0)
+            throw new InvalidMarkException();
+        position = m;
+        return this;
+    }
+
+    public Buffer clear() {
         position = 0;
         limit = capacity;
         mark = -1;
         return this;
     }
 
-    public final Buffer flip() {
+    public Buffer flip() {
         limit = position;
         position = 0;
         mark = -1;
         return this;
     }
 
-    public final Buffer rewind() {
+    public Buffer rewind() {
         position = 0;
         mark = -1;
         return this;
     }
 
-    public final Buffer mark() {
-        mark = position;
-        return this;
+    public final int remaining() {
+        int rem = limit - position;
+        return rem > 0 ? rem : 0;
     }
 
-    public final Buffer reset() {
-        if (mark < 0) throw new IllegalStateException("mark not set");
-        position = mark;
-        return this;
+    public final boolean hasRemaining() {
+        return position < limit;
     }
 
-    public boolean isDirect() {
-        return address != 0;
+    public abstract boolean isReadOnly();
+
+    public abstract boolean hasArray();
+
+    public abstract Object array();
+
+    public abstract int arrayOffset();
+
+    public abstract boolean isDirect();
+
+    public abstract Buffer slice();
+
+    public abstract Buffer duplicate();
+
+    abstract Object base();
+
+    final int nextGetIndex() {
+        int p = position;
+        if (p >= limit)
+            throw new BufferUnderflowException();
+        position = p + 1;
+        return p;
     }
 
-    public boolean isReadOnly() {
-        return false;
+    final int nextGetIndex(int nb) {
+        int p = position;
+        if (limit - p < nb)
+            throw new BufferUnderflowException();
+        position = p + nb;
+        return p;
     }
 
-    public boolean hasArray() {
-        return false;
+    final int nextPutIndex() {
+        int p = position;
+        if (p >= limit)
+            throw new BufferOverflowException();
+        position = p + 1;
+        return p;
     }
 
-    public Object array() {
-        throw new UnsupportedOperationException("no backing array");
+    final int nextPutIndex(int nb) {
+        int p = position;
+        if (limit - p < nb)
+            throw new BufferOverflowException();
+        position = p + nb;
+        return p;
     }
 
-    public int arrayOffset() {
-        throw new UnsupportedOperationException("no backing array");
+    @HotSpotIntrinsicCandidate
+    final int checkIndex(int i) {
+        if ((i < 0) || (i >= limit))
+            throw new IndexOutOfBoundsException();
+        return i;
     }
+
+    final int checkIndex(int i, int nb) {
+        if ((i < 0) || (nb > limit - i))
+            throw new IndexOutOfBoundsException();
+        return i;
+    }
+
+    final int markValue() {
+        return mark;
+    }
+
+    final void truncate() {
+        mark = -1;
+        position = 0;
+        limit = 0;
+        capacity = 0;
+    }
+
+    final void discardMark() {
+        mark = -1;
+    }
+
+    static void checkBounds(int off, int len, int size) {
+        if ((off | len | (off + len) | (size - (off + len))) < 0)
+            throw new IndexOutOfBoundsException();
+    }
+
+    static {
+
+        SharedSecrets.setJavaNioAccess(
+            new JavaNioAccess() {
+                @Override
+                public JavaNioAccess.BufferPool getDirectBufferPool() {
+                    return Bits.BUFFER_POOL;
+                }
+                @Override
+                public ByteBuffer newDirectByteBuffer(long addr, int cap, Object ob) {
+                    return new DirectByteBuffer(addr, cap, ob);
+                }
+                @Override
+                public void truncate(Buffer buf) {
+                    buf.truncate();
+                }
+            });
+    }
+
 }

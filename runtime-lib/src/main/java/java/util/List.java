@@ -1,145 +1,92 @@
 package java.util;
 
-/** Guest-side list interface. */
+import java.util.function.UnaryOperator;
+
 public interface List<E> extends Collection<E> {
+    int size();
+
+    boolean isEmpty();
+
+    boolean contains(Object value);
+
+    Iterator<E> iterator();
+
+    Object[] toArray();
+
+    <T> T[] toArray(T[] values);
+
+    boolean add(E value);
+
+    boolean remove(Object value);
+
+    boolean containsAll(Collection<?> values);
+
+    boolean addAll(Collection<? extends E> values);
+
+    boolean addAll(int index, Collection<? extends E> values);
+
+    boolean removeAll(Collection<?> values);
+
+    boolean retainAll(Collection<?> values);
+
+    void clear();
+
+    boolean equals(Object other);
+
+    int hashCode();
+
     E get(int index);
 
-    E set(int index, E element);
+    E set(int index, E value);
 
-    void add(int index, E element);
+    void add(int index, E value);
 
     E remove(int index);
 
-    int indexOf(Object o);
+    int indexOf(Object value);
 
-    int lastIndexOf(Object o);
+    int lastIndexOf(Object value);
 
-    boolean addAll(int index, Collection<? extends E> c);
+    ListIterator<E> listIterator();
 
-    default Iterator<E> iterator() {
-        return new Iterator<E>() {
-            private int cursor;
-            private int last = -1;
+    ListIterator<E> listIterator(int index);
 
-            @Override
-            public boolean hasNext() {
-                return cursor < size();
-            }
+    List<E> subList(int fromIndex, int toIndex);
 
-            @Override
-            public E next() {
-                if (!hasNext()) throw new java.util.NoSuchElementException();
-                last = cursor;
-                return get(cursor++);
-            }
-
-            @Override
-            public void remove() {
-                if (last < 0) throw new IllegalStateException();
-                List.this.remove(last);
-                cursor = last;
-                last = -1;
-            }
-        };
-    }
-
-    default ListIterator<E> listIterator() {
-        return listIterator(0);
-    }
-
-    default ListIterator<E> listIterator(final int index) {
-        if (index < 0 || index > size()) {
-            throw new IndexOutOfBoundsException();
-        }
-        return new ListIterator<E>() {
-            private int cursor = index;
-            private int last = -1;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < size();
-            }
-
-            @Override
-            public E next() {
-                if (!hasNext()) throw new java.util.NoSuchElementException();
-                last = cursor;
-                return get(cursor++);
-            }
-
-            @Override
-            public boolean hasPrevious() {
-                return cursor > 0;
-            }
-
-            @Override
-            public E previous() {
-                if (!hasPrevious()) throw new java.util.NoSuchElementException();
-                last = --cursor;
-                return get(cursor);
-            }
-
-            @Override
-            public int nextIndex() {
-                return cursor;
-            }
-
-            @Override
-            public int previousIndex() {
-                return cursor - 1;
-            }
-
-            @Override
-            public void remove() {
-                if (last < 0) throw new IllegalStateException();
-                List.this.remove(last);
-                cursor = last;
-                last = -1;
-            }
-
-            @Override
-            public void set(E element) {
-                if (last < 0) throw new IllegalStateException();
-                List.this.set(last, element);
-            }
-
-            @Override
-            public void add(E element) {
-                List.this.add(cursor++, element);
-                last = -1;
-            }
-        };
-    }
-
-    default List<E> subList(int fromIndex, int toIndex) {
-        if (fromIndex < 0 || toIndex > size() || fromIndex > toIndex) {
-            throw new IndexOutOfBoundsException();
-        }
-        List<E> copy = new ArrayList<E>();
-        for (int i = fromIndex; i < toIndex; i++) copy.add(get(i));
-        return copy;
-    }
-
-    default void replaceAll(java.util.function.UnaryOperator<E> operator) {
-        for (int i = 0; i < size(); i++) set(i, operator.apply(get(i)));
-    }
-
-    default boolean removeIf(java.util.function.Predicate<? super E> filter) {
-        boolean removed = false;
-        Iterator<E> iterator = iterator();
-        while (iterator.hasNext()) {
-            if (filter.test(iterator.next())) {
-                iterator.remove();
-                removed = true;
-            }
-        }
-        return removed;
+    default void replaceAll(UnaryOperator<E> operator) {
+        Objects.requireNonNull(operator);
+        ListIterator<E> values = listIterator();
+        while (values.hasNext()) values.set(operator.apply(values.next()));
     }
 
     @SuppressWarnings("unchecked")
     default void sort(Comparator<? super E> comparator) {
-        Object[] items = toArray();
-        Arrays.sort(items, (Comparator<Object>) (Comparator<?>) comparator);
-        for (int i = 0; i < items.length; i++) set(i, (E) items[i]);
+        Object[] values = toArray();
+        Arrays.sort((E[]) values, comparator);
+        ListIterator<E> target = listIterator();
+        for (Object value : values) target.set((E) value);
+    }
+
+    // ---- overlay（API 补全，供 ServiceLoader/ImmutableCollections/Collectors 等
+    // 全量源编译闭包）：java.util.List.of / copyOf（OpenJDK 11 语义，委托
+    // ImmutableCollections 不可变实现）----
+    @SafeVarargs
+    static <E> List<E> of(E... elements) {
+        switch (elements.length) {
+            case 0:
+                @SuppressWarnings("unchecked")
+                List<E> empty = (List<E>) ImmutableCollections.emptyList();
+                return empty;
+            case 1:
+                return new ImmutableCollections.List12<>(elements[0]);
+            case 2:
+                return new ImmutableCollections.List12<>(elements[0], elements[1]);
+            default:
+                return new ImmutableCollections.ListN<>(elements);
+        }
+    }
+
+    static <E> List<E> copyOf(Collection<? extends E> coll) {
+        return ImmutableCollections.listCopy(coll);
     }
 }

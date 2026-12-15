@@ -1,4 +1,9 @@
 package java.nio.channels;
 
-public interface ByteChannel extends ReadableByteChannel, WritableByteChannel {
+import java.io.IOException;
+
+public interface ByteChannel
+    extends ReadableByteChannel, WritableByteChannel
+{
+
 }

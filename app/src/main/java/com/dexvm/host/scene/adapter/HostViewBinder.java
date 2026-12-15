@@ -1,5 +1,6 @@
 package com.dexvm.host.scene.adapter;
 
+import android.content.Context;
 import android.graphics.Rect;
 import android.view.View;
 import android.view.ViewGroup;
@@ -35,6 +36,7 @@ public final class HostViewBinder {
     }
 
     private final FrameLayout host;
+    private final Context widgetContext;
     private final SceneStore store;
     private final SceneGeometry geometry;
     private final SceneClipResolver clipResolver;
@@ -45,12 +47,13 @@ public final class HostViewBinder {
     private final Map<Integer, Entry> entries = new LinkedHashMap<>();
     private final Map<Integer, View> rootViews = new HashMap<>();
 
-    public HostViewBinder(FrameLayout host, SceneStore store,
+    public HostViewBinder(FrameLayout host, Context widgetContext, SceneStore store,
                           SceneGeometry geometry, SceneClipResolver clipResolver,
                           OverlayController overlay, EditorController editor,
                           HostWidgetAdapterRegistry registry,
                           SceneDiagnostics diagnostics) {
         this.host = host;
+        this.widgetContext = widgetContext;
         this.store = store;
         this.geometry = geometry;
         this.clipResolver = clipResolver;
@@ -97,7 +100,7 @@ public final class HostViewBinder {
                 }
                 ViewBinding binding = null;
                 try {
-                    binding = adapter.create(host.getContext(), node);
+                    binding = adapter.create(widgetContext, node);
                 } catch (Throwable error) {
                     node.adapterError = "adapter create failed";
                     diagnostics.recordNodeError(node, String.valueOf(error));

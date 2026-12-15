@@ -1,19 +1,19 @@
 package java.util;
 
-/** Guest-side iterator interface. */
+import java.util.function.Consumer;
+
 public interface Iterator<E> {
     boolean hasNext();
 
     E next();
 
     default void remove() {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException(
+                "Iterator.remove is not supported");
     }
 
-    default void forEachRemaining(java.util.function.Consumer<? super E> action) {
-        java.util.Objects.requireNonNull(action);
-        while (hasNext()) {
-            action.accept(next());
-        }
+    default void forEachRemaining(Consumer<? super E> action) {
+        Objects.requireNonNull(action);
+        while (hasNext()) action.accept(next());
     }
 }

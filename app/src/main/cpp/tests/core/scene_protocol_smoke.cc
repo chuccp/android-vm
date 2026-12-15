@@ -335,6 +335,50 @@ int main() {
     Check(removal_applied.resources.empty(),
           "removal patch drops the released resource");
   }
+  {
+    // Damage rects must be in screen coordinates: bounds are parent-relative
+    // and a scrolling ancestor's offset applies to its children.
+    render::SceneFrame base = parsed;
+    base.revision = 20;
+    render::SceneNode scroll;
+    scroll.object_id = 901;
+    scroll.layer_id = base.layers.empty() ? 0 : base.layers[0].layer_id;
+    scroll.kind = render::SceneNodeKind::kDraw;
+    scroll.render_path = render::SceneRenderPath::kCanvas;
+    scroll.semantic_role = render::SceneSemanticRole::kScrollable;
+    scroll.bounds[2] = 720;
+    scroll.bounds[3] = 500;
+    scroll.scroll_offset[1] = 100;
+    base.nodes.push_back(scroll);
+    render::SceneNode child;
+    child.object_id = 902;
+    child.parent_id = 901;
+    child.layer_id = scroll.layer_id;
+    child.kind = render::SceneNodeKind::kDraw;
+    child.render_path = render::SceneRenderPath::kCanvas;
+    child.semantic_role = render::SceneSemanticRole::kTextDisplay;
+    child.bounds[0] = 0;
+    child.bounds[1] = 150;
+    child.bounds[2] = 200;
+    child.bounds[3] = 200;
+    child.text = "before";
+    base.nodes.push_back(child);
+
+    render::SceneFrame next = base;
+    next.revision = 21;
+    next.nodes.back().text = "after";
+    render::ScenePatch scrolled =
+        bridge::BuildScenePatch(base, next);
+    bool scrolled_damage_ok = false;
+    for (const auto& rect : scrolled.damage_rects) {
+      if (rect[0] <= 0 && rect[1] == 50 && rect[2] >= 200 &&
+          rect[3] == 100) {
+        scrolled_damage_ok = true;
+      }
+    }
+    Check(scrolled_damage_ok,
+          "scrolled child damage is reported in screen coordinates");
+  }
 
   // ---- Protocol validation ----
   {

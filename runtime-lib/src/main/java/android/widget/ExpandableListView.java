@@ -59,15 +59,39 @@ public class ExpandableListView extends FrameLayout {
     /** 臂长按端点距离的 0.96 收一点：2px 线宽会把墨迹框撑大 1px（直装 36×20）。 */
     private static final float INDICATOR_ARM_SCALE = 0.96f;
 
+    public interface OnGroupClickListener {
+        boolean onGroupClick(ExpandableListView parent, View v, int groupPosition,
+                             long id);
+    }
+
+    public interface OnChildClickListener {
+        boolean onChildClick(ExpandableListView parent, View v, int groupPosition,
+                             int childPosition, long id);
+    }
+
+    public interface OnGroupCollapseListener {
+        void onGroupCollapse(int groupPosition);
+    }
+
+    public interface OnGroupExpandListener {
+        void onGroupExpand(int groupPosition);
+    }
+
     private ExpandableListAdapter mAdapter;
+    private OnGroupClickListener mOnGroupClickListener;
+    private OnChildClickListener mOnChildClickListener;
+    private OnGroupCollapseListener mOnGroupCollapseListener;
+    private OnGroupExpandListener mOnGroupExpandListener;
     private final Set<Integer> expandedGroups = new HashSet<>();
 
     private final List<View> mRowViews = new ArrayList<>();
     private final List<Boolean> mRowIsGroup = new ArrayList<>();
     private final List<Boolean> mRowExpanded = new ArrayList<>();
+    private final List<Integer> mRowGroupPositions = new ArrayList<>();
     private final List<View> mDividers = new ArrayList<>();
     private final List<View> mIndicatorArms = new ArrayList<>();
     private final List<Boolean> mArmExpanded = new ArrayList<>();
+    private final List<Integer> mArmGroupPositions = new ArrayList<>();
 
     /** AOSP 同形：可展开列表适配器（描述符必须是 ExpandableListAdapter）。 */
     public <T extends ExpandableListAdapter> void setAdapter(T adapter) {
@@ -93,36 +117,62 @@ public class ExpandableListView extends FrameLayout {
         mRowViews.clear();
         mRowIsGroup.clear();
         mRowExpanded.clear();
+        mRowGroupPositions.clear();
         mDividers.clear();
         mIndicatorArms.clear();
         mArmExpanded.clear();
+        mArmGroupPositions.clear();
         if (mAdapter == null) return;
 
         final int groups = mAdapter.getGroupCount();
         for (int g = 0; g < groups; g++) {
             final boolean expanded = isGroupExpanded(g);
-            addRow(mAdapter.getGroupView(g, expanded, null, this), true, expanded);
-            if (!expanded) continue;
+            final int groupPosition = g;
+            View groupRow = mAdapter.getGroupView(g, expanded, null, this);
+            if (groupRow != null) {
+                groupRow.setClickable(true);
+                groupRow.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View view) {
+                        handleGroupClick(groupPosition, view);
+                    }
+                });
+            }
+            if (groupRow != null) groupRow.setVisibility(VISIBLE);
+            addRow(groupRow, true, expanded, groupPosition);
             final int children = mAdapter.getChildrenCount(g);
             for (int c = 0; c < children; c++) {
-                addRow(mAdapter.getChildView(g, c, c == children - 1, null, this),
-                        false, false);
+                final int childPosition = c;
+                View childRow = mAdapter.getChildView(g, c, c == children - 1,
+                        null, this);
+                if (childRow != null) {
+                    childRow.setClickable(true);
+                    childRow.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View view) {
+                            handleChildClick(groupPosition, childPosition, view);
+                        }
+                    });
+                    childRow.setVisibility(expanded ? VISIBLE : GONE);
+                }
+                addRow(childRow, false, false, groupPosition);
             }
         }
-        requestLayout();
-        invalidate();
-        android.content.VmContext.requestLayout(this);
+        applyExpansionState();
     }
 
-    private void addRow(View row, boolean group, boolean expanded) {
+    private void addRow(View row, boolean group, boolean expanded,
+                        int groupPosition) {
         if (row == null) return;
         mRowViews.add(row);
         mRowIsGroup.add(group);
         mRowExpanded.add(expanded);
+        mRowGroupPositions.add(groupPosition);
         addView(row);
 
         View divider = new View(getContext());
         divider.setBackgroundColor(DIVIDER_COLOR);
+        divider.setVisibility(row.getVisibility());
         mDividers.add(divider);
         addView(divider);
 
@@ -130,11 +180,50 @@ public class ExpandableListView extends FrameLayout {
             for (int arm = 0; arm < 2; arm++) {
                 View view = new View(getContext());
                 view.setBackgroundColor(INDICATOR_COLOR);
+                view.setClickable(true);
+                final int ownerGroup = groupPosition;
+                final View groupRow = row;
+                view.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View ignored) {
+                        handleGroupClick(ownerGroup, groupRow);
+                    }
+                });
                 mIndicatorArms.add(view);
                 mArmExpanded.add(expanded);
+                mArmGroupPositions.add(groupPosition);
                 addView(view);
             }
         }
+    }
+
+    /** Toggle row visibility in place instead of churning row identities. */
+    private void applyExpansionState() {
+        for (int i = 0; i < mRowViews.size(); i++) {
+            View row = mRowViews.get(i);
+            final int groupPosition = mRowGroupPositions.get(i);
+            if (mRowIsGroup.get(i)) {
+                mRowExpanded.set(i, isGroupExpanded(groupPosition));
+                if (row.getVisibility() != VISIBLE) row.setVisibility(VISIBLE);
+            } else {
+                final int visibility =
+                        isGroupExpanded(groupPosition) ? VISIBLE : GONE;
+                if (row.getVisibility() != visibility) row.setVisibility(visibility);
+            }
+            if (i < mDividers.size()) {
+                View divider = mDividers.get(i);
+                final int visibility = row.getVisibility();
+                if (divider.getVisibility() != visibility) {
+                    divider.setVisibility(visibility);
+                }
+            }
+        }
+        for (int i = 0; i < mArmExpanded.size(); i++) {
+            mArmExpanded.set(i, isGroupExpanded(mArmGroupPositions.get(i)));
+        }
+        requestLayout();
+        invalidate();
+        android.content.VmContext.requestLayout(this);
     }
 
     private int dividerHeight() {
@@ -159,14 +248,16 @@ public class ExpandableListView extends FrameLayout {
         int total = 0;
         for (int i = 0; i < mRowViews.size(); i++) {
             View row = mRowViews.get(i);
+            if (row == null || row.getVisibility() == GONE) continue;
             row.measure(MeasureSpec.makeMeasureSpec(rowWidth, MeasureSpec.EXACTLY),
                     MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
-            total += row.getMeasuredHeight() + dividerHeight;
-        }
-        for (int i = 0; i < mDividers.size(); i++) {
-            mDividers.get(i).measure(
-                    MeasureSpec.makeMeasureSpec(rowWidth, MeasureSpec.EXACTLY),
-                    MeasureSpec.makeMeasureSpec(dividerHeight, MeasureSpec.EXACTLY));
+            total += row.getMeasuredHeight();
+            if (i < mDividers.size() && mDividers.get(i).getVisibility() != GONE) {
+                mDividers.get(i).measure(
+                        MeasureSpec.makeMeasureSpec(rowWidth, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(dividerHeight, MeasureSpec.EXACTLY));
+                total += dividerHeight;
+            }
         }
         for (int i = 0; i < mIndicatorArms.size(); i++) {
             mIndicatorArms.get(i).measure(
@@ -202,6 +293,7 @@ public class ExpandableListView extends FrameLayout {
         int armIndex = 0;
         for (int i = 0; i < mRowViews.size(); i++) {
             View row = mRowViews.get(i);
+            if (row.getVisibility() == GONE) continue;
             final int rowHeight = row.getMeasuredHeight();
             row.layout(padLeft, y, padLeft + width, y + rowHeight);
 
@@ -237,7 +329,7 @@ public class ExpandableListView extends FrameLayout {
             }
 
             y += rowHeight;
-            if (i < mDividers.size()) {
+            if (i < mDividers.size() && mDividers.get(i).getVisibility() != GONE) {
                 View divider = mDividers.get(i);
                 divider.layout(padLeft, y, padLeft + width, y + dividerHeight);
                 y += dividerHeight;
@@ -245,27 +337,65 @@ public class ExpandableListView extends FrameLayout {
         }
     }
 
-    public void setOnChildClickListener(Object listener) {
+    private void handleGroupClick(int groupPosition, View view) {
+        if (mAdapter == null || groupPosition < 0
+                || groupPosition >= mAdapter.getGroupCount()) {
+            return;
+        }
+        final long id = mAdapter.getGroupId(groupPosition);
+        if (mOnGroupClickListener != null
+                && mOnGroupClickListener.onGroupClick(this, view, groupPosition, id)) {
+            return;
+        }
+        if (isGroupExpanded(groupPosition)) {
+            collapseGroup(groupPosition);
+        } else {
+            expandGroup(groupPosition);
+        }
     }
 
-    public void setOnGroupClickListener(Object listener) {
+    private void handleChildClick(int groupPosition, int childPosition, View view) {
+        if (mAdapter == null || mOnChildClickListener == null) return;
+        if (groupPosition < 0 || groupPosition >= mAdapter.getGroupCount()) return;
+        if (childPosition < 0
+                || childPosition >= mAdapter.getChildrenCount(groupPosition)) {
+            return;
+        }
+        mOnChildClickListener.onChildClick(this, view, groupPosition, childPosition,
+                mAdapter.getChildId(groupPosition, childPosition));
     }
 
-    public void setOnGroupCollapseListener(Object listener) {
+    public void setOnChildClickListener(OnChildClickListener listener) {
+        mOnChildClickListener = listener;
     }
 
-    public void setOnGroupExpandListener(Object listener) {
+    public void setOnGroupClickListener(OnGroupClickListener listener) {
+        mOnGroupClickListener = listener;
+    }
+
+    public void setOnGroupCollapseListener(OnGroupCollapseListener listener) {
+        mOnGroupCollapseListener = listener;
+    }
+
+    public void setOnGroupExpandListener(OnGroupExpandListener listener) {
+        mOnGroupExpandListener = listener;
     }
 
     public boolean collapseGroup(int groupPos) {
         if (!expandedGroups.remove(groupPos)) return false;
-        rebuildRows();
+        applyExpansionState();
+        if (mOnGroupCollapseListener != null) {
+            mOnGroupCollapseListener.onGroupCollapse(groupPos);
+        }
         return true;
     }
 
     public boolean expandGroup(int groupPos) {
         if (!expandedGroups.add(groupPos)) return false;
-        rebuildRows();
+        applyExpansionState();
+        if (mOnGroupExpandListener != null) {
+            mOnGroupExpandListener.onGroupExpand(groupPos);
+        }
         return true;
     }
 

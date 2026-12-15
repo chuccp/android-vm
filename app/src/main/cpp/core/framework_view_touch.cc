@@ -106,23 +106,27 @@ bool HitGuestView(VMState& state, VObject* view, float parent_x, float parent_y,
                   float x, float y, TouchHit* hit) {
   if (view == nullptr || TouchViewInt(view, "mVisibility") != 0) return false;
   const float left = parent_x + TouchViewInt(view, "mLeft") +
-                     TouchViewFloat(view, "mTranslationX") -
-                     TouchViewInt(view, "mScrollX");
+                     TouchViewFloat(view, "mTranslationX");
   const float top = parent_y + TouchViewInt(view, "mTop") +
-                    TouchViewFloat(view, "mTranslationY") -
-                    TouchViewInt(view, "mScrollY");
+                    TouchViewFloat(view, "mTranslationY");
   const float right = left + TouchViewInt(view, "mRight") - TouchViewInt(view, "mLeft");
   const float bottom = top + TouchViewInt(view, "mBottom") - TouchViewInt(view, "mTop");
   if (x < left || y < top || x >= right || y >= bottom) return false;
 
   VField* children_field = FindInstanceField(view->klass, "mChildren");
   if (children_field != nullptr) {
+    // A view's own scroll offsets its content, not the view's own bounds.
+    // Passing the un-scrolled origin to children keeps a scrolled container
+    // (for example ScrollView) hit-testable after the content moves.
+    const float child_parent_x = left - TouchViewInt(view, "mScrollX");
+    const float child_parent_y = top - TouchViewInt(view, "mScrollY");
     VArray* children =
         reinterpret_cast<VArray*>(GetRefField(view, children_field->offset));
     if (children != nullptr) {
       for (int32_t i = children->length - 1; i >= 0; --i) {
         VObject* child = reinterpret_cast<VObject*>(GetArrRef(children, i));
-        if (HitGuestView(state, child, left, top, x, y, hit)) return true;
+        if (HitGuestView(state, child, child_parent_x, child_parent_y,
+                         x, y, hit)) return true;
       }
     }
   }

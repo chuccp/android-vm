@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "core/builtins_api/common.h"
+#include "core/builtins_api/unsafe.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
 #include "core/guest_metrics.h"
@@ -1084,6 +1085,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
   struct Frame {
     VObject* view = nullptr;
     bool container = false;
+    bool created = false;
   };
   std::vector<Frame> stack;
   VObject* root = nullptr;
@@ -1107,7 +1109,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
                              "inflate: <merge /> requires a valid ViewGroup root");
           return false;
         }
-        stack.push_back(Frame{container, false});
+        stack.push_back(Frame{container, false, false});
         continue;
       }
       if (ev.name == "include") {
@@ -1208,7 +1210,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           }
         }
         // <include> 自身占一对 start/end 事件但不产生节点：压空帧配平 end。
-        stack.push_back(Frame{nullptr, false});
+        stack.push_back(Frame{nullptr, false, false});
         if (nested == 0) continue;
         VObject* container = parent;
         for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
@@ -1643,9 +1645,19 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
       } else {
         AddChild(ctx, stack.back().view, view);
       }
-      stack.push_back(Frame{view, IsViewGroupClass(view->klass)});
+      stack.push_back(Frame{view, IsViewGroupClass(view->klass), true});
     } else if (ev.type == apk::XmlResEvent::kEndTag) {
-      if (!stack.empty()) stack.pop_back();
+      if (!stack.empty()) {
+        Frame finished = stack.back();
+        stack.pop_back();
+        if (finished.created && finished.view != nullptr) {
+          Value out{};
+          if (!CallVirtual(ctx.state, finished.view, "onFinishInflate", {},
+                           "V", nullptr, 0, &out)) {
+            return false;
+          }
+        }
+      }
     } else if (ev.type == apk::XmlResEvent::kEndDocument) {
       break;
     }

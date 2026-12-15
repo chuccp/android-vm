@@ -1,72 +1,225 @@
 package java.net;
 
-public class InetSocketAddress extends SocketAddress {
-    private final InetAddress address;
-    private final String hostname;
-    private final int port;
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.ObjectStreamException;
+import java.io.ObjectStreamField;
 
-    public InetSocketAddress(String hostname, int port) {
-        this.address = null;
-        this.hostname = hostname == null ? "" : hostname;
-        this.port = port;
+public class InetSocketAddress
+    extends SocketAddress
+{
+
+    private static class InetSocketAddressHolder {
+
+        private String hostname;
+
+        private InetAddress addr;
+
+        private int port;
+
+        private InetSocketAddressHolder(String hostname, InetAddress addr, int port) {
+            this.hostname = hostname;
+            this.addr = addr;
+            this.port = port;
+        }
+
+        private int getPort() {
+            return port;
+        }
+
+        private InetAddress getAddress() {
+            return addr;
+        }
+
+        private String getHostName() {
+            if (hostname != null)
+                return hostname;
+            if (addr != null)
+                return addr.getHostName();
+            return null;
+        }
+
+        private String getHostString() {
+            if (hostname != null)
+                return hostname;
+            if (addr != null) {
+                if (addr.holder().getHostName() != null)
+                    return addr.holder().getHostName();
+                else
+                    return addr.getHostAddress();
+            }
+            return null;
+        }
+
+        private boolean isUnresolved() {
+            return addr == null;
+        }
+
+        @Override
+        public String toString() {
+            if (isUnresolved()) {
+                return hostname + ":" + port;
+            } else {
+                return addr.toString() + ":" + port;
+            }
+        }
+
+        @Override
+        public final boolean equals(Object obj) {
+            if (obj == null || !(obj instanceof InetSocketAddressHolder))
+                return false;
+            InetSocketAddressHolder that = (InetSocketAddressHolder)obj;
+            boolean sameIP;
+            if (addr != null)
+                sameIP = addr.equals(that.addr);
+            else if (hostname != null)
+                sameIP = (that.addr == null) &&
+                    hostname.equalsIgnoreCase(that.hostname);
+            else
+                sameIP = (that.addr == null) && (that.hostname == null);
+            return sameIP && (port == that.port);
+        }
+
+        @Override
+        public final int hashCode() {
+            if (addr != null)
+                return addr.hashCode() + port;
+            if (hostname != null)
+                return hostname.toLowerCase().hashCode() + port;
+            return port;
+        }
     }
 
-    public InetSocketAddress(InetAddress address, int port) {
-        this.address = address;
-        this.hostname = address == null ? null : address.getHostName();
-        this.port = port;
-    }
+    private final transient InetSocketAddressHolder holder;
 
-    public InetSocketAddress(int port) {
-        this.address = null;
-        this.hostname = null;
-        this.port = port;
-    }
+    private static final long serialVersionUID = 5076001401234631237L;
 
-    public static InetSocketAddress createUnresolved(String host, int port) {
-        return new InetSocketAddress(host, port);
-    }
-
-    public InetAddress getAddress() {
-        return address;
-    }
-
-    public String getHostName() {
-        return hostname;
-    }
-
-    public String getHostString() {
-        return hostname;
-    }
-
-    public int getPort() {
+    private static int checkPort(int port) {
+        if (port < 0 || port > 0xFFFF)
+            throw new IllegalArgumentException("port out of range:" + port);
         return port;
     }
 
-    public boolean isUnresolved() {
-        return address == null;
+    private static String checkHost(String hostname) {
+        if (hostname == null)
+            throw new IllegalArgumentException("hostname can't be null");
+        return hostname;
     }
 
-    @Override
-    public boolean equals(Object other) {
-        if (!(other instanceof InetSocketAddress)) return false;
-        InetSocketAddress o = (InetSocketAddress) other;
-        if (port != o.port) return false;
-        if (address != null && o.address != null) return address.equals(o.address) || address.getHostAddress().equals(o.address.getHostAddress());
-        if (hostname == null || o.hostname == null) return hostname == o.hostname;
-        return hostname.equals(o.hostname);
+    public InetSocketAddress(int port) {
+        this(InetAddress.anyLocalAddress(), port);
     }
 
-    @Override
-    public int hashCode() {
-        int result = 31 + port;
-        if (address != null) result += address.hashCode();
-        else if (hostname != null) result += hostname.hashCode();
-        return result;
+    public InetSocketAddress(InetAddress addr, int port) {
+        holder = new InetSocketAddressHolder(
+                        null,
+                        addr == null ? InetAddress.anyLocalAddress() : addr,
+                        checkPort(port));
+    }
+
+    public InetSocketAddress(String hostname, int port) {
+        checkHost(hostname);
+        InetAddress addr = null;
+        String host = null;
+        try {
+            addr = InetAddress.getByName(hostname);
+        } catch(UnknownHostException e) {
+            host = hostname;
+        }
+        holder = new InetSocketAddressHolder(host, addr, checkPort(port));
+    }
+
+    private InetSocketAddress(int port, String hostname) {
+        holder = new InetSocketAddressHolder(hostname, null, port);
+    }
+
+    public static InetSocketAddress createUnresolved(String host, int port) {
+        return new InetSocketAddress(checkPort(port), checkHost(host));
+    }
+
+    private static final ObjectStreamField[] serialPersistentFields = {
+         new ObjectStreamField("hostname", String.class),
+         new ObjectStreamField("addr", InetAddress.class),
+         new ObjectStreamField("port", int.class)};
+
+    private void writeObject(ObjectOutputStream out)
+        throws IOException
+    {
+
+         ObjectOutputStream.PutField pfields = out.putFields();
+         pfields.put("hostname", holder.hostname);
+         pfields.put("addr", holder.addr);
+         pfields.put("port", holder.port);
+         out.writeFields();
+     }
+
+    private void readObject(ObjectInputStream in)
+        throws IOException, ClassNotFoundException
+    {
+
+        ObjectInputStream.GetField oisFields = in.readFields();
+        final String oisHostname = (String)oisFields.get("hostname", null);
+        final InetAddress oisAddr = (InetAddress)oisFields.get("addr", null);
+        final int oisPort = oisFields.get("port", -1);
+
+        checkPort(oisPort);
+        if (oisHostname == null && oisAddr == null)
+            throw new InvalidObjectException("hostname and addr " +
+                                             "can't both be null");
+
+        InetSocketAddressHolder h = new InetSocketAddressHolder(oisHostname,
+                                                                oisAddr,
+                                                                oisPort);
+        UNSAFE.putObject(this, FIELDS_OFFSET, h);
+    }
+
+    private void readObjectNoData()
+        throws ObjectStreamException
+    {
+        throw new InvalidObjectException("Stream data required");
+    }
+
+    private static final jdk.internal.misc.Unsafe UNSAFE
+            = jdk.internal.misc.Unsafe.getUnsafe();
+    private static final long FIELDS_OFFSET
+            = UNSAFE.objectFieldOffset(InetSocketAddress.class, "holder");
+
+    public final int getPort() {
+        return holder.getPort();
+    }
+
+    public final InetAddress getAddress() {
+        return holder.getAddress();
+    }
+
+    public final String getHostName() {
+        return holder.getHostName();
+    }
+
+    public final String getHostString() {
+        return holder.getHostString();
+    }
+
+    public final boolean isUnresolved() {
+        return holder.isUnresolved();
     }
 
     @Override
     public String toString() {
-        return (hostname == null ? "unknown" : hostname) + ":" + port;
+        return holder.toString();
+    }
+
+    @Override
+    public final boolean equals(Object obj) {
+        if (obj == null || !(obj instanceof InetSocketAddress))
+            return false;
+        return holder.equals(((InetSocketAddress) obj).holder);
+    }
+
+    @Override
+    public final int hashCode() {
+        return holder.hashCode();
     }
 }

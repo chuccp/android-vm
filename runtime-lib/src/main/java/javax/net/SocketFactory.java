@@ -3,53 +3,83 @@ package javax.net;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.UnknownHostException;
 
-public abstract class SocketFactory {
-    private static SocketFactory sDefault;
+public abstract class SocketFactory
+{
 
-    public static SocketFactory getDefault() {
-        if (sDefault == null) {
-            sDefault = new SocketFactory() {
-                @Override
-                public Socket createSocket() throws IOException {
-                    return new Socket();
-                }
+    private static SocketFactory                theFactory;
 
-                @Override
-                public Socket createSocket(String host, int port) throws IOException {
-                    return new Socket();
-                }
+    protected SocketFactory() {  }
 
-                @Override
-                public Socket createSocket(String host, int port, InetAddress localHost, int localPort)
-                        throws IOException {
-                    return new Socket();
-                }
+    public static SocketFactory getDefault()
+    {
+        synchronized (SocketFactory.class) {
+            if (theFactory == null) {
 
-                @Override
-                public Socket createSocket(InetAddress host, int port) throws IOException {
-                    return new Socket();
-                }
-
-                @Override
-                public Socket createSocket(InetAddress address, int port,
-                                           InetAddress localAddress, int localPort) throws IOException {
-                    return new Socket();
-                }
-            };
+                theFactory = new DefaultSocketFactory();
+            }
         }
-        return sDefault;
+
+        return theFactory;
     }
 
-    public abstract Socket createSocket() throws IOException;
+    public Socket createSocket() throws IOException {
 
-    public abstract Socket createSocket(String host, int port) throws IOException;
+        UnsupportedOperationException uop = new
+                UnsupportedOperationException();
+        SocketException se =  new SocketException(
+                "Unconnected sockets not implemented");
+        se.initCause(uop);
+        throw se;
+    }
 
-    public abstract Socket createSocket(String host, int port, InetAddress localHost, int localPort)
-            throws IOException;
+    public abstract Socket createSocket(String host, int port)
+    throws IOException, UnknownHostException;
 
-    public abstract Socket createSocket(InetAddress host, int port) throws IOException;
+    public abstract Socket
+    createSocket(String host, int port, InetAddress localHost, int localPort)
+    throws IOException, UnknownHostException;
 
-    public abstract Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort)
-            throws IOException;
+    public abstract Socket createSocket(InetAddress host, int port)
+    throws IOException;
+
+    public abstract Socket
+    createSocket(InetAddress address, int port,
+        InetAddress localAddress, int localPort)
+    throws IOException;
+}
+
+class DefaultSocketFactory extends SocketFactory {
+
+    public Socket createSocket() {
+        return new Socket();
+    }
+
+    public Socket createSocket(String host, int port)
+    throws IOException, UnknownHostException
+    {
+        return new Socket(host, port);
+    }
+
+    public Socket createSocket(InetAddress address, int port)
+    throws IOException
+    {
+        return new Socket(address, port);
+    }
+
+    public Socket createSocket(String host, int port,
+        InetAddress clientAddress, int clientPort)
+    throws IOException, UnknownHostException
+    {
+        return new Socket(host, port, clientAddress, clientPort);
+    }
+
+    public Socket createSocket(InetAddress address, int port,
+        InetAddress clientAddress, int clientPort)
+    throws IOException
+    {
+        return new Socket(address, port, clientAddress, clientPort);
+    }
 }

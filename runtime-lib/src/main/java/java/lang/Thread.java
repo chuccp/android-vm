@@ -1,10 +1,13 @@
 package java.lang;
 
 import java.time.Duration;
+import java.security.AccessControlContext;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+
+import sun.nio.ch.Interruptible;
 
 public class Thread implements Runnable {
     public static final int MIN_PRIORITY = 1;
@@ -44,6 +47,8 @@ public class Thread implements Runnable {
     private UncaughtExceptionHandler uncaughtExceptionHandler;
     private volatile boolean started;
     private ClassLoader contextClassLoader;
+    private Interruptible blocker;
+    private final Object blockerLock = new Object();
 
     public Thread() {
         this(null, null, null, 0);
@@ -51,6 +56,11 @@ public class Thread implements Runnable {
 
     public Thread(Runnable target) {
         this(null, target, null, 0);
+    }
+
+    Thread(Runnable target, AccessControlContext acc) {
+        this(null, target, null, 0);
+        this.inheritedAccessControlContext = acc;
     }
 
     public Thread(String name) {
@@ -170,6 +180,13 @@ public class Thread implements Runnable {
 
     public static Thread currentThread() {
         return VmThread.currentThread();
+    }
+
+    static void blockedOn(Interruptible b) {
+        Thread me = currentThread();
+        synchronized (me.blockerLock) {
+            me.blocker = b;
+        }
     }
 
     public synchronized void start() {
@@ -374,7 +391,7 @@ public class Thread implements Runnable {
         // This VM has no SecurityManager layer.
     }
 
-    public final synchronized void setContextClassLoader(ClassLoader cl) {
+    public synchronized void setContextClassLoader(ClassLoader cl) {
         contextClassLoader = cl;
     }
 

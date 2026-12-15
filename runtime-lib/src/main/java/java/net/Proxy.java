@@ -1,20 +1,31 @@
 package java.net;
 
 public class Proxy {
+
     public enum Type {
+
         DIRECT,
+
         HTTP,
+
         SOCKS
+    };
+
+    private Type type;
+    private SocketAddress sa;
+
+    public static final Proxy NO_PROXY = new Proxy();
+
+    private Proxy() {
+        type = Type.DIRECT;
+        sa = null;
     }
 
-    public static final Proxy NO_PROXY = new Proxy(Type.DIRECT, null);
-
-    private final Type type;
-    private final SocketAddress address;
-
-    public Proxy(Type type, SocketAddress address) {
+    public Proxy(Type type, SocketAddress sa) {
+        if ((type == Type.DIRECT) || !(sa instanceof InetSocketAddress))
+            throw new IllegalArgumentException("type " + type + " is not compatible with address " + sa);
         this.type = type;
-        this.address = address;
+        this.sa = sa;
     }
 
     public Type type() {
@@ -22,24 +33,31 @@ public class Proxy {
     }
 
     public SocketAddress address() {
-        return address;
+        return sa;
     }
 
-    @Override
-    public boolean equals(Object other) {
-        if (this == other) return true;
-        if (!(other instanceof Proxy)) return false;
-        Proxy o = (Proxy) other;
-        return type == o.type && (address == null ? o.address == null : address.equals(o.address));
-    }
-
-    @Override
-    public int hashCode() {
-        return type.hashCode() * 31 + (address == null ? 0 : address.hashCode());
-    }
-
-    @Override
     public String toString() {
-        return "Proxy[" + type + "]";
+        if (type() == Type.DIRECT)
+            return "DIRECT";
+        return type() + " @ " + address();
+    }
+
+    public final boolean equals(Object obj) {
+        if (obj == null || !(obj instanceof Proxy))
+            return false;
+        Proxy p = (Proxy) obj;
+        if (p.type() == type()) {
+            if (address() == null) {
+                return (p.address() == null);
+            } else
+                return address().equals(p.address());
+        }
+        return false;
+    }
+
+    public final int hashCode() {
+        if (address() == null)
+            return type().hashCode();
+        return type().hashCode() + address().hashCode();
     }
 }

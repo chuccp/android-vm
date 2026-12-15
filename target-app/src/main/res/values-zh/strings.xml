@@ -89,4 +89,10 @@
         <item>虚拟化行 4</item>
         <item>虚拟化行 5</item>
     </string-array>
+    <string name="xml_second_activity">打开第二个 Activity</string>
+    <string name="second_activity_title">SECOND ACTIVITY READY</string>
+    <string name="second_activity_detail">已通过 MainActivity.startActivity 打开。</string>
+    <string name="sdk_tree_status_initial">点击 Group 1 / Child 1.1</string>
+    <string name="sdk_tree_group_clicked">Group 已点击：</string>
+    <string name="sdk_tree_child_clicked">Child 已点击：</string>
 </resources>

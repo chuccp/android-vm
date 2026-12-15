@@ -33,17 +33,21 @@ public class CheckedTextView extends TextView {
 
     public CheckedTextView(Context context) {
         super(context);
+        setTextColor(0xFF1C1C1C);
     }
 
     public CheckedTextView(Context context, AttributeSet attrs) {
         super(context, attrs);
+        setTextColor(0xFF1C1C1C);
     }
 
     public CheckedTextView(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        setTextColor(0xFF1C1C1C);
     }
 
     public CheckedTextView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        setTextColor(0xFF1C1C1C);
     }
 }
