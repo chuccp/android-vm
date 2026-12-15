@@ -626,6 +626,40 @@ void BindWellKnownNatives(VClass* klass) {
        FileNativeRename},
       {"Ljava/io/VmFile;", "list", {"Ljava/lang/String;"}, "[Ljava/lang/String;",
        FileNativeList},
+      // The compatibility JDK overlay still carries Android's libcore
+      // java.io.File, whose native names differ from the VmFile seam. Register
+      // the same POSIX implementations under both spellings so the overlay's
+      // File constructors and filesystem queries do not hit an
+      // UnsatisfiedLinkError.
+      {"Ljava/io/File;", "resolvePath", {"Ljava/lang/String;", "Ljava/lang/String;"},
+       "Ljava/lang/String;", FileResolvePath},
+      {"Ljava/io/File;", "nativeExists", {"Ljava/lang/String;"}, "Z", FileNativeExists},
+      {"Ljava/io/File;", "nativeIsFile", {"Ljava/lang/String;"}, "Z", FileNativeIsFile},
+      {"Ljava/io/File;", "nativeIsDirectory", {"Ljava/lang/String;"}, "Z",
+       FileNativeIsDirectory},
+      {"Ljava/io/File;", "nativeLength", {"Ljava/lang/String;"}, "J", FileNativeLength},
+      {"Ljava/io/File;", "nativeCanRead", {"Ljava/lang/String;"}, "Z", FileNativeCanRead},
+      {"Ljava/io/File;", "nativeCanWrite", {"Ljava/lang/String;"}, "Z", FileNativeCanWrite},
+      {"Ljava/io/File;", "nativeCanExecute", {"Ljava/lang/String;"}, "Z",
+       FileNativeCanExecute},
+      {"Ljava/io/File;", "nativeSetReadable", {"Ljava/lang/String;", "Z", "Z"}, "Z",
+       FileNativeSetReadable},
+      {"Ljava/io/File;", "nativeSetWritable", {"Ljava/lang/String;", "Z", "Z"}, "Z",
+       FileNativeSetWritable},
+      {"Ljava/io/File;", "nativeSetExecutable", {"Ljava/lang/String;", "Z", "Z"}, "Z",
+       FileNativeSetExecutable},
+      {"Ljava/io/File;", "nativeLastModified", {"Ljava/lang/String;"}, "J",
+       FileNativeLastModified},
+      {"Ljava/io/File;", "nativeSetLastModified", {"Ljava/lang/String;", "J"}, "Z",
+       FileNativeSetLastModified},
+      {"Ljava/io/File;", "nativeSpace", {"Ljava/lang/String;", "I"}, "J", FileNativeSpace},
+      {"Ljava/io/File;", "nativeMkdir", {"Ljava/lang/String;", "Z"}, "Z", FileNativeMkdir},
+      {"Ljava/io/File;", "nativeCreate", {"Ljava/lang/String;"}, "Z", FileNativeCreate},
+      {"Ljava/io/File;", "nativeDelete", {"Ljava/lang/String;"}, "Z", FileNativeDelete},
+      {"Ljava/io/File;", "nativeRename", {"Ljava/lang/String;", "Ljava/lang/String;"}, "Z",
+       FileNativeRename},
+      {"Ljava/io/File;", "nativeList", {"Ljava/lang/String;"}, "[Ljava/lang/String;",
+       FileNativeList},
       // java.io.FileOutputStream native 面（java.io 文件面补全；POSIX 直通。
       // SocketOutputStream extends FOS：<clinit> initIDs 依赖）
       {"Ljava/io/FileOutputStream;", "initIDs", {}, "V", NoopClinit},

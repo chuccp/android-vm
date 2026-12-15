@@ -34,7 +34,7 @@ public class SpannableStringBuilder implements Editable {
     }
 
     @Override
-    public Editable replace(int st, int en, CharSequence text) {
+    public SpannableStringBuilder replace(int st, int en, CharSequence text) {
         int from = Math.max(Math.min(st, en), 0);
         int to = Math.min(Math.max(st, en), mText.length());
         mText.replace(from, to, text == null ? "" : text.toString());
@@ -42,7 +42,7 @@ public class SpannableStringBuilder implements Editable {
     }
 
     @Override
-    public Editable insert(int where, CharSequence text) {
+    public SpannableStringBuilder insert(int where, CharSequence text) {
         int at = Math.max(Math.min(where, mText.length()), 0);
         mText.insert(at, text == null ? "" : text.toString());
         return this;
@@ -57,8 +57,21 @@ public class SpannableStringBuilder implements Editable {
     }
 
     @Override
-    public Editable append(CharSequence text) {
+    public SpannableStringBuilder append(CharSequence text) {
         mText.append(text == null ? "" : text.toString());
+        return this;
+    }
+
+    public SpannableStringBuilder append(char c) {
+        mText.append(c);
+        return this;
+    }
+
+    public SpannableStringBuilder append(CharSequence text, int start, int end) {
+        if (text == null) text = "";
+        int from = Math.max(Math.min(start, end), 0);
+        int to = Math.min(Math.max(start, end), text.length());
+        mText.append(text.subSequence(from, to).toString());
         return this;
     }
 
