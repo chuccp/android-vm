@@ -40,10 +40,13 @@ System.loadLibrary / dlopen
 | Guest ELF | 宿主 | 当前执行方式 |
 | --- | --- | --- |
 | ELF64 AArch64 | 任意宿主 | `NativeRuntime` → `GuestAddressSpace` → `A64Cpu`；aarch64 宿主另有原生 JIT |
-| ELF64 x86_64 | x86_64 | [native_manager.cc](../app/src/main/cpp/native_binding/native_manager.cc) 直接转同 ABI 的宿主后端，经 `LoadNativeLibrary` 使用宿主 `dlopen`/`dlsym` |
-| 其他 ELF/32 位 | 任意宿主 | 拒绝加载 |
+| ELF64 x86_64 | x86_64 | 默认拒绝；仅当显式开启 `DEXVM_ALLOW_HOST_ABI_GUEST` 时经 [native_manager.cc](../app/src/main/cpp/native_binding/native_manager.cc) 转宿主后端，使用 `LoadNativeLibrary`/`dlopen`/`dlsym`（兼容例外，不在 Guest Native 隔离内） |
+| ELF64 x86_64 | 非 x86_64 | 拒绝加载 |
+| 其他 ELF（含 32 位） | 任意宿主 | 拒绝加载 |
 
-x86_64 这一行是当前实现与“完全不交给宿主 linker”目标的例外，见第 3.1 节。
+`Build.SUPPORTED_ABIS`/`CPU_ABI` 只声明 Guest Native 实际支持的 ABI：arm64 宿主
+与默认构建的 x86_64 宿主只报告 `arm64-v8a`；只有显式开启 x86_64 宿主兼容后端
+时才加入 `x86_64`。32 位 Guest ABI 不再被声明，详见第 3.1/3.2 节。
 
 ## 2. 已实现
 
@@ -78,6 +81,10 @@ x86_64 这一行是当前实现与“完全不交给宿主 linker”目标的例
 - A64 标量整数、分支与控制流、PC 相对访问、状态寄存器、FP/SIMD/NEON、
   crypto、原子/独占访问、异常和缺页恢复、syscall 与 signal 注入。
 - 解码块缓存；aarch64 宿主上有原生 JIT，其他宿主使用解释执行/块缓存路径。
+- 原生 JIT 覆盖扩展整数 NEON（TBL/TBX、全宽度 UZP/ZIP/TRN、XTN/XTN2、
+  比较与归约族）、SIMD/FP load/store（含单寄存器、成对与 LD1/LD2 结构访问）、
+  BFM/EXTR/寄存器移位，以及白名单内的标量/向量 FP 运算（FPCR trap 时回退
+  解释器）；AES/PMULL/SHA-1/2/512/SHA-3 在宿主暴露对应特性时原生执行。
 - 设备 probe 覆盖：FP、atomic、SIMD、crypto、JNI graphics、pthread、math、
   format、libc、system、environment、block cache 和 native JIT。
 
@@ -171,42 +178,71 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
   - A64 指令 census（当前 target fixture：173 个 mnemonic、185412 条指令）。
 - 当前生成的 target fixture 清单为 14 个 arm64 原生模块、未解析符号 0。这个
   结果只证明当前 fixture 的符号面，不代表所有 Android/Bionic API。
+- 宿主 linker 边界：默认 `DEXVM_ALLOW_HOST_ABI_GUEST=OFF`；生产代码中的
+  `dlopen`/`dlsym`/`dlclose` 只允许出现在
+  `native_binding/native_manager.cc`，且 x86_64 Guest ELF 分支受该宏保护。
+  `native_abi_audit.sh` 会检查该合规约束；只有显式
+  `-PdexvmAllowHostAbiGuest=true` 才启用兼容后端。
 - 最近一轮验证：`nativevm_tests.sh` 全套通过（`guest_format_smoke` 覆盖 libc/
   stdio 互操作；`guest_libc_vfs_smoke` 覆盖 qsort/bsearch/stdio/getcwd/socket/
   perror/getaddrinfo/time 路径；`a64_decode_smoke`/`a64_extended_smoke` 验证宿主
-  支持时 AES/PMULL/SHA-1/2/512/SHA-3 JIT 原生执行与差分语义），四套 JNI 主机
+  支持时 AES/PMULL/SHA-1/2/512/SHA-3、扩展整数 NEON、SIMD load/store 与
+  LD1/LD2 结构访问、BFM/EXTR/寄存器移位的 JIT 原生执行与差分语义），四套 JNI 主机
   测试通过；
-  `:runtime-lib:assembleDebug`、`:app:assembleDebug` 与
+  `:runtime-lib:assembleDebug`、`:app:assembleDebug` 在默认 OFF 与
+  `-PdexvmAllowHostAbiGuest=true` 两种配置下通过，
   `:target-app:assembleDebug` 通过，arm64 设备 ABI 审计通过。
 - 目标 probe 的显式 JIT 缺口登记在
   [RuntimeA64Probe.java](../target-app/src/main/java/com/coke/target/RuntimeA64Probe.java)。
 
-## 3. 仍需实现或补齐
+## 3. 支持边界与仍需补齐
 
-### 3.1 x86_64 宿主后端与 Guest-only 原则
+本节先记录已决定的 x86_64 宿主支持边界，其余小节仍为待补齐缺口。
 
-- x86_64 宿主上的 x86_64 ELF 目前由 `native_manager` 直接走宿主
-  `LoadNativeLibrary`/`dlopen`/`dlsym`，绕过 `GuestAddressSpace` 和 `A64Cpu`。
-- 需要决定：实现 x86_64 Guest ELF 执行后端，或在架构契约中正式声明
-  “x86_64 同 ABI 宿主后端”为例外并调整验收口径。
-- 当前 `dlopen/dlsym` 合规扫描只检查 `nativevm/`，不检查 `native_binding/`，
-  所以这条路径不会被现有脚本拦住。
+### 3.1 x86_64 宿主后端支持边界（已决定）
+
+- x86_64 宿主上的 x86_64 Guest ELF 是当前唯一会绕过 Guest Native 隔离的路径。
+  默认构建直接拒绝；只有显式打开 CMake `DEXVM_ALLOW_HOST_ABI_GUEST=ON`
+  （Gradle：`-PdexvmAllowHostAbiGuest=true`）才进入
+  `LoadNativeLibrary` 的宿主 `dlopen`/`dlsym` 兼容后端。该模式是显式 opt-in，
+  明确不提供 Guest Native 隔离保证。
+- 默认 OFF 时，`native_manager` 在 ELF machine 分支返回
+  `host-ABI compatibility backend is disabled (DEXVM_ALLOW_HOST_ABI_GUEST=OFF)`，
+  不调用宿主 linker。
+- 合规扫描已覆盖 `app/src/main/cpp` 的生产代码（不含测试）：宿主
+  `dlopen`/`dlsym`/`dlclose` 调用只允许出现在
+  `native_binding/native_manager.cc`，且 x86_64 分支必须受
+  `DEXVM_ALLOW_HOST_ABI_GUEST` 保护；`native_abi_audit.sh` 同时校验 CMake
+  默认值为 OFF。
+- `Build.SUPPORTED_ABIS`/`CPU_ABI` 与边界一致：默认构建的 x86_64 宿主只报告
+  `arm64-v8a`；开启兼容后端才加入 `x86_64`。arm64 宿主不再声明未实现的
+  `armeabi-v7a`/`armeabi`。
+
+宿主 ABI × Guest ELF 支持矩阵：
+
+| 宿主 ABI | Guest arm64-v8a | Guest x86_64 | 32 位 Guest ELF |
+| --- | --- | --- | --- |
+| arm64-v8a | Guest Native（A64Cpu；aarch64 宿主有 A64 JIT） | 拒绝 | 不支持 |
+| x86_64 | Guest Native（A64Cpu 解释器） | 默认拒绝；显式开启兼容后端时走宿主 linker（不属于 Guest Native 隔离） | 不支持 |
 
 ### 3.2 Guest ABI 范围
 
-- 不支持 32 位 ELF（armeabi-v7a/x86）。
-- x86_64 Guest ELF 的实际执行依赖宿主后端；非 x86_64 宿主上不可执行。
-- 需要一份按宿主 ABI × Guest ABI 的加载/执行支持矩阵，并让 `System.loadLibrary`
-  的失败信息与文档一致。
+- 32 位 Guest ELF（armeabi-v7a/x86）仍没有 CPU 后端；`Build.SUPPORTED_ABIS`
+  已不再虚假声明这些 ABI，当前明确为不支持。
+- x86_64 Guest ELF 的执行边界见 3.1；非 x86_64 宿主始终拒绝。
+- 宿主 ABI × Guest ABI 的加载/执行支持矩阵已固定在 3.1；`System.loadLibrary`
+  的失败信息需继续与该矩阵保持一致。
 
 ### 3.3 A64 JIT 与解码覆盖
 
-- JIT 当前覆盖 GPR、部分整数 NEON、非 flag FP move/ABS/NEG、控制流、PC 相对
-  访问、状态寄存器、异常恢复和运行时边界；AES/PMULL/SHA-1/2/512/SHA-3 在宿主
-  暴露对应 HWCAP/Apple FEAT 时进入原生 JIT，否则回退；扩展整数 NEON 仍走边界。
-- 仍缺：保持 flags 的 SIMD/FP、标量 FP codegen、剩余 ISA 族、完整异常帧
-  重建。解释器解码器也有显式 unsupported 出口（部分 MRS/MSR、SIMD
-  load/store opc 等）。
+- JIT 当前覆盖 GPR、扩展整数 NEON（TBL/TBX、全宽度 permute、XTN/XTN2、
+  比较与归约族）、SIMD/FP load/store（含单寄存器、成对与 LD1/LD2 结构访问）、
+  白名单标量/向量 FP（FPCR trap 时回退）、BFM/EXTR/寄存器移位、控制流、
+  PC 相对访问、状态寄存器、异常恢复和运行时边界；AES/PMULL/SHA-1/2/512/
+  SHA-3 在宿主暴露对应 HWCAP/Apple FEAT 时进入原生 JIT，否则回退。
+- 仍缺：x28 作为 JIT 上下文寄存器导致的冲突回退、部分系统寄存器/FP 解码族、
+  完整异常帧重建，以及保留在共享运行时边界的原子/独占操作。解释器解码器也有
+  显式 unsupported 出口（部分 MRS/MSR、SIMD load/store opc 等）。
 - 需要以 target/真实 APK 的指令 census 建立“解释器覆盖 / JIT 覆盖 / 回退”
   三列矩阵，而不是只看总 mnemonic 数。
 
@@ -249,11 +285,11 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
 
 ## 4. 建议后续顺序
 
-1. 先确定 x86_64 Guest ELF 的架构决策，并统一合规检查范围。
-2. 在真实设备上生成完整 ABI 布局和 `public.libraries` 清单；用真实 APK 收集
+1. 在真实设备上生成完整 ABI 布局和 `public.libraries` 清单；用真实 APK 收集
    未解析符号、syscall、JNI 槽位和 A64 指令命中。
-3. 按命中频率补齐 syscall/Bionic/平台库覆盖，并建立逐符号矩阵。
-4. 完成 JNI 逐槽位/双路径语义回归矩阵（四套主机测试现已通过，保持 ART 对
+2. 按命中频率补齐 syscall/Bionic/平台库覆盖，并建立逐符号矩阵。
+3. 完成 JNI 逐槽位/双路径语义回归矩阵（四套主机测试现已通过，保持 ART 对
    `DefineClass` 的不支持行为）。
-5. 完成 A64 JIT 的剩余 ISA/异常帧覆盖。
-6. 如兼容目标包含 32 位 APK，再增加 32 位 Guest ELF 执行后端。
+4. 完成 A64 JIT 的剩余 ISA/异常帧覆盖。
+5. 如兼容目标包含 32 位 APK，再增加 32 位 Guest ELF 执行后端；当前支持矩阵
+   明确不含 32 位。

@@ -58,6 +58,10 @@
 #include "bridge/ui_bridge_input.h"
 #include "vm/virtual_invoke.h"
 
+#ifndef DEXVM_ALLOW_HOST_ABI_GUEST
+#define DEXVM_ALLOW_HOST_ABI_GUEST 0
+#endif
+
 namespace dexvm::runtime {
 using namespace object_access;
 
@@ -1772,7 +1776,11 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     const char16_t* kBuildFingerprint =
         u"google/sdk_gphone64_x86_64/emu64xa:17/CE2A.260420.051.A2/16418371:user/release-keys";
     const char16_t* kBuildBoard = u"goldfish_x86_64";
+#if DEXVM_ALLOW_HOST_ABI_GUEST
     const char16_t* kBuildAbi = u"x86_64";
+#else
+    const char16_t* kBuildAbi = u"arm64-v8a";
+#endif
 #elif defined(__aarch64__)
     const char16_t* kBuildModel = u"sdk_gphone64_arm64";
     const char16_t* kBuildDevice = u"emu64a";
@@ -1837,12 +1845,17 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
       }
     };
 #if defined(__x86_64__)
+#if DEXVM_ALLOW_HOST_ABI_GUEST
     set_strs(build, "SUPPORTED_ABIS", {u"x86_64", u"arm64-v8a"});
-    set_strs(build, "SUPPORTED_32_BIT_ABIS", {});
     set_strs(build, "SUPPORTED_64_BIT_ABIS", {u"x86_64", u"arm64-v8a"});
+#else
+    set_strs(build, "SUPPORTED_ABIS", {u"arm64-v8a"});
+    set_strs(build, "SUPPORTED_64_BIT_ABIS", {u"arm64-v8a"});
+#endif
+    set_strs(build, "SUPPORTED_32_BIT_ABIS", {});
 #elif defined(__aarch64__)
-    set_strs(build, "SUPPORTED_ABIS", {u"arm64-v8a", u"armeabi-v7a", u"armeabi"});
-    set_strs(build, "SUPPORTED_32_BIT_ABIS", {u"armeabi-v7a", u"armeabi"});
+    set_strs(build, "SUPPORTED_ABIS", {u"arm64-v8a"});
+    set_strs(build, "SUPPORTED_32_BIT_ABIS", {});
     set_strs(build, "SUPPORTED_64_BIT_ABIS", {u"arm64-v8a"});
 #endif
   }

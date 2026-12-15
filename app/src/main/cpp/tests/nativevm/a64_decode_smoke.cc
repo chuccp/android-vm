@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1066,6 +1067,351 @@ int main() {
                         reinterpret_cast<uintptr_t>(readonly_memory) &&
                     jit_fault_pc == native_write_fault_base,
                 "JIT write faults use Guest SEGV_ACCERR address and PC");
+
+  void *jit_extra_code = memory.Reserve(
+      0x2000, PROT_READ | PROT_WRITE, "jit-extra-code", &error);
+  void *jit_extra_data = memory.Reserve(
+      0x4000, PROT_READ | PROT_WRITE, "jit-extra-data", &error);
+  pass &= Check(jit_extra_code != nullptr && jit_extra_data != nullptr,
+                "JIT extra code/data pages reserved");
+  if (jit_extra_code != nullptr && jit_extra_data != nullptr) {
+    const uintptr_t extra_code =
+        reinterpret_cast<uintptr_t>(jit_extra_code);
+    const uintptr_t extra_data =
+        reinterpret_cast<uintptr_t>(jit_extra_data);
+    uint8_t simd_data[64] = {};
+    for (size_t index = 0; index < sizeof(simd_data); ++index) {
+      simd_data[index] = static_cast<uint8_t>(index * 3 + 1);
+    }
+    memory.Write(extra_data, simd_data, sizeof(simd_data));
+
+    pass &= Check(WriteProgram(&memory, extra_code,
+                               {
+                                   0x3DC00000u,  // ldr q0, [x0]
+                                   0x3D800400u,  // str q0, [x0, #16]
+                                   0xD65F03C0u,
+                               }),
+                  "native SIMD load/store fixture written");
+    const uint64_t simd_load_boundaries_before = A64JitBoundaryCount();
+    const uint64_t simd_load_instructions_before = A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_simd_load =
+        cpu.Call(extra_code, {extra_data});
+    SetA64JitEnabled(false);
+    bool native_simd_load_ok = native_simd_load.ok;
+    for (size_t index = 0; index < 16; ++index) {
+      uint8_t stored = 0;
+      memory.ReadU8(extra_data + 16 + index, &stored);
+      native_simd_load_ok &=
+          cpu.context().vector[0][index] == simd_data[index] &&
+          stored == simd_data[index];
+    }
+    pass &= Check(native_simd_load_ok &&
+                      A64JitBoundaryCount() ==
+                          simd_load_boundaries_before &&
+                      A64JitInstructionCount() -
+                              simd_load_instructions_before ==
+                          3,
+                  "JIT executes SIMD LDR/STR natively");
+
+    uint8_t pair_left[16];
+    uint8_t pair_right[16];
+    for (size_t index = 0; index < 16; ++index) {
+      pair_left[index] = static_cast<uint8_t>(0x20 + index);
+      pair_right[index] = static_cast<uint8_t>(0x80 + index);
+    }
+    std::memcpy(cpu.context().vector[0], pair_left, 16);
+    std::memcpy(cpu.context().vector[1], pair_right, 16);
+    std::memset(cpu.context().vector[2], 0, 16);
+    std::memset(cpu.context().vector[3], 0, 16);
+    pass &= Check(WriteProgram(&memory, extra_code + 0x40,
+                               {
+                                   0xAD000400u,  // stp q0, q1, [x0]
+                                   0xAD400C02u,  // ldp q2, q3, [x0]
+                                   0xD65F03C0u,
+                               }),
+                  "native SIMD pair load/store fixture written");
+    const uint64_t simd_pair_boundaries_before = A64JitBoundaryCount();
+    const uint64_t simd_pair_instructions_before = A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_simd_pair =
+        cpu.Call(extra_code + 0x40, {extra_data + 0x100});
+    SetA64JitEnabled(false);
+    bool native_simd_pair_ok = native_simd_pair.ok;
+    for (size_t index = 0; index < 16; ++index) {
+      uint8_t stored_left = 0;
+      uint8_t stored_right = 0;
+      memory.ReadU8(extra_data + 0x100 + index, &stored_left);
+      memory.ReadU8(extra_data + 0x110 + index, &stored_right);
+      native_simd_pair_ok &=
+          stored_left == pair_left[index] &&
+          stored_right == pair_right[index] &&
+          cpu.context().vector[2][index] == pair_left[index] &&
+          cpu.context().vector[3][index] == pair_right[index];
+    }
+    pass &= Check(native_simd_pair_ok &&
+                      A64JitBoundaryCount() ==
+                          simd_pair_boundaries_before &&
+                      A64JitInstructionCount() -
+                              simd_pair_instructions_before ==
+                          3,
+                  "JIT executes SIMD LDP/STP natively");
+
+    uint8_t table[32];
+    for (size_t index = 0; index < sizeof(table); ++index) {
+      table[index] = static_cast<uint8_t>(0x40 + index);
+    }
+    uint8_t table_indices[16];
+    for (size_t index = 0; index < sizeof(table_indices); ++index) {
+      table_indices[index] = static_cast<uint8_t>(index * 2);
+    }
+    std::memcpy(cpu.context().vector[12], table, 16);
+    std::memcpy(cpu.context().vector[13], table + 16, 16);
+    std::memcpy(cpu.context().vector[14], table_indices, 16);
+    uint8_t tbx_table[16];
+    for (size_t index = 0; index < sizeof(tbx_table); ++index) {
+      tbx_table[index] = static_cast<uint8_t>(0x71 + index);
+    }
+    std::memcpy(cpu.context().vector[16], tbx_table, 16);
+    std::memset(cpu.context().vector[17], 0, 16);
+    uint32_t uzp_left[4] = {10, 11, 12, 13};
+    uint32_t uzp_right[4] = {20, 21, 22, 23};
+    std::memcpy(cpu.context().vector[1], uzp_left, sizeof(uzp_left));
+    std::memcpy(cpu.context().vector[2], uzp_right, sizeof(uzp_right));
+    uint16_t narrow_source[8] = {0x1122, 0x3344, 0x5566, 0x7788,
+                                 0x99AA, 0xBBCC, 0xDDEE, 0xFF00};
+    std::memcpy(cpu.context().vector[4], narrow_source,
+                sizeof(narrow_source));
+    int32_t compare_left[4] = {1, 0, -1, 2};
+    std::memcpy(cpu.context().vector[6], compare_left,
+                sizeof(compare_left));
+    int32_t compare_right[4] = {0, 1, 0, 2};
+    std::memcpy(cpu.context().vector[8], compare_right,
+                sizeof(compare_right));
+    uint8_t reduction_source[16] = {1, 2, 3, 4, 5, 6, 7, 8,
+                                    9, 10, 11, 12, 13, 14, 15, 16};
+    std::memcpy(cpu.context().vector[10], reduction_source,
+                sizeof(reduction_source));
+    pass &= Check(WriteProgram(&memory, extra_code + 0x80,
+                               {
+                                   0x4E0E218Bu,  // tbl v11.16b, {v12,v13}, v14
+                                   0x4E11120Fu,  // tbx v15.16b, {v16}, v17
+                                   0x4E821820u,  // uzp1 v0.4s, v1.4s, v2.4s
+                                   0x0E212883u,  // xtn v3.8b, v4.8h
+                                   0x4EA0A8C5u,  // cmlt v5.4s, v6.4s, #0
+                                   0x4EA09907u,  // cmeq v7.4s, v8.4s, #0
+                                   0x2E303949u,  // uaddlv h9, v10.8b
+                                   0xD65F03C0u,
+                               }),
+                  "native extended integer NEON fixture written");
+    const uint64_t extended_neon_boundaries_before = A64JitBoundaryCount();
+    const uint64_t extended_neon_instructions_before =
+        A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_extended_neon =
+        cpu.Call(extra_code + 0x80, {});
+    SetA64JitEnabled(false);
+    bool native_extended_neon_ok = native_extended_neon.ok;
+    for (size_t index = 0; index < 16; ++index) {
+      native_extended_neon_ok &=
+          cpu.context().vector[11][index] ==
+              table[table_indices[index]] &&
+          cpu.context().vector[15][index] == tbx_table[0];
+    }
+    uint32_t uzp_result[4] = {};
+    std::memcpy(uzp_result, cpu.context().vector[0], sizeof(uzp_result));
+    const uint32_t expected_uzp[4] = {10, 12, 20, 22};
+    native_extended_neon_ok &=
+        std::equal(std::begin(uzp_result), std::end(uzp_result),
+                   std::begin(expected_uzp));
+    for (size_t index = 0; index < 8; ++index) {
+      native_extended_neon_ok &=
+          cpu.context().vector[3][index] ==
+          static_cast<uint8_t>(narrow_source[index]);
+    }
+    uint32_t less_than_zero[4] = {};
+    uint32_t equal_zero[4] = {};
+    std::memcpy(less_than_zero, cpu.context().vector[5],
+                sizeof(less_than_zero));
+    std::memcpy(equal_zero, cpu.context().vector[7], sizeof(equal_zero));
+    const uint32_t expected_less[4] = {0, 0, 0xFFFFFFFFu, 0};
+    const uint32_t expected_equal[4] = {0xFFFFFFFFu, 0, 0xFFFFFFFFu, 0};
+    native_extended_neon_ok &=
+        std::equal(std::begin(less_than_zero), std::end(less_than_zero),
+                   std::begin(expected_less)) &&
+        std::equal(std::begin(equal_zero), std::end(equal_zero),
+                   std::begin(expected_equal));
+    uint16_t sum = 0;
+    std::memcpy(&sum, cpu.context().vector[9], sizeof(sum));
+    native_extended_neon_ok &= sum == 36;
+    pass &= Check(native_extended_neon_ok &&
+                      A64JitBoundaryCount() ==
+                          extended_neon_boundaries_before &&
+                      A64JitInstructionCount() -
+                              extended_neon_instructions_before ==
+                          8,
+                  "JIT executes extended integer NEON natively");
+
+    pass &= Check(WriteProgram(&memory, extra_code + 0xC0,
+                               {
+                                   0x331F1C20u,  // bfi w0, w1, #1, #8
+                                   0x13841462u,  // extr w2, w3, w4, #5
+                                   0x9AC42065u,  // lsl x5, x3, x4
+                                   0x1AC32C86u,  // ror w6, w4, w3
+                                   0xD65F03C0u,
+                               }),
+                  "native bitfield/shift/extract fixture written");
+    const uint64_t shift_boundaries_before = A64JitBoundaryCount();
+    const uint64_t shift_instructions_before = A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_shift =
+        cpu.Call(extra_code + 0xC0, {0, 0xA5, 0, 8, 2});
+    SetA64JitEnabled(false);
+    const bool native_shift_ok =
+        native_shift.ok && cpu.context().x[0] == 0x14A &&
+        cpu.context().x[2] == 0x40000000u && cpu.context().x[5] == 32 &&
+        cpu.context().x[6] == 0x02000000u &&
+        A64JitBoundaryCount() == shift_boundaries_before &&
+        A64JitInstructionCount() - shift_instructions_before == 5;
+    if (!native_shift_ok) {
+      std::cerr << "native shift: ok=" << native_shift.ok
+                << " x0=0x" << std::hex << cpu.context().x[0]
+                << " x2=0x" << cpu.context().x[2]
+                << " x5=0x" << cpu.context().x[5]
+                << " x6=0x" << cpu.context().x[6]
+                << " boundaries=" << std::dec
+                << A64JitBoundaryCount() - shift_boundaries_before
+                << " instructions="
+                << A64JitInstructionCount() - shift_instructions_before
+                << " error=" << native_shift.error << "\n";
+    }
+    pass &= Check(native_shift_ok,
+                  "JIT executes BFM/EXTR/register shifts natively");
+
+    const uint32_t structure_words[8] = {
+        0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u,
+        0x0F1E2D3Cu, 0x4B5A6978u, 0x8796A5B4u, 0xC3D2E1F0u};
+    memory.Write(extra_data + 0x200, structure_words,
+                 sizeof(structure_words));
+    pass &= Check(WriteProgram(&memory, extra_code + 0x100,
+                               {
+                                   0x4C407800u,  // ld1 {v0.4s}, [x0]
+                                   0x4C40A801u,  // ld1 {v1.4s, v2.4s}, [x0]
+                                   0x4C408803u,  // ld2 {v3.4s, v4.4s}, [x0]
+                                   0x4C007800u,  // st1 {v0.4s}, [x0]
+                                   0xD65F03C0u,
+                               }),
+                  "native SIMD structure load/store fixture written");
+    const uint64_t structure_boundaries_before = A64JitBoundaryCount();
+    const uint64_t structure_instructions_before = A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_structure =
+        cpu.Call(extra_code + 0x100, {extra_data + 0x200});
+    SetA64JitEnabled(false);
+    bool native_structure_ok = native_structure.ok;
+    const uint32_t expected_first[4] = {
+        structure_words[0], structure_words[1], structure_words[2],
+        structure_words[3]};
+    const uint32_t expected_second[4] = {
+        structure_words[4], structure_words[5], structure_words[6],
+        structure_words[7]};
+    const uint32_t expected_even[4] = {
+        structure_words[0], structure_words[2], structure_words[4],
+        structure_words[6]};
+    const uint32_t expected_odd[4] = {
+        structure_words[1], structure_words[3], structure_words[5],
+        structure_words[7]};
+    uint32_t loaded_v0[4] = {};
+    uint32_t loaded_v1[4] = {};
+    uint32_t loaded_v2[4] = {};
+    uint32_t loaded_v3[4] = {};
+    uint32_t loaded_v4[4] = {};
+    std::memcpy(loaded_v0, cpu.context().vector[0], sizeof(loaded_v0));
+    std::memcpy(loaded_v1, cpu.context().vector[1], sizeof(loaded_v1));
+    std::memcpy(loaded_v2, cpu.context().vector[2], sizeof(loaded_v2));
+    std::memcpy(loaded_v3, cpu.context().vector[3], sizeof(loaded_v3));
+    std::memcpy(loaded_v4, cpu.context().vector[4], sizeof(loaded_v4));
+    native_structure_ok &=
+        std::equal(std::begin(loaded_v0), std::end(loaded_v0),
+                   std::begin(expected_first)) &&
+        std::equal(std::begin(loaded_v1), std::end(loaded_v1),
+                   std::begin(expected_first)) &&
+        std::equal(std::begin(loaded_v2), std::end(loaded_v2),
+                   std::begin(expected_second)) &&
+        std::equal(std::begin(loaded_v3), std::end(loaded_v3),
+                   std::begin(expected_even)) &&
+        std::equal(std::begin(loaded_v4), std::end(loaded_v4),
+                   std::begin(expected_odd));
+    pass &= Check(native_structure_ok &&
+                      A64JitBoundaryCount() ==
+                          structure_boundaries_before &&
+                      A64JitInstructionCount() -
+                              structure_instructions_before ==
+                          5,
+                  "JIT executes SIMD LD1/LD2 structure loads natively");
+
+    const uint32_t store_words[4] = {0x01020304u, 0x05060708u,
+                                     0x090A0B0Cu, 0x0D0E0F10u};
+    std::memcpy(cpu.context().vector[0], store_words, sizeof(store_words));
+    pass &= Check(WriteProgram(&memory, extra_code + 0x140,
+                               {
+                                   0x4C007800u,  // st1 {v0.4s}, [x0]
+                                   0xD65F03C0u,
+                               }),
+                  "native SIMD structure store fixture written");
+    const uint64_t structure_store_boundaries_before =
+        A64JitBoundaryCount();
+    const uint64_t structure_store_instructions_before =
+        A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_structure_store =
+        cpu.Call(extra_code + 0x140, {extra_data + 0x300});
+    SetA64JitEnabled(false);
+    bool native_structure_store_ok = native_structure_store.ok;
+    for (size_t index = 0; index < 4; ++index) {
+      uint32_t stored = 0;
+      memory.ReadU32(extra_data + 0x300 + index * 4, &stored);
+      native_structure_store_ok &= stored == store_words[index];
+    }
+    pass &= Check(native_structure_store_ok &&
+                      A64JitBoundaryCount() ==
+                          structure_store_boundaries_before &&
+                      A64JitInstructionCount() -
+                              structure_store_instructions_before ==
+                          2,
+                  "JIT executes SIMD ST1 structure stores natively");
+
+    pass &= Check(WriteProgram(&memory, extra_code + 0x160,
+                               {
+                                   0x4CDF7800u,  // ld1 {v0.4s}, [x0], #16
+                                   0x4C9F7800u,  // st1 {v0.4s}, [x0], #16
+                                   0xD65F03C0u,
+                               }),
+                  "native SIMD structure post-index fixture written");
+    const uint64_t structure_post_boundaries_before =
+        A64JitBoundaryCount();
+    const uint64_t structure_post_instructions_before =
+        A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_structure_post =
+        cpu.Call(extra_code + 0x160, {extra_data + 0x200});
+    SetA64JitEnabled(false);
+    bool native_structure_post_ok = native_structure_post.ok;
+    for (size_t index = 0; index < 4; ++index) {
+      uint32_t stored = 0;
+      memory.ReadU32(extra_data + 0x210 + index * 4, &stored);
+      native_structure_post_ok &= stored == structure_words[index];
+    }
+    native_structure_post_ok &=
+        cpu.context().x[0] == extra_data + 0x220;
+    pass &= Check(native_structure_post_ok &&
+                      A64JitBoundaryCount() ==
+                          structure_post_boundaries_before &&
+                      A64JitInstructionCount() -
+                              structure_post_instructions_before ==
+                          3,
+                  "JIT executes SIMD structure post-index accesses natively");
+  }
 #endif
 
   const uintptr_t post_index_data = base + 0x800;

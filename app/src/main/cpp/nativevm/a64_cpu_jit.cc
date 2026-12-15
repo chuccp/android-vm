@@ -413,7 +413,10 @@ bool IsNativeIntegerVectorInstruction(uint32_t instruction) {
   const uint32_t comparison = instruction & 0xBF20FC00u;
   if (comparison == 0x2E208C00u || comparison == 0x0E208C00u ||
       comparison == 0x0E203C00u || comparison == 0x0E203400u ||
-      comparison == 0x2E203400u || comparison == 0x2E203C00u) {
+      comparison == 0x2E203400u || comparison == 0x2E203C00u ||
+      comparison == 0x0E20A800u || comparison == 0x2E209800u ||
+      comparison == 0x0E209800u || comparison == 0x0E208800u ||
+      comparison == 0x2E208800u) {
     return true;
   }
   const uint32_t unary = instruction & 0xBF3FFC00u;
@@ -442,7 +445,8 @@ bool IsNativeIntegerVectorInstruction(uint32_t instruction) {
   const uint32_t reduction = instruction & 0xBF3FFC00u;
   if (reduction == 0x0E30A800u || reduction == 0x0E31A800u ||
       reduction == 0x2E30A800u || reduction == 0x2E31A800u ||
-      reduction == 0x0E31B800u) {
+      reduction == 0x0E31B800u || reduction == 0x0E303800u ||
+      reduction == 0x2E303800u) {
     return true;
   }
   const uint32_t long_operation = instruction & 0xBF20FC00u;
@@ -487,9 +491,11 @@ bool IsNativeIntegerVectorInstruction(uint32_t instruction) {
   if (move_lane == 0x0E003C00u || move_lane == 0x0E002C00u) {
     return true;
   }
-  const uint32_t permute = instruction & 0xBFE0FC00u;
+  const uint32_t tbl = instruction & 0xBFE09C00u;
+  if (tbl == 0x0E000000u || tbl == 0x0E001000u) return true;
+  const uint32_t permute = instruction & 0xBF20FC00u;
   return permute == 0x0E001800u || permute == 0x0E003800u ||
-         permute == 0x0E002800u;
+         permute == 0x0E002800u || permute == 0x0E202800u;
 }
 
 bool IsNativeSafeScalarFpInstruction(uint32_t instruction) {
@@ -667,7 +673,7 @@ bool IsNativeRuntimeBoundary(uint32_t instruction) {
       !IsNativeSafeScalarFpInstruction(instruction) &&
       !IsNativeCryptoInstruction(instruction) &&
       (instruction & 0x80000000u) == 0 &&
-      (vector_class == 0x0E000000u || vector_class == 0x0C000000u)) {
+      vector_class == 0x0E000000u) {
     return true;
   }
   if ((instruction & 0xFFE0001Fu) == 0xD4000001u ||
@@ -837,6 +843,14 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   const bool divide =
       (instruction & 0x7FE0FC00u) == 0x1AC00800u ||
       (instruction & 0x7FE0FC00u) == 0x1AC00C00u;
+  const bool variable_shift =
+      (instruction & 0x7FE0FC00u) == 0x1AC02000u ||
+      (instruction & 0x7FE0FC00u) == 0x1AC02400u ||
+      (instruction & 0x7FE0FC00u) == 0x1AC02800u ||
+      (instruction & 0x7FE0FC00u) == 0x1AC02C00u;
+  const bool extract =
+      (instruction & 0x7FE00000u) == 0x13800000u ||
+      (instruction & 0x7FE00000u) == 0x13C00000u;
   const bool logical_shifted =
       (instruction & 0x1F000000u) == 0x0A000000u;
   const bool logical_immediate =
@@ -845,7 +859,8 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
       (instruction & 0x1F800000u) == 0x12800000u;
   const bool bitfield =
       (instruction & 0x7F800000u) == 0x13000000u ||
-      (instruction & 0x7F800000u) == 0x53000000u;
+      (instruction & 0x7F800000u) == 0x53000000u ||
+      (instruction & 0x7F800000u) == 0x33000000u;
   const bool one_source =
       (instruction & 0xFFFF0000u) == 0x5AC00000u ||
       (instruction & 0xFFFF0000u) == 0xDAC00000u;
@@ -856,8 +871,7 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
       (((instruction >> 10) & 0x1Fu) >= 16) &&
       (((instruction >> 10) & 0x1Fu) <= 23);
   const bool scalar_pair =
-      (instruction & 0x3A000000u) == 0x28000000u &&
-      (instruction & 0x04000000u) == 0;
+      (instruction & 0x3A000000u) == 0x28000000u;
   const bool scalar_unsigned =
       (instruction & 0x3B000000u) == 0x39000000u;
   const bool scalar_register =
@@ -870,13 +884,18 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   const bool integer_vector = IsNativeIntegerVectorInstruction(instruction);
   const bool safe_vector_fp = IsNativeSafeVectorFpInstruction(instruction);
   const bool crypto = IsNativeCryptoInstruction(instruction);
+  // Top-level class 0x0C covers the SIMD&FP load/store space. These are
+  // memory-only forms (no FP status/trap side effects), so they can be
+  // emitted directly on the host.
+  const bool vector_memory = (instruction & 0x0E000000u) == 0x0C000000u;
 
   return add_sub_immediate || add_sub_shifted || add_sub_carry ||
          conditional_compare || conditional_select || multiply_add ||
-         long_multiply || high_multiply || divide || logical_shifted ||
-         logical_immediate || move_wide || bitfield || one_source ||
+         long_multiply || high_multiply || divide || variable_shift ||
+         extract || logical_shifted || logical_immediate || move_wide ||
+         bitfield || one_source ||
          sign_extend_word || crc || scalar_memory || scalar_fp ||
-         integer_vector || safe_vector_fp || crypto;
+         integer_vector || safe_vector_fp || crypto || vector_memory;
 }
 
 bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,

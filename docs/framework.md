@@ -337,9 +337,11 @@ System.loadLibrary / dlopen
   -> Guest JNIEnv
 ```
 
-> 当前实现有一个 ABI 例外：x86_64 宿主上的 x86_64 ELF 仍由
+> 默认构建拒绝 x86_64 Guest ELF。只有显式开启
+> `DEXVM_ALLOW_HOST_ABI_GUEST=ON` 时，x86_64 宿主上的 x86_64 ELF 才由
 > `native_manager` 的同 ABI 宿主后端经 `LoadNativeLibrary` 加载，不经过下方
-> 的 Guest ELF/A64 链。完整实现清单、测试覆盖和待实现项见
+> 的 Guest ELF/A64 链；该模式是不提供 Guest Native 隔离的兼容例外。完整
+> 实现清单、支持矩阵、测试覆盖和待实现项见
 > [Guest Native 运行时](guest-native-runtime.md)。
 
 [NativeRuntime](../app/src/main/cpp/nativevm/native_runtime.h) 管理 Guest ELF
@@ -359,7 +361,8 @@ System.loadLibrary / dlopen
 
 宿主构建同时产出 `arm64-v8a` 与 `x86_64`。Guest Native 主执行器当前以
 `a64_*` 为核心，涉及地址空间、寄存器、SIMD/NEON、原子、异常与 syscall 的 ABI
-投影。
+投影；Guest ABI 支持矩阵见 [Guest Native 运行时](guest-native-runtime.md)，
+32 位当前不支持。
 
 ## 8. 协程与多 Carrier 调度
 

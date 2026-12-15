@@ -24,6 +24,9 @@ android {
                 arguments += "-DDEXVM_CALL_DIAGNOSTICS=" +
                         (providers.gradleProperty("dexvmCallDiagnostics")
                             .orNull?.toBoolean() == true).toString().uppercase()
+                arguments += "-DDEXVM_ALLOW_HOST_ABI_GUEST=" +
+                        (providers.gradleProperty("dexvmAllowHostAbiGuest")
+                            .orNull?.toBoolean() == true).toString().uppercase()
             }
         }
     }

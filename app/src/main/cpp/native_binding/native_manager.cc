@@ -40,6 +40,10 @@
 #define DEXVM_CALL_DIAGNOSTICS 0
 #endif
 
+#ifndef DEXVM_ALLOW_HOST_ABI_GUEST
+#define DEXVM_ALLOW_HOST_ABI_GUEST 0
+#endif
+
 namespace dexvm::jni {
 
 NativeManager::~NativeManager() = default;
@@ -890,10 +894,18 @@ bool NativeManager::LoadGuestNativeLibrary(
   constexpr uint16_t kMachineAarch64 = 183;
   if (machine == kMachineX86_64) {
 #if defined(__x86_64__)
-    // The APK supplies x86_64 ELF; the same-ABI Android backend executes it
-    // while JNI_OnLoad/RegisterNatives still use VM-owned JNI tables.
+#if DEXVM_ALLOW_HOST_ABI_GUEST
+    // Opt-in host-ABI compatibility backend: executes outside Guest Native
+    // isolation while JNI_OnLoad/RegisterNatives still use VM-owned tables.
     return LoadNativeLibrary(env, library_path, class_loader, nullptr,
                              error_msg);
+#else
+    *error_msg =
+        "nativevm: x86_64 Guest ELF rejected: host-ABI compatibility backend "
+        "is disabled (DEXVM_ALLOW_HOST_ABI_GUEST=OFF): " +
+        library_path;
+    return false;
+#endif
 #else
     *error_msg = "nativevm: x86_64 ELF requires an x86_64 Android build: " +
                  library_path;

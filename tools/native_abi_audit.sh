@@ -113,4 +113,32 @@ else
   fi
 fi
 echo "PASS: nativevm source has no host dlopen/dlsym"
+
+HOST_LOADER_FILE="$ROOT/app/src/main/cpp/native_binding/native_manager.cc"
+if command -v rg >/dev/null 2>&1; then
+  HOST_LOADER_FILES="$(rg -l '\b(dlopen|dlsym|dlclose)\s*\(' \
+    "$ROOT/app/src/main/cpp" -g '*.cc' -g '*.h' -g '!**/tests/**' || true)"
+else
+  HOST_LOADER_FILES="$(grep -RIlE \
+    '(^|[^[:alnum:]_])(dlopen|dlsym|dlclose)[[:space:]]*\(' \
+    "$ROOT/app/src/main/cpp" --include='*.cc' --include='*.h' |
+    grep -v '/tests/' || true)"
+fi
+if [ -n "$HOST_LOADER_FILES" ]; then
+  while IFS= read -r file; do
+    if [ -n "$file" ] && [ "$file" != "$HOST_LOADER_FILE" ]; then
+      echo "FAIL: unexpected host loader reference: $file" >&2
+      exit 1
+    fi
+  done <<< "$HOST_LOADER_FILES"
+fi
+if ! grep -Fq '#if DEXVM_ALLOW_HOST_ABI_GUEST' "$HOST_LOADER_FILE" ||
+   ! grep -Eq 'option\(DEXVM_ALLOW_HOST_ABI_GUEST[[:space:]].*[[:space:]]OFF\)' \
+     "$ROOT/app/src/main/cpp/CMakeLists.txt"; then
+  echo "FAIL: x86_64 host-ABI guest backend is not build-gated with default OFF" >&2
+  exit 1
+fi
+echo "PASS: production host loader calls confined to native_binding/native_manager.cc"
+echo "PASS: x86_64 host-ABI guest backend is opt-in; CMake default OFF"
+
 echo "PASS: native ABI audit"
