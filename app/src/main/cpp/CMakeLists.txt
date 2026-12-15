@@ -215,6 +215,7 @@ add_library(dexvm_framework STATIC
   framework/framework_canvas.cc
   framework/lifecycle_driver.cc
   framework/render.cc
+  framework/ui_dispatcher.cc
 )
 target_link_libraries(dexvm_framework PRIVATE dexvm_model dexvm_render_contract)
 

@@ -59,6 +59,7 @@
 #include "diagnostics/progress_log.h"
 #include "framework/lifecycle_driver.h"
 #include "framework/render.h"
+#include "framework/ui_dispatcher.h"
 #include "guest_jni/jni_env.h"
 #include "memory/heap.h"
 #include "classpath/loader_registry.h"
@@ -2572,7 +2573,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         s.ClearException();
       }
     }
+    dexvm::framework::GuestUiDispatcher ui_dispatcher(s);
+    ui_dispatcher.EnterUiTask();
     run->driver_ok = run->driver->Run(*run->cfg);
+    ui_dispatcher.ExitUiTask();
     // ---- 常驻会话：首帧后保持 VM 存活，泵消息/增量出画/处理点击 ----
     dexvm::runtime::VObject* activity =
         run->activity_slot != nullptr ? *run->activity_slot : nullptr;
@@ -2652,6 +2656,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         // 重进才恢复」。这里只记账，窗口结束后立刻补一次。
         bool layout_traversal_pending = false;
         while (true) {
+          ui_dispatcher.EnterUiTask();
           auto tick_now = std::chrono::steady_clock::now();
           int64_t tick_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      tick_now - previous_tick)
@@ -2659,13 +2664,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           previous_tick = tick_now;
           // Guest Choreographer frame boundary: callbacks registered before
           // this tick run in registration order before input/traversal.
-          bool choreographer_pending = false;
           int64_t frame_time_nanos =
               std::chrono::duration_cast<std::chrono::nanoseconds>(
                   tick_now.time_since_epoch())
                   .count();
-          dexvm::runtime::DispatchGuestChoreographerFrame(
-              s, frame_time_nanos, &choreographer_pending);
+          bool choreographer_pending = ui_dispatcher.BeginFrame(frame_time_nanos);
           if (choreographer_pending) {
             const auto extend = tick_now + std::chrono::milliseconds(32);
             if (fast_poll_until < extend) fast_poll_until = extend;
@@ -2945,7 +2948,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 dexvm::bridge::InjectGuestObjectPopup(&s, popup_token, popup_kind, popup_index);
             ProgressAppend("session popup token=" + std::to_string(popup_token) + ": " + status);
           }
-          if (stop) break;
+          if (stop) {
+            ui_dispatcher.ExitUiTask();
+            break;
+          }
           // 设备验证探针（marker 文件）：走真实 Dialog.show/dismiss 全链路
           // （lib Dialog/Window -> VmLayoutHost intrinsic -> 快照叠加根 ->
           // 宿主物化）。仅诊断用，marker 不存在时零行为。
@@ -2981,7 +2987,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           auto pump_t0 = std::chrono::steady_clock::now();
           std::string pump_err;
           size_t pumped = 0;
-          if (!dexvm::runtime::PumpLooperQueuesRealtime(s, &pump_err, &pumped) &&
+          if (!ui_dispatcher.PumpMessages(&pump_err, &pumped) &&
               !pump_err.empty()) {
             ProgressAppend("session pump error: " + pump_err);
           }
@@ -3201,6 +3207,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   wait_now < fast_poll_until)
                   ? paced_ms
                   : 50;
+          ui_dispatcher.ExitUiTask();
           if (sched != nullptr && sched->wait != nullptr && sched->now_ms != nullptr) {
             {
               std::lock_guard<std::mutex> lk(g_session_state.mu);
