@@ -100,6 +100,7 @@ add_library(dexvm_runtime STATIC
   core/builtins_io.cc
   core/builtins_io_support.cc
   core/builtins_inflater.cc
+  core/builtins_bitmapfactory.cc
   core/builtins_network_interface.cc
   core/builtins_nio_channels.cc
   core/builtins_print_stream.cc
@@ -271,6 +272,7 @@ target_link_libraries(dexvm
     android
     EGL
     GLESv2
+    jnigraphics
     log
     m
 )

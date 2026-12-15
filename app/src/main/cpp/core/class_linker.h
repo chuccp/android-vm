@@ -1,7 +1,9 @@
 // ClassLinker / InternTable（语义对照 third_party/art/runtime/class_linker.cc）
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -24,6 +26,7 @@ class InternTable {
   const std::unordered_map<std::u16string, VString*>& entries() const { return table_; }
 
  private:
+  mutable std::mutex mutex_;
   std::unordered_map<std::u16string, VString*> table_;
 };
 
@@ -141,7 +144,7 @@ class ClassLinker {
   // 接口类定义后补挂内建 owner 的 interfaces（AddPendingBuiltinInterface 登记项）
   void AttachPendingBuiltinInterfaces(VClass* iface);
   // <clinit> 收尾：清 owner + 唤醒跨任务等待者（JLS 12.4.2 观测闸）
-  void FinishClinit(VClass* klass);
+  void FinishClinit(VClass* klass, ClassStatus status);
 
   mem::Heap* heap_;
   InternTable* intern_;
@@ -162,6 +165,8 @@ class ClassLinker {
   // 无数据竞争。半初始化静态面不可观察（VarHandle$AccessMode 查表失败根因）。
   std::unordered_map<VClass*, void*> clinit_owners_;
   std::unordered_map<VClass*, std::vector<void*>> clinit_waiters_;
+  std::mutex clinit_mutex_;
+  std::atomic<uint64_t> clinit_epoch_{0};
 
   struct ClassOverlay {
     dex::DexFile* dex = nullptr;

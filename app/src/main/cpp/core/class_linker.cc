@@ -1058,20 +1058,33 @@ VField* ClassLinker::ResolveField(dex::DexFile* dex, uint32_t field_idx) {
 
 namespace {
 
-// <clinit> 完成谓词（跨任务等待；pred 在调度器锁内调用，不得回调调度器接口）
-bool ClinitSettled(void* arg) {
-  return static_cast<const VClass*>(arg)->status != ClassStatus::kInitializing;
+struct ClinitEpochWatch {
+  const std::atomic<uint64_t>* epoch;
+  uint64_t seen;
+};
+
+// <clinit> 完成谓词：只读原子 epoch，不读取 VClass::status，也不回调调度器接口。
+bool ClinitEpochChanged(void* arg) {
+  auto* watch = static_cast<ClinitEpochWatch*>(arg);
+  return watch->epoch->load(std::memory_order_acquire) != watch->seen;
 }
 
 }  // namespace
 
-void ClassLinker::FinishClinit(VClass* klass) {
-  clinit_owners_.erase(klass);
-  auto it = clinit_waiters_.find(klass);
-  if (it == clinit_waiters_.end()) return;
+void ClassLinker::FinishClinit(VClass* klass, ClassStatus status) {
   std::vector<void*> waiters;
-  waiters.swap(it->second);
-  clinit_waiters_.erase(it);
+  {
+    std::lock_guard<std::mutex> lock(clinit_mutex_);
+    klass->status = status;
+    clinit_owners_.erase(klass);
+    auto it = clinit_waiters_.find(klass);
+    if (it != clinit_waiters_.end()) {
+      waiters.swap(it->second);
+      clinit_waiters_.erase(it);
+    }
+    clinit_epoch_.fetch_add(1, std::memory_order_release);
+  }
+  if (waiters.empty()) return;
   const GuestSchedOps* sched = GuestSched();
   if (sched == nullptr) return;
   for (void* w : waiters) sched->wake(w, kGuestWaitJoin);
@@ -1079,51 +1092,58 @@ void ClassLinker::FinishClinit(VClass* klass) {
 
 bool ClassLinker::InitializeClass(VClass* klass, VMState* state) {
   if (klass == nullptr) return false;
-  if (klass->status == ClassStatus::kInitialized) return true;
-
   const GuestSchedOps* sched = GuestSched();
   void* me = sched != nullptr ? sched->current_task() : nullptr;
   const bool dbg_clinit = klass->descriptor.find("US_ASCII") != std::string::npos;
 
-  if (klass->status == ClassStatus::kInitializing) {
-    void* owner = nullptr;
-    auto own = clinit_owners_.find(klass);
-    if (own != clinit_owners_.end()) owner = own->second;
-    // 同任务递归进入（clinit 内引用本类）直通（docs 03 章 12 重入语义）；
-    // 无任务上下文（旧单流宿主）同口径。
-    if (dbg_clinit && (klass->descriptor.find("US_ASCII") != std::string::npos)) {
-      CLINIT_LOG("REENTER %s me=%p owner=%p same=%d tid=%ld", klass->descriptor.c_str(), me,
-                 owner, me == owner ? 1 : 0, static_cast<long>(gettid()));
-    }
-    if (me == nullptr || owner == nullptr || me == owner) return true;
-    // 跨任务进入（JLS 12.4.2）：阻塞至初始任务完成——半初始化静态面不可
-    // 观测（抢占交错下半建 methodNameToAccessMode 查表失败即此根因）。
-    clinit_waiters_[klass].push_back(me);
-    while (klass->status == ClassStatus::kInitializing) {
-      sched->wait(kGuestWaitJoin, -1, ClinitSettled, klass);
-    }
-    auto wit = clinit_waiters_.find(klass);
-    if (wit != clinit_waiters_.end()) {
-      std::vector<void*>& waiters = wit->second;
-      for (size_t i = 0; i < waiters.size(); i++) {
-        if (waiters[i] == me) {
-          waiters.erase(waiters.begin() + static_cast<long>(i));
-          break;
-        }
+  {
+    std::unique_lock<std::mutex> lock(clinit_mutex_);
+    if (klass->status == ClassStatus::kInitialized) return true;
+    if (klass->status == ClassStatus::kInitializing) {
+      void* owner = nullptr;
+      auto own = clinit_owners_.find(klass);
+      if (own != clinit_owners_.end()) owner = own->second;
+      // 同任务递归进入（clinit 内引用本类）直通（docs 03 章 12 重入语义）；
+      // 无任务上下文（旧单流宿主）同口径。
+      if (dbg_clinit) {
+        CLINIT_LOG("REENTER %s me=%p owner=%p same=%d tid=%ld", klass->descriptor.c_str(), me,
+                   owner, me == owner ? 1 : 0, static_cast<long>(gettid()));
       }
-      if (waiters.empty()) clinit_waiters_.erase(wit);
+      if (me == nullptr || owner == nullptr || me == owner) return true;
+      // 不同任务：登记等待者后在调度器上等待，释放类初始化互斥锁。
+      clinit_waiters_[klass].push_back(me);
+      uint64_t seen = clinit_epoch_.load(std::memory_order_relaxed);
+      lock.unlock();
+      for (;;) {
+        ClinitEpochWatch watch{&clinit_epoch_, seen};
+        sched->wait(kGuestWaitJoin, -1, ClinitEpochChanged, &watch);
+        lock.lock();
+        if (klass->status != ClassStatus::kInitializing) break;
+        seen = clinit_epoch_.load(std::memory_order_relaxed);
+        lock.unlock();
+      }
+      auto wit = clinit_waiters_.find(klass);
+      if (wit != clinit_waiters_.end()) {
+        std::vector<void*>& waiters = wit->second;
+        for (size_t i = 0; i < waiters.size(); i++) {
+          if (waiters[i] == me) {
+            waiters.erase(waiters.begin() + static_cast<long>(i));
+            break;
+          }
+        }
+        if (waiters.empty()) clinit_waiters_.erase(wit);
+      }
+      return klass->status == ClassStatus::kInitialized;
     }
-    return klass->status == ClassStatus::kInitialized;
-  }
 
-  // 认领初始化（状态 + owner 同刻登记；跨任务首触竞态窗口在收口内）
-  klass->status = ClassStatus::kInitializing;
-  if (me != nullptr) clinit_owners_[klass] = me;
+    // 认领初始化（状态 + owner 同刻登记）。
+    klass->status = ClassStatus::kInitializing;
+    if (me != nullptr) clinit_owners_[klass] = me;
+  }
 
   // 先初始化父类（JLS 12.4.1；失败回退 kResolved 保持可重试语义）
   if (klass->super_class != nullptr && !InitializeClass(klass->super_class, state)) {
-    klass->status = ClassStatus::kResolved;
-    FinishClinit(klass);
+    FinishClinit(klass, ClassStatus::kResolved);
     return false;
   }
 
@@ -1135,8 +1155,7 @@ bool ClassLinker::InitializeClass(VClass* klass, VMState* state) {
       std::string error;
       if (!klass->dex_file->GetStaticValues(klass->class_def_idx, &values, &error)) {
         last_error_ = error;
-        klass->status = ClassStatus::kResolved;
-        FinishClinit(klass);
+        FinishClinit(klass, ClassStatus::kResolved);
         return false;
       }
       for (size_t i = 0; i < values.size() && i < klass->static_fields.size(); i++) {
@@ -1199,8 +1218,7 @@ bool ClassLinker::InitializeClass(VClass* klass, VMState* state) {
     Value result;
     if (!InvokeMethod(*state, clinit, nullptr, 0, &result)) {
       // <clinit> 异常：包装留给调用方（docs 03 章 12），这里记录 erroneous 语义
-      klass->status = ClassStatus::kResolved;
-      FinishClinit(klass);
+      FinishClinit(klass, ClassStatus::kResolved);
       return false;
     }
   }
@@ -1211,8 +1229,7 @@ bool ClassLinker::InitializeClass(VClass* klass, VMState* state) {
                static_cast<long>(gettid()),
                klass->static_storage.size(), static_cast<unsigned long long>(s0));
   }
-  klass->status = ClassStatus::kInitialized;
-  FinishClinit(klass);
+  FinishClinit(klass, ClassStatus::kInitialized);
   return true;
 }
 

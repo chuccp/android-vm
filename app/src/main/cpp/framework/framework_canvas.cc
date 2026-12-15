@@ -49,7 +49,8 @@ uint32_t *Canvas::RowPtr(int32_t y) {
   // 自绘位图轨已退役：像素直写只剩 Canvas(Bitmap) 外置像素面。
   if (ext_pixels_ == nullptr)
     return nullptr;
-  return ext_pixels_ + static_cast<size_t>(y) * ext_w_;
+  // Guest int[] uses 8-byte slots, so each pixel occupies two uint32 words.
+  return ext_pixels_ + static_cast<size_t>(y) * ext_w_ * 2;
 }
 
 void Canvas::FillDevice(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
@@ -63,7 +64,7 @@ void Canvas::FillDevice(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
     if (row == nullptr)
       return;
     for (int32_t x = x0; x < x1; x++)
-      row[x] = argb;
+      row[static_cast<size_t>(x) * 2] = argb;
   }
 }
 
@@ -319,7 +320,7 @@ void Canvas::DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w,
       float ddy = y + 0.5f - my;
       float d2 = ddx * ddx + ddy * ddy;
       if (fill ? d2 <= outer2 : (d2 >= inner2 && d2 <= outer2)) {
-        row[x] = argb;
+        row[static_cast<size_t>(x) * 2] = argb;
       }
     }
   }
@@ -386,7 +387,7 @@ void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
         sx = sw - 1;
       uint32_t c = src_px(sx, sy);
       if ((c >> 24) != 0)
-        row[x] = c;
+        row[static_cast<size_t>(x) * 2] = c;
     }
   }
 }

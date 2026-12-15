@@ -71,6 +71,7 @@
 #include "core/builtins_api/thread.h"
 #include "core/builtins_api/runtime_primitives.h"
 #include "core/builtins_api/io.h"
+#include "core/builtins_api/bitmapfactory.h"
 #include "core/builtins_api/exceptions.h"
 #include "core/builtins_api/ref.h"
 #include "core/builtins_api/tls_bridge.h"
@@ -660,6 +661,8 @@ void BindWellKnownNatives(VClass* klass) {
        FileNativeRename},
       {"Ljava/io/File;", "nativeList", {"Ljava/lang/String;"}, "[Ljava/lang/String;",
        FileNativeList},
+      {"Landroid/graphics/BitmapFactory;", "nativeDecodePixels",
+       {"[B", "I", "I", "I", "Z", "[I"}, "[I", BitmapFactoryDecodePixels},
       // java.io.FileOutputStream native 面（java.io 文件面补全；POSIX 直通。
       // SocketOutputStream extends FOS：<clinit> initIDs 依赖）
       {"Ljava/io/FileOutputStream;", "initIDs", {}, "V", NoopClinit},
