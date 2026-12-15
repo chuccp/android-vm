@@ -31,10 +31,14 @@ public class GradientDrawable extends Drawable {
 
     private int mShape = RECTANGLE;
     private int mColor;
+    private Orientation mOrientation;
+    private int[] mColors;
     private float mCornerRadius;
     private float[] mCornerRadii;
     private int mStrokeWidth;
     private int mStrokeColor;
+    private float mDashWidth;
+    private float mDashGap;
     private int mGradientType;
     private int mAlpha = 255;
 
@@ -42,12 +46,25 @@ public class GradientDrawable extends Drawable {
     }
 
     public GradientDrawable(Orientation orientation, int[] colors) {
-        if (colors != null && colors.length > 0) mColor = colors[0];
+        mOrientation = orientation;
+        if (colors != null) {
+            mColors = colors.clone();
+            if (colors.length > 0) mColor = colors[0];
+        }
     }
 
     /** AOSP 同形：纯色填充。 */
     public void setColor(int argb) {
         mColor = argb;
+        mColors = null;
+    }
+
+    public void setOrientation(Orientation orientation) {
+        mOrientation = orientation;
+    }
+
+    public Orientation getOrientation() {
+        return mOrientation;
     }
 
     public void setColor(android.content.res.ColorStateList colorStateList) {
@@ -85,6 +102,8 @@ public class GradientDrawable extends Drawable {
     public void setStroke(int width, int color, float dashWidth, float dashGap) {
         mStrokeWidth = width;
         mStrokeColor = color;
+        mDashWidth = dashWidth;
+        mDashGap = dashGap;
     }
 
     public void setGradientType(int gradient) {
