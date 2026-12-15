@@ -501,11 +501,11 @@ int main(int argc, char** argv) {
     CHECK(ParseEnvelope(ui.last_view_tree(), &full, &patch, &draw_cmds, &rev, &is_patch) &&
               !is_patch && rev == 1,
           "first export = full snapshot (revision 1)");
-    CHECK(!full.nodes.empty(), "snapshot non-empty");
+    CHECK(!full.nodes().empty(), "snapshot non-empty");
     const ViewNode* root = nullptr;
     bool class_ok = false;
     bool text_ok = false;
-    for (const ViewNode& nd : full.nodes) {
+    for (const ViewNode& nd : full.nodes()) {
       if (nd.parent_id == dexvm::bridge::kNoObject) root = &nd;
       if (nd.class_name == "TextView") class_ok = true;
       const Prop* t = NodeProp(nd, kPropText);

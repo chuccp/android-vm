@@ -63,6 +63,7 @@ using dexvm::bridge::UIBridge;
 using dexvm::bridge::ViewNode;
 using dexvm::bridge::ViewPatch;
 using dexvm::bridge::ViewSnapshot;
+using dexvm::bridge::ViewSnapshotBuilder;
 using dexvm::bridge::ViewTreeMirror;
 using dexvm::bridge::kNoObject;
 using dexvm::bridge::kPropAlpha;
@@ -167,10 +168,10 @@ const Prop* NodeProp(const ViewNode& nd, uint16_t key) {
 }
 
 bool SnapshotEquals(const ViewSnapshot& a, const ViewSnapshot& b) {
-  if (a.nodes.size() != b.nodes.size()) return false;
-  for (size_t i = 0; i < a.nodes.size(); i++) {
-    const ViewNode& x = a.nodes[i];
-    const ViewNode& y = b.nodes[i];
+  if (a.nodes().size() != b.nodes().size()) return false;
+  for (size_t i = 0; i < a.nodes().size(); i++) {
+    const ViewNode& x = a.nodes()[i];
+    const ViewNode& y = b.nodes()[i];
     if (x.handle.object_id != y.handle.object_id || x.guest_view_id != y.guest_view_id ||
         x.class_name != y.class_name || x.parent_id != y.parent_id ||
         x.child_index != y.child_index || x.props.size() != y.props.size()) {
@@ -202,7 +203,7 @@ int main(int argc, char** argv) {
   // ================================================================
   std::printf("---- protocol roundtrip ----\n");
   {
-    ViewSnapshot s1;
+    ViewSnapshotBuilder s1;
     ViewNode root;
     root.handle.object_id = 1;
     root.class_name = "LinearLayout";
@@ -225,6 +226,7 @@ int main(int argc, char** argv) {
     kid.props.push_back({kPropBounds, PropValue::Rect(4, 8, 200, 40)});
     s1.nodes.push_back(kid);
     s1.nodes[0].children.push_back(2);
+    ViewSnapshot s1_snapshot = s1.Build();
 
     std::vector<DrawCommand> draw;
     DrawCommand save;
@@ -262,7 +264,7 @@ int main(int argc, char** argv) {
     draw.push_back(rst);
 
     ViewTreeMirror mirror;
-    std::vector<uint8_t> env1 = mirror.Submit(s1, draw);
+    std::vector<uint8_t> env1 = mirror.Submit(s1_snapshot, draw);
     CHECK(!env1.empty(), "full envelope serialized");
 
     ViewSnapshot parsed;
@@ -273,8 +275,8 @@ int main(int argc, char** argv) {
     CHECK(ParseEnvelope(env1, &parsed, &patch, &parsed_draw, &rev, &is_patch) && !is_patch &&
               rev == 1,
           "parse full envelope (rev 1)");
-    CHECK(SnapshotEquals(parsed, s1), "full snapshot roundtrip == source");
-    CHECK(parsed.nodes[0].children.size() == 1 && parsed.nodes[0].children[0] == 2,
+    CHECK(SnapshotEquals(parsed, s1_snapshot), "full snapshot roundtrip == source");
+    CHECK(parsed.nodes()[0].children.size() == 1 && parsed.nodes()[0].children[0] == 2,
           "children rebuilt from parent_id");
     CHECK(parsed_draw.size() == draw.size(), "draw stream size roundtrip");
     if (parsed_draw.size() == draw.size()) {
@@ -288,14 +290,15 @@ int main(int argc, char** argv) {
     }
 
     // 增量：改 text + 换 alpha -> patch（只含变更项）
-    ViewSnapshot s2 = s1;
+    ViewSnapshotBuilder s2(s1_snapshot);
     s2.nodes[1].props.clear();
     s2.nodes[1].props.push_back({kPropText, PropValue::String("changed")});
     s2.nodes[1].props.push_back({kPropTextSize, PropValue::Float(16.0f)});
     s2.nodes[1].props.push_back({kPropTextColor, PropValue::Int(static_cast<int32_t>(0xFF00FF00))});
     s2.nodes[1].props.push_back({kPropBounds, PropValue::Rect(4, 8, 200, 40)});
     s2.nodes[1].props.push_back({kPropAlpha, PropValue::Float(0.5f)});
-    std::vector<uint8_t> env2 = mirror.Submit(s2, {});
+    ViewSnapshot s2_snapshot = s2.Build();
+    std::vector<uint8_t> env2 = mirror.Submit(s2_snapshot, {});
     ViewSnapshot full2;
     ViewPatch patch2;
     uint32_t rev2 = 0;
@@ -319,10 +322,10 @@ int main(int argc, char** argv) {
     }
     ViewSnapshot applied;
     CHECK(ApplyPatch(parsed, patch2, &applied), "ApplyPatch succeeds");
-    CHECK(SnapshotEquals(applied, s2), "ApplyPatch(base, patch) == next snapshot");
+    CHECK(SnapshotEquals(applied, s2_snapshot), "ApplyPatch(base, patch) == next snapshot");
 
     // 结构变更：加子节点 -> kAdd；删根 -> kRemove
-    ViewSnapshot s3 = s2;
+    ViewSnapshotBuilder s3(s2_snapshot);
     ViewNode extra;
     extra.handle.object_id = 3;
     extra.class_name = "TextView";
@@ -332,7 +335,8 @@ int main(int argc, char** argv) {
     extra.props.push_back({kPropText, PropValue::String("new")});
     s3.nodes.push_back(extra);
     s3.nodes[0].children.push_back(3);
-    ViewPatch diff3 = DiffSnapshots(s2, s3);
+    ViewSnapshot s3_snapshot = s3.Build();
+    ViewPatch diff3 = DiffSnapshots(s2_snapshot, s3_snapshot);
     bool add_ok = false;
     for (const auto& op : diff3.ops) {
       if (op.op == dexvm::bridge::PatchOpKind::kAdd && op.handle.object_id == 3 &&
@@ -341,10 +345,11 @@ int main(int argc, char** argv) {
       }
     }
     CHECK(add_ok, "structural Add op carries parent/index/guest id");
-    ViewSnapshot s4;
-    s4.nodes.push_back(s2.nodes[1]);  // 只剩叶子 -> 根被移除
+    ViewSnapshotBuilder s4;
+    s4.nodes.push_back(s2_snapshot.nodes()[1]);  // 只剩叶子 -> 根被移除
     s4.nodes[0].parent_id = kNoObject;
-    ViewPatch diff4 = DiffSnapshots(s2, s4);
+    ViewSnapshot s4_snapshot = s4.Build();
+    ViewPatch diff4 = DiffSnapshots(s2_snapshot, s4_snapshot);
     bool rm_ok = false;
     for (const auto& op : diff4.ops) {
       if (op.op == dexvm::bridge::PatchOpKind::kRemove && op.handle.object_id == 1) rm_ok = true;
@@ -352,11 +357,11 @@ int main(int argc, char** argv) {
     CHECK(rm_ok, "structural Remove op for deleted root");
 
     // viewId 映射
-    std::map<int32_t, uint32_t> idmap = BuildViewIdMap(s1);
+    std::map<int32_t, uint32_t> idmap = BuildViewIdMap(s1_snapshot);
     CHECK(idmap.size() == 1 && idmap[100] == 1, "viewId map (guest mId -> object_id)");
-    const ViewNode* by_id = FindByGuestId(s1, 100);
+    const ViewNode* by_id = FindByGuestId(s1_snapshot, 100);
     CHECK(by_id != nullptr && by_id->class_name == "LinearLayout", "FindByGuestId resolves node");
-    CHECK(FindByGuestId(s1, 999) == nullptr, "FindByGuestId miss -> null");
+    CHECK(FindByGuestId(s1_snapshot, 999) == nullptr, "FindByGuestId miss -> null");
 
     // 坏数据负例
     std::vector<uint8_t> bad = {1, 2, 3};
@@ -517,11 +522,11 @@ int main(int argc, char** argv) {
   }
 
   ViewSnapshot snap = BuildSnapshotFromGuest(state, root_ll);
-  CHECK(snap.nodes.size() == 3, "snapshot has 3 nodes");
-  if (snap.nodes.size() == 3) {
-    const ViewNode& nd0 = snap.nodes[0];
-    const ViewNode& nd1 = snap.nodes[1];
-    const ViewNode& nd2 = snap.nodes[2];
+  CHECK(snap.nodes().size() == 3, "snapshot has 3 nodes");
+  if (snap.nodes().size() == 3) {
+    const ViewNode& nd0 = snap.nodes()[0];
+    const ViewNode& nd1 = snap.nodes()[1];
+    const ViewNode& nd2 = snap.nodes()[2];
     CHECK(nd0.class_name == "LinearLayout" && nd0.parent_id == kNoObject &&
               nd0.children.size() == 2,
           "root = LinearLayout with 2 children");
@@ -592,8 +597,9 @@ int main(int argc, char** argv) {
               is_patch && rev == 2 && patch.base_revision == 1,
           "second export = patch (rev 2, base 1)");
     ViewSnapshot applied;
-    ViewSnapshot base = snap;
-    base.revision = 1;  // 镜像首帧全量基线 revision
+    ViewSnapshotBuilder base_builder(snap);
+    base_builder.revision = 1;  // 镜像首帧全量基线 revision
+    ViewSnapshot base = base_builder.Build();
     CHECK(ApplyPatch(base, patch, &applied) && SnapshotEquals(applied, snap2),
           "patch applies to previous snapshot == current tree");
     bool text_op = false;
@@ -784,9 +790,9 @@ int main(int argc, char** argv) {
     bool is_patch = false;
     CHECK(ParseEnvelope(ui2.last_view_tree(), &full, &patch, &draw, &rev, &is_patch) && !is_patch,
           "target export = full snapshot");
-    CHECK(!full.nodes.empty(), "snapshot non-empty");
+    CHECK(!full.nodes().empty(), "snapshot non-empty");
     bool text_ok = false;
-    for (const ViewNode& nd : full.nodes) {
+    for (const ViewNode& nd : full.nodes()) {
       const Prop* t = NodeProp(nd, kPropText);
       if (t != nullptr && t->value.s.find("target ok") != std::string::npos) text_ok = true;
     }

@@ -712,15 +712,15 @@ DrawCommand GetDrawCmd(Reader& r) {
   return c;
 }
 
-void RebuildChildren(ViewSnapshot& snap) {
+void RebuildChildren(std::vector<ViewNode>& nodes) {
   std::map<uint32_t, size_t> index;
-  for (size_t i = 0; i < snap.nodes.size(); i++) {
-    index[snap.nodes[i].handle.object_id] = i;
-    snap.nodes[i].children.clear();
+  for (size_t i = 0; i < nodes.size(); i++) {
+    index[nodes[i].handle.object_id] = i;
+    nodes[i].children.clear();
   }
-  for (ViewNode& nd : snap.nodes) {
+  for (ViewNode& nd : nodes) {
     auto it = index.find(nd.parent_id);
-    if (it != index.end()) snap.nodes[it->second].children.push_back(nd.handle.object_id);
+    if (it != index.end()) nodes[it->second].children.push_back(nd.handle.object_id);
   }
 }
 
@@ -840,9 +840,9 @@ bool PropValue::operator==(const PropValue& o) const {
 std::vector<uint8_t> SerializeFull(const ViewSnapshot& snap,
                                    const std::vector<DrawCommand>& draw) {
   std::vector<uint8_t> seg;
-  PutU32(seg, static_cast<uint32_t>(snap.nodes.size()));
-  for (const ViewNode& nd : snap.nodes) PutNodeFull(seg, nd);
-  return MakeEnvelope(kKindFull, snap.revision, seg, SerializeDraw(draw));
+  PutU32(seg, static_cast<uint32_t>(snap.nodes().size()));
+  for (const ViewNode& nd : snap.nodes()) PutNodeFull(seg, nd);
+  return MakeEnvelope(kKindFull, snap.revision(), seg, SerializeDraw(draw));
 }
 
 std::vector<uint8_t> SerializePatch(const ViewPatch& patch,
@@ -887,16 +887,15 @@ bool ParseEnvelope(const std::vector<uint8_t>& bytes, ViewSnapshot* full,
 
   Reader sr{r.p + r.off, snap_bytes};
   if (kind == kKindFull) {
-    ViewSnapshot local;
-    ViewSnapshot* target = full != nullptr ? full : &local;
-    target->revision = rev;
-    target->nodes.clear();
+    ViewSnapshotBuilder builder;
+    builder.revision = rev;
     uint32_t count = sr.U32();
     if (!sr.ok) return false;
-    target->nodes.reserve(count);
-    for (uint32_t i = 0; i < count && sr.ok; i++) target->nodes.push_back(GetNodeFull(sr));
+    builder.nodes.reserve(count);
+    for (uint32_t i = 0; i < count && sr.ok; i++) builder.nodes.push_back(GetNodeFull(sr));
     if (!sr.ok) return false;
-    RebuildChildren(*target);
+    RebuildChildren(builder.nodes);
+    if (full != nullptr) *full = builder.Build();
   } else if (kind == kKindPatch) {
     ViewPatch local;
     ViewPatch* target = patch != nullptr ? patch : &local;
@@ -952,11 +951,11 @@ std::vector<DrawCommand> ParseDrawSegment(const uint8_t* data, uint32_t len) {
 
 bool ApplyPatch(const ViewSnapshot& base, const ViewPatch& patch, ViewSnapshot* out) {
   if (out == nullptr) return false;
-  if (patch.base_revision != 0 && patch.base_revision != base.revision) return false;
+  if (patch.base_revision != 0 && patch.base_revision != base.revision()) return false;
   std::map<uint32_t, ViewNode> nodes;
   std::map<uint32_t, size_t> order;  // 保留基线先根序
   size_t seq = 0;
-  for (const ViewNode& nd : base.nodes) {
+  for (const ViewNode& nd : base.nodes()) {
     nodes[nd.handle.object_id] = nd;
     order[nd.handle.object_id] = seq++;
   }
@@ -999,8 +998,9 @@ bool ApplyPatch(const ViewSnapshot& base, const ViewPatch& patch, ViewSnapshot* 
     }
   }
   // 重建先根展开序（父在子前；同父按 child_index）。
-  out->revision = patch.revision;
-  out->nodes.clear();
+  ViewSnapshotBuilder builder(base);
+  builder.revision = patch.revision;
+  builder.nodes.clear();
   std::map<uint32_t, std::vector<uint32_t>> kids;
   std::vector<uint32_t> roots;
   for (auto& [id, nd] : nodes) {
@@ -1021,13 +1021,14 @@ bool ApplyPatch(const ViewSnapshot& base, const ViewPatch& patch, ViewSnapshot* 
     nodes[pid].children = list;
   }
   std::function<void(uint32_t)> emit = [&](uint32_t id) {
-    out->nodes.push_back(nodes[id]);
+    builder.nodes.push_back(nodes[id]);
     for (uint32_t c : nodes[id].children) emit(c);
   };
   std::sort(roots.begin(), roots.end(), [&](uint32_t a, uint32_t b) {
     return order[a] < order[b];
   });
   for (uint32_t id : roots) emit(id);
+  *out = builder.Build();
   return true;
 }
 
@@ -1035,12 +1036,12 @@ bool ApplyPatch(const ViewSnapshot& base, const ViewPatch& patch, ViewSnapshot* 
 
 ViewPatch DiffSnapshots(const ViewSnapshot& base, const ViewSnapshot& next) {
   ViewPatch patch;
-  patch.base_revision = base.revision;
-  patch.revision = next.revision;
+  patch.base_revision = base.revision();
+  patch.revision = next.revision();
   std::map<uint32_t, const ViewNode*> old_nodes;
-  for (const ViewNode& nd : base.nodes) old_nodes[nd.handle.object_id] = &nd;
+  for (const ViewNode& nd : base.nodes()) old_nodes[nd.handle.object_id] = &nd;
   std::map<uint32_t, bool> seen;
-  for (const ViewNode& nd : next.nodes) {
+  for (const ViewNode& nd : next.nodes()) {
     seen[nd.handle.object_id] = true;
     auto it = old_nodes.find(nd.handle.object_id);
     if (it == old_nodes.end()) {
@@ -1088,7 +1089,7 @@ ViewPatch DiffSnapshots(const ViewSnapshot& base, const ViewSnapshot& next) {
     }
     if (!up.props.empty() || up.guest_view_id != -1) patch.ops.push_back(std::move(up));
   }
-  for (const ViewNode& nd : base.nodes) {
+  for (const ViewNode& nd : base.nodes()) {
     if (seen.count(nd.handle.object_id) == 0) {
       NodePatch rm;
       rm.op = PatchOpKind::kRemove;
@@ -1104,8 +1105,9 @@ ViewPatch DiffSnapshots(const ViewSnapshot& base, const ViewSnapshot& next) {
 std::vector<uint8_t> ViewTreeMirror::Submit(const ViewSnapshot& next,
                                             const std::vector<DrawCommand>& draw) {
   revision_++;
-  ViewSnapshot snap = next;
-  snap.revision = revision_;
+  ViewSnapshotBuilder builder(next);
+  builder.revision = revision_;
+  ViewSnapshot snap = builder.Build();
   std::vector<uint8_t> env;
   if (!has_baseline_) {
     has_baseline_ = true;
@@ -1113,7 +1115,7 @@ std::vector<uint8_t> ViewTreeMirror::Submit(const ViewSnapshot& next,
     return SerializeFull(snap, draw);
   }
   ViewPatch patch = DiffSnapshots(last_, snap);
-  if (patch.ops.size() >= snap.nodes.size()) {
+  if (patch.ops.size() >= snap.nodes().size()) {
     last_ = snap;
     return SerializeFull(snap, draw);
   }
@@ -1131,14 +1133,14 @@ void ViewTreeMirror::Reset() {
 
 std::map<int32_t, uint32_t> BuildViewIdMap(const ViewSnapshot& snap) {
   std::map<int32_t, uint32_t> m;
-  for (const ViewNode& nd : snap.nodes) {
+  for (const ViewNode& nd : snap.nodes()) {
     if (nd.guest_view_id != -1) m.emplace(nd.guest_view_id, nd.handle.object_id);
   }
   return m;
 }
 
 const ViewNode* FindByGuestId(const ViewSnapshot& snap, int32_t guest_view_id) {
-  for (const ViewNode& nd : snap.nodes) {
+  for (const ViewNode& nd : snap.nodes()) {
     if (nd.guest_view_id == guest_view_id) return &nd;
   }
   return nullptr;
@@ -1223,8 +1225,8 @@ uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
 }
 
 ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
-  ViewSnapshot snap;
-  if (content_view == nullptr) return snap;
+  ViewSnapshotBuilder snap;
+  if (content_view == nullptr) return snap.Build();
   snap.process_id = static_cast<uint32_t>(state.guest.vm_process_id);
   snap.snapshot_id = state.guest.next_snapshot_id++;
   snap.frame_token = state.guest.frame_token;
@@ -1761,10 +1763,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
       }
     }
   }
-  RebuildChildren(snap);  // children 向量（由 parent_id 重建）
+  RebuildChildren(snap.nodes);  // children 向量（由 parent_id 重建）
   snap.windows = dexvm::framework::WindowManagerFor(state).Snapshot();
   EndGuestSnapshotWalk(state);
-  return snap;
+  return snap.Build();
 }
 
 // ---- 全局面 ----
@@ -1794,10 +1796,10 @@ bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_
   __android_log_print(ANDROID_LOG_INFO, "DexVmViewTree", "present root=%s nodes=%zu",
                       content_view->klass != nullptr ? content_view->klass->descriptor.c_str()
                                                      : "?",
-                      snap.nodes.size());
+                      snap.nodes().size());
   // TEMP DIAG: 节点树明细（首帧/快照结构分析；事后移除）。
-  for (size_t i = 0; i < snap.nodes.size(); i++) {
-    const ViewNode& node = snap.nodes[i];
+  for (size_t i = 0; i < snap.nodes().size(); i++) {
+    const ViewNode& node = snap.nodes()[i];
     __android_log_print(ANDROID_LOG_INFO, "DexVmViewTree", "  [%zu] %s id=0x%x parent=%u",
                         i, node.class_name.c_str(), node.guest_view_id, node.parent_id);
   }
@@ -1810,7 +1812,7 @@ bool ExportViewTreeFromSnapshot(VMState* state, VObject* content_view, int32_t w
                                int32_t height, dexvm::render::RenderOutput* output,
                                const ViewSnapshot& snap) {
   if (state == nullptr || content_view == nullptr || output == nullptr) return false;
-  if (snap.nodes.empty()) return false;
+  if (snap.nodes().empty()) return false;
   // Product path: Guest traversal -> class-agnostic Scene -> full/patch.
   dexvm::render::SceneFrame scene = BuildSceneFrame(snap, width, height);
   std::vector<uint8_t> env = SubmitSceneFrame(scene);

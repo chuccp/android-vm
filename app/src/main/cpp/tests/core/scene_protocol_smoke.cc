@@ -456,7 +456,7 @@ int main() {
   }
 
   // ---- Exporter semantics ----
-  bridge::ViewSnapshot snapshot;
+  bridge::ViewSnapshotBuilder snapshot;
   snapshot.revision = 9;
   bridge::ViewNode group;
   group.handle.object_id = 301;
@@ -515,7 +515,7 @@ int main() {
   snapshot.nodes.push_back(button);
 
   render::SceneFrame built =
-      bridge::BuildSceneFrame(snapshot, 720, 1280);
+      bridge::BuildSceneFrame(snapshot.Build(), 720, 1280);
   Check(built.layers.size() == 1, "builder creates app layer");
   Check(built.nodes.size() == 4, "builder exports all nodes");
   Check(built.nodes[1].semantic_role == render::SceneSemanticRole::kRange,
@@ -545,7 +545,7 @@ int main() {
         "builder fills visual traits");
 
   {
-    bridge::ViewSnapshot scroll_match;
+    bridge::ViewSnapshotBuilder scroll_match;
     bridge::ViewNode scroll;
     scroll.handle.object_id = 401;
     scroll.parent_id = bridge::kNoObject;
@@ -576,7 +576,7 @@ int main() {
     }
     scroll_match.nodes.push_back(content);
     render::SceneFrame scroll_frame =
-        bridge::BuildSceneFrame(scroll_match, 720, 1280);
+        bridge::BuildSceneFrame(scroll_match.Build(), 720, 1280);
     Check(scroll_frame.nodes[0].semantic_role ==
               render::SceneSemanticRole::kScrollable,
           "builder assigns scrollable role");
@@ -590,7 +590,7 @@ int main() {
   }
 
   {
-    bridge::ViewSnapshot drawer_match;
+    bridge::ViewSnapshotBuilder drawer_match;
     bridge::ViewNode drawer;
     drawer.handle.object_id = 501;
     drawer.parent_id = bridge::kNoObject;
@@ -622,7 +622,7 @@ int main() {
     }
     drawer_match.nodes.push_back(panel);
     render::SceneFrame drawer_frame =
-        bridge::BuildSceneFrame(drawer_match, 720, 1280);
+        bridge::BuildSceneFrame(drawer_match.Build(), 720, 1280);
     Check(drawer_frame.nodes[1].semantic_role ==
               render::SceneSemanticRole::kDrawer,
           "builder assigns drawer role");
@@ -634,7 +634,7 @@ int main() {
   }
 
   {
-    bridge::ViewSnapshot widgets;
+    bridge::ViewSnapshotBuilder widgets;
     bridge::ViewNode root;
     root.handle.object_id = 601;
     root.node_generation = 7;
@@ -691,7 +691,7 @@ int main() {
                                            0, 0, 0, 0}));
     widgets.nodes.push_back(surface);
     render::SceneFrame widget_frame =
-        bridge::BuildSceneFrame(widgets, 720, 1280);
+        bridge::BuildSceneFrame(widgets.Build(), 720, 1280);
     Check(widget_frame.nodes[0].node_generation == 7,
           "builder preserves bridge node generation");
     for (int i = 0; i < 3; ++i) {
@@ -713,7 +713,7 @@ int main() {
   }
 
   {
-    bridge::ViewSnapshot pickers;
+    bridge::ViewSnapshotBuilder pickers;
     pickers.revision = 10;
     bridge::ViewNode root;
     root.handle.object_id = 701;
@@ -743,7 +743,7 @@ int main() {
     pickers.nodes.push_back(time);
 
     render::SceneFrame picker_frame =
-        bridge::BuildSceneFrame(pickers, 720, 1280);
+        bridge::BuildSceneFrame(pickers.Build(), 720, 1280);
     Check(picker_frame.nodes.size() == 3, "picker snapshot exports all nodes");
     Check(picker_frame.nodes[1].semantic_role ==
               render::SceneSemanticRole::kRange,

@@ -631,22 +631,22 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   using render::SceneResourceKind;
 
   SceneFrame frame;
-  frame.process_id = snapshot.process_id;
-  frame.snapshot_id = snapshot.snapshot_id;
-  frame.frame_token = snapshot.frame_token;
-  frame.revision = snapshot.revision;
+  frame.process_id = snapshot.process_id();
+  frame.snapshot_id = snapshot.snapshot_id();
+  frame.frame_token = snapshot.frame_token();
+  frame.revision = snapshot.revision();
   frame.viewport_width = std::max(0, viewport_width);
   frame.viewport_height = std::max(0, viewport_height);
 
   std::unordered_map<uint32_t, uint32_t> parents;
   std::unordered_map<uint32_t, int32_t> child_counts;
-  for (const ViewNode& node : snapshot.nodes) {
+  for (const ViewNode& node : snapshot.nodes()) {
     parents[node.handle.object_id] = node.parent_id;
     if (node.parent_id != kNoObject) child_counts[node.parent_id]++;
   }
 
   std::unordered_map<uint32_t, uint32_t> layer_by_root;
-  for (const ViewNode& node : snapshot.nodes) {
+  for (const ViewNode& node : snapshot.nodes()) {
     if (node.parent_id != kNoObject) continue;
     if (frame.layers.size() >= kSceneMaxLayers) break;
     SceneLayer layer;
@@ -687,11 +687,11 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     layer_by_root[node.handle.object_id] = layer.layer_id;
     frame.layers.push_back(layer);
   }
-  if (frame.layers.empty() && !snapshot.nodes.empty()) {
+  if (frame.layers.empty() && !snapshot.nodes().empty()) {
     SceneLayer layer;
     layer.layer_id = 1;
     layer.window_id = layer.layer_id;
-    layer.root_id = snapshot.nodes.front().handle.object_id;
+    layer.root_id = snapshot.nodes().front().handle.object_id;
     layer_by_root[layer.root_id] = layer.layer_id;
     frame.layers.push_back(layer);
   }
@@ -703,7 +703,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   }
 
   uint32_t next_resource_id = 1;
-  for (const ViewNode& view : snapshot.nodes) {
+  for (const ViewNode& view : snapshot.nodes()) {
     if (frame.nodes.size() >= kSceneMaxNodes) break;
     SceneNode node;
     node.process_id = frame.process_id;
@@ -1015,7 +1015,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
 
   std::unordered_map<uint32_t, std::pair<int32_t, int32_t>> child_extent;
   std::unordered_map<uint32_t, const ViewNode*> views_by_id;
-  for (const ViewNode& view : snapshot.nodes) {
+  for (const ViewNode& view : snapshot.nodes()) {
     views_by_id[view.handle.object_id] = &view;
     if (view.parent_id == kNoObject) continue;
     int32_t bounds[4] = {0, 0, 0, 0};

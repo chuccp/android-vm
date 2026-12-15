@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "bridge/bridge.h"
@@ -211,18 +212,73 @@ struct ViewNode {
 uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
                              dexvm::runtime::VObject* object);
 
-struct ViewSnapshot {
-  // Identity and frame metadata captured at the consistency point. The
-  // snapshot is a value object: after BuildSnapshotFromGuest returns, no field
-  // may reference mutable Guest Java state or a raw VObject*.
+class ViewSnapshotBuilder;
+
+// Immutable capture of the Guest UI state at one consistency point. The
+// snapshot owns only value data: it never references mutable Guest Java state
+// or a raw VObject*. Construction goes through ViewSnapshotBuilder; public
+// API is read-only.
+class ViewSnapshot {
+ public:
+  ViewSnapshot() = default;
+
+  uint32_t process_id() const { return process_id_; }
+  uint64_t snapshot_id() const { return snapshot_id_; }
+  uint64_t frame_token() const { return frame_token_; }
+  uint64_t captured_at_nanos() const { return captured_at_nanos_; }
+  uint32_t revision() const { return revision_; }
+  const std::vector<ViewNode>& nodes() const { return nodes_; }
+  const std::vector<session::GuestWindow>& windows() const { return windows_; }
+  const std::vector<std::array<int32_t, 4>>& damage() const { return damage_; }
+
+ private:
+  friend class ViewSnapshotBuilder;
+  uint32_t process_id_ = 0;
+  uint64_t snapshot_id_ = 0;
+  uint64_t frame_token_ = 0;
+  uint64_t captured_at_nanos_ = 0;
+  uint32_t revision_ = 0;
+  std::vector<ViewNode> nodes_;
+  std::vector<session::GuestWindow> windows_;
+  std::vector<std::array<int32_t, 4>> damage_;
+};
+
+// Mutable construction surface for ViewSnapshot. Once Build() is called the
+// resulting ViewSnapshot has no public mutators.
+class ViewSnapshotBuilder {
+ public:
+  ViewSnapshotBuilder() = default;
+  explicit ViewSnapshotBuilder(const ViewSnapshot& source)
+      : process_id(source.process_id()),
+        snapshot_id(source.snapshot_id()),
+        frame_token(source.frame_token()),
+        captured_at_nanos(source.captured_at_nanos()),
+        revision(source.revision()),
+        nodes(source.nodes()),
+        windows(source.windows()),
+        damage(source.damage()) {}
+
   uint32_t process_id = 0;
   uint64_t snapshot_id = 0;
   uint64_t frame_token = 0;
   uint64_t captured_at_nanos = 0;
   uint32_t revision = 0;
-  std::vector<ViewNode> nodes; // 先根展开序（父在子前）
+  std::vector<ViewNode> nodes;
   std::vector<session::GuestWindow> windows;
   std::vector<std::array<int32_t, 4>> damage;
+
+  ViewSnapshot Build() {
+    ViewSnapshot snapshot;
+    snapshot.process_id_ = process_id;
+    snapshot.snapshot_id_ = snapshot_id;
+    snapshot.frame_token_ = frame_token;
+    snapshot.captured_at_nanos_ = captured_at_nanos;
+    snapshot.revision_ = revision;
+    snapshot.nodes_ = std::move(nodes);
+    snapshot.windows_ = std::move(windows);
+    snapshot.damage_ = std::move(damage);
+    return snapshot;
+  }
 };
 
 // ---- 增量 patch ----
