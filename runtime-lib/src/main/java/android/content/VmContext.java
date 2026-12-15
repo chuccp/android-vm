@@ -1,6 +1,7 @@
 package android.content;
 
 import android.content.res.Resources;
+import android.content.res.XmlResourceParser;
 import android.graphics.Rect;
 import android.view.View;
 import android.view.WindowInsets;
@@ -95,6 +96,9 @@ public final class VmContext {
 
     /** 主题属性解析成 ARGB；失败返回 0。 */
     public static native int themeColorAttribute(Context context, int attr);
+
+    /** Opens a compiled resource XML file for guest framework loaders. */
+    public static native XmlResourceParser openXml(Resources resources, int resId);
 
     // ============ ② 宿主提供：native 绑定（宿主 display 密度） ============
 

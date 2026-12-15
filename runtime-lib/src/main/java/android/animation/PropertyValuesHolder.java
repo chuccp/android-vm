@@ -1,0 +1,138 @@
+package android.animation;
+
+import android.util.Property;
+
+/**
+ * Guest property-value animation description. Values are resolved against a
+ * target at start time and applied by ObjectAnimator through its fraction pump.
+ */
+public final class PropertyValuesHolder {
+    private static final int MODE_FLOAT = 0;
+    private static final int MODE_OBJECT = 1;
+    private static final int MODE_KEYFRAMES = 2;
+
+    private final String mPropertyName;
+    private final Property mProperty;
+    private final int mMode;
+    private final float[] mFloatValues;
+    private final Object[] mObjectValues;
+    private final Keyframe[] mKeyframes;
+    private final TypeEvaluator mEvaluator;
+    private Property mResolved;
+    private Object mLastValue;
+
+    private PropertyValuesHolder(String propertyName, Property property, int mode,
+                                 float[] floatValues, Object[] objectValues,
+                                 Keyframe[] keyframes, TypeEvaluator evaluator) {
+        mPropertyName = propertyName;
+        mProperty = property;
+        mMode = mode;
+        mFloatValues = floatValues;
+        mObjectValues = objectValues;
+        mKeyframes = keyframes;
+        mEvaluator = evaluator;
+    }
+
+    public static PropertyValuesHolder ofFloat(String propertyName, float... values) {
+        return new PropertyValuesHolder(propertyName, null, MODE_FLOAT, values,
+                null, null, null);
+    }
+
+    public static PropertyValuesHolder ofKeyframe(String propertyName,
+                                                  Keyframe... values) {
+        return new PropertyValuesHolder(propertyName, null, MODE_KEYFRAMES, null,
+                null, values, null);
+    }
+
+    public static PropertyValuesHolder ofObject(String propertyName,
+                                                TypeEvaluator evaluator,
+                                                Object... values) {
+        return new PropertyValuesHolder(propertyName, null, MODE_OBJECT, null,
+                values, null, evaluator);
+    }
+
+    static PropertyValuesHolder ofProperty(Property property, float... values) {
+        return new PropertyValuesHolder(null, property, MODE_FLOAT, values,
+                null, null, null);
+    }
+
+    static PropertyValuesHolder ofPropertyObject(Property property,
+                                                 TypeEvaluator evaluator,
+                                                 Object... values) {
+        return new PropertyValuesHolder(null, property, MODE_OBJECT, null,
+                values, null, evaluator);
+    }
+
+    public String getPropertyName() {
+        return mPropertyName;
+    }
+
+    void setup(Object target) {
+        if (mResolved != null) return;
+        mResolved = mProperty != null
+                ? mProperty
+                : Property.of(target.getClass(), Object.class, mPropertyName);
+    }
+
+    void apply(Object target, float fraction) {
+        if (target == null) return;
+        setup(target);
+        Object value = valueAt(fraction);
+        mLastValue = value;
+        if (value == null) return;
+        mResolved.set(target, value);
+    }
+
+    Object getLastValue() {
+        return mLastValue;
+    }
+
+    private Object valueAt(float fraction) {
+        if (mMode == MODE_FLOAT) {
+            if (mFloatValues == null || mFloatValues.length == 0) return null;
+            if (mFloatValues.length == 1) return Float.valueOf(mFloatValues[0]);
+            float scaled = clamp(fraction) * (mFloatValues.length - 1);
+            int index = (int) scaled;
+            if (index >= mFloatValues.length - 1) {
+                return Float.valueOf(mFloatValues[mFloatValues.length - 1]);
+            }
+            float local = scaled - index;
+            return Float.valueOf(mFloatValues[index]
+                    + (mFloatValues[index + 1] - mFloatValues[index]) * local);
+        }
+        if (mMode == MODE_KEYFRAMES) {
+            if (mKeyframes == null || mKeyframes.length == 0) return null;
+            if (mKeyframes.length == 1) return mKeyframes[0].getValue();
+            float f = clamp(fraction);
+            for (int i = 0; i < mKeyframes.length - 1; i++) {
+                Keyframe start = mKeyframes[i];
+                Keyframe end = mKeyframes[i + 1];
+                if (f <= end.getFraction()) {
+                    float span = Math.max(0.000001f,
+                            end.getFraction() - start.getFraction());
+                    float local = (f - start.getFraction()) / span;
+                    local = Math.max(0f, Math.min(1f, local));
+                    TimeInterpolator interpolator = start.getInterpolator();
+                    if (interpolator != null) local = interpolator.getInterpolation(local);
+                    return Float.valueOf(start.getFloatValue()
+                            + (end.getFloatValue() - start.getFloatValue()) * local);
+                }
+            }
+            return mKeyframes[mKeyframes.length - 1].getValue();
+        }
+        if (mObjectValues == null || mObjectValues.length == 0) return null;
+        if (mObjectValues.length == 1) return mObjectValues[0];
+        float scaled = clamp(fraction) * (mObjectValues.length - 1);
+        int index = (int) scaled;
+        if (index >= mObjectValues.length - 1) {
+            return mObjectValues[mObjectValues.length - 1];
+        }
+        if (mEvaluator == null) return mObjectValues[index];
+        return mEvaluator.evaluate(scaled - index, mObjectValues[index],
+                mObjectValues[index + 1]);
+    }
+
+    private static float clamp(float fraction) {
+        return fraction < 0f ? 0f : (fraction > 1f ? 1f : fraction);
+    }
+}

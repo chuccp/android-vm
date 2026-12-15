@@ -13,6 +13,7 @@
 #endif
 
 #include "core/framework_api/misc.h"
+#include "core/framework_api/resources.h"
 #include "core/framework_api/view.h"
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
@@ -153,7 +154,7 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
   }
   // ③ 逐方法桥接：转发到 Landroid/content/Context; 上同签名方法的 intrinsic。
   // 首个参数是 Context 实例，其余参数原样转给目标方法；目标未绑定即显式失败。
-  if (!method->param_types.empty()) {
+  if (!method->param_types.empty() && name != "openXml") {
     VObject* bridge_context =
         (n >= 1 && args[0].ref != nullptr)
             ? reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref))
@@ -211,6 +212,17 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
         std::u16string(text.begin(), text.end()));
     *ok = value.ref != nullptr;
     return value;
+  }
+  if (name == "openXml") {
+    if (n < 2 || args[0].ref == nullptr) {
+      state.ThrowNew("Ljava/lang/NullPointerException;",
+                     "VmContext.openXml resources == null");
+      *ok = false;
+      return Value{};
+    }
+    VObject* resources =
+        reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+    return ResOpenXmlParser(state, resources, args + 1, 1, ok);
   }
   if (name == "resolveDimension") {
     float px = 0.0f;
