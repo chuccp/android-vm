@@ -12,7 +12,9 @@ final class FileCleanable extends PhantomCleanable<FileDescriptor> {
     private static final JavaIOFileDescriptorAccess fdAccess =
             SharedSecrets.getJavaIOFileDescriptorAccess();
 
-    private static native void cleanupClose0(int fd, long handle) throws IOException;
+    private static void cleanupClose0(int fd, long handle) throws IOException {
+        VmFileIO.fileCleanableCleanupClose0(fd, handle);
+    }
 
     private final int fd;
 

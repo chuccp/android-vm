@@ -7,8 +7,8 @@
 #   2) 多 GuestTask 并发推进（动态线程数：8 线程各跑循环，互相观察推进）
 #   3) Object.wait/notify/notifyAll（含超时/中断/IllegalMonitorState/重入恢复）
 #   4) Unsafe.park/unpark（permit/parkNanos 超时/安全 no-op）
-#   5) VmAtomic/VmFence/VmMutex/VmCondVar/VmSharedMutex/VmTimerQueue/
-#      CarrierThreadHandle 的 Guest Java facade 与 native intrinsic
+#   5) VmFence/VmTimerQueue/CarrierThreadHandle 的 Guest Java facade 与
+#      native intrinsic
 # 普通 JDK/JUC 类由宿主反射加载，必须由 Android host integration 验证，
 # 不进入本 hostless harness。
 # fixture 编译口径：source/target 8（tests/thread_wait-src，类面 twtest/**），

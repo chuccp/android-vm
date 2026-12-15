@@ -379,7 +379,7 @@ void TlsResume() {
 }
 
 // ---------------------------------------------------------------------------
-// guest 薄壳 intrinsic（javax.net.ssl.BridgedTls，BindWellKnownNatives 绑定）
+// guest 薄壳 intrinsic（javax.net.ssl.VmTls，BindWellKnownNatives 绑定）
 // ---------------------------------------------------------------------------
 
 Value TlsNativeOpen(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {

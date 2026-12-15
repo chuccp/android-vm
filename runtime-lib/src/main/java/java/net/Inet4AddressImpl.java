@@ -2,11 +2,24 @@ package java.net;
 import java.io.IOException;
 
 class Inet4AddressImpl implements InetAddressImpl {
-    public native String getLocalHostName() throws UnknownHostException;
-    public native InetAddress[]
-        lookupAllHostAddr(String hostname) throws UnknownHostException;
-    public native String getHostByAddr(byte[] addr) throws UnknownHostException;
-    private native boolean isReachable0(byte[] addr, int timeout, byte[] ifaddr, int ttl) throws IOException;
+    public String getLocalHostName() throws UnknownHostException {
+        return VmInet4AddressImpl.getLocalHostName(this);
+    }
+
+    public InetAddress[] lookupAllHostAddr(String hostname)
+            throws UnknownHostException {
+        return VmInet4AddressImpl.lookupAllHostAddr(this, hostname);
+    }
+
+    public String getHostByAddr(byte[] addr) throws UnknownHostException {
+        return VmInet4AddressImpl.getHostByAddr(this, addr);
+    }
+
+    private boolean isReachable0(byte[] addr, int timeout, byte[] ifaddr, int ttl)
+            throws IOException {
+        return VmInet4AddressImpl.isReachable0(
+                this, addr, timeout, ifaddr, ttl);
+    }
 
     public synchronized InetAddress anyLocalAddress() {
         if (anyLocalAddress == null) {

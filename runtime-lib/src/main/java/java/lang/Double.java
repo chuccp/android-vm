@@ -27,7 +27,7 @@ public final class Double extends Number implements Comparable<Double> {
     public static final int BYTES = SIZE / Byte.SIZE;
 
     @SuppressWarnings("unchecked")
-    public static final Class<Double>   TYPE = (Class) Class.getPrimitiveClass("double");
+    public static final Class<Double>   TYPE = (Class) VmPrimitiveTypes.type('D');
 
     public static String toString(double d) {
         return FloatingDecimal.toJavaFormatString(d);

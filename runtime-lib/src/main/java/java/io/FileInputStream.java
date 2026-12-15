@@ -60,7 +60,9 @@ class FileInputStream extends InputStream
         fd.attach(this);
     }
 
-    private native void open0(String name) throws FileNotFoundException;
+    private void open0(String name) throws FileNotFoundException {
+        VmFileIO.fileInputStreamOpen0(this, name);
+    }
 
     private void open(String name) throws FileNotFoundException {
         open0(name);
@@ -70,9 +72,13 @@ class FileInputStream extends InputStream
         return read0();
     }
 
-    private native int read0() throws IOException;
+    private int read0() throws IOException {
+        return VmFileIO.fileInputStreamRead0(this);
+    }
 
-    private native int readBytes(byte b[], int off, int len) throws IOException;
+    private int readBytes(byte b[], int off, int len) throws IOException {
+        return VmFileIO.fileInputStreamReadBytes(this, b, off, len);
+    }
 
     public int read(byte b[]) throws IOException {
         return readBytes(b, 0, b.length);
@@ -86,13 +92,17 @@ class FileInputStream extends InputStream
         return skip0(n);
     }
 
-    private native long skip0(long n) throws IOException;
+    private long skip0(long n) throws IOException {
+        return VmFileIO.fileInputStreamSkip0(this, n);
+    }
 
     public int available() throws IOException {
         return available0();
     }
 
-    private native int available0() throws IOException;
+    private int available0() throws IOException {
+        return VmFileIO.fileInputStreamAvailable0(this);
+    }
 
     public void close() throws IOException {
         if (closed) {
@@ -147,7 +157,9 @@ class FileInputStream extends InputStream
         return fc;
     }
 
-    private static native void initIDs();
+    private static void initIDs() {
+        VmFileIO.fileInputStreamInitIDs();
+    }
 
     static {
         initIDs();

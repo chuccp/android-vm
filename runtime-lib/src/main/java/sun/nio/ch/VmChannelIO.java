@@ -8,9 +8,9 @@ import java.nio.ByteBuffer;
  * 通道/选择器 native 面（VM 实现：core/builtins_io.cc）。
  * 通道 = 宿主 fd（阻塞/非阻塞按 fd 标志）；选择器 = poll 就绪 + 自唤醒管道。
  */
-final class ChannelIO {
+final class VmChannelIO {
 
-    private ChannelIO() {
+    private VmChannelIO() {
     }
 
     static native int openStreamSocket() throws IOException;

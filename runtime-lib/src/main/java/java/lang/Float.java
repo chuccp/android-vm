@@ -26,7 +26,7 @@ public final class Float extends Number implements Comparable<Float> {
     public static final int BYTES = SIZE / Byte.SIZE;
 
     @SuppressWarnings("unchecked")
-    public static final Class<Float> TYPE = (Class) Class.getPrimitiveClass("float");
+    public static final Class<Float> TYPE = (Class) VmPrimitiveTypes.type('F');
 
     public static String toString(float f) {
         return FloatingDecimal.toJavaFormatString(f);

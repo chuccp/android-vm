@@ -518,5 +518,7 @@ class Inet6Address extends InetAddress {
         return sb.toString();
     }
 
-    private static native void init();
+    private static void init() {
+        VmInet6Address.init();
+    }
 }

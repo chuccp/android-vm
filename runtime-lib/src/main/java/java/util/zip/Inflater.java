@@ -132,16 +132,44 @@ public class Inflater {
         }
     }
 
-    private static native long init(boolean nowrap);
-    private static native int nativeInflate(
+    private static long init(boolean nowrap) {
+        return VmInflater.init(nowrap);
+    }
+
+    private static int nativeInflate(
             long handle, byte[] input, int inputOffset, int inputLength,
-            byte[] output, int outputOffset, int outputLength);
-    private static native void nativeSetDictionary(
-            long handle, byte[] dictionary, int offset, int length);
-    private static native int nativeRemaining(long handle);
-    private static native boolean nativeNeedsDictionary(long handle);
-    private static native boolean nativeFinished(long handle);
-    private static native int nativeAdler(long handle);
-    private static native void nativeReset(long handle);
-    private static native void nativeEnd(long handle);
+            byte[] output, int outputOffset, int outputLength) {
+        return VmInflater.nativeInflate(
+                handle, input, inputOffset, inputLength,
+                output, outputOffset, outputLength);
+    }
+
+    private static void nativeSetDictionary(
+            long handle, byte[] dictionary, int offset, int length) {
+        VmInflater.nativeSetDictionary(handle, dictionary, offset, length);
+    }
+
+    private static int nativeRemaining(long handle) {
+        return VmInflater.nativeRemaining(handle);
+    }
+
+    private static boolean nativeNeedsDictionary(long handle) {
+        return VmInflater.nativeNeedsDictionary(handle);
+    }
+
+    private static boolean nativeFinished(long handle) {
+        return VmInflater.nativeFinished(handle);
+    }
+
+    private static int nativeAdler(long handle) {
+        return VmInflater.nativeAdler(handle);
+    }
+
+    private static void nativeReset(long handle) {
+        VmInflater.nativeReset(handle);
+    }
+
+    private static void nativeEnd(long handle) {
+        VmInflater.nativeEnd(handle);
+    }
 }

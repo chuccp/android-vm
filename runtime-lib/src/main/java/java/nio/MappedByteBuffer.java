@@ -90,9 +90,17 @@ public abstract class MappedByteBuffer
         return this;
     }
 
-    private native boolean isLoaded0(long address, long length, int pageCount);
-    private native void load0(long address, long length);
-    private native void force0(FileDescriptor fd, long address, long length);
+    private boolean isLoaded0(long address, long length, int pageCount) {
+        return VmMappedByteBuffer.isLoaded0(this, address, length, pageCount);
+    }
+
+    private void load0(long address, long length) {
+        VmMappedByteBuffer.load0(this, address, length);
+    }
+
+    private void force0(FileDescriptor fd, long address, long length) {
+        VmMappedByteBuffer.force0(this, fd, address, length);
+    }
 
     // position/limit/mark/reset/clear/flip/rewind 不做协变返回覆写（Android
     // API 形态即继承 Buffer 返回型；调用点描述符为 (I)Ljava/nio/Buffer; 等基类

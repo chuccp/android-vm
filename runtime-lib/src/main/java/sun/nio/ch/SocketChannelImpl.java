@@ -31,7 +31,7 @@ public final class SocketChannelImpl extends SocketChannel {
 
     SocketChannelImpl(SelectorProvider provider) throws IOException {
         super(provider);
-        fd = ChannelIO.openStreamSocket();
+        fd = VmChannelIO.openStreamSocket();
     }
 
     /** 选择器就绪判定用（package 内）。 */
@@ -42,7 +42,7 @@ public final class SocketChannelImpl extends SocketChannel {
     /** 接受连接后的 fd 接管（ctor 已开临时 fd；ServerSocketChannelImpl.accept 用）。 */
     void adoptAcceptedFd(int acceptedFd) {
         if (fd >= 0) {
-            ChannelIO.closeFd(fd);
+            VmChannelIO.closeFd(fd);
         }
         fd = acceptedFd;
         connected = true;
@@ -55,14 +55,14 @@ public final class SocketChannelImpl extends SocketChannel {
         int h = fd;
         fd = -1;
         if (h >= 0) {
-            ChannelIO.closeFd(h);
+            VmChannelIO.closeFd(h);
         }
     }
 
     @Override
     protected void implConfigureBlocking(boolean block) throws IOException {
         if (fd >= 0) {
-            ChannelIO.setBlocking(fd, block);
+            VmChannelIO.setBlocking(fd, block);
         }
     }
 
@@ -73,7 +73,7 @@ public final class SocketChannelImpl extends SocketChannel {
             if (!(local instanceof InetSocketAddress)) {
                 throw new UnsupportedOperationException("unsupported address type");
             }
-            ChannelIO.bind(fd, (InetSocketAddress) local);
+            VmChannelIO.bind(fd, (InetSocketAddress) local);
         }
         return this;
     }
@@ -85,15 +85,15 @@ public final class SocketChannelImpl extends SocketChannel {
         int intValue = (value instanceof Number) ? ((Number) value).intValue()
                                                  : (Boolean.TRUE.equals(value) ? 1 : 0);
         if (name == StandardSocketOptions.TCP_NODELAY) {
-            ChannelIO.setSockOpt(fd, intValue == 0 ? 0 : 1, 0);
+            VmChannelIO.setSockOpt(fd, intValue == 0 ? 0 : 1, 0);
         } else if (name == StandardSocketOptions.SO_KEEPALIVE) {
-            ChannelIO.setSockOpt(fd, intValue == 0 ? 0 : 1, 1);
+            VmChannelIO.setSockOpt(fd, intValue == 0 ? 0 : 1, 1);
         } else if (name == StandardSocketOptions.SO_REUSEADDR) {
-            ChannelIO.setSockOpt(fd, intValue == 0 ? 0 : 1, 2);
+            VmChannelIO.setSockOpt(fd, intValue == 0 ? 0 : 1, 2);
         } else if (name == StandardSocketOptions.SO_RCVBUF) {
-            ChannelIO.setSockOpt(fd, intValue, 3);
+            VmChannelIO.setSockOpt(fd, intValue, 3);
         } else if (name == StandardSocketOptions.SO_SNDBUF) {
-            ChannelIO.setSockOpt(fd, intValue, 4);
+            VmChannelIO.setSockOpt(fd, intValue, 4);
         }
         return this;
     }
@@ -138,7 +138,7 @@ public final class SocketChannelImpl extends SocketChannel {
         if (connectionPending) {
             throw new ConnectionPendingException();
         }
-        int rc = ChannelIO.connect(fd, (InetSocketAddress) remote);
+        int rc = VmChannelIO.connect(fd, (InetSocketAddress) remote);
         if (rc == 1) {
             connected = true;
             return true;
@@ -156,7 +156,7 @@ public final class SocketChannelImpl extends SocketChannel {
         if (!connectionPending) {
             throw new NoConnectionPendingException();
         }
-        int rc = ChannelIO.finishConnect(fd);
+        int rc = VmChannelIO.finishConnect(fd);
         if (rc == 1) {
             connected = true;
             connectionPending = false;
@@ -168,13 +168,13 @@ public final class SocketChannelImpl extends SocketChannel {
     @Override
     public SocketAddress getRemoteAddress() throws IOException {
         ensureOpen();
-        return ChannelIO.remoteAddress(fd);
+        return VmChannelIO.remoteAddress(fd);
     }
 
     @Override
     public SocketAddress getLocalAddress() throws IOException {
         ensureOpen();
-        return ChannelIO.localAddress(fd);
+        return VmChannelIO.localAddress(fd);
     }
 
     @Override
@@ -189,9 +189,9 @@ public final class SocketChannelImpl extends SocketChannel {
             }
             int n;
             if (dst.hasArray()) {
-                n = ChannelIO.readHeap(fd, dst.array(), dst.arrayOffset() + position, length);
+                n = VmChannelIO.readHeap(fd, dst.array(), dst.arrayOffset() + position, length);
             } else {
-                n = ChannelIO.readDirect(fd, dst, position, length);
+                n = VmChannelIO.readDirect(fd, dst, position, length);
             }
             if (n > 0) {
                 dst.position(position + n);
@@ -231,9 +231,9 @@ public final class SocketChannelImpl extends SocketChannel {
             }
             int n;
             if (src.hasArray()) {
-                n = ChannelIO.writeHeap(fd, src.array(), src.arrayOffset() + position, length);
+                n = VmChannelIO.writeHeap(fd, src.array(), src.arrayOffset() + position, length);
             } else {
-                n = ChannelIO.writeDirect(fd, src, position, length);
+                n = VmChannelIO.writeDirect(fd, src, position, length);
             }
             if (n > 0) {
                 src.position(position + n);
@@ -258,14 +258,14 @@ public final class SocketChannelImpl extends SocketChannel {
     @Override
     public SocketChannel shutdownInput() throws IOException {
         ensureOpen();
-        ChannelIO.shutdownInput(fd);
+        VmChannelIO.shutdownInput(fd);
         return this;
     }
 
     @Override
     public SocketChannel shutdownOutput() throws IOException {
         ensureOpen();
-        ChannelIO.shutdownOutput(fd);
+        VmChannelIO.shutdownOutput(fd);
         return this;
     }
 
@@ -333,7 +333,7 @@ public final class SocketChannelImpl extends SocketChannel {
         @Override
         public void setTcpNoDelay(boolean on) throws SocketException {
             tcpNoDelay = on;
-            ChannelIO.setSockOpt(channel.fd(), on ? 1 : 0, 0);
+            VmChannelIO.setSockOpt(channel.fd(), on ? 1 : 0, 0);
         }
 
         @Override
@@ -344,7 +344,7 @@ public final class SocketChannelImpl extends SocketChannel {
         @Override
         public void setKeepAlive(boolean on) throws SocketException {
             keepAlive = on;
-            ChannelIO.setSockOpt(channel.fd(), on ? 1 : 0, 1);
+            VmChannelIO.setSockOpt(channel.fd(), on ? 1 : 0, 1);
         }
 
         @Override
@@ -364,17 +364,17 @@ public final class SocketChannelImpl extends SocketChannel {
 
         @Override
         public void setReceiveBufferSize(int size) {
-            ChannelIO.setSockOpt(channel.fd(), size, 3);
+            VmChannelIO.setSockOpt(channel.fd(), size, 3);
         }
 
         @Override
         public void setSendBufferSize(int size) {
-            ChannelIO.setSockOpt(channel.fd(), size, 4);
+            VmChannelIO.setSockOpt(channel.fd(), size, 4);
         }
 
         @Override
         public void setReuseAddress(boolean on) throws SocketException {
-            ChannelIO.setSockOpt(channel.fd(), on ? 1 : 0, 2);
+            VmChannelIO.setSockOpt(channel.fd(), on ? 1 : 0, 2);
         }
 
         @Override

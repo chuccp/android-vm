@@ -31,7 +31,7 @@ public final class PollSelectorImpl extends AbstractSelector {
 
     private int wakeupFd() throws IOException {
         if (wakePipe == null) {
-            wakePipe = ChannelIO.newWakeupPipe();
+            wakePipe = VmChannelIO.newWakeupPipe();
         }
         return wakePipe[0];
     }
@@ -89,7 +89,7 @@ public final class PollSelectorImpl extends AbstractSelector {
             }
             ops[i] = k.interestOps();
         }
-        ChannelIO.select(fds, ops, wakeupFd(), nativeTimeoutMs);
+        VmChannelIO.select(fds, ops, wakeupFd(), nativeTimeoutMs);
         int ready = 0;
         for (int i = 0; i < count; i++) {
             SelectionKey k = snapshot.get(i);
@@ -130,9 +130,9 @@ public final class PollSelectorImpl extends AbstractSelector {
     public Selector wakeup() {
         try {
             if (wakePipe == null) {
-                wakePipe = ChannelIO.newWakeupPipe();
+                wakePipe = VmChannelIO.newWakeupPipe();
             }
-            ChannelIO.wakeupSignal(wakePipe[1]);
+            VmChannelIO.wakeupSignal(wakePipe[1]);
         } catch (IOException ignored) {
             // 唤醒失败退化为下一次超时
         }

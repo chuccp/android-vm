@@ -11,8 +11,8 @@ package javax.net.ssl;
  * open 返回文本元数据（首行 {@code handle=<id>}，其余 key=value）：
  * protocol/cipher/subject/issuer/san=type|value/spki=alg|hex/addr=ip。
  */
-final class BridgedTls {
-    private BridgedTls() {
+final class VmTls {
+    private VmTls() {
     }
 
     /** 建立宿主 TLS 连接；返回元数据串（connectTimeoutMs &lt;= 0 = 宿主默认）。 */

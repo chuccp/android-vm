@@ -69,11 +69,7 @@ if [[ -n "${JAVAC:-}" ]]; then
   "$JAVAC" -encoding UTF-8 --release 17 \
     --patch-module java.base=runtime-lib/src/main/java \
     -d "$OUT_REL/java" \
-    runtime-lib/src/main/java/java/lang/VmAtomic.java \
     runtime-lib/src/main/java/java/lang/VmFence.java \
-    runtime-lib/src/main/java/java/lang/VmMutex.java \
-    runtime-lib/src/main/java/java/lang/VmCondVar.java \
-    runtime-lib/src/main/java/java/lang/VmSharedMutex.java \
     runtime-lib/src/main/java/java/lang/VmTimerQueue.java \
     runtime-lib/src/main/java/java/lang/CarrierThreadHandle.java \
     runtime-lib/src/main/java/java/lang/VmThread.java \

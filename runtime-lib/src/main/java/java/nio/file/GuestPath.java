@@ -254,5 +254,7 @@ final class GuestPath implements Path {
         return path;
     }
 
-    private static native URI nativeToUri(String path);
+    private static URI nativeToUri(String path) {
+        return VmGuestPath.nativeToUri(path);
+    }
 }

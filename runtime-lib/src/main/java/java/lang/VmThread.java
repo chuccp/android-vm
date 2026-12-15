@@ -37,8 +37,6 @@ public final class VmThread {
 
     static native void onSpinWait();
 
-    static native boolean holdsLock(Object object);
-
     static native int getState(Thread thread, boolean started);
 
     static native StackTraceElement[] getStackTrace(Thread thread);

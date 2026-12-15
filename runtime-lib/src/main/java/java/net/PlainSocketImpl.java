@@ -85,30 +85,54 @@ class PlainSocketImpl extends AbstractPlainSocketImpl
         }
     }
 
-    native void socketCreate(boolean isServer) throws IOException;
+    void socketCreate(boolean isServer) throws IOException {
+        VmPlainSocketImpl.socketCreate(this, isServer);
+    }
 
-    native void socketConnect(InetAddress address, int port, int timeout)
-        throws IOException;
+    void socketConnect(InetAddress address, int port, int timeout)
+        throws IOException {
+        VmPlainSocketImpl.socketConnect(this, address, port, timeout);
+    }
 
-    native void socketBind(InetAddress address, int port)
-        throws IOException;
+    void socketBind(InetAddress address, int port)
+        throws IOException {
+        VmPlainSocketImpl.socketBind(this, address, port);
+    }
 
-    native void socketListen(int count) throws IOException;
+    void socketListen(int count) throws IOException {
+        VmPlainSocketImpl.socketListen(this, count);
+    }
 
-    native void socketAccept(SocketImpl s) throws IOException;
+    void socketAccept(SocketImpl s) throws IOException {
+        VmPlainSocketImpl.socketAccept(this, s);
+    }
 
-    native int socketAvailable() throws IOException;
+    int socketAvailable() throws IOException {
+        return VmPlainSocketImpl.socketAvailable(this);
+    }
 
-    native void socketClose0(boolean useDeferredClose) throws IOException;
+    void socketClose0(boolean useDeferredClose) throws IOException {
+        VmPlainSocketImpl.socketClose0(this, useDeferredClose);
+    }
 
-    native void socketShutdown(int howto) throws IOException;
+    void socketShutdown(int howto) throws IOException {
+        VmPlainSocketImpl.socketShutdown(this, howto);
+    }
 
-    static native void initProto();
+    static void initProto() {
+        VmPlainSocketImpl.initProto();
+    }
 
-    native void socketSetOption0(int cmd, boolean on, Object value)
-        throws SocketException;
+    void socketSetOption0(int cmd, boolean on, Object value)
+        throws SocketException {
+        VmPlainSocketImpl.socketSetOption0(this, cmd, on, value);
+    }
 
-    native int socketGetOption(int opt, Object iaContainerObj) throws SocketException;
+    int socketGetOption(int opt, Object iaContainerObj) throws SocketException {
+        return VmPlainSocketImpl.socketGetOption(this, opt, iaContainerObj);
+    }
 
-    native void socketSendUrgentData(int data) throws IOException;
+    void socketSendUrgentData(int data) throws IOException {
+        VmPlainSocketImpl.socketSendUrgentData(this, data);
+    }
 }

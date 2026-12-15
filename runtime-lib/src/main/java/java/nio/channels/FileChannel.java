@@ -229,6 +229,8 @@ public class FileChannel implements SeekableByteChannel {
         if (!open) throw new IOException("Channel closed");
     }
 
-    private static native MappedByteBuffer nativeMap(
-            String path, boolean writable, long position, long size);
+    private static MappedByteBuffer nativeMap(
+            String path, boolean writable, long position, long size) {
+        return VmFileChannel.nativeMap(path, writable, position, size);
+    }
 }

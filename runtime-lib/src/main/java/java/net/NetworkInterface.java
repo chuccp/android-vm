@@ -203,17 +203,25 @@ public final class NetworkInterface {
                 false);
     }
 
-    private static native NetworkInterface[] getAll()
-        throws SocketException;
+    private static NetworkInterface[] getAll()
+        throws SocketException {
+        return VmNetworkInterface.getAll();
+    }
 
-    private static native NetworkInterface getByName0(String name)
-        throws SocketException;
+    private static NetworkInterface getByName0(String name)
+        throws SocketException {
+        return VmNetworkInterface.getByName0(name);
+    }
 
-    private static native NetworkInterface getByIndex0(int index)
-        throws SocketException;
+    private static NetworkInterface getByIndex0(int index)
+        throws SocketException {
+        return VmNetworkInterface.getByIndex0(index);
+    }
 
-    private static native NetworkInterface getByInetAddress0(InetAddress addr)
-        throws SocketException;
+    private static NetworkInterface getByInetAddress0(InetAddress addr)
+        throws SocketException {
+        return VmNetworkInterface.getByInetAddress0(addr);
+    }
 
     public boolean isUp() throws SocketException {
         return isUp0(name, index);
@@ -259,12 +267,31 @@ public final class NetworkInterface {
         return virtual;
     }
 
-    private static native boolean isUp0(String name, int ind) throws SocketException;
-    private static native boolean isLoopback0(String name, int ind) throws SocketException;
-    private static native boolean supportsMulticast0(String name, int ind) throws SocketException;
-    private static native boolean isP2P0(String name, int ind) throws SocketException;
-    private static native byte[] getMacAddr0(byte[] inAddr, String name, int ind) throws SocketException;
-    private static native int getMTU0(String name, int ind) throws SocketException;
+    private static boolean isUp0(String name, int ind) throws SocketException {
+        return VmNetworkInterface.isUp0(name, ind);
+    }
+
+    private static boolean isLoopback0(String name, int ind) throws SocketException {
+        return VmNetworkInterface.isLoopback0(name, ind);
+    }
+
+    private static boolean supportsMulticast0(String name, int ind)
+            throws SocketException {
+        return VmNetworkInterface.supportsMulticast0(name, ind);
+    }
+
+    private static boolean isP2P0(String name, int ind) throws SocketException {
+        return VmNetworkInterface.isP2P0(name, ind);
+    }
+
+    private static byte[] getMacAddr0(byte[] inAddr, String name, int ind)
+            throws SocketException {
+        return VmNetworkInterface.getMacAddr0(inAddr, name, ind);
+    }
+
+    private static int getMTU0(String name, int ind) throws SocketException {
+        return VmNetworkInterface.getMTU0(name, ind);
+    }
 
     public boolean equals(Object obj) {
         if (!(obj instanceof NetworkInterface)) {
@@ -322,7 +349,9 @@ public final class NetworkInterface {
         return result;
     }
 
-    private static native void init();
+    private static void init() {
+        VmNetworkInterface.init();
+    }
 
     static NetworkInterface getDefault() {
         return defaultInterface;

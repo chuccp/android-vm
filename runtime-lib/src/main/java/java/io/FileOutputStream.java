@@ -78,22 +78,28 @@ class FileOutputStream extends OutputStream
         fd.attach(this);
     }
 
-    private native void open0(String name, boolean append)
-        throws FileNotFoundException;
+    private void open0(String name, boolean append)
+        throws FileNotFoundException {
+        VmFileIO.fileOutputStreamOpen0(this, name, append);
+    }
 
     private void open(String name, boolean append)
         throws FileNotFoundException {
         open0(name, append);
     }
 
-    private native void write(int b, boolean append) throws IOException;
+    private void write(int b, boolean append) throws IOException {
+        VmFileIO.fileOutputStreamWrite(this, b, append);
+    }
 
     public void write(int b) throws IOException {
         write(b, fdAccess.getAppend(fd));
     }
 
-    private native void writeBytes(byte b[], int off, int len, boolean append)
-        throws IOException;
+    private void writeBytes(byte b[], int off, int len, boolean append)
+        throws IOException {
+        VmFileIO.fileOutputStreamWriteBytes(this, b, off, len, append);
+    }
 
     public void write(byte b[]) throws IOException {
         writeBytes(b, 0, b.length, fdAccess.getAppend(fd));
@@ -160,7 +166,9 @@ class FileOutputStream extends OutputStream
     protected void finalize() throws IOException {
     }
 
-    private static native void initIDs();
+    private static void initIDs() {
+        VmFileIO.fileOutputStreamInitIDs();
+    }
 
     static {
         initIDs();

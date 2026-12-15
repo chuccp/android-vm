@@ -15,7 +15,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * guest SSLSocket 薄壳：字节流与生命周期经 {@link BridgedTls} 桥到宿主真 TLS
+ * guest SSLSocket 薄壳：字节流与生命周期经 {@link VmTls} 桥到宿主真 TLS
  * 栈。createSocket(Socket s, host, port, autoClose) 的原始 guest socket 不复用
  * 于 TLS 字节流（宿主对目标 host:port 新建 TLS 连接，DNS/SNI/证书校验全部宿主
  * 完成），但**必须保持打开**直到本 socket 关闭：OkHttp 的
@@ -85,7 +85,7 @@ final class BridgedSSLSocket extends SSLSocket {
         if (closed) throw new SocketException("Socket is closed");
         if (connected) throw new SocketException("already connected");
         String target = host == null ? "localhost" : host;
-        String metadata = BridgedTls.open(target, port, connectTimeoutMs);
+        String metadata = VmTls.open(target, port, connectTimeoutMs);
         parseMetadata(metadata, target, port);
         this.connected = true;
     }
@@ -264,7 +264,7 @@ final class BridgedSSLSocket extends SSLSocket {
         if (current != 0) {
             // 宿主 close 失败不改变 guest 已关闭语义（句柄已释放）。
             try {
-                BridgedTls.close(current);
+                VmTls.close(current);
             } catch (Throwable ignored) {
             }
         }
@@ -295,7 +295,7 @@ final class BridgedSSLSocket extends SSLSocket {
             if (inputShutdown) return null;
             long current = handle;
             if (current == 0) return null;
-            return BridgedTls.read(current, soTimeoutMs, len);
+            return VmTls.read(current, soTimeoutMs, len);
         }
 
         @Override
@@ -325,7 +325,7 @@ final class BridgedSSLSocket extends SSLSocket {
             ensureOpen();
             long current = handle;
             if (current == 0) throw new SocketException("Socket is closed");
-            BridgedTls.write(current, b, off, len);
+            VmTls.write(current, b, off, len);
         }
 
         @Override

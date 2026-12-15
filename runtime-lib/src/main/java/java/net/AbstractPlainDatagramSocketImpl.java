@@ -301,5 +301,7 @@ abstract class AbstractPlainDatagramSocketImpl extends DatagramSocketImpl
     }
 
     abstract int dataAvailable();
-    private static native boolean isReusePortAvailable0();
+    private static boolean isReusePortAvailable0() {
+        return VmAbstractPlainDatagramSocketImpl.isReusePortAvailable0();
+    }
 }

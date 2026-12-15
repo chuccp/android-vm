@@ -1,14 +1,13 @@
 package java.util.concurrent.atomic;
 
-import java.lang.invoke.VarHandle;
+import java.io.Serializable;
+import java.lang.VmFence;
 import java.util.function.IntBinaryOperator;
 import java.util.function.IntUnaryOperator;
 
-public class AtomicInteger extends Number implements java.io.Serializable {
+/** Integer value with VM-owned atomic semantics. */
+public class AtomicInteger extends Number implements Serializable {
     private static final long serialVersionUID = 6214790243416807050L;
-
-    private static final jdk.internal.misc.Unsafe U = jdk.internal.misc.Unsafe.getUnsafe();
-    private static final long VALUE = U.objectFieldOffset(AtomicInteger.class, "value");
 
     private volatile int value;
 
@@ -28,162 +27,183 @@ public class AtomicInteger extends Number implements java.io.Serializable {
     }
 
     public final void lazySet(int newValue) {
-        U.putIntRelease(this, VALUE, newValue);
+        setRelease(newValue);
     }
 
     public final int getAndSet(int newValue) {
-        return U.getAndSetInt(this, VALUE, newValue);
+        synchronized (this) {
+            int previous = value;
+            value = newValue;
+            return previous;
+        }
     }
 
     public final boolean compareAndSet(int expectedValue, int newValue) {
-        return U.compareAndSetInt(this, VALUE, expectedValue, newValue);
+        synchronized (this) {
+            if (value != expectedValue) return false;
+            value = newValue;
+            return true;
+        }
     }
 
-    @Deprecated(since="9")
     public final boolean weakCompareAndSet(int expectedValue, int newValue) {
-        return U.weakCompareAndSetIntPlain(this, VALUE, expectedValue, newValue);
+        return compareAndSet(expectedValue, newValue);
     }
 
     public final boolean weakCompareAndSetPlain(int expectedValue, int newValue) {
-        return U.weakCompareAndSetIntPlain(this, VALUE, expectedValue, newValue);
+        return compareAndSet(expectedValue, newValue);
+    }
+
+    public final boolean weakCompareAndSetAcquire(int expectedValue, int newValue) {
+        return compareAndSet(expectedValue, newValue);
+    }
+
+    public final boolean weakCompareAndSetRelease(int expectedValue, int newValue) {
+        return compareAndSet(expectedValue, newValue);
+    }
+
+    public final boolean weakCompareAndSetVolatile(int expectedValue, int newValue) {
+        return compareAndSet(expectedValue, newValue);
+    }
+
+    public final int compareAndExchange(int expectedValue, int newValue) {
+        while (true) {
+            int current = get();
+            if (current != expectedValue) return current;
+            if (compareAndSet(current, newValue)) return expectedValue;
+        }
+    }
+
+    public final int compareAndExchangeAcquire(int expectedValue, int newValue) {
+        return compareAndExchange(expectedValue, newValue);
+    }
+
+    public final int compareAndExchangeRelease(int expectedValue, int newValue) {
+        return compareAndExchange(expectedValue, newValue);
+    }
+
+    public final int getPlain() {
+        return value;
+    }
+
+    public final void setPlain(int newValue) {
+        value = newValue;
+    }
+
+    public final int getOpaque() {
+        return value;
+    }
+
+    public final void setOpaque(int newValue) {
+        value = newValue;
+    }
+
+    public final int getAcquire() {
+        int current = value;
+        VmFence.acquire();
+        return current;
+    }
+
+    public final void setRelease(int newValue) {
+        value = newValue;
+        VmFence.release();
     }
 
     public final int getAndIncrement() {
-        return U.getAndAddInt(this, VALUE, 1);
+        return getAndAdd(1);
     }
 
     public final int getAndDecrement() {
-        return U.getAndAddInt(this, VALUE, -1);
+        return getAndAdd(-1);
     }
 
     public final int getAndAdd(int delta) {
-        return U.getAndAddInt(this, VALUE, delta);
+        while (true) {
+            int previous = get();
+            if (compareAndSet(previous, previous + delta)) return previous;
+        }
     }
 
     public final int incrementAndGet() {
-        return U.getAndAddInt(this, VALUE, 1) + 1;
+        return addAndGet(1);
     }
 
     public final int decrementAndGet() {
-        return U.getAndAddInt(this, VALUE, -1) - 1;
+        return addAndGet(-1);
     }
 
     public final int addAndGet(int delta) {
-        return U.getAndAddInt(this, VALUE, delta) + delta;
+        while (true) {
+            int previous = get();
+            int next = previous + delta;
+            if (compareAndSet(previous, next)) return next;
+        }
     }
 
     public final int getAndUpdate(IntUnaryOperator updateFunction) {
-        int prev = get(), next = 0;
-        for (boolean haveNext = false;;) {
-            if (!haveNext)
-                next = updateFunction.applyAsInt(prev);
-            if (weakCompareAndSetVolatile(prev, next))
-                return prev;
-            haveNext = (prev == (prev = get()));
-        }
+        int previous;
+        int next;
+        do {
+            previous = get();
+            next = updateFunction.applyAsInt(previous);
+        } while (!compareAndSet(previous, next));
+        return previous;
     }
 
     public final int updateAndGet(IntUnaryOperator updateFunction) {
-        int prev = get(), next = 0;
-        for (boolean haveNext = false;;) {
-            if (!haveNext)
-                next = updateFunction.applyAsInt(prev);
-            if (weakCompareAndSetVolatile(prev, next))
-                return next;
-            haveNext = (prev == (prev = get()));
-        }
+        int previous;
+        int next;
+        do {
+            previous = get();
+            next = updateFunction.applyAsInt(previous);
+        } while (!compareAndSet(previous, next));
+        return next;
     }
 
-    public final int getAndAccumulate(int x,
-                                      IntBinaryOperator accumulatorFunction) {
-        int prev = get(), next = 0;
-        for (boolean haveNext = false;;) {
-            if (!haveNext)
-                next = accumulatorFunction.applyAsInt(prev, x);
-            if (weakCompareAndSetVolatile(prev, next))
-                return prev;
-            haveNext = (prev == (prev = get()));
-        }
+    public final int getAndAccumulate(
+            int update, IntBinaryOperator accumulatorFunction) {
+        int previous;
+        int next;
+        do {
+            previous = get();
+            next = accumulatorFunction.applyAsInt(previous, update);
+        } while (!compareAndSet(previous, next));
+        return previous;
     }
 
-    public final int accumulateAndGet(int x,
-                                      IntBinaryOperator accumulatorFunction) {
-        int prev = get(), next = 0;
-        for (boolean haveNext = false;;) {
-            if (!haveNext)
-                next = accumulatorFunction.applyAsInt(prev, x);
-            if (weakCompareAndSetVolatile(prev, next))
-                return next;
-            haveNext = (prev == (prev = get()));
-        }
+    public final int accumulateAndGet(
+            int update, IntBinaryOperator accumulatorFunction) {
+        int previous;
+        int next;
+        do {
+            previous = get();
+            next = accumulatorFunction.applyAsInt(previous, update);
+        } while (!compareAndSet(previous, next));
+        return next;
     }
 
-    public String toString() {
-        return Integer.toString(get());
-    }
-
+    @Override
     public int intValue() {
         return get();
     }
 
+    @Override
     public long longValue() {
-        return (long)get();
+        return get();
     }
 
+    @Override
     public float floatValue() {
-        return (float)get();
+        return get();
     }
 
+    @Override
     public double doubleValue() {
-        return (double)get();
+        return get();
     }
 
-    public final int getPlain() {
-        return U.getInt(this, VALUE);
+    @Override
+    public String toString() {
+        return Integer.toString(get());
     }
-
-    public final void setPlain(int newValue) {
-        U.putInt(this, VALUE, newValue);
-    }
-
-    public final int getOpaque() {
-        return U.getIntOpaque(this, VALUE);
-    }
-
-    public final void setOpaque(int newValue) {
-        U.putIntOpaque(this, VALUE, newValue);
-    }
-
-    public final int getAcquire() {
-        return U.getIntAcquire(this, VALUE);
-    }
-
-    public final void setRelease(int newValue) {
-        U.putIntRelease(this, VALUE, newValue);
-    }
-
-    public final int compareAndExchange(int expectedValue, int newValue) {
-        return U.compareAndExchangeInt(this, VALUE, expectedValue, newValue);
-    }
-
-    public final int compareAndExchangeAcquire(int expectedValue, int newValue) {
-        return U.compareAndExchangeIntAcquire(this, VALUE, expectedValue, newValue);
-    }
-
-    public final int compareAndExchangeRelease(int expectedValue, int newValue) {
-        return U.compareAndExchangeIntRelease(this, VALUE, expectedValue, newValue);
-    }
-
-    public final boolean weakCompareAndSetVolatile(int expectedValue, int newValue) {
-        return U.weakCompareAndSetInt(this, VALUE, expectedValue, newValue);
-    }
-
-    public final boolean weakCompareAndSetAcquire(int expectedValue, int newValue) {
-        return U.weakCompareAndSetIntAcquire(this, VALUE, expectedValue, newValue);
-    }
-
-    public final boolean weakCompareAndSetRelease(int expectedValue, int newValue) {
-        return U.weakCompareAndSetIntRelease(this, VALUE, expectedValue, newValue);
-    }
-
 }

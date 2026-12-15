@@ -6,16 +6,25 @@ import static java.net.InetAddress.PREFER_SYSTEM_VALUE;
 
 class Inet6AddressImpl implements InetAddressImpl {
 
-    public native String getLocalHostName() throws UnknownHostException;
+    public String getLocalHostName() throws UnknownHostException {
+        return VmInet6AddressImpl.getLocalHostName(this);
+    }
 
-    public native InetAddress[] lookupAllHostAddr(String hostname)
-        throws UnknownHostException;
+    public InetAddress[] lookupAllHostAddr(String hostname)
+        throws UnknownHostException {
+        return VmInet6AddressImpl.lookupAllHostAddr(this, hostname);
+    }
 
-    public native String getHostByAddr(byte[] addr) throws UnknownHostException;
+    public String getHostByAddr(byte[] addr) throws UnknownHostException {
+        return VmInet6AddressImpl.getHostByAddr(this, addr);
+    }
 
-    private native boolean isReachable0(byte[] addr, int scope, int timeout,
-                                        byte[] inf, int ttl, int if_scope)
-        throws IOException;
+    private boolean isReachable0(byte[] addr, int scope, int timeout,
+                                 byte[] inf, int ttl, int if_scope)
+        throws IOException {
+        return VmInet6AddressImpl.isReachable0(
+                this, addr, scope, timeout, inf, ttl, if_scope);
+    }
 
     public boolean isReachable(InetAddress addr, int timeout,
                                NetworkInterface netif, int ttl)

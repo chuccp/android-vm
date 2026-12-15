@@ -11,7 +11,7 @@ public final class Boolean implements java.io.Serializable,
     public static final Boolean FALSE = new Boolean(false);
 
     @SuppressWarnings("unchecked")
-    public static final Class<Boolean> TYPE = (Class) Class.getPrimitiveClass("boolean");
+    public static final Class<Boolean> TYPE = (Class) VmPrimitiveTypes.type('Z');
 
     private final boolean value;
 

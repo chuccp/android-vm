@@ -273,16 +273,36 @@ public class RandomAccessFile implements Closeable {
         closed = true;
     }
 
-    private static native boolean nativePrepare(String path, boolean writable);
-    private static native FileDescriptor nativeGetFD(String path, boolean writable);
-    private static native void nativeSeekFd(FileDescriptor fd, long position)
-            throws IOException;
-    private static native long nativeSize(String path);
-    private static native int nativeReadAt(
+    private static boolean nativePrepare(String path, boolean writable) {
+        return VmFileIO.randomAccessPrepare(path, writable);
+    }
+
+    private static FileDescriptor nativeGetFD(String path, boolean writable) {
+        return VmFileIO.randomAccessGetFD(path, writable);
+    }
+
+    private static void nativeSeekFd(FileDescriptor fd, long position)
+            throws IOException {
+        VmFileIO.randomAccessSeekFd(fd, position);
+    }
+
+    private static long nativeSize(String path) {
+        return VmFileIO.randomAccessSize(path);
+    }
+
+    private static int nativeReadAt(
             String path, long position, byte[] target,
-            int offset, int length);
-    private static native int nativeWriteAt(
+            int offset, int length) {
+        return VmFileIO.randomAccessReadAt(path, position, target, offset, length);
+    }
+
+    private static int nativeWriteAt(
             String path, long position, byte[] source,
-            int offset, int length);
-    private static native void nativeSetLength(String path, long length);
+            int offset, int length) {
+        return VmFileIO.randomAccessWriteAt(path, position, source, offset, length);
+    }
+
+    private static void nativeSetLength(String path, long length) {
+        VmFileIO.randomAccessSetLength(path, length);
+    }
 }

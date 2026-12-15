@@ -27,10 +27,10 @@ class SocketInputStream extends FileInputStream {
         return null;
     }
 
-    private native int socketRead0(FileDescriptor fd,
-                                   byte b[], int off, int len,
-                                   int timeout)
-        throws IOException;
+    private int socketRead0(FileDescriptor fd, byte b[], int off, int len,
+                            int timeout) throws IOException {
+        return VmSocketInputStream.socketRead0(this, fd, b, off, len, timeout);
+    }
 
     private int socketRead(FileDescriptor fd,
                            byte b[], int off, int len,
@@ -142,5 +142,7 @@ class SocketInputStream extends FileInputStream {
     @SuppressWarnings({"deprecation", "removal"})
     protected void finalize() {}
 
-    private static native void init();
+    private static void init() {
+        VmSocketInputStream.init();
+    }
 }

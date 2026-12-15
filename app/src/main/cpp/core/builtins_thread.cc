@@ -1416,11 +1416,6 @@ Value VmThreadGetState(VMState& state, VObject* self, const Value* args, size_t 
   return result;
 }
 
-Value VmThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  return ThreadHoldsLock(state, nullptr, args, n, ok);
-}
-
 Value VmThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   VObject* thread = ThreadArg(args, n, 0);

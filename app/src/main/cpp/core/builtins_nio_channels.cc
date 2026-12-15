@@ -30,7 +30,7 @@
 namespace dexvm::runtime {
 using namespace object_access;
 
-// NIO 通道/选择器 native 面（sun.nio.ch.ChannelIO；netty NIO 传输面）
+// NIO 通道/选择器 native 面（sun.nio.ch.VmChannelIO；netty NIO 传输面）
 // 通道 = 宿主 fd（非阻塞语义按 fd 标志）；选择器 = poll(fds) 就绪判定 +
 // 自唤醒管道。地址面复用 InetAddress/sockaddr 既有缝（零特判）。
 // =====================================================================

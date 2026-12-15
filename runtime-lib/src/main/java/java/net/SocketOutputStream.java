@@ -24,8 +24,10 @@ class SocketOutputStream extends FileOutputStream {
         return null;
     }
 
-    private native void socketWrite0(FileDescriptor fd, byte[] b, int off,
-                                     int len) throws IOException;
+    private void socketWrite0(FileDescriptor fd, byte[] b, int off, int len)
+            throws IOException {
+        VmSocketOutputStream.socketWrite0(this, fd, b, off, len);
+    }
 
     private void socketWrite(byte b[], int off, int len) throws IOException {
 
@@ -81,6 +83,8 @@ class SocketOutputStream extends FileOutputStream {
     @SuppressWarnings({"deprecation", "removal"})
     protected void finalize() {}
 
-    private static native void init();
+    private static void init() {
+        VmSocketOutputStream.init();
+    }
 
 }

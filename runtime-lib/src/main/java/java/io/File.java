@@ -13,12 +13,12 @@ public final class File implements Serializable, Comparable<File> {
 
     public File(String path) {
         if (path == null) throw new NullPointerException("path");
-        this.path = resolvePath(null, path);
+        this.path = VmFile.resolvePath(null, path);
     }
 
     public File(String parent, String child) {
         if (child == null) throw new NullPointerException("child");
-        this.path = resolvePath(parent, child);
+        this.path = VmFile.resolvePath(parent, child);
     }
 
     public File(File parent, String child) {
@@ -66,7 +66,7 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public URI toURI() {
-        return nativeToURI(getAbsolutePath());
+        return VmFile.toURI(getAbsolutePath());
     }
 
     public boolean isAbsolute() {
@@ -74,35 +74,35 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public boolean exists() {
-        return nativeExists(path);
+        return VmFile.exists(path);
     }
 
     public boolean isFile() {
-        return nativeIsFile(path);
+        return VmFile.isFile(path);
     }
 
     public boolean isDirectory() {
-        return nativeIsDirectory(path);
+        return VmFile.isDirectory(path);
     }
 
     public long length() {
-        return nativeLength(path);
+        return VmFile.length(path);
     }
 
     public boolean canRead() {
-        return nativeCanRead(path);
+        return VmFile.canRead(path);
     }
 
     public boolean canWrite() {
-        return nativeCanWrite(path);
+        return VmFile.canWrite(path);
     }
 
     public boolean canExecute() {
-        return nativeCanExecute(path);
+        return VmFile.canExecute(path);
     }
 
     public boolean setReadable(boolean readable, boolean ownerOnly) {
-        return nativeSetReadable(path, readable, ownerOnly);
+        return VmFile.setReadable(path, readable, ownerOnly);
     }
 
     public boolean setReadable(boolean readable) {
@@ -110,7 +110,7 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public boolean setWritable(boolean writable, boolean ownerOnly) {
-        return nativeSetWritable(path, writable, ownerOnly);
+        return VmFile.setWritable(path, writable, ownerOnly);
     }
 
     public boolean setWritable(boolean writable) {
@@ -118,7 +118,7 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public boolean setExecutable(boolean executable, boolean ownerOnly) {
-        return nativeSetExecutable(path, executable, ownerOnly);
+        return VmFile.setExecutable(path, executable, ownerOnly);
     }
 
     public boolean setExecutable(boolean executable) {
@@ -132,23 +132,23 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public long lastModified() {
-        return nativeLastModified(path);
+        return VmFile.lastModified(path);
     }
 
     public boolean setLastModified(long time) {
-        return time >= 0 && nativeSetLastModified(path, time);
+        return time >= 0 && VmFile.setLastModified(path, time);
     }
 
     public long getFreeSpace() {
-        return nativeSpace(path, 0);
+        return VmFile.space(path, 0);
     }
 
     public long getUsableSpace() {
-        return nativeSpace(path, 1);
+        return VmFile.space(path, 1);
     }
 
     public long getTotalSpace() {
-        return nativeSpace(path, 2);
+        return VmFile.space(path, 2);
     }
 
     public static File createTempFile(String prefix, String suffix)
@@ -190,32 +190,32 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public void deleteOnExit() {
-        nativeDeleteOnExit(path);
+        VmFile.deleteOnExit(path);
     }
 
     public boolean mkdir() {
-        return nativeMkdir(path, false);
+        return VmFile.mkdir(path, false);
     }
 
     public boolean mkdirs() {
-        return nativeMkdir(path, true);
+        return VmFile.mkdir(path, true);
     }
 
     public boolean createNewFile() throws IOException {
-        return nativeCreate(path);
+        return VmFile.create(path);
     }
 
     public boolean delete() {
-        return nativeDelete(path);
+        return VmFile.delete(path);
     }
 
     public boolean renameTo(File destination) {
         if (destination == null) throw new NullPointerException("destination");
-        return nativeRename(path, destination.getPath());
+        return VmFile.rename(path, destination.getPath());
     }
 
     public String[] list() {
-        String[] paths = nativeList(path);
+        String[] paths = VmFile.list(path);
         if (paths == null) return null;
         String[] names = new String[paths.length];
         for (int index = 0; index < paths.length; index++) {
@@ -228,7 +228,7 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public File[] listFiles() {
-        String[] paths = nativeList(path);
+        String[] paths = VmFile.list(path);
         if (paths == null) return null;
         File[] files = new File[paths.length];
         for (int index = 0; index < paths.length; index++) {
@@ -301,31 +301,6 @@ public final class File implements Serializable, Comparable<File> {
     public String toString() {
         return path;
     }
-
-    private static native String resolvePath(String parent, String child);
-    private static native URI nativeToURI(String path);
-    private static native boolean nativeExists(String path);
-    private static native boolean nativeIsFile(String path);
-    private static native boolean nativeIsDirectory(String path);
-    private static native long nativeLength(String path);
-    private static native boolean nativeCanRead(String path);
-    private static native boolean nativeCanWrite(String path);
-    private static native boolean nativeCanExecute(String path);
-    private static native boolean nativeSetReadable(
-            String path, boolean readable, boolean ownerOnly);
-    private static native boolean nativeSetWritable(
-            String path, boolean writable, boolean ownerOnly);
-    private static native boolean nativeSetExecutable(
-            String path, boolean executable, boolean ownerOnly);
-    private static native long nativeLastModified(String path);
-    private static native boolean nativeSetLastModified(String path, long time);
-    private static native long nativeSpace(String path, int kind);
-    private static native void nativeDeleteOnExit(String path);
-    private static native boolean nativeMkdir(String path, boolean recursive);
-    private static native boolean nativeCreate(String path);
-    private static native boolean nativeDelete(String path);
-    private static native boolean nativeRename(String source, String target);
-    private static native String[] nativeList(String path);
 
     // ---- overlay：isInvalid / getPrefixLength（OpenJDK 内部面）----
     boolean isInvalid() {

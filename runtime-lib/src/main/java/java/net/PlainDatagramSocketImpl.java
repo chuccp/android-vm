@@ -65,48 +65,86 @@ class PlainDatagramSocketImpl extends AbstractPlainDatagramSocketImpl
         }
     }
 
-    protected synchronized native void bind0(int lport, InetAddress laddr)
-        throws SocketException;
+    protected synchronized void bind0(int lport, InetAddress laddr)
+        throws SocketException {
+        VmPlainDatagramSocketImpl.bind0(this, lport, laddr);
+    }
 
-    protected native void send0(DatagramPacket p) throws IOException;
+    protected void send0(DatagramPacket p) throws IOException {
+        VmPlainDatagramSocketImpl.send0(this, p);
+    }
 
-    protected synchronized native int peek(InetAddress i) throws IOException;
+    protected synchronized int peek(InetAddress i) throws IOException {
+        return VmPlainDatagramSocketImpl.peek(this, i);
+    }
 
-    protected synchronized native int peekData(DatagramPacket p) throws IOException;
+    protected synchronized int peekData(DatagramPacket p) throws IOException {
+        return VmPlainDatagramSocketImpl.peekData(this, p);
+    }
 
-    protected synchronized native void receive0(DatagramPacket p)
-        throws IOException;
+    protected synchronized void receive0(DatagramPacket p)
+        throws IOException {
+        VmPlainDatagramSocketImpl.receive0(this, p);
+    }
 
-    protected native void setTimeToLive(int ttl) throws IOException;
+    protected void setTimeToLive(int ttl) throws IOException {
+        VmPlainDatagramSocketImpl.setTimeToLive(this, ttl);
+    }
 
-    protected native int getTimeToLive() throws IOException;
+    protected int getTimeToLive() throws IOException {
+        return VmPlainDatagramSocketImpl.getTimeToLive(this);
+    }
 
     @Deprecated
-    protected native void setTTL(byte ttl) throws IOException;
+    protected void setTTL(byte ttl) throws IOException {
+        VmPlainDatagramSocketImpl.setTTL(this, ttl);
+    }
 
     @Deprecated
-    protected native byte getTTL() throws IOException;
+    protected byte getTTL() throws IOException {
+        return VmPlainDatagramSocketImpl.getTTL(this);
+    }
 
-    protected native void join(InetAddress inetaddr, NetworkInterface netIf)
-        throws IOException;
+    protected void join(InetAddress inetaddr, NetworkInterface netIf)
+        throws IOException {
+        VmPlainDatagramSocketImpl.join(this, inetaddr, netIf);
+    }
 
-    protected native void leave(InetAddress inetaddr, NetworkInterface netIf)
-        throws IOException;
+    protected void leave(InetAddress inetaddr, NetworkInterface netIf)
+        throws IOException {
+        VmPlainDatagramSocketImpl.leave(this, inetaddr, netIf);
+    }
 
-    protected native void datagramSocketCreate() throws SocketException;
+    protected void datagramSocketCreate() throws SocketException {
+        VmPlainDatagramSocketImpl.datagramSocketCreate(this);
+    }
 
-    protected native void datagramSocketClose();
+    protected void datagramSocketClose() {
+        VmPlainDatagramSocketImpl.datagramSocketClose(this);
+    }
 
-    protected native void socketSetOption0(int opt, Object val)
-        throws SocketException;
+    protected void socketSetOption0(int opt, Object val)
+        throws SocketException {
+        VmPlainDatagramSocketImpl.socketSetOption0(this, opt, val);
+    }
 
-    protected native Object socketGetOption(int opt) throws SocketException;
+    protected Object socketGetOption(int opt) throws SocketException {
+        return VmPlainDatagramSocketImpl.socketGetOption(this, opt);
+    }
 
-    protected native void connect0(InetAddress address, int port) throws SocketException;
+    protected void connect0(InetAddress address, int port) throws SocketException {
+        VmPlainDatagramSocketImpl.connect0(this, address, port);
+    }
 
-    protected native void disconnect0(int family);
+    protected void disconnect0(int family) {
+        VmPlainDatagramSocketImpl.disconnect0(this, family);
+    }
 
-    native int dataAvailable();
+    int dataAvailable() {
+        return VmPlainDatagramSocketImpl.dataAvailable(this);
+    }
 
-    private static native void init();
+    private static void init() {
+        VmPlainDatagramSocketImpl.init();
+    }
 }

@@ -129,5 +129,7 @@ class DatagramPacket {
         this.bufLength = this.length;
     }
 
-    private static native void init();
+    private static void init() {
+        VmDatagramPacket.init();
+    }
 }

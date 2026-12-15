@@ -375,7 +375,7 @@ public class Thread implements Runnable {
 
     public static boolean holdsLock(Object object) {
         if (object == null) throw new NullPointerException("object");
-        return VmThread.holdsLock(object);
+        return VmMonitor.holdsLock(object);
     }
 
     public static void dumpStack() {

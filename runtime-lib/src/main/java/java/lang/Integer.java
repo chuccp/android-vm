@@ -16,7 +16,7 @@ public final class Integer extends Number implements Comparable<Integer> {
     @Native public static final int   MAX_VALUE = 0x7fffffff;
 
     @SuppressWarnings("unchecked")
-    public static final Class<Integer>  TYPE = (Class) Class.getPrimitiveClass("int");
+    public static final Class<Integer>  TYPE = (Class) VmPrimitiveTypes.type('I');
 
     static final char[] digits = {
         '0' , '1' , '2' , '3' , '4' , '5' ,

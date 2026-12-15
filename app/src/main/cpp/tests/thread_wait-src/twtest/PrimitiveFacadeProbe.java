@@ -11,60 +11,12 @@ public class PrimitiveFacadeProbe {
     public static String run() {
         StringBuilder out = new StringBuilder();
 
-        VmAtomic<String> atomic = new VmAtomic<String>("a");
-        try {
-            out.append(check("a".equals(atomic.get()), "primitive-atomic-get"));
-            atomic.set("b");
-            out.append(check(atomic.compareAndSet("b", "c"), "primitive-atomic-cas"));
-            out.append(check("c".equals(atomic.getAndSet("d")), "primitive-atomic-exchange"));
-            out.append(check("d".equals(atomic.get()), "primitive-atomic-final"));
-        } finally {
-            atomic.close();
-        }
-        out.append(check(!atomic.isOpen(), "primitive-atomic-close"));
-
         VmFence.acquire();
         VmFence.release();
         VmFence.acqRel();
         VmFence.seqCst();
         VmFence.signal();
         out.append(check(true, "primitive-fences"));
-
-        VmMutex mutex = new VmMutex();
-        try {
-            mutex.lock();
-            out.append(check(!mutex.tryLock(), "primitive-mutex-owned"));
-            mutex.unlock();
-            out.append(check(mutex.tryLock(), "primitive-mutex-try"));
-            mutex.unlock();
-        } finally {
-            mutex.close();
-        }
-
-        VmSharedMutex shared = new VmSharedMutex();
-        try {
-            shared.lockShared();
-            shared.unlockShared();
-            shared.lock();
-            shared.unlock();
-            out.append(check(true, "primitive-shared-mutex"));
-        } finally {
-            shared.close();
-        }
-
-        VmMutex waitMutex = new VmMutex();
-        VmCondVar condition = new VmCondVar();
-        try {
-            waitMutex.lock();
-            boolean signalled = condition.await(waitMutex, 20L);
-            waitMutex.unlock();
-            out.append(check(!signalled, "primitive-condvar-timeout"));
-        } catch (InterruptedException error) {
-            out.append("primitive-condvar-timeout: FAIL interrupted\n");
-        } finally {
-            condition.close();
-            waitMutex.close();
-        }
 
         VmTimerQueue timers = new VmTimerQueue();
         long[] expired = new long[3];

@@ -903,7 +903,9 @@ class InetAddress implements java.io.Serializable {
         }
     }
 
-    private static native void init();
+    private static void init() {
+        VmInetAddress.init();
+    }
 
     static InetAddress anyLocalAddress() {
         return impl.anyLocalAddress();
@@ -1004,5 +1006,7 @@ class InetAddressImplFactory {
                                     "Inet6AddressImpl" : "Inet4AddressImpl");
     }
 
-    static native boolean isIPv6Supported();
+    static boolean isIPv6Supported() {
+        return VmInetAddress.isIPv6Supported();
+    }
 }

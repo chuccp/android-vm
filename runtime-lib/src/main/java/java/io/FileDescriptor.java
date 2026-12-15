@@ -99,13 +99,21 @@ public final class FileDescriptor {
         return (handle != -1) || (fd != -1);
     }
 
-    public native void sync() throws SyncFailedException;
+    public void sync() throws SyncFailedException {
+        VmFileIO.fileDescriptorSync(this);
+    }
 
-    private static native void initIDs();
+    private static void initIDs() {
+        VmFileIO.fileDescriptorInitIDs();
+    }
 
-    private static native long getHandle(int d);
+    private static long getHandle(int d) {
+        return VmFileIO.fileDescriptorGetHandle(d);
+    }
 
-    private static native boolean getAppend(int fd);
+    private static boolean getAppend(int fd) {
+        return VmFileIO.fileDescriptorGetAppend(fd);
+    }
 
     @SuppressWarnings("unchecked")
     synchronized void set(int fd) {
@@ -147,7 +155,9 @@ public final class FileDescriptor {
         close0();
     }
 
-    private native void close0() throws IOException;
+    private void close0() throws IOException {
+        VmFileIO.fileDescriptorClose0(this);
+    }
 
     synchronized void attach(Closeable c) {
         if (parent == null) {

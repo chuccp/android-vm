@@ -180,16 +180,41 @@ public class Deflater {
         }
     }
 
-    private static native long init(int level, int strategy, boolean nowrap);
-    private static native int nativeDeflate(
+    private static long init(int level, int strategy, boolean nowrap) {
+        return VmDeflater.init(level, strategy, nowrap);
+    }
+
+    private static int nativeDeflate(
             long handle, byte[] input, int inputOffset, int inputLength,
             byte[] output, int outputOffset, int outputLength,
-            int flush, int params);
-    private static native int nativeRemaining(long handle);
-    private static native void nativeSetDictionary(
-            long handle, byte[] dictionary, int offset, int length);
-    private static native boolean nativeFinished(long handle);
-    private static native int nativeAdler(long handle);
-    private static native void nativeReset(long handle);
-    private static native void nativeEnd(long handle);
+            int flush, int params) {
+        return VmDeflater.nativeDeflate(
+                handle, input, inputOffset, inputLength,
+                output, outputOffset, outputLength, flush, params);
+    }
+
+    private static int nativeRemaining(long handle) {
+        return VmDeflater.nativeRemaining(handle);
+    }
+
+    private static void nativeSetDictionary(
+            long handle, byte[] dictionary, int offset, int length) {
+        VmDeflater.nativeSetDictionary(handle, dictionary, offset, length);
+    }
+
+    private static boolean nativeFinished(long handle) {
+        return VmDeflater.nativeFinished(handle);
+    }
+
+    private static int nativeAdler(long handle) {
+        return VmDeflater.nativeAdler(handle);
+    }
+
+    private static void nativeReset(long handle) {
+        VmDeflater.nativeReset(handle);
+    }
+
+    private static void nativeEnd(long handle) {
+        VmDeflater.nativeEnd(handle);
+    }
 }

@@ -1,18 +1,13 @@
 package java.util.concurrent.atomic;
 
-import java.lang.invoke.VarHandle;
+import java.io.Serializable;
+import java.lang.VmFence;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongUnaryOperator;
 
-public class AtomicLong extends Number implements java.io.Serializable {
+/** Long value with VM-owned atomic semantics. */
+public class AtomicLong extends Number implements Serializable {
     private static final long serialVersionUID = 1927816293512124184L;
-
-    static final boolean VM_SUPPORTS_LONG_CAS = VMSupportsCS8();
-
-    private static native boolean VMSupportsCS8();
-
-    private static final jdk.internal.misc.Unsafe U = jdk.internal.misc.Unsafe.getUnsafe();
-    private static final long VALUE = U.objectFieldOffset(AtomicLong.class, "value");
 
     private volatile long value;
 
@@ -28,167 +23,187 @@ public class AtomicLong extends Number implements java.io.Serializable {
     }
 
     public final void set(long newValue) {
-
-        U.putLongVolatile(this, VALUE, newValue);
+        value = newValue;
     }
 
     public final void lazySet(long newValue) {
-        U.putLongRelease(this, VALUE, newValue);
+        setRelease(newValue);
     }
 
     public final long getAndSet(long newValue) {
-        return U.getAndSetLong(this, VALUE, newValue);
+        synchronized (this) {
+            long previous = value;
+            value = newValue;
+            return previous;
+        }
     }
 
     public final boolean compareAndSet(long expectedValue, long newValue) {
-        return U.compareAndSetLong(this, VALUE, expectedValue, newValue);
+        synchronized (this) {
+            if (value != expectedValue) return false;
+            value = newValue;
+            return true;
+        }
     }
 
-    @Deprecated(since="9")
     public final boolean weakCompareAndSet(long expectedValue, long newValue) {
-        return U.weakCompareAndSetLongPlain(this, VALUE, expectedValue, newValue);
+        return compareAndSet(expectedValue, newValue);
     }
 
     public final boolean weakCompareAndSetPlain(long expectedValue, long newValue) {
-        return U.weakCompareAndSetLongPlain(this, VALUE, expectedValue, newValue);
+        return compareAndSet(expectedValue, newValue);
+    }
+
+    public final boolean weakCompareAndSetAcquire(long expectedValue, long newValue) {
+        return compareAndSet(expectedValue, newValue);
+    }
+
+    public final boolean weakCompareAndSetRelease(long expectedValue, long newValue) {
+        return compareAndSet(expectedValue, newValue);
+    }
+
+    public final boolean weakCompareAndSetVolatile(long expectedValue, long newValue) {
+        return compareAndSet(expectedValue, newValue);
+    }
+
+    public final long compareAndExchange(long expectedValue, long newValue) {
+        while (true) {
+            long current = get();
+            if (current != expectedValue) return current;
+            if (compareAndSet(current, newValue)) return expectedValue;
+        }
+    }
+
+    public final long compareAndExchangeAcquire(long expectedValue, long newValue) {
+        return compareAndExchange(expectedValue, newValue);
+    }
+
+    public final long compareAndExchangeRelease(long expectedValue, long newValue) {
+        return compareAndExchange(expectedValue, newValue);
+    }
+
+    public final long getPlain() {
+        return value;
+    }
+
+    public final void setPlain(long newValue) {
+        value = newValue;
+    }
+
+    public final long getOpaque() {
+        return value;
+    }
+
+    public final void setOpaque(long newValue) {
+        value = newValue;
+    }
+
+    public final long getAcquire() {
+        long current = value;
+        VmFence.acquire();
+        return current;
+    }
+
+    public final void setRelease(long newValue) {
+        value = newValue;
+        VmFence.release();
     }
 
     public final long getAndIncrement() {
-        return U.getAndAddLong(this, VALUE, 1L);
+        return getAndAdd(1L);
     }
 
     public final long getAndDecrement() {
-        return U.getAndAddLong(this, VALUE, -1L);
+        return getAndAdd(-1L);
     }
 
     public final long getAndAdd(long delta) {
-        return U.getAndAddLong(this, VALUE, delta);
+        while (true) {
+            long previous = get();
+            if (compareAndSet(previous, previous + delta)) return previous;
+        }
     }
 
     public final long incrementAndGet() {
-        return U.getAndAddLong(this, VALUE, 1L) + 1L;
+        return addAndGet(1L);
     }
 
     public final long decrementAndGet() {
-        return U.getAndAddLong(this, VALUE, -1L) - 1L;
+        return addAndGet(-1L);
     }
 
     public final long addAndGet(long delta) {
-        return U.getAndAddLong(this, VALUE, delta) + delta;
+        while (true) {
+            long previous = get();
+            long next = previous + delta;
+            if (compareAndSet(previous, next)) return next;
+        }
     }
 
     public final long getAndUpdate(LongUnaryOperator updateFunction) {
-        long prev = get(), next = 0L;
-        for (boolean haveNext = false;;) {
-            if (!haveNext)
-                next = updateFunction.applyAsLong(prev);
-            if (weakCompareAndSetVolatile(prev, next))
-                return prev;
-            haveNext = (prev == (prev = get()));
-        }
+        long previous;
+        long next;
+        do {
+            previous = get();
+            next = updateFunction.applyAsLong(previous);
+        } while (!compareAndSet(previous, next));
+        return previous;
     }
 
     public final long updateAndGet(LongUnaryOperator updateFunction) {
-        long prev = get(), next = 0L;
-        for (boolean haveNext = false;;) {
-            if (!haveNext)
-                next = updateFunction.applyAsLong(prev);
-            if (weakCompareAndSetVolatile(prev, next))
-                return next;
-            haveNext = (prev == (prev = get()));
-        }
+        long previous;
+        long next;
+        do {
+            previous = get();
+            next = updateFunction.applyAsLong(previous);
+        } while (!compareAndSet(previous, next));
+        return next;
     }
 
-    public final long getAndAccumulate(long x,
-                                       LongBinaryOperator accumulatorFunction) {
-        long prev = get(), next = 0L;
-        for (boolean haveNext = false;;) {
-            if (!haveNext)
-                next = accumulatorFunction.applyAsLong(prev, x);
-            if (weakCompareAndSetVolatile(prev, next))
-                return prev;
-            haveNext = (prev == (prev = get()));
-        }
+    public final long getAndAccumulate(
+            long update, LongBinaryOperator accumulatorFunction) {
+        long previous;
+        long next;
+        do {
+            previous = get();
+            next = accumulatorFunction.applyAsLong(previous, update);
+        } while (!compareAndSet(previous, next));
+        return previous;
     }
 
-    public final long accumulateAndGet(long x,
-                                       LongBinaryOperator accumulatorFunction) {
-        long prev = get(), next = 0L;
-        for (boolean haveNext = false;;) {
-            if (!haveNext)
-                next = accumulatorFunction.applyAsLong(prev, x);
-            if (weakCompareAndSetVolatile(prev, next))
-                return next;
-            haveNext = (prev == (prev = get()));
-        }
+    public final long accumulateAndGet(
+            long update, LongBinaryOperator accumulatorFunction) {
+        long previous;
+        long next;
+        do {
+            previous = get();
+            next = accumulatorFunction.applyAsLong(previous, update);
+        } while (!compareAndSet(previous, next));
+        return next;
     }
 
-    public String toString() {
-        return Long.toString(get());
-    }
-
+    @Override
     public int intValue() {
-        return (int)get();
+        return (int) get();
     }
 
+    @Override
     public long longValue() {
         return get();
     }
 
+    @Override
     public float floatValue() {
-        return (float)get();
+        return get();
     }
 
+    @Override
     public double doubleValue() {
-        return (double)get();
+        return get();
     }
 
-    public final long getPlain() {
-        return U.getLong(this, VALUE);
+    @Override
+    public String toString() {
+        return Long.toString(get());
     }
-
-    public final void setPlain(long newValue) {
-        U.putLong(this, VALUE, newValue);
-    }
-
-    public final long getOpaque() {
-        return U.getLongOpaque(this, VALUE);
-    }
-
-    public final void setOpaque(long newValue) {
-        U.putLongOpaque(this, VALUE, newValue);
-    }
-
-    public final long getAcquire() {
-        return U.getLongAcquire(this, VALUE);
-    }
-
-    public final void setRelease(long newValue) {
-        U.putLongRelease(this, VALUE, newValue);
-    }
-
-    public final long compareAndExchange(long expectedValue, long newValue) {
-        return U.compareAndExchangeLong(this, VALUE, expectedValue, newValue);
-    }
-
-    public final long compareAndExchangeAcquire(long expectedValue, long newValue) {
-        return U.compareAndExchangeLongAcquire(this, VALUE, expectedValue, newValue);
-    }
-
-    public final long compareAndExchangeRelease(long expectedValue, long newValue) {
-        return U.compareAndExchangeLongRelease(this, VALUE, expectedValue, newValue);
-    }
-
-    public final boolean weakCompareAndSetVolatile(long expectedValue, long newValue) {
-        return U.weakCompareAndSetLong(this, VALUE, expectedValue, newValue);
-    }
-
-    public final boolean weakCompareAndSetAcquire(long expectedValue, long newValue) {
-        return U.weakCompareAndSetLongAcquire(this, VALUE, expectedValue, newValue);
-    }
-
-    public final boolean weakCompareAndSetRelease(long expectedValue, long newValue) {
-        return U.weakCompareAndSetLongRelease(this, VALUE, expectedValue, newValue);
-    }
-
 }

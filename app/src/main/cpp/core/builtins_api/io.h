@@ -127,7 +127,7 @@ Value NetIfSupportsMulticast(VMState& state, VObject* self, const Value* args, s
 Value NetIfIsP2P(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value NetIfGetMTU(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value NetIfGetMacAddr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-// sun.nio.ch.ChannelIO（NIO 通道/选择器；builtins_io.cc）
+// sun.nio.ch.VmChannelIO（NIO 通道/选择器；builtins_io.cc）
 Value ChannelOpenStreamSocket(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
 Value ChannelBind(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

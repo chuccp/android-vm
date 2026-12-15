@@ -21,9 +21,9 @@ public final class ServerSocketChannelImpl extends ServerSocketChannel {
 
     ServerSocketChannelImpl(SelectorProvider provider) throws IOException {
         super(provider);
-        fd = ChannelIO.openStreamSocket();
+        fd = VmChannelIO.openStreamSocket();
         // 监听套接字复用地址（AOSP 默认；快速重启考卷端口）
-        ChannelIO.setSockOpt(fd, 1, 2);
+        VmChannelIO.setSockOpt(fd, 1, 2);
     }
 
     int fd() {
@@ -40,14 +40,14 @@ public final class ServerSocketChannelImpl extends ServerSocketChannel {
         int h = fd;
         fd = -1;
         if (h >= 0) {
-            ChannelIO.closeFd(h);
+            VmChannelIO.closeFd(h);
         }
     }
 
     @Override
     protected void implConfigureBlocking(boolean block) throws IOException {
         if (fd >= 0) {
-            ChannelIO.setBlocking(fd, block);
+            VmChannelIO.setBlocking(fd, block);
         }
     }
 
@@ -59,11 +59,11 @@ public final class ServerSocketChannelImpl extends ServerSocketChannel {
             if (!(local instanceof InetSocketAddress)) {
                 throw new UnsupportedOperationException("unsupported address type");
             }
-            ChannelIO.bind(fd, (InetSocketAddress) local);
+            VmChannelIO.bind(fd, (InetSocketAddress) local);
         } else {
-            ChannelIO.bind(fd, new InetSocketAddress(0));
+            VmChannelIO.bind(fd, new InetSocketAddress(0));
         }
-        ChannelIO.listen(fd, realBacklog);
+        VmChannelIO.listen(fd, realBacklog);
         bound = true;
         return this;
     }
@@ -104,7 +104,7 @@ public final class ServerSocketChannelImpl extends ServerSocketChannel {
         if (!bound) {
             throw new java.nio.channels.NotYetBoundException();
         }
-        int newFd = ChannelIO.accept(fd);
+        int newFd = VmChannelIO.accept(fd);
         if (newFd < 0) {
             return null;  // 无就绪连接（非阻塞语义；netty selector 驱动）
         }
@@ -116,7 +116,7 @@ public final class ServerSocketChannelImpl extends ServerSocketChannel {
     @Override
     public SocketAddress getLocalAddress() throws IOException {
         ensureOpen();
-        return ChannelIO.localAddress(fd);
+        return VmChannelIO.localAddress(fd);
     }
 
     private void ensureOpen() throws java.nio.channels.ClosedChannelException {

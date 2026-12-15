@@ -147,5 +147,7 @@ class Inet4Address extends InetAddress {
         return (src[0] & 0xff) + "." + (src[1] & 0xff) + "." + (src[2] & 0xff) + "." + (src[3] & 0xff);
     }
 
-    private static native void init();
+    private static void init() {
+        VmInet4Address.init();
+    }
 }

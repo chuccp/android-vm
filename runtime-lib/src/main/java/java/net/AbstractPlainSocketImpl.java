@@ -575,5 +575,7 @@ abstract class AbstractPlainSocketImpl extends SocketImpl {
     public static final int SHUT_RD = 0;
     public static final int SHUT_WR = 1;
 
-    private static native boolean isReusePortAvailable0();
+    private static boolean isReusePortAvailable0() {
+        return VmAbstractPlainSocketImpl.isReusePortAvailable0();
+    }
 }

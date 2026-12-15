@@ -16,7 +16,7 @@ public final class Long extends Number implements Comparable<Long> {
     @Native public static final long MAX_VALUE = 0x7fffffffffffffffL;
 
     @SuppressWarnings("unchecked")
-    public static final Class<Long>     TYPE = (Class) Class.getPrimitiveClass("long");
+    public static final Class<Long>     TYPE = (Class) VmPrimitiveTypes.type('J');
 
     public static String toString(long i, int radix) {
         if (radix < Character.MIN_RADIX || radix > Character.MAX_RADIX)

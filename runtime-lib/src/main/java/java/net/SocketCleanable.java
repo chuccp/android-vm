@@ -15,7 +15,9 @@ final class SocketCleanable extends PhantomCleanable<FileDescriptor> {
     private static final JavaIOFileDescriptorAccess fdAccess =
             SharedSecrets.getJavaIOFileDescriptorAccess();
 
-    private static native void cleanupClose0(int fd) throws IOException;
+    private static void cleanupClose0(int fd) throws IOException {
+        VmSocketCleanable.cleanupClose0(fd);
+    }
 
     private final int fd;
 

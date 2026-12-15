@@ -48,7 +48,6 @@ Value VmThreadOnSpinWait(VMState& state, VObject* self, const Value* args, size_
 Value VmThreadSetDaemon(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadGetState(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-Value VmThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadRelease(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 

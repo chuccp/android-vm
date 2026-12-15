@@ -411,8 +411,6 @@ Guest 公开 Java/Android 类
 - `android.graphics.VmHostSkiaPath`
 - `android.hardware.VmHostSensors`
 - `java.lang.VmThread`
-- `java.lang.VmMutex`
-- `java.lang.VmCondVar`
 - `java.util.concurrent.locks.VmPark`
 - `java.io.VmFile`
 
