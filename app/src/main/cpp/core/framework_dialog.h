@@ -30,6 +30,8 @@ Value VmDialogDismiss(VMState& state, VObject* self, const Value* args, size_t n
 void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x, int32_t y,
                      int32_t width, int32_t height, uint32_t token);
 void DismissPopupWindow(VMState& state, VObject* popup);
+// Session teardown: discard registered Dialog/Popup roots owned by this VM.
+void ResetDialogWindowsForState(VMState* state);
 
 // 快照前布局所有登记窗口（measure/layout）；返回当前可见窗口数。
 size_t LayoutDialogWindows(VMState& state);

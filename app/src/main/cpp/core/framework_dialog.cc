@@ -55,6 +55,7 @@ constexpr int kGravityStart = 0x00800003;
 constexpr int kGravityEnd = 0x00800005;
 
 struct DialogEntry {
+  VMState* owner = nullptr;
   VObject* dialog = nullptr;
   VObject* content = nullptr;
   int32_t width = kWrapContent;
@@ -274,6 +275,18 @@ void LayoutOne(VMState& state, DialogEntry& e) {
 
 }  // namespace
 
+void ResetDialogWindowsForState(VMState* state) {
+  std::lock_guard<std::mutex> lk(g_dialog_mu);
+  auto& reg = Registry();
+  for (auto it = reg.begin(); it != reg.end();) {
+    if (state == nullptr || it->owner == state) {
+      it = reg.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void SetDialogHostView(VObject* content, int32_t width, int32_t height) {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_host_content = content;
@@ -294,6 +307,7 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
        std::string(dialog->klass != nullptr ? dialog->klass->descriptor : "?") + " content=" +
            (content->klass != nullptr ? content->klass->descriptor : "?"));
   DialogEntry entry;
+  entry.owner = &state;
   entry.dialog = dialog;
   entry.content = content;
   entry.width = n >= 3 ? static_cast<int32_t>(args[2].i) : kWrapContent;
@@ -380,6 +394,7 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
            (content->klass != nullptr ? content->klass->descriptor : "?") + " at " +
            std::to_string(x) + "," + std::to_string(y) + " token=" + std::to_string(token));
   DialogEntry entry;
+  entry.owner = &state;
   entry.dialog = popup;
   entry.content = content;
   entry.width = width;
