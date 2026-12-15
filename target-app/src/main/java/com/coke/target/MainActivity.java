@@ -252,6 +252,7 @@ public final class MainActivity extends FragmentActivity {
         wireAnimatorApis();
         wireNativeAbiStatus();
         wireSdkWidgets();
+        ChoreographerProbe.run(this);
         ExtendedViewProbe.run(this);
         mainHandler = new Handler(Looper.getMainLooper());
         dynamicBadge = new TextView(this);

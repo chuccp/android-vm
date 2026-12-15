@@ -1,7 +1,7 @@
 # DexVM UI 架构规范（最终版）
 
 > 文档状态：最终架构规范（目标实现）  
-> 实现状态：部分实现；SCN1 v10 与宿主 Scene Runtime 模块化已落地，Guest UI Dispatcher、Window Runtime、不可变 ViewSnapshot、NodeIdentity/ResourceIdentity、Choreographer 等仍需按本规范实现  
+> 实现状态：部分实现；SCN1 v10、宿主 Scene Runtime 模块化与 Guest Choreographer 帧回调已落地，Guest UI Dispatcher、Window Runtime、不可变 ViewSnapshot、NodeIdentity/ResourceIdentity 等仍需按本规范实现  
 > 基线日期：2026-12-14  
 > 兼容目标：直接运行未经修改的 Android APK，不排除应用或 API 类别
 >

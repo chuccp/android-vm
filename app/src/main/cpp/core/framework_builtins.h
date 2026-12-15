@@ -254,6 +254,11 @@ bool PumpLooperQueues(VMState& state, std::string* error);
 bool PumpLooperQueuesCount(VMState& state, std::string* error, size_t* dispatched);
 // 实时语义泵（常驻会话）：只派发已到期消息，postDelayed 按真实时间等待
 bool PumpLooperQueuesRealtime(VMState& state, std::string* error, size_t* dispatched);
+// 会话主循环在每个帧边界调用，驱动 Guest Choreographer 的帧回调。
+// 返回 false = 方法调用失败（guest 异常已消费并可写入日志）；
+// *has_pending 表示本帧派发后仍有待处理回调。
+bool DispatchGuestChoreographerFrame(VMState& state, int64_t frame_time_nanos,
+                                     bool* has_pending);
 // AOSP Activity.runOnUiThread 公共落点：把 Runnable 投递到进程主 Looper。
 bool PostRunnableToMainLooper(VMState& state, VObject* runnable);
 // IdleHandler 执行轮数（会话诊断）

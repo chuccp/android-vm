@@ -4164,6 +4164,51 @@ bool PumpLooperQueuesRealtime(VMState& state, std::string* error, size_t* dispat
   return false;
 }
 
+bool DispatchGuestChoreographerFrame(VMState& state, int64_t frame_time_nanos,
+                                     bool* has_pending) {
+  if (has_pending != nullptr) *has_pending = false;
+  ClassLinker* linker = state.linker;
+  if (linker == nullptr) return false;
+  VClass* klass = linker->FindClass("Landroid/view/Choreographer;");
+  if (klass == nullptr) {
+    if (state.HasPendingException()) state.ClearException();
+    return false;
+  }
+  VMethod* dispatch = nullptr;
+  for (VMethod& candidate : klass->direct_methods) {
+    if (candidate.name == "dispatchMainFrame" && candidate.IsStatic() &&
+        candidate.param_types.size() == 1 && candidate.param_types[0] == "J" &&
+        candidate.return_type == "Z") {
+      dispatch = &candidate;
+      break;
+    }
+  }
+  if (dispatch == nullptr) return false;
+  Value args[1]{};
+  args[0].l = frame_time_nanos;
+  Value result{};
+  if (!InvokeMethod(state, dispatch, args, 1, &result)) {
+    std::string diag;
+    if (state.HasPendingException()) {
+      auto [descriptor, message] = ConsumePendingExceptionText(state);
+      diag = "guest exception " + descriptor +
+             (message.empty() ? "" : ": " + message);
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "DexVmChoreographer", "%s",
+                          diag.c_str());
+      for (size_t i = 0;
+           i < state.last_throw_backtrace.size() && i < 12; i++) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmChoreographer", "  at %s",
+                            state.last_throw_backtrace.get()[i].c_str());
+      }
+#endif
+    }
+    return false;
+  }
+  if (has_pending != nullptr) *has_pending = result.i != 0;
+  return true;
+}
+
 bool PumpAllLooperQueues(VMState& state, std::string* error) {
   std::string local;
   if (PumpQueues(state, &local, /*all_loopers=*/true)) return true;

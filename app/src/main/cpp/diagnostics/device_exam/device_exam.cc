@@ -2657,6 +2657,19 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                                      tick_now - previous_tick)
                                      .count();
           previous_tick = tick_now;
+          // Guest Choreographer frame boundary: callbacks registered before
+          // this tick run in registration order before input/traversal.
+          bool choreographer_pending = false;
+          int64_t frame_time_nanos =
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  tick_now.time_since_epoch())
+                  .count();
+          dexvm::runtime::DispatchGuestChoreographerFrame(
+              s, frame_time_nanos, &choreographer_pending);
+          if (choreographer_pending) {
+            const auto extend = tick_now + std::chrono::milliseconds(32);
+            if (fast_poll_until < extend) fast_poll_until = extend;
+          }
           dexvm::bridge::AdvanceGuestFlings(&s, std::max<int64_t>(1, tick_elapsed));
           uint32_t object_click = 0;
           uint32_t adapter_object = 0;

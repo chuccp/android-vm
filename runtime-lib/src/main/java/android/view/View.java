@@ -1938,20 +1938,21 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void postOnAnimation(Runnable action) {
-        android.os.Handler handler = vmPostHandler();
-        if (handler == null) {
-            action.run();
-        } else {
-            handler.post(action);
-        }
+        postOnAnimationDelayed(action, 0L);
     }
 
     public void postOnAnimationDelayed(Runnable action, long delayMillis) {
-        android.os.Handler handler = vmPostHandler();
-        if (handler == null) {
+        if (action == null) return;
+        try {
+            Choreographer.getMainInstance().postFrameCallbackDelayed(
+                    new Choreographer.FrameCallback() {
+                        @Override
+                        public void doFrame(long frameTimeNanos) {
+                            action.run();
+                        }
+                    }, delayMillis);
+        } catch (Throwable ignored) {
             action.run();
-        } else {
-            handler.postDelayed(action, delayMillis);
         }
     }
 
