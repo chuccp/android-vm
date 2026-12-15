@@ -18,6 +18,7 @@ final class ChoreographerProbe {
     private static boolean sRemovedRan;
     private static boolean sDelayedRan;
     private static boolean sViewAnimationRan;
+    private static boolean sBackgroundAnimationRan;
     private static boolean sReported;
     private static int sFailures;
     private static long sFirstFrameTimeNanos;
@@ -32,6 +33,7 @@ final class ChoreographerProbe {
         sRemovedRan = false;
         sDelayedRan = false;
         sViewAnimationRan = false;
+        sBackgroundAnimationRan = false;
         sReported = false;
         sFailures = 0;
         sFirstFrameTimeNanos = 0;
@@ -112,10 +114,28 @@ final class ChoreographerProbe {
             choreographer.postFrameCallback(second);
             choreographer.removeFrameCallback(removed);
 
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    View view = new View(context);
+                    view.postOnAnimation(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (Looper.myLooper() != Looper.getMainLooper()) {
+                                fail("background View.postOnAnimation ran off the main Looper");
+                            }
+                            sBackgroundAnimationRan = true;
+                            maybeReport();
+                        }
+                    });
+                }
+            }).start();
+
             new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    if (!sDelayedRan || !sSecondRan || !sViewAnimationRan) {
+                    if (!sDelayedRan || !sSecondRan || !sViewAnimationRan
+                            || !sBackgroundAnimationRan) {
                         fail("frame callbacks did not complete before timeout");
                         maybeReport();
                     }
@@ -131,7 +151,7 @@ final class ChoreographerProbe {
     private static void maybeReport() {
         if (sReported) return;
         if (sFirstRan && sSecondRan && sDelayedRan && sViewAnimationRan
-                && !sRemovedRan) {
+                && sBackgroundAnimationRan && !sRemovedRan) {
             sReported = true;
             if (sFailures == 0) {
                 Log.i(TAG, "CHOREOGRAPHER PROBE PASS");
