@@ -35,4 +35,13 @@ public interface Map<K, V> {
 
         int hashCode();
     }
+
+    static <K, V> Map<K, V> copyOf(Map<? extends K, ? extends V> map) {
+        if (map == null) throw new NullPointerException();
+        Map<K, V> copy = new HashMap<K, V>();
+        for (Entry<? extends K, ? extends V> entry : map.entrySet()) {
+            copy.put(entry.getKey(), entry.getValue());
+        }
+        return copy;
+    }
 }

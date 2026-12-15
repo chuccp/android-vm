@@ -92,6 +92,21 @@ public final class Integer extends Number implements Comparable<Integer> {
         return new StringBuilder().append(buf, p, buf.length - p).toString();
     }
 
+    public static String toString(int i, int radix) {
+        if (radix < 2 || radix > 36) radix = 10;
+        if (radix == 10) return toString(i);
+        final String digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+        long value = i < 0 ? -(long) i : i;
+        char[] buf = new char[33];
+        int pos = buf.length;
+        do {
+            buf[--pos] = digits.charAt((int) (value % radix));
+            value /= radix;
+        } while (value != 0);
+        if (i < 0) buf[--pos] = '-';
+        return new String(buf, pos, buf.length - pos);
+    }
+
     public static String toHexString(int i) {
         return toUnsignedString(i, 4);
     }

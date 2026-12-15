@@ -245,6 +245,39 @@ public final class Math {
         return new java.util.Random().nextDouble();
     }
 
+    public static int addExact(int x, int y) {
+        int r = x + y;
+        if (((x ^ r) & (y ^ r)) < 0) {
+            throw new ArithmeticException("integer overflow");
+        }
+        return r;
+    }
+
+    public static long addExact(long x, long y) {
+        long r = x + y;
+        if (((x ^ r) & (y ^ r)) < 0) {
+            throw new ArithmeticException("long overflow");
+        }
+        return r;
+    }
+
+    public static int multiplyExact(int x, int y) {
+        long r = (long) x * (long) y;
+        if (r < Integer.MIN_VALUE || r > Integer.MAX_VALUE) {
+            throw new ArithmeticException("integer overflow");
+        }
+        return (int) r;
+    }
+
+    public static long multiplyExact(long x, long y) {
+        if (x == 0 || y == 0) return 0;
+        long r = x * y;
+        if (r / x != y) {
+            throw new ArithmeticException("long overflow");
+        }
+        return r;
+    }
+
     private static double remainder2Pi(double value) {
         double twoPi = 6.283185307179586;
         double wrapped = value - floor(value / twoPi) * twoPi;

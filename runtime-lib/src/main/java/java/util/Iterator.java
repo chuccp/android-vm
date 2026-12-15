@@ -9,4 +9,11 @@ public interface Iterator<E> {
     default void remove() {
         throw new UnsupportedOperationException();
     }
+
+    default void forEachRemaining(java.util.function.Consumer<? super E> action) {
+        java.util.Objects.requireNonNull(action);
+        while (hasNext()) {
+            action.accept(next());
+        }
+    }
 }

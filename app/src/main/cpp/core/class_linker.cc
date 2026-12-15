@@ -462,6 +462,9 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   // attached to the boot loader; only descriptors under approved prefixes are
   // visible to the internal Guest app.
   for (const ClassOverlay& overlay : class_overlays_) {
+    // The boot classpath owns java.util.regex; the legacy overlay carries an
+    // older regex engine without lookaround support.
+    if (desc.rfind("Ljava/util/regex/", 0) == 0) continue;
     bool allowed = false;
     for (const std::string& prefix : overlay.prefixes) {
       if (desc.rfind(prefix, 0) == 0) {

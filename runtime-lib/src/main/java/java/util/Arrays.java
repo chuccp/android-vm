@@ -122,6 +122,62 @@ public class Arrays {
         return copy;
     }
 
+    public static int[] copyOf(int[] original, int newLength) {
+        if (original == null) return null;
+        int[] copy = new int[newLength];
+        for (int i = 0; i < Math.min(original.length, newLength); i++) copy[i] = original[i];
+        return copy;
+    }
+
+    public static char[] copyOf(char[] original, int newLength) {
+        if (original == null) return null;
+        char[] copy = new char[newLength];
+        for (int i = 0; i < Math.min(original.length, newLength); i++) copy[i] = original[i];
+        return copy;
+    }
+
+    public static byte[] copyOf(byte[] original, int newLength) {
+        if (original == null) return null;
+        byte[] copy = new byte[newLength];
+        for (int i = 0; i < Math.min(original.length, newLength); i++) copy[i] = original[i];
+        return copy;
+    }
+
+    public static short[] copyOf(short[] original, int newLength) {
+        if (original == null) return null;
+        short[] copy = new short[newLength];
+        for (int i = 0; i < Math.min(original.length, newLength); i++) copy[i] = original[i];
+        return copy;
+    }
+
+    public static long[] copyOf(long[] original, int newLength) {
+        if (original == null) return null;
+        long[] copy = new long[newLength];
+        for (int i = 0; i < Math.min(original.length, newLength); i++) copy[i] = original[i];
+        return copy;
+    }
+
+    public static float[] copyOf(float[] original, int newLength) {
+        if (original == null) return null;
+        float[] copy = new float[newLength];
+        for (int i = 0; i < Math.min(original.length, newLength); i++) copy[i] = original[i];
+        return copy;
+    }
+
+    public static double[] copyOf(double[] original, int newLength) {
+        if (original == null) return null;
+        double[] copy = new double[newLength];
+        for (int i = 0; i < Math.min(original.length, newLength); i++) copy[i] = original[i];
+        return copy;
+    }
+
+    public static boolean[] copyOf(boolean[] original, int newLength) {
+        if (original == null) return null;
+        boolean[] copy = new boolean[newLength];
+        for (int i = 0; i < Math.min(original.length, newLength); i++) copy[i] = original[i];
+        return copy;
+    }
+
     public static void fill(Object[] a, Object val) {
         if (a == null) return;
         for (int i = 0; i < a.length; i++) a[i] = val;

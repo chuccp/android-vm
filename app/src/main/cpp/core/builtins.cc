@@ -1675,6 +1675,7 @@ void RegisterBuiltins(ClassLinker* linker) {
       linker->AddPendingBuiltinInterface("Ljava/lang/StringBuilder;", "Ljava/lang/CharSequence;");
       linker->AddPendingBuiltinInterface("Ljava/lang/StringBuilder;", "Ljava/lang/Comparable;");
       linker->AddPendingBuiltinInterface("Ljava/lang/StringBuilder;", "Ljava/io/Serializable;");
+      linker->AddPendingBuiltinInterface("Ljava/lang/StringBuilder;", "Ljava/lang/Appendable;");
       VField value;
       value.declaring = sb;
       value.name = "value";
