@@ -49,6 +49,10 @@ def main():
                         help="runtime-libs/src/main/java from the legacy worktree")
     parser.add_argument("--legacy-uncompilable", default="",
                         help="legacy build's runtime-packaging/uncompilable.txt")
+    parser.add_argument("--include-legacy-skipped", action="store_true",
+                        help="also restore sources the legacy build skipped")
+    parser.add_argument("--prefix", action="append", default=[],
+                        help="Only restore classes with this dotted prefix.")
     parser.add_argument("--legacy-ref", default="6018ada")
     parser.add_argument("--out", default=os.path.join(REPO, "build", "compat-fill"))
     parser.add_argument("--apply", action="store_true")
@@ -58,6 +62,10 @@ def main():
         - scan.defined_classes(args.apk) \
         - scan.defined_classes(args.base) \
         - scan.builtin_classes(args.builtins)
+    if args.prefix:
+        missing = {cls for cls in missing
+                   if any(cls == prefix or cls.startswith(prefix + ".")
+                          for prefix in args.prefix)}
     legacy = scan.legacy_sources(args.legacy_ref)
     skipped = read_skipped(args.legacy_uncompilable)
     root = os.path.join(REPO, "runtime-lib", "src", "main", "java")
@@ -71,7 +79,7 @@ def main():
         if not source:
             unresolved.append(cls)
             continue
-        if source in skipped:
+        if source in skipped and not args.include_legacy_skipped:
             skipped_source.append((cls, source))
             continue
         destination = os.path.join(root, source.replace("/", os.sep))
