@@ -90,7 +90,7 @@ libdexvm.so
 | `app/src/main/cpp/runtime_session/` | App 进程、窗口、会话和展示状态 |
 | `tools/` | 构建、边界检查、设备测试和诊断脚本 |
 | `docs/framework.md` | 当前实现的详细框架说明 |
-| `docs/ui-architecture.md` | UI 架构规范、组件边界和兼容性验收要求 |
+| `docs/ui-architecture.md` | UI 最终架构规范、组件边界和兼容性验收要求 |
 | `docs/platform-capabilities.md` | 网络、蓝牙、传感器、GPS 和系统能力规范 |
 
 顶层 `multi-app-a/`、`multi-app-b/` 当前没有加入根

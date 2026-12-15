@@ -1,11 +1,94 @@
 # DexVM UI 架构规范（最终版）
 
-> 文档状态：架构规范  
-> 实现状态：核心架构已实现（SCN1 v10、宿主 Scene Runtime 模块化）；`Choreographer`/帧回调待实现  
+> 文档状态：最终架构规范（目标实现）  
+> 实现状态：部分实现；SCN1 v10 与宿主 Scene Runtime 模块化已落地，Guest UI Dispatcher、Window Runtime、不可变 ViewSnapshot、NodeIdentity/ResourceIdentity、Choreographer 等仍需按本规范实现  
 > 基线日期：2026-12-14  
-> 兼容目标：直接运行未经修改的 Android APK，不排除应用或 API 类别  
+> 兼容目标：直接运行未经修改的 Android APK，不排除应用或 API 类别
+>
 > 适用范围：Guest View、Scene 协议、宿主 Scene Runtime、输入回灌和平台控件适配  
 > 文档效力：新增 UI 能力、协议字段和宿主组件时，以本规范为准
+
+## 代码框架总览
+
+本文描述最终目标架构，不表示当前代码已经全部迁移完成。代码标记含义：
+
+- **现有**：仓库已有对应源码或链接目标。
+- **扩展**：在现有职责上拆分、补齐或重写。
+- **目标**：最终架构要求新增的组件。
+
+未单独标记的路径表示代码已经存在，但仍需按本规范补齐职责和接口。
+
+### 模块与代码位置
+
+| 层 | 代码位置 | 权威状态 | 输出 |
+| --- | --- | --- | --- |
+| Guest Android API | `runtime-lib/src/main/java/android/**` | Guest View、Widget、Canvas、Looper 等公开状态 | APK 可调用的 Android API |
+| Framework Semantics | `app/src/main/cpp/core/framework_*`、`app/src/main/cpp/framework/**` | View/Window/Resource 的 Guest 行为 | 可执行 Guest 语义 |
+| Guest UI Execution | `runtime-lib/src/main/java/android/os/**`、`app/src/main/cpp/framework/ui_dispatcher.*`（目标） | 逻辑 UI 线程、message、dirty 和 traversal 顺序 | 串行 UI 执行 |
+| Window Runtime | `app/src/main/cpp/runtime_session/guest_window.*`（扩展）、`app/src/main/cpp/framework/view_root_runtime.*`（目标） | GuestWindow、ViewRoot、focus、Insets、Surface | 多窗口状态 |
+| ViewSnapshot | `app/src/main/cpp/bridge/ui_bridge_protocol.*`（扩展） | 某一 UI 一致状态点的不可变 Guest 树 | `ViewSnapshot` |
+| Scene Exporter | `app/src/main/cpp/bridge/scene_protocol.*`、`app/src/main/cpp/render_contract/**` | 无业务状态；只做映射和序列化 | `SCN1` |
+| Host Scene Runtime | `app/src/main/java/com/dexvm/host/scene/**` | 当前 Host revision、显示缓存和 Adapter binding | Canvas、Host View、Plugin |
+| Session Transport | `app/src/main/java/com/dexvm/host/runtime/{GuestSessionPump,GuestSurfaceHost}.java`、`app/src/main/java/com/dexvm/host/NativeBridge.java` | frame poll、窗口尺寸和 JNI contract | Guest/Host 帧与事件传输 |
+| MCP / Diagnostics | `app/src/main/java/com/dexvm/host/mcp/**`、`SceneDiagnostics`（目标） | 自动化查询和诊断索引 | UI dump、输入和日志 |
+| Platform Capabilities | `runtime-lib/src/main/java/android/{net,bluetooth,hardware,location,media}/**`（目标扩展）、`app/src/main/java/com/dexvm/host/platform/**` | 系统服务状态、权限和 opaque handles | Guest 平台 API |
+
+### 依赖方向
+
+```text
+runtime-lib Android API
+        |
+        v
+Framework Semantics
+        |
+        v
+Guest UI Execution + Window Runtime
+        |
+        v
+Immutable ViewSnapshot
+        |
+        v
+Scene Exporter
+        |
+        v
+SCN1
+        |
+        v
+Host Scene Runtime
+        |
+        +--> Canvas Painter
+        +--> Host Widget Adapter
+        +--> Surface/WebView Plugin
+```
+
+禁止反向依赖：
+
+- Guest View/Framework 不依赖 Host `GuestSceneView`。
+- `scene_protocol` 不根据 Guest 类名选择 Host Widget。
+- `ScenePainter` 不回写 Guest checked/selection/scroll/focus。
+- Host Adapter 不持有 Guest `VObject*`。
+- Host 不从节点尺寸推断 Drawer、Popup 或滚动容器。
+
+### 主链入口
+
+| 阶段 | 当前入口 | 最终入口 |
+| --- | --- | --- |
+| 输入进入 Guest | `NativeBridge.nativeDispatchTouch()` | `InputRouter -> Guest UiDispatcher` |
+| Host Scene 拉取 | `GuestSessionPump` | 同一传输面，加入 frame token/vsync |
+| Guest 树捕获 | `BuildSnapshotFromGuest()` | 同一入口，输出不可变 ViewSnapshot |
+| Scene FULL/PATCH | `SubmitSceneFrame()` | `SCN1` 全量与 patch |
+| Host 解码 | `SceneDecoder` | `SceneCodec` |
+| Host 提交 | `GuestSceneView.setScene()` | transactional `SceneStore` |
+| Canvas / Proxy | `SceneCanvasBand`、Host proxy | `ScenePainter + AdapterRegistry + Plugin` |
+
+### 建议阅读顺序
+
+1. 第 1-3 章：总体架构、最终原则和代码分层。
+2. 第 5 章：`SCN1`、NodeIdentity、ResourceIdentity 和内容语义。
+3. 第 6-8 章：ViewSnapshot、帧生命周期、输入状态机和 render order。
+4. 第 9 章：TextView、ImageAdapter 和通用 Adapter。
+5. 第 10-12 章：线程、错误和性能。
+6. 第 13-16 章：目标文件树、验收和固定决策。
 
 ## 1. 架构定义
 
@@ -13,15 +96,23 @@ DexVM UI 采用“Guest 语义 + VM 场景导出 + 宿主混合呈现”的统�
 
 ```text
 Guest Java
-  View / ViewGroup / Widget
-  measure / layout / draw / input / lifecycle
+  View / ViewGroup / Widget / Window
           |
-          | ViewSnapshot
+          v
+Guest UI Execution Runtime
+  logical Looper / Handler / Choreographer
+  traversal / input dispatch / focus / animation
+          |
+          v
+Guest Window / ViewRoot Runtime
+  Activity / Dialog / Popup / Insets / IME / Surface
+          |
+          | immutable ViewSnapshot
           v
 VM Scene Exporter
   normalize / resolve resources / assign semantic roles
           |
-          | SCN1 v10 SceneFrame / ScenePatch
+          | SCN1 SceneFrame / ScenePatch
           v
 Host Scene Runtime
   codec / store / geometry / painter / adapters
@@ -49,7 +140,7 @@ Android display
 
 - Guest View/Widget 拥有 Guest 语义状态；声明为 `HOST_PLUGIN` 的独立内容由插件
   拥有其内部内容状态。宿主 Scene Runtime 不拥有这两类业务状态。
-- VM Scene Exporter 只派生 Scene 数据。
+- VM Scene Exporter 只派生不可变 Scene 数据。
 - 宿主 Scene Runtime 保存显示缓存和会话索引，不回写 Guest 业务状态。
 - 宿主 Android View 是呈现对象，不是 Guest Widget 状态副本。
 
@@ -65,8 +156,8 @@ VM 框架层可以根据 Guest Framework 类型派生 semantic role；Scene 生�
 只按 semantic role、visual trait、renderPath 和 typed property 决策，不根据类名
 选择控件、布局、事件或绘制。
 
-蓝牙、网络、传感器和 GPS 不属于 UI semantic Role。它们由独立的平台 Capability
-框架管理，详见 [`platform-capabilities.md`](platform-capabilities.md)。
+蓝牙、网络、传感器和 GPS 不属于 UI semantic Role。它们通过独立的平台
+Capability 框架管理，详见 [`platform-capabilities.md`](platform-capabilities.md)。
 
 ### 2.3 Guest 行为、宿主呈现
 
@@ -129,12 +220,38 @@ runtime-lib/src/main/java/android/graphics/**
 - View 树和父子关系。
 - View/Widget 公开状态、listener、focus 和 touch dispatch。
 - measure、layout 和 draw 组合逻辑。
+- UI logical thread、Looper、Handler、Choreographer 和 message ordering。
 - Drawer、Dialog、Popup、ScrollView 和 RecyclerView 的 Guest 行为。
-- 输出稳定 ViewSnapshot。
+- Window、ViewRoot、focus、Insets 和 Surface 的生命周期语义。
+- 在一致 UI 状态点输出不可变 ViewSnapshot。
 
 Guest UI Runtime 不持有宿主 `jobject`，不读取宿主 View 字段。
 
-#### Choreographer 与帧回调（待实现）
+### 3.2 Guest UI Execution 与 Window Runtime
+
+每个 `AppProcess` 拥有一个串行执行的 Guest UI Dispatcher：
+
+```text
+GuestUiDispatcher
+  GuestLooper
+  GuestMessageQueue
+  GuestHandler
+  GuestChoreographer
+  UiTaskSerialGate
+  FrameScheduler
+```
+
+约束：
+
+- View 树、Window、Drawable、focus 和 UI callback 必须进入同一逻辑 UI 队列。
+- GuestTask 可以在不同 Carrier 上迁移执行，但同一 Dispatcher 不得并发执行两个
+  UI 临界区。
+- `Handler.post`、`View.post`、`runOnUiThread` 和 Choreographer callback 进入
+  同一 UI 队列。
+- 阻塞 IO/Native 操作结束通过 message 返回 UI Dispatcher。
+- UI thread identity 由 Guest 逻辑线程决定，不直接等同于宿主 OS 线程。
+
+Choreographer 与帧回调：
 
 Guest UI Runtime 必须提供 `android.view.Choreographer` 及其
 `Choreographer.FrameCallback` 兼容面，最低要求包括：
@@ -155,10 +272,35 @@ Guest UI Runtime 必须提供 `android.view.Choreographer` 及其
 - 沿用每个 AppProcess 现有的主循环和帧节奏，不额外创建并行 UI 线程，也不建立
   绕过主循环的第二套消息队列。
 
-当前实现缺口：`runtime-lib` 尚无 `android.view.Choreographer` 类，
-`View.postOnAnimation()` 目前直接转到普通主线程 `post`，不满足下一帧回调语义。
+Window Runtime：
 
-### 3.2 VM Scene Exporter
+```text
+AppProcess
+  WindowManagerRuntime
+    ActivityWindow -> ViewRootRuntime
+    DialogWindow   -> ViewRootRuntime
+    PopupWindow    -> ViewRootRuntime
+```
+
+每个 GuestWindow 至少包含：
+
+```text
+processId
+windowId
+windowType
+rootViewId
+token
+focus
+visibility
+bounds
+insets
+surfaceState
+generation
+```
+
+SceneLayer 是 GuestWindow 的显示投影，不是第二套 Window 对象。
+
+### 3.3 VM Scene Exporter
 
 位置：
 
@@ -170,7 +312,7 @@ app/src/main/cpp/framework/**
 
 职责：
 
-- 遍历 ViewSnapshot。
+- 遍历 immutable ViewSnapshot。
 - 解析 APK 资源、DrawCommand、图片和 Drawable。
 - 归一化为 SceneNode。
 - 计算对象身份、layer、semantic role、visual trait 和 render path。
@@ -179,7 +321,7 @@ app/src/main/cpp/framework/**
 
 Exporter 不执行宿主类解析，不用宿主 Android 类名模拟 UI 业务逻辑。
 
-### 3.3 Host Scene Runtime
+### 3.4 Host Scene Runtime
 
 ```text
 GuestSceneView
@@ -217,7 +359,7 @@ GuestSceneView
 - 校验 magic、version、kind、长度和 revision。
 - 解码 Frame、Patch、Layer、Node、Resource 和 typed property。
 - 校验重复 key、类型错误、截断 payload 和资源上限。
-- 生成协议对象。
+- 生成不可变协议对象。
 
 全量帧失败时保留旧 Scene；patch 失败时请求新的全量 Scene。超大输入必须在
 大块分配前拒绝。
@@ -226,12 +368,14 @@ GuestSceneView
 
 `SceneStore` 是当前 Scene 的唯一宿主索引，维护：
 
+- processId。
+- windowId -> nodes。
 - revision。
-- objectId -> node。
-- parentId -> ordered children。
+- NodeIdentity -> node。
+- (windowId, parentId) -> ordered children。
 - layerId -> layer。
-- resourceId -> resource。
-- nodeId -> viewport。
+- ResourceIdentity -> resource。
+- NodeIdentity -> viewport。
 - modal focus scope。
 - generation。
 
@@ -296,6 +440,8 @@ release(binding)
 `ViewBinding` 至少包含：
 
 - host View。
+- processId。
+- windowId。
 - objectId。
 - generation。
 - semantic role。
@@ -350,18 +496,17 @@ Guest View 或平台 Plugin 是 offset/range 的语义来源。宿主不得扫�
 
 - 从 role、trait、range、collection 和 state 构建虚拟无障碍树。
 - 将无障碍动作转换为 Guest semantic event。
-- 保持 objectId、bounds 和 focus scope 一致。
+- 保持 NodeIdentity、bounds 和 focus scope 一致。
 
-## 5. `SCN1 v10` 协议
+## 5. `SCN1` Scene 协议
 
-最终协议唯一版本为 `SCN1 v10`。
+最终协议为 `SCN1 SceneFrame / ScenePatch`。
 
 ### 5.1 Envelope
 
 ```text
 Envelope
   magic: "SCN1"
-  version: u16 = 10
   kind: FULL | PATCH
   flags: u32
   revision: u32
@@ -378,15 +523,21 @@ Envelope
 
 ```text
 SceneFrame
+  processId
   revision
+  snapshotId
+  frameToken
   viewport
   layers
   nodes
   resources
 
 ScenePatch
+  processId
   baseRevision
   revision
+  snapshotId
+  frameToken
   viewport
   upsertLayers
   upsertNodes
@@ -404,6 +555,8 @@ ScenePatch
 ```text
 SceneNode
   identity
+    processId
+    windowId
     objectId
     generation
     layerId
@@ -420,6 +573,7 @@ SceneNode
 
   presentation
     renderPath: CANVAS | HOST_VIEW | PLUGIN
+    contentKind: GROUP | DRAW | TEXT | IMAGE | SURFACE | CUSTOM_CONTENT
     semanticRole
     visualTraits
     opacity
@@ -438,12 +592,66 @@ SceneNode
     checked
 
   typedProperties
+  resourceRefs
 ```
 
-`objectId` 在 Guest process 生命周期内稳定。generation 变化表示 Adapter binding、
-资源和相关缓存必须重建。
+`objectId` 在 Guest window 生命周期内稳定。generation 变化表示 Adapter binding、
+资源和相关缓存必须重建。`parentId` 必须在同一 `windowId` 内解析。
 
-### 5.4 Semantic Role
+### 5.4 Node 与 Resource Identity
+
+```text
+NodeIdentity
+  processId
+  windowId
+  objectId
+  generation
+
+ResourceIdentity
+  processId
+  resourceId
+  generation
+  contentHash
+```
+
+- generation 必须由 Guest identity registry 产生，不得使用固定常量。
+- objectId/slot 被复用时 generation 必须变化。
+- Adapter binding、输入 owner、图片和资源缓存的 key 必须引用对应 identity。
+- 旧 generation 的异步资源回调必须被丢弃。
+- SceneLayer 必须引用 `windowId`，Window 根节点由 Layer 显式指定。
+
+SceneResource：
+
+```text
+SceneResource
+  identity
+  payloadKind
+  dimensions
+  density
+  colorSpace
+  payload
+```
+
+资源无法转换为 Scene DrawCommand/DrawableSpec 时，允许使用 Guest raster fallback
+生成有界 EncodedImage；不得让 Host 反射 Guest Drawable 字段或静默丢图。
+
+### 5.5 Semantic Role
+
+contentKind、semanticRole 和 renderPath 是三个正交字段：
+
+```text
+contentKind  描述节点承载什么内容
+semanticRole 描述节点具有什么行为
+renderPath   描述由谁负责呈现
+```
+
+例如一张可点击图片：
+
+```text
+contentKind = IMAGE
+semanticRole = ACTION_CLICK
+renderPath = CANVAS
+```
 
 | Role | 行为 |
 | --- | --- |
@@ -483,7 +691,7 @@ HAS_NAVIGATION
 
 Role 决定行为，trait 决定能力组合，visual trait 只影响样式适配。
 
-### 5.5 Typed Property
+### 5.6 Typed Property
 
 ```text
 Property
@@ -519,7 +727,7 @@ RESOURCE_REF
 控件变体（例如 `TOGGLE` 下的 CheckBox/Switch、`RANGE` 下的 SeekBar/ProgressBar），
 不替代 role/trait/renderPath 选择，也不携带或匹配 Guest 类名。
 
-### 5.6 Scroll 语义
+### 5.7 Scroll 语义
 
 每个 `SCROLLABLE` 节点携带：
 
@@ -537,11 +745,12 @@ viewportOwner: GUEST_VIEW | HOST_PLUGIN
 
 ViewportController 只做呈现和事件转换，不推断滚动容器，不定义业务滚动范围。
 
-### 5.7 Overlay 语义
+### 5.8 Overlay 语义
 
 SceneLayer：
 
 ```text
+windowId
 kind
 zOrder
 modal
@@ -566,7 +775,7 @@ scrimAlpha
 
 OverlayController 与 InputRouter 只消费这些字段。
 
-### 5.8 Render Path
+### 5.9 Render Path
 
 - `CANVAS`：Scene 必须提供完成绘制所需资源和命令。
 - `HOST_VIEW`：AdapterRegistry 必须找到唯一 Adapter。
@@ -575,6 +784,59 @@ OverlayController 与 InputRouter 只消费这些字段。
 节点缺少对应数据时进入 ERROR 状态，不得静默降级成 FrameLayout 或空 View。
 
 ## 6. 数据流
+
+### 6.1 Immutable ViewSnapshot
+
+ViewSnapshot 是 VM 内部 Guest UI 状态的不可变捕获，不是 Host 协议：
+
+```text
+ViewSnapshot
+  processId
+  snapshotId
+  frameToken
+  capturedAt
+  windows[]
+  nodes[]
+  resources[]
+  damage[]
+```
+
+ViewSnapshotNode：
+
+```text
+identity
+parentIdentity
+childOrder
+viewState
+measuredGeometry
+semanticCapabilities
+drawRecordRef
+resourceRefs
+dirtyFlags
+diagnostics
+```
+
+Snapshot 提交后不得引用可变 Guest Java 对象或裸 `VObject*`。
+
+### 6.2 Frame Lifecycle
+
+```text
+Input queue
+  -> GuestUiDispatcher
+  -> MessageQueue callbacks
+  -> Choreographer animation callbacks
+  -> requestLayout / invalidate dirty state
+  -> ViewRoot measure -> layout -> draw/record
+  -> immutable ViewSnapshot
+  -> Scene Exporter FULL/PATCH
+  -> Host SceneStore commit
+  -> Canvas / Adapter / Plugin present
+```
+
+没有 UI dirty state 时不得反复执行完整 traversal 和全量 Snapshot。Host 的
+vsync/frame callback 与 Guest Choreographer 通过 frame token 对齐。
+
+### 6.3 Host Commit
 
 ```mermaid
 sequenceDiagram
@@ -585,8 +847,8 @@ sequenceDiagram
     participant Runtime as Scene Runtime
     participant Android as Android UI
 
-    Guest->>Export: ViewSnapshot
-    Export->>Codec: SCN1 v10 FULL/PATCH
+    Guest->>Export: immutable ViewSnapshot
+    Export->>Codec: SCN1 FULL/PATCH
     Codec->>Store: validated model
     Store->>Store: transactional commit
     Store->>Runtime: SceneCommittedEvent
@@ -621,25 +883,49 @@ Owner：
 | `VIEWPORT` | Scroll/Drawer |
 | `GUEST` | Guest raw input |
 
-### 7.2 路由顺序
+### 7.2 Guest Raw 默认路径
+
+普通 Guest View、ViewGroup 和自定义 View 的默认输入路径是原始 MotionEvent：
+
+```text
+Host MotionEvent
+  -> InputRouter
+  -> Guest input queue
+  -> Guest ViewRoot
+  -> ViewGroup.dispatchTouchEvent
+       -> onInterceptTouchEvent
+       -> child dispatch
+       -> onTouchEvent
+       -> listener
+```
+
+Host 不得仅凭 Scene bounds 命中普通 Guest View 后直接合成 object click。直接
+合成会绕开 Guest ViewGroup 拦截、pressed 状态、child 竞争和自定义触摸逻辑。
+
+Host Widget 输入路径只用于 `renderPath = HOST_VIEW` 且 Adapter 明确声明输入能力
+的节点。Adapter 收到 routed event 后仍需生成统一 SemanticEvent 回灌 Guest。
+
+### 7.3 路由顺序
 
 1. 模态层存在时，先把命中限制在 focus scope。
 2. 命中 Surface/WebView 时选择 Plugin 为 candidate owner。
 3. 可编辑节点选择 EditorController 为 candidate owner。
-4. 其余节点选择 Host Widget Adapter 或 Guest raw input 为 candidate owner。
-5. MOVE 越过 slop 且命中链包含 `SCROLLABLE/DRAWER` 时，viewport 可接管为
+4. `HOST_VIEW` 且声明平台输入能力的节点选择 Host Widget Adapter。
+5. 其余普通 Guest 节点选择 Guest raw input。
+6. MOVE 越过 slop 且命中链包含 `SCROLLABLE/DRAWER` 时，viewport 可接管为
    active owner。
-6. 未被接管时，由 candidate owner 接收当前手势。
+7. 未被接管时，由 candidate owner 接收当前手势。
 
 viewport 接管必须向原 owner 发送 `CANCEL`。一次手势结束后才允许重置 owner。
 
-### 7.3 Semantic Event
+### 7.4 Semantic Event
 
 ```text
 SemanticEvent
   eventId
-  objectId
-  role
+  sequenceId
+  nodeIdentity
+  semanticRole
   kind
   payload
 ```
@@ -664,7 +950,8 @@ kind：
 
 ```text
 RenderItem
-  objectId
+  nodeIdentity
+  contentKind
   renderPath
   layerId
   zOrder
@@ -720,7 +1007,7 @@ SceneGeometry 生成最终 clip。Painter 和 Adapter 只消费结果。
 Binding key：
 
 ```text
-objectId / generation
+processId / windowId / objectId / generation
 ```
 
 生命周期：
@@ -797,7 +1084,7 @@ SceneNode
 
 - 创建并复用宿主 TextView。
 - 按 Scene 属性更新文本、字号、颜色、gravity、padding 和字体。
-- 使用 objectId + generation 维护 binding。
+- 使用 processId + windowId + objectId + generation 维护 binding。
 - 未变化的属性不重复写入。
 - 不根据类名选择控件。
 - 不执行点击和焦点仲裁。
@@ -887,9 +1174,9 @@ contentDescription
 3. `PIXEL_BUFFER` 校验宽高、像素数量和缓冲区长度。
 4. 圆角通过绘制边界裁切或宿主 Drawable 实现。
 5. 缓存 key 必须包含图片源身份和 generation：
-   - `RESOURCE_REF`：`resourceId + generation`；
-   - `ENCODED_BYTES`：长度 + 内容摘要 + generation；
-   - `PIXEL_BUFFER`：宽高 + 内容摘要 + generation。
+   - `RESOURCE_REF`：processId + ResourceIdentity；
+   - `ENCODED_BYTES`：processId + windowId + 长度 + 内容摘要 + generation；
+   - `PIXEL_BUFFER`：processId + windowId + 宽高 + 内容摘要 + generation。
 6. 图片缓存不得跨 Guest Process 复用。
 
 更新规则：
@@ -903,7 +1190,7 @@ contentDescription
 
 - 图片数据非法时节点进入 ERROR。
 - 不得用透明空图或宿主默认占位图静默冒充成功。
-- Resource 缺失必须记录 objectId、resourceId 和 generation。
+- Resource 缺失必须记录 NodeIdentity 和 ResourceIdentity。
 
 ImageAdapter 不负责：
 
@@ -927,13 +1214,18 @@ ImageAdapter 不负责：
 
 | 线程 | 工作 |
 | --- | --- |
-| Guest Carrier | Guest View、布局、绘制记录和语义事件 |
-| Session worker | JNI 会话入口和帧生产 |
+| Guest UI Dispatcher | View/Window/Drawable/focus/UI callback 的串行逻辑执行 |
+| Guest Carrier | 执行 UI Task 或其他 GuestTask；不得并发进入同一 UI Dispatcher |
+| Session worker | JNI 会话入口、frame production 和 Host 通信 |
 | Host main | SceneCodec/Store、View 创建、IME、Overlay 和绘制 |
 | Host bridge worker | 字体、TLS、反射、通知等非 UI 能力 |
 
+- 同一 AppProcess 的 UI Dispatcher 在任意时刻只允许一个临界 UI Task。
+- UI Task 更换 Carrier 时必须恢复 Guest logical thread identity。
+- View 树、Window、focus 和 Drawable 状态只能从 UI Dispatcher 修改。
 - SceneStore 和 Android View 对象只在主线程访问。
 - Guest `VObject*` 不得跨线程或跨 Scene 边界传递。
+- Snapshot 必须在 Guest UI Dispatcher 的一致状态点捕获。
 - Surface native window 由 SurfaceController 按主线程生命周期管理。
 - Activity 销毁时依次停止输入、停止 frame polling、释放 Adapter/Plugin、清空
   SceneStore。
@@ -962,6 +1254,9 @@ geometry、Adapter update 和 invalidation。
 
 固定要求：
 
+- GuestUiDispatcher 合并同一逻辑帧内的 UI callback 和 dirty state。
+- 无 layout/draw dirty 时不执行完整 traversal 和 Snapshot。
+- Host vsync/frame token 与 Guest Choreographer 通过帧边界同步。
 - 稳定帧不创建新 View。
 - 未变化节点不重复写属性。
 - Drawer 开合不全量重排 View 树。
@@ -982,7 +1277,38 @@ geometry、Adapter update 和 invalidation。
 
 逐节点日志必须由诊断开关控制。
 
-## 13. 最终文件结构
+## 13. 详细目标文件结构
+
+Guest/VM：
+
+```text
+runtime-lib/src/main/java/android/view/**
+runtime-lib/src/main/java/android/widget/**
+runtime-lib/src/main/java/android/graphics/**
+runtime-lib/src/main/java/android/os/**
+
+app/src/main/cpp/framework/
+  ui_dispatcher.*
+  view_root_runtime.*
+  lifecycle_driver.*
+  render.*
+
+app/src/main/cpp/runtime_session/
+  guest_window.*
+  guest_session.*
+  presentation_state.*
+
+app/src/main/cpp/bridge/
+  ui_bridge_protocol.*
+  scene_protocol.*
+  ui_bridge_input.*
+
+app/src/main/cpp/render_contract/
+  scene_graph.h
+  draw_model.h
+```
+
+Host Scene：
 
 ```text
 app/src/main/java/com/dexvm/host/scene/
@@ -1060,11 +1386,13 @@ app/src/main/java/com/dexvm/host/scene/
 - 重复 property key。
 - 未知 property 安全跳过。
 - 节点和资源引用校验。
+- NodeIdentity/ResourceIdentity 的 windowId、generation 和 contentHash。
 - 节点、layer、资源、字符串上限。
 
 ### 14.2 Scene
 
 - 多 layer 顺序。
+- Activity/Dialog/Popup Window 与 SceneLayer 一一投影。
 - Drawer 打开和关闭。
 - Dialog/Popup focus scope。
 - viewport offset/range。
@@ -1076,18 +1404,21 @@ app/src/main/java/com/dexvm/host/scene/
 - Canvas 文本、图像和 DrawCommand。
 - 所有 Host Widget Adapter。
 - Surface/WebView 插件。
+- 未知 Drawable 的 Guest raster fallback。
 - clip、matrix、rotation、alpha 和 zOrder。
 - 无重复文本、错位裁剪和 viewport 外真实 View。
 
 ### 14.4 输入
 
 - click、longClick、focus 和 IME。
+- 普通 View 原始 MotionEvent 经 Guest ViewRoot/ViewGroup 分发。
 - Toggle/Range/Adapter 语义回灌。
 - Drawer 手势。
 - Modal outside-tap。
 - Surface 输入。
 - viewport owner 接管和 CANCEL。
 - 一次手势只产生一条 Guest 语义路径。
+- GuestUiDispatcher 串行执行，Carrier 切换不破坏逻辑 UI 线程身份。
 
 ### 14.5 无障碍
 
@@ -1097,7 +1428,7 @@ app/src/main/java/com/dexvm/host/scene/
 - action 回灌。
 - UI dump 与视觉节点身份一致。
 
-### 14.6 Choreographer 与帧调度（待实现）
+### 14.6 Choreographer 与帧调度
 
 - `getInstance()` 在主 UI 线程返回绑定主 Looper 的实例。
 - `postFrameCallback()` 在下一帧执行且只执行一次，`frameTimeNanos` 单调递增。
@@ -1108,36 +1439,57 @@ app/src/main/java/com/dexvm/host/scene/
 - 回调中触发 `requestLayout()` / `invalidate()` 后，同帧 ViewSnapshot 反映变化。
 - 后台线程投递的帧回调仍在主 Guest UI 线程执行。
 
+### 14.7 APK 兼容性
+
+- 测试样本包括未修改的 Java、Kotlin、AndroidX、Compose 和自定义 View APK。
+- 覆盖 Activity、Fragment、Dialog、Popup、列表、输入、动画和 Surface。
+- 覆盖 JNI、Guest Native、资源、网络、权限、存储和多窗口行为。
+- 每个失败项必须归类到缺失 API、错误语义、Native ABI、资源或 Host Adapter。
+- 兼容性矩阵只记录通过率，不用“不支持类别”关闭测试样本。
+
 ## 15. 完成定义
 
 最终版 UI 架构完成必须同时满足：
 
 1. `GuestSceneView` 只负责组件组合和公共入口。
 2. Scene 只通过 role/trait 驱动宿主行为。
-3. SceneStore 是宿主唯一 revision 和索引所有者。
-4. SceneGeometry 是唯一坐标、裁剪和 zOrder 计算面。
-5. Painter 与 Adapter 通过 renderPath 分离，一个节点只有一条主渲染路径。
-6. 所有输入经 InputRouter，gesture owner 明确且可取消。
-7. Scroll、Drawer、Dialog/Popup 和 Surface 均有显式 Scene 语义。
-8. 宿主不从节点尺寸、层级或类名推断 App 业务状态。
-9. 未变化节点不重复创建或更新宿主 View。
-10. 协议、Scene、渲染、输入、无障碍和性能验收全部通过。
-11. `Choreographer`/`FrameCallback` 帧调度与 `View.postOnAnimation()` 验收通过。
+3. GuestUiDispatcher 是同一 AppProcess UI 状态的唯一串行修改入口。
+4. GuestWindow/ViewRoot 管理 Activity、Dialog 和 Popup 的窗口生命周期。
+5. SceneStore 是宿主唯一 revision 和索引所有者。
+6. SceneGeometry 是唯一坐标、裁剪和 zOrder 计算面。
+7. Painter 与 Adapter 通过 renderPath 分离，一个节点只有一条主渲染路径。
+8. 所有输入经 InputRouter，普通 Guest View 默认接收 raw MotionEvent。
+9. Scroll、Drawer、Dialog/Popup 和 Surface 均有显式 Scene 语义。
+10. 宿主不从节点尺寸、层级或类名推断 App 业务状态。
+11. 未变化节点不重复创建或更新宿主 View。
+12. 协议、Scene、渲染、输入、无障碍和性能验收全部通过。
+13. 兼容性矩阵中的 APK 均以未修改安装包运行，失败项持续收敛而非排除。
+14. `Choreographer`/`FrameCallback` 帧调度与 `View.postOnAnimation()` 验收通过。
 
 ## 16. 固定决策
 
 | 决策 | 结论 |
 | --- | --- |
 | UI 呈现 | Canvas、Host View、Plugin 三种显式路径 |
-| 场景格式 | `SCN1 v10` |
+| 场景格式 | `SCN1` |
 | 控件选择 | semantic role + visual traits |
+| Guest UI 执行 | 单 AppProcess 单 GuestUiDispatcher，逻辑串行 |
+| 帧回调 | Guest Choreographer 绑定主 Looper，在下一帧边界派发 |
+| Window 权威 | GuestWindow + ViewRootRuntime |
+| Node identity | processId + windowId + objectId + generation |
+| 内部边界 | immutable ViewSnapshot |
+| Resource identity | processId + resourceId + generation + contentHash |
 | 滚动权威 | Guest View 或平台 Plugin 的 Scene viewport 语义 |
 | Drawer 检测 | 协议字段 |
 | Modal 输入 | SceneLayer focus scope |
 | 输入入口 | 单一 InputRouter |
+| 普通 View 输入 | Guest raw MotionEvent 默认路径 |
 | Scene 更新 | 原子提交、revision 校验 |
 | 宿主 View 生命周期 | Adapter binding + generation |
-| 帧回调 | Guest Choreographer 绑定主 Looper，在下一帧边界派发 |
+| 未支持 Drawable | Guest raster fallback 或显式错误 |
 | 失败策略 | 显式错误并请求全量 Scene |
+| APK 输入 | 未经修改的原始 APK |
+| 应用特判 | 禁止 |
+| 蓝牙/网络/传感器/GPS | Platform Capability，不使用 UI Role |
 
 本规范是 DexVM UI 的唯一正式实现口径。实现与本规范冲突时，以本规范为准。
