@@ -1,13 +1,12 @@
 package android.animation;
 
-import android.os.Handler;
-import android.os.Looper;
 import android.os.SystemClock;
+import android.view.Choreographer;
 
 import java.util.ArrayList;
 
 /**
- * Guest-side value animation driven by the main Looper.
+ * Guest-side value animation driven by the main Choreographer frame loop.
  *
  * This keeps the AOSP public surface used by guest apps while the VM owns the
  * frame pacing. Infinite animations are stopped by cancel()/end(), or by the
@@ -18,7 +17,6 @@ public class ValueAnimator extends Animator {
     public static final int REVERSE = 2;
     public static final int INFINITE = -1;
 
-    private static final long FRAME_DELAY_MS = 16L;
     private static final int VALUE_FLOAT = 0;
     private static final int VALUE_ARGB = 1;
     private static final int VALUE_OBJECT = 2;
@@ -27,14 +25,15 @@ public class ValueAnimator extends Animator {
         void onAnimationUpdate(ValueAnimator animation);
     }
 
-    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private Choreographer mChoreographer;
     private final ArrayList<AnimatorUpdateListener> mUpdateListeners =
             new ArrayList<AnimatorUpdateListener>();
     private final ArrayList<AnimatorListener> mListeners =
             new ArrayList<AnimatorListener>();
-    private final Runnable mPulse = new Runnable() {
+    private final Choreographer.FrameCallback mFrameCallback =
+            new Choreographer.FrameCallback() {
         @Override
-        public void run() {
+        public void doFrame(long frameTimeNanos) {
             pulse();
         }
     };
@@ -264,7 +263,8 @@ public class ValueAnimator extends Animator {
         mLastRepeatCycle = -1;
         mStartTime = SystemClock.uptimeMillis() + mStartDelay;
         notifyStart();
-        mHandler.post(mPulse);
+        mChoreographer = Choreographer.getMainInstance();
+        mChoreographer.postFrameCallback(mFrameCallback);
     }
 
     @Override
@@ -275,7 +275,9 @@ public class ValueAnimator extends Animator {
         boolean wasRunning = mRunning;
         mRunning = false;
         mStarted = false;
-        mHandler.removeCallbacks(mPulse);
+        if (mChoreographer != null) {
+            mChoreographer.removeFrameCallback(mFrameCallback);
+        }
         if (wasRunning) {
             notifyCancel();
         }
@@ -290,7 +292,9 @@ public class ValueAnimator extends Animator {
         applyFraction(1f, false);
         mRunning = false;
         mStarted = false;
-        mHandler.removeCallbacks(mPulse);
+        if (mChoreographer != null) {
+            mChoreographer.removeFrameCallback(mFrameCallback);
+        }
         notifyEnd();
     }
 
@@ -310,7 +314,7 @@ public class ValueAnimator extends Animator {
         }
         long now = SystemClock.uptimeMillis();
         if (now < mStartTime) {
-            mHandler.postDelayed(mPulse, Math.max(1L, mStartTime - now));
+            mChoreographer.postFrameCallback(mFrameCallback);
             return;
         }
 
@@ -337,7 +341,7 @@ public class ValueAnimator extends Animator {
         }
         applyFraction(fraction, true);
         if (mRunning) {
-            mHandler.postDelayed(mPulse, FRAME_DELAY_MS);
+            mChoreographer.postFrameCallback(mFrameCallback);
         }
     }
 

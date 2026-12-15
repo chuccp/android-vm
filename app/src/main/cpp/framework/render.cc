@@ -671,6 +671,71 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
 
 // ProgressBar.onMeasure：横向进度条固有高度 16dp（AOSP 主题样式近似面；
 // 宿主物化 ProgressBar 用真实控件自绘）。
+// Guest View.draw (Java path) calls these two entry points around onDraw.
+// The C++ ViewDraw intrinsic above is only installed when a class has no
+// Java draw body; runtime-lib View.draw therefore needs this explicit seam
+// to keep the custom-draw stream captured for the Scene exporter.
+struct ViewDrawCapture {
+  VMState& state;
+  VObject* view;
+  Canvas* canvas;
+  dexvm::render::DrawSink* previous;
+  dexvm::render::DrawCommandRecorder recorder;
+  ViewDrawTeeSink tee;
+
+  ViewDrawCapture(VMState& s, VObject* v, Canvas* c)
+      : state(s), view(v), canvas(c), previous(c->draw_sink()),
+        tee(previous, &recorder) {}
+};
+
+thread_local std::vector<ViewDrawCapture*> g_view_draw_captures;
+
+void ResetViewDrawCaptures() {
+  for (ViewDrawCapture* frame : g_view_draw_captures) {
+    if (frame->canvas != nullptr) frame->canvas->SetDrawSink(frame->previous);
+    delete frame;
+  }
+  g_view_draw_captures.clear();
+}
+
+Value ViewBeginViewDraw(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 1 || args[0].ref == nullptr) return Value{};
+  if (!GuestViewOwnsCanvasDraw(self)) return Value{};
+  Canvas* cx = UnwrapCanvas(state, args[0].ref);
+  if (cx == nullptr) return Value{};
+  // The Java draw path calls this for every view, including framework views
+  // and groups; only app-owned onDraw implementations are captured.
+  ViewDrawCapture* frame = new ViewDrawCapture(state, self, cx);
+  frame->canvas->SetDrawSink(&frame->tee);
+  g_view_draw_captures.push_back(frame);
+  Value result{};
+  result.i = 1;
+  return result;
+}
+
+Value ViewEndViewDraw(VMState& state, VObject* self, const Value* args, size_t n,
+                      bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 3) return Value{};
+  if (args[1].i == 0) return Value{};
+  if (args[0].ref == nullptr) return Value{};
+  Canvas* cx = UnwrapCanvas(state, args[0].ref);
+  if (cx == nullptr || g_view_draw_captures.empty()) return Value{};
+  ViewDrawCapture* frame = g_view_draw_captures.back();
+  if (frame->view != self || frame->canvas != cx) return Value{};
+  g_view_draw_captures.pop_back();
+  frame->canvas->SetDrawSink(frame->previous);
+  if (args[2].i != 0) {
+    state.guest.view_draws[self] = frame->recorder.stream();
+  } else {
+    state.guest.view_draws.erase(self);
+  }
+  delete frame;
+  return Value{};
+}
+
 Value PBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
@@ -702,37 +767,6 @@ Value SBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
 }
 
 // ViewGroup.onDraw：递归 draw 子 View（按 mLeft/mTop 平移；docs 19.4 draw 递归）。
-Value VGOnDraw(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  *ok = true;
-  if (n < 1) {
-    *ok = false;
-    return Value{};
-  }
-  Canvas* cx = UnwrapCanvas(state, args[0].ref);
-  if (cx == nullptr) {
-    *ok = false;
-    return Value{};
-  }
-  VArray* children = ViewChildren(self);
-  if (children == nullptr) return Value{};
-  for (int32_t i = 0; i < children->length; i++) {
-    ObjHeader* ref = GetArrRef(children, i);
-    if (ref == nullptr) continue;
-    VObject* child = reinterpret_cast<VObject*>(ref);
-    int32_t l = ViewI(child, "mLeft");
-    int32_t t = ViewI(child, "mTop");
-    cx->Translate(l, t);
-    bool child_ok =
-        CallVirtual(state, child, "draw", {"Landroid/graphics/Canvas;"}, "V", args, 1, nullptr);
-    cx->Translate(-l, -t);
-    if (!child_ok) {
-      *ok = false;
-      return Value{};
-    }
-  }
-  return Value{};
-}
-
 // 子 View 布局参数（资源布局面：LinearLayout$LayoutParams/MarginLayoutParams）。
 // width/height：-1 match_parent / -2 wrap_content / 像素；margin 四向。
 struct ChildLp {
@@ -2869,6 +2903,10 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "layout", {"I", "I", "I", "I"}, "V", kAccPublic, ViewLayout);
   AddIntrinsic(view, "onLayout", {"Z", "I", "I", "I", "I"}, "V", kAccPublic, NoOp);
   AddIntrinsic(view, "draw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, ViewDraw);
+  AddIntrinsic(view, "beginViewDraw", {"Landroid/graphics/Canvas;"}, "Z", kAccPrivate,
+               ViewBeginViewDraw);
+  AddIntrinsic(view, "endViewDraw", {"Landroid/graphics/Canvas;", "Z", "Z"}, "V",
+               kAccPrivate, ViewEndViewDraw);
   AddIntrinsic(view, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, NoOp);
   AddIntrinsic(view, "setMeasuredDimension", {"I", "I"}, "V", kAccPublic, SetMeasuredDimension);
   AddIntrinsic(view, "getMeasuredWidth", {}, "I", kAccPublic, GetMeasuredWidth);
@@ -3012,8 +3050,6 @@ void RegisterRenderPipeline(ClassLinker* linker) {
 
   // TextView 不在这里注册：它是反射面（HostBridgeResolveClass）的宿主类，
   // 语义归宿主 Java，C++ 不复制它的公开方法面。
-  // ViewGroup：递归 draw 子 View
-  AddIntrinsic(view_group, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, VGOnDraw);
   AddIntrinsic(view_group, "setClipChildren", {"Z"}, "V", kAccPublic,
                ViewGroupSetClipChildren);
   AddIntrinsic(view_group, "getClipChildren", {}, "Z", kAccPublic,
@@ -3232,6 +3268,7 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     return false;
   }
   DispatchViewComputeScroll(state, content_view);
+  ResetViewDrawCaptures();
   state.guest.view_draws.clear();
   Canvas canvas(width, height);
   canvas.BeginFrame();  // 缝A：帧起点（命令流清零）

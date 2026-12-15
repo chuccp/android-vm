@@ -73,8 +73,8 @@ public final class Choreographer {
         return sThreadInstance.get();
     }
 
-    /** VM-internal access to the main UI Choreographer. */
-    static Choreographer getMainInstance() {
+    /** Main UI Choreographer used by the VM frame loop and animation pump. */
+    public static Choreographer getMainInstance() {
         synchronized (sLock) {
             if (sMainInstance == null) {
                 Looper main = Looper.getMainLooper();

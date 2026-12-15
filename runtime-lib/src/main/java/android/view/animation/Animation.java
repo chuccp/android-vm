@@ -1,10 +1,9 @@
 package android.view.animation;
 
 import android.content.Context;
-import android.os.Handler;
-import android.os.Looper;
 import android.os.SystemClock;
 import android.view.View;
+import android.view.Choreographer;
 
 /**
  * Guest tween animation with a main-Looper frame pump.
@@ -37,10 +36,11 @@ public abstract class Animation {
     protected int mParentWidth;
     protected int mParentHeight;
 
-    private final Handler mHandler = new Handler(Looper.getMainLooper());
-    private final Runnable mPulse = new Runnable() {
+    private Choreographer mChoreographer;
+    private final Choreographer.FrameCallback mFrameCallback =
+            new Choreographer.FrameCallback() {
         @Override
-        public void run() {
+        public void doFrame(long frameTimeNanos) {
             pulse();
         }
     };
@@ -55,7 +55,9 @@ public abstract class Animation {
     }
 
     public void reset() {
-        mHandler.removeCallbacks(mPulse);
+        if (mChoreographer != null) {
+            mChoreographer.removeFrameCallback(mFrameCallback);
+        }
         mView = null;
         mStartTime = -1L;
         mStarted = false;
@@ -65,7 +67,9 @@ public abstract class Animation {
 
     public void cancel() {
         if (!mStarted) return;
-        mHandler.removeCallbacks(mPulse);
+        if (mChoreographer != null) {
+            mChoreographer.removeFrameCallback(mFrameCallback);
+        }
         mStarted = false;
         mEnded = true;
         if (mListener != null) mListener.onAnimationEnd(this);
@@ -80,7 +84,8 @@ public abstract class Animation {
                 view.getParent() instanceof View ? ((View) view.getParent()).getWidth() : 0,
                 view.getParent() instanceof View ? ((View) view.getParent()).getHeight() : 0);
         if (mListener != null) mListener.onAnimationStart(this);
-        mHandler.post(mPulse);
+        mChoreographer = Choreographer.getMainInstance();
+        mChoreographer.postFrameCallback(mFrameCallback);
     }
 
     public long getStartOffset() {
@@ -176,6 +181,13 @@ public abstract class Animation {
         view.setAlpha(t.getAlpha());
     }
 
+    /** Applies this animation's interpolator and then its View transformation. */
+    protected void applyFractionToView(View view, float fraction) {
+        float value = Math.max(0f, Math.min(1f, fraction));
+        if (mInterpolator != null) value = mInterpolator.getInterpolation(value);
+        applyToView(view, value);
+    }
+
     public boolean willChangeBounds() {
         return true;
     }
@@ -196,7 +208,7 @@ public abstract class Animation {
         if (!mStarted || mView == null) return;
         long now = SystemClock.uptimeMillis();
         if (now < mStartTime) {
-            mHandler.postDelayed(mPulse, Math.max(1L, mStartTime - now));
+            mChoreographer.postFrameCallback(mFrameCallback);
             return;
         }
         long elapsed = now - mStartTime;
@@ -215,10 +227,9 @@ public abstract class Animation {
         }
         float fraction = (elapsed % duration) / (float) duration;
         if (mRepeatMode == REVERSE && (repeat & 1) == 1) fraction = 1f - fraction;
-        if (mInterpolator != null) fraction = mInterpolator.getInterpolation(fraction);
-        applyToView(mView, Math.max(0f, Math.min(1f, fraction)));
+        applyFractionToView(mView, fraction);
         mView.invalidate();
-        mHandler.postDelayed(mPulse, 16L);
+        mChoreographer.postFrameCallback(mFrameCallback);
     }
 
     public static class Transformation {

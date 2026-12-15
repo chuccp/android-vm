@@ -1,7 +1,10 @@
 package android.view;
 
 import android.content.Context;
+import android.animation.LayoutTransition;
+import android.graphics.Canvas;
 import android.util.AttributeSet;
+import android.view.animation.LayoutAnimationController;
 
 /**
  * Guest 侧 android.view.ViewGroup（lib owner）。
@@ -20,6 +23,8 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     /** AOSP 同形：当前子视图数量（缓存，避免每次取 length）。 */
     private int mChildrenCount;
+    private LayoutAnimationController mLayoutAnimation;
+    private LayoutTransition mLayoutTransition;
 
     public ViewGroup(Context context) {
         super(context);
@@ -39,6 +44,52 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     public int getChildCount() {
         return mChildrenCount;
+    }
+
+    public void setLayoutAnimation(LayoutAnimationController controller) {
+        mLayoutAnimation = controller;
+    }
+
+    public LayoutAnimationController getLayoutAnimation() {
+        return mLayoutAnimation;
+    }
+
+    public void startLayoutAnimation() {
+        if (mLayoutAnimation != null) {
+            mLayoutAnimation.start(this);
+        }
+    }
+
+    public void setLayoutTransition(LayoutTransition transition) {
+        mLayoutTransition = transition;
+    }
+
+    public LayoutTransition getLayoutTransition() {
+        return mLayoutTransition;
+    }
+
+    @Override
+    protected void dispatchDraw(Canvas canvas) {
+        final int count = mChildrenCount;
+        for (int i = 0; i < count; i++) {
+            final View child = mChildren[i];
+            if (child == null) continue;
+            drawChild(canvas, child, getDrawingTime());
+        }
+    }
+
+    /**
+     * Draws one child at its laid-out origin. Subclasses such as DrawerLayout
+     * override this to add decoration around the child; the VM canvas bridge
+     * captures both the decoration and the child's custom onDraw stream.
+     */
+    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
+        if (child == null || child.mVisibility != VISIBLE) return false;
+        final int save = canvas.save();
+        canvas.translate(child.mLeft, child.mTop);
+        child.draw(canvas);
+        canvas.restoreToCount(save);
+        return true;
     }
 
     public View getChildAt(int index) {

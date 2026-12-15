@@ -82,8 +82,13 @@ final class SceneUiQuery {
                 .put("surface_external_active", node.surfaceExternalActive())
                 .put("host_view_id", node.hostViewId())
                 .put("class", nodeKind(node.kind()))
+                .put("guest_class", node.className())
                 .put("node_kind", node.kind())
                 .put("content_kind", node.contentKind())
+                .put("draw_resource_id", node.drawResourceId)
+                .put("image_resource_id", node.imageResourceId)
+                .put("adapter_error", node.adapterError == null
+                        ? JSONObject.NULL : node.adapterError)
                 .put("render_path",
                         SceneSemantics.renderPathName(node.renderPath()))
                 .put("semantic_role",

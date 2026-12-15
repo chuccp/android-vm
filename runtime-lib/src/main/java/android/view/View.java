@@ -1,6 +1,7 @@
 package android.view;
 
 import android.content.Context;
+import android.content.VmContext;
 import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.graphics.Canvas;
@@ -609,12 +610,27 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         int saveCount = canvas.save();
         if (mScrollX != 0 || mScrollY != 0) canvas.translate(-mScrollX, -mScrollY);
         drawBackground(canvas);
-        onDraw(canvas);
+        boolean captureDraw = beginViewDraw(canvas);
+        boolean drawOk = false;
+        try {
+            onDraw(canvas);
+            drawOk = true;
+        } finally {
+            endViewDraw(canvas, captureDraw, drawOk);
+        }
         dispatchDraw(canvas);
         onDrawForeground(canvas);
         if (mOverlay != null) mOverlay.draw(canvas);
         canvas.restoreToCount(saveCount);
     }
+
+    /**
+     * VM-owned custom-draw capture seam. The implementation checks whether
+     * this view owns an app-level onDraw before recording canvas commands; the
+     * Java path keeps background/dispatch/foreground semantics intact.
+     */
+    private native boolean beginViewDraw(Canvas canvas);
+    private native void endViewDraw(Canvas canvas, boolean capture, boolean ok);
 
     protected void onDrawScrollBars(Canvas canvas) { }
     public void buildLayer() {
@@ -667,6 +683,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void invalidate() {
         // 只置脏：宿主按场景帧重绘，不再把 invalidate 送回 ART 线程。
         mPrivateDirty = true;
+        // The VM session loop owns frame pacing. Notify the native dirty seam
+        // so an invalidation-only change (property animation, custom onDraw
+        // phase, drawable) is reflected in the next Guest UI frame.
+        try {
+            VmContext.invalidate(this);
+        } catch (Throwable ignored) {
+        }
     }
 
     public void invalidate(int l, int t, int r, int b) {
@@ -707,6 +730,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         // still observe a later visibility/measure request from that subtree.
         // 只置位：宿主 traversal 由场景帧驱动，不再回调 ART 线程。
         mLayoutRequested = true;
+        try {
+            VmContext.requestLayout(this);
+        } catch (Throwable ignored) {
+        }
     }
 
     public boolean isLayoutRequested() {
@@ -1898,9 +1925,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void startAnimation(Animation animation) {
         setAnimation(animation);
+        if (animation != null) {
+            animation.start(this);
+        }
     }
 
     public void clearAnimation() {
+        if (mAnimation instanceof Animation) {
+            ((Animation) mAnimation).cancel();
+        }
         mAnimation = null;
     }
 
