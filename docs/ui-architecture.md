@@ -1,7 +1,7 @@
 # DexVM UI 架构规范（最终版）
 
-> 文档状态：当前实现架构规范  
-> 实现状态：与当前代码一致（SCN1 v10、宿主 Scene Runtime 模块化）  
+> 文档状态：架构规范  
+> 实现状态：核心架构已实现（SCN1 v10、宿主 Scene Runtime 模块化）；`Choreographer`/帧回调待实现  
 > 基线日期：2026-12-14  
 > 兼容目标：直接运行未经修改的 Android APK，不排除应用或 API 类别  
 > 适用范围：Guest View、Scene 协议、宿主 Scene Runtime、输入回灌和平台控件适配  
@@ -133,6 +133,30 @@ runtime-lib/src/main/java/android/graphics/**
 - 输出稳定 ViewSnapshot。
 
 Guest UI Runtime 不持有宿主 `jobject`，不读取宿主 View 字段。
+
+#### Choreographer 与帧回调（待实现）
+
+Guest UI Runtime 必须提供 `android.view.Choreographer` 及其
+`Choreographer.FrameCallback` 兼容面，最低要求包括：
+
+- `getInstance()`、`postFrameCallback()`、`postFrameCallbackDelayed()`、
+  `removeFrameCallback()`、`getFrameTimeNanos()`、`getFrameDelay()` 和
+  `setFrameDelay()`。
+- `getInstance()` 绑定当前 Guest 线程的 Looper；主 UI 线程实例使用主 Looper。
+- 帧回调必须在下一个 Guest UI 帧边界按注册顺序派发
+  `doFrame(long frameTimeNanos)`。已通过 `removeFrameCallback()` 移除的回调不得
+  再执行；延迟回调按延迟时间生效。
+- `View.postOnAnimation()` 和 `View.postOnAnimationDelayed()` 必须转为
+  Choreographer 帧回调，不得退化为普通 `Handler.post()`。
+- 帧回调、`Handler` 消息、输入和 `measure/layout/draw` 必须共用同一个 Guest UI
+  串行队列。帧回调在 traversal 之前派发，回调中触发的 `requestLayout()` /
+  `invalidate()` 必须由同一帧 traversal 处理并反映到 ViewSnapshot。
+- `frameTimeNanos` 使用 Guest 单调时钟的纳秒值，回调运行在主 Guest UI 线程。
+- 沿用每个 AppProcess 现有的主循环和帧节奏，不额外创建并行 UI 线程，也不建立
+  绕过主循环的第二套消息队列。
+
+当前实现缺口：`runtime-lib` 尚无 `android.view.Choreographer` 类，
+`View.postOnAnimation()` 目前直接转到普通主线程 `post`，不满足下一帧回调语义。
 
 ### 3.2 VM Scene Exporter
 
@@ -1073,6 +1097,17 @@ app/src/main/java/com/dexvm/host/scene/
 - action 回灌。
 - UI dump 与视觉节点身份一致。
 
+### 14.6 Choreographer 与帧调度（待实现）
+
+- `getInstance()` 在主 UI 线程返回绑定主 Looper 的实例。
+- `postFrameCallback()` 在下一帧执行且只执行一次，`frameTimeNanos` 单调递增。
+- `removeFrameCallback()` 后回调不再执行。
+- `postFrameCallbackDelayed()` 按延迟时间执行。
+- 同一帧内多次注册按顺序派发，不重复触发。
+- `View.postOnAnimation()` / `postOnAnimationDelayed()` 走 Choreographer 帧回调。
+- 回调中触发 `requestLayout()` / `invalidate()` 后，同帧 ViewSnapshot 反映变化。
+- 后台线程投递的帧回调仍在主 Guest UI 线程执行。
+
 ## 15. 完成定义
 
 最终版 UI 架构完成必须同时满足：
@@ -1087,6 +1122,7 @@ app/src/main/java/com/dexvm/host/scene/
 8. 宿主不从节点尺寸、层级或类名推断 App 业务状态。
 9. 未变化节点不重复创建或更新宿主 View。
 10. 协议、Scene、渲染、输入、无障碍和性能验收全部通过。
+11. `Choreographer`/`FrameCallback` 帧调度与 `View.postOnAnimation()` 验收通过。
 
 ## 16. 固定决策
 
@@ -1101,6 +1137,7 @@ app/src/main/java/com/dexvm/host/scene/
 | 输入入口 | 单一 InputRouter |
 | Scene 更新 | 原子提交、revision 校验 |
 | 宿主 View 生命周期 | Adapter binding + generation |
+| 帧回调 | Guest Choreographer 绑定主 Looper，在下一帧边界派发 |
 | 失败策略 | 显式错误并请求全量 Scene |
 
 本规范是 DexVM UI 的唯一正式实现口径。实现与本规范冲突时，以本规范为准。
