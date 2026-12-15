@@ -9,6 +9,7 @@
 // Canvas、Paint 宿主字体和少量尚缺的容器测量面提供 intrinsic。已有 guest code
 // 的同签名方法不会被 intrinsic 覆盖，登记见 RegisterRenderPipeline。
 #include "framework/render.h"
+#include "framework/view_root_runtime.h"
 
 #include <algorithm>
 #include <atomic>
@@ -3286,6 +3287,14 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
     // （知乎 BottomNav 的 onWindowVisibilityChanged 即此形态）；异常不失败首帧。
     dexvm::runtime::SetGuestViewAttached(state, true);
     if (content != nullptr) {
+      dexvm::framework::WindowManagerRuntime& windows =
+          dexvm::framework::WindowManagerFor(state);
+      windows.RegisterWindow(content,
+                             dexvm::session::GuestWindowType::kActivity, 0,
+                             static_cast<uint32_t>(state.guest.vm_process_id));
+      windows.UpdateBounds(content, 0, 0, width, height);
+      windows.SetFocus(content, true);
+      windows.SetVisibility(content, true);
       dexvm::runtime::DispatchViewAttached(state, content, true);
     }
     return true;

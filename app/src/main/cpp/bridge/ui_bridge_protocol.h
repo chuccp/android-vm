@@ -160,6 +160,8 @@ enum PropKey : uint16_t {
   kPropHostViewHandle = 93,     // kInt — real host View registry handle
   kPropWindowOverlayToken = 95, // kInt — 宿主弹层桥 token（PopupWindow/Dialog）
   kPropWindowOutsideTap = 96,   // kBool — 弹层外点关闭语义（Dialog 取消态）
+  kPropWindowId = 97,           // kInt — GuestWindow.windowId
+  kPropWindowType = 98,         // kInt — GuestWindowType（Activity/Dialog/Popup）
 };
 
 struct PropValue {

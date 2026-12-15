@@ -21,6 +21,7 @@
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/interpreter.h"
+#include "framework/view_root_runtime.h"
 #include "memory/heap.h"
 #include "model/object_access.h"
 #include "classpath/loader_registry.h"
@@ -1698,7 +1699,24 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           }
         }
       };
+  auto attach_window_props = [&](size_t node_index, VObject* root) {
+    if (root == nullptr || node_index >= snap.nodes.size()) return;
+    dexvm::framework::WindowManagerRuntime& windows =
+        dexvm::framework::WindowManagerFor(state);
+    dexvm::session::GuestWindow window;
+    if (!windows.FindByRoot(root, &window)) return;
+    windows.UpdateRootViewId(root, snap.nodes[node_index].handle.object_id);
+    Prop id;
+    id.key = kPropWindowId;
+    id.value = PropValue::Int(static_cast<int32_t>(window.window_id));
+    snap.nodes[node_index].props.push_back(std::move(id));
+    Prop type;
+    type.key = kPropWindowType;
+    type.value = PropValue::Int(static_cast<int32_t>(window.window_type));
+    snap.nodes[node_index].props.push_back(std::move(type));
+  };
   walk(content_view, kNoObject, 0);
+  attach_window_props(0, content_view);
   // Dialog / PopupWindow 窗口根：guest 侧登记的叠加内容树（Dialog 对象不出
   // guest；宿主只看到视图根 + kPropWindowDim/kPropWindowPopupToken）。逻辑
   // 窗口布局在 walk 前由 VM 完成。
@@ -1710,6 +1728,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
     const size_t before = snap.nodes.size();
     walk(dialogs[i].content, kNoObject, static_cast<uint32_t>(i + 1));
     if (snap.nodes.size() > before) {
+      attach_window_props(before, dialogs[i].content);
       Prop dim;
       dim.key = kPropWindowDim;
       dim.value = PropValue::Float(dialogs[i].dim);

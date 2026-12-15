@@ -47,6 +47,7 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
+#include "framework/view_root_runtime.h"
 #include "classpath/loader_registry.h"
 #include "apk_resources/session.h"
 
@@ -1215,6 +1216,7 @@ void GuestRuntimeReset(VMState* state) {
   g_in_guest_main.store(false, std::memory_order_release);
   g_main_done.store(false, std::memory_order_release);
   g_session_state.store(nullptr, std::memory_order_release);
+  dexvm::framework::ResetWindowManagerForState(state);
 }
 
 void GuestYieldPoint() {

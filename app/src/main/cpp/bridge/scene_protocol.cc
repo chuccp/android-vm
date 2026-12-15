@@ -507,7 +507,8 @@ bool ResourceEqual(const render::SceneResource& a,
 }
 
 bool LayerEqual(const render::SceneLayer& a, const render::SceneLayer& b) {
-  return a.layer_id == b.layer_id && a.root_id == b.root_id &&
+  return a.layer_id == b.layer_id && a.window_id == b.window_id &&
+         a.root_id == b.root_id &&
          a.kind == b.kind && a.z_order == b.z_order && a.modal == b.modal &&
          a.dim_color == b.dim_color && a.dim_alpha == b.dim_alpha &&
          a.focus_scope == b.focus_scope &&
@@ -583,9 +584,23 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     layer.z_order = static_cast<int32_t>(frame.layers.size());
     const bool popup = FindProp(node, kPropWindowPopupToken) != nullptr;
     const bool dialog = FindProp(node, kPropWindowDim) != nullptr;
-    layer.kind = popup ? SceneLayerKind::kPopup
-                       : dialog ? SceneLayerKind::kDialog
-                                : SceneLayerKind::kApp;
+    const int32_t window_id = IntProp(node, kPropWindowId, 0);
+    layer.window_id =
+        window_id > 0 ? static_cast<uint32_t>(window_id) : layer.layer_id;
+    const int32_t window_type = IntProp(node, kPropWindowType, 0);
+    if (window_type == 1) {
+      layer.kind = SceneLayerKind::kApp;
+    } else if (window_type == 2) {
+      layer.kind = SceneLayerKind::kDialog;
+    } else if (window_type == 3) {
+      layer.kind = SceneLayerKind::kPopup;
+    } else if (window_type == 4) {
+      layer.kind = SceneLayerKind::kSystemOverlay;
+    } else {
+      layer.kind = popup ? SceneLayerKind::kPopup
+                         : dialog ? SceneLayerKind::kDialog
+                                  : SceneLayerKind::kApp;
+    }
     layer.dim_alpha = FloatProp(node, kPropWindowDim, 0.0f);
     layer.modal = layer.kind == SceneLayerKind::kDialog ||
                   layer.kind == SceneLayerKind::kSystemOverlay;
@@ -604,6 +619,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   if (frame.layers.empty() && !snapshot.nodes.empty()) {
     SceneLayer layer;
     layer.layer_id = 1;
+    layer.window_id = layer.layer_id;
     layer.root_id = snapshot.nodes.front().handle.object_id;
     layer_by_root[layer.root_id] = layer.layer_id;
     frame.layers.push_back(layer);

@@ -25,6 +25,7 @@
 #include "core/framework_api/misc.h"
 #include "core/gc.h"
 #include "core/interpreter.h"
+#include "framework/view_root_runtime.h"
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -67,6 +68,20 @@ struct DialogEntry {
   int32_t y = 0;
   uint32_t token = 0;
 };
+
+void RegisterGuestWindow(VMState& state, DialogEntry& entry) {
+  dexvm::framework::WindowManagerRuntime& windows =
+      dexvm::framework::WindowManagerFor(state);
+  const dexvm::session::GuestWindowType type =
+      entry.kind == 1 ? dexvm::session::GuestWindowType::kPopup
+                      : dexvm::session::GuestWindowType::kDialog;
+  windows.RegisterWindow(entry.content, type, entry.token,
+                         static_cast<uint32_t>(state.guest.vm_process_id));
+  windows.SetVisibility(entry.content, true);
+  if (type == dexvm::session::GuestWindowType::kDialog) {
+    windows.SetFocus(entry.content, true);
+  }
+}
 
 // 窗口登记表（进程级共享；锁 = g_dialog_mu）。
 std::mutex g_dialog_mu;
@@ -251,6 +266,9 @@ void LayoutOne(VMState& state, DialogEntry& e) {
   if (!CallVirtual(state, e.content, "layout", {"I", "I", "I", "I"}, "V", bounds, 4, nullptr)) {
     if (state.HasPendingException()) state.ClearException();
     Diag("layout failed", "content=" + std::to_string(reinterpret_cast<uintptr_t>(e.content)));
+  } else {
+    dexvm::framework::WindowManagerFor(state).UpdateBounds(
+        e.content, left, top, left + cw, top + ch);
   }
 }
 
@@ -299,6 +317,7 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
     }
     if (!replaced) reg.push_back(entry);
   }
+  RegisterGuestWindow(state, entry);
   EnsureDialogRootsRegistered();
   // 布局在锁外做（LayoutOne 会回调 guest 代码）。
   std::vector<DialogEntry> snapshot;
@@ -319,23 +338,27 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
 
 Value VmDialogDismiss(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
-  (void)state;
   *ok = true;
   if (n < 1 || args[0].ref == nullptr) return Value{};
   VObject* dialog = reinterpret_cast<VObject*>(args[0].ref);
   bool removed = false;
+  VObject* removed_content = nullptr;
   {
     std::lock_guard<std::mutex> lk(g_dialog_mu);
     auto& reg = Registry();
     for (auto it = reg.begin(); it != reg.end(); ++it) {
       if (it->dialog == dialog) {
+        removed_content = it->content;
         reg.erase(it);
         removed = true;
         break;
       }
     }
   }
-  if (removed) RequestGuestLayout(state);
+  if (removed) {
+    dexvm::framework::WindowManagerFor(state).RemoveWindow(removed_content);
+    RequestGuestLayout(state);
+  }
   return Value{};
 }
 
@@ -380,6 +403,7 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
     }
     if (!replaced) reg.push_back(entry);
   }
+  RegisterGuestWindow(state, entry);
   EnsureDialogRootsRegistered();
   // 用登记后的条目布局（替换位置可能不在表尾）；锁外做（回调 guest 代码）。
   std::vector<DialogEntry> snapshot;
@@ -397,14 +421,15 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
 }
 
 void DismissPopupWindow(VMState& state, VObject* popup) {
-  (void)state;
   if (popup == nullptr) return;
   bool removed = false;
+  VObject* removed_content = nullptr;
   {
     std::lock_guard<std::mutex> lk(g_dialog_mu);
     auto& reg = Registry();
     for (auto it = reg.begin(); it != reg.end(); ++it) {
       if (it->dialog == popup) {
+        removed_content = it->content;
         reg.erase(it);
         removed = true;
         break;
@@ -412,6 +437,7 @@ void DismissPopupWindow(VMState& state, VObject* popup) {
     }
   }
   if (removed) {
+    dexvm::framework::WindowManagerFor(state).RemoveWindow(removed_content);
     Diag("dismiss popup", "content=" + std::to_string(reinterpret_cast<uintptr_t>(popup)));
     RequestGuestLayout(state);
   }
@@ -464,18 +490,23 @@ bool CancelDialogByToken(VMState& state, uint32_t token) {
   }
   // cancel() 抛异常时也要摘掉已登记窗口，避免宿主被一个不可关闭的层卡住。
   bool removed = false;
+  VObject* removed_content = nullptr;
   {
     std::lock_guard<std::mutex> lk(g_dialog_mu);
     auto& reg = Registry();
     for (auto it = reg.begin(); it != reg.end(); ++it) {
       if (it->dialog == dialog) {
+        removed_content = it->content;
         reg.erase(it);
         removed = true;
         break;
       }
     }
   }
-  if (removed) RequestGuestLayout(state);
+  if (removed) {
+    dexvm::framework::WindowManagerFor(state).RemoveWindow(removed_content);
+    RequestGuestLayout(state);
+  }
   return true;
 }
 

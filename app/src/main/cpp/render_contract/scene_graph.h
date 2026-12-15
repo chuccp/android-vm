@@ -326,6 +326,7 @@ struct SceneNode {
 
 struct SceneLayer {
   uint32_t layer_id = 0;
+  uint32_t window_id = 0;
   uint32_t root_id = kSceneNoId;
   SceneLayerKind kind = SceneLayerKind::kApp;
   int32_t z_order = 0;

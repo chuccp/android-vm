@@ -11,6 +11,10 @@
 
 #include "render_contract/draw_model.h"
 
+namespace dexvm::framework {
+class WindowManagerRuntime;
+}
+
 namespace dexvm::runtime {
 
 struct VObject;
@@ -178,6 +182,7 @@ struct GuestVmState {
   int32_t vm_uid = 0;
   int32_t vm_child_process_id = 0;
   int32_t host_process_id = 0;
+  dexvm::framework::WindowManagerRuntime* window_manager = nullptr;
 };
 
 }  // namespace dexvm::runtime
