@@ -2,6 +2,7 @@ package android.widget;
 
 import android.content.Context;
 import android.util.AttributeSet;
+import android.view.View;
 /**
  * Guest 侧 android.widget.ScrollView（lib owner）。
  *
@@ -24,5 +25,38 @@ public class ScrollView extends FrameLayout {
 
     public ScrollView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+    }
+
+    private int maxScrollY() {
+        int contentHeight = 0;
+        for (int i = 0; i < getChildCount(); i++) {
+            View child = getChildAt(i);
+            if (child == null || child.getVisibility() == GONE) continue;
+            contentHeight = Math.max(contentHeight, child.getBottom() + getPaddingBottom());
+        }
+        return Math.max(0, contentHeight - getHeight());
+    }
+
+    @Override
+    public void scrollTo(int x, int y) {
+        if (y < 0) y = 0;
+        int max = maxScrollY();
+        if (y > max) y = max;
+        super.scrollTo(x, y);
+    }
+
+    @Override
+    public boolean canScrollVertically(int direction) {
+        if (direction < 0) return getScrollY() > 0;
+        if (direction > 0) return getScrollY() < maxScrollY();
+        return false;
+    }
+
+    public void smoothScrollTo(int x, int y) {
+        scrollTo(x, y);
+    }
+
+    public void smoothScrollBy(int dx, int dy) {
+        scrollBy(dx, dy);
     }
 }

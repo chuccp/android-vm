@@ -734,23 +734,19 @@ std::string DispatchGuestKeyEvent(VMState* vm_state, VObject* content,
   VObject* focused = current_focus();
   VObject* target = focused != nullptr ? focused : content;
   std::string status = "unhandled";
-  for (int depth = 0; target != nullptr && depth < 64; ++depth) {
+  // Android dispatches a key event to the focused child only; the parent's
+  // onKey listener is not consulted while a descendant owns focus. Walking
+  // the whole parent chain here let a focused ScrollView's arrow handler steal
+  // keys from the poster/card children that were just focused.
+  if (target != nullptr) {
     Value handled{};
     if (!CallVirtual(*vm_state, target, "dispatchKeyEvent",
                      {"Landroid/view/KeyEvent;"}, "Z", &event_arg, 1,
                      &handled)) {
       if (vm_state->HasPendingException()) vm_state->ClearException();
-      break;
-    }
-    if (handled.i != 0) {
+    } else if (handled.i != 0) {
       status = "handled";
-      break;
     }
-    VField* parent_field = FindInstanceField(target->klass, "mParent");
-    target = parent_field == nullptr
-                 ? nullptr
-                 : reinterpret_cast<VObject*>(
-                       GetRefField(target, parent_field->offset));
   }
   if (status == "unhandled" && (source.action == 0 || source.action == 1) &&
       activity != nullptr) {

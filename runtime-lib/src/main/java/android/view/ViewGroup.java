@@ -340,6 +340,18 @@ public abstract class ViewGroup extends View implements ViewParent {
         return null;
     }
 
+    @Override
+    public void addFocusables(ArrayList<View> views, int direction, int focusableMode) {
+        if (views == null || getVisibility() != VISIBLE) return;
+        for (int i = 0; i < mChildrenCount; i++) {
+            View child = mChildren[i];
+            if (child != null) child.addFocusables(views, direction, focusableMode);
+        }
+        if (isFocusable()) {
+            super.addFocusables(views, direction, focusableMode);
+        }
+    }
+
     private static void collectFocusables(View view, ArrayList<View> out) {
         if (view == null || view.getVisibility() != VISIBLE) return;
         if (view.isFocusable() && view.isEnabled()) out.add(view);
@@ -362,6 +374,16 @@ public abstract class ViewGroup extends View implements ViewParent {
             }
         }
         return null;
+    }
+
+    private static boolean isAncestorOf(View ancestor, View view) {
+        if (ancestor == null || view == null) return false;
+        ViewParent parent = view.getParent();
+        while (parent instanceof View) {
+            if (parent == ancestor) return true;
+            parent = ((View) parent).getParent();
+        }
+        return false;
     }
 
     private static void boundsInRoot(View view, int[] out) {
@@ -404,22 +426,41 @@ public abstract class ViewGroup extends View implements ViewParent {
             }
             if (explicitId != 0 && explicitId != View.NO_ID) {
                 View explicit = findViewWithId(root, explicitId);
-                if (explicit != null && explicit != focused && explicit.isShown()
+                if (explicit != null && explicit != focused
+                        && !isAncestorOf(explicit, focused) && explicit.isShown()
                         && explicit.isFocusable() && explicit.isEnabled()) {
                     return explicit;
                 }
             }
         }
 
+        // 滚动容器本身获得焦点时，方向键应先把焦点交给可见的内容，
+        // 而不是按容器中心跳到容器外的底栏或旁边的控件。滚动容器的
+        // 中心通常落在内容上方，几何搜索会直接跳过海报/卡片。
+        if (focused instanceof ViewGroup && isScrollContainer(focused)) {
+            boolean scrollAxis = focused instanceof android.widget.HorizontalScrollView
+                    ? (direction == View.FOCUS_LEFT || direction == View.FOCUS_RIGHT)
+                    : (direction == View.FOCUS_UP || direction == View.FOCUS_DOWN);
+            if (scrollAxis) {
+                View first = enterScrollContainer((ViewGroup) focused, direction);
+                return first;
+            }
+        }
+
         if (focused == null) return focusables.get(0);
 
         if (direction == View.FOCUS_FORWARD || direction == View.FOCUS_BACKWARD) {
-            int index = focusables.indexOf(focused);
-            if (index < 0) return focusables.get(0);
-            if (direction == View.FOCUS_FORWARD) {
-                return index + 1 < focusables.size() ? focusables.get(index + 1) : null;
+            ArrayList<View> order = new ArrayList<>();
+            for (View view : focusables) {
+                if (!isAncestorOf(view, focused)) order.add(view);
             }
-            return index > 0 ? focusables.get(index - 1) : null;
+            if (order.isEmpty()) return null;
+            int index = order.indexOf(focused);
+            if (index < 0) return order.get(0);
+            if (direction == View.FOCUS_FORWARD) {
+                return index + 1 < order.size() ? order.get(index + 1) : null;
+            }
+            return index > 0 ? order.get(index - 1) : null;
         }
 
         int[] current = new int[4];
@@ -429,7 +470,10 @@ public abstract class ViewGroup extends View implements ViewParent {
         View best = null;
         float bestScore = Float.MAX_VALUE;
         for (View candidate : focusables) {
-            if (candidate == focused || !candidate.isShown()) continue;
+            if (candidate == focused || isAncestorOf(candidate, focused)
+                    || !candidate.isShown()) {
+                continue;
+            }
             int[] rect = new int[4];
             boundsInRoot(candidate, rect);
             float x = (rect[0] + rect[2]) * 0.5f;
@@ -473,6 +517,135 @@ public abstract class ViewGroup extends View implements ViewParent {
             if (score < bestScore) {
                 bestScore = score;
                 best = candidate;
+            }
+        }
+        return best;
+    }
+
+    private static boolean isScrollContainer(View view) {
+        return view instanceof android.widget.ScrollView
+                || view instanceof android.widget.HorizontalScrollView;
+    }
+
+    private static View enterScrollContainer(ViewGroup container, int direction) {
+        boolean horizontal = container instanceof android.widget.HorizontalScrollView;
+        boolean enter;
+        if (horizontal) {
+            enter = direction == View.FOCUS_LEFT || direction == View.FOCUS_RIGHT;
+        } else {
+            enter = direction == View.FOCUS_UP || direction == View.FOCUS_DOWN;
+        }
+        if (!enter) return null;
+
+        int[] viewport = new int[4];
+        boundsInRoot(container, viewport);
+        ArrayList<View> children = new ArrayList<>();
+        ArrayList<View> visible = new ArrayList<>();
+        ArrayList<int[]> visibleRects = new ArrayList<>();
+        for (int i = 0; i < container.getChildCount(); i++) {
+            collectFocusables(container.getChildAt(i), children);
+        }
+        for (View candidate : children) {
+            if (!candidate.isShown()) continue;
+            int[] rect = new int[4];
+            boundsInRoot(candidate, rect);
+            boolean intersects =
+                    Math.min(viewport[2], rect[2]) > Math.max(viewport[0], rect[0])
+                            && Math.min(viewport[3], rect[3]) > Math.max(viewport[1], rect[1]);
+            if (!intersects) continue;
+            visible.add(candidate);
+            visibleRects.add(rect);
+        }
+        if (visible.isEmpty()) return null;
+
+        // The app asks focusSearch() on the scroll viewport even while one of its
+        // children owns focus. In that case continue from that child; otherwise a
+        // partly visible button at the top would keep pulling focus back to itself
+        // and the viewport would never scroll to the next row of cards.
+        View focusedChild = container.findFocus();
+        if (focusedChild == container) focusedChild = null;
+        if (focusedChild != null) {
+            int[] current = new int[4];
+            boundsInRoot(focusedChild, current);
+            float currentX = (current[0] + current[2]) * 0.5f;
+            float currentY = (current[1] + current[3]) * 0.5f;
+            View best = null;
+            float bestScore = Float.MAX_VALUE;
+            for (int i = 0; i < visible.size(); i++) {
+                View candidate = visible.get(i);
+                if (candidate == focusedChild) continue;
+                int[] rect = visibleRects.get(i);
+                float x = (rect[0] + rect[2]) * 0.5f;
+                float y = (rect[1] + rect[3]) * 0.5f;
+                float dx = x - currentX;
+                float dy = y - currentY;
+                boolean inDirection = false;
+                boolean overlap = false;
+                float major = 0f;
+                float minor = 0f;
+                switch (direction) {
+                    case View.FOCUS_UP:
+                        inDirection = dy < -1f;
+                        major = -dy;
+                        minor = Math.abs(dx);
+                        overlap = Math.min(current[2], rect[2]) > Math.max(current[0], rect[0]);
+                        break;
+                    case View.FOCUS_DOWN:
+                        inDirection = dy > 1f;
+                        major = dy;
+                        minor = Math.abs(dx);
+                        overlap = Math.min(current[2], rect[2]) > Math.max(current[0], rect[0]);
+                        break;
+                    case View.FOCUS_LEFT:
+                        inDirection = dx < -1f;
+                        major = -dx;
+                        minor = Math.abs(dy);
+                        overlap = Math.min(current[3], rect[3]) > Math.max(current[1], rect[1]);
+                        break;
+                    case View.FOCUS_RIGHT:
+                        inDirection = dx > 1f;
+                        major = dx;
+                        minor = Math.abs(dy);
+                        overlap = Math.min(current[3], rect[3]) > Math.max(current[1], rect[1]);
+                        break;
+                    default:
+                        break;
+                }
+                if (!inDirection) continue;
+                float score = major + (overlap ? minor * 0.25f : minor * 2f);
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = candidate;
+                }
+            }
+            return best;
+        }
+
+        View best = null;
+        int[] bestRect = null;
+        for (int i = 0; i < visible.size(); i++) {
+            View candidate = visible.get(i);
+            int[] rect = visibleRects.get(i);
+            if (best == null) {
+                best = candidate;
+                bestRect = rect;
+                continue;
+            }
+            boolean better;
+            if (horizontal) {
+                if (direction == View.FOCUS_RIGHT) {
+                    better = rect[0] < bestRect[0];
+                } else {
+                    better = rect[2] > bestRect[2];
+                }
+            } else if (direction == View.FOCUS_DOWN) {
+                better = rect[1] < bestRect[1];
+            } else {
+                better = rect[3] > bestRect[3];
+            }
+            if (better) {
+                best = candidate;
+                bestRect = rect;
             }
         }
         return best;
