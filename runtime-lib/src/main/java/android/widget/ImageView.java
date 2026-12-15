@@ -2,6 +2,7 @@ package android.widget;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.View;
@@ -27,6 +28,7 @@ public class ImageView extends View {
     }
 
     private Drawable mDrawable;
+    private int mImageResource;
     private int mImageAlpha = 255;
     private ScaleType mScaleType = ScaleType.FIT_CENTER;
     private int mImageTintColor;
@@ -58,6 +60,7 @@ public class ImageView extends View {
     }
 
     public void setImageDrawable(Drawable drawable) {
+        mImageResource = 0;
         mDrawable = drawable;
         if (drawable != null) {
             drawable.setCallback(null);
@@ -71,14 +74,19 @@ public class ImageView extends View {
     }
 
     public void setImageResource(int resId) {
-        if (resId == 0) {
-            setImageDrawable(null);
-        }
-        // 资源解码由宿主资源面承接；状态面只记录“已设置资源”。
+        mImageResource = resId;
+        // 位图资源由宿主按 resource id 从 guest APK 装载；guest 侧不再做
+        // Resources.getDrawable（当前资源面只支持颜色/XML drawable）。
+        mDrawable = null;
+        invalidate();
     }
 
     public void setImageBitmap(Bitmap bitmap) {
-        if (bitmap == null) setImageDrawable(null);
+        if (bitmap == null) {
+            setImageDrawable(null);
+        } else {
+            setImageDrawable(new BitmapDrawable(getResources(), bitmap));
+        }
     }
 
     public void setImageURI(Object uri) {
