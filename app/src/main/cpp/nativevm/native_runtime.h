@@ -122,6 +122,7 @@ private:
   bool HandleExternal(uint64_t token, A64Cpu &cpu, std::string *error);
   bool HandleGuestSyscall(A64Cpu &cpu, std::string *error);
   bool EnsureMainThread(std::string *error);
+  bool InitializeGuestStdio(std::string *error);
   NativeCallResult CallInternal(uint64_t address,
                                 const std::vector<uint64_t> &arguments);
   bool ResolveIfuncs(ElfImage &image, std::string *error);
@@ -159,6 +160,7 @@ private:
   uint64_t guest_environ_storage_ = 0;
   std::mutex allocation_mutex_;
   std::map<uint64_t, size_t> allocations_;
+  uint64_t guest_stdio_globals_ = 0;
   struct GuestDirectoryState;
   std::map<uint64_t, std::unique_ptr<GuestDirectoryState>> guest_directories_;
   struct GuestFileState;

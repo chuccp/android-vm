@@ -27,6 +27,25 @@ std::shared_ptr<GuestFutexTable::Waiter> GuestFutexTable::PopWaiterLocked(
   return nullptr;
 }
 
+std::shared_ptr<GuestFutexTable::Waiter>
+GuestFutexTable::PopMatchingWaiterLocked(Bucket& bucket, uint32_t bitset) {
+  for (auto it = bucket.waiters.begin(); it != bucket.waiters.end();) {
+    auto waiter = *it;
+    if (!waiter->queued) {
+      it = bucket.waiters.erase(it);
+      continue;
+    }
+    if ((waiter->bitset & bitset) == 0) {
+      ++it;
+      continue;
+    }
+    bucket.waiters.erase(it);
+    waiter->queued = false;
+    return waiter;
+  }
+  return nullptr;
+}
+
 void GuestFutexTable::RemoveWaiterLocked(
     const std::shared_ptr<Waiter>& waiter) {
   Bucket* bucket = FindBucketLocked(waiter->address, false);
@@ -42,11 +61,13 @@ void GuestFutexTable::RemoveWaiterLocked(
 
 int GuestFutexTable::Wait(uint64_t address, GuestThread* thread,
                           TimePoint deadline, bool timed,
-                          const Recheck& recheck) {
-  if (address == 0 || thread == nullptr || !recheck) return EINVAL;
+                          uint32_t bitset, const Recheck& recheck) {
+  if (address == 0 || thread == nullptr || !recheck || bitset == 0)
+    return EINVAL;
   auto waiter = std::make_shared<Waiter>();
   waiter->address = address;
   waiter->thread = thread;
+  waiter->bitset = bitset;
   std::unique_lock<std::mutex> lock(mutex_);
   const int initial = recheck();
   if (initial != 0) return initial;
@@ -66,13 +87,14 @@ int GuestFutexTable::Wait(uint64_t address, GuestThread* thread,
   return completed ? EAGAIN : ETIMEDOUT;
 }
 
-int GuestFutexTable::Wake(uint64_t address, unsigned count) {
+int GuestFutexTable::Wake(uint64_t address, unsigned count, uint32_t bitset) {
+  if (bitset == 0) return EINVAL;
   std::lock_guard<std::mutex> lock(mutex_);
   Bucket* bucket = FindBucketLocked(address, false);
   if (bucket == nullptr) return 0;
   unsigned woken = 0;
   while (woken < count) {
-    auto waiter = PopWaiterLocked(*bucket);
+    auto waiter = PopMatchingWaiterLocked(*bucket, bitset);
     if (!waiter) break;
     waiter->woken = true;
     waiter->changed.notify_one();

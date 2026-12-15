@@ -56,6 +56,8 @@ bool HandleCtype(const std::string& name, int value, A64Cpu& cpu,
 void VisitGuestStringSymbols(const GuestStringSymbolVisitor& visitor) {
   const char* symbols[] = {
       "strcpy",      "stpcpy",      "strncpy",    "strcat",
+      "strnlen",     "strlcpy",     "strlcat",    "strsep",
+      "strtok_r",    "memmem",      "stpncpy",
       "__strcat_chk", "strncat",     "__strncat_chk",
       "strchr",       "strchrnul",   "strrchr",
       "__strchr_chk", "__strlen_chk",
@@ -206,6 +208,226 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
     cpu.SetReturnValue(found == std::string::npos
                            ? 0
                            : cpu.ReadX(0) + static_cast<uint64_t>(found));
+    return true;
+  }
+  if (name == "strnlen") {
+    const uint64_t address = cpu.ReadX(0);
+    uint64_t limit = cpu.ReadX(1);
+    if (limit > kStringLimit) {
+      if (error != nullptr) *error = "nativevm: strnlen length too large";
+      return false;
+    }
+    uint64_t length = 0;
+    while (length < limit) {
+      uint8_t byte = 0;
+      if (!address_space.ReadU8(address + length, &byte)) {
+        if (error != nullptr) *error = "nativevm: strnlen input fault";
+        return false;
+      }
+      if (byte == 0) break;
+      ++length;
+    }
+    cpu.SetReturnValue(length);
+    return true;
+  }
+  if (name == "strlcpy") {
+    std::string source;
+    if (!ReadString(address_space, cpu.ReadX(1), &source, error)) return false;
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t size = cpu.ReadX(2);
+    if (size > kStringLimit) {
+      if (error != nullptr) *error = "nativevm: strlcpy size too large";
+      return false;
+    }
+    if (size != 0) {
+      if (!address_space.IsWritable(destination, size)) {
+        if (error != nullptr) *error = "nativevm: strlcpy output fault";
+        return false;
+      }
+      std::vector<char> output(static_cast<size_t>(size), '\0');
+      const size_t copy = std::min(
+          source.size(), static_cast<size_t>(size) - 1);
+      std::copy_n(source.data(), copy, output.data());
+      address_space.Write(destination, output.data(), output.size());
+    }
+    cpu.SetReturnValue(source.size());
+    return true;
+  }
+  if (name == "strlcat") {
+    std::string destination;
+    std::string source;
+    if (!ReadString(address_space, cpu.ReadX(0), &destination, error) ||
+        !ReadString(address_space, cpu.ReadX(1), &source, error)) {
+      return false;
+    }
+    const uint64_t size = cpu.ReadX(2);
+    if (size > kStringLimit) {
+      if (error != nullptr) *error = "nativevm: strlcat size too large";
+      return false;
+    }
+    const size_t dlen =
+        std::min<size_t>(destination.size(), static_cast<size_t>(size));
+    if (dlen == size) {
+      cpu.SetReturnValue(size + source.size());
+      return true;
+    }
+    const size_t available = static_cast<size_t>(size) - dlen - 1;
+    std::string output(destination.data(), dlen);
+    output.append(source, 0, std::min(available, source.size()));
+    output.push_back('\0');
+    if (!WriteString(address_space, cpu.ReadX(0), output.data(), output.size(),
+                     error)) {
+      return false;
+    }
+    cpu.SetReturnValue(dlen + source.size());
+    return true;
+  }
+  if (name == "stpncpy") {
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t source = cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(2);
+    if (count > kStringLimit || !address_space.IsWritable(destination, count)) {
+      if (error != nullptr) *error = "nativevm: stpncpy output fault";
+      return false;
+    }
+    std::vector<char> output(static_cast<size_t>(count), '\0');
+    size_t index = 0;
+    bool terminated = false;
+    for (; index < count; ++index) {
+      uint8_t byte = 0;
+      if (!address_space.ReadU8(source + index, &byte)) {
+        if (error != nullptr) *error = "nativevm: stpncpy input fault";
+        return false;
+      }
+      output[index] = static_cast<char>(byte);
+      if (byte == 0) {
+        terminated = true;
+        break;
+      }
+    }
+    if (count != 0) {
+      address_space.Write(destination, output.data(), output.size());
+    }
+    cpu.SetReturnValue(terminated ? destination + index : destination + count);
+    return true;
+  }
+  if (name == "strsep") {
+    const uint64_t pointer_address = cpu.ReadX(0);
+    uint64_t start = 0;
+    if (!address_space.ReadU64(pointer_address, &start)) {
+      if (error != nullptr) *error = "nativevm: strsep input fault";
+      return false;
+    }
+    if (start == 0) {
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    std::string value;
+    std::string delimiters;
+    if (!ReadString(address_space, start, &value, error) ||
+        !ReadString(address_space, cpu.ReadX(1), &delimiters, error)) {
+      return false;
+    }
+    const size_t found = value.find_first_of(delimiters);
+    if (found == std::string::npos) {
+      if (!address_space.WriteU64(pointer_address, 0)) {
+        if (error != nullptr) *error = "nativevm: strsep output fault";
+        return false;
+      }
+    } else {
+      const uint8_t zero = 0;
+      if (!address_space.Write(start + found, &zero, 1) ||
+          !address_space.WriteU64(pointer_address, start + found + 1)) {
+        if (error != nullptr) *error = "nativevm: strsep output fault";
+        return false;
+      }
+    }
+    cpu.SetReturnValue(start);
+    return true;
+  }
+  if (name == "strtok_r") {
+    const uint64_t saveptr_address = cpu.ReadX(2);
+    uint64_t position = cpu.ReadX(0);
+    if (position == 0 &&
+        !address_space.ReadU64(saveptr_address, &position)) {
+      if (error != nullptr) *error = "nativevm: strtok_r input fault";
+      return false;
+    }
+    if (position == 0) {
+      cpu.SetReturnValue(0);
+      return true;
+    }
+    std::string delimiters;
+    if (!ReadString(address_space, cpu.ReadX(1), &delimiters, error)) {
+      return false;
+    }
+    for (;;) {
+      uint8_t byte = 0;
+      if (!address_space.ReadU8(position, &byte)) {
+        if (error != nullptr) *error = "nativevm: strtok_r input fault";
+        return false;
+      }
+      if (byte == 0) {
+        address_space.WriteU64(saveptr_address, 0);
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      if (delimiters.find(static_cast<char>(byte)) == std::string::npos) {
+        break;
+      }
+      ++position;
+    }
+    const uint64_t token = position;
+    for (;;) {
+      uint8_t byte = 0;
+      if (!address_space.ReadU8(position, &byte)) {
+        if (error != nullptr) *error = "nativevm: strtok_r input fault";
+        return false;
+      }
+      if (byte == 0) {
+        address_space.WriteU64(saveptr_address, 0);
+        cpu.SetReturnValue(token);
+        return true;
+      }
+      if (delimiters.find(static_cast<char>(byte)) != std::string::npos) {
+        const uint8_t zero = 0;
+        if (!address_space.Write(position, &zero, 1) ||
+            !address_space.WriteU64(saveptr_address, position + 1)) {
+          if (error != nullptr) *error = "nativevm: strtok_r output fault";
+          return false;
+        }
+        cpu.SetReturnValue(token);
+        return true;
+      }
+      ++position;
+    }
+  }
+  if (name == "memmem") {
+    const uint64_t haystack = cpu.ReadX(0);
+    const uint64_t haystack_length = cpu.ReadX(1);
+    const uint64_t needle = cpu.ReadX(2);
+    const uint64_t needle_length = cpu.ReadX(3);
+    if (haystack_length > kStringLimit || needle_length > kStringLimit ||
+        !address_space.IsReadable(haystack, haystack_length) ||
+        !address_space.IsReadable(needle, needle_length)) {
+      if (error != nullptr) *error = "nativevm: memmem input fault";
+      return false;
+    }
+    if (needle_length == 0) {
+      cpu.SetReturnValue(haystack);
+      return true;
+    }
+    std::vector<uint8_t> haystack_bytes(static_cast<size_t>(haystack_length));
+    std::vector<uint8_t> needle_bytes(static_cast<size_t>(needle_length));
+    address_space.Read(haystack, haystack_bytes.data(), haystack_bytes.size());
+    address_space.Read(needle, needle_bytes.data(), needle_bytes.size());
+    auto found = std::search(haystack_bytes.begin(), haystack_bytes.end(),
+                             needle_bytes.begin(), needle_bytes.end());
+    cpu.SetReturnValue(
+        found == haystack_bytes.end()
+            ? 0
+            : haystack +
+                  static_cast<uint64_t>(found - haystack_bytes.begin()));
     return true;
   }
   if (name == "strcasecmp" || name == "strncasecmp") {

@@ -26,6 +26,11 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
+#if defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 #include "nativevm/guest_native_types.h"
 
@@ -536,6 +541,94 @@ bool IsNativeSafeVectorFpInstruction(uint32_t instruction) {
   return (instruction & 0x3F20FC00u) == 0x0E20CC00u;
 }
 
+uint32_t HostCryptoFeatures() {
+#if defined(__aarch64__)
+  static const uint32_t features = [] {
+    uint32_t result = 0;
+#if defined(__APPLE__)
+    const auto enabled = [](const char *name) {
+      int value = 0;
+      size_t size = sizeof(value);
+      return ::sysctlbyname(name, &value, &size, nullptr, 0) == 0 &&
+             value != 0;
+    };
+    if (enabled("hw.optional.arm.FEAT_AES")) {
+      result |= kA64JitCryptoAes;
+    }
+    if (enabled("hw.optional.arm.FEAT_PMULL")) {
+      result |= kA64JitCryptoPmull;
+    }
+    if (enabled("hw.optional.arm.FEAT_SHA1")) {
+      result |= kA64JitCryptoSha1;
+    }
+    if (enabled("hw.optional.arm.FEAT_SHA2") ||
+        enabled("hw.optional.arm.FEAT_SHA256")) {
+      result |= kA64JitCryptoSha2;
+    }
+    if (enabled("hw.optional.arm.FEAT_SHA3")) {
+      result |= kA64JitCryptoSha3;
+    }
+    if (enabled("hw.optional.arm.FEAT_SHA512")) {
+      result |= kA64JitCryptoSha512;
+    }
+#elif defined(__linux__)
+    // Values from the Linux AArch64 asm/hwcap.h user ABI.
+    const unsigned long hwcap = ::getauxval(AT_HWCAP);
+    if ((hwcap & (1ul << 3)) != 0) result |= kA64JitCryptoAes;
+    if ((hwcap & (1ul << 4)) != 0) result |= kA64JitCryptoPmull;
+    if ((hwcap & (1ul << 5)) != 0) result |= kA64JitCryptoSha1;
+    if ((hwcap & (1ul << 6)) != 0) result |= kA64JitCryptoSha2;
+    if ((hwcap & (1ul << 17)) != 0) result |= kA64JitCryptoSha3;
+    if ((hwcap & (1ul << 21)) != 0) result |= kA64JitCryptoSha512;
+#endif
+    return result;
+  }();
+  return features;
+#else
+  return 0;
+#endif
+}
+
+bool IsNativeCryptoInstruction(uint32_t instruction) {
+  const uint32_t features = HostCryptoFeatures();
+  if (features == 0) return false;
+
+  const uint32_t pmull = instruction & 0xFFE0FC00u;
+  if (pmull == 0x0EE0E000u || pmull == 0x4EE0E000u ||
+      pmull == 0x0E20E000u || pmull == 0x4E20E000u) {
+    return (features & kA64JitCryptoPmull) != 0;
+  }
+  const uint32_t aes = instruction & 0xFF3FFC00u;
+  if (aes == 0x4E284800u || aes == 0x4E285800u || aes == 0x4E286800u ||
+      aes == 0x4E287800u) {
+    return (features & kA64JitCryptoAes) != 0;
+  }
+  const uint32_t sha1 = instruction & 0xFF20FC00u;
+  if (sha1 == 0x5E000000u || sha1 == 0x5E001000u ||
+      sha1 == 0x5E002000u || sha1 == 0x5E003000u ||
+      sha1 == 0x5E201800u ||
+      (instruction & 0xFFFFFC00u) == 0x5E280800u) {
+    return (features & kA64JitCryptoSha1) != 0;
+  }
+  const uint32_t sha256 = instruction & 0xFF20FC00u;
+  if (sha256 == 0x5E004000u || sha256 == 0x5E005000u ||
+      sha256 == 0x5E202800u || sha256 == 0x5E006000u) {
+    return (features & kA64JitCryptoSha2) != 0;
+  }
+  const uint32_t sha512 = instruction & 0xFF20FC00u;
+  if (sha512 == 0xCE208000u || sha512 == 0xCE208400u ||
+      sha512 == 0xCE008000u || sha512 == 0xCE208800u) {
+    return (features & kA64JitCryptoSha512) != 0;
+  }
+  const uint32_t sha3 = instruction & 0xFFE00000u;
+  if (sha3 == 0xCE000000u || sha3 == 0xCE200000u ||
+      sha3 == 0xCE600000u ||
+      (instruction & 0xFFC00C00u) == 0xCE800400u) {
+    return (features & kA64JitCryptoSha3) != 0;
+  }
+  return false;
+}
+
 #if defined(__aarch64__)
 bool IsNativeTrappingVectorFpInstruction(uint32_t instruction) {
   const uint32_t binary = instruction & 0x3FE0FC00u;
@@ -572,6 +665,7 @@ bool IsNativeRuntimeBoundary(uint32_t instruction) {
   if (!literal_load && !IsNativeIntegerVectorInstruction(instruction) &&
       !IsNativeSafeVectorFpInstruction(instruction) &&
       !IsNativeSafeScalarFpInstruction(instruction) &&
+      !IsNativeCryptoInstruction(instruction) &&
       (instruction & 0x80000000u) == 0 &&
       (vector_class == 0x0E000000u || vector_class == 0x0C000000u)) {
     return true;
@@ -673,6 +767,10 @@ bool IsNativeSystemRegisterInstruction(uint32_t instruction) {
 
 } // namespace
 
+uint32_t A64JitHostCryptoFeatures() {
+  return HostCryptoFeatures();
+}
+
 bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   if (IsNativeNoOpInstruction(instruction)) return true;
   const bool pc_relative_address =
@@ -771,13 +869,14 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   const bool scalar_fp = IsNativeScalarFpInstruction(instruction);
   const bool integer_vector = IsNativeIntegerVectorInstruction(instruction);
   const bool safe_vector_fp = IsNativeSafeVectorFpInstruction(instruction);
+  const bool crypto = IsNativeCryptoInstruction(instruction);
 
   return add_sub_immediate || add_sub_shifted || add_sub_carry ||
          conditional_compare || conditional_select || multiply_add ||
          long_multiply || high_multiply || divide || logical_shifted ||
          logical_immediate || move_wide || bitfield || one_source ||
          sign_extend_word || crc || scalar_memory || scalar_fp ||
-         integer_vector || safe_vector_fp;
+         integer_vector || safe_vector_fp || crypto;
 }
 
 bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,

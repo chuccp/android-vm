@@ -76,9 +76,17 @@ test -s "$SIGNAL_LIBRARY"
 test -s "$SECTIONLESS"
 
 echo "==== source compliance ===="
-if rg -n '\b(dlopen|dlsym)\s*\(' "$CPP/nativevm"; then
-  echo "FAIL: nativevm source references host dlopen/dlsym" >&2
-  exit 1
+if command -v rg >/dev/null 2>&1; then
+  if rg -n '\b(dlopen|dlsym)\s*\(' "$CPP/nativevm"; then
+    echo "FAIL: nativevm source references host dlopen/dlsym" >&2
+    exit 1
+  fi
+else
+  if grep -RInE '(^|[^[:alnum:]_])(dlopen|dlsym)[[:space:]]*\(' \
+      "$CPP/nativevm"; then
+    echo "FAIL: nativevm source references host dlopen/dlsym" >&2
+    exit 1
+  fi
 fi
 echo "PASS: nativevm source has no host dlopen/dlsym"
 

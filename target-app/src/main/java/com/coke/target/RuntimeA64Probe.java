@@ -121,7 +121,7 @@ final class RuntimeA64Probe {
         checkJitFixture("a64.native_jit_smc", 593,
                 HardenedNativeFixture::probeSmc);
         RuntimeCompletionProbe.gap("a64.jit",
-                "Native JIT covers GPR, whitelisted integer NEON and non-flag FP moves/ABS/NEG, control flow, PC-relative access, state registers, fault recovery and runtime boundaries; extended integer NEON plus AES/PMULL/SHA-1/2/512/SHA-3 families execute through explicit boundaries; flag-preserving SIMD-FP/scalar-FP codegen, remaining ISA families and complete exception frames remain");
+                "Native JIT covers GPR, whitelisted integer NEON and non-flag FP moves/ABS/NEG, control flow, PC-relative access, state registers, fault recovery, runtime boundaries, and AES/PMULL/SHA-1/2/512/SHA-3 when the host exposes those features; extended integer NEON and flag-preserving SIMD-FP/scalar-FP codegen, remaining ISA families and complete exception frames remain");
     }
 
     private static void checkJitFixture(

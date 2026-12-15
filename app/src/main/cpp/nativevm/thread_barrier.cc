@@ -130,10 +130,11 @@ int GuestThreadManager::Once(uint64_t control, uint64_t init_routine,
 
 int GuestThreadManager::FutexWait(
     uint64_t address, uint32_t expected, GuestThread *thread,
-    std::chrono::system_clock::time_point deadline, bool timed) {
-  if (address == 0 || thread == nullptr)
+    std::chrono::system_clock::time_point deadline, bool timed,
+    uint32_t bitset) {
+  if (address == 0 || thread == nullptr || bitset == 0)
     return EINVAL;
-  return futex_table_.Wait(address, thread, deadline, timed, [&] {
+  return futex_table_.Wait(address, thread, deadline, timed, bitset, [&] {
     uint32_t current = 0;
     if (!address_space_.ReadU32(address, &current))
       return EFAULT;
@@ -141,8 +142,9 @@ int GuestThreadManager::FutexWait(
   });
 }
 
-int GuestThreadManager::FutexWake(uint64_t address, unsigned count) {
-  return futex_table_.Wake(address, count);
+int GuestThreadManager::FutexWake(uint64_t address, unsigned count,
+                                 uint32_t bitset) {
+  return futex_table_.Wake(address, count, bitset);
 }
 
 int GuestThreadManager::FutexRequeue(uint64_t wait_address,

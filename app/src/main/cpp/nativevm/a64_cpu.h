@@ -103,6 +103,18 @@ inline uint64_t A64JitLastUnsupportedPc() {
 inline uint32_t A64JitLastUnsupportedInstruction() {
   return A64JitUnsupportedInstructionStorage().load(std::memory_order_relaxed);
 }
+// Optional host ISA features that the native JIT can use. The interpreter
+// emulates these families regardless; the JIT only emits them when the host
+// exposes the corresponding feature at runtime.
+enum : uint32_t {
+  kA64JitCryptoAes = 1u << 0,
+  kA64JitCryptoPmull = 1u << 1,
+  kA64JitCryptoSha1 = 1u << 2,
+  kA64JitCryptoSha2 = 1u << 3,
+  kA64JitCryptoSha3 = 1u << 4,
+  kA64JitCryptoSha512 = 1u << 5,
+};
+uint32_t A64JitHostCryptoFeatures();
 inline uint64_t A64JitCompiledBlockCount() {
   return A64JitBlockCountStorage().load(std::memory_order_relaxed);
 }

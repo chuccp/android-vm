@@ -2,6 +2,45 @@
 #include "nativevm/external_call.h"
 
 namespace dexvm::nativevm {
+namespace {
+
+constexpr uint64_t kGuestTmSize = 56;
+
+bool ReadGuestTm(const GuestAddressSpace &space, uint64_t address,
+                 struct tm *result) {
+  uint32_t fields[9] = {};
+  if (!space.Read(address, fields, sizeof(fields))) return false;
+  result->tm_sec = static_cast<int>(static_cast<int32_t>(fields[0]));
+  result->tm_min = static_cast<int>(static_cast<int32_t>(fields[1]));
+  result->tm_hour = static_cast<int>(static_cast<int32_t>(fields[2]));
+  result->tm_mday = static_cast<int>(static_cast<int32_t>(fields[3]));
+  result->tm_mon = static_cast<int>(static_cast<int32_t>(fields[4]));
+  result->tm_year = static_cast<int>(static_cast<int32_t>(fields[5]));
+  result->tm_wday = static_cast<int>(static_cast<int32_t>(fields[6]));
+  result->tm_yday = static_cast<int>(static_cast<int32_t>(fields[7]));
+  result->tm_isdst = static_cast<int>(static_cast<int32_t>(fields[8]));
+  return true;
+}
+
+bool WriteGuestTm(GuestAddressSpace &space, uint64_t address,
+                  const struct tm &value) {
+  uint8_t zeroed[kGuestTmSize] = {};
+  uint32_t fields[9] = {
+      static_cast<uint32_t>(value.tm_sec),
+      static_cast<uint32_t>(value.tm_min),
+      static_cast<uint32_t>(value.tm_hour),
+      static_cast<uint32_t>(value.tm_mday),
+      static_cast<uint32_t>(value.tm_mon),
+      static_cast<uint32_t>(value.tm_year),
+      static_cast<uint32_t>(value.tm_wday),
+      static_cast<uint32_t>(value.tm_yday),
+      static_cast<uint32_t>(value.tm_isdst),
+  };
+  return space.Write(address, zeroed, sizeof(zeroed)) &&
+         space.Write(address, fields, sizeof(fields));
+}
+
+} // namespace
 
 bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
   *handled = false;
@@ -122,6 +161,35 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
     address_space_.WriteU64(output + 40, 0);
     address_space_.WriteU64(output + 48, 0);
     return finish(set_result(output));
+  }
+  if (name == "gmtime_r" || name == "localtime_r") {
+    uint64_t raw_time = 0;
+    if (!address_space_.ReadU64(cpu.ReadX(0), &raw_time))
+      return finish(set_result(0));
+    const time_t value = static_cast<time_t>(raw_time);
+    struct tm host_tm {};
+    struct tm *converted =
+        name == "gmtime_r" ? ::gmtime_r(&value, &host_tm)
+                           : ::localtime_r(&value, &host_tm);
+    const uint64_t output = cpu.ReadX(1);
+    if (converted == nullptr || !WriteGuestTm(address_space_, output, host_tm))
+      return finish(set_result(0));
+    return finish(set_result(output));
+  }
+  if (name == "mktime" || name == "timegm") {
+    const uint64_t tm_address = cpu.ReadX(0);
+    struct tm host_tm {};
+    if (!ReadGuestTm(address_space_, tm_address, &host_tm))
+      return finish(set_syscall_error(EFAULT));
+    errno = 0;
+    const time_t result =
+        name == "mktime" ? ::mktime(&host_tm) : ::timegm(&host_tm);
+    const int saved_errno = errno;
+    if (result == static_cast<time_t>(-1) && saved_errno != 0)
+      return finish(set_syscall_error(saved_errno));
+    if (!WriteGuestTm(address_space_, tm_address, host_tm))
+      return finish(set_syscall_error(EFAULT));
+    return finish(set_result(static_cast<uint64_t>(result)));
   }
   if (name == "strftime") {
     const uint64_t output = cpu.ReadX(0);

@@ -21,6 +21,10 @@ if [ -n "${NATIVE_ABI_DEVICE:-}" ]; then
   ARGS+=(--device "$NATIVE_ABI_DEVICE")
 fi
 python3 "$ROOT/tools/generate_native_manifests.py" "${ARGS[@]}"
+python3 "$ROOT/tools/bionic_symbol_audit.py" \
+  --root "$ROOT" \
+  --manifest "$OUT/bionic_symbols.generated.tsv" \
+  --output "$OUT/bionic_symbol_coverage.tsv"
 
 python3 - "$OUT" <<'PY'
 import json
@@ -96,9 +100,17 @@ print(f"PASS: target unique undefined={target['unique_undefined_symbol_count']}"
 print(f"PASS: native manifests written to {out}")
 PY
 
-if rg -n '\b(dlopen|dlsym)\s*\(' "$ROOT/app/src/main/cpp/nativevm"; then
-  echo "FAIL: nativevm source references host dlopen/dlsym" >&2
-  exit 1
+if command -v rg >/dev/null 2>&1; then
+  if rg -n '\b(dlopen|dlsym)\s*\(' "$ROOT/app/src/main/cpp/nativevm"; then
+    echo "FAIL: nativevm source references host dlopen/dlsym" >&2
+    exit 1
+  fi
+else
+  if grep -RInE '(^|[^[:alnum:]_])(dlopen|dlsym)[[:space:]]*\(' \
+      "$ROOT/app/src/main/cpp/nativevm"; then
+    echo "FAIL: nativevm source references host dlopen/dlsym" >&2
+    exit 1
+  fi
 fi
 echo "PASS: nativevm source has no host dlopen/dlsym"
 echo "PASS: native ABI audit"

@@ -7,19 +7,21 @@
 //   Call 族全 9 返回类型 + CallNonvirtual 族（虚/非虚派发差异）
 //   GetStringRegion/GetStringUTFRegion、Get/SetPrimitiveArrayCritical/GetStringCritical 恒 pin
 //   IsAssignableFrom（ART 方向）、EnsureLocalCapacity 真实容量核算
-// 用法: jni_full_smoke <runtime.dex> <fixture.dex> <libfixture_native.so>
+// 用法: jni_full_smoke <runtime-lib.apk> <fixture.dex> <libfixture_native.so>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
 #include "core/interpreter.h"
+#include "apk_resources/session.h"
 #include "dex/dex_file.h"
 #include "guest_jni/jni_env.h"
 #include "native_binding/guest_native_jni_runtime.h"
@@ -122,27 +124,35 @@ extern "C" void* dexvm_test_loader_probe(void* env) {
 
 int main(int argc, char** argv) {
   const char* runtime_path =
-      argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
+      argc > 1 ? argv[1]
+               : "runtime-lib/build/outputs/apk/debug/runtime-lib-debug.apk";
   const char* dex_path =
       argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/fixture.dex";
   const char* so_path = argc > 3 ? argv[3] : "";
 
-  static std::vector<uint8_t> runtime_bytes = ReadFile(runtime_path);
-  if (runtime_bytes.empty()) {
-    std::printf("FAIL: cannot read runtime dex: %s\n", runtime_path);
-    return 1;
-  }
   static std::vector<uint8_t> dex_bytes = ReadFile(dex_path);
   if (dex_bytes.empty()) {
     std::printf("FAIL: cannot read fixture dex: %s\n", dex_path);
     return 1;
   }
   std::string error;
-  auto runtime_dex = dexvm::dex::DexFile::Open(
-      runtime_bytes.data(), runtime_bytes.size(), &error);
-  if (runtime_dex == nullptr) {
-    std::printf("FAIL: runtime DexFile::Open: %s\n", error.c_str());
+  auto runtime_session = dexvm::apk::Session::Open(runtime_path, &error);
+  if (runtime_session == nullptr || runtime_session->dex_blobs().empty()) {
+    std::printf("FAIL: open runtime boot %s: %s\n", runtime_path,
+                error.c_str());
     return 1;
+  }
+  std::vector<std::unique_ptr<dexvm::dex::DexFile>> runtime_dexes;
+  for (const auto& blob : runtime_session->dex_blobs()) {
+    std::string dex_error;
+    auto runtime_dex = dexvm::dex::DexFile::Open(
+        blob.bytes.data(), blob.bytes.size(), &dex_error);
+    if (runtime_dex == nullptr) {
+      std::printf("FAIL: parse runtime %s: %s\n", blob.name.c_str(),
+                  dex_error.c_str());
+      return 1;
+    }
+    runtime_dexes.push_back(std::move(runtime_dex));
   }
   error.clear();
   auto dex = dexvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
@@ -155,7 +165,9 @@ int main(int argc, char** argv) {
   dexvm::runtime::InternTable intern;
   dexvm::runtime::ClassLinker linker(&heap, &intern);
   dexvm::runtime::RegisterBuiltins(&linker);
-  linker.AddBootDexFile(runtime_dex.get());
+  for (const auto& runtime_dex : runtime_dexes) {
+    linker.AddBootDexFile(runtime_dex.get());
+  }
   linker.AddAppDexFile(dex.get());
 
   dexvm::runtime::VMState state;

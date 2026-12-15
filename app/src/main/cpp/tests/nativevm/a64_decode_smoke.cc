@@ -736,18 +736,106 @@ int main() {
                                  0x4E284820u,  // aese v0.16b,v1.16b
                                  0xD65F03C0u,
                              }),
-                "ARMv8 crypto JIT boundary fixture written");
+                "ARMv8 crypto JIT fixture written");
   const uint64_t crypto_boundaries_before = A64JitBoundaryCount();
   const uint64_t crypto_fallbacks_before = A64JitFallbackCount();
+  const uint64_t crypto_instructions_before = A64JitInstructionCount();
+  const bool aes_jit_supported =
+      (A64JitHostCryptoFeatures() & kA64JitCryptoAes) != 0;
   SetA64JitEnabled(true);
   A64CallResult crypto = cpu.Call(crypto_base, {});
   SetA64JitEnabled(false);
-  pass &= Check(crypto.ok &&
-                    std::memcmp(cpu.context().vector[0], aes_expected,
-                                sizeof(aes_expected)) == 0 &&
-                    A64JitBoundaryCount() > crypto_boundaries_before &&
-                    A64JitFallbackCount() == crypto_fallbacks_before,
-                "JIT routes ARMv8 crypto through the shared boundary");
+  bool crypto_ok =
+      crypto.ok &&
+      std::memcmp(cpu.context().vector[0], aes_expected,
+                  sizeof(aes_expected)) == 0 &&
+      A64JitFallbackCount() == crypto_fallbacks_before;
+  if (aes_jit_supported) {
+    crypto_ok = crypto_ok &&
+                A64JitBoundaryCount() == crypto_boundaries_before &&
+                A64JitInstructionCount() - crypto_instructions_before == 2;
+  } else {
+    crypto_ok = crypto_ok &&
+                A64JitBoundaryCount() > crypto_boundaries_before &&
+                A64JitInstructionCount() == crypto_instructions_before;
+  }
+  if (!crypto_ok) {
+    std::cerr << "crypto JIT: supported=" << aes_jit_supported
+              << " boundary_delta="
+              << A64JitBoundaryCount() - crypto_boundaries_before
+              << " instruction_delta="
+              << A64JitInstructionCount() - crypto_instructions_before
+              << " error=" << crypto.error << "\n";
+  }
+  pass &= Check(crypto_ok,
+                aes_jit_supported
+                    ? "JIT executes ARMv8 AES natively when host supports it"
+                    : "JIT falls back for ARMv8 AES when host lacks it");
+
+  void *crypto_code = memory.Reserve(0x1000, PROT_READ | PROT_WRITE,
+                                     "test-crypto-code", &error);
+  if (crypto_code == nullptr) {
+    std::cerr << "FAIL: reserve crypto code: " << error << "\n";
+    return 1;
+  }
+  struct CryptoJitCase {
+    const char *label;
+    uint32_t encoding;
+    uint32_t feature;
+  };
+  const CryptoJitCase crypto_jit_cases[] = {
+      {"PMULL", 0x0E22E020u, kA64JitCryptoPmull},
+      {"SHA1", 0x5E020020u, kA64JitCryptoSha1},
+      {"SHA256", 0x5E004023u, kA64JitCryptoSha2},
+      {"SHA512", 0xCE628020u, kA64JitCryptoSha512},
+      {"SHA3", 0xCE020C27u, kA64JitCryptoSha3},
+  };
+  const uint32_t host_crypto_features = A64JitHostCryptoFeatures();
+  for (size_t index = 0;
+       index < sizeof(crypto_jit_cases) / sizeof(crypto_jit_cases[0]);
+       ++index) {
+    const CryptoJitCase &test_case = crypto_jit_cases[index];
+    const uintptr_t address = reinterpret_cast<uintptr_t>(crypto_code) +
+                              index * 0x20;
+    pass &= Check(WriteProgram(&memory, address,
+                               {
+                                   test_case.encoding,
+                                   0xD65F03C0u,
+                               }),
+                  std::string("crypto JIT fixture written: ") +
+                      test_case.label);
+    const bool supported =
+        (host_crypto_features & test_case.feature) != 0;
+    const uint64_t boundaries_before = A64JitBoundaryCount();
+    const uint64_t fallbacks_before = A64JitFallbackCount();
+    const uint64_t instructions_before = A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult crypto_case = cpu.Call(address, {});
+    SetA64JitEnabled(false);
+    const uint64_t boundary_delta =
+        A64JitBoundaryCount() - boundaries_before;
+    const uint64_t fallback_delta =
+        A64JitFallbackCount() - fallbacks_before;
+    const uint64_t instruction_delta =
+        A64JitInstructionCount() - instructions_before;
+    const bool native_ok = boundary_delta == 0 && fallback_delta == 0 &&
+                           instruction_delta == 2;
+    const bool fallback_ok = boundary_delta > 0 && fallback_delta == 0;
+    const bool case_ok =
+        crypto_case.ok && (supported ? native_ok : fallback_ok);
+    if (!case_ok) {
+      std::cerr << "crypto JIT case: " << test_case.label
+                << " supported=" << supported
+                << " boundary_delta=" << boundary_delta
+                << " fallback_delta=" << fallback_delta
+                << " instruction_delta=" << instruction_delta
+                << " error=" << crypto_case.error << "\n";
+    }
+    pass &= Check(case_ok,
+                  std::string("JIT crypto ") + test_case.label +
+                      (supported ? " executes natively"
+                                 : " falls back when host lacks support"));
+  }
 
   const uintptr_t native_nzcv_base = base + 0x480;
   pass &= Check(WriteProgram(&memory, native_nzcv_base,

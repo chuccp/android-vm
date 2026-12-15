@@ -1,5 +1,5 @@
 // "壳形态" JNI 语义宿主 harness（tools/jni_shell_tests.sh）。
-// 引导链：RegisterBuiltins + runtime.dex boot + jni_shell.dex app loader +
+// 引导链：RegisterBuiltins + runtime-lib APK boot + jni_shell.dex app loader +
 // JavaVMExt/JNIEnvExt（JNI trampoline 接线）+ LibraryLoader（guest System.load
 // -> NativeManager.LoadNativeLibrary）。
 // 覆盖面参考启发自 v1 hardened_fixture.cpp/HardenedNativeFixture.java/
@@ -164,8 +164,9 @@ int main(int argc, char** argv) {
     std::fclose(f);
   }
 
-  // boot classpath：runtime.dex（guest java.lang 面）
-  std::string runtime_dex = "runtime-libs/build/runtime-dex/runtime.dex";
+  // boot classpath：runtime-lib APK（guest java.lang 面，multidex）
+  std::string runtime_dex =
+      "runtime-lib/build/outputs/apk/debug/runtime-lib-debug.apk";
   std::string err;
   std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
 
@@ -181,7 +182,7 @@ int main(int argc, char** argv) {
   {
     auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
     if (boot == nullptr || boot->dex_blobs().empty()) {
-      std::printf("FAIL: open runtime.dex: %s\n", err.c_str());
+      std::printf("FAIL: open runtime boot APK: %s\n", err.c_str());
       return 1;
     }
     for (const auto& blob : boot->dex_blobs()) {

@@ -323,7 +323,8 @@ class data、static value 与 bytecode。
 
 ## 7. Guest Native 执行
 
-Guest APK 内的 `.so` 不交给宿主 linker 原样加载。执行链为：
+Guest APK 内的 `.so` 原则上不交给宿主 linker 原样加载；AArch64 Guest ELF
+的执行链为：
 
 ```text
 System.loadLibrary / dlopen
@@ -335,6 +336,11 @@ System.loadLibrary / dlopen
   -> JNI_OnLoad / RegisterNatives
   -> Guest JNIEnv
 ```
+
+> 当前实现有一个 ABI 例外：x86_64 宿主上的 x86_64 ELF 仍由
+> `native_manager` 的同 ABI 宿主后端经 `LoadNativeLibrary` 加载，不经过下方
+> 的 Guest ELF/A64 链。完整实现清单、测试覆盖和待实现项见
+> [Guest Native 运行时](guest-native-runtime.md)。
 
 [NativeRuntime](../app/src/main/cpp/nativevm/native_runtime.h) 管理 Guest ELF
 模块、导出符号、依赖、TLS、pthread 身份、虚拟进程信息和 JNI shell。

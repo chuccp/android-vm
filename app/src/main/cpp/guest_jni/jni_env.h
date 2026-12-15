@@ -3,7 +3,7 @@
 //
 // ABI 面与真实 jni.h 完整布局兼容（M2 起）：
 //   - JNINativeInterface 采用与 Android/JDK jni.h 完全一致的槽位顺序与签名
-//     （全 232 槽：4 reserved + 228 函数；未实现面为告警桩），真实 <jni.h>
+//     （全 233 槽：4 reserved + 229 函数；个别未实现面为告警桩），真实 <jni.h>
 //     编译的 .so（C/C++ 两种调用风格）可直接对接；
 //   - JNIEnv = _JNIEnv（首成员 functions 指针），调用风格
 //     env->functions->FindClass(env, ...) 或 (*env)->FindClass(env, ...) 均可；

@@ -470,11 +470,19 @@ NativeRuntime::NativeRuntime()
       "exp",
       "fork",
       "fputs",
+      "printf",
+      "vprintf",
+      "putchar",
+      "fgetc",
+      "putc",
+      "strndup",
+      "malloc_usable_size",
       "fdopen",
       "fchown",
       "puts",
       "freelocale",
       "frexp",
+      "freeaddrinfo",
       "getaddrinfo",
       "getc",
       "getpeername",
@@ -807,6 +815,8 @@ bool NativeRuntime::PrepareJniShell(std::string *error) {
     return true;
   if (!EnsureMainThread(error))
     return false;
+  if (!InitializeGuestStdio(error))
+    return false;
   const uint64_t java_vm_table = AllocateGuest(64, 8, error);
   const uint64_t java_vm = AllocateGuest(8, 8, error);
   const uint64_t jni_env = main_thread_->jni_env();
@@ -823,6 +833,34 @@ bool NativeRuntime::PrepareJniShell(std::string *error) {
   }
   guest_java_vm_ = java_vm;
   guest_jni_env_ = jni_env;
+  return true;
+}
+
+bool NativeRuntime::InitializeGuestStdio(std::string *error) {
+  if (guest_stdio_globals_ != 0) return true;
+  const uint64_t handles[3] = {next_file_handle_, next_file_handle_ + 1,
+                               next_file_handle_ + 2};
+  const uint64_t slots = AllocateGuest(3 * sizeof(uint64_t), 8, error);
+  if (slots == 0) return false;
+  if (!address_space_.Write(slots, handles, sizeof(handles))) {
+    ReleaseGuestAllocation(slots);
+    if (error != nullptr) *error = "nativevm: cannot initialize Guest stdio";
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    for (size_t index = 0; index < 3; ++index) {
+      auto file = std::make_unique<GuestFileState>();
+      file->fd = static_cast<int>(index);
+      file->owned = false;
+      guest_files_[handles[index]] = std::move(file);
+    }
+  }
+  next_file_handle_ += 3;
+  external_symbols_["stdin"] = slots;
+  external_symbols_["stdout"] = slots + sizeof(uint64_t);
+  external_symbols_["stderr"] = slots + 2 * sizeof(uint64_t);
+  guest_stdio_globals_ = slots;
   return true;
 }
 

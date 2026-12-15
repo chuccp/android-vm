@@ -157,10 +157,129 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
     return finish(set_result(0));
   }
+  if (name == "qsort" || name == "bsearch") {
+    const bool is_qsort = name == "qsort";
+    const uint64_t key_or_base = cpu.ReadX(0);
+    const uint64_t base = is_qsort ? key_or_base : cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(is_qsort ? 1 : 2);
+    const uint64_t size = cpu.ReadX(is_qsort ? 2 : 3);
+    const uint64_t comparator = cpu.ReadX(is_qsort ? 3 : 4);
+    if (comparator == 0) {
+      if (error != nullptr)
+        *error = "nativevm: " + name + " comparator is null";
+      return finish(false);
+    }
+    if (count == 0 || size == 0) return finish(set_result(0));
+    if (count > std::numeric_limits<uint64_t>::max() / size) {
+      if (error != nullptr) *error = "nativevm: " + name + " size overflow";
+      return finish(false);
+    }
+    const uint64_t total = count * size;
+    if (!address_space_.IsReadable(base, total) ||
+        (is_qsort && !address_space_.IsWritable(base, total))) {
+      if (error != nullptr) *error = "nativevm: " + name + " memory fault";
+      return finish(false);
+    }
+
+    auto compare_guest = [&](uint64_t left, uint64_t right,
+                             int32_t* order) -> bool {
+      A64CallResult result = cpu.CallNested(comparator, {left, right});
+      if (!result.ok) {
+        if (error != nullptr) {
+          *error = "nativevm: " + name + " guest comparator failed";
+          if (!result.error.empty()) *error += ": " + result.error;
+        }
+        return false;
+      }
+      *order = static_cast<int32_t>(static_cast<uint32_t>(result.value));
+      return true;
+    };
+
+    if (!is_qsort) {
+      uint64_t low = 0;
+      uint64_t high = count;
+      while (low < high) {
+        const uint64_t middle = low + (high - low) / 2;
+        const uint64_t element = base + middle * size;
+        int32_t order = 0;
+        if (!compare_guest(key_or_base, element, &order))
+          return finish(false);
+        if (order < 0) {
+          high = middle;
+        } else if (order > 0) {
+          low = middle + 1;
+        } else {
+          return finish(set_result(element));
+        }
+      }
+      return finish(set_result(0));
+    }
+
+    auto swap_elements = [&](uint64_t left_index, uint64_t right_index) -> bool {
+      if (left_index == right_index) return true;
+      const uint64_t left = base + left_index * size;
+      const uint64_t right = base + right_index * size;
+      for (uint64_t offset = 0; offset < size;) {
+        uint8_t left_bytes[4096] = {};
+        uint8_t right_bytes[4096] = {};
+        const uint64_t chunk =
+            std::min<uint64_t>(size - offset, sizeof(left_bytes));
+        if (!address_space_.Read(left + offset, left_bytes, chunk) ||
+            !address_space_.Read(right + offset, right_bytes, chunk) ||
+            !address_space_.Write(left + offset, right_bytes, chunk) ||
+            !address_space_.Write(right + offset, left_bytes, chunk)) {
+          if (error != nullptr) *error = "nativevm: qsort memory fault";
+          return false;
+        }
+        offset += chunk;
+      }
+      return true;
+    };
+
+    auto sift_down = [&](uint64_t root, uint64_t end) -> bool {
+      for (;;) {
+        const uint64_t child = root * 2 + 1;
+        if (child >= end) return true;
+        uint64_t larger = child;
+        if (child + 1 < end) {
+          int32_t order = 0;
+          if (!compare_guest(base + child * size, base + (child + 1) * size,
+                             &order)) {
+            return false;
+          }
+          if (order < 0) larger = child + 1;
+        }
+        int32_t order = 0;
+        if (!compare_guest(base + root * size, base + larger * size, &order))
+          return false;
+        if (order >= 0) return true;
+        if (!swap_elements(root, larger)) return false;
+        root = larger;
+      }
+    };
+
+    for (uint64_t start = count / 2; start > 0; --start) {
+      if (!sift_down(start - 1, count)) return finish(false);
+    }
+    for (uint64_t end = count; end > 1; --end) {
+      if (!swap_elements(0, end - 1)) return finish(false);
+      if (!sift_down(0, end - 1)) return finish(false);
+    }
+    return finish(set_result(0));
+  }
   if (name == "malloc") {
     const uint64_t size = cpu.ReadX(0);
     const uint64_t address = AllocateGuest(size, 16, error);
     return finish(set_result(address));
+  }
+  if (name == "malloc_usable_size") {
+    size_t size = 0;
+    {
+      std::lock_guard<std::mutex> lock(allocation_mutex_);
+      auto found = allocations_.find(cpu.ReadX(0));
+      if (found != allocations_.end()) size = found->second;
+    }
+    return finish(set_result(static_cast<uint64_t>(size)));
   }
   if (name == "calloc") {
     const uint64_t count = cpu.ReadX(0);
@@ -466,6 +585,24 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     const std::string text = read_string(cpu.ReadX(0));
     return finish(set_result(AllocateGuestString(text, error)));
   }
+  if (name == "strndup") {
+    const uint64_t count = cpu.ReadX(1);
+    if (count > (1u << 20)) {
+      if (error != nullptr) *error = "nativevm: strndup length too large";
+      return finish(false);
+    }
+    std::string text;
+    for (uint64_t index = 0; index < count; ++index) {
+      uint8_t byte = 0;
+      if (!address_space_.ReadU8(cpu.ReadX(0) + index, &byte)) {
+        if (error != nullptr) *error = "nativevm: strndup input fault";
+        return finish(false);
+      }
+      if (byte == 0) break;
+      text.push_back(static_cast<char>(byte));
+    }
+    return finish(set_result(AllocateGuestString(text, error)));
+  }
   if (name == "strerror") {
     return finish(set_result(AllocateGuestString(
         std::strerror(static_cast<int>(cpu.ReadX(0))), error)));
@@ -633,7 +770,33 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
 #endif
     return finish(set_result(read / size));
   }
-  if (name == "fputc") {
+  if (name == "fgetc" || name == "getc") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    if (file->virtual_file) {
+      if (file->offset >= file->bytes.size())
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      const uint8_t byte = static_cast<uint8_t>(file->bytes[file->offset++]);
+      return finish(set_result(byte));
+    }
+    if (file->stream != nullptr) {
+      const int value = std::fgetc(file->stream);
+      if (value == EOF) {
+        file->error = std::ferror(file->stream) != 0;
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      }
+      return finish(set_result(static_cast<uint8_t>(value)));
+    }
+    uint8_t byte = 0;
+    const ssize_t count = ::read(file->fd, &byte, 1);
+    if (count <= 0) {
+      if (count < 0) file->error = true;
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    return finish(set_result(byte));
+  }
+  if (name == "fputc" || name == "putc") {
     GuestFileState *file = guest_file(cpu.ReadX(1));
     if (file == nullptr)
       return finish(set_result(static_cast<uint64_t>(-1LL)));
@@ -671,6 +834,42 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     const ssize_t written =
         ::write(STDOUT_FILENO, output.data(), output.size());
     return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL) : 0));
+  }
+  if (name == "perror") {
+    const uint64_t prefix_address = cpu.ReadX(0);
+    const std::string prefix =
+        prefix_address == 0 ? std::string() : read_string(prefix_address);
+    int error_number = 0;
+    if (current_thread != nullptr) {
+      uint32_t value = 0;
+      if (address_space_.ReadU32(threads_->ErrnoAddress(current_thread),
+                                 &value)) {
+        error_number = static_cast<int>(value);
+      }
+    }
+    std::string output;
+    if (!prefix.empty()) output = prefix + ": ";
+    output += std::strerror(error_number);
+    output.push_back('\n');
+    const ssize_t written =
+        ::write(STDERR_FILENO, output.data(), output.size());
+    return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL) : 0));
+  }
+  if (name == "putchar") {
+    const unsigned char byte = static_cast<unsigned char>(cpu.ReadX(0));
+    const ssize_t written = ::write(STDOUT_FILENO, &byte, 1);
+    return finish(set_result(
+        written < 0 ? static_cast<uint64_t>(-1LL)
+                    : static_cast<uint64_t>(byte)));
+  }
+  if (name == "printf") {
+    std::string formatted;
+    if (!format_from_registers(cpu.ReadX(0), 1, &formatted))
+      return finish(false);
+    const ssize_t written =
+        ::write(STDOUT_FILENO, formatted.data(), formatted.size());
+    return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
+                                         : static_cast<uint64_t>(written)));
   }
   if (name == "fflush") {
     const uint64_t address = cpu.ReadX(0);
@@ -813,6 +1012,16 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
     const ssize_t written =
         ::write(file->fd, formatted.data(), formatted.size());
+    return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
+                                         : static_cast<uint64_t>(written)));
+  }
+  if (name == "vprintf") {
+    std::string formatted;
+    if (!format_from_va_list(cpu.ReadX(0), cpu.ReadX(1), &formatted)) {
+      return finish(false);
+    }
+    const ssize_t written =
+        ::write(STDOUT_FILENO, formatted.data(), formatted.size());
     return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
                                          : static_cast<uint64_t>(written)));
   }

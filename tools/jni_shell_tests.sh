@@ -30,16 +30,15 @@ if [[ ! -f "$NDK_INCLUDE/jni.h" ]]; then
   exit 1
 fi
 
-# runtime.dex（boot classpath）
-RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
-if [ ! -f "$RUNTIME_DEX" ]; then
-  echo "==== build runtime-libs (runtime.dex) ===="
-  GRADLE="$(ls "$HOME"/.gradle/wrapper/dists/gradle-9.6.0-bin/*/gradle-9.6.0/bin/gradle 2>/dev/null | head -1 || true)"
-  if [ -z "$GRADLE" ]; then
-    echo "jni_shell_tests: gradle 9.6.0 dist not found under ~/.gradle/wrapper/dists" >&2
-    exit 1
-  fi
-  "$GRADLE" -p "$ROOT" :runtime-libs:build
+# runtime boot APK（boot classpath，multidex）
+RUNTIME_BOOT="$ROOT/runtime-lib/build/outputs/apk/debug/runtime-lib-debug.apk"
+if [ ! -f "$RUNTIME_BOOT" ]; then
+  echo "==== build runtime-lib (boot APK) ===="
+  "$ROOT/gradlew" -p "$ROOT" :runtime-lib:assembleDebug --console=plain
+fi
+if [ ! -f "$RUNTIME_BOOT" ]; then
+  echo "jni_shell_tests: runtime APK missing: $RUNTIME_BOOT" >&2
+  exit 1
 fi
 
 mkdir -p "$OUT" "$FIXTURE_OUT"
@@ -106,6 +105,9 @@ echo "==== compile jni_shell_smoke ===="
   -pthread \
   -I "$CPP" \
   "$CPP"/core/*.cc \
+  "$CPP/runtime_lib/timer_queue.cc" \
+  "$CPP/tests/core/host_bridge_stubs.cc" \
+  "$CPP/tests/core/guest_task_hooks_stub.cc" \
   "$CPP/memory/heap.cc" \
   "$CPP/apk_resources/session.cc" \
   "$CPP/classpath/loader_registry.cc" \

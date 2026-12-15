@@ -336,8 +336,10 @@ class GuestThreadManager {
   int Once(uint64_t control, uint64_t init_routine, GuestThread* thread,
            std::string* error);
   int FutexWait(uint64_t address, uint32_t expected, GuestThread* thread,
-                std::chrono::system_clock::time_point deadline, bool timed);
-  int FutexWake(uint64_t address, unsigned count);
+                std::chrono::system_clock::time_point deadline, bool timed,
+                uint32_t bitset = 0xffffffffu);
+  int FutexWake(uint64_t address, unsigned count,
+                uint32_t bitset = 0xffffffffu);
   int FutexRequeue(uint64_t wait_address, uint64_t wake_address,
                    unsigned wake_count, unsigned requeue_count);
   size_t FutexWaiterCount(uint64_t address) const {

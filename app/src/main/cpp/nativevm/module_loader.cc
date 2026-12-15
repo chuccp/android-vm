@@ -21,12 +21,41 @@
 namespace dexvm::nativevm {
 
 bool IsPlatformLibraryDependency(const std::string &name) {
+  // Keep aligned with the device public.libraries manifest collected by
+  // tools/native_abi_audit.sh. Platform dependency resolution only proves that
+  // the library name is allowed; its API symbols still need a guest fallback.
   static const std::set<std::string> kPlatformLibraries = {
-      "libandroid.so",      "libc.so",      "libdl.so",
-      "libEGL.so",          "libGLESv2.so", "libGLESv3.so",
-      "libjnigraphics.so",  "liblog.so",    "libm.so",
-      "libnativehelper.so", "libstdc++.so", "libz.so",
       "ld-android.so",
+      "libaaudio.so",
+      "libamidi.so",
+      "libandroid.so",
+      "libbinder_ndk.so",
+      "libc.so",
+      "libcamera2ndk.so",
+      "libclang_rt.hwasan-aarch64-android.so",
+      "libdl.so",
+      "libEGL.so",
+      "libGLESv1_CM.so",
+      "libGLESv2.so",
+      "libGLESv3.so",
+      "libicu.so",
+      "libicui18n.so",
+      "libicuuc.so",
+      "libjnigraphics.so",
+      "liblog.so",
+      "libmediandk.so",
+      "libm.so",
+      "libnativehelper.so",
+      "libnativewindow.so",
+      "libneuralnetworks.so",
+      "libOpenMAXAL.so",
+      "libOpenSLES.so",
+      "libRS.so",
+      "libstdc++.so",
+      "libsync.so",
+      "libvulkan.so",
+      "libwebviewchromium_plat_support.so",
+      "libz.so",
   };
   return kPlatformLibraries.find(name) != kPlatformLibraries.end();
 }

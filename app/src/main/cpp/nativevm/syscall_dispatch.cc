@@ -511,24 +511,27 @@ GuestSyscallDispatcher::DispatchFutex(const Arguments &arguments, A64Cpu &cpu,
             std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds))));
   };
   if (operation == kFutexWait || operation == kFutexWaitBitset) {
-    if (operation == kFutexWaitBitset && arguments[5] != UINT32_MAX) {
-      return GuestSyscallResult::Error(ENOSYS);
-    }
+    const uint32_t bitset = operation == kFutexWaitBitset
+                                ? static_cast<uint32_t>(arguments[5])
+                                : UINT32_MAX;
+    if (bitset == 0) return GuestSyscallResult::Error(EINVAL);
     const uint64_t timeout = arguments[3];
     const int status = threads_.FutexWait(
         arguments[0], static_cast<uint32_t>(arguments[2]), thread,
         timeout == 0 ? std::chrono::system_clock::time_point::max()
                      : read_deadline(timeout),
-        timeout != 0);
+        timeout != 0, bitset);
     return status == 0 ? GuestSyscallResult::Ok()
                        : GuestSyscallResult::Error(status);
   }
   if (operation == kFutexWake || operation == kFutexWakeBitset) {
-    if (operation == kFutexWakeBitset && arguments[5] != UINT32_MAX) {
-      return GuestSyscallResult::Error(ENOSYS);
-    }
+    const uint32_t bitset = operation == kFutexWakeBitset
+                                ? static_cast<uint32_t>(arguments[5])
+                                : UINT32_MAX;
+    if (bitset == 0) return GuestSyscallResult::Error(EINVAL);
     return GuestSyscallResult::Ok(
-        threads_.FutexWake(arguments[0], static_cast<unsigned>(arguments[2])));
+        threads_.FutexWake(arguments[0], static_cast<unsigned>(arguments[2]),
+                           bitset));
   }
   if (operation == kFutexRequeue) {
     return GuestSyscallResult::Ok(threads_.FutexRequeue(

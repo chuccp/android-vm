@@ -16,14 +16,14 @@ OUT="${TMPDIR:-/tmp}/dexvm_jni_full_tests"
 
 mkdir -p "$OUT"
 
-# runtime.dex（boot classpath：DirectByteBuffer / NIO 语义）
-RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
-if [ ! -f "$RUNTIME_DEX" ]; then
-  echo "==== build runtime-libs (runtime.dex) ===="
-  "$ROOT/gradlew" -p "$ROOT" :runtime-libs:build --console=plain
+# runtime boot APK（boot classpath：DirectByteBuffer / NIO 语义）
+RUNTIME_BOOT="$ROOT/runtime-lib/build/outputs/apk/debug/runtime-lib-debug.apk"
+if [ ! -f "$RUNTIME_BOOT" ]; then
+  echo "==== build runtime-lib (boot APK) ===="
+  "$ROOT/gradlew" -p "$ROOT" :runtime-lib:assembleDebug --console=plain
 fi
-if [ ! -f "$RUNTIME_DEX" ]; then
-  echo "jni_full_tests: runtime.dex missing: $RUNTIME_DEX" >&2
+if [ ! -f "$RUNTIME_BOOT" ]; then
+  echo "jni_full_tests: runtime APK missing: $RUNTIME_BOOT" >&2
   exit 1
 fi
 
@@ -107,6 +107,9 @@ echo "==== jni full smoke ===="
   "$CPP/guest_jni/reflection.cc" \
   "$CPP"/nativevm/*.cc \
   "$CPP"/core/*.cc \
+  "$CPP/runtime_lib/timer_queue.cc" \
+  "$CPP/tests/core/host_bridge_stubs.cc" \
+  "$CPP/tests/core/guest_task_hooks_stub.cc" \
   "$CPP/classpath/loader_registry.cc" \
   "$CPP/apk_resources/session.cc" \
   "$CPP/memory/heap.cc" \
@@ -120,5 +123,5 @@ echo "==== jni full smoke ===="
   -Wl,-export_dynamic \
   -o "$OUT/jni_full_smoke"
 
-exec "$OUT/jni_full_smoke" "$RUNTIME_DEX" "$CPP/tests/out/fixture.dex" \
+exec "$OUT/jni_full_smoke" "$RUNTIME_BOOT" "$CPP/tests/out/fixture.dex" \
   "$OUT/libfixture_native.so"

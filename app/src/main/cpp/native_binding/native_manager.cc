@@ -33,6 +33,7 @@
 #include "native_binding/guest_native_search.h"
 #include "guest_jni/jni_env.h"
 #include "nativevm/elf_image.h"
+#include "nativevm/library_paths.h"
 #include "nativevm/native_runtime.h"
 
 #ifndef DEXVM_CALL_DIAGNOSTICS
@@ -46,17 +47,10 @@ NativeManager::~NativeManager() = default;
 namespace {
 
 bool IsPlatformLibraryName(const std::string &path) {
-  static const std::set<std::string> kPlatformLibraries = {
-      "libc.so",          "libm.so",         "libdl.so",
-      "liblog.so",        "libandroid.so",   "libjnigraphics.so",
-      "libEGL.so",        "libGLESv2.so",    "libGLESv3.so",
-      "libz.so",          "libstdc++.so",    "libnativehelper.so",
-      "ld-android.so",
-  };
   const size_t slash = path.find_last_of('/');
   const std::string name =
       slash == std::string::npos ? path : path.substr(slash + 1);
-  return kPlatformLibraries.find(name) != kPlatformLibraries.end();
+  return dexvm::nativevm::IsPlatformLibraryDependency(name);
 }
 
 }  // namespace

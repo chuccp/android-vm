@@ -245,6 +245,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 ## 进一步阅读
 
 - [当前框架说明](docs/framework.md)
+- [Guest Native 运行时](docs/guest-native-runtime.md)
 - [UI 架构规范（最终版）](docs/ui-architecture.md)
 - [平台能力框架](docs/platform-capabilities.md)
 - [Native 接口](app/src/main/java/com/dexvm/host/NativeBridge.java)

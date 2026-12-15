@@ -99,5 +99,43 @@ int main() {
   pass &= Check(wake_op_result == 2 && operation_value == 1 &&
                     completed.load(std::memory_order_relaxed) == 2,
                 "FUTEX_WAKE_OP applies the atomic operation and wakes both queues");
+
+  const uint64_t masked = first + 0x300;
+  memory.WriteU32(masked, 0);
+  completed.store(0, std::memory_order_relaxed);
+  hosts.clear();
+  auto wait_mask = [&](GuestThread* thread, uint32_t bitset) {
+    const int status = manager.FutexWait(
+        masked, 0, thread,
+        std::chrono::system_clock::now() + std::chrono::seconds(2), true,
+        bitset);
+    if (status == 0) completed.fetch_add(1, std::memory_order_relaxed);
+  };
+  GuestThread* mask_one = manager.Create(&error);
+  GuestThread* mask_two = manager.Create(&error);
+  if (mask_one == nullptr || mask_two == nullptr) return 1;
+  hosts.emplace_back(wait_mask, mask_one, 0x1u);
+  hosts.emplace_back(wait_mask, mask_two, 0x2u);
+  for (int i = 0; i < 1000 && manager.FutexWaiterCount(masked) != 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  pass &= Check(manager.FutexWaiterCount(masked) == 2,
+                "futex bitset waiters are queued with independent masks");
+  pass &= Check(manager.FutexWake(masked, 1, 0x4u) == 0 &&
+                    manager.FutexWaiterCount(masked) == 2,
+                "FUTEX_WAKE_BITSET ignores non-matching waiters");
+  const int first_masked_wake = manager.FutexWake(masked, 1, 0x1u);
+  for (int i = 0; i < 1000 && completed.load(std::memory_order_relaxed) != 1;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  pass &= Check(first_masked_wake == 1 && manager.FutexWaiterCount(masked) == 1 &&
+                    completed.load(std::memory_order_relaxed) == 1,
+                "FUTEX_WAKE_BITSET wakes only the matching waiter");
+  pass &= Check(manager.FutexWake(masked, 1, 0x2u) == 1,
+                "second bitset mask wakes the remaining waiter");
+  for (auto& host : hosts) host.join();
+  pass &= Check(manager.FutexWake(masked, 1, 0xffffffffu) == 0,
+                "FUTEX_WAKE_BITSET with an empty queue returns zero");
   return pass ? 0 : 1;
 }

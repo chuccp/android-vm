@@ -16,6 +16,8 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       name == "copy_file_range" || name == "pread" || name == "pwrite" ||
       name == "fstat" || name == "mmap" || name == "mmap64" ||
       name == "munmap" || name == "mprotect" || name == "msync" ||
+      name == "madvise" || name == "getpeername" || name == "getsockopt" ||
+      name == "setsockopt" ||
       name == "fcntl" || name == "ioctl" || name == "dup" || name == "pipe" ||
       name == "pipe2" || name == "socket" || name == "socketpair" ||
       name == "shutdown" || name == "clock_gettime" || name == "getrandom" ||
@@ -63,6 +65,14 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       number = syscall_numbers::kCopyFileRange;
     if (name == "fstat")
       number = syscall_numbers::kFstat;
+    if (name == "madvise")
+      number = syscall_numbers::kMadvise;
+    if (name == "getpeername")
+      number = syscall_numbers::kGetpeername;
+    if (name == "getsockopt")
+      number = syscall_numbers::kGetsockopt;
+    if (name == "setsockopt")
+      number = syscall_numbers::kSetsockopt;
     if (name == "mmap" || name == "mmap64") {
       number = syscall_numbers::kMmap;
     }
@@ -190,7 +200,8 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
   }
   if (name == "openat" || name == "fstatat" || name == "faccessat" ||
       name == "readlinkat" || name == "mkdirat" || name == "unlinkat" ||
-      name == "__getcwd_chk" || name == "__readlinkat_chk") {
+      name == "getcwd" || name == "__getcwd_chk" ||
+      name == "__readlinkat_chk") {
     if (name == "openat") {
       const std::string path = read_string(cpu.ReadX(1));
       const int dirfd = static_cast<int32_t>(cpu.ReadX(0));
@@ -218,7 +229,7 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       number = syscall_numbers::kMkdirAt;
     if (name == "unlinkat")
       number = syscall_numbers::kUnlinkAt;
-    if (name == "__getcwd_chk") {
+    if (name == "getcwd" || name == "__getcwd_chk") {
       number = syscall_numbers::kGetcwd;
     }
     return finish(dispatch_syscall(number, arguments, true));

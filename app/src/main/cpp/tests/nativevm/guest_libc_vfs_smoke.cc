@@ -1,13 +1,17 @@
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -52,15 +56,21 @@ int main() {
       "faccessat2", "getcpu", "sched_getaffinity", "sched_setaffinity",
       "closedir", "chmod", "chown", "fchmod", "fchmodat", "fchmodat2",
       "fchown", "fchownat", "linkat", "symlinkat",
-      "fclose", "fdopendir", "fopen", "fread", "fstatfs", "getauxval",
+      "fclose", "fdopendir", "fgetc", "fopen", "fputc", "fread", "fstatfs",
+      "freeaddrinfo", "getaddrinfo", "getauxval", "getc", "getcwd",
+      "getpeername", "getsockopt", "madvise",
+      "gmtime_r", "inet_ntop", "inet_pton", "localtime_r", "mktime",
+      "perror", "putc", "setsockopt", "timegm",
       "getegid", "fsync", "fdatasync", "futimens", "futimes", "futimesat",
       "fallocate", "posix_fallocate", "posix_fadvise", "readahead", "sync",
       "utimensat",
       "getgid", "getresgid", "getgroups", "isatty", "lchown", "mkdir",
       "mknod", "mknodat", "mmap", "munmap", "open", "openat2", "opendir",
+      "qsort", "bsearch",
       "readdir", "readlink",
       "readv", "writev", "preadv", "pwritev", "preadv2", "pwritev2",
       "ppoll", "realpath", "remove", "rename", "sendfile", "setfsuid",
+      "socket",
       "setgid",
       "setgroups", "setresgid", "setresuid", "setuid", "statfs", "symlink",
       "truncate", "umask"};
@@ -99,6 +109,113 @@ int main() {
   const uint64_t output = runtime.AllocateGuestMemory(4096, 16,
                                                        &allocation_error);
   if (output == 0) return 1;
+
+  {
+    NativeCallResult errno_pointer = call("__errno", {});
+    if (errno_pointer.ok && errno_pointer.value != 0) {
+      runtime.address_space().WriteU32(errno_pointer.value, ENOENT);
+    }
+    const uint64_t prefix = string_address("guest");
+    int capture[2] = {-1, -1};
+    int saved_stderr = -1;
+    bool capture_ready = ::pipe(capture) == 0;
+    if (capture_ready) {
+      saved_stderr = ::dup(STDERR_FILENO);
+      capture_ready =
+          saved_stderr >= 0 &&
+          ::dup2(capture[1], STDERR_FILENO) == STDERR_FILENO;
+      ::close(capture[1]);
+      capture[1] = -1;
+    }
+    NativeCallResult perror_result{};
+    std::string captured;
+    if (capture_ready) {
+      perror_result = call("perror", {prefix});
+      ::dup2(saved_stderr, STDERR_FILENO);
+      ::close(saved_stderr);
+      saved_stderr = -1;
+      char buffer[128];
+      ssize_t count = 0;
+      while ((count = ::read(capture[0], buffer, sizeof(buffer))) > 0) {
+        captured.append(buffer, static_cast<size_t>(count));
+      }
+      ::close(capture[0]);
+      capture[0] = -1;
+    } else {
+      if (capture[0] >= 0) ::close(capture[0]);
+      if (capture[1] >= 0) ::close(capture[1]);
+    }
+    const std::string expected =
+        "guest: " + std::string(std::strerror(ENOENT)) + "\n";
+    pass &= Check(errno_pointer.ok && errno_pointer.value != 0 &&
+                      capture_ready && perror_result.ok &&
+                      captured == expected,
+                  "Guest perror writes the prefix and Guest errno text");
+  }
+
+  NativeCallResult madvise_ok = call("madvise", {output, 4096, 0});
+  NativeCallResult madvise_bad = call("madvise", {1, 4096, 0});
+  pass &= Check(madvise_ok.ok && madvise_ok.value == 0 &&
+                    madvise_bad.value == UINT64_MAX &&
+                    guest_errno() == EINVAL,
+                "Guest madvise validates Guest memory ranges");
+
+  const uint64_t comparator_code =
+      runtime.AllocateGuestMemory(32, 16, &allocation_error);
+  pass &= Check(comparator_code != 0,
+                "Guest qsort comparator code allocated");
+  if (comparator_code != 0) {
+    const uint32_t comparator[] = {
+        0xB9400008u,  // ldr w8, [x0]
+        0xB9400029u,  // ldr w9, [x1]
+        0x4B090100u,  // sub w0, w8, w9
+        0xD65F03C0u,  // ret
+    };
+    runtime.address_space().Write(comparator_code, comparator,
+                                  sizeof(comparator));
+  }
+  const uint64_t sort_array =
+      runtime.AllocateGuestMemory(64, 16, &allocation_error);
+  const int unsorted[] = {9, -3, 7, 0, 2, -8, 5};
+  const size_t sort_count = sizeof(unsorted) / sizeof(unsorted[0]);
+  pass &= Check(sort_array != 0 && comparator_code != 0,
+                "Guest qsort test memory allocated");
+  if (sort_array != 0 && comparator_code != 0) {
+    runtime.address_space().Write(sort_array, unsorted, sizeof(unsorted));
+    NativeCallResult qsort_result =
+        call("qsort", {sort_array, sort_count, sizeof(unsorted[0]),
+                       comparator_code});
+    int sorted[sizeof(unsorted) / sizeof(unsorted[0])] = {};
+    runtime.address_space().Read(sort_array, sorted, sizeof(sorted));
+    const int expected[] = {-8, -3, 0, 2, 5, 7, 9};
+    pass &= Check(qsort_result.ok && qsort_result.value == 0 &&
+                      std::equal(std::begin(sorted), std::end(sorted),
+                                 std::begin(expected)),
+                  "Guest qsort sorts through a nested Guest comparator");
+    const uint64_t key = runtime.AllocateGuestMemory(16, 16,
+                                                     &allocation_error);
+    int32_t key_value = 5;
+    if (key != 0) {
+      runtime.address_space().Write(key, &key_value, sizeof(key_value));
+    }
+    NativeCallResult bsearch_result =
+        call("bsearch", {key, sort_array, sort_count, sizeof(unsorted[0]),
+                         comparator_code});
+    pass &= Check(key != 0 && bsearch_result.ok &&
+                      bsearch_result.value ==
+                          sort_array + 4 * sizeof(unsorted[0]),
+                  "Guest bsearch returns the matching element");
+    key_value = 6;
+    if (key != 0) {
+      runtime.address_space().Write(key, &key_value, sizeof(key_value));
+    }
+    NativeCallResult bsearch_missing =
+        call("bsearch", {key, sort_array, sort_count, sizeof(unsorted[0]),
+                         comparator_code});
+    pass &= Check(key != 0 && bsearch_missing.ok &&
+                      bsearch_missing.value == 0,
+                  "Guest bsearch reports a missing key");
+  }
 
   NativeCallResult getgid = call("getgid", {});
   NativeCallResult getegid = call("getegid", {});
@@ -149,6 +266,39 @@ int main() {
   pass &= Check(file.value != 0 && closed.value == 0 &&
                     ::access((data_root + "/fopen.txt").c_str(), F_OK) == 0,
                 "Guest fopen writes inside the configured data root");
+
+  const uint64_t char_path = string_address(package_root + "/char-io.txt");
+  NativeCallResult char_file = call("fopen", {char_path, write_mode});
+  NativeCallResult putc_result =
+      char_file.value == 0 ? NativeCallResult{}
+                           : call("putc", {65, char_file.value});
+  NativeCallResult fputc_result =
+      char_file.value == 0 ? NativeCallResult{}
+                           : call("fputc", {66, char_file.value});
+  NativeCallResult char_close =
+      char_file.value == 0 ? NativeCallResult{}
+                           : call("fclose", {char_file.value});
+  const uint64_t read_mode = string_address("r");
+  NativeCallResult char_read = call("fopen", {char_path, read_mode});
+  NativeCallResult fgetc_result =
+      char_read.value == 0 ? NativeCallResult{}
+                           : call("fgetc", {char_read.value});
+  NativeCallResult getc_result =
+      char_read.value == 0 ? NativeCallResult{}
+                           : call("getc", {char_read.value});
+  NativeCallResult fgetc_eof =
+      char_read.value == 0 ? NativeCallResult{}
+                           : call("fgetc", {char_read.value});
+  NativeCallResult char_read_close =
+      char_read.value == 0 ? NativeCallResult{}
+                           : call("fclose", {char_read.value});
+  pass &= Check(char_file.value != 0 && putc_result.value == 65 &&
+                    fputc_result.value == 66 && char_close.value == 0 &&
+                    char_read.value != 0 && fgetc_result.value == 65 &&
+                    getc_result.value == 66 &&
+                    fgetc_eof.value == UINT64_MAX &&
+                    char_read_close.value == 0,
+                "Guest fgetc/getc/putc/fputc share Guest FILE state");
 
   NativeCallResult libc_previous_umask = call("umask", {0027});
   NativeCallResult umask_file =
@@ -705,6 +855,215 @@ int main() {
 
   pass &= Check(call("chdir", {string_address(directory_guest)}).value == 0,
                 "Guest chdir updates the virtual working directory");
+  NativeCallResult getcwd_result = call("getcwd", {output, 4096});
+  char cwd_buffer[256] = {};
+  runtime.address_space().Read(output, cwd_buffer, sizeof(cwd_buffer) - 1);
+  pass &= Check(getcwd_result.ok && getcwd_result.value == output &&
+                    std::string(cwd_buffer) == directory_guest,
+                "Guest getcwd reports the virtual working directory");
+
+  NativeCallResult socket_fd = call("socket", {2, 1, 0});
+  if (socket_fd.value != UINT64_MAX) {
+    runtime.address_space().WriteU32(output + 0x240, 128);
+  }
+  NativeCallResult peer_name =
+      socket_fd.value == UINT64_MAX
+          ? NativeCallResult{}
+          : call("getpeername",
+                 {socket_fd.value, output + 0x200, output + 0x240});
+  NativeCallResult set_option{};
+  NativeCallResult get_option{};
+  if (socket_fd.value != UINT64_MAX) {
+    runtime.address_space().WriteU32(output + 0x250, 1);
+    runtime.address_space().WriteU32(output + 0x258, sizeof(int));
+    set_option =
+        call("setsockopt", {socket_fd.value, SOL_SOCKET, SO_REUSEADDR,
+                            output + 0x250, sizeof(int)});
+    get_option = call("getsockopt",
+                      {socket_fd.value, SOL_SOCKET, SO_TYPE, output + 0x270,
+                       output + 0x258});
+  }
+  uint32_t socket_type = 0;
+  runtime.address_space().ReadU32(output + 0x270, &socket_type);
+  NativeCallResult socket_closed =
+      socket_fd.value == UINT64_MAX
+          ? NativeCallResult{}
+          : call("close", {socket_fd.value});
+  pass &= Check(socket_fd.ok && socket_fd.value != UINT64_MAX &&
+                    peer_name.ok && peer_name.value == UINT64_MAX &&
+                    set_option.ok && set_option.value == 0 &&
+                    get_option.ok && get_option.value == 0 &&
+                    socket_type == SOCK_STREAM &&
+                    socket_closed.value == 0,
+                "Guest getpeername/getsockopt/setsockopt use Guest socket FDs");
+
+  const uint64_t text_address = string_address("192.0.2.5");
+  NativeCallResult inet_pton_result =
+      call("inet_pton", {AF_INET, text_address, output + 0x300});
+  uint8_t packed_address[4] = {};
+  runtime.address_space().Read(output + 0x300, packed_address,
+                               sizeof(packed_address));
+  NativeCallResult inet_ntop_result =
+      call("inet_ntop", {AF_INET, output + 0x300, output + 0x310, 32});
+  char address_text[32] = {};
+  runtime.address_space().Read(output + 0x310, address_text,
+                               sizeof(address_text) - 1);
+  pass &= Check(inet_pton_result.ok && inet_pton_result.value == 1 &&
+                    packed_address[0] == 192 && packed_address[1] == 0 &&
+                    packed_address[2] == 2 && packed_address[3] == 5 &&
+                    inet_ntop_result.ok &&
+                    inet_ntop_result.value == output + 0x310 &&
+                    std::string(address_text) == "192.0.2.5",
+                "Guest inet_pton/inet_ntop round-trip IPv4");
+
+  constexpr int kGuestAfInet6 = 10;
+  const uint64_t text6_address = string_address("::1");
+  NativeCallResult inet6_pton_result =
+      call("inet_pton", {kGuestAfInet6, text6_address, output + 0x320});
+  uint8_t packed6_address[16] = {};
+  runtime.address_space().Read(output + 0x320, packed6_address,
+                               sizeof(packed6_address));
+  NativeCallResult inet6_ntop_result =
+      call("inet_ntop",
+           {kGuestAfInet6, output + 0x320, output + 0x340, 64});
+  char address_text6[64] = {};
+  runtime.address_space().Read(output + 0x340, address_text6,
+                               sizeof(address_text6) - 1);
+  bool packed6_ok = packed6_address[15] == 1;
+  for (int index = 0; index < 15; ++index) {
+    packed6_ok &= packed6_address[index] == 0;
+  }
+  pass &= Check(inet6_pton_result.ok && inet6_pton_result.value == 1 &&
+                    packed6_ok && inet6_ntop_result.ok &&
+                    inet6_ntop_result.value == output + 0x340 &&
+                    std::string(address_text6) == "::1",
+                "Guest inet_pton/inet_ntop round-trip IPv6");
+
+  const uint64_t gai_hints =
+      runtime.AllocateGuestMemory(64, 16, &allocation_error);
+  const uint64_t gai_result =
+      runtime.AllocateGuestMemory(16, 16, &allocation_error);
+  bool gai_ok = gai_hints != 0 && gai_result != 0;
+  if (gai_ok) {
+    uint8_t zero_hints[48] = {};
+    runtime.address_space().Write(gai_hints, zero_hints, sizeof(zero_hints));
+    runtime.address_space().WriteU32(gai_hints + 4, AF_INET);
+    runtime.address_space().WriteU32(gai_hints + 8, SOCK_STREAM);
+    runtime.address_space().WriteU64(gai_result, 0);
+    NativeCallResult gai = call(
+        "getaddrinfo",
+        {string_address("127.0.0.1"), string_address("80"), gai_hints,
+         gai_result});
+    uint64_t head = 0;
+    runtime.address_space().ReadU64(gai_result, &head);
+    uint32_t guest_family = 0;
+    uint32_t guest_socktype = 0;
+    uint32_t guest_addrlen = 0;
+    uint64_t guest_addr = 0;
+    uint8_t guest_sockaddr[16] = {};
+    if (head != 0) {
+      runtime.address_space().ReadU32(head + 4, &guest_family);
+      runtime.address_space().ReadU32(head + 8, &guest_socktype);
+      runtime.address_space().ReadU32(head + 16, &guest_addrlen);
+      runtime.address_space().ReadU64(head + 32, &guest_addr);
+      if (guest_addrlen == 16 && guest_addr != 0) {
+        runtime.address_space().Read(guest_addr, guest_sockaddr,
+                                     sizeof(guest_sockaddr));
+      }
+    }
+    const bool address_ok =
+        guest_family == AF_INET && guest_socktype == SOCK_STREAM &&
+        guest_addrlen == 16 && guest_addr != 0 &&
+        guest_sockaddr[0] == 2 && guest_sockaddr[1] == 0 &&
+        guest_sockaddr[2] == 0 && guest_sockaddr[3] == 80 &&
+        guest_sockaddr[4] == 127 && guest_sockaddr[5] == 0 &&
+        guest_sockaddr[6] == 0 && guest_sockaddr[7] == 1;
+    NativeCallResult freed =
+        head == 0 ? NativeCallResult{} : call("freeaddrinfo", {head});
+    gai_ok = gai.ok && gai.value == 0 && head != 0 && address_ok &&
+             freed.ok && freed.value == 0;
+  }
+  pass &= Check(gai_ok,
+                "Guest getaddrinfo/freeaddrinfo translate IPv4 results");
+
+  bool gai6_ok = gai_hints != 0 && gai_result != 0;
+  if (gai6_ok) {
+    uint8_t zero_hints[48] = {};
+    runtime.address_space().Write(gai_hints, zero_hints, sizeof(zero_hints));
+    runtime.address_space().WriteU32(gai_hints + 4, kGuestAfInet6);
+    runtime.address_space().WriteU32(gai_hints + 8, SOCK_STREAM);
+    runtime.address_space().WriteU64(gai_result, 0);
+    NativeCallResult gai6 = call(
+        "getaddrinfo",
+        {string_address("::1"), string_address("80"), gai_hints, gai_result});
+    uint64_t head = 0;
+    runtime.address_space().ReadU64(gai_result, &head);
+    uint32_t guest_family = 0;
+    uint32_t guest_socktype = 0;
+    uint32_t guest_addrlen = 0;
+    uint64_t guest_addr = 0;
+    uint8_t guest_sockaddr[28] = {};
+    if (head != 0) {
+      runtime.address_space().ReadU32(head + 4, &guest_family);
+      runtime.address_space().ReadU32(head + 8, &guest_socktype);
+      runtime.address_space().ReadU32(head + 16, &guest_addrlen);
+      runtime.address_space().ReadU64(head + 32, &guest_addr);
+      if (guest_addrlen == 28 && guest_addr != 0) {
+        runtime.address_space().Read(guest_addr, guest_sockaddr,
+                                     sizeof(guest_sockaddr));
+      }
+    }
+    const bool address_ok =
+        guest_family == kGuestAfInet6 && guest_socktype == SOCK_STREAM &&
+        guest_addrlen == 28 && guest_addr != 0 &&
+        guest_sockaddr[0] == 10 && guest_sockaddr[1] == 0 &&
+        guest_sockaddr[2] == 0 && guest_sockaddr[3] == 80 &&
+        guest_sockaddr[23] == 1;
+    NativeCallResult freed =
+        head == 0 ? NativeCallResult{} : call("freeaddrinfo", {head});
+    gai6_ok = gai6.ok && gai6.value == 0 && head != 0 && address_ok &&
+              freed.ok && freed.value == 0;
+  }
+  pass &= Check(gai6_ok,
+                "Guest getaddrinfo/freeaddrinfo translate IPv6 results");
+
+  const uint64_t time_value_address = output + 0x360;
+  const uint64_t tm_address = output + 0x370;
+  runtime.address_space().WriteU64(time_value_address, 0);
+  NativeCallResult gmtime_r_result =
+      call("gmtime_r", {time_value_address, tm_address});
+  uint32_t tm_sec = 0;
+  uint32_t tm_min = 0;
+  uint32_t tm_hour = 0;
+  uint32_t tm_mday = 0;
+  uint32_t tm_mon = 0;
+  uint32_t tm_year = 0;
+  uint32_t tm_wday = 0;
+  uint32_t tm_yday = 0;
+  runtime.address_space().ReadU32(tm_address + 0, &tm_sec);
+  runtime.address_space().ReadU32(tm_address + 4, &tm_min);
+  runtime.address_space().ReadU32(tm_address + 8, &tm_hour);
+  runtime.address_space().ReadU32(tm_address + 12, &tm_mday);
+  runtime.address_space().ReadU32(tm_address + 16, &tm_mon);
+  runtime.address_space().ReadU32(tm_address + 20, &tm_year);
+  runtime.address_space().ReadU32(tm_address + 24, &tm_wday);
+  runtime.address_space().ReadU32(tm_address + 28, &tm_yday);
+  pass &= Check(gmtime_r_result.ok &&
+                    gmtime_r_result.value == tm_address && tm_sec == 0 &&
+                    tm_min == 0 && tm_hour == 0 && tm_mday == 1 &&
+                    tm_mon == 0 && tm_year == 70 && tm_wday == 4 &&
+                    tm_yday == 0,
+                "Guest gmtime_r reports the UTC epoch");
+  NativeCallResult timegm_result = call("timegm", {tm_address});
+  pass &= Check(timegm_result.ok && timegm_result.value == 0,
+                "Guest timegm converts the UTC epoch");
+  NativeCallResult localtime_r_result =
+      call("localtime_r", {time_value_address, tm_address});
+  NativeCallResult mktime_result = call("mktime", {tm_address});
+  pass &= Check(localtime_r_result.ok &&
+                    localtime_r_result.value == tm_address &&
+                    mktime_result.ok && mktime_result.value == 0,
+                "Guest localtime_r/mktime round-trip the epoch");
 
   const uint64_t relative_path = string_address("relative.txt");
   file = call("fopen", {relative_path, write_mode});
