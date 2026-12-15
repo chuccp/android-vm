@@ -2,6 +2,8 @@ plugins {
     id("com.android.application")
 }
 
+val guestJavaBootLibraries = configurations.create("guestJavaBootLibraries")
+
 android {
     namespace = "com.dexvm.guest.base"
     compileSdk = 35
@@ -26,17 +28,24 @@ android {
 // normal AGP JavaCompile task.
 val guestJavaRoot = projectDir.resolve("src/main/java")
 val guestJavaCoreRoot = guestJavaRoot.resolve("java")
+val guestJavaExtendedRoot = guestJavaRoot.resolve("javax")
+val guestJavaJdkRoot = guestJavaRoot.resolve("jdk")
 val guestJavaCoreClasses = layout.buildDirectory.dir("guest-java-core-classes")
 val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
-    source(fileTree(guestJavaRoot) { include("java/**") })
-    classpath = files()
+    source(fileTree(guestJavaRoot) {
+        include("java/**")
+        include("javax/**")
+        include("jdk/**")
+    })
+    classpath = guestJavaBootLibraries
     destinationDirectory.set(guestJavaCoreClasses)
     options.encoding = "UTF-8"
-    options.release.set(11)
     options.compilerArgs.addAll(
         listOf(
             "--patch-module",
             "java.base=${guestJavaRoot.absolutePath}",
+            "--add-reads",
+            "java.base=ALL-UNNAMED",
         ),
     )
 }
@@ -49,6 +58,8 @@ val guestJavaCoreJar = tasks.register<Jar>("guestJavaCoreJar") {
 }
 
 dependencies {
+    guestJavaBootLibraries("com.google.re2j:re2j:1.8")
+    implementation("com.google.re2j:re2j:1.8")
     implementation(files(guestJavaCoreJar))
 }
 
@@ -57,7 +68,14 @@ afterEvaluate {
         // Keep java/** out of AGP's normal pass; compileGuestJavaCore owns it.
         if (name != "compileGuestJavaCore") {
             val coreRoot = guestJavaCoreRoot.toPath()
-            setSource(source.filter { !it.toPath().startsWith(coreRoot) })
+            val extendedRoot = guestJavaExtendedRoot.toPath()
+            val jdkRoot = guestJavaJdkRoot.toPath()
+            setSource(source.filter {
+                val path = it.toPath()
+                !path.startsWith(coreRoot)
+                        && !path.startsWith(extendedRoot)
+                        && !path.startsWith(jdkRoot)
+            })
         }
     }
 }

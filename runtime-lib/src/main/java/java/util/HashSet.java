@@ -8,6 +8,15 @@ public class HashSet<E> implements Set<E> {
     public HashSet() {
     }
 
+    public HashSet(int initialCapacity) {
+    }
+
+    public HashSet(int initialCapacity, float loadFactor) {
+    }
+
+    HashSet(int initialCapacity, float loadFactor, boolean dummy) {
+    }
+
     public HashSet(Collection<? extends E> source) {
         addAll(source);
     }

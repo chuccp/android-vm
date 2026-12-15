@@ -88,13 +88,14 @@ public class Thread implements Runnable {
         this.daemon = parent != null && parent.daemon != 0 ? 1 : 0;
         int inheritedPriority = parent != null ? parent.getPriority() : NORM_PRIORITY;
         this.priority = min(inheritedPriority, this.group.getMaxPriority());
-        if (parent != null && inheritThreadLocals) {
-            this.inheritableThreadLocals =
-                    ThreadLocal.createInheritedMap(parent.inheritableThreadLocals);
-            this.contextClassLoader = parent.getContextClassLoader();
-        } else if (parent != null) {
-            this.contextClassLoader = parent.getContextClassLoader();
-        }
+  if (parent != null && inheritThreadLocals
+  && parent.inheritableThreadLocals != null) {
+  this.inheritableThreadLocals =
+  ThreadLocal.createInheritedMap(parent.inheritableThreadLocals);
+  }
+  if (parent != null) {
+  this.contextClassLoader = parent.getContextClassLoader();
+  }
         this.group.addUnstarted(this);
         try {
             registerThread(this);

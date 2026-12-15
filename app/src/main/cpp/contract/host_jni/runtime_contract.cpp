@@ -3350,6 +3350,44 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     dexvm::mem::Heap& heap = runtime.heap;
     dexvm::runtime::InternTable& intern = runtime.intern;
     dexvm::runtime::ClassLinker& linker = runtime.linker;
+    std::vector<std::unique_ptr<dexvm::apk::Session>> sessions;
+    std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+
+    // Compatibility JDK overlay. When the host installs a sibling
+    // "legacy-jdk.dex" next to the base APK, its java/javax/sun/jdk classes
+    // take precedence over the trimmed classes in the current base. Other
+    // packages are ignored by the prefix filter.
+    {
+      std::string legacy_path;
+      const std::string boot_path_string(boot_path);
+      const size_t slash = boot_path_string.find_last_of('/');
+      if (slash != std::string::npos) {
+        legacy_path = boot_path_string.substr(0, slash + 1) + "legacy-jdk.dex";
+      }
+      if (!legacy_path.empty() && access(legacy_path.c_str(), R_OK) == 0) {
+        std::string legacy_error;
+        auto legacy_session =
+            dexvm::apk::Session::Open(legacy_path, &legacy_error);
+        if (legacy_session != nullptr) {
+          int added = 0;
+          for (const auto& blob : legacy_session->dex_blobs()) {
+            auto dex = dexvm::dex::DexFile::Open(
+                blob.bytes.data(), blob.bytes.size(), &legacy_error);
+            if (dex == nullptr) continue;
+            linker.AddClassOverlayDexFile(
+                dex.get(), {"Ljava/", "Ljavax/", "Lsun/", "Ljdk/"});
+            owned_dex.push_back(std::move(dex));
+            added++;
+          }
+          sessions.push_back(std::move(legacy_session));
+          ProgressAppend("legacy jdk overlay dexes=" + std::to_string(added));
+        } else {
+          ProgressAppend("legacy jdk overlay skipped: " + legacy_error);
+        }
+      }
+    }
+
+
     dexvm::runtime::RegisterBuiltins(&linker);
     // 对齐 builtin_classes.def 与 RegisterFrameworkBuiltins 的注册面期间，暂时
     // 打开 framework 内建注册：让 AssertBuiltinRegistration 打印完整差异清单。
@@ -3397,8 +3435,6 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
 
     // DEX 字节与 DexFile 生命周期随本调用（结果串已拷出，无需 static 保活）
     std::string error;
-    std::vector<std::unique_ptr<dexvm::apk::Session>> sessions;
-    std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
 
     // boot classpath：runtime.dex
     auto boot = dexvm::apk::Session::Open(boot_path, &error);

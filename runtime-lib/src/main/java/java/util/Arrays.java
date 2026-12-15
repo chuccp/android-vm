@@ -39,6 +39,20 @@ public class Arrays {
         return result;
     }
 
+    public static int binarySearch(int[] a, int key) {
+        if (a == null) throw new NullPointerException("a == null");
+        int low = 0;
+        int high = a.length - 1;
+        while (low <= high) {
+            int mid = (low + high) >>> 1;
+            int value = a[mid];
+            if (value < key) low = mid + 1;
+            else if (value > key) high = mid - 1;
+            else return mid;
+        }
+        return -(low + 1);
+    }
+
     public static boolean equals(Object[] a, Object[] a2) {
         if (a == a2) return true;
         if (a == null || a2 == null || a.length != a2.length) return false;
@@ -100,10 +114,12 @@ public class Arrays {
 
     public static <T> T[] copyOf(T[] original, int newLength) {
         if (original == null) return null;
-        Object[] copy = new Object[newLength];
+        @SuppressWarnings("unchecked")
+        T[] copy = (T[]) java.lang.reflect.Array.newInstance(
+                original.getClass().getComponentType(), newLength);
         int count = Math.min(original.length, newLength);
         for (int i = 0; i < count; i++) copy[i] = original[i];
-        return (T[]) copy;
+        return copy;
     }
 
     public static void fill(Object[] a, Object val) {

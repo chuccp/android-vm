@@ -12,6 +12,7 @@
 #include "dex/dex_file.h"
 
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -176,6 +177,9 @@ struct DexFile::Impl {
 
   // code_off -> CodeItem（懒解析；node-based 容器保证指针稳定）。
   mutable std::unordered_map<uint32_t, CodeItem> code_items;
+  // Class loading is reached from multiple guest threads. An interleaved
+  // unordered_map rehash can spin forever, so serialize code-item lookup.
+  mutable std::mutex code_items_mutex;
 
   // 解析 string/type/proto/field/method/class_def 表（VerifyDexFile 已校验越界）。
   bool ParseTables(std::string* error);
@@ -584,14 +588,18 @@ bool DexFile::Impl::DecodeCodeItem(uint32_t code_off, CodeItem* out,
 
 const CodeItem* DexFile::Impl::GetCodeItemCached(uint32_t code_off,
                                                 std::string* error) const {
-  auto it = code_items.find(code_off);
-  if (it != code_items.end()) {
-    return &it->second;
+  {
+    std::lock_guard<std::mutex> lock(code_items_mutex);
+    auto it = code_items.find(code_off);
+    if (it != code_items.end()) {
+      return &it->second;
+    }
   }
   CodeItem item;
   if (!DecodeCodeItem(code_off, &item, error)) {
     return nullptr;
   }
+  std::lock_guard<std::mutex> lock(code_items_mutex);
   return &code_items.emplace(code_off, item).first->second;
 }
 

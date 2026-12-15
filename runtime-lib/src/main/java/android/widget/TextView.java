@@ -2,6 +2,8 @@ package android.widget;
 
 import android.content.Context;
 import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.text.TextPaint;
 import android.util.AttributeSet;
 import android.view.View;
 
@@ -38,7 +40,8 @@ public class TextView extends View {
     private int mTextColor = 0xFF717272;
     private int mGravity = 0;
     private int mMaxLines = Integer.MAX_VALUE;
-    private Object mTypeface;
+    private Typeface mTypeface;
+    private final TextPaint mTextPaint = new TextPaint();
     /** AOSP 默认 true：行高在 ascent/descent 之外再算 top/bottom 的额外行距。 */
     private boolean mIncludeFontPadding = true;
 
@@ -100,8 +103,7 @@ public class TextView extends View {
         final int heightSize = MeasureSpec.getSize(heightMeasureSpec);
 
         final String text = mText == null ? "" : mText.toString();
-        final Paint paint = new Paint();
-        paint.setTextSize(mTextSize);
+        final Paint paint = getPaint();
 
         // 可用宽度：EXACTLY/AT_MOST 下按约束折行；UNSPECIFIED 保持旧行为（不折行）。
         // 此前只按显式 \n 数行，任何长文本都只算一行高 —— 宿主看到"一行高"就强制
@@ -344,6 +346,7 @@ public class TextView extends View {
                 ? null : getContext().getResources().getDisplayMetrics();
         mTextSize = metrics == null ? size
                 : android.util.TypedValue.applyDimension(unit, size, metrics);
+        mTextPaint.setTextSize(mTextSize);
         requestLayout();
         invalidate();
     }
@@ -389,12 +392,23 @@ public class TextView extends View {
         return mMaxLines;
     }
 
-    public void setTypeface(Object typeface) {
+    public void setTypeface(Typeface typeface) {
         mTypeface = typeface;
+        mTextPaint.setTypeface(typeface);
     }
 
-    public Object getTypeface() {
+    public void setTypeface(Typeface typeface, int style) {
+        setTypeface(Typeface.create(typeface, style));
+    }
+
+    public Typeface getTypeface() {
         return mTypeface;
+    }
+
+    public TextPaint getPaint() {
+        mTextPaint.setTextSize(mTextSize);
+        mTextPaint.setTypeface(mTypeface);
+        return mTextPaint;
     }
 
     public void setHint(CharSequence hint) {

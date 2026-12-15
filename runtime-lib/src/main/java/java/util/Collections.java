@@ -8,6 +8,13 @@ package java.util;
  * 参数编码只能降级成 null，宿主编排即 NPE。集合工具与集合本体必须同侧。
  */
 public final class Collections {
+    @SuppressWarnings("rawtypes")
+    public static final List EMPTY_LIST = new ArrayList();
+    @SuppressWarnings("rawtypes")
+    public static final Set EMPTY_SET = new HashSet();
+    @SuppressWarnings("rawtypes")
+    public static final Map EMPTY_MAP = new HashMap();
+
     private Collections() {
     }
 

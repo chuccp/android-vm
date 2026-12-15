@@ -117,6 +117,21 @@ public class ArrayList<E> implements List<E> {
         return true;
     }
 
+    protected void removeRange(int fromIndex, int toIndex) {
+        if (fromIndex < 0 || toIndex > mSize || fromIndex > toIndex) {
+            throw new IndexOutOfBoundsException();
+        }
+        int count = toIndex - fromIndex;
+        if (count == 0) return;
+        for (int i = toIndex; i < mSize; i++) {
+            mData[i - count] = mData[i];
+        }
+        for (int i = mSize - count; i < mSize; i++) {
+            mData[i] = null;
+        }
+        mSize -= count;
+    }
+
     @Override
     public void clear() {
         for (int i = 0; i < mSize; i++) mData[i] = null;

@@ -55,6 +55,31 @@ public class HashMap<K, V> implements Map<K, V> {
         mBuckets = newNodeArray(DEFAULT_CAPACITY);
     }
 
+    public HashMap(int initialCapacity) {
+        if (initialCapacity < 0) throw new IllegalArgumentException("initialCapacity < 0");
+        mBuckets = newNodeArray(initialCapacity == 0 ? 1 : initialCapacity);
+    }
+
+    public HashMap(int initialCapacity, float loadFactor) {
+        this(initialCapacity);
+        if (loadFactor <= 0f || Float.isNaN(loadFactor)) {
+            throw new IllegalArgumentException("invalid loadFactor");
+        }
+    }
+
+    public HashMap(Map<? extends K, ? extends V> source) {
+        this();
+        putAll(source);
+    }
+
+    public void putAll(Map<? extends K, ? extends V> source) {
+        if (source == null) throw new NullPointerException("source");
+        if (source == this) return;
+        for (Map.Entry<? extends K, ? extends V> entry : source.entrySet()) {
+            put(entry.getKey(), entry.getValue());
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private static <K, V> Node<K, V>[] newNodeArray(int capacity) {
         return (Node<K, V>[]) new Node[capacity];

@@ -17,6 +17,11 @@ public final class Trace {
         return false;
     }
 
+    /** API 29 convenience wrapper used by androidx.tracing. */
+    public static boolean isEnabled() {
+        return false;
+    }
+
     public static void beginSection(String sectionName) {
     }
 

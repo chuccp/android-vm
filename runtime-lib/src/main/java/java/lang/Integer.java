@@ -122,6 +122,14 @@ public final class Integer extends Number implements Comparable<Integer> {
         return parseInt(s, 10);
     }
 
+    public static int parseInt(String s, int beginIndex, int endIndex, int radix) {
+        if (s == null) throw new NumberFormatException("null");
+        if (beginIndex < 0 || endIndex > s.length() || beginIndex > endIndex) {
+            throw new NumberFormatException("invalid range");
+        }
+        return parseInt(s.substring(beginIndex, endIndex), radix);
+    }
+
     public static int parseInt(String s, int radix) {
         if (s == null) throw new NumberFormatException("null");
         if (radix < 2 || radix > 36) throw new NumberFormatException("radix out of range");
