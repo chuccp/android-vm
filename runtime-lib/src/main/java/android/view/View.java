@@ -1254,6 +1254,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mOnKeyListener != null && mOnKeyListener.onKey(this, event.getKeyCode(), event)) {
             return true;
         }
+        if (event.getAction() == KeyEvent.ACTION_UP
+                && (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_CENTER
+                        || event.getKeyCode() == KeyEvent.KEYCODE_ENTER)
+                && isEnabled() && isClickable()) {
+            performClick();
+            return true;
+        }
         if (event.dispatch(this)) return true;
         for (OnUnhandledKeyEventListener listener
                 : new ArrayList<>(mUnhandledKeyListeners)) {
@@ -1416,6 +1423,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
         // 焦点完全由 VM 维护：不再向宿主请求。
         if (!mEnabled || !mFocusable) return false;
+        View root = getRootView();
+        if (root != null) {
+            View previous = root.findFocus();
+            if (previous != null && previous != this) {
+                previous.clearFocus();
+            }
+        }
         if (!mFocused) {
             mFocused = true;
             onFocusChanged(true, direction, previouslyFocusedRect);
@@ -1445,7 +1459,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public View focusSearch(int direction) {
-        return mParent == null ? null : mParent.focusSearch(this, direction);
+        if (mParent != null) {
+            View found = mParent.focusSearch(this, direction);
+            if (found != null) return found;
+        }
+        View root = getRootView();
+        if (root instanceof ViewGroup) {
+            return ((ViewGroup) root).focusSearch(this, direction);
+        }
+        return null;
     }
 
     public void addFocusables(ArrayList<View> views, int direction) {

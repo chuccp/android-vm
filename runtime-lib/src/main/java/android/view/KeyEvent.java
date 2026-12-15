@@ -171,6 +171,7 @@ public class KeyEvent extends InputEvent {
     public static final int KEYCODE_DPAD_RIGHT = 22;
     public static final int KEYCODE_DPAD_UP = 19;
     public static final int KEYCODE_DPAD_DOWN = 20;
+    public static final int KEYCODE_DPAD_CENTER = 23;
     public static final int KEYCODE_PAGE_UP = 92;
     public static final int KEYCODE_PAGE_DOWN = 93;
     public static final int KEYCODE_MOVE_HOME = 122;

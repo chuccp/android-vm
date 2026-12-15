@@ -6,6 +6,8 @@ import android.graphics.Canvas;
 import android.util.AttributeSet;
 import android.view.animation.LayoutAnimationController;
 
+import java.util.ArrayList;
+
 /**
  * Guest 侧 android.view.ViewGroup（lib owner）。
  *
@@ -322,7 +324,158 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     @Override
     public View focusSearch(View focused, int direction) {
-        return focused != null ? focused.focusSearch(direction) : null;
+        View root = getRootView();
+        return focusSearchInRoot(root, focused, direction);
+    }
+
+    @Override
+    public View findFocus() {
+        if (isFocused()) return this;
+        for (int i = 0; i < mChildrenCount; i++) {
+            View child = mChildren[i];
+            if (child == null) continue;
+            View focused = child.findFocus();
+            if (focused != null) return focused;
+        }
+        return null;
+    }
+
+    private static void collectFocusables(View view, ArrayList<View> out) {
+        if (view == null || view.getVisibility() != VISIBLE) return;
+        if (view.isFocusable() && view.isEnabled()) out.add(view);
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                collectFocusables(group.getChildAt(i), out);
+            }
+        }
+    }
+
+    private static View findViewWithId(View view, int id) {
+        if (view == null || id == View.NO_ID || id == 0) return null;
+        if (view.getId() == id) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findViewWithId(group.getChildAt(i), id);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void boundsInRoot(View view, int[] out) {
+        int left = 0;
+        int top = 0;
+        View current = view;
+        while (current != null) {
+            left += current.getLeft();
+            top += current.getTop();
+            ViewParent parent = current.getParent();
+            if (parent instanceof View) {
+                View p = (View) parent;
+                left -= p.getScrollX();
+                top -= p.getScrollY();
+                current = p;
+            } else {
+                current = null;
+            }
+        }
+        out[0] = left;
+        out[1] = top;
+        out[2] = left + view.getWidth();
+        out[3] = top + view.getHeight();
+    }
+
+    private static View focusSearchInRoot(View root, View focused, int direction) {
+        ArrayList<View> focusables = new ArrayList<>();
+        collectFocusables(root, focusables);
+        if (focusables.isEmpty()) return null;
+
+        if (focused != null) {
+            int explicitId = 0;
+            switch (direction) {
+                case View.FOCUS_UP: explicitId = focused.getNextFocusUpId(); break;
+                case View.FOCUS_DOWN: explicitId = focused.getNextFocusDownId(); break;
+                case View.FOCUS_LEFT: explicitId = focused.getNextFocusLeftId(); break;
+                case View.FOCUS_RIGHT: explicitId = focused.getNextFocusRightId(); break;
+                case View.FOCUS_FORWARD: explicitId = focused.getNextFocusForwardId(); break;
+                default: break;
+            }
+            if (explicitId != 0 && explicitId != View.NO_ID) {
+                View explicit = findViewWithId(root, explicitId);
+                if (explicit != null && explicit != focused && explicit.isShown()
+                        && explicit.isFocusable() && explicit.isEnabled()) {
+                    return explicit;
+                }
+            }
+        }
+
+        if (focused == null) return focusables.get(0);
+
+        if (direction == View.FOCUS_FORWARD || direction == View.FOCUS_BACKWARD) {
+            int index = focusables.indexOf(focused);
+            if (index < 0) return focusables.get(0);
+            if (direction == View.FOCUS_FORWARD) {
+                return index + 1 < focusables.size() ? focusables.get(index + 1) : null;
+            }
+            return index > 0 ? focusables.get(index - 1) : null;
+        }
+
+        int[] current = new int[4];
+        boundsInRoot(focused, current);
+        float currentX = (current[0] + current[2]) * 0.5f;
+        float currentY = (current[1] + current[3]) * 0.5f;
+        View best = null;
+        float bestScore = Float.MAX_VALUE;
+        for (View candidate : focusables) {
+            if (candidate == focused || !candidate.isShown()) continue;
+            int[] rect = new int[4];
+            boundsInRoot(candidate, rect);
+            float x = (rect[0] + rect[2]) * 0.5f;
+            float y = (rect[1] + rect[3]) * 0.5f;
+            float dx = x - currentX;
+            float dy = y - currentY;
+            boolean inDirection = false;
+            boolean overlap = false;
+            float major = 0f;
+            float minor = 0f;
+            switch (direction) {
+                case View.FOCUS_UP:
+                    inDirection = dy < -1f;
+                    major = -dy;
+                    minor = Math.abs(dx);
+                    overlap = Math.min(current[2], rect[2]) > Math.max(current[0], rect[0]);
+                    break;
+                case View.FOCUS_DOWN:
+                    inDirection = dy > 1f;
+                    major = dy;
+                    minor = Math.abs(dx);
+                    overlap = Math.min(current[2], rect[2]) > Math.max(current[0], rect[0]);
+                    break;
+                case View.FOCUS_LEFT:
+                    inDirection = dx < -1f;
+                    major = -dx;
+                    minor = Math.abs(dy);
+                    overlap = Math.min(current[3], rect[3]) > Math.max(current[1], rect[1]);
+                    break;
+                case View.FOCUS_RIGHT:
+                    inDirection = dx > 1f;
+                    major = dx;
+                    minor = Math.abs(dy);
+                    overlap = Math.min(current[3], rect[3]) > Math.max(current[1], rect[1]);
+                    break;
+                default:
+                    break;
+            }
+            if (!inDirection) continue;
+            float score = major + (overlap ? minor * 0.25f : minor * 2f);
+            if (score < bestScore) {
+                bestScore = score;
+                best = candidate;
+            }
+        }
+        return best;
     }
 
     @Override

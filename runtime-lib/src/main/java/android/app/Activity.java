@@ -107,6 +107,17 @@ public class Activity extends ContextThemeWrapper {
         return window;
     }
 
+    public View getCurrentFocus() {
+        if (mContentView != null) {
+            View focused = mContentView.findFocus();
+            if (focused != null) return focused;
+        }
+        Window window = mWindow != null ? mWindow : getWindow();
+        if (window == null) return null;
+        View decor = window.peekDecorView();
+        return decor != null ? decor.findFocus() : null;
+    }
+
     public Intent getIntent() {
         return mIntent;
     }

@@ -683,9 +683,56 @@ std::string DispatchGuestKeyEvent(VMState* vm_state, VObject* content,
   if (event == nullptr || !created) return "key-event-alloc-failed";
   Value event_arg{};
   event_arg.ref = reinterpret_cast<ObjHeader*>(event);
-  VObject* target = vm_state->guest.focused_view != nullptr
-                        ? vm_state->guest.focused_view
-                        : content;
+
+  VField* context_field = FindInstanceField(content->klass, "mContext");
+  VObject* activity = context_field == nullptr
+                          ? nullptr
+                          : reinterpret_cast<VObject*>(
+                                GetRefField(content, context_field->offset));
+  bool is_activity = false;
+  for (VClass* klass = activity == nullptr ? nullptr : activity->klass;
+       klass != nullptr; klass = klass->super_class) {
+    if (klass->descriptor == "Landroid/app/Activity;") {
+      is_activity = true;
+      break;
+    }
+  }
+  if (!is_activity) activity = nullptr;
+
+  // Activity.dispatchKeyEvent is the first stop on Android's key path. The
+  // app uses it to restore a default focus when no usable view is focused.
+  if (activity != nullptr) {
+    Value handled{};
+    if (CallVirtual(*vm_state, activity, "dispatchKeyEvent",
+                    {"Landroid/view/KeyEvent;"}, "Z", &event_arg, 1,
+                    &handled)) {
+      if (handled.i != 0) {
+        return "key action=" + std::to_string(source.action) +
+               " code=" + std::to_string(source.key_code) +
+               " -> activity-handled";
+      }
+    } else if (vm_state->HasPendingException()) {
+      vm_state->ClearException();
+    }
+  }
+
+  auto current_focus = [&]() -> VObject* {
+    if (activity != nullptr) {
+      Value current{};
+      if (CallVirtual(*vm_state, activity, "getCurrentFocus", {},
+                      "Landroid/view/View;", nullptr, 0, &current)) {
+        if (current.ref != nullptr) {
+          return reinterpret_cast<VObject*>(current.ref);
+        }
+      } else if (vm_state->HasPendingException()) {
+        vm_state->ClearException();
+      }
+    }
+    return vm_state->guest.focused_view;
+  };
+
+  VObject* focused = current_focus();
+  VObject* target = focused != nullptr ? focused : content;
   std::string status = "unhandled";
   for (int depth = 0; target != nullptr && depth < 64; ++depth) {
     Value handled{};
@@ -705,32 +752,56 @@ std::string DispatchGuestKeyEvent(VMState* vm_state, VObject* content,
                  : reinterpret_cast<VObject*>(
                        GetRefField(target, parent_field->offset));
   }
-  if (status == "unhandled" && (source.action == 0 || source.action == 1)) {
-    VField* context_field = FindInstanceField(content->klass, "mContext");
-    VObject* activity = context_field == nullptr
-                            ? nullptr
-                            : reinterpret_cast<VObject*>(
-                                  GetRefField(content, context_field->offset));
-    bool is_activity = false;
-    for (VClass* klass = activity == nullptr ? nullptr : activity->klass;
-         klass != nullptr; klass = klass->super_class) {
-      if (klass->descriptor == "Landroid/app/Activity;") {
-        is_activity = true;
-        break;
-      }
+  if (status == "unhandled" && (source.action == 0 || source.action == 1) &&
+      activity != nullptr) {
+    Value activity_args[2] = {};
+    activity_args[0].i = source.key_code;
+    activity_args[1] = event_arg;
+    Value handled{};
+    const char* method = source.action == 0 ? "onKeyDown" : "onKeyUp";
+    if (CallVirtual(*vm_state, activity, method,
+                    {"I", "Landroid/view/KeyEvent;"}, "Z",
+                    activity_args, 2, &handled)) {
+      if (handled.i != 0) status = "activity-onkey-handled";
+    } else if (vm_state->HasPendingException()) {
+      vm_state->ClearException();
     }
-    if (is_activity) {
-      Value activity_args[2] = {};
-      activity_args[0].i = source.key_code;
-      activity_args[1] = event_arg;
-      Value handled{};
-      const char* method = source.action == 0 ? "onKeyDown" : "onKeyUp";
-      if (CallVirtual(*vm_state, activity, method,
-                      {"I", "Landroid/view/KeyEvent;"}, "Z",
-                      activity_args, 2, &handled)) {
-        if (handled.i != 0) status = "activity-handled";
-      } else if (vm_state->HasPendingException()) {
-        vm_state->ClearException();
+  }
+
+  // ViewRootImpl normally turns an unhandled D-pad press into a focus move.
+  // DispatchGuestKeyEvent used to stop at the key listeners, leaving focus
+  // frozen on hardware keyboards. Keep the same directional mapping as the
+  // framework's focus search.
+  if (status == "unhandled" && source.action == 0) {
+    int direction = 0;
+    switch (source.key_code) {
+      case 19: direction = 0x21; break;  // DPAD_UP -> View.FOCUS_UP
+      case 20: direction = 0x82; break;  // DPAD_DOWN -> View.FOCUS_DOWN
+      case 21: direction = 0x11; break;  // DPAD_LEFT -> View.FOCUS_LEFT
+      case 22: direction = 0x42; break;  // DPAD_RIGHT -> View.FOCUS_RIGHT
+      default: break;
+    }
+    if (direction != 0) {
+      VObject* current = current_focus();
+      if (current != nullptr) {
+        Value search_args[1] = {};
+        search_args[0].i = direction;
+        Value next{};
+        if (CallVirtual(*vm_state, current, "focusSearch", {"I"},
+                        "Landroid/view/View;", search_args, 1, &next)) {
+          VObject* next_view = reinterpret_cast<VObject*>(next.ref);
+          if (next_view != nullptr && next_view != current) {
+            Value moved{};
+            if (CallVirtual(*vm_state, next_view, "requestFocus", {}, "Z",
+                            nullptr, 0, &moved)) {
+              if (moved.i != 0) status = "focus-moved";
+            } else if (vm_state->HasPendingException()) {
+              vm_state->ClearException();
+            }
+          }
+        } else if (vm_state->HasPendingException()) {
+          vm_state->ClearException();
+        }
       }
     }
   }

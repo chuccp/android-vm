@@ -185,6 +185,14 @@ int32_t GetViewNextFocusId(VMState &state, VObject *view, int direction) {
 }
 
 bool IsViewFocusable(VMState &state, VObject *view) {
+  if (view != nullptr && view->klass != nullptr) {
+    VField *focusable =
+        object_access::FindInstanceField(view->klass, "mFocusable");
+    if (focusable != nullptr &&
+        object_access::GetIField(view, focusable->offset) != 0) {
+      return true;
+    }
+  }
   auto found = state.guest.view_focusable.find(view);
   if (found != state.guest.view_focusable.end() && found->second)
     return true;
@@ -199,6 +207,19 @@ bool IsViewFocusable(VMState &state, VObject *view) {
 }
 
 bool IsViewFocused(VMState &state, VObject *view) {
+  if (view != nullptr && view->klass != nullptr) {
+    VField *focused = object_access::FindInstanceField(view->klass, "mFocused");
+    if (focused != nullptr &&
+        object_access::GetIField(view, focused->offset) != 0) {
+      return true;
+    }
+    VField *by_default =
+        object_access::FindInstanceField(view->klass, "mFocusedByDefault");
+    if (by_default != nullptr &&
+        object_access::GetIField(view, by_default->offset) != 0) {
+      return true;
+    }
+  }
   auto found = state.guest.view_focused.find(view);
   return found != state.guest.view_focused.end() && found->second;
 }
