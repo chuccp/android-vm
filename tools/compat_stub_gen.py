@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Generate C++ API stubs for target member gaps that are public Android APIs.
+
+The guest lib is intentionally partial. Missing Android framework methods can
+be supplied by the VM's existing intrinsic-stub mechanism, but the generated
+stub table currently only covers builtin classes. This tool takes the output of
+compat_target_member_scan.py, keeps only methods that exist in android.jar
+(public SDK API), and writes DEXVM_STUB entries for a dedicated include file.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+from collections import defaultdict
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+DEFAULT_SDK = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk")
+DEFAULT_JAR = os.path.join(DEFAULT_SDK, "platforms", "android-35", "android.jar")
+DEFAULT_JAVAP = r"C:\Program Files\Android\Android Studio\jbr\bin\javap.exe"
+BUILTIN_OWNERS = ()
+
+
+def find_jar(path):
+    if path and os.path.isfile(path):
+        return path
+    if os.path.isfile(DEFAULT_JAR):
+        return DEFAULT_JAR
+    raise SystemExit("android.jar not found")
+
+
+def read_gaps(path):
+    gaps = defaultdict(set)
+    with open(path, encoding="utf-8") as handle:
+        header = handle.readline()
+        for line in handle:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 3 or parts[0] != "method":
+                continue
+            gaps[parts[1]].add(parts[2])
+    return gaps
+
+
+def javap_methods(javap, jar, owner):
+    dot = owner[1:-1].replace("/", ".")
+    proc = subprocess.run([javap, "-s", "-public", "-classpath", jar, dot],
+                          capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        return None
+    methods = {}
+    pending_name = None
+    pending_static = False
+    simple = dot.rsplit(".", 1)[-1]
+    for raw in proc.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("public ") and "(" in line and line.endswith(";"):
+            match = re.search(r"([A-Za-z_$][\w$]*)\s*\(", line)
+            pending_name = match.group(1) if match else None
+            pending_static = (" static " in line)
+            continue
+        if line.startswith("descriptor:") and pending_name:
+            desc = line.split("descriptor:", 1)[1].strip()
+            if pending_name != simple and pending_name != "<init>" \
+                    and desc.startswith("("):
+                methods[(pending_name, desc)] = pending_static
+            pending_name = None
+    return methods
+
+
+def split_signature(sig):
+    if "(" not in sig:
+        return None
+    name, rest = sig.split("(", 1)
+    return name, "(" + rest
+
+
+def params_pipe(desc):
+    params = desc[1:desc.index(")")]
+    items = []
+    i = 0
+    while i < len(params):
+        start = i
+        while i < len(params) and params[i] == "[":
+            i += 1
+        if params[i] == "L":
+            i = params.index(";", i) + 1
+        else:
+            i += 1
+        items.append(params[start:i])
+    return "|".join(items)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--gaps", default=os.path.join(
+        REPO, "build", "compat-tvclaw", "target-members", "target_member_gaps.tsv"))
+    parser.add_argument("--android-jar", default=DEFAULT_JAR)
+    parser.add_argument("--javap", default=DEFAULT_JAVAP)
+    parser.add_argument("--out", default=os.path.join(
+        REPO, "app", "src", "main", "cpp", "core", "api_stubs_compat.inc"))
+    parser.add_argument("--unresolved", default=os.path.join(
+        REPO, "build", "compat-tvclaw", "target-members", "unresolved_api_gaps.tsv"))
+    args = parser.parse_args()
+
+    jar = find_jar(args.android_jar)
+    gaps = read_gaps(args.gaps)
+    generated = []
+    unresolved = []
+    for owner in sorted(gaps):
+        methods = javap_methods(args.javap, jar, owner)
+        if methods is None:
+            unresolved.extend((owner, sig, "class-not-in-sdk") for sig in gaps[owner])
+            continue
+        for sig in sorted(gaps[owner]):
+            split = split_signature(sig)
+            if split is None:
+                unresolved.append((owner, sig, "bad-signature"))
+                continue
+            name, desc = split
+            if not re.match(r"^[A-Za-z_$][\w$]*$", name):
+                unresolved.append((owner, sig, "invalid-java-name"))
+                continue
+            if (name, desc) not in methods:
+                unresolved.append((owner, sig, "not-public-sdk-api"))
+                continue
+            static = methods[(name, desc)]
+            params = params_pipe(desc)
+            ret = desc[desc.index(")") + 1:]
+            generated.append(
+                f'DEXVM_STUB("{owner}", "{name}", "{params}", "{ret}", '
+                f'{"true" if static else "false"})')
+
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("// Generated by tools/compat_stub_gen.py from target member gaps.\n")
+        handle.write("// Only public android.jar methods; constructors and non-SDK APIs are skipped.\n\n")
+        for line in sorted(set(generated)):
+            handle.write(line + "\n")
+        handle.write("\n")
+    with open(args.unresolved, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("owner\tmember\treason\n")
+        for owner, sig, reason in unresolved:
+            handle.write(f"{owner}\t{sig}\t{reason}\n")
+
+    print(f"owners with method gaps: {len(gaps)}")
+    print(f"generated public SDK stubs: {len(set(generated))}")
+    print(f"unresolved gaps: {len(unresolved)}")
+    by_reason = defaultdict(int)
+    for _owner, _sig, reason in unresolved:
+        by_reason[reason] += 1
+    for reason, count in sorted(by_reason.items()):
+        print(f"  {reason}: {count}")
+    print(f"stub file: {args.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1677,6 +1677,7 @@ void ApplyApiStubs(ClassLinker* linker, bool dex_classes_only) {
 #define DEXVM_STUB(desc, name, params, ret, is_static) \
   add_api_stub(desc, name, params, ret, is_static);
 #include "core/api_stubs.inc"
+#include "core/api_stubs_compat.inc"
 #undef DEXVM_STUB
 }
 }  // namespace
