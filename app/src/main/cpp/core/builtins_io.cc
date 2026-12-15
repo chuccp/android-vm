@@ -677,15 +677,13 @@ Value PFDGetStatSize(VMState& state, VObject* self, const Value* args, size_t n,
 
 Value PFDCloseFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
-  VObject* descriptor = n > 0 ? static_cast<VObject*>(args[0].ref) : nullptr;
-  int hostfd = FDHostFd(descriptor);
+  int hostfd = n > 0 ? args[0].i : -1;
   if (hostfd < 0) return Value{};
   if (::close(hostfd) != 0) {
     state.ThrowNew("Ljava/io/IOException;", std::strerror(errno));
     *ok = false;
     return Value{};
   }
-  FDSetHostFd(descriptor, -1);
   return Value{};
 }
 

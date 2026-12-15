@@ -317,6 +317,23 @@ void DispatchViewTreeGlobalLayout(VMState &state, VObject *root) {
         state.ClearException();
       }
     }
+    // runtime-lib View.getViewTreeObserver() keeps its observer on the Java
+    // side (View.mViewTreeObserver) instead of going through the native
+    // observer table above. Dispatch it too so listeners installed through the
+    // public Java API (e.g. Glide SizeDeterminer) actually receive callbacks.
+    if (VField *vto_f = FindInstanceField(cur->klass, "mViewTreeObserver")) {
+      ObjHeader *vto_ref = GetRefField(cur, vto_f->offset);
+      VObject *java_vto = reinterpret_cast<VObject *>(vto_ref);
+      const bool already_dispatched =
+          it != state.guest.view_tree_observers.end() && it->second == java_vto;
+      if (java_vto != nullptr && !already_dispatched) {
+        Value out{};
+        if (!CallVirtual(state, java_vto, "dispatchOnGlobalLayout", {}, "V",
+                         nullptr, 0, &out)) {
+          state.ClearException();
+        }
+      }
+    }
     VField *ch_f = FindInstanceField(cur->klass, "mChildren");
     if (ch_f != nullptr) {
       VArray *arr = reinterpret_cast<VArray *>(GetRefField(cur, ch_f->offset));
@@ -353,6 +370,21 @@ bool DispatchViewTreePreDraw(VMState &state, VObject *root) {
         state.ClearException();
       } else if (out.i == 0) {
         proceed = false;
+      }
+    }
+    if (VField *vto_f = FindInstanceField(cur->klass, "mViewTreeObserver")) {
+      ObjHeader *vto_ref = GetRefField(cur, vto_f->offset);
+      VObject *java_vto = reinterpret_cast<VObject *>(vto_ref);
+      const bool already_dispatched =
+          it != state.guest.view_tree_observers.end() && it->second == java_vto;
+      if (java_vto != nullptr && !already_dispatched) {
+        Value out{};
+        if (!CallVirtual(state, java_vto, "dispatchOnPreDraw", {}, "Z", nullptr,
+                         0, &out)) {
+          state.ClearException();
+        } else if (out.i == 0) {
+          proceed = false;
+        }
       }
     }
     VField *ch_f = FindInstanceField(cur->klass, "mChildren");

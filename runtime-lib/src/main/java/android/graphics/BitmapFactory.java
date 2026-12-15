@@ -1,6 +1,7 @@
 package android.graphics;
 
 import java.io.ByteArrayOutputStream;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -105,6 +106,22 @@ public class BitmapFactory {
                 } catch (IOException ignored) {
                 }
             }
+        }
+    }
+
+    public static Bitmap decodeFileDescriptor(FileDescriptor fd) {
+        return decodeFileDescriptor(fd, null, null);
+    }
+
+    public static Bitmap decodeFileDescriptor(FileDescriptor fd, Rect outPadding, Options opts) {
+        if (fd == null) return null;
+        try {
+            FileInputStream in = new FileInputStream(fd);
+            byte[] data = readAll(in);
+            if (outPadding != null) outPadding.set(0, 0, 0, 0);
+            return decodeByteArray(data, 0, data.length, opts);
+        } catch (IOException e) {
+            return null;
         }
     }
 

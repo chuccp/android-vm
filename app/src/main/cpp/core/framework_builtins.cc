@@ -2101,10 +2101,16 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddStaticField(os_constants, "_SC_NPROCESSORS_ONLN", "I");
     AddStaticField(os_constants, "_SC_PAGESIZE", "I");
     AddStaticField(os_constants, "R_OK", "I");
+    AddStaticField(os_constants, "SEEK_SET", "I");
+    AddStaticField(os_constants, "SEEK_CUR", "I");
+    AddStaticField(os_constants, "SEEK_END", "I");
     os_constants->static_storage[0].i = 96;
     os_constants->static_storage[1].i = 97;
     os_constants->static_storage[2].i = 39;
     os_constants->static_storage[3].i = 4;
+    os_constants->static_storage[4].i = 0;
+    os_constants->static_storage[5].i = 1;
+    os_constants->static_storage[6].i = 2;
   }
   VClass* os_cls = MakeClass(linker, &all, "Landroid/system/Os;", object, 0, pub | kAccFinal);
   if (os_cls != nullptr) {
@@ -2134,6 +2140,8 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(os_cls, "getegid", {}, "I", stat, OsMyGid);
     AddIntrinsicMethod(os_cls, "gettid", {}, "I", stat, OsMyPid);
     AddIntrinsicMethod(os_cls, "getppid", {}, "I", stat, OsGetPpid);
+    AddIntrinsicMethod(os_cls, "lseek",
+                       {"Ljava/io/FileDescriptor;", "J", "I"}, "J", stat, OsLseek);
   }
   VClass* errno_ex = MakeClass(linker, &all, "Landroid/system/ErrnoException;",
                                linker->FindClass("Ljava/lang/Exception;"), 32, pub);

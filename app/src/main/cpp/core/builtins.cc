@@ -575,7 +575,7 @@ void BindWellKnownNatives(VClass* klass) {
       {"Landroid/os/ParcelFileDescriptor;", "nativeGetStatSize",
        {"Ljava/io/FileDescriptor;"}, "J", PFDGetStatSize},
       {"Landroid/os/ParcelFileDescriptor;", "nativeCloseFd",
-       {"Ljava/io/FileDescriptor;"}, "V", PFDCloseFd},
+       {"I"}, "V", PFDCloseFd},
       {"Ljava/io/FileCleanable;", "cleanupClose0", {"I", "J"}, "V", FCCleanupClose0},
       {"Ljava/net/SocketCleanable;", "cleanupClose0", {"I"}, "V", FCCleanupClose0},
       // java.io.RandomAccessFile native 面（sun-compat path 键直通；java.io 文件面）

@@ -2072,6 +2072,59 @@ Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   return r;
 }
 
+Value OsLseek(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 3) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Os.lseek: missing arguments");
+    *ok = false;
+    return r;
+  }
+  VObject* fdobj = n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  int hostfd = -1;
+  if (fdobj != nullptr) {
+    if (VField* fd_f = FindInstanceField(fdobj->klass, "fd")) {
+      hostfd = GetIField(fdobj, fd_f->offset);
+    }
+  }
+  auto throw_errno = [&](int err) {
+    VClass* ee = state.linker->FindClass("Landroid/system/ErrnoException;");
+    VObject* ex = ee != nullptr ? state.linker->AllocObject(ee) : nullptr;
+    if (ex == nullptr) {
+      state.ThrowNew("Ljava/lang/RuntimeException;", "Os.lseek failed");
+    } else {
+      if (VField* fn_f = FindInstanceField(ee, "functionName")) {
+        SetRefField(ex, fn_f->offset,
+                    reinterpret_cast<ObjHeader*>(state.linker->AllocString(u"lseek")));
+      }
+      if (VField* en_f = FindInstanceField(ee, "errno")) {
+        SetIField(ex, en_f->offset, err);
+      }
+      if (VField* msg_f = FindInstanceField(ee, "detailMessage")) {
+        std::string msg = "lseek failed: errno " + std::to_string(err);
+        SetRefField(ex, msg_f->offset,
+                    reinterpret_cast<ObjHeader*>(
+                        state.linker->AllocString(std::u16string(msg.begin(), msg.end()))));
+      }
+      state.Throw(ex);
+    }
+    *ok = false;
+  };
+  if (hostfd < 0) {
+    throw_errno(EBADF);
+    return r;
+  }
+  const off_t result =
+      ::lseek(hostfd, static_cast<off_t>(args[1].l), static_cast<int>(args[2].i));
+  if (result == static_cast<off_t>(-1)) {
+    throw_errno(errno);
+    return r;
+  }
+  r.l = static_cast<int64_t>(result);
+  return r;
+}
+
 Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   *ok = true;
