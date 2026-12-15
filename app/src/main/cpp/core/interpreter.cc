@@ -505,11 +505,11 @@ VMethod* FindSuperMethod(VClass* caller_class, VMethod* resolved) {
   for (VClass* k = (caller_class != nullptr) ? caller_class->super_class : nullptr; k != nullptr;
        k = k->super_class) {
     for (auto& m : k->virtual_methods) {
-      bool callable = m.HasCode() || m.name == "<init>" || m.name == "<clinit>";
+      bool callable = m.HasImplementation() || m.name == "<init>" || m.name == "<clinit>";
       if (callable && SameSignature(m, *resolved)) return &m;
     }
     for (auto& m : k->direct_methods) {
-      bool callable = m.HasCode() || m.name == "<init>" || m.name == "<clinit>";
+      bool callable = m.HasImplementation() || m.name == "<init>" || m.name == "<clinit>";
       if (!m.IsStatic() && callable && SameSignature(m, *resolved)) return &m;
     }
   }
