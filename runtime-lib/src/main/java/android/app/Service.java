@@ -57,21 +57,30 @@ public abstract class Service extends Context {
     }
 
     public final void stopSelf() {
+        VmService.stopSelf(this);
     }
 
     public final void stopSelf(int startId) {
+        VmService.stopSelf(this, startId);
     }
 
     public final boolean stopSelfResult(int startId) {
-        return true;
+        return VmService.stopSelfResult(this, startId);
     }
 
     public final void startForeground(int id, Notification notification) {
+        VmService.startForeground(this, id, notification);
     }
 
     public final void stopForeground(boolean removeNotification) {
+        VmService.stopForeground(this, removeNotification ? 1 : 0);
     }
 
     public final void stopForeground(int flags) {
+        VmService.stopForeground(this, flags);
+    }
+
+    public final boolean isForeground() {
+        return VmService.isForeground(this);
     }
 }

@@ -1448,8 +1448,15 @@ Value VmServiceStopSelf(VMState& state, VObject*, const Value* args, size_t n, b
   return ServiceStopSelf(state, VmServiceArg(args, n), nullptr, 0, ok);
 }
 
+Value VmServiceStopSelfWithId(VMState& state, VObject*, const Value* args, size_t n,
+                              bool* ok) {
+  return ServiceStopSelf(state, VmServiceArg(args, n), n > 1 ? args + 1 : nullptr,
+                         n > 1 ? n - 1 : 0, ok);
+}
+
 Value VmServiceStopSelfResult(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
-  return ServiceStopSelfResult(state, VmServiceArg(args, n), nullptr, 0, ok);
+  return ServiceStopSelfResult(state, VmServiceArg(args, n), n > 1 ? args + 1 : nullptr,
+                               n > 1 ? n - 1 : 0, ok);
 }
 
 Value VmServiceStartForeground(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
@@ -1458,7 +1465,8 @@ Value VmServiceStartForeground(VMState& state, VObject*, const Value* args, size
 }
 
 Value VmServiceStopForeground(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
-  return ServiceStopForeground(state, VmServiceArg(args, n), nullptr, 0, ok);
+  return ServiceStopForeground(state, VmServiceArg(args, n), n > 1 ? args + 1 : nullptr,
+                               n > 1 ? n - 1 : 0, ok);
 }
 
 Value VmServiceIsForeground(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
@@ -3473,12 +3481,14 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
   if (vm_service != nullptr) {
     AddIntrinsicMethod(vm_service, "stopSelf", {"Landroid/app/Service;"}, "V", stat,
                        VmServiceStopSelf);
-    AddIntrinsicMethod(vm_service, "stopSelfResult", {"Landroid/app/Service;"}, "Z", stat,
-                       VmServiceStopSelfResult);
+    AddIntrinsicMethod(vm_service, "stopSelf", {"Landroid/app/Service;", "I"}, "V", stat,
+                       VmServiceStopSelfWithId);
+    AddIntrinsicMethod(vm_service, "stopSelfResult",
+                       {"Landroid/app/Service;", "I"}, "Z", stat, VmServiceStopSelfResult);
     AddIntrinsicMethod(vm_service, "startForeground",
                        {"Landroid/app/Service;", "I", "Landroid/app/Notification;"}, "V", stat,
                        VmServiceStartForeground);
-    AddIntrinsicMethod(vm_service, "stopForeground", {"Landroid/app/Service;"}, "V", stat,
+    AddIntrinsicMethod(vm_service, "stopForeground", {"Landroid/app/Service;", "I"}, "V", stat,
                        VmServiceStopForeground);
     AddIntrinsicMethod(vm_service, "isForeground", {"Landroid/app/Service;"}, "Z", stat,
                        VmServiceIsForeground);

@@ -628,6 +628,9 @@ public abstract class Context {
         if (AUDIO_SERVICE.equals(name)) {
             return VmServices.getAudioManager();
         }
+        if (INPUT_METHOD_SERVICE.equals(name)) {
+            return android.view.inputmethod.InputMethodManager.getInstance();
+        }
         return null;
     }
 
@@ -640,6 +643,9 @@ public abstract class Context {
         }
         if (serviceClass == android.view.accessibility.AccessibilityManager.class) {
             return ACCESSIBILITY_SERVICE;
+        }
+        if (serviceClass == android.view.inputmethod.InputMethodManager.class) {
+            return INPUT_METHOD_SERVICE;
         }
         return null;
     }

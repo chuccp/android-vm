@@ -31,7 +31,18 @@ public class WebView extends FrameLayout {
     private static String sDataDirectorySuffix;
 
     public static void setDataDirectorySuffix(String suffix) {
-        sDataDirectorySuffix = suffix;
+        if (suffix == null) {
+            throw new NullPointerException("suffix cannot be null");
+        }
+        if (suffix.indexOf('/') != -1) {
+            throw new IllegalArgumentException("Suffix cannot contain '/'");
+        }
+        synchronized (WebView.class) {
+            if (sDataDirectorySuffix != null) {
+                throw new IllegalStateException("Data directory suffix already set");
+            }
+            sDataDirectorySuffix = suffix;
+        }
     }
 
     public static String getDataDirectorySuffix() {
@@ -39,17 +50,27 @@ public class WebView extends FrameLayout {
     }
 
     private String mUrl;
+    private boolean mDestroyed;
+
+    private void checkNotDestroyed() {
+        if (mDestroyed) {
+            throw new IllegalStateException("WebView has been destroyed");
+        }
+    }
 
     public void loadUrl(String url) {
+        checkNotDestroyed();
         mUrl = url;
     }
 
     public void loadData(String data, String mimeType, String encoding) {
+        checkNotDestroyed();
         mUrl = data;
     }
 
     public void loadDataWithBaseURL(String baseUrl, String data, String mimeType,
                                     String encoding, String historyUrl) {
+        checkNotDestroyed();
         mUrl = data;
     }
 
@@ -82,14 +103,17 @@ public class WebView extends FrameLayout {
     }
 
     public void reload() {
+        checkNotDestroyed();
     }
 
     public void stopLoading() {
+        checkNotDestroyed();
     }
 
     public void clearCache(boolean includeDiskFiles) {
     }
 
     public void destroy() {
+        mDestroyed = true;
     }
 }

@@ -30,6 +30,7 @@ public final class HostUiBridge {
         sActivity = activity;
         sMainHandler = new Handler(Looper.getMainLooper());
         HostObjectBridge.install(activity);
+        HostObjectBridge.start();
     }
 
     public static void warmUp() throws Exception {

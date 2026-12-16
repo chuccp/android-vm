@@ -28,7 +28,12 @@ public class TextView extends View {
     private CharSequence mOriginalText = "";
     /** AOSP TextView 的 textAllCaps 标志（api21+ Material 按钮默认 true）。 */
     private boolean mAllCaps;
-    private float mTextSize = 42.0f;
+    /**
+     * 默认字号：AOSP Theme 的 TextView 默认 textSize 为 14sp。
+     * 构造器会按当前 Context 的 DisplayMetrics 折算成像素，避免程序化 new TextView
+     * 时使用固定像素值导致与直装字体大小、行高和布局不一致。
+     */
+    private float mTextSize = 14.0f;
     /**
      * 主题默认文本色。
      *
@@ -50,18 +55,33 @@ public class TextView extends View {
     // class_name + createView 路径）。VmHostView 保留给宿主线程上下文使用。
     public TextView(Context context) {
         super(context);
+        initDefaultTextSize(context);
     }
 
     public TextView(Context context, AttributeSet attrs) {
         super(context, attrs);
+        initDefaultTextSize(context);
     }
 
     public TextView(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        initDefaultTextSize(context);
     }
 
     public TextView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        initDefaultTextSize(context);
+    }
+
+    private void initDefaultTextSize(Context context) {
+        android.util.DisplayMetrics metrics = context == null
+                ? null : context.getResources() == null
+                        ? null : context.getResources().getDisplayMetrics();
+        if (metrics != null) {
+            mTextSize = android.util.TypedValue.applyDimension(
+                    android.util.TypedValue.COMPLEX_UNIT_SP, 14f, metrics);
+        }
+        mTextPaint.setTextSize(mTextSize);
     }
 
     /**

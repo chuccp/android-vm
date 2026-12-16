@@ -101,7 +101,8 @@ public final class RuntimePanel extends LinearLayout {
 
     private void addRow(TextView view, int heightDp) {
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                LayoutParams.WRAP_CONTENT, dp(heightDp));
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        view.setMinHeight(dp(heightDp));
         addView(view, params);
     }
 

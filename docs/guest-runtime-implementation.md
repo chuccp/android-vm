@@ -606,17 +606,96 @@ ActivityInfo registry 行），当前没有验证到任何 Activity 的启动。
   API/ABI 的回归，也没有可外推的启动性能/内存基线，AVD 上还存在 swap 和
   耗时波动。
 
+### 9.10 本轮修复进展（2026-12-16）
+
+**已完成 / 已关闭**
+
+- **线程模型（第 1–8 节）**：已落地「一个 guest Java 线程 = 一个宿主 OS 线程」
+  的 OS 线程运行时与 monitor/wait/notify/park/join/GC STW/线程生命周期；
+  主改造在 commit `8133c0e`，类初始化死锁修复（父类先初始化 + 全局 `<clinit>`
+  执行闸）在 `class_linker.{h,cc}`。设备 `runtime_completion_tests.sh` 稳定
+  输出 `SUMMARY pass=25 gap=1 fail=50`，`largeapp.coroutines` 为 PASS；
+  宿主 `concurrency_matrix_tests.sh`、`thread_wait_tests.sh`、`gc_auto_tests.sh`、
+  `jni_tests.sh` / `jni_deep_tests.sh` / `jni_full_tests.sh` 通过。
+- **G0（已关闭）**：`PackageManager.getXml` / `getText` 已接入 native intrinsic
+  （`framework_resources_theme.cc`、`framework_builtins.cc`），按
+  `appInfo.sourceDir` 或上下文 ApplicationInfo 定位资源表并复用
+  `Resources.getXml`；`ProviderInfo.loadXmlMetaData -> pm.getXml ->
+  FileProvider.parsePathStrategy` 资源链在宿主 `resource_tests.sh` 全链路
+  通过（包含 meta-data 类型/资源 ID 观测与 XmlBlock parser 消费）。
+- **G1（主体已关闭）**：
+  - 补齐 XML API 栈：`org.xmlpull.v1.*`（含 `XmlPullParserException`、
+    `XmlPullParserFactory`、`XmlSerializer`）、KXml parser/serializer、
+    `android.util.Xml`、`org.xml.sax.*`、`org.w3c.dom.*` + Harmony DOM 实现、
+    `javax.xml.parsers.*`、`javax.xml.transform.*`、`javax.xml.namespace.*`。
+  - `XmlResourceParser` 改为继承标准 `XmlPullParser` / `AttributeSet`，
+    `XmlBlock$Parser` 补齐标准接口方法。
+  - `WebView.setDataDirectorySuffix(String)` 已补实现（另补
+    `getDataDirectorySuffix()`）。
+  - `api_matrix_tests.sh` 新增 `checkXmlStack`，PullParser / SAX / DOM /
+    Transformer 全链路通过；`PackageManager.getText` 已接通。
+  - 仍待后续：`PackageManager.hasSystemFeature` / `resolveActivity` /
+    `getLaunchIntentForPackage` 等查询语义仍需结合目标 APK 调用面继续审计。
+- **G7（主体已关闭）**：
+  - 新增 `tools/build_runtime_dex.sh`，从当前 `:runtime-lib` 构建链生成单一
+    boot dex 与 `runtime-classes` 快照（兼容旧脚本的 `runtime-libs/build`
+    输出路径），不再调用已删除的 `:runtime-libs:build`。
+  - 23 个引用旧模块的脚本已迁移到新构建脚本；同时修复 host boot dex 只提取
+    多 dex 中 `classes.dex` 导致 `android.graphics.Color` 缺失的问题。
+  - `resource_tests.sh`、`provider_info_tests.sh`、`lifecycle_tests.sh`
+    均恢复 `ALL PASS`（lifecycle 修复包括 Context 无 ApplicationInfo 时的
+    空壳 Resources 回落，以及 LifecycleDriver 进入 guest 线程运行时）。
+  - 仍待后续：`methodhandles_tests.sh` 的 fixture 在使用完整
+    `runtime-classes` 时存在 `MethodType.methodType` 重载歧义，需要对齐
+    fixture 或裁剪快照（不影响上述资源/生命周期回归）。
+
+**后续补充进展（继续处理 G1/G3 与设备探针）**
+
+- 补齐平台/框架常用面并验证通过：`android.os.SystemProperties`、
+  `android.util.LruCache`（自建 LRU 链表，避免 runtime-lib 的最小
+  `LinkedHashMap` 不维护访问序）、`java8.util.concurrent.CompletableFuture`
+  + `AsynchronousCompletionTask`、`android.media` 的
+  `PlaybackState`/`MediaDescription`/`Rating`/`MediaMetadata`、`android.media.session`
+  的 `MediaSession`/`MediaController`、`android.app.RemoteInput`/`Person`、
+  `android.transition.Transition`/`TransitionSet`/`TransitionValues`。
+- `WebView` 补齐数据目录 suffix 一次性校验、destroy 幂等与 destroy 后 loadUrl
+  拒绝；`InputMethodManager` + `EditorInfo` 接入 Context 服务查询并桥接
+  `VmHostWindowInsets.showIme/hideIme`。
+- 服务/Binder 面：新增 `ServiceConnection`、`IInterface`、`RemoteException`、
+  `Binder`（本地 in-process transact、linkToDeath、权限查询）；`Service` 的
+  stopSelf/stopSelfResult/startForeground/stopForeground/isForeground 接到
+  `VmService` native seam（C++ 侧修正 `stopSelfResult`/`stopSelf`/`stopForeground`
+  参数签名）。
+- 修复宿主 UI 桥接未启动：`HostUiBridge.install` 调用 `HostObjectBridge.start()`，
+  打通系统栏与 IME 请求到宿主应用/计数。
+- 设备 `runtime_completion_tests.sh` 从 `pass=25 fail=50` 提升到
+  `pass=40 gap=1 fail=35`；`platform.*`、`ui.system_bars_*`、`ui.ime_*`、
+  `ui.webview_lifecycle`、`service.bind/unbind/stopSelf/foreground` 均 PASS。
+  剩余 35 个 FAIL 除 `graphics.egl_window_surface_readback` 偶发波动外，均为
+  `a64.*`/`jni.*`/`native.*`/`elf.*` 的 Guest Native 缺口（见 G5），不属于
+  本轮平台 API 面。
+
+**后续优先级（按第 10 节继续）**
+
+- G1 剩余 PackageManager 查询 API 语义（hasSystemFeature / resolveActivity /
+  getLaunchIntentForPackage 等）。
+- G2/G3：在可启动 HTTP/完整启动链后重跑需求报告，并扩展静态扫描范围
+  （`org.xmlpull`、`javax.*`、AWT/厂商类），按设备实际解析补充高频缺口。
+- G4/G5/G6：按设备生命周期阶段和 Guest Native 文档继续推进。
+
 ## 10. 缺口修复优先级
 
-1. **G0**：实现/接线 `PackageManager.getXml`，统一 `loadXmlMetaData` 的
-   Java/C++ 路径，并复验 `ProviderInfo.metaData` 与真实资源 XML；同时补齐
-   FileProvider 依赖的 XMLPull 异常类型。
-2. **G1**：补 Android/Java XML API 栈、PackageManager stub 面以及 WebView
-   方法，再处理新暴露的 API。
-3. **G7**：迁移或归档旧 `runtime-libs` 脚本，恢复 FileProvider/resource/
-   provider 资源链回归。
-4. **G2/G3**：获取完整启动链后，按使用频率刷新静态需求和动态缺失类。
+1. **G0（已完成）**：`PackageManager.getXml` / `getText` 与
+   `loadXmlMetaData` 资源链已接线，宿主 resource 回归通过。
+2. **G1（主体已完成，平台/服务面大幅补齐）**：XML API 栈、`XmlResourceParser`
+   标准接口、`WebView` 生命周期、`SystemProperties`/`LruCache`/媒体与通知模型/
+   Transition/IME/Service+Binder 已补齐；剩余 PackageManager 查询方法语义
+   待继续处理。
+3. **G7（主体已完成）**：旧 `runtime-libs` 脚本已迁移到
+   `tools/build_runtime_dex.sh`；resource/provider/lifecycle 回归恢复；
+   `methodhandles_tests.sh` fixture 重载歧义待收尾。
+4. **G2/G3**：获取完整启动链后，按使用频率刷新静态需求和动态缺失类
+   （下一步继续）。
 5. **G5**：Guest Native 缺口按 [Guest Native 运行时](guest-native-runtime.md)
    的后续顺序推进。
-6. 线程模型改造按第 1–8 节一次性完成；它不阻塞 G0/G1 的排查，但属于同一
-   VM 运行时的核心能力缺口。
+6. 线程模型改造（已完成，见第 1–8 节及 9.10）。
