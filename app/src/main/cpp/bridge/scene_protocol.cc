@@ -257,7 +257,13 @@ bool IsCollectionView(const ViewNode& node) {
 }
 
 bool IsScrollableView(const ViewNode& node) {
-  return ClassNameContains(node, "ScrollView");
+  return ClassNameContains(node, "ScrollView") ||
+         ClassNameEndsWith(node, "ListView") ||
+         ClassNameEndsWith(node, "GridView") ||
+         ClassNameEndsWith(node, "ExpandableListView") ||
+         ClassNameEndsWith(node, "RecyclerView") ||
+         ClassNameEndsWith(node, "ViewPager") ||
+         ClassNameEndsWith(node, "ViewPager2");
 }
 
 bool IsButtonView(const ViewNode& node) {
@@ -294,8 +300,8 @@ render::SceneSemanticRole SemanticRoleForView(const ViewNode& node) {
     return Role::kRange;
   }
   if (IsButtonView(node)) return Role::kActionClick;
-  if (IsCollectionView(node)) return Role::kCollection;
   if (IsScrollableView(node)) return Role::kScrollable;
+  if (IsCollectionView(node)) return Role::kCollection;
   if (ClassNameEndsWith(node, "ImageView")) return Role::kImage;
   if (ClassNameEndsWith(node, "TextView")) return Role::kTextDisplay;
   if (IntProp(node, kPropImageResource, 0) != 0) return Role::kImage;
@@ -1073,7 +1079,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
 
     if (node.semantic_role == SceneSemanticRole::kScrollable && view != nullptr) {
-      const bool horizontal = ClassNameContains(*view, "Horizontal");
+      const bool horizontal = ClassNameContains(*view, "Horizontal") ||
+                              ClassNameEndsWith(*view, "ViewPager") ||
+                              ClassNameEndsWith(*view, "ViewPager2");
       node.scroll_axis = horizontal ? SceneScrollAxis::kHorizontal
                                     : SceneScrollAxis::kVertical;
       // Plugin-backed content owns its internal scrolling and reports its

@@ -634,6 +634,48 @@ int main() {
   }
 
   {
+    bridge::ViewSnapshotBuilder list_match;
+    bridge::ViewNode list;
+    list.handle.object_id = 421;
+    list.parent_id = bridge::kNoObject;
+    list.class_name = "ListView";
+    list.props.push_back(MakeIntProp(bridge::kPropIsViewGroup, 1));
+    {
+      bridge::Prop prop;
+      prop.key = bridge::kPropBounds;
+      prop.value.type = bridge::PropType::kRect;
+      prop.value.rect[2] = 720;
+      prop.value.rect[3] = 800;
+      list.props.push_back(prop);
+    }
+    list_match.nodes.push_back(list);
+    bridge::ViewNode row;
+    row.handle.object_id = 422;
+    row.parent_id = 421;
+    row.child_index = 0;
+    row.class_name = "TextView";
+    {
+      bridge::Prop prop;
+      prop.key = bridge::kPropBounds;
+      prop.value.type = bridge::PropType::kRect;
+      prop.value.rect[2] = 720;
+      prop.value.rect[3] = 2400;
+      row.props.push_back(prop);
+    }
+    list_match.nodes.push_back(row);
+    render::SceneFrame list_frame =
+        bridge::BuildSceneFrame(list_match.Build(), 720, 1280);
+    Check(list_frame.nodes[0].semantic_role ==
+              render::SceneSemanticRole::kScrollable,
+          "builder treats ListView as scrollable for host viewport scrolling");
+    Check(list_frame.nodes[0].scroll_axis ==
+              render::SceneScrollAxis::kVertical,
+          "ListView scroll axis is vertical");
+    Check(list_frame.nodes[0].scroll_range[1] == 1600,
+          "ListView computes scroll range from stacked rows");
+  }
+
+  {
     bridge::ViewSnapshotBuilder drawer_match;
     bridge::ViewNode drawer;
     drawer.handle.object_id = 501;

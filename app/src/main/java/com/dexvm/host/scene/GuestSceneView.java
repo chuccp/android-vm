@@ -566,7 +566,8 @@ public final class GuestSceneView extends FrameLayout implements PressFeedbackHo
         SceneNode collection = null;
         SceneNode current = store.node(node.parentId());
         for (int depth = 0; current != null && depth < 128; depth++) {
-            if (current.semanticRole == SceneSemantics.SCENE_ROLE_COLLECTION) {
+            if (current.semanticRole == SceneSemantics.SCENE_ROLE_COLLECTION
+                    || isListSelectorCollection(current)) {
                 collection = current;
                 break;
             }

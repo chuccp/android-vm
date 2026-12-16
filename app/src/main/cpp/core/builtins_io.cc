@@ -93,18 +93,48 @@ std::string GuestPackageName() {
   return static_cast<VString*>(value)->ToModifiedUtf8();
 }
 
-bool ProcPathSuffix(const std::string& path, const char* suffix) {
-  const std::string tail = std::string("/") + suffix;
-  if (path.size() < tail.size() ||
-      path.compare(path.size() - tail.size(), tail.size(), tail) != 0) {
+std::string GuestCommName(const std::string& package_name) {
+  if (package_name.size() <= 15) return package_name;
+  return package_name.substr(package_name.size() - 15);
+}
+
+std::string GuestSelinuxLabel(int32_t uid) {
+  const int32_t app_id = uid >= 10000 ? uid - 10000 : uid;
+  const int32_t low = app_id & 0xff;
+  const int32_t high = 256 + ((app_id >> 8) & 0xff);
+  return "u:r:untrusted_app:s0:c" + std::to_string(low) + ",c" +
+         std::to_string(high) + ",c512,c768";
+}
+
+// 解析 /proc/self|thread-self|<guest_pid>[/task/<tid>]/<suffix>。
+// 返回 suffix（如 attr/current、task/123/status 中的 status）与可选 task tid。
+bool ParseGuestProcPath(const std::string& path, std::string* suffix,
+                        int32_t* task_tid) {
+  if (path.compare(0, 6, "/proc/") != 0) return false;
+  const size_t slash = path.find('/', 6);
+  if (slash == std::string::npos) return false;
+  const std::string owner = path.substr(6, slash - 6);
+  const uint32_t guest_pid = GetContextProcessPid();
+  if (owner != "self" && owner != "thread-self" &&
+      owner != std::to_string(::getpid()) &&
+      (guest_pid == 0 || owner != std::to_string(guest_pid))) {
     return false;
   }
-  const size_t root_end = path.size() - tail.size();
-  if (path.compare(0, 6, "/proc/") != 0) return false;
-  const std::string owner = path.substr(6, root_end - 6);
-  const uint32_t guest_pid = GetContextProcessPid();
-  return owner == "self" || owner == std::to_string(::getpid()) ||
-         (guest_pid != 0 && owner == std::to_string(guest_pid));
+  std::string rest = path.substr(slash + 1);
+  if (rest.rfind("task/", 0) == 0) {
+    const size_t tid_end = rest.find('/', 5);
+    if (tid_end == std::string::npos || tid_end == 5) return false;
+    const std::string tid_text = rest.substr(5, tid_end - 5);
+    for (char c : tid_text) {
+      if (c < '0' || c > '9') return false;
+    }
+    if (task_tid != nullptr) {
+      *task_tid = static_cast<int32_t>(std::strtol(tid_text.c_str(), nullptr, 10));
+    }
+    rest = rest.substr(tid_end + 1);
+  }
+  *suffix = rest;
+  return true;
 }
 
 bool ReadHostFile(const std::string& path, std::string* content) {
@@ -126,20 +156,26 @@ bool ReadHostFile(const std::string& path, std::string* content) {
 }
 
 void ReplaceStatusIdentity(std::string* content, const std::string& process_name,
-                           int32_t pid, int32_t uid) {
+                           int32_t tid, int32_t tgid, int32_t uid,
+                           int32_t ppid) {
   std::string out;
-  out.reserve(content->size() + 64);
+  out.reserve(content->size() + 128);
+  const std::string group_line =
+      "Groups:\t3003 9997 " + std::to_string(uid + 10000) + " " +
+      std::to_string(uid + 40000);
   size_t pos = 0;
+  bool saw_groups = false;
   while (pos < content->size()) {
     size_t end = content->find('\n', pos);
     if (end == std::string::npos) end = content->size();
     std::string line = content->substr(pos, end - pos);
     if (line.rfind("Name:", 0) == 0) {
       line = "Name:\t" + process_name;
+    } else if (line.rfind("Tgid:", 0) == 0) {
+      line = "Tgid:\t" + std::to_string(tgid);
     } else if (line.rfind("Pid:", 0) == 0) {
-      line = "Pid:\t" + std::to_string(pid);
+      line = "Pid:\t" + std::to_string(tid);
     } else if (line.rfind("PPid:", 0) == 0) {
-      const uint32_t ppid = GetContextProcessPid() != 0 ? 1000u : 0u;
       line = "PPid:\t" + std::to_string(ppid);
     } else if (line.rfind("Uid:", 0) == 0) {
       line = "Uid:\t" + std::to_string(uid) + "\t" + std::to_string(uid) +
@@ -149,45 +185,125 @@ void ReplaceStatusIdentity(std::string* content, const std::string& process_name
              "\t" + std::to_string(uid) + "\t" + std::to_string(uid);
     } else if (line.rfind("TracerPid:", 0) == 0) {
       line = "TracerPid:\t0";
+    } else if (line.rfind("Groups:", 0) == 0) {
+      line = group_line;
+      saw_groups = true;
     }
     out.append(line);
     if (end < content->size()) out.push_back('\n');
     pos = end + 1;
   }
-  if (!content->empty() && content->back() == '\n' && (out.empty() || out.back() != '\n')) {
+  if (!saw_groups) {
+    if (!out.empty() && out.back() != '\n') out.push_back('\n');
+    out.append(group_line);
+    if (!content->empty() && content->back() == '\n') out.push_back('\n');
+  }
+  if (!content->empty() && content->back() == '\n' &&
+      (out.empty() || out.back() != '\n')) {
     out.push_back('\n');
   }
   content->swap(out);
 }
 
-bool GuestProcContent(const std::string& path, std::string* content) {
+std::string VirtualizeCgroup(std::string content, int32_t uid, int32_t pid) {
+  auto replace_ids = [&content](const std::string& prefix, int32_t value) {
+    const std::string replacement = prefix + std::to_string(value);
+    size_t pos = 0;
+    while ((pos = content.find(prefix, pos)) != std::string::npos) {
+      size_t end = pos + prefix.size();
+      while (end < content.size() && content[end] >= '0' && content[end] <= '9') {
+        ++end;
+      }
+      if (end > pos + prefix.size()) {
+        content.replace(pos, end - pos, replacement);
+        pos += replacement.size();
+      } else {
+        pos += prefix.size();
+      }
+    }
+  };
+  replace_ids("uid_", uid);
+  replace_ids("pid_", pid);
+  return content;
+}
+
+std::string RewriteStat(std::string content, int32_t pid,
+                        const std::string& process_name, int32_t ppid) {
+  const size_t open = content.find('(');
+  const size_t close = content.find(')');
+  if (open == std::string::npos || close == std::string::npos || close <= open) {
+    return content;
+  }
+  const std::string rest = content.substr(close + 1);
+  std::string out = std::to_string(pid) + " (" + process_name + ")";
+  size_t i = 0;
+  int field = 0;
+  while (i < rest.size()) {
+    if (rest[i] == ' ' || rest[i] == '\n' || rest[i] == '\t') {
+      out.push_back(rest[i]);
+      ++i;
+      continue;
+    }
+    size_t j = i;
+    while (j < rest.size() && rest[j] != ' ' && rest[j] != '\n' &&
+           rest[j] != '\t') {
+      ++j;
+    }
+    std::string token = rest.substr(i, j - i);
+    ++field;
+    // state 固定为 R 保证两次读取（self/pid）快照一致；第 2 字段替换 ppid。
+    if (field == 1) token = "R";
+    if (field == 2) token = std::to_string(ppid);
+    out.append(token);
+    i = j;
+  }
+  return out;
+}
+
+bool GuestProcContent(const std::string& path, std::string* content,
+                      int32_t parent_pid) {
   const std::string package_name = GuestPackageName();
   if (package_name.empty()) return false;
-  const std::string process_name = package_name.substr(0, 15);
+  std::string suffix;
+  int32_t task_tid = 0;
+  if (!ParseGuestProcPath(path, &suffix, &task_tid)) return false;
+  const std::string process_name = GuestCommName(package_name);
   int32_t pid = static_cast<int32_t>(GetContextProcessPid());
   if (pid == 0) pid = static_cast<int32_t>(::getpid());
   int32_t uid = static_cast<int32_t>(GetContextProcessUid());
   if (uid == 0) uid = static_cast<int32_t>(::getuid());
-  if (ProcPathSuffix(path, "cmdline")) {
+  if (parent_pid == 0) parent_pid = 1000;
+  if (suffix == "cmdline") {
     content->assign(package_name);
     content->push_back('\0');
     return true;
   }
-  if (ProcPathSuffix(path, "comm")) {
+  if (suffix == "comm") {
     *content = process_name + "\n";
     return true;
   }
-  if (ProcPathSuffix(path, "status") && ReadHostFile(path, content)) {
-    ReplaceStatusIdentity(content, process_name, pid, uid);
+  if (suffix == "status" && ReadHostFile("/proc/self/status", content)) {
+    const int32_t tid = task_tid > 0 ? task_tid : pid;
+    ReplaceStatusIdentity(content, process_name, tid, pid, uid, parent_pid);
     return true;
   }
-  if (ProcPathSuffix(path, "stat") && ReadHostFile(path, content)) {
-    const size_t open = content->find('(');
-    const size_t close = content->find(')');
-    if (open != std::string::npos && close != std::string::npos && close > open) {
-      *content = std::to_string(pid) + " (" + process_name + ")" +
-                 content->substr(close + 1);
-    }
+  if (suffix == "stat" && ReadHostFile("/proc/self/stat", content)) {
+    const int32_t tid = task_tid > 0 ? task_tid : pid;
+    *content = RewriteStat(*content, tid, process_name, parent_pid);
+    return true;
+  }
+  if (suffix == "attr/current") {
+    *content = GuestSelinuxLabel(uid);
+    return true;
+  }
+  if (suffix == "maps" && ReadHostFile("/proc/self/maps", content)) {
+    return true;
+  }
+  if (suffix == "syscall" && ReadHostFile("/proc/self/syscall", content)) {
+    return true;
+  }
+  if (suffix == "cgroup" && ReadHostFile("/proc/self/cgroup", content)) {
+    *content = VirtualizeCgroup(std::move(*content), uid, pid);
     return true;
   }
   return false;
@@ -258,9 +374,45 @@ Value FISOpen0(VMState& state, VObject* self, const Value* args, size_t n, bool*
   if (!*ok) return Value{};
   std::string path = Mutf8Arg(args[0]);
   std::string guest_proc;
-  int hostfd = GuestProcContent(path, &guest_proc)
-                   ? PipeContent(guest_proc)
-                   : ::open(GuestPathToHost(path).c_str(), O_RDONLY);
+  const int32_t parent_pid = state.guest.vm_parent_process_id;
+  int hostfd = -1;
+  std::string proc_suffix;
+  int32_t proc_task_tid = 0;
+  if (ParseGuestProcPath(path, &proc_suffix, &proc_task_tid) &&
+      proc_suffix == "maps") {
+    // maps 可能远大于 pipe 缓冲（64KB），用 memfd 承载；并短暂缓存同一份
+    // 快照，保证 /proc/self/maps 与 /proc/<guest_pid>/maps 读到的内容一致
+    // （宿主 runtime 可能在两次读取间创建 JIT/线程映射）。
+    static std::mutex maps_mutex;
+    static std::string maps_cache;
+    static std::chrono::steady_clock::time_point maps_at{};
+    {
+      std::lock_guard<std::mutex> lock(maps_mutex);
+      const auto now = std::chrono::steady_clock::now();
+      if (maps_cache.empty() ||
+          now - maps_at > std::chrono::seconds(5)) {
+        std::ifstream input("/proc/self/maps", std::ios::binary);
+        maps_cache.assign(std::istreambuf_iterator<char>(input),
+                          std::istreambuf_iterator<char>());
+        maps_at = now;
+      }
+      hostfd = ::memfd_create("guest_maps", MFD_CLOEXEC);
+      if (hostfd >= 0 && !maps_cache.empty()) {
+        size_t written = 0;
+        while (written < maps_cache.size()) {
+          ssize_t n = ::write(hostfd, maps_cache.data() + written,
+                              maps_cache.size() - written);
+          if (n <= 0) break;
+          written += static_cast<size_t>(n);
+        }
+        ::lseek(hostfd, 0, SEEK_SET);
+      }
+    }
+  } else if (GuestProcContent(path, &guest_proc, parent_pid)) {
+    hostfd = PipeContent(guest_proc);
+  } else {
+    hostfd = ::open(GuestPathToHost(path).c_str(), O_RDONLY);
+  }
   if (hostfd < 0) {
     state.ThrowNew("Ljava/io/FileNotFoundException;", path + " (" + std::strerror(errno) + ")");
     *ok = false;
@@ -453,7 +605,7 @@ Value FOSOpen0(VMState& state, VObject* self, const Value* args, size_t n, bool*
   std::string path = Mutf8Arg(args[0]);
   bool append = args[1].i != 0;
   int flags = O_CREAT | O_WRONLY | (append ? O_APPEND : O_TRUNC);
-  int hostfd = ::open(path.c_str(), flags, 0666);
+  int hostfd = ::open(GuestPathToHost(path).c_str(), flags, 0666);
   if (hostfd < 0) {
     state.ThrowNew("Ljava/io/FileNotFoundException;",
                    path + " (" + std::strerror(errno) + ")");

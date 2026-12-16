@@ -1440,7 +1440,17 @@ Value SBAppendStr(VMState& state, VObject* self, const Value* args, size_t n, bo
   if (n < 1 || args[0].ref == nullptr) {
     if (!SBAppendChars(state, self, u"null", ok)) return Value{};
   } else {
-    std::u16string chars = CopyChars(AsString(args[0].ref));
+    VObject* arg = reinterpret_cast<VObject*>(args[0].ref);
+    const bool is_string = arg->klass != nullptr &&
+                           arg->klass->descriptor == "Ljava/lang/String;";
+    std::u16string chars;
+    if (is_string) {
+      chars = CopyChars(AsString(args[0].ref));
+    } else if (ObjectToString(state, args[0].ref, &chars)) {
+      // Defensive: overload dispatch on a missing append(Object) can land here.
+    } else {
+      chars = u"null";
+    }
     if (!SBAppendChars(state, self, chars, ok)) return Value{};
   }
   Value r{};

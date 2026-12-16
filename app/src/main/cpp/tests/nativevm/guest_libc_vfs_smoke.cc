@@ -239,7 +239,7 @@ int main() {
                     call("getauxval", {kAtGid}).value == 20001 &&
                     call("getauxval", {kAtEgid}).value == 20001,
                 "Guest libc UID/GID reads stay on the virtual identity");
-  pass &= Check(call("getgroups", {0, 0}).value == 0 &&
+  pass &= Check(call("getgroups", {0, 0}).value == 4 &&
                     call("setuid", {20001}).value == 0 &&
                     call("setuid", {0}).value == UINT64_MAX &&
                     call("setgid", {20001}).value == 0 &&

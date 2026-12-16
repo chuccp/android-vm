@@ -95,12 +95,30 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
     return finish(set_result(0));
   }
   if (name == "getgroups") {
-    const uint32_t count = static_cast<uint32_t>(cpu.ReadX(0));
-    if (count != 0 &&
-        !address_space_.IsWritable(cpu.ReadX(1), count * sizeof(uint32_t))) {
+    const int32_t size = static_cast<int32_t>(cpu.ReadX(0));
+    const uint32_t uid = process_virtual_uid_ != 0
+                             ? process_virtual_uid_
+                             : static_cast<uint32_t>(::getuid());
+    const uint32_t virtual_groups[4] = {
+        3003u, 9997u, uid + 10000u, uid + 40000u};
+    if (size == 0) {
+      return finish(set_result(4));
+    }
+    if (size < 0 || size < 4) {
+      return finish(set_syscall_error(EINVAL));
+    }
+    const uint64_t address = cpu.ReadX(1);
+    if (!address_space_.IsWritable(address, sizeof(virtual_groups))) {
       return finish(set_syscall_error(EFAULT));
     }
-    return finish(set_result(0));
+    for (size_t i = 0; i < 4; ++i) {
+      if (!address_space_.WriteU32(
+              address + static_cast<uint64_t>(i) * sizeof(uint32_t),
+              virtual_groups[i])) {
+        return finish(set_syscall_error(EFAULT));
+      }
+    }
+    return finish(set_result(4));
   }
   if (name == "getsid") {
     const int32_t requested = static_cast<int32_t>(cpu.ReadX(0));
