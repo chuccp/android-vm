@@ -469,9 +469,7 @@ Value ClsGetEnumConstants(VMState &state, VObject *self, const Value *args,
     return Value{};
   }
   // ART 语义：getEnumConstantsShared 经 values() 触发枚举类初始化。未初始化
-  // 直接读 static_storage 会得到空表（实测 Jackson MapperFeature
-  // collectFeatureDefaults 全零 → USE_ANNOTATIONS 等默认全关 → 注解反序列化
-  // Creator 消失，UDIDGuestInfo no-Creators）。
+  // 直接读 static_storage 会得到空表，违反枚举类初始化语义。
   {
     Value init_args[1] = {};
     init_args[0].ref = reinterpret_cast<ObjHeader *>(k);

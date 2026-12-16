@@ -1597,7 +1597,7 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(throwable, "toString", {}, "Ljava/lang/String;", pub, ThrowableToString);
       AddIntrinsicMethod(throwable, "fillInStackTrace", {}, "Ljava/lang/Throwable;", pub,
                          ThrowableFillInStackTrace);
-      // Throwable 抛出面（栈/抑制/printStackTrace；zhihu 考卷 messagePump 链）
+      // Throwable 抛出面（栈/抑制/printStackTrace）
       AddIntrinsicMethod(throwable, "getStackTrace", {}, "[Ljava/lang/StackTraceElement;", pub,
                          ThrowableGetStackTrace);
       AddIntrinsicMethod(throwable, "setStackTrace", {"[Ljava/lang/StackTraceElement;"}, "V", pub,

@@ -8,6 +8,7 @@
 #include <cstdint>
 
 namespace dexvm::runtime {
+struct ExecutionContext;
 
 struct VMState;
 
@@ -26,6 +27,8 @@ void SetVmThreadLifecycleHooks(const VmThreadLifecycleHooks* hooks);
 // 解释器执行状态（GC STW 安全点判定）。
 void GuestThreadEnterInterpreter();
 void GuestThreadLeaveInterpreter();
+void GuestThreadEnterInterpreter(ExecutionContext* ctx);
+void GuestThreadLeaveInterpreter(ExecutionContext* ctx);
 // GC STW 轮询点（解释器每 N 条指令调用；仅在 STW 请求时阻塞）。
 void GuestSafepointPoll();
 // 全局取消/退出唤醒：把全部阻塞中的 guest 线程从等待里叫醒复查谓词。

@@ -519,7 +519,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
     }
     external_symbols_["__stack_chk_guard"] = guard_address;
   }
-  std::map<std::string, uint64_t> external = external_symbols_;
+  std::map<std::string, uint64_t, std::less<>> external = external_symbols_;
   std::set<std::string> external_ifuncs;
   for (const auto &entry : exports_) {
     external[entry.first] = entry.second.address;
@@ -599,8 +599,8 @@ NativeLoadResult NativeRuntime::LoadWithDependencies(
     result.error = "nativevm: null Guest dependency resolver";
     return result;
   }
-  std::map<std::string, int> discovery_states;
-  std::map<std::string, std::vector<uint8_t>> graph;
+  std::map<std::string, int, std::less<>> discovery_states;
+  std::map<std::string, std::vector<uint8_t>, std::less<>> graph;
   std::vector<std::string> load_order;
   std::set<std::string> dependencies;
   std::vector<std::string> chain;
@@ -697,7 +697,7 @@ NativeLoadResult NativeRuntime::LoadWithDependencies(
     loaded_images.push_back(loaded->get());
   }
 
-  std::map<std::string, uint64_t> relocation_symbols = external_symbols_;
+  std::map<std::string, uint64_t, std::less<>> relocation_symbols = external_symbols_;
   for (const auto &entry : exports_) {
     relocation_symbols[entry.first] = entry.second.address;
   }
@@ -799,10 +799,19 @@ void NativeRuntime::DetachJavaThread() {
 NativeCallResult
 NativeRuntime::CallInternal(uint64_t address,
                             const std::vector<uint64_t> &arguments) {
+  return CallInternal(address, arguments.data(), arguments.size());
+}
+
+NativeCallResult
+NativeRuntime::CallInternal(uint64_t address,
+                            const uint64_t *arguments, size_t count) {
   GuestThread *current = threads_->Current();
-  if (current == nullptr)
-    return CallAddress(address, arguments);
-  A64CallResult run = current->cpu().CallNested(address, arguments);
+  if (current == nullptr) {
+    std::vector<uint64_t> copied;
+    if (count != 0) copied.assign(arguments, arguments + count);
+    return CallAddress(address, copied);
+  }
+  A64CallResult run = current->cpu().CallNested(address, arguments, count);
   NativeCallResult result;
   result.ok = run.ok;
   result.value = run.value;

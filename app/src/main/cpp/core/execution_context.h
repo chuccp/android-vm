@@ -5,7 +5,9 @@
 // 抛点回溯都归属于该线程自己的 ExecutionContext，不再随协程任务迁移。
 // 会话级注册表仅用于 GC 枚举全部存活线程的帧栈与诊断（如 getStackTrace）。
 #include <atomic>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -13,7 +15,17 @@ namespace dexvm::runtime {
 
 struct ObjHeader;
 struct Frame;
+struct VMethod;
 struct VMState;
+
+// 抛点回溯的延迟快照：异常抛出时只记录 (method, dex_pc) 轻量坐标，
+// 只有真正读取诊断栈（ProbeThrow 通过去重后、fillInStackTrace/测试读取）时
+// 才格式化 "Lcls;.name(params)ret@pc" 字符串。异常被 try/catch 吞掉的
+// 热路径（JNI 回调、解析失败等）不再为每次 throw 分配最多 32 个字符串。
+struct ThrowFrameSite {
+  const VMethod* method = nullptr;
+  uint32_t dex_pc = 0;
+};
 
 struct ExecutionContext {
   void* owner = nullptr;   // 所属 guest 线程句柄（VmThreadContext*）
@@ -21,6 +33,9 @@ struct ExecutionContext {
   ObjHeader* pending_exception = nullptr;
   std::vector<Frame*> frame_stack;
   std::vector<std::string> last_throw_backtrace;
+  std::array<ThrowFrameSite, 32> last_throw_sites{};
+  size_t last_throw_site_count = 0;
+  bool throw_backtrace_materialized = true;
   // 诊断计数按线程归属（类加载耗时采样）。
   int find_class_depth = 0;
   // 解释器执行深度：>0 表示本线程正在跑 Java 字节码（GC STW 需要它到安全点）。
@@ -29,10 +44,18 @@ struct ExecutionContext {
   std::atomic<bool> blocked_at_safepoint{false};
   // GC STW：本线程已停在安全点。
   std::atomic<bool> at_gc_safepoint{false};
+  // 本 OS 线程的宿主栈边界（栈溢出护栏热路径读取，避免每次方法调用走 TLS）。
+  uintptr_t stack_low = 0;
+  uintptr_t stack_high = 0;
 };
 
 // 当前 OS 线程绑定的执行上下文；非 guest 线程为 nullptr。
-ExecutionContext* CurrentExecutionContext();
+// inline + extern thread_local：解释器每条指令都会读 pending_exception，
+// 不能退化成跨 TU 函数调用。
+extern thread_local ExecutionContext* g_execution_context_tls;
+inline ExecutionContext* CurrentExecutionContext() { return g_execution_context_tls; }
+// 把 last_throw_sites 格式化为 last_throw_backtrace（仅在读取诊断栈时调用）。
+void MaterializeThrowBacktrace(ExecutionContext& ctx);
 // 安装并返回旧值（nullptr = 卸下）。
 ExecutionContext* InstallExecutionContext(ExecutionContext* ctx);
 // 注册/注销到 VM 级表（GC 枚举）。

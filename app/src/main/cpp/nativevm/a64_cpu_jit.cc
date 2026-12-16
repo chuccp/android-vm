@@ -19,6 +19,9 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <ucontext.h>
 #include <unistd.h>
 #include <utility>
@@ -41,7 +44,7 @@ namespace {
 
 
 #if defined(__aarch64__)
-constexpr size_t kNativeBlockLimit = 512;
+constexpr size_t kNativeBlockLimit = kA64JitNativeBlockLimit;
 struct JitFaultScope {
   sigjmp_buf jump = {};
   JitFaultScope* previous = nullptr;
@@ -94,7 +97,12 @@ void CaptureJitFaultContext(JitFaultScope* scope, const ucontext_t* context) {
   A64ThreadContext& guest = scope->cpu->context();
 #if defined(__APPLE__)
   const auto& state = context->uc_mcontext->__ss;
-  for (int index = 0; index <= 27; ++index) {
+  for (int index = 0; index <= 17; ++index) {
+    guest.x[index] = state.__x[index];
+  }
+  // x18 is the JIT frame pointer while executing native code; guest x18 is
+  // never modified by compiled blocks, so keep its saved context value.
+  for (int index = 19; index <= 28; ++index) {
     guest.x[index] = state.__x[index];
   }
   guest.x[29] = state.__fp;
@@ -110,7 +118,10 @@ void CaptureJitFaultContext(JitFaultScope* scope, const ucontext_t* context) {
   }
 #elif defined(__ANDROID__)
   const auto& state = context->uc_mcontext;
-  for (int index = 0; index <= 27; ++index) {
+  for (int index = 0; index <= 17; ++index) {
+    guest.x[index] = state.regs[index];
+  }
+  for (int index = 19; index <= 28; ++index) {
     guest.x[index] = state.regs[index];
   }
   guest.x[29] = state.regs[29];
@@ -146,23 +157,32 @@ void CaptureJitFaultContext(JitFaultScope* scope, const ucontext_t* context) {
 #endif
 }
 
-uint64_t ResolveJitGuestPc(const JitFaultScope& scope, uint64_t host_pc,
-                           uint32_t* guest_instruction) {
-  if (host_pc < scope.code_begin || host_pc >= scope.code_end) {
+uint64_t ResolveJitGuestPcFrom(const NativeInstructionLocation* instructions,
+                               size_t instruction_count, uint64_t code_begin,
+                               uint64_t code_end, uint64_t block_pc,
+                               uint64_t host_pc, uint32_t* guest_instruction) {
+  if (host_pc < code_begin || host_pc >= code_end) {
     if (guest_instruction != nullptr) *guest_instruction = 0;
-    return scope.block_pc;
+    return block_pc;
   }
-  const uint64_t offset = host_pc - scope.code_begin;
-  uint64_t guest_pc = scope.block_pc;
+  const uint64_t offset = host_pc - code_begin;
+  uint64_t guest_pc = block_pc;
   uint32_t instruction = 0;
-  for (size_t index = 0; index < scope.instruction_count; ++index) {
-    const NativeInstructionLocation& location = scope.instructions[index];
+  for (size_t index = 0; index < instruction_count; ++index) {
+    const NativeInstructionLocation& location = instructions[index];
     if (location.code_offset > offset) break;
     guest_pc = location.guest_pc;
     instruction = location.instruction;
   }
   if (guest_instruction != nullptr) *guest_instruction = instruction;
   return guest_pc;
+}
+
+uint64_t ResolveJitGuestPc(const JitFaultScope& scope, uint64_t host_pc,
+                           uint32_t* guest_instruction) {
+  return ResolveJitGuestPcFrom(
+      scope.instructions, scope.instruction_count, scope.code_begin,
+      scope.code_end, scope.block_pc, host_pc, guest_instruction);
 }
 
 A64FaultKind JitFaultKindForSignal(int signal_number, uint32_t instruction) {
@@ -214,14 +234,27 @@ void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
   }
   auto* context = static_cast<ucontext_t*>(raw_context);
   const uint64_t host_pc = JitHostPc(context);
-  if (host_pc < scope->code_begin || host_pc >= scope->code_end) {
+  const A64JitBlockMeta* active_meta =
+      scope->cpu != nullptr ? scope->cpu->context().active_jit_meta : nullptr;
+  const uintptr_t code_begin =
+      active_meta != nullptr ? active_meta->code_begin : scope->code_begin;
+  const uintptr_t code_end =
+      active_meta != nullptr ? active_meta->code_end : scope->code_end;
+  if (host_pc < code_begin || host_pc >= code_end) {
     ForwardUnhandledJitFault(signal_number, info, raw_context);
     return;
   }
   scope->faulted = 1;
   scope->signal_number = signal_number;
   uint32_t guest_instruction = 0;
-  scope->guest_pc = ResolveJitGuestPc(*scope, host_pc, &guest_instruction);
+  if (active_meta != nullptr) {
+    scope->guest_pc = ResolveJitGuestPcFrom(
+        active_meta->instructions, active_meta->instruction_count,
+        active_meta->code_begin, active_meta->code_end, active_meta->block_pc,
+        host_pc, &guest_instruction);
+  } else {
+    scope->guest_pc = ResolveJitGuestPc(*scope, host_pc, &guest_instruction);
+  }
   scope->fault_kind = JitFaultKindForSignal(signal_number, guest_instruction);
   scope->fault_address = info == nullptr
                              ? 0
@@ -232,12 +265,23 @@ void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
     scope->fault_address = scope->guest_pc;
   }
   CaptureJitFaultContext(scope, context);
+  // sigsetjmp 以 savemask=0 使用（每块执行省一次 sigprocmask 系统调用），
+  // 同步信号进入 handler 时内核会临时屏蔽该信号；longjmp 绕过 handler 返回，
+  // 因此故障路径显式解除屏蔽，保证后续再次 fault 仍能进入本 handler。
+  sigset_t unblock;
+  sigemptyset(&unblock);
+  sigaddset(&unblock, signal_number);
+  sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
   siglongjmp(scope->jump, 1);
 }
 
 void EnsureJitFaultHandlers() {
-  static std::once_flag installed;
-  std::call_once(installed, [] {
+  // 每个 JIT block 都会经过这里：一次原子读快路径避免 call_once 的函数调用
+  // 与同步开销；首次安装仍用 call_once 保证多线程只注册一次。
+  static std::atomic<bool> installed{false};
+  if (installed.load(std::memory_order_acquire)) return;
+  static std::once_flag once;
+  std::call_once(once, [] {
     struct sigaction action = {};
     action.sa_sigaction = HandleJitFault;
     action.sa_flags = SA_SIGINFO;
@@ -246,6 +290,7 @@ void EnsureJitFaultHandlers() {
       sigaction(kHostJitFaultSignals[index], &action,
                 &previous_jit_fault_actions[index]);
     }
+    installed.store(true, std::memory_order_release);
   });
 }
 
@@ -267,6 +312,8 @@ constexpr int kThreadTpidrroOffset =
     static_cast<int>(offsetof(A64ThreadContext, tpidrro_el0));
 constexpr int kThreadVectorOffset =
     static_cast<int>(offsetof(A64ThreadContext, vector));
+constexpr int kThreadActiveMetaOffset =
+    static_cast<int>(offsetof(A64ThreadContext, active_jit_meta));
 
 constexpr uint32_t EncodeStpX(int rt, int rt2, int rn, int32_t offset) {
   return 0xA9000000u | ((static_cast<uint32_t>(offset / 8) & 0x7Fu) << 15) |
@@ -365,6 +412,33 @@ constexpr uint32_t EncodeLslW(int rd, int rn, unsigned shift) {
 
 constexpr uint32_t EncodeLsrW(int rd, int rn, unsigned shift) {
   return 0x53000000u | ((shift & 0x1Fu) << 16) | (31u << 10) |
+         (static_cast<uint32_t>(rn) << 5) | static_cast<uint32_t>(rd);
+}
+
+constexpr uint32_t EncodeLsrX(int rd, int rn, unsigned shift) {
+  return 0xD3400000u | ((shift & 0x3Fu) << 16) | (63u << 10) |
+         (static_cast<uint32_t>(rn) << 5) | static_cast<uint32_t>(rd);
+}
+
+constexpr uint32_t EncodeLslX(int rd, int rn, unsigned shift) {
+  return 0xD3400000u | (((64u - shift) & 0x3Fu) << 16) |
+         (((63u - shift) & 0x3Fu) << 10) |
+         (static_cast<uint32_t>(rn) << 5) | static_cast<uint32_t>(rd);
+}
+
+constexpr uint32_t EncodeEorX(int rd, int rn, int rm) {
+  return 0xCA000000u | (static_cast<uint32_t>(rm) << 16) |
+         (static_cast<uint32_t>(rn) << 5) | static_cast<uint32_t>(rd);
+}
+
+constexpr uint32_t EncodeAddXShifted(int rd, int rn, int rm, unsigned shift) {
+  return 0x8B000000u | (static_cast<uint32_t>(rm) << 16) |
+         ((shift & 0x3Fu) << 10) | (static_cast<uint32_t>(rn) << 5) |
+         static_cast<uint32_t>(rd);
+}
+
+constexpr uint32_t EncodeSubXImm(int rd, int rn, uint32_t immediate) {
+  return 0xD1000000u | ((immediate & 0xFFFu) << 10) |
          (static_cast<uint32_t>(rn) << 5) | static_cast<uint32_t>(rd);
 }
 
@@ -767,6 +841,56 @@ bool IsNativeSystemRegisterInstruction(uint32_t instruction) {
 
 } // namespace
 
+
+namespace {
+constexpr size_t kFallbackHistogramSlots = 2048;
+struct FallbackHistogramEntry {
+  std::atomic<uint32_t> key{0};
+  std::atomic<uint64_t> count{0};
+};
+FallbackHistogramEntry g_fallback_histogram[kFallbackHistogramSlots];
+
+void RecordUnsupportedInstruction(uint32_t instruction) {
+  if (instruction == 0) return;
+  size_t index = ((static_cast<uint64_t>(instruction) * 2654435761ull) >>
+                  (64 - 11)) & (kFallbackHistogramSlots - 1);
+  for (size_t probe = 0; probe < 4; ++probe) {
+    auto& entry = g_fallback_histogram[(index + probe) &
+                                       (kFallbackHistogramSlots - 1)];
+    uint32_t key = entry.key.load(std::memory_order_relaxed);
+    if (key == instruction ||
+        (key == 0 && entry.key.compare_exchange_strong(
+                         key, instruction, std::memory_order_relaxed))) {
+      entry.count.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
+}  // namespace
+
+std::string A64JitFallbackTopString() {
+  struct Pair { uint64_t count; uint32_t key; };
+  std::vector<Pair> entries;
+  entries.reserve(64);
+  for (const auto& entry : g_fallback_histogram) {
+    uint64_t count = entry.count.load(std::memory_order_relaxed);
+    if (count == 0) continue;
+    entries.push_back({count, entry.key.load(std::memory_order_relaxed)});
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const Pair& a, const Pair& b) { return a.count > b.count; });
+  std::string out;
+  const size_t limit = std::min<size_t>(entries.size(), 12);
+  char buf[64];
+  for (size_t i = 0; i < limit; ++i) {
+    if (i != 0) out += ",";
+    std::snprintf(buf, sizeof(buf), "0x%08x:%llu", entries[i].key,
+                  static_cast<unsigned long long>(entries[i].count));
+    out += buf;
+  }
+  return out;
+}
+
 uint32_t A64JitHostCryptoFeatures() {
   return HostCryptoFeatures();
 }
@@ -778,16 +902,16 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   const bool literal_load =
       (instruction & 0x3B000000u) == 0x18000000u;
   if (pc_relative_address) {
-    return static_cast<int>(instruction & 0x1Fu) != 28;
+    return static_cast<int>(instruction & 0x1Fu) != 18;
   }
   if (literal_load) {
     const unsigned opc = instruction >> 30;
-    return opc != 3u && static_cast<int>(instruction & 0x1Fu) != 28;
+    return opc != 3u && static_cast<int>(instruction & 0x1Fu) != 18;
   }
   if (IsNativeSystemRegisterInstruction(instruction)) {
     const bool read = (instruction & 0x00200000u) != 0;
     const int rt = static_cast<int>(instruction & 0x1Fu);
-    return read ? rt != 28 && rt != 31 : rt != 28;
+    return read ? rt != 18 && rt != 31 : rt != 18;
   }
   if (IsNativeTerminator(instruction)) {
     const bool branch_register =
@@ -797,8 +921,8 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
     const int branch_register_index =
         static_cast<int>((instruction >> 5) & 0x1Fu);
     const int compare_register = static_cast<int>(instruction & 0x1Fu);
-    if (branch_register && branch_register_index == 28) return false;
-    if (!branch_register && compare_register == 28 &&
+    if (branch_register && branch_register_index == 18) return false;
+    if (!branch_register && compare_register == 18 &&
         ((instruction & 0x7E000000u) == 0x34000000u ||
          (instruction & 0x7E000000u) == 0x36000000u)) {
       return false;
@@ -882,60 +1006,74 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   // emitted directly on the host.
   const bool vector_memory = (instruction & 0x0E000000u) == 0x0C000000u;
 
-  // x28 is reserved as the JIT frame pointer. Only reject instructions that
-  // actually name GPR x28; immediate/vector fields whose raw bits happen to
-  // be 28 are not register references.
-  const bool rd_is_28 = rd == 28;
-  const bool rn_is_28 = rn == 28;
-  const bool rm_is_28 = rm == 28;
-  const bool ra_is_28 = ra == 28;
-  bool uses_reserved_x28 = false;
+  // x18 is reserved as the JIT frame pointer (guest x28 is a normal GPR and
+  // maps directly to host x28). Only reject instructions that actually name
+  // GPR x18; immediate/vector fields whose raw bits happen to be 18 are not
+  // GPR register references.
+  const bool rd_is_18 = rd == 18;
+  const bool rn_is_18 = rn == 18;
+  const bool rm_is_18 = rm == 18;
+  const bool ra_is_18 = ra == 18;
+  bool uses_reserved_x18 = false;
   if (add_sub_immediate) {
-    uses_reserved_x28 |= rd_is_28 || rn_is_28;
+    uses_reserved_x18 |= rd_is_18 || rn_is_18;
   }
   if (add_sub_shifted || add_sub_carry || logical_shifted) {
-    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28;
+    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18;
   }
   if (conditional_compare) {
-    uses_reserved_x28 |= rn_is_28 || rm_is_28;
+    uses_reserved_x18 |= rn_is_18 || rm_is_18;
   }
   if (conditional_select) {
-    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28;
+    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18;
   }
   if (multiply_add || long_multiply) {
-    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28 || ra_is_28;
+    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18 || ra_is_18;
   }
   if (high_multiply || divide || variable_shift || extract || crc) {
-    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28;
+    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18;
   }
   if (logical_immediate || bitfield || one_source || sign_extend_word) {
-    uses_reserved_x28 |= rd_is_28 || rn_is_28;
+    uses_reserved_x18 |= rd_is_18 || rn_is_18;
   }
   if (move_wide) {
-    uses_reserved_x28 |= rd_is_28;
+    uses_reserved_x18 |= rd_is_18;
   }
   const bool vector_data = (instruction & 0x04000000u) != 0;
   if (scalar_pair) {
-    uses_reserved_x28 |= rn_is_28;
-    if (!vector_data) uses_reserved_x28 |= rd_is_28 || ra_is_28;
+    uses_reserved_x18 |= rn_is_18;
+    if (!vector_data) uses_reserved_x18 |= rd_is_18 || ra_is_18;
   }
   if (scalar_unsigned || scalar_unscaled) {
-    uses_reserved_x28 |= rn_is_28;
-    if (!vector_data) uses_reserved_x28 |= rd_is_28;
+    uses_reserved_x18 |= rn_is_18;
+    if (!vector_data) uses_reserved_x18 |= rd_is_18;
   }
   if (scalar_register) {
-    uses_reserved_x28 |= rn_is_28 || rm_is_28;
-    if (!vector_data) uses_reserved_x28 |= rd_is_28;
+    uses_reserved_x18 |= rn_is_18 || rm_is_18;
+    if (!vector_data) uses_reserved_x18 |= rd_is_18;
   }
   if (vector_memory) {
-    uses_reserved_x28 |= rn_is_28;
+    uses_reserved_x18 |= rn_is_18;
   }
-  if (scalar_fp || integer_vector || safe_vector_fp || crypto) {
-    // These categories still contain GPR-bearing subforms; keep the
-    // conservative aggregate check until those subforms are split out.
-    uses_reserved_x28 |= rd_is_28 || rn_is_28 || rm_is_28 || ra_is_28;
+  // Vector arithmetic and crypto instructions only name V0-V31 in their
+  // register fields, so V28 is not the reserved GPR x28. Only the vector
+  // subforms that explicitly transfer through a GPR need the check:
+  // DUP (general) reads Rn, and UMOV/SMOV writes Rd.
+  if (integer_vector) {
+    const bool dup_general = (instruction & 0xBFE0FC00u) == 0x0E000C00u;
+    const bool move_lane = (instruction & 0x3FE0FC00u) == 0x0E003C00u ||
+                           (instruction & 0x3FE0FC00u) == 0x0E002C00u;
+    if (dup_general) uses_reserved_x18 |= rn_is_18;
+    if (move_lane) uses_reserved_x18 |= rd_is_18;
   }
-  if (uses_reserved_x28) return false;
+  if (safe_vector_fp || crypto) {
+    // Pure V-register operations; V28 is valid.
+  }
+  if (scalar_fp) {
+    // Scalar FP includes FMOV between a GPR and an FP register.
+    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18 || ra_is_18;
+  }
+  if (uses_reserved_x18) return false;
 
   return add_sub_immediate || add_sub_shifted || add_sub_carry ||
          conditional_compare || conditional_select || multiply_add ||
@@ -944,6 +1082,96 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
          bitfield || one_source ||
          sign_extend_word || crc || scalar_memory || scalar_fp ||
          integer_vector || safe_vector_fp || crypto || vector_memory;
+}
+
+bool A64Cpu::GrowDualMappedChunk(size_t size, uint8_t** code,
+                                  uint8_t** code_rw, std::string* error) {
+#if defined(__linux__) && defined(SYS_memfd_create)
+  const size_t page_size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  const size_t chunk_size =
+      std::max<size_t>(8 * 1024 * 1024,
+                       ((size + page_size - 1) / page_size) * page_size);
+  const int fd = static_cast<int>(
+      ::syscall(SYS_memfd_create, "dexvm-jit", 1 /* MFD_CLOEXEC */));
+  if (fd < 0) return false;
+  if (::ftruncate(fd, static_cast<off_t>(chunk_size)) != 0) {
+    ::close(fd);
+    return false;
+  }
+  void* rw = ::mmap(nullptr, chunk_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                    fd, 0);
+  if (rw == MAP_FAILED) {
+    ::close(fd);
+    return false;
+  }
+  void* rx = ::mmap(nullptr, chunk_size, PROT_READ | PROT_EXEC, MAP_SHARED,
+                    fd, 0);
+  ::close(fd);
+  if (rx == MAP_FAILED) {
+    ::munmap(rw, chunk_size);
+    return false;
+  }
+  native_code_chunks_.push_back(JitCodeChunk{
+      static_cast<uint8_t*>(rw), static_cast<uint8_t*>(rx), chunk_size, 0});
+  *code = static_cast<uint8_t*>(rx);
+  *code_rw = static_cast<uint8_t*>(rw);
+  if (error != nullptr) error->clear();
+  return true;
+#else
+  (void)size;
+  (void)code;
+  (void)code_rw;
+  if (error != nullptr) error->clear();
+  return false;
+#endif
+}
+
+bool A64Cpu::AllocateNativeCode(size_t code_size, uint8_t** code,
+                                uint8_t** code_rw, size_t* mapped_size,
+                                bool* dual_mapped, std::string* error) {
+  const size_t aligned_size =
+      std::max<size_t>(64, (code_size + 63) & ~size_t{63});
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    for (JitCodeChunk& chunk : native_code_chunks_) {
+      const size_t offset = (chunk.used + 63) & ~size_t{63};
+      if (offset + aligned_size <= chunk.size) {
+        chunk.used = offset + aligned_size;
+        *code = chunk.rx + offset;
+        *code_rw = chunk.rw + offset;
+        *mapped_size = aligned_size;
+        *dual_mapped = true;
+        return true;
+      }
+    }
+#if defined(__linux__) && defined(SYS_memfd_create)
+    if (native_code_chunks_.size() >= 4 && attempt == 0) {
+      PurgeNativeBlocks();
+      continue;
+    }
+    if (GrowDualMappedChunk(aligned_size, code, code_rw, error)) {
+      JitCodeChunk& chunk = native_code_chunks_.back();
+      chunk.used = aligned_size;
+      *mapped_size = aligned_size;
+      *dual_mapped = true;
+      return true;
+    }
+#endif
+    break;
+  }
+  const size_t page_size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  const size_t size =
+      ((code_size + page_size - 1) / page_size) * page_size;
+  void* mapped = ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mapped == MAP_FAILED) {
+    if (error != nullptr) *error = "nativevm: JIT code mmap failed";
+    return false;
+  }
+  *code = static_cast<uint8_t*>(mapped);
+  *code_rw = static_cast<uint8_t*>(mapped);
+  *mapped_size = size;
+  *dual_mapped = false;
+  return true;
 }
 
 bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
@@ -955,25 +1183,59 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   if (error != nullptr) *error = "nativevm: AArch64 JIT requires ARM64 host";
   return false;
 #else
+  auto is_conditional_branch = [](uint32_t instruction) {
+    return (instruction & 0xFF000010u) == 0x54000000u ||
+           (instruction & 0x7E000000u) == 0x34000000u ||
+           (instruction & 0x7E000000u) == 0x36000000u;
+  };
   std::vector<uint32_t> guest_instructions;
   uint64_t pc = guest_pc;
   bool has_terminator = false;
   bool runtime_boundary = false;
+  bool uses_fp_or_vector = false;
   for (size_t count = 0; count < max_instructions; ++count) {
     uint32_t instruction = 0;
     if (!address_space_.ReadU32(pc, &instruction)) break;
     if (!IsNativeCompilableInstruction(instruction)) {
       A64JitFallbackStorage().fetch_add(1, std::memory_order_relaxed);
+      RecordUnsupportedInstruction(instruction);
       A64JitUnsupportedPcStorage().store(pc, std::memory_order_relaxed);
       A64JitUnsupportedInstructionStorage().store(
           instruction, std::memory_order_relaxed);
       break;
     }
+    // 运行期边界指令必须留给 C++ 分派，不把它和后续指令编进同一个
+    // 原生块；块首即为边界时保留原有单指令边界块语义。
+    if (IsNativeRuntimeBoundary(instruction)) {
+      if (count == 0) {
+        guest_instructions.push_back(instruction);
+        has_terminator = true;
+        runtime_boundary = true;
+      }
+      break;
+    }
+    // 仅当块内确实出现 FP/SIMD/向量或系统寄存器指令时才切换并保存宿主
+    // FPCR/FPSR 与向量寄存器；纯整数块可跳过 32 个 Q 寄存器的装载/回写和
+    // 宿主 q8-q15 保存，显著降低解释热点循环时每块的固定开销。
+    if (!uses_fp_or_vector &&
+        (((instruction & 0x0E000000u) == 0x0E000000u) ||
+         (((instruction & 0x0A000000u) == 0x08000000u) &&
+          (instruction & 0x04000000u) != 0) ||
+         IsNativeScalarFpInstruction(instruction) ||
+         IsNativeCryptoInstruction(instruction) ||
+         (IsNativeSystemRegisterInstruction(instruction) &&
+          (((instruction >> 5) & 0xFFFFu) == 0xDA20u ||
+           ((instruction >> 5) & 0xFFFFu) == 0xDA21u)))) {
+      uses_fp_or_vector = true;
+    }
     guest_instructions.push_back(instruction);
     pc += 4;
-    if (IsNativeTerminator(instruction)) {
+    // 条件分支不再截断块：未跳转路径继续顺序翻译，跳转目标在块内则直接
+    // 宿主机内分支，块外则走块尾退出桩写回目标 PC。只有无条件分支、
+    // 跳转/调用寄存器等真正改变控制流且无法继续顺序执行的指令才终止块。
+    if (IsNativeTerminator(instruction) && !is_conditional_branch(instruction)) {
       has_terminator = true;
-      runtime_boundary = IsNativeRuntimeBoundary(instruction);
+      runtime_boundary = false;
       break;
     }
   }
@@ -1007,36 +1269,69 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   emit(EncodeStpX(28, 29, 31, 80));
   emit(EncodeStrX(30, 31, 96));
   emit(EncodeStrX(0, 31, 104));
-  emit(EncodeStpQ(8, 9, 31, 128));
-  emit(EncodeStpQ(10, 11, 31, 144));
-  emit(EncodeStpQ(12, 13, 31, 160));
-  emit(EncodeStpQ(14, 15, 31, 176));
-  emit(EncodeMrsX(0xDA20, 2));
-  emit(EncodeStrW(2, 31, 192));
-  emit(EncodeMrsX(0xDA21, 2));
-  emit(EncodeStrW(2, 31, 196));
-  emit(0x91000000u | (31u << 5) | 28u);  // mov x28, sp
+  if (uses_fp_or_vector) {
+    emit(EncodeStpQ(8, 9, 31, 128));
+    emit(EncodeStpQ(10, 11, 31, 144));
+    emit(EncodeStpQ(12, 13, 31, 160));
+    emit(EncodeStpQ(14, 15, 31, 176));
+    emit(EncodeMrsX(0xDA20, 2));
+    emit(EncodeStrW(2, 31, 192));
+    emit(EncodeMrsX(0xDA21, 2));
+    emit(EncodeStrW(2, 31, 196));
+  }
+  emit(0x91000000u | (31u << 5) | 18u);  // mov x18, sp
+  if (!uses_fp_or_vector) {
+    // 帧槽 224 保存链式跳转预算：连续链式执行若干块后强制回到 C++ 做
+    // 边界/取消检查与统计，避免长时间脱离调度器。
+    emit(EncodeMovzX(2, 16, 0));
+    emit(EncodeStrX(2, 18, 224));
+  }
   emit(EncodeMovX(30, 0));   // x30 initially holds A64ThreadContext*.
 
   emit(EncodeLdrW(2, 30, kThreadNzcvOffset));
   emit(EncodeLslW(2, 2, 28));
   emit(EncodeMsrX(0xDA10, 2));
-  emit(EncodeLdrW(2, 30, kThreadFpcrOffset));
-  emit(EncodeMsrX(0xDA20, 2));
-  emit(EncodeLdrW(2, 30, kThreadFpsrOffset));
-  emit(EncodeMsrX(0xDA21, 2));
-  for (int reg = 0; reg <= 27; ++reg) {
+  if (uses_fp_or_vector) {
+    emit(EncodeLdrW(2, 30, kThreadFpcrOffset));
+    emit(EncodeMsrX(0xDA20, 2));
+    emit(EncodeLdrW(2, 30, kThreadFpsrOffset));
+    emit(EncodeMsrX(0xDA21, 2));
+  }
+  for (int reg = 0; reg <= 16; reg += 2) {
+    emit(EncodeLdpX(reg, reg + 1, 30, reg * 8));
+  }
+  // Host x18 holds the JIT frame pointer; guest x18 stays in the context and
+  // is never executed inside a compiled block.
+  for (int reg = 19; reg <= 28; ++reg) {
     emit(EncodeLdrX(reg, 30, reg * 8));
   }
   emit(EncodeLdrX(29, 30, 29 * 8));
-  for (int reg = 0; reg < 32; ++reg) {
-    emit(EncodeLdrQ(reg, 30, kThreadVectorOffset + reg * 16));
+  if (uses_fp_or_vector) {
+    for (int reg = 0; reg < 32; ++reg) {
+      emit(EncodeLdrQ(reg, 30, kThreadVectorOffset + reg * 16));
+    }
   }
   emit(EncodeLdrX(30, 30, kThreadSpOffset));
   emit(0x91000000u | (30u << 5) | 31u);  // mov sp, x30
-  emit(EncodeLdrX(30, 28, 104));
+  emit(EncodeLdrX(30, 18, 104));
   emit(EncodeLdrX(30, 30, 30 * 8));
+  // 链式进入入口：x29/x30 已由上一块退出时溢出到帧槽 112/120；链式命中
+  // 直接跳到此处恢复 guest x29/x30 后进入指令体，跳过完整 prologue。
+  const size_t skip_chain_entry_index = code.size();
+  emit(EncodeB(0));
+  const size_t chain_entry_index = code.size();
+  emit(EncodeLdrX(29, 18, 112));
+  emit(EncodeLdrX(30, 18, 120));
+  const size_t guest_body_index = code.size();
+  code[skip_chain_entry_index] = EncodeB(static_cast<int32_t>(
+      (guest_body_index - skip_chain_entry_index) * 4));
 
+  struct ConditionalBranchFixup {
+    size_t branch_index = 0;
+    uint32_t instruction = 0;
+    uint64_t target_pc = 0;
+  };
+  std::vector<ConditionalBranchFixup> conditional_fixups;
   const size_t data_count =
       guest_instructions.size() - (has_terminator ? 1u : 0u);
   for (size_t index = 0; index < data_count; ++index) {
@@ -1046,6 +1341,37 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
         {static_cast<uint32_t>(code.size() * sizeof(uint32_t)), instruction_pc,
          instruction});
     if (IsNativeNoOpInstruction(instruction)) continue;
+    if (is_conditional_branch(instruction)) {
+      const size_t branch_index = code.size();
+      uint64_t target_pc = 0;
+      if ((instruction & 0xFF000010u) == 0x54000000u) {
+        const int64_t delta = SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
+        target_pc =
+            static_cast<uint64_t>(static_cast<int64_t>(instruction_pc) + delta);
+        emit(EncodeBCond(instruction & 0xFu, 0));
+      } else if ((instruction & 0x7E000000u) == 0x34000000u) {
+        const bool not_zero = (instruction & 0x01000000u) != 0;
+        const bool width64 = (instruction & 0x80000000u) != 0;
+        const int rt = static_cast<int>(instruction & 0x1Fu);
+        const int64_t delta =
+            SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
+        target_pc = static_cast<uint64_t>(
+            static_cast<int64_t>(instruction_pc) + delta);
+        emit(EncodeCbz(rt, 0, width64, not_zero));
+      } else {
+        const bool not_zero = (instruction & 0x01000000u) != 0;
+        const unsigned bit = static_cast<unsigned>(
+            ((instruction >> 26) & 0x20u) | ((instruction >> 19) & 0x1Fu));
+        const int rt = static_cast<int>(instruction & 0x1Fu);
+        const int64_t delta =
+            SignExtend((instruction >> 5) & 0x3FFFu, 14) << 2;
+        target_pc = static_cast<uint64_t>(
+            static_cast<int64_t>(instruction_pc) + delta);
+        emit(EncodeTbz(rt, bit, 0, not_zero));
+      }
+      conditional_fixups.push_back({branch_index, instruction, target_pc});
+      continue;
+    }
     const bool system_register =
         IsNativeSystemRegisterInstruction(instruction);
     const bool pc_relative_address =
@@ -1102,7 +1428,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
           emit_mov_wide(rt, constant);
           continue;
         }
-        emit(EncodeLdrX(rt, 28, 104));
+        emit(EncodeLdrX(rt, 18, 104));
         switch (system_id) {
         case 0xDA10:
           emit(EncodeLdrW(rt, rt, kThreadNzcvOffset));
@@ -1127,14 +1453,14 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
           break;
         }
       } else {
-        emit(EncodeStrX(29, 28, 112));
-        emit(EncodeStrX(30, 28, 120));
+        emit(EncodeStrX(29, 18, 112));
+        emit(EncodeStrX(30, 18, 120));
         if (rt == 31) {
           emit_mov_wide(30, 0);
         } else if (rt != 30) {
           emit(EncodeMovX(30, rt));
         }
-        emit(EncodeLdrX(29, 28, 104));
+        emit(EncodeLdrX(29, 18, 104));
         if (system_id == 0xDA10) {
           emit(EncodeLsrW(30, 30, 28));
           emit(EncodeStrW(30, 29, kThreadNzcvOffset));
@@ -1146,8 +1472,8 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
         } else if (system_id == 0xDE82) {
           emit(EncodeStrX(30, 29, kThreadTpidrOffset));
         }
-        emit(EncodeLdrX(30, 28, 120));
-        emit(EncodeLdrX(29, 28, 112));
+        emit(EncodeLdrX(30, 18, 120));
+        emit(EncodeLdrX(29, 18, 112));
       }
       continue;
     }
@@ -1173,13 +1499,13 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
           static_cast<uint64_t>(static_cast<int64_t>(instruction_pc) + offset);
       const unsigned opc = instruction >> 30;
       if ((instruction & 0x04000000u) != 0) {
-        emit(EncodeStrX(29, 28, 112));
+        emit(EncodeStrX(29, 18, 112));
         emit_mov_wide(29, address);
         const uint32_t load = opc == 0 ? 0xBD400000u
                               : opc == 1 ? 0xFD400000u
                                          : 0x3DC00000u;
         emit(load | (29u << 5) | static_cast<uint32_t>(destination));
-        emit(EncodeLdrX(29, 28, 112));
+        emit(EncodeLdrX(29, 18, 112));
       } else {
         emit_mov_wide(destination, address);
         const uint32_t load = opc == 0 ? 0xB9400000u
@@ -1192,12 +1518,12 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     }
     emit(instruction);
   }
-  emit(EncodeStrX(29, 28, 112));
-  emit(EncodeStrX(30, 28, 120));
+  emit(EncodeStrX(29, 18, 112));
+  emit(EncodeStrX(30, 18, 120));
 
   if (!has_terminator) {
     emit_mov_wide(29, guest_pc + guest_instructions.size() * 4);
-    emit(EncodeStrX(29, 28, 200));
+    emit(EncodeStrX(29, 18, 200));
   } else {
     const uint32_t terminator = guest_instructions.back();
     const uint64_t terminator_pc =
@@ -1208,9 +1534,33 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     const uint64_t fallthrough_pc = terminator_pc + 4;
     auto emit_selected_pc = [&](uint64_t target) {
       emit_mov_wide(29, target);
-      emit(EncodeStrX(29, 28, 200));
+      emit(EncodeStrX(29, 18, 200));
+    };
+    auto find_internal_target = [&](uint64_t target_pc,
+                                     uint32_t* out_offset) -> bool {
+      if (target_pc < guest_pc || target_pc >= terminator_pc) return false;
+      if (((target_pc - guest_pc) & 3u) != 0) return false;
+      const size_t index = static_cast<size_t>((target_pc - guest_pc) / 4);
+      if (index >= data_count || index >= instruction_locations.size()) {
+        return false;
+      }
+      *out_offset = instruction_locations[index].code_offset;
+      return true;
     };
     auto emit_two_way_exit = [&](auto encode_branch, uint64_t taken_pc) {
+      uint32_t internal_offset = 0;
+      if (find_internal_target(taken_pc, &internal_offset)) {
+        // 条件回跳到当前块内已生成代码时，直接在 JIT 代码内循环，直到条件
+        // 不再成立才走公共出口写回上下文；避免每次循环迭代都返回 C++。
+        const size_t condition_index = code.size();
+        emit(encode_branch(0));
+        emit_selected_pc(fallthrough_pc);
+        const int32_t delta =
+            static_cast<int32_t>(internal_offset -
+                                 static_cast<uint32_t>(condition_index * 4));
+        code[condition_index] = encode_branch(delta);
+        return;
+      }
       const size_t condition_index = code.size();
       emit(encode_branch(0));
       emit_mov_wide(29, fallthrough_pc);
@@ -1223,7 +1573,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
           static_cast<int32_t>((taken_index - condition_index) * 4));
       code[fallthrough_jump_index] = EncodeB(
           static_cast<int32_t>((merge_index - fallthrough_jump_index) * 4));
-      emit(EncodeStrX(29, 28, 200));
+      emit(EncodeStrX(29, 18, 200));
     };
 
     if (IsNativeRuntimeBoundary(terminator)) {
@@ -1232,7 +1582,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       const bool link = (terminator & 0x80000000u) != 0;
       if (link) {
         emit_mov_wide(30, fallthrough_pc);
-        emit(EncodeStrX(30, 28, 120));
+        emit(EncodeStrX(30, 18, 120));
       }
       const int64_t delta = SignExtend(terminator & 0x03FFFFFFu, 26) << 2;
       emit_selected_pc(
@@ -1280,49 +1630,181 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       }
       if (link) {
         emit_mov_wide(30, fallthrough_pc);
-        emit(EncodeStrX(30, 28, 120));
+        emit(EncodeStrX(30, 18, 120));
       }
-      emit(EncodeStrX(29, 28, 200));
+      emit(EncodeStrX(29, 18, 200));
     }
   }
 
+  // 条件分支目标在块内时直接修正为宿主机 PC 相对分支；块外目标走块尾
+  // 退出桩（只写目标 guest PC 然后跳公共尾声），避免一次 C++ 往返。
+  if (!conditional_fixups.empty()) {
+    std::unordered_map<uint64_t, size_t> exit_stub_offsets;
+    std::vector<size_t> stub_epilogue_patches;
+    // 主指令流/终结指令写回 PC 后原本直接顺序落入公共尾声；退出桩插在
+    // 两者之间，因此这里先放一条跳过退出桩的无条件分支。
+    const size_t skip_stubs_jump = code.size();
+    emit(EncodeB(0));
+    auto patch_branch = [&](const ConditionalBranchFixup& fixup,
+                            int32_t offset) {
+      const uint32_t instruction = fixup.instruction;
+      if ((instruction & 0xFF000010u) == 0x54000000u) {
+        code[fixup.branch_index] = EncodeBCond(instruction & 0xFu, offset);
+      } else if ((instruction & 0x7E000000u) == 0x34000000u) {
+        const bool not_zero = (instruction & 0x01000000u) != 0;
+        const bool width64 = (instruction & 0x80000000u) != 0;
+        code[fixup.branch_index] = EncodeCbz(
+            static_cast<int>(instruction & 0x1Fu), offset, width64, not_zero);
+      } else {
+        const bool not_zero = (instruction & 0x01000000u) != 0;
+        const unsigned bit = static_cast<unsigned>(
+            ((instruction >> 26) & 0x20u) | ((instruction >> 19) & 0x1Fu));
+        code[fixup.branch_index] = EncodeTbz(
+            static_cast<int>(instruction & 0x1Fu), bit, offset, not_zero);
+      }
+    };
+    for (const ConditionalBranchFixup& fixup : conditional_fixups) {
+      bool internal = false;
+      size_t target_code_offset = 0;
+      if (fixup.target_pc >= guest_pc) {
+        const uint64_t delta = fixup.target_pc - guest_pc;
+        if ((delta & 3u) == 0) {
+          const size_t target_index = static_cast<size_t>(delta / 4);
+          if (target_index < data_count &&
+              instruction_locations[target_index].guest_pc == fixup.target_pc) {
+            target_code_offset =
+                instruction_locations[target_index].code_offset;
+            internal = true;
+          }
+        }
+      }
+      if (internal) {
+        const int64_t byte_delta =
+            static_cast<int64_t>(target_code_offset) -
+            static_cast<int64_t>(fixup.branch_index * 4);
+        patch_branch(fixup, static_cast<int32_t>(byte_delta));
+      } else {
+        auto found = exit_stub_offsets.find(fixup.target_pc);
+        size_t stub_index = 0;
+        if (found == exit_stub_offsets.end()) {
+          stub_index = code.size();
+          // 分支可能从主指令流中段直接跳到退出桩，尚未执行块尾的 x29/x30
+          // 溢出；桩内先用 x29 写目标 PC 前必须保存这两个 guest 寄存器。
+          emit(EncodeStrX(29, 18, 112));
+          emit(EncodeStrX(30, 18, 120));
+          emit_mov_wide(29, fixup.target_pc);
+          emit(EncodeStrX(29, 18, 200));
+          const size_t jump_index = code.size();
+          emit(EncodeB(0));
+          stub_epilogue_patches.push_back(jump_index);
+          exit_stub_offsets.emplace(fixup.target_pc, stub_index);
+        } else {
+          stub_index = found->second;
+        }
+        const int64_t byte_delta =
+            static_cast<int64_t>(stub_index * 4) -
+            static_cast<int64_t>(fixup.branch_index * 4);
+        patch_branch(fixup, static_cast<int32_t>(byte_delta));
+      }
+    }
+    const size_t epilogue_index = code.size();
+    code[skip_stubs_jump] = EncodeB(static_cast<int32_t>(
+        (epilogue_index - skip_stubs_jump) * 4));
+    for (const size_t jump_index : stub_epilogue_patches) {
+      code[jump_index] = EncodeB(static_cast<int32_t>(
+          (epilogue_index - jump_index) * 4));
+    }
+  }
+
+  if (!uses_fp_or_vector) {
+    // 整数块公共链式出口：按目标 guest PC 查直接映射块缓存，命中则更新
+    // 当前块元数据（供故障 PC 解析）后直接进入目标块指令体，省掉一轮
+    // C++ 分派和整组寄存器 prologue/epilogue；预算耗尽或未命中则落入
+    // 下面的公共 epilogue 返回 C++。全程不写标志位以保留 guest NZCV。
+    const size_t chain_check_index = code.size();
+    emit(EncodeLdrX(29, 18, 224));
+    emit(EncodeSubXImm(29, 29, 1));
+    emit(EncodeStrX(29, 18, 224));
+    const size_t budget_cbz_index = code.size();
+    emit(EncodeCbz(29, 0, true, false));
+    emit(EncodeLdrX(29, 18, 200));
+    emit(EncodeStrX(29, 18, 208));
+    emit(EncodeLsrX(30, 29, 8));
+    emit(EncodeEorX(30, 30, 29));
+    emit(EncodeLslX(30, 30, 56));
+    emit(EncodeLsrX(30, 30, 56));
+    emit_mov_wide(29, reinterpret_cast<uint64_t>(&chain_cache_[0]));
+    emit(EncodeAddXShifted(29, 29, 30, 5));
+    emit(EncodeStrX(29, 18, 216));
+    emit(EncodeLdrX(30, 29, 0));
+    emit(EncodeLdrX(29, 18, 208));
+    emit(EncodeEorX(30, 30, 29));
+    const size_t key_cbnz_index = code.size();
+    emit(EncodeCbz(30, 0, true, true));
+    emit(EncodeLdrX(29, 18, 216));
+    emit(EncodeLdrX(30, 29, 8));
+    emit(EncodeLdrX(29, 18, 104));
+    emit(EncodeStrX(30, 29, kThreadActiveMetaOffset));
+    emit(EncodeLdrX(29, 18, 216));
+    emit(EncodeLdrX(30, 29, 16));
+    emit(0xD61F03C0u);  // br x30
+    const size_t epilogue_index = code.size();
+    code[budget_cbz_index] = EncodeCbz(
+        29, static_cast<int32_t>((epilogue_index - budget_cbz_index) * 4), true,
+        false);
+    code[key_cbnz_index] = EncodeCbz(
+        30, static_cast<int32_t>((epilogue_index - key_cbnz_index) * 4), true,
+        true);
+    (void)chain_check_index;
+  }
   const size_t guest_code_start =
       instruction_locations.empty()
           ? code.size() * sizeof(uint32_t)
           : instruction_locations.front().code_offset;
   const size_t guest_code_end = code.size() * sizeof(uint32_t);
-  emit(EncodeLdrX(30, 28, 104));  // context
+  emit(EncodeLdrX(30, 18, 104));  // context
   emit(0x91000000u | (31u << 5) | 29u);  // mov x29, sp
   emit(EncodeStrX(29, 30, kThreadSpOffset));
-  for (int reg = 0; reg <= 27; ++reg) {
+  for (int reg = 0; reg <= 16; reg += 2) {
+    emit(EncodeStpX(reg, reg + 1, 30, reg * 8));
+  }
+  for (int reg = 19; reg <= 28; ++reg) {
     emit(EncodeStrX(reg, 30, reg * 8));
   }
-  emit(EncodeLdrX(29, 28, 112));
+  emit(EncodeLdrX(29, 18, 112));
   emit(EncodeStrX(29, 30, 29 * 8));
-  emit(EncodeLdrX(29, 28, 120));
+  emit(EncodeLdrX(29, 18, 120));
   emit(EncodeStrX(29, 30, 30 * 8));
-  for (int reg = 0; reg < 32; ++reg) {
-    emit(EncodeStrQ(reg, 30, kThreadVectorOffset + reg * 16));
+  if (uses_fp_or_vector) {
+    for (int reg = 0; reg < 32; ++reg) {
+      emit(EncodeStrQ(reg, 30, kThreadVectorOffset + reg * 16));
+    }
   }
   emit(EncodeMrsX(0xDA10, 29));
   emit(EncodeLsrW(29, 29, 28));
   emit(EncodeStrW(29, 30, kThreadNzcvOffset));
-  emit(EncodeMrsX(0xDA20, 29));
-  emit(EncodeStrW(29, 30, kThreadFpcrOffset));
-  emit(EncodeMrsX(0xDA21, 29));
-  emit(EncodeStrW(29, 30, kThreadFpsrOffset));
-  emit(EncodeLdrX(29, 28, 200));
+  if (uses_fp_or_vector) {
+    emit(EncodeMrsX(0xDA20, 29));
+    emit(EncodeStrW(29, 30, kThreadFpcrOffset));
+    emit(EncodeMrsX(0xDA21, 29));
+    emit(EncodeStrW(29, 30, kThreadFpsrOffset));
+  }
+  emit(EncodeLdrX(29, 18, 200));
   emit(EncodeStrX(29, 30, kThreadPcOffset));
 
-  emit(EncodeLdrW(2, 28, 192));
-  emit(EncodeMsrX(0xDA20, 2));
-  emit(EncodeLdrW(2, 28, 196));
-  emit(EncodeMsrX(0xDA21, 2));
-  emit(0x91000000u | (28u << 5) | 31u);  // mov sp, x28
-  emit(EncodeLdpQ(14, 15, 31, 176));
-  emit(EncodeLdpQ(12, 13, 31, 160));
-  emit(EncodeLdpQ(10, 11, 31, 144));
-  emit(EncodeLdpQ(8, 9, 31, 128));
+  if (uses_fp_or_vector) {
+    emit(EncodeLdrW(2, 18, 192));
+    emit(EncodeMsrX(0xDA20, 2));
+    emit(EncodeLdrW(2, 18, 196));
+    emit(EncodeMsrX(0xDA21, 2));
+  }
+  emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
+  if (uses_fp_or_vector) {
+    emit(EncodeLdpQ(14, 15, 31, 176));
+    emit(EncodeLdpQ(12, 13, 31, 160));
+    emit(EncodeLdpQ(10, 11, 31, 144));
+    emit(EncodeLdpQ(8, 9, 31, 128));
+  }
   emit(EncodeLdpX(28, 29, 31, 80));
   emit(EncodeLdpX(26, 27, 31, 64));
   emit(EncodeLdpX(24, 25, 31, 48));
@@ -1333,29 +1815,42 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   emit(0x91000000u | (256u << 10) | (31u << 5) | 31u);  // add sp, sp, #256
   emit(0xD65F03C0u);                                     // ret
 
-  const size_t page_size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
   const size_t code_size = code.size() * sizeof(uint32_t);
-  const size_t mapped_size =
-      ((code_size + page_size - 1) / page_size) * page_size;
-  void* mapped = ::mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (mapped == MAP_FAILED) {
-    if (error != nullptr) *error = "nativevm: JIT code mmap failed";
+  uint8_t* code_ptr = nullptr;
+  uint8_t* code_rw_ptr = nullptr;
+  size_t mapped_size = 0;
+  bool dual_mapped = false;
+  if (!AllocateNativeCode(code_size, &code_ptr, &code_rw_ptr, &mapped_size,
+                          &dual_mapped, error)) {
     return false;
   }
-  std::memcpy(mapped, code.data(), code_size);
-  __builtin___clear_cache(reinterpret_cast<char*>(mapped),
-                          reinterpret_cast<char*>(mapped) + code_size);
-  if (::mprotect(mapped, mapped_size, PROT_READ | PROT_EXEC) != 0) {
-    ::munmap(mapped, mapped_size);
+  std::memcpy(code_rw_ptr, code.data(), code_size);
+  __builtin___clear_cache(reinterpret_cast<char*>(code_rw_ptr),
+                          reinterpret_cast<char*>(code_rw_ptr) + code_size);
+  if (!dual_mapped &&
+      ::mprotect(code_ptr, mapped_size, PROT_READ | PROT_EXEC) != 0) {
+    ::munmap(code_ptr, mapped_size);
     if (error != nullptr) *error = "nativevm: JIT code mprotect failed";
     return false;
   }
+  auto invalidate_chain_cache = [&](const A64JitBlockMeta* meta) {
+    for (ChainCacheEntry& entry : chain_cache_) {
+      if (entry.meta == meta) {
+        entry.key = 0;
+        entry.meta = nullptr;
+        entry.entry = 0;
+      }
+    }
+  };
   auto existing = native_blocks_.find(guest_pc);
   if (existing != native_blocks_.end() && existing->second.code != nullptr) {
-    ::munmap(existing->second.code, existing->second.code_size);
+    invalidate_chain_cache(&existing->second.meta);
+    if (!existing->second.dual_mapped) {
+      ::munmap(existing->second.code, existing->second.code_size);
+    }
     A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
     native_blocks_.erase(existing);
+    ++native_block_table_epoch_;
     std::erase(native_block_order_, guest_pc);
   }
   while (native_blocks_.size() >= kNativeBlockLimit &&
@@ -1364,16 +1859,23 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     native_block_order_.pop_front();
     auto evicted = native_blocks_.find(oldest);
     if (evicted == native_blocks_.end()) continue;
+    invalidate_chain_cache(&evicted->second.meta);
     if (evicted->second.code != nullptr) {
-      ::munmap(evicted->second.code, evicted->second.code_size);
+      if (!evicted->second.dual_mapped) {
+        ::munmap(evicted->second.code, evicted->second.code_size);
+      }
       A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
     }
     native_blocks_.erase(evicted);
+    ++native_block_table_epoch_;
   }
   NativeBlock block;
-  block.code = static_cast<uint8_t*>(mapped);
+  block.code = code_ptr;
+  block.code_rw = code_rw_ptr;
   block.code_size = mapped_size;
+  block.dual_mapped = dual_mapped;
   block.code_epoch = address_space_.CodeEpoch();
+  block.uses_fp_or_vector = uses_fp_or_vector;
   block.instruction_count = guest_instructions.size();
   block.native_instruction_count =
       guest_instructions.size() - (runtime_boundary ? 1u : 0u);
@@ -1384,7 +1886,26 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     location.code_offset -= static_cast<uint32_t>(guest_code_start);
   }
   block.instructions = std::move(instruction_locations);
-  native_blocks_.insert_or_assign(guest_pc, std::move(block));
+  block.chain_entry_offset = chain_entry_index * sizeof(uint32_t);
+  block.meta.code_begin =
+      reinterpret_cast<uintptr_t>(code_ptr + block.guest_code_offset);
+  block.meta.code_end = block.meta.code_begin + block.guest_code_size;
+  block.meta.instructions = block.instructions.data();
+  block.meta.instruction_count = block.instructions.size();
+  block.meta.block_pc = guest_pc;
+  auto inserted = native_blocks_.insert_or_assign(guest_pc, std::move(block));
+  if (!inserted.first->second.uses_fp_or_vector) {
+    const uint64_t key = guest_pc;
+    const size_t index =
+        static_cast<size_t>((key ^ (key >> 8))) & (kChainCacheSize - 1);
+    ChainCacheEntry& slot = chain_cache_[index];
+    slot.key = key;
+    slot.meta = &inserted.first->second.meta;
+    slot.entry = reinterpret_cast<uintptr_t>(
+        inserted.first->second.code +
+        inserted.first->second.chain_entry_offset);
+  }
+  ++native_block_table_epoch_;
   native_block_order_.push_back(guest_pc);
   A64JitBlockCountStorage().fetch_add(1, std::memory_order_relaxed);
   return true;
@@ -1403,7 +1924,8 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   // Boundary callbacks may dispatch Guest signals and re-enter Call(), which can
   // purge/rebuild this CPU's code cache. Complete them before taking any block
   // iterator or raw code pointer.
-  if (boundary_check_ && !boundary_check_(*this, error)) {
+  if (boundary_check_ &&
+      !boundary_check_(boundary_check_ctx_, *this, error)) {
     return BlockRunResult::kNotApplicable;
   }
   if (PollCancellation()) return BlockRunResult::kNotApplicable;
@@ -1412,24 +1934,53 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     PurgeNativeBlocks();
     native_code_epoch_ = code_epoch;
   }
-  uint32_t entry_instruction = 0;
-  if (address_space_.ReadU32(guest_pc, &entry_instruction) &&
-      IsNativeRuntimeBoundary(entry_instruction)) {
-    A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
-    return BlockRunResult::kRuntimeBoundary;
-  }
-  auto found = native_blocks_.find(guest_pc);
-  if (found == native_blocks_.end() ||
-      found->second.code_epoch != address_space_.CodeEpoch()) {
-    if (!CompileNativeBlock(guest_pc, 32, error)) {
-      return BlockRunResult::kNotApplicable;
+  auto& cache_slot =
+      native_block_cache_[(guest_pc >> 2) & (kNativeBlockCacheSize - 1)];
+  NativeBlock* block = nullptr;
+  if (cache_slot.epoch == native_block_table_epoch_ &&
+      cache_slot.pc == guest_pc && cache_slot.block != nullptr &&
+      cache_slot.block->code_epoch == code_epoch) {
+    block = cache_slot.block;
+  } else {
+    auto found = native_blocks_.find(guest_pc);
+    if (found == native_blocks_.end() ||
+        found->second.code_epoch != code_epoch) {
+      // 命中已编译块时不需要再读 guest 指令判定边界；仅在未命中/失效时
+      // 检查入口是否为 runtime boundary（boundary 指令永远不会被编译成块）。
+      uint32_t entry_instruction = 0;
+      if (!address_space_.ReadU32(guest_pc, &entry_instruction)) {
+        return BlockRunResult::kNotApplicable;
+      }
+      if (IsNativeRuntimeBoundary(entry_instruction)) {
+        A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
+        return BlockRunResult::kRuntimeBoundary;
+      }
+      // 入口指令本身不被 JIT 支持时直接回退，避免每次执行都进入
+      // CompileNativeBlock 生成错误串并失败；由解码块缓存批量执行。
+      if (!IsNativeCompilableInstruction(entry_instruction)) {
+        A64JitFallbackStorage().fetch_add(1, std::memory_order_relaxed);
+        RecordUnsupportedInstruction(entry_instruction);
+        A64JitUnsupportedPcStorage().store(guest_pc,
+                                           std::memory_order_relaxed);
+        A64JitUnsupportedInstructionStorage().store(
+            entry_instruction, std::memory_order_relaxed);
+        return BlockRunResult::kNotApplicable;
+      }
+      if (!CompileNativeBlock(guest_pc, 64, error)) {
+        return BlockRunResult::kNotApplicable;
+      }
+      found = native_blocks_.find(guest_pc);
+      if (found == native_blocks_.end()) {
+        return BlockRunResult::kNotApplicable;
+      }
     }
-    found = native_blocks_.find(guest_pc);
-    if (found == native_blocks_.end()) return BlockRunResult::kNotApplicable;
+    block = &found->second;
+    cache_slot.epoch = native_block_table_epoch_;
+    cache_slot.pc = guest_pc;
+    cache_slot.block = block;
   }
   if ((context_.fpcr & 0x1F00u) != 0) {
-    for (const NativeInstructionLocation& location :
-         found->second.instructions) {
+    for (const NativeInstructionLocation& location : block->instructions) {
       if (IsNativeTrappingVectorFpInstruction(location.instruction) ||
           IsNativeScalarFpInstruction(location.instruction)) {
         A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
@@ -1437,17 +1988,17 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       }
     }
   }
-  auto entry = reinterpret_cast<void (*)(A64ThreadContext*)>(found->second.code);
+  auto entry = reinterpret_cast<void (*)(A64ThreadContext*)>(block->code);
   EnsureJitFaultHandlers();
   JitFaultScope fault_scope;
   fault_scope.previous = current_jit_fault_scope;
   fault_scope.cpu = this;
   fault_scope.code_begin =
-      reinterpret_cast<uintptr_t>(found->second.code) +
-      found->second.guest_code_offset;
-  fault_scope.code_end = fault_scope.code_begin + found->second.guest_code_size;
-  fault_scope.instructions = found->second.instructions.data();
-  fault_scope.instruction_count = found->second.instructions.size();
+      reinterpret_cast<uintptr_t>(block->code) +
+      block->guest_code_offset;
+  fault_scope.code_end = fault_scope.code_begin + block->guest_code_size;
+  fault_scope.instructions = block->instructions.data();
+  fault_scope.instruction_count = block->instructions.size();
   fault_scope.block_pc = guest_pc;
   current_jit_fault_scope = &fault_scope;
   // The generated epilogue restores the host FPCR/FPSR on normal returns, but
@@ -1456,17 +2007,24 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   // the host thread.
   uint64_t host_fpcr = 0;
   uint64_t host_fpsr = 0;
-  asm volatile("mrs %0, fpcr" : "=r"(host_fpcr) : : "memory");
-  asm volatile("mrs %0, fpsr" : "=r"(host_fpsr) : : "memory");
-  const int recovered = sigsetjmp(fault_scope.jump, 1);
+  if (block->uses_fp_or_vector) {
+    asm volatile("mrs %0, fpcr" : "=r"(host_fpcr) : : "memory");
+    asm volatile("mrs %0, fpsr" : "=r"(host_fpsr) : : "memory");
+  }
+  const A64JitBlockMeta* previous_active_meta = context_.active_jit_meta;
+  context_.active_jit_meta = &block->meta;
+  const int recovered = sigsetjmp(fault_scope.jump, 0);
   if (recovered == 0) {
+    // 正常返回时生成代码 epilogue 已恢复 host FPCR/FPSR，无需再次 msr。
     entry(&context_);
+    context_.active_jit_meta = previous_active_meta;
     current_jit_fault_scope = fault_scope.previous;
-    asm volatile("msr fpcr, %0" : : "r"(host_fpcr) : "memory");
-    asm volatile("msr fpsr, %0" : : "r"(host_fpsr) : "memory");
   } else {
-    asm volatile("msr fpcr, %0" : : "r"(host_fpcr) : "memory");
-    asm volatile("msr fpsr, %0" : : "r"(host_fpsr) : "memory");
+    context_.active_jit_meta = previous_active_meta;
+    if (block->uses_fp_or_vector) {
+      asm volatile("msr fpcr, %0" : : "r"(host_fpcr) : "memory");
+      asm volatile("msr fpsr, %0" : : "r"(host_fpsr) : "memory");
+    }
     current_jit_fault_scope = fault_scope.previous;
     fault_kind_ = fault_scope.fault_kind;
     fault_address_ = fault_scope.fault_address;
@@ -1494,11 +2052,10 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     }
     return BlockRunResult::kFailed;
   }
-  *executed = found->second.native_instruction_count;
-  A64JitExecutionStorage().fetch_add(1, std::memory_order_relaxed);
-  A64JitInstructionStorage().fetch_add(found->second.native_instruction_count,
-                                       std::memory_order_relaxed);
-  if (found->second.runtime_boundary) {
+  *executed = block->native_instruction_count;
+  ++pending_jit_execs_;
+  pending_jit_insns_ += block->native_instruction_count;
+  if (block->runtime_boundary) {
     A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
     return BlockRunResult::kRuntimeBoundary;
   }

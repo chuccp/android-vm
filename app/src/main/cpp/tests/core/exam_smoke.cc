@@ -6,7 +6,7 @@
 // 异常类:消息）+ 抛出瞬间 guest 栈快照（VMState::last_throw_backtrace），
 // 结构化缺口报告（每条：guest 类.方法/字段、调用方、缺口类型、建议修法）。
 // 断言底线：至少进入 application.attachBaseContext（壳链）。
-// 报告输出 stdout + tests/out/zhihu_exam_report.txt。
+// 报告输出 stdout + tests/out/exam_report.txt。
 // 不识别壳、不写壳特判；失败归因只有两类：语义缺口 / 宿主特权边界。
 #include <dlfcn.h>
 #include <cctype>
@@ -466,13 +466,13 @@ void RunFaceProbes(VMState& state, ClassLinker& linker, std::vector<Probe>* out)
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::printf("== zhihu exam smoke (M3 语义保真验证) ==\n");
+  std::printf("== exam smoke (M3 语义保真验证) ==\n");
 
   const std::string runtime_dex =
       argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
-  const std::string target_apk = argc > 2 ? argv[2] : "/tmp/target-apks/zhihu.apk";
+  const std::string target_apk = argc > 2 ? argv[2] : "/tmp/target-apks/app.apk";
   const std::string report_path =
-      argc > 3 ? argv[3] : "tests/out/zhihu_exam_report.txt";
+      argc > 3 ? argv[3] : "tests/out/exam_report.txt";
   g_native_lib_dir = argc > 4 ? argv[4] : "";
   dexvm::runtime::SetLibraryLoader(ExamLibraryLoader);
 
@@ -542,7 +542,7 @@ int main(int argc, char** argv) {
   std::printf("manifest: pkg=%s application=%s launcher=%s providers=%zu\n",
               mi.package_name.c_str(), cfg.application_class.c_str(),
               cfg.activity_class.c_str(), cfg.providers.size());
-  bool identity_ok = cfg.application_class == "com.zhihu.android.app.ZhihuApplication";
+  bool identity_ok = !cfg.package_name.empty() && !cfg.application_class.empty();
   std::printf("%s: manifest application identity (%s)\n", identity_ok ? "PASS" : "FAIL",
               cfg.application_class.c_str());
 
@@ -603,7 +603,7 @@ int main(int argc, char** argv) {
 
   // ---- 结构化缺口报告 ----
   auto render = [&](FILE* out) {
-    std::fprintf(out, "== zhihu exam report (M3 语义保真验证) ==\n");
+    std::fprintf(out, "== exam report (M3 语义保真验证) ==\n");
     std::fprintf(out, "target: %s\n", target_apk.c_str());
     std::fprintf(out, "boot: %s (builtin classes after boot: %zu)\n", runtime_dex.c_str(),
                  linker.all_classes().size());

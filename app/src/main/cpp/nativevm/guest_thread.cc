@@ -60,13 +60,7 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
   tls_.block = tls_block;
   tls_.pthread_identity = pthread_identity;
   tls_.errno_address = errno_address;
-  cpu_->SetCancellationCheck([this] {
-    GuestExecutionCancellationCheck external =
-        g_guest_execution_cancellation_check.load(std::memory_order_acquire);
-    return (external != nullptr && external()) ||
-           (cancellation_enabled() && cancellation_requested() &&
-            asynchronous_cancellation());
-  });
+  cpu_->SetCancellationCheck(&GuestThread::CancellationCheckThunk, this);
   cpu_->SetSyscallHandler(std::move(syscall_handler));
 
   int wake_pipe[2] = {-1, -1};
@@ -79,6 +73,15 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
     cancellation_wake_read_fd_ = wake_pipe[0];
     cancellation_wake_write_fd_ = wake_pipe[1];
   }
+}
+
+bool GuestThread::CancellationCheckThunk(void* ctx) {
+  auto* self = static_cast<GuestThread*>(ctx);
+  GuestExecutionCancellationCheck external =
+      g_guest_execution_cancellation_check.load(std::memory_order_acquire);
+  return (external != nullptr && external()) ||
+         (self->cancellation_enabled() && self->cancellation_requested() &&
+          self->asynchronous_cancellation());
 }
 
 GuestThread::~GuestThread() {
@@ -234,7 +237,7 @@ GuestThread *GuestThreadManager::CreateThread(
   raw->SetJniEnv(reinterpret_cast<uint64_t>(jni_env));
   raw->SetJniAttached(main);
   raw->SetName(main ? "main" : "guest-" + std::to_string(tid));
-  raw->cpu().SetBoundaryCheck(boundary_check_);
+  raw->cpu().SetBoundaryCheck(boundary_check_, boundary_check_ctx_);
   raw->cpu().SetFaultHandler(fault_handler_);
   if (!InitializeThreadTls(raw, error))
     return nullptr;
@@ -301,11 +304,13 @@ const GuestThread *GuestThreadManager::Current() const {
   return g_current_thread;
 }
 
-void GuestThreadManager::SetBoundaryCheck(A64Cpu::BoundaryCheck check) {
+void GuestThreadManager::SetBoundaryCheck(A64Cpu::BoundaryCheck check,
+                                          void* ctx) {
   std::lock_guard<std::mutex> lock(mutex_);
-  boundary_check_ = std::move(check);
+  boundary_check_ = check;
+  boundary_check_ctx_ = ctx;
   for (const auto &entry : threads_) {
-    entry.second->cpu().SetBoundaryCheck(boundary_check_);
+    entry.second->cpu().SetBoundaryCheck(boundary_check_, boundary_check_ctx_);
   }
 }
 

@@ -19,6 +19,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -59,9 +60,9 @@ bool IsPlatformLibraryName(const std::string &path) {
 
 }  // namespace
 
-// ---- 调用期诊断（TEMP DIAG；默认构建空实现）----
-// 只对加固 native（com/bangcle/andjni）开启，避免 PAG/MMKV 等高频 native 把
-// 预算耗尽；budget 上限兜底 logcat 体量。
+// ---- 通用 native 调用期诊断（默认构建空实现）----
+// 仅由 DEXVM_CALL_DIAGNOSTICS 编译开关控制，对所有 guest native 一视同仁，
+// 不按包名/类名筛选；预算上限兜底 logcat 体量。
 #if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
 namespace {
 thread_local int g_native_diag_depth = 0;
@@ -75,7 +76,6 @@ bool NativeDiagBegin(runtime::VMethod* m) {
     g_native_any_stack.push_back(m->declaring->descriptor + "." + m->name);
   }
   if (m == nullptr || m->declaring == nullptr) return false;
-  if (m->declaring->descriptor.rfind("Lcom/bangcle/andjni/", 0) != 0) return false;
   ++g_native_diag_depth;
   if (g_native_diag_depth == 1) {
     g_native_diag_owner = m->declaring->descriptor + "." + m->name;
@@ -499,7 +499,7 @@ std::string MangleForJni(const std::string& s) {
   return out;
 }
 
-// "Lcom/bangcle/CryptoTool;" -> "com_bangcle_CryptoTool"
+// "Lcom/example/Foo;" -> "com_example_Foo"
 std::string JniClassName(const std::string& descriptor) {
   std::string s = descriptor;
   if (!s.empty() && s.front() == 'L') s.erase(s.begin());
@@ -562,27 +562,6 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
       env->vmstate->ThrowNew("Ljava/lang/NoSuchMethodError;", "null methodID");
     }
     return false;
-  }
-  // PAG（libpag）原生面暂时不执行：其渲染依赖真实 Surface/GL（Surface 桥
-  // 未落地前传空面会在 libpag 内部 mutex 踩垃圾指针 SIGSEGV，08:42 实证）。
-  // 但直接抛 UnsatisfiedLinkError 会让 PAGFile.<clinit>/PAGFile.LoadFromAssets
-  // 打断 RecyclerView/Fragment 的整条 measure（基础框架 UI 永远不收敛）。
-  // 因此改为零值兼容桩：返回默认 0/null/false，PAGView/PAGPlayer 能构造、
-  // PAGFile.LoadFromAssets 得到空文件（动画不播）；宿主 Surface/GL 桥落地后
-  // 用真实桥替换本桩。
-  if (m->declaring != nullptr &&
-      m->declaring->descriptor.rfind("Lorg/libpag/", 0) == 0) {
-    static std::atomic<int> pag_stub_logs{0};
-#if defined(__ANDROID__)
-    if (pag_stub_logs.fetch_add(1) < 30) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmJni",
-                          "PAG stub -> %s.%s", m->declaring->descriptor.c_str(),
-                          m->name.c_str());
-    }
-#else
-    pag_stub_logs.fetch_add(1);
-#endif
-    return true;
   }
   if (m->jni_native_fn == nullptr && m->guest_native_pc == 0 &&
       env->vm != nullptr) {
@@ -999,8 +978,10 @@ bool NativeManager::LoadGuestNativeLibrary(
     guest_virtual_path =
         "/data/app/" + guest_process_package_ + "/lib/arm64/" + basename;
   }
+  const auto load_started = std::chrono::steady_clock::now();
   nativevm::NativeLoadResult loaded =
       guest_runtime_->Load(image, guest_virtual_path);
+  const auto load_finished = std::chrono::steady_clock::now();
   if (!loaded.ok) {
     *error_msg = loaded.error;
     return false;
@@ -1018,8 +999,30 @@ bool NativeManager::LoadGuestNativeLibrary(
 
   VObject* old_override = env->class_loader;
   env->class_loader = class_loader;
+  const auto onload_started = std::chrono::steady_clock::now();
   nativevm::NativeCallResult on_load = guest_runtime_->CallJniOnLoad();
+  const auto onload_finished = std::chrono::steady_clock::now();
   env->class_loader = old_override;
+#if defined(__ANDROID__)
+  {
+    using std::chrono::duration_cast;
+    using std::chrono::milliseconds;
+    const auto load_ms =
+        duration_cast<milliseconds>(load_finished - load_started).count();
+    const auto onload_ms =
+        duration_cast<milliseconds>(onload_finished - onload_started).count();
+    const auto total_ms =
+        duration_cast<milliseconds>(onload_finished - load_started).count();
+    __android_log_print(ANDROID_LOG_INFO, "DexVmLoad",
+                        "%s load_map=%lldms jni_onload=%lldms steps=%llu ok=%d",
+                        guest_virtual_path.c_str(),
+                        static_cast<long long>(load_ms),
+                        static_cast<long long>(onload_ms),
+                        static_cast<unsigned long long>(on_load.steps),
+                        on_load.ok ? 1 : 0);
+    (void)total_ms;
+  }
+#endif
   if (!on_load.ok) {
     *error_msg = "nativevm JNI_OnLoad failed: " + on_load.error;
     library->on_load_called = true;
@@ -1052,23 +1055,59 @@ bool NativeManager::InvokeGuestNative(
     if (error != nullptr) *error = "nativevm: guest backend unavailable";
     return false;
   }
-  std::vector<uint64_t> abi_args;
-  abi_args.push_back(guest_runtime_->guest_jni_env());
-  ObjHeader* receiver = self;
-  if (method->IsStatic()) {
-    receiver = reinterpret_cast<ObjHeader*>(method->declaring);
+  // 高频 native 调用避免每次堆分配参数数组：绝大多数 JNI 方法 <= 14 个参数，
+  // 栈上缓冲；只有超长签名才回落 vector。
+  // @CriticalNative 等价 ABI：guest 函数符号不接收 JNIEnv*/jclass，也没有
+  // 对象句柄参数/返回值（Android 约定 static + 仅原始类型）。直接按原始寄存器
+  // 参数调用，跳过 EncodeJObject/DecodeJObject/local ref 分配。
+  const bool critical_native = (method->access_flags & kAccCriticalNative) != 0;
+  uint64_t stack_abi_args[16];
+  std::vector<uint64_t> heap_abi_args;
+  const size_t total_args = critical_native ? arg_count : arg_count + 2;
+  uint64_t* abi_args = stack_abi_args;
+  if (total_args > sizeof(stack_abi_args) / sizeof(stack_abi_args[0])) {
+    heap_abi_args.resize(total_args);
+    abi_args = heap_abi_args.data();
   }
-  abi_args.push_back(reinterpret_cast<uint64_t>(EncodeJObject(env, receiver)));
-  for (size_t index = 0; index < arg_count; ++index) {
-    std::string type = index < method->param_types.size()
-                           ? method->param_types[index]
-                           : std::string();
-    if (!type.empty() && (type[0] == 'L' || type[0] == '[') &&
-        args[index].ref != nullptr) {
-      abi_args.push_back(reinterpret_cast<uint64_t>(
-          EncodeJObject(env, args[index].ref)));
-    } else {
-      abi_args.push_back(args[index].l);
+  size_t abi_count = 0;
+  if (critical_native) {
+    if (!method->IsStatic()) {
+      if (error != nullptr) *error = "nativevm: @CriticalNative method must be static";
+      return false;
+    }
+    if (arg_count != method->param_types.size()) {
+      if (error != nullptr) *error = "nativevm: @CriticalNative argument count mismatch";
+      return false;
+    }
+    for (size_t index = 0; index < arg_count; ++index) {
+      const std::string_view type = method->param_types[index];
+      if (!type.empty() && (type[0] == 'L' || type[0] == '[')) {
+        if (error != nullptr) {
+          *error = "nativevm: @CriticalNative does not accept object arguments";
+        }
+        return false;
+      }
+      abi_args[abi_count++] = args[index].l;
+    }
+  } else {
+    abi_args[abi_count++] = guest_runtime_->guest_jni_env();
+    ObjHeader* receiver = self;
+    if (method->IsStatic()) {
+      receiver = reinterpret_cast<ObjHeader*>(method->declaring);
+    }
+    abi_args[abi_count++] = reinterpret_cast<uint64_t>(EncodeJObject(env, receiver));
+    for (size_t index = 0; index < arg_count; ++index) {
+      // 只读签名首字符，避免每个参数复制一次 std::string（高频 native 调用）。
+      const std::string_view type =
+          index < method->param_types.size() ? method->param_types[index]
+                                             : std::string_view();
+      if (!type.empty() && (type[0] == 'L' || type[0] == '[') &&
+          args[index].ref != nullptr) {
+        abi_args[abi_count++] = reinterpret_cast<uint64_t>(
+            EncodeJObject(env, args[index].ref));
+      } else {
+        abi_args[abi_count++] = args[index].l;
+      }
     }
   }
 #if defined(__ANDROID__)
@@ -1076,7 +1115,7 @@ bool NativeManager::InvokeGuestNative(
 #endif
   const bool diag_entered = NativeDiagBegin(method);
   nativevm::NativeCallResult guest =
-      guest_runtime_->CallNative(method, abi_args);
+      guest_runtime_->CallNative(method, abi_args, abi_count);
   NativeDiagEnd(diag_entered);
 #if defined(__ANDROID__)
   auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1096,36 +1135,14 @@ bool NativeManager::InvokeGuestNative(
     if (error != nullptr) *error = guest.error;
     return false;
   }
-#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor.rfind("Lcom/bangcle/andjni/", 0) == 0) {
-    __android_log_print(
-        ANDROID_LOG_INFO, "DexVmNativeJni",
-        "result %s type=%s result_ptr=%p raw=0x%llx", method->name.c_str(),
-        method->return_type.c_str(), result,
-        static_cast<unsigned long long>(guest.value));
-  }
-#endif
   if (result != nullptr) {
     const char return_type =
         method->return_type.empty() ? 'V' : method->return_type[0];
-    if (return_type == 'L' || return_type == '[') {
+    if (!critical_native && (return_type == 'L' || return_type == '[')) {
       const jobject returned_handle =
           reinterpret_cast<jobject>(static_cast<uintptr_t>(guest.value));
       result->ref = DecodeJObject(
           env, returned_handle);
-#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
-      if (method->declaring != nullptr &&
-          method->declaring->descriptor.rfind("Lcom/bangcle/andjni/", 0) == 0) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "DexVmNativeJni",
-            "return %s handle=%p decoded=%s", method->name.c_str(),
-            returned_handle,
-            result->ref != nullptr && result->ref->klass != nullptr
-                ? result->ref->klass->descriptor.c_str()
-                : "<null>");
-      }
-#endif
 #if defined(__ANDROID__)
       if (result->ref == nullptr && env->vmstate != nullptr &&
           env->vmstate->pending_exception != nullptr &&
@@ -1142,6 +1159,9 @@ bool NativeManager::InvokeGuestNative(
 #endif
     } else if (return_type == 'F' || return_type == 'D') {
       if (error != nullptr) *error = "nativevm: floating native return unsupported";
+      return false;
+    } else if (critical_native && (return_type == 'L' || return_type == '[')) {
+      if (error != nullptr) *error = "nativevm: @CriticalNative object return unsupported";
       return false;
     } else {
       result->l = guest.value;

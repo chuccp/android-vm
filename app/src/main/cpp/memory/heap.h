@@ -4,6 +4,8 @@
 //   （docs/multi-carrier-coroutine-implementation.md §8.1）
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -137,10 +139,16 @@ class Heap {
   void NoteGcRunLocked(size_t freed_bytes);
 
  private:
+  // 固定槽位而非 vector：IsHeapStart/IsHeapPointer 的无锁快路径直接读取
+  // 已发布槽位，槽位地址必须稳定（0 初始化的 base=nullptr 视为未使用）。
+  static constexpr size_t kMaxRegions = 128;
   struct Region {
-    uint8_t* base;
-    size_t size;
-    size_t used;
+    uint8_t* base = nullptr;
+    size_t size = 0;
+    std::atomic<size_t> used{0};
+    // 对象起点位图：每 kAlign(16) 字节 1 bit，与 region 等长覆盖。
+    // 分配/清扫在 mu_ 独占锁内更新，读路径无锁原子读取。
+    std::atomic<uint64_t>* starts = nullptr;
   };
   struct AllocationInfo {
     size_t size;
@@ -154,13 +162,21 @@ class Heap {
   // p..p+size 是否完全落在某个 region 内（空闲链坏块诊断用）。调用方持锁。
   bool InAnyRegionLocked(const void* p, size_t size) const;
 
+  // 位图辅助（调用方持写锁或为已发布不可变 region）。
+  bool CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_out);
+  void MarkStartLocked(void* p);
+  void ClearStartLocked(void* p);
+
   // DEBUG：公共 API 在 GC 持独占锁期间被调用即 abort（自锁识别）。
   void AssertNoGcLock(const char* api) const;
 
   mutable runtime_lib::VmSharedMutex mu_;  // 保护以下全部元数据
   const uint64_t id_;                       // 堆实例代号（构造时取号，先于其余成员）
 
-  std::vector<Region> regions_;
+  std::array<Region, kMaxRegions> regions_;
+  size_t region_count_ = 0;
+  size_t bump_hint_ = 0;  // 下次 bump 优先尝试的 region（持 mu_）
+  std::atomic<size_t> published_region_count_{0};
   std::unordered_map<void*, AllocationInfo> allocations_;
   std::unordered_map<size_t, std::vector<void*>> free_lists_;
   size_t capacity_;

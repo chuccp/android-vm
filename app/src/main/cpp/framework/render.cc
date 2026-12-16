@@ -3321,7 +3321,7 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
     output->MarkCondition(dexvm::render::kWindowAttached);
     // AOSP ViewRootImpl：窗口 attach 后整树收到 onAttachedToWindow +
     // onWindowVisibilityChanged(VISIBLE)。自定义导航/Pager 常在此启动控制器
-    // （知乎 BottomNav 的 onWindowVisibilityChanged 即此形态）；异常不失败首帧。
+    // （自定义导航视图常见形态）；异常不失败首帧。
     dexvm::runtime::SetGuestViewAttached(state, true);
     if (content != nullptr) {
       dexvm::framework::WindowManagerRuntime& windows =
@@ -3415,7 +3415,7 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
     }
     // AOSP ViewRootImpl.handleWindowFocusChanged：首帧后窗口获得焦点，
     // Activity/View 树收到 onWindowFocusChanged(true)，hasWindowFocus() 变真。
-    // app 常以此为数据加载闸门（知乎 feed 链即此形态）；回调异常不失败首帧。
+    // app 常以此为数据加载闸门；回调异常不失败首帧。
     dexvm::runtime::SetGuestWindowFocused(state, true);
     Value focus_args[1] = {};
     focus_args[0].i = 1;

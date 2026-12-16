@@ -2631,7 +2631,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   }
 
   // PackageInfo.signatures = [Signature(真实 APK 签名块证书)]（包检查语义：考卷即
-  // 真实 zhihu APK，签名证书为该包自身签名——虚拟身份如实投影，非伪造）
+  // 真实 APK，签名证书为该包自身签名——虚拟身份如实投影，非伪造）
   if (sig_cls != nullptr) {
     std::vector<uint8_t> cert;
     std::string cerr;
@@ -2782,7 +2782,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   ExamDeviceContext ctx;
   ctx.state = run->state;
   ctx.native_lib_dir = native_lib_dir;
-  // APK 内 native 库索引（壳 System.loadLibrary("libDexHelper.so") 真实加载面；
+  // APK 内 native 库索引（System.loadLibrary 真实加载面；
   // 与考卷入口同口径）
   std::string so_err;
   if (!ctx.so_index.Build(run->target_apk, &so_err)) {
@@ -4323,7 +4323,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
           static_cast<uint32_t>(app_process->native_uid));
     }
     LifecycleConfig cfg = ConfigFromManifest(mi);
-    bool identity_ok = cfg.application_class == "com.zhihu.android.app.ZhihuApplication";
+    bool identity_ok = !cfg.package_name.empty() && !cfg.application_class.empty();
 
     // ---- VM 语义面补全（标准 Android framework API + 虚拟身份，报告记录）----
     std::vector<std::string> sem_added;
@@ -4571,7 +4571,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     }
 
     // ---- 结构化缺口报告 ----
-    AppendFmt(&report, "== zhihu exam report (M3 设备化 语义保真验证) ==\n");
+    AppendFmt(&report, "== device exam report (M3 设备化 语义保真验证) ==\n");
     AppendFmt(&report, "target: %s\n", target_apk.c_str());
     AppendFmt(&report, "boot: %s (builtin classes after boot: %zu)\n", runtime_dex.c_str(),
               linker.all_classes().size());

@@ -616,15 +616,6 @@ Value FOSOpen0(VMState& state, VObject* self, const Value* args, size_t n, bool*
     return Value{};
   }
   FDSetHostFd(fdobj, hostfd);
-#if defined(__ANDROID__)
-  // TEMP DIAG（FileDownloader EBADF 归因；事后移除）。
-  static std::atomic<int> fos_open_logs{0};
-  if (fos_open_logs.fetch_add(1) < 30) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmFile", "FOS.open self=%p fdobj=%p fd=%d %s",
-                        static_cast<void*>(self), static_cast<void*>(fdobj), hostfd,
-                        path.c_str());
-  }
-#endif
   return Value{};
 }
 
@@ -668,14 +659,6 @@ Value FOSWriteBytes(VMState& state, VObject* self, const Value* args, size_t n, 
     tmp[static_cast<size_t>(i)] = static_cast<unsigned char>(slot & 0xffu);
   }
   int32_t hostfd = FDHostFd(fdobj);
-#if defined(__ANDROID__)
-  // TEMP DIAG（FileDownloader EBADF 归因；事后移除）。
-  if (hostfd < 0) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmFile",
-                        "FOS.writeBytes EBADF self=%p fdobj=%p len=%d", static_cast<void*>(self),
-                        static_cast<void*>(fdobj), len);
-  }
-#endif
   size_t sent = 0;
   while (sent < tmp.size()) {
     ssize_t r = ::write(hostfd, tmp.data() + sent, tmp.size() - sent);

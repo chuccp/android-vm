@@ -113,8 +113,8 @@ VClass* DecodeClass(JNIEnvExt* e, jclass clazz) {
   return reinterpret_cast<VClass*>(DecodeObj(e, clazz));
 }
 
-// ---- 调用期诊断（TEMP DIAG；-DDEXVM_CALL_DIAGNOSTICS=1 构建，事后移除）----
-// 加固 native（bangcle JniLib.cL）失败时，记录它经 JNIEnv 发起的类/方法/字段
+// ---- 通用调用期诊断（-DDEXVM_CALL_DIAGNOSTICS=1 构建）----
+// 记录 guest native 经 JNIEnv 发起的类/方法/字段
 // 查找与调用，定位 VM 侧语义缺口。
 #ifndef DEXVM_CALL_DIAGNOSTICS
 #define DEXVM_CALL_DIAGNOSTICS 0
@@ -299,23 +299,37 @@ void Mutf8ToChars(const char* bytes, std::u16string* out) {
   }
 }
 
-// UTF-16 -> MUTF-8（与 VString::ToModifiedUtf8 同语义，供 GetStringUTFRegion 子串）
-void CharsToMutf8(const uint16_t* chars, size_t n, std::string* out) {
-  out->clear();
-  out->reserve(n);
+// UTF-16 -> MUTF-8（与 VString::ToModifiedUtf8 同语义，供 JNI 字符串转换）
+size_t Mutf8EncodedLength(const uint16_t* chars, size_t n) {
+  size_t length = 0;
   for (size_t i = 0; i < n; i++) {
-    uint16_t c = chars[i];
+    const uint16_t c = chars[i];
+    length += (c != 0 && c < 0x80) ? 1 : (c < 0x800 ? 2 : 3);
+  }
+  return length;
+}
+
+char* EncodeMutf8(const uint16_t* chars, size_t n, char* out) {
+  char* p = out;
+  for (size_t i = 0; i < n; i++) {
+    const uint16_t c = chars[i];
     if (c != 0 && c < 0x80) {
-      out->push_back(static_cast<char>(c));
+      *p++ = static_cast<char>(c);
     } else if (c < 0x800) {
-      out->push_back(static_cast<char>(0xC0 | (c >> 6)));
-      out->push_back(static_cast<char>(0x80 | (c & 0x3F)));
+      *p++ = static_cast<char>(0xC0 | (c >> 6));
+      *p++ = static_cast<char>(0x80 | (c & 0x3F));
     } else {
-      out->push_back(static_cast<char>(0xE0 | (c >> 12)));
-      out->push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
-      out->push_back(static_cast<char>(0x80 | (c & 0x3F)));
+      *p++ = static_cast<char>(0xE0 | (c >> 12));
+      *p++ = static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+      *p++ = static_cast<char>(0x80 | (c & 0x3F));
     }
   }
+  return p;
+}
+
+void CharsToMutf8(const uint16_t* chars, size_t n, std::string* out) {
+  out->resize(Mutf8EncodedLength(chars, n));
+  if (!out->empty()) EncodeMutf8(chars, n, out->data());
 }
 
 // ---- 类初始化（对照 interpreter EnsureClassInitialized，docs 03 章 12）----
@@ -354,13 +368,32 @@ std::string MethodSignature(const VMethod& m) {
   return s;
 }
 
+// 与 JNI 签名串 "(params)return" 做零分配精确比较：GetMethodID/GetFieldID
+// 在 native 绑定初始化阶段高频调用，避免每个候选方法都构造临时 std::string。
+bool MethodSignatureMatches(const VMethod& m, const char* sig) {
+  if (sig == nullptr || sig[0] != '(') return false;
+  const char* p = sig + 1;
+  const size_t sig_len = std::strlen(sig);
+  const char* end = sig + sig_len;
+  for (const auto& param : m.param_types) {
+    if (p + param.size() > end) return false;
+    if (std::memcmp(p, param.data(), param.size()) != 0) return false;
+    p += param.size();
+  }
+  if (p >= end || *p != ')') return false;
+  ++p;
+  const size_t return_len = static_cast<size_t>(end - p);
+  return m.return_type.size() == return_len &&
+         std::memcmp(m.return_type.data(), p, return_len) == 0;
+}
+
 VMethod* FindMethod(VClass* klass, const char* name, const char* sig, bool want_static) {
   if (klass == nullptr || name == nullptr || sig == nullptr) return nullptr;
-  std::string want(sig);
   for (VClass* k = klass; k != nullptr; k = k->super_class) {
     for (std::vector<VMethod>* list : {&k->direct_methods, &k->virtual_methods}) {
       for (auto& m : *list) {
-        if (m.name == name && m.IsStatic() == want_static && MethodSignature(m) == want) {
+        if (m.name == name && m.IsStatic() == want_static &&
+            MethodSignatureMatches(m, sig)) {
           return &m;
         }
       }
@@ -371,11 +404,12 @@ VMethod* FindMethod(VClass* klass, const char* name, const char* sig, bool want_
 
 VField* FindField(VClass* klass, const char* name, const char* sig, bool want_static) {
   if (klass == nullptr || name == nullptr || sig == nullptr) return nullptr;
-  std::string want(sig);
   for (VClass* k = klass; k != nullptr; k = k->super_class) {
     for (std::vector<VField>* list : {&k->instance_fields, &k->static_fields}) {
       for (auto& f : *list) {
-        if (f.name == name && f.is_static == want_static && f.type_descriptor == want) return &f;
+        if (f.name == name && f.is_static == want_static && f.type_descriptor == sig) {
+          return &f;
+        }
       }
     }
   }
@@ -384,7 +418,8 @@ VField* FindField(VClass* klass, const char* name, const char* sig, bool want_st
 
 // ---- 参数铺陈（jvalue / va_list -> Value；wide 一个 Value 装 64 位）----
 
-bool BuildArgsVa(JNIEnvExt* e, VMethod* m, va_list ap, std::vector<Value>* out) {
+void FillArgsVa(JNIEnvExt* e, VMethod* m, va_list ap, Value* out) {
+  size_t index = 0;
   for (const auto& p : m->param_types) {
     Value v{};
     switch (p[0]) {
@@ -417,16 +452,15 @@ bool BuildArgsVa(JNIEnvExt* e, VMethod* m, va_list ap, std::vector<Value>* out) 
         v.ref = DecodeObj(e, va_arg(ap, jobject));
         break;
     }
-    out->push_back(v);
+    out[index++] = v;
   }
-  return true;
 }
 
-bool BuildArgsJValue(JNIEnvExt* e, VMethod* m, const jvalue* args, std::vector<Value>* out) {
-  size_t i = 0;
+void FillArgsJValue(JNIEnvExt* e, VMethod* m, const jvalue* args, Value* out) {
+  size_t index = 0;
   for (const auto& p : m->param_types) {
     Value v{};
-    const jvalue& av = args[i++];
+    const jvalue& av = args[index];
     switch (p[0]) {
       case 'Z':
         v.i = av.z != 0 ? 1 : 0;
@@ -462,8 +496,45 @@ bool BuildArgsJValue(JNIEnvExt* e, VMethod* m, const jvalue* args, std::vector<V
         v.ref = DecodeObj(e, av.l);
         break;
     }
-    out->push_back(v);
+    out[index++] = v;
   }
+}
+
+// JNI Call 参数栈上小数组：绝大多数签名 <=8 槽，避免每次 JNI 调用 heap vector。
+struct JniArgPack {
+  Value small[8];
+  std::vector<Value> heap;
+  Value* data = small;
+  size_t count = 0;
+
+  void Prepare(size_t n) {
+    count = n;
+    if (n > 8) {
+      heap.resize(n);
+      data = heap.data();
+    } else {
+      data = small;
+    }
+  }
+  void BuildVa(JNIEnvExt* e, VMethod* m, va_list ap) {
+    Prepare(m->param_types.size());
+    FillArgsVa(e, m, ap, data);
+  }
+  void BuildJValue(JNIEnvExt* e, VMethod* m, const jvalue* args) {
+    Prepare(m->param_types.size());
+    FillArgsJValue(e, m, args, data);
+  }
+};
+
+bool BuildArgsVa(JNIEnvExt* e, VMethod* m, va_list ap, std::vector<Value>* out) {
+  out->resize(m->param_types.size());
+  if (!out->empty()) FillArgsVa(e, m, ap, out->data());
+  return true;
+}
+
+bool BuildArgsJValue(JNIEnvExt* e, VMethod* m, const jvalue* args, std::vector<Value>* out) {
+  out->resize(m->param_types.size());
+  if (!out->empty()) FillArgsJValue(e, m, args, out->data());
   return true;
 }
 
@@ -471,8 +542,8 @@ bool BuildArgsJValue(JNIEnvExt* e, VMethod* m, const jvalue* args, std::vector<V
 // do_virtual=false：CallNonvirtual 语义（methodID 本体直调，跳过覆盖实现）。
 // native_fn 已登记：走 native trampoline（SetEntryPointFromJni 等价桩）。
 
-bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const std::vector<Value>& args,
-               Value* result, bool do_virtual) {
+bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* args,
+               size_t argc, Value* result, bool do_virtual) {
   // 返回值卫生（D2 根因面）：进门先全宽清零（Value NSDMI 约定，见 vm_types.h）。
   // CallCore 任何失败/空返回路径不得残留旧值——上一次调用的 result.l 残留
   // 会让 RetObject 把陈旧 ObjHeader* 编码成"新句柄指向错对象"。
@@ -512,7 +583,30 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const std::vecto
     }
     // Call<Type>Method：虚派发（direct 直调；对照 DoCall virtual/interface）
     if (do_virtual && !target->IsDirect()) {
-      VMethod* impl = recv->klass->FindInterfaceImpl(target);
+      VMethod* impl = nullptr;
+      const uint64_t linker_id = st.linker != nullptr ? st.linker->InstanceId() : 0;
+      struct JniDispatchEntry {
+        uint64_t linker = 0;
+        const VClass* rk = nullptr;
+        const VMethod* rm = nullptr;
+        VMethod* impl = nullptr;
+      };
+      static thread_local JniDispatchEntry tl_jni_dispatch[256];
+      const size_t slot =
+          ((reinterpret_cast<uintptr_t>(recv->klass) >> 4) ^
+           (reinterpret_cast<uintptr_t>(target) >> 4)) & 255;
+      JniDispatchEntry& tle = tl_jni_dispatch[slot];
+      if (tle.linker == linker_id && tle.rk == recv->klass && tle.rm == target) {
+        impl = tle.impl;
+      } else {
+        impl = recv->klass->FindInterfaceImpl(target);
+        if (impl != nullptr) {
+          tle.linker = linker_id;
+          tle.rk = recv->klass;
+          tle.rm = target;
+          tle.impl = impl;
+        }
+      }
       if (impl == nullptr) {
         st.ThrowNew("Ljava/lang/NoSuchMethodError;", target->name);
         return false;
@@ -520,36 +614,7 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const std::vecto
       target = impl;
     }
     if (target->jni_native_fn != nullptr) {
-#if defined(__ANDROID__)
-      // TEMP DIAG（H.d 经 JNI 回调的解密结果归因；事后移除）。
-      const bool is_hd = target->declaring != nullptr &&
-                         target->declaring->descriptor == "Lcom/secneo/apkwrapper/H;" &&
-                         target->name == "d";
-      std::string hd_in;
-      if (is_hd && !args.empty() && args[0].ref != nullptr && args[0].ref->klass != nullptr &&
-          args[0].ref->klass->descriptor == "Ljava/lang/String;") {
-        hd_in = reinterpret_cast<VString*>(args[0].ref)->ToModifiedUtf8();
-      }
-      bool hd_ok = InvokeNativeTrampoline(e, target, recv, args.data(), args.size(), result);
-      if (is_hd) {
-        std::string hd_out = "?";
-        if (hd_ok && result != nullptr && result->ref != nullptr &&
-            result->ref->klass != nullptr &&
-            result->ref->klass->descriptor == "Ljava/lang/String;") {
-          hd_out = reinterpret_cast<VString*>(result->ref)->ToModifiedUtf8();
-        }
-        // 降噪：H.d 每秒数百次调用，全量打印曾累计百万行 logcat（同步写拖慢
-        // 启动）。仅前 300 次打印（解密链诊断仍可见），其余静默。
-        static std::atomic<int> hd_logs{0};
-        if (hd_logs.fetch_add(1) < 300) {
-          __android_log_print(ANDROID_LOG_INFO, "DexVmJniStr", "jni H.d(%s) -> ok=%d \"%s\"",
-                              hd_in.c_str(), hd_ok ? 1 : 0, hd_out.c_str());
-        }
-      }
-      return hd_ok;
-#else
-      return InvokeNativeTrampoline(e, target, recv, args.data(), args.size(), result);
-#endif
+      return InvokeNativeTrampoline(e, target, recv, args, argc, result);
     }
     if ((target->access_flags & 0x100u) != 0 && !target->HasCode()) {
       // native 未登记：UnsatisfiedLinkError（UnregisterNatives 后调用面）
@@ -558,40 +623,19 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const std::vecto
       return false;
     }
     if (!EnsureInitialized(e, target->declaring)) return false;
-    std::vector<Value> full;
-    full.reserve(args.size() + 1);
-    Value rv{};
-    rv.ref = recv;
-    full.push_back(rv);
-    full.insert(full.end(), args.begin(), args.end());
-    return dexvm::runtime::InvokeMethod(st, target, full.data(), full.size(), result);
+    Value full_small[9];
+    std::vector<Value> full_heap;
+    Value* full = full_small;
+    if (argc + 1 > 9) {
+      full_heap.resize(argc + 1);
+      full = full_heap.data();
+    }
+    full[0].ref = recv;
+    if (argc != 0) std::memcpy(full + 1, args, argc * sizeof(Value));
+    return dexvm::runtime::InvokeMethod(st, target, full, argc + 1, result);
   }
   if (target->jni_native_fn != nullptr) {
-#if defined(__ANDROID__)
-    // TEMP DIAG（H.d 经 JNI 静态回调的解密结果归因；事后移除）。
-    const bool is_hd = target->declaring != nullptr &&
-                       target->declaring->descriptor == "Lcom/secneo/apkwrapper/H;" &&
-                       target->name == "d";
-    std::string hd_in;
-    if (is_hd && !args.empty() && args[0].ref != nullptr && args[0].ref->klass != nullptr &&
-        args[0].ref->klass->descriptor == "Ljava/lang/String;") {
-      hd_in = reinterpret_cast<VString*>(args[0].ref)->ToModifiedUtf8();
-    }
-    bool hd_ok = InvokeNativeTrampoline(e, target, nullptr, args.data(), args.size(), result);
-    if (is_hd) {
-      std::string hd_out = "?";
-      if (hd_ok && result != nullptr && result->ref != nullptr &&
-          result->ref->klass != nullptr &&
-          result->ref->klass->descriptor == "Ljava/lang/String;") {
-        hd_out = reinterpret_cast<VString*>(result->ref)->ToModifiedUtf8();
-      }
-      __android_log_print(ANDROID_LOG_INFO, "DexVmJniStr", "jniS H.d(%s) -> ok=%d \"%s\"",
-                          hd_in.c_str(), hd_ok ? 1 : 0, hd_out.c_str());
-    }
-    return hd_ok;
-#else
-    return InvokeNativeTrampoline(e, target, nullptr, args.data(), args.size(), result);
-#endif
+    return InvokeNativeTrampoline(e, target, nullptr, args, argc, result);
   }
   if ((target->access_flags & 0x100u) != 0 && !target->HasCode()) {
     st.ThrowNew("Ljava/lang/UnsatisfiedLinkError;",
@@ -599,7 +643,7 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const std::vecto
     return false;
   }
   if (!EnsureInitialized(e, target->declaring)) return false;
-  return dexvm::runtime::InvokeMethod(st, target, args.data(), args.size(), result);
+  return dexvm::runtime::InvokeMethod(st, target, args, argc, result);
 }
 
 // ---- 返回值转换（object -> local ref；异常保留在 Guest Thread）----
@@ -1181,8 +1225,8 @@ jmethodID JniGetStaticMethodID(JNIEnv* env, jclass clazz, const char* name, cons
 }
 
 // ---- Call 族共核 ----
-bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const std::vector<Value>& args,
-              Value* result, bool do_virtual) {
+bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const Value* args,
+              size_t argc, Value* result, bool do_virtual) {
   VMethod* m = DecodeMethodId(methodID);
 #if DEXVM_CALL_DIAGNOSTICS
   if (NativeDiagActive()) {
@@ -1192,7 +1236,7 @@ bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const std::vector<V
     ObjHeader* ro = DecodeObj(e, obj);
     if (DiagIsStr(ro)) d += " \"" + DiagStr(ro, 64) + "\"";
     // 仅引用型形参可解引用（int/float 形参的联合体低半槽不是指针）。
-    for (size_t i = 0; i < args.size() && i < 2 && m != nullptr &&
+    for (size_t i = 0; i < argc && i < 2 && m != nullptr &&
                        i < m->param_types.size();
          i++) {
       const std::string& pt = m->param_types[i];
@@ -1204,7 +1248,7 @@ bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const std::vector<V
     DEXVM_JNI_DIAG(do_virtual ? "Call" : "CallNonvirtual", d);
   }
 #endif
-  bool ok = InvokeJni(e, m, obj, args, result, do_virtual);
+  bool ok = InvokeJni(e, m, obj, args, argc, result, do_virtual);
 #if DEXVM_CALL_DIAGNOSTICS
   if (NativeDiagActive()) {
     std::string d = DiagMethodDesc(m);
@@ -1231,33 +1275,33 @@ bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const std::vector<V
   RetType JniCall##Name##Method(JNIEnv* env, jobject obj, jmethodID mid, ...) {                \
     JNIEnvExt* e = Ext(env);                                                                   \
     VMethod* m = DecodeMethodId(mid);                                                          \
-    std::vector<Value> args;                                                                   \
+    JniArgPack args;                                                                           \
     if (m != nullptr) {                                                                        \
       va_list ap;                                                                              \
       va_start(ap, mid);                                                                       \
-      BuildArgsVa(e, m, ap, &args);                                                            \
+      args.BuildVa(e, m, ap);                                                                  \
       va_end(ap);                                                                              \
     }                                                                                          \
     Value result{};                                                                            \
-    if (!CallCore(e, obj, mid, args, &result, true)) return (FailRet);                         \
+    if (!CallCore(e, obj, mid, args.data, args.count, &result, true)) return (FailRet);        \
     return (RetExpr);                                                                          \
   }                                                                                            \
   RetType JniCall##Name##MethodV(JNIEnv* env, jobject obj, jmethodID mid, va_list args) {      \
     JNIEnvExt* e = Ext(env);                                                                   \
     VMethod* m = DecodeMethodId(mid);                                                          \
-    std::vector<Value> vargs;                                                                  \
-    if (m != nullptr) BuildArgsVa(e, m, args, &vargs);                                         \
+    JniArgPack pack;                                                                           \
+    if (m != nullptr) pack.BuildVa(e, m, args);                                                \
     Value result{};                                                                            \
-    if (!CallCore(e, obj, mid, vargs, &result, true)) return (FailRet);                        \
+    if (!CallCore(e, obj, mid, pack.data, pack.count, &result, true)) return (FailRet);        \
     return (RetExpr);                                                                          \
   }                                                                                            \
   RetType JniCall##Name##MethodA(JNIEnv* env, jobject obj, jmethodID mid, const jvalue* args) { \
     JNIEnvExt* e = Ext(env);                                                                   \
     VMethod* m = DecodeMethodId(mid);                                                          \
-    std::vector<Value> vargs;                                                                  \
-    if (m != nullptr) BuildArgsJValue(e, m, args, &vargs);                                     \
+    JniArgPack pack;                                                                           \
+    if (m != nullptr) pack.BuildJValue(e, m, args);                                            \
     Value result{};                                                                            \
-    if (!CallCore(e, obj, mid, vargs, &result, true)) return (FailRet);                        \
+    if (!CallCore(e, obj, mid, pack.data, pack.count, &result, true)) return (FailRet);        \
     return (RetExpr);                                                                          \
   }
 
@@ -1267,46 +1311,46 @@ bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const std::vector<V
                                           ...) {                                               \
     JNIEnvExt* e = Ext(env);                                                                   \
     VMethod* m = DecodeMethodId(mid);                                                          \
-    std::vector<Value> args;                                                                   \
+    JniArgPack args;                                                                           \
     if (m != nullptr) {                                                                        \
       va_list ap;                                                                              \
       va_start(ap, mid);                                                                       \
-      BuildArgsVa(e, m, ap, &args);                                                            \
+      args.BuildVa(e, m, ap);                                                                  \
       va_end(ap);                                                                              \
     }                                                                                          \
     Value result{};                                                                            \
-    if (!CallCore(e, obj, mid, args, &result, false)) return (FailRet);                        \
+    if (!CallCore(e, obj, mid, args.data, args.count, &result, false)) return (FailRet);       \
     return (RetExpr);                                                                          \
   }                                                                                            \
   RetType JniCallNonvirtual##Name##MethodV(JNIEnv* env, jobject obj, jclass, jmethodID mid,    \
                                            va_list args) {                                     \
     JNIEnvExt* e = Ext(env);                                                                   \
     VMethod* m = DecodeMethodId(mid);                                                          \
-    std::vector<Value> vargs;                                                                  \
-    if (m != nullptr) BuildArgsVa(e, m, args, &vargs);                                         \
+    JniArgPack pack;                                                                           \
+    if (m != nullptr) pack.BuildVa(e, m, args);                                                \
     Value result{};                                                                            \
-    if (!CallCore(e, obj, mid, vargs, &result, false)) return (FailRet);                       \
+    if (!CallCore(e, obj, mid, pack.data, pack.count, &result, false)) return (FailRet);       \
     return (RetExpr);                                                                          \
   }                                                                                            \
   RetType JniCallNonvirtual##Name##MethodA(JNIEnv* env, jobject obj, jclass, jmethodID mid,    \
                                            const jvalue* args) {                               \
     JNIEnvExt* e = Ext(env);                                                                   \
     VMethod* m = DecodeMethodId(mid);                                                          \
-    std::vector<Value> vargs;                                                                  \
-    if (m != nullptr) BuildArgsJValue(e, m, args, &vargs);                                     \
+    JniArgPack pack;                                                                           \
+    if (m != nullptr) pack.BuildJValue(e, m, args);                                            \
     Value result{};                                                                            \
-    if (!CallCore(e, obj, mid, vargs, &result, false)) return (FailRet);                       \
+    if (!CallCore(e, obj, mid, pack.data, pack.count, &result, false)) return (FailRet);       \
     return (RetExpr);                                                                          \
   }
 
 // 静态 Call 族共核（receiver 忽略）
-bool CallStaticCore(JNIEnvExt* e, jmethodID methodID, const std::vector<Value>& args,
-                    Value* result) {
+bool CallStaticCore(JNIEnvExt* e, jmethodID methodID, const Value* args,
+                    size_t argc, Value* result) {
   VMethod* m = DecodeMethodId(methodID);
 #if DEXVM_CALL_DIAGNOSTICS
   if (NativeDiagActive()) {
     std::string d = DiagMethodDesc(m);
-    for (size_t i = 0; i < args.size() && i < 2 && m != nullptr &&
+    for (size_t i = 0; i < argc && i < 2 && m != nullptr &&
                        i < m->param_types.size();
          i++) {
       const std::string& pt = m->param_types[i];
@@ -1318,7 +1362,7 @@ bool CallStaticCore(JNIEnvExt* e, jmethodID methodID, const std::vector<Value>& 
     DEXVM_JNI_DIAG("CallStatic", d);
   }
 #endif
-  bool ok = InvokeJni(e, m, nullptr, args, result, false);
+  bool ok = InvokeJni(e, m, nullptr, args, argc, result, false);
 #if DEXVM_CALL_DIAGNOSTICS
   if (NativeDiagActive()) {
     std::string d = DiagMethodDesc(m);
@@ -1344,33 +1388,33 @@ bool CallStaticCore(JNIEnvExt* e, jmethodID methodID, const std::vector<Value>& 
   RetType JniCallStatic##Name##Method(JNIEnv* env, jclass, jmethodID mid, ...) {                \
     JNIEnvExt* e = Ext(env);                                                                    \
     VMethod* m = DecodeMethodId(mid);                                                           \
-    std::vector<Value> args;                                                                    \
+    JniArgPack args;                                                                            \
     if (m != nullptr) {                                                                         \
       va_list ap;                                                                               \
       va_start(ap, mid);                                                                        \
-      BuildArgsVa(e, m, ap, &args);                                                             \
+      args.BuildVa(e, m, ap);                                                                   \
       va_end(ap);                                                                               \
     }                                                                                           \
     Value result{};                                                                             \
-    if (!CallStaticCore(e, mid, args, &result)) return (FailRet);                               \
+    if (!CallStaticCore(e, mid, args.data, args.count, &result)) return (FailRet);              \
     return (RetExpr);                                                                           \
   }                                                                                             \
   RetType JniCallStatic##Name##MethodV(JNIEnv* env, jclass, jmethodID mid, va_list args) {      \
     JNIEnvExt* e = Ext(env);                                                                    \
     VMethod* m = DecodeMethodId(mid);                                                           \
-    std::vector<Value> vargs;                                                                   \
-    if (m != nullptr) BuildArgsVa(e, m, args, &vargs);                                          \
+    JniArgPack pack;                                                                            \
+    if (m != nullptr) pack.BuildVa(e, m, args);                                                 \
     Value result{};                                                                             \
-    if (!CallStaticCore(e, mid, vargs, &result)) return (FailRet);                              \
+    if (!CallStaticCore(e, mid, pack.data, pack.count, &result)) return (FailRet);              \
     return (RetExpr);                                                                           \
   }                                                                                             \
   RetType JniCallStatic##Name##MethodA(JNIEnv* env, jclass, jmethodID mid, const jvalue* args) { \
     JNIEnvExt* e = Ext(env);                                                                    \
     VMethod* m = DecodeMethodId(mid);                                                           \
-    std::vector<Value> vargs;                                                                   \
-    if (m != nullptr) BuildArgsJValue(e, m, args, &vargs);                                      \
+    JniArgPack pack;                                                                            \
+    if (m != nullptr) pack.BuildJValue(e, m, args);                                             \
     Value result{};                                                                             \
-    if (!CallStaticCore(e, mid, vargs, &result)) return (FailRet);                              \
+    if (!CallStaticCore(e, mid, pack.data, pack.count, &result)) return (FailRet);              \
     return (RetExpr);                                                                           \
   }
 
@@ -1763,19 +1807,6 @@ jstring JniNewStringUTF(JNIEnv* env, const char* bytes) {
     DEXVM_JNI_DIAG("NewStringUTF", d);
   }
 #endif
-#if defined(__ANDROID__)
-  // TEMP DIAG（NetworkMonitorDecorator 空串来源；事后移除）。
-  if (chars.empty()) {
-    char hex[3 * 24 + 1];
-    int hn = 0;
-    for (size_t i = 0; i < 24 && bytes[i] != '\0'; i++) {
-      hn += std::snprintf(hex + hn, sizeof(hex) - hn, "%02x ", static_cast<unsigned char>(bytes[i]));
-    }
-    hex[hn] = '\0';
-    __android_log_print(ANDROID_LOG_INFO, "DexVmJniStr", "NewStringUTF empty input len=%zu [%s]",
-                        std::strlen(bytes), hex);
-  }
-#endif
   VString* s = e->vmstate->linker->AllocString(chars);
   if (s == nullptr) {
     dexvm::runtime::ThrowOutOfMemoryError(*e->vmstate, "NewStringUTF");
@@ -1788,13 +1819,6 @@ jstring JniNewString(JNIEnv* env, const jchar* unicode, jsize len) {
   JNIEnvExt* e = Ext(env);
   if (unicode == nullptr && len != 0) return nullptr;
   if (len < 0) len = 0;
-#if defined(__ANDROID__)
-  // TEMP DIAG（NetworkMonitorDecorator 空串来源；事后移除）。
-  if (len == 0) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmJniStr", "NewString len=0 ptr=%p",
-                        static_cast<const void*>(unicode));
-  }
-#endif
   std::u16string chars(reinterpret_cast<const char16_t*>(unicode),
                        static_cast<size_t>(len));
   VString* s = e->vmstate->linker->AllocString(chars);
@@ -1837,24 +1861,29 @@ void JniReleaseStringChars(JNIEnv*, jstring, const jchar* chars) {
 
 jsize JniGetStringUTFLength(JNIEnv* env, jstring str) {
   VString* s = DecodeString(Ext(env), str);
-  return s == nullptr ? 0 : static_cast<jsize>(s->ToModifiedUtf8().size());
+  return s == nullptr
+             ? 0
+             : static_cast<jsize>(
+                   Mutf8EncodedLength(s->chars(), static_cast<size_t>(s->length)));
 }
 
 const char* JniGetStringUTFChars(JNIEnv* env, jstring str, jboolean* isCopy) {
   VString* s = DecodeString(Ext(env), str);
   if (s == nullptr) return nullptr;
   if (isCopy != nullptr) *isCopy = JNI_TRUE;
-  std::string utf8 = s->ToModifiedUtf8();  // MUTF-8（内嵌 NUL = C0 80）
+  const size_t len = static_cast<size_t>(s->length);
+  const size_t utf8_size = Mutf8EncodedLength(s->chars(), len);
+  char* buf = static_cast<char*>(std::malloc(utf8_size + 1));
+  if (buf == nullptr) return nullptr;
+  char* end = EncodeMutf8(s->chars(), len, buf);
+  *end = '\0';
 #if DEXVM_CALL_DIAGNOSTICS
   if (NativeDiagActive()) {
-    std::string d = "\"" + utf8.substr(0, 64) + "\" len=" + std::to_string(utf8.size());
+    std::string d = "\"" + std::string(buf, end - buf).substr(0, 64) +
+                    "\" len=" + std::to_string(utf8_size);
     DEXVM_JNI_DIAG("GetStringUTFChars", d);
   }
 #endif
-  char* buf = static_cast<char*>(std::malloc(utf8.size() + 1));
-  if (buf == nullptr) return nullptr;
-  std::memcpy(buf, utf8.data(), utf8.size());
-  buf[utf8.size()] = 0;
   return buf;
 }
 
@@ -1887,11 +1916,9 @@ void JniGetStringUTFRegion(JNIEnv* env, jstring str, jsize start, jsize len, cha
   if (s == nullptr) return;
   if (!CheckStringRegion(e, s, start, len)) return;
   if (len == 0 && buf == nullptr) return;  // jni_internal.cc:2246-2248
-  std::string mutf8;
-  CharsToMutf8(s->chars() + start, static_cast<size_t>(len), &mutf8);
   if (buf == nullptr) return;
-  std::memcpy(buf, mutf8.data(), mutf8.size());
-  buf[mutf8.size()] = '\0';  // ART：NUL 终止（jni_internal.cc:2255）
+  char* end = EncodeMutf8(s->chars() + start, static_cast<size_t>(len), buf);
+  *end = '\0';  // ART：NUL 终止（jni_internal.cc:2255）
 }
 
 // ---- 数组 ----

@@ -72,7 +72,7 @@ Value ViewInit(VMState &state, VObject *self, const Value *args, size_t n,
   // 字段零初始化已在分配点完成（Heap::AllocRaw 每次分配 memset 整块）。
   // 不可在此清整实例区：dex（035）允许 <init> 在 invoke-direct super 之前写
   // 字段（合成 this$0 即此形态），super 构造器整块清零会把它冲成 null
-  // （知乎 TabLayout$SlidingTabIndicator.<init> 实锤）。
+  // （自定义视图子类构造器常见形态）。
   // AOSP 默认面：mAlpha 默认 1.0f（View.mAlpha 同值；0 会把物化出的宿主
   // View 变全透明）。
   VField *alpha_f = FindInstanceField(self->klass, "mAlpha");
@@ -253,7 +253,7 @@ Value ViewDispatchWindowFocusChanged(VMState &state, VObject *self,
 
 // View.getViewTreeObserver：每 View 惰性单例（lib ViewTreeObserver；监听器
 // 登记面）。自定义 Tab/Pager 常以 OnGlobalLayoutListener 作为内容容器创建
-// 闸门（知乎首页 tab container 即此形态），必须返回真实实例并在首帧
+// 闸门（内容容器常见形态），必须返回真实实例并在首帧
 // traversal 后派发（见 DispatchViewTreeGlobalLayout）。
 Value ViewGetViewTreeObserver(VMState &state, VObject *self, const Value *args,
                               size_t n, bool *ok) {
@@ -526,6 +526,16 @@ void ResolveLayoutParamsDirection(VMState &state, ObjHeader *lp,
   dexvm::runtime::InvokeMethod(state, m, av, 2, &out);
 }
 
+// AOSP ViewGroup 同步不变量：C++ 侧直接改 mChildren 数组时必须同步
+// lib ViewGroup 的 mChildrenCount 缓存（Java findViewById/getChildAt/
+// addView 都以它计数；只改数组会留下 count>0/length=0 的不一致态）。
+static void SyncVGChildrenCount(VObject* self, int32_t count) {
+  if (self == nullptr) return;
+  if (VField* cf = FindInstanceField(self->klass, "mChildrenCount")) {
+    SetIField(self, cf->offset, count);
+  }
+}
+
 Value VGAddView(VMState &state, VObject *self, const Value *args, size_t n,
                 bool *ok) {
   *ok = true;
@@ -570,6 +580,7 @@ Value VGAddView(VMState &state, VObject *self, const Value *args, size_t n,
   for (int32_t i = index; i < count; i++)
     SetArrRef(arr, i + 1, GetArrRef(old, i));
   SetRefField(self, f->offset, reinterpret_cast<ObjHeader *>(arr));
+  SyncVGChildrenCount(self, count + 1);
   // ViewPager2.initialize creates RecyclerViewImpl and adds it before the
   // framework callback runs. Real Android has mRecyclerView assigned first;
   // make the same invariant explicit so onViewAdded can distinguish the
@@ -759,6 +770,7 @@ Value VGRemoveViewAt(VMState &state, VObject *self, const Value *args, size_t n,
     SetArrRef(arr, out++, GetArrRef(old, i));
   }
   SetRefField(self, f->offset, reinterpret_cast<ObjHeader *>(arr));
+  SyncVGChildrenCount(self, count - remove_count);
   return Value{};
 }
 
@@ -784,6 +796,7 @@ Value VGRemoveAllViews(VMState &state, VObject *self, const Value *args,
     }
     SetRefField(self, f->offset, nullptr);
   }
+  SyncVGChildrenCount(self, 0);
   return Value{};
 }
 
@@ -2203,6 +2216,7 @@ Value VGRemoveView(VMState &state, VObject *self, const Value *args, size_t n,
       SetArrRef(arr, j++, GetArrRef(old, i));
   }
   SetRefField(self, f->offset, reinterpret_cast<ObjHeader *>(arr));
+  SyncVGChildrenCount(self, count - 1);
   return Value{};
 }
 

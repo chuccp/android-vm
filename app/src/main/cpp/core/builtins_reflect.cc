@@ -1295,14 +1295,6 @@ Value ClsGetTypeParameters(VMState &state, VObject *self, const Value *args,
       var.name = csig.formal_names[i];
       ObjHeader *t = nullptr;
       if (!ReifyType(ctx, var, &t, 0)) {
-#if defined(__ANDROID__)
-        // TEMP DIAG：泛型形参 reify 失败归因（config 解析链
-        // TypeBindings；事后移除）。
-        __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                            "getTypeParameters FAILED cls=%s var=%s sig=%s",
-                            k != nullptr ? k->descriptor.c_str() : "?",
-                            var.name.c_str(), sig.c_str());
-#endif
         FailReify(state);
         *ok = false;
         return Value{};
@@ -1506,18 +1498,6 @@ Value MethodGetParameterTypes(VMState &state, VObject *self, const Value *args,
   Value r{};
   if (m == nullptr || state.linker == nullptr)
     return r;
-#if defined(__ANDROID__)
-  if (m->declaring != nullptr &&
-      m->declaring->descriptor ==
-          "Lcom/zhihu/android/api/model/UDIDGuestInfo;") {
-    static int anno_logs = 0; // 降噪：该反射路径高频（防 logcat 拖慢）
-    if (anno_logs++ < 50) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                          "getParameterTypes %s n=%zu", m->name.c_str(),
-                          m->param_types.size());
-    }
-  }
-#endif
   VClass *cls_class = state.linker->FindClass("Ljava/lang/Class;");
   VClass *arr_class = state.linker->FindArrayClass(cls_class);
   VArray *arr = state.linker->AllocArray(
@@ -2070,7 +2050,7 @@ Value FieldSet(VMState &state, VObject *self, const Value *args, size_t n,
 }
 
 // Field typed 访问面（AOSP get/setBoolean..get/setDouble）：严格类型校验 +
-// 原值槽读写（libdexjni/ZHObjectRegistryCenter 反射注册链消费）。
+// 原值槽读写（反射注册链消费）。
 Value FieldGetTypedImpl(VMState &state, VObject *self, const Value *args,
                         size_t n, bool *ok, char want) {
   ObjHeader *recv = (n > 0) ? args[0].ref : nullptr;
@@ -2697,32 +2677,6 @@ Value ClsGetDeclaredConstructors(VMState &state, VObject *self,
     if (m.name == "<init>")
       cs.push_back(&m);
   }
-#if defined(__ANDROID__)
-  if (k != nullptr &&
-      k->descriptor == "Lcom/zhihu/android/api/model/UDIDGuestInfo;") {
-    // TEMP DIAG: Jackson 反射枚举构造器面（no-Creators 归因；事后移除）。
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                        "getDeclaredConstructors ctors=%zu direct=%zu",
-                        cs.size(), k->direct_methods.size());
-    for (auto &m : k->direct_methods) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                          "  direct method %s idx=%u", m.name.c_str(),
-                          m.method_idx);
-    }
-    int shown = 0;
-    for (auto it = state.frame_stack.rbegin();
-         it != state.frame_stack.rend() && shown < 8; ++it, ++shown) {
-      const Frame *f = *it;
-      if (f == nullptr || f->method == nullptr)
-        continue;
-      const VMethod *fm = f->method;
-      __android_log_print(
-          ANDROID_LOG_INFO, "DexVmAnno", "  caller %s.%s",
-          fm->declaring != nullptr ? fm->declaring->descriptor.c_str() : "?",
-          fm->name.c_str());
-    }
-  }
-#endif
   VClass *arr_class = state.linker->FindArrayClass(
       state.linker->FindClass("Ljava/lang/reflect/Constructor;"));
   VArray *arr =
@@ -3024,9 +2978,8 @@ ObjHeader *MakeAnnoProxyFromElems(
   // 注解元素默认值：DEX 以 system annotation
   // Ldalvik/annotation/AnnotationDefault; 挂在注解类上（内嵌
   // annotated_annotation = 各元素默认值）。缺失显式值的元素
-  // 必须按默认补齐——Jackson 读 @JsonProperty.access()/required() 等默认元素，
-  // 旧代理直接 IncompleteAnnotationException（g0.f.a.a.u missing element
-  // access） → UDIDGuestInfo 反序列化中断、guest 账户创建失败。
+  // 必须按默认补齐——否则读取注解元素的默认值时旧代理会抛
+  // IncompleteAnnotationException，违反 java.lang.annotation 语义。
   std::set<std::string> present;
   for (const auto &e : elems)
     present.insert(e.first);
@@ -3185,50 +3138,6 @@ Value MemberGetAnnotation(VMState &state, VObject *self, const Value *args,
   dex::DexFile *dex = nullptr;
   uint32_t class_def_idx = 0;
   (void)MemberMirrorLocate(self, &kind, &idx, &dex, &class_def_idx);
-#if defined(__ANDROID__)
-  if (wanted->descriptor == "Lkotlin/Metadata;") {
-    // TEMP DIAG: Kotlin 元数据注解可见性（Jackson Kotlin 模块构造器合成依赖；
-    // UDIDGuestInfo no-Creators 根因定位；事后移除）。
-    int meta_count = 0;
-    int elems = -1;
-    std::string owner = "?";
-    if (dex != nullptr && class_def_idx < dex->NumClassDefs()) {
-      owner = std::string(
-          dex->GetTypeDescriptor(dex->GetClassDef(class_def_idx).class_idx));
-    }
-    for (const auto &a : annos) {
-      if (a.type == "Lkotlin/Metadata;") {
-        meta_count++;
-        elems = static_cast<int>(a.elems.size());
-      }
-    }
-    __android_log_print(
-        ANDROID_LOG_INFO, "DexVmAnno",
-        "Metadata owner=%s kind=%c idx=%u annos=%zu meta=%d elems=%d",
-        owner.c_str(), kind, idx, annos.size(), meta_count, elems);
-  }
-#endif
-#if defined(__ANDROID__)
-  if (VMethod *mm = MirrorMethod(self)) {
-    if (mm->declaring != nullptr &&
-        mm->declaring->descriptor ==
-            "Lcom/zhihu/android/api/model/UDIDGuestInfo;") {
-      int vis = 0;
-      int wanted_hits = 0;
-      for (const auto &a : annos) {
-        if (a.visibility == 1)
-          vis++;
-        if (a.visibility == 1 && a.type == wanted->descriptor)
-          wanted_hits++;
-      }
-      __android_log_print(
-          ANDROID_LOG_INFO, "DexVmAnno",
-          "memberGetAnnotation %s.%s wanted=%s annos=%zu vis=%d hits=%d",
-          mm->declaring->descriptor.c_str(), mm->name.c_str(),
-          wanted->descriptor.c_str(), annos.size(), vis, wanted_hits);
-    }
-  }
-#endif
   for (const auto &a : annos) {
     if (a.visibility != 1 || a.type != wanted->descriptor)
       continue;
@@ -3257,21 +3166,6 @@ Value MemberGetDeclaredAnnotations(VMState &state, VObject *self,
   (void)args;
   (void)n;
   Value r{};
-#if defined(__ANDROID__)
-  {
-    static int g_decl_calls = 0;
-    VMethod *mm = MirrorMethod(self);
-    if (g_decl_calls < 400) {
-      g_decl_calls++;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                          "declAnnosCall #%d member=%s.%s", g_decl_calls,
-                          mm != nullptr && mm->declaring != nullptr
-                              ? mm->declaring->descriptor.c_str()
-                              : "?",
-                          mm != nullptr ? mm->name.c_str() : "?");
-    }
-  }
-#endif
   VClass *anno = state.linker->FindClass("Ljava/lang/annotation/Annotation;");
   VClass *arr_cls =
       anno != nullptr ? state.linker->FindArrayClass(anno) : nullptr;
@@ -3314,19 +3208,6 @@ Value MemberGetDeclaredAnnotations(VMState &state, VObject *self,
     if (proxy != nullptr)
       proxies.push_back(proxy);
   }
-#if defined(__ANDROID__)
-  if (VMethod *mm = MirrorMethod(self)) {
-    if (mm->declaring != nullptr &&
-        (mm->declaring->descriptor ==
-             "Lcom/zhihu/android/api/model/UDIDGuestInfo;" ||
-         mm->declaring->descriptor ==
-             "Lcom/zhihu/android/api/model/GuestResponse;")) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                          "getDeclaredAnnotations %s annos=%zu proxies=%zu",
-                          mm->name.c_str(), annos.size(), proxies.size());
-    }
-  }
-#endif
   VArray *arr =
       state.linker->AllocArray(arr_cls, static_cast<int32_t>(proxies.size()));
   if (arr == nullptr) {
@@ -3364,20 +3245,6 @@ Value MethodGetParameterAnnotations(VMState &state, VObject *self,
   VMethod *m = MirrorMethod(self);
   int32_t count =
       m != nullptr ? static_cast<int32_t>(m->param_types.size()) : 0;
-#if defined(__ANDROID__)
-  {
-    static int g_param_calls = 0;
-    if (g_param_calls < 200) {
-      g_param_calls++;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                          "paramAnnosCall #%d member=%s.%s", g_param_calls,
-                          m != nullptr && m->declaring != nullptr
-                              ? m->declaring->descriptor.c_str()
-                              : "?",
-                          m != nullptr ? m->name.c_str() : "?");
-    }
-  }
-#endif
   std::vector<std::vector<DexAnnoItem>> params;
   char kind = 0;
   uint32_t idx = 0;
@@ -3390,28 +3257,6 @@ Value MethodGetParameterAnnotations(VMState &state, VObject *self,
       *ok = false;
       return r;
     }
-#if defined(__ANDROID__)
-    // TEMP DIAG: UDIDGuestInfo 构造器参数注解可见性（Jackson creator 检测；
-    // 事后移除）。
-    if (m != nullptr && m->declaring != nullptr &&
-        m->declaring->descriptor ==
-            "Lcom/zhihu/android/api/model/UDIDGuestInfo;") {
-      __android_log_print(
-          ANDROID_LOG_INFO, "DexVmAnno",
-          "getParameterAnnotations %s idx=%u kind=%c params=%zu",
-          m->name.c_str(), idx, kind, params.size());
-      for (size_t i = 0; i < params.size(); i++) {
-        int vis = 0;
-        for (const auto &a : params[i]) {
-          if (a.visibility == 1)
-            vis++;
-        }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                            "  param[%zu] annos=%zu vis=%d", i,
-                            params[i].size(), vis);
-      }
-    }
-#endif
     // annotation_set_ref_list 长度 = dex proto 形参数；与镜像参数数不一致时
     // 取大值（镜像缺省不影响外层数组形状）。
     if (static_cast<int32_t>(params.size()) > count) {
@@ -3478,10 +3323,8 @@ Value MemberIsAnnotationPresent(VMState &state, VObject *self,
 }
 
 // ---- java.lang.annotation 反射面（Class 级：dex 类注解解码）----
-// 历史契约曾把 Class 注解面钉成"无注解投影"，但实测知乎 Jackson 反序列化
-// Kotlin data class（UDIDGuestInfo 等）依赖类注解（@kotlin.Metadata/Jackson
-// 注解）找 Creator；成员面（Method/Constructor/Field）已按 dex 解码承接，
-// Class 面同口径补齐（RUNTIME 可见直接注解）。
+// 历史契约曾把 Class 注解面钉成"无注解投影"；按 Android java.lang.annotation
+// 语义补齐 Class 级 RUNTIME 可见直接注解解码（与成员面同口径）。
 namespace {
 bool LoadClassAnnotationsImpl(VObject *self, std::vector<DexAnnoItem> *annos,
                               dex::DexFile **dex_out) {

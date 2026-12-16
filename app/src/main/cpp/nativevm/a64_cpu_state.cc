@@ -40,18 +40,38 @@ A64Cpu::A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
 
 A64Cpu::~A64Cpu() {
   PurgeNativeBlocks();
+  for (JitCodeChunk& chunk : native_code_chunks_) {
+    if (chunk.rw != nullptr) ::munmap(chunk.rw, chunk.size);
+    if (chunk.rx != nullptr) ::munmap(chunk.rx, chunk.size);
+  }
+  native_code_chunks_.clear();
+  for (auto& [size, pages] : native_code_pool_) {
+    for (uint8_t* page : pages) ::munmap(page, size);
+  }
+  native_code_pool_.clear();
+  native_code_pool_pages_ = 0;
 }
 
 void A64Cpu::PurgeNativeBlocks() {
   for (const auto& [guest_pc, block] : native_blocks_) {
     (void)guest_pc;
     if (block.code != nullptr && block.code_size != 0) {
-      ::munmap(block.code, block.code_size);
+      if (!block.dual_mapped) {
+        ::munmap(block.code, block.code_size);
+      }
       A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
     }
   }
   native_blocks_.clear();
   native_block_order_.clear();
+  for (JitCodeChunk& chunk : native_code_chunks_) chunk.used = 0;
+  for (ChainCacheEntry& entry : chain_cache_) {
+    entry.key = 0;
+    entry.meta = nullptr;
+    entry.entry = 0;
+  }
+  context_.active_jit_meta = nullptr;
+  ++native_block_table_epoch_;
 }
 
 bool A64Cpu::SetStack(uintptr_t stack_base, size_t stack_size,
@@ -192,8 +212,8 @@ bool A64Cpu::HandleExternal(uint64_t token, std::string* error) {
 }
 
 bool A64Cpu::PollCancellation() {
-  if (termination_requested_ || !cancellation_check_ ||
-      !cancellation_check_()) {
+  if (termination_requested_ || cancellation_check_ == nullptr ||
+      !cancellation_check_(cancellation_check_ctx_)) {
     return false;
   }
   RequestCancellation();
@@ -202,3 +222,18 @@ bool A64Cpu::PollCancellation() {
 }
 
 } // namespace dexvm::nativevm
+
+namespace dexvm::nativevm {
+void A64Cpu::FlushJitStats() {
+  if (pending_jit_execs_ != 0) {
+    A64JitExecutionStorage().fetch_add(pending_jit_execs_,
+                                       std::memory_order_relaxed);
+    pending_jit_execs_ = 0;
+  }
+  if (pending_jit_insns_ != 0) {
+    A64JitInstructionStorage().fetch_add(pending_jit_insns_,
+                                         std::memory_order_relaxed);
+    pending_jit_insns_ = 0;
+  }
+}
+}  // namespace dexvm::nativevm

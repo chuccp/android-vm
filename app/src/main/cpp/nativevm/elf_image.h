@@ -51,7 +51,7 @@ class ElfImage {
       GuestAddressSpace& address_space,
       const std::vector<uint8_t>& bytes,
       const std::string& guest_path,
-      const std::map<std::string, uint64_t>& external_symbols,
+      const std::map<std::string, uint64_t, std::less<>>& external_symbols,
       uint32_t generation,
       std::string* error,
       const std::set<std::string>& external_ifunc_symbols = {},
@@ -60,7 +60,7 @@ class ElfImage {
 
   bool ResolvePendingRelocations(
       GuestAddressSpace& address_space,
-      const std::map<std::string, uint64_t>& external_symbols,
+      const std::map<std::string, uint64_t, std::less<>>& external_symbols,
       std::string* error);
 
   static bool ReadDependencies(const std::vector<uint8_t>& bytes,
@@ -69,7 +69,7 @@ class ElfImage {
 
   bool has_symbol(const std::string& name) const;
   GuestSymbol FindSymbol(const std::string& name) const;
-  const std::map<std::string, GuestSymbol>& symbols() const { return symbols_; }
+  const std::map<std::string, GuestSymbol, std::less<>>& symbols() const { return symbols_; }
 
   const std::string& guest_path() const { return guest_path_; }
   const std::string& soname() const { return soname_; }
@@ -118,7 +118,7 @@ class ElfImage {
   std::vector<GuestProgramHeader> program_headers_;
   std::vector<GuestIfuncRelocation> ifunc_relocations_;
   std::map<std::string, std::string> versioned_symbols_;
-  std::map<std::string, GuestSymbol> symbols_;
+  std::map<std::string, GuestSymbol, std::less<>> symbols_;
   uintptr_t base_ = 0;
   uintptr_t load_bias_ = 0;
   size_t mapped_size_ = 0;

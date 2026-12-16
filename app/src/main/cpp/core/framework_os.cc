@@ -1403,7 +1403,7 @@ Value LooperGetQueue(VMState& state, VObject* self, const Value* args, size_t n,
 
 // myQueue()（AOSP 静态隐藏面）：当前线程 Looper 的 MessageQueue——
 // `myLooper().mQueue` 投影；无线程 Looper 时 AOSP 形态（.mQueue 解引用）
-// NullPointerException。zhihu BaseLifecycleProvider.onCreate@40 消费面。
+// NullPointerException。
 Value LooperMyQueue(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   (void)args;

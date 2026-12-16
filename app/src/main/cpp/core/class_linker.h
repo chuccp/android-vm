@@ -13,11 +13,20 @@
 
 #include "core/vm_types.h"
 #include "memory/heap.h"
+#include "runtime_lib/shared_mutex.h"
 #include "classpath/loader_registry.h"
 
 namespace dexvm::runtime {
 
 struct VMState;
+
+// 允许用 string_view 直接查 unordered_map<string,...>，避免每次 FindClass 构造临时 string。
+struct TransparentStringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+};
 
 // 字符串驻留表
 class InternTable {
@@ -40,6 +49,18 @@ struct DexCache {
   std::vector<VField*> fields;
   std::vector<VString*> strings;
 };
+
+// 解析缓存槽的并发读写：多 guest 线程可同时 Resolve/解释执行，向量本身在
+// 缓存创建时一次性 resize 后不再变更，元素用 acquire/release 原子访问避免
+// 非原子指针读写竞争。重复解析只会产生同一/幂等结果，后写覆盖即可。
+template <typename T>
+inline T* DexCacheLoad(T* const& slot) {
+  return __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+}
+template <typename T>
+inline void DexCacheStore(T*& slot, T* value) {
+  __atomic_store_n(&slot, value, __ATOMIC_RELEASE);
+}
 
 class ClassLinker {
  public:
@@ -131,6 +152,14 @@ class ClassLinker {
 
   // 错误信息
   const std::string& last_error() const { return last_error_; }
+  VClass* StringClass() const { return string_class_.load(std::memory_order_acquire); }
+  // 类初始化等待观测（通用指标；为 0 表示无跨线程 <clinit> 串行等待）。
+  uint64_t clinit_wait_count() const {
+    return clinit_wait_count_.load(std::memory_order_relaxed);
+  }
+  uint64_t clinit_wait_nanos() const {
+    return clinit_wait_nanos_.load(std::memory_order_relaxed);
+  }
 
  private:
   VClass* FindClassImpl(VMState* state, VObject* loader, std::string_view descriptor);
@@ -150,14 +179,25 @@ class ClassLinker {
   mem::Heap* heap_;
   InternTable* intern_;
   uint64_t instance_id_ = 0;
-  std::string last_error_;
+  static thread_local std::string last_error_;
+  std::atomic<VClass*> string_class_{nullptr};
   classpath::LoaderRegistry loaders_;
   int fallback_depth_ = 0;  // Java loadClass 回落递归保护
 
   std::unordered_map<dex::DexFile*, std::unique_ptr<DexCache>> dex_caches_;
-  std::unordered_map<std::string, VClass*> class_table_;          // descriptor -> class
-  std::unordered_map<std::string, VClass*> array_classes_;        // "[X" -> class
+  std::unordered_map<std::string, VClass*, TransparentStringHash,
+                     std::equal_to<>>
+      class_table_;  // descriptor -> class
+  std::unordered_map<std::string, VClass*, TransparentStringHash,
+                     std::equal_to<>>
+      array_classes_;  // "[X" -> class
   std::unordered_map<char, VClass*> primitive_classes_;
+  // 保护 class_table_/array_classes_/primitive_classes_/all_classes_ 与
+  // dex_caches_ 容器的并发读写（临界区只做容器操作，不递归调用解释器）。
+  std::atomic<uint64_t> clinit_wait_count_{0};
+  std::atomic<uint64_t> clinit_wait_nanos_{0};
+  mutable runtime_lib::VmSharedMutex class_mu_;
+  std::atomic<uint64_t> dex_cache_epoch_{1};
   std::vector<VClass*> all_classes_;  // root 扫描用
   // (owner 描述符, 接口描述符)：内建 String/StringBuilder 等的接口向量延迟补挂
   std::vector<std::pair<std::string, std::string>> pending_builtin_ifaces_;
@@ -169,9 +209,6 @@ class ClassLinker {
   std::mutex clinit_mutex_;
   std::condition_variable clinit_cv_;
   std::atomic<uint64_t> clinit_epoch_{0};
-  // 全局 <clinit> 执行闸：同一时刻只允许一个 OS 线程执行类初始化调用链，
-  // 防止多个线程交叉初始化存在静态依赖环的类时形成跨线程死锁。
-  void* clinit_active_owner_ = nullptr;
   bool InitializeClassImpl(VClass* klass, VMState* state, void* me);
 
   struct ClassOverlay {

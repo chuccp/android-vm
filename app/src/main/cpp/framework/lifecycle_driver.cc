@@ -594,9 +594,9 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     auto t0 = std::chrono::steady_clock::now();
     std::string reason;
     rec.ok = fn(&reason);
-    rec.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now() - t0)
-                         .count();
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    rec.elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+    rec.elapsed_ms = rec.elapsed_us / 1000;
     rec.error = reason;
     phases_.push_back(rec);
     if (observer_) observer_(name, false, &phases_.back());
@@ -834,7 +834,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     };
     // AOSP Activity 生命周期顺序：onCreate -> onStart -> onPostCreate ->
     // onResume -> onPostResume。onPostCreate 是 app 挂"一次性的建立动作"的
-    // 标准点（知乎 SetupTabsOnCreate.onPostCreate 即在此建首页 Tab 容器）。
+    // 标准点（Activity 生命周期 onPostCreate 后构建内容容器）。
     const Step kSteps[] = {
         {"activity.onCreate", "onCreate", true},
         {"activity.onStart", "onStart", false},
@@ -920,8 +920,10 @@ bool LifecycleDriver::ResumePendingActivities() {
     if (observer_) observer_(name, true, nullptr);
     auto started = std::chrono::steady_clock::now();
     rec.ok = fn(&rec.error);
-    rec.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now() - started).count();
+    const auto elapsed_resume = std::chrono::steady_clock::now() - started;
+    rec.elapsed_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(elapsed_resume).count();
+    rec.elapsed_ms = rec.elapsed_us / 1000;
     phases_.push_back(rec);
     if (observer_) observer_(name, false, &phases_.back());
     if (!rec.ok) {

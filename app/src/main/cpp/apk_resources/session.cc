@@ -12,7 +12,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <thread>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -258,34 +260,6 @@ bool ParseStringPool(const uint8_t* p, size_t size, StringPool* pool) {
 
 }  // namespace
 
-Session::~Session() {
-  for (auto& blob : dex_blobs_) RetiredBytes().push_back(std::move(blob.bytes));
-}
-
-std::unique_ptr<Session> Session::Open(const std::string& path, std::string* error) {
-  std::vector<uint8_t> data;
-  if (!ReadFile(path, &data, error)) return nullptr;
-  auto s = std::unique_ptr<Session>(new Session());
-  s->path_ = path;
-
-  // 单 DEX 文件
-  if (data.size() >= 4 && std::memcmp(data.data(), "dex\n", 4) == 0) {
-    DexBlob blob;
-    blob.name = "classes.dex";
-    blob.bytes = std::move(data);
-    s->dex_blobs_.push_back(std::move(blob));
-    return s;
-  }
-  // APK（zip）
-  if (!s->ParseApk(data, error)) return nullptr;
-  if (s->dex_blobs_.empty()) {
-    *error = "no classes*.dex in: " + path;
-    return nullptr;
-  }
-  return s;
-}
-
-// 按名抽取 zip entry（中央目录扫描 + 局部解压；见 session.h 契约）
 namespace {
 // 大 zip（APK）只读视图缓存：ReadZipResources 被 inflate/资产读取按次调用，
 // 目标 APK 是 171MB——每次整包 read 会让首帧 traversal 多出数秒。
@@ -361,6 +335,38 @@ std::shared_ptr<const ZipBytes> LoadZipBytes(const std::string& path, std::strin
   }
   return zb;  // 小 zip 不驻留（按次持有，避免碎片缓存膨胀）
 }
+}  // namespace
+
+Session::~Session() {
+  for (auto& blob : dex_blobs_) RetiredBytes().push_back(std::move(blob.bytes));
+}
+
+std::unique_ptr<Session> Session::Open(const std::string& path, std::string* error) {
+  // 大 APK 直接 mmap（与资源抽取共用只读视图），避免把整个 171MB APK 拷贝进堆。
+  std::shared_ptr<const ZipBytes> zip = LoadZipBytes(path, error);
+  if (!zip || zip->data == nullptr) return nullptr;
+  auto s = std::unique_ptr<Session>(new Session());
+  s->path_ = path;
+
+  // 单 DEX 文件
+  if (zip->size >= 4 && std::memcmp(zip->data, "dex\n", 4) == 0) {
+    DexBlob blob;
+    blob.name = "classes.dex";
+    blob.bytes.assign(zip->data, zip->data + zip->size);
+    s->dex_blobs_.push_back(std::move(blob));
+    return s;
+  }
+  // APK（zip）
+  if (!s->ParseApk(zip->data, zip->size, error)) return nullptr;
+  if (s->dex_blobs_.empty()) {
+    *error = "no classes*.dex in: " + path;
+    return nullptr;
+  }
+  return s;
+}
+
+// 按名抽取 zip entry（中央目录扫描 + 局部解压；见 session.h 契约）
+namespace {
 }  // namespace
 
 bool ReadZipResources(const std::string& zip_path, const std::string& name,
@@ -713,17 +719,17 @@ const ResPkg* FindPkg(const ResTableData& t, uint32_t id, const std::string& nam
 }
 }  // namespace
 
-bool Session::ParseApk(const std::vector<uint8_t>& zip, std::string* error) {
+bool Session::ParseApk(const uint8_t* zip, size_t zip_size, std::string* error) {
   // 从尾部找 EOCD（注释最长 64K）
-  if (zip.size() < 22) {
+  if (zip_size < 22) {
     *error = "zip too small";
     return false;
   }
   size_t eocd = 0;
   bool found = false;
-  size_t scan_start = zip.size() >= 65557 ? zip.size() - 65557 : 0;
-  for (size_t i = zip.size() - 22 + 1; i-- > scan_start;) {
-    if (Rd32(zip.data() + i) == kZipSigEocd) {
+  size_t scan_start = zip_size >= 65557 ? zip_size - 65557 : 0;
+  for (size_t i = zip_size - 22 + 1; i-- > scan_start;) {
+    if (Rd32(zip + i) == kZipSigEocd) {
       eocd = i;
       found = true;
       break;
@@ -733,78 +739,163 @@ bool Session::ParseApk(const std::vector<uint8_t>& zip, std::string* error) {
     *error = "zip EOCD not found";
     return false;
   }
-  uint16_t entry_count = Rd16(zip.data() + eocd + 10);
-  uint32_t cd_off = Rd32(zip.data() + eocd + 16);
+  uint16_t entry_count = Rd16(zip + eocd + 10);
+  uint32_t cd_off = Rd32(zip + eocd + 16);
 
   std::vector<ZipEntry> entries;
   entries.reserve(entry_count);
   size_t p = cd_off;
   for (uint16_t i = 0; i < entry_count; i++) {
-    if (p + 46 > zip.size() || Rd32(zip.data() + p) != kZipSigCentral) {
+    if (p + 46 > zip_size || Rd32(zip + p) != kZipSigCentral) {
       *error = "bad central directory";
       return false;
     }
     ZipEntry e;
-    e.method = Rd16(zip.data() + p + 10);
-    e.compressed_size = Rd32(zip.data() + p + 20);
-    e.uncompressed_size = Rd32(zip.data() + p + 24);
-    uint16_t name_len = Rd16(zip.data() + p + 28);
-    uint16_t extra_len = Rd16(zip.data() + p + 30);
-    uint16_t comment_len = Rd16(zip.data() + p + 32);
-    e.local_header_off = Rd32(zip.data() + p + 42);
-    e.name.assign(reinterpret_cast<const char*>(zip.data() + p + 46), name_len);
+    e.method = Rd16(zip + p + 10);
+    e.compressed_size = Rd32(zip + p + 20);
+    e.uncompressed_size = Rd32(zip + p + 24);
+    uint16_t name_len = Rd16(zip + p + 28);
+    uint16_t extra_len = Rd16(zip + p + 30);
+    uint16_t comment_len = Rd16(zip + p + 32);
+    e.local_header_off = Rd32(zip + p + 42);
+    e.name.assign(reinterpret_cast<const char*>(zip + p + 46), name_len);
     entries.push_back(std::move(e));
     p += 46 + name_len + extra_len + comment_len;
   }
 
+  struct DexJob {
+    std::string name;
+    const uint8_t* src = nullptr;
+    size_t compressed_size = 0;
+    uint32_t uncompressed_size = 0;
+    uint16_t method = 0;
+  };
+  std::vector<DexJob> jobs;
   for (const auto& e : entries) {
     bool is_dex = e.name == "classes.dex" ||
                   (e.name.rfind("classes", 0) == 0 && e.name.size() > 11 &&
-                   e.name[e.name.size() - 4] == '.' && e.name.substr(e.name.size() - 4) == ".dex");
+                   e.name[e.name.size() - 4] == '.' &&
+                   e.name.compare(e.name.size() - 4, 4, ".dex") == 0);
     bool is_manifest = e.name == "AndroidManifest.xml";
     if (!is_dex && !is_manifest) continue;
 
     // local header：跳过 name/extra 拿数据
     size_t lp = e.local_header_off;
-    if (lp + 30 > zip.size() || Rd32(zip.data() + lp) != kZipSigLocal) {
+    if (lp + 30 > zip_size || Rd32(zip + lp) != kZipSigLocal) {
       *error = "bad local header: " + e.name;
       return false;
     }
-    uint16_t lname = Rd16(zip.data() + lp + 26);
-    uint16_t lextra = Rd16(zip.data() + lp + 28);
+    uint16_t lname = Rd16(zip + lp + 26);
+    uint16_t lextra = Rd16(zip + lp + 28);
     size_t data_off = lp + 30 + lname + lextra;
-    if (data_off + e.compressed_size > zip.size()) {
+    if (data_off + e.compressed_size > zip_size) {
       *error = "entry data out of range: " + e.name;
       return false;
     }
-    const uint8_t* src = zip.data() + data_off;
+    const uint8_t* src = zip + data_off;
 
-    std::vector<uint8_t> bytes;
-    if (e.method == kMethodStored) {
-      bytes.assign(src, src + e.compressed_size);
-    } else if (e.method == kMethodDeflate) {
-      if (!Inflate(src, e.compressed_size, e.uncompressed_size, &bytes)) {
-        *error = "inflate failed: " + e.name;
+    if (is_manifest) {
+      std::vector<uint8_t> bytes;
+      if (e.method == kMethodStored) {
+        bytes.assign(src, src + e.compressed_size);
+      } else if (e.method == kMethodDeflate) {
+        if (!Inflate(src, e.compressed_size, e.uncompressed_size, &bytes)) {
+          *error = "inflate failed: " + e.name;
+          return false;
+        }
+      } else {
+        *error = "unsupported zip method: " + std::to_string(e.method);
         return false;
       }
-    } else {
+      if (!ParseManifest(bytes, error)) return false;
+      has_manifest_ = true;
+      continue;
+    }
+    if (e.method != kMethodStored && e.method != kMethodDeflate) {
       *error = "unsupported zip method: " + std::to_string(e.method);
       return false;
     }
+    jobs.push_back(DexJob{e.name, src, e.compressed_size, e.uncompressed_size,
+                          e.method});
+  }
 
-    if (is_dex) {
+  // multidex 的各 classesN.dex 互相独立：按可用核心并行解压（APK 内 dex 通常
+  // 是 deflate），最后按既有 multidex 顺序装配，保持与 Android DexPathList 一致。
+  std::vector<std::vector<uint8_t>> results(jobs.size());
+  if (!jobs.empty()) {
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::mutex error_mutex;
+    std::string first_error;
+    auto worker = [&]() {
+      for (;;) {
+        const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+        if (index >= jobs.size()) return;
+        if (failed.load(std::memory_order_relaxed)) return;
+        const DexJob& job = jobs[index];
+        bool ok = true;
+        if (job.method == kMethodStored) {
+          results[index].assign(job.src, job.src + job.compressed_size);
+        } else {
+          ok = Inflate(job.src, job.compressed_size, job.uncompressed_size,
+                       &results[index]);
+        }
+        if (!ok) {
+          std::lock_guard<std::mutex> lock(error_mutex);
+          if (first_error.empty()) first_error = "inflate failed: " + job.name;
+          failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+    };
+    unsigned workers = std::min<unsigned>(
+        static_cast<unsigned>(jobs.size()),
+        std::max(1u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> threads;
+    threads.reserve(workers > 0 ? workers - 1 : 0);
+    for (unsigned i = 1; i < workers; ++i) threads.emplace_back(worker);
+    worker();
+    for (auto& thread : threads) thread.join();
+    if (failed.load()) {
+      *error = first_error.empty() ? "inflate failed" : first_error;
+      return false;
+    }
+    for (size_t i = 0; i < jobs.size(); ++i) {
       DexBlob blob;
-      blob.name = e.name;
-      blob.bytes = std::move(bytes);
+      blob.name = std::move(jobs[i].name);
+      blob.bytes = std::move(results[i]);
       dex_blobs_.push_back(std::move(blob));
-    } else if (is_manifest) {
-      if (!ParseManifest(bytes, error)) return false;  // 解析失败按错误处理
-      has_manifest_ = true;
     }
   }
-  // multidex 顺序：classes.dex、classes2.dex…
-  std::sort(dex_blobs_.begin(), dex_blobs_.end(),
-            [](const DexBlob& a, const DexBlob& b) { return a.name < b.name; });
+  // multidex 顺序：classes.dex、classes2.dex、classes3.dex……classes10.dex
+  // （不能按字典序，否则 classes10.dex 会排在 classes2.dex 前面，与 Android
+  // 的 DexPathList 顺序语义不一致，并影响重复类首个定义优先级）。
+  auto dex_ordinal = [](const std::string& name) -> int {
+    const std::string prefix = "classes";
+    const std::string suffix = ".dex";
+    if (name == "classes.dex") return 1;
+    if (name.size() > prefix.size() + suffix.size() &&
+        name.compare(0, prefix.size(), prefix) == 0 &&
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      int n = 0;
+      bool ok = true;
+      for (size_t i = prefix.size(); i + suffix.size() < name.size(); ++i) {
+        char c = name[i];
+        if (c < '0' || c > '9') { ok = false; break; }
+        if (n > 100000000) { ok = false; break; }
+        n = n * 10 + (c - '0');
+      }
+      if (ok && n > 0) return n;
+    }
+    return 1000000000;
+  };
+  std::stable_sort(dex_blobs_.begin(), dex_blobs_.end(),
+                   [&](const DexBlob& a, const DexBlob& b) {
+                     int oa = dex_ordinal(a.name);
+                     int ob = dex_ordinal(b.name);
+                     if (oa != ob) return oa < ob;
+                     return a.name < b.name;
+                   });
   return true;
 }
 

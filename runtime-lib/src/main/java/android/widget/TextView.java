@@ -3,6 +3,7 @@ package android.widget;
 import android.content.Context;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.text.InputFilter;
 import android.text.TextPaint;
 import android.util.AttributeSet;
 import android.view.View;
@@ -45,6 +46,11 @@ public class TextView extends View {
     private int mTextColor = 0xFF717272;
     private int mGravity = 0;
     private int mMaxLines = Integer.MAX_VALUE;
+    private InputFilter[] mFilters = new InputFilter[0];
+    private int mMaxWidth = Integer.MAX_VALUE;
+    private int mMaxHeight = Integer.MAX_VALUE;
+    private int mMinWidth = 0;
+    private int mMinHeight = 0;
     private Typeface mTypeface;
     private final TextPaint mTextPaint = new TextPaint();
     /** AOSP 默认 true：行高在 ascent/descent 之外再算 top/bottom 的额外行距。 */
@@ -412,6 +418,60 @@ public class TextView extends View {
         return mMaxLines;
     }
 
+    public InputFilter[] getFilters() {
+        return mFilters == null ? new InputFilter[0] : mFilters;
+    }
+
+    public void setFilters(InputFilter[] filters) {
+        if (filters == null) {
+            throw new IllegalArgumentException("filters cannot be null.");
+        }
+        for (InputFilter f : filters) {
+            if (f == null) throw new IllegalArgumentException("filters cannot contain null values");
+        }
+        mFilters = filters;
+    }
+
+    public void setMaxWidth(int maxPixels) {
+        mMaxWidth = maxPixels;
+        requestLayout();
+        invalidate();
+    }
+
+    public int getMaxWidth() {
+        return mMaxWidth;
+    }
+
+    public void setMaxHeight(int maxPixels) {
+        mMaxHeight = maxPixels;
+        requestLayout();
+        invalidate();
+    }
+
+    public int getMaxHeight() {
+        return mMaxHeight;
+    }
+
+    public void setMinWidth(int minPixels) {
+        mMinWidth = minPixels;
+        requestLayout();
+        invalidate();
+    }
+
+    public int getMinWidth() {
+        return mMinWidth;
+    }
+
+    public void setMinHeight(int minPixels) {
+        mMinHeight = minPixels;
+        requestLayout();
+        invalidate();
+    }
+
+    public int getMinHeight() {
+        return mMinHeight;
+    }
+
     public void setTypeface(Typeface typeface) {
         mTypeface = typeface;
         mTextPaint.setTypeface(typeface);
@@ -438,5 +498,32 @@ public class TextView extends View {
     }
 
     public void setLineSpacing(float add, float mult) {
+    }
+
+    public interface OnEditorActionListener {
+        boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent event);
+    }
+
+    private OnEditorActionListener mOnEditorActionListener;
+
+    public void setOnEditorActionListener(OnEditorActionListener listener) {
+        mOnEditorActionListener = listener;
+    }
+
+    public boolean onEditorAction(int actionId, android.view.KeyEvent event) {
+        if (mOnEditorActionListener != null) {
+            return mOnEditorActionListener.onEditorAction(this, actionId, event);
+        }
+        return false;
+    }
+
+    public void setImeOptions(int imeOptions) {
+    }
+
+    public int getImeOptions() {
+        return 0;
+    }
+
+    public void setImeActionLabel(CharSequence label, int actionId) {
     }
 }

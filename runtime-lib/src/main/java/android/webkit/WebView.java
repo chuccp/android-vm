@@ -96,6 +96,7 @@ public class WebView extends FrameLayout {
 
     private WebViewClient mWebViewClient;
     private WebChromeClient mWebChromeClient;
+    private DownloadListener mDownloadListener;
     private final WebSettings mSettings = new WebSettings();
 
     public void setWebViewClient(WebViewClient client) {
@@ -116,6 +117,14 @@ public class WebView extends FrameLayout {
 
     public WebSettings getSettings() {
         return mSettings;
+    }
+
+    public void setDownloadListener(DownloadListener listener) {
+        mDownloadListener = listener;
+    }
+
+    public DownloadListener getDownloadListener() {
+        return mDownloadListener;
     }
 
     public void reload() {

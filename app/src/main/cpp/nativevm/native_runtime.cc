@@ -52,8 +52,15 @@
 
 namespace dexvm::nativevm {
 
+bool NativeRuntime::CheckPendingBoundaryThunk(void* ctx, A64Cpu& cpu,
+                                              std::string* error) {
+  auto* self = static_cast<NativeRuntime*>(ctx);
+  return self->signals_ == nullptr || self->signals_->CheckPending(cpu, error);
+}
+
 NativeRuntime::NativeRuntime()
-    : threads_(std::make_unique<GuestThreadManager>(
+    : guest_heap_(std::make_unique<GuestHeapAllocator>(address_space_)),
+      threads_(std::make_unique<GuestThreadManager>(
           address_space_,
           [this](uint64_t token, A64Cpu &cpu, std::string *error) {
             return HandleExternal(token, cpu, error);
@@ -66,9 +73,7 @@ NativeRuntime::NativeRuntime()
 #endif
   signals_ = std::make_unique<GuestSignalDispatcher>(address_space_, *threads_);
   signals_->SetProcessIdentity(process_virtual_pid_);
-  threads_->SetBoundaryCheck([this](A64Cpu &cpu, std::string *error) {
-    return signals_->CheckPending(cpu, error);
-  });
+  threads_->SetBoundaryCheck(&NativeRuntime::CheckPendingBoundaryThunk, this);
   threads_->SetFaultHandler(
       [this](A64FaultKind kind, A64Cpu &cpu, std::string *error) {
         return signals_->HandleFault(kind, cpu, error);
@@ -742,41 +747,11 @@ bool NativeRuntime::RebuildGuestEnvironment(std::string *error) {
 
 uint64_t NativeRuntime::AllocateGuest(size_t size, size_t alignment,
                                       std::string *error) {
-  if (size == 0)
-    size = 1;
-  if (alignment < 16)
-    alignment = 16;
-  const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
-  if (alignment > page_size || (alignment & (alignment - 1)) != 0) {
-    alignment = page_size;
-  }
-  const size_t mapped_size =
-      static_cast<size_t>((size + page_size - 1) & ~(page_size - 1));
-  void *allocation =
-      address_space_.Reserve(mapped_size, PROT_READ | PROT_WRITE, "guest-heap",
-                             error, GuestMemoryKind::kHeap);
-  if (allocation == nullptr)
-    return 0;
-  const uint64_t address = reinterpret_cast<uint64_t>(allocation);
-  {
-    std::lock_guard<std::mutex> lock(allocation_mutex_);
-    allocations_[address] = mapped_size;
-  }
-  return address;
+  return guest_heap_->Allocate(size, alignment, error);
 }
 
 void NativeRuntime::ReleaseGuestAllocation(uint64_t address) {
-  size_t size = 0;
-  {
-    std::lock_guard<std::mutex> lock(allocation_mutex_);
-    auto allocation = allocations_.find(address);
-    if (allocation == allocations_.end())
-      return;
-    size = allocation->second;
-    allocations_.erase(allocation);
-  }
-  std::string ignored;
-  address_space_.Unmap(address, size, &ignored);
+  guest_heap_->Free(address);
 }
 
 uint64_t NativeRuntime::AllocateGuestString(const std::string &value,
@@ -1027,6 +1002,20 @@ bool NativeRuntime::RunThreadKeyDestructors(GuestThread &thread, A64Cpu &cpu,
 
 bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
                                    std::string *error) {
+  enum Route : uint8_t {
+    kRouteSystem = 1,
+    kRouteMemory = 2,
+    kRoutePthread = 3,
+    kRoutePlatform = 4,
+    kRouteTime = 5,
+    kRouteFileThreadDl = 6,
+    kRouteProcessFs = 7,
+    kRouteString = 8,
+    kRouteMath = 9,
+    kRouteSignal = 10,
+    kRouteKill = 11,
+    kRouteFallback = 12,
+  };
   auto it = external_names_.find(token);
   if (it == external_names_.end()) {
     if (error != nullptr) {
@@ -1034,9 +1023,21 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     }
     return false;
   }
-  const std::string &name = it->second;
+  const std::string name = it->second;
   GuestThread *current_thread = threads_->Current();
-  if (IsGuestStringSymbol(name)) {
+  // 每个 thunk 的符号类型固定：首次调用路由并记住，后续直接走对应分派，
+  // 避免逐次线性扫描全部 string/math 符号和七个分派函数。
+  uint8_t route = 0;
+  {
+    std::lock_guard<std::mutex> route_lock(external_routes_mutex_);
+    auto route_it = external_routes_.find(token);
+    if (route_it != external_routes_.end()) route = route_it->second;
+  }
+  auto remember_route = [&](uint8_t value) {
+    std::lock_guard<std::mutex> route_lock(external_routes_mutex_);
+    external_routes_[token] = value;
+  };
+  if (route == kRouteString) {
     const bool ok = HandleGuestStringSymbol(name, cpu, address_space_,
                                             *threads_, current_thread, error);
     if (!ok && error != nullptr && error->empty()) {
@@ -1044,7 +1045,24 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     }
     return ok;
   }
-  if (IsGuestMathSymbol(name)) {
+  if (route == kRouteMath) {
+    const bool ok = HandleGuestMathSymbol(name, cpu, error);
+    if (!ok && error != nullptr && error->empty()) {
+      *error = "nativevm: math external failed: " + name;
+    }
+    return ok;
+  }
+  if (route == 0 && IsGuestStringSymbol(name)) {
+    remember_route(kRouteString);
+    const bool ok = HandleGuestStringSymbol(name, cpu, address_space_,
+                                            *threads_, current_thread, error);
+    if (!ok && error != nullptr && error->empty()) {
+      *error = "nativevm: string external failed: " + name;
+    }
+    return ok;
+  }
+  if (route == 0 && IsGuestMathSymbol(name)) {
+    remember_route(kRouteMath);
     const bool ok = HandleGuestMathSymbol(name, cpu, error);
     if (!ok && error != nullptr && error->empty()) {
       *error = "nativevm: math external failed: " + name;
@@ -1052,6 +1070,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     return ok;
   }
   if (name == "kill" && signals_ != nullptr) {
+    if (route == 0) remember_route(kRouteKill);
     const int64_t requested = static_cast<int64_t>(cpu.ReadX(0));
     auto finish_error = [&](int status) {
       if (current_thread != nullptr) {
@@ -1134,246 +1153,17 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     }
     return signals_->HandleExternal(name, cpu, error);
   }
-  if (signals_ != nullptr && GuestSignalDispatcher::IsSignalSymbol(name)) {
+  if (signals_ != nullptr &&
+      (route == kRouteSignal || GuestSignalDispatcher::IsSignalSymbol(name))) {
+    remember_route(kRouteSignal);
     return signals_->HandleExternal(name, cpu, error);
   }
-  auto set_result = [&](uint64_t value) {
-    cpu.SetReturnValue(value);
-    return true;
-  };
-  auto set_cancelable_result = [&](int status) {
-    if (status == ECANCELED && current_thread != nullptr &&
-        current_thread->should_cancel_at_point()) {
-      cpu.RequestCancellation();
-      return true;
-    }
-    return set_result(static_cast<uint64_t>(status));
-  };
-  auto set_negative_result = [&](int status) {
-    if (status == ECANCELED && current_thread != nullptr &&
-        current_thread->should_cancel_at_point()) {
-      cpu.RequestCancellation();
-      return true;
-    }
-    return set_result(
-        static_cast<uint64_t>(static_cast<int64_t>(status == 0 ? 0 : -status)));
-  };
-  auto set_syscall_error = [&](int status) {
-    if (current_thread == nullptr ||
-        !address_space_.WriteU32(threads_->ErrnoAddress(current_thread),
-                                 static_cast<uint32_t>(status))) {
-      return set_result(UINT64_MAX);
-    }
-    return set_result(UINT64_MAX);
-  };
-  auto raise_guest_abort = [&]() {
-    if (signals_ != nullptr && current_thread != nullptr &&
-        !signals_->Deliver(6, current_thread, cpu, error)) {
-      return false;
-    }
-    cpu.RequestThreadExit(128 + 6);
-    return true;
-  };
-  auto dispatch_syscall =
-      [&](uint64_t number, const GuestSyscallDispatcher::Arguments &arguments,
-          bool libc_abi) {
-        GuestSyscallResult result =
-            syscalls_->Dispatch(number, arguments, cpu, current_thread);
-        if (result.error == ECANCELED && current_thread != nullptr &&
-            current_thread->should_cancel_at_point()) {
-          cpu.RequestCancellation();
-          return true;
-        }
-        if (result.terminate_thread) {
-          cpu.RequestThreadExit(result.value);
-          return true;
-        }
-        if (result.error != 0) {
-#if defined(__ANDROID__)
-          if (number == syscall_numbers::kMmap) {
-            __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
-                                "mmap failed errno=%d length=%llu flags=0x%llx",
-                                result.error,
-                                static_cast<unsigned long long>(arguments[1]),
-                                static_cast<unsigned long long>(arguments[3]));
-          }
-          if (number == syscall_numbers::kOpenAt) {
-            __android_log_print(
-                ANDROID_LOG_ERROR, "DexVmNative",
-                "openat failed errno=%d dirfd=%lld flags=0x%llx", result.error,
-                static_cast<long long>(arguments[0]),
-                static_cast<unsigned long long>(arguments[2]));
-          }
-#endif
-          return libc_abi ? set_syscall_error(result.error)
-                          : set_negative_result(result.error);
-        }
-        return set_result(result.value);
-      };
-  auto read_string = [&](uint64_t address) {
-    const uint64_t length = GuestCStringLength(address);
-    std::string value(length, '\0');
-    if (length != 0 && !address_space_.Read(address, value.data(), length)) {
-      value.clear();
-    }
-    return value;
-  };
-  auto guest_file = [&](uint64_t handle) -> GuestFileState * {
-    std::lock_guard<std::mutex> lock(file_mutex_);
-    auto entry = guest_files_.find(handle);
-    return entry == guest_files_.end() ? nullptr : entry->second.get();
-  };
-  auto guest_directory = [&](uint64_t handle) -> GuestDirectoryState * {
-    std::lock_guard<std::mutex> lock(file_mutex_);
-    auto entry = guest_directories_.find(handle);
-    return entry == guest_directories_.end() ? nullptr : entry->second.get();
-  };
-  auto format_from_registers = [&](uint64_t format_address,
-                                   unsigned first_gp_register,
-                                   std::string *output) {
-    std::string format;
-    if (!ReadGuestCString(address_space_, format_address, 1u << 20, &format,
-                          error)) {
-      return false;
-    }
-    GuestVarargReader arguments = GuestVarargReader::FromRegisters(
-        cpu, address_space_, first_gp_register);
-    GuestFormatOutput formatted = FormatGuestString(arguments, format);
-    if (!formatted.ok) {
-      if (error != nullptr)
-        *error = std::move(formatted.error);
-      return false;
-    }
-    *output = std::move(formatted.text);
-    return true;
-  };
-  auto format_from_va_list = [&](uint64_t format_address,
-                                 uint64_t va_list_address,
-                                 std::string *output) {
-    std::string format;
-    if (!ReadGuestCString(address_space_, format_address, 1u << 20, &format,
-                          error)) {
-      return false;
-    }
-    GuestVarargReader arguments =
-        GuestVarargReader::FromVaList(cpu, address_space_, va_list_address);
-    GuestFormatOutput formatted = FormatGuestString(arguments, format);
-    if (!formatted.ok) {
-      if (error != nullptr)
-        *error = std::move(formatted.error);
-      return false;
-    }
-    *output = std::move(formatted.text);
-    return true;
-  };
-  auto store_formatted = [&](uint64_t destination, uint64_t capacity,
-                             bool bounded, const std::string &text,
-                             uint64_t *result) {
-    if (bounded && capacity == 0) {
-      *result = static_cast<uint64_t>(
-          std::min<size_t>(text.size(), static_cast<size_t>(INT_MAX)));
-      return true;
-    }
-    size_t writable = address_space_.WritableBytesFrom(destination);
-    if (bounded && capacity - 1 < writable)
-      writable = capacity - 1;
-    if (writable > text.size())
-      writable = text.size();
-    if (writable != 0 &&
-        !address_space_.Write(destination, text.data(), writable)) {
-      if (error != nullptr)
-        *error = "nativevm: formatted output fault";
-      return false;
-    }
-    if (!address_space_.WriteU8(destination + writable, 0)) {
-      if (error != nullptr)
-        *error = "nativevm: formatted NUL terminator fault";
-      return false;
-    }
-    *result = static_cast<uint64_t>(
-        std::min<size_t>(text.size(), static_cast<size_t>(INT_MAX)));
-    return true;
-  };
-  auto read_deadline = [&](uint64_t timespec_address) {
-    uint64_t seconds = 0;
-    uint64_t nanoseconds = 0;
-    if (!address_space_.ReadU64(timespec_address, &seconds) ||
-        !address_space_.ReadU64(timespec_address + 8, &nanoseconds)) {
-      return std::chrono::system_clock::time_point::max();
-    }
-    const auto duration =
-        std::chrono::seconds(static_cast<int64_t>(seconds)) +
-        std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds));
-    return std::chrono::system_clock::time_point(
-        std::chrono::duration_cast<std::chrono::system_clock::duration>(
-            duration));
-  };
-  auto read_deadline_for_clock = [&](uint64_t timespec_address, int clock_id) {
-    if (clock_id == 0)
-      return read_deadline(timespec_address);
-    uint64_t seconds = 0;
-    uint64_t nanoseconds = 0;
-    if (!address_space_.ReadU64(timespec_address, &seconds) ||
-        !address_space_.ReadU64(timespec_address + 8, &nanoseconds)) {
-      return std::chrono::system_clock::time_point::max();
-    }
-    const auto target = std::chrono::steady_clock::time_point(
-        std::chrono::seconds(static_cast<int64_t>(seconds)) +
-        std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds)));
-    const auto now = std::chrono::steady_clock::now();
-    if (target <= now) {
-      return std::chrono::system_clock::now() - std::chrono::seconds(1);
-    }
-    return std::chrono::system_clock::now() +
-           std::chrono::duration_cast<std::chrono::system_clock::duration>(
-               target - now);
-  };
-  auto read_thread_attributes = [&](uint64_t address,
-                                    GuestThreadAttributes *attributes) {
-    if (address == 0)
-      return true;
-    uint64_t stack_base = 0;
-    if (threads_->ThreadAttrGetDetachState(address,
-                                           &attributes->detach_state) != 0 ||
-        threads_->ThreadAttrGetStack(address, &stack_base,
-                                     &attributes->stack_size) != 0 ||
-        threads_->ThreadAttrGetGuardSize(address, &attributes->guard_size) !=
-            0 ||
-        threads_->ThreadAttrGetSchedPolicy(address,
-                                           &attributes->sched_policy) != 0 ||
-        threads_->ThreadAttrGetSchedPriority(
-            address, &attributes->sched_priority) != 0 ||
-        threads_->ThreadAttrGetInheritSched(address,
-                                            &attributes->inherit_sched) != 0 ||
-        threads_->ThreadAttrGetScope(address, &attributes->scope) != 0) {
-      uint32_t flags = 0;
-      uint64_t stack_base = 0;
-      uint32_t sched_policy = 0;
-      uint32_t sched_priority = 0;
-      uint32_t inherit_sched = 0;
-      uint32_t scope = 0;
-      if (!address_space_.ReadU32(address, &flags) ||
-          !address_space_.ReadU64(address + 8, &stack_base) ||
-          !address_space_.ReadU64(address + 16, &attributes->stack_size) ||
-          !address_space_.ReadU64(address + 24, &attributes->guard_size) ||
-          !address_space_.ReadU32(address + 32, &sched_policy) ||
-          !address_space_.ReadU32(address + 36, &sched_priority) ||
-          !address_space_.ReadU32(address + 40, &inherit_sched) ||
-          !address_space_.ReadU32(address + 44, &scope)) {
-        return false;
-      }
-      attributes->detach_state = (flags & 1u) != 0 ? 1 : 0;
-      attributes->stack_base = stack_base;
-      attributes->sched_policy = static_cast<int>(sched_policy);
-      attributes->sched_priority = static_cast<int>(sched_priority);
-      attributes->inherit_sched = static_cast<int>(inherit_sched);
-      attributes->scope = static_cast<int>(scope);
-      return true;
-    }
-    attributes->stack_base = stack_base;
-    return true;
-  };
-
+  if (route == kRouteFallback) {
+    if (external_fallback_) return external_fallback_(token, cpu, error);
+  }
+  if (route == kRouteKill) {
+    if (signals_ != nullptr) return signals_->HandleExternal(name, cpu, error);
+  }
   ExternalCallContext context{
       *this,
       cpu,
@@ -1427,58 +1217,54 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
 #if defined(__ANDROID__)
       crc_table_guest_,
 #endif
-      set_result,
-      set_cancelable_result,
-      set_negative_result,
-      set_syscall_error,
-      raise_guest_abort,
-      dispatch_syscall,
-      read_string,
-      guest_file,
-      guest_directory,
-      format_from_registers,
-      format_from_va_list,
-      store_formatted,
-      read_deadline,
-      read_deadline_for_clock,
-      read_thread_attributes,
   };
   bool handled = false;
-  if (!context.DispatchSystemAndLogging(&handled))
-    return false;
-  if (handled)
-    return true;
-  if (!context.DispatchMemoryAndStdio(&handled))
-    return false;
-  if (handled)
-    return true;
-  handled = false;
-  if (!context.DispatchPthread(&handled))
-    return false;
-  if (handled)
-    return true;
-  handled = false;
-  if (!context.DispatchPlatformRuntime(&handled))
-    return false;
-  if (handled)
-    return true;
-  handled = false;
-  if (!context.DispatchTimeRuntime(&handled))
-    return false;
-  if (handled)
-    return true;
-  handled = false;
-  if (!context.DispatchFileThreadDl(&handled))
-    return false;
-  if (handled)
-    return true;
-  handled = false;
-  if (!context.DispatchProcessFilesystem(&handled))
-    return false;
-  if (handled)
-    return true;
+  auto dispatch_route = [&](uint8_t value) -> bool {
+    switch (value) {
+      case kRouteSystem:
+        return context.DispatchSystemAndLogging(&handled);
+      case kRouteMemory:
+        return context.DispatchMemoryAndStdio(&handled);
+      case kRoutePthread:
+        return context.DispatchPthread(&handled);
+      case kRoutePlatform:
+        return context.DispatchPlatformRuntime(&handled);
+      case kRouteTime:
+        return context.DispatchTimeRuntime(&handled);
+      case kRouteFileThreadDl:
+        return context.DispatchFileThreadDl(&handled);
+      case kRouteProcessFs:
+        return context.DispatchProcessFilesystem(&handled);
+      default:
+        return false;
+    }
+  };
+  if (route >= kRouteSystem && route <= kRouteProcessFs) {
+    if (!dispatch_route(route)) return false;
+    if (handled) return true;
+    handled = false;
+    route = 0;
+  }
+  if (route == 0) {
+    const uint8_t order[] = {kRouteSystem,       kRouteMemory,
+                             kRoutePthread,      kRoutePlatform,
+                             kRouteTime,         kRouteFileThreadDl,
+                             kRouteProcessFs};
+    for (uint8_t candidate : order) {
+      handled = false;
+      if (!dispatch_route(candidate)) return false;
+      if (handled) {
+        remember_route(candidate);
+        return true;
+      }
+    }
+  }
   if (external_fallback_) {
-    return external_fallback_(token, cpu, error);
+    if (external_fallback_(token, cpu, error)) {
+      remember_route(kRouteFallback);
+      return true;
+    }
+    return false;
   }
   if (error != nullptr)
     *error = "nativevm: unsupported external " + name;

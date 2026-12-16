@@ -28,6 +28,17 @@ public abstract class ViewGroup extends View implements ViewParent {
     private LayoutAnimationController mLayoutAnimation;
     private LayoutTransition mLayoutTransition;
 
+    public interface OnHierarchyChangeListener {
+        void onChildViewAdded(View parent, View child);
+        void onChildViewRemoved(View parent, View child);
+    }
+
+    private OnHierarchyChangeListener mOnHierarchyChangeListener;
+
+    public void setOnHierarchyChangeListener(OnHierarchyChangeListener listener) {
+        mOnHierarchyChangeListener = listener;
+    }
+
     public ViewGroup(Context context) {
         super(context);
     }
@@ -44,8 +55,28 @@ public abstract class ViewGroup extends View implements ViewParent {
         super(context, attrs, defStyleAttr, defStyleRes);
     }
 
+    private int childCountInternal() {
+        return mChildren == null ? 0 : mChildren.length;
+    }
+
     public int getChildCount() {
-        return mChildrenCount;
+        return childCountInternal();
+    }
+
+    @SuppressWarnings("unchecked")
+    @Override
+    public <T extends View> T findViewById(int id) {
+        if (id == NO_ID) return null;
+        if (getId() == id) return (T) this;
+        final View[] children = mChildren;
+        if (children == null) return null;
+        for (int i = 0; i < children.length; i++) {
+            View child = children[i];
+            if (child == null) continue;
+            View found = child.findViewById(id);
+            if (found != null) return (T) found;
+        }
+        return null;
     }
 
     public void setLayoutAnimation(LayoutAnimationController controller) {
@@ -72,7 +103,7 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     @Override
     protected void dispatchDraw(Canvas canvas) {
-        final int count = mChildrenCount;
+        final int count = childCountInternal();
         for (int i = 0; i < count; i++) {
             final View child = mChildren[i];
             if (child == null) continue;
@@ -95,12 +126,13 @@ public abstract class ViewGroup extends View implements ViewParent {
     }
 
     public View getChildAt(int index) {
-        if (index < 0 || index >= mChildrenCount) return null;
+        if (mChildren == null || index < 0 || index >= mChildren.length) return null;
         return mChildren[index];
     }
 
     public int indexOfChild(View child) {
-        for (int i = 0; i < mChildrenCount; i++) {
+        if (mChildren == null) return -1;
+        for (int i = 0; i < mChildren.length; i++) {
             if (mChildren[i] == child) return i;
         }
         return -1;
@@ -112,13 +144,14 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     public void addView(View child, int index) {
         if (child == null) return;
-        if (index < 0 || index > mChildrenCount) index = mChildrenCount;
-        View[] next = new View[mChildrenCount + 1];
+        final int count = childCountInternal();
+        if (index < 0 || index > count) index = count;
+        View[] next = new View[count + 1];
         for (int i = 0; i < index; i++) next[i] = mChildren[i];
         next[index] = child;
-        for (int i = index; i < mChildrenCount; i++) next[i + 1] = mChildren[i];
+        for (int i = index; i < count; i++) next[i + 1] = mChildren[i];
         mChildren = next;
-        mChildrenCount++;
+        mChildrenCount = next.length;
         // AOSP 同形：登记父指针，View.isShown()/requestLayout() 都要沿它上溯。
         child.mParent = this;
         // AOSP ViewGroup.addView(View, int)：没有布局参数时取本容器的默认参数。
@@ -148,11 +181,12 @@ public abstract class ViewGroup extends View implements ViewParent {
     public void removeView(View child) {
         int index = indexOfChild(child);
         if (index < 0) return;
-        View[] next = new View[mChildrenCount - 1];
+        final int count = childCountInternal();
+        View[] next = new View[count - 1];
         for (int i = 0; i < index; i++) next[i] = mChildren[i];
-        for (int i = index + 1; i < mChildrenCount; i++) next[i - 1] = mChildren[i];
+        for (int i = index + 1; i < count; i++) next[i - 1] = mChildren[i];
         mChildren = next;
-        mChildrenCount--;
+        mChildrenCount = next.length;
         child.mParent = null;
     }
 
@@ -206,7 +240,8 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     /** AOSP 同形：按父 spec 测量所有子项。 */
     public void measureChildren(int widthMeasureSpec, int heightMeasureSpec) {
-        for (int i = 0; i < mChildrenCount; i++) {
+        final int count = childCountInternal();
+        for (int i = 0; i < count; i++) {
             View child = mChildren[i];
             if (child == null || child.mVisibility == GONE) continue;
             measureChild(child, widthMeasureSpec, heightMeasureSpec);
@@ -258,13 +293,14 @@ public abstract class ViewGroup extends View implements ViewParent {
     }
 
     void detachViewFromParent(int index) {
-        if (index >= 0 && index < mChildrenCount && mChildren[index] != null) {
+        if (mChildren != null && index >= 0 && index < mChildren.length && mChildren[index] != null) {
             mChildren[index].mParent = null;
         }
     }
 
     void detachAllViewsFromParent() {
-        for (int i = 0; i < mChildrenCount; i++) {
+        final int count = childCountInternal();
+        for (int i = 0; i < count; i++) {
             if (mChildren[i] != null) mChildren[i].mParent = null;
         }
     }
@@ -281,7 +317,8 @@ public abstract class ViewGroup extends View implements ViewParent {
     }
 
     public void removeAllViews() {
-        for (int i = 0; i < mChildrenCount; i++) {
+        final int count = childCountInternal();
+        for (int i = 0; i < count; i++) {
             if (mChildren[i] != null) mChildren[i].mParent = null;
         }
         mChildren = new View[0];
@@ -296,15 +333,17 @@ public abstract class ViewGroup extends View implements ViewParent {
     @Override
     public void bringChildToFront(View child) {
         int index = indexOfChild(child);
-        if (index < 0 || index == mChildrenCount - 1) return;
-        View[] next = new View[mChildrenCount];
+        final int count = childCountInternal();
+        if (index < 0 || index == count - 1) return;
+        View[] next = new View[count];
         int at = 0;
-        for (int i = 0; i < mChildrenCount; i++) {
+        for (int i = 0; i < count; i++) {
             if (i == index) continue;
             next[at++] = mChildren[i];
         }
         next[at] = child;
         mChildren = next;
+        mChildrenCount = next.length;
     }
 
     // ---- ViewParent：AOSP 同形的父容器面（布局/焦点/嵌套滚动/无障碍）----
@@ -331,7 +370,8 @@ public abstract class ViewGroup extends View implements ViewParent {
     @Override
     public View findFocus() {
         if (isFocused()) return this;
-        for (int i = 0; i < mChildrenCount; i++) {
+        final int count = childCountInternal();
+        for (int i = 0; i < count; i++) {
             View child = mChildren[i];
             if (child == null) continue;
             View focused = child.findFocus();
@@ -343,7 +383,8 @@ public abstract class ViewGroup extends View implements ViewParent {
     @Override
     public void addFocusables(ArrayList<View> views, int direction, int focusableMode) {
         if (views == null || getVisibility() != VISIBLE) return;
-        for (int i = 0; i < mChildrenCount; i++) {
+        final int count = childCountInternal();
+        for (int i = 0; i < count; i++) {
             View child = mChildren[i];
             if (child != null) child.addFocusables(views, direction, focusableMode);
         }

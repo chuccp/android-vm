@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/class_linker.h"
+#include "core/execution_context.h"
 #include "vm/runtime_state.h"
 #include "core/vm_types.h"
 
@@ -92,18 +93,25 @@ class ExceptionSlot {
   operator ObjHeader*() const { return Ref(); }
   ObjHeader* operator->() const { return Ref(); }
   ObjHeader* get() const { return Ref(); }
+  ObjHeader*& ref() const { return Ref(); }
   explicit operator bool() const { return Ref() != nullptr; }
   // 宿主线程（无 GuestTask 上下文）后备槽——GC 全量根扫描须显式覆盖。
   ObjHeader*& Fallback() const { return fallback_; }
 
  private:
-  ObjHeader*& Ref() const;
+  ObjHeader*& Ref() const {
+    ExecutionContext* ctx = CurrentExecutionContext();
+    return ctx != nullptr ? ctx->pending_exception : fallback_;
+  }
   mutable ObjHeader* fallback_ = nullptr;
 };
 
 class FrameStackSlot {
  public:
-  std::vector<Frame*>& get() const;
+  std::vector<Frame*>& get() const {
+    ExecutionContext* ctx = CurrentExecutionContext();
+    return ctx != nullptr ? ctx->frame_stack : fallback_;
+  }
   operator std::vector<Frame*>&() const { return get(); }
   void push_back(Frame* f) { get().push_back(f); }
   void pop_back() { get().pop_back(); }
@@ -130,9 +138,27 @@ class FrameStackSlot {
 
 class BacktraceSlot {
  public:
-  std::vector<std::string>& get() const;
+  std::vector<std::string>& get() const {
+    ExecutionContext* ctx = CurrentExecutionContext();
+    if (ctx != nullptr) {
+      if (!ctx->throw_backtrace_materialized) {
+        MaterializeThrowBacktrace(*ctx);
+      }
+      return ctx->last_throw_backtrace;
+    }
+    return fallback_;
+  }
   operator std::vector<std::string>&() const { return get(); }
-  void clear() { get().clear(); }
+  void clear() {
+    ExecutionContext* ctx = CurrentExecutionContext();
+    if (ctx != nullptr) {
+      ctx->last_throw_site_count = 0;
+      ctx->last_throw_backtrace.clear();
+      ctx->throw_backtrace_materialized = true;
+      return;
+    }
+    fallback_.clear();
+  }
   void push_back(std::string s) { get().push_back(std::move(s)); }
   bool empty() const { return get().empty(); }
   size_t size() const { return get().size(); }

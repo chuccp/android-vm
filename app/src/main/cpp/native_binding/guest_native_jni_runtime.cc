@@ -287,19 +287,17 @@ bool GuestNativeJniRuntime::DispatchArrayAccess(size_t offset,
               Env()->functions->GetArrayLength(Env(), array)) *
           type.element_size;
       const size_t allocation_size = bytes == 0 ? 1 : bytes;
-      void* guest = runtime_->address_space().Reserve(
-          allocation_size, PROT_READ | PROT_WRITE, "jni-array-elements",
-          error);
-      if (guest == nullptr) {
+      const uint64_t guest_address =
+          runtime_->AllocateGuestMemory(allocation_size, 8, error);
+      if (guest_address == 0) {
         release_elements(type.kind, array, host, JNI_ABORT);
         cpu.SetReturnValue(0);
         return true;
       }
-      const uint64_t guest_address = reinterpret_cast<uint64_t>(guest);
       if (bytes != 0 &&
           !runtime_->address_space().Write(guest_address, host, bytes)) {
         release_elements(type.kind, array, host, JNI_ABORT);
-        runtime_->address_space().Unmap(guest_address, allocation_size, error);
+        runtime_->ReleaseGuestMemory(guest_address);
         cpu.SetReturnValue(0);
         return true;
       }
@@ -326,8 +324,7 @@ bool GuestNativeJniRuntime::DispatchArrayAccess(size_t offset,
                        reinterpret_cast<jarray>(borrowed->second.object),
                        reinterpret_cast<void*>(borrowed->second.host), mode);
       if (mode != JNI_COMMIT) {
-        runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
-                                         error);
+        runtime_->ReleaseGuestMemory(cpu.ReadX(2));
         borrowed_arrays_.erase(borrowed);
       }
       cpu.SetReturnValue(0);
@@ -364,15 +361,14 @@ bool GuestNativeJniRuntime::DispatchArrayAccess(size_t offset,
         static_cast<size_t>(Env()->functions->GetArrayLength(Env(), array)) *
         element_size;
     const size_t allocation_size = bytes == 0 ? 1 : bytes;
-    void* guest = runtime_->address_space().Reserve(
-        allocation_size, PROT_READ | PROT_WRITE, "jni-array-critical", error);
-    if (guest == nullptr) {
+    const uint64_t guest_address =
+        runtime_->AllocateGuestMemory(allocation_size, 8, error);
+    if (guest_address == 0) {
       Env()->functions->ReleasePrimitiveArrayCritical(Env(), array, host,
                                                      JNI_ABORT);
       cpu.SetReturnValue(0);
       return true;
     }
-    const uint64_t guest_address = reinterpret_cast<uint64_t>(guest);
     runtime_->address_space().Write(guest_address, host, bytes);
     borrowed_arrays_[guest_address] =
         BorrowedArray{reinterpret_cast<uint64_t>(host), cpu.ReadX(1),
@@ -396,8 +392,7 @@ bool GuestNativeJniRuntime::DispatchArrayAccess(size_t offset,
         Env(), reinterpret_cast<jarray>(borrowed->second.object),
         reinterpret_cast<void*>(borrowed->second.host), mode);
     if (mode != JNI_COMMIT) {
-      runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
-                                       error);
+      runtime_->ReleaseGuestMemory(cpu.ReadX(2));
       borrowed_arrays_.erase(borrowed);
     }
     cpu.SetReturnValue(0);
@@ -471,10 +466,9 @@ bool GuestNativeJniRuntime::DispatchPlatformSymbol(
       return finish(kBadParameter);
     }
     const size_t allocation_size = bytes == 0 ? 1 : bytes;
-    void* guest = runtime_->address_space().Reserve(
-        allocation_size, PROT_READ | PROT_WRITE, "jnigraphics-pixels", error);
-    if (guest == nullptr) return finish(kAllocationFailed);
-    const uint64_t guest_pixels = reinterpret_cast<uint64_t>(guest);
+    const uint64_t guest_pixels =
+        runtime_->AllocateGuestMemory(allocation_size, 16, error);
+    if (guest_pixels == 0) return finish(kAllocationFailed);
     std::vector<uint32_t> packed_pixels(pixel_count);
     for (size_t index = 0; index < pixel_count; ++index) {
       uint64_t slot = 0;
@@ -485,7 +479,7 @@ bool GuestNativeJniRuntime::DispatchPlatformSymbol(
     if ((bytes != 0 && !runtime_->address_space().Write(
                            guest_pixels, packed_pixels.data(), bytes)) ||
         !runtime_->address_space().WriteU64(address_output, guest_pixels)) {
-      runtime_->address_space().Unmap(guest_pixels, allocation_size, nullptr);
+      runtime_->ReleaseGuestMemory(guest_pixels);
       return finish(kAllocationFailed);
     }
     bitmap_locks_[decoded] = BitmapLock{buffer, guest_pixels, allocation_size};
@@ -504,8 +498,7 @@ bool GuestNativeJniRuntime::DispatchPlatformSymbol(
     std::memcpy(lock->second.buffer->data() + index * sizeof(uint64_t), &slot,
                 sizeof(slot));
   }
-  runtime_->address_space().Unmap(lock->second.guest_pixels, lock->second.size,
-                                  nullptr);
+  runtime_->ReleaseGuestMemory(lock->second.guest_pixels);
   bitmap_locks_.erase(lock);
   return finish(kSuccess);
 }
@@ -548,16 +541,15 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
 #define COPY_STRING_TO_GUEST(host_address, bytes, kind_value, object_value)    \
   [&]() -> uint64_t {                                                        \
     const uint64_t allocation_size = (bytes) == 0 ? 1 : (bytes);              \
-    void* guest_buffer = runtime_->address_space().Reserve(                   \
-        allocation_size, PROT_READ | PROT_WRITE, "jni-string-buffer", error); \
-    if (guest_buffer == nullptr) return 0;                                    \
-    const uint64_t guest_address = reinterpret_cast<uint64_t>(guest_buffer);  \
+    const uint64_t guest_address =                                            \
+        runtime_->AllocateGuestMemory(allocation_size, 8, error);             \
+    if (guest_address == 0) return 0;                                         \
     if ((bytes) != 0 &&                                                       \
         !runtime_->address_space().Write(guest_address,                       \
                                           reinterpret_cast<const void*>(       \
                                               host_address),                  \
                                           (bytes))) {                          \
-      runtime_->address_space().Unmap(guest_address, allocation_size, error);  \
+      runtime_->ReleaseGuestMemory(guest_address);                            \
       return 0;                                                               \
     }                                                                         \
     borrowed_strings_[guest_address] =                                        \
@@ -880,8 +872,7 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
         Env()->functions->ReleaseStringChars(
             host_env, reinterpret_cast<jstring>(borrowed->second.object),
             reinterpret_cast<const jchar*>(borrowed->second.host));
-        runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
-                                         error);
+        runtime_->ReleaseGuestMemory(cpu.ReadX(2));
         borrowed_strings_.erase(borrowed);
       }
       cpu.SetReturnValue(0);
@@ -917,8 +908,7 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
         Env()->functions->ReleaseStringUTFChars(
             host_env, reinterpret_cast<jstring>(borrowed->second.object),
             reinterpret_cast<const char*>(borrowed->second.host));
-        runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
-                                         error);
+        runtime_->ReleaseGuestMemory(cpu.ReadX(2));
         borrowed_strings_.erase(borrowed);
       }
       cpu.SetReturnValue(0);
@@ -1040,8 +1030,7 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
         Env()->functions->ReleaseStringCritical(
             host_env, reinterpret_cast<jstring>(borrowed->second.object),
             reinterpret_cast<const jchar*>(borrowed->second.host));
-        runtime_->address_space().Unmap(cpu.ReadX(2), borrowed->second.size,
-                                         error);
+        runtime_->ReleaseGuestMemory(cpu.ReadX(2));
         borrowed_strings_.erase(borrowed);
       }
       cpu.SetReturnValue(0);
@@ -1731,12 +1720,17 @@ bool GuestNativeJniRuntime::BindDirectSymbols(VClass* klass) {
 
 nativevm::NativeCallResult GuestNativeJniRuntime::CallNative(
     VMethod* method, const std::vector<uint64_t>& arguments) {
+  return CallNative(method, arguments.data(), arguments.size());
+}
+
+nativevm::NativeCallResult GuestNativeJniRuntime::CallNative(
+    VMethod* method, const uint64_t* arguments, size_t count) {
   if (runtime_ == nullptr || method == nullptr || method->guest_native_pc == 0) {
     nativevm::NativeCallResult result;
     result.error = "nativevm: native method has no guest binding";
     return result;
   }
-  return runtime_->CallInternal(method->guest_native_pc, arguments);
+  return runtime_->CallInternal(method->guest_native_pc, arguments, count);
 }
 
 }  // namespace dexvm::jni

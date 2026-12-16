@@ -390,90 +390,6 @@ Value TlsNativeOpen(VMState& state, VObject* self, const Value* args, size_t n, 
   return MakeStr(state, Utf8ToUtf16(metadata), ok);
 }
 
-#if defined(__ANDROID__)
-// TEMP BRIDGE（feed 解锁工作项；正式修复后移除）：
-// 加固壳（SecNeo）使 NetworkMonitorDecorator 构造器在本 VM 下拿到四个空串
-// （壳 native 以 NewStringUTF("") 造键 → H.d("")=""），java8 Set.of 判重抛
-// IllegalArgumentException → 模块 ServiceManifest 的 BuilderDecorator 实例化
-// 循环整体中止（b1.h catch Exception 返回 null；u0.a=false 不走 ServiceLoader
-// 兜底）→ GlobalRequestDecorator 的全局头拦截器缺席 → appcloud2 拒绝请求
-// （"za 消息头不能为空"）→ 底栏动态配置失败、feed 无法初始化。
-// 过渡方案：按 guest 自己的 app/n0/a.b()（AppBuildInfo）结果补 x-app-za。
-namespace {
-
-bool ContainsIgnoreCase(const std::string& hay, const char* needle) {
-  const size_t n = std::strlen(needle);
-  if (hay.size() < n) return false;
-  for (size_t i = 0; i + n <= hay.size(); i++) {
-    bool match = true;
-    for (size_t k = 0; k < n; k++) {
-      if (::tolower(static_cast<unsigned char>(hay[i + k])) !=
-          ::tolower(static_cast<unsigned char>(needle[k]))) {
-        match = false;
-        break;
-      }
-    }
-    if (match) return true;
-  }
-  return false;
-}
-
-// guest 侧 AppBuildInfo（x-app-za 真实值）一次性求值；失败返回空。
-std::string ComputeZaHeader(VMState& state) {
-  static std::string cached;
-  if (!cached.empty()) return cached;
-  if (state.linker == nullptr) return {};
-  VClass* k = state.linker->FindClass("Lcom/zhihu/android/app/n0/a;");
-  VMethod* bm = nullptr;
-  if (k != nullptr) {
-    for (auto& m : k->direct_methods) {
-      if (m.name == "b" && m.return_type == "Ljava/lang/String;" && m.param_types.empty()) {
-        bm = &m;
-        break;
-      }
-    }
-  }
-  if (bm == nullptr) return {};
-  ObjHeader* saved = state.pending_exception;
-  state.pending_exception = nullptr;
-  Value r{};
-  if (InvokeMethod(state, bm, nullptr, 0, &r) && state.pending_exception == nullptr &&
-      r.ref != nullptr && r.ref->klass != nullptr &&
-      r.ref->klass->descriptor == "Ljava/lang/String;") {
-    cached = reinterpret_cast<VString*>(r.ref)->ToModifiedUtf8();
-  }
-  state.pending_exception = saved;
-  return cached;
-}
-
-// 仅对 appcloud2 的 HTTP 请求头块注入一次 x-app-za（缺省时）。
-std::string MaybeInjectZaHeader(VMState& state, std::string bytes) {
-  static const char* kMethods[] = {"GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD "};
-  bool is_request = false;
-  for (const char* m : kMethods) {
-    if (bytes.compare(0, std::strlen(m), m) == 0) {
-      is_request = true;
-      break;
-    }
-  }
-  if (!is_request) return bytes;
-  const size_t head_end = bytes.find("\r\n\r\n");
-  if (head_end == std::string::npos) return bytes;
-  const std::string head = bytes.substr(0, head_end);
-  if (!ContainsIgnoreCase(head, "Host: appcloud2.zhihu.com")) return bytes;
-  if (ContainsIgnoreCase(head, "x-app-za:")) return bytes;
-  const std::string value = ComputeZaHeader(state);
-  if (value.empty()) return bytes;
-  const std::string injected = "x-app-za: " + value + "\r\n";
-  bytes.insert(head_end + 2, injected);
-  __android_log_print(ANDROID_LOG_INFO, "DexVmTls", "inject x-app-za (%zu bytes)",
-                      value.size());
-  return bytes;
-}
-
-}  // namespace
-#endif
-
 Value TlsNativeWrite(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   *ok = true;
@@ -493,9 +409,6 @@ Value TlsNativeWrite(VMState& state, VObject* self, const Value* args, size_t n,
   }
   if (len == 0) return Value{};
   std::string bytes = ReadGuestBytes(data, off, len);
-#if defined(__ANDROID__)
-  bytes = MaybeInjectZaHeader(state, std::move(bytes));
-#endif
   TLS_LOG("guest write begin handle=%lld bytes=%d", static_cast<long long>(handle), len);
   const int64_t id = TlsQueueWrite(handle, bytes);
   TlsReply reply;

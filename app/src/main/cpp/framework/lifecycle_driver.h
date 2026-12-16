@@ -64,6 +64,7 @@ void InstallResourceSeam();
 struct PhaseRecord {
   std::string name;
   int64_t elapsed_ms = 0;
+  int64_t elapsed_us = 0;  // 微秒级耗时，供 perf_snapshot / 细粒度归因使用
   bool ok = false;
   std::string error;  // 失败原因（含 guest 异常类与消息）
 };

@@ -11,6 +11,7 @@
 //   - dex_file-inl.h:270-275    GetTryItems：try_item 数组在 insns 后 4 对齐
 #include "dex/dex_file.h"
 
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -169,10 +170,11 @@ struct DexFile::Impl {
 
   // GetString 的 MUTF-8 解码缓存（懒填充；预分配保证引用稳定）。
   mutable std::vector<std::string> strings;
-  mutable std::vector<uint8_t> string_state;  // 0=未解码 1=已解码 2=解码失败
+  mutable std::unique_ptr<std::atomic<uint8_t>[]> string_state;
+  mutable std::mutex strings_mutex;
 
-  // descriptor -> class_def 下标（懒建）。
-  mutable bool descriptor_index_ready = false;
+  // descriptor -> class_def 下标（懒建）。首次查找会并发发生，必须只建一次。
+  mutable std::once_flag descriptor_index_once;
   mutable std::unordered_map<std::string_view, uint32_t> descriptor_index;
 
   // code_off -> CodeItem（懒解析；node-based 容器保证指针稳定）。
@@ -277,7 +279,8 @@ bool DexFile::Impl::ParseTables(std::string* error) {
 
   // 缓存预分配（引用稳定）。
   strings.resize(string_ids_size);
-  string_state.assign(string_ids_size, 0);
+  string_state = std::make_unique<std::atomic<uint8_t>[]>(string_ids_size);
+  for (uint32_t i = 0; i < string_ids_size; ++i) string_state[i].store(0, std::memory_order_relaxed);
   return true;
 }
 
@@ -286,22 +289,25 @@ const std::string& DexFile::Impl::GetStringCached(uint32_t idx) const {
   if (idx >= string_ids_size) {
     return kEmpty;
   }
-  if (string_state[idx] == 0) {
-    std::string out;
-    bool ok = false;
-    uint32_t off = Rd32(data + string_ids_off + idx * 4);
-    if (off < file_size) {
-      const uint8_t* p = data + off;
-      const uint8_t* end = data + file_size;
-      uint32_t utf16_size = 0;
-      // string_data_item: uleb utf16_size + MUTF-8 数据 + NUL。
-      if (ReadUleb128(&p, end, &utf16_size)) {
-        ok = DecodeMutf8(p, static_cast<size_t>(end - p), &out,
-                         /*lossy=*/false);
+  if (string_state[idx].load(std::memory_order_acquire) == 0) {
+    std::lock_guard<std::mutex> lock(strings_mutex);
+    if (string_state[idx].load(std::memory_order_relaxed) == 0) {
+      std::string out;
+      bool ok = false;
+      uint32_t off = Rd32(data + string_ids_off + idx * 4);
+      if (off < file_size) {
+        const uint8_t* p = data + off;
+        const uint8_t* end = data + file_size;
+        uint32_t utf16_size = 0;
+        // string_data_item: uleb utf16_size + MUTF-8 数据 + NUL。
+        if (ReadUleb128(&p, end, &utf16_size)) {
+          ok = DecodeMutf8(p, static_cast<size_t>(end - p), &out,
+                           /*lossy=*/false);
+        }
       }
+      strings[idx] = std::move(out);
+      string_state[idx].store(ok ? 1 : 2, std::memory_order_release);
     }
-    strings[idx] = std::move(out);
-    string_state[idx] = ok ? 1 : 2;
   }
   return strings[idx];
 }
@@ -719,15 +725,15 @@ const ClassDef& DexFile::GetClassDef(uint32_t i) const {
 
 int DexFile::FindClassDefIndexByDescriptor(std::string_view descriptor) const {
   Impl* impl = impl_.get();
-  if (!impl->descriptor_index_ready) {
+  std::call_once(impl->descriptor_index_once, [this, impl]() {
+    impl->descriptor_index.reserve(impl->class_defs.size());
     for (uint32_t i = 0; i < impl->class_defs.size(); ++i) {
       std::string_view desc = GetTypeDescriptor(impl->class_defs[i].class_idx);
       // 首个定义优先（与 ART FindClassDef 的二分查找一致：class_def 按
       // class_idx 升序，重复项取第一个）。
       impl->descriptor_index.emplace(desc, i);
     }
-    impl->descriptor_index_ready = true;
-  }
+  });
   auto it = impl->descriptor_index.find(descriptor);
   if (it == impl->descriptor_index.end()) {
     return -1;

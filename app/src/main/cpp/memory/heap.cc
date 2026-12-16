@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <utility>
 
 #if defined(__ANDROID__)
@@ -103,21 +104,82 @@ void VisitGlobalStackRanges(StackRangeAddFn add, void* arg) {
   for (const auto& e : snapshot) e.first(e.second, add, arg);
 }
 
+bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_out) {
+  if (base_out == nullptr) return false;
+  *base_out = nullptr;
+  if (region_count_ >= kMaxRegions) {
+    HeapLog("region limit reached (%zu); refusing %zu bytes", kMaxRegions, size);
+    return false;
+  }
+  uint8_t* base = static_cast<uint8_t*>(
+      ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (base == MAP_FAILED) return false;
+  const size_t slots = (size / kAlign + 63) / 64;
+  auto* starts = new (std::nothrow) std::atomic<uint64_t>[slots];
+  if (starts == nullptr) {
+    ::munmap(base, size);
+    return false;
+  }
+  for (size_t i = 0; i < slots; ++i) {
+    starts[i].store(0, std::memory_order_relaxed);
+  }
+  Region& r = regions_[region_count_];
+  r.base = base;
+  r.size = size;
+  r.used.store(initial_used, std::memory_order_relaxed);
+  r.starts = starts;
+  ++region_count_;
+  *base_out = base;
+  return true;
+}
+
+void Heap::MarkStartLocked(void* p) {
+  if (p == nullptr) return;
+  const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+  for (size_t i = 0; i < region_count_; ++i) {
+    Region& r = regions_[i];
+    if (r.starts == nullptr) continue;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+    if (a < base || a >= base + r.size) continue;
+    const size_t idx = (a - base) / kAlign;
+    r.starts[idx >> 6].fetch_or(1ull << (idx & 63), std::memory_order_relaxed);
+    return;
+  }
+}
+
+void Heap::ClearStartLocked(void* p) {
+  if (p == nullptr) return;
+  const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+  for (size_t i = 0; i < region_count_; ++i) {
+    Region& r = regions_[i];
+    if (r.starts == nullptr) continue;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+    if (a < base || a >= base + r.size) continue;
+    const size_t idx = (a - base) / kAlign;
+    r.starts[idx >> 6].fetch_and(~(1ull << (idx & 63)),
+                                  std::memory_order_relaxed);
+    return;
+  }
+}
+
 Heap::Heap(size_t capacity)
     : id_(g_next_heap_id.fetch_add(1, std::memory_order_relaxed)), capacity_(capacity) {
-  Region r;
-  r.size = 8 * 1024 * 1024;
-  r.base = static_cast<uint8_t*>(
-      ::mmap(nullptr, r.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  r.used = 0;
-  if (r.base != MAP_FAILED) {
-    regions_.push_back(r);
-    HeapLog("new region %p..%p (initial)", r.base, r.base + r.size);
+  // 降低启动期大量分配触发的 unordered_map 反复 rehash；小容量测试堆按比例缩小。
+  allocations_.reserve(std::min<size_t>(65536, capacity_ / 128 + 256));
+  constexpr size_t kInitialRegionSize = 8 * 1024 * 1024;
+  uint8_t* base = nullptr;
+  if (CreateRegionLocked(kInitialRegionSize, 0, &base)) {
+    published_region_count_.store(region_count_, std::memory_order_release);
+    HeapLog("new region %p..%p (initial)", base, base + kInitialRegionSize);
   }
 }
 
 Heap::~Heap() {
-  for (auto& r : regions_) ::munmap(r.base, r.size);
+  for (size_t i = 0; i < region_count_; ++i) {
+    Region& r = regions_[i];
+    delete[] r.starts;
+    if (r.base != nullptr) ::munmap(r.base, r.size);
+  }
 }
 
 // ---- GC 独占锁 ----
@@ -134,7 +196,7 @@ Heap::GcExclusiveLock::~GcExclusiveLock() {
 }
 
 void Heap::AssertNoGcLock(const char* api) const {
-#if !defined(NDEBUG)
+#if defined(DEXVM_HEAP_SELF_LOCK_CHECK)
   if (g_gc_lock_owner == this) {
     std::fprintf(stderr,
                  "heap self-lock: public API %s called on the thread that "
@@ -151,7 +213,8 @@ void Heap::AssertNoGcLock(const char* api) const {
 
 bool Heap::InAnyRegionLocked(const void* p, size_t size) const {
   const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-  for (const Region& r : regions_) {
+  for (size_t i = 0; i < region_count_; ++i) {
+    const Region& r = regions_[i];
     const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
     if (a >= base && a + size <= base + r.size) return true;
   }
@@ -166,43 +229,67 @@ void* Heap::AllocRawLocked(size_t size) {
     fit->second.pop_back();
     // 不变量：空闲链块必须落在某个 region 内（坏块=堆元数据被踩，
     // 直接复用会把「野指针」交给 new (mem) VObject() → SEGV_ACCERR 写保护页）。
-    // 发现坏块：丢弃并记账诊断，继续尝试下一条/走 bump。
-    if (!InAnyRegionLocked(p, size)) {
+    // 校验时直接拿到归属 region，随后直接置位图 bit，避免再次全 region 扫描。
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    Region* owner = nullptr;
+    for (size_t i = 0; i < region_count_; ++i) {
+      Region& r = regions_[i];
+      const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+      if (a >= base && a + size <= base + r.size) {
+        owner = &r;
+        break;
+      }
+    }
+    if (owner == nullptr || owner->starts == nullptr) {
       bad_free_blocks_++;
       HeapLog("BAD-FREE-BLOCK free_lists_[%zu] p=%p regions=%zu (dropped)",
-              size, p, regions_.size());
+              size, p, region_count_);
       continue;
     }
     allocations_[p] = {size, NextObjectIdentity()};
     used_ += size;
     std::memset(p, 0, size);
+    {
+      const uintptr_t base = reinterpret_cast<uintptr_t>(owner->base);
+      const size_t idx = (a - base) / kAlign;
+      owner->starts[idx >> 6].fetch_or(1ull << (idx & 63), std::memory_order_relaxed);
+    }
     return p;
   }
-  // 2. arena bump
+  // 2. arena bump（从上次成功的 region 开始尝试，避免每次从 0 扫满区）
   if (used_ + size > capacity_) return nullptr;
-  for (auto& r : regions_) {
-    if (r.used + size <= r.size) {
-      void* p = r.base + r.used;
-      r.used += size;
-      allocations_[p] = {size, NextObjectIdentity()};
-      used_ += size;
-      std::memset(p, 0, size);
-      return p;
+  if (region_count_ != 0) {
+    const size_t start = bump_hint_ < region_count_ ? bump_hint_ : 0;
+    for (size_t n = 0; n < region_count_; ++n) {
+      const size_t i = (start + n) % region_count_;
+      Region& r = regions_[i];
+      const size_t cur = r.used.load(std::memory_order_relaxed);
+      if (cur + size <= r.size) {
+        void* p = r.base + cur;
+        r.used.store(cur + size, std::memory_order_release);
+        allocations_[p] = {size, NextObjectIdentity()};
+        used_ += size;
+        std::memset(p, 0, size);
+        // 已知 region：直接置位图 bit，避免 MarkStartLocked 再扫一遍 region。
+        const size_t idx = cur / kAlign;
+        r.starts[idx >> 6].fetch_or(1ull << (idx & 63), std::memory_order_relaxed);
+        bump_hint_ = i;
+        return p;
+      }
     }
   }
-  size_t rs = size < 8 * 1024 * 1024 ? 8 * 1024 * 1024 : size;
-  Region r;
-  r.base = static_cast<uint8_t*>(
-      ::mmap(nullptr, rs, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  if (r.base == MAP_FAILED) return nullptr;
-  r.size = rs;
-  r.used = size;
+  const size_t rs = size < 8 * 1024 * 1024 ? 8 * 1024 * 1024 : size;
+  uint8_t* base = nullptr;
+  if (!CreateRegionLocked(rs, size, &base)) return nullptr;
   used_ += size;
-  void* p = r.base;
+  void* p = base;
   std::memset(p, 0, size);
-  regions_.push_back(r);
   allocations_[p] = {size, NextObjectIdentity()};
-  HeapLog("new region %p..%p used=%zu total=%zu", r.base, r.base + rs, size, used_);
+  Region& created = regions_[region_count_ - 1];
+  created.starts[0].fetch_or(1ull, std::memory_order_relaxed);
+  bump_hint_ = region_count_ - 1;
+  published_region_count_.store(region_count_, std::memory_order_release);
+  HeapLog("new region %p..%p used=%zu total=%zu", base, base + rs, size, used_);
   return p;
 }
 
@@ -224,9 +311,11 @@ Heap::PtrShape Heap::ClassifyPtrLocked(const void* p, const void** owner,
   if (allocations_.find(key) != allocations_.end()) return PtrShape::kHeapStart;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
   bool in_alloc_zone = false;
-  for (const Region& r : regions_) {
-    uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
-    if (addr >= base && addr < base + r.used) {
+  for (size_t i = 0; i < region_count_; ++i) {
+    const Region& r = regions_[i];
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+    const size_t used = r.used.load(std::memory_order_relaxed);
+    if (addr >= base && addr < base + used) {
       in_alloc_zone = true;
       break;
     }
@@ -279,7 +368,10 @@ void Heap::SweepLocked(const std::vector<void*>& live) {
     used += it->second.size;
   }
   for (const auto& [p, info] : allocations_) {
-    if (next.find(p) == next.end()) free_lists_[info.size].push_back(p);
+    if (next.find(p) == next.end()) {
+      free_lists_[info.size].push_back(p);
+      ClearStartLocked(p);
+    }
   }
   allocations_.swap(next);
   used_ = used;
@@ -361,7 +453,9 @@ void* Heap::Alloc(size_t size) {
   // 本线程已持 GC 独占锁时的嵌套分配直接失败（防自锁；§8.1 要求分配路径
   // 不得在持写锁状态下进入 GC，反向亦然——GC 期间不允许继续分配）。
   // 其他线程在 GC 期间分配则正常阻塞在 mu_ 上，GC 结束后继续。
+#if defined(DEXVM_HEAP_SELF_LOCK_CHECK)
   if (g_gc_lock_owner == this) return nullptr;
+#endif
 
   void* p = nullptr;
   GcTriggerFn trigger = nullptr;
@@ -369,14 +463,8 @@ void* Heap::Alloc(size_t size) {
   {
     runtime_lib::VmSharedMutexUniqueLock lock(mu_);
     p = AllocRawLocked(size);
-    // 分配点不变量：返回块必须落在 region 内（否则调用方 new (mem) 会写坏页
-    // → SEGV_ACCERR）。坏块按分配失败处理（抛 OOM 可 catch），不让线程死。
-    if (p != nullptr && !InAnyRegionLocked(p, size)) {
-      bad_free_blocks_++;
-      HeapLog("BAD-ALLOC p=%p size=%zu regions=%zu (treated as OOM)", p, size,
-              regions_.size());
-      p = nullptr;
-    }
+    // AllocRawLocked 在返回前已校验空闲链块并保证 bump/new-region 落在 region
+    // 内；这里不再重复 O(#regions) 扫区（每次分配热路径少一次全 region 遍历）。
     trigger = gc_trigger_;
     trigger_ctx = gc_ctx_;
   }
@@ -406,9 +494,35 @@ void* Heap::Alloc(size_t size) {
 }
 
 bool Heap::IsHeapStart(const void* p) const {
+  if (p == nullptr) return false;
   AssertNoGcLock("IsHeapStart");
-  runtime_lib::VmSharedLock lock(mu_);
-  return IsHeapStartLocked(p);
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  if ((addr & (kAlign - 1)) != 0) return false;
+  const size_t count = published_region_count_.load(std::memory_order_acquire);
+  // 先查最近发布的 4 个 region（分配局部性所在；region 元数据发布后只读，
+  // acquire 计数建立 happens-before）。直接读成员表，不经过 thread_local——
+  // libdexvm 被 dlopen 时动态 TLS resolver 在每次 CheckRef 热路径上都很贵。
+  const size_t recent_begin = count > 4 ? count - 4 : 0;
+  for (size_t i = count; i > recent_begin;) {
+    const Region& r = regions_[--i];
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+    if (addr < base || addr >= base + r.size) continue;
+    if (r.starts == nullptr) return false;
+    const size_t idx = (addr - base) / kAlign;
+    const uint64_t word = r.starts[idx >> 6].load(std::memory_order_relaxed);
+    return (word & (1ull << (idx & 63))) != 0;
+  }
+  // 未命中最近 region：回退全表线性扫描（旧对象/老 region 场景）。
+  for (size_t i = recent_begin; i > 0;) {
+    const Region& r = regions_[--i];
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+    if (addr < base || addr >= base + r.size) continue;
+    if (r.starts == nullptr) return false;
+    const size_t idx = (addr - base) / kAlign;
+    const uint64_t word = r.starts[idx >> 6].load(std::memory_order_relaxed);
+    return (word & (1ull << (idx & 63))) != 0;
+  }
+  return false;
 }
 
 uint32_t Heap::ObjectIdentity(const void* p) const {
@@ -421,11 +535,14 @@ uint32_t Heap::ObjectIdentity(const void* p) const {
 bool Heap::IsHeapPointer(const void* p) const {
   if (p == nullptr) return false;
   AssertNoGcLock("IsHeapPointer");
-  runtime_lib::VmSharedLock lock(mu_);
   const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-  for (const Region& r : regions_) {
+  const size_t count = published_region_count_.load(std::memory_order_acquire);
+  // 反向扫描：新 region/近期对象通常在数组尾部，与分配局部性一致。
+  for (size_t i = count; i > 0; --i) {
+    const Region& r = regions_[i - 1];
     const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
-    if (addr >= base && addr < base + r.used) return true;
+    const size_t used = r.used.load(std::memory_order_acquire);
+    if (addr >= base && addr < base + used) return true;
   }
   return false;
 }

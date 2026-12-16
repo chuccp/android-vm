@@ -104,6 +104,7 @@ void RegisterContextPermissionDefinition(const std::string& owner_package,
                                          std::string owner_certificate);
 bool ContextHasPermission(const std::string& permission);
 std::string GetContextPackageName();
+const std::string& CtxPackageNameRef();
 uint32_t GetContextProcessPid();
 uint32_t GetContextProcessUid();
 void SetContextApkPath(const std::string& path);

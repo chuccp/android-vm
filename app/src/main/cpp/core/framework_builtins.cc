@@ -75,6 +75,7 @@ std::set<std::string> g_ctx_granted_permissions;
 std::set<std::string> g_ctx_pending_permission_revocations;
 std::map<std::string, uint32_t> g_ctx_permission_max_sdk;
 std::string g_ctx_package_name;
+std::atomic<bool> g_ctx_package_name_ready{false};
 std::string g_ctx_signing_certificate;
 struct ContextPermissionDefinition {
   std::string owner_package;
@@ -1541,6 +1542,8 @@ bool ContextHasPermission(const std::string& permission) {
 void SetContextPackageName(const std::string& package_name) {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_ctx_package_name = package_name;
+  g_ctx_package_name_ready.store(!g_ctx_package_name.empty(),
+                                 std::memory_order_release);
 }
 void SetContextSigningCertificate(std::string certificate) {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
@@ -1557,7 +1560,13 @@ void RegisterContextPermissionDefinition(const std::string& owner_package,
                                   std::move(owner_certificate)};
 }
 std::string GetContextPackageName() {
+  if (g_ctx_package_name_ready.load(std::memory_order_acquire)) {
+    return g_ctx_package_name;
+  }
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_ctx_package_name;
+}
+const std::string& CtxPackageNameRef() {
   return g_ctx_package_name;
 }
 uint32_t GetContextProcessPid() {
@@ -2163,20 +2172,50 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
       MakeClass(linker, &all, "Landroid/system/OsConstants;", object, 0,
                 pub | kAccFinal);
   if (os_constants != nullptr) {
-    AddStaticField(os_constants, "_SC_NPROCESSORS_CONF", "I");
-    AddStaticField(os_constants, "_SC_NPROCESSORS_ONLN", "I");
-    AddStaticField(os_constants, "_SC_PAGESIZE", "I");
-    AddStaticField(os_constants, "R_OK", "I");
-    AddStaticField(os_constants, "SEEK_SET", "I");
-    AddStaticField(os_constants, "SEEK_CUR", "I");
-    AddStaticField(os_constants, "SEEK_END", "I");
-    os_constants->static_storage[0].i = 96;
-    os_constants->static_storage[1].i = 97;
-    os_constants->static_storage[2].i = 39;
-    os_constants->static_storage[3].i = 4;
-    os_constants->static_storage[4].i = 0;
-    os_constants->static_storage[5].i = 1;
-    os_constants->static_storage[6].i = 2;
+    struct OsConstDef { const char* name; int32_t value; };
+    static const OsConstDef kOsConsts[] = {
+        {"_SC_NPROCESSORS_CONF", 96}, {"_SC_NPROCESSORS_ONLN", 97},
+        {"_SC_PAGESIZE", 39}, {"R_OK", 4}, {"W_OK", 2}, {"X_OK", 1},
+        {"F_OK", 0}, {"SEEK_SET", 0}, {"SEEK_CUR", 1}, {"SEEK_END", 2},
+        {"SIGHUP", 1}, {"SIGINT", 2}, {"SIGQUIT", 3}, {"SIGILL", 4},
+        {"SIGTRAP", 5}, {"SIGABRT", 6}, {"SIGBUS", 7}, {"SIGFPE", 8},
+        {"SIGKILL", 9}, {"SIGUSR1", 10}, {"SIGSEGV", 11}, {"SIGUSR2", 12},
+        {"SIGPIPE", 13}, {"SIGALRM", 14}, {"SIGTERM", 15}, {"SIGSTKFLT", 16}, {"SIGCHLD", 17},
+        {"SIGCONT", 18}, {"SIGSTOP", 19}, {"SIGTSTP", 20}, {"SIGTTIN", 21},
+        {"SIGTTOU", 22}, {"SIGURG", 23}, {"SIGXCPU", 24}, {"SIGXFSZ", 25},
+        {"SIGVTALRM", 26}, {"SIGPROF", 27}, {"SIGWINCH", 28}, {"SIGIO", 29},
+        {"SIGPWR", 30}, {"SIGSYS", 31},
+        {"EPERM", 1}, {"ENOENT", 2}, {"ESRCH", 3}, {"EINTR", 4}, {"EIO", 5},
+        {"ENXIO", 6}, {"E2BIG", 7}, {"ENOEXEC", 8}, {"EBADF", 9},
+        {"ECHILD", 10}, {"EAGAIN", 11}, {"ENOMEM", 12}, {"EACCES", 13},
+        {"EFAULT", 14}, {"EBUSY", 16}, {"EEXIST", 17}, {"EXDEV", 18},
+        {"ENODEV", 19}, {"ENOTDIR", 20}, {"EISDIR", 21}, {"EINVAL", 22},
+        {"ENFILE", 23}, {"EMFILE", 24}, {"ENOTTY", 25}, {"ENOSPC", 28},
+        {"ESPIPE", 29}, {"EROFS", 30}, {"EPIPE", 32}, {"EDOM", 33},
+        {"ERANGE", 34}, {"ENAMETOOLONG", 36}, {"ENOSYS", 38},
+        {"ENOTEMPTY", 39}, {"ELOOP", 40}, {"ECONNRESET", 104},
+        {"ETIMEDOUT", 110}, {"ECONNREFUSED", 111},
+        {"O_RDONLY", 0}, {"O_WRONLY", 1}, {"O_RDWR", 2}, {"O_CREAT", 0100},
+        {"O_EXCL", 0200}, {"O_TRUNC", 01000}, {"O_APPEND", 02000},
+        {"O_NONBLOCK", 04000}, {"O_CLOEXEC", 02000000},
+        {"STDIN_FILENO", 0}, {"STDOUT_FILENO", 1}, {"STDERR_FILENO", 2},
+        {"AF_UNSPEC", 0}, {"AF_UNIX", 1}, {"AF_INET", 2}, {"AF_INET6", 10},
+        {"SOCK_STREAM", 1}, {"SOCK_DGRAM", 2}, {"SOCK_RAW", 3},
+        {"IPPROTO_IP", 0}, {"IPPROTO_ICMP", 1}, {"IPPROTO_TCP", 6},
+        {"IPPROTO_UDP", 17}, {"IPPROTO_IPV6", 41}, {"SOL_SOCKET", 1},
+        {"SO_REUSEADDR", 2}, {"SO_RCVBUF", 8}, {"SO_SNDBUF", 7},
+        {"SO_KEEPALIVE", 9}, {"SO_LINGER", 13}, {"SO_RCVTIMEO", 20},
+        {"SO_SNDTIMEO", 21}, {"SHUT_RD", 0}, {"SHUT_WR", 1},
+        {"SHUT_RDWR", 2}, {"PROT_NONE", 0}, {"PROT_READ", 1},
+        {"PROT_WRITE", 2}, {"PROT_EXEC", 4}, {"MAP_SHARED", 1},
+        {"MAP_PRIVATE", 2}, {"MAP_FIXED", 0x10}, {"MAP_ANONYMOUS", 0x20},
+        {"WNOHANG", 1}, {"WUNTRACED", 2},
+    };
+    size_t idx = 0;
+    for (const OsConstDef& def : kOsConsts) {
+      AddStaticField(os_constants, def.name, "I");
+      os_constants->static_storage[idx++].i = def.value;
+    }
   }
   VClass* os_cls = MakeClass(linker, &all, "Landroid/system/Os;", object, 0, pub | kAccFinal);
   if (os_cls != nullptr) {

@@ -1,3 +1,4 @@
+#include <functional>
 #include "nativevm/elf_image.h"
 
 #include <sys/mman.h>
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <string_view>
 
 namespace dexvm::nativevm {
 namespace {
@@ -474,7 +476,7 @@ bool ElfImage::ReadDependencies(const std::vector<uint8_t> &bytes,
 std::unique_ptr<ElfImage>
 ElfImage::Load(GuestAddressSpace &address_space,
                const std::vector<uint8_t> &bytes, const std::string &guest_path,
-               const std::map<std::string, uint64_t> &external_symbols,
+               const std::map<std::string, uint64_t, std::less<>> &external_symbols,
                uint32_t generation, std::string *error,
                const std::set<std::string> &external_ifunc_symbols,
                TlsOffsetAllocator tls_offset_allocator,
@@ -545,6 +547,8 @@ ElfImage::Load(GuestAddressSpace &address_space,
 
   std::vector<SymbolEntry> symbols;
   bool dynsym_found = false;
+  size_t dynstr_offset = 0;
+  size_t dynstr_size = 0;
   for (const SectionHeader &section : parsed.sections) {
     if (section.type != kShtDynsym || section.entsize < 24 ||
         section.offset > bytes.size() ||
@@ -558,6 +562,8 @@ ElfImage::Load(GuestAddressSpace &address_space,
       break;
     }
     dynsym_found = true;
+    dynstr_offset = static_cast<size_t>(string_section.offset);
+    dynstr_size = static_cast<size_t>(string_section.size);
     const size_t count = static_cast<size_t>(section.size / section.entsize);
     for (size_t i = 0; i < count; ++i) {
       const size_t offset =
@@ -602,21 +608,25 @@ ElfImage::Load(GuestAddressSpace &address_space,
     return nullptr;
   }
 
-  auto symbol_name = [&](uint32_t symbol_index) {
-    if (symbol_index >= symbols.size())
-      return std::string();
-    const size_t string_start = 0;
-    (void)string_start;
-    for (const SectionHeader &section : parsed.sections) {
-      if (section.type != kShtDynsym || section.link >= parsed.sections.size())
-        continue;
-      const SectionHeader &strings = parsed.sections[section.link];
-      return ReadCString(bytes,
-                         static_cast<size_t>(strings.offset) +
-                             symbols[symbol_index].name_offset,
-                         static_cast<size_t>(strings.offset + strings.size));
+  auto symbol_name_view = [&](uint32_t symbol_index) -> std::string_view {
+    if (symbol_index >= symbols.size() || dynstr_size == 0 ||
+        symbols[symbol_index].name_offset >= dynstr_size) {
+      return {};
     }
-    return std::string();
+    const size_t start =
+        dynstr_offset + static_cast<size_t>(symbols[symbol_index].name_offset);
+    const size_t limit = dynstr_offset + dynstr_size;
+    if (start >= bytes.size() || limit > bytes.size() || start >= limit) {
+      return {};
+    }
+    const char* begin = reinterpret_cast<const char*>(bytes.data() + start);
+    const size_t max_length = limit - start;
+    const void* nul = std::memchr(begin, '\0', max_length);
+    const size_t length =
+        nul == nullptr ? max_length
+                       : static_cast<size_t>(static_cast<const char*>(nul) -
+                                             begin);
+    return std::string_view(begin, length);
   };
 
   std::map<uint16_t, std::string> version_names;
@@ -685,12 +695,13 @@ ElfImage::Load(GuestAddressSpace &address_space,
       break;
     }
   }
-  auto symbol_version = [&](uint32_t symbol_index) {
+  auto symbol_version = [&](uint32_t symbol_index)
+      -> std::pair<std::string_view, bool> {
     if (version_symbols == nullptr ||
         symbol_index >= version_symbols->size / sizeof(uint16_t) ||
         version_symbols->offset + symbol_index * sizeof(uint16_t) + 2 >
             bytes.size()) {
-      return std::pair<std::string, bool>{};
+      return {};
     }
     uint16_t value = 0;
     std::memcpy(&value,
@@ -698,24 +709,28 @@ ElfImage::Load(GuestAddressSpace &address_space,
                     symbol_index * sizeof(uint16_t),
                 sizeof(value));
     auto name = version_names.find(value & 0x7fffu);
-    return std::pair<std::string, bool>{
-        name == version_names.end() ? std::string() : name->second,
-        (value & 0x8000u) != 0};
+    return {name == version_names.end() ? std::string_view()
+                                        : std::string_view(name->second),
+            (value & 0x8000u) != 0};
   };
   for (uint32_t index = 0; index < symbols.size(); ++index) {
     const auto [version, hidden] = symbol_version(index);
     if (version.empty())
       continue;
-    const std::string name = symbol_name(index);
-    if (!name.empty()) {
-      image->versioned_symbols_[name + (hidden ? "@" : "@@") + version] =
-          version;
+    const std::string_view name_view = symbol_name_view(index);
+    if (!name_view.empty()) {
+      std::string versioned_name(name_view);
+      versioned_name += hidden ? "@" : "@@";
+      versioned_name += version;
+      image->versioned_symbols_[versioned_name] = std::string(version);
     }
-    auto symbol = image->symbols_.find(name);
+    auto symbol = image->symbols_.find(name_view);
     if (symbol == image->symbols_.end())
       continue;
     GuestSymbol aliased = symbol->second;
-    aliased.name = name + (hidden ? "@" : "@@") + version;
+    aliased.name.assign(name_view);
+    aliased.name += hidden ? "@" : "@@";
+    aliased.name += version;
     image->symbols_[aliased.name] = std::move(aliased);
   }
 
@@ -918,10 +933,12 @@ ElfImage::Load(GuestAddressSpace &address_space,
         }
         return false;
       }
-      std::string name = symbol_name(symbol_index);
+      const std::string_view name = symbol_name_view(symbol_index);
       const bool symbol_is_ifunc =
           (symbols[symbol_index].info & 0xFu) == kSttGnuIfunc ||
-          external_ifunc_symbols.find(name) != external_ifunc_symbols.end();
+          (!external_ifunc_symbols.empty() &&
+           external_ifunc_symbols.find(std::string(name)) !=
+               external_ifunc_symbols.end());
       const auto [version, hidden] = symbol_version(symbol_index);
       auto defined = image->symbols_.find(name);
       if (defined != image->symbols_.end()) {
@@ -934,8 +951,10 @@ ElfImage::Load(GuestAddressSpace &address_space,
       } else {
         auto external = external_symbols.find(name);
         if (!version.empty()) {
-          external =
-              external_symbols.find(name + (hidden ? "@" : "@@") + version);
+          std::string versioned_name(name);
+          versioned_name += hidden ? "@" : "@@";
+          versioned_name += version;
+          external = external_symbols.find(versioned_name);
         }
         if (external == external_symbols.end()) {
           external = external_symbols.find(name);
@@ -946,8 +965,9 @@ ElfImage::Load(GuestAddressSpace &address_space,
               symbols[symbol_index].section_index == 0;
           if (!weak_undefined) {
             if (allow_unresolved_symbols && !symbol_is_ifunc) {
-              image->pending_relocations_.push_back(
-                  PendingRelocation{target, name, version, addend, hidden});
+              image->pending_relocations_.push_back(PendingRelocation{
+                  target, std::string(name), std::string(version), addend,
+                  hidden});
               value = 0;
               if (!address_space.WriteU64(target, value)) {
                 if (error != nullptr) {
@@ -958,7 +978,7 @@ ElfImage::Load(GuestAddressSpace &address_space,
               return true;
             }
             if (error != nullptr)
-              *error = "nativevm: unresolved symbol " + name;
+              *error = "nativevm: unresolved symbol " + std::string(name);
             return false;
           }
           value = static_cast<uint64_t>(addend);
@@ -1235,7 +1255,7 @@ ElfImage::Load(GuestAddressSpace &address_space,
 
 bool ElfImage::ResolvePendingRelocations(
     GuestAddressSpace &address_space,
-    const std::map<std::string, uint64_t> &external_symbols,
+    const std::map<std::string, uint64_t, std::less<>> &external_symbols,
     std::string *error) {
   for (const PendingRelocation &relocation : pending_relocations_) {
     uint64_t symbol = 0;

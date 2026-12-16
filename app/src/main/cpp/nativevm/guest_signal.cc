@@ -447,6 +447,13 @@ bool GuestSignalDispatcher::QueueProcessSignal(int signal_number,
 }
 
 bool GuestSignalDispatcher::CheckPending(A64Cpu& cpu, std::string* error) {
+  // 热路径：每个 JIT block 边界都会调用。无挂起信号且未 stop 时直接返回，
+  // 避免访问 GuestThreadManager::Current() 的 thread_local（libdexvm 被
+  // dlopen 时走动态 TLS resolver）。
+  if (!process_stopped_.load(std::memory_order_acquire) &&
+      pending_signal_count_.load(std::memory_order_acquire) == 0) {
+    return true;
+  }
   GuestThread* current = threads_.Current();
   if (current == nullptr) return true;
   if (process_stopped_.load(std::memory_order_acquire)) {

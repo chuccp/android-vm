@@ -5,6 +5,7 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -100,6 +101,7 @@ inline uint64_t A64JitBoundaryCount() {
 inline uint64_t A64JitLastUnsupportedPc() {
   return A64JitUnsupportedPcStorage().load(std::memory_order_relaxed);
 }
+std::string A64JitFallbackTopString();
 inline uint32_t A64JitLastUnsupportedInstruction() {
   return A64JitUnsupportedInstructionStorage().load(std::memory_order_relaxed);
 }
@@ -118,6 +120,7 @@ uint32_t A64JitHostCryptoFeatures();
 inline uint64_t A64JitCompiledBlockCount() {
   return A64JitBlockCountStorage().load(std::memory_order_relaxed);
 }
+inline constexpr size_t kA64JitNativeBlockLimit = 2048;
 
 struct A64CallResult {
   bool ok = false;
@@ -135,13 +138,23 @@ struct NativeInstructionLocation {
   uint32_t instruction = 0;
 };
 
+struct A64JitBlockMeta {
+  uintptr_t code_begin = 0;
+  uintptr_t code_end = 0;
+  const NativeInstructionLocation* instructions = nullptr;
+  size_t instruction_count = 0;
+  uint64_t block_pc = 0;
+};
+
+
 class A64Cpu {
 public:
   using ExternalCall =
       std::function<bool(uint64_t token, A64Cpu &cpu, std::string *error)>;
-  using CancellationCheck = std::function<bool()>;
+  using CancellationCheck = bool (*)(void *ctx);
   using SyscallHandler = std::function<bool(A64Cpu &cpu, std::string *error)>;
-  using BoundaryCheck = std::function<bool(A64Cpu &cpu, std::string *error)>;
+  using BoundaryCheck =
+      bool (*)(void *ctx, A64Cpu &cpu, std::string *error);
   using FaultHandler =
       std::function<bool(A64FaultKind kind, A64Cpu &cpu, std::string *error)>;
 
@@ -152,9 +165,24 @@ public:
   bool SetStack(uintptr_t stack_base, size_t stack_size, std::string *error);
   A64CallResult Call(uint64_t guest_pc, const std::vector<uint64_t> &arguments,
                      uint64_t max_steps = 1000000);
+  A64CallResult Call(uint64_t guest_pc, const uint64_t *arguments, size_t count,
+                     uint64_t max_steps = 1000000);
+  // 花括号参数列表优先绑定到 initializer_list，避免 {} 被误解析为
+  // (const uint64_t*, size_t count) 而传入空指针。
+  A64CallResult Call(uint64_t guest_pc, std::initializer_list<uint64_t> arguments,
+                     uint64_t max_steps = 1000000) {
+    return Call(guest_pc, arguments.begin(), arguments.size(), max_steps);
+  }
   A64CallResult CallNested(uint64_t guest_pc,
                            const std::vector<uint64_t> &arguments,
                            uint64_t max_steps = 1000000);
+  A64CallResult CallNested(uint64_t guest_pc, const uint64_t *arguments,
+                           size_t count, uint64_t max_steps = 1000000);
+  A64CallResult CallNested(uint64_t guest_pc,
+                           std::initializer_list<uint64_t> arguments,
+                           uint64_t max_steps = 1000000) {
+    return CallNested(guest_pc, arguments.begin(), arguments.size(), max_steps);
+  }
 
   uint64_t ReadX(int index) const;
   float ReadFloat(int index) const;
@@ -171,15 +199,18 @@ public:
     requested_termination_ = A64CallTermination::kCancelled;
     termination_requested_ = true;
   }
-  void SetCancellationCheck(CancellationCheck check) {
-    cancellation_check_ = std::move(check);
+  void SetCancellationCheck(CancellationCheck check, void *ctx = nullptr) {
+    cancellation_check_ = check;
+    cancellation_check_ctx_ = ctx;
   }
   void SetSyscallHandler(SyscallHandler handler) {
     syscall_handler_ = std::move(handler);
   }
-  void SetBoundaryCheck(BoundaryCheck check) {
-    boundary_check_ = std::move(check);
+  void SetBoundaryCheck(BoundaryCheck check, void *ctx = nullptr) {
+    boundary_check_ = check;
+    boundary_check_ctx_ = ctx;
   }
+  void FlushJitStats();
   void SetFaultHandler(FaultHandler handler) {
     fault_handler_ = std::move(handler);
   }
@@ -201,16 +232,21 @@ private:
   };
   struct NativeBlock {
     uint8_t* code = nullptr;
+    uint8_t* code_rw = nullptr;
     size_t code_size = 0;
+    bool dual_mapped = false;
     uint64_t code_epoch = 0;
     size_t instruction_count = 0;
     size_t native_instruction_count = 0;
     bool runtime_boundary = false;
+    bool uses_fp_or_vector = false;
+    size_t chain_entry_offset = 0;
     size_t guest_code_offset = 0;
     size_t guest_code_size = 0;
     std::vector<NativeInstructionLocation> instructions;
+    A64JitBlockMeta meta;
   };
-  bool Step(std::string *error);
+  bool Step(std::string *error, bool check_boundary = true);
   BlockRunResult ExecuteDecodedBlock(size_t *executed, std::string *error);
   BlockRunResult TryExecuteNativeBlock(size_t *executed, std::string *error);
   bool CompileNativeBlock(uint64_t guest_pc, size_t max_instructions,
@@ -267,11 +303,15 @@ private:
   A64ThreadContext &context_;
   ExternalCall external_call_;
   SyscallHandler syscall_handler_;
-  BoundaryCheck boundary_check_;
+  BoundaryCheck boundary_check_ = nullptr;
+  void *boundary_check_ctx_ = nullptr;
   FaultHandler fault_handler_;
   A64FaultKind fault_kind_ = A64FaultKind::kNone;
   uint64_t fault_address_ = 0;
-  CancellationCheck cancellation_check_;
+  CancellationCheck cancellation_check_ = nullptr;
+  void *cancellation_check_ctx_ = nullptr;
+  uint64_t pending_jit_execs_ = 0;
+  uint64_t pending_jit_insns_ = 0;
   bool termination_requested_ = false;
   A64CallTermination requested_termination_ = A64CallTermination::kReturned;
   uint64_t requested_return_value_ = 0;
@@ -284,6 +324,38 @@ private:
   std::unordered_map<uint64_t, DecodedBlock> block_cache_;
   std::unordered_map<uint64_t, NativeBlock> native_blocks_;
   std::deque<uint64_t> native_block_order_;
+  struct ChainCacheEntry {
+    uint64_t key = 0;
+    const A64JitBlockMeta* meta = nullptr;
+    uintptr_t entry = 0;
+    uint64_t padding = 0;
+  };
+  static constexpr size_t kChainCacheSize = 256;
+  alignas(64) ChainCacheEntry chain_cache_[kChainCacheSize] = {};
+  struct NativeBlockCacheEntry {
+    uint64_t epoch = 0;
+    uint64_t pc = 0;
+    NativeBlock* block = nullptr;
+  };
+  static constexpr size_t kNativeBlockCacheSize = 64;
+  std::array<NativeBlockCacheEntry, kNativeBlockCacheSize> native_block_cache_{};
+  uint64_t native_block_table_epoch_ = 1;
+  // 淘汰/失效 JIT 块时回收的可执行页，下一块编译按页大小复用，避免反复
+  // mmap/munmap 系统调用；上限 32 页防止缓存收缩后常驻过多内存。
+  struct JitCodeChunk {
+    uint8_t* rw = nullptr;
+    uint8_t* rx = nullptr;
+    size_t size = 0;
+    size_t used = 0;
+  };
+  std::vector<JitCodeChunk> native_code_chunks_;
+  bool AllocateNativeCode(size_t size, uint8_t** code, uint8_t** code_rw,
+                          size_t* mapped_size, bool* dual_mapped,
+                          std::string* error);
+  bool GrowDualMappedChunk(size_t size, uint8_t** code, uint8_t** code_rw,
+                           std::string* error);
+  std::unordered_map<size_t, std::vector<uint8_t*>> native_code_pool_;
+  size_t native_code_pool_pages_ = 0;
   uint64_t native_code_epoch_ = 0;
   bool injected_instruction_active_ = false;
   uint32_t injected_instruction_ = 0;

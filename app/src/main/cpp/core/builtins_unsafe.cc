@@ -62,7 +62,7 @@
 namespace dexvm::runtime {
 using namespace object_access;
 
-// ==== M4.2 知乎考卷：runtime.dex 类覆盖的 VM 内建依赖面 =====================
+// ==== M4.2 runtime.dex 类覆盖的 VM 内建依赖面 =====================
 // 零壳适配：jre-excluded/VM 职责类按语义建面（AtomicInteger 的 Unsafe 原子面、
 // ThreadLocal 的 Thread.threadLocals/WeakReference 链、Robust 的 ThreadLocal
 // instanceof 面）。不识别壳、不伪造业务返回值。

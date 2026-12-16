@@ -58,14 +58,18 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
     cached = block_cache_.insert_or_assign(start, std::move(block)).first;
   }
   const DecodedBlock& block = cached->second;
+  size_t instruction_index = 0;
   for (uint32_t instruction : block.instructions) {
     const uint64_t expected_pc = context_.pc;
     injected_instruction_ = instruction;
     injected_instruction_active_ = true;
-    if (!Step(error)) {
+    // 第一条指令照常做 boundary/cancel 检查；同一解码块后续指令不再重复
+    // 调用边界回调与取消轮询，降低非 JIT 回退块逐指令的固定开销。
+    if (!Step(error, instruction_index == 0)) {
       injected_instruction_active_ = false;
       return BlockRunResult::kFailed;
     }
+    ++instruction_index;
     injected_instruction_active_ = false;
     ++*executed;
     if (context_.pc != expected_pc + 4 ||
@@ -78,11 +82,14 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
                         : BlockRunResult::kExecuted;
 }
 
-bool A64Cpu::Step(std::string* error) {
+bool A64Cpu::Step(std::string* error, bool check_boundary) {
   fault_kind_ = A64FaultKind::kNone;
   fault_address_ = 0;
-  if (boundary_check_ && !boundary_check_(*this, error)) return false;
-  if (PollCancellation()) return true;
+  if (check_boundary) {
+    if (boundary_check_ &&
+        !boundary_check_(boundary_check_ctx_, *this, error)) return false;
+    if (PollCancellation()) return true;
+  }
   uint32_t instruction = 0;
   const bool injected = injected_instruction_active_;
   if (injected) {
@@ -623,7 +630,16 @@ bool A64Cpu::Step(std::string* error) {
 A64CallResult A64Cpu::Call(uint64_t guest_pc,
                            const std::vector<uint64_t>& arguments,
                            uint64_t max_steps) {
+  return Call(guest_pc, arguments.data(), arguments.size(), max_steps);
+}
+
+A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
+                           size_t argument_count, uint64_t max_steps) {
   A64CallResult result;
+  struct JitStatsFlushGuard {
+    A64Cpu* cpu;
+    ~JitStatsFlushGuard() { cpu->FlushJitStats(); }
+  } jit_stats_flush_guard{this};
   termination_requested_ = false;
   requested_termination_ = A64CallTermination::kReturned;
   requested_return_value_ = 0;
@@ -631,11 +647,12 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc,
   result.last_pc = guest_pc;
   context_.pc = guest_pc;
   WriteX(30, kReturnSentinel);
-  for (size_t i = 0; i < arguments.size() && i < 8; ++i) {
+  for (size_t i = 0; i < argument_count && i < 8; ++i) {
     WriteX(static_cast<int>(i), arguments[i]);
   }
-  std::array<uint64_t, 256> recent_pcs{};
-  std::array<uint32_t, 256> recent_instructions{};
+  // 仅按 recent_count 读写已写入槽位，无需每次 native Call 清零 2KB 环形缓冲。
+  std::array<uint64_t, 256> recent_pcs;
+  std::array<uint32_t, 256> recent_instructions;
   size_t recent_count = 0;
   auto make_failure = [&](std::string error, bool* handled) {
     *handled = fault_kind_ != A64FaultKind::kNone && fault_handler_ &&
@@ -779,11 +796,16 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc,
 A64CallResult A64Cpu::CallNested(uint64_t guest_pc,
                                  const std::vector<uint64_t>& arguments,
                                  uint64_t max_steps) {
+  return CallNested(guest_pc, arguments.data(), arguments.size(), max_steps);
+}
+
+A64CallResult A64Cpu::CallNested(uint64_t guest_pc, const uint64_t* arguments,
+                                 size_t argument_count, uint64_t max_steps) {
   const A64ThreadContext saved_context = context_;
   const bool saved_termination_requested = termination_requested_;
   const A64CallTermination saved_termination = requested_termination_;
   const uint64_t saved_return_value = requested_return_value_;
-  A64CallResult result = Call(guest_pc, arguments, max_steps);
+  A64CallResult result = Call(guest_pc, arguments, argument_count, max_steps);
   context_ = saved_context;
   termination_requested_ = saved_termination_requested;
   requested_termination_ = saved_termination;

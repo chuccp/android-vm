@@ -234,24 +234,6 @@ Value PCLInit1(VMState& state, VObject* self, const Value* args, size_t n, bool*
   return BdlInitCore(state, self, full, 4, ok);
 }
 
-// TEMP DIAG: 内存 dex（加固壳解密产物）落盘，供离线反汇编定位 guest 侧
-// 加固方法真实字节码。仅诊断期使用，事后移除。
-namespace {
-void DumpDexBytes(const std::vector<std::vector<uint8_t>>& bytes, const char* tag) {
-  static int seq = 0;
-  std::string dir = GetContextDataDir();
-  if (dir.empty()) return;
-  for (size_t i = 0; i < bytes.size(); i++) {
-    char name[96];
-    std::snprintf(name, sizeof(name), "/%s_%d_%zu.dex", tag, ++seq, i);
-    std::ofstream f(dir + name, std::ios::binary | std::ios::trunc);
-    if (!f) continue;
-    f.write(reinterpret_cast<const char*>(bytes[i].data()),
-            static_cast<std::streamsize>(bytes[i].size()));
-  }
-}
-}  // namespace
-
 namespace {
 // 内存 dex 位置名计数器（进程级共享 + 原子自增；单线程下与原计数一致）。
 std::atomic<uint64_t> g_mem_loc = 0;
@@ -274,7 +256,6 @@ Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
       parent_obj != nullptr ? reg.LookupOrCreate(parent_obj, reg.boot()) : reg.boot();
   classpath::LoaderState* st = reg.CreateLoader(parent, "");
   std::string loc = "<memory:" + std::to_string(++g_mem_loc) + ">";
-  DumpDexBytes(bytes, "imcl");
   uint64_t cookie = reg.OpenDexSet(loc, std::move(bytes), &err);
   if (cookie == 0) {
     state.ThrowNew("Ljava/io/IOException;", err);
@@ -291,7 +272,6 @@ namespace {
 Value OpenDexCommon(VMState& state, std::vector<std::vector<uint8_t>> bytes,
                     const std::string& location, bool* ok) {
   std::string err;
-  DumpDexBytes(bytes, "dexbytes");
   uint64_t cookie = state.linker->loaders().OpenDexSet(location, std::move(bytes), &err);
   if (cookie == 0) {
     state.ThrowNew("Ljava/io/IOException;", err.empty() ? location : err);

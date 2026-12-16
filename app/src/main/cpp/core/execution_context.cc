@@ -16,15 +16,14 @@ namespace {
 std::mutex g_exec_mu;
 std::unordered_map<void*, std::unique_ptr<ExecutionContext>> g_contexts;
 std::unordered_set<ExecutionContext*> g_extra;
-thread_local ExecutionContext* g_current_ctx = nullptr;
 
 }  // namespace
 
-ExecutionContext* CurrentExecutionContext() { return g_current_ctx; }
+thread_local ExecutionContext* g_execution_context_tls = nullptr;
 
 ExecutionContext* InstallExecutionContext(ExecutionContext* ctx) {
-  ExecutionContext* prev = g_current_ctx;
-  g_current_ctx = ctx;
+  ExecutionContext* prev = g_execution_context_tls;
+  g_execution_context_tls = ctx;
   return prev;
 }
 
@@ -73,7 +72,7 @@ void ReleaseExecutionContext(void* owner) {
     dropped = it->second.get();
     g_contexts.erase(it);
   }
-  if (g_current_ctx == dropped) g_current_ctx = nullptr;
+  if (g_execution_context_tls == dropped) g_execution_context_tls = nullptr;
 }
 
 size_t LiveExecutionContextCount() {
@@ -87,23 +86,9 @@ void ResetExecutionContexts() {
     g_contexts.clear();
     g_extra.clear();
   }
-  g_current_ctx = nullptr;
+  g_execution_context_tls = nullptr;
 }
 
 // ---- 线程私有槽代理（interpreter.h）----
-ObjHeader*& ExceptionSlot::Ref() const {
-  ExecutionContext* ctx = CurrentExecutionContext();
-  return ctx != nullptr ? ctx->pending_exception : fallback_;
-}
-
-std::vector<Frame*>& FrameStackSlot::get() const {
-  ExecutionContext* ctx = CurrentExecutionContext();
-  return ctx != nullptr ? ctx->frame_stack : fallback_;
-}
-
-std::vector<std::string>& BacktraceSlot::get() const {
-  ExecutionContext* ctx = CurrentExecutionContext();
-  return ctx != nullptr ? ctx->last_throw_backtrace : fallback_;
-}
 
 }  // namespace dexvm::runtime

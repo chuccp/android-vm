@@ -133,7 +133,7 @@ struct NativeRuntime::ExternalCallContext {
   std::unique_ptr<GuestSyscallDispatcher> &syscalls_;
   std::mutex &environment_mutex_;
   std::map<std::string, std::string> &environment_;
-  std::map<std::string, uint64_t> &environment_strings_;
+  std::map<std::string, uint64_t, std::less<>> &environment_strings_;
   std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>>
       &cxa_finalizers_;
   uint64_t &guest_jni_env_;
@@ -148,7 +148,7 @@ struct NativeRuntime::ExternalCallContext {
   std::map<uint32_t, uint64_t> &pthread_key_destructors_;
   uint32_t &next_pthread_key_;
   std::vector<std::unique_ptr<ElfImage>> &modules_;
-  std::map<std::string, uint64_t> &dl_handles_;
+  std::map<std::string, uint64_t, std::less<>> &dl_handles_;
   std::map<uint64_t, uint64_t> &dl_handle_modules_;
   std::map<uint64_t, size_t> &dl_handle_refs_;
   std::set<uint64_t> &dl_owned_modules_;
@@ -175,25 +175,235 @@ struct NativeRuntime::ExternalCallContext {
 #if defined(__ANDROID__)
   uint64_t &crc_table_guest_;
 #endif
-  std::function<bool(uint64_t)> set_result;
-  std::function<bool(int)> set_cancelable_result;
-  std::function<bool(int)> set_negative_result;
-  std::function<bool(int)> set_syscall_error;
-  std::function<bool()> raise_guest_abort;
-  std::function<bool(uint64_t, const GuestSyscallDispatcher::Arguments &, bool)>
-      dispatch_syscall;
-  std::function<std::string(uint64_t)> read_string;
-  std::function<GuestFileState *(uint64_t)> guest_file;
-  std::function<GuestDirectoryState *(uint64_t)> guest_directory;
-  std::function<bool(uint64_t, unsigned, std::string *)> format_from_registers;
-  std::function<bool(uint64_t, uint64_t, std::string *)> format_from_va_list;
-  std::function<bool(uint64_t, uint64_t, bool, const std::string &, uint64_t *)>
-      store_formatted;
-  std::function<std::chrono::system_clock::time_point(uint64_t)> read_deadline;
-  std::function<std::chrono::system_clock::time_point(uint64_t, int)>
-      read_deadline_for_clock;
-  std::function<bool(uint64_t, GuestThreadAttributes *)> read_thread_attributes;
-
+  bool set_result(uint64_t value) {
+    cpu.SetReturnValue(value);
+    return true;
+  }
+  bool set_cancelable_result(int status) {
+    if (status == ECANCELED && current_thread != nullptr &&
+        current_thread->should_cancel_at_point()) {
+      cpu.RequestCancellation();
+      return true;
+    }
+    return set_result(static_cast<uint64_t>(status));
+  }
+  bool set_negative_result(int status) {
+    if (status == ECANCELED && current_thread != nullptr &&
+        current_thread->should_cancel_at_point()) {
+      cpu.RequestCancellation();
+      return true;
+    }
+    return set_result(
+        static_cast<uint64_t>(static_cast<int64_t>(status == 0 ? 0 : -status)));
+  }
+  bool set_syscall_error(int status) {
+    if (current_thread != nullptr) {
+      address_space_.WriteU32(threads_->ErrnoAddress(current_thread),
+                              static_cast<uint32_t>(status));
+    }
+    return set_result(UINT64_MAX);
+  }
+  bool raise_guest_abort() {
+    if (signals_ != nullptr && current_thread != nullptr &&
+        !signals_->Deliver(6, current_thread, cpu, error)) {
+      return false;
+    }
+    cpu.RequestThreadExit(128 + 6);
+    return true;
+  }
+  bool dispatch_syscall(uint64_t number,
+                        const GuestSyscallDispatcher::Arguments &arguments,
+                        bool libc_abi) {
+    GuestSyscallResult result =
+        syscalls_->Dispatch(number, arguments, cpu, current_thread);
+    if (result.error == ECANCELED && current_thread != nullptr &&
+        current_thread->should_cancel_at_point()) {
+      cpu.RequestCancellation();
+      return true;
+    }
+    if (result.terminate_thread) {
+      cpu.RequestThreadExit(result.value);
+      return true;
+    }
+    if (result.error != 0) {
+#if defined(__ANDROID__)
+      if (number == syscall_numbers::kMmap) {
+        __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+                            "mmap failed errno=%d length=%llu flags=0x%llx",
+                            result.error,
+                            static_cast<unsigned long long>(arguments[1]),
+                            static_cast<unsigned long long>(arguments[3]));
+      }
+      if (number == syscall_numbers::kOpenAt) {
+        __android_log_print(
+            ANDROID_LOG_ERROR, "DexVmNative",
+            "openat failed errno=%d dirfd=%lld flags=0x%llx", result.error,
+            static_cast<long long>(arguments[0]),
+            static_cast<unsigned long long>(arguments[2]));
+      }
+#endif
+      return libc_abi ? set_syscall_error(result.error)
+                      : set_negative_result(result.error);
+    }
+    return set_result(result.value);
+  }
+  std::string read_string(uint64_t address) {
+    const uint64_t length = GuestCStringLength(address);
+    std::string value(length, '\0');
+    if (length != 0 && !address_space_.Read(address, value.data(), length)) {
+      value.clear();
+    }
+    return value;
+  }
+  GuestFileState *guest_file(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    auto entry = guest_files_.find(handle);
+    return entry == guest_files_.end() ? nullptr : entry->second.get();
+  }
+  GuestDirectoryState *guest_directory(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    auto entry = guest_directories_.find(handle);
+    return entry == guest_directories_.end() ? nullptr : entry->second.get();
+  }
+  bool format_from_registers(uint64_t format_address, unsigned first_gp_register,
+                             std::string *output) {
+    std::string format;
+    if (!ReadGuestCString(address_space_, format_address, 1u << 20, &format,
+                          error)) {
+      return false;
+    }
+    GuestVarargReader arguments = GuestVarargReader::FromRegisters(
+        cpu, address_space_, first_gp_register);
+    GuestFormatOutput formatted = FormatGuestString(arguments, format);
+    if (!formatted.ok) {
+      if (error != nullptr) *error = std::move(formatted.error);
+      return false;
+    }
+    *output = std::move(formatted.text);
+    return true;
+  }
+  bool format_from_va_list(uint64_t format_address, uint64_t va_list_address,
+                           std::string *output) {
+    std::string format;
+    if (!ReadGuestCString(address_space_, format_address, 1u << 20, &format,
+                          error)) {
+      return false;
+    }
+    GuestVarargReader arguments =
+        GuestVarargReader::FromVaList(cpu, address_space_, va_list_address);
+    GuestFormatOutput formatted = FormatGuestString(arguments, format);
+    if (!formatted.ok) {
+      if (error != nullptr) *error = std::move(formatted.error);
+      return false;
+    }
+    *output = std::move(formatted.text);
+    return true;
+  }
+  bool store_formatted(uint64_t destination, uint64_t capacity, bool bounded,
+                       const std::string &text, uint64_t *result) {
+    if (bounded && capacity == 0) {
+      *result = static_cast<uint64_t>(
+          std::min<size_t>(text.size(), static_cast<size_t>(INT_MAX)));
+      return true;
+    }
+    size_t writable = address_space_.WritableBytesFrom(destination);
+    if (bounded && capacity - 1 < writable)
+      writable = capacity - 1;
+    if (writable > text.size()) writable = text.size();
+    if (writable != 0 &&
+        !address_space_.Write(destination, text.data(), writable)) {
+      if (error != nullptr)
+        *error = "nativevm: formatted output fault";
+      return false;
+    }
+    if (!address_space_.WriteU8(destination + writable, 0)) {
+      if (error != nullptr)
+        *error = "nativevm: formatted NUL terminator fault";
+      return false;
+    }
+    *result = static_cast<uint64_t>(
+        std::min<size_t>(text.size(), static_cast<size_t>(INT_MAX)));
+    return true;
+  }
+  std::chrono::system_clock::time_point read_deadline(
+      uint64_t timespec_address) {
+    uint64_t seconds = 0;
+    uint64_t nanoseconds = 0;
+    if (!address_space_.ReadU64(timespec_address, &seconds) ||
+        !address_space_.ReadU64(timespec_address + 8, &nanoseconds)) {
+      return std::chrono::system_clock::time_point::max();
+    }
+    const auto duration =
+        std::chrono::seconds(static_cast<int64_t>(seconds)) +
+        std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds));
+    return std::chrono::system_clock::time_point(
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            duration));
+  }
+  std::chrono::system_clock::time_point read_deadline_for_clock(
+      uint64_t timespec_address, int clock_id) {
+    if (clock_id == 0) return read_deadline(timespec_address);
+    uint64_t seconds = 0;
+    uint64_t nanoseconds = 0;
+    if (!address_space_.ReadU64(timespec_address, &seconds) ||
+        !address_space_.ReadU64(timespec_address + 8, &nanoseconds)) {
+      return std::chrono::system_clock::time_point::max();
+    }
+    const auto target = std::chrono::steady_clock::time_point(
+        std::chrono::seconds(static_cast<int64_t>(seconds)) +
+        std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds)));
+    const auto now = std::chrono::steady_clock::now();
+    if (target <= now) {
+      return std::chrono::system_clock::now() - std::chrono::seconds(1);
+    }
+    return std::chrono::system_clock::now() +
+           std::chrono::duration_cast<std::chrono::system_clock::duration>(
+               target - now);
+  }
+  bool read_thread_attributes(uint64_t address,
+                              GuestThreadAttributes *attributes) {
+    if (address == 0) return true;
+    uint64_t stack_base = 0;
+    if (threads_->ThreadAttrGetDetachState(address,
+                                           &attributes->detach_state) != 0 ||
+        threads_->ThreadAttrGetStack(address, &stack_base,
+                                     &attributes->stack_size) != 0 ||
+        threads_->ThreadAttrGetGuardSize(address, &attributes->guard_size) !=
+            0 ||
+        threads_->ThreadAttrGetSchedPolicy(address,
+                                           &attributes->sched_policy) != 0 ||
+        threads_->ThreadAttrGetSchedPriority(
+            address, &attributes->sched_priority) != 0 ||
+        threads_->ThreadAttrGetInheritSched(address,
+                                            &attributes->inherit_sched) != 0 ||
+        threads_->ThreadAttrGetScope(address, &attributes->scope) != 0) {
+      uint32_t flags = 0;
+      uint64_t stack_base = 0;
+      uint32_t sched_policy = 0;
+      uint32_t sched_priority = 0;
+      uint32_t inherit_sched = 0;
+      uint32_t scope = 0;
+      if (!address_space_.ReadU32(address, &flags) ||
+          !address_space_.ReadU64(address + 8, &stack_base) ||
+          !address_space_.ReadU64(address + 16, &attributes->stack_size) ||
+          !address_space_.ReadU64(address + 24, &attributes->guard_size) ||
+          !address_space_.ReadU32(address + 32, &sched_policy) ||
+          !address_space_.ReadU32(address + 36, &sched_priority) ||
+          !address_space_.ReadU32(address + 40, &inherit_sched) ||
+          !address_space_.ReadU32(address + 44, &scope)) {
+        return false;
+      }
+      attributes->detach_state = (flags & 1u) != 0 ? 1 : 0;
+      attributes->stack_base = stack_base;
+      attributes->sched_policy = static_cast<int>(sched_policy);
+      attributes->sched_priority = static_cast<int>(sched_priority);
+      attributes->inherit_sched = static_cast<int>(inherit_sched);
+      attributes->scope = static_cast<int>(scope);
+      return true;
+    }
+    attributes->stack_base = stack_base;
+    return true;
+  }
   uint64_t AllocateGuestString(const std::string &value, std::string *err) {
     return owner.AllocateGuestString(value, err);
   }

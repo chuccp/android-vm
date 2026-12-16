@@ -141,7 +141,7 @@ class Session {
  private:
   Session() = default;
 
-  bool ParseApk(const std::vector<uint8_t>& zip, std::string* error);
+  bool ParseApk(const uint8_t* zip, size_t zip_size, std::string* error);
   bool ParseManifest(const std::vector<uint8_t>& axml, std::string* error);
 
   std::string path_;
@@ -154,7 +154,7 @@ class Session {
 // 扫描同名 entry（stored/deflate 解压），同名多 entry 全收保序；每条命中带
 // url（jar:file:<zip>!/<entry>，url.toString 可解析）与解压字节。非 zip / IO
 // 失败返回 false 并写 error；无命中返回 true 且 out 为空（"查无此资源"非错误）。
-// 典型用法：META-INF/services/<接口全限定名>（知乎 APM 模块注册表资源面）。
+// 典型用法：META-INF/services/<接口全限定名>（ServiceLoader 资源面）。
 bool ReadZipResources(const std::string& zip_path, const std::string& name,
                       std::vector<model::ResourceHit>* out, std::string* error);
 

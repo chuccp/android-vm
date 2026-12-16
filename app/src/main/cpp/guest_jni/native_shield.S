@@ -1,10 +1,9 @@
 // native_shield.S —— JNI native 调用的 ABI 硬墙（aarch64）
 //
-// 背景：加固 APK 的 packer native（实测 SecNeo libDexHelper.so 的
-// Lcom/secneo/apkwrapper/H;.d）返回时改写了调用者的被调用者保存寄存器
-// （x29 帧指针及编译器缓存的 TPIDR_EL0 寄存器）。-O2 下 clang 用 x29 相对
-// 寻址 stack canary、用某 callee-saved 寄存器缓存 TLS 基址，native 违反
-// AAPCS64 后函数尾检查立即 SIGABRT "stack corruption detected"。
+// 背景：部分 guest native 返回时不严格遵守 AAPCS64，改写调用者的被调用者
+// 保存寄存器（x29 帧指针及编译器缓存的 TPIDR_EL0 寄存器）。-O2 下 clang 用
+// x29 相对寻址 stack canary、用某 callee-saved 寄存器缓存 TLS 基址，native
+// 违反 AAPCS64 后函数尾检查立即 SIGABRT "stack corruption detected"。
 //
 // 官方 ART generic JNI stub 假设 native 守 ABI（native 侧出错由 native 自己
 // 的 canary 暴露）；这里对不可信 native 反转假设：C++ 侧一律经本桩调用，
@@ -12,9 +11,8 @@
 // 恢复寄存器，编译器看到的是普通函数调用，寄存器契约由汇编保证。
 //
 // 栈传参：AAPCS64 整数参数 x0..x7 寄存器用尽后，其余参数按声明序放 [sp]
-// （blr 时 sp 即被调方栈参起址）。实测 CloudIDHelper.encrypt 有 7 个 String
-// 形参 = env/self + 7 GPR 字，第 7 个参数必须上栈（旧实现 9 参数直接失败，
-// guest 账户链路 InternalError）。本桩固定预留 8 个栈参槽（0x40 字节）。
+// （blr 时 sp 即被调方栈参起址）。超过 8 个整型字的实参必须走栈，本桩固定
+// 预留 8 个栈参槽（0x40 字节）。
 //
 // DexvmJniCallFrame 布局（与 native_manager.cc 结构体逐字段对应）：
 //  0x00 fn           0x08 gpr[8]（x0..x7）

@@ -86,6 +86,7 @@
 #include "guest_jni/jni_env.h"
 #include "native_binding/native_manager.h"
 #include "memory/heap.h"
+#include "nativevm/a64_cpu.h"
 #include "classpath/loader_registry.h"
 #include "apk_resources/session.h"
 #include "runtime_session/guest_window.h"
@@ -3273,16 +3274,64 @@ std::string ProgressSnapshot() {
   return dexvm::diagnostics::SnapshotProgress();
 }
 
-// 生命周期阶段 -> 进度行（NativeRunApkLifecycle / NativeRunExam 共用观测器）
-void AttachProgressObserver(dexvm::framework::LifecycleDriver& driver) {
-  driver.set_observer([](const std::string& phase, bool begin,
-                         const dexvm::framework::PhaseRecord* rec) {
+// 生命周期阶段 -> 进度行 + 单行 perf_snapshot JSON（NativeRunApkLifecycle /
+// NativeRunExam 共用观测器）。JSON 输出每阶段增量与累计耗时，供启动 profiling
+// 统一采集；不依赖任何应用身份或专用分支。
+void AttachProgressObserver(dexvm::framework::LifecycleDriver& driver,
+                            const dexvm::mem::Heap* heap = nullptr,
+                            const dexvm::runtime::ClassLinker* linker = nullptr) {
+  auto cumulative_us = std::make_shared<int64_t>(0);
+  driver.set_observer([cumulative_us, heap, linker](
+                          const std::string& phase, bool begin,
+                          const dexvm::framework::PhaseRecord* rec) {
     if (begin || rec == nullptr) return;
     if (rec->ok) {
       ProgressAppend("phase " + phase + " ok (" + std::to_string(rec->elapsed_ms) + " ms)");
     } else {
       ProgressAppend("phase " + phase + " FAIL: " + rec->error);
     }
+    *cumulative_us += rec->elapsed_us > 0 ? rec->elapsed_us : rec->elapsed_ms * 1000;
+    auto escape = [](const std::string& text) {
+      std::string out;
+      out.reserve(text.size() + 8);
+      for (char c : text) {
+        if (c == '"' || c == '\\') out.push_back('\\');
+        if (c == '\n') {
+          out += "\\n";
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
+          out += buf;
+        } else {
+          out.push_back(c);
+        }
+      }
+      return out;
+    };
+    const int64_t delta_us = rec->elapsed_us > 0 ? rec->elapsed_us : rec->elapsed_ms * 1000;
+    std::string json = "perf_snapshot {\"phase\":\"" + escape(phase) +
+                       "\",\"ok\":" + (rec->ok ? "true" : "false") +
+                       ",\"delta_us\":" + std::to_string(delta_us) +
+                       ",\"delta_ms\":" + std::to_string(rec->elapsed_ms) +
+                       ",\"total_us\":" + std::to_string(*cumulative_us) +
+                       ",\"total_ms\":" + std::to_string(*cumulative_us / 1000);
+    if (heap != nullptr) {
+      json += ",\"heap_bytes\":" + std::to_string(heap->bytes_allocated()) +
+              ",\"heap_live\":" + std::to_string(heap->live_count()) +
+              ",\"gc_runs\":" + std::to_string(heap->gc_runs()) +
+              ",\"gc_freed_bytes\":" + std::to_string(heap->gc_freed_bytes());
+    }
+    if (linker != nullptr) {
+      json += ",\"clinit_wait_count\":" + std::to_string(linker->clinit_wait_count()) +
+              ",\"clinit_wait_ns\":" + std::to_string(linker->clinit_wait_nanos());
+    }
+    json += ",\"jit_execs\":" + std::to_string(dexvm::nativevm::A64JitExecutionCount()) +
+            ",\"jit_insns\":" + std::to_string(dexvm::nativevm::A64JitInstructionCount()) +
+            ",\"jit_blocks\":" + std::to_string(dexvm::nativevm::A64JitCompiledBlockCount()) +
+            ",\"jit_fallbacks\":" + std::to_string(dexvm::nativevm::A64JitFallbackCount()) +
+            ",\"jit_boundaries\":" + std::to_string(dexvm::nativevm::A64JitBoundaryCount()) +
+            ",\"jit_fb_top\":\"" + dexvm::nativevm::A64JitFallbackTopString() + "\"}";
+    ProgressAppend(json);
   });
 }
 
@@ -3451,18 +3500,10 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     }
     if (result.rfind("FAIL", 0) == 0) break;
 
-    // 启动期元数据 dump：此处已在 nativeRunAppProcess 的 JNI 线程上，
-    // HostJavaVM 已设置、runtime-lib(boot dex) 已加载，反射读宿主类结构可用。
-    // 之后 VM 各线程构造借用类只查表。
-    {
-      std::string dump_report;
-      std::string dump_error;
-      if (DumpBridgeMetadata(app_path, boot_path, &dump_report, &dump_error)) {
-        ProgressAppend(dump_report);
-      } else {
-        ProgressAppend("bridge dump failed: " + dump_error);
-      }
-    }
+    // 反射借用已停用（见上方 SetBridgeClassResolver 注释），启动期宿主类
+    // 元数据 dump 不再被任何链接路径消费；此前它会同步解压并扫描整个目标
+    // APK 的全部 dex，占据启动关键路径。仅在恢复反射借用解析器时再启用。
+    // if (DumpBridgeMetadata(app_path, boot_path, &dump_report, &dump_error)) ...
 
     // Controlled class overlay: the host APK may define a small set of View
     // classes that the Guest VM links and executes itself. No host ART object
@@ -3586,7 +3627,7 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
       }
     }
     dexvm::framework::LifecycleDriver driver(state, app_loader);
-    AttachProgressObserver(driver);
+    AttachProgressObserver(driver, &heap, &linker);
     // M4.2：首帧管线钩子（onPostResume 后 addView→traversal→submit→present→mark）
     dexvm::bridge::UIBridge ui;
     dexvm::runtime::VObject* guest_activity = nullptr;  // 会话 loop 的内容根来源

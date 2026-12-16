@@ -33,6 +33,8 @@ class GuestNativeJniRuntime {
   bool BindDirectSymbols(runtime::VClass* klass);
   nativevm::NativeCallResult CallNative(
       runtime::VMethod* method, const std::vector<uint64_t>& arguments);
+  nativevm::NativeCallResult CallNative(
+      runtime::VMethod* method, const uint64_t* arguments, size_t count);
 
   uint64_t guest_java_vm() const {
     return runtime_ != nullptr ? runtime_->guest_java_vm() : 0;

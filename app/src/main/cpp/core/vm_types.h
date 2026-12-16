@@ -13,6 +13,7 @@ namespace dexvm::runtime {
 struct VClass;
 struct VMethod;
 struct VField;
+struct DexCache;
 struct VMState;
 
 // ART 兼容对象头：managed object 只包含 8 字节 klass 指针。
@@ -99,6 +100,9 @@ struct VMethod {
   uint32_t access_flags = 0;
   const dex::CodeItem* code = nullptr;  // nullptr = abstract/native
   dex::DexFile* dex_file = nullptr;
+  // 所属 DexFile 的解析缓存快照（ClassLinker 定义方法时绑定；解释器热路径
+  // 借此直接命中 field/method/type/string 缓存，避免每条指令都调用 Resolve*）。
+  DexCache* dex_cache = nullptr;
   uint32_t method_idx = 0;
   void* native_fn = nullptr;  // Intrinsic（core/intrinsic.h）或未派发前为空
   void* jni_native_fn = nullptr;  // RegisterNatives 原始 JNI 函数（经 trampoline 派发）

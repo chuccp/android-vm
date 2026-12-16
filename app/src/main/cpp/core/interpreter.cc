@@ -33,13 +33,6 @@
 #include <unistd.h>
 #endif
 
-// 调用期诊断开关（默认 0）：源码中的 TEMP DIAG 块保留用于具体缺陷复现，
-// 但它们在每次 guest 调用/字段读写上做描述符字符串比较（启动期实测可达
-// 数秒级纯开销），默认不编译执行。需要归因时以 -DDEXVM_CALL_DIAGNOSTICS=1 构建。
-#ifndef DEXVM_CALL_DIAGNOSTICS
-#define DEXVM_CALL_DIAGNOSTICS 0
-#endif
-
 #include "core/builtins.h"
 #include "core/class_linker.h"
 #include "core/exception.h"
@@ -50,6 +43,10 @@
 #include "dex/opcodes.h"
 
 namespace dexvm::runtime {
+
+bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
+                             VMethod* method, const Value* args,
+                             size_t arg_count, Value* result);
 
 namespace {
 
@@ -999,7 +996,7 @@ struct MethodProfileGuard {
   VMethod* prev = nullptr;
   bool active = false;
   explicit MethodProfileGuard(VMethod* m) {
-    if (g_method_profile_on.load(std::memory_order_relaxed)) {
+    if (__builtin_expect(g_method_profile_on.load(std::memory_order_relaxed), 0)) {
       active = true;
       prev = g_current_method.exchange(m, std::memory_order_relaxed);
     }
@@ -1012,11 +1009,18 @@ struct MethodProfileGuard {
 
 // ---- DoCall（docs 03 章 11.6 / 12 章 22.5）----
 
-bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
-            const CallSite& cs, Value* result) {
+bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
+            VMethod* resolved, InvokeKind kind, const CallSite& cs,
+            Value* result) {
   // String.<init> -> StringFactory 重写（跳过真实构造）
-  bool string_init = resolved->name == "<init>" && resolved->declaring != nullptr &&
-                     resolved->declaring->descriptor == "Ljava/lang/String;";
+  VClass* string_class =
+      state.linker != nullptr ? state.linker->StringClass() : nullptr;
+  bool string_init =
+      resolved->declaring != nullptr &&
+      (resolved->declaring == string_class ||
+       (string_class == nullptr &&
+        resolved->declaring->descriptor == "Ljava/lang/String;")) &&
+      resolved->name == "<init>";
   if (string_init) {
     if (!DoStringFactory(state, frame, resolved, cs)) return false;
     result->l = 0;
@@ -1061,10 +1065,29 @@ bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
       }
       // 派发缓存（ART vtable/IMT 等价最小面）：首次线性签名查找后按
       // (接收者类, 已解析方法) 命中，避免每次虚调用重复字符串签名比较。
+      // 线程局部直接映射快路径先命中：绝大多数热点调用点重复同一
+      // (rk, resolved)，无需每次取全局条带锁。
       {
         VClass* rk = receiver->klass;
-        target = nullptr;  // 缓存未命中必须走 FindInterfaceImpl（不能回落 resolved）
-        {
+        // 缓存未命中必须走 FindInterfaceImpl（不能回落 resolved 抽象声明）。
+        target = nullptr;
+        struct DispatchTlsEntry {
+          uint64_t linker = 0;
+          const VClass* rk = nullptr;
+          const VMethod* rm = nullptr;
+          VMethod* impl = nullptr;
+        };
+        static thread_local DispatchTlsEntry tl_dispatch[256];
+        const uint64_t linker_id =
+            state.linker != nullptr ? state.linker->InstanceId() : 0;
+        const size_t slot =
+            ((reinterpret_cast<uintptr_t>(rk) >> 4) ^
+             (reinterpret_cast<uintptr_t>(resolved) >> 4)) & 255;
+        DispatchTlsEntry& tle = tl_dispatch[slot];
+        if (tle.linker == linker_id && tle.rk == rk && tle.rm == resolved) {
+          target = tle.impl;
+        }
+        if (target == nullptr) {
           std::lock_guard<std::mutex> guard(DispatchCacheLock(rk));
           for (const auto& kv : rk->dispatch_cache) {
             if (kv.first == resolved) {
@@ -1111,6 +1134,12 @@ bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
             }
           }
         }
+        if (target != nullptr) {
+          tle.linker = linker_id;
+          tle.rk = rk;
+          tle.rm = resolved;
+          tle.impl = target;
+        }
       }
       break;
     }
@@ -1129,47 +1158,6 @@ bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
     state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodSigStr(resolved));
     return false;
   }
-#if defined(__ANDROID__)
-  // 热点调用者归因（仅 profile 窗口，限量）：摘要校验与 LinkedList 遍历的
-  // 直接调用链——定位启动期 onCreate 热点的来源（JarVerifier 等）。
-  if (g_method_profile_on.load(std::memory_order_relaxed) && target->declaring != nullptr) {
-    const std::string& td = target->declaring->descriptor;
-    const bool probe =
-        (td == "Lsun/security/provider/MD5;" &&
-         (target->name == "processBlock" || target->name == "engineUpdate")) ||
-        (td == "Ljava/util/LinkedList;" && target->name == "node");
-    if (probe) {
-      static std::atomic<int> caller_probe_logs{0};
-      if (caller_probe_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
-        std::string caller = "?";
-        if (frame.method != nullptr) {
-          caller.clear();
-          if (frame.method->declaring != nullptr) caller += frame.method->declaring->descriptor;
-          caller += "." + frame.method->name;
-        }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmCaller", "invoke %s.%s from %s", td.c_str(),
-                            target->name.c_str(), caller.c_str());
-      }
-    }
-  }
-  // TEMP DIAG：setRecyclerView 调用是否到达解释器 + 目标实现核对。
-  if (g_method_profile_on.load(std::memory_order_relaxed) && resolved->name == "setRecyclerView" &&
-      resolved->declaring != nullptr &&
-      resolved->declaring->descriptor.find("RecyclerView$LayoutManager") != std::string::npos) {
-    static std::atomic<int> srv_logs{0};
-    if (srv_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
-      ObjHeader* recv = GetRef(frame, WordReg(cs, 0));
-      VClass* rk = recv != nullptr ? recv->klass : nullptr;
-      __android_log_print(
-          ANDROID_LOG_INFO, "DexVmRV",
-          "call setRecyclerView recv=%p rk=%s target=%s.%s code=%d native=%d", recv,
-          rk != nullptr ? rk->descriptor.c_str() : "?",
-          target->declaring != nullptr ? target->declaring->descriptor.c_str() : "?",
-          target->name.c_str(), target->HasCode() ? 1 : 0,
-          target->native_fn != nullptr ? 1 : 0);
-    }
-  }
-#endif
   MethodProfileGuard profile_guard(target);
 
   // 参数铺陈（对照 DoCallCommon：receiver 首参槽、J/D 占两连续 vreg）。
@@ -1211,7 +1199,7 @@ bool DoCall(VMState& state, Frame& frame, VMethod* resolved, InvokeKind kind,
     }
     args[argc++] = v;
   }
-  return InvokeMethod(state, target, args, argc, result);
+  return InvokeMethodWithContext(state, context, target, args, argc, result);
 }
 
 // ---- invoke-polymorphic：java.lang.invoke marker/accessor 面（最小语义）----
@@ -1641,7 +1629,7 @@ bool CheckClassDefinition(VMState& state, VClass* klass) {
 // ART 中 String.<init> 是真实构造器，JNI NewObject 与解释器 invoke 同语义；
 // 本 VM 的 String 是 VString 布局、<init> 为无 code 骨架，JNI 直调
 // InvokeMethod 不会填充内容（加固 native 以 new String(byte[]) 重建字符串
-// 常量时得到空串 → H.d("") 解密失败）。此处按 DoStringFactory 同一套规则
+// 常量时得到空串）。此处按 DoStringFactory 同一套规则
 // 从构造器实参（不含 this）生成内容并分配 VString。
 bool BuildJniStringCtor(VMState& state, VMethod* ctor, const Value* args, size_t argc,
                         VString** out) {
@@ -1835,9 +1823,12 @@ bool BuildJniStringCtor(VMState& state, VMethod* ctor, const Value* args, size_t
 // 非 guest task 上下文 = 护栏停用（既有宿主单流测试行为不变）。
 constexpr uintptr_t kStackGuardSlack = 512u * 1024u;
 
-bool StackGuardTripped(VMState& state) {
-  uintptr_t lo = 0;
-  if (!CurrentGuestThreadStackBounds(&lo, nullptr) || lo == 0) return false;
+bool StackGuardTripped(VMState& state, ExecutionContext* context) {
+  uintptr_t lo = context != nullptr ? context->stack_low : 0;
+  if (lo == 0) {
+    if (!CurrentGuestThreadStackBounds(&lo, nullptr)) return false;
+  }
+  if (lo == 0) return false;
   uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
   if (sp <= lo || sp - lo < kStackGuardSlack) {
     state.ThrowNew("Ljava/lang/StackOverflowError;",
@@ -1849,109 +1840,44 @@ bool StackGuardTripped(VMState& state) {
 
 namespace {
 
-#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
-// TEMP DIAG（Jackson creator 属性冲突归因；事后移除）。
-// AnnotatedParameter(d0/l)：field l=owner(d0/m)、n=index(I)；
-// owner(d0/d ctor / d0/i method)：field m=Constructor/Method 镜像；
-// 镜像首 8 字节 = art 指针（builtins_reflect.cc kMirrorArt）。
-std::string DiagReadString(ObjHeader* o, const char* field) {
-  if (o == nullptr || o->klass == nullptr) return "?";
-  uint8_t* data = reinterpret_cast<VObject*>(o)->field_data();
-  for (auto& f : o->klass->instance_fields) {
-    if (f.name != field) continue;
-    ObjHeader* s = nullptr;
-    std::memcpy(&s, data + f.offset, sizeof(s));
-    if (s == nullptr || s->klass == nullptr ||
-        s->klass->descriptor != "Ljava/lang/String;") {
-      return "?";
-    }
-    return reinterpret_cast<VString*>(s)->ToModifiedUtf8();
-  }
-  return "?";
-}
-
-// String 对象 → ModifiedUTF8（诊断面；参数直接取值，非字段）。
-std::string DiagStringOf(ObjHeader* s) {
-  if (s == nullptr || s->klass == nullptr ||
-      s->klass->descriptor != "Ljava/lang/String;") {
-    return "";
-  }
-  return reinterpret_cast<VString*>(s)->ToModifiedUtf8();
-}
-
-// PropertyName(d0/u)：field l=simpleName(String)、m=namespace。
-std::string DiagPropName(ObjHeader* o, const char* field) {
-  if (o == nullptr || o->klass == nullptr) return "?";
-  uint8_t* data = reinterpret_cast<VObject*>(o)->field_data();
-  for (auto& f : o->klass->instance_fields) {
-    if (f.name != field) continue;
-    ObjHeader* pn = nullptr;
-    std::memcpy(&pn, data + f.offset, sizeof(pn));
-    return DiagReadString(pn, "l");
-  }
-  return "?";
-}
-
-bool DiagAnnotatedParam(ObjHeader* ph, ObjHeader** owner, int32_t* idx) {
-  *owner = nullptr;
-  *idx = -1;
-  if (ph == nullptr || ph->klass == nullptr) return false;
-  uint8_t* data = reinterpret_cast<VObject*>(ph)->field_data();
-  for (auto& f : ph->klass->instance_fields) {
-    if (f.name == "l") {
-      std::memcpy(owner, data + f.offset, sizeof(*owner));
-    } else if (f.name == "n") {
-      std::memcpy(idx, data + f.offset, sizeof(*idx));
-    }
-  }
-  return *owner != nullptr;
-}
-
-VMethod* DiagOwnerMember(ObjHeader* owner) {
-  if (owner == nullptr || owner->klass == nullptr) return nullptr;
-  uint8_t* odata = reinterpret_cast<VObject*>(owner)->field_data();
-  for (auto& f : owner->klass->instance_fields) {
-    if (f.name != "m") continue;
-    uint64_t mirror = 0;
-    std::memcpy(&mirror, odata + f.offset, sizeof(mirror));
-    if (mirror == 0) return nullptr;
-    uint64_t art = 0;
-    std::memcpy(&art,
-                reinterpret_cast<VObject*>(static_cast<uintptr_t>(mirror))->field_data(),
-                sizeof(art));
-    return reinterpret_cast<VMethod*>(static_cast<uintptr_t>(art));
-  }
-  return nullptr;
-}
-
-std::string DiagMemberSig(ObjHeader* owner) {
-  VMethod* vm = DiagOwnerMember(owner);
-  if (vm == nullptr || vm->declaring == nullptr) return "?";
-  return vm->declaring->descriptor + "." + vm->name;
-}
-#endif
 }  // namespace
 
-bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg_count,
-                  Value* result) {
+bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
+                           Frame& frame, std::vector<Frame*>& frame_stack,
+                           ObjHeader*& pending_exception);
+
+bool InvokeMethod(VMState& state, VMethod* method, const Value* args,
+                  size_t arg_count, Value* result) {
+  return InvokeMethodWithContext(state, CurrentExecutionContext(), method, args,
+                                 arg_count, result);
+}
+
+bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
+                             VMethod* method, const Value* args,
+                             size_t arg_count, Value* result) {
   Value local_result{};
   if (result == nullptr) result = &local_result;
   result->l = 0;
+  std::vector<Frame*>& frame_stack =
+      context != nullptr ? context->frame_stack : state.frame_stack.Fallback();
+  ObjHeader*& pending_exception =
+      context != nullptr ? context->pending_exception
+                         : state.pending_exception.Fallback();
   if (GuestExecutionCancelled()) return false;
   if (method == nullptr) {
     ThrowUnsupportedOperationException(state, "invoke null method");
     return false;
   }
-  if (StackGuardTripped(state)) return false;
+  if (StackGuardTripped(state, context)) return false;
   // 深递归硬护栏：fiber 边界判定在 JNI 调用密集路径上可能晚于宿主 Java
   // 线程栈上限（ART 直接 abort）。frame_stack 为多 GuestTask 共享，必须按
   // owner 统计"本任务"深度（全局深度会把并发任务的活跃帧叠加，误报 SOE——
   // 实测 re2j 正则编译链被误杀）。仅在高水位时做 O(n) 统计，常态零开销。
-  if (state.frame_stack.size() > 400) {
-    void* owner = state.frame_stack.back() != nullptr ? state.frame_stack.back()->owner
+  if (frame_stack.size() > 400) {
+    void* owner = frame_stack.back() != nullptr ? frame_stack.back()->owner
                                                       : nullptr;
     size_t task_depth = 0;
-    for (Frame* fr : state.frame_stack) {
+    for (Frame* fr : frame_stack) {
       if (fr != nullptr && fr->owner == owner) task_depth++;
     }
     if (task_depth > 2500) {
@@ -1960,10 +1886,10 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
       if (soe_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
         __android_log_print(ANDROID_LOG_INFO, "DexVmStack",
                             "SOE owner=%p task_depth=%zu total=%zu", owner, task_depth,
-                            state.frame_stack.size());
+                            frame_stack.size());
         int printed = 0;
-        for (size_t i = state.frame_stack.size(); i > 0 && printed < 24; i--) {
-          Frame* fr = state.frame_stack[i - 1];
+        for (size_t i = frame_stack.size(); i > 0 && printed < 24; i--) {
+          Frame* fr = frame_stack[i - 1];
           if (fr == nullptr || fr->owner != owner || fr->method == nullptr) continue;
           __android_log_print(
               ANDROID_LOG_INFO, "DexVmStack", "  soe#%d %s.%s@%u", printed,
@@ -1980,14 +1906,14 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
   }
 #if defined(__ANDROID__)
   // 深递归归因：栈深每 +100 打一次最近 12 帧（重复方法链 = 自递归根因）。
-  if (state.frame_stack.size() >= 200 && state.frame_stack.size() % 100 == 0) {
+  if (frame_stack.size() >= 200 && frame_stack.size() % 100 == 0) {
     static std::atomic<int> deep_logs{0};
     if (deep_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
       __android_log_print(ANDROID_LOG_INFO, "DexVmStack", "depth=%zu",
-                          state.frame_stack.size());
-      const size_t total = state.frame_stack.size();
+                          frame_stack.size());
+      const size_t total = frame_stack.size();
       for (size_t i = 0; i < 12 && i < total; i++) {
-        Frame* f = state.frame_stack[total - 1 - i];
+        Frame* f = frame_stack[total - 1 - i];
         if (f == nullptr || f->method == nullptr) continue;
         __android_log_print(
             ANDROID_LOG_INFO, "DexVmStack", "  #%zu %s.%s@%u", i,
@@ -1995,423 +1921,6 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
             f->method->name.c_str(), f->dex_pc);
       }
     }
-  }
-  // TEMP DIAG（RecyclerView measure NPE）：绑定/测量两侧实例核对
-  // （InvokeMethod 是 CallVirtual 顶层入口，DoCall 只覆盖 guest→guest）。
-  if (g_method_profile_on.load(std::memory_order_relaxed) && method->declaring != nullptr &&
-      arg_count >= 1) {
-    const std::string& td = method->declaring->descriptor;
-    auto ref_field = [](VObject* o, const char* name) -> ObjHeader* {
-      if (o == nullptr || o->klass == nullptr) return nullptr;
-      for (VClass* k = o->klass; k != nullptr; k = k->super_class) {
-        for (auto& f : k->instance_fields) {
-          if (f.name == name) {
-            ObjHeader* r = nullptr;
-            std::memcpy(&r, o->field_data() + f.offset, sizeof(r));
-            return r;
-          }
-        }
-      }
-      return nullptr;
-    };
-    if (method->name == "setLayoutManager" &&
-        td == "Landroidx/recyclerview/widget/RecyclerView;") {
-      static std::atomic<int> slm_logs{0};
-      if (slm_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
-        VObject* lm =
-            arg_count >= 2 ? reinterpret_cast<VObject*>(args[1].ref) : nullptr;
-        int32_t pre_off = -1;
-        ObjHeader* pre = nullptr;
-        if (lm != nullptr && lm->klass != nullptr) {
-          for (VClass* k = lm->klass; k != nullptr && pre_off < 0; k = k->super_class) {
-            for (auto& f : k->instance_fields) {
-              if (f.name == "mRecyclerView") {
-                pre_off = static_cast<int32_t>(f.offset);
-                std::memcpy(&pre, lm->field_data() + f.offset, sizeof(pre));
-                break;
-              }
-            }
-          }
-        }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmRV",
-                            "invoke setLayoutManager rv=%p lm=%p pre.mRecyclerView=%p off=%d",
-                            static_cast<void*>(reinterpret_cast<VObject*>(args[0].ref)),
-                            static_cast<void*>(lm), static_cast<void*>(pre), pre_off);
-      }
-    }
-    if (method->name == "setRecyclerView" &&
-        td == "Landroidx/recyclerview/widget/RecyclerView$LayoutManager;") {
-      static std::atomic<int> bind_logs{0};
-      if (bind_logs.fetch_add(1, std::memory_order_relaxed) < 10) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmRV",
-                            "invoke setRecyclerView self=%p arg=%p",
-                            static_cast<void*>(reinterpret_cast<VObject*>(args[0].ref)),
-                            arg_count >= 2 ? static_cast<void*>(reinterpret_cast<VObject*>(
-                                                 args[1].ref))
-                                           : nullptr);
-      }
-    }
-    if (method->name == "onMeasure" &&
-        td == "Landroidx/recyclerview/widget/RecyclerView;") {
-      static std::atomic<int> measure_logs{0};
-      if (measure_logs.fetch_add(1, std::memory_order_relaxed) < 50) {
-        VObject* self = reinterpret_cast<VObject*>(args[0].ref);
-        ObjHeader* layout = ref_field(self, "mLayout");
-        ObjHeader* back = layout != nullptr
-                              ? ref_field(reinterpret_cast<VObject*>(layout), "mRecyclerView")
-                              : nullptr;
-        int32_t mrv_off = -1;
-        if (layout != nullptr && layout->klass != nullptr) {
-          for (VClass* k = layout->klass; k != nullptr && mrv_off < 0; k = k->super_class) {
-            for (auto& f : k->instance_fields) {
-              if (f.name == "mRecyclerView") {
-                mrv_off = static_cast<int32_t>(f.offset);
-                break;
-              }
-            }
-          }
-        }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmRV",
-                            "invoke onMeasure rv=%p mLayout=%p layout.mRecyclerView=%p off=%d",
-                            static_cast<void*>(self), static_cast<void*>(layout),
-                            static_cast<void*>(back), mrv_off);
-      }
-    }
-  }
-#endif
-#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
-  // TEMP DIAG（Jackson creator 参数归因；事后移除）：POJOPropertiesCollector.
-  // _addCreatorParam(Map, AnnotatedParameter) 每次调用打印参数所属成员。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/fasterxml/jackson/databind/d0/z;" &&
-      method->name == "a" && arg_count >= 3 && args[2].ref != nullptr) {
-    ObjHeader* ph = args[2].ref;
-    ObjHeader* owner = nullptr;
-    int32_t idx = -1;
-    DiagAnnotatedParam(ph, &owner, &idx);
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                        "addCreatorParam param=%p idx=%d owner=%p ownerCls=%s member=%s",
-                        static_cast<void*>(ph), idx, static_cast<void*>(owner),
-                        (owner != nullptr && owner->klass != nullptr)
-                            ? owner->klass->descriptor.c_str()
-                            : "?",
-                        DiagMemberSig(owner).c_str());
-  }
-  // POJOPropertyBuilder.addCtor(AnnotatedParameter, PropertyName, Z,Z,Z)：
-  // 打印落入的属性键（builder 自身 o/p 两个 PropertyName）、参数成员。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/fasterxml/jackson/databind/d0/a0;" &&
-      method->name == "c0" && arg_count >= 3 && args[1].ref != nullptr) {
-    ObjHeader* ph = args[1].ref;
-    ObjHeader* owner = nullptr;
-    int32_t idx = -1;
-    DiagAnnotatedParam(ph, &owner, &idx);
-    ObjHeader* builder = args[0].ref;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                        "addCtor builder=%p name=%s internal=%s param=%p idx=%d owner=%p member=%s",
-                        static_cast<void*>(builder), DiagPropName(builder, "p").c_str(),
-                        DiagPropName(builder, "o").c_str(), static_cast<void*>(ph), idx,
-                        static_cast<void*>(owner), DiagMemberSig(owner).c_str());
-  }
-  // ud.i(context, Token, People, proto)：账户落地入口快照（事后移除）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/zhihu/android/app/util/ud;" &&
-      method->name == "i" && arg_count >= 3) {
-    ObjHeader* token = args[1].ref;
-    ObjHeader* people = args[2].ref;
-    int64_t token_uid = 0;
-    int64_t people_uid = 0;
-    auto read_long = [](ObjHeader* o, const char* name) -> int64_t {
-      if (o == nullptr || o->klass == nullptr) return -1;
-      uint8_t* data = reinterpret_cast<VObject*>(o)->field_data();
-      for (auto& f : o->klass->instance_fields) {
-        if (f.name == name) {
-          int64_t v = 0;
-          std::memcpy(&v, data + f.offset, sizeof(v));
-          return v;
-        }
-      }
-      return -1;
-    };
-    token_uid = read_long(token, "userId");
-    people_uid = read_long(people, "uid");
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                        "ud.i ctx=%p token=%p people=%p tokenUid=%lld tokenHash=%s "
-                        "peopleUid=%lld peopleId=%s",
-                        static_cast<void*>(args[0].ref), static_cast<void*>(token),
-                        static_cast<void*>(people), static_cast<long long>(token_uid),
-                        DiagReadString(token, "uid").c_str(),
-                        static_cast<long long>(people_uid),
-                        DiagReadString(people, "id").c_str());
-  }
-  // AccountManager.addAccount(Account) 入口（事后移除）：确认落地调用与账户身份。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/zhihu/android/app/accounts/AccountManager;" &&
-      method->name == "addAccount" && arg_count >= 2 && args[1].ref != nullptr) {
-    ObjHeader* acc = args[1].ref;
-    ObjHeader* token = nullptr;
-    if (acc->klass != nullptr) {
-      uint8_t* data = reinterpret_cast<VObject*>(acc)->field_data();
-      for (auto& f : acc->klass->instance_fields) {
-        if (f.name == "mToken") std::memcpy(&token, data + f.offset, sizeof(token));
-      }
-    }
-    int64_t uid = -1;
-    if (token != nullptr && token->klass != nullptr) {
-      uint8_t* data = reinterpret_cast<VObject*>(token)->field_data();
-      for (auto& f : token->klass->instance_fields) {
-        if (f.name == "userId") std::memcpy(&uid, data + f.offset, sizeof(uid));
-      }
-    }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                        "addAccount acc=%p token=%p userId=%lld tokenHash=%s",
-                        static_cast<void*>(acc), static_cast<void*>(token),
-                        static_cast<long long>(uid), DiagReadString(token, "uid").c_str());
-  }
-  // GuestUtils.createToken(GuestResponse)：guest 账户创建入参快照（hashId 空值
-  // 归因；事后移除）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/zhihu/android/app/util/GuestUtils;" &&
-      method->name == "createToken" && arg_count >= 1 && args[0].ref != nullptr) {
-    ObjHeader* g = args[0].ref;
-    int64_t uid = 0;
-    if (g->klass != nullptr) {
-      uint8_t* data = reinterpret_cast<VObject*>(g)->field_data();
-      for (auto& f : g->klass->instance_fields) {
-        if (f.name == "uid") std::memcpy(&uid, data + f.offset, sizeof(uid));
-      }
-    }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                        "createToken guest=%p hashId=%s accessToken=%s tokenType=%s uid=%lld",
-                        static_cast<void*>(g), DiagReadString(g, "hashId").c_str(),
-                        DiagReadString(g, "accessToken").c_str(),
-                        DiagReadString(g, "tokenType").c_str(),
-                        static_cast<long long>(uid));
-  }
-  // TEMP DIAG（appcloud2 za 头归因；事后移除）：记录 Request.Builder 写头调用
-  // 中名含 "za" 的（大小写不敏感），以及 x-app-key 圈定 appcloud 请求窗口。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lokhttp3/Request$Builder;" &&
-      (method->name == "header" || method->name == "addHeader") && arg_count >= 3 &&
-      args[1].ref != nullptr) {
-    std::string hname = DiagStringOf(args[1].ref);
-    std::string lname;
-    lname.reserve(hname.size());
-    for (char c : hname) lname.push_back(static_cast<char>(::tolower(c)));
-    if (lname.find("za") != std::string::npos || lname == "x-app-key") {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmNet",
-                          "reqHeader %s=%s (builder=%p count=%zu)", hname.c_str(),
-                          DiagStringOf(args[2].ref).c_str(),
-                          static_cast<void*>(args[0].ref), arg_count);
-    }
-  }
-  // TEMP DIAG：buildAppInfo 入口（app/n0/a.b/c）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/zhihu/android/app/n0/a;" &&
-      (method->name == "b" || method->name == "c")) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "buildAppInfo enter %s.%s",
-                        method->declaring->descriptor.c_str(), method->name.c_str());
-  }
-  // TEMP DIAG（BuilderDecorator 注册/查询名比对；事后移除）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Ljava/util/HashSet;" &&
-      (method->name == "add" || method->name == "contains") && arg_count >= 2 &&
-      args[1].ref != nullptr && args[1].ref->klass != nullptr &&
-      args[1].ref->klass->descriptor == "Ljava/lang/String;") {
-    std::string v = DiagStringOf(args[1].ref);
-    if (v.find("Decorator") != std::string::npos) {
-      int hsize = -1;
-      ObjHeader* self = args[0].ref;
-      if (self != nullptr && self->klass != nullptr) {
-        uint8_t* data = reinterpret_cast<VObject*>(self)->field_data();
-        for (auto& f : self->klass->instance_fields) {
-          if (f.name == "size") std::memcpy(&hsize, data + f.offset, sizeof(hsize));
-        }
-      }
-      __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "HashSet.%s %s self=%p size=%d",
-                          method->name.c_str(), v.c_str(), static_cast<void*>(self), hsize);
-    }
-  }
-  // TEMP DIAG（FileDownloader 连接面入口追踪；事后移除）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor.find("filedownloader") != std::string::npos &&
-      (method->declaring->descriptor.find("Service") != std::string::npos ||
-       method->declaring->descriptor.find("Connection") != std::string::npos ||
-       method->declaring->descriptor.find("DownloadTask") != std::string::npos)) {
-    static std::atomic<int> fdl_hits{0};
-    if (fdl_hits.fetch_add(1) < 800) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmService", "fdl %s.%s",
-                          method->declaring->descriptor.c_str(), method->name.c_str());
-    }
-  }
-  // TEMP DIAG（bindService 派发面归因；事后移除）。
-  if (method->name == "bindService" && arg_count >= 1) {
-    VClass* self_cls = (args[0].ref != nullptr) ? args[0].ref->klass : nullptr;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmService",
-                        "bindService call decl=%s selfCls=%s native=%d code=%d",
-                        method->declaring != nullptr
-                            ? method->declaring->descriptor.c_str()
-                            : "?",
-                        self_cls != nullptr ? self_cls->descriptor.c_str() : "null",
-                        method->jni_native_fn != nullptr ? 1 : 0,
-                        method->HasCode() ? 1 : 0);
-  }
-  // TEMP DIAG（模块注册面；事后移除）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/zhihu/android/module/b1;" &&
-      (method->name == "c" || method->name == "e" || method->name == "f" ||
-       method->name == "d" || method->name == "h")) {
-    std::string cls = "?";
-    int z = -1;
-    if (method->name == "c") {
-      cls = "register";
-    } else if (arg_count >= 2 && args[1].ref != nullptr) {
-      VClass* k = reinterpret_cast<VClass*>(args[1].ref);
-      cls = k->descriptor;
-    }
-    if (method->name != "c" && method->name != "h" && method->name != "d" &&
-        arg_count >= 3) {
-      z = args[2].i;
-    }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "b1.%s enter cls=%s z=%d",
-                        method->name.c_str(), cls.c_str(), z);
-  }
-  // TEMP DIAG（BuilderDecorator 应用面归因；事后移除）。
-  if (method->declaring != nullptr && method->name == "decorate" &&
-      method->declaring->descriptor.find("Decorator;") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "decorate enter %s",
-                        method->declaring->descriptor.c_str());
-  }
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/zhihu/android/app/util/netplugable/g;" ) {
-    static std::atomic<int> g_hits{0};
-    if (g_hits.fetch_add(1) < 4) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "netplugable/g.%s",
-                          method->name.c_str());
-    }
-  }
-  // TEMP DIAG（NetworkMonitorDecorator Sets.of 重复元素归因；事后移除）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Ljava8/util/y;" && method->name == "b" &&
-      arg_count >= 4) {
-    auto cls_name = [](ObjHeader* o) -> std::string {
-      return (o != nullptr && o->klass != nullptr) ? o->klass->descriptor : "null";
-    };
-    __android_log_print(
-        ANDROID_LOG_INFO, "DexVmNet",
-        "Sets.of(%s:%s | %s:%s | %s:%s | %s:%s)", cls_name(args[0].ref).c_str(),
-        DiagStringOf(args[0].ref).c_str(), cls_name(args[1].ref).c_str(),
-        DiagStringOf(args[1].ref).c_str(), cls_name(args[2].ref).c_str(),
-        DiagStringOf(args[2].ref).c_str(), cls_name(args[3].ref).c_str(),
-        DiagStringOf(args[3].ref).c_str());
-    // 原始 String 内容（length + 前 8 字符 hex），判定是否转换面丢字。
-    auto raw_str = [](ObjHeader* o) -> std::string {
-      if (o == nullptr || o->klass == nullptr ||
-          o->klass->descriptor != "Ljava/lang/String;") {
-        return "?";
-      }
-      VString* s = reinterpret_cast<VString*>(o);
-      char buf[128];
-      int n = std::snprintf(buf, sizeof(buf), "len=%d [", s->length);
-      for (int i = 0; i < s->length && i < 8 && n < (int)sizeof(buf) - 8; i++) {
-        n += std::snprintf(buf + n, sizeof(buf) - n, "%04x ", s->chars()[i]);
-      }
-      std::snprintf(buf + n, sizeof(buf) - n, "]");
-      return buf;
-    };
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "setsRaw %s | %s | %s | %s",
-                        raw_str(args[0].ref).c_str(), raw_str(args[1].ref).c_str(),
-                        raw_str(args[2].ref).c_str(), raw_str(args[3].ref).c_str());
-    // 若调用方是 NetworkMonitorDecorator.<init>，将其 dex 文件落盘供离线反汇编。
-    {
-      const Frame* hidden = nullptr;
-      for (auto it = state.frame_stack.rbegin(); it != state.frame_stack.rend(); ++it) {
-        const Frame* f = *it;
-        if (f != nullptr && f->method != nullptr && f->method->declaring != nullptr &&
-            f->method->declaring->descriptor ==
-                "Lcom/zhihu/android/api/util/NetworkMonitorDecorator;" &&
-            f->method->name == "<init>") {
-          hidden = f;
-          break;
-        }
-      }
-      static bool dumped = false;
-      if (hidden != nullptr && !dumped && hidden->method->dex_file != nullptr) {
-        dumped = true;
-        const dex::DexFile* df = hidden->method->dex_file;
-        std::string path = "/data/data/com.dexvm.host/files/hidden_monitor.dex";
-        if (FILE* fp = std::fopen(path.c_str(), "wb")) {
-          std::fwrite(df->data(), 1, df->size(), fp);
-          std::fclose(fp);
-          __android_log_print(ANDROID_LOG_INFO, "DexVmNet",
-                              "dumped hidden dex %zu bytes to %s", df->size(),
-                              path.c_str());
-        }
-      }
-    }
-    // 栈回溯（定位四个空串来源的隐藏方法）。
-    int levels = 0;
-    for (auto it = state.frame_stack.rbegin();
-         it != state.frame_stack.rend() && levels < 10; ++it, ++levels) {
-      const Frame* f = *it;
-      if (f == nullptr || f->method == nullptr) continue;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "  setsAt %s.%s@%u",
-                          f->method->declaring != nullptr
-                              ? f->method->declaring->descriptor.c_str()
-                              : "?",
-                          f->method->name.c_str(), f->dex_pc);
-    }
-  }
-  // TEMP DIAG（appcloud2 za 头归因；事后移除）：签名路径（appcloudsdk/b0.*）
-  // 首现时主动调用一次 app/n0/a.b()，把 x-app-za 的真实值抓出来。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/zhihu/android/appcloudsdk/b0;") {
-    static std::atomic<bool> probed{false};
-    if (!probed.exchange(true) && state.linker != nullptr) {
-      VClass* k = state.linker->FindClass("Lcom/zhihu/android/app/n0/a;");
-      VMethod* bm = nullptr;
-      if (k != nullptr) {
-        for (auto& m : k->direct_methods) {
-          if (m.name == "b" && m.return_type == "Ljava/lang/String;" &&
-              m.param_types.empty()) {
-            bm = &m;
-            break;
-          }
-        }
-      }
-      ObjHeader* saved = state.pending_exception;
-      state.pending_exception = nullptr;
-      Value r{};
-      bool ok = bm != nullptr && InvokeMethod(state, bm, nullptr, 0, &r);
-      __android_log_print(ANDROID_LOG_INFO, "DexVmNet",
-                          "probe n0/a.b ok=%d pending=%d value=%s", ok ? 1 : 0,
-                          state.pending_exception != nullptr ? 1 : 0,
-                          ok && state.pending_exception == nullptr
-                              ? DiagStringOf(r.ref).c_str()
-                              : "?");
-      state.pending_exception = saved;
-    }
-  }
-  // POJOPropertyBuilder.addAll(POJOPropertyBuilder)：侦测自合并（同一 builder
-  // 被 map 双重登记）——会把 ctor 链复制成同名双节点。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/fasterxml/jackson/databind/d0/a0;" &&
-      method->name == "b0" && arg_count >= 2 && args[1].ref != nullptr) {
-    ObjHeader* self = args[0].ref;
-    ObjHeader* other = args[1].ref;
-    const Frame* caller = state.frame_stack.empty() ? nullptr : state.frame_stack.back();
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                        "addAll self=%p other=%p selfSame=%d name=%s/%s internal=%s/%s caller=%s",
-                        static_cast<void*>(self), static_cast<void*>(other),
-                        self == other ? 1 : 0, DiagPropName(self, "o").c_str(),
-                        DiagPropName(other, "o").c_str(), DiagPropName(self, "p").c_str(),
-                        DiagPropName(other, "p").c_str(),
-                        (caller != nullptr && caller->method != nullptr &&
-                         caller->method->declaring != nullptr)
-                            ? (caller->method->declaring->descriptor + "." +
-                               caller->method->name)
-                                  .c_str()
-                            : "?");
   }
 #endif
   if (GuestTraceEnabled() && method->declaring != nullptr &&
@@ -2456,25 +1965,6 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
       ThrowUnsupportedOperationException(state, "JNI native dispatcher not installed");
       return false;
     }
-#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
-    // TEMP DIAG（H.d 解密结果归因；事后移除）。
-    const bool is_hd = method->declaring != nullptr &&
-                       method->declaring->descriptor == "Lcom/secneo/apkwrapper/H;" &&
-                       method->name == "d";
-    std::string hd_in;
-    if (is_hd && arg_count >= 1) hd_in = DiagStringOf(args[0].ref);
-    bool hd_ok = dispatch(&state, method, args, arg_count, result);
-    if (is_hd) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmJniStr", "H.d(%s) -> ok=%d \"%s\"",
-                          hd_in.c_str(), hd_ok ? 1 : 0,
-                          (hd_ok && result->ref != nullptr)
-                              ? DiagStringOf(result->ref).c_str()
-                              : "?");
-    }
-    return hd_ok;
-#else
-    return dispatch(&state, method, args, arg_count, result);
-#endif
   }
   // Intrinsic 派发（M2，core/intrinsic.h 约定）：native_fn 非空走 IntrinsicFn 直调。
   // self 语义：实例方法 = args[0].ref（receiver），static = nullptr；args/n 不含 self。
@@ -2593,7 +2083,7 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
   frame.method = method;
   frame.insns = code->insns;
   frame.dex_pc = 0;
-  frame.caller = state.frame_stack.empty() ? nullptr : state.frame_stack.back();
+  frame.caller = frame_stack.empty() ? nullptr : frame_stack.back();
   frame.owner = CurrentGuestThreadHandle();
   // +1 个 payload 为返回值槽
   frame.regs.assign(2u * (code->registers_size + 1u), 0u);
@@ -2623,149 +2113,53 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
     ai += 1;
   }
 
-  if (!ExecuteFrame(state, frame)) {
-#if defined(__ANDROID__)
-    // TEMP DIAG：RecyclerView LM 子类 setRecyclerView 覆写执行失败归因。
-    if (method->name == "setRecyclerView" && method->declaring != nullptr &&
-        method->declaring->descriptor.find("LayoutManager") != std::string::npos) {
-      ObjHeader* ex = state.pending_exception;
-      std::string desc = ex != nullptr && ex->klass != nullptr ? ex->klass->descriptor : "?";
-      std::string msg;
-      if (ex != nullptr) {
-        for (VClass* k = ex->klass; k != nullptr && msg.empty(); k = k->super_class) {
-          for (auto& f : k->instance_fields) {
-            if (f.name == "detailMessage") {
-              ObjHeader* m = nullptr;
-              std::memcpy(&m, reinterpret_cast<VObject*>(ex)->field_data() + f.offset, sizeof(m));
-              if (m != nullptr) msg = static_cast<VString*>(m)->ToModifiedUtf8();
-              break;
-            }
-          }
-        }
-      }
-      __android_log_print(ANDROID_LOG_INFO, "DexVmRV", "setRecyclerView FAILED in %s: %s: %s",
-                          method->declaring->descriptor.c_str(), desc.c_str(), msg.c_str());
-    }
-#endif
+  if (!ExecuteFrameWithSlots(state, context, frame, frame_stack,
+                             pending_exception)) {
     return false;
   }
   result->l = static_cast<int64_t>(GetP(frame, code->registers_size));
-#if defined(__ANDROID__)
-  // AOSP 不变量修复：RecyclerView.setLayoutManager 成功后，LayoutManager 必须
-  // 绑定回该 RecyclerView（mRecyclerView + mChildHelper）。实测 app 子类
-  // CatchLinearLayoutManager 覆写 setRecyclerView 时未调 super，导致
-  // LayoutManager.onMeasure 默认实现 NPE，整窗 measure 中止（首帧 bounds 全 0）。
-  if (method->name == "setLayoutManager" && method->declaring != nullptr &&
-      method->declaring->descriptor == "Landroidx/recyclerview/widget/RecyclerView;") {
-    auto find_field = [](VClass* cls, const char* name) -> VField* {
-      for (VClass* k = cls; k != nullptr; k = k->super_class) {
-        for (auto& f : k->instance_fields) {
-          if (f.name == name) return &f;
-        }
-      }
-      return nullptr;
-    };
-    auto read_ref = [](VObject* o, VField* f) -> ObjHeader* {
-      ObjHeader* r = nullptr;
-      if (o != nullptr && f != nullptr) std::memcpy(&r, o->field_data() + f->offset, sizeof(r));
-      return r;
-    };
-    VObject* rv = reinterpret_cast<VObject*>(args[0].ref);
-    ObjHeader* lm_h = rv != nullptr ? read_ref(rv, find_field(rv->klass, "mLayout")) : nullptr;
-    if (rv != nullptr && lm_h != nullptr) {
-      VObject* lm = reinterpret_cast<VObject*>(lm_h);
-      VField* back_f = find_field(lm->klass, "mRecyclerView");
-      if (back_f != nullptr && read_ref(lm, back_f) == nullptr) {
-        std::memcpy(lm->field_data() + back_f->offset, &rv, sizeof(rv));
-        VField* src_ch = find_field(rv->klass, "mChildHelper");
-        VField* dst_ch = find_field(lm->klass, "mChildHelper");
-        if (src_ch != nullptr && dst_ch != nullptr) {
-          ObjHeader* helper = read_ref(rv, src_ch);
-          if (helper != nullptr) {
-            std::memcpy(lm->field_data() + dst_ch->offset, &helper, sizeof(helper));
-          }
-        }
-        static std::atomic<int> bind_fixups{0};
-        if (bind_fixups.fetch_add(1, std::memory_order_relaxed) < 10) {
-          __android_log_print(ANDROID_LOG_INFO, "DexVmRV",
-                              "rebind LayoutManager %s -> RecyclerView %p",
-                              lm->klass != nullptr ? lm->klass->descriptor.c_str() : "?", rv);
-        }
-      }
-    }
-  }
-#endif
-#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
-  // TEMP DIAG（ServiceManifest 查询路径归因；事后移除）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/zhihu/android/module/b1;" &&
-      (method->name == "h" || method->name == "d" || method->name == "f")) {
-    ObjHeader* list = result->ref;
-    int size = -1;
-    if (list != nullptr && list->klass != nullptr) {
-      VClass* lc = list->klass;
-      for (auto& m : lc->virtual_methods) {
-        if (m.name == "size" && m.param_types.empty() && m.return_type == "I") {
-          ObjHeader* saved = state.pending_exception;
-          state.pending_exception = nullptr;
-          Value args1[1];
-          args1[0].ref = list;
-          Value r{};
-          if (InvokeMethod(state, const_cast<VMethod*>(&m), args1, 1, &r) &&
-              state.pending_exception == nullptr) {
-            size = r.i;
-          } else {
-            state.pending_exception = saved;
-          }
-          state.pending_exception = saved;
-          break;
-        }
-      }
-    }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "b1.%s -> %s size=%d",
-                        method->name.c_str(), list == nullptr ? "null" : "list", size);
-  }
-  // TEMP DIAG（URLConnection 下载面归因；事后移除）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor.find("BridgedHttpURLConnection") != std::string::npos) {
-    if (method->name == "read") {
-      static std::atomic<int> rd_hits{0};
-      if (result->i <= 0 && rd_hits.fetch_add(1) < 30) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmUrl",
-                            "%s.%s -> %d params=%zu", method->declaring->descriptor.c_str(),
-                            method->name.c_str(), result->i, method->param_types.size());
-      }
-    } else {
-      static std::atomic<int> entry_hits{0};
-      if (entry_hits.fetch_add(1) < 40) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmUrl", "%s.%s ret=%s",
-                            method->declaring->descriptor.c_str(), method->name.c_str(),
-                            method->return_type.c_str());
-      }
-    }
-  }
-  // TEMP DIAG（HashSet.contains 结果核对；事后移除）。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Ljava/util/HashSet;" &&
-      method->name == "contains" && arg_count >= 2 && args[1].ref != nullptr) {
-    std::string v = DiagStringOf(args[1].ref);
-    if (v.find("Decorator") != std::string::npos) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "HashSet.contains(%s) => %d",
-                          v.c_str(), result->i);
-    }
-  }
-  // TEMP DIAG（appcloud2 za 头归因；事后移除）：buildAppInfo 返回值快照。
-  if (method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/zhihu/android/app/n0/a;" &&
-      method->return_type == "Ljava/lang/String;") {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNet", "buildAppInfo %s -> %s",
-                        method->name.c_str(), DiagStringOf(result->ref).c_str());
-  }
-#endif
   return true;
 }
 
+inline VString* CachedString(const VMethod* method, uint32_t idx) {
+  DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
+  return dc != nullptr && idx < dc->strings.size()
+             ? DexCacheLoad(dc->strings[idx])
+             : nullptr;
+}
+inline VClass* CachedType(const VMethod* method, uint32_t idx) {
+  DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
+  return dc != nullptr && idx < dc->types.size()
+             ? DexCacheLoad(dc->types[idx])
+             : nullptr;
+}
+inline VField* CachedField(const VMethod* method, uint32_t idx) {
+  DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
+  return dc != nullptr && idx < dc->fields.size()
+             ? DexCacheLoad(dc->fields[idx])
+             : nullptr;
+}
+inline VMethod* CachedMethod(const VMethod* method, uint32_t idx) {
+  DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
+  return dc != nullptr && idx < dc->methods.size()
+             ? DexCacheLoad(dc->methods[idx])
+             : nullptr;
+}
+
 bool ExecuteFrame(VMState& state, Frame& frame) {
+  ExecutionContext* context = CurrentExecutionContext();
+  std::vector<Frame*>& frame_stack =
+      context != nullptr ? context->frame_stack : state.frame_stack.Fallback();
+  ObjHeader*& pending_exception =
+      context != nullptr ? context->pending_exception
+                         : state.pending_exception.Fallback();
+  return ExecuteFrameWithSlots(state, context, frame, frame_stack,
+                               pending_exception);
+}
+
+bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
+                           Frame& frame, std::vector<Frame*>& frame_stack,
+                           ObjHeader*& pending_exception) {
   const VMethod* method = frame.method;
   const dex::CodeItem* code = method->code;
   const uint32_t nregs = code->registers_size;
@@ -2779,12 +2173,18 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
   bool have_delivered = false;
   uint32_t cancellation_poll = 0;
 
-  struct InterpreterDepthGuard {
-    ~InterpreterDepthGuard() { GuestThreadLeaveInterpreter(); }
-  } depth_guard;
-  GuestThreadEnterInterpreter();
+  // 解释器每条指令都会检查 pending_exception，原实现通过
+  // pending_exception / frame_stack 代理每次读 thread_local；在库被
+  // dlopen 的场景下动态 TLS resolver 成本很高。进入帧时解析一次槽引用，
+  // 帧内直接使用（与 pending_exception 指向同一槽）。
 
-  state.frame_stack.push_back(&frame);
+  struct InterpreterDepthGuard {
+    ExecutionContext* context;
+    ~InterpreterDepthGuard() { GuestThreadLeaveInterpreter(context); }
+  } depth_guard{context};
+  GuestThreadEnterInterpreter(context);
+
+  frame_stack.push_back(&frame);
   // M4.4：frame_stack 为多 GuestTask 共享的活跃帧集（GC root / 抛点栈快照）。
   // fiber 换出使各 task 的 push/pop 跨 task 交错，pop_back 会误摘他人帧
   // （悬挂指针 -> CaptureThrowBacktrace 解引用 SIGSEGV）：完成时按身份摘除
@@ -2793,6 +2193,11 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
     std::vector<Frame*>* stack;
     Frame* self;
     ~PopGuard() {
+      // 常态 LIFO：本帧就是栈顶，O(1) 摘除；仅协程跨 task 交错时线性查找。
+      if (!stack->empty() && stack->back() == self) {
+        stack->pop_back();
+        return;
+      }
       for (auto it = stack->rbegin(); it != stack->rend(); ++it) {
         if (*it == self) {
           stack->erase(std::next(it).base());
@@ -2800,7 +2205,7 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
         }
       }
     }
-  } guard{&state.frame_stack.get(), &frame};
+  } guard{&frame_stack, &frame};
 
   for (;;) {
     if ((++cancellation_poll & 0xffu) == 0) {
@@ -2808,14 +2213,14 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
       GuestSafepointPoll();
     }
     // 异常停步：当前 frame 查 handler；未命中 unwind 递交 caller
-    if (state.HasPendingException()) {
+    if (pending_exception != nullptr) {
       // 裸兜底异常升级（docs 12 章 22.10）：堆耗尽归因的裸对象换预分配真
       // OutOfMemoryError——catch(OutOfMemoryError) 可命中（不可改抛点兜底）。
       UpgradeBareOomIfExhausted(state);
       uint32_t handler_pc = 0;
       if (FindCatchBlock(state, frame, frame.dex_pc, &handler_pc)) {
-        ObjHeader* ex = state.pending_exception;
-        state.ClearException();
+        ObjHeader* ex = pending_exception;
+        pending_exception = nullptr;
         frame.dex_pc = handler_pc;
         if (handler_pc < insns_size && (insns[handler_pc] & 0xffu) == dex::kMoveException) {
           delivered = ex;
@@ -2888,9 +2293,9 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
           SetRef(frame, aa, delivered);
           delivered = nullptr;
           have_delivered = false;
-        } else if (state.HasPendingException()) {
-          SetRef(frame, aa, state.pending_exception);
-          state.ClearException();
+        } else if (pending_exception != nullptr) {
+          SetRef(frame, aa, pending_exception);
+          pending_exception = nullptr;
         } else {
           SetRef(frame, aa, nullptr);
         }
@@ -2939,8 +2344,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
         SetL(frame, aa, static_cast<int64_t>(static_cast<uint64_t>(ins[1]) << 48));
         break;
       case dex::kConstString: {
-        VString* s = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VString* s = CachedString(method, ins[1]);
+        if (s == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           s = state.linker->ResolveString(method->dex_file, ins[1]);
         }
         if (s == nullptr) {
@@ -2952,8 +2357,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
       }
       case dex::kConstStringJumbo: {
         uint32_t idx = ins[1] | (ins[2] << 16);
-        VString* s = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VString* s = CachedString(method, idx);
+        if (s == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           s = state.linker->ResolveString(method->dex_file, idx);
         }
         if (s == nullptr) {
@@ -2964,8 +2369,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
         break;
       }
       case dex::kConstClass: {
-        VClass* k = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VClass* k = CachedType(method, ins[1]);
+        if (k == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           k = state.linker->ResolveType(method->dex_file, ins[1], &state);
         }
         if (k == nullptr) {
@@ -2990,7 +2395,7 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
         }
         if (!CheckRef(state, frame, obj, aa, "monitor-enter")) continue;
         MonitorEnterImpl(state, obj);
-        if (state.HasPendingException()) continue;
+        if (pending_exception != nullptr) continue;
         break;
       }
       case dex::kMonitorExit: {
@@ -3009,8 +2414,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
         ObjHeader* obj = GetRef(frame, aa);
         if (obj == nullptr) break;  // null 通过
         if (!CheckRef(state, frame, obj, aa, "check-cast")) continue;  // 脏引用防御
-        VClass* target = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VClass* target = CachedType(method, ins[1]);
+        if (target == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           target = state.linker->ResolveType(method->dex_file, ins[1], &state);
         }
         if (target == nullptr) {
@@ -3040,8 +2445,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
       case dex::kInstanceOf: {
         ObjHeader* obj = GetRef(frame, b4);
         if (obj != nullptr && !CheckRef(state, frame, obj, b4, "instance-of")) continue;
-        VClass* target = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VClass* target = CachedType(method, ins[1]);
+        if (target == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           target = state.linker->ResolveType(method->dex_file, ins[1], &state);
         }
         if (target == nullptr) {
@@ -3075,8 +2480,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
 
       // ---- 分配 ----
       case dex::kNewInstance: {
-        VClass* k = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VClass* k = CachedType(method, ins[1]);
+        if (k == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           k = state.linker->ResolveType(method->dex_file, ins[1], &state);
         }
         if (k == nullptr) {
@@ -3102,8 +2507,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
           state.ThrowNew("Ljava/lang/NegativeArraySizeException;", std::to_string(length));
           continue;
         }
-        VClass* k = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VClass* k = CachedType(method, ins[1]);
+        if (k == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           k = state.linker->ResolveType(method->dex_file, ins[1], &state);
         }
         if (k == nullptr) {
@@ -3122,8 +2527,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
       case dex::kFilledNewArrayRange: {
         CallSite cs = (op == dex::kFilledNewArray) ? DecodeCallSite35c(ins) : DecodeCallSite3rc(ins);
         int32_t length = cs.count;
-        VClass* k = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VClass* k = CachedType(method, cs.idx);
+        if (k == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           k = state.linker->ResolveType(method->dex_file, cs.idx, &state);
         }
         if (k == nullptr) {
@@ -3455,8 +2860,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
       case dex::kIputChar:
       case dex::kIputShort: {
         bool is_get = op >= dex::kIget && op <= dex::kIgetShort;
-        VField* f = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VField* f = CachedField(method, ins[1]);
+        if (f == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           f = state.linker->ResolveField(method->dex_file, ins[1]);
         }
         if (f == nullptr) {
@@ -3521,62 +2926,23 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
             // 槽来源注记：declaring/name/type/@offset + receiver（死对象槽的
             // 直接证据面——reclaimed 形态 + 字段坐标即根因坐标）。
             ObjHeader* o = reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(bits));
-#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
-            // TEMP DIAG: Jackson 反序列化注解内省器空值归因（事后移除）。
-            if (f->declaring != nullptr &&
-                ((f->name == "c" &&
-                  (f->declaring->descriptor == "Lcom/fasterxml/jackson/databind/d0/c;" ||
-                   f->declaring->descriptor == "Lcom/fasterxml/jackson/databind/d0/t;")) ||
-                 (f->name == "l" &&
-                  (f->declaring->descriptor == "Lcom/fasterxml/jackson/databind/b0/a;" ||
-                   f->declaring->descriptor == "Lcom/fasterxml/jackson/databind/b0/h;")))) {
-              __android_log_print(ANDROID_LOG_INFO, "DexVmAnno", "iget %s.%s -> 0x%llx",
-                                  f->declaring->descriptor.c_str(), f->name.c_str(),
-                                  static_cast<unsigned long long>(bits));
+            // 快路径只查无锁位图；note 仅脏引用时格式化（原实现每 iget 都 snprintf）。
+            if (o != nullptr &&
+                (state.heap == nullptr || !state.heap->IsHeapStart(o))) {
+              char note[192];
+              std::snprintf(note, sizeof(note),
+                            "slot=%s->%s:%s @%u recv=0x%016llx",
+                            f->declaring != nullptr
+                                ? f->declaring->descriptor.c_str()
+                                : "?",
+                            f->name.c_str(), f->type_descriptor.c_str(), f->offset,
+                            static_cast<unsigned long long>(
+                                reinterpret_cast<uintptr_t>(obj)));
+              if (!CheckRef(state, frame, o, a4, "iget-object", note)) continue;
             }
-#endif
-            char note[192];
-            std::snprintf(note, sizeof(note),
-                          "slot=%s->%s:%s @%u recv=0x%016llx",
-                          f->declaring != nullptr ? f->declaring->descriptor.c_str() : "?",
-                          f->name.c_str(), f->type_descriptor.c_str(), f->offset,
-                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(obj)));
-            if (!CheckRef(state, frame, o, a4, "iget-object", note)) continue;
           }
           SetP(frame, a4, bits);
         } else {
-#if defined(__ANDROID__)
-          // TEMP DIAG（RecyclerView measure 断点归因）：LayoutManager.mRecyclerView
-          // 的绑定轨迹（setLayoutManager 是否写入/是否被置 null）。
-          if (n == Narrow::kRef && f->declaring != nullptr && f->name == "mLayout" &&
-              f->declaring->descriptor == "Landroidx/recyclerview/widget/RecyclerView;") {
-            static std::atomic<int> rv_layout_logs{0};
-            if (rv_layout_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
-              __android_log_print(ANDROID_LOG_INFO, "DexVmRV",
-                                  "iput mLayout rv=%p val=0x%llx from %s.%s",
-                                  static_cast<void*>(reinterpret_cast<VObject*>(obj)),
-                                  static_cast<unsigned long long>(GetP(frame, a4)),
-                                  method->declaring != nullptr
-                                      ? method->declaring->descriptor.c_str()
-                                      : "?",
-                                  method->name.c_str());
-            }
-          }
-          if (n == Narrow::kRef && f->declaring != nullptr && f->name == "mRecyclerView" &&
-              f->declaring->descriptor.find("RecyclerView$LayoutManager") != std::string::npos) {
-            static std::atomic<int> rv_bind_logs{0};
-            if (rv_bind_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
-              __android_log_print(ANDROID_LOG_INFO, "DexVmRV",
-                                  "iput mRecyclerView recv=%p val=0x%llx off=%u from %s.%s",
-                                  static_cast<void*>(reinterpret_cast<VObject*>(obj)),
-                                  static_cast<unsigned long long>(GetP(frame, a4)), f->offset,
-                                  method->declaring != nullptr
-                                      ? method->declaring->descriptor.c_str()
-                                      : "?",
-                                  method->name.c_str());
-            }
-          }
-#endif
           const uint64_t field_bits = NarrowWrite(n, GetP(frame, a4));
           if (field_volatile) {
             StoreSlotVolatile(slot_ptr, field_bits);
@@ -3603,38 +2969,14 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
       case dex::kSputChar:
       case dex::kSputShort: {
         bool is_get = op >= dex::kSget && op <= dex::kSgetShort;
-        VField* f = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VField* f = CachedField(method, ins[1]);
+        if (f == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           f = state.linker->ResolveField(method->dex_file, ins[1]);
         }
         if (f == nullptr) {
           state.ThrowNew("Ljava/lang/NoSuchFieldError;", FieldRefStr(method->dex_file, ins[1]));
           continue;
         }
-        const bool dbg_sget = f->declaring != nullptr &&
-                              f->declaring->descriptor.find("US_ASCII") != std::string::npos;
-#if defined(__ANDROID__)
-        if (dbg_sget) {
-          std::string fs;
-          void* mtask = CurrentGuestThreadHandle();
-          for (size_t fi = 0; fi < state.frame_stack.size() && fi < 10; fi++) {
-            Frame* fr = state.frame_stack[state.frame_stack.size() - 1 - fi];
-            if (fr == nullptr || fr->method == nullptr) continue;
-            if (mtask != nullptr && fr->owner != mtask) continue;
-            fs += " <- ";
-            if (fr->method->declaring != nullptr) fs += fr->method->declaring->descriptor;
-            fs += "." + fr->method->name + "@" + std::to_string(fr->dex_pc);
-          }
-          __android_log_print(ANDROID_LOG_INFO, "DexVmSgetDbg",
-                              "SGET %s.%s tid=%ld status=%d slot=%u storage=%zu frames:%s",
-                              f->declaring->descriptor.c_str(), f->name.c_str(),
-                              static_cast<long>(gettid()),
-                              static_cast<int>(f->declaring->status), f->offset,
-                              f->declaring->static_storage.size(), fs.c_str());
-        }
-#else
-        (void)dbg_sget;
-#endif
         if (!EnsureClassInitialized(state, f->declaring)) continue;
         VClass* decl = f->declaring;
         if (decl == nullptr || f->offset >= decl->static_storage.size()) {
@@ -3685,26 +3027,18 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
                                   ? LoadSlotVolatile(&slot)
                                   : static_cast<uint64_t>(slot.l);
           uint64_t bits = NarrowRead(n, raw_bits);
-#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
-          // TEMP DIAG: ObjectMapper 静态默认值（clinit 执行面；事后移除）。
-          if (n == Narrow::kRef && f->declaring != nullptr &&
-              f->declaring->descriptor == "Lcom/fasterxml/jackson/databind/ObjectMapper;" &&
-              (f->name == "DEFAULT_ANNOTATION_INTROSPECTOR" || f->name == "DEFAULT_BASE")) {
-            __android_log_print(ANDROID_LOG_INFO, "DexVmAnno",
-                                "sget ObjectMapper.%s -> 0x%llx (status=%d)",
-                                f->name.c_str(), static_cast<unsigned long long>(bits),
-                                static_cast<int>(f->declaring->status));
-          }
-#endif
           if (n == Narrow::kRef) {
             // 静态引用槽读出即校验（脏槽位型诊断直接指向字段）
             ObjHeader* o = reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(bits));
-            char note[192];
-            std::snprintf(note, sizeof(note),
-                          "static-slot=%s->%s:%s #%u",
-                          decl != nullptr ? decl->descriptor.c_str() : "?", f->name.c_str(),
-                          f->type_descriptor.c_str(), f->offset);
-            if (!CheckRef(state, frame, o, aa, "sget-object", note)) continue;
+            if (o != nullptr &&
+                (state.heap == nullptr || !state.heap->IsHeapStart(o))) {
+              char note[192];
+              std::snprintf(note, sizeof(note),
+                            "static-slot=%s->%s:%s #%u",
+                            decl != nullptr ? decl->descriptor.c_str() : "?",
+                            f->name.c_str(), f->type_descriptor.c_str(), f->offset);
+              if (!CheckRef(state, frame, o, aa, "sget-object", note)) continue;
+            }
           }
           SetP(frame, aa, bits);
         } else {
@@ -3743,8 +3077,8 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
         } else {
           kind = InvokeKind::kInterface;
         }
-        VMethod* resolved = nullptr;
-        if (state.linker != nullptr && method->dex_file != nullptr) {
+        VMethod* resolved = CachedMethod(method, cs.idx);
+        if (resolved == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           resolved = state.linker->ResolveMethod(method->dex_file, cs.idx);
         }
         if (resolved == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
@@ -3793,11 +3127,11 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
           continue;
         }
         Value call_result{};
-        if (!DoCall(state, frame, resolved, kind, cs, &call_result)) {
+        if (!DoCall(state, context, frame, resolved, kind, cs, &call_result)) {
           if (GuestExecutionCancelled()) return false;
           // 异常驱动控制流：DoCall 失败必须挂 pending exception（否则本 pc 无前进
           // 无限重试——intrinsic 裸 *ok=false 挂死根因防御）。无异常按内部错误兜底。
-          if (!state.HasPendingException()) {
+          if (pending_exception == nullptr) {
             state.ThrowNew("Ljava/lang/InternalError;",
                            "call failed without exception: " + MethodSigStr(resolved));
           }

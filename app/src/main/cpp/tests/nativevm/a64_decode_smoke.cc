@@ -14,6 +14,9 @@
 
 namespace {
 
+int* g_cancel_polls = nullptr;
+bool CancelPollThunk(void*) { return ++(*g_cancel_polls) >= 3; }
+
 bool Check(bool condition, const std::string &message) {
   if (!condition) {
     std::cerr << "FAIL: " << message << "\n";
@@ -947,12 +950,13 @@ int main() {
                              }),
                 "native cancellation-loop fixture written");
   int cancellation_polls = 0;
-  cpu.SetCancellationCheck([&] { return ++cancellation_polls >= 3; });
+  g_cancel_polls = &cancellation_polls;
+  cpu.SetCancellationCheck(&CancelPollThunk);
   SetA64JitEnabled(true);
   A64CallResult native_cancel =
       cpu.Call(native_cancel_base, {}, 100000);
   SetA64JitEnabled(false);
-  cpu.SetCancellationCheck({});
+  cpu.SetCancellationCheck(nullptr);
   pass &= Check(native_cancel.termination == A64CallTermination::kCancelled &&
                     native_cancel.steps < 20 && cancellation_polls >= 3,
                 "JIT polls cancellation at native block safepoints");
@@ -2633,10 +2637,10 @@ int main() {
                     A64JitCompiledBlockCount() == blocks_before_lifetime,
                 "JIT code-cache mappings are released with the CPU instance");
 
-  constexpr size_t kCapacityProbeBlocks = 600;
-  constexpr size_t kJitBlockLimit = 512;
+  constexpr size_t kJitBlockLimit = kA64JitNativeBlockLimit;
+  constexpr size_t kCapacityProbeBlocks = kJitBlockLimit + 88;
   void* capacity_code = memory.Reserve(
-      0x2000, PROT_READ | PROT_WRITE, "jit-capacity-code", &error);
+      0x4000, PROT_READ | PROT_WRITE, "jit-capacity-code", &error);
   pass &= Check(capacity_code != nullptr, "JIT capacity code reserved");
   bool capacity_ok = capacity_code != nullptr;
   uint64_t capacity_peak = 0;
@@ -2668,7 +2672,7 @@ int main() {
   }
   pass &= Check(capacity_ok && capacity_peak == kJitBlockLimit &&
                     A64JitCompiledBlockCount() == blocks_before_capacity,
-                "JIT code cache enforces its 512-block capacity");
+                "JIT code cache enforces its configured block capacity");
 
   const uint64_t jit_fallbacks_before = A64JitFallbackCount();
   pass &= Check(WriteProgram(&memory, base, {0xFFFFFFFFu}),

@@ -138,7 +138,8 @@ std::atomic<const VmThreadLifecycleHooks*> g_lifecycle_hooks{nullptr};
 // ---- GC STW 屏障 ----
 std::mutex g_stw_mu;
 std::condition_variable g_stw_cv;
-bool g_stw_requested = false;
+// 解释器每条回边都会查询 STW 请求：atomic 快路径无锁，慢路径才进 g_stw_mu。
+std::atomic<bool> g_stw_requested{false};
 
 std::condition_variable g_main_wait_cv;
 
@@ -217,6 +218,10 @@ void RecordStackBounds(VmThreadContext* ctx) {
 #endif
   ctx->stack_low.store(low, std::memory_order_release);
   ctx->stack_high.store(high, std::memory_order_release);
+  if (ctx->exec_ctx != nullptr) {
+    ctx->exec_ctx->stack_low = low;
+    ctx->exec_ctx->stack_high = high;
+  }
 }
 
 void NotifyCv(VmThreadContext* ctx) {
@@ -605,8 +610,9 @@ void LeaveThreadEnv(VmThreadContext* ctx) {
   }
   if (ctx->exec_ctx != nullptr) {
     InstallExecutionContext(nullptr);
-    ReleaseExecutionContext(ctx);
+    ExecutionContext* ec = ctx->exec_ctx;
     ctx->exec_ctx = nullptr;
+    ReleaseExecutionContext(ec);
   }
   ctx->stack_low.store(0, std::memory_order_release);
   ctx->stack_high.store(0, std::memory_order_release);
@@ -759,7 +765,7 @@ void VmStackProvider(void* /*ctx*/, void (*add)(void*, size_t, void*), void* arg
 // STW hooks for gc.cc
 bool BeginGcStw() {
   std::unique_lock<std::mutex> lock(g_stw_mu);
-  g_stw_requested = true;
+  g_stw_requested.store(true, std::memory_order_release);
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   for (;;) {
     std::vector<VmThreadContext*> wait_for;
@@ -785,7 +791,7 @@ bool BeginGcStw() {
 void EndGcStw() {
   {
     std::lock_guard<std::mutex> lock(g_stw_mu);
-    g_stw_requested = false;
+    g_stw_requested.store(false, std::memory_order_release);
   }
   g_stw_cv.notify_all();
 }
@@ -822,13 +828,17 @@ void SetVmThreadLifecycleHooks(const VmThreadLifecycleHooks* hooks) {
   g_lifecycle_hooks.store(hooks, std::memory_order_release);
 }
 
-void GuestThreadEnterInterpreter() {
-  ExecutionContext* ctx = CurrentExecutionContext();
-  if (ctx != nullptr) ctx->interpreter_depth.fetch_add(1, std::memory_order_acq_rel);
+void GuestThreadEnterInterpreter(ExecutionContext* ctx) {
+  if (ctx != nullptr) {
+    ctx->interpreter_depth.fetch_add(1, std::memory_order_acq_rel);
+  }
 }
 
-void GuestThreadLeaveInterpreter() {
-  ExecutionContext* ctx = CurrentExecutionContext();
+void GuestThreadEnterInterpreter() {
+  GuestThreadEnterInterpreter(CurrentExecutionContext());
+}
+
+void GuestThreadLeaveInterpreter(ExecutionContext* ctx) {
   if (ctx != nullptr) {
     int prev = ctx->interpreter_depth.fetch_sub(1, std::memory_order_acq_rel);
     if (prev <= 1) {
@@ -839,17 +849,20 @@ void GuestThreadLeaveInterpreter() {
   }
 }
 
+void GuestThreadLeaveInterpreter() {
+  GuestThreadLeaveInterpreter(CurrentExecutionContext());
+}
+
 void GuestSafepointPoll() {
-  {
-    std::lock_guard<std::mutex> lock(g_stw_mu);
-    if (!g_stw_requested) return;
-  }
+  if (!g_stw_requested.load(std::memory_order_acquire)) return;
   ExecutionContext* ec = CurrentExecutionContext();
   if (ec == nullptr) return;
   ec->at_gc_safepoint.store(true, std::memory_order_release);
   g_stw_cv.notify_all();
   std::unique_lock<std::mutex> lock(g_stw_mu);
-  g_stw_cv.wait(lock, [] { return !g_stw_requested; });
+  g_stw_cv.wait(lock, [] {
+    return !g_stw_requested.load(std::memory_order_acquire);
+  });
   ec->at_gc_safepoint.store(false, std::memory_order_release);
   g_stw_cv.notify_all();
 }
@@ -984,8 +997,9 @@ void VmThreadDetachCurrentForGc(void* handle) {
   }
   if (ctx->exec_ctx != nullptr) {
     InstallExecutionContext(nullptr);
-    ReleaseExecutionContext(ctx);
+    ExecutionContext* ec = ctx->exec_ctx;
     ctx->exec_ctx = nullptr;
+    ReleaseExecutionContext(ec);
   }
   if (g_current_ctx == ctx) g_current_ctx = nullptr;
   ctx->stack_low.store(0, std::memory_order_release);
@@ -1035,8 +1049,9 @@ void GuestThreadDetachCurrentLazy(void* handle) {
   }
   if (ctx->exec_ctx != nullptr) {
     InstallExecutionContext(nullptr);
-    ReleaseExecutionContext(ctx);
+    ExecutionContext* ec = ctx->exec_ctx;
     ctx->exec_ctx = nullptr;
+    ReleaseExecutionContext(ec);
   }
   if (g_current_ctx == ctx) g_current_ctx = nullptr;
   ctx->stack_low.store(0, std::memory_order_release);
@@ -1449,10 +1464,13 @@ Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size
   VmThreadContext* target = CtxOfThread(self);
   VmThreadContext* me = CurrentCtx();
   const std::vector<Frame*>* frames = nullptr;
-  if ((target == nullptr || target == me) && me != nullptr && me->exec_ctx != nullptr) {
+  // 只回溯当前线程自己的 frame_stack。其他 guest 线程的 frame_stack 会被
+  // 该线程在每次方法调用时并发 push/pop（退出时上下文还会释放），未停机
+  // 直接读取 Frame* 会产生悬空指针并 SIGSEGV（Sentry ANR 看门狗调用
+  // Thread.getAllStackTraces 时触发）。与本线程无关的查询返回空栈，
+  // 与 ART 在无法挂起目标线程时“无可用栈”的语义一致。
+  if (me != nullptr && me->exec_ctx != nullptr && (target == me || target == nullptr)) {
     frames = &me->exec_ctx->frame_stack;
-  } else if (target != nullptr && target->exec_ctx != nullptr) {
-    frames = &target->exec_ctx->frame_stack;
   }
   size_t count = 0;
   if (frames != nullptr) {

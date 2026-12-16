@@ -922,11 +922,18 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
 // 同 runtime_contract semface 先例）。
 
 std::string g_ctx_data_dir;  // 每个 VM app 进程独立（进程级共享；锁 = g_ctx_state_mutex）
+std::atomic<bool> g_ctx_data_dir_ready{false};
 
 const std::string& CtxDataRoot() {
+  if (g_ctx_data_dir_ready.load(std::memory_order_acquire)) {
+    return g_ctx_data_dir;
+  }
   {
     std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
-    if (!g_ctx_data_dir.empty()) return g_ctx_data_dir;
+    if (!g_ctx_data_dir.empty()) {
+      g_ctx_data_dir_ready.store(true, std::memory_order_release);
+      return g_ctx_data_dir;
+    }
   }
   const char* env = std::getenv("DEXVM_DATA_DIR");
   std::string base = (env != nullptr && env[0] != '\0') ? env : "";
@@ -940,6 +947,9 @@ const std::string& CtxDataRoot() {
   // 多 Carrier：先到者写入，其余读到同一值（单线程行为不变）。
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   if (g_ctx_data_dir.empty()) g_ctx_data_dir = base;
+  if (!g_ctx_data_dir.empty()) {
+    g_ctx_data_dir_ready.store(true, std::memory_order_release);
+  }
   return g_ctx_data_dir;
 }
 
@@ -970,76 +980,136 @@ std::string HostPrivateDataRoot() {
 }
 }  // namespace
 
+namespace {
+inline bool PrefixWithSlash(const std::string& path, const std::string& prefix) {
+  if (prefix.empty()) return false;
+  if (path.size() < prefix.size()) return false;
+  if (path.compare(0, prefix.size(), prefix) != 0) return false;
+  return path.size() == prefix.size() || path[prefix.size()] == '/';
+}
+
+inline bool PrefixWithSlashChars(const std::string& path, const char* prefix,
+                                 size_t prefix_len) {
+  if (prefix_len == 0 || path.size() < prefix_len) return false;
+  if (path.compare(0, prefix_len, prefix, prefix_len) != 0) return false;
+  return path.size() == prefix_len || path[prefix_len] == '/';
+}
+
+// Matches <fixed_prefix><package> optionally followed by '/' and returns the
+// consumed length, or 0 when the path does not belong to that package root.
+inline size_t MatchPackagePrefix(const std::string& path, const char* fixed,
+                                 size_t fixed_len, const std::string& package,
+                                 bool require_tail) {
+  if (package.empty() || path.size() < fixed_len + package.size()) return 0;
+  if (path.compare(0, fixed_len, fixed, fixed_len) != 0) return 0;
+  if (path.compare(fixed_len, package.size(), package) != 0) return 0;
+  const size_t consumed = fixed_len + package.size();
+  if (path.size() == consumed) return require_tail ? 0 : consumed;
+  return path[consumed] == '/' ? consumed : 0;
+}
+
+std::string ContextPackageNameFast() {
+  const std::string& cached = CtxPackageNameRef();
+  if (!cached.empty()) return cached;
+  return ContextPackageName();
+}
+}  // namespace
+
 bool GuestPathAllowed(const std::string& path) {
-  const std::string guest_root = CtxDataRoot();
-  if (!guest_root.empty() &&
-      (path == guest_root || path.rfind(guest_root + "/", 0) == 0)) {
+  const std::string& guest_root = CtxDataRoot();
+  if (!guest_root.empty() && PrefixWithSlash(path, guest_root)) {
     return true;
   }
-  const std::string root = HostPrivateDataRoot();
-  if (root.empty()) return true;
-  std::vector<std::string> aliases{root};
-  const size_t user = root.find("/data/user/0/");
-  if (user == 0) {
-    aliases.push_back("/data/data/" + root.substr(std::strlen("/data/user/0/")));
+  if (guest_root.empty()) return true;
+  // HostPrivateDataRoot() is the prefix of the app data root before
+  // "/files/apps/". Compare without allocating substrings: this runs on
+  // every guest file operation.
+  const size_t apps = guest_root.find("/files/apps/");
+  if (apps == std::string::npos) return true;
+  if (path.size() >= apps && path.compare(0, apps, guest_root, 0, apps) == 0 &&
+      (path.size() == apps || path[apps] == '/')) {
+    return false;
   }
-  const size_t direct = root.find("/data/data/");
-  if (direct == 0) {
-    aliases.push_back("/data/user/0/" + root.substr(std::strlen("/data/data/")));
+  static constexpr const char* kUser0 = "/data/user/0/";
+  static constexpr const char* kDataData = "/data/data/";
+  static constexpr size_t kUser0Len = 13;
+  static constexpr size_t kDataDataLen = 11;
+  if (apps > kUser0Len && guest_root.compare(0, kUser0Len, kUser0) == 0) {
+    const size_t suffix_len = apps - kUser0Len;
+    if (path.size() >= kDataDataLen + suffix_len &&
+        path.compare(0, kDataDataLen, kDataData, kDataDataLen) == 0 &&
+        path.compare(kDataDataLen, suffix_len, guest_root, kUser0Len,
+                     suffix_len) == 0) {
+      const size_t end = kDataDataLen + suffix_len;
+      if (path.size() == end || path[end] == '/') return false;
+    }
   }
-  for (const std::string& alias : aliases) {
-    if (path == alias || path.rfind(alias + "/", 0) == 0) return false;
+  if (apps > kDataDataLen &&
+      guest_root.compare(0, kDataDataLen, kDataData) == 0) {
+    const size_t suffix_len = apps - kDataDataLen;
+    if (path.size() >= kUser0Len + suffix_len &&
+        path.compare(0, kUser0Len, kUser0, kUser0Len) == 0 &&
+        path.compare(kUser0Len, suffix_len, guest_root, kDataDataLen,
+                     suffix_len) == 0) {
+      const size_t end = kUser0Len + suffix_len;
+      if (path.size() == end || path[end] == '/') return false;
+    }
   }
   return true;
 }
-
 std::string GuestPathToHost(const std::string& path) {
   if (!GuestPathAllowed(path)) return "/.dexvm-denied-host-path";
-  const std::string package = ContextPackageName();
+  const std::string& root = CtxDataRoot();
+  // Already a host-projected path under the app data root (common for paths
+  // returned by framework APIs and internal VM cache paths).
+  if (PrefixWithSlash(path, root)) return path;
+  const std::string package = ContextPackageNameFast();
   if (package.empty()) return path;
-  const std::string root = CtxDataRoot();
   if (path == "/tmp" || path.rfind("/tmp/", 0) == 0) {
     const std::string tmp = root + "/cache/tmp";
     ::mkdir((root + "/cache").c_str(), 0700);
     ::mkdir(tmp.c_str(), 0700);
     return path == "/tmp" ? tmp : tmp + path.substr(4);
   }
-  for (const std::string& alias :
-       {"/data/data/" + package, "/data/user/0/" + package}) {
-    if (path == alias) return root;
-    if (path.rfind(alias + "/", 0) == 0) {
-      return root + path.substr(alias.size());
+  size_t consumed = MatchPackagePrefix(path, "/data/data/", 11, package, false);
+  if (consumed == 0) {
+    consumed = MatchPackagePrefix(path, "/data/user/0/", 13, package, false);
+  }
+  if (consumed != 0) {
+    return root + path.substr(consumed);
+  }
+  consumed = MatchPackagePrefix(path, "/data/user_de/0/", 16, package, false);
+  if (consumed != 0) {
+    return root + "/device_protected" + path.substr(consumed);
+  }
+  // /data/app/<package>/base.apk
+  consumed = MatchPackagePrefix(path, "/data/app/", 10, package, true);
+  if (consumed != 0) {
+    if (path.size() == consumed + 9 &&
+        path.compare(consumed, 9, "/base.apk") == 0) {
+      const std::string host_apk = GetContextApkPath();
+      if (!host_apk.empty()) return host_apk;
+    }
+    // /data/app/<package>/lib[/<abi>][...]
+    if (path.size() >= consumed + 4 &&
+        path.compare(consumed, 4, "/lib") == 0 &&
+        (path.size() == consumed + 4 || path[consumed + 4] == '/')) {
+      const std::string host_libs = GetContextNativeLibDir();
+      if (!host_libs.empty()) {
+        const size_t rest_begin = consumed + 5;
+        if (path.size() <= rest_begin) return host_libs;
+        const size_t slash = path.find('/', rest_begin);
+        if (slash == std::string::npos) return host_libs;
+        return host_libs + path.substr(slash + 1);
+      }
     }
   }
-  const std::string de = "/data/user_de/0/" + package;
-  if (path == de) return root + "/device_protected";
-  if (path.rfind(de + "/", 0) == 0) {
-    return root + "/device_protected" + path.substr(de.size());
-  }
-  const std::string apk_path = "/data/app/" + package + "/base.apk";
-  if (path == apk_path) {
-    const std::string host_apk = GetContextApkPath();
-    if (!host_apk.empty()) return host_apk;
-  }
-  const std::string lib_root = "/data/app/" + package + "/lib";
-  if (path == lib_root || path.rfind(lib_root + "/", 0) == 0) {
-    const std::string host_libs = GetContextNativeLibDir();
-    if (!host_libs.empty()) {
-      const std::string rest = path.size() > lib_root.size()
-                                   ? path.substr(lib_root.size() + 1)
-                                   : std::string();
-      const size_t slash = rest.find('/');
-      if (rest.empty()) return host_libs;
-      if (slash == std::string::npos) return host_libs;  // .../lib/<abi>
-      return host_libs + "/" + rest.substr(slash + 1);
-    }
-  }
-  for (const std::string& prefix :
-       {"/storage/emulated/0/Android/data/" + package,
-        "/sdcard/Android/data/" + package}) {
-    if (path == prefix) return root + "/external";
-    if (path.rfind(prefix + "/", 0) == 0) {
-      return root + "/external" + path.substr(prefix.size());
+  for (const char* prefix : {"/storage/emulated/0/Android/data/",
+                             "/sdcard/Android/data/"}) {
+    const size_t prefix_len = std::strlen(prefix);
+    consumed = MatchPackagePrefix(path, prefix, prefix_len, package, false);
+    if (consumed != 0) {
+      return root + "/external" + path.substr(consumed);
     }
   }
   if (path.rfind("/sdcard/", 0) == 0) {

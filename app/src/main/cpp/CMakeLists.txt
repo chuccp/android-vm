@@ -156,6 +156,7 @@ add_library(dexvm_jni STATIC
 
 add_library(dexvm_nativevm STATIC
   nativevm/guest_address_space.cc
+  nativevm/guest_heap_allocator.cc
   nativevm/elf_image.cc
   nativevm/a64_cpu.cc
   nativevm/a64_cpu_fp.cc

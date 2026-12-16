@@ -5,8 +5,10 @@
 //   - dex_file-inl.h:270-275/554-558  GetTryItems/GetCatchHandlerData 布局
 #include "core/exception.h"
 
+#include <cstdio>
 #include <cstring>
 #include <string>
+#include <mutex>
 #include <unordered_set>
 
 #if defined(__ANDROID__)
@@ -19,6 +21,12 @@
 #include "core/execution_context.h"
 #include "dex/dex_file.h"
 #include "dex/leb128.h"
+
+// 异常诊断探针编译开关（默认 0）：生产路径零去重锁/字符串/日志开销。
+// 需要诊断时以 -DDEXVM_THROW_DIAG=1 构建；探针只按通用异常类型去重输出。
+#ifndef DEXVM_THROW_DIAG
+#define DEXVM_THROW_DIAG 0
+#endif
 
 namespace dexvm::runtime {
 
@@ -51,36 +59,61 @@ void* CurrentThrowOwner(VMState& state) {
   return owner;
 }
 
+// 把轻量快照格式化为诊断字符串（只在读取 last_throw_backtrace 时发生）。
+std::string FormatThrowFrame(const ThrowFrameSite& site) {
+  const VMethod* m = site.method;
+  std::string s;
+  if (m->declaring != nullptr) {
+    s += m->declaring->descriptor;
+    s += ".";
+  }
+  s += m->name;
+  s += "(";
+  for (const auto& p : m->param_types) s += p;
+  s += ")";
+  s += m->return_type;
+  s += "@";
+  char pc[16];
+  int n = std::snprintf(pc, sizeof(pc), "%u", site.dex_pc);
+  if (n > 0) s.append(pc, static_cast<size_t>(n));
+  return s;
+}
+
 // 抛出瞬间的 guest 栈快照（fillInStackTrace 语义诊断面；innermost 先）。
-// "Lcls;.name(params)ret@dex_pc"；上限 32 帧防诊断自身开销失控。
+// 热路径只保存 (method, dex_pc) 坐标，字符串格式化延迟到实际读取时；
+// 上限 32 帧防诊断自身开销失控。
 void CaptureThrowBacktrace(VMState& state) {
+  ExecutionContext* ctx = CurrentExecutionContext();
+  if (ctx != nullptr) {
+    ctx->last_throw_site_count = 0;
+    ctx->last_throw_backtrace.clear();
+    ctx->throw_backtrace_materialized = true;
+    if (state.frame_stack.empty()) return;
+    void* owner = CurrentThrowOwner(state);
+    // 宿主上下文（非 guest task，owner=nullptr）无法区分「合法宿主帧」与
+    // 已退役 fiber 残留帧——其 VMethod 可能已随类元数据释放，解引用即 SEGV。
+    if (owner == nullptr) return;
+    for (auto it = state.frame_stack.rbegin(); it != state.frame_stack.rend(); ++it) {
+      if (ctx->last_throw_site_count >= ctx->last_throw_sites.size()) break;
+      const Frame* f = *it;
+      if (f == nullptr || f->method == nullptr) continue;
+      if (f->owner != owner) continue;
+      ctx->last_throw_sites[ctx->last_throw_site_count++] = {f->method, f->dex_pc};
+    }
+    ctx->throw_backtrace_materialized = ctx->last_throw_site_count == 0;
+    return;
+  }
+  // 无 ExecutionContext 的宿主测试/兼容路径：保持旧行为直接生成字符串。
   state.last_throw_backtrace.clear();
   if (state.frame_stack.empty()) return;
-  // 只取当前任务的帧，逆扫得到 innermost 先；不跟 caller 链（caller 可能跨
-  // task 或指向已回收帧，跟链曾 SIGSEGV）。
   void* owner = CurrentThrowOwner(state);
-  // 宿主上下文（非 guest task，owner=nullptr）无法区分「合法宿主帧」与
-  // 已退役 fiber 残留帧——其 VMethod 可能已随类元数据释放，解引用即 SEGV
-  // （fault @ region 末页实证）。诊断栈在此上下文直接放弃，保证 VM 不崩。
   if (owner == nullptr) return;
   for (auto it = state.frame_stack.rbegin(); it != state.frame_stack.rend(); ++it) {
     if (state.last_throw_backtrace.size() >= 32) break;
     const Frame* f = *it;
     if (f == nullptr || f->method == nullptr) continue;
     if (f->owner != owner) continue;
-    const VMethod* m = f->method;
-    std::string s;
-    if (m->declaring != nullptr) {
-      s += m->declaring->descriptor;
-      s += ".";
-    }
-    s += m->name;
-    s += "(";
-    for (const auto& p : m->param_types) s += p;
-    s += ")";
-    s += m->return_type;
-    s += "@" + std::to_string(f->dex_pc);
-    state.last_throw_backtrace.push_back(std::move(s));
+    state.last_throw_backtrace.push_back(FormatThrowFrame({f->method, f->dex_pc}));
   }
 }
 
@@ -113,7 +146,7 @@ bool ShouldProbeThrow(std::string_view desc) {
 }
 
 void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
-#if defined(__ANDROID__)
+#if DEXVM_THROW_DIAG && defined(__ANDROID__)
   // 抛点指令坐标（method + dex_pc + opcode）：区分 guest athrow 与 VM 指令路径。
   // 按当前任务取 innermost 帧（intrinsic 内抛异常时无新 guest 帧，top 即调用方
   // invoke 指令；跨任务帧不得参与归因）。
@@ -127,47 +160,17 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
   }
   if (top == nullptr && !state.frame_stack.empty()) top = state.frame_stack.back();
   const VMethod* top_m = top != nullptr ? top->method : nullptr;
-  const std::string top_desc =
-      top_m != nullptr && top_m->declaring != nullptr ? top_m->declaring->descriptor : "";
-  // 网络上下文（okhttp/okio 帧上抛出的任何异常）一律探针：OkHttp 把请求失败
-  // 的根因吞进 onFailure / exchangeDoneDueToException，异常类+消息是唯一线索。
-  // TEMP DIAG: 账户存储面（storeAccount 把异常吞进 catch 日志；按抛出时的调用
-  // 栈判定上下文——throw 点可能在 Jackson/序列化内部，不只看 top 帧。事后移除）。
-  bool acct_ctx =
-      top_desc.find("app/accounts/") != std::string::npos ||
-      top_desc.find("app/util/rj/") != std::string::npos;
-  if (!acct_ctx) {
-    for (const auto& f : state.last_throw_backtrace) {
-      if (f.find("app/accounts/") != std::string::npos ||
-          f.find("app/util/rj/") != std::string::npos ||
-          f.find("api/util/t;") != std::string::npos) {
-        acct_ctx = true;
-        break;
-      }
-    }
-  }
-  const bool net_ctx =
-      top_desc.find("okhttp3/") != std::string::npos ||
-      top_desc.find("okhttp/") != std::string::npos ||
-      top_desc.find("okio/") != std::string::npos ||
-      // TEMP DIAG: cloudid 账户链（udid/guest 账户创建失败根因；事后移除）
-      top_desc.find("cloudid/") != std::string::npos ||
-      // TEMP DIAG: Jackson 反序列化根因（UDIDGuestInfo 解析失败面；事后移除）
-      top_desc.find("fasterxml/jackson") != std::string::npos ||
-      acct_ctx;
-  if (!ShouldProbeThrow(desc) && !net_ctx) return;
+  if (!ShouldProbeThrow(desc)) return;
+  static std::mutex seen_mutex;
   static std::unordered_set<std::string> seen;
-  // 网络上下文按抛点方法区分（同一异常类+消息可能来自不同失败面）
+  // 多线程启动期并发抛异常：诊断去重表必须加锁（原无锁 insert 可能破坏桶链）。
   std::string key = std::string(desc) + ":" + std::string(msg);
-  if (net_ctx && top_m != nullptr) {
-    key += "@";
-    key += top_desc;
-    key += ".";
-    key += top_m->name;
+  {
+    std::lock_guard<std::mutex> lock(seen_mutex);
+    if (!seen.insert(key).second || seen.size() > 600) return;
   }
-  if (!seen.insert(key).second || seen.size() > 600) return;
-  __android_log_print(ANDROID_LOG_INFO, "DexVmThrow", "%s: %s", desc.data(),
-                      std::string(msg).c_str());
+  __android_log_print(ANDROID_LOG_INFO, "DexVmThrow", "%s: %.*s", desc.data(),
+                      static_cast<int>(msg.size()), msg.data());
   if (top != nullptr && top_m != nullptr && top_m->code != nullptr &&
       top->dex_pc < top_m->code->insns_size) {
     uint8_t op = static_cast<uint8_t>(top->insns[top->dex_pc] & 0xFF);
@@ -175,9 +178,10 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
                         top_m->declaring != nullptr ? top_m->declaring->descriptor.c_str() : "?",
                         top_m->name.c_str(), top->dex_pc, op);
   }
-  for (size_t i = 0; i < state.last_throw_backtrace.size() && i < 12; i++) {
+  const auto& backtrace = state.last_throw_backtrace.get();
+  for (size_t i = 0; i < backtrace.size() && i < 12; i++) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmThrow", "  at %s",
-                        state.last_throw_backtrace[i].c_str());
+                        backtrace[i].c_str());
   }
 #else
   (void)state;
@@ -254,19 +258,36 @@ const uint8_t* Align4(const uint8_t* p) {
 
 }  // namespace
 
+void MaterializeThrowBacktrace(ExecutionContext& ctx) {
+  if (ctx.throw_backtrace_materialized) return;
+  ctx.throw_backtrace_materialized = true;
+  ctx.last_throw_backtrace.clear();
+  ctx.last_throw_backtrace.reserve(ctx.last_throw_site_count);
+  for (size_t i = 0; i < ctx.last_throw_site_count; ++i) {
+    const ThrowFrameSite& site = ctx.last_throw_sites[i];
+    if (site.method == nullptr) continue;
+    ctx.last_throw_backtrace.push_back(FormatThrowFrame(site));
+  }
+  ctx.last_throw_site_count = 0;
+}
+
 // ---- VMState ----
 
 void VMState::Throw(ObjHeader* exception) {
   CaptureThrowBacktrace(*this);
+#if DEXVM_THROW_DIAG
   if (exception != nullptr && exception->klass != nullptr) {
     ProbeThrow(*this, exception->klass->descriptor, ExceptionMessage(exception));
   }
+#endif
   pending_exception = exception;
 }
 
 void VMState::ThrowNew(std::string_view descriptor, std::string_view msg) {
   CaptureThrowBacktrace(*this);
+#if DEXVM_THROW_DIAG
   ProbeThrow(*this, descriptor, msg);
+#endif
   ObjHeader* ex = nullptr;
   if (linker != nullptr) {
     VClass* klass = linker->FindClass(descriptor);

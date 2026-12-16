@@ -2,11 +2,13 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <sys/types.h>
 #include <utility>
 #include <vector>
@@ -14,6 +16,7 @@
 #include "nativevm/a64_cpu.h"
 #include "nativevm/elf_image.h"
 #include "nativevm/guest_address_space.h"
+#include "nativevm/guest_heap_allocator.h"
 #include "nativevm/guest_native_types.h"
 #include "nativevm/guest_signal.h"
 #include "nativevm/guest_thread.h"
@@ -41,6 +44,10 @@ struct NativeCallResult {
 };
 
 class NativeRuntime {
+ public:
+  static bool CheckPendingBoundaryThunk(void* ctx, A64Cpu& cpu,
+                                        std::string* error);
+
 public:
   using GuestChildPidAllocator = uint32_t (*)(void *);
 
@@ -67,6 +74,8 @@ public:
                                const std::vector<uint64_t> &arguments);
   NativeCallResult CallInternal(uint64_t address,
                                 const std::vector<uint64_t> &arguments);
+  NativeCallResult CallInternal(uint64_t address,
+                                const uint64_t *arguments, size_t count);
   using GuestLibraryLoader =
       std::function<NativeLoadResult(const std::string &guest_path)>;
   void SetGuestLibraryLoader(GuestLibraryLoader loader) {
@@ -95,6 +104,9 @@ public:
   uint64_t AllocateGuestMemory(size_t size, size_t alignment,
                                std::string *error) {
     return AllocateGuest(size, alignment, error);
+  }
+  void ReleaseGuestMemory(uint64_t address) {
+    ReleaseGuestAllocation(address);
   }
   uint64_t guest_java_vm() const { return guest_java_vm_; }
   uint64_t guest_jni_env() const { return guest_jni_env_; }
@@ -153,21 +165,24 @@ private:
   bool OpenVirtualFile(const std::string &path, int flags, uint64_t *handle);
 
   GuestAddressSpace address_space_;
+  std::unique_ptr<GuestHeapAllocator> guest_heap_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
-  std::map<std::string, GuestSymbol> exports_;
+  std::map<std::string, GuestSymbol, std::less<>> exports_;
   std::unique_ptr<GuestThreadManager> threads_;
   std::unique_ptr<GuestSignalDispatcher> signals_;
   std::unique_ptr<GuestSyscallDispatcher> syscalls_;
   GuestThread *main_thread_ = nullptr;
-  std::map<std::string, uint64_t> external_symbols_;
-  std::map<uint64_t, std::string> external_names_;
+  std::map<std::string, uint64_t, std::less<>> external_symbols_;
+  std::unordered_map<uint64_t, std::string> external_names_;
+  std::unordered_map<uint64_t, uint8_t> external_routes_;
+  std::mutex external_routes_mutex_;
   // Guest Java threads can invoke guest native methods concurrently. All
   // top-level calls currently share main_thread_'s A64 context and stack, so
   // serialize access until per-thread native contexts exist.
   std::recursive_mutex native_call_mutex_;
   std::mutex environment_mutex_;
   std::map<std::string, std::string> environment_;
-  std::map<std::string, uint64_t> environment_strings_;
+  std::map<std::string, uint64_t, std::less<>> environment_strings_;
   uint64_t guest_environ_storage_ = 0;
   std::mutex allocation_mutex_;
   std::map<uint64_t, size_t> allocations_;
@@ -179,7 +194,7 @@ private:
   std::map<uint64_t, std::unique_ptr<GuestFileState>> guest_files_;
   uint64_t next_file_handle_ = 0x100;
   std::map<uint64_t, uint64_t> path_strings_;
-  std::map<std::string, uint64_t> dl_handles_;
+  std::map<std::string, uint64_t, std::less<>> dl_handles_;
   std::map<uint64_t, uint64_t> dl_handle_modules_;
   std::map<uint64_t, size_t> dl_handle_refs_;
   std::set<uint64_t> dl_owned_modules_;

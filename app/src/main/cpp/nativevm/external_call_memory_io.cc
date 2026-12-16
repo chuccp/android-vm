@@ -269,17 +269,13 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   }
   if (name == "malloc") {
     const uint64_t size = cpu.ReadX(0);
-    const uint64_t address = AllocateGuest(size, 16, error);
+    const uint64_t address =
+        owner.guest_heap_->Allocate(static_cast<size_t>(size), 16, error);
     return finish(set_result(address));
   }
   if (name == "malloc_usable_size") {
-    size_t size = 0;
-    {
-      std::lock_guard<std::mutex> lock(allocation_mutex_);
-      auto found = allocations_.find(cpu.ReadX(0));
-      if (found != allocations_.end()) size = found->second;
-    }
-    return finish(set_result(static_cast<uint64_t>(size)));
+    return finish(set_result(static_cast<uint64_t>(
+        owner.guest_heap_->UsableSize(cpu.ReadX(0)))));
   }
   if (name == "calloc") {
     const uint64_t count = cpu.ReadX(0);
@@ -289,60 +285,43 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         *error = "nativevm: calloc overflow";
       return finish(false);
     }
-    return finish(set_result(
-        AllocateGuest(static_cast<size_t>(count * size), 16, error)));
+    return finish(set_result(owner.guest_heap_->Calloc(
+        static_cast<size_t>(count), static_cast<size_t>(size), error)));
   }
   if (name == "realloc") {
     const uint64_t old_address = cpu.ReadX(0);
     const uint64_t new_size = cpu.ReadX(1);
-    size_t old_size = 0;
-    {
-      std::lock_guard<std::mutex> lock(allocation_mutex_);
-      auto old = allocations_.find(old_address);
-      if (old != allocations_.end())
-        old_size = old->second;
-    }
-    uint64_t new_address = AllocateGuest(new_size, 16, error);
-    if (new_address == 0)
-      return finish(set_result(0));
-    if (old_size != 0) {
-      const uint64_t copy_size = std::min<uint64_t>(old_size, new_size);
-      if (copy_size != 0 &&
-          !address_space_.Read(old_address,
-                               reinterpret_cast<void *>(new_address),
-                               static_cast<size_t>(copy_size))) {
-        ReleaseGuestAllocation(new_address);
-        if (error != nullptr)
-          *error = "nativevm: realloc copy fault";
-        return finish(false);
-      }
-      std::string ignored;
-      address_space_.Unmap(old_address, old_size, &ignored);
-      std::lock_guard<std::mutex> lock(allocation_mutex_);
-      allocations_.erase(old_address);
-    }
-    return finish(set_result(new_address));
+    return finish(set_result(
+        owner.guest_heap_->Realloc(old_address, static_cast<size_t>(new_size),
+                                   error)));
   }
   if (name == "free") {
-    ReleaseGuestAllocation(cpu.ReadX(0));
+    owner.guest_heap_->Free(cpu.ReadX(0));
     return finish(set_result(0));
   }
   if (name == "posix_memalign") {
     const uint64_t out = cpu.ReadX(0);
-    const uint64_t address =
-        AllocateGuest(cpu.ReadX(2), static_cast<size_t>(cpu.ReadX(1)), error);
+    const uint64_t alignment = cpu.ReadX(1);
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0 ||
+        alignment % sizeof(void *) != 0) {
+      return finish(set_result(static_cast<uint64_t>(EINVAL)));
+    }
+    const uint64_t address = owner.guest_heap_->Allocate(
+        static_cast<size_t>(cpu.ReadX(2)), static_cast<size_t>(alignment),
+        error);
     if (address == 0) {
       return finish(set_result(static_cast<uint64_t>(ENOMEM)));
     }
     if (out == 0 || !address_space_.WriteU64(out, address)) {
-      ReleaseGuestAllocation(address);
+      owner.guest_heap_->Free(address);
       return finish(set_result(static_cast<uint64_t>(EFAULT)));
     }
     return finish(set_result(0));
   }
   if (name == "memalign") {
-    return finish(set_result(
-        AllocateGuest(cpu.ReadX(1), static_cast<size_t>(cpu.ReadX(0)), error)));
+    return finish(set_result(owner.guest_heap_->Allocate(
+        static_cast<size_t>(cpu.ReadX(1)), static_cast<size_t>(cpu.ReadX(0)),
+        error)));
   }
   if (name == "fopen") {
     const std::string path = read_string(cpu.ReadX(0));

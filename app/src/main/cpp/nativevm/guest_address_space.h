@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <shared_mutex>
 #include <string>
@@ -114,14 +115,16 @@ class GuestAddressSpace {
                       const std::string& name, GuestMemoryKind kind,
                       uint32_t generation, size_t page_size,
                       std::string* error);
+  const GuestRange* FindRangeLocked(uintptr_t address) const;
   bool ContainsLocked(uintptr_t address, size_t size) const;
   bool IsReadableLocked(uintptr_t address, size_t size) const;
   bool IsWritableLocked(uintptr_t address, size_t size) const;
   uint64_t TouchCodeLocked(uintptr_t begin, size_t size);
 
   mutable std::shared_mutex mutex_;
-  uint64_t code_epoch_ = 0;
-  uint64_t memory_epoch_ = 0;
+  std::atomic<uint64_t> code_epoch_{0};
+  std::atomic<uint64_t> memory_epoch_{0};
+  std::atomic<uint64_t> range_generation_{0};
   std::vector<GuestMapping> mappings_;
   std::vector<GuestRange> ranges_;
 };
