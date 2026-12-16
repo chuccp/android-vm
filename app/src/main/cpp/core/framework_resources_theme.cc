@@ -510,6 +510,88 @@ Value PMGetResourcesForApplication(VMState& state, VObject* self, const Value* a
   return r;
 }
 
+// PackageManager.getXml(packageName, resid, appInfo)（AOSP 语义）：
+// appInfo 非空按其 sourceDir/packageName 定位资源表；为空（FileProvider
+// loadXmlMetaData 路径）按当前上下文 ApplicationInfo / packageName 定位，
+// 再经 Resources.getXml(resid) 返还 AXML parser。查无返回 null，坏资源按
+// Resources.NotFoundException 抛出。
+Value PMGetXml(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)n;
+  *ok = true;
+  Value r{};
+  if (args[0].ref == nullptr) return r;
+  std::string pkg = Mutf8Arg(args[0]);
+  int32_t res_id = static_cast<int32_t>(args[1].l);
+  if (res_id == 0) return r;
+  std::string apk;
+  std::string app_pkg;
+  VObject* ai = reinterpret_cast<VObject*>(args[2].ref);
+  if (ai != nullptr) {
+    apk = ResObjStringField(ai, "sourceDir");
+    app_pkg = ResObjStringField(ai, "packageName");
+  }
+  if (apk.empty()) {
+    VObject* ctx_ai = CtxAppInfoSnapshot();
+    if (ctx_ai != nullptr) {
+      std::string ctx_pkg = ResObjStringField(ctx_ai, "packageName");
+      if (ctx_pkg.empty() || pkg.empty() || ctx_pkg == pkg) {
+        apk = ResObjStringField(ctx_ai, "sourceDir");
+        app_pkg = ctx_pkg;
+      }
+    }
+  }
+  if (apk.empty()) return r;
+  VObject* res = MakeResourcesObject(state, apk, app_pkg.empty() ? pkg : app_pkg);
+  if (res == nullptr) {
+    ThrowOOM(state, "getXml");
+    *ok = false;
+    return r;
+  }
+  Value x{};
+  x.l = res_id;
+  return ResOpenXmlParser(state, res, &x, 1, ok);
+}
+
+// PackageManager.getText(packageName, resid, appInfo)（AOSP 语义）：
+// 查无返回 null；资源存在则按字符串资源表取值。
+Value PMGetText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)n;
+  *ok = true;
+  Value r{};
+  std::string pkg = args[0].ref != nullptr ? Mutf8Arg(args[0]) : std::string();
+  int32_t res_id = static_cast<int32_t>(args[1].l);
+  if (res_id == 0) return r;
+  std::string apk;
+  std::string app_pkg;
+  VObject* ai = reinterpret_cast<VObject*>(args[2].ref);
+  if (ai != nullptr) {
+    apk = ResObjStringField(ai, "sourceDir");
+    app_pkg = ResObjStringField(ai, "packageName");
+  }
+  if (apk.empty()) {
+    VObject* ctx_ai = CtxAppInfoSnapshot();
+    if (ctx_ai != nullptr) {
+      std::string ctx_pkg = ResObjStringField(ctx_ai, "packageName");
+      if (ctx_pkg.empty() || pkg.empty() || ctx_pkg == pkg) {
+        apk = ResObjStringField(ctx_ai, "sourceDir");
+        app_pkg = ctx_pkg;
+      }
+    }
+  }
+  if (apk.empty()) return r;
+  const auto lookup_string = g_resource_seam.lookup_string;
+  if (lookup_string == nullptr) return r;
+  std::string out;
+  std::string err;
+  if (!lookup_string(apk, static_cast<uint32_t>(res_id), &out, &err)) return r;
+  VObject* res = MakeResourcesObject(state, apk, app_pkg.empty() ? pkg : app_pkg);
+  if (res == nullptr) return r;
+  r.ref = ResAllocStr(state, out);
+  return r;
+}
+
 // Resources.getSystem()：AOSP 系统资源单例。本 VM 不承载独立系统资源包，
 // 以 app Resources 承担（display metrics/configuration 语义同源）。取用走
 // Context.getResources 同一解析路径（快照缺失时按 ApplicationInfo.sourceDir
@@ -617,6 +699,20 @@ VObject* CtxResolveResources(VMState& state, bool* ok) {
         if (ok != nullptr) *ok = true;
         return res;
       }
+    }
+  }
+  // 宿主/生命周期测试未装配 ApplicationInfo 时，Context.getResources() 仍应
+  // 返回可用的空壳 Resources（AOSP ContextImpl 永远持有 Resources；不能因
+  // 缺少 APK 快照让便携 UI 路径在构造期抛 "no Resources installed"）。
+  {
+    std::string pkg = app_info != nullptr ? ResObjStringField(app_info, "packageName") : "";
+    VObject* res = MakeResourcesObject(state, "", pkg);
+    if (res != nullptr) {
+      std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+      if (g_context_resources == nullptr) g_context_resources = res;
+      else res = g_context_resources;
+      if (ok != nullptr) *ok = true;
+      return res;
     }
   }
   state.ThrowNew("Ljava/lang/IllegalStateException;", "no Resources installed");

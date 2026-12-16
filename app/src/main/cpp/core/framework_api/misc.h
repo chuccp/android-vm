@@ -79,6 +79,8 @@ VObject* MakeResourcesObject(VMState& state, const std::string& apk_path, const 
 Value WebViewCurrentPackage(VMState& state, VObject* self, const Value* args, size_t n,
                             bool* ok);
 Value PILoadXmlMetaData(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetXml(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 bool PumpLooperQueues(VMState& state, std::string* error);
 bool PumpQueues(VMState& state, std::string* error, bool all_loopers = false,
                 size_t* dispatched_out = nullptr);

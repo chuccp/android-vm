@@ -1,55 +1,39 @@
 package android.content.res;
 
-/**
- * Minimal guest XML pull parser used by resource-driven animation loaders.
- *
- * <p>The VM materializes compiled Android resource XML (AXML) into an
- * {@link android.content.res.XmlBlock.Parser}. Only the event and attribute
- * surface needed by framework loaders is exposed here.
- */
-public interface XmlResourceParser {
-    int START_DOCUMENT = 0;
-    int END_DOCUMENT = 1;
-    int START_TAG = 2;
-    int END_TAG = 3;
-    int TEXT = 4;
+import android.util.AttributeSet;
+import org.xmlpull.v1.XmlPullParser;
 
+/**
+ * Guest resource XML parser: Android's XmlResourceParser is an XmlPullParser
+ * and AttributeSet over compiled AXML.
+ */
+public interface XmlResourceParser extends XmlPullParser, AttributeSet, AutoCloseable {
+    String getAttributeNamespace(int index);
+
+    @Override
     int next();
 
+    @Override
+    int nextToken();
+
+    @Override
+    int nextTag();
+
+    @Override
+    String nextText();
+
+    @Override
+    void require(int type, String namespace, String name);
+
+    @Override
     int getEventType();
 
-    String getName();
+    @Override
+    boolean isWhitespace();
 
-    int getAttributeCount();
+    @Override
+    boolean isEmptyElementTag();
 
-    String getAttributeName(int index);
-
-    String getAttributeValue(int index);
-
-    String getAttributeValue(String namespace, String name);
-
-    int getAttributeIntValue(int index, int defaultValue);
-
-    int getAttributeIntValue(String namespace, String name, int defaultValue);
-
-    boolean getAttributeBooleanValue(int index, boolean defaultValue);
-
-    boolean getAttributeBooleanValue(String namespace, String name,
-                                     boolean defaultValue);
-
-    float getAttributeFloatValue(int index, float defaultValue);
-
-    float getAttributeFloatValue(String namespace, String name, float defaultValue);
-
-    int getAttributeResourceValue(int index, int defaultValue);
-
-    int getAttributeResourceValue(String namespace, String name, int defaultValue);
-
-    String getText();
-
-    int getDepth();
-
-    String getPositionDescription();
-
+    @Override
     void close();
 }

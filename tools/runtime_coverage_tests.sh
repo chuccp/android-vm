@@ -16,8 +16,9 @@ DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 MANIFEST="$CPP/core/builtin_classes.def"
 OUT="${TMPDIR:-/tmp}/dexvm_runtime_coverage"
 
+"$ROOT/tools/build_runtime_dex.sh"
 if [ ! -f "$DEX" ]; then
-  echo "runtime_coverage_tests: missing $DEX (run :runtime-libs:build first)" >&2
+  echo "runtime_coverage_tests: missing $DEX" >&2
   exit 1
 fi
 if [ ! -f "$MANIFEST" ]; then

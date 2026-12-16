@@ -15,6 +15,7 @@
 #include <android/log.h>
 #endif
 
+#include "core/builtins_api/thread.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
 #include "model/object_access.h"
@@ -535,6 +536,24 @@ bool LifecycleDriver::BuildProviderInfo(const LifecycleConfig& config, const Pro
 }
 
 bool LifecycleDriver::Run(const LifecycleConfig& config) {
+  struct Payload {
+    LifecycleDriver* self;
+    const LifecycleConfig* cfg;
+    bool ok;
+  };
+  Payload payload{this, &config, false};
+  bool entered = dexvm::runtime::RunGuestMainImpl(
+      state_,
+      [](VMState&, void* arg) -> bool {
+        Payload* p = static_cast<Payload*>(arg);
+        p->ok = p->self->RunOnCurrentGuestThread(*p->cfg);
+        return p->ok;
+      },
+      &payload);
+  return entered && payload.ok;
+}
+
+bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   phases_.clear();
   error_.clear();
   ok_ = true;

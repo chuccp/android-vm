@@ -234,6 +234,7 @@ int main(int argc, char** argv) {
       {"checkClassInitCount", "classInitCount:ok"},
       {"checkLockHold", "lockHold:ok"},
       {"checkColorRgb", "colorRgb:ok"},
+      {"checkXmlStack", "xmlStack:ok"},
   };
   for (const auto& c : kChecks) {
     RunCheck(state, linker, "Lapitest/ApiMatrixChecks;", c.method, c.expect);

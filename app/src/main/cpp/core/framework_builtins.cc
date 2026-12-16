@@ -2856,6 +2856,12 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(pm_cls, "getResourcesForApplication",
                        {"Landroid/content/pm/ApplicationInfo;"},
                        "Landroid/content/res/Resources;", pub, PMGetResourcesForApplication);
+    AddIntrinsicMethod(pm_cls, "getXml",
+                       {"Ljava/lang/String;", "I", "Landroid/content/pm/ApplicationInfo;"},
+                       "Landroid/content/res/XmlResourceParser;", pub, PMGetXml);
+    AddIntrinsicMethod(pm_cls, "getText",
+                       {"Ljava/lang/String;", "I", "Landroid/content/pm/ApplicationInfo;"},
+                       "Ljava/lang/CharSequence;", pub, PMGetText);
     AddIntrinsicMethod(pm_cls, "getPackageUid", {"Ljava/lang/String;", "I"}, "I", pub,
                        PMGetPackageUid);
     // 组件启用态面（AOSP PMS；VM 无 PackageManager 写入面——默认态/空转）

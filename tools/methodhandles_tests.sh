@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # java.lang.invoke 家族语义冒烟（JLI 修复轮验收线；独立脚本，不动既有 tools/tests）。
 # 产物链：
-#   runtime.dex（gradle :runtime-libs:build；家族核心类入包）
+#   runtime.dex（tools/build_runtime_dex.sh，由 :runtime-lib 构建；家族核心类入包）
 #   mh-fixture.dex（tests/mh-fixture-src → javac（--patch-module 对齐裁剪家族）
 #                   → d8 --min-api 26：invoke-polymorphic 真 opcode 形）
 # 断言：家族入包 / StackOverflowError.super / CLQ.<clinit> 全链 / guard_* 形状
@@ -28,9 +28,9 @@ if [ -z "$GRADLE" ]; then
 fi
 
 # 0. 产物（gradle 增量）
-if [ ! -f "$RUNTIME_DEX" ] || [ ! -d "$RUNTIME_CLASSES" ]; then
-  echo "==== build runtime-libs (runtime.dex) ===="
-  "$GRADLE" -p "$ROOT" :runtime-libs:build
+if [ ! -f "$RUNTIME_DEX" ] || [ -n "$(find "$ROOT/runtime-lib/src/main/java" "$ROOT/runtime-lib/build.gradle.kts" -newer "$RUNTIME_DEX" 2>/dev/null | head -1)" ]; then
+  echo "==== build runtime-lib (runtime.dex) ===="
+  "$ROOT/tools/build_runtime_dex.sh"
 fi
 if [ ! -f "$RUNTIME_DEX" ]; then
   echo "methodhandles_tests: runtime.dex missing after build: $RUNTIME_DEX" >&2

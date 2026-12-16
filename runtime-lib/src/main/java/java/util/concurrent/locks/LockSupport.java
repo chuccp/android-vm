@@ -55,6 +55,18 @@ public class LockSupport {
         setBlocker(Thread.currentThread(), blocker);
     }
 
+    static long getThreadId(Thread thread) {
+        return thread.getId();
+    }
+
+    static int nextSecondarySeed() {
+        Thread t = Thread.currentThread();
+        long id = t.getId();
+        int x = (int) (id ^ (id >>> 32)) ^ (int) System.nanoTime();
+        if (x == 0) x = 1;
+        return x;
+    }
+
     static void setBlocker(Thread thread, Object blocker) {
         if (thread == null) throw new NullPointerException("thread");
         thread.vmSetParkBlocker(blocker);

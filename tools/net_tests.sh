@@ -28,14 +28,14 @@ if [[ ! -x "$D8" ]]; then
 fi
 
 # 0. runtime.dex（boot classpath；gradle 增量——runtime-libs 补源变更会重打包）
-if [ ! -f "$RUNTIME_DEX" ]; then
-  echo "==== build runtime-libs (runtime.dex) ===="
+if [ ! -f "$RUNTIME_DEX" ] || [ -n "$(find "$ROOT/runtime-lib/src/main/java" "$ROOT/runtime-lib/build.gradle.kts" -newer "$RUNTIME_DEX" 2>/dev/null | head -1)" ]; then
+  echo "==== build runtime-lib (runtime.dex) ===="
   GRADLE="$(ls "$HOME"/.gradle/wrapper/dists/gradle-9.6.0-bin/*/gradle-9.6.0/bin/gradle 2>/dev/null | head -1 || true)"
   if [ -z "$GRADLE" ]; then
     echo "net_tests: gradle 9.6.0 dist not found under ~/.gradle/wrapper/dists" >&2
     exit 1
   fi
-  "$GRADLE" -p "$ROOT" :runtime-libs:build
+  "$ROOT/tools/build_runtime_dex.sh"
 fi
 if [ ! -f "$RUNTIME_DEX" ]; then
   echo "net_tests: runtime.dex missing after build: $RUNTIME_DEX" >&2

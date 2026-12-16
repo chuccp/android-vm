@@ -23,9 +23,9 @@ if [ -z "$GRADLE" ]; then
 fi
 
 # 0. 产物构建（gradle 增量；缺什么补什么）
-if [ ! -f "$RUNTIME_DEX" ]; then
-  echo "==== build runtime-libs (runtime.dex) ===="
-  "$GRADLE" -p "$ROOT" :runtime-libs:build
+if [ ! -f "$RUNTIME_DEX" ] || [ -n "$(find "$ROOT/runtime-lib/src/main/java" "$ROOT/runtime-lib/build.gradle.kts" -newer "$RUNTIME_DEX" 2>/dev/null | head -1)" ]; then
+  echo "==== build runtime-lib (runtime.dex) ===="
+  "$ROOT/tools/build_runtime_dex.sh"
 fi
 if [ ! -f "$RUNTIME_DEX" ]; then
   echo "shared_prefs_tests: runtime.dex missing after build: $RUNTIME_DEX" >&2

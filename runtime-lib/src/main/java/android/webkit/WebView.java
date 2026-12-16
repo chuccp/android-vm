@@ -28,6 +28,16 @@ public class WebView extends FrameLayout {
         super(context, attrs, defStyleAttr, defStyleRes);
     }
 
+    private static String sDataDirectorySuffix;
+
+    public static void setDataDirectorySuffix(String suffix) {
+        sDataDirectorySuffix = suffix;
+    }
+
+    public static String getDataDirectorySuffix() {
+        return sDataDirectorySuffix;
+    }
+
     private String mUrl;
 
     public void loadUrl(String url) {

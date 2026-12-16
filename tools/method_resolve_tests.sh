@@ -13,9 +13,9 @@ OUT="${TMPDIR:-/tmp}/dexvm_method_resolve_tests"
 TESTS_OUT="$CPP/tests/out"
 
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
+"$ROOT/tools/build_runtime_dex.sh"
 if [ ! -f "$RUNTIME_DEX" ]; then
   echo "method_resolve_tests: runtime.dex missing: $RUNTIME_DEX" >&2
-  echo "  先跑 gradle :runtime-libs:build（或 tools/apk_run_tests.sh）" >&2
   exit 1
 fi
 

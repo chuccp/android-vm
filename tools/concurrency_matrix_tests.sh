@@ -28,14 +28,14 @@ fi
 
 # 0. runtime.dex（boot classpath；gradle 增量）
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
-if [ ! -f "$RUNTIME_DEX" ]; then
-  echo "==== build runtime-libs (runtime.dex) ===="
+if [ ! -f "$RUNTIME_DEX" ] || [ -n "$(find "$ROOT/runtime-lib/src/main/java" "$ROOT/runtime-lib/build.gradle.kts" -newer "$RUNTIME_DEX" 2>/dev/null | head -1)" ]; then
+  echo "==== build runtime-lib (runtime.dex) ===="
   GRADLE="$(ls "$HOME"/.gradle/wrapper/dists/gradle-9.6.0-bin/*/gradle-9.6.0/bin/gradle 2>/dev/null | head -1 || true)"
   if [ -z "$GRADLE" ]; then
     echo "concurrency_matrix_tests: gradle 9.6.0 dist not found under ~/.gradle/wrapper/dists" >&2
     exit 1
   fi
-  "$GRADLE" -p "$ROOT" :runtime-libs:build
+  "$ROOT/tools/build_runtime_dex.sh"
 fi
 if [ ! -f "$RUNTIME_DEX" ]; then
   echo "concurrency_matrix_tests: runtime.dex missing: $RUNTIME_DEX" >&2

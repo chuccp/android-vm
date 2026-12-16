@@ -1072,65 +1072,92 @@ void ClassLinker::FinishClinit(VClass* klass, ClassStatus status) {
   clinit_cv_.notify_all();
 }
 
+namespace {
+thread_local int g_clinit_call_depth = 0;
+}
+
 bool ClassLinker::InitializeClass(VClass* klass, VMState* state) {
   if (klass == nullptr) return false;
+  if (klass->status == ClassStatus::kInitialized) return true;
   void* me = CurrentGuestThreadHandle();
+  if (me == nullptr) {
+    thread_local char local_token;
+    me = &local_token;
+  }
+  const bool top_level = (g_clinit_call_depth == 0);
+  if (top_level) {
+    std::unique_lock<std::mutex> lock(clinit_mutex_);
+    clinit_cv_.wait(lock, [&] { return clinit_active_owner_ == nullptr; });
+    clinit_active_owner_ = me;
+  }
+  ++g_clinit_call_depth;
+  bool result = InitializeClassImpl(klass, state, me);
+  --g_clinit_call_depth;
+  if (top_level) {
+    std::lock_guard<std::mutex> lock(clinit_mutex_);
+    if (clinit_active_owner_ == me) clinit_active_owner_ = nullptr;
+    clinit_cv_.notify_all();
+  }
+  return result;
+}
+
+bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
   const bool dbg_clinit = klass->descriptor.find("US_ASCII") != std::string::npos;
 
-  {
-    std::unique_lock<std::mutex> lock(clinit_mutex_);
-    if (klass->status == ClassStatus::kInitialized) return true;
-    if (klass->status == ClassStatus::kInitializing) {
-      void* owner = nullptr;
-      auto own = clinit_owners_.find(klass);
-      if (own != clinit_owners_.end()) owner = own->second;
-      // 同任务递归进入（clinit 内引用本类）直通（docs 03 章 12 重入语义）；
-      // 无任务上下文（旧单流宿主）同口径。
-      if (dbg_clinit) {
-        CLINIT_LOG("REENTER %s me=%p owner=%p same=%d tid=%ld", klass->descriptor.c_str(), me,
-                   owner, me == owner ? 1 : 0, static_cast<long>(gettid()));
-      }
-      if (me == nullptr || owner == nullptr || me == owner) return true;
-      // 不同线程：在条件变量上等待初始化完成（释放类初始化互斥锁）。
-      clinit_waiters_[klass].push_back(me);
-      CLINIT_LOG("WAIT-START %s tid=%ld me=%p owner=%p", klass->descriptor.c_str(),
-                 static_cast<long>(gettid()), me, owner);
-      while (klass->status == ClassStatus::kInitializing) {
-        if (clinit_cv_.wait_for(lock, std::chrono::milliseconds(1500),
-                                [&] { return klass->status != ClassStatus::kInitializing; })) {
-          break;
+  // JLS 12.4.2：必须先完成父类初始化，再把本类标记为 kInitializing。
+  // 若提前认领本类，父类 <clinit> 引用本类/另一个子类时会出现伪循环等待：
+  // A 线程持有子类 X 的初始化锁并等父类 S，B 线程持有 S 等 X。
+  bool super_done = false;
+  for (;;) {
+    bool need_super = false;
+    {
+      std::unique_lock<std::mutex> lock(clinit_mutex_);
+      if (klass->status == ClassStatus::kInitialized) return true;
+      if (klass->status == ClassStatus::kInitializing) {
+        void* owner = nullptr;
+        auto own = clinit_owners_.find(klass);
+        if (own != clinit_owners_.end()) owner = own->second;
+        // 同任务递归进入（clinit 内引用本类）直通（docs 03 章 12 重入语义）。
+        if (dbg_clinit) {
+          CLINIT_LOG("REENTER %s me=%p owner=%p same=%d tid=%ld", klass->descriptor.c_str(),
+                     me, owner, me == owner ? 1 : 0, static_cast<long>(gettid()));
         }
-        CLINIT_LOG("WAIT-STUCK %s tid=%ld me=%p owner=%p", klass->descriptor.c_str(),
-                   static_cast<long>(gettid()), me, owner);
-      }
-      auto wit = clinit_waiters_.find(klass);
-      if (wit != clinit_waiters_.end()) {
-        std::vector<void*>& waiters = wit->second;
-        for (size_t i = 0; i < waiters.size(); i++) {
-          if (waiters[i] == me) {
-            waiters.erase(waiters.begin() + static_cast<long>(i));
-            break;
+        if (me == owner) return true;
+        // 不同线程：在条件变量上等待初始化完成（释放类初始化互斥锁）。
+        clinit_waiters_[klass].push_back(me);
+        clinit_cv_.wait(lock, [&] { return klass->status != ClassStatus::kInitializing; });
+        auto wit = clinit_waiters_.find(klass);
+        if (wit != clinit_waiters_.end()) {
+          std::vector<void*>& waiters = wit->second;
+          for (size_t i = 0; i < waiters.size(); i++) {
+            if (waiters[i] == me) {
+              waiters.erase(waiters.begin() + static_cast<long>(i));
+              break;
+            }
           }
+          if (waiters.empty()) clinit_waiters_.erase(wit);
         }
-        if (waiters.empty()) clinit_waiters_.erase(wit);
+        return klass->status == ClassStatus::kInitialized;
       }
-      return klass->status == ClassStatus::kInitialized;
+      if (super_done) {
+        // 认领初始化（状态 + owner 同刻登记）。
+        klass->status = ClassStatus::kInitializing;
+        clinit_owners_[klass] = me;
+        break;
+      }
+      need_super = true;
     }
-
-    // 认领初始化（状态 + owner 同刻登记）。
-    klass->status = ClassStatus::kInitializing;
-    if (me != nullptr) clinit_owners_[klass] = me;
-    if (klass->descriptor.find("kotlinx/coroutines") != std::string::npos ||
-        klass->descriptor.find("kotlin/") != std::string::npos) {
-      CLINIT_LOG("CLAIM %s tid=%ld me=%p", klass->descriptor.c_str(),
-                 static_cast<long>(gettid()), me);
+    if (need_super) {
+      if (klass->super_class != nullptr && !InitializeClass(klass->super_class, state)) {
+        std::lock_guard<std::mutex> lock(clinit_mutex_);
+        if (klass->status != ClassStatus::kInitialized &&
+            klass->status != ClassStatus::kInitializing) {
+          klass->status = ClassStatus::kResolved;
+        }
+        return false;
+      }
+      super_done = true;
     }
-  }
-
-  // 先初始化父类（JLS 12.4.1；失败回退 kResolved 保持可重试语义）
-  if (klass->super_class != nullptr && !InitializeClass(klass->super_class, state)) {
-    FinishClinit(klass, ClassStatus::kResolved);
-    return false;
   }
 
   // static encoded values（docs 03 章 11.4）

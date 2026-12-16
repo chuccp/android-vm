@@ -169,6 +169,10 @@ class ClassLinker {
   std::mutex clinit_mutex_;
   std::condition_variable clinit_cv_;
   std::atomic<uint64_t> clinit_epoch_{0};
+  // 全局 <clinit> 执行闸：同一时刻只允许一个 OS 线程执行类初始化调用链，
+  // 防止多个线程交叉初始化存在静态依赖环的类时形成跨线程死锁。
+  void* clinit_active_owner_ = nullptr;
+  bool InitializeClassImpl(VClass* klass, VMState* state, void* me);
 
   struct ClassOverlay {
     dex::DexFile* dex = nullptr;

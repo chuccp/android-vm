@@ -13,9 +13,9 @@ OUT="${TMPDIR:-/tmp}/dexvm_classloader_tests"
 mkdir -p "$OUT"
 
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
-if [ ! -f "$RUNTIME_DEX" ]; then
-  echo "==== build runtime-libs (runtime.dex) ===="
-  "$ROOT/gradlew" -p "$ROOT" :runtime-libs:build --console=plain
+if [ ! -f "$RUNTIME_DEX" ] || [ -n "$(find "$ROOT/runtime-lib/src/main/java" "$ROOT/runtime-lib/build.gradle.kts" -newer "$RUNTIME_DEX" 2>/dev/null | head -1)" ]; then
+  echo "==== build runtime-lib (runtime.dex) ===="
+  "$ROOT/tools/build_runtime_dex.sh"
 fi
 if [ ! -f "$RUNTIME_DEX" ]; then
   echo "classloader_tests: runtime.dex missing: $RUNTIME_DEX" >&2

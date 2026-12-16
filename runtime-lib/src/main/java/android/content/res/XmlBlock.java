@@ -191,5 +191,239 @@ public final class XmlBlock {
         @Override
         public void close() {
         }
+
+        // ---- XmlPullParser full surface (minimal implementation over AXML arrays) ----
+        @Override
+        public void setFeature(String name, boolean state) throws org.xmlpull.v1.XmlPullParserException {
+            throw new org.xmlpull.v1.XmlPullParserException("unsupported feature: " + name);
+        }
+
+        @Override
+        public boolean getFeature(String name) {
+            return false;
+        }
+
+        @Override
+        public void setProperty(String name, Object value) throws org.xmlpull.v1.XmlPullParserException {
+            throw new org.xmlpull.v1.XmlPullParserException("unsupported property: " + name);
+        }
+
+        @Override
+        public Object getProperty(String name) {
+            return null;
+        }
+
+        @Override
+        public void setInput(java.io.Reader reader) throws org.xmlpull.v1.XmlPullParserException {
+            throw new org.xmlpull.v1.XmlPullParserException("resource parser is not text-backed");
+        }
+
+        @Override
+        public void setInput(java.io.InputStream input, String enc) throws org.xmlpull.v1.XmlPullParserException {
+            throw new org.xmlpull.v1.XmlPullParserException("resource parser is not text-backed");
+        }
+
+        @Override
+        public String getInputEncoding() {
+            return "UTF-8";
+        }
+
+        @Override
+        public void defineEntityReplacementText(String entity, String value) throws org.xmlpull.v1.XmlPullParserException {
+        }
+
+        @Override
+        public int getNamespaceCount(int depth) throws org.xmlpull.v1.XmlPullParserException {
+            return 0;
+        }
+
+        @Override
+        public String getNamespacePrefix(int pos) throws org.xmlpull.v1.XmlPullParserException {
+            return null;
+        }
+
+        @Override
+        public String getNamespaceUri(int pos) throws org.xmlpull.v1.XmlPullParserException {
+            return null;
+        }
+
+        @Override
+        public String getNamespace(String prefix) {
+            if ("android".equals(prefix)) return "http://schemas.android.com/apk/res/android";
+            return null;
+        }
+
+        @Override
+        public int getLineNumber() {
+            return -1;
+        }
+
+        @Override
+        public int getColumnNumber() {
+            return -1;
+        }
+
+        @Override
+        public boolean isWhitespace() {
+            String text = getText();
+            return text == null || text.trim().length() == 0;
+        }
+
+        @Override
+        public char[] getTextCharacters(int[] holderForStartAndLength) {
+            String text = getText();
+            if (text == null) {
+                if (holderForStartAndLength != null) {
+                    holderForStartAndLength[0] = 0;
+                    holderForStartAndLength[1] = 0;
+                }
+                return null;
+            }
+            char[] chars = text.toCharArray();
+            if (holderForStartAndLength != null) {
+                holderForStartAndLength[0] = 0;
+                holderForStartAndLength[1] = chars.length;
+            }
+            return chars;
+        }
+
+        @Override
+        public String getNamespace() {
+            return null;
+        }
+
+        @Override
+        public String getPrefix() {
+            return null;
+        }
+
+        @Override
+        public boolean isEmptyElementTag() {
+            return false;
+        }
+
+        @Override
+        public String getAttributeNamespace(int index) {
+            return null;
+        }
+
+        @Override
+        public String getAttributePrefix(int index) {
+            return null;
+        }
+
+        @Override
+        public String getAttributeType(int index) {
+            return "CDATA";
+        }
+
+        @Override
+        public boolean isAttributeDefault(int index) {
+            return false;
+        }
+
+        @Override
+        public int nextToken() {
+            return next();
+        }
+
+        @Override
+        public void require(int type, String namespace, String name) {
+            int event = getEventType();
+            if (type != event) {
+                throw new IllegalStateException("expected event " + type + " got " + event);
+            }
+            if (name != null && !name.equals(getName())) {
+                throw new IllegalStateException("expected name " + name);
+            }
+        }
+
+        @Override
+        public String nextText() {
+            if (getEventType() != START_TAG) {
+                throw new IllegalStateException("parser must be on START_TAG");
+            }
+            int event = next();
+            String result = "";
+            if (event == TEXT) {
+                String text = getText();
+                result = text == null ? "" : text;
+                event = next();
+            }
+            if (event != END_TAG) {
+                throw new IllegalStateException("expected END_TAG after text");
+            }
+            return result;
+        }
+
+        @Override
+        public int nextTag() {
+            int event = next();
+            while (event == TEXT || event == IGNORABLE_WHITESPACE || event == COMMENT
+                    || event == PROCESSING_INSTRUCTION) {
+                event = next();
+            }
+            if (event != START_TAG && event != END_TAG) {
+                throw new IllegalStateException("expected START_TAG or END_TAG");
+            }
+            return event;
+        }
+
+        // ---- AttributeSet remaining surface ----
+        @Override
+        public int getAttributeNameResource(int index) {
+            return 0;
+        }
+
+        @Override
+        public int getAttributeListValue(String namespace, String attribute,
+                                         String[] options, int defaultValue) {
+            String value = getAttributeValue(namespace, attribute);
+            if (value != null && options != null) {
+                for (int i = 0; i < options.length; i++) {
+                    if (value.equals(options[i])) return i;
+                }
+            }
+            return defaultValue;
+        }
+
+        @Override
+        public int getAttributeUnsignedIntValue(String namespace, String attribute,
+                                                int defaultValue) {
+            return getAttributeIntValue(namespace, attribute, defaultValue);
+        }
+
+        @Override
+        public int getAttributeListValue(int index, String[] options, int defaultValue) {
+            String value = getAttributeValue(index);
+            if (value != null && options != null) {
+                for (int i = 0; i < options.length; i++) {
+                    if (value.equals(options[i])) return i;
+                }
+            }
+            return defaultValue;
+        }
+
+        @Override
+        public int getAttributeUnsignedIntValue(int index, int defaultValue) {
+            return getAttributeIntValue(index, defaultValue);
+        }
+
+        public String getClassAttribute() {
+            return getAttributeValue(null, "class");
+        }
+
+        public String getIdAttribute() {
+            return getAttributeValue(null, "id");
+        }
+
+        public int getIdAttributeResourceValue(int defaultValue) {
+            return getAttributeResourceValue(null, "id", defaultValue);
+        }
+
+        @Override
+        public int getStyleAttribute() {
+            return 0;
+        }
     }
 }

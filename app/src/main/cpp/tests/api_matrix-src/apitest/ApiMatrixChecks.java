@@ -126,6 +126,52 @@ public final class ApiMatrixChecks {
         }
     }
 
+    public static String checkXmlStack() {
+        try {
+            String xml = "<root a=\"1\"><item>hi</item></root>";
+            org.xmlpull.v1.XmlPullParser p =
+                    org.xmlpull.v1.XmlPullParserFactory.newInstance().newPullParser();
+            p.setInput(new java.io.StringReader(xml));
+            int start = 0;
+            String text = "";
+            int ev;
+            while ((ev = p.next()) != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (ev == org.xmlpull.v1.XmlPullParser.START_TAG) start++;
+                else if (ev == org.xmlpull.v1.XmlPullParser.TEXT) text += p.getText();
+            }
+            final int[] saxStart = {0};
+            final String[] saxText = {""};
+            android.util.Xml.parse(xml, new org.xml.sax.helpers.DefaultHandler() {
+                @Override
+                public void startElement(String uri, String localName, String qName,
+                        org.xml.sax.Attributes attrs) {
+                    saxStart[0]++;
+                }
+                @Override
+                public void characters(char[] ch, int start, int length) {
+                    saxText[0] += new String(ch, start, length);
+                }
+            });
+            org.w3c.dom.Document doc = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+                    .newDocumentBuilder()
+                    .parse(new org.xml.sax.InputSource(new java.io.StringReader(xml)));
+            String domText = doc.getDocumentElement().getElementsByTagName("item")
+                    .item(0).getTextContent();
+            java.io.StringWriter sw = new java.io.StringWriter();
+            javax.xml.transform.TransformerFactory.newInstance().newTransformer()
+                    .transform(new javax.xml.transform.dom.DOMSource(doc),
+                            new javax.xml.transform.stream.StreamResult(sw));
+            boolean ok = start == 2 && "hi".equals(text.trim())
+                    && saxStart[0] == 2 && "hi".equals(saxText[0].trim())
+                    && "hi".equals(domText) && sw.toString().indexOf("<item>hi</item>") >= 0;
+            return ok ? "xmlStack:ok"
+                    : "xmlStack:fail:" + start + ":" + text + ":" + saxStart[0] + ":"
+                      + saxText[0] + ":" + domText + ":" + sw.toString();
+        } catch (Throwable t) {
+            return "xmlStack:fail:" + t;
+        }
+    }
+
     public static String checkColorRgb() {
         // android.graphics.Color.rgb（runtime.dex android-core-values 面，Android 语义）
         int rgb = android.graphics.Color.rgb(1, 2, 3);
