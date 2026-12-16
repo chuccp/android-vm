@@ -673,11 +673,22 @@ Value CPGetContext(VMState& state, VObject* self, const Value* args, size_t n, b
 // VM 存储面单一（无 CE/DE 分区），返回等价 Context（this）——语义等价不伪造。
 Value CtxDeviceProtectedContext(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok) {
-  (void)state;
   (void)args;
   (void)n;
   *ok = true;
   Value r{};
+  if (self != nullptr) {
+    Value arg{};
+    arg.ref = reinterpret_cast<ObjHeader*>(self);
+    bool created = false;
+    VObject* wrapped = NewLibObject(
+        state, "Landroid/content/VmDeviceProtectedContext;",
+        {"Landroid/content/Context;"}, &arg, 1, &created);
+    if (created && wrapped != nullptr) {
+      r.ref = reinterpret_cast<ObjHeader*>(wrapped);
+      return r;
+    }
+  }
   r.ref = self;
   return r;
 }
@@ -848,19 +859,21 @@ const std::string& CtxDataRoot() {
 namespace {
 std::string ContextPackageName() {
   VObject* app = GetContextApplicationInfo();
-  if (app == nullptr) return {};
-  for (VClass* klass = app->klass; klass != nullptr;
-       klass = klass->super_class) {
-    for (const VField& field : klass->instance_fields) {
-      if (field.name != "packageName") continue;
-      ObjHeader* value = nullptr;
-      std::memcpy(&value, app->field_data() + field.offset, sizeof(value));
-      return value == nullptr
-                 ? std::string()
-                 : static_cast<VString*>(value)->ToModifiedUtf8();
+  if (app != nullptr) {
+    for (VClass* klass = app->klass; klass != nullptr;
+         klass = klass->super_class) {
+      for (const VField& field : klass->instance_fields) {
+        if (field.name != "packageName") continue;
+        ObjHeader* value = nullptr;
+        std::memcpy(&value, app->field_data() + field.offset, sizeof(value));
+        if (value != nullptr) {
+          return static_cast<VString*>(value)->ToModifiedUtf8();
+        }
+        break;
+      }
     }
   }
-  return {};
+  return GetContextPackageName();
 }
 
 std::string HostPrivateDataRoot() {
@@ -911,6 +924,29 @@ std::string GuestPathToHost(const std::string& path) {
       return root + path.substr(alias.size());
     }
   }
+  const std::string de = "/data/user_de/0/" + package;
+  if (path == de) return root + "/device_protected";
+  if (path.rfind(de + "/", 0) == 0) {
+    return root + "/device_protected" + path.substr(de.size());
+  }
+  const std::string apk_path = "/data/app/" + package + "/base.apk";
+  if (path == apk_path) {
+    const std::string host_apk = GetContextApkPath();
+    if (!host_apk.empty()) return host_apk;
+  }
+  const std::string lib_root = "/data/app/" + package + "/lib";
+  if (path == lib_root || path.rfind(lib_root + "/", 0) == 0) {
+    const std::string host_libs = GetContextNativeLibDir();
+    if (!host_libs.empty()) {
+      const std::string rest = path.size() > lib_root.size()
+                                   ? path.substr(lib_root.size() + 1)
+                                   : std::string();
+      const size_t slash = rest.find('/');
+      if (rest.empty()) return host_libs;
+      if (slash == std::string::npos) return host_libs;  // .../lib/<abi>
+      return host_libs + "/" + rest.substr(slash + 1);
+    }
+  }
   for (const std::string& prefix :
        {"/storage/emulated/0/Android/data/" + package,
         "/sdcard/Android/data/" + package}) {
@@ -936,7 +972,20 @@ std::string HostPathToGuest(const std::string& path) {
       return "/storage/emulated/0/Android/data/" + package +
              suffix.substr(std::string("/external").size());
     }
+    if (suffix.rfind("/device_protected", 0) == 0) {
+      return "/data/user_de/0/" + package +
+             suffix.substr(std::string("/device_protected").size());
+    }
     return "/data/user/0/" + package + suffix;
+  }
+  const std::string host_apk = GetContextApkPath();
+  if (!host_apk.empty() && path == host_apk) {
+    return "/data/app/" + package + "/base.apk";
+  }
+  const std::string host_libs = GetContextNativeLibDir();
+  if (!host_libs.empty() && path.rfind(host_libs, 0) == 0) {
+    return "/data/app/" + package + "/lib/arm64" +
+           path.substr(host_libs.size());
   }
   return path;
 }
@@ -1012,12 +1061,13 @@ VObject* CtxMakeFile(VMState& state, const std::string& path, bool* ok) {
 
 // 存储目录取用（AOSP ensurePrivateDirExists：取用即建；失败 IllegalStateException）
 Value CtxDirFace(VMState& state, const std::string& rel, bool create, bool* ok) {
-  std::string path = CtxDataRoot();
+  const std::string package = ContextPackageName();
+  std::string path = "/data/user/0/" + package;
   if (!rel.empty()) {
     if (!path.empty() && path.back() != '/') path += '/';
     path += rel;
   }
-  if (create && !EnsureDirPath(path)) {
+  if (create && !EnsureDirPath(GuestPathToHost(path))) {
     state.ThrowNew("Ljava/lang/IllegalStateException;", "cannot create dir " + path);
     *ok = false;
     return Value{};
@@ -1311,14 +1361,15 @@ Value CtxGetDatabasePath(VMState& state, VObject* self, const Value* args, size_
     *ok = false;
     return Value{};
   }
-  if (!EnsureDirPath(CtxDataRoot() + "/databases")) {
+  const std::string db_dir = "/data/user/0/" + ContextPackageName() + "/databases";
+  if (!EnsureDirPath(GuestPathToHost(db_dir))) {
     state.ThrowNew("Ljava/lang/IllegalStateException;",
-                   "cannot create dir " + CtxDataRoot() + "/databases");
+                   "cannot create dir " + db_dir);
     *ok = false;
     return Value{};
   }
   Value r{};
-  r.ref = CtxMakeFile(state, CtxDataRoot() + "/databases/" + name, ok);
+  r.ref = CtxMakeFile(state, db_dir + "/" + name, ok);
   return r;
 }
 
@@ -1405,14 +1456,15 @@ Value CtxGetSharedPreferencesPath(VMState& state, VObject* self, const Value* ar
     *ok = false;
     return Value{};
   }
-  if (!EnsureDirPath(CtxDataRoot() + "/shared_prefs")) {
+  const std::string sp_dir = "/data/user/0/" + ContextPackageName() + "/shared_prefs";
+  if (!EnsureDirPath(GuestPathToHost(sp_dir))) {
     state.ThrowNew("Ljava/lang/IllegalStateException;",
-                   "cannot create dir " + CtxDataRoot() + "/shared_prefs");
+                   "cannot create dir " + sp_dir);
     *ok = false;
     return Value{};
   }
   Value r{};
-  r.ref = CtxMakeFile(state, CtxDataRoot() + "/shared_prefs/" + name + ".xml", ok);
+  r.ref = CtxMakeFile(state, sp_dir + "/" + name + ".xml", ok);
   return r;
 }
 

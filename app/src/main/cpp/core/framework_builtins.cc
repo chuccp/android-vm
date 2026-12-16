@@ -1551,10 +1551,42 @@ void RegisterContextPermissionDefinition(const std::string& owner_package,
       ContextPermissionDefinition{owner_package, protection_level,
                                   std::move(owner_certificate)};
 }
+std::string GetContextPackageName() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_ctx_package_name;
+}
+uint32_t GetContextProcessPid() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_ctx_process_pid;
+}
+uint32_t GetContextProcessUid() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_ctx_process_uid;
+}
 void SetContextProcessIdentity(uint32_t pid, uint32_t uid) {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_ctx_process_pid = pid;
   g_ctx_process_uid = uid;
+}
+namespace {
+std::string g_ctx_apk_path;
+std::string g_ctx_native_lib_dir;
+}  // namespace
+void SetContextApkPath(const std::string& path) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_ctx_apk_path = path;
+}
+std::string GetContextApkPath() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_ctx_apk_path;
+}
+void SetContextNativeLibDir(const std::string& dir) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_ctx_native_lib_dir = dir;
+}
+std::string GetContextNativeLibDir() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_ctx_native_lib_dir;
 }
 bool ContextPermissionAllows(const std::string& permission, uint32_t pid,
                              uint32_t uid) {

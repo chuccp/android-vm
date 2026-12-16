@@ -68,27 +68,17 @@ using object_access::SetRefField;
 namespace {
 std::string ProjectGuestPath(const std::string& path) {
   std::string projected = path;
-  VObject* app_info = GetContextApplicationInfo();
-  if (app_info != nullptr) {
-    for (VClass* k = app_info->klass; k != nullptr && projected == path;
-         k = k->super_class) {
-      for (const VField& field : k->instance_fields) {
-        if (field.name != "packageName") continue;
-        ObjHeader* value = nullptr;
-        std::memcpy(&value, app_info->field_data() + field.offset,
-                    sizeof(value));
-        if (value == nullptr) break;
-        const std::string package =
-            static_cast<VString*>(value)->ToModifiedUtf8();
-        const std::string alias = "/data/data/" + package;
-        if (path == alias) {
-          projected = GetContextDataDir();
-        } else if (path.rfind(alias + "/", 0) == 0) {
-          projected = GetContextDataDir() + path.substr(alias.size());
-        }
-        break;
-      }
+  const uint32_t guest_pid = GetContextProcessPid();
+  if (guest_pid != 0) {
+    const std::string pid_prefix = "/proc/" + std::to_string(guest_pid);
+    if (projected == pid_prefix) {
+      projected = "/proc/self";
+    } else if (projected.rfind(pid_prefix + "/", 0) == 0) {
+      projected = "/proc/self" + projected.substr(pid_prefix.size());
     }
+  }
+  if (projected.rfind("/proc/", 0) != 0) {
+    projected = GuestPathToHost(projected);
   }
   if (projected.rfind("/sdcard/", 0) == 0) {
     projected = "/storage/emulated/0/" + projected.substr(8);
@@ -1958,7 +1948,9 @@ Value ProcessMyUserHandle(VMState& state, VObject* self, const Value* args, size
   Value r{};
   bool ctor_ok = true;
   Value arg{};
-  arg.i = static_cast<int32_t>(::getuid() / 100000);
+  arg.i = static_cast<int32_t>((state.guest.vm_uid != 0 ? state.guest.vm_uid
+                                                        : static_cast<int32_t>(::getuid())) /
+                               100000);
   VObject* o = NewLibObject(state, "Landroid/os/UserHandle;", {"I"}, &arg, 1, &ctor_ok);
   if (o == nullptr) {
     state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Process.myUserHandle alloc failed");
@@ -1982,7 +1974,8 @@ Value OsReadlink(VMState& state, VObject* self, const Value* args, size_t n, boo
   }
   std::string path = Mutf8Arg(args[0]);
   char buf[4096];
-  ssize_t len = ::readlink(path.c_str(), buf, sizeof(buf) - 1);
+  const std::string resolved_path = ProjectGuestPath(path);
+  ssize_t len = ::readlink(resolved_path.c_str(), buf, sizeof(buf) - 1);
   if (len < 0) {
     // ErrnoException(String functionName, int errno)
     VClass* ee = state.linker->FindClass("Landroid/system/ErrnoException;");
@@ -2058,9 +2051,12 @@ Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   SetLField(stat, 8, static_cast<int64_t>(value.st_ino));
   SetIField(stat, 16, static_cast<int32_t>(value.st_mode));
   SetLField(stat, 24, static_cast<int64_t>(value.st_nlink));
-  // Guest process identity is the host app UID for this VM session.
-  SetIField(stat, 32, static_cast<int32_t>(::getuid()));
-  SetIField(stat, 40, static_cast<int32_t>(::getgid()));
+  // Guest process identity is projected consistently across Java/native/stat.
+  const int32_t guest_uid = state.guest.vm_uid != 0
+                                ? state.guest.vm_uid
+                                : static_cast<int32_t>(GetContextProcessUid());
+  SetIField(stat, 32, guest_uid != 0 ? guest_uid : static_cast<int32_t>(::getuid()));
+  SetIField(stat, 40, guest_uid != 0 ? guest_uid : static_cast<int32_t>(::getgid()));
   SetLField(stat, 48, static_cast<int64_t>(value.st_rdev));
   SetLField(stat, 56, static_cast<int64_t>(value.st_size));
   SetLField(stat, 64, static_cast<int64_t>(value.st_blksize));
@@ -2134,7 +2130,9 @@ Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, boo
     *ok = false;
     return r;
   }
-  const int32_t uid = static_cast<int32_t>(::getuid());
+  const int32_t uid = state.guest.vm_uid != 0
+                          ? state.guest.vm_uid
+                          : static_cast<int32_t>(GetContextProcessUid());
   const int32_t app_id = uid >= 10'000 ? uid - 10'000 : uid;
   const int32_t low = app_id & 0xff;
   const int32_t high = 256 + ((app_id >> 8) & 0xff);
@@ -2333,13 +2331,15 @@ Value OsMyGid(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 }
 
 Value PMGetPackageUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   (void)self;
   (void)args;
   (void)n;
   *ok = true;
   Value r{};
-  r.i = static_cast<int32_t>(::getuid());
+  const uint32_t ctx_uid = GetContextProcessUid();
+  r.i = state.guest.vm_uid != 0
+            ? state.guest.vm_uid
+            : static_cast<int32_t>(ctx_uid != 0 ? ctx_uid : 10000);
   return r;
 }
 

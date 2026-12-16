@@ -24,6 +24,26 @@ public class Binder implements IBinder {
         return Process.myUid();
     }
 
+    public static int getCallingUidOrThrow() {
+        return getCallingUid();
+    }
+
+    public static int getCallingWorkSourceUid() {
+        return getCallingUid();
+    }
+
+    public static long clearCallingIdentity() {
+        return (((long) getCallingPid()) << 32) | (getCallingUid() & 0xffffffffL);
+    }
+
+    public static void restoreCallingIdentity(long token) {
+    }
+
+    public static UserHandle getCallingUserHandle() {
+        int uid = getCallingUid();
+        return UserHandle.getUserHandleForUid(uid);
+    }
+
     protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
             throws RemoteException {
         return false;

@@ -102,31 +102,72 @@ bool ProcPathSuffix(const std::string& path, const char* suffix) {
   const size_t root_end = path.size() - tail.size();
   if (path.compare(0, 6, "/proc/") != 0) return false;
   const std::string owner = path.substr(6, root_end - 6);
-  return owner == "self" || owner == std::to_string(::getpid());
+  const uint32_t guest_pid = GetContextProcessPid();
+  return owner == "self" || owner == std::to_string(::getpid()) ||
+         (guest_pid != 0 && owner == std::to_string(guest_pid));
 }
 
 bool ReadHostFile(const std::string& path, std::string* content) {
-  std::ifstream input(path, std::ios::binary);
+  std::string host_path = path;
+  const uint32_t guest_pid = GetContextProcessPid();
+  if (guest_pid != 0) {
+    const std::string pid_prefix = "/proc/" + std::to_string(guest_pid);
+    if (host_path == pid_prefix) {
+      host_path = "/proc/self";
+    } else if (host_path.rfind(pid_prefix + "/", 0) == 0) {
+      host_path = "/proc/self" + host_path.substr(pid_prefix.size());
+    }
+  }
+  std::ifstream input(host_path, std::ios::binary);
   if (!input) return false;
   content->assign(std::istreambuf_iterator<char>(input),
                   std::istreambuf_iterator<char>());
   return true;
 }
 
-void ReplaceStatusName(std::string* content, const std::string& process_name) {
-  const size_t start = content->find("Name:");
-  if (start == std::string::npos) return;
-  const size_t value = content->find_first_not_of(" \t", start + 5);
-  if (value == std::string::npos) return;
-  const size_t end = content->find('\n', value);
-  content->replace(value, end == std::string::npos ? std::string::npos : end - value,
-                   process_name);
+void ReplaceStatusIdentity(std::string* content, const std::string& process_name,
+                           int32_t pid, int32_t uid) {
+  std::string out;
+  out.reserve(content->size() + 64);
+  size_t pos = 0;
+  while (pos < content->size()) {
+    size_t end = content->find('\n', pos);
+    if (end == std::string::npos) end = content->size();
+    std::string line = content->substr(pos, end - pos);
+    if (line.rfind("Name:", 0) == 0) {
+      line = "Name:\t" + process_name;
+    } else if (line.rfind("Pid:", 0) == 0) {
+      line = "Pid:\t" + std::to_string(pid);
+    } else if (line.rfind("PPid:", 0) == 0) {
+      const uint32_t ppid = GetContextProcessPid() != 0 ? 1000u : 0u;
+      line = "PPid:\t" + std::to_string(ppid);
+    } else if (line.rfind("Uid:", 0) == 0) {
+      line = "Uid:\t" + std::to_string(uid) + "\t" + std::to_string(uid) +
+             "\t" + std::to_string(uid) + "\t" + std::to_string(uid);
+    } else if (line.rfind("Gid:", 0) == 0) {
+      line = "Gid:\t" + std::to_string(uid) + "\t" + std::to_string(uid) +
+             "\t" + std::to_string(uid) + "\t" + std::to_string(uid);
+    } else if (line.rfind("TracerPid:", 0) == 0) {
+      line = "TracerPid:\t0";
+    }
+    out.append(line);
+    if (end < content->size()) out.push_back('\n');
+    pos = end + 1;
+  }
+  if (!content->empty() && content->back() == '\n' && (out.empty() || out.back() != '\n')) {
+    out.push_back('\n');
+  }
+  content->swap(out);
 }
 
 bool GuestProcContent(const std::string& path, std::string* content) {
   const std::string package_name = GuestPackageName();
   if (package_name.empty()) return false;
   const std::string process_name = package_name.substr(0, 15);
+  int32_t pid = static_cast<int32_t>(GetContextProcessPid());
+  if (pid == 0) pid = static_cast<int32_t>(::getpid());
+  int32_t uid = static_cast<int32_t>(GetContextProcessUid());
+  if (uid == 0) uid = static_cast<int32_t>(::getuid());
   if (ProcPathSuffix(path, "cmdline")) {
     content->assign(package_name);
     content->push_back('\0');
@@ -137,7 +178,16 @@ bool GuestProcContent(const std::string& path, std::string* content) {
     return true;
   }
   if (ProcPathSuffix(path, "status") && ReadHostFile(path, content)) {
-    ReplaceStatusName(content, process_name);
+    ReplaceStatusIdentity(content, process_name, pid, uid);
+    return true;
+  }
+  if (ProcPathSuffix(path, "stat") && ReadHostFile(path, content)) {
+    const size_t open = content->find('(');
+    const size_t close = content->find(')');
+    if (open != std::string::npos && close != std::string::npos && close > open) {
+      *content = std::to_string(pid) + " (" + process_name + ")" +
+                 content->substr(close + 1);
+    }
     return true;
   }
   return false;
@@ -210,7 +260,7 @@ Value FISOpen0(VMState& state, VObject* self, const Value* args, size_t n, bool*
   std::string guest_proc;
   int hostfd = GuestProcContent(path, &guest_proc)
                    ? PipeContent(guest_proc)
-                   : ::open(path.c_str(), O_RDONLY);
+                   : ::open(GuestPathToHost(path).c_str(), O_RDONLY);
   if (hostfd < 0) {
     state.ThrowNew("Ljava/io/FileNotFoundException;", path + " (" + std::strerror(errno) + ")");
     *ok = false;

@@ -14,16 +14,27 @@ public class Process {
     public static final int THREAD_PRIORITY_LOWEST = 19;
 
     public static int myPid() {
-        return 1;
+        return VmProcess.myPid();
     }
 
     public static int myTid() {
-        long id = Thread.currentThread().getId();
-        return id > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) id;
+        return VmProcess.myTid();
     }
 
     public static int myUid() {
-        return FIRST_APPLICATION_UID;
+        return VmProcess.myUid();
+    }
+
+    public static String myProcessName() {
+        return VmProcess.myProcessName();
+    }
+
+    public static UserHandle myUserHandle() {
+        return VmProcess.myUserHandle();
+    }
+
+    public static int getUidForPid(int pid) {
+        return myUid();
     }
 
     public static boolean isApplicationUid(int uid) {

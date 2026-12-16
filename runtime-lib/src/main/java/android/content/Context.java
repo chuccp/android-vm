@@ -556,7 +556,9 @@ public abstract class Context {
     }
 
     public String getPackageCodePath() {
-        return "/data/app/com.coke.target/base.apk";
+        ApplicationInfo info = getApplicationInfo();
+        if (info != null && info.sourceDir != null) return info.sourceDir;
+        return "/data/app/" + getPackageName() + "/base.apk";
     }
 
     public PackageManager getPackageManager() {

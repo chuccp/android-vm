@@ -8,6 +8,9 @@ public class ApplicationInfo implements Parcelable {
     public String sourceDir;
     public String publicSourceDir;
     public String dataDir;
+    public int uid;
+    public String nativeLibraryDir;
+    public String deviceProtectedDataDir;
     public int targetSdkVersion;
     public int minSdkVersion;
     public int flags;

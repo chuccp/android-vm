@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -335,22 +336,55 @@ struct ExamDeviceContext {
   dexvm::runtime::VObject* external_storage = nullptr;  // java.io.File("/storage/emulated/0")
 };
 
-// NativeRunExam 生命周期内有效（M3 单线程；结束后解除）
+// 会话上下文必须在所有 guest OS 线程可见（guest 主线程与 JNI 回调运行在
+// 独立宿主线程上；thread_local 会让新线程读到 nullptr）。Active 表按
+// VMState* 索引，当前线程优先取 thread_local，找不到时按当前 JNIEnv 的
+// vmstate 反查，兼容一个进程内多个会话并存。
 thread_local ExamDeviceContext* g_exam = nullptr;
+std::mutex g_exam_context_mu;
+std::unordered_map<dexvm::runtime::VMState*, ExamDeviceContext*> g_exam_by_state;
+
+ExamDeviceContext* CurrentExam() {
+  if (g_exam != nullptr) return g_exam;
+  dexvm::jni::JNIEnvExt* env = dexvm::jni::CurrentThreadJNIEnv();
+  if (env == nullptr || env->vmstate == nullptr) return nullptr;
+  std::lock_guard<std::mutex> lock(g_exam_context_mu);
+  auto it = g_exam_by_state.find(env->vmstate);
+  return it == g_exam_by_state.end() ? nullptr : it->second;
+}
+
+void ActivateExamContext(ExamDeviceContext* ctx) {
+  g_exam = ctx;
+  if (ctx == nullptr || ctx->state == nullptr) return;
+  std::lock_guard<std::mutex> lock(g_exam_context_mu);
+  g_exam_by_state[ctx->state] = ctx;
+}
+
+void DeactivateExamContext(ExamDeviceContext* ctx, ExamDeviceContext* previous) {
+  if (ctx != nullptr && ctx->state != nullptr) {
+    std::lock_guard<std::mutex> lock(g_exam_context_mu);
+    g_exam_by_state.erase(ctx->state);
+    if (previous != nullptr && previous->state == ctx->state) {
+      g_exam_by_state[ctx->state] = previous;
+    }
+  }
+  g_exam = previous;
+}
 
 void TraceAdd(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void TraceAdd(const char* fmt, ...) {
-  if (g_exam == nullptr) return;
-  g_exam->jni_trace_calls++;  // 总笔数（环形队列只留尾部；区分"循环仍在跑"与陈旧尾迹）
-  if (g_exam->jni_trace.size() >= 512) {
-    g_exam->jni_trace.erase(g_exam->jni_trace.begin(), g_exam->jni_trace.begin() + 128);
+  ExamDeviceContext* ctx = CurrentExam();
+  if (ctx == nullptr) return;
+  ctx->jni_trace_calls++;  // 总笔数（环形队列只留尾部；区分"循环仍在跑"与陈旧尾迹）
+  if (ctx->jni_trace.size() >= 512) {
+    ctx->jni_trace.erase(ctx->jni_trace.begin(), ctx->jni_trace.begin() + 128);
   }
   char buf[512];
   va_list ap;
   va_start(ap, fmt);
   int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
-  if (n > 0) g_exam->jni_trace.push_back(std::string(buf, static_cast<size_t>(n)));
+  if (n > 0) ctx->jni_trace.push_back(std::string(buf, static_cast<size_t>(n)));
 }
 
 // ---- JNI 诊断面包屑：包装 guest JNIEnv 函数表（转发原实现 + 记录调用/结果）----
@@ -913,7 +947,7 @@ void SetRef(VObject* o, uint32_t byte_off, ObjHeader* v) {
 // ---- intrinsics（单例经 g_exam；真实身份/路径）----
 Value I_GetSystemContext(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  r.ref = g_exam != nullptr ? g_exam->system_context : nullptr;
+  r.ref = CurrentExam() != nullptr ? CurrentExam()->system_context : nullptr;
   if (r.ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "getSystemContext: no context");
     *ok = false;
@@ -922,7 +956,7 @@ Value I_GetSystemContext(VMState& state, VObject*, const Value*, size_t, bool* o
 }
 Value I_GetPackageManager(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  r.ref = g_exam != nullptr ? g_exam->package_manager : nullptr;
+  r.ref = CurrentExam() != nullptr ? CurrentExam()->package_manager : nullptr;
   if (r.ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "getPackageManager: no pm");
     *ok = false;
@@ -977,7 +1011,7 @@ Value I_GetPackagesForUid(VMState& state, VObject*, const Value*, size_t, bool* 
     *ok = false;
     return r;
   }
-  ObjHeader* name = g_exam != nullptr ? g_exam->package_name_str : nullptr;
+  ObjHeader* name = CurrentExam() != nullptr ? CurrentExam()->package_name_str : nullptr;
   if (name != nullptr) {
     std::memcpy(arr->data(), &name, sizeof(name));
   } else {
@@ -1015,9 +1049,10 @@ Value I_GetInstalledPackages(
   *ok = true;
   VObject* list = AllocGuestList(state, ok);
   if (list == nullptr) return Value{};
-  if (g_exam != nullptr && g_exam->package_info != nullptr) {
+  ExamDeviceContext* current_exam = CurrentExam();
+  if (current_exam != nullptr && current_exam->package_info != nullptr) {
     Value item{};
-    item.ref = g_exam->package_info;
+    item.ref = current_exam->package_info;
     Value ignored{};
     if (!dexvm::runtime::InvokeVirtualNamed(
             state, list, "add", {"Ljava/lang/Object;"}, "Z",
@@ -1036,9 +1071,10 @@ Value I_GetInstalledApplications(
   *ok = true;
   VObject* list = AllocGuestList(state, ok);
   if (list == nullptr) return Value{};
-  if (g_exam != nullptr && g_exam->application_info != nullptr) {
+  ExamDeviceContext* current_exam = CurrentExam();
+  if (current_exam != nullptr && current_exam->application_info != nullptr) {
     Value item{};
-    item.ref = g_exam->application_info;
+    item.ref = current_exam->application_info;
     Value ignored{};
     if (!dexvm::runtime::InvokeVirtualNamed(
             state, list, "add", {"Ljava/lang/Object;"}, "Z",
@@ -1078,8 +1114,8 @@ Value I_GetNameForUid(
   const int32_t uid =
       n == 0 ? -1 : static_cast<int32_t>(args[0].i);
   if (uid == static_cast<int32_t>(::getuid()) &&
-      g_exam != nullptr) {
-    result.ref = g_exam->package_name_str;
+      CurrentExam() != nullptr) {
+    result.ref = CurrentExam()->package_name_str;
   }
   return result;
 }
@@ -1371,7 +1407,7 @@ VObject* AppModeApplicationInfo(VMState& state) {
 
 Value I_GetPackageInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  VObject* info = g_exam != nullptr ? g_exam->package_info : nullptr;
+  VObject* info = CurrentExam() != nullptr ? CurrentExam()->package_info : nullptr;
   if (info == nullptr) info = AppModePackageInfo(state);
   r.ref = info;
   if (r.ref == nullptr) {
@@ -1382,7 +1418,7 @@ Value I_GetPackageInfo(VMState& state, VObject*, const Value*, size_t, bool* ok)
 }
 Value I_GetPackageName(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  VObject* name = g_exam != nullptr ? g_exam->package_name_str : nullptr;
+  VObject* name = CurrentExam() != nullptr ? CurrentExam()->package_name_str : nullptr;
   if (name == nullptr) name = AppModePackageName(state);
   r.ref = name;
   if (r.ref == nullptr) {
@@ -1393,7 +1429,7 @@ Value I_GetPackageName(VMState& state, VObject*, const Value*, size_t, bool* ok)
 }
 Value I_GetApplicationInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  VObject* info = g_exam != nullptr ? g_exam->application_info : nullptr;
+  VObject* info = CurrentExam() != nullptr ? CurrentExam()->application_info : nullptr;
   if (info == nullptr) info = AppModeApplicationInfo(state);
   r.ref = info;
   if (r.ref == nullptr) {
@@ -1404,7 +1440,7 @@ Value I_GetApplicationInfo(VMState& state, VObject*, const Value*, size_t, bool*
 }
 Value I_GetExternalStorageDir(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   Value r{};
-  r.ref = g_exam != nullptr ? g_exam->external_storage : nullptr;
+  r.ref = CurrentExam() != nullptr ? CurrentExam()->external_storage : nullptr;
   if (r.ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "getExternalStorageDirectory: none");
     *ok = false;
@@ -1614,6 +1650,10 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   dexvm::runtime::SetContextDataDir(data_dir);
   dexvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
   dexvm::runtime::SetContextPackageName(mi.package_name);
+  dexvm::runtime::SetContextApkPath(source_dir);
+  dexvm::runtime::SetContextNativeLibDir(native_lib_dir);
+  dexvm::runtime::SetContextProcessIdentity(state.guest.vm_process_id,
+                                             state.guest.vm_uid);
   std::vector<uint8_t> context_certificate;
   std::string certificate_error;
   if (ExtractApkSigningCert(source_dir, &context_certificate,
@@ -2210,7 +2250,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
 
   // 单例装配（真实布局：考卷 APK 即安装 APK；files 布局即宿主数据目录）
   if (ai == nullptr || pi == nullptr || pm == nullptr || ci == nullptr) return;
-  ExamDeviceContext* ctx = g_exam;
+  ExamDeviceContext* ctx = CurrentExam();
   if (ctx == nullptr) return;
   ctx->application_info = linker->AllocObject(ai);
   ctx->package_info = linker->AllocObject(pi);
@@ -2253,23 +2293,22 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   }
   ctx->package_name_str = AllocStr(linker, package_name);
   if (ctx->application_info == nullptr || ctx->package_info == nullptr) return;
+  const std::string virtual_data_dir = "/data/user/0/" + package_name;
+  const std::string virtual_de_dir = "/data/user_de/0/" + package_name;
+  const std::string virtual_apk = "/data/app/" + package_name + "/base.apk";
+  const std::string virtual_lib_dir = "/data/app/" + package_name + "/lib/arm64";
+  const int32_t virtual_uid = state.guest.vm_uid != 0
+                                  ? state.guest.vm_uid
+                                  : static_cast<int32_t>(dexvm::runtime::GetContextProcessUid());
   SetRef(ctx->application_info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
-  SetRef(ctx->application_info, 8, reinterpret_cast<ObjHeader*>(AllocStr(linker, source_dir)));
-  SetRef(ctx->application_info, 16, reinterpret_cast<ObjHeader*>(AllocStr(linker, source_dir)));
-  // ApplicationInfo.dataDir = 虚拟身份数据目录（<hostData>/<packageName>：
-  // 容器虚拟身份面 docs 29.2①；真实文件 IO 仍走 Context data dir=宿主 files）
-  std::string virtual_data_dir = data_dir;
-  const std::string package_suffix = "/" + package_name;
-  if (!package_name.empty() &&
-      (virtual_data_dir.size() < package_suffix.size() ||
-       virtual_data_dir.compare(virtual_data_dir.size() - package_suffix.size(),
-                                package_suffix.size(), package_suffix) != 0)) {
-    virtual_data_dir += package_suffix;
-  }
+  SetRef(ctx->application_info, 8, reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_apk)));
+  SetRef(ctx->application_info, 16, reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_apk)));
+  // AOSP guest-visible data dirs are virtual Android paths; file I/O maps them
+  // back to the host session data root in GuestPathToHost().
   SetRef(ctx->application_info, 24,
          reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_data_dir)));
   SetRef(ctx->application_info, 32,
-         reinterpret_cast<ObjHeader*>(AllocStr(linker, native_lib_dir)));
+         reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_lib_dir)));
   {
     // targetSdkVersion = manifest 真实 targetSdk（虚拟身份如实投影）
     uint64_t tslot = static_cast<uint64_t>(static_cast<uint32_t>(target_sdk));
@@ -2278,7 +2317,8 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     uint64_t mslot = static_cast<uint64_t>(static_cast<uint32_t>(mi.min_sdk));
     std::memcpy(ctx->application_info->field_data() + 64, &mslot, sizeof(mslot));
     added->push_back("value ApplicationInfo.minSdkVersion = " + std::to_string(mi.min_sdk));
-    uint64_t uslot = static_cast<uint64_t>(static_cast<uint32_t>(::getuid()));
+    uint64_t uslot = static_cast<uint64_t>(static_cast<uint32_t>(
+        virtual_uid != 0 ? virtual_uid : 10000));
     std::memcpy(ctx->application_info->field_data() + 72, &uslot, sizeof(uslot));
   }
   {
@@ -2321,7 +2361,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
          reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
   *reinterpret_cast<uint64_t*>(ctx->application_info->field_data() + 128) = 1;
   SetRef(ctx->application_info, 136,
-         reinterpret_cast<ObjHeader*>(AllocStr(linker, data_dir)));
+         reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_de_dir)));
   {
     // PackageInfo.{firstInstallTime,lastUpdateTime} = APK 文件 mtime（毫秒；
     // 文件不可达 = 0）。CloudID/设备信息链按安装时间排序/去重消费。
@@ -2533,7 +2573,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   dexvm::runtime::LibraryLoader previous_loader = dexvm::runtime::GetLibraryLoader();
   dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
   ExamDeviceContext* prev_exam = g_exam;
-  g_exam = &ctx;
+  ActivateExamContext(&ctx);
   // Interactive sessions are long-lived. Keep a multi-day safety budget
   // instead of the one-shot exam budget, otherwise an untouched VM exits
   // mid-flight after 30 minutes and all subsequent input is rejected.
@@ -3250,7 +3290,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   // 会让下一次 RunGuestMain 的新 task 句柄命中旧堆 Thread peer —— dirty
   // intrinsic outside-heap。考卷入口同口径）。
   dexvm::runtime::GuestRuntimeReset(run->state);
-  g_exam = prev_exam;
+  DeactivateExamContext(&ctx, prev_exam);
   if (!ok) {
     if (error != nullptr) *error = dexvm::runtime::GuestRunFailureReason();
     return false;
@@ -3391,7 +3431,7 @@ std::string DescribeGuestException(dexvm::runtime::ObjHeader* ex) {
 
 // LibraryLoader 实装（docs 07 章 16.2 设备端）：真 loader，不伪造。
 bool DeviceLibraryLoader(const std::string& name, std::string* error) {
-  ExamDeviceContext* ctx = g_exam;
+  ExamDeviceContext* ctx = CurrentExam();
   LibLoadRecord rec;
   rec.name = name;
   if (ctx == nullptr || ctx->vm == nullptr || ctx->env == nullptr) {
@@ -3419,10 +3459,11 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
 
   // Guest ELF -> Guest CPU -> Guest JNI_OnLoad。CrashGuard 只负责记录 Guest
   // VM 内的失败，不允许转交宿主 loader 执行。
+  ExamDeviceContext* current = CurrentExam();
   const std::string package_name =
-      g_exam != nullptr && g_exam->package_name_str != nullptr
+      current != nullptr && current->package_name_str != nullptr
           ? reinterpret_cast<dexvm::runtime::VString*>(
-                g_exam->package_name_str)->ToModifiedUtf8()
+                current->package_name_str)->ToModifiedUtf8()
           : std::string();
   auto app_process = dexvm::session::CurrentAppProcess();
   const uint32_t virtual_pid =
@@ -4035,7 +4076,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     ctx.env = &jni_env;
     ctx.state = &state;
     ctx.app_loader = app_loader;
-    g_exam = &ctx;
+    ActivateExamContext(&ctx);
     dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
 
     ProgressClear();
@@ -4458,7 +4499,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
 
     // 解除设备钩子（上下文随本调用销毁）
     dexvm::runtime::SetLibraryLoader(nullptr);
-    g_exam = nullptr;
+    DeactivateExamContext(&ctx, nullptr);
   } while (false);
 
   return report;

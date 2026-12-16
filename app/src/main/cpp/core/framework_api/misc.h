@@ -103,6 +103,13 @@ void RegisterContextPermissionDefinition(const std::string& owner_package,
                                          const std::string& protection_level,
                                          std::string owner_certificate);
 bool ContextHasPermission(const std::string& permission);
+std::string GetContextPackageName();
+uint32_t GetContextProcessPid();
+uint32_t GetContextProcessUid();
+void SetContextApkPath(const std::string& path);
+std::string GetContextApkPath();
+void SetContextNativeLibDir(const std::string& dir);
+std::string GetContextNativeLibDir();
 void SetContextProcessIdentity(uint32_t pid, uint32_t uid);
 bool ContextPermissionAllows(const std::string& permission, uint32_t pid,
                              uint32_t uid);
