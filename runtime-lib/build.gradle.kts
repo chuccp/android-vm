@@ -4,6 +4,17 @@ plugins {
 
 val guestJavaBootLibraries = configurations.create("guestJavaBootLibraries")
 
+// This APK is the guest boot class library. AGP's built-in Kotlin support
+// adds kotlin-stdlib to Android runtime classpaths automatically, but the
+// runtime itself contains no Kotlin code. Shipping host Kotlin classes would
+// shadow the target APK's own (often obfuscated) Kotlin stdlib classes in the
+// VM class table, producing NoSuchMethodError for app-local overloads.
+configurations.configureEach {
+    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
+    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk7")
+    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk8")
+}
+
 android {
     namespace = "com.dexvm.guest.base"
     compileSdk = 35
@@ -31,6 +42,12 @@ val guestJavaCoreRoot = guestJavaRoot.resolve("java")
 val guestJavaExtendedRoot = guestJavaRoot.resolve("javax")
 val guestJavaJdkRoot = guestJavaRoot.resolve("jdk")
 val guestJavaSunRoot = guestJavaRoot.resolve("sun")
+// org.json is part of the Android framework (and AGP's compile system image
+// already contains it in java.base), but it is not part of the guest VM boot
+// library unless we compile and package it ourselves. Compile it with the
+// guest core to avoid a duplicate-package conflict in the normal Android
+// JavaCompile task.
+val guestJavaOrgRoot = guestJavaRoot.resolve("org")
 val guestJavaCoreClasses = layout.buildDirectory.dir("guest-java-core-classes")
 val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
     source(fileTree(guestJavaRoot) {
@@ -38,6 +55,7 @@ val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
         include("javax/**")
         include("jdk/**")
         include("sun/**")
+        include("org/**")
     })
     classpath = guestJavaBootLibraries
     destinationDirectory.set(guestJavaCoreClasses)
@@ -85,16 +103,18 @@ afterEvaluate {
         // Keep java/** out of AGP's normal pass; compileGuestJavaCore owns it.
         if (name != "compileGuestJavaCore") {
             val coreRoot = guestJavaCoreRoot.toPath()
-            val extendedRoot = guestJavaExtendedRoot.toPath()
-            val jdkRoot = guestJavaJdkRoot.toPath()
-            val sunRoot = guestJavaSunRoot.toPath()
-            setSource(source.filter {
-                val path = it.toPath()
-                !path.startsWith(coreRoot)
-                        && !path.startsWith(extendedRoot)
-                        && !path.startsWith(jdkRoot)
-                        && !path.startsWith(sunRoot)
-            })
+        val extendedRoot = guestJavaExtendedRoot.toPath()
+        val jdkRoot = guestJavaJdkRoot.toPath()
+        val sunRoot = guestJavaSunRoot.toPath()
+        val orgRoot = guestJavaOrgRoot.toPath()
+        setSource(source.filter {
+            val path = it.toPath()
+            !path.startsWith(coreRoot)
+                    && !path.startsWith(extendedRoot)
+                    && !path.startsWith(jdkRoot)
+                    && !path.startsWith(sunRoot)
+                    && !path.startsWith(orgRoot)
+        })
         }
     }
 }

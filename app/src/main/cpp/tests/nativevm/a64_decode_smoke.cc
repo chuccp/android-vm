@@ -1495,6 +1495,138 @@ int main() {
     }
     pass &= Check(native_x28_ok,
                   "JIT falls back for real Guest x28 operands");
+
+    cpu.context().fpcr = 0;
+    cpu.context().fpsr = 0;
+    const uint64_t scalar_fp_move_bits = 0x4008000000000000ULL;
+    const float scalar_fp_single = 2.5f;
+    const uint64_t scalar_fp_compare_bits = 0xBFF0000000000000ULL;
+    std::memcpy(cpu.context().vector[1], &scalar_fp_move_bits,
+                sizeof(scalar_fp_move_bits));
+    std::memset(cpu.context().vector[3], 0, 16);
+    std::memcpy(cpu.context().vector[3], &scalar_fp_single,
+                sizeof(scalar_fp_single));
+    std::memcpy(cpu.context().vector[4], &scalar_fp_compare_bits,
+                sizeof(scalar_fp_compare_bits));
+    pass &= Check(WriteProgram(&memory, extra_code + 0x240,
+                               {
+                                   0x1E604020u,  // fmov d0, d1
+                                   0x1E22C062u,  // fcvt d2, s3
+                                   0x1E602088u,  // fcmp d4, #0.0
+                                   0x1E620025u,  // scvtf d5, w1
+                                   0xD65F03C0u,
+                               }),
+                  "native scalar FP coverage fixture written");
+    const uint64_t scalar_fp_boundaries_before = A64JitBoundaryCount();
+    const uint64_t scalar_fp_instructions_before = A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_scalar_fp =
+        cpu.Call(extra_code + 0x240, {0, 42});
+    SetA64JitEnabled(false);
+    uint64_t scalar_fp_d0 = 0;
+    uint64_t scalar_fp_d2 = 0;
+    uint64_t scalar_fp_d5 = 0;
+    std::memcpy(&scalar_fp_d0, cpu.context().vector[0], sizeof(scalar_fp_d0));
+    std::memcpy(&scalar_fp_d2, cpu.context().vector[2], sizeof(scalar_fp_d2));
+    std::memcpy(&scalar_fp_d5, cpu.context().vector[5], sizeof(scalar_fp_d5));
+    const uint64_t expected_converted = 0x4004000000000000ULL;
+    const uint64_t expected_integer = 0x4045000000000000ULL;
+    pass &= Check(native_scalar_fp.ok &&
+                      scalar_fp_d0 == scalar_fp_move_bits &&
+                      scalar_fp_d2 == expected_converted &&
+                      scalar_fp_d5 == expected_integer &&
+                      (cpu.context().nzcv & 0xFu) == 0x8u &&
+                      A64JitBoundaryCount() == scalar_fp_boundaries_before &&
+                      A64JitInstructionCount() -
+                              scalar_fp_instructions_before ==
+                          5,
+                  "JIT executes scalar FP moves/conversions/compares natively");
+
+    cpu.context().fpcr = 0;
+    const uint64_t fadd_left_bits = 0x3FF8000000000000ULL;
+    const uint64_t fadd_right_bits = 0x4002000000000000ULL;
+    std::memcpy(cpu.context().vector[1], &fadd_left_bits,
+                sizeof(fadd_left_bits));
+    std::memcpy(cpu.context().vector[2], &fadd_right_bits,
+                sizeof(fadd_right_bits));
+    std::memset(cpu.context().vector[0], 0, 16);
+    pass &= Check(WriteProgram(&memory, extra_code + 0x200,
+                               {
+                                   0x1E622820u,  // fadd d0, d1, d2
+                                   0xD65F03C0u,
+                               }),
+                  "native scalar FADD fixture written");
+    const uint64_t fadd_boundaries_before = A64JitBoundaryCount();
+    const uint64_t fadd_instructions_before = A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_fadd =
+        cpu.Call(extra_code + 0x200, {});
+    SetA64JitEnabled(false);
+    uint64_t fadd_result_bits = 0;
+    std::memcpy(&fadd_result_bits, cpu.context().vector[0],
+                sizeof(fadd_result_bits));
+    pass &= Check(native_fadd.ok &&
+                      fadd_result_bits == 0x400E000000000000ULL &&
+                      A64JitBoundaryCount() == fadd_boundaries_before &&
+                      A64JitInstructionCount() -
+                              fadd_instructions_before ==
+                          2,
+                  "JIT executes scalar FADD natively");
+
+    uint8_t fadd_trap_untouched[16];
+    std::memset(fadd_trap_untouched, 0x5A, sizeof(fadd_trap_untouched));
+    const uint64_t positive_infinity_bits = 0x7FF0000000000000ULL;
+    const uint64_t negative_infinity_bits = 0xFFF0000000000000ULL;
+    std::memcpy(cpu.context().vector[0], fadd_trap_untouched,
+                sizeof(fadd_trap_untouched));
+    std::memcpy(cpu.context().vector[1], &positive_infinity_bits,
+                sizeof(positive_infinity_bits));
+    std::memcpy(cpu.context().vector[2], &negative_infinity_bits,
+                sizeof(negative_infinity_bits));
+    cpu.context().fpcr = 0x100;
+    cpu.context().fpsr = 0;
+    const uint64_t fadd_trap_boundaries_before = A64JitBoundaryCount();
+    const uint64_t fadd_trap_instructions_before = A64JitInstructionCount();
+    SetA64JitEnabled(true);
+    A64CallResult native_fadd_trap =
+        cpu.Call(extra_code + 0x200, {});
+    SetA64JitEnabled(false);
+    cpu.context().fpcr = 0;
+    const bool native_fadd_trap_ok =
+        !native_fadd_trap.ok &&
+        cpu.LastFault() == A64FaultKind::kFpe &&
+        (cpu.context().fpsr & 0x1u) != 0 &&
+        std::memcmp(cpu.context().vector[0], fadd_trap_untouched,
+                    sizeof(fadd_trap_untouched)) == 0 &&
+        (A64JitBoundaryCount() - fadd_trap_boundaries_before) >= 1 &&
+        A64JitInstructionCount() == fadd_trap_instructions_before;
+    pass &= Check(native_fadd_trap_ok,
+                  "JIT falls back for scalar FP when traps are enabled");
+    cpu.context().fpsr = 0;
+
+    pass &= Check(WriteProgram(&memory, extra_code + 0x280,
+                               {
+                                   0xB9400020u,  // ldr w0, [x1]
+                                   0xD65F03C0u,
+                               }),
+                  "native host-FPCR fault fixture written");
+    uint64_t original_host_fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(original_host_fpcr));
+    asm volatile("msr fpcr, %0" : : "r"(uint64_t{0}));
+    cpu.context().fpcr = 0x100;
+    cpu.context().fpsr = 0;
+    SetA64JitEnabled(true);
+    A64CallResult host_fpcr_fault =
+        cpu.Call(extra_code + 0x280, {0, 0});
+    SetA64JitEnabled(false);
+    uint64_t host_fpcr_after_fault = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(host_fpcr_after_fault));
+    asm volatile("msr fpcr, %0" : : "r"(original_host_fpcr));
+    cpu.context().fpcr = 0;
+    cpu.context().fpsr = 0;
+    pass &= Check(!host_fpcr_fault.ok && host_fpcr_after_fault == 0 &&
+                      cpu.LastFault() == A64FaultKind::kSegv,
+                  "JIT faults restore the host FPCR");
   }
 #endif
 

@@ -97,7 +97,7 @@ class GuestThread {
  public:
   GuestThread(const GuestThread&) = delete;
   GuestThread& operator=(const GuestThread&) = delete;
-  ~GuestThread() = default;
+  ~GuestThread();
 
   uint32_t tid() const { return tid_; }
   bool is_main() const { return main_; }
@@ -146,6 +146,11 @@ class GuestThread {
   bool should_cancel_at_point() const {
     return cancellation_enabled() && cancellation_requested();
   }
+  // Wake a guest thread blocked in select/poll when Shutdown() requests
+  // cancellation. The descriptor is internal and must not be exposed to guest
+  // fd sets.
+  int cancellation_wake_fd() const { return cancellation_wake_read_fd_; }
+  void NotifyCancellation();
 
  private:
   friend class GuestThreadManager;
@@ -174,6 +179,8 @@ class GuestThread {
   std::atomic<bool> cancellation_requested_{false};
   std::atomic<bool> cancellation_enabled_{true};
   std::atomic<bool> asynchronous_cancellation_{false};
+  int cancellation_wake_read_fd_ = -1;
+  int cancellation_wake_write_fd_ = -1;
   std::atomic<uint64_t> java_thread_peer_{0};
   std::atomic<uint64_t> jni_env_{0};
   std::atomic<bool> jni_attached_{false};
@@ -353,6 +360,7 @@ class GuestThreadManager {
   }
   void SetBoundaryCheck(A64Cpu::BoundaryCheck check);
   void SetFaultHandler(A64Cpu::FaultHandler handler);
+  void StopAll() { Shutdown(); }
 
  private:
   GuestThread* CreateThread(bool main, const GuestThreadAttributes& attributes,

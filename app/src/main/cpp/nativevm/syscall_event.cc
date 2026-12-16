@@ -11,6 +11,10 @@ GuestSyscallResult GuestSyscallDispatcher::Poll(uint64_t fds, uint64_t count,
                         !address_space_.IsReadable(fds, count * 8))) {
     return GuestSyscallResult::Error(EFAULT);
   }
+  GuestThread *current_thread = threads_.Current();
+  if (current_thread != nullptr && current_thread->should_cancel_at_point()) {
+    return GuestSyscallResult::Error(EINTR);
+  }
   std::vector<pollfd> host_fds(static_cast<size_t>(count));
   std::vector<uint16_t> guest_events(static_cast<size_t>(count), 0);
   std::vector<bool> virtual_fds(static_cast<size_t>(count), false);
@@ -50,6 +54,14 @@ GuestSyscallResult GuestSyscallDispatcher::Poll(uint64_t fds, uint64_t count,
     }
     host_fds[static_cast<size_t>(index)] = entry;
   }
+  const int cancellation_fd =
+      current_thread != nullptr ? current_thread->cancellation_wake_fd() : -1;
+  if (cancellation_fd >= 0) {
+    pollfd wake{};
+    wake.fd = cancellation_fd;
+    wake.events = POLLIN;
+    host_fds.push_back(wake);
+  }
   int effective_timeout = timeout;
   const auto now = std::chrono::steady_clock::now();
   for (const auto &timer : timer_states) {
@@ -65,6 +77,10 @@ GuestSyscallResult GuestSyscallDispatcher::Poll(uint64_t fds, uint64_t count,
                             static_cast<nfds_t>(host_fds.size()),
                             effective_timeout);
   if (result < 0) return GuestSyscallResult::Error(errno);
+  if (cancellation_fd >= 0 &&
+      (host_fds.back().revents & POLLIN) != 0) {
+    return GuestSyscallResult::Error(EINTR);
+  }
   int ready_count = 0;
   for (uint64_t index = 0; index < count; ++index) {
     uint16_t revents = host_fds[static_cast<size_t>(index)].revents;
@@ -130,6 +146,10 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
   constexpr size_t kGuestFdSetBytes = 128;
   if (nfds > FD_SETSIZE) return GuestSyscallResult::Error(EINVAL);
   if (sigmask != 0) return GuestSyscallResult::Error(ENOTSUP);
+  GuestThread *current_thread = threads_.Current();
+  if (current_thread != nullptr && current_thread->should_cancel_at_point()) {
+    return GuestSyscallResult::Error(EINTR);
+  }
   if ((read_set != 0 &&
        !address_space_.IsWritable(read_set, kGuestFdSetBytes)) ||
       (write_set != 0 &&
@@ -194,6 +214,12 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
       }
     }
   }
+  const int cancellation_fd =
+      current_thread != nullptr ? current_thread->cancellation_wake_fd() : -1;
+  if (cancellation_fd >= 0 && cancellation_fd < FD_SETSIZE) {
+    FD_SET(cancellation_fd, &host_read);
+    maximum_host_fd = std::max(maximum_host_fd, cancellation_fd);
+  }
   const int select_nfds = maximum_host_fd + 1;
   timeval host_timeout{};
   timeval *host_timeout_ptr = nullptr;
@@ -244,15 +270,23 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
   }
   const int result =
       timeout_is_timespec
-          ? ::pselect(select_nfds, read_set ? &host_read : nullptr,
+          ? ::pselect(select_nfds,
+                      (read_set != 0 || cancellation_fd >= 0) ? &host_read
+                                                              : nullptr,
                       write_set ? &host_write : nullptr,
                       except_set ? &host_except : nullptr,
                       host_timeout_ts_ptr,
                       nullptr)
-          : ::select(select_nfds, read_set ? &host_read : nullptr,
+          : ::select(select_nfds,
+                     (read_set != 0 || cancellation_fd >= 0) ? &host_read
+                                                             : nullptr,
                      write_set ? &host_write : nullptr,
                      except_set ? &host_except : nullptr, host_timeout_ptr);
   if (result < 0) return GuestSyscallResult::Error(errno);
+  if (result > 0 && cancellation_fd >= 0 && cancellation_fd < FD_SETSIZE &&
+      FD_ISSET(cancellation_fd, &host_read)) {
+    return GuestSyscallResult::Error(EINTR);
+  }
   std::vector<uint8_t> ready_read(kGuestFdSetBytes, 0);
   std::vector<uint8_t> ready_write(kGuestFdSetBytes, 0);
   std::vector<uint8_t> ready_except(kGuestFdSetBytes, 0);

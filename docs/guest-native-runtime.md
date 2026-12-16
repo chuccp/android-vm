@@ -83,10 +83,13 @@ System.loadLibrary / dlopen
 - 解码块缓存；aarch64 宿主上有原生 JIT，其他宿主使用解释执行/块缓存路径。
 - 原生 JIT 覆盖扩展整数 NEON（TBL/TBX、全宽度 UZP/ZIP/TRN、XTN/XTN2、
   比较与归约族）、SIMD/FP load/store（含单寄存器、成对与 LD1/LD2 结构访问）、
-  BFM/EXTR/寄存器移位，以及白名单内的标量/向量 FP 运算（FPCR trap 时回退
-  解释器）；AES/PMULL/SHA-1/2/512/SHA-3 在宿主暴露对应特性时原生执行。
+  BFM/EXTR/寄存器移位、标量 FP（FP-to-GPR 转换保留解释器语义）及白名单内的
+  向量 FP（FPCR trap 时回退解释器）；AES/PMULL/SHA-1/2/512/SHA-3 在宿主暴露
+  对应特性时原生执行。
 - JIT 保留 x28 作为帧指针；只有实际以 x28 作为 GPR 操作数的指令才回退，
   立即数或向量字段的原始位值等于 28 时不再误判。
+- JIT 故障路径显式保存并恢复宿主 FPCR/FPSR，`siglongjmp` 不会把 Guest FP
+  陷阱位留在宿主线程。
 - 设备 probe 覆盖：FP、atomic、SIMD、crypto、JNI graphics、pthread、math、
   format、libc、system、environment、block cache 和 native JIT。
 
@@ -133,6 +136,15 @@ SHA-3，缺失特性的宿主回退到解释器。JIT 当前并不是全 ISA 代
   会话和虚拟进程文件；与 `Thread`/GuestTask/Carrier 调度器协同。
 - JNI 的 `AttachCurrentThread`/`DetachCurrentThread`/`GetEnv` 与 Guest 线程
   身份绑定。
+- Guest Java 线程调用 guest native 时统一经过 `NativeRuntime::CallInternal`：
+  当前已在某个 `GuestThread` 内则走该线程 CPU 的 `CallNested`，否则回落到
+  共享 `main_thread_` 的顶层调用；该顶层路径用递归互斥量串行化，避免 Apm
+  这类并发 native 调用互相破坏 SP/TLS/上下文。真正的 per-Java-thread native
+  栈/TLS 仍未实现（见 3.5）。
+- `NativeRuntime` 析构先 `GuestThreadManager::StopAll()` 再释放线程管理器；
+  每个 `GuestThread` 携带 cancellable wake pipe，`Shutdown()` 取消等待在
+  `select`/`pselect`/`poll` 的 guest native 线程，避免进程/会话释放与阻塞
+  syscall 互相卡死。
 
 ### 2.6 JNI
 
@@ -189,12 +201,21 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
   stdio 互操作；`guest_libc_vfs_smoke` 覆盖 qsort/bsearch/stdio/getcwd/socket/
   perror/getaddrinfo/time 路径；`a64_decode_smoke`/`a64_extended_smoke` 验证宿主
   支持时 AES/PMULL/SHA-1/2/512/SHA-3、扩展整数 NEON、SIMD load/store 与
-  LD1/LD2 结构访问、BFM/EXTR/寄存器移位的 JIT 原生执行、x28 真/假操作数分类
-  与差分语义），四套 JNI 主机
-  测试通过；
+  LD1/LD2 结构访问、BFM/EXTR/寄存器移位的 JIT 原生执行、x28 真/假操作数分类、
+  标量 FP 原生执行/FPCR 陷阱回退、JIT 故障后的宿主 FPCR 恢复与差分语义），
+  四套 JNI 主机测试通过；
   `:runtime-lib:assembleDebug`、`:app:assembleDebug` 在默认 OFF 与
   `-PdexvmAllowHostAbiGuest=true` 两种配置下通过，
   `:target-app:assembleDebug` 通过，arm64 设备 ABI 审计通过。
+- 2026-12-16 arm64 API 35 模拟器实跑知乎 11.14.0：修复 guest Java 线程并发
+  guest native 调用和会话收尾阻塞后，结构化设备考卷已通过
+  `frameworkState`、`application.create`、`application.attachBaseContext`
+  （约 157 s）以及 provider[0]–provider[5] 的 create/attachInfo/onCreate，
+  当前停在 `provider[6].attachInfo`：`androidx.core.content.FileProvider`
+  报 `Missing android.support.FILE_PROVIDER_PATHS meta-data`；同时 host Kotlin
+  stdlib 已不再随 boot classpath 下发，`org.json`、`android.util.Pair`、
+  `android.preference.PreferenceManager` 补入 guest boot 库。本轮
+  `nativevm_tests.sh` 全套及四套 JNI 主机测试通过；剩余缺口见 3.6。
 - 目标 probe 的显式 JIT 缺口登记在
   [RuntimeA64Probe.java](../target-app/src/main/java/com/coke/target/RuntimeA64Probe.java)。
 
@@ -240,13 +261,15 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
 
 - JIT 当前覆盖 GPR、扩展整数 NEON（TBL/TBX、全宽度 permute、XTN/XTN2、
   比较与归约族）、SIMD/FP load/store（含单寄存器、成对与 LD1/LD2 结构访问）、
-  白名单标量/向量 FP（FPCR trap 时回退）、BFM/EXTR/寄存器移位、控制流、
-  PC 相对访问、状态寄存器、异常恢复和运行时边界；AES/PMULL/SHA-1/2/512/
-  SHA-3 在宿主暴露对应 HWCAP/Apple FEAT 时进入原生 JIT，否则回退。
+  标量 FP 及白名单向量 FP（FPCR trap 时回退；FP-to-GPR 转换保留解释器语义）、
+  BFM/EXTR/寄存器移位、控制流、PC 相对访问、状态寄存器、异常恢复和运行时
+  边界；AES/PMULL/SHA-1/2/512/SHA-3 在宿主暴露对应 HWCAP/Apple FEAT 时进入
+  原生 JIT，否则回退。
 - 仍缺：实际以 Guest x28 作为 GPR 操作数的指令会因保留寄存器冲突而回退（非
-  寄存器字段的 28 位误解已排除）、部分系统寄存器/FP 解码族、完整异常帧重建，
-  以及保留在共享运行时边界的原子/独占操作。解释器解码器也有显式 unsupported
-  出口（部分 MRS/MSR、SIMD load/store opc 等）。
+  寄存器字段的 28 位误解已排除）、FP-to-GPR 转换、部分系统寄存器/非白名单
+  向量 FP 解码族、完整异常帧重建，以及保留在共享运行时边界的原子/独占操作。
+  解释器解码器也有显式 unsupported 出口（部分 MRS/MSR、SIMD load/store opc
+  等）。
 - 需要以 target/真实 APK 的指令 census 建立“解释器覆盖 / JIT 覆盖 / 回退”
   三列矩阵，而不是只看总 mnemonic 数。
 
@@ -277,6 +300,10 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
 - 需要分别报告两条路径的覆盖率：`A64Cpu` Guest JNI 分发与 x86_64/宿主同 ABI
   后端。设备 probe 的覆盖要扩展到完整 JNI 槽位，而不是只看 JNI graphics/
   attach 等少数场景。
+- Guest Java 线程调用 guest native 仍共享 `main_thread_` 的 native context；
+  当前的递归互斥量只保证串行化、避免并发破坏 SP/TLS，尚未实现每 Java 线程
+  独立 native 栈/TLS/CPU context。依赖 native 线程身份的 Apm/packer 运行时
+  还需要这一面才能做到语义等价。
 
 ### 3.6 验证数据与文档维护
 
@@ -286,6 +313,24 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
   各自描述不同状态。
 - 新增 syscall、JNI 槽位、平台库或 A64 指令时，应同时更新本文件、对应测试
   和 ABI audit 预期值；JNI 槽位计数以 233 env/8 VM 为准。
+
+### 3.7 真实 APK 设备化运行缺口（知乎 11.14.0）
+
+- 在 arm64 API 35 AVD 上通过窗口模式实跑知乎 11.14.0：`frameworkState`、
+  `application.create` 通过；修复并发 guest native 调用与会话收尾后，
+  `application.attachBaseContext` 通过（约 157 s），随后 provider[0]–[5]
+  的 create/attachInfo/onCreate 通过，当前停在 `provider[6].attachInfo`：
+  `androidx.core.content.FileProvider` 抛
+  `Missing android.support.FILE_PROVIDER_PATHS meta-data`。这说明真实
+  APK 的 provider meta-data / 资源 XML 解析链仍有设备保真缺口。
+- 该次启动还暴露并修补了三类基础问题：guest Java 线程共享主 native context
+  造成的并发 SIGSEGV、`NativeRuntime` 析构与阻塞 syscall 线程互相卡死，以及
+  boot classpath 意外携带 host Kotlin stdlib 遮蔽 APK 自身（混淆）Kotlin
+  类的阴影；`org.json`、`android.util.Pair`、
+  `android.preference.PreferenceManager` 已补入 guest boot 库。
+- 已有静态需求报告仍给出 `android.*` 1253 个引用类中 979 个缺口、11522 个
+  引用成员中 9478 个缺口；真实 APK 的设备化运行要在这份需求面上继续逐项
+  补齐，当前第一阻塞点是 provider 资源/meta-data 语义，而非缺失少量类。
 
 ## 4. 建议后续顺序
 
@@ -297,3 +342,6 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
 4. 完成 A64 JIT 的剩余 ISA/异常帧覆盖。
 5. 如兼容目标包含 32 位 APK，再增加 32 位 Guest ELF 执行后端；当前支持矩阵
    明确不含 32 位。
+6. 真实 APK 设备化考卷当前停在 provider[6].attachInfo：先补 `FileProvider`
+   meta-data / 资源 XML 解析链，再消除 guest Java 线程共享 `main_thread_`
+   native context 的长期限制。

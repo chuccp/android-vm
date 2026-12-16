@@ -1724,7 +1724,7 @@ nativevm::NativeCallResult GuestNativeJniRuntime::CallNative(
     result.error = "nativevm: native method has no guest binding";
     return result;
   }
-  return runtime_->CallAddress(method->guest_native_pc, arguments);
+  return runtime_->CallInternal(method->guest_native_pc, arguments);
 }
 
 }  // namespace dexvm::jni

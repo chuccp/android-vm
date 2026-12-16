@@ -65,6 +65,8 @@ public:
                               const std::vector<uint64_t> &arguments);
   NativeCallResult CallAddress(uint64_t address,
                                const std::vector<uint64_t> &arguments);
+  NativeCallResult CallInternal(uint64_t address,
+                                const std::vector<uint64_t> &arguments);
   using GuestLibraryLoader =
       std::function<NativeLoadResult(const std::string &guest_path)>;
   void SetGuestLibraryLoader(GuestLibraryLoader loader) {
@@ -123,8 +125,6 @@ private:
   bool HandleGuestSyscall(A64Cpu &cpu, std::string *error);
   bool EnsureMainThread(std::string *error);
   bool InitializeGuestStdio(std::string *error);
-  NativeCallResult CallInternal(uint64_t address,
-                                const std::vector<uint64_t> &arguments);
   bool ResolveIfuncs(ElfImage &image, std::string *error);
   bool ResolveTlsdesc(ElfImage &image, std::string *error);
   uint64_t AllocateGuest(size_t size, size_t alignment, std::string *error);
@@ -154,6 +154,10 @@ private:
   GuestThread *main_thread_ = nullptr;
   std::map<std::string, uint64_t> external_symbols_;
   std::map<uint64_t, std::string> external_names_;
+  // Guest Java threads can invoke guest native methods concurrently. All
+  // top-level calls currently share main_thread_'s A64 context and stack, so
+  // serialize access until per-thread native contexts exist.
+  std::recursive_mutex native_call_mutex_;
   std::mutex environment_mutex_;
   std::map<std::string, std::string> environment_;
   std::map<std::string, uint64_t> environment_strings_;

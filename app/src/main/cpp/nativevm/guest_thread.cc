@@ -2,6 +2,7 @@
 
 #include "nativevm/thread_internal.h"
 
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -67,6 +68,31 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
             asynchronous_cancellation());
   });
   cpu_->SetSyscallHandler(std::move(syscall_handler));
+
+  int wake_pipe[2] = {-1, -1};
+  if (::pipe(wake_pipe) == 0) {
+    for (int fd : wake_pipe) {
+      const int flags = ::fcntl(fd, F_GETFL, 0);
+      if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+      ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    cancellation_wake_read_fd_ = wake_pipe[0];
+    cancellation_wake_write_fd_ = wake_pipe[1];
+  }
+}
+
+GuestThread::~GuestThread() {
+  if (cancellation_wake_read_fd_ >= 0) ::close(cancellation_wake_read_fd_);
+  if (cancellation_wake_write_fd_ >= 0) ::close(cancellation_wake_write_fd_);
+}
+
+void GuestThread::NotifyCancellation() {
+  if (cancellation_wake_write_fd_ < 0) return;
+  const char byte = 1;
+  ssize_t written = 0;
+  do {
+    written = ::write(cancellation_wake_write_fd_, &byte, sizeof(byte));
+  } while (written < 0 && errno == EINTR);
 }
 
 void SetGuestExecutionCancellationCheck(GuestExecutionCancellationCheck check) {
@@ -371,6 +397,7 @@ void GuestThreadManager::Shutdown() {
     thread->asynchronous_cancellation_.store(true, std::memory_order_release);
     thread->cancellation_requested_.store(true, std::memory_order_release);
     futex_table_.Cancel(thread);
+    thread->NotifyCancellation();
   }
   if (!active.empty())
     NotifyCancellationWaiters();

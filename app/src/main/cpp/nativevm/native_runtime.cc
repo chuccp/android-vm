@@ -685,6 +685,11 @@ NativeRuntime::~NativeRuntime() {
   // Workers capture signal/syscall seams owned by this runtime. Join them while
   // every dependency is still alive; reverse member destruction would otherwise
   // tear down those seams before the worker carriers stop.
+  // Keep the GuestThreadManager pointer valid while active guest threads are
+  // being cancelled; clearing the unique_ptr first makes concurrent
+  // ExternalCallContext::threads_ users dereference a null reference during
+  // shutdown.
+  if (threads_ != nullptr) threads_->StopAll();
   threads_.reset();
 }
 
@@ -1520,6 +1525,7 @@ NativeCallResult
 NativeRuntime::CallAddress(uint64_t address,
                            const std::vector<uint64_t> &arguments) {
   NativeCallResult result;
+  std::lock_guard<std::recursive_mutex> call_lock(native_call_mutex_);
   if (main_thread_ == nullptr) {
     result.error = "nativevm: main guest thread is not initialized";
     return result;

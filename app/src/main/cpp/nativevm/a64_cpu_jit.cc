@@ -498,18 +498,17 @@ bool IsNativeIntegerVectorInstruction(uint32_t instruction) {
          permute == 0x0E002800u || permute == 0x0E202800u;
 }
 
-bool IsNativeSafeScalarFpInstruction(uint32_t instruction) {
-  if ((instruction & 0xFFFFFC00u) == 0x9E670000u ||
-      (instruction & 0xFFFFFC00u) == 0x9E660000u ||
-      (instruction & 0xFFFFFC00u) == 0x1E270000u ||
-      (instruction & 0xFFFFFC00u) == 0x1E260000u ||
-      (instruction & 0xFF201FE0u) == 0x1E201000u ||
-      (instruction & 0xFF200C00u) == 0x1E200C00u) {
-    return true;
-  }
+bool IsNativeScalarFpToIntegerInstruction(uint32_t instruction) {
   if ((instruction & 0x5F200000u) != 0x1E200000u) return false;
-  const unsigned operation = (instruction >> 15) & 0x3Fu;
-  return operation == 1 || operation == 2;
+  const uint32_t conversion = instruction & 0x7F3E7C00u;
+  return conversion == 0x1E200000u || conversion == 0x1E240000u ||
+         conversion == 0x1E280000u || conversion == 0x1E300000u ||
+         conversion == 0x1E380000u;
+}
+
+bool IsNativeScalarFpInstruction(uint32_t instruction) {
+  return (instruction & 0x5F000000u) == 0x1E000000u &&
+         !IsNativeScalarFpToIntegerInstruction(instruction);
 }
 
 bool IsNativeSafeVectorFpInstruction(uint32_t instruction) {
@@ -668,9 +667,12 @@ bool IsNativeRuntimeBoundary(uint32_t instruction) {
   const bool literal_load =
       (instruction & 0x3B000000u) == 0x18000000u;
   const uint32_t vector_class = instruction & 0x0E000000u;
+  // Keep FP-to-GPR conversions on the shared interpreter path so FPSR flag
+  // and saturation semantics stay consistent with that model.
+  if (IsNativeScalarFpToIntegerInstruction(instruction)) return true;
   if (!literal_load && !IsNativeIntegerVectorInstruction(instruction) &&
       !IsNativeSafeVectorFpInstruction(instruction) &&
-      !IsNativeSafeScalarFpInstruction(instruction) &&
+      !IsNativeScalarFpInstruction(instruction) &&
       !IsNativeCryptoInstruction(instruction) &&
       (instruction & 0x80000000u) == 0 &&
       vector_class == 0x0E000000u) {
@@ -697,10 +699,6 @@ bool IsNativeRuntimeBoundary(uint32_t instruction) {
       (instruction & 0x3B200C00u) == 0x38200000u) {
     return true;
   }
-  if ((instruction & 0x5F000000u) == 0x1E000000u &&
-      !IsNativeSafeScalarFpInstruction(instruction)) {
-    return true;
-  }
   if (instruction == 0xD50B7420u ||
       (instruction & 0xFFFFFFE0u) == 0xD50B7520u ||
       instruction == 0xD508751Fu || instruction == 0xD508711Fu) {
@@ -715,10 +713,6 @@ bool IsNativeNoOpInstruction(uint32_t instruction) {
          instruction == 0xD5033F9Fu || instruction == 0xD5033FBFu ||
          instruction == 0xD5033FDFu ||
          (instruction & 0xFFFFFFE0u) == 0xD50B7B20u;
-}
-
-bool IsNativeScalarFpInstruction(uint32_t instruction) {
-  return (instruction & 0x5F000000u) == 0x1E000000u;
 }
 
 bool IsNativeTerminator(uint32_t instruction) {
@@ -1436,7 +1430,8 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   if ((context_.fpcr & 0x1F00u) != 0) {
     for (const NativeInstructionLocation& location :
          found->second.instructions) {
-      if (IsNativeTrappingVectorFpInstruction(location.instruction)) {
+      if (IsNativeTrappingVectorFpInstruction(location.instruction) ||
+          IsNativeScalarFpInstruction(location.instruction)) {
         A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
         return BlockRunResult::kRuntimeBoundary;
       }
@@ -1455,11 +1450,23 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   fault_scope.instruction_count = found->second.instructions.size();
   fault_scope.block_pc = guest_pc;
   current_jit_fault_scope = &fault_scope;
+  // The generated epilogue restores the host FPCR/FPSR on normal returns, but
+  // a JIT fault unwinds with siglongjmp and bypasses that epilogue. Save and
+  // restore them here so a fault cannot leave Guest FP control state armed on
+  // the host thread.
+  uint64_t host_fpcr = 0;
+  uint64_t host_fpsr = 0;
+  asm volatile("mrs %0, fpcr" : "=r"(host_fpcr) : : "memory");
+  asm volatile("mrs %0, fpsr" : "=r"(host_fpsr) : : "memory");
   const int recovered = sigsetjmp(fault_scope.jump, 1);
   if (recovered == 0) {
     entry(&context_);
     current_jit_fault_scope = fault_scope.previous;
+    asm volatile("msr fpcr, %0" : : "r"(host_fpcr) : "memory");
+    asm volatile("msr fpsr, %0" : : "r"(host_fpsr) : "memory");
   } else {
+    asm volatile("msr fpcr, %0" : : "r"(host_fpcr) : "memory");
+    asm volatile("msr fpsr, %0" : : "r"(host_fpsr) : "memory");
     current_jit_fault_scope = fault_scope.previous;
     fault_kind_ = fault_scope.fault_kind;
     fault_address_ = fault_scope.fault_address;
