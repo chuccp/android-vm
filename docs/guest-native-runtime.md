@@ -331,6 +331,10 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
 - 已有静态需求报告仍给出 `android.*` 1253 个引用类中 979 个缺口、11522 个
   引用成员中 9478 个缺口；真实 APK 的设备化运行要在这份需求面上继续逐项
   补齐，当前第一阻塞点是 provider 资源/meta-data 语义，而非缺失少量类。
+- 线程模型决策（2026-12-16）：不再在协程调度上补 per-Java-thread native
+  context，改为移除 guest Java 协程调度、采用 OS 线程模型；当前未关闭的
+  运行/兼容性缺口也一并记录在
+  [Guest 运行时实施文档](guest-runtime-implementation.md)。
 
 ## 4. 建议后续顺序
 
@@ -344,4 +348,4 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
    明确不含 32 位。
 6. 真实 APK 设备化考卷当前停在 provider[6].attachInfo：先补 `FileProvider`
    meta-data / 资源 XML 解析链，再消除 guest Java 线程共享 `main_thread_`
-   native context 的长期限制。
+   native context 的长期限制（线程模型已决定改为 OS 线程，见上述设计稿）。

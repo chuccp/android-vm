@@ -269,6 +269,33 @@ std::vector<GuestThread *> GuestThreadManager::SnapshotThreads() {
   return threads;
 }
 
+void GuestThreadManager::SetCurrentThread(GuestThread *thread) {
+  g_current_thread = thread;
+}
+
+bool GuestThreadManager::FinishHostThread(GuestThread *thread,
+                                          std::string *error) {
+  if (thread == nullptr) return true;
+  bool ok = true;
+  if (thread->state() != GuestThreadState::kTerminated) {
+    // 走 pthread cleanup handlers（guest 库可能注册了 TLS/锁清理）。
+    ok = RunCleanupHandlers(thread, thread->cpu(), error);
+  }
+  ReleaseThreadResources(thread);
+  thread->SetState(GuestThreadState::kTerminated);
+  thread->SetJniAttached(false);
+  if (g_current_thread == thread) g_current_thread = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = threads_.find(thread->tid());
+    if (it != threads_.end() && it->second.get() == thread) {
+      thread->completed_ = true;
+      threads_.erase(it);
+    }
+  }
+  return ok;
+}
+
 GuestThread *GuestThreadManager::Current() { return g_current_thread; }
 const GuestThread *GuestThreadManager::Current() const {
   return g_current_thread;

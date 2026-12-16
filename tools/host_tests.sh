@@ -39,9 +39,7 @@ echo "==== jni tests ===="
 echo "==== runtime primitives tests ===="
 bash "$ROOT/tools/runtime_primitives_tests.sh"
 
-# 6. 协程冒烟
-echo "==== coroutine tests ===="
-"$ROOT/tools/coroutine_tests.sh"
+# 6. OS 线程运行时冒烟（原协程调度器已删除，线程模型由 thread_wait_smoke 等覆盖）
 
 # 7. ClassLoader/DexFile（M2）
 echo "==== classloader tests ===="

@@ -3,6 +3,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -14,6 +15,7 @@ namespace {
 
 std::mutex g_exec_mu;
 std::unordered_map<void*, std::unique_ptr<ExecutionContext>> g_contexts;
+std::unordered_set<ExecutionContext*> g_extra;
 thread_local ExecutionContext* g_current_ctx = nullptr;
 
 }  // namespace
@@ -26,15 +28,27 @@ ExecutionContext* InstallExecutionContext(ExecutionContext* ctx) {
   return prev;
 }
 
-ExecutionContext* AcquireExecutionContext(void* task) {
-  if (task == nullptr) return nullptr;
+void RegisterExecutionContext(ExecutionContext* ctx) {
+  if (ctx == nullptr) return;
   std::lock_guard<std::mutex> lock(g_exec_mu);
-  auto it = g_contexts.find(task);
+  g_extra.insert(ctx);
+}
+
+void UnregisterExecutionContext(ExecutionContext* ctx) {
+  if (ctx == nullptr) return;
+  std::lock_guard<std::mutex> lock(g_exec_mu);
+  g_extra.erase(ctx);
+}
+
+ExecutionContext* AcquireExecutionContext(void* owner) {
+  if (owner == nullptr) return nullptr;
+  std::lock_guard<std::mutex> lock(g_exec_mu);
+  auto it = g_contexts.find(owner);
   if (it != g_contexts.end()) return it->second.get();
   auto ctx = std::make_unique<ExecutionContext>();
-  ctx->task = task;
+  ctx->owner = owner;
   ExecutionContext* raw = ctx.get();
-  g_contexts.emplace(task, std::move(ctx));
+  g_contexts.emplace(owner, std::move(ctx));
   return raw;
 }
 
@@ -42,43 +56,41 @@ void ForEachExecutionContext(void (*fn)(ExecutionContext*, void*), void* arg) {
   std::vector<ExecutionContext*> snapshot;
   {
     std::lock_guard<std::mutex> lock(g_exec_mu);
-    snapshot.reserve(g_contexts.size());
+    snapshot.reserve(g_contexts.size() + g_extra.size());
     for (auto& entry : g_contexts) snapshot.push_back(entry.second.get());
+    for (ExecutionContext* ctx : g_extra) snapshot.push_back(ctx);
   }
-  // 锁外回调：回调里再注册/注销不得自锁
   for (ExecutionContext* ctx : snapshot) fn(ctx, arg);
 }
 
-void ReleaseExecutionContext(void* task) {
-  if (task == nullptr) return;
+void ReleaseExecutionContext(void* owner) {
+  if (owner == nullptr) return;
   ExecutionContext* dropped = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_exec_mu);
-    auto it = g_contexts.find(task);
+    auto it = g_contexts.find(owner);
     if (it == g_contexts.end()) return;
     dropped = it->second.get();
     g_contexts.erase(it);
   }
-  // 仍在某个 Carrier 上安装着（运行中注销）时必须先卸下，否则该 Carrier
-  // 后续的槽访问会指向已释放存储。
   if (g_current_ctx == dropped) g_current_ctx = nullptr;
 }
 
 size_t LiveExecutionContextCount() {
   std::lock_guard<std::mutex> lock(g_exec_mu);
-  return g_contexts.size();
+  return g_contexts.size() + g_extra.size();
 }
 
 void ResetExecutionContexts() {
   {
     std::lock_guard<std::mutex> lock(g_exec_mu);
     g_contexts.clear();
+    g_extra.clear();
   }
   g_current_ctx = nullptr;
 }
 
-// ---- 任务私有槽代理（interpreter.h §7.1/§7.2）----
-// 有任务上下文时读写落到该任务的槽；宿主线程（无 GuestTask）落到槽自带后备存储。
+// ---- 线程私有槽代理（interpreter.h）----
 ObjHeader*& ExceptionSlot::Ref() const {
   ExecutionContext* ctx = CurrentExecutionContext();
   return ctx != nullptr ? ctx->pending_exception : fallback_;

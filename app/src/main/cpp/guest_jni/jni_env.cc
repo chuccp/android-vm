@@ -17,6 +17,7 @@
 #include "core/exception.h"
 #include "core/interpreter.h"
 #include "core/lib_object_factory.h"
+#include "core/thread_runtime.h"
 #include "native_binding/native_manager.h"
 #include "guest_jni/reflection.h"
 
@@ -25,6 +26,12 @@
 #endif
 
 namespace dexvm::jni {
+
+namespace {
+thread_local JNIEnvExt* g_thread_env = nullptr;
+thread_local void* g_native_attach_ctx = nullptr;
+std::atomic<dexvm::runtime::VMState*> g_session_state{nullptr};
+}  // namespace
 
 namespace {
 
@@ -2221,18 +2228,46 @@ jint JniDestroyJavaVM(JavaVM*) { return JNI_OK; }
 
 jint JniAttachCurrentThread(JavaVM* vm, JNIEnv** p_env, void*) {
   JavaVMExt* v = static_cast<JavaVMExt*>(vm);
-  if (v->attached.empty()) return JNI_ERR;  // M1：不隐式造 Env（M2：GuestTask peer）
-  if (p_env != nullptr) *p_env = v->attached.front();
+  if (v == nullptr) return JNI_ERR;
+  JNIEnvExt* existing = CurrentThreadJNIEnv();
+  if (existing == nullptr) {
+    VMState* state = g_session_state.load(std::memory_order_acquire);
+    void* ctx = runtime::GuestThreadAttachCurrentLazy(state);
+    if (ctx != nullptr) g_native_attach_ctx = ctx;
+    existing = CurrentThreadJNIEnv();
+  }
+  if (existing == nullptr) return JNI_ERR;
+  if (p_env != nullptr) *p_env = existing;
   return JNI_OK;
 }
 
-jint JniDetachCurrentThread(JavaVM*) { return JNI_OK; }  // M2：ThreadList 注销
+jint JniDetachCurrentThread(JavaVM* vm) {
+  (void)vm;
+  if (void* ctx = g_native_attach_ctx) {
+    g_native_attach_ctx = nullptr;
+    runtime::GuestThreadDetachCurrentLazy(ctx);
+    return JNI_OK;
+  }
+  JNIEnvExt* env = CurrentThreadJNIEnv();
+  if (env != nullptr && env->vm != nullptr) {
+    if (env->heap_owned) {
+      env->vm->Detach(env);
+      if (g_thread_env == env) g_thread_env = nullptr;
+      delete env;
+    } else {
+      if (g_thread_env == env) g_thread_env = nullptr;
+    }
+  }
+  return JNI_OK;
+}
 
 jint JniGetEnv(JavaVM* vm, void** p_env, jint version) {
   JavaVMExt* v = static_cast<JavaVMExt*>(vm);
+  if (v == nullptr) return JNI_ERR;
   if (version > JNI_VERSION_1_8) return JNI_EVERSION;
-  if (v->attached.empty()) return JNI_EDETACHED;
-  if (p_env != nullptr) *p_env = v->attached.front();
+  JNIEnvExt* env = CurrentThreadJNIEnv();
+  if (env == nullptr || env->vm != v) return JNI_EDETACHED;
+  if (p_env != nullptr) *p_env = env;
   return JNI_OK;
 }
 
@@ -2503,10 +2538,12 @@ void JNIEnvExt::Warn(const std::string& msg) {
 
 void JavaVMExt::Attach(JNIEnvExt* env) {
   env->vm = this;
+  std::lock_guard<std::mutex> lock(attached_mu);
   attached.push_back(env);
 }
 
 void JavaVMExt::Detach(JNIEnvExt* env) {
+  std::lock_guard<std::mutex> lock(attached_mu);
   for (auto it = attached.begin(); it != attached.end(); ++it) {
     if (*it == env) {
       attached.erase(it);
@@ -2518,18 +2555,109 @@ void JavaVMExt::Detach(JNIEnvExt* env) {
 void InitJavaVMExt(JavaVMExt* vm) { vm->functions = &kVmTable; }
 
 namespace {
-// 会话 Env（guest task 结束钩子回收其 per-task local 表用）。多 Carrier 下任务
-// 可能在任意 Carrier 线程上结束，故不能再 thread_local。
 std::atomic<JNIEnvExt*> g_session_env{nullptr};
+}  // namespace
+
+JNIEnvExt* CurrentThreadJNIEnv() { return g_thread_env; }
+
+JNIEnvExt* CurrentJNIEnv() {
+  if (g_thread_env != nullptr) return g_thread_env;
+  return g_session_env.load(std::memory_order_acquire);
+}
+
+namespace {
+std::atomic<NativeManager*> g_active_natives{nullptr};
+
+JNIEnvExt* EnsureThreadEnvForCurrent(bool is_main) {
+  JNIEnvExt* env = g_thread_env;
+  if (env != nullptr) return env;
+  JavaVMExt* vm = nullptr;
+  VMState* state = g_session_state.load(std::memory_order_acquire);
+  if (is_main) {
+    env = g_session_env.load(std::memory_order_acquire);
+    if (env != nullptr) {
+      vm = env->vm;
+    }
+  }
+  if (env == nullptr) {
+    // 从会话 env 取 vm（无会话 env 时无法建立派发上下文）。
+    JNIEnvExt* session = g_session_env.load(std::memory_order_acquire);
+    vm = session != nullptr ? session->vm : nullptr;
+    if (vm == nullptr) return nullptr;
+    env = new JNIEnvExt();
+    env->functions = &kJniTable;
+    env->vmstate = state;
+    env->heap_owned = true;
+    vm->Attach(env);  // 同时写 env->vm
+  }
+  g_thread_env = env;
+  return env;
+}
+void* JniLifecycleEnter(uint32_t /*java_tid*/, uint64_t java_peer,
+                        const char* name, bool is_main, void* state_v,
+                        bool* ok) {
+  (void)state_v;
+  JNIEnvExt* env = EnsureThreadEnvForCurrent(is_main);
+  if (env == nullptr) {
+    if (ok != nullptr) *ok = false;
+    return nullptr;
+  }
+  NativeManager* natives = g_active_natives.load(std::memory_order_acquire);
+  if (natives != nullptr && natives->NativeRuntimeActive()) {
+    std::string error;
+    if (!natives->AttachJavaThread(java_peer, is_main,
+                                   name != nullptr ? name : "", &error)) {
+      std::fprintf(stderr, "JNI thread attach failed: %s\n", error.c_str());
+      if (ok != nullptr) *ok = false;
+      return nullptr;
+    }
+  }
+  if (ok != nullptr) *ok = true;
+  return env;
+}
+
+void JniLifecycleBindPeer(void* /*token*/, uint64_t java_peer) {
+  NativeManager* natives = g_active_natives.load(std::memory_order_acquire);
+  if (natives != nullptr && natives->NativeRuntimeActive()) {
+    natives->BindJavaThreadPeer(java_peer);
+  }
+}
+
+void JniLifecycleLeave(void* token) {
+  JNIEnvExt* env = static_cast<JNIEnvExt*>(token);
+  NativeManager* natives = g_active_natives.load(std::memory_order_acquire);
+  if (natives != nullptr && natives->NativeRuntimeActive()) {
+    natives->DetachJavaThread();
+  }
+  if (env == nullptr) return;
+  if (g_thread_env == env) g_thread_env = nullptr;
+  if (env->heap_owned) {
+    if (env->vm != nullptr) env->vm->Detach(env);
+    delete env;
+  }
+}
+
+const runtime::VmThreadLifecycleHooks kJniLifecycleHooks = {
+    &JniLifecycleEnter,
+    &JniLifecycleBindPeer,
+    &JniLifecycleLeave,
+};
 }  // namespace
 
 void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, VMState* state) {
   env->functions = &kJniTable;
   env->vmstate = state;
+  env->heap_owned = false;
   env->vm = vm;
-  if (vm != nullptr) vm->Attach(env);
   g_session_env.store(env, std::memory_order_release);
-  runtime::SetGuestTaskCompletion(&ReleaseTaskLocalRefs);
+  g_session_state.store(state, std::memory_order_release);
+  g_thread_env = env;  // 初始化线程（main/宿主测试线程）直接可用
+  if (vm != nullptr) {
+    vm->Attach(env);
+    if (env->vm != vm) env->vm = vm;
+    g_active_natives.store(&vm->natives, std::memory_order_release);
+    runtime::SetVmThreadLifecycleHooks(&kJniLifecycleHooks);
+  }
   RegisterEnvForState(state, env);  // 解释器 VMState -> JNIEnvExt 映射
   if (state != nullptr) {
     state->native_method_dispatch =
@@ -2538,22 +2666,12 @@ void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, VMState* state) {
 }
 
 LocalRefTable& JNIEnvExt::Locals() {
-  const dexvm::runtime::GuestSchedOps* ops = dexvm::runtime::GuestSched();
-  void* task = (ops != nullptr && ops->current_task != nullptr) ? ops->current_task() : nullptr;
-  if (task == nullptr) return locals;
-  std::lock_guard<std::mutex> lock(task_locals_mu);
-  auto it = task_locals.find(task);
-  if (it == task_locals.end()) {
-    it = task_locals.emplace(task, std::make_unique<LocalRefTable>()).first;
-  }
-  return *it->second;
+  // 每个 Java OS 线程拥有自己的 JNIEnvExt（含 local ref 表），无需按 task 分槽。
+  return locals;
 }
 
-void ReleaseTaskLocalRefs(void* task) {
-  JNIEnvExt* env = g_session_env.load(std::memory_order_acquire);
-  if (env == nullptr) return;
-  std::lock_guard<std::mutex> lock(env->task_locals_mu);
-  env->task_locals.erase(task);
+void ReleaseTaskLocalRefs(void* /*task*/) {
+  // per-thread env 随线程 detach 释放（ReleaseThreadEnv）。
 }
 
 jobject EncodeJObject(JNIEnvExt* env, ObjHeader* obj) { return EncodeObj(env, obj); }

@@ -7,6 +7,7 @@
 
 #include "core/builtins_api/thread.h"
 #include "core/interpreter.h"
+#include "core/thread_runtime.h"
 
 namespace dexvm::runtime {
 namespace {
@@ -53,12 +54,10 @@ void SetGuestMethodTrace(std::string patterns) {
 void RequestGuestExecutionCancel() {
   if (VMState *s = g_current_vm_state.load(std::memory_order_acquire); s != nullptr) {
     s->execution_cancel_requested.store(true, std::memory_order_release);
-    return;
+  } else {
+    g_guest_execution_cancelled.store(true, std::memory_order_release);
   }
-  g_guest_execution_cancelled.store(true, std::memory_order_release);
-  const GuestSchedOps *ops = GuestSched();
-  if (ops != nullptr && ops->request_stop != nullptr)
-    ops->request_stop();
+  GuestRuntimeNotifyAll();
 }
 
 void RequestGuestExecutionCancelForState(void *state) {

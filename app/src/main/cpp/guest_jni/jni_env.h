@@ -532,12 +532,7 @@ struct CriticalPin {
 
 struct JNIEnvExt : _JNIEnv {
   LocalRefTable locals;                      // 非 guest-task 上下文（宿主/VM 启动期）
-  // guest task（fiber）各自的 local 引用表：多 task 在同一 OS 线程协作切换，
-  // 共用一张 frame 栈时跨 task 的 Push/Pop 会交错（A 的 native 返回时弹掉 B
-  // 的帧 → B 已建句柄成陈旧引用；加固 native 跨 JNI 回调缓存 jobject 的面会
-  // 命中）。ART 中 local ref 本就是线程私有，这里按 task 拆分。
-  // 多 Carrier 下各 task 的表由不同 OS 线程并发建/删：映射本身加锁；
-  // 表内容仍只有所属 task 读写（task 同一时刻只在一个 Carrier 上跑）。
+  // 兼容字段：per-thread env 模型下 local 表使用下面的 locals。
   std::mutex task_locals_mu;
   std::map<void*, std::unique_ptr<LocalRefTable>> task_locals;
   // 当前上下文应使用的 local 表（guest task 上下文取其表，否则 base 表）。
@@ -547,6 +542,7 @@ struct JNIEnvExt : _JNIEnv {
   dexvm::runtime::VObject* class_loader = nullptr;  // FindClass loader override（nativeLoad/OnLoad）
   std::vector<CriticalPin> critical_pins;   // 恒 pin 语义的 pin 记录
   std::string warning_sink;                  // JNI WARNING 记录（ART 打日志+dump 栈）
+  bool heap_owned = false;                   // 非 main 线程独立 JNIEnvExt（detach 时释放）
 
   // JNI WARNING（docs 15.15：DeleteLocalRef 跨 frame no-op 等；不抛异常）
   void Warn(const std::string& msg);
@@ -554,7 +550,8 @@ struct JNIEnvExt : _JNIEnv {
 
 struct JavaVMExt : _JavaVM {
   GlobalRefTable globals;         // global/weak-global 表（docs 15.15）
-  std::vector<JNIEnvExt*> attached;  // 已挂接 Env（M2：GuestTask/ThreadList）
+  std::vector<JNIEnvExt*> attached;  // 已挂接 Env（ThreadList）
+  std::mutex attached_mu;
   NativeManager natives;          // SharedLibrary + RegisterNatives（docs 07 章）
 
   void Attach(JNIEnvExt* env);
@@ -564,7 +561,11 @@ struct JavaVMExt : _JavaVM {
 // 初始化（填充函数表指针）
 void InitJavaVMExt(JavaVMExt* vm);
 void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, dexvm::runtime::VMState* state);
-// guest task 结束回收其 local 引用表（core 任务结束钩子接缝）。
+// 当前 OS 线程的 JNIEnvExt（仅已挂接线程返回非空；native 线程 GetEnv 用）。
+JNIEnvExt* CurrentThreadJNIEnv();
+// 派发/回调用：优先当前线程 env，否则回落会话 env。
+JNIEnvExt* CurrentJNIEnv();
+// 兼容旧接口（per-thread env 随线程 detach 释放，当前为空操作）。
 void ReleaseTaskLocalRefs(void* task);
 
 // ---- 编解码（docs 05 章 15.3/15.4）----

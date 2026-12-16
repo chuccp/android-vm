@@ -98,14 +98,15 @@ class GuestNativeJniRuntime {
   std::string GuestString(uint64_t address) const;
   int32_t RegisterGuestNatives(nativevm::A64Cpu& cpu, std::string* error);
 
+  JNIEnvExt* Env() const;
   nativevm::NativeRuntime* runtime_ = nullptr;
-  JNIEnvExt* env_ = nullptr;
+  JNIEnvExt* session_env_ = nullptr;
   uint64_t jni_function_table_ = 0;
   uint64_t java_vm_table_ = 0;
   std::map<uint64_t, uint64_t> token_targets_;
-  std::map<uint64_t, BorrowedString> borrowed_strings_;
-  std::map<uint64_t, BorrowedArray> borrowed_arrays_;
-  std::map<runtime::ObjHeader*, BitmapLock> bitmap_locks_;
+  static thread_local std::map<uint64_t, BorrowedString> borrowed_strings_;
+  static thread_local std::map<uint64_t, BorrowedArray> borrowed_arrays_;
+  static thread_local std::map<runtime::ObjHeader*, BitmapLock> bitmap_locks_;
 };
 
 }  // namespace dexvm::jni

@@ -82,6 +82,8 @@ echo "wrote $FIXTURE_OUT/context.dex"
 # 2. 编译 harness（core VM + framework 内建 + session IO）
 SOURCES=(
   "$CPP"/core/*.cc
+  "$CPP/runtime_lib/timer_queue.cc" \
+  "$CPP/tests/core/host_bridge_stubs.cc" \
   "$CPP/memory/heap.cc"
   "$CPP/apk_resources/session.cc"
   "$CPP/classpath/loader_registry.cc"

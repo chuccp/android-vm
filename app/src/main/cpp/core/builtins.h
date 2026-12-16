@@ -9,7 +9,8 @@
 #include <string_view>
 #include <vector>
 
-#include "coroutine/scheduler_ops.h"
+#include "core/builtins_api/thread.h"
+
 
 namespace dexvm::runtime {
 

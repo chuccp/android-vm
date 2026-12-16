@@ -9,6 +9,8 @@
 #include "core/builtins.h"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -95,6 +97,11 @@ void* UnsafeSlot(VMState& state, const Value* args, size_t n, bool* ok) {
     return nullptr;
   }
   return static_cast<VObject*>(args[0].ref)->field_data() + off;
+}
+
+std::mutex& UnsafeAtomicMu() {
+  static std::mutex mu;
+  return mu;
 }
 
 int32_t UnsafeLoadInt(void* slot) {
@@ -281,6 +288,7 @@ bool UnsafeReadBits(VMState& state, const Value* args, size_t n, size_t width, u
   if (!*ok) return false;
   *out = 0;
   std::memcpy(out, slot, width);
+  std::atomic_thread_fence(std::memory_order_acquire);
   return true;
 }
 
@@ -297,6 +305,7 @@ bool UnsafeWriteBits(VMState& state, const Value* args, size_t n, uint64_t slot_
   }
   void* slot = UnsafeSlot(state, args, n, ok);
   if (!*ok) return false;
+  std::atomic_thread_fence(std::memory_order_release);
   std::memcpy(slot, &slot_image, sizeof(slot_image));
   return true;
 }
@@ -318,6 +327,7 @@ Value UnsafePutInt(VMState& state, VObject* self, const Value* args, size_t n, b
 
 Value UnsafeGetAndAddInt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   uint64_t v = 0;
   if (!UnsafeReadBits(state, args, n, 4, &v, ok)) return Value{};
   int32_t old = static_cast<int32_t>(static_cast<uint32_t>(v));
@@ -329,6 +339,7 @@ Value UnsafeGetAndAddInt(VMState& state, VObject* self, const Value* args, size_
 
 Value UnsafeGetAndSetInt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   uint64_t v = 0;
   if (!UnsafeReadBits(state, args, n, 4, &v, ok)) return Value{};
   int32_t old = static_cast<int32_t>(static_cast<uint32_t>(v));
@@ -341,6 +352,7 @@ Value UnsafeGetAndSetInt(VMState& state, VObject* self, const Value* args, size_
 Value UnsafeCompareAndSetInt(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   uint64_t v = 0;
   if (!UnsafeReadBits(state, args, n, 4, &v, ok)) return Value{};
   int32_t old = static_cast<int32_t>(static_cast<uint32_t>(v));
@@ -357,6 +369,7 @@ Value UnsafeCompareAndSetInt(VMState& state, VObject* self, const Value* args, s
 Value UnsafeCompareAndExchangeInt(VMState& state, VObject* self, const Value* args, size_t n,
                                   bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   uint64_t v = 0;
   if (!UnsafeReadBits(state, args, n, 4, &v, ok)) return Value{};
   int32_t old = static_cast<int32_t>(static_cast<uint32_t>(v));
@@ -385,6 +398,7 @@ Value UnsafePutLong(VMState& state, VObject* self, const Value* args, size_t n, 
 
 Value UnsafeGetAndAddLong(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   uint64_t v = 0;
   if (!UnsafeReadBits(state, args, n, 8, &v, ok)) return Value{};
   int64_t old = static_cast<int64_t>(v);
@@ -396,6 +410,7 @@ Value UnsafeGetAndAddLong(VMState& state, VObject* self, const Value* args, size
 
 Value UnsafeGetAndSetLong(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   uint64_t v = 0;
   if (!UnsafeReadBits(state, args, n, 8, &v, ok)) return Value{};
   int64_t old = static_cast<int64_t>(v);
@@ -408,6 +423,7 @@ Value UnsafeGetAndSetLong(VMState& state, VObject* self, const Value* args, size
 Value UnsafeCompareAndSetLong(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   uint64_t v = 0;
   if (!UnsafeReadBits(state, args, n, 8, &v, ok)) return Value{};
   int64_t old = static_cast<int64_t>(v);
@@ -424,6 +440,7 @@ Value UnsafeCompareAndSetLong(VMState& state, VObject* self, const Value* args, 
 Value UnsafeCompareAndExchangeLong(VMState& state, VObject* self, const Value* args, size_t n,
                                    bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   uint64_t v = 0;
   if (!UnsafeReadBits(state, args, n, 8, &v, ok)) return Value{};
   int64_t old = static_cast<int64_t>(v);
@@ -441,10 +458,12 @@ namespace {
 ObjHeader* UnsafeLoadObject(void* slot) {
   ObjHeader* v = nullptr;
   std::memcpy(&v, slot, sizeof(v));
+  std::atomic_thread_fence(std::memory_order_acquire);
   return v;
 }
 
 void UnsafeStoreObject(void* slot, ObjHeader* v) {
+  std::atomic_thread_fence(std::memory_order_release);
   std::memcpy(slot, &v, sizeof(v));
 }
 
@@ -468,6 +487,7 @@ Value UnsafePutObject(VMState& state, VObject* self, const Value* args, size_t n
 
 Value UnsafeGetAndSetObject(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   void* slot = UnsafeSlot(state, args, n, ok);
   if (!*ok) return Value{};
   ObjHeader* old = UnsafeLoadObject(slot);
@@ -480,6 +500,7 @@ Value UnsafeGetAndSetObject(VMState& state, VObject* self, const Value* args, si
 Value UnsafeCompareAndSetObject(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   void* slot = UnsafeSlot(state, args, n, ok);
   if (!*ok) return Value{};
   ObjHeader* old = UnsafeLoadObject(slot);
@@ -496,6 +517,7 @@ Value UnsafeCompareAndSetObject(VMState& state, VObject* self, const Value* args
 Value UnsafeCompareAndExchangeObject(VMState& state, VObject* self, const Value* args, size_t n,
                                      bool* ok) {
   (void)self;
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   void* slot = UnsafeSlot(state, args, n, ok);
   if (!*ok) return Value{};
   ObjHeader* old = UnsafeLoadObject(slot);
@@ -508,6 +530,7 @@ Value UnsafeCompareAndExchangeObject(VMState& state, VObject* self, const Value*
 // 内存屏障族（单线程 VM：编译器/硬件屏障无消费面，空实现语义即真）。
 Value UnsafeFence(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)self; (void)args; (void)n; (void)ok;
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   return Value{};
 }
 
@@ -1299,7 +1322,7 @@ Value AtomicBoolGet(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)n;
   *ok = true;
   Value r{};
-  r.i = AtomicLoadAcquire(AtomicFieldSlot<uint32_t>(self)) != 0 ? 1 : 0;
+  r.i = (AtomicLoadAcquire(AtomicFieldSlot<uint64_t>(self)) & 0xffffffffu) != 0 ? 1 : 0;
   return r;
 }
 
@@ -1307,8 +1330,8 @@ Value AtomicBoolSet(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)state;
   *ok = true;
   AtomicStoreRelease(
-      AtomicFieldSlot<uint32_t>(self),
-      (n >= 1 && args[0].i != 0) ? 1u : 0u);
+      AtomicFieldSlot<uint64_t>(self),
+      static_cast<uint64_t>((n >= 1 && args[0].i != 0) ? 1 : 0));
   return Value{};
 }
 
@@ -1316,9 +1339,9 @@ Value AtomicBoolGetAndSet(VMState& state, VObject* self, const Value* args, size
   (void)state;
   *ok = true;
   Value r{};
-  r.i = AtomicExchange(
-      AtomicFieldSlot<uint32_t>(self),
-      (n >= 1 && args[0].i != 0) ? 1u : 0u) != 0 ? 1 : 0;
+  r.i = (AtomicExchange(
+      AtomicFieldSlot<uint64_t>(self),
+      static_cast<uint64_t>((n >= 1 && args[0].i != 0) ? 1 : 0)) & 0xffffffffu) != 0 ? 1 : 0;
   return r;
 }
 
@@ -1327,11 +1350,11 @@ Value AtomicBoolCompareAndSet(VMState& state, VObject* self, const Value* args, 
   (void)state;
   *ok = true;
   Value r{};
-  const uint32_t expected = (n >= 1 && args[0].i != 0) ? 1 : 0;
-  const uint32_t update = (n >= 2 && args[1].i != 0) ? 1 : 0;
-  uint32_t observed = expected;
+  const uint64_t expected = static_cast<uint64_t>((n >= 1 && args[0].i != 0) ? 1 : 0);
+  const uint64_t update = static_cast<uint64_t>((n >= 2 && args[1].i != 0) ? 1 : 0);
+  uint64_t observed = expected;
   r.i = AtomicCompareExchange(
-      AtomicFieldSlot<uint32_t>(self), expected, update, &observed) ? 1 : 0;
+      AtomicFieldSlot<uint64_t>(self), expected, update, &observed) ? 1 : 0;
   return r;
 }
 
@@ -1340,12 +1363,11 @@ Value AtomicBoolCompareAndExchange(VMState& state, VObject* self, const Value* a
   (void)state;
   *ok = true;
   Value r{};
-  const uint32_t expected = (n >= 1 && args[0].i != 0) ? 1 : 0;
-  const uint32_t update = (n >= 2 && args[1].i != 0) ? 1 : 0;
-  uint32_t observed = expected;
-  AtomicCompareExchange(
-      AtomicFieldSlot<uint32_t>(self), expected, update, &observed);
-  r.i = observed != 0 ? 1 : 0;
+  const uint64_t expected = static_cast<uint64_t>((n >= 1 && args[0].i != 0) ? 1 : 0);
+  const uint64_t update = static_cast<uint64_t>((n >= 2 && args[1].i != 0) ? 1 : 0);
+  uint64_t observed = expected;
+  AtomicCompareExchange(AtomicFieldSlot<uint64_t>(self), expected, update, &observed);
+  r.i = (observed & 0xffffffffu) != 0 ? 1 : 0;
   return r;
 }
 
@@ -1354,8 +1376,8 @@ Value AtomicIntGet(VMState& state, VObject* self, const Value* args, size_t n, b
   (void)args;
   (void)n;
   Value r{};
-  r.i = static_cast<int32_t>(
-      AtomicLoadAcquire(AtomicFieldSlot<uint32_t>(self)));
+  r.i = static_cast<int32_t>(static_cast<uint32_t>(
+      AtomicLoadAcquire(AtomicFieldSlot<uint64_t>(self))));
   *ok = true;
   return r;
 }
@@ -1363,8 +1385,8 @@ Value AtomicIntGet(VMState& state, VObject* self, const Value* args, size_t n, b
 Value AtomicIntSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   AtomicStoreRelease(
-      AtomicFieldSlot<uint32_t>(self),
-      n >= 1 ? static_cast<uint32_t>(args[0].i) : 0u);
+      AtomicFieldSlot<uint64_t>(self),
+      static_cast<uint64_t>(n >= 1 ? static_cast<uint32_t>(args[0].i) : 0u));
   *ok = true;
   return Value{};
 }
@@ -1373,9 +1395,9 @@ Value AtomicIntGetAndSet(
     VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   Value r{};
-  r.i = static_cast<int32_t>(AtomicExchange(
-      AtomicFieldSlot<uint32_t>(self),
-      n >= 1 ? static_cast<uint32_t>(args[0].i) : 0u));
+  r.i = static_cast<int32_t>(static_cast<uint32_t>(AtomicExchange(
+      AtomicFieldSlot<uint64_t>(self),
+      static_cast<uint64_t>(n >= 1 ? static_cast<uint32_t>(args[0].i) : 0u))));
   *ok = true;
   return r;
 }
@@ -1383,12 +1405,14 @@ Value AtomicIntGetAndSet(
 Value AtomicIntCompareAndSet(
     VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
-  const uint32_t expected = n >= 1 ? static_cast<uint32_t>(args[0].i) : 0;
-  const uint32_t update = n >= 2 ? static_cast<uint32_t>(args[1].i) : 0;
-  uint32_t observed = expected;
+  const uint64_t expected =
+      static_cast<uint64_t>(n >= 1 ? static_cast<uint32_t>(args[0].i) : 0u);
+  const uint64_t update =
+      static_cast<uint64_t>(n >= 2 ? static_cast<uint32_t>(args[1].i) : 0u);
+  uint64_t observed = expected;
   Value r{};
   r.i = AtomicCompareExchange(
-      AtomicFieldSlot<uint32_t>(self), expected, update, &observed) ? 1 : 0;
+      AtomicFieldSlot<uint64_t>(self), expected, update, &observed) ? 1 : 0;
   *ok = true;
   return r;
 }
@@ -1396,13 +1420,14 @@ Value AtomicIntCompareAndSet(
 Value AtomicIntCompareAndExchange(
     VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
-  const uint32_t expected = n >= 1 ? static_cast<uint32_t>(args[0].i) : 0;
-  const uint32_t update = n >= 2 ? static_cast<uint32_t>(args[1].i) : 0;
-  uint32_t observed = expected;
-  AtomicCompareExchange(
-      AtomicFieldSlot<uint32_t>(self), expected, update, &observed);
+  const uint64_t expected =
+      static_cast<uint64_t>(n >= 1 ? static_cast<uint32_t>(args[0].i) : 0u);
+  const uint64_t update =
+      static_cast<uint64_t>(n >= 2 ? static_cast<uint32_t>(args[1].i) : 0u);
+  uint64_t observed = expected;
+  AtomicCompareExchange(AtomicFieldSlot<uint64_t>(self), expected, update, &observed);
   Value r{};
-  r.i = static_cast<int32_t>(observed);
+  r.i = static_cast<int32_t>(static_cast<uint32_t>(observed));
   *ok = true;
   return r;
 }
@@ -1661,19 +1686,43 @@ void* UpdaterSlot(VObject* obj, FieldUpdaterRec* rec) {
   return obj->field_data() + rec->offset;
 }
 
+uint64_t UpdaterLoadSlot(void* slot) {
+  return __atomic_load_n(reinterpret_cast<uint64_t*>(slot), __ATOMIC_ACQUIRE);
+}
+void UpdaterStoreSlot(void* slot, uint64_t v) {
+  __atomic_store_n(reinterpret_cast<uint64_t*>(slot), v, __ATOMIC_RELEASE);
+}
+bool UpdaterCompareExchangeSlot(void* slot, uint64_t expected, uint64_t update,
+                                uint64_t* observed) {
+  *observed = expected;
+  return __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(slot), observed, update, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
 ObjHeader* UpdaterLoadRef(void* slot) {
-  ObjHeader* v = nullptr;
-  std::memcpy(&v, slot, sizeof(v));
-  return v;
+  return reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(UpdaterLoadSlot(slot)));
 }
-void UpdaterStoreRef(void* slot, ObjHeader* v) { std::memcpy(slot, &v, sizeof(v)); }
-
-int64_t UpdaterLoadLong(void* slot) {
-  int64_t v = 0;
-  std::memcpy(&v, slot, sizeof(v));
-  return v;
+void UpdaterStoreRef(void* slot, ObjHeader* v) {
+  UpdaterStoreSlot(slot, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(v)));
 }
-void UpdaterStoreLong(void* slot, int64_t v) { std::memcpy(slot, &v, sizeof(v)); }
+int64_t UpdaterLoadLong(void* slot) { return static_cast<int64_t>(UpdaterLoadSlot(slot)); }
+void UpdaterStoreLong(void* slot, int64_t v) {
+  UpdaterStoreSlot(slot, static_cast<uint64_t>(v));
+}
+int32_t UpdaterLoadInt(void* slot) {
+  return static_cast<int32_t>(static_cast<uint32_t>(UpdaterLoadSlot(slot)));
+}
+void UpdaterStoreInt(void* slot, int32_t v) {
+  UpdaterStoreSlot(slot, static_cast<uint64_t>(static_cast<uint32_t>(v)));
+}
+bool UpdaterCompareExchangeInt(void* slot, int32_t expected, int32_t update,
+                               int32_t* observed) {
+  uint64_t obs = static_cast<uint64_t>(static_cast<uint32_t>(expected));
+  bool matched = UpdaterCompareExchangeSlot(
+      slot, static_cast<uint64_t>(static_cast<uint32_t>(expected)),
+      static_cast<uint64_t>(static_cast<uint32_t>(update)), &obs);
+  *observed = static_cast<int32_t>(static_cast<uint32_t>(obs));
+  return matched;
+}
 }  // namespace
 
 // -- newUpdater（三类静态面）--
@@ -1733,10 +1782,12 @@ Value UpdaterRefCompareAndSet(VMState& state, VObject* self, const Value* args, 
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);
   if (obj == nullptr) return Value{};
-  void* slot = UpdaterSlot(obj, rec);
-  ObjHeader* old = UpdaterLoadRef(slot);
-  bool matched = old == (n >= 2 ? args[1].ref : nullptr);
-  if (matched) UpdaterStoreRef(slot, n >= 3 ? args[2].ref : nullptr);
+  uint64_t observed = 0;
+  bool matched = UpdaterCompareExchangeSlot(
+      UpdaterSlot(obj, rec), static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                                 n >= 2 ? args[1].ref : nullptr)),
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(n >= 3 ? args[2].ref : nullptr)),
+      &observed);
   Value r{};
   r.i = matched ? 1 : 0;
   *ok = true;
@@ -1750,7 +1801,7 @@ Value UpdaterIntGet(VMState& state, VObject* self, const Value* args, size_t n, 
   VObject* obj = UpdaterTarget(state, args, n, ok);
   if (obj == nullptr) return Value{};
   Value r{};
-  r.i = UnsafeLoadInt(UpdaterSlot(obj, rec));
+  r.i = UpdaterLoadInt(UpdaterSlot(obj, rec));
   *ok = true;
   return r;
 }
@@ -1759,7 +1810,7 @@ Value UpdaterIntSet(VMState& state, VObject* self, const Value* args, size_t n, 
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);
   if (obj == nullptr) return Value{};
-  UnsafeStoreInt(UpdaterSlot(obj, rec), n >= 2 ? args[1].i : 0);
+  UpdaterStoreInt(UpdaterSlot(obj, rec), n >= 2 ? args[1].i : 0);
   *ok = true;
   return Value{};
 }
@@ -1769,37 +1820,38 @@ Value UpdaterIntCompareAndSet(VMState& state, VObject* self, const Value* args, 
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);
   if (obj == nullptr) return Value{};
-  void* slot = UpdaterSlot(obj, rec);
-  int32_t old = UnsafeLoadInt(slot);
-  bool matched = old == (n >= 2 ? args[1].i : 0);
-  if (matched) UnsafeStoreInt(slot, n >= 3 ? args[2].i : 0);
+  int32_t observed = 0;
+  bool matched = UpdaterCompareExchangeInt(
+      UpdaterSlot(obj, rec), n >= 2 ? args[1].i : 0, n >= 3 ? args[2].i : 0, &observed);
   Value r{};
   r.i = matched ? 1 : 0;
   *ok = true;
   return r;
 }
 Value UpdaterIntGetAndAdd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   FieldUpdaterRec* rec = RequireFieldUpdater(state, self, ok);
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);
   if (obj == nullptr) return Value{};
   void* slot = UpdaterSlot(obj, rec);
-  int32_t old = UnsafeLoadInt(slot);
+  int32_t old = UpdaterLoadInt(slot);
   int32_t delta = n >= 2 ? args[1].i : 0;
-  UnsafeStoreInt(slot, old + delta);
+  UpdaterStoreInt(slot, old + delta);
   Value r{};
   r.i = old;
   *ok = true;
   return r;
 }
 Value UpdaterIntAddAndGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   FieldUpdaterRec* rec = RequireFieldUpdater(state, self, ok);
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);
   if (obj == nullptr) return Value{};
   void* slot = UpdaterSlot(obj, rec);
-  int32_t next = UnsafeLoadInt(slot) + (n >= 2 ? args[1].i : 0);
-  UnsafeStoreInt(slot, next);
+  int32_t next = UpdaterLoadInt(slot) + (n >= 2 ? args[1].i : 0);
+  UpdaterStoreInt(slot, next);
   Value r{};
   r.i = next;
   *ok = true;
@@ -1810,13 +1862,14 @@ Value UpdaterIntAddAndGet(VMState& state, VObject* self, const Value* args, size
 namespace {
 Value UpdaterIntAdjust(VMState& state, VObject* self, const Value* args, size_t n, int32_t delta,
                        bool return_new, bool* ok) {
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   FieldUpdaterRec* rec = RequireFieldUpdater(state, self, ok);
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);
   if (obj == nullptr) return Value{};
   void* slot = UpdaterSlot(obj, rec);
-  int32_t old = UnsafeLoadInt(slot);
-  UnsafeStoreInt(slot, old + delta);
+  int32_t old = UpdaterLoadInt(slot);
+  UpdaterStoreInt(slot, old + delta);
   Value r{};
   r.i = return_new ? old + delta : old;
   *ok = true;
@@ -1824,6 +1877,7 @@ Value UpdaterIntAdjust(VMState& state, VObject* self, const Value* args, size_t 
 }
 Value UpdaterLongAdjust(VMState& state, VObject* self, const Value* args, size_t n, int64_t delta,
                         bool return_new, bool* ok) {
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   FieldUpdaterRec* rec = RequireFieldUpdater(state, self, ok);
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);
@@ -1895,16 +1949,17 @@ Value UpdaterLongCompareAndSet(VMState& state, VObject* self, const Value* args,
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);
   if (obj == nullptr) return Value{};
-  void* slot = UpdaterSlot(obj, rec);
-  int64_t old = UpdaterLoadLong(slot);
-  bool matched = old == (n >= 2 ? args[1].l : 0);
-  if (matched) UpdaterStoreLong(slot, n >= 3 ? args[2].l : 0);
+  uint64_t observed = 0;
+  bool matched = UpdaterCompareExchangeSlot(
+      UpdaterSlot(obj, rec), static_cast<uint64_t>(n >= 2 ? args[1].l : 0),
+      static_cast<uint64_t>(n >= 3 ? args[2].l : 0), &observed);
   Value r{};
   r.i = matched ? 1 : 0;
   *ok = true;
   return r;
 }
 Value UpdaterLongGetAndAdd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   FieldUpdaterRec* rec = RequireFieldUpdater(state, self, ok);
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);
@@ -1919,6 +1974,7 @@ Value UpdaterLongGetAndAdd(VMState& state, VObject* self, const Value* args, siz
   return r;
 }
 Value UpdaterLongAddAndGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  std::lock_guard<std::mutex> lk(UnsafeAtomicMu());
   FieldUpdaterRec* rec = RequireFieldUpdater(state, self, ok);
   if (rec == nullptr) return Value{};
   VObject* obj = UpdaterTarget(state, args, n, ok);

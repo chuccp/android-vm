@@ -1,11 +1,10 @@
 #pragma once
-// 任务私有执行上下文（docs/multi-carrier-coroutine-implementation.md §7.1 / §7.2）
+// 每 Java 线程私有执行上下文（OS 线程模型）。
 //
-// 多 Carrier 下 pending_exception / frame_stack / 抛点回溯必须随 GuestTask
-// 迁移，不能继续挂在共享 VMState 上。本头提供：
-//   - ExecutionContext：任务私有槽；
-//   - 当前上下文安装/卸下（Carrier 绑定/解绑任务时由调度器钩子驱动）；
-//   - VM 级注册表：GC owner 必须能枚举全部存活任务的帧，不能只看自己线程。
+// 一个 guest Java 线程 = 一个宿主 OS 线程：pending_exception / frame_stack /
+// 抛点回溯都归属于该线程自己的 ExecutionContext，不再随协程任务迁移。
+// 会话级注册表仅用于 GC 枚举全部存活线程的帧栈与诊断（如 getStackTrace）。
+#include <atomic>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -17,28 +16,36 @@ struct Frame;
 struct VMState;
 
 struct ExecutionContext {
-  void* task = nullptr;   // GuestTask* 句柄
+  void* owner = nullptr;   // 所属 guest 线程句柄（VmThreadContext*）
   VMState* state = nullptr;
   ObjHeader* pending_exception = nullptr;
   std::vector<Frame*> frame_stack;
   std::vector<std::string> last_throw_backtrace;
-  // 诊断计数按任务归属：任务可在任意 Carrier 间迁移（§6.2），thread_local
-  // 计数会让「递增/递减落在不同 OS 线程」而漂移。
+  // 诊断计数按线程归属（类加载耗时采样）。
   int find_class_depth = 0;
+  // 解释器执行深度：>0 表示本线程正在跑 Java 字节码（GC STW 需要它到安全点）。
+  std::atomic<int> interpreter_depth{0};
+  // 阻塞等待（sleep/wait/join/park）期间为 true，GC 视为已到安全点。
+  std::atomic<bool> blocked_at_safepoint{false};
+  // GC STW：本线程已停在安全点。
+  std::atomic<bool> at_gc_safepoint{false};
 };
 
-// 当前 OS 线程绑定的执行上下文；非任务上下文为 nullptr。
+// 当前 OS 线程绑定的执行上下文；非 guest 线程为 nullptr。
 ExecutionContext* CurrentExecutionContext();
 // 安装并返回旧值（nullptr = 卸下）。
 ExecutionContext* InstallExecutionContext(ExecutionContext* ctx);
-// VM 级注册表：按 task 取（或创建）上下文；task 为 nullptr 返回 nullptr。
-ExecutionContext* AcquireExecutionContext(void* task);
-// 枚举全部上下文（快照后锁外回调）。
+// 注册/注销到 VM 级表（GC 枚举）。
+void RegisterExecutionContext(ExecutionContext* ctx);
+void UnregisterExecutionContext(ExecutionContext* ctx);
+// 枚举全部已注册上下文（快照后锁外回调）。
 void ForEachExecutionContext(void (*fn)(ExecutionContext*, void*), void* arg);
-// 任务终止：注销其上下文（GuestTask fiber 已回收，帧不得再被 GC 枚举）。
-void ReleaseExecutionContext(void* task);
+// 兼容旧接口：按 owner 创建并注册上下文（新线程运行时内部使用）。
+ExecutionContext* AcquireExecutionContext(void* owner);
+void ReleaseExecutionContext(void* owner);
 size_t LiveExecutionContextCount();
 // 会话收尾：清空注册表（RunGuestMain 结束 / GuestRuntimeReset）。
+// 注意：只清表，不释放仍在运行的线程所持有的上下文对象。
 void ResetExecutionContexts();
 
 }  // namespace dexvm::runtime

@@ -191,14 +191,23 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
         if (schedulerThread != null) {
             return;
         }
-        schedulerThread = new Thread(new Runnable() {
+        Thread thread = createWorkerThread(new Runnable() {
             @Override
             public void run() {
                 runScheduler();
             }
         });
-        schedulerThread.setName("guest-scheduled-dispatcher");
-        schedulerThread.start();
+        if (thread == null) {
+            thread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    runScheduler();
+                }
+            });
+        }
+        thread.setName("guest-scheduled-dispatcher");
+        schedulerThread = thread;
+        thread.start();
     }
 
     private void runScheduler() {

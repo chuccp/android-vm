@@ -4,6 +4,8 @@
 //   3. GC 后引用完整性（gc_smoke 语义）：存活串/数组元素/对象字段完好
 //   4. 多 GuestTask 并发分配：挂起 task 的 C++ 局部引用经 fiber 栈保守扫描保活
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -11,12 +13,11 @@
 #include <thread>
 #include <vector>
 
-#include "coroutine/guest_task.h"
-#include "coroutine/scheduler.h"
 #include "core/builtins.h"
 #include "core/class_linker.h"
 #include "core/gc.h"
 #include "core/interpreter.h"
+#include "core/thread_runtime.h"
 #include "core/vm_types.h"
 #include "memory/heap.h"
 
@@ -169,78 +170,108 @@ void TestOomSemantics() {
         "second OOM still real class");
 }
 
-// ---- 4. 多 GuestTask 并发分配（fiber 栈保守扫描面）----
-struct TaskPayload {
-  runtime::ClassLinker* linker;
-  mem::Heap* heap;
-  int task_id;
-  int rounds;
-  std::atomic<int>* errors;
-};
-
-// 每轮：分配 keeper（仅 C++ 局部持引）→ 让出（task 挂起、他 task 触发 GC）→
-// 校验 keeper 内容完好（fiber 栈保守扫描保活）。keeper 若被清扫，内容必坏。
-void AllocTaskEntry(coroutine::GuestTask* task, void* raw) {
-  auto* p = static_cast<TaskPayload*>(raw);
-  for (int r = 0; r < p->rounds; r++) {
-    char16_t buf[16] = u"keep-0-00";
-    buf[5] = u'0' + p->task_id;
-    buf[7] = u'0' + (r / 10) % 10;
-    buf[8] = u'0' + r % 10;
-    runtime::VString* keeper = p->linker->AllocString(std::u16string_view(buf, 9));
-    if (keeper == nullptr) {
-      p->errors->fetch_add(1);
-      break;
-    }
-    // 不可达 churn（尺寸类别变化）：逼他/自 task 的分配失败触发 GC
-    char16_t junk[128];
-    for (int i = 0; i < 600; i++) {
-      int len = 4 + (i + r * 3) % 100;
-      for (int j = 0; j < len; j++) junk[j] = u'x';
-      if (p->linker->AllocString(std::u16string_view(junk, len)) == nullptr) break;
-    }
-    task->Yield();  // 挂起：keeper 仅存于本 fiber 栈 C++ 局部
-    // resume：校验 keeper 未经清扫/覆写
-    if (keeper->klass == nullptr || keeper->length != 9 || keeper->chars()[0] != u'k' ||
-        keeper->chars()[5] != u'0' + p->task_id || keeper->chars()[8] != u'0' + r % 10) {
-      p->errors->fetch_add(1);
-      break;
-    }
-    task->Yield();
-  }
-}
-
+// ---- 4. 多 guest OS 线程分配（OS 线程栈保守扫描面）----
+// 每个 worker 是独立宿主 OS 线程（VmThreadAttachCurrentForGc 注册栈边界），
+// 在各自 C++ 栈上持有 keeper 并阻塞；主线程在它们阻塞期间触发 GC，验证
+// VmStackProvider 枚举到的 OS 线程栈能把 keeper 保活。
 void TestMultiTaskAlloc() {
-  std::printf("-- multi GuestTask concurrent allocation --\n");
+  std::printf("-- multi guest OS-thread allocation --\n");
   Rig rig(512 * 1024);  // 512KB：GC 高频
   std::atomic<int> errors{0};
-
-  // fiber 栈枚举接缝自装（gc.cc 经 memory/heap.cc 栈区枚举口消费）
-  // 单 P + 扁平队列：本用例验 Heap/GC 语义，不经调度层 STW 屏障接线。
-  coroutine::Scheduler sched(coroutine::SchedulerConfig::Flat());
   mem::SetGlobalStackProvider(
-      [](void* ctx, void (*add)(void*, size_t, void*), void* arg) {
-        static_cast<coroutine::Scheduler*>(ctx)->VisitRootRanges(add, arg);
+      [](void*, void (*add)(void*, size_t, void*), void* arg) {
+        runtime::GuestStacksVisitForGc(add, arg);
       },
-      &sched);
+      nullptr);
 
-  constexpr int kTasks = 4;
-  constexpr int kRounds = 25;
-  TaskPayload payloads[kTasks];
-  for (int i = 0; i < kTasks; i++) {
-    payloads[i] = TaskPayload{rig.linker.get(), rig.heap.get(), i, kRounds, &errors};
-    auto* t = sched.Spawn(&AllocTaskEntry, &payloads[i], coroutine::Priority::kP2,
-                          256 * 1024);
-    CHECK(t != nullptr, "spawn alloc task");
+  constexpr int kThreads = 4;
+  constexpr int kRounds = 15;
+  std::mutex heap_mu;
+  std::mutex round_mu;
+  std::condition_variable round_cv;
+  int ready = 0;
+  int acked = 0;
+  int phase = 0;
+  bool stopping = false;
+
+  auto worker = [&](int id) {
+    void* handle = runtime::VmThreadAttachCurrentForGc(&rig.state);
+    volatile runtime::VString* keeper = nullptr;
+    for (int r = 0; r < kRounds; r++) {
+      {
+        std::lock_guard<std::mutex> hl(heap_mu);
+        char16_t buf[16] = u"keep-0-00";
+        buf[5] = static_cast<char16_t>(u'0' + id);
+        buf[7] = static_cast<char16_t>(u'0' + (r / 10) % 10);
+        buf[8] = static_cast<char16_t>(u'0' + r % 10);
+        keeper = rig.linker->AllocString(std::u16string_view(buf, 9));
+        if (keeper == nullptr) {
+          errors.fetch_add(1);
+          break;
+        }
+      }
+      {
+        std::unique_lock<std::mutex> l(round_mu);
+        ready++;
+        round_cv.notify_all();
+        round_cv.wait(l, [&] { return phase > r || stopping; });
+        if (stopping) break;
+      }
+      runtime::VString* k = const_cast<runtime::VString*>(keeper);
+      if (k == nullptr || k->klass == nullptr || k->length != 9 ||
+          k->chars()[0] != u'k' || k->chars()[5] != u'0' + id ||
+          k->chars()[8] != u'0' + r % 10) {
+        errors.fetch_add(1);
+        break;
+      }
+      {
+        std::unique_lock<std::mutex> l(round_mu);
+        acked++;
+        round_cv.notify_all();
+      }
+    }
+    runtime::VmThreadDetachCurrentForGc(handle);
+  };
+
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kThreads; i++) threads.emplace_back(worker, i);
+
+  size_t gc0 = rig.heap->gc_runs();
+  for (int r = 0; r < kRounds; r++) {
+    {
+      std::unique_lock<std::mutex> l(round_mu);
+      round_cv.wait(l, [&] { return ready == (r + 1) * kThreads; });
+    }
+    // 所有 worker 在阻塞等待中、keeper 位于各自 OS 栈上：主线程触发 GC。
+    {
+      std::lock_guard<std::mutex> hl(heap_mu);
+      char16_t junk[128];
+      for (int i = 0; i < 40000; i++) {
+        int len = 4 + (i * 7 + r * 3) % 100;
+        for (int j = 0; j < len; j++) junk[j] = u'x';
+        if (rig.linker->AllocString(std::u16string_view(junk, len)) == nullptr) break;
+        if (rig.heap->gc_runs() > gc0 + static_cast<size_t>(r)) break;
+      }
+    }
+    {
+      std::unique_lock<std::mutex> l(round_mu);
+      phase = r + 1;
+      round_cv.notify_all();
+      round_cv.wait(l, [&] { return acked == (r + 1) * kThreads; });
+    }
   }
-  bool ran = sched.Run(std::chrono::milliseconds(30000));
-  CHECK(ran, "scheduler run completes");
+  {
+    std::lock_guard<std::mutex> l(round_mu);
+    stopping = true;
+    phase = kRounds;
+    round_cv.notify_all();
+  }
+  for (auto& t : threads) t.join();
   mem::SetGlobalStackProvider(nullptr, nullptr);
-  CHECK(errors.load() == 0, "keepers intact across suspended-task GCs");
-  std::printf("switches=%llu gc_runs=%zu recovered=%zu\n",
-              static_cast<unsigned long long>(sched.switch_count()), rig.heap->gc_runs(),
+  CHECK(errors.load() == 0, "keepers intact across GC on blocked OS threads");
+  std::printf("gc_runs=%zu recovered=%zu\n", rig.heap->gc_runs(),
               rig.heap->alloc_recovered());
-  CHECK(rig.heap->gc_runs() > 0, "multi-task churn triggered GC");
+  CHECK(rig.heap->gc_runs() > 0, "multi-thread churn triggered GC");
 }
 
 // ---- 5. VM 级根注册表（docs §7.3）：跨线程安装，GC owner 必须枚举得到 ----

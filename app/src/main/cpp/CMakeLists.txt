@@ -71,13 +71,6 @@ add_library(dexvm_runtime_primitives STATIC
 )
 target_link_libraries(dexvm_runtime_primitives PUBLIC Threads::Threads)
 
-add_library(dexvm_coroutine STATIC
-  coroutine/scheduler.cc
-  coroutine/guest_task.cc
-  coroutine/fiber_switch.S
-)
-target_link_libraries(dexvm_coroutine PUBLIC dexvm_runtime_primitives)
-
 add_library(dexvm_hostbridge STATIC
   core/notification_bridge.cc
   core/toast_bridge.cc
@@ -272,7 +265,6 @@ target_link_libraries(dexvm
     dexvm_framework
     dexvm_bridge
     dexvm_binder
-    dexvm_coroutine
     dexvm_memory
     dexvm_dex
     z
@@ -310,8 +302,7 @@ if(DEXVM_BUILD_DEVICE_TESTS)
       dexvm_binder
       dexvm_apk_resources
       dexvm_classpath
-      dexvm_coroutine
-      dexvm_memory
+        dexvm_memory
       dexvm_dex
       z
       EGL

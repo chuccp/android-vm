@@ -31,6 +31,12 @@ for a in "$@"; do
     -shared) shared=1 ;;
     -fsanitize=address) asan=1 ;;
     *.cc|*.cpp|*.cxx)
+      case "$a" in
+        */tests/core/host_bridge_stubs.cc)
+          prev=""
+          continue
+          ;;
+      esac
       srcs+=("$a")
       case "$a" in */tests/*) tests+=("$a") ;; esac
       ;;
@@ -77,7 +83,7 @@ args=(--target="$DEXVM_DEV_TRIPLE" -std=c++20 -fno-exceptions -fno-rtti -g -O1 -
 if [ "$asan" = "1" ]; then args+=(-fsanitize=address -fno-omit-frame-pointer); fi
 for t in "${tests[@]}"; do args+=("$(dexvm_native_path "$t")"); done
 args+=("${jni[@]}" -Wl,--start-group "${libs[@]}" -Wl,--end-group
-       -lz -lEGL -lGLESv2 -landroid -llog -static-libstdc++
+       -lz -lEGL -lGLESv2 -landroid -ljnigraphics -llog -lm -static-libstdc++
        -o "$(dexvm_native_path "$realbin")")
 
 if ! "$ndk_cxx" "${args[@]}"; then

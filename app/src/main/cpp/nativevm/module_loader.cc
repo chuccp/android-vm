@@ -745,6 +745,57 @@ bool NativeRuntime::EnsureMainThread(std::string *error) {
   return main_thread_ != nullptr;
 }
 
+bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
+                                    const std::string &name,
+                                    std::string *error) {
+  GuestThread *existing = threads_->Current();
+  if (existing != nullptr) {
+    if (peer != 0) existing->SetJavaThreadPeer(peer);
+    if (guest_jni_env_ != 0) {
+      existing->SetJniEnv(guest_jni_env_);
+      existing->SetJniAttached(true);
+    }
+    return true;
+  }
+  GuestThread *thread = nullptr;
+  if (is_main) {
+    if (!EnsureMainThread(error)) return false;
+    thread = main_thread_;
+  } else {
+    thread = threads_->Create(error);
+    if (thread == nullptr) return false;
+  }
+  if (thread == nullptr) return false;
+  if (guest_jni_env_ != 0 && thread->jni_env() == 0) {
+    thread->SetJniEnv(guest_jni_env_);
+  }
+  thread->SetJniAttached(true);
+  if (peer != 0) thread->SetJavaThreadPeer(peer);
+  if (!name.empty()) threads_->SetThreadName(thread, name);
+  threads_->SetCurrentThread(thread);
+  return true;
+}
+
+bool NativeRuntime::BindCurrentJavaPeer(uint64_t peer) {
+  GuestThread *thread = threads_->Current();
+  if (thread == nullptr) return false;
+  thread->SetJavaThreadPeer(peer);
+  return true;
+}
+
+void NativeRuntime::DetachJavaThread() {
+  GuestThread *thread = threads_->Current();
+  if (thread == nullptr) return;
+  if (thread->is_main()) {
+    // main GuestThread 跨会话复用；只解除当前 OS 线程绑定。
+    threads_->SetCurrentThread(nullptr);
+    thread->SetJniAttached(thread->jni_env() != 0);
+    return;
+  }
+  std::string ignored;
+  threads_->FinishHostThread(thread, &ignored);
+}
+
 NativeCallResult
 NativeRuntime::CallInternal(uint64_t address,
                             const std::vector<uint64_t> &arguments) {

@@ -101,6 +101,12 @@ public:
   uint64_t AttachCurrentGuestThread();
   int DetachCurrentGuestThread();
   bool CurrentGuestThreadAttached() const;
+  // Java OS 线程接入 guest native 执行上下文：每个 Java 线程一个 GuestThread
+  // （main 复用 main_thread_），绑定在调用 OS 线程的 thread_local current 上。
+  bool AttachJavaThread(uint64_t peer, bool is_main, const std::string& name,
+                        std::string* error);
+  bool BindCurrentJavaPeer(uint64_t peer);
+  void DetachJavaThread();
   bool SetGuestPageSize(uint32_t page_size, std::string *error);
   bool SendProcessSignal(int signal_number);
   bool UnloadGuestModule(uint64_t module_base, std::string *error) {

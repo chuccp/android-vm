@@ -1,23 +1,33 @@
 #pragma once
 
-#include "core/builtins_api/common.h"
+#include <cstddef>
+
+#include "core/vm_types.h"
 
 namespace dexvm::runtime {
+
+// guest 线程栈尺寸：一个 guest Java 线程对应一个宿主 OS 线程（4MB 栈）。
+inline constexpr unsigned kGuestStackBytes = 4u * 1024 * 1024;
+using GuestMainFn = bool (*)(VMState& state, void* arg);
+bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg);
+template <typename Fn>
+bool RunGuestMain(VMState& state, Fn fn) {
+  return RunGuestMainImpl(
+      state, [](VMState& s, void* arg) { return (*static_cast<Fn*>(arg))(s); }, &fn);
+}
 
 ObjHeader* EnsureOomReserve(VMState& state);
 long long GuestRunBudgetMs();
 const char* GuestRunFailureReason();
 void GuestRuntimeReset(VMState* state);
-const GuestSchedOps* GuestSched();
+VObject* MainThreadPeer(VMState& state);
 void GuestYieldPoint();
 void MonitorEnterImpl(VMState& state, ObjHeader* obj);
 bool MonitorExitImpl(VMState& state, ObjHeader* obj);
 Value ObjNotify(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ObjNotifyAll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
-bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg);
 void SetGuestRunBudgetMs(long long ms);
-void SetGuestSchedOps(const GuestSchedOps* ops);
 Value ThreadCurrentThread(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -32,7 +42,7 @@ Value UnsafePark(VMState& state, VObject* self, const Value* args, size_t n, boo
 Value UnsafeUnpark(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
 // Narrow Guest Java Vm*Host seams. Public Thread/monitor/park classes own their
-// observable state; these functions only expose GuestTask, scheduler, monitor
+// observable state; these functions only expose OS-thread runtime, monitor
 // owner-table and per-Thread storage mechanics to those Java classes.
 Value VmThreadInitialize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadInitializeMain(VMState& state, VObject* self, const Value* args, size_t n,

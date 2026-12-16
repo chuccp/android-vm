@@ -205,6 +205,8 @@ mkdir -p "$OUT/bin"
   -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I "$CPP" \
   "$CPP"/core/*.cc \
+  "$CPP/runtime_lib/timer_queue.cc" \
+  "$CPP/tests/core/host_bridge_stubs.cc" \
   "$CPP/memory/heap.cc" \
   "$CPP"/dex/*.cc \
   "$CPP/tests/core/clinit_stress_smoke.cc" \

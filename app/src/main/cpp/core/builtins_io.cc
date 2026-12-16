@@ -18,6 +18,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <thread>
 #include <time.h>
 #include <unordered_map>
 #include <utility>
@@ -1348,7 +1349,6 @@ namespace {
 // 阻塞原语协程化：poll 切片 + 调度器让出（单 carrier 下不独占执行流）。
 // 返回 1=就绪 0=超时(deadline 到) -1=错误（errno 保留）。
 int CooperativePoll(int fd, short events, long long deadline_ms) {
-  const GuestSchedOps* ops = GuestSched();
   for (;;) {
     struct pollfd pfd{};
     pfd.fd = fd;
@@ -1359,31 +1359,20 @@ int CooperativePoll(int fd, short events, long long deadline_ms) {
     } while (pr < 0 && errno == EINTR);
     if (pr < 0) return -1;
     if (pr > 0) return 1;
-    long long now = (ops != nullptr && ops->now_ms != nullptr)
-                        ? ops->now_ms()
-                        : std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch())
-                              .count();
+    long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
     if (deadline_ms >= 0 && now >= deadline_ms) return 0;
     int slice = 20;
     if (deadline_ms >= 0 && deadline_ms - now < slice) {
       slice = static_cast<int>(deadline_ms - now);
     }
     if (slice <= 0) return 0;
-    if (ops != nullptr) {
-      ops->wait(kGuestWaitJoin, now + slice, [](void*) -> bool { return false; }, nullptr);
-    } else {
-      struct timespec ts{};
-      ts.tv_sec = 0;
-      ts.tv_nsec = slice * 1000000L;
-      ::nanosleep(&ts, nullptr);
-    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(slice));
   }
 }
 
 long long MonotonicNowMs() {
-  const GuestSchedOps* ops = GuestSched();
-  if (ops != nullptr && ops->now_ms != nullptr) return ops->now_ms();
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();

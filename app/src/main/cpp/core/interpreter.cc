@@ -15,6 +15,8 @@
 //   这样 32-bit vreg 槽宽下引用/wide 无损（宿主 64 位指针不可截断）。
 //   regs 容量 = 2 * (registers_size + 1)；payload[registers_size] 为返回值槽。
 #include "core/interpreter.h"
+#include "core/execution_context.h"
+#include "core/thread_runtime.h"
 
 #include <atomic>
 #include <cctype>
@@ -367,6 +369,16 @@ uint64_t LoadSlot(const void* p) {
 }
 
 void StoreSlot(void* p, uint64_t v) { std::memcpy(p, &v, sizeof(v)); }
+
+// 字段槽恒为 8 字节对齐槽；volatile 字段必须走原子访存（ARM64 弱内存序下
+// 单纯 fence + 非原子读写会被编译器重排/缓存且构成 C++ 数据竞争）。
+uint64_t LoadSlotVolatile(const void* p) {
+  return __atomic_load_n(reinterpret_cast<const uint64_t*>(p), __ATOMIC_ACQUIRE);
+}
+
+void StoreSlotVolatile(void* p, uint64_t v) {
+  __atomic_store_n(reinterpret_cast<uint64_t*>(p), v, __ATOMIC_RELEASE);
+}
 
 // ---- 类初始化（<clinit> 失败包装 ExceptionInInitializerError）----
 
@@ -1824,10 +1836,8 @@ bool BuildJniStringCtor(VMState& state, VMethod* ctor, const Value* args, size_t
 constexpr uintptr_t kStackGuardSlack = 512u * 1024u;
 
 bool StackGuardTripped(VMState& state) {
-  const GuestSchedOps* ops = GuestSched();
-  if (ops == nullptr || ops->current_stack_bounds == nullptr) return false;
   uintptr_t lo = 0;
-  if (!ops->current_stack_bounds(&lo, nullptr) || lo == 0) return false;
+  if (!CurrentGuestThreadStackBounds(&lo, nullptr) || lo == 0) return false;
   uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
   if (sp <= lo || sp - lo < kStackGuardSlack) {
     state.ThrowNew("Ljava/lang/StackOverflowError;",
@@ -2584,11 +2594,7 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg
   frame.insns = code->insns;
   frame.dex_pc = 0;
   frame.caller = state.frame_stack.empty() ? nullptr : state.frame_stack.back();
-  {
-    const GuestSchedOps* ops = GuestSched();
-    frame.owner = (ops != nullptr && ops->current_task != nullptr) ? ops->current_task()
-                                                                  : nullptr;
-  }
+  frame.owner = CurrentGuestThreadHandle();
   // +1 个 payload 为返回值槽
   frame.regs.assign(2u * (code->registers_size + 1u), 0u);
 
@@ -2773,6 +2779,11 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
   bool have_delivered = false;
   uint32_t cancellation_poll = 0;
 
+  struct InterpreterDepthGuard {
+    ~InterpreterDepthGuard() { GuestThreadLeaveInterpreter(); }
+  } depth_guard;
+  GuestThreadEnterInterpreter();
+
   state.frame_stack.push_back(&frame);
   // M4.4：frame_stack 为多 GuestTask 共享的活跃帧集（GC root / 抛点栈快照）。
   // fiber 换出使各 task 的 push/pop 跨 task 交错，pop_back 会误摘他人帧
@@ -2792,8 +2803,9 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
   } guard{&state.frame_stack.get(), &frame};
 
   for (;;) {
-    if ((++cancellation_poll & 0xffu) == 0 && GuestExecutionCancelled()) {
-      return false;
+    if ((++cancellation_poll & 0xffu) == 0) {
+      if (GuestExecutionCancelled()) return false;
+      GuestSafepointPoll();
     }
     // 异常停步：当前 frame 查 handler；未命中 unwind 递交 caller
     if (state.HasPendingException()) {
@@ -3500,8 +3512,10 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
           }
           break;
         }
+        const bool field_volatile = (f->access_flags & 0x40u) != 0;  // ACC_VOLATILE
         if (is_get) {
-          uint64_t bits = NarrowRead(n, LoadSlot(slot_ptr));
+          uint64_t bits = NarrowRead(
+              n, field_volatile ? LoadSlotVolatile(slot_ptr) : LoadSlot(slot_ptr));
           if (n == Narrow::kRef) {
             // 字段引用读出即校验（脏槽位型诊断直接指向字段）。
             // 槽来源注记：declaring/name/type/@offset + receiver（死对象槽的
@@ -3563,7 +3577,12 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
             }
           }
 #endif
-          StoreSlot(slot_ptr, NarrowWrite(n, GetP(frame, a4)));
+          const uint64_t field_bits = NarrowWrite(n, GetP(frame, a4));
+          if (field_volatile) {
+            StoreSlotVolatile(slot_ptr, field_bits);
+          } else {
+            StoreSlot(slot_ptr, field_bits);
+          }
         }
         break;
       }
@@ -3597,8 +3616,7 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
 #if defined(__ANDROID__)
         if (dbg_sget) {
           std::string fs;
-          const GuestSchedOps* gs = GuestSched();
-          void* mtask = gs != nullptr && gs->current_task != nullptr ? gs->current_task() : nullptr;
+          void* mtask = CurrentGuestThreadHandle();
           for (size_t fi = 0; fi < state.frame_stack.size() && fi < 10; fi++) {
             Frame* fr = state.frame_stack[state.frame_stack.size() - 1 - fi];
             if (fr == nullptr || fr->method == nullptr) continue;
@@ -3661,8 +3679,12 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
           }
           break;
         }
+        const bool static_volatile = (f->access_flags & 0x40u) != 0;
         if (is_get) {
-          uint64_t bits = NarrowRead(n, static_cast<uint64_t>(slot.l));
+          uint64_t raw_bits = static_volatile
+                                  ? LoadSlotVolatile(&slot)
+                                  : static_cast<uint64_t>(slot.l);
+          uint64_t bits = NarrowRead(n, raw_bits);
 #if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
           // TEMP DIAG: ObjectMapper 静态默认值（clinit 执行面；事后移除）。
           if (n == Narrow::kRef && f->declaring != nullptr &&
@@ -3686,7 +3708,12 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
           }
           SetP(frame, aa, bits);
         } else {
-          slot.l = static_cast<int64_t>(NarrowWrite(n, GetP(frame, aa)));
+          const uint64_t bits = NarrowWrite(n, GetP(frame, aa));
+          if (static_volatile) {
+            StoreSlotVolatile(&slot, bits);
+          } else {
+            slot.l = static_cast<int64_t>(bits);
+          }
         }
         break;
       }

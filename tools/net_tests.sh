@@ -83,6 +83,8 @@ echo "==== compile net_smoke ===="
 mkdir -p "$OUT"
 SOURCES=(
   "$CPP"/core/*.cc
+  "$CPP/runtime_lib/timer_queue.cc" \
+  "$CPP/tests/core/host_bridge_stubs.cc" \
   "$CPP/memory/heap.cc"
   "$CPP/apk_resources/session.cc"
   "$CPP/classpath/loader_registry.cc"

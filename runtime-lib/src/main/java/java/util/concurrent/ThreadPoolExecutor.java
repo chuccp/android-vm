@@ -367,15 +367,17 @@ public class ThreadPoolExecutor implements ExecutorService {
         }
     }
 
+    protected Thread createWorkerThread(Runnable task) {
+        return threadFactory == null ? new Thread(task) : threadFactory.newThread(task);
+    }
+
     private void addWorker() {
         Worker worker = new Worker();
         worker.next = firstWorker;
         firstWorker = worker;
         workerCount++;
         largestPoolSize = Math.max(largestPoolSize, workerCount);
-        Thread thread = threadFactory == null
-                ? new Thread(worker)
-                : threadFactory.newThread(worker);
+        Thread thread = createWorkerThread(worker);
         if (thread == null) {
             removeWorker(worker);
             throw new RejectedExecutionException("thread factory returned null");

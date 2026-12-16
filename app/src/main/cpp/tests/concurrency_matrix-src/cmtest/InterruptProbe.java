@@ -1,5 +1,6 @@
 package cmtest;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
@@ -120,10 +121,12 @@ public class InterruptProbe {
         // 4) ReentrantLock.lockInterruptibly 中断：IE 抛出
         lockInterrupted = false;
         final boolean[] lockVmGap = new boolean[1];
+        final CountDownLatch lockHeld = new CountDownLatch(1);
         Thread lockOwner = new Thread(new Runnable() {
             public void run() {
                 LOCK.lock();
                 try {
+                    lockHeld.countDown();
                     sleep(1_000L);
                 } finally {
                     LOCK.unlock();
@@ -147,6 +150,10 @@ public class InterruptProbe {
             }
         }, "cm-lock-waiter");
         lockOwner.start();
+        try {
+            lockHeld.await();
+        } catch (InterruptedException ignored) {
+        }
         lockWaiter.start();
         sleep(10L);
         lockWaiter.interrupt();

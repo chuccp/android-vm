@@ -339,6 +339,9 @@ std::map<VMState*, JNIEnvExt*>& EnvRegistry() {
 }
 
 JNIEnvExt* FindEnvForState(VMState* state) {
+  if (JNIEnvExt* cur = CurrentThreadJNIEnv()) {
+    if (state == nullptr || cur->vmstate == state) return cur;
+  }
   std::lock_guard<std::mutex> lock(EnvRegistryMu());
   auto it = EnvRegistry().find(state);
   return it == EnvRegistry().end() ? nullptr : it->second;

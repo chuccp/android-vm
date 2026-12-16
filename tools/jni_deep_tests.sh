@@ -92,9 +92,6 @@ SOURCES=(
   "$CPP"/dex/leb128.cc
   "$CPP"/dex/mutf8.cc
   "$CPP"/dex/opcodes.cc
-  "$CPP/coroutine/guest_task.cc"
-  "$CPP/coroutine/scheduler.cc"
-  "$CPP/coroutine/fiber_switch.S"
   "$CPP/tests/core/jni_deep_smoke.cc"
 )
 

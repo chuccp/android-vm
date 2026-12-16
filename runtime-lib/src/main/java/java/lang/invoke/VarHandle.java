@@ -191,10 +191,10 @@ public class VarHandle {
 
     // ---- 内存栅栏（单执行流解释器：空实现即语义；内存序后置注记） ----
 
-    public static void fullFence() { }
-    public static void acquireFence() { }
-    public static void releaseFence() { }
-    public static void storeStoreFence() { }
+    public static void fullFence() { java.lang.VmFence.seqCst(); }
+    public static void acquireFence() { java.lang.VmFence.acquire(); }
+    public static void releaseFence() { java.lang.VmFence.release(); }
+    public static void storeStoreFence() { java.lang.VmFence.release(); }
 
     // ---- 视图 ----
 
@@ -271,10 +271,18 @@ public class VarHandle {
     /**
      * 按 AccessMode 语义执行字段/数组元素读写。
      * coords：instance=[recv, (value…)]，static=[(value…)]，array=[arr, index, (value…)]。
-     * 内存序（volatile/acquire/release/opaque）在本 VM 等价 plain（解释器单执行流，
-     * 内存序语义随协程/多执行流后置）；weak CAS 无 spurious failure（弱语义超集）。
+     * OS 线程模型：所有 access 在全局互斥锁内执行，CAS/getAndAdd 为原子读改写；
+     * 锁的获取/释放同时提供 volatile/acquire/release 可见性；weak CAS 无 spurious failure。
      */
+    private static final Object ATOMIC_LOCK = new Object();
+
     public final Object access(int mode, Object... coords) {
+        synchronized (ATOMIC_LOCK) {
+            return accessLocked(mode, coords);
+        }
+    }
+
+    private Object accessLocked(int mode, Object... coords) {
         AccessMode[] modes = AccessMode.values();
         if (mode < 0 || mode >= modes.length) {
             throw new IllegalArgumentException("bad access mode " + mode);

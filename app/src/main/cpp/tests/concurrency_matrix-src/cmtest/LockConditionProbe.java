@@ -1,5 +1,7 @@
 package cmtest;
 
+import java.util.concurrent.CountDownLatch;
+
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -40,10 +42,12 @@ public class LockConditionProbe {
 
         // 1) tryLock(5ms) 对被持锁超时 false
         ReentrantLock lock = new ReentrantLock();
+        final CountDownLatch ownerHeld = new CountDownLatch(1);
         Thread owner = new Thread(new Runnable() {
             public void run() {
                 lock.lock();
                 try {
+                    ownerHeld.countDown();
                     sleep(80L);
                 } finally {
                     lock.unlock();
@@ -51,7 +55,10 @@ public class LockConditionProbe {
             }
         }, "cm-timed-owner");
         owner.start();
-        sleep(10L);
+        try {
+            ownerHeld.await();
+        } catch (InterruptedException ignored) {
+        }
         boolean acquired = false;
         try {
             acquired = lock.tryLock(5L, TimeUnit.MILLISECONDS);

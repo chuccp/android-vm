@@ -1,3 +1,4 @@
+#include "core/thread_runtime.h"
 #include "diagnostics/device_exam/device_exam_api.h"
 
 #include <dlfcn.h>
@@ -2533,7 +2534,6 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
   ExamDeviceContext* prev_exam = g_exam;
   g_exam = &ctx;
-  dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
   // Interactive sessions are long-lived. Keep a multi-day safety budget
   // instead of the one-shot exam budget, otherwise an untouched VM exits
   // mid-flight after 30 minutes and all subsequent input is rejected.
@@ -2634,7 +2634,6 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         int64_t session_presented = 0;
         dexvm::bridge::ViewSnapshot last_snap =
             dexvm::bridge::BuildSnapshotFromGuest(s, content);
-        const dexvm::runtime::GuestSchedOps* sched = dexvm::runtime::GuestSched();
         auto previous_tick = std::chrono::steady_clock::now();
         auto last_idle_probe = previous_tick - std::chrono::milliseconds(1000);
         auto fast_frames_until = previous_tick;
@@ -3219,20 +3218,19 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   ? paced_ms
                   : 50;
           ui_dispatcher.ExitUiTask();
-          if (sched != nullptr && sched->wait != nullptr && sched->now_ms != nullptr) {
+          {
+            void* self = dexvm::runtime::VmThreadCurrentHandle();
             {
               std::lock_guard<std::mutex> lk(g_session_state.mu);
-              g_session_state.waiting_task = sched->current_task == nullptr
-                  ? nullptr : sched->current_task();
+              g_session_state.waiting_task = self;
             }
-            sched->wait(0, sched->now_ms() + wait_ms, SessionWakePred,
-                        &g_session_state);
+            dexvm::runtime::VmThreadWaitExternal(self,
+                                                 dexvm::runtime::VmThreadNowMs() + wait_ms,
+                                                 SessionWakePred, &g_session_state);
             {
               std::lock_guard<std::mutex> lk(g_session_state.mu);
               g_session_state.waiting_task = nullptr;
             }
-          } else {
-            ::usleep(50 * 1000);
           }
         }
         {
@@ -3244,9 +3242,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
       }
     }
     // 收卷：生命周期链完成即停调度器（残留 guest 线程不拖住 RunGuestMain）
-    if (const dexvm::runtime::GuestSchedOps* sched = dexvm::runtime::GuestSched()) {
-      sched->request_stop();
-    }
+    dexvm::runtime::RequestGuestSessionStop();
     return true;
   });
   dexvm::runtime::SetLibraryLoader(previous_loader);
@@ -4097,8 +4093,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
       // M4.4：GuestTask 1:1 线程模型（docs 04 章 14.2）——guest 执行整体以
       // main GuestTask 进协程调度器（Thread.start/join、Object.wait 的协程
       // wait/wake 要求 guest 执行处于 guest task 上下文）。
-      dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
-      // 设备考 guest 全程预算放大（默认 60s 只救死锁；SecNeo 解密/业务链深跑
+          // 设备考 guest 全程预算放大（默认 60s 只救死锁；SecNeo 解密/业务链深跑
       // 数分钟，60s 命中 = mid-flight 放弃、被误报 "unknown signal"——见
       // GuestRunFailureReason 归因）。30min 仍是 hang 安全网。
       dexvm::runtime::SetGuestRunBudgetMs(30ll * 60 * 1000);
@@ -4115,10 +4110,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
               // GuestSchedOps.request_stop 语义）：调度器残留 guest 线程（juc
               // 线程池常驻 worker）不再把 run_main 拖到 30min 预算——链完成即
               // 产出报告（预算仍兜底中途 hang）。
-              if (const dexvm::runtime::GuestSchedOps* sched =
-                      dexvm::runtime::GuestSched()) {
-                sched->request_stop();
-              }
+              dexvm::runtime::RequestGuestSessionStop();
               return true;
             });
           },
@@ -4216,9 +4208,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
       bool replay_ok = true;
       dexvm::runtime::RunGuestMain(state, [&](dexvm::runtime::VMState& s) -> bool {
         replay_ok = dexvm::runtime::InvokeMethod(s, clinit, nullptr, 0, &rv);
-        if (const dexvm::runtime::GuestSchedOps* sched = dexvm::runtime::GuestSched()) {
-          sched->request_stop();
-        }
+        dexvm::runtime::RequestGuestSessionStop();
         return true;
       });
       dexvm::runtime::GuestRuntimeReset(&state);

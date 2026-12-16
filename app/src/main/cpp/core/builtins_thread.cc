@@ -1,24 +1,29 @@
-// GuestTask、monitor owner/wait、park/wake 和线程终止 seam。
+// OS 线程模型下的 guest 线程运行时：一个 Java Thread = 一个宿主 OS 线程。
+//
 // 公开 Thread/ThreadGroup/UEH/LockSupport/ThreadLocal 由 runtime-lib Java
-// 持有；本文件不再注册同名内建类，只向 Vm*Host facade 提供执行机能力。
-
+// 持有；本文件只实现 VmThread/VmMonitor/VmPark 及解释器 monitor/阻塞原语、
+// 线程生命周期、GC 安全点与栈根枚举。旧协程调度器（coroutine/）已删除：
+// 不再有 fiber/carrier/GuestTask 概念。
 #include "core/builtins.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <new>
+#include <pthread.h>
 #include <set>
 #include <string>
+#include <thread>
 #include <time.h>
 #include <unordered_map>
 #include <utility>
@@ -43,6 +48,7 @@
 #include "core/execution_context.h"
 #include "core/gc.h"
 #include "core/host_java.h"
+#include "core/thread_runtime.h"
 
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
@@ -51,7 +57,7 @@
 #include "framework/view_root_runtime.h"
 #include "classpath/loader_registry.h"
 #include "apk_resources/session.h"
-
+#include "memory/heap.h"
 
 #include "core/builtins_api/common.h"
 #include "core/builtins_api/system.h"
@@ -69,123 +75,253 @@
 namespace dexvm::runtime {
 using namespace object_access;
 
-// ---- M4.4 Guest 线程运行时（docs 04 章 14.2/14.8）----
-// Thread.start/join/interrupt、Object.wait/notify/notifyAll、Unsafe.park/unpark
-// 的协程接线。线程模型口径：Thread.start() 创建 GuestTask（1:1 语义线程），
-// 动态线程数、单执行流协程泵。scheduler 经 coroutine/scheduler_ops.h 接缝
-// 调入 coroutine/（不链 coroutine/ 的既有宿主脚本零改，退化旧单流）。
-// 簿记仅在 guest 执行流上访问（M1 单 carrier；wake 与谓词变更同点完成，
-// 防 lost wake 在单流下天然成立，docs 04 章 14.8）。
 namespace {
 
-// ---- 多 Carrier 会话态（docs/multi-carrier-coroutine-implementation.md §7.3）----
-// 线程/monitor 注册表不再 thread_local：多 Carrier 跑在同一进程的不同 OS 线程，
-// 各看各的一份会让 Thread.currentThread()/monitor 归属全错。改为进程级共享，
-// 假定同一进程同一时刻只有一个活跃 VM 会话（AppProcessManager 只有一个 active_id_）。
-//
+// ---- 全局线程注册表 ----
 // 锁纪律：
-//   1. 阻塞原语的谓词在调度器 wait_mu_ 内调用，谓词一律无锁（字段全原子）；
-//      若谓词内取 g_thread_mu，会出现「持 wait_mu_ 等 g_thread_mu，而 g_thread_mu
-//      持有者正在 STW 等本 P ack」的互等死锁。
-//   2. g_thread_mu 内不得做 VM 分配（ThrowNew / InvokeMethod 会触发 GC -> STW），
-//      也不得调 ops->wait / ops->wake（wake 会取调度器 wait_mu_）。
-//   3. 唤醒方：先在锁内改状态，释放 g_thread_mu 之后再 wake。
-std::mutex g_thread_mu;
-std::atomic<const GuestSchedOps*> g_guest_sched_ops{nullptr};
+//   1. g_thread_mu 保护线程/monitor 状态；持锁期间不做 VM 分配、不调用
+//      InvokeMethod/ThrowNew（可能触发 GC）。需要抛异常的路径先在锁内记下
+//      结果，放锁后再抛。
+//   2. 谓词在 g_thread_mu 内执行，只读本表字段。
+struct VmThreadContext;
 
-struct GuestThreadCtx {
+struct MonitorRec {
+  VClass* klass = nullptr;
+  VmThreadContext* owner = nullptr;
+  uint32_t count = 0;
+  std::vector<VmThreadContext*> entry_waiters;
+  std::vector<VmThreadContext*> wait_waiters;
+};
+
+struct VmThreadContext {
   VMState* state = nullptr;
-  VObject* thread = nullptr;   // Java Thread peer
-  // 跨 Carrier 可读写的标志一律原子（谓词无锁读，见上锁纪律 1）。
-  std::atomic<void*> task{nullptr};   // guest task 句柄（GuestSchedOps::spawn）
+  VObject* thread = nullptr;  // Java Thread peer
+  int64_t tid = 0;
+  bool is_main = false;
+  std::thread::id host_id{};
+  std::mutex mu;  // 本线程等待锁（配合 g_thread_mu 使用）
+  std::condition_variable cv;
+  ExecutionContext* exec_ctx = nullptr;
   std::atomic<bool> started{false};
   std::atomic<bool> completed{false};
+  // OS 线程入口函数真正离开执行环境（宿主栈退出）后置位；会话收尾等待它。
+  std::atomic<bool> host_exited{false};
   std::atomic<bool> daemon{false};
   std::atomic<bool> interrupted{false};
-  std::atomic<bool> park_permit{false};  // LockSupport permit（sticky，至多 1）
-  // getState 投影（Thread.State）：0=运行态 1=BLOCKED 2=WAITING 3=TIMED_WAITING
-  // （各阻塞原语挂起前置位、返回后复位）
+  std::atomic<bool> park_permit{false};
   std::atomic<int> wait_state{0};
-  std::atomic<bool> wait_notified{false};  // Object.wait 被 notify 唤醒标记
-  int64_t tid = 0;
-  std::vector<void*> joiners;  // Thread.join 等待者 task 句柄（g_thread_mu 保护）
+  std::atomic<bool> wait_notified{false};
+  // 原生上下文（GuestThread/JNIEnv）生命周期 token
+  void* native_token = nullptr;
+  // OS 栈边界（GC 保守扫描 / 栈护栏）
+  std::atomic<uintptr_t> stack_low{0};
+  std::atomic<uintptr_t> stack_high{0};
 };
 
-// monitor 侧表（owner/等待队列/重入计数）。
-// 对照 docs 04 章 14.8：monitor waiter list + 防 lost wake 协议。
-struct MonitorRec {
-  VClass* klass = nullptr;  // 地址复用陈旧校验（GC 防御）
-  // owner 原子：MonitorEnter 的等待谓词在调度器 wait_mu_ 内无锁读它。
-  std::atomic<GuestThreadCtx*> owner{nullptr};
-  uint32_t count = 0;
-  std::vector<GuestThreadCtx*> entry_waiters;  // 争用者（mutex waiter list）
-  std::vector<GuestThreadCtx*> wait_waiters;   // Object.wait 池
-};
+std::mutex g_thread_mu;
+thread_local VmThreadContext* g_current_ctx = nullptr;
 
 std::atomic<bool> g_in_guest_main{false};
 std::atomic<bool> g_main_done{false};
-std::atomic<GuestThreadCtx*> g_main_ctx{nullptr};
+std::atomic<bool> g_session_stop_requested{false};
+std::atomic<VmThreadContext*> g_main_ctx{nullptr};
 std::atomic<VMState*> g_session_state{nullptr};
-// 主线程 Thread peer 单例（tid=1）。公开 Thread 字段由 Guest Java 持有；
-// 执行机只用 ctx_by_thread/ctx_by_task 保存当前 GuestTask 身份。
-std::unordered_map<void*, GuestThreadCtx*> g_ctx_by_task;      // g_thread_mu 保护
-std::unordered_map<VObject*, GuestThreadCtx*> g_ctx_by_thread;  // g_thread_mu 保护
-std::unordered_map<ObjHeader*, MonitorRec> g_monitors;          // g_thread_mu 保护
-int64_t g_tid_counter = 1;  // 1 = 主线程（g_thread_mu 保护）
-// 设备考 guest 全程预算（默认 60s 救死锁；设备按需 SetGuestRunBudgetMs 放大——
-// 预算中止归 GuestRunFailureReason，非信号失败不报 "unknown signal"）
+std::unordered_map<VObject*, VmThreadContext*> g_ctx_by_thread;  // g_thread_mu
+std::map<ObjHeader*, MonitorRec> g_monitors;            // g_thread_mu
+std::vector<VmThreadContext*> g_all_ctxs;                        // g_thread_mu
+int64_t g_tid_counter = 1;  // 1 = 主线程（g_thread_mu）
 std::atomic<long long> g_guest_run_budget_ms{60000};
-std::string g_guest_run_error;  // g_thread_mu 保护（诊断读用 GuestRunFailureReason）
-// kGuestStackBytes 见 core/builtins.h（main GuestTask 与 Thread.start 同口径）
+std::string g_guest_run_error;  // g_thread_mu
 
-const GuestSchedOps* SchedOps() {
-  return g_guest_sched_ops.load(std::memory_order_acquire);
+std::atomic<const VmThreadLifecycleHooks*> g_lifecycle_hooks{nullptr};
+
+// ---- GC STW 屏障 ----
+std::mutex g_stw_mu;
+std::condition_variable g_stw_cv;
+bool g_stw_requested = false;
+
+std::condition_variable g_main_wait_cv;
+
+// 主入口结果
+struct MainPayload {
+  VMState* state = nullptr;
+  GuestMainFn fn = nullptr;
+  void* arg = nullptr;
+  bool ok = false;
+  bool done = false;
+  std::mutex mu;
+  std::condition_variable cv;
+};
+
+
+bool GuestCancelledFor(VMState* state) {
+  if (state != nullptr &&
+      state->execution_cancel_requested.load(std::memory_order_acquire)) {
+    return true;
+  }
+  return g_session_stop_requested.load(std::memory_order_acquire);
 }
 
-GuestThreadCtx* CurrentCtx() {
-  const GuestSchedOps* ops = SchedOps();
-  if (ops == nullptr || ops->current_task == nullptr) return nullptr;
-  void* t = ops->current_task();
-  if (t == nullptr) return nullptr;
-  std::lock_guard<std::mutex> lock(g_thread_mu);
-  auto it = g_ctx_by_task.find(t);
-  return it != g_ctx_by_task.end() ? it->second : nullptr;
-}
+VmThreadContext* CurrentCtx() { return g_current_ctx; }
 
-GuestThreadCtx* CtxOfThreadLocked(VObject* thread) {
+VmThreadContext* CtxOfThreadLocked(VObject* thread) {
   if (thread == nullptr) return nullptr;
   auto it = g_ctx_by_thread.find(thread);
   return it != g_ctx_by_thread.end() ? it->second : nullptr;
 }
 
-GuestThreadCtx* CtxOfThread(VObject* thread) {
+VmThreadContext* CtxOfThread(VObject* thread) {
   if (thread == nullptr) return nullptr;
   std::lock_guard<std::mutex> lock(g_thread_mu);
   return CtxOfThreadLocked(thread);
 }
 
-GuestThreadCtx* EnsureCtx(VMState& state, VObject* thread) {
-  std::lock_guard<std::mutex> lock(g_thread_mu);
-  GuestThreadCtx* ctx = CtxOfThreadLocked(thread);
+VmThreadContext* EnsureCtxLocked(VMState& state, VObject* thread) {
+  VmThreadContext* ctx = CtxOfThreadLocked(thread);
   if (ctx != nullptr) return ctx;
-  ctx = new GuestThreadCtx();  // 随进程存活（Thread peer 身份簿记）
+  ctx = new VmThreadContext();  // 会话期存活（Thread peer 身份簿记）
   ctx->state = &state;
   ctx->thread = thread;
   ctx->tid = ++g_tid_counter;
   g_ctx_by_thread[thread] = ctx;
+  g_all_ctxs.push_back(ctx);
   return ctx;
 }
 
-// 锁外唤醒：调用方必须已释放 g_thread_mu（wake 会取调度器 wait_mu_）。
-void WakeCtxTaskOutsideLock(GuestThreadCtx* ctx, int kind) {
-  if (ctx == nullptr) return;
-  void* task = ctx->task.load(std::memory_order_acquire);
-  const GuestSchedOps* ops = SchedOps();
-  if (task != nullptr && ops != nullptr && ops->wake != nullptr) ops->wake(task, kind);
+VmThreadContext* EnsureCtx(VMState& state, VObject* thread) {
+  std::lock_guard<std::mutex> lock(g_thread_mu);
+  return EnsureCtxLocked(state, thread);
 }
 
-// 当前线程身份按 GuestTask 查询；主流程使用 main peer 单例。Looper 的
-// GuestVmState.thread_looper 身份键与同一 Thread peer 对应。
+void RecordStackBounds(VmThreadContext* ctx) {
+  if (ctx == nullptr) return;
+  uintptr_t low = 0, high = 0;
+#if defined(__APPLE__)
+  void* top = pthread_get_stackaddr_np(pthread_self());
+  size_t sz = pthread_get_stacksize_np(pthread_self());
+  if (top != nullptr && sz > 0) {
+    high = reinterpret_cast<uintptr_t>(top);
+    low = high - sz;
+  }
+#else
+  pthread_attr_t attr;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    void* base = nullptr;
+    size_t sz = 0;
+    if (pthread_attr_getstack(&attr, &base, &sz) == 0 && base != nullptr && sz > 0) {
+      low = reinterpret_cast<uintptr_t>(base);
+      high = low + sz;
+    }
+    pthread_attr_destroy(&attr);
+  }
+#endif
+  ctx->stack_low.store(low, std::memory_order_release);
+  ctx->stack_high.store(high, std::memory_order_release);
+}
+
+void NotifyCv(VmThreadContext* ctx) {
+  if (ctx != nullptr) ctx->cv.notify_all();
+}
+
+void NotifyAllCtxsLocked() {
+  for (VmThreadContext* c : g_all_ctxs) c->cv.notify_all();
+}
+
+// 在 g_thread_mu + ctx->mu 保护下等待：谓词成立、超时、取消或 session stop。
+// 返回值：1 = 谓词成立；0 = 超时；-1 = 取消/stop。
+using PredFn = bool (*)(void*);
+int WaitCtxLocked(std::unique_lock<std::mutex>& ulock, VmThreadContext* me,
+                  long long deadline_ms, bool (*pred)(void*), void* arg) {
+  auto* use_ctx = me != nullptr ? me : g_current_ctx;
+  (void)use_ctx;
+  std::unique_lock<std::mutex> own;
+  std::mutex* wait_mu = &g_thread_mu;
+  (void)wait_mu;
+  // 调用方已持有 g_thread_mu；用 me->mu 作为条件变量锁不合适，直接在该锁上
+  // 等待。所有状态变更都在 g_thread_mu 下，并用 cv.notify_all 唤醒。
+  VMState* st = me != nullptr ? me->state : nullptr;
+  if (me != nullptr && me->exec_ctx != nullptr) {
+    me->exec_ctx->blocked_at_safepoint.store(true, std::memory_order_release);
+  }
+  auto cleanup = [&] {
+    if (me != nullptr && me->exec_ctx != nullptr) {
+      me->exec_ctx->blocked_at_safepoint.store(false, std::memory_order_release);
+    }
+  };
+  auto timed = deadline_ms >= 0;
+  auto tp = timed ? std::chrono::steady_clock::time_point(
+                        std::chrono::milliseconds(deadline_ms))
+                  : std::chrono::steady_clock::time_point::max();
+  for (;;) {
+    if (GuestCancelledFor(st)) {
+      cleanup();
+      return -1;
+    }
+    if (pred != nullptr && pred(arg)) {
+      cleanup();
+      return 1;
+    }
+    if (timed && std::chrono::steady_clock::now() >= tp) {
+      cleanup();
+      return 0;
+    }
+    // 无期限等待也要能被取消：分片等待并复查取消标志。
+    auto slice_end = timed
+                         ? std::min(tp, std::chrono::steady_clock::now() +
+                                            std::chrono::milliseconds(20))
+                         : std::chrono::steady_clock::now() +
+                               std::chrono::milliseconds(20);
+    if (me != nullptr) {
+      me->cv.wait_until(ulock, slice_end);
+    } else {
+      ulock.unlock();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      ulock.lock();
+    }
+  }
+}
+
+long long NowSteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+long long NowWallMs() {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  return static_cast<long long>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
+}
+
+bool PredCompleted(void* raw) { return static_cast<VmThreadContext*>(raw)->completed.load(); }
+bool PredInterrupted(void* raw) {
+  return static_cast<VmThreadContext*>(raw)->interrupted.load();
+}
+bool PredNotifiedOrInterrupted(void* raw) {
+  auto* me = static_cast<VmThreadContext*>(raw);
+  return me->wait_notified.load() || me->interrupted.load();
+}
+bool PredParkedOrInterrupted(void* raw) {
+  auto* me = static_cast<VmThreadContext*>(raw);
+  return me->park_permit.load() || me->interrupted.load();
+}
+
+void WakeCtx(VmThreadContext* ctx) {
+  if (ctx != nullptr) ctx->cv.notify_all();
+}
+
+bool ThrowIfInterrupted(VMState& state, VmThreadContext* me, bool* ok) {
+  bool was = false;
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    was = me->interrupted.exchange(false, std::memory_order_acq_rel);
+  }
+  if (!was) return false;
+  state.ThrowNew("Ljava/lang/InterruptedException;", "thread interrupted");
+  *ok = false;
+  return true;
+}
+
 VMethod* FindStaticDirectMethod(VClass* klass, const char* name, const char* return_type) {
   if (klass == nullptr) return nullptr;
   for (VMethod& method : klass->direct_methods) {
@@ -221,23 +357,44 @@ VObject* MainThreadPeerImpl(VMState& state) {
   return state.guest.main_thread;
 }
 
-VObject* EnsureMainThreadObj(VMState& state) {
-  return MainThreadPeerImpl(state);
+VObject* EnsureMainThreadObj(VMState& state) { return MainThreadPeerImpl(state); }
+
+void BindMainCtxThread(VMState& state, VmThreadContext* ctx, VObject* peer) {
+  if (ctx == nullptr || peer == nullptr) return;
+  bool newly = false;
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    if (ctx->thread == nullptr) {
+      ctx->thread = peer;
+      newly = true;
+      if (CtxOfThreadLocked(peer) == nullptr) g_ctx_by_thread[peer] = ctx;
+    }
+  }
+  if (newly && ctx->native_token != nullptr) {
+    const VmThreadLifecycleHooks* hooks =
+        g_lifecycle_hooks.load(std::memory_order_acquire);
+    if (hooks != nullptr && hooks->bind_peer != nullptr) {
+      hooks->bind_peer(ctx->native_token, reinterpret_cast<uint64_t>(peer));
+    }
+  }
+  (void)state;
 }
 
 VObject* CurrentThreadObj(VMState& state) {
-  GuestThreadCtx* me = CurrentCtx();
-  if (me != nullptr && me->thread != nullptr) {
-    return me->thread;
+  VmThreadContext* me = CurrentCtx();
+  if (me != nullptr) {
+    if (me->thread == nullptr && me->is_main) {
+      VObject* peer = EnsureMainThreadObj(state);
+      BindMainCtxThread(state, me, peer);
+    }
+    if (me->thread != nullptr) return me->thread;
   }
   return EnsureMainThreadObj(state);
 }
 
-// 阻塞原语准入：必须在 guest task 上下文（RunGuestMain 内）。返回 nullptr
-// = 已按 InternalError 挂账。join 例外（未启动/已完成线程直返）。
-GuestThreadCtx* RequireGuestTask(VMState& state, bool* ok) {
-  GuestThreadCtx* me = CurrentCtx();
-  if (g_guest_sched_ops == nullptr || me == nullptr || me->task == nullptr) {
+VmThreadContext* RequireGuestThread(VMState& state, bool* ok) {
+  VmThreadContext* me = CurrentCtx();
+  if (me == nullptr || me->exec_ctx == nullptr) {
     state.ThrowNew("Ljava/lang/InternalError;",
                    "blocking call requires guest thread runtime (RunGuestMain)");
     *ok = false;
@@ -248,67 +405,65 @@ GuestThreadCtx* RequireGuestTask(VMState& state, bool* ok) {
 
 // ---- monitor 侧表 ----
 
-// 调用方必须持 g_thread_mu。
 MonitorRec& GetMonitorLocked(ObjHeader* obj) {
   MonitorRec& rec = g_monitors[obj];
   if (rec.klass != obj->klass) {
-    // 地址复用/失同步（GC 陈旧防御）：owner/等待者不得跨对象继承
-    bool stale = rec.klass != nullptr;
-    rec.owner.store(nullptr, std::memory_order_release);
+    rec.owner = nullptr;
     rec.count = 0;
     rec.entry_waiters.clear();
     rec.wait_waiters.clear();
     rec.klass = obj->klass;
-    if (stale) {
-      std::fprintf(stderr, "monitor: stale entry reset %p\n",
-                   static_cast<void*>(obj));
-    }
   }
   return rec;
 }
 
-// 释放全部持有（wait 路径）或最后一跳（exit 路径）后放行争用队首：
-// 授予语义（owner=队首、count=1、入 ready），唤醒即已持有（防插队/lost grant）。
-// 调用方必须持 g_thread_mu；返回被授予者，由调用方在锁外 wake。
-GuestThreadCtx* GrantEntryWaiterLocked(MonitorRec& rec) {
-  if (rec.entry_waiters.empty()) return nullptr;
-  GuestThreadCtx* w = rec.entry_waiters.front();
-  rec.entry_waiters.erase(rec.entry_waiters.begin());
-  rec.owner.store(w, std::memory_order_release);
-  rec.count = 1;
-  return w;
-}
-
-}  // namespace
-
-// 公开面（framework 侧主线程身份判定；匿名实现体转发，external linkage）。
-VObject* MainThreadPeer(VMState& state) { return MainThreadPeerImpl(state); }
-
-namespace {
-
-// ---- task 生命周期 ----
-
-std::string CallStringMethod(VMState& state, VObject* receiver, const char* method_name,
-                             const char* fallback) {
-  if (receiver == nullptr || receiver->klass == nullptr) return fallback;
-  VMethod probe;
-  probe.name = method_name;
-  probe.param_types = {};
-  probe.return_type = "Ljava/lang/String;";
-  VMethod* method = receiver->klass->FindInterfaceImpl(&probe);
-  if (method == nullptr) return fallback;
-  Value receiver_value{};
-  receiver_value.ref = reinterpret_cast<ObjHeader*>(receiver);
-  Value result{};
-  if (!InvokeMethod(state, method, &receiver_value, 1, &result) ||
-      result.ref == nullptr) {
-    if (state.HasPendingException()) state.ClearException();
-    return fallback;
+VmThreadContext* GrantEntryWaiterLocked(MonitorRec& rec) {
+  while (!rec.entry_waiters.empty()) {
+    VmThreadContext* w = rec.entry_waiters.front();
+    rec.entry_waiters.erase(rec.entry_waiters.begin());
+    if (w == nullptr || w->completed.load()) continue;
+    rec.owner = w;
+    rec.count = 1;
+    return w;
   }
-  return static_cast<VString*>(result.ref)->ToModifiedUtf8();
+  return nullptr;
 }
 
-void ReportUncaught(VMState& state, GuestThreadCtx* ctx, ObjHeader* ex) {
+void ClearMonitorForThreadLocked(VmThreadContext* ctx) {
+  for (auto& entry : g_monitors) {
+    MonitorRec& rec = entry.second;
+    auto& ew = rec.entry_waiters;
+    ew.erase(std::remove(ew.begin(), ew.end(), ctx), ew.end());
+    auto& ww = rec.wait_waiters;
+    ww.erase(std::remove(ww.begin(), ww.end(), ctx), ww.end());
+    if (rec.owner == ctx) {
+      rec.owner = nullptr;
+      rec.count = 0;
+      VmThreadContext* granted = GrantEntryWaiterLocked(rec);
+      if (granted != nullptr) granted->cv.notify_all();
+    }
+  }
+}
+
+// 线程入口/主入口完成后的收尾（g_thread_mu 内调用后唤醒锁外做）。
+void FinishThreadCommon(VmThreadContext* ctx, bool notify_main) {
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    ctx->completed.store(true, std::memory_order_release);
+    ctx->interrupted.store(false, std::memory_order_release);
+    ClearMonitorForThreadLocked(ctx);
+    for (VmThreadContext* other : g_all_ctxs) {
+      if (other != ctx) other->cv.notify_all();
+    }
+  }
+  ctx->cv.notify_all();
+  if (notify_main) {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    g_main_wait_cv.notify_all();
+  }
+}
+
+void ReportUncaught(VMState& state, VmThreadContext* ctx, ObjHeader* ex) {
   if (ctx != nullptr && ctx->thread != nullptr && ctx->thread->klass != nullptr) {
     VMethod probe;
     probe.name = "dispatchUncaughtException";
@@ -327,19 +482,47 @@ void ReportUncaught(VMState& state, GuestThreadCtx* ctx, ObjHeader* ex) {
       state.ClearException();
     }
   }
-  // Last-resort diagnostics only. Normal UEH/ThreadGroup composition runs in
-  // Guest Java through Thread.dispatchUncaughtException.
   std::string desc = ex != nullptr && ex->klass != nullptr ? ex->klass->descriptor
                                                            : "Ljava/lang/Throwable;";
-  std::string msg =
-      ex != nullptr ? CallStringMethod(state, reinterpret_cast<VObject*>(ex), "getMessage", "")
-                    : "";
-  std::string name = CallStringMethod(state, ctx != nullptr ? ctx->thread : nullptr,
-                                      "getName", "Thread");
+  std::string msg;
+  if (ex != nullptr) {
+    VMethod probe;
+    probe.name = "getMessage";
+    probe.param_types = {};
+    probe.return_type = "Ljava/lang/String;";
+    VMethod* get_msg = ex->klass != nullptr ? ex->klass->FindInterfaceImpl(&probe) : nullptr;
+    if (get_msg != nullptr) {
+      Value self{};
+      self.ref = ex;
+      Value rv{};
+      if (InvokeMethod(state, get_msg, &self, 1, &rv) && rv.ref != nullptr) {
+        msg = static_cast<VString*>(rv.ref)->ToModifiedUtf8();
+      } else if (state.HasPendingException()) {
+        state.ClearException();
+      }
+    }
+  }
+  std::string name = "Thread";
+  if (ctx != nullptr && ctx->thread != nullptr && ctx->thread->klass != nullptr) {
+    VMethod probe;
+    probe.name = "getName";
+    probe.param_types = {};
+    probe.return_type = "Ljava/lang/String;";
+    VMethod* get_name = ctx->thread->klass->FindInterfaceImpl(&probe);
+    if (get_name != nullptr) {
+      Value self{};
+      self.ref = reinterpret_cast<ObjHeader*>(ctx->thread);
+      Value rv{};
+      if (InvokeMethod(state, get_name, &self, 1, &rv) && rv.ref != nullptr) {
+        name = static_cast<VString*>(rv.ref)->ToModifiedUtf8();
+      } else if (state.HasPendingException()) {
+        state.ClearException();
+      }
+    }
+  }
   std::fprintf(stderr, "Exception in thread \"%s\" %s: %s\n", name.c_str(), desc.c_str(),
                msg.c_str());
 #if defined(__ANDROID__)
-  // 设备可见性：Android app 进程 stderr 被丢弃——未捕获异常同落 logcat。
   __android_log_print(ANDROID_LOG_ERROR, "DexVmThread",
                       "Exception in thread \"%s\" %s: %s", name.c_str(), desc.c_str(),
                       msg.c_str());
@@ -349,52 +532,98 @@ void ReportUncaught(VMState& state, GuestThreadCtx* ctx, ObjHeader* ex) {
 #endif
 }
 
-void DispatchThreadTerminated(VMState& state, GuestThreadCtx* ctx);
+void DispatchThreadTerminated(VMState& state, VmThreadContext* ctx) {
+  if (ctx == nullptr || ctx->thread == nullptr) return;
+  VMethod probe;
+  probe.name = "vmTerminated";
+  probe.param_types = {};
+  probe.return_type = "V";
+  VMethod* method = ctx->thread->klass != nullptr
+                        ? ctx->thread->klass->FindInterfaceImpl(&probe)
+                        : nullptr;
+  if (method == nullptr) return;
+  Value self{};
+  self.ref = reinterpret_cast<ObjHeader*>(ctx->thread);
+  Value result{};
+  if (!InvokeMethod(state, method, &self, 1, &result) && state.HasPendingException()) {
+    state.ClearException();
+  }
+}
 
-// Java 进程退出策略：主流程结束且无存活非 daemon 线程 -> 结束调度循环。
-// 调用方必须持 g_thread_mu；返回是否需要 request_stop（锁外执行）。
-bool MaybeRequestExitLocked(GuestThreadCtx* self) {
-  if (!g_main_done.load(std::memory_order_acquire)) return false;
-  for (auto& [task, c] : g_ctx_by_task) {
-    (void)task;
-    if (c == self) continue;
-    if (c->started.load(std::memory_order_acquire) &&
-        !c->completed.load(std::memory_order_acquire) &&
-        !c->daemon.load(std::memory_order_acquire)) {
-      return false;
+std::string ThreadPeerName(VMState& state, VObject* peer) {
+  std::string name = "Thread";
+  if (peer == nullptr || peer->klass == nullptr) return name;
+  VMethod probe;
+  probe.name = "getName";
+  probe.param_types = {};
+  probe.return_type = "Ljava/lang/String;";
+  VMethod* get_name = peer->klass->FindInterfaceImpl(&probe);
+  if (get_name != nullptr) {
+    Value self{};
+    self.ref = reinterpret_cast<ObjHeader*>(peer);
+    Value rv{};
+    if (InvokeMethod(state, get_name, &self, 1, &rv) && rv.ref != nullptr) {
+      name = static_cast<VString*>(rv.ref)->ToModifiedUtf8();
+    } else if (state.HasPendingException()) {
+      state.ClearException();
     }
   }
-  return true;
+  return name;
 }
 
-void CompleteThread(GuestThreadCtx* ctx) {
-  ctx->completed.store(true, std::memory_order_release);
-  ctx->interrupted.store(false, std::memory_order_release);
-  std::vector<void*> joiners;
-  bool should_stop = false;
-  {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    joiners.swap(ctx->joiners);
-    should_stop = MaybeRequestExitLocked(ctx);
+void EnterThreadEnv(VmThreadContext* ctx) {
+  if (ctx == nullptr) return;
+  ctx->exec_ctx = AcquireExecutionContext(ctx);
+  ctx->exec_ctx->state = ctx->state;
+  InstallExecutionContext(ctx->exec_ctx);
+  g_current_ctx = ctx;
+  RecordStackBounds(ctx);
+  const VmThreadLifecycleHooks* hooks =
+      g_lifecycle_hooks.load(std::memory_order_acquire);
+  bool ok = true;
+  if (hooks != nullptr && hooks->enter != nullptr) {
+    // 递归进入 guest 线程（嵌套 RunGuestMain）不重复建立。
+    if (ctx->native_token == nullptr) {
+      std::string name = ctx->state != nullptr ? ThreadPeerName(*ctx->state, ctx->thread)
+                                               : std::string("Thread");
+      ctx->native_token = hooks->enter(
+          static_cast<uint32_t>(ctx->tid),
+          reinterpret_cast<uint64_t>(ctx->thread), name.c_str(), ctx->is_main,
+          ctx->state, &ok);
+      (void)ok;
+    }
   }
-  const GuestSchedOps* ops = SchedOps();
-  if (ops == nullptr) return;
-  // 锁外唤醒（防 ABBA：wake 会取调度器 wait_mu_）
-  for (void* j : joiners) ops->wake(j, kGuestWaitJoin);
-  if (should_stop) ops->request_stop();
 }
 
-// Thread.start 的 GuestTask 入口：跑该 Thread 实例的 run() 虚方法
-//（子类覆盖优先，object_model FindInterfaceImpl；默认 run 跑 target）。
-void RunThreadEntry(void* task_handle, void* arg) {
-  GuestThreadCtx* ctx = static_cast<GuestThreadCtx*>(arg);
+void LeaveThreadEnv(VmThreadContext* ctx) {
+  if (ctx == nullptr) return;
+  const VmThreadLifecycleHooks* hooks =
+      g_lifecycle_hooks.load(std::memory_order_acquire);
+  if (hooks != nullptr && hooks->leave != nullptr && ctx->native_token != nullptr) {
+    hooks->leave(ctx->native_token);
+    ctx->native_token = nullptr;
+  }
+  if (ctx->exec_ctx != nullptr) {
+    InstallExecutionContext(nullptr);
+    ReleaseExecutionContext(ctx);
+    ctx->exec_ctx = nullptr;
+  }
+  ctx->stack_low.store(0, std::memory_order_release);
+  ctx->stack_high.store(0, std::memory_order_release);
+  g_current_ctx = nullptr;
+}
+
+// Java 线程 OS 入口
+struct ThreadStartPayload {
+  VmThreadContext* ctx = nullptr;
+};
+
+void* JavaThreadEntry(void* raw) {
+  ThreadStartPayload* p = static_cast<ThreadStartPayload*>(raw);
+  VmThreadContext* ctx = p->ctx;
+  delete p;
   VMState& state = *ctx->state;
-  // 任务体第一件事就是登记身份：此后本 task 上的 CurrentCtx() 才拿得到自己。
-  ctx->task.store(task_handle, std::memory_order_release);
-  {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    g_ctx_by_task[task_handle] = ctx;
-  }
+  EnterThreadEnv(ctx);
   VMethod probe;
   probe.name = "run";
   probe.param_types = {};
@@ -409,92 +638,426 @@ void RunThreadEntry(void* task_handle, void* arg) {
     ObjHeader* ex = state.pending_exception;
     state.ClearException();
     ReportUncaught(state, ctx, ex);
+  } else if (ok) {
+    state.ClearException();
   }
-#if defined(__ANDROID__)
-  std::string tname = CallStringMethod(state, ctx->thread, "getName", "Thread");
-  __android_log_print(ANDROID_LOG_INFO, "DexVmThread", "exit \"%s\" ok=%d", tname.c_str(),
-                      ok ? 1 : 0);
-#endif
-  CompleteThread(ctx);
   DispatchThreadTerminated(state, ctx);
+  FinishThreadCommon(ctx, true);
+  LeaveThreadEnv(ctx);
+  ctx->host_exited.store(true, std::memory_order_release);
+  g_main_wait_cv.notify_all();
+  return nullptr;
 }
 
-struct MainPayload {
-  VMState* state;
-  GuestMainFn fn;
-  void* arg;
-  bool ok;
-  bool entered = false;
+bool StartDetachedThread(void* (*entry)(void*), void* arg, size_t stack_bytes) {
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0) return false;
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  if (stack_bytes != 0) pthread_attr_setstacksize(&attr, stack_bytes);
+  pthread_t tid;
+  int rc = pthread_create(&tid, &attr, entry, arg);
+  pthread_attr_destroy(&attr);
+  return rc == 0;
+}
+
+// 主入口线程
+struct MainThreadPayload {
+  MainPayload* payload = nullptr;
 };
 
-void RunMainEntry(void* task_handle, void* arg) {
-  MainPayload* p = static_cast<MainPayload*>(arg);
-  p->entered = true;
-  GuestThreadCtx* main_ctx = g_main_ctx.load(std::memory_order_acquire);
-  main_ctx->task.store(task_handle, std::memory_order_release);
+void* MainThreadEntry(void* raw) {
+  MainPayload* payload = static_cast<MainPayload*>(raw);
+  VMState& state = *payload->state;
+  VmThreadContext* ctx = new VmThreadContext();
+  ctx->state = &state;
+  ctx->tid = 1;
+  ctx->is_main = true;
+  ctx->started.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
-    g_ctx_by_task[task_handle] = main_ctx;
+    g_all_ctxs.push_back(ctx);
+    if (state.guest.main_thread != nullptr && ctx->thread == nullptr) {
+      // main peer 可能已由宿主预先创建（如初始化期）；若有则绑定。
+      ctx->thread = state.guest.main_thread;
+      g_ctx_by_thread[ctx->thread] = ctx;
+    }
   }
-  p->ok = p->fn(*p->state, p->arg);
-  p->state->ClearException();
+  g_main_ctx.store(ctx, std::memory_order_release);
+  EnterThreadEnv(ctx);
+
+  bool fn_ok = false;
+  if (payload->fn != nullptr) {
+    fn_ok = payload->fn(state, payload->arg);
+  }
+  state.ClearException();
   g_main_done.store(true, std::memory_order_release);
-  CompleteThread(main_ctx);
-  DispatchThreadTerminated(*p->state, main_ctx);
+
+  // 主入口返回后等待非 daemon 线程结束（除非设备考调用 RequestGuestSessionStop
+  // 或外部取消/预算超时）。daemon 线程不阻止退出。
+  if (!g_session_stop_requested.load(std::memory_order_acquire) &&
+      !state.execution_cancel_requested.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> lock(g_thread_mu);
+    for (;;) {
+      if (g_session_stop_requested.load(std::memory_order_acquire) ||
+          state.execution_cancel_requested.load(std::memory_order_acquire)) {
+        break;
+      }
+      bool any_live = false;
+      for (VmThreadContext* c : g_all_ctxs) {
+        if (c == ctx) continue;
+        if (c->started.load() && !c->completed.load() && !c->daemon.load()) {
+          any_live = true;
+          break;
+        }
+      }
+      if (!any_live) break;
+      g_main_wait_cv.wait_for(lock, std::chrono::milliseconds(20));
+    }
+  }
+  if (g_session_stop_requested.load(std::memory_order_acquire) ||
+      state.execution_cancel_requested.load(std::memory_order_acquire)) {
+    // 收卷/取消：残留线程在解释器与阻塞原语中观察到取消后自行退出。
+    state.execution_cancel_requested.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(g_thread_mu);
+      NotifyAllCtxsLocked();
+    }
+  }
+
+  DispatchThreadTerminated(state, ctx);
+  FinishThreadCommon(ctx, false);
+  LeaveThreadEnv(ctx);
+  ctx->host_exited.store(true, std::memory_order_release);
+
+  {
+    std::lock_guard<std::mutex> lock(payload->mu);
+    payload->ok = fn_ok;
+    payload->done = true;
+  }
+  payload->cv.notify_all();
+  return nullptr;
 }
 
-// ---- 阻塞原语谓词 ----
-// 谓词在调度器 wait_mu_ 内调用：只读原子字段，绝不取 g_thread_mu（见文件头锁纪律）。
-
-struct JoinPredArg {
-  GuestThreadCtx* target;
-  GuestThreadCtx* me;
-};
-bool PredJoinDone(void* raw) {
-  auto* a = static_cast<JoinPredArg*>(raw);
-  return a->target->completed || a->me->interrupted;
-}
-long long NowWallMs() {
-  struct timeval tv;
-  gettimeofday(&tv, nullptr);
-  return static_cast<long long>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
-}
-bool PredInterrupted(void* raw) {
-  return static_cast<GuestThreadCtx*>(raw)->interrupted;
-}
-bool PredNotifiedOrInterrupted(void* raw) {
-  GuestThreadCtx* me = static_cast<GuestThreadCtx*>(raw);
-  return me->wait_notified || me->interrupted;
-}
-bool PredParkedOrInterrupted(void* raw) {
-  GuestThreadCtx* me = static_cast<GuestThreadCtx*>(raw);
-  return me->park_permit || me->interrupted;
+// ---- GC 栈区提供者：枚举全部其他存活 guest OS 线程的栈 ----
+void VmStackProvider(void* /*ctx*/, void (*add)(void*, size_t, void*), void* arg) {
+  std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    VmThreadContext* self = g_current_ctx;
+    for (VmThreadContext* c : g_all_ctxs) {
+      if (c == self || c->completed.load()) continue;
+      uintptr_t lo = c->stack_low.load(std::memory_order_acquire);
+      uintptr_t hi = c->stack_high.load(std::memory_order_acquire);
+      if (lo != 0 && hi > lo) ranges.emplace_back(lo, hi);
+    }
+  }
+  for (auto& r : ranges) {
+    add(reinterpret_cast<void*>(r.first), static_cast<size_t>(r.second - r.first), arg);
+  }
 }
 
-// 中断传播（sleep/wait/join 共用）：清标志 + InterruptedException。
-bool ThrowIfInterrupted(VMState& state, GuestThreadCtx* me, bool* ok) {
-  if (!me->interrupted) return false;
-  me->interrupted = false;
-  state.ThrowNew("Ljava/lang/InterruptedException;", "thread interrupted");
-  *ok = false;
-  return true;
+// STW hooks for gc.cc
+bool BeginGcStw() {
+  std::unique_lock<std::mutex> lock(g_stw_mu);
+  g_stw_requested = true;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  for (;;) {
+    std::vector<VmThreadContext*> wait_for;
+    {
+      std::lock_guard<std::mutex> tlock(g_thread_mu);
+      VmThreadContext* self = g_current_ctx;
+      for (VmThreadContext* c : g_all_ctxs) {
+        if (c == self || c->completed.load()) continue;
+        ExecutionContext* ec = c->exec_ctx;
+        if (ec == nullptr) continue;
+        if (ec->interpreter_depth.load(std::memory_order_acquire) <= 0) continue;
+        if (ec->blocked_at_safepoint.load(std::memory_order_acquire)) continue;
+        if (ec->at_gc_safepoint.load(std::memory_order_acquire)) continue;
+        wait_for.push_back(c);
+      }
+    }
+    if (wait_for.empty()) return true;
+    if (std::chrono::steady_clock::now() >= deadline) return true;  // 防死锁兜底
+    g_stw_cv.wait_for(lock, std::chrono::milliseconds(2));
+  }
 }
 
-// Object.wait 重入恢复（Java：先拿回 monitor 再抛/返回）
-void RestoreMonitorAfterWait(VMState& state, ObjHeader* obj, GuestThreadCtx* me,
-                             uint32_t saved) {
-  MonitorEnterImpl(state, obj);
-  if (state.HasPendingException()) return;
-  std::lock_guard<std::mutex> lock(g_thread_mu);
-  MonitorRec& rec = GetMonitorLocked(obj);
-  if (rec.owner.load(std::memory_order_acquire) == me) rec.count = saved;  // 恢复重入计数
+void EndGcStw() {
+  {
+    std::lock_guard<std::mutex> lock(g_stw_mu);
+    g_stw_requested = false;
+  }
+  g_stw_cv.notify_all();
+}
+
+// 等待原语（供旧内建调用；复用新的 OS 阻塞实现）
+VObject* ThreadArg(const Value* args, size_t n, size_t index) {
+  if (args == nullptr || index >= n) return nullptr;
+  return static_cast<VObject*>(args[index].ref);
+}
+
+void PumpMessages(VMState& state, bool* ok) {
+  MessagePump pump = GetMessagePump();
+  if (pump == nullptr) return;
+  std::string pump_err;
+  if (!pump(state, &pump_err)) {
+    state.ThrowNew("Ljava/lang/RuntimeException;", pump_err);
+    *ok = false;
+  }
 }
 
 }  // namespace
 
+// =====================================================================
+// 公共 API：线程状态 / 阻塞原语
+// =====================================================================
+
+void GuestStacksVisitForGc(void (*add)(void*, size_t, void*), void* arg) {
+  VmStackProvider(nullptr, add, arg);
+}
+
+VObject* MainThreadPeer(VMState& state) { return MainThreadPeerImpl(state); }
+
+void SetVmThreadLifecycleHooks(const VmThreadLifecycleHooks* hooks) {
+  g_lifecycle_hooks.store(hooks, std::memory_order_release);
+}
+
+void GuestThreadEnterInterpreter() {
+  ExecutionContext* ctx = CurrentExecutionContext();
+  if (ctx != nullptr) ctx->interpreter_depth.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void GuestThreadLeaveInterpreter() {
+  ExecutionContext* ctx = CurrentExecutionContext();
+  if (ctx != nullptr) {
+    int prev = ctx->interpreter_depth.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev <= 1) {
+      ctx->interpreter_depth.store(0, std::memory_order_release);
+      // 离开解释器后可能让 GC owner 通过。
+      g_stw_cv.notify_all();
+    }
+  }
+}
+
+void GuestSafepointPoll() {
+  {
+    std::lock_guard<std::mutex> lock(g_stw_mu);
+    if (!g_stw_requested) return;
+  }
+  ExecutionContext* ec = CurrentExecutionContext();
+  if (ec == nullptr) return;
+  ec->at_gc_safepoint.store(true, std::memory_order_release);
+  g_stw_cv.notify_all();
+  std::unique_lock<std::mutex> lock(g_stw_mu);
+  g_stw_cv.wait(lock, [] { return !g_stw_requested; });
+  ec->at_gc_safepoint.store(false, std::memory_order_release);
+  g_stw_cv.notify_all();
+}
+
+void GuestRuntimeNotifyAll() {
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    NotifyAllCtxsLocked();
+  }
+  std::lock_guard<std::mutex> lock(g_thread_mu);
+  g_main_wait_cv.notify_all();
+}
+
+bool CurrentGuestThreadStackBounds(uintptr_t* low, uintptr_t* high) {
+  VmThreadContext* me = g_current_ctx;
+  if (me == nullptr) {
+    uintptr_t lo = 0, hi = 0;
+#if defined(__APPLE__)
+    void* top = pthread_get_stackaddr_np(pthread_self());
+    size_t sz = pthread_get_stacksize_np(pthread_self());
+    if (top != nullptr && sz > 0) {
+      hi = reinterpret_cast<uintptr_t>(top);
+      lo = hi - sz;
+    }
+#else
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+      void* base = nullptr;
+      size_t sz = 0;
+      if (pthread_attr_getstack(&attr, &base, &sz) == 0 && base != nullptr && sz > 0) {
+        lo = reinterpret_cast<uintptr_t>(base);
+        hi = lo + sz;
+      }
+      pthread_attr_destroy(&attr);
+    }
+#endif
+    if (lo == 0) return false;
+    if (low != nullptr) *low = lo;
+    if (high != nullptr) *high = hi;
+    return true;
+  }
+  uintptr_t lo = me->stack_low.load(std::memory_order_acquire);
+  uintptr_t hi = me->stack_high.load(std::memory_order_acquire);
+  if (lo == 0) return false;
+  if (low != nullptr) *low = lo;
+  if (high != nullptr) *high = hi;
+  return true;
+}
+
+void* CurrentGuestThreadHandle() { return g_current_ctx; }
+void* VmThreadCurrentHandle() { return g_current_ctx; }
+
+void VmThreadWakeHandle(void* handle) {
+  auto* ctx = static_cast<VmThreadContext*>(handle);
+  if (ctx != nullptr) ctx->cv.notify_all();
+  std::lock_guard<std::mutex> lock(g_thread_mu);
+  g_main_wait_cv.notify_all();
+}
+
+bool VmThreadWaitExternal(void* handle, long long deadline_ms,
+                          bool (*pred)(void*), void* arg) {
+  VmThreadContext* ctx = handle != nullptr ? static_cast<VmThreadContext*>(handle)
+                                           : g_current_ctx;
+  std::unique_lock<std::mutex> lock(g_thread_mu);
+  // pred 可能取自己的锁（如 SessionState::mu）；在 g_thread_mu 下直接调用若
+  // 反序（对方取 SessionState 再 wake->g_thread_mu）会死锁，故分片等待后
+  // 放锁调用 pred。
+  auto tp = deadline_ms >= 0 ? std::chrono::steady_clock::time_point(
+                                   std::chrono::milliseconds(deadline_ms))
+                             : std::chrono::steady_clock::time_point::max();
+  const bool timed = deadline_ms >= 0;
+  if (ctx != nullptr && ctx->exec_ctx != nullptr) {
+    ctx->exec_ctx->blocked_at_safepoint.store(true, std::memory_order_release);
+  }
+  bool result = false;
+  for (;;) {
+    if (ctx != nullptr && GuestCancelledFor(ctx->state)) break;
+    lock.unlock();
+    bool pred_ok = pred != nullptr && pred(arg);
+    lock.lock();
+    if (pred_ok) {
+      result = true;
+      break;
+    }
+    if (timed && std::chrono::steady_clock::now() >= tp) break;
+    auto slice_end = std::min(timed ? tp : std::chrono::steady_clock::time_point::max(),
+                              std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(20));
+    if (ctx != nullptr) {
+      ctx->cv.wait_until(lock, slice_end);
+    } else {
+      lock.unlock();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      lock.lock();
+    }
+  }
+  if (ctx != nullptr && ctx->exec_ctx != nullptr) {
+    ctx->exec_ctx->blocked_at_safepoint.store(false, std::memory_order_release);
+  }
+  return result;
+}
+
+long long VmThreadNowMs() { return NowSteadyMs(); }
+
+void* VmThreadAttachCurrentForGc(VMState* state) {
+  auto* ctx = new VmThreadContext();
+  ctx->state = state;
+  ctx->is_main = false;
+  ctx->started.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    ctx->tid = ++g_tid_counter;
+    g_all_ctxs.push_back(ctx);
+  }
+  ctx->exec_ctx = AcquireExecutionContext(ctx);
+  ctx->exec_ctx->state = state;
+  InstallExecutionContext(ctx->exec_ctx);
+  g_current_ctx = ctx;
+  RecordStackBounds(ctx);
+  return ctx;
+}
+
+void VmThreadDetachCurrentForGc(void* handle) {
+  auto* ctx = static_cast<VmThreadContext*>(handle);
+  if (ctx == nullptr) return;
+  GuestSafepointPoll();  // 若 GC 正在 STW，先等它完成再注销
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    auto it = std::find(g_all_ctxs.begin(), g_all_ctxs.end(), ctx);
+    if (it != g_all_ctxs.end()) g_all_ctxs.erase(it);
+    ctx->completed.store(true, std::memory_order_release);
+  }
+  if (ctx->exec_ctx != nullptr) {
+    InstallExecutionContext(nullptr);
+    ReleaseExecutionContext(ctx);
+    ctx->exec_ctx = nullptr;
+  }
+  if (g_current_ctx == ctx) g_current_ctx = nullptr;
+  ctx->stack_low.store(0, std::memory_order_release);
+  ctx->stack_high.store(0, std::memory_order_release);
+}
+
+void* GuestThreadAttachCurrentLazy(VMState* state) {
+  if (g_current_ctx != nullptr) return g_current_ctx;
+  const VmThreadLifecycleHooks* hooks =
+      g_lifecycle_hooks.load(std::memory_order_acquire);
+  if (hooks == nullptr || hooks->enter == nullptr) return nullptr;
+  auto* ctx = new VmThreadContext();
+  ctx->state = state;
+  ctx->is_main = false;
+  ctx->started.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    ctx->tid = ++g_tid_counter;
+    g_all_ctxs.push_back(ctx);
+  }
+  ctx->exec_ctx = AcquireExecutionContext(ctx);
+  ctx->exec_ctx->state = state;
+  InstallExecutionContext(ctx->exec_ctx);
+  g_current_ctx = ctx;
+  RecordStackBounds(ctx);
+  bool ok = true;
+  ctx->native_token =
+      hooks->enter(static_cast<uint32_t>(ctx->tid), 0, "NativeThread", false,
+                   state, &ok);
+  return ctx;
+}
+
+void GuestThreadDetachCurrentLazy(void* handle) {
+  auto* ctx = static_cast<VmThreadContext*>(handle);
+  if (ctx == nullptr) return;
+  const VmThreadLifecycleHooks* hooks =
+      g_lifecycle_hooks.load(std::memory_order_acquire);
+  if (hooks != nullptr && hooks->leave != nullptr && ctx->native_token != nullptr) {
+    hooks->leave(ctx->native_token);
+    ctx->native_token = nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    auto it = std::find(g_all_ctxs.begin(), g_all_ctxs.end(), ctx);
+    if (it != g_all_ctxs.end()) g_all_ctxs.erase(it);
+    ctx->completed.store(true, std::memory_order_release);
+  }
+  if (ctx->exec_ctx != nullptr) {
+    InstallExecutionContext(nullptr);
+    ReleaseExecutionContext(ctx);
+    ctx->exec_ctx = nullptr;
+  }
+  if (g_current_ctx == ctx) g_current_ctx = nullptr;
+  ctx->stack_low.store(0, std::memory_order_release);
+  ctx->stack_high.store(0, std::memory_order_release);
+  delete ctx;
+}
+
+void RequestGuestSessionStop() {
+  g_session_stop_requested.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    NotifyAllCtxsLocked();
+  }
+  std::lock_guard<std::mutex> lock(g_thread_mu);
+  g_main_wait_cv.notify_all();
+}
+
+// ---- 公开 Thread 实现 ----
+
 Value ThreadCurrentThread(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self; (void)args; (void)n;
-  // M4.4：per-GuestTask 身份（task 上下文取各自 Thread peer；主流程 = main 单例）
+  (void)self; (void)args; (void)n; (void)ok;
   VObject* t = CurrentThreadObj(state);
   if (t == nullptr) {
     state.ThrowNew("Ljava/lang/InternalError;", "Thread missing");
@@ -505,6 +1068,7 @@ Value ThreadCurrentThread(VMState& state, VObject* self, const Value* args, size
   r.ref = reinterpret_cast<ObjHeader*>(t);
   return r;
 }
+
 Value ThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   int64_t ms = (n > 0) ? args[0].l : 0;
@@ -514,60 +1078,69 @@ Value ThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, bo
     *ok = false;
     return Value{};
   }
-  GuestThreadCtx* me = CurrentCtx();
-  if (me != nullptr && me->task != nullptr && ThrowIfInterrupted(state, me, ok)) {
-    return Value{};
-  }
-  // M4.3 泵点（builtins.h MessagePump）：sleep 即虚拟时间推进泵出已投递
-  // 消息（docs 14.10 单线程投影；postDelayed(0/小延迟) 必须能被执行到）。
-  // 泵出的 dispatch 异常按"消息回调抛出"语义上抛。
-  MessagePump pump = GetMessagePump();  // 带锁读（进程级共享钩子）
-  if (pump != nullptr) {
-    std::string pump_err;
-    if (!pump(state, &pump_err)) {
-      state.ThrowNew("Ljava/lang/RuntimeException;", pump_err);
-      *ok = false;
-      return Value{};
-    }
-  }
-  if (ms > 0 || ns > 0) {
-    if (g_guest_sched_ops != nullptr && me != nullptr && me->task != nullptr) {
-      // M4.4：guest task 上协程 deadline 等待（中断传播 InterruptedException）
-      long long total_ms = ms + (ns + 999999) / 1000000;
-      long long deadline_ms = SchedOps()->now_ms() + total_ms;
-      me->wait_state = 3;  // TIMED_WAITING（getState 投影）
-      SchedOps()->wait(kGuestWaitDeadline, deadline_ms, &PredInterrupted, me);
-      me->wait_state = 0;
-      if (ThrowIfInterrupted(state, me, ok)) return Value{};
-      return Value{};
-    }
+  VmThreadContext* me = CurrentCtx();
+  if (me == nullptr) {
     struct timespec ts;
     ts.tv_sec = static_cast<time_t>(ms / 1000);
     ts.tv_nsec = static_cast<long>((ms % 1000) * 1000000L + ns);
     nanosleep(&ts, nullptr);
+    return Value{};
+  }
+  {
+    bool interrupted_before = false;
+    {
+      std::lock_guard<std::mutex> lock(g_thread_mu);
+      interrupted_before = me->interrupted.load(std::memory_order_acquire);
+      if (interrupted_before) me->interrupted.store(false, std::memory_order_release);
+    }
+    if (interrupted_before) {
+      state.ThrowNew("Ljava/lang/InterruptedException;", "thread interrupted");
+      *ok = false;
+      return Value{};
+    }
+  }
+  PumpMessages(state, ok);
+  if (!*ok) return Value{};
+  if (ms > 0 || ns > 0) {
+    long long total_ms = ms + (ns + 999999) / 1000000;
+    long long deadline = total_ms == 0 ? NowSteadyMs()
+                                       : NowSteadyMs() + static_cast<long long>(total_ms);
+    std::unique_lock<std::mutex> lock(g_thread_mu);
+    me->wait_state.store(3, std::memory_order_release);
+    int res = WaitCtxLocked(lock, me, deadline, &PredInterrupted, me);
+    me->wait_state.store(0, std::memory_order_release);
+    if (res == 1) {
+      me->interrupted.store(false, std::memory_order_release);
+      lock.unlock();
+      state.ThrowNew("Ljava/lang/InterruptedException;", "thread interrupted");
+      *ok = false;
+      return Value{};
+    }
+    if (res == -1) {
+      lock.unlock();
+      return Value{};
+    }
   }
   return Value{};
 }
+
 Value ThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args; (void)n; (void)ok;
+  (void)args; (void)n; (void)state; (void)ok;
   Value r{};
-  // 当前执行流身份恒活；其余按 GuestTask 生命周期：started && 未 completed
-  // && task 存续。
-  GuestThreadCtx* me = CurrentCtx();
-  if (me != nullptr && me->thread == self && !me->completed) {
-    r.i = 1;
+  VmThreadContext* me = CurrentCtx();
+  if (me != nullptr && me->thread == self) {
+    r.i = me->completed.load() ? 0 : 1;
     return r;
   }
-  GuestThreadCtx* ctx = CtxOfThread(self);
+  VmThreadContext* ctx = CtxOfThread(self);
   if (ctx != nullptr) {
-    bool live = ctx->started && !ctx->completed && ctx->task != nullptr;
-    r.i = live ? 1 : 0;
+    r.i = (ctx->started.load() && !ctx->completed.load()) ? 1 : 0;
     return r;
   }
-  (void)state;
   r.i = 0;
   return r;
 }
+
 Value ThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self; (void)n; (void)ok;
   Value r{};
@@ -577,72 +1150,45 @@ Value ThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
-  GuestThreadCtx* me = CurrentCtx();
+  VmThreadContext* me = CurrentCtx();
   std::lock_guard<std::mutex> lock(g_thread_mu);
   MonitorRec& rec = GetMonitorLocked(o);
-  r.i = rec.count > 0 && rec.owner.load(std::memory_order_acquire) == me ? 1 : 0;
-  (void)state;
+  r.i = rec.count > 0 && rec.owner == me ? 1 : 0;
   return r;
 }
-// ---- M4.4 Thread 线程语义面（GuestTask 接线；docs 04 章 14.2）----
 
-// start()：创建 GuestTask（跑该 Thread 实例的 run() 虚方法）；重复 start 抛
-// IllegalThreadStateException；启动后 isAlive 语义（task 存续且未完成）。
 Value ThreadStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)args; (void)n;
-  if (g_guest_sched_ops == nullptr || !g_in_guest_main) {
+  VmThreadContext* me = CurrentCtx();
+  if (me == nullptr || !g_in_guest_main.load(std::memory_order_acquire)) {
     state.ThrowNew("Ljava/lang/InternalError;",
                    "Thread.start: guest thread runtime not active (RunGuestMain)");
     *ok = false;
     return Value{};
   }
-  GuestThreadCtx* ctx = EnsureCtx(state, self);
-  if (ctx->started) {
+  VmThreadContext* ctx = EnsureCtx(state, self);
+  if (ctx->started.load(std::memory_order_acquire)) {
     state.ThrowNew("Ljava/lang/IllegalThreadStateException;", "thread already started");
     *ok = false;
     return Value{};
   }
   ctx->state = &state;
   ctx->started.store(true, std::memory_order_release);
-  const GuestSchedOps* ops = SchedOps();
-  void* handle = ops->spawn(&RunThreadEntry, ctx, kGuestStackBytes);
-  if (handle == nullptr) {
+  auto* payload = new ThreadStartPayload{ctx};
+  if (!StartDetachedThread(&JavaThreadEntry, payload, kGuestStackBytes)) {
+    delete payload;
     ctx->started.store(false, std::memory_order_release);
-    state.ThrowNew("Ljava/lang/InternalError;", "Thread.start: GuestTask spawn failed");
+    state.ThrowNew("Ljava/lang/InternalError;", "Thread.start: OS thread create failed");
     *ok = false;
     return Value{};
   }
-  ctx->task.store(handle, std::memory_order_release);
-  // RunThreadEntry 已在任务体首行登记同一句柄；这里补登记覆盖「spawn 后任务
-  // 尚未被任何 Carrier 取走」窗口，两处写入同值，幂等。
-  {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    g_ctx_by_task[handle] = ctx;
-  }
 #if defined(__ANDROID__)
-  // 线程生命周期诊断（低量）：确认 app 的线程池/网络调度是否真的启动。
-  std::string tname = "Thread";
-  VMethod probe;
-  probe.name = "getName";
-  probe.param_types = {};
-  probe.return_type = "Ljava/lang/String;";
-  VMethod* get_name = self->klass->FindInterfaceImpl(&probe);
-  if (get_name != nullptr) {
-    Value receiver{};
-    receiver.ref = reinterpret_cast<ObjHeader*>(self);
-    Value name{};
-    if (InvokeMethod(state, get_name, &receiver, 1, &name) && name.ref != nullptr) {
-      tname = static_cast<VString*>(name.ref)->ToModifiedUtf8();
-    } else if (state.HasPendingException()) {
-      state.ClearException();
-    }
-  }
+  std::string tname = ThreadPeerName(state, self);
   __android_log_print(ANDROID_LOG_INFO, "DexVmThread", "start \"%s\"", tname.c_str());
 #endif
   return Value{};
 }
-// join()/join(long)/join(long,int)：协程 wait 到 task 完成（deadline 语义；
-// deadline 到期仍存活则静默返回）。未启动/已完成线程直返（Java 语义）。
+
 Value ThreadJoin(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   int64_t millis = (n > 0) ? args[0].l : 0;
   int32_t nanos = (n > 1) ? args[1].i : 0;
@@ -651,71 +1197,53 @@ Value ThreadJoin(VMState& state, VObject* self, const Value* args, size_t n, boo
     *ok = false;
     return Value{};
   }
-  if (nanos > 0 && millis < INT64_MAX) millis++;  // OpenJDK 8 口径
-  GuestThreadCtx* target = CtxOfThread(self);
-  if (target == nullptr || !target->started || target->completed || target->task == nullptr) {
-    return Value{};  // 未启动/已完成：立即返回
-  }
-  GuestThreadCtx* me = RequireGuestTask(state, ok);
+  if (nanos > 0 && millis < INT64_MAX) millis++;
+  VmThreadContext* me = RequireGuestThread(state, ok);
   if (me == nullptr) return Value{};
-  void* me_task = me->task.load(std::memory_order_acquire);
-  {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    target->joiners.push_back(me_task);
+  VmThreadContext* target = CtxOfThread(self);
+  if (target == nullptr || !target->started.load() || target->completed.load()) {
+    return Value{};
   }
-  const GuestSchedOps* ops = SchedOps();
-  long long deadline_ms =
-      millis == 0 ? -1 : ops->now_ms() + static_cast<long long>(millis);
-  JoinPredArg pa{target, me};
-  me->wait_state.store(millis == 0 ? 2 : 3, std::memory_order_release);  // WAITING / TIMED_WAITING
-  ops->wait(kGuestWaitJoin, deadline_ms, &PredJoinDone, &pa);
+  if (target == me) {
+    // Thread.join 自己：Java 语义为阻塞等待自己结束（不会发生）——跳过。
+    return Value{};
+  }
+  long long deadline = millis == 0 ? -1 : NowSteadyMs() + static_cast<long long>(millis);
+  std::unique_lock<std::mutex> lock(g_thread_mu);
+  me->wait_state.store(millis == 0 ? 2 : 3, std::memory_order_release);
+  int res = WaitCtxLocked(lock, me, deadline, &PredCompleted, target);
   me->wait_state.store(0, std::memory_order_release);
-  // 摘除 joiners 残留
-  {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    auto& js = target->joiners;
-    for (auto it = js.begin(); it != js.end(); ++it) {
-      if (*it == me_task) {
-        js.erase(it);
-        break;
-      }
-    }
-  }
+  (void)res;
+  lock.unlock();
   if (ThrowIfInterrupted(state, me, ok)) return Value{};
   return Value{};
 }
 
-// interrupt()：中断标志 + 唤醒 wait/sleep/park（InterruptedException 语义由
-// 等待方传播）。
 Value ThreadInterrupt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)args; (void)n; (void)ok;
-  GuestThreadCtx* ctx = CtxOfThread(self);
-  if (ctx == nullptr) return Value{};  // 未构造身份：无标志可置
-  ctx->interrupted = true;
-  if (ctx->task != nullptr && g_guest_sched_ops != nullptr) {
-    SchedOps()->wake(ctx->task, 0);  // 任意等待唤醒（谓词复查分派）
-  }
+  VmThreadContext* ctx = CtxOfThread(self);
+  if (ctx == nullptr) return Value{};
+  std::lock_guard<std::mutex> lock(g_thread_mu);
+  ctx->interrupted.store(true, std::memory_order_release);
+  ctx->cv.notify_all();
   return Value{};
 }
-// Thread.yield()：让出协程执行权（多 GuestTask 并发推进）。
+
 Value ThreadYield(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)self; (void)args; (void)n; (void)ok;
-  if (g_guest_sched_ops != nullptr) SchedOps()->yield_now();
+  GuestSafepointPoll();
+  std::this_thread::yield();
   return Value{};
 }
 
-// Thread.onSpinWait()（Java 9+ 自旋等待提示；Phaser/SynchronousQueue/StampedLock
-// 自旋面调用点）。A 档 Q2 口径：GuestTask 调度下无内存序/自旋提示语义，按
-// yield 形落点（协程让出保证自旋配对任务可推进，语义超集 no-op）。
 Value ThreadOnSpinWait(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  return ThreadYield(state, self, args, n, ok);
+  (void)state; (void)self; (void)args; (void)n;
+  *ok = true;
+  return Value{};
 }
 
-// ---- M4.4 Object monitor wait 面（docs 04 章 14.8：monitor waiter list）----
-// wait 释放重入计数并挂协程 wait；notify/notifyAll 唤醒 waiter list；
-// IllegalMonitorStateException / wait(long) deadline / 中断传播 InterruptedException。
+// ---- Object monitor ----
 
-// wait()/wait(long)/wait(long,int) 统一落点。
 Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   int64_t millis = (n > 0) ? args[0].l : 0;
   int32_t nanos = (n > 1) ? args[1].i : 0;
@@ -724,22 +1252,20 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
     *ok = false;
     return Value{};
   }
-  if (nanos > 0 && millis < INT64_MAX) millis++;  // OpenJDK 8 口径
-  GuestThreadCtx* me = RequireGuestTask(state, ok);
+  if (nanos > 0 && millis < INT64_MAX) millis++;
+  VmThreadContext* me = RequireGuestThread(state, ok);
   if (me == nullptr) return Value{};
   uint32_t saved = 0;
-  GuestThreadCtx* granted = nullptr;
+  VmThreadContext* granted = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     MonitorRec& rec = GetMonitorLocked(self);
-    if (rec.owner.load(std::memory_order_acquire) != me) {
-      // 锁内不抛（ThrowNew 会分配 -> 可能触发 GC -> STW 需全部 P ack）
+    if (rec.owner != me) {
       saved = UINT32_MAX;
     } else {
       saved = rec.count;
-      // 完全释放（含重入计数）并放行争用队首（授予语义）
       rec.count = 0;
-      rec.owner.store(nullptr, std::memory_order_release);
+      rec.owner = nullptr;
       granted = GrantEntryWaiterLocked(rec);
       me->wait_notified.store(false, std::memory_order_release);
       rec.wait_waiters.push_back(me);
@@ -750,29 +1276,50 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
     *ok = false;
     return Value{};
   }
-  WakeCtxTaskOutsideLock(granted, kGuestWaitMutex);
-  const GuestSchedOps* ops = SchedOps();
-  long long deadline_ms =
-      millis == 0 ? -1 : ops->now_ms() + static_cast<long long>(millis);
-  me->wait_state.store(millis == 0 ? 2 : 3, std::memory_order_release);  // WAITING / TIMED_WAITING
-  ops->wait(kGuestWaitMonitor, deadline_ms, &PredNotifiedOrInterrupted, me);
-  me->wait_state.store(0, std::memory_order_release);
-  // 摘除（notify 路径可能已摘）
+  WakeCtx(granted);
+  long long deadline = millis == 0 ? -1 : NowSteadyMs() + static_cast<long long>(millis);
   {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
+    std::unique_lock<std::mutex> lock(g_thread_mu);
+    me->wait_state.store(millis == 0 ? 2 : 3, std::memory_order_release);
+    WaitCtxLocked(lock, me, deadline, &PredNotifiedOrInterrupted, me);
+    me->wait_state.store(0, std::memory_order_release);
     auto it = g_monitors.find(self);
     if (it != g_monitors.end()) {
       auto& wq = it->second.wait_waiters;
-      for (auto w = wq.begin(); w != wq.end(); ++w) {
-        if (*w == me) {
-          wq.erase(w);
+      wq.erase(std::remove(wq.begin(), wq.end(), me), wq.end());
+    }
+  }
+  // 重入拿回 monitor（不可中断）
+  {
+    std::unique_lock<std::mutex> lock(g_thread_mu);
+    MonitorRec& rec = GetMonitorLocked(self);
+    if (rec.owner == me) {
+      rec.count = saved;
+    } else if (rec.owner == nullptr) {
+      rec.owner = me;
+      rec.count = saved;
+    } else {
+      rec.entry_waiters.push_back(me);
+      me->wait_state.store(1, std::memory_order_release);
+      auto reacquire_pred = [](void* raw) -> bool {
+        auto* pair = static_cast<std::pair<MonitorRec*, VmThreadContext*>*>(raw);
+        return pair->first->owner == pair->second;
+      };
+      std::pair<MonitorRec*, VmThreadContext*> pa{&rec, me};
+      while (rec.owner != me && !GuestCancelledFor(&state)) {
+        WaitCtxLocked(lock, me, -1, reacquire_pred, &pa);
+        if (rec.owner == nullptr && !GuestCancelledFor(&state)) {
+          auto& ew = rec.entry_waiters;
+          ew.erase(std::remove(ew.begin(), ew.end(), me), ew.end());
+          rec.owner = me;
+          rec.count = 1;
           break;
         }
       }
+      me->wait_state.store(0, std::memory_order_release);
+      if (rec.owner == me) rec.count = saved;
     }
   }
-  // Java：先重入拿回 monitor（不可中断），再按中断传播
-  RestoreMonitorAfterWait(state, self, me, saved);
   if (state.HasPendingException()) {
     *ok = false;
     return Value{};
@@ -783,14 +1330,13 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 
 Value ObjNotify(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)args; (void)n;
-  GuestThreadCtx* me = CurrentCtx();
-  GuestThreadCtx* notified = nullptr;
+  VmThreadContext* me = CurrentCtx();
+  VmThreadContext* notified = nullptr;
   bool not_owner = false;
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     MonitorRec& rec = GetMonitorLocked(self);
-    if (rec.owner.load(std::memory_order_acquire) != me ||
-        (me == nullptr && rec.count == 0)) {
+    if (rec.owner != me || (me == nullptr && rec.count == 0)) {
       not_owner = true;
     } else if (!rec.wait_waiters.empty()) {
       notified = rec.wait_waiters.front();
@@ -803,27 +1349,24 @@ Value ObjNotify(VMState& state, VObject* self, const Value* args, size_t n, bool
     *ok = false;
     return Value{};
   }
-  WakeCtxTaskOutsideLock(notified, kGuestWaitMonitor);
+  WakeCtx(notified);
   return Value{};
 }
 
 Value ObjNotifyAll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)args; (void)n;
-  GuestThreadCtx* me = CurrentCtx();
-  std::vector<GuestThreadCtx*> notified;
+  VmThreadContext* me = CurrentCtx();
+  std::vector<VmThreadContext*> notified;
   bool not_owner = false;
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     MonitorRec& rec = GetMonitorLocked(self);
-    if (rec.owner.load(std::memory_order_acquire) != me ||
-        (me == nullptr && rec.count == 0)) {
+    if (rec.owner != me || (me == nullptr && rec.count == 0)) {
       not_owner = true;
     } else {
-      while (!rec.wait_waiters.empty()) {
-        GuestThreadCtx* w = rec.wait_waiters.front();
-        rec.wait_waiters.erase(rec.wait_waiters.begin());
+      notified.swap(rec.wait_waiters);
+      for (VmThreadContext* w : notified) {
         w->wait_notified.store(true, std::memory_order_release);
-        notified.push_back(w);
       }
     }
   }
@@ -832,96 +1375,88 @@ Value ObjNotifyAll(VMState& state, VObject* self, const Value* args, size_t n, b
     *ok = false;
     return Value{};
   }
-  for (GuestThreadCtx* w : notified) WakeCtxTaskOutsideLock(w, kGuestWaitMonitor);
+  for (VmThreadContext* w : notified) WakeCtx(w);
   return Value{};
 }
 
-// ---- M4.4 Unsafe park/unpark（A 档 Unsafe native 面；协程 wait/wake 承接）----
-// park 非打断语义（LockSupport）：interrupt 只唤醒不抛，标志保留。
 Value UnsafePark(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state; (void)self; (void)ok;
+  (void)state; (void)self;
   bool is_absolute = (n > 0) && args[0].i != 0;
   int64_t time = (n > 1) ? args[1].l : 0;
-  GuestThreadCtx* me = CurrentCtx();
-  if (g_guest_sched_ops == nullptr || me == nullptr || me->task == nullptr) return Value{};
-  if (me->interrupted) return Value{};  // park 不抛 IE；标志保留
-  if (me->park_permit) {
-    me->park_permit = false;
+  VmThreadContext* me = CurrentCtx();
+  if (me == nullptr) {
+    *ok = true;
     return Value{};
   }
-  long long deadline_ms = -1;
-  if (time != 0) {
-    if (is_absolute) {
-      // 绝对时刻（ms since epoch）-> 单调 deadline（近似换算）
-      deadline_ms = SchedOps()->now_ms() + (time - NowWallMs());
-    } else {
-      deadline_ms = SchedOps()->now_ms() + (time + 999999) / 1000000;
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    if (me->interrupted.load(std::memory_order_acquire)) {
+      *ok = true;
+      return Value{};
     }
-    if (deadline_ms < 0) deadline_ms = 0;
+    if (me->park_permit.exchange(false, std::memory_order_acq_rel)) {
+      *ok = true;
+      return Value{};
+    }
   }
-  me->wait_state = deadline_ms < 0 ? 2 : 3;  // WAITING / TIMED_WAITING（getState 投影）
-  SchedOps()->wait(kGuestWaitCondition, deadline_ms, &PredParkedOrInterrupted, me);
-  me->wait_state = 0;
-  if (me->park_permit) me->park_permit = false;  // 消费 permit；中断唤醒不消费
+  long long deadline = -1;
+  if (time > 0) {
+    long long total_ms = 0;
+    if (is_absolute) {
+      total_ms = time - NowWallMs();
+    } else {
+      // Avoid signed overflow for huge relative durations (LockSupport.parkNanos
+      // uses Long.MAX_VALUE as "almost forever"); round up without adding first.
+      total_ms = time / 1000000 + (time % 1000000 != 0 ? 1 : 0);
+    }
+    if (total_ms < 0) total_ms = 0;
+    const long long now_ms = NowSteadyMs();
+    deadline = total_ms > INT64_MAX - now_ms ? INT64_MAX : now_ms + total_ms;
+  }
+  std::unique_lock<std::mutex> lock(g_thread_mu);
+  me->wait_state.store(deadline < 0 ? 2 : 3, std::memory_order_release);
+  WaitCtxLocked(lock, me, deadline, &PredParkedOrInterrupted, me);
+  me->wait_state.store(0, std::memory_order_release);
+  me->park_permit.exchange(false, std::memory_order_acq_rel);
+  *ok = true;
   return Value{};
 }
 
 Value UnsafeUnpark(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)self; (void)ok;
   VObject* thread = (n > 0) ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  GuestThreadCtx* ctx = CtxOfThread(thread);
+  VmThreadContext* ctx = CtxOfThread(thread);
   if (ctx == nullptr) return Value{};
-  ctx->park_permit = true;  // sticky permit（至多 1）
-  if (ctx->task != nullptr && g_guest_sched_ops != nullptr) {
-    SchedOps()->wake(ctx->task, 0);
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    ctx->park_permit.store(true, std::memory_order_release);
+    ctx->cv.notify_all();
   }
   return Value{};
 }
-// 非当前线程无 live 栈面可取（执行=单线程+协程）→ 空数组，不伪造。
+
+// ---- 线程状态查询 / 栈回溯 ----
+
 Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n,
                           bool* ok) {
-  (void)args;
-  (void)n;
+  (void)args; (void)n;
   VClass* arr_k = state.linker->FindClass("[Ljava/lang/StackTraceElement;");
   VClass* ste_cls = state.linker->FindClass("Ljava/lang/StackTraceElement;");
   if (arr_k == nullptr || ste_cls == nullptr) {
     *ok = false;
     return Value{};
   }
-  VObject* cur = CurrentThreadObj(state);
-  GuestThreadCtx* target_ctx = CtxOfThread(self);
-  void* target_task =
-      target_ctx != nullptr ? target_ctx->task.load(std::memory_order_acquire) : nullptr;
-  auto belongs_to_target = [&](const Frame* frame) {
-    if (frame == nullptr || frame->method == nullptr) return false;
-    if (self == nullptr || self == cur) return frame->owner == target_task ||
-                                                  frame->owner == nullptr;
-    return target_task != nullptr && frame->owner == target_task;
-  };
-  // 帧栈按任务分槽（§7.1/§7.2）：取目标 task 的 ExecutionContext，而不是当前
-  // 线程的槽——否则 getStackTrace(其他线程) 在多 Carrier 下恒为空。
+  VmThreadContext* target = CtxOfThread(self);
+  VmThreadContext* me = CurrentCtx();
   const std::vector<Frame*>* frames = nullptr;
-  if (self == nullptr || self == cur || target_task == nullptr) {
-    frames = &state.frame_stack.get();
-  } else {
-    struct Find {
-      void* task;
-      const std::vector<Frame*>* out;
-    } find{target_task, nullptr};
-    ForEachExecutionContext(
-        [](ExecutionContext* ctx, void* arg) {
-          auto* f = static_cast<Find*>(arg);
-          if (ctx->task == f->task) f->out = &ctx->frame_stack;
-        },
-        &find);
-    frames = find.out;
+  if ((target == nullptr || target == me) && me != nullptr && me->exec_ctx != nullptr) {
+    frames = &me->exec_ctx->frame_stack;
+  } else if (target != nullptr && target->exec_ctx != nullptr) {
+    frames = &target->exec_ctx->frame_stack;
   }
-  const std::vector<Frame*> empty_frames;
-  if (frames == nullptr) frames = &empty_frames;
   size_t count = 0;
-  for (const Frame* f : *frames) {
-    if (belongs_to_target(f)) count++;
-    if (count >= 32) break;
+  if (frames != nullptr) {
+    count = std::min<size_t>(frames->size(), 32);
   }
   VArray* arr = state.linker->AllocArray(arr_k, static_cast<int32_t>(count));
   if (arr == nullptr) {
@@ -930,11 +1465,11 @@ Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size
     return Value{};
   }
   int32_t i = 0;
-  if (count > 0) {
-    for (auto it = frames->rbegin(); it != frames->rend(); ++it) {
-      if (i >= static_cast<int32_t>(count)) break;
+  if (frames != nullptr && count > 0) {
+    for (auto it = frames->rbegin(); it != frames->rend() && i < static_cast<int32_t>(count);
+         ++it) {
       const Frame* f = *it;
-      if (!belongs_to_target(f)) continue;
+      if (f == nullptr || f->method == nullptr) continue;
       const VMethod* m = f->method;
       std::string cls = m->declaring != nullptr ? ClassName(m->declaring) : "?";
       bool sok = true;
@@ -954,126 +1489,70 @@ Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size
   return r;
 }
 
-// ---- M4.4 guest 线程运行时 seam（core/builtins.h 面；实现依托上方簿记）----
-
-namespace {
-// GC 保守栈扫描接缝：GuestSchedOps::visit_stacks -> memory/heap.cc 栈区枚举口
-void SchedStacksTrampoline(void* ctx, void (*add)(void* base, size_t bytes, void* arg), void* arg) {
-  const GuestSchedOps* ops = static_cast<const GuestSchedOps*>(ctx);
-  if (ops != nullptr && ops->visit_stacks != nullptr) ops->visit_stacks(add, arg);
-}
-}  // namespace
-
-namespace {
-// 调度器绑定/解绑任务时回调（§7.1/§7.2）：把该任务私有的 ExecutionContext
-// 装到当前 Carrier 线程，或还原此前安装的句柄。
-void* OnTaskBind(void* task) {
-  ExecutionContext* ctx = AcquireExecutionContext(task);
-  if (ctx != nullptr) ctx->state = g_session_state.load(std::memory_order_acquire);
-  return InstallExecutionContext(ctx);
-}
-void OnTaskUnbind(void* prev_ctx) {
-  InstallExecutionContext(static_cast<ExecutionContext*>(prev_ctx));
-}
-}  // namespace
-
-void SetGuestSchedOps(const GuestSchedOps* ops) {
-  g_guest_sched_ops.store(ops, std::memory_order_release);
-  mem::SetGlobalStackProvider(ops != nullptr ? &SchedStacksTrampoline : nullptr,
-                              const_cast<GuestSchedOps*>(ops));
-  // 全局 STW 屏障接缝（§9.4）：多 Carrier GC 前让全部 P 到达同一 epoch。
-  gc::SetGcStwHooks(ops != nullptr ? ops->begin_gc_stw : nullptr,
-                    ops != nullptr ? ops->end_gc_stw : nullptr);
-  // 任务私有执行上下文装卸接缝（§7.1/§7.2）。
-  static const GuestTaskContextHooks kCtxHooks = {&OnTaskBind, &OnTaskUnbind};
-  SetGuestTaskContextHooks(ops != nullptr ? &kCtxHooks : nullptr);
-}
-const GuestSchedOps* GuestSched() { return SchedOps(); }
-
-// guest task 结束钩子（JNI local ref 表等按 task 资源回收）
-namespace {
-std::atomic<void (*)(void*)> g_guest_task_completion{nullptr};
-}  // namespace
-
-void SetGuestTaskCompletion(void (*fn)(void* task)) {
-  g_guest_task_completion.store(fn, std::memory_order_release);
-}
-
-void NotifyGuestTaskEnd(void* task) {
-  void (*fn)(void*) = g_guest_task_completion.load(std::memory_order_acquire);
-  if (fn != nullptr) fn(task);
-  // fiber 已回收：任务上下文（含帧栈）不得再被 GC 枚举。
-  ReleaseExecutionContext(task);
-}
+// ---- monitor 解释器落点 ----
 
 void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
-  (void)state;
-  GuestThreadCtx* me = CurrentCtx();
-  const GuestSchedOps* ops = SchedOps();
-  MonitorRec* granted_rec = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    MonitorRec& rec = GetMonitorLocked(obj);
-    GuestThreadCtx* owner = rec.owner.load(std::memory_order_acquire);
-    if (me != nullptr && owner == me) {
-      rec.count += 1;  // 重入
-      return;
-    }
-    if (owner == nullptr) {
-      rec.owner.store(me, std::memory_order_release);  // 无主取得（含旧单流 nullptr owner）
-      rec.count += 1;
-      return;
-    }
-    // 争用（owner 挂起持锁中）：协程挂起等授予（Java synchronized 不可中断）
-    if (ops == nullptr || me == nullptr || me->task.load(std::memory_order_acquire) == nullptr) {
-      // 旧单流防御：不可能真争用——接管保活
-      rec.owner.store(me, std::memory_order_release);
-      rec.count += 1;
-      return;
-    }
-    rec.entry_waiters.push_back(me);
-    granted_rec = &rec;
+  VmThreadContext* me = CurrentCtx();
+  std::unique_lock<std::mutex> lock(g_thread_mu);
+  MonitorRec& rec = GetMonitorLocked(obj);
+  if (me != nullptr && rec.owner == me) {
+    rec.count += 1;
+    return;
   }
-  // 谓词在调度器 wait_mu_ 内执行：只读原子 owner，不得取 g_thread_mu。
-  // MonitorRec 是 unordered_map 节点，rehash 后引用仍稳定；会话内只 clear 整表
-  // （此时已无存活 task），故跨 wait 持有 rec 指针安全。
-  struct PredArg {
-    MonitorRec* rec;
-    GuestThreadCtx* me;
-  } pa{granted_rec, me};
-  me->wait_state.store(1, std::memory_order_release);  // BLOCKED（getState 投影）
-  ops->wait(
-      kGuestWaitMutex, -1,
-      [](void* raw) -> bool {
-        auto* a = static_cast<PredArg*>(raw);
-        return a->rec->owner.load(std::memory_order_acquire) == a->me;
-      },
-      &pa);
+  if (rec.owner == nullptr) {
+    rec.owner = me;
+    rec.count += 1;
+    return;
+  }
+  if (me == nullptr) {
+    // 宿主直调（无线程上下文）单流兼容：接管保活。
+    rec.owner = nullptr;
+    rec.count += 1;
+    return;
+  }
+  rec.entry_waiters.push_back(me);
+  me->wait_state.store(1, std::memory_order_release);
+  while (rec.owner != me && !GuestCancelledFor(&state)) {
+    // 谓词：owner == me
+    auto pred = [](void* raw) -> bool {
+      auto* pair = static_cast<std::pair<MonitorRec*, VmThreadContext*>*>(raw);
+      return pair->first->owner == pair->second;
+    };
+    std::pair<MonitorRec*, VmThreadContext*> pa{&rec, me};
+    WaitCtxLocked(lock, me, -1, pred, &pa);
+    if (rec.owner == nullptr && !GuestCancelledFor(&state)) {
+      auto& ew = rec.entry_waiters;
+      ew.erase(std::remove(ew.begin(), ew.end(), me), ew.end());
+      rec.owner = me;
+      rec.count = 1;
+      break;
+    }
+  }
   me->wait_state.store(0, std::memory_order_release);
-  // 授予已在 GrantEntryWaiterLocked 完成（owner=me、count=1）
 }
 
 bool MonitorExitImpl(VMState& state, ObjHeader* obj) {
-  GuestThreadCtx* me = CurrentCtx();
-  GuestThreadCtx* granted = nullptr;
+  VmThreadContext* me = CurrentCtx();
+  VmThreadContext* granted = nullptr;
   bool not_owner = false;
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     MonitorRec& rec = GetMonitorLocked(obj);
-    if (rec.owner.load(std::memory_order_acquire) != me || rec.count == 0) {
+    if (rec.owner != me || rec.count == 0) {
       not_owner = true;
     } else {
       rec.count -= 1;
-      if (rec.count != 0) return true;  // 重入未清
-      rec.owner.store(nullptr, std::memory_order_release);
-      granted = GrantEntryWaiterLocked(rec);
+      if (rec.count == 0) {
+        rec.owner = nullptr;
+        granted = GrantEntryWaiterLocked(rec);
+      }
     }
   }
   if (not_owner) {
     state.ThrowNew("Ljava/lang/IllegalMonitorStateException;", "monitor-exit: not owner");
     return false;
   }
-  WakeCtxTaskOutsideLock(granted, kGuestWaitMutex);
+  WakeCtx(granted);
   return true;
 }
 
@@ -1084,8 +1563,10 @@ uint32_t ObjectMonitorCount(const ObjHeader* obj) {
   return it != g_monitors.end() ? it->second.count : 0;
 }
 
+// ---- 主入口 / 运行时复位 ----
+
 void SetGuestRunBudgetMs(long long ms) {
-  if (ms > 0) g_guest_run_budget_ms = ms;
+  if (ms > 0) g_guest_run_budget_ms.store(ms);
 }
 long long GuestRunBudgetMs() { return g_guest_run_budget_ms.load(); }
 const char* GuestRunFailureReason() {
@@ -1095,98 +1576,169 @@ const char* GuestRunFailureReason() {
   return copy.c_str();
 }
 
+namespace {
+
+void CleanupSessionState() {
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    for (VmThreadContext* c : g_all_ctxs) {
+      c->completed.store(true, std::memory_order_release);
+      c->stack_low.store(0, std::memory_order_release);
+      c->stack_high.store(0, std::memory_order_release);
+    }
+    g_ctx_by_thread.clear();
+    g_monitors.clear();
+  }
+  ResetExecutionContexts();
+  g_main_ctx.store(nullptr, std::memory_order_release);
+  g_in_guest_main.store(false, std::memory_order_release);
+  g_main_done.store(false, std::memory_order_release);
+  g_session_stop_requested.store(false, std::memory_order_release);
+  g_session_state.store(nullptr, std::memory_order_release);
+  SetCurrentVMStateForExecution(nullptr);
+}
+
+}  // namespace
 
 bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
   SetCurrentVMStateForExecution(&state);
-  EnsureOomReserve(state);  // 预分配 OOM 单例（堆耗尽后无法再建；引导点预建）
-  // 上一轮调度器已销毁：TLS 桥接残留 waiter task 指针作废（防跨轮 wake 悬挂）。
+  EnsureOomReserve(state);
   TlsResetWaiters();
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     g_guest_run_error.clear();
   }
   g_session_state.store(&state, std::memory_order_release);
-  const GuestSchedOps* ops = SchedOps();
-  if (ops == nullptr || g_in_guest_main.load(std::memory_order_acquire)) {
-    bool ok = fn(state, arg);  // 旧单流 / 嵌套：直通
-    SetCurrentVMStateForExecution(nullptr);
+  if (g_in_guest_main.load(std::memory_order_acquire)) {
+    // 嵌套调用（guest 线程内再次 RunGuestMain）：直接在当前线程执行。
+    bool ok = fn != nullptr && fn(state, arg);
     return ok;
   }
-  // 主线程身份固定取 main peer，避免复用 worker 的 interrupt/completed 状态。
-  VObject* main_thread = EnsureMainThreadObj(state);
-  GuestThreadCtx* main_ctx = EnsureCtx(state, main_thread);
-  MainPayload payload{&state, fn, arg, false};
+  // 清上一会话残留（若有已完成线程上下文）。
+  g_session_stop_requested.store(false, std::memory_order_release);
   g_in_guest_main.store(true, std::memory_order_release);
   g_main_done.store(false, std::memory_order_release);
-  g_main_ctx.store(main_ctx, std::memory_order_release);
-  main_ctx->started.store(true, std::memory_order_release);
-  main_ctx->completed.store(false, std::memory_order_release);
-  // 新一次 main 调用：中断/park/等待标志清零（JLS main 线程初始态；跨
-  // RunGuestMain 复用时不得继承上一轮残留）
-  main_ctx->interrupted.store(false, std::memory_order_release);
-  main_ctx->park_permit.store(false, std::memory_order_release);
-  main_ctx->wait_notified.store(false, std::memory_order_release);
-  main_ctx->wait_state.store(0, std::memory_order_release);
-  main_ctx->state = &state;
-  bool run_ok = ops->run_main(&RunMainEntry, &payload,
-                              static_cast<unsigned>(g_guest_run_budget_ms.load()));
-  // 无信号失败归因（"unknown signal" 误报修正）：预算中止 = 调度器 deadline
-  // 命中后 mid-flight 放弃 guest task（fiber 随调度器析构回收）；其余区分
-  // 未进入/进入后失败。信号崩溃路径不进此（CrashGuard 先截）。
-  if (!payload.ok) {
-    std::string reason;
-    if (!run_ok) {
-      reason = "scheduler budget " + std::to_string(g_guest_run_budget_ms.load()) +
-               "ms exceeded (guest run abandoned mid-flight)";
-    } else if (!payload.entered) {
-      reason = "main guest task never entered (spawn/run failed)";
-    } else {
-      reason = "guest main entry did not complete";
-    }
-    // 帧深度计数（安全：仅计数不解引用——预算中止后 fiber 栈已随调度器析构
-    // 回收，帧指针不可读）。深度大 = 语义套娃线索；深度浅 = 同层循环。
-    reason += ", guest frame depth at abandon=" + std::to_string(state.frame_stack.size());
+
+  // 全局栈根提供者 + GC STW 屏障接缝。
+  mem::SetGlobalStackProvider(&VmStackProvider, nullptr);
+  gc::SetGcStwHooks(&BeginGcStw, &EndGcStw);
+
+  auto* payload = new MainPayload();
+  payload->state = &state;
+  payload->fn = fn;
+  payload->arg = arg;
+  const long long budget_ms = g_guest_run_budget_ms.load();
+  if (!StartDetachedThread(&MainThreadEntry, payload, kGuestStackBytes)) {
+    delete payload;
+    CleanupSessionState();
     std::lock_guard<std::mutex> lock(g_thread_mu);
-    g_guest_run_error = std::move(reason);
+    g_guest_run_error = "failed to create main OS thread";
+    return false;
   }
+  bool finished = false;
   {
-    // guest task 句柄随调度器销毁失效：清簿记（身份/统计保留）
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    for (auto& [task, c] : g_ctx_by_task) {
-      (void)task;
-      c->task.store(nullptr, std::memory_order_release);
-      c->completed.store(true, std::memory_order_release);
-      c->joiners.clear();
+    std::unique_lock<std::mutex> lock(payload->mu);
+    if (budget_ms <= 0) {
+      payload->cv.wait(lock, [&] { return payload->done; });
+      finished = true;
+    } else {
+      finished = payload->cv.wait_for(lock, std::chrono::milliseconds(budget_ms),
+                                      [&] { return payload->done; });
     }
-    g_ctx_by_task.clear();
-    // monitor 侧表全部丢弃（等待者 task 句柄已失效）
-    g_monitors.clear();
   }
-  // 被终止 task 的帧残留在各自执行上下文（fiber 已回收 = 悬挂指针）：注销全部
-  // 任务上下文并清宿主后备槽（GC root / 抛点栈快照安全）。
+  bool ok = finished && payload->ok;
+  if (!finished) {
+    state.execution_cancel_requested.store(true, std::memory_order_release);
+    GuestRuntimeNotifyAll();
+    // 给被取消的线程一点时间退出解释器；随后仍按超时归因返回。
+    {
+      std::unique_lock<std::mutex> lock(payload->mu);
+      payload->cv.wait_for(lock, std::chrono::milliseconds(100),
+                           [&] { return payload->done; });
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_thread_mu);
+      g_guest_run_error = "scheduler budget " + std::to_string(budget_ms) +
+                          "ms exceeded (guest run abandoned mid-flight), guest frame depth at abandon=" +
+                          std::to_string(state.frame_stack.size());
+    }
+    ok = false;
+  } else if (!ok) {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    if (g_guest_run_error.empty()) {
+      g_guest_run_error = "guest main entry failed";
+    }
+  }
+  // 协作停止残留的 daemon 线程并等待其宿主 OS 线程真正退出，再释放执行上下文；
+  // 否则仍在解释器栈上的线程会因为执行上下文被清空/GC 栈根消失而崩溃。
+  {
+    const bool prev_cancel =
+        state.execution_cancel_requested.exchange(true, std::memory_order_acq_rel);
+    GuestRuntimeNotifyAll();
+    auto drain_deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(5000);
+    std::unique_lock<std::mutex> drain_lock(g_thread_mu);
+    for (;;) {
+      bool pending = false;
+      for (VmThreadContext* c : g_all_ctxs) {
+        if (c->started.load(std::memory_order_acquire) &&
+            !c->host_exited.load(std::memory_order_acquire)) {
+          pending = true;
+          break;
+        }
+      }
+      if (!pending) break;
+      if (std::chrono::steady_clock::now() >= drain_deadline) break;
+      g_main_wait_cv.wait_for(drain_lock, std::chrono::milliseconds(10));
+    }
+    state.execution_cancel_requested.store(prev_cancel, std::memory_order_release);
+  }
+  // 会话收尾（若仍有残留线程，保持其上下文对象不释放；映射清空）。
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    for (VmThreadContext* c : g_all_ctxs) {
+      if (c->exec_ctx != nullptr) {
+        // 释放 GC 注册，防止下一会话泄漏/悬挂。
+        ReleaseExecutionContext(c);
+        c->exec_ctx = nullptr;
+      }
+      c->completed.store(true, std::memory_order_release);
+    }
+    g_ctx_by_thread.clear();
+    g_monitors.clear();
+    g_all_ctxs.clear();
+  }
   ResetExecutionContexts();
+  mem::SetGlobalStackProvider(nullptr, nullptr);
+  gc::SetGcStwHooks(nullptr, nullptr);
   state.frame_stack.clear();
   state.last_throw_backtrace.clear();
   g_main_ctx.store(nullptr, std::memory_order_release);
   g_in_guest_main.store(false, std::memory_order_release);
+  g_main_done.store(false, std::memory_order_release);
+  g_session_stop_requested.store(false, std::memory_order_release);
   g_session_state.store(nullptr, std::memory_order_release);
   SetCurrentVMStateForExecution(nullptr);
-  return payload.ok;
+  std::lock_guard<std::mutex> lock(payload->mu);
+  // payload 可能仍被超时线程使用（极少数），交给进程生命周期管理。
+  (void)payload;
+  return ok;
 }
 
 void GuestRuntimeReset(VMState* state) {
-  // vm-crash 后 guest task 句柄失效（siglongjmp 跳出 run_main，调度器已弃）：
-  // 防再入踩悬挂指针；残留帧与 monitor 侧表同 RunGuestMainImpl 收尾口径。
-  TlsResetWaiters();  // TLS 桥接 waiter task 同口径作废
+  TlsResetWaiters();
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
-    for (auto& [task, c] : g_ctx_by_task) {
-      (void)task;
-      c->task.store(nullptr, std::memory_order_release);
+    for (VmThreadContext* c : g_all_ctxs) {
+      if (c->exec_ctx != nullptr) {
+        ReleaseExecutionContext(c);
+        c->exec_ctx = nullptr;
+      }
       c->completed.store(true, std::memory_order_release);
-      c->joiners.clear();
     }
-    g_ctx_by_task.clear();
+    g_ctx_by_thread.clear();
+    g_monitors.clear();
+    g_all_ctxs.clear();
   }
   ResetExecutionContexts();
   if (state != nullptr) {
@@ -1196,8 +1748,7 @@ void GuestRuntimeReset(VMState* state) {
     VClass* thread_class =
         state->linker != nullptr ? state->linker->FindClass("Ljava/lang/Thread;") : nullptr;
     if (thread_class != nullptr && thread_class->status == ClassStatus::kInitialized) {
-      VMethod* reset =
-          FindStaticDirectMethod(thread_class, "vmResetThreads", "V");
+      VMethod* reset = FindStaticDirectMethod(thread_class, "vmResetThreads", "V");
       if (reset != nullptr) {
         Value result{};
         if (!InvokeMethod(*state, reset, nullptr, 0, &result) &&
@@ -1207,59 +1758,25 @@ void GuestRuntimeReset(VMState* state) {
       }
     }
   }
-  {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    g_monitors.clear();
-    g_ctx_by_thread.clear();
-  }
   g_main_ctx.store(nullptr, std::memory_order_release);
   if (state != nullptr) state->guest.main_thread = nullptr;
   g_in_guest_main.store(false, std::memory_order_release);
   g_main_done.store(false, std::memory_order_release);
+  g_session_stop_requested.store(false, std::memory_order_release);
   g_session_state.store(nullptr, std::memory_order_release);
   dexvm::runtime::ResetDialogWindowsForState(state);
   dexvm::framework::ResetWindowManagerForState(state);
 }
 
-void GuestYieldPoint() {
-  const GuestSchedOps* ops = g_guest_sched_ops;
-  if (ops == nullptr || !ops->has_ready()) return;
-  ops->yield_now();
-}
+void GuestYieldPoint() { GuestSafepointPoll(); }
 
-// ---- Guest Java VmThread / VmMonitor / VmPark seams ----
-namespace {
-
-VObject* ThreadArg(const Value* args, size_t n, size_t index) {
-  if (args == nullptr || index >= n) return nullptr;
-  return static_cast<VObject*>(args[index].ref);
-}
-
-void DispatchThreadTerminated(VMState& state, GuestThreadCtx* ctx) {
-  if (ctx == nullptr || ctx->thread == nullptr) return;
-  VMethod probe;
-  probe.name = "vmTerminated";
-  probe.param_types = {};
-  probe.return_type = "V";
-  VMethod* method = ctx->thread->klass != nullptr
-                        ? ctx->thread->klass->FindInterfaceImpl(&probe)
-                        : nullptr;
-  if (method == nullptr) return;
-  Value self{};
-  self.ref = reinterpret_cast<ObjHeader*>(ctx->thread);
-  Value result{};
-  if (!InvokeMethod(state, method, &self, 1, &result) && state.HasPendingException()) {
-    state.ClearException();
-  }
-}
-
-}  // namespace
+// ---- VmThread / VmMonitor / VmPark seams ----
 
 bool VmTakeCurrentInterrupted() {
-  GuestThreadCtx* current = CurrentCtx();
-  if (current == nullptr || !current->interrupted) return false;
-  current->interrupted = false;
-  return true;
+  VmThreadContext* current = CurrentCtx();
+  if (current == nullptr) return false;
+  std::lock_guard<std::mutex> lock(g_thread_mu);
+  return current->interrupted.exchange(false, std::memory_order_acq_rel);
 }
 
 Value VmThreadInitialize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -1271,9 +1788,9 @@ Value VmThreadInitialize(VMState& state, VObject* self, const Value* args, size_
     *ok = false;
     return Value{};
   }
-  GuestThreadCtx* ctx = EnsureCtx(state, thread);
+  VmThreadContext* ctx = EnsureCtx(state, thread);
   ctx->state = &state;
-  ctx->daemon = n > 1 && args[1].i != 0;
+  ctx->daemon.store(n > 1 && args[1].i != 0, std::memory_order_release);
   Value result{};
   result.l = ctx->tid;
   return result;
@@ -1281,7 +1798,7 @@ Value VmThreadInitialize(VMState& state, VObject* self, const Value* args, size_
 
 Value VmThreadInitializeMain(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok) {
-  (void)self;
+  (void)self; (void)n;
   *ok = true;
   VObject* thread = ThreadArg(args, n, 0);
   if (thread == nullptr) {
@@ -1289,10 +1806,24 @@ Value VmThreadInitializeMain(VMState& state, VObject* self, const Value* args, s
     *ok = false;
     return Value{};
   }
-  GuestThreadCtx* ctx = EnsureCtx(state, thread);
-  ctx->state = &state;
-  ctx->tid = 1;
-  ctx->daemon = false;
+  // 若主线程上下文已由 MainThreadEntry 建立，则把 peer 绑上去，避免为
+  // 同一 OS 主线程再创建一份未运行的占位 ctx。
+  VmThreadContext* running_main = g_main_ctx.load(std::memory_order_acquire);
+  if (running_main != nullptr) {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    running_main->thread = thread;
+    running_main->state = &state;
+    running_main->tid = 1;
+    running_main->is_main = true;
+    running_main->daemon.store(false, std::memory_order_release);
+    g_ctx_by_thread[thread] = running_main;
+  } else {
+    VmThreadContext* ctx = EnsureCtx(state, thread);
+    ctx->state = &state;
+    ctx->tid = 1;
+    ctx->is_main = true;
+    ctx->daemon.store(false, std::memory_order_release);
+  }
   Value result{};
   result.l = 1;
   return result;
@@ -1339,15 +1870,15 @@ Value VmThreadInterrupt(VMState& state, VObject* self, const Value* args, size_t
 }
 
 Value VmThreadIsInterrupted(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)self;
+  (void)state; (void)self;
   VObject* thread = ThreadArg(args, n, 0);
-  GuestThreadCtx* ctx = CtxOfThread(thread);
+  VmThreadContext* ctx = CtxOfThread(thread);
   bool clear = n > 1 && args[1].i != 0;
   Value result{};
   if (ctx != nullptr) {
-    result.i = ctx->interrupted ? 1 : 0;
-    if (clear) ctx->interrupted = false;
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    result.i = ctx->interrupted.load(std::memory_order_acquire) ? 1 : 0;
+    if (clear) ctx->interrupted.store(false, std::memory_order_release);
   }
   *ok = true;
   return result;
@@ -1357,11 +1888,9 @@ Value VmThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)self;
   return ThreadSleep(state, nullptr, args, n, ok);
 }
-
 Value VmThreadYield(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   return ThreadYield(state, self, args, n, ok);
 }
-
 Value VmThreadOnSpinWait(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   return ThreadOnSpinWait(state, self, args, n, ok);
 }
@@ -1374,8 +1903,8 @@ Value VmThreadSetDaemon(VMState& state, VObject* self, const Value* args, size_t
     *ok = false;
     return Value{};
   }
-  GuestThreadCtx* ctx = EnsureCtx(state, thread);
-  ctx->daemon = args[1].i != 0;
+  VmThreadContext* ctx = EnsureCtx(state, thread);
+  ctx->daemon.store(args[1].i != 0, std::memory_order_release);
   *ok = true;
   return Value{};
 }
@@ -1392,23 +1921,21 @@ Value VmThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n
 }
 
 Value VmThreadGetState(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)self;
+  (void)state; (void)self;
   VObject* thread = ThreadArg(args, n, 0);
-  GuestThreadCtx* ctx = CtxOfThread(thread);
+  VmThreadContext* ctx = CtxOfThread(thread);
   int32_t state_value = 1;
   if (ctx == nullptr) {
     state_value = n > 1 && args[1].i != 0 ? 5 : 0;
-  } else if (!ctx->started) {
+  } else if (!ctx->started.load()) {
     state_value = 0;
-  } else if (ctx->completed) {
+  } else if (ctx->completed.load()) {
     state_value = 5;
-  } else if (ctx->wait_state == 1) {
-    state_value = 2;
-  } else if (ctx->wait_state == 2) {
-    state_value = 3;
-  } else if (ctx->wait_state == 3) {
-    state_value = 4;
+  } else {
+    int ws = ctx->wait_state.load();
+    if (ws == 1) state_value = 2;
+    else if (ws == 2) state_value = 3;
+    else if (ws == 3) state_value = 4;
   }
   Value result{};
   result.i = state_value;
@@ -1428,13 +1955,15 @@ Value VmThreadGetStackTrace(VMState& state, VObject* self, const Value* args, si
 }
 
 Value VmThreadRelease(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
-  (void)self;
+  (void)state; (void)self;
   VObject* thread = ThreadArg(args, n, 0);
-  GuestThreadCtx* ctx = CtxOfThread(thread);
-  if (thread != nullptr && (ctx == nullptr || ctx->tid != 1)) {
+  VmThreadContext* ctx = CtxOfThread(thread);
+  if (thread != nullptr && ctx != nullptr && !ctx->is_main) {
     std::lock_guard<std::mutex> lock(g_thread_mu);
-    g_ctx_by_thread.erase(thread);
+    auto it = g_ctx_by_thread.find(thread);
+    if (it != g_ctx_by_thread.end() && it->second == ctx) g_ctx_by_thread.erase(it);
+    // ctx 仍保留在 g_all_ctxs 供清理，线程自身可能仍在收尾。
+    (void)ctx;
   }
   *ok = true;
   return Value{};

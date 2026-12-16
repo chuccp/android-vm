@@ -1,5 +1,6 @@
 // ClassLinker：Find/Define/Link/Initialize（语义对照 class_linker.cc，docs 03 章 11.x）
 #include "core/class_linker.h"
+#include "core/thread_runtime.h"
 
 #include <atomic>
 #include <mutex>
@@ -1058,42 +1059,22 @@ VField* ClassLinker::ResolveField(dex::DexFile* dex, uint32_t field_idx) {
 
 namespace {
 
-struct ClinitEpochWatch {
-  const std::atomic<uint64_t>* epoch;
-  uint64_t seen;
-};
-
-// <clinit> 完成谓词：只读原子 epoch，不读取 VClass::status，也不回调调度器接口。
-bool ClinitEpochChanged(void* arg) {
-  auto* watch = static_cast<ClinitEpochWatch*>(arg);
-  return watch->epoch->load(std::memory_order_acquire) != watch->seen;
-}
-
 }  // namespace
 
 void ClassLinker::FinishClinit(VClass* klass, ClassStatus status) {
-  std::vector<void*> waiters;
   {
     std::lock_guard<std::mutex> lock(clinit_mutex_);
     klass->status = status;
     clinit_owners_.erase(klass);
-    auto it = clinit_waiters_.find(klass);
-    if (it != clinit_waiters_.end()) {
-      waiters.swap(it->second);
-      clinit_waiters_.erase(it);
-    }
+    clinit_waiters_.erase(klass);
     clinit_epoch_.fetch_add(1, std::memory_order_release);
   }
-  if (waiters.empty()) return;
-  const GuestSchedOps* sched = GuestSched();
-  if (sched == nullptr) return;
-  for (void* w : waiters) sched->wake(w, kGuestWaitJoin);
+  clinit_cv_.notify_all();
 }
 
 bool ClassLinker::InitializeClass(VClass* klass, VMState* state) {
   if (klass == nullptr) return false;
-  const GuestSchedOps* sched = GuestSched();
-  void* me = sched != nullptr ? sched->current_task() : nullptr;
+  void* me = CurrentGuestThreadHandle();
   const bool dbg_clinit = klass->descriptor.find("US_ASCII") != std::string::npos;
 
   {
@@ -1110,17 +1091,17 @@ bool ClassLinker::InitializeClass(VClass* klass, VMState* state) {
                    owner, me == owner ? 1 : 0, static_cast<long>(gettid()));
       }
       if (me == nullptr || owner == nullptr || me == owner) return true;
-      // 不同任务：登记等待者后在调度器上等待，释放类初始化互斥锁。
+      // 不同线程：在条件变量上等待初始化完成（释放类初始化互斥锁）。
       clinit_waiters_[klass].push_back(me);
-      uint64_t seen = clinit_epoch_.load(std::memory_order_relaxed);
-      lock.unlock();
-      for (;;) {
-        ClinitEpochWatch watch{&clinit_epoch_, seen};
-        sched->wait(kGuestWaitJoin, -1, ClinitEpochChanged, &watch);
-        lock.lock();
-        if (klass->status != ClassStatus::kInitializing) break;
-        seen = clinit_epoch_.load(std::memory_order_relaxed);
-        lock.unlock();
+      CLINIT_LOG("WAIT-START %s tid=%ld me=%p owner=%p", klass->descriptor.c_str(),
+                 static_cast<long>(gettid()), me, owner);
+      while (klass->status == ClassStatus::kInitializing) {
+        if (clinit_cv_.wait_for(lock, std::chrono::milliseconds(1500),
+                                [&] { return klass->status != ClassStatus::kInitializing; })) {
+          break;
+        }
+        CLINIT_LOG("WAIT-STUCK %s tid=%ld me=%p owner=%p", klass->descriptor.c_str(),
+                   static_cast<long>(gettid()), me, owner);
       }
       auto wit = clinit_waiters_.find(klass);
       if (wit != clinit_waiters_.end()) {
@@ -1139,6 +1120,11 @@ bool ClassLinker::InitializeClass(VClass* klass, VMState* state) {
     // 认领初始化（状态 + owner 同刻登记）。
     klass->status = ClassStatus::kInitializing;
     if (me != nullptr) clinit_owners_[klass] = me;
+    if (klass->descriptor.find("kotlinx/coroutines") != std::string::npos ||
+        klass->descriptor.find("kotlin/") != std::string::npos) {
+      CLINIT_LOG("CLAIM %s tid=%ld me=%p", klass->descriptor.c_str(),
+                 static_cast<long>(gettid()), me);
+    }
   }
 
   // 先初始化父类（JLS 12.4.1；失败回退 kResolved 保持可重试语义）

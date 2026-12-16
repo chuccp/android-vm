@@ -2,6 +2,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -166,6 +167,7 @@ class ClassLinker {
   std::unordered_map<VClass*, void*> clinit_owners_;
   std::unordered_map<VClass*, std::vector<void*>> clinit_waiters_;
   std::mutex clinit_mutex_;
+  std::condition_variable clinit_cv_;
   std::atomic<uint64_t> clinit_epoch_{0};
 
   struct ClassOverlay {

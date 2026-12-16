@@ -104,6 +104,20 @@ class NativeManager {
   }
   void AddGuestNativeSearchPath(const std::string& path);
 
+  // Java 线程 ↔ guest native GuestThread 绑定（core lifecycle hooks 调用）。
+  bool NativeRuntimeActive() const { return native_runtime_ != nullptr; }
+  bool AttachJavaThread(uint64_t peer, bool is_main, const std::string& name,
+                        std::string* error) {
+    if (native_runtime_ == nullptr) return true;
+    return native_runtime_->AttachJavaThread(peer, is_main, name, error);
+  }
+  void BindJavaThreadPeer(uint64_t peer) {
+    if (native_runtime_ != nullptr) native_runtime_->BindCurrentJavaPeer(peer);
+  }
+  void DetachJavaThread() {
+    if (native_runtime_ != nullptr) native_runtime_->DetachJavaThread();
+  }
+
   // @CriticalNative 延迟设置缓冲（docs 16.3：类未 visibly initialized 时延迟）
   struct DeferredNative {
     runtime::VMethod* method = nullptr;

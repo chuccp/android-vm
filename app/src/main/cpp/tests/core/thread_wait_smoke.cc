@@ -112,7 +112,6 @@ int main(int argc, char** argv) {
       argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/thread_wait.dex";
 
   // coroutine scheduler 接线（GuestTask 1:1；core/builtins.h seam）
-  dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
 
   dexvm::mem::Heap heap;
   InternTable intern;

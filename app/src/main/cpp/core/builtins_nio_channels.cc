@@ -9,6 +9,7 @@
 #include "core/builtins_api/thread.h"
 #include "core/builtins_io_internal.h"
 #include "core/interpreter.h"
+#include "core/thread_runtime.h"
 
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -642,9 +643,8 @@ Value ChannelWakeupSignal(VMState &state, VObject *self, const Value *args,
           wait_task = w->second;
       }
     }
-    const GuestSchedOps *ops = GuestSched();
-    if (wait_task != nullptr && ops != nullptr) {
-      ops->wake(wait_task, kGuestWaitJoin);
+    if (wait_task != nullptr) {
+      VmThreadWakeHandle(wait_task);
     }
   }
   *ok = true;
@@ -720,25 +720,16 @@ Value ChannelSelect(VMState &state, VObject *self, const Value *args, size_t n,
     long long remaining = timeout_ms < 0 ? -1 : timeout_ms - elapsed;
     if (timeout_ms >= 0 && remaining <= 0)
       break;
-    const GuestSchedOps *ops = GuestSched();
-    if (ops != nullptr) {
-      void *me = ops->current_task();
-      if (me != nullptr && wake_fd >= 0) {
-        std::lock_guard<std::mutex> lk(g_select_mu);
-        g_wait_task_by_read[wake_fd] = me;
-      }
-      ops->wait(
-          kGuestWaitJoin, ops->now_ms() + kSelectSliceMs,
-          [](void *) -> bool { return false; }, nullptr);
-      if (me != nullptr && wake_fd >= 0) {
-        std::lock_guard<std::mutex> lk(g_select_mu);
-        g_wait_task_by_read.erase(wake_fd);
-      }
-    } else {
-      struct timespec ts {};
-      ts.tv_sec = 0;
-      ts.tv_nsec = kSelectSliceMs * 1000000L;
-      ::nanosleep(&ts, nullptr);
+    void *me = VmThreadCurrentHandle();
+    if (me != nullptr && wake_fd >= 0) {
+      std::lock_guard<std::mutex> lk(g_select_mu);
+      g_wait_task_by_read[wake_fd] = me;
+    }
+    VmThreadWaitExternal(VmThreadCurrentHandle(), VmThreadNowMs() + kSelectSliceMs,
+                         [](void *) -> bool { return false; }, nullptr);
+    if (me != nullptr && wake_fd >= 0) {
+      std::lock_guard<std::mutex> lk(g_select_mu);
+      g_wait_task_by_read.erase(wake_fd);
     }
   }
   if (wake_index >= 0 &&

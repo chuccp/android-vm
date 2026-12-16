@@ -30,6 +30,7 @@
 #include "core/class_linker.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
+#include "core/thread_runtime.h"
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -48,10 +49,9 @@ constexpr int kReplyPollSliceMs = 10;  // 协作等待切片（丢 wake 时兜�
 struct TlsState {
   std::mutex mu;
   std::condition_variable req_cv;
+  std::condition_variable reply_cv;
   std::deque<TlsRequest> requests;
   std::map<int64_t, TlsReply> replies;
-  // 请求 id -> 等待中的 guest task（回复线程用它跨线程 wake）
-  std::map<int64_t, void*> wait_tasks;
   int64_t next_id = 0;
   bool bridge_available = false;
   bool shutdown = false;
@@ -63,34 +63,17 @@ TlsState& State() {
 }
 
 long long NowMs() {
-  const GuestSchedOps* ops = GuestSched();
-  if (ops != nullptr && ops->now_ms != nullptr) return ops->now_ms();
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
 
-bool ReplyReady(void* arg) {
-  const int64_t id = *static_cast<const int64_t*>(arg);
-  TlsState& s = State();
-  std::lock_guard<std::mutex> lock(s.mu);
-  return s.replies.find(id) != s.replies.end();
-}
-
-void* CurrentGuestTask() {
-  const GuestSchedOps* ops = GuestSched();
-  if (ops == nullptr || ops->current_task == nullptr) return nullptr;
-  return ops->current_task();
-}
-
 int64_t Enqueue(TlsRequest req) {
   TlsState& s = State();
-  void* task = CurrentGuestTask();
   std::lock_guard<std::mutex> lock(s.mu);
   int64_t id = ++s.next_id;
   req.id = id;
   s.requests.push_back(std::move(req));
-  s.wait_tasks[id] = task;
   s.req_cv.notify_all();
   return id;
 }
@@ -270,34 +253,26 @@ int64_t TlsQueueClose(int64_t handle) {
 bool TlsAwaitReply(int64_t id, int timeout_ms, TlsReply* reply) {
   TlsState& s = State();
   const long long deadline = timeout_ms > 0 ? NowMs() + timeout_ms : -1;
-  const GuestSchedOps* ops = GuestSched();
+  std::unique_lock<std::mutex> lock(s.mu);
   for (;;) {
-    {
-      std::lock_guard<std::mutex> lock(s.mu);
-      auto it = s.replies.find(id);
-      if (it != s.replies.end()) {
-        if (reply != nullptr) *reply = std::move(it->second);
-        s.replies.erase(it);
-        s.wait_tasks.erase(id);
-        return true;
-      }
+    auto it = s.replies.find(id);
+    if (it != s.replies.end()) {
+      if (reply != nullptr) *reply = std::move(it->second);
+      s.replies.erase(it);
+      return true;
     }
     long long now = NowMs();
     if (deadline >= 0 && now >= deadline) {
-      std::lock_guard<std::mutex> lock(s.mu);
       s.replies.erase(id);
-      s.wait_tasks.erase(id);
       return false;
     }
-    long long until = deadline >= 0 ? std::min(deadline, now + kReplyPollSliceMs)
-                                    : now + kReplyPollSliceMs;
-    if (ops != nullptr && ops->wait != nullptr && ops->current_task != nullptr &&
-        ops->current_task() != nullptr) {
-      // 谓词只读 TlsState（调度器锁内调用，不回调调度器接口）。
-      int64_t wait_id = id;
-      ops->wait(kGuestWaitJoin, until, &ReplyReady, &wait_id);
-    } else {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    long long slice = kReplyPollSliceMs;
+    if (deadline >= 0 && deadline - now < slice) slice = deadline - now;
+    if (slice <= 0) continue;
+    s.reply_cv.wait_for(lock, std::chrono::milliseconds(slice));
+    if (GuestExecutionCancelled()) {
+      s.replies.erase(id);
+      return false;
     }
   }
 }
@@ -314,21 +289,11 @@ bool TlsTakeRequest(TlsRequest* out) {
 
 void TlsDeliverReply(int64_t id, int32_t status, int64_t handle, const std::string& data) {
   TlsState& s = State();
-  void* task = nullptr;
   {
     std::lock_guard<std::mutex> lock(s.mu);
     s.replies[id] = TlsReply{status, handle, data};
-    auto it = s.wait_tasks.find(id);
-    if (it != s.wait_tasks.end()) {
-      task = it->second;
-      s.wait_tasks.erase(it);
-    }
   }
-  // 注意：wake 在 TlsState 锁外调用（避免 scheduler.mu <-> tls.mu 反序）。
-  if (task != nullptr) {
-    const GuestSchedOps* ops = GuestSched();
-    if (ops != nullptr && ops->wake != nullptr) ops->wake(task, kGuestWaitJoin);
-  }
+  s.reply_cv.notify_all();
 }
 
 std::string TlsEncodeRequest(const TlsRequest& req) {
@@ -360,7 +325,6 @@ std::string TlsEncodeRequest(const TlsRequest& req) {
 void TlsResetWaiters() {
   TlsState& s = State();
   std::lock_guard<std::mutex> lock(s.mu);
-  s.wait_tasks.clear();
   s.replies.clear();
   s.requests.clear();
 }

@@ -88,13 +88,12 @@ mkdir -p "$OUT"
   -pthread \
   -I "$CPP" \
   "$CPP"/core/*.cc \
+  "$CPP/runtime_lib/timer_queue.cc" \
+  "$CPP/tests/core/host_bridge_stubs.cc" \
   "$CPP/memory/heap.cc" \
   "$CPP/apk_resources/session.cc" \
   "$CPP/classpath/loader_registry.cc" \
   "$CPP"/dex/*.cc \
-  "$CPP/coroutine/guest_task.cc" \
-  "$CPP/coroutine/scheduler.cc" \
-  "$CPP/coroutine/fiber_switch.S" \
   "$CPP/tests/core/api_matrix_smoke.cc" \
   -lz \
   -o "$OUT/api_matrix_smoke"

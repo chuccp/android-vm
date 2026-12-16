@@ -107,7 +107,6 @@ echo "==== compile jni_shell_smoke ===="
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \
   "$CPP/tests/core/host_bridge_stubs.cc" \
-  "$CPP/tests/core/guest_task_hooks_stub.cc" \
   "$CPP/memory/heap.cc" \
   "$CPP/apk_resources/session.cc" \
   "$CPP/classpath/loader_registry.cc" \

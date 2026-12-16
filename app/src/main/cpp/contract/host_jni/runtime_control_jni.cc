@@ -1,3 +1,4 @@
+#include "core/thread_runtime.h"
 #include "contract/host_jni/runtime_control_jni.h"
 
 #include <deque>
@@ -123,11 +124,7 @@ void NativeDispatchTouch(JNIEnv* env, jclass, jint action, jint pointer_count,
     waiter = session.waiting_task;
   }
   if (waiter != nullptr) {
-    if (const dexvm::runtime::GuestSchedOps* scheduler =
-            dexvm::runtime::GuestSched();
-        scheduler != nullptr && scheduler->wake != nullptr) {
-      scheduler->wake(waiter, 0);
-    }
+    dexvm::runtime::VmThreadWakeHandle(waiter);
   }
 }
 

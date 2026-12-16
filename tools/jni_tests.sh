@@ -27,7 +27,6 @@ fi
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \
   "$CPP/tests/core/host_bridge_stubs.cc" \
-  "$CPP/tests/core/guest_task_hooks_stub.cc" \
   "$CPP/classpath/loader_registry.cc" \
   "$CPP/apk_resources/session.cc" \
   "$CPP/memory/heap.cc" \

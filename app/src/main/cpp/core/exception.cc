@@ -16,6 +16,7 @@
 #include "core/builtins.h"
 #include "core/class_linker.h"
 #include "core/interpreter.h"
+#include "core/execution_context.h"
 #include "dex/dex_file.h"
 #include "dex/leb128.h"
 
@@ -42,8 +43,8 @@ VObject* AllocBareException(VMState& state) {
 // back() 可能属于其它任务——owner 必须取调度器当前任务，不能用 back()->owner，
 // 否则诊断栈会挂到别人身上（跨任务误归因实锤））。
 void* CurrentThrowOwner(VMState& state) {
-  const GuestSchedOps* sched = GuestSched();
-  void* owner = sched != nullptr ? sched->current_task() : nullptr;
+  ExecutionContext* ctx = CurrentExecutionContext();
+  void* owner = ctx != nullptr ? ctx->owner : nullptr;
   if (owner == nullptr && !state.frame_stack.empty() && state.frame_stack.back() != nullptr) {
     owner = state.frame_stack.back()->owner;
   }

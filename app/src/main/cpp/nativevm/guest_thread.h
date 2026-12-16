@@ -215,6 +215,11 @@ class GuestThreadManager {
   std::vector<GuestThread*> SnapshotThreads();
   GuestThread* Current();
   const GuestThread* Current() const;
+  // 把既有宿主机线程（Java OS 线程）绑定到新建的 GuestThread：
+  // 不启动 carrier，由调用方 OS 线程长期持有 current 身份。
+  void SetCurrentThread(GuestThread* thread);
+  // 宿主机线程退出：运行清理处理器、释放 guest TLS/栈/同步资源并置 terminated。
+  bool FinishHostThread(GuestThread* thread, std::string* error);
 
   bool Start(GuestThread* thread, uint64_t pc,
              const std::vector<uint64_t>& arguments, std::string* error);

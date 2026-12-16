@@ -10,6 +10,8 @@ mkdir -p "$OUT"
 "$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
+  "$CPP/runtime_lib/timer_queue.cc" \
+  "$CPP/tests/core/host_bridge_stubs.cc" \
   "$CPP/memory/heap.cc" \
   "$CPP"/dex/*.cc \
   "$CPP/tests/core/gc_smoke.cc" \

@@ -24,6 +24,7 @@
 #include "core/builtins.h"
 #include "core/class_linker.h"
 #include "core/interpreter.h"
+#include "core/thread_runtime.h"
 #include "dex/dex_file.h"
 #include "guest_jni/handle_table.h"
 #include "guest_jni/jni_env.h"
@@ -431,7 +432,6 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
 
   dexvm::mem::Heap heap;
   InternTable intern;
@@ -702,24 +702,19 @@ int main(int argc, char** argv) {
   CHECK(ran && ok, "semantic scenarios ran on main GuestTask");
 
   // ============================================================
-  // 7) 调度器预算中止归因（非信号失败不得报 "unknown signal"）
+  // 7) 运行预算中止归因（非信号失败不得报 "unknown signal"）
   // ============================================================
   std::printf("---- scheduler budget abort attribution ----\n");
   {
     using dexvm::runtime::GuestRunFailureReason;
     using dexvm::runtime::GuestRuntimeReset;
-    using dexvm::runtime::GuestSched;
     using dexvm::runtime::SetGuestRunBudgetMs;
-    const dexvm::runtime::GuestSchedOps* ops = GuestSched();
     SetGuestRunBudgetMs(1);
-    if (ops != nullptr && ops->spawn != nullptr) {
-      ops->spawn(&DummyTaskEntry, nullptr, 0);
-    }
-    bool bok = dexvm::runtime::RunGuestMain(state, [&](VMState&) -> bool {
-      for (int i = 0; i < 10000000; i++) {
-        if (ops == nullptr || !ops->yield_now()) {
-          if (i > 0) break;
-        }
+    bool bok = dexvm::runtime::RunGuestMain(state, [&](VMState& s) -> bool {
+      for (int i = 0; i < 100000000; i++) {
+        if (dexvm::runtime::GuestExecutionCancelled()) break;
+        dexvm::runtime::GuestSafepointPoll();
+        (void)s;
       }
       return true;
     });

@@ -84,9 +84,11 @@ case "$out" in
   *__DEXVM_EXIT__=0*) code=0 ;;
 esac
 
-for o in "${outs[@]}"; do
-  b="$(basename "$o")"
-  dexvm_adb pull "$devdir/out/$b" "$(dexvm_native_path "$o")" >/dev/null 2>&1 || true
-done
+if [ ${#outs[@]} -gt 0 ]; then
+  for o in "${outs[@]}"; do
+    b="$(basename "$o")"
+    dexvm_adb pull "$devdir/out/$b" "$(dexvm_native_path "$o")" >/dev/null 2>&1 || true
+  done
+fi
 
 exit "$code"

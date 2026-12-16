@@ -60,7 +60,6 @@
 #include "core/builtins_api/tls_bridge.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/host_java.h"
-#include "coroutine/scheduler_ops.h"
 #include "core/class_linker.h"
 #include "core/framework_api/misc.h"
 #include "core/framework_api/resource_args.h"
@@ -181,11 +180,9 @@ std::string HostViewClassMapSnapshot() {
 // pthread 栈无关；ART 的 art::Thread::Init 会用 pthread 栈界校验当前 SP，
 // 在 fiber 栈上 AttachCurrentThread 会 CHECK 失败直接 abort。
 bool OnGuestTaskStack() {
-  const dexvm::runtime::GuestSchedOps* ops = dexvm::runtime::GuestSched();
-  if (ops == nullptr || ops->current_stack_bounds == nullptr) return false;
-  uintptr_t low = 0;
-  uintptr_t high = 0;
-  return ops->current_stack_bounds(&low, &high);
+  // OS 线程模型：guest Java 线程就是宿主机 pthread，栈为真实线程栈，
+  // ART AttachCurrentThread 的栈界校验成立；不再存在 VM mmap 的 fiber 栈。
+  return false;
 }
 
 // carrier OS 线程在本线程 pthread 栈上一次性 attach（由 CarrierMain 回调）。
@@ -3914,7 +3911,6 @@ jstring NativeRunTlsSelfTest(JNIEnv* env, jclass, jstring runtime_dex_path, jstr
     state.linker = &linker;
     dexvm::gc::GcAttach(state);
     dexvm::runtime::EnsureOomReserve(state);
-    dexvm::runtime::SetGuestSchedOps(dexvm::runtime::VmSchedBackendOps());
     dexvm::runtime::SetGuestRunBudgetMs(120000);
     std::string guest_result;
     bool invoked = dexvm::runtime::RunGuestMain(state, [&](VMState& s) -> bool {
