@@ -5,6 +5,7 @@
 #include "core/builtins_io_internal.h"
 #include "core/interpreter.h"
 #include "core/lib_object_factory.h"
+#include "core/framework_api/misc.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -38,7 +39,7 @@ Value RafNativePrepare(VMState &state, VObject *self, const Value *args,
   std::string path = Mutf8Arg(args[0]);
   bool writable = args[1].i != 0;
   int flags = writable ? (O_RDWR | O_CREAT) : O_RDONLY;
-  int fd = ::open(path.c_str(), flags, 0666);
+  int fd = ::open(GuestPathToHost(path).c_str(), flags, 0666);
   r.i = fd >= 0 ? 1 : 0;
   if (fd >= 0)
     ::close(fd);
@@ -57,7 +58,7 @@ Value RafNativeSize(VMState &state, VObject *self, const Value *args, size_t n,
   }
   std::string path = Mutf8Arg(args[0]);
   struct stat st;
-  r.l = ::stat(path.c_str(), &st) == 0 ? static_cast<int64_t>(st.st_size) : 0;
+  r.l = ::stat(GuestPathToHost(path).c_str(), &st) == 0 ? static_cast<int64_t>(st.st_size) : 0;
   *ok = true;
   return r;
 }
@@ -88,7 +89,7 @@ Value RafNativeReadAt(VMState &state, VObject *self, const Value *args,
     *ok = true;
     return r;
   }
-  int fd = ::open(path.c_str(), O_RDONLY);
+  int fd = ::open(GuestPathToHost(path).c_str(), O_RDONLY);
   if (fd < 0) {
     r.i = -1; // 读不到 = EOF 口径（vendored read() 契约）
     *ok = true;
@@ -137,7 +138,7 @@ Value RafNativeWriteAt(VMState &state, VObject *self, const Value *args,
                 sizeof(slot));
     buf[static_cast<size_t>(i)] = static_cast<uint8_t>(slot & 0xffu);
   }
-  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT, 0666);
+  int fd = ::open(GuestPathToHost(path).c_str(), O_WRONLY | O_CREAT, 0666);
   if (fd < 0) {
     state.ThrowNew("Ljava/io/IOException;",
                    "nativeWriteAt " + path + ": " + std::strerror(errno));
@@ -167,7 +168,7 @@ Value RafNativeGetFD(VMState &state, VObject *self, const Value *args, size_t n,
   std::string path = Mutf8Arg(args[0]);
   bool writable = args[1].i != 0;
   int hostfd =
-      ::open(path.c_str(), writable ? (O_RDWR | O_CREAT) : O_RDONLY, 0666);
+      ::open(GuestPathToHost(path).c_str(), writable ? (O_RDWR | O_CREAT) : O_RDONLY, 0666);
   if (hostfd < 0) {
     state.ThrowNew("Ljava/io/IOException;",
                    path + " (" + std::strerror(errno) + ")");
@@ -224,7 +225,7 @@ Value RafNativeSetLength(VMState &state, VObject *self, const Value *args,
     return r;
   }
   std::string path = Mutf8Arg(args[0]);
-  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT, 0666);
+  int fd = ::open(GuestPathToHost(path).c_str(), O_WRONLY | O_CREAT, 0666);
   if (fd < 0) {
     state.ThrowNew("Ljava/io/IOException;",
                    "nativeSetLength " + path + ": " + std::strerror(errno));
@@ -270,7 +271,7 @@ Value FCNativeMap(VMState &state, VObject *self, const Value *args, size_t n,
   int64_t map_len = size + delta;
   if (map_len == 0)
     map_len = page; // 空映射占位（cap=0；数据区不可达）
-  int fd = ::open(path.c_str(), writable ? O_RDWR : O_RDONLY);
+  int fd = ::open(GuestPathToHost(path).c_str(), writable ? O_RDWR : O_RDONLY);
   if (fd < 0) {
     state.ThrowNew("Ljava/io/IOException;",
                    "nativeMap open " + path + ": " + std::strerror(errno));

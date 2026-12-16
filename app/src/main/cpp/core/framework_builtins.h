@@ -26,6 +26,12 @@ struct VObject;
 // 须在 RegisterBuiltins 之后调用（依赖 Object/String/异常类）。
 void RegisterFrameworkBuiltins(ClassLinker* linker);
 
+// Prepare the guest application class-loader object with Android-shaped
+// pathList/dexElements metadata used by reflection and integrity probes.
+void InitializeGuestAppClassLoader(VMState& state, VObject* loader,
+                                   const std::string& apk_path,
+                                   const std::string& native_lib_dir);
+
 // Registers only VM scheduler/process seams needed when Android base classes
 // are loaded from runtime-lib instead of the full framework builtin registrar.
 void RegisterBridgeOnlySeams(ClassLinker* linker);
@@ -80,6 +86,8 @@ std::string GetContextApkPath();
 void SetContextNativeLibDir(const std::string& dir);
 std::string GetContextNativeLibDir();
 void SetContextProcessIdentity(uint32_t pid, uint32_t uid);
+std::string GetContextProcessNameOverride();
+void SetContextProcessNameOverride(const std::string& name);
 bool ContextPermissionAllows(const std::string& permission, uint32_t pid,
                              uint32_t uid);
 void ScheduleContextPermissionRevocation(const std::string& permission);
@@ -250,6 +258,10 @@ bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
 // ProviderInfo 实例，authority 键注册表；AOSP PMS 查询面 VM 等价）。实例经
 // GC 钉住（PMS 自身即根的等价语义）。重复键覆写。
 void RegisterProviderInfo(VMState& state, const std::string& authority, VObject* info);
+void RegisterContentProviderAuthorities(VMState& state, const std::string& authorities,
+                                         VObject* provider);
+void RegisterContentProviderProcessName(VMState& state, const std::string& authorities,
+                                       const std::string& process_name);
 
 // Looper/Handler/MessageQueue/Message/HandlerThread 的公开状态和生命周期由
 // runtime DEX Java 持有。C++ 只保留 VmLooper 线程身份绑定、时钟和会话泵步进；

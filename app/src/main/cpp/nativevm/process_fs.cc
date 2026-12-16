@@ -276,6 +276,23 @@ bool NativeRuntime::ProjectVirtualFile(const std::string &path,
              "Pss_File:          0 kB\n";
     return true;
   }
+  if (path == "/proc/meminfo") {
+    *bytes = "MemTotal:       2531992 kB\n"
+             "MemFree:         215132 kB\n"
+             "MemAvailable:    918756 kB\n"
+             "Buffers:              0 kB\n"
+             "Cached:               0 kB\n"
+             "SwapCached:           0 kB\n"
+             "Active:               0 kB\n"
+             "Inactive:             0 kB\n"
+             "SwapTotal:            0 kB\n"
+             "SwapFree:             0 kB\n";
+    return true;
+  }
+  if (path == "/proc/self/pagemap" || path == "/proc/thread-self/pagemap") {
+    bytes->assign(8, '\0');
+    return true;
+  }
   return false;
 }
 

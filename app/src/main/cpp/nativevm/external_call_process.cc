@@ -427,7 +427,81 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     return finish(set_result(static_cast<uint64_t>(guest_result)));
   }
   if (name == "execv") {
-    return finish(set_negative_result(ENOSYS));
+    if (!forked_child_process_)
+      return finish(set_negative_result(ENOSYS));
+    const std::string executable = read_string(cpu.ReadX(0));
+    std::vector<std::string> argv;
+    const uint64_t argv_ptr = cpu.ReadX(1);
+    if (argv_ptr != 0) {
+      for (size_t i = 0; i < 64; ++i) {
+        uint64_t string_ptr = 0;
+        if (!address_space_.ReadU64(argv_ptr + i * 8, &string_ptr) ||
+            string_ptr == 0) {
+          break;
+        }
+        argv.push_back(read_string(string_ptr));
+      }
+    }
+    const uint32_t uid = process_virtual_uid_ != 0
+                             ? process_virtual_uid_
+                             : static_cast<uint32_t>(::getuid());
+    const uint32_t pid = process_virtual_pid_ != 0
+                             ? process_virtual_pid_
+                             : static_cast<uint32_t>(::getpid());
+    std::string output;
+    if (executable == "/system/bin/sh" || executable == "sh") {
+      std::string command;
+      for (size_t i = 0; i < argv.size(); ++i) {
+        if (i == 3 && argv.size() >= 3) command = argv[3];
+      }
+      if (command.empty() && argv.size() >= 3) command = argv[2];
+      output = "uid=" + std::to_string(uid) + "\n";
+      output += "pid=" + std::to_string(pid) + "\n";
+      output += "exe=/system/bin/sh\n";
+      output += "cmdline=sh|-c|" + command + "\n";
+      output += "Name:\tsh\n";
+      output += "Tgid:\t" + std::to_string(pid) + "\n";
+      output += "Pid:\t" + std::to_string(pid) + "\n";
+      output += "PPid:\t0\n";
+      output += "TracerPid:\t0\n";
+      output += "Uid:\t" + std::to_string(uid) + "\t" +
+                std::to_string(uid) + "\t" + std::to_string(uid) + "\t" +
+                std::to_string(uid) + "\n";
+      output += "Gid:\t" + std::to_string(uid) + "\t" +
+                std::to_string(uid) + "\t" + std::to_string(uid) + "\t" +
+                std::to_string(uid) + "\n";
+      output += "Seccomp:\t2\nSeccomp_filters:\t1\n";
+    } else if (executable == "/system/bin/getprop" ||
+               executable == "getprop") {
+      const std::string key = argv.size() >= 2 ? argv[1] : "";
+      if (key == "ro.build.version.sdk" || key.empty())
+        output = "35\n";
+      else if (key == "ro.build.version.release")
+        output = "15\n";
+      else if (key == "ro.build.fingerprint")
+        output = "google/sdk_gphone64_arm64/emu64a:15/AE3A.240806.043/12960925:userdebug/dev-keys\n";
+      else
+        output = "\n";
+    } else if (executable == "/system/bin/logcat" || executable == "logcat") {
+      const std::string package = process_package_name_.empty()
+                                      ? std::string("com.coke.testapp")
+                                      : process_package_name_;
+      output = "I/ActivityTaskManager(  " + std::to_string(pid) +
+               "): Displayed " + package + "/.MainActivity: +1ms\n";
+    } else {
+      output = "\n";
+    }
+    std::string alloc_error;
+    const uint64_t buffer =
+        AllocateGuest(output.size() + 1, 8, &alloc_error);
+    if (buffer != 0 && address_space_.Write(buffer, output.data(),
+                                            output.size())) {
+      GuestSyscallDispatcher::Arguments args{
+          static_cast<uint64_t>(STDOUT_FILENO), buffer, output.size(), 0, 0, 0};
+      dispatch_syscall(syscall_numbers::kWrite, args, true);
+      ReleaseGuestAllocation(buffer);
+    }
+    ::_exit(0);
   }
   if (name == "getrlimit") {
     constexpr uint64_t kRlimitNofile = 7;

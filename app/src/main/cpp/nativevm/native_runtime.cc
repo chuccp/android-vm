@@ -649,9 +649,11 @@ NativeRuntime::NativeRuntime()
 void NativeRuntime::SetProcessIdentity(
     std::string package_name, std::string data_root, uint32_t process_pid,
     uint32_t parent_process_pid, uint32_t process_uid,
-    GuestChildPidAllocator child_pid_allocator, void *child_pid_allocator_ctx) {
+    GuestChildPidAllocator child_pid_allocator, void *child_pid_allocator_ctx,
+    std::string host_apk_path) {
   process_package_name_ = std::move(package_name);
   process_data_root_ = std::move(data_root);
+  process_host_apk_path_ = std::move(host_apk_path);
   process_virtual_pid_ = process_pid;
   process_virtual_parent_pid_ = parent_process_pid;
   process_virtual_uid_ = process_uid;
@@ -671,7 +673,8 @@ void NativeRuntime::SetProcessIdentity(
   child_pid_allocator_ = child_pid_allocator;
   child_pid_allocator_ctx_ = child_pid_allocator_ctx;
   if (syscalls_ != nullptr) {
-    syscalls_->SetPathMapping(process_package_name_, process_data_root_);
+    syscalls_->SetPathMapping(process_package_name_, process_data_root_,
+                              process_host_apk_path_);
     syscalls_->SetProcessIdentity(
         process_virtual_pid_, process_virtual_parent_pid_, process_virtual_uid_,
         process_virtual_group_id_, process_virtual_session_id_);

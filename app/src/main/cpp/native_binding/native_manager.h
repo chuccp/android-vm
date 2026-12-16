@@ -84,9 +84,11 @@ class NativeManager {
                                uint32_t process_uid,
                                nativevm::NativeRuntime::GuestChildPidAllocator
                                    child_pid_allocator,
-                               void* child_pid_allocator_ctx) {
+                               void* child_pid_allocator_ctx,
+                               const std::string& apk_path = {}) {
     guest_process_package_ = package_name;
     guest_process_data_root_ = data_root;
+    guest_process_apk_path_ = apk_path;
     guest_process_pid_ = process_pid;
     guest_process_parent_pid_ = parent_process_pid;
     guest_process_uid_ = process_uid;
@@ -98,8 +100,8 @@ class NativeManager {
     if (native_runtime_ != nullptr) {
       native_runtime_->SetProcessIdentity(
           package_name, data_root, process_pid, parent_process_pid,
-          process_uid,
-          child_pid_allocator, child_pid_allocator_ctx);
+          process_uid, child_pid_allocator, child_pid_allocator_ctx,
+          guest_process_apk_path_);
     }
   }
   void AddGuestNativeSearchPath(const std::string& path);
@@ -131,6 +133,7 @@ class NativeManager {
   std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;
   std::string guest_process_package_;
   std::string guest_process_data_root_;
+  std::string guest_process_apk_path_;
   uint32_t guest_process_pid_ = 0;
   uint32_t guest_process_parent_pid_ = 0;
   uint32_t guest_process_uid_ = 0;

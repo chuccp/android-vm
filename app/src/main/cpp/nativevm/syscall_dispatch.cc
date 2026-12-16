@@ -122,7 +122,7 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     };
     write_field(0, "Linux");
     write_field(1, "localhost");
-    write_field(2, "6.1.0-android");
+    write_field(2, "6.6.30-android15-8-gdd9c02ccfe27-ab11987101-4k");
     write_field(3, "#1 SMP PREEMPT");
     write_field(4, "aarch64");
     address_space_.Write(arguments[0], uts.data(), uts.size());

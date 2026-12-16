@@ -309,9 +309,9 @@ public final class ProcessBuilder
                 throw new NullPointerException();
             }
         }
-        // VM 无外部进程能力（Android 沙箱 + 自研运行时）：返回哑进程
-        // （空输出、立即退出），调用方按"命令无输出"自然降级。
-        return new VmProcess();
+        // Virtual process surface: echo guest properties for getprop/logcat/sh
+        // without exposing any host process or host filesystem.
+        return new VmProcess(cmdarray);
     }
 
     public static List<Process> startPipeline(List<ProcessBuilder> builders) throws IOException {

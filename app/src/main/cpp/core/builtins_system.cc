@@ -83,7 +83,7 @@ std::unordered_map<std::string, std::u16string>& SysProperties() {
       {"java.specification.version", u"0.9"},
       {"java.vendor", u"dexvm"},
       {"os.name", u"Linux"},
-      {"os.version", u"5.10.0-android"},
+      {"os.version", u"6.6.30-android15-8-gdd9c02ccfe27-ab11987101-4k"},
       {"os.arch", u"aarch64"},
       {"file.separator", u"/"},
       {"path.separator", u":"},

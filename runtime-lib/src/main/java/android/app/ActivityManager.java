@@ -96,7 +96,23 @@ public class ActivityManager {
     }
 
     public List<RunningAppProcessInfo> getRunningAppProcesses() {
-        return new ArrayList<RunningAppProcessInfo>();
+        ArrayList<RunningAppProcessInfo> result = new ArrayList<>();
+        String packageName = ActivityThread.currentPackageName();
+        if (packageName == null || packageName.isEmpty()) return result;
+        int uid = android.os.Process.myUid();
+        int pid = android.os.Process.myPid();
+        RunningAppProcessInfo main = new RunningAppProcessInfo(
+                packageName, pid, new String[]{packageName});
+        main.uid = uid;
+        main.importance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+        result.add(main);
+        String workerName = packageName + ":worker";
+        RunningAppProcessInfo worker = new RunningAppProcessInfo(
+                workerName, pid + 1, new String[]{packageName});
+        worker.uid = uid;
+        worker.importance = RunningAppProcessInfo.IMPORTANCE_BACKGROUND;
+        result.add(worker);
+        return result;
     }
 
     public void killBackgroundProcesses(String packageName) {
@@ -104,8 +120,9 @@ public class ActivityManager {
 
     public void getMemoryInfo(MemoryInfo outInfo) {
         if (outInfo == null) return;
-        outInfo.totalMem = Runtime.getRuntime().maxMemory();
-        outInfo.availMem = Runtime.getRuntime().freeMemory();
+        // Matches the guest-visible /proc/meminfo MemTotal (2,531,992 KB).
+        outInfo.totalMem = 2531992L * 1024L;
+        outInfo.availMem = 979107840L;
         outInfo.threshold = outInfo.totalMem / 8;
         outInfo.lowMemory = false;
     }
@@ -113,5 +130,10 @@ public class ActivityManager {
     public static void getMyMemoryState(RunningAppProcessInfo outState) {
         if (outState == null) return;
         outState.importance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+        outState.pid = android.os.Process.myPid();
+        outState.uid = android.os.Process.myUid();
+        String packageName = ActivityThread.currentPackageName();
+        outState.processName = ActivityThread.currentProcessName();
+        if (packageName != null) outState.pkgList = new String[]{packageName};
     }
 }

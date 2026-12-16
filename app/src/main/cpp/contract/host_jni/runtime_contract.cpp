@@ -3528,13 +3528,16 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
 
     dexvm::runtime::VObject* app_loader = nullptr;
     {
-      dexvm::runtime::VClass* cl = linker.FindClass("Ljava/lang/ClassLoader;");
+      dexvm::runtime::VClass* cl = linker.FindClass("Ldalvik/system/PathClassLoader;");
+      if (cl == nullptr) cl = linker.FindClass("Ljava/lang/ClassLoader;");
       app_loader = cl != nullptr ? linker.AllocObject(cl) : nullptr;
       if (app_loader == nullptr) {
         result = "FAIL alloc app ClassLoader: " + linker.last_error();
         break;
       }
       linker.loaders().BindObject(app_loader, linker.loaders().default_app());
+      dexvm::runtime::InitializeGuestAppClassLoader(state, app_loader, app_path,
+                                                    DirName(app_path) + "/nativeLibDir");
       // M5 资源面：APK zip 为 app loader 资源源（META-INF/services 等 entry）
       linker.loaders().default_app()->resource_zips.push_back(app_path);
     }

@@ -129,6 +129,7 @@ struct GuestVmState {
   VObject* initial_application = nullptr;
   size_t idle_handler_runs = 0;
   std::map<std::string, VObject*> provider_instances;
+  std::map<std::string, std::string> provider_processes;
   VObject* content_resolver = nullptr;
   std::map<VObject*, VObject*> view_tree_observers;
   std::set<VObject*> layout_requested_views;
@@ -180,6 +181,8 @@ struct GuestVmState {
   VObject* input_method_manager = nullptr;
   VObject* display_metrics_fallback = nullptr;
   int32_t vm_process_id = 0;
+  int32_t binder_calling_pid_override = 0;
+  int32_t binder_calling_uid_override = 0;
   int32_t vm_parent_process_id = 10000;
   int32_t vm_uid = 0;
   int32_t vm_child_process_id = 0;

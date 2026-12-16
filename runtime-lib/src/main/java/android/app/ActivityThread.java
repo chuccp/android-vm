@@ -31,6 +31,11 @@ public final class ActivityThread {
         return currentPackageName();
     }
 
+    public static String currentProcessName() {
+        String packageName = currentPackageName();
+        return packageName != null ? packageName : "";
+    }
+
     public Object getApplicationThread() {
         return null;
     }

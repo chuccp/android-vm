@@ -90,7 +90,8 @@ public:
                           uint32_t parent_process_pid = 0,
                           uint32_t process_uid = 0,
                           GuestChildPidAllocator child_pid_allocator = nullptr,
-                          void *child_pid_allocator_ctx = nullptr);
+                          void *child_pid_allocator_ctx = nullptr,
+                          std::string host_apk_path = {});
   uint64_t AllocateGuestMemory(size_t size, size_t alignment,
                                std::string *error) {
     return AllocateGuest(size, alignment, error);
@@ -192,6 +193,7 @@ private:
   GuestLibraryResolver guest_library_resolver_;
   std::string process_package_name_;
   std::string process_data_root_;
+  std::string process_host_apk_path_;
   uint32_t process_virtual_pid_ = 0;
   uint32_t process_virtual_parent_pid_ = 0;
   uint32_t process_virtual_uid_ = 0;

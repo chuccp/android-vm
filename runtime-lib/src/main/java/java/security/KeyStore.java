@@ -298,6 +298,10 @@ public class KeyStore {
         throws KeyStoreException
     {
         Objects.requireNonNull(type, "null type name");
+        if ("AndroidKeyStore".equals(type)) {
+            return new KeyStore(new AndroidKeyStoreSpi(),
+                    new AndroidKeyStoreProvider(), type);
+        }
         try {
             Object[] objs = Security.getImpl(type, "KeyStore", (String)null);
             return new KeyStore((KeyStoreSpi)objs[0], (Provider)objs[1], type);
@@ -931,5 +935,90 @@ public class KeyStore {
         public ProtectionParameter getProtectionParameter() {
             return protection;
         }
+    }
+}
+
+
+class AndroidKeyStoreProvider extends Provider {
+    AndroidKeyStoreProvider() {
+        super("AndroidKeyStore", 1.0, "Android KeyStore provider");
+    }
+}
+
+class AndroidKeyStoreSpi extends KeyStoreSpi {
+    @Override
+    public Key engineGetKey(String alias, char[] password) {
+        return null;
+    }
+
+    @Override
+    public Certificate[] engineGetCertificateChain(String alias) {
+        return null;
+    }
+
+    @Override
+    public Certificate engineGetCertificate(String alias) {
+        return null;
+    }
+
+    @Override
+    public Date engineGetCreationDate(String alias) {
+        return null;
+    }
+
+    @Override
+    public void engineSetKeyEntry(String alias, Key key, char[] password,
+                                  Certificate[] chain) {
+    }
+
+    @Override
+    public void engineSetKeyEntry(String alias, byte[] key,
+                                  Certificate[] chain) {
+    }
+
+    @Override
+    public void engineSetCertificateEntry(String alias, Certificate cert) {
+    }
+
+    @Override
+    public void engineDeleteEntry(String alias) {
+    }
+
+    @Override
+    public Enumeration<String> engineAliases() {
+        return Collections.emptyEnumeration();
+    }
+
+    @Override
+    public boolean engineContainsAlias(String alias) {
+        return false;
+    }
+
+    @Override
+    public int engineSize() {
+        return 0;
+    }
+
+    @Override
+    public boolean engineIsKeyEntry(String alias) {
+        return false;
+    }
+
+    @Override
+    public boolean engineIsCertificateEntry(String alias) {
+        return false;
+    }
+
+    @Override
+    public String engineGetCertificateAlias(Certificate cert) {
+        return null;
+    }
+
+    @Override
+    public void engineStore(OutputStream stream, char[] password) {
+    }
+
+    @Override
+    public void engineLoad(InputStream stream, char[] password) {
     }
 }

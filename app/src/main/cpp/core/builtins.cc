@@ -1860,8 +1860,18 @@ void RegisterBuiltins(ClassLinker* linker) {
     // 堆 buffer 读取接缝按 lib ByteBuffer 布局字段（hb/offset/position，见
     // ExtractDexBytes）；direct buffer 走 JNI GetDirectBufferAddress（后置）。
     // java/lang/ClassLoader：loadClass 双亲委派模板 + findClass 骨架（intrinsic）
-    VClass* cl = MakeClass(linker, &all, "Ljava/lang/ClassLoader;", object, 0, kAccPublic);
+    VClass* cl = MakeClass(linker, &all, "Ljava/lang/ClassLoader;", object, 8, kAccPublic);
     if (cl != nullptr) {
+      {
+        VField parent_field;
+        parent_field.declaring = cl;
+        parent_field.name = "parent";
+        parent_field.type_descriptor = "Ljava/lang/ClassLoader;";
+        parent_field.access_flags = kAccPublic;
+        parent_field.offset = 0;
+        parent_field.is_static = false;
+        cl->instance_fields.push_back(std::move(parent_field));
+      }
       AddIntrinsicMethod(cl, "<init>", {}, "V", ctor, CLInit);
       AddIntrinsicMethod(cl, "<init>", {"Ljava/lang/ClassLoader;"}, "V", ctor, CLInit);
       AddIntrinsicMethod(cl, "loadClass", {"Ljava/lang/String;"}, "Ljava/lang/Class;",
@@ -1869,16 +1879,60 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(cl, "findClass", {"Ljava/lang/String;"}, "Ljava/lang/Class;",
                          kAccProtected, CLFindClass);
     }
+    MakeClass(linker, &all, "Ljava/lang/BootClassLoader;", cl, 0, kAccPublic);
 
     // dalvik/system/BaseDexClassLoader：DexPathList（Element=DexFile[]+nativeLibraryDir）
-    VClass* bdcl = MakeClass(linker, &all, "Ldalvik/system/BaseDexClassLoader;", cl, 0, kAccPublic);
+    VClass* bdcl = MakeClass(linker, &all, "Ldalvik/system/BaseDexClassLoader;", cl, 16, kAccPublic);
     if (bdcl != nullptr) {
+      {
+        VField path_list_field;
+        path_list_field.declaring = bdcl;
+        path_list_field.name = "pathList";
+        path_list_field.type_descriptor = "Ldalvik/system/DexPathList;";
+        path_list_field.access_flags = kAccPublic;
+        path_list_field.offset = 8;
+        path_list_field.is_static = false;
+        bdcl->instance_fields.push_back(std::move(path_list_field));
+      }
       AddIntrinsicMethod(bdcl, "<init>",
                          {"Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;",
                           "Ljava/lang/ClassLoader;"},
                          "V", ctor, BDCLInit);
       AddIntrinsicMethod(bdcl, "findClass", {"Ljava/lang/String;"}, "Ljava/lang/Class;",
                          kAccProtected, CLFindClass);
+    }
+
+    // dalvik/system/DexPathList：PathClassLoader 反射可见的 dex 路径元数据
+    VClass* dex_path_list_cls =
+        MakeClass(linker, &all, "Ldalvik/system/DexPathList;", object, 16, kAccPublic);
+    if (dex_path_list_cls != nullptr) {
+      VField f;
+      f.declaring = dex_path_list_cls;
+      f.name = "dexElements";
+      f.type_descriptor = "[Ljava/lang/Object;";
+      f.access_flags = kAccPublic;
+      f.offset = 0;
+      f.is_static = false;
+      dex_path_list_cls->instance_fields.push_back(f);
+      f.name = "nativeLibraryDirectories";
+      f.offset = 8;
+      dex_path_list_cls->instance_fields.push_back(f);
+    }
+    VClass* dex_path_list_element_cls =
+        MakeClass(linker, &all, "Ldalvik/system/DexPathList$Element;", object, 16, kAccPublic);
+    if (dex_path_list_element_cls != nullptr) {
+      VField f;
+      f.declaring = dex_path_list_element_cls;
+      f.name = "path";
+      f.type_descriptor = "Ljava/lang/String;";
+      f.access_flags = kAccPublic;
+      f.offset = 0;
+      f.is_static = false;
+      dex_path_list_element_cls->instance_fields.push_back(f);
+      f.name = "dexFile";
+      f.type_descriptor = "Ljava/lang/Object;";
+      f.offset = 8;
+      dex_path_list_element_cls->instance_fields.push_back(f);
     }
 
     // dalvik/system/PathClassLoader（只读已装路径，查找序同 DexClassLoader）

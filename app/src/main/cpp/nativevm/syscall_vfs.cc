@@ -175,6 +175,13 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
     }
   }
 
+  if (host_path.empty() && !path_package_name_.empty() &&
+      !path_host_apk_path_.empty() &&
+      result.guest_path ==
+          "/data/app/" + path_package_name_ + "/base.apk") {
+    host_path = path_host_apk_path_;
+    read_only = true;
+  }
   if (host_path.empty()) {
     if (result.guest_path == "/dev/null" ||
         result.guest_path == "/dev/zero" ||
@@ -368,6 +375,16 @@ bool GuestSyscallDispatcher::ProjectProcessFile(const std::string &path,
   const uint32_t parent_pid =
       process_virtual_parent_pid_ != 0 ? process_virtual_parent_pid_
                                        : host_parent_pid;
+  if (path == "/proc/meminfo") {
+    *bytes = "MemTotal:       2531992 kB\n"
+             "MemFree:         215132 kB\n"
+             "MemAvailable:    918756 kB\n"
+             "Buffers:              0 kB\n"
+             "Cached:               0 kB\n"
+             "SwapTotal:            0 kB\n"
+             "SwapFree:             0 kB\n";
+    return true;
+  }
   std::string suffix;
   if (path.rfind("/proc/self/", 0) == 0) {
     suffix = path.substr(11);
@@ -413,6 +430,10 @@ bool GuestSyscallDispatcher::ProjectProcessFile(const std::string &path,
              "Pss:               0 kB\n"
              "Pss_Anon:          0 kB\n"
              "Pss_File:          0 kB\n";
+    return true;
+  }
+  if (suffix == "pagemap") {
+    bytes->assign(8, '\0');
     return true;
   }
   if (suffix == "statm") {

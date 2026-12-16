@@ -67,6 +67,28 @@ VObject* ResolveForUri(VMState& state, const Value* args, size_t n, bool* ok) {
 
 // ContentResolver.query(Uri,String[],String,String[],String) -> provider.query 同形
 }  // namespace
+// Public wrappers for lifecycle install: register provider instance + process.
+void RegisterContentProviderAuthorities(VMState& state,
+                                        const std::string& authorities,
+                                        VObject* provider) {
+  RegisterProviderInstance(state, authorities, provider);
+}
+
+void RegisterContentProviderProcessName(VMState& state,
+                                        const std::string& authorities,
+                                        const std::string& process_name) {
+  if (authorities.empty() || process_name.empty()) return;
+  size_t start = 0;
+  while (start <= authorities.size()) {
+    size_t semi = authorities.find(';', start);
+    std::string one = authorities.substr(
+        start, semi == std::string::npos ? std::string::npos : semi - start);
+    if (!one.empty()) state.guest.provider_processes[one] = process_name;
+    if (semi == std::string::npos) break;
+    start = semi + 1;
+  }
+}
+
 // ---- android.net.Uri$Builder（内建内嵌类；语义-lite 字段态装配）----
 // 五槽字符串态（mScheme/mAuthority/mPath/mQuery/mFragment）；build/toString =
 // AOSP 拼装口径（scheme://authority/path?query#fragment）。
@@ -464,12 +486,73 @@ Value CRBulkInsert(VMState& state, VObject* self, const Value* args, size_t n, b
 }
 
 // call(Uri, method, arg, extras)：provider.call(method, arg, extras) 路由。
+struct ProviderProcessScope {
+  VMState& state;
+  bool active = false;
+  std::string authority;
+  std::string saved_name;
+  int32_t saved_pid = 0;
+  uint32_t saved_ctx_pid = 0;
+  uint32_t saved_ctx_uid = 0;
+  std::string saved_override;
+  int32_t saved_binder_pid = 0;
+  int32_t saved_binder_uid = 0;
+  ProviderProcessScope(VMState& s, const std::string& auth)
+      : state(s), authority(auth) {
+    auto it = state.guest.provider_processes.find(auth);
+    if (it == state.guest.provider_processes.end() || it->second.empty()) return;
+    const std::string& proc = it->second;
+    const std::string pkg = GetContextPackageName();
+    if (!pkg.empty() && proc == pkg) return;
+    active = true;
+    saved_name = state.guest.current_process_name;
+    saved_pid = state.guest.vm_process_id;
+    saved_ctx_pid = GetContextProcessPid();
+    saved_ctx_uid = GetContextProcessUid();
+    saved_override = GetContextProcessNameOverride();
+    saved_binder_pid = state.guest.binder_calling_pid_override;
+    saved_binder_uid = state.guest.binder_calling_uid_override;
+    int32_t main_pid = saved_pid != 0 ? saved_pid
+                                     : (saved_ctx_pid != 0
+                                            ? static_cast<int32_t>(saved_ctx_pid)
+                                            : static_cast<int32_t>(::getpid()));
+    uint32_t uid = saved_ctx_uid != 0
+                       ? saved_ctx_uid
+                       : static_cast<uint32_t>(state.guest.vm_uid);
+    int32_t worker_pid = main_pid + 1;
+    state.guest.binder_calling_pid_override = main_pid;
+    state.guest.binder_calling_uid_override = static_cast<int32_t>(uid);
+    state.guest.current_process_name = proc;
+    state.guest.vm_process_id = worker_pid;
+    SetContextProcessIdentity(static_cast<uint32_t>(worker_pid), uid);
+    SetContextProcessNameOverride(proc);
+  }
+  ~ProviderProcessScope() {
+    if (!active) return;
+    state.guest.current_process_name = saved_name;
+    state.guest.vm_process_id = saved_pid;
+    SetContextProcessIdentity(saved_ctx_pid, saved_ctx_uid);
+    SetContextProcessNameOverride(saved_override);
+    state.guest.binder_calling_pid_override = saved_binder_pid;
+    state.guest.binder_calling_uid_override = saved_binder_uid;
+  }
+};
+
+std::string AuthorityFromUri(VMState& state, const Value* args, size_t n) {
+  if (n < 1 || args[0].ref == nullptr) return {};
+  VObject* uri = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+  UriParts p;
+  ParseUriString(UriSelfString(uri), &p);
+  return UriAuthKey(p);
+}
+
 Value CRCallUri(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   *ok = true;
   Value r{};
   VObject* provider = ResolveForUri(state, args, n, ok);
   if (!*ok || provider == nullptr) return r;
+  ProviderProcessScope process_scope(state, AuthorityFromUri(state, args, n));
   Value call[3] = {};
   if (n >= 2) call[0] = args[1];
   if (n >= 3) call[1] = args[2];
@@ -495,6 +578,7 @@ Value CRCallAuth(VMState& state, VObject* self, const Value* args, size_t n, boo
   std::string auth = Mutf8Arg(args[0]);
   VObject* provider = ResolveProviderInstance(state, auth, auth, ok);
   if (!*ok || provider == nullptr) return r;
+  ProviderProcessScope process_scope(state, auth);
   Value call[3] = {};
   if (n >= 2) call[0] = args[1];
   if (n >= 3) call[1] = args[2];
@@ -760,6 +844,9 @@ Value CtxGetPackageManager(VMState& state, VObject* self, const Value* args, siz
         std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
         if (g_context_pm == nullptr) g_context_pm = created;
         pm = g_context_pm;
+        if (state.heap != nullptr && g_context_pm != nullptr) {
+          state.heap->Pin(g_context_pm);
+        }
       }
     }
   }

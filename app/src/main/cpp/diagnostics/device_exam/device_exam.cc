@@ -334,6 +334,7 @@ struct ExamDeviceContext {
   dexvm::runtime::VObject* application_info = nullptr;
   dexvm::runtime::VObject* package_name_str = nullptr;
   dexvm::runtime::VObject* external_storage = nullptr;  // java.io.File("/storage/emulated/0")
+  std::string launch_activity;
 };
 
 // 会话上下文必须在所有 guest OS 线程可见（guest 主线程与 JNI 回调运行在
@@ -863,6 +864,7 @@ using dexvm::runtime::VMState;
 using dexvm::runtime::VString;
 
 VObject* MakeResolveInfo(VMState& state, VObject* activity, VObject* service);
+VObject* AppModePackageInfo(VMState& state);
 VObject* ResolveActivityInfo(VObject* intent);
 VObject* ResolveServiceInfo(VObject* intent);
 
@@ -1044,6 +1046,16 @@ VObject* AllocGuestList(VMState& state, bool* ok) {
   return list;
 }
 
+Value I_GetPackageArchiveInfo(
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  VObject* info = CurrentExam() != nullptr ? CurrentExam()->package_info : nullptr;
+  if (info == nullptr) info = AppModePackageInfo(state);
+  r.ref = reinterpret_cast<ObjHeader*>(info);
+  return r;
+}
+
 Value I_GetInstalledPackages(
     VMState& state, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
@@ -1156,10 +1168,16 @@ Value I_QueryBroadcastReceivers(
 }
 
 Value I_GetCallingUidOrThrow(
-    VMState&, VObject*, const Value*, size_t, bool* ok) {
+    VMState& state, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Value result{};
-  result.i = static_cast<int32_t>(::getuid());
+  if (state.guest.binder_calling_uid_override != 0) {
+    result.i = state.guest.binder_calling_uid_override;
+  } else if (state.guest.vm_uid != 0) {
+    result.i = state.guest.vm_uid;
+  } else {
+    result.i = static_cast<int32_t>(::getuid());
+  }
   return result;
 }
 
@@ -1263,6 +1281,7 @@ VObject* AppModePackageName(VMState& state) {
   }
   VObject* value = AllocStr(state.linker, name);
   if (value == nullptr) return nullptr;
+  if (state.heap != nullptr) state.heap->Pin(value);
   cached = value;
   cached_name = name;
   cached_linker = state.linker;
@@ -1332,6 +1351,7 @@ VObject* AppModePackageInfo(VMState& state) {
       SetRef(info, f.offset, reinterpret_cast<ObjHeader*>(AppModeApplicationInfo(state)));
     }
   }
+  if (state.heap != nullptr) state.heap->Pin(info);
   cached = info;
   cached_name = name;
   cached_linker = state.linker;
@@ -1398,6 +1418,7 @@ VObject* AppModeApplicationInfo(VMState& state) {
       std::memcpy(info->field_data() + f.offset, &sdk, sizeof(sdk));
     }
   }
+  if (state.heap != nullptr) state.heap->Pin(info);
   cached = info;
   cached_name = name;
   cached_linker = state.linker;
@@ -1436,6 +1457,89 @@ Value I_GetApplicationInfo(VMState& state, VObject*, const Value*, size_t, bool*
     state.ThrowNew("Ljava/lang/NullPointerException;", "getApplicationInfo: no info");
     *ok = false;
   }
+  return r;
+}
+
+Value I_GetCallingPid(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (state.guest.binder_calling_pid_override != 0) {
+    r.i = state.guest.binder_calling_pid_override;
+  } else if (state.guest.vm_process_id != 0) {
+    r.i = state.guest.vm_process_id;
+  } else {
+    r.i = static_cast<int32_t>(::getpid());
+  }
+  return r;
+}
+
+Value I_GetCallingUid(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (state.guest.binder_calling_uid_override != 0) {
+    r.i = state.guest.binder_calling_uid_override;
+  } else if (state.guest.vm_uid != 0) {
+    r.i = state.guest.vm_uid;
+  } else {
+    r.i = static_cast<int32_t>(::getuid());
+  }
+  return r;
+}
+
+Value I_GetInstallSourceInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  VClass* klass = state.linker->FindClass("Landroid/content/pm/InstallSourceInfo;");
+  if (klass == nullptr) klass = state.linker->FindClass("Landroid/content/pm/InstallSourceInfo;");
+  if (klass != nullptr) {
+    VObject* info = state.linker->AllocObject(klass);
+    if (info != nullptr && state.heap != nullptr) state.heap->Pin(info);
+    r.ref = reinterpret_cast<ObjHeader*>(info);
+  }
+  return r;
+}
+
+Value I_GetLaunchIntentForPackage(VMState& state, VObject*, const Value* args, size_t n,
+                                  bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) return r;
+  const std::string package_name =
+      static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  std::string activity;
+  if (ExamDeviceContext* ctx = CurrentExam(); ctx != nullptr && !ctx->launch_activity.empty()) {
+    activity = ctx->launch_activity;
+  }
+  if (activity.empty()) activity = package_name + ".MainActivity";
+  VClass* intent_cls = state.linker->FindClass("Landroid/content/Intent;");
+  if (intent_cls == nullptr) return r;
+  VObject* pkg_str = AllocStr(state.linker, package_name);
+  VObject* act_str = AllocStr(state.linker, activity);
+  VObject* action_str = AllocStr(state.linker, "android.intent.action.MAIN");
+  if (pkg_str == nullptr || act_str == nullptr || action_str == nullptr) return r;
+  if (state.heap != nullptr) {
+    state.heap->Pin(pkg_str);
+    state.heap->Pin(act_str);
+    state.heap->Pin(action_str);
+  }
+  VObject* intent = state.linker->AllocObject(intent_cls);
+  if (intent == nullptr) return r;
+  auto set_field = [&](const char* name, ObjHeader* value) {
+    for (VClass* k = intent->klass; k != nullptr; k = k->super_class) {
+      for (const dexvm::runtime::VField& f : k->instance_fields) {
+        if (f.name == name) {
+          std::memcpy(intent->field_data() + f.offset, &value, sizeof(value));
+          return;
+        }
+      }
+    }
+  };
+  set_field("mPackage", reinterpret_cast<ObjHeader*>(pkg_str));
+  set_field("mComponentPackage", reinterpret_cast<ObjHeader*>(pkg_str));
+  set_field("mComponentClass", reinterpret_cast<ObjHeader*>(act_str));
+  set_field("mAction", reinterpret_cast<ObjHeader*>(action_str));
+  if (state.heap != nullptr) state.heap->Pin(intent);
+  r.ref = reinterpret_cast<ObjHeader*>(intent);
   return r;
 }
 Value I_GetExternalStorageDir(VMState& state, VObject*, const Value*, size_t, bool* ok) {
@@ -1632,6 +1736,51 @@ Value I_SigningApkContentsSigners(VMState& state, VObject* self, const Value*, s
   return r;
 }
 
+Value I_GetCurrentWebViewPackage(VMState& state, VObject*, const Value*, size_t,
+                                 bool* ok) {
+  Value r{};
+  ExamDeviceContext* ctx = CurrentExam();
+  r.ref = ctx != nullptr ? ctx->package_info : nullptr;
+  if (r.ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "WebView package info");
+    *ok = false;
+    return r;
+  }
+  *ok = true;
+  return r;
+}
+
+Value I_GetSystemSharedLibraryNames(VMState& state, VObject*, const Value*, size_t,
+                                    bool* ok) {
+  static const char* kLibraries[] = {
+      "android.hardware.audio", "android.hardware.bluetooth",
+      "android.hardware.camera", "android.hardware.contexthub",
+      "android.hardware.gnss", "android.hardware.health",
+      "android.hardware.identity", "android.hardware.ir",
+      "android.hardware.keymaster", "android.hardware.light",
+      "android.hardware.location", "android.hardware.nfc",
+      "android.hardware.opengles.aep", "android.hardware.power",
+      "android.hardware.sensor", "android.hardware.telephony",
+      "android.hardware.usb", "android.hardware.vibrator",
+      "android.hardware.wifi"};
+  VClass* str_cls = state.linker->FindClass("Ljava/lang/String;");
+  VClass* arr_cls = str_cls != nullptr ? state.linker->FindArrayClass(str_cls) : nullptr;
+  VArray* arr = arr_cls != nullptr
+                    ? state.linker->AllocArray(arr_cls,
+                          static_cast<int32_t>(sizeof(kLibraries) / sizeof(kLibraries[0])))
+                    : nullptr;
+  Value r{};
+  if (arr != nullptr) {
+    for (size_t i = 0; i < sizeof(kLibraries) / sizeof(kLibraries[0]); ++i) {
+      ObjHeader* s = reinterpret_cast<ObjHeader*>(AllocStr(state.linker, kLibraries[i]));
+      std::memcpy(arr->data() + i * sizeof(s), &s, sizeof(s));
+    }
+    r.ref = reinterpret_cast<ObjHeader*>(arr);
+  }
+  *ok = true;
+  return r;
+}
+
 // 补全面注册 + 单例就绪。added：报告用补全清单。manifest = 值投影源
 // （versionCode/versionName、ApplicationInfo.metaData 真值 = <meta-data> AXML 投影）。
 void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linker,
@@ -1640,6 +1789,11 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
               std::vector<std::string>* added) {
   const std::string& package_name = mi.package_name;
   const int32_t target_sdk = mi.target_sdk;
+  if (ExamDeviceContext* active_ctx = CurrentExam()) {
+    std::string launcher = mi.launcher_activity;
+    if (!launcher.empty() && launcher[0] == '.') launcher = package_name + launcher;
+    active_ctx->launch_activity = launcher;
+  }
   VClass* object = linker->FindClass("Ljava/lang/Object;");
   VClass* context = linker->FindClass("Landroid/content/Context;");
   VClass* class_mirror = linker->FindClass("Ljava/lang/Class;");
@@ -1789,6 +1943,23 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         "method SigningInfo.{hasMultipleSigners,getApkContentsSigners,"
         "getSigningCertificateHistory}");
   }
+  VClass* install_source = make("Landroid/content/pm/InstallSourceInfo;", object, 0);
+  if (install_source != nullptr) {
+    AddIntrinsic(install_source, "getInitiatingPackageName", {},
+                 "Ljava/lang/String;", kPublic,
+                 [](VMState& state, VObject*, const Value*, size_t, bool* ok) {
+                   *ok = true;
+                   Value r{};
+                   r.ref = reinterpret_cast<ObjHeader*>(
+                       AllocStr(state.linker, "com.android.shell"));
+                   return r;
+                 });
+    AddIntrinsic(install_source, "getOriginatingPackageName", {},
+                 "Ljava/lang/String;", kPublic, I_ReturnNullRef);
+    AddIntrinsic(install_source, "getUpdateOwnerPackageName", {},
+                 "Ljava/lang/String;", kPublic, I_ReturnNullRef);
+    added->push_back("class InstallSourceInfo (initiating=com.android.shell)");
+  }
   // android.content.pm.PackageManager（framework 内建已有类面：resolveContentProvider/
   // getResourcesForApplication；此处补身份查询面 getPackageInfo/getApplicationInfo。
   // 已注册则复用（不重复登记类——同名双 VClass 会静默换布局，builtin 断言红线））
@@ -1821,6 +1992,8 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     AddIntrinsic(pm, "getInstalledApplications",
                  {"Landroid/content/pm/PackageManager$ApplicationInfoFlags;"},
                  "Ljava/util/List;", kPublic, I_GetInstalledApplications);
+    AddIntrinsic(pm, "getSystemSharedLibraryNames", {}, "[Ljava/lang/String;",
+                 kPublic, I_GetSystemSharedLibraryNames);
     AddIntrinsic(pm, "getPackageGids",
                  {"Ljava/lang/String;", "I"}, "[I", kPublic,
                  I_GetPackageGids);
@@ -1861,7 +2034,18 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     AddIntrinsic(pm, "getApplicationInfo",
                  {"Ljava/lang/String;", "I"}, "Landroid/content/pm/ApplicationInfo;", kPublic,
                  I_GetApplicationInfo);
-    added->push_back("method PackageManager.{getPackageInfo,getApplicationInfo}(String,int)");
+    AddIntrinsic(pm, "getLaunchIntentForPackage", {"Ljava/lang/String;"},
+                 "Landroid/content/Intent;", kPublic,
+                 I_GetLaunchIntentForPackage);
+    AddIntrinsic(pm, "getInstallSourceInfo", {"Ljava/lang/String;"},
+                 "Landroid/content/pm/InstallSourceInfo;", kPublic,
+                 I_GetInstallSourceInfo);
+    AddIntrinsic(pm, "getPackageArchiveInfo", {"Ljava/lang/String;", "I"},
+                 "Landroid/content/pm/PackageInfo;", kPublic,
+                 I_GetPackageArchiveInfo);
+    added->push_back("method PackageManager.{getPackageInfo,getApplicationInfo,"
+                     "getLaunchIntentForPackage,getInstallSourceInfo,"
+                     "getPackageArchiveInfo}");
   }
   // android.app.ContextImpl（AOSP：ContextImpl extends Context）
   // runtime-lib 已提供同名 dex 类（VM 自造 base Context）时不再注册内建副本，
@@ -1881,7 +2065,11 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   if (binder != nullptr) {
     AddIntrinsic(binder, "getCallingUidOrThrow", {}, "I", kPublic | kStatic,
                  I_GetCallingUidOrThrow);
-    added->push_back("method Binder.getCallingUidOrThrow()");
+    AddIntrinsic(binder, "getCallingPid", {}, "I", kPublic | kStatic,
+                 I_GetCallingPid);
+    AddIntrinsic(binder, "getCallingUid", {}, "I", kPublic | kStatic,
+                 I_GetCallingUid);
+    added->push_back("method Binder.{getCallingPid,getCallingUid,getCallingUidOrThrow}");
   }
   // ActivityThread.getSystemContext()（补到既有 framework 内建类上）
   VClass* at = linker->FindClass("Landroid/app/ActivityThread;");
@@ -2256,11 +2444,28 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   ctx->package_info = linker->AllocObject(pi);
   // 字段区清零（AllocObject 不保证清零；未写槽必须零值 = 合法 null/0）
   if (ctx->application_info != nullptr) {
-    std::memset(ctx->application_info->field_data(), 0, 144);
+    std::memset(ctx->application_info->field_data(), 0,
+                ai->object_size > sizeof(ObjHeader)
+                    ? ai->object_size - sizeof(ObjHeader) : 0);
   }
-  if (ctx->package_info != nullptr) std::memset(ctx->package_info->field_data(), 0, 80);
+  if (ctx->package_info != nullptr) {
+    std::memset(ctx->package_info->field_data(), 0,
+                pi->object_size > sizeof(ObjHeader)
+                    ? pi->object_size - sizeof(ObjHeader) : 0);
+  }
   ctx->package_manager = linker->AllocObject(pm);
   ctx->system_context = linker->AllocObject(ci);
+  // ExamDeviceContext is a native-side singleton table; GC cannot see its
+  // VObject fields (conservative scan only recognizes heap starts). Pin every
+  // guest singleton here so a guest System.gc()/allocation GC cannot reclaim
+  // PackageInfo/ApplicationInfo/PackageManager and reuse their memory for
+  // strings (observed as dirty reference 0x31/0x32 and BufferedReader casts).
+  if (state.heap != nullptr) {
+    if (ctx->application_info != nullptr) state.heap->Pin(ctx->application_info);
+    if (ctx->package_info != nullptr) state.heap->Pin(ctx->package_info);
+    if (ctx->package_manager != nullptr) state.heap->Pin(ctx->package_manager);
+    if (ctx->system_context != nullptr) state.heap->Pin(ctx->system_context);
+  }
   // Context 服务桥（AOSP 同 PM 全 Context 可得）：Context.getPackageManager()
   // 基础面全局单例落点（ContextImpl 覆写仍虚分发优先）。ApplicationInfo 同口径。
   dexvm::runtime::SetContextPackageManager(ctx->package_manager);
@@ -2274,6 +2479,9 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         break;
       }
     }
+    AddIntrinsic(webview, "getCurrentWebViewPackage", {},
+                 "Landroid/content/pm/PackageInfo;", kPublic | kStatic,
+                 I_GetCurrentWebViewPackage);
   }
   // ActivityInfo.applicationInfo（ComponentInfo@48）= 同源单例（AOSP
   // ComponentInfo.applicationInfo 恒非空；getActivityInfo 消费方直接取用）
@@ -2292,6 +2500,9 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     }
   }
   ctx->package_name_str = AllocStr(linker, package_name);
+  if (state.heap != nullptr && ctx->package_name_str != nullptr) {
+    state.heap->Pin(ctx->package_name_str);
+  }
   if (ctx->application_info == nullptr || ctx->package_info == nullptr) return;
   const std::string virtual_data_dir = "/data/user/0/" + package_name;
   const std::string virtual_de_dir = "/data/user_de/0/" + package_name;
@@ -2479,6 +2690,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     }
     if (built) {
       ctx->external_storage = file;
+      if (state.heap != nullptr) state.heap->Pin(file);
       added->push_back("value Environment.getExternalStorageDirectory() = File(/storage/emulated/0)");
     }
     // 外部存储根（getExternal*Dirs 基；Environment 单例同源）
@@ -3480,7 +3692,8 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
   ctx->vm->natives.SetGuestProcessIdentity(
       package_name, dexvm::runtime::GetContextDataDir(), virtual_pid,
       virtual_parent_pid, virtual_uid,
-      &AllocateGuestChildPid, nullptr);
+      &AllocateGuestChildPid, nullptr,
+      dexvm::runtime::GetContextApkPath());
   CrashGuard guard;
   std::string load_error;
   bool loaded = guard.Run(
@@ -4060,13 +4273,16 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
 
     VObject* app_loader = nullptr;
     {
-      VClass* cl = linker.FindClass("Ljava/lang/ClassLoader;");
+      VClass* cl = linker.FindClass("Ldalvik/system/PathClassLoader;");
+      if (cl == nullptr) cl = linker.FindClass("Ljava/lang/ClassLoader;");
       app_loader = cl != nullptr ? linker.AllocObject(cl) : nullptr;
       if (app_loader == nullptr) {
         report = "FAIL: app loader alloc";
         break;
       }
       linker.loaders().BindObject(app_loader, linker.loaders().default_app());
+      dexvm::runtime::InitializeGuestAppClassLoader(
+          state, app_loader, target_apk, DirName(target_apk) + "/nativeLibDir");
       // M5 资源面：APK zip 为 app loader 资源源（META-INF/services 等 entry）
       linker.loaders().default_app()->resource_zips.push_back(target_apk);
     }

@@ -544,14 +544,26 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
 }
 Value ClsGetClassLoader(VMState &state, VObject *self, const Value *args,
                         size_t n, bool *ok) {
-  (void)state;
   (void)args;
   (void)n;
-  (void)ok;
   VClass *k = reinterpret_cast<VClass *>(self);
   Value r{};
-  if (k != nullptr)
+  if (k != nullptr && k->class_loader != nullptr) {
     r.ref = k->class_loader;
+    *ok = true;
+    return r;
+  }
+  // Classes loaded by the VM boot loader have no explicit ClassLoader object
+  // in the registry. Android still exposes a non-null BootClassLoader, so
+  // allocate a stable plain ClassLoader stand-in for boot-loaded classes.
+  if (state.linker != nullptr) {
+    VClass *boot_cls = state.linker->FindClass("Ljava/lang/ClassLoader;");
+    if (boot_cls != nullptr) {
+      VObject *boot = state.linker->AllocObject(boot_cls);
+      if (boot != nullptr) r.ref = reinterpret_cast<ObjHeader *>(boot);
+    }
+  }
+  *ok = true;
   return r;
 }
 // ---- Class.getPrimitiveClass（Boolean.TYPE 等 <clinit> 语义面）----

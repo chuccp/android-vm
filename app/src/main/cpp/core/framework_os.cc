@@ -2018,7 +2018,12 @@ Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* 
     *ok = false;
     return r;
   }
-  const std::string path = ProjectGuestPath(Mutf8Arg(args[0]));
+  const std::string guest_path = Mutf8Arg(args[0]);
+  const bool is_apk_path =
+      guest_path.rfind("/data/app/", 0) == 0 &&
+      guest_path.size() >= 4 &&
+      guest_path.compare(guest_path.size() - 4, 4, ".apk") == 0;
+  const std::string path = ProjectGuestPath(guest_path);
   struct stat value {};
   if (::lstat(path.c_str(), &value) != 0) {
     const int saved_errno = errno;
@@ -2049,14 +2054,21 @@ Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   }
   SetLField(stat, 0, static_cast<int64_t>(value.st_dev));
   SetLField(stat, 8, static_cast<int64_t>(value.st_ino));
-  SetIField(stat, 16, static_cast<int32_t>(value.st_mode));
+  SetIField(stat, 16, static_cast<int32_t>(
+                          is_apk_path ? (0100644) : value.st_mode));
   SetLField(stat, 24, static_cast<int64_t>(value.st_nlink));
   // Guest process identity is projected consistently across Java/native/stat.
   const int32_t guest_uid = state.guest.vm_uid != 0
                                 ? state.guest.vm_uid
                                 : static_cast<int32_t>(GetContextProcessUid());
-  SetIField(stat, 32, guest_uid != 0 ? guest_uid : static_cast<int32_t>(::getuid()));
-  SetIField(stat, 40, guest_uid != 0 ? guest_uid : static_cast<int32_t>(::getgid()));
+  const int32_t stat_uid =
+      is_apk_path ? 1000
+                  : (guest_uid != 0 ? guest_uid : static_cast<int32_t>(::getuid()));
+  const int32_t stat_gid =
+      is_apk_path ? 1000
+                  : (guest_uid != 0 ? guest_uid : static_cast<int32_t>(::getgid()));
+  SetIField(stat, 32, stat_uid);
+  SetIField(stat, 40, stat_gid);
   SetLField(stat, 48, static_cast<int64_t>(value.st_rdev));
   SetLField(stat, 56, static_cast<int64_t>(value.st_size));
   SetLField(stat, 64, static_cast<int64_t>(value.st_blksize));
@@ -2130,6 +2142,11 @@ Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, boo
     *ok = false;
     return r;
   }
+  const std::string xattr_path = Mutf8Arg(args[0]);
+  const bool is_apk_xattr =
+      xattr_path.rfind("/data/app/", 0) == 0 &&
+      xattr_path.size() >= 4 &&
+      xattr_path.compare(xattr_path.size() - 4, 4, ".apk") == 0;
   const int32_t uid = state.guest.vm_uid != 0
                           ? state.guest.vm_uid
                           : static_cast<int32_t>(GetContextProcessUid());
@@ -2137,8 +2154,10 @@ Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, boo
   const int32_t low = app_id & 0xff;
   const int32_t high = 256 + ((app_id >> 8) & 0xff);
   const std::string label =
-      "u:r:untrusted_app:s0:c" + std::to_string(low) + ",c" +
-      std::to_string(high) + ",c512,c768";
+      is_apk_xattr
+          ? "u:object_r:apk_data_file:s0"
+          : ("u:r:untrusted_app:s0:c" + std::to_string(low) + ",c" +
+             std::to_string(high) + ",c512,c768");
   VClass* byte_cls = state.linker->PrimitiveClass('B');
   VClass* array_cls = byte_cls != nullptr ? state.linker->FindArrayClass(byte_cls) : nullptr;
   VArray* bytes = array_cls != nullptr
@@ -2179,9 +2198,9 @@ Value OsUname(VMState& state, VObject* self, const Value* args, size_t n, bool* 
                 reinterpret_cast<ObjHeader*>(state.linker->AllocString(chars)));
   };
   set_string(0, "Linux");
-  set_string(8, host.nodename);
-  set_string(16, host.release);
-  set_string(24, host.version);
+  set_string(8, "localhost");
+  set_string(16, "6.6.30-android15-8-gdd9c02ccfe27-ab11987101-4k");
+  set_string(24, "#1 SMP PREEMPT");
   set_string(32, "aarch64");
   r.ref = value;
   return r;

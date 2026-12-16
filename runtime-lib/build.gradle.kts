@@ -1,3 +1,7 @@
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
 plugins {
     id("com.android.application")
 }
@@ -49,6 +53,28 @@ val guestJavaSunRoot = guestJavaRoot.resolve("sun")
 // JavaCompile task.
 val guestJavaOrgRoot = guestJavaRoot.resolve("org")
 val guestJavaCoreClasses = layout.buildDirectory.dir("guest-java-core-classes")
+val androidJar = File(
+    (System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME")
+        ?: "/Users/cao/Library/Android/sdk") + "/platforms/android-35/android.jar",
+)
+val androidApiStubsJar = layout.buildDirectory.file("android-api-stubs.jar")
+val prepareAndroidApiStubs = tasks.register("prepareAndroidApiStubs") {
+    inputs.file(androidJar)
+    outputs.file(androidApiStubsJar)
+    doLast {
+        ZipFile(androidJar).use { input ->
+            ZipOutputStream(androidApiStubsJar.get().asFile.outputStream()).use { output ->
+                for (entry in input.entries()) {
+                    if (entry.name.startsWith("android/") && entry.name.endsWith(".class")) {
+                        output.putNextEntry(ZipEntry(entry.name))
+                        input.getInputStream(entry).use { it.copyTo(output) }
+                        output.closeEntry()
+                    }
+                }
+            }
+        }
+    }
+}
 val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
     source(fileTree(guestJavaRoot) {
         include("java/**")
@@ -62,10 +88,11 @@ val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
     sourceCompatibility = JavaVersion.VERSION_17.toString()
     targetCompatibility = JavaVersion.VERSION_17.toString()
     options.encoding = "UTF-8"
+    dependsOn(prepareAndroidApiStubs)
     options.compilerArgs.addAll(
         listOf(
             "--patch-module",
-            "java.base=${guestJavaRoot.absolutePath}",
+            "java.base=${guestJavaRoot.absolutePath}:${androidApiStubsJar.get().asFile.absolutePath}",
             "--add-reads",
             "java.base=ALL-UNNAMED",
         ),

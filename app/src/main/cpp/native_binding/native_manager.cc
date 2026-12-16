@@ -936,7 +936,7 @@ bool NativeManager::LoadGuestNativeLibrary(
         guest_process_package_, guest_process_data_root_, guest_process_pid_,
         guest_process_parent_pid_, guest_process_uid_,
         guest_child_pid_allocator_,
-        guest_child_pid_allocator_ctx_);
+        guest_child_pid_allocator_ctx_, guest_process_apk_path_);
     guest_runtime_ =
         std::make_unique<GuestNativeJniRuntime>(native_runtime_.get(), env);
     if (!guest_runtime_->Initialize(error_msg)) {
@@ -990,8 +990,17 @@ bool NativeManager::LoadGuestNativeLibrary(
       return false;
     }
   }
+  std::string guest_virtual_path = library_path;
+  if (!guest_process_package_.empty()) {
+    const size_t basename_slash = library_path.find_last_of('/');
+    const std::string basename = basename_slash == std::string::npos
+                                     ? library_path
+                                     : library_path.substr(basename_slash + 1);
+    guest_virtual_path =
+        "/data/app/" + guest_process_package_ + "/lib/arm64/" + basename;
+  }
   nativevm::NativeLoadResult loaded =
-      guest_runtime_->Load(image, library_path);
+      guest_runtime_->Load(image, guest_virtual_path);
   if (!loaded.ok) {
     *error_msg = loaded.error;
     return false;

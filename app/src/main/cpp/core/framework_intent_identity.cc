@@ -453,6 +453,15 @@ Value AppGetProcessName(VMState& state, VObject* self, const Value* args, size_t
   (void)n;
   *ok = true;
   Value r{};
+  const std::string process_override = GetContextProcessNameOverride();
+  if (!process_override.empty()) {
+    std::u16string uic;
+    for (char c : process_override) uic.push_back(static_cast<char16_t>(c));
+    VObject* text = reinterpret_cast<VObject*>(state.linker->AllocString(uic));
+    if (text != nullptr && state.heap != nullptr) state.heap->Pin(text);
+    r.ref = reinterpret_cast<ObjHeader*>(text);
+    return r;
+  }
   VObject* thread = CurrentActivityThread(state.linker);
   VObject* app = nullptr;
   if (thread != nullptr) {

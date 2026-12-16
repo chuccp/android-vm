@@ -29,6 +29,22 @@ public class WebView extends FrameLayout {
     }
 
     private static String sDataDirectorySuffix;
+    private static android.content.pm.PackageInfo sCurrentPackageInfo;
+
+    public static android.content.pm.PackageInfo getCurrentWebViewPackage() {
+        if (sCurrentPackageInfo != null) return sCurrentPackageInfo;
+        try {
+            String packageName = "com.google.android.webview";
+            android.content.Context context =
+                    android.app.ActivityThread.currentApplication();
+            if (context != null) {
+                sCurrentPackageInfo = context.getPackageManager()
+                        .getPackageInfo(packageName, 0);
+            }
+        } catch (Throwable ignored) {
+        }
+        return sCurrentPackageInfo;
+    }
 
     public static void setDataDirectorySuffix(String suffix) {
         if (suffix == null) {

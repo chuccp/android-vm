@@ -196,9 +196,11 @@ public:
   GuestSyscallResult Dispatch(uint64_t number, const Arguments &arguments,
                               A64Cpu &cpu, GuestThread *thread);
   std::vector<uint64_t> GuestFdNumbers() const;
-  void SetPathMapping(std::string package_name, std::string data_root) {
+  void SetPathMapping(std::string package_name, std::string data_root,
+                      std::string host_apk_path = {}) {
     path_package_name_ = std::move(package_name);
     path_data_root_ = std::move(data_root);
+    path_host_apk_path_ = std::move(host_apk_path);
     path_guest_cwd_ = "/tmp";
   }
   void SetProcessIdentity(uint32_t process_pid, uint32_t parent_process_pid,
@@ -460,6 +462,7 @@ private:
   GuestSignalDispatcher *signals_ = nullptr;
   std::string path_package_name_;
   std::string path_data_root_;
+  std::string path_host_apk_path_;
   std::string path_guest_cwd_ = "/tmp";
   uint32_t process_virtual_pid_ = 0;
   uint32_t process_virtual_parent_pid_ = 0;

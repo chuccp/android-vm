@@ -588,12 +588,21 @@ Value MakeURL(VMState& state, const classpath::ResourceHit& hit, bool* ok) {
 // ClassLoader.getParent()（lib ServiceLoader ModuleServicesLookupIterator 的
 // 双亲走链面）：LoaderState.parent → loader 对象（boot 之上 null）
 Value CLGetParent(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   (void)args;
   (void)n;
   classpath::LoaderState* st =
       self != nullptr ? state.linker->loaders().Lookup(self) : nullptr;
   classpath::LoaderState* p = st != nullptr ? st->parent : nullptr;
+  if (p != nullptr && p->loader_object == nullptr && state.linker != nullptr) {
+    VClass* boot_cls = state.linker->FindClass("Ljava/lang/BootClassLoader;");
+    if (boot_cls != nullptr) {
+      VObject* boot = state.linker->AllocObject(boot_cls);
+      if (boot != nullptr) {
+        state.linker->loaders().BindObject(boot, p);
+        if (state.heap != nullptr) state.heap->Pin(boot);
+      }
+    }
+  }
   Value r{};
   r.ref = p != nullptr ? p->loader_object : nullptr;
   *ok = true;

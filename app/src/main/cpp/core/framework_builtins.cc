@@ -64,6 +64,10 @@
 
 namespace dexvm::runtime {
 using namespace object_access;
+namespace {
+Value CtxGetClassLoaderIntrinsic(VMState& state, VObject*, const Value*,
+                                 size_t, bool* ok);
+}
 
 // 会话/应用上下文全局量（进程级共享；锁 = g_ctx_state_mutex，跨 TU 共享）。
 std::mutex g_ctx_state_mutex;
@@ -82,6 +86,7 @@ std::map<std::string, ContextPermissionDefinition>
     g_ctx_permission_definitions;
 uint32_t g_ctx_process_pid = 0;
 uint32_t g_ctx_process_uid = 0;
+std::string g_ctx_process_name_override;
 
 namespace {
 
@@ -1568,6 +1573,14 @@ void SetContextProcessIdentity(uint32_t pid, uint32_t uid) {
   g_ctx_process_pid = pid;
   g_ctx_process_uid = uid;
 }
+std::string GetContextProcessNameOverride() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_ctx_process_name_override;
+}
+void SetContextProcessNameOverride(const std::string& name) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_ctx_process_name_override = name;
+}
 namespace {
 std::string g_ctx_apk_path;
 std::string g_ctx_native_lib_dir;
@@ -1814,7 +1827,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     const char16_t* kBuildDevice = u"emu64xa";
     const char16_t* kBuildProduct = u"sdk_gphone64_x86_64";
     const char16_t* kBuildFingerprint =
-        u"google/sdk_gphone64_x86_64/emu64xa:17/CE2A.260420.051.A2/16418371:user/release-keys";
+        u"google/sdk_gphone64_arm64/emu64a:15/AE3A.240806.043/12960925:userdebug/dev-keys";
     const char16_t* kBuildBoard = u"goldfish_x86_64";
 #if DEXVM_ALLOW_HOST_ABI_GUEST
     const char16_t* kBuildAbi = u"x86_64";
@@ -1826,7 +1839,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     const char16_t* kBuildDevice = u"emu64a";
     const char16_t* kBuildProduct = u"sdk_gphone64_arm64";
     const char16_t* kBuildFingerprint =
-        u"google/sdk_gphone64_arm64/emu64a:17/CE2A.260420.051.A2/16418371:user/release-keys";
+        u"google/sdk_gphone64_arm64/emu64a:15/AE3A.240806.043/12960925:userdebug/dev-keys";
     const char16_t* kBuildBoard = u"goldfish_arm64";
     const char16_t* kBuildAbi = u"arm64-v8a";
 #else
@@ -1843,10 +1856,10 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     set_str(build, "PRODUCT", kBuildProduct);
     set_str(build, "HARDWARE", u"ranchu");
     set_str(build, "FINGERPRINT", kBuildFingerprint);
-    set_str(build, "ID", u"CE2A.260420.051.A2");
-    set_str(build, "DISPLAY", u"CE2A.260420.051.A2");
-    set_str(build, "TYPE", u"user");
-    set_str(build, "TAGS", u"release-keys");
+    set_str(build, "ID", u"AE3A.240806.043");
+    set_str(build, "DISPLAY", u"AE3A.240806.043");
+    set_str(build, "TYPE", u"userdebug");
+    set_str(build, "TAGS", u"dev-keys");
     set_str(build, "BOARD", kBuildBoard);
     set_str(build, "BOOTLOADER", u"unknown");
     set_str(build, "HOST", u"aacf82aa7fb9");
@@ -1854,13 +1867,13 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     set_str(build, "SERIAL", u"unknown");
     set_str(build, "CPU_ABI", kBuildAbi);
     set_str(build, "CPU_ABI2", u"");
-    set_str(build_ver, "SDK", u"37");
-    set_str(build_ver, "RELEASE", u"17");
+    set_str(build_ver, "SDK", u"35");
+    set_str(build_ver, "RELEASE", u"15");
     set_str(build_ver, "CODENAME", u"REL");
-    set_str(build_ver, "INCREMENTAL", u"16418371");
-    set_str(build_ver, "SECURITY_PATCH", u"2026-08-05");
+    set_str(build_ver, "INCREMENTAL", u"12960925");
+    set_str(build_ver, "SECURITY_PATCH", u"2024-09-05");
     set_str(build_ver, "BASE_OS", u"");
-    set_int(build_ver, "SDK_INT", 37);
+    set_int(build_ver, "SDK_INT", 35);
     set_int(build_ver, "PREVIEW_SDK_INT", 0);
     auto set_strs = [&](VClass* k, const char* name,
                         std::initializer_list<const char16_t*> vals) {
@@ -3255,6 +3268,8 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                        CtxGetApplicationContext);
     AddIntrinsicMethod(ctx, "getBaseContext", {}, "Landroid/content/Context;", pub,
                        CtxGetBaseContext);
+    AddIntrinsicMethod(ctx, "getClassLoader", {}, "Ljava/lang/ClassLoader;", pub,
+                       CtxGetClassLoaderIntrinsic);
     // 系统服务面：audio -> AudioManager 单例（AOSP ActivityThread 服务缓存同形）
     AddIntrinsicMethod(ctx, "getSystemService", {"Ljava/lang/String;"}, "Ljava/lang/Object;", pub,
                        CtxGetSystemService);
@@ -3629,6 +3644,17 @@ Value VmClassLoaderGet(VMState& state, VObject*, const Value*, size_t,
   result.ref = loader == nullptr
       ? nullptr : reinterpret_cast<ObjHeader*>(loader->loader_object);
   *ok = result.ref != nullptr;
+  return result;
+}
+
+Value CtxGetClassLoaderIntrinsic(VMState& state, VObject*, const Value*, size_t,
+                                 bool* ok) {
+  *ok = true;
+  Value result{};
+  auto* loader = state.linker->loaders().default_app();
+  if (loader != nullptr) {
+    result.ref = reinterpret_cast<ObjHeader*>(loader->loader_object);
+  }
   return result;
 }
 
@@ -4299,5 +4325,67 @@ bool IsDefaultReturnIntrinsic(IntrinsicFn fn) {
          fn == ReturnZeroFloat || fn == ReturnZeroLong || fn == ReturnZeroDouble;
 }
 #endif
+
+
+void InitializeGuestAppClassLoader(VMState& state, VObject* loader,
+                                   const std::string& apk_path,
+                                   const std::string& native_lib_dir) {
+  (void)native_lib_dir;
+  if (loader == nullptr || state.linker == nullptr) return;
+  VClass* dpl_cls = state.linker->FindClass("Ldalvik/system/DexPathList;");
+  if (dpl_cls == nullptr) return;
+  VObject* dpl = state.linker->AllocObject(dpl_cls);
+  if (dpl == nullptr) return;
+  VClass* obj_cls = state.linker->FindClass("Ljava/lang/Object;");
+  VClass* obj_arr_cls = obj_cls != nullptr ? state.linker->FindArrayClass(obj_cls) : nullptr;
+  VArray* elements = obj_arr_cls != nullptr
+                         ? state.linker->AllocArray(obj_arr_cls, 1) : nullptr;
+  VObject* element = nullptr;
+  VClass* elem_cls = state.linker->FindClass("Ldalvik/system/DexPathList$Element;");
+  if (elem_cls != nullptr) {
+    element = state.linker->AllocObject(elem_cls);
+  }
+  if (elem_cls != nullptr && element != nullptr) {
+    for (const VField& f : elem_cls->instance_fields) {
+      if (f.name == "path" || f.name == "dexFile") {
+        std::u16string u(apk_path.begin(), apk_path.end());
+        ObjHeader* s = reinterpret_cast<ObjHeader*>(state.linker->AllocString(u));
+        std::memcpy(element->field_data() + f.offset, &s, sizeof(s));
+      }
+    }
+  }
+  if (elements != nullptr && element != nullptr) {
+    ObjHeader* ref = reinterpret_cast<ObjHeader*>(element);
+    std::memcpy(elements->data(), &ref, sizeof(ref));
+  }
+  for (const VField& f : dpl_cls->instance_fields) {
+    if (f.name == "dexElements" && elements != nullptr) {
+      ObjHeader* ref = reinterpret_cast<ObjHeader*>(elements);
+      std::memcpy(dpl->field_data() + f.offset, &ref, sizeof(ref));
+    } else if (f.name == "nativeLibraryDirectories") {
+      VArray* dirs = obj_arr_cls != nullptr
+                         ? state.linker->AllocArray(obj_arr_cls, 0) : nullptr;
+      if (dirs != nullptr) {
+        ObjHeader* ref = reinterpret_cast<ObjHeader*>(dirs);
+        std::memcpy(dpl->field_data() + f.offset, &ref, sizeof(ref));
+      }
+    }
+  }
+  // BaseDexClassLoader.pathList @8 (inherits ClassLoader.parent @0).
+  VClass* k = loader->klass;
+  for (VClass* c = k; c != nullptr; c = c->super_class) {
+    for (const VField& f : c->instance_fields) {
+      if (f.name == "pathList") {
+        ObjHeader* ref = reinterpret_cast<ObjHeader*>(dpl);
+        std::memcpy(loader->field_data() + f.offset, &ref, sizeof(ref));
+      }
+    }
+  }
+  if (state.heap != nullptr) {
+    state.heap->Pin(dpl);
+    if (elements != nullptr) state.heap->Pin(elements);
+    if (element != nullptr) state.heap->Pin(element);
+  }
+}
 
 }  // namespace dexvm::runtime

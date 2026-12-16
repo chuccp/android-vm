@@ -885,15 +885,27 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   if (name == "popen") {
     const std::string command = read_string(cpu.ReadX(0));
     const std::string mode = read_string(cpu.ReadX(1));
-    FILE *stream = ::popen(command.c_str(), mode.c_str());
-    if (stream == nullptr) {
-      set_syscall_error(errno == 0 ? EIO : errno);
-      return finish(true);
-    }
     auto file = std::make_unique<GuestFileState>();
-    file->fd = ::fileno(stream);
-    file->stream = stream;
-    file->close_with_pclose = true;
+    if (command == "id -u" || command == "id -u\n") {
+      const uint32_t uid = process_virtual_uid_ != 0
+                               ? process_virtual_uid_
+                               : static_cast<uint32_t>(::getuid());
+      file->virtual_file = true;
+      file->fd = -1;
+      file->stream = nullptr;
+      file->owned = true;
+      file->close_with_pclose = true;
+      file->bytes = std::to_string(uid) + "\n";
+    } else {
+      FILE *stream = ::popen(command.c_str(), mode.c_str());
+      if (stream == nullptr) {
+        set_syscall_error(errno == 0 ? EIO : errno);
+        return finish(true);
+      }
+      file->fd = ::fileno(stream);
+      file->stream = stream;
+      file->close_with_pclose = true;
+    }
     std::lock_guard<std::mutex> lock(file_mutex_);
     const uint64_t handle = next_file_handle_++;
     guest_files_[handle] = std::move(file);
@@ -902,7 +914,15 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   if (name == "pclose") {
     const uint64_t handle = cpu.ReadX(0);
     GuestFileState *file = guest_file(handle);
-    if (file == nullptr || file->stream == nullptr) {
+    if (file == nullptr) {
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    if (file->virtual_file) {
+      std::lock_guard<std::mutex> lock(file_mutex_);
+      guest_files_.erase(handle);
+      return finish(set_result(0));
+    }
+    if (file->stream == nullptr) {
       return finish(set_result(static_cast<uint64_t>(-1LL)));
     }
     const int status = ::pclose(file->stream);

@@ -179,12 +179,6 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
         dispatch_syscall(syscall_numbers::kInotifyRmWatch, arguments, true));
   }
   if (name == "open" || name == "__open_2") {
-    uint64_t virtual_handle = 0;
-    if (owner.OpenVirtualFile(read_string(cpu.ReadX(0)),
-                              static_cast<int>(cpu.ReadX(1)),
-                              &virtual_handle)) {
-      return finish(set_result(virtual_handle));
-    }
     GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
                                                 cpu.ReadX(0),
                                                 cpu.ReadX(1),
@@ -202,17 +196,6 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       name == "readlinkat" || name == "mkdirat" || name == "unlinkat" ||
       name == "getcwd" || name == "__getcwd_chk" ||
       name == "__readlinkat_chk") {
-    if (name == "openat") {
-      const std::string path = read_string(cpu.ReadX(1));
-      const int dirfd = static_cast<int32_t>(cpu.ReadX(0));
-      uint64_t virtual_handle = 0;
-      if ((!path.empty() && path[0] == '/') || dirfd == AT_FDCWD) {
-        if (owner.OpenVirtualFile(path, static_cast<int>(cpu.ReadX(2)),
-                                  &virtual_handle)) {
-          return finish(set_result(virtual_handle));
-        }
-      }
-    }
     GuestSyscallDispatcher::Arguments arguments{};
     for (size_t index = 0; index < arguments.size(); ++index) {
       arguments[index] = cpu.ReadX(static_cast<int>(index));
@@ -558,7 +541,7 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
   }
   if (name == "getauxval") {
     constexpr uint64_t kAtPagesz = 6;
-    constexpr uint64_t kAtExecfn = 2;
+    constexpr uint64_t kAtExecfn = 31;
     constexpr uint64_t kAtUid = 11;
     constexpr uint64_t kAtEuid = 12;
     constexpr uint64_t kAtGid = 13;
@@ -579,10 +562,10 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     if (key == kAtGid || key == kAtEgid)
       return finish(set_result(virtual_gid));
     if (key == kAtSecure)
-      return finish(set_result(0));
-    if (key == kAtExecfn && !process_package_name_.empty()) {
+      return finish(set_result(1));
+    if (key == kAtExecfn) {
       return finish(
-          set_result(AllocateGuestString(process_package_name_, error)));
+          set_result(AllocateGuestString("/system/bin/app_process64", error)));
     }
     return finish(set_result(0));
   }
@@ -591,9 +574,27 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     uint64_t out = cpu.ReadX(1);
     const char *value = "";
     if (key == "ro.build.version.sdk")
-      value = "37";
+      value = "35";
     if (key == "ro.build.version.release")
-      value = "16";
+      value = "15";
+    if (key == "ro.build.fingerprint")
+      value = "google/sdk_gphone64_arm64/emu64a:15/AE3A.240806.043/12960925:userdebug/dev-keys";
+    if (key == "ro.build.type")
+      value = "userdebug";
+    if (key == "ro.build.tags")
+      value = "dev-keys";
+    if (key == "ro.build.id")
+      value = "AE3A.240806.043";
+    if (key == "ro.build.display.id")
+      value = "AE3A.240806.043";
+    if (key == "ro.build.version.incremental")
+      value = "12960925";
+    if (key == "ro.build.version.security_patch")
+      value = "2024-09-05";
+    if (key == "ro.product.cpu.abilist")
+      value = "arm64-v8a";
+    if (key == "ro.product.cpu.abilist64")
+      value = "arm64-v8a";
     if (key == "ro.product.model")
       value = "sdk_gphone64_arm64";
     if (key == "ro.product.manufacturer")

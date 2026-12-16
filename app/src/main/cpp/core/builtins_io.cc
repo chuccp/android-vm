@@ -264,17 +264,20 @@ bool GuestProcContent(const std::string& path, std::string* content,
                       int32_t parent_pid) {
   const std::string package_name = GuestPackageName();
   if (package_name.empty()) return false;
+  const std::string process_name_override = GetContextProcessNameOverride();
+  const std::string proc_cmdline =
+      process_name_override.empty() ? package_name : process_name_override;
   std::string suffix;
   int32_t task_tid = 0;
   if (!ParseGuestProcPath(path, &suffix, &task_tid)) return false;
-  const std::string process_name = GuestCommName(package_name);
+  const std::string process_name = GuestCommName(proc_cmdline);
   int32_t pid = static_cast<int32_t>(GetContextProcessPid());
   if (pid == 0) pid = static_cast<int32_t>(::getpid());
   int32_t uid = static_cast<int32_t>(GetContextProcessUid());
   if (uid == 0) uid = static_cast<int32_t>(::getuid());
   if (parent_pid == 0) parent_pid = 1000;
   if (suffix == "cmdline") {
-    content->assign(package_name);
+    content->assign(proc_cmdline);
     content->push_back('\0');
     return true;
   }

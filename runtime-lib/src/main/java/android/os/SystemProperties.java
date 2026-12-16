@@ -15,7 +15,12 @@ public class SystemProperties {
         sValues.put("ro.build.version.sdk", Integer.toString(Build.VERSION.SDK_INT));
         sValues.put("ro.build.version.release", Build.VERSION.RELEASE);
         sValues.put("ro.build.version.codename", Build.VERSION.CODENAME);
-                sValues.put("ro.build.type", Build.TYPE);
+        sValues.put("ro.build.version.security_patch", Build.VERSION.SECURITY_PATCH);
+        sValues.put("ro.build.version.incremental", Build.VERSION.INCREMENTAL);
+        sValues.put("ro.build.id", Build.ID);
+        sValues.put("ro.build.display.id", Build.DISPLAY);
+        sValues.put("ro.build.fingerprint", Build.FINGERPRINT);
+        sValues.put("ro.build.type", Build.TYPE);
         sValues.put("ro.build.tags", Build.TAGS);
         sValues.put("ro.product.brand", Build.BRAND);
         sValues.put("ro.product.manufacturer", Build.MANUFACTURER);
@@ -25,7 +30,33 @@ public class SystemProperties {
         sValues.put("ro.hardware", Build.HARDWARE);
         if (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0) {
             sValues.put("ro.product.cpu.abi", Build.SUPPORTED_ABIS[0]);
+            StringBuilder abiList = new StringBuilder();
+            for (int i = 0; i < Build.SUPPORTED_ABIS.length; ++i) {
+                if (i > 0) abiList.append(',');
+                abiList.append(Build.SUPPORTED_ABIS[i]);
+            }
+            sValues.put("ro.product.cpu.abilist", abiList.toString());
+            sValues.put("ro.product.cpu.abilist64", abiList.toString());
         }
+    }
+
+    public static String dumpAll() {
+        StringBuilder builder = new StringBuilder();
+        String[] keys = {
+            "ro.build.version.sdk", "ro.build.version.release",
+            "ro.build.version.security_patch", "ro.build.version.incremental",
+            "ro.build.version.codename", "ro.build.id", "ro.build.display.id",
+            "ro.build.fingerprint", "ro.build.type", "ro.build.tags",
+            "ro.product.brand", "ro.product.manufacturer", "ro.product.model",
+            "ro.product.device", "ro.product.name", "ro.product.cpu.abi",
+            "ro.product.cpu.abilist", "ro.product.cpu.abilist64", "ro.hardware"
+        };
+        for (int i = 0; i < keys.length; ++i) {
+            String value = get(keys[i], "");
+            builder.append('[').append(keys[i]).append("]: [")
+                    .append(value).append("]\n");
+        }
+        return builder.toString();
     }
 
     private SystemProperties() {

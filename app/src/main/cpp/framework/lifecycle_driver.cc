@@ -218,8 +218,13 @@ void ProjectPackageInfo(dexvm::runtime::VMState& state, dexvm::runtime::VObject*
   if (package_info == nullptr || package_info->klass == nullptr) return;
   VField* vc = FindInstanceField(package_info->klass, "versionCode");
   if (vc != nullptr) {
-    uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(manifest.version_code));
-    std::memcpy(package_info->field_data() + vc->offset, &slot, sizeof(slot));
+    if (vc->type_descriptor == "J" || vc->type_descriptor == "D") {
+      uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(manifest.version_code));
+      std::memcpy(package_info->field_data() + vc->offset, &slot, sizeof(slot));
+    } else {
+      int32_t slot = manifest.version_code;
+      std::memcpy(package_info->field_data() + vc->offset, &slot, sizeof(slot));
+    }
   }
   VField* vn = FindInstanceField(package_info->klass, "versionName");
   if (vn != nullptr && !manifest.version_name.empty()) {
@@ -735,6 +740,18 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
       return false;
     }
     provider_objs.push_back(pobj);
+    // Register provider instance for ContentResolver dispatch and record its
+    // manifest process (worker-process simulation during provider calls).
+    if (!providers[i].entry.authorities.empty()) {
+      std::string proc = providers[i].entry.process_name;
+      if (!proc.empty() && proc[0] == ':') {
+        proc = config.package_name + proc;
+      }
+      dexvm::runtime::RegisterContentProviderAuthorities(
+          state_, providers[i].entry.authorities, pobj);
+      dexvm::runtime::RegisterContentProviderProcessName(
+          state_, providers[i].entry.authorities, proc);
+    }
     if (!phase(tag + ".attachInfo", [&](std::string* reason) {
           // AOSP installProvider：attachInfo(context, ProviderInfo) 携真实
           // ProviderInfo（manifest 值投影装配，attachInfo 覆写读字段不空指针）；
