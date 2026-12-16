@@ -305,6 +305,22 @@ class ApkSoIndex {
   int other_abi_ = 0;
 };
 
+// 递归建目录（等价于 Android 安装/首次启动时准备 app 数据与 native 目录；
+// 父目录尚未建立时单次 mkdir 会静默失败，导致首次安装 app 的 .so 解压失败）。
+static void EnsureDirRecursive(const std::string& path) {
+  if (path.empty()) return;
+  std::string cur;
+  cur.reserve(path.size());
+  for (size_t i = 0; i < path.size(); ++i) {
+    char c = path[i];
+    cur.push_back(c);
+    if (c == '/' && cur.size() > 1) {
+      ::mkdir(cur.c_str(), 0755);
+    }
+  }
+  if (cur.empty() || cur.back() != '/') ::mkdir(cur.c_str(), 0755);
+}
+
 // ---- 设备 System.loadLibrary 真 loader（builtins.h LibraryLoader 落点）----
 // 名 -> nativeLibDir/<name>（缺则从 APK lib/<abi>/ 提取）-> NativeManager
 // LoadGuestNativeLibrary（Guest ELF -> JNI_OnLoad -> RegisterNatives 生效）。
@@ -2728,7 +2744,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   }
   const std::string native_lib_dir =
       run->files_dir + "/" + run->manifest->package_name + "/nativeLibDir";
-  ::mkdir(native_lib_dir.c_str(), 0755);
+  EnsureDirRecursive(native_lib_dir);
 
   // AOSP starting window（WindowManager 首帧前预览层）：launcher Activity 主题
   // 的 android:windowBackground。主题选择按 Android 口径：activity theme 非 0
@@ -3547,6 +3563,7 @@ std::string ResolveSoPath(ExamDeviceContext* ctx, const std::string& name, LibLo
     return "";
   }
   std::string xerr;
+  EnsureDirRecursive(ctx->native_lib_dir);
   if (!ctx->so_index.ExtractTo(*e, path, &xerr)) {
     *error = "extract " + e->name + " -> " + path + " failed: " + xerr;
     return "";
@@ -4202,7 +4219,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     // ---- 设备 loader 上下文（APK lib/<abi> 索引 + nativeLibDir）----
     ExamDeviceContext ctx;
     ctx.native_lib_dir = native_lib_dir;
-    ::mkdir(native_lib_dir.c_str(), 0755);
+    EnsureDirRecursive(native_lib_dir);
     std::string so_err;
     bool so_index_ok = ctx.so_index.Build(target_apk, &so_err);
 

@@ -478,6 +478,18 @@ Value PMGetProviderInfo(VMState& state, VObject* self, const Value* args, size_t
   return r;
 }
 
+namespace {
+// ApplicationInfo.sourceDir 对外是 guest 虚拟路径（/data/app/<pkg>/base.apk），
+// 资源层需要宿主 APK 真实路径。已映射后的宿主 APK 路径不能再次经过
+// GuestPathToHost（会命中宿主私有目录保护并变成 denied 占位路径）。
+std::string ResolveSourceDirApk(const std::string& source_dir) {
+  if (source_dir.empty()) return source_dir;
+  const std::string host_apk = GetContextApkPath();
+  if (!host_apk.empty() && source_dir == host_apk) return source_dir;
+  return GuestPathToHost(source_dir);
+}
+}  // namespace
+
 // PackageManager.getResourcesForApplication(ApplicationInfo)：该包资源表
 // （Resources(app) 语义：sourceDir 的 APK 资源面）
 Value PMGetResourcesForApplication(VMState& state, VObject* self, const Value* args, size_t n,
@@ -491,7 +503,7 @@ Value PMGetResourcesForApplication(VMState& state, VObject* self, const Value* a
     *ok = false;
     return r;
   }
-  std::string apk = GuestPathToHost(GuestPathToHost(ResObjStringField(ai, "sourceDir")));
+  std::string apk = ResolveSourceDirApk(ResObjStringField(ai, "sourceDir"));
   std::string pkg = ResObjStringField(ai, "packageName");
   if (apk.empty()) {
     state.ThrowNew("Ljava/lang/IllegalArgumentException;",
@@ -528,7 +540,7 @@ Value PMGetXml(VMState& state, VObject* self, const Value* args, size_t n, bool*
   std::string app_pkg;
   VObject* ai = reinterpret_cast<VObject*>(args[2].ref);
   if (ai != nullptr) {
-    apk = GuestPathToHost(ResObjStringField(ai, "sourceDir"));
+    apk = ResolveSourceDirApk(ResObjStringField(ai, "sourceDir"));
     app_pkg = ResObjStringField(ai, "packageName");
   }
   if (apk.empty()) {
@@ -536,13 +548,12 @@ Value PMGetXml(VMState& state, VObject* self, const Value* args, size_t n, bool*
     if (ctx_ai != nullptr) {
       std::string ctx_pkg = ResObjStringField(ctx_ai, "packageName");
       if (ctx_pkg.empty() || pkg.empty() || ctx_pkg == pkg) {
-        apk = GuestPathToHost(ResObjStringField(ctx_ai, "sourceDir"));
+        apk = ResolveSourceDirApk(ResObjStringField(ctx_ai, "sourceDir"));
         app_pkg = ctx_pkg;
       }
     }
   }
   if (apk.empty()) return r;
-  apk = GuestPathToHost(apk);
   VObject* res = MakeResourcesObject(state, apk, app_pkg.empty() ? pkg : app_pkg);
   if (res == nullptr) {
     ThrowOOM(state, "getXml");
@@ -568,7 +579,7 @@ Value PMGetText(VMState& state, VObject* self, const Value* args, size_t n, bool
   std::string app_pkg;
   VObject* ai = reinterpret_cast<VObject*>(args[2].ref);
   if (ai != nullptr) {
-    apk = GuestPathToHost(ResObjStringField(ai, "sourceDir"));
+    apk = ResolveSourceDirApk(ResObjStringField(ai, "sourceDir"));
     app_pkg = ResObjStringField(ai, "packageName");
   }
   if (apk.empty()) {
@@ -576,13 +587,12 @@ Value PMGetText(VMState& state, VObject* self, const Value* args, size_t n, bool
     if (ctx_ai != nullptr) {
       std::string ctx_pkg = ResObjStringField(ctx_ai, "packageName");
       if (ctx_pkg.empty() || pkg.empty() || ctx_pkg == pkg) {
-        apk = GuestPathToHost(ResObjStringField(ctx_ai, "sourceDir"));
+        apk = ResolveSourceDirApk(ResObjStringField(ctx_ai, "sourceDir"));
         app_pkg = ctx_pkg;
       }
     }
   }
   if (apk.empty()) return r;
-  apk = GuestPathToHost(apk);
   const auto lookup_string = g_resource_seam.lookup_string;
   if (lookup_string == nullptr) return r;
   std::string out;
@@ -690,7 +700,7 @@ VObject* CtxResolveResources(VMState& state, bool* ok) {
   }
   VObject* app_info = CtxAppInfoSnapshot();
   if (app_info != nullptr) {
-    std::string apk = GuestPathToHost(GuestPathToHost(ResObjStringField(app_info, "sourceDir")));
+    std::string apk = ResolveSourceDirApk(ResObjStringField(app_info, "sourceDir"));
     std::string pkg = ResObjStringField(app_info, "packageName");
     if (!apk.empty()) {
       VObject* res = MakeResourcesObject(state, apk, pkg);

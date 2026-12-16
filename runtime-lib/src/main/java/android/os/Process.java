@@ -10,8 +10,16 @@ public class Process {
     public static final int FIRST_APPLICATION_UID = 10000;
     public static final int LAST_APPLICATION_UID = 19999;
     public static final int THREAD_PRIORITY_DEFAULT = 0;
+    public static final int THREAD_PRIORITY_FOREGROUND = -2;
+    public static final int THREAD_PRIORITY_DISPLAY = -4;
+    public static final int THREAD_PRIORITY_URGENT_DISPLAY = -8;
+    public static final int THREAD_PRIORITY_AUDIO = -16;
+    public static final int THREAD_PRIORITY_URGENT_AUDIO = -19;
+    public static final int THREAD_PRIORITY_HIGHEST = -20;
     public static final int THREAD_PRIORITY_BACKGROUND = 10;
     public static final int THREAD_PRIORITY_LOWEST = 19;
+    public static final int THREAD_PRIORITY_FOREGROUND_SERVICE = -3;
+    public static final int THREAD_PRIORITY_TOP_APP_BOUND = -10;
 
     public static int myPid() {
         return VmProcess.myPid();
@@ -44,6 +52,26 @@ public class Process {
     public static void setThreadPriority(int priority) {
     }
 
+    public static void setThreadPriority(int tid, int priority) {
+    }
+
+    public static int getThreadPriority(int tid) {
+        return THREAD_PRIORITY_DEFAULT;
+    }
+
+    public static void setThreadScheduler(int tid, int policy, int priority) {
+    }
+
+    public static void setCanSelfBackground(boolean backgroundOk) {
+    }
+
     public static void killProcess(int pid) {
+    }
+
+    public static void sendSignal(int pid, int signal) {
+    }
+
+    public static int[] getExclusiveCores() {
+        return new int[0];
     }
 }
