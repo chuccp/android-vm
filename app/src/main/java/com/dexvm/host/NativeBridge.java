@@ -79,6 +79,10 @@ public final class NativeBridge {
      */
     public static native byte[] nativePopupTake();
 
+    public static native byte[] nativeSqliteTake();
+
+    public static native void nativeSqliteComplete(long id, byte[] response);
+
     /** 当前运行进度日志快照（VM/考卷线程写入；UI 轮询显示，线程安全）。 */
     public static native String nativeGetRunProgress();
 

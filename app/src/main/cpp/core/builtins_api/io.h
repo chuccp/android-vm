@@ -33,6 +33,16 @@ Value InflaterFinished(VMState& state, VObject* self, const Value* args, size_t 
 Value InflaterAdler(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value InflaterReset(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value InflaterEnd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+// java.util.zip.Deflater native 面（zlib 直通）
+Value DeflaterInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DeflaterDeflate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DeflaterSetDictionary(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok);
+Value DeflaterRemaining(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DeflaterFinished(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DeflaterAdler(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DeflaterReset(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DeflaterEnd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FileNativeCanExecute(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FileNativeCanRead(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FileNativeCanWrite(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

@@ -23,23 +23,31 @@ public class TypedArray {
         this.mLength = length;
     }
 
-    public int getIndexCount() {
+    private int[] mIndexMap;
+
+    private int[] indexMap() {
+        int[] map = this.mIndexMap;
+        if (map != null) return map;
         int count = 0;
         for (int i = 0; i < this.mLength; i++) {
             if (this.mRsrcs[i] != 0) count++;
         }
-        return count;
+        map = new int[count];
+        int at = 0;
+        for (int i = 0; i < this.mLength; i++) {
+            if (this.mRsrcs[i] != 0) map[at++] = i;
+        }
+        this.mIndexMap = map;
+        return map;
+    }
+
+    public int getIndexCount() {
+        return indexMap().length;
     }
 
     public int getIndex(int at) {
-        int count = 0;
-        for (int i = 0; i < this.mLength; i++) {
-            if (this.mRsrcs[i] != 0) {
-                if (count == at) return i;
-                count++;
-            }
-        }
-        return -1;
+        int[] map = indexMap();
+        return at < 0 || at >= map.length ? -1 : map[at];
     }
 
     public Resources getResources() {

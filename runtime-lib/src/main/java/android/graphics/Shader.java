@@ -12,6 +12,20 @@ public class Shader {
         MIRROR
     }
 
+    private Matrix mLocalMatrix;
+
     public Shader() {
+    }
+
+    public void setLocalMatrix(Matrix localM) {
+        mLocalMatrix = localM;
+    }
+
+    public boolean getLocalMatrix(Matrix localM) {
+        if (mLocalMatrix == null) {
+            return false;
+        }
+        localM.set(mLocalMatrix);
+        return true;
     }
 }

@@ -355,6 +355,8 @@ final class HostShell {
         TextView content = text("", 10, HostTheme.DIAG_TEXT);
         content.setTypeface(Typeface.MONOSPACE);
         content.setTextIsSelectable(true);
+        content.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
+        content.setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
         content.setLineSpacing(0f, 1.2f);
         scroll.addView(content);
         floating.addView(scroll, new LinearLayout.LayoutParams(

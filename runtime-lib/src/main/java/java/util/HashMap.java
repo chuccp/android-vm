@@ -3,51 +3,166 @@ package java.util;
 import java.io.Serializable;
 
 public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
-    private Object[] keys = new Object[8];
-    private Object[] values = new Object[8];
-    private int size;
+    private static final int DEFAULT_CAPACITY = 16;
+    private static final float DEFAULT_LOAD_FACTOR = 0.75f;
 
-    public HashMap() {
-    }
+    private static final class Node<K, V> {
+        final int hash;
+        final K key;
+        V value;
+        Node<K, V> next;
+        Node<K, V> before;
+        Node<K, V> after;
 
-    public HashMap(int capacity) {
-        if (capacity < 0) throw new IllegalArgumentException();
-        int length = capacity == 0 ? 1 : capacity;
-        keys = new Object[length];
-        values = new Object[length];
-    }
-
-    public HashMap(int capacity, float loadFactor) {
-        this(capacity);
-        if (loadFactor <= 0 || Float.isNaN(loadFactor)) {
-            throw new IllegalArgumentException();
+        Node(int hash, K key, V value) {
+            this.hash = hash;
+            this.key = key;
+            this.value = value;
         }
     }
 
+    private Node<K, V>[] table;
+    private Node<K, V> head;
+    private Node<K, V> tail;
+    private int size;
+    private int threshold;
+    private float loadFactor;
+
+    public HashMap() {
+        this(DEFAULT_CAPACITY, DEFAULT_LOAD_FACTOR);
+    }
+
+    public HashMap(int capacity) {
+        this(capacity, DEFAULT_LOAD_FACTOR);
+    }
+
+    public HashMap(int capacity, float loadFactor) {
+        if (capacity < 0) throw new IllegalArgumentException();
+        if (loadFactor <= 0 || Float.isNaN(loadFactor)) {
+            throw new IllegalArgumentException();
+        }
+        this.loadFactor = loadFactor;
+        int length = tableSizeFor(capacity < 1 ? 1 : capacity);
+        table = newNodeArray(length);
+        threshold = (int) (length * loadFactor);
+        if (threshold < 1) threshold = 1;
+    }
+
     public HashMap(Map<? extends K, ? extends V> source) {
-        this();
+        this(Math.max(16, source.size() * 2), DEFAULT_LOAD_FACTOR);
         putAll(source);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <K, V> Node<K, V>[] newNodeArray(int length) {
+        return (Node<K, V>[]) new Node[length];
     }
 
     protected static boolean equal(Object left, Object right) {
         return left == right || (left != null && left.equals(right));
     }
 
+    private static int spread(int hash) {
+        return hash ^ (hash >>> 16);
+    }
+
+    private static int hashOf(Object key) {
+        return key == null ? 0 : spread(key.hashCode());
+    }
+
+    private Node<K, V> findNode(Object key) {
+        Node<K, V>[] tab = table;
+        if (tab == null) return null;
+        int hash = hashOf(key);
+        Node<K, V> node = tab[hash & (tab.length - 1)];
+        while (node != null) {
+            if (node.hash == hash && equal(node.key, key)) return node;
+            node = node.next;
+        }
+        return null;
+    }
+
     protected final int find(Object key) {
-        for (int index = 0; index < size; index++) {
-            if (equal(keys[index], key)) return index;
+        Node<K, V> node = findNode(key);
+        if (node == null) return -1;
+        int index = 0;
+        for (Node<K, V> cursor = head; cursor != null; cursor = cursor.after) {
+            if (cursor == node) return index;
+            index++;
         }
         return -1;
     }
 
-    private void grow() {
-        if (size != keys.length) return;
-        Object[] expandedKeys = new Object[keys.length * 2];
-        Object[] expandedValues = new Object[values.length * 2];
-        System.arraycopy(keys, 0, expandedKeys, 0, size);
-        System.arraycopy(values, 0, expandedValues, 0, size);
-        keys = expandedKeys;
-        values = expandedValues;
+    @SuppressWarnings("unchecked")
+    private void rehash() {
+        Node<K, V>[] oldTable = table;
+        Node<K, V>[] newTable = newNodeArray(oldTable.length * 2);
+        int mask = newTable.length - 1;
+        for (Node<K, V> node = head; node != null; node = node.after) {
+            int index = node.hash & mask;
+            node.next = newTable[index];
+            newTable[index] = node;
+        }
+        table = newTable;
+        threshold = (int) (newTable.length * loadFactor);
+        if (threshold < 1) threshold = 1;
+    }
+
+    private void appendOrder(Node<K, V> node) {
+        if (tail == null) {
+            head = node;
+            tail = node;
+        } else {
+            tail.after = node;
+            node.before = tail;
+            tail = node;
+        }
+    }
+
+    private void unlinkOrder(Node<K, V> node) {
+        Node<K, V> before = node.before;
+        Node<K, V> after = node.after;
+        if (before == null) head = after; else before.after = after;
+        if (after == null) tail = before; else after.before = before;
+        node.before = null;
+        node.after = null;
+    }
+
+    private void unlinkBucket(Node<K, V> target) {
+        Node<K, V>[] tab = table;
+        int index = target.hash & (tab.length - 1);
+        Node<K, V> node = tab[index];
+        Node<K, V> previous = null;
+        while (node != null) {
+            if (node == target) {
+                if (previous == null) tab[index] = node.next;
+                else previous.next = node.next;
+                target.next = null;
+                return;
+            }
+            previous = node;
+            node = node.next;
+        }
+    }
+
+    private Node<K, V> addNode(K key, V value, int hash) {
+        if (size + 1 > threshold) rehash();
+        Node<K, V> node = new Node<K, V>(hash, key, value);
+        int index = hash & (table.length - 1);
+        node.next = table[index];
+        table[index] = node;
+        appendOrder(node);
+        size++;
+        return node;
+    }
+
+    private Node<K, V> removeNode(Object key) {
+        Node<K, V> node = findNode(key);
+        if (node == null) return null;
+        unlinkBucket(node);
+        unlinkOrder(node);
+        size--;
+        return node;
     }
 
     @Override
@@ -62,105 +177,82 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
 
     @Override
     public boolean containsKey(Object key) {
-        return find(key) >= 0;
+        return findNode(key) != null;
     }
 
     @Override
     public boolean containsValue(Object value) {
-        for (int index = 0; index < size; index++) {
-            if (equal(values[index], value)) return true;
+        for (Node<K, V> node = head; node != null; node = node.after) {
+            if (equal(node.value, value)) return true;
         }
         return false;
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public V get(Object key) {
-        int index = find(key);
-        return index < 0 ? null : (V) values[index];
+        Node<K, V> node = findNode(key);
+        return node == null ? null : node.value;
     }
 
     public V getOrDefault(Object key, V defaultValue) {
-        int index = find(key);
-        return index < 0 ? defaultValue : valueAt(index);
+        Node<K, V> node = findNode(key);
+        return node == null ? defaultValue : node.value;
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public V put(K key, V value) {
-        int index = find(key);
-        if (index >= 0) {
-            V previous = (V) values[index];
-            values[index] = value;
-            return previous;
+        int hash = hashOf(key);
+        Node<K, V>[] tab = table;
+        Node<K, V> node = tab[hash & (tab.length - 1)];
+        while (node != null) {
+            if (node.hash == hash && equal(node.key, key)) {
+                V previous = node.value;
+                node.value = value;
+                return previous;
+            }
+            node = node.next;
         }
-        grow();
-        keys[size] = key;
-        values[size] = value;
-        size++;
+        addNode(key, value, hash);
         return null;
     }
 
     public V putIfAbsent(K key, V value) {
-        int index = find(key);
-        if (index >= 0) return valueAt(index);
-        put(key, value);
-        return null;
+        V existing = get(key);
+        if (existing == null) {
+            put(key, value);
+            return null;
+        }
+        return existing;
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public V remove(Object key) {
-        int index = find(key);
-        if (index < 0) return null;
-        V previous = (V) values[index];
-        removeAt(index);
-        return previous;
+        Node<K, V> node = removeNode(key);
+        return node == null ? null : node.value;
     }
 
     public boolean remove(Object key, Object value) {
-        int index = find(key);
-        if (index < 0 || !equal(values[index], value)) return false;
-        removeAt(index);
+        Node<K, V> node = findNode(key);
+        if (node == null || !equal(node.value, value)) return false;
+        unlinkBucket(node);
+        unlinkOrder(node);
+        size--;
         return true;
     }
 
     public boolean replace(K key, V oldValue, V newValue) {
-        int index = find(key);
-        if (index < 0 || !equal(values[index], oldValue)) return false;
-        values[index] = newValue;
+        Node<K, V> node = findNode(key);
+        if (node == null || !equal(node.value, oldValue)) return false;
+        node.value = newValue;
         return true;
     }
 
     public V replace(K key, V value) {
-        int index = find(key);
-        if (index < 0) return null;
-        V previous = valueAt(index);
-        values[index] = value;
+        Node<K, V> node = findNode(key);
+        if (node == null) return null;
+        V previous = node.value;
+        node.value = value;
         return previous;
-    }
-
-    private void removeAt(int index) {
-        int moved = size - index - 1;
-        if (moved > 0) {
-            System.arraycopy(keys, index + 1, keys, index, moved);
-            System.arraycopy(values, index + 1, values, index, moved);
-        }
-        keys[--size] = null;
-        values[size] = null;
-    }
-
-    @SuppressWarnings("unchecked")
-    private V valueAt(int index) {
-        return (V) values[index];
-    }
-
-    private Object keyAt(int index) {
-        return keys[index];
-    }
-
-    private void setAt(int index, V value) {
-        values[index] = value;
     }
 
     @Override
@@ -172,18 +264,14 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
 
     @Override
     public void clear() {
-        for (int index = 0; index < size; index++) {
-            keys[index] = null;
-            values[index] = null;
+        if (table != null) {
+            for (int i = 0; i < table.length; i++) table[i] = null;
         }
+        head = null;
+        tail = null;
         size = 0;
     }
 
-    // ---- 视图语义（JDK Map 契约）----
-    // keySet/values/entrySet 必须是【活视图】：size/contains 反映当前映射，
-    // iterator().remove() 删除底层条目（Jackson _renameProperties 依此把显式
-    // 重命名后的属性从 map 摘除；快照集合会让 remove 落空，导致同一 builder
-    // 以「原键 + 新名」双重存在并在 addAll 时把 ctor 参数链自并成双节点）。
     @Override
     public Set<K> keySet() {
         return new KeySetView();
@@ -203,28 +291,29 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         @Override
         public Iterator<K> iterator() {
             return new Iterator<K>() {
-                private int next;
-                private int last = -1;
+                private Node<K, V> next = head;
+                private Node<K, V> last;
 
                 @Override
                 public boolean hasNext() {
-                    return next < HashMap.this.size;
+                    return next != null;
                 }
 
                 @Override
-                @SuppressWarnings("unchecked")
                 public K next() {
-                    if (next >= HashMap.this.size) throw new NoSuchElementException();
-                    last = next++;
-                    return (K) keys[last];
+                    if (next == null) throw new NoSuchElementException();
+                    last = next;
+                    next = next.after;
+                    return last.key;
                 }
 
                 @Override
                 public void remove() {
-                    if (last < 0) throw new IllegalStateException();
-                    removeAt(last);
-                    if (last < next) next--;
-                    last = -1;
+                    if (last == null) throw new IllegalStateException();
+                    unlinkBucket(last);
+                    unlinkOrder(last);
+                    size--;
+                    last = null;
                 }
             };
         }
@@ -241,10 +330,8 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
 
         @Override
         public boolean remove(Object key) {
-            int index = find(key);
-            if (index < 0) return false;
-            removeAt(index);
-            return true;
+            Node<K, V> node = removeNode(key);
+            return node != null;
         }
 
         @Override
@@ -257,27 +344,29 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         @Override
         public Iterator<V> iterator() {
             return new Iterator<V>() {
-                private int next;
-                private int last = -1;
+                private Node<K, V> next = head;
+                private Node<K, V> last;
 
                 @Override
                 public boolean hasNext() {
-                    return next < HashMap.this.size;
+                    return next != null;
                 }
 
                 @Override
                 public V next() {
-                    if (next >= HashMap.this.size) throw new NoSuchElementException();
-                    last = next++;
-                    return valueAt(last);
+                    if (next == null) throw new NoSuchElementException();
+                    last = next;
+                    next = next.after;
+                    return last.value;
                 }
 
                 @Override
                 public void remove() {
-                    if (last < 0) throw new IllegalStateException();
-                    removeAt(last);
-                    if (last < next) next--;
-                    last = -1;
+                    if (last == null) throw new IllegalStateException();
+                    unlinkBucket(last);
+                    unlinkOrder(last);
+                    size--;
+                    last = null;
                 }
             };
         }
@@ -302,27 +391,29 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         @Override
         public Iterator<Entry<K, V>> iterator() {
             return new Iterator<Entry<K, V>>() {
-                private int next;
-                private int last = -1;
+                private Node<K, V> next = head;
+                private Node<K, V> last;
 
                 @Override
                 public boolean hasNext() {
-                    return next < HashMap.this.size;
+                    return next != null;
                 }
 
                 @Override
                 public Entry<K, V> next() {
-                    if (next >= HashMap.this.size) throw new NoSuchElementException();
-                    last = next++;
+                    if (next == null) throw new NoSuchElementException();
+                    last = next;
+                    next = next.after;
                     return new EntryImpl<K, V>(HashMap.this, last);
                 }
 
                 @Override
                 public void remove() {
-                    if (last < 0) throw new IllegalStateException();
-                    removeAt(last);
-                    if (last < next) next--;
-                    last = -1;
+                    if (last == null) throw new IllegalStateException();
+                    unlinkBucket(last);
+                    unlinkOrder(last);
+                    size--;
+                    last = null;
                 }
             };
         }
@@ -336,8 +427,8 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         public boolean contains(Object other) {
             if (!(other instanceof Entry)) return false;
             Entry<?, ?> entry = (Entry<?, ?>) other;
-            int index = find(entry.getKey());
-            return index >= 0 && equal(valueAt(index), entry.getValue());
+            Node<K, V> node = findNode(entry.getKey());
+            return node != null && equal(node.value, entry.getValue());
         }
 
         @Override
@@ -350,40 +441,37 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
     public String toString() {
         StringBuilder result = new StringBuilder("{");
         boolean first = true;
-        for (Entry<K, V> entry : entrySet()) {
+        for (Node<K, V> node = head; node != null; node = node.after) {
             if (!first) result.append(", ");
             first = false;
-            result.append(entry.getKey()).append('=')
-                .append(entry.getValue());
+            result.append(node.key).append('=').append(node.value);
         }
         return result.append('}').toString();
     }
 
-    // 条目视图（entrySet 迭代器产出）：getValue/setValue 写回底层槽位。
     private static final class EntryImpl<K, V> implements Entry<K, V> {
         private final HashMap<K, V> owner;
-        private final int index;
+        private final Node<K, V> node;
 
-        EntryImpl(HashMap<K, V> owner, int index) {
+        EntryImpl(HashMap<K, V> owner, Node<K, V> node) {
             this.owner = owner;
-            this.index = index;
+            this.node = node;
         }
 
         @Override
-        @SuppressWarnings("unchecked")
         public K getKey() {
-            return (K) owner.keyAt(index);
+            return node.key;
         }
 
         @Override
         public V getValue() {
-            return owner.valueAt(index);
+            return node.value;
         }
 
         @Override
         public V setValue(V value) {
-            V previous = getValue();
-            owner.setAt(index, value);
+            V previous = node.value;
+            node.value = value;
             return previous;
         }
 
@@ -404,7 +492,6 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         }
     }
 
-    // ---- overlay：tableSizeFor + clone（OpenJDK 内部面）----
     static final int tableSizeFor(int cap) {
         int n = cap - 1;
         n |= n >>> 1;
@@ -418,10 +505,18 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
     @Override
     public Object clone() {
         try {
-            return super.clone();
+            @SuppressWarnings("unchecked")
+            HashMap<K, V> copy = (HashMap<K, V>) super.clone();
+            copy.table = newNodeArray(table.length);
+            copy.head = null;
+            copy.tail = null;
+            copy.size = 0;
+            for (Node<K, V> node = head; node != null; node = node.after) {
+                copy.addNode(node.key, node.value, node.hash);
+            }
+            return copy;
         } catch (CloneNotSupportedException e) {
             throw new AssertionError(e);
         }
     }
-
 }

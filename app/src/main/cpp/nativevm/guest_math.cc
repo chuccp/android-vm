@@ -91,6 +91,7 @@ void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
   Visit(kUnaryFloat, std::size(kUnaryFloat), visitor);
   Visit(kBinaryDouble, std::size(kBinaryDouble), visitor);
   Visit(kBinaryFloat, std::size(kBinaryFloat), visitor);
+  visitor("ilogbf");
   visitor("fma");
   visitor("fmaf");
   visitor("ldexp");
@@ -136,6 +137,11 @@ bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
       cpu.SetFloatReturn(entry.function(cpu.ReadFloat(0), cpu.ReadFloat(1)));
       return true;
     }
+  }
+  if (name == "ilogbf") {
+    cpu.SetReturnValue(static_cast<uint64_t>(static_cast<int64_t>(
+        ::ilogbf(cpu.ReadFloat(0)))));
+    return true;
   }
   if (name == "fma" || name == "fmaf") {
     if (name == "fma") {

@@ -16,20 +16,43 @@ public class Collections {
             List<T> list, Comparator<? super T> comparator) {
         Objects.requireNonNull(list);
         int size = list.size();
-        for (int i = 1; i < size; i++) {
-            T key = list.get(i);
-            int j = i - 1;
-            while (j >= 0) {
-                T previous = list.get(j);
-                int comparison = comparator != null
-                        ? comparator.compare(previous, key)
-                        : ((Comparable) previous).compareTo(key);
-                if (comparison <= 0) break;
-                list.set(j + 1, previous);
-                j--;
+        if (size < 2) return;
+        Object[] source = new Object[size];
+        for (int i = 0; i < size; i++) source[i] = list.get(i);
+        Object[] buffer = new Object[size];
+        Object[] from = source;
+        Object[] to = buffer;
+        for (int width = 1; width < size; width <<= 1) {
+            for (int left = 0; left < size; left += width << 1) {
+                int middle = left + width;
+                if (middle > size) middle = size;
+                int right = left + (width << 1);
+                if (right > size) right = size;
+                int i = left;
+                int j = middle;
+                int k = left;
+                while (i < middle && j < right) {
+                    Object a = from[i];
+                    Object b = from[j];
+                    int comparison = comparator != null
+                            ? comparator.compare((T) a, (T) b)
+                            : ((Comparable) a).compareTo(b);
+                    if (comparison <= 0) {
+                        to[k++] = a;
+                        i++;
+                    } else {
+                        to[k++] = b;
+                        j++;
+                    }
+                }
+                while (i < middle) to[k++] = from[i++];
+                while (j < right) to[k++] = from[j++];
             }
-            list.set(j + 1, key);
+            Object[] swap = from;
+            from = to;
+            to = swap;
         }
+        for (int i = 0; i < size; i++) list.set(i, (T) from[i]);
     }
 
     public static void reverse(List<?> list) {

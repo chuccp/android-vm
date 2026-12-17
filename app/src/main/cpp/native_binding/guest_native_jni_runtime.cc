@@ -3,6 +3,10 @@
 #include <sys/mman.h>
 
 #include <cstddef>
+#include <atomic>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -10,6 +14,7 @@
 #include "core/class_linker.h"
 #include "core/vm_types.h"
 #include "guest_jni/jni_env.h"
+#include "native_binding/native_manager.h"
 
 namespace dexvm::jni {
 namespace {
@@ -1310,7 +1315,9 @@ bool GuestNativeJniRuntime::InvokeMethod(
 
   switch (style) {
     case CallStyle::kNewObject:
-      return set_object(table->NewObjectA(Env(), klass, method_id, values));
+      // JNI NewObject 的 x1 是 jclass，x2 是 jmethodID；object 参数承载 jclass。
+      return set_object(table->NewObjectA(
+          Env(), reinterpret_cast<jclass>(object), method_id, values));
     case CallStyle::kVirtual:
       switch (return_type) {
         case 'L':
@@ -1593,12 +1600,36 @@ bool GuestNativeJniRuntime::DispatchMethodCall(size_t offset,
         return false;
       }
     }
-    return InvokeMethod(
+    const bool log_gj =
+        NativeCurrentGuestMethod().find("bangcle/andjni/JniLib;.cL") != std::string::npos;
+    if (log_gj) {
+      static std::atomic<int> gj_cnt{0};
+      if (gj_cnt.fetch_add(1) < 500) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "DexVmGuestJni",
+            "call style=%d %s.%s obj=0x%llx x3=0x%llx argc=%zu ret=%c",
+            static_cast<int>(slot.style),
+            method->declaring ? method->declaring->descriptor.c_str() : "?",
+            method->name.c_str(),
+            (unsigned long long)(slot.style == CallStyle::kStatic ? 0 : cpu.ReadX(1)),
+            (unsigned long long)cpu.ReadX(3), arguments.size(), slot.return_type);
+      }
+    }
+    const bool gok = InvokeMethod(
         slot.style, slot.return_type,
         slot.style == CallStyle::kStatic ? 0 : cpu.ReadX(1),
         slot.style == CallStyle::kStatic ? cpu.ReadX(1)
                                           : cpu.ReadX(2),
         method, arguments, cpu);
+    if (log_gj) {
+      static std::atomic<int> gj_cnt2{0};
+      if (gj_cnt2.fetch_add(1) < 500) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmGuestJni",
+                            "ret ok=%d x0=0x%llx", gok ? 1 : 0,
+                            (unsigned long long)cpu.ReadX(0));
+      }
+    }
+    return gok;
   }
   return false;
 }

@@ -6,6 +6,7 @@
 // 指针位型对接（tools/jni_full_tests.sh 槽位校验），故宿主 contract 面与
 // guest JNI 面可在同一 TU 共存；C 调用风格 env->functions->X(env, ...)。
 #include <dlfcn.h>
+#include "core/diag_log.h"
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -3332,6 +3333,8 @@ void AttachProgressObserver(dexvm::framework::LifecycleDriver& driver,
             ",\"jit_boundaries\":" + std::to_string(dexvm::nativevm::A64JitBoundaryCount()) +
             ",\"jit_fb_top\":\"" + dexvm::nativevm::A64JitFallbackTopString() + "\"}";
     ProgressAppend(json);
+    if (phase == "firstFrame.marked") {
+    }
   });
 }
 
@@ -4294,6 +4297,10 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(dexvm::contract::NativeRequestUiSnapshot)},
     {"nativePopupTake", "()[B",
      reinterpret_cast<void*>(dexvm::contract::NativePopupTake)},
+    {"nativeSqliteTake", "()[B",
+     reinterpret_cast<void*>(dexvm::contract::NativeSqliteTake)},
+    {"nativeSqliteComplete", "(J[B)V",
+     reinterpret_cast<void*>(dexvm::contract::NativeSqliteComplete)},
     {"nativeRunTlsSelfTest", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeRunTlsSelfTest)},
     {"nativeRunExam", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
@@ -4580,7 +4587,7 @@ std::string ResolveHostXmlViewTag(const std::string& tag) {
   std::string error;
   if (!HostResolveViewTagDescriptor(tag, &descriptor, &error)) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmInflate",
+    DEXVM_VERBOSE_LOGI("DexVmInflate",
                         "host xml tag resolve failed %s: %s",
                         tag.c_str(), error.c_str());
 #endif

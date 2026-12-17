@@ -795,6 +795,17 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/util/zip/VmInflater;", "nativeAdler", {"J"}, "I", InflaterAdler},
       {"Ljava/util/zip/VmInflater;", "nativeReset", {"J"}, "V", InflaterReset},
       {"Ljava/util/zip/VmInflater;", "nativeEnd", {"J"}, "V", InflaterEnd},
+      // java.util.zip.Deflater native 面（zlib 直通；HTTP 请求体压缩必需）
+      {"Ljava/util/zip/VmDeflater;", "init", {"I", "I", "Z"}, "J", DeflaterInit},
+      {"Ljava/util/zip/VmDeflater;", "nativeDeflate",
+       {"J", "[B", "I", "I", "[B", "I", "I", "I", "I"}, "I", DeflaterDeflate},
+      {"Ljava/util/zip/VmDeflater;", "nativeSetDictionary", {"J", "[B", "I", "I"}, "V",
+       DeflaterSetDictionary},
+      {"Ljava/util/zip/VmDeflater;", "nativeRemaining", {"J"}, "I", DeflaterRemaining},
+      {"Ljava/util/zip/VmDeflater;", "nativeFinished", {"J"}, "Z", DeflaterFinished},
+      {"Ljava/util/zip/VmDeflater;", "nativeAdler", {"J"}, "I", DeflaterAdler},
+      {"Ljava/util/zip/VmDeflater;", "nativeReset", {"J"}, "V", DeflaterReset},
+      {"Ljava/util/zip/VmDeflater;", "nativeEnd", {"J"}, "V", DeflaterEnd},
       // java.security.AccessController 特权栈 native（无 SecurityManager：action.run()）
       {"Ljava/security/AccessController;", "doPrivileged", {"Ljava/security/PrivilegedAction;"},
        "Ljava/lang/Object;", ACDoPrivileged},

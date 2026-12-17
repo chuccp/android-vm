@@ -9,7 +9,7 @@ import java.util.List;
 
 /** Lightweight in-memory Cursor used by the runtime-lib SQLite compatibility layer. */
 public class SimpleCursor implements Cursor {
-    private final String[] mColumns;
+    private String[] mColumns;
     private final List<Object[]> mRows = new ArrayList<>();
     private int mPos = -1;
     private boolean mClosed;
@@ -24,6 +24,18 @@ public class SimpleCursor implements Cursor {
 
     public void addRow(Object[] values) {
         mRows.add(values == null ? new Object[mColumns.length] : values);
+    }
+
+    /** Replaces this cursor's columns and rows (runtime-lib SQLite query result). */
+    public void fill(String[] columns, List<Object[]> rows) {
+        mColumns = columns == null ? new String[0] : columns;
+        mRows.clear();
+        if (rows != null) {
+            for (Object[] row : rows) {
+                mRows.add(row == null ? new Object[mColumns.length] : row);
+            }
+        }
+        mPos = -1;
     }
 
     public void close() { mClosed = true; }

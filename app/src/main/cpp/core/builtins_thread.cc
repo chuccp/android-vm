@@ -75,6 +75,9 @@
 namespace dexvm::runtime {
 using namespace object_access;
 
+// GC STW 屏障（跨 TU 供解释器热路径内联查询，见 interpreter.h extern）。
+std::atomic<bool> g_stw_requested{false};
+
 namespace {
 
 // ---- 全局线程注册表 ----
@@ -139,7 +142,6 @@ std::atomic<const VmThreadLifecycleHooks*> g_lifecycle_hooks{nullptr};
 std::mutex g_stw_mu;
 std::condition_variable g_stw_cv;
 // 解释器每条回边都会查询 STW 请求：atomic 快路径无锁，慢路径才进 g_stw_mu。
-std::atomic<bool> g_stw_requested{false};
 
 std::condition_variable g_main_wait_cv;
 
@@ -843,8 +845,10 @@ void GuestThreadLeaveInterpreter(ExecutionContext* ctx) {
     int prev = ctx->interpreter_depth.fetch_sub(1, std::memory_order_acq_rel);
     if (prev <= 1) {
       ctx->interpreter_depth.store(0, std::memory_order_release);
-      // 离开解释器后可能让 GC owner 通过。
-      g_stw_cv.notify_all();
+      // 仅 GC 正在等待离开解释器时才需要唤醒，避免每次栈顶返回都进 condvar。
+      if (g_stw_requested.load(std::memory_order_acquire)) {
+        g_stw_cv.notify_all();
+      }
     }
   }
 }

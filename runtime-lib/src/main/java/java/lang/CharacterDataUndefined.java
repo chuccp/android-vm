@@ -9,8 +9,7 @@ package java.lang;
 final class CharacterDataUndefined extends CharacterData {
     static final CharacterDataUndefined instance = new CharacterDataUndefined();
 
-    private static final int[] CAT = parse(
-        "03000003134a00000503134b03134f0000000313500323af0000050323b00dffff000000");
+    private static final int[] CAT = decode_0();
 
     private static final int[] DIGITB = parse();
 
@@ -22,17 +21,13 @@ final class CharacterDataUndefined extends CharacterData {
 
     private static final int[] MIRRORB = parse();
 
-    private static final int[] JSTARTB = parse(
-        "03000003134a0313500323af");
+    private static final int[] JSTARTB = decode_1();
 
-    private static final int[] JPARTB = parse(
-        "03000003134a0313500323af");
+    private static final int[] JPARTB = decode_2();
 
-    private static final int[] USTARTB = parse(
-        "03000003134a0313500323af");
+    private static final int[] USTARTB = decode_3();
 
-    private static final int[] UPARTB = parse(
-        "03000003134a0313500323af");
+    private static final int[] UPARTB = decode_4();
 
     private static final int[] IGNB = parse();
 
@@ -46,8 +41,7 @@ final class CharacterDataUndefined extends CharacterData {
 
     private static final int[] NUMM = parse();
 
-    private static final int[] DIR = parse(
-        "03000003134a00000003134b03134fffffffff0313500323af0000000323b00dffffffffffff");
+    private static final int[] DIR = decode_5();
 
     private static final int[] MULTIU = parse();
 
@@ -86,6 +80,91 @@ final class CharacterDataUndefined extends CharacterData {
         }
         return false;
     }
+
+    private static void fill_0_0(int[] a, int o) {
+        a[o + 0] = 196608;
+        a[o + 1] = 201546;
+        a[o + 2] = 5;
+        a[o + 3] = 201547;
+        a[o + 4] = 201551;
+        a[o + 5] = 0;
+        a[o + 6] = 201552;
+        a[o + 7] = 205743;
+        a[o + 8] = 5;
+        a[o + 9] = 205744;
+        a[o + 10] = 917503;
+        a[o + 11] = 0;
+    }
+    private static int[] decode_0() {
+        int[] a = new int[12];
+        fill_0_0(a, 0);
+        return a;
+    }
+    private static void fill_1_0(int[] a, int o) {
+        a[o + 0] = 196608;
+        a[o + 1] = 201546;
+        a[o + 2] = 201552;
+        a[o + 3] = 205743;
+    }
+    private static int[] decode_1() {
+        int[] a = new int[4];
+        fill_1_0(a, 0);
+        return a;
+    }
+    private static void fill_2_0(int[] a, int o) {
+        a[o + 0] = 196608;
+        a[o + 1] = 201546;
+        a[o + 2] = 201552;
+        a[o + 3] = 205743;
+    }
+    private static int[] decode_2() {
+        int[] a = new int[4];
+        fill_2_0(a, 0);
+        return a;
+    }
+    private static void fill_3_0(int[] a, int o) {
+        a[o + 0] = 196608;
+        a[o + 1] = 201546;
+        a[o + 2] = 201552;
+        a[o + 3] = 205743;
+    }
+    private static int[] decode_3() {
+        int[] a = new int[4];
+        fill_3_0(a, 0);
+        return a;
+    }
+    private static void fill_4_0(int[] a, int o) {
+        a[o + 0] = 196608;
+        a[o + 1] = 201546;
+        a[o + 2] = 201552;
+        a[o + 3] = 205743;
+    }
+    private static int[] decode_4() {
+        int[] a = new int[4];
+        fill_4_0(a, 0);
+        return a;
+    }
+    private static void fill_5_0(int[] a, int o) {
+        a[o + 0] = 196608;
+        a[o + 1] = 201546;
+        a[o + 2] = 0;
+        a[o + 3] = 201547;
+        a[o + 4] = 201551;
+        a[o + 5] = 16777215;
+        a[o + 6] = 16712467;
+        a[o + 7] = 5243683;
+        a[o + 8] = 11468800;
+        a[o + 9] = 803;
+        a[o + 10] = 11537919;
+        a[o + 11] = 16777215;
+    }
+    private static int[] decode_5() {
+        int[] a = new int[12];
+        fill_5_0(a, 0);
+        return a;
+    }
+
+
 
     private static int[] parse(String... chunks) {
         int n = 0;

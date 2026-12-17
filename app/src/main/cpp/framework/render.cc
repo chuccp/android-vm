@@ -9,6 +9,7 @@
 // Canvas、Paint 宿主字体和少量尚缺的容器测量面提供 intrinsic。已有 guest code
 // 的同签名方法不会被 intrinsic 覆盖，登记见 RegisterRenderPipeline。
 #include "framework/render.h"
+#include "core/diag_log.h"
 #include "framework/view_root_runtime.h"
 
 #include <algorithm>
@@ -1350,12 +1351,31 @@ Value ContainerOnLayout(VMState& state, VObject* self, const Value* args, size_t
       // 节点布局：AOSP 会抛到主线程，这里记录后继续，保证后续兄弟有 bounds。
       static int child_layout_fail_logs = 0;
       if (child_layout_fail_logs++ < 24) {
+        std::string ex_text =
+            state.pending_exception != nullptr &&
+                    state.pending_exception->klass != nullptr
+                ? state.pending_exception->klass->descriptor.c_str()
+                : "?";
+        if (state.pending_exception != nullptr) {
+          for (VClass* c = state.pending_exception->klass; c != nullptr; c = c->super_class) {
+            for (auto& f : c->instance_fields) {
+              if (f.name != "detailMessage") continue;
+              ObjHeader* msg = nullptr;
+              std::memcpy(&msg,
+                          reinterpret_cast<VObject*>(state.pending_exception.get())->field_data() + f.offset,
+                          sizeof(msg));
+              if (msg != nullptr) ex_text += ": " + static_cast<VString*>(msg)->ToModifiedUtf8();
+              break;
+            }
+          }
+        }
         __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "child layout failed %s: %s",
                             child->klass != nullptr ? child->klass->descriptor.c_str() : "?",
-                            state.pending_exception != nullptr &&
-                                    state.pending_exception->klass != nullptr
-                                ? state.pending_exception->klass->descriptor.c_str()
-                                : "?");
+                            ex_text.c_str());
+        const auto& bt = state.last_throw_backtrace.get();
+        for (size_t bi = 0; bi < bt.size() && bi < 12; ++bi) {
+          __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "  layout ex at %s", bt[bi].c_str());
+        }
       }
 #endif
       state.ClearException();
@@ -3152,7 +3172,7 @@ void DumpViewSubtree(VObject* v, int depth, int* budget) {
   int32_t mh = ViewI(v, "mMeasuredHeight");
   ChildLp lp = ReadChildLp(v);
   VString* text = ViewText(v);
-  __android_log_print(ANDROID_LOG_INFO, "DexVmMeasure",
+  DEXVM_VERBOSE_LOGI("DexVmMeasure",
                       "T%*s%s vis=%d b=%d,%d %dx%d m=%dx%d lp=%dx%d ts=%.1f len=%d", depth * 2, "",
                       v->klass != nullptr ? v->klass->descriptor.c_str() : "?",
                       ViewI(v, "mVisibility"), ViewI(v, "mLeft"), ViewI(v, "mTop"), w, h, mw, mh,
@@ -3194,7 +3214,7 @@ void DumpTinyViews(VObject* v, int depth, int* budget, int* small) {
   if (vis == 0 && (tiny_bounds || tiny_measured) && *small < 48) {
     VString* text = ViewText(v);
     ChildLp lp = ReadChildLp(v);
-    __android_log_print(ANDROID_LOG_INFO, "DexVmMeasure",
+    DEXVM_VERBOSE_LOGI("DexVmMeasure",
                         "%*s%s b=%d,%d %dx%d m=%dx%d lp=%dx%d ts=%.1f len=%d", depth * 2, "",
                         v->klass != nullptr ? v->klass->descriptor.c_str() : "?", ViewI(v, "mLeft"),
                         ViewI(v, "mTop"), w, h, mw, mh, lp.width, lp.height,
@@ -3375,10 +3395,10 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
       int budget = 4000;
       int small = 0;
       DumpTinyViews(content, 0, &budget, &small);
-      __android_log_print(ANDROID_LOG_INFO, "DexVmMeasure", "tiny list done count=%d", small);
+      DEXVM_VERBOSE_LOGI("DexVmMeasure", "tiny list done count=%d", small);
       VObject* appbar = FindViewByClass(content, "AppBarLayout", 0);
       int subtree_budget = 120;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmMeasure", "appbar subtree root=%s",
+      DEXVM_VERBOSE_LOGI("DexVmMeasure", "appbar subtree root=%s",
                           appbar != nullptr ? "found" : "fallback-content");
       DumpViewSubtree(appbar != nullptr ? appbar : content, 0, &subtree_budget);
     }

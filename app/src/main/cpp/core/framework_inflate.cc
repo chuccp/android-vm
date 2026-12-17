@@ -11,6 +11,8 @@
 // @dimen 经 ResourceSeam.lookup_value 解析（reference 链已由 session 收口）。
 // 不解释：style/theme（?attr/...）、drawable 资源、约束/相对布局规则。
 #include <cmath>
+#include "core/diag_log.h"
+#include "core/exception.h"
 #include <cstdio>
 
 #if defined(__ANDROID__)
@@ -593,12 +595,12 @@ VObject* NewView(InflateContext& ctx, VClass* klass) {
             if (done) break;
           }
         }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "ctor %s failed: %s: %s",
+        DEXVM_VERBOSE_LOGI("DexVmInflate", "ctor %s failed: %s: %s",
                             klass->descriptor.c_str(), ex_desc.c_str(), ex_msg.c_str());
         // 抛点 guest 栈（innermost 先）：定位构造器内部失败指令所在方法。
         const auto& bt = ctx.state.last_throw_backtrace.get();
         for (size_t i = 0; i < bt.size() && i < 16; i++) {
-          __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "  at %s", bt[i].c_str());
+          DEXVM_VERBOSE_LOGI("DexVmInflate", "  at %s", bt[i].c_str());
         }
 #endif
         ctx.state.ClearException();
@@ -617,7 +619,7 @@ VObject* NewView(InflateContext& ctx, VClass* klass) {
   }
 #if defined(__ANDROID__)
   if (klass->descriptor.find("DrawerLayout") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "DrawerLayout ctor_ok=%d",
+    DEXVM_VERBOSE_LOGI("DexVmInflate", "DrawerLayout ctor_ok=%d",
                         ctor_ok_now ? 1 : 0);
   }
 #endif
@@ -742,7 +744,7 @@ void ApplyCoordinatorBehavior(InflateContext& ctx, VObject* lp, const std::strin
 #if defined(__ANDROID__)
   if (behavior == nullptr) {
     ctx.state.ClearException();
-    __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "behavior ctor failed %s",
+    DEXVM_VERBOSE_LOGI("DexVmInflate", "behavior ctor failed %s",
                         desc.c_str());
     return;
   }
@@ -762,7 +764,7 @@ void ApplyCoordinatorBehavior(InflateContext& ctx, VObject* lp, const std::strin
   }
   if (set == nullptr) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "behavior setter missing %s lp=%s",
+    DEXVM_VERBOSE_LOGI("DexVmInflate", "behavior setter missing %s lp=%s",
                         desc.c_str(), lp->klass != nullptr ? lp->klass->descriptor.c_str() : "?");
 #endif
     return;
@@ -899,15 +901,14 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
 #if defined(__ANDROID__)
       // 失败打点（成功静默——每条 inflate 全量打印曾拖慢启动）。
       if (lp == nullptr) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "DexVmInflate", "LP parent=%s impl=%s -> null ok=0%s%s",
+        DEXVM_VERBOSE_LOGI("DexVmInflate", "LP parent=%s impl=%s -> null ok=0%s%s",
             parent->klass->descriptor.c_str(),
             impl->declaring != nullptr ? impl->declaring->descriptor.c_str() : "?",
             ex_desc.empty() ? "" : " ex=", ex_desc.c_str());
         if (!ex_desc.empty()) {
           const auto& bt = ctx.state.last_throw_backtrace.get();
           for (size_t i = 0; i < bt.size() && i < 6; i++) {
-            __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "  LPex at %s", bt[i].c_str());
+            DEXVM_VERBOSE_LOGI("DexVmInflate", "  LPex at %s", bt[i].c_str());
           }
         }
       }
@@ -973,7 +974,7 @@ VObject* TryCreateViaFactory(InflateContext& ctx, VObject* parent_view, const st
     static bool once = false;
     if (!once) {
       once = true;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "F2 no factory inflater=%s tag=%s",
+      DEXVM_VERBOSE_LOGI("DexVmInflate", "F2 no factory inflater=%s tag=%s",
                           inflater->klass != nullptr ? inflater->klass->descriptor.c_str() : "?",
                           tag.c_str());
     }
@@ -1031,7 +1032,7 @@ VObject* TryCreateViaFactory(InflateContext& ctx, VObject* parent_view, const st
 #if defined(__ANDROID__)
   // 失败打点（成功静默）：工厂抛异常或返回 null 才记录。
   if (!ex.empty()) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmInflate",
+    DEXVM_VERBOSE_LOGI("DexVmInflate",
                         "F2 tag=%s inflater=%s factory2=%s factory=%s -> null ok=0 ex=%s",
                         tag.c_str(),
                         inflater->klass != nullptr ? inflater->klass->descriptor.c_str() : "?",
@@ -1044,7 +1045,7 @@ VObject* TryCreateViaFactory(InflateContext& ctx, VObject* parent_view, const st
                         ex.c_str());
     const auto& bt = ctx.state.last_throw_backtrace.get();
     for (size_t i = 0; i < bt.size() && i < 6; i++) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "  F2ex at %s", bt[i].c_str());
+      DEXVM_VERBOSE_LOGI("DexVmInflate", "  F2ex at %s", bt[i].c_str());
     }
   }
 #endif
@@ -1287,22 +1288,20 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
       if (style_id != 0) {
         const ResourceSeam* seam = GetResourceSeam();
         std::vector<apk::XmlResAttr> inherited;
-        std::vector<std::vector<apk::StyleItem>> levels;
+        std::vector<const apk::StyleLookup*> levels;
         uint32_t current_style = style_id;
         for (int depth = 0; depth < 32 && current_style != 0; ++depth) {
-          uint32_t parent = 0;
-          std::vector<apk::StyleItem> items;
           std::string ignored;
-          if (seam == nullptr || seam->lookup_style == nullptr ||
-              !seam->lookup_style(ctx.apk_path, current_style, &parent, &items,
-                                  &ignored)) {
-            break;
-          }
-          levels.push_back(std::move(items));
-          current_style = parent;
+          const apk::StyleLookup* style =
+              seam != nullptr && seam->lookup_style_cached != nullptr
+                  ? seam->lookup_style_cached(ctx.apk_path, current_style, &ignored)
+                  : nullptr;
+          if (style == nullptr) break;
+          levels.push_back(style);
+          current_style = style->parent;
         }
         for (auto level = levels.rbegin(); level != levels.rend(); ++level) {
-          for (const auto& item : *level) {
+          for (const auto& item : (*level)->items) {
             apk::XmlResAttr attr;
             attr.res_id = item.name;
             attr.value_type = item.type;
@@ -1785,7 +1784,30 @@ Value VmLayoutHostInflate(VMState& state, VObject* self, const Value* args, size
   }
   VObject* inflated = nullptr;
   LayoutOverrides ov;
-  if (!InflateLayout(ctx, res_id, attach ? root : nullptr, root, &inflated, &ov) ||
+  bool inflate_ok = InflateLayout(ctx, res_id, attach ? root : nullptr, root, &inflated, &ov);
+  if (inflate_ok && inflated != nullptr) {
+    if (ThrowProbeAllEnabled()) {
+      int child_count = 0;
+      if (VField* cf = FindFieldInChain(inflated->klass, "mChildren")) {
+        VArray* arr = reinterpret_cast<VArray*>(GetRefField(inflated, cf->offset));
+        if (arr != nullptr) child_count = arr->length;
+      }
+      __android_log_print(ANDROID_LOG_INFO, "DexVmInflateOk", "res=0x%x attach=%d cls=%s children=%d",
+                          res_id, attach ? 1 : 0,
+                          inflated->klass != nullptr ? inflated->klass->descriptor.c_str() : "?",
+                          child_count);
+      int bt_n = 0;
+      for (auto it = state.frame_stack.rbegin(); it != state.frame_stack.rend() && bt_n < 8; ++it) {
+        if (*it == nullptr || (*it)->method == nullptr) continue;
+        const VMethod* fm = (*it)->method;
+        __android_log_print(ANDROID_LOG_INFO, "DexVmInflateOk", "  at %s.%s pc=%u",
+                            fm->declaring != nullptr ? fm->declaring->descriptor.c_str() : "?",
+                            fm->name.c_str(), (*it)->dex_pc);
+        ++bt_n;
+      }
+    }
+  }
+  if (!inflate_ok ||
       inflated == nullptr) {
     ThrowInflateError(state, "LayoutInflater.inflate(0x" + [&] {
       char buf[16];
@@ -1803,7 +1825,7 @@ Value VmLayoutHostInflate(VMState& state, VObject* self, const Value* args, size
         if (VField* f = FindFieldInChain(v->klass, "mId")) {
           id = GetIField(v, f->offset);
         }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "%*s%s id=0x%08x", depth * 2,
+        DEXVM_VERBOSE_LOGI("DexVmInflate", "%*s%s id=0x%08x", depth * 2,
                             "", v->klass != nullptr ? v->klass->descriptor.c_str() : "?", id);
         if (VField* cf = FindFieldInChain(v->klass, "mChildren")) {
           VArray* arr = reinterpret_cast<VArray*>(GetRefField(v, cf->offset));
@@ -1815,7 +1837,7 @@ Value VmLayoutHostInflate(VMState& state, VObject* self, const Value* args, size
         }
       }
     };
-    __android_log_print(ANDROID_LOG_INFO, "DexVmInflate", "inflate 0x%08x attach=%d", res_id,
+    DEXVM_VERBOSE_LOGI("DexVmInflate", "inflate 0x%08x attach=%d", res_id,
                         attach ? 1 : 0);
     Dump::walk(inflated, 0);
   }

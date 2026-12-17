@@ -8,6 +8,7 @@ import android.util.Log;
 import com.dexvm.host.catalog.ApkCatalog;
 import com.dexvm.host.platform.FontBridge;
 import com.dexvm.host.platform.SkiaPathBridge;
+import com.dexvm.host.platform.SqliteBridge;
 import com.dexvm.host.platform.TlsBridge;
 import com.dexvm.host.runtime.GuestSessionCoordinator;
 import com.dexvm.host.runtime.GuestSessionGateway;
@@ -62,6 +63,7 @@ public final class HostApplication extends Application {
         startHostWorker("TLS", TlsBridge::start);
         startHostWorker("font", FontBridge::start);
         startHostWorker("Skia path", SkiaPathBridge::start);
+        startHostWorker("SQLite", SqliteBridge::start);
     }
 
     private static void startHostWorker(String name, Runnable start) {

@@ -274,17 +274,15 @@ bool ReadGuestCString(GuestAddressSpace& address_space, uint64_t address,
     if (error != nullptr) *error = "nativevm: null Guest string";
     return false;
   }
+  auto result = address_space.ReadCString(static_cast<uintptr_t>(address),
+                                          limit, value);
+  if (result == GuestAddressSpace::CStringReadResult::kOk) return true;
   value->clear();
-  for (size_t index = 0; index < limit; ++index) {
-    uint8_t byte = 0;
-    if (!address_space.ReadU8(address + index, &byte)) {
-      if (error != nullptr) *error = "nativevm: Guest string memory fault";
-      return false;
-    }
-    if (byte == 0) return true;
-    value->push_back(static_cast<char>(byte));
+  if (error != nullptr) {
+    *error = result == GuestAddressSpace::CStringReadResult::kFault
+                 ? "nativevm: Guest string memory fault"
+                 : "nativevm: Guest string exceeds limit";
   }
-  if (error != nullptr) *error = "nativevm: Guest string exceeds limit";
   return false;
 }
 

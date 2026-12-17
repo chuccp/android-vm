@@ -195,6 +195,9 @@ struct ResourceSeam {
   // style 资源（Theme.obtainStyledAttributes 语义源；parent 链 + map 项）
   bool (*lookup_style)(const std::string& apk_path, uint32_t style_res_id, uint32_t* parent,
                        std::vector<apk::StyleItem>* items, std::string* error);
+  const apk::StyleLookup* (*lookup_style_cached)(const std::string& apk_path,
+                                                 uint32_t style_res_id,
+                                                 std::string* error);
   // resId -> (package, type, entry) 名（getResourceName 族语义源）
   bool (*lookup_name)(const std::string& apk_path, uint32_t res_id, std::string* package,
                       std::string* type, std::string* entry, std::string* error);

@@ -1,6 +1,7 @@
 // Activity, Window, Application and Instrumentation semantics.
 
 #include "core/framework_app_common.h"
+#include "core/diag_log.h"
 #include "core/builtins_api/classloader.h"
 #include "core/exception.h"
 
@@ -308,7 +309,7 @@ Value ActGetWindow(VMState& state, VObject* self, const Value* args, size_t n, b
   VObject* existing = reinterpret_cast<VObject*>(GetRefField(self, win_f->offset));
   if (existing != nullptr) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "getWindow act=%p reuse win=%p",
+    DEXVM_VERBOSE_LOGI("DexVmWindow", "getWindow act=%p reuse win=%p",
                         (void*)self, (void*)existing);
 #endif
   NoteWindowOwner(state, existing, self);
@@ -338,7 +339,7 @@ Value ActGetWindow(VMState& state, VObject* self, const Value* args, size_t n, b
   // 被复用时侧表命中错误条目，decor 也可能随窗口一起被回收。
   if (state.heap != nullptr) state.heap->Pin(window);
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "getWindow act=%p NEW win=%p", (void*)self,
+  DEXVM_VERBOSE_LOGI("DexVmWindow", "getWindow act=%p NEW win=%p", (void*)self,
                       (void*)window);
 #endif
   r.ref = window;
@@ -469,7 +470,7 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
     return Value{};
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "win=%p getDecorView build owner=%p",
+  DEXVM_VERBOSE_LOGI("DexVmWindow", "win=%p getDecorView build owner=%p",
                       (void*)self, (void*)WindowOwnerActivity(state, self));
 #endif
   // 内容父容器（android.R.id.content）：AppCompat 从窗口搬移内容用
@@ -553,7 +554,7 @@ Value WindowSetContentView(VMState& state, VObject* self, const Value* args, siz
     if (!is_view) return Value{};  // Activity 的 res 变体走 Activity intrinsic
     VObject* view = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "win=%p setContentView(%s) owner=%p",
+    DEXVM_VERBOSE_LOGI("DexVmWindow", "win=%p setContentView(%s) owner=%p",
                         (void*)self,
                         view->klass != nullptr ? view->klass->descriptor.c_str() : "?",
                         (void*)activity);
@@ -579,7 +580,7 @@ Value WindowSetContentView(VMState& state, VObject* self, const Value* args, siz
     SetRefField(self, f->offset, reinterpret_cast<ObjHeader*>(view));
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmWindow", "win=%p setContentView(dialog %s)",
+  DEXVM_VERBOSE_LOGI("DexVmWindow", "win=%p setContentView(dialog %s)",
                       (void*)self,
                       view->klass != nullptr ? view->klass->descriptor.c_str() : "?");
 #endif

@@ -18,6 +18,9 @@ jstring NativeFontText(JNIEnv* env, jclass, jlong id);
 void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat width,
                         jintArray metrics, jboolean metrics_ok);
 
+jbyteArray NativeSqliteTake(JNIEnv* env, jclass);
+void NativeSqliteComplete(JNIEnv* env, jclass, jlong id, jbyteArray response);
+
 jbyteArray NativeTlsTake(JNIEnv* env, jclass);
 void NativeTlsReply(JNIEnv* env, jclass, jlong id, jint status, jlong handle,
                     jbyteArray data);

@@ -2,6 +2,7 @@
 // 纯移动自 core/framework_builtins.cc（零行为变更；注册仍在 registrar）。
 
 #include "core/framework_builtins.h"
+#include "core/diag_log.h"
 
 #include <unistd.h>
 
@@ -1514,6 +1515,13 @@ Value ViewRequestLayout(VMState &state, VObject *self, const Value *args,
   // AOSP：标记树脏 -> 下一帧 traversal（异步 UI 的驱动面，不能是空实现）。
   MarkLayoutRequestedChain(state, self);
   RequestGuestLayout(state);
+  if (ThrowProbeAllEnabled() && self != nullptr && self->klass != nullptr) {
+    const std::string& d = self->klass->descriptor;
+    if (d.find("RecyclerView") != std::string::npos || d.find("ViewPager") != std::string::npos) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmReqLayout", "view=%p cls=%s",
+                          (void*)self, d.c_str());
+    }
+  }
   return Value{};
 }
 
@@ -1970,7 +1978,7 @@ Value ViewFindViewById(VMState &state, VObject *self, const Value *args,
       int32_t idv = 0;
       if (VField *f = FindInstanceField(cur->klass, "mId"))
         idv = GetIField(cur, f->offset);
-      __android_log_print(ANDROID_LOG_INFO, "DexVmFind", "  node %s id=0x%08x",
+      DEXVM_VERBOSE_LOGI("DexVmFind", "  node %s id=0x%08x",
                           cur->klass->descriptor.c_str(), idv);
       if (VField *ch = FindInstanceField(cur->klass, "mChildren")) {
         VArray *arr = reinterpret_cast<VArray *>(GetRefField(cur, ch->offset));
@@ -1995,7 +2003,7 @@ Value ViewFindViewById(VMState &state, VObject *self, const Value *args,
     if (state.heap == nullptr || !state.heap->IsHeapStart(cur) ||
         cur->klass == nullptr) {
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmFind",
+      DEXVM_VERBOSE_LOGI("DexVmFind",
                           "BAD node cur=%p on %s target=0x%08x",
                           static_cast<void *>(cur),
                           self != nullptr && self->klass != nullptr
@@ -2011,7 +2019,7 @@ Value ViewFindViewById(VMState &state, VObject *self, const Value *args,
       r.ref = cur;
 #if defined(__ANDROID__)
       if (target == 0x01020002) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmFind",
+        DEXVM_VERBOSE_LOGI("DexVmFind",
                             "hit 0x01020002 -> %s",
                             cur->klass->descriptor.c_str());
       }
@@ -2032,10 +2040,10 @@ Value ViewFindViewById(VMState &state, VObject *self, const Value *args,
   }
 #if defined(__ANDROID__)
   if (target == 0x01020002) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmFind", "miss 0x01020002 on %s",
+    DEXVM_VERBOSE_LOGI("DexVmFind", "miss 0x01020002 on %s",
                         self->klass->descriptor.c_str());
   } else if (target != -1) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmFind", "MISS 0x%08x on %s",
+    DEXVM_VERBOSE_LOGI("DexVmFind", "MISS 0x%08x on %s",
                         target, self->klass->descriptor.c_str());
   }
 #endif

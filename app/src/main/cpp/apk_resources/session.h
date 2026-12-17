@@ -240,6 +240,16 @@ struct StyleItem {
   std::string string;  // TYPE_STRING 时的全局 string pool 值
 };
 
+// 已解析 style 的进程内不可变缓存项（style 表来自 APK 内固定 arsc）。
+struct StyleLookup {
+  uint32_t parent = 0;
+  std::vector<StyleItem> items;
+};
+
+// 返回进程内缓存的 style；未命中时解析一次并缓存。生命周期随 APK 表缓存。
+const StyleLookup* LookupResourceStyleCached(const std::string& apk_path, uint32_t style_res_id,
+                                             std::string* error);
+
 // style 资源 -> 继承 parent + 全部 map 项（Theme.obtainStyledAttributes 语义源；
 // 主题解析链按 parent 资源 id 上溯）。
 bool LookupResourceStyle(const std::string& apk_path, uint32_t style_res_id, uint32_t* parent,

@@ -25,6 +25,7 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     /** AOSP 同形：当前子视图数量（缓存，避免每次取 length）。 */
     private int mChildrenCount;
+    private boolean mChildrenDrawingOrderEnabled;
     private LayoutAnimationController mLayoutAnimation;
     private LayoutTransition mLayoutTransition;
 
@@ -53,6 +54,18 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     public ViewGroup(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+    }
+
+    public void setChildrenDrawingOrderEnabled(boolean enabled) {
+        mChildrenDrawingOrderEnabled = enabled;
+    }
+
+    public boolean isChildrenDrawingOrderEnabled() {
+        return mChildrenDrawingOrderEnabled;
+    }
+
+    protected int getChildDrawingOrder(int childCount, int drawingPosition) {
+        return drawingPosition;
     }
 
     private int childCountInternal() {
@@ -142,8 +155,13 @@ public abstract class ViewGroup extends View implements ViewParent {
         addView(child, -1);
     }
 
-    public void addView(View child, int index) {
+    // AOSP ViewGroup.addViewInner 的最小等价面：只改 mChildren/mParent/LP，
+    // 不再虚派发 addView(View, int)。TabLayout 等子类覆写了 2 参 addView
+    // 用于“只收 TabItem”，其构造期内部 addView(tabStrip, 0, lp) 必须绕过
+    // 该覆写，否则会把自己的内部容器当成 TabItem 拒绝。
+    private void addViewInternal(View child, int index, LayoutParams params) {
         if (child == null) return;
+        if (params != null) child.setLayoutParams(params);
         final int count = childCountInternal();
         if (index < 0 || index > count) index = count;
         View[] next = new View[count + 1];
@@ -154,20 +172,22 @@ public abstract class ViewGroup extends View implements ViewParent {
         mChildrenCount = next.length;
         // AOSP 同形：登记父指针，View.isShown()/requestLayout() 都要沿它上溯。
         child.mParent = this;
-        // AOSP ViewGroup.addView(View, int)：没有布局参数时取本容器的默认参数。
-        // 此前这里不补参数，程序化创建的视图（适配器 item、代码 new 出来的
-        // 行容器）全都保持 null，测量侧只能按 WRAP_CONTENT 兜底 —— androidx
-        // LinearLayoutManager 下发的 MATCH_PARENT 列表项宽度因此丢失，实测
-        // RecyclerView 行只有半宽、副标题被截断。
+        // AOSP ViewGroup.addViewInner：没有布局参数时取本容器的默认参数。
         if (child.getLayoutParams() == null) {
             child.setLayoutParams(generateDefaultLayoutParams());
         }
     }
 
+    public void addView(View child, int index) {
+        addViewInternal(child, index, null);
+    }
+
     public void addView(View child, LayoutParams params) {
-        if (child == null) return;
-        if (params != null) child.setLayoutParams(params);
-        addView(child, -1);
+        addView(child, -1, params);
+    }
+
+    public void addView(View child, int index, LayoutParams params) {
+        addViewInternal(child, index, params);
     }
 
     public void addView(View child, int width, int height) {
@@ -283,9 +303,8 @@ public abstract class ViewGroup extends View implements ViewParent {
     /** AOSP 同形：把子视图挂到本容器（不经 addView 的公开语义）。 */
     void attachViewToParent(View child, int index, LayoutParams params) {
         if (child == null) return;
-        if (params != null) child.setLayoutParams(params);
         if (indexOfChild(child) >= 0) return;
-        addView(child, index);
+        addViewInternal(child, index, params);
     }
 
     void detachViewFromParent(View child) {

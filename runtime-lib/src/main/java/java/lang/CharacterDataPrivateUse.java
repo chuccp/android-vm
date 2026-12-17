@@ -9,8 +9,7 @@ package java.lang;
 final class CharacterDataPrivateUse extends CharacterData {
     static final CharacterDataPrivateUse instance = new CharacterDataPrivateUse();
 
-    private static final int[] CAT = parse(
-        "0f00000ffffd0000120ffffe0fffff00000010000010fffd00001210fffe10ffff000000");
+    private static final int[] CAT = decode_0();
 
     private static final int[] DIGITB = parse();
 
@@ -42,8 +41,7 @@ final class CharacterDataPrivateUse extends CharacterData {
 
     private static final int[] NUMM = parse();
 
-    private static final int[] DIR = parse(
-        "0f00000ffffd0000000ffffe0fffffffffffff10000010fffd00000010fffe10ffffffffffff");
+    private static final int[] DIR = decode_1();
 
     private static final int[] MULTIU = parse();
 
@@ -82,6 +80,47 @@ final class CharacterDataPrivateUse extends CharacterData {
         }
         return false;
     }
+
+    private static void fill_0_0(int[] a, int o) {
+        a[o + 0] = 983040;
+        a[o + 1] = 1048573;
+        a[o + 2] = 18;
+        a[o + 3] = 1048574;
+        a[o + 4] = 1048575;
+        a[o + 5] = 0;
+        a[o + 6] = 1048576;
+        a[o + 7] = 1114109;
+        a[o + 8] = 18;
+        a[o + 9] = 1114110;
+        a[o + 10] = 1114111;
+        a[o + 11] = 0;
+    }
+    private static int[] decode_0() {
+        int[] a = new int[12];
+        fill_0_0(a, 0);
+        return a;
+    }
+    private static void fill_1_0(int[] a, int o) {
+        a[o + 0] = 983040;
+        a[o + 1] = 1048573;
+        a[o + 2] = 0;
+        a[o + 3] = 1048574;
+        a[o + 4] = 1048575;
+        a[o + 5] = 16777215;
+        a[o + 6] = 16715776;
+        a[o + 7] = 4351;
+        a[o + 8] = 16580608;
+        a[o + 9] = 4351;
+        a[o + 10] = 16650495;
+        a[o + 11] = 16777215;
+    }
+    private static int[] decode_1() {
+        int[] a = new int[12];
+        fill_1_0(a, 0);
+        return a;
+    }
+
+
 
     private static int[] parse(String... chunks) {
         int n = 0;

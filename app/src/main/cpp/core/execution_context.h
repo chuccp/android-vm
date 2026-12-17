@@ -47,6 +47,15 @@ struct ExecutionContext {
   // 本 OS 线程的宿主栈边界（栈溢出护栏热路径读取，避免每次方法调用走 TLS）。
   uintptr_t stack_low = 0;
   uintptr_t stack_high = 0;
+  // 虚/接口派发直接映射缓存（每 OS 线程独立；替代热路径 thread_local 数组）。
+  struct DispatchCacheEntry {
+    uint64_t linker = 0;
+    const void* receiver_class = nullptr;
+    const void* resolved = nullptr;
+    void* impl = nullptr;
+  };
+  static constexpr size_t kDispatchCacheSize = 128;
+  DispatchCacheEntry dispatch_cache[kDispatchCacheSize];
 };
 
 // 当前 OS 线程绑定的执行上下文；非 guest 线程为 nullptr。

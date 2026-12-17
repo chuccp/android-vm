@@ -124,15 +124,14 @@ constexpr uint32_t FormatWidth(Fmt f) {
   V(0xF8, k10x) V(0xF9, k10x) V(0xFA, k45cc) V(0xFB, k4rcc) \
   V(0xFC, k35c) V(0xFD, k3rc) V(0xFE, k21c) V(0xFF, k21c)
 
-constexpr uint8_t kWidthTable[256] = {
+}  // namespace
+
+const uint8_t kInsnWidthTable[256] = {
 #define WIDTH_ENTRY(op, fmt) [op] = static_cast<uint8_t>(FormatWidth(Fmt::fmt)),
     DEX_OPCODE_FORMATS(WIDTH_ENTRY)
 #undef WIDTH_ENTRY
 };
-
 #undef DEX_OPCODE_FORMATS
-
-}  // namespace
 
 uint32_t InsnWidth(const uint16_t* insns) {
   uint16_t first = insns[0];
@@ -157,7 +156,7 @@ uint32_t InsnWidth(const uint16_t* insns) {
         return 1;  // 普通 nop。
     }
   }
-  return kWidthTable[first & 0xff];
+  return kInsnWidthTable[first & 0xff];
 }
 
 }  // namespace dexvm::dex

@@ -86,6 +86,9 @@ class GuestAddressSpace {
   uint64_t CodeEpoch() const;
   uint64_t CodeEpochFor(uintptr_t address) const;
   uint64_t MemoryEpoch() const;
+  void NoteMemoryWrite();
+  void AcquireExclusiveMonitor();
+  void ReleaseExclusiveMonitor();
 
   bool Read(uintptr_t address, void* out, size_t size) const;
   bool Write(uintptr_t address, const void* data, size_t size);
@@ -93,6 +96,11 @@ class GuestAddressSpace {
   bool ReadU16(uintptr_t address, uint16_t* out) const;
   bool ReadU32(uintptr_t address, uint32_t* out) const;
   bool ReadU64(uintptr_t address, uint64_t* out) const;
+  enum class CStringReadResult { kOk, kNoTerminator, kFault };
+  CStringReadResult ReadCString(uintptr_t address, size_t max_len,
+                                std::string* out) const;
+  uint64_t CStringLength(uintptr_t address, size_t max_len) const;
+  size_t ReadableBytesFrom(uintptr_t address, size_t max_size) const;
   bool WriteU8(uintptr_t address, uint8_t value);
   bool WriteU16(uintptr_t address, uint16_t value);
   bool WriteU32(uintptr_t address, uint32_t value);
@@ -124,6 +132,7 @@ class GuestAddressSpace {
   mutable std::shared_mutex mutex_;
   std::atomic<uint64_t> code_epoch_{0};
   std::atomic<uint64_t> memory_epoch_{0};
+  std::atomic<uint32_t> exclusive_monitors_{0};
   std::atomic<uint64_t> range_generation_{0};
   std::vector<GuestMapping> mappings_;
   std::vector<GuestRange> ranges_;

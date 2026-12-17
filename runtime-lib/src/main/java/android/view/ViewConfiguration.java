@@ -80,15 +80,15 @@ public class ViewConfiguration {
         return scaled(8.0f);
     }
 
-    public int getScrollBarSize() {
+    public static int getScrollBarSize() {
         return 8;
     }
 
-    public int getScrollbarFadeDuration() {
+    public static int getScrollbarFadeDuration() {
         return 250;
     }
 
-    public int getScrollDefaultDelay() {
+    public static int getScrollDefaultDelay() {
         return 300;
     }
 
@@ -104,35 +104,35 @@ public class ViewConfiguration {
         return false;
     }
 
-    public int getTapTimeout() {
+    public static int getTapTimeout() {
         return 100;
     }
 
-    public int getLongPressTimeout() {
+    public static int getLongPressTimeout() {
         return 500;
     }
 
-    public int getDoubleTapTimeout() {
+    public static int getDoubleTapTimeout() {
         return 300;
     }
 
-    public int getDoubleTapMinTime() {
+    public static int getDoubleTapMinTime() {
         return 40;
     }
 
-    public int getPressedStateDuration() {
+    public static int getPressedStateDuration() {
         return 64;
     }
 
-    public int getJumpTapTimeout() {
+    public static int getJumpTapTimeout() {
         return 500;
     }
 
-    public int getKeyRepeatTimeout() {
+    public static int getKeyRepeatTimeout() {
         return 500;
     }
 
-    public int getKeyRepeatDelay() {
+    public static int getKeyRepeatDelay() {
         return 50;
     }
 }

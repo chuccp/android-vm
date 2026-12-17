@@ -244,6 +244,8 @@ enum Opcode : uint8_t {
   kConstMethodType = 0xFF,
 };
 
+extern const uint8_t kInsnWidthTable[256];
+
 // NOP 编码的变长 payload 首 code unit 签名
 // （对照 dex_instruction.h: kPackedSwitchSignature 等）。
 inline constexpr uint16_t kPackedSwitchPayload = 0x0100;

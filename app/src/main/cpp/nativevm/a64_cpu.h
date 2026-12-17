@@ -321,6 +321,7 @@ private:
   uint64_t exclusive_epoch_ = 0;
   size_t exclusive_size_ = 0;
   bool exclusive_pair_ = false;
+  bool exclusive_monitor_registered_ = false;
   std::unordered_map<uint64_t, DecodedBlock> block_cache_;
   std::unordered_map<uint64_t, NativeBlock> native_blocks_;
   std::deque<uint64_t> native_block_order_;

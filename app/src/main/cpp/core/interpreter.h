@@ -14,6 +14,8 @@
 #include "core/vm_types.h"
 
 namespace dexvm::runtime {
+// GC STW 请求标志（builtins_thread.cc 定义；解释器回边内联快路径读取）。
+extern std::atomic<bool> g_stw_requested;
 
 // 帧寄存器存储：绝大多数方法 ≤31 个 vreg（64 个 32-bit payload 槽），
 // 内联承接、不再每次调用 malloc/free（ART 用连续托管栈，这里做等价最小面）。
@@ -32,6 +34,11 @@ class FrameRegs {
     for (size_t i = 0; i < n; i++) data_[i] = v;
     size_ = n;
   }
+  // Verifier 保证局部 vreg 先写后读；方法入口只需准备容量与返回值槽。
+  void ResetUninitialized(size_t n) {
+    Ensure(n);
+    size_ = n;
+  }
 
   void resize(size_t n, uint32_t v) {
     Ensure(n);
@@ -44,6 +51,12 @@ class FrameRegs {
   const uint32_t& operator[](size_t i) const { return data_[i]; }
   uint32_t* data() { return data_; }
   const uint32_t* data() const { return data_; }
+  uint64_t& payload(size_t i) {
+    return reinterpret_cast<uint64_t*>(data_)[i];
+  }
+  const uint64_t& payload(size_t i) const {
+    return reinterpret_cast<const uint64_t*>(data_)[i];
+  }
 
  private:
   static constexpr size_t kInlineSlots = 64;
@@ -59,7 +72,7 @@ class FrameRegs {
     cap_ = n;
   }
 
-  alignas(uint32_t) unsigned char inline_storage_[kInlineSlots * sizeof(uint32_t)];
+  alignas(8) unsigned char inline_storage_[kInlineSlots * sizeof(uint32_t)];
   uint32_t* data_ = InlineData();
   size_t size_ = 0;
   size_t cap_ = kInlineSlots;

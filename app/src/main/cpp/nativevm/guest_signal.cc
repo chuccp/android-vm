@@ -9,7 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
-#include <set>
+#include <string_view>
 #include <vector>
 
 #include "nativevm/guest_address_space.h"
@@ -98,15 +98,16 @@ GuestSignalDispatcher::~GuestSignalDispatcher() {
 }
 
 bool GuestSignalDispatcher::IsSignalSymbol(const std::string& name) {
-  static const std::set<std::string> symbols = {
-      "signal",       "sigaction",    "sigprocmask", "pthread_sigmask",
-      "raise",        "kill",         "tgkill",      "pthread_kill",
-      "sigpending",   "sigsuspend",   "sigwait",     "sigwaitinfo",
-      "sigtimedwait", "sigaltstack",  "sigemptyset", "sigfillset",
-      "sigaddset",    "sigdelset",    "sigismember", "sigreturn",
-      "__restore_rt", "alarm",        "setitimer",   "getitimer",
+  static constexpr std::string_view symbols[] = {
+      "__restore_rt", "alarm",        "getitimer",   "kill",
+      "pthread_kill", "pthread_sigmask", "raise",    "setitimer",
+      "sigaction",    "sigaddset",    "sigaltstack", "sigdelset",
+      "sigemptyset",  "sigfillset",   "sigismember", "signal",
+      "sigpending",   "sigprocmask",  "sigreturn",   "sigsuspend",
+      "sigtimedwait", "sigwait",      "sigwaitinfo", "tgkill",
   };
-  return symbols.find(name) != symbols.end();
+  return std::binary_search(std::begin(symbols), std::end(symbols),
+                            std::string_view(name));
 }
 
 void GuestSignalDispatcher::SetPending(ThreadState& state,

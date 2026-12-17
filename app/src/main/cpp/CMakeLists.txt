@@ -118,6 +118,8 @@ add_library(dexvm_runtime STATIC
   core/framework_collections.cc
   core/framework_font.cc
   core/skia_path_worker.cc
+  core/sqlite_worker.cc
+  core/framework_sqlite.cc
   core/framework_fragment.cc
   core/framework_inflate.cc
   core/framework_resource_args.cc

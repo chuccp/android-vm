@@ -1429,21 +1429,35 @@ bool LookupResourceName(const std::string& apk_path, uint32_t res_id, std::strin
   return false;
 }
 
-bool LookupResourceStyle(const std::string& apk_path, uint32_t style_res_id, uint32_t* parent,
-                         std::vector<StyleItem>* items, std::string* error) {
-  if (items == nullptr) return false;
-  items->clear();
-  if (parent != nullptr) *parent = 0;
+const StyleLookup* LookupResourceStyleCached(const std::string& apk_path, uint32_t style_res_id,
+                                             std::string* error) {
   const ResTableData* table = GetResTable(apk_path, error);
-  if (table == nullptr) return false;
+  if (table == nullptr) return nullptr;
+  struct Key {
+    const ResTableData* table;
+    uint32_t res_id;
+    bool operator<(const Key& o) const {
+      return table < o.table || (table == o.table && res_id < o.res_id);
+    }
+  };
+  static std::mutex g_style_cache_mu;
+  static std::map<Key, std::unique_ptr<StyleLookup>> g_style_cache;
+  const Key key{table, style_res_id};
+  {
+    std::lock_guard<std::mutex> lock(g_style_cache_mu);
+    auto it = g_style_cache.find(key);
+    if (it != g_style_cache.end()) return it->second.get();
+  }
   const ResSimpleEntry* hit =
       FindResEntryFor(*table, style_res_id >> 24, (style_res_id >> 16) & 0xFF,
                       style_res_id & 0xFFFF);
   if (hit == nullptr || !hit->complex) {
     if (error != nullptr) *error = "style: not a style resource";
-    return false;
+    return nullptr;
   }
+  auto parsed = std::unique_ptr<StyleLookup>(new StyleLookup());
   uint32_t parent_id = hit->parent;
+  parsed->items.reserve(hit->style_items.size());
   for (const auto& item : hit->style_items) {
     StyleItem si;
     si.name = item.first;
@@ -1452,14 +1466,28 @@ bool LookupResourceStyle(const std::string& apk_path, uint32_t style_res_id, uin
     if (si.type == kTypeRefString && si.data < table->global_strings.size()) {
       si.string = table->global_strings[si.data];
     }
-    // android:parent 属性项（0x01010000）等价于 map entry 的 parent 字段
     if (si.name == 0x01010000 && parent_id == 0) parent_id = si.data;
-    items->push_back(std::move(si));
+    parsed->items.push_back(std::move(si));
   }
-  if (parent != nullptr) *parent = parent_id;
-  return true;
+  parsed->parent = parent_id;
+  const StyleLookup* raw = parsed.get();
+  std::lock_guard<std::mutex> lock(g_style_cache_mu);
+  auto& slot = g_style_cache[key];
+  if (!slot) slot = std::move(parsed);
+  return slot.get();
 }
 
+bool LookupResourceStyle(const std::string& apk_path, uint32_t style_res_id, uint32_t* parent,
+                         std::vector<StyleItem>* items, std::string* error) {
+  if (items == nullptr) return false;
+  items->clear();
+  if (parent != nullptr) *parent = 0;
+  const StyleLookup* cached = LookupResourceStyleCached(apk_path, style_res_id, error);
+  if (cached == nullptr) return false;
+  *items = cached->items;
+  if (parent != nullptr) *parent = cached->parent;
+  return true;
+}
 bool LookupResourceValue(const std::string& apk_path, uint32_t res_id, uint8_t* out_type,
                          uint32_t* out_data, std::string* out_string, std::string* error) {
   const ResTableData* table = GetResTable(apk_path, error);

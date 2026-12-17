@@ -1,6 +1,8 @@
 // External ABI dispatch: DispatchTimeRuntime.
 #include "nativevm/external_call.h"
 
+#include <cstring>
+
 namespace dexvm::nativevm {
 namespace {
 
@@ -226,8 +228,44 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
     }
     return finish(set_result(result));
   }
-  if (name == "setjmp") {
-    return finish(set_result(0));
+  if (name == "setjmp" || name == "_setjmp") {
+    const uint64_t buffer = cpu.ReadX(0);
+    uint64_t state[23] = {};
+    state[0] = 0x4445584A4D504231ULL;
+    for (int i = 0; i < 10; ++i) state[1 + i] = cpu.context().x[19 + i];
+    state[11] = cpu.context().x[29];
+    state[12] = cpu.context().x[30];
+    state[13] = cpu.context().sp;
+    state[14] = cpu.context().nzcv;
+    for (int i = 0; i < 8; ++i) {
+      std::memcpy(&state[15 + i], cpu.context().vector[8 + i], 8);
+    }
+    if (buffer != 0 && address_space_.Write(buffer, state, sizeof(state))) {
+      return finish(set_result(0));
+    }
+    if (error != nullptr) *error = "setjmp: invalid jmp_buf";
+    return finish(false);
+  }
+  if (name == "longjmp" || name == "_longjmp") {
+    const uint64_t buffer = cpu.ReadX(0);
+    const uint64_t value = cpu.ReadX(1) & 0xffffffffULL;
+    uint64_t state[23] = {};
+    if (buffer == 0 || !address_space_.Read(buffer, state, sizeof(state)) ||
+        state[0] != 0x4445584A4D504231ULL) {
+      if (error != nullptr) *error = "longjmp: invalid jmp_buf";
+    return finish(false);
+    }
+    for (int i = 0; i < 10; ++i) cpu.context().x[19 + i] = state[1 + i];
+    cpu.context().x[29] = state[11];
+    cpu.context().x[30] = state[12];
+    cpu.context().sp = state[13];
+    cpu.context().nzcv = static_cast<uint32_t>(state[14]);
+    for (int i = 0; i < 8; ++i) {
+      std::memcpy(cpu.context().vector[8 + i], &state[15 + i], 8);
+    }
+    // HandleExternal 返回后会把 pc 设为 x30（setjmp 保存的返回地址），
+    // 因此恢复 x30 即可回到 setjmp 调用点，并把 setjmp 的返回值置为 val。
+    return finish(set_result(value == 0 ? 1 : value));
   }
   if (name == "sysconf") {
     constexpr uint64_t kScProcessorsConf = 96;

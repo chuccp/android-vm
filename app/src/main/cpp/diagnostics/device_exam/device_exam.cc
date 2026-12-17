@@ -351,6 +351,8 @@ struct ExamDeviceContext {
   dexvm::runtime::VObject* package_name_str = nullptr;
   dexvm::runtime::VObject* external_storage = nullptr;  // java.io.File("/storage/emulated/0")
   std::string launch_activity;
+  std::mutex native_deps_mutex;
+  std::set<std::string> native_deps_checked;
 };
 
 // 会话上下文必须在所有 guest OS 线程可见（guest 主线程与 JNI 回调运行在
@@ -3582,13 +3584,29 @@ bool ExtractNativeDependencies(ExamDeviceContext* ctx, const std::string& path,
     return false;
   }
   if (!visiting->insert(path).second) return true;
-  std::ifstream input(path, std::ios::binary);
+  {
+    std::lock_guard<std::mutex> lock(ctx->native_deps_mutex);
+    if (ctx->native_deps_checked.find(path) != ctx->native_deps_checked.end()) {
+      return true;
+    }
+  }
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
   if (!input) {
     *error = "cannot read native dependency: " + path;
     return false;
   }
-  std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input),
-                             std::istreambuf_iterator<char>()};
+  const std::streamoff file_size = input.tellg();
+  if (file_size < 0) {
+    *error = "cannot size native dependency: " + path;
+    return false;
+  }
+  std::vector<uint8_t> bytes(static_cast<size_t>(file_size));
+  input.seekg(0, std::ios::beg);
+  if (!bytes.empty() &&
+      !input.read(reinterpret_cast<char*>(bytes.data()), file_size)) {
+    *error = "cannot read native dependency: " + path;
+    return false;
+  }
   std::vector<std::string> dependencies;
   if (!dexvm::nativevm::ElfImage::ReadDependencies(bytes, &dependencies, error)) {
     return false;
@@ -3613,6 +3631,10 @@ bool ExtractNativeDependencies(ExamDeviceContext* ctx, const std::string& path,
       if (!ctx->so_index.ExtractTo(*entry, target, error)) return false;
     }
     if (!ExtractNativeDependencies(ctx, target, visiting, error)) return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(ctx->native_deps_mutex);
+    ctx->native_deps_checked.insert(path);
   }
   return true;
 }

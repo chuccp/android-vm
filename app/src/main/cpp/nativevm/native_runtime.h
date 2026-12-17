@@ -36,6 +36,8 @@ struct NativeLoadResult {
 struct NativeCallResult {
   bool ok = false;
   uint64_t value = 0;
+  float float_value = 0.0f;
+  double double_value = 0.0;
   uint64_t steps = 0;
   uint64_t first_pc = 0;
   uint64_t last_pc = 0;
@@ -173,9 +175,13 @@ private:
   std::unique_ptr<GuestSyscallDispatcher> syscalls_;
   GuestThread *main_thread_ = nullptr;
   std::map<std::string, uint64_t, std::less<>> external_symbols_;
-  std::unordered_map<uint64_t, std::string> external_names_;
-  std::unordered_map<uint64_t, uint8_t> external_routes_;
-  std::mutex external_routes_mutex_;
+  struct ExternalNameEntry {
+    std::string name;
+    std::atomic<uint8_t> route{0};
+  };
+  std::unordered_map<uint64_t, ExternalNameEntry> external_names_;
+  std::vector<ExternalNameEntry*> external_fast_ = std::vector<ExternalNameEntry*>(0x40000, nullptr);
+  void SetExternalName(uint64_t token, const std::string& name);
   // Guest Java threads can invoke guest native methods concurrently. All
   // top-level calls currently share main_thread_'s A64 context and stack, so
   // serialize access until per-thread native contexts exist.

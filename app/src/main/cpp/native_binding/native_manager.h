@@ -191,6 +191,7 @@ bool NativeDiagBegin(runtime::VMethod* m);
 void NativeDiagEnd(bool entered);
 // 当前线程最内层 guest native 方法的描述符.name（无则空串；全量 native，不限加固）。
 std::string NativeDiagCurrentNative();
+const std::string& NativeCurrentGuestMethod();
 // 内存环形记录（不写 logcat，避免同步 I/O 拖慢 guest）；仅在失败点一次性转储。
 int NativeDiagDepth();
 void NativeDiagRecord(const std::string& entry);

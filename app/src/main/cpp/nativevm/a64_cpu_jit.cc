@@ -204,6 +204,10 @@ A64FaultKind JitFaultKindForSignal(int signal_number, uint32_t instruction) {
 
 void ForwardUnhandledJitFault(int signal_number, siginfo_t* info,
                               void* raw_context) {
+  if (signal_number == SIGILL) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                        "sig=ILL unhandled forwarding");
+  }
   for (size_t index = 0; index < kHostJitFaultSignals.size(); ++index) {
     if (kHostJitFaultSignals[index] != signal_number) continue;
     const struct sigaction& previous = previous_jit_fault_actions[index];
@@ -228,6 +232,12 @@ void ForwardUnhandledJitFault(int signal_number, siginfo_t* info,
 
 void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
   JitFaultScope* scope = current_jit_fault_scope;
+  if (signal_number == SIGILL) {
+    auto* c = static_cast<ucontext_t*>(raw_context);
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                        "sig=ILL scope=%p host_pc=0x%llx", (void*)scope,
+                        (unsigned long long)JitHostPc(c));
+  }
   if (scope == nullptr || scope->faulted != 0) {
     ForwardUnhandledJitFault(signal_number, info, raw_context);
     return;

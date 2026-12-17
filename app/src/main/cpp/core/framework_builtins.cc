@@ -11,6 +11,7 @@
 // misc.h）；锁内不调用会回调 VM/调度器的函数，需要时先取快照再解锁。
 
 #include "core/framework_builtins.h"
+#include "core/framework_api/sqlite.h"
 #include "core/view_diag.h"
 
 #if defined(__ANDROID__)
@@ -3498,6 +3499,17 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                        CtxGetDir);
     AddIntrinsicMethod(ctx, "getDatabasePath", {"Ljava/lang/String;"}, "Ljava/io/File;", pub,
                        CtxGetDatabasePath);
+    AddIntrinsicMethod(
+        ctx, "openOrCreateDatabase",
+        {"Ljava/lang/String;", "I",
+         "Landroid/database/sqlite/SQLiteDatabase$CursorFactory;"},
+        "Landroid/database/sqlite/SQLiteDatabase;", pub, CtxOpenOrCreateDatabase);
+    AddIntrinsicMethod(
+        ctx, "openOrCreateDatabase",
+        {"Ljava/lang/String;", "I",
+         "Landroid/database/sqlite/SQLiteDatabase$CursorFactory;",
+         "Landroid/database/DatabaseErrorHandler;"},
+        "Landroid/database/sqlite/SQLiteDatabase;", pub, CtxOpenOrCreateDatabase);
     AddIntrinsicMethod(ctx, "getDatabaseNames", {}, "[Ljava/lang/String;", pub,
                        CtxGetDatabaseNames);
     AddIntrinsicMethod(ctx, "deleteDatabase", {"Ljava/lang/String;"}, "Z", pub,
@@ -3735,6 +3747,7 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
 
   (void)RegisterApplicationBuiltins(linker, all, object, ctor, prot, pub, stat);
   RegisterContentResourcesBuiltins(linker, all, object, ctor, pub, stat);
+  RegisterSqliteBuiltins(linker, all, object, pub, stat);
   {
     VClass* vm_resources = MakeClass(
         linker, &all, "Landroid/content/res/VmResources;", object, 0,
@@ -4230,6 +4243,7 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
         });
   }
 
+  RegisterSqliteBuiltins(linker, all, object, pub, stat);
   for (VClass* klass : all) {
     klass->klass = class_class;
     linker->RegisterBuiltinClass(klass);

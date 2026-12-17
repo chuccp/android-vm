@@ -9,8 +9,7 @@ package java.lang;
 final class CharacterData0E extends CharacterData {
     static final CharacterData0E instance = new CharacterData0E();
 
-    private static final int[] CAT = parse(
-        "0e00000e00000000000e00010e00010000100e00020e001f0000000e00200e007f0000100e00800e00ff0000000e01000e01ef0000060e01f00effff000000");
+    private static final int[] CAT = decode_0();
 
     private static final int[] DIGITB = parse();
 
@@ -24,16 +23,13 @@ final class CharacterData0E extends CharacterData {
 
     private static final int[] JSTARTB = parse();
 
-    private static final int[] JPARTB = parse(
-        "0e00010e00010e00200e007f0e01000e01ef");
+    private static final int[] JPARTB = decode_1();
 
     private static final int[] USTARTB = parse();
 
-    private static final int[] UPARTB = parse(
-        "0e00010e00010e00200e007f0e01000e01ef");
+    private static final int[] UPARTB = decode_2();
 
-    private static final int[] IGNB = parse(
-        "0e00010e00010e00200e007f");
+    private static final int[] IGNB = decode_3();
 
     private static final int[] LOWERM = parse();
 
@@ -45,8 +41,7 @@ final class CharacterData0E extends CharacterData {
 
     private static final int[] NUMM = parse();
 
-    private static final int[] DIR = parse(
-        "0e00000e0000ffffffff0e00010e00010000090e00020e001fffffffff0e00200e007f0000090e00800e00ffffffffff0e01000e01ef0000080e01f00effffffffffff");
+    private static final int[] DIR = decode_4();
 
     private static final int[] MULTIU = parse();
 
@@ -85,6 +80,103 @@ final class CharacterData0E extends CharacterData {
         }
         return false;
     }
+
+    private static void fill_0_0(int[] a, int o) {
+        a[o + 0] = 917504;
+        a[o + 1] = 917504;
+        a[o + 2] = 0;
+        a[o + 3] = 917505;
+        a[o + 4] = 917505;
+        a[o + 5] = 16;
+        a[o + 6] = 917506;
+        a[o + 7] = 917535;
+        a[o + 8] = 0;
+        a[o + 9] = 917536;
+        a[o + 10] = 917631;
+        a[o + 11] = 16;
+        a[o + 12] = 917632;
+        a[o + 13] = 917759;
+        a[o + 14] = 0;
+        a[o + 15] = 917760;
+        a[o + 16] = 917999;
+        a[o + 17] = 6;
+        a[o + 18] = 918000;
+        a[o + 19] = 983039;
+        a[o + 20] = 0;
+    }
+    private static int[] decode_0() {
+        int[] a = new int[21];
+        fill_0_0(a, 0);
+        return a;
+    }
+    private static void fill_1_0(int[] a, int o) {
+        a[o + 0] = 917505;
+        a[o + 1] = 917505;
+        a[o + 2] = 917536;
+        a[o + 3] = 917631;
+        a[o + 4] = 917760;
+        a[o + 5] = 917999;
+    }
+    private static int[] decode_1() {
+        int[] a = new int[6];
+        fill_1_0(a, 0);
+        return a;
+    }
+    private static void fill_2_0(int[] a, int o) {
+        a[o + 0] = 917505;
+        a[o + 1] = 917505;
+        a[o + 2] = 917536;
+        a[o + 3] = 917631;
+        a[o + 4] = 917760;
+        a[o + 5] = 917999;
+    }
+    private static int[] decode_2() {
+        int[] a = new int[6];
+        fill_2_0(a, 0);
+        return a;
+    }
+    private static void fill_3_0(int[] a, int o) {
+        a[o + 0] = 917505;
+        a[o + 1] = 917505;
+        a[o + 2] = 917536;
+        a[o + 3] = 917631;
+    }
+    private static int[] decode_3() {
+        int[] a = new int[4];
+        fill_3_0(a, 0);
+        return a;
+    }
+    private static void fill_4_0(int[] a, int o) {
+        a[o + 0] = 917504;
+        a[o + 1] = 917504;
+        a[o + 2] = 16777215;
+        a[o + 3] = 16715264;
+        a[o + 4] = 69120;
+        a[o + 5] = 65536;
+        a[o + 6] = 593408;
+        a[o + 7] = 134656;
+        a[o + 8] = 2097151;
+        a[o + 9] = 16776974;
+        a[o + 10] = 8206;
+        a[o + 11] = 32512;
+        a[o + 12] = 2318;
+        a[o + 13] = 32782;
+        a[o + 14] = 65535;
+        a[o + 15] = 16777215;
+        a[o + 16] = 917760;
+        a[o + 17] = 917999;
+        a[o + 18] = 8;
+        a[o + 19] = 918000;
+        a[o + 20] = 983039;
+        a[o + 21] = 16777215;
+    }
+    private static int[] decode_4() {
+        int[] a = new int[22];
+        fill_4_0(a, 0);
+        return a;
+    }
+
+
 
     private static int[] parse(String... chunks) {
         int n = 0;

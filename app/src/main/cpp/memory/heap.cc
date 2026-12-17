@@ -104,6 +104,16 @@ void VisitGlobalStackRanges(StackRangeAddFn add, void* arg) {
   for (const auto& e : snapshot) e.first(e.second, add, arg);
 }
 
+void Heap::IndexRegionLocked(Region* region, uint8_t* base, size_t size) {
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(base);
+  const uintptr_t end = begin + size;
+  const uintptr_t first = begin >> 20;
+  const uintptr_t last = (end - 1) >> 20;
+  for (uintptr_t page = first; page <= last; ++page) {
+    region_buckets_[page & (kRegionBucketCount - 1)].store(region, std::memory_order_release);
+  }
+}
+
 bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_out) {
   if (base_out == nullptr) return false;
   *base_out = nullptr;
@@ -114,6 +124,13 @@ bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_o
   uint8_t* base = static_cast<uint8_t*>(
       ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (base == MAP_FAILED) return false;
+#if defined(MADV_HUGEPAGE)
+  // 大块匿名堆区优先映射透明大页（设备 THP=madvise），减少启动期
+  // 数十 MB 新堆页的逐 4KB 缺页/清零开销。
+  if (size >= 2 * 1024 * 1024) {
+    ::madvise(base, size, MADV_HUGEPAGE);
+  }
+#endif
   const size_t slots = (size / kAlign + 63) / 64;
   auto* starts = new (std::nothrow) std::atomic<uint64_t>[slots];
   if (starts == nullptr) {
@@ -128,6 +145,7 @@ bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_o
   r.size = size;
   r.used.store(initial_used, std::memory_order_relaxed);
   r.starts = starts;
+  IndexRegionLocked(&r, base, size);
   ++region_count_;
   *base_out = base;
   return true;
@@ -162,10 +180,90 @@ void Heap::ClearStartLocked(void* p) {
   }
 }
 
+
+namespace {
+inline size_t HashAllocationPtr(const void* p) {
+  uint64_t x = reinterpret_cast<uintptr_t>(p);
+  x >>= 4;
+  x *= 0x9E3779B97F4A7C15ull;
+  return static_cast<size_t>(x ^ (x >> 32));
+}
+inline size_t MinimumAllocationCapacity(size_t entries) {
+  size_t cap = 1024;
+  while (cap < entries * 2) cap <<= 1;
+  return cap;
+}
+}  // namespace
+
+Heap::AllocationEntry* Heap::FindAllocationLocked(const void* p) {
+  const size_t cap = alloc_table_.size();
+  if (cap == 0) return nullptr;
+  const size_t mask = cap - 1;
+  size_t i = HashAllocationPtr(p) & mask;
+  for (;;) {
+    AllocationEntry& e = alloc_table_[i];
+    if (e.key == p) return &e;
+    if (e.key == nullptr) return nullptr;
+    i = (i + 1) & mask;
+  }
+}
+
+const Heap::AllocationEntry* Heap::FindAllocationLocked(const void* p) const {
+  const size_t cap = alloc_table_.size();
+  if (cap == 0) return nullptr;
+  const size_t mask = cap - 1;
+  size_t i = HashAllocationPtr(p) & mask;
+  for (;;) {
+    const AllocationEntry& e = alloc_table_[i];
+    if (e.key == p) return &e;
+    if (e.key == nullptr) return nullptr;
+    i = (i + 1) & mask;
+  }
+}
+
+void Heap::RehashAllocationsLocked(size_t min_capacity) {
+  size_t cap = 1024;
+  while (cap < min_capacity) cap <<= 1;
+  std::vector<AllocationEntry> next(cap);
+  const size_t mask = cap - 1;
+  for (const AllocationEntry& e : alloc_table_) {
+    if (e.key == nullptr) continue;
+    size_t i = HashAllocationPtr(e.key) & mask;
+    while (next[i].key != nullptr) i = (i + 1) & mask;
+    next[i] = e;
+  }
+  alloc_table_.swap(next);
+}
+
+void Heap::InsertAllocationLocked(void* p, size_t size, uint32_t identity) {
+  if (alloc_table_.empty() || (alloc_count_ + 1) * 10 >= alloc_table_.size() * 7) {
+    RehashAllocationsLocked(alloc_table_.empty() ? 2048 : (alloc_count_ + 1) * 2);
+  }
+  const size_t mask = alloc_table_.size() - 1;
+  size_t i = HashAllocationPtr(p) & mask;
+  while (alloc_table_[i].key != nullptr && alloc_table_[i].key != p) {
+    i = (i + 1) & mask;
+  }
+  if (alloc_table_[i].key == nullptr) {
+    alloc_table_[i].key = p;
+    alloc_count_++;
+  }
+  alloc_table_[i].size = static_cast<uint32_t>(size);
+  // 对象身份按需分配：绝大多数启动对象不会调用 identityHashCode/UI 身份
+  // 投影，避免每次分配做一次全局原子 fetch_add。
+  alloc_table_[i].identity = identity;
+}
+
 Heap::Heap(size_t capacity)
     : id_(g_next_heap_id.fetch_add(1, std::memory_order_relaxed)), capacity_(capacity) {
   // 降低启动期大量分配触发的 unordered_map 反复 rehash；小容量测试堆按比例缩小。
-  allocations_.reserve(std::min<size_t>(65536, capacity_ / 128 + 256));
+  for (size_t i = 0; i < kRegionBucketCount; ++i) {
+    region_buckets_[i].store(nullptr, std::memory_order_relaxed);
+  }
+  // 按堆容量预估存活对象规模一次到位，避免启动期多次 rehash 清零/拷贝。
+  const size_t init_cap = std::max<size_t>(
+      1024, std::min<size_t>(1u << 20, capacity_ / 256));
+  RehashAllocationsLocked(init_cap);
   constexpr size_t kInitialRegionSize = 8 * 1024 * 1024;
   uint8_t* base = nullptr;
   if (CreateRegionLocked(kInitialRegionSize, 0, &base)) {
@@ -221,6 +319,17 @@ bool Heap::InAnyRegionLocked(const void* p, size_t size) const {
   return false;
 }
 
+namespace {
+// 调用方持堆独占锁：同一位图字的写者互斥，读侧为 relaxed 原子读，
+// 用普通 load/store 即可避免每次分配一条原子 RMW 指令。
+inline void SetStartBitLocked(std::atomic<uint64_t>* starts, size_t idx) {
+  uint64_t* word = reinterpret_cast<uint64_t*>(&starts[idx >> 6]);
+  const uint64_t next = __atomic_load_n(word, __ATOMIC_RELAXED) |
+                        (1ull << (idx & 63));
+  __atomic_store_n(word, next, __ATOMIC_RELAXED);
+}
+}  // namespace
+
 void* Heap::AllocRawLocked(size_t size) {
   // 1. 空闲链复用（精确尺寸键）
   auto fit = free_lists_.find(size);
@@ -246,13 +355,13 @@ void* Heap::AllocRawLocked(size_t size) {
               size, p, region_count_);
       continue;
     }
-    allocations_[p] = {size, NextObjectIdentity()};
+    InsertAllocationLocked(p, size);
     used_ += size;
     std::memset(p, 0, size);
     {
       const uintptr_t base = reinterpret_cast<uintptr_t>(owner->base);
       const size_t idx = (a - base) / kAlign;
-      owner->starts[idx >> 6].fetch_or(1ull << (idx & 63), std::memory_order_relaxed);
+      SetStartBitLocked(owner->starts, idx);
     }
     return p;
   }
@@ -267,12 +376,12 @@ void* Heap::AllocRawLocked(size_t size) {
       if (cur + size <= r.size) {
         void* p = r.base + cur;
         r.used.store(cur + size, std::memory_order_release);
-        allocations_[p] = {size, NextObjectIdentity()};
+        InsertAllocationLocked(p, size);
         used_ += size;
         std::memset(p, 0, size);
         // 已知 region：直接置位图 bit，避免 MarkStartLocked 再扫一遍 region。
         const size_t idx = cur / kAlign;
-        r.starts[idx >> 6].fetch_or(1ull << (idx & 63), std::memory_order_relaxed);
+        SetStartBitLocked(r.starts, idx);
         bump_hint_ = i;
         return p;
       }
@@ -284,9 +393,9 @@ void* Heap::AllocRawLocked(size_t size) {
   used_ += size;
   void* p = base;
   std::memset(p, 0, size);
-  allocations_[p] = {size, NextObjectIdentity()};
+  InsertAllocationLocked(p, size);
   Region& created = regions_[region_count_ - 1];
-  created.starts[0].fetch_or(1ull, std::memory_order_relaxed);
+  SetStartBitLocked(created.starts, 0);
   bump_hint_ = region_count_ - 1;
   published_region_count_.store(region_count_, std::memory_order_release);
   HeapLog("new region %p..%p used=%zu total=%zu", base, base + rs, size, used_);
@@ -294,12 +403,21 @@ void* Heap::AllocRawLocked(size_t size) {
 }
 
 bool Heap::IsHeapStartLocked(const void* p) const {
-  return allocations_.find(const_cast<void*>(p)) != allocations_.end();
+  return FindAllocationLocked(p) != nullptr;
 }
 
 uint32_t Heap::ObjectIdentityLocked(const void* p) const {
-  auto it = allocations_.find(const_cast<void*>(p));
-  return it != allocations_.end() ? it->second.identity : 0;
+  AllocationEntry* e = const_cast<Heap*>(this)->FindAllocationLocked(p);
+  if (e == nullptr) return 0;
+  uint32_t id = __atomic_load_n(&e->identity, __ATOMIC_RELAXED);
+  if (id != 0) return id;
+  const uint32_t next = NextObjectIdentity();
+  uint32_t expected = 0;
+  if (__atomic_compare_exchange_n(&e->identity, &expected, next, false,
+                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    return next;
+  }
+  return expected;
 }
 
 Heap::PtrShape Heap::ClassifyPtrLocked(const void* p, const void** owner,
@@ -308,7 +426,7 @@ Heap::PtrShape Heap::ClassifyPtrLocked(const void* p, const void** owner,
   if (owner_off != nullptr) *owner_off = 0;
   if (p == nullptr) return PtrShape::kNull;
   void* key = const_cast<void*>(p);
-  if (allocations_.find(key) != allocations_.end()) return PtrShape::kHeapStart;
+  if (FindAllocationLocked(key) != nullptr) return PtrShape::kHeapStart;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
   bool in_alloc_zone = false;
   for (size_t i = 0; i < region_count_; ++i) {
@@ -322,10 +440,11 @@ Heap::PtrShape Heap::ClassifyPtrLocked(const void* p, const void** owner,
   }
   if (!in_alloc_zone) return PtrShape::kOutside;
   // 存活对象内部？（含已回收块：不命中即残骸）
-  for (const auto& [op, info] : allocations_) {
-    uintptr_t ob = reinterpret_cast<uintptr_t>(op);
-    if (addr > ob && addr < ob + info.size) {
-      if (owner != nullptr) *owner = op;
+  for (const AllocationEntry& e : alloc_table_) {
+    if (e.key == nullptr) continue;
+    uintptr_t ob = reinterpret_cast<uintptr_t>(e.key);
+    if (addr > ob && addr < ob + e.size) {
+      if (owner != nullptr) *owner = e.key;
       if (owner_off != nullptr) *owner_off = static_cast<size_t>(addr - ob);
       return PtrShape::kHeapInterior;
     }
@@ -334,9 +453,8 @@ Heap::PtrShape Heap::ClassifyPtrLocked(const void* p, const void** owner,
 }
 
 void Heap::ForEachAllocatedLocked(void (*fn)(void* obj, void* arg), void* arg) const {
-  for (const auto& [p, info] : allocations_) {
-    (void)info;
-    fn(p, arg);
+  for (const AllocationEntry& e : alloc_table_) {
+    if (e.key != nullptr) fn(e.key, arg);
   }
 }
 
@@ -350,30 +468,41 @@ void Heap::NoteGcRunLocked(size_t freed_bytes) {
 }
 
 void Heap::SweepLocked(const std::vector<void*>& live) {
-  std::unordered_map<void*, AllocationInfo> next;
-  next.reserve(live.size() + pinned_.size());
+  std::vector<AllocationEntry> next(MinimumAllocationCapacity(live.size() + pinned_.size() + 1));
+  const size_t mask = next.size() - 1;
+  size_t next_count = 0;
   size_t used = 0;
-  for (void* p : live) {
-    auto it = allocations_.find(p);
-    if (it == allocations_.end()) continue;
-    next[p] = it->second;
-    used += it->second.size;
-  }
-  // 钉住根恒保留（传递闭包由 gc.cc 标记；这里兜底防测试驱动 Sweep 漏标）
-  for (void* p : pinned_) {
-    if (next.find(p) != next.end()) continue;
-    auto it = allocations_.find(p);
-    if (it == allocations_.end()) continue;
-    next[p] = it->second;
-    used += it->second.size;
-  }
-  for (const auto& [p, info] : allocations_) {
-    if (next.find(p) == next.end()) {
-      free_lists_[info.size].push_back(p);
-      ClearStartLocked(p);
+  auto insert_kept = [&](const AllocationEntry& e) {
+    size_t i = HashAllocationPtr(e.key) & mask;
+    while (next[i].key != nullptr) {
+      if (next[i].key == e.key) return;
+      i = (i + 1) & mask;
+    }
+    next[i] = e;
+    next_count++;
+    used += e.size;
+  };
+  auto keep = [&](void* p) {
+    const AllocationEntry* e = FindAllocationLocked(p);
+    if (e != nullptr) insert_kept(*e);
+  };
+  for (void* p : live) keep(p);
+  for (void* p : pinned_) keep(p);
+  for (const AllocationEntry& e : alloc_table_) {
+    if (e.key == nullptr) continue;
+    size_t i = HashAllocationPtr(e.key) & mask;
+    bool found = false;
+    while (next[i].key != nullptr) {
+      if (next[i].key == e.key) { found = true; break; }
+      i = (i + 1) & mask;
+    }
+    if (!found) {
+      free_lists_[e.size].push_back(e.key);
+      ClearStartLocked(e.key);
     }
   }
-  allocations_.swap(next);
+  alloc_table_.swap(next);
+  alloc_count_ = next_count;
   used_ = used;
 }
 
@@ -441,7 +570,7 @@ size_t Heap::bytes_allocated() const {
 size_t Heap::live_count() const {
   AssertNoGcLock("live_count");
   runtime_lib::VmSharedLock lock(mu_);
-  return allocations_.size();
+  return alloc_count_;
 }
 
 void* Heap::Alloc(size_t size) {
@@ -491,38 +620,6 @@ void* Heap::Alloc(size_t size) {
     if (used_ >= before) break;  // 无回收增益（生产率条件）：再试无意义
   }
   return p;
-}
-
-bool Heap::IsHeapStart(const void* p) const {
-  if (p == nullptr) return false;
-  AssertNoGcLock("IsHeapStart");
-  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-  if ((addr & (kAlign - 1)) != 0) return false;
-  const size_t count = published_region_count_.load(std::memory_order_acquire);
-  // 先查最近发布的 4 个 region（分配局部性所在；region 元数据发布后只读，
-  // acquire 计数建立 happens-before）。直接读成员表，不经过 thread_local——
-  // libdexvm 被 dlopen 时动态 TLS resolver 在每次 CheckRef 热路径上都很贵。
-  const size_t recent_begin = count > 4 ? count - 4 : 0;
-  for (size_t i = count; i > recent_begin;) {
-    const Region& r = regions_[--i];
-    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
-    if (addr < base || addr >= base + r.size) continue;
-    if (r.starts == nullptr) return false;
-    const size_t idx = (addr - base) / kAlign;
-    const uint64_t word = r.starts[idx >> 6].load(std::memory_order_relaxed);
-    return (word & (1ull << (idx & 63))) != 0;
-  }
-  // 未命中最近 region：回退全表线性扫描（旧对象/老 region 场景）。
-  for (size_t i = recent_begin; i > 0;) {
-    const Region& r = regions_[--i];
-    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
-    if (addr < base || addr >= base + r.size) continue;
-    if (r.starts == nullptr) return false;
-    const size_t idx = (addr - base) / kAlign;
-    const uint64_t word = r.starts[idx >> 6].load(std::memory_order_relaxed);
-    return (word & (1ull << (idx & 63))) != 0;
-  }
-  return false;
 }
 
 uint32_t Heap::ObjectIdentity(const void* p) const {

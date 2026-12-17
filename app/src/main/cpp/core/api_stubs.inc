@@ -1747,6 +1747,7 @@ DEXVM_STUB("Landroid/net/ConnectivityManager;", "reserveNetwork", "Landroid/net/
 DEXVM_STUB("Landroid/net/ConnectivityManager;", "setNetworkPreference", "I", "V", false)
 DEXVM_STUB("Landroid/net/ConnectivityManager;", "setProcessDefaultNetwork", "Landroid/net/Network;", "Z", true)
 DEXVM_STUB("Landroid/net/ConnectivityManager;", "unregisterNetworkCallback", "Landroid/app/PendingIntent;", "V", false)
+DEXVM_STUB("Landroid/net/ConnectivityManager;", "unregisterNetworkCallback", "Landroid/net/ConnectivityManager$NetworkCallback;", "V", false)
 DEXVM_STUB("Landroid/net/ConnectivityManager$NetworkCallback;", "ConnectivityManager$NetworkCallback", "", "V", false)
 DEXVM_STUB("Landroid/net/ConnectivityManager$NetworkCallback;", "ConnectivityManager$NetworkCallback", "I", "V", false)
 DEXVM_STUB("Landroid/net/ConnectivityManager$NetworkCallback;", "onBlockedStatusChanged", "Landroid/net/Network;|Z", "V", false)

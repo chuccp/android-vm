@@ -41,11 +41,41 @@ bool SameSignature(const VMethod& a, const VMethod& b) {
   return a.name == b.name && a.return_type == b.return_type && a.param_types == b.param_types;
 }
 
+// JVMS 5.4.5 / ART method-override rules: a package-private method may only
+// be overridden by a method in the same runtime package. Without this check,
+// an unrelated public method with the same signature (e.g. an app helper
+// class declaring its own setRecyclerView(RecyclerView) while the AndroidX
+// base method is package-private) is wrongly selected by virtual dispatch.
+bool CanOverride(const VMethod& base, const VClass* candidate_class) {
+  // Synthetic lookup probes (e.g. lifecycle/reflection helpers) have no
+  // declaring class; keep their name+signature-only semantics.
+  if (base.declaring == nullptr) return true;
+  if ((base.access_flags & 0x2) != 0) return false;  // private
+  if ((base.access_flags & 0x1) != 0 || (base.access_flags & 0x4) != 0) {
+    return true;  // public / protected
+  }
+  const std::string& base_desc =
+      base.declaring != nullptr ? base.declaring->descriptor : std::string();
+  const std::string& cand_desc =
+      candidate_class != nullptr ? candidate_class->descriptor : std::string();
+  const size_t base_slash = base_desc.rfind('/');
+  const size_t cand_slash = cand_desc.rfind('/');
+  const std::string base_pkg =
+      base_slash == std::string::npos ? std::string() : base_desc.substr(0, base_slash);
+  const std::string cand_pkg =
+      cand_slash == std::string::npos ? std::string() : cand_desc.substr(0, cand_slash);
+  return base_pkg == cand_pkg;
+}
+
 VMethod* FindImplInClass(VClass* klass, const VMethod& target) {
-  for (auto& m : klass->virtual_methods)
-    if (SameSignature(m, target)) return &m;
+  for (auto& m : klass->virtual_methods) {
+    if (SameSignature(m, target) && CanOverride(target, klass)) return &m;
+  }
   for (auto& m : klass->direct_methods) {
-    if (!m.IsStatic() && SameSignature(m, target)) return &m;
+    if (!m.IsStatic() && (m.access_flags & 0x2) == 0 && SameSignature(m, target) &&
+        CanOverride(target, klass)) {
+      return &m;
+    }
   }
   return nullptr;
 }

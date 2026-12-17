@@ -96,50 +96,61 @@ public class ZipFile implements Closeable {
                     centralOffset >= 0xffffffffL) {
                 throw new ZipException("ZIP64 archives are not supported");
             }
+            if (centralSize > Integer.MAX_VALUE - 8) {
+                throw new ZipException("central directory too large");
+            }
+            byte[] directory = new byte[(int) centralSize];
             input.seek(centralOffset);
+            input.readFully(directory);
+            records = new Record[count];
+            int cursor = 0;
             for (int index = 0; index < count; index++) {
-                byte[] fixed = new byte[46];
-                input.readFully(fixed);
-                if (readInt(fixed, 0) != CENTRAL_SIGNATURE) {
+                if (cursor + 46 > directory.length ||
+                        readInt(directory, cursor) != CENTRAL_SIGNATURE) {
                     throw new ZipException("invalid central directory");
                 }
-                int nameLength = readShort(fixed, 28);
-                int extraLength = readShort(fixed, 30);
-                int entryCommentLength = readShort(fixed, 32);
-                byte[] nameBytes = new byte[nameLength];
-                input.readFully(nameBytes);
-                byte[] extra = new byte[extraLength];
-                input.readFully(extra);
-                if (entryCommentLength > 0) {
-                    input.readFully(new byte[entryCommentLength]);
+                int fixed = cursor;
+                int nameLength = readShort(directory, fixed + 28);
+                int extraLength = readShort(directory, fixed + 30);
+                int entryCommentLength = readShort(directory, fixed + 32);
+                cursor += 46;
+                if (cursor + nameLength + extraLength + entryCommentLength > directory.length) {
+                    throw new ZipException("truncated central directory");
                 }
+                byte[] nameBytes = new byte[nameLength];
+                System.arraycopy(directory, cursor, nameBytes, 0, nameLength);
+                cursor += nameLength;
+                byte[] extra = null;
+                if (extraLength > 0) {
+                    extra = new byte[extraLength];
+                    System.arraycopy(directory, cursor, extra, 0, extraLength);
+                }
+                cursor += extraLength + entryCommentLength;
 
                 ZipEntry entry = new ZipEntry(new String(nameBytes));
-                entry.method = readShort(fixed, 10);
-                entry.flag = readShort(fixed, 8);
-                entry.crc = readUnsignedInt(fixed, 16);
-                entry.compressedSize = readUnsignedInt(fixed, 20);
-                entry.size = readUnsignedInt(fixed, 24);
+                entry.method = readShort(directory, fixed + 10);
+                entry.flag = readShort(directory, fixed + 8);
+                entry.crc = readUnsignedInt(directory, fixed + 16);
+                entry.compressedSize = readUnsignedInt(directory, fixed + 20);
+                entry.size = readUnsignedInt(directory, fixed + 24);
                 entry.extra = extra;
                 Record record = new Record();
                 record.entry = entry;
-                record.localOffset = readUnsignedInt(fixed, 42);
-                append(record);
+                record.localOffset = readUnsignedInt(directory, fixed + 42);
+                records[index] = record;
+                recordCount = index + 1;
             }
         } finally {
             input.close();
         }
     }
 
-    private void append(Record record) {
-        if (recordCount == records.length) {
-            Record[] grown = new Record[records.length * 2];
-            for (int index = 0; index < records.length; index++) {
-                grown[index] = records[index];
-            }
-            records = grown;
+    private Record findRecord(String entryName) {
+        for (int index = 0; index < recordCount; index++) {
+            Record record = records[index];
+            if (record.entry.getName().equals(entryName)) return record;
         }
-        records[recordCount++] = record;
+        return null;
     }
 
     public String getName() {
@@ -156,11 +167,8 @@ public class ZipFile implements Closeable {
 
     public ZipEntry getEntry(String entryName) {
         if (entryName == null) throw new NullPointerException("name");
-        for (int index = 0; index < recordCount; index++) {
-            ZipEntry entry = records[index].entry;
-            if (entry.getName().equals(entryName)) return entry;
-        }
-        return null;
+        Record record = findRecord(entryName);
+        return record == null ? null : record.entry;
     }
 
     public Enumeration<? extends ZipEntry> entries() {
@@ -185,12 +193,8 @@ public class ZipFile implements Closeable {
             throws IOException {
         ensureOpen();
         if (entry == null) throw new NullPointerException("entry");
-        for (int index = 0; index < recordCount; index++) {
-            Record record = records[index];
-            if (record.entry.getName().equals(entry.getName())) {
-                return new EntryStream(record);
-            }
-        }
+        Record record = findRecord(entry.getName());
+        if (record != null) return new EntryStream(record);
         throw new ZipException("entry not found: " + entry.getName());
     }
 

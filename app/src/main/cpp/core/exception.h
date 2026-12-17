@@ -8,6 +8,9 @@
 
 namespace dexvm::runtime {
 
+void EnableThrowProbeAll();
+bool ThrowProbeAllEnabled();
+
 // ---- 常用异常辅助（抛出即挂 VMState::pending_exception）----
 void ThrowNullPointerException(VMState& state, std::string_view msg);
 void ThrowIllegalArgumentException(VMState& state, std::string_view msg);

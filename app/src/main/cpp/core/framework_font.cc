@@ -107,10 +107,150 @@ bool WriteFontFile(const std::string& name, const std::vector<uint8_t>& bytes,
 void SetHostJavaVM(void* vm) { g_host_vm = vm; }
 void* HostJavaVM() { return g_host_vm; }
 
+namespace {
+
+// 进程内文本度量 / 字体度量缓存：字体、字号与文本确定对应唯一结果，且
+// 每次未命中都要同步跨线程到宿主字体 worker（JNI + Minikin 排版）。
+// 缓存只记录纯函数结果，不改变任何 Android 语义。
+struct MeasureCacheEntry {
+  int64_t base = 0;
+  float size = 0.0f;
+  std::u16string text;
+  float width = 0.0f;
+};
+
+struct MetricsCacheEntry {
+  int64_t base = 0;
+  float size = 0.0f;
+  int32_t metrics[5] = {0, 0, 0, 0, 0};
+};
+
+constexpr size_t kMeasureCacheMaxEntries = 2048;
+constexpr size_t kMeasureCacheMaxChars = 256 * 1024;
+constexpr size_t kMetricsCacheMaxEntries = 256;
+
+std::mutex g_font_cache_mu;
+std::unordered_map<uint64_t, std::vector<MeasureCacheEntry>> g_measure_cache;
+size_t g_measure_cache_entries = 0;
+size_t g_measure_cache_chars = 0;
+std::vector<MetricsCacheEntry> g_metrics_cache;
+
+uint64_t FontCacheMix(uint64_t h, uint64_t v) {
+  h ^= v;
+  h *= 0x9E3779B97F4A7C15ull;
+  return h ^ (h >> 32);
+}
+
+uint64_t MeasureCacheKey(int64_t base, float size, const std::u16string& text) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &size, sizeof(bits));
+  uint64_t h = FontCacheMix(0xCBF29CE484222325ull, static_cast<uint64_t>(base));
+  h = FontCacheMix(h, static_cast<uint64_t>(bits));
+  h = FontCacheMix(h, static_cast<uint64_t>(text.size()));
+  const uint8_t* data = reinterpret_cast<const uint8_t*>(text.data());
+  const size_t bytes = text.size() * sizeof(char16_t);
+  for (size_t i = 0; i + 8 <= bytes; i += 8) {
+    uint64_t chunk = 0;
+    std::memcpy(&chunk, data + i, 8);
+    h = FontCacheMix(h, chunk);
+  }
+  for (size_t i = (bytes & ~size_t(7)); i < bytes; i++) h = FontCacheMix(h, data[i]);
+  return h;
+}
+
+bool LookupMeasureCache(int64_t base, float size, const std::u16string& text, float* width) {
+  const uint64_t key = MeasureCacheKey(base, size, text);
+  std::lock_guard<std::mutex> lk(g_font_cache_mu);
+  auto it = g_measure_cache.find(key);
+  if (it == g_measure_cache.end()) return false;
+  for (const auto& e : it->second) {
+    if (e.base == base && e.size == size && e.text.size() == text.size() &&
+        (text.empty() || std::memcmp(e.text.data(), text.data(), text.size() * sizeof(char16_t)) == 0)) {
+      *width = e.width;
+      return true;
+    }
+  }
+  return false;
+}
+
+void InsertMeasureCache(int64_t base, float size, const std::u16string& text, float width) {
+  if (width < 0.0f) return;
+  if (g_measure_cache_entries + 1 > kMeasureCacheMaxEntries ||
+      g_measure_cache_chars + text.size() > kMeasureCacheMaxChars) {
+    return;
+  }
+  const uint64_t key = MeasureCacheKey(base, size, text);
+  std::lock_guard<std::mutex> lk(g_font_cache_mu);
+  if (g_measure_cache_entries + 1 > kMeasureCacheMaxEntries ||
+      g_measure_cache_chars + text.size() > kMeasureCacheMaxChars) {
+    return;
+  }
+  auto& bucket = g_measure_cache[key];
+  for (const auto& e : bucket) {
+    if (e.base == base && e.size == size && e.text == text) {
+      return;
+    }
+  }
+  MeasureCacheEntry e;
+  e.base = base;
+  e.size = size;
+  e.text = text;
+  e.width = width;
+  bucket.push_back(std::move(e));
+  g_measure_cache_entries++;
+  g_measure_cache_chars += text.size();
+}
+
+bool LookupMetricsCache(int64_t base, float size, int32_t out[5]) {
+  std::lock_guard<std::mutex> lk(g_font_cache_mu);
+  for (const auto& e : g_metrics_cache) {
+    if (e.base == base && e.size == size) {
+      for (int i = 0; i < 5; i++) out[i] = e.metrics[i];
+      return true;
+    }
+  }
+  return false;
+}
+
+void InsertMetricsCache(int64_t base, float size, const int32_t metrics[5]) {
+  std::lock_guard<std::mutex> lk(g_font_cache_mu);
+  for (const auto& e : g_metrics_cache) {
+    if (e.base == base && e.size == size) return;
+  }
+  if (g_metrics_cache.size() >= kMetricsCacheMaxEntries) return;
+  MetricsCacheEntry e;
+  e.base = base;
+  e.size = size;
+  for (int i = 0; i < 5; i++) e.metrics[i] = metrics[i];
+  g_metrics_cache.push_back(e);
+}
+
+}  // namespace
+
 bool RequestHostFont(int op, int style, float size, int64_t base, const std::string& str,
                      const std::u16string& text, int64_t* out_handle, float* out_width,
                      int32_t out_metrics[5], bool* out_metrics_ok, int timeout_ms) {
   if (HostJavaVM() == nullptr) return false;  // 桌面单测/无宿主：回落网格
+  if (op == kFontOpMeasureText) {
+    if (text.empty()) {
+      if (out_width != nullptr) *out_width = 0.0f;
+      return true;
+    }
+    float cached_width = -1.0f;
+    if (LookupMeasureCache(base, size, text, &cached_width)) {
+      if (out_width != nullptr) *out_width = cached_width;
+      return true;
+    }
+  } else if (op == kFontOpFontMetrics) {
+    int32_t cached_metrics[5] = {0, 0, 0, 0, 0};
+    if (LookupMetricsCache(base, size, cached_metrics)) {
+      if (out_metrics != nullptr && out_metrics_ok != nullptr) {
+        *out_metrics_ok = true;
+        for (int i = 0; i < 5; i++) out_metrics[i] = cached_metrics[i];
+      }
+      return true;
+    }
+  }
 #if defined(__ANDROID__)
   static std::atomic<int> req_logs{0};
   if (req_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
@@ -142,6 +282,11 @@ bool RequestHostFont(int op, int style, float size, int64_t base, const std::str
   if (out_metrics != nullptr && out_metrics_ok != nullptr) {
     *out_metrics_ok = req->metrics_ok;
     for (int i = 0; i < 5; i++) out_metrics[i] = req->metrics[i];
+  }
+  if (op == kFontOpMeasureText && req->width >= 0.0f) {
+    InsertMeasureCache(base, size, text, req->width);
+  } else if (op == kFontOpFontMetrics && req->metrics_ok) {
+    InsertMetricsCache(base, size, req->metrics);
   }
   return true;
 }

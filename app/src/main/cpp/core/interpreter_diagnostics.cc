@@ -13,7 +13,6 @@ namespace dexvm::runtime {
 namespace {
 
 std::vector<std::string> g_guest_trace_patterns;
-std::atomic<bool> g_guest_trace_on{false};
 // 多 Carrier 下 guest 代码跑在任意 Carrier 线程：取消标志与当前会话 VMState
 // 必须进程级可见（同一进程同一时刻只有一个活跃 VM 会话），否则宿主的停止
 // 请求只能被发起线程上的 guest 观察到。
@@ -22,9 +21,7 @@ std::atomic<VMState *> g_current_vm_state{nullptr};
 
 } // namespace
 
-bool GuestTraceEnabled() {
-  return g_guest_trace_on.load(std::memory_order_relaxed);
-}
+std::atomic<bool> g_guest_trace_on{false};
 
 bool GuestTraceMatches(const std::string &descriptor) {
   for (const auto &pattern : g_guest_trace_patterns) {

@@ -75,13 +75,10 @@ bool CanonicalizeHostPath(const std::string &path, bool follow_final,
 std::string GuestSyscallDispatcher::ReadString(uint64_t address,
                                                uint64_t limit) const {
   std::string value;
-  while (value.size() < limit) {
-    uint8_t byte = 0;
-    if (!address_space_.ReadU8(address + value.size(), &byte))
-      return {};
-    if (byte == 0)
-      break;
-    value.push_back(static_cast<char>(byte));
+  auto result = address_space_.ReadCString(
+      static_cast<uintptr_t>(address), static_cast<size_t>(limit), &value);
+  if (result != GuestAddressSpace::CStringReadResult::kOk) {
+    return {};
   }
   return value;
 }

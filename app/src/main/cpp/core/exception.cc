@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <atomic>
 #include <mutex>
 #include <unordered_set>
 
@@ -29,6 +30,11 @@
 #endif
 
 namespace dexvm::runtime {
+
+std::atomic<bool> g_throw_probe_all{false};
+
+void EnableThrowProbeAll() { g_throw_probe_all.store(true); }
+bool ThrowProbeAllEnabled() { return g_throw_probe_all.load(); }
 
 namespace {
 
@@ -146,7 +152,7 @@ bool ShouldProbeThrow(std::string_view desc) {
 }
 
 void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
-#if DEXVM_THROW_DIAG && defined(__ANDROID__)
+#if defined(__ANDROID__)
   // 抛点指令坐标（method + dex_pc + opcode）：区分 guest athrow 与 VM 指令路径。
   // 按当前任务取 innermost 帧（intrinsic 内抛异常时无新 guest 帧，top 即调用方
   // invoke 指令；跨任务帧不得参与归因）。
@@ -160,7 +166,7 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
   }
   if (top == nullptr && !state.frame_stack.empty()) top = state.frame_stack.back();
   const VMethod* top_m = top != nullptr ? top->method : nullptr;
-  if (!ShouldProbeThrow(desc)) return;
+  if (!g_throw_probe_all.load() && !ShouldProbeThrow(desc)) return;
   static std::mutex seen_mutex;
   static std::unordered_set<std::string> seen;
   // 多线程启动期并发抛异常：诊断去重表必须加锁（原无锁 insert 可能破坏桶链）。
@@ -179,7 +185,8 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
                         top_m->name.c_str(), top->dex_pc, op);
   }
   const auto& backtrace = state.last_throw_backtrace.get();
-  for (size_t i = 0; i < backtrace.size() && i < 12; i++) {
+  const size_t bt_limit = g_throw_probe_all.load() ? 6 : 12;
+  for (size_t i = 0; i < backtrace.size() && i < bt_limit; i++) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmThrow", "  at %s",
                         backtrace[i].c_str());
   }

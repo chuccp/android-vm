@@ -495,6 +495,7 @@ void InstallResourceSeam() {
       &apk::LookupResourceStringArray,
       &apk::LookupResourceValue,
       &apk::LookupResourceStyle,
+      &apk::LookupResourceStyleCached,
       &apk::LookupResourceName,
       &apk::ReadAssetFile,
   });

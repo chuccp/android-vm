@@ -3,112 +3,61 @@ package java.util;
 import java.io.Serializable;
 
 public class HashSet<E> implements Set<E>, Cloneable, Serializable {
-    private Object[] elements = new Object[8];
-    private int size;
+    private static final Object PRESENT = new Object();
+    private final HashMap<E, Object> map;
 
     public HashSet() {
+        map = new HashMap<E, Object>();
     }
 
     public HashSet(int capacity) {
-        if (capacity < 0) throw new IllegalArgumentException();
-        elements = new Object[capacity == 0 ? 1 : capacity];
+        map = new HashMap<E, Object>(capacity);
     }
 
     public HashSet(int capacity, float loadFactor) {
-        if (capacity < 0 || loadFactor <= 0) throw new IllegalArgumentException();
-        elements = new Object[capacity == 0 ? 1 : capacity];
+        map = new HashMap<E, Object>(capacity, loadFactor);
     }
 
     public HashSet(Collection<? extends E> source) {
-        this();
-        for (E value : source) add(value);
+        map = new HashMap<E, Object>(Math.max(16, source.size() * 2));
+        for (E value : source) map.put(value, PRESENT);
     }
 
-    private static boolean equal(Object left, Object right) {
-        return left == right || (left != null && left.equals(right));
-    }
-
-    private int indexOf(Object value) {
-        for (int index = 0; index < size; index++) {
-            if (equal(elements[index], value)) return index;
-        }
-        return -1;
-    }
-
-    private void grow() {
-        if (size != elements.length) return;
-        Object[] expanded = new Object[elements.length * 2];
-        System.arraycopy(elements, 0, expanded, 0, size);
-        elements = expanded;
+    HashSet(int initialCapacity, float loadFactor, boolean dummy) {
+        this(initialCapacity, loadFactor);
     }
 
     @Override
     public int size() {
-        return size;
+        return map.size();
     }
 
     @Override
     public boolean isEmpty() {
-        return size == 0;
+        return map.isEmpty();
     }
 
     @Override
     public boolean contains(Object value) {
-        return indexOf(value) >= 0;
+        return map.containsKey(value);
     }
 
     @Override
     public Iterator<E> iterator() {
-        return new Iterator<E>() {
-            private int cursor;
-            private int lastReturned = -1;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < size;
-            }
-
-            @Override
-            @SuppressWarnings("unchecked")
-            public E next() {
-                if (cursor >= size) throw new NoSuchElementException();
-                lastReturned = cursor;
-                return (E) elements[cursor++];
-            }
-
-            @Override
-            public void remove() {
-                if (lastReturned < 0) {
-                    throw new IllegalStateException();
-                }
-                int moved = size - lastReturned - 1;
-                if (moved > 0) {
-                    System.arraycopy(
-                            elements,
-                            lastReturned + 1,
-                            elements,
-                            lastReturned,
-                            moved);
-                }
-                elements[--size] = null;
-                cursor = lastReturned;
-                lastReturned = -1;
-            }
-        };
+        return map.keySet().iterator();
     }
 
     @Override
     public Spliterator<E> spliterator() {
         return new Spliterator<E>() {
-            private int cursor;
+            private final Iterator<E> iterator = map.keySet().iterator();
+            private long remaining = map.size();
 
             @Override
-            public boolean tryAdvance(
-                    java.util.function.Consumer<? super E> action) {
-                if (cursor >= size) return false;
-                @SuppressWarnings("unchecked")
-                E value = (E) elements[cursor++];
-                action.accept(value);
+            public boolean tryAdvance(java.util.function.Consumer<? super E> action) {
+                if (!iterator.hasNext()) return false;
+                action.accept(iterator.next());
+                remaining--;
                 return true;
             }
 
@@ -119,7 +68,7 @@ public class HashSet<E> implements Set<E>, Cloneable, Serializable {
 
             @Override
             public long estimateSize() {
-                return size - cursor;
+                return remaining;
             }
 
             @Override
@@ -131,39 +80,31 @@ public class HashSet<E> implements Set<E>, Cloneable, Serializable {
 
     @Override
     public Object[] toArray() {
-        Object[] result = new Object[size];
-        System.arraycopy(elements, 0, result, 0, size);
+        Object[] result = new Object[map.size()];
+        int index = 0;
+        for (E value : map.keySet()) result[index++] = value;
         return result;
     }
 
     @Override
     @SuppressWarnings("unchecked")
     public <T> T[] toArray(T[] target) {
-        Object[] result =
-                target.length >= size ? target : new Object[size];
-        System.arraycopy(elements, 0, result, 0, size);
+        int size = map.size();
+        Object[] result = target.length >= size ? target : new Object[size];
+        int index = 0;
+        for (E value : map.keySet()) result[index++] = value;
         if (result.length > size) result[size] = null;
         return (T[]) result;
     }
 
     @Override
     public boolean add(E value) {
-        if (contains(value)) return false;
-        grow();
-        elements[size++] = value;
-        return true;
+        return map.put(value, PRESENT) == null;
     }
 
     @Override
     public boolean remove(Object value) {
-        int index = indexOf(value);
-        if (index < 0) return false;
-        int moved = size - index - 1;
-        if (moved > 0) {
-            System.arraycopy(elements, index + 1, elements, index, moved);
-        }
-        elements[--size] = null;
-        return true;
+        return map.remove(value) != null;
     }
 
     @Override
@@ -191,9 +132,10 @@ public class HashSet<E> implements Set<E>, Cloneable, Serializable {
     @Override
     public boolean retainAll(Collection<?> values) {
         boolean changed = false;
-        for (int index = size - 1; index >= 0; index--) {
-            if (!values.contains(elements[index])) {
-                remove(elements[index]);
+        Iterator<E> iterator = iterator();
+        while (iterator.hasNext()) {
+            if (!values.contains(iterator.next())) {
+                iterator.remove();
                 changed = true;
             }
         }
@@ -202,13 +144,6 @@ public class HashSet<E> implements Set<E>, Cloneable, Serializable {
 
     @Override
     public void clear() {
-        for (int index = 0; index < size; index++) elements[index] = null;
-        size = 0;
+        map.clear();
     }
-
-    // ---- overlay：HashSet(int,float,boolean) 构造（OpenJDK 11 形状）----
-    HashSet(int initialCapacity, float loadFactor, boolean dummy) {
-        this(initialCapacity);
-    }
-
 }

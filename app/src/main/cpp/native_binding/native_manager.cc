@@ -45,6 +45,45 @@
 #define DEXVM_ALLOW_HOST_ABI_GUEST 0
 #endif
 
+
+namespace dexvm::jni {
+namespace {
+thread_local std::string g_secneo_ring[32];
+thread_local size_t g_secneo_ring_i = 0;
+std::string ObjDescForDiag(runtime::ObjHeader* o) {
+  if (o == nullptr) return "null";
+  if (o->klass == nullptr) return "?";
+  return o->klass->descriptor;
+}
+std::string VStrForDiag(runtime::ObjHeader* o, int maxn = 160) {
+  if (o == nullptr) return "null";
+  if (o->klass == nullptr || o->klass->descriptor != "Ljava/lang/String;") {
+    return "cls=" + ObjDescForDiag(o);
+  }
+  runtime::VString* vs = reinterpret_cast<runtime::VString*>(o);
+  std::string out;
+  out.push_back('"');
+  for (int32_t i = 0; i < vs->length && i < maxn; ++i) {
+    char16_t ch = vs->chars()[i];
+    if (ch >= 32 && ch < 127) out.push_back(static_cast<char>(ch));
+    else if (ch == '\n') out += "\\n";
+    else out.push_back('?');
+  }
+  out.push_back('"');
+  if (vs->length > maxn) out += "...";
+  return out;
+}
+}  // namespace
+std::string DumpSecneoRing() {
+  std::string out;
+  for (int i = 0; i < 32; ++i) {
+    const std::string& e = g_secneo_ring[(g_secneo_ring_i + 32 - 1 - i) % 32];
+    if (e.empty()) break;
+    out += "  secneo_prev[" + std::to_string(i) + "] " + e + "\n";
+  }
+  return out;
+}
+}  // namespace dexvm::jni
 namespace dexvm::jni {
 
 NativeManager::~NativeManager() = default;
@@ -925,13 +964,23 @@ bool NativeManager::LoadGuestNativeLibrary(
     }
   }
 
-  std::ifstream input(library_path, std::ios::binary);
+  std::ifstream input(library_path, std::ios::binary | std::ios::ate);
   if (!input) {
     *error_msg = "nativevm: cannot read " + library_path;
     return false;
   }
-  std::vector<uint8_t> image{std::istreambuf_iterator<char>(input),
-                             std::istreambuf_iterator<char>()};
+  const std::streamoff file_size = input.tellg();
+  if (file_size < 0) {
+    *error_msg = "nativevm: cannot size " + library_path;
+    return false;
+  }
+  std::vector<uint8_t> image(static_cast<size_t>(file_size));
+  input.seekg(0, std::ios::beg);
+  if (!image.empty() &&
+      !input.read(reinterpret_cast<char*>(image.data()), file_size)) {
+    *error_msg = "nativevm: cannot read " + library_path;
+    return false;
+  }
   std::vector<std::string> dependencies;
   if (!nativevm::ElfImage::ReadDependencies(image, &dependencies, error_msg)) {
     return false;
@@ -1048,6 +1097,10 @@ bool NativeManager::ResolveGuestNative(VMethod* method) {
   return guest_runtime_ != nullptr && guest_runtime_->BindDirectSymbol(method);
 }
 
+
+static thread_local std::string g_cur_guest_native_desc;
+const std::string& NativeCurrentGuestMethod() { return g_cur_guest_native_desc; }
+
 bool NativeManager::InvokeGuestNative(
     JNIEnvExt* env, VMethod* method, ObjHeader* self, const Value* args,
     size_t arg_count, Value* result, std::string* error) {
@@ -1055,6 +1108,14 @@ bool NativeManager::InvokeGuestNative(
     if (error != nullptr) *error = "nativevm: guest backend unavailable";
     return false;
   }
+  const std::string prev_native_desc_secneo = g_cur_guest_native_desc;
+  struct CurNativeGuard {
+    std::string prev;
+    ~CurNativeGuard() { g_cur_guest_native_desc = std::move(prev); }
+  } cur_native_guard{g_cur_guest_native_desc};
+  g_cur_guest_native_desc = std::string(method->declaring != nullptr
+                                            ? method->declaring->descriptor
+                                            : "?") + "." + method->name;
   // 高频 native 调用避免每次堆分配参数数组：绝大多数 JNI 方法 <= 14 个参数，
   // 栈上缓冲；只有超长签名才回落 vector。
   // @CriticalNative 等价 ABI：guest 函数符号不接收 JNIEnv*/jclass，也没有
@@ -1114,8 +1175,66 @@ bool NativeManager::InvokeGuestNative(
   auto call_started = std::chrono::steady_clock::now();
 #endif
   const bool diag_entered = NativeDiagBegin(method);
+#if defined(__ANDROID__)
+  if (dexvm::runtime::ThrowProbeAllEnabled() && method->name == "cL" && arg_count > 0 &&
+      args != nullptr && args[0].ref != nullptr) {
+    runtime::VArray* arr = reinterpret_cast<runtime::VArray*>(args[0].ref);
+    int32_t handler_id = -1;
+    std::string arg0cls = "null";
+    std::string arg1cls = "null";
+    const int32_t alen = arr->length;
+    if (alen > 0) {
+      ObjHeader** elems = reinterpret_cast<ObjHeader**>(arr->data());
+      ObjHeader* a0 = elems[0];
+      if (a0 != nullptr && a0->klass != nullptr) arg0cls = a0->klass->descriptor;
+      if (alen > 1 && elems[1] != nullptr && elems[1]->klass != nullptr) arg1cls = elems[1]->klass->descriptor;
+      ObjHeader* last = elems[alen - 1];
+      if (last != nullptr && last->klass != nullptr && last->klass->descriptor == "Ljava/lang/Integer;") {
+        runtime::VObject* io = reinterpret_cast<runtime::VObject*>(last);
+        for (auto& f : last->klass->instance_fields) {
+          if (f.name == "value") {
+            std::memcpy(&handler_id, io->field_data() + f.offset, sizeof(int32_t));
+            break;
+          }
+        }
+      }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "DexVmBangcle", "call cL len=%d handler=%d a0=%s a1=%s",
+                        alen, handler_id, arg0cls.c_str(), arg1cls.c_str());
+  }
+#endif
+  const bool secneo_hd =
+      method->declaring != nullptr &&
+      method->declaring->descriptor == "Lcom/secneo/apkwrapper/H;" &&
+      method->name == "d";
+  std::string secneo_in;
+  if (secneo_hd && arg_count > 0 && args != nullptr) {
+    secneo_in = VStrForDiag(args[0].ref, 100);
+  }
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args, abi_count);
+  if (secneo_hd) {
+    std::string out = "H.d(" + secneo_in + ") caller=" + prev_native_desc_secneo + " ok=" + (guest.ok ? "1" : "0");
+    if (!guest.ok) {
+      out += " err=" + guest.error.substr(0, 80);
+    } else {
+      jobject rh = reinterpret_cast<jobject>(static_cast<uintptr_t>(guest.value));
+      ObjHeader* ro = DecodeJObject(env, rh);
+      out += " raw_ret=" + std::to_string(static_cast<unsigned long long>(guest.value));
+      out += " ret=" + VStrForDiag(ro, 160) + " cls=" + ObjDescForDiag(ro);
+      if (env->vmstate != nullptr && env->vmstate->pending_exception != nullptr &&
+          env->vmstate->pending_exception->klass != nullptr) {
+        out += " pending=" + env->vmstate->pending_exception->klass->descriptor;
+      }
+    }
+    g_secneo_ring[g_secneo_ring_i++ % 32] = out;
+    if (prev_native_desc_secneo.find("bangcle/andjni/JniLib;") != std::string::npos) {
+      static std::atomic<int> live_cnt{0};
+      if (live_cnt.fetch_add(1) < 300) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmSecneoLive", "%s", out.c_str());
+      }
+    }
+  }
   NativeDiagEnd(diag_entered);
 #if defined(__ANDROID__)
   auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1157,9 +1276,10 @@ bool NativeManager::InvokeGuestNative(
             env->vmstate->pending_exception->klass->descriptor.c_str());
       }
 #endif
-    } else if (return_type == 'F' || return_type == 'D') {
-      if (error != nullptr) *error = "nativevm: floating native return unsupported";
-      return false;
+    } else if (return_type == 'F') {
+      result->f = guest.float_value;
+    } else if (return_type == 'D') {
+      result->d = guest.double_value;
     } else if (critical_native && (return_type == 'L' || return_type == '[')) {
       if (error != nullptr) *error = "nativevm: @CriticalNative object return unsupported";
       return false;

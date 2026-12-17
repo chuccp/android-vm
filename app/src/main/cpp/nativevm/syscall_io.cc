@@ -1369,6 +1369,35 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
     }
     return GuestSyscallResult::Ok(reinterpret_cast<uint64_t>(memory));
   }
+  if (!anonymous && (flags & kLinuxMapShared) == 0 &&
+      requested_protection == PROT_READ) {
+    const long host_page_size = ::sysconf(_SC_PAGESIZE);
+    const int host_fd = HostFd(arguments[4]);
+    if (host_page_size > 0 && host_fd >= 0 &&
+        (arguments[5] % static_cast<uint64_t>(host_page_size)) == 0) {
+      struct stat file_stat {};
+      if (::fstat(host_fd, &file_stat) == 0 &&
+          file_stat.st_size >= 0 &&
+          arguments[5] + size <= static_cast<uint64_t>(file_stat.st_size)) {
+        void *memory = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, host_fd,
+                              static_cast<off_t>(arguments[5]));
+        if (memory != MAP_FAILED) {
+          if ((reinterpret_cast<uintptr_t>(memory) & (guest_page_size_ - 1)) !=
+              0) {
+            ::munmap(memory, size);
+          } else if (!address_space_.Adopt(memory, size, requested_protection,
+                                           "guest-mmap-file", nullptr,
+                                           GuestMemoryKind::kGeneric, 0,
+                                           guest_page_size_)) {
+            ::munmap(memory, size);
+            return GuestSyscallResult::Error(ENOMEM);
+          } else {
+            return GuestSyscallResult::Ok(reinterpret_cast<uint64_t>(memory));
+          }
+        }
+      }
+    }
+  }
   std::string error;
   void *memory = address_space_.Reserve(
       size, anonymous ? requested_protection : (PROT_READ | PROT_WRITE),

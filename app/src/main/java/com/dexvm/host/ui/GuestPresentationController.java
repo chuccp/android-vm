@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -32,6 +33,8 @@ final class GuestPresentationController {
     private String progressText = "";
     private String errorText = "";
     private String resultText = "";
+    private String lastFloatingLog = null;
+    private int lastFloatingLogState = -1;
 
     GuestPresentationController(Activity activity, HostShell shell, GuestSurfaceHost surfaceHost,
                                 BooleanSupplier running, BooleanSupplier sessionMode) {
@@ -50,6 +53,8 @@ final class GuestPresentationController {
         progressText = "";
         errorText = "";
         resultText = "";
+        lastFloatingLog = null;
+        lastFloatingLogState = -1;
         shell.resetFloatingLog();
     }
 
@@ -206,30 +211,69 @@ final class GuestPresentationController {
         shell.activityLoadingView.setVisibility(loading ? View.VISIBLE : View.GONE);
     }
 
+    private static String tailForDisplay(String text) {
+        if (text == null || text.isEmpty()) return "";
+        final int maxLines = 80;
+        final int maxChars = 8192;
+        int start = text.length();
+        int lines = 0;
+        while (start > 0 && lines < maxLines && text.length() - start < maxChars) {
+            int prev = text.lastIndexOf('\n', start - 1);
+            if (prev < 0) {
+                start = 0;
+                break;
+            }
+            start = prev;
+            lines++;
+            if (start == 0) break;
+            start--;
+        }
+        if (start < 0) start = 0;
+        String tail = text.substring(start);
+        if (tail.length() > maxChars) {
+            tail = tail.substring(tail.length() - maxChars);
+        }
+        return tail;
+    }
+
     private void updateFloatingLog() {
+        String progressDisplay = tailForDisplay(progressText);
         String combined = errorText.isEmpty()
-                ? progressText
-                : errorText + (progressText.isEmpty() ? "" : "\n\n" + progressText);
+                ? progressDisplay
+                : errorText + (progressDisplay.isEmpty() ? "" : "\n\n" + progressDisplay);
         if (!resultText.isEmpty()) {
             combined += (combined.isEmpty() ? "" : "\n\n") + "== 结果 ==\n" + resultText;
         }
-        if (combined.equals(shell.guestFloatingLogText.getText().toString())) return;
+        boolean expanded = shell.isFloatingLogExpanded();
+        if (!expanded) {
+            // 折叠态只保留折叠按钮，不把整段日志塞给 TextView 触发布局。
+            lastFloatingLog = null;
+            int expectedState = 0;
+            if (lastFloatingLogState != expectedState) {
+                lastFloatingLogState = expectedState;
+                shell.guestFloatingLogTitle.setText("日志");
+                shell.guestFloatingLogTitle.setTextColor(0xFFB7D8D0);
+                shell.guestFloatingLog.setBackground(HostTheme.card(activity, 0xF2071C24, 24));
+            }
+            return;
+        }
+        if (combined.equals(lastFloatingLog)) return;
+        lastFloatingLog = combined;
         shell.guestFloatingLogText.setText(combined);
         String lower = combined.toLowerCase(Locale.ROOT);
         boolean error = lower.contains("fail") || lower.contains("error")
                 || lower.contains("exception") || lower.contains("nosuch")
                 || lower.contains("错误");
-        shell.guestFloatingLogTitle.setText(shell.isFloatingLogExpanded()
-                ? (error ? "VM 运行日志 · 错误" : "VM 运行日志")
-                : "日志");
-        shell.guestFloatingLogTitle.setTextColor(error ? 0xFFFFB4A9 : 0xFFB7D8D0);
-        shell.guestFloatingLog.setBackground(HostTheme.card(activity,
-                error ? 0xF23A1114 : 0xF2071C24,
-                shell.isFloatingLogExpanded() ? 14 : 24));
-        if (shell.isFloatingLogExpanded()) {
-            shell.guestFloatingLogScroll.postDelayed(() ->
-                    shell.guestFloatingLogScroll.scrollTo(
-                            0, shell.guestFloatingLogText.getBottom()), 50);
+        int state = error ? 2 : 1;
+        if (lastFloatingLogState != state) {
+            lastFloatingLogState = state;
+            shell.guestFloatingLogTitle.setText(error ? "VM 运行日志 · 错误" : "VM 运行日志");
+            shell.guestFloatingLogTitle.setTextColor(error ? 0xFFFFB4A9 : 0xFFB7D8D0);
+            shell.guestFloatingLog.setBackground(HostTheme.card(activity,
+                    error ? 0xF23A1114 : 0xF2071C24, 14));
         }
+        shell.guestFloatingLogScroll.postDelayed(() ->
+                shell.guestFloatingLogScroll.scrollTo(
+                        0, shell.guestFloatingLogText.getBottom()), 50);
     }
 }

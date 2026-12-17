@@ -3,6 +3,7 @@ package android.widget;
 import android.content.Context;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.text.InputFilter;
 import android.text.TextPaint;
 import android.util.AttributeSet;
@@ -55,6 +56,10 @@ public class TextView extends View {
     private final TextPaint mTextPaint = new TextPaint();
     /** AOSP 默认 true：行高在 ascent/descent 之外再算 top/bottom 的额外行距。 */
     private boolean mIncludeFontPadding = true;
+    /** 最近一次 onMeasure 折行后的行数（TextView.getLineCount/TabLayout 依赖）。 */
+    private int mLineCount = 1;
+    /** 最近一次 onMeasure 使用的行高（TextView.getLineHeight 依赖）。 */
+    private int mLineHeight = 0;
 
     // 构造期不做宿主绑定：guest fiber 栈上拿不到宿主 JavaVM（HostJavaEnv::Open
     // 拒绝 attach），宿主控件只能由宿主线程侧按场景导出物化（scene 的
@@ -206,6 +211,8 @@ public class TextView extends View {
         final int lineHeight = Math.max(
                 Math.max((int) Math.ceil(mTextSize * 1.2f), fontMetricsHeight),
                 fallbackMetricsHeight);
+        mLineCount = lines;
+        mLineHeight = lineHeight;
         final int desiredWidth = longestLine + getPaddingLeft() + getPaddingRight();
         final int desiredHeight = lines * lineHeight + getPaddingTop() + getPaddingBottom();
 
@@ -418,6 +425,29 @@ public class TextView extends View {
         return mMaxLines;
     }
 
+    /** AOSP TextView.getLineCount：返回 Layout 折行后的行数。 */
+    public int getLineCount() {
+        return mLineCount;
+    }
+
+    /** AOSP TextView.getLineHeight：返回当前字号下的行高像素。 */
+    public int getLineHeight() {
+        if (mLineHeight > 0) return mLineHeight;
+        final Paint.FontMetricsInt fmi = getPaint().getFontMetricsInt();
+        final int metricsHeight = mIncludeFontPadding
+                ? fmi.bottom - fmi.top
+                : fmi.descent - fmi.ascent;
+        final int cjkHeight = containsCjk(mText == null ? "" : mText.toString())
+                ? (int) Math.ceil(mTextSize * CJK_LINE_HEIGHT_EM) : 0;
+        return Math.max(Math.max((int) Math.ceil(mTextSize * 1.2f), metricsHeight),
+                cjkHeight);
+    }
+
+    /** AOSP TextView.getLayout：本实现按需测量，不持有富文本 Layout 对象。 */
+    public android.text.Layout getLayout() {
+        return null;
+    }
+
     public InputFilter[] getFilters() {
         return mFilters == null ? new InputFilter[0] : mFilters;
     }
@@ -494,7 +524,12 @@ public class TextView extends View {
     public void setHint(CharSequence hint) {
     }
 
-    public void setEllipsize(Object ellipsize) {
+    private android.text.TextUtils$TruncateAt mEllipsize;
+    public void setEllipsize(android.text.TextUtils$TruncateAt ellipsize) {
+        mEllipsize = ellipsize;
+    }
+    public android.text.TextUtils$TruncateAt getEllipsize() {
+        return mEllipsize;
     }
 
     public void setLineSpacing(float add, float mult) {
@@ -525,5 +560,105 @@ public class TextView extends View {
     }
 
     public void setImeActionLabel(CharSequence label, int actionId) {
+    }
+
+    // ---- Compound drawables (AOSP TextView semantics) ----
+    // AOSP guarantees getCompoundDrawables()/getCompoundDrawablesRelative()
+    // never return null: callers (including guest subclasses' onDraw) index
+    // the returned array directly. Keep the live 4-element backing arrays so
+    // set* followed by get* is stable, and apply intrinsic bounds on set.
+
+    private Drawable[] mCompoundDrawables;
+    private Drawable[] mCompoundDrawablesRelative;
+    private int mCompoundDrawablePadding;
+
+    private static Drawable[] newCompoundDrawables() {
+        return new Drawable[4];
+    }
+
+    private static void applyCompoundDrawableBounds(Drawable d) {
+        if (d != null) {
+            d.setBounds(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
+        }
+    }
+
+    public Drawable[] getCompoundDrawables() {
+        if (mCompoundDrawables == null) {
+            mCompoundDrawables = newCompoundDrawables();
+        }
+        return mCompoundDrawables;
+    }
+
+    public Drawable[] getCompoundDrawablesRelative() {
+        if (mCompoundDrawablesRelative == null) {
+            mCompoundDrawablesRelative = newCompoundDrawables();
+        }
+        return mCompoundDrawablesRelative;
+    }
+
+    public void setCompoundDrawables(Drawable left, Drawable top, Drawable right, Drawable bottom) {
+        applyCompoundDrawableBounds(left);
+        applyCompoundDrawableBounds(top);
+        applyCompoundDrawableBounds(right);
+        applyCompoundDrawableBounds(bottom);
+        if (mCompoundDrawables == null) {
+            mCompoundDrawables = newCompoundDrawables();
+        }
+        mCompoundDrawables[0] = left;
+        mCompoundDrawables[1] = top;
+        mCompoundDrawables[2] = right;
+        mCompoundDrawables[3] = bottom;
+    }
+
+    public void setCompoundDrawablesRelative(Drawable start, Drawable top, Drawable end, Drawable bottom) {
+        applyCompoundDrawableBounds(start);
+        applyCompoundDrawableBounds(top);
+        applyCompoundDrawableBounds(end);
+        applyCompoundDrawableBounds(bottom);
+        if (mCompoundDrawablesRelative == null) {
+            mCompoundDrawablesRelative = newCompoundDrawables();
+        }
+        mCompoundDrawablesRelative[0] = start;
+        mCompoundDrawablesRelative[1] = top;
+        mCompoundDrawablesRelative[2] = end;
+        mCompoundDrawablesRelative[3] = bottom;
+        // Keep the absolute array in sync for LTR consumers of getCompoundDrawables().
+        if (mCompoundDrawables == null) {
+            mCompoundDrawables = newCompoundDrawables();
+        }
+        mCompoundDrawables[0] = start;
+        mCompoundDrawables[1] = top;
+        mCompoundDrawables[2] = end;
+        mCompoundDrawables[3] = bottom;
+    }
+
+    public void setCompoundDrawablesWithIntrinsicBounds(Drawable left, Drawable top, Drawable right, Drawable bottom) {
+        setCompoundDrawables(left, top, right, bottom);
+    }
+
+    public void setCompoundDrawablesWithIntrinsicBounds(int left, int top, int right, int bottom) {
+        setCompoundDrawables(left != 0 ? getContext().getDrawable(left) : null,
+                top != 0 ? getContext().getDrawable(top) : null,
+                right != 0 ? getContext().getDrawable(right) : null,
+                bottom != 0 ? getContext().getDrawable(bottom) : null);
+    }
+
+    public void setCompoundDrawablesRelativeWithIntrinsicBounds(Drawable start, Drawable top, Drawable end, Drawable bottom) {
+        setCompoundDrawablesRelative(start, top, end, bottom);
+    }
+
+    public void setCompoundDrawablesRelativeWithIntrinsicBounds(int start, int top, int end, int bottom) {
+        setCompoundDrawablesRelative(start != 0 ? getContext().getDrawable(start) : null,
+                top != 0 ? getContext().getDrawable(top) : null,
+                end != 0 ? getContext().getDrawable(end) : null,
+                bottom != 0 ? getContext().getDrawable(bottom) : null);
+    }
+
+    public void setCompoundDrawablePadding(int pad) {
+        mCompoundDrawablePadding = pad;
+    }
+
+    public int getCompoundDrawablePadding() {
+        return mCompoundDrawablePadding;
     }
 }

@@ -766,7 +766,7 @@ bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
     if (thread == nullptr) return false;
   }
   if (thread == nullptr) return false;
-  if (guest_jni_env_ != 0 && thread->jni_env() == 0) {
+  if (guest_jni_env_ != 0) {
     thread->SetJniEnv(guest_jni_env_);
   }
   thread->SetJniAttached(true);
@@ -815,6 +815,8 @@ NativeRuntime::CallInternal(uint64_t address,
   NativeCallResult result;
   result.ok = run.ok;
   result.value = run.value;
+  result.float_value = current->cpu().ReadFloat(0);
+  result.double_value = current->cpu().ReadDouble(0);
   result.steps = run.steps;
   result.first_pc = run.first_pc;
   result.last_pc = run.last_pc;

@@ -5,6 +5,7 @@
 
 #include "core/font_worker.h"
 #include "core/skia_path_worker.h"
+#include "core/sqlite_worker.h"
 #include "core/tls_bridge.h"
 
 namespace dexvm::contract {
@@ -87,6 +88,32 @@ void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat widt
   }
   dexvm::runtime::HostFontComplete(
       static_cast<uint64_t>(id), handle, width, out, ok);
+}
+
+
+jbyteArray NativeSqliteTake(JNIEnv* env, jclass) {
+  std::string encoded;
+  if (!dexvm::runtime::TakeHostSqliteRequest(&encoded, 200)) return nullptr;
+  jbyteArray array =
+      env->functions->NewByteArray(env, static_cast<jsize>(encoded.size()));
+  if (array == nullptr) return nullptr;
+  env->functions->SetByteArrayRegion(
+      env, array, 0, static_cast<jsize>(encoded.size()),
+      reinterpret_cast<const jbyte*>(encoded.data()));
+  return array;
+}
+
+void NativeSqliteComplete(JNIEnv* env, jclass, jlong id, jbyteArray response) {
+  std::string bytes;
+  if (response != nullptr) {
+    const jsize length = env->functions->GetArrayLength(env, response);
+    if (length > 0) {
+      bytes.resize(static_cast<size_t>(length));
+      env->functions->GetByteArrayRegion(
+          env, response, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
+    }
+  }
+  dexvm::runtime::CompleteHostSqliteRequest(static_cast<uint64_t>(id), bytes);
 }
 
 jbyteArray NativeTlsTake(JNIEnv* env, jclass) {

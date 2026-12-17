@@ -45,7 +45,7 @@ size_t GuestRangeCacheSlot(uintptr_t address) {
 
 bool LookupCachedGuestRange(const void* space, uint64_t generation,
                             uintptr_t address, uintptr_t end,
-                            int* protection) {
+                            int* protection, uintptr_t* range_end_out = nullptr) {
   CachedGuestRange& entry = shared_guest_range_cache[GuestRangeCacheSlot(address)];
   for (int attempt = 0; attempt < 4; ++attempt) {
     const uint32_t seq1 = entry.seq.load(std::memory_order_acquire);
@@ -62,6 +62,7 @@ bool LookupCachedGuestRange(const void* space, uint64_t generation,
     if (seq1 != seq2) continue;
     if (address < begin || end > range_end) return false;
     if (protection != nullptr) *protection = range_protection;
+    if (range_end_out != nullptr) *range_end_out = range_end;
     return true;
   }
   return false;
@@ -83,6 +84,38 @@ void StoreCachedGuestRange(const void* space, uint64_t generation,
   entry.end.store(range.end, std::memory_order_relaxed);
   entry.protection.store(range.protection, std::memory_order_relaxed);
   entry.seq.store(seq + 2, std::memory_order_release);
+}
+
+struct ThreadRangeCache {
+  const GuestAddressSpace* space = nullptr;
+  uint64_t generation = ~uint64_t{0};
+  uintptr_t begin = 0;
+  uintptr_t end = 0;
+  int protection = 0;
+};
+thread_local ThreadRangeCache tls_range_cache;
+
+inline bool LookupThreadRange(const GuestAddressSpace* space, uint64_t generation,
+                              uintptr_t address, uintptr_t end, int* protection,
+                              uintptr_t* range_end_out = nullptr) {
+  const ThreadRangeCache& entry = tls_range_cache;
+  if (entry.space != space || entry.generation != generation) return false;
+  if (address < entry.begin || address >= entry.end) return false;
+  if (end > entry.end) return false;
+  if (protection != nullptr) *protection = entry.protection;
+  if (range_end_out != nullptr) *range_end_out = entry.end;
+  return true;
+}
+
+inline void RememberThreadRange(const GuestAddressSpace* space,
+                                uint64_t generation, uintptr_t begin,
+                                uintptr_t end, int protection) {
+  ThreadRangeCache& entry = tls_range_cache;
+  entry.space = space;
+  entry.generation = generation;
+  entry.begin = begin;
+  entry.end = end;
+  entry.protection = protection;
 }
 
 }  // namespace
@@ -119,6 +152,11 @@ void* GuestAddressSpace::Reserve(size_t size, int protection,
     if (error != nullptr) *error = "nativevm: mmap failed";
     return nullptr;
   }
+#if defined(MADV_HUGEPAGE)
+  if (reservation >= (2u << 20)) {
+    ::madvise(raw, reservation, MADV_HUGEPAGE);
+  }
+#endif
   const uintptr_t raw_begin = reinterpret_cast<uintptr_t>(raw);
   const uintptr_t aligned_begin =
       (raw_begin + alignment - 1) & ~(static_cast<uintptr_t>(alignment) - 1);
@@ -276,7 +314,9 @@ bool GuestAddressSpace::RegisterLocked(
   if (page_size == 0) {
     page_size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
   }
-  range_generation_.fetch_add(1, std::memory_order_acq_rel);
+  // 新增区间不改变既有区间（下面已校验不重叠），因此无需递增
+  // range_generation_ 去失效全局缓存：新增映射只影响全新地址，旧缓存项
+  // 仍然有效。仅 Unmap/Protect/Clear 改变既有区间时才递增 generation。
   GuestRange range{begin, end, protection, kind, page_size,
                    generation, code_epoch_.load(std::memory_order_relaxed), name};
   const auto position = std::lower_bound(
@@ -285,7 +325,6 @@ bool GuestAddressSpace::RegisterLocked(
         return existing.begin < value;
       });
   ranges_.insert(position, std::move(range));
-  range_generation_.fetch_add(1, std::memory_order_release);
   return true;
 }
 
@@ -303,6 +342,18 @@ void GuestAddressSpace::Clear() {
 }
 
 bool GuestAddressSpace::Contains(uintptr_t address, size_t size) const {
+  if (size == 0 || AddOverflows(address, size)) return false;
+  const uintptr_t end = address + size;
+  const uint64_t generation1 =
+      range_generation_.load(std::memory_order_acquire);
+  if ((generation1 & 1u) == 0) {
+    int protection = 0;
+    if (LookupCachedGuestRange(this, generation1, address, end, &protection)) {
+      const uint64_t generation2 =
+          range_generation_.load(std::memory_order_acquire);
+      if (generation1 == generation2) return true;
+    }
+  }
   std::shared_lock<std::shared_mutex> lock(mutex_);
   return ContainsLocked(address, size);
 }
@@ -328,8 +379,30 @@ bool GuestAddressSpace::ContainsLocked(uintptr_t address, size_t size) const {
 }
 
 bool GuestAddressSpace::IsReadable(uintptr_t address, size_t size) const {
+  if (size == 0 || AddOverflows(address, size)) return false;
+  const uintptr_t end = address + size;
+  const uint64_t generation1 =
+      range_generation_.load(std::memory_order_acquire);
+  if ((generation1 & 1u) == 0) {
+    int protection = 0;
+    if (LookupCachedGuestRange(this, generation1, address, end, &protection)) {
+      const uint64_t generation2 =
+          range_generation_.load(std::memory_order_acquire);
+      if (generation1 == generation2) {
+        return (protection & PROT_READ) != 0;
+      }
+    }
+  }
   std::shared_lock<std::shared_mutex> lock(mutex_);
-  return IsReadableLocked(address, size);
+  const uint64_t generation = range_generation_.load(std::memory_order_acquire);
+  const GuestRange* range = FindRangeLocked(address);
+  if (range != nullptr && end <= range->end) {
+    if ((generation & 1u) == 0) {
+      StoreCachedGuestRange(this, generation, address, *range);
+    }
+    return (range->protection & PROT_READ) != 0;
+  }
+  return false;
 }
 
 bool GuestAddressSpace::IsReadableLocked(uintptr_t address, size_t size) const {
@@ -341,14 +414,54 @@ bool GuestAddressSpace::IsReadableLocked(uintptr_t address, size_t size) const {
 }
 
 bool GuestAddressSpace::IsWritable(uintptr_t address, size_t size) const {
+  if (size == 0 || AddOverflows(address, size)) return false;
+  const uintptr_t end = address + size;
+  const uint64_t generation1 =
+      range_generation_.load(std::memory_order_acquire);
+  if ((generation1 & 1u) == 0) {
+    int protection = 0;
+    if (LookupCachedGuestRange(this, generation1, address, end, &protection)) {
+      const uint64_t generation2 =
+          range_generation_.load(std::memory_order_acquire);
+      if (generation1 == generation2) {
+        return (protection & PROT_WRITE) != 0;
+      }
+    }
+  }
   std::shared_lock<std::shared_mutex> lock(mutex_);
-  return IsWritableLocked(address, size);
+  const uint64_t generation = range_generation_.load(std::memory_order_acquire);
+  const GuestRange* range = FindRangeLocked(address);
+  if (range != nullptr && end <= range->end) {
+    if ((generation & 1u) == 0) {
+      StoreCachedGuestRange(this, generation, address, *range);
+    }
+    return (range->protection & PROT_WRITE) != 0;
+  }
+  return false;
 }
 
 size_t GuestAddressSpace::WritableBytesFrom(uintptr_t address) const {
+  int protection = 0;
+  uintptr_t range_end = 0;
+  const uint64_t generation1 =
+      range_generation_.load(std::memory_order_acquire);
+  if ((generation1 & 1u) == 0 &&
+      LookupCachedGuestRange(this, generation1, address, address + 1,
+                             &protection, &range_end)) {
+    const uint64_t generation2 =
+        range_generation_.load(std::memory_order_acquire);
+    if (generation1 == generation2) {
+      if ((protection & PROT_WRITE) == 0 || range_end <= address) return 0;
+      return static_cast<size_t>(range_end - address);
+    }
+  }
   std::shared_lock<std::shared_mutex> lock(mutex_);
   const GuestRange* range = FindRangeLocked(address);
   if (range == nullptr || (range->protection & PROT_WRITE) == 0) return 0;
+  if ((range_generation_.load(std::memory_order_acquire) & 1u) == 0) {
+    StoreCachedGuestRange(this, range_generation_.load(std::memory_order_acquire),
+                          address, *range);
+  }
   return static_cast<size_t>(range->end - address);
 }
 
@@ -380,6 +493,20 @@ uint64_t GuestAddressSpace::CodeEpochFor(uintptr_t address) const {
 
 uint64_t GuestAddressSpace::MemoryEpoch() const {
   return memory_epoch_.load(std::memory_order_acquire);
+}
+
+void GuestAddressSpace::NoteMemoryWrite() {
+  if (exclusive_monitors_.load(std::memory_order_relaxed) != 0) {
+    memory_epoch_.fetch_add(1, std::memory_order_release);
+  }
+}
+
+void GuestAddressSpace::AcquireExclusiveMonitor() {
+  exclusive_monitors_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void GuestAddressSpace::ReleaseExclusiveMonitor() {
+  exclusive_monitors_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 bool GuestAddressSpace::InvalidateCode(uintptr_t begin, uintptr_t end,
@@ -419,10 +546,25 @@ bool GuestAddressSpace::Read(uintptr_t address, void* out, size_t size) const {
       range_generation_.load(std::memory_order_acquire);
   if ((generation1 & 1u) == 0) {
     int protection = 0;
+    if (LookupThreadRange(this, generation1, address, end, &protection)) {
+      if ((protection & PROT_READ) == 0) return false;
+      if (size == 1) {
+        *reinterpret_cast<uint8_t*>(out) =
+            *reinterpret_cast<const uint8_t*>(address);
+      } else if (size == 4) {
+        uint32_t value;
+        std::memcpy(&value, reinterpret_cast<const void*>(address), 4);
+        std::memcpy(out, &value, 4);
+      } else {
+        std::memcpy(out, reinterpret_cast<const void*>(address), size);
+      }
+      return true;
+    }
     if (LookupCachedGuestRange(this, generation1, address, end, &protection)) {
       const uint64_t generation2 =
           range_generation_.load(std::memory_order_acquire);
       if (generation1 == generation2) {
+        RememberThreadRange(this, generation1, address, end, protection);
         if ((protection & PROT_READ) == 0) return false;
         std::memcpy(out, reinterpret_cast<const void*>(address), size);
         return true;
@@ -437,9 +579,91 @@ bool GuestAddressSpace::Read(uintptr_t address, void* out, size_t size) const {
       (range->protection & PROT_READ) == 0) {
     return false;
   }
-  if ((generation & 1u) == 0) StoreCachedGuestRange(this, generation, address, *range);
+  if ((generation & 1u) == 0) {
+    StoreCachedGuestRange(this, generation, address, *range);
+    RememberThreadRange(this, generation, range->begin, range->end,
+                        range->protection);
+  }
   std::memcpy(out, reinterpret_cast<const void*>(address), size);
   return true;
+}
+
+size_t GuestAddressSpace::ReadableBytesFrom(uintptr_t address,
+                                            size_t max_size) const {
+  if (max_size == 0) return 0;
+  int protection = 0;
+  uintptr_t range_end = 0;
+  const uint64_t generation1 =
+      range_generation_.load(std::memory_order_acquire);
+  if ((generation1 & 1u) == 0) {
+    if (LookupThreadRange(this, generation1, address, address + 1,
+                          &protection, &range_end)) {
+      if ((protection & PROT_READ) == 0 || range_end <= address) return 0;
+      return std::min<size_t>(max_size, range_end - address);
+    }
+    if (LookupCachedGuestRange(this, generation1, address, address + 1,
+                               &protection, &range_end)) {
+      const uint64_t generation2 =
+          range_generation_.load(std::memory_order_acquire);
+      if (generation1 == generation2) {
+        RememberThreadRange(this, generation1, address, range_end, protection);
+        if ((protection & PROT_READ) == 0 || range_end <= address) return 0;
+        return std::min<size_t>(max_size, range_end - address);
+      }
+    }
+  }
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  const uint64_t generation = range_generation_.load(std::memory_order_acquire);
+  const GuestRange* range = FindRangeLocked(address);
+  if (range == nullptr || (range->protection & PROT_READ) == 0) return 0;
+  if ((generation & 1u) == 0) {
+    StoreCachedGuestRange(this, generation, address, *range);
+    RememberThreadRange(this, generation, range->begin, range->end,
+                        range->protection);
+  }
+  return std::min<size_t>(max_size, range->end - address);
+}
+
+GuestAddressSpace::CStringReadResult GuestAddressSpace::ReadCString(
+    uintptr_t address, size_t max_len, std::string* out) const {
+  if (out == nullptr) return CStringReadResult::kFault;
+  out->clear();
+  if (address == 0) return CStringReadResult::kFault;
+  size_t total = 0;
+  while (total < max_len) {
+    const size_t span = ReadableBytesFrom(address + total, max_len - total);
+    if (span == 0) {
+      return total == 0 ? CStringReadResult::kFault
+                        : CStringReadResult::kNoTerminator;
+    }
+    const char* base = reinterpret_cast<const char*>(address + total);
+    const void* nul = std::memchr(base, 0, span);
+    if (nul != nullptr) {
+      const size_t len =
+          total + static_cast<size_t>(static_cast<const char*>(nul) - base);
+      out->assign(reinterpret_cast<const char*>(address), len);
+      return CStringReadResult::kOk;
+    }
+    total += span;
+  }
+  return CStringReadResult::kNoTerminator;
+}
+
+uint64_t GuestAddressSpace::CStringLength(uintptr_t address,
+                                          size_t max_len) const {
+  if (address == 0) return 0;
+  size_t total = 0;
+  while (total < max_len) {
+    const size_t span = ReadableBytesFrom(address + total, max_len - total);
+    if (span == 0) return total;
+    const char* base = reinterpret_cast<const char*>(address + total);
+    const void* nul = std::memchr(base, 0, span);
+    if (nul != nullptr) {
+      return total + static_cast<size_t>(static_cast<const char*>(nul) - base);
+    }
+    total += span;
+  }
+  return total;
 }
 
 bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) {
@@ -449,13 +673,31 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
       range_generation_.load(std::memory_order_acquire);
   if ((generation1 & 1u) == 0) {
     int protection = 0;
+    if (LookupThreadRange(this, generation1, address, end, &protection)) {
+      if ((protection & PROT_WRITE) == 0) return false;
+      if ((protection & PROT_EXEC) == 0) {
+        NoteMemoryWrite();
+        if (size == 1) {
+          *reinterpret_cast<uint8_t*>(address) =
+              *reinterpret_cast<const uint8_t*>(data);
+        } else if (size == 4) {
+          uint32_t value;
+          std::memcpy(&value, data, 4);
+          std::memcpy(reinterpret_cast<void*>(address), &value, 4);
+        } else {
+          std::memcpy(reinterpret_cast<void*>(address), data, size);
+        }
+        return true;
+      }
+    }
     if (LookupCachedGuestRange(this, generation1, address, end, &protection)) {
       const uint64_t generation2 =
           range_generation_.load(std::memory_order_acquire);
       if (generation1 == generation2) {
+        RememberThreadRange(this, generation1, address, end, protection);
         if ((protection & PROT_WRITE) == 0) return false;
         if ((protection & PROT_EXEC) == 0) {
-          memory_epoch_.fetch_add(1, std::memory_order_acq_rel);
+          NoteMemoryWrite();
           std::memcpy(reinterpret_cast<void*>(address), data, size);
           return true;
         }
@@ -473,9 +715,13 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
         (range->protection & PROT_WRITE) == 0) {
       return false;
     }
-    if ((generation & 1u) == 0) StoreCachedGuestRange(this, generation, address, *range);
+    if ((generation & 1u) == 0) {
+      StoreCachedGuestRange(this, generation, address, *range);
+      RememberThreadRange(this, generation, range->begin, range->end,
+                          range->protection);
+    }
     if ((range->protection & PROT_EXEC) == 0) {
-      memory_epoch_.fetch_add(1, std::memory_order_acq_rel);
+      NoteMemoryWrite();
       std::memcpy(reinterpret_cast<void*>(address), data, size);
       return true;
     }
@@ -486,7 +732,7 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
       (range->protection & PROT_WRITE) == 0) {
     return false;
   }
-  memory_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  NoteMemoryWrite();
   std::memcpy(reinterpret_cast<void*>(address), data, size);
   // 只有可执行映射中的写入才可能修改 guest 指令，通用数据写入无需推进
   // code_epoch，否则会不必要地清空 JIT 块缓存。
@@ -585,7 +831,7 @@ bool GuestAddressSpace::AtomicReadModifyWrite(
     break;
   }
   updated &= mask;
-  memory_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  NoteMemoryWrite();
   if (updated != old) {
     std::memcpy(reinterpret_cast<void*>(address), &updated, size);
     const GuestRange* range = FindRangeLocked(address);
@@ -612,7 +858,7 @@ bool GuestAddressSpace::CompareExchange(uintptr_t address, size_t size,
   std::memcpy(&old, reinterpret_cast<const void*>(address), size);
   *previous = old;
   if (old != expected) return true;
-  memory_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  NoteMemoryWrite();
   if (old != desired) {
     std::memcpy(reinterpret_cast<void*>(address), &desired, size);
     const GuestRange* range = FindRangeLocked(address);
@@ -643,7 +889,7 @@ bool GuestAddressSpace::CompareExchangePair(
   *previous_a = old_a;
   *previous_b = old_b;
   if (old_a != expected_a || old_b != expected_b) return true;
-  memory_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  NoteMemoryWrite();
   std::memcpy(reinterpret_cast<void*>(address), &desired_a, size);
   std::memcpy(reinterpret_cast<void*>(address + size), &desired_b, size);
   const GuestRange* range = FindRangeLocked(address);

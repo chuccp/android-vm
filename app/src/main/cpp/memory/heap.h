@@ -150,10 +150,15 @@ class Heap {
     // 分配/清扫在 mu_ 独占锁内更新，读路径无锁原子读取。
     std::atomic<uint64_t>* starts = nullptr;
   };
-  struct AllocationInfo {
-    size_t size;
-    uint32_t identity;
+  struct AllocationEntry {
+    void* key = nullptr;
+    uint32_t size = 0;
+    uint32_t identity = 0;
   };
+  AllocationEntry* FindAllocationLocked(const void* p);
+  const AllocationEntry* FindAllocationLocked(const void* p) const;
+  void InsertAllocationLocked(void* p, size_t size, uint32_t identity = 0);
+  void RehashAllocationsLocked(size_t min_capacity);
 
   // 纯分配（空闲链复用 + arena bump + 扩区）；失败返回 nullptr，无 GC。
   // 调用方必须持有 mu_ 独占锁。
@@ -174,10 +179,16 @@ class Heap {
   const uint64_t id_;                       // 堆实例代号（构造时取号，先于其余成员）
 
   std::array<Region, kMaxRegions> regions_;
+  // 1MB 桶直接映射到 Region，加速 IsHeapStart 的热路径（桶冲突时回退扫描）。
+  static constexpr size_t kRegionBucketBits = 8;
+  static constexpr size_t kRegionBucketCount = 1u << kRegionBucketBits;
+  std::array<std::atomic<Region*>, kRegionBucketCount> region_buckets_{};
+  void IndexRegionLocked(Region* region, uint8_t* base, size_t size);
   size_t region_count_ = 0;
   size_t bump_hint_ = 0;  // 下次 bump 优先尝试的 region（持 mu_）
   std::atomic<size_t> published_region_count_{0};
-  std::unordered_map<void*, AllocationInfo> allocations_;
+  std::vector<AllocationEntry> alloc_table_;
+  size_t alloc_count_ = 0;
   std::unordered_map<size_t, std::vector<void*>> free_lists_;
   size_t capacity_;
   size_t used_ = 0;
@@ -190,5 +201,38 @@ class Heap {
   size_t gc_freed_bytes_ = 0;
   size_t alloc_recovered_ = 0;
 };
+
+
+inline __attribute__((always_inline)) bool Heap::IsHeapStart(const void* p) const {
+  if (p == nullptr) return false;
+#if defined(DEXVM_HEAP_SELF_LOCK_CHECK)
+  AssertNoGcLock("IsHeapStart");
+#endif
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  if ((addr & (16u - 1)) != 0) return false;
+  // 快路径：1MB 地址桶直指 Region（CreateRegionLocked 在发布前写入）。
+  const Region* bucketed = region_buckets_[(addr >> 20) & (kRegionBucketCount - 1)].load(std::memory_order_acquire);
+  if (__builtin_expect(bucketed != nullptr, 1)) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(bucketed->base);
+    if (__builtin_expect(addr >= base && addr < base + bucketed->size, 1)) {
+      const uint64_t* starts = reinterpret_cast<const uint64_t*>(bucketed->starts);
+      if (starts == nullptr) return false;
+      const size_t idx = (addr - base) / 16u;
+      const uint64_t word = reinterpret_cast<const std::atomic<uint64_t>*>(starts)[idx >> 6].load(std::memory_order_relaxed);
+      return (word & (1ull << (idx & 63))) != 0;
+    }
+  }
+  const size_t count = published_region_count_.load(std::memory_order_acquire);
+  for (size_t i = count; i > 0;) {
+    const Region& r = regions_[--i];
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+    if (addr < base || addr >= base + r.size) continue;
+    if (r.starts == nullptr) return false;
+    const size_t idx = (addr - base) / 16u;
+    const uint64_t word = r.starts[idx >> 6].load(std::memory_order_relaxed);
+    return (word & (1ull << (idx & 63))) != 0;
+  }
+  return false;
+}
 
 }  // namespace dexvm::mem

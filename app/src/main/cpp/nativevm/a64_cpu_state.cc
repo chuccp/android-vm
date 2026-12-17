@@ -39,6 +39,10 @@ A64Cpu::A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
       external_call_(std::move(external_call)) {}
 
 A64Cpu::~A64Cpu() {
+  if (exclusive_monitor_registered_) {
+    address_space_.ReleaseExclusiveMonitor();
+    exclusive_monitor_registered_ = false;
+  }
   PurgeNativeBlocks();
   for (JitCodeChunk& chunk : native_code_chunks_) {
     if (chunk.rw != nullptr) ::munmap(chunk.rw, chunk.size);

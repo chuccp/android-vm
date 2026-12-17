@@ -97,25 +97,34 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     return finish(raise_guest_abort());
   }
   if (name == "opendir") {
-    const std::string path = read_string(cpu.ReadX(0));
+    std::string path = read_string(cpu.ReadX(0));
+    // POSIX 目录尾斜杠等价：/proc/self/task/ 与 /proc/self/task 同义。
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
     std::string host_path;
     bool virtual_directory = false;
     std::vector<std::string> virtual_names;
-    if (path == "/proc/self/fd") {
+    if (path == "/proc/self/fd" || path == "/proc/thread-self/fd") {
       virtual_directory = true;
       virtual_names = {".", ".."};
       for (uint64_t fd : syscalls_->GuestFdNumbers()) {
         virtual_names.push_back(std::to_string(fd));
       }
-    } else {
+    } else if (path.size() >= 5 && path.compare(0, 5, "/proc") == 0) {
       const uint32_t virtual_pid = process_virtual_pid_ != 0
                                        ? process_virtual_pid_
                                        : static_cast<uint32_t>(::getpid());
-      const std::vector<std::string> task_roots = {
-          "/proc/self/task", "/proc/thread-self/task",
-          "/proc/" + std::to_string(virtual_pid) + "/task"};
-      for (const std::string &task_root : task_roots) {
-        if (path == task_root) {
+      char pid_buf[32];
+      std::snprintf(pid_buf, sizeof(pid_buf), "/proc/%u/task", virtual_pid);
+      const char *task_roots[3] = {"/proc/self/task", "/proc/thread-self/task", pid_buf};
+      for (const char *task_root : task_roots) {
+        const size_t root_len = std::strlen(task_root);
+        const bool exact = path.size() == root_len &&
+                           std::memcmp(path.data(), task_root, root_len) == 0;
+        const bool child = !exact && path.size() > root_len + 1 &&
+                           path[root_len] == '/' &&
+                           std::memcmp(path.data(), task_root, root_len) == 0;
+        if (!exact && !child) continue;
+        if (exact) {
           virtual_directory = true;
           virtual_names = {".", ".."};
           std::vector<uint32_t> tids;
@@ -129,12 +138,9 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
           }
           break;
         }
-        const std::string prefix = task_root + "/";
-        if (path.rfind(prefix, 0) != 0)
-          continue;
         char *end = nullptr;
         const unsigned long tid =
-            std::strtoul(path.c_str() + prefix.size(), &end, 10);
+            std::strtoul(path.c_str() + root_len + 1, &end, 10);
         if (end == nullptr || *end != '\0' || tid > UINT32_MAX ||
             threads_->Find(static_cast<uint32_t>(tid)) == nullptr) {
           set_syscall_error(ENOENT);

@@ -1,8 +1,10 @@
 // Resources, themes, XML/assets and drawable registration.
 
 #include "core/framework_app_common.h"
+#include "core/diag_log.h"
 #include "core/framework_dialog.h"
 #include "core/guest_metrics.h"
+#include "core/exception.h"
 
 // 【GMP 多 Carrier】本文件内的会话上下文与运行期注册表（Resources/Assets 单例、
 // 资源缝函数表、按 APK 的资源表缓存、PMS provider 注册表、主题 resId、drawable
@@ -925,11 +927,23 @@ bool ResolveThemeItem(const std::string& apk, std::vector<uint32_t>* chain,
   for (uint32_t style_id : *chain) {
     uint32_t cur = style_id;
     for (int depth = 0; depth < 32 && cur != 0; depth++) {
-      uint32_t parent = 0;
-      std::vector<apk::StyleItem> items;
       std::string err;
-      if (!seam->lookup_style(apk, cur, &parent, &items, &err)) break;
-      for (const auto& it : items) {
+      const apk::StyleLookup* style = nullptr;
+      if (seam->lookup_style_cached != nullptr) {
+        style = seam->lookup_style_cached(apk, cur, &err);
+      } else {
+        static thread_local apk::StyleLookup fallback;
+        uint32_t p = 0;
+        fallback.items.clear();
+        if (seam->lookup_style != nullptr &&
+            seam->lookup_style(apk, cur, &p, &fallback.items, &err)) {
+          fallback.parent = p;
+          style = &fallback;
+        }
+      }
+      if (style == nullptr) break;
+      const uint32_t parent = style->parent;
+      for (const auto& it : style->items) {
         if (it.name != attr_id) continue;
         uint8_t t = it.type;
         uint32_t d = it.data;
@@ -1039,7 +1053,7 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
       std::snprintf(b, sizeof(b), "0x%08x ", id);
       chain_ids += b;
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmTheme",
+    DEXVM_VERBOSE_LOGI("DexVmTheme",
                         "obtainStyledAttributes len=%d resolved=%d chain=[%s] a0=0x%08x a1=0x%08x",
                         length, resolved, chain_ids.c_str(), a0, a1);
   }
@@ -1816,13 +1830,27 @@ Value VmAssetsOpen(VMState& state, VObject* self, const Value* args, size_t n, b
   if (!seam->open_asset_file(apk, name, &bytes, &err)) {
 #if defined(__ANDROID__)
     // 诊断（临时）：资产未命中清单（Tab 配置等动态资产名归因）。
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAsset", "miss %s", name.c_str());
+    DEXVM_VERBOSE_LOGI("DexVmAsset", "miss %s", name.c_str());
 #endif
     return r;
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmAsset", "open %s (%zu bytes)", name.c_str(),
+  DEXVM_VERBOSE_LOGI("DexVmAsset", "open %s (%zu bytes)", name.c_str(),
                       bytes.size());
+  if (name == "feed_default_data.json") {
+    EnableThrowProbeAll();
+    std::vector<Frame*>& fs = state.frame_stack.get();
+    int printed = 0;
+    for (size_t i = fs.size(); i > 0 && printed < 24; i--) {
+      Frame* fr = fs[i - 1];
+      if (fr == nullptr || fr->method == nullptr) continue;
+      __android_log_print(ANDROID_LOG_INFO, "DexVmAssetStack", "#%d %s.%s@%u",
+                          printed,
+                          fr->method->declaring != nullptr ? fr->method->declaring->descriptor.c_str() : "?",
+                          fr->method->name.c_str(), fr->dex_pc);
+      printed++;
+    }
+  }
 #endif
   VClass* byte_arr = state.linker->FindClass("[B");
   if (byte_arr == nullptr) return r;

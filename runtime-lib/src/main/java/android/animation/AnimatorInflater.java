@@ -20,6 +20,10 @@ public class AnimatorInflater {
     private static final int START_TAG = 2;
     private static final int END_TAG = 3;
 
+    public static StateListAnimator loadStateListAnimator(Context context, int resId) {
+        return new StateListAnimator();
+    }
+
     public static Animator loadAnimator(Context context, int resId) {
         if (context == null) throw new RuntimeException("context == null");
         XmlResourceParser parser = VmContext.openXml(context.getResources(), resId);

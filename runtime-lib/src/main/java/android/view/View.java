@@ -729,7 +729,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         // skipped by the previous traversal. Host traversal scheduling must
         // still observe a later visibility/measure request from that subtree.
         // 只置位：宿主 traversal 由场景帧驱动，不再回调 ART 线程。
-        mLayoutRequested = true;
+        // AOSP View.requestLayout: every ancestor enters FORCE_LAYOUT so
+        // parent containers (RecyclerView/LayoutManager shouldMeasureChild,
+        // custom layouts consulting isLayoutRequested()) re-measure path to us.
+        View node = this;
+        for (int depth = 0; node != null && depth < 128; depth++) {
+            node.mLayoutRequested = true;
+            if (!(node.mParent instanceof View)) break;
+            node = (View) node.mParent;
+        }
         try {
             VmContext.requestLayout(this);
         } catch (Throwable ignored) {
@@ -1404,6 +1412,17 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void unregisterCalledFromWrongThreadListener(CalledFromWrongThreadListener listener) {
         if (mCalledFromWrongThreadListener == listener) mCalledFromWrongThreadListener = null;
+    }
+
+    private boolean mTouchscreenBlocksFocus;
+
+    /** AOSP View.setTouchscreenBlocksFocus：触摸模式下是否拦截焦点进入子视图。 */
+    public void setTouchscreenBlocksFocus(boolean touchscreenBlocksFocus) {
+        mTouchscreenBlocksFocus = touchscreenBlocksFocus;
+    }
+
+    public boolean getTouchscreenBlocksFocus() {
+        return mTouchscreenBlocksFocus;
     }
 
     public void setFocusable(boolean focusable) { mFocusable = focusable; }

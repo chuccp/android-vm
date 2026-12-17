@@ -287,6 +287,10 @@ bool A64Cpu::ExecuteStructureSingle(uint32_t instruction, uint64_t current_pc,
 }
 
 void A64Cpu::ClearExclusiveMonitor() {
+  if (exclusive_monitor_registered_) {
+    address_space_.ReleaseExclusiveMonitor();
+    exclusive_monitor_registered_ = false;
+  }
   exclusive_address_ = 0;
   exclusive_epoch_ = 0;
   exclusive_size_ = 0;

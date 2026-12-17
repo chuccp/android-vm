@@ -119,6 +119,13 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   if (name == "getpagesize") {
     return finish(set_result(syscalls_->guest_page_size()));
   }
+  // 图形/资产/Windowing 平台符号：当前 nativevm 未桥接 GPU 上下文，统一
+  // 以失败/空结果返回，让上层（例如 PAG 的 EGL 初始化）走无 GPU 降级路径。
+  if (name.rfind("gl", 0) == 0 || name.rfind("egl", 0) == 0 ||
+      name.rfind("AAsset", 0) == 0 || name.rfind("ANativeWindow_", 0) == 0 ||
+      name == "srand") {
+    return finish(set_result(0));
+  }
   if (name == "__cxa_thread_atexit_impl") {
     return finish(set_result(0));
   }

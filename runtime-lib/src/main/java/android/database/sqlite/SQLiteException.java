@@ -1,7 +1,17 @@
 package android.database.sqlite;
 
-public class SQLiteException extends RuntimeException {
-    public SQLiteException() {}
-    public SQLiteException(String error) { super(error); }
-    public SQLiteException(String error, Throwable cause) { super(error, cause); }
+import android.database.SQLException;
+
+/** AOSP android.database.sqlite.SQLiteException. */
+public class SQLiteException extends SQLException {
+    public SQLiteException() {
+    }
+
+    public SQLiteException(String error) {
+        super(error);
+    }
+
+    public SQLiteException(String error, Throwable cause) {
+        super(error, cause);
+    }
 }

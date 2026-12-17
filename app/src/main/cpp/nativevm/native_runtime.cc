@@ -421,17 +421,17 @@ NativeRuntime::NativeRuntime()
   uint64_t token = kExternalThunkBase + 1;
   for (const char *symbol : symbols) {
     external_symbols_[symbol] = token;
-    external_names_[token] = symbol;
+    SetExternalName(token, symbol);
     ++token;
   }
   VisitGuestMathSymbols([&](const std::string &symbol) {
     external_symbols_[symbol] = token;
-    external_names_[token] = symbol;
+    SetExternalName(token, symbol);
     ++token;
   });
   VisitGuestStringSymbols([&](const std::string &symbol) {
     external_symbols_[symbol] = token;
-    external_names_[token] = symbol;
+    SetExternalName(token, symbol);
     ++token;
   });
   const char *compatibility_symbols[] = {
@@ -642,7 +642,151 @@ NativeRuntime::NativeRuntime()
   };
   for (const char *symbol : compatibility_symbols) {
     external_symbols_[symbol] = token;
-    external_names_[token] = symbol;
+    SetExternalName(token, symbol);
+    ++token;
+  }
+  // 平台图形/资产/Windowing ABI 符号：guest 原生库（如 libpag）链接期需要
+  // 这些名字存在。图形调用在无 GPU 桥接时返回 0，由调用方走降级路径；
+  // 不能让动态链接阶段因缺符号直接判定整库加载失败。
+  const char *platform_graphics_symbols[] = {
+      "AAssetManager_fromJava",
+      "AAssetManager_open",
+      "AAsset_close",
+      "AAsset_getLength",
+      "AAsset_read",
+      "ANativeWindow_fromSurface",
+      "ANativeWindow_getHeight",
+      "ANativeWindow_getWidth",
+      "ANativeWindow_release",
+      "eglBindAPI",
+      "eglChooseConfig",
+      "eglCreateContext",
+      "eglCreatePbufferSurface",
+      "eglCreateWindowSurface",
+      "eglDestroyContext",
+      "eglDestroySurface",
+      "eglGetCurrentContext",
+      "eglGetCurrentDisplay",
+      "eglGetCurrentSurface",
+      "eglGetDisplay",
+      "eglGetError",
+      "eglGetProcAddress",
+      "eglInitialize",
+      "eglMakeCurrent",
+      "eglQueryString",
+      "eglQuerySurface",
+      "eglSwapBuffers",
+      "glActiveTexture",
+      "glAttachShader",
+      "glBindAttribLocation",
+      "glBindBuffer",
+      "glBindFramebuffer",
+      "glBindRenderbuffer",
+      "glBindTexture",
+      "glBlendColor",
+      "glBlendEquation",
+      "glBlendFunc",
+      "glBufferData",
+      "glBufferSubData",
+      "glCheckFramebufferStatus",
+      "glClear",
+      "glClearColor",
+      "glClearStencil",
+      "glColorMask",
+      "glCompileShader",
+      "glCompressedTexImage2D",
+      "glCompressedTexSubImage2D",
+      "glCopyTexSubImage2D",
+      "glCreateProgram",
+      "glCreateShader",
+      "glCullFace",
+      "glDeleteBuffers",
+      "glDeleteFramebuffers",
+      "glDeleteProgram",
+      "glDeleteRenderbuffers",
+      "glDeleteShader",
+      "glDeleteTextures",
+      "glDepthMask",
+      "glDisable",
+      "glDisableVertexAttribArray",
+      "glDrawArrays",
+      "glDrawElements",
+      "glEnable",
+      "glEnableVertexAttribArray",
+      "glFinish",
+      "glFlush",
+      "glFramebufferRenderbuffer",
+      "glFramebufferTexture2D",
+      "glFrontFace",
+      "glGenBuffers",
+      "glGenFramebuffers",
+      "glGenRenderbuffers",
+      "glGenTextures",
+      "glGenerateMipmap",
+      "glGetBufferParameteriv",
+      "glGetError",
+      "glGetFramebufferAttachmentParameteriv",
+      "glGetIntegerv",
+      "glGetProgramInfoLog",
+      "glGetProgramiv",
+      "glGetRenderbufferParameteriv",
+      "glGetShaderInfoLog",
+      "glGetShaderPrecisionFormat",
+      "glGetShaderiv",
+      "glGetString",
+      "glGetUniformLocation",
+      "glIsTexture",
+      "glLineWidth",
+      "glLinkProgram",
+      "glPixelStorei",
+      "glReadPixels",
+      "glRenderbufferStorage",
+      "glScissor",
+      "glShaderSource",
+      "glStencilFunc",
+      "glStencilFuncSeparate",
+      "glStencilMask",
+      "glStencilMaskSeparate",
+      "glStencilOp",
+      "glStencilOpSeparate",
+      "glTexImage2D",
+      "glTexParameterf",
+      "glTexParameterfv",
+      "glTexParameteri",
+      "glTexParameteriv",
+      "glTexSubImage2D",
+      "glUniform1f",
+      "glUniform1fv",
+      "glUniform1i",
+      "glUniform1iv",
+      "glUniform2f",
+      "glUniform2fv",
+      "glUniform2i",
+      "glUniform2iv",
+      "glUniform3f",
+      "glUniform3fv",
+      "glUniform3i",
+      "glUniform3iv",
+      "glUniform4f",
+      "glUniform4fv",
+      "glUniform4i",
+      "glUniform4iv",
+      "glUniformMatrix2fv",
+      "glUniformMatrix3fv",
+      "glUniformMatrix4fv",
+      "glUseProgram",
+      "glVertexAttrib1f",
+      "glVertexAttrib2fv",
+      "glVertexAttrib3fv",
+      "glVertexAttrib4fv",
+      "glVertexAttribPointer",
+      "glViewport",
+      "longjmp",
+      "srand",
+  };
+  for (const char *symbol : platform_graphics_symbols) {
+    external_symbols_[symbol] = token;
+    SetExternalName(token, symbol);
     ++token;
   }
   std::string environment_error;
@@ -784,13 +928,8 @@ bool NativeRuntime::ResolveGuestRam(uint64_t address, uint64_t *begin,
 }
 
 uint64_t NativeRuntime::GuestCStringLength(uint64_t address) const {
-  uint64_t length = 0;
-  uint8_t value = 0;
-  while (length < (1u << 20) &&
-         address_space_.ReadU8(address + length, &value) && value != 0) {
-    ++length;
-  }
-  return length;
+  return address_space_.CStringLength(static_cast<uintptr_t>(address),
+                                      1u << 20);
 }
 
 bool NativeRuntime::PrepareJniShell(std::string *error) {
@@ -807,7 +946,7 @@ bool NativeRuntime::PrepareJniShell(std::string *error) {
     return false;
   constexpr uint64_t kGetEnvOffset = 0x30;
   const uint64_t get_env_token = kExternalThunkBase + 0x10000;
-  external_names_[get_env_token] = "jni:GetEnv";
+  SetExternalName(get_env_token, "jni:GetEnv");
   if (!address_space_.WriteU64(java_vm, java_vm_table) ||
       !address_space_.WriteU64(java_vm_table + kGetEnvOffset, get_env_token)) {
     if (error != nullptr)
@@ -858,7 +997,7 @@ NativeCallResult NativeRuntime::CallJniOnLoad() {
 
 uint64_t NativeRuntime::RegisterExternalThunk(const std::string &logical_name) {
   const uint64_t token = next_external_token_++;
-  external_names_[token] = logical_name;
+  SetExternalName(token, logical_name);
   return token;
 }
 
@@ -873,7 +1012,7 @@ bool NativeRuntime::FindExternalSymbol(const std::string &name,
     }
   }
   for (const auto &entry : external_names_) {
-    if (entry.second == name) {
+    if (entry.second.name == name) {
       *token = entry.first;
       return true;
     }
@@ -886,7 +1025,7 @@ bool NativeRuntime::ExternalNameForToken(uint64_t token,
   auto found = external_names_.find(token);
   if (found == external_names_.end() || name == nullptr)
     return false;
-  *name = found->second;
+  *name = found->second.name;
   return true;
 }
 
@@ -911,7 +1050,10 @@ uint64_t NativeRuntime::CurrentGuestJniEnv() const {
   const GuestThread *thread = threads_->Current();
   if (thread == nullptr)
     return guest_jni_env_;
-  return thread->jni_attached() ? thread->jni_env() : 0;
+  if (!thread->jni_attached()) return 0;
+  // Guest 线程的 jni_env 槽位只是占位（未写入函数表指针），统一返回已发布
+  // 函数表的主线程 JNIEnv 槽位，与 Java->native 调用的 env 参数保持一致。
+  return guest_jni_env_ != 0 ? guest_jni_env_ : thread->jni_env();
 }
 
 uint64_t NativeRuntime::AttachCurrentGuestThread() {
@@ -1000,6 +1142,15 @@ bool NativeRuntime::RunThreadKeyDestructors(GuestThread &thread, A64Cpu &cpu,
   return true;
 }
 
+void NativeRuntime::SetExternalName(uint64_t token, const std::string& name) {
+  ExternalNameEntry& entry = external_names_[token];
+  entry.name = name;
+  const uint64_t offset = token - kExternalThunkBase;
+  if (offset < external_fast_.size()) {
+    external_fast_[offset] = &entry;
+  }
+}
+
 bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
                                    std::string *error) {
   enum Route : uint8_t {
@@ -1016,27 +1167,102 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     kRouteKill = 11,
     kRouteFallback = 12,
   };
-  auto it = external_names_.find(token);
-  if (it == external_names_.end()) {
-    if (error != nullptr) {
-      *error = "nativevm: unknown external thunk 0x" + std::to_string(token);
+  ExternalNameEntry* entry = nullptr;
+  const uint64_t token_offset = token - kExternalThunkBase;
+  if (token_offset < external_fast_.size()) entry = external_fast_[token_offset];
+  if (entry == nullptr) {
+    auto it = external_names_.find(token);
+    if (it == external_names_.end()) {
+      if (error != nullptr) {
+        *error = "nativevm: unknown external thunk 0x" + std::to_string(token);
+      }
+      return false;
     }
-    return false;
+    entry = &it->second;
   }
-  const std::string name = it->second;
+  const std::string& name = entry->name;
   GuestThread *current_thread = threads_->Current();
   // 每个 thunk 的符号类型固定：首次调用路由并记住，后续直接走对应分派，
   // 避免逐次线性扫描全部 string/math 符号和七个分派函数。
-  uint8_t route = 0;
-  {
-    std::lock_guard<std::mutex> route_lock(external_routes_mutex_);
-    auto route_it = external_routes_.find(token);
-    if (route_it != external_routes_.end()) route = route_it->second;
-  }
+  uint8_t route = entry->route.load(std::memory_order_relaxed);
   auto remember_route = [&](uint8_t value) {
-    std::lock_guard<std::mutex> route_lock(external_routes_mutex_);
-    external_routes_[token] = value;
+    entry->route.store(value, std::memory_order_relaxed);
   };
+  // 高频纯内存/字符串函数直通快路径：不构造 std::string、不做字符串名比较，
+  // 单次 span 校验后直接操作 guest 内存（多区间/异常输入走原慢路径兜底）。
+  enum { kRouteStrchr = 13, kRouteMemcpy = 14, kRouteMemset = 15, kRouteStrlen = 16 };
+  if (route == kRouteStrchr || (route == 0 && name == "strchr")) {
+    if (route == 0) remember_route(kRouteStrchr);
+    const uint64_t address = cpu.ReadX(0);
+    const uint8_t needle = static_cast<uint8_t>(cpu.ReadX(1));
+    if (address == 0) {
+      if (error != nullptr) *error = "nativevm: strchr input fault";
+      return false;
+    }
+    constexpr size_t kLimit = 1u << 20;
+    size_t total = 0;
+    while (total < kLimit) {
+      const size_t span = address_space_.ReadableBytesFrom(address + total, kLimit - total);
+      if (span == 0) {
+        if (error != nullptr) *error = "nativevm: strchr input fault";
+        return false;
+      }
+      const uint8_t* data = reinterpret_cast<const uint8_t*>(address + total);
+      for (size_t i = 0; i < span; ++i) {
+        if (data[i] == needle) {
+          cpu.SetReturnValue(address + total + i);
+          return true;
+        }
+        if (data[i] == 0) {
+          cpu.SetReturnValue(0);
+          return true;
+        }
+      }
+      total += span;
+    }
+    cpu.SetReturnValue(0);
+    return true;
+  }
+  if (route == kRouteMemcpy ||
+      (route == 0 && (name == "memcpy" || name == "__memcpy_chk"))) {
+    if (route == 0) remember_route(kRouteMemcpy);
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t source = cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(2);
+    if (count == 0) { cpu.SetReturnValue(destination); return true; }
+    const bool fast = address_space_.ReadableBytesFrom(source, count) >= count &&
+                      address_space_.WritableBytesFrom(destination) >= count;
+    if (!fast && (!address_space_.IsReadable(source, count) ||
+                  !address_space_.IsWritable(destination, count))) {
+      if (error != nullptr) *error = "nativevm: memcpy memory fault";
+      return false;
+    }
+    std::memmove(reinterpret_cast<void*>(destination),
+                 reinterpret_cast<const void*>(source), count);
+    cpu.SetReturnValue(destination);
+    return true;
+  }
+  if (route == kRouteMemset ||
+      (route == 0 && (name == "memset" || name == "__memset_chk"))) {
+    if (route == 0) remember_route(kRouteMemset);
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t count = cpu.ReadX(2);
+    if (count == 0) { cpu.SetReturnValue(destination); return true; }
+    const bool fast = address_space_.WritableBytesFrom(destination) >= count;
+    if (!fast && !address_space_.IsWritable(destination, count)) {
+      if (error != nullptr) *error = "nativevm: memset memory fault";
+      return false;
+    }
+    std::memset(reinterpret_cast<void*>(destination),
+                static_cast<int>(cpu.ReadX(1)), count);
+    cpu.SetReturnValue(destination);
+    return true;
+  }
+  if (route == kRouteStrlen || (route == 0 && name == "strlen")) {
+    if (route == 0) remember_route(kRouteStrlen);
+    cpu.SetReturnValue(GuestCStringLength(cpu.ReadX(0)));
+    return true;
+  }
   if (route == kRouteString) {
     const bool ok = HandleGuestStringSymbol(name, cpu, address_space_,
                                             *threads_, current_thread, error);
@@ -1153,8 +1379,11 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     }
     return signals_->HandleExternal(name, cpu, error);
   }
-  if (signals_ != nullptr &&
-      (route == kRouteSignal || GuestSignalDispatcher::IsSignalSymbol(name))) {
+  if (route == kRouteSignal) {
+    return signals_->HandleExternal(name, cpu, error);
+  }
+  if (route == 0 && signals_ != nullptr &&
+      GuestSignalDispatcher::IsSignalSymbol(name)) {
     remember_route(kRouteSignal);
     return signals_->HandleExternal(name, cpu, error);
   }
@@ -1322,6 +1551,8 @@ NativeRuntime::CallAddress(uint64_t address,
   GuestThreadResult run = threads_->Run(main_thread_, address, arguments);
   result.ok = run.ok;
   result.value = run.value;
+  result.float_value = main_thread_->cpu().ReadFloat(0);
+  result.double_value = main_thread_->cpu().ReadDouble(0);
   result.steps = run.steps;
   result.first_pc = run.first_pc;
   result.last_pc = run.last_pc;
@@ -1344,3 +1575,5 @@ NativeRuntime::CallAddress(uint64_t address,
 }
 
 } // namespace dexvm::nativevm
+
+

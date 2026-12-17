@@ -33,12 +33,37 @@ public final class FontBridge {
     static final int OP_FONT_METRICS = 5;
 
     private static final Map<Long, Typeface> TYPEFACES = new HashMap<>();
-    private static final ThreadLocal<Paint> PAINTS = new ThreadLocal<Paint>() {
+
+    /** 字体 worker 线程复用的 Paint，避免每次度量重复设置相同 typeface/字号。 */
+    private static final class WorkerPaint {
+        final Paint paint;
+        long handle = Long.MIN_VALUE;
+        float size = -1f;
+
+        WorkerPaint() {
+            paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+            paint.setLinearText(false);
+        }
+
+        Paint prepare(long handle, float sizePx) {
+            if (this.handle != handle) {
+                Typeface tf = handle == 0 ? null : TYPEFACES.get(handle);
+                paint.setTypeface(tf);
+                this.handle = handle;
+            }
+            float s = sizePx > 0 ? sizePx : 15f;
+            if (this.size != s) {
+                paint.setTextSize(s);
+                this.size = s;
+            }
+            return paint;
+        }
+    }
+
+    private static final ThreadLocal<WorkerPaint> PAINTS = new ThreadLocal<WorkerPaint>() {
         @Override
-        protected Paint initialValue() {
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
-            p.setLinearText(false);
-            return p;
+        protected WorkerPaint initialValue() {
+            return new WorkerPaint();
         }
     };
     private static long sNextHandle = 1;
@@ -152,11 +177,7 @@ public final class FontBridge {
     public static float measureText(long handle, String text, float sizePx) {
         if (text == null) return 0f;
         try {
-            Paint p = PAINTS.get();
-            Typeface tf = handle == 0 ? null : TYPEFACES.get(handle);
-            p.setTypeface(tf);
-            p.setTextSize(sizePx > 0 ? sizePx : 15f);
-            return p.measureText(text);
+            return PAINTS.get().prepare(handle, sizePx).measureText(text);
         } catch (Throwable t) {
             return -1f;
         }
@@ -166,11 +187,7 @@ public final class FontBridge {
     public static boolean fontMetrics(long handle, float sizePx, int[] out) {
         if (out == null || out.length < 5) return false;
         try {
-            Paint p = PAINTS.get();
-            Typeface tf = handle == 0 ? null : TYPEFACES.get(handle);
-            p.setTypeface(tf);
-            p.setTextSize(sizePx > 0 ? sizePx : 15f);
-            Paint.FontMetricsInt fm = p.getFontMetricsInt();
+            Paint.FontMetricsInt fm = PAINTS.get().prepare(handle, sizePx).getFontMetricsInt();
             out[0] = fm.top;
             out[1] = fm.ascent;
             out[2] = fm.descent;

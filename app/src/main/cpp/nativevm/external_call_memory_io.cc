@@ -5,6 +5,18 @@ namespace dexvm::nativevm {
 
 bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   *handled = false;
+  auto readable = [&](uint64_t address, size_t count) {
+    if (count == 0) return true;
+    return address_space_.ReadableBytesFrom(static_cast<uintptr_t>(address),
+                                            count) >= count ||
+           address_space_.IsReadable(address, count);
+  };
+  auto writable = [&](uint64_t address, size_t count) {
+    if (count == 0) return true;
+    return address_space_.WritableBytesFrom(static_cast<uintptr_t>(address)) >=
+               count ||
+           address_space_.IsWritable(address, count);
+  };
   auto finish = [&](bool value) {
     *handled = true;
     return value;
@@ -14,7 +26,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   if (name == "memset" || name == "__memset_chk") {
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t count = cpu.ReadX(2);
-    if (!address_space_.IsWritable(destination, count)) {
+    if (!writable(destination, count)) {
       if (error != nullptr)
         *error = "nativevm: memset memory fault";
       return finish(false);
@@ -30,8 +42,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     if (count == 0) {
       return finish(set_result(destination));
     }
-    if (!address_space_.IsReadable(source, count) ||
-        !address_space_.IsWritable(destination, count)) {
+    if (!readable(source, count) || !writable(destination, count)) {
       if (error != nullptr)
         *error = "nativevm: memcpy memory fault";
       return finish(false);
@@ -75,8 +86,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     if (count == 0) {
       return finish(set_result(destination));
     }
-    if (!address_space_.IsReadable(source, count) ||
-        !address_space_.IsWritable(destination, count)) {
+    if (!readable(source, count) || !writable(destination, count)) {
       if (error != nullptr) {
         const uint64_t return_address = cpu.ReadX(30);
         uint64_t return_offset = return_address;
@@ -124,21 +134,39 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     } else {
       const uint64_t limit = name == "strncmp" ? cpu.ReadX(2) : (1u << 20);
       uint64_t index = 0;
-      for (; index < limit; ++index) {
-        uint8_t a = 0;
-        uint8_t b = 0;
-        if (!address_space_.ReadU8(left + index, &a) ||
-            !address_space_.ReadU8(right + index, &b)) {
+      while (index < limit) {
+        const size_t span = static_cast<size_t>(std::min<uint64_t>(
+            limit - index,
+            std::min<uint64_t>(
+                address_space_.ReadableBytesFrom(
+                    static_cast<uintptr_t>(left + index), limit - index),
+                address_space_.ReadableBytesFrom(
+                    static_cast<uintptr_t>(right + index), limit - index))));
+        if (span == 0) {
           if (error != nullptr)
             *error = "nativevm: strcmp memory fault";
           return finish(false);
         }
-        if (a != b) {
-          result = static_cast<int>(a) - static_cast<int>(b);
+        const char* a = reinterpret_cast<const char*>(left + index);
+        const char* b = reinterpret_cast<const char*>(right + index);
+        const void* a_zero = std::memchr(a, 0, span);
+        const size_t check = a_zero != nullptr
+                                 ? static_cast<size_t>(
+                                       static_cast<const char*>(a_zero) - a) + 1
+                                 : span;
+        const int diff = std::memcmp(a, b, check);
+        if (diff != 0) {
+          for (size_t i = 0; i < check; ++i) {
+            if (a[i] != b[i]) {
+              result = static_cast<int>(static_cast<unsigned char>(a[i])) -
+                       static_cast<int>(static_cast<unsigned char>(b[i]));
+              break;
+            }
+          }
           break;
         }
-        if (a == 0)
-          break;
+        if (a_zero != nullptr) break;
+        index += span;
       }
     }
     return finish(
@@ -148,12 +176,21 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     const uint64_t address = cpu.ReadX(0);
     const uint8_t needle = static_cast<uint8_t>(cpu.ReadX(1));
     const uint64_t count = cpu.ReadX(2);
-    for (uint64_t i = 0; i < count; ++i) {
-      uint8_t value = 0;
-      if (!address_space_.ReadU8(address + i, &value))
-        break;
-      if (value == needle)
-        return finish(set_result(address + i));
+    uint64_t offset = 0;
+    while (offset < count) {
+      const size_t span = address_space_.ReadableBytesFrom(
+          static_cast<uintptr_t>(address + offset),
+          static_cast<size_t>(count - offset));
+      if (span == 0) break;
+      const void* hit = std::memchr(reinterpret_cast<const void*>(address + offset),
+                                    needle, span);
+      if (hit != nullptr) {
+        return finish(set_result(
+            address + offset +
+            static_cast<uint64_t>(static_cast<const char*>(hit) -
+                                  reinterpret_cast<const char*>(address + offset))));
+      }
+      offset += span;
     }
     return finish(set_result(0));
   }

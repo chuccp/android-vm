@@ -19,7 +19,12 @@ public class SQLiteCursor extends SimpleCursor {
     }
 
     private static String[] parseColumns(SQLiteQuery query) {
+        if (query != null && query.columns != null) return query.columns;
         return new String[0];
+    }
+
+    public void fillRows(String[] columns, java.util.List<Object[]> rows) {
+        fill(columns, rows);
     }
 
     public void setFillWindowForwardOnly(boolean forwardOnly) {

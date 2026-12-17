@@ -248,9 +248,10 @@ struct NativeRuntime::ExternalCallContext {
     return set_result(result.value);
   }
   std::string read_string(uint64_t address) {
-    const uint64_t length = GuestCStringLength(address);
-    std::string value(length, '\0');
-    if (length != 0 && !address_space_.Read(address, value.data(), length)) {
+    std::string value;
+    if (address_space_.ReadCString(static_cast<uintptr_t>(address), 1u << 20,
+                                   &value) !=
+        GuestAddressSpace::CStringReadResult::kOk) {
       value.clear();
     }
     return value;

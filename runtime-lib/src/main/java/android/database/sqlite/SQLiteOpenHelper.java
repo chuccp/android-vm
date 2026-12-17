@@ -3,7 +3,7 @@ package android.database.sqlite;
 import android.content.Context;
 import android.database.DatabaseErrorHandler;
 
-/** Minimal Android-compatible SQLiteOpenHelper surface backed by SQLiteDatabase. */
+/** AOSP-shaped SQLiteOpenHelper backed by the host SQLite bridge. */
 public abstract class SQLiteOpenHelper {
     private final Context mContext;
     private final String mName;
@@ -31,10 +31,12 @@ public abstract class SQLiteOpenHelper {
     public String getDatabaseName() { return mName; }
 
     public void setWriteAheadLoggingEnabled(boolean enabled) {
-        mWriteAheadLoggingEnabled = enabled;
-        if (mDatabase != null) {
-            if (enabled) mDatabase.enableWriteAheadLogging();
-            else mDatabase.disableWriteAheadLogging();
+        synchronized (this) {
+            mWriteAheadLoggingEnabled = enabled;
+            if (mDatabase != null && mDatabase.isOpen()) {
+                if (enabled) mDatabase.enableWriteAheadLogging();
+                else mDatabase.disableWriteAheadLogging();
+            }
         }
     }
 
@@ -45,22 +47,47 @@ public abstract class SQLiteOpenHelper {
             if (mDatabase != null && mDatabase.isOpen()) return mDatabase;
             SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(
                     mName == null ? ":memory:" : mName, mContext, mFactory, mErrorHandler);
-            db.setWriteAheadLoggingEnabledCompat(mWriteAheadLoggingEnabled);
-            int version = db.getVersion();
-            if (version != mNewVersion) {
-                if (version == 0) {
-                    onCreate(db);
-                } else if (version > mNewVersion) {
-                    onDowngrade(db, version, mNewVersion);
-                } else {
-                    onUpgrade(db, version, mNewVersion);
+            boolean success = false;
+            try {
+                if (db.isReadOnly()) {
+                    throw new SQLiteException("attempt to configure a read-only database");
                 }
-                db.setVersion(mNewVersion);
+                db.setWriteAheadLoggingEnabledCompat(mWriteAheadLoggingEnabled);
+                onConfigure(db);
+                int version = db.getVersion();
+                if (version != mNewVersion) {
+                    if (mNewVersion <= 0) {
+                        throw new SQLiteException("Version must be >= 1, was " + mNewVersion);
+                    }
+                    db.beginTransaction();
+                    try {
+                        if (version == 0) {
+                            onCreate(db);
+                        } else {
+                            if (version > mNewVersion) {
+                                onDowngrade(db, version, mNewVersion);
+                            } else {
+                                onUpgrade(db, version, mNewVersion);
+                            }
+                        }
+                        db.setVersion(mNewVersion);
+                        db.setTransactionSuccessful();
+                    } finally {
+                        db.endTransaction();
+                    }
+                }
+                onOpen(db);
+                mDatabase = db;
+                success = true;
+                return db;
+            } finally {
+                if (!success) {
+                    try {
+                        db.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
-            onConfigure(db);
-            onOpen(db);
-            mDatabase = db;
-            return db;
         }
     }
 

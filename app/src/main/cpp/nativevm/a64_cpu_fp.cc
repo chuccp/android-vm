@@ -2589,6 +2589,10 @@ bool A64Cpu::ExecuteAtomicMemory(uint32_t instruction,
       }
       WriteZ(first_register, first, size == 8);
       if (pair) WriteX(second_register, second);
+      if (!exclusive_monitor_registered_) {
+        address_space_.AcquireExclusiveMonitor();
+        exclusive_monitor_registered_ = true;
+      }
       exclusive_address_ = address;
       exclusive_epoch_ = address_space_.MemoryEpoch();
       exclusive_size_ = size;

@@ -650,6 +650,27 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
   for (size_t i = 0; i < argument_count && i < 8; ++i) {
     WriteX(static_cast<int>(i), arguments[i]);
   }
+  // AAPCS64：第 9 个及之后的整数/指针参数经栈传递（调用者分配 16 字节对齐
+  // 参数区，被调方在 [sp, #offset] 读取）。未铺栈参数区会让多参 native 方法
+  // 读取到栈顶边界页外。返回时恢复栈指针，保持嵌套/连续 Call 的上下文干净。
+  const uint64_t saved_entry_sp = context_.sp;
+  struct StackArgRestore {
+    A64ThreadContext* ctx;
+    uint64_t sp;
+    ~StackArgRestore() { ctx->sp = sp; }
+  } stack_arg_restore{&context_, saved_entry_sp};
+  if (argument_count > 8) {
+    const size_t extra = argument_count - 8;
+    const uint64_t area = (static_cast<uint64_t>(extra) * 8u + 15u) & ~uint64_t{15};
+    const uint64_t new_sp = (context_.sp - area) & ~uint64_t{15};
+    for (size_t i = 8; i < argument_count; ++i) {
+      if (!WriteMemoryValue(new_sp + static_cast<uint64_t>(i - 8) * 8u, 8,
+                            arguments[i], "stack argument", &result.error)) {
+        return result;
+      }
+    }
+    context_.sp = new_sp;
+  }
   // 仅按 recent_count 读写已写入槽位，无需每次 native Call 清零 2KB 环形缓冲。
   std::array<uint64_t, 256> recent_pcs;
   std::array<uint32_t, 256> recent_instructions;

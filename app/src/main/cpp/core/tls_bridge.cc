@@ -6,6 +6,7 @@
 //   - 宿主探针：服务线程直接使用 TlsTakeRequest/TlsDeliverReply（OpenSSL 在
 //     探针 TU 内，core 不引入 TLS 库依赖）。
 #include "core/tls_bridge.h"
+#include "core/diag_log.h"
 
 #include "core/boot_network.h"
 
@@ -34,7 +35,7 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
-#define TLS_LOG(...) __android_log_print(ANDROID_LOG_INFO, "DexVmTlsBridge", __VA_ARGS__)
+#define TLS_LOG(...) DEXVM_VERBOSE_LOGI("DexVmTlsBridge", __VA_ARGS__)
 #else
 #define TLS_LOG(...) \
   do {               \

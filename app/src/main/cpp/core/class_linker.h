@@ -55,7 +55,9 @@ struct DexCache {
 // 非原子指针读写竞争。重复解析只会产生同一/幂等结果，后写覆盖即可。
 template <typename T>
 inline T* DexCacheLoad(T* const& slot) {
-  return __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+  // 缓存槽只增不复用；ARM64 指针依赖加载保证解引用顺序，普通加载即可
+  // 避免每个字段/方法/字符串访问都执行 ldar 屏障。
+  return __atomic_load_n(&slot, __ATOMIC_RELAXED);
 }
 template <typename T>
 inline void DexCacheStore(T*& slot, T* value) {
