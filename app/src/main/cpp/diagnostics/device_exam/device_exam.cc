@@ -1540,8 +1540,26 @@ VObject* AppModeApplicationInfo(VMState& state) {
   return info;
 }
 
-Value I_GetPackageInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+bool ExamPackageInstalled(const std::string& pkg) {
+  if (pkg.empty()) return false;
+  if (pkg == "android") return true;
+  const std::string self = dexvm::runtime::GetContextPackageName();
+  return !self.empty() && self == pkg;
+}
+
+Value I_GetPackageInfo(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "packageName");
+    *ok = false;
+    return r;
+  }
+  const std::string pkg = static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  if (!ExamPackageInstalled(pkg)) {
+    state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;", pkg);
+    *ok = false;
+    return r;
+  }
   VObject* info = CurrentExam() != nullptr ? CurrentExam()->package_info : nullptr;
   if (info == nullptr) info = AppModePackageInfo(state);
   r.ref = info;
@@ -1562,8 +1580,19 @@ Value I_GetPackageName(VMState& state, VObject*, const Value*, size_t, bool* ok)
   }
   return r;
 }
-Value I_GetApplicationInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+Value I_GetApplicationInfo(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "packageName");
+    *ok = false;
+    return r;
+  }
+  const std::string pkg = static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  if (!ExamPackageInstalled(pkg)) {
+    state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;", pkg);
+    *ok = false;
+    return r;
+  }
   VObject* info = CurrentExam() != nullptr ? CurrentExam()->application_info : nullptr;
   if (info == nullptr) info = AppModeApplicationInfo(state);
   r.ref = info;
@@ -1830,6 +1859,84 @@ Value I_SignatureToByteArray(VMState& state, VObject* self, const Value*, size_t
   r.ref = arr;
   return r;
 }
+// AOSP Signature.toCharsString()：证书字节的十六进制串。微信 SDK 的
+// WXApiImplComm.validateAppSignature 直接调用它做签名比对（缺方法会抛
+// NoSuchMethodError 让 DealLoginActivity 的 onResume 失败）。
+Value I_SignatureToCharsString(VMState& state, VObject* self, const Value*, size_t, bool* ok) {
+  Value r{};
+  *ok = true;
+  if (self == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Signature.toCharsString on null");
+    *ok = false;
+    return r;
+  }
+  ObjHeader* arr = nullptr;
+  std::memcpy(&arr, self->field_data() + 0, sizeof(arr));  // mSignature @0
+  const VArray* bytes = reinterpret_cast<const VArray*>(arr);
+  static const char kHex[] = "0123456789abcdef";
+  std::string out;
+  if (bytes != nullptr && bytes->length > 0) {
+    out.resize(static_cast<size_t>(bytes->length) * 2);
+    for (int32_t i = 0; i < bytes->length; ++i) {
+      const int v = static_cast<int>(bytes->load_raw(i) & 0xFF);
+      out[static_cast<size_t>(i) * 2] = kHex[v >> 4];
+      out[static_cast<size_t>(i) * 2 + 1] = kHex[v & 0x0F];
+    }
+  }
+  std::u16string u(out.begin(), out.end());
+  r.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(u));
+  return r;
+}
+Value I_SignatureEquals(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  Value r{};
+  *ok = true;
+  if (self == nullptr || n < 1 || args[0].ref == nullptr) {
+    r.i = self == args[0].ref ? 1 : 0;
+    return r;
+  }
+  VObject* other = reinterpret_cast<VObject*>(args[0].ref);
+  if (other->klass != self->klass) {
+    r.i = 0;
+    return r;
+  }
+  ObjHeader* a = nullptr;
+  ObjHeader* b = nullptr;
+  std::memcpy(&a, self->field_data() + 0, sizeof(a));
+  std::memcpy(&b, other->field_data() + 0, sizeof(b));
+  const VArray* aa = reinterpret_cast<const VArray*>(a);
+  const VArray* bb = reinterpret_cast<const VArray*>(b);
+  if (aa == bb) {
+    r.i = 1;
+  } else if (aa == nullptr || bb == nullptr || aa->length != bb->length) {
+    r.i = 0;
+  } else {
+    bool same = true;
+    for (int32_t i = 0; i < aa->length; ++i) {
+      if ((aa->load_raw(i) & 0xFF) != (bb->load_raw(i) & 0xFF)) {
+        same = false;
+        break;
+      }
+    }
+    r.i = same ? 1 : 0;
+  }
+  return r;
+}
+Value I_SignatureHashCode(VMState&, VObject* self, const Value*, size_t, bool* ok) {
+  Value r{};
+  *ok = true;
+  if (self == nullptr) return r;
+  ObjHeader* a = nullptr;
+  std::memcpy(&a, self->field_data() + 0, sizeof(a));
+  const VArray* bytes = reinterpret_cast<const VArray*>(a);
+  int32_t hash = 1;
+  if (bytes != nullptr) {
+    for (int32_t i = 0; i < bytes->length; ++i) {
+      hash = 31 * hash + static_cast<int8_t>(bytes->load_raw(i) & 0xFF);
+    }
+  }
+  r.i = hash;
+  return r;
+}
 Value I_SigningHasMultipleSigners(VMState&, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Value r{};
@@ -2054,7 +2161,14 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   if (sig_cls != nullptr) {
     AddField(sig_cls, "mSignature", "[B", 0);
     AddIntrinsic(sig_cls, "toByteArray", {}, "[B", kPublic, I_SignatureToByteArray);
-    added->push_back("method Signature.toByteArray()");
+    AddIntrinsic(sig_cls, "toCharsString", {}, "Ljava/lang/String;", kPublic,
+                 I_SignatureToCharsString);
+    AddIntrinsic(sig_cls, "toString", {}, "Ljava/lang/String;", kPublic,
+                 I_SignatureToCharsString);
+    AddIntrinsic(sig_cls, "equals", {"Ljava/lang/Object;"}, "Z", kPublic,
+                 I_SignatureEquals);
+    AddIntrinsic(sig_cls, "hashCode", {}, "I", kPublic, I_SignatureHashCode);
+    added->push_back("method Signature.{toByteArray,toCharsString,equals,hashCode}");
   }
   VClass* signing_info = make("Landroid/content/pm/SigningInfo;", object, 8);
   if (signing_info != nullptr) {
@@ -2972,6 +3086,31 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     ProgressAppend("apk native libs: index FAILED: " + so_err);
   } else {
     ProgressAppend("apk native libs: index ok");
+    // AOSP PackageManager 安装语义：应用安装时 nativeLibraryDir 即包含该 APK
+    // lib/<abi>/ 的全部 .so（DirectorySoSource/SoLoader 直接枚举目录并检查
+    // File.exists，而不会走 System.loadLibrary 的按需提取）。此前只在首次
+    // loadLibrary 时单库提取，SoLoader 找不到 libimagepipeline.so 导致 Fresco
+    // NativeMemoryChunk <clinit> 失败。这里一次性补齐缺失库（已存在跳过）。
+    size_t extracted = 0;
+    size_t failed = 0;
+    std::string extract_err;
+    for (const auto& entry : ctx.so_index.entries()) {
+      const std::string dest =
+          ctx.native_lib_dir + "/" + BaseName(entry.name);
+      if (FileExists(dest)) continue;
+      std::string one_err;
+      if (ctx.so_index.ExtractTo(entry, dest, &one_err)) {
+        extracted++;
+      } else {
+        failed++;
+        if (extract_err.empty()) extract_err = entry.name + ": " + one_err;
+      }
+    }
+    if (extracted != 0 || failed != 0) {
+      ProgressAppend("apk native libs: extracted " + std::to_string(extracted) +
+                     " failed=" + std::to_string(failed) +
+                     (extract_err.empty() ? std::string() : " first=" + extract_err));
+    }
   }
   // guest JNI 面（壳 native System.loadLibrary -> JNI_OnLoad(VM JNIEnvExt)）
   dexvm::jni::JavaVMExt vm;

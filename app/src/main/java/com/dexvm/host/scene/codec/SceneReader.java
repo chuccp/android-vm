@@ -278,6 +278,7 @@ final class SceneReader {
         node.rating = in.getFloat();
         node.accentColor = in.getInt();
         node.iconTint = in.getInt();
+        node.imageTint = in.getInt();
         node.scrollAxis = in.get() & 0xFF;
         node.scrollState = in.get() & 0xFF;
         node.viewportOwner = in.get() & 0xFF;
@@ -355,8 +356,15 @@ final class SceneReader {
                 }
             }
             if (key == SceneSemantics.PROPERTY_KEY_PLATFORM_WIDGET
-                    || key == SceneSemantics.PROPERTY_KEY_OVERLAY_TOKEN) {
+                    || key == SceneSemantics.PROPERTY_KEY_OVERLAY_TOKEN
+                    || key == SceneSemantics.PROPERTY_KEY_HINT_COLOR) {
                 if (type != SceneSemantics.PROPERTY_TYPE_U32) {
+                    throw new IllegalArgumentException("scene property type mismatch");
+                }
+                node.typedProperties.put(key,
+                        new SceneTypedProperty(key, type, payload));
+            } else if (key == SceneSemantics.PROPERTY_KEY_HINT_TEXT) {
+                if (type != SceneSemantics.PROPERTY_TYPE_STRING_UTF8) {
                     throw new IllegalArgumentException("scene property type mismatch");
                 }
                 node.typedProperties.put(key,

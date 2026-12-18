@@ -38,6 +38,11 @@ using dexvm::runtime::object_access::FindInstanceField;
 using dexvm::runtime::object_access::GetRefField;
 using dexvm::runtime::object_access::SetRefField;
 
+struct LifecycleDispatchScope {
+  LifecycleDispatchScope() { dexvm::runtime::PushLifecycleDispatch(); }
+  ~LifecycleDispatchScope() { dexvm::runtime::PopLifecycleDispatch(); }
+};
+
 // AOSP PackageParser 相对名展开：'.X' -> pkg.X；含 '.' 原样；否则 pkg.X。
 std::string ExpandName(const std::string& pkg, const std::string& name) {
   if (name.empty()) return name;
@@ -338,7 +343,8 @@ bool LifecycleDriver::Instantiate(const std::string& class_name, VObject** out) 
 }
 
 bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* intent,
-                                     VObject** out) {
+                                     VObject** out, bool auto_launched, int request_code) {
+  LifecycleDispatchScope lifecycle_scope;
   auto step_t = std::chrono::steady_clock::now();
   auto mark = [&](const char* step) {
     auto now = std::chrono::steady_clock::now();
@@ -358,9 +364,14 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
 
   VObject* next_activity = nullptr;
   if (!Instantiate(class_name, &next_activity)) return false;
+  dexvm::runtime::SetForegroundActivity(next_activity, auto_launched);
   mark("instantiate");
   if (VField* intent_f = FindInstanceField(next_activity->klass, "mIntent")) {
     SetRefField(next_activity, intent_f->offset, intent);
+  }
+  if (VField* rc_f = FindInstanceField(next_activity->klass, "mLaunchedRequestCode")) {
+    int32_t rc = request_code;
+    std::memcpy(next_activity->field_data() + rc_f->offset, &rc, sizeof(rc));
   }
   Value attach_args[4] = {};
   attach_args[0].ref = base_context_;
@@ -561,6 +572,7 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
 }
 
 bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
+  LifecycleDispatchScope lifecycle_scope;
   phases_.clear();
   error_.clear();
   ok_ = true;
@@ -808,6 +820,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
             *reason = error_;
             return false;
           }
+          dexvm::runtime::SetForegroundActivity(activity_, false);
           return true;
         })) {
       return false;
@@ -873,15 +886,20 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
       std::string launch_pkg;
       std::string launch_cls;
       ObjHeader* launch_intent = nullptr;
+      bool launch_from_lifecycle = false;
+      int launch_request_code = -1;
       if (!dexvm::runtime::TakePendingActivityLaunch(&launch_pkg, &launch_cls,
-                                                     &launch_intent)) {
+                                                     &launch_intent,
+                                                     &launch_from_lifecycle,
+                                                     &launch_request_code)) {
         break;
       }
       const std::string tag = "activity.launch[" +
                               dexvm::classpath::DescriptorToDot(launch_cls) + "]";
       VObject* next_activity = nullptr;
       if (!phase(tag, [&](std::string* reason) {
-            if (!LaunchActivity(launch_cls, launch_intent, &next_activity)) {
+            if (!LaunchActivity(launch_cls, launch_intent, &next_activity,
+                                launch_from_lifecycle, launch_request_code)) {
               *reason = error_;
               return false;
             }
@@ -914,6 +932,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
 }
 
 bool LifecycleDriver::ResumePendingActivities() {
+  LifecycleDispatchScope lifecycle_scope;
   bool launched = false;
   bool transitioned = false;
   auto run_phase = [this](const std::string& name,
@@ -940,15 +959,19 @@ bool LifecycleDriver::ResumePendingActivities() {
     std::string launch_pkg;
     std::string launch_cls;
     ObjHeader* launch_intent = nullptr;
+    bool launch_from_lifecycle = false;
+    int launch_request_code = -1;
     if (!dexvm::runtime::TakePendingActivityLaunch(
-            &launch_pkg, &launch_cls, &launch_intent)) {
+            &launch_pkg, &launch_cls, &launch_intent, &launch_from_lifecycle,
+            &launch_request_code)) {
       break;
     }
     VObject* next_activity = nullptr;
     const std::string tag = "activity.resume[" +
                             dexvm::classpath::DescriptorToDot(launch_cls) + "]";
     if (!run_phase(tag, [&](std::string* reason) {
-          if (!LaunchActivity(launch_cls, launch_intent, &next_activity)) {
+          if (!LaunchActivity(launch_cls, launch_intent, &next_activity,
+                              launch_from_lifecycle, launch_request_code)) {
             *reason = error_;
             return false;
           }
@@ -968,17 +991,55 @@ bool LifecycleDriver::ResumePendingActivities() {
     dexvm::runtime::VObject* finishing = dexvm::runtime::TakePendingActivityFinish();
     if (finishing == nullptr) break;
     if (finishing == activity_) {
+      int child_request_code = -1;
+      int child_result_code = 0;
+      ObjHeader* child_result_data = nullptr;
+      if (VField* f = FindInstanceField(activity_->klass, "mLaunchedRequestCode")) {
+        std::memcpy(&child_request_code, activity_->field_data() + f->offset, sizeof(int32_t));
+      }
+      if (VField* f = FindInstanceField(activity_->klass, "mResultCode")) {
+        std::memcpy(&child_result_code, activity_->field_data() + f->offset, sizeof(int32_t));
+      }
+      if (VField* f = FindInstanceField(activity_->klass, "mResultData")) {
+        child_result_data = GetRefField(activity_, f->offset);
+      }
+      if (child_result_data != nullptr && state_.heap != nullptr) {
+        state_.heap->Pin(child_result_data);
+      }
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "DexVmIntent",
+                          "finish top cls=%s stack=%zu req=%d res=%d",
+                          activity_->klass && activity_->klass->descriptor.c_str()
+                              ? activity_->klass->descriptor.c_str() : "?",
+                          activity_stack_.size(), child_request_code, child_result_code);
+#endif
       CallVirtualOn(activity_, "performPause", {}, "V", nullptr, 0, nullptr);
       CallVirtualOn(activity_, "performStop", {}, "V", nullptr, 0, nullptr);
+      dexvm::runtime::NoteActivityFinished(activity_);
       CallVirtualOn(activity_, "performDestroy", {}, "V", nullptr, 0, nullptr);
       activity_ = nullptr;
       if (!activity_stack_.empty()) {
         activity_ = activity_stack_.back();
         activity_stack_.pop_back();
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "DexVmIntent", "finish restore cls=%s remain=%zu",
+                            activity_->klass && activity_->klass->descriptor.c_str()
+                                ? activity_->klass->descriptor.c_str() : "?",
+                            activity_stack_.size());
+#endif
+        dexvm::runtime::SetForegroundActivity(activity_, false);
         if (!CallVirtualOn(activity_, "performRestart", {}, "V", nullptr, 0, nullptr)) {
           CallVirtualOn(activity_, "onRestart", {}, "V", nullptr, 0, nullptr);
         }
         CallVirtualOn(activity_, "performStart", {}, "V", nullptr, 0, nullptr);
+        if (child_request_code >= 0) {
+          Value rargs[3] = {};
+          rargs[0].i = child_request_code;
+          rargs[1].i = child_result_code;
+          rargs[2].ref = child_result_data;
+          CallVirtualOn(activity_, "onActivityResult",
+                        {"I", "I", "Landroid/content/Intent;"}, "V", rargs, 3, nullptr);
+        }
         CallVirtualOn(activity_, "performResume", {}, "V", nullptr, 0, nullptr);
         CallVirtualOn(activity_, "onPostResume", {}, "V", nullptr, 0, nullptr);
       }
@@ -987,6 +1048,7 @@ bool LifecycleDriver::ResumePendingActivities() {
       // 非栈顶 finish：从栈里移除并销毁。
       for (auto it = activity_stack_.begin(); it != activity_stack_.end(); ++it) {
         if (*it == finishing) {
+          dexvm::runtime::NoteActivityFinished(finishing);
           CallVirtualOn(finishing, "performDestroy", {}, "V", nullptr, 0, nullptr);
           activity_stack_.erase(it);
           break;

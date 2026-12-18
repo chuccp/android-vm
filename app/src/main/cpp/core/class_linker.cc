@@ -1103,7 +1103,22 @@ VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx) {
     found = bridge_method_refresher_(this, klass, target);
   }
   if (found != nullptr) DexCacheStore(cache->methods[method_idx], found);
-  else last_error_ = "method not found: " + target.name;
+  else {
+    last_error_ = "method not found: " + target.name;
+#if defined(__ANDROID__)
+    if (klass->descriptor == "Landroid/content/pm/Signature;") {
+      std::string names;
+      for (auto& m : klass->direct_methods) names += "D:" + m.name + ",";
+      for (auto& m : klass->virtual_methods) names += "V:" + m.name + ",";
+      __android_log_print(ANDROID_LOG_INFO, "DexVmMethodMiss",
+                          "klass=%s status=%d direct=%zu virtual=%zu dex=%p idx=%u loader=%p methods=%s",
+                          klass->descriptor.c_str(), (int)klass->status,
+                          klass->direct_methods.size(), klass->virtual_methods.size(),
+                          (void*)klass->dex_file, klass->class_def_idx,
+                          (void*)klass->class_loader, names.c_str());
+    }
+#endif
+  }
   return found;
 }
 

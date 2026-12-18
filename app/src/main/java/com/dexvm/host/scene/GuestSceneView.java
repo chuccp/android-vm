@@ -203,15 +203,15 @@ public final class GuestSceneView extends FrameLayout implements PressFeedbackHo
     }
 
     private void registerAdapters() {
-        registry.register(0, new TextAdapter());
-        registry.register(0, new EditableAdapter());
+        registry.register(0, new TextAdapter(adapterEnvironment));
+        registry.register(0, new EditableAdapter(adapterEnvironment));
         registry.register(0, new ActionAdapter(adapterEnvironment));
-        registry.register(0, new ToggleAdapter());
-        registry.register(0, new RangeAdapter());
-        registry.register(0, new CollectionAdapter());
-        registry.register(0, new ToolbarAdapter());
+        registry.register(0, new ToggleAdapter(adapterEnvironment));
+        registry.register(0, new RangeAdapter(adapterEnvironment));
+        registry.register(0, new CollectionAdapter(adapterEnvironment));
+        registry.register(0, new ToolbarAdapter(adapterEnvironment));
         registry.register(0, new ImageAdapter(adapterEnvironment));
-        registry.register(0, new ContainerAdapter());
+        registry.register(0, new ContainerAdapter(adapterEnvironment));
         registry.register(0, new SurfaceAdapter(adapterEnvironment));
         registry.register(0, new WebContentAdapter(adapterEnvironment));
         registry.register(0, new MediaAdapter(adapterEnvironment));

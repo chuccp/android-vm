@@ -24,6 +24,9 @@ public class Activity extends ContextThemeWrapper {
     private CharSequence mTitle = "";
     private int mRequestedOrientation = -1;
     private boolean mFinished;
+    int mLaunchedRequestCode = -1;
+    int mResultCode = 0;
+    Intent mResultData;
 
     public Activity() {
         super();
@@ -231,11 +234,11 @@ public class Activity extends ContextThemeWrapper {
     }
 
     public void startActivityForResult(Intent intent, int requestCode) {
-        startActivity(intent);
+        VmHostActivity.startActivityForResult(this, intent, requestCode);
     }
 
     public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
-        startActivity(intent);
+        VmHostActivity.startActivityForResult(this, intent, requestCode);
     }
 
     public void registerActivityLifecycleCallbacks(
@@ -305,9 +308,16 @@ public class Activity extends ContextThemeWrapper {
     }
 
     public void setResult(int resultCode) {
+        mResultCode = resultCode;
+        mResultData = null;
     }
 
     public void setResult(int resultCode, Intent data) {
+        mResultCode = resultCode;
+        mResultData = data;
+    }
+
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
     }
 
     public Activity getParent() {

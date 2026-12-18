@@ -9,6 +9,12 @@ import com.dexvm.host.scene.model.SceneSemantics;
 
 /** Platform Toolbar adapter for explicitly HOST_VIEW TOOLBAR nodes. */
 public final class ToolbarAdapter implements HostWidgetAdapter {
+    private final SceneAdapterEnvironment environment;
+
+    public ToolbarAdapter(SceneAdapterEnvironment environment) {
+        this.environment = environment;
+    }
+
     @Override
     public boolean supports(SceneNode node) {
         return node.renderPath == SceneSemantics.RENDER_PATH_HOST_VIEW
@@ -36,7 +42,7 @@ public final class ToolbarAdapter implements HostWidgetAdapter {
                 }
             }
         }
-        HostViewSupport.applyBackground(binding.view, node);
+        HostViewSupport.applyBackground(binding.view, node, environment);
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
     }

@@ -1100,7 +1100,7 @@ std::string GuestPathToHost(const std::string& path) {
         if (path.size() <= rest_begin) return host_libs;
         const size_t slash = path.find('/', rest_begin);
         if (slash == std::string::npos) return host_libs;
-        return host_libs + path.substr(slash + 1);
+        return host_libs + "/" + path.substr(slash + 1);
       }
     }
   }

@@ -127,7 +127,8 @@ class LifecycleDriver {
                      dexvm::runtime::Value* out);
   bool Instantiate(const std::string& class_name, dexvm::runtime::VObject** out);
   bool LaunchActivity(const std::string& class_name, dexvm::runtime::ObjHeader* intent,
-                      dexvm::runtime::VObject** out);
+                      dexvm::runtime::VObject** out, bool auto_launched = false,
+                      int request_code = -1);
   // manifest ProviderEntry -> 真实 ProviderInfo 实例（AOSP ProviderInfo 公开
   // 字段面全装配；见 BuildProviderInfo 实现注释）。
   bool BuildProviderInfo(const LifecycleConfig& config, const ProviderSpec& spec,

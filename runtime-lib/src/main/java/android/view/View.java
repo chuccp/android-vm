@@ -183,6 +183,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected int mMeasuredState;
     protected int mBackgroundColor;
     protected int mVisibility = VISIBLE;
+    private int mDrawDepth = 0;
     protected ViewGroup.LayoutParams mLayoutParams;
     protected ViewParent mParent;
     protected Object mTag;
@@ -440,6 +441,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void setLayoutParams(ViewGroup.LayoutParams params) {
         if (params == null) throw new NullPointerException("Layout parameters cannot be null");
+        if (getClass().getName().contains("ConstraintLayout") && params.getClass().getName().contains("ConstraintLayout")) {
+            StringBuilder sb = new StringBuilder();
+            StackTraceElement[] st = Thread.currentThread().getStackTrace();
+            for (int i = 0; i < st.length && i < 12; i++) {
+                sb.append(st[i].getClassName()).append('.').append(st[i].getMethodName()).append('<');
+            }
+            android.util.Log.i("DexVmSetLpDbg", "set " + getClass().getName() + " lp=" + params.getClass().getName()
+                + "(" + params.width + "," + params.height + ") stack=" + sb.toString());
+        }
         mLayoutParams = params;
         requestLayout();
     }
@@ -609,18 +619,23 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mVisibility != VISIBLE) return;
         int saveCount = canvas.save();
         if (mScrollX != 0 || mScrollY != 0) canvas.translate(-mScrollX, -mScrollY);
-        drawBackground(canvas);
-        boolean captureDraw = beginViewDraw(canvas);
-        boolean drawOk = false;
+        mDrawDepth++;
         try {
-            onDraw(canvas);
-            drawOk = true;
+            drawBackground(canvas);
+            boolean captureDraw = beginViewDraw(canvas);
+            boolean drawOk = false;
+            try {
+                onDraw(canvas);
+                drawOk = true;
+            } finally {
+                endViewDraw(canvas, captureDraw, drawOk);
+            }
+            dispatchDraw(canvas);
+            onDrawForeground(canvas);
+            if (mOverlay != null) mOverlay.draw(canvas);
         } finally {
-            endViewDraw(canvas, captureDraw, drawOk);
+            mDrawDepth--;
         }
-        dispatchDraw(canvas);
-        onDrawForeground(canvas);
-        if (mOverlay != null) mOverlay.draw(canvas);
         canvas.restoreToCount(saveCount);
     }
 
@@ -829,9 +844,37 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             ((ViewGroup) mParent).onChildVisibilityChanged(this, visibility);
         }
         onVisibilityChanged(this, visibility);
+        // AOSP setFlags：可见性变化需向下派发 aggregated visibility，
+        // ImageView 据此把内容 Drawable（Fresco RootDrawable）setVisible，
+        // DraweeHolder 才会挂载 controller 并真正发起图片请求。
+        boolean shown = true;
+        View cur = this;
+        int depth = 0;
+        while (cur != null && depth++ < 64) {
+            if (cur.mVisibility != VISIBLE) { shown = false; break; }
+            cur = cur.mParent instanceof View ? (View) cur.mParent : null;
+        }
+        dispatchVisibilityAggregated(shown);
         invalidate();
         requestLayout();
     }
+
+    private boolean mInVisibilityDispatch = false;
+
+    public boolean dispatchVisibilityAggregated(boolean isVisible) {
+        boolean visible = isVisible && mVisibility == VISIBLE;
+        if (mInVisibilityDispatch) return visible;
+        mInVisibilityDispatch = true;
+        try {
+            onVisibilityAggregated(visible);
+            dispatchVisibilityAggregatedChildren(visible);
+        } finally {
+            mInVisibilityDispatch = false;
+        }
+        return visible;
+    }
+
+    protected void dispatchVisibilityAggregatedChildren(boolean visible) { }
 
     protected void onVisibilityChanged(View changedView, int visibility) {
     }
@@ -1133,6 +1176,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean performClick() {
+        android.util.Log.i("DexVmTouchDbg", "performClick " + getClass().getName() + " enabled=" + mEnabled + " listener=" + (mOnClickListener != null));
         if (!mEnabled && !mAllowClickWhenDisabled) return false;
         sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
         if (mOnClickListener != null) mOnClickListener.onClick(this);
@@ -1235,6 +1279,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public boolean dispatchTouchEvent(MotionEvent event) {
         mUnbufferedDispatchRequested = false;
+        android.util.Log.i("DexVmTouchDbg", "dispatch " + getClass().getName() + " action=" + event.getActionMasked() + " enabled=" + mEnabled + " clickable=" + isClickable());
         if (!mEnabled) return false;
         if (mOnTouchListener != null && mOnTouchListener.onTouch(this, event)) return true;
         int action = event.getActionMasked();
@@ -1705,6 +1750,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public Drawable getBackground() {
+        // VM 背景模型：android:background 的颜色/资源引用在 inflate 或宿主桥接
+        // 路径下可能只写入 mBackgroundColor / 资源表，而不生成真实 Drawable。
+        // AOSP 里设置过背景的 View.getBackground() 必非 null，调用方（如 Kotlin
+        // requireNotNull(background)、DrawableKt.toBitmap）会直接解引用；缺省时
+        // 生成颜色对应的 ColorDrawable，保持非 null 契约。
+        if (mBackground == null) {
+            mBackground = new ColorDrawable(mBackgroundColor);
+        }
         return mBackground;
     }
 
@@ -2689,7 +2742,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     @Override
     public void invalidateDrawable(Drawable who) {
-        if (who == mBackground || who == mForeground) invalidate();
+        // AOSP: any drawable bound to a View (background/foreground/ImageView
+        // content) requests a redraw through its callback. ImageView installs
+        // itself as the callback for its content drawable (Fresco DraweeView
+        // updates the hierarchy asynchronously after the first layout), so
+        // ignoring non-background drawables leaves loaded images undrawn.
+        // Ignore invalidations emitted from inside a draw pass: an animated
+        // drawable invalidating itself on every frame would otherwise force an
+        // endless traversal loop and starve the guest main thread. The host
+        // frame loop keeps driving those animations; one-shot async content
+        // swaps (Fresco image arrival) happen outside draw and still redraw.
+        if (mDrawDepth > 0) return;
+        invalidate();
     }
 
     @Override

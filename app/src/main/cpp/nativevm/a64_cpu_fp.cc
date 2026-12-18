@@ -439,8 +439,16 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     *handled = true; return true;
   }
   const uint32_t fp_integer_class = instruction & 0x7F3E7C00u;
-  if ((fp_integer_class == 0x1E220000u ||
-       fp_integer_class == 0x1E380000u) &&
+  // FCVT{N,A,P,M,Z}{S,U}（标量，整数结果）：0x1E200000 / 0x1E240000 /
+  // 0x1E280000 / 0x1E300000 / 0x1E380000 五组舍入模式。此前只接 0x1E380000
+  // （零舍入 FCVTZS/ZU），其余会在 libGXAnalyzeCore.so 的 FCVTPU 上失败。
+  const bool fp_to_integer_class =
+      fp_integer_class == 0x1E200000u ||
+      fp_integer_class == 0x1E240000u ||
+      fp_integer_class == 0x1E280000u ||
+      fp_integer_class == 0x1E300000u ||
+      fp_integer_class == 0x1E380000u;
+  if ((fp_integer_class == 0x1E220000u || fp_to_integer_class) &&
       (instruction & 0x00008000u) == 0) {
     const bool width64 = Is64(instruction);
     const unsigned type = (instruction >> 22) & 0x3u;
@@ -461,9 +469,33 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
       WriteFpValue(context_, destination, type, value);
     } else {
       uint32_t raised = 0;
+      // 舍入模式由 [20:18] 决定：0 RN、1 RA（四舍五入远离零）、2 +inf、
+      // 4 -inf、6 零舍入。ConvertFpToInteger 的 0..3 对应 RN/ceil/floor/trunc。
+      const unsigned rounding_kind = (instruction >> 18) & 0x7u;
+      long double input_value = ReadFpValue(context_, source, type);
+      unsigned effective_rounding = 0;
+      switch (rounding_kind) {
+        case 0: effective_rounding = 0; break;
+        case 2: effective_rounding = 1; break;
+        case 4: effective_rounding = 2; break;
+        case 6: effective_rounding = 3; break;
+        case 1: {
+          const double raw = static_cast<double>(input_value);
+          if (std::isfinite(raw)) {
+            input_value = raw >= 0 ? std::floor(raw + 0.5)
+                                   : std::ceil(raw - 0.5);
+          }
+          effective_rounding = 0;
+          break;
+        }
+        default:
+          effective_rounding = rounding_mode;
+          break;
+      }
+      const bool unsigned_result = (instruction & 0x00010000u) != 0;
       const uint64_t converted = ConvertFpToInteger(
-          ReadFpValue(context_, source, type), width64, operation == 1,
-          rounding_mode, &raised);
+          input_value, width64, unsigned_result, effective_rounding,
+          &raised);
       SetFpFlags(context_, raised);
       if (FpExceptionTrapped(context_, raised)) {
         *handled = true; return Fault(A64FaultKind::kFpe, current_pc, "FP to integer", error);

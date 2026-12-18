@@ -166,6 +166,9 @@ enum PropKey : uint16_t {
   kPropWindowId = 97,           // kInt — GuestWindow.windowId
   kPropWindowType = 98,         // kInt — GuestWindowType（Activity/Dialog/Popup）
   kPropIsImageView = 99,        // kBool — guest 类继承自 android.widget.ImageView
+  kPropHint = 100,              // kString — TextView/EditText 提示文案
+  kPropTextColorHint = 101,     // kInt — TextView/EditText hint 颜色 ARGB
+  kPropImageTint = 102,         // kInt — ImageView image tint ARGB (android:tint / setColorFilter)
 };
 
 struct PropValue {

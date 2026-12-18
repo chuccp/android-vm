@@ -1266,6 +1266,24 @@ void NativeRuntime::SetExternalName(uint64_t token, const std::string& name) {
   }
 }
 
+namespace {
+thread_local std::vector<std::string> g_native_external_trace;
+}  // namespace
+void NativeExternalTraceRecord(const std::string& name) {
+  g_native_external_trace.push_back(name);
+  if (g_native_external_trace.size() > 128) {
+    g_native_external_trace.erase(g_native_external_trace.begin());
+  }
+}
+std::string NativeExternalTraceDump() {
+  std::string out;
+  for (const auto& n : g_native_external_trace) {
+    if (!out.empty()) out += ",";
+    out += n;
+  }
+  return out;
+}
+
 bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
                                    std::string *error) {
   enum Route : uint8_t {
@@ -1296,7 +1314,19 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     entry = &it->second;
   }
   const std::string& name = entry->name;
+  NativeExternalTraceRecord(name);
   GuestThread *current_thread = threads_->Current();
+#if defined(__ANDROID__)
+  if (current_thread != nullptr && !current_thread->is_main() &&
+      name != "memcpy" && name != "memset" && name != "memmove" &&
+      name != "strlen" && name != "strcmp" && name != "strncmp") {
+    static std::atomic<int> pthread_call_budget{4000};
+    if (pthread_call_budget.fetch_sub(1) > 0) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmPthreadCall", "tid=%u %s",
+                          current_thread->tid(), name.c_str());
+    }
+  }
+#endif
   // 每个 thunk 的符号类型固定：首次调用路由并记住，后续直接走对应分派，
   // 避免逐次线性扫描全部 string/math 符号和七个分派函数。
   uint8_t route = entry->route.load(std::memory_order_relaxed);

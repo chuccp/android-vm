@@ -351,7 +351,66 @@ std::string TextToString(VMState& state, ObjHeader* ref) {
   return {};
 }
 
-std::vector<uint8_t> EncodeTextSpans(ObjHeader* text) {
+bool IsClickableSpanClass(VClass* klass) {
+  for (VClass* k = klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/text/style/ClickableSpan;") return true;
+  }
+  return false;
+}
+
+void PutTextSpanEntry(std::vector<uint8_t>* out, int32_t type, int32_t start,
+                      int32_t end, int32_t payload) {
+  PutI32(out, type);
+  PutI32(out, start);
+  PutI32(out, end);
+  PutI32(out, payload);
+}
+
+// 自定义 ClickableSpan 的绘制态语义（颜色/加粗/下划线）由 updateDrawState
+// 写到 TextPaint：这里真实调用一次并把结果投影成宿主已有 span 类型。
+bool EncodeClickableSpanState(VMState& state, VObject* span, int32_t start,
+                              int32_t end, std::vector<uint8_t>* entries) {
+  if (state.linker == nullptr) return false;
+  VClass* tp_cls = state.linker->FindClass("Landroid/text/TextPaint;");
+  if (tp_cls == nullptr || !state.linker->InitializeClass(tp_cls, &state)) {
+    state.ClearException();
+    return false;
+  }
+  VObject* tp = state.linker->AllocObject(tp_cls);
+  if (tp == nullptr) return false;
+  dexvm::runtime::VirtualCallPolicy policy;
+  policy.throw_on_null = false;
+  policy.missing_method = dexvm::runtime::VirtualCallFailure::kReturnFalse;
+  dexvm::runtime::Value ignored{};
+  if (!InvokeVirtualByName(state, tp, "<init>", {}, "V", nullptr, 0, &ignored,
+                           policy)) {
+    state.ClearException();
+    return false;
+  }
+  dexvm::runtime::Value args[1] = {};
+  args[0].ref = reinterpret_cast<ObjHeader*>(tp);
+  if (!InvokeVirtualByName(state, span, "updateDrawState",
+                           {"Landroid/text/TextPaint;"}, "V", args, 1,
+                           &ignored, policy)) {
+    state.ClearException();
+    return false;
+  }
+  const int32_t color = ViewI(tp, "mColor");
+  const int32_t flags = ViewI(tp, "mFlags");
+  const bool fake_bold = ViewI(tp, "mFakeBoldText") != 0 || (flags & 0x20) != 0;
+  bool emitted = false;
+  if ((static_cast<uint32_t>(color) >> 24) != 0) {
+    PutTextSpanEntry(entries, 1, start, end, color);
+    emitted = true;
+  }
+  if (fake_bold) {
+    PutTextSpanEntry(entries, 3, start, end, 1);
+    emitted = true;
+  }
+  return emitted;
+}
+
+std::vector<uint8_t> EncodeTextSpans(VMState& state, ObjHeader* text) {
   std::vector<uint8_t> out;
   if (text == nullptr || text->klass == nullptr ||
       text->klass->descriptor.find("Spannable") == std::string::npos) {
@@ -368,7 +427,7 @@ std::vector<uint8_t> EncodeTextSpans(ObjHeader* text) {
   VArray* range_data = reinterpret_cast<VArray*>(ViewRef(ranges, "elementData"));
   int32_t range_count = ViewI(ranges, "size");
   int32_t count = std::min(span_count, range_count);
-  PutI32(&out, count);
+  std::vector<uint8_t> entries;
   for (int32_t i = 0; i < count; i++) {
     ObjHeader* span_ref = nullptr;
     ObjHeader* range_ref = nullptr;
@@ -384,40 +443,38 @@ std::vector<uint8_t> EncodeTextSpans(ObjHeader* text) {
     VArray* range = reinterpret_cast<VArray*>(range_ref);
     int32_t start = ArrayI(range, 0);
     int32_t end = ArrayI(range, 1);
+    if (start < 0 || end <= start) continue;
     VObject* span = reinterpret_cast<VObject*>(span_ref);
     const std::string& desc = span->klass->descriptor;
-    int32_t type = 0;
-    int32_t payload = 0;
     if (desc == "Landroid/text/style/ForegroundColorSpan;") {
-      type = 1;
-      payload = ViewI(span, "mColor");
+      PutTextSpanEntry(&entries, 1, start, end, ViewI(span, "mColor"));
     } else if (desc == "Landroid/text/style/BackgroundColorSpan;") {
-      type = 2;
-      payload = ViewI(span, "mColor");
+      PutTextSpanEntry(&entries, 2, start, end, ViewI(span, "mColor"));
     } else if (desc == "Landroid/text/style/StyleSpan;") {
-      type = 3;
-      payload = ViewI(span, "mStyle");
+      PutTextSpanEntry(&entries, 3, start, end, ViewI(span, "mStyle"));
     } else if (desc == "Landroid/text/style/RelativeSizeSpan;") {
-      type = 4;
-      payload = static_cast<int32_t>(ViewF(span, "mProportion") * 1000.0f);
+      PutTextSpanEntry(&entries, 4, start, end,
+                       static_cast<int32_t>(ViewF(span, "mProportion") * 1000.0f));
     } else if (desc == "Landroid/text/style/StrikethroughSpan;") {
-      type = 5;
+      PutTextSpanEntry(&entries, 5, start, end, 0);
     } else if (desc == "Landroid/text/style/TypefaceSpan;") {
-      type = 6;
+      int32_t payload = 0;
       ObjHeader* family = ViewRef(span, "mFamily");
       VString* family_text = AsGuestString(family);
       if (family_text != nullptr && family_text->length > 0) {
         std::string name = Utf16ToUtf8(family_text->chars(), family_text->length);
         if (name == "monospace") payload = 1;
       }
-    } else {
-      continue;
+      PutTextSpanEntry(&entries, 6, start, end, payload);
+    } else if (IsClickableSpanClass(span->klass)) {
+      EncodeClickableSpanState(state, span, start, end, &entries);
     }
-    PutI32(&out, type);
-    PutI32(&out, start);
-    PutI32(&out, end);
-    PutI32(&out, payload);
   }
+  if (entries.empty()) return out;
+  const int32_t entry_count =
+      static_cast<int32_t>(entries.size() / (sizeof(int32_t) * 4));
+  PutI32(&out, entry_count);
+  out.insert(out.end(), entries.begin(), entries.end());
   return out;
 }
 
@@ -1344,7 +1401,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           // 取值，不能当"类名误当文本"过滤掉（过滤会让 CheckedTextView 那行
           // 只剩勾选标记、标签消失）。
           add(kPropText, PropValue::String(TextToString(state, text_ref)));
-          std::vector<uint8_t> spans = EncodeTextSpans(text_ref);
+          std::vector<uint8_t> spans = EncodeTextSpans(state, text_ref);
           if (!spans.empty()) add(kPropTextSpans, PropValue::Bytes(std::move(spans)));
         }
         bool text_clock = false;
@@ -1404,6 +1461,13 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                             ViewI(view, "mPaddingRight"), ViewI(view, "mPaddingBottom")));
         add(kPropTextSize, PropValue::Float(ViewF(view, "mTextSize")));
         add(kPropTextColor, PropValue::Int(ViewI(view, "mTextColor")));
+        if (FindField(view->klass, "mHint") != nullptr) {
+          ObjHeader* hint_ref = ViewRef(view, "mHint");
+          if (hint_ref != nullptr) {
+            add(kPropHint, PropValue::String(TextToString(state, hint_ref)));
+          }
+        }
+        add(kPropTextColorHint, PropValue::Int(ViewI(view, "mHintTextColor")));
         add(kPropBackgroundColor, PropValue::Int(ViewI(view, "mBackgroundColor")));
         add(kPropBackgroundResource,
             PropValue::Int(dexvm::runtime::GetViewBackgroundResource(state, view)));
@@ -1497,6 +1561,15 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
               reinterpret_cast<VObject*>(drawable)));
         }
         add(kPropImageResource, PropValue::Int(image_res));
+        {
+          int32_t image_tint = ViewI(view, "mImageTintColor");
+          if (image_tint == 0 && drawable != nullptr) {
+            image_tint = ViewI(reinterpret_cast<VObject*>(drawable), "mColorFilterColor");
+          }
+          if (image_tint != 0) {
+            add(kPropImageTint, PropValue::Int(image_tint));
+          }
+        }
         if (image_res != 0) {
           std::vector<uint8_t> image_bytes;
           if (LoadImageResourceBytes(state, static_cast<uint32_t>(image_res), &image_bytes)) {

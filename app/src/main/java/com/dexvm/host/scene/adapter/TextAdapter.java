@@ -9,6 +9,12 @@ import com.dexvm.host.scene.model.SceneSemantics;
 
 /** Host TextView adapter for explicitly HOST_VIEW TEXT_DISPLAY nodes. */
 public final class TextAdapter implements HostWidgetAdapter {
+    private final SceneAdapterEnvironment environment;
+
+    public TextAdapter(SceneAdapterEnvironment environment) {
+        this.environment = environment;
+    }
+
     @Override
     public boolean supports(SceneNode node) {
         return node.renderPath == SceneSemantics.RENDER_PATH_HOST_VIEW
@@ -27,7 +33,7 @@ public final class TextAdapter implements HostWidgetAdapter {
     public void update(ViewBinding binding, SceneNode node) {
         if (!(binding.view instanceof TextView)) return;
         HostViewSupport.syncText((TextView) binding.view, node);
-        HostViewSupport.applyBackground(binding.view, node);
+        HostViewSupport.applyBackground(binding.view, node, environment);
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
     }

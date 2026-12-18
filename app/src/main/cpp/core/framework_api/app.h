@@ -19,7 +19,8 @@ Value AppRegisterComponentCallbacks(VMState& state, VObject* self, const Value* 
                                     bool* ok);
 Value AppUnregisterComponentCallbacks(VMState& state, VObject* self, const Value* args, size_t n,
                                       bool* ok);
-Value ActStartActivityImpl(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ActStartActivityImpl(VMState& state, VObject* self, const Value* args, size_t n, bool* ok,
+                           int request_code = -1);
 Value ActLifecycleCallbacks(VMState& state, VObject* self, const Value* args, size_t n,
                             bool* ok);
 Value ActGetComponentName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -31,6 +32,8 @@ Value VmHostActivitySetContentView(VMState& state, VObject* self, const Value* a
                                bool* ok);
 Value VmHostActivityStartActivity(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
+Value VmHostActivityStartActivityForResult(VMState& state, VObject* self, const Value* args,
+                                           size_t n, bool* ok);
 Value VmHostActivityFinish(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmHostActivityGetProcessName(VMState& state, VObject* self, const Value* args, size_t n,
                                bool* ok);
@@ -113,6 +116,7 @@ Value ActSetTheme(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value CtxGetNoBackupFilesDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetPackageManager(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetPackageName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CtxCreatePackageContext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxCheckSelfPermission(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok);
 Value CtxCheckCallingOrSelfPermission(VMState& state, VObject* self,
@@ -139,6 +143,8 @@ Value CtxIsDeviceProtected(VMState& state, VObject* self, const Value* args, siz
 Value CtxMoveDatabaseFrom(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxMoveSharedPreferencesFrom(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetProviderInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetPackageInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetApplicationInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetResourcesForApplication(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetPackageUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMResolveContentProvider(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

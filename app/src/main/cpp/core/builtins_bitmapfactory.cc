@@ -86,11 +86,12 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
     const int32_t target_width = std::max(1, width / sample);
     const int32_t target_height = std::max(1, height / sample);
     if (AImageDecoder_setTargetSize(decoder, target_width, target_height) == 0) {
-      const AImageDecoderHeaderInfo* scaled = AImageDecoder_getHeaderInfo(decoder);
-      if (scaled != nullptr) {
-        out_width = AImageDecoderHeaderInfo_getWidth(scaled);
-        out_height = AImageDecoderHeaderInfo_getHeight(scaled);
-      }
+      // setTargetSize 后 getMinimumStride 是按目标尺寸计算的（如 inSampleSize=2
+      // 时 540*4=2160），而 HeaderInfo_getWidth 仍返回原始头尺寸；输出尺寸必须
+      // 用目标尺寸，否则 stride 校验会误拒（此前 WebP 广告 1080x2340 sample=2
+      // 被 stride reject 2160 w=1080 拦下导致创意不显示）。
+      out_width = target_width;
+      out_height = target_height;
     }
   }
 

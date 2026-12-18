@@ -9,6 +9,12 @@ import com.dexvm.host.scene.model.SceneSemantics;
 
 /** Container adapter so host-view children can nest under a host container. */
 public final class ContainerAdapter implements HostWidgetAdapter {
+    private final SceneAdapterEnvironment environment;
+
+    public ContainerAdapter(SceneAdapterEnvironment environment) {
+        this.environment = environment;
+    }
+
     @Override
     public boolean supports(SceneNode node) {
         return node.renderPath == SceneSemantics.RENDER_PATH_HOST_VIEW
@@ -26,7 +32,7 @@ public final class ContainerAdapter implements HostWidgetAdapter {
 
     @Override
     public void update(ViewBinding binding, SceneNode node) {
-        HostViewSupport.applyBackground(binding.view, node);
+        HostViewSupport.applyBackground(binding.view, node, environment);
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
     }

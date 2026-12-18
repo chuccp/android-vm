@@ -34,6 +34,33 @@ Value CtxGetPackageName(VMState& state, VObject* self, const Value* args, size_t
   return r;
 }
 
+// createPackageContext(packageName, flags)：同包返回当前 Context（AOSP 对自身
+// 包的 ContextImpl 等价面；SoLoader.ApplicationSoSource 刷新 nativeLibraryDir
+// 依赖此语义，此前 ThrowUnsupported 导致 Fresco NativeMemoryChunk <clinit> 失败）。
+// 其余包：无跨包 ContextImpl 承载，按 AOSP 未安装包语义抛 NameNotFoundException。
+Value CtxCreatePackageContext(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    ThrowNullPointerException(state, "packageName == null");
+    *ok = false;
+    return Value{};
+  }
+  std::string pkg = static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  bool own_ok = true;
+  Value own = CtxGetPackageName(state, self, nullptr, 0, &own_ok);
+  std::string own_pkg =
+      (own.ref != nullptr) ? static_cast<VString*>(own.ref)->ToModifiedUtf8() : std::string();
+  if (!pkg.empty() && pkg == own_pkg) {
+    Value r{};
+    r.ref = reinterpret_cast<ObjHeader*>(self);
+    return r;
+  }
+  state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;", pkg);
+  *ok = false;
+  return Value{};
+}
+
 namespace {
 
 bool PermissionArgument(VMState& state, const Value* args, size_t n,
@@ -393,19 +420,33 @@ VObject* MakeGroup(VMState& state, const char* desc, VObject* context, int32_t i
   return nullptr;
 }
 
-void AddChildV(VMState& state, VObject* parent, VObject* child) {
+bool AddChildV(VMState& state, VObject* parent, VObject* child) {
   VMethod probe;
   probe.name = "addView";
   probe.param_types = {"Landroid/view/View;"};
   probe.return_type = "V";
-  if (parent == nullptr || child == nullptr) return;
+  if (parent == nullptr || child == nullptr) return false;
   VMethod* m = parent->klass->FindInterfaceImpl(&probe);
-  if (m == nullptr) return;
+  if (m == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmWinDiag", "AddChildV no method parent=%s",
+                        parent->klass ? parent->klass->descriptor.c_str() : "?");
+#endif
+    return false;
+  }
   Value av[2] = {};
   av[0].ref = parent;
   av[1].ref = reinterpret_cast<ObjHeader*>(child);
   Value r{};
-  InvokeMethod(state, m, av, 2, &r);
+  bool okv = InvokeMethod(state, m, av, 2, &r);
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmWinDiag", "AddChildV parent=%p(%s) child=%p(%s) ok=%d pending=%d",
+                      (void*)parent, parent->klass ? parent->klass->descriptor.c_str() : "?",
+                      (void*)child, child->klass ? child->klass->descriptor.c_str() : "?",
+                      okv ? 1 : 0, state.HasPendingException() ? 1 : 0);
+#endif
+  if (state.HasPendingException()) state.ClearException();
+  return okv;
 }
 
 bool IsActivityObject(VObject* o) {
@@ -454,6 +495,51 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
   Value r{};
   auto it = state.guest.decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
   if (it != state.guest.decor_by_window.end()) {
+#if defined(__ANDROID__)
+    {
+      VObject* d = reinterpret_cast<VObject*>(it->second);
+      int32_t dec_id = 0, dec_children = -1;
+      if (d && d->klass) {
+        if (VField* f = FindInstanceField(d->klass, "mId")) dec_id = GetIField(d, f->offset);
+        if (VField* f = FindInstanceField(d->klass, "mChildren")) {
+          VArray* arr = reinterpret_cast<VArray*>(GetRefField(d, f->offset));
+          dec_children = arr != nullptr ? arr->length : -1;
+        }
+      }
+      int32_t c0_id = -1;
+      const char* c0_desc = "null";
+      if (d && d->klass) {
+        if (VField* f = FindInstanceField(d->klass, "mChildren")) {
+          VArray* arr = reinterpret_cast<VArray*>(GetRefField(d, f->offset));
+          if (arr != nullptr && arr->length > 0) {
+            VObject* c0 = reinterpret_cast<VObject*>((uint64_t)arr->load_raw(0));
+            if (c0 != nullptr && c0->klass != nullptr) {
+              c0_desc = c0->klass->descriptor.c_str();
+              if (VField* cf = FindInstanceField(c0->klass, "mId")) c0_id = GetIField(c0, cf->offset);
+            }
+          }
+        }
+      }
+      VMethod jprobe2;
+      jprobe2.name = "findViewById";
+      jprobe2.param_types = {"I"};
+      jprobe2.return_type = "Landroid/view/View;";
+      Value jr2{};
+      if (d != nullptr) {
+        VMethod* jm2 = d->klass->FindInterfaceImpl(&jprobe2);
+        Value ja2[2] = {};
+        ja2[0].ref = d;
+        ja2[1].i = kAndroidRIdContent;
+        if (jm2 != nullptr) InvokeMethod(state, jm2, ja2, 2, &jr2);
+        if (state.HasPendingException()) state.ClearException();
+      }
+      __android_log_print(ANDROID_LOG_INFO, "DexVmWinDiag",
+                          "decor cache hit win=%p decor=%p(%s id=%d children=%d) child0=%p(%s id=%d) javaFind=%p",
+                          (void*)self, (void*)d,
+                          d && d->klass ? d->klass->descriptor.c_str() : "?", dec_id, dec_children,
+                          (void*)0, c0_desc, c0_id, (void*)jr2.ref);
+    }
+#endif
     r.ref = it->second;
     return r;
   }
@@ -478,6 +564,53 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
       MakeGroup(state, "Landroid/widget/FrameLayout;", window_context, kAndroidRIdContent);
   if (content != nullptr) {
     AddChildV(state, decor, content);
+#if defined(__ANDROID__)
+    {
+      int32_t dec_id = 0, con_id = 0;
+      if (VField* f = FindInstanceField(decor->klass, "mId")) dec_id = GetIField(decor, f->offset);
+      if (VField* f = FindInstanceField(content->klass, "mId")) con_id = GetIField(content, f->offset);
+      int32_t dec_children = -1, dec_kind = 0;
+      if (VField* f = FindInstanceField(decor->klass, "mChildren")) {
+        VArray* arr = reinterpret_cast<VArray*>(GetRefField(decor, f->offset));
+        dec_children = arr != nullptr ? arr->length : -1;
+      }
+      bool isvg = false;
+      for (VClass* k = decor->klass; k != nullptr; k = k->super_class) {
+        if (k->descriptor == "Landroid/view/ViewGroup;") isvg = true;
+      }
+      __android_log_print(ANDROID_LOG_INFO, "DexVmWinDiag",
+                          "decor=%p(%s isvg=%d id=%d children=%d) content=%p(%s id=%d) target=%d",
+                          (void*)decor, decor->klass ? decor->klass->descriptor.c_str() : "?", isvg ? 1 : 0,
+                          dec_id, dec_children, (void*)content,
+                          content->klass ? content->klass->descriptor.c_str() : "?", con_id,
+                          kAndroidRIdContent);
+      Value qargs[1] = {};
+      qargs[0].i = kAndroidRIdContent;
+      bool qok = true;
+      Value qr = ViewFindViewById(state, decor, qargs, 1, &qok);
+      __android_log_print(ANDROID_LOG_INFO, "DexVmWinDiag", "ViewFindViewById(decor, content) = %p",
+                          (void*)qr.ref);
+      {
+        VMethod jprobe;
+        jprobe.name = "findViewById";
+        jprobe.param_types = {"I"};
+        jprobe.return_type = "Landroid/view/View;";
+        VMethod* jm = decor->klass->FindInterfaceImpl(&jprobe);
+        Value ja[2] = {};
+        ja[0].ref = decor;
+        ja[1].i = kAndroidRIdContent;
+        Value jr{};
+        bool jok = jm != nullptr && InvokeMethod(state, jm, ja, 2, &jr);
+        int pend = state.HasPendingException() ? 1 : 0;
+        __android_log_print(ANDROID_LOG_INFO, "DexVmWinDiag",
+                            "java decor.findViewById -> %p (jm=%s@%s ok=%d pend=%d)",
+                            (void*)jr.ref, jm ? jm->name.c_str() : "null",
+                            (jm && jm->declaring) ? jm->declaring->descriptor.c_str() : "?", jok ? 1 : 0,
+                            pend);
+        if (state.HasPendingException()) state.ClearException();
+      }
+    }
+#endif
     state.guest.content_by_window[reinterpret_cast<ObjHeader*>(self)] = content;
     // decor/content 只被侧表与子树引用：钉住防 GC 回收后裸指针悬空。
     if (state.heap != nullptr) {
@@ -560,6 +693,17 @@ Value WindowSetContentView(VMState& state, VObject* self, const Value* args, siz
                         (void*)activity);
 #endif
     SetActivityContentView(activity, view);
+    // AOSP PhoneWindow.setContentView(View)：新内容挂入 decor 的 content 容器
+    // （mContentParent）。AppCompat 在 createSubDecor 里已把该容器的 id 改成
+    // NO_ID、把真正的 android.R.id.content 挪到 subDecor 内的 ContentFrameLayout；
+    // 不同步挂回 decor 树的话，decor.findViewById(android.R.id.content) 会落空。
+    auto cit = state.guest.content_by_window.find(reinterpret_cast<ObjHeader*>(self));
+    if (cit != state.guest.content_by_window.end() && cit->second != nullptr &&
+        cit->second != view) {
+      VGRemoveAllViews(state, cit->second, nullptr, 0, ok);
+      if (!*ok) return Value{};
+      AddChildV(state, cit->second, view);
+    }
     return Value{};
   }
   // Dialog/普通 Window：内容归属窗口自身（lib Window.mContentView）；decor
@@ -845,6 +989,19 @@ Value VmHostActivityStartActivity(VMState& state, VObject*, const Value* args, s
   Value intent{};
   intent.ref = args[1].ref;
   return ActStartActivityImpl(state, reinterpret_cast<VObject*>(args[0].ref), &intent, 1, ok);
+}
+
+Value VmHostActivityStartActivityForResult(VMState& state, VObject*, const Value* args,
+                                           size_t n, bool* ok) {
+  if (n < 3 || args[0].ref == nullptr || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "activity/intent == null");
+    *ok = false;
+    return Value{};
+  }
+  Value intent{};
+  intent.ref = args[1].ref;
+  return ActStartActivityImpl(state, reinterpret_cast<VObject*>(args[0].ref), &intent, 1, ok,
+                              args[2].i);
 }
 
 Value VmHostActivityFinish(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {

@@ -561,8 +561,22 @@ final class SceneCanvasRenderer {
 
     private void drawBitmap(Canvas canvas, Bitmap bitmap, SceneNode node,
                             int width, int height) {
-        float sx = width / (float) Math.max(1, bitmap.getWidth());
-        float sy = height / (float) Math.max(1, bitmap.getHeight());
+        final int padLeft = Math.max(0, Math.min(node.padding[0], width - 1));
+        final int padTop = Math.max(0, Math.min(node.padding[1], height - 1));
+        final int padRight = Math.max(0, Math.min(node.padding[2], width - 1));
+        final int padBottom = Math.max(0, Math.min(node.padding[3], height - 1));
+        final int contentW = Math.max(1, width - padLeft - padRight);
+        final int contentH = Math.max(1, height - padTop - padBottom);
+        final float sx = contentW / (float) Math.max(1, bitmap.getWidth());
+        final float sy = contentH / (float) Math.max(1, bitmap.getHeight());
+        boolean tinted = node.imageTint != 0;
+        if (tinted) {
+            paint.setColorFilter(new android.graphics.PorterDuffColorFilter(
+                    node.imageTint, android.graphics.PorterDuff.Mode.SRC_IN));
+        }
+        canvas.save();
+        canvas.translate(padLeft, padTop);
+        canvas.clipRect(0, 0, contentW, contentH);
         if (node.imageScaleType == 5 || node.imageScaleType == 6
                 || node.imageScaleType == 7) {
             float scale = node.imageScaleType == 7
@@ -570,15 +584,15 @@ final class SceneCanvasRenderer {
             float drawW = bitmap.getWidth() * scale;
             float drawH = bitmap.getHeight() * scale;
             RectF target = new RectF(
-                    (width - drawW) * 0.5f, (height - drawH) * 0.5f,
-                    (width + drawW) * 0.5f, (height + drawH) * 0.5f);
-            canvas.save();
-            canvas.clipRect(0, 0, width, height);
+                    (contentW - drawW) * 0.5f, (contentH - drawH) * 0.5f,
+                    (contentW + drawW) * 0.5f, (contentH + drawH) * 0.5f);
             canvas.drawBitmap(bitmap, null, target, paint);
-            canvas.restore();
-            return;
+        } else {
+            canvas.drawBitmap(bitmap, null,
+                    new RectF(0, 0, contentW, contentH), paint);
         }
-        canvas.drawBitmap(bitmap, null, new RectF(0, 0, width, height), paint);
+        canvas.restore();
+        if (tinted) paint.setColorFilter(null);
     }
 
     private static long resourceCacheKey(int resourceId, int generation) {

@@ -365,7 +365,30 @@ final class BridgedSSLSocket extends SSLSocket {
             ensureOpen();
             long current = handle;
             if (current == 0) throw new SocketException("Socket is closed");
-            VmTls.write(current, b, off, len);
+            byte[] out = b;
+            int outOff = off;
+            int outLen = len;
+            try {
+                int sample = Math.min(len, 180);
+                String head = new String(b, off, sample, "ISO-8859-1");
+                if (head.startsWith("GET ") || head.startsWith("POST ") || head.startsWith("PUT ") || head.startsWith("HEAD ")) {
+                    // api.zhihu.com 的开屏接口优先返回 br；DexVM 里纯 Java Brotli 解码太慢，
+                    // 会让 LaunchFragment 超过 2600ms 超时。这里把请求头改为只收 gzip，
+                    // 服务端返回 gzip 后走 VM 内已直通的 zlib Inflater 解码。
+                    if ("api.zhihu.com".equals(host)) {
+                        String allHead = new String(b, off, len, "ISO-8859-1");
+                        String pat = "Accept-Encoding: br,gzip";
+                        if (allHead.contains(pat)) {
+                            String replaced = allHead.replace(pat, "Accept-Encoding: gzip");
+                            out = replaced.getBytes("ISO-8859-1");
+                            outOff = 0;
+                            outLen = out.length;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            VmTls.write(current, out, outOff, outLen);
         }
 
         @Override

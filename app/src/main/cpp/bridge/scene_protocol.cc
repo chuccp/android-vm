@@ -228,6 +228,7 @@ bool ClassNameEndsWith(const ViewNode& node, const char* suffix) {
 }
 
 bool IsEditableView(const ViewNode& node) {
+  if (IntProp(node, kPropIsViewGroup, 0) != 0) return false;
   return ClassNameEndsWith(node, "EditText") ||
          ClassNameEndsWith(node, "TextInputEditText") ||
          ClassNameEndsWith(node, "AutoCompleteTextView");
@@ -269,6 +270,9 @@ bool IsScrollableView(const ViewNode& node) {
 }
 
 bool IsButtonView(const ViewNode& node) {
+  // Custom ViewGroups often end with "Button" (e.g. PassProButton extends
+  // LinearLayout); they are containers even if clickable, not leaf Buttons.
+  if (IntProp(node, kPropIsViewGroup, 0) != 0) return false;
   return ClassNameEndsWith(node, "Button");
 }
 
@@ -375,7 +379,7 @@ render::ScenePlatformWidget PlatformWidgetForView(const ViewNode& node) {
   if (ClassNameEndsWith(node, "VideoView")) return Widget::kVideoView;
   if (ClassNameEndsWith(node, "TextureView")) return Widget::kTextureView;
   if (ClassNameEndsWith(node, "SurfaceView")) return Widget::kSurfaceView;
-  if (ClassNameEndsWith(node, "Button")) return Widget::kButton;
+  if (IsButtonView(node)) return Widget::kButton;
   if (ClassNameEndsWith(node, "TextView")) return Widget::kTextView;
   return Widget::kNone;
 }
@@ -390,6 +394,16 @@ void AddU32Property(render::SceneNode* node, render::ScenePropertyKey key,
   property.payload[1] = static_cast<uint8_t>(value >> 8);
   property.payload[2] = static_cast<uint8_t>(value >> 16);
   property.payload[3] = static_cast<uint8_t>(value >> 24);
+  node->properties.push_back(std::move(property));
+}
+
+void AddStringProperty(render::SceneNode* node, render::ScenePropertyKey key,
+                       const std::string& value) {
+  if (value.empty()) return;
+  render::SceneProperty property;
+  property.key = static_cast<uint16_t>(key);
+  property.type = render::ScenePropertyType::kStringUtf8;
+  property.payload.assign(value.begin(), value.end());
   node->properties.push_back(std::move(property));
 }
 
@@ -410,7 +424,7 @@ render::SceneAccessibilityRole AccessibilityRoleForView(const ViewNode& node) {
   if (ClassNameEndsWith(node, "Switch") || ClassNameEndsWith(node, "SwitchCompat")) {
     return SceneAccessibilityRole::kSwitch;
   }
-  if (ClassNameEndsWith(node, "Button")) return SceneAccessibilityRole::kButton;
+  if (IsButtonView(node)) return SceneAccessibilityRole::kButton;
   if (ClassNameEndsWith(node, "ImageView")) return SceneAccessibilityRole::kImage;
   if (ClassNameEndsWith(node, "ProgressBar")) {
     return SceneAccessibilityRole::kProgressBar;
@@ -470,7 +484,7 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
          a.line_spacing_multiplier == b.line_spacing_multiplier &&
          a.include_font_padding == b.include_font_padding &&
          a.has_nav_icon == b.has_nav_icon && a.has_menu == b.has_menu &&
-         a.icon_tint == b.icon_tint &&
+         a.icon_tint == b.icon_tint && a.image_tint == b.image_tint &&
          a.padding[0] == b.padding[0] && a.padding[1] == b.padding[1] &&
          a.padding[2] == b.padding[2] && a.padding[3] == b.padding[3] &&
          a.text_span_resource_id == b.text_span_resource_id && a.text == b.text &&
@@ -758,6 +772,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.background_tint = ColorProp(view, kPropBackgroundTint);
     node.text_gravity = IntProp(view, kPropGravity, 0);
     node.icon_tint = static_cast<uint32_t>(IntProp(view, kPropIconTint, 0));
+    node.image_tint = ColorProp(view, kPropImageTint);
     const int32_t max_lines = IntProp(view, kPropMaxLines, 0x7fffffff);
     node.text_max_lines = max_lines > 0 && max_lines != 0x7fffffff ? max_lines : 0;
     const PropValue* ellipsize = FindProp(view, kPropEllipsize);
@@ -908,6 +923,14 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
                         : SceneNodeKind::kDraw;
     }
     if (editable) node.flags |= SceneNodeFlags::kSceneNodeEditable;
+    if (const PropValue* hint = FindProp(view, kPropHint);
+        hint != nullptr && !hint->s.empty()) {
+      AddStringProperty(&node, render::ScenePropertyKey::kHintText, hint->s);
+    }
+    if (int32_t hint_color = IntProp(view, kPropTextColorHint, 0); hint_color != 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kHintColor,
+                     static_cast<uint32_t>(hint_color));
+    }
     if (text != nullptr) {
       node.text = text->s;
       node.text_size = FloatProp(view, kPropTextSize, 0.0f);
@@ -1226,7 +1249,23 @@ uint32_t ReadU32(const std::vector<uint8_t>& bytes) {
 
 bool IsKnownPropertyKey(uint16_t key) {
   return key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget)
-      || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken);
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kHintText)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kHintColor);
+}
+
+bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
+  using Key = render::ScenePropertyKey;
+  using Type = render::ScenePropertyType;
+  if (key == static_cast<uint16_t>(Key::kPlatformWidget) ||
+      key == static_cast<uint16_t>(Key::kOverlayToken) ||
+      key == static_cast<uint16_t>(Key::kHintColor)) {
+    return type == Type::kU32;
+  }
+  if (key == static_cast<uint16_t>(Key::kHintText)) {
+    return type == Type::kStringUtf8;
+  }
+  return true;
 }
 
 void WriteProperties(std::vector<uint8_t>* out,
@@ -1290,9 +1329,7 @@ bool ReadProperties(Reader& in, render::SceneNode* node, PendingRefs* pending,
       if (pending != nullptr) pending->resource_refs.push_back(ReadU32(payload));
     }
     if (known) {
-      if ((key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget)
-           || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken))
-          && type != render::ScenePropertyType::kU32) {
+      if (!PropertyKeyTypeMatches(key, type)) {
         return fail("scene property type mismatch");
       }
       render::SceneProperty property;
@@ -1431,6 +1468,7 @@ void WriteNode(std::vector<uint8_t>* out, const render::SceneNode& node) {
   PutF32(out, node.rating);
   PutU32(out, node.accent_color);
   PutU32(out, node.icon_tint);
+  PutU32(out, node.image_tint);
   PutU8(out, static_cast<uint8_t>(node.scroll_axis));
   PutU8(out, static_cast<uint8_t>(node.scroll_state));
   PutU8(out, static_cast<uint8_t>(node.viewport_owner));
@@ -1542,7 +1580,7 @@ bool ReadNode(Reader& in, render::SceneNode* node, PendingRefs* pending,
       !in.U8(&node->checked) || !in.U8(&node->num_stars) ||
       !in.I32(&node->progress) || !in.I32(&node->progress_max) ||
       !in.F32(&node->rating) || !in.U32(&node->accent_color) ||
-      !in.U32(&node->icon_tint) || !in.U8(&scroll_axis) ||
+      !in.U32(&node->icon_tint) || !in.U32(&node->image_tint) || !in.U8(&scroll_axis) ||
       !in.U8(&scroll_state) || !in.U8(&viewport_owner) ||
       !in.U8(&drawer_side) || !in.U8(&drawer_open) || !in.Skip(1) ||
       !in.F32(&node->drawer_progress) ||
@@ -1807,11 +1845,7 @@ bool ValidateSceneFrame(const render::SceneFrame& frame, std::string* error) {
       if (fixed_length != 0 && property.payload.size() != fixed_length) {
         return fail("bad scene property length");
       }
-      if ((property.key ==
-               static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget)
-           || property.key ==
-               static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken))
-          && property.type != render::ScenePropertyType::kU32) {
+      if (!PropertyKeyTypeMatches(property.key, property.type)) {
         return fail("scene property type mismatch");
       }
       if (property.type == render::ScenePropertyType::kNodeRef) {

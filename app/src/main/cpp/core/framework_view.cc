@@ -156,6 +156,21 @@ bool DispatchViewAttached(VMState &state, VObject *view, bool attached) {
                    "V", nullptr, 0, &out)) {
     state.ClearException();
   }
+  if (attached && view->klass != nullptr &&
+      view->klass->descriptor.find("constraintlayout/widget/Barrier;") != std::string::npos) {
+    VField* rf = FindInstanceField(view->klass, "mReferenceIds");
+    ObjHeader* rv = rf ? GetRefField(view, rf->offset) : nullptr;
+    VField* cf = FindInstanceField(view->klass, "mCount");
+    int cnt = cf ? GetIField(view, cf->offset) : -99;
+    VField* idf = FindInstanceField(view->klass, "mIds");
+    int id0 = -1;
+    if (idf) {
+      ObjHeader* arr = GetRefField(view, idf->offset);
+      if (arr != nullptr) { VArray* va = reinterpret_cast<VArray*>(arr); if (va->length > 0) { int32_t tmp=0; memcpy(&tmp, va->element(0), sizeof(tmp)); id0 = tmp; } }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "DexVmHelperDbg",
+        "attach Barrier refs=%d count=%d id0=0x%x", rv ? 1 : 0, cnt, id0);
+  }
   if (attached_field != nullptr && !attached) {
     SetIField(view, attached_field->offset, 0);
   }

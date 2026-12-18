@@ -900,8 +900,10 @@ NativeRuntime::CallInternal(uint64_t address,
     if (count != 0) copied.assign(arguments, arguments + count);
     return CallAddress(address, copied);
   }
+  // 与 GuestThreadManager::Run 一致：步数上限只做失控兜底，不能把正常的
+  // 加固库计算/等待循环（实测 umeng Spy.getNativeID）当成失败终止。
   A64CallResult run =
-      current->cpu().CallNested(address, arguments, count, 50000000);
+      current->cpu().CallNested(address, arguments, count, 1ull << 40);
   NativeCallResult result;
   result.ok = run.ok;
   result.value = run.value;

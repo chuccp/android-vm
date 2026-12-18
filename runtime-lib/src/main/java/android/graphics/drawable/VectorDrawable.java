@@ -8,11 +8,19 @@ package android.graphics.drawable;
  */
 public class VectorDrawable extends android.graphics.drawable.Drawable {
 
+    private int mIntrinsicWidth;
+    private int mIntrinsicHeight;
+
     public VectorDrawable() {
     }
 
+    public void setIntrinsicSize(int width, int height) {
+        mIntrinsicWidth = width;
+        mIntrinsicHeight = height;
+    }
+
     public android.graphics.drawable.Drawable mutate() {
-        return null;
+        return this;
     }
 
     public android.graphics.drawable.Drawable.ConstantState getConstantState() {
@@ -59,11 +67,11 @@ public class VectorDrawable extends android.graphics.drawable.Drawable {
     }
 
     public int getIntrinsicWidth() {
-        return 0;
+        return mIntrinsicWidth;
     }
 
     public int getIntrinsicHeight() {
-        return 0;
+        return mIntrinsicHeight;
     }
 
     public android.graphics.Insets getOpticalInsets() {

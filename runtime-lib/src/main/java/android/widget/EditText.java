@@ -11,7 +11,6 @@ import android.util.AttributeSet;
  */
 public class EditText extends TextView {
 
-    private CharSequence mHint = "";
     /** 平台 Material 文本框的最小高度（48dp），按密度换算成像素后缓存。 */
     private int mMinHeightPx = -1;
     private int mInputType;
@@ -79,13 +78,21 @@ public class EditText extends TextView {
         setMeasuredDimension(getMeasuredWidth(), Math.max(height, getMeasuredHeight()));
     }
 
+    /**
+     * AOSP EditText 把 getText() 收窄为 Editable（API 28+ Build 检查走这里）；
+     * android.jar 的 EditText 也声明了 Editable getText()，因此 API stub 层会
+     * 给 lib 的 EditText 补一个返回 null 的 Editable getText() 桩，覆盖掉
+     * TextView.getText() 的 Java 实现（AppCompatEditText.getText() 直接调用
+     * super.getText() 得到 null，GlobalPhoneEditText.getNumber() 随即 NPE）。
+     * 这里补上真正的 Editable 返回，避免 stub 遮蔽继承实现。
+     */
     @Override
-    public void setHint(CharSequence hint) {
-        mHint = hint == null ? "" : hint;
-    }
-
-    public CharSequence getHint() {
-        return mHint;
+    public android.text.Editable getText() {
+        CharSequence text = super.getText();
+        if (text instanceof android.text.Editable) {
+            return (android.text.Editable) text;
+        }
+        return new android.text.SpannableStringBuilder(text == null ? "" : text.toString());
     }
 
     public void setInputType(int type) {

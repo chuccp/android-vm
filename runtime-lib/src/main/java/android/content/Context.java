@@ -986,11 +986,6 @@ public abstract class Context {
             putStyledInt(data, rsrcs, attrs, 0, set, "layout_width");
             putStyledInt(data, rsrcs, attrs, 1, set, "layout_height");
         }
-        // TMPDIAG
-        int __nz = 0;
-        for (int i = 0; i < count; i++) if (rsrcs[i] != 0) __nz++;
-        android.util.Log.i("DexVmTA", "build set=" + (set == null ? "null" : "obj")
-                + " count=" + count + " nz=" + __nz);
         return new android.content.res.TypedArray(null, rsrcs, data, count);
     }
 

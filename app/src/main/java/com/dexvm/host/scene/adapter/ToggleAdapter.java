@@ -14,6 +14,12 @@ import com.dexvm.host.scene.model.SceneSemantics;
 
 /** CheckBox/RadioButton/Switch/ToggleButton/CheckedTextView adapter. */
 public final class ToggleAdapter implements HostWidgetAdapter {
+    private final SceneAdapterEnvironment environment;
+
+    public ToggleAdapter(SceneAdapterEnvironment environment) {
+        this.environment = environment;
+    }
+
     @Override
     public boolean supports(SceneNode node) {
         return node.renderPath == SceneSemantics.RENDER_PATH_HOST_VIEW
@@ -55,7 +61,7 @@ public final class ToggleAdapter implements HostWidgetAdapter {
         if (binding.view instanceof TextView) {
             HostViewSupport.syncText((TextView) binding.view, node);
         }
-        HostViewSupport.applyBackground(binding.view, node);
+        HostViewSupport.applyBackground(binding.view, node, environment);
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
     }

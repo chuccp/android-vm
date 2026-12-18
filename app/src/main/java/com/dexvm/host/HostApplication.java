@@ -12,6 +12,7 @@ import com.dexvm.host.platform.SqliteBridge;
 import com.dexvm.host.platform.TlsBridge;
 import com.dexvm.host.runtime.GuestSessionCoordinator;
 import com.dexvm.host.runtime.GuestSessionGateway;
+import com.dexvm.host.runtime.HostGmsBridge;
 
 /**
  * Process-scoped host services. Activity and Service objects obtain the same
@@ -29,6 +30,7 @@ public final class HostApplication extends Application {
     public void onCreate() {
         super.onCreate();
         instance = this;
+        HostGmsBridge.prefetch(this);
     }
 
     public static HostApplication from(Context context) {

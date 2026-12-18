@@ -176,10 +176,35 @@ public abstract class ViewGroup extends View implements ViewParent {
         // 已有 LP 但类型不被当前容器接受时，按 generateLayoutParams(LP) 转换
         // （ConstraintLayout 等强类型容器要求 ConstraintLayout$LayoutParams）。
         LayoutParams childParams = child.getLayoutParams();
+        boolean dbgAdd = getId() == 0x7f0a216b;
+        if (dbgAdd) {
+            StringBuilder sb = new StringBuilder();
+            StackTraceElement[] st = Thread.currentThread().getStackTrace();
+            for (int i = 0; i < st.length && i < 10; i++) sb.append(st[i].getClassName()).append('.').append(st[i].getMethodName()).append('<');
+            android.util.Log.i("DexVmAddDbg", "add child=" + child.getClass().getName()
+                + " incoming=" + (childParams == null ? "null" : (childParams.getClass().getName()
+                + "(" + childParams.width + "," + childParams.height + ")"))
+                + " thisCls=" + getClass().getName() + " stack=" + sb.toString());
+        }
         if (childParams == null) {
-            child.setLayoutParams(generateDefaultLayoutParams());
+            LayoutParams dlp = generateDefaultLayoutParams();
+            if (dbgAdd) {
+                android.util.Log.i("DexVmAddDbg", "default=" + (dlp == null ? "null" : dlp.getClass().getName()
+                    + "(" + dlp.width + "," + dlp.height + ")"));
+            }
+            child.setLayoutParams(dlp);
         } else if (!checkLayoutParams(childParams)) {
-            child.setLayoutParams(generateLayoutParams(childParams));
+            LayoutParams clp = generateLayoutParams(childParams);
+            if (dbgAdd) {
+                android.util.Log.i("DexVmAddDbg", "converted=" + (clp == null ? "null" : clp.getClass().getName()
+                    + "(" + clp.width + "," + clp.height + ")"));
+            }
+            child.setLayoutParams(clp);
+        }
+        if (dbgAdd) {
+            LayoutParams fp = child.getLayoutParams();
+            android.util.Log.i("DexVmAddDbg", "final=" + (fp == null ? "null" : fp.getClass().getName()
+                + "(" + fp.width + "," + fp.height + ")"));
         }
         // AOSP addViewInner：新子项若加入已附着树，立即补发 attach/窗口可见性回调。
         // RecyclerView 等控件依赖 onAttachedToWindow 设置 mIsAttached，之后才会
@@ -188,6 +213,10 @@ public abstract class ViewGroup extends View implements ViewParent {
             child.dispatchAttachedToWindow();
         }
         onViewAdded(child);
+        if (child != null && child.getClass().getName().contains("Barrier")) {
+            android.util.Log.i("DexVmAddDbg", "after onViewAdded this=" + getClass().getName()
+                + " child=" + child.getClass().getName());
+        }
         if (mOnHierarchyChangeListener != null) {
             mOnHierarchyChangeListener.onChildViewAdded(this, child);
         }
@@ -196,6 +225,15 @@ public abstract class ViewGroup extends View implements ViewParent {
         // 动态卡片等）永远不会在屏幕上出现。
         requestLayout();
         invalidate();
+    }
+
+    @Override
+    protected void dispatchVisibilityAggregatedChildren(boolean visible) {
+        final int count = childCountInternal();
+        for (int i = 0; i < count; i++) {
+            View child = mChildren[i];
+            if (child != null) child.dispatchVisibilityAggregated(visible);
+        }
     }
 
     @Override

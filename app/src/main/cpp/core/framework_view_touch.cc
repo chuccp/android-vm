@@ -12,6 +12,7 @@
 #endif
 
 #include "core/interpreter.h"
+#include "core/framework_builtins.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/framework_api/view.h"
 #include "core/lib_object_factory.h"
@@ -457,6 +458,7 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
     local_y = hit.local_y;
   }
   if (action == 0) {
+    dexvm::runtime::NoteUserInputForForeground();
     state.guest.view_overscroll.clear();
     state.guest.overscroll_age_ms = -1;
     state.guest.overscroll_snapshot_seen = false;

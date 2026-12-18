@@ -373,6 +373,14 @@ void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
 // sigchain，nativevm 的处理器永远不跑，guest 原生故障于是升级成宿主进程崩溃。
 // AddSpecialSignalHandlerFn 才是 Android 认可的注册方式（返回 true = 已处理）。
 using SigChainedHandlerFn = bool (*)(int, siginfo_t*, void*);
+// AOSP art/sigchainlib 的真实 ABI：AddSpecialSignalHandlerFn(int, SigchainAction*)。
+// 之前直接把函数指针当第二参传入，sigchain 会把函数机器码当结构体读，
+// 故障派发时跳到垃圾地址（表现：无任何处理器日志的 SIGSEGV 直接带走进程）。
+struct SigchainActionAbi {
+  SigChainedHandlerFn sc_sigaction;
+  sigset_t sc_mask;
+  unsigned long sc_flags;
+};
 
 bool JitSigchainHandler(int signal_number, siginfo_t* info, void* raw_context) {
   // 入口无条件落轨迹：这条路径返回 false 时本来不留任何痕迹，「sigchain 到底有没有
@@ -431,8 +439,52 @@ void StartCrashSignalWatchdog() {
     const unsigned long long crash_bits =
         (1ull << (SIGSEGV - 1)) | (1ull << (SIGBUS - 1)) |
         (1ull << (SIGILL - 1)) | (1ull << (SIGFPE - 1));
+    int dump_tick = 0;
     for (;;) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (++dump_tick >= 10) {
+        dump_tick = 0;
+        char summary[1200];
+        int at = 0;
+        summary[at] = '\0';
+        DIR* sdir = ::opendir("/proc/self/task");
+        if (sdir != nullptr) {
+          struct dirent* se = nullptr;
+          while ((se = ::readdir(sdir)) != nullptr) {
+            if (se->d_name[0] < '0' || se->d_name[0] > '9') continue;
+            char sp[96];
+            std::snprintf(sp, sizeof(sp), "/proc/self/task/%s/status", se->d_name);
+            const int sfd = ::open(sp, O_RDONLY | O_CLOEXEC);
+            if (sfd < 0) continue;
+            char sb[4096];
+            const ssize_t sn = ::read(sfd, sb, sizeof(sb) - 1);
+            ::close(sfd);
+            if (sn <= 0) continue;
+            sb[sn] = '\0';
+            const char* sat = std::strstr(sb, "\nSigBlk:\t");
+            if (sat == nullptr) continue;
+            sat += 9;
+            const unsigned long long smask = std::strtoull(sat, nullptr, 16);
+            if ((smask & crash_bits) == 0) continue;
+            const char* scomm = std::strstr(sb, "Name:\t");
+            char sname[20] = "?";
+            if (scomm != nullptr) {
+              scomm += 6;
+              size_t k = 0;
+              while (k + 1 < sizeof(sname) && scomm[k] != '\0' && scomm[k] != '\n') {
+                sname[k] = scomm[k];
+                ++k;
+              }
+              sname[k] = '\0';
+            }
+            at += std::snprintf(summary + at, sizeof(summary) - at, "%s:%s:0x%llx ",
+                                se->d_name, sname, smask);
+            if (at > static_cast<int>(sizeof(summary)) - 120) break;
+          }
+          ::closedir(sdir);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DexVmSigMask", "blocked=[%s]", summary);
+      }
       DIR* dir = ::opendir("/proc/self/task");
       if (dir == nullptr) continue;
       struct dirent* entry = nullptr;
@@ -505,12 +557,12 @@ void EnsureJitFaultHandlers() {
     // 都不会有）。被顶掉的原处理器本来就带 SA_ONSTACK。
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
-    auto add_special = reinterpret_cast<void (*)(int, SigChainedHandlerFn)>(
+    auto add_special = reinterpret_cast<void (*)(int, SigchainActionAbi*)>(
         dlsym(RTLD_DEFAULT, "AddSpecialSignalHandlerFn"));
     if (add_special == nullptr) {
       void* chain = dlopen("libsigchain.so", RTLD_NOW | RTLD_NOLOAD);
       if (chain != nullptr) {
-        add_special = reinterpret_cast<void (*)(int, SigChainedHandlerFn)>(
+        add_special = reinterpret_cast<void (*)(int, SigchainActionAbi*)>(
             dlsym(chain, "AddSpecialSignalHandlerFn"));
       }
     }
@@ -531,7 +583,14 @@ void EnsureJitFaultHandlers() {
           reinterpret_cast<void*>(verify.sa_sigaction),
           verify.sa_sigaction == HandleJitFault ? 1 : 0);
       if (add_special != nullptr) {
-        add_special(signal_number, JitSigchainHandler);
+        SigchainActionAbi sa = {};
+        sa.sc_sigaction = JitSigchainHandler;
+        sigemptyset(&sa.sc_mask);
+        sa.sc_flags = 0;
+        add_special(signal_number, &sa);
+        __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                            "sigchain add sig=%d handler=%p", signal_number,
+                            reinterpret_cast<void*>(JitSigchainHandler));
       }
     }
     StartCrashSignalWatchdog();

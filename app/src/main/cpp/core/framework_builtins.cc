@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "core/class_linker.h"
+#include "hostbridge/host_values.h"
 #include "bridge/ui_bridge_input.h"
 #include "core/builtins.h"
 #include "core/exception.h"
@@ -1272,10 +1273,152 @@ Value CtxStartForegroundService(VMState& state, VObject* self, const Value* args
   return StartLocalService(state, self, args, ok);
 }
 
+namespace {
+bool ReadIntentStringMethod(VMState& state, VObject* intent, const char* method,
+                            std::string* out) {
+  Value value{};
+  if (!CallVirtual(state, intent, method, {}, "Ljava/lang/String;", nullptr, 0, &value)) {
+    state.ClearException();
+    return false;
+  }
+  if (value.ref == nullptr) {
+    out->clear();
+    return true;
+  }
+  *out = Mutf8Arg(value);
+  return true;
+}
+
+// 宿主 GMS 广告标识桥：guest 没有安装 GMS，HostServiceSnapshot 从宿主真实
+// AdvertisingIdService 取回广告标识后，这里按 AIDL descriptor/transaction 语义
+// 提供给 guest 的 IBinder 客户端（不是针对具体 App 的 stub）。
+bool BindHostGmsAdvertisingService(VMState& state, VObject* intent, VObject* connection,
+                                   Value* result) {
+  std::string installed;
+  if (!dexvm::hostbridge::GetHostValue("host.package.com.google.android.gms", &installed) ||
+      installed != "1") {
+    return false;
+  }
+  std::string action;
+  std::string pkg;
+  if (!ReadIntentStringMethod(state, intent, "getAction", &action) ||
+      !ReadIntentStringMethod(state, intent, "getPackage", &pkg)) {
+    return false;
+  }
+  if (action != "com.google.android.gms.ads.identifier.service.START" ||
+      pkg != "com.google.android.gms") {
+    if (action.find("gms") != std::string::npos || pkg.find("gms") != std::string::npos) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmGmsBind", "skip action=%s pkg=%s",
+                          action.c_str(), pkg.c_str());
+    }
+    return false;
+  }
+  std::string ad_id;
+  if (!dexvm::hostbridge::GetHostValue("gms.advertising_id", &ad_id) || ad_id.empty()) {
+    return false;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "DexVmGmsBind", "enter action=%s pkg=%s id_len=%zu",
+                      action.c_str(), pkg.c_str(), ad_id.size());
+  std::string limit;
+  dexvm::hostbridge::GetHostValue("gms.limit_ad_tracking", &limit);
+  VClass* binder_cls = state.linker->FindClass("Landroid/os/VmHostBinder;");
+  if (binder_cls == nullptr) return false;
+  state.linker->InitializeClass(binder_cls, &state);
+  if (state.pending_exception != nullptr) {
+    state.ClearException();
+    return false;
+  }
+  VObject* binder = state.linker->AllocObject(binder_cls);
+  if (binder == nullptr) return false;
+  VMethod* ctor = nullptr;
+  for (VMethod& method : binder_cls->direct_methods) {
+    if (method.name == "<init>" && method.param_types.size() == 1 &&
+        method.param_types[0] == "Ljava/lang/String;") {
+      ctor = &method;
+      break;
+    }
+  }
+  if (ctor == nullptr) return false;
+  const std::string descriptor =
+      "com.google.android.gms.ads.identifier.internal.IAdvertisingIdService";
+  auto make_string = [&](const std::string& text) {
+    std::u16string utf16(text.begin(), text.end());
+    return reinterpret_cast<ObjHeader*>(state.linker->AllocString(utf16));
+  };
+  Value ctor_args[2];
+  ctor_args[0].ref = binder;
+  ctor_args[1].ref = make_string(descriptor);
+  Value ignored{};
+  if (!InvokeMethod(state, ctor, ctor_args, 2, &ignored)) {
+    state.ClearException();
+    return false;
+  }
+  auto set_string_field = [&](const char* name, const std::string& text) {
+    VField* field = FindInstanceField(binder_cls, name);
+    if (field != nullptr) SetRefField(binder, field->offset, make_string(text));
+  };
+  set_string_field("mInterfaceDescriptor", descriptor);
+  set_string_field("mStringValue", ad_id);
+  if (VField* int_field = FindInstanceField(binder_cls, "mIntValue")) {
+    SetIField(binder, int_field->offset, limit == "1" ? 1 : 0);
+  }
+  VObject* component = nullptr;
+  if (VClass* comp_cls = state.linker->FindClass("Landroid/content/ComponentName;")) {
+    state.linker->InitializeClass(comp_cls, &state);
+    if (state.pending_exception != nullptr) {
+      state.ClearException();
+    } else {
+      VMethod* comp_ctor = nullptr;
+      for (VMethod& method : comp_cls->direct_methods) {
+        if (method.name == "<init>" && method.param_types.size() == 2 &&
+            method.param_types[0] == "Ljava/lang/String;" &&
+            method.param_types[1] == "Ljava/lang/String;") {
+          comp_ctor = &method;
+          break;
+        }
+      }
+      if (comp_ctor != nullptr) {
+        component = state.linker->AllocObject(comp_cls);
+        if (component != nullptr) {
+          Value comp_args[3];
+          comp_args[0].ref = component;
+          comp_args[1].ref = make_string("com.google.android.gms");
+          comp_args[2].ref = make_string(
+              "com.google.android.gms.ads.identifier.service.AdvertisingIdService");
+          if (!InvokeMethod(state, comp_ctor, comp_args, 3, &ignored)) {
+            state.ClearException();
+            component = nullptr;
+          }
+        }
+      }
+    }
+  }
+  Value connected_args[2];
+  connected_args[0].ref = component;
+  connected_args[1].ref = binder;
+  Value connected_result{};
+  __android_log_print(ANDROID_LOG_INFO, "DexVmGmsBind", "calling onServiceConnected");
+  if (!CallVirtual(state, connection, "onServiceConnected",
+                   {"Landroid/content/ComponentName;", "Landroid/os/IBinder;"}, "V",
+                   connected_args, 2, &connected_result)) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmGmsBind", "onServiceConnected failed");
+    state.ClearException();
+    return false;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "DexVmGmsBind", "onServiceConnected ok");
+  result->i = 1;
+  return true;
+}
+}  // namespace
+
 Value CtxBindService(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value result{};
   if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr || state.linker == nullptr) {
+    return result;
+  }
+  if (BindHostGmsAdvertisingService(state, static_cast<VObject*>(args[0].ref),
+                                    static_cast<VObject*>(args[1].ref), &result)) {
     return result;
   }
   ServiceComponent component;
@@ -1815,6 +1958,24 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
         }
       }
     };
+    auto set_long = [&](VClass* k, const char* name, int64_t v) {
+      for (auto& f : k->static_fields) {
+        if (f.name == name) {
+          Value slot;
+          std::memset(&slot, 0, sizeof(slot));
+          slot.l = v;
+          k->static_storage[f.offset] = slot;
+          return;
+        }
+      }
+    };
+    auto set_prop = [&](VClass* k, const char* name, const char* key,
+                        const char* fallback) {
+      std::string value = ReadSystemProperty(key);
+      if (value.empty()) value = fallback;
+      std::u16string text(value.begin(), value.end());
+      set_str(k, name, text.c_str());
+    };
     const char* kBuildStrs[] = {"MANUFACTURER", "MODEL",     "BRAND",      "DEVICE",
                                 "PRODUCT",      "HARDWARE",  "FINGERPRINT", "ID",
                                 "DISPLAY",      "TYPE",      "TAGS",       "BOARD",
@@ -1826,65 +1987,96 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddStaticField(build, "SUPPORTED_ABIS", "[Ljava/lang/String;");
     AddStaticField(build, "SUPPORTED_32_BIT_ABIS", "[Ljava/lang/String;");
     AddStaticField(build, "SUPPORTED_64_BIT_ABIS", "[Ljava/lang/String;");
+    AddStaticField(build, "TIME", "J");
     const char* kVerStrs[] = {"SDK", "RELEASE", "CODENAME", "INCREMENTAL", "SECURITY_PATCH",
                               "BASE_OS"};
     for (const char* n : kVerStrs) AddStaticField(build_ver, n, "Ljava/lang/String;");
     AddStaticField(build_ver, "SDK_INT", "I");
     AddStaticField(build_ver, "PREVIEW_SDK_INT", "I");
-    set_str(build, "MANUFACTURER", u"Google");
 #if defined(__x86_64__)
-    const char16_t* kBuildModel = u"sdk_gphone64_x86_64";
-    const char16_t* kBuildDevice = u"emu64xa";
-    const char16_t* kBuildProduct = u"sdk_gphone64_x86_64";
-    const char16_t* kBuildFingerprint =
-        u"google/sdk_gphone64_arm64/emu64a:15/AE3A.240806.043/12960925:userdebug/dev-keys";
-    const char16_t* kBuildBoard = u"goldfish_x86_64";
 #if DEXVM_ALLOW_HOST_ABI_GUEST
-    const char16_t* kBuildAbi = u"x86_64";
+    const char* kDefaultModel = "sdk_gphone64_x86_64";
+    const char* kDefaultDevice = "emu64xa";
+    const char* kDefaultProduct = "sdk_gphone64_x86_64";
+    const char* kDefaultFingerprint =
+        "google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.043/12960925:userdebug/dev-keys";
+    const char* kDefaultBoard = "goldfish_x86_64";
+    const char* kDefaultAbi = "x86_64";
 #else
-    const char16_t* kBuildAbi = u"arm64-v8a";
+    const char* kDefaultModel = "sdk_gphone64_arm64";
+    const char* kDefaultDevice = "emu64a";
+    const char* kDefaultProduct = "sdk_gphone64_arm64";
+    const char* kDefaultFingerprint =
+        "google/sdk_gphone64_arm64/emu64a:15/AE3A.240806.043/12960925:userdebug/dev-keys";
+    const char* kDefaultBoard = "goldfish_arm64";
+    const char* kDefaultAbi = "arm64-v8a";
 #endif
 #elif defined(__aarch64__)
-    const char16_t* kBuildModel = u"sdk_gphone64_arm64";
-    const char16_t* kBuildDevice = u"emu64a";
-    const char16_t* kBuildProduct = u"sdk_gphone64_arm64";
-    const char16_t* kBuildFingerprint =
-        u"google/sdk_gphone64_arm64/emu64a:15/AE3A.240806.043/12960925:userdebug/dev-keys";
-    const char16_t* kBuildBoard = u"goldfish_arm64";
-    const char16_t* kBuildAbi = u"arm64-v8a";
+    const char* kDefaultModel = "sdk_gphone64_arm64";
+    const char* kDefaultDevice = "emu64a";
+    const char* kDefaultProduct = "sdk_gphone64_arm64";
+    const char* kDefaultFingerprint =
+        "google/sdk_gphone64_arm64/emu64a:15/AE3A.240806.043/12960925:userdebug/dev-keys";
+    const char* kDefaultBoard = "goldfish_arm64";
+    const char* kDefaultAbi = "arm64-v8a";
 #else
-    const char16_t* kBuildModel = u"android";
-    const char16_t* kBuildDevice = u"unknown";
-    const char16_t* kBuildProduct = u"unknown";
-    const char16_t* kBuildFingerprint = u"unknown";
-    const char16_t* kBuildBoard = u"unknown";
-    const char16_t* kBuildAbi = u"unknown";
+    const char* kDefaultModel = "android";
+    const char* kDefaultDevice = "unknown";
+    const char* kDefaultProduct = "unknown";
+    const char* kDefaultFingerprint = "unknown";
+    const char* kDefaultBoard = "unknown";
+    const char* kDefaultAbi = "unknown";
 #endif
-    set_str(build, "MODEL", kBuildModel);
-    set_str(build, "BRAND", u"google");
-    set_str(build, "DEVICE", kBuildDevice);
-    set_str(build, "PRODUCT", kBuildProduct);
-    set_str(build, "HARDWARE", u"ranchu");
-    set_str(build, "FINGERPRINT", kBuildFingerprint);
-    set_str(build, "ID", u"AE3A.240806.043");
-    set_str(build, "DISPLAY", u"AE3A.240806.043");
-    set_str(build, "TYPE", u"userdebug");
-    set_str(build, "TAGS", u"dev-keys");
-    set_str(build, "BOARD", kBuildBoard);
-    set_str(build, "BOOTLOADER", u"unknown");
-    set_str(build, "HOST", u"aacf82aa7fb9");
-    set_str(build, "USER", u"android-build");
+    // Build.* 语义：与宿主设备真实系统属性保持一致（不是写死的模拟器常量）。
+    // 设备指纹/风控会交叉校验这些字段，写死值会与宿主真实设备语义不一致。
+    set_prop(build, "MANUFACTURER", "ro.product.manufacturer", "Google");
+    set_prop(build, "MODEL", "ro.product.model", kDefaultModel);
+    set_prop(build, "BRAND", "ro.product.brand", "google");
+    set_prop(build, "DEVICE", "ro.product.device", kDefaultDevice);
+    set_prop(build, "PRODUCT", "ro.product.name", kDefaultProduct);
+    set_prop(build, "HARDWARE", "ro.hardware", "ranchu");
+    set_prop(build, "FINGERPRINT", "ro.build.fingerprint", kDefaultFingerprint);
+    set_prop(build, "ID", "ro.build.id", "AE3A.240806.043");
+    set_prop(build, "DISPLAY", "ro.build.display.id", "AE3A.240806.043");
+    set_prop(build, "TYPE", "ro.build.type", "userdebug");
+    set_prop(build, "TAGS", "ro.build.tags", "dev-keys");
+    set_prop(build, "BOARD", "ro.product.board", kDefaultBoard);
+    set_prop(build, "BOOTLOADER", "ro.bootloader", "unknown");
+    set_prop(build, "HOST", "ro.build.host", "aacf82aa7fb9");
+    set_prop(build, "USER", "ro.build.user", "android-build");
     set_str(build, "SERIAL", u"unknown");
-    set_str(build, "CPU_ABI", kBuildAbi);
-    set_str(build, "CPU_ABI2", u"");
-    set_str(build_ver, "SDK", u"35");
-    set_str(build_ver, "RELEASE", u"15");
-    set_str(build_ver, "CODENAME", u"REL");
-    set_str(build_ver, "INCREMENTAL", u"12960925");
-    set_str(build_ver, "SECURITY_PATCH", u"2024-09-05");
-    set_str(build_ver, "BASE_OS", u"");
-    set_int(build_ver, "SDK_INT", 35);
-    set_int(build_ver, "PREVIEW_SDK_INT", 0);
+    set_prop(build, "CPU_ABI", "ro.product.cpu.abi", kDefaultAbi);
+    set_prop(build, "CPU_ABI2", "ro.product.cpu.abi2", "");
+    set_prop(build_ver, "SDK", "ro.build.version.sdk", "35");
+    set_prop(build_ver, "RELEASE", "ro.build.version.release", "15");
+    set_prop(build_ver, "CODENAME", "ro.build.version.codename", "REL");
+    set_prop(build_ver, "INCREMENTAL", "ro.build.version.incremental", "12960925");
+    set_prop(build_ver, "SECURITY_PATCH", "ro.build.version.security_patch",
+             "2024-09-05");
+    set_prop(build_ver, "BASE_OS", "ro.build.version.base_os", "");
+    int sdk_int = 35;
+    {
+      std::string sdk = ReadSystemProperty("ro.build.version.sdk");
+      if (!sdk.empty()) {
+        int parsed = std::atoi(sdk.c_str());
+        if (parsed > 0) sdk_int = parsed;
+      }
+    }
+    int preview_sdk = 0;
+    {
+      std::string preview = ReadSystemProperty("ro.build.version.preview_sdk");
+      if (!preview.empty()) preview_sdk = std::atoi(preview.c_str());
+    }
+    int64_t build_time_ms = 0;
+    {
+      std::string secs = ReadSystemProperty("ro.build.date.utc");
+      if (!secs.empty()) {
+        build_time_ms = static_cast<int64_t>(std::atoll(secs.c_str())) * 1000LL;
+      }
+    }
+    set_int(build_ver, "SDK_INT", sdk_int);
+    set_int(build_ver, "PREVIEW_SDK_INT", preview_sdk);
+    set_long(build, "TIME", build_time_ms);
     auto set_strs = [&](VClass* k, const char* name,
                         std::initializer_list<const char16_t*> vals) {
       VClass* str_cls = linker->FindClass("Ljava/lang/String;");
@@ -2952,6 +3144,12 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
                        "Landroid/content/pm/ProviderInfo;", pub, PMResolveContentProvider);
     AddIntrinsicMethod(pm_cls, "getProviderInfo", {"Landroid/content/ComponentName;", "I"},
                        "Landroid/content/pm/ProviderInfo;", pub, PMGetProviderInfo);
+    // 身份面 truthful 语义：真实设备只安装当前 guest 包（以及框架包 android）；
+    // 其余包名必须抛 NameNotFoundException，供社交 SDK 的已安装检测走缺省分支。
+    AddIntrinsicMethod(pm_cls, "getPackageInfo", {"Ljava/lang/String;", "I"},
+                       "Landroid/content/pm/PackageInfo;", pub, PMGetPackageInfo);
+    AddIntrinsicMethod(pm_cls, "getApplicationInfo", {"Ljava/lang/String;", "I"},
+                       "Landroid/content/pm/ApplicationInfo;", pub, PMGetApplicationInfo);
     AddIntrinsicMethod(pm_cls, "getResourcesForApplication",
                        {"Landroid/content/pm/ApplicationInfo;"},
                        "Landroid/content/res/Resources;", pub, PMGetResourcesForApplication);
@@ -3186,10 +3384,11 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(vm_notifications, "deleteChannel", {"Ljava/lang/String;"}, "V", stat,
                        VmHostNotificationsDeleteChannel);
   }
-  // PackageManager.NameNotFoundException（AOSP：getProviderInfo 无主抛面；
-  // extends AndroidException——VM 侧归 Exception 族）
-  MakeClass(linker, &all, "Landroid/content/pm/PackageManager$NameNotFoundException;",
-            linker->FindClass("Ljava/lang/Exception;"), 16, pub);
+  // PackageManager.NameNotFoundException 由 runtime-lib 的
+  // android/content/pm/PackageManager.java 提供（继承 Exception，布局与
+  // Throwable 一致）。不要在此用 MakeClass 覆盖：那会按 16 字节重算
+  // object_size，导致 detailMessage 等 Throwable 字段越界，guest 一旦
+  // printStackTrace 就会读到垃圾指针而崩溃。
   // android.net.Uri / Uri$Builder 已归位 lib（android/net/Uri.java：纯字符串
   // 解析/构造逻辑，无 VM 布局/native 需求——§31.7 C 档）。
 
@@ -3392,7 +3591,7 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(ctx, "stopService", {"Landroid/content/Intent;"}, "Z", pub,
                        CtxStopService);
     AddIntrinsicMethod(ctx, "createPackageContext", {"Ljava/lang/String;", "I"},
-                       "Landroid/content/Context;", pub, ThrowUnsupported);
+                       "Landroid/content/Context;", pub, CtxCreatePackageContext);
     AddIntrinsicMethod(ctx, "getAssets", {}, "Landroid/content/res/AssetManager;", pub,
                        ResGetAssets);
     // Resources 面（docs 20 章）：app 资源表单例（SetContextResources 装配）
@@ -3631,6 +3830,9 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(vm_activity, "startActivity",
                        {"Landroid/app/Activity;", "Landroid/content/Intent;"}, "V", stat,
                        VmHostActivityStartActivity);
+    AddIntrinsicMethod(vm_activity, "startActivityForResult",
+                       {"Landroid/app/Activity;", "Landroid/content/Intent;", "I"}, "V", stat,
+                       VmHostActivityStartActivityForResult);
     AddIntrinsicMethod(vm_activity, "finish", {"Landroid/app/Activity;"}, "V", stat,
                        VmHostActivityFinish);
     AddIntrinsicMethod(vm_activity, "getProcessName", {}, "Ljava/lang/String;", stat,

@@ -22,6 +22,7 @@
 extern "C" void DexVmEnsureThreadSignalStack();
 
 namespace dexvm::nativevm {
+std::string NativeExternalTraceDump();
 namespace {
 
 // guest 宿主线程必须能收到同步故障信号。std::thread 继承创建者的信号掩码，被屏蔽的
@@ -422,10 +423,11 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
 #if defined(__ANDROID__)
     __android_log_print(
         ANDROID_LOG_INFO, "DexVmSem",
-        "guest-thread exit tid=%u host_tid=%d ok=%d term=%d steps=%llu err=%s",
+        "guest-thread exit tid=%u host_tid=%d ok=%d term=%d steps=%llu err=%s ext=%s",
         thread->tid(), static_cast<int>(::gettid()), result.ok ? 1 : 0,
         static_cast<int>(result.termination),
-        static_cast<unsigned long long>(result.steps), result.error.c_str());
+        static_cast<unsigned long long>(result.steps), result.error.c_str(),
+        NativeExternalTraceDump().c_str());
 #endif
     GuestThread *previous = g_current_thread;
     g_current_thread = thread;

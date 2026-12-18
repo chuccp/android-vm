@@ -3,6 +3,7 @@
 #include "core/framework_app_common.h"
 #include "core/diag_log.h"
 #include "core/framework_dialog.h"
+#include "hostbridge/host_values.h"
 #include "core/guest_metrics.h"
 #include "core/exception.h"
 #include "vm/virtual_invoke.h"
@@ -235,12 +236,20 @@ Value ResGetIdentifier(VMState& state, VObject* self, const Value* args, size_t 
   (void)n;
   *ok = true;
   Value r{};
-  const auto lookup_resource_id = g_resource_seam.lookup_resource_id;
-  if (lookup_resource_id == nullptr) return r;
   std::string pkg = Mutf8Arg(args[2]);
   if (pkg.empty()) pkg = ResObjPackageName(self);
-  r.i = lookup_resource_id(ResObjApkPath(self), pkg, Mutf8Arg(args[1]),
-                            Mutf8Arg(args[0]));
+  const std::string type = Mutf8Arg(args[1]);
+  const std::string name = Mutf8Arg(args[0]);
+  // framework 资源不在 guest APK 资源表里：补最小框架语义面（真实 app
+  // context 可解析 android:dimen/status_bar_height；宿主把实测值经
+  // display seam 推给 guest，见 HostServiceSnapshot）。
+  if (pkg == "android" && type == "dimen" && name == "status_bar_height") {
+    r.i = static_cast<int32_t>(0x01050303);
+    return r;
+  }
+  const auto lookup_resource_id = g_resource_seam.lookup_resource_id;
+  if (lookup_resource_id == nullptr) return r;
+  r.i = lookup_resource_id(ResObjApkPath(self), pkg, type, name);
   return r;
 }
 
@@ -476,6 +485,126 @@ Value PMGetProviderInfo(VMState& state, VObject* self, const Value* args, size_t
   state.ThrowNew("Ljava/lang/content/pm/PackageManager$NameNotFoundException;",
                  pkg + "/" + cls);
   *ok = false;
+  return r;
+}
+
+namespace {
+bool PMPackageInstalled(const std::string& package_name) {
+  if (package_name.empty()) return false;
+  if (package_name == "android") return true;
+  const std::string self = GetContextPackageName();
+  if (!self.empty() && self == package_name) return true;
+  // 宿主已安装并可桥接的包（例如 Google Play services）由宿主快照声明；
+  // guest 内未安装该包，但 PackageManager 可见性按宿主能力补齐。
+  std::string hosted;
+  return dexvm::hostbridge::GetHostValue("host.package." + package_name, &hosted) &&
+         hosted == "1";
+}
+
+void PMSetStringField(VMState& state, VObject* obj, const char* name,
+                      const std::string& value) {
+  if (obj == nullptr || obj->klass == nullptr) return;
+  VField* field = FindInstanceField(obj->klass, name);
+  if (field == nullptr || field->type_descriptor != "Ljava/lang/String;") return;
+  VString* text = ResAllocStr(state, value);
+  if (text != nullptr) SetRefField(obj, field->offset, text);
+}
+
+void PMSetIntField(VObject* obj, const char* name, int32_t value) {
+  if (obj == nullptr || obj->klass == nullptr) return;
+  VField* field = FindInstanceField(obj->klass, name);
+  if (field == nullptr) return;
+  if (field->type_descriptor == "J") {
+    int64_t wide = value;
+    std::memcpy(obj->field_data() + field->offset, &wide, sizeof(wide));
+  } else {
+    SetIField(obj, field->offset, value);
+  }
+}
+
+VObject* PMNewApplicationInfo(VMState& state, const std::string& package_name) {
+  if (state.linker == nullptr) return nullptr;
+  VClass* cls = state.linker->FindClass("Landroid/content/pm/ApplicationInfo;");
+  if (cls == nullptr) return nullptr;
+  VObject* info = state.linker->AllocObject(cls);
+  if (info == nullptr) return nullptr;
+  PMSetStringField(state, info, "packageName", package_name);
+  PMSetIntField(info, "targetSdkVersion", 35);
+  PMSetIntField(info, "minSdkVersion", 31);
+  return info;
+}
+}  // namespace
+
+Value PMGetApplicationInfo(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "packageName");
+    *ok = false;
+    return r;
+  }
+  const std::string package_name = Mutf8Arg(args[0]);
+  if (!PMPackageInstalled(package_name)) {
+    state.ThrowNew("Ljava/lang/content/pm/PackageManager$NameNotFoundException;",
+                   package_name);
+    *ok = false;
+    return r;
+  }
+  VObject* info = PMNewApplicationInfo(state, package_name);
+  if (info == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "ApplicationInfo");
+    *ok = false;
+    return r;
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(info);
+  return r;
+}
+
+Value PMGetPackageInfo(VMState& state, VObject* self, const Value* args, size_t n,
+                       bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "packageName");
+    *ok = false;
+    return r;
+  }
+  const std::string package_name = Mutf8Arg(args[0]);
+  if (!PMPackageInstalled(package_name)) {
+    state.ThrowNew("Ljava/lang/content/pm/PackageManager$NameNotFoundException;",
+                   package_name);
+    *ok = false;
+    return r;
+  }
+  if (state.linker == nullptr) {
+    *ok = false;
+    return r;
+  }
+  VClass* cls = state.linker->FindClass("Landroid/content/pm/PackageInfo;");
+  if (cls == nullptr) {
+    state.ThrowNew("Ljava/lang/ClassNotFoundException;", "PackageInfo");
+    *ok = false;
+    return r;
+  }
+  VObject* info = state.linker->AllocObject(cls);
+  if (info == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "PackageInfo");
+    *ok = false;
+    return r;
+  }
+  PMSetStringField(state, info, "packageName", package_name);
+  PMSetStringField(state, info, "versionName", "1.0");
+  PMSetIntField(info, "versionCode", 1);
+  VObject* app_info = PMNewApplicationInfo(state, package_name);
+  if (app_info != nullptr) {
+    if (VField* app_field = FindInstanceField(cls, "applicationInfo")) {
+      SetRefField(info, app_field->offset, app_info);
+    }
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(info);
   return r;
 }
 
@@ -1688,9 +1817,15 @@ Value ResGetDimensionPx(VMState& state, VObject* self, const Value* args, size_t
   *ok = true;
   Value r{};
   if (n < 1) return r;
+  const uint32_t res_id = static_cast<uint32_t>(args[0].i);
+  if (res_id == 0x01050303u) {
+    const int32_t host_value = HostMetricInt("framework.dimen.status_bar_height", 0);
+    r.i = host_value > 0 ? host_value : (n >= 2 ? args[1].i : 0);
+    return r;
+  }
   float px = 0;
   std::string err;
-  if (LookupDimPx(ResApkPath(self), static_cast<uint32_t>(args[0].i), &px, &err)) {
+  if (LookupDimPx(ResApkPath(self), res_id, &px, &err)) {
     r.i = static_cast<int32_t>(std::lround(px));
   } else {
     r.i = n >= 2 ? args[1].i : 0;
@@ -1703,9 +1838,16 @@ Value ResGetDimension(VMState& state, VObject* self, const Value* args, size_t n
   *ok = true;
   Value r{};
   if (n < 1) return r;
+  const uint32_t res_id = static_cast<uint32_t>(args[0].i);
+  if (res_id == 0x01050303u) {
+    const int32_t host_value = HostMetricInt("framework.dimen.status_bar_height", 0);
+    r.f = host_value > 0 ? static_cast<float>(host_value)
+                         : (n >= 2 ? args[1].f : 0.0f);
+    return r;
+  }
   float px = 0;
   std::string err;
-  if (LookupDimPx(ResApkPath(self), static_cast<uint32_t>(args[0].i), &px, &err)) {
+  if (LookupDimPx(ResApkPath(self), res_id, &px, &err)) {
     r.f = px;
   } else {
     r.f = n >= 2 ? args[1].f : 0.0f;
@@ -1743,60 +1885,96 @@ Value ResGetColorStateList(VMState& state, VObject* self, const Value* args, siz
   return r;
 }
 
-// 字符串格式化（String.format 最小面：%s/%d/%1$s 顺序替换）
+// 字符串格式化（String.format 最小面：UTF-8 资源串 + %s/%d/%1$s 等顺序/定位替换）
 std::u16string FormatArgs(VMState& state, const std::string& fmt, ObjHeader* args_arr) {
   VArray* arr = reinterpret_cast<VArray*>(args_arr);
-  int32_t argi = 0;
-  auto next_arg = [&]() -> ObjHeader* {
-    if (arr == nullptr || argi >= arr->length) return nullptr;
+  auto arg_at = [&](int32_t idx) -> ObjHeader* {
+    if (arr == nullptr || idx < 0 || idx >= arr->length) return nullptr;
     ObjHeader* v = nullptr;
-    std::memcpy(&v, arr->data() + static_cast<size_t>(argi) * 8, sizeof(v));
-    argi++;
+    std::memcpy(&v, arr->data() + static_cast<size_t>(idx) * 8, sizeof(v));
     return v;
   };
   std::u16string out;
-  for (size_t i = 0; i < fmt.size(); i++) {
-    if (fmt[i] != '%' || i + 1 >= fmt.size()) {
-      out.push_back(static_cast<char16_t>(static_cast<unsigned char>(fmt[i])));
+  int32_t argi = 0;
+  auto next_arg = [&]() -> ObjHeader* { return arg_at(argi++); };
+  auto append_arg = [&](ObjHeader* a) {
+    if (a == nullptr) return;
+    if (a->klass != nullptr && a->klass->descriptor == "Ljava/lang/String;") {
+      VString* vs = static_cast<VString*>(a);
+      for (int32_t k = 0; k < vs->length; k++) {
+        out.push_back(static_cast<char16_t>(vs->chars()[k]));
+      }
+      return;
+    }
+    Value recv{};
+    recv.ref = a;
+    VMethod probe;
+    probe.name = "toString";
+    probe.return_type = "Ljava/lang/String;";
+    if (a->klass != nullptr) {
+      if (VMethod* m = a->klass->FindInterfaceImpl(&probe)) {
+        Value rv{};
+        if (InvokeMethod(state, m, &recv, 1, &rv) && rv.ref != nullptr) {
+          VString* rs = static_cast<VString*>(rv.ref);
+          for (int32_t k = 0; k < rs->length; k++) {
+            out.push_back(static_cast<char16_t>(rs->chars()[k]));
+          }
+        }
+      }
+    }
+  };
+  std::u16string ufmt = ResToU16(fmt);
+  size_t i = 0;
+  while (i < ufmt.size()) {
+    char16_t ch = ufmt[i];
+    if (ch != u'%' || i + 1 >= ufmt.size()) {
+      out.push_back(ch);
+      i++;
       continue;
     }
-    char c = fmt[i + 1];
-    if (c == '%') {
+    size_t j = i + 1;
+    if (ufmt[j] == u'%') {
+      out.push_back(u'%');
+      i = j + 1;
+      continue;
+    }
+    int32_t explicit_idx = -1;
+    size_t k = j;
+    while (k < ufmt.size() && ufmt[k] >= u'0' && ufmt[k] <= u'9') k++;
+    if (k > j && k < ufmt.size() && ufmt[k] == u'$') {
+      int32_t v = 0;
+      for (size_t q = j; q < k; q++) v = v * 10 + (ufmt[q] - u'0');
+      explicit_idx = v - 1;
+      j = k + 1;
+    }
+    while (j < ufmt.size()) {
+      char16_t c = ufmt[j];
+      if ((c >= u'0' && c <= u'9') || c == u'#' || c == u'+' || c == u'-' ||
+          c == u' ' || c == u'0' || c == u',' || c == u'(' || c == u'.' ||
+          c == u'<' || c == u'$') {
+        j++;
+        continue;
+      }
+      break;
+    }
+    if (j >= ufmt.size()) {
       out.push_back(u'%');
       i++;
       continue;
     }
-    if (c == 's' || c == 'd' || c == 'f') {
-      ObjHeader* a = next_arg();
-      i++;
-      if (a == nullptr) continue;
-      if (a->klass != nullptr && a->klass->descriptor == "Ljava/lang/String;") {
-        VString* vs = static_cast<VString*>(a);
-        for (int32_t i = 0; i < vs->length; i++) {
-          out.push_back(static_cast<char16_t>(vs->chars()[i]));
-        }
-      } else {
-        // 数值近似：经 Object.toString 虚拟派发
-        Value recv{};
-        recv.ref = a;
-        if (VMState* st = &state; st != nullptr) {
-          VMethod probe;
-          probe.name = "toString";
-          probe.return_type = "Ljava/lang/String;";
-          if (VMethod* m = a->klass != nullptr ? a->klass->FindInterfaceImpl(&probe) : nullptr) {
-            Value rv{};
-            if (InvokeMethod(state, m, &recv, 1, &rv) && rv.ref != nullptr) {
-              VString* rs = static_cast<VString*>(rv.ref);
-              for (int32_t i = 0; i < rs->length; i++) {
-                out.push_back(static_cast<char16_t>(rs->chars()[i]));
-              }
-            }
-          }
-        }
-      }
+    char16_t conv = ufmt[j];
+    ObjHeader* a = explicit_idx >= 0 ? arg_at(explicit_idx) : next_arg();
+    if (conv == u's' || conv == u'S' || conv == u'd' || conv == u'D' ||
+        conv == u'f' || conv == u'F' || conv == u'x' || conv == u'X' ||
+        conv == u'o' || conv == u'e' || conv == u'E' || conv == u'g' ||
+        conv == u'G' || conv == u'b' || conv == u'B' || conv == u'c' ||
+        conv == u'C' || conv == u'h' || conv == u'H') {
+      append_arg(a);
+      i = j + 1;
       continue;
     }
-    out.push_back(static_cast<char16_t>(static_cast<unsigned char>(fmt[i])));
+    out.push_back(u'%');
+    i++;
   }
   return out;
 }
@@ -2139,8 +2317,16 @@ void ResetGuestDrawableResources() {
 namespace {
 float ShapeDimensionToPx(uint32_t data) {
   const int unit = static_cast<int>(data & 0xF);
+  const int radix = static_cast<int>((data >> 4) & 0x3);
   const int32_t mantissa = static_cast<int32_t>(data) >> 8;
-  const float v = static_cast<float>(mantissa) / 256.0f;
+  // AOSP Res_value TypedValue.complexToFloat: 24 位尾数 + 2 位 radix。
+  float v = static_cast<float>(mantissa);
+  switch (radix) {
+    case 0: break;  // 23p0
+    case 1: v /= 128.0f; break;       // 16p7
+    case 2: v /= 32768.0f; break;     // 8p15
+    case 3: v /= 8388608.0f; break;   // 0p23
+  }
   const float density = GuestDensity();
   const float scaled_density = GuestScaledDensity();
   const float dpi = static_cast<float>(GuestDensityDpi());
@@ -2462,6 +2648,75 @@ Value TryLoadShapeDrawable(VMState& state, const std::string& apk, uint32_t res_
   (void)root_attr_count;
   return r;
 }
+// Resources.getDrawable 对 XML <vector> 的通用装载：读取 android:width/height
+// 换算像素并设置到 VectorDrawable 的固有尺寸；实际矢量绘制由桥接按 resId 交宿主。
+Value TryLoadVectorDrawableIntrinsic(VMState& state, const std::string& apk, uint32_t res_id) {
+  Value r{};
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->open_resource_file == nullptr ||
+      seam->parse_xml_events == nullptr)
+    return r;
+  std::string entry;
+  std::string err;
+  std::vector<uint8_t> bytes;
+  if (!seam->open_resource_file(apk, res_id, &entry, &bytes, &err)) return r;
+  std::vector<apk::XmlResEvent> events;
+  if (!seam->parse_xml_events(bytes, &events, &err)) return r;
+  const apk::XmlResEvent* root = nullptr;
+  for (const auto& e : events) {
+    if (e.type == apk::XmlResEvent::kStartTag) {
+      root = &e;
+      break;
+    }
+  }
+  if (root == nullptr || root->name != "vector") return r;
+  float w = 0, h = 0;
+  for (const auto& a : root->attrs) {
+    if (a.name == "width") {
+      if (!ShapeAttrDim(apk, a, &w)) w = 0;
+    } else if (a.name == "height") {
+      if (!ShapeAttrDim(apk, a, &h)) h = 0;
+    }
+  }
+  if (w <= 0 || h <= 0) {
+    // 缺省按 viewport 换算为 dp（24dp 标准图标口径）
+    for (const auto& a : root->attrs) {
+      float v = 0;
+      if (a.name == "viewportWidth" && ShapeAttrDim(apk, a, &v)) w = v * GuestDensity();
+      if (a.name == "viewportHeight" && ShapeAttrDim(apk, a, &v)) h = v * GuestDensity();
+    }
+  }
+  if (w <= 0 || h <= 0) return r;
+  VClass* vd_cls = state.linker->FindClass("Landroid/graphics/drawable/VectorDrawable;");
+  if (vd_cls == nullptr || !CheckClassDefinition(state, vd_cls) ||
+      !state.linker->InitializeClass(vd_cls, &state)) {
+    state.ClearException();
+    return r;
+  }
+  VObject* obj = state.linker->AllocObject(vd_cls);
+  if (obj == nullptr) return r;
+  bool ctor_ok = false;
+  for (auto& m : vd_cls->direct_methods) {
+    if (m.name != "<init>" || !m.param_types.empty()) continue;
+    Value ca[1] = {};
+    ca[0].ref = obj;
+    Value rr{};
+    ctor_ok = InvokeMethod(state, &m, ca, 1, &rr);
+    if (!ctor_ok) state.ClearException();
+    break;
+  }
+  if (!ctor_ok) return r;
+  VirtualCallPolicy policy;
+  policy.throw_on_null = false;
+  policy.missing_method = VirtualCallFailure::kReturnFalse;
+  Value ia[2] = {};
+  ia[0].i = static_cast<int32_t>(std::lround(w));
+  ia[1].i = static_cast<int32_t>(std::lround(h));
+  InvokeVirtualByName(state, obj, "setIntrinsicSize", {"I", "I"}, "V", ia, 2, nullptr, policy);
+  r.ref = reinterpret_cast<ObjHeader*>(obj);
+  RegisterGuestDrawableResource(state, obj, res_id, true);
+  return r;
+}
 }  // namespace
 
 Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -2493,6 +2748,8 @@ Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n,
     if (!xml) return r;
     Value shape = TryLoadShapeDrawable(state, apk, static_cast<uint32_t>(args[0].i));
     if (shape.ref != nullptr) return shape;
+    Value vector = TryLoadVectorDrawableIntrinsic(state, apk, static_cast<uint32_t>(args[0].i));
+    if (vector.ref != nullptr) return vector;
     for (const char* desc : {"Landroidx/vectordrawable/graphics/drawable/VectorDrawableCompat;",
                              "Landroidx/vectordrawable/a/a/i;"}) {
       VClass* vd = state.linker->FindClass(desc);

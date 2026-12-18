@@ -671,6 +671,7 @@ final class McpVmGateway {
                                     CompletableFuture<Void> completion) {
         View root = requireGuestRoot(activity);
         requireCoordinates(activity, x, y);
+        android.util.Log.i("DexVmInputDbg", "tap root=" + root.getClass().getName() + " x=" + x + " y=" + y);
         long down = SystemClock.uptimeMillis();
         MotionEvent press = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
         root.dispatchTouchEvent(press);

@@ -30,6 +30,7 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 void SetGuestRunBudgetMs(long long ms);
 Value ThreadCurrentThread(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+void DumpJavaStackForDiag(const char* tag);
 Value ThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadInterrupt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

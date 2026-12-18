@@ -340,6 +340,7 @@ public final class InputRouter {
     }
 
     public boolean onTouchEvent(MotionEvent event) {
+        android.util.Log.i("DexVmInputDbg", "onTouch frame=" + (store.frame() != null) + " ev=" + (event == null ? "null" : event.getActionMasked() + "@" + event.getX() + "," + event.getY()));
         if (store.frame() == null || event == null) return false;
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {

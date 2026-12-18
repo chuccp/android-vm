@@ -89,6 +89,14 @@ public class ImageView extends View {
      * drawable，绘制统一走这里。
      */
     @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        if (mDrawable != null) {
+            mDrawable.setVisible(isVisible, false);
+        }
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         Drawable d = mDrawable;
@@ -200,10 +208,14 @@ public class ImageView extends View {
     }
 
     public void setImageDrawable(Drawable drawable) {
+        if (mDrawable != null) {
+            mDrawable.setCallback(null);
+        }
         mImageResource = 0;
         mDrawable = drawable;
         if (drawable != null) {
-            drawable.setCallback(null);
+            drawable.setCallback(this);
+            drawable.setVisible(getVisibility() == VISIBLE, false);
             drawable.setBounds(0, 0, getWidth(), getHeight());
         }
         invalidate();
@@ -241,6 +253,10 @@ public class ImageView extends View {
     }
 
     public void setImageTintList(Object tint) {
+        if (tint instanceof android.content.res.ColorStateList) {
+            int color = ((android.content.res.ColorStateList) tint).getDefaultColor();
+            if (color != 0) mImageTintColor = color;
+        }
     }
 
     public void setImageTintMode(Object mode) {

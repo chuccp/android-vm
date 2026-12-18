@@ -13,8 +13,18 @@ public class PackageManager {
         }
     }
 
+    private static boolean isInstalledPackage(String packageName) {
+        if (packageName == null || packageName.isEmpty()) return false;
+        if ("android".equals(packageName)) return true;
+        String self = android.content.VmIdentity.packageName();
+        return self != null && self.equals(packageName);
+    }
+
     public ApplicationInfo getApplicationInfo(String packageName, int flags)
             throws NameNotFoundException {
+        if (!isInstalledPackage(packageName)) {
+            throw new NameNotFoundException(packageName);
+        }
         ApplicationInfo info = new ApplicationInfo();
         info.packageName = packageName;
         info.targetSdkVersion = 35;
@@ -24,6 +34,9 @@ public class PackageManager {
 
     public PackageInfo getPackageInfo(String packageName, int flags)
             throws NameNotFoundException {
+        if (!isInstalledPackage(packageName)) {
+            throw new NameNotFoundException(packageName);
+        }
         PackageInfo info = new PackageInfo();
         info.packageName = packageName;
         info.versionName = "1.0";

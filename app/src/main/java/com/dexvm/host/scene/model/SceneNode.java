@@ -59,6 +59,7 @@ public final class SceneNode {
     public float rating;
     public int accentColor;
     public int iconTint;
+    public int imageTint;
     public final int[] padding = new int[4];
     public String text = "";
     public float textSize;

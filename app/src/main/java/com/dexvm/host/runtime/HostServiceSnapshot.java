@@ -7,6 +7,7 @@ import com.dexvm.host.NativeBridge;
 
 /** Publishes optional host service values consumed by guest framework adapters. */
 public final class HostServiceSnapshot {
+    private static final Object PUSH_LOCK = new Object();
     private static volatile int[] windowInsets = new int[5];
 
     private HostServiceSnapshot() {
@@ -26,17 +27,32 @@ public final class HostServiceSnapshot {
     // Every protected probe below is optional and already guarded by the outer catch.
     @SuppressLint("MissingPermission")
     public static void push(Context context) {
-        StringBuilder values = new StringBuilder();
-        appendTelephony(context, values);
-        appendBluetooth(context, values);
-        appendUiMode(context, values);
-        appendWindowInsets(values);
-        appendLocale(values);
-        appendDisplay(context, values);
-        try {
-            NativeBridge.nativeSetHostValues(values.toString());
-        } catch (Throwable ignored) {
+        HostGmsBridge.prefetch(context);
+        HostGmsBridge.awaitReady(4000);
+        synchronized (PUSH_LOCK) {
+            StringBuilder values = new StringBuilder();
+            appendTelephony(context, values);
+            appendBluetooth(context, values);
+            appendUiMode(context, values);
+            appendWindowInsets(values);
+            appendLocale(values);
+            appendDisplay(context, values);
+            appendGms(values);
+            try {
+                NativeBridge.nativeSetHostValues(values.toString());
+            } catch (Throwable ignored) {
+            }
         }
+    }
+
+    // 宿主 GMS 广告标识桥：guest 无 GMS 包，经宿主真实 AdvertisingIdService 读取。
+    private static void appendGms(StringBuilder values) {
+        if (!HostGmsBridge.isReady()) return;
+        values.append("host.package.com.google.android.gms=1\n");
+        values.append("gms.advertising_id=")
+                .append(sanitize(HostGmsBridge.getAdvertisingId())).append('\n');
+        values.append("gms.limit_ad_tracking=")
+                .append(HostGmsBridge.isLimitAdTrackingEnabled() ? 1 : 0).append('\n');
     }
 
     // guest 逻辑密度跟随宿主（core/guest_metrics.h 读 display.*；缺省回退 2.0/320）。
@@ -48,6 +64,19 @@ public final class HostServiceSnapshot {
             values.append("display.scaledDensity=").append(metrics.scaledDensity).append('\n');
             values.append("display.xdpi=").append(metrics.xdpi).append('\n');
             values.append("display.ydpi=").append(metrics.ydpi).append('\n');
+        } catch (Throwable ignored) {
+        }
+        try {
+            android.content.res.Resources res = context.getResources();
+            int statusBarId = res.getIdentifier(
+                    "status_bar_height", "dimen", "android");
+            if (statusBarId != 0) {
+                int statusBarHeight = res.getDimensionPixelSize(statusBarId);
+                if (statusBarHeight > 0) {
+                    values.append("framework.dimen.status_bar_height=")
+                            .append(statusBarHeight).append('\n');
+                }
+            }
         } catch (Throwable ignored) {
         }
     }

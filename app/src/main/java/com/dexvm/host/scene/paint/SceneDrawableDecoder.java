@@ -12,8 +12,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /** Decodes Guest Drawable specs without materializing a host widget. */
-final class SceneDrawableDecoder {
-    static Drawable decode(byte[] encoded) {
+public final class SceneDrawableDecoder {
+    public static Drawable decode(byte[] encoded) {
         if (encoded == null || encoded.length == 0) return null;
         try {
             return decode(ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN));

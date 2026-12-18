@@ -288,6 +288,7 @@ void LocateDanglingRef(VMState& state, const void* target) {
   static std::atomic<int> s_locate_budget{8};  // 单进程只做前 8 次，避免失败循环拖垮现场
   if (s_locate_budget.fetch_sub(1) <= 0) return;
   const uint64_t needle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target));
+  int frame_hits = 0;
 
   {
     struct FrameProbe {
@@ -319,11 +320,20 @@ void LocateDanglingRef(VMState& state, const void* target) {
           static_cast<FrameProbe*>(arg)->Scan(ctx->frame_stack);
         },
         &fp);
+    frame_hits = fp.hits;
     __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
                         "needle=0x%016llx frame_hits=%d",
                         static_cast<unsigned long long>(needle), fp.hits);
   }
 
+#if defined(__ANDROID__)
+  // 逐 VMA 原样扫描会与其他线程的 munmap/mprotect 竞争（读到已撤销映射会
+  // SIGBUS 直接把宿主带走），诊断价值低于稳定性：设备端只保留 frame 反查。
+  __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+                      "needle=0x%016llx frame_hits=%d (vma scan skipped on device)",
+                      static_cast<unsigned long long>(needle), frame_hits);
+  return;
+#endif
   std::FILE* maps = std::fopen("/proc/self/maps", "r");
   if (maps == nullptr) {
     __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
@@ -2660,8 +2670,9 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           continue;
         }
         bool inst = false;
+        VClass* obj_klass = nullptr;
         if (obj != nullptr) {
-          VClass* obj_klass = obj->klass;
+          obj_klass = obj->klass;
           if (obj_klass == nullptr && state.linker != nullptr) {
             VClass* class_class = state.linker->FindClass("Ljava/lang/Class;");
             inst = class_class != nullptr &&

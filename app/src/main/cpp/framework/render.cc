@@ -1212,11 +1212,68 @@ Value ContainerOnMeasure(VMState& state, VObject* self, const Value* args, size_
                                         ViewI(self, "mPaddingTop") +
                                             ViewI(self, "mPaddingBottom"),
                                         lp.mt, lp.mb, 0, lp.height);
+      if (ViewI(self, "mId") == 0x7f0a216b) {
+        ObjHeader* lp_ref = ViewRef(child, "mLayoutParams");
+        VObject* lpo = reinterpret_cast<VObject*>(lp_ref);
+        __android_log_print(ANDROID_LOG_INFO, "DexVmMeasureDbg",
+            "parent=%s spec=(%d,%d) child=%s lpcls=%s lpwh=(%d,%d) m=(%d,%d,%d,%d) cspec=(%d,%d)",
+            self->klass ? self->klass->descriptor.c_str() : "?",
+            wspec, hspec,
+            child->klass ? child->klass->descriptor.c_str() : "?",
+            lpo && lpo->klass ? lpo->klass->descriptor.c_str() : "-",
+            lp.width, lp.height, lp.ml, lp.mt, lp.mr, lp.mb,
+            cargs[0].i, cargs[1].i);
+      }
       if (!CallVirtual(state, child, "measure", {"I", "I"}, "V", cargs, 2, nullptr)) {
         *ok = false;
         return Value{};
       }
+      if (ViewI(self, "mId") == 0x7f0a216b && child->klass != nullptr &&
+          child->klass->descriptor.find("ConstraintLayout;") != std::string::npos) {
+        VField* hf = FindInstanceField(child->klass, "mConstraintHelpers");
+        ObjHeader* hlist = hf ? GetRefField(child, hf->offset) : nullptr;
+        int hsize = -1;
+        int bcount = -1, btype = -1, bw0 = -1, bid0 = -1;
+        if (hlist != nullptr) {
+          VObject* al = reinterpret_cast<VObject*>(hlist);
+          if (VField* sf = FindInstanceField(al->klass, "size")) hsize = GetIField(al, sf->offset);
+          if (VField* ef = FindInstanceField(al->klass, "elementData")) {
+            ObjHeader* ea = GetRefField(al, ef->offset);
+            if (ea != nullptr && hsize > 0) {
+              VArray* va = reinterpret_cast<VArray*>(ea);
+              if (va->length > 0) {
+                ObjHeader* h0 = GetArrRef(va, 0);
+                if (h0 != nullptr) {
+                  VObject* hv = reinterpret_cast<VObject*>(h0);
+                  if (VField* cf = FindInstanceField(hv->klass, "mCount")) bcount = GetIField(hv, cf->offset);
+                  if (VField* tf = FindInstanceField(hv->klass, "mIndicatedType")) btype = GetIField(hv, tf->offset);
+                  if (VField* idf = FindInstanceField(hv->klass, "mIds")) {
+                    ObjHeader* ia = GetRefField(hv, idf->offset);
+                    if (ia != nullptr) { VArray* iva = reinterpret_cast<VArray*>(ia); if (iva->length > 0) { int32_t t=0; memcpy(&t, iva->element(0), 4); bid0 = t; } }
+                  }
+                  if (VField* wf = FindInstanceField(hv->klass, "mHelperWidget")) {
+                    ObjHeader* wo = GetRefField(hv, wf->offset);
+                    if (wo != nullptr) {
+                      VObject* wv = reinterpret_cast<VObject*>(wo);
+                      if (VField* w0f = FindInstanceField(wv->klass, "W0")) bw0 = GetIField(wv, w0f->offset);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DexVmHelperDbg",
+            "CL after measure helpers=%d barrierCount=%d type=%d id0=0x%x helperW0=%d",
+            hsize, bcount, btype, bid0, bw0);
+      }
 
+      if (ViewI(self, "mId") == 0x7f0a216b) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmMeasureDbg",
+            "  child measured=(%d,%d) lpwh=(%d,%d)",
+            ViewI(child, "mMeasuredWidth"), ViewI(child, "mMeasuredHeight"),
+            lp.width, lp.height);
+      }
       max_w = std::max(max_w, ViewI(child, "mMeasuredWidth") + lp.ml + lp.mr);
       const int32_t child_h = ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb;
       if (relative_layout) {

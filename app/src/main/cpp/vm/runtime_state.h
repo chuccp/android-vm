@@ -178,6 +178,7 @@ struct GuestVmState {
   VObject* audio_manager = nullptr;
   VObject* telephony_manager = nullptr;
   VObject* sensor_manager = nullptr;
+  VObject* location_manager = nullptr;
   VObject* input_method_manager = nullptr;
   VObject* display_metrics_fallback = nullptr;
   int32_t vm_process_id = 0;

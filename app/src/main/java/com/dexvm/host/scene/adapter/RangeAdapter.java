@@ -17,6 +17,12 @@ import com.dexvm.host.scene.model.SceneSemantics;
 
 /** SeekBar/ProgressBar/RatingBar/NumberPicker/DatePicker/TimePicker/CalendarView adapter. */
 public final class RangeAdapter implements HostWidgetAdapter {
+    private final SceneAdapterEnvironment environment;
+
+    public RangeAdapter(SceneAdapterEnvironment environment) {
+        this.environment = environment;
+    }
+
     @Override
     public boolean supports(SceneNode node) {
         return node.renderPath == SceneSemantics.RENDER_PATH_HOST_VIEW
@@ -72,7 +78,7 @@ public final class RangeAdapter implements HostWidgetAdapter {
             ((CalendarViewHost) binding.view).setDateValue(node.progress);
         }
         HostViewSupport.applyWidgetState(binding.view, node);
-        HostViewSupport.applyBackground(binding.view, node);
+        HostViewSupport.applyBackground(binding.view, node, environment);
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
     }

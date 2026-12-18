@@ -362,6 +362,12 @@ public class TextView extends View {
 
     /** AOSP 同形：返回调用方设置的原文，不受 allCaps 变换影响。 */
     public CharSequence getText() {
+        // AOSP：TextView 构造即带空文本，getText() 永不返回 null（EditText 同理），
+        // 大量调用方直接 getText().toString() / getText().length()。
+        if (mOriginalText == null) {
+            mOriginalText = "";
+            if (mText == null) mText = "";
+        }
         return mOriginalText;
     }
 
@@ -582,7 +588,31 @@ public class TextView extends View {
         return mTextPaint;
     }
 
+    protected CharSequence mHint = "";
+    private int mHintTextColor = 0;
+
     public void setHint(CharSequence hint) {
+        mHint = hint == null ? "" : hint;
+    }
+
+    public CharSequence getHint() {
+        return mHint == null ? "" : mHint;
+    }
+
+    public void setHintTextColor(int color) {
+        mHintTextColor = color;
+    }
+
+    public void setHintTextColor(android.content.res.ColorStateList colors) {
+        if (colors != null) mHintTextColor = colors.getDefaultColor();
+    }
+
+    public final int getHintTextColor() {
+        return mHintTextColor;
+    }
+
+    public final android.content.res.ColorStateList getHintTextColors() {
+        return android.content.res.ColorStateList.valueOf(mHintTextColor);
     }
 
     private android.text.TextUtils$TruncateAt mEllipsize;

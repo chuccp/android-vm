@@ -66,6 +66,25 @@ public class BitmapFactory {
         if (justBounds || pixels == null || outInfo[0] <= 0 || outInfo[1] <= 0) {
             return null;
         }
+        if (opts != null && opts.inBitmap != null) {
+            Bitmap reuse = opts.inBitmap;
+            if (!reuse.mRecycled) {
+                int nw = outInfo[0];
+                int nh = outInfo[1];
+                int[] dst = reuse.mBuffer;
+                if (dst != null && dst.length >= nw * nh) {
+                    System.arraycopy(pixels, 0, dst, 0, nw * nh);
+                } else {
+                    reuse.mBuffer = pixels;
+                }
+                reuse.mWidth = nw;
+                reuse.mHeight = nh;
+                reuse.mConfig = opts.inPreferredConfig != null ? opts.inPreferredConfig : reuse.mConfig;
+                reuse.mHasAlpha = (reuse.mConfig != Bitmap.Config.RGB_565);
+                reuse.mImmutable = false;
+                return reuse;
+            }
+        }
         Bitmap bitmap = Bitmap.createBitmap(outInfo[0], outInfo[1], Bitmap.Config.ARGB_8888);
         bitmap.mBuffer = pixels;
         bitmap.mHasAlpha = true;

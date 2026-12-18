@@ -18,6 +18,9 @@ import com.dexvm.host.scene.model.SceneSemantics;
 
 /** Shared, role-agnostic view property application used by Host adapters. */
 final class HostViewSupport {
+    private static final java.util.WeakHashMap<View, String> BACKGROUND_KEYS =
+            new java.util.WeakHashMap<>();
+
     static void applyBackground(View view, SceneNode node) {
         if (view == null) return;
         int bgColor = node.backgroundColor;
@@ -26,6 +29,70 @@ final class HostViewSupport {
         int current = background instanceof android.graphics.drawable.ColorDrawable
                 ? ((android.graphics.drawable.ColorDrawable) background).getColor() : 0;
         if (current != bgColor) view.setBackgroundColor(bgColor);
+    }
+
+    /** Faithful host-view background: encoded shape spec / guest resource / flat color. */
+    static void applyBackground(View view, SceneNode node,
+                                SceneAdapterEnvironment environment) {
+        if (view == null) return;
+        String key = node.processId + ":" + node.windowId + ":"
+                + node.backgroundResourceId + ":" + node.generation + ":"
+                + node.guestBackgroundResource + ":" + node.backgroundColor + ":"
+                + node.backgroundTint;
+        String previous = BACKGROUND_KEYS.get(view);
+        if (key.equals(previous)) return;
+        android.graphics.drawable.Drawable chosen = null;
+        boolean resourceAttempted = false;
+        if (node.backgroundResourceId != 0 && environment != null) {
+            resourceAttempted = true;
+            com.dexvm.host.scene.model.SceneResource encoded =
+                    environment.resource(node.backgroundResourceId);
+            if (encoded != null) {
+                chosen = com.dexvm.host.scene.paint.SceneDrawableDecoder.decode(encoded.bytes);
+            }
+        }
+        if (chosen == null && node.guestBackgroundResource != 0 && environment != null) {
+            resourceAttempted = true;
+            android.graphics.drawable.Drawable cached = environment.guestDrawable(
+                    view.getContext(), node.guestBackgroundResource);
+            if (cached != null) {
+                android.graphics.drawable.Drawable.ConstantState state =
+                        cached.getConstantState();
+                chosen = state != null ? state.newDrawable(view.getResources()).mutate()
+                        : cached;
+            }
+        }
+        if (chosen != null) {
+            if (node.backgroundTint != 0) chosen.setTint(node.backgroundTint);
+            view.setBackground(chosen);
+        } else if (node.backgroundColor != 0) {
+            view.setBackgroundColor(node.backgroundColor);
+        } else if (resourceAttempted || previous != null || view.getBackground() != null) {
+            // Guest 无背景：清掉宿主主题默认背景（Button/EditText 的 Material 底）。
+            view.setBackground(null);
+        }
+        BACKGROUND_KEYS.put(view, key);
+    }
+
+    static void applyHint(TextView text, SceneNode node) {
+        if (text == null || node == null) return;
+        com.dexvm.host.scene.model.SceneTypedProperty hintProp =
+                node.typedProperties.get(SceneSemantics.PROPERTY_KEY_HINT_TEXT);
+        if (hintProp != null) {
+            String hint = hintProp.stringValue();
+            CharSequence current = text.getHint();
+            if (current == null || !hint.contentEquals(current)) {
+                text.setHint(hint);
+            }
+        }
+        com.dexvm.host.scene.model.SceneTypedProperty colorProp =
+                node.typedProperties.get(SceneSemantics.PROPERTY_KEY_HINT_COLOR);
+        if (colorProp != null) {
+            int color = colorProp.uint32Value();
+            if (color != 0 && text.getCurrentHintTextColor() != color) {
+                text.setHintTextColor(color);
+            }
+        }
     }
 
     static void syncText(TextView text, SceneNode node) {

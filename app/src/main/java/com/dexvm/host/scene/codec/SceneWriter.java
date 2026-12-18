@@ -200,6 +200,7 @@ public final class SceneWriter {
         out.f32(node.rating);
         out.u32(node.accentColor);
         out.u32(node.iconTint);
+        out.u32(node.imageTint);
         out.u8(node.scrollAxis);
         out.u8(node.scrollState);
         out.u8(node.viewportOwner);

@@ -78,8 +78,14 @@ public final class HostViewBinder {
 
     public void sync() {
         Set<Integer> wanted = new HashSet<>();
-        java.util.List<SceneNode> hostNodes = store.index().nodesWithRenderPath(
-                SceneSemantics.RENDER_PATH_HOST_VIEW);
+        java.util.List<SceneNode> hostNodes = new ArrayList<>(store.index().nodesWithRenderPath(
+                SceneSemantics.RENDER_PATH_HOST_VIEW));
+        // FrameLayout child order is draw order; scene frame node order is not
+        // guaranteed to be tree order, so add siblings in tree order to keep
+        // upper widgets (e.g. PassProButton's sibling ZHButton label) on top.
+        java.util.Collections.sort(hostNodes,
+                (a, b) -> Integer.compare(store.index().treeOrder(a.objectId),
+                        store.index().treeOrder(b.objectId)));
         for (SceneNode node : hostNodes) {
             wanted.add(node.objectId);
         }
@@ -312,8 +318,14 @@ public final class HostViewBinder {
         }
         int visibility = visible ? View.VISIBLE : View.INVISIBLE;
         if (view.getVisibility() != visibility) view.setVisibility(visibility);
-        float alpha = ancestorView == null ? geometry.effectiveAlpha(node)
-                : node.alpha;
+        // A host ancestor that is itself a host ViewGroup already applies its own
+        // alpha through the view hierarchy; a host ancestor that is a sibling
+        // leaf is a separate layer, so the child must not multiply ancestor alpha
+        // again. Likewise, a canvas ancestor with a background (e.g. PassProButton
+        // alpha 0.3 with the rounded blue background drawn by the scene painter)
+        // has already alpha-blended its background; fading the white label again
+        // would turn it grey instead of the direct-install white text.
+        float alpha = ancestor != null ? node.alpha : hostAlpha(node);
         if (view.getAlpha() != alpha) view.setAlpha(alpha);
 
         com.dexvm.host.scene.model.SceneLayer activeOverlay =
@@ -325,6 +337,23 @@ public final class HostViewBinder {
         if (view.isClickable() != (clickable && !coveredByOverlay)) {
             view.setClickable(clickable && !coveredByOverlay);
         }
+    }
+
+    private float hostAlpha(SceneNode node) {
+        float alpha = Math.max(0f, Math.min(1f, node.alpha));
+        SceneNode current = node.parentId == -1 ? null : store.node(node.parentId);
+        for (int depth = 0; current != null && depth < 128; depth++) {
+            float a = Math.max(0f, Math.min(1f, current.alpha));
+            if (a < 1f && !hasCanvasBackground(current)) alpha *= a;
+            if (current.parentId == -1) break;
+            current = store.node(current.parentId);
+        }
+        return alpha;
+    }
+
+    private static boolean hasCanvasBackground(SceneNode node) {
+        return node.drawResourceId != 0 || node.backgroundResourceId != 0
+                || node.guestBackgroundResource != 0 || node.backgroundColor != 0;
     }
 
     private SceneNode nearestHostAncestor(SceneNode node) {

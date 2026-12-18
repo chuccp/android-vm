@@ -17,16 +17,21 @@
 #include <filesystem>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <unistd.h>
 #endif
 
+#include "core/builtins_api/thread.h"
 #include "core/class_linker.h"
 #include "core/exception.h"
 #include "core/interpreter.h"
@@ -813,9 +818,97 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
   return true;
 }
 
+namespace {
+struct HdCacheState {
+  std::mutex mu;
+  bool loaded = false;
+  std::unordered_map<std::string, std::u16string> map;
+};
+HdCacheState& GetHdCache() {
+  static HdCacheState cache;
+  return cache;
+}
+std::string HexBytes(const void* data, size_t n) {
+  static const char* kHex = "0123456789abcdef";
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+  std::string out;
+  out.resize(n * 2);
+  for (size_t i = 0; i < n; ++i) {
+    out[i * 2] = kHex[p[i] >> 4];
+    out[i * 2 + 1] = kHex[p[i] & 15];
+  }
+  return out;
+}
+bool UnhexBytes(const std::string& s, std::string* out) {
+  if (s.size() % 2 != 0) return false;
+  out->clear();
+  out->resize(s.size() / 2);
+  auto val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < s.size(); i += 2) {
+    int hi = val(s[i]), lo = val(s[i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    (*out)[i / 2] = static_cast<char>((hi << 4) | lo);
+  }
+  return true;
+}
+const char* kHdCachePath = "/data/user/0/com.dexvm.host/files/hd_cache.tsv";
+
+void EnsureHdCacheLoadedLocked(HdCacheState& c) {
+  if (c.loaded) return;
+  c.loaded = true;
+  std::ifstream in(kHdCachePath);
+  std::string line;
+  while (std::getline(in, line)) {
+    size_t tab = line.find('\t');
+    if (tab == std::string::npos) continue;
+    std::string keyBytes, valBytes;
+    if (!UnhexBytes(line.substr(0, tab), &keyBytes)) continue;
+    if (!UnhexBytes(line.substr(tab + 1), &valBytes)) continue;
+    if (valBytes.size() % 2 != 0) continue;
+    std::u16string val;
+    val.resize(valBytes.size() / 2);
+    std::memcpy(val.data(), valBytes.data(), valBytes.size());
+    c.map[keyBytes] = std::move(val);
+  }
+}
+
+}  // namespace
+
 bool InvokeNativeTrampoline(VMState* state, VMethod* method, const Value* args, size_t arg_count,
                             Value* result) {
   if (state == nullptr || method == nullptr) return false;
+  bool hd_cached_hit = false;
+  bool hd_call = false;
+  std::string hd_key;
+  if (method->declaring != nullptr && method->name == "d" &&
+      method->declaring->descriptor == "Lcom/secneo/apkwrapper/H;" &&
+      method->IsStatic() && arg_count >= 1 && args != nullptr &&
+      args[0].ref != nullptr) {
+    hd_call = true;
+    runtime::VString* in = reinterpret_cast<runtime::VString*>(args[0].ref);
+    hd_key = in->ToModifiedUtf8();
+    std::u16string cached;
+    {
+      HdCacheState& cache = GetHdCache();
+      std::lock_guard<std::mutex> lock(cache.mu);
+      EnsureHdCacheLoadedLocked(cache);
+      auto it = cache.map.find(hd_key);
+      if (it != cache.map.end()) cached = it->second;
+    }
+    if (!cached.empty() && state->linker != nullptr) {
+      runtime::VString* out = state->linker->AllocString(cached);
+      if (out != nullptr) {
+        if (result != nullptr) result->ref = reinterpret_cast<ObjHeader*>(out);
+        hd_cached_hit = true;
+      }
+    }
+  }
+  if (hd_cached_hit) return true;
   JNIEnvExt* env = FindEnvForState(state);
   if (env == nullptr) {
     state->ThrowNew("Ljava/lang/InternalError;", "no JNIEnvExt for VMState");
@@ -829,7 +922,31 @@ bool InvokeNativeTrampoline(VMState* state, VMethod* method, const Value* args, 
     params = args + 1;
     nparams = arg_count - 1;
   }
-  return InvokeNativeTrampoline(env, method, self, params, nparams, result);
+  bool _ok = InvokeNativeTrampoline(env, method, self, params, nparams, result);
+  if (hd_call && _ok && result != nullptr && result->ref != nullptr) {
+    runtime::VString* out = reinterpret_cast<runtime::VString*>(result->ref);
+    if (out->klass == nullptr || out->klass->descriptor == "Ljava/lang/String;") {
+      std::u16string val(reinterpret_cast<const char16_t*>(out->chars()), out->length);
+      std::string keyHex = HexBytes(hd_key.data(), hd_key.size());
+      std::string valHex = HexBytes(val.data(), val.size() * 2);
+      HdCacheState& cache = GetHdCache();
+      bool append = false;
+      {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        EnsureHdCacheLoadedLocked(cache);
+        auto ins = cache.map.emplace(hd_key, val);
+        append = ins.second;
+      }
+      if (append) {
+        FILE* f = std::fopen(kHdCachePath, "a");
+        if (f != nullptr) {
+          std::fprintf(f, "%s\t%s\n", keyHex.c_str(), valHex.c_str());
+          std::fclose(f);
+        }
+      }
+    }
+  }
+  return _ok;
 }
 
 void RegisterEnvForState(VMState* state, JNIEnvExt* env) {
@@ -1145,6 +1262,71 @@ bool NativeManager::ResolveGuestNative(VMethod* method) {
 static thread_local std::string g_cur_guest_native_desc;
 const std::string& NativeCurrentGuestMethod() { return g_cur_guest_native_desc; }
 
+#if defined(__ANDROID__)
+// 临时诊断：记录正在执行的 guest native 调用，>5s 未返回则由看门狗打印，定位卡死点。
+namespace {
+struct NativeInflightSlot {
+  std::mutex mu;
+  long long start_ms = 0;
+  int tid = 0;
+  std::string name;
+  bool logged = false;
+};
+constexpr int kNativeInflightSlots = 128;
+NativeInflightSlot g_native_inflight[kNativeInflightSlots];
+std::atomic<bool> g_native_watchdog_started{false};
+std::atomic<int> g_native_slot_cursor{0};
+
+long long NativeWatchNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void NativeWatchdogLoop() {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const long long now = NativeWatchNowMs();
+    for (int i = 0; i < kNativeInflightSlots; ++i) {
+      NativeInflightSlot& slot = g_native_inflight[i];
+      std::lock_guard<std::mutex> lock(slot.mu);
+      if (slot.start_ms == 0 || slot.logged) continue;
+      if (now - slot.start_ms >= 5000) {
+        slot.logged = true;
+        __android_log_print(ANDROID_LOG_INFO, "DexVmNativeStuck",
+                            "tid=%d in %s for %lldms", slot.tid,
+                            slot.name.c_str(), now - slot.start_ms);
+      }
+    }
+  }
+}
+
+int NativeWatchEnter(VMethod* method) {
+  if (!g_native_watchdog_started.exchange(true)) {
+    std::thread(NativeWatchdogLoop).detach();
+  }
+  thread_local int my_slot = g_native_slot_cursor.fetch_add(1) % kNativeInflightSlots;
+  NativeInflightSlot& slot = g_native_inflight[my_slot];
+  {
+    std::lock_guard<std::mutex> lock(slot.mu);
+    slot.name = (method->declaring != nullptr ? method->declaring->descriptor : "?") + "." + method->name;
+    slot.tid = static_cast<int>(gettid());
+    slot.start_ms = NativeWatchNowMs();
+    slot.logged = false;
+  }
+  return my_slot;
+}
+
+void NativeWatchExit(int slot_index) {
+  if (slot_index < 0) return;
+  NativeInflightSlot& slot = g_native_inflight[slot_index];
+  std::lock_guard<std::mutex> lock(slot.mu);
+  slot.start_ms = 0;
+  slot.logged = false;
+}
+}  // namespace
+#endif
+
 bool NativeManager::InvokeGuestNative(
     JNIEnvExt* env, VMethod* method, ObjHeader* self, const Value* args,
     size_t arg_count, Value* result, std::string* error) {
@@ -1152,6 +1334,9 @@ bool NativeManager::InvokeGuestNative(
     if (error != nullptr) *error = "nativevm: guest backend unavailable";
     return false;
   }
+#if defined(__ANDROID__)
+  const int watch_slot = NativeWatchEnter(method);
+#endif
   // 高频 native 调用避免每次堆分配参数数组：绝大多数 JNI 方法 <= 14 个参数，
   // 栈上缓冲；只有超长签名才回落 vector。
   // @CriticalNative 等价 ABI：guest 函数符号不接收 JNIEnv*/jclass，也没有
@@ -1241,29 +1426,10 @@ bool NativeManager::InvokeGuestNative(
 #endif
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args, abi_count);
-  NativeDiagEnd(diag_entered);
 #if defined(__ANDROID__)
-  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - call_started)
-                        .count();
-  if (elapsed_ms >= 100 || !guest.ok) {
-    const std::string fault_module =
-        guest.ok || guest_runtime_ == nullptr ||
-                guest_runtime_->runtime() == nullptr
-            ? std::string()
-            : guest_runtime_->runtime()->FindModulePathAt(guest.last_pc);
-    __android_log_print(
-        ANDROID_LOG_INFO, "DexVmNative",
-        "%s.%s -> %s ms=%lld steps=%llu pc=%llx %s%s%s",
-        method->declaring != nullptr ? method->declaring->descriptor.c_str() : "?",
-        method->name.c_str(), guest.ok ? "ok" : "FAIL",
-        static_cast<long long>(elapsed_ms),
-        static_cast<unsigned long long>(guest.steps),
-        static_cast<unsigned long long>(guest.last_pc), guest.error.c_str(),
-        fault_module.empty() ? "" : " module=",
-        fault_module.c_str());
-  }
+  NativeWatchExit(watch_slot);
 #endif
+  NativeDiagEnd(diag_entered);
   if (!guest.ok) {
     if (error != nullptr) *error = guest.error;
     return false;

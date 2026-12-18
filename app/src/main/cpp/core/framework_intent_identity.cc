@@ -2,14 +2,42 @@
 
 #include "core/framework_app_common.h"
 
+#include <atomic>
+#include <deque>
+#include <unordered_map>
+#include <unordered_set>
+
 // 【GMP 多 Carrier】待启动 Activity 请求（pkg/class/intent）已由 thread_local
 // 改为进程级共享：假定同一进程同一时刻只有一个活跃 VM 会话（AppProcessManager
 // 只有单个 active_id_），各 Carrier 线程共用同一份待启动请求。读写由
 // g_ctx_state_mutex 保护（声明见 core/framework_api/misc.h）；锁内不调用 GC。
 
 
+namespace dexvm::runtime { void DumpJavaStackForDiag(const char* tag); }
+
 namespace dexvm::runtime {
 using namespace object_access;
+bool IsLifecycleDispatchActive();
+namespace {
+// 自动拉起 Activity 的闭环状态。
+struct ActivityRuntimeState {
+  bool auto_started = false;
+  bool got_input = false;
+};
+std::atomic<int> g_lifecycle_dispatch_depth{0};
+std::unordered_map<ObjHeader*, ActivityRuntimeState> g_activity_states;
+ObjHeader* g_foreground_activity = nullptr;
+std::unordered_set<std::string> g_auto_dismissed_classes;
+std::string NormalizeClassKey(const std::string& c) {
+  if (c.size() > 2 && c[0] == 'L' && c.back() == ';') return c;
+  std::string r;
+  r.reserve(c.size() + 2);
+  r.push_back('L');
+  for (char ch : c) r.push_back(ch == '.' ? '/' : ch);
+  r.push_back(';');
+  return r;
+}
+}  // namespace
 
 // ---- android.app.ActivityThread ----
 
@@ -184,7 +212,7 @@ Value ActLifecycleCallbacks(VMState& state, VObject* self, const Value* args, si
 // Activity.startActivity 族：guest Intent 启动链的可观测落点。VM 单 Activity
 // 生命周期（无 Activity 栈）：记录意图（进度日志），不切换生命周期阶段。
 Value ActStartActivityImpl(VMState& state, VObject* self, const Value* args, size_t n,
-                           bool* ok) {
+                           bool* ok, int request_code) {
   (void)self;
   *ok = true;
   if (n >= 1 && args[0].ref != nullptr) {
@@ -205,17 +233,36 @@ Value ActStartActivityImpl(VMState& state, VObject* self, const Value* args, siz
         else if (cls.empty() && pkg.empty()) cls = "action=" + v;
       }
     }
+    const bool from_lifecycle = IsLifecycleDispatchActive();
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmIntent", "startActivity %s/%s",
-                        pkg.c_str(), cls.c_str());
+    __android_log_print(ANDROID_LOG_INFO, "DexVmIntent", "startActivity %s/%s%s",
+                        pkg.c_str(), cls.c_str(), from_lifecycle ? " [lifecycle]" : "");
 #else
-    std::fprintf(stderr, "startActivity %s/%s\n", pkg.c_str(), cls.c_str());
+    std::fprintf(stderr, "startActivity %s/%s%s\n", pkg.c_str(), cls.c_str(),
+                 from_lifecycle ? " [lifecycle]" : "");
 #endif
     // AOSP：AMS 后续调度目标 Activity 生命周期。VM 单线程协程模型 = 请求排队，
     // 当前 Activity 生命周期阶段结束后由 LifecycleDriver 排空（见
     // TakePendingActivityLaunch）——等价 ActivityThread 的 launch 调度点。
     if (!cls.empty() && cls.rfind("action=", 0) != 0) {
-      SetPendingActivityLaunch(pkg, cls, state, intent);
+      if (from_lifecycle) {
+        bool suppressed = false;
+        {
+          std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+          suppressed = g_auto_dismissed_classes.count(NormalizeClassKey(cls)) != 0;
+        }
+        if (suppressed) {
+#if defined(__ANDROID__)
+          __android_log_print(ANDROID_LOG_INFO, "DexVmIntent",
+                              "suppress auto relaunch %s/%s (no user input)",
+                              pkg.c_str(), cls.c_str());
+#else
+          std::fprintf(stderr, "suppress auto relaunch %s/%s\n", pkg.c_str(), cls.c_str());
+#endif
+          return Value{};
+        }
+      }
+      SetPendingActivityLaunch(pkg, cls, state, intent, from_lifecycle, request_code);
     }
   }
   return Value{};
@@ -223,72 +270,144 @@ Value ActStartActivityImpl(VMState& state, VObject* self, const Value* args, siz
 
 // ---- 待启动 Activity 请求（startActivity -> 驱动排空；AOSP AMS 调度等价面）----
 namespace {
-// 待启动 Activity 请求（进程级共享；锁 = g_ctx_state_mutex）。
-std::string g_pending_pkg;
-std::string g_pending_class;
-ObjHeader* g_pending_intent = nullptr;
-VObject* g_pending_finish_activity = nullptr;
+// 待启动 Activity 请求队列（进程级共享；锁 = g_ctx_state_mutex）。
+// 同一生命周期窗口内可能连续 startActivity（如 Trampoline -> OAuth，同时热启
+// 广告页触发），单槽会丢请求，按 FIFO 排队。
+struct PendingActivityLaunch {
+  std::string pkg;
+  std::string cls;
+  ObjHeader* intent = nullptr;
+  bool from_lifecycle = false;
+  int request_code = -1;
+};
+std::deque<PendingActivityLaunch> g_pending_launches;
+std::deque<VObject*> g_pending_finishes;
+
 }  // namespace
 
-void SetPendingActivityLaunch(const std::string& pkg, const std::string& cls, VMState& state,
-                              VObject* intent) {
+bool IsLifecycleDispatchActive() { return g_lifecycle_dispatch_depth.load() > 0; }
+void PushLifecycleDispatch() { g_lifecycle_dispatch_depth.fetch_add(1); }
+void PopLifecycleDispatch() {
+  int v = g_lifecycle_dispatch_depth.load();
+  if (v > 0) g_lifecycle_dispatch_depth.fetch_sub(1);
+}
+void SetForegroundActivity(VObject* activity, bool auto_started) {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  ObjHeader* key = reinterpret_cast<ObjHeader*>(activity);
+  g_foreground_activity = key;
+  if (key == nullptr) return;
+  auto it = g_activity_states.find(key);
+  if (it == g_activity_states.end()) {
+    ActivityRuntimeState st;
+    st.auto_started = auto_started;
+    g_activity_states.emplace(key, st);
+  } else if (auto_started) {
+    it->second.auto_started = true;
+  }
+}
+void NoteUserInputForForeground() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  if (g_foreground_activity != nullptr) {
+    g_activity_states[g_foreground_activity].got_input = true;
+  }
+}
+void NoteActivityFinished(VObject* activity) {
+  ObjHeader* key = reinterpret_cast<ObjHeader*>(activity);
+  if (key == nullptr) return;
+  std::string dismissed_cls;
   {
     std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
-    g_pending_pkg = pkg;
-    g_pending_class = cls;
-    g_pending_intent = reinterpret_cast<ObjHeader*>(intent);
+    auto it = g_activity_states.find(key);
+    if (it != g_activity_states.end()) {
+      if (it->second.auto_started && !it->second.got_input && key->klass != nullptr) {
+        dismissed_cls = key->klass->descriptor;
+        if (!dismissed_cls.empty()) g_auto_dismissed_classes.insert(NormalizeClassKey(dismissed_cls));
+      }
+      g_activity_states.erase(it);
+    }
+    if (g_foreground_activity == key) g_foreground_activity = nullptr;
+  }
+  if (!dismissed_cls.empty()) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmIntent",
+                        "auto-dismissed class %s (finished before user input)",
+                        dismissed_cls.c_str());
+#else
+    std::fprintf(stderr, "auto-dismissed class %s\n", dismissed_cls.c_str());
+#endif
+  }
+}
+
+void SetPendingActivityLaunch(const std::string& pkg, const std::string& cls, VMState& state,
+                              VObject* intent, bool from_lifecycle, int request_code) {
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    if (from_lifecycle) {
+      const std::string key = NormalizeClassKey(cls);
+      for (const auto& pending : g_pending_launches) {
+        if (NormalizeClassKey(pending.cls) == key) return;  // 同轮同类自动拉起去重
+      }
+    }
+    PendingActivityLaunch req;
+    req.pkg = pkg;
+    req.cls = cls;
+    req.intent = reinterpret_cast<ObjHeader*>(intent);
+    req.from_lifecycle = from_lifecycle;
+    req.request_code = request_code;
+    g_pending_launches.push_back(std::move(req));
   }
   if (state.heap != nullptr && intent != nullptr) state.heap->Pin(intent);  // 请求期 GC 根
 }
 
 bool HasPendingActivityLaunch() {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
-  return !g_pending_class.empty();
+  return !g_pending_launches.empty();
 }
 
-bool TakePendingActivityLaunch(std::string* pkg, std::string* cls, ObjHeader** intent) {
+bool TakePendingActivityLaunch(std::string* pkg, std::string* cls, ObjHeader** intent,
+                               bool* from_lifecycle, int* request_code) {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
-  if (g_pending_class.empty()) return false;
-  if (pkg != nullptr) *pkg = g_pending_pkg;
-  if (cls != nullptr) *cls = g_pending_class;
-  if (intent != nullptr) *intent = g_pending_intent;
-  g_pending_pkg.clear();
-  g_pending_class.clear();
-  g_pending_intent = nullptr;
+  if (g_pending_launches.empty()) return false;
+  PendingActivityLaunch req = std::move(g_pending_launches.front());
+  g_pending_launches.pop_front();
+  if (pkg != nullptr) *pkg = req.pkg;
+  if (cls != nullptr) *cls = req.cls;
+  if (intent != nullptr) *intent = req.intent;
+  if (from_lifecycle != nullptr) *from_lifecycle = req.from_lifecycle;
+  if (request_code != nullptr) *request_code = req.request_code;
   return true;
 }
 
 void ClearPendingActivityLaunch() {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
-  g_pending_pkg.clear();
-  g_pending_class.clear();
-  g_pending_intent = nullptr;
+  g_pending_launches.clear();
 }
 
 void SetPendingActivityFinish(VMState& state, VObject* activity) {
   if (activity == nullptr) return;
   {
     std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
-    g_pending_finish_activity = activity;
+    g_pending_finishes.push_back(activity);
   }
   if (state.heap != nullptr) state.heap->Pin(activity);  // 请求期 GC 根
 }
 
 bool HasPendingActivityFinish() {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
-  return g_pending_finish_activity != nullptr;
+  return !g_pending_finishes.empty();
 }
 
 VObject* TakePendingActivityFinish() {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
-  VObject* activity = g_pending_finish_activity;
-  g_pending_finish_activity = nullptr;
+  if (g_pending_finishes.empty()) return nullptr;
+  VObject* activity = g_pending_finishes.front();
+  g_pending_finishes.pop_front();
   return activity;
 }
 
 void ClearPendingActivityFinish() {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
-  g_pending_finish_activity = nullptr;
+  g_pending_finishes.clear();
 }
 
 // Activity.getComponentName / getLocalClassName：AOSP = ComponentName(this, 类名)。

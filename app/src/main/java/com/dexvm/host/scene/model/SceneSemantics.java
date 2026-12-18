@@ -130,6 +130,8 @@ public final class SceneSemantics {
 
     public static final int PROPERTY_KEY_PLATFORM_WIDGET = 1;
     public static final int PROPERTY_KEY_OVERLAY_TOKEN = 2;
+    public static final int PROPERTY_KEY_HINT_TEXT = 3;
+    public static final int PROPERTY_KEY_HINT_COLOR = 4;
 
     public static final int PLATFORM_WIDGET_NONE = 0;
     public static final int PLATFORM_WIDGET_TEXT_VIEW = 1;

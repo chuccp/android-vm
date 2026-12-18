@@ -79,6 +79,24 @@ Value HostGet(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   return r;
 }
 
+// LocationManager 单例（AOSP getSystemService(LOCATION_SERVICE) 缓存面同形）。
+VObject* AllocLocationManager(VMState& state) {
+  if (state.guest.location_manager != nullptr) return state.guest.location_manager;
+  bool lib_ok = true;
+  VObject* obj =
+      NewLibObject(state, "Landroid/location/LocationManager;", {}, nullptr, 0, &lib_ok);
+  if (obj == nullptr) {
+    state.ClearException();
+    VClass* klass = state.linker->FindClass("Landroid/location/LocationManager;");
+    if (klass == nullptr) return nullptr;
+    obj = state.linker->AllocObject(klass);
+  }
+  if (obj == nullptr) return nullptr;
+  state.guest.location_manager = obj;
+  if (state.heap != nullptr) state.heap->Pin(obj);  // 系统服务缓存即 GC 根
+  return obj;
+}
+
 VObject* AllocTelephonyManager(VMState& state) {
   if (state.guest.telephony_manager != nullptr) {
     return state.guest.telephony_manager;
@@ -130,6 +148,10 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
   } else if (name == "sensor") {
     // AOSP Context.SENSOR_SERVICE = "sensor"（宿主 SensorManager 桥接单例）
     r.ref = reinterpret_cast<ObjHeader*>(AllocSensorManager(state));
+  } else if (name == "location") {
+    // AOSP Context.LOCATION_SERVICE = "location"（lib LocationManager 单例；
+    // VM 无定位后端：provider 查询恒空，注册/更新为 no-op）
+    r.ref = reinterpret_cast<ObjHeader*>(AllocLocationManager(state));
   } else if (name == "notification") {
     // AOSP Context.NOTIFICATION_SERVICE = "notification"（宿主通知桥单例）
     r.ref = reinterpret_cast<ObjHeader*>(AllocNotificationManager(state));
@@ -243,6 +265,8 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
     r.ref = reinterpret_cast<ObjHeader*>(AllocPlatformLayoutInflater(state, self));
   } else if (klass->descriptor == "Landroid/hardware/SensorManager;") {
     r.ref = reinterpret_cast<ObjHeader*>(AllocSensorManager(state));
+  } else if (klass->descriptor == "Landroid/location/LocationManager;") {
+    r.ref = reinterpret_cast<ObjHeader*>(AllocLocationManager(state));
   } else if (klass->descriptor == "Landroid/app/NotificationManager;") {
     r.ref = reinterpret_cast<ObjHeader*>(AllocNotificationManager(state));
   } else if (klass->descriptor == "Landroid/app/AppOpsManager;") {

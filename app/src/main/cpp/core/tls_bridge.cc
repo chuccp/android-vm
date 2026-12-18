@@ -42,8 +42,18 @@
   } while (0)
 #endif
 
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
+
 namespace dexvm::runtime {
 namespace {
+
+// 阻塞在宿主 TLS 回复等待期间：guest 线程不再执行字节码，登记为 GC 安全点阻塞，
+// 避免每轮 GC 的 STW 为等待这类线程白等 5 秒（否则整机出现 5s 卡顿）。
+struct GuestTlsBlockScope {
+  GuestTlsBlockScope() { DexVmGuestNativeBlockBegin(); }
+  ~GuestTlsBlockScope() { DexVmGuestNativeBlockEnd(); }
+};
 
 constexpr int kReplyPollSliceMs = 10;  // 协作等待切片（丢 wake 时兜底延迟）
 
@@ -248,6 +258,7 @@ int64_t TlsQueueClose(int64_t handle) {
 }
 
 bool TlsAwaitReply(int64_t id, int timeout_ms, TlsReply* reply) {
+  GuestTlsBlockScope block_scope;
   TlsState& s = State();
   const long long deadline = timeout_ms > 0 ? NowMs() + timeout_ms : -1;
   std::unique_lock<std::mutex> lock(s.mu);

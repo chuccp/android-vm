@@ -39,6 +39,7 @@ public abstract class Drawable {
     private int mLevel;
     private int mChangingConfigurations;
     private ColorFilter mColorFilter;
+    private int mColorFilterColor;
     private android.graphics.BlendMode mTintBlendMode;
 
     public Drawable() {
@@ -139,6 +140,7 @@ public abstract class Drawable {
     }
 
     public void setColorFilter(int color, PorterDuff.Mode mode) {
+        this.mColorFilterColor = color;
     }
 
     public ColorFilter getColorFilter() {
@@ -147,6 +149,7 @@ public abstract class Drawable {
 
     public void clearColorFilter() {
         this.mColorFilter = null;
+        this.mColorFilterColor = 0;
     }
 
     public void setDither(boolean dither) {

@@ -64,7 +64,7 @@ public final class ActionAdapter implements HostWidgetAdapter {
                 state.imageKey = key;
             }
         }
-        HostViewSupport.applyBackground(binding.view, node);
+        HostViewSupport.applyBackground(binding.view, node, environment);
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
     }

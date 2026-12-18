@@ -152,6 +152,8 @@ enum class ScenePropertyType : uint8_t {
 enum class ScenePropertyKey : uint16_t {
   kPlatformWidget = 1,  // kU32 — 平台控件样式提示（role 决定行为，本属性只选变体）
   kOverlayToken = 2,    // kU32 — 宿主弹层桥身份（PopupWindow/Dialog 外点关闭回灌）
+  kHintText = 3,        // kStringUtf8 — TextView/EditText hint 文案
+  kHintColor = 4,       // kU32 — TextView/EditText hint 颜色 ARGB
 };
 
 struct SceneProperty {
@@ -282,6 +284,9 @@ struct SceneNode {
   // 溢出图标着色 ARGB（kPropIconTint ← guest Toolbar.mOverflowIconTint）。
   // 0 表示帧里没带，宿主按 Material 浅色主题的等价值兜底。
   uint32_t icon_tint = 0;
+  // 图片着色 ARGB（kPropImageTint ← guest ImageView.mImageTintColor /
+  // Drawable colorFilter；如 zhihu 图标 tint ColorStateList）。
+  uint32_t image_tint = 0;
   // 视图内距（left/top/right/bottom）：宿主张贴到控件 padding，缺了文字会贴边。
   int32_t padding[4] = {0, 0, 0, 0};
   std::string text;

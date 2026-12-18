@@ -1537,6 +1537,21 @@ Value UnsafeUnpark(VMState& state, VObject* self, const Value* args, size_t n, b
 
 // ---- 线程状态查询 / 栈回溯 ----
 
+void DumpJavaStackForDiag(const char* tag) {
+  VmThreadContext* me = CurrentCtx();
+  if (me == nullptr || me->exec_ctx == nullptr) return;
+  const std::vector<Frame*>& frames = me->exec_ctx->frame_stack;
+  int idx = 0;
+  for (auto it = frames.rbegin(); it != frames.rend() && idx < 28; ++it) {
+    const Frame* f = *it;
+    if (f == nullptr || f->method == nullptr) continue;
+    const VMethod* m = f->method;
+    __android_log_print(ANDROID_LOG_INFO, "DexVmStack", "%s #%d %s.%s", tag, idx++,
+                        m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
+                        m->name.c_str());
+  }
+}
+
 Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n,
                           bool* ok) {
   (void)args; (void)n;

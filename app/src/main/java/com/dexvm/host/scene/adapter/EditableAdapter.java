@@ -13,6 +13,12 @@ import com.dexvm.host.scene.model.SceneSemantics;
 
 /** Host text input adapter. IME is coordinated by EditorController. */
 public final class EditableAdapter implements HostWidgetAdapter {
+    private final SceneAdapterEnvironment environment;
+
+    public EditableAdapter(SceneAdapterEnvironment environment) {
+        this.environment = environment;
+    }
+
     @Override
     public boolean supports(SceneNode node) {
         return node.renderPath == SceneSemantics.RENDER_PATH_HOST_VIEW
@@ -42,6 +48,7 @@ public final class EditableAdapter implements HostWidgetAdapter {
         } else if (binding.view instanceof TextView) {
             TextView text = (TextView) binding.view;
             HostViewSupport.syncText(text, node);
+            HostViewSupport.applyHint(text, node);
             if (text instanceof EditText && node.inputType != 0) {
                 int type = node.inputType;
                 if ((type & InputType.TYPE_MASK_CLASS) == 0) {
@@ -50,7 +57,7 @@ public final class EditableAdapter implements HostWidgetAdapter {
                 if (text.getInputType() != type) text.setInputType(type);
             }
         }
-        HostViewSupport.applyBackground(binding.view, node);
+        HostViewSupport.applyBackground(binding.view, node, environment);
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
     }

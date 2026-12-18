@@ -62,8 +62,9 @@ public final class ImageAdapter implements HostWidgetAdapter {
             state.bitmap = bitmap;
         }
         view.setScaleType(scaleType(node.imageScaleType));
-        if (node.backgroundTint != 0) {
-            view.setColorFilter(node.backgroundTint);
+        int imageTint = node.imageTint != 0 ? node.imageTint : node.backgroundTint;
+        if (imageTint != 0) {
+            view.setColorFilter(imageTint);
         } else {
             view.clearColorFilter();
         }

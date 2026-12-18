@@ -206,10 +206,7 @@ public final class SharedPreferencesImpl implements SharedPreferences {
     public int getInt(String key, int defValue) {
         synchronized (this) {
             Object v = mMap.get(key);
-            int r = (v == null) ? defValue : ((Integer) v).intValue();
-            if (key != null && key.contains("privacy_checked")) {
-            }
-            return r;
+            return (v == null) ? defValue : ((Integer) v).intValue();
         }
     }
 
@@ -233,10 +230,7 @@ public final class SharedPreferencesImpl implements SharedPreferences {
     public boolean getBoolean(String key, boolean defValue) {
         synchronized (this) {
             Object v = mMap.get(key);
-            boolean r = (v == null) ? defValue : ((Boolean) v).booleanValue();
-            if (key != null && key.contains("ad_is_first_launch")) {
-            }
-            return r;
+            return (v == null) ? defValue : ((Boolean) v).booleanValue();
         }
     }
 

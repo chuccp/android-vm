@@ -232,10 +232,19 @@ VObject* UpdateGuestWindowConfiguration(VMState& state, int32_t width, int32_t h
 // Intent 引用（请求期 GC 钉住），LifecycleDriver 在阶段间排空并驱动目标
 // Activity 生命周期（onPause/onStop 旧 -> attach/onCreate/onStart/onResume 新）。
 void SetPendingActivityLaunch(const std::string& pkg, const std::string& cls, VMState& state,
-                              VObject* intent);
+                              VObject* intent, bool from_lifecycle = false,
+                              int request_code = -1);
 bool HasPendingActivityLaunch();
-bool TakePendingActivityLaunch(std::string* pkg, std::string* cls, ObjHeader** intent);
+bool TakePendingActivityLaunch(std::string* pkg, std::string* cls, ObjHeader** intent,
+                               bool* from_lifecycle = nullptr, int* request_code = nullptr);
 void ClearPendingActivityLaunch();
+// 自动拉起闭环保护：生命周期回调内自动拉起且未收到用户输入即 finish 的
+// Activity 类，此后不再由生命周期回调重复拉起（用户输入驱动的显式启动不受限）。
+void PushLifecycleDispatch();
+void PopLifecycleDispatch();
+void SetForegroundActivity(VObject* activity, bool auto_started);
+void NoteActivityFinished(VObject* activity);
+void NoteUserInputForForeground();
 // Activity.finish 请求队列（AOSP AMS finish 调度等价面）：LifecycleDriver 在
 // 会话 tick 里暂停/停止/销毁当前 Activity 并恢复栈顶前一个。
 void SetPendingActivityFinish(VMState& state, VObject* activity);
