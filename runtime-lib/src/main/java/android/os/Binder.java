@@ -12,6 +12,8 @@ import java.util.List;
  */
 public class Binder implements IBinder {
     private final List<DeathRecipient> mDeathRecipients = new ArrayList<DeathRecipient>();
+    private IInterface mOwner;
+    private String mDescriptor;
 
     public Binder() {
     }
@@ -49,9 +51,14 @@ public class Binder implements IBinder {
         return false;
     }
 
+    public void attachInterface(IInterface owner, String descriptor) {
+        mOwner = owner;
+        mDescriptor = descriptor;
+    }
+
     @Override
     public String getInterfaceDescriptor() {
-        return null;
+        return mDescriptor;
     }
 
     @Override
@@ -66,6 +73,9 @@ public class Binder implements IBinder {
 
     @Override
     public IInterface queryLocalInterface(String descriptor) {
+        if (mDescriptor != null && mDescriptor.equals(descriptor)) {
+            return mOwner;
+        }
         return null;
     }
 

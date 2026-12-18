@@ -12,10 +12,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <limits>
 #include <mutex>
+#include <thread>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -62,6 +67,46 @@ struct JitFaultScope {
 };
 
 thread_local JitFaultScope* current_jit_fault_scope = nullptr;
+
+// 信号处理器里不能用 __android_log_print（非异步信号安全：可能去拿已被故障线程
+// 持有的锁/堆）。诊断轨迹直接 write(2) 落文件——处理器到底有没有跑过，只以这份
+// 轨迹为准。
+int g_jit_fault_trace_fd = -1;
+
+void TraceJitFaultText(const char* text) {
+  if (g_jit_fault_trace_fd < 0) return;
+  size_t length = 0;
+  while (text[length] != '\0') ++length;
+  const ssize_t ignored = ::write(g_jit_fault_trace_fd, text, length);
+  (void)ignored;
+}
+
+void TraceJitFaultSignal(const char* prefix, int signal_number, uint64_t value) {
+  if (g_jit_fault_trace_fd < 0) return;
+  char buffer[192];
+  size_t at = 0;
+  auto put = [&](const char* text) {
+    while (*text != '\0' && at + 1 < sizeof(buffer)) buffer[at++] = *text++;
+  };
+  auto put_hex = [&](uint64_t number) {
+    put("0x");
+    char digits[16];
+    int count = 0;
+    do {
+      digits[count++] = "0123456789abcdef"[number & 0xF];
+      number >>= 4;
+    } while (number != 0 && count < 16);
+    while (count > 0 && at + 1 < sizeof(buffer)) buffer[at++] = digits[--count];
+  };
+  put(prefix);
+  put(" sig=");
+  put_hex(static_cast<uint64_t>(signal_number));
+  put(" v=");
+  put_hex(value);
+  if (at + 1 < sizeof(buffer)) buffer[at++] = '\n';
+  const ssize_t ignored = ::write(g_jit_fault_trace_fd, buffer, at);
+  (void)ignored;
+}
 
 constexpr std::array<int, 4> kHostJitFaultSignals = {
     SIGSEGV, SIGBUS, SIGILL, SIGFPE};
@@ -204,6 +249,7 @@ A64FaultKind JitFaultKindForSignal(int signal_number, uint32_t instruction) {
 
 void ForwardUnhandledJitFault(int signal_number, siginfo_t* info,
                               void* raw_context) {
+  TraceJitFaultSignal("ForwardUnhandledJitFault", signal_number, 0);
   if (signal_number == SIGILL) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
                         "sig=ILL unhandled forwarding");
@@ -230,18 +276,10 @@ void ForwardUnhandledJitFault(int signal_number, siginfo_t* info,
   raise(signal_number);
 }
 
-void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
-  JitFaultScope* scope = current_jit_fault_scope;
-  if (signal_number == SIGILL) {
-    auto* c = static_cast<ucontext_t*>(raw_context);
-    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
-                        "sig=ILL scope=%p host_pc=0x%llx", (void*)scope,
-                        (unsigned long long)JitHostPc(c));
-  }
-  if (scope == nullptr || scope->faulted != 0) {
-    ForwardUnhandledJitFault(signal_number, info, raw_context);
-    return;
-  }
+// 故障落在本块生成的代码里：填好 scope 后 siglongjmp 回 RunNativeBlock（不返回）。
+// 返回 false = 故障不在本块代码范围内，调用方自行转发。
+bool TryRecoverJitFault(int signal_number, siginfo_t* info, void* raw_context,
+                        JitFaultScope* scope) {
   auto* context = static_cast<ucontext_t*>(raw_context);
   const uint64_t host_pc = JitHostPc(context);
   const A64JitBlockMeta* active_meta =
@@ -251,8 +289,12 @@ void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
   const uintptr_t code_end =
       active_meta != nullptr ? active_meta->code_end : scope->code_end;
   if (host_pc < code_begin || host_pc >= code_end) {
-    ForwardUnhandledJitFault(signal_number, info, raw_context);
-    return;
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                        "forward-range sig=%d pc=0x%llx begin=0x%llx end=0x%llx scope=%p meta=%p",
+                        signal_number, (unsigned long long)host_pc,
+                        (unsigned long long)code_begin, (unsigned long long)code_end,
+                        (void*)scope, (void*)active_meta);
+    return false;
   }
   scope->faulted = 1;
   scope->signal_number = signal_number;
@@ -265,6 +307,10 @@ void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
   } else {
     scope->guest_pc = ResolveJitGuestPc(*scope, host_pc, &guest_instruction);
   }
+  __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                      "sig=%d guest_pc=0x%llx insn=0x%08x host_pc=0x%llx",
+                      signal_number, (unsigned long long)scope->guest_pc,
+                      guest_instruction, (unsigned long long)host_pc);
   scope->fault_kind = JitFaultKindForSignal(signal_number, guest_instruction);
   scope->fault_address = info == nullptr
                              ? 0
@@ -285,6 +331,162 @@ void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
   siglongjmp(scope->jump, 1);
 }
 
+void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
+  JitFaultScope* scope = current_jit_fault_scope;
+  {
+    sigset_t current_mask;
+    sigemptyset(&current_mask);
+    sigprocmask(SIG_SETMASK, nullptr, &current_mask);
+    uint64_t mask_bits = 0;
+    for (int number = 1; number < 64; ++number) {
+      if (sigismember(&current_mask, number)) {
+        mask_bits |= (uint64_t{1} << (number - 1));
+      }
+    }
+    TraceJitFaultSignal("HandleJitFault mask", signal_number, mask_bits);
+    TraceJitFaultSignal("HandleJitFault scope", signal_number,
+                        reinterpret_cast<uint64_t>(scope));
+  }
+  __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                      "enter sig=%d scope=%p addr=%p", signal_number,
+                      (void*)scope,
+                      info != nullptr ? info->si_addr : nullptr);
+  if (signal_number == SIGILL) {
+    auto* c = static_cast<ucontext_t*>(raw_context);
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                        "sig=ILL scope=%p host_pc=0x%llx", (void*)scope,
+                        (unsigned long long)JitHostPc(c));
+  }
+  if (scope == nullptr || scope->faulted != 0) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                        "forward-early sig=%d scope=%p", signal_number, (void*)scope);
+    ForwardUnhandledJitFault(signal_number, info, raw_context);
+    return;
+  }
+  if (!TryRecoverJitFault(signal_number, info, raw_context, scope)) {
+    ForwardUnhandledJitFault(signal_number, info, raw_context);
+  }
+}
+
+// Android 的 libsigchain 会把特殊信号（SIGSEGV/SIGBUS/SIGILL/SIGFPE）的处理器收进
+// 自己的链并保持自身 handler 在最前：sigaction 返回 0，但真正收到信号的仍是
+// sigchain，nativevm 的处理器永远不跑，guest 原生故障于是升级成宿主进程崩溃。
+// AddSpecialSignalHandlerFn 才是 Android 认可的注册方式（返回 true = 已处理）。
+using SigChainedHandlerFn = bool (*)(int, siginfo_t*, void*);
+
+bool JitSigchainHandler(int signal_number, siginfo_t* info, void* raw_context) {
+  // 入口无条件落轨迹：这条路径返回 false 时本来不留任何痕迹，「sigchain 到底有没有
+  // 把信号派发给我们」就永远判不出来——上一轮 SIGBUS 无 tombstone 就是这么盲的。
+  TraceJitFaultSignal("JitSigchainHandler scope", signal_number,
+                      reinterpret_cast<uint64_t>(current_jit_fault_scope));
+  JitFaultScope* scope = current_jit_fault_scope;
+  if (scope == nullptr || scope->faulted != 0) return false;
+  // 成功路径 siglongjmp 不返回；返回 false = 故障不在本块代码里，交给链上其它处理器。
+  return TryRecoverJitFault(signal_number, info, raw_context, scope);
+}
+
+// 漂移探针：处理器是进程级的，安装后可能被别处（诊断护栏的构造/析构交错）换掉。
+// 每 65536 个块回读一次实际处理器，发现不是 ours 就落轨迹——否则只能看到「信号以
+// 默认动作结束、没有任何处理器跑过」。
+void NoteJitHandlerDrift() {
+  static thread_local uint32_t counter = 0;
+  if ((++counter & 0xFFFFu) != 0) return;
+  for (size_t index = 0; index < kHostJitFaultSignals.size(); ++index) {
+    const int signal_number = kHostJitFaultSignals[index];
+    struct sigaction current = {};
+    if (sigaction(signal_number, nullptr, &current) != 0) continue;
+    if (current.sa_sigaction == HandleJitFault) continue;
+    TraceJitFaultSignal("handler-drift", signal_number,
+                        reinterpret_cast<uint64_t>(current.sa_sigaction));
+    // 自愈：JIT 故障处理器是 VM 的安全底线，被别处（诊断护栏的构造/析构交错）抹掉
+    // 就把 guest 原生故障升级成宿主进程崩溃。不覆盖 previous_jit_fault_actions，
+    // 保留最初那条转发链。
+    struct sigaction action = {};
+    action.sa_sigaction = HandleJitFault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    sigaction(signal_number, &action, nullptr);
+  }
+}
+
+// 每个执行 JIT 的宿主线程都要有备用信号栈，配合处理器的 SA_ONSTACK 使用。
+void EnsureThreadSignalStack() {
+  static thread_local bool installed = false;
+  if (installed) return;
+  static thread_local char altstack[64 * 1024];
+  stack_t ss{};
+  ss.ss_sp = altstack;
+  ss.ss_size = sizeof(altstack);
+  ss.ss_flags = 0;
+  sigaltstack(&ss, nullptr);
+  installed = true;
+}
+
+// 看门狗：处理器被屏蔽时内核会直接按默认动作结束进程（无 tombstone、无
+// "Fatal signal"、处理器一行轨迹都没有），事后完全看不出是谁。周期性扫
+// /proc/self/task/*/status 的 SigBlk，把屏蔽了崩溃信号的线程写进轨迹文件，
+// 同时回读四个信号的实际处理器——把「信号为什么没进处理器」变成可观测事实。
+void StartCrashSignalWatchdog() {
+  std::thread([] {
+    const unsigned long long crash_bits =
+        (1ull << (SIGSEGV - 1)) | (1ull << (SIGBUS - 1)) |
+        (1ull << (SIGILL - 1)) | (1ull << (SIGFPE - 1));
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      DIR* dir = ::opendir("/proc/self/task");
+      if (dir == nullptr) continue;
+      struct dirent* entry = nullptr;
+      while ((entry = ::readdir(dir)) != nullptr) {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+        char path[96];
+        std::snprintf(path, sizeof(path), "/proc/self/task/%s/status",
+                      entry->d_name);
+        const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[4096];
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        ::close(fd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        const char* at = std::strstr(buf, "\nSigBlk:\t");
+        if (at == nullptr) continue;
+        at += 9;
+        const unsigned long long mask = std::strtoull(at, nullptr, 16);
+        if ((mask & crash_bits) == 0) continue;
+        // Name: 是 status 的第一行，前面没有换行可锚。
+        const char* comm = std::strstr(buf, "Name:\t");
+        char name[32] = "?";
+        if (comm != nullptr) {
+          comm += 6;
+          size_t n = 0;
+          while (n + 1 < sizeof(name) && comm[n] != '\0' && comm[n] != '\n') {
+            name[n] = comm[n];
+            ++n;
+          }
+          name[n] = '\0';
+        }
+        char line[200];
+        const int len = std::snprintf(
+            line, sizeof(line), "mask-blocked tid=%s name=%s blk=0x%llx\n",
+            entry->d_name, name, mask);
+        if (len > 0) {
+          const ssize_t ignored = ::write(g_jit_fault_trace_fd, line,
+                                          static_cast<size_t>(len));
+          (void)ignored;
+        }
+      }
+      ::closedir(dir);
+      for (size_t index = 0; index < kHostJitFaultSignals.size(); ++index) {
+        struct sigaction current = {};
+        if (sigaction(kHostJitFaultSignals[index], nullptr, &current) != 0) continue;
+        if (current.sa_sigaction == HandleJitFault) continue;
+        TraceJitFaultSignal("watchdog-drift", kHostJitFaultSignals[index],
+                            reinterpret_cast<uint64_t>(current.sa_sigaction));
+      }
+    }
+  }).detach();
+}
+
 void EnsureJitFaultHandlers() {
   // 每个 JIT block 都会经过这里：一次原子读快路径避免 call_once 的函数调用
   // 与同步开销；首次安装仍用 call_once 保证多线程只注册一次。
@@ -292,14 +494,47 @@ void EnsureJitFaultHandlers() {
   if (installed.load(std::memory_order_acquire)) return;
   static std::once_flag once;
   std::call_once(once, [] {
+    g_jit_fault_trace_fd = ::open(
+        "/data/user/0/com.dexvm.host/files/jit-fault.log",
+        O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    TraceJitFaultText("== install begin ==\n");
     struct sigaction action = {};
     action.sa_sigaction = HandleJitFault;
-    action.sa_flags = SA_SIGINFO;
+    // SA_ONSTACK 不能省：宿主栈被 guest 递归/大帧打满时，没有备用栈的处理器会在
+    // 已溢出的栈上二次故障，直接以默认动作结束进程（连 "Fatal signal" 和 tombstone
+    // 都不会有）。被顶掉的原处理器本来就带 SA_ONSTACK。
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
-    for (size_t index = 0; index < kHostJitFaultSignals.size(); ++index) {
-      sigaction(kHostJitFaultSignals[index], &action,
-                &previous_jit_fault_actions[index]);
+    auto add_special = reinterpret_cast<void (*)(int, SigChainedHandlerFn)>(
+        dlsym(RTLD_DEFAULT, "AddSpecialSignalHandlerFn"));
+    if (add_special == nullptr) {
+      void* chain = dlopen("libsigchain.so", RTLD_NOW | RTLD_NOLOAD);
+      if (chain != nullptr) {
+        add_special = reinterpret_cast<void (*)(int, SigChainedHandlerFn)>(
+            dlsym(chain, "AddSpecialSignalHandlerFn"));
+      }
     }
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                        "sigchain AddSpecialSignalHandlerFn=%p",
+                        reinterpret_cast<void*>(add_special));
+    for (size_t index = 0; index < kHostJitFaultSignals.size(); ++index) {
+      const int signal_number = kHostJitFaultSignals[index];
+      const int rc = sigaction(signal_number, &action,
+                               &previous_jit_fault_actions[index]);
+      struct sigaction verify = {};
+      sigaction(signal_number, nullptr, &verify);
+      __android_log_print(
+          ANDROID_LOG_INFO, "DexVmJitFault",
+          "install sig=%d rc=%d prev=%p verify=%p ours=%d",
+          signal_number, rc,
+          reinterpret_cast<void*>(previous_jit_fault_actions[index].sa_sigaction),
+          reinterpret_cast<void*>(verify.sa_sigaction),
+          verify.sa_sigaction == HandleJitFault ? 1 : 0);
+      if (add_special != nullptr) {
+        add_special(signal_number, JitSigchainHandler);
+      }
+    }
+    StartCrashSignalWatchdog();
     installed.store(true, std::memory_order_release);
   });
 }
@@ -1922,6 +2157,43 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
 #endif
 }
 
+namespace {
+struct NativeBlockTraceEntry {
+  uint64_t entry = 0;
+  uint64_t exit = 0;
+  uint32_t terminator = 0;
+};
+thread_local NativeBlockTraceEntry g_native_block_trace[64];
+thread_local size_t g_native_block_trace_count = 0;
+}  // namespace
+
+void RecordNativeBlockTrace(uint64_t entry_pc, uint64_t exit_pc,
+                            uint32_t terminator) {
+  NativeBlockTraceEntry& slot =
+      g_native_block_trace[g_native_block_trace_count % 64];
+  slot.entry = entry_pc;
+  slot.exit = exit_pc;
+  slot.terminator = terminator;
+  ++g_native_block_trace_count;
+}
+
+std::string NativeBlockTraceString() {
+  const size_t count = std::min<size_t>(g_native_block_trace_count, 64);
+  const size_t start = g_native_block_trace_count - count;
+  std::string text;
+  for (size_t i = 0; i < count; ++i) {
+    const NativeBlockTraceEntry& slot =
+        g_native_block_trace[(start + i) % 64];
+    char item[96];
+    std::snprintf(item, sizeof(item), " %llx:%08x>%llx",
+                  static_cast<unsigned long long>(slot.entry),
+                  slot.terminator,
+                  static_cast<unsigned long long>(slot.exit));
+    text += item;
+  }
+  return text;
+}
+
 A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
                                                     std::string* error) {
   if (executed == nullptr) return BlockRunResult::kNotApplicable;
@@ -2000,6 +2272,8 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   }
   auto entry = reinterpret_cast<void (*)(A64ThreadContext*)>(block->code);
   EnsureJitFaultHandlers();
+  EnsureThreadSignalStack();
+  NoteJitHandlerDrift();
   JitFaultScope fault_scope;
   fault_scope.previous = current_jit_fault_scope;
   fault_scope.cpu = this;
@@ -2027,6 +2301,9 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   if (recovered == 0) {
     // 正常返回时生成代码 epilogue 已恢复 host FPCR/FPSR，无需再次 msr。
     entry(&context_);
+    RecordNativeBlockTrace(
+        guest_pc, context_.pc,
+        block->instructions.empty() ? 0 : block->instructions.back().instruction);
     context_.active_jit_meta = previous_active_meta;
     current_jit_fault_scope = fault_scope.previous;
   } else {
@@ -2070,6 +2347,85 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     return BlockRunResult::kRuntimeBoundary;
   }
   return BlockRunResult::kExecuted;
+#endif
+}
+
+// 供宿主诊断护栏（device_exam 的 CrashGuard）转交：护栏会整进程替换 SIGSEGV 等
+// 处理器，若不把 JIT 故障交回 nativevm，guest 原生故障（空指针调用等）会被升级成
+// 宿主进程崩溃。返回 1 = 已接管（成功路径 siglongjmp 不返回）；0 = 不在 JIT 作用域内。
+extern "C" int DexVmTryHandleJitFault(int signal_number, siginfo_t* info,
+                                      void* raw_context) {
+#if defined(__aarch64__)
+  JitFaultScope* scope = current_jit_fault_scope;
+  TraceJitFaultSignal("guard-delegate scope", signal_number,
+                      reinterpret_cast<uint64_t>(scope));
+  __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+                      "guard-delegate sig=%d scope=%p", signal_number,
+                      (void*)scope);
+  if (scope == nullptr || scope->faulted != 0) return 0;
+  if (!TryRecoverJitFault(signal_number, info, raw_context, scope)) return 0;
+  return 1;
+#else
+  (void)signal_number;
+  (void)info;
+  (void)raw_context;
+  return 0;
+#endif
+}
+
+// 供宿主诊断护栏查询：某个信号当前是否由 nativevm 的 JIT 故障处理器持有。护栏不能
+// 覆盖它——覆盖之后 guest 原生故障再也转不成 guest fault，直接带走宿主进程。
+// 供 guest 宿主线程入口安装备用信号栈：处理器带 SA_ONSTACK，没有备用栈的线程在
+// 宿主栈耗尽时根本跑不起来处理器，同步故障会直接以默认动作结束进程（既没有
+// "Fatal signal" 也没有 tombstone）。只在跑过 JIT 块的线程上装是不够的。
+extern "C" void DexVmEnsureThreadSignalStack() {
+#if defined(__aarch64__)
+  EnsureThreadSignalStack();
+#endif
+}
+
+extern "C" int DexVmOwnsSignalHandler(int signal_number) {
+#if defined(__aarch64__)
+  struct sigaction current = {};
+  if (sigaction(signal_number, nullptr, &current) != 0) return 0;
+  return current.sa_sigaction == HandleJitFault ? 1 : 0;
+#else
+  (void)signal_number;
+  return 0;
+#endif
+}
+
+// 供宿主诊断护栏写同一份异步信号安全轨迹（__android_log_print 在处理器里不可靠）。
+extern "C" void DexVmJitFaultTrace(const char* text) {
+#if defined(__aarch64__)
+  TraceJitFaultText(text);
+#else
+  (void)text;
+#endif
+}
+
+extern "C" uint64_t DexVmDiagResolveJitGuestPc(uint64_t host_pc, uint32_t* out_insn) {
+#if defined(__aarch64__)
+  JitFaultScope* scope = current_jit_fault_scope;
+  if (scope == nullptr || scope->cpu == nullptr) return 0;
+  const A64JitBlockMeta* active_meta = scope->cpu->context().active_jit_meta;
+  if (active_meta != nullptr) {
+    uint32_t insn = 0;
+    uint64_t pc = ResolveJitGuestPcFrom(
+        active_meta->instructions, active_meta->instruction_count,
+        active_meta->code_begin, active_meta->code_end, active_meta->block_pc,
+        host_pc, &insn);
+    if (out_insn != nullptr) *out_insn = insn;
+    return pc;
+  }
+  uint32_t insn = 0;
+  uint64_t pc = ResolveJitGuestPcFrom(
+      scope->instructions, scope->instruction_count, scope->code_begin,
+      scope->code_end, scope->block_pc, host_pc, &insn);
+  if (out_insn != nullptr) *out_insn = insn;
+  return pc;
+#else
+  (void)host_pc; (void)out_insn; return 0;
 #endif
 }
 

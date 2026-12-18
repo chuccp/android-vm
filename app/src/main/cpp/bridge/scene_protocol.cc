@@ -1,5 +1,7 @@
 #include "bridge/scene_protocol.h"
 
+#include <android/log.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -302,7 +304,10 @@ render::SceneSemanticRole SemanticRoleForView(const ViewNode& node) {
   if (IsButtonView(node)) return Role::kActionClick;
   if (IsScrollableView(node)) return Role::kScrollable;
   if (IsCollectionView(node)) return Role::kCollection;
-  if (ClassNameEndsWith(node, "ImageView")) return Role::kImage;
+  if (IntProp(node, kPropIsImageView, 0) != 0 ||
+      ClassNameEndsWith(node, "ImageView")) {
+    return Role::kImage;
+  }
   if (ClassNameEndsWith(node, "TextView")) return Role::kTextDisplay;
   if (IntProp(node, kPropImageResource, 0) != 0) return Role::kImage;
   if (FindProp(node, kPropIsViewGroup) != nullptr &&
@@ -738,6 +743,17 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
     node.alpha = FloatProp(view, kPropAlpha, 1.0f);
     node.elevation = FloatProp(view, kPropElevation, 0.0f);
+    if (view.class_name.find("ZUILinearLayout2") != std::string::npos &&
+        node.bounds[2] - node.bounds[0] > 400) {
+      static int card_diag = 0;
+      if (card_diag < 8 || card_diag % 150 == 0) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmSceneDiagCard",
+            "#%d alpha=%.2f vis=%d b=%d,%d,%d,%d",
+            card_diag, (double)node.alpha, IntProp(view, kPropVisibility, 0),
+            node.bounds[0], node.bounds[1], node.bounds[2], node.bounds[3]);
+      }
+      ++card_diag;
+    }
     node.background_color = ColorProp(view, kPropBackgroundColor);
     node.background_tint = ColorProp(view, kPropBackgroundTint);
     node.text_gravity = IntProp(view, kPropGravity, 0);
@@ -746,7 +762,24 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.text_max_lines = max_lines > 0 && max_lines != 0x7fffffff ? max_lines : 0;
     const PropValue* ellipsize = FindProp(view, kPropEllipsize);
     node.text_ellipsize = ellipsize == nullptr ? -1 : ellipsize->i;
-    node.text_style = IntProp(view, kPropTextStyle, 0);
+    int32_t text_style = IntProp(view, kPropTextStyle, 0);
+    if (const PropValue* family_prop = FindProp(view, kPropFontFamily);
+        family_prop != nullptr && !family_prop->s.empty()) {
+      const std::string& family = family_prop->s;
+      if (family.find("medium") != std::string::npos ||
+          family.find("semibold") != std::string::npos ||
+          family.find("demibold") != std::string::npos) {
+        if ((text_style & 1) == 0) text_style |= 4;
+      } else if (family.find("light") != std::string::npos ||
+                 family.find("thin") != std::string::npos) {
+        text_style |= 8;
+      } else if (family.find("black") != std::string::npos ||
+                 family.find("heavy") != std::string::npos ||
+                 family.find("bold") != std::string::npos) {
+        text_style |= 1;
+      }
+    }
+    node.text_style = text_style;
     node.letter_spacing = FloatProp(view, kPropLetterSpacing, 0.0f);
   {
     const PropValue* checked_prop = FindProp(view, kPropChecked);
@@ -879,6 +912,21 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       node.text = text->s;
       node.text_size = FloatProp(view, kPropTextSize, 0.0f);
       node.text_color = ColorProp(view, kPropTextColor);
+      static int feed_text_diag = 0;
+      static int tab_text_diag = 0;
+      const bool is_feed_text = view.class_name.find("FeedTextView") != std::string::npos;
+      const bool is_tab_text = view.class_name.find("ZHTextView") != std::string::npos &&
+                               node.bounds[2] - node.bounds[0] <= 60 &&
+                               node.bounds[1] < 20 && node.bounds[3] > 20;
+      if ((is_feed_text && feed_text_diag < 25) || (is_tab_text && tab_text_diag < 8)) {
+        if (is_feed_text) ++feed_text_diag; else ++tab_text_diag;
+        __android_log_print(ANDROID_LOG_INFO, "DexVmSceneDiag",
+            "cls=%s text_len=%zu text_color=%08x ts=%.1f role=%d vis=%d alpha=%.2f b=%d,%d,%d,%d",
+            view.class_name.c_str(), node.text.size(), node.text_color,
+            (double)node.text_size, (int)node.semantic_role,
+            IntProp(view, kPropVisibility, 0), (double)node.alpha,
+            node.bounds[0], node.bounds[1], node.bounds[2], node.bounds[3]);
+      }
     }
     if (plugin && node.text.empty()) {
       const PropValue* html = FindProp(view, kPropText);

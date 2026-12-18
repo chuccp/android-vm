@@ -123,13 +123,10 @@ void UnsafeStoreInt(void* slot, int32_t v) {
 // long[]/double[]/引用 8 字节、byte[]/boolean[] 1 字节。访问可跨元素
 // （如 Unsafe.getLong(char[], base + 2*i) 读 4 个 char）。
 //
-// 本 VM 的元素存储仍是 8 字节/槽（解释器 aget/aput 契约），因此这里做
-// 逻辑字节偏移 -> 元素槽地址的转换：字节 b 落在元素 b/elem_size 的
-// b%elem_size 字节（VM 窄化写入把值放在槽低字节，小端）。
-// 未做此转换时 fastjson2 2.0.66 的 getLongLE(char[]) 会读到错误 word，
-// 字符串扫描跳过闭合引号（R5 fastJson2Flow 的根因）。
+// 元素按 JVM/ART 原生宽度紧凑排布（boolean/byte=1、char/short=2、
+// int/float=4、long/double/reference=8），Unsafe 的 packed 字节视图与
+// arr->data() 直接一致。
 constexpr int64_t kArrayLogicalBase = static_cast<int64_t>(sizeof(VArray) - sizeof(ObjHeader));
-constexpr int64_t kArraySlotBytes = 8;
 
 int32_t UnsafeArrayElemSize(const VClass* component) {
   if (component != nullptr && component->is_primitive) {
@@ -186,25 +183,15 @@ bool UnsafeArrayRange(VMState& state, const UnsafeArrayRef& a, int64_t byte_off,
 }
 
 uint64_t UnsafeArrayRead(const UnsafeArrayRef& a, int64_t byte_off, size_t width) {
-  const uint8_t* slots = a.arr->data();
+  const uint8_t* p = a.arr->data() + (byte_off - kArrayLogicalBase);
   uint64_t v = 0;
-  for (size_t j = 0; j < width; ++j) {
-    int64_t b = byte_off - kArrayLogicalBase + static_cast<int64_t>(j);
-    int64_t idx = b / a.elem_size;
-    int64_t within = b - idx * a.elem_size;
-    v |= static_cast<uint64_t>(slots[idx * kArraySlotBytes + within]) << (8 * j);
-  }
+  std::memcpy(&v, p, width);
   return v;
 }
 
 void UnsafeArrayWrite(const UnsafeArrayRef& a, int64_t byte_off, uint64_t v, size_t width) {
-  uint8_t* slots = a.arr->data();
-  for (size_t j = 0; j < width; ++j) {
-    int64_t b = byte_off - kArrayLogicalBase + static_cast<int64_t>(j);
-    int64_t idx = b / a.elem_size;
-    int64_t within = b - idx * a.elem_size;
-    slots[idx * kArraySlotBytes + within] = static_cast<uint8_t>(v >> (8 * j));
-  }
+  uint8_t* p = a.arr->data() + (byte_off - kArrayLogicalBase);
+  std::memcpy(p, &v, width);
 }
 
 }  // namespace
@@ -676,9 +663,7 @@ bool UnsafeMemoryByteRead(VMState& state, ObjHeader* base, int64_t off, uint8_t*
       *ok = false;
       return false;
     }
-    int64_t idx = b / a.elem_size;
-    int64_t within = b - idx * a.elem_size;
-    *out = a.arr->data()[idx * kArraySlotBytes + within];
+    *out = a.arr->data()[b];
     return true;
   }
   *out = static_cast<VObject*>(base)->field_data()[off];
@@ -702,9 +687,7 @@ bool UnsafeMemoryByteWrite(VMState& state, ObjHeader* base, int64_t off, uint8_t
       *ok = false;
       return false;
     }
-    int64_t idx = b / a.elem_size;
-    int64_t within = b - idx * a.elem_size;
-    a.arr->data()[idx * kArraySlotBytes + within] = value;
+    a.arr->data()[b] = value;
     return true;
   }
   static_cast<VObject*>(base)->field_data()[off] = value;

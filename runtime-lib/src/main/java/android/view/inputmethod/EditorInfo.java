@@ -51,12 +51,42 @@ public class EditorInfo implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeInt(inputType);
+        dest.writeInt(imeOptions);
+        dest.writeInt(initialSelStart);
+        dest.writeInt(initialSelEnd);
+        dest.writeInt(initialCapsMode);
+        dest.writeValue(hintText);
+        dest.writeValue(label);
+        dest.writeInt(actionId);
+        dest.writeValue(actionLabel);
+        dest.writeString(packageName);
+        dest.writeString(fieldId);
+        dest.writeString(fieldName);
+        dest.writeStringArray(contentMimeTypes);
+        dest.writeBundle(extras);
     }
 
     public static final Creator<EditorInfo> CREATOR = new Creator<EditorInfo>() {
         @Override
         public EditorInfo createFromParcel(Parcel source) {
-            return new EditorInfo();
+            EditorInfo info = new EditorInfo();
+            ClassLoader loader = EditorInfo.class.getClassLoader();
+            info.inputType = source.readInt();
+            info.imeOptions = source.readInt();
+            info.initialSelStart = source.readInt();
+            info.initialSelEnd = source.readInt();
+            info.initialCapsMode = source.readInt();
+            info.hintText = (CharSequence) source.readValue(loader);
+            info.label = (CharSequence) source.readValue(loader);
+            info.actionId = source.readInt();
+            info.actionLabel = (CharSequence) source.readValue(loader);
+            info.packageName = source.readString();
+            info.fieldId = source.readString();
+            info.fieldName = source.readString();
+            info.contentMimeTypes = source.createStringArray();
+            info.extras = source.readBundle(loader);
+            return info;
         }
 
         @Override

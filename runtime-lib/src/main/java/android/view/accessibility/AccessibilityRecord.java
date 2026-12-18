@@ -244,5 +244,115 @@ public class AccessibilityRecord implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel parcel, int flags) {
+        parcel.writeInt(mSealed ? 1 : 0);
+        parcel.writeInt(mSourceWindowId);
+        parcel.writeInt(mSourceNodeId);
+        parcel.writeInt(mSourceNodeVirtualDescendantId);
+        parcel.writeInt(mWindowId);
+        parcel.writeInt(mMaxScrollX);
+        parcel.writeInt(mMaxScrollY);
+        parcel.writeInt(mScrollX);
+        parcel.writeInt(mScrollY);
+        parcel.writeInt(mScrollXSet ? 1 : 0);
+        parcel.writeInt(mScrollYSet ? 1 : 0);
+        parcel.writeInt(mEnabled ? 1 : 0);
+        parcel.writeInt(mPassword ? 1 : 0);
+        parcel.writeInt(mFullScreen ? 1 : 0);
+        parcel.writeInt(mScrollable ? 1 : 0);
+        parcel.writeInt(mChecked ? 1 : 0);
+        parcel.writeInt(mFocusable ? 1 : 0);
+        parcel.writeInt(mFocused ? 1 : 0);
+        parcel.writeInt(mSelected ? 1 : 0);
+        parcel.writeInt(mClickable ? 1 : 0);
+        parcel.writeInt(mLongClickable ? 1 : 0);
+        parcel.writeInt(mContextClickable ? 1 : 0);
+        parcel.writeInt(mEnabledSet ? 1 : 0);
+        parcel.writeInt(mPasswordSet ? 1 : 0);
+        parcel.writeInt(mFullScreenSet ? 1 : 0);
+        parcel.writeInt(mScrollableSet ? 1 : 0);
+        parcel.writeInt(mCheckedSet ? 1 : 0);
+        parcel.writeInt(mFocusableSet ? 1 : 0);
+        parcel.writeInt(mFocusedSet ? 1 : 0);
+        parcel.writeInt(mSelectedSet ? 1 : 0);
+        parcel.writeInt(mClickableSet ? 1 : 0);
+        parcel.writeInt(mLongClickableSet ? 1 : 0);
+        parcel.writeInt(mContextClickableSet ? 1 : 0);
+        parcel.writeInt(mItemCount);
+        parcel.writeInt(mCurrentItemIndex);
+        parcel.writeValue(mClassName);
+        parcel.writeValue(mPackageName);
+        parcel.writeValue(mContentDescription);
+        parcel.writeValue(mBeforeText);
+        parcel.writeValue(mText);
+        parcel.writeBundle(mAdditionalData);
     }
+
+    @SuppressWarnings("unchecked")
+    void readFromParcel(Parcel parcel) {
+        ClassLoader loader = AccessibilityRecord.class.getClassLoader();
+        mSealed = parcel.readInt() != 0;
+        mSourceWindowId = parcel.readInt();
+        mSourceNodeId = parcel.readInt();
+        mSourceNodeVirtualDescendantId = parcel.readInt();
+        mWindowId = parcel.readInt();
+        mMaxScrollX = parcel.readInt();
+        mMaxScrollY = parcel.readInt();
+        mScrollX = parcel.readInt();
+        mScrollY = parcel.readInt();
+        mScrollXSet = parcel.readInt() != 0;
+        mScrollYSet = parcel.readInt() != 0;
+        mEnabled = parcel.readInt() != 0;
+        mPassword = parcel.readInt() != 0;
+        mFullScreen = parcel.readInt() != 0;
+        mScrollable = parcel.readInt() != 0;
+        mChecked = parcel.readInt() != 0;
+        mFocusable = parcel.readInt() != 0;
+        mFocused = parcel.readInt() != 0;
+        mSelected = parcel.readInt() != 0;
+        mClickable = parcel.readInt() != 0;
+        mLongClickable = parcel.readInt() != 0;
+        mContextClickable = parcel.readInt() != 0;
+        mEnabledSet = parcel.readInt() != 0;
+        mPasswordSet = parcel.readInt() != 0;
+        mFullScreenSet = parcel.readInt() != 0;
+        mScrollableSet = parcel.readInt() != 0;
+        mCheckedSet = parcel.readInt() != 0;
+        mFocusableSet = parcel.readInt() != 0;
+        mFocusedSet = parcel.readInt() != 0;
+        mSelectedSet = parcel.readInt() != 0;
+        mClickableSet = parcel.readInt() != 0;
+        mLongClickableSet = parcel.readInt() != 0;
+        mContextClickableSet = parcel.readInt() != 0;
+        mItemCount = parcel.readInt();
+        mCurrentItemIndex = parcel.readInt();
+        mClassName = (CharSequence) parcel.readValue(loader);
+        mPackageName = (CharSequence) parcel.readValue(loader);
+        mContentDescription = (CharSequence) parcel.readValue(loader);
+        mBeforeText = (CharSequence) parcel.readValue(loader);
+        Object text = parcel.readValue(loader);
+        if (text instanceof java.util.List) {
+            mText = new java.util.ArrayList<CharSequence>();
+            for (Object item : (java.util.List<?>) text) {
+                mText.add((CharSequence) item);
+            }
+        } else {
+            mText = new java.util.ArrayList<CharSequence>();
+        }
+        mAdditionalData = parcel.readBundle(loader);
+    }
+
+    public static final Parcelable.Creator<AccessibilityRecord> CREATOR =
+            new Parcelable.Creator<AccessibilityRecord>() {
+                @Override
+                public AccessibilityRecord createFromParcel(Parcel parcel) {
+                    AccessibilityRecord record = new AccessibilityRecord();
+                    record.readFromParcel(parcel);
+                    return record;
+                }
+
+                @Override
+                public AccessibilityRecord[] newArray(int size) {
+                    return new AccessibilityRecord[size];
+                }
+            };
 }

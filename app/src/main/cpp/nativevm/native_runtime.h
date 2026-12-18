@@ -87,8 +87,11 @@ public:
     guest_library_resolver_ = std::move(resolver);
   }
   bool FindExport(const std::string &name, GuestSymbol *symbol) const;
+  bool FindExportInModule(const std::string &name, uint32_t module_generation,
+                          GuestSymbol *symbol) const;
   bool PrepareJniShell(std::string *error);
   NativeCallResult CallJniOnLoad();
+  NativeCallResult CallJniOnLoadForModule(uint32_t module_generation);
   uint64_t RegisterExternalThunk(const std::string &logical_name);
   bool FindExternalSymbol(const std::string &name, uint64_t *token) const;
   bool ExternalNameForToken(uint64_t token, std::string *name) const;
@@ -131,6 +134,16 @@ public:
                           std::string *error);
   uint64_t FindJavaThreadPeer(uint64_t pthread_identity) const;
   size_t loaded_module_count() const { return modules_.size(); }
+  std::string FindModulePathAt(uint64_t address) const {
+    for (const auto &module : modules_) {
+      if (module == nullptr) continue;
+      if (address >= module->base() &&
+          address < module->base() + module->mapped_size()) {
+        return module->guest_path();
+      }
+    }
+    return std::string();
+  }
 
   bool has_executable_guest_range() const {
     return address_space_.HasExecutableRange();

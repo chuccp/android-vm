@@ -143,23 +143,16 @@ Value SysArraycopy(VMState& state, VObject* self, const Value* args, size_t n, b
       *ok = false;
       return Value{};
     }
-  }
-  if (src == dst) {
-    // 同一数组重叠拷贝：Java 语义等价于「先复制到临时数组再写回」。
-    // 必须 memmove（前向逐元素拷贝会在 dst_pos > src_pos 时把源区间已被
-    // 覆盖的数据再拷出去；SparseArray.put/ArrayList.add 的中间插入全靠
-    // 这条语义，前向拷贝会复制重复项并丢失原元素）。
-    if (!sc->is_primitive) {
-      for (int32_t i = 0; i < length; i++) {
-        ObjHeader* e = ArrRef(src, src_pos + i);
-        if (e != nullptr && e->klass != nullptr && !dc->IsAssignableFrom(e->klass)) {
-          state.ThrowNew("Ljava/lang/ArrayStoreException;",
-                         (e->klass->descriptor + " into " + dk->descriptor));
-          *ok = false;
-          return Value{};
-        }
-      }
+    if (length > 0) {
+      const size_t elem = src->elem_size_bytes();
+      std::memmove(dst->data() + static_cast<size_t>(dst_pos) * elem,
+                   src->data() + static_cast<size_t>(src_pos) * elem,
+                   static_cast<size_t>(length) * elem);
     }
+    return Value{};
+  }
+  if (src == dst || dc == sc || dc->IsAssignableFrom(sc)) {
+    // 引用数组：同型/向上转型逐元素必然合法，直接按指针搬移（memmove 处理重叠）。
     if (length > 0) {
       std::memmove(dst->data() + static_cast<size_t>(dst_pos) * 8,
                    src->data() + static_cast<size_t>(src_pos) * 8,
@@ -169,7 +162,7 @@ Value SysArraycopy(VMState& state, VObject* self, const Value* args, size_t n, b
   }
   for (int32_t i = 0; i < length; i++) {
     ObjHeader* e = ArrRef(src, src_pos + i);
-    if (!sc->is_primitive && e != nullptr && e->klass != nullptr && !dc->IsAssignableFrom(e->klass)) {
+    if (e != nullptr && e->klass != nullptr && !dc->IsAssignableFrom(e->klass)) {
       state.ThrowNew("Ljava/lang/ArrayStoreException;",
                      (e->klass->descriptor + " into " + dk->descriptor));
       *ok = false;
@@ -382,6 +375,41 @@ Value SysGetenvAll(VMState& state, VObject* self, const Value* args, size_t n, b
   r.ref = reinterpret_cast<ObjHeader*>(env);
   return r;
 }
+// System.in/out/err 重定向（AOSP setIn/setOut/setErr）：写回内建 System 的静态槽。
+// 槽位由 builtins.cc 注册（in=0 / out=1 / err=2），这里按字段名查偏移后写入。
+namespace {
+void SetSystemStream(VMState& state, const char* name, ObjHeader* value) {
+  if (state.linker == nullptr) return;
+  VClass* sys = state.linker->FindClass("Ljava/lang/System;");
+  if (sys == nullptr) return;
+  for (const VField& f : sys->static_fields) {
+    if (f.name != name) continue;
+    if (f.offset < sys->static_storage.size()) {
+      sys->static_storage[f.offset].ref = value;
+    }
+    return;
+  }
+}
+}  // namespace
+
+Value SysSetIn(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)ok;
+  SetSystemStream(state, "in", n > 0 ? args[0].ref : nullptr);
+  return Value{};
+}
+
+Value SysSetOut(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)ok;
+  SetSystemStream(state, "out", n > 0 ? args[0].ref : nullptr);
+  return Value{};
+}
+
+Value SysSetErr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)ok;
+  SetSystemStream(state, "err", n > 0 ? args[0].ref : nullptr);
+  return Value{};
+}
+
 Value SysLineSeparator(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self; (void)args; (void)n;
   return MakeStr(state, u"\n", ok);
@@ -419,9 +447,29 @@ bool IsVmBuiltinNativeFaceLib(const std::string& libname) {
   return false;
 }
 
+bool IsAndroidPublicLibraryName(const std::string& name) {
+  std::string base = name;
+  const size_t slash = base.find_last_of('/');
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  static const char* kPublicLibraries[] = {
+      "liblog.so", "libandroid.so", "libc.so", "libm.so", "libdl.so",
+      "libEGL.so", "libGLESv2.so", "libGLESv3.so", "libjnigraphics.so",
+      "libnativewindow.so", "libmediandk.so", "libOpenSLES.so",
+      "libvulkan.so", "libz.so", "libaaudio.so", "libcamera2ndk.so",
+      "libsync.so", "libbinder_ndk.so",
+  };
+  for (const char* lib : kPublicLibraries) {
+    if (base == lib) return true;
+  }
+  return false;
+}
+
 Value LoadLibraryCommon(VMState& state, const std::string& name, bool* ok) {
   if (IsVmBuiltinNativeFaceLib(name)) {
     return Value{};  // VM 内建面：native 槽已由 BindWellKnownNatives 登记
+  }
+  if (IsAndroidPublicLibraryName(name)) {
+    return Value{};  // Android 公共平台库：系统提供，不要求 APK 内自带 .so
   }
   LibraryLoader loader = GetLibraryLoader();  // 带锁读（进程级共享钩子）
   std::string error;

@@ -272,6 +272,10 @@ Heap::Heap(size_t capacity)
   }
 }
 
+void Heap::SetCapacity(size_t capacity) {
+  if (capacity > capacity_) capacity_ = capacity;
+}
+
 Heap::~Heap() {
   for (size_t i = 0; i < region_count_; ++i) {
     Region& r = regions_[i];
@@ -465,6 +469,8 @@ size_t Heap::bytes_allocated_locked() const { return used_; }
 void Heap::NoteGcRunLocked(size_t freed_bytes) {
   gc_runs_++;
   gc_freed_bytes_ += freed_bytes;
+  // 以本轮清扫后的 used_ 重算下一水位（GC 期间 used_ 只减不增）。
+  gc_watermark_ = NextGcWatermarkLocked(used_);
 }
 
 void Heap::SweepLocked(const std::vector<void*>& live) {
@@ -513,6 +519,17 @@ void Heap::SetGcTrigger(GcTriggerFn fn, void* ctx) {
   runtime_lib::VmSharedMutexUniqueLock lock(mu_);
   gc_trigger_ = fn;
   gc_ctx_ = ctx;
+  // 首次装上触发器时按当前水位起算；之后每轮 GC 结束在 NoteGcRunLocked 里重算。
+  if (fn != nullptr && gc_watermark_ == 0) {
+    gc_watermark_ = NextGcWatermarkLocked(used_);
+  }
+}
+
+size_t Heap::NextGcWatermarkLocked(size_t used) const {
+  size_t next = used + (used / 100) * kProactiveGcGrowthPercent;
+  if (next < kMinProactiveGcBytes) next = kMinProactiveGcBytes;
+  if (next > capacity_) next = capacity_;
+  return next;
 }
 
 void Heap::Pin(void* obj) {
@@ -589,6 +606,7 @@ void* Heap::Alloc(size_t size) {
   void* p = nullptr;
   GcTriggerFn trigger = nullptr;
   void* trigger_ctx = nullptr;
+  bool proactive = false;
   {
     runtime_lib::VmSharedMutexUniqueLock lock(mu_);
     p = AllocRawLocked(size);
@@ -596,8 +614,28 @@ void* Heap::Alloc(size_t size) {
     // 内；这里不再重复 O(#regions) 扫区（每次分配热路径少一次全 region 遍历）。
     trigger = gc_trigger_;
     trigger_ctx = gc_ctx_;
+    if (p != nullptr && trigger != nullptr && gc_watermark_ != 0 &&
+        used_ >= gc_watermark_ && g_gc_lock_owner != this) {
+      proactive = true;
+      // 先抬水位：即使本轮触发被合并进在跑的 GC（CollectGarbage 直接返回 0），
+      // 也不会在后续每次分配上反复触发。
+      gc_watermark_ = NextGcWatermarkLocked(used_);
+    }
   }
-  if (p != nullptr || trigger == nullptr) return p;
+  if (p != nullptr) {
+    if (proactive) {
+      // 刚分配出的块还没交给调用方，本轮清扫看不到它——先钉住再触发。
+      struct PinGuard {
+        Heap* h;
+        void* o;
+        ~PinGuard() { h->Unpin(o); }
+      } guard{this, p};
+      Pin(p);
+      trigger(trigger_ctx);  // 不持 mu_ 进入 GC；GC 自行取独占锁
+    }
+    return p;
+  }
+  if (trigger == nullptr) return p;
   // 即使空堆也装不下：不必触发 GC
   if (size > capacity_) return nullptr;
 

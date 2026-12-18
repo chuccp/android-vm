@@ -212,4 +212,15 @@ public abstract class Transition {
 
         void onTransitionResume(Transition transition);
     }
+
+    public class EpicenterCallback {
+
+
+        public EpicenterCallback() {
+        }
+
+        public android.graphics.Rect onGetEpicenter(android.transition.Transition a0) {
+            return null;
+        }
+    }
 }

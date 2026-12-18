@@ -236,6 +236,12 @@ void SetPendingActivityLaunch(const std::string& pkg, const std::string& cls, VM
 bool HasPendingActivityLaunch();
 bool TakePendingActivityLaunch(std::string* pkg, std::string* cls, ObjHeader** intent);
 void ClearPendingActivityLaunch();
+// Activity.finish 请求队列（AOSP AMS finish 调度等价面）：LifecycleDriver 在
+// 会话 tick 里暂停/停止/销毁当前 Activity 并恢复栈顶前一个。
+void SetPendingActivityFinish(VMState& state, VObject* activity);
+bool HasPendingActivityFinish();
+VObject* TakePendingActivityFinish();
+void ClearPendingActivityFinish();
 
 // 宿主桥接值面（Host.get 语义源）：宿主推入 telephony.* 等系统服务真值快照；
 // guest lib 类经 com.dexvm.runtime.Host.get(key) 读取（桥接优先）。

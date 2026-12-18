@@ -143,11 +143,21 @@ static bool HasViewCallback(VObject *view, const char *name,
 bool DispatchViewAttached(VMState &state, VObject *view, bool attached) {
   if (view == nullptr)
     return true;
+  // Keep the Java-side View.mAttachedToWindow flag in sync with the native
+  // traversal so isAttachedToWindow() and later dynamic addView() calls see
+  // the real attach state (AOSP dispatchAttachedToWindow semantics).
+  VField *attached_field = FindInstanceField(view->klass, "mAttachedToWindow");
+  if (attached_field != nullptr && attached) {
+    SetIField(view, attached_field->offset, 1);
+  }
   Value out{};
   if (!CallVirtual(state, view,
                    attached ? "onAttachedToWindow" : "onDetachedFromWindow", {},
                    "V", nullptr, 0, &out)) {
     state.ClearException();
+  }
+  if (attached_field != nullptr && !attached) {
+    SetIField(view, attached_field->offset, 0);
   }
   Value vis[1] = {};
   vis[0].i = attached ? 0 : 8; // VISIBLE / GONE（窗口不可见）

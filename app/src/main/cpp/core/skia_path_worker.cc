@@ -201,6 +201,13 @@ std::vector<uint8_t> HostSkiaPathRequestBytes(uint64_t id) {
     PutI32(&out, request.shader.filter_mode >= 0 ? 1 : 0);
     PutI32(&out, request.shader.filter_color);
     PutI32(&out, request.shader.filter_mode);
+    PutI32(&out, request.shader.bitmap_width);
+    PutI32(&out, request.shader.bitmap_height);
+    for (float value : request.shader.bitmap_matrix) PutF32(&out, value);
+    PutI32(&out, request.shader.tile_mode_x);
+    PutI32(&out, request.shader.tile_mode_y);
+    PutI32(&out, static_cast<int32_t>(request.shader.bitmap_pixels.size()));
+    for (int32_t pixel : request.shader.bitmap_pixels) PutI32(&out, pixel);
   }
   return out;
 }

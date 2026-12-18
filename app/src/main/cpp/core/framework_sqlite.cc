@@ -92,9 +92,8 @@ std::string ByteArrayArg(const Value& arg) {
   std::string out;
   if (arr->length <= 0) return out;
   out.resize(static_cast<size_t>(arr->length));
-  const uint8_t* data = arr->data();
-  for (int32_t i = 0; i < arr->length; ++i) {
-    out[static_cast<size_t>(i)] = static_cast<char>(data[static_cast<size_t>(i) * 8]);
+  if (arr->length > 0) {
+    std::memcpy(out.data(), arr->data(), static_cast<size_t>(arr->length));
   }
   return out;
 }
@@ -112,9 +111,8 @@ Value AllocByteArray(VMState& state, const std::string& bytes, bool* ok) {
     *ok = false;
     return Value{};
   }
-  uint8_t* data = arr->data();
-  for (size_t i = 0; i < bytes.size(); ++i) {
-    data[i * 8] = static_cast<uint8_t>(bytes[i]);
+  if (!bytes.empty()) {
+    std::memcpy(arr->data(), bytes.data(), bytes.size());
   }
   Value r{};
   r.ref = arr;

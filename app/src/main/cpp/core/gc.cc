@@ -21,6 +21,8 @@
 #include <pthread.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -29,6 +31,7 @@
 #include <vector>
 
 #include "core/class_linker.h"
+#include "guest_jni/jni_env.h"
 #include "core/execution_context.h"
 #include "core/interpreter.h"
 #include "core/vm_types.h"
@@ -291,11 +294,22 @@ void VisitAsRange(void* base, size_t bytes, void* arg) {
 // VM 级（§7.3）：标志挂在 VMState.gc_in_progress —— 多 Carrier 下「已有 GC
 // owner」必须让后来者立刻返回，不能各线程各看各的 thread_local。Safepoint/
 // epoch 与 owner 选举落地后（§9.4）由选举接管，本标志是其最小前身。
+std::mutex g_gc_done_mu;
+std::condition_variable g_gc_done_cv;
+
 struct GcInProgressGuard {
   std::atomic<bool>& flag;
   explicit GcInProgressGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
-  ~GcInProgressGuard() { flag.store(false); }
+  ~GcInProgressGuard() {
+    {
+      std::lock_guard<std::mutex> lk(g_gc_done_mu);
+      flag.store(false, std::memory_order_release);
+    }
+    g_gc_done_cv.notify_all();
+  }
 };
+
+void MarkJniStrongRoot(void* ctx, void* obj);
 
 void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
   auto* guest = static_cast<runtime::GuestVmState*>(ctx);
@@ -327,6 +341,11 @@ void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
       if (binding.intent != nullptr) mark(mark_ctx, binding.intent);
     }
   }
+  dexvm::jni::VisitJniStrongRoots(&MarkJniStrongRoot, mark_ctx);
+}
+
+void MarkJniStrongRoot(void* ctx, void* obj) {
+  MarkExternalRoot(ctx, obj);
 }
 
 }  // namespace
@@ -387,9 +406,28 @@ void RemoveExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
 size_t CollectGarbage(VMState& state) {
   mem::Heap* heap = state.heap;
   if (heap == nullptr || state.linker == nullptr) return 0;
-  // 已有 GC owner 在跑：并发请求不启动第二个 owner（§14.3），直接返回 0。
+  // 已有 GC owner 在跑：并发请求不启动第二个 owner（§14.3），等待本轮 GC
+  // 结束后返回 0，让分配失败重试链复用这轮 GC 的回收结果（ART
+  // AllocateInternalWithGc 的 WaitForGC 语义）。等待期间标记
+  // blocked_at_safepoint，避免 owner 的 STW 屏障反过来等本线程。
   bool expected = false;
-  if (!state.gc_in_progress.compare_exchange_strong(expected, true)) return 0;
+  if (!state.gc_in_progress.compare_exchange_strong(expected, true)) {
+    runtime::ExecutionContext* ec = runtime::CurrentExecutionContext();
+    bool prev_blocked = false;
+    if (ec != nullptr) {
+      prev_blocked = ec->blocked_at_safepoint.exchange(true, std::memory_order_acq_rel);
+    }
+    {
+      std::unique_lock<std::mutex> lk(g_gc_done_mu);
+      g_gc_done_cv.wait(lk, [&state] {
+        return !state.gc_in_progress.load(std::memory_order_acquire);
+      });
+    }
+    if (ec != nullptr) {
+      ec->blocked_at_safepoint.store(prev_blocked, std::memory_order_release);
+    }
+    return 0;
+  }
   GcInProgressGuard gc_guard(state.gc_in_progress);  // 早退路径也复位
   // 全局 STW 屏障（§9.4）：多 Carrier 下先让全部 P 到达同一 epoch 并选举 owner。
   bool (*begin_stw)() = nullptr;

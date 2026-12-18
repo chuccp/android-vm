@@ -69,4 +69,14 @@ public class ColorSpace {
     public String toString() {
         return "ColorSpace(" + named + ")";
     }
+
+    public enum Model {
+
+
+        RGB, XYZ, LAB, CMYK;
+
+        public int getComponentCount() {
+            return 0;
+        }
+    }
 }

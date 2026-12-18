@@ -226,9 +226,13 @@ class GuestThreadManager {
 
   bool Start(GuestThread* thread, uint64_t pc,
              const std::vector<uint64_t>& arguments, std::string* error);
+  // 步数上限只是失控保护，不是语义：真实 Android 的原生线程没有指令数上限，
+  // 5000 万步（约几十毫秒）会把加固库的正常计算线程直接杀掉（实测
+  // "nativevm: instruction step limit exceeded" 带走一个工作线程）。放宽到
+  // 实际不可达，保留机制作为兜底。
   GuestThreadResult Run(GuestThread* thread, uint64_t pc,
                         const std::vector<uint64_t>& arguments,
-                        uint64_t max_steps = 50000000);
+                        uint64_t max_steps = 1ull << 40);
   int Join(uint32_t tid, uint64_t* result, std::string* error);
   int Detach(uint32_t tid, std::string* error);
   uint64_t GetSpecific(GuestThread* thread, uint32_t key) const;

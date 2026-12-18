@@ -82,13 +82,19 @@ public final class Rating implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeInt(mRatingStyle);
+        dest.writeFloat(mRatingValue);
+        dest.writeInt(mRated ? 1 : 0);
     }
 
     public static final Parcelable.Creator<Rating> CREATOR =
             new Parcelable.Creator<Rating>() {
                 @Override
                 public Rating createFromParcel(Parcel source) {
-                    return new Rating(RATING_NONE, 0f, false);
+                    int style = source.readInt();
+                    float value = source.readFloat();
+                    boolean rated = source.readInt() != 0;
+                    return new Rating(style, value, rated);
                 }
 
                 @Override

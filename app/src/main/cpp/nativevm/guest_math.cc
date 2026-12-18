@@ -1,6 +1,7 @@
 #include "nativevm/guest_math.h"
 
 #include <cmath>
+#include <cstring>
 #include <iterator>
 
 namespace dexvm::nativevm {
@@ -68,6 +69,28 @@ constexpr BinaryDouble kBinaryDouble[] = {
     {"pow", ::pow},           {"remainder", ::remainder},
 };
 
+struct UnaryLongDouble {
+  const char* name;
+  long double (*function)(long double);
+};
+
+struct BinaryLongDouble {
+  const char* name;
+  long double (*function)(long double, long double);
+};
+
+constexpr UnaryLongDouble kUnaryLongDouble[] = {
+    {"sqrtl", ::sqrtl},   {"sinl", ::sinl},     {"cosl", ::cosl},
+    {"tanl", ::tanl},     {"asinf", nullptr},   {"logl", ::logl},
+    {"log10l", ::log10l}, {"expl", ::expl},     {"floorl", ::floorl},
+    {"ceill", ::ceill},   {"fabsl", ::fabsl},   {"truncl", ::truncl},
+    {"atanl", ::atanl},
+};
+
+constexpr BinaryLongDouble kBinaryLongDouble[] = {
+    {"powl", ::powl}, {"atan2l", ::atan2l}, {"fmodl", ::fmodl},
+};
+
 constexpr BinaryFloat kBinaryFloat[] = {
     {"atan2f", ::atan2f},       {"copysignf", ::copysignf},
     {"fdimf", ::fdimf},         {"fmaxf", ::fmaxf},
@@ -91,6 +114,12 @@ void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
   Visit(kUnaryFloat, std::size(kUnaryFloat), visitor);
   Visit(kBinaryDouble, std::size(kBinaryDouble), visitor);
   Visit(kBinaryFloat, std::size(kBinaryFloat), visitor);
+  for (const UnaryLongDouble& entry : kUnaryLongDouble) {
+    if (entry.function != nullptr) visitor(entry.name);
+  }
+  for (const BinaryLongDouble& entry : kBinaryLongDouble) {
+    visitor(entry.name);
+  }
   visitor("ilogbf");
   visitor("fma");
   visitor("fmaf");
@@ -135,6 +164,25 @@ bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
   for (const BinaryFloat& entry : kBinaryFloat) {
     if (name == entry.name) {
       cpu.SetFloatReturn(entry.function(cpu.ReadFloat(0), cpu.ReadFloat(1)));
+      return true;
+    }
+  }
+  for (const UnaryLongDouble& entry : kUnaryLongDouble) {
+    if (entry.function != nullptr && name == entry.name) {
+      long double value = 0;
+      std::memcpy(&value, cpu.context().vector[0], sizeof(value));
+      long double result = entry.function(value);
+      std::memcpy(cpu.context().vector[0], &result, sizeof(result));
+      return true;
+    }
+  }
+  for (const BinaryLongDouble& entry : kBinaryLongDouble) {
+    if (name == entry.name) {
+      long double left = 0, right = 0;
+      std::memcpy(&left, cpu.context().vector[0], sizeof(left));
+      std::memcpy(&right, cpu.context().vector[1], sizeof(right));
+      long double result = entry.function(left, right);
+      std::memcpy(cpu.context().vector[0], &result, sizeof(result));
       return true;
     }
   }

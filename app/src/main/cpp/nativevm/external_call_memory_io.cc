@@ -79,7 +79,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
     return finish(set_result(destination));
   }
-  if (name == "memmove") {
+  if (name == "memmove" || name == "__memmove_chk") {
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t source = cpu.ReadX(1);
     const uint64_t count = cpu.ReadX(2);
@@ -528,6 +528,33 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     guest_files_.erase(handle);
     return finish(set_result(static_cast<uint64_t>(status)));
   }
+  if (name == "feof") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_result(0));
+    if (file->virtual_file) {
+      return finish(set_result(file->offset >= file->bytes.size() ? 1 : 0));
+    }
+    if (file->stream != nullptr) {
+      return finish(set_result(std::feof(file->stream) != 0 ? 1 : 0));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "srand48" || name == "lrand48") {
+    static thread_local uint64_t state = 0x1234abcd330eULL;
+    if (name == "srand48") {
+      state = (static_cast<uint64_t>(cpu.ReadX(0)) << 16) | 0x330eULL;
+      return finish(set_result(0));
+    }
+    state = (state * 0x5deece66dULL + 0xbULL) & ((1ULL << 48) - 1);
+    return finish(set_result((state >> 17) & 0x7fffffffULL));
+  }
+  if (name == "__google_potentially_blocking_region_begin") {
+    return finish(set_result(0));
+  }
+  if (name == "__google_potentially_blocking_region_end") {
+    return finish(set_result(0));
+  }
   if (name == "ferror") {
     GuestFileState *file = guest_file(cpu.ReadX(0));
     if (file == nullptr)
@@ -811,6 +838,10 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       return finish(set_result(static_cast<uint64_t>(-1LL)));
     }
     return finish(set_result(byte));
+  }
+  if (name == "getchar") {
+    const int value = ::getchar();
+    return finish(set_result(static_cast<uint64_t>(value)));
   }
   if (name == "fputc" || name == "putc") {
     GuestFileState *file = guest_file(cpu.ReadX(1));

@@ -11,4 +11,64 @@ package android.app;
 public class Instrumentation {
     public Instrumentation() {
     }
+
+    public class ActivityMonitor {
+
+
+        public ActivityMonitor(android.content.IntentFilter a0, android.app.Instrumentation.ActivityResult a1, boolean a2) {
+        }
+
+        public ActivityMonitor(java.lang.String a0, android.app.Instrumentation.ActivityResult a1, boolean a2) {
+        }
+
+        public ActivityMonitor() {
+        }
+
+        public android.content.IntentFilter getFilter() {
+            return null;
+        }
+
+        public android.app.Instrumentation.ActivityResult getResult() {
+            return null;
+        }
+
+        public boolean isBlocking() {
+            return false;
+        }
+
+        public int getHits() {
+            return 0;
+        }
+
+        public android.app.Activity getLastActivity() {
+            return null;
+        }
+
+        public android.app.Activity waitForActivity() {
+            return null;
+        }
+
+        public android.app.Activity waitForActivityWithTimeout(long a0) {
+            return null;
+        }
+
+        public android.app.Instrumentation.ActivityResult onStartActivity(android.content.Intent a0) {
+            return null;
+        }
+    }
+
+    public final class ActivityResult {
+
+
+        public ActivityResult(int a0, android.content.Intent a1) {
+        }
+
+        public int getResultCode() {
+            return 0;
+        }
+
+        public android.content.Intent getResultData() {
+            return null;
+        }
+    }
 }

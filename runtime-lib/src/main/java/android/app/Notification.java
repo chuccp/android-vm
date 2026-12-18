@@ -107,7 +107,87 @@ public class Notification implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel out, int flags) {
+        out.writeString(icon);
+        out.writeInt(iconLevel);
+        out.writeInt(number);
+        out.writeValue(tickerText);
+        out.writeValue(contentTitle);
+        out.writeValue(contentText);
+        out.writeValue(contentInfo);
+        out.writeValue(subText);
+        out.writeValue(remoteInputHistory);
+        out.writeParcelable(contentIntent, flags);
+        out.writeParcelable(deleteIntent, flags);
+        out.writeParcelable(fullScreenIntent, flags);
+        out.writeLong(when);
+        out.writeLongArray(whenItems);
+        out.writeInt(usesChronometer ? 1 : 0);
+        out.writeInt(priority);
+        out.writeInt(colorized ? 1 : 0);
+        out.writeInt(color);
+        out.writeInt(visibility);
+        out.writeInt(flags);
+        out.writeBundle(extras);
+        out.writeInt(ledARGB);
+        out.writeInt(ledOnMS);
+        out.writeInt(ledOffMS);
+        out.writeInt(sound);
+        out.writeInt(defaults);
+        out.writeInt(audioStreamType);
+        out.writeInt(vibrateSet ? 1 : 0);
+        out.writeLongArray(vibrate);
+        out.writeInt(silent ? 1 : 0);
+        out.writeTypedArray(actions, flags);
+        out.writeString(channelId);
     }
+
+    public static final Parcelable.Creator<Notification> CREATOR =
+            new Parcelable.Creator<Notification>() {
+                @Override
+                public Notification createFromParcel(Parcel source) {
+                    Notification n = new Notification();
+                    ClassLoader loader = Notification.class.getClassLoader();
+                    n.icon = source.readString();
+                    n.iconLevel = source.readInt();
+                    n.number = source.readInt();
+                    n.tickerText = (CharSequence) source.readValue(loader);
+                    n.contentTitle = (CharSequence) source.readValue(loader);
+                    n.contentText = (CharSequence) source.readValue(loader);
+                    n.contentInfo = (CharSequence) source.readValue(loader);
+                    n.subText = (CharSequence) source.readValue(loader);
+                    n.remoteInputHistory =
+                            (CharSequence[]) source.readValue(loader);
+                    n.contentIntent = source.readParcelable(loader);
+                    n.deleteIntent = source.readParcelable(loader);
+                    n.fullScreenIntent = source.readParcelable(loader);
+                    n.when = source.readLong();
+                    n.whenItems = source.createLongArray();
+                    n.usesChronometer = source.readInt() != 0;
+                    n.priority = source.readInt();
+                    n.colorized = source.readInt() != 0;
+                    n.color = source.readInt();
+                    n.visibility = source.readInt();
+                    n.flags = source.readInt();
+                    n.extras = source.readBundle(loader);
+                    n.ledARGB = source.readInt();
+                    n.ledOnMS = source.readInt();
+                    n.ledOffMS = source.readInt();
+                    n.sound = source.readInt();
+                    n.defaults = source.readInt();
+                    n.audioStreamType = source.readInt();
+                    n.vibrateSet = source.readInt() != 0;
+                    n.vibrate = source.createLongArray();
+                    n.silent = source.readInt() != 0;
+                    n.actions = source.createTypedArray(Action.CREATOR);
+                    n.channelId = source.readString();
+                    return n;
+                }
+
+                @Override
+                public Notification[] newArray(int size) {
+                    return new Notification[size];
+                }
+            };
 
     /** 动作按钮（AOSP Notification.Action）。 */
     public static class Action implements Parcelable {
@@ -186,7 +266,42 @@ public class Notification implements Parcelable {
 
         @Override
         public void writeToParcel(Parcel out, int flags) {
+            out.writeInt(icon);
+            out.writeValue(title);
+            out.writeParcelable(actionIntent, flags);
+            out.writeBundle(extras);
+            // mIcon 类型 android.graphics.drawable.Icon 尚未实现 Parcelable，写 null 占位。
+            out.writeInt(0);
+            out.writeInt(mAllowGeneratedReplies ? 1 : 0);
+            out.writeInt(mShowsUserInterface ? 1 : 0);
+            out.writeInt(mSemanticAction);
+            out.writeTypedArray(mRemoteInputs, flags);
         }
+
+        public static final Parcelable.Creator<Action> CREATOR =
+                new Parcelable.Creator<Action>() {
+                    @Override
+                    public Action createFromParcel(Parcel source) {
+                        Action a = new Action();
+                        ClassLoader loader = Action.class.getClassLoader();
+                        a.icon = source.readInt();
+                        a.title = (CharSequence) source.readValue(loader);
+                        a.actionIntent = source.readParcelable(loader);
+                        a.extras = source.readBundle(loader);
+                        source.readInt(); // mIcon 占位
+                        a.mIcon = null;
+                        a.mAllowGeneratedReplies = source.readInt() != 0;
+                        a.mShowsUserInterface = source.readInt() != 0;
+                        a.mSemanticAction = source.readInt();
+                        a.mRemoteInputs = source.createTypedArray(RemoteInput.CREATOR);
+                        return a;
+                    }
+
+                    @Override
+                    public Action[] newArray(int size) {
+                        return new Action[size];
+                    }
+                };
 
         public static final class Builder {
             private int mIconResId;
@@ -287,7 +402,21 @@ public class Notification implements Parcelable {
 
         @Override
         public void writeToParcel(Parcel out, int flags) {
+            // BubbleMetadata 当前无状态字段，无需写出数据。
         }
+
+        public static final Parcelable.Creator<BubbleMetadata> CREATOR =
+                new Parcelable.Creator<BubbleMetadata>() {
+                    @Override
+                    public BubbleMetadata createFromParcel(Parcel source) {
+                        return new BubbleMetadata();
+                    }
+
+                    @Override
+                    public BubbleMetadata[] newArray(int size) {
+                        return new BubbleMetadata[size];
+                    }
+                };
 
         /** 气泡构建器（AOSP BubbleMetadata.Builder）。 */
         public static class Builder {
@@ -691,6 +820,50 @@ public class Notification implements Parcelable {
 
         public Notification getNotification() {
             return build();
+        }
+    }
+
+    public class DecoratedCustomViewStyle extends android.app.Notification.Style {
+
+
+        public DecoratedCustomViewStyle() {
+        }
+    }
+
+    public class DecoratedMediaCustomViewStyle extends android.app.Notification.MediaStyle {
+
+
+        public DecoratedMediaCustomViewStyle() {
+        }
+    }
+
+    public interface Extender {
+
+
+        default android.app.Notification.Builder extend(android.app.Notification.Builder a0) {
+            return null;
+        }
+    }
+
+    public class MediaStyle extends android.app.Notification.Style {
+
+
+        public MediaStyle() {
+        }
+
+        public MediaStyle(android.app.Notification.Builder a0) {
+        }
+
+        public android.app.Notification.MediaStyle setShowActionsInCompactView(int[] a0) {
+            return null;
+        }
+
+        public android.app.Notification.MediaStyle setMediaSession(android.media.session.MediaSession.Token a0) {
+            return null;
+        }
+
+        public android.app.Notification.MediaStyle setRemotePlaybackInfo(java.lang.CharSequence a0, int a1, android.app.PendingIntent a2) {
+            return null;
         }
     }
 }

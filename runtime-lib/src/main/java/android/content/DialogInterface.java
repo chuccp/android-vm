@@ -39,4 +39,8 @@ public interface DialogInterface {
     interface OnShowListener {
         void onShow(DialogInterface dialog);
     }
+
+    interface OnKeyListener {
+        boolean onKey(DialogInterface dialog, int keyCode, android.view.KeyEvent event);
+    }
 }

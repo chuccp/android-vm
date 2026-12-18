@@ -149,7 +149,7 @@ bool A64Cpu::ExecuteVectorPairwise(uint32_t instruction, uint64_t current_pc,
     }
     std::memcpy(output + lane * element_size, &result, element_size);
   }
-  std::memcpy(context_.vector[destination], output, vector_size);
+  std::memcpy(context_.vector[destination], output, 16);
   context_.pc += 4;
   return true;
 }
@@ -205,7 +205,7 @@ bool A64Cpu::ExecuteVectorComparison(uint32_t instruction,
     const uint64_t result = match ? lane_mask : 0;
     std::memcpy(output + offset, &result, element_size);
   }
-  std::memcpy(context_.vector[destination], output, vector_size);
+  std::memcpy(context_.vector[destination], output, 16);
   context_.pc += 4;
   return true;
 }
@@ -302,7 +302,7 @@ bool A64Cpu::ExecuteVectorIntegerUnary(uint32_t instruction,
       }
     }
   }
-  std::memcpy(context_.vector[destination], output, vector_size);
+  std::memcpy(context_.vector[destination], output, 16);
   context_.pc += 4;
   return true;
 }
@@ -339,7 +339,7 @@ bool A64Cpu::ExecuteVectorSaturatingNarrow(uint32_t instruction,
           ? (static_cast<__int128>(1) << (destination_bits - 1)) - 1
           : (static_cast<__int128>(1) << destination_bits) - 1;
   uint8_t output[16] = {};
-  std::memcpy(output, context_.vector[destination], 16);
+  if (upper_half) std::memcpy(output, context_.vector[destination], 8);
   bool saturated = false;
   for (size_t lane = 0; lane < lane_count; ++lane) {
     uint64_t raw = 0;
@@ -357,7 +357,7 @@ bool A64Cpu::ExecuteVectorSaturatingNarrow(uint32_t instruction,
                 destination_size);
   }
   if (saturated) context_.fpsr |= 1u << 27;
-  std::memcpy(context_.vector[destination], output, upper_half ? 16u : 8u);
+  std::memcpy(context_.vector[destination], output, 16);
   context_.pc += 4;
   return true;
 }
@@ -389,6 +389,10 @@ bool A64Cpu::ExecuteVectorSaturatingMultiplyHigh(
   const __int128 rounding =
       rounding_multiply_high ? static_cast<__int128>(1) << (bits - 1) : 0;
   bool saturated = false;
+  if (vector_size < 16) {
+    std::memset(context_.vector[destination] + vector_size, 0,
+                16 - vector_size);
+  }
   for (size_t offset = 0; offset < vector_size; offset += element_size) {
     uint64_t raw_left = 0;
     uint64_t raw_right = 0;
@@ -457,7 +461,7 @@ bool A64Cpu::ExecuteVectorShiftNarrow(uint32_t instruction,
   const __int128 rounding_value =
       rounding ? static_cast<__int128>(1) << (shift - 1) : 0;
   uint8_t output[16] = {};
-  std::memcpy(output, context_.vector[destination], 16);
+  if (upper_half) std::memcpy(output, context_.vector[destination], 8);
   bool saturated = false;
   for (size_t lane = 0; lane < lane_count; ++lane) {
     uint64_t raw = 0;
@@ -483,7 +487,7 @@ bool A64Cpu::ExecuteVectorShiftNarrow(uint32_t instruction,
                 destination_size);
   }
   if (saturated) context_.fpsr |= 1u << 27;
-  std::memcpy(context_.vector[destination], output, upper_half ? 16u : 8u);
+  std::memcpy(context_.vector[destination], output, 16);
   context_.pc += 4;
   return true;
 }

@@ -547,9 +547,18 @@ void InstallJniTrace(dexvm::jni::JNIEnvExt* env) {
 // 诊断位型（可归因）：siginfo_t 的 si_code/si_addr + ucontext PC/SP 记入报告
 // （"unknown signal" -> "SEGV_ACCERR @ 0x…" 形态）。jmp_buf 栈化：嵌套
 // CrashGuard（loadLibrary 钩子在 guest 执行护栏内）不再互相覆写 jmp_buf/清 armed。
-sigjmp_buf g_crash_guard_stack[4];
-volatile sig_atomic_t g_crash_depth = 0;  // 嵌套深度（栈顶 = depth-1）
-volatile sig_atomic_t g_crash_guard_armed = 0;
+// 护栏状态按线程隔离：siglongjmp 跨线程是未定义行为，且别的 guest 线程上的原生
+// 故障不能被本线程的护栏接管（否则会把故障记到不相干的 jmp_buf 上）。
+thread_local sigjmp_buf g_crash_guard_stack[4];
+thread_local volatile sig_atomic_t g_crash_depth = 0;  // 嵌套深度（栈顶 = depth-1）
+thread_local volatile sig_atomic_t g_crash_guard_armed = 0;
+// 第一个 CrashGuard 安装前的处理器（进程级）。未武装/跨线程故障必须转交它：
+// 直接回 SIG_DFL 会顶掉 nativevm 的 JIT 故障处理器，把 guest 原生故障（空指针
+// 调用等）升级成宿主进程崩溃。
+constexpr int kCrashGuardSigs[4] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
+struct sigaction g_crash_previous[4] = {};
+volatile sig_atomic_t g_crash_previous_valid = 0;
+std::mutex g_crash_previous_mutex;  // 仅构造期（普通上下文）加锁，处理器内不碰
 volatile sig_atomic_t g_crash_sig = 0;
 volatile sig_atomic_t g_crash_si_code = 0;
 volatile unsigned long long g_crash_fault_addr = 0;
@@ -561,8 +570,37 @@ volatile unsigned long long g_crash_fp = 0;
 volatile unsigned long long g_crash_stack[8] = {};
 volatile unsigned long long g_crash_fparea[2] = {};
 
+// nativevm 的 JIT 故障转交入口：故障落在 JIT 生成的代码里时必须先交回 nativevm，
+// 它才知道怎么还原成 guest 侧 fault 并正确回滚（active_jit_meta / FPCR）。
+extern "C" int DexVmTryHandleJitFault(int signal_number, siginfo_t* info,
+                                      void* raw_context);
+extern "C" void DexVmJitFaultTrace(const char* text);
+extern "C" int DexVmOwnsSignalHandler(int signal_number);
+
 extern "C" void ExamCrashHandler(int sig, siginfo_t* si, void* uc) {
+  DexVmJitFaultTrace("ExamCrashHandler\n");
+  // 护栏抢在 nativevm 之前接管会让 guest 的空指针调用升级成宿主进程崩溃。
+  if (DexVmTryHandleJitFault(sig, si, uc) != 0) return;
   if (!g_crash_guard_armed || g_crash_depth <= 0) {
+    // 本线程护栏未武装（含「故障来自其它 guest 线程」）：转交安装前的处理器。
+    // 这里回 SIG_DFL 会永久顶掉 nativevm 的 JIT 故障处理器，宿主进程直接死。
+    if (g_crash_previous_valid != 0) {
+      for (int index = 0; index < 4; ++index) {
+        if (kCrashGuardSigs[index] != sig) continue;
+        const struct sigaction& previous = g_crash_previous[index];
+        if ((previous.sa_flags & SA_SIGINFO) != 0 &&
+            previous.sa_sigaction != nullptr) {
+          previous.sa_sigaction(sig, si, uc);
+          return;
+        }
+        if (previous.sa_handler == SIG_IGN) return;
+        if (previous.sa_handler != SIG_DFL && previous.sa_handler != nullptr) {
+          previous.sa_handler(sig);
+          return;
+        }
+        break;
+      }
+    }
     ::signal(sig, SIG_DFL);
     ::raise(sig);
     return;
@@ -672,6 +710,7 @@ std::string HexAddr(unsigned long long v) {
 
 // 崩溃诊断串（siglongjmp 后调用）："SEGV_ACCERR @ 0x…（sig/si_code/pc/sp/fp 位型
 // + 栈顶摘要 + fp 形参溢出槽——被扫区间 base/bytes 归因）"
+extern "C" uint64_t DexVmDiagResolveJitGuestPc(uint64_t host_pc, uint32_t* out_insn);
 std::string CrashDetailString() {
   int sig = g_crash_sig;
   int code = g_crash_si_code;
@@ -692,6 +731,13 @@ std::string CrashDetailString() {
         g_crash_pc - reinterpret_cast<unsigned long long>(info.dli_fbase);
     s += "+" + HexAddr(off);
   }
+  {
+    uint32_t jit_insn = 0;
+    uint64_t jit_pc = DexVmDiagResolveJitGuestPc(g_crash_pc, &jit_insn);
+    if (jit_pc != 0) {
+      s += " jit_guest_pc=" + HexAddr(jit_pc) + " jit_insn=" + HexAddr(jit_insn);
+    }
+  }
   s += " stack:";
   for (unsigned long long w : g_crash_stack) s += " " + HexAddr(w);
   s += ")";
@@ -710,25 +756,71 @@ class CrashGuard {
     g_crash_sp = 0;
     // 信号备用栈（SA_ONSTACK）：guest 递归栈溢出也可捕获（无备用栈时溢出
     // 信号在已溢出的栈上投递 -> 处理器二次故障 -> sigchain 回落 SIG_DFL）。
-    static char altstack[256 * 1024];
+    // 必须线程私有：进程级 static 缓冲被多个线程同时登记成各自的备用栈，
+    // 并发故障时两个处理器会踩同一段内存。
+    static thread_local char altstack[64 * 1024];
     stack_t ss{};
     ss.ss_sp = altstack;
     ss.ss_size = sizeof(altstack);
     ss.ss_flags = 0;
     ::sigaltstack(&ss, nullptr);
+    {
+      // 只捕获一次：并发构造时若各自捕获，后构造者会把「已安装的
+      // ExamCrashHandler」当成 previous，转交时就自我递归。
+      std::lock_guard<std::mutex> lock(g_crash_previous_mutex);
+      if (g_crash_previous_valid == 0) {
+        for (int index = 0; index < 4; ++index) {
+          ::sigaction(kCrashGuardSigs[index], nullptr, &g_crash_previous[index]);
+        }
+        g_crash_previous_valid = 1;
+      }
+    }
     struct sigaction sa{};
     sa.sa_sigaction = ExamCrashHandler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
-    for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) {
-      ::sigaction(s, &sa, &old_[count_++]);
+    for (int s : kCrashGuardSigs) {
+      if (DexVmOwnsSignalHandler(s) != 0) {
+        // nativevm 的 JIT 故障处理器在位：护栏不能覆盖它。nativevm 自己会把 JIT 故障
+        // 还原成 guest fault 并给出错误，护栏「不丢报告」的目的已由它满足。
+        __android_log_print(ANDROID_LOG_INFO, "DexVmSigGuard",
+                            "skip install sig=%d (owned by nativevm JIT handler)",
+                            s);
+        continue;
+      }
+      ::sigaction(s, &sa, &old_[count_]);
+      // 记下「装完之后实际生效的处理器」：sigchain 会把特殊信号的处理器收进自己的
+      // 链并把 sigchain_handler 装在最前，回读到的通常不是本护栏的函数。
+      struct sigaction current = {};
+      ::sigaction(s, nullptr, &current);
+      installed_[count_] = current;
+      installed_signals_[count_] = s;
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSigGuard",
+                          "install sig=%d prev=%p prev_flags=0x%x effective=%p", s,
+                          reinterpret_cast<void*>(old_[count_].sa_sigaction),
+                          old_[count_].sa_flags,
+                          reinterpret_cast<void*>(installed_[count_].sa_sigaction));
+      ++count_;
     }
   }
   ~CrashGuard() {
     // 仅最外层析构清 armed（嵌套：内层 loadLibrary 护栏析构不得缴掉外层）
     if (g_crash_depth == 0) g_crash_guard_armed = 0;
     for (int i = 0; i < count_; i++) {
-      ::sigaction(kSigs[i], &old_[i], nullptr);
+      const int signal_number = installed_signals_[i];
+      // 只在「当前处理器仍是我们装完时的那个」时恢复。护栏存活期间别人可能已经改过
+      // 这个信号，盲目写回 old_ 会把它抹掉。
+      struct sigaction current = {};
+      if (::sigaction(signal_number, nullptr, &current) != 0) continue;
+      if (current.sa_sigaction != installed_[i].sa_sigaction) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmSigGuard",
+                            "skip restore sig=%d current=%p installed=%p",
+                            signal_number,
+                            reinterpret_cast<void*>(current.sa_sigaction),
+                            reinterpret_cast<void*>(installed_[i].sa_sigaction));
+        continue;
+      }
+      ::sigaction(signal_number, &old_[i], nullptr);
     }
   }
   // true = 正常返回；false = 捕获崩溃（位型诊断记入 error：SEGV_ACCERR @ 0x…）
@@ -755,6 +847,10 @@ class CrashGuard {
  private:
   static constexpr int kSigs[4] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
   struct sigaction old_[4] = {};
+  // 装完之后实际生效的处理器（sigchain 可能把真实 handler 换成了自己的）。
+  struct sigaction installed_[4] = {};
+  // 真正装过的信号（nativevm 已持有的会被跳过，索引不能直接用 kSigs）。
+  int installed_signals_[4] = {};
   int count_ = 0;
 };
 
@@ -1886,7 +1982,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   // android.content.pm.ApplicationInfo（String 身份/路径面，docs 29.2①；
   // targetSdkVersion = manifest 真实 targetSdk 投影；metaData = <meta-data> 投影槽；
   // flags = manifest 投影位（AOSP ApplicationInfo.FLAG_* 同值））
-  VClass* ai = make("Landroid/content/pm/ApplicationInfo;", object, 160);
+  VClass* ai = make("Landroid/content/pm/ApplicationInfo;", object, 256);
   if (ai != nullptr) {
     AddField(ai, "packageName", "Ljava/lang/String;", 0);
     AddField(ai, "sourceDir", "Ljava/lang/String;", 8);
@@ -1910,6 +2006,20 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     AddField(ai, "deviceProtectedDataDir", "Ljava/lang/String;", 136);
     AddField(ai, "nonLocalizedLabel", "Ljava/lang/CharSequence;", 144);
     AddField(ai, "nonLocalizedDescription", "Ljava/lang/CharSequence;", 152);
+    // AOSP PackageItemInfo/ApplicationInfo 标准字段面补齐（既有偏移保持不变，
+    // 追加在尾部；新增字段不再挤占 0..152 已有槽位）。
+    AddField(ai, "name", "Ljava/lang/String;", 160);
+    AddField(ai, "icon", "I", 168);
+    AddField(ai, "logo", "I", 176);
+    AddField(ai, "banner", "I", 184);
+    AddField(ai, "theme", "I", 192);
+    AddField(ai, "descriptionRes", "I", 200);
+    AddField(ai, "className", "Ljava/lang/String;", 208);
+    AddField(ai, "taskAffinity", "Ljava/lang/String;", 216);
+    AddField(ai, "permission", "Ljava/lang/String;", 224);
+    AddField(ai, "backupAgentName", "Ljava/lang/String;", 232);
+    AddField(ai, "manageSpaceActivityName", "Ljava/lang/String;", 240);
+    AddField(ai, "appComponentFactory", "Ljava/lang/String;", 248);
     AddIntrinsic(ai, "loadLabel", {"Landroid/content/pm/PackageManager;"},
                  "Ljava/lang/CharSequence;", kPublic, I_LoadLabel);
     AddIntrinsic(ai, "loadIcon", {"Landroid/content/pm/PackageManager;"},
@@ -2262,9 +2372,10 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         f.access_flags = kPublic | kStatic;
         f.offset = 0;
         f.is_static = true;
+        size_t slot = si_cls->static_fields.size();
         si_cls->static_fields.push_back(std::move(f));
-        si_cls->static_storage.assign(1, Value{});
-        si_cls->static_storage[0].ref = reinterpret_cast<ObjHeader*>(pinned);
+        if (si_cls->static_storage.size() <= slot) si_cls->static_storage.resize(slot + 1);
+        si_cls->static_storage[slot].ref = reinterpret_cast<ObjHeader*>(pinned);
       }
     }
     // getServiceInfo(ComponentName,int)：mClass 查询（dot 名）；无主抛
@@ -2329,34 +2440,48 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         if (n.find('.') == std::string::npos) return pkg + "." + n;
         return n;
       };
+      auto act_field_off = [](VClass* k, const char* name) -> int {
+        for (VClass* c = k; c != nullptr; c = c->super_class) {
+          for (const auto& f : c->instance_fields) {
+            if (f.name == name) return static_cast<int>(f.offset);
+          }
+        }
+        return -1;
+      };
       for (const auto& ae : mi.activities) {
         CV* info = linker->AllocObject(acls);
         if (info == nullptr) continue;
         std::memset(info->field_data(), 0, acls->object_size - sizeof(dexvm::runtime::ObjHeader));
+        auto set_ref = [&](const char* field, ObjHeader* obj) {
+          const int off = act_field_off(acls, field);
+          if (off >= 0 && obj != nullptr) SetRef(info, off, obj);
+        };
+        auto set_int = [&](const char* field, int32_t v) {
+          const int off = act_field_off(acls, field);
+          if (off >= 0) {
+            uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(v));
+            std::memcpy(info->field_data() + off, &slot, sizeof(slot));
+          }
+        };
         std::string full = expand_name(package_name, ae.name);
-        SetRef(info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, full)));
-        SetRef(info, 8, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
+        set_ref("name", reinterpret_cast<ObjHeader*>(AllocStr(linker, full)));
+        set_ref("packageName", reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
         if (!ae.meta_data.empty()) {
           VObject* meta = dexvm::framework::AssembleMetaBundle(state, ae.meta_data);
-          SetRef(info, 56, reinterpret_cast<ObjHeader*>(meta));  // PackageItemInfo.metaData
+          set_ref("metaData", reinterpret_cast<ObjHeader*>(meta));
         }
         std::string proc =
             ae.process_name.empty() ? package_name
             : (ae.process_name[0] == ':' ? package_name + ae.process_name : ae.process_name);
-        SetRef(info, 16, reinterpret_cast<ObjHeader*>(AllocStr(linker, proc)));
-        uint64_t exp = ae.exported ? 1 : 0;
-        std::memcpy(info->field_data() + 64, &exp, sizeof(exp));
-        uint64_t en = ae.enabled ? 1 : 0;
-        std::memcpy(info->field_data() + 72, &en, sizeof(en));
-        uint64_t th = static_cast<uint64_t>(static_cast<uint32_t>(ae.theme));
-        std::memcpy(info->field_data() + 80, &th, sizeof(th));
-        uint64_t lm = static_cast<uint64_t>(static_cast<uint32_t>(ae.launch_mode));
-        std::memcpy(info->field_data() + 88, &lm, sizeof(lm));
-        uint64_t cc = static_cast<uint64_t>(static_cast<uint32_t>(ae.config_changes));
-        std::memcpy(info->field_data() + 92, &cc, sizeof(cc));
+        set_ref("processName", reinterpret_cast<ObjHeader*>(AllocStr(linker, proc)));
+        set_int("exported", ae.exported ? 1 : 0);
+        set_int("enabled", ae.enabled ? 1 : 0);
+        set_int("theme", ae.theme);
+        set_int("launchMode", ae.launch_mode);
+        set_int("configChanges", ae.config_changes);
         // parentActivityName（NavUtils.getParentActivityName 消费面；缺省 null）
         if (!ae.parent_name.empty()) {
-          SetRef(info, 96, reinterpret_cast<ObjHeader*>(
+          set_ref("parentActivityName", reinterpret_cast<ObjHeader*>(
                                AllocStr(linker, expand_name(package_name, ae.parent_name))));
         }
         activity_registry[full] = info;
@@ -2382,9 +2507,10 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
           f.access_flags = kPublic | kStatic;
           f.offset = 0;
           f.is_static = true;
+          size_t slot = acls->static_fields.size();
           acls->static_fields.push_back(std::move(f));
-          acls->static_storage.assign(1, Value{});
-          acls->static_storage[0].ref = reinterpret_cast<ObjHeader*>(pinned);
+          if (acls->static_storage.size() <= slot) acls->static_storage.resize(slot + 1);
+          acls->static_storage[slot].ref = reinterpret_cast<ObjHeader*>(pinned);
         }
       }
       added->push_back("value ActivityInfo registry (" +
@@ -2504,7 +2630,18 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   // ActivityInfo.applicationInfo（ComponentInfo@48）= 同源单例（AOSP
   // ComponentInfo.applicationInfo 恒非空；getActivityInfo 消费方直接取用）
   for (auto& kv : s_activity_registry) {
-    SetRef(kv.second, 48, reinterpret_cast<ObjHeader*>(ctx->application_info));
+    VClass* k = kv.second->klass;
+    for (VClass* c = k; c != nullptr; c = c->super_class) {
+      bool done = false;
+      for (const auto& f : c->instance_fields) {
+        if (f.name == "applicationInfo") {
+          SetRef(kv.second, f.offset, reinterpret_cast<ObjHeader*>(ctx->application_info));
+          done = true;
+          break;
+        }
+      }
+      if (done) break;
+    }
   }
   added->push_back("value Context.{getPackageManager,getApplicationInfo}() = system singletons");
   {
@@ -2571,6 +2708,43 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
                      ", largeHeap=" + std::to_string(mi.large_heap ? 1 : 0) + ")");
   }
   {
+    // ApplicationInfo.labelRes / nonLocalizedLabel = manifest <application
+    // android:label> 投影（AOSP PackageItemInfo 语义）。应用身份面必须如实
+    // 投影资源 id：调用方按 labelRes 调 Resources.getString(labelRes) 取标签，
+    // 缺投影时读到 0 会触发 Resources$NotFoundException 中断初始化链。
+    uint64_t lres = static_cast<uint64_t>(static_cast<uint32_t>(mi.application_label_res));
+    std::memcpy(ctx->application_info->field_data() + 80, &lres, sizeof(lres));
+    if (!mi.application_label.empty()) {
+      SetRef(ctx->application_info, 144,
+             reinterpret_cast<ObjHeader*>(AllocStr(linker, mi.application_label)));
+    }
+    char lbuf[32];
+    std::snprintf(lbuf, sizeof(lbuf), "0x%08x", mi.application_label_res);
+    added->push_back(std::string("value ApplicationInfo.labelRes = ") + lbuf);
+    if (!mi.application_description.empty()) {
+      SetRef(ctx->application_info, 152,
+             reinterpret_cast<ObjHeader*>(AllocStr(linker, mi.application_description)));
+    }
+    // icon/logo/banner/theme/descriptionRes 等 manifest 引用投影。
+    auto putInt = [&](uint32_t off, int32_t v) {
+      uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(v));
+      std::memcpy(ctx->application_info->field_data() + off, &slot, sizeof(slot));
+    };
+    putInt(168, mi.application_icon);
+    putInt(176, mi.application_logo);
+    putInt(184, mi.application_banner);
+    putInt(192, mi.application_theme);
+    putInt(200, mi.application_description_res);
+    // PackageItemInfo.name / ApplicationInfo.className = <application android:name>。
+    if (!mi.application_class.empty()) {
+      std::string app_cls = mi.application_class;
+      if (app_cls[0] == '.') app_cls = package_name + app_cls;
+      ObjHeader* app_cls_ref = reinterpret_cast<ObjHeader*>(AllocStr(linker, app_cls));
+      SetRef(ctx->application_info, 160, app_cls_ref);
+      SetRef(ctx->application_info, 208, app_cls_ref);
+    }
+  }
+  {
     // metaData 真值 = <meta-data> AXML 投影（AOSP parseMetaData 同型：typed
     // value 分型入 Bundle）；无 <meta-data> = null（AOSP 同口径）
     VObject* bundle = dexvm::framework::AssembleMetaBundle(state, mi.application_meta_data);
@@ -2586,9 +2760,17 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   }
   SetRef(ctx->package_info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
   SetRef(ctx->package_info, 8, reinterpret_cast<ObjHeader*>(ctx->application_info));
-  SetRef(ctx->application_info, 120,
-         reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
-  *reinterpret_cast<uint64_t*>(ctx->application_info->field_data() + 128) = 1;
+  {
+    // processName: manifest android:process 优先；相对进程名以 ':' 开头补包名前缀，
+    // 否则默认主进程名 = packageName（AOSP LoadedApk 语义）。
+    std::string process = mi.application_process_name;
+    if (process.empty()) process = package_name;
+    else if (process[0] == ':') process = package_name + process;
+    SetRef(ctx->application_info, 120,
+           reinterpret_cast<ObjHeader*>(AllocStr(linker, process)));
+    *reinterpret_cast<uint64_t*>(ctx->application_info->field_data() + 128) =
+        mi.application_enabled ? 1 : 0;
+  }
   SetRef(ctx->application_info, 136,
          reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_de_dir)));
   {
@@ -2646,8 +2828,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
                               : nullptr;
       if (sig_obj != nullptr && cert_arr != nullptr) {
         for (size_t i = 0; i < cert.size(); i++) {
-          uint64_t slot = cert[i];
-          std::memcpy(cert_arr->data() + i * 8, &slot, 8);
+          cert_arr->store_raw(static_cast<int32_t>(i), cert[i]);
         }
         SetRef(sig_obj, 0, reinterpret_cast<ObjHeader*>(cert_arr));
         VClass* sarr_cls = linker->FindArrayClass(sig_cls);
@@ -2855,6 +3036,15 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
       if (content != nullptr) {
         // Dialog 窗口根以会话内容根为逻辑屏幕（宽高为 guest 逻辑窗口）。
         dexvm::runtime::SetDialogHostView(content, run->width, run->height);
+        // 首帧 present 后、会话接管前可能已有异步 UI 更新（adapter 数据到达、
+        // post 任务 addView 等）；宿主手里还是旧首帧全量，若 last_snap 直接取
+        // 新树，后续 diff 会恒为空、更新永远出不了画。会话起始统一重置桥协议并
+        // 重新全量导出当前树，保证宿主基线与 last_snap 同源。
+        dexvm::bridge::ResetUiBridgeProtocol();
+        dexvm::bridge::ViewSnapshot session_snap =
+            dexvm::bridge::BuildSnapshotFromGuest(s, content);
+        bool session_snap_exported = dexvm::bridge::ExportViewTreeFromSnapshot(
+            &s, content, run->width, run->height, run->ui, session_snap);
         {
           std::lock_guard<std::mutex> lk(g_session_state.mu);
           g_session_state.active = true;
@@ -2892,18 +3082,31 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           g_session_state.key_events.clear();
           g_session_state.generic_motion_events.clear();
           g_session_state.frames.clear();
-          // 首帧全量 envelope 入队（宿主从 full 基线开始物化）
-          g_session_state.frames.push_back(run->ui->last_view_tree());
-          if (auto process = dexvm::session::CurrentAppProcess()) {
-            std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
-            process->last_view_tree = run->ui->last_view_tree();
+          // 全量 envelope 入队（宿主从 full 基线开始物化）；优先用刚导出的
+          // 当前树快照，导出失败则退回首帧全量。
+          std::vector<uint8_t> session_full = session_snap_exported
+              ? run->ui->last_view_tree()
+              : run->ui->last_view_tree();
+          if (session_snap_exported && !session_full.empty()) {
+            g_session_state.frames.push_back(session_full);
+            if (auto process = dexvm::session::CurrentAppProcess()) {
+              std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
+              process->last_view_tree = session_full;
+            }
+          } else {
+            g_session_state.frames.push_back(run->ui->last_view_tree());
+            if (auto process = dexvm::session::CurrentAppProcess()) {
+              std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
+              process->last_view_tree = run->ui->last_view_tree();
+            }
           }
         }
         ProgressAppend("session: live (first frame ready)");
         int64_t session_ticks = 0;
-        int64_t session_presented = 0;
-        dexvm::bridge::ViewSnapshot last_snap =
-            dexvm::bridge::BuildSnapshotFromGuest(s, content);
+        int64_t session_presented = session_snap_exported ? 1 : 0;
+        dexvm::bridge::ViewSnapshot last_snap = session_snap_exported
+            ? std::move(session_snap)
+            : dexvm::bridge::BuildSnapshotFromGuest(s, content);
         auto previous_tick = std::chrono::steady_clock::now();
         auto last_idle_probe = previous_tick - std::chrono::milliseconds(1000);
         auto fast_frames_until = previous_tick;
@@ -3260,7 +3463,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               !pump_err.empty()) {
             ProgressAppend("session pump error: " + pump_err);
           }
-          if (dexvm::runtime::HasPendingActivityLaunch()) {
+          if (dexvm::runtime::HasPendingActivityLaunch() ||
+              dexvm::runtime::HasPendingActivityFinish()) {
             ProgressAppend("session activity resume: starting");
             dexvm::bridge::ResetUiBridgeProtocol();
             dexvm::runtime::SetGuestMethodProfile(true);
@@ -3269,7 +3473,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             if (!resumed) {
               ProgressAppend("session activity resume failed: " + run->driver->error());
             } else {
-              activity = run->activity_slot != nullptr ? *run->activity_slot : nullptr;
+              activity = run->driver->activity();
               content = SessionFieldRef(activity, "mContentView");
               if (content != nullptr) {
                 dexvm::runtime::SetDialogHostView(content, run->width, run->height);
@@ -3290,6 +3494,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           auto pump_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - pump_t0)
                              .count();
+          if (session_ticks == 80 && content != nullptr) {
+            dexvm::framework::DumpGuestViewTreeForDiag(content, "tick80", 2500);
+          }
           if (session_ticks % 40 == 0) {
             ProgressAppend("session tick " + std::to_string(session_ticks) + " pump=" +
                            std::to_string(pump_ms) + "ms msgs=" + std::to_string(pumped) +
@@ -3419,6 +3626,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                     : std::move(probe);
             dexvm::bridge::ViewPatch patch =
                 dexvm::bridge::DiffSnapshots(last_snap, snap);
+            if (session_ticks == 79 || session_ticks == 80 || session_ticks == 81) {
+              __android_log_print(ANDROID_LOG_INFO, "DexVmRender",
+                  "diag tick=%lld dirty=%d probe_due=%d changed=%d defer=%d ops=%zu snap=%zu last=%zu",
+                  (long long)session_ticks, (int)layout_dirty, (int)probe_due,
+                  (int)tree_changed, (int)defer_traversal, patch.ops.size(),
+                  snap.nodes().size(), last_snap.nodes().size());
+            }
             if (!patch.ops.empty()) {
               // 只要树还在变就续期：抽屉滑动的真实时长由 guest 动画决定
               // （实测 >300ms），固定窗口会让后半段退回 1s 空闲探测 ——
@@ -3428,8 +3642,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 const auto extend = tick_now + std::chrono::milliseconds(300);
                 fast_poll_until = extend < poll_deadline ? extend : poll_deadline;
               }
-              if (dexvm::bridge::ExportViewTreeFromSnapshot(
-                      &s, content, run->width, run->height, run->ui, snap)) {
+              bool exported = dexvm::bridge::ExportViewTreeFromSnapshot(
+                      &s, content, run->width, run->height, run->ui, snap);
+              if (session_ticks == 79 || session_ticks == 80 || session_ticks == 81) {
+                __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "diag tick=%lld export=%d",
+                    (long long)session_ticks, (int)exported);
+              }
+              if (exported) {
                 last_snap = std::move(snap);
                 bool overflow = false;
                 {
@@ -3613,8 +3832,14 @@ bool ExtractNativeDependencies(ExamDeviceContext* ctx, const std::string& path,
   }
   static const std::set<std::string> kPlatformLibraries = {
       "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
-      "libjnigraphics.so", "libEGL.so", "libGLESv2.so", "libGLESv3.so",
-      "libz.so", "libstdc++.so", "libnativehelper.so", "ld-android.so",
+      "libjnigraphics.so", "libEGL.so", "libGLESv1_CM.so", "libGLESv2.so",
+      "libGLESv3.so", "libz.so", "libstdc++.so", "libnativehelper.so",
+      "ld-android.so", "libOpenSLES.so", "libOpenMAXAL.so", "libaaudio.so",
+      "libamidi.so", "libcamera2ndk.so", "libmediandk.so",
+      "libnativewindow.so", "libneuralnetworks.so", "libRS.so",
+      "libsync.so", "libvulkan.so", "libbinder_ndk.so", "libicu.so",
+      "libicui18n.so", "libicuuc.so", "libwebviewchromium_plat_support.so",
+      "libclang_rt.hwasan-aarch64-android.so",
   };
   for (const std::string& dependency : dependencies) {
     if (kPlatformLibraries.find(dependency) != kPlatformLibraries.end()) {

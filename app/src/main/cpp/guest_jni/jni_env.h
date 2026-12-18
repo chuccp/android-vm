@@ -519,15 +519,15 @@ namespace dexvm::jni {
 
 struct JavaVMExt;
 
-// GetPrimitiveArrayCritical pin（docs 15.9 恒 pin）：VM 数组为 8 字节元素槽，
-// 恒返回按元素宽度打包的 pin 视图（is_copy=JNI_FALSE），Release 时同步修改
-//（mode 语义同 Release<Type>ArrayElements）。
+// GetPrimitiveArrayCritical pin（docs 15.9 恒 pin）：数组按原生宽度紧凑
+// 排布，直接返回 arr->data()（is_copy=JNI_FALSE），无需复制/同步。
 struct CriticalPin {
   runtime::VArray* array = nullptr;
   void* packed = nullptr;
   size_t length = 0;
   char primitive = 0;  // 'Z','B','C','S','I','J','F','D'
   uint32_t refs = 0;
+  bool direct = false;  // 紧凑数组布局下直接 pin arr->data()
 };
 
 struct JNIEnvExt : _JNIEnv {
@@ -560,6 +560,8 @@ struct JavaVMExt : _JavaVM {
 
 // 初始化（填充函数表指针）
 void InitJavaVMExt(JavaVMExt* vm);
+// GC 根：JNI local/global 句柄表与 critical pin 数组（ART 语义：JNI 引用是 GC 根）。
+void VisitJniStrongRoots(void (*visit)(void* ctx, void* obj), void* ctx);
 void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, dexvm::runtime::VMState* state);
 // 当前 OS 线程的 JNIEnvExt（仅已挂接线程返回非空；native 线程 GetEnv 用）。
 JNIEnvExt* CurrentThreadJNIEnv();

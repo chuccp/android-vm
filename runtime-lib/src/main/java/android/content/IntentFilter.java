@@ -7,6 +7,8 @@ import java.util.List;
 public class IntentFilter {
     private final List<String> actions = new ArrayList<>();
     private final List<String> categories = new ArrayList<>();
+    private final List<String> dataSchemes = new ArrayList<>();
+    private final List<String> dataTypes = new ArrayList<>();
     private int priority;
 
     public IntentFilter() {
@@ -30,6 +32,35 @@ public class IntentFilter {
 
     public final void addCategory(String category) {
         if (category != null && !categories.contains(category)) categories.add(category);
+    }
+
+    public final void addDataScheme(String scheme) {
+        if (scheme != null && !dataSchemes.contains(scheme)) dataSchemes.add(scheme);
+    }
+
+    public final void addDataSchemeSpecificPart(String ssp, int type) {
+    }
+
+    public final void addDataAuthority(String host, String port) {
+    }
+
+    public final void addDataType(String type) {
+        if (type != null && !dataTypes.contains(type)) dataTypes.add(type);
+    }
+
+    public final void addDataPath(String path, int type) {
+    }
+
+    public final int countDataSchemes() {
+        return dataSchemes.size();
+    }
+
+    public final String getDataScheme(int index) {
+        return dataSchemes.get(index);
+    }
+
+    public final boolean hasDataScheme(String scheme) {
+        return scheme != null && dataSchemes.contains(scheme);
     }
 
     public final int countActions() {

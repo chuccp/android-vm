@@ -2,10 +2,14 @@ package android.widget;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Matrix;
+import android.graphics.RectF;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.View;
+import android.view.View.MeasureSpec;
 
 /**
  * Guest 侧 android.widget.ImageView（lib owner）。
@@ -32,6 +36,142 @@ public class ImageView extends View {
     private int mImageAlpha = 255;
     private ScaleType mScaleType = ScaleType.FIT_CENTER;
     private int mImageTintColor;
+    private int mMaxWidth = Integer.MAX_VALUE;
+    private int mMaxHeight = Integer.MAX_VALUE;
+    private Matrix mDrawMatrix;
+    private boolean mCropToPadding;
+
+    /**
+     * AOSP ImageView 测量口径：按 drawable 固有尺寸 + padding 得出期望尺寸，
+     * EXACTLY 取规格，AT_MOST 取 min(期望, 上限)，UNSPECIFIED 取期望。
+     * 缺省 View.onMeasure 在 AT_MOST 下直接取满 specSize，会让 match_parent/wrap_content
+     * 图片撑满父容器剩余空间（wrap_content 容器随之上限膨胀），是通用布局语义缺口。
+     */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int desiredWidth = 0;
+        int desiredHeight = 0;
+        Drawable drawable = getDrawable();
+        if (drawable != null) {
+            desiredWidth = drawable.getIntrinsicWidth();
+            desiredHeight = drawable.getIntrinsicHeight();
+        }
+        if (desiredWidth < 0) desiredWidth = 0;
+        if (desiredHeight < 0) desiredHeight = 0;
+        desiredWidth += getPaddingLeft() + getPaddingRight();
+        desiredHeight += getPaddingTop() + getPaddingBottom();
+        int width = resolveAdjustedSize(desiredWidth, mMaxWidth, widthMeasureSpec);
+        int height = resolveAdjustedSize(desiredHeight, mMaxHeight, heightMeasureSpec);
+        setMeasuredDimension(width, height);
+    }
+
+    private int resolveAdjustedSize(int desiredSize, int maxSize, int measureSpec) {
+        int result = desiredSize;
+        int specMode = MeasureSpec.getMode(measureSpec);
+        int specSize = MeasureSpec.getSize(measureSpec);
+        switch (specMode) {
+            case MeasureSpec.UNSPECIFIED:
+                result = desiredSize;
+                break;
+            case MeasureSpec.AT_MOST:
+                result = Math.min(Math.min(desiredSize, specSize), maxSize);
+                break;
+            case MeasureSpec.EXACTLY:
+                result = specSize;
+                break;
+        }
+        return result;
+    }
+
+    /**
+     * AOSP ImageView.onDraw：按 ScaleType 计算 drawable 绘制边界/矩阵并绘制。
+     * Fresco DraweeView 等继承 ImageView 的控件通过 setImageDrawable 注入顶层
+     * drawable，绘制统一走这里。
+     */
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        Drawable d = mDrawable;
+        if (d == null) return;
+        configureBounds(d);
+        int saveCount = canvas.save();
+        if (mCropToPadding) {
+            canvas.clipRect(0, 0, getWidth(), getHeight());
+        }
+        canvas.translate(getPaddingLeft(), getPaddingTop());
+        if (mDrawMatrix != null) canvas.concat(mDrawMatrix);
+        d.draw(canvas);
+        canvas.restoreToCount(saveCount);
+    }
+
+    private void configureBounds(Drawable d) {
+        int dw = d.getIntrinsicWidth();
+        int dh = d.getIntrinsicHeight();
+        int vw = getWidth() - getPaddingLeft() - getPaddingRight();
+        int vh = getHeight() - getPaddingTop() - getPaddingBottom();
+        if (vw <= 0 || vh <= 0) {
+            d.setBounds(0, 0, 0, 0);
+            mDrawMatrix = null;
+            return;
+        }
+        if (dw <= 0 || dh <= 0 || mScaleType == ScaleType.FIT_XY) {
+            d.setBounds(0, 0, vw, vh);
+            mDrawMatrix = null;
+            return;
+        }
+        d.setBounds(0, 0, dw, dh);
+        float scale;
+        float dx = 0, dy = 0;
+        switch (mScaleType) {
+            case FIT_START:
+                scale = Math.min(vw / (float) dw, vh / (float) dh);
+                mDrawMatrix = scaleMatrix(scale, 0, 0);
+                break;
+            case FIT_END:
+                scale = Math.min(vw / (float) dw, vh / (float) dh);
+                mDrawMatrix = scaleMatrix(scale,
+                        vw - dw * scale, vh - dh * scale);
+                break;
+            case FIT_CENTER:
+                scale = Math.min(vw / (float) dw, vh / (float) dh);
+                mDrawMatrix = scaleMatrix(scale,
+                        (vw - dw * scale) * 0.5f, (vh - dh * scale) * 0.5f);
+                break;
+            case CENTER_CROP:
+                scale = Math.max(vw / (float) dw, vh / (float) dh);
+                mDrawMatrix = scaleMatrix(scale,
+                        (vw - dw * scale) * 0.5f, (vh - dh * scale) * 0.5f);
+                break;
+            case CENTER_INSIDE:
+                scale = Math.min(1.0f, Math.min(vw / (float) dw, vh / (float) dh));
+                mDrawMatrix = scaleMatrix(scale,
+                        (vw - dw * scale) * 0.5f, (vh - dh * scale) * 0.5f);
+                break;
+            case CENTER:
+                mDrawMatrix = scaleMatrix(1.0f,
+                        (vw - dw) * 0.5f, (vh - dh) * 0.5f);
+                break;
+            default:
+                mDrawMatrix = null;
+                break;
+        }
+    }
+
+    private static Matrix scaleMatrix(float scale, float dx, float dy) {
+        Matrix m = new Matrix();
+        m.setScale(scale, scale);
+        if (dx != 0 || dy != 0) m.postTranslate(dx, dy);
+        return m;
+    }
+
+    public void setCropToPadding(boolean crop) {
+        mCropToPadding = crop;
+    }
+
+    public void setMaxWidth(int maxWidth) { mMaxWidth = maxWidth; }
+    public void setMaxHeight(int maxHeight) { mMaxHeight = maxHeight; }
+    public int getMaxWidth() { return mMaxWidth; }
+    public int getMaxHeight() { return mMaxHeight; }
 
     public ImageView(Context context) {
         super(context);

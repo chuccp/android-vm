@@ -172,9 +172,51 @@ public abstract class ViewGroup extends View implements ViewParent {
         mChildrenCount = next.length;
         // AOSP 同形：登记父指针，View.isShown()/requestLayout() 都要沿它上溯。
         child.mParent = this;
-        // AOSP ViewGroup.addViewInner：没有布局参数时取本容器的默认参数。
-        if (child.getLayoutParams() == null) {
+        // AOSP ViewGroup.addViewInner：没有布局参数时取本容器的默认参数；
+        // 已有 LP 但类型不被当前容器接受时，按 generateLayoutParams(LP) 转换
+        // （ConstraintLayout 等强类型容器要求 ConstraintLayout$LayoutParams）。
+        LayoutParams childParams = child.getLayoutParams();
+        if (childParams == null) {
             child.setLayoutParams(generateDefaultLayoutParams());
+        } else if (!checkLayoutParams(childParams)) {
+            child.setLayoutParams(generateLayoutParams(childParams));
+        }
+        // AOSP addViewInner：新子项若加入已附着树，立即补发 attach/窗口可见性回调。
+        // RecyclerView 等控件依赖 onAttachedToWindow 设置 mIsAttached，之后才会
+        // 启动 ItemAnimator（否则 add 动画把 item alpha 置 0 后永远不会恢复）。
+        if (isAttachedToWindow()) {
+            child.dispatchAttachedToWindow();
+        }
+        onViewAdded(child);
+        if (mOnHierarchyChangeListener != null) {
+            mOnHierarchyChangeListener.onChildViewAdded(this, child);
+        }
+        // AOSP ViewGroup.addViewInner 尾部：结构变化标记整树布局/重绘脏，
+        // 由下一帧 traversal 产出新场景。缺了它，运行期 addView（广告浮层、
+        // 动态卡片等）永远不会在屏幕上出现。
+        requestLayout();
+        invalidate();
+    }
+
+    @Override
+    void dispatchAttachedToWindow() {
+        boolean wasAttached = isAttachedToWindow();
+        super.dispatchAttachedToWindow();
+        if (wasAttached) return;
+        final int count = childCountInternal();
+        for (int i = 0; i < count; i++) {
+            if (mChildren[i] != null) mChildren[i].dispatchAttachedToWindow();
+        }
+    }
+
+    @Override
+    void dispatchDetachedFromWindow() {
+        boolean wasAttached = isAttachedToWindow();
+        super.dispatchDetachedFromWindow();
+        if (!wasAttached) return;
+        final int count = childCountInternal();
+        for (int i = 0; i < count; i++) {
+            if (mChildren[i] != null) mChildren[i].dispatchDetachedFromWindow();
         }
     }
 
@@ -198,6 +240,11 @@ public abstract class ViewGroup extends View implements ViewParent {
         addView(child, params);
     }
 
+    /** AOSP ViewGroup.removeViewInLayout：ViewStub 原位替换时使用。 */
+    public void removeViewInLayout(View view) {
+        removeView(view);
+    }
+
     public void removeView(View child) {
         int index = indexOfChild(child);
         if (index < 0) return;
@@ -207,7 +254,16 @@ public abstract class ViewGroup extends View implements ViewParent {
         for (int i = index + 1; i < count; i++) next[i - 1] = mChildren[i];
         mChildren = next;
         mChildrenCount = next.length;
+        if (child.isAttachedToWindow()) {
+            child.dispatchDetachedFromWindow();
+        }
         child.mParent = null;
+        onViewRemoved(child);
+        if (mOnHierarchyChangeListener != null) {
+            mOnHierarchyChangeListener.onChildViewRemoved(this, child);
+        }
+        requestLayout();
+        invalidate();
     }
 
     // ---- AOSP 子项测量面：androidx 控件（DrawerLayout/RecyclerView 等）全部依赖 ----
@@ -303,18 +359,60 @@ public abstract class ViewGroup extends View implements ViewParent {
     /** AOSP 同形：把子视图挂到本容器（不经 addView 的公开语义）。 */
     void attachViewToParent(View child, int index, LayoutParams params) {
         if (child == null) return;
-        if (indexOfChild(child) >= 0) return;
-        addViewInternal(child, index, params);
+        final int count = childCountInternal();
+        if (index < 0 || index > count) index = count;
+        int existing = indexOfChild(child);
+        if (existing >= 0) {
+            // 已在本容器：按 AOSP addInArray 语义调整到目标位置。
+            if (existing == index) {
+                if (params != null) child.setLayoutParams(params);
+                child.mParent = this;
+                return;
+            }
+            removeFromArray(existing);
+            if (existing < index) index--;
+        } else if (child.mParent != null && child.mParent != this) {
+            // AOSP：attachViewToParent 要求 child 无父；防御性从旧父摘除，避免脏指针。
+            if (child.mParent instanceof ViewGroup) {
+                ((ViewGroup) child.mParent).removeView(child);
+            }
+        }
+        if (params != null) child.setLayoutParams(params);
+        View[] next = new View[count + 1];
+        // 重新计算插入位置（可能在上面调整过）
+        final int cur = childCountInternal();
+        if (index < 0 || index > cur) index = cur;
+        for (int i = 0; i < index; i++) next[i] = mChildren[i];
+        next[index] = child;
+        for (int i = index; i < cur; i++) next[i + 1] = mChildren[i];
+        mChildren = next;
+        mChildrenCount = next.length;
+        child.mParent = this;
     }
 
+    private void removeFromArray(int index) {
+        final int count = childCountInternal();
+        if (index < 0 || index >= count) return;
+        View child = mChildren[index];
+        View[] next = new View[count - 1];
+        for (int i = 0; i < index; i++) next[i] = mChildren[i];
+        for (int i = index + 1; i < count; i++) next[i - 1] = mChildren[i];
+        mChildren = next;
+        mChildrenCount = next.length;
+        if (child != null) child.mParent = null;
+    }
+
+    /** AOSP 同形：仅从子视图数组摘除并清父指针，不触发 detachFromWindow/onViewRemoved。 */
     void detachViewFromParent(View child) {
-        removeView(child);
+        if (child == null) return;
+        int index = indexOfChild(child);
+        if (index >= 0) removeFromArray(index);
+        else child.mParent = null;
     }
 
     void detachViewFromParent(int index) {
-        if (mChildren != null && index >= 0 && index < mChildren.length && mChildren[index] != null) {
-            mChildren[index].mParent = null;
-        }
+        if (index < 0 || index >= childCountInternal()) return;
+        removeFromArray(index);
     }
 
     void detachAllViewsFromParent() {
@@ -322,6 +420,8 @@ public abstract class ViewGroup extends View implements ViewParent {
         for (int i = 0; i < count; i++) {
             if (mChildren[i] != null) mChildren[i].mParent = null;
         }
+        mChildren = new View[0];
+        mChildrenCount = 0;
     }
 
     void onViewAdded(View child) {
@@ -338,10 +438,21 @@ public abstract class ViewGroup extends View implements ViewParent {
     public void removeAllViews() {
         final int count = childCountInternal();
         for (int i = 0; i < count; i++) {
-            if (mChildren[i] != null) mChildren[i].mParent = null;
+            View child = mChildren[i];
+            if (child == null) continue;
+            if (child.isAttachedToWindow()) {
+                child.dispatchDetachedFromWindow();
+            }
+            child.mParent = null;
+            onViewRemoved(child);
+            if (mOnHierarchyChangeListener != null) {
+                mOnHierarchyChangeListener.onChildViewRemoved(this, child);
+            }
         }
         mChildren = new View[0];
         mChildrenCount = 0;
+        requestLayout();
+        invalidate();
     }
 
     /** AOSP 同形：子视图可见性变化（View.setVisibility 回调入口）。 */
@@ -363,6 +474,8 @@ public abstract class ViewGroup extends View implements ViewParent {
         next[at] = child;
         mChildren = next;
         mChildrenCount = next.length;
+        requestLayout();
+        invalidate();
     }
 
     // ---- ViewParent：AOSP 同形的父容器面（布局/焦点/嵌套滚动/无障碍）----

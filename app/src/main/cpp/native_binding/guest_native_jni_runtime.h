@@ -29,6 +29,7 @@ class GuestNativeJniRuntime {
   nativevm::NativeLoadResult Load(const std::vector<uint8_t>& elf,
                                   const std::string& guest_path);
   nativevm::NativeCallResult CallJniOnLoad();
+  nativevm::NativeCallResult CallJniOnLoadForModule(uint32_t module_generation);
   bool BindDirectSymbol(runtime::VMethod* method);
   bool BindDirectSymbols(runtime::VClass* klass);
   nativevm::NativeCallResult CallNative(
@@ -36,6 +37,7 @@ class GuestNativeJniRuntime {
   nativevm::NativeCallResult CallNative(
       runtime::VMethod* method, const uint64_t* arguments, size_t count);
 
+  nativevm::NativeRuntime* runtime() const { return runtime_; }
   uint64_t guest_java_vm() const {
     return runtime_ != nullptr ? runtime_->guest_java_vm() : 0;
   }

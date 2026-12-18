@@ -77,4 +77,11 @@ public class AutoCompleteTextView extends EditText {
     public void showDropDown() {
     }
 
+
+    public interface OnDismissListener {
+
+
+        default void onDismiss() {
+        }
+    }
 }

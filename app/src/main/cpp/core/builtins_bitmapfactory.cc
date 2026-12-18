@@ -22,19 +22,16 @@ bool ReadByteArray(VArray* arr, int32_t offset, int32_t length,
     return false;
   }
   out->resize(static_cast<size_t>(length));
-  for (int32_t i = 0; i < length; ++i) {
-    uint64_t slot = 0;
-    std::memcpy(&slot, arr->data() + (static_cast<size_t>(offset) + i) * 8,
-                sizeof(slot));
-    (*out)[static_cast<size_t>(i)] = static_cast<uint8_t>(slot & 0xff);
+  if (length > 0) {
+    std::memcpy(out->data(), arr->data() + static_cast<size_t>(offset),
+                static_cast<size_t>(length));
   }
   return true;
 }
 
 void SetIntArray(VArray* arr, int32_t index, int32_t value) {
   if (arr == nullptr || index < 0 || index >= arr->length) return;
-  uint64_t slot = static_cast<uint32_t>(value);
-  std::memcpy(arr->data() + static_cast<size_t>(index) * 8, &slot, sizeof(slot));
+  arr->store_raw(index, static_cast<uint32_t>(value));
 }
 
 } // namespace
@@ -137,9 +134,8 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
                            (static_cast<int32_t>(pixel[0]) << 16) |
                            (static_cast<int32_t>(pixel[1]) << 8) |
                            static_cast<int32_t>(pixel[2]);
-      uint64_t slot = static_cast<uint32_t>(argb);
       const int32_t index = y * out_width + x;
-      std::memcpy(pixels->data() + static_cast<size_t>(index) * 8, &slot, sizeof(slot));
+      pixels->store_raw(index, static_cast<uint32_t>(argb));
     }
   }
 

@@ -13,20 +13,15 @@
 namespace dexvm::runtime {
 
 bool ArrGetBytes(VArray *a, int32_t off, int32_t len, uint8_t *dst) {
-  for (int32_t i = 0; i < len; i++) {
-    uint64_t slot = 0;
-    std::memcpy(&slot, a->data() + (static_cast<size_t>(off) + i) * 8,
-                sizeof(slot));
-    dst[i] = static_cast<uint8_t>(slot & 0xffu);
+  if (len > 0) {
+    std::memcpy(dst, a->data() + static_cast<size_t>(off), static_cast<size_t>(len));
   }
   return true;
 }
 
 void ArrSetBytes(VArray *a, int32_t off, int32_t len, const uint8_t *src) {
-  for (int32_t i = 0; i < len; i++) {
-    uint64_t slot = src[i];
-    std::memcpy(a->data() + (static_cast<size_t>(off) + i) * 8, &slot,
-                sizeof(slot));
+  if (len > 0) {
+    std::memcpy(a->data() + static_cast<size_t>(off), src, static_cast<size_t>(len));
   }
 }
 

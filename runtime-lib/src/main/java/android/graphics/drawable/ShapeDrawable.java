@@ -51,4 +51,15 @@ public class ShapeDrawable extends Drawable {
     public static class Rect {
         public int left, top, right, bottom;
     }
+
+    public class ShaderFactory {
+
+
+        public ShaderFactory() {
+        }
+
+        public android.graphics.Shader resize(int a0, int a1) {
+            return null;
+        }
+    }
 }

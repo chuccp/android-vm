@@ -345,6 +345,15 @@ public class ThreadPoolExecutor implements ExecutorService {
         return started;
     }
 
+    public synchronized void setRejectedExecutionHandler(RejectedExecutionHandler handler) {
+        if (handler == null) throw new NullPointerException();
+        this.rejectionHandler = handler;
+    }
+
+    public synchronized RejectedExecutionHandler getRejectedExecutionHandler() {
+        return rejectionHandler;
+    }
+
     public void purge() {
     }
 

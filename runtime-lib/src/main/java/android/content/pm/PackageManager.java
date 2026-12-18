@@ -65,4 +65,8 @@ public class PackageManager {
     public ComponentName resolveActivity(Intent intent, int flags) {
         return null;
     }
+
+    public interface OnChecksumsReadyListener {
+        void onChecksumsReady(java.util.List<android.content.pm.ApkChecksum> a0);
+    }
 }

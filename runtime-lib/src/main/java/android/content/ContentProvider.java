@@ -67,4 +67,11 @@ public abstract class ContentProvider {
     public Bundle call(String authority, String method, String arg, Bundle extras) {
         return call(method, arg, extras);
     }
+
+    public interface PipeDataWriter<T> {
+
+
+        default void writeDataToPipe(android.os.ParcelFileDescriptor a0, android.net.Uri a1, java.lang.String a2, android.os.Bundle a3, T a4) {
+        }
+    }
 }

@@ -1,10 +1,12 @@
 package android.graphics.drawable;
 
 import android.content.res.Resources;
+import android.util.DisplayMetrics;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.Shader;
 
 /**
@@ -20,6 +22,7 @@ public class BitmapDrawable extends Drawable {
     private final Paint mPaint = new Paint();
     private Shader.TileMode mTileModeX;
     private Shader.TileMode mTileModeY;
+    private int mTargetDensity = 160;
 
     public BitmapDrawable() {
     }
@@ -40,6 +43,28 @@ public class BitmapDrawable extends Drawable {
         return mPaint;
     }
 
+    public void setTargetDensity(int density) {
+        if (density != 0) mTargetDensity = density;
+    }
+
+    public void setTargetDensity(Resources res) {
+        if (res != null && res.getDisplayMetrics() != null) {
+            setTargetDensity(res.getDisplayMetrics().densityDpi);
+        }
+    }
+
+    public void setTargetDensity(DisplayMetrics metrics) {
+        if (metrics != null) setTargetDensity(metrics.densityDpi);
+    }
+
+    public int getTargetDensity() {
+        return mTargetDensity;
+    }
+
+    public void setDensity(int density) {
+        setTargetDensity(density);
+    }
+
     public void setTileModeX(Shader.TileMode mode) {
         mTileModeX = mode;
     }
@@ -51,7 +76,11 @@ public class BitmapDrawable extends Drawable {
     @Override
     public void draw(Canvas canvas) {
         if (canvas == null || mBitmap == null) return;
-        canvas.drawBitmap(mBitmap, getBounds().left, getBounds().top, mPaint);
+        Rect bounds = getBounds();
+        if (bounds.isEmpty()) return;
+        // AOSP BitmapDrawable 默认按 bounds 缩放位图（tileMode 关闭时），
+        // 不能按 intrinsic 尺寸画在 bounds 左上角。
+        canvas.drawBitmap(mBitmap, null, bounds, mPaint);
     }
 
     @Override

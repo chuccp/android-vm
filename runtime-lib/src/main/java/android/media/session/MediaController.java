@@ -186,4 +186,49 @@ public final class MediaController {
     public interface ResultReceiver {
         void onCommandResult(String command, Object args, Bundle result);
     }
+
+    public final class PlaybackInfo implements android.os.Parcelable {
+
+        public static final android.os.Parcelable.Creator CREATOR = null;
+        public static final int PLAYBACK_TYPE_LOCAL = 1;
+        public static final int PLAYBACK_TYPE_REMOTE = 2;
+
+        public PlaybackInfo() {
+        }
+
+        public int getPlaybackType() {
+            return 0;
+        }
+
+        public int getVolumeControl() {
+            return 0;
+        }
+
+        public int getMaxVolume() {
+            return 0;
+        }
+
+        public int getCurrentVolume() {
+            return 0;
+        }
+
+        public android.media.AudioAttributes getAudioAttributes() {
+            return null;
+        }
+
+        public java.lang.String getVolumeControlId() {
+            return null;
+        }
+
+        public java.lang.String toString() {
+            return null;
+        }
+
+        public int describeContents() {
+            return 0;
+        }
+
+        public void writeToParcel(android.os.Parcel a0, int a1) {
+        }
+    }
 }

@@ -232,6 +232,131 @@ public class Toolbar extends FrameLayout {
             return mChecked;
         }
 
+
+        @Override
+        public android.view.MenuItem setTitleCondensed(CharSequence title) {
+            return this;
+        }
+
+        @Override
+        public CharSequence getTitleCondensed() {
+            return mTitle;
+        }
+
+        @Override
+        public android.view.MenuItem setIntent(android.content.Intent intent) {
+            return this;
+        }
+
+        @Override
+        public android.content.Intent getIntent() {
+            return null;
+        }
+
+        @Override
+        public android.view.MenuItem setShortcut(char numericChar, char alphaChar) {
+            return this;
+        }
+
+        @Override
+        public android.view.MenuItem setNumericShortcut(char numericChar) {
+            return this;
+        }
+
+        @Override
+        public char getNumericShortcut() {
+            return 0;
+        }
+
+        @Override
+        public android.view.MenuItem setAlphabeticShortcut(char alphaChar) {
+            return this;
+        }
+
+        @Override
+        public char getAlphabeticShortcut() {
+            return 0;
+        }
+
+        @Override
+        public boolean hasSubMenu() {
+            return false;
+        }
+
+        @Override
+        public android.view.MenuItem setOnMenuItemClickListener(OnMenuItemClickListener menuItemClickListener) {
+            return this;
+        }
+
+        @Override
+        public android.view.View getActionView() {
+            return null;
+        }
+
+        @Override
+        public android.view.MenuItem setActionView(android.view.View view) {
+            return this;
+        }
+
+        @Override
+        public android.view.MenuItem setActionView(int resId) {
+            return this;
+        }
+
+        @Override
+        public boolean expandActionView() {
+            return false;
+        }
+
+        @Override
+        public boolean isActionViewExpanded() {
+            return false;
+        }
+
+        @Override
+        public android.view.MenuItem setOnActionExpandListener(OnActionExpandListener listener) {
+            return this;
+        }
+
+        @Override
+        public android.view.MenuItem setShowAsAction(int actionEnum) {
+            return this;
+        }
+
+        @Override
+        public android.view.MenuItem setShowAsActionFlags(int actionEnum) {
+            return this;
+        }
+
+        @Override
+        public android.view.MenuItem setContentDescription(CharSequence contentDescription) {
+            return this;
+        }
+
+        @Override
+        public CharSequence getContentDescription() {
+            return null;
+        }
+
+        @Override
+        public android.view.MenuItem setTooltipText(CharSequence tooltipText) {
+            return this;
+        }
+
+        @Override
+        public CharSequence getTooltipText() {
+            return null;
+        }
+
+        @Override
+        public boolean requiresActionButton() {
+            return false;
+        }
+
+        @Override
+        public boolean requiresOverflow() {
+            return false;
+        }
         @Override
         public boolean collapseActionView() {
             return false;

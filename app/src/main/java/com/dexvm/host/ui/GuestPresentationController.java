@@ -65,7 +65,6 @@ final class GuestPresentationController {
         shell.runStatusView.setText(status);
         shell.guestCardView.setVisibility(View.GONE);
         shell.guestFloatingLog.setVisibility(View.VISIBLE);
-        shell.activityLoadingView.setVisibility(View.GONE);
     }
 
     void showDesktop() {
@@ -123,7 +122,6 @@ final class GuestPresentationController {
     void showStandaloneLog() {
         shell.guestCardView.setVisibility(View.GONE);
         shell.guestFloatingLog.setVisibility(View.VISIBLE);
-        shell.activityLoadingView.setVisibility(View.GONE);
         shell.setFloatingLogExpanded(true);
     }
 
@@ -134,7 +132,6 @@ final class GuestPresentationController {
         }
         shell.guestCardView.setVisibility(View.VISIBLE);
         shell.guestFloatingLog.setVisibility(View.VISIBLE);
-        shell.activityLoadingView.setVisibility(View.GONE);
     }
 
     void appendError(String message) {
@@ -197,18 +194,9 @@ final class GuestPresentationController {
             String progress = NativeBridge.nativeGetRunProgress();
             progressText = progress == null ? "" : progress;
             updateFloatingLog();
-            updateActivityLoadingState(progressText);
         } catch (Throwable error) {
             appendError("进度读取失败: " + error);
         }
-    }
-
-    private void updateActivityLoadingState(String progress) {
-        int started = progress.lastIndexOf("session activity resume: starting");
-        int finished = progress.lastIndexOf("phase activity.resume[");
-        int failed = progress.lastIndexOf("session activity resume failed");
-        boolean loading = started >= 0 && started > finished && started > failed;
-        shell.activityLoadingView.setVisibility(loading ? View.VISIBLE : View.GONE);
     }
 
     private static String tailForDisplay(String text) {

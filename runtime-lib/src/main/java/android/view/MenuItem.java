@@ -1,14 +1,14 @@
 package android.view;
 
+import android.content.Intent;
 import android.graphics.drawable.Drawable;
 
 /**
  * Guest 侧 android.view.MenuItem（lib owner）。
  *
- * <p>只保留菜单项状态面（标题/图标/勾选/可见性）。Toolbar 与 appcompat 的
- * 监听器接口都以它为参数类型；缺定义会让实现该接口的合成 lambda 在
- * DefineClass 阶段失败（实证：MainActivity$$ExternalSyntheticLambda51 因
- * "interface not found: Landroid/widget/Toolbar$OnMenuItemClickListener;" 失败）。
+ * <p>保留 AOSP MenuItem 的通用状态/回调方法面（标题、图标、快捷方式、
+ * action view、可见性等），供 appcompat/AndroidX 及业务菜单代码按标准
+ * 接口契约调用。
  */
 public interface MenuItem {
 
@@ -24,19 +24,29 @@ public interface MenuItem {
 
     CharSequence getTitle();
 
+    MenuItem setTitleCondensed(CharSequence title);
+
+    CharSequence getTitleCondensed();
+
     MenuItem setIcon(Drawable icon);
 
     MenuItem setIcon(int iconRes);
 
     Drawable getIcon();
 
-    MenuItem setVisible(boolean visible);
+    MenuItem setIntent(Intent intent);
 
-    boolean isVisible();
+    Intent getIntent();
 
-    MenuItem setEnabled(boolean enabled);
+    MenuItem setShortcut(char numericChar, char alphaChar);
 
-    boolean isEnabled();
+    MenuItem setNumericShortcut(char numericChar);
+
+    char getNumericShortcut();
+
+    MenuItem setAlphabeticShortcut(char alphaChar);
+
+    char getAlphabeticShortcut();
 
     MenuItem setCheckable(boolean checkable);
 
@@ -46,5 +56,61 @@ public interface MenuItem {
 
     boolean isChecked();
 
+    MenuItem setVisible(boolean visible);
+
+    boolean isVisible();
+
+    MenuItem setEnabled(boolean enabled);
+
+    boolean isEnabled();
+
+    boolean hasSubMenu();
+
+    MenuItem setOnMenuItemClickListener(OnMenuItemClickListener menuItemClickListener);
+
+    /**
+     * AOSP MenuItem.OnMenuItemClickListener 标准回调接口。
+     */
+    interface OnMenuItemClickListener {
+        boolean onMenuItemClick(MenuItem item);
+    }
+
+    View getActionView();
+
+    MenuItem setActionView(View view);
+
+    MenuItem setActionView(int resId);
+
+    boolean expandActionView();
+
     boolean collapseActionView();
+
+    boolean isActionViewExpanded();
+
+    MenuItem setOnActionExpandListener(OnActionExpandListener listener);
+
+    /**
+     * AOSP MenuItem.OnActionExpandListener 标准回调接口。
+     */
+    interface OnActionExpandListener {
+        boolean onMenuItemActionExpand(MenuItem item);
+
+        boolean onMenuItemActionCollapse(MenuItem item);
+    }
+
+    MenuItem setShowAsAction(int actionEnum);
+
+    MenuItem setShowAsActionFlags(int actionEnum);
+
+    MenuItem setContentDescription(CharSequence contentDescription);
+
+    CharSequence getContentDescription();
+
+    MenuItem setTooltipText(CharSequence tooltipText);
+
+    CharSequence getTooltipText();
+
+    boolean requiresActionButton();
+
+    boolean requiresOverflow();
 }

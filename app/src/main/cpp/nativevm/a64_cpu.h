@@ -32,7 +32,7 @@ enum class A64FaultKind {
 };
 
 inline std::atomic<bool>& A64BlockCacheEnabledStorage() {
-  static std::atomic<bool> enabled{false};
+  static std::atomic<bool> enabled{true};
   return enabled;
 }
 inline std::atomic<uint64_t>& A64BlockExecutionStorage() {
@@ -102,6 +102,9 @@ inline uint64_t A64JitLastUnsupportedPc() {
   return A64JitUnsupportedPcStorage().load(std::memory_order_relaxed);
 }
 std::string A64JitFallbackTopString();
+void RecordNativeBlockTrace(uint64_t entry_pc, uint64_t exit_pc,
+                            uint32_t terminator);
+std::string NativeBlockTraceString();
 inline uint32_t A64JitLastUnsupportedInstruction() {
   return A64JitUnsupportedInstructionStorage().load(std::memory_order_relaxed);
 }

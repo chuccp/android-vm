@@ -49,8 +49,8 @@ uint32_t *Canvas::RowPtr(int32_t y) {
   // 自绘位图轨已退役：像素直写只剩 Canvas(Bitmap) 外置像素面。
   if (ext_pixels_ == nullptr)
     return nullptr;
-  // Guest int[] uses 8-byte slots, so each pixel occupies two uint32 words.
-  return ext_pixels_ + static_cast<size_t>(y) * ext_w_ * 2;
+  // Guest int[] 为紧凑 4 字节/元素（ARGB 像素）。
+  return ext_pixels_ + static_cast<size_t>(y) * ext_w_;
 }
 
 void Canvas::FillDevice(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
@@ -64,7 +64,7 @@ void Canvas::FillDevice(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
     if (row == nullptr)
       return;
     for (int32_t x = x0; x < x1; x++)
-      row[static_cast<size_t>(x) * 2] = argb;
+      row[static_cast<size_t>(x)] = argb;
   }
 }
 
@@ -320,7 +320,7 @@ void Canvas::DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w,
       float ddy = y + 0.5f - my;
       float d2 = ddx * ddx + ddy * ddy;
       if (fill ? d2 <= outer2 : (d2 >= inner2 && d2 <= outer2)) {
-        row[static_cast<size_t>(x) * 2] = argb;
+        row[static_cast<size_t>(x)] = argb;
       }
     }
   }
@@ -341,21 +341,15 @@ void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
     return;
   if (sr <= sl || sb <= st || dr <= dl || db <= dt)
     return;
-  // 缝A：drawBitmap 进协议流（源像素拷贝，8 字节/元素 -> 紧密）。
+  // 缝A：drawBitmap 进协议流（源像素拷贝，int[] 紧凑 4 字节/元素）。
   if (sink_ != nullptr && !record_suppress_) {
     sink_->OnDrawBitmap(sw, sh, sl, st, sr, sb, dl, dt, dr, db, src);
   }
   if (ext_pixels_ == nullptr)
     return; // 像素直写只剩 Canvas(Bitmap) 外置面
-  // src = VM int[] 数据面（M1 统一 8 字节/元素：每元素 8 字节槽，低 4
-  // 字节载值）。
+  // src = VM int[] 数据面（紧凑 4 字节/元素）。
   auto src_px = [&](int32_t x, int32_t y) -> uint32_t {
-    uint32_t c = 0;
-    std::memcpy(&c,
-                reinterpret_cast<const uint8_t *>(src) +
-                    (static_cast<size_t>(y) * sw + x) * 8,
-                sizeof(c));
-    return c;
+    return static_cast<uint32_t>(src[static_cast<size_t>(y) * sw + x]);
   };
   float x0f, y0f, x1f, y1f;
   MapPoint(dl, dt, &x0f, &y0f);
@@ -387,7 +381,7 @@ void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
         sx = sw - 1;
       uint32_t c = src_px(sx, sy);
       if ((c >> 24) != 0)
-        row[static_cast<size_t>(x) * 2] = c;
+        row[static_cast<size_t>(x)] = c;
     }
   }
 }

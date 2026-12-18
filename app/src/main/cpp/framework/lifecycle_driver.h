@@ -102,8 +102,8 @@ class LifecycleDriver {
   // 跑完整生命周期链；失败即停。成功 true。
   bool Run(const LifecycleConfig& config);
   bool RunOnCurrentGuestThread(const LifecycleConfig& config);
-  // 处理会话中 startActivity 排队的请求，并切到目标 Activity 的首帧。
-  // 返回是否实际启动了至少一个 Activity。
+  // 处理会话中 startActivity / finish 排队的请求，并切到目标 Activity 的首帧。
+  // 返回是否实际发生了 Activity 切换。
   bool ResumePendingActivities();
 
   const std::vector<PhaseRecord>& phases() const { return phases_; }
@@ -149,6 +149,9 @@ class LifecycleDriver {
   dexvm::runtime::VObject* base_context_ = nullptr;
   dexvm::runtime::VObject* application_ = nullptr;
   dexvm::runtime::VObject* activity_ = nullptr;
+  // AOSP ActivityRecord 栈：startActivity 把旧 Activity 压栈（已 pause/stop），
+  // finish 栈顶时出栈并 restart/start/resume 前一个。
+  std::vector<dexvm::runtime::VObject*> activity_stack_;
 };
 
 }  // namespace dexvm::framework

@@ -220,8 +220,8 @@ public abstract class Drawable {
         return 0;
     }
 
-    public boolean getHotspotBounds(Rect outRect) {
-        return false;
+    public void getHotspotBounds(Rect outRect) {
+        return;
     }
 
     public void setHotspot(float x, float y) {

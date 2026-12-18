@@ -256,16 +256,18 @@ size_t DigestLength(DigestAlg alg) {
   return 0;
 }
 
-// byte[] 在 VM 里是 8 字节/元素槽（低字节有效，同 StringFactory/VmAssets 口径）。
+// byte[] 在 VM 中按 1 字节/元素紧凑排布。
 inline const uint8_t* ByteArrayData(const VArray* arr) { return arr->data(); }
 
 void ByteArrayToBuffer(const VArray* arr, int32_t offset, int32_t len, uint8_t* dst) {
-  const uint8_t* src = ByteArrayData(arr) + static_cast<size_t>(offset) * 8;
-  for (int32_t i = 0; i < len; i++) dst[i] = src[static_cast<size_t>(i) * 8];
+  if (len > 0) {
+    std::memcpy(dst, ByteArrayData(arr) + static_cast<size_t>(offset),
+                static_cast<size_t>(len));
+  }
 }
 
-void BufferToByteArray(uint8_t* dst_slots, const uint8_t* src, size_t len) {
-  for (size_t i = 0; i < len; i++) dst_slots[i * 8] = src[i];
+void BufferToByteArray(uint8_t* dst, const uint8_t* src, size_t len) {
+  if (len != 0) std::memcpy(dst, src, len);
 }
 
 std::mutex g_digest_mu;

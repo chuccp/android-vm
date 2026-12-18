@@ -86,6 +86,7 @@ Value StrCoder(VMState& state, VObject* self, const Value* args, size_t n, bool*
 Value StrCompareTo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrCompareToObject(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrCompareToIgnoreCase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CaseInsensitiveCompare(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrConcat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrContains(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrContentEquals(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -93,6 +94,7 @@ Value StrEndsWith(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value StrEquals(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrEqualsIgnoreCase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrFormat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value StrFormatLocale(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrGetBytes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrGetBytesCharset(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrGetBytesInternal(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

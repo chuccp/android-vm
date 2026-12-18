@@ -353,4 +353,7 @@ public class Layout {
     public int getParagraphDirectionAt(int line) {
         return getParagraphDirection(line);
     }
+
+    public static class Directions {
+    }
 }

@@ -31,6 +31,7 @@ Value VmHostActivitySetContentView(VMState& state, VObject* self, const Value* a
                                bool* ok);
 Value VmHostActivityStartActivity(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
+Value VmHostActivityFinish(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmHostActivityGetProcessName(VMState& state, VObject* self, const Value* args, size_t n,
                                bool* ok);
 Value IntentFilterInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

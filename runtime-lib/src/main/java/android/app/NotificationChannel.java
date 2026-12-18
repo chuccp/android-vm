@@ -59,6 +59,11 @@ public class NotificationChannel implements Parcelable {
         return this.mImportance;
     }
 
+    /** AOSP NotificationChannel.setImportance：渠道重要级（IMPORTANCE_*）。 */
+    public void setImportance(int importance) {
+        this.mImportance = importance;
+    }
+
     public void setSound(Uri sound, android.media.AudioAttributes attributes) {
         this.mSound = sound;
     }
@@ -121,7 +126,45 @@ public class NotificationChannel implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeString(mId);
+        dest.writeValue(mName);
+        dest.writeString(mDescription);
+        dest.writeInt(mImportance);
+        dest.writeInt(mVibrationEnabled ? 1 : 0);
+        dest.writeLongArray(mVibration);
+        // android.net.Uri 未实现 Parcelable，按字符串往返。
+        dest.writeString(mSound == null ? null : mSound.toString());
+        dest.writeInt(mLightColor);
+        dest.writeInt(mLights ? 1 : 0);
+        dest.writeInt(mShowBadge ? 1 : 0);
     }
+
+    public static final Parcelable.Creator<NotificationChannel> CREATOR =
+            new Parcelable.Creator<NotificationChannel>() {
+                @Override
+                public NotificationChannel createFromParcel(Parcel source) {
+                    ClassLoader loader = NotificationChannel.class.getClassLoader();
+                    String id = source.readString();
+                    CharSequence name = (CharSequence) source.readValue(loader);
+                    NotificationChannel channel =
+                            new NotificationChannel(id, name, IMPORTANCE_DEFAULT);
+                    channel.mDescription = source.readString();
+                    channel.mImportance = source.readInt();
+                    channel.mVibrationEnabled = source.readInt() != 0;
+                    channel.mVibration = source.createLongArray();
+                    String sound = source.readString();
+                    channel.mSound = sound == null ? null : Uri.parse(sound);
+                    channel.mLightColor = source.readInt();
+                    channel.mLights = source.readInt() != 0;
+                    channel.mShowBadge = source.readInt() != 0;
+                    return channel;
+                }
+
+                @Override
+                public NotificationChannel[] newArray(int size) {
+                    return new NotificationChannel[size];
+                }
+            };
 
     @Override
     public String toString() {

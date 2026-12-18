@@ -1251,11 +1251,22 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean onTouchEvent(MotionEvent event) {
-        if (event.getActionMasked() == MotionEvent.ACTION_UP && isClickable()) {
-            performClick();
+        int action = event.getActionMasked();
+        boolean touchable = isClickable() || isLongClickable() || isContextClickable();
+        if (!touchable) return false;
+        if (action == MotionEvent.ACTION_DOWN) {
+            setPressed(true);
             return true;
         }
-        return isClickable() || event.getActionMasked() == MotionEvent.ACTION_DOWN;
+        if (action == MotionEvent.ACTION_UP) {
+            setPressed(false);
+            if (isClickable()) performClick();
+            return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            setPressed(false);
+        }
+        return true;
     }
 
     public boolean dispatchKeyEvent(KeyEvent event) {
@@ -1782,7 +1793,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             mBackgroundColor = ((ColorDrawable) background).getColor();
         } else if (background instanceof android.graphics.drawable.GradientDrawable) {
             mBackgroundColor =
-                    ((android.graphics.drawable.GradientDrawable) background).getColor();
+                    ((android.graphics.drawable.GradientDrawable) background)
+                            .getColor().getDefaultColor();
         }
     }
 
@@ -1893,6 +1905,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mAttachedToWindow) return;
         mAttachedToWindow = true;
         onAttachedToWindow();
+        onWindowVisibilityChanged(VISIBLE);
         if (mViewTreeObserver != null) mViewTreeObserver.dispatchOnWindowAttach(true);
         for (OnAttachStateChangeListener listener
                 : new ArrayList<>(mOnAttachStateChangeListeners)) {
@@ -1903,6 +1916,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     void dispatchDetachedFromWindow() {
         if (!mAttachedToWindow) return;
         onDetachedFromWindow();
+        onWindowVisibilityChanged(GONE);
         if (mViewTreeObserver != null) mViewTreeObserver.dispatchOnWindowAttach(false);
         for (OnAttachStateChangeListener listener
                 : new ArrayList<>(mOnAttachStateChangeListeners)) {

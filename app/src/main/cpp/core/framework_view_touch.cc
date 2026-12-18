@@ -102,6 +102,56 @@ bool TouchOrigin(VObject* root, VObject* target, float* out_x, float* out_y) {
   return true;
 }
 
+bool TouchViewBool(VObject* view, const char* name) {
+  if (view == nullptr) return false;
+  VField* field = FindInstanceField(view->klass, name);
+  if (field == nullptr) return false;
+  uint64_t slot = 0;
+  std::memcpy(&slot, view->field_data() + field->offset, sizeof(slot));
+  return (slot & 0xFFu) != 0;
+}
+
+bool TouchViewHasRef(VObject* view, const char* name) {
+  if (view == nullptr) return false;
+  VField* field = FindInstanceField(view->klass, name);
+  return field != nullptr && GetRefField(view, field->offset) != nullptr;
+}
+
+bool IsTouchableGuestView(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  if (TouchViewBool(view, "mClickable") || TouchViewBool(view, "mLongClickable") ||
+      TouchViewBool(view, "mContextClickable")) {
+    return true;
+  }
+  if (TouchViewHasRef(view, "mOnTouchListener") ||
+      TouchViewHasRef(view, "mOnClickListener") ||
+      TouchViewHasRef(view, "mOnLongClickListener") ||
+      TouchViewHasRef(view, "mOnContextClickListener")) {
+    return true;
+  }
+  for (VClass* klass = view->klass; klass != nullptr; klass = klass->super_class) {
+    const std::string& name = klass->descriptor;
+    if (name.find("RecyclerView") != std::string::npos ||
+        name.find("ScrollView") != std::string::npos ||
+        name.find("ListView") != std::string::npos ||
+        name.find("GridView") != std::string::npos ||
+        name.find("ViewPager") != std::string::npos ||
+        name.find("WebView") != std::string::npos ||
+        name.find("EditText") != std::string::npos ||
+        name.find("AutoCompleteTextView") != std::string::npos ||
+        name.find("SeekBar") != std::string::npos ||
+        name.find("RatingBar") != std::string::npos ||
+        name.find("Switch") != std::string::npos ||
+        name.find("CheckBox") != std::string::npos ||
+        name.find("RadioButton") != std::string::npos ||
+        name.find("SurfaceView") != std::string::npos ||
+        name.find("TextureView") != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool HitGuestView(VMState& state, VObject* view, float parent_x, float parent_y,
                   float x, float y, TouchHit* hit) {
   if (view == nullptr || TouchViewInt(view, "mVisibility") != 0) return false;
@@ -130,6 +180,7 @@ bool HitGuestView(VMState& state, VObject* view, float parent_x, float parent_y,
       }
     }
   }
+  if (!IsTouchableGuestView(view)) return false;
   hit->view = view;
   hit->local_x = x - left;
   hit->local_y = y - top;
@@ -146,11 +197,10 @@ void SetMotionFloats(VObject* event, const char* name, const float* values, int 
   if (field == nullptr) return;
   VArray* array = reinterpret_cast<VArray*>(GetRefField(event, field->offset));
   if (array == nullptr || array->length < count) return;
-  // VM arrays store each element in an eight-byte value slot, not as a packed
-  // native primitive array.
   for (int i = 0; i < count; ++i) {
-    std::memcpy(array->data() + static_cast<size_t>(i) * 8,
-                values + i, sizeof(float));
+    uint32_t bits = 0;
+    std::memcpy(&bits, values + i, sizeof(bits));
+    array->store_raw(i, bits);
   }
 }
 
@@ -160,8 +210,7 @@ void SetMotionInts(VObject* event, const char* name, const int32_t* values, int 
   VArray* array = reinterpret_cast<VArray*>(GetRefField(event, field->offset));
   if (array == nullptr || array->length < count) return;
   for (int i = 0; i < count; ++i) {
-    std::memcpy(array->data() + static_cast<size_t>(i) * 8,
-                values + i, sizeof(int32_t));
+    array->store_raw(i, static_cast<uint32_t>(values[i]));
   }
 }
 

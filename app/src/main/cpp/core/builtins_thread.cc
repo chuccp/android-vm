@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +44,9 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <arpa/inet.h>
+
+// 备用信号栈安装入口（a64_cpu_jit.cc）。声明必须在文件作用域。
+extern "C" void DexVmEnsureThreadSignalStack();
 
 #include "core/exception.h"
 #include "core/execution_context.h"
@@ -114,6 +118,8 @@ struct VmThreadContext {
   std::atomic<bool> park_permit{false};
   std::atomic<int> wait_state{0};
   std::atomic<bool> wait_notified{false};
+  // 宿主 OS tid：GC STW 超时诊断要能直接对应到 debuggerd 线程栈里的那个线程。
+  std::atomic<int> host_tid{0};
   // 原生上下文（GuestThread/JNIEnv）生命周期 token
   void* native_token = nullptr;
   // OS 栈边界（GC 保守扫描 / 栈护栏）
@@ -530,11 +536,7 @@ void ReportUncaught(VMState& state, VmThreadContext* ctx, ObjHeader* ex) {
   std::fprintf(stderr, "Exception in thread \"%s\" %s: %s\n", name.c_str(), desc.c_str(),
                msg.c_str());
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_ERROR, "DexVmThread",
-                      "Exception in thread \"%s\" %s: %s", name.c_str(), desc.c_str(),
-                      msg.c_str());
   for (const std::string& frame : state.last_throw_backtrace) {
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmThread", "  at %s", frame.c_str());
   }
 #endif
 }
@@ -621,14 +623,45 @@ void LeaveThreadEnv(VmThreadContext* ctx) {
   g_current_ctx = nullptr;
 }
 
+// guest Java 线程的宿主线程必须能收到同步故障信号：pthread_create 继承创建者的信号
+// 掩码，被屏蔽的 SIGSEGV/SIGBUS/SIGILL/SIGFPE 内核不会排队等投递，而是直接按默认
+// 动作结束进程——没有 "Fatal signal"、没有 tombstone、没有任何处理器跑过，事后完全
+// 无从归因。备用栈同理：处理器带 SA_ONSTACK，栈耗尽时没有备用栈就跑不起来。
+void PrepareCrashSignalDelivery() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGSEGV);
+  sigaddset(&set, SIGBUS);
+  sigaddset(&set, SIGILL);
+  sigaddset(&set, SIGFPE);
+  sigset_t before;
+  sigemptyset(&before);
+  pthread_sigmask(SIG_SETMASK, nullptr, &before);
+  const bool crash_blocked =
+      sigismember(&before, SIGSEGV) != 0 || sigismember(&before, SIGBUS) != 0 ||
+      sigismember(&before, SIGILL) != 0 || sigismember(&before, SIGFPE) != 0;
+  pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+  DexVmEnsureThreadSignalStack();
+#if defined(__ANDROID__)
+  // 只在异常时打：线程一出生就屏蔽了崩溃信号，说明掩码是从创建者继承来的。
+  if (crash_blocked) {
+    __android_log_print(ANDROID_LOG_WARN, "DexVmSigMask",
+                        "thread born with crash signals blocked host_tid=%d",
+                        static_cast<int>(::gettid()));
+  }
+#endif
+}
+
 // Java 线程 OS 入口
 struct ThreadStartPayload {
   VmThreadContext* ctx = nullptr;
 };
 
 void* JavaThreadEntry(void* raw) {
+  PrepareCrashSignalDelivery();
   ThreadStartPayload* p = static_cast<ThreadStartPayload*>(raw);
   VmThreadContext* ctx = p->ctx;
+  ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_release);
   delete p;
   VMState& state = *ctx->state;
   EnterThreadEnv(ctx);
@@ -674,6 +707,7 @@ struct MainThreadPayload {
 };
 
 void* MainThreadEntry(void* raw) {
+  PrepareCrashSignalDelivery();
   MainPayload* payload = static_cast<MainPayload*>(raw);
   VMState& state = *payload->state;
   VmThreadContext* ctx = new VmThreadContext();
@@ -785,7 +819,27 @@ bool BeginGcStw() {
       }
     }
     if (wait_for.empty()) return true;
-    if (std::chrono::steady_clock::now() >= deadline) return true;  // 防死锁兜底
+    if (std::chrono::steady_clock::now() >= deadline) {
+      // 兜底前把没到安全点的线程记下来：否则「GC 等不到人」只表现为整机变慢，
+      // 看不出是谁卡住。tid + 解释器深度 + 等待态足以区分 monitor 争用 / 堆锁 /
+      // 阻塞原语。这条日志只在超时路径打，正常 GC 不受影响。
+#if defined(__ANDROID__)
+      std::string detail;
+      for (VmThreadContext* c : wait_for) {
+        detail += " tid=" + std::to_string(static_cast<long long>(c->tid));
+        detail += " host_tid=" + std::to_string(c->host_tid.load());
+        detail += " depth=" +
+                  std::to_string(c->exec_ctx != nullptr
+                                     ? c->exec_ctx->interpreter_depth.load()
+                                     : -1);
+        detail += " wait=" + std::to_string(c->wait_state.load());
+      }
+      __android_log_print(ANDROID_LOG_WARN, "DexVmGcStw",
+                          "STW deadline: %zu thread(s) not at safepoint:%s",
+                          wait_for.size(), detail.c_str());
+#endif
+      return true;  // 防死锁兜底
+    }
     g_stw_cv.wait_for(lock, std::chrono::milliseconds(2));
   }
 }
@@ -869,6 +923,34 @@ void GuestSafepointPoll() {
   });
   ec->at_gc_safepoint.store(false, std::memory_order_release);
   g_stw_cv.notify_all();
+}
+
+// ---- guest 原生阻塞原语的 GC 安全点登记 ----
+// guest Java 线程进入 nativevm 的阻塞原语（futex / sem_wait / cond_wait / barrier）时
+// 不再执行解释器字节码：帧栈原封不动留在 ExecutionContext 里，GC 的保守扫描能完整
+// 看到根。漏登记的话 BeginGcStw 会把它当成「没到安全点」，每轮 GC 都白等满 5 秒
+// 兜底——一个卡在 sem_wait 的线程就能把整机拖成每 5 秒一次 GC。
+namespace {
+thread_local int g_native_block_depth = 0;
+thread_local bool g_native_block_prev = false;
+}  // namespace
+
+extern "C" void DexVmGuestNativeBlockBegin() {
+  ExecutionContext* ec = CurrentExecutionContext();
+  if (ec == nullptr) return;
+  if (g_native_block_depth++ != 0) return;
+  g_native_block_prev =
+      ec->blocked_at_safepoint.exchange(true, std::memory_order_acq_rel);
+}
+
+extern "C" void DexVmGuestNativeBlockEnd() {
+  if (g_native_block_depth <= 0) return;
+  if (--g_native_block_depth != 0) return;
+  ExecutionContext* ec = CurrentExecutionContext();
+  if (ec != nullptr) {
+    ec->blocked_at_safepoint.store(g_native_block_prev,
+                                   std::memory_order_release);
+  }
 }
 
 void GuestRuntimeNotifyAll() {
@@ -1203,7 +1285,6 @@ Value ThreadStart(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
 #if defined(__ANDROID__)
   std::string tname = ThreadPeerName(state, self);
-  __android_log_print(ANDROID_LOG_INFO, "DexVmThread", "start \"%s\"", tname.c_str());
 #endif
   return Value{};
 }

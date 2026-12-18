@@ -2,11 +2,15 @@ package com.dexvm.host.ui;
 
 import android.app.Activity;
 import android.graphics.Color;
+import android.os.Build;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
@@ -61,15 +65,24 @@ final class HostShell {
     final TextView guestFloatingLogToggle;
     final TextView guestFloatingLogText;
     final ScrollView guestFloatingLogScroll;
-    final TextView activityLoadingView;
     final GuestSurfaceHost surfaceHost;
 
     private final Activity activity;
     private boolean guestFloatingLogExpanded;
+    private boolean floatingLogPosInitialized;
+    private boolean floatingLogDragging;
+    private int floatingLogPosX;
+    private int floatingLogPosY;
+    private float floatingLogDownRawX;
+    private float floatingLogDownRawY;
+    private int floatingLogDownLeft;
+    private int floatingLogDownTop;
+    private final int floatingLogTouchSlop;
 
     HostShell(Activity activity, List<ApkEntry> apps, String activeApkPath,
               java.util.function.BooleanSupplier landscape, Delegate delegate) {
         this.activity = activity;
+        floatingLogTouchSlop = ViewConfiguration.get(activity).getScaledTouchSlop();
         root = new FrameLayout(activity);
         root.setBackground(new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
@@ -90,7 +103,6 @@ final class HostShell {
         guestActionTitle = running.actionTitle;
         guestCardView = running.guestCard;
         guestCardLayoutParams = running.guestCardParams;
-        activityLoadingView = running.loading;
         surfaceHost = running.surfaceHost;
 
         FloatingLog floating = buildFloatingLog();
@@ -105,9 +117,7 @@ final class HostShell {
         root.addView(runningView);
         FrameLayout.LayoutParams floatingParams = new FrameLayout.LayoutParams(
                 HostTheme.dp(activity, 48), HostTheme.dp(activity, 48));
-        floatingParams.setMargins(0, 0, HostTheme.dp(activity, 16),
-                HostTheme.dp(activity, 16));
-        floatingParams.gravity = Gravity.BOTTOM | Gravity.END;
+        floatingParams.gravity = Gravity.TOP | Gravity.START;
         root.addView(guestFloatingLog, floatingParams);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             HostServiceSnapshot.updateWindowInsets(insets);
@@ -115,7 +125,13 @@ final class HostShell {
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
             return insets;
         });
+        root.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if ((r - l) != (oldR - oldL) || (b - t) != (oldB - oldT)) {
+                ensureFloatingLogPosition();
+            }
+        });
         activity.setContentView(root);
+        installFloatingLogTouch();
         setFloatingLogExpanded(false);
     }
 
@@ -141,40 +157,159 @@ final class HostShell {
     void setFloatingLogExpanded(boolean expanded) {
         guestFloatingLogExpanded = expanded;
         ViewGroup.LayoutParams params = guestFloatingLog.getLayoutParams();
-        if (params instanceof FrameLayout.LayoutParams frameParams) {
-            frameParams.width = expanded
-                    ? FrameLayout.LayoutParams.MATCH_PARENT : HostTheme.dp(activity, 48);
-            frameParams.height = HostTheme.dp(activity, expanded ? 220 : 48);
-            if (expanded) {
-                frameParams.setMargins(HostTheme.dp(activity, 12), 0,
-                        HostTheme.dp(activity, 12), HostTheme.dp(activity, 16));
-            } else {
-                frameParams.setMargins(0, 0, HostTheme.dp(activity, 16),
-                        HostTheme.dp(activity, 16));
-            }
-            frameParams.gravity = Gravity.BOTTOM | Gravity.END;
+        FrameLayout.LayoutParams frameParams = params instanceof FrameLayout.LayoutParams
+                ? (FrameLayout.LayoutParams) params
+                : new FrameLayout.LayoutParams(
+                        HostTheme.dp(activity, 48), HostTheme.dp(activity, 48));
+        if (expanded) {
+            frameParams.width = FrameLayout.LayoutParams.MATCH_PARENT;
+            frameParams.height = HostTheme.dp(activity, 220);
+            frameParams.setMargins(HostTheme.dp(activity, 12), 0,
+                    HostTheme.dp(activity, 12), HostTheme.dp(activity, 16));
+            frameParams.gravity = Gravity.BOTTOM;
         } else {
-            params.width = expanded
-                    ? ViewGroup.LayoutParams.MATCH_PARENT : HostTheme.dp(activity, 48);
-            params.height = HostTheme.dp(activity, expanded ? 220 : 48);
+            ensureFloatingLogPosition();
+            frameParams.gravity = Gravity.TOP | Gravity.START;
+            frameParams.width = HostTheme.dp(activity, 48);
+            frameParams.height = HostTheme.dp(activity, 48);
+            frameParams.setMargins(floatingLogPosX, floatingLogPosY, 0, 0);
         }
-        guestFloatingLog.setLayoutParams(params);
+        guestFloatingLog.setLayoutParams(frameParams);
         guestFloatingLog.setGravity(expanded ? Gravity.TOP : Gravity.CENTER);
         guestFloatingLog.setPadding(
                 expanded ? HostTheme.dp(activity, 12) : HostTheme.dp(activity, 4), 0,
                 expanded ? HostTheme.dp(activity, 12) : HostTheme.dp(activity, 4),
                 expanded ? HostTheme.dp(activity, 8) : 0);
         guestFloatingLogTitle.setText(expanded ? "VM 运行日志" : "日志");
-        guestFloatingLogTitle.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        guestFloatingLogTitle.setGravity(expanded
+                ? Gravity.START | Gravity.CENTER_VERTICAL : Gravity.CENTER);
         guestFloatingLogToggle.setVisibility(expanded ? View.VISIBLE : View.GONE);
         guestFloatingLogScroll.setVisibility(expanded ? View.VISIBLE : View.GONE);
         guestFloatingLog.setBackground(HostTheme.card(
-                activity, 0xF2071C24, expanded ? 14 : 24));
+                activity, 0xF2071C24, expanded ? 14 : 8));
+        guestFloatingLog.setClickable(!expanded);
+        View floatingHeader = guestFloatingLogTitle.getParent() instanceof View v ? v : null;
+        if (floatingHeader != null) floatingHeader.setClickable(expanded);
         if (expanded) {
             guestFloatingLogToggle.setText("收起");
             guestFloatingLogScroll.post(() ->
                     guestFloatingLogScroll.scrollTo(0, guestFloatingLogText.getBottom()));
         }
+    }
+
+    private int floatingLogSize() {
+        return HostTheme.dp(activity, 48);
+    }
+
+    private int floatingLogInset() {
+        return HostTheme.dp(activity, 6);
+    }
+
+    private void installFloatingLogTouch() {
+        guestFloatingLog.setOnTouchListener((view, event) -> {
+            if (guestFloatingLogExpanded) return false;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    floatingLogDragging = false;
+                    floatingLogDownRawX = event.getRawX();
+                    floatingLogDownRawY = event.getRawY();
+                    floatingLogDownLeft = floatingLogPosX;
+                    floatingLogDownTop = floatingLogPosY;
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = event.getRawX() - floatingLogDownRawX;
+                    float dy = event.getRawY() - floatingLogDownRawY;
+                    if (!floatingLogDragging
+                            && Math.hypot(dx, dy) > floatingLogTouchSlop) {
+                        floatingLogDragging = true;
+                    }
+                    if (floatingLogDragging) {
+                        moveFloatingLogTo(floatingLogDownLeft + Math.round(dx),
+                                floatingLogDownTop + Math.round(dy));
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    if (floatingLogDragging) {
+                        floatingLogDragging = false;
+                        snapFloatingLogToEdge();
+                    } else {
+                        setFloatingLogExpanded(true);
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    floatingLogDragging = false;
+                    return true;
+                default:
+                    return false;
+            }
+        });
+    }
+
+    private void ensureFloatingLogPosition() {
+        int availW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
+        int availH = root.getHeight() - root.getPaddingTop() - root.getPaddingBottom();
+        if (availW <= 0 || availH <= 0) return;
+        int size = floatingLogSize();
+        int inset = floatingLogInset();
+        int maxX = Math.max(inset, availW - size - inset);
+        int maxY = Math.max(inset, availH - size - inset);
+        if (!floatingLogPosInitialized) {
+            floatingLogPosX = inset;
+            floatingLogPosY = Math.max(inset, (availH - size) / 2);
+            floatingLogPosInitialized = true;
+        } else {
+            floatingLogPosX = Math.max(inset, Math.min(floatingLogPosX, maxX));
+            floatingLogPosY = Math.max(inset, Math.min(floatingLogPosY, maxY));
+        }
+        if (!guestFloatingLogExpanded) {
+            applyCollapsedFloatingLogPosition();
+        }
+    }
+
+    private void applyCollapsedFloatingLogPosition() {
+        ViewGroup.LayoutParams params = guestFloatingLog.getLayoutParams();
+        FrameLayout.LayoutParams frameParams = params instanceof FrameLayout.LayoutParams
+                ? (FrameLayout.LayoutParams) params
+                : new FrameLayout.LayoutParams(floatingLogSize(), floatingLogSize());
+        frameParams.width = floatingLogSize();
+        frameParams.height = floatingLogSize();
+        frameParams.gravity = Gravity.TOP | Gravity.START;
+        frameParams.setMargins(floatingLogPosX, floatingLogPosY, 0, 0);
+        guestFloatingLog.setLayoutParams(frameParams);
+    }
+
+    private void moveFloatingLogTo(int x, int y) {
+        int availW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
+        int availH = root.getHeight() - root.getPaddingTop() - root.getPaddingBottom();
+        if (availW <= 0 || availH <= 0) return;
+        int size = floatingLogSize();
+        floatingLogPosInitialized = true;
+        floatingLogPosX = Math.max(0, Math.min(x, Math.max(0, availW - size)));
+        floatingLogPosY = Math.max(0, Math.min(y, Math.max(0, availH - size)));
+        applyCollapsedFloatingLogPosition();
+    }
+
+    private void snapFloatingLogToEdge() {
+        int availW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
+        int availH = root.getHeight() - root.getPaddingTop() - root.getPaddingBottom();
+        if (availW <= 0 || availH <= 0) return;
+        int size = floatingLogSize();
+        int inset = floatingLogInset();
+        int maxX = Math.max(inset, availW - size - inset);
+        int maxY = Math.max(inset, availH - size - inset);
+        boolean dockLeft = floatingLogPosX + size / 2 < availW / 2;
+        int targetX = dockLeft ? inset : maxX;
+        int targetY = Math.max(inset, Math.min(floatingLogPosY, maxY));
+        int snapMargin = HostTheme.dp(activity, 14);
+        if (targetY <= snapMargin) {
+            targetY = inset;
+        } else if (targetY >= maxY - snapMargin) {
+            targetY = maxY;
+        }
+        floatingLogPosX = targetX;
+        floatingLogPosY = targetY;
+        applyCollapsedFloatingLogPosition();
     }
 
     private Desktop buildDesktop(List<ApkEntry> apps, Delegate delegate) {
@@ -308,18 +443,9 @@ final class HostShell {
                 FrameLayout.LayoutParams.MATCH_PARENT, HostTheme.dp(activity, 75));
         actionParams.gravity = Gravity.TOP;
         content.addView(actionBar, actionParams);
-        TextView loading = text("正在启动 Activity…\n浮窗显示实时运行阶段", 18, HostTheme.TEXT);
-        loading.setGravity(Gravity.CENTER);
-        loading.setTypeface(Typeface.DEFAULT_BOLD);
-        loading.setBackgroundColor(0xFFF8FAFD);
-        loading.setVisibility(View.GONE);
-        FrameLayout.LayoutParams loadingParams = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        loadingParams.topMargin = HostTheme.dp(activity, 75);
-        content.addView(loading, loadingParams);
 
         return new Running(column, title, status, guestSlot, header,
-                actionBar, actionTitle, guestCard, guestCardParams, loading, surface);
+                actionBar, actionTitle, guestCard, guestCardParams, surface);
     }
 
     private FloatingLog buildFloatingLog() {
@@ -344,7 +470,10 @@ final class HostShell {
                 HostTheme.dp(activity, 4), HostTheme.dp(activity, 4));
         toggle.setVisibility(View.GONE);
         header.addView(toggle);
-        header.setOnClickListener(view -> setFloatingLogExpanded(!guestFloatingLogExpanded));
+        header.setOnClickListener(view -> {
+            if (guestFloatingLogExpanded) setFloatingLogExpanded(false);
+        });
+        header.setClickable(false);
         floating.addView(header, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -361,6 +490,15 @@ final class HostShell {
         scroll.addView(content);
         floating.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        // 贴边停靠时避免系统手势导航把拖动识别为返回手势。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            floating.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+                if (r - l > 0 && b - t > 0) {
+                    v.setSystemGestureExclusionRects(java.util.Collections.singletonList(
+                            new Rect(0, 0, r - l, b - t)));
+                }
+            });
+        }
         return new FloatingLog(floating, title, toggle, content, scroll);
     }
 
@@ -380,6 +518,6 @@ final class HostShell {
     private record Running(View view, TextView title, TextView status,
                            FrameLayout guestSlot, View header, LinearLayout actionBar,
                            TextView actionTitle, FrameLayout guestCard,
-                           FrameLayout.LayoutParams guestCardParams, TextView loading,
+                           FrameLayout.LayoutParams guestCardParams,
                            GuestSurfaceHost surfaceHost) {}
 }

@@ -95,6 +95,21 @@ Value ClsCast(VMState &state, VObject *self, const Value *args, size_t n,
   r.ref = o;
   return r;
 }
+Value ClsAsSubclass(VMState &state, VObject *self, const Value *args, size_t n,
+                    bool *ok) {
+  (void)ok;
+  VClass *k = reinterpret_cast<VClass *>(self);
+  VClass *other = (n > 0) ? reinterpret_cast<VClass *>(args[0].ref) : nullptr;
+  if (other != nullptr && k != nullptr && k->IsAssignableFrom(other)) {
+    Value r{};
+    r.ref = reinterpret_cast<ObjHeader *>(other);
+    return r;
+  }
+  ThrowClassCastException(state, other != nullptr ? other->descriptor : "null",
+                          k != nullptr ? k->descriptor : "java.lang.Object");
+  *ok = false;
+  return Value{};
+}
 Value ClsIsInterface(VMState &state, VObject *self, const Value *args, size_t n,
                      bool *ok) {
   (void)state;

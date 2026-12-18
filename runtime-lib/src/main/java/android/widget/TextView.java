@@ -45,6 +45,10 @@ public class TextView extends View {
      * 在各自子类里覆盖成各自的主题色。
      */
     private int mTextColor = 0xFF717272;
+    /** AOSP TextView 高亮色（setHighlightColor/getHighlightColor）。 */
+    private int mHighlightColor = 0x6633B5E5;
+    /** AOSP TextView 移动方法（setMovementMethod/getMovementMethod）。 */
+    private android.text.method.MovementMethod mMovementMethod;
     private int mGravity = 0;
     private int mMaxLines = Integer.MAX_VALUE;
     private InputFilter[] mFilters = new InputFilter[0];
@@ -409,6 +413,23 @@ public class TextView extends View {
         return mTextColor;
     }
 
+    /**
+     * AOSP TextView.setHighlightColor：选中文本的高亮底色。
+     *
+     * <p>缺省值对齐 AOSP 主题默认 linkTextHighlightColor（0x6633B5E5）。本 VM 不做
+     * 选区绘制，状态照常保存，宿主侧若需要可从 getter 取。
+     */
+    public void setHighlightColor(int color) {
+        if (mHighlightColor != color) {
+            mHighlightColor = color;
+            invalidate();
+        }
+    }
+
+    public int getHighlightColor() {
+        return mHighlightColor;
+    }
+
     public void setGravity(int gravity) {
         mGravity = gravity;
     }
@@ -443,9 +464,37 @@ public class TextView extends View {
                 cjkHeight);
     }
 
-    /** AOSP TextView.getLayout：本实现按需测量，不持有富文本 Layout 对象。 */
+    /**
+     * AOSP TextView.getLayout：按当前宽度与画笔即时构建一份布局。
+     *
+     * <p>此前恒返回 null，任何按 Layout 做坐标→偏移映射的调用方（LinkMovementMethod
+     * 等）都拿不到排版信息。布局按需构建、不缓存：文本/宽度变化后自然拿到新结果。
+     * 视图尚未测量（宽度 0）时按不折行处理。
+     */
     public android.text.Layout getLayout() {
-        return null;
+        int width = getWidth() - getPaddingLeft() - getPaddingRight();
+        if (width <= 0) width = Integer.MAX_VALUE / 2;
+        CharSequence text = mText == null ? "" : mText;
+        return new android.text.StaticLayout(text, mTextPaint, width,
+                android.text.Layout.Alignment.ALIGN_NORMAL, 1.0f, 0f, mIncludeFontPadding);
+    }
+
+    /**
+     * AOSP TextView.setMovementMethod：设置移动方法（链接点击/滚动/光标）。
+     *
+     * <p>文本是 Spannable 时按 AOSP 调 {@code initialize}。
+     */
+    public void setMovementMethod(android.text.method.MovementMethod movement) {
+        if (mMovementMethod == movement) return;
+        mMovementMethod = movement;
+        if (movement != null && mText instanceof android.text.Spannable) {
+            movement.initialize(this, (android.text.Spannable) mText);
+        }
+        invalidate();
+    }
+
+    public android.text.method.MovementMethod getMovementMethod() {
+        return mMovementMethod;
     }
 
     public InputFilter[] getFilters() {
@@ -500,6 +549,18 @@ public class TextView extends View {
 
     public int getMinHeight() {
         return mMinHeight;
+    }
+
+    /** Hidden framework API used by template/rich-text code paths. */
+    public void setHeight(int pixels) {
+        setMinHeight(pixels);
+        setMaxHeight(pixels);
+    }
+
+    /** Hidden framework API used by template/rich-text code paths. */
+    public void setWidth(int pixels) {
+        setMinWidth(pixels);
+        setMaxWidth(pixels);
     }
 
     public void setTypeface(Typeface typeface) {
@@ -660,5 +721,11 @@ public class TextView extends View {
 
     public int getCompoundDrawablePadding() {
         return mCompoundDrawablePadding;
+    }
+
+    public enum BufferType {
+
+
+        NORMAL, SPANNABLE, EDITABLE;
     }
 }

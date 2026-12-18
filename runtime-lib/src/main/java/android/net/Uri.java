@@ -301,11 +301,19 @@ public abstract class Uri implements Comparable<Uri> {
         }
 
         public Builder path(String path) {
+            // AOSP Uri.Builder.path：非空路径自动补前导 '/'，使
+            // Builder().scheme("res").path("0") 生成 "res:/0" 而非 "res:0"。
+            if (path != null && !path.isEmpty() && !path.startsWith("/")) {
+                path = "/" + path;
+            }
             mPath = path;
             return this;
         }
 
         public Builder encodedPath(String path) {
+            if (path != null && !path.isEmpty() && !path.startsWith("/")) {
+                path = "/" + path;
+            }
             mPath = path;
             return this;
         }

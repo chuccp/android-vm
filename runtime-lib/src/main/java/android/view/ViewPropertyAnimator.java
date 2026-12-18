@@ -19,6 +19,8 @@ public class ViewPropertyAnimator {
     private Runnable mStartAction;
     private Runnable mEndAction;
     private ValueAnimator mAnimator;
+    private boolean mAutoStartScheduled;
+    private int mStartToken;
 
     private boolean mHasAlpha;
     private boolean mHasTranslationX;
@@ -109,57 +111,83 @@ public class ViewPropertyAnimator {
         return this;
     }
 
+    // AOSP semantics: property setters schedule the animation to start on the
+    // next animation frame; callers are not required to call start(). RecyclerView's
+    // DefaultItemAnimator relies on this (view.animate().alpha(1).setDuration(...)).
+    private void scheduleAutoStart() {
+        if (mView == null || mAutoStartScheduled) return;
+        mAutoStartScheduled = true;
+        final int token = ++mStartToken;
+        mView.postOnAnimation(new Runnable() {
+            @Override
+            public void run() {
+                if (token != mStartToken || !mAutoStartScheduled) return;
+                mAutoStartScheduled = false;
+                start();
+            }
+        });
+    }
+
     public ViewPropertyAnimator alpha(float value) {
         mHasAlpha = true;
         mAlpha = value;
+        scheduleAutoStart();
         return this;
     }
 
     public ViewPropertyAnimator translationX(float value) {
         mHasTranslationX = true;
         mTranslationX = value;
+        scheduleAutoStart();
         return this;
     }
 
     public ViewPropertyAnimator translationY(float value) {
         mHasTranslationY = true;
         mTranslationY = value;
+        scheduleAutoStart();
         return this;
     }
 
     public ViewPropertyAnimator translationZ(float value) {
         mHasTranslationZ = true;
         mTranslationZ = value;
+        scheduleAutoStart();
         return this;
     }
 
     public ViewPropertyAnimator scaleX(float value) {
         mHasScaleX = true;
         mScaleX = value;
+        scheduleAutoStart();
         return this;
     }
 
     public ViewPropertyAnimator scaleY(float value) {
         mHasScaleY = true;
         mScaleY = value;
+        scheduleAutoStart();
         return this;
     }
 
     public ViewPropertyAnimator rotation(float value) {
         mHasRotation = true;
         mRotation = value;
+        scheduleAutoStart();
         return this;
     }
 
     public ViewPropertyAnimator rotationX(float value) {
         mHasRotationX = true;
         mRotationX = value;
+        scheduleAutoStart();
         return this;
     }
 
     public ViewPropertyAnimator rotationY(float value) {
         mHasRotationY = true;
         mRotationY = value;
+        scheduleAutoStart();
         return this;
     }
 
@@ -174,10 +202,13 @@ public class ViewPropertyAnimator {
     public ViewPropertyAnimator z(float value) {
         mHasZ = true;
         mZ = value;
+        scheduleAutoStart();
         return this;
     }
 
     public void start() {
+        mAutoStartScheduled = false;
+        ++mStartToken;
         if (mView == null) {
             return;
         }
@@ -218,6 +249,8 @@ public class ViewPropertyAnimator {
     }
 
     public void cancel() {
+        mAutoStartScheduled = false;
+        ++mStartToken;
         if (mAnimator != null) {
             mAnimator.cancel();
             mAnimator = null;

@@ -1310,6 +1310,25 @@ Value ClsGetTypeParameters(VMState &state, VObject *self, const Value *args,
 // InvocationTargetException 包装（target 字段 @8；ART Method.invoke 语义）
 namespace {
 void WrapInvocationTarget(VMState &state, ObjHeader *cause) {
+#if defined(__ANDROID__)
+  {
+    std::string cd = cause && cause->klass ? cause->klass->descriptor : "(null)";
+    std::string msg;
+    if (cause && cause->klass) {
+      for (VClass* kk = cause->klass; kk != nullptr; kk = kk->super_class) {
+        bool done = false;
+        for (const auto& f : kk->instance_fields) {
+          if (f.name != "detailMessage") continue;
+          ObjHeader* ms = nullptr;
+          std::memcpy(&ms, reinterpret_cast<VObject*>(cause)->field_data() + f.offset, sizeof(ms));
+          if (ms && ms->klass) msg = static_cast<VString*>(ms)->ToModifiedUtf8();
+          done = true; break;
+        }
+        if (done) break;
+      }
+    }
+  }
+#endif
   VClass *k = state.linker != nullptr
                   ? state.linker->FindClass(
                         "Ljava/lang/reflect/InvocationTargetException;")
@@ -2092,7 +2111,7 @@ Value FieldSetTypedImpl(VMState &state, VObject *self, const Value *args,
 
 // ---- java.lang.reflect.Array（lib native 面；BindWellKnownNatives 绑定）----
 // 数组创建/元素访问是 VM 原语（无字节码可从 Class 值建数组），非 JLI 逻辑；
-// 元素 = 8 字节槽（对照解释器 aget/aput），typed 变体共享 raw 读写。
+// 元素按原生宽度紧凑排布，typed 变体共享 raw 读写。
 // java.lang.invoke 裁剪家族（MethodType/MethodHandleDispatch 参数解析）与
 // juc（PriorityBlockingQueue/TimSort 等）经
 // ArrayList.toArray(Array.newInstance) 消费本面。
@@ -2118,7 +2137,7 @@ bool ArraySlotPtr(VMState &state, ObjHeader *arr_obj, int32_t idx,
   }
   VClass *comp = arr->klass->component_type;
   *type = (comp != nullptr && comp->is_primitive) ? comp->primitive_type : 'L';
-  *out = arr->data() + static_cast<size_t>(idx) * 8;
+  *out = arr->element(idx);
   return true;
 }
 
@@ -2153,10 +2172,8 @@ Value ArrayNewArrayDims(VMState &state, VClass *comp,
       Value sub_r = ArrayNewArrayDims(state, comp, sub, ok);
       if (!*ok)
         return Value{};
-      uint64_t slot =
-          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sub_r.ref));
-      std::memcpy(arr->data() + static_cast<size_t>(i) * 8, &slot,
-                  sizeof(slot));
+      arr->store_raw(i, static_cast<uint64_t>(
+                              reinterpret_cast<uintptr_t>(sub_r.ref)));
     }
   }
   Value r{};
@@ -2205,10 +2222,7 @@ Value ArrayMultiNewArray(VMState &state, VObject *self, const Value *args,
   VArray *dims_arr = static_cast<VArray *>(args[1].ref);
   std::vector<int32_t> dims;
   for (int32_t i = 0; i < dims_arr->length; i++) {
-    uint64_t slot = 0;
-    std::memcpy(&slot, dims_arr->data() + static_cast<size_t>(i) * 8,
-                sizeof(slot));
-    dims.push_back(static_cast<int32_t>(slot));
+    dims.push_back(static_cast<int32_t>(dims_arr->load_raw(i)));
   }
   if (dims.empty()) {
     state.ThrowNew("Ljava/lang/IllegalArgumentException;", "empty dims");
@@ -2245,7 +2259,8 @@ Value ArrayGetBoxed(VMState &state, VObject *self, const Value *args, size_t n,
   int32_t idx = (n > 1) ? args[1].i : 0;
   if (!ArraySlotPtr(state, n > 0 ? args[0].ref : nullptr, idx, &p, &type, ok))
     return Value{};
-  Value raw = FieldReadSlot(p, type);
+  uint64_t slot8 = static_cast<VArray*>(args[0].ref)->load_raw(idx);
+  Value raw = FieldReadSlot(reinterpret_cast<uint8_t*>(&slot8), type);
   ObjHeader *boxed = nullptr;
   if (!BoxValue(state, type, raw, &boxed)) {
     *ok = false;
@@ -2265,7 +2280,8 @@ Value ArrayGetRaw(VMState &state, VObject *self, const Value *args, size_t n,
   int32_t idx = (n > 1) ? args[1].i : 0;
   if (!ArraySlotPtr(state, n > 0 ? args[0].ref : nullptr, idx, &p, &type, ok))
     return Value{};
-  return FieldReadSlot(p, type);
+  uint64_t slot8 = static_cast<VArray*>(args[0].ref)->load_raw(idx);
+  return FieldReadSlot(reinterpret_cast<uint8_t*>(&slot8), type);
 }
 
 Value ArraySetBoxed(VMState &state, VObject *self, const Value *args, size_t n,
@@ -2282,7 +2298,9 @@ Value ArraySetBoxed(VMState &state, VObject *self, const Value *args, size_t n,
     *ok = false;
     return Value{};
   }
-  FieldWriteSlot(p, type, raw);
+  uint64_t slot8 = 0;
+  FieldWriteSlot(reinterpret_cast<uint8_t*>(&slot8), type, raw);
+  static_cast<VArray*>(args[0].ref)->store_raw(idx, slot8);
   return Value{};
 }
 
@@ -2303,7 +2321,9 @@ Value ArraySetRaw(VMState &state, VObject *self, const Value *args, size_t n,
       raw.i = args[2].i;
     }
   }
-  FieldWriteSlot(p, type, raw);
+  uint64_t slot8 = 0;
+  FieldWriteSlot(reinterpret_cast<uint8_t*>(&slot8), type, raw);
+  static_cast<VArray*>(args[0].ref)->store_raw(idx, slot8);
   return Value{};
 }
 

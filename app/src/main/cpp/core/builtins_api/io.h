@@ -103,6 +103,7 @@ Value PSPrintlnFloat(VMState& state, VObject* self, const Value* args, size_t n,
 Value PSPrintlnInt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PSPrintlnLong(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PSPrintlnNone(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PSInitNoOp(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PSPrintlnStr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 void PSWrite(VMState& state, VObject* self, const std::u16string& text, bool newline);
 Value RafNativePrepare(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

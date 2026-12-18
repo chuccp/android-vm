@@ -96,6 +96,40 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     EmitGuestLog(7, "GuestAssert", read_string(cpu.ReadX(0)));
     return finish(raise_guest_abort());
   }
+  if (name == "mkstemp") {
+    const uint64_t path_address = cpu.ReadX(0);
+    const std::string guest_template = read_string(path_address);
+    if (guest_template.size() < 6 ||
+        guest_template.compare(guest_template.size() - 6, 6, "XXXXXX") !=
+            0) {
+      return finish(set_syscall_error(EINVAL));
+    }
+    std::string host_path;
+    const int path_error = ResolveHostPath(kGuestAtFdcwd, guest_template,
+                                           false, true, &host_path);
+    if (path_error != 0)
+      return finish(set_syscall_error(path_error));
+    std::vector<char> buffer(host_path.begin(), host_path.end());
+    buffer.push_back('\0');
+    errno = 0;
+    const int host_fd = ::mkstemp(buffer.data());
+    if (host_fd < 0) {
+      return finish(set_syscall_error(errno == 0 ? EIO : errno));
+    }
+    const std::string generated_host(buffer.data());
+    const std::string suffix =
+        generated_host.substr(generated_host.size() - 6, 6);
+    if (!address_space_.Write(
+            path_address + guest_template.size() - 6, suffix.data(), 6)) {
+      ::close(host_fd);
+      return finish(set_syscall_error(EFAULT));
+    }
+    const std::string generated_guest =
+        guest_template.substr(0, guest_template.size() - 6) + suffix;
+    const uint64_t guest_fd =
+        syscalls_->RegisterGuestFd(host_fd, true, generated_guest, 2);
+    return finish(set_result(guest_fd));
+  }
   if (name == "opendir") {
     std::string path = read_string(cpu.ReadX(0));
     // POSIX 目录尾斜杠等价：/proc/self/task/ 与 /proc/self/task 同义。
@@ -234,6 +268,183 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
       return finish(set_result(0));
     }
     return finish(set_result(directory->entry_buffer));
+  }
+  if (name == "readdir_r") {
+    GuestDirectoryState *directory = guest_directory(cpu.ReadX(0));
+    const uint64_t entry = cpu.ReadX(1);
+    const uint64_t result_address = cpu.ReadX(2);
+    if (directory == nullptr) return finish(set_result(EBADF));
+    if (entry == 0 || result_address == 0) return finish(set_result(EINVAL));
+    dirent *value = nullptr;
+    std::string virtual_name;
+    uint64_t inode = 0;
+    int64_t offset = 0;
+    uint8_t type = 0;
+    if (directory->stream == nullptr) {
+      if (directory->virtual_index >= directory->virtual_names.size()) {
+        address_space_.WriteU64(result_address, 0);
+        return finish(set_result(0));
+      }
+      virtual_name = directory->virtual_names[directory->virtual_index++];
+    } else {
+      errno = 0;
+      value = ::readdir(directory->stream);
+      if (value == nullptr) {
+        if (errno != 0) return finish(set_result(errno));
+        address_space_.WriteU64(result_address, 0);
+        return finish(set_result(0));
+      }
+      virtual_name = value->d_name;
+      inode = static_cast<uint64_t>(value->d_ino);
+#if defined(__ANDROID__) || defined(__linux__)
+      offset = static_cast<int64_t>(value->d_off);
+#endif
+#if defined(DT_UNKNOWN)
+      type = value->d_type;
+#endif
+    }
+    constexpr uint64_t kGuestDirentSize = 280;
+    const size_t name_length = std::min<size_t>(virtual_name.size(), 255);
+    if (!address_space_.WriteU64(entry, inode) ||
+        !address_space_.WriteU64(entry + 8, static_cast<uint64_t>(offset)) ||
+        !address_space_.WriteU16(entry + 16,
+                                 static_cast<uint16_t>(kGuestDirentSize)) ||
+        !address_space_.WriteU8(entry + 18, type) ||
+        !address_space_.Write(entry + 19, virtual_name.c_str(),
+                              name_length + 1) ||
+        !address_space_.WriteU64(result_address, entry)) {
+      return finish(set_result(EFAULT));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "scandir") {
+    const std::string guest_path = read_string(cpu.ReadX(0));
+    const uint64_t output_namelist = cpu.ReadX(1);
+    const uint64_t filter = cpu.ReadX(2);
+    const uint64_t comparator = cpu.ReadX(3);
+    if (output_namelist == 0) return finish(set_syscall_error(EINVAL));
+    std::string host_path;
+    const int path_error = ResolveHostPath(kGuestAtFdcwd, guest_path, true,
+                                           false, &host_path);
+    if (path_error != 0) return finish(set_syscall_error(path_error));
+    DIR *directory = ::opendir(host_path.c_str());
+    if (directory == nullptr)
+      return finish(set_syscall_error(errno == 0 ? ENOENT : errno));
+    std::vector<uint64_t> entries;
+    bool failed = false;
+    for (;;) {
+      errno = 0;
+      ::dirent *value = ::readdir(directory);
+      if (value == nullptr) {
+        if (errno != 0) {
+          failed = true;
+        }
+        break;
+      }
+      constexpr uint64_t kGuestDirentSize = 280;
+      const uint64_t entry = AllocateGuest(kGuestDirentSize, 8, error);
+      if (entry == 0) {
+        failed = true;
+        break;
+      }
+      const size_t name_length = std::min<size_t>(std::strlen(value->d_name), 255);
+      const uint64_t inode = static_cast<uint64_t>(value->d_ino);
+      const uint64_t offset = static_cast<uint64_t>(value->d_off);
+      const uint8_t type =
+#if defined(DT_UNKNOWN)
+          value->d_type;
+#else
+          0;
+#endif
+      if (!address_space_.WriteU64(entry, inode) ||
+          !address_space_.WriteU64(entry + 8, offset) ||
+          !address_space_.WriteU16(entry + 16,
+                                   static_cast<uint16_t>(kGuestDirentSize)) ||
+          !address_space_.WriteU8(entry + 18, type) ||
+          !address_space_.Write(entry + 19, value->d_name, name_length + 1)) {
+        ReleaseGuestAllocation(entry);
+        failed = true;
+        break;
+      }
+      if (filter != 0) {
+        A64CallResult filtered = cpu.CallNested(filter, {entry});
+        if (!filtered.ok) {
+          ReleaseGuestAllocation(entry);
+          if (error != nullptr) {
+            *error = "nativevm: scandir filter failed";
+            if (!filtered.error.empty()) *error += ": " + filtered.error;
+          }
+          ::closedir(directory);
+          for (uint64_t address : entries) ReleaseGuestAllocation(address);
+          return finish(false);
+        }
+        if (filtered.value == 0) {
+          ReleaseGuestAllocation(entry);
+          continue;
+        }
+      }
+      entries.push_back(entry);
+    }
+    ::closedir(directory);
+    if (failed) {
+      for (uint64_t address : entries) ReleaseGuestAllocation(address);
+      return finish(set_syscall_error(EIO));
+    }
+    const uint64_t pointer_array =
+        AllocateGuest((entries.size() + 1) * sizeof(uint64_t), 8, error);
+    if (pointer_array == 0) {
+      for (uint64_t address : entries) ReleaseGuestAllocation(address);
+      return finish(set_syscall_error(ENOMEM));
+    }
+    for (size_t index = 0; index < entries.size(); ++index) {
+      address_space_.WriteU64(pointer_array + index * 8, entries[index]);
+    }
+    address_space_.WriteU64(pointer_array + entries.size() * 8, 0);
+    if (comparator != 0) {
+      auto compare_entries = [&](uint64_t left_slot, uint64_t right_slot,
+                                 int32_t *order) -> bool {
+        A64CallResult compared =
+            cpu.CallNested(comparator, {left_slot, right_slot});
+        if (!compared.ok) {
+          if (error != nullptr) {
+            *error = "nativevm: scandir comparator failed";
+            if (!compared.error.empty()) *error += ": " + compared.error;
+          }
+          return false;
+        }
+        *order = static_cast<int32_t>(static_cast<uint32_t>(compared.value));
+        return true;
+      };
+      for (size_t end = entries.size(); end > 1; --end) {
+        bool swapped = false;
+        for (size_t index = 0; index + 1 < end; ++index) {
+          const uint64_t left_slot = pointer_array + index * 8;
+          const uint64_t right_slot = left_slot + 8;
+          int32_t order = 0;
+          if (!compare_entries(left_slot, right_slot, &order)) {
+            for (uint64_t address : entries) ReleaseGuestAllocation(address);
+            ReleaseGuestAllocation(pointer_array);
+            return finish(false);
+          }
+          if (order > 0) {
+            uint64_t left = 0;
+            uint64_t right = 0;
+            address_space_.ReadU64(left_slot, &left);
+            address_space_.ReadU64(right_slot, &right);
+            address_space_.WriteU64(left_slot, right);
+            address_space_.WriteU64(right_slot, left);
+            swapped = true;
+          }
+        }
+        if (!swapped) break;
+      }
+    }
+    if (!address_space_.WriteU64(output_namelist, pointer_array)) {
+      ReleaseGuestAllocation(pointer_array);
+      for (uint64_t address : entries) ReleaseGuestAllocation(address);
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(static_cast<uint64_t>(entries.size())));
   }
   if (name == "closedir") {
     const uint64_t handle = cpu.ReadX(0);
@@ -380,6 +591,45 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
       number = syscall_numbers::kGetsockname;
     return finish(dispatch_syscall(number, arguments, true));
   }
+  if (name == "clone") {
+    const uint64_t callback = cpu.ReadX(0);
+    const uint32_t flags = static_cast<uint32_t>(cpu.ReadX(2));
+    const uint64_t callback_argument = cpu.ReadX(3);
+    constexpr uint32_t kCloneVm = 0x00000100;
+    constexpr uint32_t kCloneThread = 0x00010000;
+    if (callback == 0 || (flags & (kCloneVm | kCloneThread)) != 0) {
+      return finish(set_syscall_error(ENOSYS));
+    }
+    const uint32_t child_pid =
+        child_pid_allocator_ != nullptr
+            ? child_pid_allocator_(child_pid_allocator_ctx_)
+            : ++next_fork_pid_;
+    errno = 0;
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      forked_child_process_ = true;
+      process_virtual_parent_pid_ = process_virtual_pid_ != 0
+                                        ? process_virtual_pid_
+                                        : static_cast<uint32_t>(::getppid());
+      process_virtual_pid_ = child_pid;
+      syscalls_->SetProcessIdentity(
+          process_virtual_pid_, process_virtual_parent_pid_,
+          process_virtual_uid_, process_virtual_group_id_,
+          process_virtual_session_id_);
+      signals_->SetProcessIdentity(process_virtual_pid_);
+      syscalls_->SetForkedChild(true);
+      A64CallResult called = cpu.CallNested(callback, {callback_argument});
+      ::_exit(called.ok ? static_cast<int>(called.value & 0xff) : 127);
+    } else if (pid > 0) {
+      std::lock_guard<std::mutex> lock(process_children_mutex_);
+      guest_to_host_child_pid_[child_pid] = pid;
+      host_to_guest_child_pid_[pid] = child_pid;
+      guest_child_process_group_[child_pid] = process_virtual_group_id_;
+      guest_child_session_id_[child_pid] = process_virtual_session_id_;
+    }
+    return finish(pid < 0 ? set_syscall_error(errno == 0 ? EAGAIN : errno)
+                          : set_result(static_cast<uint64_t>(child_pid)));
+  }
   if (name == "fork") {
     const uint32_t child_pid =
         child_pid_allocator_ != nullptr
@@ -431,6 +681,13 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     if (cpu.ReadX(0) != 0)
       address_space_.WriteU32(cpu.ReadX(0), status);
     return finish(set_result(static_cast<uint64_t>(guest_result)));
+  }
+  if (name == "execl") {
+    // 仅崩溃转储子进程会走 exec 辅助路径；未处于 fork 子进程时无可用
+    // guest 可执行映像，按 ENOSYS 失败。
+    if (!forked_child_process_)
+      return finish(set_negative_result(ENOSYS));
+    return finish(set_negative_result(ENOSYS));
   }
   if (name == "execv") {
     if (!forked_child_process_)
@@ -635,6 +892,64 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
   }
   if (name == "sscanf" || name == "swprintf")
     return finish(set_result(0));
+  if (name == "atof") {
+    const std::string text = read_string(cpu.ReadX(0));
+    cpu.SetDoubleReturn(std::strtod(text.c_str(), nullptr));
+    return finish(true);
+  }
+  if (name == "alphasort") {
+    uint64_t left_entry = 0;
+    uint64_t right_entry = 0;
+    if (!address_space_.ReadU64(cpu.ReadX(0), &left_entry) ||
+        !address_space_.ReadU64(cpu.ReadX(1), &right_entry)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    auto dirent_name = [&](uint64_t entry) {
+      std::string value;
+      for (size_t i = 0; i < 256; ++i) {
+        uint8_t c = 0;
+        if (!address_space_.Read(entry + 19 + i, &c, 1) || c == 0) break;
+        value.push_back(static_cast<char>(c));
+      }
+      return value;
+    };
+    const int cmp = dirent_name(left_entry).compare(dirent_name(right_entry));
+    return finish(set_result(static_cast<uint64_t>(static_cast<int64_t>(cmp))));
+  }
+  if (name == "getrusage") {
+    struct rusage host {};
+    if (::getrusage(static_cast<int>(cpu.ReadX(0)), &host) != 0) {
+      return finish(set_syscall_error(errno));
+    }
+    const uint64_t output = cpu.ReadX(1);
+    uint8_t usage[144] = {};
+    auto put64 = [&](size_t offset, uint64_t value) {
+      std::memcpy(usage + offset, &value, sizeof(value));
+    };
+    put64(0, static_cast<uint64_t>(host.ru_utime.tv_sec));
+    put64(8, static_cast<uint64_t>(host.ru_utime.tv_usec));
+    put64(16, static_cast<uint64_t>(host.ru_stime.tv_sec));
+    put64(24, static_cast<uint64_t>(host.ru_stime.tv_usec));
+#if defined(__APPLE__)
+    put64(32, static_cast<uint64_t>(host.ru_maxrss) / 1024);
+#else
+    put64(32, static_cast<uint64_t>(host.ru_maxrss));
+#endif
+    put64(64, static_cast<uint64_t>(host.ru_minflt));
+    put64(72, static_cast<uint64_t>(host.ru_majflt));
+    put64(80, static_cast<uint64_t>(host.ru_nswap));
+    put64(88, static_cast<uint64_t>(host.ru_inblock));
+    put64(96, static_cast<uint64_t>(host.ru_oublock));
+    put64(104, static_cast<uint64_t>(host.ru_msgsnd));
+    put64(112, static_cast<uint64_t>(host.ru_msgrcv));
+    put64(120, static_cast<uint64_t>(host.ru_nsignals));
+    put64(128, static_cast<uint64_t>(host.ru_nvcsw));
+    put64(136, static_cast<uint64_t>(host.ru_nivcsw));
+    if (!address_space_.Write(output, usage, sizeof(usage))) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(0));
+  }
   if (name == "strtod" || name == "strtof" || name == "strtold") {
     const std::string text = read_string(cpu.ReadX(0));
     char *end = nullptr;
@@ -702,7 +1017,70 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     return finish(set_result(0));
   }
   if (name == "__stack_chk_fail") {
-    EmitGuestLog(7, "GuestAbort", "stack canary failure");
+    // 诊断：区分「真实栈破坏」与「守卫值前后不一致」。
+    // NDK/Bionic 代码的 canary 走 TPIDR_EL0+0x28（mrs + ldr），不是 __stack_chk_guard
+    // 全局符号，所以两个来源都要打印：当前 TLS 守卫值、失败帧里保存的 canary 槽。
+    auto hex = [](uint64_t value) {
+      char text[24];
+      std::snprintf(text, sizeof(text), "%llx",
+                    static_cast<unsigned long long>(value));
+      return std::string(text);
+    };
+    const uint64_t pc = cpu.context().pc;
+    const uint64_t lr = cpu.ReadX(30);
+    const uint64_t sp = cpu.context().sp;
+    const uint64_t x29 = cpu.ReadX(29);
+    const uint64_t tpidr = cpu.context().tpidr_el0;
+    uint64_t tls_guard = 0;
+    const bool has_tls_guard = address_space_.ReadU64(tpidr + 0x28, &tls_guard);
+    uint64_t frame_canary = 0;
+    const bool has_frame_canary =
+        x29 >= 0x58 && address_space_.ReadU64(x29 - 0x58, &frame_canary);
+    std::string detail = "stack canary failure pc=0x" + hex(pc) + " [" +
+                         owner.FindModulePathAt(pc) + "] lr=0x" + hex(lr) +
+                         " [" + owner.FindModulePathAt(lr) + "] sp=0x" +
+                         hex(sp) + " x29=0x" + hex(x29) +
+                         " stack_top=0x" + hex(cpu.context().stack_top);
+    if (current_thread != nullptr) {
+      const uint64_t base = current_thread->stack_base();
+      detail += " stack_base=0x" + hex(base) + " stack_size=0x" +
+                hex(current_thread->stack_size()) + " headroom=" +
+                (sp >= base ? "0x" + hex(sp - base) : std::string("<underflow>"));
+    }
+    detail += " tpidr=0x" + hex(tpidr) + " tls_guard=" +
+              (has_tls_guard ? "0x" + hex(tls_guard)
+                             : std::string("<unreadable>")) +
+              " frame_canary[x29-0x58]=" +
+              (has_frame_canary ? "0x" + hex(frame_canary)
+                                : std::string("<unreadable>"));
+    // 失败帧里是否还留着当前守卫值：留着 = 守卫在函数进出之间变了（误报）；
+    // 没有 = 帧里的 canary 槽真被写坏（真实栈破坏）。
+    std::string hits;
+    int hit_count = 0;
+    for (int index = 0; index < 1024; ++index) {
+      uint64_t word = 0;
+      if (!address_space_.ReadU64(sp + static_cast<uint64_t>(index) * 8,
+                                  &word)) {
+        break;
+      }
+      if (has_tls_guard && word == tls_guard) {
+        if (hit_count < 16) hits += " +" + std::to_string(index * 8);
+        ++hit_count;
+      }
+    }
+    detail += " tls_guard_hits=" + std::to_string(hit_count);
+    if (!hits.empty()) detail += " at" + hits;
+    for (int index = 0; index < 40; ++index) {
+      uint64_t word = 0;
+      if (!address_space_.ReadU64(sp + static_cast<uint64_t>(index) * 8,
+                                  &word)) {
+        break;
+      }
+      detail += "\n  [sp+" + std::to_string(index * 8) + "] 0x" + hex(word);
+      const std::string module = owner.FindModulePathAt(word);
+      if (!module.empty()) detail += " " + module;
+    }
+    EmitGuestLog(7, "GuestAbort", detail);
     return finish(raise_guest_abort());
   }
 

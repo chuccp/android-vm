@@ -1,0 +1,38 @@
+package android.telephony;
+
+/**
+ * Guest 侧 android.telephony.CellInfoNr（AOSP 公开面补齐）。
+ *
+ * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
+ * 无对应后端时不伪造数据。
+ */
+public final class CellInfoNr extends android.telephony.CellInfo {
+
+    public static final android.os.Parcelable.Creator CREATOR = null;
+
+    public CellInfoNr() {
+    }
+
+    public android.telephony.CellIdentity getCellIdentity() {
+        return null;
+    }
+
+    public android.telephony.CellSignalStrength getCellSignalStrength() {
+        return null;
+    }
+
+    public int hashCode() {
+        return 0;
+    }
+
+    public boolean equals(java.lang.Object a0) {
+        return false;
+    }
+
+    public java.lang.String toString() {
+        return null;
+    }
+
+    public void writeToParcel(android.os.Parcel a0, int a1) {
+    }
+}

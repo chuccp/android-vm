@@ -128,8 +128,7 @@ Value WrapEglNative(VMState &state, const char *descriptor, uintptr_t value) {
 void WriteIntArray(VArray *array, int32_t offset, int32_t value) {
   if (array == nullptr || offset < 0 || offset >= array->length)
     return;
-  std::memcpy(array->data() + static_cast<size_t>(offset) * 8, &value,
-              sizeof(value));
+  array->store_raw(offset, static_cast<uint32_t>(value));
 }
 
 std::vector<EGLint> ReadEglAttributes(VArray *array, int32_t offset) {
@@ -137,9 +136,7 @@ std::vector<EGLint> ReadEglAttributes(VArray *array, int32_t offset) {
   if (array == nullptr || offset < 0 || offset >= array->length)
     return attributes;
   for (int32_t index = offset; index < array->length; ++index) {
-    EGLint value = 0;
-    std::memcpy(&value, array->data() + static_cast<size_t>(index) * 8,
-                sizeof(value));
+    EGLint value = static_cast<int32_t>(array->load_raw(index));
     attributes.push_back(value);
     if (value == EGL_NONE)
       break;

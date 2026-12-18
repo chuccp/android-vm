@@ -95,10 +95,14 @@ public class Configuration implements Parcelable, Comparable<Configuration> {
         this.navigationHidden = o.navigationHidden;
         this.screenLayout = o.screenLayout;
         this.uiMode = o.uiMode;
+        this.hardKeyboardHidden = o.hardKeyboardHidden;
         this.screenWidthDp = o.screenWidthDp;
         this.screenHeightDp = o.screenHeightDp;
         this.smallestScreenWidthDp = o.smallestScreenWidthDp;
+        this.densityDpi = o.densityDpi;
         this.density = o.density;
+        this.colorMode = o.colorMode;
+        this.seq = o.seq;
     }
 
     public void setToDefaults() {
@@ -157,7 +161,61 @@ public class Configuration implements Parcelable, Comparable<Configuration> {
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeFloat(fontScale);
+        dest.writeInt(mcc);
+        dest.writeInt(mnc);
+        dest.writeSerializable(locale);
+        dest.writeInt(orientation);
+        dest.writeInt(touchscreen);
+        dest.writeInt(keyboard);
+        dest.writeInt(keyboardHidden);
+        dest.writeInt(hardKeyboardHidden);
+        dest.writeInt(navigation);
+        dest.writeInt(navigationHidden);
+        dest.writeInt(screenLayout);
+        dest.writeInt(uiMode);
+        dest.writeInt(screenWidthDp);
+        dest.writeInt(screenHeightDp);
+        dest.writeInt(smallestScreenWidthDp);
+        dest.writeInt(densityDpi);
+        dest.writeFloat(density);
+        dest.writeInt(colorMode);
+        dest.writeInt(seq);
     }
+
+    public static final Parcelable.Creator<Configuration> CREATOR =
+            new Parcelable.Creator<Configuration>() {
+                @Override
+                public Configuration createFromParcel(Parcel source) {
+                    Configuration c = new Configuration();
+                    c.fontScale = source.readFloat();
+                    c.mcc = source.readInt();
+                    c.mnc = source.readInt();
+                    c.locale = (Locale) source.readSerializable();
+                    c.orientation = source.readInt();
+                    c.touchscreen = source.readInt();
+                    c.keyboard = source.readInt();
+                    c.keyboardHidden = source.readInt();
+                    c.hardKeyboardHidden = source.readInt();
+                    c.navigation = source.readInt();
+                    c.navigationHidden = source.readInt();
+                    c.screenLayout = source.readInt();
+                    c.uiMode = source.readInt();
+                    c.screenWidthDp = source.readInt();
+                    c.screenHeightDp = source.readInt();
+                    c.smallestScreenWidthDp = source.readInt();
+                    c.densityDpi = source.readInt();
+                    c.density = source.readFloat();
+                    c.colorMode = source.readInt();
+                    c.seq = source.readInt();
+                    return c;
+                }
+
+                @Override
+                public Configuration[] newArray(int size) {
+                    return new Configuration[size];
+                }
+            };
 
     /** AOSP Configuration.getLocales()（AppCompat/资源配置链消费面）。 */
     public android.os.LocaleList getLocales() {

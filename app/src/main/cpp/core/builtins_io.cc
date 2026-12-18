@@ -485,9 +485,9 @@ Value FISReadBytes(VMState& state, VObject* self, const Value* args, size_t n, b
     *ok = false;
     return Value{};
   }
-  for (ssize_t i = 0; i < r; i++) {
-    uint64_t slot = tmp[static_cast<size_t>(i)];  // kWord 槽：低字节有效
-    std::memcpy(buf->data() + (static_cast<size_t>(off) + i) * 8, &slot, sizeof(slot));
+  if (r > 0) {
+    std::memcpy(buf->data() + static_cast<size_t>(off), tmp.data(),
+                static_cast<size_t>(r));
   }
   Value out{};
   // EOF 口径与单字节 FISRead0 统一（Android/InputStream：len>0 且读到尾
@@ -653,11 +653,8 @@ Value FOSWriteBytes(VMState& state, VObject* self, const Value* args, size_t n, 
   }
   if (len == 0) return Value{};
   std::vector<unsigned char> tmp(static_cast<size_t>(len));
-  for (int32_t i = 0; i < len; i++) {
-    uint64_t slot = 0;
-    std::memcpy(&slot, buf->data() + (static_cast<size_t>(off) + i) * 8, sizeof(slot));
-    tmp[static_cast<size_t>(i)] = static_cast<unsigned char>(slot & 0xffu);
-  }
+  std::memcpy(tmp.data(), buf->data() + static_cast<size_t>(off),
+              static_cast<size_t>(len));
   int32_t hostfd = FDHostFd(fdobj);
   size_t sent = 0;
   while (sent < tmp.size()) {

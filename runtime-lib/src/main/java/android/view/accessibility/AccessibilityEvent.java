@@ -107,5 +107,28 @@ public class AccessibilityEvent extends AccessibilityRecord {
 
     @Override
     public void writeToParcel(Parcel parcel, int flags) {
+        super.writeToParcel(parcel, flags);
+        parcel.writeInt(mEventType);
+        parcel.writeInt(mContentChangeTypes);
+        parcel.writeValue(mBeforeText);
     }
+
+    public static final Parcelable.Creator<AccessibilityEvent> CREATOR =
+            new Parcelable.Creator<AccessibilityEvent>() {
+                @Override
+                public AccessibilityEvent createFromParcel(Parcel parcel) {
+                    AccessibilityEvent event = new AccessibilityEvent();
+                    event.readFromParcel(parcel);
+                    event.mEventType = parcel.readInt();
+                    event.mContentChangeTypes = parcel.readInt();
+                    event.mBeforeText = (CharSequence) parcel.readValue(
+                            AccessibilityEvent.class.getClassLoader());
+                    return event;
+                }
+
+                @Override
+                public AccessibilityEvent[] newArray(int size) {
+                    return new AccessibilityEvent[size];
+                }
+            };
 }

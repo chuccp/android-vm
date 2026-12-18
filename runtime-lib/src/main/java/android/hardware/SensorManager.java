@@ -216,4 +216,17 @@ public class SensorManager {
             }
         }
     }
+
+    public class DynamicSensorCallback {
+
+
+        public DynamicSensorCallback() {
+        }
+
+        public void onDynamicSensorConnected(android.hardware.Sensor a0) {
+        }
+
+        public void onDynamicSensorDisconnected(android.hardware.Sensor a0) {
+        }
+    }
 }

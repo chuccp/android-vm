@@ -23,8 +23,6 @@ public class StandardCharsets extends CharsetProvider {
 
     private static void put(Charset cs, String... names) {
         try {
-            android.util.Log.i("DexVmCharset", "put " + (cs == null ? "NULL"
-                    : cs.name()) + " first=" + (names.length > 0 ? names[0] : ""));
         } catch (Throwable ignored) {
         }
         ALL.add(cs);
@@ -38,13 +36,8 @@ public class StandardCharsets extends CharsetProvider {
 
     static {
         try {
-            android.util.Log.i("DexVmCharset", "precheck US_ASCII.INSTANCE="
-                    + US_ASCII.INSTANCE);
             US_ASCII probe = new US_ASCII();
-            android.util.Log.i("DexVmCharset", "probe ok name=" + probe.name()
-                    + " aliasCount=" + probe.aliases().size());
         } catch (Throwable t) {
-            android.util.Log.w("DexVmCharset", "probe FAIL " + t);
         }
         put(UTF_8.INSTANCE, "UTF-8", "UTF8", "unicode-1-1-utf-8");
         put(ISO_8859_1.INSTANCE, "ISO-8859-1", "ISO8859-1", "8859_1", "ISO_8859-1", "latin1",
@@ -58,8 +51,6 @@ public class StandardCharsets extends CharsetProvider {
         put(UTF_32BE.INSTANCE, "UTF-32BE", "UTF_32BE", "X-UTF-32BE");
         put(UTF_32LE.INSTANCE, "UTF-32LE", "UTF_32LE", "X-UTF-32LE");
         try {
-            android.util.Log.i("DexVmCharset", "registry size=" + BY_NAME.size()
-                    + " us-ascii=" + BY_NAME.get("us-ascii"));
         } catch (Throwable ignored) {
         }
     }
@@ -75,8 +66,6 @@ public class StandardCharsets extends CharsetProvider {
         Charset cs = BY_NAME.get(charsetName.toLowerCase(Locale.ROOT));
         if (cs == null) {
             try {
-                android.util.Log.i("DexVmCharset", "miss '" + charsetName
-                        + "' size=" + BY_NAME.size());
             } catch (Throwable ignored) {
             }
         }

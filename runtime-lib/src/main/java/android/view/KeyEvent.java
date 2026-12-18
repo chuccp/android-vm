@@ -95,7 +95,7 @@ public class KeyEvent extends InputEvent {
     private final long mEventTime;
     private final int mMetaState;
     private final int mRepeatCount;
-    private final int mDeviceId = -1;
+    private final int mDeviceId;
     private final int mScanCode;
     private final int mFlags;
 
@@ -129,6 +129,7 @@ public class KeyEvent extends InputEvent {
         this.mScanCode = scancode;
         this.mFlags = flags;
         this.mCharacters = null;
+        this.mDeviceId = -1;
     }
 
     public KeyEvent(long downTime, String characters, int deviceId, int flags) {
@@ -141,6 +142,7 @@ public class KeyEvent extends InputEvent {
         this.mMetaState = 0;
         this.mScanCode = 0;
         this.mFlags = flags;
+        this.mDeviceId = -1;
     }
 
     public static KeyEvent changeFlags(KeyEvent event, int flags) {
@@ -295,7 +297,43 @@ public class KeyEvent extends InputEvent {
         return 0;
     }
 
+    private KeyEvent(Parcel in) {
+        mDownTime = in.readLong();
+        mEventTime = in.readLong();
+        mAction = in.readInt();
+        mKeyCode = in.readInt();
+        mCharacters = in.readString();
+        mMetaState = in.readInt();
+        mRepeatCount = in.readInt();
+        mDeviceId = in.readInt();
+        mScanCode = in.readInt();
+        mFlags = in.readInt();
+    }
+
     @Override
     public void writeToParcel(Parcel out, int flags) {
+        out.writeLong(mDownTime);
+        out.writeLong(mEventTime);
+        out.writeInt(mAction);
+        out.writeInt(mKeyCode);
+        out.writeString(mCharacters);
+        out.writeInt(mMetaState);
+        out.writeInt(mRepeatCount);
+        out.writeInt(mDeviceId);
+        out.writeInt(mScanCode);
+        out.writeInt(mFlags);
     }
+
+    public static final Parcelable.Creator<KeyEvent> CREATOR =
+            new Parcelable.Creator<KeyEvent>() {
+                @Override
+                public KeyEvent createFromParcel(Parcel in) {
+                    return new KeyEvent(in);
+                }
+
+                @Override
+                public KeyEvent[] newArray(int size) {
+                    return new KeyEvent[size];
+                }
+            };
 }

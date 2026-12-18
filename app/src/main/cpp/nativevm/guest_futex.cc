@@ -1,5 +1,10 @@
 #include "nativevm/guest_futex.h"
 
+// core 侧 GC 安全点登记（builtins_thread.cc）：guest Java 线程阻塞在 futex/sem/cond/
+// barrier 期间不算「没到安全点」。声明必须在文件作用域。
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
+
 #include <cerrno>
 #include <utility>
 
@@ -76,11 +81,14 @@ int GuestFutexTable::Wait(uint64_t address, GuestThread* thread,
     return waiter->woken || thread->should_cancel_at_point();
   };
   bool completed = true;
+  // 阻塞期间本线程不跑字节码，必须登记成 GC 安全点，否则 BeginGcStw 会一直等它。
+  DexVmGuestNativeBlockBegin();
   if (timed) {
     completed = waiter->changed.wait_until(lock, deadline, ready);
   } else {
     waiter->changed.wait(lock, ready);
   }
+  DexVmGuestNativeBlockEnd();
   if (waiter->queued) RemoveWaiterLocked(waiter);
   if (waiter->woken) return 0;
   if (thread->should_cancel_at_point()) return ECANCELED;

@@ -23,6 +23,7 @@ public class Activity extends ContextThemeWrapper {
     int mThemeResId;
     private CharSequence mTitle = "";
     private int mRequestedOrientation = -1;
+    private boolean mFinished;
 
     public Activity() {
         super();
@@ -34,6 +35,72 @@ public class Activity extends ContextThemeWrapper {
         mActivityThread = activityThread;
         mInstrumentation = instrumentation;
         mIntent = intent;
+    }
+
+    // AOSP Activity.perform*：由框架生命周期驱动调用，内部按
+    // Pre → onXxx → dispatchXxx → Post 顺序派发 Application.ActivityLifecycleCallbacks。
+    // 应用层（含工具库的「当前前台 Activity / Activity 栈」注册表）依赖这些回调。
+    protected void performCreate(Bundle savedInstanceState) {
+        Application app = getApplication();
+        if (app != null) app.dispatchActivityPreCreated(this, savedInstanceState);
+        onCreate(savedInstanceState);
+        if (app != null) app.dispatchActivityCreated(this, savedInstanceState);
+        if (app != null) app.dispatchActivityPostCreated(this, savedInstanceState);
+    }
+
+    protected void performStart() {
+        Application app = getApplication();
+        if (app != null) app.dispatchActivityPreStarted(this);
+        onStart();
+        if (app != null) app.dispatchActivityStarted(this);
+        if (app != null) app.dispatchActivityPostStarted(this);
+    }
+
+    protected void performRestart() {
+        onRestart();
+    }
+
+    protected void performResume() {
+        Application app = getApplication();
+        if (app != null) app.dispatchActivityPreResumed(this);
+        onResume();
+        if (app != null) app.dispatchActivityResumed(this);
+        if (app != null) app.dispatchActivityPostResumed(this);
+    }
+
+    protected void performPause() {
+        Application app = getApplication();
+        if (app != null) app.dispatchActivityPrePaused(this);
+        onPause();
+        if (app != null) app.dispatchActivityPaused(this);
+        if (app != null) app.dispatchActivityPostPaused(this);
+    }
+
+    protected void performStop() {
+        Application app = getApplication();
+        if (app != null) app.dispatchActivityPreStopped(this);
+        onStop();
+        if (app != null) app.dispatchActivityStopped(this);
+        if (app != null) app.dispatchActivityPostStopped(this);
+    }
+
+    protected void performDestroy() {
+        Application app = getApplication();
+        if (app != null) app.dispatchActivityPreDestroyed(this);
+        onDestroy();
+        if (app != null) app.dispatchActivityDestroyed(this);
+        if (app != null) app.dispatchActivityPostDestroyed(this);
+    }
+
+    protected void performSaveInstanceState(Bundle outState) {
+        Application app = getApplication();
+        if (app != null) app.dispatchActivityPreSaveInstanceState(this, outState);
+        onSaveInstanceState(outState);
+        if (app != null) app.dispatchActivitySaveInstanceState(this, outState);
+        if (app != null) app.dispatchActivityPostSaveInstanceState(this, outState);
+    }
+
+    protected void onSaveInstanceState(Bundle outState) {
     }
 
     protected void onCreate(Bundle savedInstanceState) {
@@ -196,7 +263,7 @@ public class Activity extends ContextThemeWrapper {
     }
 
     public boolean isFinishing() {
-        return false;
+        return mFinished;
     }
 
     public Object getLastNonConfigurationInstance() {
@@ -212,6 +279,8 @@ public class Activity extends ContextThemeWrapper {
     }
 
     public void finish() {
+        mFinished = true;
+        VmHostActivity.finish(this);
     }
 
     public void finishAffinity() {

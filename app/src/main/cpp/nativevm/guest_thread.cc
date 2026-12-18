@@ -8,11 +8,34 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <limits>
+#include <pthread.h>
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
+// 必须声明在文件作用域：放进匿名命名空间会变成内部链接实体，链接不到
+// a64_cpu_jit.cc 里的定义。
+extern "C" void DexVmEnsureThreadSignalStack();
 
 namespace dexvm::nativevm {
 namespace {
+
+// guest 宿主线程必须能收到同步故障信号。std::thread 继承创建者的信号掩码，被屏蔽的
+// 同步故障（SIGSEGV/SIGBUS/SIGILL/SIGFPE）内核不会排队等投递，而是直接按默认动作
+// 结束进程——没有任何处理器跑过，也没有 tombstone。
+void UnblockCrashSignalsForCarrier() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGSEGV);
+  sigaddset(&set, SIGBUS);
+  sigaddset(&set, SIGILL);
+  sigaddset(&set, SIGFPE);
+  pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+}
 
 constexpr uint64_t kGuestStackSize = 1024 * 1024;
 constexpr uint64_t kGuestTlsSize = 64 * 1024;
@@ -385,7 +408,25 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
     thread->started_ = true;
   }
   thread->carrier_ = std::thread([this, thread, pc, arguments] {
+    // 每个 guest 宿主线程都要能跑故障处理器：解除继承来的崩溃信号屏蔽，并装好
+    // 备用信号栈（SA_ONSTACK）。缺任何一项，guest 原生故障都会静默带走宿主进程。
+    UnblockCrashSignalsForCarrier();
+    DexVmEnsureThreadSignalStack();
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
+                        "guest-thread start tid=%u host_tid=%d pc=0x%llx",
+                        thread->tid(), static_cast<int>(::gettid()),
+                        static_cast<unsigned long long>(pc));
+#endif
     GuestThreadResult result = Run(thread, pc, arguments);
+#if defined(__ANDROID__)
+    __android_log_print(
+        ANDROID_LOG_INFO, "DexVmSem",
+        "guest-thread exit tid=%u host_tid=%d ok=%d term=%d steps=%llu err=%s",
+        thread->tid(), static_cast<int>(::gettid()), result.ok ? 1 : 0,
+        static_cast<int>(result.termination),
+        static_cast<unsigned long long>(result.steps), result.error.c_str());
+#endif
     GuestThread *previous = g_current_thread;
     g_current_thread = thread;
     if ((result.ok || result.termination != A64CallTermination::kReturned) &&

@@ -119,6 +119,19 @@ struct ManifestInfo {
   bool large_heap = false;   // android:largeHeap
   bool has_code = true;      // android:hasCode
   int32_t application_theme = 0;  // <application android:theme> 资源 id
+  // <application> 标签/图标等 PackageItemInfo/ApplicationInfo 投影源。
+  // label/description 这类属性既可能是 @string 引用，也可能是内联字符串；
+  // 引用值进 *_res（AOSP labelRes/icon/descriptionRes），内联值进字符串槽。
+  int32_t application_label_res = 0;
+  int32_t application_icon = 0;
+  int32_t application_round_icon = 0;
+  int32_t application_logo = 0;
+  int32_t application_banner = 0;
+  int32_t application_description_res = 0;
+  std::string application_label;
+  std::string application_description;
+  std::string application_process_name;
+  bool application_enabled = true;
 };
 
 class Session {

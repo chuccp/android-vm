@@ -656,10 +656,9 @@ int main(int argc, char** argv) {
     float m[6] = {2, 0, 0, 2, 1, 1};
     canvas.SetMatrix6(m);
     canvas.Restore();
-    int32_t bits[2 * 2 * 2];  // 2x2，8 字节/元素槽
+    int32_t bits[2 * 2];  // 2x2，int[] 紧凑 4 字节/元素
     for (int i = 0; i < 4; i++) {
-      uint32_t px = 0xFF000000u + i;
-      std::memcpy(&bits[i * 2], &px, sizeof(px));
+      bits[i] = static_cast<int32_t>(0xFF000000u + i);
     }
     canvas.DrawBitmapBlock(bits, 2, 2, 0, 0, 2, 2, 0, 0, 8, 8);
     const std::vector<DrawCommand>& s2 = GlobalProtocolSink().stream();

@@ -12,7 +12,7 @@ public final class ColorStateList implements Parcelable {
     public static final Creator<ColorStateList> CREATOR = new Creator<ColorStateList>() {
         @Override
         public ColorStateList createFromParcel(Parcel source) {
-            return new ColorStateList();
+            return readFromParcel(source);
         }
 
         @Override
@@ -108,6 +108,30 @@ public final class ColorStateList implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        if (mStateSpecs == null) {
+            dest.writeInt(-1);
+        } else {
+            dest.writeInt(mStateSpecs.length);
+            for (int[] spec : mStateSpecs) {
+                dest.writeIntArray(spec);
+            }
+        }
+        dest.writeIntArray(mStateColors);
+        dest.writeInt(mDefaultColor);
+    }
+
+    private static ColorStateList readFromParcel(Parcel source) {
+        int count = source.readInt();
+        int[][] states = null;
+        if (count >= 0) {
+            states = new int[count][];
+            for (int i = 0; i < count; i++) {
+                states[i] = source.createIntArray();
+            }
+        }
+        int[] colors = source.createIntArray();
+        source.readInt(); // mDefaultColor 由构造器按 states/colors 重新推导
+        return new ColorStateList(states, colors);
     }
 
     private static boolean StateSetMatches(int[] spec, int[] stateSet) {

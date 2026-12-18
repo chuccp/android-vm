@@ -233,7 +233,9 @@ final class SceneCanvasRenderer {
     private void drawBackground(Canvas canvas, SceneNode node,
                                 int width, int height) {
         Drawable background = null;
+        boolean backgroundAttempted = false;
         if (node.backgroundResourceId != 0) {
+            backgroundAttempted = true;
             long cacheKey =
                     resourceCacheKey(node.backgroundResourceId, node.generation);
             background = drawableCache.get(cacheKey);
@@ -241,9 +243,6 @@ final class SceneCanvasRenderer {
                 SceneResource encoded = resource(node.backgroundResourceId);
                 background = encoded == null ? null
                         : SceneDrawableDecoder.decode(encoded.bytes);
-                if (encoded == null || background == null) {
-                    markError(node, "canvas background resource failed");
-                }
                 if (background != null) {
                     drawableCache.put(cacheKey, background);
                     trimMap(drawableCache, MAX_DRAWABLE_CACHE);
@@ -252,10 +251,11 @@ final class SceneCanvasRenderer {
         }
         if (background == null && node.guestBackgroundResource != 0
                 && drawableLoader != null) {
+            backgroundAttempted = true;
             background = drawableLoader.load(node.guestBackgroundResource);
-            if (background == null) {
-                markError(node, "guest background resource failed");
-            }
+        }
+        if (background == null && backgroundAttempted) {
+            markError(node, "canvas background resource failed");
         }
         if (background != null) {
             if (node.backgroundTint != 0) background.setTint(node.backgroundTint);
@@ -380,8 +380,17 @@ final class SceneCanvasRenderer {
             textPaint.setColor(node.textColor != 0 ? node.textColor : 0xFF000000);
             textPaint.setLetterSpacing(node.letterSpacing);
             if (node.textStyle != 0) {
-                textPaint.setTypeface(android.graphics.Typeface.create(
-                        android.graphics.Typeface.DEFAULT, node.textStyle));
+                final int faceStyle = node.textStyle & 3;
+                if ((node.textStyle & 4) != 0) {
+                    textPaint.setTypeface(android.graphics.Typeface.create(
+                            "sans-serif-medium", faceStyle));
+                } else if ((node.textStyle & 8) != 0) {
+                    textPaint.setTypeface(android.graphics.Typeface.create(
+                            "sans-serif-light", faceStyle));
+                } else {
+                    textPaint.setTypeface(android.graphics.Typeface.create(
+                            android.graphics.Typeface.DEFAULT, faceStyle));
+                }
             }
             CharSequence text = spannedText(node);
             StaticLayout.Builder builder = StaticLayout.Builder.obtain(
@@ -516,9 +525,10 @@ final class SceneCanvasRenderer {
         long cacheKey = resourceCacheKey(node.imageResourceId, node.generation);
         Bitmap bitmap = bitmapCache.get(cacheKey);
         if (bitmap != null) return bitmap;
+        boolean imageAttempted = false;
         if (node.imageResourceId != 0) {
+            imageAttempted = true;
             bitmap = decodeBitmap(resource(node.imageResourceId));
-            if (bitmap == null) markError(node, "canvas image decode failed");
             if (bitmap != null) {
                 bitmapCache.put(cacheKey, bitmap);
                 trimBitmapCache();
@@ -526,10 +536,10 @@ final class SceneCanvasRenderer {
             }
         }
         if (node.guestImageResource != 0 && drawableLoader != null) {
+            imageAttempted = true;
             bitmap = guestBitmapCache.get(node.guestImageResource);
             if (bitmap != null) return bitmap;
             Drawable drawable = drawableLoader.load(node.guestImageResource);
-            if (drawable == null) markError(node, "guest image resource failed");
             if (drawable != null) {
                 int width = Math.max(1, drawable.getIntrinsicWidth());
                 int height = Math.max(1, drawable.getIntrinsicHeight());
@@ -540,7 +550,11 @@ final class SceneCanvasRenderer {
                 drawable.draw(target);
                 guestBitmapCache.put(node.guestImageResource, bitmap);
                 trimMap(guestBitmapCache, MAX_BITMAP_CACHE);
+                return bitmap;
             }
+        }
+        if (bitmap == null && imageAttempted) {
+            markError(node, "canvas image decode failed");
         }
         return bitmap;
     }

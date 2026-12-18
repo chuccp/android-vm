@@ -7,6 +7,7 @@ import android.content.ContentValues;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteConstraintException;
 import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteDatabaseLockedException;
 import android.database.sqlite.SQLiteException;
 import android.database.sqlite.SQLiteFullException;
 import android.database.sqlite.SQLiteStatement;
@@ -76,7 +77,10 @@ public final class SqliteBridge {
     private static final AtomicLong NEXT_DB_ID = new AtomicLong(1);
     private static final ConcurrentHashMap<Long, OpenParams> OPEN_PARAMS =
             new ConcurrentHashMap<>();
+    private static final Object LANES_LOCK = new Object();
     private static final ConcurrentHashMap<Long, Lane> LANES = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, Lane> DB_LANES = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Object> OPEN_LOCKS = new ConcurrentHashMap<>();
     private static boolean sStarted;
 
     private SqliteBridge() {
@@ -107,29 +111,31 @@ public final class SqliteBridge {
         final long id;
         final int op;
         final byte[] payload;
+        final long dbId;
 
-        Job(long id, int op, byte[] payload) {
+        Job(long id, int op, byte[] payload, long dbId) {
             this.id = id;
             this.op = op;
             this.payload = payload;
+            this.dbId = dbId;
         }
     }
 
     private static final class Lane {
         final long laneId;
+        final long ownerDbId;  // >= 0: dedicated lane for one guest SQLiteDatabase
         final BlockingQueue<Job> queue = new LinkedBlockingQueue<>();
         final Map<Long, SQLiteDatabase> dbs = new HashMap<>();
         final Thread thread;
 
-        Lane(long laneId) {
+        Lane(long laneId, long ownerDbId) {
             this.laneId = laneId;
-            this.thread = new Thread(this::run, "dexvm-sqlite-" + laneId);
+            this.ownerDbId = ownerDbId;
+            String name = ownerDbId >= 0 ? "dexvm-sqlite-db" + ownerDbId
+                    : "dexvm-sqlite-" + laneId;
+            this.thread = new Thread(this::run, name);
             this.thread.setDaemon(true);
             this.thread.start();
-        }
-
-        void submit(Job job) {
-            queue.offer(job);
         }
 
         void run() {
@@ -141,9 +147,10 @@ public final class SqliteBridge {
                     break;
                 }
                 if (job == null) {
-                    synchronized (LANES) {
+                    synchronized (LANES_LOCK) {
                         if (queue.isEmpty()) {
-                            LANES.remove(laneId, this);
+                            if (ownerDbId >= 0) DB_LANES.remove(ownerDbId, this);
+                            else LANES.remove(laneId, this);
                             closeAll();
                             return;
                         }
@@ -152,10 +159,15 @@ public final class SqliteBridge {
                 }
                 byte[] response;
                 try {
-                    response = handle(job.op, job.payload);
+                    response = handle(job.dbId, job.op, job.payload);
                 } catch (Throwable t) {
                     Log.w(TAG, "op " + job.op + " failed: " + t);
                     response = error(t);
+                }
+                if (job.op == OP_CLOSE) {
+                    synchronized (LANES_LOCK) {
+                        if (ownerDbId >= 0) DB_LANES.remove(ownerDbId, this);
+                    }
                 }
                 NativeBridge.nativeSqliteComplete(job.id, response);
             }
@@ -164,10 +176,7 @@ public final class SqliteBridge {
 
         private void closeAll() {
             for (SQLiteDatabase db : dbs.values()) {
-                try {
-                    if (db != null && db.isOpen()) db.close();
-                } catch (Throwable ignored) {
-                }
+                closeDatabase(db);
             }
             dbs.clear();
         }
@@ -185,7 +194,7 @@ public final class SqliteBridge {
             return opened;
         }
 
-        private byte[] handle(int op, byte[] payload) {
+        private byte[] handle(long jobDbId, int op, byte[] payload) {
             In in = new In(payload);
             switch (op) {
                 case OP_OPEN: {
@@ -194,7 +203,7 @@ public final class SqliteBridge {
                     int flags = in.i32();
                     int busyMs = in.i32();
                     boolean wal = in.i32() != 0;
-                    long dbId = NEXT_DB_ID.getAndIncrement();
+                    long dbId = jobDbId;
                     SQLiteDatabase db = openHostDatabase(hostPath, flags, busyMs, wal);
                     OPEN_PARAMS.put(dbId, new OpenParams(hostPath, flags, busyMs, wal));
                     dbs.put(dbId, db);
@@ -205,8 +214,7 @@ public final class SqliteBridge {
                 case OP_CLOSE: {
                     long dbId = in.i64();
                     OPEN_PARAMS.remove(dbId);
-                    SQLiteDatabase db = dbs.remove(dbId);
-                    if (db != null && db.isOpen()) db.close();
+                    closeDatabase(dbs.remove(dbId));
                     return Out.ok().toByteArray();
                 }
                 case OP_DELETE_DATABASE: {
@@ -424,38 +432,130 @@ public final class SqliteBridge {
             int op = header.i32();
             int payloadLen = header.i32();
             byte[] payload = header.bytesExact(payloadLen);
-            Lane lane = LANES.computeIfAbsent(laneId, Lane::new);
-            lane.submit(new Job(id, op, payload));
+            // Android SQLiteDatabase 的语义是：一个 SQLiteDatabase 对象的
+            // 连接池/事务由内部串行化，close() 后连接全部释放。桥接层按
+            // guest 线程分 lane 会在多线程共享同一 SQLiteDatabase 时为每个
+            // lane 各开一条宿主连接，close 只关掉当前 lane 的连接，残留连接
+            // 持有锁导致后续 open 的 PRAGMA journal_mode 永久 SQLITE_BUSY。
+            // 因此每个 guest SQLiteDatabase（dbId）固定归属一个宿主 lane，
+            // 该对象的所有操作（含 close）都在同一线程执行。
+            synchronized (LANES_LOCK) {
+                Lane lane;
+                long jobDbId = 0;
+                if (op == OP_OPEN) {
+                    jobDbId = NEXT_DB_ID.getAndIncrement();
+                    lane = new Lane(jobDbId, jobDbId);
+                    DB_LANES.put(jobDbId, lane);
+                } else if (op != OP_DELETE_DATABASE && payload.length >= 8) {
+                    long dbId = readI64(payload, 0);
+                    Lane dbLane = DB_LANES.get(dbId);
+                    if (dbLane != null) {
+                        dbLane.queue.offer(new Job(id, op, payload, dbId));
+                        return;
+                    }
+                    lane = LANES.computeIfAbsent(laneId, k -> new Lane(k, -1));
+                } else {
+                    lane = LANES.computeIfAbsent(laneId, k -> new Lane(k, -1));
+                }
+                lane.queue.offer(new Job(id, op, payload, jobDbId));
+            }
         } catch (Throwable t) {
             Log.w(TAG, "dispatch failed", t);
         }
     }
 
+    private static long readI64(byte[] data, int offset) {
+        long v = 0;
+        for (int i = 0; i < 8; i++) {
+            v |= (long) (data[offset + i] & 0xff) << (i * 8);
+        }
+        return v;
+    }
+
     private static SQLiteDatabase openHostDatabase(String hostPath, int flags,
                                                    int busyTimeoutMs, boolean wal) {
         int hostFlags = flags & ~ENABLE_WRITE_AHEAD_LOGGING;
-        SQLiteDatabase db;
-        if (hostPath == null || hostPath.equals(":memory:")) {
-            db = SQLiteDatabase.create(null);
-        } else {
+        boolean memory = hostPath == null || hostPath.equals(":memory:");
+        if (memory) {
+            SQLiteDatabase db = SQLiteDatabase.create(null);
+            if (busyTimeoutMs > 0) {
+                try {
+                    db.execSQL("PRAGMA busy_timeout=" + busyTimeoutMs);
+                } catch (Throwable ignored) {
+                }
+            }
+            return db;
+        }
+        Object openLock = OPEN_LOCKS.computeIfAbsent(hostPath, k -> new Object());
+        synchronized (openLock) {
             File file = new File(hostPath);
             File parent = file.getParentFile();
             if (parent != null && !parent.exists()) parent.mkdirs();
-            db = SQLiteDatabase.openDatabase(hostPath, null, hostFlags);
-        }
-        if (busyTimeoutMs > 0) {
-            try {
-                db.execSQL("PRAGMA busy_timeout=" + busyTimeoutMs);
-            } catch (Throwable ignored) {
+            SQLiteDatabase db = null;
+            RuntimeException last = null;
+            // Android SQLite open 自身会执行 PRAGMA journal_mode 等初始化；
+            // 多个 guest 线程/连接并发打开同一数据库文件时可能互相撞锁
+            // （SQLITE_BUSY）。官方 SQLiteDatabase 由连接池串行化打开；
+            // 这里按路径串行并在 BUSY 时短暂退避重试。
+            for (int attempt = 0; attempt < 6; attempt++) {
+                try {
+                    db = SQLiteDatabase.openDatabase(hostPath, null, hostFlags);
+                    break;
+                } catch (SQLiteDatabaseLockedException e) {
+                    last = e;
+                } catch (SQLiteException e) {
+                    if (!isBusyOrLocked(e)) throw e;
+                    last = e;
+                }
+                try {
+                    Thread.sleep(25L * (attempt + 1));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
-        }
-        if (wal && !hostPath.equals(":memory:")) {
-            try {
-                db.enableWriteAheadLogging();
-            } catch (Throwable ignored) {
+            if (db == null) throw last != null ? last
+                    : new SQLiteException("failed to open database: " + hostPath);
+            if (busyTimeoutMs > 0) {
+                try {
+                    db.execSQL("PRAGMA busy_timeout=" + busyTimeoutMs);
+                } catch (Throwable ignored) {
+                }
             }
+            if (wal) {
+                try {
+                    db.enableWriteAheadLogging();
+                } catch (Throwable ignored) {
+                }
+            }
+            return db;
         }
-        return db;
+    }
+
+    private static void closeDatabase(SQLiteDatabase db) {
+        if (db == null) return;
+        try {
+            // Guest close() 可能发生在外层事务未结束时；宿主连接池会保留
+            // "in use" 的写连接并持续持有文件锁，导致后续打开的
+            // PRAGMA journal_mode 永久 SQLITE_BUSY。先回滚全部未结束事务
+            // （宿主端可能残留多层嵌套深度）。
+            int guard = 0;
+            while (db.isOpen() && db.inTransaction() && guard++ < 64) {
+                db.endTransaction();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (db.isOpen()) db.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isBusyOrLocked(SQLiteException e) {
+        String message = e.getMessage();
+        if (message == null) return false;
+        String lower = message.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("locked") || lower.contains("busy");
     }
 
     private static void bindArgs(SQLiteStatement statement, Object[] args) {

@@ -13,9 +13,13 @@
 #pragma once
 
 #include <cstddef>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "core/vm_types.h"
@@ -47,6 +51,7 @@ struct SharedLibrary {
   void* class_loader_allocator = nullptr;    // M2：loader 指针身份（allocator 语义）
   bool on_load_called = false;
   bool on_load_ok = false;
+  std::string on_load_error;
   int32_t on_load_version = 0;
   bool guest_native = false;
   uint64_t guest_module_base = 0;
@@ -128,6 +133,16 @@ class NativeManager {
   std::vector<DeferredNative> deferred;
 
  private:
+  SharedLibrary* FindLocked(const std::string& path);
+  struct LibraryLoadState {
+    std::thread::id owner;
+    bool done = false;
+    bool ok = false;
+    std::string error;
+  };
+  mutable std::mutex library_mutex_;
+  std::condition_variable library_cv_;
+  std::unordered_map<std::string, LibraryLoadState> library_loads_;
   std::vector<std::unique_ptr<SharedLibrary>> libraries_;
   std::unique_ptr<nativevm::NativeRuntime> native_runtime_;
   std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;

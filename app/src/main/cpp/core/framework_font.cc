@@ -533,8 +533,7 @@ Value VmHostFontsFontMetrics(VMState& state, VObject* self, const Value* args, s
     return r;
   }
   for (int i = 0; i < 5; i++) {
-    int32_t v = metrics[i];
-    std::memcpy(arr->data() + static_cast<size_t>(i) * 8, &v, sizeof(v));
+    arr->store_raw(i, static_cast<uint32_t>(metrics[i]));
   }
   r.i = 1;
   return r;

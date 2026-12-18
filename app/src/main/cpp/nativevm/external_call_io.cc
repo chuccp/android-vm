@@ -1,6 +1,10 @@
 // External ABI dispatch: DispatchFileThreadDl.
 #include "nativevm/external_call.h"
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 namespace dexvm::nativevm {
 
 bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
@@ -11,10 +15,13 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
   };
   if (name == "read" || name == "__read_chk" || name == "write" ||
       name == "__write_chk" || name == "close" || name == "lseek" ||
+      name == "lseek64" ||
       name == "readv" || name == "writev" || name == "preadv" ||
       name == "pwritev" || name == "preadv2" || name == "pwritev2" ||
       name == "copy_file_range" || name == "pread" || name == "pwrite" ||
-      name == "fstat" || name == "mmap" || name == "mmap64" ||
+      name == "pwrite64" ||
+      name == "fstat" || name == "fstat64" || name == "mmap" ||
+      name == "mmap64" ||
       name == "munmap" || name == "mprotect" || name == "msync" ||
       name == "madvise" || name == "getpeername" || name == "getsockopt" ||
       name == "setsockopt" ||
@@ -22,7 +29,8 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       name == "pipe2" || name == "socket" || name == "socketpair" ||
       name == "shutdown" || name == "clock_gettime" || name == "getrandom" ||
       name == "gettimeofday" || name == "nanosleep" || name == "memfd_create" ||
-      name == "ftruncate" || name == "sched_yield" || name == "uname" ||
+      name == "ftruncate" || name == "ftruncate64" ||
+      name == "sched_yield" || name == "uname" ||
       name == "umask" || name == "getppid" || name == "getuid" ||
       name == "geteuid" || name == "getgid" || name == "getegid" ||
       name == "prctl" || name == "ptrace" || name == "setregid" ||
@@ -47,11 +55,11 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       number = syscall_numbers::kWritev;
     if (name == "close")
       number = syscall_numbers::kClose;
-    if (name == "lseek")
+    if (name == "lseek" || name == "lseek64")
       number = syscall_numbers::kLseek;
     if (name == "pread")
       number = syscall_numbers::kPread;
-    if (name == "pwrite")
+    if (name == "pwrite" || name == "pwrite64")
       number = syscall_numbers::kPwrite;
     if (name == "preadv")
       number = syscall_numbers::kPreadv;
@@ -63,7 +71,7 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       number = syscall_numbers::kPwritev2;
     if (name == "copy_file_range")
       number = syscall_numbers::kCopyFileRange;
-    if (name == "fstat")
+    if (name == "fstat" || name == "fstat64")
       number = syscall_numbers::kFstat;
     if (name == "madvise")
       number = syscall_numbers::kMadvise;
@@ -113,7 +121,7 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     if (name == "memfd_create") {
       number = syscall_numbers::kMemfdCreate;
     }
-    if (name == "ftruncate")
+    if (name == "ftruncate" || name == "ftruncate64")
       number = syscall_numbers::kFtruncate;
     if (name == "fsync")
       number = syscall_numbers::kFsync;
@@ -178,6 +186,15 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     return finish(
         dispatch_syscall(syscall_numbers::kInotifyRmWatch, arguments, true));
   }
+  if (name == "creat") {
+    GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
+                                                cpu.ReadX(0),
+                                                1u | 64u | 512u,
+                                                cpu.ReadX(1),
+                                                0,
+                                                0};
+    return finish(dispatch_syscall(syscall_numbers::kOpenAt, arguments, true));
+  }
   if (name == "open" || name == "__open_2") {
     GuestSyscallDispatcher::Arguments arguments{static_cast<uint64_t>(-100),
                                                 cpu.ReadX(0),
@@ -217,7 +234,8 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     }
     return finish(dispatch_syscall(number, arguments, true));
   }
-  if (name == "stat" || name == "lstat" || name == "lstat64") {
+  if (name == "stat" || name == "stat64" || name == "lstat" ||
+      name == "lstat64") {
     GuestSyscallDispatcher::Arguments arguments{
         static_cast<uint64_t>(-100),
         cpu.ReadX(0),
@@ -291,9 +309,10 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     return finish(
         dispatch_syscall(syscall_numbers::kFaccessAt2, arguments, true));
   }
-  if (name == "unlink") {
+  if (name == "unlink" || name == "rmdir") {
     GuestSyscallDispatcher::Arguments arguments{
-        static_cast<uint64_t>(-100), cpu.ReadX(0), 0, 0, 0, 0};
+        static_cast<uint64_t>(-100), cpu.ReadX(0),
+        name == "rmdir" ? 0x200ull : 0ull, 0, 0, 0};
     return finish(
         dispatch_syscall(syscall_numbers::kUnlinkAt, arguments, true));
   }
@@ -324,8 +343,21 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     if (thread == nullptr ||
         !threads_->Start(thread, start_routine, {start_arg}, &create_error) ||
         !address_space_.WriteU64(thread_out, thread->pthread_identity())) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_WARN, "DexVmSem",
+                          "pthread_create FAILED routine=0x%llx err=%s",
+                          static_cast<unsigned long long>(start_routine),
+                          create_error.c_str());
+#endif
       return finish(set_result(static_cast<uint64_t>(EAGAIN)));
     }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
+                        "pthread_create ok tid=%u routine=0x%llx arg=0x%llx",
+                        thread->tid(),
+                        static_cast<unsigned long long>(start_routine),
+                        static_cast<unsigned long long>(start_arg));
+#endif
     if (attributes.detach_state != 0 &&
         threads_->Detach(thread->tid(), &create_error) != 0) {
       return finish(set_result(static_cast<uint64_t>(EAGAIN)));

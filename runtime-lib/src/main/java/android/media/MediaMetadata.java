@@ -92,13 +92,15 @@ public final class MediaMetadata implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeBundle(mBundle);
     }
 
     public static final Parcelable.Creator<MediaMetadata> CREATOR =
             new Parcelable.Creator<MediaMetadata>() {
                 @Override
                 public MediaMetadata createFromParcel(Parcel source) {
-                    return new Builder().build();
+                    return new MediaMetadata(source.readBundle(
+                            MediaMetadata.class.getClassLoader()));
                 }
 
                 @Override

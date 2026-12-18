@@ -902,7 +902,7 @@ bool EnsureModifiable(JNIEnvExt* e, VField* f) {
   return true;
 }
 
-// ---- 数组槽助手（8 字节元素槽）----
+// ---- 数组槽助手（元素按原生宽度紧凑排布）----
 
 VArray* DecodeArray(JNIEnvExt* e, jarray arr, const char* what) {
   ObjHeader* o = DecodeObj(e, arr);
@@ -924,52 +924,41 @@ bool CheckRegion(JNIEnvExt* e, VArray* arr, jsize start, jsize len) {
 template <typename T, Narrow K>
 T* GetArrayElementsT(JNIEnvExt* e, VArray* arr, jboolean* isCopy) {
   (void)e;
+  (void)K;
   if (isCopy != nullptr) *isCopy = JNI_TRUE;
   size_t n = static_cast<size_t>(arr->length);
   T* buf = static_cast<T*>(std::malloc(n * sizeof(T) + 1));  // +1：0 长度可判非空
   if (buf == nullptr) return nullptr;
-  for (size_t i = 0; i < n; i++) {
-    uint64_t slot = LoadSlot(arr->data() + i * 8);
-    uint64_t v = NarrowRead(K, slot);
-    T out;
-    std::memcpy(&out, &v, sizeof(T));
-    buf[i] = out;
-  }
+  if (n != 0) std::memcpy(buf, arr->data(), n * sizeof(T));
   return buf;
 }
 
 template <typename T, Narrow K>
 void ReleaseArrayElementsT(VArray* arr, T* elems, jint mode) {
-  if (mode != JNI_ABORT) {
-    size_t n = static_cast<size_t>(arr->length);
-    for (size_t i = 0; i < n; i++) {
-      uint64_t v = 0;
-      std::memcpy(&v, &elems[i], sizeof(T));
-      StoreSlot(arr->data() + i * 8, NarrowWrite(K, v));
-    }
+  (void)K;
+  if (mode != JNI_ABORT && arr->length > 0 && elems != nullptr) {
+    std::memcpy(arr->data(), elems, static_cast<size_t>(arr->length) * sizeof(T));
   }
   if (mode != JNI_COMMIT) std::free(elems);
 }
 
 template <typename T, Narrow K>
 void GetArrayRegionT(JNIEnvExt* e, VArray* arr, jsize start, jsize len, T* buf) {
+  (void)K;
   if (!CheckRegion(e, arr, start, len)) return;
-  for (jsize i = 0; i < len; i++) {
-    uint64_t slot = LoadSlot(arr->data() + static_cast<size_t>(start + i) * 8);
-    uint64_t v = NarrowRead(K, slot);
-    T out;
-    std::memcpy(&out, &v, sizeof(T));
-    buf[i] = out;
+  if (len != 0) {
+    std::memcpy(buf, arr->data() + static_cast<size_t>(start) * sizeof(T),
+                static_cast<size_t>(len) * sizeof(T));
   }
 }
 
 template <typename T, Narrow K>
 void SetArrayRegionT(JNIEnvExt* e, VArray* arr, jsize start, jsize len, const T* buf) {
+  (void)K;
   if (!CheckRegion(e, arr, start, len)) return;
-  for (jsize i = 0; i < len; i++) {
-    uint64_t v = 0;
-    std::memcpy(&v, &buf[i], sizeof(T));
-    StoreSlot(arr->data() + static_cast<size_t>(start + i) * 8, NarrowWrite(K, v));
+  if (len != 0) {
+    std::memcpy(arr->data() + static_cast<size_t>(start) * sizeof(T), buf,
+                static_cast<size_t>(len) * sizeof(T));
   }
 }
 
@@ -1319,10 +1308,9 @@ jobject NewObjectCommon(JNIEnvExt* e, jclass clazz, jmethodID methodID,
       vargs[0].ref->klass->descriptor == "[B") {
     VArray* arr = reinterpret_cast<VArray*>(vargs[0].ref);
     std::string d = "len=" + std::to_string(arr->length) + " [";
-    const uint8_t* slots = arr->data();
     for (int i = 0; i < arr->length && i < 48; i++) {
       char b[4];
-      std::snprintf(b, sizeof(b), "%02x", static_cast<unsigned>(slots[i * 8]));
+      std::snprintf(b, sizeof(b), "%02x", static_cast<unsigned>(arr->data()[i]));
       d += b;
     }
     d += "]";
@@ -2160,6 +2148,16 @@ const char* JniGetStringUTFChars(JNIEnv* env, jstring str, jboolean* isCopy) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmJniStr", "GetStringUTFChars str=%p s=%p", str, (void*)s);
   }
   if (s == nullptr) return nullptr;
+  if (s->length < 0 || s->length > 10000000) {
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmJniBadStr",
+                        "handle=%p obj=%p klass=%p len=%d native=%s",
+                        str, (void*)s, (void*)s->klass, s->length,
+                        NativeCurrentGuestMethod().c_str());
+    char* empty = static_cast<char*>(std::malloc(1));
+    if (empty != nullptr) empty[0] = '\0';
+    if (isCopy != nullptr) *isCopy = JNI_TRUE;
+    return empty;
+  }
   if (isCopy != nullptr) *isCopy = JNI_TRUE;
   const size_t len = static_cast<size_t>(s->length);
   const size_t utf8_size = Mutf8EncodedLength(s->chars(), len);
@@ -2342,24 +2340,16 @@ void* JniGetPrimitiveArrayCritical(JNIEnv* env, jarray array, jboolean* isCopy) 
     }
   }
   const char prim = ac->component_type->primitive_type;
-  const Narrow k = PrimNarrow(prim);
-  const size_t elem = PrimElemSize(prim);
   const size_t n = static_cast<size_t>(a->length);
-  void* buf = std::malloc(n * elem + 1);
-  if (buf == nullptr) return nullptr;
-  uint8_t* out = static_cast<uint8_t*>(buf);
-  for (size_t i = 0; i < n; i++) {
-    uint64_t v = NarrowRead(k, LoadSlot(a->data() + i * 8));
-    std::memcpy(out + i * elem, &v, elem);
-  }
   CriticalPin pin;
   pin.array = a;
-  pin.packed = buf;
+  pin.packed = a->data();
   pin.length = n;
   pin.primitive = prim;
   pin.refs = 1;
+  pin.direct = true;
   e->critical_pins.push_back(pin);
-  return buf;
+  return a->data();
 }
 
 void JniReleasePrimitiveArrayCritical(JNIEnv* env, jarray array, void* carray, jint mode) {
@@ -2373,22 +2363,10 @@ void JniReleasePrimitiveArrayCritical(JNIEnv* env, jarray array, void* carray, j
       e->Warn("ReleasePrimitiveArrayCritical: unexpected pointer");
       return;
     }
-    const Narrow k = PrimNarrow(pin.primitive);
-    const size_t elem = PrimElemSize(pin.primitive);
-    const size_t n = pin.length < static_cast<size_t>(a->length) ? pin.length
-                                                                : static_cast<size_t>(a->length);
-    if (mode != JNI_ABORT) {  // 同步修改（docs 15.9）
-      const uint8_t* in = static_cast<const uint8_t*>(pin.packed);
-      for (size_t i = 0; i < n; i++) {
-        uint64_t v = 0;
-        std::memcpy(&v, in + i * elem, elem);
-        StoreSlot(a->data() + i * 8, NarrowWrite(k, v));
-      }
-    }
     if (mode != JNI_COMMIT) {
       if (pin.refs > 0) pin.refs--;
       if (pin.refs == 0) {
-        std::free(pin.packed);
+        if (!pin.direct) std::free(pin.packed);
         e->critical_pins.erase(e->critical_pins.begin() + static_cast<long>(pi));
       }
     }
@@ -2990,6 +2968,26 @@ void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, VMState* state) {
 LocalRefTable& JNIEnvExt::Locals() {
   // 每个 Java OS 线程拥有自己的 JNIEnvExt（含 local ref 表），无需按 task 分槽。
   return locals;
+}
+
+void VisitJniStrongRoots(void (*visit)(void* ctx, void* obj), void* ctx) {
+  if (visit == nullptr) return;
+  JNIEnvExt* session = g_session_env.load(std::memory_order_acquire);
+  JavaVMExt* vm = session != nullptr ? session->vm : nullptr;
+  if (vm == nullptr) return;
+  vm->globals.VisitStrong([&](runtime::ObjHeader* obj) { visit(ctx, obj); });
+  std::vector<JNIEnvExt*> envs;
+  {
+    std::lock_guard<std::mutex> lk(vm->attached_mu);
+    envs = vm->attached;
+  }
+  for (JNIEnvExt* env : envs) {
+    if (env == nullptr) continue;
+    env->locals.VisitStrong([&](runtime::ObjHeader* obj) { visit(ctx, obj); });
+    for (const CriticalPin& pin : env->critical_pins) {
+      if (pin.array != nullptr) visit(ctx, pin.array);
+    }
+  }
 }
 
 void ReleaseTaskLocalRefs(void* /*task*/) {

@@ -146,6 +146,22 @@ bool IsViewGroupInstance(VObject* view) {
   return false;
 }
 
+bool IsImageViewInstance(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/widget/ImageView;") return true;
+  }
+  return false;
+}
+
+bool IsWebViewInstance(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/webkit/WebView;") return true;
+  }
+  return false;
+}
+
 int32_t ViewI(VObject* v, const char* name) {
   VField* f = FindField(v->klass, name);
   return f != nullptr ? LocalGetIField(v, f->offset) : 0;
@@ -174,23 +190,20 @@ ObjHeader* ViewRef(VObject* v, const char* name) {
 }
 
 int32_t ArrayI(VArray* a, int32_t index) {
-  int32_t v = 0;
-  if (a == nullptr || index < 0 || index >= a->length) return v;
-  std::memcpy(&v, a->data() + static_cast<size_t>(index) * 8, sizeof(v));
-  return v;
+  if (a == nullptr || index < 0 || index >= a->length) return 0;
+  return static_cast<int32_t>(a->load_raw(index));
 }
 
 uint8_t ArrayU8(VArray* a, int32_t index) {
-  uint8_t value = 0;
-  if (a == nullptr || index < 0 || index >= a->length) return value;
-  std::memcpy(&value, a->data() + static_cast<size_t>(index) * 8, sizeof(value));
-  return value;
+  if (a == nullptr || index < 0 || index >= a->length) return 0;
+  return static_cast<uint8_t>(a->load_raw(index));
 }
 
 float ArrayF(VArray* a, int32_t index) {
+  if (a == nullptr || index < 0 || index >= a->length) return 0.0f;
+  uint32_t bits = static_cast<uint32_t>(a->load_raw(index));
   float v = 0.0f;
-  if (a == nullptr || index < 0 || index >= a->length) return v;
-  std::memcpy(&v, a->data() + static_cast<size_t>(index) * 8, sizeof(v));
+  std::memcpy(&v, &bits, sizeof(v));
   return v;
 }
 
@@ -301,11 +314,40 @@ std::string TextToString(VMState& state, ObjHeader* ref) {
   if (!dexvm::runtime::CallVirtual(state, reinterpret_cast<VObject*>(ref), "toString", {},
                                    "Ljava/lang/String;", nullptr, 0, &converted)) {
     state.ClearException();
+#if defined(__ANDROID__)
+    static int ts_fail = 0;
+    if (ts_fail++ < 8) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmTextDiag",
+                          "toString failed desc=%s",
+                          ref->klass ? ref->klass->descriptor.c_str() : "?");
+    }
+#endif
     return {};
   }
   if (VString* text = AsGuestString(converted.ref)) {
+    if (text->length == 0) {
+#if defined(__ANDROID__)
+      static int ts_empty = 0;
+      if (ts_empty++ < 12) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmTextDiag",
+                            "toString empty desc=%s",
+                            ref->klass ? ref->klass->descriptor.c_str() : "?");
+      }
+#endif
+    }
     return Utf16ToUtf8(text->chars(), text->length);
   }
+#if defined(__ANDROID__)
+  static int ts_nonstr = 0;
+  if (ts_nonstr++ < 8) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmTextDiag",
+                        "toString non-string desc=%s out=%s",
+                        ref->klass ? ref->klass->descriptor.c_str() : "?",
+                        converted.ref && reinterpret_cast<ObjHeader*>(converted.ref)->klass
+                            ? reinterpret_cast<ObjHeader*>(converted.ref)->klass->descriptor.c_str()
+                            : "null");
+  }
+#endif
   return {};
 }
 
@@ -1278,8 +1320,12 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         // WebView：lib 侧 loadData/loadUrl 把 HTML 存在 mUrl 里，宿主
         // GuestSurfaceHostView 正是拿 node.text 当 payload 去 loadData 的。
         // 此前 mUrl 从未导出，WebView 因此永远是空白。
-        if (VString* web = AsGuestString(ViewRef(view, "mUrl"))) {
-          add(kPropText, PropValue::String(Utf16ToUtf8(web->chars(), web->length)));
+        // 仅 WebView 才把 mUrl 当作内容下发；ImageView 家族（如 DraweeView）也可能
+        // 有同名 mUrl 字段保存图片 URL，不能误判成文本节点。
+        if (IsWebViewInstance(view)) {
+          if (VString* web = AsGuestString(ViewRef(view, "mUrl"))) {
+            add(kPropText, PropValue::String(Utf16ToUtf8(web->chars(), web->length)));
+          }
         }
         // SearchView 的提示词：guest 侧 mQueryHint 是真实状态后才有内容，借
         // kPropText 下发（SearchView 不是 TextView，不会和 mText 冲突），宿主
@@ -1364,11 +1410,16 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropBackgroundTint,
             PropValue::Int(dexvm::runtime::GetViewBackgroundTint(state, view)));
         add(kPropIsViewGroup, PropValue::Bool(IsViewGroupInstance(view)));
+        add(kPropIsImageView, PropValue::Bool(IsImageViewInstance(view)));
         if (ObjHeader* bg_drawable = GuestViewRef(state, view, "getBackground", "Landroid/graphics/drawable/Drawable;")) {
           dexvm::runtime::RefreshViewDrawableState(state, view);
           std::vector<uint8_t> encoded;
           EncodeDrawableSpec(bg_drawable, &encoded, 0);
-          if (!encoded.empty()) add(kPropBackgroundDrawable, PropValue::Bytes(std::move(encoded)));
+          // kind=0 表示 guest Drawable 暂无可编码规格；不要下发空规格，
+          // 否则宿主会把它当成"背景资源解码失败"并覆盖真实背景/画红框。
+          const bool has_spec =
+              !encoded.empty() && !(encoded.size() == 1 && encoded[0] == 0);
+          if (has_spec) add(kPropBackgroundDrawable, PropValue::Bytes(std::move(encoded)));
         }
         auto custom_draw = state.guest.view_draws.find(view);
         if (custom_draw != state.guest.view_draws.end()) {

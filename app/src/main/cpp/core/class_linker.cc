@@ -543,9 +543,19 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   // 回落失败（ClassNotFoundException 等）不终止查找：清掉挂起异常后继续查
   // app dex —— guest 自己的类只存在于 app 的 6 个 dex 里，若在回落处直接返回
   // 失败，com.* / androidx.* 将永远解析不到。
+  bool diag_a = desc.find("SugarHolder$a") != std::string::npos;
+#if defined(__ANDROID__)
+  if (diag_a) {
+  }
+#endif
   if (loader != nullptr) {
     // 4a. Java loadClass 回落（docs 12 章 22.1）
-    if (VClass* k = FindClassViaJavaLoadClass(state, loader, desc)) return k;
+    VClass* k4a = FindClassViaJavaLoadClass(state, loader, desc);
+#if defined(__ANDROID__)
+    if (diag_a) {
+    }
+#endif
+    if (k4a) return k4a;
     if (state != nullptr && state->HasPendingException()) state->ClearException();
   }
   // 4b. app dex：最后一级，且只查该 loader 自身列表。
@@ -557,6 +567,10 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   if (app_state != nullptr) {
     dex::DexFile* app_dex = nullptr;
     const int app_idx = loaders_.FindClassDef(app_state, desc, &app_dex);
+#if defined(__ANDROID__)
+    if (diag_a) {
+    }
+#endif
     if (app_idx >= 0 && app_dex != nullptr) {
       if (VClass* k = DefineClassImpl(state, app_dex, static_cast<uint32_t>(app_idx),
                                       app_state->loader_object)) {
@@ -902,6 +916,10 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
       // androidx.fragment.app.Fragment 报成无关的 VectorDrawableCompat）。
       last_error_ = "interface not found: " +
                     std::string(dex->GetTypeDescriptor(iface_idx)) + " for " + descriptor;
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "DexVmDefineFail", "%s super=%s cause=%s",
+                          descriptor.c_str(), "iface", last_error_.c_str());
+#endif
       return nullptr;
     }
     klass->interfaces.push_back(iface);
@@ -1032,9 +1050,12 @@ VString* ClassLinker::ResolveString(dex::DexFile* dex, uint32_t string_idx) {
   }
   VString* interned = intern_->Lookup(chars);
   if (interned == nullptr) {
-    interned = AllocString(chars);
-    if (interned == nullptr) return nullptr;
-    intern_->Intern(interned);
+    VString* fresh = AllocString(chars);
+    if (fresh == nullptr) return nullptr;
+    // 竞态：Lookup 与 Intern 之间可能已有其他线程驻留同内容字符串；
+    // 必须使用 Intern 返回的规范对象（表内根），否则 DexCache 缓存的是
+    // 未入表副本，GC 回收后 const-string 命中缓存得到悬挂指针。
+    interned = intern_->Intern(fresh);
   }
   DexCacheStore(cache->strings[string_idx], interned);
   return interned;
@@ -1316,13 +1337,33 @@ VObject* ClassLinker::AllocObject(VClass* klass) {
 
 VArray* ClassLinker::AllocArray(VClass* array_class, int32_t length) {
   if (length < 0) return nullptr;
-  size_t elem = 8;  // M1 统一 8 字节/元素（引用与宽值）
+  uint8_t elem = 8;
+  if (array_class != nullptr && array_class->descriptor.size() >= 2) {
+    switch (array_class->descriptor[1]) {
+      case 'Z':
+      case 'B':
+        elem = 1;
+        break;
+      case 'C':
+      case 'S':
+        elem = 2;
+        break;
+      case 'I':
+      case 'F':
+        elem = 4;
+        break;
+      default:  // J / D / [ / L
+        elem = 8;
+        break;
+    }
+  }
   size_t size = sizeof(VArray) + static_cast<size_t>(length) * elem;
   void* mem = heap_->Alloc(size);
   if (mem == nullptr) return nullptr;
   VArray* arr = new (mem) VArray();
   arr->klass = array_class;
   arr->length = length;
+  arr->elem_size = elem;
   return arr;
 }
 

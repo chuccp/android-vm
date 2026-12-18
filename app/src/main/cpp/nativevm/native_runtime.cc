@@ -108,6 +108,7 @@ NativeRuntime::NativeRuntime()
       "__stack_chk_fail",
       "fopen",
       "fgets",
+      "feof",
       "strtol",
       "fclose",
       "getpid",
@@ -440,6 +441,82 @@ NativeRuntime::NativeRuntime()
       "ASharedMemory_setProt",
       "__assert2",
       "__memcpy_chk",
+      "__memmove_chk",
+      "alphasort",
+      "atof",
+      "getrusage",
+      "sendmsg",
+      "sincosl",
+      "creat",
+      "dirname",
+      "flock",
+      "siglongjmp",
+      "towlower",
+      "towupper",
+      "clone",
+      "mkstemp",
+      "fgetpos",
+      "fsetpos",
+      "sem_init",
+      "sem_destroy",
+      "sem_wait",
+      "sem_trywait",
+      "sem_timedwait",
+      "sem_post",
+      "sem_getvalue",
+      "gethostbyname",
+      "inet_addr",
+      "inet_ntoa",
+      "if_indextoname",
+      "if_nametoindex",
+      "iswalnum",
+      "iswalpha",
+      "iswblank",
+      "iswcntrl",
+      "iswdigit",
+      "iswgraph",
+      "iswlower",
+      "iswprint",
+      "iswpunct",
+      "iswspace",
+      "iswupper",
+      "iswxdigit",
+      "tolower_l",
+      "toupper_l",
+      "fnmatch",
+      "scandir",
+      "execl",
+      "readdir_r",
+      "__cmsg_nxthdr",
+      "getchar",
+      "sched_get_priority_max",
+      "sched_get_priority_min",
+      "fstat64",
+      "ftruncate64",
+      "lseek64",
+      "pwrite64",
+      "regcomp",
+      "regexec",
+      "regfree",
+      "compress",
+      "compressBound",
+      "uncompress",
+      "inflateInit_",
+      "inflateInit2_",
+      "inflate",
+      "inflateEnd",
+      "zlibCompileFlags",
+      "slCreateEngine",
+      "gmtime",
+      "sigsetjmp",
+      "stat64",
+      "strxfrm",
+      "strcoll",
+      "rmdir",
+      "wcscoll",
+      "wcsxfrm",
+      "lldiv",
+      "ldiv",
       "__memset_chk",
       "__readlinkat_chk",
       "__strcat_chk",
@@ -475,6 +552,10 @@ NativeRuntime::NativeRuntime()
       "exp",
       "fork",
       "fputs",
+      "lrand48",
+      "srand48",
+      "__google_potentially_blocking_region_begin",
+      "__google_potentially_blocking_region_end",
       "printf",
       "vprintf",
       "putchar",
@@ -652,12 +733,19 @@ NativeRuntime::NativeRuntime()
       "AAssetManager_fromJava",
       "AAssetManager_open",
       "AAsset_close",
+      "AAsset_getBuffer",
       "AAsset_getLength",
+      "AAsset_getLength64",
+      "AAsset_seek",
       "AAsset_read",
       "ANativeWindow_fromSurface",
+      "ANativeWindow_getFormat",
       "ANativeWindow_getHeight",
       "ANativeWindow_getWidth",
+      "ANativeWindow_lock",
       "ANativeWindow_release",
+      "ANativeWindow_setBuffersGeometry",
+      "ANativeWindow_unlockAndPost",
       "eglBindAPI",
       "eglChooseConfig",
       "eglCreateContext",
@@ -669,6 +757,8 @@ NativeRuntime::NativeRuntime()
       "eglGetCurrentDisplay",
       "eglGetCurrentSurface",
       "eglGetDisplay",
+      "eglGetConfigAttrib",
+      "eglGetConfigs",
       "eglGetError",
       "eglGetProcAddress",
       "eglInitialize",
@@ -992,7 +1082,32 @@ NativeCallResult NativeRuntime::CallJniOnLoad() {
     result.error = "nativevm: guest JavaVM shell not prepared";
     return result;
   }
-  return CallExport("JNI_OnLoad", {guest_java_vm_, 0});
+  NativeCallResult result_call = CallExport("JNI_OnLoad", {guest_java_vm_, 0});
+#if defined(__ANDROID__)
+#endif
+  return result_call;
+}
+
+NativeCallResult NativeRuntime::CallJniOnLoadForModule(
+    uint32_t module_generation) {
+  NativeCallResult result;
+  if (guest_java_vm_ == 0) {
+    result.error = "nativevm: guest JavaVM shell not prepared";
+    return result;
+  }
+  GuestSymbol symbol;
+  if (!FindExportInModule("JNI_OnLoad", module_generation, &symbol)) {
+    // AOSP: only the library being loaded may provide JNI_OnLoad. Symbols
+    // exported by earlier libraries must not leak into this load.
+    result.ok = true;
+    result.value = 0;
+    return result;
+  }
+  // AOSP: JNI_OnLoad runs on the thread that called System.loadLibrary, not a
+  // shared main guest thread under a global loader lock. CallInternal uses the
+  // current guest thread's CPU (falling back to CallAddress only when no guest
+  // thread is attached), so independent libraries can load concurrently.
+  return CallInternal(symbol.address, {guest_java_vm_, 0});
 }
 
 uint64_t NativeRuntime::RegisterExternalThunk(const std::string &logical_name) {
@@ -1534,6 +1649,18 @@ bool NativeRuntime::FindExport(const std::string &name,
                                GuestSymbol *symbol) const {
   auto it = exports_.find(name);
   if (it == exports_.end() || symbol == nullptr)
+    return false;
+  *symbol = it->second;
+  return true;
+}
+
+bool NativeRuntime::FindExportInModule(const std::string &name,
+                                       uint32_t module_generation,
+                                       GuestSymbol *symbol) const {
+  auto it = exports_.find(name);
+  if (it == exports_.end() || symbol == nullptr)
+    return false;
+  if (it->second.module.value != module_generation)
     return false;
   *symbol = it->second;
   return true;

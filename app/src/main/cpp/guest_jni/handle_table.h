@@ -88,6 +88,12 @@ class LocalRefTable {
   size_t remaining() const {
     return live_ >= kMaxLocalRefs ? 0 : kMaxLocalRefs - live_;
   }
+  template <typename Fn>
+  void VisitStrong(Fn&& fn) const {
+    for (const Slot& s : slots_) {
+      if (s.live && s.obj != nullptr) fn(s.obj);
+    }
+  }
 
  private:
   struct Slot {
@@ -122,6 +128,13 @@ class GlobalRefTable {
   // weak clear（GC 语义：docs 15.15 "GC may clear entry"；M1 由模拟 GC 调用，
   // 清除后 NewLocalRef(weak) -> null、IsSameObject(weak, null) -> true）
   bool ClearWeak(Handle h);
+  template <typename Fn>
+  void VisitStrong(Fn&& fn) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    for (const Slot& s : slots_) {
+      if (s.live && !s.weak && s.obj != nullptr) fn(s.obj);
+    }
+  }
 
  private:
   Handle AddLocked(runtime::ObjHeader* obj, bool weak);

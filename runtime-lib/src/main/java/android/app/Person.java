@@ -40,13 +40,27 @@ public final class Person implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeValue(mName);
+        dest.writeString(mKey);
+        dest.writeInt(mImportant ? 1 : 0);
+        dest.writeString(mUri);
     }
 
     public static final Parcelable.Creator<Person> CREATOR =
             new Parcelable.Creator<Person>() {
                 @Override
                 public Person createFromParcel(Parcel source) {
-                    return new Person.Builder().build();
+                    ClassLoader loader = Person.class.getClassLoader();
+                    CharSequence name = (CharSequence) source.readValue(loader);
+                    String key = source.readString();
+                    boolean important = source.readInt() != 0;
+                    String uri = source.readString();
+                    return new Person.Builder()
+                            .setName(name)
+                            .setKey(key)
+                            .setImportant(important)
+                            .setUri(uri)
+                            .build();
                 }
 
                 @Override

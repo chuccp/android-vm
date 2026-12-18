@@ -42,6 +42,10 @@ public final class ComponentName implements java.io.Serializable, Cloneable, Com
         return index >= 0 ? mClass.substring(index + 1) : mClass;
     }
 
+    public String toShortString() {
+        return "{" + mPackage + "/" + mClass + "}";
+    }
+
     public String flattenToString() {
         return mPackage + "/" + mClass;
     }

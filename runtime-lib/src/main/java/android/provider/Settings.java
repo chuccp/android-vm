@@ -15,8 +15,10 @@ public final class Settings {
 
     private static final Map<String, String> VALUES = new HashMap<String, String>();
 
+    private static final String ANDROID_ID_PREFS_NAME = "__vm_secure_settings";
+    private static final String ANDROID_ID_KEY_PREFIX = "android_id:";
+
     static {
-        VALUES.put("android_id", "2bc3d8b13db5ba13");
         VALUES.put("screen_brightness_mode", "0");
         VALUES.put("user_setup_complete", "1");
         VALUES.put("device_provisioned", "1");
@@ -31,6 +33,55 @@ public final class Settings {
         if (name == null) return;
         if (value == null) VALUES.remove(name);
         else VALUES.put(name, value);
+    }
+
+    /** ANDROID_ID 作用域键：guest 应用包名 + 用户（VM 单用户，隐式 user 0）。 */
+    private static String androidIdScopeKey() {
+        String pkg = android.content.VmIdentity.packageName();
+        if (pkg == null || pkg.isEmpty()) {
+            pkg = android.app.ActivityThread.currentPackageName();
+        }
+        if (pkg == null) pkg = "";
+        return ANDROID_ID_KEY_PREFIX + pkg;
+    }
+
+    private static boolean isValidAndroidId(String value) {
+        if (value == null || value.length() != 16) return false;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    /** 64 位密码学随机值，格式化为 16 位小写十六进制。 */
+    private static String generateAndroidId() {
+        byte[] bytes = new byte[8];
+        new java.security.SecureRandom().nextBytes(bytes);
+        final String digits = "0123456789abcdef";
+        char[] hex = new char[16];
+        for (int i = 0; i < 8; i++) {
+            int b = bytes[i] & 0xff;
+            hex[i * 2] = digits.charAt(b >>> 4);
+            hex[i * 2 + 1] = digits.charAt(b & 0x0f);
+        }
+        return new String(hex);
+    }
+
+    /**
+     * Settings.Secure.ANDROID_ID：首次取用生成并持久化，之后同一 guest 应用
+     * 稳定返回同一值；不同 guest 包名作用域不同 => 不同值（经 VmPrefsStore
+     * 落到当前 guest 数据根，跨启动稳定）。
+     */
+    private static synchronized String getOrCreateAndroidId() {
+        String key = androidIdScopeKey();
+        android.content.SharedPreferences prefs =
+                android.content.SharedPreferencesImpl.getInstance(ANDROID_ID_PREFS_NAME);
+        String existing = prefs.getString(key, null);
+        if (isValidAndroidId(existing)) return existing;
+        String generated = generateAndroidId();
+        prefs.edit().putString(key, generated).commit();
+        return generated;
     }
 
     private static int parseInt(String value, int def) {
@@ -87,6 +138,11 @@ public final class Settings {
         }
 
         public static String getString(ContentResolver resolver, String name) {
+            if (ANDROID_ID.equals(name)) {
+                String stored = rawGet(name);
+                if (stored != null) return stored;
+                return getOrCreateAndroidId();
+            }
             return rawGet(name);
         }
 
@@ -96,7 +152,8 @@ public final class Settings {
 
         public static int getInt(ContentResolver resolver, String name)
                 throws SettingNotFoundException {
-            String v = rawGet(name);
+            String v = ANDROID_ID.equals(name)
+                    ? getString(resolver, name) : rawGet(name);
             if (v == null) throw new SettingNotFoundException(name);
             try {
                 return Integer.parseInt(v);

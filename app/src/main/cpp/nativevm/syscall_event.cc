@@ -2,6 +2,8 @@
 #include "nativevm/guest_signal.h"
 #include "nativevm/syscall_internal.h"
 
+#include <poll.h>
+
 namespace dexvm::nativevm {
 using namespace syscall_internal;
 
@@ -174,12 +176,12 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
                            guest_except.size())) {
     return GuestSyscallResult::Error(EFAULT);
   }
-  fd_set host_read;
-  fd_set host_write;
-  fd_set host_except;
-  FD_ZERO(&host_read);
-  FD_ZERO(&host_write);
-  FD_ZERO(&host_except);
+  // AOSP/Linux select 的 fd_set 位图只覆盖 guest fd（<= FD_SETSIZE），映射到的
+  // 宿主 fd 编号却可以任意大。旧实现直接 FD_SET(host_fd)：host_fd >= 1024 时
+  // bionic FORTIFY 会 abort 整个宿主进程（实测 fd=1089 打死 com.dexvm.host）。
+  // 改用 poll/pollfd —— 没有编号上限，语义按 Linux select 的三类集合映射。
+  std::vector<struct pollfd> poll_fds;
+  std::vector<int64_t> poll_slot(static_cast<size_t>(nfds), -1);
   std::vector<int> host_fds(static_cast<size_t>(nfds), -1);
   std::vector<bool> virtual_fds(static_cast<size_t>(nfds), false);
   std::vector<std::shared_ptr<EventState>> event_states(
@@ -188,7 +190,6 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
       static_cast<size_t>(nfds));
   std::vector<std::shared_ptr<SignalFdState>> signal_states(
       static_cast<size_t>(nfds));
-  int maximum_host_fd = -1;
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
     for (uint64_t fd = 0; fd < nfds; ++fd) {
@@ -207,20 +208,23 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
       timer_states[static_cast<size_t>(fd)] = found->second.timer;
       signal_states[static_cast<size_t>(fd)] = found->second.signal_fd;
       if (host_fd >= 0) {
-        maximum_host_fd = std::max(maximum_host_fd, host_fd);
-        if (in_read) FD_SET(host_fd, &host_read);
-        if (in_write) FD_SET(host_fd, &host_write);
-        if (in_except) FD_SET(host_fd, &host_except);
+        short events = 0;
+        if (in_read) events = static_cast<short>(events | POLLIN);
+        if (in_write) events = static_cast<short>(events | POLLOUT);
+        if (in_except) events = static_cast<short>(events | POLLPRI);
+        poll_slot[static_cast<size_t>(fd)] =
+            static_cast<int64_t>(poll_fds.size());
+        poll_fds.push_back(pollfd{host_fd, events, 0});
       }
     }
   }
   const int cancellation_fd =
       current_thread != nullptr ? current_thread->cancellation_wake_fd() : -1;
-  if (cancellation_fd >= 0 && cancellation_fd < FD_SETSIZE) {
-    FD_SET(cancellation_fd, &host_read);
-    maximum_host_fd = std::max(maximum_host_fd, cancellation_fd);
+  const int64_t cancellation_slot =
+      cancellation_fd >= 0 ? static_cast<int64_t>(poll_fds.size()) : -1;
+  if (cancellation_fd >= 0) {
+    poll_fds.push_back(pollfd{cancellation_fd, POLLIN, 0});
   }
-  const int select_nfds = maximum_host_fd + 1;
   timeval host_timeout{};
   timeval *host_timeout_ptr = nullptr;
   timespec host_timeout_ts{};
@@ -268,24 +272,30 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
     host_timeout_ptr = &host_timeout;
     host_timeout_ts_ptr = &host_timeout_ts;
   }
+  // 统一走 ppoll：poll() 只有毫秒粒度，guest 常见的亚毫秒 select 超时会被截成
+  // 0 变成忙等（实测主线程空转、UI 迟迟不 ready）。
+  timespec poll_timeout{};
+  const timespec *poll_timeout_ptr = nullptr;
+  if (timeout_is_timespec) {
+    if (host_timeout_ts_ptr != nullptr) {
+      poll_timeout = *host_timeout_ts_ptr;
+      poll_timeout_ptr = &poll_timeout;
+    }
+  } else if (host_timeout_ptr != nullptr) {
+    poll_timeout.tv_sec = host_timeout.tv_sec;
+    poll_timeout.tv_nsec = static_cast<long>(host_timeout.tv_usec) * 1000;
+    poll_timeout_ptr = &poll_timeout;
+  }
   const int result =
-      timeout_is_timespec
-          ? ::pselect(select_nfds,
-                      (read_set != 0 || cancellation_fd >= 0) ? &host_read
-                                                              : nullptr,
-                      write_set ? &host_write : nullptr,
-                      except_set ? &host_except : nullptr,
-                      host_timeout_ts_ptr,
-                      nullptr)
-          : ::select(select_nfds,
-                     (read_set != 0 || cancellation_fd >= 0) ? &host_read
-                                                             : nullptr,
-                     write_set ? &host_write : nullptr,
-                     except_set ? &host_except : nullptr, host_timeout_ptr);
+      ::ppoll(poll_fds.data(), poll_fds.size(), poll_timeout_ptr, nullptr);
   if (result < 0) return GuestSyscallResult::Error(errno);
-  if (result > 0 && cancellation_fd >= 0 && cancellation_fd < FD_SETSIZE &&
-      FD_ISSET(cancellation_fd, &host_read)) {
+  if (result > 0 && cancellation_slot >= 0 &&
+      (poll_fds[static_cast<size_t>(cancellation_slot)].revents & POLLIN) != 0) {
     return GuestSyscallResult::Error(EINTR);
+  }
+  // select(2)：集合里任一 fd 无效即 EBADF；poll 只在 revents 上报 POLLNVAL。
+  for (const auto &p : poll_fds) {
+    if ((p.revents & POLLNVAL) != 0) return GuestSyscallResult::Error(EBADF);
   }
   std::vector<uint8_t> ready_read(kGuestFdSetBytes, 0);
   std::vector<uint8_t> ready_write(kGuestFdSetBytes, 0);
@@ -324,11 +334,16 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
     }
     bool except_ready = false;
     if (host_fd >= 0) {
-      read_ready = (guest_read[byte] & bit) != 0 && FD_ISSET(host_fd, &host_read);
-      write_ready =
-          (guest_write[byte] & bit) != 0 && FD_ISSET(host_fd, &host_write);
+      const int64_t slot = poll_slot[static_cast<size_t>(fd)];
+      const short revents =
+          slot >= 0 ? poll_fds[static_cast<size_t>(slot)].revents : 0;
+      // Linux select 的三类集合：读含 HUP/ERR，写含 ERR，except 只看 PRI。
+      read_ready = (guest_read[byte] & bit) != 0 &&
+                   (revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+      write_ready = (guest_write[byte] & bit) != 0 &&
+                    (revents & (POLLOUT | POLLERR)) != 0;
       except_ready =
-          (guest_except[byte] & bit) != 0 && FD_ISSET(host_fd, &host_except);
+          (guest_except[byte] & bit) != 0 && (revents & POLLPRI) != 0;
     }
     if (read_ready) {
       ready_read[byte] |= bit;

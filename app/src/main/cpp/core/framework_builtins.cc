@@ -2821,6 +2821,10 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddInstanceField(resources, "mConfiguration", "Landroid/content/res/Configuration;", 16);
     AddIntrinsicMethod(resources, "getConfiguration", {}, "Landroid/content/res/Configuration;",
                        pub, ResGetConfiguration);
+    AddIntrinsicMethod(resources, "updateConfiguration",
+                       {"Landroid/content/res/Configuration;",
+                        "Landroid/util/DisplayMetrics;"},
+                       "V", pub, ResUpdateConfiguration);
     AddMethodSkeleton(resources, "<init>", {}, "V", ctor);
     // android.content.res.Resources$Theme（内建内嵌类：主题面骨架）
     VClass* theme = MakeClass(linker, &all, "Landroid/content/res/Resources$Theme;", object, 16,
@@ -2932,7 +2936,9 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(resources, "getTextArray", {"I"}, "[Ljava/lang/CharSequence;", pub,
                        ResGetStringArray);
   }
-  // Resources.NotFoundException（AOSP：extends RuntimeException）
+  // android.app.IntentService 为 runtime-lib 纯 Java 类（Service 子类）；
+// 其上还有 android.appwidget.* 纯 Java 标准类。
+// Resources.NotFoundException（AOSP：extends RuntimeException）
   MakeClass(linker, &all, "Landroid/content/res/Resources$NotFoundException;",
             linker->FindClass("Ljava/lang/RuntimeException;"), 16, pub);
   // android.content.pm.PackageManager（AOSP 系统服务桥类；设备/宿主装配单例）。
@@ -3020,9 +3026,9 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
             if (array == nullptr) return values;
             values.resize(static_cast<size_t>(std::max(0, array->length)));
             for (int32_t i = 0; i < array->length; i++) {
+              uint32_t bits = static_cast<uint32_t>(array->load_raw(i));
               float value = 0.0f;
-              std::memcpy(&value, array->data() + static_cast<size_t>(i) * 8,
-                          sizeof(value));
+              std::memcpy(&value, &bits, sizeof(value));
               values[static_cast<size_t>(i)] = value;
             }
             return values;
@@ -3042,8 +3048,9 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
               state.linker->AllocArray(array_class, static_cast<int32_t>(encoded.size()));
           if (array == nullptr) return result;
           for (size_t i = 0; i < encoded.size(); i++) {
-            float value = encoded[i];
-            std::memcpy(array->data() + i * 8, &value, sizeof(value));
+            uint32_t bits = 0;
+            std::memcpy(&bits, &encoded[i], sizeof(bits));
+            array->store_raw(static_cast<int32_t>(i), bits);
           }
           result.ref = reinterpret_cast<ObjHeader*>(array);
           return result;
@@ -3624,6 +3631,8 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(vm_activity, "startActivity",
                        {"Landroid/app/Activity;", "Landroid/content/Intent;"}, "V", stat,
                        VmHostActivityStartActivity);
+    AddIntrinsicMethod(vm_activity, "finish", {"Landroid/app/Activity;"}, "V", stat,
+                       VmHostActivityFinish);
     AddIntrinsicMethod(vm_activity, "getProcessName", {}, "Ljava/lang/String;", stat,
                        VmHostActivityGetProcessName);
   }
@@ -3788,6 +3797,27 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
                          VmClassLoaderGet);
     }
   }
+  // Vm seam 类（VmIdentity/VmServices）：与 RegisterBridgeOnlySeams 同口径登记，
+  // 保证非 bridge-boot 引导（android-base.apk）下内建实现不被 runtime-lib DEX 的
+  // native 声明版本遮蔽（否则 guest .so 经 JNI 回调时报 UnsatisfiedLinkError）。
+  {
+    VClass* vm_identity = MakeClass(
+        linker, &all, "Landroid/content/VmIdentity;", object, 0, pub_final);
+    if (vm_identity != nullptr) {
+      AddIntrinsicMethod(vm_identity, "packageName", {},
+                         "Ljava/lang/String;", stat, HostIdentityPackageName);
+    }
+    VClass* vm_services = MakeClass(
+        linker, &all, "Landroid/content/VmServices;", object, 0, pub_final);
+    if (vm_services != nullptr) {
+      AddIntrinsicMethod(vm_services, "getWindowManager", {},
+                         "Landroid/view/WindowManager;", stat,
+                         HostServicesWindowManager);
+      AddIntrinsicMethod(vm_services, "getAudioManager", {},
+                         "Landroid/media/AudioManager;", stat,
+                         HostServicesAudioManager);
+    }
+  }
   VClass* view_group = RegisterViewDomainBuiltins(
       linker, all, object, ctor, prot, pub, stat);
   RegisterOsPlatformBuiltins(linker, all, object, ctor, pub, stat, pub_final,
@@ -3911,6 +3941,8 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
     AddIntrinsicMethod(host_activity, "startActivity",
                        {"Landroid/app/Activity;", "Landroid/content/Intent;"},
                        "V", stat, VmHostActivityStartActivity);
+    AddIntrinsicMethod(host_activity, "finish", {"Landroid/app/Activity;"},
+                       "V", stat, VmHostActivityFinish);
     AddIntrinsicMethod(host_activity, "getProcessName", {},
                        "Ljava/lang/String;", stat, VmHostActivityGetProcessName);
   }
@@ -4302,10 +4334,7 @@ bool PumpLooperQueuesRealtime(VMState& state, std::string* error, size_t* dispat
     diag = "guest exception " + descriptor +
            (message.empty() ? "" : ": " + message);
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmPump", "%s", diag.c_str());
     for (size_t i = 0; i < state.last_throw_backtrace.size() && i < 12; i++) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmPump", "  at %s",
-                          state.last_throw_backtrace.get()[i].c_str());
     }
 #endif
   }
@@ -4332,11 +4361,22 @@ bool DispatchGuestChoreographerFrame(VMState& state, int64_t frame_time_nanos,
       break;
     }
   }
-  if (dispatch == nullptr) return false;
+  static int choreo_diag = 0;
+  static bool choreo_null_logged = false;
+  if (dispatch == nullptr) {
+    if (!choreo_null_logged) {
+      choreo_null_logged = true;
+    }
+    return false;
+  }
   Value args[1]{};
   args[0].l = frame_time_nanos;
   Value result{};
-  if (!InvokeMethod(state, dispatch, args, 1, &result)) {
+  bool invoked = InvokeMethod(state, dispatch, args, 1, &result);
+  if (choreo_diag < 12) {
+    ++choreo_diag;
+  }
+  if (!invoked) {
     std::string diag;
     if (state.HasPendingException()) {
       auto [descriptor, message] = ConsumePendingExceptionText(state);

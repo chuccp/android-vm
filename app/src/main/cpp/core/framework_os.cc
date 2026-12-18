@@ -2168,10 +2168,8 @@ Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, boo
     *ok = false;
     return r;
   }
-  for (size_t i = 0; i <= label.size(); ++i) {
-    const uint64_t slot = i < label.size() ? static_cast<uint8_t>(label[i]) : 0;
-    std::memcpy(bytes->data() + i * 8, &slot, sizeof(slot));
-  }
+  if (!label.empty()) std::memcpy(bytes->data(), label.data(), label.size());
+  bytes->data()[label.size()] = 0;
   r.ref = reinterpret_cast<ObjHeader*>(bytes);
   return r;
 }

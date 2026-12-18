@@ -302,9 +302,15 @@ public final class SQLiteDatabase {
     private void beginTransactionInternal(boolean nonExclusive,
                                           SQLiteTransactionListener listener) {
         boolean outer = mTransactionDepth == 0;
-        SqliteBridgeCodec.Writer writer = baseWriter();
-        writer.i32(nonExclusive ? 1 : 0);
-        send(SqliteBridgeCodec.OP_BEGIN, writer);
+        if (outer) {
+            // 与 Android SQLiteDatabase 语义一致：嵌套事务只做计数，只有
+            // 最外层 begin/end 才真正开启/提交宿主事务。此前每次 begin 都
+            // 下发 OP_BEGIN 而只有最外层下发 END，宿主嵌套深度无法归零，
+            // close() 时连接仍 in use 并长期持锁。
+            SqliteBridgeCodec.Writer writer = baseWriter();
+            writer.i32(nonExclusive ? 1 : 0);
+            send(SqliteBridgeCodec.OP_BEGIN, writer);
+        }
         mTransactionDepth++;
         if (outer) {
             mTransactionSuccessful = false;
@@ -365,9 +371,15 @@ public final class SQLiteDatabase {
     public Cursor rawQueryWithFactory(CursorFactory cursorFactory, String sql,
                                       String[] selectionArgs, String editTable,
                                       CancellationSignal cancellationSignal) {
+        SQLiteQuery query = new SQLiteQuery(this, sql, selectionArgs == null ? null : (Object[]) selectionArgs);
+        String table = findEditTable(editTable == null ? "" : editTable);
+        Cursor cursor = null;
+        if (cursorFactory != null) {
+            cursor = cursorFactory.newCursor(this, null, table, query);
+        }
         SqliteBridgeCodec.Writer writer = baseWriter();
         writer.utf8(sql);
-        writer.values(selectionArgs);
+        writer.values(query.getBindArgs());
         SqliteBridgeCodec.Reader reader = send(SqliteBridgeCodec.OP_QUERY, writer);
         int columnCount = reader.i32();
         String[] columns = new String[columnCount];
@@ -379,25 +391,20 @@ public final class SQLiteDatabase {
             for (int c = 0; c < columnCount; c++) row[c] = reader.value();
             rows.add(row);
         }
-        SQLiteQuery query = new SQLiteQuery(sql, selectionArgs);
         query.columns = columns;
         query.rows = rows;
 
-        String table = findEditTable(editTable == null ? "" : editTable);
-        if (cursorFactory != null) {
-            Cursor cursor = cursorFactory.newCursor(this, null, table, query);
-            if (cursor != null) {
-                if (cursor instanceof SQLiteCursor) {
-                    ((SQLiteCursor) cursor).fillRows(columns, rows);
-                } else if (cursor instanceof SimpleCursor) {
-                    ((SimpleCursor) cursor).fill(columns, rows);
-                }
-                return cursor;
+        if (cursor != null) {
+            if (cursor instanceof SQLiteCursor) {
+                ((SQLiteCursor) cursor).fillRows(columns, rows);
+            } else if (cursor instanceof SimpleCursor) {
+                ((SimpleCursor) cursor).fill(columns, rows);
             }
+            return cursor;
         }
-        SQLiteCursor cursor = new SQLiteCursor(null, table, query);
-        cursor.fillRows(columns, rows);
-        return cursor;
+        SQLiteCursor defaultCursor = new SQLiteCursor(null, table, query);
+        defaultCursor.fillRows(columns, rows);
+        return defaultCursor;
     }
 
     public Cursor query(String table, String[] columns, String selection,

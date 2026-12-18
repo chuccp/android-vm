@@ -19,6 +19,7 @@ Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n,
 Value ResNewTheme(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UriBuildUpon(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetDisplayMetrics(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ResUpdateConfiguration(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetDimensionPx(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetDimension(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetColorStateList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

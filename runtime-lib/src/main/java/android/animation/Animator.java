@@ -105,4 +105,14 @@ public abstract class Animator implements Cloneable {
 
     public void setupEndValues() {
     }
+
+    public interface AnimatorPauseListener {
+
+
+        default void onAnimationPause(android.animation.Animator a0) {
+        }
+
+        default void onAnimationResume(android.animation.Animator a0) {
+        }
+    }
 }

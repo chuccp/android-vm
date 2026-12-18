@@ -87,7 +87,7 @@ Value MakeStr(VMState& state, const std::u16string& chars, bool* ok) {
   return r;
 }
 
-// char[] 实参 → chars（8 字节槽低 16 位，与 aget-char 一致）
+// char[] 实参 → chars（紧凑 2 字节/元素）
 namespace {
 bool TakeCharArray(VMState& state, const Value& v, std::u16string* out, bool* ok) {
   if (v.ref == nullptr) {
@@ -99,9 +99,7 @@ bool TakeCharArray(VMState& state, const Value& v, std::u16string* out, bool* ok
   out->clear();
   out->reserve(static_cast<size_t>(arr->length));
   for (int32_t i = 0; i < arr->length; i++) {
-    uint64_t slot;
-    std::memcpy(&slot, arr->data() + static_cast<size_t>(i) * 8, sizeof(slot));
-    out->push_back(static_cast<char16_t>(slot & 0xffffu));
+    out->push_back(static_cast<char16_t>(arr->load_raw(i) & 0xffffu));
   }
   return true;
 }
@@ -512,13 +510,13 @@ Value StrCompareToObject(VMState& state, VObject* self, const Value* args, size_
 // builtin String 无 Java 方法体可挂；语义核心在 java.util.Formatter（dex），
 // 对照 vendored java.lang.String.format 同式转发（OpenJDK 语义：
 // new Formatter().format(fmt, args).toString()）。
-Value StrFormat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  bool with_locale =
-      n >= 3 && args[0].ref != nullptr && args[0].ref->klass != nullptr &&
-      args[0].ref->klass->descriptor == "Ljava/util/Locale;";
-  ObjHeader* fmt = with_locale ? args[1].ref : args[0].ref;
-  ObjHeader* argv = with_locale ? (n > 2 ? args[2].ref : nullptr) : (n > 1 ? args[1].ref : nullptr);
+namespace {
+Value StrFormatImpl(VMState& state, const Value* args, size_t n, bool with_locale,
+                    bool* ok) {
+  ObjHeader* fmt = with_locale ? (n > 1 ? args[1].ref : nullptr)
+                               : (n > 0 ? args[0].ref : nullptr);
+  ObjHeader* argv = with_locale ? (n > 2 ? args[2].ref : nullptr)
+                                : (n > 1 ? args[1].ref : nullptr);
   if (fmt == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "format");
     *ok = false;
@@ -593,6 +591,17 @@ Value StrFormat(VMState& state, VObject* self, const Value* args, size_t n, bool
   }
   return r;
 }
+}  // namespace
+
+Value StrFormat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  return StrFormatImpl(state, args, n, false, ok);
+}
+
+Value StrFormatLocale(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  return StrFormatImpl(state, args, n, true, ok);
+}
 
 Value StrCompareToIgnoreCase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   Value r{};
@@ -604,6 +613,31 @@ Value StrCompareToIgnoreCase(VMState& state, VObject* self, const Value* args, s
   }
   VString* a = AsString(self);
   VString* b = AsString(args[0].ref);
+  int32_t n1 = a->length, n2 = b->length;
+  int32_t lim = n1 < n2 ? n1 : n2;
+  for (int32_t i = 0; i < lim; i++) {
+    int32_t d = SimpleLower(a->chars()[i]) - SimpleLower(b->chars()[i]);
+    if (d != 0) {
+      r.i = d;
+      return r;
+    }
+  }
+  r.i = n1 - n2;
+  return r;
+}
+
+Value CaseInsensitiveCompare(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)self;
+  Value r{};
+  r.i = 0;
+  if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr) {
+    ThrowNullPointerException(state, "compareTo null");
+    *ok = false;
+    return Value{};
+  }
+  VString* a = AsString(args[0].ref);
+  VString* b = AsString(args[1].ref);
   int32_t n1 = a->length, n2 = b->length;
   int32_t lim = n1 < n2 ? n1 : n2;
   for (int32_t i = 0; i < lim; i++) {
@@ -953,9 +987,8 @@ Value StrToCharArray(VMState& state, VObject* self, const Value* args, size_t n,
     *ok = false;
     return Value{};
   }
-  for (int32_t i = 0; i < s->length; i++) {
-    uint64_t slot = s->chars()[i];
-    std::memcpy(arr->data() + static_cast<size_t>(i) * 8, &slot, sizeof(slot));
+  if (s->length > 0) {
+    std::memcpy(arr->data(), s->chars(), static_cast<size_t>(s->length) * sizeof(char16_t));
   }
   Value r{};
   r.ref = arr;
@@ -999,10 +1032,7 @@ Value MakeByteArray(VMState& state, const std::string& bytes, bool* ok) {
     *ok = false;
     return Value{};
   }
-  for (size_t i = 0; i < bytes.size(); i++) {
-    uint64_t slot = static_cast<uint8_t>(bytes[i]);
-    std::memcpy(arr->data() + i * 8, &slot, sizeof(slot));
-  }
+  if (!bytes.empty()) std::memcpy(arr->data(), bytes.data(), bytes.size());
   Value r{};
   r.ref = arr;
   return r;
@@ -1185,8 +1215,7 @@ Value StrGetChars(VMState& state, VObject* self, const Value* args, size_t n, bo
     return Value{};
   }
   for (int32_t i = 0; i < src_end - src_begin; i++) {
-    uint64_t slot = s->chars()[src_begin + i];
-    std::memcpy(dst->data() + static_cast<size_t>(dst_begin + i) * 8, &slot, sizeof(slot));
+    dst->store_raw(dst_begin + i, s->chars()[src_begin + i]);
   }
   return r;
 }
@@ -1336,10 +1365,8 @@ VArray* SBEnsure(VMState& state, VObject* self, int32_t need, bool* ok) {
     *ok = false;
     return nullptr;
   }
-  for (int32_t i = 0; i < st.count; i++) {
-    uint64_t slot;
-    std::memcpy(&slot, st.value->data() + static_cast<size_t>(i) * 8, sizeof(slot));
-    std::memcpy(arr->data() + static_cast<size_t>(i) * 8, &slot, sizeof(slot));
+  if (st.count > 0) {
+    std::memcpy(arr->data(), st.value->data(), static_cast<size_t>(st.count) * 2);
   }
   st.value = arr;
   SetSB(self, st);
@@ -1352,9 +1379,8 @@ bool SBAppendChars(VMState& state, VObject* self, const std::u16string& chars, b
   VArray* buf = SBEnsure(state, self, need, ok);
   if (buf == nullptr) return false;
   st = GetSB(self);
-  for (size_t i = 0; i < chars.size(); i++) {
-    uint64_t slot = chars[i];
-    std::memcpy(buf->data() + static_cast<size_t>(st.count + i) * 8, &slot, sizeof(slot));
+  if (!chars.empty()) {
+    std::memcpy(buf->element(st.count), chars.data(), chars.size() * sizeof(char16_t));
   }
   st.count = need;
   SetSB(self, st);
@@ -1365,10 +1391,9 @@ std::u16string SBChars(const VObject* self) {
   SBState st = GetSB(self);
   std::u16string out;
   out.reserve(static_cast<size_t>(st.count));
-  for (int32_t i = 0; i < st.count; i++) {
-    uint64_t slot;
-    std::memcpy(&slot, st.value->data() + static_cast<size_t>(i) * 8, sizeof(slot));
-    out.push_back(static_cast<char16_t>(slot & 0xffffu));
+  if (st.count > 0) {
+    out.assign(reinterpret_cast<const char16_t*>(st.value->data()),
+               static_cast<size_t>(st.count));
   }
   return out;
 }
@@ -1741,8 +1766,7 @@ Value SBSetCharAt(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
   VArray* buf = SBEnsure(state, self, st.count, ok);
   if (buf == nullptr) return Value{};
-  uint64_t slot = static_cast<uint64_t>(n >= 2 ? args[1].i & 0xFFFF : 0);
-  std::memcpy(buf->data() + static_cast<size_t>(idx) * 8, &slot, sizeof(slot));
+  buf->store_raw(idx, static_cast<uint64_t>(n >= 2 ? args[1].i & 0xFFFF : 0));
   return Value{};
 }
 
@@ -1763,9 +1787,9 @@ Value SBSetLength(VMState& state, VObject* self, const Value* args, size_t n, bo
   VArray* buf = SBEnsure(state, self, nl, ok);
   if (buf == nullptr) return Value{};
   st = GetSB(self);
-  for (int32_t i = st.count; i < nl; i++) {
-    uint64_t slot = 0;
-    std::memcpy(buf->data() + static_cast<size_t>(i) * 8, &slot, sizeof(slot));
+  if (nl > st.count) {
+    std::memset(buf->element(st.count), 0,
+                static_cast<size_t>(nl - st.count) * sizeof(char16_t));
   }
   st.count = nl;
   SetSB(self, st);
@@ -2209,7 +2233,8 @@ Value ObjClone(VMState& state, VObject* self, const Value* args, size_t n, bool*
       *ok = false;
       return r;
     }
-    std::memcpy(copy->data(), a->data(), static_cast<size_t>(a->length) * 8);
+    std::memcpy(copy->data(), a->data(),
+                static_cast<size_t>(a->length) * a->elem_size_bytes());
     r.ref = copy;
     return r;
   }
@@ -2271,8 +2296,8 @@ Value MakeSplitArray(VMState& state,
       *ok = false;
       return Value{};
     }
-    ObjHeader* ref = reinterpret_cast<ObjHeader*>(piece);
-    std::memcpy(result->data() + i * 8, &ref, sizeof(ref));
+    result->store_raw(static_cast<int32_t>(i),
+                      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(piece)));
   }
   r.ref = reinterpret_cast<ObjHeader*>(result);
   return r;
@@ -2694,21 +2719,13 @@ Value StrGetBytesInternal(VMState& state, VObject* self, const Value* args, size
     *ok = false;
     return Value{};
   }
-  const uint16_t probe = 1;
-  const bool big = *reinterpret_cast<const uint8_t*>(&probe) == 0;
-  const int hi_shift = big ? 8 : 0;
-  const int lo_shift = big ? 0 : 8;
   for (int32_t i = 0; i < count; i++) {
     uint16_t c = s->chars()[i];
     if (coder == 1) {
-      int32_t idx = (dst_begin + i) << 1;
-      uint64_t b0 = static_cast<uint64_t>((c >> hi_shift) & 0xffu);
-      uint64_t b1 = static_cast<uint64_t>((c >> lo_shift) & 0xffu);
-      std::memcpy(dst->data() + static_cast<size_t>(idx) * 8, &b0, 8);
-      std::memcpy(dst->data() + static_cast<size_t>(idx + 1) * 8, &b1, 8);
+      uint8_t* out = dst->data() + (static_cast<size_t>(dst_begin) + i) * 2;
+      std::memcpy(out, &c, sizeof(c));
     } else {
-      uint64_t b0 = static_cast<uint64_t>(c & 0xffu);
-      std::memcpy(dst->data() + static_cast<size_t>(dst_begin + i) * 8, &b0, 8);
+      dst->data()[static_cast<size_t>(dst_begin) + i] = static_cast<uint8_t>(c & 0xffu);
     }
   }
   *ok = true;

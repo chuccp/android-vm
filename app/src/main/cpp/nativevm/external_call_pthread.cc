@@ -1,6 +1,26 @@
 // External ABI dispatch: DispatchPthread.
 #include "nativevm/external_call.h"
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
+namespace {
+// 信号量全链路计数：加固库常靠 sem_wait/sem_post 做原生线程同步，一旦 post 方
+// 线程没起来或唤醒丢失，整条 Java 初始化链就静默挂死。只记地址与计数值，足以
+// 判断是「没人 init」「没人 post」还是「post 了但唤醒丢了」。
+void SemTrace(const char* op, uint64_t address, uint64_t a, uint64_t b) {
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmSem", "%s addr=0x%llx a=%llu b=%llu",
+                      op, static_cast<unsigned long long>(address),
+                      static_cast<unsigned long long>(a),
+                      static_cast<unsigned long long>(b));
+#else
+  (void)op; (void)address; (void)a; (void)b;
+#endif
+}
+}  // namespace
+
 namespace dexvm::nativevm {
 
 bool NativeRuntime::ExternalCallContext::DispatchPthread(bool *handled) {
@@ -9,6 +29,95 @@ bool NativeRuntime::ExternalCallContext::DispatchPthread(bool *handled) {
     *handled = true;
     return value;
   };
+  // POSIX 匿名信号量：guest 内存首 4 字节存计数值，等待/唤醒复用 futex 表。
+  static std::mutex semaphore_mutex;
+  auto semaphore_take = [&](uint64_t address, bool nonblocking,
+                            std::chrono::system_clock::time_point deadline,
+                            bool timed) -> int {
+    if (address == 0) return EINVAL;
+    for (;;) {
+      {
+        std::lock_guard<std::mutex> lock(semaphore_mutex);
+        uint32_t count = 0;
+        if (!address_space_.ReadU32(address, &count)) return EFAULT;
+        if (count > 0) {
+          if (!address_space_.WriteU32(address, count - 1)) return EFAULT;
+          SemTrace("take", address, count, count - 1);
+          return 0;
+        }
+      }
+      if (nonblocking) return EAGAIN;
+      SemTrace("block", address, 0, 0);
+      const int status =
+          threads_->FutexWait(address, 0, current_thread, deadline, timed);
+      if (status == 0 || status == EAGAIN) continue;
+      return status;
+    }
+  };
+  if (name == "sem_init") {
+    const uint64_t address = cpu.ReadX(0);
+    const uint32_t value = static_cast<uint32_t>(cpu.ReadX(2));
+    if (address == 0 || value > 0x7fffffffu)
+      return finish(set_syscall_error(EINVAL));
+    if (!address_space_.WriteU32(address, value))
+      return finish(set_syscall_error(EFAULT));
+    SemTrace("init", address, value, 0);
+    return finish(set_result(0));
+  }
+  if (name == "sem_destroy") {
+    return finish(cpu.ReadX(0) == 0 ? set_syscall_error(EINVAL)
+                                    : set_result(0));
+  }
+  if (name == "sem_getvalue") {
+    const uint64_t address = cpu.ReadX(0);
+    const uint64_t output = cpu.ReadX(1);
+    uint32_t count = 0;
+    if (address == 0) return finish(set_syscall_error(EINVAL));
+    if (!address_space_.ReadU32(address, &count) ||
+        !address_space_.WriteU32(output, count)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "sem_post") {
+    const uint64_t address = cpu.ReadX(0);
+    if (address == 0) return finish(set_syscall_error(EINVAL));
+    uint32_t posted = 0;
+    {
+      std::lock_guard<std::mutex> lock(semaphore_mutex);
+      uint32_t count = 0;
+      if (!address_space_.ReadU32(address, &count))
+        return finish(set_syscall_error(EFAULT));
+      if (count == 0x7fffffffu)
+        return finish(set_syscall_error(EOVERFLOW));
+      if (!address_space_.WriteU32(address, count + 1))
+        return finish(set_syscall_error(EFAULT));
+      posted = count + 1;
+    }
+    const int woken = threads_->FutexWake(address, 1);
+    SemTrace("post", address, posted, static_cast<uint64_t>(woken));
+    return finish(set_result(0));
+  }
+  if (name == "sem_wait") {
+    const int status = semaphore_take(
+        cpu.ReadX(0), false, std::chrono::system_clock::time_point::max(),
+        false);
+    return finish(status == 0 ? set_result(0)
+                              : set_syscall_error(status));
+  }
+  if (name == "sem_trywait") {
+    const int status = semaphore_take(
+        cpu.ReadX(0), true, std::chrono::system_clock::time_point::max(),
+        false);
+    if (status == 0) return finish(set_result(0));
+    return finish(set_syscall_error(status == EAGAIN ? EAGAIN : status));
+  }
+  if (name == "sem_timedwait") {
+    const int status =
+        semaphore_take(cpu.ReadX(0), false, read_deadline(cpu.ReadX(1)), true);
+    return finish(status == 0 ? set_result(0)
+                              : set_syscall_error(status));
+  }
   if (name == "pthread_key_create") {
     const uint64_t key_out = cpu.ReadX(0);
     const uint64_t destructor = cpu.ReadX(1);

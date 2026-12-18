@@ -5,6 +5,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
+import android.util.Log;
+import android.util.Size;
+import android.util.SizeF;
+
 /**
  * 键值数据载体（Android 公开面；§31.7 B 档 POJO→lib 形态）。
  *
@@ -419,6 +423,153 @@ public class Bundle implements Cloneable, Parcelable {
     public java.io.Serializable getSerializable(String key) {
         Object o = mMap.get(key);
         return (o == null) ? null : (java.io.Serializable) o;
+    }
+
+    // ---- API 33+ 类型化取值（AOSP BaseBundle.get(key, clazz) 语义）----
+    //
+    // 这些重载此前缺失，被 C++ 侧 api_stubs 以「返回 null」补齐——对 Bundle 而言那是
+    // 静默丢数据。这里按 AOSP 实装：类型不符记 warning 并返回默认值（null）。
+
+    private <T> T getChecked(String key, Class<T> clazz) {
+        Object o = mMap.get(key);
+        if (o == null) return null;
+        if (!clazz.isInstance(o)) {
+            Log.w("Bundle", "Key " + key + " expected " + clazz.getCanonicalName()
+                    + " but value was a " + o.getClass().getCanonicalName()
+                    + ".  Returning default value.");
+            return null;
+        }
+        return clazz.cast(o);
+    }
+
+    public <T> T getParcelable(String key, Class<T> clazz) {
+        return getChecked(key, clazz);
+    }
+
+    public <T> T[] getParcelableArray(String key, Class<T> clazz) {
+        Object o = mMap.get(key);
+        if (o == null) return null;
+        if (!(o instanceof Parcelable[])) {
+            Log.w("Bundle", "Key " + key + " expected " + clazz.getCanonicalName()
+                    + "[] but value was a " + o.getClass().getCanonicalName()
+                    + ".  Returning default value.");
+            return null;
+        }
+        Parcelable[] src = (Parcelable[]) o;
+        for (Parcelable p : src) {
+            if (p != null && !clazz.isInstance(p)) {
+                Log.w("Bundle", "Key " + key + " expected " + clazz.getCanonicalName()
+                        + "[] but an element was a " + p.getClass().getCanonicalName()
+                        + ".  Returning default value.");
+                return null;
+            }
+        }
+        @SuppressWarnings("unchecked")
+        T[] out = (T[]) java.lang.reflect.Array.newInstance(clazz, src.length);
+        for (int i = 0; i < src.length; i++) out[i] = clazz.cast(src[i]);
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> ArrayList<T> getParcelableArrayList(String key, Class<T> clazz) {
+        Object o = mMap.get(key);
+        if (o == null) return null;
+        if (!(o instanceof ArrayList)) {
+            Log.w("Bundle", "Key " + key + " expected ArrayList<" + clazz.getCanonicalName()
+                    + "> but value was a " + o.getClass().getCanonicalName()
+                    + ".  Returning default value.");
+            return null;
+        }
+        ArrayList<Object> src = (ArrayList<Object>) o;
+        for (Object e : src) {
+            if (e != null && !clazz.isInstance(e)) {
+                Log.w("Bundle", "Key " + key + " expected ArrayList<" + clazz.getCanonicalName()
+                        + "> but an element was a " + e.getClass().getCanonicalName()
+                        + ".  Returning default value.");
+                return null;
+            }
+        }
+        return (ArrayList<T>) src;
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> android.util.SparseArray<T> getSparseParcelableArray(String key, Class<T> clazz) {
+        Object o = mMap.get(key);
+        if (o == null) return null;
+        if (!(o instanceof android.util.SparseArray)) {
+            Log.w("Bundle", "Key " + key + " expected SparseArray<" + clazz.getCanonicalName()
+                    + "> but value was a " + o.getClass().getCanonicalName()
+                    + ".  Returning default value.");
+            return null;
+        }
+        android.util.SparseArray<Object> src = (android.util.SparseArray<Object>) o;
+        for (int i = 0; i < src.size(); i++) {
+            Object v = src.valueAt(i);
+            if (v != null && !clazz.isInstance(v)) {
+                Log.w("Bundle", "Key " + key + " expected SparseArray<" + clazz.getCanonicalName()
+                        + "> but a value was a " + v.getClass().getCanonicalName()
+                        + ".  Returning default value.");
+                return null;
+            }
+        }
+        return (android.util.SparseArray<T>) src;
+    }
+
+    public <T extends java.io.Serializable> T getSerializable(String key, Class<T> clazz) {
+        return getChecked(key, clazz);
+    }
+
+    // ---- Size / SizeF 面 ----
+
+    public void putSize(String key, Size value) {
+        mMap.put(key, value);
+    }
+
+    public Size getSize(String key) {
+        Object o = mMap.get(key);
+        return (o == null) ? null : (Size) o;
+    }
+
+    public void putSizeF(String key, SizeF value) {
+        mMap.put(key, value);
+    }
+
+    public SizeF getSizeF(String key) {
+        Object o = mMap.get(key);
+        return (o == null) ? null : (SizeF) o;
+    }
+
+    // ---- binder 面：本 VM 无 binder 通道，显式缺口（不静默丢弃）----
+
+    public void putBinder(String key, IBinder value) {
+        throw new UnsupportedOperationException("Bundle binder seam deferred: no binder channel");
+    }
+
+    public IBinder getBinder(String key) {
+        throw new UnsupportedOperationException("Bundle binder seam deferred: no binder channel");
+    }
+
+    /** 本 VM 的 Bundle 不承载 fd，恒为 false。 */
+    public boolean hasFileDescriptors() {
+        return false;
+    }
+
+    /** AOSP：读入的键值整体替换当前内容。 */
+    public void readFromParcel(Parcel parcel) {
+        mMap.clear();
+        if (parcel != null) parcel.readMap(mMap, getClass().getClassLoader());
+    }
+
+    /** AOSP deepCopy：Map 复制，嵌套 Bundle 递归深拷贝。 */
+    public Bundle deepCopy() {
+        Bundle copy = new Bundle();
+        for (Map.Entry<String, Object> e : mMap.entrySet()) {
+            Object v = e.getValue();
+            if (v instanceof Bundle) v = ((Bundle) v).deepCopy();
+            copy.mMap.put(e.getKey(), v);
+        }
+        copy.mClassLoader = mClassLoader;
+        return copy;
     }
 
     // ---- Object 面 ----

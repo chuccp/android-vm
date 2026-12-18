@@ -132,11 +132,9 @@ Value RafNativeWriteAt(VMState &state, VObject *self, const Value *args,
     return r;
   }
   std::vector<uint8_t> buf(static_cast<size_t>(len));
-  for (int32_t i = 0; i < len; i++) {
-    uint64_t slot = 0;
-    std::memcpy(&slot, source->data() + static_cast<size_t>(off + i) * 8,
-                sizeof(slot));
-    buf[static_cast<size_t>(i)] = static_cast<uint8_t>(slot & 0xffu);
+  if (len > 0) {
+    std::memcpy(buf.data(), source->data() + static_cast<size_t>(off),
+                static_cast<size_t>(len));
   }
   int fd = ::open(GuestPathToHost(path).c_str(), O_WRONLY | O_CREAT, 0666);
   if (fd < 0) {

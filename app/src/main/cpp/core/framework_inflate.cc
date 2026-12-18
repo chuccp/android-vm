@@ -59,6 +59,7 @@ constexpr int32_t kWrapContent = -2;
 const char* AttrNameById(uint32_t id) {
   switch (id) {
     case 0x010100d0: return "id";
+    case 0x010100d1: return "tag";
     case 0x010100d4: return "background";
     case 0x010100d5: return "padding";
     case 0x010100d6: return "paddingLeft";
@@ -80,7 +81,19 @@ const char* AttrNameById(uint32_t id) {
     case 0x0101014f: return "text";
     case 0x01010095: return "textSize";
     case 0x01010098: return "textColor";
+    case 0x0101009a: return "textColorHint";
     case 0x01010097: return "textStyle";
+    case 0x01010034: return "textAppearance";
+    case 0x010100ab: return "ellipsize";
+    case 0x01010153: return "maxLines";
+    case 0x0101015d: return "singleLine";
+    case 0x0101015f: return "includeFontPadding";
+    case 0x01010217: return "lineSpacingExtra";
+    case 0x01010218: return "lineSpacingMultiplier";
+    case 0x010104b6: return "letterSpacing";
+    case 0x01010533: return "fontWeight";
+    case 0x01010585: return "textFontWeight";
+    case 0x0101057f: return "lineHeight";
     case 0x01010119: return "src";
     case 0x0101038c: return "textAllCaps";
     case 0x010103ac: return "fontFamily";
@@ -284,6 +297,31 @@ bool ResolveStringValue(InflateContext& ctx, const apk::XmlResAttr& attr, std::s
   return false;
 }
 
+// 约束目标（app:layout_constraintX_toYOf）：@id 引用，或 enum "parent"。
+// AOSP ConstraintLayout.LayoutParams.PARENT_ID = -1——必须原样落到 LP 字段：
+// 旧实现用 ResolveIntValue + "v >= 0" 过滤，把 parent 当成「未解析」丢弃，
+// 子项失去贴父容器边界的约束后被顺序堆叠，内容溢出容器（Dialog 按钮行落在
+// 窗口外、点不到）。
+bool ResolveConstraintTarget(InflateContext& ctx, const apk::XmlResAttr& attr,
+                             int32_t* out) {
+  ResolvedValue v;
+  if (!ResolveAttrValue(ctx, attr, &v)) return false;
+  if (attr.value_type == kValueReference || v.type == kValueReference ||
+      v.type == kValueDynamicReference) {
+    *out = static_cast<int32_t>(attr.value_data);
+    return true;
+  }
+  switch (v.type) {
+    case 0x10:  // TYPE_INT_DEC
+    case 0x11:  // TYPE_INT_HEX
+    case 0x12:  // TYPE_INT_BOOLEAN
+      *out = static_cast<int32_t>(v.data);
+      return true;
+    default:
+      return false;
+  }
+}
+
 int32_t ResolveIntValue(InflateContext& ctx, const apk::XmlResAttr& attr, int32_t fallback) {
   ResolvedValue v;
   if (!ResolveAttrValue(ctx, attr, &v)) return fallback;
@@ -342,6 +380,13 @@ bool ResolveFloatValue(InflateContext& ctx, const apk::XmlResAttr& attr, float* 
       return true;
     case kValueDimension:
       *out = DimensionToPx(v.data);
+      return true;
+    case kValueFraction:
+      // AOSP TypedValue.getFraction(base=1)：ConstraintLayout 的
+      // layout_constraintWidth/Height_percent 正是这个口径（50% -> 0.5）。
+      // 旧实现不认 TYPE_FRACTION，属性解析失败后 LP 字段停在默认值 1.0
+      // （=100%），match_constraint 子项被撑成整父高、内容溢出容器。
+      *out = ComplexToFloat(v.data);
       return true;
     default:
       return false;
@@ -652,6 +697,7 @@ struct LayoutOverrides {
   int32_t margin_right = 0;
   int32_t margin_bottom = 0;
   int32_t visibility = -1;  // -1 = 未指定；0/4/8 = View 常量
+  int32_t id = -1;          // <include android:id> 覆盖被包含根 id
   int32_t layout_gravity = 0;
   bool has_layout_gravity = false;
   std::string behavior;     // CoordinatorLayout layout_behavior 类名（点分）
@@ -932,9 +978,35 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
   if (FindFieldInChain(lp->klass, "keyline") != nullptr) {
     SetIntFieldByName(lp, "keyline", -1);
   }
-  for (const auto& ci : ov.constraint_ints) SetIntFieldByName(lp, ci.first.c_str(), ci.second);
+  for (const auto& ci : ov.constraint_ints) {
+    SetIntFieldByName(lp, ci.first.c_str(), ci.second);
+  }
   for (const auto& cf : ov.constraint_floats) {
     SetFloatFieldByName(lp, cf.first.c_str(), cf.second);
+  }
+  // TMPDIAG
+  {
+    const char* lpc = lp->klass != nullptr ? lp->klass->descriptor.c_str() : "?";
+    if (std::strstr(lpc, "ConstraintLayout") != nullptr) {
+      auto gi = [&](const char* n) {
+        VField* f = FindFieldInChain(lp->klass, n);
+        return f != nullptr ? GetIField(lp, f->offset) : -999;
+      };
+      auto gf = [&](const char* n) {
+        VField* f = FindFieldInChain(lp->klass, n);
+        return f != nullptr ? static_cast<double>(GetFField(lp, f->offset)) : -999.0;
+      };
+      __android_log_print(ANDROID_LOG_INFO, "DexVmLPDiag",
+                        "lp=%s w=%d h=%d defW=%d defH=%d pctW=%.3f pctH=%.3f "
+                        "topToTop=%d topToBottom=%d bottomToTop=%d bottomToBottom=%d",
+                        lpc, gi("width"), gi("height"),
+                        gi("matchConstraintDefaultWidth"),
+                        gi("matchConstraintDefaultHeight"),
+                        gf("matchConstraintPercentWidth"),
+                        gf("matchConstraintPercentHeight"),
+                        gi("topToTop"), gi("topToBottom"), gi("bottomToTop"),
+                        gi("bottomToBottom"));
+    }
   }
   if (!ov.dimension_ratio.empty()) {
     if (VField* rf = FindFieldInChain(lp->klass, "dimensionRatio")) {
@@ -1087,6 +1159,10 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
     VObject* view = nullptr;
     bool container = false;
     bool created = false;
+    // 该节点是否因「tag 找不到类」被近似成 LinearLayout（见 WidgetDescriptorForTag）。
+    // 子项 0dp 的折算只看父容器是否为近似容器：真实 ConstraintLayout 的 0dp
+    // 是 MATCH_CONSTRAINT，必须原样交给 guest solver。
+    bool approx = false;
   };
   std::vector<Frame> stack;
   VObject* root = nullptr;
@@ -1146,6 +1222,16 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             }
             inc_ov.has_layout_gravity = true;
             inc_ov.any = true;
+          } else if (name == "id") {
+            // AOSP <include android:id> 覆盖被包含布局根的 id（常见于模板根/占位）。
+            int32_t id = 0;
+            if (attr.value_type == kValueReference ||
+                attr.value_type == kValueDynamicReference) {
+              id = static_cast<int32_t>(attr.value_data);
+            } else {
+              id = ResolveIntValue(ctx, attr, 0);
+            }
+            if (id != 0) inc_ov.id = id;
           } else if (name == "visibility") {
             // <include> 的 visibility 作用于被包含布局根（AOSP inflate 语义）。
             int32_t vis = ResolveIntValue(ctx, attr, 0);
@@ -1180,13 +1266,10 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             // 必须落根 LP（否则 include 根脱离约束，被摆到父容器原点——底部
             // 面板压到顶部按钮/标题上的根因）。
             if (const char* f = ConstraintIntField(name)) {
-              int32_t v = -1;
-              if (attr.value_type == kValueReference) {
-                v = static_cast<int32_t>(attr.value_data);
-              } else {
-                v = ResolveIntValue(ctx, attr, -1);
+              int32_t v = 0;
+              if (ResolveConstraintTarget(ctx, attr, &v)) {
+                inc_ov.constraint_ints.emplace_back(f, v);
               }
-              if (v >= 0) inc_ov.constraint_ints.emplace_back(f, v);
               inc_ov.any = true;
             } else if (const char* df = ConstraintDimField(name)) {
               float px = 0;
@@ -1229,6 +1312,9 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           SetChildLayoutParams(ctx, container, nested_root, effective);
           if (inc_ov.visibility >= 0) {
             SetIntFieldByName(nested_root, "mVisibility", inc_ov.visibility);
+          }
+          if (inc_ov.id != -1) {
+            SetIntFieldByName(nested_root, "mId", inc_ov.id);
           }
           if (root == nullptr && container == parent) root = nested_root;
         }
@@ -1274,10 +1360,11 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
 
       // ---- 属性映射 ----
       LayoutOverrides ov;
+      const bool parent_approx = !stack.empty() && stack.back().approx;
       const bool tab_layout_class = IsTabLayoutClass(view->klass);
-      std::vector<apk::XmlResAttr> attrs = ev.attrs;
+      std::vector<apk::XmlResAttr> explicit_attrs = ev.attrs;
       uint32_t style_id = 0;
-      for (const auto& attr : ev.attrs) {
+      for (const auto& attr : explicit_attrs) {
         if (AttrName(attr) == "style" &&
             (attr.value_type == kValueReference ||
              attr.value_type == kValueDynamicReference)) {
@@ -1285,9 +1372,9 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           break;
         }
       }
+      std::vector<apk::XmlResAttr> style_attrs;
       if (style_id != 0) {
         const ResourceSeam* seam = GetResourceSeam();
-        std::vector<apk::XmlResAttr> inherited;
         std::vector<const apk::StyleLookup*> levels;
         uint32_t current_style = style_id;
         for (int depth = 0; depth < 32 && current_style != 0; ++depth) {
@@ -1307,12 +1394,61 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             attr.value_type = item.type;
             attr.value_data = item.data;
             attr.value = item.string;
-            inherited.push_back(std::move(attr));
+            style_attrs.push_back(std::move(attr));
           }
         }
-        inherited.insert(inherited.end(), attrs.begin(), attrs.end());
-        attrs = std::move(inherited);
       }
+      // android:textAppearance：按 AOSP 语义展开 TextAppearance 样式链，
+      // 仅提取文字属性并置于显式属性之前（显式属性最高优先级）。
+      std::vector<apk::XmlResAttr> appearance_attrs;
+      auto is_text_appearance_attr = [](std::string_view name) {
+        return name == "textSize" || name == "textColor" ||
+               name == "textColorHint" || name == "textStyle" ||
+               name == "fontFamily" || name == "textAllCaps" ||
+               name == "letterSpacing" || name == "textFontWeight" ||
+               name == "fontWeight" || name == "lineHeight" ||
+               name == "includeFontPadding" || name == "lineSpacingExtra" ||
+               name == "lineSpacingMultiplier";
+      };
+      auto append_text_appearance = [&](const std::vector<apk::XmlResAttr>& source) {
+        const ResourceSeam* seam = GetResourceSeam();
+        if (seam == nullptr || seam->lookup_style_cached == nullptr) return;
+        for (const auto& attr : source) {
+          if (AttrName(attr) != "textAppearance") continue;
+          if (attr.value_type != kValueReference &&
+              attr.value_type != kValueDynamicReference) continue;
+          uint32_t appearance_id = attr.value_data;
+          if (appearance_id == 0) continue;
+          std::vector<const apk::StyleLookup*> levels;
+          for (int depth = 0; depth < 32 && appearance_id != 0; ++depth) {
+            std::string ignored;
+            const apk::StyleLookup* style =
+                seam->lookup_style_cached(ctx.apk_path, appearance_id, &ignored);
+            if (style == nullptr) break;
+            levels.push_back(style);
+            appearance_id = style->parent;
+          }
+          for (auto level = levels.rbegin(); level != levels.rend(); ++level) {
+            for (const auto& item : (*level)->items) {
+              apk::XmlResAttr a;
+              a.res_id = item.name;
+              a.value_type = item.type;
+              a.value_data = item.data;
+              a.value = item.string;
+              if (is_text_appearance_attr(AttrName(a))) {
+                appearance_attrs.push_back(std::move(a));
+              }
+            }
+          }
+        }
+      };
+      append_text_appearance(explicit_attrs);
+      append_text_appearance(style_attrs);
+      std::vector<apk::XmlResAttr> attrs;
+      attrs.reserve(appearance_attrs.size() + style_attrs.size() + explicit_attrs.size());
+      attrs.insert(attrs.end(), appearance_attrs.begin(), appearance_attrs.end());
+      attrs.insert(attrs.end(), style_attrs.begin(), style_attrs.end());
+      attrs.insert(attrs.end(), explicit_attrs.begin(), explicit_attrs.end());
       for (const auto& attr : attrs) {
         std::string_view name = AttrName(attr);
         if (name.empty()) continue;
@@ -1322,6 +1458,26 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           SetIntFieldByName(view, "mId", static_cast<int32_t>(attr.value_data));
           dexvm::runtime::SyncHostViewId(
               view, static_cast<int32_t>(attr.value_data));
+        } else if (name == "tag") {
+          // android:tag：AOSP View 构造器把 XML 字符串 tag 落到 mTag；
+          // DataBindingUtil.bind(root) 等框架语义依赖 root.getTag() 标签
+          // （如 "layout/<binding_name>"）发现 binding layout。
+          std::string tag;
+          if (ResolveStringValue(ctx, attr, &tag)) {
+            VString* tag_str =
+                ctx.state.linker->AllocString(Utf8ToUtf16(tag));
+            if (tag_str != nullptr) {
+              Value arg{};
+              arg.ref = reinterpret_cast<ObjHeader*>(tag_str);
+              dexvm::runtime::VirtualCallPolicy policy;
+              policy.throw_on_null = false;
+              policy.missing_method =
+                  dexvm::runtime::VirtualCallFailure::kReturnFalse;
+              dexvm::runtime::InvokeVirtualByName(
+                  ctx.state, view, "setTag", {"Ljava/lang/Object;"}, "V",
+                  &arg, 1, nullptr, policy);
+            }
+          }
         } else if (name == "text") {
           std::string s;
           if (ResolveStringValue(ctx, attr, &s)) {
@@ -1377,6 +1533,44 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             SetViewTextStyle(ctx.state, view, style);
             dexvm::runtime::SyncHostTextStyle(view, style);
           }
+        } else if (name == "fontFamily") {
+          std::string family;
+          if (ResolveStringValue(ctx, attr, &family)) SetViewFontFamily(ctx.state, view, family);
+        } else if (name == "maxLines") {
+          int32_t max_lines = ResolveIntValue(ctx, attr, 0);
+          if (max_lines > 0) SetIntFieldByName(view, "mMaxLines", max_lines);
+        } else if (name == "singleLine") {
+          if (ResolveIntValue(ctx, attr, 0) != 0) SetIntFieldByName(view, "mMaxLines", 1);
+        } else if (name == "lineSpacingMultiplier") {
+          float multiplier = 1.0f;
+          if (ResolveFloatValue(ctx, attr, &multiplier)) {
+            SetViewLineSpacing(ctx.state, view,
+                               GetViewLineSpacingExtra(ctx.state, view), multiplier);
+          }
+        } else if (name == "lineSpacingExtra") {
+          float extra = 0.0f;
+          if (ResolveDimensionPx(ctx, attr, &extra)) {
+            SetViewLineSpacing(ctx.state, view, extra,
+                               GetViewLineSpacingMultiplier(ctx.state, view));
+          }
+        } else if (name == "letterSpacing") {
+          float spacing = 0.0f;
+          if (ResolveFloatValue(ctx, attr, &spacing)) {
+            SetViewLetterSpacing(ctx.state, view, spacing);
+          }
+        } else if (name == "includeFontPadding") {
+          bool include = ResolveIntValue(ctx, attr, 1) != 0;
+          SetViewIncludeFontPadding(ctx.state, view, include);
+          SetIntFieldByName(view, "mIncludeFontPadding", include ? 1 : 0);
+        } else if (name == "textFontWeight" || name == "fontWeight") {
+          int32_t weight = ResolveIntValue(ctx, attr, 400);
+          int32_t style = GetViewTextStyle(ctx.state, view);
+          if (weight >= 600) style |= 1;
+          else if (weight >= 500) style |= 4;
+          if (style != 0) {
+            SetViewTextStyle(ctx.state, view, style);
+            dexvm::runtime::SyncHostTextStyle(view, style);
+          }
         } else if (name == "textAllCaps") {
           // android:textAllCaps：由反射的 setAllCaps(boolean) 施加到 guest 视图上
           // （放置期在 Text 之后，故会覆盖 Button 的默认 true）。
@@ -1390,9 +1584,6 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           dexvm::runtime::InvokeVirtualByName(
               ctx.state, view, "setAllCaps", {"Z"}, "V", args, 1, nullptr,
               policy);
-        } else if (name == "fontFamily") {
-          std::string family;
-          if (ResolveStringValue(ctx, attr, &family)) SetViewFontFamily(ctx.state, view, family);
         } else if (name == "backgroundTint") {
           int32_t color = 0;
           if (ResolveColorValue(ctx, attr, &color)) SetViewBackgroundTint(ctx.state, view, color);
@@ -1404,6 +1595,15 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
                      attr.value_type == kValueDynamicReference) {
             SetViewBackgroundResource(ctx.state, view,
                                       static_cast<int32_t>(attr.value_data));
+            Value arg{};
+            arg.i = static_cast<int32_t>(attr.value_data);
+            dexvm::runtime::VirtualCallPolicy policy;
+            policy.throw_on_null = false;
+            policy.missing_method =
+                dexvm::runtime::VirtualCallFailure::kReturnFalse;
+            dexvm::runtime::InvokeVirtualByName(
+                ctx.state, view, "setBackgroundResource", {"I"}, "V", &arg, 1,
+                nullptr, policy);
           }
         } else if (name == "src") {
           // ImageView/ImageButton：XML 资源引用 id 落 mImageResource（宿主按
@@ -1548,11 +1748,13 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           SetIntFieldByName(view, "tabIndicatorFullWidth", ResolveIntValue(ctx, attr, 1));
         } else if (name == "layout_width") {
           ResolveSizeValue(ctx, attr, &ov.width);
-          if (constraint_approx && ov.width == 0) ov.width = kMatchParent;
+          // 只有父容器本身是「近似 LinearLayout」时才把 0dp 折算成 MATCH_PARENT；
+          // 父容器是真实 ConstraintLayout 时 0dp = MATCH_CONSTRAINT，必须保留。
+          if (parent_approx && ov.width == 0) ov.width = kMatchParent;
           ov.any = true;
         } else if (name == "layout_height") {
           ResolveSizeValue(ctx, attr, &ov.height);
-          if (constraint_approx && ov.height == 0) ov.height = kMatchParent;
+          if (parent_approx && ov.height == 0) ov.height = kMatchParent;
           ov.any = true;
         } else if (name == "layout_weight") {
           // AOSP LinearLayout 主轴权重：0dp + weight=1 是"占满剩余空间"，
@@ -1580,13 +1782,10 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           // ConstraintLayout 约束：generateLayoutParams(AttributeSet=null) 拿不到
           // 属性，直接把 app:layout_constraint* 落 LP 字段（androidx 字段名）。
           if (const char* f = ConstraintIntField(name)) {
-            int32_t v = -1;
-            if (attr.value_type == kValueReference) {
-              v = static_cast<int32_t>(attr.value_data);
-            } else {
-              v = ResolveIntValue(ctx, attr, -1);
+            int32_t v = 0;
+            if (ResolveConstraintTarget(ctx, attr, &v)) {
+              ov.constraint_ints.emplace_back(f, v);
             }
-            if (v >= 0) ov.constraint_ints.emplace_back(f, v);
           } else if (const char* df = ConstraintDimField(name)) {
             float px = 0;
             if (ResolveDimensionPx(ctx, attr, &px)) {
@@ -1644,7 +1843,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
       } else {
         AddChild(ctx, stack.back().view, view);
       }
-      stack.push_back(Frame{view, IsViewGroupClass(view->klass), true});
+      stack.push_back(Frame{view, IsViewGroupClass(view->klass), true, constraint_approx});
     } else if (ev.type == apk::XmlResEvent::kEndTag) {
       if (!stack.empty()) {
         Frame finished = stack.back();

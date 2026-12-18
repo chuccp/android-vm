@@ -64,6 +64,17 @@ class Heap {
   using GcTriggerFn = void (*)(void* ctx);
   void SetGcTrigger(GcTriggerFn fn, void* ctx);
 
+  // ---- 主动 GC 水位（对齐 ART 的 growth-threshold 触发口径）----
+  //
+  // 旧语义只在「分配已经失败」时才触发 GC，堆因此是一条只涨不回收的高水位线，
+  // 业务负载下会一路顶到 capacity_ 才进入 OOM 重试链——既不符合 ART 语义，也让
+  // 宿主进程 RSS 白白涨到堆上限。这里按「上次 GC 后允许再涨 kProactiveGcGrowthPercent」
+  // 维护水位：分配成功且 used_ 越过水位时，在不持 mu_ 处主动跑一轮 GC。
+  //
+  // 刚分配出的块尚未交给调用方，本轮清扫看不到它，触发前必须先 Pin。
+  static constexpr size_t kMinProactiveGcBytes = 8u << 20;  // 8MB 以下不主动 GC
+  static constexpr size_t kProactiveGcGrowthPercent = 50;   // 允许上次 GC 后再涨 50%
+
   // GC 钉住根（ART pre-allocated OOM 等）：Sweep 恒保留；gc.cc 标记传递闭包入口。
   void Pin(void* obj);
   void Unpin(void* obj);
@@ -105,6 +116,9 @@ class Heap {
 
   size_t bytes_allocated() const;
   size_t capacity() const { return capacity_; }
+  // 调整堆预算（AOSP android:largeHeap -> heapmaxsize 512MB）；仅允许在
+  // Guest 线程启动前的单线程装配期放大，不缩小已有预算。
+  void SetCapacity(size_t capacity);
   // 堆实例代号（进程内单调递增，永不复用）。供「按堆缓存的外部单例」校验归属：
   // 堆销毁后其地址可能被新堆复用，只比指针不足以识别陈旧缓存。
   uint64_t id() const { return id_; }
@@ -200,6 +214,10 @@ class Heap {
   size_t gc_runs_ = 0;
   size_t gc_freed_bytes_ = 0;
   size_t alloc_recovered_ = 0;
+  // 下一次主动 GC 的 used_ 阈值；0 = 未装 GC 触发器（不主动 GC）。调用方持锁。
+  size_t gc_watermark_ = 0;
+  // 由当前 used_ 推出下一水位：clamp(used + used*50%, kMinProactiveGcBytes, capacity_)。
+  size_t NextGcWatermarkLocked(size_t used) const;
 };
 
 

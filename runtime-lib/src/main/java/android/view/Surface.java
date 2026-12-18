@@ -105,4 +105,14 @@ public class Surface {
     public String toString() {
         return "Surface(valid=" + valid + ", " + width + "x" + height + ")";
     }
+
+    public class OutOfResourcesException extends java.lang.RuntimeException {
+
+
+        public OutOfResourcesException() {
+        }
+
+        public OutOfResourcesException(java.lang.String a0) {
+        }
+    }
 }

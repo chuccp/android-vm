@@ -5,6 +5,7 @@
 #include "core/framework_dialog.h"
 #include "core/guest_metrics.h"
 #include "core/exception.h"
+#include "vm/virtual_invoke.h"
 
 // 【GMP 多 Carrier】本文件内的会话上下文与运行期注册表（Resources/Assets 单例、
 // 资源缝函数表、按 APK 的资源表缓存、PMS provider 注册表、主题 resId、drawable
@@ -128,16 +129,14 @@ VObject* MakeXmlParserObject(VMState& state, const std::vector<apk::XmlResEvent>
   int32_t attr_cursor = 0;
   for (size_t i = 0; i < events.size(); i++) {
     const apk::XmlResEvent& e = events[i];
-    uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(e.type));
-    std::memcpy(types->data() + i * 8, &slot, sizeof(slot));
+    types->store_raw(static_cast<int32_t>(i), static_cast<uint32_t>(e.type));
     if (!e.name.empty()) {
       SetArrRef(names, static_cast<int32_t>(i),
                 reinterpret_cast<ObjHeader*>(ResAllocStr(state, e.name)));
     }
-    slot = static_cast<uint64_t>(static_cast<uint32_t>(attr_cursor));
-    std::memcpy(span->data() + (i * 2) * 8, &slot, sizeof(slot));
-    slot = static_cast<uint64_t>(static_cast<uint32_t>(e.attrs.size()));
-    std::memcpy(span->data() + (i * 2 + 1) * 8, &slot, sizeof(slot));
+    span->store_raw(static_cast<int32_t>(i * 2), static_cast<uint32_t>(attr_cursor));
+    span->store_raw(static_cast<int32_t>(i * 2 + 1),
+                    static_cast<uint32_t>(e.attrs.size()));
     for (const auto& a : e.attrs) {
       SetArrRef(keys, attr_cursor, reinterpret_cast<ObjHeader*>(ResAllocStr(state, a.name)));
       std::string value = a.value;
@@ -1017,22 +1016,28 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
   std::vector<std::string> strings;
   int32_t resolved = 0;
   auto set_i = [&](VArray* a, int32_t idx, int32_t v) {
-    std::memcpy(a->data() + static_cast<size_t>(idx) * 8, &v, sizeof(v));
+    a->store_raw(idx, static_cast<uint32_t>(v));
   };
   for (int32_t i = 0; i < length; i++) {
-    int32_t attr_id = 0;
-    std::memcpy(&attr_id, attrs->data() + static_cast<size_t>(i) * 8, sizeof(attr_id));
-    set_i(rsrcs, i, attr_id);
+    int32_t attr_id = static_cast<int32_t>(attrs->load_raw(i));
     uint8_t type = 0;
     uint32_t value = 0;
     uint32_t rsrc = 0;
     std::string str;
     if (!ResolveThemeItem(apk, const_cast<std::vector<uint32_t>*>(&chain),
                           static_cast<uint32_t>(attr_id), &type, &value, &rsrc, &str)) {
-      continue;  // 未声明：TYPE_NULL（getter 回落 defValue）
+      // 未声明：rsrcs 留 0 + data 留 TYPE_NULL（getter 回落 defValue）。
+      // AOSP TypedArray.mRsrcs[i] 只在属性确有取值时非 0，getIndexCount()
+      // 统计的正是这些下标。旧实现先无条件写 attr_id 再 continue，于是
+      // obtainStyledAttributes(null, styleable) 也报满表下标——像
+      // ConstraintLayout.LayoutParams 那种「读到某属性即改写另一字段」的
+      // 构造函数会在属性缺省时误触发：命中 layout_constraintHeight_percent
+      // 一项就把 matchConstraintDefaultHeight 改成 PERCENT、percent 停在默认
+      // 1.0，match_constraint 子项被撑成整父高，后面的兄弟被挤出容器。
+      continue;
     }
     resolved++;
-    if (rsrc != 0) set_i(rsrcs, i, static_cast<int32_t>(rsrc));
+    set_i(rsrcs, i, rsrc != 0 ? static_cast<int32_t>(rsrc) : attr_id);
     if (type == 0x03) {  // TYPE_STRING：data = mStrings 下标
       strings.push_back(str);
       set_i(data, i * 6, static_cast<int32_t>(type));
@@ -1045,8 +1050,8 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
 #if defined(__ANDROID__)
   {
     int32_t a0 = 0, a1 = 0;
-    if (length > 0) std::memcpy(&a0, attrs->data(), 4);
-    if (length > 1) std::memcpy(&a1, attrs->data() + 8, 4);
+    if (length > 0) a0 = static_cast<int32_t>(attrs->load_raw(0));
+    if (length > 1) a1 = static_cast<int32_t>(attrs->load_raw(1));
     std::string chain_ids;
     for (uint32_t id : chain) {
       char b[16];
@@ -1579,6 +1584,66 @@ Value ResGetDisplayMetrics(VMState& state, VObject* self, const Value* args, siz
   return r;
 }
 
+// Resources.updateConfiguration(Configuration, DisplayMetrics)：AOSP 将新配置
+// 合并进当前 Resources 配置并同步 DisplayMetrics。AppCompat 依赖该状态在
+// onConfigurationChanged 后让 getConfiguration().uiMode 收敛，否则无限递归。
+Value ResUpdateConfiguration(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  *ok = true;
+  if (n >= 1 && args[0].ref != nullptr) {
+    bool cfg_ok = true;
+    Value existing = ResGetConfiguration(state, self, nullptr, 0, &cfg_ok);
+    if (!cfg_ok || existing.ref == nullptr) {
+      *ok = false;
+      return Value{};
+    }
+    VObject* dst = reinterpret_cast<VObject*>(existing.ref);
+    VObject* src = reinterpret_cast<VObject*>(args[0].ref);
+    VMethod* set_to = nullptr;
+    auto match_set_to = [](VMethod& m) {
+      return m.name == "setTo" && m.param_types.size() == 1 &&
+             m.param_types[0] == "Landroid/content/res/Configuration;";
+    };
+    for (auto& m : dst->klass->virtual_methods) {
+      if (match_set_to(m)) { set_to = &m; break; }
+    }
+    if (set_to == nullptr) {
+      for (auto& m : dst->klass->direct_methods) {
+        if (match_set_to(m)) { set_to = &m; break; }
+      }
+    }
+    if (set_to != nullptr) {
+      Value cargs[2] = {};
+      cargs[0].ref = dst;
+      cargs[1].ref = src;
+      Value ignored{};
+      if (!InvokeMethod(state, set_to, cargs, 2, &ignored)) {
+        *ok = false;
+        return Value{};
+      }
+    }
+  }
+  if (n >= 2 && args[1].ref != nullptr) {
+    if (VObject* dm = ResDisplayMetrics(state, self)) {
+      VObject* src_dm = reinterpret_cast<VObject*>(args[1].ref);
+      static const char* kIntFields[] = {"widthPixels", "heightPixels", "densityDpi"};
+      for (const char* name : kIntFields) {
+        VField* sf = FindInstanceField(src_dm->klass, name);
+        VField* df = FindInstanceField(dm->klass, name);
+        if (sf != nullptr && df != nullptr) SetIField(dm, df->offset, GetIField(src_dm, sf->offset));
+      }
+      static const char* kFloatFields[] = {"density", "scaledDensity", "xdpi", "ydpi"};
+      for (const char* name : kFloatFields) {
+        VField* sf = FindInstanceField(src_dm->klass, name);
+        VField* df = FindInstanceField(dm->klass, name);
+        if (sf != nullptr && df != nullptr)
+          SetFField(dm, df->offset, GetFField(src_dm, sf->offset));
+      }
+    }
+  }
+  return Value{};
+}
+
 VObject* UpdateGuestWindowConfiguration(VMState& state, int32_t width, int32_t height) {
   VObject* res = CtxResourcesSnapshot();
   if (res == nullptr || width <= 0 || height <= 0) return nullptr;
@@ -1837,20 +1902,6 @@ Value VmAssetsOpen(VMState& state, VObject* self, const Value* args, size_t n, b
 #if defined(__ANDROID__)
   DEXVM_VERBOSE_LOGI("DexVmAsset", "open %s (%zu bytes)", name.c_str(),
                       bytes.size());
-  if (name == "feed_default_data.json") {
-    EnableThrowProbeAll();
-    std::vector<Frame*>& fs = state.frame_stack.get();
-    int printed = 0;
-    for (size_t i = fs.size(); i > 0 && printed < 24; i--) {
-      Frame* fr = fs[i - 1];
-      if (fr == nullptr || fr->method == nullptr) continue;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmAssetStack", "#%d %s.%s@%u",
-                          printed,
-                          fr->method->declaring != nullptr ? fr->method->declaring->descriptor.c_str() : "?",
-                          fr->method->name.c_str(), fr->dex_pc);
-      printed++;
-    }
-  }
 #endif
   VClass* byte_arr = state.linker->FindClass("[B");
   if (byte_arr == nullptr) return r;
@@ -1860,9 +1911,7 @@ Value VmAssetsOpen(VMState& state, VObject* self, const Value* args, size_t n, b
     *ok = false;
     return r;
   }
-  for (size_t i = 0; i < bytes.size(); i++) {
-    std::memcpy(arr->data() + i * 8, &bytes[i], 1);
-  }
+  if (!bytes.empty()) std::memcpy(arr->data(), bytes.data(), bytes.size());
   r.ref = arr;
   return r;
 }
@@ -1892,9 +1941,7 @@ Value ResOpenRawResource(VMState& state, VObject* self, const Value* args, size_
     *ok = false;
     return r;
   }
-  for (size_t i = 0; i < bytes.size(); i++) {
-    std::memcpy(arr->data() + i * 8, &bytes[i], 1);  // 字节低槽写入（8 字节槽约定）
-  }
+  if (!bytes.empty()) std::memcpy(arr->data(), bytes.data(), bytes.size());
   bool lib_ok = true;
   Value cargs[1] = {};
   cargs[0].ref = reinterpret_cast<ObjHeader*>(arr);
@@ -2088,6 +2135,335 @@ void ResetGuestDrawableResources() {
 
 // Resources.getDrawable(int)：资源为颜色值 -> ColorDrawable（真颜色可绘制）；
 // 其它类型（文件位图/XML drawable）桥接图元面后置 -> null（AOSP 无资源同形）。
+
+namespace {
+float ShapeDimensionToPx(uint32_t data) {
+  const int unit = static_cast<int>(data & 0xF);
+  const int32_t mantissa = static_cast<int32_t>(data) >> 8;
+  const float v = static_cast<float>(mantissa) / 256.0f;
+  const float density = GuestDensity();
+  const float scaled_density = GuestScaledDensity();
+  const float dpi = static_cast<float>(GuestDensityDpi());
+  switch (unit) {
+    case 1: return v * density;
+    case 2: return v * scaled_density;
+    case 3: return v * dpi / 72.0f;
+    case 4: return v * dpi;
+    case 5: return v * dpi / 25.4f;
+    default: return v;
+  }
+}
+
+bool ShapeParseColorString(const std::string& s, uint32_t* out) {
+  if (s.size() < 2 || s[0] != '#') return false;
+  uint32_t v = 0;
+  size_t n = s.size() - 1;
+  for (size_t i = 1; i < s.size(); i++) {
+    char c = s[i];
+    int d;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+    else return false;
+    v = (v << 4) | static_cast<uint32_t>(d);
+  }
+  if (n == 3) {
+    uint32_t r = (v >> 8) & 0xF, g = (v >> 4) & 0xF, b = v & 0xF;
+    v = 0xFF000000u | (r << 20) | (r << 16) | (g << 12) | (g << 8) | (b << 4) | b;
+  } else if (n == 4) {
+    uint32_t a = (v >> 12) & 0xF, r = (v >> 8) & 0xF, g = (v >> 4) & 0xF, b = v & 0xF;
+    v = (a << 28) | (a << 24) | (r << 20) | (r << 16) | (g << 12) | (g << 8) | (b << 4) | b;
+  } else if (n == 6) {
+    v |= 0xFF000000u;
+  }
+  *out = v;
+  return true;
+}
+
+bool ShapeResolveAttr(const std::string& apk, const apk::XmlResAttr& a, uint8_t* type,
+                      uint32_t* data, std::string* str, int depth = 0) {
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->lookup_value == nullptr || depth > 4) return false;
+  uint8_t t = a.value_type;
+  uint32_t d = a.value_data;
+  std::string s = a.value;
+  std::string err;
+  if (t == 0x01 || t == 0x07) {
+    if (!seam->lookup_value(apk, d, &t, &d, &s, &err)) return false;
+  }
+  *type = t;
+  *data = d;
+  if (str != nullptr) *str = s;
+  return true;
+}
+
+bool ShapeAttrColor(const std::string& apk, const apk::XmlResAttr& a, int32_t* out) {
+  uint8_t t = 0;
+  uint32_t d = 0;
+  std::string s;
+  if (!ShapeResolveAttr(apk, a, &t, &d, &s)) return false;
+  switch (t) {
+    case 0x1c: case 0x1d: case 0x1e: case 0x1f: case 0x10: case 0x11:
+      *out = static_cast<int32_t>(d);
+      return true;
+    case 0x03: {
+      uint32_t c = 0;
+      if (ShapeParseColorString(s, &c)) {
+        *out = static_cast<int32_t>(c);
+        return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+bool ShapeAttrDim(const std::string& apk, const apk::XmlResAttr& a, float* out) {
+  uint8_t t = 0;
+  uint32_t d = 0;
+  std::string s;
+  if (!ShapeResolveAttr(apk, a, &t, &d, &s)) return false;
+  if (t == 0x05 || t == 0x06) {
+    *out = ShapeDimensionToPx(d);
+    return true;
+  }
+  if (t == 0x04) {
+    float f = 0;
+    std::memcpy(&f, &d, sizeof(f));
+    *out = f;
+    return true;
+  }
+  if (t == 0x10 || t == 0x11) {
+    *out = static_cast<float>(static_cast<int32_t>(d));
+    return true;
+  }
+  return false;
+}
+
+bool ShapeAttrBoolInt(const std::string& apk, const apk::XmlResAttr& a, int32_t* out) {
+  uint8_t t = 0;
+  uint32_t d = 0;
+  std::string s;
+  if (!ShapeResolveAttr(apk, a, &t, &d, &s)) return false;
+  if (t == 0x10 || t == 0x11 || t == 0x12) {
+    *out = static_cast<int32_t>(d);
+    return true;
+  }
+  return false;
+}
+
+// Resources.getDrawable 对 XML <shape> 的通用装载：按 AOSP GradientDrawable
+// 语义解析 solid/corners/stroke/gradient/size 等标签，产出 GradientDrawable。
+Value TryLoadShapeDrawable(VMState& state, const std::string& apk, uint32_t res_id) {
+  Value r{};
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->open_resource_file == nullptr ||
+      seam->parse_xml_events == nullptr)
+    return r;
+  std::string entry;
+  std::string err;
+  std::vector<uint8_t> bytes;
+  if (!seam->open_resource_file(apk, res_id, &entry, &bytes, &err)) return r;
+  std::vector<apk::XmlResEvent> events;
+  if (!seam->parse_xml_events(bytes, &events, &err)) return r;
+  bool is_shape = false;
+  size_t root_attr_count = 0;
+  for (const auto& e : events) {
+    if (e.type == apk::XmlResEvent::kStartTag) {
+      is_shape = e.name == "shape";
+      root_attr_count = e.attrs.size();
+      break;
+    }
+  }
+  if (!is_shape) return r;
+
+  VClass* gd_cls = state.linker->FindClass("Landroid/graphics/drawable/GradientDrawable;");
+  if (gd_cls == nullptr || !CheckClassDefinition(state, gd_cls) ||
+      !state.linker->InitializeClass(gd_cls, &state)) {
+    state.ClearException();
+    return r;
+  }
+  VObject* gd = state.linker->AllocObject(gd_cls);
+  if (gd == nullptr) return r;
+  bool ctor_ok = false;
+  for (auto& m : gd_cls->direct_methods) {
+    if (m.name != "<init>" || !m.param_types.empty()) continue;
+    Value ca[1] = {};
+    ca[0].ref = gd;
+    Value rr{};
+    ctor_ok = InvokeMethod(state, &m, ca, 1, &rr);
+    break;
+  }
+  if (!ctor_ok) {
+    state.ClearException();
+    return r;
+  }
+  auto call_i = [&](const char* name, int32_t v) {
+    Value a[1] = {};
+    a[0].i = v;
+    VirtualCallPolicy policy;
+    policy.throw_on_null = false;
+    policy.missing_method = VirtualCallFailure::kReturnFalse;
+    InvokeVirtualByName(state, gd, name, {"I"}, "V", a, 1, nullptr, policy);
+  };
+  auto call_f = [&](const char* name, float v) {
+    Value a[1] = {};
+    std::memcpy(&a[0].f, &v, sizeof(float));
+    VirtualCallPolicy policy;
+    policy.throw_on_null = false;
+    policy.missing_method = VirtualCallFailure::kReturnFalse;
+    InvokeVirtualByName(state, gd, name, {"F"}, "V", a, 1, nullptr, policy);
+  };
+
+  bool has_solid = false;
+  int32_t solid_color = 0;
+  bool has_radius = false;
+  float radius = 0;
+  bool has_corner_top_left = false, has_corner_top_right = false;
+  bool has_corner_bottom_left = false, has_corner_bottom_right = false;
+  float corner_tl = 0, corner_tr = 0, corner_bl = 0, corner_br = 0;
+  bool has_stroke_w = false, has_stroke_c = false;
+  int32_t stroke_w = 0, stroke_c = 0;
+  float dash_w = 0, dash_g = 0;
+  bool has_dash_w = false, has_dash_g = false;
+  int32_t shape_type = 0;
+  bool has_shape_type = false;
+  int32_t gradient_type = 0;
+  bool has_gradient_type = false;
+  int32_t start_color = 0, end_color = 0, center_color = 0;
+  bool has_start = false, has_end = false, has_center = false;
+
+  for (const auto& e : events) {
+    if (e.type != apk::XmlResEvent::kStartTag) continue;
+    if (e.name == "shape") {
+      for (const auto& a : e.attrs) {
+        if (a.name == "shape") {
+          if (ShapeAttrBoolInt(apk, a, &shape_type)) has_shape_type = true;
+        }
+      }
+    } else if (e.name == "solid") {
+      for (const auto& a : e.attrs) {
+        if (a.name == "color") {
+          if (ShapeAttrColor(apk, a, &solid_color)) has_solid = true;
+        }
+      }
+    } else if (e.name == "corners") {
+      for (const auto& a : e.attrs) {
+        float v = 0;
+        if (a.name == "radius") {
+          if (ShapeAttrDim(apk, a, &v)) { radius = v; has_radius = true; }
+        } else if (a.name == "topLeftRadius") {
+          if (ShapeAttrDim(apk, a, &v)) { corner_tl = v; has_corner_top_left = true; }
+        } else if (a.name == "topRightRadius") {
+          if (ShapeAttrDim(apk, a, &v)) { corner_tr = v; has_corner_top_right = true; }
+        } else if (a.name == "bottomLeftRadius") {
+          if (ShapeAttrDim(apk, a, &v)) { corner_bl = v; has_corner_bottom_left = true; }
+        } else if (a.name == "bottomRightRadius") {
+          if (ShapeAttrDim(apk, a, &v)) { corner_br = v; has_corner_bottom_right = true; }
+        }
+      }
+    } else if (e.name == "stroke") {
+      for (const auto& a : e.attrs) {
+        float v = 0;
+        if (a.name == "width") {
+          if (ShapeAttrDim(apk, a, &v)) { stroke_w = static_cast<int32_t>(v + 0.5f); has_stroke_w = true; }
+        } else if (a.name == "color") {
+          if (ShapeAttrColor(apk, a, &stroke_c)) has_stroke_c = true;
+        } else if (a.name == "dashWidth") {
+          if (ShapeAttrDim(apk, a, &v)) { dash_w = v; has_dash_w = true; }
+        } else if (a.name == "dashGap") {
+          if (ShapeAttrDim(apk, a, &v)) { dash_g = v; has_dash_g = true; }
+        }
+      }
+    } else if (e.name == "gradient") {
+      for (const auto& a : e.attrs) {
+        int32_t iv = 0;
+        if (a.name == "type") {
+          if (ShapeAttrBoolInt(apk, a, &iv)) { gradient_type = iv; has_gradient_type = true; }
+        } else if (a.name == "startColor") {
+          if (ShapeAttrColor(apk, a, &start_color)) has_start = true;
+        } else if (a.name == "endColor") {
+          if (ShapeAttrColor(apk, a, &end_color)) has_end = true;
+        } else if (a.name == "centerColor") {
+          if (ShapeAttrColor(apk, a, &center_color)) has_center = true;
+        }
+      }
+    }
+  }
+
+  if (has_shape_type) call_i("setShape", shape_type);
+  if (has_solid) {
+    call_i("setColor", solid_color);
+  } else if (has_start || has_end || has_center) {
+    int n = 2;
+    int a0 = has_start ? start_color : (has_end ? end_color : 0);
+    int a1 = has_end ? end_color : a0;
+    int argb[3];
+    if (has_center) {
+      argb[0] = a0; argb[1] = center_color; argb[2] = a1; n = 3;
+    } else {
+      argb[0] = a0; argb[1] = a1;
+    }
+    // GradientDrawable 只保留首个颜色作为主色（导出用 mColor），渐变类型另置。
+    call_i("setColor", a0);
+    if (has_gradient_type) call_i("setGradientType", gradient_type);
+    (void)n;
+  }
+  if (has_radius) {
+    call_f("setCornerRadius", radius);
+  } else if (has_corner_top_left || has_corner_top_right || has_corner_bottom_left ||
+             has_corner_bottom_right) {
+    // 分角圆角：GradientDrawable.setCornerRadii(float[]) 按 AOSP 顺序。
+    VClass* fa_cls = state.linker->FindClass("[F");
+    if (fa_cls != nullptr) {
+      VArray* radii = state.linker->AllocArray(fa_cls, 8);
+      if (radii != nullptr) {
+        float vals[8] = {corner_tl, corner_tl, corner_tr, corner_tr,
+                         corner_br, corner_br, corner_bl, corner_bl};
+        float* dst = reinterpret_cast<float*>(radii->data());
+        for (int i = 0; i < 8; i++) dst[i] = vals[i];
+        Value a[1] = {};
+        a[0].ref = reinterpret_cast<ObjHeader*>(radii);
+        VirtualCallPolicy policy;
+        policy.throw_on_null = false;
+        policy.missing_method = VirtualCallFailure::kReturnFalse;
+        InvokeVirtualByName(state, gd, "setCornerRadii", {"[F"}, "V", a, 1, nullptr, policy);
+      }
+    }
+  }
+  if (has_stroke_w || has_stroke_c) {
+    int w = has_stroke_w ? stroke_w : 0;
+    int c = has_stroke_c ? stroke_c : 0;
+    if (has_dash_w || has_dash_g) {
+      Value a[4] = {};
+      a[0].i = w;
+      a[1].i = c;
+      float dw = has_dash_w ? dash_w : 0;
+      float dg = has_dash_g ? dash_g : 0;
+      std::memcpy(&a[2].f, &dw, sizeof(float));
+      std::memcpy(&a[3].f, &dg, sizeof(float));
+      VirtualCallPolicy policy;
+      policy.throw_on_null = false;
+      policy.missing_method = VirtualCallFailure::kReturnFalse;
+      InvokeVirtualByName(state, gd, "setStroke", {"I", "I", "F", "F"}, "V", a, 4, nullptr, policy);
+    } else {
+      Value a[2] = {};
+      a[0].i = w;
+      a[1].i = c;
+      VirtualCallPolicy policy;
+      policy.throw_on_null = false;
+      policy.missing_method = VirtualCallFailure::kReturnFalse;
+      InvokeVirtualByName(state, gd, "setStroke", {"I", "I"}, "V", a, 2, nullptr, policy);
+    }
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(gd);
+  RegisterGuestDrawableResource(state, gd, res_id, false);
+  (void)root_attr_count;
+  return r;
+}
+}  // namespace
+
 Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
@@ -2115,6 +2491,8 @@ Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n,
     bool xml = type == 0x03 && str.size() >= 4 &&
                str.compare(str.size() - 4, 4, ".xml") == 0;
     if (!xml) return r;
+    Value shape = TryLoadShapeDrawable(state, apk, static_cast<uint32_t>(args[0].i));
+    if (shape.ref != nullptr) return shape;
     for (const char* desc : {"Landroidx/vectordrawable/graphics/drawable/VectorDrawableCompat;",
                              "Landroidx/vectordrawable/a/a/i;"}) {
       VClass* vd = state.linker->FindClass(desc);

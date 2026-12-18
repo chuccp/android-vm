@@ -213,4 +213,19 @@ public class Fragment {
     public void dump(String prefix, java.io.FileDescriptor fd, java.io.PrintWriter writer,
                      String[] args) {
     }
+
+    public class SavedState implements android.os.Parcelable {
+
+        public static final android.os.Parcelable.ClassLoaderCreator CREATOR = null;
+
+        public SavedState() {
+        }
+
+        public int describeContents() {
+            return 0;
+        }
+
+        public void writeToParcel(android.os.Parcel a0, int a1) {
+        }
+    }
 }

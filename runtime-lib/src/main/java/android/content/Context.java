@@ -633,6 +633,9 @@ public abstract class Context {
         if (INPUT_METHOD_SERVICE.equals(name)) {
             return android.view.inputmethod.InputMethodManager.getInstance();
         }
+        if (LOCATION_SERVICE.equals(name)) {
+            return android.location.LocationManager.getInstance();
+        }
         return null;
     }
 
@@ -648,6 +651,9 @@ public abstract class Context {
         }
         if (serviceClass == android.view.inputmethod.InputMethodManager.class) {
             return INPUT_METHOD_SERVICE;
+        }
+        if (serviceClass == android.location.LocationManager.class) {
+            return LOCATION_SERVICE;
         }
         return null;
     }
@@ -960,6 +966,15 @@ public abstract class Context {
      * 从 guest AttributeSet 装配 TypedArray。数据布局与资源缝一致：
      * 每属性 6 槽 [type, data, ...]；layout_width/height 固定在前两位
      * （ViewGroup_Layout 与 ViewGroup_MarginLayout 都如此），其余属性后续补。
+     *
+     * <p>{@code mRsrcs[i]} 严格按 AOSP 口径：只有该属性确实取到值时才写入
+     * styleable 下标，否则留 0（{@code getIndexCount()} 统计的正是这些非零
+     * 下标，{@code hasValue()} 同源）。旧实现把整段 styleable 都标成「有值」，
+     * 于是 {@code obtainStyledAttributes(null, styleable)} 也报出满表下标——
+     * 像 ConstraintLayout.LayoutParams 那种「读到某属性即改写另一字段」的
+     * 构造函数会在属性缺省时误触发：命中 layout_constraintHeight_percent
+     * 一项就把 matchConstraintDefaultHeight 改成 PERCENT、percent 停在默认
+     * 1.0，match_constraint 子项被撑成整父高，后面的兄弟被挤出窗口。
      */
     private android.content.res.TypedArray buildStyledAttributes(
             android.util.AttributeSet set,
@@ -967,23 +982,31 @@ public abstract class Context {
         int count = attrs == null ? 0 : attrs.length;
         int[] rsrcs = new int[count];
         int[] data = new int[count * 6];
-        if (count > 0) System.arraycopy(attrs, 0, rsrcs, 0, count);
-        if (set != null && count >= 2) {
-            putStyledInt(data, 0, set, "layout_width", -1);
-            putStyledInt(data, 1, set, "layout_height", -2);
+        if (set != null) {
+            putStyledInt(data, rsrcs, attrs, 0, set, "layout_width");
+            putStyledInt(data, rsrcs, attrs, 1, set, "layout_height");
         }
+        // TMPDIAG
+        int __nz = 0;
+        for (int i = 0; i < count; i++) if (rsrcs[i] != 0) __nz++;
+        android.util.Log.i("DexVmTA", "build set=" + (set == null ? "null" : "obj")
+                + " count=" + count + " nz=" + __nz);
         return new android.content.res.TypedArray(null, rsrcs, data, count);
     }
 
-    private static void putStyledInt(int[] data, int index,
+    /** 属性缺省时什么都不写：rsrcs 留 0、data 留 TYPE_NULL（getXxx 回落 defValue）。 */
+    private static void putStyledInt(int[] data, int[] rsrcs, int[] attrs, int index,
                                      android.util.AttributeSet set,
-                                     String name, int defValue) {
+                                     String name) {
+        if (index < 0 || index >= rsrcs.length) return;
         int sentinel = Integer.MIN_VALUE;
         int value = set.getAttributeIntValue(ANDROID_NS, name, sentinel);
-        if (value == sentinel) value = set.getAttributeIntValue(null, name, defValue);
+        if (value == sentinel) value = set.getAttributeIntValue(null, name, sentinel);
+        if (value == sentinel) return;
         int base = index * 6;
         data[base] = android.util.TypedValue.TYPE_INT_DEC;
         data[base + 1] = value;
+        rsrcs[index] = attrs[index];
     }
 
     private android.content.res.TypedArray emptyStyledAttributes() {

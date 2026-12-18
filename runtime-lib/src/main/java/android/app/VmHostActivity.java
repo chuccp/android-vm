@@ -19,5 +19,7 @@ public final class VmHostActivity {
 
     public static native void startActivity(Activity activity, Intent intent);
 
+    public static native void finish(Activity activity);
+
     public static native String getProcessName();
 }

@@ -520,7 +520,69 @@ public final class MotionEvent extends InputEvent {
         return 0;
     }
 
+    private MotionEvent(Parcel in) {
+        mPointerCount = in.readInt();
+        mAction = in.readInt();
+        mDownTime = in.readLong();
+        mEventTime = in.readLong();
+        mMetaState = in.readInt();
+        mXPrecision = in.readFloat();
+        mYPrecision = in.readFloat();
+        mDeviceId = in.readInt();
+        mEdgeFlags = in.readInt();
+        mSource = in.readInt();
+        mFlags = in.readInt();
+        mRecycled = in.readInt() != 0;
+        copyFloatArray(in.createFloatArray(), mX);
+        copyFloatArray(in.createFloatArray(), mY);
+        copyFloatArray(in.createFloatArray(), mRawX);
+        copyFloatArray(in.createFloatArray(), mRawY);
+        copyIntArray(in.createIntArray(), mPointerIds);
+        copyFloatArray(in.createFloatArray(), mAxes);
+    }
+
+    private static void copyFloatArray(float[] src, float[] dst) {
+        if (src == null) return;
+        System.arraycopy(src, 0, dst, 0, Math.min(src.length, dst.length));
+    }
+
+    private static void copyIntArray(int[] src, int[] dst) {
+        if (src == null) return;
+        System.arraycopy(src, 0, dst, 0, Math.min(src.length, dst.length));
+    }
+
     @Override
     public void writeToParcel(Parcel out, int flags) {
+        out.writeInt(mPointerCount);
+        out.writeInt(mAction);
+        out.writeLong(mDownTime);
+        out.writeLong(mEventTime);
+        out.writeInt(mMetaState);
+        out.writeFloat(mXPrecision);
+        out.writeFloat(mYPrecision);
+        out.writeInt(mDeviceId);
+        out.writeInt(mEdgeFlags);
+        out.writeInt(mSource);
+        out.writeInt(mFlags);
+        out.writeInt(mRecycled ? 1 : 0);
+        out.writeFloatArray(mX);
+        out.writeFloatArray(mY);
+        out.writeFloatArray(mRawX);
+        out.writeFloatArray(mRawY);
+        out.writeIntArray(mPointerIds);
+        out.writeFloatArray(mAxes);
     }
+
+    public static final Parcelable.Creator<MotionEvent> CREATOR =
+            new Parcelable.Creator<MotionEvent>() {
+                @Override
+                public MotionEvent createFromParcel(Parcel in) {
+                    return new MotionEvent(in);
+                }
+
+                @Override
+                public MotionEvent[] newArray(int size) {
+                    return new MotionEvent[size];
+                }
+            };
 }

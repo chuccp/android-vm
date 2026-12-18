@@ -30,20 +30,16 @@ bool ReadByteArray(VArray *arr, int32_t off, int32_t len,
   if (arr == nullptr || off < 0 || len < 0 || off > arr->length - len)
     return false;
   out->resize(static_cast<size_t>(len));
-  for (int32_t i = 0; i < len; i++) {
-    uint64_t slot = 0;
-    std::memcpy(&slot, arr->data() + (static_cast<size_t>(off) + i) * 8,
-                sizeof(slot));
-    (*out)[static_cast<size_t>(i)] = static_cast<uint8_t>(slot & 0xffu);
+  if (len > 0) {
+    std::memcpy(out->data(), arr->data() + static_cast<size_t>(off),
+                static_cast<size_t>(len));
   }
   return true;
 }
 
 void WriteByteArray(const uint8_t *src, VArray *arr, int32_t off, int32_t len) {
-  for (int32_t i = 0; i < len; i++) {
-    uint64_t slot = src[i];
-    std::memcpy(arr->data() + (static_cast<size_t>(off) + i) * 8, &slot,
-                sizeof(slot));
+  if (len > 0) {
+    std::memcpy(arr->data() + static_cast<size_t>(off), src, static_cast<size_t>(len));
   }
 }
 

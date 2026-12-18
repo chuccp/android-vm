@@ -56,13 +56,11 @@ public final class SharedPreferencesImpl implements SharedPreferences {
         }
         if (raw == null || raw.isEmpty()) {
             try {
-                android.util.Log.i("DexVmPrefs", "open '" + mName + "' (empty)");
             } catch (Throwable ignored) {
             }
             return;
         }
         try {
-            android.util.Log.i("DexVmPrefs", "open '" + mName + "' bytes=" + raw.length());
         } catch (Throwable ignored) {
         }
         synchronized (this) {
@@ -133,8 +131,6 @@ public final class SharedPreferencesImpl implements SharedPreferences {
             sb.append('\n');
         }
         try {
-            android.util.Log.i("DexVmPrefs", "persist '" + mName + "' keys="
-                    + snapshot.size() + " bytes=" + sb.length());
         } catch (Throwable ignored) {
         }
         try {
@@ -210,7 +206,10 @@ public final class SharedPreferencesImpl implements SharedPreferences {
     public int getInt(String key, int defValue) {
         synchronized (this) {
             Object v = mMap.get(key);
-            return (v == null) ? defValue : ((Integer) v).intValue();
+            int r = (v == null) ? defValue : ((Integer) v).intValue();
+            if (key != null && key.contains("privacy_checked")) {
+            }
+            return r;
         }
     }
 
@@ -234,7 +233,10 @@ public final class SharedPreferencesImpl implements SharedPreferences {
     public boolean getBoolean(String key, boolean defValue) {
         synchronized (this) {
             Object v = mMap.get(key);
-            return (v == null) ? defValue : ((Boolean) v).booleanValue();
+            boolean r = (v == null) ? defValue : ((Boolean) v).booleanValue();
+            if (key != null && key.contains("ad_is_first_launch")) {
+            }
+            return r;
         }
     }
 
@@ -244,7 +246,6 @@ public final class SharedPreferencesImpl implements SharedPreferences {
             boolean r = mMap.containsKey(key);
             try {
                 // TEMP DIAG: 隐私态探测键名/结果（CloudIDRequestProxy h() 链；事后移除）
-                android.util.Log.i("DexVmSp", "contains '" + mName + "' key='" + key + "' -> " + r);
             } catch (Throwable ignored) {
             }
             return r;

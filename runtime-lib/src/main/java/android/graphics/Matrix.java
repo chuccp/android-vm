@@ -16,6 +16,13 @@ public class Matrix {
     public static final int MPERSP_1 = 7;
     public static final int MPERSP_2 = 8;
 
+    public enum ScaleToFit {
+        FILL,
+        START,
+        CENTER,
+        END
+    }
+
     private final float[] mValues = new float[9];
 
     public Matrix() {
@@ -206,6 +213,55 @@ public class Matrix {
             throw new IllegalArgumentException("needs 9 values");
         }
         System.arraycopy(values, 0, this.mValues, 0, 9);
+    }
+
+    public boolean setRectToRect(RectF src, RectF dst, ScaleToFit stf) {
+        if (src == null || dst == null) {
+            throw new NullPointerException("src/dst == null");
+        }
+        float sw = src.width();
+        float sh = src.height();
+        float dw = dst.width();
+        float dh = dst.height();
+        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) {
+            reset();
+            return false;
+        }
+        float sx = dw / sw;
+        float sy = dh / sh;
+        float tx;
+        float ty;
+        if (stf == ScaleToFit.FILL) {
+            tx = dst.left - src.left * sx;
+            ty = dst.top - src.top * sy;
+        } else {
+            float scale = Math.min(sx, sy);
+            sx = scale;
+            sy = scale;
+            float extraX = dw - sw * scale;
+            float extraY = dh - sh * scale;
+            if (stf == ScaleToFit.CENTER) {
+                tx = dst.left + extraX * 0.5f - src.left * scale;
+                ty = dst.top + extraY * 0.5f - src.top * scale;
+            } else if (stf == ScaleToFit.END) {
+                tx = dst.left + extraX - src.left * scale;
+                ty = dst.top + extraY - src.top * scale;
+            } else {
+                tx = dst.left - src.left * scale;
+                ty = dst.top - src.top * scale;
+            }
+        }
+        float[] v = this.mValues;
+        v[0] = sx;
+        v[1] = 0;
+        v[2] = tx;
+        v[3] = 0;
+        v[4] = sy;
+        v[5] = ty;
+        v[6] = 0;
+        v[7] = 0;
+        v[8] = 1;
+        return true;
     }
 
     public void mapPoints(float[] pts) {

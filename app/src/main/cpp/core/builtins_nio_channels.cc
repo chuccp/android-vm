@@ -612,10 +612,8 @@ Value ChannelNewWakeupPipe(VMState &state, VObject *self, const Value *args,
     *ok = false;
     return Value{};
   }
-  int tmp = fds[0];
-  std::memcpy(arr->data(), &tmp, 4);
-  tmp = fds[1];
-  std::memcpy(arr->data() + 8, &tmp, 4);
+  arr->store_raw(0, static_cast<uint32_t>(fds[0]));
+  arr->store_raw(1, static_cast<uint32_t>(fds[1]));
   Value r{};
   r.ref = arr;
   *ok = true;
@@ -670,10 +668,8 @@ Value ChannelSelect(VMState &state, VObject *self, const Value *args, size_t n,
   pfds.reserve(static_cast<size_t>(count) + 1);
   key_ops.reserve(static_cast<size_t>(count));
   for (int i = 0; i < count; i++) {
-    int fd = 0;
-    int op = 0;
-    std::memcpy(&fd, fds->data() + static_cast<size_t>(i) * 8, 4);
-    std::memcpy(&op, ops->data() + static_cast<size_t>(i) * 8, 4);
+    int fd = static_cast<int32_t>(fds->load_raw(i));
+    int op = static_cast<int32_t>(ops->load_raw(i));
     if (fd < 0) {
       // 占位（无效 key）：ready=0，不参与 poll
       struct pollfd ph {};
@@ -751,14 +747,13 @@ Value ChannelSelect(VMState &state, VObject *self, const Value *args, size_t n,
       if (out != 0)
         ready++;
     }
-    std::memcpy(ops->data() + static_cast<size_t>(i) * 8, &out, 4);
+    ops->store_raw(i, static_cast<uint32_t>(out));
   }
   if (NioTraceEnabled() && ready > 0) {
     std::fprintf(stderr, "[nio] select ready=%d", ready);
     for (int i = 0; i < count; i++) {
-      int fd = 0, op = 0;
-      std::memcpy(&fd, fds->data() + static_cast<size_t>(i) * 8, 4);
-      std::memcpy(&op, ops->data() + static_cast<size_t>(i) * 8, 4);
+      int fd = static_cast<int32_t>(fds->load_raw(i));
+      int op = static_cast<int32_t>(ops->load_raw(i));
       if (op != 0)
         std::fprintf(stderr, " (fd=%d op=%d)", fd, op);
     }

@@ -201,4 +201,64 @@ public class GridLayout extends LinearLayout {
             }
         }
     }
+
+    public class Alignment {
+
+
+        public Alignment() {
+        }
+    }
+
+    public class LayoutParams extends android.view.ViewGroup.MarginLayoutParams {
+
+        public android.widget.GridLayout.Spec columnSpec = null;
+        public android.widget.GridLayout.Spec rowSpec = null;
+
+        public LayoutParams(android.widget.GridLayout.Spec a0, android.widget.GridLayout.Spec a1) {
+        }
+
+        public LayoutParams() {
+        }
+
+        public LayoutParams(android.view.ViewGroup.LayoutParams a0) {
+        }
+
+        public LayoutParams(android.view.ViewGroup.MarginLayoutParams a0) {
+        }
+
+        public LayoutParams(android.widget.GridLayout.LayoutParams a0) {
+        }
+
+        public LayoutParams(android.content.Context a0, android.util.AttributeSet a1) {
+        }
+
+        public void setGravity(int a0) {
+        }
+
+        public void setBaseAttributes(android.content.res.TypedArray a0, int a1, int a2) {
+        }
+
+        public boolean equals(java.lang.Object a0) {
+            return false;
+        }
+
+        public int hashCode() {
+            return 0;
+        }
+    }
+
+    public class Spec {
+
+
+        public Spec() {
+        }
+
+        public boolean equals(java.lang.Object a0) {
+            return false;
+        }
+
+        public int hashCode() {
+            return 0;
+        }
+    }
 }

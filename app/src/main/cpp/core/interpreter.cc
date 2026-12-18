@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -88,6 +89,36 @@ static void DiagnoseFeedListArg(ObjHeader* h) {
           ObjHeader* e0 = GetArrRef(arr, 0);
           __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList", "  elem0_cls=%s",
                               e0 != nullptr && e0->klass != nullptr ? e0->klass->descriptor.c_str() : "null");
+          if (e0 != nullptr && e0->klass != nullptr) {
+            VObject* eo = reinterpret_cast<VObject*>(e0);
+            auto ref_field = [&](const char* n) -> ObjHeader* {
+              VField* f = FindInstanceField(e0->klass, n);
+              return f != nullptr ? GetRefField(eo, f->offset) : nullptr;
+            };
+            ObjHeader* typeh = ref_field("type");
+            std::string ty = "null";
+            if (typeh != nullptr) ty = static_cast<VString*>(typeh)->ToModifiedUtf8();
+            ObjHeader* cch = ref_field("common_card");
+            ObjHeader* trh = ref_field("templateRoot");
+            __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList",
+                                "  elem0 type=%s common_card=%p(%s) templateRoot=%p(%s)", ty.c_str(),
+                                (void*)cch, cch && cch->klass ? cch->klass->descriptor.c_str() : "null",
+                                (void*)trh, trh && trh->klass ? trh->klass->descriptor.c_str() : "null");
+            if (cch != nullptr && cch->klass != nullptr) {
+              VObject* co = reinterpret_cast<VObject*>(cch);
+              auto cref = [&](const char* n) -> ObjHeader* {
+                VField* f = FindInstanceField(cch->klass, n);
+                return f != nullptr ? GetRefField(co, f->offset) : nullptr;
+              };
+              ObjHeader* fc = cref("feed_content");
+              ObjHeader* mc = cref("media_card_content");
+              ObjHeader* hl = cref("headline");
+              ObjHeader* foot = cref("footline");
+              __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList",
+                                  "  card feed_content=%p media_card_content=%p headline=%p footline=%p",
+                                  (void*)fc, (void*)mc, (void*)hl, (void*)foot);
+            }
+          }
         }
       }
     }
@@ -241,6 +272,108 @@ const char* VregSrcNote(const Frame& frame, uint32_t vreg, char* buf, size_t buf
   return "vreg-src=<no write recorded>";
 }
 
+// ---- 悬挂引用反查（诊断；仅 CheckRefFailed 失败路径、限次调用）----
+// 目标：dirty reference 上抛时给出「还有谁持有这个已被清扫的对象指针」的证据，
+// 用来区分 GC 根集缺口的两种形态：
+//   (a) 持有者是【存活 guest 对象】的字段槽 —— 传递闭包漏标（字段类型/偏移/
+//       继承链口径问题），应修 gc.cc 的 Marker::Process；
+//   (b) 持有者在【堆外内存】（C++ 容器 / TLS / 栈 / dexvm 静态段）—— 根枚举
+//       缺面，应补根访问器或保守扫描面。
+// 做法：按 /proc/self/maps 逐个可读、不可执行的 VMA 做 8 字节对齐字扫描，命中
+// 原值即报告所在 VMA（区间/权限/路径）与该地址在 guest 堆内的归属（ClassifyPtr
+// 给出 owner+偏移）。解释器帧 regs 是 uint32 对且向量基址未必 8 字节对齐，单独
+// 按 64 位对再扫一遍并报告 method/vreg。
+void LocateDanglingRef(VMState& state, const void* target) {
+  if (target == nullptr) return;
+  static std::atomic<int> s_locate_budget{8};  // 单进程只做前 8 次，避免失败循环拖垮现场
+  if (s_locate_budget.fetch_sub(1) <= 0) return;
+  const uint64_t needle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target));
+
+  {
+    struct FrameProbe {
+      uint64_t needle;
+      int hits;
+      void Scan(const std::vector<Frame*>& stack) const {
+        for (Frame* f : stack) {
+          if (f == nullptr) continue;
+          for (size_t i = 0; i + 1 < f->regs.size(); i += 2) {
+            const uint64_t v = static_cast<uint64_t>(f->regs[i]) |
+                               (static_cast<uint64_t>(f->regs[i + 1]) << 32);
+            if (v != needle) continue;
+            __android_log_print(
+                ANDROID_LOG_ERROR, "DexVmRefLocate",
+                "needle=0x%016llx in FRAME %s%s v%zu pc=%u",
+                static_cast<unsigned long long>(needle),
+                f->method != nullptr && f->method->declaring != nullptr
+                    ? f->method->declaring->descriptor.c_str()
+                    : "?",
+                f->method != nullptr ? f->method->name.c_str() : "?", i / 2, f->dex_pc);
+            ++const_cast<FrameProbe*>(this)->hits;
+          }
+        }
+      }
+    } fp{needle, 0};
+    fp.Scan(state.frame_stack.get());
+    ForEachExecutionContext(
+        [](ExecutionContext* ctx, void* arg) {
+          static_cast<FrameProbe*>(arg)->Scan(ctx->frame_stack);
+        },
+        &fp);
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+                        "needle=0x%016llx frame_hits=%d",
+                        static_cast<unsigned long long>(needle), fp.hits);
+  }
+
+  std::FILE* maps = std::fopen("/proc/self/maps", "r");
+  if (maps == nullptr) {
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+                        "needle=0x%016llx /proc/self/maps unavailable",
+                        static_cast<unsigned long long>(needle));
+    return;
+  }
+  char line[512];
+  int hits = 0;
+  size_t scanned = 0;
+  while (hits < 24 && std::fgets(line, sizeof(line), maps) != nullptr) {
+    unsigned long long lo = 0, hi = 0;
+    char perm[8] = {};
+    char path[256] = {};
+    const int n = std::sscanf(line, "%llx-%llx %7s %*s %*s %*s %255s", &lo, &hi, perm, path);
+    if (n < 3) continue;
+    if (perm[0] != 'r') continue;  // 只读可读映射
+    if (perm[2] == 'x') continue;  // 可执行段不持有对象引用
+    const size_t span = static_cast<size_t>(hi - lo);
+    if (span > (1u << 30)) continue;  // >1GB 的单映射跳过（宿主超大保留区）
+    scanned += span;
+    for (uintptr_t p = (static_cast<uintptr_t>(lo) + 7u) & ~static_cast<uintptr_t>(7u);
+         p + sizeof(uint64_t) <= static_cast<uintptr_t>(hi) && hits < 24; p += sizeof(uint64_t)) {
+      uint64_t w = 0;
+      std::memcpy(&w, reinterpret_cast<const void*>(p), sizeof(w));
+      if (w != needle) continue;
+      const void* owner = nullptr;
+      size_t owner_off = 0;
+      const mem::Heap::PtrShape shape =
+          state.heap != nullptr
+              ? state.heap->ClassifyPtr(reinterpret_cast<const void*>(p), &owner, &owner_off)
+              : mem::Heap::PtrShape::kOutside;
+      const bool in_heap = state.heap != nullptr &&
+                           state.heap->IsHeapPointer(reinterpret_cast<const void*>(p));
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+                          "needle=0x%016llx hit@0x%016llx shape=%s in_heap=%d owner=%p +%zu "
+                          "vma=%llx-%llx %s %s",
+                          static_cast<unsigned long long>(needle),
+                          static_cast<unsigned long long>(p), PtrShapeName(shape),
+                          in_heap ? 1 : 0, owner, owner_off, lo, hi, perm,
+                          path[0] != '\0' ? path : "[anon]");
+      ++hits;
+    }
+  }
+  std::fclose(maps);
+  __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+                      "needle=0x%016llx vma_hits=%d scanned=%zuMB",
+                      static_cast<unsigned long long>(needle), hits, scanned >> 20);
+}
+
 __attribute__((noinline)) bool CheckRefFailed(VMState& state, const Frame& frame,
                                              ObjHeader* obj, uint32_t vreg,
                                              const char* what,
@@ -269,6 +402,8 @@ __attribute__((noinline)) bool CheckRefFailed(VMState& state, const Frame& frame
                     ? frame.method->declaring->descriptor.c_str()
                     : "?",
                 frame.method != nullptr ? frame.method->name.c_str() : "?", what, extra);
+  // 反查：还有谁持有这个已被清扫的指针（区分闭包漏标 vs 根枚举缺面）。
+  LocateDanglingRef(state, obj);
   state.ThrowNew("Ljava/lang/InternalError;", msg);
   return false;
 }
@@ -481,12 +616,7 @@ bool EnsureClassInitialized(VMState& state, VClass* klass) {
 #if defined(__ANDROID__)
   // <clinit> 根因诊断：内层异常 + 抛点栈（OkHttp Util/OkHttpClient 等被
   // erroneous 短路后表象为 NoClassDefFound，根因只在此可见）。
-  __android_log_print(ANDROID_LOG_INFO, "DexVmClinit", "%s <clinit> failed <- %s",
-                      klass->descriptor.c_str(),
-                      cause_diag.empty() ? "(no cause)" : cause_diag.c_str());
   for (size_t i = 0; i < state.last_throw_backtrace.size() && i < 16; i++) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmClinit", "  at %s",
-                        state.last_throw_backtrace[i].c_str());
   }
 #endif
   state.ClearException();
@@ -787,8 +917,7 @@ bool StringBytesArg(VMState& state, Frame& frame, uint32_t vreg, int32_t offset,
   }
   out->reserve(static_cast<size_t>(count));
   for (int32_t i = 0; i < count; i++) {
-    out->push_back(
-        static_cast<uint8_t>(LoadSlot(arr->data() + (offset + i) * 8) & 0xffu));
+    out->push_back(static_cast<uint8_t>(arr->load_raw(offset + i) & 0xffu));
   }
   return true;
 }
@@ -840,7 +969,7 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
     VArray* arr = static_cast<VArray*>(src);
     chars.reserve(static_cast<size_t>(arr->length));
     for (int32_t i = 0; i < arr->length; i++) {
-      chars.push_back(static_cast<char16_t>(LoadSlot(arr->data() + i * 8) & 0xffffu));
+      chars.push_back(static_cast<char16_t>(arr->load_raw(i) & 0xffffu));
     }
   } else if (pt.size() == 3 && pt[0] == "[C" && pt[1] == "I" && pt[2] == "I") {
     ObjHeader* src = GetRef(frame, WordReg(cs, 1));
@@ -862,8 +991,7 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
       return false;
     }
     for (int32_t i = 0; i < count; i++) {
-      chars.push_back(static_cast<char16_t>(
-          LoadSlot(arr->data() + (offset + i) * 8) & 0xffffu));
+      chars.push_back(static_cast<char16_t>(arr->load_raw(offset + i) & 0xffffu));
     }
   } else if (pt.size() == 1 && pt[0] == "[B") {
     ObjHeader* src = GetRef(frame, WordReg(cs, 1));
@@ -878,7 +1006,7 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
     std::vector<uint8_t> bytes;
     bytes.reserve(static_cast<size_t>(arr->length));
     for (int32_t i = 0; i < arr->length; i++) {
-      bytes.push_back(static_cast<uint8_t>(LoadSlot(arr->data() + i * 8) & 0xffu));
+      bytes.push_back(static_cast<uint8_t>(arr->load_raw(i) & 0xffu));
     }
     Utf8ToChars(bytes, &chars);
   } else if (pt.size() == 3 && pt[0] == "[B" && pt[1] == "I" && pt[2] == "I") {
@@ -903,7 +1031,7 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
     std::vector<uint8_t> bytes;
     bytes.reserve(static_cast<size_t>(count));
     for (int32_t i = 0; i < count; i++) {
-      bytes.push_back(static_cast<uint8_t>(LoadSlot(arr->data() + (offset + i) * 8) & 0xffu));
+      bytes.push_back(static_cast<uint8_t>(arr->load_raw(offset + i) & 0xffu));
     }
     Utf8ToChars(bytes, &chars);
   } else if ((pt.size() == 2 || pt.size() == 4) && pt[0] == "[B" &&
@@ -972,7 +1100,7 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
       int32_t count = static_cast<int32_t>(slot);
       if (buf != nullptr) {
         for (int32_t i = 0; i < count && i < buf->length; i++) {
-          chars.push_back(static_cast<char16_t>(LoadSlot(buf->data() + i * 8) & 0xffffu));
+          chars.push_back(static_cast<char16_t>(buf->load_raw(i) & 0xffffu));
         }
       }
     } else {
@@ -1718,7 +1846,7 @@ bool BuildJniStringCtor(VMState& state, VMethod* ctor, const Value* args, size_t
     }
     bytes->reserve(static_cast<size_t>(count));
     for (int32_t i = 0; i < count; i++) {
-      bytes->push_back(static_cast<uint8_t>(LoadSlot(arr->data() + (offset + i) * 8) & 0xffu));
+      bytes->push_back(static_cast<uint8_t>(arr->load_raw(offset + i) & 0xffu));
     }
     return true;
   };
@@ -1741,7 +1869,7 @@ bool BuildJniStringCtor(VMState& state, VMethod* ctor, const Value* args, size_t
     }
     chars.reserve(static_cast<size_t>(arr->length));
     for (int32_t i = 0; i < arr->length; i++) {
-      chars.push_back(static_cast<char16_t>(LoadSlot(arr->data() + i * 8) & 0xffffu));
+      chars.push_back(static_cast<char16_t>(arr->load_raw(i) & 0xffffu));
     }
   } else if (pt.size() == 3 && pt[0] == "[C" && pt[1] == "I" && pt[2] == "I") {
     VArray* arr = static_cast<VArray*>(ref_at(0));
@@ -1761,7 +1889,7 @@ bool BuildJniStringCtor(VMState& state, VMethod* ctor, const Value* args, size_t
     }
     for (int32_t i = 0; i < count; i++) {
       chars.push_back(
-          static_cast<char16_t>(LoadSlot(arr->data() + (offset + i) * 8) & 0xffffu));
+          static_cast<char16_t>(arr->load_raw(offset + i) & 0xffffu));
     }
   } else if (pt.size() == 1 && pt[0] == "[B") {
     std::vector<uint8_t> bytes;
@@ -1832,7 +1960,7 @@ bool BuildJniStringCtor(VMState& state, VMethod* ctor, const Value* args, size_t
       int32_t count = static_cast<int32_t>(slot);
       if (buf != nullptr) {
         for (int32_t i = 0; i < count && i < buf->length; i++) {
-          chars.push_back(static_cast<char16_t>(LoadSlot(buf->data() + i * 8) & 0xffffu));
+          chars.push_back(static_cast<char16_t>(buf->load_raw(i) & 0xffffu));
         }
       }
     } else {
@@ -1917,99 +2045,6 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args,
 bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
                              VMethod* method, const Value* args,
                              size_t arg_count, Value* result) {
-  if (method != nullptr && method->declaring != nullptr &&
-      (method->name == "setAdapter" || method->name == "swapAdapter")) {
-    static std::atomic<int> adapter_trace_count{0};
-    if (adapter_trace_count.fetch_add(1) < 500) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSetAdapter", "%s.%s argc=%zu a0=%p a1=%p",
-                          method->declaring->descriptor.c_str(), method->name.c_str(), arg_count,
-                          arg_count > 0 ? (void*)args[0].ref : nullptr,
-                          arg_count > 1 ? (void*)args[1].ref : nullptr);
-    }
-  }
-  if (method != nullptr && method->declaring != nullptr &&
-      ThrowProbeAllEnabled()) {
-    const std::string& d = method->declaring->descriptor;
-    const std::string& mn = method->name;
-    const bool special = mn == "setAdapter" || mn == "swapAdapter" ||
-                         mn == "notifyDataSetChanged" || mn == "notifyItemRangeInserted" ||
-                         mn == "notifyItemInserted" || mn == "notifyItemRangeChanged" ||
-                         mn == "setItemCount" || mn == "getItemCount" ||
-                         mn == "submitList" || mn == "submitData" || mn == "setData" ||
-                         mn == "ei" || mn == "di" || mn == "getItemViewType" ||
-                         mn == "onCreateViewHolder" || mn == "onBindViewHolder";
-    const bool rv_dbg = (d.find("androidx/recyclerview/widget/RecyclerView") != std::string::npos &&
-                         (mn == "onMeasure" || mn == "onLayout" || mn == "requestLayout" ||
-                          mn == "notifyItemRangeInserted" || mn == "notifyItemRangeChanged" ||
-                          mn == "onItemRangeInserted" || mn == "onItemRangeChanged" ||
-                          mn == "setAdapter" || mn == "setLayoutManager"));
-    if (rv_dbg) {
-      static std::atomic<int> rv_trace_count{0};
-      if (rv_trace_count.fetch_add(1) < 4000) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmRv", "%s.%s a0=%p",
-                            d.c_str(), mn.c_str(),
-                            arg_count > 0 ? (void*)args[0].ref : nullptr);
-      }
-    }
-    if (d.find("/app/feed/ui2/") != std::string::npos || special) {
-      if ((d.find("FeedFragment;") != std::string::npos && (mn == "Pi" || mn == "Wi" || mn == "ji")) ||
-          (d.find("FeedFragment$l") != std::string::npos && mn == "a") ||
-          d.find("q0/x") != std::string::npos) {
-        for (size_t qi = 0; qi < arg_count; ++qi) {
-          ObjHeader* qh = reinterpret_cast<ObjHeader*>(args[qi].ref);
-          if (qh != nullptr && qh->klass != nullptr &&
-              (qh->klass->descriptor.rfind("Lcom/zhihu/", 0) == 0 ||
-               qh->klass->descriptor.rfind("Ljava/util/", 0) == 0 ||
-               d.find("q0/x$c") != std::string::npos)) {
-            std::string msg;
-            if (d.find("q0/x$c") != std::string::npos && qi == 1) {
-              using namespace dexvm::runtime::object_access;
-              VField* mf = FindInstanceField(qh->klass, "detailMessage");
-              // generic lookup through class chain
-              if (mf != nullptr) {
-                ObjHeader* mh = GetRefField(reinterpret_cast<VObject*>(qh), mf->offset);
-                if (mh != nullptr) msg = static_cast<VString*>(mh)->ToModifiedUtf8();
-              }
-            }
-            __android_log_print(ANDROID_LOG_INFO, "DexVmArgCls", "%s.%s arg%zu=%p cls=%s msg=%s",
-                                d.c_str(), mn.c_str(), qi, (void*)qh,
-                                qh->klass->descriptor.c_str(), msg.c_str());
-          }
-        }
-      }
-      size_t ai = method->IsStatic() ? 0 : 1;
-      for (size_t pi = 0; pi < method->param_types.size() && ai + pi < arg_count; ++pi) {
-        const std::string& pt = method->param_types[pi];
-        if (pt.empty() || (pt[0] != 'L' && pt[0] != '[')) continue;
-        ObjHeader* oh = reinterpret_cast<ObjHeader*>(args[ai + pi].ref);
-        DiagnoseFeedListArg(oh);
-      }
-    }
-    if (d.find("/app/feed/ui2/") != std::string::npos ||
-        d.find("/ui/shared/sdui/") != std::string::npos || special) {
-      static std::atomic<int> feed_trace_count{0};
-      int n = feed_trace_count.fetch_add(1);
-      if (n < 20000) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmFeedCall", "%s.%s argc=%zu a0=%p a1=%p",
-                            d.c_str(), mn.c_str(), arg_count,
-                            arg_count > 0 ? (void*)args[0].ref : nullptr,
-                            arg_count > 1 ? (void*)args[1].ref : nullptr);
-        if (mn == "setData" && arg_count > 0 && args[0].ref != nullptr) {
-          ObjHeader* ro = reinterpret_cast<ObjHeader*>(args[0].ref);
-          ObjHeader* d1 = arg_count > 1 ? reinterpret_cast<ObjHeader*>(args[1].ref) : nullptr;
-          __android_log_print(ANDROID_LOG_INFO, "DexVmFeedCall", "  recv=%s data=%s",
-                              ro->klass != nullptr ? ro->klass->descriptor.c_str() : "?",
-                              d1 != nullptr && d1->klass != nullptr ? d1->klass->descriptor.c_str() : "null");
-        }
-        if ((mn == "getItemViewType" || mn == "onCreateViewHolder" || mn == "onBindViewHolder") && arg_count >= 1) {
-          __android_log_print(ANDROID_LOG_INFO, "DexVmFeedCall", "  ints=%d,%d,%d",
-                              arg_count > 1 ? (int)args[1].i : -999,
-                              arg_count > 2 ? (int)args[2].i : -999,
-                              arg_count > 3 ? (int)args[3].i : -999);
-        }
-      }
-    }
-  }
   Value local_result{};
   if (result == nullptr) result = &local_result;
   result->l = 0;
@@ -2039,18 +2074,10 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
 #if defined(__ANDROID__)
       static std::atomic<int> soe_logs{0};
       if (soe_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmStack",
-                            "SOE owner=%p task_depth=%zu total=%zu", owner, task_depth,
-                            frame_stack.size());
         int printed = 0;
         for (size_t i = frame_stack.size(); i > 0 && printed < 24; i--) {
           Frame* fr = frame_stack[i - 1];
           if (fr == nullptr || fr->owner != owner || fr->method == nullptr) continue;
-          __android_log_print(
-              ANDROID_LOG_INFO, "DexVmStack", "  soe#%d %s.%s@%u", printed,
-              fr->method->declaring != nullptr ? fr->method->declaring->descriptor.c_str()
-                                               : "?",
-              fr->method->name.c_str(), fr->dex_pc);
           printed++;
         }
       }
@@ -2064,16 +2091,10 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   if (frame_stack.size() >= 200 && frame_stack.size() % 100 == 0) {
     static std::atomic<int> deep_logs{0};
     if (deep_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmStack", "depth=%zu",
-                          frame_stack.size());
       const size_t total = frame_stack.size();
       for (size_t i = 0; i < 12 && i < total; i++) {
         Frame* f = frame_stack[total - 1 - i];
         if (f == nullptr || f->method == nullptr) continue;
-        __android_log_print(
-            ANDROID_LOG_INFO, "DexVmStack", "  #%zu %s.%s@%u", i,
-            f->method->declaring != nullptr ? f->method->declaring->descriptor.c_str() : "?",
-            f->method->name.c_str(), f->dex_pc);
       }
     }
   }
@@ -2489,9 +2510,11 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       case dex::kReturnVoid:
         SetP(frame, return_slot, 0);
         return true;
-      case dex::kReturn:
-        SetP(frame, return_slot, static_cast<uint32_t>(GetI(frame, aa)));
+      case dex::kReturn: {
+        uint32_t retv = static_cast<uint32_t>(GetI(frame, aa));
+        SetP(frame, return_slot, retv);
         return true;
+      }
       case dex::kReturnWide:
         SetP(frame, return_slot, GetP(frame, aa));
         return true;
@@ -2728,10 +2751,10 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         for (int32_t i = 0; i < length; i++) {
           uint32_t src = WordReg(cs, static_cast<uint32_t>(i));
           if (ref_comp) {
-            StoreSlot(arr->data() + i * 8,
-                      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(GetRef(frame, src))));
+            arr->store_raw(i, static_cast<uint64_t>(
+                                   reinterpret_cast<uintptr_t>(GetRef(frame, src))));
           } else {
-            StoreSlot(arr->data() + i * 8, NarrowWrite(Narrow::kWord, GetP(frame, src)));
+            arr->store_raw(i, NarrowWrite(Narrow::kWord, GetP(frame, src)));
           }
         }
         pending_result.l = static_cast<int64_t>(reinterpret_cast<uintptr_t>(arr));
@@ -2788,7 +2811,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
                 break;
             }
           }
-          StoreSlot(arr->data() + i * 8, slot);
+          arr->store_raw(i, slot);
         }
         break;
       }
@@ -2961,7 +2984,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           ThrowArrayIndexOutOfBoundsException(state, idx, arr->length);
           continue;
         }
-        uint64_t slot = LoadSlot(arr->data() + static_cast<size_t>(idx) * 8);
+        uint64_t slot = arr->load_raw(idx);
         Narrow n = Narrow::kWord;
         switch (op) {
           case dex::kAgetWide: n = Narrow::kWide; break;
@@ -3023,7 +3046,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           case dex::kAputShort: n = Narrow::kShort; break;
           default: break;
         }
-        StoreSlot(arr->data() + static_cast<size_t>(idx) * 8, NarrowWrite(n, GetP(frame, aa)));
+        arr->store_raw(idx, NarrowWrite(n, GetP(frame, aa)));
         break;
       }
 
@@ -3124,27 +3147,9 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
               if (!CheckRef(state, frame, o, a4, "iget-object", note)) continue;
             }
           }
-#if defined(__ANDROID__)
-          if (f->declaring && f->declaring->descriptor == "Landroidx/recyclerview/widget/RecyclerView$LayoutManager;" && f->name == "mRecyclerView") {
-            __android_log_print(ANDROID_LOG_INFO, "DexVmFieldDbg", "GET LM=%p off=%u val=0x%llx",
-                               (void*)obj, f->offset, (unsigned long long)bits);
-          } else if (f->declaring && f->declaring->descriptor == "Landroidx/recyclerview/widget/RecyclerView;" && f->name == "mLayout") {
-            __android_log_print(ANDROID_LOG_INFO, "DexVmFieldDbg", "GET RV=%p off=%u val=0x%llx",
-                               (void*)obj, f->offset, (unsigned long long)bits);
-          }
-#endif
           SetP(frame, a4, bits);
         } else {
           const uint64_t field_bits = NarrowWrite(n, GetP(frame, a4));
-#if defined(__ANDROID__)
-          if (f->declaring && f->declaring->descriptor == "Landroidx/recyclerview/widget/RecyclerView$LayoutManager;" && f->name == "mRecyclerView") {
-            __android_log_print(ANDROID_LOG_INFO, "DexVmFieldDbg", "PUT LM=%p off=%u val=0x%llx",
-                               (void*)obj, f->offset, (unsigned long long)field_bits);
-          } else if (f->declaring && f->declaring->descriptor == "Landroidx/recyclerview/widget/RecyclerView;" && f->name == "mLayout") {
-            __android_log_print(ANDROID_LOG_INFO, "DexVmFieldDbg", "PUT RV=%p off=%u val=0x%llx",
-                               (void*)obj, f->offset, (unsigned long long)field_bits);
-          }
-#endif
           if (field_volatile) {
             StoreSlotVolatile(slot_ptr, field_bits);
           } else {

@@ -101,13 +101,25 @@ public final class RemoteInput implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeString(mResultKey);
+        dest.writeValue(mLabel);
+        dest.writeValue(mChoices);
+        dest.writeInt(mAllowFreeFormInput ? 1 : 0);
+        dest.writeBundle(mExtras);
     }
 
     public static final Parcelable.Creator<RemoteInput> CREATOR =
             new Parcelable.Creator<RemoteInput>() {
                 @Override
                 public RemoteInput createFromParcel(Parcel source) {
-                    return new Builder("").build();
+                    ClassLoader loader = RemoteInput.class.getClassLoader();
+                    String resultKey = source.readString();
+                    CharSequence label = (CharSequence) source.readValue(loader);
+                    CharSequence[] choices = (CharSequence[]) source.readValue(loader);
+                    boolean allowFreeFormInput = source.readInt() != 0;
+                    Bundle extras = source.readBundle(loader);
+                    return new RemoteInput(resultKey, label, choices,
+                            allowFreeFormInput, extras);
                 }
 
                 @Override

@@ -56,6 +56,7 @@ public class ValueAnimator extends Animator {
     private long mCurrentPlayTime;
     private boolean mRunning;
     private boolean mStarted;
+    private int mDebugPulse;
 
     public ValueAnimator() {
     }
@@ -262,6 +263,8 @@ public class ValueAnimator extends Animator {
         mStarted = true;
         mLastRepeatCycle = -1;
         mStartTime = SystemClock.uptimeMillis() + mStartDelay;
+        android.util.Log.i("DexVmAnim", "ValueAnimator.start duration=" + mDuration
+                + " now=" + SystemClock.uptimeMillis() + " startTime=" + mStartTime);
         notifyStart();
         mChoreographer = Choreographer.getMainInstance();
         mChoreographer.postFrameCallback(mFrameCallback);
@@ -313,6 +316,11 @@ public class ValueAnimator extends Animator {
             return;
         }
         long now = SystemClock.uptimeMillis();
+        if (mDebugPulse < 6) {
+            mDebugPulse++;
+            android.util.Log.i("DexVmAnim", "pulse now=" + now + " startTime=" + mStartTime
+                    + " duration=" + mDuration);
+        }
         if (now < mStartTime) {
             mChoreographer.postFrameCallback(mFrameCallback);
             return;

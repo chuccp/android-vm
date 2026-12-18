@@ -53,24 +53,87 @@ public class TelephonyManager {
     public static final String EXTRA_STATE = "state";
     public static final String EXTRA_INCOMING_NUMBER = "incoming_number";
 
+    private static final String PERMISSION_READ_PHONE_STATE =
+            "android.permission.READ_PHONE_STATE";
+    private static final String PERMISSION_READ_PHONE_NUMBERS =
+            "android.permission.READ_PHONE_NUMBERS";
+    private static final String PERMISSION_READ_SMS =
+            "android.permission.READ_SMS";
+    private static final String PERMISSION_READ_PRIVILEGED_PHONE_STATE =
+            "android.permission.READ_PRIVILEGED_PHONE_STATE";
+    private static final int PERMISSION_GRANTED = 0;  // PackageManager.PERMISSION_GRANTED
+    private static final int ANDROID_Q = 29;  // Build.VERSION_CODES.Q
+
     public TelephonyManager() {
     }
 
     public TelephonyManager(android.content.Context context) {
     }
 
-    public String getDeviceId() { return null; }
-    public String getDeviceId(int slotIndex) { return null; }
-    public String getImei() { return null; }
-    public String getImei(int slotIndex) { return null; }
-    public String getMeid() { return null; }
-    public String getMeid(int slotIndex) { return null; }
-    public String getSubscriberId() { return null; }
-    public String getSubscriberId(int slotIndex) { return null; }
-    public String getSimSerialNumber() { return null; }
-    public String getSimSerialNumber(int slotIndex) { return null; }
-    public String getLine1Number() { return null; }
-    public String getLine1Number(int slotIndex) { return null; }
+    /**
+     * 进程级权限门（TelephonyManager 实例由 C++ 侧直接分配，不走 Java 构造器，
+     * 因此不依赖实例字段/构造器初始化 Context）。
+     */
+    private static boolean hasPermission(String permission) {
+        android.content.Context context = android.app.ActivityThread.currentApplication();
+        if (context == null) {
+            context = new android.content.ContextWrapper();
+        }
+        return android.content.VmContext.checkSelfPermission(context, permission)
+                == PERMISSION_GRANTED;
+    }
+
+    /**
+     * AOSP 门控：API 29(Q)+ 仅持有 READ_PRIVILEGED_PHONE_STATE 的特权调用方
+     * 可读取设备/订户/SIM 标识；API < 29 需要 READ_PHONE_STATE。缺权限时抛
+     * SecurityException（与返回 null 的语义不同）。
+     */
+    private static void enforceDeviceIdentifierAccess(String method) {
+        if (android.os.Build.VERSION.SDK_INT >= ANDROID_Q) {
+            if (!hasPermission(PERMISSION_READ_PRIVILEGED_PHONE_STATE)) {
+                throw new SecurityException(method
+                        + ": caller lacks " + PERMISSION_READ_PRIVILEGED_PHONE_STATE);
+            }
+            return;
+        }
+        if (!hasPermission(PERMISSION_READ_PHONE_STATE)) {
+            throw new SecurityException(method + ": requires " + PERMISSION_READ_PHONE_STATE);
+        }
+    }
+
+    /**
+     * VM 能力边界：本 VM 无真实 SIM/基带，不存在 IMEI/MEID/IMSI/ICCID；
+     * 通过权限门后也只能返回 null，不伪造标识值。
+     */
+    private static String cellularDeviceIdentifier(String method) {
+        enforceDeviceIdentifierAccess(method);
+        return null;
+    }
+
+    /** AOSP：getLine1Number 需要 READ_PHONE_NUMBERS 或 READ_SMS，否则抛 SecurityException。 */
+    private static String line1Number() {
+        if (!hasPermission(PERMISSION_READ_PHONE_NUMBERS)
+                && !hasPermission(PERMISSION_READ_SMS)) {
+            throw new SecurityException(
+                    "getLine1Number: requires " + PERMISSION_READ_PHONE_NUMBERS
+                    + " or " + PERMISSION_READ_SMS);
+        }
+        // VM 能力边界：无 SIM/基带，无法提供本机号码；返回 null，不伪造。
+        return null;
+    }
+
+    public String getDeviceId() { return cellularDeviceIdentifier("getDeviceId"); }
+    public String getDeviceId(int slotIndex) { return cellularDeviceIdentifier("getDeviceId"); }
+    public String getImei() { return cellularDeviceIdentifier("getImei"); }
+    public String getImei(int slotIndex) { return cellularDeviceIdentifier("getImei"); }
+    public String getMeid() { return cellularDeviceIdentifier("getMeid"); }
+    public String getMeid(int slotIndex) { return cellularDeviceIdentifier("getMeid"); }
+    public String getSubscriberId() { return cellularDeviceIdentifier("getSubscriberId"); }
+    public String getSubscriberId(int slotIndex) { return cellularDeviceIdentifier("getSubscriberId"); }
+    public String getSimSerialNumber() { return cellularDeviceIdentifier("getSimSerialNumber"); }
+    public String getSimSerialNumber(int slotIndex) { return cellularDeviceIdentifier("getSimSerialNumber"); }
+    public String getLine1Number() { return line1Number(); }
+    public String getLine1Number(int slotIndex) { return line1Number(); }
     public String getVoiceMailNumber() { return null; }
     public String getNetworkOperator() { return ""; }
     public String getNetworkOperatorName() { return ""; }
@@ -97,5 +160,69 @@ public class TelephonyManager {
     }
     public android.telephony.SubscriptionInfo getActiveSubscriptionInfo(int subscriptionId) {
         return null;
+    }
+
+    /**
+     * 最近一次 listen() 的监听器与事件掩码。
+     *
+     * <p>实例由 C++ 侧直接分配、不走 Java 构造器，所以用静态态保存，避免实例字段
+     * 未初始化。VM 无真实基带：注册照常接受，但不会有任何状态变化回调。
+     */
+    private static PhoneStateListener sListener;
+    private static int sListenerEvents = PhoneStateListener.LISTEN_NONE;
+
+    /**
+     * AOSP TelephonyManager.listen：注册/注销电话状态监听。
+     *
+     * <p>VM 能力边界：无基带、无电话状态机，注册后不会产生任何回调（不伪造信号/
+     * 通话状态变化）；{@code listener == null} 或 {@code events == LISTEN_NONE}
+     * 按 AOSP 注销。
+     */
+    public void listen(PhoneStateListener listener, int events) {
+        if (listener == null || events == PhoneStateListener.LISTEN_NONE) {
+            sListener = null;
+            sListenerEvents = PhoneStateListener.LISTEN_NONE;
+            return;
+        }
+        sListener = listener;
+        sListenerEvents = events;
+    }
+
+    /**
+     * AOSP TelephonyManager.getSignalStrength：当前信号强度。
+     *
+     * <p>VM 能力边界：无基带，无法提供真实信号强度，返回 null（AOSP 在取不到时
+     * 同样返回 null），不伪造数值。
+     */
+    public SignalStrength getSignalStrength() {
+        return null;
+    }
+
+    public class CellInfoCallback {
+
+        public static final int ERROR_MODEM_ERROR = 2;
+        public static final int ERROR_TIMEOUT = 1;
+
+        public CellInfoCallback() {
+        }
+
+        public void onCellInfo(java.util.List<android.telephony.CellInfo> a0) {
+        }
+
+        public void onError(int a0, java.lang.Throwable a1) {
+        }
+    }
+
+    public class UssdResponseCallback {
+
+
+        public UssdResponseCallback() {
+        }
+
+        public void onReceiveUssdResponse(android.telephony.TelephonyManager a0, java.lang.String a1, java.lang.CharSequence a2) {
+        }
+
+        public void onReceiveUssdResponseFailed(android.telephony.TelephonyManager a0, java.lang.String a1, int a2) {
+        }
     }
 }

@@ -10,6 +10,7 @@ public class Resources {
     private String mApkPath;
     private String mPackageName;
     private final DisplayMetrics mDisplayMetrics = new DisplayMetrics();
+    private Configuration mConfiguration = new Configuration();
 
     public Resources() {
     }
@@ -35,7 +36,7 @@ public class Resources {
     }
 
     public Configuration getConfiguration() {
-        Configuration configuration = new Configuration();
+        Configuration configuration = new Configuration(mConfiguration);
         configuration.density = mDisplayMetrics.density > 0
                 ? mDisplayMetrics.density : 2.0f;
         configuration.densityDpi = mDisplayMetrics.densityDpi > 0
@@ -115,6 +116,11 @@ public class Resources {
 
     public void updateConfiguration(Configuration configuration,
                                     DisplayMetrics metrics) {
+        if (configuration != null) {
+            Configuration merged = new Configuration(mConfiguration);
+            merged.updateFrom(configuration);
+            mConfiguration = merged;
+        }
         if (metrics != null) mDisplayMetrics.setTo(metrics);
     }
 

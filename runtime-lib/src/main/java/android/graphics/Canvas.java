@@ -119,4 +119,8 @@ public class Canvas {
     public native boolean getClipBounds(Rect bounds);
 
     public native void setBitmap(Bitmap bitmap);
+
+    public enum VertexMode {
+        TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN
+    }
 }

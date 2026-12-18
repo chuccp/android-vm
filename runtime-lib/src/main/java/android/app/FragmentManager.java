@@ -87,4 +87,53 @@ public class FragmentManager {
             fragment.onAttach(context);
         }
     }
+
+    public class FragmentLifecycleCallbacks {
+
+
+        public FragmentLifecycleCallbacks() {
+        }
+
+        public void onFragmentPreAttached(android.app.FragmentManager a0, android.app.Fragment a1, android.content.Context a2) {
+        }
+
+        public void onFragmentAttached(android.app.FragmentManager a0, android.app.Fragment a1, android.content.Context a2) {
+        }
+
+        public void onFragmentPreCreated(android.app.FragmentManager a0, android.app.Fragment a1, android.os.Bundle a2) {
+        }
+
+        public void onFragmentCreated(android.app.FragmentManager a0, android.app.Fragment a1, android.os.Bundle a2) {
+        }
+
+        public void onFragmentActivityCreated(android.app.FragmentManager a0, android.app.Fragment a1, android.os.Bundle a2) {
+        }
+
+        public void onFragmentViewCreated(android.app.FragmentManager a0, android.app.Fragment a1, android.view.View a2, android.os.Bundle a3) {
+        }
+
+        public void onFragmentStarted(android.app.FragmentManager a0, android.app.Fragment a1) {
+        }
+
+        public void onFragmentResumed(android.app.FragmentManager a0, android.app.Fragment a1) {
+        }
+
+        public void onFragmentPaused(android.app.FragmentManager a0, android.app.Fragment a1) {
+        }
+
+        public void onFragmentStopped(android.app.FragmentManager a0, android.app.Fragment a1) {
+        }
+
+        public void onFragmentSaveInstanceState(android.app.FragmentManager a0, android.app.Fragment a1, android.os.Bundle a2) {
+        }
+
+        public void onFragmentViewDestroyed(android.app.FragmentManager a0, android.app.Fragment a1) {
+        }
+
+        public void onFragmentDestroyed(android.app.FragmentManager a0, android.app.Fragment a1) {
+        }
+
+        public void onFragmentDetached(android.app.FragmentManager a0, android.app.Fragment a1) {
+        }
+    }
 }

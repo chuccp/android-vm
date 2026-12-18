@@ -28,7 +28,16 @@ public class Thread implements Runnable {
     }
 
     private static Thread[] allThreads = new Thread[0];
-    private static volatile UncaughtExceptionHandler defaultUncaughtExceptionHandler;
+    // AOSP RuntimeInit 会安装默认未捕获异常处理器；缺省为 null 时，Sentry 等
+    // 包装默认处理器的 SDK 会在收到未捕获异常时对 null 解引用而丢失真实崩溃。
+    private static volatile UncaughtExceptionHandler defaultUncaughtExceptionHandler =
+            new UncaughtExceptionHandler() {
+                @Override
+                public void uncaughtException(Thread thread, Throwable throwable) {
+                    String name = thread != null ? thread.getName() : "null";
+                    android.util.Log.e("AndroidRuntime", "FATAL EXCEPTION: " + name, throwable);
+                }
+            };
     private static long threadInitNumber;
 
     private String name;
@@ -427,6 +436,16 @@ public class Thread implements Runnable {
 
     final void dispatchUncaughtException(Throwable throwable) {
         UncaughtExceptionHandler handler = getUncaughtExceptionHandler();
+        if (handler != defaultUncaughtExceptionHandler) {
+            // 应用常整体替换默认处理器（xcrash / Sentry 等），其自身落盘在 guest 内未必可读；
+            // 这里无条件补记一次，保证宿主侧始终能看到真实崩溃栈。
+            try {
+                android.util.Log.e("AndroidRuntime",
+                        "FATAL EXCEPTION: " + (getName() != null ? getName() : "null"),
+                        throwable);
+            } catch (Throwable ignored) {
+            }
+        }
         if (handler != null) {
             handler.uncaughtException(this, throwable);
         }

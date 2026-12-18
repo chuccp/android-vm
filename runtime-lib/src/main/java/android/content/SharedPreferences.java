@@ -34,4 +34,6 @@ public interface SharedPreferences {
 
     void unregisterOnSharedPreferenceChangeListener(
             SharedPreferences$OnSharedPreferenceChangeListener listener);
+
+
 }

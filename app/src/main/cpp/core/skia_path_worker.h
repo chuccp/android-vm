@@ -15,6 +15,7 @@ struct SkiaShaderSpec {
     kNone = 0,
     kLinear = 1,
     kRadial = 2,
+    kBitmap = 3,
   };
   Type type = Type::kNone;
   float params[4] = {};
@@ -24,6 +25,14 @@ struct SkiaShaderSpec {
   int32_t blend_mode = -1;
   int32_t filter_color = 0;
   int32_t filter_mode = -1;
+  // BitmapShader：位图像素（ARGB int，行优先）、平铺模式、局部 3x2 矩阵
+  // {a,b,c,d,e,f}（x'=a*x+c*y+e, y'=b*x+d*y+f）。
+  int32_t bitmap_width = 0;
+  int32_t bitmap_height = 0;
+  std::vector<int32_t> bitmap_pixels;
+  float bitmap_matrix[6] = {1, 0, 0, 1, 0, 0};
+  int32_t tile_mode_x = 0;
+  int32_t tile_mode_y = 0;
 };
 
 bool RequestSkiaPathBoolean(const std::vector<float>& path_a, int fill_a,

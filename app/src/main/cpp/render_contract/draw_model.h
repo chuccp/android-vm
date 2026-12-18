@@ -185,11 +185,7 @@ class DrawCommandRecorder final : public DrawSink {
                            static_cast<size_t>(source_height);
       command.bits.resize(count);
       for (size_t index = 0; index < count; ++index) {
-        uint32_t pixel = 0;
-        std::memcpy(&pixel,
-                    reinterpret_cast<const uint8_t*>(pixels) + index * 8,
-                    sizeof(pixel));
-        command.bits[index] = pixel;
+        command.bits[index] = static_cast<uint32_t>(pixels[index]);
       }
     }
     stream_.push_back(std::move(command));

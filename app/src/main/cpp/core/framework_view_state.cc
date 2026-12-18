@@ -112,8 +112,7 @@ void RefreshViewDrawableState(VMState &state, VObject *view) {
   if (args_array == nullptr)
     return;
   for (size_t i = 0; i < values.size(); ++i) {
-    uint64_t slot = static_cast<uint32_t>(values[i]);
-    std::memcpy(args_array->data() + i * 8, &slot, sizeof(slot));
+    args_array->store_raw(static_cast<int32_t>(i), static_cast<uint32_t>(values[i]));
   }
   if (state.heap != nullptr)
     state.heap->Pin(args_array);

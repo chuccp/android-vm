@@ -227,6 +227,7 @@ namespace {
 std::string g_pending_pkg;
 std::string g_pending_class;
 ObjHeader* g_pending_intent = nullptr;
+VObject* g_pending_finish_activity = nullptr;
 }  // namespace
 
 void SetPendingActivityLaunch(const std::string& pkg, const std::string& cls, VMState& state,
@@ -262,6 +263,32 @@ void ClearPendingActivityLaunch() {
   g_pending_pkg.clear();
   g_pending_class.clear();
   g_pending_intent = nullptr;
+}
+
+void SetPendingActivityFinish(VMState& state, VObject* activity) {
+  if (activity == nullptr) return;
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+    g_pending_finish_activity = activity;
+  }
+  if (state.heap != nullptr) state.heap->Pin(activity);  // 请求期 GC 根
+}
+
+bool HasPendingActivityFinish() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  return g_pending_finish_activity != nullptr;
+}
+
+VObject* TakePendingActivityFinish() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  VObject* activity = g_pending_finish_activity;
+  g_pending_finish_activity = nullptr;
+  return activity;
+}
+
+void ClearPendingActivityFinish() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_pending_finish_activity = nullptr;
 }
 
 // Activity.getComponentName / getLocalClassName：AOSP = ComponentName(this, 类名)。

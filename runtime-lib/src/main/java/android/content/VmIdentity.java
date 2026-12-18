@@ -1,6 +1,10 @@
 package android.content;
 
-/** Host/VM identity seam for the current Guest app process. */
+/**
+ * VM 进程身份钩子（编译期脚手架）：实现由 libdexvm.so 内建类提供
+ * （core/framework_builtins.cc 注册 intrinsic；builtin_classes.def 排除本类的
+ * Java 版本，双实现零容忍——本文件仅让 lib 源码可编译）。
+ */
 public final class VmIdentity {
     private VmIdentity() {
     }

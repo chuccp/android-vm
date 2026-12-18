@@ -9,6 +9,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
@@ -71,6 +72,11 @@ public final class TlsBridge {
 
     private static final int MAX_REPLY_BYTES = 64 * 1024;
 
+    // 桥接层连接上限与空闲回收（见 reapLoop 注释）。
+    private static final int MAX_LIVE_CONNS = 48;
+    private static final long IDLE_REAP_NANOS = 15L * 1000 * 1000 * 1000;
+    private static final long REAP_INTERVAL_MS = 2000L;
+
     private static final Object START_LOCK = new Object();
     private static Thread bridgeThread;
 
@@ -99,7 +105,66 @@ public final class TlsBridge {
             bridgeThread = new Thread(TlsBridge::bridgeLoop, "dexvm-tls-bridge");
             bridgeThread.setDaemon(true);
             bridgeThread.start();
+            Thread reaper = new Thread(TlsBridge::reapLoop, "dexvm-tls-reaper");
+            reaper.setDaemon(true);
+            reaper.start();
             Log.i(TAG, "bridge thread started");
+        }
+    }
+
+    /**
+     * 宿主连接回收（桥接层资源策略，与具体 guest 应用无关）。
+     *
+     * guest 侧 socket 对象被回收时不一定走 close()：本 VM 的 GC 目前把
+     * Reference.referent 视为强引用，Cleaner/finalize 都触发不了，宿主连接会
+     * 只增不减地堆积（实测一次会话累积到 785 条，把模拟器 I/O 线程拖到空转）。
+     * 这里按两条通用口径兜底：空闲超过 IDLE_REAP_NANOS 的连接回收；存活数超过
+     * MAX_LIVE_CONNS 时按最久未活跃优先回收。
+     */
+    private static void reapLoop() {
+        for (;;) {
+            try {
+                Thread.sleep(REAP_INTERVAL_MS);
+            } catch (InterruptedException e) {
+                return;
+            }
+            try {
+                reapOnce();
+            } catch (Throwable t) {
+                Log.w(TAG, "reap failed " + describeError(t));
+            }
+        }
+    }
+
+    private static void reapOnce() {
+        final long now = System.nanoTime();
+        int idleReaped = 0;
+        int overReaped = 0;
+        for (java.util.Map.Entry<Long, Conn> e : new java.util.ArrayList<>(CONNS.entrySet())) {
+            Conn conn = e.getValue();
+            if (conn == null) continue;
+            if (now - conn.lastActivityNanos > IDLE_REAP_NANOS && CONNS.remove(e.getKey(), conn)) {
+                conn.closeQuietly();
+                idleReaped++;
+            }
+        }
+        if (CONNS.size() > MAX_LIVE_CONNS) {
+            java.util.ArrayList<java.util.Map.Entry<Long, Conn>> rest =
+                    new java.util.ArrayList<>(CONNS.entrySet());
+            rest.sort((a, b) -> Long.compare(a.getValue().lastActivityNanos,
+                    b.getValue().lastActivityNanos));
+            for (java.util.Map.Entry<Long, Conn> e : rest) {
+                if (CONNS.size() <= MAX_LIVE_CONNS) break;
+                Conn conn = e.getValue();
+                if (conn != null && CONNS.remove(e.getKey(), conn)) {
+                    conn.closeQuietly();
+                    overReaped++;
+                }
+            }
+        }
+        if (idleReaped > 0 || overReaped > 0) {
+            Log.i(TAG, "reaped idle=" + idleReaped + " over-cap=" + overReaped
+                    + " conns=" + CONNS.size());
         }
     }
 
@@ -169,8 +234,6 @@ public final class TlsBridge {
                 IO_POOL.execute(() -> {
                     try {
                         conn.write(data);
-                        Log.i(TAG, "write ok handle=" + handle + " bytes=" + data.length
-                                + " [" + preview(data) + "]");
                         reply(id, STATUS_OK, 0, (byte[]) null);
                     } catch (Throwable t) {
                         Log.w(TAG, "write failed handle=" + handle + " " + describeError(t));
@@ -195,8 +258,6 @@ public final class TlsBridge {
                             Log.i(TAG, "read handle=" + handle + " EOF");
                             reply(id, STATUS_EOF, 0, (byte[]) null);
                         } else {
-                            Log.i(TAG, "read ok handle=" + handle + " bytes=" + part.length
-                                    + " [" + preview(part) + "]");
                             reply(id, STATUS_OK, 0, part);
                         }
                     } catch (Throwable t) {
@@ -208,7 +269,6 @@ public final class TlsBridge {
             }
             case OP_CLOSE: {
                 Conn conn = CONNS.remove(handle);
-                Log.i(TAG, "close handle=" + handle + (conn == null ? " (absent)" : ""));
                 if (conn != null) conn.closeQuietly();
                 reply(id, STATUS_OK, handle, (byte[]) null);
                 break;
@@ -221,26 +281,48 @@ public final class TlsBridge {
 
     private static void doOpen(long id, String host, int port, int connectTimeoutMs) {
         SSLSocket socket = null;
+        Socket raw = null;
         try {
             SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
-            socket = (SSLSocket) factory.createSocket();
+            int timeout = connectTimeoutMs > 0 ? connectTimeoutMs : 15000;
+            // 先建裸 TCP（保留连接超时），再【带主机名】分层包 TLS：
+            // createSocket() + connect(InetSocketAddress) 不带 peerHost，ClientHello 无
+            // SNI 扩展、主机名校验也无从做起——多域名 CDN 会直接断开握手
+            // （实证 static.zhihu.com:443 "connection closed"）。
+            // createSocket(Socket, host, port, autoClose) 按平台 HTTPS 客户端同口径
+            // 带上 SNI 与 peerHost。
+            raw = new Socket();
+            raw.connect(new InetSocketAddress(host, port), timeout);
+            socket = (SSLSocket) factory.createSocket(raw, host, port, true);
             // 宿主栈做真证书链 + HTTPS 主机名校验（与平台 HTTPS 客户端同口径）
             SSLParameters parameters = socket.getSSLParameters();
             parameters.setEndpointIdentificationAlgorithm("HTTPS");
             socket.setSSLParameters(parameters);
-            int timeout = connectTimeoutMs > 0 ? connectTimeoutMs : 15000;
-            socket.connect(new InetSocketAddress(host, port), timeout);
             socket.setSoTimeout(0);
             socket.startHandshake();
             long handle = NEXT_HANDLE.incrementAndGet();
             Conn conn = new Conn(handle, socket);
             CONNS.put(handle, conn);
+            if (handle % 64 == 0) {
+                Log.i(TAG, "conns=" + CONNS.size() + " threads="
+                        + Thread.activeCount() + " handle=" + handle);
+            }
+            Log.i(TAG, "open ok " + host + ":" + port + " addr="
+                    + conn.socket.getInetAddress().getHostAddress()
+                    + " proto=" + conn.session.getProtocol());
             reply(id, STATUS_OK, handle, describeSession(conn));
-            Log.i(TAG, "open ok " + host + ":" + port + " handle=" + handle
-                    + " protocol=" + conn.session.getProtocol());
         } catch (Throwable t) {
+            String resolved = "?";
+            try {
+                if (raw != null && raw.getInetAddress() != null) {
+                    resolved = raw.getInetAddress().getHostAddress();
+                }
+            } catch (Throwable ignored) {
+            }
             closeQuietly(socket);
-            Log.w(TAG, "open failed " + host + ":" + port + " " + describeError(t));
+            if (socket == null) closeQuietly(raw);
+            Log.w(TAG, "open failed " + host + ":" + port + " addr=" + resolved + " "
+                    + describeError(t));
             reply(id, statusFor(t), 0, describeError(t));
         }
     }
@@ -387,9 +469,18 @@ public final class TlsBridge {
         }
     }
 
+    private static void closeQuietly(Socket socket) {
+        if (socket == null) return;
+        try {
+            socket.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static final class Conn {
         final long handle;
         final SSLSocket socket;
+        volatile long lastActivityNanos = System.nanoTime();
         final InputStream input;
         final OutputStream output;
         final SSLSession session;
@@ -405,11 +496,13 @@ public final class TlsBridge {
         void write(byte[] data) throws IOException {
             output.write(data);
             output.flush();
+            lastActivityNanos = System.nanoTime();
         }
 
         /** null = EOF。 */
         byte[] read(int maxBytes, int soTimeoutMs) throws IOException {
             socket.setSoTimeout(soTimeoutMs <= 0 ? 0 : soTimeoutMs);
+            lastActivityNanos = System.nanoTime();
             int size = Math.max(1, Math.min(maxBytes, MAX_REPLY_BYTES));
             byte[] buffer = new byte[size];
             int n = input.read(buffer);

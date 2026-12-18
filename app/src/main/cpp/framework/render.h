@@ -168,6 +168,7 @@ dexvm::runtime::VObject* WrapCanvas(dexvm::runtime::VMState& state, Canvas* nati
 // content_view == nullptr（setContentView 未调用）：不产出绘制面，返回 false。
 bool PerformTraversals(dexvm::runtime::VMState& state, dexvm::runtime::VObject* content_view,
                        int32_t width, int32_t height);
+void DumpGuestViewTreeForDiag(dexvm::runtime::VObject* v, const char* tag, int32_t budget);
 void DispatchViewComputeScroll(dexvm::runtime::VMState& state,
                                dexvm::runtime::VObject* root);
 

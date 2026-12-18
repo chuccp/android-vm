@@ -1,6 +1,7 @@
 #include "nativevm/native_runtime.h"
 
 #if defined(__ANDROID__)
+#include <android/log.h>
 #include <ctype.h>
 #endif
 
@@ -116,8 +117,11 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
     }
     return value;
   }();
-  if (path.empty())
+  if (path.empty()) {
+#if defined(__ANDROID__)
+#endif
     return 1;
+  }
   auto existing_handle = dl_handles_.find(path);
   if (existing_handle != dl_handles_.end()) {
     dl_handle_refs_[existing_handle->second]++;
@@ -136,6 +140,8 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
     dl_handles_[path] = handle;
     dl_handle_refs_[handle] = 1;
     dl_platform_handles_.insert(handle);
+#if defined(__ANDROID__)
+#endif
     return handle;
   }
   std::set<uint64_t> bases_before_load;
@@ -207,6 +213,8 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
   uint64_t handle = next_dl_handle_++;
   dl_handles_[path] = handle;
   dl_handle_modules_[handle] = (*loaded)->base();
+#if defined(__ANDROID__)
+#endif
   dl_handle_refs_[handle] = 1;
   const std::vector<uint64_t> scope = DlopenModuleScope((*loaded)->base());
   for (uint64_t base : scope) {
@@ -231,11 +239,15 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
   std::string name(length, '\0');
   if (length != 0)
     address_space_.Read(name_address, name.data(), length);
+  uint64_t dlsym_ret = 0;
   if (handle != 0 && handle != 1) {
     if (dl_platform_handles_.find(handle) != dl_platform_handles_.end()) {
       uint64_t external = 0;
-      if (FindExternalSymbol(name, &external))
+      if (FindExternalSymbol(name, &external)) {
+#if defined(__ANDROID__)
+#endif
         return external;
+      }
       dl_error_ = AllocateGuestString(
           "nativevm: Guest symbol not found: " + name, nullptr);
       return 0;
@@ -253,8 +265,11 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
         if (module->base() != base)
           continue;
         GuestSymbol symbol = module->FindSymbol(name);
-        if (symbol.address != 0)
+        if (symbol.address != 0) {
+#if defined(__ANDROID__)
+#endif
           return symbol.address;
+        }
         break;
       }
     }
@@ -264,8 +279,11 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
         continue;
       }
       GuestSymbol symbol = module->FindSymbol(name);
-      if (symbol.address != 0)
+      if (symbol.address != 0) {
+#if defined(__ANDROID__)
+#endif
         return symbol.address;
+      }
     }
   }
   uint64_t external = 0;
@@ -402,6 +420,8 @@ bool NativeRuntime::UnloadGuestLibrary(uint64_t module_base,
 
 int64_t NativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
                                         A64Cpu &cpu, std::string *error) {
+#if defined(__ANDROID__)
+#endif
   if (callback == 0) {
     if (error != nullptr)
       *error = "nativevm: dl_iterate_phdr null callback";
@@ -504,6 +524,73 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
     external_symbols_["_ctype_"] = pointer;
   }
 #endif
+  // OpenSLES 接口 ID 是平台库导出的数据符号（SLInterfaceID 指针变量）。
+  // 分配 guest 内的接口描述对象和指向它的变量槽，避免 aio/媒体库在
+  // 动态链接阶段因缺数据符号整库加载失败。
+  {
+    static const char *const kOpenSlInterfaceIds[] = {
+        "SL_IID_3DCOMMIT",
+        "SL_IID_3DDOPPLER",
+        "SL_IID_3DGROUPING",
+        "SL_IID_3DLOCATION",
+        "SL_IID_3DMACROSCOPIC",
+        "SL_IID_3DSOURCE",
+        "SL_IID_ANDROIDBUFFERQUEUESOURCE",
+        "SL_IID_ANDROIDCONFIGURATION",
+        "SL_IID_ANDROIDEFFECT",
+        "SL_IID_ANDROIDEFFECTSEND",
+        "SL_IID_ANDROIDEXTENSIONS",
+        "SL_IID_ANDROIDSIMPLEBUFFERQUEUE",
+        "SL_IID_AUDIOIODEVICECAPABILITIES",
+        "SL_IID_BUFFERQUEUE",
+        "SL_IID_DEVICEVOLUME",
+        "SL_IID_DYNAMICINTERFACEMANAGEMENT",
+        "SL_IID_EFFECTSEND",
+        "SL_IID_ENGINE",
+        "SL_IID_ENVIRONMENTALREVERB",
+        "SL_IID_EQUALIZER",
+        "SL_IID_LED",
+        "SL_IID_METADATAEXTRACTION",
+        "SL_IID_METADATATRAVERSAL",
+        "SL_IID_MIDIMESSAGE",
+        "SL_IID_MIDIMUTESOLO",
+        "SL_IID_MIDITEMPO",
+        "SL_IID_MIDITIME",
+        "SL_IID_MUTESOLO",
+        "SL_IID_NULL",
+        "SL_IID_OBJECT",
+        "SL_IID_OUTPUTMIX",
+        "SL_IID_PITCH",
+        "SL_IID_PLAY",
+        "SL_IID_PLAYBACKRATE",
+        "SL_IID_PREFETCHSTATUS",
+        "SL_IID_PRESETREVERB",
+        "SL_IID_RATEPITCH",
+        "SL_IID_RECORD",
+        "SL_IID_SEEK",
+        "SL_IID_THREADSYNC",
+        "SL_IID_VIBRA",
+        "SL_IID_VIRTUALIZER",
+        "SL_IID_VOLUME",
+    };
+    if (external_symbols_.find("SL_IID_EFFECTSEND") ==
+        external_symbols_.end()) {
+      uint32_t next_id = 0x00100001u;
+      for (const char *symbol : kOpenSlInterfaceIds) {
+        const uint64_t descriptor = AllocateGuest(16, 8, &error);
+        const uint64_t slot = AllocateGuest(8, 8, &error);
+        if (descriptor == 0 || slot == 0 ||
+            !address_space_.WriteU32(descriptor, next_id++) ||
+            !address_space_.Write(slot, &descriptor, sizeof(descriptor))) {
+          if (descriptor != 0) ReleaseGuestAllocation(descriptor);
+          if (slot != 0) ReleaseGuestAllocation(slot);
+          result.error = "nativevm: cannot initialize OpenSLES interface IDs";
+          return result;
+        }
+        external_symbols_[symbol] = slot;
+      }
+    }
+  }
   if (external_symbols_.find("__stack_chk_guard") == external_symbols_.end()) {
     const uint64_t guard_address = AllocateGuest(8, 8, &error);
     if (guard_address == 0) {
@@ -567,6 +654,8 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
       }
     }
     for (uint64_t initializer : image->initializers()) {
+#if defined(__ANDROID__)
+#endif
       if (exported_initializers_only &&
           std::find(exported_addresses.begin(), exported_addresses.end(),
                     initializer) == exported_addresses.end()) {
@@ -811,7 +900,8 @@ NativeRuntime::CallInternal(uint64_t address,
     if (count != 0) copied.assign(arguments, arguments + count);
     return CallAddress(address, copied);
   }
-  A64CallResult run = current->cpu().CallNested(address, arguments, count);
+  A64CallResult run =
+      current->cpu().CallNested(address, arguments, count, 50000000);
   NativeCallResult result;
   result.ok = run.ok;
   result.value = run.value;

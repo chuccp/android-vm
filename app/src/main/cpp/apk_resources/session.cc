@@ -1017,6 +1017,16 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
         manifest_.large_heap = AttrBool(f, "largeHeap", false);
         manifest_.has_code = AttrBool(f, "hasCode", true);
         AttrRef(f, "theme", &manifest_.application_theme);
+        AttrRef(f, "label", &manifest_.application_label_res);
+        manifest_.application_label = AttrStr(f, "label");
+        AttrRef(f, "icon", &manifest_.application_icon);
+        AttrRef(f, "roundIcon", &manifest_.application_round_icon);
+        AttrRef(f, "logo", &manifest_.application_logo);
+        AttrRef(f, "banner", &manifest_.application_banner);
+        AttrRef(f, "description", &manifest_.application_description_res);
+        manifest_.application_description = AttrStr(f, "description");
+        manifest_.application_process_name = AttrStr(f, "process");
+        manifest_.application_enabled = AttrBool(f, "enabled", true);
       } else if (f.elem == "provider") {
         ProviderEntry e;
         e.name = AttrStr(f, "name");

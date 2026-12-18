@@ -1887,21 +1887,14 @@ bool EncodeBridgeArguments(dexvm::runtime::VMState& state,
                         field->offset));
         };
         auto int_slot = [](dexvm::runtime::VArray* array, int32_t index) {
-          int32_t value = 0;
-          if (array != nullptr && index >= 0 && index < array->length) {
-            std::memcpy(&value,
-                        array->data() + static_cast<size_t>(index) * 8,
-                        sizeof(value));
-          }
-          return value;
+          if (array == nullptr || index < 0 || index >= array->length) return 0;
+          return static_cast<int32_t>(array->load_raw(index));
         };
         auto float_slot = [](dexvm::runtime::VArray* array, int32_t index) {
+          if (array == nullptr || index < 0 || index >= array->length) return 0.0f;
+          uint32_t bits = static_cast<uint32_t>(array->load_raw(index));
           float value = 0.0f;
-          if (array != nullptr && index >= 0 && index < array->length) {
-            std::memcpy(&value,
-                        array->data() + static_cast<size_t>(index) * 8,
-                        sizeof(value));
-          }
+          std::memcpy(&value, &bits, sizeof(value));
           return value;
         };
         int32_t pointer_count = std::max(0, std::min(16, int_field("mPointerCount")));
@@ -1935,30 +1928,26 @@ bool EncodeBridgeArguments(dexvm::runtime::VMState& state,
         *encoded += "a:" + std::to_string(array->length) + ":";
         for (int32_t index = 0; index < array->length; ++index) {
           std::string element;
-          const uint8_t* slot =
-              array->data() + static_cast<size_t>(index) * 8;
+          const uint64_t raw = array->load_raw(index);
+          const uint8_t* slot = reinterpret_cast<const uint8_t*>(&raw);
           switch (type[1]) {
             case 'Z': {
-              bool value = false;
-              std::memcpy(&value, slot, sizeof(value));
+              bool value = (raw & 0xffu) != 0;
               element = value ? "z:true" : "z:false";
               break;
             }
             case 'B': {
-              int8_t value = 0;
-              std::memcpy(&value, slot, sizeof(value));
+              int8_t value = static_cast<int8_t>(raw & 0xffu);
               element = "b:" + std::to_string(value);
               break;
             }
             case 'C': {
-              uint16_t value = 0;
-              std::memcpy(&value, slot, sizeof(value));
+              uint16_t value = static_cast<uint16_t>(raw & 0xffffu);
               element = "c:" + std::to_string(value);
               break;
             }
             case 'S': {
-              int16_t value = 0;
-              std::memcpy(&value, slot, sizeof(value));
+              int16_t value = static_cast<int16_t>(raw & 0xffffu);
               element = "q:" + std::to_string(value);
               break;
             }
@@ -3557,6 +3546,13 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     if (!app_session->has_manifest()) {
       result = "FAIL apk has no manifest";
       break;
+    }
+    // AOSP android:largeHeap：进程可用 Dalvik 堆上限从 heapgrowthlimit
+    // (256MB) 提升到 heapmaxsize (512MB)。Guest 堆同时承载 Bitmap 像素等
+    // 在 ART 里不计入 Java 堆的内存，按 manifest 声明应用同一预算语义。
+    if (app_session->manifest().large_heap) {
+      heap.SetCapacity(512ull * 1024 * 1024);
+      ProgressAppend("heap largeHeap=1 capacity=512MB");
     }
     sessions.push_back(std::move(app_session));
     for (const auto& blob : sessions.back()->dex_blobs()) {

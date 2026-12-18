@@ -172,12 +172,21 @@ public class Window {
         return this.mTitle;
     }
 
+    private View mDecor;
+
+    /**
+     * AOSP：decor 是窗口根容器。AppCompatDelegate 等在 {@link #setContentView}
+     * 之前就会取 decorView（installWindowFactory / applyDayNight），返回 null 会
+     * 直接 NPE。有内容树时仍返回内容树，保持既有桥接语义不变。
+     */
     public View getDecorView() {
-        return mContentView;
+        if (mContentView != null) return mContentView;
+        if (mDecor == null) mDecor = new android.widget.FrameLayout(mContext);
+        return mDecor;
     }
 
     public View peekDecorView() {
-        return mContentView;
+        return mContentView != null ? mContentView : mDecor;
     }
 
     public void setContentView(View view) {

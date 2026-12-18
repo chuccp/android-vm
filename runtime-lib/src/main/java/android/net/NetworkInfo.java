@@ -99,8 +99,33 @@ public class NetworkInfo implements Parcelable {
     @Override
     public int describeContents() { return 0; }
 
+    private NetworkInfo(Parcel in) {
+        mType = in.readInt();
+        mSubtype = in.readInt();
+        mState = State.valueOf(in.readString());
+        mDetailedState = DetailedState.valueOf(in.readString());
+        mTypeName = in.readString();
+        mSubtypeName = in.readString();
+        mExtraInfo = in.readString();
+        mReason = in.readString();
+        mIsAvailable = in.readInt() != 0;
+        mIsFailover = in.readInt() != 0;
+        mIsRoaming = in.readInt() != 0;
+    }
+
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeInt(mType);
+        dest.writeInt(mSubtype);
+        dest.writeString(mState.name());
+        dest.writeString(mDetailedState.name());
+        dest.writeString(mTypeName);
+        dest.writeString(mSubtypeName);
+        dest.writeString(mExtraInfo);
+        dest.writeString(mReason);
+        dest.writeInt(mIsAvailable ? 1 : 0);
+        dest.writeInt(mIsFailover ? 1 : 0);
+        dest.writeInt(mIsRoaming ? 1 : 0);
     }
 
     @Override
@@ -113,7 +138,7 @@ public class NetworkInfo implements Parcelable {
             new Parcelable.Creator<NetworkInfo>() {
                 @Override
                 public NetworkInfo createFromParcel(Parcel in) {
-                    return new NetworkInfo(0);
+                    return new NetworkInfo(in);
                 }
                 @Override
                 public NetworkInfo[] newArray(int size) {

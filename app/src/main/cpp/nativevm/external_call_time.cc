@@ -143,10 +143,28 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
     }
     return finish(set_result(0));
   }
-  if (name == "localtime") {
+  if (name == "sincosl") {
+    long double value = 0;
+    std::memcpy(&value, cpu.context().vector[0], sizeof(value));
+    const uint64_t sine_out = cpu.ReadX(0);
+    const uint64_t cosine_out = cpu.ReadX(1);
+    if (!address_space_.IsWritable(sine_out, sizeof(long double)) ||
+        !address_space_.IsWritable(cosine_out, sizeof(long double))) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    long double sine = std::sin(value);
+    long double cosine = std::cos(value);
+    address_space_.Write(sine_out, &sine, sizeof(sine));
+    address_space_.Write(cosine_out, &cosine, sizeof(cosine));
+    return finish(set_result(0));
+  }
+  if (name == "localtime" || name == "gmtime") {
     const time_t value = static_cast<time_t>(cpu.ReadX(0));
     struct tm host {};
-    if (::localtime_r(&value, &host) == nullptr)
+    struct tm *converted =
+        name == "gmtime" ? ::gmtime_r(&value, &host)
+                         : ::localtime_r(&value, &host);
+    if (converted == nullptr)
       return finish(set_result(0));
     const uint64_t output = AllocateGuest(56, 8, error);
     if (output == 0)
@@ -228,7 +246,7 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
     }
     return finish(set_result(result));
   }
-  if (name == "setjmp" || name == "_setjmp") {
+  if (name == "setjmp" || name == "_setjmp" || name == "sigsetjmp") {
     const uint64_t buffer = cpu.ReadX(0);
     uint64_t state[23] = {};
     state[0] = 0x4445584A4D504231ULL;
@@ -246,7 +264,7 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
     if (error != nullptr) *error = "setjmp: invalid jmp_buf";
     return finish(false);
   }
-  if (name == "longjmp" || name == "_longjmp") {
+  if (name == "longjmp" || name == "_longjmp" || name == "siglongjmp") {
     const uint64_t buffer = cpu.ReadX(0);
     const uint64_t value = cpu.ReadX(1) & 0xffffffffULL;
     uint64_t state[23] = {};

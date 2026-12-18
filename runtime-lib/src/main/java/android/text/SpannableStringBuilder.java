@@ -9,6 +9,8 @@ package android.text;
 public class SpannableStringBuilder implements Editable {
 
     private final StringBuilder mText;
+    private final java.util.ArrayList<Object> mSpans = new java.util.ArrayList<>();
+    private final java.util.ArrayList<int[]> mSpanRange = new java.util.ArrayList<>();
 
     public SpannableStringBuilder() {
         mText = new StringBuilder();
@@ -78,6 +80,87 @@ public class SpannableStringBuilder implements Editable {
     @Override
     public void clear() {
         mText.setLength(0);
+    }
+
+    @Override
+    public void setSpan(Object what, int start, int end, int flags) {
+        if (what == null) return;
+        int s = Math.max(0, Math.min(start, mText.length()));
+        int e = Math.max(s, Math.min(end, mText.length()));
+        for (int i = 0; i < mSpans.size(); i++) {
+            if (mSpans.get(i) == what) {
+                mSpanRange.get(i)[0] = s;
+                mSpanRange.get(i)[1] = e;
+                return;
+            }
+        }
+        mSpans.add(what);
+        mSpanRange.add(new int[]{s, e});
+    }
+
+    @Override
+    public void removeSpan(Object what) {
+        if (what == null) return;
+        for (int i = mSpans.size() - 1; i >= 0; i--) {
+            if (mSpans.get(i) == what) {
+                mSpans.remove(i);
+                mSpanRange.remove(i);
+            }
+        }
+    }
+
+    @Override
+    public int getSpanStart(Object tag) {
+        for (int i = 0; i < mSpans.size(); i++) {
+            if (mSpans.get(i) == tag) return mSpanRange.get(i)[0];
+        }
+        return -1;
+    }
+
+    @Override
+    public int getSpanEnd(Object tag) {
+        for (int i = 0; i < mSpans.size(); i++) {
+            if (mSpans.get(i) == tag) return mSpanRange.get(i)[1];
+        }
+        return -1;
+    }
+
+    @Override
+    public int getSpanFlags(Object tag) {
+        for (int i = 0; i < mSpans.size(); i++) {
+            if (mSpans.get(i) == tag) return Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
+        }
+        return 0;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <T> T[] getSpans(int start, int end, Class<T> type) {
+        java.util.ArrayList<T> hits = new java.util.ArrayList<>();
+        for (int i = 0; i < mSpans.size(); i++) {
+            Object span = mSpans.get(i);
+            int[] range = mSpanRange.get(i);
+            if (range[1] <= start) continue;
+            if (range[0] >= end && !(range[0] == start && range[1] == end)) continue;
+            if (type == null || type.isInstance(span)) hits.add((T) span);
+        }
+        T[] result = (T[]) java.lang.reflect.Array.newInstance(
+                type == null ? Object.class : type, hits.size());
+        for (int i = 0; i < hits.size(); i++) result[i] = hits.get(i);
+        return result;
+    }
+
+    @Override
+    public int nextSpanTransition(int start, int limit, Class type) {
+        int next = limit;
+        for (int i = 0; i < mSpans.size(); i++) {
+            Object span = mSpans.get(i);
+            if (type != null && !type.isInstance(span)) continue;
+            int[] range = mSpanRange.get(i);
+            if (range[0] > start && range[0] < next) next = range[0];
+            if (range[1] > start && range[1] < next) next = range[1];
+        }
+        return next;
     }
 
     @Override

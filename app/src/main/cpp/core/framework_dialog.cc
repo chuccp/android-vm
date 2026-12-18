@@ -225,6 +225,12 @@ void LayoutOne(VMState& state, DialogEntry& e) {
   }
   int32_t cw = FieldI(e.content, "mMeasuredWidth", 0);
   int32_t ch = FieldI(e.content, "mMeasuredHeight", 0);
+  Diag("measure", "content=" + std::to_string(reinterpret_cast<uintptr_t>(e.content)) +
+                       " lp=" + std::to_string(e.width) + "x" + std::to_string(e.height) +
+                       " gravity=" + std::to_string(e.gravity) + " host=" +
+                       std::to_string(host_w) + "x" + std::to_string(host_h) + " spec=" +
+                       std::to_string(width_size) + "/" + std::to_string(height_size) +
+                       " measured=" + std::to_string(cw) + "x" + std::to_string(ch));
   if (cw <= 0) cw = width_size;
   if (ch <= 0) ch = height_size;
   cw = std::min(cw, host_w);

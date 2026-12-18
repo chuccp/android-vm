@@ -122,6 +122,8 @@ public class TextUtils {
     }
 
     public static boolean isEmpty(CharSequence value) {
+        if (value instanceof String && ((String) value).startsWith("http") && value.length() > 30) {
+        }
         return value == null || value.length() == 0;
     }
 
@@ -160,5 +162,36 @@ public class TextUtils {
     public static String[] split(String text, String expression) {
         if (isEmpty(text)) return new String[0];
         return text.split(expression);
+    }
+
+
+
+    public class SimpleStringSplitter implements android.text.TextUtils.StringSplitter, java.util.Iterator<java.lang.String> {
+
+
+        public SimpleStringSplitter(char a0) {
+        }
+
+        public void setString(java.lang.String a0) {
+        }
+
+        public java.util.Iterator<java.lang.String> iterator() {
+            return null;
+        }
+
+        public boolean hasNext() {
+            return false;
+        }
+
+        public java.lang.String next() {
+            return null;
+        }
+
+        public void remove() {
+        }
+    }
+
+    public interface StringSplitter {
+        void setString(java.lang.String a0);
     }
 }

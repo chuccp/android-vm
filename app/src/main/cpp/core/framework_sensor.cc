@@ -100,21 +100,17 @@ Value VmHostSensorsPoll(VMState& state, VObject*, const Value* args, size_t n, b
   size_t cap = values->length > 0 ? static_cast<size_t>(values->length) : 0;
   size_t count = static_cast<size_t>(ev.count);
   if (count > cap) count = cap;
-  uint8_t* dst = values->data();
   for (size_t i = 0; i < count; i++) {
     uint32_t bits = 0;
     std::memcpy(&bits, &ev.values[i], sizeof(bits));
-    uint64_t slot = bits;  // Narrow::kWord：float 位型在低 32 位
-    std::memcpy(dst + i * 8, &slot, sizeof(slot));
+    values->store_raw(static_cast<int32_t>(i), bits);
   }
   VArray* ts = reinterpret_cast<VArray*>(args[1].ref);
   if (ts->length > 0) {
-    uint64_t t = static_cast<uint64_t>(ev.timestamp);
-    std::memcpy(ts->data(), &t, sizeof(t));
+    ts->store_raw(0, static_cast<uint64_t>(ev.timestamp));
   }
   if (ts->length > 1) {
-    uint64_t c = static_cast<uint64_t>(count);
-    std::memcpy(ts->data() + 8, &c, sizeof(c));
+    ts->store_raw(1, static_cast<uint64_t>(count));
   }
   r.i = ev.type;
   return r;

@@ -271,10 +271,15 @@ final class BridgedSSLSocket extends SSLSocket {
     }
 
     private final class BridgedInputStream extends InputStream {
+        private static final int BUFFER_SIZE = 8192;
+        private final byte[] buffer = new byte[BUFFER_SIZE];
+        private int pos;
+        private int limit;
+
         @Override
         public int read() throws IOException {
-            byte[] data = read0(1);
-            return data == null ? -1 : (data[0] & 0xFF);
+            if (pos >= limit && !fill()) return -1;
+            return buffer[pos++] & 0xFF;
         }
 
         @Override
@@ -284,10 +289,45 @@ final class BridgedSSLSocket extends SSLSocket {
                 throw new IndexOutOfBoundsException();
             }
             if (len == 0) return 0;
-            byte[] data = read0(len);
-            if (data == null) return -1;
-            System.arraycopy(data, 0, b, off, data.length);
-            return data.length;
+            if (pos < limit) {
+                int n = Math.min(len, limit - pos);
+                System.arraycopy(buffer, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+            if (len >= BUFFER_SIZE) {
+                return readDirect(b, off, len);
+            }
+            if (!fill()) return -1;
+            int n = Math.min(len, limit - pos);
+            System.arraycopy(buffer, pos, b, off, n);
+            pos += n;
+            return n;
+        }
+
+        private boolean fill() throws IOException {
+            pos = 0;
+            limit = 0;
+            while (true) {
+                byte[] data = read0(BUFFER_SIZE);
+                if (data == null) return false;
+                if (data.length == 0) continue;  // 宿主空读：继续等到数据或 EOF
+                int n = Math.min(data.length, BUFFER_SIZE);
+                System.arraycopy(data, 0, buffer, 0, n);
+                limit = n;
+                return true;
+            }
+        }
+
+        private int readDirect(byte[] b, int off, int len) throws IOException {
+            while (true) {
+                byte[] data = read0(len);
+                if (data == null) return -1;
+                if (data.length == 0) continue;
+                int n = Math.min(data.length, len);
+                System.arraycopy(data, 0, b, off, n);
+                return n;
+            }
         }
 
         private byte[] read0(int len) throws IOException {
@@ -300,7 +340,7 @@ final class BridgedSSLSocket extends SSLSocket {
 
         @Override
         public int available() {
-            return 0;
+            return limit - pos;
         }
 
         @Override

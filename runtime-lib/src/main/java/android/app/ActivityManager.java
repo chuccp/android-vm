@@ -59,6 +59,22 @@ public class ActivityManager {
         public boolean foreground;
     }
 
+    /** AOSP ActivityManager.ProcessErrorStateInfo：崩溃/ANR 进程快照。 */
+    public static class ProcessErrorStateInfo {
+        public static final int NO_ERROR = 0;
+        public static final int CRASHED = 1;
+        public static final int ANR = 2;
+
+        public int condition;
+        public String processName;
+        public int pid;
+        public int uid;
+        public String tag;
+        public String shortMsg;
+        public String longMsg;
+        public String stackTrace;
+    }
+
     public static class MemoryInfo {
         public long availMem;
         public long totalMem;
@@ -118,6 +134,25 @@ public class ActivityManager {
     public void killBackgroundProcesses(String packageName) {
     }
 
+    /**
+     * AOSP getProcessesInErrorState：处于崩溃/ANR 状态的进程列表。
+     *
+     * <p>VM 内只有一个 guest 进程且无系统级错误状态表，返回空列表（不伪造条目）。
+     */
+    public List<ProcessErrorStateInfo> getProcessesInErrorState() {
+        return new ArrayList<ProcessErrorStateInfo>();
+    }
+
+    /**
+     * AOSP getHistoricalProcessExitReasons（API 30+）：进程退出原因历史。
+     *
+     * <p>VM 不保留退出历史，返回空列表；不伪造退出记录。
+     */
+    public List<ApplicationExitInfo> getHistoricalProcessExitReasons(String packageName,
+                                                                     int pid, int maxNum) {
+        return new ArrayList<ApplicationExitInfo>();
+    }
+
     public void getMemoryInfo(MemoryInfo outInfo) {
         if (outInfo == null) return;
         // Matches the guest-visible /proc/meminfo MemTotal (2,531,992 KB).
@@ -135,5 +170,157 @@ public class ActivityManager {
         String packageName = ActivityThread.currentPackageName();
         outState.processName = ActivityThread.currentProcessName();
         if (packageName != null) outState.pkgList = new String[]{packageName};
+    }
+
+    public class AppTask {
+
+
+        public AppTask() {
+        }
+
+        public void finishAndRemoveTask() {
+        }
+
+        public android.app.ActivityManager.RecentTaskInfo getTaskInfo() {
+            return null;
+        }
+
+        public void moveToFront() {
+        }
+
+        public void startActivity(android.content.Context a0, android.content.Intent a1, android.os.Bundle a2) {
+        }
+
+        public void setExcludeFromRecents(boolean a0) {
+        }
+    }
+
+    public class RecentTaskInfo extends android.app.TaskInfo implements android.os.Parcelable {
+
+        public static final android.os.Parcelable.Creator CREATOR = null;
+        public int affiliatedTaskId = 0;
+        public java.lang.CharSequence description = null;
+        public int id = 0;
+        public int persistentId = 0;
+
+        public RecentTaskInfo() {
+        }
+
+        public int describeContents() {
+            return 0;
+        }
+
+        public void readFromParcel(android.os.Parcel a0) {
+        }
+
+        public void writeToParcel(android.os.Parcel a0, int a1) {
+        }
+    }
+
+    public class TaskDescription implements android.os.Parcelable {
+
+        public static final android.os.Parcelable.Creator CREATOR = null;
+
+        public TaskDescription(java.lang.String a0, int a1, int a2) {
+        }
+
+        public TaskDescription(java.lang.String a0, int a1) {
+        }
+
+        public TaskDescription(java.lang.String a0) {
+        }
+
+        public TaskDescription() {
+        }
+
+        public TaskDescription(java.lang.String a0, android.graphics.Bitmap a1, int a2) {
+        }
+
+        public TaskDescription(java.lang.String a0, android.graphics.Bitmap a1) {
+        }
+
+        public TaskDescription(android.app.ActivityManager.TaskDescription a0) {
+        }
+
+        public java.lang.String getLabel() {
+            return null;
+        }
+
+        public android.graphics.Bitmap getIcon() {
+            return null;
+        }
+
+        public int getPrimaryColor() {
+            return 0;
+        }
+
+        public int getBackgroundColor() {
+            return 0;
+        }
+
+        public int getStatusBarColor() {
+            return 0;
+        }
+
+        public int getNavigationBarColor() {
+            return 0;
+        }
+
+        public int describeContents() {
+            return 0;
+        }
+
+        public void writeToParcel(android.os.Parcel a0, int a1) {
+        }
+
+        public void readFromParcel(android.os.Parcel a0) {
+        }
+
+        public java.lang.String toString() {
+            return null;
+        }
+
+        public int hashCode() {
+            return 0;
+        }
+
+        public boolean equals(java.lang.Object a0) {
+            return false;
+        }
+
+        public final class Builder {
+
+
+            public Builder() {
+            }
+
+            public android.app.ActivityManager.TaskDescription.Builder setLabel(java.lang.String a0) {
+                return null;
+            }
+
+            public android.app.ActivityManager.TaskDescription.Builder setIcon(int a0) {
+                return null;
+            }
+
+            public android.app.ActivityManager.TaskDescription.Builder setPrimaryColor(int a0) {
+                return null;
+            }
+
+            public android.app.ActivityManager.TaskDescription.Builder setBackgroundColor(int a0) {
+                return null;
+            }
+
+            public android.app.ActivityManager.TaskDescription.Builder setStatusBarColor(int a0) {
+                return null;
+            }
+
+            public android.app.ActivityManager.TaskDescription.Builder setNavigationBarColor(int a0) {
+                return null;
+            }
+
+            public android.app.ActivityManager.TaskDescription build() {
+                return null;
+            }
+        }
     }
 }

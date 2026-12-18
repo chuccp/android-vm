@@ -847,6 +847,16 @@ Value VmHostActivityStartActivity(VMState& state, VObject*, const Value* args, s
   return ActStartActivityImpl(state, reinterpret_cast<VObject*>(args[0].ref), &intent, 1, ok);
 }
 
+Value VmHostActivityFinish(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "activity == null");
+    *ok = false;
+    return Value{};
+  }
+  SetPendingActivityFinish(state, reinterpret_cast<VObject*>(args[0].ref));
+  return Value{};
+}
+
 Value VmHostActivityGetProcessName(VMState& state, VObject* self, const Value* args, size_t n,
                                bool* ok) {
   return AppGetProcessName(state, self, args, n, ok);

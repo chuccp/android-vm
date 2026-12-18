@@ -103,6 +103,7 @@ public class Intent implements Cloneable, Parcelable {
     }
 
     public Uri getData() { return mData; }
+    public String getDataString() { return mData == null ? null : mData.toString(); }
     public Intent setData(Uri data) { mData = data; return this; }
 
     /**
@@ -455,4 +456,29 @@ public class Intent implements Cloneable, Parcelable {
                 }
                 @Override public Intent[] newArray(int size) { return new Intent[size]; }
             };
+
+    public class ShortcutIconResource implements android.os.Parcelable {
+
+        public static final android.os.Parcelable.Creator CREATOR = null;
+        public java.lang.String packageName = null;
+        public java.lang.String resourceName = null;
+
+        public ShortcutIconResource() {
+        }
+
+        public static android.content.Intent.ShortcutIconResource fromContext(android.content.Context a0, int a1) {
+            return null;
+        }
+
+        public int describeContents() {
+            return 0;
+        }
+
+        public void writeToParcel(android.os.Parcel a0, int a1) {
+        }
+
+        public java.lang.String toString() {
+            return null;
+        }
+    }
 }

@@ -26,6 +26,7 @@ Value VmPrimitiveTypeOf(VMState& state, VObject* self, const Value* args, size_t
 Value ClassIsAnnotationPresent(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClassToString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsCast(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ClsAsSubclass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsDesiredAssertionStatus(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsForName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsGetClassLoader(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

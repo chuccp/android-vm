@@ -68,13 +68,39 @@ public class MediaDescription implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeValue(mTitle);
+        dest.writeValue(mSubtitle);
+        dest.writeValue(mDescription);
+        // mIcon 类型 android.graphics.Bitmap 尚未实现 Parcelable，写 null 占位。
+        dest.writeInt(0);
+        dest.writeString(mIconUri == null ? null : mIconUri.toString());
+        dest.writeBundle(mExtras);
+        dest.writeString(mMediaId);
+        dest.writeString(mMediaUri == null ? null : mMediaUri.toString());
     }
 
     public static final Parcelable.Creator<MediaDescription> CREATOR =
             new Parcelable.Creator<MediaDescription>() {
                 @Override
                 public MediaDescription createFromParcel(Parcel source) {
-                    return new Builder().build();
+                    ClassLoader loader = MediaDescription.class.getClassLoader();
+                    CharSequence title = (CharSequence) source.readValue(loader);
+                    CharSequence subtitle = (CharSequence) source.readValue(loader);
+                    CharSequence description = (CharSequence) source.readValue(loader);
+                    source.readInt(); // mIcon 占位
+                    String iconUri = source.readString();
+                    Bundle extras = source.readBundle(loader);
+                    String mediaId = source.readString();
+                    String mediaUri = source.readString();
+                    return new Builder()
+                            .setTitle(title)
+                            .setSubtitle(subtitle)
+                            .setDescription(description)
+                            .setIconUri(iconUri == null ? null : Uri.parse(iconUri))
+                            .setExtras(extras)
+                            .setMediaId(mediaId)
+                            .setMediaUri(mediaUri == null ? null : Uri.parse(mediaUri))
+                            .build();
                 }
 
                 @Override

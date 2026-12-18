@@ -3,8 +3,10 @@ package com.dexvm.host.platform;
 import com.dexvm.host.NativeBridge;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PorterDuff;
@@ -112,7 +114,26 @@ public final class SkiaPathBridge {
                 boolean hasColorFilter = input.readInt() != 0;
                 int filterColor = input.readInt();
                 int filterMode = input.readInt();
+                int bitmapWidth = input.readInt();
+                int bitmapHeight = input.readInt();
+                float[] bitmapMatrixValues = new float[6];
+                for (int i = 0; i < bitmapMatrixValues.length; i++) {
+                    bitmapMatrixValues[i] = input.readFloat();
+                }
+                int tileModeX = input.readInt();
+                int tileModeY = input.readInt();
+                int bitmapPixelCount = input.readInt();
+                int[] bitmapPixels = null;
+                if (shaderType == 3 && bitmapWidth > 0 && bitmapHeight > 0
+                        && bitmapPixelCount == bitmapWidth * bitmapHeight
+                        && bitmapPixelCount <= 16 * 1024 * 1024) {
+                    bitmapPixels = new int[bitmapPixelCount];
+                    for (int i = 0; i < bitmapPixelCount; i++) {
+                        bitmapPixels[i] = input.readInt();
+                    }
+                }
                 Path path = decode(pathA, fillA);
+                Bitmap textureToRecycle = null;
                 Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 Canvas canvas = new Canvas(bitmap);
                 Paint paint = new Paint();
@@ -136,6 +157,26 @@ public final class SkiaPathBridge {
                     paint.setShader(new RadialGradient(shaderParams[0], shaderParams[1],
                             shaderParams[2], colors,
                             positions.length == colors.length ? positions : null, tile));
+                } else if (shaderType == 3 && bitmapPixels != null) {
+                    Bitmap texture = Bitmap.createBitmap(bitmapWidth, bitmapHeight,
+                            Bitmap.Config.ARGB_8888);
+                    texture.setPixels(bitmapPixels, 0, bitmapWidth, 0, 0,
+                            bitmapWidth, bitmapHeight);
+                    Shader.TileMode tileX = tileModes[Math.max(0,
+                            Math.min(tileModeX, tileModes.length - 1))];
+                    Shader.TileMode tileY = tileModes[Math.max(0,
+                            Math.min(tileModeY, tileModes.length - 1))];
+                    BitmapShader bitmapShader = new BitmapShader(texture, tileX, tileY);
+                    Matrix localMatrix = new Matrix();
+                    localMatrix.setValues(new float[] {
+                            bitmapMatrixValues[0], bitmapMatrixValues[2],
+                            bitmapMatrixValues[4], bitmapMatrixValues[1],
+                            bitmapMatrixValues[3], bitmapMatrixValues[5],
+                            0f, 0f, 1f
+                    });
+                    bitmapShader.setLocalMatrix(localMatrix);
+                    paint.setShader(bitmapShader);
+                    textureToRecycle = texture;
                 }
                 PorterDuff.Mode[] porterModes = PorterDuff.Mode.values();
                 if (blendMode >= 0 && blendMode < porterModes.length) {
@@ -162,6 +203,8 @@ public final class SkiaPathBridge {
                 response.writeInt(height);
                 response.writeInt(pixels.length);
                 for (int pixel : pixels) response.writeInt(pixel);
+                paint.setShader(null);
+                if (textureToRecycle != null) textureToRecycle.recycle();
                 bitmap.recycle();
             } else {
                 response.writeByte(0);

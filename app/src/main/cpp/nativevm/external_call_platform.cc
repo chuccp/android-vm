@@ -3,7 +3,13 @@
 
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <fnmatch.h>
+#include <regex.h>
+#include <cstddef>
+#include <map>
+#include <mutex>
 #include <sys/socket.h>
 
 namespace dexvm::nativevm {
@@ -121,6 +127,10 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   }
   // 图形/资产/Windowing 平台符号：当前 nativevm 未桥接 GPU 上下文，统一
   // 以失败/空结果返回，让上层（例如 PAG 的 EGL 初始化）走无 GPU 降级路径。
+  if (name == "eglGetConfigAttrib") {
+    if (cpu.ReadX(3) != 0) address_space_.WriteU32(cpu.ReadX(3), 0);
+    return finish(set_result(1));
+  }
   if (name.rfind("gl", 0) == 0 || name.rfind("egl", 0) == 0 ||
       name.rfind("AAsset", 0) == 0 || name.rfind("ANativeWindow_", 0) == 0 ||
       name == "srand") {
@@ -489,6 +499,31 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(result < 0 ? set_syscall_error(errno)
                              : set_result(static_cast<uint64_t>(result)));
   }
+  if (name == "fgetpos") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_syscall_error(EBADF));
+    const off_t position = ::lseek(file->fd, 0, SEEK_CUR);
+    if (position < 0)
+      return finish(set_syscall_error(errno == 0 ? ESPIPE : errno));
+    if (!address_space_.WriteU64(cpu.ReadX(1),
+                                 static_cast<uint64_t>(position))) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "fsetpos") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_syscall_error(EBADF));
+    uint64_t position = 0;
+    if (!address_space_.ReadU64(cpu.ReadX(1), &position)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(::lseek(file->fd, static_cast<off_t>(position), SEEK_SET) < 0
+                      ? set_syscall_error(errno)
+                      : set_result(0));
+  }
   if (name == "fputwc") {
     GuestFileState *file = guest_file(cpu.ReadX(1));
     if (file == nullptr || file->stream == nullptr) {
@@ -605,6 +640,25 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(
         dispatch_syscall(syscall_numbers::kReadahead, arguments, true));
   }
+  if (name == "dirname") {
+    std::string path = read_string(cpu.ReadX(0));
+    size_t end = path.size();
+    while (end > 1 && path[end - 1] == '/') --end;
+    const size_t slash = path.find_last_of('/', end == 0 ? 0 : end - 1);
+    std::string result;
+    if (slash == std::string::npos)
+      result = ".";
+    else if (slash == 0)
+      result = "/";
+    else
+      result = path.substr(0, slash);
+    std::string alloc_error;
+    const uint64_t pointer = AllocateGuestString(result, &alloc_error);
+    return finish(set_result(pointer));
+  }
+  if (name == "flock") {
+    return finish(set_result(0));
+  }
   if (name == "setlocale") {
     return finish(set_result(reinterpret_cast<uint64_t>(::setlocale(
         static_cast<int>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str()))));
@@ -640,59 +694,114 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       address_space_.WriteU64(cpu.ReadX(1), reinterpret_cast<uint64_t>(end));
     return finish(set_result(value));
   }
-  if (name == "iswalpha_l" || name == "iswblank_l" || name == "iswcntrl_l" ||
-      name == "iswdigit_l" || name == "iswprint_l" || name == "iswpunct_l" ||
-      name == "iswspace_l" || name == "iswupper_l" || name == "iswxdigit_l") {
+  if (name == "iswalpha_l" || name == "iswalnum" ||
+      name == "iswalpha" || name == "iswblank" || name == "iswblank_l" ||
+      name == "iswcntrl" || name == "iswcntrl_l" || name == "iswdigit" ||
+      name == "iswdigit_l" || name == "iswgraph" || name == "iswlower" ||
+      name == "iswlower_l" || name == "iswprint" || name == "iswprint_l" ||
+      name == "iswpunct" || name == "iswpunct_l" || name == "iswspace" ||
+      name == "iswspace_l" || name == "iswupper" || name == "iswupper_l" ||
+      name == "iswxdigit" || name == "iswxdigit_l") {
     const wint_t value = static_cast<wint_t>(cpu.ReadX(0));
     int result = 0;
-    if (name == "iswalpha_l")
+    if (name == "iswalpha_l" || name == "iswalpha")
       result = ::iswalpha(value);
-    else if (name == "iswblank_l")
+    else if (name == "iswalnum")
+      result = ::iswalnum(value);
+    else if (name == "iswblank" || name == "iswblank_l")
       result = ::iswblank(value);
-    else if (name == "iswcntrl_l")
+    else if (name == "iswcntrl" || name == "iswcntrl_l")
       result = ::iswcntrl(value);
-    else if (name == "iswdigit_l")
+    else if (name == "iswdigit" || name == "iswdigit_l")
       result = ::iswdigit(value);
-    else if (name == "iswprint_l")
+    else if (name == "iswgraph")
+      result = ::iswgraph(value);
+    else if (name == "iswlower" || name == "iswlower_l")
+      result = ::iswlower(value);
+    else if (name == "iswprint" || name == "iswprint_l")
       result = ::iswprint(value);
-    else if (name == "iswpunct_l")
+    else if (name == "iswpunct" || name == "iswpunct_l")
       result = ::iswpunct(value);
-    else if (name == "iswspace_l")
+    else if (name == "iswspace" || name == "iswspace_l")
       result = ::iswspace(value);
-    else if (name == "iswupper_l")
+    else if (name == "iswupper" || name == "iswupper_l")
       result = ::iswupper(value);
     else
       result = ::iswxdigit(value);
     return finish(set_result(result != 0));
   }
-  if (name == "towlower_l") {
+  if (name == "towlower_l" || name == "towlower") {
     return finish(set_result(
         static_cast<uint64_t>(::towlower(static_cast<wint_t>(cpu.ReadX(0))))));
   }
-  if (name == "towupper_l") {
+  if (name == "towupper_l" || name == "towupper") {
     return finish(set_result(
         static_cast<uint64_t>(::towupper(static_cast<wint_t>(cpu.ReadX(0))))));
   }
-  if (name == "strcoll_l") {
+  if (name == "tolower_l" || name == "toupper_l") {
+    const int value = static_cast<int>(cpu.ReadX(0));
+    const int result = name == "tolower_l" ? ::tolower(value) : ::toupper(value);
+    return finish(set_result(static_cast<uint64_t>(result)));
+  }
+  if (name == "strcoll_l" || name == "strcoll") {
     return finish(set_result(
         static_cast<uint64_t>(::strcoll(read_string(cpu.ReadX(0)).c_str(),
                                         read_string(cpu.ReadX(1)).c_str()))));
   }
-  if (name == "wcscoll_l" || name == "wcsxfrm_l") {
-    const wchar_t *left = reinterpret_cast<const wchar_t *>(cpu.ReadX(0));
-    if (name == "wcscoll_l") {
-      const wchar_t *right = reinterpret_cast<const wchar_t *>(cpu.ReadX(1));
-      return finish(set_result(static_cast<uint64_t>(::wcscoll(left, right))));
+  if (name == "wcscoll_l" || name == "wcscoll" ||
+      name == "wcsxfrm_l" || name == "wcsxfrm") {
+    auto read_wide = [&](uint64_t address) {
+      std::vector<wchar_t> value;
+      for (size_t index = 0; index < 4096; ++index) {
+        uint32_t code_unit = 0;
+        if (!address_space_.ReadU32(address + index * 4, &code_unit) ||
+            code_unit == 0) {
+          break;
+        }
+        value.push_back(static_cast<wchar_t>(code_unit));
+      }
+      value.push_back(0);
+      return value;
+    };
+    if (name == "wcscoll_l" || name == "wcscoll") {
+      const std::vector<wchar_t> left = read_wide(cpu.ReadX(0));
+      const std::vector<wchar_t> right = read_wide(cpu.ReadX(1));
+      return finish(set_result(
+          static_cast<uint64_t>(::wcscoll(left.data(), right.data()))));
     }
-    return finish(set_result(static_cast<uint64_t>(
-        ::wcsxfrm(reinterpret_cast<wchar_t *>(cpu.ReadX(1)), left,
-                  static_cast<size_t>(cpu.ReadX(2))))));
+    const uint64_t destination = cpu.ReadX(0);
+    const std::vector<wchar_t> source = read_wide(cpu.ReadX(1));
+    const size_t capacity = static_cast<size_t>(
+        cpu.ReadX(name == "wcsxfrm" ? 2 : 3));
+    std::vector<wchar_t> transformed(capacity + 1, 0);
+    const size_t length =
+        ::wcsxfrm(transformed.data(), source.data(), capacity + 1);
+    if (capacity != 0 && destination != 0) {
+      const size_t copy_length = std::min(capacity, length) * 4;
+      if (copy_length != 0 &&
+          !address_space_.Write(destination, transformed.data(),
+                                copy_length)) {
+        return finish(set_syscall_error(EFAULT));
+      }
+      const uint32_t terminator = 0;
+      address_space_.WriteU32(destination + copy_length, terminator);
+    }
+    return finish(set_result(static_cast<uint64_t>(length)));
   }
-  if (name == "strxfrm_l") {
-    return finish(set_result(
-        static_cast<uint64_t>(::strxfrm(reinterpret_cast<char *>(cpu.ReadX(0)),
-                                        read_string(cpu.ReadX(1)).c_str(),
-                                        static_cast<size_t>(cpu.ReadX(3))))));
+  if (name == "strxfrm_l" || name == "strxfrm") {
+    const uint64_t destination = cpu.ReadX(0);
+    const std::string source = read_string(cpu.ReadX(1));
+    const size_t capacity =
+        static_cast<size_t>(cpu.ReadX(name == "strxfrm" ? 2 : 3));
+    std::vector<char> buffer(capacity + 1, '\0');
+    const size_t length =
+        ::strxfrm(buffer.data(), source.c_str(), capacity + 1);
+    if (capacity != 0 && destination != 0) {
+      const size_t copy_length = std::min(capacity, length + 1);
+      if (!address_space_.Write(destination, buffer.data(), copy_length))
+        return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(static_cast<uint64_t>(length)));
   }
   if (name == "utimensat") {
     GuestSyscallDispatcher::Arguments arguments{};
@@ -742,6 +851,307 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(result);
   }
 #if defined(__ANDROID__)
+  if (name == "gethostbyname") {
+    const std::string host_name = read_string(cpu.ReadX(0));
+    ::hostent *host = ::gethostbyname(host_name.c_str());
+    if (host == nullptr) return finish(set_result(0));
+    const uint64_t name_address = AllocateGuestString(host->h_name, error);
+    const uint64_t aliases_address =
+        AllocateGuest(sizeof(void *) * 2, sizeof(void *), error);
+    uint64_t address_count = 0;
+    if (host->h_addr_list != nullptr) {
+      while (host->h_addr_list[address_count] != nullptr) ++address_count;
+    }
+    const size_t entry_size =
+        host->h_length > 0 ? static_cast<size_t>(host->h_length) : 4;
+    const uint64_t address_block =
+        AllocateGuest(std::max<size_t>(entry_size * address_count, 1), 4, error);
+    const uint64_t address_list =
+        AllocateGuest((address_count + 1) * sizeof(void *), sizeof(void *), error);
+    const uint64_t hostent_address =
+        AllocateGuest(sizeof(::hostent), sizeof(void *), error);
+    if (name_address == 0 || aliases_address == 0 || address_block == 0 ||
+        address_list == 0 || hostent_address == 0) {
+      return finish(set_syscall_error(ENOMEM));
+    }
+    address_space_.WriteU64(aliases_address, 0);
+    for (uint64_t index = 0; index < address_count; ++index) {
+      address_space_.Write(address_block + index * entry_size,
+                           host->h_addr_list[index], entry_size);
+      address_space_.WriteU64(address_list + index * sizeof(void *),
+                              address_block + index * entry_size);
+    }
+    address_space_.WriteU64(address_list + address_count * sizeof(void *), 0);
+    address_space_.WriteU64(hostent_address + offsetof(::hostent, h_name),
+                            name_address);
+    address_space_.WriteU64(hostent_address + offsetof(::hostent, h_aliases),
+                            aliases_address);
+    address_space_.WriteU32(hostent_address + offsetof(::hostent, h_addrtype),
+                            static_cast<uint32_t>(host->h_addrtype));
+    address_space_.WriteU32(hostent_address + offsetof(::hostent, h_length),
+                            static_cast<uint32_t>(host->h_length));
+    address_space_.WriteU64(hostent_address + offsetof(::hostent, h_addr_list),
+                            address_list);
+    return finish(set_result(hostent_address));
+  }
+  if (name == "inet_addr") {
+    const std::string text = read_string(cpu.ReadX(0));
+    return finish(
+        set_result(static_cast<uint64_t>(::inet_addr(text.c_str()))));
+  }
+  if (name == "inet_ntoa") {
+    struct ::in_addr address {};
+    address.s_addr = static_cast<in_addr_t>(cpu.ReadX(0));
+    const char *text = ::inet_ntoa(address);
+    if (text == nullptr) return finish(set_result(0));
+    static std::mutex buffer_mutex;
+    static std::map<NativeRuntime *, uint64_t> buffers;
+    std::lock_guard<std::mutex> lock(buffer_mutex);
+    uint64_t &buffer = buffers[&owner];
+    if (buffer == 0) buffer = AllocateGuest(32, 1, error);
+    if (buffer == 0) return finish(set_syscall_error(ENOMEM));
+    address_space_.Write(buffer, text, std::strlen(text) + 1);
+    return finish(set_result(buffer));
+  }
+  if (name == "if_indextoname") {
+    const unsigned int index = static_cast<unsigned int>(cpu.ReadX(0));
+    const uint64_t output = cpu.ReadX(1);
+    if (output == 0 || !address_space_.IsWritable(output, IF_NAMESIZE))
+      return finish(set_syscall_error(EFAULT));
+    char buffer[IF_NAMESIZE] = {};
+    if (::if_indextoname(index, buffer) == nullptr)
+      return finish(set_syscall_error(errno == 0 ? ENXIO : errno));
+    address_space_.Write(output, buffer, std::strlen(buffer) + 1);
+    return finish(set_result(output));
+  }
+  if (name == "if_nametoindex") {
+    const std::string interface_name = read_string(cpu.ReadX(0));
+    const unsigned int index = ::if_nametoindex(interface_name.c_str());
+    if (index == 0) return finish(set_syscall_error(ENXIO));
+    return finish(set_result(index));
+  }
+  if (name == "fnmatch") {
+    const std::string pattern = read_string(cpu.ReadX(0));
+    const std::string text = read_string(cpu.ReadX(1));
+    return finish(set_result(static_cast<uint64_t>(
+        ::fnmatch(pattern.c_str(), text.c_str(), static_cast<int>(cpu.ReadX(2))))));
+  }
+  if (name == "lldiv" || name == "ldiv") {
+    const int64_t dividend = static_cast<int64_t>(cpu.ReadX(0));
+    const int64_t divisor = static_cast<int64_t>(cpu.ReadX(1));
+    if (divisor == 0) {
+      address_space_.WriteU32(threads_->ErrnoAddress(current_thread), EDOM);
+      cpu.context().x[0] = 0;
+      cpu.context().x[1] = 0;
+      return finish(true);
+    }
+    const int64_t quotient = dividend / divisor;
+    const int64_t remainder = dividend % divisor;
+    cpu.context().x[0] = static_cast<uint64_t>(quotient);
+    cpu.context().x[1] = static_cast<uint64_t>(remainder);
+    return finish(true);
+  }
+  if (name == "sched_get_priority_max" || name == "sched_get_priority_min") {
+    const int policy = static_cast<int>(cpu.ReadX(0));
+    const int result = name == "sched_get_priority_max"
+                           ? ::sched_get_priority_max(policy)
+                           : ::sched_get_priority_min(policy);
+    return finish(result < 0 ? set_syscall_error(errno)
+                             : set_result(static_cast<uint64_t>(result)));
+  }
+  if (name == "slCreateEngine") {
+    if (cpu.ReadX(0) != 0) {
+      address_space_.WriteU64(cpu.ReadX(0), 0);
+    }
+    // SL_RESULT_FEATURE_UNSUPPORTED：nativevm 未桥接 OpenSLES 引擎。
+    return finish(set_result(12));
+  }
+  if (name == "regcomp") {
+    const std::string pattern = read_string(cpu.ReadX(1));
+    ::regex_t compiled {};
+    const int result = ::regcomp(&compiled, pattern.c_str(),
+                                 static_cast<int>(cpu.ReadX(2)));
+    if (result != 0) return finish(set_result(static_cast<uint64_t>(result)));
+    address_space_.Write(cpu.ReadX(0), &compiled, sizeof(::regex_t));
+    return finish(set_result(0));
+  }
+  if (name == "regexec") {
+    ::regex_t compiled {};
+    if (!address_space_.Read(cpu.ReadX(0), &compiled, sizeof(::regex_t)))
+      return finish(set_syscall_error(EFAULT));
+    const std::string text = read_string(cpu.ReadX(1));
+    const size_t match_count = static_cast<size_t>(cpu.ReadX(2));
+    std::vector<::regmatch_t> matches(match_count);
+    const int result = ::regexec(&compiled, text.c_str(), match_count,
+                                 match_count == 0 ? nullptr : matches.data(),
+                                 static_cast<int>(cpu.ReadX(4)));
+    if (result == 0 && match_count != 0 && cpu.ReadX(3) != 0) {
+      address_space_.Write(cpu.ReadX(3), matches.data(),
+                           match_count * sizeof(::regmatch_t));
+    }
+    return finish(set_result(static_cast<uint64_t>(result)));
+  }
+  if (name == "regfree") {
+    ::regex_t compiled {};
+    if (!address_space_.Read(cpu.ReadX(0), &compiled, sizeof(::regex_t)))
+      return finish(set_syscall_error(EFAULT));
+    ::regfree(&compiled);
+    address_space_.Write(cpu.ReadX(0), &compiled, sizeof(::regex_t));
+    return finish(set_result(0));
+  }
+  if (name == "__cmsg_nxthdr") {
+    const uint64_t message = cpu.ReadX(0);
+    const uint64_t current = cpu.ReadX(1);
+    uint64_t control = 0;
+    uint64_t control_length = 0;
+    uint64_t current_length = 0;
+    if (!address_space_.ReadU64(message + offsetof(::msghdr, msg_control),
+                                &control) ||
+        !address_space_.ReadU64(message + offsetof(::msghdr, msg_controllen),
+                                &control_length) ||
+        !address_space_.ReadU64(current, &current_length)) {
+      return finish(set_result(0));
+    }
+    if (current_length < sizeof(::cmsghdr)) return finish(set_result(0));
+    const uint64_t aligned = (current_length + 7u) & ~7ull;
+    const uint64_t next = current + aligned;
+    if (next < current || control == 0 || next > control + control_length ||
+        aligned > control + control_length - current ||
+        control + control_length - next < sizeof(::cmsghdr)) {
+      return finish(set_result(0));
+    }
+    return finish(set_result(next));
+  }
+  if (name == "compressBound") {
+    return finish(set_result(::compressBound(
+        static_cast<uLong>(cpu.ReadX(0)))));
+  }
+  if (name == "zlibCompileFlags") {
+    return finish(set_result(::zlibCompileFlags()));
+  }
+  if (name == "compress" || name == "uncompress") {
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t destination_length_address = cpu.ReadX(1);
+    const uint64_t source = cpu.ReadX(2);
+    const size_t source_length = static_cast<size_t>(cpu.ReadX(3));
+    uint64_t destination_capacity = 0;
+    if (!address_space_.ReadU64(destination_length_address,
+                                &destination_capacity) ||
+        destination_capacity == 0) {
+      return finish(set_syscall_error(EINVAL));
+    }
+    std::vector<uint8_t> source_bytes(source_length);
+    std::vector<uint8_t> destination_bytes(destination_capacity);
+    if (source_length != 0 &&
+        !address_space_.Read(source, source_bytes.data(), source_length)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    uLongf output_length = static_cast<uLongf>(destination_capacity);
+    const int result =
+        name == "compress"
+            ? ::compress(destination_bytes.data(), &output_length,
+                         source_bytes.data(), source_length)
+            : ::uncompress(destination_bytes.data(), &output_length,
+                           source_bytes.data(), source_length);
+    if (result == Z_OK) {
+      if (output_length > destination_capacity ||
+          !address_space_.Write(destination, destination_bytes.data(),
+                                output_length)) {
+        return finish(set_syscall_error(EFAULT));
+      }
+      address_space_.WriteU64(destination_length_address, output_length);
+    }
+    return finish(set_result(static_cast<int64_t>(result)));
+  }
+  {
+    struct GuestZlibState {
+      ::z_stream stream {};
+      uint64_t message_address = 0;
+    };
+    static std::mutex zlib_mutex;
+    static std::map<std::pair<NativeRuntime *, uint64_t>,
+                    std::unique_ptr<GuestZlibState>>
+        zlib_states;
+    if (name == "inflateInit_" || name == "inflateInit2_") {
+      const uint64_t stream_address = cpu.ReadX(0);
+      const int window_bits =
+          name == "inflateInit2_" ? static_cast<int>(cpu.ReadX(1)) : MAX_WBITS;
+      std::lock_guard<std::mutex> lock(zlib_mutex);
+      auto state = std::make_unique<GuestZlibState>();
+      const int result = ::inflateInit2_(&state->stream, window_bits,
+                                         ZLIB_VERSION, sizeof(::z_stream));
+      if (result != Z_OK) return finish(set_result(static_cast<int64_t>(result)));
+      zlib_states[{&owner, stream_address}] = std::move(state);
+      address_space_.WriteU64(stream_address + 16, 0);
+      address_space_.WriteU64(stream_address + 40, 0);
+      address_space_.WriteU64(stream_address + 48, 0);
+      address_space_.WriteU64(stream_address + 56, 1);
+      address_space_.WriteU32(stream_address + 88, 2);
+      address_space_.WriteU64(stream_address + 96, 0);
+      return finish(set_result(0));
+    }
+    if (name == "inflateEnd") {
+      const uint64_t stream_address = cpu.ReadX(0);
+      std::lock_guard<std::mutex> lock(zlib_mutex);
+      auto entry = zlib_states.find({&owner, stream_address});
+      if (entry == zlib_states.end()) return finish(set_result(Z_DATA_ERROR));
+      const int result = ::inflateEnd(&entry->second->stream);
+      zlib_states.erase(entry);
+      address_space_.WriteU64(stream_address + 56, 0);
+      address_space_.WriteU64(stream_address + 48, 0);
+      return finish(set_result(static_cast<int64_t>(result)));
+    }
+    if (name == "inflate") {
+      const uint64_t stream_address = cpu.ReadX(0);
+      const int flush = static_cast<int>(cpu.ReadX(1));
+      std::lock_guard<std::mutex> lock(zlib_mutex);
+      auto entry = zlib_states.find({&owner, stream_address});
+      if (entry == zlib_states.end()) return finish(set_result(Z_DATA_ERROR));
+      GuestZlibState &state = *entry->second;
+      uint64_t next_in = 0;
+      uint64_t next_out = 0;
+      uint32_t avail_in = 0;
+      uint32_t avail_out = 0;
+      if (!address_space_.ReadU64(stream_address + 0, &next_in) ||
+          !address_space_.ReadU32(stream_address + 8, &avail_in) ||
+          !address_space_.ReadU64(stream_address + 24, &next_out) ||
+          !address_space_.ReadU32(stream_address + 32, &avail_out)) {
+        return finish(set_result(Z_STREAM_ERROR));
+      }
+      std::vector<uint8_t> input(avail_in == 0 ? 1 : avail_in);
+      std::vector<uint8_t> output(avail_out == 0 ? 1 : avail_out);
+      if (avail_in != 0 &&
+          !address_space_.Read(next_in, input.data(), avail_in)) {
+        return finish(set_result(Z_STREAM_ERROR));
+      }
+      state.stream.next_in = input.data();
+      state.stream.avail_in = avail_in;
+      state.stream.next_out = output.data();
+      state.stream.avail_out = avail_out;
+      const int result = ::inflate(&state.stream, flush);
+      const uint32_t consumed = avail_in - state.stream.avail_in;
+      const uint32_t produced = avail_out - state.stream.avail_out;
+      if (produced != 0 &&
+          !address_space_.Write(next_out, output.data(), produced)) {
+        return finish(set_result(Z_STREAM_ERROR));
+      }
+      address_space_.WriteU64(stream_address + 0, next_in + consumed);
+      address_space_.WriteU32(stream_address + 8, state.stream.avail_in);
+      address_space_.WriteU64(stream_address + 24, next_out + produced);
+      address_space_.WriteU32(stream_address + 32, state.stream.avail_out);
+      address_space_.WriteU64(stream_address + 16, state.stream.total_in);
+      address_space_.WriteU64(stream_address + 40, state.stream.total_out);
+      address_space_.WriteU32(stream_address + 88, state.stream.data_type);
+      address_space_.WriteU64(stream_address + 96, state.stream.adler);
+      if (state.stream.msg != nullptr) {
+        if (state.message_address == 0) {
+          state.message_address = AllocateGuestString(state.stream.msg, error);
+        }
+        address_space_.WriteU64(stream_address + 48, state.message_address);
+      }
+      return finish(set_result(static_cast<int64_t>(result)));
+    }
+  }
   if (name == "ALooper_prepare") {
     return finish(set_result(reinterpret_cast<uint64_t>(
         ALooper_prepare(static_cast<int>(cpu.ReadX(0))))));

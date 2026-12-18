@@ -298,12 +298,52 @@ public class Path {
     }
 
     public void addRoundRect(RectF rect, float[] radii, Direction dir) {
-        if (rect != null) addRect(rect, dir);
+        if (rect == null) return;
+        if (radii == null || radii.length < 8) {
+            addRect(rect, dir);
+            return;
+        }
+        float w = rect.width();
+        float h = rect.height();
+        float[] r = radii.clone();
+        for (int i = 0; i < 8; i += 2) {
+            r[i] = Math.max(0f, Math.min(r[i], w * 0.5f));
+            r[i + 1] = Math.max(0f, Math.min(r[i + 1], h * 0.5f));
+        }
+        boolean ccw = dir == Direction.CCW;
+        float sx = ccw ? -1f : 1f;
+        moveTo(rect.left + r[0], rect.top);
+        lineTo(rect.right - r[2], rect.top);
+        if (r[2] > 0f && r[3] > 0f) {
+            arcTo(new RectF(rect.right - 2 * r[2], rect.top,
+                    rect.right, rect.top + 2 * r[3]), -90, sx * 90, false);
+        }
+        lineTo(rect.right, rect.bottom - r[5]);
+        if (r[4] > 0f && r[5] > 0f) {
+            arcTo(new RectF(rect.right - 2 * r[4], rect.bottom - 2 * r[5],
+                    rect.right, rect.bottom), 0, sx * 90, false);
+        }
+        lineTo(rect.left + r[6], rect.bottom);
+        if (r[6] > 0f && r[7] > 0f) {
+            arcTo(new RectF(rect.left, rect.bottom - 2 * r[7],
+                    rect.left + 2 * r[6], rect.bottom), 90, sx * 90, false);
+        }
+        lineTo(rect.left, rect.top + r[1]);
+        if (r[0] > 0f && r[1] > 0f) {
+            arcTo(new RectF(rect.left, rect.top,
+                    rect.left + 2 * r[0], rect.top + 2 * r[1]), 180, sx * 90, false);
+        }
+        close();
     }
 
     public void addRoundRect(float left, float top, float right, float bottom, float rx, float ry,
                              Direction dir) {
         addRoundRect(new RectF(left, top, right, bottom), rx, ry, dir);
+    }
+
+    public void addRoundRect(float left, float top, float right, float bottom,
+                             float[] radii, Direction dir) {
+        addRoundRect(new RectF(left, top, right, bottom), radii, dir);
     }
 
     public void addPath(Path src) {

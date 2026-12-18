@@ -31,6 +31,7 @@ public class GradientDrawable extends Drawable {
 
     private int mShape = RECTANGLE;
     private int mColor;
+    private android.content.res.ColorStateList mColorStateList;
     private Orientation mOrientation;
     private int[] mColors;
     private float mCornerRadius;
@@ -56,7 +57,21 @@ public class GradientDrawable extends Drawable {
     /** AOSP 同形：纯色填充。 */
     public void setColor(int argb) {
         mColor = argb;
+        mColorStateList = null;
         mColors = null;
+    }
+
+    public void setColors(int[] colors) {
+        setColors(colors, null);
+    }
+
+    public void setColors(int[] colors, float[] offsets) {
+        if (colors == null) {
+            mColors = null;
+            return;
+        }
+        mColors = colors.clone();
+        if (colors.length > 0) mColor = colors[0];
     }
 
     public void setOrientation(Orientation orientation) {
@@ -68,10 +83,19 @@ public class GradientDrawable extends Drawable {
     }
 
     public void setColor(android.content.res.ColorStateList colorStateList) {
+        mColorStateList = colorStateList;
+        if (colorStateList != null) {
+            mColor = colorStateList.getDefaultColor();
+        }
     }
 
-    public int getColor() {
-        return mColor;
+    public android.content.res.ColorStateList getColor() {
+        if (mColorStateList != null) return mColorStateList;
+        return android.content.res.ColorStateList.valueOf(mColor);
+    }
+
+    public int[] getColors() {
+        return mColors == null ? null : mColors.clone();
     }
 
     public void setShape(int shape) {

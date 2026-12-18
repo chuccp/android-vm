@@ -165,6 +165,7 @@ enum PropKey : uint16_t {
   kPropWindowOutsideTap = 96,   // kBool — 弹层外点关闭语义（Dialog 取消态）
   kPropWindowId = 97,           // kInt — GuestWindow.windowId
   kPropWindowType = 98,         // kInt — GuestWindowType（Activity/Dialog/Popup）
+  kPropIsImageView = 99,        // kBool — guest 类继承自 android.widget.ImageView
 };
 
 struct PropValue {

@@ -112,15 +112,41 @@ public final class PlaybackState implements Parcelable {
         return 0;
     }
 
+    private PlaybackState(Parcel in) {
+        ClassLoader loader = PlaybackState.class.getClassLoader();
+        mState = in.readInt();
+        mPosition = in.readLong();
+        mBufferedPosition = in.readLong();
+        mSpeed = in.readFloat();
+        mUpdateTime = in.readLong();
+        mActions = in.readLong();
+        ArrayList<CustomAction> customActions = new ArrayList<CustomAction>();
+        in.readTypedList(customActions, CustomAction.CREATOR);
+        mCustomActions = customActions;
+        mErrorMessage = (CharSequence) in.readValue(loader);
+        mExtras = in.readBundle(loader);
+        mActiveQueueItemId = in.readLong();
+    }
+
     @Override
     public void writeToParcel(Parcel dest, int flags) {
+        dest.writeInt(mState);
+        dest.writeLong(mPosition);
+        dest.writeLong(mBufferedPosition);
+        dest.writeFloat(mSpeed);
+        dest.writeLong(mUpdateTime);
+        dest.writeLong(mActions);
+        dest.writeTypedList(mCustomActions);
+        dest.writeValue(mErrorMessage);
+        dest.writeBundle(mExtras);
+        dest.writeLong(mActiveQueueItemId);
     }
 
     public static final Parcelable.Creator<PlaybackState> CREATOR =
             new Parcelable.Creator<PlaybackState>() {
                 @Override
                 public PlaybackState createFromParcel(Parcel source) {
-                    return new Builder().build();
+                    return new PlaybackState(source);
                 }
 
                 @Override
@@ -167,13 +193,22 @@ public final class PlaybackState implements Parcelable {
 
         @Override
         public void writeToParcel(Parcel dest, int flags) {
+            dest.writeString(mAction);
+            dest.writeValue(mName);
+            dest.writeInt(mIcon);
+            dest.writeBundle(mExtras);
         }
 
         public static final Parcelable.Creator<CustomAction> CREATOR =
                 new Parcelable.Creator<CustomAction>() {
                     @Override
                     public CustomAction createFromParcel(Parcel source) {
-                        return new CustomAction("", "", 0, null);
+                        ClassLoader loader = CustomAction.class.getClassLoader();
+                        String action = source.readString();
+                        CharSequence name = (CharSequence) source.readValue(loader);
+                        int icon = source.readInt();
+                        Bundle extras = source.readBundle(loader);
+                        return new CustomAction(action, name, icon, extras);
                     }
 
                     @Override

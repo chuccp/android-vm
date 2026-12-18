@@ -80,6 +80,9 @@ Value SysLoadLibrary(VMState& state, VObject* self, const Value* args, size_t n,
 Value SysMapLibraryName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysNanoTime(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysSetProperty(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value SysSetIn(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value SysSetOut(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value SysSetErr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VMRuntimeGetRuntime(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VMRuntimeGetTargetHeapUtilization(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VMRuntimeSetHiddenApiAccessLogSampling(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

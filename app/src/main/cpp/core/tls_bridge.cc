@@ -128,9 +128,8 @@ Value MakeByteArrayValue(VMState& state, const std::string& bytes, bool* ok) {
     *ok = false;
     return Value{};
   }
-  for (size_t i = 0; i < bytes.size(); i++) {
-    uint64_t slot = static_cast<uint8_t>(bytes[i]);
-    std::memcpy(arr->data() + i * 8, &slot, sizeof(slot));
+  if (!bytes.empty()) {
+    std::memcpy(arr->data(), bytes.data(), bytes.size());
   }
   Value r{};
   r.ref = arr;
@@ -141,11 +140,8 @@ std::string ReadGuestBytes(VArray* arr, int32_t off, int32_t len) {
   std::string out;
   if (arr == nullptr || off < 0 || len <= 0 || off > arr->length - len) return out;
   out.resize(static_cast<size_t>(len));
-  for (int32_t i = 0; i < len; i++) {
-    uint64_t slot = 0;
-    std::memcpy(&slot, arr->data() + (static_cast<size_t>(off) + i) * 8, sizeof(slot));
-    out[static_cast<size_t>(i)] = static_cast<char>(slot & 0xFF);
-  }
+  std::memcpy(out.data(), arr->data() + static_cast<size_t>(off),
+              static_cast<size_t>(len));
   return out;
 }
 

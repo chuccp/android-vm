@@ -742,11 +742,15 @@ public class AccessibilityNodeInfo implements Parcelable {
 
         public int getTargetCount() { return mTargetMap == null ? 0 : mTargetMap.size(); }
         @Override public int describeContents() { return 0; }
-        @Override public void writeToParcel(Parcel dest, int flags) { }
+        @Override public void writeToParcel(Parcel dest, int flags) {
+            // mTargetMap 的 key/value（Region/View）均未实现 Parcelable，按空映射写出。
+            dest.writeInt(0);
+        }
 
         public static final Parcelable.Creator<TouchDelegateInfo> CREATOR =
                 new Parcelable.Creator<TouchDelegateInfo>() {
                     @Override public TouchDelegateInfo createFromParcel(Parcel source) {
+                        source.readInt(); // mTargetMap 占位
                         return new TouchDelegateInfo(null, -1);
                     }
                     @Override public TouchDelegateInfo[] newArray(int size) {
@@ -755,7 +759,241 @@ public class AccessibilityNodeInfo implements Parcelable {
                 };
     }
 
+    @SuppressWarnings("unchecked")
+    private void readFromParcel(Parcel parcel) {
+        ClassLoader loader = AccessibilityNodeInfo.class.getClassLoader();
+        mWindowId = parcel.readInt();
+        mSourceNodeId = parcel.readLong();
+        mParentNodeId = parcel.readInt();
+        mSealed = parcel.readInt() != 0;
+        mBoundsInParentSet = parcel.readInt();
+        mBoundsInScreenSet = parcel.readInt();
+        mEnabled = parcel.readInt() != 0;
+        mFocusable = parcel.readInt() != 0;
+        mFocused = parcel.readInt() != 0;
+        mSelected = parcel.readInt() != 0;
+        mClickable = parcel.readInt() != 0;
+        mLongClickable = parcel.readInt() != 0;
+        mContextClickable = parcel.readInt() != 0;
+        mCheckable = parcel.readInt() != 0;
+        mChecked = parcel.readInt() != 0;
+        mFocusableSet = parcel.readInt() != 0;
+        mFocusedSet = parcel.readInt() != 0;
+        mSelectedSet = parcel.readInt() != 0;
+        mClickableSet = parcel.readInt() != 0;
+        mLongClickableSet = parcel.readInt() != 0;
+        mContextClickableSet = parcel.readInt() != 0;
+        mCheckableSet = parcel.readInt() != 0;
+        mCheckedSet = parcel.readInt() != 0;
+        mPassword = parcel.readInt() != 0;
+        mScrollable = parcel.readInt() != 0;
+        mVisibleToUser = parcel.readInt() != 0;
+        mClassName = (CharSequence) parcel.readValue(loader);
+        mPackageName = (CharSequence) parcel.readValue(loader);
+        mText = (CharSequence) parcel.readValue(loader);
+        mContentDescription = (CharSequence) parcel.readValue(loader);
+        mError = (CharSequence) parcel.readValue(loader);
+        mMaxTextLength = parcel.readInt();
+        mMovementGranularities = parcel.readInt();
+        mActions = parcel.readInt();
+        readRect(parcel, mBoundsInParent);
+        readRect(parcel, mBoundsInScreen);
+        int actionCount = parcel.readInt();
+        if (actionCount >= 0) {
+            mActionsList = new ArrayList<AccessibilityAction>(actionCount);
+            for (int i = 0; i < actionCount; i++) {
+                int id = parcel.readInt();
+                CharSequence label = (CharSequence) parcel.readValue(loader);
+                mActionsList.add(id < 0 && label == null
+                        ? null : new AccessibilityAction(id, label));
+            }
+        } else {
+            mActionsList = null;
+        }
+        mExtras = parcel.readBundle(loader);
+        int childCount = parcel.readInt();
+        if (childCount >= 0) {
+            mChildren = new ArrayList<AccessibilityNodeInfo>(childCount);
+            for (int i = 0; i < childCount; i++) {
+                mChildren.add(parcel.readInt() != 0
+                        ? CREATOR.createFromParcel(parcel) : null);
+            }
+        } else {
+            mChildren = null;
+        }
+        if (parcel.readInt() != 0) {
+            mCollectionInfo = new CollectionInfo(
+                    parcel.readInt(), parcel.readInt(),
+                    parcel.readInt() != 0, parcel.readInt());
+        } else {
+            mCollectionInfo = null;
+        }
+        if (parcel.readInt() != 0) {
+            mCollectionItemInfo = new CollectionItemInfo(
+                    parcel.readInt(), parcel.readInt(), parcel.readInt(),
+                    parcel.readInt(), parcel.readInt() != 0,
+                    parcel.readInt() != 0);
+        } else {
+            mCollectionItemInfo = null;
+        }
+    }
+
     @Override
     public void writeToParcel(Parcel parcel, int flags) {
+        parcel.writeInt(mWindowId);
+        parcel.writeLong(mSourceNodeId);
+        parcel.writeInt(mParentNodeId);
+        parcel.writeInt(mSealed ? 1 : 0);
+        parcel.writeInt(mBoundsInParentSet);
+        parcel.writeInt(mBoundsInScreenSet);
+        parcel.writeInt(mEnabled ? 1 : 0);
+        parcel.writeInt(mFocusable ? 1 : 0);
+        parcel.writeInt(mFocused ? 1 : 0);
+        parcel.writeInt(mSelected ? 1 : 0);
+        parcel.writeInt(mClickable ? 1 : 0);
+        parcel.writeInt(mLongClickable ? 1 : 0);
+        parcel.writeInt(mContextClickable ? 1 : 0);
+        parcel.writeInt(mCheckable ? 1 : 0);
+        parcel.writeInt(mChecked ? 1 : 0);
+        parcel.writeInt(mFocusableSet ? 1 : 0);
+        parcel.writeInt(mFocusedSet ? 1 : 0);
+        parcel.writeInt(mSelectedSet ? 1 : 0);
+        parcel.writeInt(mClickableSet ? 1 : 0);
+        parcel.writeInt(mLongClickableSet ? 1 : 0);
+        parcel.writeInt(mContextClickableSet ? 1 : 0);
+        parcel.writeInt(mCheckableSet ? 1 : 0);
+        parcel.writeInt(mCheckedSet ? 1 : 0);
+        parcel.writeInt(mPassword ? 1 : 0);
+        parcel.writeInt(mScrollable ? 1 : 0);
+        parcel.writeInt(mVisibleToUser ? 1 : 0);
+        parcel.writeValue(mClassName);
+        parcel.writeValue(mPackageName);
+        parcel.writeValue(mText);
+        parcel.writeValue(mContentDescription);
+        parcel.writeValue(mError);
+        parcel.writeInt(mMaxTextLength);
+        parcel.writeInt(mMovementGranularities);
+        parcel.writeInt(mActions);
+        writeRect(parcel, mBoundsInParent);
+        writeRect(parcel, mBoundsInScreen);
+        if (mActionsList == null) {
+            parcel.writeInt(-1);
+        } else {
+            parcel.writeInt(mActionsList.size());
+            for (AccessibilityAction action : mActionsList) {
+                parcel.writeInt(action == null ? -1 : action.mId);
+                parcel.writeValue(action == null ? null : action.mLabel);
+            }
+        }
+        parcel.writeBundle(mExtras);
+        if (mChildren == null) {
+            parcel.writeInt(-1);
+        } else {
+            parcel.writeInt(mChildren.size());
+            for (AccessibilityNodeInfo child : mChildren) {
+                parcel.writeInt(child == null ? 0 : 1);
+                if (child != null) {
+                    child.writeToParcel(parcel, 0);
+                }
+            }
+        }
+        if (mCollectionInfo == null) {
+            parcel.writeInt(0);
+        } else {
+            parcel.writeInt(1);
+            parcel.writeInt(mCollectionInfo.mRowCount);
+            parcel.writeInt(mCollectionInfo.mColumnCount);
+            parcel.writeInt(mCollectionInfo.mHierarchical ? 1 : 0);
+            parcel.writeInt(mCollectionInfo.mSelectionMode);
+        }
+        if (mCollectionItemInfo == null) {
+            parcel.writeInt(0);
+        } else {
+            parcel.writeInt(1);
+            parcel.writeInt(mCollectionItemInfo.mRowIndex);
+            parcel.writeInt(mCollectionItemInfo.mRowSpan);
+            parcel.writeInt(mCollectionItemInfo.mColumnIndex);
+            parcel.writeInt(mCollectionItemInfo.mColumnSpan);
+            parcel.writeInt(mCollectionItemInfo.mHeading ? 1 : 0);
+            parcel.writeInt(mCollectionItemInfo.mSelected ? 1 : 0);
+        }
+    }
+
+    private static void writeRect(Parcel parcel, Rect rect) {
+        parcel.writeInt(rect.left);
+        parcel.writeInt(rect.top);
+        parcel.writeInt(rect.right);
+        parcel.writeInt(rect.bottom);
+    }
+
+    private static void readRect(Parcel parcel, Rect rect) {
+        rect.left = parcel.readInt();
+        rect.top = parcel.readInt();
+        rect.right = parcel.readInt();
+        rect.bottom = parcel.readInt();
+    }
+
+    public static final Parcelable.Creator<AccessibilityNodeInfo> CREATOR =
+            new Parcelable.Creator<AccessibilityNodeInfo>() {
+                @Override
+                public AccessibilityNodeInfo createFromParcel(Parcel parcel) {
+                    AccessibilityNodeInfo info = new AccessibilityNodeInfo();
+                    info.readFromParcel(parcel);
+                    return info;
+                }
+
+                @Override
+                public AccessibilityNodeInfo[] newArray(int size) {
+                    return new AccessibilityNodeInfo[size];
+                }
+            };
+
+    public final class ExtraRenderingInfo {
+
+
+        public ExtraRenderingInfo() {
+        }
+
+        public android.util.Size getLayoutSize() {
+            return null;
+        }
+
+        public float getTextSizeInPx() {
+            return 0.0f;
+        }
+
+        public int getTextSizeUnit() {
+            return 0;
+        }
+    }
+
+    public final class RangeInfo {
+
+        public static final int RANGE_TYPE_FLOAT = 1;
+        public static final int RANGE_TYPE_INT = 0;
+        public static final int RANGE_TYPE_PERCENT = 2;
+
+        public RangeInfo(int a0, float a1, float a2, float a3) {
+        }
+
+        public static android.view.accessibility.AccessibilityNodeInfo.RangeInfo obtain(int a0, float a1, float a2, float a3) {
+            return null;
+        }
+
+        public int getType() {
+            return 0;
+        }
+
+        public float getMin() {
+            return 0.0f;
+        }
+
+        public float getMax() {
+            return 0.0f;
+        }
+
+        public float getCurrent() {
+            return 0.0f;
+        }
     }
 }

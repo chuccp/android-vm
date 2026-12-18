@@ -48,41 +48,8 @@
 
 namespace dexvm::jni {
 namespace {
-thread_local std::string g_secneo_ring[32];
-thread_local size_t g_secneo_ring_i = 0;
-std::string ObjDescForDiag(runtime::ObjHeader* o) {
-  if (o == nullptr) return "null";
-  if (o->klass == nullptr) return "?";
-  return o->klass->descriptor;
-}
-std::string VStrForDiag(runtime::ObjHeader* o, int maxn = 160) {
-  if (o == nullptr) return "null";
-  if (o->klass == nullptr || o->klass->descriptor != "Ljava/lang/String;") {
-    return "cls=" + ObjDescForDiag(o);
-  }
-  runtime::VString* vs = reinterpret_cast<runtime::VString*>(o);
-  std::string out;
-  out.push_back('"');
-  for (int32_t i = 0; i < vs->length && i < maxn; ++i) {
-    char16_t ch = vs->chars()[i];
-    if (ch >= 32 && ch < 127) out.push_back(static_cast<char>(ch));
-    else if (ch == '\n') out += "\\n";
-    else out.push_back('?');
-  }
-  out.push_back('"');
-  if (vs->length > maxn) out += "...";
-  return out;
-}
 }  // namespace
-std::string DumpSecneoRing() {
-  std::string out;
-  for (int i = 0; i < 32; ++i) {
-    const std::string& e = g_secneo_ring[(g_secneo_ring_i + 32 - 1 - i) % 32];
-    if (e.empty()) break;
-    out += "  secneo_prev[" + std::to_string(i) + "] " + e + "\n";
-  }
-  return out;
-}
+std::string DumpSecneoRing() { return std::string(); }
 }  // namespace dexvm::jni
 namespace dexvm::jni {
 
@@ -602,6 +569,26 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
     }
     return false;
   }
+  // VM intrinsic（VMethod::native_fn）优先：内建 seam 方法（如
+  // Landroid/content/VmIdentity;.packageName）在 guest .so 经 JNI 回调时同样必须走
+  // intrinsic 派发，不能落到 JNI 导出符号查找（否则误报 UnsatisfiedLinkError）。
+  // 与 core/interpreter.cc InvokeMethod 的 intrinsic 分支同口径：args 不含 self，
+  // 这里补回 receiver 后整体交给 InvokeMethod，复用其返回值卫生与异常面。
+  if (m->native_fn != nullptr && m->jni_native_fn == nullptr &&
+      m->guest_native_pc == 0 && env->vmstate != nullptr) {
+    const size_t total = arg_count + (m->IsStatic() ? 0u : 1u);
+    Value full_small[9];
+    std::vector<Value> full_heap;
+    Value* full = full_small;
+    if (total > 9) {
+      full_heap.resize(total);
+      full = full_heap.data();
+    }
+    size_t filled = 0;
+    if (!m->IsStatic()) full[filled++].ref = self;
+    for (size_t i = 0; i < arg_count; ++i) full[filled++] = args[i];
+    return dexvm::runtime::InvokeMethod(*env->vmstate, m, full, total, result);
+  }
   if (m->jni_native_fn == nullptr && m->guest_native_pc == 0 &&
       env->vm != nullptr) {
     // @CriticalNative 延迟项兜底：类已初始化则此处生效
@@ -632,9 +619,11 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
 #if defined(__ANDROID__)
     __android_log_print(
         ANDROID_LOG_ERROR, "DexVmNative",
-        "Unresolved native method %s.%s%s",
+        "Unresolved native method %s.%s%s (intrinsic=%d flags=0x%x dex=%d)",
         m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
-        m->name.c_str(), MethodSignature(*m).c_str());
+        m->name.c_str(), MethodSignature(*m).c_str(),
+        m->native_fn != nullptr ? 1 : 0, m->access_flags,
+        (m->declaring != nullptr && m->declaring->dex_file != nullptr) ? 1 : 0);
 #endif
     if (env->vmstate != nullptr) {
       env->vmstate->ThrowNew("Ljava/lang/UnsatisfiedLinkError;",
@@ -873,7 +862,8 @@ bool NativeManager::LoadGuestNativeLibrary(
   if (error_msg == nullptr) error_msg = &local_error;
   error_msg->clear();
   if (IsPlatformLibraryName(path)) {
-    if (SharedLibrary* library = Find(path)) {
+    std::lock_guard<std::mutex> lock(library_mutex_);
+    if (SharedLibrary* library = FindLocked(path)) {
       if (library->class_loader != class_loader) {
         *error_msg =
             "guest native library class loader mismatch: " + path;
@@ -895,19 +885,76 @@ bool NativeManager::LoadGuestNativeLibrary(
                                      &library_path, error_msg)) {
     return false;
   }
+  // AOSP JavaVMExt::LoadNativeLibrary 语义：同一 .so 的并发 System.loadLibrary
+  // 只允许一个线程执行加载与 JNI_OnLoad，其余线程等待同一加载结束；不同
+  // 库仍可并行，不能持全局加载锁跨越 JNI_OnLoad（会被 guest 回调反噬）。
+  {
+    std::unique_lock<std::mutex> lock(library_mutex_);
+    for (;;) {
+      auto loading = library_loads_.find(library_path);
+      if (loading != library_loads_.end() && !loading->second.done) {
+        if (loading->second.owner == std::this_thread::get_id()) {
+          // 同线程重入（DT_NEEDED 环 / JNI_OnLoad 内再次 load 同库）。
+          return true;
+        }
+        library_cv_.wait(lock, [&] {
+          auto cur = library_loads_.find(library_path);
+          return cur == library_loads_.end() || cur->second.done;
+        });
+        continue;
+      }
+      if (SharedLibrary* library = FindLocked(library_path)) {
+        if (library->class_loader != class_loader) {
+          *error_msg =
+              "guest native library class loader mismatch: " + library_path;
+          return false;
+        }
+        if (!library->on_load_ok) {
+          *error_msg = library->on_load_error.empty()
+                           ? "nativevm: JNI_OnLoad failed for " + library_path
+                           : library->on_load_error;
+          return false;
+        }
+        return true;
+      }
+      LibraryLoadState state;
+      state.owner = std::this_thread::get_id();
+      library_loads_[library_path] = std::move(state);
+      break;
+    }
+  }
+  auto finish = [&](bool ok) -> bool {
+    {
+      std::lock_guard<std::mutex> lock(library_mutex_);
+      if (ok) {
+        LibraryLoadState& state = library_loads_[library_path];
+        state.owner = std::thread::id();
+        state.done = true;
+        state.ok = true;
+        state.error.clear();
+      } else {
+        // 失败不缓存：释放等待者，后续调用可重新尝试（JNI_OnLoad 失败会在
+        // libraries_ 留失败记录，由上面的 FindLocked 分支返回同一错误）。
+        library_loads_.erase(library_path);
+      }
+    }
+    library_cv_.notify_all();
+    return ok;
+  };
+
   uint8_t elf_header[20] = {};
   {
     std::ifstream header(library_path, std::ios::binary);
     if (!header ||
         !header.read(reinterpret_cast<char*>(elf_header), sizeof(elf_header))) {
       *error_msg = "nativevm: cannot read ELF header " + library_path;
-      return false;
+      return finish(false);
     }
   }
   if (std::memcmp(elf_header, "\x7f" "ELF", 4) != 0 ||
       elf_header[4] != 2 || elf_header[5] != 1) {
     *error_msg = "nativevm: invalid ELF64 header " + library_path;
-    return false;
+    return finish(false);
   }
   const uint16_t machine =
       static_cast<uint16_t>(elf_header[18] | (elf_header[19] << 8));
@@ -916,35 +963,26 @@ bool NativeManager::LoadGuestNativeLibrary(
   if (machine == kMachineX86_64) {
 #if defined(__x86_64__)
 #if DEXVM_ALLOW_HOST_ABI_GUEST
-    // Opt-in host-ABI compatibility backend: executes outside Guest Native
-    // isolation while JNI_OnLoad/RegisterNatives still use VM-owned tables.
-    return LoadNativeLibrary(env, library_path, class_loader, nullptr,
-                             error_msg);
+    bool ok = LoadNativeLibrary(env, library_path, class_loader, nullptr,
+                                error_msg);
+    return finish(ok);
 #else
     *error_msg =
         "nativevm: x86_64 Guest ELF rejected: host-ABI compatibility backend "
         "is disabled (DEXVM_ALLOW_HOST_ABI_GUEST=OFF): " +
         library_path;
-    return false;
+    return finish(false);
 #endif
 #else
     *error_msg = "nativevm: x86_64 ELF requires an x86_64 Android build: " +
                  library_path;
-    return false;
+    return finish(false);
 #endif
   }
   if (machine != kMachineAarch64) {
     *error_msg = "nativevm: unsupported ELF machine " +
                  std::to_string(machine) + ": " + library_path;
-    return false;
-  }
-  if (SharedLibrary* library = Find(library_path)) {
-    if (library->class_loader != class_loader) {
-      *error_msg =
-          "guest native library class loader mismatch: " + library_path;
-      return false;
-    }
-    return library->on_load_ok;
+    return finish(false);
   }
   if (native_runtime_ == nullptr) {
     nativevm::SetGuestExecutionCancellationCheck(
@@ -960,30 +998,30 @@ bool NativeManager::LoadGuestNativeLibrary(
     if (!guest_runtime_->Initialize(error_msg)) {
       guest_runtime_.reset();
       native_runtime_.reset();
-      return false;
+      return finish(false);
     }
   }
 
   std::ifstream input(library_path, std::ios::binary | std::ios::ate);
   if (!input) {
     *error_msg = "nativevm: cannot read " + library_path;
-    return false;
+    return finish(false);
   }
   const std::streamoff file_size = input.tellg();
   if (file_size < 0) {
     *error_msg = "nativevm: cannot size " + library_path;
-    return false;
+    return finish(false);
   }
   std::vector<uint8_t> image(static_cast<size_t>(file_size));
   input.seekg(0, std::ios::beg);
   if (!image.empty() &&
       !input.read(reinterpret_cast<char*>(image.data()), file_size)) {
     *error_msg = "nativevm: cannot read " + library_path;
-    return false;
+    return finish(false);
   }
   std::vector<std::string> dependencies;
   if (!nativevm::ElfImage::ReadDependencies(image, &dependencies, error_msg)) {
-    return false;
+    return finish(false);
   }
   const size_t slash = library_path.find_last_of('/');
   const std::string directory =
@@ -997,7 +1035,7 @@ bool NativeManager::LoadGuestNativeLibrary(
   for (const std::string& dependency : dependencies) {
     if (dependency.empty() || dependency.find('/') != std::string::npos) {
       *error_msg = "nativevm: unsupported DT_NEEDED path " + dependency;
-      return false;
+      return finish(false);
     }
     if (IsPlatformLibraryName(dependency)) {
       continue;
@@ -1009,13 +1047,13 @@ bool NativeManager::LoadGuestNativeLibrary(
       *error_msg = "nativevm: DT_NEEDED not found: " + dependency +
                    " (required by " + library_path + "): " +
                    resolution_error;
-      return false;
+      return finish(false);
     }
     if (Find(candidate) == nullptr &&
         !LoadGuestNativeLibrary(env, candidate, class_loader, error_msg)) {
       *error_msg = "nativevm: failed DT_NEEDED " + dependency + ": " +
                    *error_msg;
-      return false;
+      return finish(false);
     }
   }
   std::string guest_virtual_path = library_path;
@@ -1032,8 +1070,10 @@ bool NativeManager::LoadGuestNativeLibrary(
       guest_runtime_->Load(image, guest_virtual_path);
   const auto load_finished = std::chrono::steady_clock::now();
   if (!loaded.ok) {
-    *error_msg = loaded.error;
-    return false;
+    *error_msg = loaded.error.empty() ? "nativevm: Guest ELF load failed: " +
+                                           guest_virtual_path
+                                     : loaded.error;
+    return finish(false);
   }
 
   auto entry = std::make_unique<SharedLibrary>();
@@ -1043,13 +1083,18 @@ bool NativeManager::LoadGuestNativeLibrary(
   entry->guest_native = true;
   entry->guest_module_base = loaded.module_base;
   entry->guest_module_generation = loaded.module_generation;
-  SharedLibrary* library = entry.get();
-  libraries_.push_back(std::move(entry));
+  SharedLibrary* library = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(library_mutex_);
+    library = entry.get();
+    libraries_.push_back(std::move(entry));
+  }
 
   VObject* old_override = env->class_loader;
   env->class_loader = class_loader;
   const auto onload_started = std::chrono::steady_clock::now();
-  nativevm::NativeCallResult on_load = guest_runtime_->CallJniOnLoad();
+  nativevm::NativeCallResult on_load =
+      guest_runtime_->CallJniOnLoadForModule(loaded.module_generation);
   const auto onload_finished = std::chrono::steady_clock::now();
   env->class_loader = old_override;
 #if defined(__ANDROID__)
@@ -1060,8 +1105,6 @@ bool NativeManager::LoadGuestNativeLibrary(
         duration_cast<milliseconds>(load_finished - load_started).count();
     const auto onload_ms =
         duration_cast<milliseconds>(onload_finished - onload_started).count();
-    const auto total_ms =
-        duration_cast<milliseconds>(onload_finished - load_started).count();
     __android_log_print(ANDROID_LOG_INFO, "DexVmLoad",
                         "%s load_map=%lldms jni_onload=%lldms steps=%llu ok=%d",
                         guest_virtual_path.c_str(),
@@ -1069,14 +1112,14 @@ bool NativeManager::LoadGuestNativeLibrary(
                         static_cast<long long>(onload_ms),
                         static_cast<unsigned long long>(on_load.steps),
                         on_load.ok ? 1 : 0);
-    (void)total_ms;
   }
 #endif
   if (!on_load.ok) {
     *error_msg = "nativevm JNI_OnLoad failed: " + on_load.error;
     library->on_load_called = true;
     library->on_load_ok = false;
-    return false;
+    library->on_load_error = *error_msg;
+    return finish(false);
   }
   const jint version = static_cast<jint>(on_load.value);
   if (version != 0 && !IsSupportedJniVersion(version)) {
@@ -1085,12 +1128,13 @@ bool NativeManager::LoadGuestNativeLibrary(
     library->on_load_called = true;
     library->on_load_version = version;
     library->on_load_ok = false;
-    return false;
+    library->on_load_error = *error_msg;
+    return finish(false);
   }
   library->on_load_called = true;
   library->on_load_version = version;
   library->on_load_ok = true;
-  return true;
+  return finish(true);
 }
 
 bool NativeManager::ResolveGuestNative(VMethod* method) {
@@ -1108,14 +1152,6 @@ bool NativeManager::InvokeGuestNative(
     if (error != nullptr) *error = "nativevm: guest backend unavailable";
     return false;
   }
-  const std::string prev_native_desc_secneo = g_cur_guest_native_desc;
-  struct CurNativeGuard {
-    std::string prev;
-    ~CurNativeGuard() { g_cur_guest_native_desc = std::move(prev); }
-  } cur_native_guard{g_cur_guest_native_desc};
-  g_cur_guest_native_desc = std::string(method->declaring != nullptr
-                                            ? method->declaring->descriptor
-                                            : "?") + "." + method->name;
   // 高频 native 调用避免每次堆分配参数数组：绝大多数 JNI 方法 <= 14 个参数，
   // 栈上缓冲；只有超长签名才回落 vector。
   // @CriticalNative 等价 ABI：guest 函数符号不接收 JNIEnv*/jclass，也没有
@@ -1203,51 +1239,29 @@ bool NativeManager::InvokeGuestNative(
                         alen, handler_id, arg0cls.c_str(), arg1cls.c_str());
   }
 #endif
-  const bool secneo_hd =
-      method->declaring != nullptr &&
-      method->declaring->descriptor == "Lcom/secneo/apkwrapper/H;" &&
-      method->name == "d";
-  std::string secneo_in;
-  if (secneo_hd && arg_count > 0 && args != nullptr) {
-    secneo_in = VStrForDiag(args[0].ref, 100);
-  }
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args, abi_count);
-  if (secneo_hd) {
-    std::string out = "H.d(" + secneo_in + ") caller=" + prev_native_desc_secneo + " ok=" + (guest.ok ? "1" : "0");
-    if (!guest.ok) {
-      out += " err=" + guest.error.substr(0, 80);
-    } else {
-      jobject rh = reinterpret_cast<jobject>(static_cast<uintptr_t>(guest.value));
-      ObjHeader* ro = DecodeJObject(env, rh);
-      out += " raw_ret=" + std::to_string(static_cast<unsigned long long>(guest.value));
-      out += " ret=" + VStrForDiag(ro, 160) + " cls=" + ObjDescForDiag(ro);
-      if (env->vmstate != nullptr && env->vmstate->pending_exception != nullptr &&
-          env->vmstate->pending_exception->klass != nullptr) {
-        out += " pending=" + env->vmstate->pending_exception->klass->descriptor;
-      }
-    }
-    g_secneo_ring[g_secneo_ring_i++ % 32] = out;
-    if (prev_native_desc_secneo.find("bangcle/andjni/JniLib;") != std::string::npos) {
-      static std::atomic<int> live_cnt{0};
-      if (live_cnt.fetch_add(1) < 300) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSecneoLive", "%s", out.c_str());
-      }
-    }
-  }
   NativeDiagEnd(diag_entered);
 #if defined(__ANDROID__)
   auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - call_started)
                         .count();
   if (elapsed_ms >= 100 || !guest.ok) {
+    const std::string fault_module =
+        guest.ok || guest_runtime_ == nullptr ||
+                guest_runtime_->runtime() == nullptr
+            ? std::string()
+            : guest_runtime_->runtime()->FindModulePathAt(guest.last_pc);
     __android_log_print(
-        ANDROID_LOG_INFO, "DexVmNative", "%s.%s -> %s ms=%lld steps=%llu pc=%llx %s",
+        ANDROID_LOG_INFO, "DexVmNative",
+        "%s.%s -> %s ms=%lld steps=%llu pc=%llx %s%s%s",
         method->declaring != nullptr ? method->declaring->descriptor.c_str() : "?",
         method->name.c_str(), guest.ok ? "ok" : "FAIL",
         static_cast<long long>(elapsed_ms),
         static_cast<unsigned long long>(guest.steps),
-        static_cast<unsigned long long>(guest.last_pc), guest.error.c_str());
+        static_cast<unsigned long long>(guest.last_pc), guest.error.c_str(),
+        fault_module.empty() ? "" : " module=",
+        fault_module.c_str());
   }
 #endif
   if (!guest.ok) {
@@ -1299,11 +1313,16 @@ bool NativeManager::InvokeGuestNative(
 //（java_vm_ext.cc:952-1170；docs 16.2/16.8）
 // =====================================================================
 
-SharedLibrary* NativeManager::Find(const std::string& path) {
+SharedLibrary* NativeManager::FindLocked(const std::string& path) {
   for (auto& lib : libraries_) {
     if (lib->path == path) return lib.get();
   }
   return nullptr;
+}
+
+SharedLibrary* NativeManager::Find(const std::string& path) {
+  std::lock_guard<std::mutex> lock(library_mutex_);
+  return FindLocked(path);
 }
 
 bool NativeManager::LoadNativeLibrary(JNIEnvExt* env, const std::string& path,
@@ -1349,8 +1368,12 @@ bool NativeManager::LoadNativeLibrary(JNIEnvExt* env, const std::string& path,
   entry->handle = handle;
   entry->class_loader = class_loader;  // weak 语义（M2：显式卸载）
   entry->class_loader_allocator = allocator;
-  libraries_.push_back(std::move(entry));
-  SharedLibrary* library = libraries_.back().get();
+  SharedLibrary* library = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(library_mutex_);
+    library = entry.get();
+    libraries_.push_back(std::move(entry));
+  }
 
   // JNI_OnLoad（java_vm_ext.cc:1124-1170）
   void* sym = ::dlsym(handle, "JNI_OnLoad");

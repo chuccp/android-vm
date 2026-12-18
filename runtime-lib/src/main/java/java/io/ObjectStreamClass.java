@@ -135,7 +135,9 @@ public class ObjectStreamClass implements Serializable {
 
     private boolean initialized;
 
-    private static native void initNative();
+    private static void initNative() {
+        // Android/libcore native serialization metadata initialization has no guest state.
+    }
     static {
         initNative();
     }

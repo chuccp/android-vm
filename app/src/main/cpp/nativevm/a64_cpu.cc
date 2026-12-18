@@ -676,6 +676,55 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
   std::array<uint32_t, 256> recent_instructions;
   size_t recent_count = 0;
   auto make_failure = [&](std::string error, bool* handled) {
+#if defined(__ANDROID__)
+    if (fault_kind_ != A64FaultKind::kNone) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag",
+                          "kind=%d err=%s pc=0x%llx sp=0x%llx stack_top=0x%llx x2=0x%llx x10=0x%llx x14=0x%llx x30=0x%llx",
+                          static_cast<int>(fault_kind_), error.c_str(),
+                          static_cast<unsigned long long>(result.last_pc),
+                          static_cast<unsigned long long>(context_.sp),
+                          static_cast<unsigned long long>(context_.stack_top),
+                          static_cast<unsigned long long>(context_.x[2]),
+                          static_cast<unsigned long long>(context_.x[10]),
+                          static_cast<unsigned long long>(context_.x[14]),
+                          static_cast<unsigned long long>(context_.x[30]));
+      uint64_t mem_x4 = 0, mem_x5 = 0, mem_x19m18 = 0, mem_x19m110 = 0;
+      address_space_.ReadU64(context_.x[4], &mem_x4);
+      address_space_.ReadU64(context_.x[5], &mem_x5);
+      address_space_.ReadU64(context_.x[19] - 0x18, &mem_x19m18);
+      address_space_.ReadU64(context_.x[19] - 0x110, &mem_x19m110);
+      __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag",
+                          "x0=0x%llx x1=0x%llx x4=0x%llx x5=0x%llx x19=0x%llx x20=0x%llx x21=0x%llx x29=0x%llx m4=0x%llx m5=0x%llx m19m18=0x%llx m19m110=0x%llx",
+                          static_cast<unsigned long long>(context_.x[0]),
+                          static_cast<unsigned long long>(context_.x[1]),
+                          static_cast<unsigned long long>(context_.x[4]),
+                          static_cast<unsigned long long>(context_.x[5]),
+                          static_cast<unsigned long long>(context_.x[19]),
+                          static_cast<unsigned long long>(context_.x[20]),
+                          static_cast<unsigned long long>(context_.x[21]),
+                          static_cast<unsigned long long>(context_.x[29]),
+                          static_cast<unsigned long long>(mem_x4),
+                          static_cast<unsigned long long>(mem_x5),
+                          static_cast<unsigned long long>(mem_x19m18),
+                          static_cast<unsigned long long>(mem_x19m110));
+      __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag", "blocks:%s",
+                          NativeBlockTraceString().c_str());
+      const size_t avail = std::min(recent_count, recent_pcs.size());
+      const size_t first = (recent_count - avail) % recent_pcs.size();
+      const size_t start = avail > 16 ? avail - 16 : 0;
+      std::string trace = "recent:";
+      for (size_t index = start; index < avail; ++index) {
+        const size_t slot = (first + index) % recent_pcs.size();
+        char item[64];
+        std::snprintf(item, sizeof(item), " %llx/%08x",
+                      static_cast<unsigned long long>(recent_pcs[slot]),
+                      recent_instructions[slot]);
+        trace += item;
+      }
+      __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag", "%s",
+                          trace.c_str());
+    }
+#endif
     *handled = fault_kind_ != A64FaultKind::kNone && fault_handler_ &&
                fault_handler_(fault_kind_, *this, &error);
     if (*handled) return result;
@@ -694,7 +743,6 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
                     static_cast<unsigned long long>(recent_pcs[slot]),
                     recent_instructions[slot]);
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmA64Trace", "%s", line);
 #else
       std::fprintf(stderr, "A64TRACE %s\n", line);
 #endif
@@ -714,22 +762,11 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
                          : ReadX(0);
       if (requested_termination_ == A64CallTermination::kExited) {
 #if defined(__ANDROID__)
-        __android_log_print(
-            ANDROID_LOG_INFO, "DexVmA64Trace",
-            "guest exited value=%llu pc=0x%llx sp=0x%llx lr=0x%llx",
-            static_cast<unsigned long long>(result.value),
-            static_cast<unsigned long long>(result.last_pc),
-            static_cast<unsigned long long>(context_.sp),
-            static_cast<unsigned long long>(ReadX(30)));
         if (result.value == 134) {
           const size_t available = std::min(recent_count, recent_pcs.size());
           const size_t first = (recent_count - available) % recent_pcs.size();
           for (size_t index = 0; index < available; ++index) {
             const size_t slot = (first + index) % recent_pcs.size();
-            __android_log_print(
-                ANDROID_LOG_INFO, "DexVmA64Trace", "pc=0x%llx insn=%08x",
-                static_cast<unsigned long long>(recent_pcs[slot]),
-                recent_instructions[slot]);
           }
         }
 #endif
@@ -796,19 +833,10 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
   }
   result.error = "nativevm: instruction step limit exceeded";
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmA64Trace",
-                      "step limit exceeded pc=0x%llx sp=0x%llx lr=0x%llx",
-                      static_cast<unsigned long long>(result.last_pc),
-                      static_cast<unsigned long long>(context_.sp),
-                      static_cast<unsigned long long>(ReadX(30)));
   const size_t available = std::min(recent_count, recent_pcs.size());
   const size_t first = (recent_count - available) % recent_pcs.size();
   for (size_t index = 0; index < available; ++index) {
     const size_t slot = (first + index) % recent_pcs.size();
-    __android_log_print(ANDROID_LOG_INFO, "DexVmA64Trace",
-                        "pc=0x%llx insn=%08x",
-                        static_cast<unsigned long long>(recent_pcs[slot]),
-                        recent_instructions[slot]);
   }
 #endif
   return result;

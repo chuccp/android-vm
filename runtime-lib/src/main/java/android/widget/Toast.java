@@ -48,4 +48,5 @@ public class Toast {
 
     public void cancel() {
     }
+
 }

@@ -37,6 +37,7 @@ constexpr int64_t kDtRelaEnt = 9;
 constexpr int64_t kDtPltRel = 20;
 constexpr int64_t kDtJmpRel = 23;
 constexpr int64_t kDtPltRelSz = 2;
+constexpr int64_t kDtInit = 12;
 constexpr int64_t kDtFini = 13;
 constexpr int64_t kDtInitArray = 25;
 constexpr int64_t kDtFiniArray = 26;
@@ -747,6 +748,7 @@ ElfImage::Load(GuestAddressSpace &address_space,
   uint64_t android_rel_size = 0;
   uint64_t android_rela = 0;
   uint64_t android_rela_size = 0;
+  uint64_t init = 0;
   uint64_t init_array = 0;
   uint64_t init_array_size = 0;
   uint64_t fini_array = 0;
@@ -809,6 +811,9 @@ ElfImage::Load(GuestAddressSpace &address_space,
       break;
     case kDtPltRelSz:
       jmprel_size = entry.value;
+      break;
+    case kDtInit:
+      init = entry.value;
       break;
     case kDtInitArray:
       init_array = entry.value;
@@ -1205,6 +1210,9 @@ ElfImage::Load(GuestAddressSpace &address_space,
     return nullptr;
   }
 
+  if (init != 0) {
+    image->initializers_.push_back(image->load_bias_ + init);
+  }
   if (init_array != 0 && init_array_size != 0) {
     if (init_array_size % 8 != 0) {
       if (error != nullptr)

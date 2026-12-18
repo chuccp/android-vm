@@ -113,4 +113,19 @@ public class AudioManager {
     public int abandonAudioFocus(OnAudioFocusChangeListener listener) {
         return AUDIOFOCUS_REQUEST_GRANTED;
     }
+
+    public abstract static class AudioRecordingCallback {
+        public void onRecordingConfigChanged(java.util.List<android.media.AudioRecordingConfiguration> a0) {
+        }
+    }
+
+    public class AudioPlaybackCallback {
+
+
+        public AudioPlaybackCallback() {
+        }
+
+        public void onPlaybackConfigChanged(java.util.List<android.media.AudioPlaybackConfiguration> a0) {
+        }
+    }
 }

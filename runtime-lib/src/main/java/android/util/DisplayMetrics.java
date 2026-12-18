@@ -4,7 +4,17 @@ package android.util;
  * 显示度量（AOSP android.util.DisplayMetrics 公开字段态；§31.7 C 档 lib POJO）。
  */
 public class DisplayMetrics {
-    public static final int DENSITY_DEFAULT = 160;
+    public static final int DENSITY_LOW = 120;
+    public static final int DENSITY_MEDIUM = 160;
+    public static final int DENSITY_TV = 213;
+    public static final int DENSITY_HIGH = 240;
+    public static final int DENSITY_XHIGH = 320;
+    public static final int DENSITY_XXHIGH = 480;
+    public static final int DENSITY_XXXHIGH = 640;
+    public static final int DENSITY_DEFAULT = DENSITY_MEDIUM;
+    public static final int DENSITY_DEVICE_STABLE = DENSITY_DEFAULT;
+    public static final int DENSITY_DEVICE = DENSITY_DEFAULT;
+
 
     public int widthPixels;
     public int heightPixels;

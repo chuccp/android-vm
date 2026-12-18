@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,12 +32,31 @@ struct VObject : ObjHeader {
   }
 };
 
-// 数组：元素区紧随 length 之后
+// 数组：元素区紧随 length 之后。元素按 JVM/ART 原生宽度紧凑排布
+// （boolean/byte=1、char/short=2、int/float=4、long/double/reference=8），
+// elem_size 存在 length 后的对齐填充中，保持 sizeof(VArray) 不变。
 struct VArray : ObjHeader {
   int32_t length = 0;
+  uint8_t elem_size = 0;  // 0 视为 8（引用数组/未初始化兼容）
   uint8_t* data() { return reinterpret_cast<uint8_t*>(this) + sizeof(VArray); }
   const uint8_t* data() const { return reinterpret_cast<const uint8_t*>(this) + sizeof(VArray); }
+  size_t elem_size_bytes() const { return elem_size != 0 ? elem_size : 8; }
+  uint8_t* element(int32_t index) {
+    return data() + static_cast<size_t>(index) * elem_size_bytes();
+  }
+  const uint8_t* element(int32_t index) const {
+    return data() + static_cast<size_t>(index) * elem_size_bytes();
+  }
+  uint64_t load_raw(int32_t index) const {
+    uint64_t v = 0;
+    std::memcpy(&v, element(index), elem_size_bytes());
+    return v;
+  }
+  void store_raw(int32_t index, uint64_t bits) {
+    std::memcpy(element(index), &bits, elem_size_bytes());
+  }
 };
+static_assert(sizeof(VArray) == sizeof(ObjHeader) + 8, "VArray header layout");
 
 // String：UTF-16 chars 紧随 length 之后
 struct VString : ObjHeader {

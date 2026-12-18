@@ -157,12 +157,9 @@ bool IsNullArg(const Value& v) { return v.ref == nullptr; }
 // dalvik_system_DexFile.cc:251-310：Direct buffer memcpy / byte[] 拷入）
 bool ExtractDexBytes(const Value& v, std::vector<std::vector<uint8_t>>* out, std::string* err) {
   auto load_byte_array = [out](VArray* arr) {
-    std::vector<uint8_t> bytes;
-    bytes.reserve(static_cast<size_t>(arr->length));
-    for (int32_t i = 0; i < arr->length; i++) {
-      uint64_t slot;
-      std::memcpy(&slot, arr->data() + i * 8, sizeof(slot));
-      bytes.push_back(static_cast<uint8_t>(slot & 0xffu));
+    std::vector<uint8_t> bytes(static_cast<size_t>(arr->length));
+    if (arr->length > 0) {
+      std::memcpy(bytes.data(), arr->data(), static_cast<size_t>(arr->length));
     }
     out->push_back(std::move(bytes));
   };
@@ -273,12 +270,10 @@ bool ExtractDexBytes(const Value& v, std::vector<std::vector<uint8_t>>* out, std
           if (err != nullptr) *err = "ByteBuffer window out of range";
           return false;
         }
-        std::vector<uint8_t> bytes;
-        bytes.reserve(static_cast<size_t>(end - begin));
-        for (int32_t i = begin; i < end; i++) {
-          uint64_t eslot;
-          std::memcpy(&eslot, arr->data() + i * 8, sizeof(eslot));
-          bytes.push_back(static_cast<uint8_t>(eslot & 0xffu));
+        std::vector<uint8_t> bytes(static_cast<size_t>(end - begin));
+        if (end > begin) {
+          std::memcpy(bytes.data(), arr->data() + begin,
+                      static_cast<size_t>(end - begin));
         }
         out->push_back(std::move(bytes));
         return true;
@@ -1356,6 +1351,9 @@ void RegisterBuiltins(ClassLinker* linker) {
   VClass* string = MakeClass(linker, &all, "Ljava/lang/String;", object,
                              static_cast<uint32_t>(sizeof(VString) - sizeof(ObjHeader)),
                              kAccPublic | kAccFinal);
+  // java.lang.String$CaseInsensitiveComparator（CASE_INSENSITIVE_ORDER 单例）
+  VClass* ci_cmp = MakeClass(linker, &all, "Ljava/lang/String$CaseInsensitiveComparator;",
+                             object, 0, kAccPublic);
   // java.lang.Throwable（detailMessage@0 + cause@8 实例字段；异常壳 <init> 变体
   // = VM 抛出面/构造面最小集：()/(String)/(Throwable)/(String,Throwable)）
   VClass* throwable =
@@ -1456,8 +1454,29 @@ void RegisterBuiltins(ClassLinker* linker) {
     u16.offset = 2;
     u16.is_static = true;
     string->static_fields.push_back(std::move(u16));
-    string->static_storage.assign(3, ZeroValue());
+    VField cico;
+    cico.declaring = string;
+    cico.name = "CASE_INSENSITIVE_ORDER";
+    cico.type_descriptor = "Ljava/util/Comparator;";
+    cico.access_flags = kAccPublic | kAccStatic | kAccFinal;
+    cico.offset = 3;
+    cico.is_static = true;
+    string->static_fields.push_back(std::move(cico));
+    string->static_storage.assign(4, ZeroValue());
     string->static_storage[2].i = 1;  // UTF16 = 1
+    if (ci_cmp != nullptr) {
+      AddMethodSkeleton(ci_cmp, "<init>", {}, "V", kAccPublic | kAccConstructor);
+      AddIntrinsicMethod(ci_cmp, "compare", {"Ljava/lang/Object;", "Ljava/lang/Object;"}, "I",
+                         kAccPublic, CaseInsensitiveCompare);
+      AddIntrinsicMethod(ci_cmp, "compare", {"Ljava/lang/String;", "Ljava/lang/String;"}, "I",
+                         kAccPublic, CaseInsensitiveCompare);
+      linker->AddPendingBuiltinInterface("Ljava/lang/String$CaseInsensitiveComparator;",
+                                         "Ljava/util/Comparator;");
+      linker->AddPendingBuiltinInterface("Ljava/lang/String$CaseInsensitiveComparator;",
+                                         "Ljava/io/Serializable;");
+      VObject* ci = linker->AllocObject(ci_cmp);
+      if (ci != nullptr) string->static_storage[3].ref = ci;
+    }
     // java.base 内部界限面（lib StringUTF16/StringLatin1 编译期引用；语义照抄
     // vendored java/lang/String.java——见 StrCheck* 节）
     const uint32_t stat_pub = kAccPublic | kAccStatic;
@@ -1735,7 +1754,7 @@ void RegisterBuiltins(ClassLinker* linker) {
                          "Ljava/lang/String;", stat, StrFormat);
       AddIntrinsicMethod(string, "format",
                          {"Ljava/util/Locale;", "Ljava/lang/String;", "[Ljava/lang/Object;"},
-                         "Ljava/lang/String;", stat, StrFormat);
+                         "Ljava/lang/String;", stat, StrFormatLocale);
       AddIntrinsicMethod(string, "intern", {}, "Ljava/lang/String;", pub_final, StrIntern);
     }
 
@@ -2304,6 +2323,8 @@ void RegisterBuiltins(ClassLinker* linker) {
                          ClsIsInstance);
       AddIntrinsicMethod(class_class, "cast", {"Ljava/lang/Object;"}, "Ljava/lang/Object;", pub,
                          ClsCast);
+      AddIntrinsicMethod(class_class, "asSubclass", {"Ljava/lang/Class;"}, "Ljava/lang/Class;",
+                         pub, ClsAsSubclass);
       AddIntrinsicMethod(class_class, "isInterface", {}, "Z", pub, ClsIsInterface);
       AddIntrinsicMethod(class_class, "isEnum", {}, "Z", pub, ClsIsEnum);
       AddIntrinsicMethod(class_class, "isRecord", {}, "Z", pub, ClsIsRecord);
@@ -2429,6 +2450,10 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(sys, "load", {"Ljava/lang/String;"}, "V", stat, SysLoad);
       AddIntrinsicMethod(sys, "loadLibrary", {"Ljava/lang/String;"}, "V", stat, SysLoadLibrary);
       AddIntrinsicMethod(sys, "gc", {}, "V", stat, SysGc);
+      // AOSP System.setIn/setOut/setErr：重定向内建静态槽（第三方库接管 stdout/stderr）。
+      AddIntrinsicMethod(sys, "setIn", {"Ljava/io/InputStream;"}, "V", stat, SysSetIn);
+      AddIntrinsicMethod(sys, "setOut", {"Ljava/io/PrintStream;"}, "V", stat, SysSetOut);
+      AddIntrinsicMethod(sys, "setErr", {"Ljava/io/PrintStream;"}, "V", stat, SysSetErr);
     }
 
     // -- java.io.PrintStream 最小面（System.out/err）--
@@ -2442,6 +2467,12 @@ void RegisterBuiltins(ClassLinker* linker) {
       sink.offset = 0;
       sink.is_static = false;
       ps->instance_fields.push_back(std::move(sink));
+      AddIntrinsicMethod(ps, "<init>", {"Ljava/io/OutputStream;"}, "V", pub,
+                         PSInitNoOp);
+      AddIntrinsicMethod(ps, "<init>", {"Ljava/io/OutputStream;", "Z"}, "V", pub,
+                         PSInitNoOp);
+      AddIntrinsicMethod(ps, "<init>", {"Ljava/io/OutputStream;", "Z",
+                                        "Ljava/lang/String;"}, "V", pub, PSInitNoOp);
       AddIntrinsicMethod(ps, "println", {}, "V", pub, PSPrintlnNone);
       AddIntrinsicMethod(ps, "println", {"Ljava/lang/String;"}, "V", pub, PSPrintlnStr);
       AddIntrinsicMethod(ps, "println", {"Ljava/lang/Object;"}, "V", pub, PSPrintlnStr);

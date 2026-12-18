@@ -59,8 +59,9 @@ void VisitGuestStringSymbols(const GuestStringSymbolVisitor& visitor) {
       "strnlen",     "strlcpy",     "strlcat",    "strsep",
       "strtok_r",    "memmem",      "stpncpy",
       "__strcat_chk", "strncat",     "__strncat_chk",
+      "__strlcpy_chk",
       "strchr",       "strchrnul",   "strrchr",
-      "__strchr_chk", "__strlen_chk",
+      "__strchr_chk", "__strlen_chk", "__strrchr_chk",
       "strstr",      "strcasecmp",  "strncasecmp", "strspn",
       "strcspn",     "strpbrk",     "memccpy",    "mempcpy",
       "memrchr",     "bzero",       "bcopy",      "bcmp",
@@ -133,6 +134,11 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
   if (name == "strncpy") {
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t count = cpu.ReadX(2);
+    // C 语义：n == 0 时不访问 dst/src（dst 可为任意值），直接返回 dst。
+    if (count == 0) {
+      cpu.SetReturnValue(destination);
+      return true;
+    }
     if (count > kStringLimit ||
         !address_space.IsWritable(destination, count)) {
       if (error != nullptr) *error = "nativevm: strncpy output fault";
@@ -179,12 +185,16 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
     cpu.SetReturnValue(cpu.ReadX(0));
     return true;
   }
-  if (name == "strchr" || name == "strchrnul" || name == "strrchr") {
+  if (name == "strchr" || name == "strchrnul" || name == "strrchr" || name == "__strrchr_chk") {
     std::string value;
     if (!ReadString(address_space, cpu.ReadX(0), &value, error)) return false;
     const char needle = static_cast<char>(cpu.ReadX(1));
     size_t found = std::string::npos;
-    if (name == "strrchr") {
+    if (name == "strrchr" || name == "__strrchr_chk") {
+      if (name == "__strrchr_chk" && cpu.ReadX(2) > 0) {
+        const uint64_t limit = std::min<uint64_t>(cpu.ReadX(2), kStringLimit);
+        if (value.size() > limit) value.resize(static_cast<size_t>(limit));
+      }
       found = value.rfind(needle);
     } else {
       found = value.find(needle);
@@ -230,7 +240,7 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
     cpu.SetReturnValue(length);
     return true;
   }
-  if (name == "strlcpy") {
+  if (name == "strlcpy" || name == "__strlcpy_chk") {
     std::string source;
     if (!ReadString(address_space, cpu.ReadX(1), &source, error)) return false;
     const uint64_t destination = cpu.ReadX(0);
@@ -286,6 +296,10 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t source = cpu.ReadX(1);
     const uint64_t count = cpu.ReadX(2);
+    if (count == 0) {
+      cpu.SetReturnValue(destination);
+      return true;
+    }
     if (count > kStringLimit || !address_space.IsWritable(destination, count)) {
       if (error != nullptr) *error = "nativevm: stpncpy output fault";
       return false;

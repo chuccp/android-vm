@@ -42,6 +42,7 @@
 #include <poll.h>
 #include <arpa/inet.h>
 
+#include <android/log.h>
 #include "core/exception.h"
 
 #include "core/class_linker.h"
@@ -130,6 +131,11 @@ Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bo
   std::string desc = classpath::DotToDescriptor(name);
   classpath::LoaderRegistry& reg = state.linker->loaders();
   classpath::LoaderState* st = reg.Lookup(self);
+#if defined(__ANDROID__)
+  if (name.find("SugarHolder$a") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmClDiag", "CLLoadClass self=%p st=%p dexes=%zu parent=%p", static_cast<void*>(self), static_cast<void*>(st), st ? st->dex_files.size() : 0, st ? static_cast<void*>(st->parent) : nullptr);
+  }
+#endif
   classpath::LoaderState* parent =
       st != nullptr ? (st->parent != nullptr ? st->parent : reg.boot()) : reg.boot();
 
@@ -501,22 +507,50 @@ void SetURLIntField(VObject* u, const char* name, int32_t v) {
   }
 }
 
-// URL 实例 → spec 还原（protocol+":"+file[+#ref]；与 URLToExternalForm 一致）
+std::string GetURLStrField(VObject* u, const char* name) {
+  if (u == nullptr || u->klass == nullptr) return "";
+  if (VField* f = FindFieldInChain(u->klass, name, "Ljava/lang/String;")) {
+    ObjHeader* v = nullptr;
+    std::memcpy(&v, u->field_data() + f->offset, sizeof(v));
+    if (v == nullptr) return "";
+    return static_cast<VString*>(v)->ToModifiedUtf8();
+  }
+  return "";
+}
+
+// URL 实例 → spec 还原：
+// - MakeURL 构造（ClassLoader.getResource）：protocol + ":" + file[+#ref]，
+//   authority/path/query 为空；
+// - 常规 URL 构造（URL(URL,String,Handler) → URLStreamHandler.parseURL）：
+//   protocol + ":" + "//" + authority + path + "?query" + "#ref"。
+// OkHttp HttpUrl.get(URL) 取 URL.toString()（即本函数）再解析 host/authority，
+// 必须还原 authority，不能只拼 file（path）——否则 host 会变成首段 path。
 std::string URLSpecFromFields(VObject* u) {
-  auto get_str = [&](const char* name) -> std::string {
-    if (u == nullptr || u->klass == nullptr) return "";
-    if (VField* f = FindFieldInChain(u->klass, name, "Ljava/lang/String;")) {
-      ObjHeader* v = nullptr;
-      std::memcpy(&v, u->field_data() + f->offset, sizeof(v));
-      if (v == nullptr) return "";
-      return static_cast<VString*>(v)->ToModifiedUtf8();
+  std::string protocol = GetURLStrField(u, "protocol");
+  std::string authority = GetURLStrField(u, "authority");
+  std::string path = GetURLStrField(u, "path");
+  std::string query = GetURLStrField(u, "query");
+  std::string file = GetURLStrField(u, "file");
+  std::string spec = protocol;
+  if (!spec.empty() || file.empty()) spec += ":";
+  if (!authority.empty()) {
+    spec += "//";
+    spec += authority;
+    spec += path;
+    if (!query.empty()) {
+      spec += "?";
+      spec += query;
     }
-    return "";
-  };
-  std::string spec = get_str("protocol");
-  if (!spec.empty() || get_str("file").empty()) spec += ":";
-  spec += get_str("file");
-  std::string ref = get_str("ref");
+  } else if (!path.empty() || !query.empty()) {
+    spec += path;
+    if (!query.empty()) {
+      spec += "?";
+      spec += query;
+    }
+  } else {
+    spec += file;
+  }
+  std::string ref = GetURLStrField(u, "ref");
   if (!ref.empty()) {
     spec += "#";
     spec += ref;

@@ -89,11 +89,15 @@ public class Application extends ContextWrapper {
 
     public void registerActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
         if (callback == null) throw new NullPointerException("callback == null");
-        mActivityLifecycleCallbacks.add(callback);
+        synchronized (mActivityLifecycleCallbacks) {
+            mActivityLifecycleCallbacks.add(callback);
+        }
     }
 
     public void unregisterActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
-        removeByIdentity(mActivityLifecycleCallbacks, callback);
+        synchronized (mActivityLifecycleCallbacks) {
+            removeByIdentity(mActivityLifecycleCallbacks, callback);
+        }
     }
 
     public void registerComponentCallbacks(ComponentCallbacks callbacks) {
@@ -114,6 +118,162 @@ public class Application extends ContextWrapper {
         }
     }
 
+    // AOSP Application.dispatchActivity*：Activity 生命周期真值源，逐个回调已注册的
+    // ActivityLifecycleCallbacks。先复制数组再遍历，避免回调中增删注册表导致 CME。
+    private ActivityLifecycleCallbacks[] collectActivityLifecycleCallbacks() {
+        synchronized (mActivityLifecycleCallbacks) {
+            if (mActivityLifecycleCallbacks.size() == 0) return null;
+            return mActivityLifecycleCallbacks.toArray(new ActivityLifecycleCallbacks[0]);
+        }
+    }
+
+    public void dispatchActivityPreCreated(Activity activity, android.os.Bundle savedInstanceState) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPreCreated(activity, savedInstanceState);
+        }
+    }
+
+    public void dispatchActivityCreated(Activity activity, android.os.Bundle savedInstanceState) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityCreated(activity, savedInstanceState);
+        }
+    }
+
+    public void dispatchActivityPostCreated(Activity activity, android.os.Bundle savedInstanceState) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPostCreated(activity, savedInstanceState);
+        }
+    }
+
+    public void dispatchActivityPreStarted(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPreStarted(activity);
+        }
+    }
+
+    public void dispatchActivityStarted(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityStarted(activity);
+        }
+    }
+
+    public void dispatchActivityPostStarted(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPostStarted(activity);
+        }
+    }
+
+    public void dispatchActivityPreResumed(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPreResumed(activity);
+        }
+    }
+
+    public void dispatchActivityResumed(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityResumed(activity);
+        }
+    }
+
+    public void dispatchActivityPostResumed(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPostResumed(activity);
+        }
+    }
+
+    public void dispatchActivityPrePaused(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPrePaused(activity);
+        }
+    }
+
+    public void dispatchActivityPaused(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPaused(activity);
+        }
+    }
+
+    public void dispatchActivityPostPaused(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPostPaused(activity);
+        }
+    }
+
+    public void dispatchActivityPreStopped(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPreStopped(activity);
+        }
+    }
+
+    public void dispatchActivityStopped(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityStopped(activity);
+        }
+    }
+
+    public void dispatchActivityPostStopped(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPostStopped(activity);
+        }
+    }
+
+    public void dispatchActivityPreSaveInstanceState(Activity activity, android.os.Bundle outState) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPreSaveInstanceState(activity, outState);
+        }
+    }
+
+    public void dispatchActivitySaveInstanceState(Activity activity, android.os.Bundle outState) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivitySaveInstanceState(activity, outState);
+        }
+    }
+
+    public void dispatchActivityPostSaveInstanceState(Activity activity, android.os.Bundle outState) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPostSaveInstanceState(activity, outState);
+        }
+    }
+
+    public void dispatchActivityPreDestroyed(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPreDestroyed(activity);
+        }
+    }
+
+    public void dispatchActivityDestroyed(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityDestroyed(activity);
+        }
+    }
+
+    public void dispatchActivityPostDestroyed(Activity activity) {
+        ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        if (callbacks != null) {
+            for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPostDestroyed(activity);
+        }
+    }
+
     public void onConfigurationChanged(Configuration configuration) {
     }
 
@@ -121,5 +281,12 @@ public class Application extends ContextWrapper {
     }
 
     public void onTrimMemory(int level) {
+    }
+
+    public interface OnProvideAssistDataListener {
+
+
+        default void onProvideAssistData(android.app.Activity a0, android.os.Bundle a1) {
+        }
     }
 }

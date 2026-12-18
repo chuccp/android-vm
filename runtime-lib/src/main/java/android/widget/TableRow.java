@@ -25,4 +25,41 @@ public class TableRow extends LinearLayout {
     public TableRow(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
     }
+
+    public class LayoutParams extends android.widget.LinearLayout.LayoutParams {
+
+        public int column = 0;
+        public int span = 0;
+
+        LayoutParams(android.content.Context a0, android.util.AttributeSet a1) {
+            super((android.view.ViewGroup.LayoutParams) null);
+        }
+
+        LayoutParams(int a0, int a1) {
+            super((android.view.ViewGroup.LayoutParams) null);
+        }
+
+        LayoutParams(int a0, int a1, float a2) {
+            super((android.view.ViewGroup.LayoutParams) null);
+        }
+
+        LayoutParams() {
+            super((android.view.ViewGroup.LayoutParams) null);
+        }
+
+        LayoutParams(int a0) {
+            super((android.view.ViewGroup.LayoutParams) null);
+        }
+
+        LayoutParams(android.view.ViewGroup.LayoutParams a0) {
+            super(a0);
+        }
+
+        LayoutParams(android.view.ViewGroup.MarginLayoutParams a0) {
+            super((android.view.ViewGroup.LayoutParams) null);
+        }
+
+        public void setBaseAttributes(android.content.res.TypedArray a0, int a1, int a2) {
+        }
+    }
 }

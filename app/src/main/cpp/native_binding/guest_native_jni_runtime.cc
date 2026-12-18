@@ -475,11 +475,15 @@ bool GuestNativeJniRuntime::DispatchPlatformSymbol(
         runtime_->AllocateGuestMemory(allocation_size, 16, error);
     if (guest_pixels == 0) return finish(kAllocationFailed);
     std::vector<uint32_t> packed_pixels(pixel_count);
-    for (size_t index = 0; index < pixel_count; ++index) {
-      uint64_t slot = 0;
-      std::memcpy(&slot, buffer->data() + index * sizeof(uint64_t),
-                  sizeof(slot));
-      packed_pixels[index] = static_cast<uint32_t>(slot);
+    if (bytes != 0) {
+      std::memcpy(packed_pixels.data(), buffer->data(), bytes);
+      // Java int[] 内存为 little-endian ARGB（字节序 B,G,R,A）；NDK
+      // ANDROID_BITMAP_FORMAT_RGBA_8888 的字节序为 R,G,B,A。
+      for (uint32_t& pixel : packed_pixels) {
+        pixel = (pixel & 0xFF00FF00u) |
+                ((pixel & 0x00FF0000u) >> 16) |
+                ((pixel & 0x000000FFu) << 16);
+      }
     }
     if ((bytes != 0 && !runtime_->address_space().Write(
                            guest_pixels, packed_pixels.data(), bytes)) ||
@@ -498,10 +502,14 @@ bool GuestNativeJniRuntime::DispatchPlatformSymbol(
                                       packed_pixels.data(), bytes)) {
     return finish(kBadParameter);
   }
-  for (size_t index = 0; index < pixel_count; ++index) {
-    const uint64_t slot = packed_pixels[index];
-    std::memcpy(lock->second.buffer->data() + index * sizeof(uint64_t), &slot,
-                sizeof(slot));
+  if (bytes != 0) {
+    for (size_t i = 0; i < pixel_count; ++i) {
+      uint32_t pixel = packed_pixels[i];
+      pixel = (pixel & 0xFF00FF00u) |
+              ((pixel & 0x00FF0000u) >> 16) |
+              ((pixel & 0x000000FFu) << 16);
+      lock->second.buffer->store_raw(static_cast<int32_t>(i), pixel);
+    }
   }
   runtime_->ReleaseGuestMemory(lock->second.guest_pixels);
   bitmap_locks_.erase(lock);
@@ -606,8 +614,8 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
       return true;
     case offsetof(JNINativeInterface, FindClass): {
       const char* name = reinterpret_cast<const char*>(cpu.ReadX(1));
-      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
-          Env()->functions->FindClass(host_env, name)));
+      jclass found = Env()->functions->FindClass(host_env, name);
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(found));
       return true;
     }
     case offsetof(JNINativeInterface, FromReflectedMethod):
@@ -1600,35 +1608,12 @@ bool GuestNativeJniRuntime::DispatchMethodCall(size_t offset,
         return false;
       }
     }
-    const bool log_gj =
-        NativeCurrentGuestMethod().find("bangcle/andjni/JniLib;.cL") != std::string::npos;
-    if (log_gj) {
-      static std::atomic<int> gj_cnt{0};
-      if (gj_cnt.fetch_add(1) < 500) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "DexVmGuestJni",
-            "call style=%d %s.%s obj=0x%llx x3=0x%llx argc=%zu ret=%c",
-            static_cast<int>(slot.style),
-            method->declaring ? method->declaring->descriptor.c_str() : "?",
-            method->name.c_str(),
-            (unsigned long long)(slot.style == CallStyle::kStatic ? 0 : cpu.ReadX(1)),
-            (unsigned long long)cpu.ReadX(3), arguments.size(), slot.return_type);
-      }
-    }
     const bool gok = InvokeMethod(
         slot.style, slot.return_type,
         slot.style == CallStyle::kStatic ? 0 : cpu.ReadX(1),
         slot.style == CallStyle::kStatic ? cpu.ReadX(1)
                                           : cpu.ReadX(2),
         method, arguments, cpu);
-    if (log_gj) {
-      static std::atomic<int> gj_cnt2{0};
-      if (gj_cnt2.fetch_add(1) < 500) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmGuestJni",
-                            "ret ok=%d x0=0x%llx", gok ? 1 : 0,
-                            (unsigned long long)cpu.ReadX(0));
-      }
-    }
     return gok;
   }
   return false;
@@ -1700,6 +1685,16 @@ nativevm::NativeCallResult GuestNativeJniRuntime::CallJniOnLoad() {
   return runtime_->CallJniOnLoad();
 }
 
+nativevm::NativeCallResult GuestNativeJniRuntime::CallJniOnLoadForModule(
+    uint32_t module_generation) {
+  if (runtime_ == nullptr) {
+    nativevm::NativeCallResult result;
+    result.error = "nativevm: JNI runtime not initialized";
+    return result;
+  }
+  return runtime_->CallJniOnLoadForModule(module_generation);
+}
+
 bool GuestNativeJniRuntime::BindDirectSymbol(VMethod* method) {
   if (runtime_ == nullptr || method == nullptr || method->declaring == nullptr) {
     return false;
@@ -1730,7 +1725,45 @@ bool GuestNativeJniRuntime::BindDirectSymbol(VMethod* method) {
     }
   }
   nativevm::GuestSymbol guest;
-  if (!runtime_->FindExport(symbol, &guest)) return false;
+  if (runtime_->FindExport(symbol, &guest)) {
+    method->guest_native_pc = guest.address;
+    method->guest_native_generation = guest.module.value;
+    return true;
+  }
+  // JNI 规范：短名未命中时按参数签名查找长名（重载函数）。
+  // 例如 Java_com_zhihu_android_logback_LogbackNative_memoryMapBufferedWriterWrite__JI。
+  auto mangle_type = [](std::string_view type) {
+    std::string out;
+    out.reserve(type.size() + 4);
+    for (char c : type) {
+      switch (c) {
+        case '/':
+          out.push_back('_');
+          break;
+        case '_':
+          out += "_1";
+          break;
+        case '$':
+          out += "_0";
+          break;
+        case ';':
+          out += "_2";
+          break;
+        case '[':
+          out += "_3";
+          break;
+        default:
+          out.push_back(c);
+          break;
+      }
+    }
+    return out;
+  };
+  std::string long_symbol = symbol + "__";
+  for (const auto& type : method->param_types) {
+    long_symbol += mangle_type(type);
+  }
+  if (!runtime_->FindExport(long_symbol, &guest)) return false;
   method->guest_native_pc = guest.address;
   method->guest_native_generation = guest.module.value;
   return true;

@@ -131,11 +131,11 @@ public final class Bitmap {
     }
 
     public int getRowBytes() {
-        return this.mWidth * 4;
+        return this.mWidth * bytesPerPixel();
     }
 
     public int getByteCount() {
-        return this.mBuffer != null ? this.mBuffer.length * 4 : 0;
+        return this.mBuffer != null ? this.mBuffer.length * bytesPerPixel() : 0;
     }
 
     public int getAllocationByteCount() {
@@ -227,12 +227,101 @@ public final class Bitmap {
         return copy(this.mConfig, true);
     }
 
+    private int bytesPerPixel() {
+        if (mConfig == Config.ALPHA_8) return 1;
+        if (mConfig == Config.RGB_565 || mConfig == Config.ARGB_4444) return 2;
+        return 4;
+    }
+
     public void copyPixelsFromBuffer(java.nio.Buffer src) {
         checkRecycled();
+        if (!(src instanceof java.nio.ByteBuffer)) {
+            throw new IllegalArgumentException("src must be a ByteBuffer");
+        }
+        java.nio.ByteBuffer bb = (java.nio.ByteBuffer) src;
+        int bpp = bytesPerPixel();
+        long required = (long) mWidth * mHeight * bpp;
+        if (bb.remaining() < required) {
+            throw new RuntimeException("Buffer not large enough for pixels");
+        }
+        if (mConfig == Config.RGB_565) {
+            for (int i = 0; i < mBuffer.length; i++) {
+                int lo = bb.get() & 0xff;
+                int hi = bb.get() & 0xff;
+                int v = lo | (hi << 8);
+                int r = (v >> 11) & 0x1f;
+                int g = (v >> 5) & 0x3f;
+                int b = v & 0x1f;
+                r = (r << 3) | (r >> 2);
+                g = (g << 2) | (g >> 4);
+                b = (b << 3) | (b >> 2);
+                mBuffer[i] = 0xff000000 | (r << 16) | (g << 8) | b;
+            }
+        } else if (mConfig == Config.ARGB_4444) {
+            for (int i = 0; i < mBuffer.length; i++) {
+                int lo = bb.get() & 0xff;
+                int hi = bb.get() & 0xff;
+                int v = lo | (hi << 8);
+                int a = (v >> 12) & 0xf;
+                int r = (v >> 8) & 0xf;
+                int g = (v >> 4) & 0xf;
+                int b = v & 0xf;
+                a = (a << 4) | a;
+                r = (r << 4) | r;
+                g = (g << 4) | g;
+                b = (b << 4) | b;
+                mBuffer[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        } else if (mConfig == Config.ALPHA_8) {
+            for (int i = 0; i < mBuffer.length; i++) {
+                int a = bb.get() & 0xff;
+                mBuffer[i] = a << 24;
+            }
+        } else {
+            for (int i = 0; i < mBuffer.length; i++) {
+                int r = bb.get() & 0xff;
+                int g = bb.get() & 0xff;
+                int b = bb.get() & 0xff;
+                int a = bb.get() & 0xff;
+                mBuffer[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
     }
 
     public void copyPixelsToBuffer(java.nio.Buffer dst) {
         checkRecycled();
+        if (!(dst instanceof java.nio.ByteBuffer)) {
+            throw new IllegalArgumentException("dst must be a ByteBuffer");
+        }
+        java.nio.ByteBuffer bb = (java.nio.ByteBuffer) dst;
+        int bpp = bytesPerPixel();
+        long required = (long) mWidth * mHeight * bpp;
+        if (bb.remaining() < required) {
+            throw new RuntimeException("Buffer not large enough for pixels");
+        }
+        if (mConfig == Config.RGB_565) {
+            for (int i = 0; i < mBuffer.length; i++) {
+                int c = mBuffer[i];
+                int r = (c >> 19) & 0x1f;
+                int g = (c >> 10) & 0x3f;
+                int b = (c >> 3) & 0x1f;
+                int v = (r << 11) | (g << 5) | b;
+                bb.put((byte) (v & 0xff));
+                bb.put((byte) ((v >> 8) & 0xff));
+            }
+        } else if (mConfig == Config.ALPHA_8) {
+            for (int i = 0; i < mBuffer.length; i++) {
+                bb.put((byte) ((mBuffer[i] >>> 24) & 0xff));
+            }
+        } else {
+            for (int i = 0; i < mBuffer.length; i++) {
+                int c = mBuffer[i];
+                bb.put((byte) ((c >> 16) & 0xff));
+                bb.put((byte) ((c >> 8) & 0xff));
+                bb.put((byte) (c & 0xff));
+                bb.put((byte) ((c >>> 24) & 0xff));
+            }
+        }
     }
 
     public boolean hasAlpha() {

@@ -62,9 +62,6 @@ public class CountDownLatch {
             for (int i = 0; i < st.length && i < 10; i++) {
                 frames.append("\n  at ").append(st[i]);
             }
-            android.util.Log.i("DexVmCdl", "await " + timeout + " " + unit + " -> " + result
-                    + " after " + ms + "ms thread=" + Thread.currentThread().getName()
-                    + frames);
         } catch (Throwable ignored) {
         }
     }

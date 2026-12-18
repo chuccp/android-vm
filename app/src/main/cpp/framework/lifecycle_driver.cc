@@ -350,8 +350,9 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
     step_t = now;
   };
   if (activity_ != nullptr) {
-    CallVirtualOn(activity_, "onPause", {}, "V", nullptr, 0, nullptr);
-    CallVirtualOn(activity_, "onStop", {}, "V", nullptr, 0, nullptr);
+    CallVirtualOn(activity_, "performPause", {}, "V", nullptr, 0, nullptr);
+    CallVirtualOn(activity_, "performStop", {}, "V", nullptr, 0, nullptr);
+    activity_stack_.push_back(activity_);
   }
   mark("old.pause.stop");
 
@@ -374,12 +375,12 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
   }
   mark("attach");
   Value create_arg[1] = {};
-  if (!CallVirtualOn(next_activity, "onCreate", {"Landroid/os/Bundle;"}, "V",
+  if (!CallVirtualOn(next_activity, "performCreate", {"Landroid/os/Bundle;"}, "V",
                      create_arg, 1, nullptr)) {
     return false;
   }
   mark("onCreate");
-  if (!CallVirtualOn(next_activity, "onStart", {}, "V", nullptr, 0, nullptr)) {
+  if (!CallVirtualOn(next_activity, "performStart", {}, "V", nullptr, 0, nullptr)) {
     return false;
   }
   mark("onStart");
@@ -389,7 +390,7 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
     return false;
   }
   mark("onPostCreate");
-  if (!CallVirtualOn(next_activity, "onResume", {}, "V", nullptr, 0, nullptr)) {
+  if (!CallVirtualOn(next_activity, "performResume", {}, "V", nullptr, 0, nullptr)) {
     return false;
   }
   mark("onResume");
@@ -837,10 +838,10 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     // onResume -> onPostResume。onPostCreate 是 app 挂"一次性的建立动作"的
     // 标准点（Activity 生命周期 onPostCreate 后构建内容容器）。
     const Step kSteps[] = {
-        {"activity.onCreate", "onCreate", true},
-        {"activity.onStart", "onStart", false},
+        {"activity.onCreate", "performCreate", true},
+        {"activity.onStart", "performStart", false},
         {"activity.onPostCreate", "onPostCreate", true},
-        {"activity.onResume", "onResume", false},
+        {"activity.onResume", "performResume", false},
         {"activity.onPostResume", "onPostResume", false},
     };
     for (const Step& s : kSteps) {
@@ -914,6 +915,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
 
 bool LifecycleDriver::ResumePendingActivities() {
   bool launched = false;
+  bool transitioned = false;
   auto run_phase = [this](const std::string& name,
                           const std::function<bool(std::string*)>& fn) {
     PhaseRecord rec;
@@ -956,9 +958,44 @@ bool LifecycleDriver::ResumePendingActivities() {
     }
     activity_ = next_activity;
     launched = true;
+    transitioned = true;
   }
 
-  if (launched && first_frame_presenter_ && activity_ != nullptr) {
+  // AOSP Activity.finish：当前 Activity onPause -> onStop -> onDestroy，然后
+  // 前一个 Activity onRestart -> onStart -> onResume -> onPostResume，把它重新
+  // present 给宿主。
+  while (dexvm::runtime::HasPendingActivityFinish()) {
+    dexvm::runtime::VObject* finishing = dexvm::runtime::TakePendingActivityFinish();
+    if (finishing == nullptr) break;
+    if (finishing == activity_) {
+      CallVirtualOn(activity_, "performPause", {}, "V", nullptr, 0, nullptr);
+      CallVirtualOn(activity_, "performStop", {}, "V", nullptr, 0, nullptr);
+      CallVirtualOn(activity_, "performDestroy", {}, "V", nullptr, 0, nullptr);
+      activity_ = nullptr;
+      if (!activity_stack_.empty()) {
+        activity_ = activity_stack_.back();
+        activity_stack_.pop_back();
+        if (!CallVirtualOn(activity_, "performRestart", {}, "V", nullptr, 0, nullptr)) {
+          CallVirtualOn(activity_, "onRestart", {}, "V", nullptr, 0, nullptr);
+        }
+        CallVirtualOn(activity_, "performStart", {}, "V", nullptr, 0, nullptr);
+        CallVirtualOn(activity_, "performResume", {}, "V", nullptr, 0, nullptr);
+        CallVirtualOn(activity_, "onPostResume", {}, "V", nullptr, 0, nullptr);
+      }
+      transitioned = true;
+    } else {
+      // 非栈顶 finish：从栈里移除并销毁。
+      for (auto it = activity_stack_.begin(); it != activity_stack_.end(); ++it) {
+        if (*it == finishing) {
+          CallVirtualOn(finishing, "performDestroy", {}, "V", nullptr, 0, nullptr);
+          activity_stack_.erase(it);
+          break;
+        }
+      }
+    }
+  }
+
+  if (transitioned && first_frame_presenter_ && activity_ != nullptr) {
     std::string reason;
     if (!first_frame_presenter_(activity_, run_phase, &reason)) {
       if (error_.empty()) {
@@ -968,7 +1005,7 @@ bool LifecycleDriver::ResumePendingActivities() {
       return false;
     }
   }
-  return launched;
+  return transitioned;
 }
 
 }  // namespace dexvm::framework

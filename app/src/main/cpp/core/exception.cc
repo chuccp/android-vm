@@ -18,15 +18,18 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
+#include "core/diag_log.h"
 #include "core/interpreter.h"
 #include "core/execution_context.h"
 #include "dex/dex_file.h"
 #include "dex/leb128.h"
 
-// 异常诊断探针编译开关（默认 0）：生产路径零去重锁/字符串/日志开销。
-// 需要诊断时以 -DDEXVM_THROW_DIAG=1 构建；探针只按通用异常类型去重输出。
+// 异常诊断探针开关（默认 1 = 编译进二进制，但运行时默认静默）：
+// 探针入口统一由运行时开关把门（debug.dexvm.verbose=1 或 EnableThrowProbeAll），
+// 未开启时 ProbeThrow 首行直接返回——生产路径零去重锁/字符串/日志开销。
+// 保留编译开关以便在不需要该诊断面的构建里彻底剔除。
 #ifndef DEXVM_THROW_DIAG
-#define DEXVM_THROW_DIAG 0
+#define DEXVM_THROW_DIAG 1
 #endif
 
 namespace dexvm::runtime {
@@ -123,36 +126,19 @@ void CaptureThrowBacktrace(VMState& state) {
   }
 }
 
-// 静默异常探针：app 常把 NoSuchMethod/NoClassDef 等吞在 try/catch 里继续跑，
-// 首现即丢失归因。按 descriptor+message 去重打一条（含抛点栈），tag=DexVmThrow。
-bool ShouldProbeThrow(std::string_view desc) {
-  return desc == "Ljava/lang/NoSuchMethodError;" || desc == "Ljava/lang/NoSuchFieldError;" ||
-         desc == "Ljava/lang/NoClassDefFoundError;" ||
-         desc == "Ljava/lang/NullPointerException;" || desc == "Ljava/lang/ClassCastException;" ||
-         desc == "Ljava/lang/IncompatibleClassChangeError;" ||
-         desc == "Ljava/lang/IllegalAccessError;" || desc == "Ljava/lang/VerifyError;" ||
-         // 网络/TLS 面（OkHttp 把 IOException 吞进 onFailure；无探针则调用失败
-         // 只剩 callFailed 事件、根因丢失）
-         desc == "Ljava/io/IOException;" || desc == "Ljava/io/InterruptedIOException;" ||
-         // 流面细分（gzip 资产/响应体解码失败的根因常在此）
-         desc == "Ljava/io/EOFException;" || desc == "Ljava/util/zip/ZipException;" ||
-         desc == "Ljava/util/zip/DataFormatException;" ||
-         desc == "Ljava/lang/NegativeArraySizeException;" ||
-         desc == "Ljava/net/SocketTimeoutException;" ||
-         desc == "Ljava/net/SocketException;" || desc == "Ljava/net/ConnectException;" ||
-         desc == "Ljava/net/UnknownHostException;" || desc == "Ljava/net/ProtocolException;" ||
-         desc == "Ljava/lang/IllegalStateException;" || desc == "Ljava/lang/IllegalArgumentException;" ||
-         desc == "Ljavax/net/ssl/SSLException;" ||
-         desc == "Ljavax/net/ssl/SSLHandshakeException;" ||
-         desc == "Ljavax/net/ssl/SSLPeerUnverifiedException;" ||
-         // 服务发现面（ServiceLoader 失败会静默导致整条 provider 链丢失）
-         desc == "Ljava/util/ServiceConfigurationError;" ||
-         desc == "Ljava/security/NoSuchAlgorithmException;" ||
-         desc == "Ljava/security/GeneralSecurityException;";
-}
+// 去重表上限（仅内存兜底；开启诊断时按 distinct 异常计）。
+constexpr size_t kThrowProbeCap = 20000;
 
+// 静默异常探针：app 常把 NoSuchMethod/NoClassDef/IOException 等吞进 try/catch
+// 或 onFailure 继续跑，首现即丢失归因。开启后按 descriptor+message 去重打一条
+// （含抛点栈），tag=DexVmThrow。
 void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
 #if defined(__ANDROID__)
+  // 运行时把门：未显式开启诊断时直接返回——生产路径零去重锁/字符串/日志开销。
+  // 开启后全量记录（按 descriptor+message 去重 + 600 条上限）：不做类型白名单，
+  // 任何被应用吞掉的异常面都能归因。
+  const bool probe_all = g_throw_probe_all.load() || ::dexvm::runtime::VerboseDiagnosticsEnabled();
+  if (!probe_all) return;
   // 抛点指令坐标（method + dex_pc + opcode）：区分 guest athrow 与 VM 指令路径。
   // 按当前任务取 innermost 帧（intrinsic 内抛异常时无新 guest 帧，top 即调用方
   // invoke 指令；跨任务帧不得参与归因）。
@@ -166,14 +152,25 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
   }
   if (top == nullptr && !state.frame_stack.empty()) top = state.frame_stack.back();
   const VMethod* top_m = top != nullptr ? top->method : nullptr;
-  if (!g_throw_probe_all.load() && !ShouldProbeThrow(desc)) return;
   static std::mutex seen_mutex;
   static std::unordered_set<std::string> seen;
+  static bool cap_logged = false;
   // 多线程启动期并发抛异常：诊断去重表必须加锁（原无锁 insert 可能破坏桶链）。
   std::string key = std::string(desc) + ":" + std::string(msg);
   {
     std::lock_guard<std::mutex> lock(seen_mutex);
-    if (!seen.insert(key).second || seen.size() > 600) return;
+    if (!seen.insert(key).second) return;
+    // 上限只做内存兜底：真实 app 冷启动的 distinct 异常数远超几百条，
+    // 过小的上限会让后段（弹框/引导等）异常被整体静默——命中上限必须留痕。
+    if (seen.size() > kThrowProbeCap) {
+      if (!cap_logged) {
+        cap_logged = true;
+        __android_log_print(ANDROID_LOG_WARN, "DexVmThrow",
+                            "probe cap reached (%zu distinct throws); later ones suppressed",
+                            kThrowProbeCap);
+      }
+      return;
+    }
   }
   __android_log_print(ANDROID_LOG_INFO, "DexVmThrow", "%s: %.*s", desc.data(),
                       static_cast<int>(msg.size()), msg.data());
@@ -185,7 +182,7 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
                         top_m->name.c_str(), top->dex_pc, op);
   }
   const auto& backtrace = state.last_throw_backtrace.get();
-  const size_t bt_limit = g_throw_probe_all.load() ? 6 : 12;
+  const size_t bt_limit = 6;
   for (size_t i = 0; i < backtrace.size() && i < bt_limit; i++) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmThrow", "  at %s",
                         backtrace[i].c_str());

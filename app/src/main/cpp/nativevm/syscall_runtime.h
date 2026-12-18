@@ -254,6 +254,10 @@ public:
   uint32_t GuestCreationMode(uint32_t mode) const {
     return mode & ~process_umask_;
   }
+  uint64_t RegisterGuestFd(int host_fd, bool owned, std::string guest_path,
+                           int flags) {
+    return AddGuestFd(host_fd, owned, std::move(guest_path), flags);
+  }
 
 private:
   struct TimerState;

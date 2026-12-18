@@ -160,4 +160,68 @@ public class MediaPlayer {
 
     public void setOnInfoListener(OnInfoListener listener) {
     }
+
+    public interface OnBufferingUpdateListener {
+
+
+        default void onBufferingUpdate(android.media.MediaPlayer a0, int a1) {
+        }
+    }
+
+    public interface OnSeekCompleteListener {
+
+
+        default void onSeekComplete(android.media.MediaPlayer a0) {
+        }
+    }
+
+    public interface OnTimedTextListener {
+
+
+        default void onTimedText(android.media.MediaPlayer a0, android.media.TimedText a1) {
+        }
+    }
+
+    public interface OnVideoSizeChangedListener {
+
+
+        default void onVideoSizeChanged(android.media.MediaPlayer a0, int a1, int a2) {
+        }
+    }
+
+    public class TrackInfo implements android.os.Parcelable {
+
+        public static final int MEDIA_TRACK_TYPE_AUDIO = 2;
+        public static final int MEDIA_TRACK_TYPE_METADATA = 5;
+        public static final int MEDIA_TRACK_TYPE_SUBTITLE = 4;
+        public static final int MEDIA_TRACK_TYPE_TIMEDTEXT = 3;
+        public static final int MEDIA_TRACK_TYPE_UNKNOWN = 0;
+        public static final int MEDIA_TRACK_TYPE_VIDEO = 1;
+
+        public TrackInfo() {
+        }
+
+        public int getTrackType() {
+            return 0;
+        }
+
+        public java.lang.String getLanguage() {
+            return null;
+        }
+
+        public android.media.MediaFormat getFormat() {
+            return null;
+        }
+
+        public int describeContents() {
+            return 0;
+        }
+
+        public void writeToParcel(android.os.Parcel a0, int a1) {
+        }
+
+        public java.lang.String toString() {
+            return null;
+        }
+    }
 }

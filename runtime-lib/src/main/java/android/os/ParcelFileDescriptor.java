@@ -131,4 +131,38 @@ public class ParcelFileDescriptor implements java.io.Closeable {
     public static int parseMode(String mode, int defaultMode) {
         return mode == null ? defaultMode : parseMode(mode);
     }
+
+    public class AutoCloseInputStream extends java.io.FileInputStream {
+
+
+        public AutoCloseInputStream(android.os.ParcelFileDescriptor a0) {
+            super((FileDescriptor) null);
+        }
+
+        public void close() {
+        }
+
+        public int read() {
+            return 0;
+        }
+
+        public int read(byte[] a0) {
+            return 0;
+        }
+
+        public int read(byte[] a0, int a1, int a2) {
+            return 0;
+        }
+    }
+
+    public class AutoCloseOutputStream extends java.io.FileOutputStream {
+
+
+        public AutoCloseOutputStream(android.os.ParcelFileDescriptor a0) {
+            super((FileDescriptor) null);
+        }
+
+        public void close() {
+        }
+    }
 }

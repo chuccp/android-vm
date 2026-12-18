@@ -8,6 +8,16 @@
 namespace dexvm::runtime {
 using namespace object_access;
 
+Value PSInitNoOp(VMState &state, VObject *self, const Value *args, size_t n,
+                 bool *ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  return Value{};
+}
+
 // ---- java.io.PrintStream 最小面（System.out/err 语义：宿主控制台）----
 void PSWrite(VMState &state, VObject *self, const std::u16string &text,
              bool newline) {
