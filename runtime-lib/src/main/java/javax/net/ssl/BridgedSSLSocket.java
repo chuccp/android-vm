@@ -97,6 +97,16 @@ final class BridgedSSLSocket extends SSLSocket {
     void attachWrappedSocket(Socket raw, boolean autoClose) {
         this.wrappedSocket = raw == this ? null : raw;
         this.closeWrappedSocket = autoClose;
+        // OkHttp 在 createSocket(raw, host, port, autoClose) 之前对 raw socket
+        // 调用 setSoTimeout(readTimeout)；桥接 SSLSocket 不复用 raw 的 fd，但
+        // 必须继承它的 SO_TIMEOUT，否则读会变成无限阻塞（0），请求超时语义丢失。
+        if (raw != null && raw != this && soTimeoutMs == 0) {
+            try {
+                int inherited = raw.getSoTimeout();
+                if (inherited > 0) soTimeoutMs = inherited;
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private void parseMetadata(String metadata, String target, int targetPort) throws IOException {

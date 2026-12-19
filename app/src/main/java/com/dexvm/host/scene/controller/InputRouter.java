@@ -264,7 +264,10 @@ public final class InputRouter {
             boolean insideCard = card != null
                     && event.getX() >= card[0] && event.getX() <= card[2]
                     && event.getY() >= card[1] && event.getY() <= card[3];
-            if (overlayLayer != null && !insideCard
+            // 只有当弹层确实有可命中区域（root 节点可见且有非空 bounds）时，
+            // 外部点才属于弹层。空壳/零尺寸 PopupWindow（root 节点缺失或
+            // bounds 退化）不应吞掉整个窗口的触摸。
+            if (overlayLayer != null && card != null && !insideCard
                     && overlayLayer.outsideTapPolicy
                     != SceneSemantics.TAP_POLICY_PASS_THROUGH) {
                 // 弹层外点属于弹层本身，不再向下层节点派发。DISMISS 策略
@@ -686,8 +689,44 @@ public final class InputRouter {
         return true;
     }
 
+    /** 最顶层 Dialog/PopupWindow 叠加层的回灌 token；无弹层返回 0。 */
+    public int topOverlayToken() {
+        SceneLayer layer = overlay.activeOverlayLayer();
+        SceneNode root = layer == null ? null : store.node(layer.rootId);
+        if (root != null && root.overlayToken() != 0) return root.overlayToken();
+        int token = 0;
+        for (SceneLayer candidate : store.index().layers()) {
+            if (!candidate.visible) continue;
+            SceneNode node = store.node(candidate.rootId);
+            if (node != null && node.overlayToken() != 0) {
+                token = node.overlayToken();
+            }
+        }
+        return token;
+    }
+
+    /** BACK 键优先关闭顶层弹层（AOSP Dialog/PopupWindow 焦点语义）。 */
+    public boolean dismissTopOverlayByBack() {
+        int token = topOverlayToken();
+        if (token == 0) return false;
+        NativeBridge.nativeDispatchPopupEvent(token, 1, 0);
+        return true;
+    }
+
     public boolean dispatchKeyEvent(android.view.KeyEvent event) {
         if (event == null) return false;
+        // 顶层弹层（Dialog/PopupWindow）持有焦点时，BACK 属于弹层：抬起时
+        // 走弹层 token 回灌关闭（guest Dialog.cancel()/PopupWindow.dismiss），
+        // 不再把 BACK 交给底层 Activity，避免 sheet 无法返回。
+        if (event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
+            int modalToken = topOverlayToken();
+            if (modalToken != 0) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
+                    NativeBridge.nativeDispatchPopupEvent(modalToken, 1, 0);
+                }
+                return true;
+            }
+        }
         switch (event.getKeyCode()) {
             case android.view.KeyEvent.KEYCODE_BACK:
             case android.view.KeyEvent.KEYCODE_HOME:

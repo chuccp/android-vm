@@ -696,18 +696,6 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     GuestVarargReader arguments =
         GuestVarargReader::FromRegisters(cpu, address_space_, 2);
     GuestScanOutput scanned = ScanGuestString(arguments, input, format);
-#if defined(__ANDROID__)
-    {
-      std::string out0;
-      if (cpu.ReadX(2) != 0)
-        ReadGuestCString(address_space_, cpu.ReadX(2), 4096, &out0, &scan_error);
-      __android_log_print(ANDROID_LOG_INFO, "DexVmScan",
-                          "fscanf tid=%u fmt=[%s] in=[%.200s] -> %d out0=[%.64s]",
-                          0u,
-                          format.c_str(), input.c_str(), scanned.result,
-                          out0.c_str());
-    }
-#endif
     if (!scanned.ok) {
       if (error != nullptr && !scanned.error.empty()) *error = scanned.error;
       return finish(set_result(static_cast<uint64_t>(-1LL)));

@@ -169,6 +169,8 @@ enum PropKey : uint16_t {
   kPropHint = 100,              // kString — TextView/EditText 提示文案
   kPropTextColorHint = 101,     // kInt — TextView/EditText hint 颜色 ARGB
   kPropImageTint = 102,         // kInt — ImageView image tint ARGB (android:tint / setColorFilter)
+  kPropScrollAxisHint = 103,    // kInt — 0 none / 1 horizontal / 2 vertical（按 guest 类继承链判定，
+                                //        覆盖 ZHTabLayout 等继承 HorizontalScrollView 的自定义容器）
 };
 
 struct PropValue {

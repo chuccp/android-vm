@@ -19,8 +19,16 @@ public final class HostServiceSnapshot {
         int top = insets.getSystemWindowInsetTop();
         int right = insets.getSystemWindowInsetRight();
         int bottom = insets.getSystemWindowInsetBottom();
-        int imeBottom = android.os.Build.VERSION.SDK_INT >= 30
-                ? insets.getInsets(android.view.WindowInsets.Type.ime()).bottom : 0;
+        int imeBottom = 0;
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+            // 宿主进入 VM 全屏时状态栏被隐藏，getSystemWindowInsetTop 会变 0；
+            // guest 仍需要稳定的系统栏布局 inset（直装同口径 = 状态栏真实高度），
+            // 取 ignoringVisibility 的 statusBars inset 作为布局基准。
+            int statusTop = insets.getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.statusBars()).top;
+            if (statusTop > top) top = statusTop;
+        }
         windowInsets = new int[] {left, top, right, bottom, imeBottom};
     }
 
@@ -70,12 +78,13 @@ public final class HostServiceSnapshot {
             android.content.res.Resources res = context.getResources();
             int statusBarId = res.getIdentifier(
                     "status_bar_height", "dimen", "android");
-            if (statusBarId != 0) {
-                int statusBarHeight = res.getDimensionPixelSize(statusBarId);
-                if (statusBarHeight > 0) {
-                    values.append("framework.dimen.status_bar_height=")
-                            .append(statusBarHeight).append('\n');
-                }
+            int statusBarHeight = windowInsets[1];
+            if (statusBarHeight <= 0 && statusBarId != 0) {
+                statusBarHeight = res.getDimensionPixelSize(statusBarId);
+            }
+            if (statusBarHeight > 0) {
+                values.append("framework.dimen.status_bar_height=")
+                        .append(statusBarHeight).append('\n');
             }
         } catch (Throwable ignored) {
         }

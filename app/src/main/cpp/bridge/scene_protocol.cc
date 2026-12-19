@@ -260,6 +260,7 @@ bool IsCollectionView(const ViewNode& node) {
 }
 
 bool IsScrollableView(const ViewNode& node) {
+  if (IntProp(node, kPropScrollAxisHint, 0) != 0) return true;
   return ClassNameContains(node, "ScrollView") ||
          ClassNameEndsWith(node, "ListView") ||
          ClassNameEndsWith(node, "GridView") ||
@@ -1150,7 +1151,8 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
 
     if (node.semantic_role == SceneSemanticRole::kScrollable && view != nullptr) {
-      const bool horizontal = ClassNameContains(*view, "Horizontal") ||
+      const int32_t axis_hint = IntProp(*view, kPropScrollAxisHint, 0);
+      const bool horizontal = axis_hint == 1 || ClassNameContains(*view, "Horizontal") ||
                               ClassNameEndsWith(*view, "ViewPager") ||
                               ClassNameEndsWith(*view, "ViewPager2");
       node.scroll_axis = horizontal ? SceneScrollAxis::kHorizontal
@@ -1177,6 +1179,15 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
           std::max(0, node.scroll_content[0] - node.scroll_viewport[0]);
       node.scroll_range[1] =
           std::max(0, node.scroll_content[1] - node.scroll_viewport[1]);
+      // AOSP HorizontalScrollView/ScrollView 的 scroll 位置始终夹在
+      // [0, content-viewport]；guest 侧部分路径直接写 mScrollX（如 TabLayout
+      // 首帧居中为负值）会同时污染渲染与 HitGuestView。这里回写规范化值。
+      const int32_t clamped_x =
+          std::clamp(node.scroll_offset[0], 0, node.scroll_range[0]);
+      const int32_t clamped_y =
+          std::clamp(node.scroll_offset[1], 0, node.scroll_range[1]);
+      node.scroll_offset[0] = clamped_x;
+      node.scroll_offset[1] = clamped_y;
     }
 
     uint32_t traits = 0;

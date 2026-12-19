@@ -1,3 +1,4 @@
+
 // UI 桥接协议实现（P1）：序列化/revision 管理/guest View 树快照导出 +
 // 缝A draw 命令流收集。docs 09 章 18.3 桥轨形制。
 // 通用 framework 桥接形态：HostHandle/PropValue 泛型（View 只是 kind=kView
@@ -104,6 +105,31 @@ using dexvm::runtime::VField;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VString;
 using namespace dexvm::runtime::object_access;
+
+// 真正的可滚动容器判定要走 guest 类继承链：ZHTabLayout 等自定义类的
+// simple name 不含 ScrollView，但父类是 HorizontalScrollView。
+static int32_t ScrollAxisHintForView(VObject* view) {
+  bool horizontal = false;
+  bool vertical = false;
+  for (VClass* klass = view != nullptr ? view->klass : nullptr;
+       klass != nullptr; klass = klass->super_class) {
+    const std::string& d = klass->descriptor;
+    if (d.find("HorizontalScrollView") != std::string::npos ||
+        d.find("ViewPager") != std::string::npos) {
+      horizontal = true;
+    }
+    if (d.find("ScrollView") != std::string::npos ||
+        d.find("ListView") != std::string::npos ||
+        d.find("GridView") != std::string::npos ||
+        d.find("RecyclerView") != std::string::npos ||
+        d.find("NestedScrollView") != std::string::npos) {
+      vertical = true;
+    }
+  }
+  if (horizontal) return 1;
+  if (vertical) return 2;
+  return 0;
+}
 
 // ---- 字段槽读取（8 字节槽；同 core/framework_view.cc 约定）----
 
@@ -1454,6 +1480,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                 PropValue::Int(static_cast<int32_t>(handle)));
           }
         }
+        add(kPropScrollAxisHint, PropValue::Int(ScrollAxisHintForView(view)));
         add(kPropBounds, PropValue::Rect(ViewI(view, "mLeft"), ViewI(view, "mTop"),
                                          ViewI(view, "mRight"), ViewI(view, "mBottom")));
         add(kPropPadding,

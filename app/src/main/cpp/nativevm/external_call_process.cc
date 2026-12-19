@@ -919,19 +919,6 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
       return finish(set_result(static_cast<uint64_t>(-1LL)));
     }
     GuestScanOutput scanned = ScanGuestString(arguments, input, format);
-#if defined(__ANDROID__)
-    {
-      std::string out0, out1;
-      ReadGuestCString(address_space_, cpu.ReadX(2), 4096, &out0, &scan_error);
-      if (cpu.ReadX(3) != 0)
-        ReadGuestCString(address_space_, cpu.ReadX(3), 4096, &out1, &scan_error);
-      __android_log_print(ANDROID_LOG_INFO, "DexVmScan",
-                          "sscanf tid=%u fmt=[%s] in=[%.200s] -> %d out0=[%.64s] out1=[%.64s]",
-                          0u,
-                          format.c_str(), input.c_str(), scanned.result,
-                          out0.c_str(), out1.c_str());
-    }
-#endif
     if (!scanned.ok) {
       if (error != nullptr && !scanned.error.empty()) *error = scanned.error;
       return finish(set_result(static_cast<uint64_t>(-1LL)));

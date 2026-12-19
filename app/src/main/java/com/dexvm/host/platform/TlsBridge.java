@@ -261,7 +261,7 @@ public final class TlsBridge {
                             reply(id, STATUS_OK, 0, part);
                         }
                     } catch (Throwable t) {
-                        Log.w(TAG, "read failed handle=" + handle + " " + describeError(t));
+                        Log.w(TAG, "read failed handle=" + handle + " timeout=" + readTimeout + " wrote=" + conn.writeBytes + " tail=[" + conn.lastWriteTail() + "] " + describeError(t));
                         reply(id, statusFor(t), 0, describeError(t));
                     }
                 });
@@ -301,13 +301,13 @@ public final class TlsBridge {
             socket.setSoTimeout(0);
             socket.startHandshake();
             long handle = NEXT_HANDLE.incrementAndGet();
-            Conn conn = new Conn(handle, socket);
+            Conn conn = new Conn(handle, socket, host);
             CONNS.put(handle, conn);
             if (handle % 64 == 0) {
                 Log.i(TAG, "conns=" + CONNS.size() + " threads="
                         + Thread.activeCount() + " handle=" + handle);
             }
-            Log.i(TAG, "open ok " + host + ":" + port + " addr="
+            Log.i(TAG, "open ok handle=" + handle + " " + host + ":" + port + " addr="
                     + conn.socket.getInetAddress().getHostAddress()
                     + " proto=" + conn.session.getProtocol());
             reply(id, STATUS_OK, handle, describeSession(conn));
@@ -480,23 +480,41 @@ public final class TlsBridge {
     private static final class Conn {
         final long handle;
         final SSLSocket socket;
+        final String host;
         volatile long lastActivityNanos = System.nanoTime();
         final InputStream input;
         final OutputStream output;
         final SSLSession session;
 
-        Conn(long handle, SSLSocket socket) throws IOException {
+        Conn(long handle, SSLSocket socket, String host) throws IOException {
             this.handle = handle;
             this.socket = socket;
+            this.host = host;
             this.input = socket.getInputStream();
             this.output = socket.getOutputStream();
             this.session = socket.getSession();
+        }
+
+        volatile String lastWrite = "";
+        volatile String tail = "";
+        volatile long writeBytes = 0;
+        volatile boolean loggedRead = false;
+
+        String lastWriteTail() {
+            return tail;
         }
 
         void write(byte[] data) throws IOException {
             output.write(data);
             output.flush();
             lastActivityNanos = System.nanoTime();
+            writeBytes += data.length;
+            if (lastWrite.isEmpty()) {
+                lastWrite = preview(data);
+            }
+            int from = Math.max(0, data.length - 80);
+            byte[] end = java.util.Arrays.copyOfRange(data, from, data.length);
+            tail = preview(end);
         }
 
         /** null = EOF。 */
@@ -510,6 +528,11 @@ public final class TlsBridge {
             if (n == 0) return new byte[0];
             byte[] part = new byte[n];
             System.arraycopy(buffer, 0, part, 0, n);
+            if (!loggedRead) {
+                loggedRead = true;
+                String head = preview(part);
+                Log.i(TAG, "read ok handle=" + handle + " host=" + host + " bytes=" + n + " head=[" + head + "] writeHead=[" + lastWrite + "]");
+            }
             return part;
         }
 

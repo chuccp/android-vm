@@ -636,6 +636,11 @@ public final class GuestSceneView extends FrameLayout implements PressFeedbackHo
         return super.dispatchKeyEvent(event);
     }
 
+    /** 顶层弹层存在时优先按 BACK 关闭弹层；供宿主 Activity/自动化复用。 */
+    public boolean dismissTopOverlayByBack() {
+        return inputRouter.dismissTopOverlayByBack();
+    }
+
     @Override
     public boolean performClick() {
         super.performClick();

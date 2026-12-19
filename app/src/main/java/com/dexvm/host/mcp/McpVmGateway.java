@@ -779,6 +779,10 @@ final class McpVmGateway {
     }
 
     private static boolean dispatchKey(GuestSessionGateway activity, int keyCode) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+            com.dexvm.host.scene.GuestSceneView scene = activity.mcpSceneView();
+            if (scene != null && scene.dismissTopOverlayByBack()) return true;
+        }
         long now = SystemClock.uptimeMillis();
         NativeBridge.nativeDispatchKeyEvent(
                 KeyEvent.ACTION_DOWN, keyCode, 0, now, now,

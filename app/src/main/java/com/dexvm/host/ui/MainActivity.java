@@ -226,6 +226,12 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        // 顶层 Dialog/PopupWindow（如底部登录 sheet）优先消费 BACK。
+        if (runningView instanceof com.dexvm.host.scene.GuestSceneView
+                && ((com.dexvm.host.scene.GuestSceneView) runningView)
+                .dismissTopOverlayByBack()) {
+            return;
+        }
         if (running) {
             showDesktop();
             return;

@@ -69,6 +69,14 @@ bool IsHostBackedView(VObject* view) {
   return handle != 0;
 }
 
+int32_t TouchScrollValue(VObject* view, const char* name) {
+  if (view == nullptr) return 0;
+  VField* field = FindInstanceField(view->klass, name);
+  if (field == nullptr) return 0;
+  const int32_t value = GetIField(view, field->offset);
+  return value < 0 ? 0 : value;
+}
+
 struct TouchHit {
   VObject* view = nullptr;
   float local_x = 0.0f;
@@ -94,8 +102,8 @@ bool TouchOrigin(VObject* root, VObject* target, float* out_x, float* out_y) {
     x += TouchViewInt(view, "mLeft") + TouchViewFloat(view, "mTranslationX");
     y += TouchViewInt(view, "mTop") + TouchViewFloat(view, "mTranslationY");
     if (it + 1 != chain.rend()) {
-      x -= TouchViewInt(view, "mScrollX");
-      y -= TouchViewInt(view, "mScrollY");
+      x -= TouchScrollValue(view, "mScrollX");
+      y -= TouchScrollValue(view, "mScrollY");
     }
   }
   *out_x = x;
@@ -169,8 +177,8 @@ bool HitGuestView(VMState& state, VObject* view, float parent_x, float parent_y,
     // A view's own scroll offsets its content, not the view's own bounds.
     // Passing the un-scrolled origin to children keeps a scrolled container
     // (for example ScrollView) hit-testable after the content moves.
-    const float child_parent_x = left - TouchViewInt(view, "mScrollX");
-    const float child_parent_y = top - TouchViewInt(view, "mScrollY");
+    const float child_parent_x = left - TouchScrollValue(view, "mScrollX");
+    const float child_parent_y = top - TouchScrollValue(view, "mScrollY");
     VArray* children =
         reinterpret_cast<VArray*>(GetRefField(view, children_field->offset));
     if (children != nullptr) {
@@ -357,9 +365,9 @@ VObject* ScrollGuestAncestors(VMState& state, VObject* target, float dx, float d
         VField* scroll_x = FindInstanceField(current->klass, "mScrollX");
         VField* scroll_y = FindInstanceField(current->klass, "mScrollY");
         const int32_t before_x =
-            scroll_x == nullptr ? 0 : GetIField(current, scroll_x->offset);
+            scroll_x == nullptr ? 0 : std::max(0, GetIField(current, scroll_x->offset));
         const int32_t before_y =
-            scroll_y == nullptr ? 0 : GetIField(current, scroll_y->offset);
+            scroll_y == nullptr ? 0 : std::max(0, GetIField(current, scroll_y->offset));
         Value args[2] = {};
         args[0].i = horizontal ? static_cast<int32_t>(std::lround(remaining_x)) : 0;
         args[1].i = horizontal ? 0 : static_cast<int32_t>(std::lround(remaining_y));
@@ -368,9 +376,9 @@ VObject* ScrollGuestAncestors(VMState& state, VObject* target, float dx, float d
           if (state.HasPendingException()) state.ClearException();
         } else {
           const int32_t after_x =
-              scroll_x == nullptr ? before_x : GetIField(current, scroll_x->offset);
+              scroll_x == nullptr ? before_x : std::max(0, GetIField(current, scroll_x->offset));
           const int32_t after_y =
-              scroll_y == nullptr ? before_y : GetIField(current, scroll_y->offset);
+              scroll_y == nullptr ? before_y : std::max(0, GetIField(current, scroll_y->offset));
           if (horizontal) {
             remaining_x -= static_cast<float>(after_x - before_x);
           } else {

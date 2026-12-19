@@ -3,6 +3,7 @@
 
 #include "core/framework_builtins.h"
 #include "core/diag_log.h"
+#include "hostbridge/host_values.h"
 
 #include <unistd.h>
 
@@ -1401,6 +1402,45 @@ Value ViewSetTranslationY(VMState &state, VObject *self, const Value *args,
   return Value{};
 }
 
+static int32_t GuestViewInt(VObject *view, const char *name) {
+  if (view == nullptr || view->klass == nullptr) return 0;
+  VField *f = FindInstanceField(view->klass, name);
+  return f != nullptr ? GetIField(view, f->offset) : 0;
+}
+
+static bool GuestViewIsA(VObject *view, const char *desc) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  for (VClass *k = view->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == desc) return true;
+  }
+  return false;
+}
+
+static int32_t GuestScrollMax(VObject *view, bool horizontal) {
+  int32_t left = GuestViewInt(view, "mLeft");
+  int32_t top = GuestViewInt(view, "mTop");
+  int32_t right = GuestViewInt(view, "mRight");
+  int32_t bottom = GuestViewInt(view, "mBottom");
+  int32_t viewport = horizontal ? right - left : bottom - top;
+  if (viewport <= 0) viewport = GuestViewInt(view, horizontal ? "mMeasuredWidth" : "mMeasuredHeight");
+  viewport = std::max(0, viewport);
+  int32_t extent = viewport;
+  VField *cf = FindInstanceField(view->klass, "mChildren");
+  VArray *children = cf ? reinterpret_cast<VArray *>(GetRefField(view, cf->offset)) : nullptr;
+  if (children != nullptr) {
+    for (int32_t i = 0; i < children->length; ++i) {
+      ObjHeader *ref = GetArrRef(children, i);
+      if (ref == nullptr) continue;
+      VObject *child = reinterpret_cast<VObject *>(ref);
+      if (GuestViewInt(child, "mVisibility") == 8) continue;
+      extent = std::max(extent, GuestViewInt(child, horizontal ? "mRight" : "mBottom"));
+      extent = std::max(extent, GuestViewInt(child, horizontal ? "mMeasuredWidth" : "mMeasuredHeight"));
+    }
+  }
+  extent += std::max(0, GuestViewInt(view, horizontal ? "mPaddingRight" : "mPaddingBottom"));
+  return std::max(0, extent - viewport);
+}
+
 Value ViewGetScrollX(VMState &state, VObject *self, const Value *args, size_t n,
                      bool *ok) {
   (void)state;
@@ -1411,6 +1451,7 @@ Value ViewGetScrollX(VMState &state, VObject *self, const Value *args, size_t n,
   VField *f = FindInstanceField(self->klass, "mScrollX");
   if (f != nullptr)
     r.i = GetIField(self, f->offset);
+  if (GuestViewIsA(self, "Landroid/widget/HorizontalScrollView;") && r.i < 0) r.i = 0;
   return r;
 }
 
@@ -1424,6 +1465,8 @@ Value ViewGetScrollY(VMState &state, VObject *self, const Value *args, size_t n,
   VField *f = FindInstanceField(self->klass, "mScrollY");
   if (f != nullptr)
     r.i = GetIField(self, f->offset);
+  if ((GuestViewIsA(self, "Landroid/widget/ScrollView;") ||
+       GuestViewIsA(self, "Landroid/widget/HorizontalScrollView;")) && r.i < 0) r.i = 0;
   return r;
 }
 
@@ -1432,9 +1475,13 @@ Value ViewSetScrollX(VMState &state, VObject *self, const Value *args, size_t n,
   (void)state;
   *ok = true;
   if (n >= 1) {
+    int32_t value = args[0].i;
+    if (GuestViewIsA(self, "Landroid/widget/HorizontalScrollView;")) {
+      value = std::clamp(value, 0, GuestScrollMax(self, true));
+    }
     VField *f = FindInstanceField(self->klass, "mScrollX");
     if (f != nullptr)
-      SetIField(self, f->offset, args[0].i);
+      SetIField(self, f->offset, value);
   }
   return Value{};
 }
@@ -1444,9 +1491,14 @@ Value ViewSetScrollY(VMState &state, VObject *self, const Value *args, size_t n,
   (void)state;
   *ok = true;
   if (n >= 1) {
+    int32_t value = args[0].i;
+    if (GuestViewIsA(self, "Landroid/widget/ScrollView;") ||
+        GuestViewIsA(self, "Landroid/widget/HorizontalScrollView;")) {
+      value = std::clamp(value, 0, GuestScrollMax(self, false));
+    }
     VField *f = FindInstanceField(self->klass, "mScrollY");
     if (f != nullptr)
-      SetIField(self, f->offset, args[0].i);
+      SetIField(self, f->offset, value);
   }
   return Value{};
 }
@@ -1457,11 +1509,22 @@ Value ViewScrollTo(VMState &state, VObject *self, const Value *args, size_t n,
   *ok = true;
   if (n < 2)
     return Value{};
+  int32_t sx = args[0].i;
+  int32_t sy = args[1].i;
+  // AOSP HorizontalScrollView / ScrollView.scrollTo 会把目标 scroll 夹到
+  // [0, content - viewport]；VM guest 的 scrollTo 落到 View 内建路径时若不夹，
+  // TabLayout 首帧居中 offset=-192 会污染 mScrollX，导致命中/渲染错位。
+  if (GuestViewIsA(self, "Landroid/widget/HorizontalScrollView;")) {
+    sx = std::clamp(sx, 0, GuestScrollMax(self, true));
+    sy = std::clamp(sy, 0, GuestScrollMax(self, false));
+  } else if (GuestViewIsA(self, "Landroid/widget/ScrollView;")) {
+    sy = std::clamp(sy, 0, GuestScrollMax(self, false));
+  }
   if (VField *x = FindInstanceField(self->klass, "mScrollX")) {
-    SetIField(self, x->offset, args[0].i);
+    SetIField(self, x->offset, sx);
   }
   if (VField *y = FindInstanceField(self->klass, "mScrollY")) {
-    SetIField(self, y->offset, args[1].i);
+    SetIField(self, y->offset, sy);
   }
   // AOSP scrollTo invalidates the view and requests drawing on the next frame.
   MarkLayoutRequestedChain(state, self);
@@ -2578,6 +2641,28 @@ Value ViewGetRootWindowInsets(VMState &state, VObject *self, const Value *args,
 #endif
     state.ClearException();
     return result;
+  }
+  // 把宿主系统栏 inset 写入 guest WindowInsets 的 left/top/right/bottom 字段
+  // （AOSP 紧凑实现字段名；直装 APP 用它计算搜索栏状态栏 padding）。
+  const struct {
+    const char *field;
+    const char *metric;
+  } inset_fields[] = {
+      {"left", "window.insetsLeft"},
+      {"top", "window.insetsTop"},
+      {"right", "window.insetsRight"},
+      {"bottom", "window.insetsBottom"},
+  };
+  for (const auto &entry : inset_fields) {
+    if (VField *f = FindInstanceField(klass, entry.field)) {
+      std::string raw;
+      int32_t value = 0;
+      if (dexvm::hostbridge::GetHostValue(entry.metric, &raw) && !raw.empty()) {
+        value = static_cast<int32_t>(std::strtol(raw.c_str(), nullptr, 10));
+        if (value < 0) value = 0;
+      }
+      SetIField(insets, f->offset, value);
+    }
   }
   result.ref = reinterpret_cast<ObjHeader *>(insets);
   return result;

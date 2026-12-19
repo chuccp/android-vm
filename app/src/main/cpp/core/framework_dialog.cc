@@ -193,8 +193,12 @@ void LayoutOne(VMState& state, DialogEntry& e) {
   const int32_t host_h = DialogHostHeight();
   const bool is_popup = e.kind == 1;
   const int32_t margin = is_popup ? 8 : kDialogMargin;
-  const int32_t avail_w = std::max(1, host_w - 2 * margin);
-  const int32_t avail_h = std::max(1, host_h - 2 * margin);
+  // 非 Popup 的 Dialog 窗口（如底部 sheet，windowIsFloating=false/宽 match_parent）
+  // 按全屏可用区域测量，由内容根自身的 layout_width/height 决定收窄；此前
+  // 无条件扣掉 32px 边距会让 match_parent 的底部 sheet 恒窄 64px（直装 480，
+  // VM 416），右对齐的关闭按钮/底部渐变背景随之错位。
+  const int32_t avail_w = is_popup ? std::max(1, host_w - 2 * margin) : std::max(1, host_w);
+  const int32_t avail_h = is_popup ? std::max(1, host_h - 2 * margin) : std::max(1, host_h);
 
   int32_t width_spec_mode = kModeAtMost;
   int32_t width_size = avail_w;
