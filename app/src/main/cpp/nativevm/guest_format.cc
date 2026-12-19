@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -451,6 +453,390 @@ GuestFormatOutput FormatGuestString(GuestVarargReader& arguments,
     return result;
   }
   result.ok = true;
+  return result;
+}
+
+GuestScanOutput ScanGuestString(GuestVarargReader& arguments,
+                                const std::string& input,
+                                const std::string& format) {
+  GuestScanOutput result;
+  GuestAddressSpace& space = arguments.address_space();
+  size_t ip = 0;
+  size_t fp = 0;
+  int assigned = 0;
+  bool saw_conversion = false;
+
+  auto is_space = [](unsigned char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' ||
+           ch == '\f' || ch == '\r';
+  };
+  auto skip_input_space = [&]() {
+    while (ip < input.size() &&
+           is_space(static_cast<unsigned char>(input[ip]))) {
+      ++ip;
+    }
+  };
+  auto width_limit = [&](int width) {
+    const size_t remaining = input.size() - ip;
+    if (width < 0) return remaining;
+    return std::min(remaining, static_cast<size_t>(width));
+  };
+  auto read_pointer = [&](uint64_t* pointer) {
+    return arguments.ReadU64(pointer) && pointer != nullptr;
+  };
+  auto write_bytes = [&](uint64_t pointer, const void* data, size_t size) {
+    if (size == 0) return true;
+    if (!space.Write(static_cast<uintptr_t>(pointer), data, size)) {
+      result.error = "nativevm: Guest scanf output fault";
+      return false;
+    }
+    return true;
+  };
+  auto write_integer = [&](uint64_t pointer, uint64_t value, size_t size) {
+    uint8_t bytes[8] = {};
+    for (size_t i = 0; i < size && i < sizeof(bytes); ++i) {
+      bytes[i] = static_cast<uint8_t>(value >> (8 * i));
+    }
+    return write_bytes(pointer, bytes, size);
+  };
+
+  // Length modifier: 0 none, 1 hh, 2 h, 3 l, 4 ll, 5 j, 6 z, 7 t, 8 L.
+  auto integer_size = [](int length) -> size_t {
+    switch (length) {
+      case 1:
+        return 1;
+      case 2:
+        return 2;
+      case 0:
+        return 4;
+      case 3:
+      case 4:
+      case 5:
+      case 6:
+      case 7:
+        return 8;
+      default:
+        return 8;
+    }
+  };
+
+  while (fp < format.size()) {
+    const unsigned char fc = static_cast<unsigned char>(format[fp]);
+    if (is_space(fc)) {
+      while (fp < format.size() &&
+             is_space(static_cast<unsigned char>(format[fp]))) {
+        ++fp;
+      }
+      skip_input_space();
+      continue;
+    }
+    if (fc != '%') {
+      if (ip >= input.size() || input[ip] != format[fp]) break;
+      ++ip;
+      ++fp;
+      continue;
+    }
+    ++fp;
+    if (fp >= format.size()) {
+      result.error = "nativevm: unterminated Guest scanf format";
+      return result;
+    }
+    if (format[fp] == '%') {
+      if (ip >= input.size() || input[ip] != '%') break;
+      ++ip;
+      ++fp;
+      continue;
+    }
+
+    bool suppress = false;
+    if (format[fp] == '*') {
+      suppress = true;
+      ++fp;
+    }
+    int width = -1;
+    if (fp < format.size() &&
+        std::isdigit(static_cast<unsigned char>(format[fp]))) {
+      width = 0;
+      while (fp < format.size() &&
+             std::isdigit(static_cast<unsigned char>(format[fp]))) {
+        if (width < 1000000)
+          width = width * 10 + (format[fp] - '0');
+        ++fp;
+      }
+    }
+    int length = 0;
+    if (fp < format.size()) {
+      const char lm = format[fp];
+      if (lm == 'h') {
+        ++fp;
+        if (fp < format.size() && format[fp] == 'h') {
+          ++fp;
+          length = 1;
+        } else {
+          length = 2;
+        }
+      } else if (lm == 'l') {
+        ++fp;
+        if (fp < format.size() && format[fp] == 'l') {
+          ++fp;
+          length = 4;
+        } else {
+          length = 3;
+        }
+      } else if (lm == 'j') {
+        ++fp;
+        length = 5;
+      } else if (lm == 'z') {
+        ++fp;
+        length = 6;
+      } else if (lm == 't') {
+        ++fp;
+        length = 7;
+      } else if (lm == 'L') {
+        ++fp;
+        length = 8;
+      }
+    }
+    if (fp >= format.size()) {
+      result.error = "nativevm: unterminated Guest scanf format";
+      return result;
+    }
+    const char conv = format[fp++];
+    saw_conversion = true;
+
+    if (conv == 'n') {
+      if (!suppress) {
+        uint64_t pointer = 0;
+        if (!read_pointer(&pointer)) {
+          result.error = arguments.error();
+          return result;
+        }
+        if (!write_integer(pointer, static_cast<uint64_t>(ip),
+                           integer_size(length))) {
+          return result;
+        }
+      }
+      continue;
+    }
+
+    std::string scanset;
+    bool scanset_negated = false;
+    if (conv == '[') {
+      bool closed = false;
+      if (fp < format.size() && format[fp] == '^') {
+        scanset_negated = true;
+        ++fp;
+      }
+      bool first = true;
+      while (fp < format.size()) {
+        char ch = format[fp++];
+        if (ch == ']' && !first) {
+          closed = true;
+          break;
+        }
+        first = false;
+        if (fp + 1 < format.size() && format[fp] == '-' &&
+            format[fp + 1] != ']') {
+          const unsigned char low = static_cast<unsigned char>(ch);
+          const unsigned char high =
+              static_cast<unsigned char>(format[fp + 1]);
+          fp += 2;
+          if (low <= high) {
+            for (unsigned int c = low; c <= high; ++c)
+              scanset.push_back(static_cast<char>(c));
+          } else {
+            scanset.push_back(ch);
+            scanset.push_back('-');
+            scanset.push_back(static_cast<char>(high));
+          }
+        } else {
+          scanset.push_back(ch);
+        }
+      }
+      if (!closed) {
+        result.error = "nativevm: unterminated Guest scanf scanset";
+        return result;
+      }
+    } else if (conv != 'c' && conv != 's' && conv != 'd' && conv != 'i' &&
+               conv != 'u' && conv != 'o' && conv != 'x' && conv != 'X' &&
+               conv != 'p' && conv != 'f' && conv != 'F' && conv != 'e' &&
+               conv != 'E' && conv != 'g' && conv != 'G' && conv != 'a' &&
+               conv != 'A') {
+      result.error = "nativevm: unsupported Guest scanf conversion";
+      return result;
+    }
+
+    if (conv != 'c' && conv != '[') skip_input_space();
+    if (ip >= input.size()) {
+      if (assigned == 0) result.result = EOF;
+      else result.result = assigned;
+      result.ok = true;
+      result.consumed = ip;
+      return result;
+    }
+
+    if (conv == 's') {
+      const size_t limit = width_limit(width);
+      size_t len = 0;
+      while (len < limit && ip + len < input.size() &&
+             !is_space(static_cast<unsigned char>(input[ip + len]))) {
+        ++len;
+      }
+      if (len == 0) break;
+      if (!suppress) {
+        uint64_t pointer = 0;
+        if (!read_pointer(&pointer)) {
+          result.error = arguments.error();
+          return result;
+        }
+        if (len > kMaxStringLength) {
+          result.error = "nativevm: Guest scanf string too large";
+          return result;
+        }
+        if (!write_bytes(pointer, input.data() + ip, len) ||
+            !write_bytes(pointer + len, "", 1)) {
+          return result;
+        }
+        ++assigned;
+      }
+      ip += len;
+      continue;
+    }
+
+    if (conv == 'c') {
+      const size_t count =
+          width < 0 ? 1 : std::min<size_t>(static_cast<size_t>(width),
+                                           input.size() - ip);
+      if (width > 0 && count < static_cast<size_t>(width)) break;
+      if (count == 0) break;
+      if (!suppress) {
+        uint64_t pointer = 0;
+        if (!read_pointer(&pointer)) {
+          result.error = arguments.error();
+          return result;
+        }
+        if (!write_bytes(pointer, input.data() + ip, count)) return result;
+        ++assigned;
+      }
+      ip += count;
+      continue;
+    }
+
+    if (conv == '[') {
+      const size_t limit = width_limit(width);
+      size_t len = 0;
+      while (len < limit && ip + len < input.size()) {
+        const unsigned char ch = static_cast<unsigned char>(input[ip + len]);
+        const bool present =
+            scanset.find(static_cast<char>(ch)) != std::string::npos;
+        if (present == scanset_negated) break;
+        ++len;
+      }
+      if (len == 0) break;
+      if (!suppress) {
+        uint64_t pointer = 0;
+        if (!read_pointer(&pointer)) {
+          result.error = arguments.error();
+          return result;
+        }
+        if (len > kMaxStringLength) {
+          result.error = "nativevm: Guest scanf scanset too large";
+          return result;
+        }
+        if (!write_bytes(pointer, input.data() + ip, len) ||
+            !write_bytes(pointer + len, "", 1)) {
+          return result;
+        }
+        ++assigned;
+      }
+      ip += len;
+      continue;
+    }
+
+    if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' ||
+        conv == 'x' || conv == 'X' || conv == 'p') {
+      const size_t limit = width_limit(width);
+      const std::string token = input.substr(ip, limit);
+      int base = 10;
+      if (conv == 'i') base = 0;
+      else if (conv == 'o') base = 8;
+      else if (conv == 'x' || conv == 'X' || conv == 'p') base = 16;
+      char *end = nullptr;
+      errno = 0;
+      unsigned long long value = 0;
+      const bool signed_conv = conv == 'd' || conv == 'i';
+      if (signed_conv) {
+        value = static_cast<unsigned long long>(
+            std::strtoll(token.c_str(), &end, base));
+      } else {
+        value = std::strtoull(token.c_str(), &end, base);
+      }
+      const size_t used = end != nullptr
+                              ? static_cast<size_t>(end - token.c_str())
+                              : static_cast<size_t>(0);
+      if (used == 0) break;
+      if (!suppress) {
+        uint64_t pointer = 0;
+        if (!read_pointer(&pointer)) {
+          result.error = arguments.error();
+          return result;
+        }
+        if (!write_integer(pointer, value,
+                           (conv == 'p') ? 8 : integer_size(length))) {
+          return result;
+        }
+        ++assigned;
+      }
+      ip += used;
+      continue;
+    }
+
+    // Floating-point conversions: f/F/e/E/g/G/a/A.
+    const size_t limit = width_limit(width);
+    const std::string token = input.substr(ip, limit);
+    char *end = nullptr;
+    errno = 0;
+    const double value = std::strtod(token.c_str(), &end);
+    const size_t used = end != nullptr
+                            ? static_cast<size_t>(end - token.c_str())
+                            : static_cast<size_t>(0);
+    if (used == 0) break;
+    if (!suppress) {
+      uint64_t pointer = 0;
+      if (!read_pointer(&pointer)) {
+        result.error = arguments.error();
+        return result;
+      }
+      if (length == 3) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        if (!write_integer(pointer, bits, 8)) return result;
+      } else if (length == 8) {
+        long double extended = static_cast<long double>(value);
+        uint8_t bytes[16] = {};
+        std::memcpy(bytes, &extended, std::min<size_t>(sizeof(extended), 16));
+        if (!write_bytes(pointer, bytes, 16)) return result;
+      } else {
+        const float narrow = static_cast<float>(value);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &narrow, sizeof(bits));
+        if (!write_integer(pointer, bits, 4)) return result;
+      }
+      ++assigned;
+    }
+    ip += used;
+  }
+
+  result.result = assigned;
+  if (assigned == 0 && saw_conversion && ip >= input.size() &&
+      result.error.empty()) {
+    // C scanf returns EOF when input ends before the first conversion.
+    bool only_matched_literals = true;
+    // Best effort: keep 0 for ordinary matching failures.
+    (void)only_matched_literals;
+  }
+  result.ok = true;
+  result.consumed = ip;
   return result;
 }
 

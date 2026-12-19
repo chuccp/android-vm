@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "nativevm/fork_mutex_reset.h"
 #include "nativevm/guest_address_space.h"
 
 namespace dexvm::nativevm {
@@ -25,6 +26,7 @@ class GuestHeapAllocator {
   uint64_t Realloc(uint64_t address, size_t new_size, std::string *error);
   void Free(uint64_t address);
   size_t UsableSize(uint64_t address) const;
+  void ResetMutexesAfterForkChild() { ResetMutexAfterForkChild(mutex_); }
 
  private:
   struct Header {

@@ -1,5 +1,6 @@
 // External ABI dispatch: DispatchMemoryAndStdio.
 #include "nativevm/external_call.h"
+#include <atomic>
 
 namespace dexvm::nativevm {
 
@@ -507,6 +508,28 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     if (written == 0) {
       return finish(set_result(0));
     }
+    {
+      static std::atomic<int> fg_log_count{0};
+      char probe[16] = {};
+      for (int i = 0; i < 8 && i < (int)written; ++i) {
+        uint8_t ch = 0;
+        address_space_.ReadU8(buffer + i, &ch);
+        probe[i] = (char)ch;
+      }
+      bool interesting = (std::memcmp(probe, "Name: a", 7) == 0) ||
+                         (std::memcmp(probe, " ding", 5) == 0) ||
+                         (std::memcmp(probe, "Name: ", 6) == 0);
+      if (interesting && fg_log_count.fetch_add(1) < 30) {
+        std::string line;
+        for (size_t i = 0; i < written && i < 200; ++i) {
+          uint8_t ch = 0; address_space_.ReadU8(buffer + i, &ch);
+          line.push_back((char)ch);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DexVmLine",
+                            "fgets count=%d written=%zu line=[%s]",
+                            count, written, line.c_str());
+      }
+    }
     if (!address_space_.WriteU8(buffer + written, 0)) {
       if (error != nullptr)
         *error = "nativevm: fgets terminator fault";
@@ -616,8 +639,95 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         file->fd >= 0 ? ::lseek(file->fd, 0, SEEK_CUR) : static_cast<off_t>(-1);
     return finish(set_result(static_cast<uint64_t>(position)));
   }
-  if (name == "fscanf") {
-    return finish(set_result(static_cast<uint64_t>(-1LL)));
+  if (name == "fscanf" || name == "__isoc99_fscanf") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file == nullptr)
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    std::string format;
+    std::string scan_error;
+    if (!ReadGuestCString(address_space_, cpu.ReadX(1), 1u << 20, &format,
+                          &scan_error)) {
+      if (error != nullptr) *error = scan_error;
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    std::string input;
+    bool seekable = false;
+    int64_t start_position = 0;
+    auto read_more = [&](const char* data, size_t size) {
+      input.append(data, size);
+    };
+    if (file->virtual_file) {
+      seekable = true;
+      start_position = static_cast<int64_t>(file->offset);
+      if (file->offset < file->bytes.size()) {
+        input.assign(file->bytes, file->offset, std::string::npos);
+      }
+    } else if (file->stream != nullptr) {
+      const long position = std::ftell(file->stream);
+      seekable = position >= 0;
+      start_position = position;
+      char buffer[4096];
+      while (input.size() < (1u << 20)) {
+        const size_t got = std::fread(buffer, 1, sizeof(buffer), file->stream);
+        if (got == 0) {
+          if (std::ferror(file->stream) != 0) file->error = true;
+          break;
+        }
+        read_more(buffer, got);
+        if (got < sizeof(buffer)) break;
+      }
+    } else if (file->fd >= 0) {
+      const off_t position = ::lseek(file->fd, 0, SEEK_CUR);
+      seekable = position >= 0;
+      start_position = static_cast<int64_t>(position);
+      char buffer[4096];
+      while (input.size() < (1u << 20)) {
+        const ssize_t got = ::read(file->fd, buffer, sizeof(buffer));
+        if (got <= 0) {
+          if (got < 0) file->error = true;
+          break;
+        }
+        read_more(buffer, static_cast<size_t>(got));
+        if (static_cast<size_t>(got) < sizeof(buffer)) break;
+      }
+    } else {
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    GuestVarargReader arguments =
+        GuestVarargReader::FromRegisters(cpu, address_space_, 2);
+    GuestScanOutput scanned = ScanGuestString(arguments, input, format);
+#if defined(__ANDROID__)
+    {
+      std::string out0;
+      if (cpu.ReadX(2) != 0)
+        ReadGuestCString(address_space_, cpu.ReadX(2), 4096, &out0, &scan_error);
+      __android_log_print(ANDROID_LOG_INFO, "DexVmScan",
+                          "fscanf tid=%u fmt=[%s] in=[%.200s] -> %d out0=[%.64s]",
+                          0u,
+                          format.c_str(), input.c_str(), scanned.result,
+                          out0.c_str());
+    }
+#endif
+    if (!scanned.ok) {
+      if (error != nullptr && !scanned.error.empty()) *error = scanned.error;
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    if (seekable) {
+      const int64_t next_position =
+          start_position + static_cast<int64_t>(scanned.consumed);
+      if (file->virtual_file) {
+        file->offset = static_cast<size_t>(
+            std::max<int64_t>(0, std::min<int64_t>(
+                                     next_position,
+                                     static_cast<int64_t>(file->bytes.size()))));
+      } else if (file->stream != nullptr) {
+        std::fseek(file->stream, static_cast<long>(next_position), SEEK_SET);
+        std::clearerr(file->stream);
+      } else if (file->fd >= 0) {
+        ::lseek(file->fd, static_cast<off_t>(next_position), SEEK_SET);
+      }
+    }
+    return finish(set_result(static_cast<uint64_t>(scanned.result)));
   }
   if (name == "strtol") {
     const std::string text = read_string(cpu.ReadX(0));
@@ -653,10 +763,14 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   if (name == "strcasestr") {
     const std::string haystack = read_string(cpu.ReadX(0));
     const std::string needle = read_string(cpu.ReadX(1));
-    auto lower = [&](unsigned char value) {
-      return finish(static_cast<char>(
-          value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value));
+    auto lower = [](unsigned char value) -> char {
+      return static_cast<char>(value >= 'A' && value <= 'Z'
+                                   ? value + ('a' - 'A')
+                                   : value);
     };
+    if (needle.empty()) {
+      return finish(set_result(cpu.ReadX(0)));
+    }
     std::string folded_haystack = haystack;
     std::string folded_needle = needle;
     for (char &value : folded_haystack) {
@@ -804,6 +918,26 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       }
     }
 #if defined(__ANDROID__)
+    {
+      static std::atomic<int> fr_log_count{0};
+      if (read >= 4 && fr_log_count.fetch_add(1) < 50) {
+        std::string chunk;
+        for (size_t i = 0; i < read && i < 90; ++i) {
+          uint8_t ch = 0; address_space_.ReadU8(buffer + i, &ch);
+          chunk.push_back((char)ch);
+        }
+        std::string clean;
+        for (char c : chunk) {
+          if (c == '\r') clean += "\\r";
+          else if (c == '\n') clean += "\\n";
+          else clean.push_back(c);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DexVmLine",
+                            "fread req=%zu read=%zu handle=%llu data=[%s]",
+                            requested, read, (unsigned long long)cpu.ReadX(3),
+                            clean.c_str());
+      }
+    }
     if (read == 0 && count != 0 && file->error) {
       __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
                           "fread returned zero size=%llu count=%llu errno=%d",
@@ -980,6 +1114,19 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   if (name == "snprintf" || name == "__snprintf_chk") {
     const uint64_t format_address =
         name == "snprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
+    {
+      std::string fmtprobe = read_string(format_address);
+      std::string argprobe = read_string(cpu.ReadX(name == "snprintf" ? 3 : 5));
+      if (argprobe.rfind("assets/ZH-template/gx_explore", 0) == 0 ||
+          fmtprobe.rfind("assets/ZH-template/gx_explore", 0) == 0) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmTrunc",
+                            "snprintf dst=%llx cap=%llu fmt=[%s] arg=[%s] lr=%llx",
+                            (unsigned long long)cpu.ReadX(0),
+                            (unsigned long long)cpu.ReadX(1), fmtprobe.c_str(),
+                            argprobe.c_str(),
+                            (unsigned long long)cpu.ReadX(30));
+      }
+    }
     const unsigned first_gp = name == "snprintf" ? 3 : 5;
     std::string formatted;
     uint64_t result = 0;

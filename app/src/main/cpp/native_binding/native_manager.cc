@@ -1222,6 +1222,9 @@ bool NativeManager::LoadGuestNativeLibrary(
         duration_cast<milliseconds>(load_finished - load_started).count();
     const auto onload_ms =
         duration_cast<milliseconds>(onload_finished - onload_started).count();
+    __android_log_print(ANDROID_LOG_INFO, "DexVmLoadRange",
+                        "%s base=0x%llx", guest_virtual_path.c_str(),
+                        static_cast<unsigned long long>(loaded.module_base));
     __android_log_print(ANDROID_LOG_INFO, "DexVmLoad",
                         "%s load_map=%lldms jni_onload=%lldms steps=%llu ok=%d",
                         guest_virtual_path.c_str(),

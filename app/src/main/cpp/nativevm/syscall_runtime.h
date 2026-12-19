@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 
+#include "nativevm/fork_mutex_reset.h"
 #include "nativevm/guest_thread.h"
 
 namespace dexvm::nativevm {
@@ -474,6 +475,17 @@ private:
   uint32_t process_virtual_group_id_ = 0;
   uint32_t process_virtual_session_id_ = 0;
   bool path_forked_child_ = false;
+
+ public:
+  void ResetMutexesAfterForkChild() {
+    ResetMutexAfterForkChild(fd_mutex_);
+    for (auto &entry : files_) {
+      if (entry.second.event) ResetMutexAfterForkChild(entry.second.event->mutex);
+      if (entry.second.timer) ResetMutexAfterForkChild(entry.second.timer->mutex);
+      if (entry.second.ashmem) ResetMutexAfterForkChild(entry.second.ashmem->mutex);
+      if (entry.second.memfd) ResetMutexAfterForkChild(entry.second.memfd->mutex);
+    }
+  }
 };
 
 } // namespace dexvm::nativevm

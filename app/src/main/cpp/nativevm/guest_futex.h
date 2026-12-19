@@ -9,6 +9,8 @@
 #include <memory>
 #include <mutex>
 
+#include "nativevm/fork_mutex_reset.h"
+
 namespace dexvm::nativevm {
 
 class GuestThread;
@@ -30,6 +32,7 @@ class GuestFutexTable {
               unsigned requeue_count);
   void Cancel(GuestThread* thread);
   size_t WaiterCount(uint64_t address) const;
+  void ResetMutexesAfterForkChild() { ResetMutexAfterForkChild(mutex_); }
 
  private:
   struct Waiter {

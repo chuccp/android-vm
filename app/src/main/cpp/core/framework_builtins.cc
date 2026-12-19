@@ -1881,6 +1881,12 @@ void ApplyApiStubs(ClassLinker* linker, bool dex_classes_only) {
         fn = ReturnNull;
         break;
     }
+    // removeDetachedView(V, Z)：RecyclerView/ViewPager2 回收子 View 的关键语义，
+    // 不能退化成 NoOp，否则 mChildren/mParent 状态不一致会打断 tab 切换重排。
+    if (strcmp(desc, "Landroid/view/ViewGroup;") == 0 &&
+        strcmp(name, "removeDetachedView") == 0) {
+      fn = VGRemoveDetachedView;
+    }
     AddIntrinsicMethod(klass, name, std::move(params), ret,
                        kAccPublic | (is_static ? kAccStatic : 0), fn);
   };

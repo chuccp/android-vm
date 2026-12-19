@@ -1,4 +1,5 @@
 #include "nativevm/native_runtime.h"
+#include "nativevm/fork_mutex_reset.h"
 
 #include <sys/mman.h>
 #if defined(__ANDROID__)
@@ -56,6 +57,21 @@ bool NativeRuntime::CheckPendingBoundaryThunk(void* ctx, A64Cpu& cpu,
                                               std::string* error) {
   auto* self = static_cast<NativeRuntime*>(ctx);
   return self->signals_ == nullptr || self->signals_->CheckPending(cpu, error);
+}
+
+void NativeRuntime::ResetMutexesAfterForkChild() {
+  // 注意：不重置 native_call_mutex_。fork 发生在当前线程持有的递归锁内，
+  // 该锁的 owner 就是 fork 后唯一存活的线程，保留它以便调用栈正常解锁。
+  ResetMutexAfterForkChild(environment_mutex_);
+  ResetMutexAfterForkChild(allocation_mutex_);
+  ResetMutexAfterForkChild(file_mutex_);
+  ResetMutexAfterForkChild(pthread_key_mutex_);
+  ResetMutexAfterForkChild(process_children_mutex_);
+  address_space_.ResetMutexesAfterForkChild();
+  if (guest_heap_) guest_heap_->ResetMutexesAfterForkChild();
+  if (threads_) threads_->ResetMutexesAfterForkChild();
+  if (signals_) signals_->ResetMutexesAfterForkChild();
+  if (syscalls_) syscalls_->ResetMutexesAfterForkChild();
 }
 
 NativeRuntime::NativeRuntime()
@@ -1317,6 +1333,50 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
   NativeExternalTraceRecord(name);
   GuestThread *current_thread = threads_->Current();
 #if defined(__ANDROID__)
+  {
+    static thread_local int ext_trace_budget = 800;
+    if (current_thread != nullptr && ext_trace_budget > 0) {
+      --ext_trace_budget;
+      __android_log_print(ANDROID_LOG_INFO, "DexVmExtT",
+          "tid=%u name=%s a0=%llx a1=%llx a2=%llx a3=%llx lr=%llx sp=%llx",
+          current_thread->tid(), name.c_str(),
+          (unsigned long long)cpu.ReadX(0), (unsigned long long)cpu.ReadX(1),
+          (unsigned long long)cpu.ReadX(2), (unsigned long long)cpu.ReadX(3),
+          (unsigned long long)cpu.ReadX(30),
+          (unsigned long long)cpu.context().sp);
+      static thread_local int detail_budget = 800;
+      if (detail_budget > 0 && (name == "strcmp" || name == "strncmp" ||
+                                name == "access" || name == "fopen" || name == "open" || name == "opendir" ||
+                                name == "stat" || name == "lstat" || name == "__system_property_get" || name == "dlopen" ||
+                                (name == "memcpy" && cpu.ReadX(2) >= 4))) {
+        --detail_budget;
+        char b0[96] = {}, b1[96] = {}, h0[32] = {};
+        auto read_str = [&](uint64_t addr, char* out, size_t cap) {
+          if (addr == 0) return;
+          size_t n = 0;
+          for (; n + 1 < cap && n < 80; ++n) {
+            uint8_t ch = 0;
+            if (!address_space_.Read(addr + n, &ch, 1)) break;
+            out[n] = (ch >= 32 && ch < 127) ? static_cast<char>(ch) : '.';
+          }
+        };
+        read_str(cpu.ReadX(0), b0, sizeof(b0));
+        if (name == "memcpy") read_str(cpu.ReadX(1), b1, sizeof(b1));
+        else read_str(cpu.ReadX(1), b1, sizeof(b1));
+        for (int hi = 0; hi < 8; ++hi) {
+          uint8_t ch = 0;
+          if (!address_space_.Read(cpu.ReadX(1) + hi, &ch, 1)) break;
+          std::snprintf(h0 + hi * 3, 4, "%02x ", ch);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DexVmExtD",
+            "tid=%u %s len=%llx s0=[%s] s1=[%s] s1hex=[%s]",
+            current_thread->tid(), name.c_str(),
+            (unsigned long long)cpu.ReadX(2), b0, b1, h0);
+      }
+    }
+  }
+#endif
+#if defined(__ANDROID__)
   if (current_thread != nullptr && !current_thread->is_main() &&
       name != "memcpy" && name != "memset" && name != "memmove" &&
       name != "strlen" && name != "strcmp" && name != "strncmp") {
@@ -1375,6 +1435,24 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     const uint64_t source = cpu.ReadX(1);
     const uint64_t count = cpu.ReadX(2);
     if (count == 0) { cpu.SetReturnValue(destination); return true; }
+    {
+      char probe[32] = {};
+      bool ok = true;
+      for (int i = 0; i < 30; ++i) {
+        uint8_t ch = 0;
+        if (!address_space_.ReadU8(source + i, &ch)) { ok = false; break; }
+        probe[i] = static_cast<char>(ch);
+        if (!ch) { ok = false; break; }
+      }
+      if (ok && std::memcmp(probe, "assets/ZH-template/gx_explore", 29) == 0) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmTrunc",
+                            "memcpy dst=%llx src=%llx n=%llu lr=%llx sp=%llx",
+                            (unsigned long long)destination, (unsigned long long)source,
+                            (unsigned long long)count,
+                            (unsigned long long)cpu.ReadX(30),
+                            (unsigned long long)cpu.ReadX(31));
+      }
+    }
     const bool fast = address_space_.ReadableBytesFrom(source, count) >= count &&
                       address_space_.WritableBytesFrom(destination) >= count;
     if (!fast && (!address_space_.IsReadable(source, count) ||
@@ -1405,7 +1483,26 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
   }
   if (route == kRouteStrlen || (route == 0 && name == "strlen")) {
     if (route == 0) remember_route(kRouteStrlen);
-    cpu.SetReturnValue(GuestCStringLength(cpu.ReadX(0)));
+    const uint64_t addr = cpu.ReadX(0);
+    const uint64_t len = GuestCStringLength(addr);
+    {
+      char probe[32] = {};
+      bool ok = true;
+      for (int i = 0; i < 30; ++i) {
+        uint8_t ch = 0;
+        if (!address_space_.ReadU8(addr + i, &ch)) { ok = false; break; }
+        probe[i] = static_cast<char>(ch);
+        if (!ch) { ok = false; break; }
+      }
+      if (ok && std::memcmp(probe, "assets/ZH-template/gx_explore", 29) == 0) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmTrunc",
+                            "strlen addr=%llx len=%llu lr=%llx sp=%llx",
+                            (unsigned long long)addr, (unsigned long long)len,
+                            (unsigned long long)cpu.ReadX(30),
+                            (unsigned long long)cpu.ReadX(31));
+      }
+    }
+    cpu.SetReturnValue(len);
     return true;
   }
   if (route == kRouteString) {

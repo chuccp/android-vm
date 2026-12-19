@@ -695,8 +695,10 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
         }
       }
     }
-    // DUP (element): broadcast Vn.T[index] to every lane of Vd.
-    if ((instruction & 0xFFE0FC00u) == 0x4E000400u) {
+    // DUP (element): broadcast Vn.T[index] to every lane of Vd. The source
+    // lane index addresses all 128 bits of Vn even when Q=0 selects a 64-bit
+    // destination.
+    if ((instruction & 0xBFE0FC00u) == 0x0E000400u) {
       const unsigned imm5 = (instruction >> 16) & 0x1Fu;
       if (imm5 != 0) {
         unsigned size = 0;
@@ -707,7 +709,7 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
           const size_t src_off = static_cast<size_t>(index) * elem;
           const size_t vector_size =
               (instruction & 0x40000000u) != 0 ? 16u : 8u;
-          if (src_off + elem <= vector_size && elem <= vector_size) {
+          if (src_off + elem <= 16 && elem <= vector_size) {
             const int rd = static_cast<int>(instruction & 0x1Fu);
             const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
             uint64_t value = 0;
@@ -776,6 +778,41 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
         *handled = true;
         return true;
       }
+    }
+    // Advanced SIMD table lookup: TBL/TBX (single or multiple 16-byte tables).
+    const uint32_t tbl = instruction & 0xBFE09C00u;
+    if (tbl == 0x0E000000u || tbl == 0x0E001000u) {
+      const bool extend = tbl == 0x0E001000u;
+      const bool wide = (instruction & 0x40000000u) != 0;
+      const size_t vector_size = wide ? 16u : 8u;
+      const unsigned table_count = ((instruction >> 13) & 0x3u) + 1u;
+      const int rd = static_cast<int>(instruction & 0x1Fu);
+      const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+      const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
+      uint8_t index[16] = {};
+      uint8_t tables[4][16] = {};
+      uint8_t out[16] = {};
+      std::memcpy(index, context_.vector[rm], 16);
+      std::memcpy(out, context_.vector[rd], 16);
+      for (unsigned ti = 0; ti < table_count; ++ti) {
+        std::memcpy(tables[ti], context_.vector[(rn + ti) & 31], 16);
+      }
+      for (size_t i = 0; i < vector_size; ++i) {
+        const unsigned idx = index[i];
+        if (idx < table_count * 16u) {
+          out[i] = tables[idx / 16u][idx % 16u];
+        } else if (!extend) {
+          out[i] = 0;
+        }
+      }
+      if (wide) {
+        std::memcpy(context_.vector[rd], out, 16);
+      } else {
+        std::memcpy(context_.vector[rd], out, 8);
+      }
+      context_.pc += 4;
+      *handled = true;
+      return true;
     }
     const uint32_t bitwise = instruction & 0xBFE0FC00u;
     const bool bw_and = bitwise == 0x0E201C00u;
@@ -2392,7 +2429,7 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     const unsigned index = imm5 >> (size + 1);
     const size_t element_size = size_t{1} << size;
     const size_t vector_size = (instruction & 0x40000000u) != 0 ? 16u : 8u;
-    if (index * element_size >= vector_size) {
+    if (imm5 == 0 || index * element_size + element_size > 16) {
       if (error != nullptr) *error = "nativevm: invalid SIMD DUP lane";
       *handled = true; return Fault(A64FaultKind::kIll, current_pc, "SIMD DUP lane", error);
     }
@@ -2402,6 +2439,7 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     std::memcpy(&value,
                 context_.vector[source] + index * element_size,
                 element_size);
+    std::memset(context_.vector[destination], 0, 16);
     for (size_t offset = 0; offset < vector_size; offset += element_size) {
       std::memcpy(context_.vector[destination] + offset, &value, element_size);
     }

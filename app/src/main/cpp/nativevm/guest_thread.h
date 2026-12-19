@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "nativevm/a64_cpu.h"
+#include "nativevm/fork_mutex_reset.h"
 #include "nativevm/a64_thread_context.h"
 #include "nativevm/guest_address_space.h"
 #include "nativevm/guest_futex.h"
@@ -154,6 +155,11 @@ class GuestThread {
   // fd sets.
   int cancellation_wake_fd() const { return cancellation_wake_read_fd_; }
   void NotifyCancellation();
+  void ResetMutexesAfterForkChild() {
+    ResetMutexAfterForkChild(metadata_mutex_);
+    ResetMutexAfterForkChild(cleanup_mutex_);
+    ResetMutexAfterForkChild(completion_mutex_);
+  }
 
  private:
   friend class GuestThreadManager;
@@ -373,6 +379,7 @@ class GuestThreadManager {
   void SetBoundaryCheck(A64Cpu::BoundaryCheck check, void* ctx = nullptr);
   void SetFaultHandler(A64Cpu::FaultHandler handler);
   void StopAll() { Shutdown(); }
+  void ResetMutexesAfterForkChild();
 
  private:
   GuestThread* CreateThread(bool main, const GuestThreadAttributes& attributes,

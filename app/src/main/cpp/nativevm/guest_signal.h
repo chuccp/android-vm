@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "nativevm/a64_cpu.h"
+#include "nativevm/fork_mutex_reset.h"
 #include "nativevm/guest_thread.h"
 
 namespace dexvm::nativevm {
@@ -54,6 +55,9 @@ class GuestSignalDispatcher {
     uint64_t alternate_stack = 0;
     uint64_t alternate_size = 0;
     uint32_t alternate_flags = 0;
+    // 当前线程正在执行 guest 信号处理程序的嵌套层数。同步故障在 handler 内
+    // 再次触发时不能无限递归 Deliver（否则会打爆宿主栈），超过上限按未处理处理。
+    int signal_depth = 0;
   };
 
   ThreadState& StateFor(GuestThread* thread);
@@ -70,6 +74,13 @@ class GuestSignalDispatcher {
   bool WriteSet(uint64_t address, uint64_t mask);
   bool ReadSet(uint64_t address, uint64_t* mask) const;
   void PostSignal(int signal_number, GuestThread* thread);
+  public:
+  void ResetMutexesAfterForkChild() {
+    ResetMutexAfterForkChild(mutex_);
+    ResetMutexAfterForkChild(timer_mutex_);
+    ResetMutexAfterForkChild(stop_mutex_);
+  }
+ private:
   void StartTimer(GuestThread* target,
                   std::chrono::microseconds value,
                   std::chrono::microseconds interval);

@@ -684,3 +684,7 @@ DEXVM_STUB("Ljava/util/TimeZone;", "getAvailableIDs", "I", "[Ljava/lang/String;"
 DEXVM_STUB("Ljava/util/concurrent/ExecutorService;", "invokeAll", "Ljava/util/Collection;|J|Ljava/util/concurrent/TimeUnit;", "Ljava/util/List;", false)
 DEXVM_STUB("Ljava/util/concurrent/ExecutorService;", "invokeAny", "Ljava/util/Collection;|J|Ljava/util/concurrent/TimeUnit;", "Ljava/lang/Object;", false)
 
+
+DEXVM_STUB("Landroid/webkit/WebSettings;", "setDisplayZoomControls", "Z", "V", false)
+DEXVM_STUB("Landroid/view/Window;", "setBackgroundDrawableResource", "I", "V", false)
+DEXVM_STUB("Landroid/view/ViewGroup;", "removeDetachedView", "Landroid/view/View;|Z", "V", false)

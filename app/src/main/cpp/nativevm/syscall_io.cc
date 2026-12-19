@@ -1,3 +1,4 @@
+#include <android/log.h>
 #include "nativevm/syscall_runtime.h"
 #include "nativevm/guest_signal.h"
 #include "nativevm/syscall_internal.h"
@@ -153,6 +154,11 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
   const int host_fd = ::openat(AT_FDCWD, resolved.host_path.c_str(),
                                HostOpenFlags(static_cast<int>(arguments[2])),
                                static_cast<mode_t>(arguments[3]));
+#if defined(__ANDROID__)
+  if (guest_path.find(".apk") != std::string::npos)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmOpenT", "guest=%s host=%s fd=%d",
+                        guest_path.c_str(), resolved.host_path.c_str(), host_fd);
+#endif
   if (host_fd < 0) return GuestSyscallResult::Error(errno);
   if (creating_new_file) {
     const mode_t guest_mode =
@@ -1424,6 +1430,11 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
         break;
       consumed += static_cast<size_t>(read_size);
     }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmMmapT",
+                        "addr=%p size=%zu consumed=%zu fd=%llu", memory, size,
+                        consumed, static_cast<unsigned long long>(arguments[4]));
+#endif
     if (!address_space_.Protect(reinterpret_cast<uint64_t>(memory), size,
                                 requested_protection, nullptr)) {
       address_space_.Unmap(reinterpret_cast<uint64_t>(memory), size, nullptr);

@@ -1,6 +1,9 @@
 // External ABI dispatch: DispatchProcessFilesystem.
 #include "nativevm/external_call.h"
 
+
+extern "C" void dexvm_mark_fork_child_logging_suppressed();
+
 namespace dexvm::nativevm {
 
 bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
@@ -607,6 +610,9 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     errno = 0;
     const pid_t pid = ::fork();
     if (pid == 0) {
+      dexvm_mark_fork_child_logging_suppressed();
+      cpu.PrivatizeJitCodeAfterForkChild();
+      owner.ResetMutexesAfterForkChild();
       forked_child_process_ = true;
       process_virtual_parent_pid_ = process_virtual_pid_ != 0
                                         ? process_virtual_pid_
@@ -638,6 +644,9 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     errno = 0;
     const pid_t pid = ::fork();
     if (pid == 0) {
+      dexvm_mark_fork_child_logging_suppressed();
+      cpu.PrivatizeJitCodeAfterForkChild();
+      owner.ResetMutexesAfterForkChild();
       forked_child_process_ = true;
       process_virtual_parent_pid_ = process_virtual_pid_ != 0
                                         ? process_virtual_pid_
@@ -890,7 +899,46 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     return finish(set_syscall_error(ENOTSUP));
 #endif
   }
-  if (name == "sscanf" || name == "swprintf")
+  if (name == "sscanf" || name == "vsscanf") {
+    std::string input;
+    std::string format;
+    std::string scan_error;
+    if (!ReadGuestCString(address_space_, cpu.ReadX(0), 1u << 20, &input,
+                          &scan_error) ||
+        !ReadGuestCString(address_space_, cpu.ReadX(1), 1u << 20, &format,
+                          &scan_error)) {
+      if (error != nullptr) *error = scan_error;
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    GuestVarargReader arguments =
+        name == "sscanf"
+            ? GuestVarargReader::FromRegisters(cpu, address_space_, 2)
+            : GuestVarargReader::FromVaList(cpu, address_space_, cpu.ReadX(2));
+    if (!arguments.error().empty()) {
+      if (error != nullptr) *error = arguments.error();
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    GuestScanOutput scanned = ScanGuestString(arguments, input, format);
+#if defined(__ANDROID__)
+    {
+      std::string out0, out1;
+      ReadGuestCString(address_space_, cpu.ReadX(2), 4096, &out0, &scan_error);
+      if (cpu.ReadX(3) != 0)
+        ReadGuestCString(address_space_, cpu.ReadX(3), 4096, &out1, &scan_error);
+      __android_log_print(ANDROID_LOG_INFO, "DexVmScan",
+                          "sscanf tid=%u fmt=[%s] in=[%.200s] -> %d out0=[%.64s] out1=[%.64s]",
+                          0u,
+                          format.c_str(), input.c_str(), scanned.result,
+                          out0.c_str(), out1.c_str());
+    }
+#endif
+    if (!scanned.ok) {
+      if (error != nullptr && !scanned.error.empty()) *error = scanned.error;
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    return finish(set_result(static_cast<uint64_t>(scanned.result)));
+  }
+  if (name == "swprintf")
     return finish(set_result(0));
   if (name == "atof") {
     const std::string text = read_string(cpu.ReadX(0));

@@ -904,26 +904,14 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
   // （getTheme().obtainStyledAttributes(attrs)）；set 非 null = XML 属性集面。
   // 参数形：([I) / (AttributeSet,[I) / (AttributeSet,[I,I,I)；attrs 恒在 index 1
   // （含 set 重载）或 0（纯 [I）。
-  size_t attrs_idx = 0;
-  if (n >= 2 && args[1].ref != nullptr && args[1].ref->klass != nullptr &&
-      args[1].ref->klass->descriptor == "[I") {
-    attrs_idx = 1;
-  } else {
-    for (size_t i = 0; i < n; i++) {
-      if (args[i].ref != nullptr && args[i].ref->klass != nullptr &&
-          args[i].ref->klass->descriptor == "[I") {
-        attrs_idx = i;
-        break;
-      }
-    }
-  }
+  // 入参布局由重载决定：([I) 时 attrs 在 0；带 AttributeSet 的重载 attrs 恒在
+  // 1，且 args[2]/args[3] 是 int（如 0x7f04xxxx 这类资源 id）。Value 无类型标签，
+  // 不能遍历所有参数把 .ref 当指针解引用，否则会把 int 实参当对象指针崩溃。
+  size_t attrs_idx = (n >= 2) ? 1 : 0;
   bool set_null = true;
-  if (n >= 2) {
+  if (n >= 2 && args[0].ref != nullptr) {
     // 带 AttributeSet 重载：set 为 args[0]，null = 落主题链
-    if (args[0].ref != nullptr && args[0].ref->klass != nullptr &&
-        args[0].ref->klass->descriptor != "[I") {
-      set_null = false;
-    }
+    set_null = false;
   }
   if (set_null) {
     bool tok = true;
@@ -938,13 +926,11 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
     *ok = false;
     return r;
   }
-  // attrs 数组 = 最后一个 [I 参数（各重载一致）
   ObjHeader* attrs_ref = nullptr;
-  for (size_t i = 0; i < n; i++) {
-    if (args[i].ref != nullptr && args[i].ref->klass != nullptr &&
-        args[i].ref->klass->descriptor == "[I") {
-      attrs_ref = args[i].ref;
-    }
+  if (attrs_idx < n && args[attrs_idx].ref != nullptr &&
+      args[attrs_idx].ref->klass != nullptr &&
+      args[attrs_idx].ref->klass->descriptor == "[I") {
+    attrs_ref = args[attrs_idx].ref;
   }
   VClass* int_arr = state.linker->FindClass("[I");
   if (int_arr == nullptr) {
@@ -1533,12 +1519,12 @@ Value ThemeObtainStyledSet(VMState& state, VObject* self, const Value* args, siz
   (void)self;
   *ok = true;
   Value r{};
+  // 两个重载 (AttributeSet,[I) / (AttributeSet,[I,I,I) 的 attrs 都在 args[1]；
+  // 其余参数是 int（资源 id），不能当指针解引用。
   ObjHeader* attrs_ref = nullptr;
-  for (size_t i = 0; i < n; i++) {
-    if (args[i].ref != nullptr && args[i].ref->klass != nullptr &&
-        args[i].ref->klass->descriptor == "[I") {
-      attrs_ref = args[i].ref;
-    }
+  if (n >= 2 && args[1].ref != nullptr && args[1].ref->klass != nullptr &&
+      args[1].ref->klass->descriptor == "[I") {
+    attrs_ref = args[1].ref;
   }
   if (attrs_ref == nullptr) return r;
   // 复用 Context 空值口径（attrs 数组即参数）

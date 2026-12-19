@@ -80,6 +80,8 @@ public:
                                 const uint64_t *arguments, size_t count);
   using GuestLibraryLoader =
       std::function<NativeLoadResult(const std::string &guest_path)>;
+  // Guest fork 子进程里只有当前线程存活；把可能被已消失线程持有的 VM 锁重置为未锁定态。
+  void ResetMutexesAfterForkChild();
   void SetGuestLibraryLoader(GuestLibraryLoader loader) {
     guest_library_loader_ = std::move(loader);
   }

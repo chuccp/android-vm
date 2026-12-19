@@ -1,4 +1,9 @@
 #include "nativevm/syscall_runtime.h"
+
+#include <atomic>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #include "nativevm/guest_signal.h"
 #include "nativevm/syscall_internal.h"
 
@@ -25,6 +30,20 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
                                                     const Arguments &arguments,
                                                     A64Cpu &cpu,
                                                     GuestThread *thread) {
+#if defined(__ANDROID__)
+  {
+    static thread_local int tr_budget = 400;
+    if (tr_budget > 0) {
+      --tr_budget;
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSysT",
+          "tid=%u num=%llu a0=%llx a1=%llx a2=%llx a3=%llx a4=%llx a5=%llx",
+          thread ? thread->tid() : 0u, (unsigned long long)number,
+          (unsigned long long)arguments[0], (unsigned long long)arguments[1],
+          (unsigned long long)arguments[2], (unsigned long long)arguments[3],
+          (unsigned long long)arguments[4], (unsigned long long)arguments[5]);
+    }
+  }
+#endif
   switch (number) {
   case kPoll:
     return Poll(arguments[0], arguments[1], static_cast<int>(arguments[2]));
@@ -481,6 +500,21 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     return result;
   }
   default:
+#if defined(__ANDROID__)
+    if (number < 200 && number != 0) {
+      static std::atomic<uint64_t> seen{0};
+      const uint64_t bit = number < 64 ? (uint64_t{1} << number) : 0;
+      const uint64_t prev = bit ? seen.fetch_or(bit) : 0;
+      if (bit == 0 || (prev & bit) == 0) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
+            "syscall ENOSYS num=%llu args=%llx,%llx,%llx,%llx,%llx,%llx",
+            (unsigned long long)number,
+            (unsigned long long)arguments[0], (unsigned long long)arguments[1],
+            (unsigned long long)arguments[2], (unsigned long long)arguments[3],
+            (unsigned long long)arguments[4], (unsigned long long)arguments[5]);
+      }
+    }
+#endif
     return GuestSyscallResult::Error(ENOSYS);
   }
 }

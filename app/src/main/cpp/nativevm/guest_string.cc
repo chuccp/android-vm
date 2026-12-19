@@ -9,6 +9,9 @@
 #include <vector>
 
 #include "nativevm/guest_format.h"
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 namespace dexvm::nativevm {
 namespace {
@@ -134,6 +137,44 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
   if (name == "strncpy") {
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t count = cpu.ReadX(2);
+    {
+      char probe[32] = {};
+      bool ok = true;
+      for (int i = 0; i < 30; ++i) {
+        uint8_t ch = 0;
+        if (!address_space.ReadU8(cpu.ReadX(1) + i, &ch)) { ok = false; break; }
+        probe[i] = static_cast<char>(ch);
+        if (!ch) { ok = false; break; }
+      }
+      if (ok && std::memcmp(probe, "assets/ZH-template/gx_explore", 29) == 0) {
+        uint64_t src_len = 0;
+        while (src_len < 240) {
+          uint8_t ch = 0;
+          if (!address_space.ReadU8(cpu.ReadX(1) + src_len, &ch) || !ch) break;
+          ++src_len;
+        }
+        uint64_t base_len = 0;
+        while (base_len < 240) {
+          uint8_t ch = 0;
+          if (!address_space.ReadU8(cpu.ReadX(19) + base_len, &ch) || !ch) break;
+          ++base_len;
+        }
+        std::string x19str;
+        for (uint64_t i = 0; i < 100; ++i) {
+          uint8_t ch = 0;
+          if (!address_space.ReadU8(cpu.ReadX(19) + i, &ch) || !ch) break;
+          x19str.push_back(static_cast<char>(ch));
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DexVmTrunc",
+                            "strncpy dst=%llx n=%llu lr=%llx x19=%llx xlen=%llu x23=%llu srclen=%llu x19=[%s]",
+                            (unsigned long long)destination, (unsigned long long)count,
+                            (unsigned long long)cpu.ReadX(30),
+                            (unsigned long long)cpu.ReadX(19),
+                            (unsigned long long)base_len,
+                            (unsigned long long)cpu.ReadX(23),
+                            (unsigned long long)src_len, x19str.c_str());
+      }
+    }
     // C 语义：n == 0 时不访问 dst/src（dst 可为任意值），直接返回 dst。
     if (count == 0) {
       cpu.SetReturnValue(destination);

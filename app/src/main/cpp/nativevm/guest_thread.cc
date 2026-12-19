@@ -689,4 +689,26 @@ void GuestThreadManager::NotifyCancellationWaiters() {
     barrier->changed.notify_all();
 }
 
+void GuestThreadManager::ResetMutexesAfterForkChild() {
+  ResetMutexAfterForkChild(mutex_);
+  ResetMutexAfterForkChild(sync_mutex_);
+  ResetMutexAfterForkChild(tls_mutex_);
+  futex_table_.ResetMutexesAfterForkChild();
+  for (auto &entry : threads_) {
+    if (entry.second) entry.second->ResetMutexesAfterForkChild();
+  }
+  for (auto &entry : mutexes_) {
+    if (entry.second) ResetMutexAfterForkChild(entry.second->native);
+  }
+  for (auto &entry : rwlocks_) {
+    if (entry.second) ResetMutexAfterForkChild(entry.second->gate);
+  }
+  for (auto &entry : barriers_) {
+    if (entry.second) ResetMutexAfterForkChild(entry.second->gate);
+  }
+  for (auto &entry : once_controls_) {
+    if (entry.second) ResetMutexAfterForkChild(entry.second->gate);
+  }
+}
+
 } // namespace dexvm::nativevm

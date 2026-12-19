@@ -14,6 +14,13 @@ struct GuestFormatOutput {
   std::string error;
 };
 
+struct GuestScanOutput {
+  bool ok = false;
+  int result = 0;
+  size_t consumed = 0;
+  std::string error;
+};
+
 class GuestVarargReader {
  public:
   static GuestVarargReader FromRegisters(A64Cpu& cpu,
@@ -53,5 +60,9 @@ bool ReadGuestCString(GuestAddressSpace& address_space, uint64_t address,
 
 GuestFormatOutput FormatGuestString(GuestVarargReader& arguments,
                                     const std::string& format);
+
+GuestScanOutput ScanGuestString(GuestVarargReader& arguments,
+                                const std::string& input,
+                                const std::string& format);
 
 }  // namespace dexvm::nativevm

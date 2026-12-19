@@ -8,6 +8,10 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <cstdio>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #include <limits>
 #include <string_view>
 #include <vector>
@@ -211,6 +215,13 @@ bool GuestSignalDispatcher::Deliver(int signal_number, GuestThread* thread,
     cpu.RequestThreadExit(static_cast<uint64_t>(128 + signal_number));
     return true;
   }
+  if (state.signal_depth >= 8) {
+    if (error != nullptr) {
+      *error = "nativevm: Guest signal recursion limit (signal=" +
+               std::to_string(signal_number) + ")";
+    }
+    return false;
+  }
   uint64_t frame = state.frame;
   if (frame == 0) {
     void* allocation = address_space_.Reserve(
@@ -280,6 +291,27 @@ bool GuestSignalDispatcher::Deliver(int signal_number, GuestThread* thread,
     cpu.context().sp =
         (state.alternate_stack + state.alternate_size) & ~uint64_t{15};
   }
+  // 故障上下文可能是 sp=0（例如 guest 线程上下文已损坏）。此时若仍调用
+  // handler，handler 首条压栈指令会再次缺页，继续进入 Deliver 形成无限嵌套，
+  // 最终以宿主栈溢出 SIGSEGV 杀死整个 VM 进程。这里直接按投递失败处理。
+  const uint64_t handler_sp = cpu.context().sp;
+  if (handler_sp < 32 || !address_space_.Contains(handler_sp - 16)) {
+    cpu.context().sp = original_sp;
+    if (error != nullptr) {
+      *error = "nativevm: Guest signal stack invalid (signal=" +
+               std::to_string(signal_number) + ", sp=0x" + [&] {
+                 char text[32];
+                 std::snprintf(text, sizeof(text), "%llx",
+                               static_cast<unsigned long long>(handler_sp));
+                 return std::string(text);
+               }() + ")";
+    }
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    StateFor(thread).signal_depth = state.signal_depth + 1;
+  }
   A64CallResult result = cpu.CallNested(action.handler, arguments);
   cpu.context().sp = original_sp;
   if (apply_context) {
@@ -313,6 +345,7 @@ bool GuestSignalDispatcher::Deliver(int signal_number, GuestThread* thread,
     std::lock_guard<std::mutex> lock(mutex_);
     ThreadState& mutable_state = StateFor(thread);
     mutable_state.blocked = state.blocked;
+    mutable_state.signal_depth = state.signal_depth;
     if ((action.flags & kSaResetHand) != 0) {
       actions_.erase(signal_number);
     }
@@ -334,12 +367,48 @@ bool GuestSignalDispatcher::HandleFault(A64FaultKind kind, A64Cpu& cpu,
     std::lock_guard<std::mutex> lock(mutex_);
     auto action = actions_.find(signal_number);
     if (action == actions_.end() || action->second.handler <= 1) {
+#if defined(__ANDROID__)
+      {
+        const A64ThreadContext& c = cpu.context();
+        std::string tr = NativeBlockTraceString();
+        const char* tail = tr.size() > 600 ? tr.c_str() + tr.size() - 600 : tr.c_str();
+        char fbuf[512]; int fpos = 0;
+        uint64_t fp = c.x[29];
+        for (int fi = 0; fi < 8 && fp >= 16; ++fi) {
+          uint64_t nfp = 0, lr = 0;
+          if (!address_space_.ReadU64(fp, &nfp) || !address_space_.ReadU64(fp + 8, &lr)) break;
+          fpos += std::snprintf(fbuf + fpos, sizeof(fbuf) - fpos, " %llx:%llx", (unsigned long long)fp, (unsigned long long)lr);
+          if (nfp <= fp || nfp - fp > 0x10000) break;
+          fp = nfp;
+        }
+        __android_log_print(ANDROID_LOG_ERROR, "DexVmFault", "frames:%s", fbuf);
+        __android_log_print(ANDROID_LOG_ERROR, "DexVmFault",
+            "unhandled kind=%d pc=%llx sp=%llx lr=%llx x0=%llx x1=%llx x2=%llx x8=%llx x19=%llx x20=%llx x29=%llx x30=%llx active_meta=%p trace=%s",
+            (int)kind, (unsigned long long)c.pc, (unsigned long long)c.sp,
+            (unsigned long long)c.x[30], (unsigned long long)c.x[0],
+            (unsigned long long)c.x[1], (unsigned long long)c.x[2],
+            (unsigned long long)c.x[8], (unsigned long long)c.x[19],
+            (unsigned long long)c.x[20], (unsigned long long)c.x[29],
+            (unsigned long long)c.x[30], (const void*)c.active_jit_meta,
+            tail);
+      }
+#endif
       if (error != nullptr) {
         *error = std::string("nativevm: unhandled Guest ") +
                  SignalNameForFault(kind) + " action=" +
             (action == actions_.end()
                  ? std::string("missing")
                  : std::to_string(action->second.handler));
+      }
+      return false;
+    }
+    const ThreadState& state = StateFor(current);
+    if (state.signal_depth > 0 ||
+        (state.blocked & SignalBit(signal_number)) != 0) {
+      if (error != nullptr) {
+        *error = std::string("nativevm: unhandled recursive Guest ") +
+                 SignalNameForFault(kind) + " (depth=" +
+                 std::to_string(state.signal_depth) + ")";
       }
       return false;
     }
@@ -551,6 +620,18 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
         SetErrno(current, EINVAL);
         return UINT64_MAX;
       }
+      uint64_t dbg0=0,dbg1=0,dbg2=0,dbg3=0;
+      if (cpu.ReadX(1)) {
+        address_space_.ReadU64(cpu.ReadX(1), &dbg0);
+        address_space_.ReadU64(cpu.ReadX(1)+8, &dbg1);
+        address_space_.ReadU64(cpu.ReadX(1)+16, &dbg2);
+        address_space_.ReadU64(cpu.ReadX(1)+24, &dbg3);
+      }
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
+          "sigaction ext sig=%d new=%llx q=%llx,%llx,%llx,%llx",
+          signal_number, (unsigned long long)cpu.ReadX(1),
+          (unsigned long long)dbg0,(unsigned long long)dbg1,
+          (unsigned long long)dbg2,(unsigned long long)dbg3);
       uint64_t old_flags = 0;
       uint64_t old_handler = 0;
       uint64_t old_mask = 0;

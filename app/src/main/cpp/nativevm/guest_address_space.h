@@ -1,5 +1,7 @@
 #pragma once
 
+#include "nativevm/fork_mutex_reset.h"
+
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
@@ -117,6 +119,7 @@ class GuestAddressSpace {
 
   const std::vector<GuestMapping>& mappings() const { return mappings_; }
   const std::vector<GuestRange>& ranges() const { return ranges_; }
+  void ResetMutexesAfterForkChild() { ResetMutexAfterForkChild(mutex_); }
 
  private:
   bool RegisterLocked(uintptr_t begin, size_t size, int protection,

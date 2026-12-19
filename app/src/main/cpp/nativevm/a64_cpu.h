@@ -214,6 +214,10 @@ public:
     boundary_check_ctx_ = ctx;
   }
   void FlushJitStats();
+  // fork() 后子进程与父进程共享 memfd 上的 JIT 双映射代码页；子进程写入新
+  // 编译块会覆盖父进程正在执行的代码。子进程必须在返回 guest 前把本 CPU 的
+  // JIT 代码块复制到新的私有 memfd 并原地重映射。
+  void PrivatizeJitCodeAfterForkChild();
   void SetFaultHandler(FaultHandler handler) {
     fault_handler_ = std::move(handler);
   }

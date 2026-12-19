@@ -64,6 +64,8 @@ struct JitFaultScope {
   volatile uint64_t fault_address = 0;
   volatile uint64_t guest_pc = 0;
   volatile A64FaultKind fault_kind = A64FaultKind::kNone;
+  uintptr_t host_frame = 0;
+  uint64_t guest_sp_entry = 0;
 };
 
 thread_local JitFaultScope* current_jit_fault_scope = nullptr;
@@ -289,11 +291,22 @@ bool TryRecoverJitFault(int signal_number, siginfo_t* info, void* raw_context,
   const uintptr_t code_end =
       active_meta != nullptr ? active_meta->code_end : scope->code_end;
   if (host_pc < code_begin || host_pc >= code_end) {
+    uint64_t host_sp = 0, host_x18 = 0, host_x29 = 0, host_lr = 0;
+#if defined(__aarch64__)
+    host_sp = static_cast<uint64_t>(context->uc_mcontext.sp);
+    host_x18 = static_cast<uint64_t>(context->uc_mcontext.regs[18]);
+    host_x29 = static_cast<uint64_t>(context->uc_mcontext.regs[29]);
+    host_lr = static_cast<uint64_t>(context->uc_mcontext.regs[30]);
+#endif
     __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
-                        "forward-range sig=%d pc=0x%llx begin=0x%llx end=0x%llx scope=%p meta=%p",
+                        "forward-range sig=%d pc=0x%llx begin=0x%llx end=0x%llx scope=%p frame=0x%llx guest_sp_entry=0x%llx sp=0x%llx x18=0x%llx x29=0x%llx lr=0x%llx meta=%p",
                         signal_number, (unsigned long long)host_pc,
                         (unsigned long long)code_begin, (unsigned long long)code_end,
-                        (void*)scope, (void*)active_meta);
+                        (void*)scope, (unsigned long long)scope->host_frame,
+                        (unsigned long long)scope->guest_sp_entry,
+                        (unsigned long long)host_sp, (unsigned long long)host_x18,
+                        (unsigned long long)host_x29, (unsigned long long)host_lr,
+                        (void*)active_meta);
     return false;
   }
   scope->faulted = 1;
@@ -1237,6 +1250,13 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
   const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
   const int ra = static_cast<int>((instruction >> 10) & 0x1Fu);
+  // Conservative and sound guard for the reserved host frame register x18:
+  // every A64 GPR operand is encoded in one of the four 5-bit slots we just
+  // decoded.  If any slot is 18 (whether it is a register or an immediate
+  // that happens to share the bits), fall back to the interpreter instead of
+  // emitting the raw instruction -- otherwise an unclassified encoding could
+  // overwrite the host frame pointer and crash on epilogue.
+  if (rd == 18 || rn == 18 || rm == 18 || ra == 18) return false;
 
   const bool add_sub_immediate =
       (instruction & 0x1F000000u) == 0x11000000u;
@@ -1427,6 +1447,55 @@ bool A64Cpu::GrowDualMappedChunk(size_t size, uint8_t** code,
   (void)code_rw;
   if (error != nullptr) error->clear();
   return false;
+#endif
+}
+
+void A64Cpu::PrivatizeJitCodeAfterForkChild() {
+#if defined(__linux__) && defined(SYS_memfd_create)
+  const size_t page_size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  for (JitCodeChunk& chunk : native_code_chunks_) {
+    if (chunk.rw == nullptr || chunk.rx == nullptr || chunk.size == 0) continue;
+    const int fd = static_cast<int>(
+        ::syscall(SYS_memfd_create, "dexvm-jit", 1 /* MFD_CLOEXEC */));
+    if (fd < 0) continue;
+    if (::ftruncate(fd, static_cast<off_t>(chunk.size)) != 0) {
+      ::close(fd);
+      continue;
+    }
+    // 复制已使用部分（按页向上取整）；fork 子进程只有当前线程，安全。
+    const size_t copy_size =
+        std::min(chunk.size, (chunk.used + page_size - 1) & ~(page_size - 1));
+    size_t written = 0;
+    bool copy_ok = true;
+    while (written < copy_size) {
+      const ssize_t n = ::pwrite(fd, chunk.rw + written, copy_size - written,
+                                 static_cast<off_t>(written));
+      if (n <= 0) {
+        copy_ok = false;
+        break;
+      }
+      written += static_cast<size_t>(n);
+    }
+    if (!copy_ok) {
+      ::close(fd);
+      continue;
+    }
+    void* rw = ::mmap(chunk.rw, chunk.size, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, fd, 0);
+    if (rw == MAP_FAILED) {
+      ::close(fd);
+      continue;
+    }
+    void* rx = ::mmap(chunk.rx, chunk.size, PROT_READ | PROT_EXEC,
+                      MAP_SHARED | MAP_FIXED, fd, 0);
+    ::close(fd);
+    if (rx == MAP_FAILED) {
+      // 理论上不应发生；此时 rx 仍是旧的共享映射，保守起见不再执行新块。
+      continue;
+    }
+    chunk.rw = static_cast<uint8_t*>(rw);
+    chunk.rx = static_cast<uint8_t*>(rx);
+  }
 #endif
 }
 
@@ -2128,6 +2197,27 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
                           &dual_mapped, error)) {
     return false;
   }
+#if defined(__ANDROID__)
+  {
+    uintptr_t nb = reinterpret_cast<uintptr_t>(code_ptr);
+    uintptr_t ne = nb + mapped_size;
+    for (const auto& kv : native_blocks_) {
+      if (kv.first == guest_pc) continue;
+      const NativeBlock& ob = kv.second;
+      uintptr_t ob_b = reinterpret_cast<uintptr_t>(ob.code);
+      uintptr_t ob_e = ob_b + ob.code_size;
+      if (nb < ob_e && ob_b < ne) {
+        __android_log_print(ANDROID_LOG_ERROR, "DexVmJit",
+            "LIVE-OVERLAP tid=%d new_pc=%llx new=[%llx,%llx) new_cs=%zx old_pc=%llx old=[%llx,%llx) old_cs=%zx chunks=%zu",
+            gettid(), (unsigned long long)guest_pc,
+            (unsigned long long)nb, (unsigned long long)ne, code_size,
+            (unsigned long long)kv.first,
+            (unsigned long long)ob_b, (unsigned long long)ob_e, ob.code_size,
+            native_code_chunks_.size());
+      }
+    }
+  }
+#endif
   std::memcpy(code_rw_ptr, code.data(), code_size);
   __builtin___clear_cache(reinterpret_cast<char*>(code_rw_ptr),
                           reinterpret_cast<char*>(code_rw_ptr) + code_size);
@@ -2222,14 +2312,15 @@ struct NativeBlockTraceEntry {
   uint64_t exit = 0;
   uint32_t terminator = 0;
 };
-thread_local NativeBlockTraceEntry g_native_block_trace[64];
+constexpr size_t kNativeBlockTraceCapacity = 512;
+thread_local NativeBlockTraceEntry g_native_block_trace[kNativeBlockTraceCapacity];
 thread_local size_t g_native_block_trace_count = 0;
 }  // namespace
 
 void RecordNativeBlockTrace(uint64_t entry_pc, uint64_t exit_pc,
                             uint32_t terminator) {
   NativeBlockTraceEntry& slot =
-      g_native_block_trace[g_native_block_trace_count % 64];
+      g_native_block_trace[g_native_block_trace_count % kNativeBlockTraceCapacity];
   slot.entry = entry_pc;
   slot.exit = exit_pc;
   slot.terminator = terminator;
@@ -2237,18 +2328,19 @@ void RecordNativeBlockTrace(uint64_t entry_pc, uint64_t exit_pc,
 }
 
 std::string NativeBlockTraceString() {
-  const size_t count = std::min<size_t>(g_native_block_trace_count, 64);
+  const size_t count = std::min<size_t>(g_native_block_trace_count, kNativeBlockTraceCapacity);
   const size_t start = g_native_block_trace_count - count;
   std::string text;
   for (size_t i = 0; i < count; ++i) {
     const NativeBlockTraceEntry& slot =
-        g_native_block_trace[(start + i) % 64];
+        g_native_block_trace[(start + i) % kNativeBlockTraceCapacity];
     char item[96];
     std::snprintf(item, sizeof(item), " %llx:%08x>%llx",
                   static_cast<unsigned long long>(slot.entry),
                   slot.terminator,
                   static_cast<unsigned long long>(slot.exit));
     text += item;
+    if ((i + 1) % 32 == 0) text += "\n";
   }
   return text;
 }
@@ -2343,6 +2435,8 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   fault_scope.instructions = block->instructions.data();
   fault_scope.instruction_count = block->instructions.size();
   fault_scope.block_pc = guest_pc;
+  fault_scope.host_frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  fault_scope.guest_sp_entry = context_.sp;
   current_jit_fault_scope = &fault_scope;
   // The generated epilogue restores the host FPCR/FPSR on normal returns, but
   // a JIT fault unwinds with siglongjmp and bypasses that epilogue. Save and
@@ -2360,9 +2454,6 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   if (recovered == 0) {
     // 正常返回时生成代码 epilogue 已恢复 host FPCR/FPSR，无需再次 msr。
     entry(&context_);
-    RecordNativeBlockTrace(
-        guest_pc, context_.pc,
-        block->instructions.empty() ? 0 : block->instructions.back().instruction);
     context_.active_jit_meta = previous_active_meta;
     current_jit_fault_scope = fault_scope.previous;
   } else {

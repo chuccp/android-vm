@@ -35,6 +35,9 @@ add_compile_options($<$<CONFIG:Debug>:-O2>)
 # Android 构建带完整 session IO（apk/jar zip 解析，classpath/loader_registry.cc）
 add_compile_definitions(DEXVM_SESSION_IO)
 
+# fork 子进程静默 VM 日志，避免继承 ART logging 互斥锁后死锁。
+add_compile_definitions(__android_log_print=dexvm_android_log_print)
+
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 find_package(Threads REQUIRED)
 
@@ -232,6 +235,7 @@ target_link_libraries(dexvm_bridge PRIVATE dexvm_model dexvm_render_contract)
 
 add_library(dexvm_diagnostics STATIC
   diagnostics/progress_log.cc
+  diagnostics/fork_child_log.cc
   diagnostics/device_exam/device_exam.cc
 )
 target_link_libraries(dexvm_diagnostics

@@ -458,7 +458,9 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
       offset =
           static_cast<int64_t>((instruction >> 10) & 0xFFFu) * offset_scale;
     } else {
-      offset = SignExtend((instruction >> 12) & 0x1FFu, 9) * offset_scale;
+      // Unscaled / pre-index / post-index LDUR/STUR-style forms carry a
+      // signed 9-bit byte offset (imm9 is not scaled by the access size).
+      offset = SignExtend((instruction >> 12) & 0x1FFu, 9);
     }
     const bool writeback = scalar_memory_pattern == 0x3C000000u &&
                            (index_mode == 1 || index_mode == 3);
@@ -707,8 +709,19 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
                           static_cast<unsigned long long>(mem_x5),
                           static_cast<unsigned long long>(mem_x19m18),
                           static_cast<unsigned long long>(mem_x19m110));
-      __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag", "blocks:%s",
-                          NativeBlockTraceString().c_str());
+      {
+        const std::string block_trace = NativeBlockTraceString();
+        size_t pos = 0;
+        while (pos < block_trace.size()) {
+          const size_t nl = block_trace.find('\n', pos);
+          const std::string line = block_trace.substr(
+              pos, nl == std::string::npos ? std::string::npos : nl - pos);
+          __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag", "blocks:%s",
+                              line.c_str());
+          if (nl == std::string::npos) break;
+          pos = nl + 1;
+        }
+      }
       const size_t avail = std::min(recent_count, recent_pcs.size());
       const size_t first = (recent_count - avail) % recent_pcs.size();
       const size_t start = avail > 16 ? avail - 16 : 0;
